@@ -80,6 +80,8 @@ pub const WM_PICK_COPY: u32 = WM_APP + 98;
 const WM_PASTE_KEY: u32 = WM_APP + 99;
 /// Shift+Del numa pasta do Explorer ou na Área de Trabalho (`DEL_HOOK`); `lparam` é o controle em foco.
 const WM_DEL_KEY: u32 = WM_APP + 108;
+/// Página Backup: escolher a pasta ou o cliente do Google; WPARAM é `pages::backup::PICK_*`.
+pub const WM_PICK_BACKUP: u32 = WM_APP + 109;
 /// Escolher o .exe de um atalho da página Atalhos; WPARAM é o atalho.
 const WM_PICK_RUN: u32 = WM_APP + 100;
 /// Janelas da página Shaders; o WPARAM diz qual (`pages::shaders::PICK_*`).
@@ -527,6 +529,7 @@ pub struct App {
     pub boot_sel: Option<usize>,
     /// Página Cópias: histórico, listas e a lista aberta.
     pub cp: crate::pages::copies::Data,
+    pub bk: crate::pages::backup::Data,
     pub su: crate::pages::updates::Data,
     pub boot_sig: Option<String>,
     pub services: Vec<services::Service>,
@@ -763,6 +766,7 @@ pub fn start(background: bool) {
             boot_items: Vec::new(),
             boot_sel: None,
             cp: Default::default(),
+            bk: Default::default(),
             su: Default::default(),
             boot_sig: None,
             services: Vec::new(),
@@ -1152,6 +1156,7 @@ pub fn start(background: bool) {
                 "--page=tweaks" => Page::Tweaks,
                 "--page=tools" => Page::Tools,
                 "--page=copies" => Page::Copies,
+                "--page=backup" => Page::Backup,
                 "--page=games" => Page::Games,
                 "--page=updates" => Page::Updates,
                 "--page=uninstall" => Page::Uninstall,
@@ -1192,7 +1197,9 @@ pub fn start(background: bool) {
         let testing = std::env::args().any(|a| a.starts_with("--test-"));
         if !testing {
             SetTimer(Some(hub), TIMER_ROOM, 1000, None);
-            crate::backup::start();
+            if app.on(Page::Backup) {
+                crate::backup::start();
+            }
         }
         let open = !background && !testing;
         // O .exe pode ter mudado de lugar (atualização, portátil movido): o item aponta para este.
@@ -2035,6 +2042,13 @@ impl App {
             Page::Energy if on => self.apply_power_choice(),
             Page::Share if on => share_start(),
             Page::Share => pages::share::shutdown(),
+            // Desligada, nada sobe: o motor que já roda fica em pausa.
+            Page::Backup => {
+                if on {
+                    crate::backup::start();
+                }
+                crate::backup::pause(!on);
+            }
             Page::Shaders if !on => pages::shaders::restart(),
             _ => {}
         }
@@ -3379,6 +3393,16 @@ impl App {
                     self.page = Page::Copies;
                     crate::pages::copies::test_erased(&mut self.cp);
                 }
+                #[cfg(debug_assertions)]
+                Some(p @ ("backup" | "backup-rules" | "backup-account")) => {
+                    self.page = Page::Backup;
+                    let tab = match p {
+                        "backup-rules" => 1,
+                        "backup-account" => 2,
+                        _ => 0,
+                    };
+                    crate::pages::backup::test_fill(&mut self.bk, tab);
+                }
                 Some("updates") => self.page = Page::Updates,
                 Some("optimize") => self.page = Page::Optimize,
                 Some("energy") => self.page = Page::Energy,
@@ -4211,6 +4235,7 @@ impl App {
                 self.load_disks();
             }
             Page::Copies => crate::pages::copies::enter(self),
+            Page::Backup => crate::pages::backup::enter(self),
             Page::Updates => crate::pages::updates::enter(self),
             Page::Search => {
                 self.load_disks();
@@ -4606,6 +4631,9 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     if a.on(Page::Copies) {
                         crate::pages::copies::tick(a);
                     }
+                    if a.page == Page::Backup {
+                        a.invalidate();
+                    }
                     if a.on(Page::Updates) {
                         crate::pages::updates::tick(a);
                     }
@@ -4799,6 +4827,20 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     }
                 }
                 None => crate::sys::copy::send_keys(VK_SHIFT, VK_DELETE),
+            }
+            LRESULT(0)
+        }
+        WM_PICK_BACKUP => {
+            let path = if w.0 == crate::pages::backup::PICK_CLIENT {
+                capture::choose_file(h, "JSON", w!("*.json"))
+            } else {
+                capture::choose_folder(h)
+            };
+            if let Some(path) = path {
+                with(|a| {
+                    crate::pages::backup::picked(a, w.0, &path);
+                    a.invalidate();
+                });
             }
             LRESULT(0)
         }

@@ -199,9 +199,23 @@ A página Cópias fica na barra lateral, no grupo Manutenção, depois de Ferram
 - **Excluídos:** só para ler, as últimas 500 exclusões do Shift+Del do Prisma, com data, o que foi apagado e de onde, tamanho, número de arquivos e resultado: Apagado, erros ou quantos itens ficaram para o próximo reinício. Passar o mouse mostra os itens e se usou o plano B. Fica na pasta de dados do Prisma, no arquivo exclusoes_historico.txt.
 - **Agendada:** a cópia agendada só roda com o Prisma aberto, na bandeja. Se o PC estava desligado na hora, ela roda quando o Prisma abrir. Nada entra no Agendador de Tarefas do Windows, e a janela da cópia agendada abre sem roubar o foco.
 
+## Backup
+
+A página Backup fica na barra lateral, no grupo Manutenção, depois de Cópias. Ela envia as pastas que você escolher para o seu Google Drive, dentro da pasta **Prisma Backup**. Só envia: nada é apagado no PC nem no Drive, e nada é baixado. No alto, **Fazer agora** envia o que falta em todas as pastas e **Conferir** olha no Drive o que está lá de verdade antes de enviar. São três abas: **Estado**, **Regras e agenda** e **Conta**.
+
+- **Conta (primeira vez):** o Prisma usa um cliente do Google seu. No Google Cloud (console.cloud.google.com), crie um projeto, ative a **Google Drive API**, publique o app (Em produção) e crie um cliente do tipo **App para computador**; baixe o arquivo JSON. No Prisma, **Importar cliente**, escolha o JSON e clique em **Entrar**: o login abre no navegador. O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, e o login fica no Gerenciador de Credenciais do Windows. **Sair da conta** para o backup; o que está no Drive fica lá.
+- **Pastas:** **Adicionar pasta**, na lista à esquerda. Uma pasta que já está no backup, que está dentro de outra ou que contém outra não entra. **Tirar do backup** (aba Regras e agenda) pergunta antes; o que já foi enviado fica no Drive.
+- **O que fazer:** **Enviar o que é novo no PC** e **Enviar o que mudou no PC**, cada caixa liga e desliga sozinha, em cada pasta.
+- **Quando enviar:** **Sempre que tiver algo novo** (10 segundos depois de uma mudança, e ao abrir o Prisma), **A cada algumas horas**, **Todo dia**, **Dias da semana**, **Todo mês** (em mês mais curto, no último dia) ou **Só quando eu mandar**. Abaixo aparece o próximo envio. O Prisma precisa estar aberto; um horário perdido roda uma vez quando ele abre.
+- **Não enviar:** nomes de arquivo ou pasta, em que * e ? valem qualquer coisa. Vêm na lista Thumbs.db, desktop.ini, ~$* e *.tmp; **Voltar ao padrão** traz essa lista de volta.
+- **Estado:** quantos arquivos há ao todo, **No PC e no Drive**, **Só no PC** (novos com o envio de novos desligado), **Só no Drive** (enviados antes e que não estão mais no PC) e **Para enviar**. Clique numa contagem para filtrar a lista, procure pelo nome, ou use **Só esta pasta**. Se a pasta ou o disco não estiver ligado, nada é feito com ela.
+- **Andamento:** no pé da página, arquivos e bytes enviados, velocidade, tempo que falta, erros (passe o mouse para ver a lista) e **Pausar**.
+- **Avançado (aba Conta):** **Arquivos ao mesmo tempo** (1 a 16) e **Tamanho do pedaço** dos arquivos grandes.
+- **Desligar:** em Configurações, aba Funções, desligar a página Backup pausa os envios.
+
 ## Atualizações seguras
 
-A página Atualizações fica na barra lateral, no grupo Manutenção, depois de Cópias. No alto, **Procurar agora** confere na hora. Ela tem três cartões: **Driver NVIDIA**, **Windows Update** e **Opções**.
+A página Atualizações fica na barra lateral, no grupo Manutenção, depois de Backup. No alto, **Procurar agora** confere na hora. Ela tem três cartões: **Driver NVIDIA**, **Windows Update** e **Opções**.
 
 - **Driver NVIDIA:** mostra o driver instalado e o mais novo, pelo site de busca de drivers da NVIDIA e pelo nome da sua placa. Sem placa NVIDIA, o cartão diz isso. Ao lado ficam **Baixar**, **Notas da versão** (PDF da NVIDIA) e **Discussão no Reddit** (busca do megathread de drivers Game Ready no r/nvidia).
 - **Windows Update:** lista as atualizações pendentes, com título e KB. As bloqueadas aparecem marcadas como **Bloqueada**. Definições do Defender não contam como novidade. Marque uma ou mais e use **Bloquear** (esconde no Windows Update até você desbloquear), **Desbloquear** ou **Instalar** (baixa e instala; pode pedir para reiniciar). **Discussão no Reddit** abre a busca do megathread "Cumulative Updates" no r/Windows11 (r/Windows10 no Windows 10).

@@ -3376,3 +3376,100 @@ Com o Prisma aberto, o Shift+Del nas pastas do Explorer apaga para sempre, mais 
 Não passa pela Lixeira e não tem como recuperar. Como administrador, passa por cima das permissões. O Del comum continua mandando para a Lixeira.	不经过回收站，无法恢复。以管理员身份运行时，会绕过权限限制。普通的 Del 仍会移到回收站。
 {} itens	{} 项
 Não saiu tudo	未能全部删除
+Sempre que tiver algo novo	一有新内容就上传
+A cada algumas horas	每隔几小时
+Todo mês	每月
+No PC e no Drive	电脑和 Drive
+Só no PC	仅在电脑
+Só no Drive	仅在 Drive
+Para enviar	待上传
+Cliente importado	客户端已导入
+Faltam {} h {} min	剩余 {} 小时 {} 分钟
+Faltam {} min {} s	剩余 {} 分 {} 秒
+Faltam {} s	剩余 {} 秒
+Envia 10 segundos depois de uma mudança, e ao abrir o Prisma.	在发生更改 10 秒后以及打开 Prisma 时上传。
+Envia só pelo botão Fazer agora.	仅通过“立即执行”按钮上传。
+Próximo envio: {}	下次上传：{}
+Próximo envio: assim que der	下次上传：尽快
+Backup	Backup
+Envia as pastas que você escolher para o seu Google Drive.	将你选择的文件夹上传到你的 Google Drive。
+Fazer agora	立即执行
+Conferindo pelo Drive	正在对照 Drive 检查
+Olha no Drive o que está lá de verdade e envia o que falta.	查看 Drive 上实际有哪些内容，并上传缺少的部分。
+Estado	状态
+Regras e agenda	规则与计划
+Conta	账号
+Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Drive.	添加一个文件夹即可开始。它会进入你 Drive 中的 Prisma Backup 文件夹。
+Nenhuma pasta no backup ainda.	Backup 中还没有文件夹。
+Pasta ou disco ausente	文件夹或磁盘缺失
+Ainda não conferida	尚未检查
+{} para enviar	{} 待上传
+Nada para enviar	没有要上传的内容
+Só esta pasta	仅此文件夹
+Fazer agora, só nesta pasta	立即执行，仅此文件夹
+Procurar arquivo	查找文件
+A pasta ou o disco não está aqui. Nada é feito com ela até voltar.	文件夹或磁盘不在。在它恢复之前不会对其进行任何操作。
+O estado aparece depois da primeira conferência da pasta.	文件夹首次检查后会显示状态。
+Nenhum arquivo aqui.	这里没有文件。
+Escreva um nome ou padrão	输入名称或匹配模式
+Use só o nome, sem barras nem |	只填名称，不要包含斜杠或 |
+Esse já está na lista	该项已在列表中
+O que fazer	执行内容
+Enviar o que é novo no PC	上传电脑上新增的内容
+Enviar o que mudou no PC	上传电脑上更改的内容
+Só envia: nada é apagado no PC nem no Drive.	仅上传：电脑和 Drive 上都不会删除任何内容。
+Quando enviar	上传时机
+Horas	小时
+Não enviar	不上传
+Nomes de arquivo ou pasta; * e ? valem qualquer coisa.	文件或文件夹名称；* 和 ? 为通配符。
+Ex.: node_modules ou *.iso	例如：node_modules 或 *.iso
+Tirar do backup	从 Backup 中移除
+Tirar esta pasta do backup?	从 Backup 中移除此文件夹？
+O Prisma para de enviar a pasta. O que já está no Drive fica lá, e nada muda no PC.	Prisma 将停止上传该文件夹。Drive 上已有的内容会保留，电脑上不会有任何变化。
+Conta do Google	Google 账号
+Falta importar o cliente do Google: o arquivo JSON do app para computador.	尚未导入 Google 客户端：桌面应用的 JSON 文件。
+Esperando o login no navegador…	正在等待浏览器中登录…
+Conectada.	已连接。
+Desconectada. Entre para o Prisma poder enviar.	已断开。请登录，以便 Prisma 上传。
+Importar cliente	导入客户端
+Entrar	登录
+Sair da conta	退出账号
+Sair da conta do Google?	退出 Google 账号？
+O backup para até você entrar de novo. O que está no Drive fica lá.	在你重新登录之前 Backup 会停止。Drive 上的内容会保留。
+O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup.	在 Drive 上，Prisma 只能看到它自己上传到 Prisma Backup 文件夹中的文件。
+Arquivos ao mesmo tempo	同时上传的文件数
+Tamanho do pedaço	分块大小
+Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.	大文件分块上传。分块越大，在良好的网络上越快，但占用内存越多。
+Enviando: {} de {} arquivos	正在上传：{} / {} 个文件
+Conferindo as pastas…	正在检查文件夹…
+Em espera. Última rodada: {}	待机中。上次运行：{}
+Em espera.	待机中。
+{} de {} enviados	已上传 {} / {}
+conta do Google desconectada	Google 账号已断开
+falta importar o cliente do Google	尚未导入 Google 客户端
+rede: WinHTTP não abriu	网络：WinHTTP 无法打开
+não consegui gravar o índice	无法保存索引
+o arquivo não para de mudar	文件一直在变化
+porta local: {}	本地端口：{}
+não consegui abrir o navegador	无法打开浏览器
+o login não voltou em 5 minutos	5 分钟内未收到登录结果
+login recusado ({})	登录被拒绝（{}）
+login: {} ({})	登录：{}（{}）
+o Google não mandou o refresh token	Google 未发送 refresh token
+não consegui gravar no Gerenciador de Credenciais	无法保存到凭据管理器
+resposta sem token	响应中没有令牌
+o Drive está cheio	Drive 已满
+limite diário de envio do Google (750 GB)	Google 每日上传上限（750 GB）
+Drive não deu o endereço do envio	Drive 未返回上传地址
+Drive não deu o id da pasta	Drive 未返回文件夹 id
+o hash no Drive não confere com o do PC	Drive 上的哈希与电脑上的不一致
+a rede caiu várias vezes seguidas: {}	网络连续多次中断：{}
+o arquivo encurtou durante o envio	上传过程中文件变短了
+resposta grande demais	响应过大
+rede: {} ({})	网络：{}（{}）
+pasta não encontrada	未找到文件夹
+essa pasta já está no backup, ou dentro de outra que está	该文件夹已在 Backup 中，或位于 Backup 中的另一个文件夹内
+Não consegui ler o arquivo.	无法读取文件。
+Esse não é o JSON de um cliente "App para computador".	这不是“桌面应用”客户端的 JSON。
+Não consegui gravar o cliente.	无法保存客户端。
+Página Backup	“Backup”页面

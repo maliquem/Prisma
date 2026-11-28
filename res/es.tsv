@@ -3376,3 +3376,100 @@ Com o Prisma aberto, o Shift+Del nas pastas do Explorer apaga para sempre, mais 
 Não passa pela Lixeira e não tem como recuperar. Como administrador, passa por cima das permissões. O Del comum continua mandando para a Lixeira.	No pasa por la Papelera de reciclaje y no se puede recuperar. Como administrador, se salta los permisos. Supr normal sigue enviando a la Papelera de reciclaje.
 {} itens	{} elementos
 Não saiu tudo	No se borró todo
+Sempre que tiver algo novo	Siempre que haya algo nuevo
+A cada algumas horas	Cada pocas horas
+Todo mês	Cada mes
+No PC e no Drive	En PC y Drive
+Só no PC	Solo en PC
+Só no Drive	Solo en Drive
+Para enviar	Por subir
+Cliente importado	Cliente importado
+Faltam {} h {} min	Faltan {} h {} min
+Faltam {} min {} s	Faltan {} min {} s
+Faltam {} s	Faltan {} s
+Envia 10 segundos depois de uma mudança, e ao abrir o Prisma.	Sube 10 segundos después de un cambio, y al abrir Prisma.
+Envia só pelo botão Fazer agora.	Sube solo con el botón Hacer ahora.
+Próximo envio: {}	Próxima subida: {}
+Próximo envio: assim que der	Próxima subida: en cuanto se pueda
+Backup	Backup
+Envia as pastas que você escolher para o seu Google Drive.	Sube las carpetas que elijas a tu Google Drive.
+Fazer agora	Hacer ahora
+Conferindo pelo Drive	Comprobando en Drive
+Olha no Drive o que está lá de verdade e envia o que falta.	Mira en Drive lo que de verdad está allí y sube lo que falta.
+Estado	Estado
+Regras e agenda	Reglas y programación
+Conta	Cuenta
+Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Drive.	Añade una carpeta para empezar. Va a la carpeta Prisma Backup de tu Drive.
+Nenhuma pasta no backup ainda.	Aún no hay carpetas en el backup.
+Pasta ou disco ausente	Falta la carpeta o el disco
+Ainda não conferida	Aún sin comprobar
+{} para enviar	{} por subir
+Nada para enviar	Nada por subir
+Só esta pasta	Solo esta carpeta
+Fazer agora, só nesta pasta	Hacer ahora, solo en esta carpeta
+Procurar arquivo	Buscar archivo
+A pasta ou o disco não está aqui. Nada é feito com ela até voltar.	La carpeta o el disco no está aquí. No se hace nada con ella hasta que vuelva.
+O estado aparece depois da primeira conferência da pasta.	El estado aparece tras la primera comprobación de la carpeta.
+Nenhum arquivo aqui.	No hay archivos aquí.
+Escreva um nome ou padrão	Escribe un nombre o patrón
+Use só o nome, sem barras nem |	Usa solo el nombre, sin barras ni |
+Esse já está na lista	Ese ya está en la lista
+O que fazer	Qué hacer
+Enviar o que é novo no PC	Subir lo nuevo del PC
+Enviar o que mudou no PC	Subir lo que cambió en el PC
+Só envia: nada é apagado no PC nem no Drive.	Solo sube: no se borra nada en el PC ni en Drive.
+Quando enviar	Cuándo subir
+Horas	Horas
+Não enviar	No subir
+Nomes de arquivo ou pasta; * e ? valem qualquer coisa.	Nombres de archivo o carpeta; * y ? son comodines.
+Ex.: node_modules ou *.iso	Ej.: node_modules o *.iso
+Tirar do backup	Quitar del backup
+Tirar esta pasta do backup?	¿Quitar esta carpeta del backup?
+O Prisma para de enviar a pasta. O que já está no Drive fica lá, e nada muda no PC.	Prisma deja de subir la carpeta. Lo que ya está en Drive se queda allí, y nada cambia en el PC.
+Conta do Google	Cuenta de Google
+Falta importar o cliente do Google: o arquivo JSON do app para computador.	Falta importar el cliente de Google: el archivo JSON de la app de escritorio.
+Esperando o login no navegador…	Esperando el inicio de sesión en el navegador…
+Conectada.	Conectada.
+Desconectada. Entre para o Prisma poder enviar.	Desconectada. Inicia sesión para que Prisma pueda subir.
+Importar cliente	Importar cliente
+Entrar	Iniciar sesión
+Sair da conta	Cerrar sesión
+Sair da conta do Google?	¿Cerrar sesión en la cuenta de Google?
+O backup para até você entrar de novo. O que está no Drive fica lá.	El backup se detiene hasta que vuelvas a iniciar sesión. Lo que está en Drive se queda allí.
+O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup.	En Drive, Prisma solo ve los archivos que él mismo subió, en la carpeta Prisma Backup.
+Arquivos ao mesmo tempo	Archivos a la vez
+Tamanho do pedaço	Tamaño del fragmento
+Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.	Los archivos grandes se suben en fragmentos. Más grande es más rápido en una buena red y usa más memoria.
+Enviando: {} de {} arquivos	Subiendo: {} de {} archivos
+Conferindo as pastas…	Comprobando las carpetas…
+Em espera. Última rodada: {}	En espera. Última ejecución: {}
+Em espera.	En espera.
+{} de {} enviados	{} de {} subidos
+conta do Google desconectada	cuenta de Google desconectada
+falta importar o cliente do Google	falta importar el cliente de Google
+rede: WinHTTP não abriu	red: WinHTTP no se abrió
+não consegui gravar o índice	no se pudo guardar el índice
+o arquivo não para de mudar	el archivo no deja de cambiar
+porta local: {}	puerto local: {}
+não consegui abrir o navegador	no se pudo abrir el navegador
+o login não voltou em 5 minutos	el inicio de sesión no volvió en 5 minutos
+login recusado ({})	inicio de sesión rechazado ({})
+login: {} ({})	inicio de sesión: {} ({})
+o Google não mandou o refresh token	Google no envió el refresh token
+não consegui gravar no Gerenciador de Credenciais	no se pudo guardar en el Administrador de credenciales
+resposta sem token	respuesta sin token
+o Drive está cheio	Drive está lleno
+limite diário de envio do Google (750 GB)	límite diario de subida de Google (750 GB)
+Drive não deu o endereço do envio	Drive no dio la dirección de subida
+Drive não deu o id da pasta	Drive no dio el id de la carpeta
+o hash no Drive não confere com o do PC	el hash en Drive no coincide con el del PC
+a rede caiu várias vezes seguidas: {}	la red se cayó varias veces seguidas: {}
+o arquivo encurtou durante o envio	el archivo se acortó durante la subida
+resposta grande demais	respuesta demasiado grande
+rede: {} ({})	red: {} ({})
+pasta não encontrada	carpeta no encontrada
+essa pasta já está no backup, ou dentro de outra que está	esa carpeta ya está en el backup, o dentro de otra que lo está
+Não consegui ler o arquivo.	No se pudo leer el archivo.
+Esse não é o JSON de um cliente "App para computador".	Este no es el JSON de un cliente "App de escritorio".
+Não consegui gravar o cliente.	No se pudo guardar el cliente.
+Página Backup	Página Backup

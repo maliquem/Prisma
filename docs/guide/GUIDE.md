@@ -199,9 +199,23 @@ The Copies page is in the sidebar, in the Maintenance group, after Tools, with t
 - **Deleted:** read only, the last 500 deletions made by Prisma's Shift+Del, with date, what was deleted and from where, size, number of files and result: Deleted, errors or how many items were left for the next restart. Hovering shows the items and whether plan B was used. It is kept in Prisma's data folder, in the file exclusoes_historico.txt.
 - **Scheduled:** a scheduled copy runs only while Prisma is open, in the tray. If the PC was off at the set time, it runs when Prisma opens. Nothing is added to the Windows Task Scheduler, and the scheduled copy window opens without taking focus.
 
+## Backup
+
+The Backup page is in the sidebar, in the Maintenance group, after Copies. It uploads the folders you choose to your Google Drive, inside the **Prisma Backup** folder. Upload only: nothing is deleted on the PC or on Drive, and nothing is downloaded. At the top, **Run now** uploads what is missing in every folder and **Check** looks at what is really on Drive before uploading. There are three tabs: **Status**, **Rules and schedule** and **Account**.
+
+- **Account (first time):** Prisma uses a Google client of your own. In Google Cloud (console.cloud.google.com), create a project, enable the **Google Drive API**, publish the app (In production) and create a client of the **Desktop app** type; download the JSON file. In Prisma, **Import client**, choose the JSON and click **Sign in**: the sign-in opens in the browser. On Drive, Prisma only sees the files it uploaded itself, and the sign-in is kept in Windows Credential Manager. **Sign out** stops the backup; what is on Drive stays there.
+- **Folders:** **Add folder**, in the list on the left. A folder that is already in the backup, that is inside another one or that contains another one is refused. **Remove from backup** (Rules and schedule tab) asks first; what was already uploaded stays on Drive.
+- **What to do:** **Upload what is new on the PC** and **Upload what changed on the PC**, each box turns on and off by itself, per folder.
+- **When to upload:** **Whenever there's something new** (10 seconds after a change, and when Prisma opens), **Every few hours**, **Every day**, **Days of the week**, **Every month** (on a shorter month, the last day) or **Only when I start it**. The next upload is shown below. Prisma has to be open; a missed time runs once when it opens.
+- **Don't upload:** file or folder names, where * and ? are wildcards. Thumbs.db, desktop.ini, ~$* and *.tmp come in the list; **Reset to default** brings that list back.
+- **Status:** how many files there are in all, **PC and Drive**, **PC only** (new files with uploading new files turned off), **Drive only** (uploaded before and no longer on the PC) and **To upload**. Click a count to filter the list, search by name, or use **This folder only**. If the folder or disk is not connected, nothing is done with it.
+- **Progress:** at the bottom of the page, files and bytes uploaded, speed, time left, errors (hover to see the list) and **Pause**.
+- **Advanced (Account tab):** **Files at the same time** (1 to 16) and **Chunk size** for large files.
+- **Turning it off:** in Settings, Features tab, turning off the Backup page pauses the uploads.
+
 ## Safe updates
 
-The Updates page is in the sidebar, in the Maintenance group, after Copies. At the top, **Check now** checks right away. It has three cards: **NVIDIA driver**, **Windows Update** and **Options**.
+The Updates page is in the sidebar, in the Maintenance group, after Backup. At the top, **Check now** checks right away. It has three cards: **NVIDIA driver**, **Windows Update** and **Options**.
 
 - **NVIDIA driver:** shows the installed driver and the newest one, from NVIDIA's driver search site, using your graphics card's name. Without an NVIDIA card, the card says so. Next to it are **Download**, **Release notes** (NVIDIA's PDF) and **Reddit discussion** (search for the Game Ready driver megathread on r/nvidia).
 - **Windows Update:** lists the pending Windows updates, with title and KB. Blocked ones are marked **Blocked**. Defender definitions don't count as news. Check one or more and use **Block** (hides it from Windows Update until you unblock it), **Unblock** or **Install** (downloads and installs; may ask to restart). **Reddit discussion** searches for the "Cumulative Updates" megathread on r/Windows11 (r/Windows10 on Windows 10).

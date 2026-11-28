@@ -2,6 +2,7 @@
 
 mod adjust;
 mod analyze;
+pub mod backup;
 mod capture;
 pub mod copies;
 pub mod updates;
@@ -69,6 +70,7 @@ pub enum Page {
     Tweaks,
     Tools,
     Copies,
+    Backup,
     Updates,
     Optimize,
     Energy,
@@ -227,6 +229,7 @@ const ICON_TOOL: Icon = &[
 ];
 const ICON_UPD: Icon = &[&[(12., 4.), (12., 15.)], &[(7., 10.), (12., 15.), (17., 10.)], &[(4., 15.), (4., 20.), (20., 20.), (20., 15.)]];
 const ICON_COPY: Icon = &[&[(8., 8.), (20., 8.), (20., 20.), (8., 20.), (8., 8.)], &[(16., 8.), (16., 4.), (4., 4.), (4., 16.), (8., 16.)]];
+const ICON_CLOUD: Icon = &[&[(7., 19.), (4.5, 17.8), (3.2, 15.5), (3.8, 12.6), (6.8, 11.), (8., 7.8), (11., 5.8), (14.5, 6.2), (16.8, 8.8), (17.2, 11.), (19.6, 11.8), (20.9, 14.2), (20.3, 17.4), (17.8, 19.), (7., 19.)]];
 const ICON_BOOT: Icon = &[&[(12., 4.), (12., 16.)], &[(7., 9.), (12., 4.), (17., 9.)], &[(5., 20.), (19., 20.)]];
 const ICON_SVC: Icon = &[
     &[(4., 5.), (20., 5.), (20., 10.), (4., 10.), (4., 5.)],
@@ -302,9 +305,9 @@ pub fn shown(cfg: &crate::config::Config, p: Page) -> bool {
     is_on(cfg, p) && exists(p)
 }
 
-/// Ordem das ações "Página ..." (33 a 59): a da barra lateral antes dos grupos, com Cópias, Atalhos, Desempenho,
-/// Shaders, Atualizações e Jogos no fim. Nunca muda, mesmo que a barra mude: os números já gravados dependem dela.
-const ACTION_PAGES: [Page; 27] = [
+/// Ordem das ações "Página ..." (33 a 60): a da barra lateral antes dos grupos, com Cópias, Atalhos, Desempenho,
+/// Shaders, Atualizações, Jogos e Backup no fim. Nunca muda, mesmo que a barra mude: os números já gravados dependem dela.
+const ACTION_PAGES: [Page; 28] = [
     Page::Monitor,
     Page::Meter,
     Page::Storage,
@@ -332,6 +335,7 @@ const ACTION_PAGES: [Page; 27] = [
     Page::Shaders,
     Page::Updates,
     Page::Games,
+    Page::Backup,
 ];
 
 /// Os itens da barra lateral na ordem das ações "Página ...".
@@ -395,6 +399,7 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
     (Page::Tweaks, "Ajustes do Windows", ICON_TW, "Só o que tem efeito comprovado. Tudo pode ser desfeito."),
     (Page::Tools, "Ferramentas", ICON_TOOL, "O que o Windows esconde em linha de comando, com resultado em português."),
     (Page::Copies, "Cópias", ICON_COPY, "Cópias com pausa e conferência, e listas para rodar na hora marcada."),
+    (Page::Backup, "Backup", ICON_CLOUD, "Envia as pastas que você escolher para o seu Google Drive."),
     (Page::Updates, "Atualizações", ICON_UPD, "Avisa quando sai driver da NVIDIA ou atualização do Windows e diz se vale instalar."),
     (Page::Optimize, "Otimizar", ICON_OPT, "Fecha programas parados antes de jogar. Nada é fechado sem você confirmar."),
     (Page::Energy, "Energia", ICON_POW, "Troca o plano de energia sozinho entre repouso, carga alta e jogo."),
@@ -414,7 +419,7 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
 ];
 
 /// Grupos da barra lateral: nome e quantos itens seguidos de `NAV` entram nele.
-const GROUPS: [(&str, usize); 5] = [("Sistema", 7), ("Manutenção", 7), ("Jogos e tela", 8), ("Entrada e som", 3), ("Prisma", 2)];
+const GROUPS: [(&str, usize); 5] = [("Sistema", 7), ("Manutenção", 8), ("Jogos e tela", 8), ("Entrada e som", 3), ("Prisma", 2)];
 
 /// Grupo do item `i` de `NAV`.
 fn group_of(i: usize) -> usize {
@@ -580,6 +585,7 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         Page::Tweaks => tweaks::draw(&mut ui, app, area),
         Page::Tools => tools::draw(&mut ui, app, area),
         Page::Copies => copies::draw(&mut ui, app, area),
+        Page::Backup => backup::draw(&mut ui, app, area),
         Page::Updates => updates::draw(&mut ui, app, area),
         Page::Optimize => optimize::draw(&mut ui, app, area),
         Page::Energy => energy::draw(&mut ui, app, area),
@@ -982,7 +988,8 @@ mod tests {
         assert!(nav_page(24).is_some_and(|n| n.0 == Page::Shaders));
         assert!(nav_page(25).is_some_and(|n| n.0 == Page::Updates));
         assert!(nav_page(26).is_some_and(|n| n.0 == Page::Games));
-        assert!(nav_page(27).is_none());
+        assert!(nav_page(27).is_some_and(|n| n.0 == Page::Backup));
+        assert!(nav_page(28).is_none());
     }
 
     /// Tudo começa ligado; desligar e religar volta ao começo; o início e Configurações não desligam,

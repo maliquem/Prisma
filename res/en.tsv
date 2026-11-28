@@ -3382,3 +3382,100 @@ Com o Prisma aberto, o Shift+Del nas pastas do Explorer apaga para sempre, mais 
 Não passa pela Lixeira e não tem como recuperar. Como administrador, passa por cima das permissões. O Del comum continua mandando para a Lixeira.	It doesn't go through the Recycle Bin and can't be recovered. As administrator, it overrides permissions. Plain Del still sends items to the Recycle Bin.
 {} itens	{} items
 Não saiu tudo	Not everything was deleted
+Sempre que tiver algo novo	Whenever there's something new
+A cada algumas horas	Every few hours
+Todo mês	Every month
+No PC e no Drive	PC and Drive
+Só no PC	PC only
+Só no Drive	Drive only
+Para enviar	To upload
+Cliente importado	Client imported
+Faltam {} h {} min	{} h {} min left
+Faltam {} min {} s	{} min {} s left
+Faltam {} s	{} s left
+Envia 10 segundos depois de uma mudança, e ao abrir o Prisma.	Uploads 10 seconds after a change, and when Prisma opens.
+Envia só pelo botão Fazer agora.	Uploads only with the Run now button.
+Próximo envio: {}	Next upload: {}
+Próximo envio: assim que der	Next upload: as soon as possible
+Backup	Backup
+Envia as pastas que você escolher para o seu Google Drive.	Uploads the folders you choose to your Google Drive.
+Fazer agora	Run now
+Conferindo pelo Drive	Checking against Drive
+Olha no Drive o que está lá de verdade e envia o que falta.	Looks at what is really on Drive and uploads what is missing.
+Estado	Status
+Regras e agenda	Rules and schedule
+Conta	Account
+Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Drive.	Add a folder to get started. It goes into the Prisma Backup folder on your Drive.
+Nenhuma pasta no backup ainda.	No folders in the backup yet.
+Pasta ou disco ausente	Folder or disk missing
+Ainda não conferida	Not checked yet
+{} para enviar	{} to upload
+Nada para enviar	Nothing to upload
+Só esta pasta	This folder only
+Fazer agora, só nesta pasta	Run now, this folder only
+Procurar arquivo	Find file
+A pasta ou o disco não está aqui. Nada é feito com ela até voltar.	The folder or disk isn't here. Nothing is done with it until it's back.
+O estado aparece depois da primeira conferência da pasta.	The status appears after the folder's first check.
+Nenhum arquivo aqui.	No files here.
+Escreva um nome ou padrão	Type a name or pattern
+Use só o nome, sem barras nem |	Use just the name, without slashes or |
+Esse já está na lista	That one is already on the list
+O que fazer	What to do
+Enviar o que é novo no PC	Upload what is new on the PC
+Enviar o que mudou no PC	Upload what changed on the PC
+Só envia: nada é apagado no PC nem no Drive.	Upload only: nothing is deleted on the PC or on Drive.
+Quando enviar	When to upload
+Horas	Hours
+Não enviar	Don't upload
+Nomes de arquivo ou pasta; * e ? valem qualquer coisa.	File or folder names; * and ? are wildcards.
+Ex.: node_modules ou *.iso	E.g.: node_modules or *.iso
+Tirar do backup	Remove from backup
+Tirar esta pasta do backup?	Remove this folder from the backup?
+O Prisma para de enviar a pasta. O que já está no Drive fica lá, e nada muda no PC.	Prisma stops uploading the folder. What is already on Drive stays there, and nothing changes on the PC.
+Conta do Google	Google account
+Falta importar o cliente do Google: o arquivo JSON do app para computador.	The Google client still needs to be imported: the JSON file of the desktop app.
+Esperando o login no navegador…	Waiting for sign-in in the browser…
+Conectada.	Connected.
+Desconectada. Entre para o Prisma poder enviar.	Disconnected. Sign in so Prisma can upload.
+Importar cliente	Import client
+Entrar	Sign in
+Sair da conta	Sign out
+Sair da conta do Google?	Sign out of the Google account?
+O backup para até você entrar de novo. O que está no Drive fica lá.	Backup stops until you sign in again. What is on Drive stays there.
+O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup.	On Drive, Prisma only sees the files it uploaded itself, in the Prisma Backup folder.
+Arquivos ao mesmo tempo	Files at the same time
+Tamanho do pedaço	Chunk size
+Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.	Large files upload in chunks. Bigger is faster on a good network and uses more memory.
+Enviando: {} de {} arquivos	Uploading: {} of {} files
+Conferindo as pastas…	Checking the folders…
+Em espera. Última rodada: {}	Idle. Last run: {}
+Em espera.	Idle.
+{} de {} enviados	{} of {} uploaded
+conta do Google desconectada	Google account disconnected
+falta importar o cliente do Google	the Google client has not been imported
+rede: WinHTTP não abriu	network: WinHTTP did not open
+não consegui gravar o índice	could not save the index
+o arquivo não para de mudar	the file keeps changing
+porta local: {}	local port: {}
+não consegui abrir o navegador	could not open the browser
+o login não voltou em 5 minutos	sign-in did not come back within 5 minutes
+login recusado ({})	sign-in refused ({})
+login: {} ({})	sign-in: {} ({})
+o Google não mandou o refresh token	Google did not send the refresh token
+não consegui gravar no Gerenciador de Credenciais	could not save to Credential Manager
+resposta sem token	response without a token
+o Drive está cheio	Drive is full
+limite diário de envio do Google (750 GB)	Google's daily upload limit (750 GB)
+Drive não deu o endereço do envio	Drive did not give the upload address
+Drive não deu o id da pasta	Drive did not give the folder id
+o hash no Drive não confere com o do PC	the hash on Drive does not match the one on the PC
+a rede caiu várias vezes seguidas: {}	the network dropped several times in a row: {}
+o arquivo encurtou durante o envio	the file got shorter during the upload
+resposta grande demais	response too large
+rede: {} ({})	network: {} ({})
+pasta não encontrada	folder not found
+essa pasta já está no backup, ou dentro de outra que está	that folder is already in the backup, or inside one that is
+Não consegui ler o arquivo.	Could not read the file.
+Esse não é o JSON de um cliente "App para computador".	This is not the JSON of a "Desktop app" client.
+Não consegui gravar o cliente.	Could not save the client.
+Página Backup	Backup page

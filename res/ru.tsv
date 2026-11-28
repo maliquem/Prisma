@@ -3376,3 +3376,100 @@ Com o Prisma aberto, o Shift+Del nas pastas do Explorer apaga para sempre, mais 
 Não passa pela Lixeira e não tem como recuperar. Como administrador, passa por cima das permissões. O Del comum continua mandando para a Lixeira.	Минует Корзину, восстановить нельзя. От имени администратора обходит ограничения доступа. Обычный Del по-прежнему отправляет в Корзину.
 {} itens	Элементов: {}
 Não saiu tudo	Удалено не всё
+Sempre que tiver algo novo	Как только есть новое
+A cada algumas horas	Каждые несколько часов
+Todo mês	Каждый месяц
+No PC e no Drive	ПК и Drive
+Só no PC	Только ПК
+Só no Drive	Только Drive
+Para enviar	К отправке
+Cliente importado	Клиент импортирован
+Faltam {} h {} min	Осталось {} ч {} мин
+Faltam {} min {} s	Осталось {} мин {} с
+Faltam {} s	Осталось {} с
+Envia 10 segundos depois de uma mudança, e ao abrir o Prisma.	Отправляет через 10 секунд после изменения и при запуске Prisma.
+Envia só pelo botão Fazer agora.	Отправляет только по кнопке «Выполнить».
+Próximo envio: {}	Следующая отправка: {}
+Próximo envio: assim que der	Следующая отправка: как только получится
+Backup	Backup
+Envia as pastas que você escolher para o seu Google Drive.	Отправляет выбранные вами папки на ваш Google Drive.
+Fazer agora	Выполнить
+Conferindo pelo Drive	Проверка по Drive
+Olha no Drive o que está lá de verdade e envia o que falta.	Смотрит, что на самом деле есть на Drive, и отправляет недостающее.
+Estado	Состояние
+Regras e agenda	Правила и расписание
+Conta	Аккаунт
+Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Drive.	Добавьте папку, чтобы начать. Она попадёт в папку Prisma Backup на вашем Drive.
+Nenhuma pasta no backup ainda.	В Backup пока нет папок.
+Pasta ou disco ausente	Нет папки или диска
+Ainda não conferida	Ещё не проверена
+{} para enviar	К отправке: {}
+Nada para enviar	Отправлять нечего
+Só esta pasta	Только эта папка
+Fazer agora, só nesta pasta	Выполнить только для этой папки
+Procurar arquivo	Поиск файла
+A pasta ou o disco não está aqui. Nada é feito com ela até voltar.	Папки или диска здесь нет. С папкой ничего не делается, пока она не вернётся.
+O estado aparece depois da primeira conferência da pasta.	Состояние появится после первой проверки папки.
+Nenhum arquivo aqui.	Здесь нет файлов.
+Escreva um nome ou padrão	Введите имя или шаблон
+Use só o nome, sem barras nem |	Только имя, без косых черт и |
+Esse já está na lista	Это уже в списке
+O que fazer	Что делать
+Enviar o que é novo no PC	Отправлять новое на ПК
+Enviar o que mudou no PC	Отправлять изменённое на ПК
+Só envia: nada é apagado no PC nem no Drive.	Только отправка: ничего не удаляется ни на ПК, ни на Drive.
+Quando enviar	Когда отправлять
+Horas	Часы
+Não enviar	Не отправлять
+Nomes de arquivo ou pasta; * e ? valem qualquer coisa.	Имена файлов или папок; * и ? заменяют любые символы.
+Ex.: node_modules ou *.iso	Напр.: node_modules или *.iso
+Tirar do backup	Убрать из Backup
+Tirar esta pasta do backup?	Убрать эту папку из Backup?
+O Prisma para de enviar a pasta. O que já está no Drive fica lá, e nada muda no PC.	Prisma перестанет отправлять папку. То, что уже на Drive, останется там, а на ПК ничего не изменится.
+Conta do Google	Аккаунт Google
+Falta importar o cliente do Google: o arquivo JSON do app para computador.	Нужно импортировать клиент Google: JSON-файл приложения для ПК.
+Esperando o login no navegador…	Ожидание входа в браузере…
+Conectada.	Подключено.
+Desconectada. Entre para o Prisma poder enviar.	Отключено. Войдите, чтобы Prisma мог отправлять.
+Importar cliente	Импорт клиента
+Entrar	Войти
+Sair da conta	Выйти из аккаунта
+Sair da conta do Google?	Выйти из аккаунта Google?
+O backup para até você entrar de novo. O que está no Drive fica lá.	Backup остановится, пока вы снова не войдёте. То, что на Drive, останется там.
+O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup.	На Drive Prisma видит только файлы, которые отправил сам, в папке Prisma Backup.
+Arquivos ao mesmo tempo	Файлов одновременно
+Tamanho do pedaço	Размер фрагмента
+Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.	Большие файлы отправляются по фрагментам. Чем больше фрагмент, тем быстрее в хорошей сети, но расходуется больше памяти.
+Enviando: {} de {} arquivos	Отправка: {} из {} файлов
+Conferindo as pastas…	Проверка папок…
+Em espera. Última rodada: {}	Ожидание. Последний запуск: {}
+Em espera.	Ожидание.
+{} de {} enviados	Отправлено: {} из {}
+conta do Google desconectada	аккаунт Google отключён
+falta importar o cliente do Google	не импортирован клиент Google
+rede: WinHTTP não abriu	сеть: WinHTTP не открылся
+não consegui gravar o índice	не удалось сохранить индекс
+o arquivo não para de mudar	файл постоянно меняется
+porta local: {}	локальный порт: {}
+não consegui abrir o navegador	не удалось открыть браузер
+o login não voltou em 5 minutos	ответ о входе не пришёл за 5 минут
+login recusado ({})	вход отклонён ({})
+login: {} ({})	вход: {} ({})
+o Google não mandou o refresh token	Google не прислал refresh token
+não consegui gravar no Gerenciador de Credenciais	не удалось сохранить в диспетчере учётных данных
+resposta sem token	ответ без токена
+o Drive está cheio	Drive заполнен
+limite diário de envio do Google (750 GB)	суточный лимит отправки Google (750 ГБ)
+Drive não deu o endereço do envio	Drive не дал адрес отправки
+Drive não deu o id da pasta	Drive не дал id папки
+o hash no Drive não confere com o do PC	хеш на Drive не совпадает с хешем на ПК
+a rede caiu várias vezes seguidas: {}	сеть обрывалась несколько раз подряд: {}
+o arquivo encurtou durante o envio	файл стал короче во время отправки
+resposta grande demais	слишком большой ответ
+rede: {} ({})	сеть: {} ({})
+pasta não encontrada	папка не найдена
+essa pasta já está no backup, ou dentro de outra que está	эта папка уже в Backup или внутри папки, которая там есть
+Não consegui ler o arquivo.	Не удалось прочитать файл.
+Esse não é o JSON de um cliente "App para computador".	Это не JSON клиента типа "Приложение для ПК".
+Não consegui gravar o cliente.	Не удалось сохранить клиент.
+Página Backup	Страница «Backup»
