@@ -351,7 +351,13 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         cx += cw + 6.0;
     }
     let chips_h = cy + 46.0;
-    ui.begin_scroll("bk-rules", area, 390.0 + chips_h + f.excl.len() as f32 * 30.0);
+    // A rolagem pede a altura antes de desenhar: é a soma dos `y +=` abaixo, e os campos dependem da agenda.
+    let fields = match f.sched {
+        Schedule::Weekly(..) => 110.0,
+        Schedule::OnChange | Schedule::Manual => 0.0,
+        _ => 66.0,
+    };
+    ui.begin_scroll("bk-rules", area, 374.0 + chips_h + fields + f.excl.len() as f32 * 30.0);
     let mut y = area.y + 8.0;
     ui.c.text_raw(rect(x, y, w, 20.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
     y += 32.0;
