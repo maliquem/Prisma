@@ -424,6 +424,8 @@ pub struct App {
     pub disk_sel: usize,
     pub health: disks::HealthMap,
     pub nets: Vec<nets::Net>,
+    /// Leitura de discos e redes em segundo plano para a página Discos e redes; existe enquanto corre.
+    pub disk_load: Option<Arc<Mutex<Option<(Vec<disks::Disk>, Vec<nets::Net>)>>>>,
     pub tw_tab: u8,
     /// Aba de Configurações: 0 Geral, 1 Funções.
     pub adj_tab: usize,
@@ -678,6 +680,7 @@ pub fn start(background: bool) {
             disk_sel: 0,
             health: Default::default(),
             nets: Vec::new(),
+            disk_load: None,
             tw_tab: 0,
             adj_tab: 0,
             tw_layers: Vec::new(),
@@ -1982,12 +1985,43 @@ impl App {
 
     fn load_disks(&mut self) {
         if self.disks.is_empty() {
-            self.disks = disks::list();
-            self.nets = nets::list();
-            if self.health.lock().unwrap().is_empty() {
-                disks::spawn_health(&self.disks, self.health.clone());
-            }
+            self.disk_load = None;
+            self.got_disks(disks::list(), nets::list());
         }
+    }
+
+    fn got_disks(&mut self, list: Vec<disks::Disk>, net: Vec<nets::Net>) {
+        self.disks = list;
+        self.nets = net;
+        if self.health.lock().unwrap().is_empty() {
+            disks::spawn_health(&self.disks, self.health.clone());
+        }
+    }
+
+    /// Como `load_disks`, sem prender a janela: um disco acordando não congela a página Discos e redes,
+    /// que mostra o carregamento enquanto `disk_load` existe. Chamada de novo, pega o resultado.
+    /// shortcut: num PC sem disco nenhum a lista fica vazia e cada refresh lê de novo (como antes, agora fora da janela).
+    pub fn load_disks_bg(&mut self) {
+        if !self.disks.is_empty() {
+            return;
+        }
+        let Some(slot) = &self.disk_load else {
+            let slot = Arc::new(Mutex::new(None));
+            self.disk_load = Some(slot.clone());
+            let window = self.main.as_ref().map_or(0, |m| m.hwnd.0 as isize);
+            let _ = std::thread::Builder::new().name("discos".into()).spawn(move || {
+                *slot.lock().unwrap() = Some((disks::list(), nets::list()));
+                if window != 0 {
+                    unsafe {
+                        let _ = InvalidateRect(Some(HWND(window as *mut _)), None, false);
+                    }
+                }
+            });
+            return;
+        };
+        let Some((list, net)) = slot.lock().unwrap().take() else { return };
+        self.disk_load = None;
+        self.got_disks(list, net);
     }
 
     pub fn go(&mut self, page: Page) {
@@ -4229,7 +4263,7 @@ impl App {
             }
             Page::Services => self.services = services::list(),
             Page::Storage => {
-                self.load_disks();
+                self.load_disks_bg();
                 disks::sample(&mut self.disks);
                 nets::sample(&mut self.nets);
             }
@@ -5474,6 +5508,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 a.exe_paths.clear();
                 a.disks = Vec::new();
                 a.nets = Vec::new();
+                a.disk_load = None;
                 a.scan_progress.cancel.store(true, Ordering::Relaxed);
                 *a.scan.lock().unwrap() = None;
                 a.scan_at = None;

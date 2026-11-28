@@ -155,6 +155,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if ui.segment("st-tab", a.right() - 28.0 - Ui::segment_width(&TABS), 30.0, 36.0, &TABS, &mut tab) {
         app.store_tab = tab as u8;
     }
+    // Só recolhe a leitura que o refresh disparou: sem disco nenhum, chamar sempre leria a cada quadro.
+    if app.disk_load.is_some() {
+        app.load_disks_bg();
+    }
+    if app.disk_load.is_some() {
+        ui.c.text(rect(a.x + 28.0, 100.0, 400.0, 24.0), "Lendo os discos e as redes…", 14.0, MUTED, Align::Left, Weight::Regular);
+        return;
+    }
     if app.store_tab == 0 {
         draw_disks(ui, app, a);
     } else {
