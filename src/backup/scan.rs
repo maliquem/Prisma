@@ -56,7 +56,10 @@ pub fn scan(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Vec<Local>> {
             let name = String::from_utf16_lossy(&d.cFileName[..len]);
             let attr = d.dwFileAttributes;
             let link = attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && matches!(d.dwReserved0, MOUNT_POINT | SYMLINK);
-            if name != "." && name != ".." && !link {
+            // shortcut: arquivo "só online" (OneDrive e afins) fica fora em silêncio, porque ler baixaria tudo;
+            // mostrar na tela quando ela pedir.
+            let online = attr & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0;
+            if name != "." && name != ".." && !link && !online {
                 let rel = if dir.is_empty() { name } else { format!("{dir}\\{name}") };
                 if !skip(&rel) {
                     if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
@@ -91,7 +94,9 @@ pub fn stat(p: &Path) -> Option<(u64, u64)> {
 /// shortcut: a thread de uma pasta tirada da lista só sai na próxima mudança nela (ou no próximo minuto, se
 /// ausente); a alça aberta segura a remoção segura de um pendrive. Trocar por E/S sobreposta e
 /// `RegisterDeviceNotification` quando incomodar.
-pub fn watch(root: PathBuf, alive: impl Fn() -> bool, changed: impl Fn()) {
+/// Mudanças em caminhos que `skip` recusa (a pasta de dados do Prisma) não contam: senão a gravação do índice
+/// acordaria a vigia e daria uma rodada atrás da outra.
+pub fn watch(root: PathBuf, alive: impl Fn() -> bool, skip: impl Fn(&str) -> bool, changed: impl Fn()) {
     while alive() {
         let h = unsafe {
             CreateFileW(
@@ -116,7 +121,10 @@ pub fn watch(root: PathBuf, alive: impl Fn() -> bool, changed: impl Fn()) {
             if ok.is_err() || !alive() {
                 break;
             }
-            changed();
+            // got 0: o buffer transbordou e não diz o que mudou; conta como mudança.
+            if got == 0 || names(&buf, got as usize).iter().any(|n| !skip(n)) {
+                changed();
+            }
         }
         unsafe {
             let _ = CloseHandle(h);
@@ -126,6 +134,24 @@ pub fn watch(root: PathBuf, alive: impl Fn() -> bool, changed: impl Fn()) {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
     }
+}
+
+/// Caminhos relativos de um lote de `FILE_NOTIFY_INFORMATION` (`got` bytes de `buf`).
+fn names(buf: &[u32], got: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 12 <= got {
+        // Cada registro começa alinhado a 4 bytes: próximo (bytes), ação, tamanho do nome (bytes), nome UTF-16.
+        let w = at / 4;
+        let (next, len) = (buf[w] as usize, buf[w + 2] as usize);
+        let units = unsafe { std::slice::from_raw_parts((buf.as_ptr().add(w + 3)) as *const u16, (len / 2).min((got - at - 12) / 2)) };
+        out.push(String::from_utf16_lossy(units));
+        if next == 0 {
+            break;
+        }
+        at += next;
+    }
+    out
 }
 
 #[cfg(test)]

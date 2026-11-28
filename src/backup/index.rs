@@ -58,13 +58,6 @@ impl Index {
         }
         out
     }
-
-    /// Grava num arquivo ao lado e troca: uma queda no meio não deixa o índice pela metade.
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let tmp = path.with_extension("idx.new");
-        std::fs::write(&tmp, self.text())?;
-        std::fs::rename(&tmp, path)
-    }
 }
 
 #[cfg(test)]
@@ -79,10 +72,7 @@ mod tests {
         ix.files.insert("Fotos 2024\\a b.jpg".into(), Entry { size: 12, mtime: 133_000_000_000_000_000, sha: "ab".repeat(32), id: "x1".into() });
         ix.files.insert("ç.txt".into(), Entry { size: 0, mtime: 0, sha: String::new(), id: "x2".into() });
         assert_eq!(Index::parse(&ix.text()), ix);
-        let p = std::env::temp_dir().join(format!("prisma-backup-ix-{}.idx", std::process::id()));
-        ix.save(&p).unwrap();
-        assert_eq!(Index::load(&p), ix);
-        let _ = std::fs::remove_file(&p);
+        assert_eq!(Index::load(Path::new("nao existe.idx")), Index::default());
         assert_eq!(hex(&[0, 255, 16]), "00ff10");
     }
 }

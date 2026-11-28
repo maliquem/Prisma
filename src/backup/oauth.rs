@@ -55,7 +55,7 @@ pub fn import_client(src: &Path) -> Result<(), &'static str> {
     std::fs::write(&dst, text).map_err(|_| "Não consegui gravar o cliente.")
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub(super) fn random<const N: usize>() -> [u8; N] {
     use windows::Win32::Security::Cryptography::*;
     let mut b = [0u8; N];
     let st = unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };

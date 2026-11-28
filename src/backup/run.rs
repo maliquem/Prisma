@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -31,6 +31,8 @@ pub fn fit_chunk(bytes: u64) -> u64 {
 }
 
 /// Estado de uma pasta para a tela, do último plano.
+/// shortcut: varredura, índice e esta lista ficam inteiros na memória, O(arquivos) (+20 MB medidos com 5.000);
+/// passar para um índice ordenado em disco se uma pasta passar de ~200 mil arquivos.
 #[derive(Clone, Default)]
 pub struct View {
     pub absent: bool,
@@ -84,6 +86,12 @@ struct Wake {
     dirty: HashMap<u32, Instant>,
 }
 
+/// `rel` é `dir` ou fica dentro dele (caminhos relativos com `\`, sem diferença de maiúsculas).
+fn inside(rel: &str, dir: &str) -> bool {
+    let (rel, dir) = (rel.to_lowercase(), dir.to_lowercase());
+    rel == dir || rel.starts_with(&format!("{dir}\\"))
+}
+
 pub struct Engine {
     pub dir: PathBuf,
     top: String,
@@ -91,6 +99,8 @@ pub struct Engine {
     pub threads: AtomicUsize,
     pub chunk: AtomicU64,
     pub paused: AtomicBool,
+    /// Próximo id de pasta. Nunca reaproveita: uma rodada ou vigia da pasta tirada não pega a nova.
+    pub next_id: AtomicU32,
     views: Mutex<HashMap<u32, View>>,
     running: AtomicBool,
     stop: AtomicBool,
@@ -128,6 +138,7 @@ impl Engine {
             threads: AtomicUsize::new(DEFAULT_THREADS),
             chunk: AtomicU64::new(DEFAULT_CHUNK),
             paused: AtomicBool::new(false),
+            next_id: AtomicU32::new(1),
             views: Mutex::default(),
             running: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -153,6 +164,17 @@ impl Engine {
 
     pub fn view(&self, id: u32) -> Option<View> {
         self.views.lock().unwrap().get(&id).cloned()
+    }
+
+    /// (ausente, contagens por estado na ordem de `Status`) sem copiar a lista: a tela chama isto toda hora.
+    pub fn counts(&self, id: u32) -> Option<(bool, [usize; 4])> {
+        let views = self.views.lock().unwrap();
+        let v = views.get(&id)?;
+        let mut n = [0; 4];
+        for i in &v.items {
+            n[i.status as usize] += 1;
+        }
+        Some((v.absent, n))
     }
 
     pub fn forget_view(&self, id: u32) {
@@ -223,7 +245,7 @@ impl Engine {
         self.cv.notify_all();
     }
 
-    /// `folders.tsv`: `opts<TAB>threads<TAB>chunk` e uma linha por pasta,
+    /// `folders.tsv`: `opts<TAB>threads<TAB>chunk<TAB>próximo id` e uma linha por pasta,
     /// `folder<TAB>id<TAB>raiz<TAB>nome<TAB>regras<TAB>agenda<TAB>última rodada<TAB>exclusões com |`.
     pub fn load_folders(&self) {
         let text = std::fs::read_to_string(self.dir.join("folders.tsv")).unwrap_or_default();
@@ -231,9 +253,10 @@ impl Engine {
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
-                ["opts", t, c] => {
+                ["opts", t, c, n @ ..] => {
                     self.threads.store(t.parse().unwrap_or(DEFAULT_THREADS).clamp(1, 16), Relaxed);
                     self.chunk.store(fit_chunk(c.parse().unwrap_or(DEFAULT_CHUNK)), Relaxed);
+                    self.next_id.fetch_max(n.first().and_then(|n| n.parse().ok()).unwrap_or(1), Relaxed);
                 }
                 ["folder", id, root, name, rules, sched, last, excl] => {
                     let Ok(id) = id.parse() else { continue };
@@ -243,11 +266,12 @@ impl Engine {
                 _ => {}
             }
         }
+        self.next_id.fetch_max(out.iter().map(|f| f.id + 1).max().unwrap_or(1), Relaxed);
         *self.folders.lock().unwrap() = out;
     }
 
     pub fn save_folders(&self) {
-        let mut out = format!("opts\t{}\t{}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed));
+        let mut out = format!("opts\t{}\t{}\t{}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed), self.next_id.load(Relaxed));
         for f in self.folders.lock().unwrap().iter() {
             out += &format!("folder\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
         }
@@ -291,10 +315,16 @@ impl Engine {
         let mut opening = true;
         // Depois de uma rodada que não conseguiu enviar (sem login, sem rede), só um pedido dela roda antes disto.
         let mut quiet: Option<Instant> = None;
+        // Pastas da rodada que caiu (rede, Drive): voltam quando o silêncio acaba, mesmo sem mudança nova.
+        let mut retry: HashSet<u32> = HashSet::new();
         loop {
             let (due, check) = {
                 let mut w = self.wake.lock().unwrap();
                 loop {
+                    if quiet.is_some_and(|t| Instant::now() >= t) {
+                        quiet = None;
+                        w.ids.extend(retry.drain());
+                    }
                     let asked = w.all || !w.ids.is_empty();
                     if asked || quiet.is_none_or(|t| Instant::now() >= t) {
                         let due = self.due(&mut w, opening, copylist::now());
@@ -311,6 +341,8 @@ impl Engine {
             let drive = if oauth::has_client() && oauth::logged_in() { self.drive() } else { None };
             let s = self.round(drive.as_deref().map(|d| d as &dyn Provider), check, Some(&due));
             quiet = s.problem.is_some().then(|| Instant::now() + Duration::from_secs(300));
+            // Sem login não adianta tentar de novo sozinho: espera o login ou um pedido.
+            retry = if s.problem.is_some() && drive.is_some() { due.clone() } else { HashSet::new() };
             if s.problem.is_none() && drive.is_some() {
                 let now = copylist::now();
                 self.folders.lock().unwrap().iter_mut().filter(|f| due.contains(&f.id)).for_each(|f| f.last = now);
@@ -328,7 +360,9 @@ impl Engine {
             let me = self.clone();
             let _ = std::thread::Builder::new().name("backup-vigia".into()).spawn(move || {
                 let alive = || me.folders.lock().unwrap().iter().any(|g| g.id == f.id && g.root == f.root);
-                scan::watch(f.root.clone(), alive, || me.dirty(f.id));
+                let own = me.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
+                let skip = |rel: &str| own.as_deref().is_some_and(|o| inside(rel, o));
+                scan::watch(f.root.clone(), alive, skip, || me.dirty(f.id));
                 me.watched.lock().unwrap().remove(&f.id);
             });
         }
@@ -379,7 +413,7 @@ impl Engine {
         let ix = Index::load(&self.idx_path(f.id));
         // A pasta de dados do Prisma dentro de uma pasta do backup: o índice mudaria a cada rodada.
         let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
-        let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| rel == o || rel.starts_with(&format!("{o}\\")));
+        let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| inside(rel, o));
         let disk = scan::scan(&f.root, &skip);
         Work { f, ix: Mutex::new(ix), disk, mk: Mutex::new(()), saved: Mutex::new(Instant::now()) }
     }
@@ -559,7 +593,7 @@ impl Engine {
         let parent = match self.ensure_dir(pv, w, dir) {
             Ok(p) => p,
             Err(e) => {
-                self.error(&shown, &e);
+                self.trouble(w, &shown, &e);
                 finish(0);
                 return None;
             }
@@ -607,14 +641,24 @@ impl Engine {
             }
             Err(e) => {
                 undo();
-                if e == oauth::NEED_LOGIN {
-                    self.fail(&e);
-                } else {
-                    self.error(&shown, if e == CHANGED { "o arquivo não para de mudar" } else { &e });
-                }
+                self.trouble(w, &shown, if e == CHANGED { "o arquivo não para de mudar" } else { &e });
                 finish(0);
                 None
             }
+        }
+    }
+
+    /// Erro de um arquivo. Sem login, sem rede ou item sumido no Drive param a rodada (o `serve` tenta de novo);
+    /// o resto fica na lista de erros e a rodada segue.
+    fn trouble(&self, w: &Work, shown: &str, e: &str) {
+        if e.starts_with("Drive 404") {
+            // Pasta ou arquivo apagado de vez no Drive: a próxima rodada refaz os ids pelo Drive (`reconcile`).
+            w.ix.lock().unwrap().dirs.remove("");
+        }
+        if e == oauth::NEED_LOGIN || e.starts_with("rede") || e.starts_with("a rede caiu") || e.starts_with("Drive 404") {
+            self.fail(e);
+        } else {
+            self.error(shown, e);
         }
     }
 }
@@ -688,6 +732,30 @@ mod tests {
         let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
         e.folders.lock().unwrap().push(Folder { id: 1, root: root.clone(), name: "Pasta".into(), rules: Rules::default(), excl, sched: Schedule::OnChange, last: 0 });
         (base, e)
+    }
+
+    #[test]
+    fn quem_roda() {
+        let e = Engine::new(std::env::temp_dir().join("prisma-backup-due"), "T");
+        let f = |id, sched, last| Folder { id, root: PathBuf::new(), name: String::new(), rules: Rules::default(), excl: vec![], sched, last };
+        let (now, old) = (1 + 10 * 1440, Instant::now().checked_sub(SETTLE + Duration::from_secs(1)).unwrap());
+        *e.folders.lock().unwrap() = vec![f(1, Schedule::OnChange, 0), f(2, Schedule::Manual, 0), f(3, Schedule::Daily(0), 1), f(4, Schedule::OnChange, 0)];
+        let sorted = |s: HashSet<u32>| {
+            let mut v: Vec<_> = s.into_iter().collect();
+            v.sort();
+            v
+        };
+        // Mudança assentada roda a de "sempre que mudar"; a manual nunca roda sozinha; a diária atrasada roda.
+        let mut w = Wake { dirty: HashMap::from([(1, old), (2, old), (4, Instant::now())]), ..Default::default() };
+        assert_eq!(sorted(e.due(&mut w, false, now)), [1, 3]);
+        assert_eq!(w.dirty.keys().collect::<Vec<_>>(), [&4]);
+        // Ao abrir: todas as de "sempre que mudar".
+        assert_eq!(sorted(e.due(&mut Wake::default(), true, now)), [1, 3, 4]);
+        // "Fazer agora": todas; pedido de pasta que já saiu da lista some.
+        let mut w = Wake { all: true, ids: HashSet::from([2, 99]), ..Default::default() };
+        assert_eq!(sorted(e.due(&mut w, false, 2)), [1, 2, 3, 4]);
+        assert!(!w.all && w.ids.is_empty());
+        assert_eq!(sorted(e.due(&mut Wake { ids: HashSet::from([2]), ..Default::default() }, false, 2)), [2]);
     }
 
     fn count(e: &Engine, st: Status) -> usize {

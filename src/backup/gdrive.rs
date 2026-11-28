@@ -121,7 +121,8 @@ impl Drive {
     /// Arquivo pequeno: metadados e conteúdo num pedido só. O arquivo vai do disco para o WinHTTP pelo buffer
     /// do `send` (RAM fixa por thread), sem passar inteiro pela memória.
     fn multipart(&self, up: &Up, ctl: &Ctl) -> Result<(Remote, [u8; 32]), String> {
-        let b = "prisma_backup_parte";
+        // Fronteira sorteada: um arquivo que contenha um texto fixo cortaria o envio no meio.
+        let b = format!("prisma_{}", super::index::hex(&oauth::random::<12>()));
         let head = format!("--{b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{b}\r\nContent-Type: application/octet-stream\r\n\r\n", self.meta(up)).into_bytes();
         let tail = format!("\r\n--{b}--").into_bytes();
         let (verb, url) = match up.id {

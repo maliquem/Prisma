@@ -8,7 +8,7 @@
 //!   `sys::copylist::now`; `sys::copylist::civil` dá data e hora).
 //! - Estado: `snapshot()` (contagem por pasta: no PC e no Drive / só no PC / só no Drive / pendente, e o
 //!   progresso: MB/s, arquivos, ETA, erros com motivo), `items(id, filtro, texto)` para a lista filtrável.
-//! - Ações: `run_now()` ("Fazer agora"), `check()` ("Conferir": refaz o índice pelo Drive), `pause(bool)`,
+//! - Ações: `run_now()` ("Fazer agora"), `run_folder(id)` (só uma pasta), `check()` ("Conferir": refaz o índice pelo Drive), `pause(bool)`,
 //!   `set_threads(1..=16)`, `set_chunk_mb(n)` (vira múltiplo de 256 KiB).
 //!
 //! O motor começa com `start()` (no `app::start`): roda ao abrir, quando a agenda de uma pasta manda e, nas
@@ -133,7 +133,7 @@ pub fn add(root: &Path) -> Result<u32, &'static str> {
             }
             name = format!("{base} ({n})");
         }
-        let id = list.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        let id = e.next_id.fetch_add(1, Relaxed);
         let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
         list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched: Schedule::default(), last: 0 });
         id
@@ -159,7 +159,10 @@ fn change(id: u32, f: impl FnOnce(&mut Folder)) {
         f(x);
     }
     e.save_folders();
-    e.kick_one(id);
+    // Agendada ou "só manual": a mudança vale na próxima rodada dela, sem enviar agora.
+    if e.folders.lock().unwrap().iter().any(|x| x.id == id && x.sched == Schedule::OnChange) {
+        e.kick_one(id);
+    }
 }
 
 pub fn set_rules(id: u32, rules: Rules) {
@@ -167,7 +170,8 @@ pub fn set_rules(id: u32, rules: Rules) {
 }
 
 pub fn set_excl(id: u32, excl: Vec<String>) {
-    change(id, |f| f.excl = excl);
+    // TAB, quebra de linha e `|` quebrariam a linha da pasta em `folders.tsv`.
+    change(id, |f| f.excl = excl.into_iter().filter(|x| !x.is_empty() && !x.contains(['\t', '\n', '\r', '|'])).collect());
 }
 
 /// Troca a agenda; o próximo horário conta a partir de agora.
@@ -189,15 +193,15 @@ pub fn snapshot() -> Snapshot {
     let folders = folders()
         .into_iter()
         .map(|f| {
-            let v = e.view(f.id);
-            let n = |s: Status| v.as_ref().map_or(0, |v| v.items.iter().filter(|i| i.status == s).count());
+            let v = e.counts(f.id);
+            let [both, local_only, remote_only, pending] = v.map_or([0; 4], |v| v.1);
             FolderView {
                 id: f.id,
-                absent: v.as_ref().is_some_and(|v| v.absent),
-                both: n(Status::Both),
-                local_only: n(Status::LocalOnly),
-                remote_only: n(Status::RemoteOnly),
-                pending: n(Status::Pending),
+                absent: v.is_some_and(|v| v.0),
+                both,
+                local_only,
+                remote_only,
+                pending,
                 scanned: v.is_some(),
                 next: f.sched.next(f.last),
                 sched: f.sched,
@@ -227,6 +231,11 @@ pub fn items(id: u32, filter: Option<Status>, text: &str) -> Vec<Item> {
 
 pub fn run_now() {
     engine().kick(false);
+}
+
+/// "Fazer agora" de uma pasta só.
+pub fn run_folder(id: u32) {
+    engine().kick_one(id);
 }
 
 pub fn check() {
@@ -268,6 +277,10 @@ pub fn login() {
     }
     *LOGIN_ERROR.lock().unwrap() = None;
     std::thread::spawn(|| {
+        // O navegador abre por ShellExecute, que pede COM na thread.
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
         let res = match engine().drive() {
             Some(d) => oauth::login(d.http(), crate::report::open_url),
             None => Err("rede: WinHTTP não abriu".into()),
