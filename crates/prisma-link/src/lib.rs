@@ -13,7 +13,7 @@ mod server;
 pub use frame::{read_frame, write_frame};
 pub use proto::{
     AudioDevice, Capabilities, Controller, FpsLimit, GameInvite, HdrMode, InviteState, MeterView, NvidiaKind, NvidiaSetting, NvidiaValue, OptionValue, Page,
-    PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveState, SaveTarget, ShareMode, SteamMode, StoreGame,
+    PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveState, SaveTarget, ShareMode, StateFrom, SteamMode, StoreGame,
     VolumeChange,
 };
 
@@ -115,6 +115,8 @@ pub mod cap {
     /// Backup de saves no Google Drive: `SaveBackup`, `SaveSync`, `SaveSlots`, `SaveRestore`, `SaveSlotEdit`, `SaveConfig`,
     /// `SaveStatus` (contrato em `docs/PLANO_BACKUP.md` 5.5.5 do Prisma).
     pub const SAVES: &str = "saves";
+    /// `Request::SaveDownload` (baixar o .zip de um slot para uma pasta).
+    pub const SAVES_DOWNLOAD: &str = "saves.download";
 }
 
 /// Códigos estáveis de `Reply::Failed`.

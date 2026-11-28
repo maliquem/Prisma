@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 
-use prisma_link::{fail, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveState, SaveTarget, SteamMode};
+use prisma_link::{fail, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveState, SaveTarget, StateFrom, SteamMode};
 use serde::{Deserialize, Serialize};
 
 use super::gdrive::rfc3339;
@@ -29,6 +29,8 @@ const BEFORE: &str = " (antes de restaurar)";
 const MANIFEST: &str = "prisma-slot.json";
 /// N de slots, um só para todos os PCs (decisão dela): `Game Saves/prisma-saves.json`.
 const SHARED: &str = "prisma-saves.json";
+/// `Emuladores/<nome>/prisma-emu.json` (fora de `saves` e `states`): `StateFrom` dos últimos save states.
+const EMU_META: &str = "prisma-emu.json";
 /// Trabalhos com resultado guardado para o `SaveStatus`.
 const KEPT_JOBS: usize = 32;
 
@@ -362,6 +364,11 @@ fn sort_slots(v: &mut [Slot]) {
 
 /// Slots que saem (para a lixeira), já na ordem do mais novo: os comuns além de `keep`, e os "antes de
 /// restaurar" além de `keep` deles. Os fixos ficam fora da conta e nunca saem.
+/// `<pasta>\<stem>.zip`, ou ` (2)`, ` (3)`... quando o nome já existe (nunca grava por cima).
+fn free_path(dir: &Path, stem: &str) -> PathBuf {
+    (1..).map(|n| dir.join(if n == 1 { format!("{stem}.zip") } else { format!("{stem} ({n}).zip") })).find(|p| !p.exists()).unwrap()
+}
+
 fn prune(sorted: &[Slot], keep: u32) -> Vec<&Slot> {
     let keep = keep.max(1) as usize;
     let normal = sorted.iter().filter(|s| !s.before && !s.pinned).skip(keep);
@@ -899,6 +906,20 @@ impl Saves {
         Ok(link_slot(&s, cur.as_deref()))
     }
 
+    /// Baixa o .zip do slot para a pasta `dest`, como `<jogo> - <slot>.zip`. Devolve o caminho do arquivo.
+    pub fn download_slot(&self, pv: &dyn Provider, name: &str, slot: &str, dest: &str) -> Res<String> {
+        let dir = Path::new(dest);
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err((fail::INVALID, format!("pasta {dest} não existe")));
+        }
+        let folder = self.folder(pv, &[PC_DIR, name], false)?.ok_or((fail::NOT_FOUND, "o jogo não tem slots no Drive".to_string()))?;
+        let s = self.slots(pv, &folder)?.into_iter().find(|s| s.name == slot).ok_or((fail::NOT_FOUND, format!("slot {slot} não está no Drive")))?;
+        let clean = crate::sys::eq::clean_name;
+        let path = free_path(dir, &format!("{} - {}", clean(name), clean(s.name.trim_end_matches(".zip"))));
+        pv.download(&s.id, &path).map_err(|e| if e.starts_with("gravação") { disk_err(e) } else { drive_err(e) })?;
+        Ok(path.display().to_string())
+    }
+
     /// Põe o slot no lugar do save. Antes, o estado atual vira um slot "antes de restaurar" (se já não existe
     /// um slot igual). Devolve esse slot.
     /// Modo `Together`: antes desliga a nuvem da Steam do jogo (senão ela traz o save dela de volta); `relink`
@@ -1035,7 +1056,7 @@ impl Saves {
     /// Antes de abrir o jogo.
     pub fn sync_game(&self, pv: &dyn Provider, g: &SaveGame) -> Res<SaveState> {
         self.remember(g);
-        let done = |slot| SaveState::Done { slot, files: 0, states: 0 };
+        let done = |slot| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None };
         if self.mode(g) == SteamMode::Together {
             // A Steam sincroniza; o Prisma nunca troca o save local sozinho.
             return Ok(done(None));
@@ -1082,8 +1103,9 @@ impl Saves {
     }
 
     /// Sobe (`up`) ou desce os arquivos do emulador que mudaram de um lado, pela data (o envio põe no Drive a
-    /// data do arquivo, então igual = mesmo arquivo). Devolve (arquivos, save states).
-    pub fn emu_sync(&self, pv: &dyn Provider, e: &SaveEmulator, up: bool) -> Res<(u32, u32)> {
+    /// data do arquivo, então igual = mesmo arquivo). Devolve (arquivos, save states, quem subiu os states por
+    /// último).
+    pub fn emu_sync(&self, pv: &dyn Provider, e: &SaveEmulator, up: bool) -> Res<(u32, u32, Option<StateFrom>)> {
         {
             let mut c = self.cfg.lock().unwrap();
             c.emus.entry(e.name.clone()).or_default().emu = e.clone();
@@ -1140,7 +1162,37 @@ impl Saves {
                 states += (kind == "states") as u32;
             }
         }
-        Ok((files, states))
+        // Só aviso: falha aqui não desfaz o que já subiu ou desceu.
+        let from = up.then(|| (states > 0).then(|| StateFrom { pc: self.pc.clone(), version: e.version.clone() })).flatten();
+        let from = self.state_from(pv, &e.name, from).unwrap_or_else(|(c, r)| {
+            crate::config::log(&format!("saves: {c}: {EMU_META}: {r}"));
+            None
+        });
+        Ok((files, states, from))
+    }
+
+    /// Lê `EMU_META` do emulador ou, com `set`, grava. Ilegível: `None`.
+    fn state_from(&self, pv: &dyn Provider, name: &str, set: Option<StateFrom>) -> Res<Option<StateFrom>> {
+        let Some(folder) = self.folder(pv, &[EMU_DIR, name], set.is_some())? else { return Ok(None) };
+        let old = pv.list(&folder).map_err(drive_err)?.into_iter().find(|r| !r.dir && r.name == EMU_META);
+        let _ = std::fs::create_dir_all(self.dir.join("tmp"));
+        let tmp = self.dir.join("tmp").join(EMU_META);
+        let res = match &set {
+            None => match &old {
+                None => return Ok(None),
+                Some(r) => pv.download(&r.id, &tmp),
+            },
+            Some(f) => {
+                std::fs::write(&tmp, serde_json::to_vec_pretty(f).unwrap_or_default()).map_err(disk_err)?;
+                let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                let up = Up { path: &tmp, name: EMU_META, parent: &folder, id: old.as_ref().map(|r| r.id.as_str()), size, mtime: now_ft(), digest: None };
+                pv.upload(&up, &Ctl { sent: &|_| {}, hold: &|| {} }).map(|_| ())
+            }
+        };
+        let read = std::fs::read(&tmp).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let _ = std::fs::remove_file(&tmp);
+        res.map_err(drive_err)?;
+        Ok(set.or(read))
     }
 
     // ---------- configuração ----------
@@ -1385,6 +1437,8 @@ enum Job {
     Edit(String, String, Option<String>, Option<bool>),
     /// N no Drive: jogo (None = o geral) e valor (None ou 0 = o jogo volta ao geral).
     Keep(Option<String>, Option<u32>),
+    /// Jogo, slot e pasta de destino.
+    Download(String, String, String),
 }
 
 impl Job {
@@ -1394,7 +1448,7 @@ impl Job {
             Job::Backup(_) => Some("backup"),
             Job::Sync(_) => Some("sync"),
             Job::Enable(_) => Some("enable"),
-            Job::Restore(..) | Job::Align(_) | Job::Edit(..) | Job::Keep(..) => None,
+            Job::Restore(..) | Job::Align(_) | Job::Edit(..) | Job::Keep(..) | Job::Download(..) => None,
         }
     }
 }
@@ -1421,13 +1475,14 @@ pub fn pc_name() -> String {
 }
 
 fn run(s: &Saves, pv: &dyn Provider, job: Job) -> SaveState {
-    let done = |slot| SaveState::Done { slot, files: 0, states: 0 };
+    let done = |slot| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None };
     let r = match job {
         Job::Backup(SaveTarget::Game(g)) => s.backup_game(pv, &g).map(done),
         Job::Sync(SaveTarget::Game(g)) => s.sync_game(pv, &g),
         Job::Backup(SaveTarget::Emulator(e)) | Job::Sync(SaveTarget::Emulator(e)) if e.name.is_empty() => Err((fail::INVALID, "emulador sem nome".into())),
-        Job::Backup(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, true).map(|(files, states)| SaveState::Done { slot: None, files, states }),
-        Job::Sync(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, false).map(|(files, states)| SaveState::Done { slot: None, files, states }),
+        Job::Backup(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, true).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from }),
+        Job::Sync(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, false).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from }),
+        Job::Download(game, slot, dest) => s.download_slot(pv, &game, &slot, &dest).map(|p| SaveState::Done { slot: None, files: 1, states: 0, path: Some(p), state_from: None }),
         Job::Restore(g, slot) => s.restore_game(pv, &g, &slot).map(done),
         Job::Enable(g) => s.enable(pv, &g).map(done),
         // Tenta todos; devolve a primeira falha (`steam_open` com a Steam aberta).
@@ -1512,6 +1567,10 @@ pub fn answer(req: &Request) -> Option<Reply> {
             let t = SaveTarget::Game(SaveGame { name: game.clone(), ..Default::default() });
             need(&t).unwrap_or_else(|| job_reply(submit(game, Job::Edit(game.clone(), slot.clone(), label.clone(), *pinned))))
         }
+        Request::SaveDownload { game, slot, dest } => {
+            let t = SaveTarget::Game(SaveGame { name: game.clone(), ..Default::default() });
+            need(&t).unwrap_or_else(|| job_reply(submit(game, Job::Download(game.clone(), slot.clone(), dest.clone()))))
+        }
         Request::SaveSlots { game } => {
             if !super::oauth::logged_in() {
                 return Some(refused(fail::NO_LOGIN, "conecte a conta do Google na página Backup do Prisma"));
@@ -1553,12 +1612,13 @@ pub fn answer(req: &Request) -> Option<Reply> {
 /// `--saves-pc=<nome>` (dois PCs: dois nomes na mesma máquina). O jogo falso guarda em
 /// `<pasta>\<pc>\jogo\save` (`<path-to-game>\save`), o emulador falso em `<pasta>\<pc>\emu\saves|states`;
 /// o Drive fica em `Prisma Backup Teste/Game Saves/`. Ações: `backup`, `slots`, `restore=<nome do slot>`,
-/// `sync`, `edit=<slot>|<nome>|<0|1>`, `emu-backup`, `emu-sync`, `steam=<cópia do sharedconfig.vdf>|<appid>`, `login2` (segundo login,
+/// `sync`, `edit=<slot>|<nome>|<0|1>`, `download=<slot>` (para `<pasta>\<pc>\baixados`), `emu-backup`, `emu-sync`, `steam=<cópia do sharedconfig.vdf>|<appid>`, `login2` (segundo login,
 /// guardado à parte) e `cruzado` (hipótese 5.5.6 entre os dois logins). Relatório em `<pasta>\relatorio.txt`.
 #[cfg(debug_assertions)]
 pub fn run_test(action: &str) -> i32 {
     let arg = |name: &str| std::env::args().find_map(|a| a.strip_prefix(name).map(str::to_string));
-    let root = PathBuf::from(arg("--saves-dir=").unwrap_or_else(|| crate::config::data_dir().join("backup").join("teste-saves").display().to_string()));
+    // Absoluta: o `scan` dos emuladores e o `dest` do download pedem caminho absoluto.
+    let root = std::path::absolute(arg("--saves-dir=").unwrap_or_else(|| crate::config::data_dir().join("backup").join("teste-saves").display().to_string())).unwrap_or_default();
     let pc = arg("--saves-pc=").unwrap_or_else(pc_name);
     let _ = std::fs::create_dir_all(&root);
     let t0 = std::time::Instant::now();
@@ -1589,7 +1649,7 @@ pub fn run_test(action: &str) -> i32 {
     }
     let s = Saves::new(root.join(&pc).join("estado"), &["Prisma Backup Teste", "Game Saves"], &pc);
     let game = SaveGame { name: "Jogo Falso".into(), paths: vec!["<path-to-game>\\save".into()], install_dir: root.join(&pc).join("jogo").display().to_string(), steam_appid: 0 };
-    let emu = SaveEmulator { name: "Emulador Falso".into(), saves: root.join(&pc).join("emu").join("saves").display().to_string(), states: root.join(&pc).join("emu").join("states").display().to_string() };
+    let emu = SaveEmulator { name: "Emulador Falso".into(), saves: root.join(&pc).join("emu").join("saves").display().to_string(), states: root.join(&pc).join("emu").join("states").display().to_string(), version: arg("--saves-emu-version=").unwrap_or_default() };
     let st = match action {
         "backup" => run(&s, &d, Job::Backup(SaveTarget::Game(game))),
         "sync" => run(&s, &d, Job::Sync(SaveTarget::Game(game))),
@@ -1613,6 +1673,11 @@ pub fn run_test(action: &str) -> i32 {
             s.remember(&game);
             let (geral, n) = a.split_once('=').map(|(k, v)| (k == "keep-geral", v.parse().ok())).unwrap_or_default();
             run(&s, &d, Job::Keep((!geral).then(|| game.name.clone()), n))
+        }
+        a if a.starts_with("download=") => {
+            let dest = root.join(&pc).join("baixados");
+            let _ = std::fs::create_dir_all(&dest);
+            run(&s, &d, Job::Download(game.name.clone(), a["download=".len()..].into(), dest.display().to_string()))
         }
         a => match (a.strip_prefix("restore="), a.strip_prefix("edit=")) {
             (Some(slot), _) => run(&s, &d, Job::Restore(game, slot.into())),
@@ -1944,5 +2009,17 @@ mod tests {
         assert!(t3.contains("\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"7\"\n"), "{t3}");
         assert_eq!(set_cloud(&t3, 7, false).unwrap(), t3);
         assert!(set_cloud("\"a\"\n{\n", 7, false).is_none(), "quebrado não muda");
+    }
+
+    #[test]
+    fn baixar_nunca_grava_por_cima() {
+        let dir = std::env::temp_dir().join(format!("prisma-saves-baixar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_path(&dir, "J - s"), dir.join("J - s.zip"));
+        std::fs::write(dir.join("J - s.zip"), b"1").unwrap();
+        std::fs::write(dir.join("J - s (2).zip"), b"2").unwrap();
+        assert_eq!(free_path(&dir, "J - s"), dir.join("J - s (3).zip"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

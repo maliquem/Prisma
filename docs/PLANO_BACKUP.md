@@ -235,7 +235,13 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - `SaveGame {name, paths, install_dir, steam_appid}`: `paths` na forma do PCGamingWiki; o Prisma resolve
     (`%VAR%`, `<path-to-game>` = `install_dir`, `<Steam-folder>`, `<username>`, `<user-id>` = a subpasta onde o
     resto existe, a mais nova, ou a única). `*`/`?` no último trecho = padrão de arquivos.
-  - `SaveEmulator {name, saves, states}`: pastas absolutas que o Launcher lê do config do emulador; vazio = sem.
+  - `SaveEmulator {name, saves, states, version?}`: pastas absolutas que o Launcher lê do config do emulador;
+    vazio = sem. `version`: a versão do emulador neste PC, como o Launcher mostra (mande sempre).
+  - Emulador: `done.state_from = {pc, version} | null` no `SaveSync` e no `SaveBackup`: quem subiu os save
+    states por último (`Emuladores/<nome>/prisma-emu.json`, gravado quando um backup sobe states). `null`:
+    nunca subiram, ou só por um Prisma antigo. O Launcher compara com a versão daqui e avisa antes de abrir
+    ("veio do NOTEBOOK, versão 2.0.2; aqui 2.0.3"). `version` vazio: o Launcher de lá não mandou. Falha ao ler
+    ou gravar o arquivo não falha o trabalho (fica `null` e vai para o log).
   - `SaveTarget`: `{"kind":"game", ...SaveGame}` ou `{"kind":"emulator", ...SaveEmulator}`.
   - `SaveBackup {target}` (fim da sessão) → `SaveJob`. Jogo: slot novo se o save mudou; emulador: sobe o que mudou.
   - `SaveSync {target}` (antes de abrir) → `SaveJob`; fim `done` (pode abrir; `slot` = o baixado ou `null`),
@@ -243,13 +249,17 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - `ask {local_changed, slot}`: ficar com o local = `SaveBackup`; ficar com o do Drive = `SaveRestore` com `slot.name`.
   - `SaveRestore {game, slot}` → `SaveJob`; `done.slot` = o "antes de restaurar" feito (ou `null`).
   - `SaveStatus {job}` → `SaveJob {job, state}`; perguntar a cada 0,5 s; `state` = `busy` | `done {slot, files,
-    states}` | `ask` | `failed {code, reason}` | `unknown` (id fora dos 32 guardados, ou o Prisma reabriu).
+    states, path?, state_from?}` | `ask` | `failed {code, reason}` | `unknown` (id fora dos 32 guardados, ou o Prisma reabriu).
   - Uma thread roda os trabalhos em ordem.
   - `SaveSlots {game}` → `SaveSlots {slots}` direto (a lista no Drive e o N, ~4 s); `SaveSlot {name, taken_at (Unix),
     pc, size, before_restore, same_as_local, label, pinned}`, o mais novo primeiro.
   - `SaveSlotEdit {game, slot, label?, pinned?}` → `SaveJob` (~2,5 s); `done.slot` = o slot mudado. `label: ""`
     apaga o nome; até 60 letras (`invalid`). Fica no Drive (nome na descrição do arquivo, fixo em
     `appProperties.pinned`; o `modifiedTime` não muda), vale em todos os PCs. Fixo: não conta nos N e nunca sai.
+  - `SaveDownload {game, slot, dest}` (cap `saves.download`) → `SaveJob`; `done.path` = o arquivo baixado.
+    `dest`: caminho absoluto de uma pasta que existe (senão `invalid`). Nome `<jogo> - <slot sem .zip>.zip`
+    (sem `<>:"/\|?*`); nome já usado ganha ` (2)`, ` (3)`..., nunca grava por cima. Só baixa: não mexe no
+    save nem nos slots. Disco cheio ou sem permissão: `failed`.
   - Pedidos iguais (backup, sync, ligar) do mesmo jogo, esperando na fila, viram o mesmo trabalho; o que já está
     rodando não junta (o save pode ter mudado de novo); restaurar e editar nunca juntam.
   - `SaveConfig {target?, on?, keep?, steam_mode?}` → `SaveConfig {pc, keep_default, steam_mode_default, on, keep,
@@ -271,6 +281,12 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - Códigos (`prisma_link::fail`): `no_login`, `drive`, `not_found` (sem save neste PC, ou o slot sumiu),
     `steam_open`, `invalid`, `failed`, `not_supported` (Steam não achada).
   - O Launcher pega o `prisma-link` do git por rev (`launcher-core/Cargo.toml:27`): subir a rev depois.
+  - Versão: o `Hello` responde `Capabilities {protocol, app_version, caps}`. O Launcher decide pelo `caps`, um
+    por recurso (`saves`, `saves.download`): sem a cap, esconde o recurso e avisa "atualize o Prisma" com o
+    `app_version`. Pedido que o Prisma não conhece fica sem resposta (o cliente espera até o tempo dele), então
+    nunca mandar sem a cap. `protocol` (hoje 1) só sobe numa mudança que quebra; diferente do do Launcher =
+    versões que não conversam: avisar e não mandar nada. Campos novos vêm com `#[serde(default)]`: um Launcher
+    velho ignora e um Prisma velho não manda.
 - Jogo aberto fora do Launcher: backup no fim da sessão continua se o Launcher vê o processo; a sincronização
   antes de abrir não acontece.
 
@@ -338,6 +354,11 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   ficou e o comum velho foi para a lixeira; o outro PC vê nome e fixo; a ordem não muda.
 - Emuladores: arquivos soltos; o envio põe a data do arquivo no `modifiedTime`; passa de lado o arquivo novo ou
   diferente (tamanho ou data), do lado mais novo.
+- `state_from` (pedido dela pela sessão do Launcher, 2026-11-28): o backup que sobe states grava `prisma-emu.json`
+  `{pc, version}`; os outros leem. Testado no Drive real: A sobe com 2.0.2, B desce e vê `{PC-A, 2.0.2}`; backup
+  sem state novo não troca o dono. Custa uma lista e um download a mais por trabalho de emulador (~1 s).
+- `SaveDownload` (mesmo pedido): testado no Drive real, slot de 15 MB em ~3 a 6 s; o segundo vira ` (2)`; slot
+  que não existe dá `not_found`; pasta relativa dá `invalid`.
 - Fora de S1: caminho de registro, manifest do Ludusavi, aba Saves (S3), Launcher (S2), medida da regravação do
   Steam ao fechar.
 

@@ -227,7 +227,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pinned: Option<bool>,
     },
-    /// Estado de um trabalho de `SaveBackup`, `SaveSync`, `SaveRestore`, `SaveSlotEdit` ou `SaveConfig` (`saves`). Responde
+    /// Baixa o .zip do slot para a pasta `dest` (caminho absoluto de uma pasta que existe), como
+    /// `<jogo> - <slot>.zip`; nome já usado ganha ` (2)`, ` (3)`... (`saves.download`). Responde `SaveJob`;
+    /// `done.path` é o arquivo baixado.
+    SaveDownload {
+        game: String,
+        slot: String,
+        dest: String,
+    },
+    /// Estado de um trabalho de `SaveBackup`, `SaveSync`, `SaveRestore`, `SaveSlotEdit`, `SaveDownload` ou `SaveConfig` (`saves`). Responde
     /// `SaveJob`. O Prisma guarda o resultado dos 32 trabalhos mais recentes.
     SaveStatus {
         job: u64,
@@ -410,6 +418,18 @@ pub struct SaveEmulator {
     pub saves: String,
     #[serde(default)]
     pub states: String,
+    /// Versão do emulador neste PC (como o launcher mostra); sobe junto com os save states (`state_from`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+}
+
+/// Quem subiu os save states do emulador para o Drive por último.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateFrom {
+    pub pc: String,
+    /// `SaveEmulator::version` daquele PC; vazio: o launcher de lá não mandou.
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,11 +487,19 @@ pub enum SaveState {
         files: u32,
         #[serde(default)]
         states: u32,
+        /// `SaveDownload`: o arquivo baixado.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// Emulador (`SaveSync` e `SaveBackup`): quem subiu os save states por último; `None`: nunca subiram
+        /// (ou só por um Prisma antigo). Versão diferente da daqui: avise antes de abrir.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_from: Option<StateFrom>,
     },
     /// Progresso nos dois lados: `local_changed` (segundos Unix) é a última mudança do save daqui, `slot` o
     /// mais novo do Drive, de outro PC.
     Ask { local_changed: u64, slot: SaveSlot },
-    /// `code` é um de `crate::fail`; `reason`, no idioma do Prisma, só para mostrar.
+    /// `code` é um de `crate::fail` (o launcher mostra o texto dele pelo `code`); `reason` é detalhe em
+    /// português, para o log.
     Failed { code: String, reason: String },
     /// Trabalho que o Prisma não conhece (id errado, ou saiu dos 32 guardados, ou o Prisma reabriu).
     #[serde(other)]
@@ -1218,7 +1246,7 @@ mod tests {
                 r#"{"type":"save_backup","target":{"kind":"game","name":"Jogo","paths":["%APPDATA%\\Jogo"],"install_dir":"","steam_appid":10}}"#,
             ),
             (
-                Request::SaveSync { target: SaveTarget::Emulator(SaveEmulator { name: "PCSX2".into(), saves: "C:\\m".into(), states: String::new() }) },
+                Request::SaveSync { target: SaveTarget::Emulator(SaveEmulator { name: "PCSX2".into(), saves: "C:\\m".into(), states: String::new(), version: String::new() }) },
                 r#"{"type":"save_sync","target":{"kind":"emulator","name":"PCSX2","saves":"C:\\m","states":""}}"#,
             ),
             (Request::SaveSlots { game: "Jogo".into() }, r#"{"type":"save_slots","game":"Jogo"}"#),
@@ -1226,6 +1254,7 @@ mod tests {
             (Request::SaveConfig { target: None, on: None, keep: None, steam_mode: Some(SteamMode::LauncherOnly) }, r#"{"type":"save_config","steam_mode":"launcher_only"}"#),
             (Request::SaveStatus { job: 3 }, r#"{"type":"save_status","job":3}"#),
             (Request::SaveSlotEdit { game: "Jogo".into(), slot: "s.zip".into(), label: Some(String::new()), pinned: None }, r#"{"type":"save_slot_edit","game":"Jogo","slot":"s.zip","label":""}"#),
+            (Request::SaveDownload { game: "Jogo".into(), slot: "s.zip".into(), dest: "D".into() }, r#"{"type":"save_download","game":"Jogo","slot":"s.zip","dest":"D"}"#),
         ];
         for (req, json) in cases {
             assert_eq!(serde_json::to_string(&req).unwrap(), json);
@@ -1237,7 +1266,12 @@ mod tests {
             (SaveState::Busy, r#"{"type":"save_job","job":7,"state":"busy"}"#),
             (SaveState::Failed { code: "drive".into(), reason: "x".into() }, r#"{"type":"save_job","job":7,"state":"failed","code":"drive","reason":"x"}"#),
             (SaveState::Ask { local_changed: 5, slot: slot.clone() }, r#"{"type":"save_job","job":7,"state":"ask","local_changed":5,"slot":{"name":"2026-11-28 10-00-00 - PC.zip","taken_at":1,"pc":"PC","size":2,"before_restore":false,"same_as_local":true,"label":"Chefe","pinned":true}}"#),
-            (SaveState::Done { slot: None, files: 2, states: 1 }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":2,"states":1}"#),
+            (SaveState::Done { slot: None, files: 2, states: 1, path: None, state_from: None }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":2,"states":1}"#),
+            (
+                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: Some(StateFrom { pc: "NOTEBOOK".into(), version: "2.0.2".into() }) },
+                r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"state_from":{"pc":"NOTEBOOK","version":"2.0.2"}}"#,
+            ),
+            (SaveState::Done { slot: None, files: 1, states: 0, path: Some("D/J - s.zip".into()), state_from: None }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":1,"states":0,"path":"D/J - s.zip"}"#),
         ] {
             let r = Reply::SaveJob { job: 7, state: st.clone() };
             assert_eq!(serde_json::to_string(&r).unwrap(), json);

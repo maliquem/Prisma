@@ -255,6 +255,7 @@ fn caps_with(nvidia: bool) -> Vec<String> {
         cap::CONTROLLERS_GUIDE,
         cap::CAPTURE_GAME_DIRS,
         cap::SAVES,
+        cap::SAVES_DOWNLOAD,
     ];
     if cfg!(feature = "stream") {
         caps.push(cap::SHARE_MODE);
@@ -659,6 +660,7 @@ impl App {
             | Request::SaveRestore { .. }
             | Request::SaveConfig { .. }
             | Request::SaveSlotEdit { .. }
+            | Request::SaveDownload { .. }
             | Request::SaveStatus { .. } => Outcome::Done,
         }
     }
