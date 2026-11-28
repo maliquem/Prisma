@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New Prisma logo: a triangle in three facets of blue, in the program icon, the taskbar and the sidebar. / Logo novo do Prisma: um triângulo em três faces de azul, no ícone do programa, na barra de tarefas e na barra lateral.
 - **Copies** with Prisma as administrator: copy lists (**Copy now**, scheduled, or **Copy again** in the history) now copy with your own permission, not the administrator's. The lists are saved in a folder any program on your account can change, so a harmful program could no longer use them to copy into Windows or Program Files through Prisma. Progress, the history and the end notice stay the same, and a scheduled list that could not start still tries again in the next minute. / **Cópias** com o Prisma como administrador: as listas de cópia (**Copiar agora**, agendadas ou **Copiar de novo** no histórico) agora copiam com a sua permissão, não com a de administrador. As listas ficam numa pasta que qualquer programa da sua conta altera, e um programa mal-intencionado não consegue mais usá-las para copiar para o Windows ou Arquivos de Programas pelo Prisma. Progresso, histórico e aviso de fim continuam iguais, e uma lista agendada que não abriu ainda tenta de novo no minuto seguinte.
 - **Copies** history: two copies that finish at the same time no longer lose one of the lines. / Histórico das **Cópias**: duas cópias que terminam ao mesmo tempo não perdem mais uma das linhas.
 

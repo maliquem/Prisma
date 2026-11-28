@@ -466,7 +466,7 @@ const KOFI_ICON: &[u8] = include_bytes!("../../res/kofi.bgra");
 pub const TITLE_H: f32 = 40.0;
 /// Largura de cada botão da janela (minimizar, maximizar, fechar) na barra de título.
 const CAP_W: f32 = 46.0;
-const LOGO: Icon = &[&[(12., 3.), (3., 20.), (21., 20.), (12., 3.)], &[(12., 3.), (12., 20.)]];
+const LOGO: Icon = &[&[(12., 3.), (3., 20.), (21., 20.), (12., 3.)], &[(12., 3.), (12., 14.5)], &[(3., 20.), (12., 14.5)], &[(21., 20.), (12., 14.5)]];
 const CLOSE_HOT: Color = rgb(0xc42b1c);
 
 /// Botão da janela sob `x`, `y` (em coordenadas da página: a barra de título fica entre `-TITLE_H`

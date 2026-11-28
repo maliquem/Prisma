@@ -114,3 +114,6 @@ def preview():
 for n, f in DIRS.items():
     build(n, f)
 preview()
+# Escolhida em 2026-11-28: B · Facetas. Vai para res/, de onde sai o prisma.ico (placa).
+for f in (OUT / "b-facetas").glob("*.svg"):
+    write(OUT.parent.parent / "res" / f.name, f.read_text(encoding="utf-8"))
