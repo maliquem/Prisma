@@ -2005,7 +2005,7 @@ impl App {
         if !self.disks.is_empty() {
             return;
         }
-        let Some(slot) = &self.disk_load else {
+        if self.disk_load.is_none() {
             let slot = Arc::new(Mutex::new(None));
             self.disk_load = Some(slot.clone());
             let window = self.main.as_ref().map_or(0, |m| m.hwnd.0 as isize);
@@ -2018,10 +2018,10 @@ impl App {
                 }
             });
             return;
-        };
-        let Some((list, net)) = slot.lock().unwrap().take() else { return };
-        self.disk_load = None;
-        self.got_disks(list, net);
+        }
+        if let Some((list, net)) = take_ready(&mut self.disk_load) {
+            self.got_disks(list, net);
+        }
     }
 
     pub fn go(&mut self, page: Page) {
@@ -5545,9 +5545,31 @@ fn centered(wa: RECT, want_w: i32, want_h: i32, margin: i32) -> (i32, i32, i32, 
     (wa.left + (aw - w) / 2, wa.top + (ah - h) / 2, w, h)
 }
 
+/// O resultado de uma leitura em segundo plano, se já chegou; ao pegar, a leitura deixa de existir.
+fn take_ready<T>(load: &mut Option<Arc<Mutex<Option<T>>>>) -> Option<T> {
+    let got = load.as_ref()?.lock().unwrap().take();
+    if got.is_some() {
+        *load = None;
+    }
+    got
+}
+
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[test]
+    fn take_ready_ends_the_load_only_when_it_arrives() {
+        let mut load: Option<Arc<Mutex<Option<u8>>>> = None;
+        assert_eq!(take_ready(&mut load), None);
+        let slot = Arc::new(Mutex::new(None));
+        load = Some(slot.clone());
+        assert_eq!(take_ready(&mut load), None);
+        assert!(load.is_some(), "ainda lendo: continua o carregamento");
+        *slot.lock().unwrap() = Some(7);
+        assert_eq!(take_ready(&mut load), Some(7));
+        assert!(load.is_none(), "chegou: o carregamento acaba");
+    }
 
     #[test]
     fn remote_window_frees_hotkeys() {
