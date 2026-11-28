@@ -96,30 +96,52 @@ fn date(t: i64) -> String {
 }
 
 /// Abre a janela de cópia com a lista, num prisma.exe à parte. `quiet`: agendada, sem roubar o foco.
+/// Com o Prisma como administrador, a janela abre com a permissão da pessoa (token do Explorer): a
+/// lista vem de arquivos que qualquer programa da conta altera e não pode copiar como administrador.
+/// Sem o token, nada abre (a agendada tenta no minuto seguinte); nunca cai para o administrador.
+/// O arquivo temporário também é gravado e apagado com a permissão da pessoa: o %TEMP% é dela.
 pub fn launch(job: &Job, quiet: bool) -> bool {
-    let Ok(spec) = copylist::spec_file(job) else { return false };
-    let mut c = std::process::Command::new(std::env::current_exe().unwrap_or_default());
-    c.arg(format!("--copy-file={}", spec.display()));
-    if quiet {
-        c.arg("--quiet");
-    }
-    // Deixa a janela nova vir para a frente (a página está em foco; a agendada não rouba o foco).
-    let Ok(ch) = c.spawn() else {
-        let _ = std::fs::remove_file(&spec);
+    use crate::sys::quick::as_user;
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    let elevated = crate::startup::is_elevated();
+    let spec = if elevated { as_user(|| copylist::spec_file(job)).and_then(Result::ok) } else { copylist::spec_file(job).ok() };
+    let Some(spec) = spec else { return false };
+    let exe = std::env::current_exe().unwrap_or_default();
+    let args = copy_args(&spec, quiet);
+    let pid = if elevated {
+        // A janela nasce pelo serviço de logon, não por nós: só ASFW_ANY a deixa vir para a frente.
+        let dir = crate::sys::windows_dir().display().to_string();
+        crate::sys::quick::run_as_user(&exe.display().to_string(), &args, &dir, Default::default()).then_some(ASFW_ANY)
+    } else {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new(&exe).raw_arg(&args).spawn().ok().map(|ch| ch.id())
+    };
+    let Some(pid) = pid else {
+        let rm = || drop(std::fs::remove_file(&spec));
+        if elevated { as_user(rm); } else { rm(); }
         return false;
     };
+    // Deixa a janela nova vir para a frente (a página está em foco; a agendada não rouba o foco).
     if !quiet {
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(ch.id()) };
+        let _ = unsafe { AllowSetForegroundWindow(pid) };
     }
     true
+}
+
+/// Os argumentos do prisma.exe que roda a lista (lidos em `paste::run_args`).
+fn copy_args(spec: &std::path::Path, quiet: bool) -> String {
+    format!("\"--copy-file={}\"{}", spec.display(), if quiet { " --quiet" } else { "" })
 }
 
 fn load_history(d: &mut Data) {
     let path = copylist::history_path();
     let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    // Enquanto uma cópia grava, o arquivo está trancado: fica a lista de antes e tenta de novo.
     if stamp != d.stamp || d.history.is_empty() {
-        d.stamp = stamp;
-        d.history = copylist::load_history(&path);
+        if let Some(v) = copylist::load_history(&path) {
+            d.stamp = stamp;
+            d.history = v;
+        }
     }
     // Enquanto uma exclusão grava, o arquivo está trancado: fica a lista de antes e tenta de novo.
     let path = crate::sys::erase::history_path();
@@ -624,5 +646,27 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
         }
         d.sel = None;
         d.edit = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O pedido chega inteiro ao prisma.exe sem administrador, mesmo com espaço no caminho.
+    #[test]
+    fn copy_args_survive_the_command_line() {
+        let spec = std::path::Path::new(r"C:\Users\Ana Maria\AppData\Local\Temp\prisma_copia_1_2.txt");
+        for quiet in [false, true] {
+            let line = windows::core::HSTRING::from(format!(r#""C:\Prisma\prisma.exe" {}"#, copy_args(spec, quiet)));
+            let mut n = 0;
+            let argv = unsafe { windows::Win32::UI::Shell::CommandLineToArgvW(windows::core::PCWSTR(line.as_ptr()), &mut n) };
+            let args: Vec<String> = (0..n as usize).map(|i| unsafe { (*argv.add(i)).to_string().unwrap() }).collect();
+            let _ = unsafe { windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(argv as _))) };
+            let file = args.iter().find_map(|a| a.strip_prefix("--copy-file=")).unwrap();
+            assert_eq!(std::path::Path::new(file), spec);
+            assert_eq!(args.iter().any(|a| a == "--quiet"), quiet);
+            assert_eq!(args.len(), 2 + quiet as usize);
+        }
     }
 }

@@ -280,29 +280,22 @@ impl Record {
     }
 }
 
-/// Acrescenta uma cópia. A janela de cópia é outro processo: acrescentar no fim não atropela ninguém.
+/// Acrescenta uma cópia. Cada janela de cópia é outro processo: o arquivo fica só com esta enquanto
+/// grava (`erase::append_line`), e duas cópias que terminam juntas não perdem linha nem no corte.
 pub fn append(path: &Path, r: &Record) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{}", r.line())?;
-    drop(f);
-    let text = std::fs::read_to_string(path)?;
-    let n = text.lines().count();
-    if n > KEEP + 100 {
-        let kept: String = text.lines().skip(n - KEEP).map(|l| format!("{l}\n")).collect();
-        crate::config::write_safe(path, kept)?;
-    }
-    Ok(())
+    super::erase::append_line(path, &r.line(), KEEP)
 }
 
-/// O histórico, da cópia mais nova para a mais velha.
-pub fn load_history(path: &Path) -> Vec<Record> {
-    let mut v: Vec<Record> = std::fs::read_to_string(path).map(|t| t.lines().filter_map(Record::parse).collect()).unwrap_or_default();
+/// O histórico, da cópia mais nova para a mais velha; None enquanto uma cópia grava (a página tenta de novo).
+pub fn load_history(path: &Path) -> Option<Vec<Record>> {
+    let text = match std::fs::read(path) {
+        Ok(t) => String::from_utf8_lossy(&t).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    let mut v: Vec<Record> = text.lines().filter_map(Record::parse).collect();
     v.reverse();
-    v
+    Some(v)
 }
 
 pub fn clear_history(path: &Path) -> std::io::Result<()> {
@@ -406,13 +399,35 @@ mod tests {
         for i in 0..(KEEP as i64 + 101) {
             append(&p, &rec(i)).unwrap();
         }
-        let h = load_history(&p);
+        let h = load_history(&p).unwrap();
         assert_eq!(h.len(), KEEP);
         assert_eq!(h[0].at, KEEP as i64 + 100);
         assert_eq!(h.last().unwrap().at, 101);
         clear_history(&p).unwrap();
-        assert!(load_history(&p).is_empty());
+        assert!(load_history(&p).unwrap().is_empty());
         clear_history(&p).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Duas janelas de cópia que terminam juntas: nenhuma linha se perde, nem no corte das velhas.
+    #[test]
+    fn history_append_from_many_threads_keeps_every_line() {
+        let dir = std::env::temp_dir().join(format!("prisma_historico_juntas_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("h.txt");
+        let rec = |i: i64| Record { at: i, dest: r"E:\Backup".into(), items: vec![r"D:\Fotos".into()], ..Default::default() };
+        for i in 0..KEEP as i64 + 90 {
+            append(&p, &rec(i)).unwrap();
+        }
+        std::thread::scope(|s| {
+            for t in 0..8i64 {
+                let p = &p;
+                s.spawn(move || (0..20).for_each(|i| append(p, &rec(10_000 + t * 100 + i)).unwrap()));
+            }
+        });
+        let h = load_history(&p).unwrap();
+        assert_eq!(h.iter().filter(|r| r.at >= 10_000).count(), 160);
+        assert!(h.len() >= KEEP && h.len() <= KEEP + 100);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

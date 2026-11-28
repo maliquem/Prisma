@@ -787,6 +787,12 @@ fn locked(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 pub fn append(path: &Path, r: &Erased) -> std::io::Result<()> {
+    append_line(path, &r.line(), KEEP)
+}
+
+/// Acrescenta uma linha a um histórico com o arquivo trancado (`locked`); passou de `keep + 100`
+/// linhas, fica com as `keep` mais novas. Usado também pelo histórico das Cópias.
+pub(crate) fn append_line(path: &Path, line: &str, keep: usize) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
@@ -795,16 +801,17 @@ pub fn append(path: &Path, r: &Erased) -> std::io::Result<()> {
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes)?;
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    text.push_str(&r.line());
+    text.push_str(line);
     text.push('\n');
     let n = text.lines().count();
-    if n > KEEP + 100 {
-        text = text.lines().skip(n - KEEP).map(|l| format!("{l}\n")).collect();
-        f.set_len(0)?;
+    if n > keep + 100 {
+        text = text.lines().skip(n - keep).map(|l| format!("{l}\n")).collect();
+        // Grava antes de cortar o fim: uma falha no meio deixa linhas repetidas, não um arquivo vazio.
         f.seek(SeekFrom::Start(0))?;
-        f.write_all(text.as_bytes())
+        f.write_all(text.as_bytes())?;
+        f.set_len(text.len() as u64)
     } else {
-        f.write_all(format!("{}\n", r.line()).as_bytes())
+        f.write_all(format!("{line}\n").as_bytes())
     }
 }
 
