@@ -60,7 +60,8 @@
 - Liberar espaço dentro do processo provedor: `CfUpdatePlaceholder(CF_UPDATE_FLAG_DEHYDRATE | MARK_IN_SYNC)` ou
   `CfDehydratePlaceholder`, 3–10 ms; 1 GiB devolveu 1.008 MB ao disco.
 - Liberar espaço de outro processo: `CfDehydratePlaceholder` trava (provedor conectado, mesmo com
-  `NOTIFY_DEHYDRATE` respondido) ou dá `0x8007016A` (desconectado); `CfUpdatePlaceholder` dá `0x8007018B`
+  `NOTIFY_DEHYDRATE` respondido; igual com `CreateFile` comum, `PROTO_PLAIN=1`, e com `CfOpenFileWithOplock`)
+  ou dá `0x8007016A` (desconectado); `CfUpdatePlaceholder` dá `0x8007018B`
   ("Acesso a arquivo da nuvem negado").
 - Pin de outro processo funciona: `CfSetPinState(PINNED)` + `CfHydratePlaceholder` dispara `FETCH_DATA`.
 
@@ -98,7 +99,7 @@
 - `CfRegisterSyncRoot` (Win32): sem painel nem ícones e sem checar aninhamento.
 - Desidratar a partir de outro processo: trava ou é negado (2.4).
 - `CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE` em pasta com arquivos: trocou arquivos locais completos por placeholders
-  só nuvem. No app, nunca usar sobre arquivo que exista.
+  só nuvem. No app, nunca usar sobre arquivo que exista; o protótipo agora pula nomes que já existem.
 - Crate `cloud-filter`: lido só como referência (dele veio o `CfUpdatePlaceholder` para desidratar); a `windows`
   0.62 cobre tudo com ~320 linhas.
 
@@ -109,8 +110,8 @@
   `FETCH_DATA` com download do Drive em pedaços (~100), vigia de atributos por `ReadDirectoryChangesW` (~80),
   limpeza ao iniciar e na desinstalação (~40), testes (~70).
 - Arquivos: 1 novo, 2–3 mudados (`src/backup/`, tela, `res/*.tsv`), desinstalador.
-- Dependência: só features novas da `windows` (`Storage_Provider`, `Storage_Search`, `Win32_Storage_CloudFilters`,
-  `Win32_System_CorrelationVector`).
+- Dependência: só features novas da `windows` (`Foundation_Collections`, `Storage_Provider`, `Storage_Search`,
+  `Win32_Storage_CloudFilters`, `Win32_System_CorrelationVector`).
 
 ## 6. Regras para a fase 3 (do medido)
 

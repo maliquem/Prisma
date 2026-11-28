@@ -6,8 +6,8 @@
 //! cfapi-proto unreg <raiz>                 desregistra (WinRT e Cf)
 //! cfapi-proto list                         sync roots do usuário
 //! PROTO_CONTA=<conta> muda a última parte do id (várias raízes WinRT ao mesmo tempo)
-//! cfapi-proto pin|free|free2|revert <arq> pin + hidratar / unpin + desidratar (CfDehydratePlaceholder;
-//!                                        free2 = CfUpdatePlaceholder) / virar arquivo comum
+//! cfapi-proto pin|free|free2 <arquivo>     pin + hidratar / unpin + desidratar (CfDehydratePlaceholder;
+//!                                        free2 = CfUpdatePlaceholder)
 //!                                        (também como linhas "cmd caminho" em <raiz>.cmd, rodadas pelo serve)
 
 use std::fs::{File, OpenOptions};
@@ -70,7 +70,6 @@ fn file_cmd(cmd: &str, path: &str) -> Res {
             println!("pin ok");
             CfUpdatePlaceholder(h, None, None, 0, None, CF_UPDATE_FLAG_DEHYDRATE | CF_UPDATE_FLAG_MARK_IN_SYNC, None, None)
         }),
-        "revert" => with_handle(path, |h| unsafe { CfRevertPlaceholder(h, CF_REVERT_FLAG_NONE, None) }),
         c => panic!("comando desconhecido: {c}"),
     }
 }
@@ -133,6 +132,8 @@ fn reg(root: &Path, remote: &Path, cf: bool) -> Res {
     let files: Vec<_> = std::fs::read_dir(remote)
         .unwrap()
         .flatten()
+        // Nunca sobrescrever o que já está na raiz (SUPERSEDE trocaria arquivo local por placeholder vazio).
+        .filter(|e| !root.join(e.file_name()).exists())
         .filter_map(|e| Some((wide(&e.file_name()), e.metadata().ok().filter(|m| m.is_file())?)))
         .collect();
     let mut infos = Vec::new();
@@ -152,7 +153,7 @@ fn reg(root: &Path, remote: &Path, cf: bool) -> Res {
             // Identidade = nome (sem o nul); o FETCH_DATA usa para achar o remoto.
             FileIdentity: n.as_ptr().cast(),
             FileIdentityLength: ((n.len() - 1) * 2) as u32,
-            Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC | CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE,
+            Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
             ..Default::default()
         });
     }
