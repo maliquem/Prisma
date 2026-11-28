@@ -1,9 +1,9 @@
 # Plano: backup em nuvem (Google Drive primeiro)
 
 Serve para: guiar a página Backup do Prisma (pastas escolhidas → Google Drive, regras por pasta).
-Estado (2026-11-28): filha A (motor da fase 1) pronta no branch `claude/backup-motor-fd7471`, teste ao vivo feito
-(seção 3, "Medido"); estudo do cfapi aberto. Cliente OAuth com ela (seção 2), app do Google em modo Teste.
-Próximo passo: juntar a filha A, abrir a filha B (seção 7); ler o estudo do cfapi e levar a ela.
+Estado (2026-11-28): motor da fase 1 juntado neste branch (35035d3, 8e1ce68; medidas na seção 3); estudo do cfapi
+juntado (`docs/estudo-streaming-cfapi.md`). App do Google ainda em modo Teste (seção 2, passo 4).
+Próximo passo: filha B (tela, seção 7) aberta; juntar quando ela terminar e fazer o build para ela testar.
 Fase S (saves de jogos, 5.5): esperando as decisões 5.5.9 dela.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
