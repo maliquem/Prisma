@@ -362,13 +362,13 @@ fn sort_slots(v: &mut [Slot]) {
     v.sort_by(|a, b| (&b.at, &b.name).cmp(&(&a.at, &a.name)));
 }
 
-/// Slots que saem (para a lixeira), já na ordem do mais novo: os comuns além de `keep`, e os "antes de
-/// restaurar" além de `keep` deles. Os fixos ficam fora da conta e nunca saem.
 /// `<pasta>\<stem>.zip`, ou ` (2)`, ` (3)`... quando o nome já existe (nunca grava por cima).
 fn free_path(dir: &Path, stem: &str) -> PathBuf {
     (1..).map(|n| dir.join(if n == 1 { format!("{stem}.zip") } else { format!("{stem} ({n}).zip") })).find(|p| !p.exists()).unwrap()
 }
 
+/// Slots que saem (para a lixeira), já na ordem do mais novo: os comuns além de `keep`, e os "antes de
+/// restaurar" além de `keep` deles. Os fixos ficam fora da conta e nunca saem.
 fn prune(sorted: &[Slot], keep: u32) -> Vec<&Slot> {
     let keep = keep.max(1) as usize;
     let normal = sorted.iter().filter(|s| !s.before && !s.pinned).skip(keep);
@@ -1112,62 +1112,67 @@ impl Saves {
         }
         self.save_cfg();
         let (mut files, mut states) = (0u32, 0u32);
-        for (kind, local) in Self::emu_dirs(e) {
-            if local.is_empty() {
-                continue;
-            }
-            let local = local.replace('/', "\\");
-            let root = Path::new(&local);
-            let disk = super::scan::scan(root, &|_| false).unwrap_or_default();
-            let Some(base) = self.folder(pv, &[EMU_DIR, &e.name, kind], up)? else { continue };
-            let mut remote = Vec::new();
-            Self::walk(pv, &base, "", &mut remote)?;
-            let names: HashMap<String, String> = remote.iter().map(|(k, _)| (k.to_lowercase(), k.clone())).collect();
-            let remote: HashMap<String, Remote> = remote.into_iter().map(|(k, r)| (k.to_lowercase(), r)).collect();
-            let moves = emu_plan(&disk, &remote, up);
-            let mut dirs: HashMap<String, String> = HashMap::new();
-            for (rel, r) in moves {
-                // Arquivo que só existe no Drive desce com o nome de lá (a chave do plano está em minúsculas).
-                let rel = if up { rel } else { names.get(&rel).cloned().unwrap_or(rel) };
-                let abs = root.join(&rel);
-                if up {
-                    let (dir, name) = rel.rsplit_once('\\').map_or(("", rel.as_str()), |(d, n)| (d, n));
-                    let parent = match dirs.get(dir) {
-                        Some(p) => p.clone(),
-                        None => {
-                            let mut id = base.clone();
-                            for part in dir.split('\\').filter(|p| !p.is_empty()) {
-                                id = pv.mkdir(&id, part).map_err(drive_err)?;
-                            }
-                            dirs.insert(dir.to_string(), id.clone());
-                            id
-                        }
-                    };
-                    let Some((size, mtime)) = super::scan::stat(&abs) else { continue };
-                    let upf = Up { path: &abs, name, parent: &parent, id: r.map(|r| r.id.as_str()), size, mtime, digest: None };
-                    pv.upload(&upf, &Ctl { sent: &|_| {}, hold: &|| {} }).map_err(drive_err)?;
-                } else {
-                    let r = r.ok_or((fail::FAILED, "descida sem arquivo no Drive".to_string()))?;
-                    let _ = std::fs::create_dir_all(abs.parent().unwrap_or(root));
-                    let tmp = PathBuf::from(format!("{}.prisma-baixando", abs.display()));
-                    pv.download(&r.id, &tmp).map_err(drive_err)?;
-                    if abs.exists() && !crate::sys::uninstall::to_recycle(&abs.display().to_string()) {
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err((fail::FAILED, format!("não deu para trocar {rel}")));
-                    }
-                    std::fs::rename(&tmp, &abs).map_err(disk_err)?;
-                    set_mtime(&abs, ft_of_rfc(&r.modified));
+        // Um envio que falha no meio ainda grava o dono dos states que já subiram.
+        let moved = (|| -> Res<()> {
+            for (kind, local) in Self::emu_dirs(e) {
+                if local.is_empty() {
+                    continue;
                 }
-                files += 1;
-                states += (kind == "states") as u32;
+                let local = local.replace('/', "\\");
+                let root = Path::new(&local);
+                let disk = super::scan::scan(root, &|_| false).unwrap_or_default();
+                let Some(base) = self.folder(pv, &[EMU_DIR, &e.name, kind], up)? else { continue };
+                let mut remote = Vec::new();
+                Self::walk(pv, &base, "", &mut remote)?;
+                let names: HashMap<String, String> = remote.iter().map(|(k, _)| (k.to_lowercase(), k.clone())).collect();
+                let remote: HashMap<String, Remote> = remote.into_iter().map(|(k, r)| (k.to_lowercase(), r)).collect();
+                let moves = emu_plan(&disk, &remote, up);
+                let mut dirs: HashMap<String, String> = HashMap::new();
+                for (rel, r) in moves {
+                    // Arquivo que só existe no Drive desce com o nome de lá (a chave do plano está em minúsculas).
+                    let rel = if up { rel } else { names.get(&rel).cloned().unwrap_or(rel) };
+                    let abs = root.join(&rel);
+                    if up {
+                        let (dir, name) = rel.rsplit_once('\\').map_or(("", rel.as_str()), |(d, n)| (d, n));
+                        let parent = match dirs.get(dir) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let mut id = base.clone();
+                                for part in dir.split('\\').filter(|p| !p.is_empty()) {
+                                    id = pv.mkdir(&id, part).map_err(drive_err)?;
+                                }
+                                dirs.insert(dir.to_string(), id.clone());
+                                id
+                            }
+                        };
+                        let Some((size, mtime)) = super::scan::stat(&abs) else { continue };
+                        let upf = Up { path: &abs, name, parent: &parent, id: r.map(|r| r.id.as_str()), size, mtime, digest: None };
+                        pv.upload(&upf, &Ctl { sent: &|_| {}, hold: &|| {} }).map_err(drive_err)?;
+                    } else {
+                        let r = r.ok_or((fail::FAILED, "descida sem arquivo no Drive".to_string()))?;
+                        let _ = std::fs::create_dir_all(abs.parent().unwrap_or(root));
+                        let tmp = PathBuf::from(format!("{}.prisma-baixando", abs.display()));
+                        pv.download(&r.id, &tmp).map_err(drive_err)?;
+                        if abs.exists() && !crate::sys::uninstall::to_recycle(&abs.display().to_string()) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err((fail::FAILED, format!("não deu para trocar {rel}")));
+                        }
+                        std::fs::rename(&tmp, &abs).map_err(disk_err)?;
+                        set_mtime(&abs, ft_of_rfc(&r.modified));
+                    }
+                    files += 1;
+                    states += (kind == "states") as u32;
+                }
             }
-        }
+            Ok(())
+        })();
         // Só aviso: falha aqui não desfaz o que já subiu ou desceu.
-        let from = up.then(|| (states > 0).then(|| StateFrom { pc: self.pc.clone(), version: e.version.clone() })).flatten();
+        let from = (up && states > 0).then(|| StateFrom { pc: self.pc.clone(), version: e.version.clone() });
         let from = self.state_from(pv, &e.name, from).unwrap_or_else(|(c, r)| {
             crate::config::log(&format!("saves: {c}: {EMU_META}: {r}"));
             None
         });
+        moved?;
         Ok((files, states, from))
     }
 

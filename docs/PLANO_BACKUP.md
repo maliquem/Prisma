@@ -238,7 +238,8 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - `SaveEmulator {name, saves, states, version?}`: pastas absolutas que o Launcher lê do config do emulador;
     vazio = sem. `version`: a versão do emulador neste PC, como o Launcher mostra (mande sempre).
   - Emulador: `done.state_from = {pc, version} | null` no `SaveSync` e no `SaveBackup`: quem subiu os save
-    states por último (`Emuladores/<nome>/prisma-emu.json`, gravado quando um backup sobe states). `null`:
+    states por último (`Emuladores/<nome>/prisma-emu.json`, gravado quando um backup sobe states, mesmo se cair
+    no meio). `null` (ou o campo ausente):
     nunca subiram, ou só por um Prisma antigo. O Launcher compara com a versão daqui e avisa antes de abrir
     ("veio do NOTEBOOK, versão 2.0.2; aqui 2.0.3"). `version` vazio: o Launcher de lá não mandou. Falha ao ler
     ou gravar o arquivo não falha o trabalho (fica `null` e vai para o log).
