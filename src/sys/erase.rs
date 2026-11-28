@@ -775,7 +775,7 @@ pub fn history_path() -> PathBuf {
 
 /// Abre o histórico só para esta cópia: duas exclusões que terminam juntas esperam a vez, e
 /// nenhuma linha se perde (nem no corte das mais velhas).
-fn locked(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn locked(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     for _ in 0..250 {
         match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(path) {
