@@ -17,7 +17,7 @@
 //! (uma rodada para `Prisma Backup Teste/` no Drive, relatório em `<dados>\backup\teste\relatorio.txt`;
 //! `--backup-threads=N`, `--backup-check`) e `--test-backup-clean` (manda a pasta de teste para a lixeira).
 
-// A tela que usa a API vem de outra sessão; até lá parte dela fica sem chamador.
+// A página usa snapshot(); has_client, logged_in, next_run e COUNTING ficam na API sem chamador.
 #![allow(dead_code)]
 
 mod gdrive;
