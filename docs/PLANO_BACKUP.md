@@ -4,6 +4,7 @@ Serve para: guiar a página Backup do Prisma (pastas escolhidas → Google Drive
 Estado (2026-11-28): filha A (motor da fase 1) e estudo do cfapi abertos. Cliente OAuth com ela (seção 2).
 Próximo passo: juntar a filha A, abrir a filha B (seção 7); ler o estudo do cfapi e levar a ela.
 Fase S (saves de jogos, 5.5): esperando as decisões 5.5.9 dela.
+Teste ao vivo da fase 1 (login dela) adiado até ela voltar ao computador (2026-11-28).
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
@@ -201,6 +202,9 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões pendentes em 5
 
 #### 5.5.7 Filhas
 - S1, Opus alto: `src/backup/saves.rs` (slots, layout, comparação, restaurar, Steam Cloud) + pedidos no `prisma-link`.
+- Ordem (decisão dela, 2026-11-28): a sessão "Prisma: Launcher" abre uma sessão de mockup da tela de backup de
+  saves e da configuração (pedido já passado); depois de S1 pronta, esta sessão combina a ponte (`prisma-link`)
+  com a sessão "Prisma: Launcher".
 - S2, Sonnet alto, no Prisma Launcher: chamadas no fim da sessão e antes de abrir, tela de slots e restaurar,
   configuração por jogo e por emulador, tabela de pastas dos emuladores.
 - S3, Sonnet alto: aba Saves na página Backup do Prisma; guias e CHANGELOG dos dois projetos.
