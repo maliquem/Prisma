@@ -1,0 +1,147 @@
+# Plano: backup em nuvem (Google Drive primeiro)
+
+Serve para: guiar a página Backup do Prisma (pastas escolhidas → Google Drive, regras por pasta).
+Estado (2026-11-28): plano escrito; nenhum código. Esperando as decisões 1.1 a 1.3 dela.
+Próximo passo: ela responde 1.1 a 1.3 e cria o cliente OAuth (seção 2); depois abre a filha A (seção 7).
+Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
+
+## 1. Decisões
+
+### 1.1 Pendentes (dela)
+- Streaming (arquivo só no Drive aparece no PC e baixa ao abrir): sim ou não; se sim, onde (5.3).
+- Cliente OAuth: ela cria o projeto no Google Cloud (seção 2). Sem ele nada fala com o Drive.
+- Limite de apagar por rodada (padrão proposto: mais de 50 arquivos ou mais de 10% da pasta → para e pergunta).
+
+### 1.2 Tomadas (pedido dela, brief de 2026-11-28)
+- Só Google Drive agora; OneDrive e Dropbox depois, pelo mesmo trait (seção 4.1).
+- Regras por pasta, cada uma liga e desliga sozinha: novo, mudou, apagou no PC → apaga no Drive,
+  apagou no Drive → apaga no PC, baixar o que só está no Drive.
+- Pastas e exclusões entram e saem a qualquer hora.
+- Só vale o que o Prisma enviou; o que entrou no Drive por outro caminho não importa.
+- Proteções ligadas por padrão (ela pode desligar): apagar vai para a lixeira (Windows e Drive); limite por
+  rodada; simulação antes de ligar regra de apagar; disco ou pasta ausente nunca vira "tudo apagado".
+
+### 1.3 Tomadas (técnicas, desta sessão)
+- Escopo `drive.file` só: não sensível, sem auditoria CASA (`drive` e `drive.readonly` são restritos).
+- App no console em "Em produção" desde o início: com escopo não sensível não exige verificação, e em "Teste" o
+  refresh token expira em 7 dias. Verificação de marca é opcional (só mostra logo).
+- HTTP pelo WinHttp que já existe (`src/sys/update.rs`), sem crate nova. Sem tokio no motor: threads.
+- Hash local SHA-256 (o Drive guarda `sha256Checksum`); só se calcula para arquivo com tamanho ou data diferente.
+- Detecção local sem administrador: varredura por `FindFirstFileExW` (tamanho e data, sem abrir arquivo) contra o
+  índice, mais `ReadDirectoryChangesW` com o Prisma aberto. USN só com o Prisma elevado (fase 4; `sys/index.rs`
+  já lê o diário e exige admin).
+- Motor roda em threads dentro do processo principal (o Prisma fica na bandeja), não em processo à parte.
+
+## 2. Cliente OAuth (passos para ela; nada de senha ou token no chat)
+1. console.cloud.google.com → novo projeto "Prisma Backup".
+2. APIs e serviços → Biblioteca → "Google Drive API" → Ativar.
+3. Google Auth Platform → Branding: nome "Prisma", e-mail de suporte dela.
+4. Audience: Externo; depois "Publicar app" (Em produção).
+5. Data access → adicionar escopo `.../auth/drive.file`.
+6. Clients → Criar cliente → tipo "App para computador" → baixar o JSON.
+7. No Prisma, página Backup → "Importar cliente" → escolher o JSON. Fica só no PC dela.
+- Build pública (depois): o ID e o segredo entram por variável na compilação; o Google trata segredo de app
+  desktop como não secreto.
+- Falta conferir no console: nomes exatos dos menus (vieram de busca, não de página lida inteira).
+
+## 3. Fatos da API (documentação oficial)
+- Upload resumível: pedaço múltiplo de 256 KiB; falha → consulta com `Content-Range: */total`, resposta 308 com
+  `Range` diz até onde chegou; sessão vale 1 semana; até 5 TB por arquivo. `manage-uploads`.
+- Arquivo pequeno: upload multipart numa requisição só (até 5 MB).
+- Cotas: 750 GB/dia de envio por usuário; 325.000 consultas/min por usuário. `guides/limits`.
+- Erro de cota (403 `userRateLimitExceeded`, 429) → backoff exponencial com sorteio. `handle-errors`.
+- Cursor: `changes.getStartPageToken` e `changes.list(pageToken)` → `newStartPageToken`. `manage-changes`.
+- `files.delete` é permanente; lixeira = `files.update` com `trashed=true`.
+- Login: loopback `127.0.0.1:<porta livre>` + PKCE S256; refresh token no Credential Manager (`CredWriteW`,
+  feature `Win32_Security_Credentials`, falta no `Cargo.toml`).
+- Hipótese, medir na fase 1: com `drive.file`, `changes.list` só traz arquivos criados pelo app.
+- Hipótese, medir na fase 1: `fields=...sha256Checksum,md5Checksum` volta preenchido logo após o upload.
+- Hipótese, medir: criar muitos arquivos pequenos tem teto próprio (poucos por segundo); define o paralelismo.
+
+## 4. Arquitetura (novo `src/backup/`, nenhum arquivo de `copy.rs`/`copylist.rs`/`copies.rs`)
+| Arquivo | O que faz |
+|---|---|
+| `backup/mod.rs` | `Folder` (raiz local, id remoto, `Rules`, exclusões), `Rules` (5 bools), lista em `data_dir()\backup\folders.tsv`, `snapshot()` para a página |
+| `backup/provider.rs` | trait `Provider`: `list`, `mkdir`, `upload` (simples e resumível), `download`, `trash`, `changes`, `quota` |
+| `backup/gdrive.rs` | `Provider` do Google Drive |
+| `backup/http.rs` | WinHttp com sessão reaproveitada, corpo em pedaços, `Content-Range`; tira o núcleo de `sys/update.rs` sem mudar quem chama |
+| `backup/oauth.rs` | loopback + PKCE, refresh, Credential Manager |
+| `backup/index.rs` | índice por pasta: caminho, tamanho, data, sha256, id remoto, estado; `data_dir()\backup\<id>.idx` |
+| `backup/scan.rs` | varredura e vigia (`ReadDirectoryChangesW`) |
+| `backup/plan.rs` | diferença índice × disco × remoto → ações, filtradas pelas `Rules` e pelas proteções. Sem rede: todos os testes aqui |
+| `backup/run.rs` | fila e N threads de envio, progresso (MB/s, ETA), retomada |
+| `pages/backup.rs` | página: pastas, regras, exclusões, estado, progresso |
+
+### 4.1 Trait
+- Um provedor = um arquivo. OneDrive: Graph delta + quickXorHash. Dropbox: `list_folder` cursor + `content_hash`.
+- O índice guarda o hash do provedor ao lado do SHA-256 local quando o provedor não dá SHA-256.
+
+### 4.2 Velocidade
+- N envios em paralelo (padrão 6, ajustável 1 a 16); pedaço padrão 32 MiB (ajustável, múltiplo de 256 KiB).
+- Arquivo ≤ 5 MB: multipart; maior: resumível. Pequenos primeiro? Não: grandes e pequenos misturados mantêm o
+  link cheio (medir).
+- `modifiedTime` enviado com o arquivo: o Drive mostra a data real.
+- Estrutura no Drive: `Prisma Backup/<nome do PC>/<nome da pasta>/...`; ids das pastas no índice (sem busca por nome).
+
+### 4.3 Casos de canto (rclone bisync como referência)
+- Arquivo aberto: abrir com compartilhamento total; mudou durante o envio (tamanho ou data) → volta para a fila.
+- Link de pasta e junção: pular (como `sys/copy.rs::walk`). Caminho longo: prefixo `\\?\`.
+- Renomear e mover: mesmo tamanho + sha256 de um que sumiu → `files.update` (nome e pai), sem reenviar (fase 2).
+- Conflito (mudou dos dois lados): fica o do PC; o do Drive vira "nome (conflito AAAA-MM-DD).ext" (fase 2).
+- Nome inválido no Windows ao baixar (`:*?"<>|`, nomes reservados): troca por `_` e anota no índice (fase 2).
+- Google Docs sem binário: com `drive.file` não aparecem; se aparecerem, "não baixável".
+- Pasta ou disco ausente: raiz não existe ou volume desmontado → pasta "ausente", nenhuma ação. Varredura que
+  acha 0 itens onde o índice tinha muitos conta como ausente.
+
+## 5. Fases
+
+### 5.1 Fase 1: só ida + tela de estado (filhas A e B)
+- Login, importar cliente, sair da conta.
+- Pastas: adicionar, tirar, exclusões (padrões: `Thumbs.db`, `desktop.ini`, `~$*`, `*.tmp`).
+- Regras desta fase: enviar novo, enviar mudou (as outras três ficam escondidas até a fase 2).
+- Quando roda: ao abrir o Prisma, ao mudar algo na pasta (vigia, com 10 s de espera), e botão "Fazer agora".
+- Tela de estado por pasta: no PC e no Drive / só no PC / só no Drive / pendente; lista filtrável; vem do índice
+  (rápida) e "Conferir" refaz pelo Drive.
+- Progresso: MB/s, arquivos, ETA, erros com motivo; pausar.
+- Pronto quando: pasta de teste com 5.000 pequenos + 3 grandes (≥ 2 GB) sobe inteira, hash confere no servidor,
+  segunda rodada sem mudança termina em segundos e não envia nada, e o envio usa o link inteiro (medir).
+
+### 5.2 Fase 2: apagar e baixar
+- `changes.list` com cursor guardado; índice remoto.
+- Regras: apagou no PC → Drive (lixeira), apagou no Drive → PC (lixeira do Windows), baixar só no Drive.
+- Simulação obrigatória ao ligar regra de apagar: lista do que sairia, ela confirma.
+- Limite por rodada (1.1); renomear sem reenviar; conflitos; nomes inválidos.
+
+### 5.3 Fase 3: streaming (cfapi), só depois do estudo
+- Estudo antes (protótipo isolado, pasta de teste): registrar sync root como usuário comum e exe sem MSIX;
+  `FETCH_DATA` com o Prisma aberto e fechado; desregistrar sem perder arquivo; disco externo NTFS.
+- Viável no papel: `windows` 0.62 tem `Win32::Storage::CloudFilters`; crate `cloud-filter` (MIT, experimental)
+  como referência; amostra `CloudMirror` da Microsoft.
+- Riscos: só NTFS; sem o Prisma rodando o arquivo não abre; sync root que fica registrada depois de queda deixa o
+  Explorer estranho (precisa limpar ao iniciar e na desinstalação); pasta dentro do OneDrive não pode virar sync
+  root de outro provedor.
+- Onde (decisão dela): a) pasta própria "Prisma Drive" com tudo do backup sob demanda (isolado, recomendado);
+  b) dentro das pastas do backup (a pasta dela vira sync root: mais invasivo).
+- Se o estudo não fechar: fica o download comum da fase 2.
+
+### 5.4 Fase 4: depois
+- OneDrive e Dropbox. USN quando elevado. Agenda por horário.
+
+## 6. Testes
+- Só pasta de teste no PC (fora de F:) e pasta de teste no Drive; nunca os arquivos dela.
+- `plan.rs`: testes de unidade cobrindo cada regra ligada e desligada, ausente, limite, conflito.
+- Flag `--test-backup=<pasta>`: roda uma rodada contra `Prisma Backup Teste/` no Drive e grava relatório.
+- O primeiro login é dela (navegador); o token fica no Credential Manager e a filha usa depois.
+
+## 7. Filhas (regra 4.2)
+- A, Opus alto: `backup/` inteiro (motor, http, oauth, índice, varredura, plano, threads) + `--test-backup`.
+- B, Sonnet alto, depois de A juntada: `pages/backup.rs`, entrada na barra (`NAV`, `pages/mod.rs`), `res/*.tsv`,
+  `docs/guide/GUIDE.md` e `GUIA.md`, `CHANGELOG.md`.
+- Fase 2: uma filha Opus alto (motor) e a tela na mesma filha se for pequena.
+- Fase 3: estudo em filha Opus alto; código só depois da decisão dela.
+- Cada filha atualiza `docs/MAPA.md` no próprio commit e o estado aqui.
+
+## 8. Descartado
+- `drive` / `drive.readonly`: escopos restritos, exigem auditoria CASA.
+- rclone embutido: só referência de casos de canto.
+- USN sem administrador: o Windows exige handle de volume.
