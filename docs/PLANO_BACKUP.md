@@ -2,8 +2,10 @@
 
 Serve para: guiar a página Backup do Prisma (pastas escolhidas → Google Drive, regras por pasta).
 Estado (2026-11-28): motor da fase 1 juntado neste branch (35035d3, 8e1ce68; medidas na seção 3); estudo do cfapi
-juntado (`docs/estudo-streaming-cfapi.md`). App do Google ainda em modo Teste (seção 2, passo 4).
-Próximo passo: filha B (tela, seção 7) aberta; juntar quando ela terminar e fazer o build para ela testar.
+juntado (`docs/estudo-streaming-cfapi.md`). App do Google publicado em produção (2026-11-28; domínio: `maliquem.github.io/Prisma/`, política em
+`docs/privacy.html`, já na master em 5c13328).
+Próximo passo: abrir a filha B (tela, seção 7; brief `brief-backup-tela.md` nas notas) quando ela estiver no PC;
+juntar quando ela terminar e fazer o build para ela testar.
 Fase S (saves de jogos, 5.5): esperando as decisões 5.5.9 dela.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
@@ -38,7 +40,9 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 ## 2. Cliente OAuth (passos para ela; nada de senha ou token no chat)
 1. console.cloud.google.com → novo projeto "Prisma Backup".
 2. APIs e serviços → Biblioteca → "Google Drive API" → Ativar.
-3. Google Auth Platform → Branding: nome "Prisma", e-mail de suporte dela.
+3. Google Auth Platform → Branding: nome "Prisma", e-mail de suporte dela; página inicial
+   `https://maliquem.github.io/Prisma/`, política `https://maliquem.github.io/Prisma/privacy.html`, termos em branco,
+   domínio autorizado `maliquem.github.io`.
 4. Audience: Externo; depois "Publicar app" (Em produção).
 5. Data access → adicionar escopo `.../auth/drive.file`.
 6. Clients → Criar cliente → tipo "App para computador" → baixar o JSON.
