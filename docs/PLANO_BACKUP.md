@@ -6,7 +6,7 @@ Estado (2026-11-28): motor da fase 1 (35035d3, 8e1ce68; medidas na seção 3) e 
 juntado (`docs/estudo-streaming-cfapi.md`). App do Google publicado em produção (2026-11-28; domínio: `maliquem.github.io/Prisma/`, política em
 `docs/privacy.html`, já na master em 5c13328).
 Próximo passo: juntar a tela, fazer o build para ela testar (pasta de teste) e esperar a aprovação.
-Fase S (saves de jogos, 5.5): esperando as decisões 5.5.9 dela.
+Fase S (saves de jogos, 5.5): decisões 5.5.9 tomadas; filha S1 aberta.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
@@ -163,7 +163,7 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - OneDrive e Dropbox. USN quando elevado.
 
 ### 5.5 Fase S: saves de jogos (Prisma + Prisma Launcher), depois da fase 1
-Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões pendentes em 5.5.9.
+Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
 
 #### 5.5.1 O que faz
 - Jogo de PC: ao fim de cada sessão de jogo, sobe a pasta de save para o Drive como um slot novo (data, hora, PC).
@@ -181,7 +181,7 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões pendentes em 5
     compatível" (versão do emulador ou core diferente).
 
 #### 5.5.2 Estrutura no Drive (pedido dela)
-- `Game Saves/Jogos de PC/<nome completo do jogo>/<slot AAAA-MM-DD HH-MM-SS - PC>/<caminho do save>/...`
+- `Game Saves/Jogos de PC/<nome completo do jogo>/<AAAA-MM-DD HH-MM-SS - PC>.zip`; dentro, `<caminho do save>/...`
 - `Game Saves/Emuladores/<emulador>/saves/...` e `.../states/...`
 - Caminho do save guardado na forma portável (`%USERPROFILE%\Documents\My Games\X`, `<path-to-game>\save`),
   para outro PC mapear para o caminho dele.
@@ -233,11 +233,11 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões pendentes em 5
 - Jogo falso com pasta de save de teste e emulador com pasta de teste; nunca saves de verdade dela até ela
   liberar. Dois PCs: simular com dois nomes de PC na mesma máquina.
 
-#### 5.5.9 Pendentes (dela)
-- "PC Game Week" = PCGamingWiki? (ditado por voz; confirmar).
-- O Prisma precisa estar aberto para o backup e a restauração (o Launcher só pede ao Prisma)?
-- Slot como pasta aberta (navegável no Drive, como ela descreveu) ou um .zip por slot (mais rápido com muitos
-  arquivos pequenos)?
+#### 5.5.9 Decisões dela (2026-11-28)
+- Caminhos dos saves: PCGamingWiki (o que o Launcher já lê); sem dado, ela escolhe a pasta à mão.
+- O Prisma faz backup e restauração; o Launcher só pede. Prisma fechado: o Launcher o abre escondido na bandeja.
+- Slot = um .zip por slot (`<slot AAAA-MM-DD HH-MM-SS - PC>.zip`), não pasta aberta. Emuladores seguem sem slots
+  (arquivos soltos, 5.5.1).
 
 ## 6. Testes
 - Só pasta de teste no PC (fora de F:) e pasta de teste no Drive; nunca os arquivos dela.
