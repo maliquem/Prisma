@@ -143,6 +143,8 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Limite por rodada (1.1); renomear sem reenviar; conflitos; nomes inválidos.
 
 ### 5.3 Fase 3: streaming (cfapi), só depois do estudo
+- Estado (2026-11-28): estudo feito, viável sem MSIX e sem admin; recomendação fazer depois da fase 2. Regras e
+  números em `docs/estudo-streaming-cfapi.md` (seções 6 e 2); protótipo em `tools/cfapi-proto/`.
 - Estudo antes (protótipo isolado, pasta de teste): registrar sync root como usuário comum e exe sem MSIX;
   `FETCH_DATA` com o Prisma aberto e fechado; desregistrar sem perder arquivo; disco externo NTFS.
 - Viável no papel: `windows` 0.62 tem `Win32::Storage::CloudFilters`; crate `cloud-filter` (MIT, experimental)
