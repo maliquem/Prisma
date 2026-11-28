@@ -7,15 +7,14 @@ juntado (`docs/estudo-streaming-cfapi.md`). App do Google publicado em produçã
 `docs/privacy.html`, já na master em 5c13328).
 Próximo passo: juntar a tela, fazer o build para ela testar (pasta de teste) e esperar a aprovação.
 Fase S (saves de jogos, 5.5): S1 feita (motor `src/backup/saves.rs`, contrato 5.5.5, funcionamento 5.5.10;
-branch `claude/vigilant-easley-803d7c`); rodada real com dois PCs simulados passou (5.5.6).
-Próximo passo da fase S: medir a hipótese 5.5.6 (`drive.file` entre logins), que espera um segundo login dela no
-navegador (`--test-saves=login2`, depois `--test-saves=cruzado`); se falhar, a fase S não serve entre PCs.
+branch `claude/vigilant-easley-803d7c`); rodada real com dois PCs simulados passou; hipótese 5.5.6 confirmada
+(`drive.file` entre logins); N de slots no Drive, um só para todos os PCs.
+Próximo passo da fase S: S2 (Launcher) e S3 (aba Saves) sobre o contrato 5.5.5.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
 
 ### 1.1 Pendentes (dela)
-- Saves: N de slots por PC (como está) ou um N só para todos os PCs (5.5.10).
 - Cliente OAuth: ela cria o projeto no Google Cloud (seção 2). Sem ele nada fala com o Drive.
 - Limite de apagar por rodada: proposto mais de 50 arquivos ou mais de 10% da pasta → para e pergunta; sem
   resposta ainda (vale o proposto até ela mudar; ajustável na tela).
@@ -255,6 +254,9 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
     rodando não junta (o save pode ter mudado de novo); restaurar e editar nunca juntam.
   - `SaveConfig {target?, on?, keep?, steam_mode?}` → `SaveConfig {pc, keep_default, steam_mode_default, on, keep,
     steam_mode, steam_cloud_off, job}`. Sem `target`: o geral. `keep: 0` num jogo volta ao geral; teto 1000.
+    `keep` vale em todos os PCs (no Drive): a resposta já traz o valor novo e `job` é o trabalho que o grava
+    (~2 s); sem login, muda só neste PC até a próxima leitura. Os outros PCs leem o N a cada backup e
+    restauração, então a resposta deles mostra o último lido.
     `steam_mode`: `together` | `launcher_only` | `general` (só num jogo: volta ao geral; na resposta, `null`).
   - `on: true` num jogo abre um trabalho (`job`): primeiro slot e, em `launcher_only`, nuvem da Steam desligada
     (falha `steam_open` com a Steam aberta). Trocar o modo, ou desligar o backup de um jogo da Steam, abre um
@@ -275,7 +277,9 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   Sem isso, a fase S não funciona entre PCs. Medir primeiro.
   - Ferramenta pronta (debug): `--test-saves=login2` (segundo login, guardado à parte em `Prisma/backup/gdrive-teste2`)
     e `--test-saves=cruzado` (cada login cria em `Prisma Backup Teste/Cruzado/`; o outro lista, lê o
-    `appProperties` e baixa). Sem medida ainda: o primeiro `login2` venceu (5 min) sem ela no PC.
+    `appProperties` e baixa).
+  - Confirmada (2026-11-28, duas rodadas, 9 s cada): o que o login 1 cria, o login 2 acha pela lista, lê o
+    `digest` e baixa igual; e o contrário.
 - Medido (2026-11-28, Drive real, `Prisma Backup Teste/Game Saves/`), jogo falso de 300 arquivos e 30 MB:
   - zip de 15 MB; backup (hash, zip, envio) 8,5 s; conferir sem mudança 2,4 s; sync com download e restauração
     no outro PC 6,8 s; restaurar com slot "antes" 5,6–9,3 s.
@@ -318,8 +322,12 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   volta. Arquivo solto e padrão: um por um.
 - Restaurar apara o N só depois de baixar o alvo, sem contar o alvo.
 - N: os "antes de restaurar" têm o mesmo N, contado à parte; `keep` 0 vale 1; os fixos ficam fora da conta.
-- N é guardado por PC, mas a pasta do jogo no Drive é a mesma: o PC com N menor apara o histórico dos dois.
-  Decisão pendente dela: N por PC (como está) ou um N só, guardado no Drive.
+- N no Drive (decisão dela, 2026-11-28): `Game Saves/prisma-saves.json` (`{"keep": 10, "games": {"<jogo>": 3}}`),
+  um N só para todos os PCs, o geral e o por jogo.
+  - Mudar: lê o arquivo, muda só o pedido (outro PC pode ter mudado outro jogo) e envia (`push_keep`).
+  - Ler: antes de aparar, no backup e na restauração (`keep_now`); o lido vai para o `config.json` deste PC.
+  - Sem o arquivo (antes da primeira mudança): vale o deste PC, e o primeiro envio leva o que ele tem.
+  - Debug: `--test-saves=keep` (lê), `keep=<n>` (jogo falso; 0 = geral), `keep-geral=<n>`.
 - Nome e fixo (pedido dela pela sessão do Launcher, 2026-11-28): testado no Drive real; com N = 1 o fixo
   ficou e o comum velho foi para a lixeira; o outro PC vê nome e fixo; a ordem não muda.
 - Emuladores: arquivos soltos; o envio põe a data do arquivo no `modifiedTime`; passa de lado o arquivo novo ou

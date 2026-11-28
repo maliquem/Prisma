@@ -27,6 +27,8 @@ const PC_DIR: &str = "Jogos de PC";
 const EMU_DIR: &str = "Emuladores";
 const BEFORE: &str = " (antes de restaurar)";
 const MANIFEST: &str = "prisma-slot.json";
+/// N de slots, um só para todos os PCs (decisão dela): `Game Saves/prisma-saves.json`.
+const SHARED: &str = "prisma-saves.json";
 /// Trabalhos com resultado guardado para o `SaveStatus`.
 const KEPT_JOBS: usize = 32;
 
@@ -94,6 +96,53 @@ struct Config {
     games: BTreeMap<String, GameCfg>,
     #[serde(default)]
     emus: BTreeMap<String, EmuCfg>,
+}
+
+/// O que fica no Drive e vale em todos os PCs.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Shared {
+    #[serde(default)]
+    keep: Option<u32>,
+    /// N por jogo; jogo fora daqui segue o geral.
+    #[serde(default)]
+    games: BTreeMap<String, u32>,
+}
+
+impl Shared {
+    /// O que este PC tem, para o primeiro envio (o Drive ainda sem o arquivo).
+    fn of(c: &Config) -> Shared {
+        Shared { keep: Some(c.keep), games: c.games.iter().filter_map(|(n, e)| e.keep.map(|k| (n.clone(), k))).collect() }
+    }
+
+    /// `game` None: o geral (`keep` None não muda nada); jogo com `keep` None volta ao geral.
+    fn set(&mut self, game: Option<&str>, keep: Option<u32>) {
+        let keep = keep.filter(|&k| k > 0).map(|k| k.min(1000));
+        match game {
+            None => self.keep = keep.or(self.keep),
+            Some(n) => match keep {
+                Some(k) => {
+                    self.games.insert(n.to_string(), k);
+                }
+                None => {
+                    self.games.remove(n);
+                }
+            },
+        }
+    }
+
+    /// Põe na config deste PC.
+    fn apply(&self, c: &mut Config) {
+        if let Some(k) = self.keep.filter(|&k| k > 0) {
+            c.keep = k.min(1000);
+        }
+        for (n, e) in c.games.iter_mut() {
+            e.keep = self.games.get(n).copied();
+        }
+        // Jogo que este PC ainda não viu também leva o N (a resposta do `SaveConfig` já mostra o certo).
+        for (n, &k) in &self.games {
+            c.games.entry(n.clone()).or_default().keep = Some(k);
+        }
+    }
 }
 
 impl Default for Config {
@@ -759,6 +808,48 @@ impl Saves {
         }
     }
 
+    /// Lê o N do Drive para a config deste PC. Devolve a pasta do topo, o arquivo (se existe) e o lido; sem
+    /// arquivo, o que este PC tem.
+    fn pull_keep(&self, pv: &dyn Provider) -> Res<(String, Option<String>, Shared)> {
+        let top = self.folder(pv, &[], true)?.unwrap_or_default();
+        let Some(r) = pv.list(&top).map_err(drive_err)?.into_iter().find(|r| !r.dir && r.name == SHARED) else {
+            return Ok((top, None, Shared::of(&self.cfg.lock().unwrap())));
+        };
+        let _ = std::fs::create_dir_all(self.dir.join("tmp"));
+        let tmp = self.dir.join("tmp").join(SHARED);
+        pv.download(&r.id, &tmp).map_err(drive_err)?;
+        let sh: Shared = std::fs::read(&tmp).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp);
+        sh.apply(&mut self.cfg.lock().unwrap());
+        self.save_cfg();
+        Ok((top, Some(r.id), sh))
+    }
+
+    /// Muda o N no Drive: lê, muda só o pedido (outro PC pode ter mudado outro jogo) e envia.
+    fn push_keep(&self, pv: &dyn Provider, game: Option<&str>, keep: Option<u32>) -> Res<()> {
+        let (top, id, mut sh) = self.pull_keep(pv)?;
+        sh.set(game, keep);
+        let tmp = self.dir.join("tmp").join(SHARED);
+        let _ = std::fs::create_dir_all(self.dir.join("tmp"));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&sh).unwrap_or_default()).map_err(disk_err)?;
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        let up = Up { path: &tmp, name: SHARED, parent: &top, id: id.as_deref(), size, mtime: now_ft(), digest: None };
+        let res = pv.upload(&up, &Ctl { sent: &|_| {}, hold: &|| {} });
+        let _ = std::fs::remove_file(&tmp);
+        res.map_err(drive_err)?;
+        sh.apply(&mut self.cfg.lock().unwrap());
+        self.save_cfg();
+        Ok(())
+    }
+
+    /// N do jogo lido do Drive antes de aparar; sem Drive, vale o último lido.
+    fn keep_now(&self, pv: &dyn Provider, name: &str) -> u32 {
+        if let Err((_, e)) = self.pull_keep(pv) {
+            crate::config::log(&format!("saves: ler o N do Drive: {e}"));
+        }
+        self.keep(name)
+    }
+
     /// Fim da sessão: slot novo, se o save mudou desde o último slot.
     pub fn backup_game(&self, pv: &dyn Provider, g: &SaveGame) -> Res<Option<SaveSlot>> {
         self.remember(g);
@@ -773,7 +864,7 @@ impl Saves {
         let s = self.make_slot(pv, &folder, g, &files, &cur, false)?;
         self.set_base(&g.name, Some(cur.clone()));
         slots.insert(0, s.clone());
-        self.trim(pv, &slots, self.keep(&g.name));
+        self.trim(pv, &slots, self.keep_now(pv, &g.name));
         Ok(Some(link_slot(&s, Some(&cur))))
     }
 
@@ -841,7 +932,7 @@ impl Saves {
         if before.is_some() {
             // Depois do download e sem o alvo: um N menor não manda para a lixeira o slot que está voltando.
             let rest: Vec<Slot> = slots.iter().filter(|s| s.id != target.id).cloned().collect();
-            self.trim(pv, &rest, self.keep(&g.name));
+            self.trim(pv, &rest, self.keep_now(pv, &g.name));
         }
         let r = self.apply(&tmp, g, &files);
         let _ = std::fs::remove_file(&tmp);
@@ -1288,6 +1379,8 @@ enum Job {
     Align(Vec<SaveGame>),
     /// Jogo, slot, nome e fixo.
     Edit(String, String, Option<String>, Option<bool>),
+    /// N no Drive: jogo (None = o geral) e valor (None ou 0 = o jogo volta ao geral).
+    Keep(Option<String>, Option<u32>),
 }
 
 impl Job {
@@ -1297,7 +1390,7 @@ impl Job {
             Job::Backup(_) => Some("backup"),
             Job::Sync(_) => Some("sync"),
             Job::Enable(_) => Some("enable"),
-            Job::Restore(..) | Job::Align(_) | Job::Edit(..) => None,
+            Job::Restore(..) | Job::Align(_) | Job::Edit(..) | Job::Keep(..) => None,
         }
     }
 }
@@ -1336,6 +1429,7 @@ fn run(s: &Saves, pv: &dyn Provider, job: Job) -> SaveState {
         // Tenta todos; devolve a primeira falha (`steam_open` com a Steam aberta).
         Job::Align(list) => list.iter().map(|g| s.align_steam(g)).fold(Ok(()), |acc, r| acc.and(r)).map(|_| done(None)),
         Job::Edit(game, slot, label, pinned) => s.edit_slot(pv, &game, &slot, label.as_deref(), pinned).map(|x| done(Some(x))),
+        Job::Keep(game, keep) => s.push_keep(pv, game.as_deref(), keep).map(|_| done(None)),
     };
     r.unwrap_or_else(|(code, reason)| {
         crate::config::log(&format!("saves: {code}: {reason}"));
@@ -1429,13 +1523,19 @@ pub fn answer(req: &Request) -> Option<Reply> {
                 return Some(refused(fail::INVALID, "jogo sem nome"));
             }
             let (mut r, job) = saves().config(target.as_ref(), *on, *keep, *steam_mode);
-            if let (Some(j), Reply::SaveConfig { job: id, .. }) = (job, &mut r) {
-                // O Enable precisa do Drive; o Align, só da Steam fechada.
-                let key = target.as_ref().map_or("", |t| t.name());
-                *id = match (&j, super::oauth::logged_in()) {
-                    (Job::Enable(_), false) => 0,
-                    _ => submit(key, j),
-                };
+            let key = target.as_ref().map_or("", |t| t.name());
+            let logged = super::oauth::logged_in();
+            // O N vai para o Drive (vale nos dois PCs); emulador não tem N.
+            let keep_job = (*keep).filter(|_| logged && !matches!(target, Some(SaveTarget::Emulator(_)))).and_then(|k| match target {
+                None => (k > 0).then(|| Job::Keep(None, Some(k))),
+                Some(t) => Some(Job::Keep(Some(t.name().to_string()), Some(k))),
+            });
+            // O Enable precisa do Drive; o Align, só da Steam fechada.
+            let job = job.filter(|j| logged || !matches!(j, Job::Enable(_)));
+            // Rodam em ordem: o id do último diz quando tudo acabou.
+            let ids: Vec<u64> = keep_job.into_iter().chain(job).map(|j| submit(key, j)).collect();
+            if let Reply::SaveConfig { job: id, .. } = &mut r {
+                *id = ids.last().copied().unwrap_or(0);
             }
             r
         }
@@ -1498,6 +1598,18 @@ pub fn run_test(action: &str) -> i32 {
             }
             Err(e) => SaveState::Failed { code: e.0.into(), reason: e.1 },
         },
+        "keep" => match s.pull_keep(&d) {
+            Ok((_, id, sh)) => {
+                report(format!("arquivo={} drive={sh:?} geral={} jogo={}", id.is_some(), s.keep(""), s.keep(&game.name)));
+                return 0;
+            }
+            Err(e) => SaveState::Failed { code: e.0.into(), reason: e.1 },
+        },
+        a if a.starts_with("keep=") || a.starts_with("keep-geral=") => {
+            s.remember(&game);
+            let (geral, n) = a.split_once('=').map(|(k, v)| (k == "keep-geral", v.parse().ok())).unwrap_or_default();
+            run(&s, &d, Job::Keep((!geral).then(|| game.name.clone()), n))
+        }
         a => match (a.strip_prefix("restore="), a.strip_prefix("edit=")) {
             (Some(slot), _) => run(&s, &d, Job::Restore(game, slot.into())),
             // `edit=<slot>|<nome>|<0 ou 1>`
@@ -1760,6 +1872,27 @@ mod tests {
         // Mesmo tamanho e mesma data: o mesmo arquivo, nada anda.
         let same: HashMap<String, Remote> = [("a.srm".to_string(), rem(10, t2))].into();
         assert!(emu_plan(&disk[..1], &same, true).is_empty() && emu_plan(&disk[..1], &same, false).is_empty());
+    }
+
+    #[test]
+    fn n_no_drive() {
+        let mut c = Config::default();
+        c.games.insert("A".into(), GameCfg { keep: Some(3), ..Default::default() });
+        c.games.insert("B".into(), GameCfg::default());
+        // Primeiro envio: o que este PC tem.
+        let mut sh = Shared::of(&c);
+        assert_eq!(sh, Shared { keep: Some(10), games: [("A".to_string(), 3)].into() });
+        // Muda só o pedido; 0 num jogo volta ao geral; o geral nunca vira 0.
+        sh.set(Some("B"), Some(5));
+        sh.set(Some("A"), Some(0));
+        sh.set(None, Some(0));
+        assert_eq!(sh, Shared { keep: Some(10), games: [("B".to_string(), 5)].into() });
+        sh.set(None, Some(4000));
+        // O outro PC: tudo o que veio do Drive vale lá.
+        let mut other = Config::default();
+        other.games.insert("A".into(), GameCfg { keep: Some(3), ..Default::default() });
+        sh.apply(&mut other);
+        assert_eq!((other.keep, other.games["A"].keep, other.games["B"].keep), (1000, None, Some(5)));
     }
 
     #[test]
