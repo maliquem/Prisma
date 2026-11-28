@@ -367,15 +367,16 @@ A barra lateral é `NAV` (`src/pages/mod.rs:381`), em cinco grupos (`GROUPS` `:4
 | Primeiro limite de FPS | Automático | `meter.rs:1917` `first_limit` | |
 | Mostrar e iniciar o Medidor | Automático | `meter::show` `meter.rs:691`; `meter::start` `meter.rs:1114`; `meter::leave` `meter.rs:1217` | |
 
-### 4.3 Discos e redes (`src/pages/storage.rs`, `draw` linha 146)
+### 4.3 Discos e redes (`src/pages/storage.rs`, `draw` linha 148)
 
 | Função | Como é chamada | Onde no código | Observações |
 |---|---|---|---|
-| Ver discos, saúde e velocidade | Página | `pages/storage.rs:146` `draw`; `:163` `draw_disks`; `:247` `draw_health`; `sys/disks.rs:236` `list`; `:246` `sample`; `:528` `spawn_health`; `:150` `is_ssd` (usado por `copy.rs` `workers` `:436`) | Vistas Saúde e Ferramentas no cartão da direita |
-| Ver redes (adaptadores) | Página | `pages/storage.rs:582` `draw_nets`; `sys/nets.rs:35` `list`; `:91` `sample` | |
-| Cores e nomes de saúde | Automático | `pages/storage.rs:112` `level_color`; `:121` `level_name`; `:138` `fmt_hours` | |
-| Analisar e reparar (CHKDSK) | Ferramentas → Analisar / Reparar… | `pages/storage.rs:334` `draw_tools`; `:299` `start`; `:283` `poll`; `:413` `draw_run`; `:400` `outcome`; `sys/disks.rs:628` `script`; `:669` `run_job`; `:686` `parse_log` | PowerShell do sistema oculto e elevado (UAC no clique) grava o log em `%TEMP%\prisma-disco-*.log`; marcas `@@fim` e `@@faixa`. Reparo no volume do Windows fica para a reinicialização |
-| Formatar, trocar letra, redimensionar, apagar e criar partição | Ferramentas → janelas de confirmação | `pages/storage.rs:458` `draw_sheet`; `:317` `new_sheet`; `:41` `Sheet::job`; `:101` `system_letters`; `:108` `prisma_on`; `sys/disks.rs:603` `refuse`; `:576` `check_label`; `:703` `free_letters` | `refuse` bloqueia formatar/apagar no disco do Windows e trocar a letra do Windows; formatar e apagar pedem a letra digitada. Testes em `sys/disks.rs` (`mod tests`) |
+| Ver discos, saúde e velocidade | Página | `pages/storage.rs:148` `draw`; `:173` `draw_disks`; `:257` `draw_health`; `sys/disks.rs:236` `list`; `:246` `sample`; `:528` `spawn_health`; `:150` `is_ssd` (usado por `sys/copy.rs:472` `workers`) | Vistas Saúde e Ferramentas no cartão da direita |
+| Carregar discos e redes sem prender a janela | Abrir a página (`refresh_page` `app.rs:4204`, `Page::Storage`) | `App::load_disks_bg` `app.rs:2004` (thread `discos`, resultado em `App.disk_load` `app.rs:428`); `got_disks` `app.rs:1993`; `take_ready` `app.rs:5549` (teste `take_ready_ends_the_load_only_when_it_arrives`); `draw` recolhe e mostra "Lendo os discos e as redes…" enquanto `disk_load` existe | `load_disks` `app.rs:1986` (Ajustes, Ferramentas, Pesquisa) continua síncrona e descarta a leitura em andamento. `WM_DESTROY` zera `disk_load` |
+| Ver redes (adaptadores) | Página | `pages/storage.rs:607` `draw_nets`; `sys/nets.rs:43` `list`; `:115` `sample` | |
+| Cores e nomes de saúde | Automático | `pages/storage.rs:114` `level_color`; `:123` `level_name`; `:140` `fmt_hours` | |
+| Analisar e reparar (CHKDSK) | Ferramentas → Analisar / Reparar… | `pages/storage.rs:360` `draw_tools`; `:319` `start`; `:293` `poll`; `:440` `draw_run`; `:427` `outcome`; `sys/disks.rs:630` `script`; `:671` `run_job`; `:700` `parse_log` | PowerShell do sistema oculto e elevado (UAC no clique) grava o log em `%TEMP%\prisma-disco-*.log`; marcas `@@fim` e `@@faixa`. Reparo no volume do Windows fica para a reinicialização |
+| Formatar, trocar letra, redimensionar, apagar e criar partição | Ferramentas → janelas de confirmação | `pages/storage.rs:483` `draw_sheet`; `:343` `new_sheet`; `:41` `Sheet::job`; `:103` `system_letters`; `:110` `prisma_on`; `sys/disks.rs:605` `refuse`; `:576` `check_label`; `:717` `free_letters` | `refuse` bloqueia formatar/apagar no disco do Windows e trocar a letra do Windows; formatar e apagar pedem a letra digitada. Testes em `sys/disks.rs` (`mod tests`) |
 
 ### 4.4 Espaço em disco (`src/pages/analyze.rs`, `draw` linha 125)
 
