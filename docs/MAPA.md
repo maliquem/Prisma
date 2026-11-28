@@ -56,25 +56,49 @@ Convenção: `arquivo:linha nome`. "Atalho" é a combinação global (chaves `hk
 ## 2. Fluxos que atravessam arquivos
 
 ### 2.1 Atalho global
+
 1. O Windows manda `WM_HOTKEY` para `hub_proc` (`src/app.rs:4360`).
 2. `on_hotkey` (`src/app.rs:1501`) escolhe a ação pelo número `HK_*` (`src/app.rs:259-291`).
 3. Os números são registrados por `register_hotkeys` (`src/app.rs:1266`), que lê os campos `hk_*` de `Config` (`src/config.rs:307`, em diante).
 4. O atalho de fechar à força tem gancho próprio: `hook_force_key` e `sync_hook` (`src/app.rs:1557`, `1521`).
-5. Os atalhos ficam pausados enquanto o teclado do Prisma ou a captura de atalho está aberta (`pause_hotkeys`, `src/app.rs:1432`). `remote_window` `app.rs:213`, com uma janela de acesso remoto na frente (a de assistir do Prisma, classe PrismaAssistir, Parsec, Área de Trabalho Remota, Moonlight, RustDesk, AnyDesk, TeamViewer), `on_tick` solta os atalhos por `pause_hotkeys`, para as teclas irem ao PC do outro lado. Teste `remote_window_frees_hotkeys`.
+5. Os atalhos ficam pausados enquanto o teclado do Prisma ou a captura de atalho está aberta (`pause_hotkeys`, `src/app.rs:1432`).
+   - `remote_window` `app.rs:213`: com uma janela de acesso remoto na frente (a de assistir do Prisma, classe PrismaAssistir, Parsec, Área de Trabalho Remota, Moonlight, RustDesk, AnyDesk, TeamViewer), `on_tick` solta os atalhos por `pause_hotkeys`, para as teclas irem ao PC do outro lado.
+   - Teste `remote_window_frees_hotkeys`.
 
 ### 2.2 Controle (do controle físico até a ação)
-1. Leitura: `src/sys/pads.rs` (`start` linha 235, `list` 240, leitura HID e XInput). Cada leitura vai para o mapeamento em `sys/pads.rs:1725` (HID) e `sys/pads.rs:1858` (XInput), ambos chamando `remap::feed`.
-2. `remap::feed` (`src/sys/remap.rs:2216`) primeiro entrega a leitura ao teclado do Prisma (`osk::feed`, `src/sys/osk.rs:301`) e ao radial (`radial::feed`, `src/sys/radial.rs:285`). Com a janela do Prisma em foco, `nav::feed` (`src/sys/nav.rs:179`, chamado em `remap.rs:2233`) faz a navegação e devolve ao mapeamento só a parada de emergência, o botão do radial e o movimento (gyro, acelerômetro e touchpad), que a navegação não usa (`rest`, `nav.rs:203`). Se nenhum deles pegar, o mapeamento (`Engine::step`, `remap.rs:2614`) gera ações. `remap::forget` (`remap.rs:2618`, chamado em `pads.rs:1607` e `:1899`) manda esquecer a tecla em `nav::forget` (`nav.rs:170`), `osk::forget` (`osk.rs:291`) e `radial::forget` (`radial.rs:275`).
-3. As ações saem como `Act` e vão para `remap::send` (`remap.rs:2760`), que manda teclas e cliques ao Windows. A ligação de macro sai como `Act::Down`/`Act::Up(Out::Macro(n))` e `feed` (`remap.rs:1679`) a passa a `macros::press` e `macros::release`.
+
+1. Leitura: `src/sys/pads.rs` (`start` linha 235, `list` 240, leitura HID e XInput).
+   - Cada leitura vai para o mapeamento em `sys/pads.rs:1725` (HID) e `sys/pads.rs:1858` (XInput), ambos chamando `remap::feed`.
+2. `remap::feed` (`src/sys/remap.rs:2216`) primeiro entrega a leitura ao teclado do Prisma (`osk::feed`, `src/sys/osk.rs:301`) e ao radial (`radial::feed`, `src/sys/radial.rs:285`).
+   - Com a janela do Prisma em foco, `nav::feed` (`src/sys/nav.rs:179`, chamado em `remap.rs:2233`) faz a navegação.
+   - `nav::feed` devolve ao mapeamento só a parada de emergência, o botão do radial e o movimento (gyro, acelerômetro e touchpad), que a navegação não usa (`rest`, `nav.rs:203`).
+   - Se nenhum deles pegar, o mapeamento (`Engine::step`, `remap.rs:2614`) gera ações.
+   - `remap::forget` (`remap.rs:2618`, chamado em `pads.rs:1607` e `:1899`) manda esquecer a tecla em `nav::forget` (`nav.rs:170`), `osk::forget` (`osk.rs:291`) e `radial::forget` (`radial.rs:275`).
+3. As ações saem como `Act` e vão para `remap::send` (`remap.rs:2760`), que manda teclas e cliques ao Windows.
+   - A ligação de macro sai como `Act::Down`/`Act::Up(Out::Macro(n))` e `feed` (`remap.rs:1679`) a passa a `macros::press` e `macros::release`.
 4. Eventos para a janela principal entram por `pads::emit` (`pads.rs:422`) e saem por `pads::take_events` (`pads.rs:318`). Quem consome é `pad_events` (`src/app.rs:3847`).
-5. `Event::Action { id, pad }` vai para `pad_action` (`src/app.rs:4030`): `RADIAL` abre o radial, `KEYBOARD` abre ou fecha o teclado, `SOUND + n` troca a combinação de som, `DESKTOP_MODE` liga e desliga `cfg.pad_desktop`, e o resto é atalho (`action_hotkey` em `src/app.rs`) que chama `on_hotkey`. Enquanto o radial está aberto (`radial::holding(key)`), a ponte Xbox (`xbridge::to_game`) entrega ao jogo o controle de quem abriu parado; os outros jogadores seguem.
+5. `Event::Action { id, pad }` vai para `pad_action` (`src/app.rs:4030`):
+   - `RADIAL` abre o radial; `KEYBOARD` abre ou fecha o teclado; `SOUND + n` troca a combinação de som; `DESKTOP_MODE` liga e desliga `cfg.pad_desktop`.
+   - O resto é atalho (`action_hotkey` em `src/app.rs`) que chama `on_hotkey`.
+   - Enquanto o radial está aberto (`radial::holding(key)`), a ponte Xbox (`xbridge::to_game`) entrega ao jogo o controle de quem abriu parado; os outros jogadores seguem.
 6. `Event::Keyboard` chama `keyboard_refresh` (`app.rs:3812`). `Event::Radial` chama `self.radial.update` dentro de `pad_events` (`app.rs:3847`).
 7. `apply_pads` (`src/app.rs:4101`) manda ao leitor os limites de aviso e o mapeamento ligado (`pads::set_limits` `pads.rs:328`, `remap::configure` `remap.rs:2055`) e o modo Desktop (`remap::set_desktop`). Com ele desligado, ou com a janela de assistir (classe PrismaAssistir) na frente (`WATCHING`, lido em `focus_tick`), `no_desktop` troca o perfil Desktop pelo Base em `on_focus`, `prof_of` (perfil fixo do controle) e `pad_switch` (troca pelo radial), e a troca Guia + gatilhos some em `feed` e `swallowed`. `WATCHING` vale para toda classe que começa com PrismaAssistir (o menu do assistir também toma o foco).
 
 ### 2.3 Ações do Prisma (`remap::ACTIONS`)
-`ACTIONS` tem 60 itens (`src/sys/remap.rs:161-224`), e as funções de fora das páginas que vieram depois ficam em `MORE` (índices 90 a 96, depois de `MACRO_REC`). O índice é o número salvo no perfil do controle, e a ordem não pode mudar (só cresce no fim). `action_name` dá o nome, `is_action` diz se o número é válido e `prisma_actions` lista todas. Quem despacha é `pad_action` (`src/app.rs:4030`), com `action_hotkey` (`src/app.rs:311`) dando o atalho de cada uma.
 
-**Regra: toda função nova do Prisma entra no Menu Radial e na página Atalhos.** Acrescentar no fim de `remap::MORE` (ou, se for página, no fim de `ACTIONS`), e então em `action_hotkey` (`app.rs`, o atalho que ela chama; o tamanho da tabela `MORE` dali segue `remap::MORE.len()`, então o compilador cobra), `action_section` (`remap.rs`, a seção no seletor) e `action_icon` (`pages/mod.rs`). Função sem atalho próprio ganha um caso em `pad_action` (como `DESKTOP_MODE`). Se for uma foto, o radial tem de sumir antes dela: acrescentar no teste de `fired` em `Radial::update` (`overlays.rs`, hoje 0 a 5 e `SHOT_MON`). O radial (`pages/controllers.rs`), o seletor de ações dos perfis (`pages/pad_profiles.rs`) e o cartão Funções do Prisma da página Atalhos (`pages/shortcuts.rs`) leem `prisma_actions`, então ela aparece sozinha nos três.
+- `ACTIONS` tem 60 itens (`src/sys/remap.rs:161-224`). As funções de fora das páginas que vieram depois ficam em `MORE` (índices 90 a 96, depois de `MACRO_REC`).
+- O índice é o número salvo no perfil do controle, e a ordem não pode mudar (só cresce no fim).
+- `action_name` dá o nome, `is_action` diz se o número é válido e `prisma_actions` lista todas.
+- Quem despacha é `pad_action` (`src/app.rs:4030`), com `action_hotkey` (`src/app.rs:311`) dando o atalho de cada uma.
+
+**Regra: toda função nova do Prisma entra no Menu Radial e na página Atalhos.**
+
+- Acrescentar no fim de `remap::MORE` (ou, se for página, no fim de `ACTIONS`).
+- Depois, em `action_hotkey` (`app.rs`, o atalho que ela chama; o tamanho da tabela `MORE` dali segue `remap::MORE.len()`, então o compilador cobra).
+- Depois, `action_section` (`remap.rs`, a seção no seletor) e `action_icon` (`pages/mod.rs`).
+- Função sem atalho próprio ganha um caso em `pad_action` (como `DESKTOP_MODE`).
+- Se for uma foto, o radial tem de sumir antes dela: acrescentar no teste de `fired` em `Radial::update` (`overlays.rs`, hoje 0 a 5 e `SHOT_MON`).
+- O radial (`pages/controllers.rs`), o seletor de ações dos perfis (`pages/pad_profiles.rs`) e o cartão Funções do Prisma da página Atalhos (`pages/shortcuts.rs`) leem `prisma_actions`, então ela aparece sozinha nos três.
 
 | Índice | Nome em `ACTIONS` | O que o Prisma faz | Despacho |
 |---|---|---|---|
@@ -120,7 +144,9 @@ Convenção: `arquivo:linha nome`. "Atalho" é a combinação global (chaves `hk
 | 100+ | Combinação de som n | `sound_default(n)` (`app.rs:2314`); `SOUND` = 100 (`remap.rs:293`) | `HK_SND` (100+) |
 
 ### 2.4 Prisma Launcher (`prisma-link`)
-1. Capacidades anunciadas: constantes em `crates/prisma-link/src/lib.rs:29-98` (ex.: `PAGE_METER`, linha 31; `HDR`, linha 43; `GAMES`, linha 97). A lista enviada é `caps_with` em `src/link.rs:181`, chamada por `caps` (`link.rs:176`).
+
+1. Capacidades anunciadas: constantes em `crates/prisma-link/src/lib.rs:29-98` (ex.: `PAGE_METER`, linha 31; `HDR`, linha 43; `GAMES`, linha 97).
+   - A lista enviada é `caps_with` em `src/link.rs:181`, chamada por `caps` (`link.rs:176`).
 2. Pedidos chegam como `Request` (`crates/prisma-link/src/proto.rs:5`): `OpenPage`, `SaveReplay`, `ShareInvite`, `CaptureDirs`, `GameStarted`, `GameStopped`, `MeterView`, `PowerPlans`, `SetPowerPlan`, `Fullscreen`, `Volume`, `Hdr`, `NvidiaCatalog`, `NvidiaGet`, `NvidiaSet`, `WindowShot`, `RecordWindow`, `Controllers`, `PadProfiles`, `SetPadProfile`, `PadStop`, `PadMap`, `PadBridge`, `Keyboard`, `Games`.
 3. `wait_of` (`src/link.rs:160`) decide se o Launcher espera resposta (convite, pastas).
 4. `on_link` (`src/link.rs:381`) atende cada `Request`:
@@ -146,32 +172,47 @@ Convenção: `arquivo:linha nome`. "Atalho" é a combinação global (chaves `hk
 | Watch | (no `prisma-link`) | `Request::Watch` (`proto.rs:170`, capacidade `cap::WATCH` `lib.rs:107`): o servidor (`attend`, `crates/prisma-link/src/server.rs:73`) descarta os avisos antigos e passa a mandar os novos sozinho, olhando o cano com `available` (`pipe.rs:29`, `PeekNamedPipe`) a cada `WATCH_POLL` (`server.rs:26`). O Launcher lê com `Client::events` (`client.rs:108`); `recv` guarda os avisos que chegam no meio de uma resposta. |
 | LauncherGuide | (na thread do cano) | `Request::LauncherGuide` (`proto.rs:177`, capacidade `cap::CONTROLLERS_GUIDE` `lib.rs:109`): `serve_on` (`src/link.rs:292`) responde ali mesmo e chama `radial::set_launcher` (`src/sys/radial.rs:439`). Com o Launcher dono do Guia, o toque longo do radial espera pelo menos `hold_ms` e não dispara; com o overlay do Launcher aberto (ou até `CLOSE_GRACE` depois de fechar), o Guia não abre o radial (`trigger_with` `radial.rs:480`). Ao desconectar, `serve_events` (`server.rs:46`) chama `ended`, que zera o estado. |
 
-Avisos do Prisma ao Launcher: `Reply::OptionsChanged { exe }` (`proto.rs:570`, `Reply::is_event` `:579`). Saem por `link::options_changed` (`src/link.rs:192`, canal `EVENTS` `:185`, 64 vagas; cheio ou sem Launcher olhando, o aviso se perde), chamado por `Config::save` (`src/config.rs`, `changed_games` `:828` compara as linhas por jogo de `GAME_KEYS` `:803` com a última gravada em `SAVED` `:808`; `game_lines` `:811`, `diff_games` `:820`, `text` `:1139`) e por `shader_profile::save_game` (`src/shader_profile.rs:268`, perfil de shader do jogo). Nome do jogo aberto: `GameStarted` guarda `(pid, nome)` em `GAMES` (`link.rs:188`), lido por `link::game_name` (`:199`). Recusa do RTX HDR: `link_hdr_mode` e as páginas usam `autohdr::refusal` (`src/sys/autohdr.rs:118`), que diz quando falta administrador.
-
-Tipos de resposta: `Reply` (`proto.rs:397`), `Page` (`proto.rs:379`), `MeterView` (`proto.rs:291`), `VolumeChange` (`proto.rs:299`), `NvidiaKind` (`proto.rs:357`). Códigos de erro: `lib.rs:101-114`. Versão do protocolo: `lib.rs:26`.
+- Avisos do Prisma ao Launcher: `Reply::OptionsChanged { exe }` (`proto.rs:570`, `Reply::is_event` `:579`).
+  - Saem por `link::options_changed` (`src/link.rs:192`, canal `EVENTS` `:185`, 64 vagas; cheio ou sem Launcher olhando, o aviso se perde).
+  - Chamado por `Config::save` (`src/config.rs`): `changed_games` `:828` compara as linhas por jogo de `GAME_KEYS` `:803` com a última gravada em `SAVED` `:808`; `game_lines` `:811`, `diff_games` `:820`, `text` `:1139`.
+  - Chamado por `shader_profile::save_game` (`src/shader_profile.rs:268`, perfil de shader do jogo).
+  - Nome do jogo aberto: `GameStarted` guarda `(pid, nome)` em `GAMES` (`link.rs:188`), lido por `link::game_name` (`:199`).
+  - Recusa do RTX HDR: `link_hdr_mode` e as páginas usam `autohdr::refusal` (`src/sys/autohdr.rs:118`), que diz quando falta administrador.
+- Tipos de resposta: `Reply` (`proto.rs:397`), `Page` (`proto.rs:379`), `MeterView` (`proto.rs:291`), `VolumeChange` (`proto.rs:299`), `NvidiaKind` (`proto.rs:357`).
+- Códigos de erro: `lib.rs:101-114`. Versão do protocolo: `lib.rs:26`.
 
 ### 2.5 config.ini
-- Caminho: `data_dir` (`src/config.rs:777`) mais `config.ini` (`config.rs:800`). Instalado, fica em `%APPDATA%\Prisma`; portátil, em `PrismaData` ao lado do .exe.
-- Leitura: `Config::load` (`src/config.rs:822`), uma linha `chave=valor` por vez, com `match` nas chaves. O texto vem de `read_text` (`config.rs:797`) e `text_of` (`config.rs:812`): bytes fora do UTF-8 e o BOM não fazem perder o resto; arquivo preso tenta por meio segundo. Se não abrir, `keep_file` fica ligado e `save` não grava por cima nesta sessão.
+
+- Caminho: `data_dir` (`src/config.rs:777`) mais `config.ini` (`config.rs:800`).
+  - Instalado, fica em `%APPDATA%\Prisma`; portátil, em `PrismaData` ao lado do .exe.
+- Leitura: `Config::load` (`src/config.rs:822`), uma linha `chave=valor` por vez, com `match` nas chaves.
+  - O texto vem de `read_text` (`config.rs:797`) e `text_of` (`config.rs:812`): bytes fora do UTF-8 e o BOM não fazem perder o resto; arquivo preso tenta por meio segundo.
+  - Se não abrir, `keep_file` fica ligado e `save` não grava por cima nesta sessão.
 - Gravação: `Config::save` (`src/config.rs:1080`), que usa `write_safe` (`config.rs:711`, reexportado de `prisma_shader`) para não deixar arquivo pela metade.
 - Valores padrão: `impl Default for Config` (`src/config.rs:543`). `hk_fullscreen`, `hk_widget`, `hk_optimize` = Ctrl+Alt+F, W e O; `hk_force` = Alt+F4.
 - Atalho em texto: `Hotkey::parse` (`config.rs:146`) e `Hotkey::label` (`config.rs:152`). Nome de tecla: `vk_name` (`config.rs:174`).
 - Radial: `parse_radial` (`config.rs:755`) e `parse_radial_prog` (`config.rs:767`).
 - Restaurar padrões de uma página: `Config::reset(Defaults)` (`config.rs:1327`). As páginas que aceitam isso estão em `enum Defaults` (`config.rs:280`).
 - Perfis por programa: `profile_mut` (`config.rs:1434`) e `profile` (`config.rs:1442`).
-- Ctrl+V nas pastas do Explorer: `paste_key` (campo `src/config.rs:556`; padrão, leitura e gravação em `config.rs`). Desligado até a pessoa ligar. Três lugares, uma caixa só: `paste_key_check` (`pages/adjust.rs:206`, pergunta antes de ligar) no cartão de Configurações e no pé da página Cópias (`pages/copies.rs:229` `draw`), e a linha **Substituir a cópia do Windows** das boas-vindas (`pages/welcome.rs:81`, desmarcada; `paste_after` `:54` só liga). Todos gravam por `set_paste_key` (`src/app.rs:1719`), que chama `sync_hook`.
-- Shift+Del nas pastas do Explorer: `del_key` (`src/config.rs:558`; leitura `config.rs:1120`, gravação `config.rs:1348`); `del_key_check` (`pages/adjust.rs:222`, no cartão de Configurações; no pé de Cópias `pages/copies.rs:244`; boas-vindas `pages/welcome.rs:124`, desmarcada). Todos gravam por `set_del_key` (`src/app.rs:1726`), que chama `sync_hook`.
+- Ctrl+V nas pastas do Explorer: `paste_key` (campo `src/config.rs:556`; padrão, leitura e gravação em `config.rs`). Desligado até a pessoa ligar.
+  - Três lugares, uma caixa só: `paste_key_check` (`pages/adjust.rs:206`, pergunta antes de ligar) no cartão de Configurações e no pé da página Cópias (`pages/copies.rs:229` `draw`), e a linha **Substituir a cópia do Windows** das boas-vindas (`pages/welcome.rs:81`, desmarcada; `paste_after` `:54` só liga).
+  - Todos gravam por `set_paste_key` (`src/app.rs:1719`), que chama `sync_hook`.
+- Shift+Del nas pastas do Explorer: `del_key` (`src/config.rs:558`; leitura `config.rs:1120`, gravação `config.rs:1348`).
+  - `del_key_check` (`pages/adjust.rs:222`, no cartão de Configurações; no pé de Cópias `pages/copies.rs:244`; boas-vindas `pages/welcome.rs:124`, desmarcada).
+  - Todos gravam por `set_del_key` (`src/app.rs:1726`), que chama `sync_hook`.
 - Funções desligadas: `funcs_off` (`config.rs:534`; padrão, leitura e gravação em `config.rs`); posições em `ACTION_PAGES` (`pages/mod.rs:307`); `parse_funcs` (`config.rs:738`) e `funcs_line` (`config.rs:751`); teste `funcs_off_round_trip` (`config.rs:1551`).
 - Aba Jogos: campo `games` (`config.rs:392`; linhas `game=`, lidas em `config.rs:969` e gravadas em `config.rs:1255`; tipo `Game` em `src/games.rs:20`) e campo `game_apis` (`config.rs:394`; linhas `game_api=exe|bits`, lidas em `config.rs:970` e gravadas em `config.rs:1257`; API de imagem vista rodando, `games.rs:426`).
 - Testes: `src/config.rs` tem 12 testes (`#[test]`).
 
 ### 2.6 Traduções
+
 - O texto em português no código é a chave. `i18n::tr` (`src/i18n.rs:182`) procura a tradução do idioma escolhido; sem tradução, mostra o próprio texto.
 - Idioma: `system_lang` (`i18n.rs:65`), `set_lang` (`i18n.rs:77`), `lang` (`i18n.rs:82`), `is_english` (`i18n.rs:87`), `set_english` (`i18n.rs:92`). `every` (`i18n.rs:60`) dá o texto em todos os idiomas.
 - Arquivos: `res/*.tsv`.
 - Textos sem tradução: a variável `PRISMA_I18N_MISS` (`src/i18n.rs:212`) faz o programa gravá-los.
 
 ### 2.7 Fotos de teste, flags e variáveis de ambiente
+
 As flags de teste ficam em `src/app.rs` (`start`, linha 366, e as checagens de `std::env::args`). Servem para gerar fotos e rodar um caso sem depender do uso manual.
 
 | Flag / variável | Onde | O que faz |
@@ -203,6 +244,7 @@ As flags de teste ficam em `src/app.rs` (`start`, linha 366, e as checagens de `
 | `PRISMA_FORCE_HDR`, `PRISMA_POOL`, `PRISMA_MININT`, `PRISMA_DROP`, `PRISMA_DROP_LATE`, `PRISMA_FMT`, `PRISMA_NO_WAKE`, `PRISMA_ENC`, `PRISMA_NVDEC_CPU`, `PRISMA_AQ` | `capture/engine.rs:343`, `capture/live.rs:282`, `292`, `359`, `360`, `666`, `682`, `capture/live_enc.rs:30`, `capture/nvdec.rs:386`, `capture/nvenc.rs:205` | Ajustes de captura para testes de desempenho. |
 
 ### 2.8 HDR dentro do jogo (`hook/src/`)
+
 A DLL do gancho entra no jogo e troca a cadeia de troca do jogo por uma FP16 scRGB, com a nossa curva de cor no meio. Só age com o HDR do Prisma ligado (`hdr::wanted`). Vulkan entra como camada do loader, sem registro no Windows.
 
 | Função | Como é chamada | Onde no código | Observações |
@@ -234,7 +276,6 @@ A DLL do gancho entra no jogo e troca a cadeia de troca do jogo por uma FP16 scR
 | OpenGL: blit e cadeia | Automático, a cada quadro | `Bridge::new` `hdrgl.rs:186`; `Window::new` `hdrgl.rs:243`; `Window::frame` `hdrgl.rs:303` (blit pelo WGL_NV_DX_interop2 numa textura D3D11 e cópia para a cadeia DXGI nossa) | |
 
 ---
-
 ## 3. Janela principal, bandeja, atalhos e ciclo de vida
 
 | Função (o que o usuário vê) | Como é chamada | Onde no código | Observações |
