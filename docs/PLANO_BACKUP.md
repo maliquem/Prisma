@@ -3,6 +3,7 @@
 Serve para: guiar a página Backup do Prisma (pastas escolhidas → Google Drive, regras por pasta).
 Estado (2026-11-28): filha A (motor da fase 1) e estudo do cfapi abertos. Cliente OAuth com ela (seção 2).
 Próximo passo: juntar a filha A, abrir a filha B (seção 7); ler o estudo do cfapi e levar a ela.
+Fase S (saves de jogos, 5.5): esperando as decisões 5.5.9 dela.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
@@ -139,6 +140,80 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 
 ### 5.4 Fase 4: depois
 - OneDrive e Dropbox. USN quando elevado.
+
+### 5.5 Fase S: saves de jogos (Prisma + Prisma Launcher), depois da fase 1
+Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões pendentes em 5.5.9.
+
+#### 5.5.1 O que faz
+- Jogo de PC: ao fim de cada sessão de jogo, sobe a pasta de save para o Drive como um slot novo (data, hora, PC).
+- Slots: N por jogo (padrão geral 10, ajustável no geral e por jogo); passou de N, o mais velho vai para a lixeira.
+- Slot igual ao anterior (mesmos hashes) não vira slot novo.
+- Restaurar pelo Prisma e pelo Launcher: lista de slots com data, hora e PC → substitui a pasta original.
+  - Proteção: antes de restaurar, o estado atual vira um slot "antes de restaurar" (não conta no N).
+- Dois PCs: antes de abrir o jogo pelo Launcher, se o Drive tem slot mais novo de outro PC, baixa e restaura.
+  - Progresso nos dois lados (local mudou depois do último slot e o Drive tem slot mais novo de outro PC):
+    pergunta qual manter; o outro vira slot (nada se perde).
+- Steam Cloud: ligar o backup do Prisma num jogo desliga a nuvem do Steam daquele jogo.
+- Emuladores: por emulador, pergunta "fazer backup de saves e save states?"; liga para todos os jogos dele.
+  - Sem slots (o emulador já tem os dele): ao fim da sessão, sobe os arquivos de save/state modificados.
+  - Outro PC: antes de abrir, baixa o save mais novo para a pasta do emulador; save state avisa "pode não ser
+    compatível" (versão do emulador ou core diferente).
+
+#### 5.5.2 Estrutura no Drive (pedido dela)
+- `Game Saves/Jogos de PC/<nome completo do jogo>/<slot AAAA-MM-DD HH-MM-SS - PC>/<caminho do save>/...`
+- `Game Saves/Emuladores/<emulador>/saves/...` e `.../states/...`
+- Caminho do save guardado na forma portável (`%USERPROFILE%\Documents\My Games\X`, `<path-to-game>\save`),
+  para outro PC mapear para o caminho dele.
+
+#### 5.5.3 Onde estão os saves
+- Jogo de PC: PCGamingWiki, que o Launcher já lê (`K:\src\Prisma Launcher\crates\launcher-core\src\metadata\pcgamingwiki.rs`,
+  `game_paths(…, "saves")` e `path_var` → `%APPDATA%`, `<path-to-game>`, `<user-id>`, `<Steam-folder>`).
+  - `<user-id>` (Steam, Ubisoft…): curinga; vale a pasta que existir.
+  - Caminho de registro (HKCU): fase depois (só arquivo agora).
+  - Sem dado no PCGamingWiki ou errado: ela escolhe a pasta à mão por jogo.
+  - Alternativa: manifest do Ludusavi (MIT, 17,8 MB, gerado do PCGamingWiki), só se o PCGamingWiki falhar
+    (pesquisa 2026-11-28: o PCGamingWiki respondeu 403 a acesso automático da pesquisa).
+- Emuladores: tabela por emulador dos presets do Launcher (`launcher-core/src/emulators/presets.rs`: DuckStation,
+  PCSX2, PPSSPP, Dolphin, Cemu, Ryujinx, Eden, Azahar, melonDS, mGBA, simple64, Snes9x, bsnes, Mesen, Flycast,
+  xemu, Xenia, RetroArch e cores), lendo a pasta de saves/states do config de cada um
+  (RetroArch: `savefile_directory`, `savestate_directory` em `retroarch.cfg`). Pesquisa por emulador na filha.
+
+#### 5.5.4 Steam Cloud
+- Medido (2026-11-28, `X:\steam\userdata\<conta>\7\remote\sharedconfig.vdf`): por jogo,
+  `Software/Valve/Steam/apps/<appid>/cloudenabled "0"`.
+- Hipótese: o Steam regrava o arquivo ao fechar → editar só com o Steam fechado; testar.
+- Antes de desligar, o primeiro slot sai do save local atual.
+
+#### 5.5.5 Divisão Prisma × Launcher
+- Prisma: motor do Drive, login, slots, comparação entre PCs, restaurar, aba "Saves" na página Backup.
+- Launcher: sabe o jogo, o caminho (PCGamingWiki), a sessão (`launch/tracker.rs` → `GameStarted`/`GameStopped`)
+  e abre o jogo (onde entra a sincronização antes de abrir). Pede tudo ao Prisma pelo `prisma-link`.
+- `prisma-link` (`crates/prisma-link/src/proto.rs`): pedidos novos `SaveBackup` (fim de sessão), `SaveSync` (antes
+  de abrir; responde "pode abrir" ou "pergunte"), `SaveSlots`, `SaveRestore`, `SaveConfig`.
+  - O Launcher pega o `prisma-link` do git por rev (`launcher-core/Cargo.toml:27`): subir a rev depois.
+- Jogo aberto fora do Launcher: backup no fim da sessão continua se o Launcher vê o processo; a sincronização
+  antes de abrir não acontece.
+
+#### 5.5.6 Hipóteses a medir
+- `drive.file` entre PCs: arquivo criado pelo Prisma no PC A aparece para o Prisma no PC B (mesmo cliente OAuth).
+  Sem isso, a fase S não funciona entre PCs. Medir primeiro.
+- Tempo de um slot típico (≤ 50 MB, centenas de arquivos).
+
+#### 5.5.7 Filhas
+- S1, Opus alto: `src/backup/saves.rs` (slots, layout, comparação, restaurar, Steam Cloud) + pedidos no `prisma-link`.
+- S2, Sonnet alto, no Prisma Launcher: chamadas no fim da sessão e antes de abrir, tela de slots e restaurar,
+  configuração por jogo e por emulador, tabela de pastas dos emuladores.
+- S3, Sonnet alto: aba Saves na página Backup do Prisma; guias e CHANGELOG dos dois projetos.
+
+#### 5.5.8 Testes
+- Jogo falso com pasta de save de teste e emulador com pasta de teste; nunca saves de verdade dela até ela
+  liberar. Dois PCs: simular com dois nomes de PC na mesma máquina.
+
+#### 5.5.9 Pendentes (dela)
+- "PC Game Week" = PCGamingWiki? (ditado por voz; confirmar).
+- O Prisma precisa estar aberto para o backup e a restauração (o Launcher só pede ao Prisma)?
+- Slot como pasta aberta (navegável no Drive, como ela descreveu) ou um .zip por slot (mais rápido com muitos
+  arquivos pequenos)?
 
 ## 6. Testes
 - Só pasta de teste no PC (fora de F:) e pasta de teste no Drive; nunca os arquivos dela.
