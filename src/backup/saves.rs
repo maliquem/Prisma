@@ -18,6 +18,7 @@ use prisma_link::{fail, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveSt
 use serde::{Deserialize, Serialize};
 
 use super::gdrive::rfc3339;
+use crate::sys::{u16_at, u32_at};
 use super::index::hex;
 use super::provider::{Ctl, Provider, Remote, Source, Up};
 
@@ -508,14 +509,6 @@ struct ZipEntry {
     off: u64,
 }
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-
 /// Entradas pelo diretório central (zip sem ZIP64, como o que `ZipOut` escreve).
 fn zip_entries(f: &mut std::fs::File) -> std::io::Result<Vec<ZipEntry>> {
     let bad = || std::io::Error::other("zip estragado");
@@ -662,12 +655,17 @@ impl Saves {
         self.save_cfg();
     }
 
-    /// Põe a nuvem da Steam do jogo de acordo com o modo: desligada em `LauncherOnly`, ligada em `Together`.
+    /// A nuvem da Steam do jogo deve estar desligada: backup ligado no modo `LauncherOnly`.
+    fn want_off(&self, g: &SaveGame) -> bool {
+        g.steam_appid != 0 && self.cfg.lock().unwrap().games.get(&g.name).is_some_and(|c| c.on) && self.mode(g) == SteamMode::LauncherOnly
+    }
+
+    /// Põe a nuvem da Steam do jogo como `want_off` pede.
     fn align_steam(&self, g: &SaveGame) -> Res<()> {
         if g.steam_appid == 0 {
             return Ok(());
         }
-        let off = self.mode(g) == SteamMode::LauncherOnly;
+        let off = self.want_off(g);
         if self.cfg.lock().unwrap().games.get(&g.name).is_some_and(|c| c.steam_off) != off {
             steam_cloud(g.steam_appid, !off)?;
             self.set_steam_off(&g.name, off);
@@ -675,13 +673,16 @@ impl Saves {
         Ok(())
     }
 
-    /// Religa a nuvem dos jogos `Together` desligada por uma restauração, se a Steam já fechou.
+    /// Com a Steam fechada, acerta a nuvem dos jogos fora de `want_off`: religa a desligada por uma restauração
+    /// ou por um backup desligado, e refaz o que falhou com a Steam aberta.
     fn relink(&self) {
-        let pending: Vec<SaveGame> = self.cfg.lock().unwrap().games.values().filter(|c| c.on && c.steam_off && c.game.steam_appid != 0).map(|c| c.game.clone()).collect();
+        let games: Vec<SaveGame> = self.cfg.lock().unwrap().games.values().filter(|c| c.game.steam_appid != 0).map(|c| c.game.clone()).collect();
+        let off = |g: &SaveGame| self.cfg.lock().unwrap().games.get(&g.name).is_some_and(|c| c.steam_off);
+        let pending: Vec<&SaveGame> = games.iter().filter(|g| off(g) != self.want_off(g)).collect();
         if pending.is_empty() || crate::sys::procs::running_exes().contains("steam.exe") {
             return;
         }
-        for g in pending.iter().filter(|g| self.mode(g) == SteamMode::Together) {
+        for g in pending {
             if let Err((_, e)) = self.align_steam(g) {
                 crate::config::log(&format!("saves: religar a nuvem da Steam de {}: {e}", g.name));
             }
@@ -832,12 +833,16 @@ impl Saves {
                 let s = self.make_slot(pv, folder, g, &files, c, true)?;
                 slots.insert(0, s.clone());
                 before = Some(link_slot(&s, None));
-                self.trim(pv, slots, self.keep(&g.name));
             }
         }
         let _ = std::fs::create_dir_all(self.dir.join("tmp"));
         let tmp = self.dir.join("tmp").join("restaurar.zip");
         pv.download(&target.id, &tmp).map_err(drive_err)?;
+        if before.is_some() {
+            // Depois do download e sem o alvo: um N menor não manda para a lixeira o slot que está voltando.
+            let rest: Vec<Slot> = slots.iter().filter(|s| s.id != target.id).cloned().collect();
+            self.trim(pv, &rest, self.keep(&g.name));
+        }
         let r = self.apply(&tmp, g, &files);
         let _ = std::fs::remove_file(&tmp);
         let d = r?;
@@ -872,7 +877,7 @@ impl Saves {
             }
         };
         for (i, s) in &spots {
-            let stage = PathBuf::from(format!("{}.prisma-novo", s.dir().display()));
+            let stage = PathBuf::from(format!("{}.prisma-novo-{i}", s.dir().display()));
             let _ = std::fs::remove_dir_all(&stage);
             staged.push((*i, stage.clone()));
             for mf in m.files.iter().filter(|x| x.root == *i) {
@@ -906,7 +911,11 @@ impl Saves {
                     } else if let Some(p) = d.parent() {
                         let _ = std::fs::create_dir_all(p);
                     }
-                    std::fs::rename(stage, d).map_err(disk_err)?;
+                    if let Err(e) = std::fs::rename(stage, d) {
+                        let _ = std::fs::rename(&old_dir, d);
+                        undo(&staged);
+                        return Err(disk_err(e));
+                    }
                     if old_dir.exists() && !crate::sys::uninstall::to_recycle(&old_dir.display().to_string()) {
                         let _ = std::fs::remove_dir_all(&old_dir);
                     }
@@ -996,10 +1005,13 @@ impl Saves {
             let Some(base) = self.folder(pv, &[EMU_DIR, &e.name, kind], up)? else { continue };
             let mut remote = Vec::new();
             Self::walk(pv, &base, "", &mut remote)?;
+            let names: HashMap<String, String> = remote.iter().map(|(k, _)| (k.to_lowercase(), k.clone())).collect();
             let remote: HashMap<String, Remote> = remote.into_iter().map(|(k, r)| (k.to_lowercase(), r)).collect();
             let moves = emu_plan(&disk, &remote, up);
             let mut dirs: HashMap<String, String> = HashMap::new();
             for (rel, r) in moves {
+                // Arquivo que só existe no Drive desce com o nome de lá (a chave do plano está em minúsculas).
+                let rel = if up { rel } else { names.get(&rel).cloned().unwrap_or(rel) };
                 let abs = root.join(&rel);
                 if up {
                     let (dir, name) = rel.rsplit_once('\\').map_or(("", rel.as_str()), |(d, n)| (d, n));
@@ -1039,7 +1051,7 @@ impl Saves {
     // ---------- configuração ----------
 
     /// `SaveConfig`. Devolve também o trabalho a abrir: `Enable` (`on: true` num jogo) ou `Align` (o modo da
-    /// Steam mudou para jogos ligados).
+    /// Steam mudou, ou o backup de um jogo da Steam desligou).
     fn config(&self, target: Option<&SaveTarget>, on: Option<bool>, keep: Option<u32>, mode: Option<SteamMode>) -> (Reply, Option<Job>) {
         let mut c = self.cfg.lock().unwrap();
         let mut job = None;
@@ -1072,7 +1084,7 @@ impl Saves {
                 }
                 if on == Some(true) {
                     job = Some(Job::Enable(g.clone()));
-                } else if moved && e.on && g.steam_appid != 0 {
+                } else if (moved || on.is_some()) && g.steam_appid != 0 {
                     job = Some(Job::Align(vec![g.clone()]));
                 }
                 (on_now, keep_now, steam_off, mode_now) = (e.on, e.keep, e.steam_off, e.steam_mode);
@@ -1130,7 +1142,7 @@ fn emu_plan<'a>(disk: &[super::scan::Local], remote: &'a HashMap<String, Remote>
         for (k, r) in remote {
             let l = here.get(k);
             if l.is_none_or(|l| (r.size != l.size || r.modified != rfc3339(l.mtime)) && r.modified > rfc3339(l.mtime)) {
-                // O nome como está no Drive (o caminho do PC é o mesmo, sem diferença de maiúsculas).
+                // Existe no PC: o nome de lá. Só no Drive: a chave; `emu_sync` volta ao nome do Drive.
                 out.push((l.map_or_else(|| k.clone(), |l| l.rel.clone()), Some(r)));
             }
         }
@@ -1258,7 +1270,9 @@ fn set_cloud_file(p: &Path, appid: u32, on: bool) -> Res<()> {
         if !keep.exists() {
             std::fs::write(&keep, &text).map_err(disk_err)?;
         }
-        std::fs::write(p, new).map_err(disk_err)?;
+        let tmp = PathBuf::from(format!("{}.prisma-tmp", p.display()));
+        std::fs::write(&tmp, new).map_err(disk_err)?;
+        std::fs::rename(&tmp, p).map_err(disk_err)?;
     }
     Ok(())
 }
@@ -1294,9 +1308,11 @@ struct Jobs {
     /// (id, chave do jogo, estado), o mais velho primeiro.
     list: VecDeque<(u64, String, SaveState)>,
     tx: Option<Sender<(u64, Job)>>,
+    /// Id do trabalho rodando agora (pedido igual a ele vira trabalho novo: o save pode ter mudado de novo).
+    running: u64,
 }
 
-static JOBS: Mutex<Jobs> = Mutex::new(Jobs { next: 0, list: VecDeque::new(), tx: None });
+static JOBS: Mutex<Jobs> = Mutex::new(Jobs { next: 0, list: VecDeque::new(), tx: None, running: 0 });
 
 fn saves() -> &'static Saves {
     static S: OnceLock<Saves> = OnceLock::new();
@@ -1327,15 +1343,15 @@ fn run(s: &Saves, pv: &dyn Provider, job: Job) -> SaveState {
     })
 }
 
-/// Põe o trabalho na fila (um por vez, numa thread). O mesmo pedido para o mesmo jogo, ainda na fila, devolve
-/// o id dele.
+/// Põe o trabalho na fila (um por vez, numa thread). O mesmo pedido para o mesmo jogo, ainda esperando na fila,
+/// devolve o id dele.
 fn submit(key: &str, job: Job) -> u64 {
     let mut j = JOBS.lock().unwrap();
     let key = match job.kind() {
         Some(k) => format!("{k}:{key}"),
         None => String::new(),
     };
-    if let Some((id, ..)) = j.list.iter().find(|(_, k, st)| !key.is_empty() && *k == key && *st == SaveState::Busy) {
+    if let Some((id, ..)) = j.list.iter().find(|(id, k, st)| !key.is_empty() && *k == key && *st == SaveState::Busy && *id != j.running) {
         return *id;
     }
     j.next += 1;
@@ -1348,6 +1364,7 @@ fn submit(key: &str, job: Job) -> u64 {
         let (tx, rx) = channel::<(u64, Job)>();
         let _ = std::thread::Builder::new().name("saves".into()).spawn(move || {
             for (id, job) in rx {
+                JOBS.lock().unwrap().running = id;
                 saves().relink();
                 let st = match super::engine().drive() {
                     Some(d) => run(saves(), &*d, job),
@@ -1372,8 +1389,9 @@ fn job_reply(job: u64) -> Reply {
     Reply::SaveJob { job, state: status(job) }
 }
 
+/// `reason` é detalhe em português (log); o launcher mostra o texto dele pelo `code`.
 fn refused(code: &str, reason: &str) -> Reply {
-    Reply::Failed { code: code.into(), reason: crate::i18n::tr(reason).into_owned() }
+    Reply::Failed { code: code.into(), reason: reason.into() }
 }
 
 /// Pedidos de saves do launcher, atendidos na thread do pipe (não esperam a janela). None: não é de saves.
@@ -1685,6 +1703,44 @@ mod tests {
         assert_ne!(digest(&gather(&g2).unwrap()).unwrap(), d1);
         assert_eq!(entry_dir("<path-to-game>\\save\\*.sav"), "[path-to-game]/save");
         assert_eq!(entry_dir("%APPDATA%\\Jogo"), "%APPDATA%/Jogo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restaurar_dois_caminhos_na_mesma_pasta() {
+        let dir = std::env::temp_dir().join(format!("prisma-saves-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let save = dir.join("jogo").join("save");
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(save.join("a.sav"), b"1").unwrap();
+        std::fs::write(save.join("b.txt"), b"2").unwrap();
+        let g = SaveGame {
+            name: "x".into(),
+            paths: vec!["<path-to-game>\\save\\*.sav".into(), "<path-to-game>\\save".into()],
+            install_dir: dir.join("jogo").display().to_string(),
+            steam_appid: 0,
+        };
+        let files = gather(&g).unwrap();
+        let d = digest(&files).unwrap();
+        let mfiles: Vec<MFile> = files
+            .iter()
+            .map(|f| MFile { root: f.root, rel: f.rel.clone(), entry: format!("e{}/{}", f.root, f.rel), size: f.size, sha256: f.sha.clone(), mtime: f.mtime })
+            .collect();
+        let m = Manifest { game: "x".into(), pc: "PC".into(), taken_at: 0, digest: d.clone(), paths: g.paths.clone(), files: mfiles };
+        let zip = dir.join("slot.zip");
+        let mut z = ZipOut::create(&zip).unwrap();
+        z.add(MANIFEST, &mut serde_json::to_vec(&m).unwrap().as_slice()).unwrap();
+        for (f, mf) in files.iter().zip(&m.files) {
+            z.add(&mf.entry, &mut std::fs::read(&f.abs).unwrap().as_slice()).unwrap();
+        }
+        z.finish().unwrap();
+        std::fs::write(save.join("a.sav"), b"9").unwrap();
+        std::fs::write(save.join("b.txt"), b"8").unwrap();
+        let s = Saves::new(dir.join("estado"), &["x"], "PC");
+        assert_eq!(s.apply(&zip, &g, &gather(&g).unwrap()).unwrap(), d);
+        assert_eq!(std::fs::read(save.join("a.sav")).unwrap(), b"1");
+        assert_eq!(std::fs::read(save.join("b.txt")).unwrap(), b"2");
+        assert!(!dir.join("jogo").join("save.prisma-novo-0").exists() && !dir.join("jogo").join("save.prisma-novo-1").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

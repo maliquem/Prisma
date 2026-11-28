@@ -15,6 +15,7 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 ## 1. Decisões
 
 ### 1.1 Pendentes (dela)
+- Saves: N de slots por PC (como está) ou um N só para todos os PCs (5.5.10).
 - Cliente OAuth: ela cria o projeto no Google Cloud (seção 2). Sem ele nada fala com o Drive.
 - Limite de apagar por rodada: proposto mais de 50 arquivos ou mais de 10% da pasta → para e pergunta; sem
   resposta ainda (vale o proposto até ela mudar; ajustável na tela).
@@ -218,8 +219,12 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
     a Steam estiver fechada (antes de cada trabalho de saves). Ela quis religar com o jogo aberto; por arquivo
     não dá (a Steam aberta regrava o `sharedconfig.vdf`).
   - `launcher_only`: nuvem desligada; `SaveSync` antes de abrir e backup no fim (o que S1 já fazia).
+  - Regra única (`want_off`): nuvem desligada só com backup ligado em `launcher_only`. Antes de cada trabalho,
+    com a Steam fechada, o Prisma acerta todo jogo fora dela (religa depois de restaurar ou de desligar o backup;
+    refaz a troca de modo que falhou com a Steam aberta).
   - Risco a testar com jogo real: a Steam, ao religar, pode mostrar o aviso de conflito em vez de subir o
-    restaurado.
+    restaurado. Como a nuvem só desliga com a Steam fechada e religa no próximo trabalho (em geral o `SaveSync`
+    antes de abrir), ela pode ficar desligada pouco tempo; ninguém mediu se isso basta.
 
 #### 5.5.5 Divisão Prisma × Launcher
 - Prisma: motor do Drive, login, slots, comparação entre PCs, restaurar, aba "Saves" na página Backup.
@@ -246,16 +251,19 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - `SaveSlotEdit {game, slot, label?, pinned?}` → `SaveJob` (~2,5 s); `done.slot` = o slot mudado. `label: ""`
     apaga o nome; até 60 letras (`invalid`). Fica no Drive (nome na descrição do arquivo, fixo em
     `appProperties.pinned`; o `modifiedTime` não muda), vale em todos os PCs. Fixo: não conta nos N e nunca sai.
-  - Pedidos iguais (backup, sync, ligar) do mesmo jogo, na fila, viram o mesmo trabalho; restaurar e editar não.
+  - Pedidos iguais (backup, sync, ligar) do mesmo jogo, esperando na fila, viram o mesmo trabalho; o que já está
+    rodando não junta (o save pode ter mudado de novo); restaurar e editar nunca juntam.
   - `SaveConfig {target?, on?, keep?, steam_mode?}` → `SaveConfig {pc, keep_default, steam_mode_default, on, keep,
     steam_mode, steam_cloud_off, job}`. Sem `target`: o geral. `keep: 0` num jogo volta ao geral; teto 1000.
     `steam_mode`: `together` | `launcher_only` | `general` (só num jogo: volta ao geral; na resposta, `null`).
   - `on: true` num jogo abre um trabalho (`job`): primeiro slot e, em `launcher_only`, nuvem da Steam desligada
-    (falha `steam_open` com a Steam aberta). Trocar o modo de jogos ligados abre um trabalho que liga ou desliga
-    a nuvem deles (mesma falha).
+    (falha `steam_open` com a Steam aberta). Trocar o modo, ou desligar o backup de um jogo da Steam, abre um
+    trabalho que liga ou desliga a nuvem (mesma falha; o Prisma refaz sozinho no próximo trabalho com a Steam
+    fechada).
   - `steam_cloud_off`: a nuvem está desligada pelo Prisma; em `together`, só até religar depois de restaurar.
   - `SaveRestore` em `together` pede a Steam fechada (`steam_open`); o Launcher pede para fechar e repete.
   - Sem login: `Failed {no_login}` na hora, sem trabalho.
+  - `reason` é detalhe em português, para o log; o Launcher mostra o texto dele pelo `code`.
   - Códigos (`prisma_link::fail`): `no_login`, `drive`, `not_found` (sem save neste PC, ou o slot sumiu),
     `steam_open`, `invalid`, `failed`, `not_supported` (Steam não achada).
   - O Launcher pega o `prisma-link` do git por rev (`launcher-core/Cargo.toml:27`): subir a rev depois.
@@ -305,9 +313,13 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   (caminhos portáveis, arquivos, hash) e `<caminho portável>/<arquivo>` (`<>` viram `[]`); o `tar` do Windows abre.
 - Sync (`decide`): conta só slot normal de outro PC depois da base (sem base: o mais novo); igual ao local → nada;
   sem save local ou local igual à base → traz; senão pergunta.
-- Restaurar uma pasta: extrai para `<pasta>.prisma-novo`, renomeia a antiga para `.prisma-velho`, troca e manda a
-  antiga para a Lixeira. Arquivo solto e padrão: um por um.
+- Restaurar uma pasta: extrai para `<pasta>.prisma-novo-<n>` (um por caminho: dois caminhos podem ter a mesma
+  pasta), renomeia a antiga para `.prisma-velho`, troca e manda a antiga para a Lixeira; se a troca falha, a antiga
+  volta. Arquivo solto e padrão: um por um.
+- Restaurar apara o N só depois de baixar o alvo, sem contar o alvo.
 - N: os "antes de restaurar" têm o mesmo N, contado à parte; `keep` 0 vale 1; os fixos ficam fora da conta.
+- N é guardado por PC, mas a pasta do jogo no Drive é a mesma: o PC com N menor apara o histórico dos dois.
+  Decisão pendente dela: N por PC (como está) ou um N só, guardado no Drive.
 - Nome e fixo (pedido dela pela sessão do Launcher, 2026-11-28): testado no Drive real; com N = 1 o fixo
   ficou e o comum velho foi para a lixeira; o outro PC vê nome e fixo; a ordem não muda.
 - Emuladores: arquivos soltos; o envio põe a data do arquivo no `modifiedTime`; passa de lado o arquivo novo ou
