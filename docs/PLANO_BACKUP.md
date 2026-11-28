@@ -1,10 +1,10 @@
 # Plano: backup em nuvem (Google Drive primeiro)
 
 Serve para: guiar a página Backup do Prisma (pastas escolhidas → Google Drive, regras por pasta).
-Estado (2026-11-28): filha A (motor da fase 1) e estudo do cfapi abertos. Cliente OAuth com ela (seção 2).
+Estado (2026-11-28): filha A (motor da fase 1) pronta no branch `claude/backup-motor-fd7471`, teste ao vivo feito
+(seção 3, "Medido"); estudo do cfapi aberto. Cliente OAuth com ela (seção 2), app do Google em modo Teste.
 Próximo passo: juntar a filha A, abrir a filha B (seção 7); ler o estudo do cfapi e levar a ela.
 Fase S (saves de jogos, 5.5): esperando as decisões 5.5.9 dela.
-Teste ao vivo da fase 1 (login dela) adiado até ela voltar ao computador (2026-11-28).
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
@@ -58,8 +58,21 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Login: loopback `127.0.0.1:<porta livre>` + PKCE S256; refresh token no Credential Manager (`CredWriteW`,
   feature `Win32_Security_Credentials`, falta no `Cargo.toml`).
 - Hipótese, medir na fase 1: com `drive.file`, `changes.list` só traz arquivos criados pelo app.
-- Hipótese, medir na fase 1: `fields=...sha256Checksum,md5Checksum` volta preenchido logo após o upload.
-- Hipótese, medir: criar muitos arquivos pequenos tem teto próprio (poucos por segundo); define o paralelismo.
+- Medido (2026-11-28): `sha256Checksum` vem preenchido já na resposta do upload (5.000/5.000 pequenos, 3/3 de
+  2 GB, 12/12 de 16 MiB); "Conferir" achou 0 diferentes em 1.003 arquivos.
+- Medido: arquivos pequenos (1–64 KB) sobem a ~4/s com 6 threads (5.000 em 1.307 s; 1.000 em 237 s). Teto do
+  Drive, não do link.
+- Medido: 12 × 16 MiB com 1 / 6 / 12 threads = 5,3 / 14,7 / 18,5 MB/s; 3 × 2 GB com 6 threads = 25,7 MB/s
+  (pedaço 32 MiB). Velocidade do link não medida à parte.
+- Medido: pico do working set 26–56 MB com repouso de 19 MB (+37 MB no pior caso, 12 threads); meta de 4.2 cumprida.
+- Medido: segunda rodada sem mudança termina em 1–2 s e não envia nada (6 GB e 1.000 pequenos).
+- Medido: o WinHttp segue o 308 do envio resumível como redirecionamento e falha (erro 12156); desligar com
+  `WINHTTP_OPTION_REDIRECT_POLICY_NEVER` em cada pedido.
+- Medido: com `drive.file`, mandar para a lixeira uma pasta com muitos descendentes dá 403 ("write access to all
+  of the children"), mesmo todos criados pelo app e já na lixeira: falhou na de ~5.000; as de 500 e 1.000 foram (direto ou depois dos filhos, não separado).
+  `test::trash_tree` desce e manda os filhos antes; a pasta `pequenos` (5.000 abaixo) ficou vazia e fora da
+  lixeira. Fase 2: apagar no Drive vai arquivo por arquivo, nunca a pasta grande de uma vez.
+- Modo Teste do Google: o refresh token vence em 7 dias; publicar o app evita.
 
 ## 4. Arquitetura (novo `src/backup/`, nenhum arquivo de `copy.rs`/`copylist.rs`/`copies.rs`)
 | Arquivo | O que faz |
@@ -121,6 +134,7 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Pronto quando: pasta de teste com 5.000 pequenos + 3 grandes (≥ 2 GB) sobe inteira, hash confere no servidor,
   segunda rodada sem mudança termina em segundos e não envia nada, o envio usa o link inteiro (medir) e o
   pico de RAM fica na meta de 4.2 (medir o working set de pico).
+  Cumprido em 2026-11-28 (seção 3), com os grandes numa rodada à parte depois da correção do 308.
 
 ### 5.2 Fase 2: apagar e baixar
 - `changes.list` com cursor guardado; índice remoto.

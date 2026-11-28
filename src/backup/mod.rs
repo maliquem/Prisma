@@ -1,0 +1,411 @@
+//! Backup em nuvem (fase 1: Google Drive, só envio). Plano: `docs/PLANO_BACKUP.md`.
+//!
+//! API para a tela (`pages/backup.rs`). Tudo é rápido e não bloqueia: o motor roda em threads próprias.
+//! - Conta: `has_client()`, `import_client(caminho do JSON do Google)`, `logged_in()`, `login()` (abre o
+//!   navegador numa thread; `snapshot().login_busy`/`login_error`), `logout()`.
+//! - Pastas: `folders()`, `add(raiz)`, `remove(id)`, `set_rules(id, Rules)`, `set_excl(id, padrões)`,
+//!   `set_schedule(id, Schedule)`, `next_run(id)` (próximo horário em minutos locais, como
+//!   `sys::copylist::now`; `sys::copylist::civil` dá data e hora).
+//! - Estado: `snapshot()` (contagem por pasta: no PC e no Drive / só no PC / só no Drive / pendente, e o
+//!   progresso: MB/s, arquivos, ETA, erros com motivo), `items(id, filtro, texto)` para a lista filtrável.
+//! - Ações: `run_now()` ("Fazer agora"), `check()` ("Conferir": refaz o índice pelo Drive), `pause(bool)`,
+//!   `set_threads(1..=16)`, `set_chunk_mb(n)` (vira múltiplo de 256 KiB).
+//!
+//! O motor começa com `start()` (no `app::start`): roda ao abrir, quando a agenda de uma pasta manda e, nas
+//! pastas com "sempre que tiver algo novo", 10 s depois da última mudança.
+//! Linha de comando: `--backup-client=<json>`, `--backup-login`, e no debug `--test-backup=<pasta>`
+//! (uma rodada para `Prisma Backup Teste/` no Drive, relatório em `<dados>\backup\teste\relatorio.txt`;
+//! `--backup-threads=N`, `--backup-check`) e `--test-backup-clean` (manda a pasta de teste para a lixeira).
+
+// A tela que usa a API vem de outra sessão; até lá parte dela fica sem chamador.
+#![allow(dead_code)]
+
+mod gdrive;
+mod http;
+mod index;
+mod oauth;
+mod plan;
+mod provider;
+mod run;
+mod scan;
+mod schedule;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub use plan::{Item, Rules, Status, DEFAULT_EXCL};
+pub use run::Progress;
+pub use schedule::Schedule;
+
+use run::Engine;
+
+/// Uma pasta do backup. `name` é o nome dela no Drive (único entre as pastas).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folder {
+    pub id: u32,
+    pub root: PathBuf,
+    pub name: String,
+    pub rules: Rules,
+    pub excl: Vec<String>,
+    pub sched: Schedule,
+    /// Última rodada que enviou, em minutos locais (0 = nunca).
+    pub last: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderView {
+    pub id: u32,
+    pub name: String,
+    pub root: PathBuf,
+    /// Pasta ou disco ausente: nada acontece com ela.
+    pub absent: bool,
+    pub both: usize,
+    pub local_only: usize,
+    pub remote_only: usize,
+    pub pending: usize,
+    /// Já foi varrida desde que o Prisma abriu (senão as contagens ainda são 0).
+    pub scanned: bool,
+    pub sched: Schedule,
+    pub next: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub folders: Vec<FolderView>,
+    pub progress: Progress,
+    pub has_client: bool,
+    pub logged_in: bool,
+    pub login_busy: bool,
+    pub login_error: Option<String>,
+    pub threads: usize,
+    pub chunk_mb: u64,
+}
+
+static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
+static LOGIN_BUSY: AtomicBool = AtomicBool::new(false);
+static LOGIN_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn engine() -> &'static Arc<Engine> {
+    ENGINE.get_or_init(|| {
+        let e = Engine::new(crate::config::data_dir().join("backup"), "Prisma Backup");
+        e.load_folders();
+        Arc::new(e)
+    })
+}
+
+/// Liga o motor (uma vez).
+pub fn start() {
+    if STARTED.swap(true, Relaxed) {
+        return;
+    }
+    let e = engine().clone();
+    let _ = std::thread::Builder::new().name("backup".into()).spawn(move || e.serve());
+}
+
+pub fn folders() -> Vec<Folder> {
+    engine().folders.lock().unwrap().clone()
+}
+
+fn same_or_inside(a: &Path, b: &Path) -> bool {
+    let low = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    let (a, b) = (low(a), low(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// Põe uma pasta no backup e pede a primeira rodada dela.
+pub fn add(root: &Path) -> Result<u32, &'static str> {
+    if !root.is_absolute() || !root.is_dir() {
+        return Err("pasta não encontrada");
+    }
+    let e = engine();
+    let id = {
+        let mut list = e.folders.lock().unwrap();
+        if list.iter().any(|f| same_or_inside(&f.root, root)) {
+            return Err("essa pasta já está no backup, ou dentro de outra que está");
+        }
+        let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| format!("Disco {}", root.display().to_string().trim_end_matches(['\\', ':'])));
+        let mut name = base.clone();
+        for n in 2.. {
+            if !list.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
+                break;
+            }
+            name = format!("{base} ({n})");
+        }
+        let id = list.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
+        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched: Schedule::default(), last: 0 });
+        id
+    };
+    e.save_folders();
+    let _ = std::fs::remove_file(e.idx_path(id));
+    e.kick_one(id);
+    Ok(id)
+}
+
+/// Tira a pasta do backup. O que já está no Drive fica lá.
+pub fn remove(id: u32) {
+    let e = engine();
+    e.folders.lock().unwrap().retain(|f| f.id != id);
+    e.save_folders();
+    e.forget_view(id);
+    let _ = std::fs::remove_file(e.idx_path(id));
+}
+
+fn change(id: u32, f: impl FnOnce(&mut Folder)) {
+    let e = engine();
+    if let Some(x) = e.folders.lock().unwrap().iter_mut().find(|x| x.id == id) {
+        f(x);
+    }
+    e.save_folders();
+    e.kick_one(id);
+}
+
+pub fn set_rules(id: u32, rules: Rules) {
+    change(id, |f| f.rules = rules);
+}
+
+pub fn set_excl(id: u32, excl: Vec<String>) {
+    change(id, |f| f.excl = excl);
+}
+
+/// Troca a agenda; o próximo horário conta a partir de agora.
+pub fn set_schedule(id: u32, sched: Schedule) {
+    let e = engine();
+    if let Some(x) = e.folders.lock().unwrap().iter_mut().find(|x| x.id == id) {
+        x.sched = sched;
+        x.last = crate::sys::copylist::now();
+    }
+    e.save_folders();
+}
+
+pub fn next_run(id: u32) -> Option<i64> {
+    engine().folders.lock().unwrap().iter().find(|f| f.id == id).and_then(|f| f.sched.next(f.last))
+}
+
+pub fn snapshot() -> Snapshot {
+    let e = engine();
+    let folders = folders()
+        .into_iter()
+        .map(|f| {
+            let v = e.view(f.id);
+            let n = |s: Status| v.as_ref().map_or(0, |v| v.items.iter().filter(|i| i.status == s).count());
+            FolderView {
+                id: f.id,
+                absent: v.as_ref().is_some_and(|v| v.absent),
+                both: n(Status::Both),
+                local_only: n(Status::LocalOnly),
+                remote_only: n(Status::RemoteOnly),
+                pending: n(Status::Pending),
+                scanned: v.is_some(),
+                next: f.sched.next(f.last),
+                sched: f.sched,
+                name: f.name,
+                root: f.root,
+            }
+        })
+        .collect();
+    Snapshot {
+        folders,
+        progress: e.progress(),
+        has_client: oauth::has_client(),
+        logged_in: oauth::logged_in(),
+        login_busy: LOGIN_BUSY.load(Relaxed),
+        login_error: LOGIN_ERROR.lock().unwrap().clone(),
+        threads: e.threads.load(Relaxed),
+        chunk_mb: e.chunk.load(Relaxed) >> 20,
+    }
+}
+
+/// Lista da pasta, filtrada por estado e por um trecho do caminho (sem diferença de maiúsculas).
+pub fn items(id: u32, filter: Option<Status>, text: &str) -> Vec<Item> {
+    let text = text.to_lowercase();
+    let Some(v) = engine().view(id) else { return Vec::new() };
+    v.items.into_iter().filter(|i| filter.is_none_or(|s| i.status == s) && (text.is_empty() || i.rel.to_lowercase().contains(&text))).collect()
+}
+
+pub fn run_now() {
+    engine().kick(false);
+}
+
+pub fn check() {
+    engine().kick(true);
+}
+
+pub fn pause(on: bool) {
+    engine().paused.store(on, Relaxed);
+}
+
+pub fn set_threads(n: usize) {
+    let e = engine();
+    e.threads.store(n.clamp(1, 16), Relaxed);
+    e.save_folders();
+}
+
+pub fn set_chunk_mb(mb: u64) {
+    let e = engine();
+    e.chunk.store(run::fit_chunk(mb << 20), Relaxed);
+    e.save_folders();
+}
+
+pub fn has_client() -> bool {
+    oauth::has_client()
+}
+
+pub fn logged_in() -> bool {
+    oauth::logged_in()
+}
+
+pub fn import_client(path: &Path) -> Result<(), &'static str> {
+    oauth::import_client(path)
+}
+
+/// Abre o login do Google no navegador; o resultado aparece no `snapshot()`.
+pub fn login() {
+    if LOGIN_BUSY.swap(true, Relaxed) {
+        return;
+    }
+    *LOGIN_ERROR.lock().unwrap() = None;
+    std::thread::spawn(|| {
+        let res = match engine().drive() {
+            Some(d) => oauth::login(d.http(), crate::report::open_url),
+            None => Err("rede: WinHTTP não abriu".into()),
+        };
+        match res {
+            Ok(()) => engine().kick(false),
+            Err(e) => *LOGIN_ERROR.lock().unwrap() = Some(e),
+        }
+        LOGIN_BUSY.store(false, Relaxed);
+    });
+}
+
+pub fn logout() {
+    match engine().drive() {
+        Some(d) => oauth::logout(d.http()),
+        None => oauth::forget(),
+    }
+}
+
+/// Linha de comando. Some(código de saída) quando um argumento do backup foi atendido.
+pub fn run_args() -> Option<i32> {
+    let arg = |name: &str| std::env::args().find_map(|a| a.strip_prefix(name).map(str::to_string));
+    if let Some(p) = arg("--backup-client=") {
+        let r = oauth::import_client(Path::new(&p));
+        crate::config::log(&format!("backup: importar cliente: {}", r.err().unwrap_or("ok")));
+        return Some(r.is_err() as i32);
+    }
+    if std::env::args().any(|a| a == "--backup-login") {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let r = http::Http::new().ok_or_else(|| "rede: WinHTTP não abriu".to_string()).and_then(|h| oauth::login(&h, crate::report::open_url));
+        crate::config::log(&format!("backup: login: {}", r.as_ref().err().map_or("ok", |e| e.as_str())));
+        return Some(r.is_err() as i32);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(p) = arg("--test-backup=") {
+        return Some(test::backup(Path::new(&p)));
+    }
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--test-backup-clean") {
+        return Some(test::clean());
+    }
+    None
+}
+
+#[cfg(debug_assertions)]
+mod test {
+    use super::*;
+    use provider::Provider;
+    use std::io::Write;
+
+    const TOP: &str = "Prisma Backup Teste";
+
+    fn dir() -> PathBuf {
+        crate::config::data_dir().join("backup").join("teste")
+    }
+
+    /// (working set agora, pico) em MB.
+    fn ram() -> (f64, f64) {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        unsafe {
+            let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb);
+        }
+        (c.WorkingSetSize as f64 / 1048576.0, c.PeakWorkingSetSize as f64 / 1048576.0)
+    }
+
+    /// Uma rodada de `root` para `Prisma Backup Teste/<PC>/<nome>` e o relatório. Índice por pasta de teste.
+    pub fn backup(root: &Path) -> i32 {
+        let (rest, _) = ram();
+        let name = root.file_name().map_or("raiz".into(), |n| n.to_string_lossy().into_owned());
+        let e = Engine::new(dir().join(&name), TOP);
+        let _ = std::fs::create_dir_all(&e.dir);
+        let threads = std::env::args().find_map(|a| a.strip_prefix("--backup-threads=").and_then(|n| n.parse().ok())).unwrap_or(run::DEFAULT_THREADS);
+        e.threads.store(threads, Relaxed);
+        let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
+        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules: Rules::default(), excl, sched: Schedule::Manual, last: 0 }];
+        let Some(drive) = e.drive() else { return 2 };
+        let check = std::env::args().any(|a| a == "--backup-check");
+        let s = e.round(Some(&*drive as &dyn Provider), check, None);
+        let (_, peak) = ram();
+        let mb = s.bytes as f64 / 1048576.0;
+        let mut out = format!(
+            "pasta={} threads={threads} check={check} arquivos={} pequenos={} MB={mb:.1} s={:.1} MB/s={:.1} arquivos/s={:.1} hash_na_resposta={} hash_faltou={} conferidos={} diferentes={} erros={} ram_repouso_MB={rest:.0} ram_pico_MB={peak:.0} problema={}\n",
+            root.display(),
+            s.files,
+            s.small,
+            s.secs,
+            mb / s.secs.max(0.001),
+            s.files as f64 / s.secs.max(0.001),
+            s.hash_now,
+            s.hash_missing,
+            s.checked,
+            s.check_bad,
+            s.errors.len(),
+            s.problem.as_deref().unwrap_or("-"),
+        );
+        for (p, why) in s.errors.iter().take(20) {
+            out += &format!("  erro: {p}: {why}\n");
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("relatorio.txt")) {
+            let _ = f.write_all(out.as_bytes());
+        }
+        (s.problem.is_some() || !s.errors.is_empty()) as i32
+    }
+
+    /// Com `drive.file`, o Drive recusa (403) mandar uma pasta para a lixeira de uma vez; aí vão os filhos antes.
+    fn trash_tree(d: &gdrive::Drive, id: &str, path: &str) -> Result<(), String> {
+        if d.trash(id).is_ok() {
+            return Ok(());
+        }
+        // Segue nos irmãos depois de um erro; devolve o primeiro.
+        let kids = d.list(id)?;
+        let mut first = Ok(());
+        for c in &kids {
+            let r = if c.dir { trash_tree(d, &c.id, &format!("{path}/{}", c.name)) } else { d.trash(&c.id) };
+            if first.is_ok() {
+                first = r;
+            }
+        }
+        first.and(d.trash(id).map_err(|e| format!("{path} ({} filhos visíveis): {e}", kids.len())))
+    }
+
+    /// Manda a pasta de teste do Drive para a lixeira (só o que o teste criou) e apaga os índices de teste.
+    pub fn clean() -> i32 {
+        let Some(d) = gdrive::Drive::new(run::DEFAULT_CHUNK) else { return 2 };
+        let r = d.find(d.root(), TOP).and_then(|id| id.map_or(Ok(()), |id| trash_tree(&d, &id, TOP)));
+        for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+        if let Err(e) = &r {
+            let line = format!("limpeza: {e}\n");
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("relatorio.txt")).and_then(|mut f| f.write_all(line.as_bytes()));
+        }
+        r.is_err() as i32
+    }
+}

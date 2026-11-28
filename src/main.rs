@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod backup;
 mod capture;
 mod config;
 mod games;
@@ -95,6 +96,10 @@ fn main() {
     // Cópia vigia da tela virtual: espera o host sair, de qualquer jeito, e devolve as telas daqui.
     if sys::vdd::run_arg() {
         return;
+    }
+    // Backup: importar o cliente do Google, login e testes, sem o nome único.
+    if let Some(code) = backup::run_args() {
+        std::process::exit(code);
     }
     // Compartilhar tela (host, quem assiste, serviço): roda ao lado de outras cópias, sem o nome único.
     if stream::run_args() {

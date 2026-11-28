@@ -1192,6 +1192,7 @@ pub fn start(background: bool) {
         let testing = std::env::args().any(|a| a.starts_with("--test-"));
         if !testing {
             SetTimer(Some(hub), TIMER_ROOM, 1000, None);
+            crate::backup::start();
         }
         let open = !background && !testing;
         // O .exe pode ter mudado de lugar (atualização, portátil movido): o item aponta para este.

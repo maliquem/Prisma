@@ -1,0 +1,368 @@
+//! Google Drive (API v3, escopo `drive.file`: só enxerga o que o Prisma criou).
+//! Arquivo até 5 MB vai num pedido só (multipart); maior vai resumível, em pedaços múltiplos de 256 KiB, e
+//! retoma pelo `Range` da resposta 308. Cota e falha do servidor: espera exponencial com sorteio.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+use super::http::{enc, Http, Reply};
+use super::oauth;
+use super::provider::{Ctl, Provider, Remote, Source, Up, CHANGED};
+
+const API: &str = "https://www.googleapis.com/drive/v3/files";
+const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
+const FIELDS: &str = "id,name,mimeType,size,sha256Checksum,md5Checksum";
+const FOLDER: &str = "application/vnd.google-apps.folder";
+/// Até aqui, multipart. A documentação recomenda resumível acima de 5 MB.
+pub const SMALL: u64 = 5 << 20;
+const TRIES: u32 = 7;
+
+pub struct Drive {
+    http: Http,
+    /// Tamanho do pedaço do envio resumível (múltiplo de 256 KiB).
+    pub chunk: AtomicU64,
+}
+
+fn remote(v: &serde_json::Value) -> Remote {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    Remote { id: s("id"), name: s("name"), dir: s("mimeType") == FOLDER, size: s("size").parse().unwrap_or(0), sha256: s("sha256Checksum").to_ascii_lowercase() }
+}
+
+/// Motivo legível de uma resposta de erro do Drive.
+fn reason(r: &Reply) -> String {
+    let v = r.json();
+    let msg = v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or_default();
+    let why = v.pointer("/error/errors/0/reason").and_then(|m| m.as_str()).unwrap_or_default();
+    match r.status {
+        403 if why == "storageQuotaExceeded" => "o Drive está cheio".into(),
+        403 if why == "uploadLimitExceeded" || why == "dailyLimitExceeded" => "limite diário de envio do Google (750 GB)".into(),
+        _ => format!("Drive {}: {}", r.status, if msg.is_empty() { why } else { msg }),
+    }
+}
+
+/// Cota (403 rateLimitExceeded / userRateLimitExceeded), 429 e 5xx: tentar de novo depois de esperar.
+fn again(r: &Reply) -> bool {
+    r.status == 429 || r.status >= 500 || (r.status == 403 && String::from_utf8_lossy(&r.body).contains("ateLimitExceeded"))
+}
+
+/// Espera da tentativa `n` (0, 1, ...): 1, 2, 4... até 64 s, mais até 1 s sorteado.
+fn backoff(n: u32) {
+    std::thread::sleep(Duration::from_secs(1u64 << n.min(6)) + Duration::from_millis(oauth::jitter_ms()));
+}
+
+/// Data do Drive (RFC 3339, UTC) de um FILETIME.
+fn rfc3339(ft: u64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+    let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+    let mut t = SYSTEMTIME::default();
+    let _ = unsafe { FileTimeToSystemTime(&f, &mut t) };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
+}
+
+/// Texto dentro de aspas simples numa consulta `q` do Drive.
+fn quote(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+impl Drive {
+    pub fn new(chunk: u64) -> Option<Drive> {
+        Some(Drive { http: Http::new()?, chunk: AtomicU64::new(chunk) })
+    }
+
+    pub fn http(&self) -> &Http {
+        &self.http
+    }
+
+    fn auth(&self) -> Result<String, String> {
+        Ok(format!("Authorization: Bearer {}\r\n", oauth::access_token(&self.http)?))
+    }
+
+    /// Pedido com corpo na memória, com nova tentativa para rede, cota e 5xx, e token novo depois de um 401.
+    fn call(&self, verb: &str, url: &str, ctype: &str, data: &[u8]) -> Result<Reply, String> {
+        let mut last = String::new();
+        for n in 0..TRIES {
+            let mut h = self.auth()?;
+            if !ctype.is_empty() {
+                h += &format!("Content-Type: {ctype}\r\n");
+            }
+            match self.http.call(verb, url, &h, data) {
+                Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
+                Ok(r) if again(&r) => {
+                    last = reason(&r);
+                    backoff(n);
+                }
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    last = e;
+                    backoff(n);
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn json(&self, verb: &str, url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let r = self.call(verb, url, "application/json; charset=UTF-8", body.to_string().as_bytes())?;
+        if r.status / 100 != 2 {
+            return Err(reason(&r));
+        }
+        Ok(r.json())
+    }
+
+    fn get(&self, url: &str) -> Result<serde_json::Value, String> {
+        let r = self.call("GET", url, "", &[])?;
+        if r.status != 200 {
+            return Err(reason(&r));
+        }
+        Ok(r.json())
+    }
+
+    /// Arquivo pequeno: metadados e conteúdo num pedido só. O arquivo vai do disco para o WinHTTP pelo buffer
+    /// do `send` (RAM fixa por thread), sem passar inteiro pela memória.
+    fn multipart(&self, up: &Up, ctl: &Ctl) -> Result<(Remote, [u8; 32]), String> {
+        let b = "prisma_backup_parte";
+        let head = format!("--{b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{b}\r\nContent-Type: application/octet-stream\r\n\r\n", self.meta(up)).into_bytes();
+        let tail = format!("\r\n--{b}--").into_bytes();
+        let (verb, url) = match up.id {
+            Some(id) => ("PATCH", format!("{UPLOAD}/{id}?uploadType=multipart&fields={FIELDS}")),
+            None => ("POST", format!("{UPLOAD}?uploadType=multipart&fields={FIELDS}")),
+        };
+        let (h0, f0) = (head.len() as u64, head.len() as u64 + up.size);
+        let len = f0 + tail.len() as u64;
+        let mut last = String::new();
+        for n in 0..TRIES {
+            (ctl.hold)();
+            let mut src = Source::open(up.path, up.size).map_err(|e| e.to_string())?;
+            let h = format!("{}Content-Type: multipart/related; boundary={b}\r\n", self.auth()?);
+            let mut at = 0u64;
+            let mut short = false;
+            let res = self.http.send(verb, &url, &h, len, &mut |buf| {
+                let k = if at < h0 {
+                    let k = buf.len().min((h0 - at) as usize);
+                    buf[..k].copy_from_slice(&head[at as usize..at as usize + k]);
+                    k
+                } else if at < f0 {
+                    let want = buf.len().min((f0 - at) as usize);
+                    let k = src.read_at(at - h0, &mut buf[..want])?;
+                    short |= k == 0;
+                    k
+                } else {
+                    let i = (at - f0) as usize;
+                    let k = buf.len().min(tail.len() - i);
+                    buf[..k].copy_from_slice(&tail[i..i + k]);
+                    k
+                };
+                at += k as u64;
+                Ok(k)
+            });
+            if short {
+                return Err(CHANGED.into());
+            }
+            match res {
+                Ok(r) if r.status / 100 == 2 => {
+                    let sha = src.finish().ok_or(CHANGED)?;
+                    (ctl.sent)(up.size as i64);
+                    return Ok((remote(&r.json()), sha));
+                }
+                Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
+                Ok(r) if again(&r) => {
+                    last = reason(&r);
+                    backoff(n);
+                }
+                Ok(r) => return Err(reason(&r)),
+                Err(e) if e.starts_with("leitura") => return Err(e),
+                Err(e) => {
+                    last = e;
+                    backoff(n);
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn meta(&self, up: &Up) -> serde_json::Value {
+        match up.id {
+            Some(_) => serde_json::json!({ "modifiedTime": rfc3339(up.mtime) }),
+            None => serde_json::json!({ "name": up.name, "parents": [up.parent], "modifiedTime": rfc3339(up.mtime) }),
+        }
+    }
+
+    /// Abre a sessão do envio resumível e devolve o endereço dela.
+    fn session(&self, up: &Up) -> Result<String, String> {
+        let (verb, url) = match up.id {
+            Some(id) => ("PATCH", format!("{UPLOAD}/{id}?uploadType=resumable&fields={FIELDS}")),
+            None => ("POST", format!("{UPLOAD}?uploadType=resumable&fields={FIELDS}")),
+        };
+        let mut last = String::new();
+        for n in 0..TRIES {
+            let h = format!("{}Content-Type: application/json; charset=UTF-8\r\nX-Upload-Content-Type: application/octet-stream\r\nX-Upload-Content-Length: {}\r\n", self.auth()?, up.size);
+            match self.http.call(verb, &url, &h, self.meta(up).to_string().as_bytes()) {
+                Ok(r) if r.status == 200 => return r.header("Location").map(str::to_string).ok_or_else(|| "Drive não deu o endereço do envio".into()),
+                Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
+                Ok(r) if again(&r) => {
+                    last = reason(&r);
+                    backoff(n);
+                }
+                Ok(r) => return Err(reason(&r)),
+                Err(e) => {
+                    last = e;
+                    backoff(n);
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Envio resumível. Depois de uma falha, pergunta ao Drive até onde chegou (`bytes */total`) e segue dali.
+    fn resumable(&self, up: &Up, ctl: &Ctl) -> Result<(Remote, [u8; 32]), String> {
+        let mut src = Source::open(up.path, up.size).map_err(|e| e.to_string())?;
+        let mut url = self.session(up)?;
+        let (mut pos, mut fails, mut restarts) = (0u64, 0u32, 0u32);
+        let mut net = String::new();
+        // Quanto deste envio já foi contado no progresso.
+        let mut counted = 0u64;
+        loop {
+            // O que o Drive não guardou sai do progresso e vai de novo.
+            if counted > pos {
+                (ctl.sent)(-((counted - pos) as i64));
+                counted = pos;
+            }
+            (ctl.hold)();
+            let end = (pos + self.chunk.load(Relaxed)).min(up.size);
+            let h = format!("{}Content-Range: bytes {pos}-{}/{}\r\n", self.auth()?, end.max(1) - 1, up.size);
+            let mut at = pos;
+            let mut short = false;
+            let res = self.http.send("PUT", &url, &h, end - pos, &mut |buf| {
+                let n = src.read_at(at, buf)?;
+                short |= n == 0;
+                at += n as u64;
+                if at > counted {
+                    (ctl.sent)((at - counted) as i64);
+                    counted = at;
+                }
+                Ok(n)
+            });
+            if short {
+                return Err(CHANGED.into());
+            }
+            let r = match res {
+                Ok(r) if r.status == 200 || r.status == 201 => {
+                    let sha = src.finish().ok_or(CHANGED)?;
+                    return Ok((remote(&r.json()), sha));
+                }
+                Ok(r) if r.status == 308 => {
+                    fails = 0;
+                    pos = range_end(&r);
+                    continue;
+                }
+                Ok(r) if r.status == 404 || r.status == 410 => {
+                    // Sessão vencida: começa de novo.
+                    restarts += 1;
+                    if restarts > 3 {
+                        return Err(reason(&r));
+                    }
+                    url = self.session(up)?;
+                    pos = 0;
+                    continue;
+                }
+                Ok(r) if r.status == 401 => {
+                    oauth::forget();
+                    Some(r)
+                }
+                Ok(r) if again(&r) => Some(r),
+                Ok(r) => return Err(reason(&r)),
+                Err(e) if e.starts_with("leitura") => return Err(e),
+                Err(e) => {
+                    net = e;
+                    None
+                }
+            };
+            fails += 1;
+            if fails >= TRIES {
+                return Err(r.map(|r| reason(&r)).unwrap_or_else(|| format!("a rede caiu várias vezes seguidas: {net}")));
+            }
+            backoff(fails - 1);
+            // Até onde o Drive guardou.
+            let h = format!("{}Content-Range: bytes */{}\r\n", self.auth()?, up.size);
+            match self.http.call("PUT", &url, &h, &[]) {
+                Ok(r) if r.status == 200 || r.status == 201 => {
+                    let sha = src.finish().ok_or(CHANGED)?;
+                    return Ok((remote(&r.json()), sha));
+                }
+                Ok(r) if r.status == 308 => pos = range_end(&r),
+                _ => {}
+            }
+        }
+    }
+
+    /// Acha uma pasta pelo nome dentro de `parent`, sem criar.
+    pub fn find(&self, parent: &str, name: &str) -> Result<Option<String>, String> {
+        let q = format!("name = '{}' and '{}' in parents and mimeType = '{FOLDER}' and trashed = false", quote(name), quote(parent));
+        let v = self.get(&format!("{API}?q={}&fields=files(id)&spaces=drive&pageSize=10", enc(&q)))?;
+        Ok(v.pointer("/files/0/id").and_then(|i| i.as_str()).map(str::to_string))
+    }
+}
+
+/// Próximo byte a enviar, pelo `Range: bytes=0-N` da resposta 308 (sem `Range`: nada chegou).
+fn range_end(r: &Reply) -> u64 {
+    r.header("Range").and_then(|v| v.rsplit('-').next()?.parse::<u64>().ok()).map_or(0, |n| n + 1)
+}
+
+impl Provider for Drive {
+    fn root(&self) -> &str {
+        "root"
+    }
+
+    fn mkdir(&self, parent: &str, name: &str) -> Result<String, String> {
+        if let Some(id) = self.find(parent, name)? {
+            return Ok(id);
+        }
+        let v = self.json("POST", &format!("{API}?fields=id"), &serde_json::json!({ "name": name, "mimeType": FOLDER, "parents": [parent] }))?;
+        v.get("id").and_then(|i| i.as_str()).map(str::to_string).ok_or_else(|| "Drive não deu o id da pasta".into())
+    }
+
+    fn list(&self, parent: &str) -> Result<Vec<Remote>, String> {
+        let q = enc(&format!("'{}' in parents and trashed = false", quote(parent)));
+        let mut out = Vec::new();
+        let mut page = String::new();
+        loop {
+            let v = self.get(&format!("{API}?q={q}&fields=nextPageToken,files({FIELDS})&spaces=drive&pageSize=1000{page}"))?;
+            out.extend(v.get("files").and_then(|f| f.as_array()).into_iter().flatten().map(remote));
+            match v.get("nextPageToken").and_then(|t| t.as_str()) {
+                Some(t) => page = format!("&pageToken={}", enc(t)),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    fn upload(&self, up: &Up, ctl: &Ctl) -> Result<(Remote, [u8; 32]), String> {
+        let (r, sha) = if up.size <= SMALL { self.multipart(up, ctl)? } else { self.resumable(up, ctl)? };
+        if !r.sha256.is_empty() && r.sha256 != super::index::hex(&sha) {
+            return Err("o hash no Drive não confere com o do PC".into());
+        }
+        Ok((r, sha))
+    }
+
+    fn trash(&self, id: &str) -> Result<(), String> {
+        self.json("PATCH", &format!("{API}/{id}?fields=id"), &serde_json::json!({ "trashed": true })).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_do_drive() {
+        // 2024-01-02 03:04:05.678 UTC
+        let unix = 1_704_164_645u64;
+        let ft = (unix + 11_644_473_600) * 10_000_000 + 6_780_000;
+        assert_eq!(rfc3339(ft), "2024-01-02T03:04:05.678Z");
+    }
+
+    #[test]
+    fn aspas_na_consulta() {
+        assert_eq!(quote(r"it's a\b"), r"it\'s a\\b");
+    }
+}
