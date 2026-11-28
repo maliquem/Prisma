@@ -281,27 +281,9 @@ impl Record {
 }
 
 /// Acrescenta uma cópia. Cada janela de cópia é outro processo: o arquivo fica só com esta enquanto
-/// grava (`erase::locked`), e duas cópias que terminam juntas não perdem linha nem no corte.
+/// grava (`erase::append_line`), e duas cópias que terminam juntas não perdem linha nem no corte.
 pub fn append(path: &Path, r: &Record) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut f = super::erase::locked(path)?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    text.push_str(&r.line());
-    text.push('\n');
-    let n = text.lines().count();
-    if n > KEEP + 100 {
-        text = text.lines().skip(n - KEEP).map(|l| format!("{l}\n")).collect();
-        f.set_len(0)?;
-        f.seek(SeekFrom::Start(0))?;
-        f.write_all(text.as_bytes())
-    } else {
-        f.write_all(format!("{}\n", r.line()).as_bytes())
-    }
+    super::erase::append_line(path, &r.line(), KEEP)
 }
 
 /// O histórico, da cópia mais nova para a mais velha; None enquanto uma cópia grava (a página tenta de novo).

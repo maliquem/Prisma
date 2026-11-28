@@ -99,12 +99,16 @@ fn date(t: i64) -> String {
 /// Com o Prisma como administrador, a janela abre com a permissão da pessoa (token do Explorer): a
 /// lista vem de arquivos que qualquer programa da conta altera e não pode copiar como administrador.
 /// Sem o token, nada abre (a agendada tenta no minuto seguinte); nunca cai para o administrador.
+/// O arquivo temporário também é gravado e apagado com a permissão da pessoa: o %TEMP% é dela.
 pub fn launch(job: &Job, quiet: bool) -> bool {
+    use crate::sys::quick::as_user;
     use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
-    let Ok(spec) = copylist::spec_file(job) else { return false };
+    let elevated = crate::startup::is_elevated();
+    let spec = if elevated { as_user(|| copylist::spec_file(job)).and_then(Result::ok) } else { copylist::spec_file(job).ok() };
+    let Some(spec) = spec else { return false };
     let exe = std::env::current_exe().unwrap_or_default();
     let args = copy_args(&spec, quiet);
-    let pid = if crate::startup::is_elevated() {
+    let pid = if elevated {
         // A janela nasce pelo serviço de logon, não por nós: só ASFW_ANY a deixa vir para a frente.
         let dir = crate::sys::windows_dir().display().to_string();
         crate::sys::quick::run_as_user(&exe.display().to_string(), &args, &dir, Default::default()).then_some(ASFW_ANY)
@@ -113,7 +117,8 @@ pub fn launch(job: &Job, quiet: bool) -> bool {
         std::process::Command::new(&exe).raw_arg(&args).spawn().ok().map(|ch| ch.id())
     };
     let Some(pid) = pid else {
-        let _ = std::fs::remove_file(&spec);
+        let rm = || drop(std::fs::remove_file(&spec));
+        if elevated { as_user(rm); } else { rm(); }
         return false;
     };
     // Deixa a janela nova vir para a frente (a página está em foco; a agendada não rouba o foco).
