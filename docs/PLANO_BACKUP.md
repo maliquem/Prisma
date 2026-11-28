@@ -1,16 +1,17 @@
 # Plano: backup em nuvem (Google Drive primeiro)
 
 Serve para: guiar a página Backup do Prisma (pastas escolhidas → Google Drive, regras por pasta).
-Estado (2026-11-28): plano escrito; nenhum código. Esperando as decisões 1.1 a 1.3 dela.
-Próximo passo: ela responde 1.1 a 1.3 e cria o cliente OAuth (seção 2); depois abre a filha A (seção 7).
+Estado (2026-11-28): filha A (motor da fase 1) e estudo do cfapi abertos. Cliente OAuth com ela (seção 2).
+Próximo passo: juntar a filha A, abrir a filha B (seção 7); ler o estudo do cfapi e levar a ela.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
 
 ### 1.1 Pendentes (dela)
-- Streaming (arquivo só no Drive aparece no PC e baixa ao abrir): sim ou não; se sim, onde (5.3).
 - Cliente OAuth: ela cria o projeto no Google Cloud (seção 2). Sem ele nada fala com o Drive.
-- Limite de apagar por rodada (padrão proposto: mais de 50 arquivos ou mais de 10% da pasta → para e pergunta).
+- Limite de apagar por rodada: proposto mais de 50 arquivos ou mais de 10% da pasta → para e pergunta; sem
+  resposta ainda (vale o proposto até ela mudar; ajustável na tela).
+- Decidido: streaming numa pasta própria "Prisma Drive" (decisão dela, 2026-11-28), depois do estudo (5.3).
 
 ### 1.2 Tomadas (pedido dela, brief de 2026-11-28)
 - Só Google Drive agora; OneDrive e Dropbox depois, pelo mesmo trait (seção 4.1).
@@ -120,8 +121,7 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Riscos: só NTFS; sem o Prisma rodando o arquivo não abre; sync root que fica registrada depois de queda deixa o
   Explorer estranho (precisa limpar ao iniciar e na desinstalação); pasta dentro do OneDrive não pode virar sync
   root de outro provedor.
-- Onde (decisão dela): a) pasta própria "Prisma Drive" com tudo do backup sob demanda (isolado, recomendado);
-  b) dentro das pastas do backup (a pasta dela vira sync root: mais invasivo).
+- Onde: pasta própria "Prisma Drive" com tudo do backup sob demanda (decisão dela, 2026-11-28).
 - Se o estudo não fechar: fica o download comum da fase 2.
 
 ### 5.4 Fase 4: depois
