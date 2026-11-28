@@ -245,7 +245,7 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - `SaveStatus {job}` → `SaveJob {job, state}`; perguntar a cada 0,5 s; `state` = `busy` | `done {slot, files,
     states}` | `ask` | `failed {code, reason}` | `unknown` (id fora dos 32 guardados, ou o Prisma reabriu).
   - Uma thread roda os trabalhos em ordem.
-  - `SaveSlots {game}` → `SaveSlots {slots}` direto (uma lista no Drive, ~2 s); `SaveSlot {name, taken_at (Unix),
+  - `SaveSlots {game}` → `SaveSlots {slots}` direto (a lista no Drive e o N, ~4 s); `SaveSlot {name, taken_at (Unix),
     pc, size, before_restore, same_as_local, label, pinned}`, o mais novo primeiro.
   - `SaveSlotEdit {game, slot, label?, pinned?}` → `SaveJob` (~2,5 s); `done.slot` = o slot mudado. `label: ""`
     apaga o nome; até 60 letras (`invalid`). Fica no Drive (nome na descrição do arquivo, fixo em
@@ -255,8 +255,10 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - `SaveConfig {target?, on?, keep?, steam_mode?}` → `SaveConfig {pc, keep_default, steam_mode_default, on, keep,
     steam_mode, steam_cloud_off, job}`. Sem `target`: o geral. `keep: 0` num jogo volta ao geral; teto 1000.
     `keep` vale em todos os PCs (no Drive): a resposta já traz o valor novo e `job` é o trabalho que o grava
-    (~2 s); sem login, muda só neste PC até a próxima leitura. Os outros PCs leem o N a cada backup e
-    restauração, então a resposta deles mostra o último lido.
+    (~3 s); sem login, muda só neste PC até a próxima leitura. Os PCs leem o N no backup, na restauração e no
+    `SaveSlots`; o `SaveConfig` mostra o último lido (abrir a tela com `SaveSlots` antes).
+  - `keep` vai num `SaveConfig` sozinho: com `on` junto, `job` é o do ligar e uma falha ao gravar o N não
+    aparece.
     `steam_mode`: `together` | `launcher_only` | `general` (só num jogo: volta ao geral; na resposta, `null`).
   - `on: true` num jogo abre um trabalho (`job`): primeiro slot e, em `launcher_only`, nuvem da Steam desligada
     (falha `steam_open` com a Steam aberta). Trocar o modo, ou desligar o backup de um jogo da Steam, abre um
@@ -306,6 +308,7 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
 - O Prisma faz backup e restauração; o Launcher só pede. Prisma fechado: o Launcher o abre escondido na bandeja.
 - Slot = um .zip por slot (`<slot AAAA-MM-DD HH-MM-SS - PC>.zip`), não pasta aberta. Emuladores seguem sem slots
   (arquivos soltos, 5.5.1).
+- N de slots no Drive, um só para todos os PCs, o geral e o por jogo (5.5.10).
 
 #### 5.5.10 Como S1 funciona (`src/backup/saves.rs`)
 - Estado deste PC: `<dados>\backup\saves\config.json` (geral `keep`; jogos com `on`, `keep`, `steam_off`, o
@@ -327,7 +330,10 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - Mudar: lê o arquivo, muda só o pedido (outro PC pode ter mudado outro jogo) e envia (`push_keep`).
   - Ler: antes de aparar, no backup e na restauração (`keep_now`); o lido vai para o `config.json` deste PC.
   - Sem o arquivo (antes da primeira mudança): vale o deste PC, e o primeiro envio leva o que ele tem.
+  - Arquivo ilegível no Drive: erro (`failed`), e vale o último N lido; nunca volta tudo ao geral.
   - Debug: `--test-saves=keep` (lê), `keep=<n>` (jogo falso; 0 = geral), `keep-geral=<n>`.
+  - Testado no Drive real (2026-11-28, PC-A, PC-B e PC-C simulados): mudar ~3 s, ler ~2 s; o N do jogo feito
+    em A vale em B; o geral feito em B vale em A; 0 volta ao geral; um PC que nunca viu o jogo lê o N dele.
 - Nome e fixo (pedido dela pela sessão do Launcher, 2026-11-28): testado no Drive real; com N = 1 o fixo
   ficou e o comum velho foi para a lixeira; o outro PC vê nome e fixo; a ordem não muda.
 - Emuladores: arquivos soltos; o envio põe a data do arquivo no `modifiedTime`; passa de lado o arquivo novo ou

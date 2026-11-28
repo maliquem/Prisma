@@ -818,8 +818,10 @@ impl Saves {
         let _ = std::fs::create_dir_all(self.dir.join("tmp"));
         let tmp = self.dir.join("tmp").join(SHARED);
         pv.download(&r.id, &tmp).map_err(drive_err)?;
-        let sh: Shared = std::fs::read(&tmp).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let sh: Option<Shared> = std::fs::read(&tmp).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let _ = std::fs::remove_file(&tmp);
+        // Ilegível (editado à mão, formato de um Prisma mais novo): erro, nunca "tudo volta ao geral".
+        let sh = sh.ok_or((fail::FAILED, format!("{SHARED} ilegível no Drive")))?;
         sh.apply(&mut self.cfg.lock().unwrap());
         self.save_cfg();
         Ok((top, Some(r.id), sh))
@@ -870,6 +872,8 @@ impl Saves {
 
     pub fn list_slots(&self, pv: &dyn Provider, name: &str) -> Res<Vec<SaveSlot>> {
         let Some(folder) = self.folder(pv, &[PC_DIR, name], false)? else { return Ok(Vec::new()) };
+        // A tela do jogo abre com o N que outro PC possa ter mudado (o `SaveConfig` responde com o lido).
+        let _ = self.keep_now(pv, name);
         let g = self.cfg.lock().unwrap().games.get(name).map(|c| c.game.clone());
         let cur = g.and_then(|g| gather(&g).ok()).and_then(|f| digest(&f));
         Ok(self.slots(pv, &folder)?.iter().map(|s| link_slot(s, cur.as_deref())).collect())
