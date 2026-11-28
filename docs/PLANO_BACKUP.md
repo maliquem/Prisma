@@ -106,7 +106,13 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Login, importar cliente, sair da conta.
 - Pastas: adicionar, tirar, exclusões (padrões: `Thumbs.db`, `desktop.ini`, `~$*`, `*.tmp`).
 - Regras desta fase: enviar novo, enviar mudou (as outras três ficam escondidas até a fase 2).
-- Quando roda: ao abrir o Prisma, ao mudar algo na pasta (vigia, com 10 s de espera), e botão "Fazer agora".
+- Quando roda, por pasta (pedido dela, 2026-11-28): botão "Fazer agora" sempre, mais uma agenda:
+  - sempre que tiver algo novo (vigia, 10 s de espera; e ao abrir o Prisma) — padrão;
+  - a cada N horas; todo dia às HH:MM; dias da semana escolhidos às HH:MM; todo mês no dia D às HH:MM;
+  - só quando eu mandar.
+  - Horário perdido (PC desligado ou Prisma fechado): roda ao abrir, uma vez só.
+  - Reaproveitar `days_from_civil`, `civil`, `now` de `sys/copylist.rs` (públicas); a agenda fica em
+    `backup/` (`Schedule`), sem mexer em `copylist.rs`. Testes de próximo horário e de horário perdido.
 - Tela de estado por pasta: no PC e no Drive / só no PC / só no Drive / pendente; lista filtrável; vem do índice
   (rápida) e "Conferir" refaz pelo Drive.
 - Progresso: MB/s, arquivos, ETA, erros com motivo; pausar.
@@ -132,7 +138,7 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Se o estudo não fechar: fica o download comum da fase 2.
 
 ### 5.4 Fase 4: depois
-- OneDrive e Dropbox. USN quando elevado. Agenda por horário.
+- OneDrive e Dropbox. USN quando elevado.
 
 ## 6. Testes
 - Só pasta de teste no PC (fora de F:) e pasta de teste no Drive; nunca os arquivos dela.
