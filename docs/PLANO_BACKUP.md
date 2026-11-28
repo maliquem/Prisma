@@ -81,6 +81,12 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - N envios em paralelo (padrão 6, ajustável 1 a 16); pedaço padrão 32 MiB (ajustável, múltiplo de 256 KiB).
 - Arquivo ≤ 5 MB: multipart; maior: resumível. Pequenos primeiro? Não: grandes e pequenos misturados mantêm o
   link cheio (medir).
+- RAM limitada (pedido dela, 2026-11-28: o app do Drive para Windows come RAM conforme o envio):
+  - o pedaço de 32 MiB é do protocolo, não da memória: lê o arquivo e escreve no WinHttp com buffer fixo
+    pequeno por thread (1–4 MiB), nunca o arquivo nem o pedaço inteiro na memória;
+  - fila de envio por streaming da varredura, sem lista de todos os arquivos com dados extras na memória;
+  - índice compacto (caminho + números), carregado por pasta;
+  - meta: pico de RAM do Prisma durante o envio ≤ +100 MB sobre o repouso, qualquer tamanho ou número de arquivos.
 - `modifiedTime` enviado com o arquivo: o Drive mostra a data real.
 - Estrutura no Drive: `Prisma Backup/<nome do PC>/<nome da pasta>/...`; ids das pastas no índice (sem busca por nome).
 
@@ -105,7 +111,8 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
   (rápida) e "Conferir" refaz pelo Drive.
 - Progresso: MB/s, arquivos, ETA, erros com motivo; pausar.
 - Pronto quando: pasta de teste com 5.000 pequenos + 3 grandes (≥ 2 GB) sobe inteira, hash confere no servidor,
-  segunda rodada sem mudança termina em segundos e não envia nada, e o envio usa o link inteiro (medir).
+  segunda rodada sem mudança termina em segundos e não envia nada, o envio usa o link inteiro (medir) e o
+  pico de RAM fica na meta de 4.2 (medir o working set de pico).
 
 ### 5.2 Fase 2: apagar e baixar
 - `changes.list` com cursor guardado; índice remoto.
