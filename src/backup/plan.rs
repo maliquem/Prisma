@@ -85,7 +85,7 @@ pub const DEFAULT_EXCL: [&str; 4] = ["Thumbs.db", "desktop.ini", "~$*", "*.tmp"]
 pub const MANY: usize = 10;
 
 /// `*` e `?`, sem diferença de maiúsculas.
-fn glob(p: &str, s: &str) -> bool {
+pub(super) fn glob(p: &str, s: &str) -> bool {
     let (p, s): (Vec<char>, Vec<char>) = (p.to_lowercase().chars().collect(), s.to_lowercase().chars().collect());
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
     while j < s.len() {

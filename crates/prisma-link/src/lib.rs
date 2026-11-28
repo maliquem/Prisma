@@ -13,7 +13,8 @@ mod server;
 pub use frame::{read_frame, write_frame};
 pub use proto::{
     AudioDevice, Capabilities, Controller, FpsLimit, GameInvite, HdrMode, InviteState, MeterView, NvidiaKind, NvidiaSetting, NvidiaValue, OptionValue, Page,
-    PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, ShareMode, StoreGame, VolumeChange,
+    PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveState, SaveTarget, ShareMode, SteamMode, StoreGame,
+    VolumeChange,
 };
 
 #[cfg(windows)]
@@ -111,6 +112,9 @@ pub mod cap {
     /// `<pasta de capturas>\<nome do jogo>\Fotos` e `\Vídeos` (`Screenshots` e `Videos` com o Prisma
     /// fora do português): o launcher não precisa mover nada.
     pub const CAPTURE_GAME_DIRS: &str = "capture.game_dirs";
+    /// Backup de saves no Google Drive: `SaveBackup`, `SaveSync`, `SaveSlots`, `SaveRestore`, `SaveSlotEdit`, `SaveConfig`,
+    /// `SaveStatus` (contrato em `docs/PLANO_BACKUP.md` 5.5.5 do Prisma).
+    pub const SAVES: &str = "saves";
 }
 
 /// Códigos estáveis de `Reply::Failed`.
@@ -127,4 +131,12 @@ pub mod fail {
     pub const INVALID: &str = "invalid";
     /// O Windows ou o driver recusou, ou a captura falhou.
     pub const FAILED: &str = "failed";
+    /// Saves: o Prisma não tem conta do Google conectada (login na página Backup).
+    pub const NO_LOGIN: &str = "no_login";
+    /// Saves: o Drive ou a rede falhou.
+    pub const DRIVE: &str = "drive";
+    /// Saves: a pasta do save ou o slot não existe.
+    pub const NOT_FOUND: &str = "not_found";
+    /// Saves: a Steam está aberta (a nuvem da Steam só muda com ela fechada).
+    pub const STEAM_OPEN: &str = "steam_open";
 }

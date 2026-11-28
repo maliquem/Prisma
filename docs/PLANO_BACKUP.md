@@ -6,7 +6,10 @@ Estado (2026-11-28): motor da fase 1 (35035d3, 8e1ce68; medidas na seção 3) e 
 juntado (`docs/estudo-streaming-cfapi.md`). App do Google publicado em produção (2026-11-28; domínio: `maliquem.github.io/Prisma/`, política em
 `docs/privacy.html`, já na master em 5c13328).
 Próximo passo: juntar a tela, fazer o build para ela testar (pasta de teste) e esperar a aprovação.
-Fase S (saves de jogos, 5.5): decisões 5.5.9 tomadas; filha S1 aberta.
+Fase S (saves de jogos, 5.5): S1 feita (motor `src/backup/saves.rs`, contrato 5.5.5, funcionamento 5.5.10;
+branch `claude/vigilant-easley-803d7c`); rodada real com dois PCs simulados passou (5.5.6).
+Próximo passo da fase S: medir a hipótese 5.5.6 (`drive.file` entre logins), que espera um segundo login dela no
+navegador (`--test-saves=login2`, depois `--test-saves=cruzado`); se falhar, a fase S não serve entre PCs.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
@@ -202,15 +205,59 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
 #### 5.5.4 Steam Cloud
 - Medido (2026-11-28, `X:\steam\userdata\<conta>\7\remote\sharedconfig.vdf`): por jogo,
   `Software/Valve/Steam/apps/<appid>/cloudenabled "0"`.
-- Hipótese: o Steam regrava o arquivo ao fechar → editar só com o Steam fechado; testar.
+- Hipótese: o Steam regrava o arquivo ao fechar → editar só com o Steam fechado (S1 recusa com `steam_open` se
+  `steam.exe` roda); a regravação ao fechar não foi medida.
+- Feito (S1): `set_cloud` muda ou cria `cloudenabled "0"` em toda conta de `<Steam>\userdata\*\7\remote`; a
+  primeira mudança guarda `sharedconfig.vdf.prisma` ao lado. Testado só em cópias (sem `Software`; `apps` sem o
+  app; app já em "0"); o arquivo dela nunca foi tocado.
 - Antes de desligar, o primeiro slot sai do save local atual.
+- Regra nova (dela, 2026-11-28, pela sessão do Launcher): dois modos por jogo da Steam, geral + por jogo
+  (`SteamMode`; padrão `together`). Jogo fora da Steam: sempre `launcher_only`.
+  - `together`: nuvem da Steam ligada; o Prisma só faz slots no fim da sessão; `SaveSync` não faz nada.
+    Restaurar: o Prisma desliga a nuvem do jogo (Steam fechada, senão `steam_open`), restaura, e religa quando
+    a Steam estiver fechada (antes de cada trabalho de saves). Ela quis religar com o jogo aberto; por arquivo
+    não dá (a Steam aberta regrava o `sharedconfig.vdf`).
+  - `launcher_only`: nuvem desligada; `SaveSync` antes de abrir e backup no fim (o que S1 já fazia).
+  - Risco a testar com jogo real: a Steam, ao religar, pode mostrar o aviso de conflito em vez de subir o
+    restaurado.
 
 #### 5.5.5 Divisão Prisma × Launcher
 - Prisma: motor do Drive, login, slots, comparação entre PCs, restaurar, aba "Saves" na página Backup.
 - Launcher: sabe o jogo, o caminho (PCGamingWiki), a sessão (`launch/tracker.rs` → `GameStarted`/`GameStopped`)
   e abre o jogo (onde entra a sincronização antes de abrir). Pede tudo ao Prisma pelo `prisma-link`.
-- `prisma-link` (`crates/prisma-link/src/proto.rs`): pedidos novos `SaveBackup` (fim de sessão), `SaveSync` (antes
-  de abrir; responde "pode abrir" ou "pergunte"), `SaveSlots`, `SaveRestore`, `SaveConfig`.
+- Contrato (`crates/prisma-link/src/proto.rs`, S1); o Prisma anuncia a cap `saves` no `Hello`.
+  - Prisma fechado: o Launcher abre `prisma.exe --background` (bandeja, sem janela) e tenta o pipe de novo.
+  - Chave: o nome completo do jogo (`SaveGame.name`) ou do emulador (`SaveEmulator.name`); é a pasta no Drive.
+  - `SaveGame {name, paths, install_dir, steam_appid}`: `paths` na forma do PCGamingWiki; o Prisma resolve
+    (`%VAR%`, `<path-to-game>` = `install_dir`, `<Steam-folder>`, `<username>`, `<user-id>` = a subpasta onde o
+    resto existe, a mais nova, ou a única). `*`/`?` no último trecho = padrão de arquivos.
+  - `SaveEmulator {name, saves, states}`: pastas absolutas que o Launcher lê do config do emulador; vazio = sem.
+  - `SaveTarget`: `{"kind":"game", ...SaveGame}` ou `{"kind":"emulator", ...SaveEmulator}`.
+  - `SaveBackup {target}` (fim da sessão) → `SaveJob`. Jogo: slot novo se o save mudou; emulador: sobe o que mudou.
+  - `SaveSync {target}` (antes de abrir) → `SaveJob`; fim `done` (pode abrir; `slot` = o baixado ou `null`),
+    `ask` ou `failed` (pode abrir, com aviso).
+  - `ask {local_changed, slot}`: ficar com o local = `SaveBackup`; ficar com o do Drive = `SaveRestore` com `slot.name`.
+  - `SaveRestore {game, slot}` → `SaveJob`; `done.slot` = o "antes de restaurar" feito (ou `null`).
+  - `SaveStatus {job}` → `SaveJob {job, state}`; perguntar a cada 0,5 s; `state` = `busy` | `done {slot, files,
+    states}` | `ask` | `failed {code, reason}` | `unknown` (id fora dos 32 guardados, ou o Prisma reabriu).
+  - Uma thread roda os trabalhos em ordem.
+  - `SaveSlots {game}` → `SaveSlots {slots}` direto (uma lista no Drive, ~2 s); `SaveSlot {name, taken_at (Unix),
+    pc, size, before_restore, same_as_local, label, pinned}`, o mais novo primeiro.
+  - `SaveSlotEdit {game, slot, label?, pinned?}` → `SaveJob` (~2,5 s); `done.slot` = o slot mudado. `label: ""`
+    apaga o nome; até 60 letras (`invalid`). Fica no Drive (nome na descrição do arquivo, fixo em
+    `appProperties.pinned`; o `modifiedTime` não muda), vale em todos os PCs. Fixo: não conta nos N e nunca sai.
+  - Pedidos iguais (backup, sync, ligar) do mesmo jogo, na fila, viram o mesmo trabalho; restaurar e editar não.
+  - `SaveConfig {target?, on?, keep?, steam_mode?}` → `SaveConfig {pc, keep_default, steam_mode_default, on, keep,
+    steam_mode, steam_cloud_off, job}`. Sem `target`: o geral. `keep: 0` num jogo volta ao geral; teto 1000.
+    `steam_mode`: `together` | `launcher_only` | `general` (só num jogo: volta ao geral; na resposta, `null`).
+  - `on: true` num jogo abre um trabalho (`job`): primeiro slot e, em `launcher_only`, nuvem da Steam desligada
+    (falha `steam_open` com a Steam aberta). Trocar o modo de jogos ligados abre um trabalho que liga ou desliga
+    a nuvem deles (mesma falha).
+  - `steam_cloud_off`: a nuvem está desligada pelo Prisma; em `together`, só até religar depois de restaurar.
+  - `SaveRestore` em `together` pede a Steam fechada (`steam_open`); o Launcher pede para fechar e repete.
+  - Sem login: `Failed {no_login}` na hora, sem trabalho.
+  - Códigos (`prisma_link::fail`): `no_login`, `drive`, `not_found` (sem save neste PC, ou o slot sumiu),
+    `steam_open`, `invalid`, `failed`, `not_supported` (Steam não achada).
   - O Launcher pega o `prisma-link` do git por rev (`launcher-core/Cargo.toml:27`): subir a rev depois.
 - Jogo aberto fora do Launcher: backup no fim da sessão continua se o Launcher vê o processo; a sincronização
   antes de abrir não acontece.
@@ -218,7 +265,16 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
 #### 5.5.6 Hipóteses a medir
 - `drive.file` entre PCs: arquivo criado pelo Prisma no PC A aparece para o Prisma no PC B (mesmo cliente OAuth).
   Sem isso, a fase S não funciona entre PCs. Medir primeiro.
-- Tempo de um slot típico (≤ 50 MB, centenas de arquivos).
+  - Ferramenta pronta (debug): `--test-saves=login2` (segundo login, guardado à parte em `Prisma/backup/gdrive-teste2`)
+    e `--test-saves=cruzado` (cada login cria em `Prisma Backup Teste/Cruzado/`; o outro lista, lê o
+    `appProperties` e baixa). Sem medida ainda: o primeiro `login2` venceu (5 min) sem ela no PC.
+- Medido (2026-11-28, Drive real, `Prisma Backup Teste/Game Saves/`), jogo falso de 300 arquivos e 30 MB:
+  - zip de 15 MB; backup (hash, zip, envio) 8,5 s; conferir sem mudança 2,4 s; sync com download e restauração
+    no outro PC 6,8 s; restaurar com slot "antes" 5,6–9,3 s.
+  - Emulador falso (5 saves, 3 states de 300 KB): primeira subida 17,7 s (um pedido por arquivo); sem mudança 4 s;
+    descer 8 arquivos 12 s.
+  - Dois PCs simulados (`--saves-pc=PC-A|PC-B`, mesmo login): traz, pergunta com progresso nos dois lados, fica
+    com o local, restaura com slot "antes", N = 2 manda os slots velhos para a lixeira; pastas iguais byte a byte.
 
 #### 5.5.7 Filhas
 - S1, Opus alto: `src/backup/saves.rs` (slots, layout, comparação, restaurar, Steam Cloud) + pedidos no `prisma-link`.
@@ -238,6 +294,26 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
 - O Prisma faz backup e restauração; o Launcher só pede. Prisma fechado: o Launcher o abre escondido na bandeja.
 - Slot = um .zip por slot (`<slot AAAA-MM-DD HH-MM-SS - PC>.zip`), não pasta aberta. Emuladores seguem sem slots
   (arquivos soltos, 5.5.1).
+
+#### 5.5.10 Como S1 funciona (`src/backup/saves.rs`)
+- Estado deste PC: `<dados>\backup\saves\config.json` (geral `keep`; jogos com `on`, `keep`, `steam_off`, o
+  `SaveGame` e a base; emuladores).
+- Base de um jogo: hash do save e hora UTC do último backup ou restauração feito daqui.
+- Hash do save: SHA-256 das linhas `raiz, caminho, tamanho, SHA-256 do arquivo`; a data não entra.
+- Slot no Drive: o hash vai em `appProperties.digest` (comparar sem baixar); a ordem é pelo `modifiedTime`.
+- Zip à mão com `miniz_oxide` (deflate em fluxo; sem ZIP64: até 4 GB por arquivo); dentro, `prisma-slot.json`
+  (caminhos portáveis, arquivos, hash) e `<caminho portável>/<arquivo>` (`<>` viram `[]`); o `tar` do Windows abre.
+- Sync (`decide`): conta só slot normal de outro PC depois da base (sem base: o mais novo); igual ao local → nada;
+  sem save local ou local igual à base → traz; senão pergunta.
+- Restaurar uma pasta: extrai para `<pasta>.prisma-novo`, renomeia a antiga para `.prisma-velho`, troca e manda a
+  antiga para a Lixeira. Arquivo solto e padrão: um por um.
+- N: os "antes de restaurar" têm o mesmo N, contado à parte; `keep` 0 vale 1; os fixos ficam fora da conta.
+- Nome e fixo (pedido dela pela sessão do Launcher, 2026-11-28): testado no Drive real; com N = 1 o fixo
+  ficou e o comum velho foi para a lixeira; o outro PC vê nome e fixo; a ordem não muda.
+- Emuladores: arquivos soltos; o envio põe a data do arquivo no `modifiedTime`; passa de lado o arquivo novo ou
+  diferente (tamanho ou data), do lado mais novo.
+- Fora de S1: caminho de registro, manifest do Ludusavi, aba Saves (S3), Launcher (S2), medida da regravação do
+  Steam ao fechar.
 
 ## 6. Testes
 - Só pasta de teste no PC (fora de F:) e pasta de teste no Drive; nunca os arquivos dela.

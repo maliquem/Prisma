@@ -604,7 +604,7 @@ impl Engine {
             self.sent.fetch_add(n, Relaxed);
         };
         let hold = || self.hold();
-        let up = Up { path: &path, name, parent: &parent, id: s.id.as_deref(), size, mtime };
+        let up = Up { path: &path, name, parent: &parent, id: s.id.as_deref(), size, mtime, digest: None };
         let res = pv.upload(&up, &Ctl { sent: &sent, hold: &hold });
         let undo = || {
             self.sent.fetch_sub(mine.load(Relaxed), Relaxed);
@@ -707,7 +707,7 @@ mod tests {
             let mut it = self.items.lock().unwrap();
             let id = up.id.map(str::to_string).unwrap_or_else(|| format!("f{}", self.next.fetch_add(1, Relaxed)));
             it.retain(|i| i.1.id != id);
-            let r = Remote { id, name: up.name.into(), dir: false, size: data.len() as u64, sha256: hex(&sha) };
+            let r = Remote { id, name: up.name.into(), dir: false, size: data.len() as u64, sha256: hex(&sha), ..Default::default() };
             it.push((up.parent.into(), r.clone(), data));
             Ok((r, sha))
         }

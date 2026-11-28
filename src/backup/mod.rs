@@ -16,6 +16,9 @@
 //! Linha de comando: `--backup-client=<json>`, `--backup-login`, e no debug `--test-backup=<pasta>`
 //! (uma rodada para `Prisma Backup Teste/` no Drive, relatório em `<dados>\backup\teste\relatorio.txt`;
 //! `--backup-threads=N`, `--backup-check`) e `--test-backup-clean` (manda a pasta de teste para a lixeira).
+//!
+//! Saves de jogos (`saves`, plano 5.5): o Prisma Launcher pede pelo `prisma-link` (`saves::answer`); no debug
+//! `--test-saves=<ação>` com `--saves-dir=` e `--saves-pc=` (ver `saves::run_test`).
 
 // A página usa snapshot(); has_client, logged_in, next_run e COUNTING ficam na API sem chamador.
 #![allow(dead_code)]
@@ -27,6 +30,7 @@ mod oauth;
 mod plan;
 mod provider;
 mod run;
+pub mod saves;
 mod scan;
 mod schedule;
 
@@ -319,6 +323,10 @@ pub fn run_args() -> Option<i32> {
     #[cfg(debug_assertions)]
     if let Some(p) = arg("--test-backup=") {
         return Some(test::backup(Path::new(&p)));
+    }
+    #[cfg(debug_assertions)]
+    if let Some(a) = arg("--test-saves=") {
+        return Some(saves::run_test(&a));
     }
     #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--test-backup-clean") {
