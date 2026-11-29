@@ -162,7 +162,7 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 
 #### 5.2.2 Contrato entre motor (F2) e tela (T)
 - Seleção = entradas de `excl` (via `set_excl`) que começam com `\`: caminho relativo ancorado na raiz da pasta
-  (`\Sub\Pasta`, `\Subrq.txt`), sem diferenciar maiúsculas; tira o item e tudo abaixo dele. Entradas sem `\`
+  (`\Sub\Pasta`, `\Sub\arq.txt`), sem diferenciar maiúsculas; tira o item e tudo abaixo dele. Entradas sem `\`
   seguem como padrão de nome (glob, `plan::excluded`). F2 faz o casamento em `plan::excluded`; T só grava.
 - `pub fn remote_under(id: u32, rels: &[String]) -> (u64, u64)`: arquivos e bytes que o Prisma já enviou sob
   esses caminhos (pelo índice). `pub fn trash_remote(id: u32, rels: &[String])`: manda para a lixeira do Drive,
