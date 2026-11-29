@@ -5,9 +5,10 @@ Estado (2026-11-28): motor da fase 1 (35035d3, 8e1ce68; medidas na seção 3) e 
 `src/pages/backup.rs`, branch `claude/charming-newton-36ee9d`) feitos; a tela não foi testada contra o Drive. Estudo do cfapi
 juntado (`docs/estudo-streaming-cfapi.md`). App do Google publicado em produção (2026-11-28; domínio: `maliquem.github.io/Prisma/`, política em
 `docs/privacy.html`, já na master em 5c13328).
-Próximo passo: fase 2 + árvore de seleção (5.2, ordem dela 2026-11-29): filha F2 (motor, Opus) e filha T
-(tela, Sonnet) em paralelo; T faz a árvore e, depois de F2 pronta, a tela da fase 2. Junta quando as duas (e S1)
-terminarem. Build da tela da fase 1 ainda sem a aprovação dela.
+Fase 2 (motor): F2 feita (branch `claude/fervent-moser-efaedb`, 2026-11-29; 5.2 "Feito", mudanças do contrato
+em 5.2.2); rodada real com dois "PCs" no Drive passou.
+Próximo passo: T (tela, Sonnet) faz a árvore e a tela da fase 2 sobre o contrato 5.2.2 (com as mudanças de F2).
+Junta quando T, F2 e S1 terminarem. Build da tela da fase 1 ainda sem a aprovação dela.
 Fase S (saves de jogos, 5.5): S1 feita (motor `src/backup/saves.rs`, contrato 5.5.5, funcionamento 5.5.10;
 branch `claude/vigilant-easley-803d7c`); rodada real com dois PCs simulados passou; hipótese 5.5.6 confirmada
 (`drive.file` entre logins); N de slots no Drive, um só para todos os PCs.
@@ -151,6 +152,31 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
   arquivo: pasta grande dá 403, seção 3), apagou no Drive → PC (lixeira do Windows), baixar só no Drive.
 - Simulação obrigatória ao ligar regra de apagar: lista do que sairia, ela confirma.
 - Limite por rodada (1.1); renomear sem reenviar; conflitos; nomes inválidos (4.3).
+- Feito (F2, branch `claude/fervent-moser-efaedb`, 2026-11-29). Como funciona:
+  - Cursor do `changes.list` em `<dados>\backup\changes.txt` (um para todas as pastas); 7ª coluna do índice =
+    estado no Drive (`index.rs`). Cursor recusado (4xx) → cursor novo e a rodada confere as pastas pelo Drive.
+  - Primeira rodada com cursor, "Conferir" e pasta nova: confere pelo Drive (`reconcile`); Drive vazio onde o
+    índice tinha ≥ 10 não marca nada como apagado.
+  - Item que entrou no Drive numa pasta do Prisma (outro PC) entra no índice com data 0: só baixa, nunca vai para
+    a lixeira. Baixa para `~$prisma-<pid>-<n>.tmp` na pasta, confere o SHA-256 e renomeia; não pisa em arquivo do
+    PC que mudou ou apareceu no meio.
+  - Renomear ou mover no Drive não conta: vale o caminho do PC, o id segue o mesmo.
+  - O `changes` chega com segundos de atraso (visto na rodada real): antes de trocar o conteúdo de um arquivo lá,
+    `Provider::current` lê o SHA-256 atual. Diferente do índice → não envia e a próxima rodada faz o conflito; na
+    lixeira ou apagado → sobe como novo.
+  - Lixeira do Windows só se o arquivo do PC está igual ao índice (tamanho e data); raiz ausente não apaga nada.
+  - Conflito: renomeia o do Drive para "nome (conflito AAAA-MM-DD).ext" (" 2", " 3" no mesmo dia), baixa a cópia
+    e envia o do PC como novo.
+  - Limite: conta lixeira do Drive + Lixeira do Windows contra os arquivos do índice fora das exclusões. Passou:
+    nada é apagado, o resto da rodada segue. Não = sai do índice e fica onde está.
+  - Rodada real (2026-11-29, `--test-backup=<pasta> --backup-rules=11111 --backup-limit=0,0`, pastas A e B de
+    mesmo nome em `%TEMP%`, 6 arquivos pequenos): apagar, baixar, mudar e conflito nos dois sentidos; mover no PC
+    renomeia lá sem reenviar. Rodada com trabalho 2,2 a 5 s; parada 1,3 a 1,5 s. `changes` atrasou uma vez
+    (a proteção do `current` segurou o envio; o conflito saiu na rodada seguinte). Com 6 arquivos, 1 apagado (16%)
+    passa dos 10% e espera confirmação: em pasta pequena o limite pergunta quase sempre.
+  - Atalhos conhecidos: renomear no Drive não chega ao outro PC (B fica com o nome antigo); pasta fora da primeira rodada com cursor não é conferida (só na próxima "Conferir");
+    corrida entre conferir o arquivo do PC e renomear o baixado; com `download` ligado e `del_remote` desligado o
+    apagado no PC não volta (fica "só no Drive"); data do Drive não vai para o arquivo baixado.
 
 #### 5.2.1 Árvore de seleção (pedido dela, 2026-11-29, por voz, confirmado)
 - Ao adicionar uma pasta (e depois, a qualquer hora), tela com a árvore completa: abre subpastas até o fim,
@@ -173,6 +199,17 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Fase 2: `pub fn simulate(id: u32, rules: Rules) -> Sim` (`Sim { trash_drive, trash_pc, download: Vec<String> }`);
   limite: `set_delete_limit(files: u32, pct: u8)`; rodada que passa do limite para com estado "esperando
   confirmação" no `snapshot()` e `confirm_deletes(id, bool)`. F2 pode ajustar nomes; anota aqui o que mudar.
+- Mudanças de F2 (valem estas):
+  - `remote_under` e `trash_remote` aceitam `\Sub\Pasta` ou `Sub\Pasta`; `""` ou `\` = a pasta toda. Conta só o
+    que segue no Drive. `trash_remote` roda na próxima rodada da pasta (já pedida) e conta no progresso como os
+    envios; esvazia e apaga as pastas do Drive depois dos arquivos. A tela grava a exclusão antes (`set_excl`).
+  - "Esperando confirmação" não está no `snapshot()` (FolderView sem campo novo): `waiting(id) -> Option<Sim>`
+    (Some = parada no limite, com o que sairia). `confirm_deletes(id, bool)` como previsto.
+  - `delete_limit() -> (u32, u8)`; 0 em `files` ou `pct` desliga essa parte. Padrão 50 e 10%. Guardado em
+    `folders.tsv`.
+  - `simulate` lê o disco (varredura): chamar fora da thread da tela. Pasta inexistente → `Sim` vazio.
+  - `Sim` é `pub use` em `backup`. Contagens da rodada em `run::Summary` (`changes`, `downloaded`, `moved`,
+    `conflicts`, `trashed_drive`, `trashed_pc`, `held`), não expostas na tela.
 ### 5.3 Fase 3: streaming (cfapi), só depois do estudo
 - Estado (2026-11-28): estudo feito, viável sem MSIX e sem admin; recomendação fazer depois da fase 2. Regras e
   números em `docs/estudo-streaming-cfapi.md` (seções 6 e 2); protótipo em `tools/cfapi-proto/`.

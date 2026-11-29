@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::http::{enc, Http, Reply};
 use super::oauth;
-use super::provider::{Ctl, Provider, Remote, Source, Up, CHANGED};
+use super::provider::{Change, Ctl, Provider, Remote, Source, Up, CHANGED};
 
 const API: &str = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
@@ -370,6 +370,48 @@ impl Provider for Drive {
     fn mark(&self, id: &str, modified: &str, label: &str, pinned: bool) -> Result<(), String> {
         let body = serde_json::json!({ "description": label, "modifiedTime": modified, "appProperties": { "pinned": if pinned { Some("1") } else { None } } });
         self.json("PATCH", &format!("{API}/{id}?fields=id"), &body).map(|_| ())
+    }
+
+    fn cursor(&self) -> Result<String, String> {
+        let v = self.get("https://www.googleapis.com/drive/v3/changes/startPageToken")?;
+        v.get("startPageToken").and_then(|t| t.as_str()).map(str::to_string).ok_or_else(|| "Drive não deu o cursor".into())
+    }
+
+    /// Com `drive.file` só vêm os itens que o Prisma criou.
+    fn changes(&self, cursor: &str) -> Result<(Vec<Change>, String), String> {
+        let fields = enc("nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,parents,trashed,mimeType,size,sha256Checksum))");
+        let (mut out, mut page) = (Vec::new(), cursor.to_string());
+        loop {
+            let v = self.get(&format!("https://www.googleapis.com/drive/v3/changes?pageToken={}&fields={fields}&pageSize=1000&spaces=drive&includeRemoved=true", enc(&page)))?;
+            for c in v.get("changes").and_then(|c| c.as_array()).into_iter().flatten() {
+                let file = c.get("file").filter(|f| f.is_object());
+                let gone = c.get("removed").and_then(|r| r.as_bool()).unwrap_or(false) || file.is_some_and(|f| f.get("trashed").and_then(|t| t.as_bool()).unwrap_or(false));
+                let parents = file.and_then(|f| f.get("parents")?.as_array()).into_iter().flatten().filter_map(|p| p.as_str()).map(str::to_string).collect();
+                let id = c.get("fileId").and_then(|i| i.as_str()).unwrap_or_default().to_string();
+                out.push(Change { id, gone, parents, item: file.map(remote).unwrap_or_default() });
+            }
+            if let Some(t) = v.get("newStartPageToken").and_then(|t| t.as_str()) {
+                return Ok((out, t.to_string()));
+            }
+            match v.get("nextPageToken").and_then(|t| t.as_str()) {
+                Some(t) => page = t.to_string(),
+                None => return Err("Drive não deu o próximo cursor".into()),
+            }
+        }
+    }
+
+    fn rename(&self, id: &str, from: &str, to: &str, name: &str) -> Result<(), String> {
+        let moved = if from == to { String::new() } else { format!("&addParents={}&removeParents={}", enc(to), enc(from)) };
+        self.json("PATCH", &format!("{API}/{id}?fields=id{moved}"), &serde_json::json!({ "name": name })).map(|_| ())
+    }
+
+    fn current(&self, id: &str) -> Result<Option<Remote>, String> {
+        match self.get(&format!("{API}/{id}?fields={FIELDS},trashed")) {
+            Ok(v) if v.get("trashed").and_then(|t| t.as_bool()) == Some(true) => Ok(None),
+            Ok(v) => Ok(Some(remote(&v))),
+            Err(e) if e.starts_with("Drive 404") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Baixa para `<dest>.part` e troca no fim: falha no meio não deixa arquivo pela metade em `dest`.

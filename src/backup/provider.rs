@@ -1,5 +1,6 @@
 //! O que um serviço de nuvem precisa saber fazer. Um provedor = um arquivo (`gdrive.rs` hoje; OneDrive pelo
-//! Graph e Dropbox pela API v2 depois). Fase 1 usa `mkdir`, `list` e `upload`; os saves (`saves.rs`) usam também `trash` e `download`.
+//! Graph e Dropbox pela API v2 depois). Fase 1 usa `mkdir`, `list` e `upload`; os saves (`saves.rs`) usam também `trash` e `download`;
+//! a fase 2 usa `cursor`, `changes` e `rename`.
 
 use std::fs::File;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
@@ -65,6 +66,31 @@ pub trait Provider: Send + Sync {
     fn mark(&self, _id: &str, _modified: &str, _label: &str, _pinned: bool) -> Result<(), String> {
         Err("este provedor ainda não marca".into())
     }
+    /// Cursor de agora para `changes`.
+    fn cursor(&self) -> Result<String, String> {
+        Err("este provedor ainda não lista mudanças".into())
+    }
+    /// O que mudou desde `cursor` (todas as páginas) e o cursor novo.
+    fn changes(&self, _cursor: &str) -> Result<(Vec<Change>, String), String> {
+        Err("este provedor ainda não lista mudanças".into())
+    }
+    /// Troca o nome e, com `to` diferente de `from`, a pasta de um item, sem mexer no conteúdo.
+    fn rename(&self, _id: &str, _from: &str, _to: &str, _name: &str) -> Result<(), String> {
+        Err("este provedor ainda não renomeia".into())
+    }
+    /// Como o item está agora no Drive; None = na lixeira ou apagado.
+    fn current(&self, _id: &str) -> Result<Option<Remote>, String> {
+        Err("este provedor ainda não lê um item".into())
+    }
+}
+
+/// Uma mudança na nuvem. `gone`: foi para a lixeira ou apagado de vez (aí `item` e `parents` vêm vazios).
+#[derive(Clone, Debug, Default)]
+pub struct Change {
+    pub id: String,
+    pub gone: bool,
+    pub parents: Vec<String>,
+    pub item: Remote,
 }
 
 /// Erro de arquivo mudando enquanto era lido: o motor põe de volta na fila.

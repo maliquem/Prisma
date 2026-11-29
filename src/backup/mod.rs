@@ -1,4 +1,4 @@
-//! Backup em nuvem (fase 1: Google Drive, só envio). Plano: `docs/PLANO_BACKUP.md`.
+//! Backup em nuvem (Google Drive; fase 1 envia, fase 2 também apaga e baixa). Plano: `docs/PLANO_BACKUP.md`.
 //!
 //! API para a tela (`pages/backup.rs`). Tudo é rápido e não bloqueia: o motor roda em threads próprias.
 //! - Conta: `has_client()`, `import_client(caminho do JSON do Google)`, `logged_in()`, `login()` (abre o
@@ -10,12 +10,23 @@
 //!   progresso: MB/s, arquivos, ETA, erros com motivo), `items(id, filtro, texto)` para a lista filtrável.
 //! - Ações: `run_now()` ("Fazer agora"), `run_folder(id)` (só uma pasta), `check()` ("Conferir": refaz o índice pelo Drive), `pause(bool)`,
 //!   `set_threads(1..=16)`, `set_chunk_mb(n)` (vira múltiplo de 256 KiB).
+//! - Seleção (árvore, plano 5.2.2): entradas de `set_excl` que começam com `\` são caminhos ancorados na raiz
+//!   (`\Sub\Pasta`, sem diferença de maiúsculas; tiram o item e tudo abaixo). `remote_under(id, caminhos)` →
+//!   (arquivos, bytes) que já estão no Drive sob eles; `trash_remote(id, caminhos)` manda esses para a lixeira do
+//!   Drive, arquivo por arquivo, na próxima rodada (o do PC fica).
+//! - Fase 2 (regras `del_remote`, `del_local`, `download`): `simulate(id, Rules)` → `Sim` (o que iria para a
+//!   lixeira do Drive, para a Lixeira do Windows e o que baixaria; lê o disco, chamar fora da thread da tela).
+//!   Limite por rodada: `set_delete_limit(arquivos, %)` / `delete_limit()` (padrão 50 e 10%; 0 = sem esse);
+//!   a pasta que passa dele não apaga nada e fica em `waiting(id)` (`Some(Sim)`) até `confirm_deletes(id, sim)`
+//!   (não = esses saem do índice e ficam onde estão). Renomear ou mover no PC troca o nome lá sem reenviar;
+//!   mudou dos dois lados: fica o do PC e o do Drive vira "nome (conflito AAAA-MM-DD).ext" (e baixa).
 //!
 //! O motor começa com `start()` (no `app::start`): roda ao abrir, quando a agenda de uma pasta manda e, nas
 //! pastas com "sempre que tiver algo novo", 10 s depois da última mudança.
 //! Linha de comando: `--backup-client=<json>`, `--backup-login`, e no debug `--test-backup=<pasta>`
 //! (uma rodada para `Prisma Backup Teste/` no Drive, relatório em `<dados>\backup\teste\relatorio.txt`;
-//! `--backup-threads=N`, `--backup-check`) e `--test-backup-clean` (manda a pasta de teste para a lixeira).
+//! `--backup-threads=N`, `--backup-check`, `--backup-rules=11111`, `--backup-limit=<arquivos>,<%>`; índice por caminho da pasta, então duas pastas
+//! de mesmo nome fazem dois "PCs" na mesma pasta do Drive) e `--test-backup-clean` (manda a pasta de teste para a lixeira).
 //!
 //! Saves de jogos (`saves`, plano 5.5): o Prisma Launcher pede pelo `prisma-link` (`saves::answer`); no debug
 //! `--test-saves=<ação>` com `--saves-dir=` e `--saves-pc=` (ver `saves::run_test`).
@@ -38,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub use plan::{Item, Rules, Status, DEFAULT_EXCL};
+pub use plan::{Item, Rules, Sim, Status, DEFAULT_EXCL};
 pub use run::Progress;
 pub use schedule::Schedule;
 
@@ -262,6 +273,54 @@ pub fn set_chunk_mb(mb: u64) {
     e.save_folders();
 }
 
+/// Caminhos da tela (`\Sub\Pasta` ou `Sub\Pasta`) no formato do índice (`Sub\Pasta`; vazio = a pasta toda).
+fn rels(list: &[String]) -> Vec<String> {
+    list.iter().map(|r| r.trim_matches('\\').to_string()).collect()
+}
+
+/// Arquivos e bytes que o Prisma já enviou (e seguem no Drive) sob esses caminhos, pelo índice.
+pub fn remote_under(id: u32, list: &[String]) -> (u64, u64) {
+    let rels = rels(list);
+    let ix = index::Index::load(&engine().idx_path(id));
+    ix.files.iter().filter(|(r, e)| !e.gone && !e.id.is_empty() && rels.iter().any(|d| d.is_empty() || plan::inside(r, d))).fold((0, 0), |(n, b), (_, e)| (n + 1, b + e.size))
+}
+
+/// Manda para a lixeira do Drive, arquivo por arquivo, o que o Prisma enviou sob esses caminhos (na próxima
+/// rodada da pasta, que já é pedida). O do PC fica.
+pub fn trash_remote(id: u32, list: &[String]) {
+    engine().trash_remote(id, rels(list));
+}
+
+/// O que a próxima rodada faria com essas regras, sem fazer nada (lê o disco: chamar fora da thread da tela).
+pub fn simulate(id: u32, rules: Rules) -> Sim {
+    engine().simulate(id, rules).unwrap_or_default()
+}
+
+/// Limite de apagar por rodada: mais que `files` arquivos ou mais que `pct`% da pasta para e pergunta (0 = sem
+/// esse limite).
+pub fn set_delete_limit(files: u32, pct: u8) {
+    let e = engine();
+    e.lim_files.store(files, Relaxed);
+    e.lim_pct.store(pct.min(100) as u32, Relaxed);
+    e.save_folders();
+}
+
+pub fn delete_limit() -> (u32, u8) {
+    let e = engine();
+    (e.lim_files.load(Relaxed), e.lim_pct.load(Relaxed) as u8)
+}
+
+/// Pasta parada no limite: o que sairia (Some = esperando `confirm_deletes`).
+pub fn waiting(id: u32) -> Option<Sim> {
+    engine().waiting(id)
+}
+
+/// Resposta ao limite: sim apaga o que esperava; não tira esses arquivos do índice (ficam onde estão e não
+/// perguntam de novo). Pede a rodada da pasta.
+pub fn confirm_deletes(id: u32, yes: bool) {
+    engine().confirm(id, yes);
+}
+
 pub fn has_client() -> bool {
     oauth::has_client()
 }
@@ -358,23 +417,30 @@ mod test {
         (c.WorkingSetSize as f64 / 1048576.0, c.PeakWorkingSetSize as f64 / 1048576.0)
     }
 
-    /// Uma rodada de `root` para `Prisma Backup Teste/<PC>/<nome>` e o relatório. Índice por pasta de teste.
+    /// Uma rodada de `root` para `Prisma Backup Teste/<PC>/<nome>` e o relatório. Índice e cursor por caminho da
+    /// pasta: duas pastas de mesmo nome são dois "PCs" na mesma pasta do Drive (teste de ida e volta da fase 2).
     pub fn backup(root: &Path) -> i32 {
         let (rest, _) = ram();
         let name = root.file_name().map_or("raiz".into(), |n| n.to_string_lossy().into_owned());
-        let e = Engine::new(dir().join(&name), TOP);
+        let key: String = root.display().to_string().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+        let e = Engine::new(dir().join(key), TOP);
         let _ = std::fs::create_dir_all(&e.dir);
         let threads = std::env::args().find_map(|a| a.strip_prefix("--backup-threads=").and_then(|n| n.parse().ok())).unwrap_or(run::DEFAULT_THREADS);
         e.threads.store(threads, Relaxed);
         let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
-        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules: Rules::default(), excl, sched: Schedule::Manual, last: 0 }];
+        let rules = std::env::args().find_map(|a| a.strip_prefix("--backup-rules=").map(Rules::parse)).unwrap_or_default();
+        if let Some((f, p)) = std::env::args().find_map(|a| a.strip_prefix("--backup-limit=").and_then(|l| Some((l.split_once(',')?.0.parse().ok()?, l.split_once(',')?.1.parse().ok()?)))) {
+            e.lim_files.store(f, Relaxed);
+            e.lim_pct.store(p, Relaxed);
+        }
+        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0 }];
         let Some(drive) = e.drive() else { return 2 };
         let check = std::env::args().any(|a| a == "--backup-check");
         let s = e.round(Some(&*drive as &dyn Provider), check, None);
         let (_, peak) = ram();
         let mb = s.bytes as f64 / 1048576.0;
         let mut out = format!(
-            "pasta={} threads={threads} check={check} arquivos={} pequenos={} MB={mb:.1} s={:.1} MB/s={:.1} arquivos/s={:.1} hash_na_resposta={} hash_faltou={} conferidos={} diferentes={} erros={} ram_repouso_MB={rest:.0} ram_pico_MB={peak:.0} problema={}\n",
+            "pasta={} threads={threads} check={check} arquivos={} pequenos={} MB={mb:.1} s={:.1} MB/s={:.1} arquivos/s={:.1} hash_na_resposta={} hash_faltou={} conferidos={} diferentes={} regras={} mudancas={} baixados={} renomeados={} conflitos={} lixeira_drive={} lixeira_pc={} limite={} erros={} ram_repouso_MB={rest:.0} ram_pico_MB={peak:.0} problema={}\n",
             root.display(),
             s.files,
             s.small,
@@ -385,6 +451,14 @@ mod test {
             s.hash_missing,
             s.checked,
             s.check_bad,
+            rules.text(),
+            s.changes,
+            s.downloaded,
+            s.moved,
+            s.conflicts,
+            s.trashed_drive,
+            s.trashed_pc,
+            s.held,
             s.errors.len(),
             s.problem.as_deref().unwrap_or("-"),
         );

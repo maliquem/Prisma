@@ -1,8 +1,11 @@
 //! Motor: a rodada (varre, planeja, envia com N threads) e o laço que decide quando rodar (ao abrir, "Fazer
 //! agora", "Conferir" e 10 s depois da última mudança acusada pela vigia).
+//! Fase 2, antes dos envios: puxa as mudanças do Drive desde o cursor (`changes.txt`) para todos os índices,
+//! renomeia no Drive o que foi renomeado no PC, separa conflitos, para no limite de apagar por rodada e manda
+//! para a Lixeira do Windows. Depois a fila (N threads) envia, baixa e manda para a lixeira do Drive.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -10,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::gdrive::{Drive, SMALL};
 use super::index::{hex, Entry, Index};
 use super::oauth;
-use super::plan::{self, Item, Plan, Send};
+use super::plan::{self, inside, join, Get, Item, Move, Plan, Send, Sim};
 use super::provider::{Ctl, Provider, Remote, Source, Up, CHANGED};
 use super::scan::{self, Local};
 use super::schedule::Schedule;
@@ -24,6 +27,8 @@ const QUANTUM: u64 = 256 << 10;
 const SETTLE: Duration = Duration::from_secs(10);
 /// Vezes que um arquivo que muda durante o envio volta para a fila.
 const RETRIES: u8 = 3;
+/// Cursor de mudanças do Drive (um para a conta), em `dir`.
+const CURSOR: &str = "changes.txt";
 
 /// Pedaço válido: múltiplo de 256 KiB, entre 256 KiB e 1 GiB.
 pub fn fit_chunk(bytes: u64) -> u64 {
@@ -71,6 +76,15 @@ pub struct Summary {
     /// "Conferir": arquivos vistos no Drive e quantos com hash ou tamanho diferente do índice.
     pub checked: u64,
     pub check_bad: u64,
+    /// Fase 2: mudanças vindas do Drive, baixados, renomeados sem reenviar, conflitos, para a lixeira do Drive
+    /// e para a Lixeira do Windows, e pastas paradas no limite.
+    pub changes: u64,
+    pub downloaded: u64,
+    pub moved: u64,
+    pub conflicts: u64,
+    pub trashed_drive: u64,
+    pub trashed_pc: u64,
+    pub held: u64,
     pub errors: Vec<(String, String)>,
     pub problem: Option<String>,
 }
@@ -86,10 +100,48 @@ struct Wake {
     dirty: HashMap<u32, Instant>,
 }
 
-/// `rel` é `dir` ou fica dentro dele (caminhos relativos com `\`, sem diferença de maiúsculas).
-fn inside(rel: &str, dir: &str) -> bool {
-    let (rel, dir) = (rel.to_lowercase(), dir.to_lowercase());
-    rel == dir || rel.starts_with(&format!("{dir}\\"))
+/// Um trabalho da fila. `Trash.purge`: pedido da tela (`trash_remote`), vai mesmo com o arquivo no PC.
+enum Job {
+    Up(Send),
+    Get(Get),
+    Trash { rel: String, purge: bool },
+}
+
+impl Job {
+    fn size(&self) -> u64 {
+        match self {
+            Job::Up(s) => s.size,
+            Job::Get(g) => g.size,
+            Job::Trash { .. } => 0,
+        }
+    }
+}
+
+/// Pasta e nome de um caminho relativo.
+fn split(rel: &str) -> (&str, &str) {
+    rel.rsplit_once('\\').unwrap_or(("", rel))
+}
+
+/// Renomeados de verdade entre os candidatos do plano: o hash do novo bate com o de um que sumiu do PC.
+/// (renomeado, de onde veio, sha256).
+fn matched(ix: &Index, root: &Path, moves: &[Move]) -> Vec<(Move, String, String)> {
+    let mut used = HashSet::new();
+    let mut out = Vec::new();
+    for m in moves {
+        let Ok(h) = Source::hash(&root.join(&m.rel), m.size) else { continue };
+        let h = hex(&h);
+        if let Some(from) = m.from.iter().find(|f| !used.contains(*f) && ix.files.get(*f).is_some_and(|e| e.sha == h)) {
+            used.insert(from.clone());
+            out.push((m.clone(), from.clone(), h));
+        }
+    }
+    out
+}
+
+/// Nome de arquivo temporário de download, único no processo (casa com a exclusão padrão `~$*`).
+fn temp_name() -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!("~$prisma-{}-{}.tmp", std::process::id(), N.fetch_add(1, Relaxed))
 }
 
 pub struct Engine {
@@ -117,6 +169,15 @@ pub struct Engine {
     cv: Condvar,
     watched: Mutex<HashSet<u32>>,
     drive: Mutex<Option<Arc<Drive>>>,
+    /// Limite de apagar por rodada (`plan::over_limit`; 0 desliga cada parte).
+    pub lim_files: AtomicU32,
+    pub lim_pct: AtomicU32,
+    /// Pastas paradas no limite: o que espera ela confirmar.
+    waiting: Mutex<HashMap<u32, Sim>>,
+    /// Resposta dela (`confirm`), usada na próxima rodada da pasta.
+    decided: Mutex<HashMap<u32, (bool, Sim)>>,
+    /// Caminhos que a tela mandou tirar do Drive (`trash_remote`).
+    purge: Mutex<HashMap<u32, Vec<String>>>,
 }
 
 /// Uma pasta durante a rodada.
@@ -155,7 +216,45 @@ impl Engine {
             cv: Condvar::new(),
             watched: Mutex::default(),
             drive: Mutex::default(),
+            lim_files: AtomicU32::new(plan::LIMIT_FILES),
+            lim_pct: AtomicU32::new(plan::LIMIT_PCT as u32),
+            waiting: Mutex::default(),
+            decided: Mutex::default(),
+            purge: Mutex::default(),
         }
+    }
+
+    /// O que espera confirmação nesta pasta (rodada parada no limite).
+    pub fn waiting(&self, id: u32) -> Option<Sim> {
+        self.waiting.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Resposta ao limite: sim manda para as lixeiras o que estava na lista; não tira esses arquivos do índice
+    /// (o do Drive fica lá sem o Prisma cuidar; o do PC sobe de novo como novo). Roda a pasta já.
+    pub fn confirm(&self, id: u32, yes: bool) {
+        if let Some(s) = self.waiting.lock().unwrap().remove(&id) {
+            self.decided.lock().unwrap().insert(id, (yes, s));
+            self.kick_one(id);
+        }
+    }
+
+    /// Manda para a lixeira do Drive, na próxima rodada da pasta (já), o que o índice tem sob `rels`.
+    pub fn trash_remote(&self, id: u32, rels: Vec<String>) {
+        self.purge.lock().unwrap().entry(id).or_default().extend(rels);
+        self.kick_one(id);
+    }
+
+    /// O que uma rodada com `rules` faria agora (sem rede: pelo índice). Varre a pasta: segundos numa grande.
+    pub fn simulate(&self, id: u32, rules: plan::Rules) -> Option<Sim> {
+        let mut f = self.folders.lock().unwrap().iter().find(|f| f.id == id)?.clone();
+        f.rules = rules;
+        let w = self.load(f);
+        let mut p = self.replan(&w);
+        // Renomeado no PC não vai para a lixeira do Drive: troca de nome lá.
+        for (_, from, _) in matched(&w.ix.lock().unwrap(), &w.f.root, &p.moves) {
+            p.trash_drive.retain(|r| *r != from);
+        }
+        Some(p.sim())
     }
 
     pub fn idx_path(&self, id: u32) -> PathBuf {
@@ -245,7 +344,7 @@ impl Engine {
         self.cv.notify_all();
     }
 
-    /// `folders.tsv`: `opts<TAB>threads<TAB>chunk<TAB>próximo id` e uma linha por pasta,
+    /// `folders.tsv`: `opts<TAB>threads<TAB>chunk<TAB>próximo id<TAB>limite em arquivos<TAB>limite em %` e uma linha por pasta,
     /// `folder<TAB>id<TAB>raiz<TAB>nome<TAB>regras<TAB>agenda<TAB>última rodada<TAB>exclusões com |`.
     pub fn load_folders(&self) {
         let text = std::fs::read_to_string(self.dir.join("folders.tsv")).unwrap_or_default();
@@ -257,6 +356,10 @@ impl Engine {
                     self.threads.store(t.parse().unwrap_or(DEFAULT_THREADS).clamp(1, 16), Relaxed);
                     self.chunk.store(fit_chunk(c.parse().unwrap_or(DEFAULT_CHUNK)), Relaxed);
                     self.next_id.fetch_max(n.first().and_then(|n| n.parse().ok()).unwrap_or(1), Relaxed);
+                    if let [_, lf, lp, ..] = n {
+                        self.lim_files.store(lf.parse().unwrap_or(plan::LIMIT_FILES), Relaxed);
+                        self.lim_pct.store(lp.parse::<u32>().unwrap_or(plan::LIMIT_PCT as u32).min(100), Relaxed);
+                    }
                 }
                 ["folder", id, root, name, rules, sched, last, excl] => {
                     let Ok(id) = id.parse() else { continue };
@@ -271,7 +374,8 @@ impl Engine {
     }
 
     pub fn save_folders(&self) {
-        let mut out = format!("opts\t{}\t{}\t{}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed), self.next_id.load(Relaxed));
+        let (lf, lp) = (self.lim_files.load(Relaxed), self.lim_pct.load(Relaxed));
+        let mut out = format!("opts\t{}\t{}\t{}\t{lf}\t{lp}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed), self.next_id.load(Relaxed));
         for f in self.folders.lock().unwrap().iter() {
             out += &format!("folder\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
         }
@@ -436,12 +540,16 @@ impl Engine {
         // Segura `saved` até o fim: duas threads no mesmo `.idx.new` fazem a troca falhar.
         let mut saved = w.saved.lock().unwrap();
         let text = w.ix.lock().unwrap().text();
-        let path = self.idx_path(w.f.id);
+        self.write_idx(w.f.id, text);
+        *saved = Instant::now();
+    }
+
+    fn write_idx(&self, id: u32, text: String) {
+        let path = self.idx_path(id);
         let tmp = path.with_extension("idx.new");
         if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
             self.error(&path.display().to_string(), "não consegui gravar o índice");
         }
-        *saved = Instant::now();
     }
 
     fn error(&self, what: &str, why: &str) {
@@ -462,26 +570,52 @@ impl Engine {
             Ok(b) => b,
             Err(e) => return self.fail(&e),
         };
+        let (cursor, first) = match self.pull(pv, works) {
+            Ok(c) => c,
+            Err(e) => return self.fail(&e),
+        };
         let mut queue = VecDeque::new();
+        let mut purged = Vec::new();
         for (i, w) in works.iter().enumerate() {
-            if w.disk.is_none() {
-                continue;
-            }
             let fresh = !w.ix.lock().unwrap().dirs.contains_key("");
-            if check || fresh {
+            // Sem cursor (primeira rodada da fase 2): refaz pelo Drive o que a fase 1 não sabia.
+            // shortcut: pastas fora desta rodada não refazem; o "Conferir" delas pega o que mudou antes do cursor.
+            if w.disk.is_some() && (check || fresh || first) {
                 if let Err(e) = self.reconcile(pv, w, &base) {
                     return self.fail(&e);
                 }
             }
-            let p = self.replan(w);
-            self.show(w, &p);
-            if p.absent {
+            if let Some(rels) = self.purge.lock().unwrap().remove(&w.f.id) {
+                let ix = w.ix.lock().unwrap();
+                let under = |r: &str| rels.iter().any(|d| d.is_empty() || inside(r, d));
+                queue.extend(ix.files.iter().filter(|(r, e)| !e.gone && under(r)).map(|(r, _)| (i, Job::Trash { rel: r.clone(), purge: true }, 0u8)));
+                drop(ix);
+                purged.push((i, rels));
+            }
+            if w.disk.is_none() || self.stop.load(Relaxed) {
                 continue;
             }
-            queue.extend(p.sends.into_iter().map(|s| (i, s, 0u8)));
+            let p = self.replan(w);
+            if p.absent {
+                self.show(w, &p);
+                continue;
+            }
+            let p = self.prepare(pv, w, p);
+            self.show(w, &p);
+            queue.extend(p.sends.into_iter().map(|s| (i, Job::Up(s), 0u8)));
+            queue.extend(p.gets.into_iter().map(|g| (i, Job::Get(g), 0u8)));
+            queue.extend(p.trash_drive.into_iter().map(|rel| (i, Job::Trash { rel, purge: false }, 0u8)));
+        }
+        if self.stop.load(Relaxed) {
+            return;
+        }
+        // O cursor só anda depois que os índices com as mudanças estão gravados.
+        works.iter().for_each(|w| self.save(w));
+        if std::fs::write(self.dir.join(CURSOR), &cursor).is_err() {
+            self.error(CURSOR, "não consegui gravar o cursor de mudanças");
         }
         self.files.store(queue.len() as u64, Relaxed);
-        self.total.store(queue.iter().map(|q| q.1.size).sum(), Relaxed);
+        self.total.store(queue.iter().map(|q| q.1.size()).sum(), Relaxed);
         let queue = Mutex::new(queue);
         let n = self.threads.load(Relaxed).clamp(1, 16);
         let works = &*works;
@@ -493,7 +627,18 @@ impl Engine {
                         return;
                     }
                     let Some((i, job, tries)) = queue.lock().unwrap().pop_front() else { return };
-                    if let Some(again) = self.one(pv, &works[i], job, tries) {
+                    let again = match job {
+                        Job::Up(s) => self.one(pv, &works[i], s, tries).map(Job::Up),
+                        Job::Get(g) => {
+                            self.fetch(pv, &works[i], g);
+                            None
+                        }
+                        Job::Trash { rel, purge } => {
+                            self.trash_one(pv, &works[i], &rel, purge);
+                            None
+                        }
+                    };
+                    if let Some(again) = again {
                         queue.lock().unwrap().push_back((i, again, tries + 1));
                     }
                     if works[i].saved.lock().unwrap().elapsed() > Duration::from_secs(30) {
@@ -502,40 +647,251 @@ impl Engine {
                 });
             }
         });
+        // Pastas tiradas do Drive pela tela: depois dos arquivos, a pasta vazia (cheia dá 403 com `drive.file`).
+        for (i, rels) in purged {
+            let w = &works[i];
+            for d in rels.iter().filter(|d| !d.is_empty()) {
+                let id = w.ix.lock().unwrap().dirs.get(d.as_str()).cloned();
+                if id.is_some_and(|id| pv.trash(&id).is_ok()) {
+                    w.ix.lock().unwrap().dirs.retain(|r, _| !inside(r, d));
+                }
+            }
+        }
     }
 
-    /// Refaz o índice da pasta pelo que está no Drive: o que sumiu de lá sai do índice (volta a ser enviado),
-    /// o que está lá e não no índice entra com data 0 (a próxima conferência compara o hash) e hash diferente
-    /// também zera a data.
+    /// Mudanças do Drive desde o cursor, em todos os índices (os de fora da rodada são gravados aqui).
+    /// Devolve o cursor novo e se não havia cursor (aí nada é aplicado e as pastas da rodada refazem pelo Drive).
+    fn pull(&self, pv: &dyn Provider, works: &[Work]) -> Result<(String, bool), String> {
+        let saved = std::fs::read_to_string(self.dir.join(CURSOR)).unwrap_or_default().trim().to_string();
+        if saved.is_empty() {
+            return Ok((pv.cursor()?, true));
+        }
+        let (ch, next) = match pv.changes(&saved) {
+            Ok(c) => c,
+            // Cursor de outra conta ou vencido: começa de novo.
+            Err(e) if e.starts_with("Drive 4") => return Ok((pv.cursor()?, true)),
+            Err(e) => return Err(e),
+        };
+        if ch.is_empty() {
+            return Ok((next, false));
+        }
+        self.stats.lock().unwrap().changes += ch.len() as u64;
+        for w in works {
+            w.ix.lock().unwrap().apply(&ch);
+        }
+        let ids: Vec<u32> = self.folders.lock().unwrap().iter().map(|f| f.id).filter(|id| !works.iter().any(|w| w.f.id == *id)).collect();
+        for id in ids {
+            let mut ix = Index::load(&self.idx_path(id));
+            if ix.apply(&ch) {
+                self.write_idx(id, ix.text());
+            }
+        }
+        Ok((next, false))
+    }
+
+    /// Antes da fila: renomeia no Drive o que foi renomeado no PC, separa os conflitos, tira do índice o que
+    /// sumiu dos dois lados, aplica o limite de apagar e manda para a Lixeira do Windows. Devolve o plano novo.
+    fn prepare(&self, pv: &dyn Provider, w: &Work, p: Plan) -> Plan {
+        let shown = |rel: &str| format!("{}\\{rel}", w.f.name);
+        let found = matched(&w.ix.lock().unwrap(), &w.f.root, &p.moves);
+        for (m, from, sha) in found {
+            let Some(e) = w.ix.lock().unwrap().files.get(&from).cloned() else { continue };
+            let old = w.ix.lock().unwrap().dirs.get(split(&from).0).cloned();
+            let (dir, name) = split(&m.rel);
+            let res = old.ok_or_else(|| "pasta de origem sem id".to_string()).and_then(|old| {
+                let new = self.ensure_dir(pv, w, dir)?;
+                pv.rename(&e.id, &old, &new, name)
+            });
+            match res {
+                Ok(()) => {
+                    let mut ix = w.ix.lock().unwrap();
+                    ix.files.remove(&from);
+                    ix.files.insert(m.rel.clone(), Entry { size: m.size, mtime: m.mtime, sha, id: e.id, ..Default::default() });
+                    self.stats.lock().unwrap().moved += 1;
+                }
+                Err(e) => self.trouble(w, &shown(&m.rel), &e),
+            }
+        }
+        let (y, mo, d, ..) = copylist::civil(copylist::now());
+        for rel in &p.conflicts {
+            let Some(e) = w.ix.lock().unwrap().files.get(rel).cloned() else { continue };
+            let (dir, name) = split(rel);
+            // Segundo conflito do mesmo arquivo no mesmo dia: "(conflito 2026-11-29 2)".
+            let free = |n: u32| {
+                let date = if n == 1 { format!("{y:04}-{mo:02}-{d:02}") } else { format!("{y:04}-{mo:02}-{d:02} {n}") };
+                let rel = join(dir, &plan::conflict_name(name, &date));
+                (!w.ix.lock().unwrap().files.contains_key(&rel) && !w.f.root.join(&rel).exists()).then_some(rel)
+            };
+            let Some(new) = (1..100).find_map(free) else { continue };
+            let parent = w.ix.lock().unwrap().dirs.get(dir).cloned();
+            match parent.ok_or_else(|| "pasta sem id".to_string()).and_then(|parent| pv.rename(&e.id, &parent, &parent, split(&new).1)) {
+                Ok(()) => {
+                    let mut ix = w.ix.lock().unwrap();
+                    ix.files.remove(rel);
+                    ix.files.insert(new, Entry { size: e.rsize, sha: e.rsha, id: e.id, ..Default::default() });
+                    self.stats.lock().unwrap().conflicts += 1;
+                }
+                Err(e) => self.trouble(w, &shown(rel), &e),
+            }
+        }
+        {
+            let mut ix = w.ix.lock().unwrap();
+            p.forget.iter().for_each(|r| drop(ix.files.remove(r)));
+            // Ela disse não ao limite: esses saem do índice e a lista não volta a perguntar.
+            if let Some((false, no)) = self.decided.lock().unwrap().get(&w.f.id) {
+                no.trash_drive.iter().chain(&no.trash_pc).for_each(|r| drop(ix.files.remove(r)));
+            }
+        }
+        let mut p = self.replan(w);
+        let ok = match self.decided.lock().unwrap().remove(&w.f.id) {
+            Some((true, ok)) => ok,
+            _ => Sim::default(),
+        };
+        let total = w.ix.lock().unwrap().files.keys().filter(|r| !plan::excluded(r, &w.f.excl)).count();
+        let rest = p.trash_drive.iter().filter(|r| !ok.trash_drive.contains(r)).count() + p.trash_pc.iter().filter(|r| !ok.trash_pc.contains(r)).count();
+        if plan::over_limit(rest, total, self.lim_files.load(Relaxed), self.lim_pct.load(Relaxed) as u8) {
+            let (go_d, held_d): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_drive).into_iter().partition(|r| ok.trash_drive.contains(r));
+            let (go_p, held_p): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_pc).into_iter().partition(|r| ok.trash_pc.contains(r));
+            (p.trash_drive, p.trash_pc) = (go_d, go_p);
+            self.waiting.lock().unwrap().insert(w.f.id, Sim { trash_drive: held_d, trash_pc: held_p, download: vec![] });
+            self.stats.lock().unwrap().held += 1;
+        } else {
+            self.waiting.lock().unwrap().remove(&w.f.id);
+        }
+        for rel in std::mem::take(&mut p.trash_pc) {
+            let path = w.f.root.join(&rel);
+            let was = w.ix.lock().unwrap().files.get(&rel).map(|e| (e.size, e.mtime));
+            // Disco tirado no meio, ou o arquivo mudou desde a varredura: fica para a próxima rodada.
+            if !w.f.root.is_dir() || scan::stat(&path) != was {
+                continue;
+            }
+            if crate::sys::uninstall::to_recycle(&path.display().to_string()) {
+                w.ix.lock().unwrap().files.remove(&rel);
+                self.stats.lock().unwrap().trashed_pc += 1;
+            } else {
+                self.error(&shown(&rel), "não consegui mandar para a Lixeira do Windows");
+            }
+        }
+        p
+    }
+
+    /// Refaz o índice da pasta pelo que está no Drive, pelo id: o que sumiu de lá fica marcado (`gone`), o que
+    /// mudou lá ganha o hash novo (`rsha`), e o que está lá e não no índice entra com data 0 (a próxima rodada
+    /// compara o hash; com o índice perdido, não duplica). Drive vazio onde o índice tinha muitos não marca nada.
     fn reconcile(&self, pv: &dyn Provider, w: &Work, base: &str) -> Result<(), String> {
         let root = pv.mkdir(base, &w.f.name)?;
         let mut dirs = BTreeMap::from([(String::new(), root.clone())]);
-        let mut remote: HashMap<String, Remote> = HashMap::new();
+        let mut remote: HashMap<String, (String, Remote)> = HashMap::new();
         let mut stack = vec![(String::new(), root)];
         while let Some((rel, id)) = stack.pop() {
             for r in pv.list(&id)? {
-                let path = if rel.is_empty() { r.name.clone() } else { format!("{rel}\\{}", r.name) };
+                let path = join(&rel, &plan::fix_name(&r.name));
                 if r.dir {
-                    dirs.insert(path.clone(), r.id.clone());
+                    dirs.entry(path.clone()).or_insert(r.id.clone());
                     stack.push((path, r.id));
                 } else {
-                    remote.insert(path, r);
+                    remote.insert(r.id.clone(), (path, r));
                 }
             }
         }
         let mut ix = w.ix.lock().unwrap();
         let mut st = self.stats.lock().unwrap();
+        let blank = remote.is_empty() && ix.files.len() >= plan::MANY;
         ix.dirs = dirs;
-        ix.files.retain(|rel, _| remote.contains_key(rel));
-        for (rel, r) in remote {
+        for e in ix.files.values_mut() {
+            let Some((_, r)) = remote.remove(&e.id) else {
+                e.gone |= !blank;
+                continue;
+            };
             st.checked += 1;
-            let e = ix.files.entry(rel).or_default();
-            if e.id != r.id || e.sha != r.sha256 || e.size != r.size {
-                st.check_bad += !e.id.is_empty() as u64;
-                *e = Entry { size: r.size, mtime: 0, sha: r.sha256, id: r.id };
+            e.gone = false;
+            let differs = if r.sha256.is_empty() { r.size != e.size } else { r.sha256 != e.sha };
+            if !differs {
+                (e.rsha, e.rsize) = (String::new(), 0);
+            } else if e.sha.is_empty() || e.mtime == 0 || r.sha256.is_empty() {
+                st.check_bad += 1;
+                *e = Entry { size: r.size, sha: r.sha256, id: r.id, ..Default::default() };
+            } else {
+                st.check_bad += 1;
+                (e.rsha, e.rsize) = (r.sha256, r.size);
+            }
+        }
+        for (id, (path, r)) in remote {
+            st.checked += 1;
+            if ix.files.get(&path).is_none_or(|e| e.gone) {
+                ix.files.insert(path, Entry { size: r.size, sha: r.sha256, id, ..Default::default() });
             }
         }
         Ok(())
+    }
+
+    /// Baixa um arquivo: para um temporário na mesma pasta, confere o SHA-256 do Drive e troca. O do PC tem que
+    /// estar como o plano viu (igual ao enviado, ou não existir); se mudou, a próxima rodada decide (conflito).
+    fn fetch(&self, pv: &dyn Provider, w: &Work, g: Get) {
+        let path = w.f.root.join(&g.rel);
+        let shown = format!("{}\\{}", w.f.name, g.rel);
+        let was = w.ix.lock().unwrap().files.get(&g.rel).map(|e| (e.size, e.mtime));
+        let as_seen = || match scan::stat(&path) {
+            None => !path.exists(),
+            Some(now) => was.is_some_and(|b| b.1 != 0 && b == now),
+        };
+        let finish = |got: u64| {
+            self.done.fetch_add(1, Relaxed);
+            self.sent.fetch_add(got as i64, Relaxed);
+            let _ = self.total.try_update(Relaxed, Relaxed, |t| Some(t.saturating_sub(g.size) + got));
+        };
+        if !w.f.root.is_dir() || !as_seen() {
+            return finish(0);
+        }
+        let Some(dir) = path.parent() else { return finish(0) };
+        let tmp = dir.join(temp_name());
+        let res = std::fs::create_dir_all(dir).map_err(|e| format!("gravação: {e}")).and_then(|_| pv.download(&g.id, &tmp)).and_then(|_| {
+            let size = std::fs::metadata(&tmp).map_err(|e| format!("gravação: {e}"))?.len();
+            let sha = hex(&Source::hash(&tmp, size).map_err(|e| format!("leitura: {e}"))?);
+            if !g.sha.is_empty() && sha != g.sha {
+                return Err("o arquivo baixado não confere com o hash do Drive".into());
+            }
+            // shortcut: entre esta conferência e a troca o arquivo do PC ainda pode mudar (milissegundos);
+            // trocar por ReplaceFileW com cópia de segurança se aparecer caso real.
+            if !as_seen() {
+                return Err(String::new());
+            }
+            std::fs::rename(&tmp, &path).map_err(|e| format!("gravação: {e}"))?;
+            Ok((size, sha))
+        });
+        match res {
+            Ok((size, sha)) => {
+                let mtime = scan::stat(&path).map_or(0, |s| s.1);
+                w.ix.lock().unwrap().files.insert(g.rel.clone(), Entry { size, mtime, sha, id: g.id.clone(), ..Default::default() });
+                self.stats.lock().unwrap().downloaded += 1;
+                finish(size);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                if !e.is_empty() {
+                    self.trouble(w, &shown, &e);
+                }
+                finish(0);
+            }
+        }
+    }
+
+    /// Manda um arquivo para a lixeira do Drive. Sem `purge`, só se continua fora do PC.
+    fn trash_one(&self, pv: &dyn Provider, w: &Work, rel: &str, purge: bool) {
+        self.done.fetch_add(1, Relaxed);
+        let path = w.f.root.join(rel);
+        let Some(id) = w.ix.lock().unwrap().files.get(rel).map(|e| e.id.clone()) else { return };
+        if !purge && (!w.f.root.is_dir() || path.exists()) {
+            return;
+        }
+        match pv.trash(&id) {
+            // 404: já não está lá.
+            Err(e) if !e.starts_with("Drive 404") => self.trouble(w, &format!("{}\\{rel}", w.f.name), &e),
+            _ => {
+                w.ix.lock().unwrap().files.remove(rel);
+                self.stats.lock().unwrap().trashed_drive += 1;
+            }
+        }
     }
 
     /// Id da pasta `rel` no Drive, criando o que faltar.
@@ -583,10 +939,29 @@ impl Engine {
             if let Ok(h) = Source::hash(&path, size) {
                 if old.as_deref() == Some(hex(&h).as_str()) {
                     // Só a data mudou: nada a enviar.
-                    w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size, mtime, sha: hex(&h), id: s.id.clone().unwrap_or_default() });
+                    w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size, mtime, sha: hex(&h), id: s.id.clone().unwrap_or_default(), ..Default::default() });
                     finish(0);
                     return None;
                 }
+            }
+        }
+        // Antes de trocar o conteúdo lá: o `changes` do Drive chega com segundos de atraso, então outro PC pode ter
+        // mudado o arquivo sem o índice saber. Mudou → não envia; a próxima rodada vê o conflito. Sumiu → vai como novo.
+        let mut id = s.id.clone();
+        if let Some(old) = id.as_deref() {
+            let known = w.ix.lock().unwrap().files.get(&s.rel).map(|e| (e.sha.clone(), e.size)).unwrap_or_default();
+            match pv.current(old) {
+                Ok(None) => id = None,
+                // shortcut: sem o SHA-256 lá (o Drive ainda calculando), só o tamanho diz; mesmo tamanho envia.
+                Ok(Some(r)) if !known.0.is_empty() && (if r.sha256.is_empty() { r.size != known.1 } else { r.sha256 != known.0 }) => {
+                    if let Some(e) = w.ix.lock().unwrap().files.get_mut(&s.rel).filter(|_| !r.sha256.is_empty()) {
+                        (e.rsha, e.rsize) = (r.sha256, r.size);
+                    }
+                    self.kick_one(w.f.id);
+                    finish(0);
+                    return None;
+                }
+                _ => {}
             }
         }
         let (dir, name) = s.rel.rsplit_once('\\').unwrap_or(("", &s.rel));
@@ -604,7 +979,7 @@ impl Engine {
             self.sent.fetch_add(n, Relaxed);
         };
         let hold = || self.hold();
-        let up = Up { path: &path, name, parent: &parent, id: s.id.as_deref(), size, mtime, digest: None };
+        let up = Up { path: &path, name, parent: &parent, id: id.as_deref(), size, mtime, digest: None };
         let res = pv.upload(&up, &Ctl { sent: &sent, hold: &hold });
         let undo = || {
             self.sent.fetch_sub(mine.load(Relaxed), Relaxed);
@@ -626,12 +1001,12 @@ impl Engine {
                 if now != Some((size, mtime)) && tries < RETRIES {
                     // Mudou durante o envio: o Drive tem uma versão misturada. O id fica no índice (o próximo
                     // envio troca o conteúdo, sem duplicar) e a data 0 garante que ele vai de novo.
-                    w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size: 0, mtime: 0, sha: String::new(), id: r.id.clone() });
+                    w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size: 0, mtime: 0, sha: String::new(), id: r.id.clone(), ..Default::default() });
                     undo();
                     let (size, mtime) = now.unwrap_or((s.size, s.mtime));
                     return Some(Send { rel: s.rel, size, mtime, id: Some(r.id), check: false });
                 }
-                w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size, mtime, sha: hex(&sha), id: r.id });
+                w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size, mtime, sha: hex(&sha), id: r.id, ..Default::default() });
                 finish(size);
                 None
             }
@@ -666,6 +1041,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::super::plan::{Rules, Status, DEFAULT_EXCL};
+    use super::super::provider::Change;
     use super::*;
     use std::sync::atomic::AtomicU32;
 
@@ -677,6 +1053,40 @@ mod tests {
         uploads: AtomicU32,
         /// Escreve no arquivo durante o próximo envio dele (uma vez).
         poke: Mutex<Option<PathBuf>>,
+        /// Mudanças, na ordem; o cursor é a posição.
+        log: Mutex<Vec<Change>>,
+    }
+
+    impl Fake {
+        fn note(&self, parent: &str, r: &Remote, gone: bool) {
+            self.log.lock().unwrap().push(Change { id: r.id.clone(), gone, parents: vec![parent.into()], item: r.clone() });
+        }
+
+        /// Outro aparelho mudou o arquivo no Drive.
+        fn edit(&self, name: &str, data: &[u8]) {
+            let mut it = self.items.lock().unwrap();
+            let i = it.iter_mut().find(|i| i.1.name == name && !i.1.dir).unwrap();
+            (i.1.size, i.1.sha256, i.2) = (data.len() as u64, hex(&crate::sys::Sha::digest(data).unwrap()), data.to_vec());
+            let (parent, r) = (i.0.clone(), i.1.clone());
+            drop(it);
+            self.note(&parent, &r, false);
+        }
+
+        /// Arquivo novo no Drive, dentro da pasta `dir` (pelo nome).
+        fn add(&self, dir: &str, name: &str, data: &[u8]) {
+            let parent = self.find(dir).id;
+            let r = Remote { id: format!("f{}", self.next.fetch_add(1, Relaxed)), name: name.into(), size: data.len() as u64, sha256: hex(&crate::sys::Sha::digest(data).unwrap()), ..Default::default() };
+            self.items.lock().unwrap().push((parent.clone(), r.clone(), data.to_vec()));
+            self.note(&parent, &r, false);
+        }
+
+        fn find(&self, name: &str) -> Remote {
+            self.items.lock().unwrap().iter().find(|i| i.1.name == name).map(|i| i.1.clone()).unwrap()
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.items.lock().unwrap().iter().any(|i| i.1.name == name)
+        }
     }
 
     impl Provider for Fake {
@@ -689,7 +1099,10 @@ mod tests {
                 return Ok(f.1.id.clone());
             }
             let id = format!("d{}", self.next.fetch_add(1, Relaxed));
-            it.push((parent.into(), Remote { id: id.clone(), name: name.into(), dir: true, ..Default::default() }, vec![]));
+            let r = Remote { id: id.clone(), name: name.into(), dir: true, ..Default::default() };
+            it.push((parent.into(), r.clone(), vec![]));
+            drop(it);
+            self.note(parent, &r, false);
             Ok(id)
         }
         fn list(&self, parent: &str) -> Result<Vec<Remote>, String> {
@@ -709,9 +1122,39 @@ mod tests {
             it.retain(|i| i.1.id != id);
             let r = Remote { id, name: up.name.into(), dir: false, size: data.len() as u64, sha256: hex(&sha), ..Default::default() };
             it.push((up.parent.into(), r.clone(), data));
+            drop(it);
+            self.note(up.parent, &r, false);
             Ok((r, sha))
         }
-        fn trash(&self, _: &str) -> Result<(), String> {
+        fn trash(&self, id: &str) -> Result<(), String> {
+            let mut it = self.items.lock().unwrap();
+            let Some(n) = it.iter().position(|i| i.1.id == id) else { return Err("Drive 404: sumiu".into()) };
+            let (parent, r, _) = it.remove(n);
+            drop(it);
+            self.note(&parent, &r, true);
+            Ok(())
+        }
+        fn download(&self, id: &str, dest: &Path) -> Result<(), String> {
+            let data = self.items.lock().unwrap().iter().find(|i| i.1.id == id).map(|i| i.2.clone()).ok_or("Drive 404: sumiu")?;
+            std::fs::write(dest, data).map_err(|e| format!("gravação: {e}"))
+        }
+        fn cursor(&self) -> Result<String, String> {
+            Ok(self.log.lock().unwrap().len().to_string())
+        }
+        fn changes(&self, cursor: &str) -> Result<(Vec<Change>, String), String> {
+            let log = self.log.lock().unwrap();
+            Ok((log[cursor.parse::<usize>().unwrap()..].to_vec(), log.len().to_string()))
+        }
+        fn current(&self, id: &str) -> Result<Option<Remote>, String> {
+            Ok(self.items.lock().unwrap().iter().find(|i| i.1.id == id).map(|i| i.1.clone()))
+        }
+        fn rename(&self, id: &str, from: &str, to: &str, name: &str) -> Result<(), String> {
+            let mut it = self.items.lock().unwrap();
+            let i = it.iter_mut().find(|i| i.1.id == id && i.0 == from).ok_or("Drive 404: sumiu")?;
+            (i.0, i.1.name) = (to.into(), name.into());
+            let (parent, r) = (i.0.clone(), i.1.clone());
+            drop(it);
+            self.note(&parent, &r, false);
             Ok(())
         }
     }
@@ -832,5 +1275,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(fit_chunk(1), QUANTUM);
         assert_eq!(fit_chunk((32 << 20) + 5), 32 << 20);
+    }
+
+    #[test]
+    fn fase_2_com_drive_falso() {
+        let (base, e) = setup("fase2");
+        let root = base.join("Pasta");
+        let all = Rules { new: true, changed: true, del_remote: true, del_local: true, download: true };
+        e.folders.lock().unwrap()[0].rules = all;
+        let fake = Fake::default();
+        let ok = |s: &Summary| assert!(s.errors.is_empty() && s.problem.is_none(), "{s:?}");
+        let s = e.round(Some(&fake), false, None);
+        ok(&s);
+        assert_eq!(s.files, 21);
+        // Rodada sem mudança: as mudanças que o próprio Prisma fez no Drive não viram ação.
+        let s = e.round(Some(&fake), false, None);
+        ok(&s);
+        assert_eq!((s.files, s.downloaded, s.trashed_drive, s.trashed_pc), (0, 0, 0, 0));
+        assert!(s.changes > 0);
+
+        // Apagou no PC → lixeira do Drive; mudou no Drive → baixa; novo no Drive → baixa; renomeado no PC → só
+        // troca o nome lá; mudou dos dois lados → conflito.
+        std::fs::remove_file(root.join("sub\\0.txt")).unwrap();
+        fake.edit("1.txt", b"novo no Drive");
+        fake.add("sub", "do drive.txt", b"veio de outro PC");
+        std::fs::rename(root.join("sub\\3.txt"), root.join("sub\\fundo\\tres.txt")).unwrap();
+        fake.edit("4.txt", b"lado do Drive");
+        std::fs::write(root.join("sub\\4.txt"), "lado do PC, maior").unwrap();
+        let ups = fake.uploads.load(Relaxed);
+        let s = e.round(Some(&fake), false, None);
+        ok(&s);
+        assert_eq!((s.trashed_drive, s.downloaded, s.moved, s.conflicts), (1, 3, 1, 1), "{s:?}");
+        assert!(!fake.has("0.txt") && !fake.has("3.txt") && fake.has("tres.txt"));
+        assert_eq!(std::fs::read(root.join("sub\\1.txt")).unwrap(), b"novo no Drive");
+        assert_eq!(std::fs::read(root.join("sub\\do drive.txt")).unwrap(), b"veio de outro PC");
+        let date = { let (y, m, d, ..) = copylist::civil(copylist::now()); format!("{y:04}-{m:02}-{d:02}") };
+        let copy = format!("4 (conflito {date}).txt");
+        assert_eq!(std::fs::read(root.join("sub").join(&copy)).unwrap(), b"lado do Drive");
+        assert_eq!(fake.uploads.load(Relaxed), ups + 1, "só o 4.txt do PC sobe (como novo)");
+        assert_ne!(fake.find("4.txt").id, fake.find(&copy).id);
+        let s = e.round(Some(&fake), false, None);
+        ok(&s);
+        assert_eq!((s.files, s.downloaded, s.trashed_drive, s.trashed_pc, s.moved), (0, 0, 0, 0, 0), "{s:?}");
+
+        // Limite: 3 apagados com limite de 1 esperam; sim → vão.
+        e.lim_files.store(1, Relaxed);
+        e.lim_pct.store(0, Relaxed);
+        for i in 5..8 {
+            std::fs::remove_file(root.join(format!("sub\\{i}.txt"))).unwrap();
+        }
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!((s.held, s.trashed_drive), (1, 0));
+        let held = e.waiting(1).unwrap();
+        assert_eq!(held.trash_drive.len(), 3);
+        assert_eq!(e.simulate(1, all).unwrap().trash_drive, held.trash_drive);
+        e.confirm(1, true);
+        assert!(e.waiting(1).is_none());
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!((s.held, s.trashed_drive), (0, 3), "{s:?}");
+        // Não: sai do índice, fica no Drive e não pergunta de novo.
+        std::fs::remove_file(root.join("sub\\8.txt")).unwrap();
+        std::fs::remove_file(root.join("sub\\9.txt")).unwrap();
+        e.round(Some(&fake), false, None);
+        e.confirm(1, false);
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!((s.held, s.trashed_drive), (0, 0));
+        assert!(fake.has("8.txt") && e.waiting(1).is_none());
+
+        // Outro PC mudou e o `changes` ainda não trouxe: não envia por cima; quando chega, vira conflito.
+        fake.edit("11.txt", b"outro PC");
+        let late = fake.log.lock().unwrap().pop().unwrap();
+        std::fs::write(root.join("sub\\11.txt"), "este PC").unwrap();
+        let ups = fake.uploads.load(Relaxed);
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!((s.files, fake.uploads.load(Relaxed)), (0, ups));
+        fake.log.lock().unwrap().push(late);
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!((s.conflicts, s.downloaded, s.files), (1, 1, 1), "{s:?}");
+        assert_eq!(std::fs::read(root.join("sub").join(format!("11 (conflito {date}).txt"))).unwrap(), b"outro PC");
+        // Apagado no Drive e mudado no PC: sobe como novo.
+        fake.trash(&fake.find("12.txt").id).unwrap();
+        fake.log.lock().unwrap().pop();
+        std::fs::write(root.join("sub\\12.txt"), "mudou aqui").unwrap();
+        let s = e.round(Some(&fake), false, None);
+        assert!(s.errors.is_empty() && s.files == 1 && fake.has("12.txt"), "{s:?}");
+        e.lim_files.store(plan::LIMIT_FILES, Relaxed);
+
+        // Apagou no Drive → Lixeira do Windows.
+        fake.trash(&fake.find("10.txt").id).unwrap();
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!(s.trashed_pc, 1);
+        assert!(!root.join("sub\\10.txt").exists());
+
+        // Desmarcou na árvore e pediu para tirar do Drive.
+        e.folders.lock().unwrap()[0].excl.push("\\sub\\fundo".into());
+        assert!(fake.has("grande.bin"));
+        e.trash_remote(1, vec!["sub\\fundo".into()]);
+        let s = e.round(Some(&fake), false, None);
+        ok(&s);
+        assert!(!fake.has("grande.bin") && !fake.has("tres.txt") && !fake.has("fundo"));
+        assert!(root.join("sub\\fundo\\grande.bin").exists(), "o do PC fica");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
