@@ -3382,7 +3382,6 @@ Todo mês	Каждый месяц
 No PC e no Drive	ПК и Drive
 Só no PC	Только ПК
 Só no Drive	Только Drive
-Para enviar	К отправке
 Cliente importado	Клиент импортирован
 Faltam {} h {} min	Осталось {} ч {} мин
 Faltam {} min {} s	Осталось {} мин {} с
@@ -3403,8 +3402,6 @@ Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Driv
 Nenhuma pasta no backup ainda.	В Backup пока нет папок.
 Pasta ou disco ausente	Нет папки или диска
 Ainda não conferida	Ещё не проверена
-{} para enviar	К отправке: {}
-Nada para enviar	Отправлять нечего
 Só esta pasta	Только эта папка
 Fazer agora, só nesta pasta	Выполнить только для этой папки
 Procurar arquivo	Поиск файла
@@ -3417,7 +3414,6 @@ Esse já está na lista	Это уже в списке
 O que fazer	Что делать
 Enviar o que é novo no PC	Отправлять новое на ПК
 Enviar o que mudou no PC	Отправлять изменённое на ПК
-Só envia: nada é apagado no PC nem no Drive.	Только отправка: ничего не удаляется ни на ПК, ни на Drive.
 Quando enviar	Когда отправлять
 Horas	Часы
 Não enviar	Не отправлять
@@ -3440,11 +3436,9 @@ O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma 
 Arquivos ao mesmo tempo	Файлов одновременно
 Tamanho do pedaço	Размер фрагмента
 Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.	Большие файлы отправляются по фрагментам. Чем больше фрагмент, тем быстрее в хорошей сети, но расходуется больше памяти.
-Enviando: {} de {} arquivos	Отправка: {} из {} файлов
 Conferindo as pastas…	Проверка папок…
 Em espera. Última rodada: {}	Ожидание. Последний запуск: {}
 Em espera.	Ожидание.
-{} de {} enviados	Отправлено: {} из {}
 conta do Google desconectada	аккаунт Google отключён
 falta importar o cliente do Google	не импортирован клиент Google
 rede: WinHTTP não abriu	сеть: WinHTTP не открылся
@@ -3485,3 +3479,45 @@ Tudo marcado	Отмечено всё
 Escolher arquivos	Выбрать файлы
 Marcar ou desmarcar o que desta pasta vai para o Drive	Отметить, что из этой папки отправлять на Drive
 Escolher arquivos e pastas	Выбрать файлы и папки
+Pendente	Ожидают
+Quer apagar do Drive o que já está lá?	Удалить с Drive то, что уже там?
+1 arquivo desmarcado já está no Drive ({}). Sim manda para a lixeira do Drive. O do PC fica.	1 файл без отметки уже на Drive ({}). «Да» отправит его в корзину Drive. Файл на ПК останется.
+{} arquivos desmarcados já estão no Drive ({}). Sim manda para a lixeira do Drive. Os do PC ficam.	Файлы без отметки уже на Drive: {} ({}). «Да» отправит их в корзину Drive. Файлы на ПК останутся.
+Antes de ligar a regra	Перед включением правила
+Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.	Если включить правило, следующий запуск отправит это в корзину. Сверх лимита за запуск Prisma всё равно сначала спросит.
+Apagar parou no limite da rodada	Удаление остановлено: лимит за запуск
+Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.	Ничего не удалено. «Не удалять» оставляет эти файлы на месте и больше о них не спрашивает.
+Simulando…	Симуляция…
+Não deu para simular.	Не удалось выполнить симуляцию.
+Nada sairia agora. A regra passa a valer nas próximas rodadas.	Сейчас ничего не удалилось бы. Правило начнёт действовать со следующих запусков.
+Para a lixeira do Drive: {}	В корзину Drive: {}
+Para a Lixeira do Windows: {}	В корзину Windows: {}
+Ligar a regra	Включить правило
+Não apagar	Не удалять
+Esperando a sua resposta	Ждёт вашего ответа
+Pendentes: {}	Ожидают: {}
+Nada pendente	Ничего не ожидает
+1 arquivo espera a sua resposta para ser apagado	1 файл ждёт вашего ответа перед удалением
+{} arquivos esperam a sua resposta para serem apagados	Ждут вашего ответа перед удалением: {}
+Ver	Показать
+Apagou no PC: apagar também no Drive	Удалено на ПК: удалить и на Drive
+Apagou no Drive: apagar também no PC	Удалено на Drive: удалить и на ПК
+Baixar o que só está no Drive ou mudou lá	Скачивать то, что только на Drive или изменено там
+O que é apagado vai para a lixeira do Drive ou do Windows.	Удалённое попадает в корзину Drive или Windows.
+Perguntar antes de apagar muitos arquivos	Спрашивать перед массовым удалением
+Quando uma rodada for apagar mais que:	Если за запуск удаляется больше:
+Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	Без лимита: удаляемое идёт сразу в корзину, даже то, что ждёт вашего ответа. Для всех папок.
+% da pasta	% папки
+0 desliga essa parte. Vale para todas as pastas.	0 отключает это условие. Действует для всех папок.
+Sincronizando: {} de {} arquivos	Синхронизация: {} из {} файлов
+{} de {} transferidos	Передано: {} из {}
+gravação: {}	запись: {}
+leitura: {}	чтение: {}
+não consegui gravar o cursor de mudanças	не удалось сохранить курсор изменений
+não consegui mandar para a Lixeira do Windows	не удалось отправить в корзину Windows
+o arquivo baixado não confere com o hash do Drive	скачанный файл не совпадает с хешем Drive
+Drive não deu o cursor	Drive не дал курсор
+Drive não deu o próximo cursor	Drive не дал следующий курсор
+pasta sem id	папка без id
+pasta de origem sem id	исходная папка без id
+pasta da raiz sem id	корневая папка без id

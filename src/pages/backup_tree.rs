@@ -95,6 +95,11 @@ pub fn mark(excl: &[String], rel: &str) -> Mark {
     }
 }
 
+/// Entradas ancoradas de `new` que `old` ainda não deixava de fora por inteiro: o que acabou de ser desmarcado.
+pub fn newly_out(old: &[String], new: &[String]) -> Vec<String> {
+    new.iter().filter(|e| e.strip_prefix('\\').is_some_and(|rel| mark(old, rel) != Mark::Off)).cloned().collect()
+}
+
 /// Quantos itens a seleção deixa de fora.
 pub fn unchecked(excl: &[String]) -> usize {
     excl.iter().filter(|e| e.starts_with('\\')).count()
@@ -407,6 +412,14 @@ mod tests {
         assert_eq!(e, v(&["*.tmp", r"\A\B\C", r"\A\B\y.txt"]));
         toggle(&mut e, "A", kids);
         assert_eq!(e, v(&["*.tmp"]));
+    }
+
+    #[test]
+    fn so_o_que_acabou_de_sair() {
+        let old = v(&["*.tmp", r"\A\y.txt", r"\B"]);
+        // Dentro do que já estava fora não conta; a pasta com um pedaço fora conta; padrão de nome não conta.
+        let new = v(&["*.iso", r"\A", r"\B\x.txt", r"\C\d.txt"]);
+        assert_eq!(newly_out(&old, &new), v(&[r"\A", r"\C\d.txt"]));
     }
 
     #[test]

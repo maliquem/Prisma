@@ -193,6 +193,8 @@ pub struct Engine {
     /// Limite de apagar por rodada (`plan::over_limit`; 0 desliga cada parte).
     pub lim_files: AtomicU32,
     pub lim_pct: AtomicU32,
+    /// Perguntar ao passar do limite; desligado não segura nada e guarda os dois números.
+    pub lim_on: AtomicBool,
     /// Pastas paradas no limite: o que espera ela confirmar.
     waiting: Mutex<HashMap<u32, Sim>>,
     /// Resposta dela (`confirm`), usada na próxima rodada da pasta.
@@ -239,6 +241,7 @@ impl Engine {
             drive: Mutex::default(),
             lim_files: AtomicU32::new(plan::LIMIT_FILES),
             lim_pct: AtomicU32::new(plan::LIMIT_PCT as u32),
+            lim_on: AtomicBool::new(true),
             waiting: Mutex::default(),
             decided: Mutex::default(),
             purge: Mutex::default(),
@@ -377,7 +380,8 @@ impl Engine {
                     self.threads.store(t.parse().unwrap_or(DEFAULT_THREADS).clamp(1, 16), Relaxed);
                     self.chunk.store(fit_chunk(c.parse().unwrap_or(DEFAULT_CHUNK)), Relaxed);
                     self.next_id.fetch_max(n.first().and_then(|n| n.parse().ok()).unwrap_or(1), Relaxed);
-                    if let [_, lf, lp, ..] = n {
+                    if let [_, lf, lp, on @ ..] = n {
+                        self.lim_on.store(on.first() != Some(&"0"), Relaxed);
                         self.lim_files.store(lf.parse().unwrap_or(plan::LIMIT_FILES), Relaxed);
                         self.lim_pct.store(lp.parse::<u32>().unwrap_or(plan::LIMIT_PCT as u32).min(100), Relaxed);
                     }
@@ -396,7 +400,8 @@ impl Engine {
 
     pub fn save_folders(&self) {
         let (lf, lp) = (self.lim_files.load(Relaxed), self.lim_pct.load(Relaxed));
-        let mut out = format!("opts\t{}\t{}\t{}\t{lf}\t{lp}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed), self.next_id.load(Relaxed));
+        let on = u8::from(self.lim_on.load(Relaxed));
+        let mut out = format!("opts\t{}\t{}\t{}\t{lf}\t{lp}\t{on}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed), self.next_id.load(Relaxed));
         for f in self.folders.lock().unwrap().iter() {
             out += &format!("folder\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
         }
@@ -802,7 +807,7 @@ impl Engine {
         };
         let total = w.ix.lock().unwrap().files.keys().filter(|r| !plan::excluded(r, &w.f.excl)).count();
         let rest = p.trash_drive.iter().filter(|r| !ok.trash_drive.contains(r)).count() + p.trash_pc.iter().filter(|r| !ok.trash_pc.contains(r)).count();
-        if plan::over_limit(rest, total, self.lim_files.load(Relaxed), self.lim_pct.load(Relaxed) as u8) {
+        if self.lim_on.load(Relaxed) && plan::over_limit(rest, total, self.lim_files.load(Relaxed), self.lim_pct.load(Relaxed) as u8) {
             let (go_d, held_d): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_drive).into_iter().partition(|r| ok.trash_drive.contains(r));
             let (go_p, held_p): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_pc).into_iter().partition(|r| ok.trash_pc.contains(r));
             (p.trash_drive, p.trash_pc) = (go_d, go_p);
@@ -1403,6 +1408,17 @@ mod tests {
         let s = e.round(Some(&fake), false, None);
         assert_eq!((s.held, s.trashed_drive), (0, 0));
         assert!(fake.has("8.txt") && e.waiting(1).is_none());
+        // Pergunta desligada: fica gravada sem perder os números, e acima do limite vai direto.
+        e.lim_on.store(false, Relaxed);
+        e.save_folders();
+        e.lim_on.store(true, Relaxed);
+        e.load_folders();
+        assert!(!e.lim_on.load(Relaxed) && e.lim_files.load(Relaxed) == 1);
+        std::fs::remove_file(root.join("sub\\16.txt")).unwrap();
+        std::fs::remove_file(root.join("sub\\17.txt")).unwrap();
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!((s.held, s.trashed_drive), (0, 2), "{s:?}");
+        e.lim_on.store(true, Relaxed);
 
         // Outro PC mudou e o `changes` ainda não trouxe: não envia por cima; quando chega, vira conflito.
         fake.edit("11.txt", b"outro PC");

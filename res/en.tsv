@@ -3388,7 +3388,6 @@ Todo mês	Every month
 No PC e no Drive	PC and Drive
 Só no PC	PC only
 Só no Drive	Drive only
-Para enviar	To upload
 Cliente importado	Client imported
 Faltam {} h {} min	{} h {} min left
 Faltam {} min {} s	{} min {} s left
@@ -3409,8 +3408,6 @@ Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Driv
 Nenhuma pasta no backup ainda.	No folders in the backup yet.
 Pasta ou disco ausente	Folder or disk missing
 Ainda não conferida	Not checked yet
-{} para enviar	{} to upload
-Nada para enviar	Nothing to upload
 Só esta pasta	This folder only
 Fazer agora, só nesta pasta	Run now, this folder only
 Procurar arquivo	Find file
@@ -3423,7 +3420,6 @@ Esse já está na lista	That one is already on the list
 O que fazer	What to do
 Enviar o que é novo no PC	Upload what is new on the PC
 Enviar o que mudou no PC	Upload what changed on the PC
-Só envia: nada é apagado no PC nem no Drive.	Upload only: nothing is deleted on the PC or on Drive.
 Quando enviar	When to upload
 Horas	Hours
 Não enviar	Don't upload
@@ -3446,11 +3442,9 @@ O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma 
 Arquivos ao mesmo tempo	Files at the same time
 Tamanho do pedaço	Chunk size
 Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.	Large files upload in chunks. Bigger is faster on a good network and uses more memory.
-Enviando: {} de {} arquivos	Uploading: {} of {} files
 Conferindo as pastas…	Checking the folders…
 Em espera. Última rodada: {}	Idle. Last run: {}
 Em espera.	Idle.
-{} de {} enviados	{} of {} uploaded
 conta do Google desconectada	Google account disconnected
 falta importar o cliente do Google	the Google client has not been imported
 rede: WinHTTP não abriu	network: WinHTTP did not open
@@ -3491,3 +3485,45 @@ Tudo marcado	Everything checked
 Escolher arquivos	Choose files
 Marcar ou desmarcar o que desta pasta vai para o Drive	Check or uncheck what from this folder goes to Drive
 Escolher arquivos e pastas	Choose files and folders
+Pendente	Pending
+Quer apagar do Drive o que já está lá?	Delete from Drive what is already there?
+1 arquivo desmarcado já está no Drive ({}). Sim manda para a lixeira do Drive. O do PC fica.	1 unchecked file is already on Drive ({}). Yes moves it to the Drive trash. The PC copy stays.
+{} arquivos desmarcados já estão no Drive ({}). Sim manda para a lixeira do Drive. Os do PC ficam.	{} unchecked files are already on Drive ({}). Yes moves them to the Drive trash. The PC copies stay.
+Antes de ligar a regra	Before turning the rule on
+Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.	With the rule on, the next run sends this to the trash. Above the per-run limit, Prisma still asks first.
+Apagar parou no limite da rodada	Deletion stopped at the per-run limit
+Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.	Nothing was deleted. “Don't delete” leaves these files where they are and doesn't ask about them again.
+Simulando…	Simulating…
+Não deu para simular.	Couldn't simulate.
+Nada sairia agora. A regra passa a valer nas próximas rodadas.	Nothing would be removed now. The rule applies from the next runs on.
+Para a lixeira do Drive: {}	To the Drive trash: {}
+Para a Lixeira do Windows: {}	To the Recycle Bin: {}
+Ligar a regra	Turn rule on
+Não apagar	Don't delete
+Esperando a sua resposta	Waiting for your answer
+Pendentes: {}	Pending: {}
+Nada pendente	Nothing pending
+1 arquivo espera a sua resposta para ser apagado	1 file needs your answer before it is deleted
+{} arquivos esperam a sua resposta para serem apagados	{} files need your answer before they are deleted
+Ver	View
+Apagou no PC: apagar também no Drive	Deleted on PC: also delete on Drive
+Apagou no Drive: apagar também no PC	Deleted on Drive: also delete on PC
+Baixar o que só está no Drive ou mudou lá	Download what is Drive only or changed there
+O que é apagado vai para a lixeira do Drive ou do Windows.	Deleted items go to the Drive trash or the Windows Recycle Bin.
+Perguntar antes de apagar muitos arquivos	Ask before deleting many files
+Quando uma rodada for apagar mais que:	When a run would delete more than:
+Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	No limit: deleted items go straight to the trash, including those awaiting your answer. Applies to all folders.
+% da pasta	% of folder
+0 desliga essa parte. Vale para todas as pastas.	0 turns that part off. Applies to all folders.
+Sincronizando: {} de {} arquivos	Syncing: {} of {} files
+{} de {} transferidos	{} of {} transferred
+gravação: {}	write: {}
+leitura: {}	read: {}
+não consegui gravar o cursor de mudanças	could not save the changes cursor
+não consegui mandar para a Lixeira do Windows	could not send to the Recycle Bin
+o arquivo baixado não confere com o hash do Drive	the downloaded file does not match the Drive hash
+Drive não deu o cursor	Drive did not give the cursor
+Drive não deu o próximo cursor	Drive did not give the next cursor
+pasta sem id	folder without id
+pasta de origem sem id	source folder without id
+pasta da raiz sem id	root folder without id

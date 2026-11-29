@@ -3382,7 +3382,6 @@ Todo mês	每月
 No PC e no Drive	电脑和 Drive
 Só no PC	仅在电脑
 Só no Drive	仅在 Drive
-Para enviar	待上传
 Cliente importado	客户端已导入
 Faltam {} h {} min	剩余 {} 小时 {} 分钟
 Faltam {} min {} s	剩余 {} 分 {} 秒
@@ -3403,8 +3402,6 @@ Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Driv
 Nenhuma pasta no backup ainda.	Backup 中还没有文件夹。
 Pasta ou disco ausente	文件夹或磁盘缺失
 Ainda não conferida	尚未检查
-{} para enviar	{} 待上传
-Nada para enviar	没有要上传的内容
 Só esta pasta	仅此文件夹
 Fazer agora, só nesta pasta	立即执行，仅此文件夹
 Procurar arquivo	查找文件
@@ -3417,7 +3414,6 @@ Esse já está na lista	该项已在列表中
 O que fazer	执行内容
 Enviar o que é novo no PC	上传电脑上新增的内容
 Enviar o que mudou no PC	上传电脑上更改的内容
-Só envia: nada é apagado no PC nem no Drive.	仅上传：电脑和 Drive 上都不会删除任何内容。
 Quando enviar	上传时机
 Horas	小时
 Não enviar	不上传
@@ -3440,11 +3436,9 @@ O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma 
 Arquivos ao mesmo tempo	同时上传的文件数
 Tamanho do pedaço	分块大小
 Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.	大文件分块上传。分块越大，在良好的网络上越快，但占用内存越多。
-Enviando: {} de {} arquivos	正在上传：{} / {} 个文件
 Conferindo as pastas…	正在检查文件夹…
 Em espera. Última rodada: {}	待机中。上次运行：{}
 Em espera.	待机中。
-{} de {} enviados	已上传 {} / {}
 conta do Google desconectada	Google 账号已断开
 falta importar o cliente do Google	尚未导入 Google 客户端
 rede: WinHTTP não abriu	网络：WinHTTP 无法打开
@@ -3485,3 +3479,45 @@ Tudo marcado	已全部勾选
 Escolher arquivos	选择文件
 Marcar ou desmarcar o que desta pasta vai para o Drive	勾选或取消勾选此文件夹中要上传到 Drive 的内容
 Escolher arquivos e pastas	选择文件和文件夹
+Pendente	待处理
+Quer apagar do Drive o que já está lá?	要从 Drive 删除已在那里的内容吗？
+1 arquivo desmarcado já está no Drive ({}). Sim manda para a lixeira do Drive. O do PC fica.	1 个未勾选的文件已在 Drive 上（{}）。选“是”会将其移到 Drive 回收站。电脑上的文件保留。
+{} arquivos desmarcados já estão no Drive ({}). Sim manda para a lixeira do Drive. Os do PC ficam.	{} 个未勾选的文件已在 Drive 上（{}）。选“是”会将它们移到 Drive 回收站。电脑上的文件保留。
+Antes de ligar a regra	开启规则之前
+Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.	开启该规则后，下次运行会将这些内容移到回收站。超过单次运行上限时，Prisma 仍会先询问。
+Apagar parou no limite da rodada	删除已因单次运行上限而停止
+Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.	尚未删除任何内容。“不删除”会让这些文件留在原处，且不再就它们询问。
+Simulando…	正在模拟…
+Não deu para simular.	无法模拟。
+Nada sairia agora. A regra passa a valer nas próximas rodadas.	现在不会移除任何内容。该规则从之后的运行开始生效。
+Para a lixeira do Drive: {}	移到 Drive 回收站：{}
+Para a Lixeira do Windows: {}	移到 Windows 回收站：{}
+Ligar a regra	开启规则
+Não apagar	不删除
+Esperando a sua resposta	等待你的答复
+Pendentes: {}	待处理：{}
+Nada pendente	没有待处理项
+1 arquivo espera a sua resposta para ser apagado	1 个文件等待你答复后才能删除
+{} arquivos esperam a sua resposta para serem apagados	{} 个文件等待你答复后才能删除
+Ver	查看
+Apagou no PC: apagar também no Drive	电脑上删除后，Drive 上也删除
+Apagou no Drive: apagar também no PC	Drive 上删除后，电脑上也删除
+Baixar o que só está no Drive ou mudou lá	下载仅在 Drive 或在那里更改的内容
+O que é apagado vai para a lixeira do Drive ou do Windows.	删除的内容会进入 Drive 或 Windows 的回收站。
+Perguntar antes de apagar muitos arquivos	删除大量文件前先询问
+Quando uma rodada for apagar mais que:	单次运行要删除的数量超过：
+Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	无限制：删除的内容直接进入回收站，包括正在等待你答复的内容。适用于所有文件夹。
+% da pasta	% 的文件夹
+0 desliga essa parte. Vale para todas as pastas.	0 表示关闭该项。适用于所有文件夹。
+Sincronizando: {} de {} arquivos	正在同步：{} / {} 个文件
+{} de {} transferidos	已传输 {} / {}
+gravação: {}	写入：{}
+leitura: {}	读取：{}
+não consegui gravar o cursor de mudanças	无法保存更改游标
+não consegui mandar para a Lixeira do Windows	无法移到 Windows 回收站
+o arquivo baixado não confere com o hash do Drive	下载的文件与 Drive 的哈希不一致
+Drive não deu o cursor	Drive 未返回游标
+Drive não deu o próximo cursor	Drive 未返回下一个游标
+pasta sem id	文件夹没有 id
+pasta de origem sem id	源文件夹没有 id
+pasta da raiz sem id	根文件夹没有 id

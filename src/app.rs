@@ -3394,7 +3394,7 @@ impl App {
                     crate::pages::copies::test_erased(&mut self.cp);
                 }
                 #[cfg(debug_assertions)]
-                Some(p @ ("backup" | "backup-rules" | "backup-account" | "backup-tree" | "backup-tree-add")) => {
+                Some(p) if p == "backup" || p.starts_with("backup-") => {
                     self.page = Page::Backup;
                     crate::pages::backup::test_fill(&mut self.bk, p);
                 }

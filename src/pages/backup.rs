@@ -2,13 +2,14 @@
 //! a página só mostra o estado e pede mudanças.
 
 use std::path::Path;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::*;
-use crate::backup::{self, Folder, FolderView, Item, Rules, Schedule, Snapshot, Status, DEFAULT_EXCL};
+use crate::backup::{self, Folder, FolderView, Item, Rules, Schedule, Sim, Snapshot, Status, DEFAULT_EXCL};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::sys::copylist;
@@ -26,7 +27,7 @@ const FILTERS: [(&str, Option<Status>); 5] = [
     ("No PC e no Drive", Some(Status::Both)),
     ("Só no PC", Some(Status::LocalOnly)),
     ("Só no Drive", Some(Status::RemoteOnly)),
-    ("Para enviar", Some(Status::Pending)),
+    ("Pendente", Some(Status::Pending)),
 ];
 const CHUNKS: [u64; 7] = [4, 8, 16, 32, 64, 128, 256];
 const ROW: f32 = 30.0;
@@ -39,6 +40,24 @@ struct ListKey {
     search: String,
     counts: [usize; 4],
     last: Option<SystemTime>,
+}
+
+/// A lista do que vai para a lixeira, antes do Sim: de uma regra que vai ser ligada, ou da rodada parada.
+struct Removal {
+    id: u32,
+    /// Some: as regras a ligar (a simulação chega por `rx`). None: a rodada parada no limite (`Data::waiting`).
+    rules: Option<Rules>,
+    rx: Option<Receiver<Sim>>,
+    sim: Option<Sim>,
+}
+
+/// O que acabou de ser desmarcado e já está no Drive: falta o Sim ou Não.
+struct Purge {
+    id: u32,
+    rels: Vec<String>,
+    files: u64,
+    bytes: u64,
+    asked: bool,
 }
 
 /// O que a página guarda entre um quadro e outro.
@@ -57,6 +76,15 @@ pub struct Data {
     key: Option<ListKey>,
     /// A árvore de seleção aberta; enquanto houver, ela é a página.
     tree: Option<Tree>,
+    /// A lista do que sai; também toma a página.
+    removal: Option<Removal>,
+    purge: Option<Purge>,
+    /// Limite de apagar por rodada: arquivos e % da pasta.
+    limit: (u32, u8),
+    /// Perguntar ao passar do limite.
+    ask_limit: bool,
+    /// Pastas paradas no limite, com o que sairia.
+    waiting: Vec<(u32, Sim)>,
     /// Foto de teste: estado inventado, sem tocar no motor nem no Gerenciador de Credenciais.
     test: bool,
 }
@@ -70,6 +98,14 @@ impl Data {
         self.read = Some(Instant::now());
         self.snap = Some(backup::snapshot());
         self.folders = backup::folders();
+        self.limit = backup::delete_limit();
+        self.ask_limit = backup::delete_ask();
+        self.waiting = self.folders.iter().filter_map(|f| Some((f.id, backup::waiting(f.id)?))).collect();
+    }
+
+    /// Quantos arquivos a pasta tem esperando o Sim para apagar.
+    fn held(&self, id: u32) -> Option<usize> {
+        self.waiting.iter().find(|w| w.0 == id).map(|w| w.1.trash_drive.len() + w.1.trash_pc.len())
     }
 
     /// Depois de mudar algo no motor: o próximo quadro relê.
@@ -118,28 +154,162 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 /// Grava o que a árvore deixou marcado; pasta nova entra no backup agora.
 fn confirm(app: &mut App) {
     let Some(t) = &app.bk.tree else { return };
-    let id = match t.id {
-        Some(id) => id,
-        None => match backup::add(&t.root) {
+    match t.id {
+        None => match backup::add_with(&t.root, t.excl.clone()) {
             Ok(id) => {
                 app.bk.sel = id;
                 app.bk.tab = 1;
-                id
             }
             Err(why) => {
                 app.toast.info(why);
                 return;
             }
         },
-    };
-    if backup::folders().iter().any(|f| f.id == id && f.excl != t.excl) {
-        // Parte 2: se o que acabou de ser desmarcado já está no Drive (`backup::remote_under`), perguntar
-        // "Quer apagar do Drive o que já está lá?" e só com o Sim chamar `backup::trash_remote`.
-        // shortcut: numa pasta nova, a rodada que `add` pede pode começar com tudo marcado; sai quando o motor
-        // aceitar a seleção junto do `add`.
-        backup::set_excl(id, t.excl.clone());
+        Some(id) => {
+            if let Some(f) = backup::folders().into_iter().find(|f| f.id == id && f.excl != t.excl) {
+                let rels = backup_tree::newly_out(&f.excl, &t.excl);
+                // A exclusão primeiro: a rodada que apaga já não envia de novo.
+                backup::set_excl(id, t.excl.clone());
+                let (files, bytes) = backup::remote_under(id, &rels);
+                app.bk.purge = (files > 0).then_some(Purge { id, rels, files, bytes, asked: false });
+            }
+        }
     }
     app.bk.tree = None;
+}
+
+/// "Quer apagar do Drive o que já está lá?": só o Sim apaga.
+fn ask_purge(ui: &mut Ui, d: &mut Data) {
+    let Some(p) = &mut d.purge else { return };
+    if !p.asked {
+        p.asked = true;
+        let size = size_text(p.bytes);
+        let body = if p.files == 1 {
+            format!("1 arquivo desmarcado já está no Drive ({size}). Sim manda para a lixeira do Drive. O do PC fica.")
+        } else {
+            format!("{} arquivos desmarcados já estão no Drive ({size}). Sim manda para a lixeira do Drive. Os do PC ficam.", p.files)
+        };
+        ui.ask("bk-purge", "Quer apagar do Drive o que já está lá?", &tr(&body));
+    } else if ui.answered("bk-purge") {
+        backup::trash_remote(p.id, &p.rels);
+        d.purge = None;
+        d.stale();
+    } else if !ui.asking() {
+        d.purge = None;
+    }
+}
+
+/// Ligar uma regra de apagar: primeiro a lista do que sairia, calculada fora da thread da tela.
+fn simulate(d: &mut Data, id: u32, rules: Rules) {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(backup::simulate(id, rules));
+    });
+    d.removal = Some(Removal { id, rules: Some(rules), rx: Some(rx), sim: None });
+}
+
+/// A lista do que vai para a lixeira, com o Sim de quem decide.
+fn removal(ui: &mut Ui, app: &mut App, a: Rect) {
+    let d = &mut app.bk;
+    let Some(m) = &mut d.removal else { return };
+    if let Some(rx) = &m.rx {
+        match rx.try_recv() {
+            Ok(s) => (m.sim, m.rx) = (Some(s), None),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => m.rx = None,
+        }
+        ui.s.needs_redraw = true;
+    }
+    let (id, rules, busy) = (m.id, m.rules, m.rx.is_some());
+    // A rodada parada vem sempre do motor: o Sim vale para a lista que está na tela.
+    let sim = match rules {
+        Some(_) => m.sim.as_ref(),
+        None => d.waiting.iter().find(|w| w.0 == id).map(|w| &w.1),
+    };
+    let folder = d.snap.as_ref().and_then(|s| s.folders.iter().find(|f| f.id == id));
+    let (Some(folder), true) = (folder, rules.is_some() || sim.is_some()) else {
+        d.removal = None;
+        ui.s.needs_redraw = true;
+        return;
+    };
+
+    ui.card(a);
+    let x = a.x + 20.0;
+    let w = a.w - 40.0;
+    let (title, why) = if rules.is_some() {
+        ("Antes de ligar a regra", "Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.")
+    } else {
+        ("Apagar parou no limite da rodada", "Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.")
+    };
+    ui.title(rect(x, a.y + 14.0, w, 20.0), title);
+    ui.c.text_raw(rect(x, a.y + 40.0, w, 20.0), &folder.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_wrap(rect(x, a.y + 64.0, w, 36.0), why, 12.0, MUTED, Weight::Regular);
+
+    let list = rect(a.x + 8.0, a.y + 108.0, a.w - 16.0, a.h - 108.0 - 68.0);
+    let empty: [Vec<String>; 2] = Default::default();
+    let (drive, pc) = sim.map_or((&empty[0], &empty[1]), |s| (&s.trash_drive, &s.trash_pc));
+    let note = if folder.absent {
+        Some("A pasta ou o disco não está aqui. Nada é feito com ela até voltar.")
+    } else if busy {
+        Some("Simulando…")
+    } else if sim.is_none() {
+        Some("Não deu para simular.")
+    } else if drive.is_empty() && pc.is_empty() {
+        Some("Nada sairia agora. A regra passa a valer nas próximas rodadas.")
+    } else {
+        None
+    };
+    if let Some(note) = note {
+        ui.c.text_wrap(rect(x, list.y + 6.0, w, 60.0), note, 14.0, MUTED, Weight::Regular);
+    }
+    let groups = [(format!("Para a lixeira do Drive: {}", drive.len()), drive), (format!("Para a Lixeira do Windows: {}", pc.len()), pc)];
+    let total: usize = groups.iter().filter(|g| !g.1.is_empty()).map(|g| g.1.len() + 1).sum();
+    ui.begin_rows("bk-removal", list, total as f32 * ROW);
+    let first = (ui.scroll_y() / ROW).max(0.0) as usize;
+    let shown = (list.h / ROW) as usize + 2;
+    let rows = groups.iter().filter(|g| !g.1.is_empty()).flat_map(|(head, files)| std::iter::once((true, head)).chain(files.iter().map(|f| (false, f))));
+    for (n, (head, text)) in rows.enumerate().skip(first).take(shown) {
+        let row = rect(list.x, list.y + n as f32 * ROW, list.w, ROW - 2.0);
+        if head {
+            ui.c.text(rect(row.x + 12.0, row.y, row.w - 20.0, row.h), text, 13.0, TEXT, Align::Left, Weight::Semibold);
+        } else {
+            if ui.is_hover(row) {
+                ui.c.round(row, 6.0, CARD2);
+            }
+            ui.c.text_raw(rect(row.x + 28.0, row.y, row.w - 36.0, row.h), text, 13.0, TEXT2, Align::Left, Weight::Regular);
+            ui.tip(row, text);
+        }
+    }
+    ui.end_scroll();
+
+    let by = a.bottom() - 54.0;
+    let ready = sim.is_some() && !folder.absent;
+    // Some(true): sim. Some(false): "Não apagar". `close` sai sem decidir.
+    let (mut answer, mut close) = (None, false);
+    if let Some(ru) = rules {
+        if ui.button_ex("bk-rm-ok", rect(a.right() - 216.0, by, 200.0, 40.0), "Ligar a regra", true, ready) {
+            backup::set_rules(id, ru);
+            close = true;
+        }
+        close |= ui.button("bk-rm-back", rect(a.right() - 356.0, by, 130.0, 40.0), "Cancelar", false);
+    } else {
+        if ui.button_ex("bk-rm-yes", rect(a.right() - 156.0, by, 140.0, 40.0), "Apagar", true, ready) {
+            answer = Some(true);
+        }
+        if ui.button_ex("bk-rm-no", rect(a.right() - 306.0, by, 140.0, 40.0), "Não apagar", false, ready) {
+            answer = Some(false);
+        }
+        close |= ui.button("bk-rm-back", rect(a.right() - 456.0, by, 140.0, 40.0), "Voltar", false);
+    }
+    if let Some(yes) = answer {
+        backup::confirm_deletes(id, yes);
+        close = true;
+    }
+    if close {
+        d.removal = None;
+        d.stale();
+        ui.s.needs_redraw = true;
+    }
 }
 
 fn pick(app: &App, kind: usize) {
@@ -186,6 +356,12 @@ fn next_text(f: &Folder, next: Option<i64>) -> String {
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     app.bk.refresh();
+    ask_purge(ui, &mut app.bk);
+    if app.bk.removal.is_some() {
+        header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", 28.0);
+        removal(ui, app, rect(a.x + 28.0, 88.0, a.w - 56.0, a.h - 108.0));
+        return;
+    }
     if let Some(t) = &mut app.bk.tree {
         header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", 28.0);
         if let Some(save) = backup_tree::draw(ui, t, rect(a.x + 28.0, 88.0, a.w - 56.0, a.h - 108.0)) {
@@ -218,7 +394,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let x = a.x + 28.0;
     ui.tabs("bk-tab", x, 88.0, &["Estado", "Regras e agenda", "Conta"].map(tr), &mut app.bk.tab, true, None);
-    let body = rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0 - 96.0);
+    let body = rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0 - 106.0);
     if app.bk.tab == 2 {
         account(ui, app, &s, body);
     } else {
@@ -232,7 +408,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             None => ui.c.text_wrap(rect(r.x + 20.0, r.y + 20.0, r.w - 40.0, 80.0), "Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Drive.", 14.0, MUTED, Weight::Regular),
         }
     }
-    progress(ui, app, &s, rect(x, body.bottom() + 12.0, body.w, 84.0));
+    progress(ui, app, &s, rect(x, body.bottom() + 12.0, body.w, 94.0));
 }
 
 fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
@@ -254,12 +430,14 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
         ui.c.text_raw(rect(r.x + 12.0, r.y + 7.0, r.w - 24.0, 20.0), &f.name, 14.0, TEXT, Align::Left, Weight::Regular);
         let (note, color) = if f.absent {
             (tr("Pasta ou disco ausente").into_owned(), WARN)
+        } else if app.bk.held(f.id).is_some() {
+            (tr("Esperando a sua resposta").into_owned(), WARN)
         } else if !f.scanned {
             (tr("Ainda não conferida").into_owned(), MUTED)
         } else if f.pending > 0 {
-            (tr(&format!("{} para enviar", f.pending)).into_owned(), ACCENT)
+            (tr(&format!("Pendentes: {}", f.pending)).into_owned(), ACCENT)
         } else {
-            (tr("Nada para enviar").into_owned(), MUTED)
+            (tr("Nada pendente").into_owned(), MUTED)
         };
         ui.c.text_raw(rect(r.x + 12.0, r.y + 27.0, r.w - 24.0, 18.0), &note, 12.0, color, Align::Left, Weight::Regular);
         ui.tip(r, &f.root.display().to_string());
@@ -286,21 +464,36 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     }
     ui.tip(rect(r.right() - 166.0, r.y + 14.0, 150.0, 36.0), "Fazer agora, só nesta pasta");
 
+    // Parada no limite: a faixa empurra o resto para baixo.
+    let mut top = r.y + 60.0;
+    if let Some(n) = app.bk.held(f.id) {
+        let band = rect(x, top, w, 40.0);
+        ui.c.round(band, 8.0, SIDE);
+        ui.c.round_line(band, 8.0, WARN, 1.0);
+        let text = if n == 1 { "1 arquivo espera a sua resposta para ser apagado".to_string() } else { format!("{n} arquivos esperam a sua resposta para serem apagados") };
+        ui.c.text_fit(rect(band.x + 12.0, band.y, band.w - 132.0, band.h), &tr(&text), 13.0, WARN, Align::Left, Weight::Semibold);
+        if ui.button("bk-held", rect(band.right() - 108.0, band.y + 4.0, 104.0, 32.0), "Ver", true) {
+            ui.reset_scroll("bk-removal");
+            app.bk.removal = Some(Removal { id: f.id, rules: None, rx: None, sim: None });
+            ui.s.needs_redraw = true;
+        }
+        top += 48.0;
+    }
     let counts = [f.both + f.local_only + f.remote_only + f.pending, f.both, f.local_only, f.remote_only, f.pending];
     let tw = ((w - 4.0 * 8.0) / 5.0).floor();
     for (i, (name, _)) in FILTERS.iter().enumerate() {
-        let t = rect(x + i as f32 * (tw + 8.0), r.y + 60.0, tw, 60.0);
+        let t = rect(x + i as f32 * (tw + 8.0), top, tw, 72.0);
         let on = app.bk.filter == i;
         ui.c.round(t, 8.0, if on { CARD2 } else { SIDE });
         ui.c.round_line(t, 8.0, if on { ACCENT } else { BORDER }, 1.0);
         let n = if f.scanned { counts[i].to_string() } else { "–".into() };
         ui.c.text_raw(rect(t.x, t.y + 8.0, t.w, 24.0), &n, 18.0, TEXT, Align::Center, Weight::Semibold);
-        ui.c.text_fit(rect(t.x + 4.0, t.y + 34.0, t.w - 8.0, 18.0), name, 12.0, if on { TEXT } else { MUTED }, Align::Center, Weight::Regular);
+        ui.c.text_wrap_center(rect(t.x + 2.0, t.y + 33.0, t.w - 4.0, 36.0), name, 12.0, if on { TEXT } else { MUTED }, Weight::Regular);
         if ui.hit(&format!("bk-n{i}"), t) {
             app.bk.filter = i;
         }
     }
-    ui.search("bk-search", rect(x, r.y + 132.0, w, 34.0), &mut app.bk.search, "Procurar arquivo");
+    ui.search("bk-search", rect(x, top + 84.0, w, 34.0), &mut app.bk.search, "Procurar arquivo");
 
     let d = &mut app.bk;
     let key = ListKey { id: f.id, filter: d.filter, search: d.search.clone(), counts: [f.both, f.local_only, f.remote_only, f.pending], last: d.snap.as_ref().and_then(|s| s.progress.last) };
@@ -312,7 +505,7 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
         d.key = Some(key);
     }
 
-    let list = rect(r.x + 8.0, r.y + 176.0, r.w - 16.0, r.h - 184.0);
+    let list = rect(r.x + 8.0, top + 128.0, r.w - 16.0, r.bottom() - top - 136.0);
     if d.items.is_empty() {
         let why = if f.absent {
             "A pasta ou o disco não está aqui. Nada é feito com ela até voltar."
@@ -338,7 +531,7 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
             Status::Both => ("No PC e no Drive", MUTED),
             Status::LocalOnly => ("Só no PC", TEXT2),
             Status::RemoteOnly => ("Só no Drive", WARN),
-            Status::Pending => ("Para enviar", ACCENT),
+            Status::Pending => ("Pendente", ACCENT),
         };
         ui.c.text_fit(rect(row.right() - 126.0, row.y, 120.0, row.h), label, 12.0, color, Align::Right, Weight::Regular);
         ui.tip(row, &it.rel);
@@ -394,7 +587,7 @@ fn pattern(text: &str, have: &[String]) -> Result<String, &'static str> {
     }
 }
 
-/// Regras, agenda e exclusões da pasta. Cada mudança vale na hora.
+/// Regras, agenda e exclusões da pasta. Cada mudança vale na hora; ligar uma regra de apagar mostra antes a lista.
 fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     let Some(f) = app.bk.folders.iter().find(|f| f.id == v.id).cloned() else { return };
     let x = r.x + 20.0;
@@ -418,7 +611,8 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         Schedule::OnChange | Schedule::Manual => 0.0,
         _ => 66.0,
     };
-    ui.begin_scroll("bk-rules", area, 420.0 + chips_h + fields + (f.excl.len() - backup_tree::unchecked(&f.excl)) as f32 * 30.0);
+    let limit_h = if app.bk.ask_limit { 146.0 } else { 88.0 };
+    ui.begin_scroll("bk-rules", area, 510.0 + limit_h + chips_h + fields + (f.excl.len() - backup_tree::unchecked(&f.excl)) as f32 * 30.0);
     let mut y = area.y + 8.0;
     ui.c.text_raw(rect(x, y, w, 20.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
     y += 32.0;
@@ -426,15 +620,55 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     ui.title(rect(x, y, w, 20.0), "O que fazer");
     y += 26.0;
     let mut ru: Rules = f.rules;
-    let mut changed = ui.check("bk-new", rect(x, y, w, 30.0), "Enviar o que é novo no PC", &mut ru.new);
-    changed |= ui.check("bk-chg", rect(x, y + 32.0, w, 30.0), "Enviar o que mudou no PC", &mut ru.changed);
-    if changed {
-        backup::set_rules(f.id, ru);
-        app.bk.stale();
+    let boxes = [
+        ("bk-new", "Enviar o que é novo no PC", &mut ru.new),
+        ("bk-chg", "Enviar o que mudou no PC", &mut ru.changed),
+        ("bk-delr", "Apagou no PC: apagar também no Drive", &mut ru.del_remote),
+        ("bk-dell", "Apagou no Drive: apagar também no PC", &mut ru.del_local),
+        ("bk-down", "Baixar o que só está no Drive ou mudou lá", &mut ru.download),
+    ];
+    let mut changed = false;
+    for (key, label, on) in boxes {
+        changed |= ui.check(key, rect(x, y, w, 30.0), label, on);
+        y += 32.0;
     }
-    y += 68.0;
-    ui.c.text(rect(x, y, w, 18.0), "Só envia: nada é apagado no PC nem no Drive.", 12.0, MUTED, Align::Left, Weight::Regular);
-    y += 34.0;
+    if changed {
+        if (ru.del_remote && !f.rules.del_remote) || (ru.del_local && !f.rules.del_local) {
+            ui.reset_scroll("bk-removal");
+            simulate(&mut app.bk, f.id, ru);
+            ui.s.needs_redraw = true;
+        } else {
+            backup::set_rules(f.id, ru);
+            app.bk.stale();
+        }
+    }
+    y += 4.0;
+    ui.c.text(rect(x, y, w, 18.0), "O que é apagado vai para a lixeira do Drive ou do Windows.", 12.0, MUTED, Align::Left, Weight::Regular);
+    y += 28.0;
+    let mut on = app.bk.ask_limit;
+    if ui.check("bk-lim", rect(x, y, w, 30.0), "Perguntar antes de apagar muitos arquivos", &mut on) {
+        backup::set_delete_ask(on);
+        app.bk.stale();
+        ui.s.needs_redraw = true;
+    }
+    y += 32.0;
+    if app.bk.ask_limit {
+        ui.label(rect(x, y, w, 18.0), "Quando uma rodada for apagar mais que:", TEXT2);
+        let (mut files, mut pct) = (app.bk.limit.0, app.bk.limit.1 as u32);
+        ui.label(rect(x, y + 24.0, 160.0, 18.0), "Arquivos", MUTED);
+        let mut moved = ui.stepper("bk-lim-n", rect(x, y + 44.0, 140.0, 34.0), &mut files, (0, 10_000), 10, "");
+        ui.label(rect(x + 170.0, y + 24.0, 160.0, 18.0), "% da pasta", MUTED);
+        moved |= ui.stepper("bk-lim-p", rect(x + 170.0, y + 44.0, 140.0, 34.0), &mut pct, (0, 100), 5, "%");
+        if moved {
+            backup::set_delete_limit(files, pct as u8);
+            app.bk.stale();
+        }
+        ui.c.text(rect(x, y + 84.0, w, 18.0), "0 desliga essa parte. Vale para todas as pastas.", 12.0, MUTED, Align::Left, Weight::Regular);
+        y += 114.0;
+    } else {
+        ui.c.text_wrap(rect(x, y, w, 52.0), "Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.", 12.0, MUTED, Weight::Regular);
+        y += 56.0;
+    }
 
     ui.title(rect(x, y, w, 20.0), "Quando enviar");
     y += 28.0;
@@ -623,7 +857,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     let head = if p.paused {
         tr("Pausado").into_owned()
     } else if p.running && p.files_total > 0 {
-        tr(&format!("Enviando: {} de {} arquivos", p.files_done, p.files_total)).into_owned()
+        tr(&format!("Sincronizando: {} de {} arquivos", p.files_done, p.files_total)).into_owned()
     } else if p.running {
         tr("Conferindo as pastas…").into_owned()
     } else {
@@ -636,7 +870,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
 
     let mut line = Vec::new();
     if p.running && p.bytes_total > 0 {
-        line.push(tr(&format!("{} de {} enviados", size_text(p.bytes_done), size_text(p.bytes_total))).into_owned());
+        line.push(tr(&format!("{} de {} transferidos", size_text(p.bytes_done), size_text(p.bytes_total))).into_owned());
         if !p.paused {
             line.push(fmt_rate(p.rate as u64));
             if let Some(eta) = p.eta {
@@ -658,7 +892,8 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     } else {
         (line.join(" · "), TEXT2)
     };
-    let lr = rect(x, r.y + 34.0, w, 20.0);
+    // Abaixo do botão, na largura toda: a frase de erro não cabe ao lado dele.
+    let lr = rect(x, r.y + 52.0, r.w - 32.0, 20.0);
     ui.c.text_raw(lr, &text, 13.0, color, Align::Left, Weight::Regular);
     if !p.errors.is_empty() {
         let mut tip: Vec<String> = p.errors.iter().take(12).map(|(path, why)| format!("{path} — {}", tr(why))).collect();
@@ -668,7 +903,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
         ui.tip(lr, &tip.join("\n"));
     }
 
-    let bar = rect(x, r.y + 64.0, r.w - 32.0, 6.0);
+    let bar = rect(x, r.y + 78.0, r.w - 32.0, 6.0);
     ui.c.round(bar, 3.0, SIDE);
     if p.running && p.bytes_total > 0 {
         let k = (p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0) as f32;
@@ -676,8 +911,9 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     }
 }
 
-/// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`, `backup-tree`, `backup-tree-add`):
-/// estado inventado.
+/// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`, `backup-tree`, `backup-tree-add`,
+/// `backup-rules-off`, `backup-rules-max`, `backup-held`, `backup-wait`, `backup-sim`, `backup-sim-empty`,
+/// `backup-purge`): estado inventado.
 #[cfg(debug_assertions)]
 pub fn test_fill(d: &mut Data, page: &str) {
     let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now() };
@@ -716,11 +952,26 @@ pub fn test_fill(d: &mut Data, page: &str) {
     d.snap = Some(Snapshot { folders: views, progress, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32 });
     d.sel = 1;
     d.tab = match page {
-        "backup-rules" => 1,
+        p if p.starts_with("backup-rules") => 1,
         "backup-account" => 2,
         _ => 0,
     };
     d.tree = page.starts_with("backup-tree").then_some(tree);
+    d.limit = if page == "backup-rules-max" { (10_000, 100) } else { (50, 10) };
+    d.ask_limit = page != "backup-rules-off";
+    let list = |dir: &str, n: u32| (1..=n).map(|i| format!("{dir}\\foto {i:03}.jpg")).collect::<Vec<_>>();
+    let mut held = Sim { trash_drive: list("Viagem", 64), trash_pc: list("Antigos", 3), download: Vec::new() };
+    held.trash_drive.insert(0, "Contratos\\2026\\um nome de arquivo bem comprido para ver onde ele é cortado na lista, versão final assinada.pdf".into());
+    if page == "backup-held" || page == "backup-wait" {
+        d.waiting = vec![(1, held.clone())];
+    }
+    d.removal = match page {
+        "backup-wait" => Some(Removal { id: 1, rules: None, rx: None, sim: None }),
+        "backup-sim" => Some(Removal { id: 1, rules: Some(Rules { del_remote: true, ..Rules::default() }), rx: None, sim: Some(held) }),
+        "backup-sim-empty" => Some(Removal { id: 1, rules: Some(Rules { del_local: true, ..Rules::default() }), rx: None, sim: Some(Sim::default()) }),
+        _ => None,
+    };
+    d.purge = (page == "backup-purge").then(|| Purge { id: 1, rels: Vec::new(), files: 1_284, bytes: 3_400_000_000, asked: false });
     d.test = true;
 }
 

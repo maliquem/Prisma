@@ -3382,7 +3382,6 @@ Todo mês	Cada mes
 No PC e no Drive	En PC y Drive
 Só no PC	Solo en PC
 Só no Drive	Solo en Drive
-Para enviar	Por subir
 Cliente importado	Cliente importado
 Faltam {} h {} min	Faltan {} h {} min
 Faltam {} min {} s	Faltan {} min {} s
@@ -3403,8 +3402,6 @@ Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Driv
 Nenhuma pasta no backup ainda.	Aún no hay carpetas en el backup.
 Pasta ou disco ausente	Falta la carpeta o el disco
 Ainda não conferida	Aún sin comprobar
-{} para enviar	{} por subir
-Nada para enviar	Nada por subir
 Só esta pasta	Solo esta carpeta
 Fazer agora, só nesta pasta	Hacer ahora, solo en esta carpeta
 Procurar arquivo	Buscar archivo
@@ -3417,7 +3414,6 @@ Esse já está na lista	Ese ya está en la lista
 O que fazer	Qué hacer
 Enviar o que é novo no PC	Subir lo nuevo del PC
 Enviar o que mudou no PC	Subir lo que cambió en el PC
-Só envia: nada é apagado no PC nem no Drive.	Solo sube: no se borra nada en el PC ni en Drive.
 Quando enviar	Cuándo subir
 Horas	Horas
 Não enviar	No subir
@@ -3440,11 +3436,9 @@ O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma 
 Arquivos ao mesmo tempo	Archivos a la vez
 Tamanho do pedaço	Tamaño del fragmento
 Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.	Los archivos grandes se suben en fragmentos. Más grande es más rápido en una buena red y usa más memoria.
-Enviando: {} de {} arquivos	Subiendo: {} de {} archivos
 Conferindo as pastas…	Comprobando las carpetas…
 Em espera. Última rodada: {}	En espera. Última ejecución: {}
 Em espera.	En espera.
-{} de {} enviados	{} de {} subidos
 conta do Google desconectada	cuenta de Google desconectada
 falta importar o cliente do Google	falta importar el cliente de Google
 rede: WinHTTP não abriu	red: WinHTTP no se abrió
@@ -3485,3 +3479,45 @@ Tudo marcado	Todo marcado
 Escolher arquivos	Elegir archivos
 Marcar ou desmarcar o que desta pasta vai para o Drive	Marcar o desmarcar lo que de esta carpeta va a Drive
 Escolher arquivos e pastas	Elegir archivos y carpetas
+Pendente	Pendiente
+Quer apagar do Drive o que já está lá?	¿Eliminar de Drive lo que ya está allí?
+1 arquivo desmarcado já está no Drive ({}). Sim manda para a lixeira do Drive. O do PC fica.	1 archivo desmarcado ya está en Drive ({}). Sí lo envía a la papelera de Drive. El del PC se queda.
+{} arquivos desmarcados já estão no Drive ({}). Sim manda para a lixeira do Drive. Os do PC ficam.	{} archivos desmarcados ya están en Drive ({}). Sí los envía a la papelera de Drive. Los del PC se quedan.
+Antes de ligar a regra	Antes de activar la regla
+Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.	Con la regla activada, la próxima ejecución envía esto a la papelera. Por encima del límite por ejecución, Prisma sigue preguntando antes.
+Apagar parou no limite da rodada	Borrado detenido: límite por ejecución
+Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.	No se eliminó nada. “No eliminar” deja estos archivos donde están y no vuelve a preguntar por ellos.
+Simulando…	Simulando…
+Não deu para simular.	No se pudo simular.
+Nada sairia agora. A regra passa a valer nas próximas rodadas.	Ahora no se quitaría nada. La regla vale a partir de las próximas ejecuciones.
+Para a lixeira do Drive: {}	A la papelera de Drive: {}
+Para a Lixeira do Windows: {}	A la Papelera de reciclaje: {}
+Ligar a regra	Activar regla
+Não apagar	No eliminar
+Esperando a sua resposta	Esperando tu respuesta
+Pendentes: {}	Pendientes: {}
+Nada pendente	Nada pendiente
+1 arquivo espera a sua resposta para ser apagado	1 archivo espera tu respuesta para ser eliminado
+{} arquivos esperam a sua resposta para serem apagados	{} archivos esperan tu respuesta para ser eliminados
+Ver	Ver
+Apagou no PC: apagar também no Drive	Borrado en el PC: borrar también en Drive
+Apagou no Drive: apagar também no PC	Borrado en Drive: borrar también en el PC
+Baixar o que só está no Drive ou mudou lá	Descargar lo solo en Drive o cambiado allí
+O que é apagado vai para a lixeira do Drive ou do Windows.	Lo que se borra va a la papelera de Drive o de Windows.
+Perguntar antes de apagar muitos arquivos	Preguntar antes de borrar muchos archivos
+Quando uma rodada for apagar mais que:	Si una ejecución va a borrar más de:
+Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	Sin límite: lo borrado va directo a la papelera, también lo que espera tu respuesta. Vale para todas las carpetas.
+% da pasta	% de la carpeta
+0 desliga essa parte. Vale para todas as pastas.	0 desactiva esa parte. Vale para todas las carpetas.
+Sincronizando: {} de {} arquivos	Sincronizando: {} de {} archivos
+{} de {} transferidos	{} de {} transferidos
+gravação: {}	escritura: {}
+leitura: {}	lectura: {}
+não consegui gravar o cursor de mudanças	no se pudo guardar el cursor de cambios
+não consegui mandar para a Lixeira do Windows	no se pudo enviar a la Papelera de reciclaje
+o arquivo baixado não confere com o hash do Drive	el archivo descargado no coincide con el hash de Drive
+Drive não deu o cursor	Drive no dio el cursor
+Drive não deu o próximo cursor	Drive no dio el siguiente cursor
+pasta sem id	carpeta sin id
+pasta de origem sem id	carpeta de origen sin id
+pasta da raiz sem id	carpeta raíz sin id

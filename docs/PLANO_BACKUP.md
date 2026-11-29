@@ -7,8 +7,9 @@ juntado (`docs/estudo-streaming-cfapi.md`). App do Google publicado em produçã
 `docs/privacy.html`, já na master em 5c13328).
 Fase 2 (motor): F2 feita (branch `claude/fervent-moser-efaedb`, 2026-11-29; 5.2 "Feito", mudanças do contrato
 em 5.2.2); rodada real com dois "PCs" no Drive passou.
-Próximo passo: T (tela, Sonnet) faz a árvore e a tela da fase 2 sobre o contrato 5.2.2 (com as mudanças de F2).
-Junta quando T, F2 e S1 terminarem. Build da tela da fase 1 ainda sem a aprovação dela.
+T (tela) feita: árvore e tela da fase 2 (branch `claude/backup-tela-arvore`, com o de F2 junto, 2026-11-29);
+fotos com estado inventado, tela da fase 2 não testada contra o Drive.
+Próximo passo: juntar T e S1, build de teste. Build da tela da fase 1 ainda sem a aprovação dela.
 Fase S (saves de jogos, 5.5): S1 feita (motor `src/backup/saves.rs`, contrato 5.5.5, funcionamento 5.5.10;
 branch `claude/vigilant-easley-803d7c`); rodada real com dois PCs simulados passou; hipótese 5.5.6 confirmada
 (`drive.file` entre logins); N de slots no Drive, um só para todos os PCs.
@@ -19,8 +20,8 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 
 ### 1.1 Pendentes (dela)
 - Cliente OAuth: ela cria o projeto no Google Cloud (seção 2). Sem ele nada fala com o Drive.
-- Limite de apagar por rodada: proposto mais de 50 arquivos ou mais de 10% da pasta → para e pergunta; sem
-  resposta ainda (vale o proposto até ela mudar; ajustável na tela).
+- Decidido: o limite de apagar por rodada é uma opção que ela pode desligar (pedido dela, 2026-11-29); ligada de
+  fábrica, 50 arquivos ou 10% da pasta → para e pergunta.
 - Decidido: streaming numa pasta própria "Prisma Drive" (decisão dela, 2026-11-28), depois do estudo (5.3).
 
 ### 1.2 Tomadas (pedido dela, brief de 2026-11-28)
@@ -195,10 +196,10 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Marcou algo que estava fora: sobe na próxima rodada.
 - Desmarcou algo que já está no Drive: para de subir e pergunta "Quer apagar do Drive o que já está lá?" (Sim/Não);
   só apaga com o Sim (lixeira do Drive).
-- Tela (filha T, 2026-11-29): árvore feita (`src/pages/backup_tree.rs`); a pergunta de apagar do Drive fica para a
-  parte 2 (ponto marcado em `confirm`, `src/pages/backup.rs`).
-- Pedidos de T ao motor: `add_with(root, excl)` (hoje `add` + `set_excl`: a primeira rodada de uma pasta nova pode
-  começar com a lista padrão); exportar `plan::excluded` (a árvore não marca o que os padrões de nome tiram).
+- Tela (filha T, 2026-11-29): árvore (`src/pages/backup_tree.rs`), `add_with` na pasta nova e a pergunta de apagar
+  do Drive (`newly_out` + `remote_under`/`trash_remote`) feitas.
+- Limites: a árvore não marca o que os padrões de nome tiram (`plan::excluded` não é exportada); padrão digitado em
+  **Não enviar** não faz a pergunta do Drive (o contrato recebe caminhos).
 
 #### 5.2.2 Contrato entre motor (F2) e tela (T)
 - Seleção = entradas de `excl` (via `set_excl`) que começam com `\`: caminho relativo ancorado na raiz da pasta
@@ -218,6 +219,8 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
     (Some = parada no limite, com o que sairia). `confirm_deletes(id, bool)` como previsto.
   - `delete_limit() -> (u32, u8)`; 0 em `files` ou `pct` desliga essa parte. Padrão 50 e 10%. Guardado em
     `folders.tsv`.
+  - `set_delete_ask(bool)` / `delete_ask()` (de T): desliga a pergunta sem perder os números (7º campo de `opts`);
+    desligada, a rodada seguinte apaga também o que esperava resposta.
   - `simulate` lê o disco (varredura): chamar fora da thread da tela. Pasta inexistente → `Sim` vazio.
   - `Sim` é `pub use` em `backup`. Contagens da rodada em `run::Summary` (`changes`, `downloaded`, `moved`,
     `conflicts`, `trashed_drive`, `trashed_pc`, `held`), não expostas na tela.

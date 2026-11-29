@@ -17,6 +17,7 @@
 //! - Fase 2 (regras `del_remote`, `del_local`, `download`): `simulate(id, Rules)` → `Sim` (o que iria para a
 //!   lixeira do Drive, para a Lixeira do Windows e o que baixaria; lê o disco, chamar fora da thread da tela).
 //!   Limite por rodada: `set_delete_limit(arquivos, %)` / `delete_limit()` (padrão 50 e 10%; 0 = sem esse);
+//!   `set_delete_ask(false)` / `delete_ask()` desliga a pergunta e guarda os números;
 //!   a pasta que passa dele não apaga nada e fica em `waiting(id)` (`Some(Sim)`) até `confirm_deletes(id, sim)`
 //!   (não = esses saem do índice e ficam onde estão). Renomear ou mover no PC troca o nome lá sem reenviar;
 //!   mudou dos dois lados: fica o do PC e o do Drive vira "nome (conflito AAAA-MM-DD).ext" (e baixa).
@@ -318,6 +319,17 @@ pub fn set_delete_limit(files: u32, pct: u8) {
 pub fn delete_limit() -> (u32, u8) {
     let e = engine();
     (e.lim_files.load(Relaxed), e.lim_pct.load(Relaxed) as u8)
+}
+
+/// Liga ou desliga a pergunta do limite; desligada, a rodada apaga sem perguntar (também o que esperava).
+pub fn set_delete_ask(on: bool) {
+    let e = engine();
+    e.lim_on.store(on, Relaxed);
+    e.save_folders();
+}
+
+pub fn delete_ask() -> bool {
+    engine().lim_on.load(Relaxed)
 }
 
 /// Pasta parada no limite: o que sairia (Some = esperando `confirm_deletes`).
