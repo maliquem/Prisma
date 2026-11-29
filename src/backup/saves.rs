@@ -924,7 +924,8 @@ impl Saves {
     /// um slot igual). Devolve esse slot.
     /// Modo `Together`: antes desliga a nuvem da Steam do jogo (senão ela traz o save dela de volta); `relink`
     /// a religa quando a Steam fechar, e aí ela vê o restaurado como o mais novo.
-    pub fn restore_game(&self, pv: &dyn Provider, g: &SaveGame, slot: &str) -> Res<Option<SaveSlot>> {
+    /// Devolve também o que a nuvem da Steam vai trazer de volta (`steam_back`).
+    pub fn restore_game(&self, pv: &dyn Provider, g: &SaveGame, slot: &str) -> Res<(Option<SaveSlot>, Vec<String>)> {
         self.remember(g);
         let folder = self.folder(pv, &[PC_DIR, &g.name], false)?.ok_or((fail::NOT_FOUND, "o jogo não tem slots no Drive".to_string()))?;
         let mut slots = self.slots(pv, &folder)?;
@@ -933,15 +934,18 @@ impl Saves {
             steam_cloud(g.steam_appid, false)?;
             self.set_steam_off(&g.name, true);
         }
-        self.restore_from(pv, &folder, g, &target, &mut slots)
+        let (before, gone) = self.restore_from(pv, &folder, g, &target, &mut slots)?;
+        let back = if g.steam_appid != 0 && self.mode(g) == SteamMode::Together { steam_back(g.steam_appid, &gone) } else { Vec::new() };
+        Ok((before, back))
     }
 
-    fn restore_from(&self, pv: &dyn Provider, folder: &str, g: &SaveGame, target: &Slot, slots: &mut Vec<Slot>) -> Res<Option<SaveSlot>> {
+    /// Devolve o slot "antes de restaurar" e os arquivos daqui que o slot não tem (foram para a Lixeira).
+    fn restore_from(&self, pv: &dyn Provider, folder: &str, g: &SaveGame, target: &Slot, slots: &mut Vec<Slot>) -> Res<(Option<SaveSlot>, Vec<LocalFile>)> {
         let files = gather(g)?;
         let cur = digest(&files);
         if cur.as_deref() == Some(target.digest.as_str()) {
             self.set_base(&g.name, cur);
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
         let mut before = None;
         if let Some(c) = &cur {
@@ -961,14 +965,14 @@ impl Saves {
         }
         let r = self.apply(&tmp, g, &files);
         let _ = std::fs::remove_file(&tmp);
-        let d = r?;
+        let (d, gone) = r?;
         self.set_base(&g.name, Some(d));
-        Ok(before)
+        Ok((before, gone))
     }
 
     /// Extrai o zip ao lado de cada pasta (`.prisma-novo`) e só então troca; a pasta antiga vai para a
-    /// Lixeira do Windows. Devolve o hash do conteúdo restaurado.
-    fn apply(&self, zip: &Path, g: &SaveGame, old: &[LocalFile]) -> Res<String> {
+    /// Lixeira do Windows. Devolve o hash do conteúdo restaurado e os arquivos de `old` que o slot não tem.
+    fn apply(&self, zip: &Path, g: &SaveGame, old: &[LocalFile]) -> Res<(String, Vec<LocalFile>)> {
         let mut f = std::fs::File::open(zip).map_err(disk_err)?;
         let entries = zip_entries(&mut f).map_err(disk_err)?;
         let man = entries.iter().find(|e| e.name == MANIFEST).ok_or((fail::FAILED, "o slot não tem prisma-slot.json".to_string()))?;
@@ -985,6 +989,7 @@ impl Saves {
             let s = spot(p, &here).ok_or((fail::NOT_FOUND, format!("o caminho {p} não existe neste PC (abra o jogo uma vez)")))?;
             spots.push((i, s));
         }
+        let gone: Vec<LocalFile> = old.iter().filter(|o| spots.iter().any(|(i, _)| *i == o.root) && !m.files.iter().any(|x| x.root == o.root && x.rel.eq_ignore_ascii_case(&o.rel))).cloned().collect();
         let by_name: HashMap<&str, &ZipEntry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
         let mut staged: Vec<(usize, PathBuf)> = Vec::new();
         let undo = |staged: &[(usize, PathBuf)]| {
@@ -1040,7 +1045,7 @@ impl Saves {
                     let _ = std::fs::create_dir_all(dir);
                     let mine: Vec<&MFile> = m.files.iter().filter(|x| x.root == *i).collect();
                     // Arquivo do padrão que existe aqui e não está no slot: Lixeira.
-                    for o in old.iter().filter(|o| o.root == *i && !mine.iter().any(|x| x.rel.eq_ignore_ascii_case(&o.rel))) {
+                    for o in gone.iter().filter(|o| o.root == *i) {
                         crate::sys::uninstall::to_recycle(&o.abs.display().to_string());
                     }
                     for x in mine {
@@ -1050,13 +1055,13 @@ impl Saves {
                 }
             }
         }
-        Ok(m.digest)
+        Ok((m.digest, gone))
     }
 
     /// Antes de abrir o jogo.
     pub fn sync_game(&self, pv: &dyn Provider, g: &SaveGame) -> Res<SaveState> {
         self.remember(g);
-        let done = |slot| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None };
+        let done = |slot| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new() };
         if self.mode(g) == SteamMode::Together {
             // A Steam sincroniza; o Prisma nunca troca o save local sozinho.
             return Ok(done(None));
@@ -1414,6 +1419,43 @@ fn steam_cloud(appid: u32, on: bool) -> Res<()> {
     Ok(())
 }
 
+/// Dos arquivos que a restauração tirou, os que a nuvem da Steam guarda (`remotecache.vdf` de alguma conta):
+/// ela os traz de volta ao abrir o jogo (testado com o Divinum, PLANO 5.5.4).
+fn steam_back(appid: u32, gone: &[LocalFile]) -> Vec<String> {
+    let Some(root) = var("<steam-folder>", &SaveGame::default()) else { return Vec::new() };
+    let mut names = Vec::new();
+    for acc in std::fs::read_dir(Path::new(&root).join("userdata")).into_iter().flatten().flatten() {
+        if let Ok(t) = std::fs::read_to_string(acc.path().join(appid.to_string()).join("remotecache.vdf")) {
+            names.extend(cloud_names(&t));
+        }
+    }
+    in_cloud(&names, gone)
+}
+
+/// Os arquivos de `remotecache.vdf`: as chaves de bloco no primeiro nível (`"pasta/arquivo" { ... }`).
+fn cloud_names(vdf: &str) -> Vec<String> {
+    let (mut depth, mut key, mut out) = (0, None::<String>, Vec::new());
+    for line in vdf.lines().map(str::trim) {
+        match line {
+            "{" => {
+                if depth == 1 {
+                    out.extend(key.take());
+                }
+                depth += 1;
+            }
+            "}" => depth -= 1,
+            _ => key = (line.len() > 2 && line.starts_with('"') && line.ends_with('"') && line.matches('"').count() == 2).then(|| line[1..line.len() - 1].to_string()),
+        }
+    }
+    out
+}
+
+/// `rel` dos arquivos cujo caminho termina no nome da nuvem (ela usa `/` e uma raiz como LocalLow).
+fn in_cloud(names: &[String], gone: &[LocalFile]) -> Vec<String> {
+    let ends: Vec<String> = names.iter().map(|n| format!("\\{}", n.replace('/', "\\").to_lowercase())).collect();
+    gone.iter().filter(|f| ends.iter().any(|e| f.abs.display().to_string().to_lowercase().ends_with(e.as_str()))).map(|f| f.rel.clone()).collect()
+}
+
 fn set_cloud_file(p: &Path, appid: u32, on: bool) -> Res<()> {
     let text = std::fs::read_to_string(p).map_err(disk_err)?;
     let new = set_cloud(&text, appid, on).ok_or((fail::FAILED, format!("não entendi {}", p.display())))?;
@@ -1480,15 +1522,15 @@ pub fn pc_name() -> String {
 }
 
 fn run(s: &Saves, pv: &dyn Provider, job: Job) -> SaveState {
-    let done = |slot| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None };
+    let done = |slot| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new() };
     let r = match job {
         Job::Backup(SaveTarget::Game(g)) => s.backup_game(pv, &g).map(done),
         Job::Sync(SaveTarget::Game(g)) => s.sync_game(pv, &g),
         Job::Backup(SaveTarget::Emulator(e)) | Job::Sync(SaveTarget::Emulator(e)) if e.name.is_empty() => Err((fail::INVALID, "emulador sem nome".into())),
-        Job::Backup(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, true).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from }),
-        Job::Sync(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, false).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from }),
-        Job::Download(game, slot, dest) => s.download_slot(pv, &game, &slot, &dest).map(|p| SaveState::Done { slot: None, files: 1, states: 0, path: Some(p), state_from: None }),
-        Job::Restore(g, slot) => s.restore_game(pv, &g, &slot).map(done),
+        Job::Backup(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, true).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from, steam_back: Vec::new() }),
+        Job::Sync(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, false).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from, steam_back: Vec::new() }),
+        Job::Download(game, slot, dest) => s.download_slot(pv, &game, &slot, &dest).map(|p| SaveState::Done { slot: None, files: 1, states: 0, path: Some(p), state_from: None, steam_back: Vec::new() }),
+        Job::Restore(g, slot) => s.restore_game(pv, &g, &slot).map(|(slot, steam_back)| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None, steam_back }),
         Job::Enable(g) => s.enable(pv, &g).map(done),
         // Tenta todos; devolve a primeira falha (`steam_open` com a Steam aberta).
         Job::Align(list) => list.iter().map(|g| s.align_steam(g)).fold(Ok(()), |acc, r| acc.and(r)).map(|_| done(None)),
@@ -1674,7 +1716,7 @@ pub fn run_test(action: &str) -> i32 {
             let m = if m == "launcher" { SteamMode::LauncherOnly } else { SteamMode::Together };
             match s.config(Some(&SaveTarget::Game(game)), (k == "enable").then_some(true), None, Some(m)).1 {
                 Some(job) => run(&s, &d, job),
-                None => SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None },
+                None => SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new() },
             }
         }
         "slots" => match s.list_slots(&d, &game.name) {
@@ -1939,8 +1981,12 @@ mod tests {
         z.finish().unwrap();
         std::fs::write(save.join("a.sav"), b"9").unwrap();
         std::fs::write(save.join("b.txt"), b"8").unwrap();
+        // Arquivo que o slot não tem: sai, e volta na lista (nas duas raízes que o cobrem).
+        std::fs::write(save.join("c.sav"), b"7").unwrap();
         let s = Saves::new(dir.join("estado"), &["x"], "PC");
-        assert_eq!(s.apply(&zip, &g, &gather(&g).unwrap()).unwrap(), d);
+        let (got, gone) = s.apply(&zip, &g, &gather(&g).unwrap()).unwrap();
+        assert_eq!(got, d);
+        assert!(gone.len() == 2 && gone.iter().all(|f| f.rel == "c.sav") && !save.join("c.sav").exists());
         assert_eq!(std::fs::read(save.join("a.sav")).unwrap(), b"1");
         assert_eq!(std::fs::read(save.join("b.txt")).unwrap(), b"2");
         assert!(!dir.join("jogo").join("save.prisma-novo-0").exists() && !dir.join("jogo").join("save.prisma-novo-1").exists());
@@ -2043,5 +2089,14 @@ mod tests {
         std::fs::write(dir.join("J - s (2).zip"), b"2").unwrap();
         assert_eq!(free_path(&dir, "J - s"), dir.join("J - s (3).zip"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nuvem_da_steam_traz_de_volta() {
+        let vdf = "\"1148130\"\n{\n\t\"ChangeNumber\"\t\t\"12\"\n\t\"Sigil Games/Divinum/save_r0.sav\"\n\t{\n\t\t\"root\"\t\t\"12\"\n\t}\n\t\"Sigil Games/Divinum/save_r4.sav\"\n\t{\n\t\t\"root\"\t\t\"12\"\n\t}\n}\n";
+        let names = cloud_names(vdf);
+        assert_eq!(names, ["Sigil Games/Divinum/save_r0.sav", "Sigil Games/Divinum/save_r4.sav"]);
+        let f = |rel: &str| LocalFile { root: 0, rel: rel.into(), abs: PathBuf::from(format!(r"\\?\C:\U\AppData\LocalLow\Sigil Games\Divinum\{rel}")), size: 1, mtime: 0, sha: String::new() };
+        assert_eq!(in_cloud(&names, &[f("SAVE_R0.sav"), f("save_r0.sav.bak"), f("Player.log")]), ["SAVE_R0.sav"]);
     }
 }

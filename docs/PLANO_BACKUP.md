@@ -231,7 +231,9 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
       sobe.
     - Falha: restaurar um slot que NÃO tem um arquivo que a nuvem tem (`save_r0.sav` criado depois do slot).
       A Steam o traz de volta sem aviso ao abrir o jogo, e a restauração fica pela metade. A Steam toma
-      arquivo ausente por "baixar", não por "apagado". Sem correção ainda: decisão dela.
+      arquivo ausente por "baixar", não por "apagado". Decisão dela (2026-11-29): avisar na tela.
+      O `done` do `SaveRestore` traz `steam_back` (os arquivos que a Steam vai trazer de volta, pelo
+      `remotecache.vdf` do app); o Launcher avisa e oferece `launcher_only` antes de abrir a Steam.
 
 #### 5.5.5 Divisão Prisma × Launcher
 - Prisma: motor do Drive, login, slots, comparação entre PCs, restaurar, aba "Saves" na página Backup.
@@ -258,7 +260,7 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - `ask {local_changed, slot}`: ficar com o local = `SaveBackup`; ficar com o do Drive = `SaveRestore` com `slot.name`.
   - `SaveRestore {game, slot}` → `SaveJob`; `done.slot` = o "antes de restaurar" feito (ou `null`).
   - `SaveStatus {job}` → `SaveJob {job, state}`; perguntar a cada 0,5 s; `state` = `busy` | `done {slot, files,
-    states, path?, state_from?}` | `ask` | `failed {code, reason}` | `unknown` (id fora dos 32 guardados, ou o Prisma reabriu).
+    states, path?, state_from?, steam_back?}` | `ask` | `failed {code, reason}` | `unknown` (id fora dos 32 guardados, ou o Prisma reabriu).
   - Uma thread roda os trabalhos em ordem.
   - `SaveSlots {game}` → `SaveSlots {slots}` direto (a lista no Drive e o N, ~4 s); `SaveSlot {name, taken_at (Unix),
     pc, size, before_restore, same_as_local, label, pinned}`, o mais novo primeiro.
@@ -285,6 +287,10 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
     fechada).
   - `steam_cloud_off`: a nuvem está desligada pelo Prisma; em `together`, só até religar depois de restaurar.
   - `SaveRestore` em `together` pede a Steam fechada (`steam_open`); o Launcher pede para fechar e repete.
+  - `done.steam_back = [rel]` (só `SaveRestore` em `together`; ausente = nada): arquivos do save que o slot
+    não tem e a nuvem da Steam guarda. A Steam os baixa de volta, sem aviso, ao abrir o jogo com a nuvem
+    ligada. Avise ("a Steam vai trazer de volta: save_r0.sav") e ofereça trocar o jogo para `launcher_only`
+    antes de abrir a Steam (a nuvem segue desligada e eles não voltam). Mantendo `together`, eles voltam.
   - Sem login: `Failed {no_login}` na hora, sem trabalho.
   - `reason` é detalhe em português, para o log; o Launcher mostra o texto dele pelo `code`.
   - Códigos (`prisma_link::fail`): `no_login`, `drive`, `not_found` (sem save neste PC, ou o slot sumiu),

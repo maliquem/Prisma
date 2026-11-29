@@ -494,6 +494,11 @@ pub enum SaveState {
         /// (ou só por um Prisma antigo). Versão diferente da daqui: avise antes de abrir.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state_from: Option<StateFrom>,
+        /// `SaveRestore` em `together`: arquivos do save (relativos à pasta) que o slot não tem e a nuvem da
+        /// Steam guarda; a Steam os traz de volta ao abrir o jogo. Avise e ofereça o modo `launcher_only`
+        /// antes de abrir a Steam: com ele a nuvem fica desligada e eles não voltam.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steam_back: Vec<String>,
     },
     /// Progresso nos dois lados: `local_changed` (segundos Unix) é a última mudança do save daqui, `slot` o
     /// mais novo do Drive, de outro PC.
@@ -1266,12 +1271,13 @@ mod tests {
             (SaveState::Busy, r#"{"type":"save_job","job":7,"state":"busy"}"#),
             (SaveState::Failed { code: "drive".into(), reason: "x".into() }, r#"{"type":"save_job","job":7,"state":"failed","code":"drive","reason":"x"}"#),
             (SaveState::Ask { local_changed: 5, slot: slot.clone() }, r#"{"type":"save_job","job":7,"state":"ask","local_changed":5,"slot":{"name":"2026-11-28 10-00-00 - PC.zip","taken_at":1,"pc":"PC","size":2,"before_restore":false,"same_as_local":true,"label":"Chefe","pinned":true}}"#),
-            (SaveState::Done { slot: None, files: 2, states: 1, path: None, state_from: None }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":2,"states":1}"#),
+            (SaveState::Done { slot: None, files: 2, states: 1, path: None, state_from: None, steam_back: Vec::new() }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":2,"states":1}"#),
             (
-                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: Some(StateFrom { pc: "NOTEBOOK".into(), version: "2.0.2".into() }) },
+                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: Some(StateFrom { pc: "NOTEBOOK".into(), version: "2.0.2".into() }), steam_back: Vec::new() },
                 r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"state_from":{"pc":"NOTEBOOK","version":"2.0.2"}}"#,
             ),
-            (SaveState::Done { slot: None, files: 1, states: 0, path: Some("D/J - s.zip".into()), state_from: None }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":1,"states":0,"path":"D/J - s.zip"}"#),
+            (SaveState::Done { slot: None, files: 1, states: 0, path: Some("D/J - s.zip".into()), state_from: None, steam_back: Vec::new() }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":1,"states":0,"path":"D/J - s.zip"}"#),
+            (SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: vec!["save_r0.sav".into()] }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"steam_back":["save_r0.sav"]}"#),
         ] {
             let r = Reply::SaveJob { job: 7, state: st.clone() };
             assert_eq!(serde_json::to_string(&r).unwrap(), json);
