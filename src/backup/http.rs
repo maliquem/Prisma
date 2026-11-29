@@ -82,6 +82,16 @@ impl Http {
 
     /// Pedido HTTPS com `len` bytes de corpo, tirados de `body` em pedaços (0 = acabou antes da hora).
     pub fn send(&self, verb: &str, url: &str, headers: &str, len: u64, body: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>) -> Result<Reply, String> {
+        self.exchange(verb, url, headers, len, body, None)
+    }
+
+    /// GET sem corpo; a resposta 200 vai para `out` em pedaços (download de qualquer tamanho), as outras
+    /// ficam no `Reply`.
+    pub fn fetch(&self, url: &str, headers: &str, out: &mut dyn std::io::Write) -> Result<Reply, String> {
+        self.exchange("GET", url, headers, 0, &mut |_| Ok(0), Some(out))
+    }
+
+    fn exchange(&self, verb: &str, url: &str, headers: &str, len: u64, body: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>, mut out: Option<&mut dyn std::io::Write>) -> Result<Reply, String> {
         let rest = url.strip_prefix("https://").ok_or("endereço sem https")?;
         let (host, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
         let len32 = u32::try_from(len).map_err(|_| "pedaço grande demais".to_string())?;
@@ -132,6 +142,10 @@ impl Http {
                 WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut got).map_err(|_| fail("resposta"))?;
                 if got == 0 {
                     break;
+                }
+                if let (200, Some(w)) = (status, out.as_mut()) {
+                    w.write_all(&chunk[..got as usize]).map_err(|e| format!("gravação: {e}"))?;
+                    continue;
                 }
                 body.extend_from_slice(&chunk[..got as usize]);
                 if body.len() > MAX_BODY {

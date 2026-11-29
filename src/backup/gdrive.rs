@@ -3,6 +3,7 @@
 //! retoma pelo `Range` da resposta 308. Cota e falha do servidor: espera exponencial com sorteio.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::path::Path;
 use std::time::Duration;
 
 use super::http::{enc, Http, Reply};
@@ -11,7 +12,7 @@ use super::provider::{Ctl, Provider, Remote, Source, Up, CHANGED};
 
 const API: &str = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
-const FIELDS: &str = "id,name,mimeType,size,sha256Checksum,md5Checksum";
+const FIELDS: &str = "id,name,mimeType,size,sha256Checksum,md5Checksum,modifiedTime,appProperties,description";
 const FOLDER: &str = "application/vnd.google-apps.folder";
 /// Até aqui, multipart. A documentação recomenda resumível acima de 5 MB.
 pub const SMALL: u64 = 5 << 20;
@@ -25,7 +26,18 @@ pub struct Drive {
 
 fn remote(v: &serde_json::Value) -> Remote {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
-    Remote { id: s("id"), name: s("name"), dir: s("mimeType") == FOLDER, size: s("size").parse().unwrap_or(0), sha256: s("sha256Checksum").to_ascii_lowercase() }
+    let prop = |k: &str| v.pointer(&format!("/appProperties/{k}")).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    Remote {
+        id: s("id"),
+        name: s("name"),
+        dir: s("mimeType") == FOLDER,
+        size: s("size").parse().unwrap_or(0),
+        sha256: s("sha256Checksum").to_ascii_lowercase(),
+        modified: s("modifiedTime"),
+        digest: prop("digest"),
+        label: s("description"),
+        pinned: prop("pinned") == "1",
+    }
 }
 
 /// Motivo legível de uma resposta de erro do Drive.
@@ -51,7 +63,7 @@ fn backoff(n: u32) {
 }
 
 /// Data do Drive (RFC 3339, UTC) de um FILETIME.
-fn rfc3339(ft: u64) -> String {
+pub fn rfc3339(ft: u64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::FileTimeToSystemTime;
     let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
@@ -183,10 +195,14 @@ impl Drive {
     }
 
     fn meta(&self, up: &Up) -> serde_json::Value {
-        match up.id {
+        let mut m = match up.id {
             Some(_) => serde_json::json!({ "modifiedTime": rfc3339(up.mtime) }),
             None => serde_json::json!({ "name": up.name, "parents": [up.parent], "modifiedTime": rfc3339(up.mtime) }),
+        };
+        if let Some(d) = up.digest {
+            m["appProperties"] = serde_json::json!({ "digest": d });
         }
+        m
     }
 
     /// Abre a sessão do envio resumível e devolve o endereço dela.
@@ -347,6 +363,47 @@ impl Provider for Drive {
 
     fn trash(&self, id: &str) -> Result<(), String> {
         self.json("PATCH", &format!("{API}/{id}?fields=id"), &serde_json::json!({ "trashed": true })).map(|_| ())
+    }
+
+    /// O nome vai na descrição (o `appProperties` só aceita 124 bytes por chave e valor); `pinned: null` tira a
+    /// chave. O `modifiedTime` vai de novo para a ordem dos slots não mudar.
+    fn mark(&self, id: &str, modified: &str, label: &str, pinned: bool) -> Result<(), String> {
+        let body = serde_json::json!({ "description": label, "modifiedTime": modified, "appProperties": { "pinned": if pinned { Some("1") } else { None } } });
+        self.json("PATCH", &format!("{API}/{id}?fields=id"), &body).map(|_| ())
+    }
+
+    /// Baixa para `<dest>.part` e troca no fim: falha no meio não deixa arquivo pela metade em `dest`.
+    fn download(&self, id: &str, dest: &Path) -> Result<(), String> {
+        let part = dest.with_extension("part");
+        let mut last = String::new();
+        for n in 0..TRIES {
+            let mut f = std::fs::File::create(&part).map_err(|e| format!("gravação: {e}"))?;
+            match self.http.fetch(&format!("{API}/{id}?alt=media"), &self.auth()?, &mut f) {
+                Ok(r) if r.status == 200 => {
+                    drop(f);
+                    return std::fs::rename(&part, dest).map_err(|e| format!("gravação: {e}"));
+                }
+                Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
+                Ok(r) if again(&r) => {
+                    last = reason(&r);
+                    backoff(n);
+                }
+                Ok(r) => {
+                    last = reason(&r);
+                    break;
+                }
+                Err(e) if e.starts_with("gravação") => {
+                    last = e;
+                    break;
+                }
+                Err(e) => {
+                    last = e;
+                    backoff(n);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&part);
+        Err(last)
     }
 }
 
