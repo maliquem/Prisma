@@ -97,7 +97,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 /// que só fazem sentido no controle (o radial, o teclado do Prisma, desconectar e a bateria).
 fn action_ids(app: &App) -> Vec<u8> {
     let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX) as u8;
-    remap::prisma_actions().filter(|a| !remap::PAD_ACTIONS.contains(a)).chain((0..sounds).map(|n| remap::SOUND + n)).collect()
+    let mut ids: Vec<u8> = remap::prisma_actions().filter(|a| !remap::PAD_ACTIONS.contains(a)).chain((0..sounds).map(|n| remap::SOUND + n)).collect();
+    super::pad_profiles::sort_actions(&mut ids);
+    ids
 }
 
 /// Cartão com um atalho para cada ação do Prisma. A que já tem atalho na página dela usa o mesmo:
