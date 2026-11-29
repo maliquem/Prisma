@@ -195,6 +195,14 @@ impl UiState {
         self.scroll.insert(hash_id(key), v);
     }
 
+    /// Foto de teste (`--test-list=top|end`): a lista aberta rolada até a primeira ou a última opção.
+    #[cfg(debug_assertions)]
+    pub fn popup_scroll(&mut self, end: bool) {
+        if let Some(p) = &mut self.popup {
+            p.top = if end { (p.options.len() as f32 * ROW + 8.0 - p.rect.h).max(0.0) } else { 0.0 };
+        }
+    }
+
     /// Há lista ou pergunta na frente: janelas filhas do Windows ficariam por cima delas.
     pub fn covered(&self) -> bool {
         self.popup.is_some() || self.ask.is_some()

@@ -1222,7 +1222,8 @@ fn radial(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     ui.tip(check, "Um círculo em cada stick, com 8 lugares cada. O stick que apontar por último escolhe.");
     // Nada, e todas as ações menos o próprio radial, com as combinações de som.
     let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX) as u8;
-    let ids: Vec<u8> = std::iter::once(EMPTY).chain(remap::prisma_actions().filter(|&a| a != remap::RADIAL)).chain((0..sounds).map(|n| remap::SOUND + n)).collect();
+    let mut ids: Vec<u8> = std::iter::once(EMPTY).chain(remap::prisma_actions().filter(|&a| a != remap::RADIAL)).chain((0..sounds).map(|n| remap::SOUND + n)).collect();
+    super::pad_profiles::sort_actions(&mut ids[1..]);
     let names: Vec<String> = ids.iter().map(|&a| if a == EMPTY { crate::i18n::tr("Nada").into_owned() } else { super::pad_profiles::action_choice(a) }).collect();
     // Nos lugares (não nas 4 opções), também a troca de perfil.
     // Logo depois de "Nada", para não sumir no fim da lista das ações.
