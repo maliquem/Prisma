@@ -5,7 +5,6 @@ use super::picker::Target;
 use super::*;
 use crate::app::RUN_KEYS_MAX;
 use crate::config::RunKey;
-use crate::sys::remap;
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header(ui, a, "Atalhos", "Combinações de teclas que abrem programas e chamam as funções do Prisma de qualquer lugar do Windows.");
@@ -97,9 +96,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 /// que só fazem sentido no controle (o radial, o teclado do Prisma, desconectar e a bateria).
 fn action_ids(app: &App) -> Vec<u8> {
     let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX) as u8;
-    let mut ids: Vec<u8> = remap::prisma_actions().filter(|a| !remap::PAD_ACTIONS.contains(a)).chain((0..sounds).map(|n| remap::SOUND + n)).collect();
-    super::pad_profiles::sort_actions(&mut ids);
-    ids
+    super::pad_profiles::prisma_ids(sounds)
 }
 
 /// Cartão com um atalho para cada ação do Prisma. A que já tem atalho na página dela usa o mesmo:

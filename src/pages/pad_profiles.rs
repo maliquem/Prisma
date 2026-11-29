@@ -150,7 +150,9 @@ pub fn test_target(app: &mut App, what: &str) {
             }
             _ => {
                 ed.kind = 6;
-                ed.val = 18;
+                // A ação 18 tem o nome mais longo; a posição dela depende da ordem e do idioma.
+                let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX) as u8;
+                ed.val = prisma_ids(sounds).iter().position(|&a| a == 18).unwrap_or(0);
             }
         }
     }
@@ -335,6 +337,14 @@ pub fn action_choice(n: u8) -> String {
         Some(sec) => format!("({}) {name}", tr(sec)),
         None => name,
     }
+}
+
+/// Lista Ação do Prisma (perfis e página Atalhos): as ações fora da seção Controles, mais as
+/// combinações de som, já em ordem.
+pub fn prisma_ids(sounds: u8) -> Vec<u8> {
+    let mut ids: Vec<u8> = remap::prisma_actions().filter(|a| !remap::PAD_ACTIONS.contains(a)).chain((0..sounds).map(|n| remap::SOUND + n)).collect();
+    sort_actions(&mut ids);
+    ids
 }
 
 /// Ordem das listas de ações: pela página de onde vêm, depois pelo nome, no idioma em uso e sem
@@ -1287,9 +1297,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     let vr = rect(x, y, 2.0 * third + 8.0, 34.0);
     let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX);
     let others_p: Vec<String> = list.iter().map(|o| o.name.clone()).filter(|n| *n != p.name).collect();
-    // Ações do Prisma fora da seção Controles, mais as combinações de som.
-    let mut prisma_ids: Vec<u8> = remap::prisma_actions().filter(|a| !remap::PAD_ACTIONS.contains(a)).chain((0..sounds as u8).map(|n| remap::SOUND + n)).collect();
-    sort_actions(&mut prisma_ids);
+    let prisma_ids = prisma_ids(sounds as u8);
     let values: Vec<String> = match ed.kind {
         1 => SPECIAL.iter().map(|s| tr(s.1)).collect(),
         2 => MOUSE.iter().map(|s| tr(s)).collect(),
