@@ -277,6 +277,7 @@ impl Engine {
         // Renomeado no PC não vai para a lixeira do Drive: troca de nome lá.
         for (_, from, _) in matched(&w.ix.lock().unwrap(), &w.f.root, &p.moves) {
             p.trash_drive.retain(|r| *r != from);
+            p.gets.retain(|g| g.rel != from);
         }
         Some(p.sim())
     }

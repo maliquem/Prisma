@@ -186,8 +186,9 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
     (a proteção do `current` segurou o envio; o conflito saiu na rodada seguinte). Com 6 arquivos, 1 apagado (16%)
     passa dos 10% e espera confirmação: em pasta pequena o limite pergunta quase sempre.
   - Atalhos conhecidos: renomear no Drive não chega ao outro PC (B fica com o nome antigo);
-    corrida entre conferir o arquivo do PC e renomear o baixado; com `download` ligado e `del_remote` desligado o
-    apagado no PC não volta (fica "só no Drive"); data do Drive não vai para o arquivo baixado.
+    corrida entre conferir o arquivo do PC e renomear o baixado; data do Drive não vai para o arquivo baixado.
+  - Com `download` ligado e `del_remote` desligado, o apagado no PC baixa de volta (teste dela, 2026-11-29: o passo
+    "Baixar" falhou com o atalho antigo, que deixava "só no Drive").
 
 #### 5.2.1 Árvore de seleção (pedido dela, 2026-11-29, por voz, confirmado)
 - Ao adicionar uma pasta (e depois, a qualquer hora), tela com a árvore completa: abre subpastas até o fim,

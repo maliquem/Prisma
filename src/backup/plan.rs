@@ -9,7 +9,7 @@
 //!   "nome (conflito AAAA-MM-DD).ext" e o do PC sobe como novo.
 //! - D e E, sumiu do Drive: D igual → Lixeira do Windows (`del_local`); senão sobe de novo como novo (`new`).
 //! - E sem D: sumiu do Drive também → sai do índice; mudou no Drive ou nunca esteve neste PC (data 0) → baixa
-//!   (`download`); senão apagou no PC → lixeira do Drive (`del_remote`).
+//!   (`download`); senão apagou no PC → lixeira do Drive (`del_remote`), ou sem ela baixa de volta (`download`).
 //! - Proteções: pasta ausente → nada; tudo sumido do Drive (pasta do Drive apagada) → nada vai para a Lixeira do
 //!   Windows; o limite por rodada (`over_limit`) é do motor.
 
@@ -283,15 +283,12 @@ pub fn plan(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]) -
             continue;
         } else if e.sha.is_empty() {
             status = Status::RemoteOnly;
-        } else if !e.rsha.is_empty() || e.mtime == 0 {
-            if rules.download {
-                let (size, sha) = if e.rsha.is_empty() { (e.size, &e.sha) } else { (e.rsize, &e.rsha) };
-                p.gets.push(Get { rel: r.clone(), size, id: e.id.clone(), sha: sha.clone() });
-            } else {
-                status = Status::RemoteOnly;
-            }
-        } else if rules.del_remote {
+        } else if rules.del_remote && e.rsha.is_empty() && e.mtime != 0 {
             p.trash_drive.push(r.clone());
+        } else if rules.download {
+            // Mudou no Drive, veio de outro PC, ou apagou no PC sem `del_remote`: volta do Drive.
+            let (size, sha) = if e.rsha.is_empty() { (e.size, &e.sha) } else { (e.rsize, &e.rsha) };
+            p.gets.push(Get { rel: r.clone(), size, id: e.id.clone(), sha: sha.clone() });
         } else {
             status = Status::RemoteOnly;
         }
@@ -366,8 +363,12 @@ mod tests {
         let p = plan(&i, Some(&d), ALL, &[]);
         assert_eq!(rels(&p.trash_drive), ["foi.txt"]);
         assert_eq!(status(&p, "foi.txt"), Status::Pending);
+        // Sem apagar no Drive e com baixar: volta para o PC.
         let p = plan(&i, Some(&d), Rules { del_remote: false, ..ALL }, &[]);
         assert!(p.trash_drive.is_empty());
+        assert_eq!(p.gets.iter().map(|g| (g.rel.as_str(), g.sha.as_str())).collect::<Vec<_>>(), [("foi.txt", "sha-foi.txt")]);
+        let p = plan(&i, Some(&d), Rules { del_remote: false, download: false, ..ALL }, &[]);
+        assert!(p.trash_drive.is_empty() && p.gets.is_empty());
         assert_eq!(status(&p, "foi.txt"), Status::RemoteOnly);
         let p = plan(&i, Some(&d), NONE, &[]);
         assert!(p.sends.is_empty() && p.trash_drive.is_empty());
