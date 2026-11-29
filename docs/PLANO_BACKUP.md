@@ -12,7 +12,9 @@ fotos com estado inventado, tela da fase 2 não testada contra o Drive.
 Próximo passo: juntar T e S1, build de teste. Build da tela da fase 1 ainda sem a aprovação dela.
 Fase S (saves de jogos, 5.5): S1 feita (motor `src/backup/saves.rs`, contrato 5.5.5, funcionamento 5.5.10;
 branch `claude/vigilant-easley-803d7c`); rodada real com dois PCs simulados passou; hipótese 5.5.6 confirmada
-(`drive.file` entre logins); N de slots no Drive, um só para todos os PCs.
+(`drive.file` entre logins); N de slots no Drive, um só para todos os PCs. Nuvem da Steam testada com jogo
+real (Divinum, 2026-11-29, 5.5.4): sem aviso de conflito; o que o slot não tem a Steam traz de volta, e o
+Prisma avisa por `steam_back` (decisão dela).
 Próximo passo da fase S: S2 (Launcher) e S3 (aba Saves) sobre o contrato 5.5.5.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
