@@ -5,7 +5,9 @@ use super::picker::Target;
 use super::*;
 use crate::app::RUN_KEYS_MAX;
 use crate::config::RunKey;
-use crate::sys::remap;
+
+/// Altura de uma linha das listas: a caixa do atalho (36) e, embaixo dela, o aviso de 10 pt.
+const ROW: f32 = 52.0;
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header(ui, a, "Atalhos", "Combinações de teclas que abrem programas e chamam as funções do Prisma de qualquer lugar do Windows.");
@@ -33,11 +35,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let bw = 150.0;
     let cw = 190.0;
     let list = rect(k.x, k.y + 78.0, k.w, k.h - 86.0);
-    ui.begin_scroll("run-list", list, n as f32 * 44.0);
+    ui.begin_scroll("run-list", list, n as f32 * ROW);
     let mut keys_changed = false;
     let mut drop = None;
     for i in 0..n {
-        let ry = list.y + i as f32 * 44.0;
+        let ry = list.y + i as f32 * ROW;
         let mut hk = app.cfg.run_keys[i].key;
         if ui.hotkey(&format!("run-k{i}"), rect(k.x + 16.0, ry, fw, 36.0), &mut hk) {
             app.cfg.run_keys[i].key = hk;
@@ -56,7 +58,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         // Outro programa já tem a combinação: o registro falhou e a linha avisa.
         let label = hk.label();
         if hk.vk != 0 && app.hk_errors.contains(&format!("Abrir programa: {label} já está em uso")) {
-            ui.c.text(rect(k.x + 16.0, ry + 30.0, fw, 14.0), "Já usada por outro programa", 10.0, WARN, Align::Left, Weight::Regular);
+            ui.c.text(rect(k.x + 16.0, ry + 37.0, fw, 13.0), "Já usada por outro programa", 10.0, WARN, Align::Left, Weight::Regular);
         }
         let menu = format!("run-menu{i}");
         if ui.button(&format!("run-p{i}"), rect(px + pw + 12.0, ry, bw, 36.0), "Escolher programa", false) {
@@ -97,7 +99,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 /// que só fazem sentido no controle (o radial, o teclado do Prisma, desconectar e a bateria).
 fn action_ids(app: &App) -> Vec<u8> {
     let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX) as u8;
-    remap::prisma_actions().filter(|a| !remap::PAD_ACTIONS.contains(a)).chain((0..sounds).map(|n| remap::SOUND + n)).collect()
+    super::pad_profiles::prisma_ids(sounds)
 }
 
 /// Cartão com um atalho para cada ação do Prisma. A que já tem atalho na página dela usa o mesmo:
@@ -111,10 +113,10 @@ fn actions(ui: &mut Ui, app: &mut App, k: Rect) {
     let live = app.hk_live();
     let fw = 200.0f32.min(k.w * 0.3);
     let list = rect(k.x, k.y + 66.0, k.w, k.h - 74.0);
-    ui.begin_scroll("act-list", list, ids.len() as f32 * 44.0);
+    ui.begin_scroll("act-list", list, ids.len() as f32 * ROW);
     let mut changed = false;
     for (i, &n) in ids.iter().enumerate() {
-        let ry = list.y + i as f32 * 44.0;
+        let ry = list.y + i as f32 * ROW;
         let id = app.action_key_id(n);
         let mut hk = app.hotkey_of(id);
         let nw = k.w - 32.0 - fw - 12.0;
@@ -125,10 +127,10 @@ fn actions(ui: &mut Ui, app: &mut App, k: Rect) {
             changed = true;
         }
         if hk.vk != 0 && taken.contains(&id) {
-            ui.c.text(rect(at.x, ry + 30.0, fw, 14.0), "Já usada por outro programa", 10.0, WARN, Align::Left, Weight::Regular);
+            ui.c.text(rect(at.x, ry + 37.0, fw, 13.0), "Já usada por outro programa", 10.0, WARN, Align::Left, Weight::Regular);
         } else if hk.vk != 0 && !live.contains(&id) {
             // Função desligada (Pesquisa desligada, shader sem perfil): o atalho fica guardado, fora do Windows.
-            ui.c.text(rect(at.x, ry + 30.0, fw, 14.0), "Sem efeito agora: veja a página da função", 10.0, WARN, Align::Left, Weight::Regular);
+            ui.c.text(rect(at.x, ry + 37.0, fw, 13.0), "Sem efeito agora: veja a página da função", 10.0, WARN, Align::Left, Weight::Regular);
         }
     }
     ui.end_scroll();

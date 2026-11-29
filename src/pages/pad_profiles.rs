@@ -150,7 +150,9 @@ pub fn test_target(app: &mut App, what: &str) {
             }
             _ => {
                 ed.kind = 6;
-                ed.val = 18;
+                // A ação 18 tem o nome mais longo; a posição dela depende da ordem e do idioma.
+                let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX) as u8;
+                ed.val = prisma_ids(sounds).iter().position(|&a| a == 18).unwrap_or(0);
             }
         }
     }
@@ -335,6 +337,33 @@ pub fn action_choice(n: u8) -> String {
         Some(sec) => format!("({}) {name}", tr(sec)),
         None => name,
     }
+}
+
+/// Lista Ação do Prisma (perfis e página Atalhos): as ações fora da seção Controles, mais as
+/// combinações de som, já em ordem.
+pub fn prisma_ids(sounds: u8) -> Vec<u8> {
+    let mut ids: Vec<u8> = remap::prisma_actions().filter(|a| !remap::PAD_ACTIONS.contains(a)).chain((0..sounds).map(|n| remap::SOUND + n)).collect();
+    sort_actions(&mut ids);
+    ids
+}
+
+/// Ordem das listas de ações: pela página de onde vêm, depois pelo nome, no idioma em uso e sem
+/// diferenciar maiúscula nem acento. As sem página ("Página ...", "Abrir o Prisma") vão no fim e as
+/// combinações de som ficam na ordem do número. Só a exibição: o número da ação não muda.
+pub fn sort_actions(ids: &mut [u8]) {
+    ids.sort_by_cached_key(|&n| {
+        let name = if n >= remap::SOUND { tr("Combinação de som {}").replace("{}", "") } else { action_label(n) };
+        action_key(remap::action_section(n).map(tr).as_deref(), &name, n)
+    });
+}
+
+fn action_key(sec: Option<&str>, name: &str, n: u8) -> (bool, Vec<u8>, Vec<u8>, u8) {
+    let fold = |s: &str| {
+        let mut v = Vec::new();
+        crate::sys::index::fold(s, &mut v);
+        v
+    };
+    (sec.is_none(), sec.map_or(Vec::new(), fold), fold(name), n)
 }
 /// Na ordem de `remap::MODES`.
 const MODE_NAMES: [&str; 3] = ["Uma vez", "Repetir enquanto segura", "Repetir até apertar de novo"];
@@ -1268,8 +1297,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     let vr = rect(x, y, 2.0 * third + 8.0, 34.0);
     let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX);
     let others_p: Vec<String> = list.iter().map(|o| o.name.clone()).filter(|n| *n != p.name).collect();
-    // Ações do Prisma fora da seção Controles, mais as combinações de som.
-    let prisma_ids: Vec<u8> = remap::prisma_actions().filter(|a| !remap::PAD_ACTIONS.contains(a)).chain((0..sounds as u8).map(|n| remap::SOUND + n)).collect();
+    let prisma_ids = prisma_ids(sounds as u8);
     let values: Vec<String> = match ed.kind {
         1 => SPECIAL.iter().map(|s| tr(s.1)).collect(),
         2 => MOUSE.iter().map(|s| tr(s)).collect(),
@@ -1836,4 +1864,26 @@ fn light_sheets(ui: &mut Ui, app: &mut App, p: &mut Profile) -> bool {
         ed.batt = false;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::action_key;
+
+    #[test]
+    fn actions_sort_by_section_then_name() {
+        let mut v = vec![
+            action_key(None, "Página Som", 40),
+            action_key(Some("Som"), "volume", 15),
+            action_key(Some("Captura"), "Vídeo", 3),
+            action_key(Some("Captura"), "foto", 0),
+            action_key(Some("Captura"), "Área", 2),
+            action_key(Some("Som"), "Combinação de som ", 101),
+            action_key(Some("Som"), "Combinação de som ", 111),
+            action_key(Some("Som"), "Combinação de som ", 100),
+        ];
+        v.sort();
+        let order: Vec<u8> = v.iter().map(|k| k.3).collect();
+        assert_eq!(order, [2, 0, 3, 100, 101, 111, 15, 40]);
+    }
 }

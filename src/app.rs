@@ -3438,6 +3438,7 @@ impl App {
                     crate::pages::backup::test_fill(&mut self.bk, tab);
                 }
                 Some("updates") => self.page = Page::Updates,
+                Some("shortcuts") => self.page = Page::Shortcuts,
                 Some("optimize") => self.page = Page::Optimize,
                 Some("energy") => self.page = Page::Energy,
                 Some("fullscreen") => self.page = Page::Fullscreen,
@@ -3488,7 +3489,7 @@ impl App {
         self.pop.extras(&self.cfg, hub);
         self.find.extras(&self.cfg, hub);
         unsafe {
-            let (w, h) = if popup { (crate::pages::search::POP_W, crate::pages::search::pop_height(self)) } else { (std::env::args().find_map(|a| a.strip_prefix("--test-w=").and_then(|v| v.parse().ok())).unwrap_or(1180.0), 780.0) };
+            let (w, h) = if popup { (crate::pages::search::POP_W, crate::pages::search::pop_height(self)) } else { (std::env::args().find_map(|a| a.strip_prefix("--test-w=").and_then(|v| v.parse().ok())).unwrap_or(1180.0), std::env::args().find_map(|a| a.strip_prefix("--test-h=").and_then(|v| v.parse().ok())).unwrap_or(780.0)) };
             let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else { return };
             let Ok(bmp) = wic.CreateBitmap(w as u32, h as u32, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad) else { return };
             let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -3513,7 +3514,10 @@ impl App {
             // Três passes: a pesquisa sai no primeiro e o resultado chega antes do último.
             // Com rolagem, o clique fica um passe depois: a altura da área só se sabe no primeiro.
             let first = scroll.is_some() as usize;
-            for pass in 0..3 {
+            // `--test-list=top|end`: a lista que o clique abriu, rolada ao começo ou ao fim, num passe a mais.
+            let list = std::env::args().find_map(|a| a.strip_prefix("--test-list=").map(|v| v == "end"));
+            let passes = 3 + list.is_some() as usize;
+            for pass in 0..passes {
                 if let Some((key, px)) = &scroll {
                     st.set_scroll(key, *px);
                 }
@@ -3524,6 +3528,9 @@ impl App {
                     st.pressed = pass == first;
                     st.down = pass == first;
                     st.released = pass == first + 1;
+                }
+                if let Some(end) = list.filter(|_| pass == passes - 1) {
+                    st.popup_scroll(end);
                 }
                 if pass > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
