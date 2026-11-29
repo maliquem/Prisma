@@ -222,7 +222,7 @@ The **Saves** tab keeps the saves of your PC games and emulators on Drive, in th
 
 - **List:** on the left are **General**, **PC games** and **Emulators**, each item with On or Off and the last backup made on this PC.
 - **PC game:** the **Back up this game's saves** box turns it on and off, and **Back up now** makes one right away. Each backup is a slot on Drive, with date, time, PC and size, newest first; if the save has not changed, no new slot is made. **Refresh list** reads Drive again.
-- **Restore:** select a slot and click **Restore**. Prisma asks to confirm and first keeps the current save as a "Before restoring" slot. Close the game first. The replaced files go to the Windows Recycle Bin when Prisma swaps the whole save folder.
+- **Restore:** select a slot and click **Restore**. Prisma asks to confirm and, if the current save is not on Drive yet, first keeps it as a "Before restoring" slot. Close the game first. The replaced files go to the Windows Recycle Bin when Prisma swaps the whole save folder.
 - **Name, pin and download:** **Rename** gives the slot a name (empty removes it). A slot you **Pin** is never deleted and doesn't count toward the number of slots. **Download** saves the slot's .zip to a folder you choose.
 - **Number of slots:** under **General**, **Drive slots per game** (10 out of the box); beyond that, the oldest goes to the Drive trash. Each game can have its own number in **Drive slots**, or **Use general**. The number applies to all PCs.
 - **Steam Cloud:** Steam games (and **General**) have two modes. **With Steam Cloud**: Steam keeps syncing and Prisma only keeps the backups; restoring needs Steam closed. **Prisma backup only**: that game's Steam Cloud stays off. Prisma only changes this while Steam is closed.

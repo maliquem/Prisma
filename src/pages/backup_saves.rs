@@ -302,7 +302,7 @@ pub fn ask(ui: &mut Ui, app: &mut App) {
                 r.asked = true;
                 let text = format!("O save de {} neste PC vira o de {} ({}).", r.game.name, when(r.slot.taken_at), r.slot.pc);
                 let body = tr(&text);
-                let tail = tr("Antes disso o save de agora fica guardado como \"antes de restaurar\". Feche o jogo antes.");
+                let tail = tr("O save de agora fica guardado no Drive antes da troca. Feche o jogo antes.");
                 ui.ask(RESTORE, "Restaurar este backup?", &format!("{body}\n\n{tail}"));
             }
         } else if ui.answered(RESTORE) {

@@ -3545,7 +3545,7 @@ Save restaurado	存档已还原
 Save restaurado. Veja o aviso da Steam na página Backup.	存档已还原。请查看“Backup”页面上的 Steam 提示。
 Baixado: {}	已下载：{}
 O save de {} neste PC vira o de {} ({}).	此电脑上 {} 的存档将变为 {} 的存档（{}）。
-Antes disso o save de agora fica guardado como "antes de restaurar". Feche o jogo antes.	在此之前，当前存档会保存为“还原前”。请先关闭游戏。
+O save de agora fica guardado no Drive antes da troca. Feche o jogo antes.	替换前，当前存档会先保存到 Drive。请先关闭游戏。
 Restaurar este backup?	还原此备份？
 A nuvem da Steam vai trazer arquivos de volta	Steam 云将把文件恢复回来
 Usar só o backup do Prisma neste jogo? A nuvem da Steam dele fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	此游戏仅使用 Prisma 备份？它的 Steam 云将保持关闭，文件不会恢复。请在打开 Steam 之前回答。

@@ -3545,7 +3545,7 @@ Save restaurado	Partida restaurada
 Save restaurado. Veja o aviso da Steam na página Backup.	Partida restaurada. Mira el aviso de Steam en la página Backup.
 Baixado: {}	Descargado: {}
 O save de {} neste PC vira o de {} ({}).	La partida de {} en este PC pasa a ser la de {} ({}).
-Antes disso o save de agora fica guardado como "antes de restaurar". Feche o jogo antes.	Antes, la partida actual se guarda como "antes de restaurar". Cierra el juego primero.
+O save de agora fica guardado no Drive antes da troca. Feche o jogo antes.	La partida actual se guarda en Drive antes del cambio. Cierra el juego primero.
 Restaurar este backup?	¿Restaurar este backup?
 A nuvem da Steam vai trazer arquivos de volta	Steam Cloud traerá archivos de vuelta
 Usar só o backup do Prisma neste jogo? A nuvem da Steam dele fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	¿Usar solo el backup de Prisma en este juego? Su Steam Cloud queda desactivado y los archivos no vuelven. Responde antes de abrir Steam.

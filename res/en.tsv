@@ -3551,7 +3551,7 @@ Save restaurado	Save restored
 Save restaurado. Veja o aviso da Steam na página Backup.	Save restored. See the Steam notice on the Backup page.
 Baixado: {}	Downloaded: {}
 O save de {} neste PC vira o de {} ({}).	The save of {} on this PC becomes the one from {} ({}).
-Antes disso o save de agora fica guardado como "antes de restaurar". Feche o jogo antes.	First, the current save is kept as "before restoring". Close the game first.
+O save de agora fica guardado no Drive antes da troca. Feche o jogo antes.	The current save is kept on Drive before the swap. Close the game first.
 Restaurar este backup?	Restore this backup?
 A nuvem da Steam vai trazer arquivos de volta	Steam Cloud will bring files back
 Usar só o backup do Prisma neste jogo? A nuvem da Steam dele fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	Use only the Prisma backup for this game? Its Steam Cloud stays off and the files don't come back. Answer before opening Steam.
