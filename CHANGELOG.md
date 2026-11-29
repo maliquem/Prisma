@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Backup**, phase 2: each folder can also delete on Drive what was deleted on the PC, delete on the PC what was deleted on Drive, and download (off by default): the list of what would go to the trash comes first, a run over the limit (50 files or 10%; the question can be turned off) waits for your answer, deleted files go to the Drive trash or the Recycle Bin, and unticking something already uploaded asks before deleting it from Drive. When adding a folder, and at any time after, a tree lets you untick any subfolder or file; what appears later in a ticked folder goes on its own. / **Backup**, fase 2: cada pasta também pode apagar no Drive o que foi apagado no PC, apagar no PC o que foi apagado no Drive e baixar (desligado de fábrica): a lista do que iria para a lixeira vem antes, uma rodada acima do limite (50 arquivos ou 10%; dá para desligar a pergunta) espera a sua resposta, o apagado vai para a lixeira do Drive ou a Lixeira do Windows, e desmarcar algo que já subiu pergunta antes de apagar do Drive. Ao adicionar uma pasta, e a qualquer hora depois, uma árvore deixa desmarcar qualquer subpasta ou arquivo; o que aparecer depois numa pasta marcada entra sozinho.
+
 ## 2.3.3
 
 - New Prisma logo: a triangle in three facets of blue, in the program icon, the taskbar and the sidebar. / Logo novo do Prisma: um triângulo em três faces de azul, no ícone do programa, na barra de tarefas e na barra lateral.

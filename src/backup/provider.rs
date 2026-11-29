@@ -1,5 +1,6 @@
 //! O que um serviço de nuvem precisa saber fazer. Um provedor = um arquivo (`gdrive.rs` hoje; OneDrive pelo
-//! Graph e Dropbox pela API v2 depois). Fase 1 usa `mkdir`, `list` e `upload`; `trash` já existe para a fase 2.
+//! Graph e Dropbox pela API v2 depois). Fase 1 usa `mkdir`, `list` e `upload`; os saves (`saves.rs`) usam também `trash` e `download`;
+//! a fase 2 usa `cursor`, `changes` e `rename`.
 
 use std::fs::File;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
@@ -14,6 +15,14 @@ pub struct Remote {
     pub size: u64,
     /// SHA-256 em hexa minúsculo, vazio quando o provedor não dá (ou ainda não calculou).
     pub sha256: String,
+    /// Data da última escrita, RFC 3339 em UTC com milissegundos (a que o envio deu), vazia se não veio.
+    pub modified: String,
+    /// `appProperties.digest` (só os slots de saves põem).
+    pub digest: String,
+    /// Descrição do arquivo (slot de saves: o nome que ela deu).
+    pub label: String,
+    /// `appProperties.pinned` = "1" (slot de saves fixo).
+    pub pinned: bool,
 }
 
 /// Um arquivo a enviar. `id` presente: troca o conteúdo do que já existe (mantém o histórico de versões).
@@ -25,6 +34,8 @@ pub struct Up<'a> {
     pub size: u64,
     /// FILETIME (100 ns desde 1601, UTC) da última escrita.
     pub mtime: u64,
+    /// Vai em `appProperties.digest` (slot de saves: o hash do conteúdo, para comparar sem baixar).
+    pub digest: Option<&'a str>,
 }
 
 /// Ligação do envio com o motor: `sent` soma bytes (negativo quando um pedaço volta), `hold` segura enquanto
@@ -45,8 +56,41 @@ pub trait Provider: Send + Sync {
     /// quando ele já vem na resposta.
     fn upload(&self, up: &Up, ctl: &Ctl) -> Result<(Remote, [u8; 32]), String>;
     /// Manda para a lixeira do serviço (nunca apaga de vez).
-    #[allow(dead_code)]
     fn trash(&self, id: &str) -> Result<(), String>;
+    /// Baixa o conteúdo para `dest` (troca o que houver lá).
+    fn download(&self, _id: &str, _dest: &Path) -> Result<(), String> {
+        Err("este provedor ainda não baixa".into())
+    }
+    /// Põe o nome (`label`, vazio apaga) e a marca de fixo num item, sem mudar o conteúdo nem a data
+    /// `modified` (RFC 3339, a que o item já tem).
+    fn mark(&self, _id: &str, _modified: &str, _label: &str, _pinned: bool) -> Result<(), String> {
+        Err("este provedor ainda não marca".into())
+    }
+    /// Cursor de agora para `changes`.
+    fn cursor(&self) -> Result<String, String> {
+        Err("este provedor ainda não lista mudanças".into())
+    }
+    /// O que mudou desde `cursor` (todas as páginas) e o cursor novo.
+    fn changes(&self, _cursor: &str) -> Result<(Vec<Change>, String), String> {
+        Err("este provedor ainda não lista mudanças".into())
+    }
+    /// Troca o nome e, com `to` diferente de `from`, a pasta de um item, sem mexer no conteúdo.
+    fn rename(&self, _id: &str, _from: &str, _to: &str, _name: &str) -> Result<(), String> {
+        Err("este provedor ainda não renomeia".into())
+    }
+    /// Como o item está agora no Drive; None = na lixeira ou apagado.
+    fn current(&self, _id: &str) -> Result<Option<Remote>, String> {
+        Err("este provedor ainda não lê um item".into())
+    }
+}
+
+/// Uma mudança na nuvem. `gone`: foi para a lixeira ou apagado de vez (aí `item` e `parents` vêm vazios).
+#[derive(Clone, Debug, Default)]
+pub struct Change {
+    pub id: String,
+    pub gone: bool,
+    pub parents: Vec<String>,
+    pub item: Remote,
 }
 
 /// Erro de arquivo mudando enquanto era lido: o motor põe de volta na fila.

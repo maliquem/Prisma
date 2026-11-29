@@ -180,6 +180,66 @@ pub enum Request {
         #[serde(default)]
         overlay_open: bool,
     },
+    /// Backup de saves no fim da sessão de jogo (`saves`). Jogo de PC: um slot novo, se o save mudou desde o
+    /// último; emulador: sobe os arquivos de save e save state que mudaram. Responde `SaveJob`.
+    SaveBackup {
+        target: SaveTarget,
+    },
+    /// Antes de abrir o jogo (`saves`): traz o save mais novo de outro PC. Responde `SaveJob`; no fim, `done`
+    /// (pode abrir), `ask` (progresso nos dois lados: pergunte e mande `SaveBackup` para ficar com o local ou
+    /// `SaveRestore` com o slot para ficar com o do Drive) ou `failed` (pode abrir, com aviso).
+    SaveSync {
+        target: SaveTarget,
+    },
+    /// Slots do jogo no Drive, o mais novo primeiro (`saves`). Responde `SaveSlots`; leva uma consulta ao
+    /// Drive (até alguns segundos).
+    SaveSlots {
+        game: String,
+    },
+    /// Restaura o slot `slot` (nome do .zip, `SaveSlot::name`) por cima das pastas do save; antes, o estado
+    /// atual vira um slot "antes de restaurar" (`saves`). Responde `SaveJob`.
+    SaveRestore {
+        game: SaveGame,
+        slot: String,
+    },
+    /// Lê e muda a configuração (`saves`). Sem `target`: só o geral (`keep` = slots por jogo, padrão 10).
+    /// Com `target`: o jogo ou emulador; `on: true` num jogo faz o primeiro slot e, no modo `LauncherOnly`,
+    /// desliga a nuvem da Steam dele (só com a Steam fechada). `keep: Some(0)` volta ao geral;
+    /// `steam_mode: General` num jogo volta ao geral. Mudar o modo de um jogo ligado abre um trabalho que liga
+    /// ou desliga a nuvem da Steam. Responde `SaveConfig`.
+    SaveConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<SaveTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steam_mode: Option<SteamMode>,
+    },
+    /// Dá nome a um slot (`label: Some("")` apaga; até 60 letras) e/ou fixa (`pinned`); fica no Drive e vale
+    /// em todos os PCs (`saves`). Responde `SaveJob`; `done.slot` é o slot já mudado.
+    SaveSlotEdit {
+        game: String,
+        slot: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+    },
+    /// Baixa o .zip do slot para a pasta `dest` (caminho absoluto de uma pasta que existe), como
+    /// `<jogo> - <slot>.zip`; nome já usado ganha ` (2)`, ` (3)`... (`saves.download`). Responde `SaveJob`;
+    /// `done.path` é o arquivo baixado.
+    SaveDownload {
+        game: String,
+        slot: String,
+        dest: String,
+    },
+    /// Estado de um trabalho de `SaveBackup`, `SaveSync`, `SaveRestore`, `SaveSlotEdit`, `SaveDownload` ou `SaveConfig` (`saves`). Responde
+    /// `SaveJob`. O Prisma guarda o resultado dos 32 trabalhos mais recentes.
+    SaveStatus {
+        job: u64,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -328,6 +388,142 @@ pub enum HdrMode {
     /// Modo que este lado não conhece (de uma versão mais nova): não derruba o resto da resposta.
     #[serde(other)]
     Unknown,
+}
+
+/// Jogo de PC no backup de saves. A chave é `name`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveGame {
+    /// Nome completo do jogo: a chave e a pasta no Drive (`Game Saves/Jogos de PC/<name>`).
+    pub name: String,
+    /// Pastas do save na forma portável do PCGamingWiki (`%APPDATA%\X`, `%USERPROFILE%\Documents\X`,
+    /// `<path-to-game>\save`, `<user-id>`, `<Steam-folder>`, `<username>`); o Prisma resolve neste PC.
+    /// Caminho de registro fica de fora.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Pasta do jogo instalado, para `<path-to-game>`; vazio se nenhum caminho usa.
+    #[serde(default)]
+    pub install_dir: String,
+    /// App da Steam (0 fora da Steam): ligar o backup desliga a nuvem da Steam deste jogo.
+    #[serde(default)]
+    pub steam_appid: u32,
+}
+
+/// Emulador no backup de saves (sem slots: o emulador já tem os dele). Pastas absolutas deste PC, que o
+/// launcher lê do config do emulador; vazio: sem essa pasta.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveEmulator {
+    /// Nome do emulador: a chave e a pasta no Drive (`Game Saves/Emuladores/<name>`).
+    pub name: String,
+    #[serde(default)]
+    pub saves: String,
+    #[serde(default)]
+    pub states: String,
+    /// Versão do emulador neste PC (como o launcher mostra); sobe junto com os save states (`state_from`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+}
+
+/// Quem subiu os save states do emulador para o Drive por último.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateFrom {
+    pub pc: String,
+    /// `SaveEmulator::version` daquele PC; vazio: o launcher de lá não mandou.
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SaveTarget {
+    Game(SaveGame),
+    Emulator(SaveEmulator),
+}
+
+impl SaveTarget {
+    pub fn name(&self) -> &str {
+        match self {
+            SaveTarget::Game(g) => &g.name,
+            SaveTarget::Emulator(e) => &e.name,
+        }
+    }
+}
+
+/// Um slot de jogo de PC no Drive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSlot {
+    /// Nome do .zip (`AAAA-MM-DD HH-MM-SS - PC.zip`, hora local do PC que fez): o id do slot.
+    pub name: String,
+    /// Quando foi feito, em segundos Unix.
+    pub taken_at: u64,
+    pub pc: String,
+    pub size: u64,
+    /// Slot "antes de restaurar": não conta nos `keep`.
+    #[serde(default)]
+    pub before_restore: bool,
+    /// Igual ao save que está neste PC agora.
+    #[serde(default)]
+    pub same_as_local: bool,
+    /// Nome dado por ela (até 60 letras); `None`: mostre a data e a hora.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Fixo: a rotação nunca apaga e não conta nos `keep`.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Estado de um trabalho de saves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SaveState {
+    /// Na fila ou rodando; pergunte de novo com `SaveStatus` (a cada meio segundo basta).
+    Busy,
+    /// Terminou. `slot`: o slot feito (backup), o baixado (sync) ou o "antes de restaurar" (restore);
+    /// `None`: nada a fazer (save igual ao último slot, ou já em dia). Emulador: `files` arquivos subiram ou
+    /// desceram, `states` deles são save states (avise que pode não ser compatível com outra versão).
+    Done {
+        #[serde(default)]
+        slot: Option<SaveSlot>,
+        #[serde(default)]
+        files: u32,
+        #[serde(default)]
+        states: u32,
+        /// `SaveDownload`: o arquivo baixado.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// Emulador (`SaveSync` e `SaveBackup`): quem subiu os save states por último; `None`: nunca subiram
+        /// (ou só por um Prisma antigo). Versão diferente da daqui: avise antes de abrir.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_from: Option<StateFrom>,
+        /// `SaveRestore` em `together`: arquivos do save (relativos à pasta) que o slot não tem e a nuvem da
+        /// Steam guarda; a Steam os traz de volta ao abrir o jogo. Avise e ofereça o modo `launcher_only`
+        /// antes de abrir a Steam: com ele a nuvem fica desligada e eles não voltam.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steam_back: Vec<String>,
+    },
+    /// Progresso nos dois lados: `local_changed` (segundos Unix) é a última mudança do save daqui, `slot` o
+    /// mais novo do Drive, de outro PC.
+    Ask { local_changed: u64, slot: SaveSlot },
+    /// `code` é um de `crate::fail` (o launcher mostra o texto dele pelo `code`); `reason` é detalhe em
+    /// português, para o log.
+    Failed { code: String, reason: String },
+    /// Trabalho que o Prisma não conhece (id errado, ou saiu dos 32 guardados, ou o Prisma reabriu).
+    #[serde(other)]
+    Unknown,
+}
+
+/// Como um jogo da Steam convive com a nuvem da Steam. Jogo fora da Steam: sempre `LauncherOnly`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteamMode {
+    /// Nuvem da Steam ligada: ela sincroniza entre PCs; o Prisma só guarda slots no fim da sessão e nunca
+    /// troca o save local sozinho (`SaveSync` não faz nada). Restaurar desliga a nuvem desse jogo e a religa
+    /// quando a Steam estiver fechada.
+    #[default]
+    Together,
+    /// Nuvem da Steam desligada; o Prisma sincroniza antes de abrir (`SaveSync`) e guarda no fim.
+    LauncherOnly,
+    /// Só no pedido, para um jogo: volta a seguir o geral.
+    General,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +760,46 @@ pub enum Reply {
         /// primeiro, como `..\nome.slangp`, e os da biblioteca seguem, até onde cabe.
         #[serde(default)]
         shader_presets: Vec<String>,
+    },
+    /// Resposta a `SaveBackup`, `SaveSync`, `SaveRestore` e `SaveStatus`.
+    SaveJob {
+        job: u64,
+        #[serde(flatten)]
+        state: SaveState,
+    },
+    SaveSlots {
+        slots: Vec<SaveSlot>,
+    },
+    /// Resposta ao `SaveConfig`: o geral e, com `target`, o do jogo ou emulador.
+    SaveConfig {
+        /// Nome deste PC nos slots.
+        pc: String,
+        /// Slots por jogo, geral.
+        keep_default: u32,
+        #[serde(default)]
+        on: bool,
+        /// Slots deste jogo; `None` segue o geral.
+        #[serde(default)]
+        keep: Option<u32>,
+        /// Modo da Steam, geral.
+        #[serde(default)]
+        steam_mode_default: SteamMode,
+        /// Modo da Steam deste jogo; `None` segue o geral.
+        #[serde(default)]
+        steam_mode: Option<SteamMode>,
+        /// A nuvem da Steam deste jogo está desligada pelo Prisma (no modo `Together`, só até a Steam fechar
+        /// depois de uma restauração).
+        #[serde(default)]
+        steam_cloud_off: bool,
+        /// Trabalho aberto por `on: true` ou pela troca de modo (primeiro slot e Steam), para `SaveStatus`;
+        /// 0 sem trabalho.
+        #[serde(default)]
+        job: u64,
+        /// A troca religa a nuvem da Steam (volta a `together`, ou desliga o backup em `launcher_only`): arquivos
+        /// que ela tem e a pasta do save daqui não; ela os baixa sem aviso ao abrir. Com `target`, relativos à
+        /// pasta; sem (troca do geral), `<jogo>: <arquivo>`. Avise; ausente = nada.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steam_back: Vec<String>,
     },
     /// Aviso, sem pedido (só depois de `Request::Watch`): uma opção do jogo `exe` (o nome do .exe)
     /// mudou no Prisma; peça o `Options` de novo. Quem não conhece lê como `Unknown` e pula.
@@ -1009,6 +1245,57 @@ mod tests {
             Unknown,
         }
         assert_eq!(serde_json::from_str::<OldReply>(r#"{"type":"options_changed","exe":"g.exe"}"#).unwrap(), OldReply::Unknown);
+    }
+
+    #[test]
+    fn saves_json_shape() {
+        let g = SaveGame { name: "Jogo".into(), paths: vec!["%APPDATA%\\Jogo".into()], install_dir: String::new(), steam_appid: 10 };
+        let cases: Vec<(Request, &str)> = vec![
+            (
+                Request::SaveBackup { target: SaveTarget::Game(g.clone()) },
+                r#"{"type":"save_backup","target":{"kind":"game","name":"Jogo","paths":["%APPDATA%\\Jogo"],"install_dir":"","steam_appid":10}}"#,
+            ),
+            (
+                Request::SaveSync { target: SaveTarget::Emulator(SaveEmulator { name: "PCSX2".into(), saves: "C:\\m".into(), states: String::new(), version: String::new() }) },
+                r#"{"type":"save_sync","target":{"kind":"emulator","name":"PCSX2","saves":"C:\\m","states":""}}"#,
+            ),
+            (Request::SaveSlots { game: "Jogo".into() }, r#"{"type":"save_slots","game":"Jogo"}"#),
+            (Request::SaveConfig { target: None, on: None, keep: Some(5), steam_mode: None }, r#"{"type":"save_config","keep":5}"#),
+            (Request::SaveConfig { target: None, on: None, keep: None, steam_mode: Some(SteamMode::LauncherOnly) }, r#"{"type":"save_config","steam_mode":"launcher_only"}"#),
+            (Request::SaveStatus { job: 3 }, r#"{"type":"save_status","job":3}"#),
+            (Request::SaveSlotEdit { game: "Jogo".into(), slot: "s.zip".into(), label: Some(String::new()), pinned: None }, r#"{"type":"save_slot_edit","game":"Jogo","slot":"s.zip","label":""}"#),
+            (Request::SaveDownload { game: "Jogo".into(), slot: "s.zip".into(), dest: "D".into() }, r#"{"type":"save_download","game":"Jogo","slot":"s.zip","dest":"D"}"#),
+        ];
+        for (req, json) in cases {
+            assert_eq!(serde_json::to_string(&req).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Request>(json).unwrap(), req);
+        }
+        // O estado vem achatado ao lado do `job`, e volta igual.
+        let slot = SaveSlot { name: "2026-11-28 10-00-00 - PC.zip".into(), taken_at: 1, pc: "PC".into(), size: 2, before_restore: false, same_as_local: true, label: Some("Chefe".into()), pinned: true };
+        for (st, json) in [
+            (SaveState::Busy, r#"{"type":"save_job","job":7,"state":"busy"}"#),
+            (SaveState::Failed { code: "drive".into(), reason: "x".into() }, r#"{"type":"save_job","job":7,"state":"failed","code":"drive","reason":"x"}"#),
+            (SaveState::Ask { local_changed: 5, slot: slot.clone() }, r#"{"type":"save_job","job":7,"state":"ask","local_changed":5,"slot":{"name":"2026-11-28 10-00-00 - PC.zip","taken_at":1,"pc":"PC","size":2,"before_restore":false,"same_as_local":true,"label":"Chefe","pinned":true}}"#),
+            (SaveState::Done { slot: None, files: 2, states: 1, path: None, state_from: None, steam_back: Vec::new() }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":2,"states":1}"#),
+            (
+                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: Some(StateFrom { pc: "NOTEBOOK".into(), version: "2.0.2".into() }), steam_back: Vec::new() },
+                r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"state_from":{"pc":"NOTEBOOK","version":"2.0.2"}}"#,
+            ),
+            (SaveState::Done { slot: None, files: 1, states: 0, path: Some("D/J - s.zip".into()), state_from: None, steam_back: Vec::new() }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":1,"states":0,"path":"D/J - s.zip"}"#),
+            (SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: vec!["save_r0.sav".into()] }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"steam_back":["save_r0.sav"]}"#),
+        ] {
+            let r = Reply::SaveJob { job: 7, state: st.clone() };
+            assert_eq!(serde_json::to_string(&r).unwrap(), json);
+            match serde_json::from_str::<Reply>(json).unwrap() {
+                Reply::SaveJob { job: 7, state } => assert_eq!(state, st),
+                _ => panic!("{json}"),
+            }
+        }
+        // Estado novo que este lado não conhece: Unknown.
+        match serde_json::from_str::<Reply>(r#"{"type":"save_job","job":1,"state":"paused"}"#).unwrap() {
+            Reply::SaveJob { state, .. } => assert_eq!(state, SaveState::Unknown),
+            _ => panic!(),
+        }
     }
 
     #[test]
