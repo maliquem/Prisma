@@ -223,11 +223,13 @@ As flags de teste ficam em `src/app.rs` (`start`, linha 366, e as checagens de `
 | `--test-page=adjust-funcs` e `--test-page=welcome-funcs` | `app.rs:3171` e `3176` | Foto da aba Funções em Configurações e do passo de funções das boas-vindas. |
 | `--test-scroll=<página>:<pos>` | `app.rs:3228` | Rola a página antes da foto. |
 | `--test-click=x,y` | `app.rs:3231` | Clica na posição antes da foto. |
+| `--test-list=top` ou `--test-list=end` | `app.rs:3493`; `UiState::popup_scroll` `ui/mod.rs:200` | Com a lista aberta pelo `--test-click`, rola ao começo ou ao fim num passe a mais (funciona junto com `--test-scroll`). |
+| `--test-page=shortcuts` | `app.rs:3416` | Abre a página Atalhos. |
 | `--test-popup` | `app.rs:3085` | Foto com a janela de pop-up. |
 | `--test-opts` e `--test-query=` | `app.rs:3086` e `3096` | Foto das opções de pesquisa. |
 | `--test-en` e `--test-lang=n` | `app.rs:3104` e `3113` | Foto em inglês ou no idioma n. |
 | `--test-warm=<s>` | `app.rs:3199` | Tempo de aquecimento (padrão 3). |
-| `--test-w=<px>` | `app.rs:3321` em `render_test` | Largura da foto da janela (padrão 1180); 952 é o mínimo do menu Compacto. |
+| `--test-w=<px>` e `--test-h=<px>` | `app.rs:3467` em `render_test` | Largura e altura da foto da janela (padrão 1180 x 780); 1100 x 700 é o mínimo da janela, 952 de largura com o menu Compacto. |
 | `--test-grab=`, `--test-rec=`, `--test-stream=`, `--test-uninstall=`, `--test-misc=`, `--test-tweaks=`, `--test-tools=`, `--test-audit=`, `--test-explorer=`, `--test-report=`, `--test-patterns=`, `--test-restore=`, `--test-profile=`, `--test-hdr=`, `--test-autohdr=`, `--test-plan=`, `--test-keep=`, `--test-frames=`, `--test-inject=`, `--test-drs=`, `--test-catalog=`, `--test-index=`, `--test-update=`, `--test-sign=`, `--test-scan=`, `--test-force=`, `--test-route=`, `--test-proc-audio=`, `--test-svc=`, `--test-task=`, `--test-overlay=` | `app.rs:740` a `1067`, uma por linha (ex.: `--test-hdr=` em 796, `--test-stream=` em 727, `--test-update=` em 867) | Caso de teste de cada módulo. |
 | `--test-crash`, `--test-panic`, `--test-gpu`, `--test-audio`, `--twlog`, `--profiles`, `--shot-clean`, `--update` | `app.rs:818`, `833`, `1030`, `1044`, `993`, `997`, `1075`, `627` | Casos sem valor. |
 | `--test-force-key=` | `app.rs:1297` e `1565` | Permite a combinação de fechar à força no teste. |
