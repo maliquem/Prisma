@@ -9,7 +9,8 @@ Fase 2 (motor): F2 feita (branch `claude/fervent-moser-efaedb`, 2026-11-29; 5.2 
 em 5.2.2); rodada real com dois "PCs" no Drive passou.
 T (tela) feita: árvore e tela da fase 2 (branch `claude/backup-tela-arvore`, com o de F2 junto, 2026-11-29);
 fotos com estado inventado, tela da fase 2 não testada contra o Drive.
-Próximo passo: juntar T e S1, build de teste. Build da tela da fase 1 ainda sem a aprovação dela.
+Fase 1 aprovada por ela e na master (v2.3.3). F2, T e S1 juntados no branch `claude/upbeat-archimedes-6438e2` (2026-11-29).
+Próximo passo: ela testa a build da fase 2 + árvore com pasta de teste; depois push (ordem dela) e limpeza.
 Fase S (saves de jogos, 5.5): S1 feita (motor `src/backup/saves.rs`, contrato 5.5.5, funcionamento 5.5.10;
 branch `claude/vigilant-easley-803d7c`); rodada real com dois PCs simulados passou; hipótese 5.5.6 confirmada
 (`drive.file` entre logins); N de slots no Drive, um só para todos os PCs. Nuvem da Steam testada com jogo
