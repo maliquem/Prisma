@@ -1596,7 +1596,9 @@ static JOBS: Mutex<Jobs> = Mutex::new(Jobs { next: 0, list: VecDeque::new(), tx:
 
 fn saves() -> &'static Saves {
     static S: OnceLock<Saves> = OnceLock::new();
-    S.get_or_init(|| Saves::new(crate::config::data_dir().join("backup").join("saves"), &["Game Saves"], &pc_name()))
+    // A build de teste (debug) nunca mexe no `Game Saves` de verdade: fica na pasta de teste do Drive.
+    let top: &[&str] = if cfg!(debug_assertions) { &["Prisma Backup Teste", "Game Saves"] } else { &["Game Saves"] };
+    S.get_or_init(|| Saves::new(crate::config::data_dir().join("backup").join("saves"), top, &pc_name()))
 }
 
 /// Um jogo ou emulador na aba Saves. `last` em segundos Unix (0: nunca).
