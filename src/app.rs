@@ -4667,6 +4667,7 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     if a.on(Page::Copies) {
                         crate::pages::copies::tick(a);
                     }
+                    crate::pages::backup::tick(a);
                     if a.page == Page::Backup {
                         a.invalidate();
                     }

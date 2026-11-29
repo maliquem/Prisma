@@ -3523,3 +3523,73 @@ Drive não deu o próximo cursor	Drive no dio el siguiente cursor
 pasta sem id	carpeta sin id
 pasta de origem sem id	carpeta de origen sin id
 pasta da raiz sem id	carpeta raíz sin id
+Entre na conta do Google na aba Conta.	Inicia sesión en la cuenta de Google en la pestaña Cuenta.
+Não consegui falar com o Drive. Confira a internet e tente de novo.	No se pudo conectar con Drive. Revisa tu internet e inténtalo de nuevo.
+Nenhum arquivo de save achado neste PC.	No se encontraron archivos de guardado en este PC.
+Esse backup não está mais no Drive.	Ese backup ya no está en Drive.
+Feche a Steam e restaure de novo.	Cierra Steam y restaura de nuevo.
+A nuvem da Steam só muda com a Steam fechada. O Prisma tenta de novo no próximo backup.	Steam Cloud solo cambia con Steam cerrado. Prisma lo intenta de nuevo en el próximo backup.
+Pedido recusado: confira o nome ou a pasta.	Solicitud rechazada: revisa el nombre o la carpeta.
+Não deu para concluir. O detalhe está no log do Prisma.	No se pudo completar. El detalle está en el registro de Prisma.
+Fazendo backup…	Haciendo backup…
+Restaurando…	Restaurando…
+Baixando…	Descargando…
+Salvando…	Guardando…
+A Steam guarda na nuvem arquivos que não estão mais neste PC e vai trazê-los de volta:	Steam guarda en la nube archivos que ya no están en este PC y los traerá de vuelta:
+Backup feito	Backup hecho
+O save não mudou desde o último backup	La partida no cambió desde el último backup
+Nada novo para enviar	Nada nuevo que subir
+Backup feito: 1 arquivo	Backup hecho: 1 archivo
+Backup feito: {} arquivos	Backup hecho: {} archivos
+Save restaurado	Partida restaurada
+Save restaurado. Veja o aviso da Steam na página Backup.	Partida restaurada. Mira el aviso de Steam en la página Backup.
+Baixado: {}	Descargado: {}
+O save de {} neste PC vira o de {} ({}).	La partida de {} en este PC pasa a ser la de {} ({}).
+Antes disso o save de agora fica guardado como "antes de restaurar". Feche o jogo antes.	Antes, la partida actual se guarda como "antes de restaurar". Cierra el juego primero.
+Restaurar este backup?	¿Restaurar este backup?
+A nuvem da Steam vai trazer arquivos de volta	Steam Cloud traerá archivos de vuelta
+Usar só o backup do Prisma neste jogo? A nuvem da Steam dele fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	¿Usar solo el backup de Prisma en este juego? Su Steam Cloud queda desactivado y los archivos no vuelven. Responde antes de abrir Steam.
+Usar só o backup do Prisma em todos que seguem o geral? A nuvem da Steam deles fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	¿Usar solo el backup de Prisma en todos los que siguen el ajuste general? Su Steam Cloud queda desactivado y los archivos no vuelven. Responde antes de abrir Steam.
+Para ficar sem eles, ligue o backup deste jogo no modo "Só o backup do Prisma" antes de abrir a Steam.	Para quedarte sin ellos, activa el backup de este juego en el modo "Solo backup de Prisma" antes de abrir Steam.
+Saves dos jogos	Partidas de los juegos
+Entre na conta do Google para ver e guardar os saves.	Inicia sesión en la cuenta de Google para ver y guardar las partidas.
+Abrir a aba Conta	Abrir Cuenta
+Jogos de PC	Juegos de PC
+Emuladores	Emuladores
+sem backup	sin backup
+Nenhum jogo ainda. Ligue o backup de saves no Prisma Launcher: o jogo aparece aqui.	Aún no hay juegos. Activa el backup de partidas en Prisma Launcher y el juego aparece aquí.
+Fazer backup agora	Backup ahora
+Ainda sem backup neste PC	Aún sin backup en este PC
+Último backup neste PC: {}	Último backup en este PC: {}
+Fazer backup dos saves deste jogo	Hacer backup de las partidas de este juego
+Slots no Drive	Slots en Drive
+Usar o geral	Usar general
+Nuvem da Steam	Steam Cloud
+Igual ao geral	Igual al general
+Junto com a nuvem da Steam	Junto con Steam Cloud
+Só o backup do Prisma	Solo backup de Prisma
+A nuvem da Steam deste jogo religa quando a Steam estiver fechada.	El Steam Cloud de este juego se reactiva cuando Steam esté cerrado.
+A Steam continua sincronizando. Para restaurar, feche a Steam.	Steam sigue sincronizando. Para restaurar, cierra Steam.
+A nuvem da Steam deste jogo desliga quando a Steam estiver fechada.	El Steam Cloud de este juego se desactiva cuando Steam esté cerrado.
+Com o backup ligado, a nuvem da Steam deste jogo fica desligada.	Con el backup activado, el Steam Cloud de este juego queda desactivado.
+Backups no Drive	Backups en Drive
+Atualizar lista	Actualizar lista
+Lendo o Drive…	Leyendo Drive…
+Nenhum backup deste jogo no Drive ainda.	Aún no hay backups de este juego en Drive.
+Fixado	Fijado
+Antes de restaurar	Antes de restaurar
+Igual a este PC	Igual que este PC
+Nome deste backup (vazio tira o nome)	Nombre de este backup (vacío lo quita)
+Dar nome	Nombrar
+Desafixar	Desfijar
+Fixar	Fijar
+Backup fixo nunca é apagado e não conta no número de slots.	Un backup fijado nunca se elimina y no cuenta en el número de slots.
+Fazer backup dos saves deste emulador	Hacer backup de las partidas de este emulador
+Pasta dos saves	Carpeta de partidas
+Pasta dos save states	Carpeta de save states
+Emuladores não têm slots: sobe o que é novo ou mais novo que o do Drive, e o arquivo de lá é substituído.	Los emuladores no tienen slots: se sube lo nuevo o más reciente que lo de Drive, y el archivo de allí se reemplaza.
+Slots por jogo no Drive	Slots por juego en Drive
+Vale em todos os PCs. Cada jogo pode ter o próprio número.	Vale en todos los PCs. Cada juego puede tener su propio número.
+A Steam sincroniza entre os PCs e o Prisma só guarda os backups. Restaurar desliga a nuvem do jogo até a Steam fechar.	Steam sincroniza entre los PCs y Prisma solo guarda los backups. Restaurar desactiva la nube del juego hasta que Steam se cierre.
+A nuvem da Steam dos jogos com backup fica desligada, e o Prisma sincroniza o save antes de o jogo abrir.	Steam Cloud queda desactivado en los juegos con backup, y Prisma sincroniza la partida antes de que el juego se abra.
+Saves	Partidas

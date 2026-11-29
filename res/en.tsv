@@ -3529,3 +3529,73 @@ Drive não deu o próximo cursor	Drive did not give the next cursor
 pasta sem id	folder without id
 pasta de origem sem id	source folder without id
 pasta da raiz sem id	root folder without id
+Entre na conta do Google na aba Conta.	Sign in to your Google account in the Account tab.
+Não consegui falar com o Drive. Confira a internet e tente de novo.	Could not reach Drive. Check your internet and try again.
+Nenhum arquivo de save achado neste PC.	No save files found on this PC.
+Esse backup não está mais no Drive.	That backup is no longer on Drive.
+Feche a Steam e restaure de novo.	Close Steam and restore again.
+A nuvem da Steam só muda com a Steam fechada. O Prisma tenta de novo no próximo backup.	Steam Cloud only changes while Steam is closed. Prisma tries again on the next backup.
+Pedido recusado: confira o nome ou a pasta.	Request refused: check the name or the folder.
+Não deu para concluir. O detalhe está no log do Prisma.	Couldn't finish. Details are in Prisma's log.
+Fazendo backup…	Backing up…
+Restaurando…	Restoring…
+Baixando…	Downloading…
+Salvando…	Saving…
+A Steam guarda na nuvem arquivos que não estão mais neste PC e vai trazê-los de volta:	Steam Cloud holds files that are no longer on this PC and will bring them back:
+Backup feito	Backup done
+O save não mudou desde o último backup	The save has not changed since the last backup
+Nada novo para enviar	Nothing new to upload
+Backup feito: 1 arquivo	Backup done: 1 file
+Backup feito: {} arquivos	Backup done: {} files
+Save restaurado	Save restored
+Save restaurado. Veja o aviso da Steam na página Backup.	Save restored. See the Steam notice on the Backup page.
+Baixado: {}	Downloaded: {}
+O save de {} neste PC vira o de {} ({}).	The save of {} on this PC becomes the one from {} ({}).
+Antes disso o save de agora fica guardado como "antes de restaurar". Feche o jogo antes.	First, the current save is kept as "before restoring". Close the game first.
+Restaurar este backup?	Restore this backup?
+A nuvem da Steam vai trazer arquivos de volta	Steam Cloud will bring files back
+Usar só o backup do Prisma neste jogo? A nuvem da Steam dele fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	Use only the Prisma backup for this game? Its Steam Cloud stays off and the files don't come back. Answer before opening Steam.
+Usar só o backup do Prisma em todos que seguem o geral? A nuvem da Steam deles fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	Use only the Prisma backup for all games that follow the general setting? Their Steam Cloud stays off and the files don't come back. Answer before opening Steam.
+Para ficar sem eles, ligue o backup deste jogo no modo "Só o backup do Prisma" antes de abrir a Steam.	To do without them, turn on this game's backup in "Prisma backup only" mode before opening Steam.
+Saves dos jogos	Game saves
+Entre na conta do Google para ver e guardar os saves.	Sign in to your Google account to view and keep your saves.
+Abrir a aba Conta	Open Account
+Jogos de PC	PC games
+Emuladores	Emulators
+sem backup	no backup
+Nenhum jogo ainda. Ligue o backup de saves no Prisma Launcher: o jogo aparece aqui.	No games yet. Turn on save backup in Prisma Launcher and the game shows up here.
+Fazer backup agora	Back up now
+Ainda sem backup neste PC	No backup on this PC yet
+Último backup neste PC: {}	Last backup on this PC: {}
+Fazer backup dos saves deste jogo	Back up this game's saves
+Slots no Drive	Drive slots
+Usar o geral	Use general
+Nuvem da Steam	Steam Cloud
+Igual ao geral	Same as general
+Junto com a nuvem da Steam	With Steam Cloud
+Só o backup do Prisma	Prisma backup only
+A nuvem da Steam deste jogo religa quando a Steam estiver fechada.	This game's Steam Cloud turns back on when Steam is closed.
+A Steam continua sincronizando. Para restaurar, feche a Steam.	Steam keeps syncing. To restore, close Steam.
+A nuvem da Steam deste jogo desliga quando a Steam estiver fechada.	This game's Steam Cloud turns off when Steam is closed.
+Com o backup ligado, a nuvem da Steam deste jogo fica desligada.	With backup on, this game's Steam Cloud stays off.
+Backups no Drive	Backups on Drive
+Atualizar lista	Refresh list
+Lendo o Drive…	Reading Drive…
+Nenhum backup deste jogo no Drive ainda.	No backups of this game on Drive yet.
+Fixado	Pinned
+Antes de restaurar	Before restoring
+Igual a este PC	Same as this PC
+Nome deste backup (vazio tira o nome)	Name of this backup (empty removes it)
+Dar nome	Rename
+Desafixar	Unpin
+Fixar	Pin
+Backup fixo nunca é apagado e não conta no número de slots.	A pinned backup is never deleted and doesn't count toward the number of slots.
+Fazer backup dos saves deste emulador	Back up this emulator's saves
+Pasta dos saves	Saves folder
+Pasta dos save states	Save states folder
+Emuladores não têm slots: sobe o que é novo ou mais novo que o do Drive, e o arquivo de lá é substituído.	Emulators have no slots: what is new or newer than on Drive is uploaded, replacing the file there.
+Slots por jogo no Drive	Drive slots per game
+Vale em todos os PCs. Cada jogo pode ter o próprio número.	Applies to all PCs. Each game can have its own number.
+A Steam sincroniza entre os PCs e o Prisma só guarda os backups. Restaurar desliga a nuvem do jogo até a Steam fechar.	Steam syncs between PCs and Prisma only keeps the backups. Restoring turns off the game's cloud until Steam closes.
+A nuvem da Steam dos jogos com backup fica desligada, e o Prisma sincroniza o save antes de o jogo abrir.	Steam Cloud stays off for games with backup, and Prisma syncs the save before the game opens.
+Saves	Saves

@@ -201,7 +201,7 @@ A página Cópias fica na barra lateral, no grupo Manutenção, depois de Ferram
 
 ## Backup
 
-A página Backup fica na barra lateral, no grupo Manutenção, depois de Cópias. Ela envia as pastas que você escolher para o seu Google Drive, dentro da pasta **Prisma Backup**. Pasta nova só envia; apagar e baixar são regras que você liga, em cada pasta. No alto, **Fazer agora** faz o que está pendente em todas as pastas e **Conferir** olha antes no Drive o que está lá de verdade. São três abas: **Estado**, **Regras e agenda** e **Conta**.
+A página Backup fica na barra lateral, no grupo Manutenção, depois de Cópias. Ela envia as pastas que você escolher para o seu Google Drive, dentro da pasta **Prisma Backup**. Pasta nova só envia; apagar e baixar são regras que você liga, em cada pasta. No alto, **Fazer agora** faz o que está pendente em todas as pastas e **Conferir** olha antes no Drive o que está lá de verdade. São quatro abas: **Estado**, **Regras e agenda**, **Saves** (os saves dos seus jogos, abaixo) e **Conta**.
 
 - **Conta (primeira vez):** o Prisma usa um cliente do Google seu. No Google Cloud (console.cloud.google.com), crie um projeto, ative a **Google Drive API**, publique o app (Em produção) e crie um cliente do tipo **App para computador**; baixe o arquivo JSON. No Prisma, **Importar cliente**, escolha o JSON e clique em **Entrar**: o login abre no navegador. O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, e o login fica no Gerenciador de Credenciais do Windows. **Sair da conta** para o backup; o que está no Drive fica lá.
 - **Pastas:** **Adicionar pasta**, na lista à esquerda, abre a árvore com o que há na pasta; **Adicionar ao backup** a coloca no backup. Uma pasta que já está no backup, que está dentro de outra ou que contém outra não entra. **Tirar do backup** (aba Regras e agenda) pergunta antes; o que já foi enviado fica no Drive.
@@ -215,6 +215,19 @@ A página Backup fica na barra lateral, no grupo Manutenção, depois de Cópias
 - **Andamento:** no pé da página, arquivos e bytes transferidos, velocidade, tempo que falta, erros (passe o mouse para ver a lista) e **Pausar**.
 - **Avançado (aba Conta):** **Arquivos ao mesmo tempo** (1 a 16) e **Tamanho do pedaço** dos arquivos grandes.
 - **Desligar:** em Configurações, aba Funções, desligar a página Backup pausa o backup.
+
+### Saves dos jogos
+
+A aba **Saves** guarda no Drive, na pasta **Prisma Backup/Game Saves**, os saves dos jogos de PC e dos emuladores. Quem diz ao Prisma onde estão os saves e avisa quando o jogo fecha é o Prisma Launcher: um jogo ou emulador aparece aqui depois que você liga o backup de saves dele no Launcher (em uma versão do Launcher que tenha esse recurso). É preciso ter entrado na conta do Google (aba **Conta**).
+
+- **Lista:** à esquerda ficam **Geral**, **Jogos de PC** e **Emuladores**, cada item com Ligado ou Desligado e o último backup feito neste PC.
+- **Jogo de PC:** a caixa **Fazer backup dos saves deste jogo** liga e desliga, e **Fazer backup agora** faz um na hora. Cada backup é um slot no Drive, com data, hora, PC e tamanho, do mais novo para o mais velho; se o save não mudou, não vira slot novo. **Atualizar lista** lê o Drive de novo.
+- **Restaurar:** marque um slot e clique em **Restaurar**. O Prisma pede confirmação e antes guarda o save de agora como um slot "Antes de restaurar". Feche o jogo antes. Os arquivos substituídos vão para a Lixeira do Windows quando o Prisma troca a pasta inteira do save.
+- **Nome, fixar e baixar:** **Dar nome** põe um nome no slot (vazio tira). **Fixar** faz o slot nunca ser apagado nem contar no número de slots. **Baixar** salva o .zip do slot na pasta que você escolher.
+- **Número de slots:** em **Geral**, **Slots por jogo no Drive** (de fábrica 10); passou disso, o mais velho vai para a lixeira do Drive. Cada jogo pode ter o próprio número em **Slots no Drive**, ou **Usar o geral**. O número vale em todos os PCs.
+- **Nuvem da Steam:** nos jogos da Steam (e no **Geral**) há dois modos. **Junto com a nuvem da Steam**: a Steam continua sincronizando e o Prisma só guarda os backups; restaurar pede a Steam fechada. **Só o backup do Prisma**: a nuvem da Steam daquele jogo fica desligada. O Prisma só muda isso com a Steam fechada.
+- **Aviso da nuvem da Steam:** se a nuvem tiver arquivos que o backup restaurado não tem, ela os traz de volta ao abrir o jogo. O Prisma avisa, lista os arquivos e oferece passar para **Só o backup do Prisma**; responda antes de abrir a Steam.
+- **Emuladores:** não têm slots. Sobe o que é novo ou mais novo que o do Drive, saves e save states, e o arquivo de lá é substituído. A tela mostra as pastas.
 
 ## Atualizações seguras
 

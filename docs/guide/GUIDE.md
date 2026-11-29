@@ -201,7 +201,7 @@ The Copies page is in the sidebar, in the Maintenance group, after Tools, with t
 
 ## Backup
 
-The Backup page is in the sidebar, in the Maintenance group, after Copies. It uploads the folders you choose to your Google Drive, inside the **Prisma Backup** folder. A new folder only uploads; deleting and downloading are rules you turn on, per folder. At the top, **Run now** does what is pending in every folder and **Check** looks at what is really on Drive first. There are three tabs: **Status**, **Rules and schedule** and **Account**.
+The Backup page is in the sidebar, in the Maintenance group, after Copies. It uploads the folders you choose to your Google Drive, inside the **Prisma Backup** folder. A new folder only uploads; deleting and downloading are rules you turn on, per folder. At the top, **Run now** does what is pending in every folder and **Check** looks at what is really on Drive first. There are four tabs: **Status**, **Rules and schedule**, **Saves** (your game saves, below) and **Account**.
 
 - **Account (first time):** Prisma uses a Google client of your own. In Google Cloud (console.cloud.google.com), create a project, enable the **Google Drive API**, publish the app (In production) and create a client of the **Desktop app** type; download the JSON file. In Prisma, **Import client**, choose the JSON and click **Sign in**: the sign-in opens in the browser. On Drive, Prisma only sees the files it uploaded itself, and the sign-in is kept in Windows Credential Manager. **Sign out** stops the backup; what is on Drive stays there.
 - **Folders:** **Add folder**, in the list on the left, opens a tree with what is in the folder; click **Add to backup** to put it in. A folder that is already in the backup, that is inside another one or that contains another one is refused. **Remove from backup** (Rules and schedule tab) asks first; what was already uploaded stays on Drive.
@@ -215,6 +215,19 @@ The Backup page is in the sidebar, in the Maintenance group, after Copies. It up
 - **Progress:** at the bottom of the page, files and bytes transferred, speed, time left, errors (hover to see the list) and **Pause**.
 - **Advanced (Account tab):** **Files at the same time** (1 to 16) and **Chunk size** for large files.
 - **Turning it off:** in Settings, Features tab, turning off the Backup page pauses the backup.
+
+### Game saves
+
+The **Saves** tab keeps the saves of your PC games and emulators on Drive, in the **Prisma Backup/Game Saves** folder. Prisma Launcher is what tells Prisma where the saves are and when a game closes: a game or emulator shows up here after you turn on its save backup in the Launcher (in a Launcher version that has this feature). You need to be signed in to your Google account (**Account** tab).
+
+- **List:** on the left are **General**, **PC games** and **Emulators**, each item with On or Off and the last backup made on this PC.
+- **PC game:** the **Back up this game's saves** box turns it on and off, and **Back up now** makes one right away. Each backup is a slot on Drive, with date, time, PC and size, newest first; if the save has not changed, no new slot is made. **Refresh list** reads Drive again.
+- **Restore:** select a slot and click **Restore**. Prisma asks to confirm and first keeps the current save as a "Before restoring" slot. Close the game first. The replaced files go to the Windows Recycle Bin when Prisma swaps the whole save folder.
+- **Name, pin and download:** **Rename** gives the slot a name (empty removes it). A slot you **Pin** is never deleted and doesn't count toward the number of slots. **Download** saves the slot's .zip to a folder you choose.
+- **Number of slots:** under **General**, **Drive slots per game** (10 out of the box); beyond that, the oldest goes to the Drive trash. Each game can have its own number in **Drive slots**, or **Use general**. The number applies to all PCs.
+- **Steam Cloud:** Steam games (and **General**) have two modes. **With Steam Cloud**: Steam keeps syncing and Prisma only keeps the backups; restoring needs Steam closed. **Prisma backup only**: that game's Steam Cloud stays off. Prisma only changes this while Steam is closed.
+- **Steam Cloud notice:** if the cloud holds files that the restored backup doesn't have, it brings them back when the game opens. Prisma warns you, lists the files and offers to switch to **Prisma backup only**; answer before opening Steam.
+- **Emulators:** they have no slots. What is new or newer than on Drive is uploaded, saves and save states, replacing the file there. The screen shows the folders.
 
 ## Safe updates
 

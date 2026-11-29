@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -14,10 +14,16 @@ use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::sys::copylist;
 use super::backup_tree::{self, Tree};
+use super::backup_saves;
 
 /// O que a janela de escolher traz (WPARAM de `WM_PICK_BACKUP`).
 pub const PICK_FOLDER: usize = 0;
 pub const PICK_CLIENT: usize = 1;
+/// A pasta para onde baixar um slot de save.
+pub const PICK_SAVE_DEST: usize = 2;
+
+const TAB_SAVES: usize = 2;
+pub(super) const TAB_ACCOUNT: usize = 3;
 
 const DAYS: [&str; 7] = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 const KINDS: [&str; 6] = ["Sempre que tiver algo novo", "A cada algumas horas", "Todo dia", "Dias da semana", "Todo mês", "Só quando eu mandar"];
@@ -63,7 +69,7 @@ struct Purge {
 /// O que a página guarda entre um quadro e outro.
 #[derive(Default)]
 pub struct Data {
-    tab: usize,
+    pub(super) tab: usize,
     /// Id da pasta escolhida (0: nenhuma).
     sel: u32,
     snap: Option<Snapshot>,
@@ -87,6 +93,8 @@ pub struct Data {
     waiting: Vec<(u32, Sim)>,
     /// Foto de teste: estado inventado, sem tocar no motor nem no Gerenciador de Credenciais.
     test: bool,
+    /// A aba Saves.
+    pub(super) saves: backup_saves::State,
 }
 
 impl Data {
@@ -101,6 +109,7 @@ impl Data {
         self.limit = backup::delete_limit();
         self.ask_limit = backup::delete_ask();
         self.waiting = self.folders.iter().filter_map(|f| Some((f.id, backup::waiting(f.id)?))).collect();
+        self.saves.refresh();
     }
 
     /// Quantos arquivos a pasta tem esperando o Sim para apagar.
@@ -118,16 +127,26 @@ impl Data {
 pub fn enter(app: &mut App) {
     let d = &mut app.bk;
     d.stale();
+    d.saves.stale();
     d.key = None;
     d.refresh();
     // Sem conta ainda, começa por onde se resolve isso.
     if d.snap.as_ref().is_some_and(|s| !s.logged_in) {
-        d.tab = 2;
+        d.tab = TAB_ACCOUNT;
     }
+}
+
+/// A cada segundo, com a janela em qualquer página: os trabalhos de saves.
+pub fn tick(app: &mut App) {
+    backup_saves::tick(app);
 }
 
 /// O que veio da janela de escolher.
 pub fn picked(app: &mut App, kind: usize, path: &str) {
+    if kind == PICK_SAVE_DEST {
+        backup_saves::picked(app, path);
+        return;
+    }
     let path = Path::new(path);
     if kind == PICK_CLIENT {
         match backup::import_client(path) {
@@ -311,14 +330,14 @@ fn removal(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 }
 
-fn pick(app: &App, kind: usize) {
+pub(super) fn pick(app: &App, kind: usize) {
     unsafe {
         let _ = PostMessageW(Some(app.hub), crate::app::WM_PICK_BACKUP, WPARAM(kind), LPARAM(0));
     }
 }
 
 /// Data e hora de um horário em minutos locais.
-fn date(t: i64) -> String {
+pub(super) fn date(t: i64) -> String {
     let (y, m, d, h, mi) = copylist::civil(t);
     if crate::i18n::is_english() {
         format!("{y}-{m:02}-{d:02} {h:02}:{mi:02}")
@@ -328,9 +347,10 @@ fn date(t: i64) -> String {
 }
 
 /// `t` do relógio do sistema em minutos locais.
-fn local(t: SystemTime) -> i64 {
-    let ago = SystemTime::now().duration_since(t).unwrap_or_default().as_secs() as i64;
-    copylist::now() - ago / 60
+pub(super) fn local(t: SystemTime) -> i64 {
+    // Em minutos cheios dos dois lados: a hora mostrada não anda conforme os segundos de agora.
+    let min = |t: SystemTime| (t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 60) as i64;
+    copylist::now() - (min(SystemTime::now()) - min(t))
 }
 
 fn left(secs: u64) -> String {
@@ -356,6 +376,8 @@ fn next_text(f: &Folder, next: Option<i64>) -> String {
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     app.bk.refresh();
     ask_purge(ui, &mut app.bk);
+    backup_saves::tick(app);
+    backup_saves::ask(ui, app);
     if app.bk.removal.is_some() {
         header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", 28.0);
         removal(ui, app, rect(a.x + 28.0, 88.0, a.w - 56.0, a.h - 108.0));
@@ -378,23 +400,34 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if !s.folders.iter().any(|f| f.id == app.bk.sel) {
         app.bk.sel = s.folders.first().map_or(0, |f| f.id);
     }
-    header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", 340.0);
+    // Os saves não têm os botões nem o rodapé das pastas.
+    let saves = app.bk.tab == TAB_SAVES;
+    header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", if saves { 28.0 } else { 340.0 });
     let any = !s.folders.is_empty();
-    if ui.button_ex("bk-run", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Fazer agora", true, any) {
-        backup::run_now();
-        app.bk.stale();
+    if !saves {
+        if ui.button_ex("bk-run", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Fazer agora", true, any) {
+            backup::run_now();
+            app.bk.stale();
+        }
+        if ui.button_ex("bk-check", rect(a.right() - 318.0, 24.0, 140.0, 44.0), "Conferir", false, any && s.logged_in) {
+            backup::check();
+            app.bk.stale();
+            app.toast.info("Conferindo pelo Drive");
+        }
+        ui.tip(rect(a.right() - 318.0, 24.0, 140.0, 44.0), "Olha no Drive o que está lá de verdade e envia o que falta.");
     }
-    if ui.button_ex("bk-check", rect(a.right() - 318.0, 24.0, 140.0, 44.0), "Conferir", false, any && s.logged_in) {
-        backup::check();
-        app.bk.stale();
-        app.toast.info("Conferindo pelo Drive");
-    }
-    ui.tip(rect(a.right() - 318.0, 24.0, 140.0, 44.0), "Olha no Drive o que está lá de verdade e envia o que falta.");
 
     let x = a.x + 28.0;
-    ui.tabs("bk-tab", x, 88.0, &["Estado", "Regras e agenda", "Conta"].map(tr), &mut app.bk.tab, true, None);
+    ui.tabs("bk-tab", x, 88.0, &["Estado", "Regras e agenda", "Saves", "Conta"].map(tr), &mut app.bk.tab, true, None);
+    if app.bk.tab == TAB_SAVES {
+        backup_saves::draw(ui, app, s.logged_in, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
+        // Clicar na aba muda de quadro: o cabeçalho e o rodapé acompanham no próximo.
+        ui.s.needs_redraw |= !saves;
+        return;
+    }
+    ui.s.needs_redraw |= saves;
     let body = rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0 - 106.0);
-    if app.bk.tab == 2 {
+    if app.bk.tab == TAB_ACCOUNT {
         account(ui, app, &s, body);
     } else {
         let lw = 260.0;
@@ -912,7 +945,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
 
 /// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`, `backup-tree`, `backup-tree-add`,
 /// `backup-rules-off`, `backup-rules-max`, `backup-held`, `backup-wait`, `backup-sim`, `backup-sim-off`,
-/// `backup-sim-empty`, `backup-purge`): estado inventado.
+/// `backup-sim-empty`, `backup-purge`, `backup-saves*`): estado inventado.
 #[cfg(debug_assertions)]
 pub fn test_fill(d: &mut Data, page: &str) {
     let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now() };
@@ -952,9 +985,16 @@ pub fn test_fill(d: &mut Data, page: &str) {
     d.sel = 1;
     d.tab = match page {
         p if p.starts_with("backup-rules") => 1,
-        "backup-account" => 2,
+        "backup-account" => TAB_ACCOUNT,
+        p if p.starts_with("backup-saves") => TAB_SAVES,
         _ => 0,
     };
+    backup_saves::test_fill(&mut d.saves, page);
+    if page == "backup-saves-login" {
+        if let Some(s) = &mut d.snap {
+            s.logged_in = false;
+        }
+    }
     d.tree = page.starts_with("backup-tree").then_some(tree);
     d.limit = if page == "backup-rules-max" { (10_000, 100) } else { (50, 10) };
     d.ask_limit = !page.ends_with("-off");

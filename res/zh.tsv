@@ -3523,3 +3523,73 @@ Drive não deu o próximo cursor	Drive 未返回下一个游标
 pasta sem id	文件夹没有 id
 pasta de origem sem id	源文件夹没有 id
 pasta da raiz sem id	根文件夹没有 id
+Entre na conta do Google na aba Conta.	请在“账号”标签页登录 Google 账号。
+Não consegui falar com o Drive. Confira a internet e tente de novo.	无法连接 Drive。请检查网络后重试。
+Nenhum arquivo de save achado neste PC.	此电脑上未找到存档文件。
+Esse backup não está mais no Drive.	该备份已不在 Drive 上。
+Feche a Steam e restaure de novo.	请关闭 Steam 后重新还原。
+A nuvem da Steam só muda com a Steam fechada. O Prisma tenta de novo no próximo backup.	Steam 云只能在 Steam 关闭时更改。Prisma 会在下次备份时重试。
+Pedido recusado: confira o nome ou a pasta.	请求被拒绝：请检查名称或文件夹。
+Não deu para concluir. O detalhe está no log do Prisma.	无法完成。详情见 Prisma 日志。
+Fazendo backup…	正在备份…
+Restaurando…	正在还原…
+Baixando…	正在下载…
+Salvando…	正在保存…
+A Steam guarda na nuvem arquivos que não estão mais neste PC e vai trazê-los de volta:	Steam 云中保存着此电脑上已没有的文件，并会将它们恢复回来：
+Backup feito	备份完成
+O save não mudou desde o último backup	自上次备份以来存档没有变化
+Nada novo para enviar	没有可上传的新内容
+Backup feito: 1 arquivo	备份完成：1 个文件
+Backup feito: {} arquivos	备份完成：{} 个文件
+Save restaurado	存档已还原
+Save restaurado. Veja o aviso da Steam na página Backup.	存档已还原。请查看“Backup”页面上的 Steam 提示。
+Baixado: {}	已下载：{}
+O save de {} neste PC vira o de {} ({}).	此电脑上 {} 的存档将变为 {} 的存档（{}）。
+Antes disso o save de agora fica guardado como "antes de restaurar". Feche o jogo antes.	在此之前，当前存档会保存为“还原前”。请先关闭游戏。
+Restaurar este backup?	还原此备份？
+A nuvem da Steam vai trazer arquivos de volta	Steam 云将把文件恢复回来
+Usar só o backup do Prisma neste jogo? A nuvem da Steam dele fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	此游戏仅使用 Prisma 备份？它的 Steam 云将保持关闭，文件不会恢复。请在打开 Steam 之前回答。
+Usar só o backup do Prisma em todos que seguem o geral? A nuvem da Steam deles fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	所有沿用常规设置的游戏仅使用 Prisma 备份？它们的 Steam 云将保持关闭，文件不会恢复。请在打开 Steam 之前回答。
+Para ficar sem eles, ligue o backup deste jogo no modo "Só o backup do Prisma" antes de abrir a Steam.	如果不需要这些文件，请在打开 Steam 之前以“仅 Prisma 备份”模式开启此游戏的备份。
+Saves dos jogos	游戏存档
+Entre na conta do Google para ver e guardar os saves.	登录 Google 账号即可查看和保存存档。
+Abrir a aba Conta	打开“账号”
+Jogos de PC	电脑游戏
+Emuladores	模拟器
+sem backup	无备份
+Nenhum jogo ainda. Ligue o backup de saves no Prisma Launcher: o jogo aparece aqui.	还没有游戏。在 Prisma Launcher 中开启存档备份，游戏就会显示在这里。
+Fazer backup agora	立即备份
+Ainda sem backup neste PC	此电脑上尚无备份
+Último backup neste PC: {}	此电脑上次备份：{}
+Fazer backup dos saves deste jogo	备份此游戏的存档
+Slots no Drive	Drive 槽位
+Usar o geral	使用常规
+Nuvem da Steam	Steam 云
+Igual ao geral	同常规设置
+Junto com a nuvem da Steam	与 Steam 云并用
+Só o backup do Prisma	仅 Prisma 备份
+A nuvem da Steam deste jogo religa quando a Steam estiver fechada.	Steam 关闭后，此游戏的 Steam 云会重新开启。
+A Steam continua sincronizando. Para restaurar, feche a Steam.	Steam 仍在同步。要还原，请关闭 Steam。
+A nuvem da Steam deste jogo desliga quando a Steam estiver fechada.	Steam 关闭后，此游戏的 Steam 云会关闭。
+Com o backup ligado, a nuvem da Steam deste jogo fica desligada.	开启备份时，此游戏的 Steam 云保持关闭。
+Backups no Drive	Drive 上的备份
+Atualizar lista	刷新列表
+Lendo o Drive…	正在读取 Drive…
+Nenhum backup deste jogo no Drive ainda.	Drive 上还没有此游戏的备份。
+Fixado	已固定
+Antes de restaurar	还原前
+Igual a este PC	与此电脑相同
+Nome deste backup (vazio tira o nome)	此备份的名称（留空则删除名称）
+Dar nome	命名
+Desafixar	取消固定
+Fixar	固定
+Backup fixo nunca é apagado e não conta no número de slots.	固定的备份永远不会被删除，也不计入槽位数量。
+Fazer backup dos saves deste emulador	备份此模拟器的存档
+Pasta dos saves	存档文件夹
+Pasta dos save states	即时存档文件夹
+Emuladores não têm slots: sobe o que é novo ou mais novo que o do Drive, e o arquivo de lá é substituído.	模拟器没有槽位：上传新增的或比 Drive 上更新的内容，并替换那里的文件。
+Slots por jogo no Drive	Drive 上每个游戏的槽位
+Vale em todos os PCs. Cada jogo pode ter o próprio número.	适用于所有电脑。每个游戏可以单独设置数量。
+A Steam sincroniza entre os PCs e o Prisma só guarda os backups. Restaurar desliga a nuvem do jogo até a Steam fechar.	Steam 在电脑之间同步，Prisma 只保存备份。还原会关闭该游戏的云同步，直到 Steam 关闭。
+A nuvem da Steam dos jogos com backup fica desligada, e o Prisma sincroniza o save antes de o jogo abrir.	已开启备份的游戏会关闭 Steam 云，Prisma 会在游戏启动前同步存档。
+Saves	存档

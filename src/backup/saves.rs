@@ -74,6 +74,9 @@ struct GameCfg {
     game: SaveGame,
     #[serde(default)]
     base: Option<Base>,
+    /// Último backup que este PC confirmou no Drive (RFC 3339 UTC; vazio: nunca).
+    #[serde(default)]
+    last: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -82,6 +85,9 @@ struct EmuCfg {
     on: bool,
     #[serde(default)]
     emu: SaveEmulator,
+    /// Como `GameCfg::last`.
+    #[serde(default)]
+    last: String,
 }
 
 fn keep10() -> u32 {
@@ -686,6 +692,14 @@ impl Saves {
         self.save_cfg();
     }
 
+    /// O save de agora está no Drive: vira a base e o último backup.
+    fn backed(&self, name: &str, digest: String) {
+        if let Some(c) = self.cfg.lock().unwrap().games.get_mut(name) {
+            c.last = rfc3339(now_ft());
+        }
+        self.set_base(name, Some(digest));
+    }
+
     fn base(&self, name: &str) -> Option<Base> {
         self.cfg.lock().unwrap().games.get(name).and_then(|c| c.base.clone())
     }
@@ -867,11 +881,11 @@ impl Saves {
         let folder = self.folder(pv, &[PC_DIR, &g.name], true)?.unwrap_or_default();
         let mut slots = self.slots(pv, &folder)?;
         if slots.iter().find(|s| !s.before).is_some_and(|s| s.digest == cur) {
-            self.set_base(&g.name, Some(cur));
+            self.backed(&g.name, cur);
             return Ok(None);
         }
         let s = self.make_slot(pv, &folder, g, &files, &cur, false)?;
-        self.set_base(&g.name, Some(cur.clone()));
+        self.backed(&g.name, cur.clone());
         slots.insert(0, s.clone());
         self.trim(pv, &slots, self.keep_now(pv, &g.name));
         Ok(Some(link_slot(&s, Some(&cur))))
@@ -1178,6 +1192,12 @@ impl Saves {
             None
         });
         moved?;
+        if up {
+            if let Some(c) = self.cfg.lock().unwrap().emus.get_mut(&e.name) {
+                c.last = rfc3339(now_ft());
+            }
+            self.save_cfg();
+        }
         Ok((files, states, from))
     }
 
@@ -1206,6 +1226,21 @@ impl Saves {
     }
 
     // ---------- configuração ----------
+
+    fn overview(&self) -> Overview {
+        let c = self.cfg.lock().unwrap();
+        // Jogo que só tem o N vindo do Drive (nunca visto neste PC) não entra: falta a descrição dele.
+        let games = c.games.values().filter(|e| !e.game.name.is_empty()).map(|e| Row {
+            target: SaveTarget::Game(e.game.clone()),
+            on: e.on,
+            last: unix_of_rfc(&e.last),
+            keep: e.keep,
+            steam_mode: e.steam_mode,
+            steam_off: e.steam_off,
+        });
+        let emus = c.emus.values().filter(|e| !e.emu.name.is_empty()).map(|e| Row { target: SaveTarget::Emulator(e.emu.clone()), on: e.on, last: unix_of_rfc(&e.last), keep: None, steam_mode: None, steam_off: false });
+        Overview { keep: c.keep, steam_mode: c.steam_mode, games: games.collect(), emus: emus.collect() }
+    }
 
     /// `SaveConfig`. Devolve também o trabalho a abrir: `Enable` (`on: true` num jogo) ou `Align` (o modo da
     /// Steam mudou, ou o backup de um jogo da Steam desligou).
@@ -1560,6 +1595,30 @@ static JOBS: Mutex<Jobs> = Mutex::new(Jobs { next: 0, list: VecDeque::new(), tx:
 fn saves() -> &'static Saves {
     static S: OnceLock<Saves> = OnceLock::new();
     S.get_or_init(|| Saves::new(crate::config::data_dir().join("backup").join("saves"), &["Game Saves"], &pc_name()))
+}
+
+/// Um jogo ou emulador na aba Saves. `last` em segundos Unix (0: nunca).
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub target: SaveTarget,
+    pub on: bool,
+    pub last: u64,
+    pub keep: Option<u32>,
+    pub steam_mode: Option<SteamMode>,
+    pub steam_off: bool,
+}
+
+/// O que a aba Saves mostra sem ir ao Drive.
+#[derive(Clone, Debug, Default)]
+pub struct Overview {
+    pub keep: u32,
+    pub steam_mode: SteamMode,
+    pub games: Vec<Row>,
+    pub emus: Vec<Row>,
+}
+
+pub fn overview() -> Overview {
+    saves().overview()
 }
 
 pub fn pc_name() -> String {

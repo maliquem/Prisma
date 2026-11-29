@@ -3523,3 +3523,73 @@ Drive não deu o próximo cursor	Drive не дал следующий курсо
 pasta sem id	папка без id
 pasta de origem sem id	исходная папка без id
 pasta da raiz sem id	корневая папка без id
+Entre na conta do Google na aba Conta.	Войдите в аккаунт Google на вкладке «Аккаунт».
+Não consegui falar com o Drive. Confira a internet e tente de novo.	Не удалось связаться с Drive. Проверьте интернет и повторите попытку.
+Nenhum arquivo de save achado neste PC.	На этом ПК файлы сохранений не найдены.
+Esse backup não está mais no Drive.	Этой копии больше нет на Drive.
+Feche a Steam e restaure de novo.	Закройте Steam и восстановите снова.
+A nuvem da Steam só muda com a Steam fechada. O Prisma tenta de novo no próximo backup.	Steam Cloud меняется только при закрытом Steam. Prisma повторит попытку при следующем копировании.
+Pedido recusado: confira o nome ou a pasta.	Запрос отклонён: проверьте имя или папку.
+Não deu para concluir. O detalhe está no log do Prisma.	Не удалось завершить. Подробности в журнале Prisma.
+Fazendo backup…	Копирование…
+Restaurando…	Восстановление…
+Baixando…	Скачивание…
+Salvando…	Сохранение…
+A Steam guarda na nuvem arquivos que não estão mais neste PC e vai trazê-los de volta:	В облаке Steam есть файлы, которых больше нет на этом ПК, и Steam вернёт их:
+Backup feito	Копия создана
+O save não mudou desde o último backup	Сохранение не менялось с последней копии
+Nada novo para enviar	Нечего нового отправлять
+Backup feito: 1 arquivo	Копия создана: 1 файл
+Backup feito: {} arquivos	Копия создана, файлов: {}
+Save restaurado	Сохранение восстановлено
+Save restaurado. Veja o aviso da Steam na página Backup.	Сохранение восстановлено. См. предупреждение о Steam на странице «Backup».
+Baixado: {}	Скачано: {}
+O save de {} neste PC vira o de {} ({}).	Сохранение {} на этом ПК будет заменено копией: {} ({}).
+Antes disso o save de agora fica guardado como "antes de restaurar". Feche o jogo antes.	Текущее сохранение сначала сохранится как «перед восстановлением». Сначала закройте игру.
+Restaurar este backup?	Восстановить эту копию?
+A nuvem da Steam vai trazer arquivos de volta	Steam Cloud вернёт файлы
+Usar só o backup do Prisma neste jogo? A nuvem da Steam dele fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	Использовать в этой игре только копию Prisma? Её Steam Cloud будет отключён, и файлы не вернутся. Ответьте до запуска Steam.
+Usar só o backup do Prisma em todos que seguem o geral? A nuvem da Steam deles fica desligada e os arquivos não voltam. Responda antes de abrir a Steam.	Использовать только копию Prisma во всех играх с общей настройкой? Их Steam Cloud будет отключён, и файлы не вернутся. Ответьте до запуска Steam.
+Para ficar sem eles, ligue o backup deste jogo no modo "Só o backup do Prisma" antes de abrir a Steam.	Чтобы обойтись без них, до запуска Steam включите копирование этой игры в режиме «Только копия Prisma».
+Saves dos jogos	Сохранения игр
+Entre na conta do Google para ver e guardar os saves.	Войдите в аккаунт Google, чтобы видеть и хранить сохранения.
+Abrir a aba Conta	Открыть «Аккаунт»
+Jogos de PC	Игры ПК
+Emuladores	Эмуляторы
+sem backup	нет копии
+Nenhum jogo ainda. Ligue o backup de saves no Prisma Launcher: o jogo aparece aqui.	Игр пока нет. Включите копирование сохранений в Prisma Launcher, и игра появится здесь.
+Fazer backup agora	Копировать
+Ainda sem backup neste PC	На этом ПК копий пока нет
+Último backup neste PC: {}	Последняя копия на этом ПК: {}
+Fazer backup dos saves deste jogo	Копировать сохранения этой игры
+Slots no Drive	Слоты на Drive
+Usar o geral	Как в общих
+Nuvem da Steam	Steam Cloud
+Igual ao geral	Как в общих
+Junto com a nuvem da Steam	Вместе с Steam Cloud
+Só o backup do Prisma	Только копия Prisma
+A nuvem da Steam deste jogo religa quando a Steam estiver fechada.	Steam Cloud этой игры включится снова, когда Steam будет закрыт.
+A Steam continua sincronizando. Para restaurar, feche a Steam.	Steam продолжает синхронизацию. Чтобы восстановить, закройте Steam.
+A nuvem da Steam deste jogo desliga quando a Steam estiver fechada.	Steam Cloud этой игры отключится, когда Steam будет закрыт.
+Com o backup ligado, a nuvem da Steam deste jogo fica desligada.	При включённом копировании Steam Cloud этой игры отключён.
+Backups no Drive	Копии на Drive
+Atualizar lista	Обновить список
+Lendo o Drive…	Чтение Drive…
+Nenhum backup deste jogo no Drive ainda.	На Drive пока нет копий этой игры.
+Fixado	Закреплено
+Antes de restaurar	Перед восстановлением
+Igual a este PC	Как на этом ПК
+Nome deste backup (vazio tira o nome)	Название копии (пустое убирает его)
+Dar nome	Назвать
+Desafixar	Открепить
+Fixar	Закрепить
+Backup fixo nunca é apagado e não conta no número de slots.	Закреплённая копия никогда не удаляется и не учитывается в числе слотов.
+Fazer backup dos saves deste emulador	Копировать сохранения этого эмулятора
+Pasta dos saves	Папка сохранений
+Pasta dos save states	Папка save states
+Emuladores não têm slots: sobe o que é novo ou mais novo que o do Drive, e o arquivo de lá é substituído.	У эмуляторов нет слотов: отправляется новое или более свежее, чем на Drive, и файл там заменяется.
+Slots por jogo no Drive	Слотов на игру на Drive
+Vale em todos os PCs. Cada jogo pode ter o próprio número.	Действует на всех ПК. У каждой игры может быть своё число.
+A Steam sincroniza entre os PCs e o Prisma só guarda os backups. Restaurar desliga a nuvem do jogo até a Steam fechar.	Steam синхронизирует ПК, а Prisma только хранит копии. Восстановление отключает облако игры, пока Steam не закроется.
+A nuvem da Steam dos jogos com backup fica desligada, e o Prisma sincroniza o save antes de o jogo abrir.	Steam Cloud игр с копированием отключён, а Prisma синхронизирует сохранение до запуска игры.
+Saves	Сохранения

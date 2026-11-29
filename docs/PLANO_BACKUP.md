@@ -16,7 +16,9 @@ branch `claude/vigilant-easley-803d7c`); rodada real com dois PCs simulados pass
 (`drive.file` entre logins); N de slots no Drive, um só para todos os PCs. Nuvem da Steam testada com jogo
 real (Divinum, 2026-11-29, 5.5.4): sem aviso de conflito; o que o slot não tem a Steam traz de volta, e o
 Prisma avisa por `steam_back` (decisão dela).
-Próximo passo da fase S: S2 (Launcher) e S3 (aba Saves) sobre o contrato 5.5.5.
+S3 feita (aba Saves, `src/pages/backup_saves.rs`, branch `claude/charming-mcnulty-7f970b`, 2026-11-29): falta
+juntar na master e ela testar.
+Próximo passo da fase S: S2 (Launcher) sobre o contrato 5.5.5; juntar S3.
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
@@ -414,6 +416,13 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
 - S2, Sonnet alto, no Prisma Launcher: chamadas no fim da sessão e antes de abrir, tela de slots e restaurar,
   configuração por jogo e por emulador, tabela de pastas dos emuladores.
 - S3, Sonnet alto: aba Saves na página Backup do Prisma; guias e CHANGELOG dos dois projetos.
+  - Feita (2026-11-29): `src/pages/backup_saves.rs`; tudo por `saves::answer`; `SaveSlots` em thread própria.
+  - Jogo e emulador só aparecem depois de um pedido do Launcher (S2) com a descrição dele (ligar, backup, sync).
+  - Novo no motor: campo `last` por jogo e emulador (último backup confirmado deste PC) e `saves::overview()`.
+  - Número de slots: a tela manda 700 ms depois do último clique (`SaveConfig`).
+  - Guias e CHANGELOG do Prisma feitos; os do Launcher são da S2.
+  - Motor no Drive real com jogo e emulador falsos (2026-11-29, `--saves-pc=PC-S3`): backup, lista, nome e fixo,
+    restaurar, baixar e emulador passaram; `last` gravado. A tela foi conferida só com estado inventado (fotos).
 
 #### 5.5.8 Testes
 - Jogo falso com pasta de save de teste e emulador com pasta de teste; nunca saves de verdade dela até ela
