@@ -254,6 +254,8 @@ fn caps_with(nvidia: bool) -> Vec<String> {
         cap::WATCH,
         cap::CONTROLLERS_GUIDE,
         cap::CAPTURE_GAME_DIRS,
+        cap::SAVES,
+        cap::SAVES_DOWNLOAD,
     ];
     if cfg!(feature = "stream") {
         caps.push(cap::SHARE_MODE);
@@ -307,6 +309,10 @@ fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, ended: fn()) {
             if let Request::LauncherGuide { hold_ms, overlay_open } = req {
                 radial::set_launcher(hold_ms, overlay_open);
                 return Some(Reply::Done);
+            }
+            // Saves: o trabalho com o Drive roda na thread dos saves; a janela não entra.
+            if let Some(r) = crate::backup::saves::answer(&req) {
+                return Some(r);
             }
             let wait = wait_of(&req);
             let (tx, rx) = sync_channel(1);
@@ -643,8 +649,19 @@ impl App {
                 Outcome::Done
             }
             Request::SetOption { exe, pid, option } => self.link_set_option(&exe, pid, option),
-            // `Watch` fica no prisma-link e `LauncherGuide` na thread do pipe: não chegam aqui.
-            Request::Hello { .. } | Request::Unknown | Request::Watch | Request::LauncherGuide { .. } => Outcome::Done,
+            // `Watch` fica no prisma-link; `LauncherGuide` e os saves, na thread do pipe: não chegam aqui.
+            Request::Hello { .. }
+            | Request::Unknown
+            | Request::Watch
+            | Request::LauncherGuide { .. }
+            | Request::SaveBackup { .. }
+            | Request::SaveSync { .. }
+            | Request::SaveSlots { .. }
+            | Request::SaveRestore { .. }
+            | Request::SaveConfig { .. }
+            | Request::SaveSlotEdit { .. }
+            | Request::SaveDownload { .. }
+            | Request::SaveStatus { .. } => Outcome::Done,
         }
     }
 

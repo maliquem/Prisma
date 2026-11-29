@@ -17,6 +17,24 @@ const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
 const CRED: &str = "Prisma/backup/gdrive";
+/// Segundo login só de teste (debug): mede o `drive.file` entre duas autorizações, como dois PCs.
+const CRED_ALT: &str = "Prisma/backup/gdrive-teste2";
+static ALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn cred() -> &'static str {
+    if ALT.load(std::sync::atomic::Ordering::Relaxed) {
+        CRED_ALT
+    } else {
+        CRED
+    }
+}
+
+/// Troca para o login de teste (ou volta) e esquece o token de acesso do outro.
+#[cfg(debug_assertions)]
+pub fn use_alt(on: bool) {
+    ALT.store(on, std::sync::atomic::Ordering::Relaxed);
+    forget();
+}
 /// Texto do erro quando falta login: o motor para a rodada ao ver este.
 pub const NEED_LOGIN: &str = "conta do Google desconectada";
 
@@ -75,7 +93,7 @@ fn b64url(data: &[u8]) -> String {
 fn read_cred() -> Option<String> {
     unsafe {
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
-        CredReadW(&HSTRING::from(CRED), CRED_TYPE_GENERIC, None, &mut p).ok()?;
+        CredReadW(&HSTRING::from(cred()), CRED_TYPE_GENERIC, None, &mut p).ok()?;
         let c = &*p;
         let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
         let s = String::from_utf8(blob.to_vec()).ok();
@@ -85,7 +103,7 @@ fn read_cred() -> Option<String> {
 }
 
 fn write_cred(token: &str) -> bool {
-    let mut target: Vec<u16> = CRED.encode_utf16().chain([0]).collect();
+    let mut target: Vec<u16> = cred().encode_utf16().chain([0]).collect();
     let mut user: Vec<u16> = "Prisma".encode_utf16().chain([0]).collect();
     let mut blob = token.as_bytes().to_vec();
     let c = CREDENTIALW {
@@ -144,7 +162,7 @@ pub fn access_token(http: &Http) -> Result<String, String> {
     // Acesso revogado ou vencido (6 meses sem uso): só um login novo resolve.
     if e == "invalid_grant" {
         unsafe {
-            let _ = CredDeleteW(&HSTRING::from(CRED), CRED_TYPE_GENERIC, None);
+            let _ = CredDeleteW(&HSTRING::from(cred()), CRED_TYPE_GENERIC, None);
         }
         return Err(NEED_LOGIN.into());
     }
@@ -244,7 +262,7 @@ pub fn logout(http: &Http) {
         let _ = http.call("POST", REVOKE, "Content-Type: application/x-www-form-urlencoded\r\n", format!("token={}", enc(&t)).as_bytes());
     }
     unsafe {
-        let _ = CredDeleteW(&HSTRING::from(CRED), CRED_TYPE_GENERIC, None);
+        let _ = CredDeleteW(&HSTRING::from(cred()), CRED_TYPE_GENERIC, None);
     }
     forget();
 }
