@@ -352,6 +352,24 @@ pub fn open_as_user(path: &str) -> bool {
     r.0 as isize > 32
 }
 
+/// Com o Prisma como administrador: roda `f` nesta thread com a permissão do Explorer, a da pessoa.
+/// Para gravar ou apagar em pastas dela (como o %TEMP%) sem que um link posto ali leve o
+/// administrador a um arquivo do sistema. None sem o token.
+pub(crate) fn as_user<T>(f: impl FnOnce() -> T) -> Option<T> {
+    use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+    let token = crate::sys::procs::shell_pid().and_then(crate::sys::procs::shell_token)?;
+    unsafe {
+        let on = ImpersonateLoggedOnUser(token).is_ok();
+        let r = on.then(f);
+        // Sem voltar, o resto desta thread seguiria como a pessoa achando que é administrador.
+        if on && RevertToSelf().is_err() {
+            std::process::abort();
+        }
+        let _ = CloseHandle(token);
+        r
+    }
+}
+
 /// Com o Prisma como administrador: abre com a permissão do Explorer, a da pessoa.
 pub(crate) fn run_as_user(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_FLAGS) -> bool {
     let Some(token) = crate::sys::procs::shell_pid().and_then(crate::sys::procs::shell_token) else { return false };
@@ -374,6 +392,17 @@ pub(crate) fn run_as_user(file: &str, args: &str, dir: &str, window: PROCESS_CRE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Com o Explorer aberto, `as_user` roda com a permissão dele e devolve a thread como estava.
+    #[test]
+    fn as_user_runs_and_reverts() {
+        if crate::sys::procs::shell_pid().is_none() {
+            return;
+        }
+        assert_eq!(as_user(|| 7), Some(7));
+        assert_eq!(as_user(|| std::fs::write(std::env::temp_dir().join(format!("prisma_as_user_{}", std::process::id())), "x").is_ok()), Some(true));
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!("prisma_as_user_{}", std::process::id())));
+    }
 
     #[test]
     fn ps_quote_doubles_every_kind_of_single_quote() {
