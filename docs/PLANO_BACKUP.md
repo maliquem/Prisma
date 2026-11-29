@@ -15,8 +15,8 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 
 ### 1.1 Pendentes (dela)
 - Cliente OAuth: ela cria o projeto no Google Cloud (seção 2). Sem ele nada fala com o Drive.
-- Limite de apagar por rodada: proposto mais de 50 arquivos ou mais de 10% da pasta → para e pergunta; sem
-  resposta ainda (vale o proposto até ela mudar; ajustável na tela).
+- Decidido (decisão dela, 2026-11-29: "Pode ficar"): limite de apagar por rodada = mais de 50 arquivos ou mais de
+  10% da pasta → para e pergunta; ajustável na tela.
 - Decidido: streaming numa pasta própria "Prisma Drive" (decisão dela, 2026-11-28), depois do estudo (5.3).
 
 ### 1.2 Tomadas (pedido dela, brief de 2026-11-28)
