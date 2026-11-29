@@ -3491,6 +3491,7 @@ Quer apagar do Drive o que já está lá?	Delete from Drive what is already ther
 {} arquivos desmarcados já estão no Drive ({}). Sim manda para a lixeira do Drive. Os do PC ficam.	{} unchecked files are already on Drive ({}). Yes moves them to the Drive trash. The PC copies stay.
 Antes de ligar a regra	Before turning the rule on
 Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.	With the rule on, the next run sends this to the trash. Above the per-run limit, Prisma still asks first.
+Com a regra ligada, a próxima rodada manda isto para a lixeira sem perguntar de novo: não há limite por rodada.	With the rule on, the next run sends this to the trash without asking again: there is no per-run limit.
 Apagar parou no limite da rodada	Deletion stopped at the per-run limit
 Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.	Nothing was deleted. “Don't delete” leaves these files where they are and doesn't ask about them again.
 Simulando…	Simulating…
@@ -3512,7 +3513,7 @@ Baixar o que só está no Drive ou mudou lá	Download what is Drive only or chan
 O que é apagado vai para a lixeira do Drive ou do Windows.	Deleted items go to the Drive trash or the Windows Recycle Bin.
 Perguntar antes de apagar muitos arquivos	Ask before deleting many files
 Quando uma rodada for apagar mais que:	When a run would delete more than:
-Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	No limit: deleted items go straight to the trash, including those awaiting your answer. Applies to all folders.
+Sem limite: a próxima rodada manda o apagado direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	No limit: the next run sends deletions straight to the trash, including those awaiting your answer. Applies to all folders.
 % da pasta	% of folder
 0 desliga essa parte. Vale para todas as pastas.	0 turns that part off. Applies to all folders.
 Sincronizando: {} de {} arquivos	Syncing: {} of {} files

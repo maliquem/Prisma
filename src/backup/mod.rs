@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub use plan::{Item, Rules, Sim, Status, DEFAULT_EXCL};
+pub use plan::{inside, join, Item, Rules, Sim, Status, DEFAULT_EXCL};
 pub use run::Progress;
 pub use schedule::Schedule;
 
@@ -124,7 +124,8 @@ pub fn folders() -> Vec<Folder> {
     engine().folders.lock().unwrap().clone()
 }
 
-fn same_or_inside(a: &Path, b: &Path) -> bool {
+/// Uma é a outra, ou está dentro dela (a tela recusa antes de abrir a árvore).
+pub fn same_or_inside(a: &Path, b: &Path) -> bool {
     let low = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
     let (a, b) = (low(a), low(b));
     a.starts_with(&b) || b.starts_with(&a)

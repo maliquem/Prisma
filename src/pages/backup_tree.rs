@@ -10,6 +10,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
 
 use super::*;
+use crate::backup::{inside, join};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::ui::a11y::Role;
@@ -61,19 +62,6 @@ enum Row<'a> {
     Note(usize, &'static str),
 }
 
-fn join(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}\\{name}")
-    }
-}
-
-/// `a` é `b` ou está dentro dele (os dois já em minúsculas).
-fn within(a: &str, b: &str) -> bool {
-    a.strip_prefix(b).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
-}
-
 /// A entrada ancorada em minúsculas, sem a `\` da frente; None: é um padrão de nome.
 fn anchored(e: &str) -> Option<String> {
     e.strip_prefix('\\').map(str::to_lowercase)
@@ -83,10 +71,10 @@ pub fn mark(excl: &[String], rel: &str) -> Mark {
     let rel = rel.to_lowercase();
     let mut part = false;
     for e in excl.iter().filter_map(|e| anchored(e)) {
-        if within(&rel, &e) {
+        if inside(&rel, &e) {
             return Mark::Off;
         }
-        part |= within(&e, &rel);
+        part |= inside(&e, &rel);
     }
     if part {
         Mark::Part
@@ -117,7 +105,7 @@ pub fn count_text(excl: &[String]) -> String {
 /// Tira as entradas de `rel` e de tudo dentro dele.
 fn clear_under(excl: &mut Vec<String>, rel: &str) {
     let rel = rel.to_lowercase();
-    excl.retain(|e| !anchored(e).is_some_and(|e| within(&e, &rel)));
+    excl.retain(|e| !anchored(e).is_some_and(|e| inside(&e, &rel)));
 }
 
 /// Clique na caixa de `rel`. `names` dá o que há numa pasta já lida (só é chamada nas de cima de `rel`).
@@ -130,10 +118,10 @@ fn toggle(excl: &mut Vec<String>, rel: &str, names: impl Fn(&str) -> Vec<String>
         Mark::Off => {
             let low = rel.to_lowercase();
             // A pasta desmarcada mais alta acima de `rel` (None: a entrada é do próprio item).
-            let top = excl.iter().filter_map(|e| anchored(e)).filter(|e| *e != low && within(&low, e)).map(|e| e.matches('\\').count() + 1).min();
+            let top = excl.iter().filter_map(|e| anchored(e)).filter(|e| *e != low && inside(&low, e)).map(|e| e.matches('\\').count() + 1).min();
             clear_under(excl, rel);
             let Some(top) = top else { return };
-            excl.retain(|e| !anchored(e).is_some_and(|e| within(&low, &e)));
+            excl.retain(|e| !anchored(e).is_some_and(|e| inside(&low, &e)));
             let parts: Vec<&str> = rel.split('\\').collect();
             for depth in top..parts.len() {
                 let dir = parts[..depth].join("\\");

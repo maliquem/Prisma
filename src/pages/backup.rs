@@ -134,7 +134,7 @@ pub fn picked(app: &mut App, kind: usize, path: &str) {
             Ok(()) => app.toast.info("Cliente importado"),
             Err(why) => app.toast.info(why),
         }
-    } else if backup::folders().iter().any(|f| overlaps(&f.root, path)) {
+    } else if backup::folders().iter().any(|f| backup::same_or_inside(&f.root, path)) {
         // A mesma recusa de `backup::add`, antes de a pessoa escolher na árvore à toa.
         app.toast.info("essa pasta já está no backup, ou dentro de outra que está");
     } else {
@@ -142,13 +142,6 @@ pub fn picked(app: &mut App, kind: usize, path: &str) {
         app.bk.tree = Some(Tree::new(None, path.to_path_buf(), excl));
     }
     app.bk.stale();
-}
-
-/// Uma é a outra, ou está dentro dela.
-fn overlaps(a: &Path, b: &Path) -> bool {
-    let low = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    let (a, b) = (low(a), low(b));
-    a.starts_with(&b) || b.starts_with(&a)
 }
 
 /// Grava o que a árvore deixou marcado; pasta nova entra no backup agora.
@@ -236,8 +229,14 @@ fn removal(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.card(a);
     let x = a.x + 20.0;
     let w = a.w - 40.0;
+    let asks = d.ask_limit && d.limit != (0, 0);
     let (title, why) = if rules.is_some() {
-        ("Antes de ligar a regra", "Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.")
+        let why = if asks {
+            "Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes."
+        } else {
+            "Com a regra ligada, a próxima rodada manda isto para a lixeira sem perguntar de novo: não há limite por rodada."
+        };
+        ("Antes de ligar a regra", why)
     } else {
         ("Apagar parou no limite da rodada", "Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.")
     };
@@ -666,7 +665,7 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         ui.c.text(rect(x, y + 84.0, w, 18.0), "0 desliga essa parte. Vale para todas as pastas.", 12.0, MUTED, Align::Left, Weight::Regular);
         y += 114.0;
     } else {
-        ui.c.text_wrap(rect(x, y, w, 52.0), "Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.", 12.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(x, y, w, 52.0), "Sem limite: a próxima rodada manda o apagado direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.", 12.0, MUTED, Weight::Regular);
         y += 56.0;
     }
 
@@ -912,8 +911,8 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
 }
 
 /// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`, `backup-tree`, `backup-tree-add`,
-/// `backup-rules-off`, `backup-rules-max`, `backup-held`, `backup-wait`, `backup-sim`, `backup-sim-empty`,
-/// `backup-purge`): estado inventado.
+/// `backup-rules-off`, `backup-rules-max`, `backup-held`, `backup-wait`, `backup-sim`, `backup-sim-off`,
+/// `backup-sim-empty`, `backup-purge`): estado inventado.
 #[cfg(debug_assertions)]
 pub fn test_fill(d: &mut Data, page: &str) {
     let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now() };
@@ -958,7 +957,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
     };
     d.tree = page.starts_with("backup-tree").then_some(tree);
     d.limit = if page == "backup-rules-max" { (10_000, 100) } else { (50, 10) };
-    d.ask_limit = page != "backup-rules-off";
+    d.ask_limit = !page.ends_with("-off");
     let list = |dir: &str, n: u32| (1..=n).map(|i| format!("{dir}\\foto {i:03}.jpg")).collect::<Vec<_>>();
     let mut held = Sim { trash_drive: list("Viagem", 64), trash_pc: list("Antigos", 3), download: Vec::new() };
     held.trash_drive.insert(0, "Contratos\\2026\\um nome de arquivo bem comprido para ver onde ele é cortado na lista, versão final assinada.pdf".into());
@@ -967,7 +966,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
     }
     d.removal = match page {
         "backup-wait" => Some(Removal { id: 1, rules: None, rx: None, sim: None }),
-        "backup-sim" => Some(Removal { id: 1, rules: Some(Rules { del_remote: true, ..Rules::default() }), rx: None, sim: Some(held) }),
+        "backup-sim" | "backup-sim-off" => Some(Removal { id: 1, rules: Some(Rules { del_remote: true, ..Rules::default() }), rx: None, sim: Some(held) }),
         "backup-sim-empty" => Some(Removal { id: 1, rules: Some(Rules { del_local: true, ..Rules::default() }), rx: None, sim: Some(Sim::default()) }),
         _ => None,
     };

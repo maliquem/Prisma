@@ -3485,6 +3485,7 @@ Quer apagar do Drive o que já está lá?	¿Eliminar de Drive lo que ya está al
 {} arquivos desmarcados já estão no Drive ({}). Sim manda para a lixeira do Drive. Os do PC ficam.	{} archivos desmarcados ya están en Drive ({}). Sí los envía a la papelera de Drive. Los del PC se quedan.
 Antes de ligar a regra	Antes de activar la regla
 Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.	Con la regla activada, la próxima ejecución envía esto a la papelera. Por encima del límite por ejecución, Prisma sigue preguntando antes.
+Com a regra ligada, a próxima rodada manda isto para a lixeira sem perguntar de novo: não há limite por rodada.	Con la regla activada, la próxima ejecución envía esto a la papelera sin volver a preguntar: no hay límite por ejecución.
 Apagar parou no limite da rodada	Borrado detenido: límite por ejecución
 Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.	No se eliminó nada. “No eliminar” deja estos archivos donde están y no vuelve a preguntar por ellos.
 Simulando…	Simulando…
@@ -3506,7 +3507,7 @@ Baixar o que só está no Drive ou mudou lá	Descargar lo solo en Drive o cambia
 O que é apagado vai para a lixeira do Drive ou do Windows.	Lo que se borra va a la papelera de Drive o de Windows.
 Perguntar antes de apagar muitos arquivos	Preguntar antes de borrar muchos archivos
 Quando uma rodada for apagar mais que:	Si una ejecución va a borrar más de:
-Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	Sin límite: lo borrado va directo a la papelera, también lo que espera tu respuesta. Vale para todas las carpetas.
+Sem limite: a próxima rodada manda o apagado direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	Sin límite: la próxima ejecución envía lo borrado directo a la papelera, también lo que espera tu respuesta. Vale para todas las carpetas.
 % da pasta	% de la carpeta
 0 desliga essa parte. Vale para todas as pastas.	0 desactiva esa parte. Vale para todas las carpetas.
 Sincronizando: {} de {} arquivos	Sincronizando: {} de {} archivos

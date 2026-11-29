@@ -3485,6 +3485,7 @@ Quer apagar do Drive o que já está lá?	Удалить с Drive то, что �
 {} arquivos desmarcados já estão no Drive ({}). Sim manda para a lixeira do Drive. Os do PC ficam.	Файлы без отметки уже на Drive: {} ({}). «Да» отправит их в корзину Drive. Файлы на ПК останутся.
 Antes de ligar a regra	Перед включением правила
 Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.	Если включить правило, следующий запуск отправит это в корзину. Сверх лимита за запуск Prisma всё равно сначала спросит.
+Com a regra ligada, a próxima rodada manda isto para a lixeira sem perguntar de novo: não há limite por rodada.	Если включить правило, следующий запуск отправит это в корзину без повторного вопроса: лимита за запуск нет.
 Apagar parou no limite da rodada	Удаление остановлено: лимит за запуск
 Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.	Ничего не удалено. «Не удалять» оставляет эти файлы на месте и больше о них не спрашивает.
 Simulando…	Симуляция…
@@ -3506,7 +3507,7 @@ Baixar o que só está no Drive ou mudou lá	Скачивать то, что т�
 O que é apagado vai para a lixeira do Drive ou do Windows.	Удалённое попадает в корзину Drive или Windows.
 Perguntar antes de apagar muitos arquivos	Спрашивать перед массовым удалением
 Quando uma rodada for apagar mais que:	Если за запуск удаляется больше:
-Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	Без лимита: удаляемое идёт сразу в корзину, даже то, что ждёт вашего ответа. Для всех папок.
+Sem limite: a próxima rodada manda o apagado direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	Без лимита: следующий запуск отправит удалённое сразу в корзину, даже то, что ждёт вашего ответа. Для всех папок.
 % da pasta	% папки
 0 desliga essa parte. Vale para todas as pastas.	0 отключает это условие. Действует для всех папок.
 Sincronizando: {} de {} arquivos	Синхронизация: {} из {} файлов

@@ -3485,6 +3485,7 @@ Quer apagar do Drive o que já está lá?	要从 Drive 删除已在那里的内�
 {} arquivos desmarcados já estão no Drive ({}). Sim manda para a lixeira do Drive. Os do PC ficam.	{} 个未勾选的文件已在 Drive 上（{}）。选“是”会将它们移到 Drive 回收站。电脑上的文件保留。
 Antes de ligar a regra	开启规则之前
 Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes.	开启该规则后，下次运行会将这些内容移到回收站。超过单次运行上限时，Prisma 仍会先询问。
+Com a regra ligada, a próxima rodada manda isto para a lixeira sem perguntar de novo: não há limite por rodada.	开启该规则后，下次运行会将这些内容移到回收站且不再询问：没有单次运行上限。
 Apagar parou no limite da rodada	删除已因单次运行上限而停止
 Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.	尚未删除任何内容。“不删除”会让这些文件留在原处，且不再就它们询问。
 Simulando…	正在模拟…
@@ -3506,7 +3507,7 @@ Baixar o que só está no Drive ou mudou lá	下载仅在 Drive 或在那里更�
 O que é apagado vai para a lixeira do Drive ou do Windows.	删除的内容会进入 Drive 或 Windows 的回收站。
 Perguntar antes de apagar muitos arquivos	删除大量文件前先询问
 Quando uma rodada for apagar mais que:	单次运行要删除的数量超过：
-Sem limite: o que for apagado vai direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	无限制：删除的内容直接进入回收站，包括正在等待你答复的内容。适用于所有文件夹。
+Sem limite: a próxima rodada manda o apagado direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.	无限制：下次运行会将删除的内容直接移到回收站，包括正在等待你答复的内容。适用于所有文件夹。
 % da pasta	% 的文件夹
 0 desliga essa parte. Vale para todas as pastas.	0 表示关闭该项。适用于所有文件夹。
 Sincronizando: {} de {} arquivos	正在同步：{} / {} 个文件
