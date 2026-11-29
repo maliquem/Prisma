@@ -274,7 +274,7 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - Pedidos iguais (backup, sync, ligar) do mesmo jogo, esperando na fila, viram o mesmo trabalho; o que já está
     rodando não junta (o save pode ter mudado de novo); restaurar e editar nunca juntam.
   - `SaveConfig {target?, on?, keep?, steam_mode?}` → `SaveConfig {pc, keep_default, steam_mode_default, on, keep,
-    steam_mode, steam_cloud_off, job}`. Sem `target`: o geral. `keep: 0` num jogo volta ao geral; teto 1000.
+    steam_mode, steam_cloud_off, job, steam_back?}`. Sem `target`: o geral. `keep: 0` num jogo volta ao geral; teto 1000.
     `keep` vale em todos os PCs (no Drive): a resposta já traz o valor novo e `job` é o trabalho que o grava
     (~3 s); sem login, muda só neste PC até a próxima leitura. Os PCs leem o N no backup, na restauração e no
     `SaveSlots`; o `SaveConfig` mostra o último lido (abrir a tela com `SaveSlots` antes).
@@ -291,6 +291,9 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
     não tem e a nuvem da Steam guarda. A Steam os baixa de volta, sem aviso, ao abrir o jogo com a nuvem
     ligada. Avise ("a Steam vai trazer de volta: save_r0.sav") e ofereça trocar o jogo para `launcher_only`
     antes de abrir a Steam (a nuvem segue desligada e eles não voltam). Mantendo `together`, eles voltam.
+  - `SaveConfig.steam_back = [rel]` (ausente = nada): a troca religa a nuvem de um jogo com ela desligada pelo
+    Prisma (volta a `together`, ou desliga o backup) e a nuvem tem arquivos que faltam na pasta do save; a
+    Steam os traz de volta. Num jogo, só os nomes; na troca geral, `"<jogo>: <arquivo>"`. Mesmo aviso.
   - Sem login: `Failed {no_login}` na hora, sem trabalho.
   - `reason` é detalhe em português, para o log; o Launcher mostra o texto dele pelo `code`.
   - Códigos (`prisma_link::fail`): `no_login`, `drive`, `not_found` (sem save neste PC, ou o slot sumiu),

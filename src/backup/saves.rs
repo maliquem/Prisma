@@ -1255,7 +1255,7 @@ impl Saves {
                 on_now = e.on;
             }
         }
-        let reply = Reply::SaveConfig {
+        let mut reply = Reply::SaveConfig {
             pc: self.pc.clone(),
             keep_default: c.keep,
             steam_mode_default: c.steam_mode,
@@ -1264,9 +1264,17 @@ impl Saves {
             steam_mode: mode_now,
             steam_cloud_off: steam_off,
             job: 0,
+            steam_back: Vec::new(),
         };
         drop(c);
         self.save_cfg();
+        // A nuvem vai religar: o que ela tem e falta aqui volta sem aviso (PLANO 5.5.4).
+        if let (Reply::SaveConfig { steam_back, .. }, Some(Job::Align(list))) = (&mut reply, &job) {
+            let off = |g: &SaveGame| self.cfg.lock().unwrap().games.get(&g.name).is_some_and(|c| c.steam_off);
+            for g in list.iter().filter(|g| off(g) && !self.want_off(g)) {
+                steam_back.extend(cloud_missing(g).into_iter().map(|f| if target.is_some() { f } else { format!("{}: {f}", g.name) }));
+            }
+        }
         (reply, job)
     }
 
@@ -1419,9 +1427,20 @@ fn steam_cloud(appid: u32, on: bool) -> Res<()> {
     Ok(())
 }
 
-/// Dos arquivos que a restauração tirou, os que a nuvem da Steam guarda (`remotecache.vdf` de alguma conta):
-/// ela os traz de volta ao abrir o jogo (testado com o Divinum, PLANO 5.5.4).
+/// Dos arquivos que a restauração tirou, os que a nuvem da Steam guarda: ela os traz de volta ao abrir o
+/// jogo (testado com o Divinum, PLANO 5.5.4).
 fn steam_back(appid: u32, gone: &[LocalFile]) -> Vec<String> {
+    in_cloud(&cloud_list(appid), gone)
+}
+
+/// Arquivos que a nuvem da Steam do jogo tem e a pasta do save daqui não: ao religar a nuvem, ela os baixa.
+fn cloud_missing(g: &SaveGame) -> Vec<String> {
+    let dirs: Vec<PathBuf> = g.paths.iter().filter_map(|p| spot(p, g)).map(|s| s.dir().to_path_buf()).collect();
+    missing(&cloud_list(g.steam_appid), &dirs)
+}
+
+/// Os arquivos na nuvem da Steam do app, pelo `remotecache.vdf` de cada conta deste PC.
+fn cloud_list(appid: u32) -> Vec<String> {
     let Some(root) = var("<steam-folder>", &SaveGame::default()) else { return Vec::new() };
     let mut names = Vec::new();
     for acc in std::fs::read_dir(Path::new(&root).join("userdata")).into_iter().flatten().flatten() {
@@ -1429,21 +1448,28 @@ fn steam_back(appid: u32, gone: &[LocalFile]) -> Vec<String> {
             names.extend(cloud_names(&t));
         }
     }
-    in_cloud(&names, gone)
+    names
 }
 
-/// Os arquivos de `remotecache.vdf`: as chaves de bloco no primeiro nível (`"pasta/arquivo" { ... }`).
+/// Os arquivos de `remotecache.vdf`: as chaves de bloco no primeiro nível (`"pasta/arquivo" { ... }`), menos
+/// os que saíram da nuvem (`persiststate` 1, esquecido, ou 2, apagado).
 fn cloud_names(vdf: &str) -> Vec<String> {
-    let (mut depth, mut key, mut out) = (0, None::<String>, Vec::new());
+    let (mut depth, mut key, mut cur, mut out) = (0, None::<String>, None::<String>, Vec::new());
     for line in vdf.lines().map(str::trim) {
         match line {
             "{" => {
                 if depth == 1 {
-                    out.extend(key.take());
+                    cur = key.take();
                 }
                 depth += 1;
             }
-            "}" => depth -= 1,
+            "}" => {
+                depth -= 1;
+                if depth == 1 {
+                    out.extend(cur.take());
+                }
+            }
+            _ if depth == 2 && line.starts_with("\"persiststate\"") && !line.ends_with("\"0\"") => cur = None,
             _ => key = (line.len() > 2 && line.starts_with('"') && line.ends_with('"') && line.matches('"').count() == 2).then(|| line[1..line.len() - 1].to_string()),
         }
     }
@@ -1453,7 +1479,26 @@ fn cloud_names(vdf: &str) -> Vec<String> {
 /// `rel` dos arquivos cujo caminho termina no nome da nuvem (ela usa `/` e uma raiz como LocalLow).
 fn in_cloud(names: &[String], gone: &[LocalFile]) -> Vec<String> {
     let ends: Vec<String> = names.iter().map(|n| format!("\\{}", n.replace('/', "\\").to_lowercase())).collect();
-    gone.iter().filter(|f| ends.iter().any(|e| f.abs.display().to_string().to_lowercase().ends_with(e.as_str()))).map(|f| f.rel.clone()).collect()
+    let mut out: Vec<String> = gone.iter().filter(|f| ends.iter().any(|e| f.abs.display().to_string().to_lowercase().ends_with(e.as_str()))).map(|f| f.rel.clone()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Nomes da nuvem cuja pasta é uma das `dirs` e que não existem nela.
+fn missing(names: &[String], dirs: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = names
+        .iter()
+        .filter_map(|n| {
+            let (dir, file) = n.rsplit_once('/')?;
+            let tail = format!("\\{}", dir.replace('/', "\\").to_lowercase());
+            let d = dirs.iter().find(|d| d.display().to_string().to_lowercase().trim_end_matches('\\').ends_with(&tail))?;
+            (!d.join(file).exists()).then(|| file.to_string())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn set_cloud_file(p: &Path, appid: u32, on: bool) -> Res<()> {
@@ -2094,9 +2139,20 @@ mod tests {
     #[test]
     fn nuvem_da_steam_traz_de_volta() {
         let vdf = "\"1148130\"\n{\n\t\"ChangeNumber\"\t\t\"12\"\n\t\"Sigil Games/Divinum/save_r0.sav\"\n\t{\n\t\t\"root\"\t\t\"12\"\n\t}\n\t\"Sigil Games/Divinum/save_r4.sav\"\n\t{\n\t\t\"root\"\t\t\"12\"\n\t}\n}\n";
-        let names = cloud_names(vdf);
+        // Apagado da nuvem (`persiststate` 2): não volta.
+        let vdf = vdf.replace("}\n}\n", "}\n\t\"Sigil Games/Divinum/velho.sav\"\n\t{\n\t\t\"persiststate\"\t\t\"2\"\n\t}\n}\n");
+        let names = cloud_names(&vdf);
         assert_eq!(names, ["Sigil Games/Divinum/save_r0.sav", "Sigil Games/Divinum/save_r4.sav"]);
         let f = |rel: &str| LocalFile { root: 0, rel: rel.into(), abs: PathBuf::from(format!(r"\\?\C:\U\AppData\LocalLow\Sigil Games\Divinum\{rel}")), size: 1, mtime: 0, sha: String::new() };
-        assert_eq!(in_cloud(&names, &[f("SAVE_R0.sav"), f("save_r0.sav.bak"), f("Player.log")]), ["SAVE_R0.sav"]);
+        // Duas raízes cobrindo o mesmo arquivo: um aviso só.
+        assert_eq!(in_cloud(&names, &[f("SAVE_R0.sav"), f("SAVE_R0.sav"), f("save_r0.sav.bak"), f("Player.log")]), ["SAVE_R0.sav"]);
+        // Ao religar: o que a nuvem tem e falta na pasta.
+        let base = std::env::temp_dir().join(format!("prisma-saves-missing-{}", std::process::id()));
+        let dir = base.join("Sigil Games").join("Divinum");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("save_r4.sav"), b"1").unwrap();
+        assert_eq!(missing(&names, &[dir.clone()]), ["save_r0.sav"]);
+        assert!(missing(&names, &[base.join("Outro")]).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

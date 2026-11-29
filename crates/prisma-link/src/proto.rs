@@ -795,6 +795,11 @@ pub enum Reply {
         /// 0 sem trabalho.
         #[serde(default)]
         job: u64,
+        /// A troca religa a nuvem da Steam (volta a `together`, ou desliga o backup em `launcher_only`): arquivos
+        /// que ela tem e a pasta do save daqui não; ela os baixa sem aviso ao abrir. Com `target`, relativos à
+        /// pasta; sem (troca do geral), `<jogo>: <arquivo>`. Avise; ausente = nada.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steam_back: Vec<String>,
     },
     /// Aviso, sem pedido (só depois de `Request::Watch`): uma opção do jogo `exe` (o nome do .exe)
     /// mudou no Prisma; peça o `Options` de novo. Quem não conhece lê como `Unknown` e pula.
