@@ -1653,13 +1653,30 @@ pub fn run_test(action: &str) -> i32 {
         return (!ok) as i32;
     }
     let s = Saves::new(root.join(&pc).join("estado"), &["Prisma Backup Teste", "Game Saves"], &pc);
-    let game = SaveGame { name: "Jogo Falso".into(), paths: vec!["<path-to-game>\\save".into()], install_dir: root.join(&pc).join("jogo").display().to_string(), steam_appid: 0 };
+    let mut game = SaveGame { name: "Jogo Falso".into(), paths: vec!["<path-to-game>\\save".into()], install_dir: root.join(&pc).join("jogo").display().to_string(), steam_appid: 0 };
+    // Jogo de verdade (teste da nuvem da Steam): `--saves-game=<nome>|<caminho>|<instalação>|<appid>`.
+    if let Some(v) = arg("--saves-game=") {
+        let p: Vec<&str> = v.split('|').collect();
+        let at = |i: usize| p.get(i).unwrap_or(&"").to_string();
+        game = SaveGame { name: at(0), paths: vec![at(1)], install_dir: at(2), steam_appid: at(3).parse().unwrap_or(0) };
+    }
+    // Como o trabalhador: acerta a nuvem da Steam antes de cada trabalho.
+    s.relink();
     let emu = SaveEmulator { name: "Emulador Falso".into(), saves: root.join(&pc).join("emu").join("saves").display().to_string(), states: root.join(&pc).join("emu").join("states").display().to_string(), version: arg("--saves-emu-version=").unwrap_or_default() };
     let st = match action {
         "backup" => run(&s, &d, Job::Backup(SaveTarget::Game(game))),
         "sync" => run(&s, &d, Job::Sync(SaveTarget::Game(game))),
         "emu-backup" => run(&s, &d, Job::Backup(SaveTarget::Emulator(emu))),
         "emu-sync" => run(&s, &d, Job::Sync(SaveTarget::Emulator(emu))),
+        // `enable=<together|launcher>` liga o backup no modo; `mode=<...>` só troca o modo (Align).
+        a if a.starts_with("enable=") || a.starts_with("mode=") => {
+            let (k, m) = a.split_once('=').unwrap_or_default();
+            let m = if m == "launcher" { SteamMode::LauncherOnly } else { SteamMode::Together };
+            match s.config(Some(&SaveTarget::Game(game)), (k == "enable").then_some(true), None, Some(m)).1 {
+                Some(job) => run(&s, &d, job),
+                None => SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None },
+            }
+        }
         "slots" => match s.list_slots(&d, &game.name) {
             Ok(v) => {
                 report(format!("slots={} {}", v.len(), v.iter().map(|x| format!("[{}{}{}{}{}]", x.name, if x.same_as_local { " =local" } else { "" }, if x.before_restore { " antes" } else { "" }, if x.pinned { " fixo" } else { "" }, x.label.as_ref().map(|l| format!(" \"{l}\"")).unwrap_or_default())).collect::<Vec<_>>().join(" ")));

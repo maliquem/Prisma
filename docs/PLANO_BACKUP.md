@@ -221,9 +221,17 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - Regra única (`want_off`): nuvem desligada só com backup ligado em `launcher_only`. Antes de cada trabalho,
     com a Steam fechada, o Prisma acerta todo jogo fora dela (religa depois de restaurar ou de desligar o backup;
     refaz a troca de modo que falhou com a Steam aberta).
-  - Risco a testar com jogo real: a Steam, ao religar, pode mostrar o aviso de conflito em vez de subir o
-    restaurado. Como a nuvem só desliga com a Steam fechada e religa no próximo trabalho (em geral o `SaveSync`
-    antes de abrir), ela pode ficar desligada pouco tempo; ninguém mediu se isso basta.
+  - Testado com jogo real (Divinum, appid 1148130, 2026-11-29; `--saves-game=` e `enable=`/`mode=` no
+    `--test-saves`). Nenhum caso mostrou aviso de conflito.
+    - A Steam lê o `cloudenabled` que o Prisma grava: em Propriedades a nuvem aparece desligada, e o save novo
+      fica só no PC (`last_sync_state` `changeslocally`).
+    - Restaurar em `together` um slot que troca o conteúdo de um arquivo: fica o restaurado, e a Steam o sobe
+      ao abrir o jogo.
+    - Align (`launcher_only` e de volta a `together`): fica o save feito com a nuvem desligada, e a Steam o
+      sobe.
+    - Falha: restaurar um slot que NÃO tem um arquivo que a nuvem tem (`save_r0.sav` criado depois do slot).
+      A Steam o traz de volta sem aviso ao abrir o jogo, e a restauração fica pela metade. A Steam toma
+      arquivo ausente por "baixar", não por "apagado". Sem correção ainda: decisão dela.
 
 #### 5.5.5 Divisão Prisma × Launcher
 - Prisma: motor do Drive, login, slots, comparação entre PCs, restaurar, aba "Saves" na página Backup.
