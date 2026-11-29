@@ -5,8 +5,10 @@ Estado (2026-11-28): motor da fase 1 (35035d3, 8e1ce68; medidas na seção 3) e 
 `src/pages/backup.rs`, branch `claude/charming-newton-36ee9d`) feitos; a tela não foi testada contra o Drive. Estudo do cfapi
 juntado (`docs/estudo-streaming-cfapi.md`). App do Google publicado em produção (2026-11-28; domínio: `maliquem.github.io/Prisma/`, política em
 `docs/privacy.html`, já na master em 5c13328).
-Próximo passo: juntar a tela, fazer o build para ela testar (pasta de teste) e esperar a aprovação.
-Fase S (saves de jogos, 5.5): decisões 5.5.9 tomadas; filha S1 aberta.
+Próximo passo: fase 2 + árvore de seleção (5.2, ordem dela 2026-11-29): filha F2 (motor, Opus) e filha T
+(tela, Sonnet) em paralelo; T faz a árvore e, depois de F2 pronta, a tela da fase 2. Junta quando as duas (e S1)
+terminarem. Build da tela da fase 1 ainda sem a aprovação dela.
+Fase S (saves de jogos, 5.5): S1 feita (8e21170, d901c90), falta medir 5.5.6 (segundo login dela).
 Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-api.md` e `pesquisa-cfapi.md`.
 
 ## 1. Decisões
@@ -140,12 +142,34 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
   pico de RAM fica na meta de 4.2 (medir o working set de pico).
   Cumprido em 2026-11-28 (seção 3), com os grandes numa rodada à parte depois da correção do 308.
 
-### 5.2 Fase 2: apagar e baixar
+### 5.2 Fase 2: apagar e baixar + árvore de seleção
 - `changes.list` com cursor guardado; índice remoto.
-- Regras: apagou no PC → Drive (lixeira), apagou no Drive → PC (lixeira do Windows), baixar só no Drive.
+- Regras (`Rules.del_remote`, `del_local`, `download`, hoje ocultas): apagou no PC → Drive (lixeira, arquivo por
+  arquivo: pasta grande dá 403, seção 3), apagou no Drive → PC (lixeira do Windows), baixar só no Drive.
 - Simulação obrigatória ao ligar regra de apagar: lista do que sairia, ela confirma.
-- Limite por rodada (1.1); renomear sem reenviar; conflitos; nomes inválidos.
+- Limite por rodada (1.1); renomear sem reenviar; conflitos; nomes inválidos (4.3).
 
+#### 5.2.1 Árvore de seleção (pedido dela, 2026-11-29, por voz, confirmado)
+- Ao adicionar uma pasta (e depois, a qualquer hora), tela com a árvore completa: abre subpastas até o fim,
+  marca e desmarca qualquer pasta ou arquivo.
+- Desmarcar = ignorar (como `.gitignore`): pasta desmarcada sai inteira; dentro de pasta marcada, dá para
+  desmarcar só alguns itens.
+- Item novo que aparecer dentro de pasta marcada entra sozinho ("Entra sim").
+- Regras da pasta valem junto com a seleção. Seleção e regras editáveis a qualquer hora; valem na próxima rodada.
+- Marcou algo que estava fora: sobe na próxima rodada.
+- Desmarcou algo que já está no Drive: para de subir e pergunta "Quer apagar do Drive o que já está lá?" (Sim/Não);
+  só apaga com o Sim (lixeira do Drive).
+
+#### 5.2.2 Contrato entre motor (F2) e tela (T)
+- Seleção = entradas de `excl` (via `set_excl`) que começam com `\`: caminho relativo ancorado na raiz da pasta
+  (`\Sub\Pasta`, `\Subrq.txt`), sem diferenciar maiúsculas; tira o item e tudo abaixo dele. Entradas sem `\`
+  seguem como padrão de nome (glob, `plan::excluded`). F2 faz o casamento em `plan::excluded`; T só grava.
+- `pub fn remote_under(id: u32, rels: &[String]) -> (u64, u64)`: arquivos e bytes que o Prisma já enviou sob
+  esses caminhos (pelo índice). `pub fn trash_remote(id: u32, rels: &[String])`: manda para a lixeira do Drive,
+  arquivo por arquivo, em segundo plano; progresso pelo `snapshot()`.
+- Fase 2: `pub fn simulate(id: u32, rules: Rules) -> Sim` (`Sim { trash_drive, trash_pc, download: Vec<String> }`);
+  limite: `set_delete_limit(files: u32, pct: u8)`; rodada que passa do limite para com estado "esperando
+  confirmação" no `snapshot()` e `confirm_deletes(id, bool)`. F2 pode ajustar nomes; anota aqui o que mudar.
 ### 5.3 Fase 3: streaming (cfapi), só depois do estudo
 - Estado (2026-11-28): estudo feito, viável sem MSIX e sem admin; recomendação fazer depois da fase 2. Regras e
   números em `docs/estudo-streaming-cfapi.md` (seções 6 e 2); protótipo em `tools/cfapi-proto/`.
@@ -249,7 +273,8 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
 - A, Opus alto: `backup/` inteiro (motor, http, oauth, índice, varredura, plano, threads) + `--test-backup`.
 - B, Sonnet alto, depois de A juntada: `pages/backup.rs`, entrada na barra (`NAV`, `pages/mod.rs`), `res/*.tsv`,
   `docs/guide/GUIDE.md` e `GUIA.md`, `CHANGELOG.md`.
-- Fase 2: uma filha Opus alto (motor) e a tela na mesma filha se for pequena.
+- Fase 2 (2026-11-29): F2, Opus alto, `src/backup/*` (motor, contrato 5.2.2); T, Sonnet alto, `src/pages/backup.rs`,
+  `res/*.tsv`, guias, CHANGELOG (árvore primeiro; tela da fase 2 depois de juntar F2 no branch dela).
 - Fase 3: estudo em filha Opus alto; código só depois da decisão dela.
 - Cada filha atualiza `docs/MAPA.md` no próprio commit e o estado aqui.
 
