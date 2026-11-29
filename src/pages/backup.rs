@@ -1,6 +1,7 @@
 //! Backup: envia as pastas escolhidas para o Google Drive. O motor é `crate::backup`, nas threads dele;
 //! a página só mostra o estado e pede mudanças.
 
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -11,6 +12,7 @@ use crate::backup::{self, Folder, FolderView, Item, Rules, Schedule, Snapshot, S
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::sys::copylist;
+use super::backup_tree::{self, Tree};
 
 /// O que a janela de escolher traz (WPARAM de `WM_PICK_BACKUP`).
 pub const PICK_FOLDER: usize = 0;
@@ -53,6 +55,8 @@ pub struct Data {
     pattern: String,
     items: Vec<Item>,
     key: Option<ListKey>,
+    /// A árvore de seleção aberta; enquanto houver, ela é a página.
+    tree: Option<Tree>,
     /// Foto de teste: estado inventado, sem tocar no motor nem no Gerenciador de Credenciais.
     test: bool,
 }
@@ -88,22 +92,54 @@ pub fn enter(app: &mut App) {
 
 /// O que veio da janela de escolher.
 pub fn picked(app: &mut App, kind: usize, path: &str) {
-    let path = std::path::Path::new(path);
+    let path = Path::new(path);
     if kind == PICK_CLIENT {
         match backup::import_client(path) {
             Ok(()) => app.toast.info("Cliente importado"),
             Err(why) => app.toast.info(why),
         }
+    } else if backup::folders().iter().any(|f| overlaps(&f.root, path)) {
+        // A mesma recusa de `backup::add`, antes de a pessoa escolher na árvore à toa.
+        app.toast.info("essa pasta já está no backup, ou dentro de outra que está");
     } else {
-        match backup::add(path) {
+        let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
+        app.bk.tree = Some(Tree::new(None, path.to_path_buf(), excl));
+    }
+    app.bk.stale();
+}
+
+/// Uma é a outra, ou está dentro dela.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    let low = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    let (a, b) = (low(a), low(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// Grava o que a árvore deixou marcado; pasta nova entra no backup agora.
+fn confirm(app: &mut App) {
+    let Some(t) = &app.bk.tree else { return };
+    let id = match t.id {
+        Some(id) => id,
+        None => match backup::add(&t.root) {
             Ok(id) => {
                 app.bk.sel = id;
                 app.bk.tab = 1;
+                id
             }
-            Err(why) => app.toast.info(why),
-        }
+            Err(why) => {
+                app.toast.info(why);
+                return;
+            }
+        },
+    };
+    if backup::folders().iter().any(|f| f.id == id && f.excl != t.excl) {
+        // Parte 2: se o que acabou de ser desmarcado já está no Drive (`backup::remote_under`), perguntar
+        // "Quer apagar do Drive o que já está lá?" e só com o Sim chamar `backup::trash_remote`.
+        // shortcut: numa pasta nova, a rodada que `add` pede pode começar com tudo marcado; sai quando o motor
+        // aceitar a seleção junto do `add`.
+        backup::set_excl(id, t.excl.clone());
     }
-    app.bk.stale();
+    app.bk.tree = None;
 }
 
 fn pick(app: &App, kind: usize) {
@@ -150,6 +186,19 @@ fn next_text(f: &Folder, next: Option<i64>) -> String {
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     app.bk.refresh();
+    if let Some(t) = &mut app.bk.tree {
+        header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", 28.0);
+        if let Some(save) = backup_tree::draw(ui, t, rect(a.x + 28.0, 88.0, a.w - 56.0, a.h - 108.0)) {
+            if save {
+                confirm(app);
+            } else {
+                app.bk.tree = None;
+            }
+            app.bk.stale();
+            ui.s.needs_redraw = true;
+        }
+        return;
+    }
     let Some(s) = app.bk.snap.clone() else { return };
     if !s.folders.iter().any(|f| f.id == app.bk.sel) {
         app.bk.sel = s.folders.first().map_or(0, |f| f.id);
@@ -225,7 +274,12 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
 fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     let x = r.x + 16.0;
     let w = r.w - 32.0;
-    ui.c.text_raw(rect(x, r.y + 14.0, w - 170.0, 36.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_raw(rect(x, r.y + 14.0, w - 330.0, 36.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
+    let files = rect(r.right() - 326.0, r.y + 14.0, 150.0, 36.0);
+    if ui.button_ex("bk-files", files, "Escolher arquivos", false, !f.absent) {
+        open_tree(app, f.id);
+    }
+    ui.tip(files, "Marcar ou desmarcar o que desta pasta vai para o Drive");
     if ui.button_ex("bk-run1", rect(r.right() - 166.0, r.y + 14.0, 150.0, 36.0), "Só esta pasta", false, !f.absent) {
         backup::run_folder(f.id);
         app.bk.stale();
@@ -290,6 +344,13 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
         ui.tip(row, &it.rel);
     }
     ui.end_scroll();
+}
+
+/// Abre a árvore de uma pasta que já está no backup.
+fn open_tree(app: &mut App, id: u32) {
+    if let Some(f) = app.bk.folders.iter().find(|f| f.id == id) {
+        app.bk.tree = Some(Tree::new(Some(id), f.root.clone(), f.excl.clone()));
+    }
 }
 
 /// A agenda da posição `kind` em `KINDS`, aproveitando o horário que `old` já tinha.
@@ -357,7 +418,7 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         Schedule::OnChange | Schedule::Manual => 0.0,
         _ => 66.0,
     };
-    ui.begin_scroll("bk-rules", area, 374.0 + chips_h + fields + f.excl.len() as f32 * 30.0);
+    ui.begin_scroll("bk-rules", area, 420.0 + chips_h + fields + (f.excl.len() - backup_tree::unchecked(&f.excl)) as f32 * 30.0);
     let mut y = area.y + 8.0;
     ui.c.text_raw(rect(x, y, w, 20.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
     y += 32.0;
@@ -435,11 +496,17 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     y += 36.0;
 
     ui.title(rect(x, y, w, 20.0), "Não enviar");
-    y += 24.0;
+    y += 28.0;
+    if ui.button_ex("bk-files2", rect(x, y, 260.0, 34.0), "Escolher arquivos e pastas", false, !v.absent) {
+        open_tree(app, f.id);
+    }
+    ui.c.text_raw(rect(x + 274.0, y, w - 274.0, 34.0), &backup_tree::count_text(&f.excl), 13.0, TEXT2, Align::Left, Weight::Regular);
+    y += 46.0;
     ui.c.text(rect(x, y, w, 18.0), "Nomes de arquivo ou pasta; * e ? valem qualquer coisa.", 12.0, MUTED, Align::Left, Weight::Regular);
     y += 26.0;
     let mut drop = None;
-    for (i, p) in f.excl.iter().enumerate() {
+    // As entradas com `\` são o que a árvore desmarcou: aqui ficam só os nomes.
+    for (i, p) in f.excl.iter().enumerate().filter(|(_, p)| !p.starts_with('\\')) {
         ui.c.text_raw(rect(x + 8.0, y, w.min(420.0) - 48.0, 28.0), p, 13.0, TEXT2, Align::Left, Weight::Regular);
         let xr = rect(x + w.min(420.0) - 30.0, y + 2.0, 24.0, 24.0);
         let hov = ui.is_hover(xr);
@@ -465,7 +532,9 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     }
     y += 48.0;
     if ui.button("bk-defaults", rect(x, y, 200.0, 34.0), "Voltar ao padrão", false) {
-        backup::set_excl(f.id, DEFAULT_EXCL.iter().map(|s| s.to_string()).collect());
+        // O padrão volta só nos nomes: o que a árvore desmarcou fica.
+        let ticks = f.excl.iter().filter(|e| e.starts_with('\\')).cloned();
+        backup::set_excl(f.id, DEFAULT_EXCL.iter().map(|s| s.to_string()).chain(ticks).collect());
         app.bk.stale();
     }
     ui.end_scroll();
@@ -607,15 +676,20 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     }
 }
 
-/// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`): estado inventado.
+/// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`, `backup-tree`, `backup-tree-add`):
+/// estado inventado.
 #[cfg(debug_assertions)]
-pub fn test_fill(d: &mut Data, tab: usize) {
+pub fn test_fill(d: &mut Data, page: &str) {
     let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now() };
     d.folders = vec![
         folder(1, "Documentos", r"C:\Users\a\Documents", Schedule::Weekly(0b0111110, 20 * 60 + 30)),
         folder(2, "Fotos da viagem com um nome bem comprido", r"D:\Fotos\Fotos da viagem com um nome bem comprido", Schedule::OnChange),
         folder(3, "Projetos", r"E:\Projetos", Schedule::Manual),
     ];
+    let tree = backup_tree::test_tree(page == "backup-tree-add", d.folders[0].excl.clone());
+    if tree.id.is_some() {
+        d.folders[0].excl = tree.excl.clone();
+    }
     let view = |f: &Folder, absent, n: [usize; 4]| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], scanned: true, sched: f.sched, next: f.sched.next(f.last) };
     let views = vec![view(&d.folders[0], false, [12_480, 3, 27, 214]), view(&d.folders[1], false, [840, 0, 0, 0]), view(&d.folders[2], true, [0, 0, 112, 0])];
     d.items = [
@@ -641,7 +715,12 @@ pub fn test_fill(d: &mut Data, tab: usize) {
     };
     d.snap = Some(Snapshot { folders: views, progress, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32 });
     d.sel = 1;
-    d.tab = tab;
+    d.tab = match page {
+        "backup-rules" => 1,
+        "backup-account" => 2,
+        _ => 0,
+    };
+    d.tree = page.starts_with("backup-tree").then_some(tree);
     d.test = true;
 }
 

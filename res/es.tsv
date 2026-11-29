@@ -3473,3 +3473,15 @@ Não consegui ler o arquivo.	No se pudo leer el archivo.
 Esse não é o JSON de um cliente "App para computador".	Este no es el JSON de un cliente "App de escritorio".
 Não consegui gravar o cliente.	No se pudo guardar el cliente.
 Página Backup	Página Backup
+Pasta vazia	Carpeta vacía
+Não deu para abrir esta pasta	No se pudo abrir esta carpeta
+Lendo a pasta…	Leyendo la carpeta…
+O que entra no backup	Qué entra en el backup
+Desmarque o que não deve ir. O que aparecer depois numa pasta marcada entra sozinho. Os nomes de “Não enviar” continuam de fora.	Desmarca lo que no deba ir. Lo que aparezca después en una carpeta marcada entra solo. Los nombres de “No subir” siguen fuera.
+Adicionar ao backup	Añadir al backup
+Tudo marcado	Todo marcado
+1 item desmarcado	1 elemento desmarcado
+{} itens desmarcados	{} elementos desmarcados
+Escolher arquivos	Elegir archivos
+Marcar ou desmarcar o que desta pasta vai para o Drive	Marcar o desmarcar lo que de esta carpeta va a Drive
+Escolher arquivos e pastas	Elegir archivos y carpetas

@@ -3479,3 +3479,15 @@ Não consegui ler o arquivo.	Could not read the file.
 Esse não é o JSON de um cliente "App para computador".	This is not the JSON of a "Desktop app" client.
 Não consegui gravar o cliente.	Could not save the client.
 Página Backup	Backup page
+Pasta vazia	Empty folder
+Não deu para abrir esta pasta	Couldn't open this folder
+Lendo a pasta…	Reading the folder…
+O que entra no backup	What goes into the backup
+Desmarque o que não deve ir. O que aparecer depois numa pasta marcada entra sozinho. Os nomes de “Não enviar” continuam de fora.	Uncheck what shouldn't go. Anything that appears later in a checked folder is included automatically. The names in “Don't upload” stay out.
+Adicionar ao backup	Add to backup
+Tudo marcado	Everything checked
+1 item desmarcado	1 item unchecked
+{} itens desmarcados	{} items unchecked
+Escolher arquivos	Choose files
+Marcar ou desmarcar o que desta pasta vai para o Drive	Check or uncheck what from this folder goes to Drive
+Escolher arquivos e pastas	Choose files and folders

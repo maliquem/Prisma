@@ -3473,3 +3473,15 @@ Não consegui ler o arquivo.	无法读取文件。
 Esse não é o JSON de um cliente "App para computador".	这不是“桌面应用”客户端的 JSON。
 Não consegui gravar o cliente.	无法保存客户端。
 Página Backup	“Backup”页面
+Pasta vazia	空文件夹
+Não deu para abrir esta pasta	无法打开此文件夹
+Lendo a pasta…	正在读取文件夹…
+O que entra no backup	纳入 Backup 的内容
+Desmarque o que não deve ir. O que aparecer depois numa pasta marcada entra sozinho. Os nomes de “Não enviar” continuam de fora.	取消勾选不需要上传的内容。以后出现在已勾选文件夹中的内容会自动纳入。“不上传”中的名称仍然排除在外。
+Adicionar ao backup	添加到 Backup
+Tudo marcado	已全部勾选
+1 item desmarcado	1 项未勾选
+{} itens desmarcados	{} 项未勾选
+Escolher arquivos	选择文件
+Marcar ou desmarcar o que desta pasta vai para o Drive	勾选或取消勾选此文件夹中要上传到 Drive 的内容
+Escolher arquivos e pastas	选择文件和文件夹

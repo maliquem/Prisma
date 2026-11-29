@@ -3394,14 +3394,9 @@ impl App {
                     crate::pages::copies::test_erased(&mut self.cp);
                 }
                 #[cfg(debug_assertions)]
-                Some(p @ ("backup" | "backup-rules" | "backup-account")) => {
+                Some(p @ ("backup" | "backup-rules" | "backup-account" | "backup-tree" | "backup-tree-add")) => {
                     self.page = Page::Backup;
-                    let tab = match p {
-                        "backup-rules" => 1,
-                        "backup-account" => 2,
-                        _ => 0,
-                    };
-                    crate::pages::backup::test_fill(&mut self.bk, tab);
+                    crate::pages::backup::test_fill(&mut self.bk, p);
                 }
                 Some("updates") => self.page = Page::Updates,
                 Some("optimize") => self.page = Page::Optimize,

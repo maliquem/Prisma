@@ -159,6 +159,10 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Marcou algo que estava fora: sobe na próxima rodada.
 - Desmarcou algo que já está no Drive: para de subir e pergunta "Quer apagar do Drive o que já está lá?" (Sim/Não);
   só apaga com o Sim (lixeira do Drive).
+- Tela (filha T, 2026-11-29): árvore feita (`src/pages/backup_tree.rs`); a pergunta de apagar do Drive fica para a
+  parte 2 (ponto marcado em `confirm`, `src/pages/backup.rs`).
+- Pedidos de T ao motor: `add_with(root, excl)` (hoje `add` + `set_excl`: a primeira rodada de uma pasta nova pode
+  começar com a lista padrão); exportar `plan::excluded` (a árvore não marca o que os padrões de nome tiram).
 
 #### 5.2.2 Contrato entre motor (F2) e tela (T)
 - Seleção = entradas de `excl` (via `set_excl`) que começam com `\`: caminho relativo ancorado na raiz da pasta
