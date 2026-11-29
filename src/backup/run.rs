@@ -14,7 +14,7 @@ use super::gdrive::{Drive, SMALL};
 use super::index::{hex, Entry, Index};
 use super::oauth;
 use super::plan::{self, inside, join, Get, Item, Move, Plan, Send, Sim};
-use super::provider::{Ctl, Provider, Remote, Source, Up, CHANGED};
+use super::provider::{Change, Ctl, Provider, Remote, Source, Up, CHANGED};
 use super::scan::{self, Local};
 use super::schedule::Schedule;
 use super::Folder;
@@ -139,6 +139,27 @@ fn matched(ix: &Index, root: &Path, moves: &[Move]) -> Vec<(Move, String, String
 }
 
 /// Nome de arquivo temporário de download, único no processo (casa com a exclusão padrão `~$*`).
+/// O conflito feito por outro PC chega em duas mudanças (o daqui renomeado, o daquele no caminho) e o `changes`
+/// pode trazer uma numa rodada e a outra só na seguinte. Arquivo novo num caminho ocupado traz junto o ocupante
+/// como está agora no Drive, se o nome mudou (na mesma pasta: o conflito não muda de pasta).
+fn occupants(pv: &dyn Provider, ix: &Index, ch: &[Change]) -> Vec<Change> {
+    let by_id = ix.by_id();
+    let dir_of: HashMap<&str, &str> = ix.dirs.iter().map(|(r, id)| (id.as_str(), r.as_str())).collect();
+    let mut more: Vec<Change> = Vec::new();
+    for c in ch.iter().filter(|c| !c.gone && !c.item.dir && !by_id.contains_key(&c.id)) {
+        let Some(p) = c.parents.iter().find_map(|p| dir_of.get(p.as_str())) else { continue };
+        let Some(e) = ix.files.get(&plan::join(p, &plan::fix_name(&c.item.name))).filter(|e| !e.gone && !e.id.is_empty()) else { continue };
+        if ch.iter().chain(&more).any(|x| x.id == e.id) {
+            continue;
+        }
+        match pv.current(&e.id) {
+            Ok(Some(r)) if r.name != c.item.name => more.push(Change { id: e.id.clone(), gone: false, parents: c.parents.clone(), item: r }),
+            _ => {}
+        }
+    }
+    more
+}
+
 fn temp_name() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
     format!("~$prisma-{}-{}.tmp", std::process::id(), N.fetch_add(1, Relaxed))
@@ -578,14 +599,15 @@ impl Engine {
         let mut purged = Vec::new();
         for (i, w) in works.iter().enumerate() {
             let fresh = !w.ix.lock().unwrap().dirs.contains_key("");
-            // Sem cursor (primeira rodada da fase 2): refaz pelo Drive o que a fase 1 não sabia.
-            // shortcut: pastas fora desta rodada não refazem; o "Conferir" delas pega o que mudou antes do cursor.
+            // Sem cursor (primeira rodada da fase 2, ou cursor recusado): refaz pelo Drive o que não se sabe; as
+            // pastas que não refazem agora perderam a raiz no `pull` e refazem na rodada delas.
             if w.disk.is_some() && (check || fresh || first) {
                 if let Err(e) = self.reconcile(pv, w, &base) {
                     return self.fail(&e);
                 }
             }
-            if let Some(rels) = self.purge.lock().unwrap().remove(&w.f.id) {
+            // Só sai do pedido depois da fila: rodada que cai no meio tenta de novo na próxima.
+            if let Some(rels) = self.purge.lock().unwrap().get(&w.f.id).cloned() {
                 let ix = w.ix.lock().unwrap();
                 let under = |r: &str| rels.iter().any(|d| d.is_empty() || inside(r, d));
                 queue.extend(ix.files.iter().filter(|(r, e)| !e.gone && under(r)).map(|(r, _)| (i, Job::Trash { rel: r.clone(), purge: true }, 0u8)));
@@ -647,9 +669,18 @@ impl Engine {
                 });
             }
         });
+        if self.stop.load(Relaxed) {
+            return;
+        }
         // Pastas tiradas do Drive pela tela: depois dos arquivos, a pasta vazia (cheia dá 403 com `drive.file`).
         for (i, rels) in purged {
             let w = &works[i];
+            if let std::collections::hash_map::Entry::Occupied(mut o) = self.purge.lock().unwrap().entry(w.f.id) {
+                o.get_mut().retain(|r| !rels.contains(r));
+                if o.get().is_empty() {
+                    o.remove();
+                }
+            }
             for d in rels.iter().filter(|d| !d.is_empty()) {
                 let id = w.ix.lock().unwrap().dirs.get(d.as_str()).cloned();
                 if id.is_some_and(|id| pv.trash(&id).is_ok()) {
@@ -663,26 +694,48 @@ impl Engine {
     /// Devolve o cursor novo e se não havia cursor (aí nada é aplicado e as pastas da rodada refazem pelo Drive).
     fn pull(&self, pv: &dyn Provider, works: &[Work]) -> Result<(String, bool), String> {
         let saved = std::fs::read_to_string(self.dir.join(CURSOR)).unwrap_or_default().trim().to_string();
-        if saved.is_empty() {
-            return Ok((pv.cursor()?, true));
-        }
-        let (ch, next) = match pv.changes(&saved) {
-            Ok(c) => c,
-            // Cursor de outra conta ou vencido: começa de novo.
-            Err(e) if e.starts_with("Drive 4") => return Ok((pv.cursor()?, true)),
-            Err(e) => return Err(e),
+        let got = match saved.is_empty() {
+            true => None,
+            false => match pv.changes(&saved) {
+                Ok(c) => Some(c),
+                // Cursor de outra conta ou vencido (403 e 429 são cota: o `call` já tentou, a rodada cai).
+                Err(e) if ["Drive 400", "Drive 404", "Drive 410"].iter().any(|c| e.starts_with(c)) => None,
+                Err(e) => return Err(e),
+            },
+        };
+        let ids: Vec<u32> = self.folders.lock().unwrap().iter().map(|f| f.id).filter(|id| !works.iter().any(|w| w.f.id == *id)).collect();
+        let Some((mut ch, next)) = got else {
+            // Sem saber o que mudou: as pastas que não conferem nesta rodada perdem a raiz e conferem na delas.
+            let cursor = pv.cursor()?;
+            works.iter().filter(|w| w.disk.is_none()).for_each(|w| drop(w.ix.lock().unwrap().dirs.remove("")));
+            for id in ids {
+                let mut ix = Index::load(&self.idx_path(id));
+                if ix.dirs.remove("").is_some() {
+                    self.write_idx(id, ix.text());
+                }
+            }
+            return Ok((cursor, true));
         };
         if ch.is_empty() {
             return Ok((next, false));
         }
         self.stats.lock().unwrap().changes += ch.len() as u64;
-        for w in works {
-            w.ix.lock().unwrap().apply(&ch);
+        // Arquivo que acabou de subir pode vir sem o SHA-256 (o Drive ainda calculando) e sem ele a mudança não
+        // conta: lê de novo pelo id.
+        for c in ch.iter_mut().filter(|c| !c.gone && !c.item.dir && c.item.sha256.is_empty()) {
+            if let Ok(Some(r)) = pv.current(&c.id) {
+                (c.item.sha256, c.item.size) = (r.sha256, r.size);
+            }
         }
-        let ids: Vec<u32> = self.folders.lock().unwrap().iter().map(|f| f.id).filter(|id| !works.iter().any(|w| w.f.id == *id)).collect();
+        for w in works {
+            let mut ix = w.ix.lock().unwrap();
+            let all = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
+            ix.apply(&all);
+        }
         for id in ids {
             let mut ix = Index::load(&self.idx_path(id));
-            if ix.apply(&ch) {
+            let all = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
+            if ix.apply(&all) {
                 self.write_idx(id, ix.text());
             }
         }
@@ -777,7 +830,7 @@ impl Engine {
 
     /// Refaz o índice da pasta pelo que está no Drive, pelo id: o que sumiu de lá fica marcado (`gone`), o que
     /// mudou lá ganha o hash novo (`rsha`), e o que está lá e não no índice entra com data 0 (a próxima rodada
-    /// compara o hash; com o índice perdido, não duplica). Drive vazio onde o índice tinha muitos não marca nada.
+    /// compara o hash; com o índice perdido, não duplica). Drive vazio marca tudo como sumido: o `plan` vê a pasta toda fora do Drive e reenvia.
     fn reconcile(&self, pv: &dyn Provider, w: &Work, base: &str) -> Result<(), String> {
         let root = pv.mkdir(base, &w.f.name)?;
         let mut dirs = BTreeMap::from([(String::new(), root.clone())]);
@@ -796,11 +849,10 @@ impl Engine {
         }
         let mut ix = w.ix.lock().unwrap();
         let mut st = self.stats.lock().unwrap();
-        let blank = remote.is_empty() && ix.files.len() >= plan::MANY;
         ix.dirs = dirs;
         for e in ix.files.values_mut() {
             let Some((_, r)) = remote.remove(&e.id) else {
-                e.gone |= !blank;
+                e.gone = true;
                 continue;
             };
             st.checked += 1;
@@ -1055,6 +1107,8 @@ mod tests {
         poke: Mutex<Option<PathBuf>>,
         /// Mudanças, na ordem; o cursor é a posição.
         log: Mutex<Vec<Change>>,
+        /// As mudanças saem sem o SHA-256 (o Drive ainda calculando).
+        unhashed: AtomicBool,
     }
 
     impl Fake {
@@ -1136,6 +1190,10 @@ mod tests {
         }
         fn download(&self, id: &str, dest: &Path) -> Result<(), String> {
             let data = self.items.lock().unwrap().iter().find(|i| i.1.id == id).map(|i| i.2.clone()).ok_or("Drive 404: sumiu")?;
+            // O arquivo do PC muda enquanto baixa (o `poke` vale para o próximo download na mesma pasta).
+            if let Some(p) = self.poke.lock().unwrap().take_if(|p| p.parent() == dest.parent()) {
+                std::fs::write(&p, b"mudou no meio do download").unwrap();
+            }
             std::fs::write(dest, data).map_err(|e| format!("gravação: {e}"))
         }
         fn cursor(&self) -> Result<String, String> {
@@ -1143,7 +1201,11 @@ mod tests {
         }
         fn changes(&self, cursor: &str) -> Result<(Vec<Change>, String), String> {
             let log = self.log.lock().unwrap();
-            Ok((log[cursor.parse::<usize>().unwrap()..].to_vec(), log.len().to_string()))
+            let mut ch = log[cursor.parse::<usize>().unwrap()..].to_vec();
+            if self.unhashed.load(Relaxed) {
+                ch.iter_mut().for_each(|c| c.item.sha256.clear());
+            }
+            Ok((ch, log.len().to_string()))
         }
         fn current(&self, id: &str) -> Result<Option<Remote>, String> {
             Ok(self.items.lock().unwrap().iter().find(|i| i.1.id == id).map(|i| i.1.clone()))
@@ -1375,6 +1437,41 @@ mod tests {
         ok(&s);
         assert!(!fake.has("grande.bin") && !fake.has("tres.txt") && !fake.has("fundo"));
         assert!(root.join("sub\\fundo\\grande.bin").exists(), "o do PC fica");
+        assert!(e.purge.lock().unwrap().is_empty(), "pedido cumprido sai da lista");
+        // Conflito de outro PC em duas rodadas do `changes`: primeiro o daqui renomeado lá, depois o novo no caminho.
+        let x = fake.find("15.txt").id;
+        let sub = fake.find("sub").id;
+        fake.rename(&x, &sub, &sub, "15 (conflito).txt").unwrap();
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!(s.downloaded, 0, "{s:?}");
+        fake.add("sub", "15.txt", b"do outro PC");
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!(s.downloaded, 2, "{s:?}");
+        assert_eq!(std::fs::read(root.join("sub\\15.txt")).unwrap(), b"do outro PC");
+        assert_eq!(std::fs::read(root.join("sub\\15 (conflito).txt")).unwrap(), b"arquivo 15");
+        // Mudança sem o SHA-256 ainda: lê pelo id e baixa.
+        fake.unhashed.store(true, Relaxed);
+        fake.edit("14.txt", b"sem hash no changes");
+        let s = e.round(Some(&fake), false, None);
+        fake.unhashed.store(false, Relaxed);
+        assert_eq!(s.downloaded, 1, "{s:?}");
+        assert_eq!(std::fs::read(root.join("sub\\14.txt")).unwrap(), b"sem hash no changes");
+
+        // Mudou no Drive e o PC mexeu no arquivo durante o download: não pisa; a próxima rodada faz o conflito.
+        fake.edit("13.txt", b"do Drive");
+        *fake.poke.lock().unwrap() = Some(root.join("sub\\13.txt"));
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!(s.downloaded, 0, "{s:?}");
+        assert_eq!(std::fs::read(root.join("sub\\13.txt")).unwrap(), b"mudou no meio do download");
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!(s.conflicts, 1, "{s:?}");
+
+        // Drive vazio (outra conta, pasta apagada lá) no "Conferir": nada vai para a Lixeira do Windows, tudo sobe.
+        fake.items.lock().unwrap().clear();
+        let s = e.round(Some(&fake), true, None);
+        ok(&s);
+        assert_eq!(s.trashed_pc, 0);
+        assert!(s.files >= plan::MANY as u64 && count(&e, Status::Both) as u64 == s.files, "{s:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

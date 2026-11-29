@@ -261,7 +261,8 @@ pub fn plan(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]) -
                 } else if !e.rsha.is_empty() {
                     if same && rules.download {
                         p.gets.push(Get { rel: l.rel.clone(), size: e.rsize, id: e.id.clone(), sha: e.rsha.clone() });
-                    } else if !same && rules.changed {
+                    } else if !same && rules.changed && rules.new {
+                        // O do PC sobe como novo depois do conflito: sem `new` ficaria só a cópia.
                         p.conflicts.push(l.rel.clone());
                     } else {
                         status = Status::Both;
@@ -430,9 +431,11 @@ mod tests {
         let p = plan(&i, Some(&d), ALL, &[]);
         assert_eq!(rels(&p.conflicts), ["c.txt"]);
         assert!(p.gets.is_empty() && p.sends.is_empty());
-        let p = plan(&i, Some(&d), Rules { changed: false, ..ALL }, &[]);
-        assert!(p.conflicts.is_empty());
-        assert_eq!(status(&p, "c.txt"), Status::Both);
+        for r in [Rules { changed: false, ..ALL }, Rules { new: false, ..ALL }] {
+            let p = plan(&i, Some(&d), r, &[]);
+            assert!(p.conflicts.is_empty() && p.sends.is_empty());
+            assert_eq!(status(&p, "c.txt"), Status::Both);
+        }
         assert_eq!(conflict_name("foto.jpg", "2026-11-29"), "foto (conflito 2026-11-29).jpg");
         assert_eq!(conflict_name(".bashrc", "2026-11-29"), ".bashrc (conflito 2026-11-29)");
         assert_eq!(conflict_name("LEIA", "2026-11-29"), "LEIA (conflito 2026-11-29)");

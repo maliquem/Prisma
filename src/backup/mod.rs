@@ -3,7 +3,7 @@
 //! API para a tela (`pages/backup.rs`). Tudo é rápido e não bloqueia: o motor roda em threads próprias.
 //! - Conta: `has_client()`, `import_client(caminho do JSON do Google)`, `logged_in()`, `login()` (abre o
 //!   navegador numa thread; `snapshot().login_busy`/`login_error`), `logout()`.
-//! - Pastas: `folders()`, `add(raiz)`, `remove(id)`, `set_rules(id, Rules)`, `set_excl(id, padrões)`,
+//! - Pastas: `folders()`, `add(raiz)`, `add_with(raiz, excl)`, `remove(id)`, `set_rules(id, Rules)`, `set_excl(id, padrões)`,
 //!   `set_schedule(id, Schedule)`, `next_run(id)` (próximo horário em minutos locais, como
 //!   `sys::copylist::now`; `sys::copylist::civil` dá data e hora).
 //! - Estado: `snapshot()` (contagem por pasta: no PC e no Drive / só no PC / só no Drive / pendente, e o
@@ -131,6 +131,12 @@ fn same_or_inside(a: &Path, b: &Path) -> bool {
 
 /// Põe uma pasta no backup e pede a primeira rodada dela.
 pub fn add(root: &Path) -> Result<u32, &'static str> {
+    add_with(root, DEFAULT_EXCL.iter().map(|s| s.to_string()).collect())
+}
+
+/// `add` já com a seleção da árvore: `excl` é a lista inteira (como em `set_excl`, padrões incluídos), e a
+/// primeira rodada já não envia o que ficou de fora.
+pub fn add_with(root: &Path, excl: Vec<String>) -> Result<u32, &'static str> {
     if !root.is_absolute() || !root.is_dir() {
         return Err("pasta não encontrada");
     }
@@ -149,7 +155,7 @@ pub fn add(root: &Path) -> Result<u32, &'static str> {
             name = format!("{base} ({n})");
         }
         let id = e.next_id.fetch_add(1, Relaxed);
-        let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
+        let excl = clean(excl);
         list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched: Schedule::default(), last: 0 });
         id
     };
@@ -185,8 +191,12 @@ pub fn set_rules(id: u32, rules: Rules) {
 }
 
 pub fn set_excl(id: u32, excl: Vec<String>) {
+    change(id, |f| f.excl = clean(excl));
+}
+
+fn clean(excl: Vec<String>) -> Vec<String> {
     // TAB, quebra de linha e `|` quebrariam a linha da pasta em `folders.tsv`.
-    change(id, |f| f.excl = excl.into_iter().filter(|x| !x.is_empty() && !x.contains(['\t', '\n', '\r', '|'])).collect());
+    excl.into_iter().filter(|x| !x.is_empty() && !x.contains(['\t', '\n', '\r', '|'])).collect()
 }
 
 /// Troca a agenda; o próximo horário conta a partir de agora.

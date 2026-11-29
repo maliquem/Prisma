@@ -168,8 +168,9 @@ impl Index {
             out += &format!("d\t{rel}\t{id}\n");
         }
         for (rel, e) in &self.files {
-            let st = if e.gone { "-".into() } else if e.rsha.is_empty() { String::new() } else { format!("{}/{}", e.rsha, e.rsize) };
-            out += &format!("f\t{rel}\t{}\t{}\t{}\t{}\t{st}\n", e.size, e.mtime, e.sha, e.id);
+            // Sem estado do Drive, 6 colunas: a build da fase 1 lê igual.
+            let st = if e.gone { "\t-".into() } else if e.rsha.is_empty() { String::new() } else { format!("\t{}/{}", e.rsha, e.rsize) };
+            out += &format!("f\t{rel}\t{}\t{}\t{}\t{}{st}\n", e.size, e.mtime, e.sha, e.id);
         }
         out
     }

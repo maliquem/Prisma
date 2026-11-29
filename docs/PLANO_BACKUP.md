@@ -154,9 +154,11 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
 - Limite por rodada (1.1); renomear sem reenviar; conflitos; nomes inválidos (4.3).
 - Feito (F2, branch `claude/fervent-moser-efaedb`, 2026-11-29). Como funciona:
   - Cursor do `changes.list` em `<dados>\backup\changes.txt` (um para todas as pastas); 7ª coluna do índice =
-    estado no Drive (`index.rs`). Cursor recusado (4xx) → cursor novo e a rodada confere as pastas pelo Drive.
-  - Primeira rodada com cursor, "Conferir" e pasta nova: confere pelo Drive (`reconcile`); Drive vazio onde o
-    índice tinha ≥ 10 não marca nada como apagado.
+    estado no Drive (`index.rs`; só quando há, a fase 1 lê igual). Cursor recusado (400, 404, 410) → cursor novo; as
+    pastas da rodada conferem pelo Drive na hora, as outras (e as ausentes) perdem a raiz e conferem na rodada delas.
+  - Primeira rodada com cursor, "Conferir" e pasta nova: confere pelo Drive (`reconcile`). Drive vazio (outra
+    conta, pasta apagada lá) marca tudo como sumido: com ≥ 10 nada vai para a Lixeira do Windows e tudo sobe de novo.
+  - `trash_remote`: o pedido só sai da lista depois da fila da rodada; rodada que cai tenta de novo.
   - Item que entrou no Drive numa pasta do Prisma (outro PC) entra no índice com data 0: só baixa, nunca vai para
     a lixeira. Baixa para `~$prisma-<pid>-<n>.tmp` na pasta, confere o SHA-256 e renomeia; não pisa em arquivo do
     PC que mudou ou apareceu no meio.
@@ -164,8 +166,13 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
   - O `changes` chega com segundos de atraso (visto na rodada real): antes de trocar o conteúdo de um arquivo lá,
     `Provider::current` lê o SHA-256 atual. Diferente do índice → não envia e a próxima rodada faz o conflito; na
     lixeira ou apagado → sobe como novo.
+  - O `changes` também traz mudanças de um mesmo lote em rodadas diferentes (visto: o renomeado do conflito numa,
+    o novo no caminho em outra) e arquivo recém-enviado sem SHA-256. No `pull`: hash vazio → `current` pelo id;
+    novo em caminho ocupado → `occupants` lê o ocupante pelo id e, com nome trocado, entra como renomeado.
+    Rodada real de 2026-11-29 (`saida8`): o novo de B não chegou a A nem na rodada seguinte (1,4 s depois);
+    no app real cada PC tem a sua pasta (`<nome do PC>/`) e não há outro PC escrevendo nela.
   - Lixeira do Windows só se o arquivo do PC está igual ao índice (tamanho e data); raiz ausente não apaga nada.
-  - Conflito: renomeia o do Drive para "nome (conflito AAAA-MM-DD).ext" (" 2", " 3" no mesmo dia), baixa a cópia
+  - Conflito (só com `changed` e `new` ligados; sem um deles fica "no PC e no Drive"): renomeia o do Drive para "nome (conflito AAAA-MM-DD).ext" (" 2", " 3" no mesmo dia), baixa a cópia
     e envia o do PC como novo.
   - Limite: conta lixeira do Drive + Lixeira do Windows contra os arquivos do índice fora das exclusões. Passou:
     nada é apagado, o resto da rodada segue. Não = sai do índice e fica onde está.
@@ -174,7 +181,7 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
     renomeia lá sem reenviar. Rodada com trabalho 2,2 a 5 s; parada 1,3 a 1,5 s. `changes` atrasou uma vez
     (a proteção do `current` segurou o envio; o conflito saiu na rodada seguinte). Com 6 arquivos, 1 apagado (16%)
     passa dos 10% e espera confirmação: em pasta pequena o limite pergunta quase sempre.
-  - Atalhos conhecidos: renomear no Drive não chega ao outro PC (B fica com o nome antigo); pasta fora da primeira rodada com cursor não é conferida (só na próxima "Conferir");
+  - Atalhos conhecidos: renomear no Drive não chega ao outro PC (B fica com o nome antigo);
     corrida entre conferir o arquivo do PC e renomear o baixado; com `download` ligado e `del_remote` desligado o
     apagado no PC não volta (fica "só no Drive"); data do Drive não vai para o arquivo baixado.
 
@@ -210,6 +217,9 @@ Pesquisa bruta com URLs: pasta de notas da sessão principal, `pesquisa-drive-ap
   - `simulate` lê o disco (varredura): chamar fora da thread da tela. Pasta inexistente → `Sim` vazio.
   - `Sim` é `pub use` em `backup`. Contagens da rodada em `run::Summary` (`changes`, `downloaded`, `moved`,
     `conflicts`, `trashed_drive`, `trashed_pc`, `held`), não expostas na tela.
+  - `add_with(raiz: &Path, excl: Vec<String>) -> Result<u32, &str>` (pedido de T): `add` já com a seleção;
+    `excl` é a lista inteira como em `set_excl` (padrões `DEFAULT_EXCL` incluídos, a tela junta). A 1ª rodada não
+    envia o que ficou de fora. `add(raiz)` = `add_with` com `DEFAULT_EXCL`.
 ### 5.3 Fase 3: streaming (cfapi), só depois do estudo
 - Estado (2026-11-28): estudo feito, viável sem MSIX e sem admin; recomendação fazer depois da fase 2. Regras e
   números em `docs/estudo-streaming-cfapi.md` (seções 6 e 2); protótipo em `tools/cfapi-proto/`.
