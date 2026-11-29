@@ -136,11 +136,6 @@ pub fn enter(app: &mut App) {
     }
 }
 
-/// A cada segundo, com a janela em qualquer página: os trabalhos de saves.
-pub fn tick(app: &mut App) {
-    backup_saves::tick(app);
-}
-
 /// O que veio da janela de escolher.
 pub fn picked(app: &mut App, kind: usize, path: &str) {
     if kind == PICK_SAVE_DEST {

@@ -8,14 +8,15 @@ use prisma_link::{fail, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveSt
 
 use super::backup::{date, local, pick, PICK_SAVE_DEST, TAB_ACCOUNT};
 use super::*;
-use crate::backup::saves::{self, Overview, Row};
+use crate::backup::saves::{self, Overview, Row, LABEL_MAX};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::ui::gfx::measure;
 
 /// Espera depois do último clique no número antes de mandar o N ao Drive.
+// shortcut: fechar o Prisma antes de o envio terminar perde a escolha (volta o N do Drive); se incomodar,
+// guardar o N pendente no config.json e reenviar ao abrir.
 const KEEP_WAIT: Duration = Duration::from_millis(700);
-const LABEL_MAX: usize = 60;
 const SLOT_H: f32 = 50.0;
 const RESTORE: &str = "bk-sv-restore";
 const BACK: &str = "bk-sv-back";
@@ -549,7 +550,7 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
                 let _ = tx.send(reply);
             }
         });
-        (s.rx, s.stale, s.last) = (Some(rx), false, row.last);
+        (s.rx, s.stale, s.last, s.error) = (Some(rx), false, row.last, None);
     }
     let loading = s.rx.is_some();
 

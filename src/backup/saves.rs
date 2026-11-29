@@ -344,7 +344,7 @@ struct Slot {
 }
 
 /// Tamanho máximo do nome de um slot, em letras.
-const LABEL_MAX: usize = 60;
+pub(crate) const LABEL_MAX: usize = 60;
 
 fn slot_name(stamp: &str, pc: &str, before: bool) -> String {
     format!("{stamp} - {pc}{}.zip", if before { BEFORE } else { "" })
@@ -672,7 +672,9 @@ impl Saves {
 
     fn save_cfg(&self) {
         let _ = std::fs::create_dir_all(&self.dir);
-        let text = serde_json::to_vec_pretty(&*self.cfg.lock().unwrap()).unwrap_or_default();
+        // Preso até a troca do arquivo: a tela, o pipe e a thread "saves" gravam pelo mesmo .tmp.
+        let cfg = self.cfg.lock().unwrap();
+        let text = serde_json::to_vec_pretty(&*cfg).unwrap_or_default();
         let tmp = self.dir.join("config.json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, self.dir.join("config.json"));
