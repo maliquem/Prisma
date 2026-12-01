@@ -220,9 +220,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     } else {
         let fixed_names: Vec<String> = std::iter::once(crate::i18n::tr("Sem plano fixo").into_owned()).chain(names.iter().cloned()).collect();
         let fixed_ids: Vec<String> = std::iter::once(String::new()).chain(ids.iter().cloned()).collect();
+        let prev = app.cfg.plan_fixed.clone();
         if plan_select(ui, "pfixed", rect(r0.x + 16.0, r0.y + 34.0, r0.w - 32.0, 44.0), &fixed_names, &fixed_ids, &mut app.cfg.plan_fixed) {
             app.cfg.save();
-            if !app.apply_power_choice() {
+            if !app.apply_power_choice() && !app.cfg.plan_fixed.eq_ignore_ascii_case(&prev) {
                 crate::link::options_changed("");
             }
         }

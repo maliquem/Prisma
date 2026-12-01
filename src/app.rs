@@ -1360,6 +1360,7 @@ impl App {
     pub fn refresh_plans(&mut self) {
         let had = !self.plans.is_empty();
         let prev_plans: Vec<(String, String)> = self.plans.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let prev_active = self.active_plan.clone();
         // O nome dos planos do Prisma acompanha o idioma; só grava quando muda, e como a criação, só na versão instalada.
         if self.installed {
             power::rename_prisma_plans();
@@ -1367,7 +1368,10 @@ impl App {
         self.plans = power::list();
         self.plan_values = self.plans.iter().map(power::values).collect();
         self.active_plan = power::active().unwrap_or_default();
-        if had && self.plans.iter().map(|p| (&p.id, &p.name)).ne(prev_plans.iter().map(|(i, n)| (i, n))) {
+        if had
+            && (self.plans.iter().map(|p| (&p.id, &p.name)).ne(prev_plans.iter().map(|(i, n)| (i, n)))
+                || !self.active_plan.eq_ignore_ascii_case(&prev_active))
+        {
             crate::link::options_changed("");
         }
     }
@@ -3686,6 +3690,7 @@ impl App {
 
     /// Volta as opções de uma tela ao padrão e aplica na hora.
     pub fn reset_defaults(&mut self, page: Defaults) {
+        let prev_power = (self.cfg.power_auto, self.cfg.plan_fixed.clone());
         self.cfg.reset(page);
         self.cfg.save();
         match page {
@@ -3706,7 +3711,9 @@ impl App {
                 self.register_hotkeys();
             }
             Defaults::Fullscreen => self.register_hotkeys(),
-            Defaults::Energy => crate::link::options_changed(""),
+            Defaults::Energy if self.cfg.power_auto != prev_power.0 || !self.cfg.plan_fixed.eq_ignore_ascii_case(&prev_power.1) => {
+                crate::link::options_changed("");
+            }
             _ => {}
         }
         self.toast.info("As opções desta tela voltaram ao padrão");

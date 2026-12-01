@@ -266,19 +266,28 @@ pub fn options_changed(exe: &str) {
 }
 
 #[cfg(test)]
-pub(crate) fn with_events_for_test<R>(f: impl FnOnce() -> R) -> (R, Vec<Reply>) {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
+struct EventsGuard;
+
+#[cfg(test)]
+impl Drop for EventsGuard {
+    fn drop(&mut self) {
+        *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    let _g = EVENTS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+}
+
+#[cfg(test)]
+fn install_events_for_test() -> (std::sync::MutexGuard<'static, ()>, EventsGuard, std::sync::mpsc::Receiver<Reply>) {
+    let g = EVENTS_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let (tx, rx) = sync_channel(64);
     *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-    let _reset = Reset;
+    (g, EventsGuard, rx)
+}
+
+#[cfg(test)]
+pub(crate) fn with_events_for_test<R>(f: impl FnOnce() -> R) -> (R, Vec<Reply>) {
+    let (_g, reset, rx) = install_events_for_test();
     let res = f();
-    drop(_reset);
+    drop(reset);
     (res, rx.try_iter().collect())
 }
 
@@ -1707,10 +1716,8 @@ mod tests {
 
     #[test]
     fn options_changed_reaches_watching_client() {
-        let _g = EVENTS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (_g, _reset, rx) = install_events_for_test();
         let pipe = format!(r"\\.\pipe\prisma-link-watch-test-{}", std::process::id());
-        let (tx, rx) = sync_channel(16);
-        *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let pipe_srv = pipe.clone();
         std::thread::spawn(move || {
             let _ = prisma_link::serve_events_with(&pipe_srv, "test", || caps_with(false, |_| true), &rx, |_| Some(Reply::Done), || {});
@@ -1735,7 +1742,6 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         assert_eq!(events, vec![Reply::OptionsChanged { exe: String::new() }]);
     }
 
