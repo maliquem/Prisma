@@ -33,6 +33,21 @@ const SHARED: &str = "prisma-saves.json";
 const EMU_META: &str = "prisma-emu.json";
 /// Trabalhos com resultado guardado para o `SaveStatus`.
 const KEPT_JOBS: usize = 32;
+/// Tamanho máximo do nome deste PC, em letras (cabe na UI e no nome do .zip).
+const PC_MAX: usize = 40;
+
+/// Valida o nome do PC para entrar no nome dos slots (`<data> - <pc>.zip`) e no Windows.
+fn clean_pc(raw: &str) -> Option<String> {
+    let p = raw.trim();
+    let valid = !p.is_empty()
+        && p.chars().count() <= PC_MAX
+        && p != "."
+        && p != ".."
+        && !p.ends_with('.')
+        && !p.ends_with(BEFORE)
+        && !p.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'));
+    valid.then(|| p.to_string())
+}
 
 /// Erro com o código de `prisma_link::fail` que o launcher traduz.
 type Res<T> = Result<T, (&'static str, String)>;
@@ -96,6 +111,8 @@ fn keep10() -> u32 {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Config {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pc: String,
     #[serde(default = "keep10")]
     keep: u32,
     #[serde(default)]
@@ -155,7 +172,7 @@ impl Shared {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { keep: DEFAULT_KEEP, steam_mode: SteamMode::default(), games: BTreeMap::new(), emus: BTreeMap::new() }
+        Config { pc: String::new(), keep: DEFAULT_KEEP, steam_mode: SteamMode::default(), games: BTreeMap::new(), emus: BTreeMap::new() }
     }
 }
 
@@ -670,6 +687,14 @@ impl Saves {
         Saves { dir, top: top.iter().map(|s| s.to_string()).collect(), pc: pc.into(), cfg: Mutex::new(cfg) }
     }
 
+    fn pc_in(c: &Config, fallback: &str) -> String {
+        if c.pc.is_empty() { fallback.into() } else { c.pc.clone() }
+    }
+
+    fn pc(&self) -> String {
+        Self::pc_in(&self.cfg.lock().unwrap(), &self.pc)
+    }
+
     fn save_cfg(&self) {
         let _ = std::fs::create_dir_all(&self.dir);
         // Preso até a troca do arquivo: a tela, o pipe e a thread "saves" gravam pelo mesmo .tmp.
@@ -785,8 +810,9 @@ impl Saves {
 
     /// Escreve o zip do save num arquivo temporário e envia como slot.
     fn make_slot(&self, pv: &dyn Provider, folder: &str, g: &SaveGame, files: &[LocalFile], digest: &str, before: bool) -> Res<Slot> {
+        let pc = self.pc();
         let ft = now_ft();
-        let name = slot_name(&local_stamp(), &self.pc, before);
+        let name = slot_name(&local_stamp(), &pc, before);
         let mut seen = HashMap::new();
         let mfiles: Vec<MFile> = files
             .iter()
@@ -798,7 +824,7 @@ impl Saves {
                 MFile { root: f.root, rel: f.rel.clone(), entry: format!("{dir}/{}", f.rel.replace('\\', "/")), size: f.size, sha256: f.sha.clone(), mtime: f.mtime }
             })
             .collect();
-        let m = Manifest { game: g.name.clone(), pc: self.pc.clone(), taken_at: unix_of_ft(ft), digest: digest.into(), paths: g.paths.clone(), files: mfiles };
+        let m = Manifest { game: g.name.clone(), pc: pc.clone(), taken_at: unix_of_ft(ft), digest: digest.into(), paths: g.paths.clone(), files: mfiles };
         let _ = std::fs::create_dir_all(self.dir.join("tmp"));
         let tmp = self.dir.join("tmp").join(format!("{}.zip", &digest[..16]));
         let write = || -> std::io::Result<u64> {
@@ -819,7 +845,7 @@ impl Saves {
         let res = pv.upload(&up, &Ctl { sent: &|_| {}, hold: &|| {} });
         let _ = std::fs::remove_file(&tmp);
         let (r, _) = res.map_err(drive_err)?;
-        Ok(Slot { id: r.id, name, pc: self.pc.clone(), before, at: rfc3339(ft), size, digest: digest.into(), ..Default::default() })
+        Ok(Slot { id: r.id, name, pc, before, at: rfc3339(ft), size, digest: digest.into(), ..Default::default() })
     }
 
     /// Manda para a lixeira o que passou do limite, um arquivo por vez.
@@ -1087,7 +1113,8 @@ impl Saves {
         let files = gather(g)?;
         let cur = digest(&files);
         let base = self.base(&g.name);
-        match decide(cur.as_deref(), base.as_ref(), &slots, &self.pc) {
+        let pc = self.pc();
+        match decide(cur.as_deref(), base.as_ref(), &slots, &pc) {
             Decision::Ready => {
                 // Já igual ao mais novo: a base passa a ser ele.
                 if cur.is_some() && slots.iter().find(|s| !s.before).is_some_and(|s| Some(&s.digest) == cur.as_ref()) {
@@ -1188,7 +1215,7 @@ impl Saves {
             Ok(())
         })();
         // Só aviso: falha aqui não desfaz o que já subiu ou desceu.
-        let from = (up && states > 0).then(|| StateFrom { pc: self.pc.clone(), version: e.version.clone() });
+        let from = (up && states > 0).then(|| StateFrom { pc: self.pc(), version: e.version.clone() });
         let from = self.state_from(pv, &e.name, from).unwrap_or_else(|(c, r)| {
             crate::config::log(&format!("saves: {c}: {EMU_META}: {r}"));
             None
@@ -1246,12 +1273,15 @@ impl Saves {
 
     /// `SaveConfig`. Devolve também o trabalho a abrir: `Enable` (`on: true` num jogo) ou `Align` (o modo da
     /// Steam mudou, ou o backup de um jogo da Steam desligou).
-    fn config(&self, target: Option<&SaveTarget>, on: Option<bool>, keep: Option<u32>, mode: Option<SteamMode>) -> (Reply, Option<Job>) {
+    fn config(&self, target: Option<&SaveTarget>, on: Option<bool>, keep: Option<u32>, mode: Option<SteamMode>, pc: Option<&str>) -> (Reply, Option<Job>) {
         let mut c = self.cfg.lock().unwrap();
         let mut job = None;
         let (mut on_now, mut keep_now, mut steam_off, mut mode_now) = (false, None, false, None);
         match target {
             None => {
+                if let Some(p) = pc {
+                    c.pc = p.to_string();
+                }
                 if let Some(k) = keep.filter(|&k| k > 0) {
                     c.keep = k.min(1000);
                 }
@@ -1293,7 +1323,7 @@ impl Saves {
             }
         }
         let mut reply = Reply::SaveConfig {
-            pc: self.pc.clone(),
+            pc: Self::pc_in(&c, &self.pc),
             keep_default: c.keep,
             steam_mode_default: c.steam_mode,
             on: on_now,
@@ -1736,11 +1766,18 @@ pub fn answer(req: &Request) -> Option<Reply> {
                 Err((code, reason)) => Reply::Failed { code: code.into(), reason },
             }
         }
-        Request::SaveConfig { target, on, keep, steam_mode } => {
+        Request::SaveConfig { target, on, keep, steam_mode, pc } => {
             if target.as_ref().is_some_and(|t| t.name().is_empty()) {
                 return Some(refused(fail::INVALID, "jogo sem nome"));
             }
-            let (mut r, job) = saves().config(target.as_ref(), *on, *keep, *steam_mode);
+            let pc = match pc {
+                Some(raw) => match clean_pc(raw) {
+                    Some(p) => Some(p),
+                    None => return Some(refused(fail::INVALID, "nome de PC inválido")),
+                },
+                None => None,
+            };
+            let (mut r, job) = saves().config(target.as_ref(), *on, *keep, *steam_mode, pc.as_deref());
             let key = target.as_ref().map_or("", |t| t.name());
             let logged = super::oauth::logged_in();
             // O N vai para o Drive (vale nos dois PCs); emulador não tem N.
@@ -1822,7 +1859,7 @@ pub fn run_test(action: &str) -> i32 {
         a if a.starts_with("enable=") || a.starts_with("mode=") => {
             let (k, m) = a.split_once('=').unwrap_or_default();
             let m = if m == "launcher" { SteamMode::LauncherOnly } else { SteamMode::Together };
-            match s.config(Some(&SaveTarget::Game(game)), (k == "enable").then_some(true), None, Some(m)).1 {
+            match s.config(Some(&SaveTarget::Game(game)), (k == "enable").then_some(true), None, Some(m), None).1 {
                 Some(job) => run(&s, &d, job),
                 None => SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new() },
             }
@@ -2151,19 +2188,42 @@ mod tests {
         assert_eq!(s.mode(&steam), SteamMode::Together);
         assert_eq!(s.mode(&gog), SteamMode::LauncherOnly);
         // Ligar abre o Enable; trocar o geral realinha os jogos ligados que seguem o geral.
-        assert!(matches!(s.config(Some(&t(&steam)), Some(true), None, None).1, Some(Job::Enable(_))));
-        let (r, job) = s.config(None, None, None, Some(SteamMode::LauncherOnly));
+        assert!(matches!(s.config(Some(&t(&steam)), Some(true), None, None, None).1, Some(Job::Enable(_))));
+        let (r, job) = s.config(None, None, None, Some(SteamMode::LauncherOnly), None);
         assert!(matches!(job, Some(Job::Align(ref v)) if v.len() == 1 && v[0].name == "S"));
         assert!(matches!(r, Reply::SaveConfig { steam_mode_default: SteamMode::LauncherOnly, .. }));
         assert_eq!(s.mode(&steam), SteamMode::LauncherOnly);
         // O do jogo vence o geral; `General` volta a seguir o geral.
-        let (r, job) = s.config(Some(&t(&steam)), None, None, Some(SteamMode::Together));
+        let (r, job) = s.config(Some(&t(&steam)), None, None, Some(SteamMode::Together), None);
         assert!(matches!(job, Some(Job::Align(_))) && matches!(r, Reply::SaveConfig { steam_mode: Some(SteamMode::Together), .. }));
         assert_eq!(s.mode(&steam), SteamMode::Together);
-        assert!(s.config(None, None, None, Some(SteamMode::Together)).1.is_none(), "nenhum jogo ligado segue o geral: nada a realinhar");
-        let (r, _) = s.config(Some(&t(&steam)), None, None, Some(SteamMode::General));
+        assert!(s.config(None, None, None, Some(SteamMode::Together), None).1.is_none(), "nenhum jogo ligado segue o geral: nada a realinhar");
+        let (r, _) = s.config(Some(&t(&steam)), None, None, Some(SteamMode::General), None);
         assert!(matches!(r, Reply::SaveConfig { steam_mode: None, .. }));
         assert_eq!(s.mode(&steam), SteamMode::Together);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nome_do_pc_persiste_e_valida() {
+        let dir = std::env::temp_dir().join(format!("prisma-teste-pc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Saves::new(dir.clone(), &["x"], "PADRAO");
+        assert_eq!(s.pc(), "PADRAO");
+        let (r, job) = s.config(None, None, None, None, Some("PC-SALA"));
+        assert!(job.is_none());
+        assert!(matches!(r, Reply::SaveConfig { ref pc, .. } if pc == "PC-SALA"));
+        assert_eq!(s.pc(), "PC-SALA");
+        // Reabrindo do disco mantém o nome salvo.
+        let s2 = Saves::new(dir.clone(), &["x"], "OUTRO");
+        assert_eq!(s2.pc(), "PC-SALA");
+        // Validação de caracteres e limites.
+        assert_eq!(clean_pc("  Meu PC  ").as_deref(), Some("Meu PC"));
+        for bad in ["", "   ", ".", "..", "PC.", "a\\b", "a:b", "PC (antes de restaurar)"] {
+            assert_eq!(clean_pc(bad), None, "{bad}");
+        }
+        assert_eq!(clean_pc(&"a".repeat(41)), None);
+        assert_eq!(clean_pc(&"a".repeat(40)).as_deref(), Some("a".repeat(40).as_str()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -202,7 +202,8 @@ pub enum Request {
         game: SaveGame,
         slot: String,
     },
-    /// Lê e muda a configuração (`saves`). Sem `target`: só o geral (`keep` = slots por jogo, padrão 10).
+    /// Lê e muda a configuração (`saves`). Sem `target`: só o geral (`keep` = slots por jogo, padrão 10;
+    /// `pc` = nome deste PC nos slots, até 40 letras).
     /// Com `target`: o jogo ou emulador; `on: true` num jogo faz o primeiro slot e, no modo `LauncherOnly`,
     /// desliga a nuvem da Steam dele (só com a Steam fechada). `keep: Some(0)` volta ao geral;
     /// `steam_mode: General` num jogo volta ao geral. Mudar o modo de um jogo ligado abre um trabalho que liga
@@ -216,6 +217,8 @@ pub enum Request {
         keep: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         steam_mode: Option<SteamMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pc: Option<String>,
     },
     /// Dá nome a um slot (`label: Some("")` apaga; até 60 letras) e/ou fixa (`pinned`); fica no Drive e vale
     /// em todos os PCs (`saves`). Responde `SaveJob`; `done.slot` é o slot já mudado.
@@ -628,6 +631,10 @@ pub enum Page {
     Capture,
     /// Tela Controles (`page.controllers`).
     Controllers,
+    /// Tela Backup (`page.backup`).
+    Backup,
+    /// Tela Shaders (`page.shaders`).
+    Shaders,
     #[serde(other)]
     Unknown,
 }
@@ -1260,8 +1267,9 @@ mod tests {
                 r#"{"type":"save_sync","target":{"kind":"emulator","name":"PCSX2","saves":"C:\\m","states":""}}"#,
             ),
             (Request::SaveSlots { game: "Jogo".into() }, r#"{"type":"save_slots","game":"Jogo"}"#),
-            (Request::SaveConfig { target: None, on: None, keep: Some(5), steam_mode: None }, r#"{"type":"save_config","keep":5}"#),
-            (Request::SaveConfig { target: None, on: None, keep: None, steam_mode: Some(SteamMode::LauncherOnly) }, r#"{"type":"save_config","steam_mode":"launcher_only"}"#),
+            (Request::SaveConfig { target: None, on: None, keep: Some(5), steam_mode: None, pc: None }, r#"{"type":"save_config","keep":5}"#),
+            (Request::SaveConfig { target: None, on: None, keep: None, steam_mode: Some(SteamMode::LauncherOnly), pc: None }, r#"{"type":"save_config","steam_mode":"launcher_only"}"#),
+            (Request::SaveConfig { target: None, on: None, keep: None, steam_mode: None, pc: Some("SALA".into()) }, r#"{"type":"save_config","pc":"SALA"}"#),
             (Request::SaveStatus { job: 3 }, r#"{"type":"save_status","job":3}"#),
             (Request::SaveSlotEdit { game: "Jogo".into(), slot: "s.zip".into(), label: Some(String::new()), pinned: None }, r#"{"type":"save_slot_edit","game":"Jogo","slot":"s.zip","label":""}"#),
             (Request::SaveDownload { game: "Jogo".into(), slot: "s.zip".into(), dest: "D".into() }, r#"{"type":"save_download","game":"Jogo","slot":"s.zip","dest":"D"}"#),
@@ -1300,7 +1308,17 @@ mod tests {
 
     #[test]
     fn new_pages_parse() {
-        for (name, page) in [("energy", Page::Energy), ("fullscreen", Page::Fullscreen), ("sound", Page::Sound), ("hdr", Page::Hdr), ("nvidia", Page::Nvidia), ("capture", Page::Capture), ("controllers", Page::Controllers)] {
+        for (name, page) in [
+            ("energy", Page::Energy),
+            ("fullscreen", Page::Fullscreen),
+            ("sound", Page::Sound),
+            ("hdr", Page::Hdr),
+            ("nvidia", Page::Nvidia),
+            ("capture", Page::Capture),
+            ("controllers", Page::Controllers),
+            ("backup", Page::Backup),
+            ("shaders", Page::Shaders),
+        ] {
             let r: Request = serde_json::from_str(&format!(r#"{{"type":"open_page","page":"{name}"}}"#)).unwrap();
             assert_eq!(r, Request::OpenPage { page });
         }

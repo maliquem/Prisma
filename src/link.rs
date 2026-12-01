@@ -206,7 +206,7 @@ fn is_save_request(req: &Request) -> bool {
 
 fn save_if_off(req: &Request) -> Option<Reply> {
     (is_save_request(req) && !BACKUP_ON.load(Ordering::Relaxed)).then(|| Reply::Failed {
-        code: code::NOT_SUPPORTED.into(),
+        code: code::DISABLED.into(),
         reason: crate::i18n::tr("A função Backup está desligada").into_owned(),
     })
 }
@@ -236,6 +236,7 @@ fn req_page(req: &Request) -> Option<Page> {
         Request::Volume { .. } => Some(Page::Volume),
         Request::Hdr { .. } | Request::LaunchGame { .. } => Some(Page::Hdr),
         Request::NvidiaCatalog | Request::NvidiaGet { .. } | Request::NvidiaSet { .. } => Some(Page::Nvidia),
+        Request::Games { .. } => Some(Page::Games),
         Request::SetOption { option, .. } => option_page(option),
         _ => None,
     }
@@ -260,71 +261,94 @@ pub fn game_name() -> Option<String> {
     g.last().map(|(_, n)| n.clone())
 }
 
-/// O que este Prisma sabe fazer pelo launcher. Sem `page.game_profile`: ainda não há uma
-/// página de perfil por jogo.
+/// O que este Prisma sabe fazer pelo launcher, alinhado com `funcs_off` e as capacidades do PC.
 pub fn caps() -> Vec<String> {
-    caps_with(crate::pages::nvidia::available())
+    let cfg = crate::config::Config::load();
+    caps_with(crate::pages::nvidia::available(), |p| crate::pages::is_on(&cfg, p))
 }
 
-/// `nvidia`: há placa NVIDIA com driver; sem ela, nem a página nem as opções do driver.
-fn caps_with(nvidia: bool) -> Vec<String> {
-    let mut caps = vec![
-        cap::CAPTURE_DIRS,
-        cap::GAME_EVENTS,
-        cap::PAGE_METER,
-        cap::PAGE_SHARE,
-        cap::PAGE_ENERGY,
-        cap::PAGE_FULLSCREEN,
-        cap::PAGE_SOUND,
-        cap::PAGE_HDR,
-        cap::PAGE_CAPTURE,
-        cap::PAGE_CONTROLLERS,
-        cap::CONTROLLERS,
-        cap::CONTROLLERS_MAPPING,
-        cap::CONTROLLERS_KEYBOARD,
-        cap::SAVE_REPLAY,
-        cap::METER_VIEW,
-        cap::POWER_PLAN,
-        cap::FULLSCREEN,
-        cap::SOUND_VOLUME,
-        cap::HDR,
-        cap::WINDOW_SHOT,
-        cap::RECORD_WINDOW,
-        cap::RECORD_SCREEN,
-        cap::OPTIONS,
-        cap::METER_FPS_LIMIT,
-        cap::HDR_AUTO,
-        cap::SOUND_DEVICES,
-        cap::REPLAY_OPTIONS,
-        cap::FULLSCREENIZER,
-        cap::OPTIMIZE,
-        cap::METER_ON_LAUNCH,
-        cap::HDR_ON_LAUNCH,
-        cap::SOUND_GAME_VOLUME,
-        cap::SOUND_EQ,
-        cap::LAUNCH_HDR,
-        cap::GAMES,
-        cap::HDR_MODE,
-        cap::HDR_NATIVE,
-        cap::SHADERS,
-        cap::SHADERS_PRESET,
-        cap::WATCH,
-        cap::CONTROLLERS_GUIDE,
-        cap::CAPTURE_GAME_DIRS,
-        cap::SAVES,
-        cap::SAVES_DOWNLOAD,
-    ];
-    if cfg!(feature = "stream") {
-        caps.push(cap::SHARE_MODE);
-        caps.push(cap::SHARE_INVITE_GAME);
-        caps.push(cap::SHARE_INVITE);
-        caps.push(cap::SHARE_INVITE_MINUTES);
-        caps.push(cap::SHARE_ASK);
-        caps.push(cap::CONTROLLERS_BRIDGE);
+/// `nvidia`: há placa NVIDIA com driver; `on`: se a função da página está ligada em `funcs_off`.
+fn caps_with(nvidia: bool, on: impl Fn(Page) -> bool) -> Vec<String> {
+    let mut caps = vec![cap::GAME_EVENTS, cap::OPTIONS, cap::WATCH];
+    if on(Page::Meter) {
+        caps.extend([cap::PAGE_METER, cap::METER_VIEW, cap::METER_FPS_LIMIT, cap::METER_ON_LAUNCH]);
     }
-    if nvidia {
-        caps.push(cap::NVIDIA);
-        caps.push(cap::PAGE_NVIDIA);
+    if on(Page::Share) {
+        caps.push(cap::PAGE_SHARE);
+        if cfg!(feature = "stream") {
+            caps.extend([
+                cap::SHARE_MODE,
+                cap::SHARE_INVITE_GAME,
+                cap::SHARE_INVITE,
+                cap::SHARE_INVITE_MINUTES,
+                cap::SHARE_ASK,
+            ]);
+        }
+    }
+    if on(Page::Energy) {
+        caps.extend([cap::PAGE_ENERGY, cap::POWER_PLAN]);
+    }
+    if on(Page::Fullscreen) {
+        caps.extend([cap::PAGE_FULLSCREEN, cap::FULLSCREEN, cap::FULLSCREENIZER]);
+    }
+    if on(Page::Volume) {
+        caps.extend([
+            cap::PAGE_SOUND,
+            cap::SOUND_VOLUME,
+            cap::SOUND_DEVICES,
+            cap::SOUND_GAME_VOLUME,
+            cap::SOUND_EQ,
+        ]);
+    }
+    if on(Page::Hdr) {
+        caps.extend([
+            cap::PAGE_HDR,
+            cap::HDR,
+            cap::HDR_AUTO,
+            cap::HDR_ON_LAUNCH,
+            cap::LAUNCH_HDR,
+            cap::HDR_MODE,
+            cap::HDR_NATIVE,
+        ]);
+    }
+    if on(Page::Capture) {
+        caps.extend([
+            cap::CAPTURE_DIRS,
+            cap::PAGE_CAPTURE,
+            cap::SAVE_REPLAY,
+            cap::WINDOW_SHOT,
+            cap::RECORD_WINDOW,
+            cap::RECORD_SCREEN,
+            cap::REPLAY_OPTIONS,
+            cap::CAPTURE_GAME_DIRS,
+        ]);
+    }
+    if on(Page::Controllers) {
+        caps.extend([
+            cap::PAGE_CONTROLLERS,
+            cap::CONTROLLERS,
+            cap::CONTROLLERS_MAPPING,
+            cap::CONTROLLERS_KEYBOARD,
+            cap::CONTROLLERS_GUIDE,
+        ]);
+        if cfg!(feature = "stream") {
+            caps.push(cap::CONTROLLERS_BRIDGE);
+        }
+    }
+    if on(Page::Optimize) {
+        caps.push(cap::OPTIMIZE);
+    }
+    if on(Page::Games) {
+        caps.extend([cap::GAMES, cap::PAGE_GAME_PROFILE]);
+    }
+    if on(Page::Shaders) {
+        caps.extend([cap::PAGE_SHADERS, cap::SHADERS, cap::SHADERS_PRESET]);
+    }
+    if on(Page::Backup) {
+        caps.extend([cap::PAGE_BACKUP, cap::SAVES, cap::SAVES_DOWNLOAD]);
+    }
+    if nvidia && on(Page::Nvidia) {
+        caps.extend([cap::NVIDIA, cap::PAGE_NVIDIA]);
     }
     caps.into_iter().map(String::from).collect()
 }
@@ -493,25 +517,32 @@ fn drain_with(mut f: impl FnMut(Request) -> Outcome) {
     }
 }
 
+fn link_page(page: LinkPage) -> Option<Page> {
+    match page {
+        LinkPage::Meter => Some(Page::Meter),
+        LinkPage::Share => Some(Page::Share),
+        LinkPage::GameProfile => Some(Page::Games),
+        LinkPage::Energy => Some(Page::Energy),
+        LinkPage::Fullscreen => Some(Page::Fullscreen),
+        LinkPage::Sound => Some(Page::Volume),
+        LinkPage::Hdr => Some(Page::Hdr),
+        LinkPage::Nvidia if crate::pages::nvidia::available() => Some(Page::Nvidia),
+        LinkPage::Capture => Some(Page::Capture),
+        LinkPage::Controllers => Some(Page::Controllers),
+        LinkPage::Backup => Some(Page::Backup),
+        LinkPage::Shaders => Some(Page::Shaders),
+        _ => None,
+    }
+}
+
 impl App {
     pub(crate) fn on_link(&mut self, req: Request) -> Outcome {
         if req_page(&req).is_some_and(|p| !self.on(p)) {
-            return fail(code::NOT_SUPPORTED, "Esta função está desligada no Prisma");
+            return fail(code::DISABLED, "Esta função está desligada no Prisma");
         }
         match req {
             Request::OpenPage { page } => {
-                let page = match page {
-                    LinkPage::Meter => Page::Meter,
-                    LinkPage::Share => Page::Share,
-                    LinkPage::Energy => Page::Energy,
-                    LinkPage::Fullscreen => Page::Fullscreen,
-                    LinkPage::Sound => Page::Volume,
-                    LinkPage::Hdr => Page::Hdr,
-                    LinkPage::Nvidia if crate::pages::nvidia::available() => Page::Nvidia,
-                    LinkPage::Capture => Page::Capture,
-                    LinkPage::Controllers => Page::Controllers,
-                    _ => return Outcome::Done,
-                };
+                let Some(page) = link_page(page) else { return Outcome::Done };
                 if !self.on(page) {
                     return Outcome::Done;
                 }
@@ -1265,10 +1296,11 @@ mod tests {
     #[test]
     fn caps_follow_features() {
         for nvidia in [false, true] {
-            let caps = caps_with(nvidia);
+            let caps = caps_with(nvidia, |_| true);
             let has = |c: &str| caps.iter().any(|x| x == c);
             for c in [
-                cap::PAGE_METER, cap::PAGE_SHARE, cap::SAVE_REPLAY, cap::GAME_EVENTS, cap::CAPTURE_DIRS,
+                cap::PAGE_METER, cap::PAGE_SHARE, cap::PAGE_GAME_PROFILE, cap::PAGE_BACKUP, cap::PAGE_SHADERS,
+                cap::SAVE_REPLAY, cap::GAME_EVENTS, cap::CAPTURE_DIRS,
                 cap::METER_VIEW, cap::POWER_PLAN, cap::FULLSCREEN, cap::SOUND_VOLUME, cap::HDR,
                 cap::WINDOW_SHOT, cap::RECORD_WINDOW, cap::RECORD_SCREEN, cap::PAGE_ENERGY, cap::PAGE_FULLSCREEN,
                 cap::PAGE_SOUND, cap::PAGE_HDR, cap::PAGE_CAPTURE, cap::PAGE_CONTROLLERS, cap::CONTROLLERS,
@@ -1276,7 +1308,7 @@ mod tests {
                 cap::HDR_AUTO, cap::SOUND_DEVICES, cap::REPLAY_OPTIONS, cap::FULLSCREENIZER, cap::OPTIMIZE,
                 cap::METER_ON_LAUNCH, cap::HDR_ON_LAUNCH, cap::SOUND_GAME_VOLUME, cap::SOUND_EQ,
                 cap::LAUNCH_HDR, cap::GAMES, cap::HDR_MODE, cap::HDR_NATIVE, cap::SHADERS, cap::SHADERS_PRESET,
-                cap::WATCH, cap::CONTROLLERS_GUIDE, cap::CAPTURE_GAME_DIRS,
+                cap::WATCH, cap::CONTROLLERS_GUIDE, cap::CAPTURE_GAME_DIRS, cap::SAVES, cap::SAVES_DOWNLOAD,
             ] {
                 assert!(has(c), "{c}");
             }
@@ -1288,8 +1320,18 @@ mod tests {
             assert_eq!(has(cap::CONTROLLERS_BRIDGE), cfg!(feature = "stream"));
             assert_eq!(has(cap::NVIDIA), nvidia);
             assert_eq!(has(cap::PAGE_NVIDIA), nvidia);
-            assert!(!has(cap::PAGE_GAME_PROFILE));
         }
+        let off = caps_with(true, |p| !matches!(p, Page::Backup | Page::Games | Page::Shaders | Page::Nvidia));
+        let has_off = |c: &str| off.iter().any(|x| x == c);
+        for absent in [
+            cap::SAVES, cap::SAVES_DOWNLOAD, cap::PAGE_BACKUP,
+            cap::GAMES, cap::PAGE_GAME_PROFILE,
+            cap::SHADERS, cap::SHADERS_PRESET, cap::PAGE_SHADERS,
+            cap::NVIDIA, cap::PAGE_NVIDIA,
+        ] {
+            assert!(!has_off(absent), "{absent}");
+        }
+        assert!(has_off(cap::GAME_EVENTS) && has_off(cap::OPTIONS) && has_off(cap::WATCH) && has_off(cap::PAGE_METER));
     }
 
     #[test]
@@ -1587,10 +1629,14 @@ mod tests {
         set_backup_on(false);
         let blocked = save_if_off(&req);
         set_backup_on(true);
-        assert!(matches!(blocked, Some(Reply::Failed { ref code, .. }) if code == code::NOT_SUPPORTED));
+        assert!(matches!(blocked, Some(Reply::Failed { ref code, .. }) if code == code::DISABLED));
         assert_eq!(req_page(&Request::WindowShot { pid: 1 }), Some(Page::Capture));
         assert_eq!(req_page(&Request::SetPowerPlan { id: String::new() }), Some(Page::Energy));
         assert_eq!(req_page(&Request::SetOption { exe: "g.exe".into(), pid: 1, option: OptionValue::Shaders(true) }), Some(Page::Shaders));
+        assert_eq!(req_page(&Request::Games { games: Vec::new(), first: true }), Some(Page::Games));
         assert_eq!(req_page(&Request::Controllers), None);
+        assert_eq!(link_page(LinkPage::GameProfile), Some(Page::Games));
+        assert_eq!(link_page(LinkPage::Backup), Some(Page::Backup));
+        assert_eq!(link_page(LinkPage::Shaders), Some(Page::Shaders));
     }
 }

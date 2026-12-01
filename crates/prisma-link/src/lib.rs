@@ -54,6 +54,8 @@ pub mod cap {
     pub const PAGE_NVIDIA: &str = "page.nvidia";
     pub const PAGE_CAPTURE: &str = "page.capture";
     pub const PAGE_CONTROLLERS: &str = "page.controllers";
+    pub const PAGE_BACKUP: &str = "page.backup";
+    pub const PAGE_SHADERS: &str = "page.shaders";
     /// Lista dos controles ligados, com conexão, bateria e taxa (`Request::Controllers`).
     pub const CONTROLLERS: &str = "controllers";
     /// Perfis do mapeamento: listar, trocar, parar, ligar e desligar (`PadProfiles`, `SetPadProfile`,
@@ -141,4 +143,6 @@ pub mod fail {
     pub const NOT_FOUND: &str = "not_found";
     /// Saves: a Steam está aberta (a nuvem da Steam só muda com ela fechada).
     pub const STEAM_OPEN: &str = "steam_open";
+    /// A função pedida está desligada nas configurações do Prisma.
+    pub const DISABLED: &str = "disabled";
 }

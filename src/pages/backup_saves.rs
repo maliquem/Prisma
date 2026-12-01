@@ -196,7 +196,7 @@ impl State {
 
     fn config(&mut self, target: Option<SaveTarget>, on: Option<bool>, steam_mode: Option<SteamMode>) -> Option<&'static str> {
         let name = target.as_ref().map_or(String::new(), |t| t.name().to_string());
-        self.send(&name, Kind::Config, Request::SaveConfig { target, on, keep: None, steam_mode })
+        self.send(&name, Kind::Config, Request::SaveConfig { target, on, keep: None, steam_mode, pc: None })
     }
 
     /// O N escolhido para este alvo, ainda a caminho do Drive.
@@ -216,7 +216,7 @@ impl State {
         let Some(k) = self.keep.take() else { return };
         let name = k.game.as_ref().map_or(String::new(), |g| g.name.clone());
         let before = self.tasks.len();
-        let req = Request::SaveConfig { target: k.game.clone().map(SaveTarget::Game), on: None, keep: Some(k.value), steam_mode: None };
+        let req = Request::SaveConfig { target: k.game.clone().map(SaveTarget::Game), on: None, keep: Some(k.value), steam_mode: None, pc: None };
         self.send(&name, Kind::Config, req);
         // Até o Drive responder, a tela mostra o escolhido (a leitura de lá passa pelo valor antigo).
         if self.tasks.len() > before {
