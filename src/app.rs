@@ -1909,10 +1909,13 @@ impl App {
     }
 
     fn end_record_ui(&mut self) {
-        self.rec_start = None;
+        let was = self.rec_start.take().is_some();
         self.hud.hide();
         unsafe {
             let _ = KillTimer(Some(self.hub), TIMER_HUD);
+        }
+        if was {
+            crate::link::options_changed("");
         }
     }
 
@@ -1943,6 +1946,7 @@ impl App {
             e.send(Cmd::Record(path));
         }
         self.rec_start = Some(Instant::now());
+        crate::link::options_changed("");
         self.hud_update();
         unsafe {
             SetTimer(Some(self.hub), TIMER_HUD, 1000, None);

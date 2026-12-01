@@ -937,6 +937,18 @@ impl Saves {
         Ok(self.slots(pv, &folder)?.iter().map(|s| link_slot(s, cur.as_deref())).collect())
     }
 
+    /// Pastas de jogos de PC e emuladores existentes no Drive (todos os PCs que usam esta conta).
+    pub fn list_games(&self, pv: &dyn Provider) -> Res<(Vec<String>, Vec<String>)> {
+        let children = |sub: &str| -> Res<Vec<String>> {
+            let Some(folder) = self.folder(pv, &[sub], false)? else { return Ok(Vec::new()) };
+            let mut names: Vec<String> = pv.list(&folder).map_err(drive_err)?.into_iter().filter(|r| r.dir).map(|r| r.name).collect();
+            names.sort_by_key(|n| n.to_lowercase());
+            names.dedup();
+            Ok(names)
+        };
+        Ok((children(PC_DIR)?, children(EMU_DIR)?))
+    }
+
     /// Dá nome (`Some("")` apaga) ou fixa um slot; fica no Drive, vale em todos os PCs. Devolve o slot.
     pub fn edit_slot(&self, pv: &dyn Provider, name: &str, slot: &str, label: Option<&str>, pinned: Option<bool>) -> Res<SaveSlot> {
         let label = label.map(str::trim);
@@ -1775,6 +1787,16 @@ pub fn answer(req: &Request) -> Option<Reply> {
                 Err((code, reason)) => Reply::Failed { code: code.into(), reason },
             }
         }
+        Request::SaveGames => {
+            if !super::oauth::logged_in() {
+                return Some(refused(fail::NO_LOGIN, "conecte a conta do Google na página Backup do Prisma"));
+            }
+            let Some(d) = super::engine().drive() else { return Some(refused(fail::DRIVE, "rede: WinHTTP não abriu")) };
+            match saves().list_games(&*d) {
+                Ok((games, emulators)) => Reply::SaveGames { games, emulators },
+                Err((code, reason)) => Reply::Failed { code: code.into(), reason },
+            }
+        }
         Request::SaveConfig { target, on, keep, steam_mode, pc } => {
             if target.as_ref().is_some_and(|t| t.name().is_empty()) {
                 return Some(refused(fail::INVALID, "jogo sem nome"));
@@ -2285,6 +2307,40 @@ mod tests {
         std::fs::write(dir.join("save_r4.sav"), b"1").unwrap();
         assert_eq!(missing(&names, &[dir.clone()]), ["save_r0.sav"]);
         assert!(missing(&names, &[base.join("Outro")]).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lista_jogos_e_emuladores_no_drive() {
+        struct Fake(HashMap<String, Vec<Remote>>);
+        impl Provider for Fake {
+            fn root(&self) -> &str { "root" }
+            fn mkdir(&self, _: &str, _: &str) -> Result<String, String> { unreachable!() }
+            fn list(&self, parent: &str) -> Result<Vec<Remote>, String> {
+                Ok(self.0.get(parent).cloned().unwrap_or_default())
+            }
+            fn upload(&self, _: &Up, _: &Ctl) -> Result<(Remote, [u8; 32]), String> { unreachable!() }
+            fn trash(&self, _: &str) -> Result<(), String> { unreachable!() }
+        }
+        let dir = |id: &str, name: &str| Remote { id: id.into(), name: name.into(), dir: true, ..Default::default() };
+        let file = |id: &str, name: &str| Remote { id: id.into(), name: name.into(), dir: false, ..Default::default() };
+        let base = std::env::temp_dir().join(format!("prisma-saves-games-{}", std::process::id()));
+        let s = Saves::new(base.clone(), &["Game Saves"], "PC");
+        let empty = Fake([("root".into(), vec![])].into());
+        assert_eq!(s.list_games(&empty).unwrap(), (vec![], vec![]));
+        let fake = Fake(
+            [
+                ("root".into(), vec![dir("gs", "Game Saves")]),
+                ("gs".into(), vec![dir("pc", PC_DIR), dir("emu", EMU_DIR), file("cfg", SHARED)]),
+                ("pc".into(), vec![dir("g2", "zelda"), dir("g1", "Elden Ring"), file("junk", "readme.txt")]),
+                ("emu".into(), vec![dir("e2", "RetroArch"), dir("e1", "pcsx2")]),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            s.list_games(&fake).unwrap(),
+            (vec!["Elden Ring".into(), "zelda".into()], vec!["pcsx2".into(), "RetroArch".into()])
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

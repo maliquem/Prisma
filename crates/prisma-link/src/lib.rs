@@ -47,6 +47,8 @@ pub mod cap {
     pub const RECORD_WINDOW: &str = "capture.record_window";
     /// `Request::RecordScreen`.
     pub const RECORD_SCREEN: &str = "capture.record_screen";
+    /// `Reply::Options::recording` e `recording_target`, com aviso `OptionsChanged("")` ao começar ou parar.
+    pub const RECORD_STATE: &str = "capture.record_state";
     pub const PAGE_ENERGY: &str = "page.energy";
     pub const PAGE_FULLSCREEN: &str = "page.fullscreen";
     pub const PAGE_SOUND: &str = "page.sound";
@@ -96,6 +98,8 @@ pub mod cap {
     pub const SOUND_EQ: &str = "sound.eq";
     /// `Request::LaunchGame`: o Prisma abre o jogo que usa o HDR do Prisma.
     pub const LAUNCH_HDR: &str = "launch.hdr";
+    /// `Request::LaunchGame::working_dir`.
+    pub const LAUNCH_HDR_WORKDIR: &str = "launch.hdr.working_dir";
     /// `Request::Games`: o Prisma recebe a lista de jogos das lojas para a aba Jogos.
     pub const GAMES: &str = "games";
     /// `OptionValue::HdrMode` e `Reply::Options::hdr_mode`: o modo de HDR do jogo, o da aba HDR.
@@ -119,6 +123,8 @@ pub mod cap {
     pub const SAVES: &str = "saves";
     /// `Request::SaveDownload` (baixar o .zip de um slot para uma pasta).
     pub const SAVES_DOWNLOAD: &str = "saves.download";
+    /// `Request::SaveGames` -> `Reply::SaveGames` (descobrir jogos e emuladores no Drive).
+    pub const SAVES_GAMES: &str = "saves.games";
 }
 
 /// Códigos estáveis de `Reply::Failed`.

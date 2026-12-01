@@ -157,6 +157,8 @@ pub enum Request {
         exe: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_dir: Option<String>,
     },
     /// Jogos das lojas que o launcher lê, para a aba Jogos (`games`). Responde `Done`. Lista grande vai
     /// em partes, cada uma abaixo de `MAX_FRAME`: a com `first` troca a lista guardada, as outras somam.
@@ -243,6 +245,8 @@ pub enum Request {
     SaveStatus {
         job: u64,
     },
+    /// Jogos de PC e emuladores já salvos no Drive (`saves.games`). Responde `SaveGames`.
+    SaveGames,
     #[serde(other)]
     Unknown,
 }
@@ -703,6 +707,9 @@ pub enum Reply {
         mapping: bool,
         /// Parado pela combinação no controle ou pelo `PadStop`.
         stopped: bool,
+        /// A ponte do controle Xbox (`PadBridge`) está ligada na tela Controles.
+        #[serde(default)]
+        bridge: bool,
     },
     /// Resposta ao `ShareAsk`. `trust`: no pareamento, confiar no aparelho e não perguntar mais.
     ShareAnswer {
@@ -767,6 +774,12 @@ pub enum Reply {
         /// primeiro, como `..\nome.slangp`, e os da biblioteca seguem, até onde cabe.
         #[serde(default)]
         shader_presets: Vec<String>,
+        /// O Prisma está gravando agora (`capture.record_state`).
+        #[serde(default)]
+        recording: bool,
+        /// Alvo da gravação em andamento (`ShareMode::Game` = janela, `ShareMode::Screen` = tela).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recording_target: Option<ShareMode>,
     },
     /// Resposta a `SaveBackup`, `SaveSync`, `SaveRestore` e `SaveStatus`.
     SaveJob {
@@ -776,6 +789,11 @@ pub enum Reply {
     },
     SaveSlots {
         slots: Vec<SaveSlot>,
+    },
+    /// Resposta ao `SaveGames`: pastas de jogos de PC e emuladores existentes no Drive (`saves.games`).
+    SaveGames {
+        games: Vec<String>,
+        emulators: Vec<String>,
     },
     /// Resposta ao `SaveConfig`: o geral e, com `target`, o do jogo ou emulador.
     SaveConfig {
@@ -1001,8 +1019,9 @@ mod tests {
             Reply::Controllers {
                 pads: vec![Controller { name: "DualSense".into(), link: "usb".into(), battery: Some(15), charging: true, wired: false, rate_hz: Some(250), p99_us: Some(4100) }],
             },
-            Reply::PadProfiles { profiles: vec!["Desktop".into(), "Base".into()], active: "Desktop".into(), mapping: true, stopped: false },
+            Reply::PadProfiles { profiles: vec!["Desktop".into(), "Base".into()], active: "Desktop".into(), mapping: true, stopped: false, bridge: true },
             Reply::ShareAnswer { allow: true, trust: false },
+            Reply::SaveGames { games: vec!["Jogo".into()], emulators: vec!["PCSX2".into()] },
         ];
         for r in replies {
             let json = serde_json::to_string(&r).unwrap();
@@ -1036,8 +1055,12 @@ mod tests {
             (Request::ShareInviteForGame { exe: "g.exe".into(), minutes: Some(30), to: Some("ana".into()) }, r#"{"type":"share_invite_for_game","exe":"g.exe","minutes":30,"to":"ana"}"#),
             (Request::ShareInviteCancel { exe: "g.exe".into() }, r#"{"type":"share_invite_cancel","exe":"g.exe"}"#),
             (
-                Request::LaunchGame { exe: "C:/g/g.exe".into(), args: vec!["-w".into()] },
+                Request::LaunchGame { exe: "C:/g/g.exe".into(), args: vec!["-w".into()], working_dir: None },
                 r#"{"type":"launch_game","exe":"C:/g/g.exe","args":["-w"]}"#,
+            ),
+            (
+                Request::LaunchGame { exe: "C:/g/g.exe".into(), args: vec![], working_dir: Some("C:/g".into()) },
+                r#"{"type":"launch_game","exe":"C:/g/g.exe","args":[],"working_dir":"C:/g"}"#,
             ),
             (
                 Request::Games { games: vec![StoreGame { name: "Jogo".into(), exe: "C:/g/g.exe".into(), folder: "C:/g".into(), store: "Steam".into(), size: 5 }], first: true },
@@ -1108,6 +1131,8 @@ mod tests {
                 shaders: true,
                 shader_preset: r"crt\crt-lottes.slangp".into(),
                 shader_presets: vec![r"..\meu.slangp".into(), r"crt\crt-lottes.slangp".into()],
+                recording: true,
+                recording_target: Some(ShareMode::Game),
             },
             Reply::Options {
                 meter: MeterView::Off,
@@ -1135,6 +1160,8 @@ mod tests {
                 shaders: false,
                 shader_preset: String::new(),
                 shader_presets: vec![],
+                recording: false,
+                recording_target: None,
             },
         ];
         for r in replies {
@@ -1183,6 +1210,8 @@ mod tests {
             shaders: true,
             shader_preset: "x".into(),
             shader_presets: vec!["x".into()],
+            recording: false,
+            recording_target: None,
         })
         .unwrap();
         assert!(matches!(serde_json::from_str::<OldReply>(&new).unwrap(), OldReply::Options { optimize: true, eq_profile } if eq_profile == "FPS"));
@@ -1273,6 +1302,7 @@ mod tests {
             (Request::SaveStatus { job: 3 }, r#"{"type":"save_status","job":3}"#),
             (Request::SaveSlotEdit { game: "Jogo".into(), slot: "s.zip".into(), label: Some(String::new()), pinned: None }, r#"{"type":"save_slot_edit","game":"Jogo","slot":"s.zip","label":""}"#),
             (Request::SaveDownload { game: "Jogo".into(), slot: "s.zip".into(), dest: "D".into() }, r#"{"type":"save_download","game":"Jogo","slot":"s.zip","dest":"D"}"#),
+            (Request::SaveGames, r#"{"type":"save_games"}"#),
         ];
         for (req, json) in cases {
             assert_eq!(serde_json::to_string(&req).unwrap(), json);

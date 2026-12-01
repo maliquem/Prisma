@@ -173,17 +173,33 @@ pub fn launch_option() -> String {
     format!("\"{me}\" --hdr %command%")
 }
 
-/// `prisma.exe --hdr jogo.exe [argumentos]`: abre o jogo com o HDR do Prisma se ele for a escolha,
-/// espera o jogo fechar (a Steam conta o tempo por este processo) e passa os ajustes ao vivo.
+/// `prisma.exe --hdr [--dir <pasta>] jogo.exe [argumentos]`: abre o jogo com o HDR do Prisma se ele
+/// for a escolha, espera o jogo fechar (a Steam conta o tempo por este processo) e passa os ajustes ao vivo.
 pub fn run_args() -> bool {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_none_or(|a| a != "--hdr") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) != Some("--hdr") {
         return false;
     }
-    let Some(exe) = args.next().map(|a| a.to_string_lossy().to_string()) else { return true };
-    let rest: Vec<String> = args.map(|a| a.to_string_lossy().to_string()).collect();
-    run(&exe, &rest);
+    if let Some((dir, exe, rest)) = parse_hdr_args(&args) {
+        run(&exe, &rest, dir.as_deref());
+    }
     true
+}
+
+fn parse_hdr_args(args: &[String]) -> Option<(Option<String>, String, Vec<String>)> {
+    let mut it = args.iter();
+    if it.next().map(String::as_str) != Some("--hdr") {
+        return None;
+    }
+    let first = it.next()?;
+    let (work_dir, exe) = if first == "--dir" {
+        let dir = it.next()?.clone();
+        let exe = it.next()?.clone();
+        ((!dir.is_empty()).then_some(dir), exe)
+    } else {
+        (None, first.clone())
+    };
+    Some((work_dir, exe, it.cloned().collect()))
 }
 
 /// Junta os argumentos de volta numa linha de comando.
@@ -371,36 +387,64 @@ fn serve(l: &crate::sys::inject::Limiter, name: &str, mut hdr: Hdr) {
     }
 }
 
-fn run(exe: &str, args: &[String]) {
+fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
     let name = super::procs::exe_name(exe);
     let cfg = crate::config::Config::load();
     let line = join(args);
     if let Some(hdr) = game_hdr(&cfg, &name) {
-        match allowed(&cfg, exe).and_then(|_| crate::sys::inject::Limiter::launch(exe, &line, &hdr)) {
+        match allowed(&cfg, exe).and_then(|_| crate::sys::inject::Limiter::launch(exe, &line, &hdr, working_dir)) {
             Ok(l) => return serve(&l, &name, hdr),
             Err(e) => crate::config::log(&format!("HDR do Prisma: {name} abre sem ele ({e})")),
         }
     }
-    let dir = std::path::Path::new(exe).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let dir = working_dir
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::path::Path::new(exe).parent().map(|p| p.to_path_buf()))
+        .unwrap_or_default();
     let _ = std::process::Command::new(exe).args(args).current_dir(dir).status();
 }
 
 /// "Abrir com HDR" de um jogo fora da Steam, ou o jogo que o Prisma Launcher pediu: o Prisma abre outra
 /// cópia dele com `--hdr`, como usuário comum.
-pub fn open(path: &str, args: &[String]) -> bool {
+pub fn open(path: &str, args: &[String], working_dir: Option<&str>) -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     let me = me.display().to_string();
-    let dir = std::path::Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let custom = working_dir.map(str::trim).filter(|d| !d.is_empty());
+    let dir = custom
+        .map(str::to_string)
+        .unwrap_or_else(|| std::path::Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default());
     if crate::startup::is_elevated() {
-        return super::quick::run_as_user(&me, &format!("--hdr \"{path}\" {}", join(args)), &dir, Default::default());
+        let mut prefix = String::from("--hdr ");
+        if let Some(d) = custom {
+            prefix.push_str(&format!("--dir {} ", join(&[d.to_string()])));
+        }
+        return super::quick::run_as_user(&me, &format!("{prefix}\"{path}\" {}", join(args)), &dir, Default::default());
     }
-    std::process::Command::new(me).arg("--hdr").arg(path).args(args).current_dir(dir).spawn().is_ok()
+    let mut cmd = std::process::Command::new(me);
+    cmd.arg("--hdr");
+    if let Some(d) = custom {
+        cmd.args(["--dir", d]);
+    }
+    cmd.arg(path).args(args).current_dir(dir).spawn().is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sys::inject::Scan;
+
+    #[test]
+    fn parses_hdr_args_with_optional_dir() {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_hdr_args(&s(&["--hdr", "C:\\g\\g.exe", "-w"])), Some((None, "C:\\g\\g.exe".into(), s(&["-w"]))));
+        assert_eq!(
+            parse_hdr_args(&s(&["--hdr", "--dir", "C:\\pasta com espaco", "C:\\g\\g.exe", "-dx11"])),
+            Some((Some("C:\\pasta com espaco".into()), "C:\\g\\g.exe".into(), s(&["-dx11"])))
+        );
+        assert_eq!(parse_hdr_args(&s(&["--hdr"])), None);
+        assert_eq!(parse_hdr_args(&s(&["--outro", "g.exe"])), None);
+    }
 
     #[test]
     fn native_detection() {

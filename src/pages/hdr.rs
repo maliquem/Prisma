@@ -651,7 +651,7 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
     if let Some((path, steam)) = launch {
         let ok = match steam {
             Some(id) => crate::sys::quick::open_as_user(&format!("steam://rungameid/{id}")),
-            None => autohdr::open(&path, &[]),
+            None => autohdr::open(&path, &[], None),
         };
         if !ok {
             app.toast.info("Não consegui abrir o jogo.");

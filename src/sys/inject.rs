@@ -283,14 +283,18 @@ impl Limiter {
     /// Abre o jogo parado, carrega a DLL com o HDR pedido e só então solta: a cadeia de troca nasce
     /// já com o proxy. Se a DLL não carregar, o jogo abre normal, sem HDR. Quem chama confere o anti-cheat
     /// (`autohdr::allowed`).
-    pub fn launch(exe: &str, args: &str, hdr: &Hdr) -> std::result::Result<Self, String> {
+    pub fn launch(exe: &str, args: &str, hdr: &Hdr, working_dir: Option<&str>) -> std::result::Result<Self, String> {
         unsafe {
             let mut kind = 0;
             if GetBinaryTypeW(&HSTRING::from(exe), &mut kind).is_err() || kind != SCS_64BIT_BINARY {
                 return Err("o jogo não é 64 bits".into());
             }
             let path = dll_path(DLL, "limiter", "prisma_hook", "dll").ok_or("sem a DLL")?;
-            let dir = std::path::Path::new(exe).parent().ok_or("caminho sem pasta")?;
+            let dir = working_dir
+                .filter(|d| !d.is_empty())
+                .map(std::path::Path::new)
+                .or_else(|| std::path::Path::new(exe).parent())
+                .ok_or("caminho sem pasta")?;
             let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
             let mut line: Vec<u16> = format!("\"{exe}\" {args}").trim_end().encode_utf16().chain(Some(0)).collect();
@@ -550,7 +554,7 @@ impl Drop for Limiter {
 pub fn test_hdr(out: &str, exe: &str, params: &str, args: &str) {
     let cfg = crate::config::Config::load();
     let mut hdr = crate::sys::autohdr::calibrated(&cfg, &crate::sys::autohdr::primary_gdi());
-    let mut l = match Limiter::launch(exe, args, &hdr) {
+    let mut l = match Limiter::launch(exe, args, &hdr, None) {
         Ok(l) => l,
         Err(e) => {
             let _ = std::fs::write(out, format!("não abriu: {e}\n"));

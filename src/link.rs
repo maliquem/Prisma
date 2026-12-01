@@ -87,13 +87,14 @@ impl PartialEq for Outcome {
 /// Falha com o código e o motivo no idioma do Prisma.
 /// Um controle como o launcher recebe: só números inteiros, porque `Reply` compara com `Eq`.
 /// Perfis do mapeamento, o que está em uso e se está ligado ou parado.
-fn pad_profiles() -> Reply {
+fn pad_profiles(bridge: bool) -> Reply {
     Reply::PadProfiles {
         profiles: remap::profiles().into_iter().map(|p| p.name).collect(),
         active: remap::active().unwrap_or_default(),
         // O Launcher chama o modo Teclado e mouse de mapeamento; o motor roda nos dois modos.
         mapping: remap::kbm(),
         stopped: remap::stopped(),
+        bridge,
     }
 }
 
@@ -201,6 +202,7 @@ fn is_save_request(req: &Request) -> bool {
             | Request::SaveSlots { .. }
             | Request::SaveConfig { .. }
             | Request::SaveStatus { .. }
+            | Request::SaveGames
     )
 }
 
@@ -307,6 +309,7 @@ fn caps_with(nvidia: bool, on: impl Fn(Page) -> bool) -> Vec<String> {
             cap::HDR_AUTO,
             cap::HDR_ON_LAUNCH,
             cap::LAUNCH_HDR,
+            cap::LAUNCH_HDR_WORKDIR,
             cap::HDR_MODE,
             cap::HDR_NATIVE,
         ]);
@@ -319,6 +322,7 @@ fn caps_with(nvidia: bool, on: impl Fn(Page) -> bool) -> Vec<String> {
             cap::WINDOW_SHOT,
             cap::RECORD_WINDOW,
             cap::RECORD_SCREEN,
+            cap::RECORD_STATE,
             cap::REPLAY_OPTIONS,
             cap::CAPTURE_GAME_DIRS,
         ]);
@@ -345,7 +349,7 @@ fn caps_with(nvidia: bool, on: impl Fn(Page) -> bool) -> Vec<String> {
         caps.extend([cap::PAGE_SHADERS, cap::SHADERS, cap::SHADERS_PRESET]);
     }
     if on(Page::Backup) {
-        caps.extend([cap::PAGE_BACKUP, cap::SAVES, cap::SAVES_DOWNLOAD]);
+        caps.extend([cap::PAGE_BACKUP, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES]);
     }
     if nvidia && on(Page::Nvidia) {
         caps.extend([cap::NVIDIA, cap::PAGE_NVIDIA]);
@@ -583,7 +587,7 @@ impl App {
                 Outcome::Done
             }
             Request::Controllers => Outcome::Reply(Reply::Controllers { pads: crate::sys::pads::list().iter().map(controller_of).collect() }),
-            Request::PadProfiles => Outcome::Reply(pad_profiles()),
+            Request::PadProfiles => Outcome::Reply(pad_profiles(self.cfg.pad_xbox)),
             Request::SetPadProfile { name } => {
                 if !remap::enabled() {
                     Outcome::Failed(code::NOT_SUPPORTED, crate::i18n::tr("O controle como teclado e mouse está desligado").into_owned())
@@ -654,11 +658,17 @@ impl App {
                 }
             }
             Request::Hdr { on } => Outcome::Later(Box::new(move || hdr_reply(on))),
-            Request::LaunchGame { exe, args } => {
+            Request::LaunchGame { exe, args, working_dir } => {
                 if !autohdr::uses_prisma(&self.cfg, &exe) {
                     return fail(code::NOT_SUPPORTED, "O jogo não usa o HDR do Prisma");
                 }
-                if autohdr::open(&exe, &args) { Outcome::Reply(Reply::Done) } else { fail(code::FAILED, "O Prisma não abriu o jogo") }
+                let wd = working_dir.as_deref().map(str::trim).filter(|d| !d.is_empty());
+                if let Some(d) = wd {
+                    if d.contains('"') || d.chars().any(char::is_control) || !std::path::Path::new(d).is_dir() {
+                        return fail(code::INVALID, "Pasta de trabalho inválida");
+                    }
+                }
+                if autohdr::open(&exe, &args, wd) { Outcome::Reply(Reply::Done) } else { fail(code::FAILED, "O Prisma não abriu o jogo") }
             }
             Request::Games { games, first } => {
                 crate::games::receive(&mut self.cfg.games, games, first);
@@ -754,7 +764,8 @@ impl App {
             | Request::SaveConfig { .. }
             | Request::SaveSlotEdit { .. }
             | Request::SaveDownload { .. }
-            | Request::SaveStatus { .. } => Outcome::Done,
+            | Request::SaveStatus { .. }
+            | Request::SaveGames => Outcome::Done,
         }
     }
 
@@ -816,6 +827,8 @@ impl App {
             autohdr::NATIVE_NO => Some(false),
             _ => None,
         };
+        let recording = self.is_recording();
+        let recording_target = recording.then_some(if self.rec_window { ShareMode::Game } else { ShareMode::Screen });
         let exe = exe.to_string();
         Outcome::Later(Box::new(move || {
             let same = |e: &str| !exe.is_empty() && e.eq_ignore_ascii_case(&exe);
@@ -852,6 +865,8 @@ impl App {
                 shaders: shader.as_ref().is_some_and(|p| p.on),
                 shader_preset: shader.as_ref().map(crate::pages::shaders::preset_of).unwrap_or_default(),
                 shader_presets: crate::pages::shaders::offered(),
+                recording,
+                recording_target,
             };
             let r = rev_of(&reply);
             if let Reply::Options { rev, .. } = &mut reply {
@@ -1298,13 +1313,13 @@ mod tests {
                 cap::PAGE_METER, cap::PAGE_SHARE, cap::PAGE_GAME_PROFILE, cap::PAGE_BACKUP, cap::PAGE_SHADERS,
                 cap::SAVE_REPLAY, cap::GAME_EVENTS, cap::CAPTURE_DIRS,
                 cap::METER_VIEW, cap::POWER_PLAN, cap::FULLSCREEN, cap::SOUND_VOLUME, cap::HDR,
-                cap::WINDOW_SHOT, cap::RECORD_WINDOW, cap::RECORD_SCREEN, cap::PAGE_ENERGY, cap::PAGE_FULLSCREEN,
+                cap::WINDOW_SHOT, cap::RECORD_WINDOW, cap::RECORD_SCREEN, cap::RECORD_STATE, cap::PAGE_ENERGY, cap::PAGE_FULLSCREEN,
                 cap::PAGE_SOUND, cap::PAGE_HDR, cap::PAGE_CAPTURE, cap::PAGE_CONTROLLERS, cap::CONTROLLERS,
                 cap::CONTROLLERS_MAPPING, cap::CONTROLLERS_KEYBOARD, cap::OPTIONS, cap::METER_FPS_LIMIT,
                 cap::HDR_AUTO, cap::SOUND_DEVICES, cap::REPLAY_OPTIONS, cap::FULLSCREENIZER, cap::OPTIMIZE,
                 cap::METER_ON_LAUNCH, cap::HDR_ON_LAUNCH, cap::SOUND_GAME_VOLUME, cap::SOUND_EQ,
-                cap::LAUNCH_HDR, cap::GAMES, cap::HDR_MODE, cap::HDR_NATIVE, cap::SHADERS, cap::SHADERS_PRESET,
-                cap::WATCH, cap::CONTROLLERS_GUIDE, cap::CAPTURE_GAME_DIRS, cap::SAVES, cap::SAVES_DOWNLOAD,
+                cap::LAUNCH_HDR, cap::LAUNCH_HDR_WORKDIR, cap::GAMES, cap::HDR_MODE, cap::HDR_NATIVE, cap::SHADERS, cap::SHADERS_PRESET,
+                cap::WATCH, cap::CONTROLLERS_GUIDE, cap::CAPTURE_GAME_DIRS, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES,
             ] {
                 assert!(has(c), "{c}");
             }
@@ -1320,7 +1335,7 @@ mod tests {
         let off = caps_with(true, |p| !matches!(p, Page::Backup | Page::Games | Page::Shaders | Page::Nvidia));
         let has_off = |c: &str| off.iter().any(|x| x == c);
         for absent in [
-            cap::SAVES, cap::SAVES_DOWNLOAD, cap::PAGE_BACKUP,
+            cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::PAGE_BACKUP,
             cap::GAMES, cap::PAGE_GAME_PROFILE,
             cap::SHADERS, cap::SHADERS_PRESET, cap::PAGE_SHADERS,
             cap::NVIDIA, cap::PAGE_NVIDIA,
@@ -1372,6 +1387,7 @@ mod tests {
             Request::SetOption { exe: String::new(), pid: 0, option: OptionValue::NativeHdr(None) },
             Request::SetOption { exe: String::new(), pid: 0, option: OptionValue::Shaders(true) },
             Request::SetOption { exe: String::new(), pid: 0, option: OptionValue::ShaderPreset(String::new()) },
+            Request::LaunchGame { exe: String::new(), args: Vec::new(), working_dir: None },
         ];
         for r in &answer {
             assert_eq!(wait_of(r), Wait::Answer, "{r:?}");
@@ -1620,12 +1636,13 @@ mod tests {
 
     #[test]
     fn backup_off_blocks_save_requests_and_maps_pages() {
-        let req = Request::SaveStatus { job: 1 };
-        assert!(save_if_off(&req).is_none());
-        set_backup_on(false);
-        let blocked = save_if_off(&req);
-        set_backup_on(true);
-        assert!(matches!(blocked, Some(Reply::Failed { ref code, .. }) if code == code::DISABLED));
+        for req in [Request::SaveStatus { job: 1 }, Request::SaveGames] {
+            assert!(save_if_off(&req).is_none());
+            set_backup_on(false);
+            let blocked = save_if_off(&req);
+            set_backup_on(true);
+            assert!(matches!(blocked, Some(Reply::Failed { ref code, .. }) if code == code::DISABLED));
+        }
         assert_eq!(req_page(&Request::WindowShot { pid: 1 }), Some(Page::Capture));
         assert_eq!(req_page(&Request::SetPowerPlan { id: String::new() }), Some(Page::Energy));
         assert_eq!(req_page(&Request::SetOption { exe: "g.exe".into(), pid: 1, option: OptionValue::Shaders(true) }), Some(Page::Shaders));
