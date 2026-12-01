@@ -88,6 +88,12 @@ try {
         git add index.html c/index.html
 
         if ((git status --porcelain) -or -not $hasHead) {
+            $gitName = git config user.name
+            $gitEmail = git config user.email
+            if (-not $gitName) { $gitName = git -C $root config user.name }
+            if (-not $gitEmail) { $gitEmail = git -C $root config user.email }
+            if ($gitName) { git config user.name $gitName }
+            if ($gitEmail) { git config user.email $gitEmail }
             git commit -m 'Atualiza redirecionador de convites'
             if ($LASTEXITCODE) { throw 'Falha ao criar commit.' }
             git push -u origin main
