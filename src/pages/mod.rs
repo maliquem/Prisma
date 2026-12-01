@@ -43,6 +43,12 @@ pub mod share {
         header(ui, a, "Compartilhar tela", "Esta cópia do Prisma foi compilada sem o compartilhamento.");
     }
 
+    pub fn open_files_tab() {}
+
+    pub fn files_picked(_app: &mut App, _kind: usize, _paths: Vec<String>) {}
+
+    pub fn sync_files_session() {}
+
     pub fn shutdown() {}
 
     pub fn tick(_app: &mut App) {}

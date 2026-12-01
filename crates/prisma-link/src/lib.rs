@@ -12,9 +12,9 @@ mod server;
 
 pub use frame::{read_frame, write_frame};
 pub use proto::{
-    AudioDevice, Capabilities, Controller, FpsLimit, GameInvite, HdrMode, InviteState, MeterView, NvidiaKind, NvidiaSetting, NvidiaValue, OptionValue, Page,
-    PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveState, SaveTarget, ShareMode, StateFrom, SteamMode, StoreGame,
-    VolumeChange,
+    AudioDevice, Capabilities, Controller, FileItem, FilePeer, FileTransfer, FileTransferState, FpsLimit, GameInvite, HdrMode, InviteState, MeterView, NvidiaKind,
+    NvidiaSetting, NvidiaValue, OptionValue, Page, PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveState, SaveTarget,
+    ShareMode, StateFrom, SteamMode, StoreGame, VolumeChange,
 };
 
 #[cfg(windows)]
@@ -127,6 +127,8 @@ pub mod cap {
     pub const SAVES_GAMES: &str = "saves.games";
     /// `Request::SaveSlotsJob` e `Request::SaveGamesJob` (respondem `SaveJob`, sem travar o pipe).
     pub const SAVES_ASYNC: &str = "saves.async";
+    /// Compartilhamento de arquivos P2P (`FilesStatus`, `FilesSetActive`, `FilesAdd`, `FilesRemove`, `FilesDownload`, `FilesCancel`).
+    pub const FILES: &str = "files";
 }
 
 /// Códigos estáveis de `Reply::Failed`.

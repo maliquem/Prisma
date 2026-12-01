@@ -3908,3 +3908,37 @@ Crie o bot com /newbot no @BotFather e copie o token da API.	Create your bot wit
 Documentação oficial da Bot API do Telegram.	Official Telegram Bot API documentation.
 Atalhos globais para abrir programas e funções do Prisma.	Global shortcuts for launching programs and Prisma features.
 Crie um projeto → ative a Google Drive API → Tela de consentimento (Em produção + escopo drive.file) → ID do cliente OAuth (App para computador) → baixe o JSON.	Create a project → enable Google Drive API → Consent screen (In production + drive.file scope) → OAuth client ID (Desktop app) → download the JSON.
+Compartilhar no Prisma	Share with Prisma
+Ligar arquivos	Turn on files
+Adicionar arquivo	Add file
+Salvar em:	Save to:
+Escolher...	Browse...
+Sessão de tela	Screen session
+Sessão de tela · {} PC(s)	Screen session · {} PC(s)
+Online · {} PC(s)	Online · {} PC(s)
+Computadores	Computers
+Permitir arquivos	Allow files
+Visitante	Viewer
+Sessão	Session
+Compartilhando	Sharing
+Sem permissão de arquivos	Files permission disabled
+direto	direct
+relé	relay
+item	item
+itens	items
+Arquivos de	Files from
+Transferências	Transfers
+Falhou	Failed
+Aguardando	Waiting
+Falha na transferência	Transfer failed
+Nenhuma transferência em andamento.	No active transfers.
+Nenhum item compartilhado. Use Adicionar arquivo ou Adicionar pasta acima, ou Compartilhar no Prisma no Explorer.	No items shared yet. Use Add file or Add folder above, or Share with Prisma in Explorer.
+Este computador ainda não tem permissão para compartilhar arquivos.	This computer does not have permission to share files yet.
+Este computador está offline no momento.	This computer is currently offline.
+Nenhum arquivo ou pasta compartilhado por este computador.	No files or folders shared by this computer.
+Permissão de arquivos liberada	File sharing allowed
+Adicionado ao compartilhamento de arquivos	Added to file sharing
+Este item já está compartilhado	This item is already shared
+compartilhar arquivos	file sharing
+arquivo	file
+arquivos	files

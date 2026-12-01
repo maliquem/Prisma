@@ -9,6 +9,7 @@
 mod clip;
 #[cfg(feature = "stream")]
 pub mod cursor;
+pub mod files;
 mod hud;
 #[cfg(feature = "stream")]
 pub mod code;
@@ -237,6 +238,8 @@ pub const SYSTEM: u8 = 16;
 pub const COPY: u8 = 32;
 /// O microfone de quem assiste toca no CABLE Input do host (VB-CABLE).
 pub const MIC: u8 = 64;
+/// Compartilhamento de arquivos P2P entre os dois PCs.
+pub const FILES: u8 = 128;
 pub const TOTAL: u8 = 0xFF;
 
 /// Predefinições: nome no arquivo e na linha de comando, nome na tela, permissões.
@@ -246,7 +249,7 @@ pub const PRESETS: [(&str, &str, u8); 4] = [
     ("teclado-mouse", "Ver, controle, teclado e mouse", SOUND | PAD | KEYBOARD | MOUSE),
     ("ver", "Só ver", SOUND),
 ];
-pub const PERM_NAMES: [(&str, &str, u8); 7] = [
+pub const PERM_NAMES: [(&str, &str, u8); 8] = [
     ("som", "som", SOUND),
     ("controle", "controle de jogo", PAD),
     ("teclado", "teclado", KEYBOARD),
@@ -254,6 +257,7 @@ pub const PERM_NAMES: [(&str, &str, u8); 7] = [
     ("sistema", "tela segura do Windows", SYSTEM),
     ("copiar", "área de transferência", COPY),
     ("microfone", "microfone de quem assiste", MIC),
+    ("arquivos", "compartilhar arquivos", FILES),
 ];
 
 /// Lê uma predefinição ou uma lista como `som,controle`. `video` é só o vídeo, sem nada mais.
@@ -1036,7 +1040,9 @@ mod tests {
         // Ida e volta pelo arquivo.
         assert_eq!(parse_perms("teclado,mouse,sistema"), Some(KEYBOARD | MOUSE | SYSTEM));
         assert_eq!(parse_perms("copiar"), Some(COPY));
-        for p in [0, SOUND, PAD, SOUND | PAD, PAD | MOUSE, KEYBOARD | MOUSE, SOUND | PAD | KEYBOARD | MOUSE, SYSTEM | MOUSE, TOTAL] {
+        assert_eq!(parse_perms("arquivos"), Some(FILES));
+        assert_eq!(TOTAL & FILES, FILES);
+        for p in [0, SOUND, PAD, SOUND | PAD, PAD | MOUSE, KEYBOARD | MOUSE, SOUND | PAD | KEYBOARD | MOUSE, SYSTEM | MOUSE, SOUND | FILES, TOTAL] {
             assert_eq!(parse_perms(&perms_key(p)), Some(p), "{p}");
         }
         assert_eq!(perms_text(SOUND | PAD), "Ver e usar controle");

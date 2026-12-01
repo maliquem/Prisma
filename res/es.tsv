@@ -3902,3 +3902,37 @@ Crie o bot com /newbot no @BotFather e copie o token da API.	Crea el bot con /ne
 Documentação oficial da Bot API do Telegram.	Documentación oficial de la Bot API de Telegram.
 Atalhos globais para abrir programas e funções do Prisma.	Atajos globales para abrir programas y funciones de Prisma.
 Crie um projeto → ative a Google Drive API → Tela de consentimento (Em produção + escopo drive.file) → ID do cliente OAuth (App para computador) → baixe o JSON.	Crea un proyecto → habilita Google Drive API → Pantalla de consentimiento (En producción + ámbito drive.file) → ID de cliente OAuth (App de escritorio) → descarga el JSON.
+Compartilhar no Prisma	Compartir en Prisma
+Ligar arquivos	Activar archivos
+Adicionar arquivo	Añadir archivo
+Salvar em:	Guardar en:
+Escolher...	Elegir...
+Sessão de tela	Sesión de pantalla
+Sessão de tela · {} PC(s)	Sesión de pantalla · {} PC(s)
+Online · {} PC(s)	En línea · {} PC(s)
+Computadores	Equipos
+Permitir arquivos	Permitir archivos
+Visitante	Visor
+Sessão	Sesión
+Compartilhando	Compartiendo
+Sem permissão de arquivos	Sin permiso de archivos
+direto	directo
+relé	relé
+item	elemento
+itens	elementos
+Arquivos de	Archivos de
+Transferências	Transferencias
+Falhou	Error
+Aguardando	En espera
+Falha na transferência	Error en la transferencia
+Nenhuma transferência em andamento.	No hay transferencias activas.
+Nenhum item compartilhado. Use Adicionar arquivo ou Adicionar pasta acima, ou Compartilhar no Prisma no Explorer.	Aún no hay elementos compartidos. Usa Añadir archivo o Añadir carpeta arriba, o Compartir en Prisma en el Explorador.
+Este computador ainda não tem permissão para compartilhar arquivos.	Este equipo aún no tiene permiso para compartir archivos.
+Este computador está offline no momento.	Este equipo está desconectado ahora.
+Nenhum arquivo ou pasta compartilhado por este computador.	Este equipo no comparte archivos ni carpetas.
+Permissão de arquivos liberada	Permiso de archivos concedido
+Adicionado ao compartilhamento de arquivos	Añadido para compartir archivos
+Este item já está compartilhado	Este elemento ya se comparte
+compartilhar arquivos	compartir archivos
+arquivo	archivo
+arquivos	archivos

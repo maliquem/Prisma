@@ -558,6 +558,8 @@ pub struct Config {
     pub paste_key: bool,
     /// Shift+Del nas pastas do Explorer apaga para sempre pelo Prisma.
     pub del_key: bool,
+    /// Pasta de destino padrão dos arquivos recebidos P2P (`Downloads\Prisma`).
+    pub files_dest: String,
 }
 
 impl Default for Config {
@@ -724,6 +726,7 @@ impl Default for Config {
             tm_hook: false,
             paste_key: false,
             del_key: false,
+            files_dest: default_files_dest(),
         }
     }
 }
@@ -735,6 +738,15 @@ fn default_capture_dir() -> String {
         videos = "C:\\Videos".into();
     }
     videos.join("Prisma").display().to_string()
+}
+
+/// Pasta padrão onde arquivos P2P recebidos ficam (`Downloads\Prisma`).
+pub fn default_files_dest() -> String {
+    let mut dl = crate::sys::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads);
+    if dl.as_os_str().is_empty() {
+        dl = "C:\\Downloads".into();
+    }
+    dl.join("Prisma").display().to_string()
 }
 
 /// Instalado guarda em %APPDATA%; portátil guarda ao lado do programa.
@@ -1144,6 +1156,12 @@ impl Config {
                 "tm_hook" => c.tm_hook = b,
                 "paste_key" => c.paste_key = b,
                 "del_key" => c.del_key = b,
+                "files_dest" => {
+                    let p = v.trim();
+                    if !p.is_empty() && !p.chars().any(|c| c.is_control()) {
+                        c.files_dest = p.to_string();
+                    }
+                }
                 _ => {}
             }
         }
@@ -1286,6 +1304,8 @@ impl Config {
         let _ = writeln!(s, "always_admin={}", b(self.always_admin));
         let _ = writeln!(s, "explorer_menu={}", b(self.explorer_menu));
         let _ = writeln!(s, "un_restore={}", b(self.un_restore));
+        let clean_files_dest: String = self.files_dest.chars().filter(|c| !c.is_control()).collect();
+        let _ = writeln!(s, "files_dest={clean_files_dest}");
         let _ = writeln!(s, "load_gpu_pct={}", self.load_gpu_pct);
         let _ = writeln!(s, "load_gpu_secs={}", self.load_gpu_secs);
         let _ = writeln!(s, "load_cpu_pct={}", self.load_cpu_pct);
@@ -1735,5 +1755,22 @@ mod tests {
         off.pad_xbox_game_only = true;
         off.parse_lines("pad_xbox_game_only=0\n");
         assert!(!off.pad_xbox_game_only);
+    }
+
+    #[test]
+    fn files_dest_round_trip() {
+        let mut c = Config::default();
+        assert!(c.files_dest.ends_with("Prisma"));
+        c.files_dest = r"D:\Recebidos\Prisma".into();
+        let text = c.text();
+        assert!(text.contains("files_dest=D:\\Recebidos\\Prisma\n"));
+        let mut back = Config::default();
+        back.parse_lines(&text);
+        assert_eq!(back.files_dest, r"D:\Recebidos\Prisma");
+        // Valor vazio ou com caractere de controle não sobrescreve o padrão.
+        let mut guard = Config::default();
+        let orig = guard.files_dest.clone();
+        guard.parse_lines("files_dest=\nfiles_dest=C:\\bad\x07\n");
+        assert_eq!(guard.files_dest, orig);
     }
 }

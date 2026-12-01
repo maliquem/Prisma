@@ -9,14 +9,16 @@ use std::time::Instant;
 
 use super::*;
 use crate::config::Hotkey;
-use crate::stream::{self, code, weblink, ClientOpts, Opts, COPY, KEYBOARD, MIC, MOUSE, PAD, PRESETS, SOUND, SYSTEM};
+use crate::paste::size_text;
+use crate::stream::files::{self, FileTransferState, FilesSnapshot};
+use crate::stream::{self, code, weblink, ClientOpts, Opts, COPY, FILES, KEYBOARD, MIC, MOUSE, PAD, PRESETS, SOUND, SYSTEM};
 use crate::sys::xbridge::Stage;
 
 const GAP: f32 = 12.0;
 /// Nomes curtos das permissões, para caberem nas caixas.
-const PERMS: [(&str, u8); 7] = [("Som", SOUND), ("Controle", PAD), ("Teclado", KEYBOARD), ("Mouse", MOUSE), ("Copiar e colar", COPY), ("Tela segura", SYSTEM), ("Microfone", MIC)];
+const PERMS: [(&str, u8); 8] = [("Som", SOUND), ("Controle", PAD), ("Teclado", KEYBOARD), ("Mouse", MOUSE), ("Copiar e colar", COPY), ("Tela segura", SYSTEM), ("Microfone", MIC), ("Arquivos", FILES)];
 const NOTICE: &str = "Pela internet, a conexão usa o iroh (n0, licença MIT ou Apache-2.0). Sem caminho direto nem VPN, os pacotes passam pelos relés públicos da n0, sempre criptografados de ponta a ponta.";
-const TABS: [&str; 6] = ["Compartilhar", "Host", "Cliente", "Rede", "Atalhos", "Controles"];
+const TABS: [&str; 7] = ["Compartilhar", "Host", "Cliente", "Rede", "Atalhos", "Controles", "Arquivos"];
 
 struct Proc {
     child: Child,
@@ -140,6 +142,10 @@ struct State {
     /// Alturas medidas dos cartões roláveis da aba Host.
     host_lh: f32,
     host_rh: f32,
+    /// Aba Arquivos: id do computador selecionado (`"local"` para Este PC).
+    files_peer: String,
+    /// Fotos de teste: estado simulado da aba Arquivos (`--test-files`).
+    test_files: Option<FilesSnapshot>,
 }
 
 /// Fotos de teste: `--test-tab=N` abre numa aba e `--test-invite` mostra a janela do convite.
@@ -169,9 +175,144 @@ fn test_setup() -> State {
             if a == "--test-mic" {
                 s.test_mic = true;
             }
+            if a == "--test-files" || a.starts_with("--test-files=") {
+                use files::{FileItem, FilePeer, FileTransfer};
+                let long = a == "--test-files=long";
+                let remote = a == "--test-files=remote" || long;
+                let (local_name, remote_name, item_name) = if long {
+                    ("Desktop-Principal-Com-Nome-Muito-Grande", "Notebook-Visitante-Com-Nome-Extenso-Demais", "Colecao_Completa_De_Mods_HiRes_TexturePack_v2026_Final.7z")
+                } else {
+                    ("Desktop-Casa", "Notebook-Sala", "ModPack-HD")
+                };
+                s.test_files = Some(FilesSnapshot {
+                    active: true,
+                    manual_active: !remote,
+                    in_session: remote,
+                    peers: vec![
+                        FilePeer {
+                            id: "local".into(),
+                            name: local_name.into(),
+                            online: true,
+                            in_session: remote,
+                            role: "Este PC".into(),
+                            route: String::new(),
+                            allowed: true,
+                            items: vec![
+                                FileItem { id: 1, name: "screenshot_hdr_4k.png".into(), is_dir: false, bytes: 14_680_064, file_count: 1 },
+                                FileItem { id: 2, name: "Saves-EldenRing".into(), is_dir: true, bytes: 82_300_000, file_count: 24 },
+                            ],
+                        },
+                        FilePeer {
+                            id: "peer-online".into(),
+                            name: remote_name.into(),
+                            online: true,
+                            in_session: true,
+                            role: "Visitante".into(),
+                            route: "direto".into(),
+                            allowed: true,
+                            items: vec![
+                                FileItem { id: 10, name: item_name.into(), is_dir: true, bytes: 1_940_000_000, file_count: 182 },
+                                FileItem { id: 11, name: "config_controle.json".into(), is_dir: false, bytes: 42_500, file_count: 1 },
+                            ],
+                        },
+                        FilePeer {
+                            id: "peer-noperm".into(),
+                            name: "TV-Quarto".into(),
+                            online: false,
+                            in_session: false,
+                            role: "Visitante".into(),
+                            route: String::new(),
+                            allowed: false,
+                            items: Vec::new(),
+                        },
+                        FilePeer {
+                            id: "peer-off".into(),
+                            name: "Workstation".into(),
+                            online: false,
+                            in_session: false,
+                            role: "Host".into(),
+                            route: String::new(),
+                            allowed: true,
+                            items: Vec::new(),
+                        },
+                    ],
+                    transfers: vec![
+                        FileTransfer {
+                            id: 1,
+                            peer_id: "peer-online".into(),
+                            share_id: 10,
+                            name: item_name.into(),
+                            upload: false,
+                            state: FileTransferState::Running,
+                            done_bytes: 1_240_000_000,
+                            total_bytes: 1_940_000_000,
+                            rate_bps: 44_600_000,
+                            dest: Some(r"C:\Users\Jael\Downloads\Prisma".into()),
+                            error: None,
+                        },
+                        FileTransfer {
+                            id: 2,
+                            peer_id: "local".into(),
+                            share_id: 1,
+                            name: "screenshot_hdr_4k.png".into(),
+                            upload: true,
+                            state: FileTransferState::Done,
+                            done_bytes: 14_680_064,
+                            total_bytes: 14_680_064,
+                            rate_bps: 0,
+                            dest: None,
+                            error: None,
+                        },
+                    ],
+                });
+                s.files_peer = if remote { "peer-online".into() } else { "local".into() };
+            }
         }
     }
+    if s.files_peer.is_empty() {
+        s.files_peer = "local".into();
+    }
     s
+}
+
+/// Abre diretamente a aba Arquivos (`Open::ShareFile` no Explorer).
+pub fn open_files_tab() {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.get_or_insert_with(test_setup);
+    st.tab = 6;
+}
+
+/// Arquivos, pastas ou pasta de destino escolhidos pelo diálogo da aba Arquivos.
+pub fn files_picked(app: &mut App, kind: usize, paths: Vec<String>) {
+    if kind == 2 {
+        if let Some(dir) = paths.into_iter().next() {
+            if !dir.trim().is_empty() {
+                app.cfg.files_dest = dir;
+                app.cfg.save();
+            }
+        }
+        return;
+    }
+    match files::add_paths(&paths, true) {
+        Ok(n) => {
+            crate::link::files_changed();
+            if n > 0 {
+                app.toast.info("Adicionado ao compartilhamento de arquivos");
+            }
+        }
+        Err(e) => app.toast.info(&e),
+    }
+}
+
+/// Atualiza estado de sessão de tela para auto-ativação do compartilhamento de arquivos.
+pub fn sync_files_session() {
+    let hosting = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|s| s.host.as_mut().map(Proc::alive))
+        .unwrap_or(false);
+    files::tick_session(hosting);
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -202,6 +343,7 @@ fn job(st: &mut State) -> windows::Win32::Foundation::HANDLE {
 }
 
 fn spawn(st: &mut State, args: &[String], log: &str) -> Option<Proc> {
+    files::release_main_ep();
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     let dir = stream::user_dir();
@@ -354,8 +496,11 @@ fn row(ui: &mut Ui, x: f32, y: f32, w: f32, label: &str, ctl_w: f32) -> Rect {
 }
 
 /// Linha de abas sob o título. Com alguém conectado, aparece a aba Conectados, com quantos são.
-fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize, present: usize) {
+fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize, present: usize, files_badge: usize) {
     let mut names: Vec<String> = TABS.iter().map(|n| crate::i18n::tr(n).into_owned()).collect();
+    if files_badge > 0 {
+        names[6] = format!("{} ({files_badge})", crate::i18n::tr("Arquivos"));
+    }
     if present > 0 {
         names.push(format!("{} ({present})", crate::i18n::tr("Conectados")));
     }
@@ -451,6 +596,399 @@ fn room_tab(ui: &mut Ui, app: &mut App, present: &[stream::host::Present], x: f3
     }
 }
 
+/// Aba Arquivos: computadores online/pareados, itens compartilhados locais/remotos e transferências.
+#[allow(clippy::too_many_arguments)]
+fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x: f32, top: f32, w: f32, h: f32) {
+    let bw_f = |label: &str| (crate::ui::gfx::measure(&crate::i18n::tr(label), 13.5, Weight::Semibold, None).0 + 28.0).max(94.0);
+    let post_pick = |kind: usize| unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(app.hub),
+            crate::app::WM_PICK_FILES,
+            windows::Win32::Foundation::WPARAM(kind),
+            windows::Win32::Foundation::LPARAM(0),
+        );
+    };
+
+    // ---------- Barra superior (estado, ligar/desligar, destino e botões de adicionar) ----------
+    let bar_h = 92.0;
+    let bar = rect(x, top, w, bar_h);
+    ui.card(bar);
+    let bx = bar.x + 14.0;
+    let bw = bar.w - 28.0;
+    let r1y = bar.y + 10.0;
+
+    let remote_online = snap.peers.iter().filter(|p| p.id != "local" && p.online).count();
+    let status_text = if snap.in_session {
+        if remote_online > 0 {
+            crate::i18n::tr("Sessão de tela · {} PC(s)").replace("{}", &remote_online.to_string())
+        } else {
+            crate::i18n::tr("Sessão de tela").into_owned()
+        }
+    } else if snap.active {
+        crate::i18n::tr("Online · {} PC(s)").replace("{}", &remote_online.to_string())
+    } else {
+        crate::i18n::tr("Desligado").into_owned()
+    };
+    let toggle_lbl = if snap.manual_active || (snap.active && !snap.in_session) { "Desligar" } else { "Ligar arquivos" };
+    let toggle_w = bw_f(toggle_lbl);
+    let add_file_w = bw_f("Adicionar arquivo");
+    let add_dir_w = bw_f("Adicionar pasta");
+
+    let right_end = bx + bw;
+    let add_dir_r = rect(right_end - add_dir_w, r1y, add_dir_w, 32.0);
+    let add_file_r = rect(add_dir_r.x - 8.0 - add_file_w, r1y, add_file_w, 32.0);
+    let max_left = (add_file_r.x - bx - 12.0).max(160.0);
+    let st_text_w = crate::ui::gfx::measure(&status_text, 13.5, Weight::Semibold, None).0 + 18.0;
+    let toggle_r = rect((bx + st_text_w + 10.0).min(bx + max_left - toggle_w), r1y, toggle_w, 32.0);
+    let st_w = (toggle_r.x - bx - 8.0).max(80.0);
+
+    ui.c.round(rect(bx, r1y + 12.0, 8.0, 8.0), 4.0, if snap.active { ACCENT } else { MUTED });
+    ui.c.text_fit_raw(
+        rect(bx + 14.0, r1y + 5.0, st_w - 14.0, 22.0),
+        &status_text,
+        13.5,
+        if snap.active { ACCENT } else { MUTED },
+        Align::Left,
+        Weight::Semibold,
+    );
+    if !snap.in_session {
+        if ui.button("sh-f-toggle", toggle_r, toggle_lbl, !snap.active) {
+            if let Some(tf) = &mut st.test_files {
+                tf.manual_active = !tf.active;
+                tf.active = tf.manual_active;
+            } else {
+                let target = !snap.manual_active;
+                if let Err(e) = files::set_active(target) {
+                    app.toast.info(&e);
+                } else {
+                    crate::link::files_changed();
+                }
+            }
+        }
+    }
+    if ui.button("sh-f-addf", add_file_r, "Adicionar arquivo", false) {
+        post_pick(0);
+    }
+    if ui.button("sh-f-addd", add_dir_r, "Adicionar pasta", false) {
+        post_pick(1);
+    }
+
+    let r2y = bar.y + 50.0;
+    let dest_lbl = crate::i18n::tr("Salvar em:").into_owned();
+    let lbl_w = crate::ui::gfx::measure(&dest_lbl, 13.0, Weight::Regular, None).0 + 10.0;
+    let choose_w = bw_f("Escolher...");
+    let choose_r = rect(right_end - choose_w, r2y, choose_w, 32.0);
+    let path_r = rect(bx + lbl_w, r2y, (choose_r.x - 8.0 - (bx + lbl_w)).max(80.0), 32.0);
+    ui.c.text_raw(rect(bx, r2y + 6.0, lbl_w, 20.0), &dest_lbl, 13.0, TEXT2, Align::Left, Weight::Regular);
+    ui.c.round(path_r, 6.0, SIDE);
+    ui.c.text_raw(path_r.inset_xy(10.0, 6.0), &app.cfg.files_dest, 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.tip(path_r, &app.cfg.files_dest);
+    if ui.button("sh-f-dest", choose_r, "Escolher...", false) {
+        post_pick(2);
+    }
+
+    // ---------- Corpo em duas colunas ----------
+    let body_y = bar.bottom() + GAP;
+    let body_h = (h - bar_h - GAP).max(200.0);
+    let lw = (w * 0.36).clamp(260.0, 340.0);
+    let comp_c = rect(x, body_y, lw, body_h);
+    ui.card(comp_c);
+    let cx = comp_c.x + 12.0;
+    let cw = comp_c.w - 24.0;
+    ui.title(rect(cx, comp_c.y + 12.0, cw, 22.0), "Computadores");
+
+    if !snap.peers.iter().any(|p| p.id == st.files_peer) {
+        st.files_peer = "local".into();
+    }
+
+    let plist_r = rect(cx, comp_c.y + 42.0, cw, (comp_c.bottom() - (comp_c.y + 42.0) - 12.0).max(60.0));
+    let peer_h = |p: &files::FilePeer| -> f32 {
+        if !p.allowed && p.id != "local" { 92.0 } else { 58.0 }
+    };
+    let p_content: f32 = snap.peers.iter().map(peer_h).sum::<f32>().max(1.0);
+    let mut allow_target: Option<String> = None;
+
+    ui.begin_scroll("sh-f-peers", plist_r, p_content);
+    let mut py = plist_r.y;
+    for (i, p) in snap.peers.iter().enumerate() {
+        let rh = peer_h(p);
+        let card = rect(plist_r.x, py, (plist_r.w - 6.0).max(80.0), rh - 6.0);
+        let sel = st.files_peer == p.id;
+        ui.c.round(card, 8.0, CARD2);
+        if sel {
+            ui.c.round_line(card, 8.0, ACCENT, 1.5);
+        }
+        let ix = card.x + 10.0;
+        let iw = (card.w - 20.0).max(40.0);
+        let count_s = if p.id == "local" || p.online || !p.items.is_empty() {
+            let n = p.items.len();
+            format!("{n} {}", crate::i18n::tr(if n == 1 { "item" } else { "itens" }))
+        } else {
+            String::new()
+        };
+        let cnt_w = if count_s.is_empty() {
+            0.0
+        } else {
+            crate::ui::gfx::measure(&count_s, 11.5, Weight::Regular, None).0 + 8.0
+        };
+        let name_w = (iw - cnt_w).max(40.0);
+        let name_col = if p.online { TEXT } else { MUTED };
+        let name_r = rect(ix, card.y + 7.0, name_w, 18.0);
+        ui.c.text_raw(name_r, &p.name, 13.5, name_col, Align::Left, Weight::Semibold);
+        if crate::ui::gfx::measure(&p.name, 13.5, Weight::Semibold, None).0 > name_w {
+            ui.tip(name_r, &p.name);
+        }
+        if !count_s.is_empty() {
+            ui.c.text_raw(rect(card.right() - 10.0 - cnt_w, card.y + 8.0, cnt_w, 16.0), &count_s, 11.5, MUTED, Align::Right, Weight::Regular);
+        }
+
+        let role_tr = crate::i18n::tr(&p.role).into_owned();
+        let state_tr = if p.id == "local" {
+            if snap.in_session {
+                crate::i18n::tr("Sessão de tela").into_owned()
+            } else if snap.active {
+                crate::i18n::tr("Compartilhando").into_owned()
+            } else {
+                crate::i18n::tr("Desligado").into_owned()
+            }
+        } else if !p.allowed {
+            crate::i18n::tr("Sem permissão de arquivos").into_owned()
+        } else if p.online {
+            if p.route.is_empty() {
+                crate::i18n::tr("Online").into_owned()
+            } else {
+                crate::i18n::tr(&p.route).into_owned()
+            }
+        } else {
+            crate::i18n::tr("Offline").into_owned()
+        };
+        let sub = format!("{role_tr} · {state_tr}");
+        let dot_col = if !p.allowed {
+            WARN
+        } else if p.online && (p.id != "local" || snap.active) {
+            ACCENT
+        } else {
+            MUTED
+        };
+        ui.c.round(rect(ix, card.y + 32.0, 6.0, 6.0), 3.0, dot_col);
+        ui.c.text_raw(rect(ix + 11.0, card.y + 26.0, iw - 11.0, 16.0), &sub, 11.5, if p.online { TEXT2 } else { MUTED }, Align::Left, Weight::Regular);
+
+        let mut btn_hit = false;
+        if !p.allowed && p.id != "local" {
+            let perm_r = rect(ix, card.y + 49.0, iw, 26.0);
+            if ui.button(&format!("sh-f-allow{i}"), perm_r, "Permitir arquivos", false) {
+                allow_target = Some(p.id.clone());
+                btn_hit = true;
+            }
+        }
+        if !btn_hit && ui.hit(&format!("sh-f-peer{i}"), card) {
+            st.files_peer = p.id.clone();
+        }
+        py += rh;
+    }
+    ui.end_scroll();
+
+    if let Some(pid) = allow_target {
+        if let Some(tf) = &mut st.test_files {
+            if let Some(p) = tf.peers.iter_mut().find(|p| p.id == pid) {
+                p.allowed = true;
+            }
+        } else if let Err(e) = files::allow_peer(&pid) {
+            app.toast.info(&e);
+        } else {
+            app.toast.info("Permissão de arquivos liberada");
+            crate::link::files_changed();
+        }
+    }
+
+    // ---------- Coluna direita: Itens compartilhados + Transferências ----------
+    let rx = comp_c.right() + GAP;
+    let rw = (w - lw - GAP).max(260.0);
+    let items_h = ((body_h - GAP) * 0.50).clamp(160.0, body_h - 176.0);
+    let items_c = rect(rx, body_y, rw, items_h);
+    ui.card(items_c);
+    let irx = items_c.x + 14.0;
+    let irw = items_c.w - 28.0;
+
+    let sel_peer = snap.peers.iter().find(|p| p.id == st.files_peer).cloned().unwrap_or_else(|| snap.peers[0].clone());
+    let is_local = sel_peer.id == "local";
+    let items_title = format!("{}: {}", crate::i18n::tr("Arquivos de"), sel_peer.name);
+    ui.c.text_fit_raw(rect(irx, items_c.y + 12.0, irw, 22.0), &items_title, 15.0, TEXT, Align::Left, Weight::Semibold);
+
+    let ilist_r = rect(irx, items_c.y + 42.0, irw, (items_c.bottom() - (items_c.y + 42.0) - 12.0).max(50.0));
+    if sel_peer.items.is_empty() {
+        let empty = if is_local {
+            "Nenhum item compartilhado. Use Adicionar arquivo ou Adicionar pasta acima, ou Compartilhar no Prisma no Explorer."
+        } else if !sel_peer.allowed {
+            "Este computador ainda não tem permissão para compartilhar arquivos."
+        } else if !sel_peer.online {
+            "Este computador está offline no momento."
+        } else {
+            "Nenhum arquivo ou pasta compartilhado por este computador."
+        };
+        ui.c.text_wrap(rect(ilist_r.x, ilist_r.y + 6.0, ilist_r.w, 60.0), empty, 13.0, MUTED, Weight::Regular);
+    } else {
+        const ITEM_H: f32 = 54.0;
+        let icontent = (sel_peer.items.len() as f32 * ITEM_H).max(1.0);
+        let mut remove_id: Option<u64> = None;
+        let mut download_id: Option<u64> = None;
+        let act_lbl = if is_local { "Remover" } else { "Baixar" };
+        let act_w = bw_f(act_lbl);
+
+        ui.begin_scroll("sh-f-items", ilist_r, icontent);
+        let mut iy = ilist_r.y;
+        for (i, item) in sel_peer.items.iter().enumerate() {
+            let row = rect(ilist_r.x, iy, (ilist_r.w - 6.0).max(120.0), ITEM_H - 6.0);
+            ui.c.round(row, 8.0, CARD2);
+            let act_r = rect(row.right() - 10.0 - act_w, row.y + 9.0, act_w, 30.0);
+            let kind_lbl = crate::i18n::tr(if item.is_dir { "Pasta" } else { "Arquivo" }).into_owned();
+            let kw = (crate::ui::gfx::measure(&kind_lbl, 11.0, Weight::Semibold, None).0 + 14.0).max(48.0);
+            let kr = rect(row.x + 10.0, row.y + 13.0, kw, 22.0);
+            ui.c.round(kr, 5.0, SIDE);
+            ui.c.text_raw(kr, &kind_lbl, 11.0, if item.is_dir { ACCENT } else { TEXT2 }, Align::Center, Weight::Semibold);
+
+            let tx = kr.right() + 10.0;
+            let tw = (act_r.x - 10.0 - tx).max(60.0);
+            let iname_r = rect(tx, row.y + 6.0, tw, 18.0);
+            ui.c.text_raw(iname_r, &item.name, 13.5, TEXT, Align::Left, Weight::Semibold);
+            if crate::ui::gfx::measure(&item.name, 13.5, Weight::Semibold, None).0 > tw {
+                ui.tip(iname_r, &item.name);
+            }
+            let meta_s = if item.is_dir {
+                let n = item.file_count;
+                format!("{} · {n} {}", size_text(item.bytes), crate::i18n::tr(if n == 1 { "arquivo" } else { "arquivos" }))
+            } else {
+                size_text(item.bytes)
+            };
+            ui.c.text_raw(rect(tx, row.y + 25.0, tw, 16.0), &meta_s, 11.5, MUTED, Align::Left, Weight::Regular);
+
+            if is_local {
+                if ui.button(&format!("sh-f-rm{i}"), act_r, "Remover", false) {
+                    remove_id = Some(item.id);
+                }
+            } else if ui.button_ex(&format!("sh-f-dl{i}"), act_r, "Baixar", true, sel_peer.online && sel_peer.allowed) {
+                download_id = Some(item.id);
+            }
+            iy += ITEM_H;
+        }
+        ui.end_scroll();
+
+        if let Some(id) = remove_id {
+            if let Some(tf) = &mut st.test_files {
+                tf.peers[0].items.retain(|i| i.id != id);
+            } else if let Err(e) = files::remove_item(id) {
+                app.toast.info(&e);
+            } else {
+                crate::link::files_changed();
+            }
+        }
+        if let Some(id) = download_id {
+            if st.test_files.is_none() {
+                match files::start_download(&sel_peer.id, id, &app.cfg.files_dest) {
+                    Ok(_) => crate::link::files_changed(),
+                    Err(e) => app.toast.info(&e),
+                }
+            }
+        }
+    }
+
+    // ---------- Painel inferior: Transferências ----------
+    let tx_y = items_c.bottom() + GAP;
+    let tx_h = (body_h - items_h - GAP).max(120.0);
+    let tx_c = rect(rx, tx_y, rw, tx_h);
+    ui.card(tx_c);
+    let tx = tx_c.x + 14.0;
+    let tw = tx_c.w - 28.0;
+    let open_w = bw_f("Abrir pasta");
+    let open_r = rect(tx + tw - open_w, tx_c.y + 9.0, open_w, 30.0);
+    ui.title(rect(tx, tx_c.y + 12.0, (tw - open_w - 10.0).max(100.0), 22.0), "Transferências");
+    if ui.button("sh-f-open", open_r, "Abrir pasta", false) {
+        let _ = std::fs::create_dir_all(&app.cfg.files_dest);
+        crate::sys::quick::open_as_user(&app.cfg.files_dest);
+    }
+
+    let tlist_r = rect(tx, tx_c.y + 44.0, tw, (tx_c.bottom() - (tx_c.y + 44.0) - 12.0).max(40.0));
+    if snap.transfers.is_empty() {
+        ui.c.text_wrap(rect(tlist_r.x, tlist_r.y + 4.0, tlist_r.w, 40.0), "Nenhuma transferência em andamento.", 13.0, MUTED, Weight::Regular);
+    } else {
+        const TX_H: f32 = 66.0;
+        let tcontent = (snap.transfers.len() as f32 * TX_H).max(1.0);
+        let cancel_w = bw_f("Cancelar");
+        let mut cancel_id: Option<u64> = None;
+
+        ui.begin_scroll("sh-f-txs", tlist_r, tcontent);
+        let mut ty = tlist_r.y;
+        for (i, t) in snap.transfers.iter().enumerate() {
+            let row = rect(tlist_r.x, ty, (tlist_r.w - 6.0).max(120.0), TX_H - 6.0);
+            ui.c.round(row, 8.0, CARD2);
+            let dir_tag = if t.upload { "↑ " } else { "↓ " };
+            let active_tx = matches!(t.state, FileTransferState::Running | FileTransferState::Queued);
+            let right_w = if active_tx { cancel_w } else { bw_f("Concluído") };
+            let name_w = (row.w - 28.0 - right_w).max(60.0);
+            let title_s = format!("{dir_tag}{}", t.name);
+            let tr_r = rect(row.x + 10.0, row.y + 6.0, name_w, 18.0);
+            ui.c.text_raw(tr_r, &title_s, 13.0, TEXT, Align::Left, Weight::Semibold);
+            if crate::ui::gfx::measure(&title_s, 13.0, Weight::Semibold, None).0 > name_w {
+                ui.tip(tr_r, &title_s);
+            }
+
+            if active_tx {
+                if ui.button(&format!("sh-f-can{i}"), rect(row.right() - 10.0 - cancel_w, row.y + 6.0, cancel_w, 26.0), "Cancelar", false) {
+                    cancel_id = Some(t.id);
+                }
+            } else {
+                let (st_lbl, st_col) = match t.state {
+                    FileTransferState::Done => ("Concluído", ACCENT),
+                    FileTransferState::Canceled => ("Cancelado", MUTED),
+                    FileTransferState::Failed => ("Falhou", WARN),
+                    _ => ("Aguardando", MUTED),
+                };
+                ui.c.text_fit(rect(row.right() - 10.0 - right_w, row.y + 8.0, right_w, 18.0), st_lbl, 12.0, st_col, Align::Right, Weight::Semibold);
+            }
+
+            let pct = if t.total_bytes > 0 { ((t.done_bytes.saturating_mul(100)) / t.total_bytes).min(100) } else if t.state == FileTransferState::Done { 100 } else { 0 };
+            let sub_r = rect(row.x + 10.0, row.y + 27.0, (row.w - 20.0 - if active_tx { cancel_w + 8.0 } else { 0.0 }).max(80.0), 16.0);
+            let (sub_s, sub_col) = match t.state {
+                FileTransferState::Failed => (t.error.as_deref().unwrap_or("Falha na transferência").to_string(), WARN),
+                FileTransferState::Done => (format!("100% · {}", size_text(t.total_bytes)), TEXT2),
+                FileTransferState::Canceled => (format!("{} / {}", size_text(t.done_bytes), size_text(t.total_bytes)), MUTED),
+                _ => (format!("{pct}% · {} / {} · {}", size_text(t.done_bytes), size_text(t.total_bytes), fmt_rate(t.rate_bps)), TEXT2),
+            };
+            ui.c.text_raw(sub_r, &sub_s, 11.5, sub_col, Align::Left, Weight::Regular);
+            if t.state == FileTransferState::Failed {
+                ui.tip(sub_r, &sub_s);
+            }
+
+            let bar_r = rect(row.x + 10.0, row.bottom() - 10.0, row.w - 20.0, 5.0);
+            ui.c.round(bar_r, 2.5, SIDE);
+            let ratio = if t.total_bytes > 0 { (t.done_bytes as f64 / t.total_bytes as f64).clamp(0.0, 1.0) as f32 } else if t.state == FileTransferState::Done { 1.0 } else { 0.0 };
+            if ratio > 0.0 {
+                let fill = match t.state {
+                    FileTransferState::Failed => WARN,
+                    FileTransferState::Canceled => MUTED,
+                    _ => ACCENT,
+                };
+                ui.c.round(rect(bar_r.x, bar_r.y, (bar_r.w * ratio).max(4.0), bar_r.h), 2.5, fill);
+            }
+            ty += TX_H;
+        }
+        ui.end_scroll();
+
+        if let Some(cid) = cancel_id {
+            if let Some(tf) = &mut st.test_files {
+                if let Some(t) = tf.transfers.iter_mut().find(|t| t.id == cid) {
+                    t.state = FileTransferState::Canceled;
+                    t.rate_bps = 0;
+                }
+            } else if let Err(e) = files::cancel_transfer(cid) {
+                app.toast.info(&e);
+            } else {
+                crate::link::files_changed();
+            }
+        }
+    }
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut guard = STATE.lock().unwrap();
     let st = guard.get_or_insert_with(test_setup);
@@ -505,11 +1043,20 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         None if service || hosting => stream::host::room(),
         None => Vec::new(),
     };
-    tabs(ui, x, 84.0, &mut st.tab, present.len());
+    let files_snap = st.test_files.clone().unwrap_or_else(files::snapshot);
+    let files_online = files_snap.peers.iter().filter(|p| p.id != "local" && p.online).count();
+    let files_running = files_snap
+        .transfers
+        .iter()
+        .filter(|t| matches!(t.state, FileTransferState::Running | FileTransferState::Queued))
+        .count();
+    let files_badge = files_online + files_running;
+    tabs(ui, x, 84.0, &mut st.tab, present.len(), files_badge);
     let top = 128.0;
     let h = a.h - top - 20.0;
     match st.tab {
-        6 => room_tab(ui, app, &present, x, top, w, h),
+        7 => room_tab(ui, app, &present, x, top, w, h),
+        6 => files_tab(ui, app, st, files_snap, x, top, w, h),
         1 => host_tab(ui, app, st, &mut new_opts, x, top, w, h),
         2 => client_tab(ui, app, &mut new_client, x, top, w, h),
         3 => net_tab(ui, app, st, &mut new_opts, x, top, w, h),
@@ -756,6 +1303,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     }
     if ui.answered("sh-srv-on") {
         stop(&mut st.host);
+        files::release_main_ep();
         st.service_busy = true;
         service_job("--stream-service-install", app.elevated);
     }
@@ -833,7 +1381,17 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
         rest.rsplit("» ").next().unwrap_or(rest).to_string()
     };
 
-    let all = stream::device_rows();
+    let mut all = stream::device_rows();
+    if cfg!(debug_assertions) && st.test_files.is_some() && !all.iter().any(|d| d.viewer) {
+        all.push(stream::DeviceRow {
+            viewer: true,
+            id: "test-viewer".into(),
+            name: "Notebook-Sala".into(),
+            perms: SOUND | PAD | FILES,
+            ask: true,
+            wake: false,
+        });
+    }
     // Duas abas: os PCs que este assiste e os que assistem a este.
     let mut tx = rx;
     for (k, name) in ["Este PC assiste", "Assistem a este PC"].iter().enumerate() {
@@ -868,7 +1426,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     let drop = if stack { 44.0 } else { 0.0 };
     // Nem os botões sozinhos cabem numa linha: Mouse e teclado e Só o som descem para outra.
     let kvm_down = rw - 24.0 < all_buttons;
-    let row_v = 158.0 + drop;
+    let row_v = 164.0 + drop;
     let row_h = 64.0 + drop + if kvm_down { 44.0 } else { 0.0 };
     // A latência de um PC com modo ligado ganha uma linha no cartão dele.
     let lat_line = |d: &stream::DeviceRow| -> Option<String> {
@@ -981,7 +1539,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
                 }
             }
             let mut ask = d.ask;
-            let changed_ask = ui.check(&format!("sh-ask{i}"), rect(px, row.y + 126.0 + drop, pw, 24.0), "Perguntar a cada conexão", &mut ask);
+            let changed_ask = ui.check(&format!("sh-ask{i}"), rect(px, row.y + 130.0 + drop, pw, 24.0), "Perguntar a cada conexão", &mut ask);
             if perms != d.perms || changed_ask {
                 changes.push((d.id.clone(), perms, ask));
             }
@@ -2033,6 +2591,7 @@ fn pads_tab(ui: &mut Ui, o: &mut Opts, c: &mut ClientOpts, x: f32, top: f32, w: 
 
 /// Pelo relógio da página, fora do desenho: a janela Compartilhar do Windows.
 pub fn tick(app: &mut App) {
+    sync_files_session();
     // Ligado ou não dos PCs pareados: só com a página aberta e a janela à vista. Sem esta chamada,
     // a verificação para sozinha em 2 s.
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -2071,6 +2630,7 @@ pub fn shutdown() {
             stream::host::restore_hdr();
         }
     }
+    files::shutdown();
 }
 
 #[cfg(test)]

@@ -49,7 +49,7 @@ const SAFE_DATAGRAM: usize = 1150;
 const NOTICE: &str = "Conexão pela internet: usa o iroh, um programa de terceiros (n0, licença MIT ou Apache-2.0). \
 Quando não há caminho direto nem VPN, os pacotes passam pelos relés públicos da n0, sempre criptografados de ponta a ponta.";
 
-fn rt() -> &'static tokio::runtime::Runtime {
+pub(super) fn rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -64,7 +64,7 @@ fn rt() -> &'static tokio::runtime::Runtime {
 use super::{dir, user_dir};
 
 /// O nome das opções, ou o do PC no Windows.
-fn my_name() -> String {
+pub(super) fn my_name() -> String {
     let o = Opts::load().name;
     clean_name(&if o.is_empty() { std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()) } else { o })
 }
@@ -110,7 +110,7 @@ unsafe fn dpapi(data: &[u8], protect: bool, machine: bool) -> Option<Vec<u8>> {
 }
 
 /// A chave deste aparelho: criada na primeira vez e guardada protegida pela DPAPI.
-fn identity() -> io::Result<SecretKey> {
+pub(super) fn identity() -> io::Result<SecretKey> {
     let p = dir().join("identidade.bin");
     if let Ok(blob) = std::fs::read(&p) {
         return match unsafe { dpapi(&blob, false, false) } {
@@ -138,7 +138,7 @@ pub(super) fn random<const N: usize>() -> [u8; N] {
 // ---------- Aparelhos pareados ----------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Role {
+pub(super) enum Role {
     /// Pode assistir a este PC.
     Viewer,
     /// Este PC assiste a ele.
@@ -146,25 +146,25 @@ enum Role {
 }
 
 #[derive(Clone, Debug)]
-struct Device {
-    role: Role,
-    id: EndpointId,
-    name: String,
+pub(super) struct Device {
+    pub(super) role: Role,
+    pub(super) id: EndpointId,
+    pub(super) name: String,
     /// O que pode fazer além de ver (só vale para quem assiste a este PC): bits de `SOUND`, `PAD`,
-    /// `KEYBOARD` e `MOUSE`.
-    perms: u8,
+    /// `KEYBOARD`, `MOUSE`, etc.
+    pub(super) perms: u8,
     /// Pergunta antes de cada conexão.
-    ask: bool,
+    pub(super) ask: bool,
     /// Os MACs e os broadcasts que o PC mandou na última conexão (só nos PCs que este assiste).
-    macs: Vec<Mac>,
-    nets: Vec<Ipv4Addr>,
+    pub(super) macs: Vec<Mac>,
+    pub(super) nets: Vec<Ipv4Addr>,
 }
 
-fn hex(id: &EndpointId) -> String {
+pub(super) fn hex(id: &EndpointId) -> String {
     data_encoding::HEXLOWER.encode(id.as_bytes())
 }
 
-fn id_from_hex(s: &str) -> Option<EndpointId> {
+pub(super) fn id_from_hex(s: &str) -> Option<EndpointId> {
     let b = data_encoding::HEXLOWER_PERMISSIVE.decode(s.as_bytes()).ok()?;
     EndpointId::from_bytes(b.as_slice().try_into().ok()?).ok()
 }
@@ -187,7 +187,7 @@ fn moved_mark() -> PathBuf {
 }
 
 /// Os dois papéis. Com o serviço, cada arquivo vale só para o seu papel.
-fn load() -> Vec<Device> {
+pub(super) fn load() -> Vec<Device> {
     let (shared, mine) = (devices_path(Role::Viewer), devices_path(Role::Host));
     if shared == mine {
         return read_list(&shared);
@@ -573,7 +573,7 @@ fn sas(host: &EndpointId, viewer: &EndpointId, secret: &[u8]) -> String {
 
 /// `host`: usa a porta fixa das opções. O UPnP vale para os dois lados.
 /// `picker`: o seletor de caminho que respeita as redes de cada aparelho (veja `route`).
-async fn endpoint(sk: SecretKey, alpns: Vec<Vec<u8>>, host: bool, picker: Arc<super::route::Picker>) -> std::result::Result<Endpoint, String> {
+pub(super) async fn endpoint(sk: SecretKey, alpns: Vec<Vec<u8>>, host: bool, picker: Arc<super::route::Picker>) -> std::result::Result<Endpoint, String> {
     let o = Opts::load();
     // Um quadro-chave em 4K passa de 600 KB: os buffers de datagramas precisam caber nele.
     let cfg = QuicTransportConfig::builder()
@@ -833,7 +833,12 @@ fn signed_by(msg: &[u8], remote: EndpointId) -> Option<EndpointId> {
 
 /// Os MACs e os broadcasts deste PC, uma linha cada, e as redes que este host não permite a
 /// `viewer` (no iroh só quem conecta escolhe o caminho direto: quem assiste precisa saber delas).
-fn presence_info(viewer: &EndpointId) -> Vec<u8> {
+fn presence_info(viewer: &EndpointId, perms: u8) -> Vec<u8> {
+    let files_id = (perms & super::FILES != 0).then(super::files::my_files_id).flatten();
+    presence_info_with(viewer, files_id)
+}
+
+fn presence_info_with(viewer: &EndpointId, files_id: Option<EndpointId>) -> Vec<u8> {
     let (macs, nets) = wake::local();
     let mut s = format!("fora\t{}\n", super::route::host_deny(viewer).join(","));
     for m in &macs {
@@ -842,7 +847,32 @@ fn presence_info(viewer: &EndpointId) -> Vec<u8> {
     for n in &nets {
         s += &format!("rede\t{n}\n");
     }
+    if let Some(fid) = files_id {
+        s += &format!("arquivos={}\n", hex(&fid));
+    }
     s.into_bytes()
+}
+
+/// Só o id de arquivos para um PC em `Role::Host` consultar em modo standalone (nunca expõe MACs ou wake).
+fn presence_files_only() -> Vec<u8> {
+    match super::files::my_files_id() {
+        Some(fid) => format!("arquivos={}\n", hex(&fid)).into_bytes(),
+        None => Vec::new(),
+    }
+}
+
+/// Autoriza compartilhamento de arquivos: viewer precisa do bit `FILES`; PC apenas em `Role::Host` entra em modo standalone.
+pub(super) fn files_allowed_in_list(list: &[Device], peer: &EndpointId) -> bool {
+    let mut has_viewer = false;
+    for d in list.iter().filter(|d| d.id == *peer) {
+        if d.role == Role::Viewer {
+            has_viewer = true;
+            if d.perms & super::FILES != 0 {
+                return true;
+            }
+        }
+    }
+    !has_viewer && list.iter().any(|d| d.role == Role::Host && d.id == *peer)
 }
 
 fn parse_info(b: &[u8]) -> (Vec<Mac>, Vec<Ipv4Addr>) {
@@ -886,18 +916,25 @@ fn relay_wake(list: &[Device], req: &[u8]) -> Vec<u8> {
 
 /// Ligado ou não, para a página de quem assiste: responde e fecha, sem sessão, sem pergunta e sem
 /// log (ela pergunta a cada 30 s). Quem não é pareado sai como na conexão.
-async fn presence_host(conn: Connection) {
+pub(super) async fn presence_host(conn: Connection) {
     let run = async {
         let (mut send, mut recv) = conn.accept_bi().await.ok()?;
         let msg = recv.read_to_end(128).await.ok()?;
-        let viewer = signed_by(&msg, conn.remote_id())?;
+        let peer = signed_by(&msg, conn.remote_id())?;
         let list = load();
-        if !list.iter().any(|d| d.role == Role::Viewer && d.id == viewer) {
-            return None;
-        }
+        let viewer_dev = list.iter().find(|d| d.role == Role::Viewer && d.id == peer);
+        let host_only = viewer_dev.is_none() && list.iter().any(|d| d.role == Role::Host && d.id == peer);
         let reply = match &msg[96..] {
-            [] => presence_info(&viewer),
-            [1, m @ ..] if !m.is_empty() && m.len() % 6 == 0 => relay_wake(&list, m),
+            [] => {
+                if let Some(d) = viewer_dev {
+                    presence_info(&peer, d.perms)
+                } else if host_only {
+                    presence_files_only()
+                } else {
+                    return None;
+                }
+            }
+            [1, m @ ..] if viewer_dev.is_some() && !m.is_empty() && m.len() % 6 == 0 => relay_wake(&list, m),
             _ => return None,
         };
         send.write_all(&reply).await.ok()?;
@@ -938,6 +975,8 @@ async fn accept_loop(ep: Endpoint, invite: Arc<Mutex<Invite>>, tx: mpsc::Sender<
                 pair_host(conn, me, invite).await;
             } else if conn.alpn() == ALPN_PRESENCE {
                 presence_host(conn).await;
+            } else if conn.alpn() == super::files::ALPN_FILES {
+                super::files::handle_redirect(conn, me).await;
             } else if conn.alpn() == ALPN_STREAM {
                 let Some(dev) = load().into_iter().find(|d| d.role == Role::Viewer && d.id == who) else {
                     eprintln!("conexão recusada: {} não está pareado", who.fmt_short());
@@ -1011,7 +1050,7 @@ fn host_with(invite_perms: Option<u8>, service: bool) {
         Ok(k) => k,
         Err(e) => return eprintln!("{e}"),
     };
-    let ep = match rt().block_on(endpoint(sk, vec![ALPN_STREAM.to_vec(), ALPN_PAIR.to_vec(), ALPN_PRESENCE.to_vec()], true, super::route::Picker::host())) {
+    let ep = match rt().block_on(endpoint(sk, vec![ALPN_STREAM.to_vec(), ALPN_PAIR.to_vec(), ALPN_PRESENCE.to_vec(), super::files::ALPN_FILES.to_vec()], true, super::route::Picker::host())) {
         Ok(e) => e,
         Err(e) => return eprintln!("não deu para abrir a conexão: {e}"),
     };
@@ -1164,6 +1203,7 @@ pub fn pair(text: &str) {
         if r.is_ok() {
             if let Some(Some(info)) = ask_presence(&ep, &sk, host_id, &[]).await {
                 set_wol(host_id, &info);
+                super::files::remember_presence_files_id(host_id, &info);
             }
         }
         ep.close().await;
@@ -1180,11 +1220,15 @@ pub fn connect(arg: &str) {
     let target = parts.next().unwrap_or("");
     let out_file = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
     let secs: Option<u64> = parts.next().and_then(|s| s.parse().ok());
-    with_host(target, |link, _| view::open(link, out_file.as_deref(), secs));
+    with_host_impl(target, true, |link, _| view::open(link, out_file.as_deref(), secs));
 }
 
 /// Conecta a um PC pareado (que este assiste), faz o trabalho e fecha.
 pub(super) fn with_host(target: &str, work: impl FnOnce(Arc<dyn Link>, &str)) {
+    with_host_impl(target, false, work);
+}
+
+fn with_host_impl(target: &str, mark_view: bool, work: impl FnOnce(Arc<dyn Link>, &str)) {
     eprintln!("{NOTICE}");
     let Some(dev) = find(&load(), Role::Host, target) else {
         return eprintln!("nenhum PC pareado com o nome «{target}» (veja --stream-devices)");
@@ -1204,6 +1248,7 @@ pub(super) fn with_host(target: &str, work: impl FnOnce(Arc<dyn Link>, &str)) {
     // aparelho, que entram junto com as daqui (um host antigo não responde, e tudo bem).
     if let Some(Some(info)) = rt().block_on(ask_presence(&ep, &sk, dev.id, &[])) {
         set_wol(dev.id, &info);
+        super::files::remember_presence_files_id(dev.id, &info);
         let host = parse_fora(&info);
         if !host.is_empty() {
             eprintln!("o host não permite a este aparelho: {}", host.join(", "));
@@ -1228,7 +1273,9 @@ pub(super) fn with_host(target: &str, work: impl FnOnce(Arc<dyn Link>, &str)) {
             rt().spawn(super::route::guard(conn.clone(), move || fixed.clone(), dev.name.clone()));
             let watched = conn.clone();
             let link = Net::new(conn);
-            eprintln!("conectado: {}", link.route());
+            let route = link.route();
+            eprintln!("conectado: {route}");
+            let _view_mark = mark_view.then(|| super::files::mark_viewing_host(&dev.id, &dev.name, &route));
             work(link, &dev.name);
             if host_refused(&watched) {
                 eprintln!("o host fechou: a conexão ficou numa rede que ele não permite para este aparelho");
@@ -1415,6 +1462,7 @@ async fn presence_round(ep: &Endpoint, me: &SecretKey) {
         let Ok((id, r)) = r else { continue };
         if let Some(Some(info)) = &r {
             set_wol(id, info);
+            super::files::remember_presence_files_id(id, info);
         }
         let p = if r.is_some() { Presence::Online } else { Presence::Offline };
         let mut w = watch();
@@ -1743,5 +1791,27 @@ mod tests {
         let (macs, nets) = parse_info(b"mac\t001a2b3c4d5e\nrede\t192.168.1.255\nlixo\n");
         assert_eq!(macs, vec![[0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e]]);
         assert_eq!(nets, vec![Ipv4Addr::new(192, 168, 1, 255)]);
+    }
+
+    #[test]
+    fn presence_files_id_and_pairing_gate() {
+        let peer = SecretKey::from_bytes(&[3; 32]).public();
+        let fid = SecretKey::from_bytes(&[4; 32]).public();
+        let without = presence_info_with(&peer, None);
+        assert_eq!(super::files::parse_presence_files_id(&without), None);
+        let with = presence_info_with(&peer, Some(fid));
+        assert_eq!(super::files::parse_presence_files_id(&with), Some(fid));
+        // `parse_info` continua ignorando a linha `arquivos=` sem quebrar pares antigos.
+        assert_eq!(parse_info(&with), (parse_info(&without).0, parse_info(&without).1));
+
+        let viewer_no = Device { role: Role::Viewer, id: peer, name: "V".into(), perms: SOUND, ask: false, macs: Vec::new(), nets: Vec::new() };
+        let viewer_ok = Device { role: Role::Viewer, id: peer, name: "V".into(), perms: SOUND | FILES, ask: false, macs: Vec::new(), nets: Vec::new() };
+        let host_ok = Device { role: Role::Host, id: peer, name: "H".into(), perms: 0, ask: false, macs: Vec::new(), nets: Vec::new() };
+        assert!(!files_allowed_in_list(&[], &peer));
+        assert!(!files_allowed_in_list(&[viewer_no.clone()], &peer));
+        assert!(files_allowed_in_list(&[viewer_ok], &peer));
+        assert!(files_allowed_in_list(&[host_ok.clone()], &peer));
+        // Se também existe entrada Viewer sem `FILES`, a restrição do Viewer prevalece para entrada.
+        assert!(!files_allowed_in_list(&[host_ok, viewer_no], &peer));
     }
 }

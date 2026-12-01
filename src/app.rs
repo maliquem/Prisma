@@ -86,6 +86,10 @@ pub const WM_PICK_BACKUP: u32 = WM_APP + 109;
 pub const WM_PICK_REMINDER: u32 = WM_APP + 110;
 /// Acorda a thread da interface quando há mudança de lembretes, ações em notificações ou fechamento de aviso remoto.
 pub const WM_REMINDERS_WAKE: u32 = WM_APP + 111;
+/// Acorda a janela ao mudar lista de arquivos, pares ou transferências P2P.
+pub const WM_FILES_WAKE: u32 = WM_APP + 112;
+/// Aba Arquivos: escolher arquivos (0), pastas (1) ou pasta de destino (2).
+pub const WM_PICK_FILES: u32 = WM_APP + 113;
 /// Escolher o .exe de um atalho da página Atalhos; WPARAM é o atalho.
 const WM_PICK_RUN: u32 = WM_APP + 100;
 /// Janelas da página Shaders; o WPARAM diz qual (`pages::shaders::PICK_*`).
@@ -1272,6 +1276,7 @@ pub fn start(background: bool) {
         }
         #[cfg(feature = "stream")]
         if !testing && app.on(Page::Share) {
+            crate::stream::files::set_wake_hwnd(hub.0 as isize);
             if crate::stream::weblink::has_pending() {
                 app.page = Page::Share;
             }
@@ -2208,6 +2213,7 @@ impl App {
 
     /// A cada segundo: avisa quem conectou a este PC e quem saiu. A primeira olhada só anota.
     fn room_watch(&mut self) {
+        crate::pages::share::sync_files_session();
         // Avisos dos processos do compartilhamento (opções trocadas, atalhos): uma nota rápida na tela.
         let first = self.notices_since == 0;
         if first {
@@ -4521,6 +4527,25 @@ impl App {
                 self.toast.info("Esta função está desligada no Prisma");
                 return;
             }
+            Open::ShareFile if !self.on(Page::Share) => {
+                self.toast.info("Esta função está desligada no Prisma");
+                return;
+            }
+            Open::ShareFile => {
+                self.page = Page::Share;
+                crate::pages::share::open_files_tab();
+                match crate::stream::files::add_paths(&[dir.to_string()], true) {
+                    Ok(n) => {
+                        crate::link::files_changed();
+                        if n > 0 {
+                            self.toast.info("Adicionado ao compartilhamento de arquivos");
+                        } else {
+                            self.toast.info("Este item já está compartilhado");
+                        }
+                    }
+                    Err(e) => self.toast.info(&e),
+                }
+            }
             Open::Search => {
                 self.page = Page::Search;
                 self.find.q = crate::sys::shellmenu::search_query(dir);
@@ -5104,6 +5129,29 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     a.invalidate();
                 }
             });
+            LRESULT(0)
+        }
+        WM_FILES_WAKE => {
+            crate::link::files_changed();
+            with(|a| {
+                if a.page == Page::Share && a.main.is_some() {
+                    a.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_PICK_FILES => {
+            let paths = match w.0 {
+                0 => capture::choose_many(h, false),
+                1 => capture::choose_many(h, true),
+                _ => capture::choose_folder(h).into_iter().collect(),
+            };
+            if !paths.is_empty() {
+                with(|a| {
+                    crate::pages::share::files_picked(a, w.0, paths);
+                    a.invalidate();
+                });
+            }
             LRESULT(0)
         }
         WM_PICK_COPY => {

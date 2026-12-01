@@ -253,6 +253,31 @@ pub enum Request {
     },
     /// Jogos de PC e emuladores já salvos no Drive (`saves.async`). Responde `SaveJob`; `done.games` e `done.emulators` trazem as listas.
     SaveGamesJob,
+    /// Estado do compartilhamento de arquivos P2P (`files`). Responde `FilesStatus`.
+    FilesStatus,
+    /// Liga ou desliga a aba/serviço de arquivos (`files`). Responde `Ok` ou `Error`.
+    FilesSetActive {
+        on: bool,
+    },
+    /// Adiciona arquivos ou pastas locais ao compartilhamento (`files`). Responde `Ok` ou `Error`.
+    FilesAdd {
+        paths: Vec<String>,
+    },
+    /// Remove um item compartilhado local pelo `id` (`files`). Responde `Ok` ou `Error`.
+    FilesRemove {
+        id: u64,
+    },
+    /// Inicia download P2P de um item remoto (`files`). Responde `FileTransferStarted` ou `Error`.
+    FilesDownload {
+        peer_id: String,
+        share_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dest: Option<String>,
+    },
+    /// Cancela uma transferência ativa (`files`). Responde `Ok` ou `Error`.
+    FilesCancel {
+        transfer_id: u64,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -659,6 +684,69 @@ pub enum Page {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileItem {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub file_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePeer {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub in_session: bool,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub route: String,
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default)]
+    pub items: Vec<FileItem>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Canceled,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransfer {
+    pub id: u64,
+    pub peer_id: String,
+    pub share_id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub upload: bool,
+    pub state: FileTransferState,
+    #[serde(default)]
+    pub done_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub rate_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     Capabilities {
@@ -846,6 +934,20 @@ pub enum Reply {
     OptionsChanged {
         exe: String,
     },
+    /// Snapshot atual do compartilhamento de arquivos (`files`).
+    FilesStatus {
+        active: bool,
+        #[serde(default)]
+        peers: Vec<FilePeer>,
+        #[serde(default)]
+        transfers: Vec<FileTransfer>,
+    },
+    /// Transferência iniciada por `FilesDownload`.
+    FileTransferStarted {
+        transfer_id: u64,
+    },
+    /// Aviso, sem pedido (só depois de `Request::Watch`): estado de arquivos P2P mudou.
+    FilesChanged,
     #[serde(other)]
     Unknown,
 }
@@ -853,7 +955,72 @@ pub enum Reply {
 impl Reply {
     /// Aviso mandado sem pedido, e não resposta a um pedido.
     pub fn is_event(&self) -> bool {
-        matches!(self, Reply::OptionsChanged { .. })
+        matches!(self, Reply::OptionsChanged { .. } | Reply::FilesChanged)
+    }
+
+    /// Monta `Reply::FilesStatus` truncando listas se preciso para caber com folga em `MAX_FRAME`.
+    pub fn files_status_fitted(active: bool, mut peers: Vec<FilePeer>, mut transfers: Vec<FileTransfer>) -> Self {
+        const SAFE_MAX: usize = (crate::MAX_FRAME as usize).saturating_sub(2048);
+        let fits = |p: &[FilePeer], t: &[FileTransfer]| -> bool {
+            let r = Reply::FilesStatus {
+                active,
+                peers: p.to_vec(),
+                transfers: t.to_vec(),
+            };
+            serde_json::to_vec(&r).map(|v| v.len() <= SAFE_MAX).unwrap_or(false)
+        };
+        if fits(&peers, &transfers) {
+            return Reply::FilesStatus { active, peers, transfers };
+        }
+        let clamp = |s: &mut String, max_bytes: usize| {
+            if s.len() > max_bytes {
+                let mut end = max_bytes;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.truncate(end);
+            }
+        };
+        for p in &mut peers {
+            clamp(&mut p.name, 96);
+            for item in &mut p.items {
+                clamp(&mut item.name, 160);
+            }
+        }
+        for t in &mut transfers {
+            clamp(&mut t.name, 160);
+            if let Some(d) = &mut t.dest {
+                clamp(d, 200);
+            }
+            if let Some(e) = &mut t.error {
+                clamp(e, 160);
+            }
+        }
+        // Mantém ativas primeiro e corta o histórico antigo se exceder.
+        transfers.sort_by_key(|t| matches!(t.state, FileTransferState::Running | FileTransferState::Queued) as u8 ^ 1);
+        let mut item_cap = peers.iter().map(|p| p.items.len()).max().unwrap_or(0);
+        let mut tx_cap = transfers.len();
+        while !fits(&peers, &transfers) && (item_cap > 0 || tx_cap > 0) {
+            if item_cap > tx_cap && item_cap > 0 {
+                item_cap /= 2;
+                for p in &mut peers {
+                    p.items.truncate(item_cap);
+                }
+            } else if tx_cap > 0 {
+                tx_cap /= 2;
+                transfers.truncate(tx_cap);
+            } else {
+                item_cap = 0;
+                for p in &mut peers {
+                    p.items.clear();
+                }
+            }
+        }
+        while !fits(&peers, &transfers) && !peers.is_empty() {
+            let next = peers.len() / 2;
+            peers.truncate(next);
+        }
+        Reply::FilesStatus { active, peers, transfers }
     }
 }
 
@@ -1443,5 +1610,139 @@ mod tests {
         };
         assert!(c.has("page.meter"));
         assert!(!c.has("save_replay"));
+    }
+
+    #[test]
+    fn files_round_trip_and_compat() {
+        let reqs = [
+            Request::FilesStatus,
+            Request::FilesSetActive { on: true },
+            Request::FilesAdd {
+                paths: vec![r"C:\Temp\a.zip".into()],
+            },
+            Request::FilesRemove { id: 7 },
+            Request::FilesDownload {
+                peer_id: "ab".repeat(32),
+                share_id: 9,
+                dest: Some(r"D:\Recebidos".into()),
+            },
+            Request::FilesDownload {
+                peer_id: "cd".repeat(32),
+                share_id: 10,
+                dest: None,
+            },
+            Request::FilesCancel { transfer_id: 42 },
+        ];
+        for req in &reqs {
+            let json = serde_json::to_string(req).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), *req);
+        }
+        let status = Reply::FilesStatus {
+            active: true,
+            peers: vec![FilePeer {
+                id: "local".into(),
+                name: "Meu-PC".into(),
+                online: true,
+                in_session: false,
+                role: "Este PC".into(),
+                route: String::new(),
+                allowed: true,
+                items: vec![FileItem {
+                    id: 1,
+                    name: "mods".into(),
+                    is_dir: true,
+                    bytes: 4096,
+                    file_count: 3,
+                }],
+            }],
+            transfers: vec![FileTransfer {
+                id: 42,
+                peer_id: "ab".repeat(32),
+                share_id: 9,
+                name: "pack.zip".into(),
+                upload: false,
+                state: FileTransferState::Running,
+                done_bytes: 1024,
+                total_bytes: 2048,
+                rate_bps: 512,
+                dest: None,
+                error: None,
+            }],
+        };
+        let s_json = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<Reply>(&s_json).unwrap(), status);
+
+        let started = Reply::FileTransferStarted { transfer_id: 42 };
+        let st_json = serde_json::to_string(&started).unwrap();
+        assert_eq!(serde_json::from_str::<Reply>(&st_json).unwrap(), started);
+        assert!(!started.is_event());
+
+        assert!(Reply::FilesChanged.is_event());
+        assert_eq!(serde_json::from_str::<Reply>(r#"{"type":"files_changed"}"#).unwrap(), Reply::FilesChanged);
+
+        // Estado desconhecido cai em Unknown e par antigo ignora variants novas.
+        let st: FileTransferState = serde_json::from_str(r#""paused""#).unwrap();
+        assert_eq!(st, FileTransferState::Unknown);
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldReq {
+            Watch,
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(serde_json::from_str::<OldReq>(r#"{"type":"files_status"}"#).unwrap(), OldReq::Unknown);
+    }
+
+    #[test]
+    fn files_status_fitted_stays_under_max_frame() {
+        let mut peers = Vec::new();
+        for p in 0..8 {
+            let items = (0..400)
+                .map(|i| FileItem {
+                    id: i,
+                    name: format!("arquivo_muito_longo_para_encher_o_quadro_{p}_{i}.bin"),
+                    is_dir: i % 5 == 0,
+                    bytes: 1024 * i,
+                    file_count: 1,
+                })
+                .collect();
+            peers.push(FilePeer {
+                id: format!("{p:064x}"),
+                name: format!("PC-{p}"),
+                online: true,
+                in_session: true,
+                role: "Visitante".into(),
+                route: "direto".into(),
+                allowed: true,
+                items,
+            });
+        }
+        let transfers = (0..400)
+            .map(|i| FileTransfer {
+                id: i,
+                peer_id: "00".repeat(32),
+                share_id: i,
+                name: format!("transferencia_longa_{i}.iso"),
+                upload: i % 2 == 0,
+                state: if i == 399 { FileTransferState::Running } else { FileTransferState::Done },
+                done_bytes: 10,
+                total_bytes: 20,
+                rate_bps: 100,
+                dest: Some(r"C:\Users\Teste\Downloads\Prisma\Subpasta".into()),
+                error: None,
+            })
+            .collect();
+        let fitted = Reply::files_status_fitted(true, peers, transfers);
+        let raw = serde_json::to_vec(&fitted).unwrap();
+        assert!(raw.len() <= crate::MAX_FRAME as usize, "excedeu MAX_FRAME: {}", raw.len());
+        let mut wire = Vec::new();
+        crate::frame::write_frame(&mut wire, &fitted).unwrap();
+        match &fitted {
+            Reply::FilesStatus { transfers, .. } => {
+                // Transferência ativa preservada no topo mesmo após truncamento.
+                assert!(transfers.iter().any(|t| t.state == FileTransferState::Running));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -240,7 +240,15 @@ fn option_page(opt: &OptionValue) -> Option<Page> {
 fn req_page(req: &Request) -> Option<Page> {
     match req {
         Request::SaveReplay | Request::WindowShot { .. } | Request::RecordScreen | Request::RecordWindow { .. } => Some(Page::Capture),
-        Request::ShareInvite { .. } | Request::ShareInviteForGame { .. } | Request::ShareInviteCancel { .. } => Some(Page::Share),
+        Request::ShareInvite { .. }
+        | Request::ShareInviteForGame { .. }
+        | Request::ShareInviteCancel { .. }
+        | Request::FilesStatus
+        | Request::FilesSetActive { .. }
+        | Request::FilesAdd { .. }
+        | Request::FilesRemove { .. }
+        | Request::FilesDownload { .. }
+        | Request::FilesCancel { .. } => Some(Page::Share),
         Request::MeterView { .. } => Some(Page::Meter),
         Request::SetPadProfile { .. } | Request::PadStop { .. } | Request::PadMap { .. } | Request::PadBridge { .. } | Request::Keyboard { .. } => Some(Page::Controllers),
         Request::SetPowerPlan { .. } => Some(Page::Energy),
@@ -262,6 +270,13 @@ static GAMES: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 pub fn options_changed(exe: &str) {
     if let Some(tx) = EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let _ = tx.try_send(Reply::OptionsChanged { exe: exe.to_string() });
+    }
+}
+
+/// Avisa o launcher que pediu `Watch` que a lista ou transferências de arquivos P2P mudou.
+pub fn files_changed() {
+    if let Some(tx) = EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.try_send(Reply::FilesChanged);
     }
 }
 
@@ -320,6 +335,7 @@ fn caps_with(nvidia: bool, on: impl Fn(Page) -> bool) -> Vec<String> {
                 cap::SHARE_INVITE,
                 cap::SHARE_INVITE_MINUTES,
                 cap::SHARE_ASK,
+                cap::FILES,
             ]);
         }
     }
@@ -786,6 +802,66 @@ impl App {
                 Outcome::Done
             }
             Request::SetOption { exe, pid, option } => self.link_set_option(&exe, pid, option),
+            #[cfg(feature = "stream")]
+            Request::FilesStatus => {
+                let s = crate::stream::files::snapshot();
+                Outcome::Reply(Reply::files_status_fitted(s.active, s.peers, s.transfers))
+            }
+            #[cfg(feature = "stream")]
+            Request::FilesSetActive { on } => match crate::stream::files::set_active(on) {
+                Ok(()) => {
+                    files_changed();
+                    Outcome::Done
+                }
+                Err(e) => fail(code::INVALID, &e),
+            },
+            #[cfg(feature = "stream")]
+            Request::FilesAdd { paths } => {
+                if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty() || p.chars().any(|c| c.is_control())) {
+                    return fail(code::INVALID, "caminho inválido");
+                }
+                match crate::stream::files::add_paths(&paths, true) {
+                    Ok(_) => {
+                        files_changed();
+                        Outcome::Done
+                    }
+                    Err(e) => fail(code::INVALID, &e),
+                }
+            }
+            #[cfg(feature = "stream")]
+            Request::FilesRemove { id } => match crate::stream::files::remove_item(id) {
+                Ok(()) => {
+                    files_changed();
+                    Outcome::Done
+                }
+                Err(e) => fail(code::INVALID, &e),
+            },
+            #[cfg(feature = "stream")]
+            Request::FilesDownload { peer_id, share_id, dest } => {
+                let dest_dir = dest.filter(|d| !d.trim().is_empty()).unwrap_or_else(|| self.cfg.files_dest.clone());
+                match crate::stream::files::start_download(&peer_id, share_id, &dest_dir) {
+                    Ok(transfer_id) => {
+                        files_changed();
+                        Outcome::Reply(Reply::FileTransferStarted { transfer_id })
+                    }
+                    Err(e) => fail(code::INVALID, &e),
+                }
+            }
+            #[cfg(feature = "stream")]
+            Request::FilesCancel { transfer_id } => match crate::stream::files::cancel_transfer(transfer_id) {
+                Ok(()) => {
+                    files_changed();
+                    Outcome::Done
+                }
+                Err(e) => fail(code::INVALID, &e),
+            },
+            #[cfg(not(feature = "stream"))]
+            Request::FilesStatus
+            | Request::FilesSetActive { .. }
+            | Request::FilesAdd { .. }
+            | Request::FilesRemove { .. }
+            | Request::FilesDownload { .. }
+            | Request::FilesCancel { .. } => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
             // `Watch` fica no prisma-link; `LauncherGuide` e os saves, na thread do pipe: não chegam aqui.
             Request::Hello { .. }
             | Request::Unknown
@@ -1374,17 +1450,19 @@ mod tests {
             assert_eq!(has(cap::SHARE_ASK), cfg!(feature = "stream"));
             assert_eq!(has(cap::SHARE_MODE), cfg!(feature = "stream"));
             assert_eq!(has(cap::SHARE_INVITE_GAME), cfg!(feature = "stream"));
+            assert_eq!(has(cap::FILES), cfg!(feature = "stream"));
             assert_eq!(has(cap::CONTROLLERS_BRIDGE), cfg!(feature = "stream"));
             assert_eq!(has(cap::NVIDIA), nvidia);
             assert_eq!(has(cap::PAGE_NVIDIA), nvidia);
         }
-        let off = caps_with(true, |p| !matches!(p, Page::Backup | Page::Games | Page::Shaders | Page::Nvidia));
+        let off = caps_with(true, |p| !matches!(p, Page::Backup | Page::Games | Page::Shaders | Page::Nvidia | Page::Share));
         let has_off = |c: &str| off.iter().any(|x| x == c);
         for absent in [
             cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC, cap::PAGE_BACKUP,
             cap::GAMES, cap::PAGE_GAME_PROFILE,
             cap::SHADERS, cap::SHADERS_PRESET, cap::PAGE_SHADERS,
             cap::NVIDIA, cap::PAGE_NVIDIA,
+            cap::FILES, cap::PAGE_SHARE,
         ] {
             assert!(!has_off(absent), "{absent}");
         }
@@ -1436,6 +1514,12 @@ mod tests {
             Request::LaunchGame { exe: String::new(), args: Vec::new(), working_dir: None },
             Request::SaveSlotsJob { game: String::new() },
             Request::SaveGamesJob,
+            Request::FilesStatus,
+            Request::FilesSetActive { on: true },
+            Request::FilesAdd { paths: Vec::new() },
+            Request::FilesRemove { id: 1 },
+            Request::FilesDownload { peer_id: String::new(), share_id: 1, dest: None },
+            Request::FilesCancel { transfer_id: 1 },
         ];
         for r in &answer {
             assert_eq!(wait_of(r), Wait::Answer, "{r:?}");
@@ -1743,6 +1827,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(events, vec![Reply::OptionsChanged { exe: String::new() }]);
+        files_changed();
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        let file_events = loop {
+            let ev = client.events().unwrap();
+            if !ev.is_empty() || Instant::now() >= deadline2 {
+                break ev;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(file_events, vec![Reply::FilesChanged]);
+        assert_eq!(req_page(&Request::FilesStatus), Some(Page::Share));
     }
 
     #[test]

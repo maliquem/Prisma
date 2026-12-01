@@ -11,22 +11,30 @@ const VERBS: [(&str, &str, &str); 2] = [
     ("PrismaSearch", "--search=", "Pesquisar aqui com o Prisma"),
     ("PrismaSpace", "--space=", "Ver o espaço em disco com o Prisma"),
 ];
+const SHARE_BASES: [&str; 2] = ["*", "Directory"];
+const SHARE_VERB: (&str, &str, &str) = ("PrismaShareFile", "--share-file=", "Compartilhar no Prisma");
 
-/// O que o menu pede: abrir a página Pesquisar ou Espaço em disco nesta pasta.
+/// O que o menu pede: abrir Pesquisar, Espaço em disco ou Compartilhar arquivos neste caminho.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Open {
     Search = 1,
     Space = 2,
+    ShareFile = 3,
 }
 
 impl Open {
     pub fn flag(self) -> &'static str {
-        VERBS[self as usize - 1].1
+        match self {
+            Open::Search => VERBS[0].1,
+            Open::Space => VERBS[1].1,
+            Open::ShareFile => SHARE_VERB.1,
+        }
     }
     pub fn from(n: usize) -> Option<Open> {
         match n {
             1 => Some(Open::Search),
             2 => Some(Open::Space),
+            3 => Some(Open::ShareFile),
             _ => None,
         }
     }
@@ -43,11 +51,22 @@ fn entries(exe: &str, label: impl Fn(&str) -> String) -> Vec<(String, &'static s
             out.push((format!("{key}\\command"), "", format!("\"{exe}\" {flag}\"%V\"")));
         }
     }
+    if cfg!(feature = "stream") {
+        let (verb, flag, text) = SHARE_VERB;
+        for base in SHARE_BASES {
+            let key = format!("Software\\Classes\\{base}\\shell\\{verb}");
+            out.push((key.clone(), "", label(text)));
+            out.push((key.clone(), "Icon", format!("\"{exe}\",0")));
+            out.push((format!("{key}\\command"), "", format!("\"{exe}\" {flag}\"%1\"")));
+        }
+    }
     out
 }
 
 fn verb_keys() -> impl Iterator<Item = String> {
-    BASES.into_iter().flat_map(|b| VERBS.into_iter().map(move |(v, _, _)| format!("Software\\Classes\\{b}\\shell\\{v}")))
+    let base = BASES.into_iter().flat_map(|b| VERBS.into_iter().map(move |(v, _, _)| format!("Software\\Classes\\{b}\\shell\\{v}")));
+    let share = SHARE_BASES.into_iter().map(|b| format!("Software\\Classes\\{b}\\shell\\{}", SHARE_VERB.0));
+    base.chain(share)
 }
 
 /// Grava (no idioma atual e com o caminho deste .exe) ou apaga as entradas.
@@ -69,9 +88,29 @@ pub fn set(on: bool) -> bool {
     })
 }
 
-/// A pasta pedida pelo menu, se a linha de comando trouxe uma.
+/// A pasta ou item pedido pelo menu, se a linha de comando trouxe uma.
 pub fn from_args(args: &[String]) -> Option<(Open, String)> {
     args.iter().find_map(|a| {
+        if let Some(rest) = a.strip_prefix("--share-file=") {
+            if rest.chars().any(|c| c.is_control()) {
+                return None;
+            }
+            let clean = rest.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+            if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
+                return None;
+            }
+            let b = clean.as_bytes();
+            let drive_root = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            if drive_root {
+                return None;
+            }
+            let drive_item = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+            let unc_item = clean.starts_with("\\\\") && clean[2..].split('\\').filter(|s| !s.is_empty()).count() >= 3;
+            if (!drive_item && !unc_item) || !std::path::Path::new(clean).exists() {
+                return None;
+            }
+            return Some((Open::ShareFile, clean.to_string()));
+        }
         let (kind, rest) = if let Some(r) = a.strip_prefix("--search=") {
             (Open::Search, r)
         } else {
@@ -115,11 +154,38 @@ mod tests {
     #[test]
     fn builds_the_keys() {
         let e = entries(r"C:\Program Files\Prisma\prisma.exe", |t| t.to_string());
-        assert_eq!(e.len(), 3 * 2 * 3);
+        let expected_len = if cfg!(feature = "stream") { 24 } else { 18 };
+        assert_eq!(e.len(), expected_len);
         assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Drive\shell\PrismaSpace\command"
             && n.is_empty()
             && v == r#""C:\Program Files\Prisma\prisma.exe" --space="%V""#));
         assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Directory\Background\shell\PrismaSearch" && n.is_empty() && v == "Pesquisar aqui com o Prisma"));
-        assert_eq!(verb_keys().count(), 6);
+        if cfg!(feature = "stream") {
+            assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\*\shell\PrismaShareFile\command"
+                && n.is_empty()
+                && v == r#""C:\Program Files\Prisma\prisma.exe" --share-file="%1""#));
+            assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Directory\shell\PrismaShareFile" && n.is_empty() && v == "Compartilhar no Prisma"));
+            assert!(!e.iter().any(|(k, _, _)| k.contains("Drive\\shell\\PrismaShareFile") || k.contains("Background\\shell\\PrismaShareFile")));
+        }
+        assert_eq!(verb_keys().count(), 8);
+    }
+
+    #[test]
+    fn reads_share_file() {
+        let dir = std::env::temp_dir().join(format!("prisma-shellmenu-{}", std::process::id()));
+        let sub = dir.join("pasta");
+        let file = dir.join("foto.png");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&file, b"ok").unwrap();
+
+        assert_eq!(from_args(&args(&format!("--share-file={}", file.display()))), Some((Open::ShareFile, file.display().to_string())));
+        assert_eq!(from_args(&args(&format!("--share-file={}\\", sub.display()))), Some((Open::ShareFile, sub.display().to_string())));
+        assert_eq!(from_args(&args("--share-file=")), None);
+        assert_eq!(from_args(&args("--share-file=C:\\")), None);
+        assert_eq!(from_args(&args("--share-file=D:\"")), None);
+        assert_eq!(from_args(&args(&format!("--share-file={}\x07", file.display()))), None);
+        assert_eq!(from_args(&args(&format!("--share-file={}", dir.join("nao_existe.bin").display()))), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
