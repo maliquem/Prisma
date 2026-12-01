@@ -29,7 +29,7 @@ use super::pads::{Bridge, VirtualPad};
 use super::*;
 use crate::capture::live_enc::{LiveEncoder, VideoFmt};
 use crate::capture::engine::{bgra_texture, bitrate, even, ConvOut, Prep};
-use crate::capture::hdr::ToneMap;
+use crate::capture::hdr::{Downscale, ToneMap};
 use crate::capture::mux::{Codec, Pkt};
 use crate::capture::sound;
 use crate::capture::{monitor_color, monitor_item, D3d};
@@ -1723,15 +1723,15 @@ struct Ready {
 /// O codificador da sessão: o NVENC (depois da conversão para NV12, P010 ou AYUV) ou o PyroWave,
 /// que lê a captura direto e faz cada quadro sozinho, sem quadro-chave.
 enum Coder {
-    Nv { enc: LiveEncoder, conv: Prep },
-    Wave(super::wave::WaveEncoder),
+    Nv { enc: LiveEncoder, conv: Prep, scale: Option<Downscale> },
+    Wave { enc: super::wave::WaveEncoder, scale: Option<Downscale> },
 }
 
 impl Coder {
     fn ready(&self) -> bool {
         match self {
             Coder::Nv { enc, .. } => enc.ready(),
-            Coder::Wave(_) => true,
+            Coder::Wave { .. } => true,
         }
     }
 
@@ -1744,7 +1744,7 @@ impl Coder {
     fn invalidate(&self, pts: i64) -> bool {
         match self {
             Coder::Nv { enc, .. } => enc.invalidate(pts),
-            Coder::Wave(_) => true,
+            Coder::Wave { .. } => true,
         }
     }
 
@@ -1752,14 +1752,14 @@ impl Coder {
     fn set_bitrate(&mut self, bits: u32) -> bool {
         match self {
             Coder::Nv { enc, .. } => enc.set_bitrate(bits),
-            Coder::Wave(_) => false,
+            Coder::Wave { .. } => false,
         }
     }
 
     fn recovers(&self) -> bool {
         match self {
             Coder::Nv { enc, .. } => enc.recovers(),
-            Coder::Wave(_) => true,
+            Coder::Wave { .. } => true,
         }
     }
 
@@ -1767,12 +1767,18 @@ impl Coder {
     /// pacotes de até `space` bytes; o NVENC devolve depois, por [`Coder::pump`].
     unsafe fn feed(&mut self, ctx: &ID3D11DeviceContext, pts: i64, space: usize, out: &mut Vec<Ready>) -> Result<()> {
         match self {
-            Coder::Nv { enc, conv } => {
+            Coder::Nv { enc, conv, scale } => {
+                if let Some(ds) = scale {
+                    ds.draw(ctx);
+                }
                 let t = conv.convert(ctx)?;
                 enc.feed(&t, pts)
             }
-            Coder::Wave(w) => {
-                out.push(Ready { key: false, pts, chunks: w.encode(ctx, space)? });
+            Coder::Wave { enc, scale } => {
+                if let Some(ds) = scale {
+                    ds.draw(ctx);
+                }
+                out.push(Ready { key: false, pts, chunks: enc.encode(ctx, space)? });
                 Ok(())
             }
         }
@@ -2030,6 +2036,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     // PyroWave: só pedido, com todos numa versão que o tenha e todos na rede local ou na VPN (nunca pelo
     // relé). HDR10 nas mesmas condições do NVENC; 4:4:4 quando todos pedem e o host aceita, em
     // qualquer placa (o PyroWave não depende do NVDEC).
+    let downscale = out_w < src_w || out_h < src_h;
     let mut wave = None;
     if codec_opt == "pyrowave" && !room.wave_failed {
         let far: Vec<String> = room.guests.iter().filter(|g| !g.link.near()).map(|g| format!("«{}» ({})", g.name, g.link.route())).collect();
@@ -2040,7 +2047,9 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
         } else {
             let vf = VideoFmt { hdr10: want_hdr, yuv444: flags & ASKS_444 != 0 && opts.allow444, deep: false };
             let bits = mbps.map(|m| m as u64 * 1_000_000).unwrap_or_else(|| super::wave::auto_bits(out_w, out_h, fps, vf));
-            match super::wave::WaveEncoder::new(d, src_w, src_h, out_w, out_h, fps, bits, vf) {
+            // Quando reduz resolução, o Downscale (Lanczos2) entrega já em `out_w` × `out_h`.
+            let (in_w, in_h) = if downscale { (out_w, out_h) } else { (src_w, src_h) };
+            match super::wave::WaveEncoder::new(d, in_w, in_h, out_w, out_h, fps, bits, vf) {
                 Ok(w) => {
                     eprintln!("vídeo: {}x{} a {} quadros/s, PyroWave {}, {:.0} Mbit/s ({})", out_w, out_h, fps, super::wave::fmt_name(vf), bits as f64 / 1e6, w.name());
                     wave = Some(w);
@@ -2091,11 +2100,20 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     // HDR10 sai em PQ de 10 bits; senão a tela em HDR vira SDR antes de codificar.
     let (mut enc, mid, codec, vf) = match (wave, made) {
         (Some(w), _) => {
-            let (mid, vf) = (w.input().clone(), w.vf);
-            (Coder::Wave(w), mid, VideoCodec::Wave, vf)
+            let vf = w.vf;
+            if downscale {
+                let fmt = if vf.hdr10 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+                let mid = bgra_texture(&d.dev, src_w, src_h, fmt)?;
+                let scale = Some(Downscale::new_into(&d.dev, &mid, w.input(), src_w, src_h, out_w, out_h)?);
+                (Coder::Wave { enc: w, scale }, mid, VideoCodec::Wave, vf)
+            } else {
+                let mid = w.input().clone();
+                (Coder::Wave { enc: w, scale: None }, mid, VideoCodec::Wave, vf)
+            }
         }
         (None, Some((e, c, vf))) => {
-            let mid = bgra_texture(&d.dev, src_w, src_h, if vf.hdr10 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM })?;
+            let fmt = if vf.hdr10 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+            let mid = bgra_texture(&d.dev, src_w, src_h, fmt)?;
             let out_fmt = if vf.yuv444 {
                 ConvOut::Ayuv
             } else if vf.hdr10 {
@@ -2105,8 +2123,17 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             } else {
                 ConvOut::Nv12
             };
-            let conv = Prep::new(&d.dev, &d.ctx, &mid, src_w, src_h, out_w, out_h, fps, out_fmt)?;
-            (Coder::Nv { enc: e, conv }, mid, VideoCodec::Std(c), vf)
+            let scale = if downscale {
+                Some(Downscale::new(&d.dev, &mid, src_w, src_h, out_w, out_h, fmt)?)
+            } else {
+                None
+            };
+            let (in_tex, cw, ch) = match &scale {
+                Some(s) => (s.output(), out_w, out_h),
+                None => (&mid, src_w, src_h),
+            };
+            let conv = Prep::new(&d.dev, &d.ctx, in_tex, cw, ch, out_w, out_h, fps, out_fmt)?;
+            (Coder::Nv { enc: e, conv, scale }, mid, VideoCodec::Std(c), vf)
         }
         (None, None) => return Err(Error::new(E_FAIL, "nenhum codec em comum com quem assiste")),
     };

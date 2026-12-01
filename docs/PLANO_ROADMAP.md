@@ -1,8 +1,8 @@
 # Plano: Roadmap de Melhorias e Novas Funções (Prisma 2.4+)
 
 Serve para: guiar as 6 fases de melhorias e novas funções do Prisma.
-Estado (2026-12-01): Fase 0 (aed6b64, ea09b52) e Fase 1 (68f0831, ff15bb3, prismashare.github.io/c/ publicado) concluídas na master (pendente testar build e push).
-Próximo passo: Fase 2 (Compartilhamento de tela: estudo e ficha de GPU 3D vs Encode + Downsampling pela skill desempenho).
+Estado (2026-12-01): Fase 0 (aed6b64, ea09b52), Fase 1 (68f0831, ff15bb3, prismashare.github.io/c/ publicado) concluídas na master; Fase 2 concluída na branch `fase-2-gpu-downsampling` (estudo, `NVENC multiPass=DISABLED` e `Downscale` `Lanczos2`).
+Próximo passo: revisão/merge da Fase 2 pela Mestre e Fase 3 (Backup: DriveFS, Teste de upload e Limite de taxa).
 
 ---
 
@@ -30,11 +30,11 @@ Próximo passo: Fase 2 (Compartilhamento de tela: estudo e ficha de GPU 3D vs En
   - Adicionar alternância "Sempre conectado" vs "Só com jogo detectado" no Compartilhar e em `sys/xbridge.rs`.
 - Vazamento de microfone do host: auditar `opts.sound_in` e herança em `stream/opts.rs` / `stream/host.rs`, garantir que "Nenhuma" não capture `eCapture`, checar risco de loopback indireto e exibir indicador quando entrada do host estiver ativa.
 
-## 2. Fase 2 — Compartilhamento de tela: GPU (3D vs Encode) e Downsampling
+## 2. Fase 2 — Compartilhamento de tela: GPU (3D vs Encode) e Downsampling (CONCLUÍDA em `fase-2-gpu-downsampling`)
 
-- Regra obrigatória: seguir skill `desempenho` (estudo em `docs/estudos/01-gpu-compartilhar.md` e ficha em `docs/fichas/gpu-compartilhar.md` antes de mexer em código).
-- Medir por passe e engine (3D, Copy, VideoEncode) os caminhos `ToneMap`, `ToAyuv`, `Cursor`, `VideoProcessorBlt`, WGC vs DDA, NVENC vs PyroWave.
-- Downsampling Host > Cliente: avaliar filtro de qualidade (ex.: Lanczos/Bicubic ou `OPTIMAL_QUALITY`) sem inflar uso 3D.
+- Estudo e ficha concluídos em `docs/estudos/01-gpu-compartilhar.md` e `docs/fichas/gpu-compartilhar.md` (medições por passe e engine `3D`, `Copy`, `VideoEncode`).
+- GPU 3D vs Encode: fixado `rc.multiPass = NV_ENC_MULTI_PASS::DISABLED` em `src/capture/nvenc.rs` (eliminando pré-análise em 1/4 da resolução no motor `3D`; `HOST 3D` caiu `13,1% → 0,2%` em `AV1 4K→1080p`, `19,6% → 0,4%` em `4K→4K` e `14,2% → 0,2%` em `H.264`).
+- Downsampling (`Host > Cliente`): implementado `Downscale` (`Lanczos2` separável em `src/capture/hdr.rs` para `BGRA8` e `R10G10B10A2`), ligado em `src/stream/host.rs` para `NVENC`/`MF`/`AMF` e `PyroWave` (`+15,8` a `+26,4 dB` sintético; `+4,18 dB` no PyroWave; custo `<0,13 ms` GPU), com 3 testes em `hdr.rs` e `nvenc.rs`.
 
 ## 3. Fase 3 — Backup (DriveFS, Teste de upload e Limite de taxa)
 
