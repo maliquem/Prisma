@@ -1,8 +1,8 @@
 # Plano: Roadmap de Melhorias e Novas Funções (Prisma 2.4+)
 
 Serve para: guiar as 6 fases de melhorias e novas funções do Prisma.
-Estado (2026-12-01): Fase 0 concluída (base `aed6b64` + correções da análise).
-Próximo passo: Fase 1 (Compartilhamento de tela: link 404, controle virtual/Desktop, microfone do host).
+Estado (2026-12-01): Fase 0 (aed6b64, ea09b52) e Fase 1 (68f0831, ff15bb3) concluídas na master (pendente testar build, criar org prismashare e push).
+Próximo passo: Fase 2 (Compartilhamento de tela: estudo e ficha de GPU 3D vs Encode + Downsampling pela skill desempenho).
 
 ---
 
