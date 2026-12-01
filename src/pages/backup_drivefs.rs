@@ -2,6 +2,7 @@
 //! do Google Drive para computador (`backup::drivefs`), cruzado com o disco local.
 
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 
 use super::backup::{skipped_text, skipped_tip};
 use super::*;
@@ -17,13 +18,16 @@ const FILTERS: [&str; 4] = ["Todos", "Na nuvem", "Pendente / Só no PC", "Só na
 
 #[derive(Default)]
 pub struct State {
-    report: Option<DfsReport>,
+    report: Option<Arc<DfsReport>>,
+    gen: u64,
     rx: Option<Receiver<DfsReport>>,
     sel: i64,
     filter: usize,
     view: usize,
     search: String,
     test: bool,
+    cache_key: (u64, i64, usize, usize, String),
+    idx: Vec<usize>,
 }
 
 impl State {
@@ -48,7 +52,8 @@ impl State {
                 if !rep.folders.iter().any(|f| f.id == self.sel) {
                     self.sel = rep.folders.first().map_or(0, |f| f.id);
                 }
-                self.report = Some(rep);
+                self.report = Some(Arc::new(rep));
+                self.gen = self.gen.wrapping_add(1).max(1);
                 self.rx = None;
                 true
             }
@@ -68,9 +73,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if !d.test && d.report.is_none() && d.rx.is_none() {
         d.refresh();
-    }
-    if d.rx.is_some() {
-        ui.s.needs_redraw = true;
     }
 
     let Some(rep) = d.report.clone() else {
@@ -231,41 +233,63 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
     ui.search("bk-dfs-search", rect(x + seg_w + 12.0, top + 86.0, (w - seg_w - 12.0).max(120.0), 34.0), &mut d.search, "Procurar arquivo ou subpasta");
 
     let list = rect(r.x + 8.0, top + 130.0, r.w - 16.0, r.bottom() - top - 138.0);
-    let q = d.search.to_lowercase();
-    if d.view == 0 {
-        let root_label = tr("(Arquivos na raiz)").into_owned();
-        let subs: Vec<_> = f
-            .subfolders
-            .iter()
-            .filter(|s| match d.filter {
-                1 => s.synced_files > 0,
-                2 => s.pending_files > 0,
-                3 => s.cloud_only_files > 0,
-                _ => true,
-            })
-            .filter(|s| {
-                if q.is_empty() {
-                    return true;
+    let root_label = tr("(Arquivos na raiz)");
+    if d.cache_key.0 != d.gen || d.cache_key.1 != d.sel || d.cache_key.2 != d.filter || d.cache_key.3 != d.view || d.cache_key.4 != d.search {
+        let q = d.search.to_lowercase();
+        d.idx.clear();
+        if d.view == 0 {
+            for (i, s) in f.subfolders.iter().enumerate() {
+                let ok_f = match d.filter {
+                    1 => s.synced_files > 0,
+                    2 => s.pending_files > 0,
+                    3 => s.cloud_only_files > 0,
+                    _ => true,
+                };
+                if !ok_f {
+                    continue;
                 }
-                let name = if s.name.is_empty() { &root_label } else { &s.name };
-                name.to_lowercase().contains(&q)
-            })
-            .collect();
-        if subs.is_empty() {
+                if !q.is_empty() {
+                    let name = if s.name.is_empty() { root_label.as_ref() } else { s.name.as_str() };
+                    if !name.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                }
+                d.idx.push(i);
+            }
+        } else {
+            for (i, it) in f.items.iter().enumerate() {
+                let ok_f = match d.filter {
+                    1 => it.status == DfsStatus::Synced,
+                    2 => it.status == DfsStatus::Pending,
+                    3 => it.status == DfsStatus::CloudOnly,
+                    _ => true,
+                };
+                if ok_f && (q.is_empty() || it.rel.to_lowercase().contains(&q)) {
+                    d.idx.push(i);
+                }
+            }
+        }
+        d.cache_key = (d.gen, d.sel, d.filter, d.view, d.search.clone());
+    }
+
+    if d.view == 0 {
+        if d.idx.is_empty() {
             ui.c.text_wrap(rect(x, list.y + 6.0, w, 40.0), "Nenhuma subpasta neste filtro.", 14.0, MUTED, Weight::Regular);
             return;
         }
-        ui.begin_rows("bk-dfs-subs", list, subs.len() as f32 * ROW_SUB);
+        ui.begin_rows("bk-dfs-subs", list, d.idx.len() as f32 * ROW_SUB);
         let first = (ui.scroll_y() / ROW_SUB).max(0.0) as usize;
         let shown = (list.h / ROW_SUB) as usize + 2;
-        for (n, s) in subs.iter().enumerate().skip(first).take(shown) {
+        let mut clicked_sub: Option<String> = None;
+        for (n, &idx) in d.idx.iter().enumerate().skip(first).take(shown) {
+            let s = &f.subfolders[idx];
             let row = rect(list.x, list.y + n as f32 * ROW_SUB, list.w, ROW_SUB - 4.0);
             if ui.is_hover(row) {
                 ui.c.round(row, 6.0, CARD2);
             }
-            let title = if s.name.is_empty() { root_label.clone() } else { s.name.clone() };
+            let title = if s.name.is_empty() { root_label.as_ref() } else { s.name.as_str() };
             let name_w = (row.w - 224.0).max(80.0);
-            ui.c.text_raw(rect(row.x + 10.0, row.y + 4.0, name_w, 20.0), &title, 13.0, TEXT, Align::Left, Weight::Regular);
+            ui.c.text_raw(rect(row.x + 10.0, row.y + 4.0, name_w, 20.0), title, 13.0, TEXT, Align::Left, Weight::Regular);
             let files_txt = tr(&format!("{} de {} arquivos", s.synced_files, s.total_local_files())).into_owned();
             let pend_txt = if s.pending_files == 1 {
                 tr("1 pendente").into_owned()
@@ -288,34 +312,27 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
                 ui.c.round(rect(sbar.x, sbar.y, (sbar.w * (p / 100.0)).max(4.0), sbar.h), 2.0, ACCENT);
             }
             if ui.hit(&format!("bk-dfs-sub{n}"), row) {
-                d.view = 1;
-                d.search = if s.name.is_empty() { String::new() } else { format!("{}\\", s.name) };
-                ui.reset_scroll("bk-dfs-items");
-                ui.s.needs_redraw = true;
+                clicked_sub = Some(if s.name.is_empty() { String::new() } else { format!("{}\\", s.name) });
             }
-            ui.tip(row, &title);
+            ui.tip(row, title);
         }
         ui.end_scroll();
+        if let Some(next_q) = clicked_sub {
+            d.view = 1;
+            d.search = next_q;
+            ui.reset_scroll("bk-dfs-items");
+            ui.s.needs_redraw = true;
+        }
     } else {
-        let items: Vec<_> = f
-            .items
-            .iter()
-            .filter(|it| match d.filter {
-                1 => it.status == DfsStatus::Synced,
-                2 => it.status == DfsStatus::Pending,
-                3 => it.status == DfsStatus::CloudOnly,
-                _ => true,
-            })
-            .filter(|it| q.is_empty() || it.rel.to_lowercase().contains(&q))
-            .collect();
-        if items.is_empty() {
+        if d.idx.is_empty() {
             ui.c.text_wrap(rect(x, list.y + 6.0, w, 40.0), "Nenhum arquivo aqui.", 14.0, MUTED, Weight::Regular);
             return;
         }
-        ui.begin_rows("bk-dfs-items", list, items.len() as f32 * ROW);
+        ui.begin_rows("bk-dfs-items", list, d.idx.len() as f32 * ROW);
         let first = (ui.scroll_y() / ROW).max(0.0) as usize;
         let shown = (list.h / ROW) as usize + 2;
-        for (n, it) in items.iter().enumerate().skip(first).take(shown) {
+        for (n, &idx) in d.idx.iter().enumerate().skip(first).take(shown) {
+            let it = &f.items[idx];
             let row = rect(list.x, list.y + n as f32 * ROW, list.w, ROW - 2.0);
             if ui.is_hover(row) {
                 ui.c.round(row, 6.0, CARD2);
@@ -347,7 +364,8 @@ pub fn test_fill(d: &mut State, page: &str) {
     d.search.clear();
     d.view = if page == "backup-drivefs-files" { 1 } else { 0 };
     if page == "backup-drivefs-empty" {
-        d.report = Some(DfsReport { found: false, folders: Vec::new(), error: None });
+        d.report = Some(Arc::new(DfsReport { found: false, folders: Vec::new(), error: None }));
+        d.gen = d.gen.wrapping_add(1).max(1);
         return;
     }
 
@@ -409,6 +427,7 @@ pub fn test_fill(d: &mut State, page: &str) {
         subfolders: vec![],
         items: vec![],
     };
-    d.report = Some(DfsReport { found: true, folders: vec![f1, f2, f3], error: None });
+    d.report = Some(Arc::new(DfsReport { found: true, folders: vec![f1, f2, f3], error: None }));
+    d.gen = d.gen.wrapping_add(1).max(1);
     d.sel = 1;
 }

@@ -3670,3 +3670,5 @@ winsqlite3.dll não disponível neste Windows	winsqlite3.dll is not available on
 não consegui ler o banco do DriveFS	could not read the DriveFS database
 envio cancelado	upload cancelled
 winsqlite3.dll indisponível	winsqlite3.dll unavailable
+caminho inválido	invalid path
+consulta inválida	invalid query

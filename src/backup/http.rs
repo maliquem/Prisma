@@ -335,20 +335,10 @@ mod tests {
         // 4 * 25 KB = 100 KB a 200 KB/s => ~500 ms (margem para jitter do agendador).
         assert!(t1.elapsed() >= Duration::from_millis(400), "rapido demais: {:?}", t1.elapsed());
 
-        // Cancelamento acorda sem esperar o restante da janela.
-        let cancel = AtomicBool::new(false);
-        let lim2 = Arc::new(RateLimiter::new(1_000));
-        let c2 = lim2.clone();
-        let h = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(40));
-            cancel.store(true, Relaxed);
-            cancel
-        });
-        assert!(lim2.acquire(10_000, None) || true);
+        // Cancelamento imediato não espera nem uma janela.
+        let lim2 = RateLimiter::new(1_000);
         let stop = AtomicBool::new(true);
         assert!(!lim2.acquire(100_000, Some(&stop)));
-        let _ = c2;
-        let _ = h.join();
     }
 
     #[test]

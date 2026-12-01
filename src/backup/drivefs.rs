@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 use windows::core::w;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
 
 use super::plan::{self, DEFAULT_EXCL};
@@ -150,7 +150,7 @@ pub fn scan_dir(base: &Path) -> DfsReport {
         return DfsReport { found: true, folders: Vec::new(), error: None };
     }
 
-    let mut accounts: HashMap<String, Option<MirrorState>> = HashMap::new();
+    let mut accounts: HashMap<String, Result<MirrorState, String>> = HashMap::new();
     let fallback_accounts = account_dirs(base);
     let mut folders = Vec::with_capacity(roots.len());
 
@@ -163,10 +163,14 @@ pub fn scan_dir(base: &Path) -> DfsReport {
         let state = if acct.is_empty() {
             None
         } else {
-            accounts
+            let mirror_path = base.join(&acct).join("mirror_sqlite.db");
+            let res = accounts
                 .entry(acct.clone())
-                .or_insert_with(|| sqlite::SnapDb::open(&base.join(&acct).join("mirror_sqlite.db")).ok().and_then(|db| read_mirror(&db).ok()))
-                .as_ref()
+                .or_insert_with(|| sqlite::SnapDb::open(&mirror_path).and_then(|db| read_mirror(&db)));
+            match res {
+                Ok(ms) => Some(ms as &MirrorState),
+                Err(e) => return DfsReport { found: true, folders: Vec::new(), error: Some(e.clone()) },
+            }
         };
         folders.push(build_folder(&r, state));
     }
@@ -325,13 +329,12 @@ fn read_mirror(db: &sqlite::SnapDb) -> Result<MirrorState, String> {
     }
 
     let sql = format!(
-        "SELECT local_stable_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM mirror_item",
+        "SELECT local_stable_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM mirror_item",
         col_sql(&mcols, "parent_local_stable_id", "0"),
         col_sql(&mcols, "local_filename", "''"),
         col_sql(&mcols, "cloud_filename", "''"),
         col_sql(&mcols, "local_size", "-1"),
         col_sql(&mcols, "cloud_size", "-1"),
-        col_sql(&mcols, "local_version", "0"),
         col_sql(&mcols, "cloud_version", "0"),
         col_sql(&mcols, "local_md5_checksum", "''"),
         col_sql(&mcols, "cloud_md5_checksum", "''"),
@@ -353,13 +356,12 @@ fn read_mirror(db: &sqlite::SnapDb) -> Result<MirrorState, String> {
         let name = if !l_name.is_empty() { l_name } else { c_name };
         let l_size = row.opt_int(4);
         let c_size = row.opt_int(5);
-        let _l_ver = row.int(6);
-        let c_ver = row.int(7);
-        let l_md5 = row.text(8);
-        let c_md5 = row.text(9);
-        let l_type = row.int(10);
-        let c_type = row.int(11);
-        let is_root = row.int(12) != 0;
+        let c_ver = row.int(6);
+        let l_md5 = row.text(7);
+        let c_md5 = row.text(8);
+        let l_type = row.int(9);
+        let c_type = row.int(10);
+        let is_root = row.int(11) != 0;
 
         let is_dir = if has_local_type && has_cloud_type {
             l_type == 0 && c_type == 0
@@ -587,6 +589,7 @@ mod sqlite {
 
     const SQLITE_OK: c_int = 0;
     const SQLITE_ROW: c_int = 100;
+    const SQLITE_DONE: c_int = 101;
     const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
     const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
     const SQLITE_OPEN_URI: c_int = 0x0000_0040;
@@ -608,7 +611,7 @@ mod sqlite {
     pub(super) fn api() -> Option<&'static Api> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
         API.get_or_init(|| unsafe {
-            let m = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+            let m = LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
             macro_rules! sym {
                 ($name:literal) => {
                     std::mem::transmute(GetProcAddress(m, windows::core::PCSTR($name.as_ptr()))?)
@@ -697,17 +700,17 @@ mod sqlite {
         PathBuf::from(s)
     }
 
-    fn file_uri(path: &Path, extra: &str) -> String {
+    pub(super) fn file_uri(path: &Path, extra: &str) -> String {
         let raw = path.display().to_string().replace('\\', "/");
         let trimmed = raw.strip_prefix("//?/").unwrap_or(&raw);
         let mut enc = String::with_capacity(trimmed.len() + 32);
-        for b in trimmed.bytes() {
-            match b {
-                b'%' => enc.push_str("%25"),
-                b'#' => enc.push_str("%23"),
-                b'?' => enc.push_str("%3F"),
-                b' ' => enc.push_str("%20"),
-                _ => enc.push(b as char),
+        for ch in trimmed.chars() {
+            match ch {
+                '%' => enc.push_str("%25"),
+                '#' => enc.push_str("%23"),
+                '?' => enc.push_str("%3F"),
+                ' ' => enc.push_str("%20"),
+                _ => enc.push(ch),
             }
         }
         format!("file:///{enc}?{extra}")
@@ -738,8 +741,9 @@ mod sqlite {
                         let mut keep = s;
                         keep.tmp_dir = None;
                     }
-                    // 2) Se havia `-wal` sem `-shm`, abre a cópia temporária em RW + `query_only=ON` para ler o WAL.
+                    // 2) Apaga eventual `-shm` defasado da cópia viva e abre em RW + `query_only=ON` para recuperar o WAL.
                     if has_wal {
+                        let _ = std::fs::remove_file(&shm_dst);
                         if let Ok(s) = Self::try_raw(&dst, SQLITE_OPEN_READWRITE, Some(tmp_dir.clone())) {
                             let _ = s.exec("PRAGMA query_only = ON");
                             if s.probe_ok() {
@@ -828,9 +832,10 @@ mod sqlite {
                 let msg = unsafe { CStr::from_ptr((a.errmsg)(self.db)).to_string_lossy().into_owned() };
                 return Err(msg);
             }
+            let mut last_step;
             loop {
-                let step = unsafe { (a.step)(stmt) };
-                if step == SQLITE_ROW {
+                last_step = unsafe { (a.step)(stmt) };
+                if last_step == SQLITE_ROW {
                     f(&Row { api: a, stmt });
                 } else {
                     break;
@@ -838,6 +843,10 @@ mod sqlite {
             }
             unsafe {
                 let _ = (a.finalize)(stmt);
+            }
+            if last_step != SQLITE_DONE {
+                let msg = unsafe { CStr::from_ptr((a.errmsg)(self.db)).to_string_lossy().into_owned() };
+                return Err(if msg.is_empty() { format!("sqlite erro {last_step}") } else { msg });
             }
             Ok(())
         }
@@ -850,9 +859,8 @@ mod tests {
 
     fn write_db(path: &Path, stmts: &[&str]) {
         use std::ffi::CString;
-        let a = sqlite::api().expect("winsqlite3.dll presente no Windows");
         let c_path = CString::new(path.display().to_string()).unwrap();
-        let m = unsafe { LoadLibraryW(w!("winsqlite3.dll")).unwrap() };
+        let m = unsafe { LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap() };
         let open: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int =
             unsafe { std::mem::transmute(GetProcAddress(m, windows::core::s!("sqlite3_open_v2")).unwrap()) };
         let exec: unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void, *mut *mut c_char) -> c_int =
@@ -866,7 +874,6 @@ mod tests {
             assert_eq!(unsafe { exec(db, cs.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0, "sql: {s}");
         }
         unsafe { close(db) };
-        let _ = a;
     }
 
     #[test]
@@ -999,6 +1006,37 @@ mod tests {
         assert_eq!(r.folders.len(), 1);
         assert_eq!(r.folders[0].synced_files, 1);
         assert_eq!(r.folders[0].synced_bytes, 42);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uri_utf8_e_erro_no_mirror_nao_viram_zero_por_cento() {
+        let uri = sqlite::file_uri(Path::new(r"C:\Usuários\João\a?b#c 100%.db"), "mode=ro&immutable=1");
+        assert!(uri.contains("Usuários/João/a%3Fb%23c%20100%25.db?mode=ro&immutable=1"), "{uri}");
+
+        let base = std::env::temp_dir().join(format!("prisma-dfs-João-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dfs = base.join("DriveFS");
+        let acct = dfs.join("111");
+        let pasta = base.join("Pasta");
+        std::fs::create_dir_all(&acct).unwrap();
+        std::fs::create_dir_all(&pasta).unwrap();
+        std::fs::write(pasta.join("a.txt"), vec![1u8; 10]).unwrap();
+        let pasta_s = pasta.display().to_string().replace('\'', "''");
+
+        write_db(
+            &dfs.join("root_preference_sqlite.db"),
+            &[
+                "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, title TEXT, root_path TEXT, account_token TEXT, is_my_drive BOOL);",
+                &format!("INSERT INTO roots VALUES (1, 'Pasta', '{pasta_s}', '111', 0);"),
+            ],
+        );
+        // Banco inválido no mirror: deve acusar erro no relatório em vez de fingir 0% enviado.
+        std::fs::write(acct.join("mirror_sqlite.db"), b"nao e sqlite valido").unwrap();
+
+        let r = scan_dir(&dfs);
+        assert!(r.found);
+        assert!(r.error.is_some(), "esperava erro ao ler mirror_sqlite inválido");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

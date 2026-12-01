@@ -3664,3 +3664,5 @@ winsqlite3.dll não disponível neste Windows	此 Windows 上没有 winsqlite3.d
 não consegui ler o banco do DriveFS	无法读取 DriveFS 数据库
 envio cancelado	上传已取消
 winsqlite3.dll indisponível	winsqlite3.dll 不可用
+caminho inválido	无效路径
+consulta inválida	无效查询

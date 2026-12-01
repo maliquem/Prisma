@@ -202,6 +202,9 @@ impl Runner {
                 st.live_bps = 0.0;
             }
             let r = self.measure_combo(&drive, &parent, *combo);
+            if self.cancel.load(Relaxed) {
+                break;
+            }
             results.push(r);
             let rec = recommend(&results);
             let mut st = self.state.lock().unwrap();
@@ -244,6 +247,7 @@ impl Runner {
         let t0 = Instant::now();
         let acked = AtomicU64::new(0);
         let live = AtomicU64::new(0);
+        let last_ui_ms = AtomicU64::new(0);
         let errors = AtomicU32::new(0);
 
         std::thread::scope(|s| {
@@ -271,7 +275,7 @@ impl Runner {
                         }
                         let Some(u) = url.as_deref() else { break };
                         let end = (pos + chunk).min(session_total);
-                        match self.send_zero_chunk(drive, u, pos, end - pos, session_total, Some(&live)) {
+                        match self.send_zero_chunk(drive, u, pos, end - pos, session_total, Some((&live, t0, &last_ui_ms))) {
                             Ok(Some(id)) => {
                                 acked.fetch_add(end - pos, Relaxed);
                                 drive.remove_temp(&id);
@@ -295,7 +299,7 @@ impl Runner {
                             }
                         }
                         let dt = t0.elapsed().as_secs_f64();
-                        if dt > 0.2 {
+                        if !self.cancel.load(Relaxed) && dt > 0.2 {
                             self.state.lock().unwrap().live_bps = live.load(Relaxed) as f64 / dt;
                         }
                     }
@@ -312,9 +316,20 @@ impl Runner {
         ComboResult { threads: combo.threads, chunk_mb: combo.chunk_mb, bps, bytes, secs, errors: errors.load(Relaxed) as usize }
     }
 
-    fn send_zero_chunk(&self, drive: &Drive, url: &str, pos: u64, len: u64, total: u64, live: Option<&AtomicU64>) -> Result<Option<String>, String> {
+    fn send_zero_chunk(
+        &self,
+        drive: &Drive,
+        url: &str,
+        pos: u64,
+        len: u64,
+        total: u64,
+        live: Option<(&AtomicU64, Instant, &AtomicU64)>,
+    ) -> Result<Option<String>, String> {
         let mut last = String::new();
         for n in 0..2u32 {
+            if self.cancel.load(Relaxed) {
+                return Err("cancelado".into());
+            }
             let h = format!("{}Content-Range: bytes {pos}-{}/{total}\r\n", drive.auth()?, (pos + len).max(1) - 1);
             let mut stream = ZeroStream::new(len);
             let res = drive.http().send_cancel(
@@ -327,8 +342,20 @@ impl Runner {
                         return Err(std::io::Error::other("cancelado"));
                     }
                     let k = stream.read(buf);
-                    if let Some(live) = live {
-                        live.fetch_add(k as u64, Relaxed);
+                    if k > 0 {
+                        if let Some((live_bytes, start, last_ms)) = live {
+                            let tot = live_bytes.fetch_add(k as u64, Relaxed) + k as u64;
+                            let ms = start.elapsed().as_millis() as u64;
+                            let prev = last_ms.load(Relaxed);
+                            if ms >= 200
+                                && ms.saturating_sub(prev) >= 200
+                                && last_ms.compare_exchange(prev, ms, Relaxed, Relaxed).is_ok()
+                            {
+                                if let Ok(mut st) = self.state.try_lock() {
+                                    st.live_bps = tot as f64 / (ms as f64 / 1000.0);
+                                }
+                            }
+                        }
                     }
                     Ok(k)
                 },
@@ -341,6 +368,9 @@ impl Runner {
                 Ok(r) if Drive::should_retry(&r) => last = Drive::reply_reason(&r),
                 Ok(r) => return Err(Drive::reply_reason(&r)),
                 Err(e) => last = e,
+            }
+            if self.cancel.load(Relaxed) {
+                return Err("cancelado".into());
             }
         }
         Err(last)
