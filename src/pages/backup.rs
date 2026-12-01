@@ -9,10 +9,11 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::*;
-use crate::backup::{self, Folder, FolderView, Item, Rules, Schedule, Sim, Snapshot, Status, DEFAULT_EXCL};
+use crate::backup::{self, Folder, FolderView, Item, Rules, Schedule, Sim, Skipped, Snapshot, SpeedTestSnapshot, Status, DEFAULT_EXCL};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::sys::copylist;
+use super::backup_drivefs;
 use super::backup_tree::{self, Tree};
 use super::backup_saves;
 
@@ -23,7 +24,8 @@ pub const PICK_CLIENT: usize = 1;
 pub const PICK_SAVE_DEST: usize = 2;
 
 const TAB_SAVES: usize = 2;
-pub(super) const TAB_ACCOUNT: usize = 3;
+const TAB_DRIVEFS: usize = 3;
+pub(super) const TAB_ACCOUNT: usize = 4;
 
 const DAYS: [&str; 7] = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 const KINDS: [&str; 6] = ["Sempre que tiver algo novo", "A cada algumas horas", "Todo dia", "Dias da semana", "Todo mês", "Só quando eu mandar"];
@@ -93,8 +95,12 @@ pub struct Data {
     waiting: Vec<(u32, Sim)>,
     /// Foto de teste: estado inventado, sem tocar no motor nem no Gerenciador de Credenciais.
     test: bool,
+    /// Resultado do teste de velocidade de upload.
+    speedtest: Option<SpeedTestSnapshot>,
     /// A aba Saves.
     pub(super) saves: backup_saves::State,
+    /// A aba App do Drive (`DriveFS`).
+    pub(super) dfs: backup_drivefs::State,
 }
 
 impl Data {
@@ -109,6 +115,7 @@ impl Data {
         self.limit = backup::delete_limit();
         self.ask_limit = backup::delete_ask();
         self.waiting = self.folders.iter().filter_map(|f| Some((f.id, backup::waiting(f.id)?))).collect();
+        self.speedtest = Some(backup::speed_test_snapshot());
         self.saves.refresh();
     }
 
@@ -368,6 +375,37 @@ fn next_text(f: &Folder, next: Option<i64>) -> String {
     }
 }
 
+/// Resumo curto dos itens ignorados na varredura para mostrar na tela.
+pub(super) fn skipped_text(sk: Skipped) -> String {
+    let mut parts = Vec::new();
+    if sk.excluded > 0 {
+        let s = if sk.excluded == 1 { "1 excluído".into() } else { format!("{} excluídos", sk.excluded) };
+        parts.push(tr(&s).into_owned());
+    }
+    if sk.links > 0 {
+        let s = if sk.links == 1 { "1 link".into() } else { format!("{} links", sk.links) };
+        parts.push(tr(&s).into_owned());
+    }
+    if sk.online > 0 {
+        let s = if sk.online == 1 { "1 só online".into() } else { format!("{} só online", sk.online) };
+        parts.push(tr(&s).into_owned());
+    }
+    if sk.inaccessible > 0 {
+        let s = if sk.inaccessible == 1 { "1 pasta sem acesso".into() } else { format!("{} pastas sem acesso", sk.inaccessible) };
+        parts.push(tr(&s).into_owned());
+    }
+    let head = if sk.total() == 1 {
+        tr("1 item ignorado na varredura").into_owned()
+    } else {
+        tr(&format!("{} itens ignorados na varredura", sk.total())).into_owned()
+    };
+    if parts.is_empty() { head } else { format!("{head} ({})", parts.join(" · ")) }
+}
+
+pub(super) fn skipped_tip(sk: Skipped) -> String {
+    format!("{}\n{}", tr("Junções, links simbólicos, arquivos só online, regras de Não enviar e pastas sem acesso ficam de fora."), skipped_text(sk))
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     app.bk.refresh();
     ask_purge(ui, &mut app.bk);
@@ -395,11 +433,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if !s.folders.iter().any(|f| f.id == app.bk.sel) {
         app.bk.sel = s.folders.first().map_or(0, |f| f.id);
     }
-    // Os saves não têm os botões nem o rodapé das pastas.
-    let saves = app.bk.tab == TAB_SAVES;
-    header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", if saves { 28.0 } else { 340.0 });
+    // Saves e App do Drive usam toda a altura, sem os botões nem o rodapé das pastas do Prisma.
+    let own_layout = matches!(app.bk.tab, TAB_SAVES | TAB_DRIVEFS);
+    header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", if own_layout { 28.0 } else { 340.0 });
     let any = !s.folders.is_empty();
-    if !saves {
+    if !own_layout {
         if ui.button_ex("bk-run", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Fazer agora", true, any) {
             backup::run_now();
             app.bk.stale();
@@ -413,14 +451,19 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     let x = a.x + 28.0;
-    ui.tabs("bk-tab", x, 88.0, &["Estado", "Regras e agenda", "Saves", "Conta"].map(tr), &mut app.bk.tab, true, None);
+    ui.tabs("bk-tab", x, 88.0, &["Estado", "Regras e agenda", "Saves", "App do Drive", "Conta"].map(tr), &mut app.bk.tab, true, None);
     if app.bk.tab == TAB_SAVES {
         backup_saves::draw(ui, app, s.logged_in, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
         // Clicar na aba muda de quadro: o cabeçalho e o rodapé acompanham no próximo.
-        ui.s.needs_redraw |= !saves;
+        ui.s.needs_redraw |= !own_layout;
         return;
     }
-    ui.s.needs_redraw |= saves;
+    if app.bk.tab == TAB_DRIVEFS {
+        backup_drivefs::draw(ui, app, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
+        ui.s.needs_redraw |= !own_layout;
+        return;
+    }
+    ui.s.needs_redraw |= own_layout;
     let body = rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0 - 106.0);
     if app.bk.tab == TAB_ACCOUNT {
         account(ui, app, &s, body);
@@ -519,6 +562,12 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
         if ui.hit(&format!("bk-n{i}"), t) {
             app.bk.filter = i;
         }
+    }
+    if f.scanned && !f.absent && f.skipped.total() > 0 {
+        let sr = rect(x, top + 78.0, w, 20.0);
+        ui.c.text_raw(sr, &skipped_text(f.skipped), 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.tip(sr, &skipped_tip(f.skipped));
+        top += 24.0;
     }
     ui.search("bk-search", rect(x, top + 84.0, w, 34.0), &mut app.bk.search, "Procurar arquivo");
 
@@ -817,11 +866,15 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
 }
 
 fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
-    let top = rect(b.x, b.y, b.w, 214.0);
+    let st = app.bk.speedtest.clone().unwrap_or_default();
+    let left_w = ((b.w - 12.0) * 0.48).round().max(396.0);
+    let top_h = if b.h >= 430.0 { 214.0 } else { 200.0 };
+
+    let top = rect(b.x, b.y, left_w, top_h);
     ui.card(top);
     let x = top.x + 20.0;
     let w = top.w - 40.0;
-    ui.title(rect(x, top.y + 16.0, w, 20.0), "Conta do Google");
+    ui.title(rect(x, top.y + 14.0, w, 20.0), "Conta do Google");
     let (text, color) = if !s.has_client {
         ("Falta importar o cliente do Google: o arquivo JSON do app para computador.", WARN)
     } else if s.login_busy {
@@ -831,44 +884,147 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     } else {
         ("Desconectada. Entre para o Prisma poder enviar.", TEXT2)
     };
-    ui.c.text_wrap(rect(x, top.y + 44.0, w, 40.0), text, 14.0, color, Weight::Regular);
+    ui.c.text_wrap(rect(x, top.y + 40.0, w, 36.0), text, 13.5, color, Weight::Regular);
     if let Some(e) = &s.login_error {
-        ui.c.text_fit(rect(x, top.y + 84.0, w, 20.0), e, 13.0, WARN, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(x, top.y + 76.0, w, 18.0), e, 12.5, WARN, Align::Left, Weight::Regular);
     }
-    let by = top.y + 112.0;
-    if ui.button("bk-client", rect(x, by, 190.0, 40.0), "Importar cliente", !s.has_client) {
+    let by = top.y + if s.login_error.is_some() { 98.0 } else { 86.0 };
+    let b1 = (w * 0.41).floor().clamp(140.0, 190.0);
+    let b2 = (w * 0.25).floor().clamp(88.0, 140.0);
+    let b3 = (w - b1 - b2 - 16.0).min(140.0);
+    if ui.button("bk-client", rect(x, by, b1, 38.0), "Importar cliente", !s.has_client) {
         pick(app, PICK_CLIENT);
     }
-    if ui.button_ex("bk-login", rect(x + 200.0, by, 150.0, 40.0), "Entrar", s.has_client && !s.logged_in, s.has_client && !s.logged_in && !s.login_busy) {
+    if ui.button_ex("bk-login", rect(x + b1 + 8.0, by, b2, 38.0), "Entrar", s.has_client && !s.logged_in, s.has_client && !s.logged_in && !s.login_busy) {
         backup::login();
         app.bk.stale();
     }
-    if ui.button_ex("bk-logout", rect(x + 360.0, by, 150.0, 40.0), "Sair da conta", false, s.logged_in) {
+    if ui.button_ex("bk-logout", rect(x + b1 + b2 + 16.0, by, b3, 38.0), "Sair da conta", false, s.logged_in) {
         ui.ask("bk-logout-ask", "Sair da conta do Google?", "O backup para até você entrar de novo. O que está no Drive fica lá.");
     }
     if ui.answered("bk-logout-ask") {
         backup::logout();
         app.bk.stale();
     }
-    ui.c.text_wrap(rect(x, by + 52.0, w, 40.0), "O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup.", 12.0, MUTED, Weight::Regular);
+    ui.c.text_wrap(rect(x, by + 46.0, w, 40.0), "O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup.", 12.0, MUTED, Weight::Regular);
 
-    let adv = rect(b.x, top.bottom() + 12.0, b.w, (b.bottom() - top.bottom() - 12.0).min(130.0));
+    let adv = rect(b.x, top.bottom() + 12.0, left_w, b.bottom() - top.bottom() - 12.0);
     ui.card(adv);
     ui.title(rect(x, adv.y + 14.0, w, 20.0), "Avançado");
-    ui.label(rect(x, adv.y + 44.0, 240.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
+    let col2 = (w * 0.52).round().max(184.0);
+    ui.label(rect(x, adv.y + 42.0, col2 - 8.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
     let mut threads = s.threads as u32;
-    if ui.stepper("bk-threads", rect(x, adv.y + 66.0, 120.0, 34.0), &mut threads, (1, 16), 1, "") {
+    if ui.stepper("bk-threads", rect(x, adv.y + 62.0, 120.0, 34.0), &mut threads, (1, 16), 1, "") {
         backup::set_threads(threads as usize);
         app.bk.stale();
     }
-    ui.label(rect(x + 270.0, adv.y + 44.0, 240.0, 18.0), "Tamanho do pedaço", MUTED);
+    ui.label(rect(x + col2, adv.y + 42.0, w - col2, 18.0), "Tamanho do pedaço", MUTED);
     let names: Vec<String> = CHUNKS.iter().map(|c| format!("{c} {}", tr("MB"))).collect();
     let mut chunk = CHUNKS.iter().position(|&c| c >= s.chunk_mb).unwrap_or(CHUNKS.len() - 1);
-    if ui.select("bk-chunk", rect(x + 270.0, adv.y + 66.0, 160.0, 34.0), &names, &mut chunk) {
+    let chunk_r = rect(x + col2, adv.y + 62.0, (w - col2).min(170.0), 34.0);
+    if ui.select("bk-chunk", chunk_r, &names, &mut chunk) {
         backup::set_chunk_mb(CHUNKS[chunk]);
         app.bk.stale();
     }
-    ui.tip(rect(x + 270.0, adv.y + 66.0, 160.0, 34.0), "Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.");
+    ui.tip(chunk_r, "Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.");
+
+    ui.label(rect(x, adv.y + 110.0, w, 18.0), "Limite de envio", MUTED);
+    let mut rate = s.rate_limit_mb;
+    let rate_max = rate.max(500);
+    let rate_r = rect(x, adv.y + 130.0, 150.0, 34.0);
+    if ui.stepper("bk-rate", rate_r, &mut rate, (0, rate_max), 1, " MB/s") {
+        backup::set_rate_limit_mb(rate);
+        app.bk.stale();
+    }
+    ui.tip(rate_r, "Limita a taxa total de upload do backup em MB/s (0 = ilimitado).");
+    ui.c.text_fit(rect(x + 162.0, adv.y + 130.0, w - 162.0, 34.0), "0 = ilimitado", 12.0, MUTED, Align::Left, Weight::Regular);
+
+    let sp = rect(b.x + left_w + 12.0, b.y, b.w - left_w - 12.0, b.h);
+    ui.card(sp);
+    let rx = sp.x + 20.0;
+    let rw = sp.w - 40.0;
+    let mut y = sp.y + 16.0;
+    ui.c.text_fit(rect(rx, y, rw - 178.0, 28.0), "Teste de velocidade de upload", 15.0, TEXT, Align::Left, Weight::Semibold);
+    let btn_label = if st.cancelling {
+        "Cancelando…"
+    } else if st.running {
+        "Cancelar teste"
+    } else {
+        "Testar velocidade"
+    };
+    let btn_r = rect(sp.right() - 190.0, sp.y + 12.0, 170.0, 36.0);
+    if ui.button_ex("bk-speed-go", btn_r, btn_label, !st.running, s.logged_in && !st.cancelling) {
+        if st.running {
+            backup::cancel_speed_test();
+        } else {
+            backup::start_speed_test();
+        }
+        app.bk.stale();
+    }
+    if !s.logged_in {
+        ui.tip(btn_r, "Entre na conta do Google antes de testar.");
+    }
+    y += 40.0;
+    let sub_h = if rw < 460.0 { 48.0 } else { 36.0 };
+    ui.c.text_wrap(rect(rx, y, rw, sub_h), "Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive.", 12.5, MUTED, Weight::Regular);
+    y += sub_h + 4.0;
+    if s.rate_limit_mb > 0 {
+        ui.c.text_fit(rect(rx, y, rw, 18.0), "O limite de envio não se aplica durante o teste.", 12.0, MUTED, Align::Left, Weight::Regular);
+        y += 22.0;
+    }
+    if let Some(err) = &st.error {
+        ui.c.text_fit(rect(rx, y, rw, 20.0), err, 13.0, WARN, Align::Left, Weight::Regular);
+        y += 24.0;
+    }
+    if st.running {
+        let info = if st.total_steps > 0 && st.step > 0 {
+            format!("Testando {} de {}: {} arquivos · {} MB · {}", st.step, st.total_steps, st.current_threads, st.current_chunk_mb, fmt_rate(st.live_bps as u64))
+        } else {
+            "Medindo a conexão…".into()
+        };
+        ui.c.text_fit(rect(rx, y, rw, 20.0), &info, 13.0, TEXT, Align::Left, Weight::Semibold);
+        let bar = rect(rx, y + 26.0, rw, 6.0);
+        ui.c.round(bar, 3.0, SIDE);
+        if st.total_steps > 0 {
+            let k = (st.step as f32 / st.total_steps as f32).clamp(0.05, 1.0);
+            ui.c.round(rect(bar.x, bar.y, bar.w * k, bar.h), 3.0, ACCENT);
+        }
+        y += 40.0;
+    }
+    if let Some(rec) = st.recommendation {
+        let band = rect(rx, y, rw, 52.0);
+        ui.c.round(band, 8.0, SIDE);
+        ui.c.round_line(band, 8.0, ACCENT, 1.0);
+        let msg = format!("Recomendado: {} arquivos · {} MB ({})", rec.threads, rec.chunk_mb, fmt_rate(rec.bps as u64));
+        ui.c.text_wrap(rect(band.x + 12.0, band.y + 8.0, band.w - 196.0, 38.0), &msg, 13.0, TEXT, Weight::Semibold);
+        if ui.button("bk-speed-apply", rect(band.right() - 176.0, band.y + 9.0, 164.0, 34.0), "Aplicar recomendação", true) {
+            backup::set_threads(rec.threads);
+            backup::set_chunk_mb(rec.chunk_mb);
+            app.bk.stale();
+            app.toast.info("Configuração recomendada aplicada");
+        }
+        y += 62.0;
+    }
+    if !st.results.is_empty() {
+        let list = rect(sp.x + 12.0, y, sp.w - 24.0, (sp.bottom() - y - 10.0).max(0.0));
+        ui.begin_rows("bk-speed-rows", list, st.results.len() as f32 * 28.0);
+        for (i, r) in st.results.iter().enumerate() {
+            let row = rect(list.x, list.y + i as f32 * 28.0, list.w, 26.0);
+            let is_rec = st.recommendation.is_some_and(|rec| rec.threads == r.threads && rec.chunk_mb == r.chunk_mb);
+            let left_txt = tr(&format!("{} arquivos · {} MB", r.threads, r.chunk_mb)).into_owned();
+            ui.c.text_raw(rect(row.x + 6.0, row.y, list.w - 196.0, row.h), &left_txt, 12.5, if is_rec { TEXT } else { TEXT2 }, Align::Left, if is_rec { Weight::Semibold } else { Weight::Regular });
+            let right_txt = if r.errors > 0 {
+                format!("{} · {}", fmt_rate(r.bps as u64), tr(&format!("{} erros", r.errors)))
+            } else if is_rec {
+                format!("{} · {}", fmt_rate(r.bps as u64), tr("Melhor"))
+            } else {
+                fmt_rate(r.bps as u64)
+            };
+            let color = if r.errors > 0 { WARN } else if is_rec { ACCENT } else { TEXT2 };
+            ui.c.text_raw(rect(row.right() - 186.0, row.y, 180.0, row.h), &right_txt, 12.5, color, Align::Right, if is_rec { Weight::Semibold } else { Weight::Regular });
+        }
+        ui.end_scroll();
+    }
 }
 
 /// Rodapé: o que o motor está fazendo, a velocidade, os erros e o Pausar.
@@ -905,6 +1061,9 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
             }
         }
     }
+    if s.rate_limit_mb > 0 {
+        line.push(tr(&format!("Limite: {} MB/s", s.rate_limit_mb)).into_owned());
+    }
     let errors = match p.errors.len() {
         0 => None,
         1 => Some(tr("1 erro").into_owned()),
@@ -938,11 +1097,14 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     }
 }
 
-/// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`, `backup-tree`, `backup-tree-add`,
-/// `backup-rules-off`, `backup-rules-max`, `backup-held`, `backup-wait`, `backup-sim`, `backup-sim-off`,
-/// `backup-sim-empty`, `backup-purge`, `backup-saves*`): estado inventado.
+/// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`, `backup-speedtest`,
+/// `backup-speedtest-running`, `backup-drivefs`, `backup-drivefs-files`, `backup-drivefs-empty`,
+/// `backup-tree`, `backup-tree-add`, `backup-rules-off`, `backup-rules-max`, `backup-held`, `backup-wait`,
+/// `backup-sim`, `backup-sim-off`, `backup-sim-empty`, `backup-purge`, `backup-saves*`): estado inventado.
 #[cfg(debug_assertions)]
 pub fn test_fill(d: &mut Data, page: &str) {
+    use crate::backup::{ComboResult, Recommendation};
+
     let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now() };
     d.folders = vec![
         folder(1, "Documentos", r"C:\Users\a\Documents", Schedule::Weekly(0b0111110, 20 * 60 + 30)),
@@ -953,8 +1115,12 @@ pub fn test_fill(d: &mut Data, page: &str) {
     if tree.id.is_some() {
         d.folders[0].excl = tree.excl.clone();
     }
-    let view = |f: &Folder, absent, n: [usize; 4]| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], scanned: true, sched: f.sched, next: f.sched.next(f.last) };
-    let views = vec![view(&d.folders[0], false, [12_480, 3, 27, 214]), view(&d.folders[1], false, [840, 0, 0, 0]), view(&d.folders[2], true, [0, 0, 112, 0])];
+    let view = |f: &Folder, absent, n: [usize; 4], skipped| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], skipped, scanned: true, sched: f.sched, next: f.sched.next(f.last) };
+    let views = vec![
+        view(&d.folders[0], false, [12_480, 3, 27, 214], Skipped { links: 1, online: 2, excluded: 14, inaccessible: 0 }),
+        view(&d.folders[1], false, [840, 0, 0, 0], Skipped::default()),
+        view(&d.folders[2], true, [0, 0, 112, 0], Skipped::default()),
+    ];
     d.items = [
         ("Contratos\\2026\\contrato de aluguel assinado.pdf", 2_400_000, Status::Pending),
         ("Notas\\lista.txt", 1_200, Status::Both),
@@ -976,14 +1142,44 @@ pub fn test_fill(d: &mut Data, page: &str) {
         errors: vec![("Videos\\aberto.mkv".into(), "o arquivo não para de mudar".into())],
         ..Default::default()
     };
-    d.snap = Some(Snapshot { folders: views, progress, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32 });
+    let rate_limit_mb = if matches!(page, "backup-account" | "backup-speedtest" | "backup") { 15 } else { 0 };
+    d.snap = Some(Snapshot { folders: views, progress, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32, rate_limit_mb });
     d.sel = 1;
     d.tab = match page {
         p if p.starts_with("backup-rules") => 1,
-        "backup-account" => TAB_ACCOUNT,
+        "backup-account" | "backup-speedtest" | "backup-speedtest-running" => TAB_ACCOUNT,
+        p if p.starts_with("backup-drivefs") => TAB_DRIVEFS,
         p if p.starts_with("backup-saves") => TAB_SAVES,
         _ => 0,
     };
+    let mb = |v: f64| v * (1u64 << 20) as f64;
+    d.speedtest = match page {
+        "backup-speedtest" => Some(SpeedTestSnapshot {
+            results: vec![
+                ComboResult { threads: 2, chunk_mb: 8, bps: mb(24.2), bytes: 120 << 20, secs: 5.0, errors: 0 },
+                ComboResult { threads: 4, chunk_mb: 16, bps: mb(41.8), bytes: 209 << 20, secs: 5.0, errors: 0 },
+                ComboResult { threads: 6, chunk_mb: 32, bps: mb(52.4), bytes: 262 << 20, secs: 5.0, errors: 0 },
+                ComboResult { threads: 8, chunk_mb: 64, bps: mb(53.0), bytes: 265 << 20, secs: 5.0, errors: 0 },
+            ],
+            recommendation: Some(Recommendation { threads: 6, chunk_mb: 32, bps: mb(52.4) }),
+            ..Default::default()
+        }),
+        "backup-speedtest-running" => Some(SpeedTestSnapshot {
+            running: true,
+            step: 3,
+            total_steps: 5,
+            current_threads: 6,
+            current_chunk_mb: 32,
+            live_bps: mb(48.6),
+            results: vec![
+                ComboResult { threads: 2, chunk_mb: 8, bps: mb(24.2), bytes: 120 << 20, secs: 5.0, errors: 0 },
+                ComboResult { threads: 4, chunk_mb: 16, bps: mb(41.8), bytes: 209 << 20, secs: 5.0, errors: 0 },
+            ],
+            ..Default::default()
+        }),
+        _ => Some(SpeedTestSnapshot::default()),
+    };
+    backup_drivefs::test_fill(&mut d.dfs, page);
     backup_saves::test_fill(&mut d.saves, page);
     if page == "backup-saves-login" {
         if let Some(s) = &mut d.snap {

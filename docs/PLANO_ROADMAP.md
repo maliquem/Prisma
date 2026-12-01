@@ -1,8 +1,8 @@
 # Plano: Roadmap de Melhorias e Novas Funções (Prisma 2.4+)
 
 Serve para: guiar as 6 fases de melhorias e novas funções do Prisma.
-Estado (2026-12-01): Fase 0 (aed6b64, ea09b52), Fase 1 (68f0831, ff15bb3, prismashare.github.io/c/ publicado) concluídas na master; Fase 2 concluída na branch `fase-2-gpu-downsampling` (estudo, `NVENC multiPass=DISABLED` e `Downscale` `Lanczos2`).
-Próximo passo: revisão/merge da Fase 2 pela Mestre e Fase 3 (Backup: DriveFS, Teste de upload e Limite de taxa).
+Estado (2026-12-01): Fase 0 (aed6b64, ea09b52) e Fase 1 (68f0831, ff15bb3, prismashare.github.io/c/ publicado) concluídas na master; Fase 2 concluída na branch `fase-2-gpu-downsampling`; Fase 3 (Backup: DriveFS, Teste de upload, Limite de taxa e Ignorados) implementada na branch `fase-3-backup` aguardando revisão/merge pela Mestre.
+Próximo passo: revisão/merge da Fase 3 pela Mestre e início da Fase 4.
 
 ---
 
@@ -38,10 +38,11 @@ Próximo passo: revisão/merge da Fase 2 pela Mestre e Fase 3 (Backup: DriveFS, 
 
 ## 3. Fase 3 — Backup (DriveFS, Teste de upload e Limite de taxa)
 
-- Teste de velocidade de upload: streaming de zeros em RAM via `Http::send` (sem disco e sem poluir pastas do usuário) testando `(threads, chunk_mb)` com recomendação aplicável na UI.
-- Limite de taxa de upload (MB/s): token-bucket atômico compartilhado em `src/backup/http.rs` respeitando timeout de 300 s do WinHTTP.
-- Monitor do app Google Drive (`Computadores -> Meu computador`): leitor somente-leitura dos SQLite locais em `%LocalAppData%\Google\DriveFS` cruzado com disco local para mostrar progresso e paridade granular por pasta.
-- Melhoria incluída: contador de itens ignorados em `src/backup/scan.rs`.
+- Status: implementada na branch `fase-3-backup` (revisão e verificação finais em andamento).
+- Teste de velocidade de upload (`src/backup/speedtest.rs`): `ZeroStream` em RAM via `Http::send_cancel` sem limite de taxa nem disco, adaptando `(threads, chunk_mb)` à velocidade medida, recomendando a combinação com menor RAM dentro de 5% do pico e limpando sessões/arquivos temporários; UI em `src/pages/backup.rs` (`--test-page=backup-speedtest`, `backup-speedtest-running`) com aplicação em 1 clique.
+- Limite de taxa de upload (`src/backup/http.rs`, `src/backup/gdrive.rs`): `RateLimiter` GCRA atômico compartilhado (`0` = ilimitado, persistido em `folders.tsv` `opts`), fatias `16..=256 KiB` e `effective_chunk_for` limitando o bloco para respeitar o timeout de 300 s do WinHTTP; editável na aba Conta (`0..=500 MB/s`) e exibido em `progress()`.
+- Monitor do app Google Drive (`src/backup/drivefs.rs`, `src/pages/backup_drivefs.rs`): leitor somente-leitura via `winsqlite3.dll` em snapshot temporário de `%LocalAppData%\Google\DriveFS` (`is_my_drive = 0`), cruzado com `scan::scan_ex` para progresso na nuvem e paridade granular por pasta/arquivo na aba "App do Drive" (`--test-page=backup-drivefs`, `backup-drivefs-files`, `backup-drivefs-empty`).
+- Contador de itens ignorados (`src/backup/scan.rs`): `Skipped { links, online, excluded, inaccessible }` exposto no snapshot e no resumo/dica de `src/pages/backup.rs`.
 
 ## 4. Fase 4 — Nova função: Lembretes (Mockup obrigatório antes de codar)
 

@@ -11,11 +11,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::gdrive::{Drive, SMALL};
+use super::http::RateLimiter;
 use super::index::{hex, Entry, Index};
 use super::oauth;
 use super::plan::{self, inside, join, Get, Item, Move, Plan, Send, Sim};
 use super::provider::{Change, Ctl, Provider, Remote, Source, Up, CHANGED};
-use super::scan::{self, Local};
+use super::scan::{self, Local, Skipped};
 use super::schedule::Schedule;
 use super::Folder;
 use crate::sys::copylist;
@@ -42,6 +43,7 @@ pub fn fit_chunk(bytes: u64) -> u64 {
 pub struct View {
     pub absent: bool,
     pub items: Vec<Item>,
+    pub skipped: Skipped,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -171,6 +173,8 @@ pub struct Engine {
     pub folders: Mutex<Vec<Folder>>,
     pub threads: AtomicUsize,
     pub chunk: AtomicU64,
+    pub rate_mb: AtomicU32,
+    limiter: Arc<RateLimiter>,
     pub paused: AtomicBool,
     /// Próximo id de pasta. Nunca reaproveita: uma rodada ou vigia da pasta tirada não pega a nova.
     pub next_id: AtomicU32,
@@ -208,6 +212,7 @@ struct Work {
     f: Folder,
     ix: Mutex<Index>,
     disk: Option<Vec<Local>>,
+    skipped: Skipped,
     /// Uma pasta criada no Drive por vez: duas threads não criam a mesma.
     mk: Mutex<()>,
     saved: Mutex<Instant>,
@@ -215,12 +220,18 @@ struct Work {
 
 impl Engine {
     pub fn new(dir: PathBuf, top: &str) -> Engine {
+        Self::new_shared(dir, top, Arc::new(RateLimiter::new(0)))
+    }
+
+    pub fn new_shared(dir: PathBuf, top: &str, limiter: Arc<RateLimiter>) -> Engine {
         Engine {
             dir,
             top: top.into(),
             folders: Mutex::default(),
             threads: AtomicUsize::new(DEFAULT_THREADS),
             chunk: AtomicU64::new(DEFAULT_CHUNK),
+            rate_mb: AtomicU32::new(0),
+            limiter,
             paused: AtomicBool::new(false),
             next_id: AtomicU32::new(1),
             views: Mutex::default(),
@@ -290,29 +301,44 @@ impl Engine {
         self.views.lock().unwrap().get(&id).cloned()
     }
 
-    /// (ausente, contagens por estado na ordem de `Status`) sem copiar a lista: a tela chama isto toda hora.
-    pub fn counts(&self, id: u32) -> Option<(bool, [usize; 4])> {
+    /// (ausente, contagens por estado na ordem de `Status`, ignorados) sem copiar a lista: a tela chama isto toda hora.
+    pub fn counts(&self, id: u32) -> Option<(bool, [usize; 4], Skipped)> {
         let views = self.views.lock().unwrap();
         let v = views.get(&id)?;
         let mut n = [0; 4];
         for i in &v.items {
             n[i.status as usize] += 1;
         }
-        Some((v.absent, n))
+        Some((v.absent, n, v.skipped))
     }
 
     pub fn forget_view(&self, id: u32) {
         self.views.lock().unwrap().remove(&id);
     }
 
+    pub fn set_rate_mb(&self, mb: u32) {
+        let mb = mb.min(10_000);
+        self.rate_mb.store(mb, Relaxed);
+        self.limiter.set_mb_s(mb);
+    }
+
+    pub fn set_threads(&self, n: usize) {
+        let n = n.clamp(1, 16);
+        self.threads.store(n, Relaxed);
+        if let Some(d) = self.drive.lock().unwrap().as_ref() {
+            d.threads.store(n, Relaxed);
+        }
+    }
+
     /// O Drive, criado na primeira vez (uma sessão WinHTTP para o motor todo).
     pub fn drive(&self) -> Option<Arc<Drive>> {
         let mut d = self.drive.lock().unwrap();
         if d.is_none() {
-            *d = Drive::new(self.chunk.load(Relaxed)).map(Arc::new);
+            *d = Drive::with_limiter(self.chunk.load(Relaxed), self.threads.load(Relaxed), self.limiter.clone()).map(Arc::new);
         }
         let d = d.clone()?;
         d.chunk.store(self.chunk.load(Relaxed), Relaxed);
+        d.threads.store(self.threads.load(Relaxed), Relaxed);
         Some(d)
     }
 
@@ -369,7 +395,7 @@ impl Engine {
         self.cv.notify_all();
     }
 
-    /// `folders.tsv`: `opts<TAB>threads<TAB>chunk<TAB>próximo id<TAB>limite em arquivos<TAB>limite em %` e uma linha por pasta,
+    /// `folders.tsv`: `opts<TAB>threads<TAB>chunk<TAB>próximo id<TAB>limite em arquivos<TAB>limite em %<TAB>pergunta<TAB>limite MB/s` e uma linha por pasta,
     /// `folder<TAB>id<TAB>raiz<TAB>nome<TAB>regras<TAB>agenda<TAB>última rodada<TAB>exclusões com |`.
     pub fn load_folders(&self) {
         let text = std::fs::read_to_string(self.dir.join("folders.tsv")).unwrap_or_default();
@@ -385,6 +411,9 @@ impl Engine {
                         self.lim_on.store(on.first() != Some(&"0"), Relaxed);
                         self.lim_files.store(lf.parse().unwrap_or(plan::LIMIT_FILES), Relaxed);
                         self.lim_pct.store(lp.parse::<u32>().unwrap_or(plan::LIMIT_PCT as u32).min(100), Relaxed);
+                        if let Some(mb) = on.get(1).and_then(|v| v.parse().ok()) {
+                            self.set_rate_mb(mb);
+                        }
                     }
                 }
                 ["folder", id, root, name, rules, sched, last, excl] => {
@@ -402,7 +431,8 @@ impl Engine {
     pub fn save_folders(&self) {
         let (lf, lp) = (self.lim_files.load(Relaxed), self.lim_pct.load(Relaxed));
         let on = u8::from(self.lim_on.load(Relaxed));
-        let mut out = format!("opts\t{}\t{}\t{}\t{lf}\t{lp}\t{on}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed), self.next_id.load(Relaxed));
+        let rate = self.rate_mb.load(Relaxed);
+        let mut out = format!("opts\t{}\t{}\t{}\t{lf}\t{lp}\t{on}\t{rate}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed), self.next_id.load(Relaxed));
         for f in self.folders.lock().unwrap().iter() {
             out += &format!("folder\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
         }
@@ -547,8 +577,11 @@ impl Engine {
         // A pasta de dados do Prisma dentro de uma pasta do backup: o índice mudaria a cada rodada.
         let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
         let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| inside(rel, o));
-        let disk = scan::scan(&f.root, &skip);
-        Work { f, ix: Mutex::new(ix), disk, mk: Mutex::new(()), saved: Mutex::new(Instant::now()) }
+        let (disk, skipped) = match scan::scan_ex(&f.root, &skip) {
+            Some(s) => (Some(s.files), s.skipped),
+            None => (None, Skipped::default()),
+        };
+        Work { f, ix: Mutex::new(ix), disk, skipped, mk: Mutex::new(()), saved: Mutex::new(Instant::now()) }
     }
 
     fn replan(&self, w: &Work) -> Plan {
@@ -558,7 +591,8 @@ impl Engine {
     fn show(&self, w: &Work, p: &Plan) {
         // Pasta tirada da lista no meio da rodada não volta para a tela.
         if self.folders.lock().unwrap().iter().any(|f| f.id == w.f.id) {
-            self.views.lock().unwrap().insert(w.f.id, View { absent: p.absent, items: p.items.clone() });
+            let skipped = if p.absent { Skipped::default() } else { w.skipped };
+            self.views.lock().unwrap().insert(w.f.id, View { absent: p.absent, items: p.items.clone(), skipped });
         }
     }
 
@@ -1335,7 +1369,15 @@ mod tests {
         let s = e.round(None, false, None);
         assert_eq!(s.files, 0);
         assert_eq!(count(&e, Status::Pending), 21);
+        assert_eq!(e.counts(1).unwrap().2.excluded, 1);
         assert!(e.progress().problem.is_some());
+        // Limite de taxa persiste em folders.tsv e atualiza o limitador.
+        e.set_rate_mb(12);
+        e.save_folders();
+        e.set_rate_mb(0);
+        e.load_folders();
+        assert_eq!(e.rate_mb.load(Relaxed), 12);
+        assert_eq!(e.limiter.mb_s(), 12);
         // Pasta ausente: nada pendente, nenhuma ação.
         std::fs::rename(base.join("Pasta"), base.join("Outra")).unwrap();
         let fake = Fake::default();

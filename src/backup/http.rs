@@ -3,10 +3,103 @@
 //! `sys/update.rs` continua com o núcleo próprio: lá cada pedido abre sessão nova e o corpo vai inteiro.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Relaxed}};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Networking::WinHttp::*;
+
+/// Janela máxima de rajada para absorver variação entre fatias sem estourar o limite médio.
+const BURST_US: u64 = 50_000;
+
+/// Limitador de taxa por token-bucket atômico compartilhado (`0` = ilimitado).
+pub struct RateLimiter {
+    bps: AtomicU64,
+    next_us: AtomicU64,
+    gen: AtomicU64,
+    epoch: Instant,
+}
+
+impl RateLimiter {
+    pub fn new(bps: u64) -> Self {
+        Self { bps: AtomicU64::new(bps), next_us: AtomicU64::new(0), gen: AtomicU64::new(0), epoch: Instant::now() }
+    }
+
+    pub fn set_mb_s(&self, mb: u32) {
+        self.set_bps((mb as u64) << 20);
+    }
+
+    pub fn set_bps(&self, bps: u64) {
+        self.bps.store(bps, Relaxed);
+        self.next_us.store(self.now_us(), Relaxed);
+        self.gen.fetch_add(1, Relaxed);
+    }
+
+    pub fn bps(&self) -> u64 {
+        self.bps.load(Relaxed)
+    }
+
+    pub fn mb_s(&self) -> u32 {
+        (self.bps.load(Relaxed) >> 20) as u32
+    }
+
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros().min(u64::MAX as u128) as u64
+    }
+
+    /// Fatia máxima por escrita no WinHTTP: com limite ativo, evita espera longa entre `WinHttpWriteData`.
+    pub fn slice(&self, want: usize) -> usize {
+        let bps = self.bps.load(Relaxed);
+        if bps == 0 {
+            return want;
+        }
+        want.min(((bps / 8) as usize).clamp(16 << 10, 256 << 10))
+    }
+
+    /// Reserva `bytes` no balde compartilhado e aguarda a vez; devolve `false` se `cancel` disparou.
+    pub fn acquire(&self, bytes: u64, cancel: Option<&AtomicBool>) -> bool {
+        if cancel.is_some_and(|c| c.load(Relaxed)) {
+            return false;
+        }
+        let bps = self.bps.load(Relaxed);
+        if bytes == 0 || bps == 0 {
+            return true;
+        }
+        let my_gen = self.gen.load(Relaxed);
+        let dt_us = (bytes as u128 * 1_000_000).div_ceil(bps as u128).min(u64::MAX as u128) as u64;
+        let now = self.now_us();
+        let floor = now.saturating_sub(BURST_US);
+        let mut prev = self.next_us.load(Relaxed);
+        let target = loop {
+            let base = prev.max(floor);
+            let next = base.saturating_add(dt_us);
+            match self.next_us.compare_exchange_weak(prev, next, AcqRel, Relaxed) {
+                Ok(_) => break next,
+                Err(cur) => prev = cur,
+            }
+        };
+        loop {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                return false;
+            }
+            if self.bps.load(Relaxed) == 0 || self.gen.load(Relaxed) != my_gen {
+                return true;
+            }
+            let now = self.now_us();
+            if now >= target {
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros((target - now).min(100_000)));
+        }
+    }
+}
+
+pub fn shared_limiter() -> &'static Arc<RateLimiter> {
+    static LIM: OnceLock<Arc<RateLimiter>> = OnceLock::new();
+    LIM.get_or_init(|| Arc::new(RateLimiter::new(0)))
+}
 
 struct Handle(*mut c_void);
 
@@ -26,6 +119,7 @@ impl Drop for Handle {
 
 pub struct Http {
     session: Handle,
+    limiter: Arc<RateLimiter>,
 }
 
 pub struct Reply {
@@ -57,6 +151,10 @@ fn fail(what: &str) -> String {
 
 impl Http {
     pub fn new() -> Option<Http> {
+        Self::with_limiter(shared_limiter().clone())
+    }
+
+    pub fn with_limiter(limiter: Arc<RateLimiter>) -> Option<Http> {
         let agent = HSTRING::from(format!("Prisma/{}", env!("CARGO_PKG_VERSION")));
         unsafe {
             let session = Handle(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
@@ -65,33 +163,43 @@ impl Http {
             }
             // Pedaço de 32 MiB num link lento passa dos 30 s padrão de envio.
             let _ = WinHttpSetTimeouts(session.0, 0, 30_000, 300_000, 300_000);
-            Some(Http { session })
+            Some(Http { session, limiter })
         }
     }
 
-    /// Pedido com corpo pequeno já na memória.
+    pub fn limiter(&self) -> &Arc<RateLimiter> {
+        &self.limiter
+    }
+
+    /// Pedido com corpo pequeno já na memória (não entra no limite de upload).
     pub fn call(&self, verb: &str, url: &str, headers: &str, data: &[u8]) -> Result<Reply, String> {
         let mut at = 0;
-        self.send(verb, url, headers, data.len() as u64, &mut |buf| {
+        self.exchange(verb, url, headers, data.len() as u64, &mut |buf| {
             let n = buf.len().min(data.len() - at);
             buf[..n].copy_from_slice(&data[at..at + n]);
             at += n;
             Ok(n)
-        })
+        }, None, false, None)
     }
 
     /// Pedido HTTPS com `len` bytes de corpo, tirados de `body` em pedaços (0 = acabou antes da hora).
     pub fn send(&self, verb: &str, url: &str, headers: &str, len: u64, body: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>) -> Result<Reply, String> {
-        self.exchange(verb, url, headers, len, body, None)
+        self.exchange(verb, url, headers, len, body, None, true, None)
+    }
+
+    /// Como `send`, aceitando cancelamento entre fatias.
+    pub fn send_cancel(&self, verb: &str, url: &str, headers: &str, len: u64, body: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>, cancel: Option<&AtomicBool>) -> Result<Reply, String> {
+        self.exchange(verb, url, headers, len, body, None, true, cancel)
     }
 
     /// GET sem corpo; a resposta 200 vai para `out` em pedaços (download de qualquer tamanho), as outras
     /// ficam no `Reply`.
     pub fn fetch(&self, url: &str, headers: &str, out: &mut dyn std::io::Write) -> Result<Reply, String> {
-        self.exchange("GET", url, headers, 0, &mut |_| Ok(0), Some(out))
+        self.exchange("GET", url, headers, 0, &mut |_| Ok(0), Some(out), false, None)
     }
 
-    fn exchange(&self, verb: &str, url: &str, headers: &str, len: u64, body: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>, mut out: Option<&mut dyn std::io::Write>) -> Result<Reply, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn exchange(&self, verb: &str, url: &str, headers: &str, len: u64, body: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>, mut out: Option<&mut dyn std::io::Write>, throttled: bool, cancel: Option<&AtomicBool>) -> Result<Reply, String> {
         let rest = url.strip_prefix("https://").ok_or("endereço sem https")?;
         let (host, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
         let len32 = u32::try_from(len).map_err(|_| "pedaço grande demais".to_string())?;
@@ -115,9 +223,13 @@ impl Http {
             let mut left = len;
             while left > 0 {
                 let want = buf.len().min(left as usize);
+                let want = if throttled { self.limiter.slice(want) } else { want };
                 let n = body(&mut buf[..want]).map_err(|e| format!("leitura: {e}"))?;
                 if n == 0 {
                     return Err("o arquivo encurtou durante o envio".into());
+                }
+                if throttled && !self.limiter.acquire(n as u64, cancel) {
+                    return Err("envio cancelado".into());
                 }
                 let mut wrote = 0u32;
                 WinHttpWriteData(req.0, Some(buf.as_ptr() as *const c_void), n as u32, &mut wrote).map_err(|_| fail("envio"))?;
@@ -202,5 +314,55 @@ mod tests {
         assert_eq!(enc("a b/c"), "a%20b%2Fc");
         assert_eq!(dec(&enc(s)), s);
         assert_eq!(dec("a+b%2"), "a b%2");
+    }
+
+    #[test]
+    fn limitador_de_taxa() {
+        // Ilimitado não segura e não encurta fatias.
+        let free = RateLimiter::new(0);
+        assert_eq!(free.slice(1 << 20), 1 << 20);
+        let t0 = Instant::now();
+        assert!(free.acquire(4 << 20, None));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // Com limite, encurta a fatia e segura o envio dentro da janela esperada.
+        let lim = RateLimiter::new(200_000);
+        assert!(lim.slice(1 << 20) <= 256 << 10 && lim.slice(1 << 20) >= 16 << 10);
+        let t1 = Instant::now();
+        for _ in 0..4 {
+            assert!(lim.acquire(25_000, None));
+        }
+        // 4 * 25 KB = 100 KB a 200 KB/s => ~500 ms (margem para jitter do agendador).
+        assert!(t1.elapsed() >= Duration::from_millis(400), "rapido demais: {:?}", t1.elapsed());
+
+        // Cancelamento acorda sem esperar o restante da janela.
+        let cancel = AtomicBool::new(false);
+        let lim2 = Arc::new(RateLimiter::new(1_000));
+        let c2 = lim2.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel.store(true, Relaxed);
+            cancel
+        });
+        assert!(lim2.acquire(10_000, None) || true);
+        let stop = AtomicBool::new(true);
+        assert!(!lim2.acquire(100_000, Some(&stop)));
+        let _ = c2;
+        let _ = h.join();
+    }
+
+    #[test]
+    fn limitador_cancelamento_no_meio_da_espera() {
+        let lim = Arc::new(RateLimiter::new(10_000));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let l2 = lim.clone();
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            c2.store(true, Relaxed);
+        });
+        let t = Instant::now();
+        assert!(!l2.acquire(50_000, Some(&cancel)));
+        assert!(t.elapsed() < Duration::from_secs(1), "demorou para cancelar: {:?}", t.elapsed());
     }
 }

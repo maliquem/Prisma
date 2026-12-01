@@ -14,6 +14,28 @@ pub struct Local {
     pub mtime: u64,
 }
 
+/// Itens deixados de fora pela varredura.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Skipped {
+    pub links: usize,
+    pub online: usize,
+    pub excluded: usize,
+    pub inaccessible: usize,
+}
+
+impl Skipped {
+    pub fn total(&self) -> usize {
+        self.links + self.online + self.excluded + self.inaccessible
+    }
+}
+
+/// Resultado da varredura com a contagem de ignorados.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scan {
+    pub files: Vec<Local>,
+    pub skipped: Skipped,
+}
+
 const MOUNT_POINT: u32 = 0xA000_0003;
 const SYMLINK: u32 = 0xA000_000C;
 
@@ -33,10 +55,17 @@ fn long(p: &Path) -> String {
 /// Pula junção e link simbólico (seguir copiaria outra pasta, ou daria laço) e o que `skip` recusar pelo
 /// caminho relativo.
 pub fn scan(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Vec<Local>> {
+    scan_ex(root, skip).map(|s| s.files)
+}
+
+/// Como `scan`, devolvendo também a contagem de itens ignorados (junções/links, só online, excluídos e pastas
+/// sem acesso).
+pub fn scan_ex(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Scan> {
     if !root.is_dir() {
         return None;
     }
     let mut out = Vec::new();
+    let mut skipped = Skipped::default();
     let mut stack = vec![String::new()];
     let mut first = true;
     while let Some(dir) = stack.pop() {
@@ -47,7 +76,7 @@ pub fn scan(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Vec<Local>> {
             if first {
                 return None;
             }
-            // shortcut: subpasta sem acesso é pulada em silêncio; contar como erro quando a tela pedir.
+            skipped.inaccessible += 1;
             continue;
         };
         first = false;
@@ -56,13 +85,17 @@ pub fn scan(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Vec<Local>> {
             let name = String::from_utf16_lossy(&d.cFileName[..len]);
             let attr = d.dwFileAttributes;
             let link = attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && matches!(d.dwReserved0, MOUNT_POINT | SYMLINK);
-            // shortcut: arquivo "só online" (OneDrive e afins) fica fora em silêncio, porque ler baixaria tudo;
-            // mostrar na tela quando ela pedir.
             let online = attr & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0;
-            if name != "." && name != ".." && !link && !online {
-                let rel = if dir.is_empty() { name } else { format!("{dir}\\{name}") };
-                if !skip(&rel) {
-                    if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            if name != "." && name != ".." {
+                if link {
+                    skipped.links += 1;
+                } else if online {
+                    skipped.online += 1;
+                } else {
+                    let rel = if dir.is_empty() { name } else { format!("{dir}\\{name}") };
+                    if skip(&rel) {
+                        skipped.excluded += 1;
+                    } else if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
                         stack.push(rel);
                     } else {
                         let size = (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64;
@@ -79,7 +112,7 @@ pub fn scan(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Vec<Local>> {
             let _ = FindClose(h);
         }
     }
-    Some(out)
+    Some(Scan { files: out, skipped })
 }
 
 /// Tamanho e data de um arquivo agora.
@@ -177,5 +210,36 @@ mod tests {
         // Pasta vazia existe: lista vazia, não ausente.
         assert_eq!(scan(&root.join("fora"), &|_| true), Some(vec![]));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conta_ignorados() {
+        let root = std::env::temp_dir().join(format!("prisma-backup-scan-skip-{}", std::process::id()));
+        let target = std::env::temp_dir().join(format!("prisma-backup-scan-alvo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(root.join("ok.txt"), "1").unwrap();
+        std::fs::write(root.join("pula.tmp"), "2").unwrap();
+        std::fs::write(target.join("dentro.txt"), "3").unwrap();
+        let junc = root.join("atalho");
+        let linked = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&target)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let res = scan_ex(&root, &|rel| rel.ends_with(".tmp")).unwrap();
+        assert_eq!(res.files.len(), 1);
+        assert_eq!(res.files[0].rel, "ok.txt");
+        assert_eq!(res.skipped.excluded, 1);
+        assert_eq!(res.skipped.links, usize::from(linked));
+        assert_eq!(res.skipped.total(), 1 + usize::from(linked));
+        if linked {
+            let _ = std::fs::remove_dir(&junc);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&target);
     }
 }

@@ -2,11 +2,12 @@
 //! Arquivo até 5 MB vai num pedido só (multipart); maior vai resumível, em pedaços múltiplos de 256 KiB, e
 //! retoma pelo `Range` da resposta 308. Cota e falha do servidor: espera exponencial com sorteio.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
 use std::path::Path;
 use std::time::Duration;
 
-use super::http::{enc, Http, Reply};
+use super::http::{enc, Http, RateLimiter, Reply};
 use super::oauth;
 use super::provider::{Change, Ctl, Provider, Remote, Source, Up, CHANGED};
 
@@ -22,6 +23,18 @@ pub struct Drive {
     http: Http,
     /// Tamanho do pedaço do envio resumível (múltiplo de 256 KiB).
     pub chunk: AtomicU64,
+    /// Threads simultâneas do motor (para limitar o pedaço e não bater nos 300 s do WinHTTP).
+    pub threads: AtomicUsize,
+}
+
+/// Pedaço seguro para caber com folga abaixo do timeout de 300 s do WinHTTP quando há limite de taxa.
+pub fn effective_chunk_for(chunk: u64, bps: u64, threads: usize) -> u64 {
+    if bps == 0 {
+        return chunk;
+    }
+    let n = threads.max(1) as u64;
+    let safe = super::run::fit_chunk((bps.saturating_mul(60) / n).max(256 << 10));
+    chunk.min(safe)
 }
 
 fn remote(v: &serde_json::Value) -> Remote {
@@ -79,15 +92,77 @@ fn quote(s: &str) -> String {
 
 impl Drive {
     pub fn new(chunk: u64) -> Option<Drive> {
-        Some(Drive { http: Http::new()?, chunk: AtomicU64::new(chunk) })
+        Some(Drive { http: Http::new()?, chunk: AtomicU64::new(chunk), threads: AtomicUsize::new(super::run::DEFAULT_THREADS) })
+    }
+
+    pub fn with_limiter(chunk: u64, threads: usize, limiter: Arc<RateLimiter>) -> Option<Drive> {
+        Some(Drive { http: Http::with_limiter(limiter)?, chunk: AtomicU64::new(chunk), threads: AtomicUsize::new(threads.max(1)) })
     }
 
     pub fn http(&self) -> &Http {
         &self.http
     }
 
-    fn auth(&self) -> Result<String, String> {
+    pub fn effective_chunk(&self) -> u64 {
+        effective_chunk_for(self.chunk.load(Relaxed), self.http.limiter().bps(), self.threads.load(Relaxed))
+    }
+
+    pub(super) fn auth(&self) -> Result<String, String> {
         Ok(format!("Authorization: Bearer {}\r\n", oauth::access_token(&self.http)?))
+    }
+
+    /// Abre sessão resumível para um envio arbitrário (usado pelo teste de velocidade).
+    pub(super) fn raw_session(&self, name: &str, parent: Option<&str>, size: u64) -> Result<String, String> {
+        let mut meta = serde_json::json!({ "name": name });
+        if let Some(p) = parent {
+            meta["parents"] = serde_json::json!([p]);
+        }
+        let url = format!("{UPLOAD}?uploadType=resumable&fields=id");
+        let mut last = String::new();
+        for n in 0..TRIES {
+            let h = format!("{}Content-Type: application/json; charset=UTF-8\r\nX-Upload-Content-Type: application/octet-stream\r\nX-Upload-Content-Length: {size}\r\n", self.auth()?);
+            match self.http.call("POST", &url, &h, meta.to_string().as_bytes()) {
+                Ok(r) if r.status == 200 => return r.header("Location").map(str::to_string).ok_or_else(|| "Drive não deu o endereço do envio".into()),
+                Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
+                Ok(r) if again(&r) => {
+                    last = reason(&r);
+                    backoff(n);
+                }
+                Ok(r) => return Err(reason(&r)),
+                Err(e) => {
+                    last = e;
+                    backoff(n);
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Cancela uma sessão resumível aberta sem deixar arquivo no Drive.
+    pub(super) fn cancel_session(&self, url: &str) {
+        if let Ok(h) = self.auth() {
+            let _ = self.http.call("DELETE", url, &h, &[]);
+        }
+    }
+
+    /// Apaga um arquivo temporário criado pelo teste (ou manda para a lixeira se DELETE falhar).
+    pub(super) fn remove_temp(&self, id: &str) {
+        let ok = self.auth().and_then(|h| self.http.call("DELETE", &format!("{API}/{id}"), &h, &[])).is_ok_and(|r| r.status / 100 == 2 || r.status == 404);
+        if !ok {
+            let _ = self.trash(id);
+        }
+    }
+
+    pub(super) fn reply_reason(r: &Reply) -> String {
+        reason(r)
+    }
+
+    pub(super) fn should_retry(r: &Reply) -> bool {
+        again(r)
+    }
+
+    pub(super) fn remote_of(r: &Reply) -> Remote {
+        remote(&r.json())
     }
 
     /// Pedido com corpo na memória, com nova tentativa para rede, cota e 5xx, e token novo depois de um 401.
@@ -246,7 +321,7 @@ impl Drive {
                 counted = pos;
             }
             (ctl.hold)();
-            let end = (pos + self.chunk.load(Relaxed)).min(up.size);
+            let end = (pos + self.effective_chunk()).min(up.size);
             let h = format!("{}Content-Range: bytes {pos}-{}/{}\r\n", self.auth()?, end.max(1) - 1, up.size);
             let mut at = pos;
             let mut short = false;
@@ -464,5 +539,18 @@ mod tests {
     #[test]
     fn aspas_na_consulta() {
         assert_eq!(quote(r"it's a\b"), r"it\'s a\\b");
+    }
+
+    #[test]
+    fn pedaco_respeita_limite_e_timeout() {
+        // Sem limite: mantém o tamanho pedido.
+        assert_eq!(effective_chunk_for(128 << 20, 0, 6), 128 << 20);
+        // Com 1 MiB/s e 6 threads, 256 MiB estouraria 300 s; reduz para ~10 MiB por pedido.
+        let capped = effective_chunk_for(256 << 20, 1 << 20, 6);
+        assert_eq!(capped, 10 << 20);
+        // Nunca fica abaixo do quantum de 256 KiB.
+        assert_eq!(effective_chunk_for(32 << 20, 100, 16), 256 << 10);
+        // Com banda sobrando (50 MiB/s), mantém 64 MiB.
+        assert_eq!(effective_chunk_for(64 << 20, 50 << 20, 6), 64 << 20);
     }
 }

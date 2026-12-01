@@ -3611,3 +3611,56 @@ Microfone do host ligado: quem assiste escuta o microfone deste PC.	Micrófono d
 Microfone do host ligado na configuração própria de algum aparelho.	Micrófono del host activado en la configuración propia de algún dispositivo.
 Desligar microfone do host	Desactivar micrófono del host
 Pasta de trabalho inválida	Carpeta de trabajo no válida
+App do Drive	App de Drive
+1 excluído	1 excluido
+{} excluídos	{} excluidos
+1 link	1 enlace
+{} links	{} enlaces
+1 só online	1 solo en línea
+{} só online	{} solo en línea
+1 pasta sem acesso	1 carpeta sin acceso
+{} pastas sem acesso	{} carpetas sin acceso
+1 item ignorado na varredura	1 elemento omitido en el análisis
+{} itens ignorados na varredura	{} elementos omitidos en el análisis
+Junções, links simbólicos, arquivos só online, regras de Não enviar e pastas sem acesso ficam de fora.	Se omiten uniones, enlaces simbólicos, archivos solo en línea, reglas de No subir y carpetas sin acceso.
+Limite de envio	Límite de subida
+{} MB/s	{} MB/s
+Limita a taxa total de upload do backup em MB/s (0 = ilimitado).	Limita la velocidad total de subida de la copia en MB/s (0 = ilimitado).
+0 = ilimitado	0 = ilimitado
+Teste de velocidade de upload	Prueba de velocidad de subida
+Cancelando…	Cancelando…
+Cancelar teste	Cancelar prueba
+Testar velocidade	Probar velocidad
+Entre na conta do Google antes de testar.	Inicia sesión en tu cuenta de Google antes de probar.
+Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive.	Envía ceros en memoria para encontrar la mejor combinación de archivos y tamaño de fragmento, sin escribir en disco ni dejar archivos en Drive.
+O limite de envio não se aplica durante o teste.	El límite de subida no se aplica durante la prueba.
+Testando {} de {}: {} arquivos · {} MB · {}	Probando {} de {}: {} archivos · {} MB · {}
+Medindo a conexão…	Midiendo la conexión…
+Recomendado: {} arquivos · {} MB ({})	Recomendado: {} archivos · {} MB ({})
+Aplicar recomendação	Aplicar recomendación
+Configuração recomendada aplicada	Configuración recomendada aplicada
+{} arquivos · {} MB	{} archivos · {} MB
+Melhor	Mejor
+Limite: {} MB/s	Límite: {} MB/s
+Google Drive para computador	Google Drive para ordenador
+Lendo os dados do Google Drive para computador…	Leyendo los datos de Google Drive para ordenador…
+Google Drive para computador não encontrado neste PC (%LocalAppData%\Google\DriveFS).	No se encontró Google Drive para ordenador en este PC (%LocalAppData%\Google\DriveFS).
+Nenhuma pasta de Computadores -> Meu computador configurada no app do Google Drive.	No hay carpetas de Ordenadores -> Mi ordenador configuradas en la app de Google Drive.
+Na nuvem	En la nube
+{} na nuvem	{} en la nube
+{} arquivos só na nuvem ({})	{} archivos solo en la nube ({})
+{} de {} arquivos · {} de {}	{} de {} archivos · {} de {}
+Pendente / Só no PC	Pendiente / Solo en PC
+Só na nuvem	Solo en la nube
+Subpastas	Subcarpetas
+Procurar arquivo ou subpasta	Buscar archivo o subcarpeta
+(Arquivos na raiz)	(Archivos en la raíz)
+Nenhuma subpasta neste filtro.	Ninguna subcarpeta en este filtro.
+1 pendente	1 pendiente
+{} pendentes	{} pendientes
+1 só na nuvem	1 solo en la nube
+{} só na nuvem	{} solo en la nube
+winsqlite3.dll não disponível neste Windows	winsqlite3.dll no está disponible en este Windows
+não consegui ler o banco do DriveFS	no se pudo leer la base de datos de DriveFS
+envio cancelado	subida cancelada
+winsqlite3.dll indisponível	winsqlite3.dll no disponible

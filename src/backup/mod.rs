@@ -35,6 +35,7 @@
 // A página usa snapshot(); has_client, logged_in, next_run e COUNTING ficam na API sem chamador.
 #![allow(dead_code)]
 
+pub mod drivefs;
 mod gdrive;
 mod http;
 mod index;
@@ -45,6 +46,7 @@ mod run;
 pub mod saves;
 mod scan;
 mod schedule;
+mod speedtest;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -52,7 +54,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub use plan::{inside, join, Item, Rules, Sim, Status, DEFAULT_EXCL};
 pub use run::Progress;
+pub use scan::Skipped;
 pub use schedule::Schedule;
+pub use speedtest::{ComboResult, Recommendation, SpeedTestSnapshot};
 
 use run::Engine;
 
@@ -80,6 +84,7 @@ pub struct FolderView {
     pub local_only: usize,
     pub remote_only: usize,
     pub pending: usize,
+    pub skipped: Skipped,
     /// Já foi varrida desde que o Prisma abriu (senão as contagens ainda são 0).
     pub scanned: bool,
     pub sched: Schedule,
@@ -96,19 +101,25 @@ pub struct Snapshot {
     pub login_error: Option<String>,
     pub threads: usize,
     pub chunk_mb: u64,
+    pub rate_limit_mb: u32,
 }
 
 static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
+static SPEEDTEST: OnceLock<Arc<speedtest::Runner>> = OnceLock::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
 static LOGIN_BUSY: AtomicBool = AtomicBool::new(false);
 static LOGIN_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 fn engine() -> &'static Arc<Engine> {
     ENGINE.get_or_init(|| {
-        let e = Engine::new(crate::config::data_dir().join("backup"), "Prisma Backup");
+        let e = Engine::new_shared(crate::config::data_dir().join("backup"), "Prisma Backup", http::shared_limiter().clone());
         e.load_folders();
         Arc::new(e)
     })
+}
+
+fn speedtest() -> &'static Arc<speedtest::Runner> {
+    SPEEDTEST.get_or_init(|| Arc::new(speedtest::Runner::new()))
 }
 
 /// Liga o motor (uma vez).
@@ -229,6 +240,7 @@ pub fn snapshot() -> Snapshot {
                 local_only,
                 remote_only,
                 pending,
+                skipped: v.map_or_else(Skipped::default, |v| v.2),
                 scanned: v.is_some(),
                 next: f.sched.next(f.last),
                 sched: f.sched,
@@ -246,6 +258,7 @@ pub fn snapshot() -> Snapshot {
         login_error: LOGIN_ERROR.lock().unwrap().clone(),
         threads: e.threads.load(Relaxed),
         chunk_mb: e.chunk.load(Relaxed) >> 20,
+        rate_limit_mb: e.rate_mb.load(Relaxed),
     }
 }
 
@@ -279,7 +292,7 @@ pub fn pause(on: bool) {
 
 pub fn set_threads(n: usize) {
     let e = engine();
-    e.threads.store(n.clamp(1, 16), Relaxed);
+    e.set_threads(n);
     e.save_folders();
 }
 
@@ -287,6 +300,27 @@ pub fn set_chunk_mb(mb: u64) {
     let e = engine();
     e.chunk.store(run::fit_chunk(mb << 20), Relaxed);
     e.save_folders();
+}
+
+/// Limite global de upload em MB/s (`0` = ilimitado).
+pub fn set_rate_limit_mb(mb: u32) {
+    let e = engine();
+    e.set_rate_mb(mb);
+    e.save_folders();
+}
+
+pub fn start_speed_test() {
+    let e = engine();
+    let cur = (e.threads.load(Relaxed), e.chunk.load(Relaxed) >> 20);
+    speedtest().start("Prisma Backup".into(), cur);
+}
+
+pub fn cancel_speed_test() {
+    speedtest().cancel();
+}
+
+pub fn speed_test_snapshot() -> SpeedTestSnapshot {
+    speedtest().snapshot()
 }
 
 /// Caminhos da tela (`\Sub\Pasta` ou `Sub\Pasta`) no formato do índice (`Sub\Pasta`; vazio = a pasta toda).

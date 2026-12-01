@@ -3611,3 +3611,56 @@ Microfone do host ligado: quem assiste escuta o microfone deste PC.	主机麦克
 Microfone do host ligado na configuração própria de algum aparelho.	某个设备的专属设置中开启了主机麦克风。
 Desligar microfone do host	关闭主机麦克风
 Pasta de trabalho inválida	工作目录无效
+App do Drive	Drive 应用
+1 excluído	1 个已排除
+{} excluídos	{} 个已排除
+1 link	1 个链接
+{} links	{} 个链接
+1 só online	1 个仅在线
+{} só online	{} 个仅在线
+1 pasta sem acesso	1 个无权访问的文件夹
+{} pastas sem acesso	{} 个无权访问的文件夹
+1 item ignorado na varredura	扫描中跳过了 1 项
+{} itens ignorados na varredura	扫描中跳过了 {} 项
+Junções, links simbólicos, arquivos só online, regras de Não enviar e pastas sem acesso ficam de fora.	目录联接、符号链接、仅在线文件、“不上传”规则以及无权访问的文件夹会被跳过。
+Limite de envio	上传限速
+{} MB/s	{} MB/s
+Limita a taxa total de upload do backup em MB/s (0 = ilimitado).	限制备份的总上传速率（MB/s，0 = 不限速）。
+0 = ilimitado	0 = 不限速
+Teste de velocidade de upload	上传速度测试
+Cancelando…	正在取消…
+Cancelar teste	取消测试
+Testar velocidade	测试速度
+Entre na conta do Google antes de testar.	请先登录 Google 账号再进行测试。
+Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive.	在内存中发送零字节流以找到最佳的文件并发数与分块大小组合，不会写入磁盘，也不会在 Drive 上留下文件。
+O limite de envio não se aplica durante o teste.	测试期间不启用上传限速。
+Testando {} de {}: {} arquivos · {} MB · {}	正在测试第 {} / {} 项：{} 个文件 · {} MB · {}
+Medindo a conexão…	正在测量连接速度…
+Recomendado: {} arquivos · {} MB ({})	推荐：{} 个文件 · {} MB（{}）
+Aplicar recomendação	应用推荐配置
+Configuração recomendada aplicada	已应用推荐配置
+{} arquivos · {} MB	{} 个文件 · {} MB
+Melhor	最佳
+Limite: {} MB/s	限速：{} MB/s
+Google Drive para computador	Google Drive 桌面版
+Lendo os dados do Google Drive para computador…	正在读取 Google Drive 桌面版数据…
+Google Drive para computador não encontrado neste PC (%LocalAppData%\Google\DriveFS).	此电脑上未找到 Google Drive 桌面版（%LocalAppData%\Google\DriveFS）。
+Nenhuma pasta de Computadores -> Meu computador configurada no app do Google Drive.	Google Drive 应用中未配置“电脑 -> 我的电脑”文件夹。
+Na nuvem	在云端
+{} na nuvem	{} 在云端
+{} arquivos só na nuvem ({})	{} 个仅在云端的文件（{}）
+{} de {} arquivos · {} de {}	{} / {} 个文件 · {} / {}
+Pendente / Só no PC	待上传 / 仅在电脑
+Só na nuvem	仅在云端
+Subpastas	子文件夹
+Procurar arquivo ou subpasta	搜索文件或子文件夹
+(Arquivos na raiz)	(根目录文件)
+Nenhuma subpasta neste filtro.	此筛选条件下没有子文件夹。
+1 pendente	1 个待上传
+{} pendentes	{} 个待上传
+1 só na nuvem	1 个仅在云端
+{} só na nuvem	{} 个仅在云端
+winsqlite3.dll não disponível neste Windows	此 Windows 上没有 winsqlite3.dll
+não consegui ler o banco do DriveFS	无法读取 DriveFS 数据库
+envio cancelado	上传已取消
+winsqlite3.dll indisponível	winsqlite3.dll 不可用

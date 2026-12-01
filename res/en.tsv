@@ -3617,3 +3617,56 @@ Microfone do host ligado: quem assiste escuta o microfone deste PC.	Host microph
 Microfone do host ligado na configuração própria de algum aparelho.	Host microphone is on in some device's custom settings.
 Desligar microfone do host	Turn off host microphone
 Pasta de trabalho inválida	Invalid working directory
+App do Drive	Drive App
+1 excluído	1 excluded
+{} excluídos	{} excluded
+1 link	1 link
+{} links	{} links
+1 só online	1 online-only
+{} só online	{} online-only
+1 pasta sem acesso	1 inaccessible folder
+{} pastas sem acesso	{} inaccessible folders
+1 item ignorado na varredura	1 item skipped in scan
+{} itens ignorados na varredura	{} items skipped in scan
+Junções, links simbólicos, arquivos só online, regras de Não enviar e pastas sem acesso ficam de fora.	Junctions, symbolic links, online-only files, Don't upload rules, and inaccessible folders are excluded.
+Limite de envio	Upload limit
+{} MB/s	{} MB/s
+Limita a taxa total de upload do backup em MB/s (0 = ilimitado).	Limits the total backup upload rate in MB/s (0 = unlimited).
+0 = ilimitado	0 = unlimited
+Teste de velocidade de upload	Upload speed test
+Cancelando…	Cancelling…
+Cancelar teste	Cancel test
+Testar velocidade	Test speed
+Entre na conta do Google antes de testar.	Sign in to your Google account before testing.
+Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive.	Streams zeros in memory to find the best combination of files and chunk size, without writing to disk or leaving files on Drive.
+O limite de envio não se aplica durante o teste.	The upload limit does not apply during the test.
+Testando {} de {}: {} arquivos · {} MB · {}	Testing {} of {}: {} files · {} MB · {}
+Medindo a conexão…	Measuring connection…
+Recomendado: {} arquivos · {} MB ({})	Recommended: {} files · {} MB ({})
+Aplicar recomendação	Apply recommendation
+Configuração recomendada aplicada	Recommended settings applied
+{} arquivos · {} MB	{} files · {} MB
+Melhor	Best
+Limite: {} MB/s	Limit: {} MB/s
+Google Drive para computador	Google Drive for desktop
+Lendo os dados do Google Drive para computador…	Reading Google Drive for desktop data…
+Google Drive para computador não encontrado neste PC (%LocalAppData%\Google\DriveFS).	Google Drive for desktop was not found on this PC (%LocalAppData%\Google\DriveFS).
+Nenhuma pasta de Computadores -> Meu computador configurada no app do Google Drive.	No Computers -> My Computer folders are configured in the Google Drive app.
+Na nuvem	In cloud
+{} na nuvem	{} in cloud
+{} arquivos só na nuvem ({})	{} cloud-only files ({})
+{} de {} arquivos · {} de {}	{} of {} files · {} of {}
+Pendente / Só no PC	Pending / PC only
+Só na nuvem	Cloud only
+Subpastas	Subfolders
+Procurar arquivo ou subpasta	Find file or subfolder
+(Arquivos na raiz)	(Root files)
+Nenhuma subpasta neste filtro.	No subfolders in this filter.
+1 pendente	1 pending
+{} pendentes	{} pending
+1 só na nuvem	1 cloud only
+{} só na nuvem	{} cloud only
+winsqlite3.dll não disponível neste Windows	winsqlite3.dll is not available on this Windows
+não consegui ler o banco do DriveFS	could not read the DriveFS database
+envio cancelado	upload cancelled
+winsqlite3.dll indisponível	winsqlite3.dll unavailable

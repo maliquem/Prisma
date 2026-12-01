@@ -3611,3 +3611,56 @@ Microfone do host ligado: quem assiste escuta o microfone deste PC.	Микроф
 Microfone do host ligado na configuração própria de algum aparelho.	Микрофон хоста включён в личных настройках одного из устройств.
 Desligar microfone do host	Отключить микрофон хоста
 Pasta de trabalho inválida	Недопустимая рабочая папка
+App do Drive	Приложение Drive
+1 excluído	1 исключён
+{} excluídos	{} исключено
+1 link	1 ссылка
+{} links	{} ссылок
+1 só online	1 только в сети
+{} só online	{} только в сети
+1 pasta sem acesso	1 папка без доступа
+{} pastas sem acesso	{} папок без доступа
+1 item ignorado na varredura	1 элемент пропущен при сканировании
+{} itens ignorados na varredura	{} элементов пропущено при сканировании
+Junções, links simbólicos, arquivos só online, regras de Não enviar e pastas sem acesso ficam de fora.	Точки соединения, символические ссылки, файлы только в сети, правила «Не загружать» и недоступные папки пропускаются.
+Limite de envio	Лимит загрузки
+{} MB/s	{} МБ/с
+Limita a taxa total de upload do backup em MB/s (0 = ilimitado).	Ограничивает общую скорость загрузки резервной копии в МБ/с (0 = без лимита).
+0 = ilimitado	0 = без лимита
+Teste de velocidade de upload	Тест скорости загрузки
+Cancelando…	Отмена…
+Cancelar teste	Отменить тест
+Testar velocidade	Проверить скорость
+Entre na conta do Google antes de testar.	Войдите в аккаунт Google перед проверкой.
+Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive.	Передаёт нули из памяти, чтобы подобрать лучшее сочетание потоков и размера фрагмента без записи на диск и лишних файлов на Drive.
+O limite de envio não se aplica durante o teste.	Ограничение скорости не действует во время теста.
+Testando {} de {}: {} arquivos · {} MB · {}	Тест {} из {}: {} файлов · {} МБ · {}
+Medindo a conexão…	Измерение соединения…
+Recomendado: {} arquivos · {} MB ({})	Рекомендуется: {} файлов · {} МБ ({})
+Aplicar recomendação	Применить
+Configuração recomendada aplicada	Рекомендуемые настройки применены
+{} arquivos · {} MB	{} файлов · {} МБ
+Melhor	Лучший
+Limite: {} MB/s	Лимит: {} МБ/с
+Google Drive para computador	Google Drive для компьютера
+Lendo os dados do Google Drive para computador…	Чтение данных Google Drive для компьютера…
+Google Drive para computador não encontrado neste PC (%LocalAppData%\Google\DriveFS).	Google Drive для компьютера не найден на этом ПК (%LocalAppData%\Google\DriveFS).
+Nenhuma pasta de Computadores -> Meu computador configurada no app do Google Drive.	В приложении Google Drive нет папок в разделе «Компьютеры -> Мой компьютер».
+Na nuvem	В облаке
+{} na nuvem	{} в облаке
+{} arquivos só na nuvem ({})	{} файлов только в облаке ({})
+{} de {} arquivos · {} de {}	{} из {} файлов · {} из {}
+Pendente / Só no PC	Ожидает / Только на ПК
+Só na nuvem	Только в облаке
+Subpastas	Подпапки
+Procurar arquivo ou subpasta	Найти файл или подпапку
+(Arquivos na raiz)	(Файлы в корне)
+Nenhuma subpasta neste filtro.	Нет подпапок в этом фильтре.
+1 pendente	1 ожидает
+{} pendentes	{} ожидают
+1 só na nuvem	1 только в облаке
+{} só na nuvem	{} только в облаке
+winsqlite3.dll não disponível neste Windows	winsqlite3.dll недоступна в этой версии Windows
+não consegui ler o banco do DriveFS	не удалось прочитать базу данных DriveFS
+envio cancelado	загрузка отменена
+winsqlite3.dll indisponível	winsqlite3.dll недоступна
