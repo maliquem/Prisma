@@ -323,6 +323,7 @@ pub const PAD_NO_DRIVER: u8 = 2;
 pub const PAD_FULL: u8 = 3;
 pub const PAD_ANTI_CHEAT: u8 = 4;
 pub const PAD_LOOP: u8 = 5;
+pub const PAD_NO_GAME: u8 = 6;
 
 pub fn pad_why(why: u8) -> &'static str {
     match why {
@@ -331,6 +332,7 @@ pub fn pad_why(why: u8) -> &'static str {
         PAD_FULL => "as quatro vagas estão ocupadas",
         PAD_ANTI_CHEAT => "o jogo aberto no host tem anti-cheat",
         PAD_LOOP => "é um controle virtual do próprio host",
+        PAD_NO_GAME => "aguardando um jogo abrir no host",
         _ => "",
     }
 }

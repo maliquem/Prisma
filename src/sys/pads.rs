@@ -205,6 +205,8 @@ pub struct Pad {
     low_warned: bool,
     jitter_warned: bool,
     pub gyro_cal: GyroCal,
+    /// Controle Xbox virtual criado por uma sessão do Compartilhar tela.
+    pub share: bool,
 }
 
 #[derive(Debug)]
@@ -293,6 +295,20 @@ pub fn list() -> Vec<Pad> {
     v
 }
 
+/// Vaga do XInput (`0..4`) a partir da chave `"xinput:N"`.
+pub fn xinput_slot(key: &str) -> Option<u8> {
+    key.strip_prefix("xinput:").and_then(|n| n.parse::<u8>().ok()).filter(|&n| n < 4)
+}
+
+/// Apenas controles locais (exclui virtuais do Compartilhar tela, para a ponte Xbox não duplicar).
+pub fn local_list() -> Vec<Pad> {
+    let (share_slots, _, _) = crate::stream::host::share_pad_masks();
+    list()
+        .into_iter()
+        .filter(|p| !p.share && xinput_slot(&p.key).is_none_or(|i| share_slots & (1 << i) == 0))
+        .collect()
+}
+
 /// Quantos botões numerados o editor de perfis oferece para controles genéricos: o maior entre os
 /// conectados, ou 32 quando nenhum está.
 pub fn generic_buttons() -> u8 {
@@ -316,7 +332,7 @@ pub fn fake(kind: &str) {
     };
     let extra = if family == Family::EightBitDo { L4 | PR } else { 0 };
     let input = Input { buttons: A | RB | extra, lt: 0.6, lx: 0.6, ly: 0.4, gyro: [24.0, -90.0, 6.0], motion: family != Family::Xbox, touch: [Some((0.3, 0.45)), None], ..Default::default() };
-    let pad = Pad { key: "test".into(), name: nice_name(family, ""), family, link: Link::Usb, vid: 0, pid: 0, battery: Battery::Percent { pct: 82, charging: false }, input, rate: None, generic_buttons: 0, generic_axes: vec![], low_warned: false, jitter_warned: false, gyro_cal: GyroCal::default() };
+    let pad = Pad { key: "test".into(), name: nice_name(family, ""), family, link: Link::Usb, vid: 0, pid: 0, battery: Battery::Percent { pct: 82, charging: false }, input, rate: None, generic_buttons: 0, generic_axes: vec![], low_warned: false, jitter_warned: false, gyro_cal: GyroCal::default(), share: false };
     let pad = if family != Family::Generic {
         pad
     } else {
@@ -1000,6 +1016,7 @@ fn nice_name(f: Family, name: &str) -> String {
 }
 
 unsafe fn scan() {
+    crate::stream::host::invalidate_share_pad_masks();
     let devs = devices();
     let serials: Vec<String> = devs.iter().map(|d| d.serial.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_lowercase()).collect();
     {
@@ -1614,7 +1631,7 @@ unsafe fn read_loop(d: Dev) {
                 generic_buttons: generic.as_ref().map_or(0, |g| g.1),
                 generic_axes: generic.as_ref().map_or(vec![], |g| raw_axes(&g.0).map(|a| (a.page, a.usage)).collect()),
                 low_warned: false,
-                jitter_warned: false, gyro_cal: GyroCal::default(),
+                jitter_warned: false, gyro_cal: GyroCal::default(), share: false,
             });
             emit(Event::Connected { name: name.clone(), link });
         } else {
@@ -1821,8 +1838,11 @@ fn xinput_input(g: &XINPUT_GAMEPAD) -> Input {
 }
 
 unsafe fn poll_xinput() {
+    static SHARE_NO_KBM_PREV: AtomicU8 = AtomicU8::new(0);
     let ig = IG.lock().unwrap().clone();
     let get = if ig.is_empty() { None } else { xinput_get() };
+    let mut masks = crate::stream::host::share_pad_masks();
+    let mut active = 0u8;
     let mut seen = [false; 4];
     if let Some(get) = get {
         for (i, slot) in seen.iter_mut().enumerate() {
@@ -1831,8 +1851,20 @@ unsafe fn poll_xinput() {
             if super::xbridge::own_slot(i) || get(i as u32, &mut st) != 0 {
                 continue;
             }
-            *slot = true;
             let key = format!("xinput:{i}");
+            let known = PADS.lock().unwrap().iter().any(|p| p.key == key);
+            if !known {
+                masks = crate::stream::host::share_pad_masks();
+            }
+            let (share_slots, share_no_kbm, plugging) = masks;
+            if plugging && !known {
+                continue;
+            }
+            *slot = true;
+            let bit = 1u8 << i;
+            active |= bit;
+            let is_share = share_slots & bit != 0;
+            let no_kbm = share_no_kbm & bit != 0;
             let mut bat = XINPUT_BATTERY_INFORMATION::default();
             let battery = if XInputGetBatteryInformation(i as u32, BATTERY_DEVTYPE_GAMEPAD, &mut bat) == 0 {
                 match bat.BatteryType {
@@ -1869,13 +1901,18 @@ unsafe fn poll_xinput() {
             };
             let now = Instant::now();
             let mut inp = xinput_input(&st.Gamepad);
-            super::macros::pad_input(&key, &mut inp, now);
-            super::remap::feed(&key, &inp, now);
+            if !no_kbm {
+                super::macros::pad_input(&key, &mut inp, now);
+                super::remap::feed(&key, &inp, now);
+            } else if SHARE_NO_KBM_PREV.load(Ordering::Relaxed) & bit == 0 {
+                super::remap::forget(&key);
+            }
             let mut pads = PADS.lock().unwrap();
             let events = if let Some(p) = pads.iter_mut().find(|p| p.key == key) {
                 p.input = inp;
                 p.battery = battery;
                 p.rate = rate;
+                p.share = is_share;
                 check_warnings(p)
             } else {
                 pads.push(Pad {
@@ -1891,7 +1928,7 @@ unsafe fn poll_xinput() {
                     generic_buttons: 0,
                     generic_axes: vec![],
                     low_warned: false,
-                    jitter_warned: false, gyro_cal: GyroCal::default(),
+                    jitter_warned: false, gyro_cal: GyroCal::default(), share: is_share,
                 });
                 vec![Event::Connected { name, link }]
             };
@@ -1899,6 +1936,7 @@ unsafe fn poll_xinput() {
             events.into_iter().for_each(emit);
         }
     }
+    SHARE_NO_KBM_PREV.store(masks.1 & active, Ordering::Relaxed);
     for (i, s) in seen.iter().enumerate() {
         if !s {
             XRATE.lock().unwrap()[i] = (0, 0, None, None);
@@ -2311,7 +2349,7 @@ mod tests {
             generic_buttons: 0,
             generic_axes: vec![],
             low_warned: false,
-            jitter_warned: false, gyro_cal: GyroCal::default(),
+            jitter_warned: false, gyro_cal: GyroCal::default(), share: false,
         };
         assert_eq!(check_warnings(&mut p).len(), 1);
         assert_eq!(check_warnings(&mut p).len(), 0);

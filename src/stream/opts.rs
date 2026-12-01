@@ -65,6 +65,8 @@ pub struct Opts {
     pub guests: usize,
     /// Ponte dos controles: auto, vigem ou viiper.
     pub pads: String,
+    /// Modo dos controles virtuais no host: `"sempre"` ou `"jogo"`.
+    pub pad_mode: String,
     /// Permissões do convite que a página cria.
     pub invite: u8,
     /// Por quantos minutos o convite da página vale.
@@ -154,6 +156,7 @@ impl Default for Opts {
             hdr_off: false,
             guests: 3,
             pads: "auto".into(),
+            pad_mode: "sempre".into(),
             invite: SOUND,
             invite_min: 10,
             name: String::new(),
@@ -197,10 +200,11 @@ impl Opts {
         let flag = |v: &str| v == "1";
         for line in text.lines() {
             let Some((k, v)) = line.trim().split_once('=') else { continue };
-            match k {
+            match k.trim() {
                 "hdr_desligar" => o.hdr_off = flag(v),
                 "pessoas" => o.guests = v.parse().unwrap_or(3usize).clamp(1, 8),
                 "controles" if matches!(v, "auto" | "vigem" | "viiper") => o.pads = v.into(),
+                "controles_modo" if matches!(v, "sempre" | "jogo") => o.pad_mode = v.into(),
                 "convite" => o.invite = parse_perms(v).unwrap_or(SOUND),
                 "convite_minutos" => o.invite_min = v.parse::<u32>().unwrap_or(10).clamp(1, 60),
                 "nome" => o.name = clean(v, 40),
@@ -236,12 +240,13 @@ impl Opts {
     pub fn text(&self) -> String {
         let b = |x: bool| x as u8;
         format!(
-            "hdr_desligar={}\npessoas={}\ncontroles={}\nconvite={}\nnome={}\nresolucao={}\nquadros={}\nbanda={}\ncodec={}\nprioridade={}\n\
+            "hdr_desligar={}\npessoas={}\ncontroles={}\ncontroles_modo={}\nconvite={}\nnome={}\nresolucao={}\nquadros={}\nbanda={}\ncodec={}\nprioridade={}\n\
 dez_bits={}\npermitir_444={}\nmonitor={}\nsom_programa={}\nsem_chamadas={}\num_por_vez={}\nhost_primeiro={}\n\
 sem_cadeia={}\nporta={}\njanela={}:{}\nupnp={}\natalho_emergencia={}\ngpu={}\nsom_saida={}\nsom_entrada={}\nconvite_minutos={}\ngpu_maximo={}\nredes_fora={}\n",
             b(self.hdr_off),
             self.guests,
             self.pads,
+            self.pad_mode,
             perms_key(self.invite),
             self.name,
             self.res,
@@ -344,9 +349,109 @@ sem_cadeia={}\nporta={}\njanela={}:{}\nupnp={}\natalho_emergencia={}\ngpu={}\nso
         let base = all.text();
         self.text()
             .lines()
-            .filter(|l| l.split_once('=').is_some_and(|(k, _)| PER_CLIENT.contains(&k)) && !base.lines().any(|b| b == *l))
+            .filter(|l| l.split_once('=').is_some_and(|(k, _)| PER_CLIENT.contains(&k.trim())) && !base.lines().any(|b| b == *l))
             .map(|l| format!("{l}\n"))
             .collect()
+    }
+
+    fn client_paths_in(dir: &std::path::Path, ids: &[String]) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let sub = dir.join("opcoes-cliente");
+        for id in ids {
+            let clean: String = id.chars().filter(|c| c.is_ascii_hexdigit()).take(64).collect();
+            if !clean.is_empty() {
+                let p = sub.join(format!("{clean}.txt"));
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(&sub) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|ext| ext == "txt") && !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Indica se o microfone do host está ligado: `(no global, em algum aparelho com config própria)`.
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn host_mic_active_in(dir: &std::path::Path, all: &Opts, ids: &[String]) -> (bool, bool) {
+        let global = !all.sound_in.is_empty();
+        let def = Opts::default().text();
+        let mut own = false;
+        for p in Self::client_paths_in(dir, ids) {
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let reduced = Self::old_reduced(&text);
+            if !Self::parse(&Self::merge(&def, &reduced)).sound_in.is_empty() {
+                own = true;
+                break;
+            }
+        }
+        (global, own)
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn host_mic_active(&self, ids: &[String]) -> (bool, bool) {
+        Self::host_mic_active_in(&dir(), self, ids)
+    }
+
+    /// Zera `sound_in` nas opções globais e em todas as configurações próprias salvas.
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn clear_host_mic_in(dir: &std::path::Path, all: &mut Opts, ids: &[String]) -> std::io::Result<()> {
+        let mut next = all.clone();
+        if !next.sound_in.is_empty() {
+            next.sound_in.clear();
+            std::fs::create_dir_all(dir)?;
+            crate::config::write_safe(&dir.join("opcoes.txt"), next.text())?;
+        }
+        for p in Self::client_paths_in(dir, ids) {
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let mut merged = Self::parse(&Self::merge(&next.text(), &Self::old_reduced(&text)));
+            if !merged.sound_in.is_empty() {
+                merged.sound_in.clear();
+                crate::config::write_safe(&p, merged.own_text(&next))?;
+            }
+        }
+        *all = next;
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn clear_host_mic(&mut self, ids: &[String]) -> std::io::Result<()> {
+        Self::clear_host_mic_in(&dir(), self, ids)
+    }
+
+    /// Lista de executáveis de jogos conhecidos sincronizada com os processos separados do host.
+    pub fn save_games_in(dir: &std::path::Path, games: &[String]) {
+        let mut clean: Vec<&str> = games.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        clean.sort_by_key(|s| s.to_ascii_lowercase());
+        clean.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let text: String = clean.into_iter().map(|s| format!("{s}\n")).collect();
+        let path = dir.join("jogos.txt");
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let _ = crate::config::write_safe(&path, text);
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn save_games(games: &[String]) {
+        Self::save_games_in(&dir(), games);
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn load_games_in(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("jogos.txt")).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn load_games() -> Vec<String> {
+        Self::load_games_in(&dir())
     }
 
     /// Tira a configuração própria: o aparelho volta a seguir a de todos, menos nas redes, que são
@@ -580,6 +685,7 @@ mod tests {
             hdr_off: true,
             guests: 2,
             pads: "vigem".into(),
+            pad_mode: "jogo".into(),
             invite: SOUND | COPY,
             invite_min: 60,
             name: "Sala".into(),
@@ -607,7 +713,9 @@ mod tests {
             sound_in: MIC_DEFAULT.into(),
         };
         assert_eq!(Opts::parse(&o.text()), o);
-        assert_eq!(Opts::parse("pessoas=99\ncontroles=outro\ncodec=mp3\nnome=a\tb"), Opts { guests: 8, name: "ab".into(), ..Opts::default() });
+        assert_eq!(Opts::default().pad_mode, "sempre");
+        assert!(Opts::default().sound_in.is_empty());
+        assert_eq!(Opts::parse("pessoas=99\ncontroles=outro\ncontroles_modo=outro\ncodec=mp3\nnome=a\tb"), Opts { guests: 8, name: "ab".into(), ..Opts::default() });
         // Com o PyroWave, o limite passa do teto do NVENC até o MAX_MBPS.
         assert_eq!(Opts::parse("codec=pyrowave\nbanda=500").mbps, 500);
         assert_eq!(Opts::parse("banda=9000").mbps, MAX_MBPS);
@@ -631,15 +739,15 @@ mod tests {
     #[test]
     fn own_settings_per_client() {
         let all = Opts { codec: "av1".into(), guests: 2, name: "Sala".into(), ..Opts::default() };
-        let own = Opts { codec: "pyrowave".into(), guests: 4, name: "Outro".into(), sound_out: "x".into(), ..Opts::default() };
-        // Só as opções por aparelho passam por cima; nome e pessoas ficam os de todos.
+        let own = Opts { codec: "pyrowave".into(), guests: 4, name: "Outro".into(), pad_mode: "jogo".into(), sound_out: "x".into(), ..Opts::default() };
+        // Só as opções por aparelho passam por cima; nome, pessoas e modo de controle ficam os de todos.
         let own_text: String = own.text().lines().filter(|l| l.split_once('=').is_some_and(|(k, _)| PER_CLIENT.contains(&k))).map(|l| format!("{l}\n")).collect();
         let got = Opts::parse(&Opts::merge(&all.text(), &own_text));
         assert_eq!(got.codec, "pyrowave");
         assert_eq!(got.sound_out, "x");
-        assert_eq!((got.guests, got.name.as_str()), (2, "Sala"));
+        assert_eq!((got.guests, got.name.as_str(), got.pad_mode.as_str()), (2, "Sala", "sempre"));
         // Linhas de fora da lista são ignoradas.
-        assert_eq!(Opts::parse(&Opts::merge(&all.text(), "pessoas=1\nnome=X\n")), all);
+        assert_eq!(Opts::parse(&Opts::merge(&all.text(), "pessoas=1\nnome=X\ncontroles_modo=jogo\n")), all);
     }
 
     #[test]
@@ -680,9 +788,66 @@ som_programa=\nsem_chamadas=1\num_por_vez=1\nhost_primeiro=1\ngpu=NVIDIA GeForce
     fn what_restarts_the_video() {
         let o = Opts::default();
         // Ritmo, som, mouse e teclado mudam sem recomeçar.
-        assert!(!o.video_differs(&Opts { no_calls: false, sound_app: "game.exe".into(), one_at_a_time: false, host_first: false, guests: 2, ..Opts::default() }));
+        assert!(!o.video_differs(&Opts { no_calls: false, sound_app: "game.exe".into(), one_at_a_time: false, host_first: false, guests: 2, pad_mode: "jogo".into(), ..Opts::default() }));
         for v in [Opts { fps: 30, ..Opts::default() }, Opts { mbps: 80, ..Opts::default() }, Opts { priority: 2, ..Opts::default() }, Opts { gpu: "Outra".into(), ..Opts::default() }, Opts { monitor: 1, ..Opts::default() }, Opts { window: (7, 8), ..Opts::default() }] {
             assert!(o.video_differs(&v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn host_mic_defaults_overrides_and_clear() {
+        assert!(Opts::default().sound_in.is_empty());
+        // Override por aparelho: padrao -> "" e "" -> padrao.
+        let global_on = Opts { sound_in: MIC_DEFAULT.into(), ..Opts::default() };
+        let own_off = Opts { sound_in: String::new(), ..global_on.clone() };
+        let own_off_txt = own_off.own_text(&global_on);
+        assert_eq!(own_off_txt, "som_entrada=\n");
+        assert_eq!(Opts::parse(&Opts::merge(&global_on.text(), &own_off_txt)).sound_in, "");
+
+        let global_off = Opts::default();
+        let own_on = Opts { sound_in: MIC_DEFAULT.into(), ..global_off.clone() };
+        let own_on_txt = own_on.own_text(&global_off);
+        assert_eq!(own_on_txt, "som_entrada=padrao\n");
+        assert_eq!(Opts::parse(&Opts::merge(&global_off.text(), &own_on_txt)).sound_in, MIC_DEFAULT);
+
+        // Limpeza completa em pasta temporária (global + aparelho com configuração própria).
+        let dir = std::env::temp_dir().join(format!("prisma-mic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("opcoes-cliente");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut all = Opts { sound_in: MIC_DEFAULT.into(), ..Opts::default() };
+        crate::config::write_safe(&dir.join("opcoes.txt"), all.text()).unwrap();
+        let dev_a = "aabbccddeeff";
+        let dev_b = "112233445566";
+        crate::config::write_safe(&sub.join(format!("{dev_a}.txt")), "som_entrada=padrao\ncodec=av1\n").unwrap();
+        crate::config::write_safe(&sub.join(format!("{dev_b}.txt")), "som_entrada=\n").unwrap();
+        let ids = vec![dev_a.to_string(), dev_b.to_string()];
+        assert_eq!(Opts::host_mic_active_in(&dir, &all, &ids), (true, true));
+        assert_eq!(Opts::host_mic_active_in(&dir, &Opts::default(), &ids), (false, true));
+
+        Opts::clear_host_mic_in(&dir, &mut all, &ids).unwrap();
+        assert_eq!(all.sound_in, "");
+        assert_eq!(Opts::host_mic_active_in(&dir, &all, &ids), (false, false));
+        let disk_all = Opts::parse(&std::fs::read_to_string(dir.join("opcoes.txt")).unwrap());
+        assert_eq!(disk_all.sound_in, "");
+        let a_merged = Opts::parse(&Opts::merge(&disk_all.text(), &std::fs::read_to_string(sub.join(format!("{dev_a}.txt"))).unwrap()));
+        assert_eq!(a_merged.sound_in, "");
+        assert_eq!(a_merged.codec, "av1");
+
+        // Falha ao gravar preserva `all` em memória (sem esconder aviso falso na UI).
+        all.sound_in = MIC_DEFAULT.into();
+        let op_path = dir.join("opcoes.txt");
+        let mut ro = std::fs::metadata(&op_path).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(&op_path, ro).unwrap();
+        assert!(Opts::clear_host_mic_in(&dir, &mut all, &ids).is_err());
+        assert_eq!(all.sound_in, MIC_DEFAULT);
+        let mut rw = std::fs::metadata(&op_path).unwrap().permissions();
+        rw.set_readonly(false);
+        std::fs::set_permissions(&op_path, rw).unwrap();
+
+        Opts::save_games_in(&dir, &["GameA.exe".into(), "gamea.exe".into(), " GameB.exe ".into()]);
+        assert_eq!(Opts::load_games_in(&dir), vec!["GameA.exe", "GameB.exe"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

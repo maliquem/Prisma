@@ -287,6 +287,25 @@ pub fn in_library(path: &str) -> bool {
     LIBRARIES.iter().any(|l| low.contains(l))
 }
 
+/// O programa é um jogo: está na lista explícita ou (sem ser navegador, player ou apoio) está em
+/// tela cheia ou dentro de uma pasta de biblioteca de jogos.
+pub fn is_game(exe: &str, path: &str, covers_monitor: bool, extra_games: &[String]) -> bool {
+    extra_games.iter().any(|g| g.eq_ignore_ascii_case(exe))
+        || (!not_game(exe) && (covers_monitor || in_library(path)))
+}
+
+/// O programa da janela em primeiro plano agora é um jogo?
+pub fn foreground_is_game(extra_games: &[String]) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() || fg == unsafe { GetShellWindow() } {
+        return false;
+    }
+    let pid = procs::window_pid(fg);
+    let Some(path) = procs::image_path(pid) else { return false };
+    let exe = procs::exe_name(&path);
+    is_game(&exe, &path, fullscreen::covers_monitor(fg), extra_games)
+}
+
 pub enum Event {
     None,
     Enter { game: Option<String> },
@@ -456,5 +475,16 @@ mod tests {
         d.unhint(10);
         assert!(!d.hinted(10, "x.exe"));
         assert!(!d.hinted(99, "launcher.exe"));
+    }
+
+    #[test]
+    fn is_game_checks_explicit_list_library_fullscreen_and_not_games() {
+        let extra = vec!["mygame.exe".to_string()];
+        assert!(is_game("MyGame.exe", r"C:\Games\MyGame.exe", false, &extra));
+        assert!(is_game("hades.exe", r"D:\Steam\steamapps\common\Hades\hades.exe", false, &[]));
+        assert!(is_game("indie.exe", r"C:\indie.exe", true, &[]));
+        assert!(!is_game("indie.exe", r"C:\indie.exe", false, &[]));
+        assert!(!is_game("chrome.exe", r"C:\Program Files\Chrome\chrome.exe", true, &[]));
+        assert!(!is_game("prisma.exe", r"D:\steamapps\common\prisma.exe", true, &[]));
     }
 }

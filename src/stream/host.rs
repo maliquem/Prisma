@@ -143,6 +143,9 @@ struct Room {
     /// O jogo em primeiro plano tem anti-cheat: os controles virtuais saem.
     anti_cheat: bool,
     checked: Instant,
+    /// Modo "Só quando houver um jogo": fora de jogo os controles virtuais ficam desconectados.
+    no_game: bool,
+    game_checked: Instant,
     /// A área de transferência do host, aberta quando entra alguém com a permissão `COPY`.
     clip: Option<super::clip::Clip>,
     clip_id: u16,
@@ -490,9 +493,144 @@ fn write_room(names: &str) {
     }
 }
 
-/// Os controles virtuais ligados agora, para a aba Controles: pessoa, controle dela, jogador, parado.
+/// Os controles virtuais ligados agora, para a aba Controles e bloqueio do modo Desktop:
+/// pessoa, controle dela, jogador, parado, slot XInput (255 sem slot) e se tem Mouse/Teclado.
 pub fn pads_path() -> std::path::PathBuf {
     super::dir().join("controles.txt")
+}
+
+fn format_pads(room: &Room) -> String {
+    let mut list = String::new();
+    let mut k = 0;
+    for g in &room.guests {
+        let kbm = ((g.perms & (MOUSE | KEYBOARD)) != 0) as u8;
+        for (i, p) in g.pads.iter().enumerate() {
+            if let Some(s) = p {
+                let slot = s.dev.slot().unwrap_or(255);
+                list += &format!("{}\t{}\t{}\t{}\t{slot}\t{kbm}\n", g.name, i + 1, s.player(k), s.idle as u8);
+                k += 1;
+            }
+        }
+    }
+    list
+}
+
+fn write_pads(room: &Room) {
+    let _ = std::fs::write(pads_path(), format_pads(room));
+    invalidate_share_pad_masks();
+}
+
+/// Linhas de `controles.txt` (aceita 4 ou 6 colunas): pessoa, número do controle, jogador, parado.
+#[cfg_attr(not(feature = "stream"), allow(dead_code))]
+pub fn parse_pads_lines(s: &str) -> Vec<(&str, &str, &str, &str)> {
+    s.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            Some((f.next()?, f.next()?, f.next()?, f.next()?))
+        })
+        .collect()
+}
+
+/// Máscaras de slots XInput (`0..4`) lidas de `controles.txt`: `(share_slots, share_no_kbm)`.
+pub(crate) fn parse_pad_masks(s: &str) -> (u8, u8) {
+    let (mut slots, mut no_kbm) = (0u8, 0u8);
+    for line in s.lines() {
+        let mut f = line.split('\t');
+        let (Some(_), Some(_), Some(_), Some(_), Some(slot), Some(kbm)) = (f.next(), f.next(), f.next(), f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(slot) = slot.trim().parse::<u8>() else { continue };
+        if slot >= 4 {
+            continue;
+        }
+        let bit = 1u8 << slot;
+        slots |= bit;
+        if kbm.trim() == "0" {
+            no_kbm |= bit;
+        }
+    }
+    (slots, no_kbm)
+}
+
+pub(crate) fn pad_plug_path() -> std::path::PathBuf {
+    super::dir().join("plugando.txt")
+}
+
+struct PadPlugGuard(Option<std::path::PathBuf>);
+
+impl Drop for PadPlugGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+            invalidate_share_pad_masks();
+        }
+    }
+}
+
+fn stamp_of(p: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+type MaskStamp = [Option<(u64, std::time::SystemTime)>; 6];
+
+fn mask_stamp(u: &std::path::Path, s: &std::path::Path) -> MaskStamp {
+    [
+        stamp_of(&u.join("sala.txt")),
+        stamp_of(&u.join("controles.txt")),
+        stamp_of(&u.join("plugando.txt")),
+        stamp_of(&s.join("sala.txt")),
+        stamp_of(&s.join("controles.txt")),
+        stamp_of(&s.join("plugando.txt")),
+    ]
+}
+
+pub(crate) fn read_pad_masks_in(dirs: &[&std::path::Path]) -> (u8, u8, bool) {
+    let (mut slots, mut no_kbm, mut plugging) = (0u8, 0u8, false);
+    for d in dirs {
+        let has_room = std::fs::read_to_string(d.join("sala.txt")).is_ok_and(|s| !s.trim().is_empty());
+        if !has_room {
+            continue;
+        }
+        if std::fs::metadata(d.join("plugando.txt"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|e| e < Duration::from_secs(3))
+        {
+            plugging = true;
+        }
+        let Ok(text) = std::fs::read_to_string(d.join("controles.txt")) else { continue };
+        let (a, b) = parse_pad_masks(&text);
+        slots |= a;
+        no_kbm |= b;
+    }
+    (slots, no_kbm, plugging)
+}
+
+static SHARE_PADS_CACHE: Mutex<Option<(Instant, MaskStamp, (u8, u8, bool))>> = Mutex::new(None);
+
+pub fn invalidate_share_pad_masks() {
+    *SHARE_PADS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Máscaras de slots XInput virtuais abertos pelo Compartilhar em `user_dir()` ou `service_dir()`,
+/// com invalidação imediata quando `sala.txt`, `controles.txt` ou `plugando.txt` mudam:
+/// `(share_slots, share_no_kbm, plugging)`.
+pub fn share_pad_masks() -> (u8, u8, bool) {
+    let (u, s) = (super::user_dir(), super::service_dir());
+    let stamp = mask_stamp(u.as_path(), s.as_path());
+    {
+        let g = SHARE_PADS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, prev, v)) = &*g {
+            if *prev == stamp && at.elapsed() < Duration::from_millis(200) {
+                return *v;
+            }
+        }
+    }
+    let v = read_pad_masks_in(&[u.as_path(), s.as_path()]);
+    *SHARE_PADS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), stamp, v));
+    v
 }
 
 /// Tecla de emergência do host: Ctrl+Alt+Shift+Q desconecta todo mundo na hora, fechando o
@@ -573,19 +711,26 @@ pub(super) fn serve(d: &D3d, first: Joiner, joins: Option<&mpsc::Receiver<Joiner
     let _hdr = HdrOff::new(&first.hello);
     let h = &first.hello;
     let _virtual = crate::sys::vdd::Virtual::for_monitor(room_opts().monitor, h.w, h.h, h.hz, h.flags & SEES_HDR != 0);
-    let mut room = Room { guests: vec![Guest::new(first)], bridge: None, bridge_err: None, anti_cheat: false, checked: Instant::now() - Duration::from_secs(10), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax::new() };
+    let mut room = Room { guests: vec![Guest::new(first)], bridge: None, bridge_err: None, anti_cheat: false, checked: Instant::now() - Duration::from_secs(10), no_game: false, game_checked: Instant::now() - Duration::from_secs(10), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax::new() };
     let g = &room.guests[0];
     eprintln!("chegou «{}»: tela {}x{} a {} Hz, {} ({})", g.name, g.hello.w, g.hello.h, g.hello.hz, perms_text(g.perms), g.link.route());
     loop {
         match unsafe { session(d, &mut room, joins) } {
             Ok(End::Gone) => {
                 write_room("");
+                let _ = std::fs::write(pads_path(), "");
+                let _ = std::fs::remove_file(pad_plug_path());
+                invalidate_share_pad_masks();
                 eprintln!("todo mundo saiu");
                 return None;
             }
             Ok(End::Again) => {}
             Ok(End::Stranger(h, from)) => return Some((h, from)),
             Err(e) => {
+                write_room("");
+                let _ = std::fs::write(pads_path(), "");
+                let _ = std::fs::remove_file(pad_plug_path());
+                invalidate_share_pad_masks();
                 eprintln!("a sessão parou: {e:?}");
                 return None;
             }
@@ -804,7 +949,11 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
                         let _ = s.client.Stop();
                     }
                     m.clear();
-                    if !want_mic.is_empty() {
+                    if want_mic.is_empty() {
+                        if mic_from.as_ref().is_some_and(|old| !old.is_empty()) {
+                            eprintln!("microfone do host desligado");
+                        }
+                    } else {
                         let id = if want_mic == super::MIC_DEFAULT { "" } else { want_mic.as_str() };
                         let name = if id.is_empty() { "a entrada padrão".to_string() } else { format!("«{}»", device_name(id, true)) };
                         match sound::open_on(id, windows::Win32::Media::Audio::eCapture, false) {
@@ -851,6 +1000,10 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
         if let Some(s) = src {
             let _ = s.client.Stop();
         }
+        if let Some(s) = mic.take() {
+            let _ = s.client.Stop();
+        }
+        m.clear();
     }
     if let Ok(t) = chooser {
         let _ = t.join();
@@ -1336,33 +1489,39 @@ struct PadMsg {
 }
 
 /// Liga, atualiza ou solta o controle virtual de um controle de quem assiste.
-fn pad_msg(room: &mut Room, m: PadMsg, out: &mut Vec<u8>) {
+/// Devolve `true` quando um controle virtual entrou ou saiu (para atualizar `controles.txt`).
+fn pad_msg(room: &mut Room, m: PadMsg, out: &mut Vec<u8>) -> bool {
     let i = m.pad as usize;
     if i >= PADS {
-        return;
+        return false;
     }
-    let refuse = |room: &mut Room, why: u8, out: &mut Vec<u8>| {
+    let refuse = |room: &mut Room, why: u8, out: &mut Vec<u8>| -> bool {
         let g = &mut room.guests[m.guest];
-        g.pads[i] = None;
+        let dropped = g.pads[i].take().is_some();
         if g.refused[i] != why {
             g.refused[i] = why;
             eprintln!("controle {} de «{}» recusado: {}", i + 1, g.name, pad_why(why));
             g.send(&Msg::PadInfo { pad: m.pad, player: 0, slot: 255, why }, out);
         }
+        dropped
     };
     if !m.on {
         let g = &mut room.guests[m.guest];
-        if g.pads[i].take().is_some() {
+        let dropped = g.pads[i].take().is_some();
+        if dropped {
             eprintln!("controle {} de «{}» saiu", i + 1, g.name);
         }
         g.refused[i] = PAD_OK;
-        return;
+        return dropped;
     }
     if room.guests[m.guest].perms & PAD == 0 {
         return refuse(room, PAD_NO_PERMISSION, out);
     }
     if room.anti_cheat {
         return refuse(room, PAD_ANTI_CHEAT, out);
+    }
+    if room.no_game {
+        return refuse(room, PAD_NO_GAME, out);
     }
     // No mesmo PC, quem assiste também enxerga os controles virtuais daqui: um deles voltando
     // viraria outro controle, sem fim.
@@ -1376,13 +1535,22 @@ fn pad_msg(room: &mut Room, m: PadMsg, out: &mut Vec<u8>) {
             s.idle = false;
             if !s.dev.update(&m.state) {
                 room.guests[m.guest].pads[i] = None;
+                return true;
             }
         }
-        return;
+        return false;
     }
     if room.pads() >= MAX_PADS {
         return refuse(room, PAD_FULL, out);
     }
+    let _plug_guard = if cfg!(not(test)) {
+        let p = pad_plug_path();
+        let _ = std::fs::write(&p, "1");
+        invalidate_share_pad_masks();
+        PadPlugGuard(Some(p))
+    } else {
+        PadPlugGuard(None)
+    };
     let dev = match room.bridge().and_then(|b| b.plug()) {
         Ok(d) => d,
         Err(e) => {
@@ -1401,10 +1569,59 @@ fn pad_msg(room: &mut Room, m: PadMsg, out: &mut Vec<u8>) {
     g.refused[i] = PAD_OK;
     g.send(&Msg::PadInfo { pad: m.pad, player, slot: s.dev.slot().unwrap_or(255), why: PAD_OK }, out);
     g.pads[i] = Some(s);
+    if cfg!(not(test)) {
+        write_pads(room);
+    }
+    true
 }
 
-/// Vibração, controles parados e o aviso de vaga repetido de tempos em tempos.
-fn pads_tick(room: &mut Room, out: &mut Vec<u8>, repeat_info: bool) {
+fn unplug_guest_pads(g: &mut Guest, why: u8, out: &mut Vec<u8>) -> bool {
+    let mut dirty = false;
+    for i in 0..PADS {
+        if g.pads[i].take().is_some() {
+            dirty = true;
+            g.refused[i] = why;
+            g.send(&Msg::PadInfo { pad: i as u8, player: 0, slot: 255, why }, out);
+        }
+    }
+    dirty
+}
+
+fn unplug_all_pads(room: &mut Room, why: u8, out: &mut Vec<u8>) -> bool {
+    let mut dirty = false;
+    for g in &mut room.guests {
+        dirty |= unplug_guest_pads(g, why, out);
+    }
+    dirty
+}
+
+fn clear_pad_refusal(room: &mut Room, why: u8) {
+    for g in &mut room.guests {
+        for r in &mut g.refused {
+            if *r == why {
+                *r = PAD_OK;
+            }
+        }
+    }
+}
+
+/// Vibração, controles parados, modo jogo e o aviso de vaga repetido de tempos em tempos.
+fn pads_tick(room: &mut Room, game_only: bool, out: &mut Vec<u8>, repeat_info: bool) {
+    pads_tick_with(
+        room,
+        game_only,
+        || {
+            let mut games = crate::sys::remap::games();
+            games.extend(super::Opts::load_games());
+            crate::sys::power::foreground_is_game(&games)
+        },
+        out,
+        repeat_info,
+    );
+}
+
+fn pads_tick_with(room: &mut Room, game_only: bool, game_fn: impl FnOnce() -> bool, out: &mut Vec<u8>, repeat_info: bool) {
+    let mut dirty = false;
     // Jogo com anti-cheat em primeiro plano: os controles virtuais saem do Windows.
     if room.checked.elapsed() > Duration::from_secs(2) {
         room.checked = Instant::now();
@@ -1413,20 +1630,30 @@ fn pads_tick(room: &mut Room, out: &mut Vec<u8>, repeat_info: bool) {
             room.anti_cheat = ac;
             if ac {
                 eprintln!("controles: o jogo em primeiro plano tem anti-cheat; os controles virtuais saíram");
-                for g in &mut room.guests {
-                    for (i, p) in g.pads.iter_mut().enumerate() {
-                        if p.take().is_some() {
-                            g.refused[i] = PAD_ANTI_CHEAT;
-                            write(out, &Msg::PadInfo { pad: i as u8, player: 0, slot: 255, why: PAD_ANTI_CHEAT });
-                            g.link.send(out);
-                        }
-                    }
-                }
+                dirty |= unplug_all_pads(room, PAD_ANTI_CHEAT, out);
             } else {
                 eprintln!("controles: anti-cheat fora do primeiro plano; os controles voltam no próximo toque");
-                for g in &mut room.guests {
-                    g.refused = [PAD_OK; PADS];
-                }
+                clear_pad_refusal(room, PAD_ANTI_CHEAT);
+            }
+        }
+    }
+    if !game_only {
+        if room.no_game {
+            room.no_game = false;
+            eprintln!("controles: sempre conectados (não espera mais por um jogo)");
+            clear_pad_refusal(room, PAD_NO_GAME);
+        }
+    } else if room.game_checked.elapsed() >= Duration::from_secs(1) {
+        room.game_checked = Instant::now();
+        let no_game = !game_fn();
+        if no_game != room.no_game {
+            room.no_game = no_game;
+            if no_game {
+                eprintln!("controles: nenhum jogo em foco; os controles virtuais saíram");
+                dirty |= unplug_all_pads(room, PAD_NO_GAME, out);
+            } else {
+                eprintln!("controles: jogo em primeiro plano; os controles voltam no próximo toque");
+                clear_pad_refusal(room, PAD_NO_GAME);
             }
         }
     }
@@ -1452,19 +1679,8 @@ fn pads_tick(room: &mut Room, out: &mut Vec<u8>, repeat_info: bool) {
             }
         }
     }
-    if repeat_info {
-        let mut list = String::new();
-        let mut k = 0;
-        for g in &room.guests {
-            for (i, p) in g.pads.iter().enumerate() {
-                if let Some(s) = p {
-                    list += &format!("{}	{}	{}	{}
-", g.name, i + 1, s.player(k), s.idle as u8);
-                    k += 1;
-                }
-            }
-        }
-        let _ = std::fs::write(pads_path(), list);
+    if dirty || repeat_info {
+        write_pads(room);
     }
 }
 
@@ -2028,6 +2244,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                 room_names = names;
             }
             // O que a página pediu: desconectar alguém ou mudar o acesso na hora.
+            let mut perms_pads_dirty = false;
             for (cmd, key, perms) in take_commands() {
                 let Some(g) = room.guests.iter_mut().find(|g| g.key() == key) else { continue };
                 match (cmd.as_str(), perms) {
@@ -2039,9 +2256,13 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                         g.gone = true;
                     }
                     ("acesso", Some(p)) if p != g.perms => {
+                        let old = g.perms;
                         eprintln!("«{}» agora: {}", g.name, perms_text(p));
                         super::notice("Acesso de «{}» mudou na hora", &g.name);
                         g.perms = p;
+                        if p & PAD == 0 {
+                            perms_pads_dirty |= unplug_guest_pads(g, PAD_NO_PERMISSION, &mut out);
+                        }
                         if let Some(inj) = &mut g.input {
                             inj.release();
                         }
@@ -2049,9 +2270,15 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                         g.link.send(&infos[p as usize]);
                         *audio_links.lock().unwrap() = hearing(&room.guests);
                         room_count = usize::MAX;
+                        if (old ^ p) & (PAD | MOUSE | KEYBOARD) != 0 {
+                            perms_pads_dirty = true;
+                        }
                     }
                     _ => {}
                 }
+            }
+            if perms_pads_dirty {
+                write_pads(room);
             }
             // O ritmo segue o que pede quem lidera a sala, sem recomeçar o vídeo.
             if constant != asks_constant(&room.guests) {
@@ -2073,6 +2300,9 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                     if let Some(inj) = &mut g.input {
                         inj.rules(&fresh);
                     }
+                }
+                if fresh.pad_mode != opts.pad_mode && fresh.pad_mode == "jogo" {
+                    room.game_checked = Instant::now() - Duration::from_secs(10);
                 }
                 opts = fresh;
             }
@@ -2356,16 +2586,20 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             let _ = enc.set_bitrate(want);
             applied = want;
         }
-        for m in pad_msgs.drain(..) {
-            pad_msg(room, m, &mut out);
-        }
         let repeat = info_tick.elapsed() > Duration::from_secs(2);
         if repeat {
             info_tick = Instant::now();
         }
-        pads_tick(room, &mut out, repeat);
+        pads_tick(room, opts.pad_mode == "jogo", &mut out, repeat);
+        let mut pads_dirty = false;
+        for m in pad_msgs.drain(..) {
+            pads_dirty |= pad_msg(room, m, &mut out);
+        }
         if room.guests.iter().any(|g| g.gone) {
             for g in room.guests.iter_mut().filter(|g| g.gone) {
+                if g.pads.iter().any(Option::is_some) {
+                    pads_dirty = true;
+                }
                 if let Some(inj) = &mut g.input {
                     inj.release();
                 }
@@ -2375,8 +2609,12 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             rates.retain(|k, _| room.guests.iter().any(|g| g.key() == k));
             *audio_links.lock().unwrap() = hearing(&room.guests);
             if room.guests.is_empty() {
+                write_pads(room);
                 break;
             }
+        }
+        if pads_dirty {
+            write_pads(room);
         }
 
         let mut changed = false;
@@ -2709,7 +2947,7 @@ mod tests {
 
     fn room(guests: Vec<Guest>) -> (Room, super::super::pads::FakeLog) {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let r = Room { guests, bridge: Some(Bridge::fake(log.clone())), bridge_err: None, anti_cheat: false, checked: Instant::now(), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax(false) };
+        let r = Room { guests, bridge: Some(Bridge::fake(log.clone())), bridge_err: None, anti_cheat: false, checked: Instant::now(), no_game: false, game_checked: Instant::now() - Duration::from_secs(10), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax(false) };
         (r, log)
     }
 
@@ -2825,5 +3063,80 @@ mod tests {
         assert!(shareable(Some(r"C:\Windows\notepad.exe"), own));
         // Sem acesso ao caminho (programa elevado): fica na lista.
         assert!(shareable(None, own));
+    }
+
+    #[test]
+    fn pads_file_formats_6_cols_and_parses_4_or_6_cols() {
+        let (g1, _) = guest(PAD, false);
+        let (g2, _) = guest(PAD | MOUSE, false);
+        let (mut r, _) = room(vec![g1, g2]);
+        let mut out = Vec::new();
+        assert!(pad_msg(&mut r, msg(0, 0, 1, 0), &mut out));
+        assert!(pad_msg(&mut r, msg(1, 0, 1, 0), &mut out));
+        let formatted = format_pads(&r);
+        let six = parse_pads_lines(&formatted);
+        assert_eq!(six.len(), 2);
+        assert_eq!(six[0], ("teste", "1", "1", "0"));
+        assert_eq!(parse_pad_masks(&formatted), (0b11, 0b01));
+
+        // Aceita também linhas legadas com 4 colunas sem quebrar a listagem.
+        let legacy = "Ana\t1\t1\t0\nBeto\t2\t2\t1\n";
+        assert_eq!(parse_pads_lines(legacy), vec![("Ana", "1", "1", "0"), ("Beto", "2", "2", "1")]);
+        assert_eq!(parse_pad_masks(legacy), (0, 0));
+    }
+
+    #[test]
+    fn read_pad_masks_ignores_closed_room_and_combines_dirs() {
+        let base = std::env::temp_dir().join(format!("prisma-pad-masks-{}", std::process::id()));
+        let d_closed = base.join("closed");
+        let d_user = base.join("user");
+        let d_svc = base.join("svc");
+        let _ = std::fs::create_dir_all(&d_closed);
+        let _ = std::fs::create_dir_all(&d_user);
+        let _ = std::fs::create_dir_all(&d_svc);
+        // Sala vazia/fechada: ignora controles.txt e plugando.txt velhos.
+        std::fs::write(d_closed.join("sala.txt"), "  \n").unwrap();
+        std::fs::write(d_closed.join("controles.txt"), "Old\t1\t1\t0\t0\t0\n").unwrap();
+        std::fs::write(d_closed.join("plugando.txt"), "1").unwrap();
+        // Sala aberta do usuário: slot 1 sem mouse/teclado; serviço: slot 2 com mouse/teclado.
+        std::fs::write(d_user.join("sala.txt"), "k1\t2\tdireto\tAna\n").unwrap();
+        std::fs::write(d_user.join("controles.txt"), "Ana\t1\t1\t0\t1\t0\n").unwrap();
+        std::fs::write(d_svc.join("sala.txt"), "k2\t7\tdireto\tBeto\n").unwrap();
+        std::fs::write(d_svc.join("controles.txt"), "Beto\t1\t2\t0\t2\t1\n").unwrap();
+
+        assert_eq!(read_pad_masks_in(&[&d_closed, &d_user, &d_svc]), (0b0110, 0b0010, false));
+        std::fs::write(d_svc.join("plugando.txt"), "1").unwrap();
+        assert_eq!(read_pad_masks_in(&[&d_closed, &d_user, &d_svc]), (0b0110, 0b0010, true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn game_only_mode_disconnects_and_reconnects_pads() {
+        let (g, l) = guest(PAD, false);
+        let (mut r, _) = room(vec![g]);
+        let mut out = Vec::new();
+        // Jogo aberto -> controle conecta normal.
+        pads_tick_with(&mut r, true, || true, &mut out, false);
+        assert!(pad_msg(&mut r, msg(0, 0, 1, 0x1000), &mut out));
+        assert_eq!(r.pads(), 1);
+        // Jogo fecha -> desconecta na hora com PAD_NO_GAME e recusa novo pedido.
+        r.game_checked = Instant::now() - Duration::from_secs(2);
+        pads_tick_with(&mut r, true, || false, &mut out, false);
+        assert_eq!(r.pads(), 0);
+        assert!(!pad_msg(&mut r, msg(0, 0, 2, 0x1000), &mut out));
+        assert_eq!(r.pads(), 0);
+        // Jogo abre de novo -> limpa a recusa e o próximo pacote religa.
+        r.game_checked = Instant::now() - Duration::from_secs(2);
+        pads_tick_with(&mut r, true, || true, &mut out, false);
+        assert!(pad_msg(&mut r, msg(0, 0, 3, 0x1000), &mut out));
+        assert_eq!(r.pads(), 1);
+        assert_eq!(infos(&l), vec![(0, 1, PAD_OK), (0, 0, PAD_NO_GAME), (0, 2, PAD_OK)]);
+        // Modo "sempre" ligado enquanto não há jogo -> limpa no_game e aceita controle.
+        r.game_checked = Instant::now() - Duration::from_secs(2);
+        pads_tick_with(&mut r, true, || false, &mut out, false);
+        assert_eq!(r.pads(), 0);
+        pads_tick_with(&mut r, false, || false, &mut out, false);
+        assert!(pad_msg(&mut r, msg(0, 0, 4, 0x1000), &mut out));
+        assert_eq!(r.pads(), 1);
     }
 }
