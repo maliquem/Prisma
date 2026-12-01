@@ -204,6 +204,43 @@ fn is_save_request(req: &Request) -> bool {
     )
 }
 
+fn save_if_off(req: &Request) -> Option<Reply> {
+    (is_save_request(req) && !BACKUP_ON.load(Ordering::Relaxed)).then(|| Reply::Failed {
+        code: code::NOT_SUPPORTED.into(),
+        reason: crate::i18n::tr("A função Backup está desligada").into_owned(),
+    })
+}
+
+fn option_page(opt: &OptionValue) -> Option<Page> {
+    match opt {
+        OptionValue::FpsLimit(_) | OptionValue::Meter(_) => Some(Page::Meter),
+        OptionValue::AutoHdr(_) | OptionValue::HdrMode(_) | OptionValue::NativeHdr(_) | OptionValue::HdrOnLaunch(_) => Some(Page::Hdr),
+        OptionValue::Shaders(_) | OptionValue::ShaderPreset(_) => Some(Page::Shaders),
+        OptionValue::AudioOut(_) | OptionValue::AudioIn(_) | OptionValue::Volume(_) | OptionValue::EqProfile(_) => Some(Page::Volume),
+        OptionValue::ShareMode(_) => Some(Page::Share),
+        OptionValue::Replay(_) => Some(Page::Capture),
+        OptionValue::Fullscreenizer(_) => Some(Page::Fullscreen),
+        OptionValue::Optimize(_) => Some(Page::Optimize),
+        OptionValue::Unknown(_) => None,
+    }
+}
+
+fn req_page(req: &Request) -> Option<Page> {
+    match req {
+        Request::SaveReplay | Request::WindowShot { .. } | Request::RecordScreen | Request::RecordWindow { .. } => Some(Page::Capture),
+        Request::ShareInvite { .. } | Request::ShareInviteForGame { .. } | Request::ShareInviteCancel { .. } => Some(Page::Share),
+        Request::MeterView { .. } => Some(Page::Meter),
+        Request::SetPadProfile { .. } | Request::PadStop { .. } | Request::PadMap { .. } | Request::PadBridge { .. } | Request::Keyboard { .. } => Some(Page::Controllers),
+        Request::SetPowerPlan { .. } => Some(Page::Energy),
+        Request::Fullscreen { .. } => Some(Page::Fullscreen),
+        Request::Volume { .. } => Some(Page::Volume),
+        Request::Hdr { .. } | Request::LaunchGame { .. } => Some(Page::Hdr),
+        Request::NvidiaCatalog | Request::NvidiaGet { .. } | Request::NvidiaSet { .. } => Some(Page::Nvidia),
+        Request::SetOption { option, .. } => option_page(option),
+        _ => None,
+    }
+}
+
 /// Jogos abertos pelo launcher (`GameStarted`): o processo e o nome que o launcher mostra.
 static GAMES: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 
@@ -331,16 +368,11 @@ fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, ended: fn()) {
                 return Some(Reply::Done);
             }
             // Saves: o trabalho com o Drive roda na thread dos saves; a janela não entra.
-            if is_save_request(&req) {
-                if !BACKUP_ON.load(Ordering::Relaxed) {
-                    return Some(Reply::Failed {
-                        code: code::NOT_SUPPORTED.into(),
-                        reason: crate::i18n::tr("A função Backup está desligada").into_owned(),
-                    });
-                }
-                if let Some(r) = crate::backup::saves::answer(&req) {
-                    return Some(r);
-                }
+            if let Some(r) = save_if_off(&req) {
+                return Some(r);
+            }
+            if let Some(r) = crate::backup::saves::answer(&req) {
+                return Some(r);
             }
             let wait = wait_of(&req);
             let (tx, rx) = sync_channel(1);
@@ -463,6 +495,9 @@ fn drain_with(mut f: impl FnMut(Request) -> Outcome) {
 
 impl App {
     pub(crate) fn on_link(&mut self, req: Request) -> Outcome {
+        if req_page(&req).is_some_and(|p| !self.on(p)) {
+            return fail(code::NOT_SUPPORTED, "Esta função está desligada no Prisma");
+        }
         match req {
             Request::OpenPage { page } => {
                 let page = match page {
@@ -477,6 +512,9 @@ impl App {
                     LinkPage::Controllers => Page::Controllers,
                     _ => return Outcome::Done,
                 };
+                if !self.on(page) {
+                    return Outcome::Done;
+                }
                 self.go(page);
                 self.show_main();
                 Outcome::Done
@@ -1540,5 +1578,19 @@ mod tests {
         let r = wait_invite(&p, Duration::from_secs(20), || false);
         let _ = std::fs::remove_file(&p);
         assert_eq!(r, code_reply());
+    }
+
+    #[test]
+    fn backup_off_blocks_save_requests_and_maps_pages() {
+        let req = Request::SaveStatus { job: 1 };
+        assert!(save_if_off(&req).is_none());
+        set_backup_on(false);
+        let blocked = save_if_off(&req);
+        set_backup_on(true);
+        assert!(matches!(blocked, Some(Reply::Failed { ref code, .. }) if code == code::NOT_SUPPORTED));
+        assert_eq!(req_page(&Request::WindowShot { pid: 1 }), Some(Page::Capture));
+        assert_eq!(req_page(&Request::SetPowerPlan { id: String::new() }), Some(Page::Energy));
+        assert_eq!(req_page(&Request::SetOption { exe: "g.exe".into(), pid: 1, option: OptionValue::Shaders(true) }), Some(Page::Shaders));
+        assert_eq!(req_page(&Request::Controllers), None);
     }
 }

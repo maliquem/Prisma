@@ -2172,6 +2172,10 @@ pub fn set_enabled(on: bool) {
     let was = ON.swap(on, Ordering::Relaxed);
     if !on {
         super::macros::stop_all();
+        if super::macros::recording() {
+            let _ = super::macros::record_stop();
+        }
+        super::radial::close();
         let acts = {
             let mut g = RUN.lock().unwrap();
             if let Some(r) = g.as_mut() {
@@ -2252,9 +2256,9 @@ pub fn preview_trig(t: Option<[Trig; 2]>) {
     NEXT.lock().unwrap().1 = t;
 }
 
-/// Háptico do perfil que o controle `key` usa. A parada de emergência desliga.
+/// Háptico do perfil que o controle `key` usa. A parada de emergência ou função desligada desliga.
 pub fn haptic(key: &str) -> Haptic {
-    if STOPPED.load(Ordering::Relaxed) {
+    if STOPPED.load(Ordering::Relaxed) || !ON.load(Ordering::Relaxed) {
         return Haptic::default();
     }
     let g = RUN.lock().unwrap();
@@ -2264,7 +2268,7 @@ pub fn haptic(key: &str) -> Haptic {
 /// Gatilhos adaptativos do perfil em uso. Na parada de emergência o Prisma larga os dois: o que ele
 /// tinha posto sai, e o jogo volta a mandar.
 pub fn triggers(key: &str) -> [Trig; 2] {
-    if STOPPED.load(Ordering::Relaxed) {
+    if STOPPED.load(Ordering::Relaxed) || !ON.load(Ordering::Relaxed) {
         return [Trig::Pass; 2];
     }
     if let Some(t) = *PREVIEW_TRIG.lock().unwrap() {
@@ -2283,9 +2287,9 @@ pub fn preview_light(l: Option<(Light, bool)>) {
 }
 
 /// Luz do perfil em uso e se vale pelo Bluetooth. Vale com o mapeamento em Nativo (a luz não mexe
-/// no que o jogo recebe); só a parada de emergência apaga tudo.
+/// no que o jogo recebe); só a parada de emergência ou função desligada apaga tudo.
 pub fn light(key: &str) -> Option<(Light, bool)> {
-    if STOPPED.load(Ordering::Relaxed) {
+    if STOPPED.load(Ordering::Relaxed) || !ON.load(Ordering::Relaxed) {
         return None;
     }
     if let Some(l) = *PREVIEW.lock().unwrap() {
@@ -3068,6 +3072,9 @@ mod tests {
         set_enabled(false);
         assert!(!enabled());
         assert!(!live());
+        assert_eq!(haptic("pad"), Haptic::default());
+        assert_eq!(triggers("pad"), [Trig::Pass; 2]);
+        assert_eq!(light("pad"), None);
         configure(false, vec![]);
         assert!(enabled());
         set_enabled(false);

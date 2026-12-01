@@ -222,17 +222,25 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
         }
         if !injected {
-            for i in 0..SHOT_IDS.len() {
-                let svk = SHOT_VK[i].load(Ordering::Relaxed);
-                if svk != 0 && vk == svk {
-                    let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
-                    if !press {
-                        // A Captura do Windows 11 dispara ao soltar o Print Screen: engolir o KEYUP também.
-                        if SHOT_HELD[i].swap(false, Ordering::Relaxed) {
-                            return LRESULT(1);
-                        }
-                    } else if held_mods() == SHOT_MODS[i].load(Ordering::Relaxed) {
-                        if !SHOT_HELD[i].swap(true, Ordering::Relaxed) {
+            let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
+            if !press {
+                let mut swallowed = false;
+                for i in 0..SHOT_IDS.len() {
+                    let svk = SHOT_VK[i].load(Ordering::Relaxed);
+                    if svk != 0 && vk == svk && SHOT_HELD[i].swap(false, Ordering::Relaxed) {
+                        swallowed = true;
+                    }
+                }
+                if swallowed {
+                    return LRESULT(1);
+                }
+            } else {
+                let mods = held_mods();
+                let already = SHOT_HELD.iter().any(|h| h.load(Ordering::Relaxed));
+                for i in 0..SHOT_IDS.len() {
+                    let svk = SHOT_VK[i].load(Ordering::Relaxed);
+                    if svk != 0 && vk == svk && mods == SHOT_MODS[i].load(Ordering::Relaxed) {
+                        if !already && !SHOT_HELD[i].swap(true, Ordering::Relaxed) {
                             let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
                             let _ = PostMessageW(Some(hub), WM_HOTKEY, WPARAM(SHOT_IDS[i] as usize), LPARAM(0));
                         }
@@ -2147,6 +2155,9 @@ impl App {
         }
         self.register_hotkeys();
         self.apply_pads();
+        if page == Page::Controllers && !on {
+            self.radial.update(&self.cfg);
+        }
         self.refresh_page();
         self.invalidate();
     }
@@ -3049,9 +3060,14 @@ impl App {
     /// atalho, que pega o jogo em foco: o medidor não tira o foco); sem ele, a página HDR, onde se liga.
     fn meter_open(&mut self, which: usize, pid: u32) {
         if which == crate::meter::OPEN_SHADER {
+            if !self.on(Page::Shaders) {
+                return;
+            }
             if !crate::shader::cost::ask_menu(pid) {
                 crate::pages::shaders::menu_focused(self);
             }
+        } else if !self.on(Page::Hdr) {
+            return;
         } else if self.hdr_menu.is_open() || crate::sys::inject::HdrLive::connect(pid).is_some() {
             self.hdr_menu_key();
         } else {
@@ -3878,6 +3894,7 @@ impl App {
         let ev = if self.on(Page::Capture) || self.on(Page::Energy) || self.on(Page::Optimize) || self.on(Page::Share) {
             self.detector.tick(&self.cfg, self.snap.cpu, self.snap.gpu.util, &self.snap.groups)
         } else {
+            crate::sys::monitor::GPU_WANTED.store(false, Ordering::Relaxed);
             Event::None
         };
         match ev {
@@ -3896,7 +3913,9 @@ impl App {
                 }
                 if let Some(g) = game {
                     #[cfg(feature = "stream")]
-                    self.link_game_entered(&g);
+                    if self.on(Page::Share) {
+                        self.link_game_entered(&g);
+                    }
                     let skip = self.cfg.opt_skip.iter().any(|e| e.eq_ignore_ascii_case(&g));
                     if self.cfg.on_game != 2 && self.on(Page::Optimize) && !skip && self.asked.insert(g.clone()) {
                         if self.cfg.on_game == 1 {
@@ -4225,6 +4244,11 @@ impl App {
                     }
                 });
             }
+            24 | 25 | crate::sys::remap::MACRO_REC | crate::sys::remap::DESKTOP_MODE | crate::sys::remap::RADIAL | crate::sys::remap::KEYBOARD
+                if !self.on(Page::Controllers) =>
+            {
+                return None;
+            }
             24 => {
                 let n = name.map(|p| p.name).unwrap_or_default();
                 return Some(if crate::sys::pads::disconnect(pad) { format!("{n} desconectado") } else { format!("{n} não está no Bluetooth ou não desconectou") });
@@ -4418,6 +4442,14 @@ impl App {
     pub fn open_folder(&mut self, kind: crate::sys::shellmenu::Open, dir: &str) {
         use crate::sys::shellmenu::Open;
         match kind {
+            Open::Search if !self.on(Page::Search) => {
+                self.toast.info("Esta função está desligada no Prisma");
+                return;
+            }
+            Open::Space if !self.on(Page::Analyze) => {
+                self.toast.info("Esta função está desligada no Prisma");
+                return;
+            }
             Open::Search => {
                 self.page = Page::Search;
                 self.find.q = crate::sys::shellmenu::search_query(dir);

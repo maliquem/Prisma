@@ -270,7 +270,11 @@ pub fn check() {
 }
 
 pub fn pause(on: bool) {
-    engine().paused.store(on, Relaxed);
+    let e = engine();
+    e.paused.store(on, Relaxed);
+    if !on {
+        e.cv.notify_all();
+    }
 }
 
 pub fn set_threads(n: usize) {

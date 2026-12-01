@@ -295,6 +295,16 @@ pub fn forget(key: &str) {
     }
 }
 
+/// Fecha o radial se estiver aberto (ao desligar a função Controles).
+pub fn close() {
+    let mut s = STATE.lock().unwrap();
+    if !matches!(&*s, State::Closed) {
+        *s = State::Closed;
+        drop(s);
+        pads::emit(pads::Event::Radial);
+    }
+}
+
 /// Relatório do controle `key`. Devolve se o radial ficou com ele.
 pub fn feed(key: &str, inp: &Input, _now: Instant) -> bool {
     let (pick, slot, changed) = {

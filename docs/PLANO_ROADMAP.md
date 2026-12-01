@@ -1,8 +1,8 @@
 # Plano: Roadmap de Melhorias e Novas Funções (Prisma 2.4+)
 
 Serve para: guiar as 6 fases de melhorias e novas funções do Prisma.
-Estado (2026-12-01): iniciando Fase 0.
-Próximo passo: concluir Fase 0 (`.gitignore`, Print Screen no hook, desligamento real `funcs_off`).
+Estado (2026-12-01): Fase 0 concluída (base `aed6b64` + correções da análise).
+Próximo passo: Fase 1 (Compartilhamento de tela: link 404, controle virtual/Desktop, microfone do host).
 
 ---
 

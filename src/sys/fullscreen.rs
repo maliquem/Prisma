@@ -417,4 +417,22 @@ mod tests {
         }
         assert_eq!(Fit::parse(""), Fit::Aspect, "config antiga mantém a proporção");
     }
+
+    #[test]
+    fn restore_all_restores_saved_window() {
+        let mon = RECT { left: 0, top: 0, right: 1680, bottom: 720 };
+        unsafe {
+            let class = w!("PrismaTesteRestoreAll");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(sdl_proc), lpszClassName: class, ..Default::default() });
+            let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("App"), style, 50, 40, 800, 600, None, None, None, None).unwrap();
+            let mut full = Fullscreenizer::default();
+            assert!(full.apply_on(h, mon, Fit::Stretch).is_some());
+            assert!(full.is_on(h));
+            let _ = full.restore_all();
+            assert!(!full.is_on(h));
+            assert_eq!(GetWindowLongW(h, GWL_STYLE) as u32 & style.0, style.0);
+            let _ = DestroyWindow(h);
+        }
+    }
 }

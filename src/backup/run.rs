@@ -187,7 +187,7 @@ pub struct Engine {
     samples: Mutex<VecDeque<(Instant, i64)>>,
     stats: Mutex<Summary>,
     wake: Mutex<Wake>,
-    cv: Condvar,
+    pub cv: Condvar,
     watched: Mutex<HashSet<u32>>,
     drive: Mutex<Option<Arc<Drive>>>,
     /// Limite de apagar por rodada (`plan::over_limit`; 0 desliga cada parte).
@@ -452,16 +452,18 @@ impl Engine {
             let (due, check) = {
                 let mut w = self.wake.lock().unwrap();
                 loop {
-                    if quiet.is_some_and(|t| Instant::now() >= t) {
-                        quiet = None;
-                        w.ids.extend(retry.drain());
-                    }
-                    let asked = w.all || !w.ids.is_empty();
-                    if asked || quiet.is_none_or(|t| Instant::now() >= t) {
-                        let due = self.due(&mut w, opening, copylist::now());
-                        if !due.is_empty() || opening {
-                            let check = std::mem::take(&mut w.check);
-                            break (due, check);
+                    if !self.paused.load(Relaxed) {
+                        if quiet.is_some_and(|t| Instant::now() >= t) {
+                            quiet = None;
+                            w.ids.extend(retry.drain());
+                        }
+                        let asked = w.all || !w.ids.is_empty();
+                        if asked || quiet.is_none_or(|t| Instant::now() >= t) {
+                            let due = self.due(&mut w, opening, copylist::now());
+                            if !due.is_empty() || opening {
+                                let check = std::mem::take(&mut w.check);
+                                break (due, check);
+                            }
                         }
                     }
                     w = self.cv.wait_timeout(w, Duration::from_secs(20)).unwrap().0;

@@ -58,7 +58,7 @@ use crate::app::App;
 use crate::ui::gfx::*;
 use crate::ui::Ui;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
     Monitor,
     Performance,
