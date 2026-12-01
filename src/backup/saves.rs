@@ -49,6 +49,15 @@ fn clean_pc(raw: &str) -> Option<String> {
     valid.then(|| p.to_string())
 }
 
+/// Valida `pc` de um `Request::SaveConfig`: só pode ir na configuração geral (`target: None`).
+fn config_pc_req(target: Option<&SaveTarget>, pc: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = pc else { return Ok(None) };
+    if target.is_some() {
+        return Err("nome de PC só na configuração geral");
+    }
+    clean_pc(raw).map(Some).ok_or("nome de PC inválido")
+}
+
 /// Erro com o código de `prisma_link::fail` que o launcher traduz.
 type Res<T> = Result<T, (&'static str, String)>;
 
@@ -1770,12 +1779,9 @@ pub fn answer(req: &Request) -> Option<Reply> {
             if target.as_ref().is_some_and(|t| t.name().is_empty()) {
                 return Some(refused(fail::INVALID, "jogo sem nome"));
             }
-            let pc = match pc {
-                Some(raw) => match clean_pc(raw) {
-                    Some(p) => Some(p),
-                    None => return Some(refused(fail::INVALID, "nome de PC inválido")),
-                },
-                None => None,
+            let pc = match config_pc_req(target.as_ref(), pc.as_deref()) {
+                Ok(p) => p,
+                Err(msg) => return Some(refused(fail::INVALID, msg)),
             };
             let (mut r, job) = saves().config(target.as_ref(), *on, *keep, *steam_mode, pc.as_deref());
             let key = target.as_ref().map_or("", |t| t.name());
@@ -2224,6 +2230,9 @@ mod tests {
         }
         assert_eq!(clean_pc(&"a".repeat(41)), None);
         assert_eq!(clean_pc(&"a".repeat(40)).as_deref(), Some("a".repeat(40).as_str()));
+        let g = SaveTarget::Game(SaveGame { name: "J".into(), steam_appid: 0, paths: Vec::new(), install_dir: String::new() });
+        assert!(config_pc_req(Some(&g), Some("PC")).is_err());
+        assert_eq!(config_pc_req(None, Some("  PC-2 ")), Ok(Some("PC-2".into())));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -357,8 +357,9 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
     save nem nos slots. Disco cheio ou sem permissão: `failed`.
   - Pedidos iguais (backup, sync, ligar) do mesmo jogo, esperando na fila, viram o mesmo trabalho; o que já está
     rodando não junta (o save pode ter mudado de novo); restaurar e editar nunca juntam.
-  - `SaveConfig {target?, on?, keep?, steam_mode?}` → `SaveConfig {pc, keep_default, steam_mode_default, on, keep,
-    steam_mode, steam_cloud_off, job, steam_back?}`. Sem `target`: o geral. `keep: 0` num jogo volta ao geral; teto 1000.
+  - `SaveConfig {target?, on?, keep?, steam_mode?, pc?}` → `SaveConfig {pc, keep_default, steam_mode_default, on, keep,
+    steam_mode, steam_cloud_off, job, steam_back?}`. Sem `target`: o geral (`pc` até 40 letras, válido no Windows;
+    `pc` com `target` falha com `invalid`). `keep: 0` num jogo volta ao geral; teto 1000.
     `keep` vale em todos os PCs (no Drive): a resposta já traz o valor novo e `job` é o trabalho que o grava
     (~3 s); sem login, muda só neste PC até a próxima leitura. Os PCs leem o N no backup, na restauração e no
     `SaveSlots`; o `SaveConfig` mostra o último lido (abrir a tela com `SaveSlots` antes).
@@ -381,7 +382,7 @@ Pedido dela, 2026-11-28 (por voz, pela sessão Prisma). Decisões em 5.5.9.
   - Sem login: `Failed {no_login}` na hora, sem trabalho.
   - `reason` é detalhe em português, para o log; o Launcher mostra o texto dele pelo `code`.
   - Códigos (`prisma_link::fail`): `no_login`, `drive`, `not_found` (sem save neste PC, ou o slot sumiu),
-    `steam_open`, `invalid`, `failed`, `not_supported` (Steam não achada).
+    `steam_open`, `invalid`, `failed`, `not_supported` (Steam não achada), `disabled` (função desligada em `funcs_off`).
   - O Launcher pega o `prisma-link` do git por rev (`launcher-core/Cargo.toml:27`): subir a rev depois.
   - Versão: o `Hello` responde `Capabilities {protocol, app_version, caps}`. O Launcher decide pelo `caps`, um
     por recurso (`saves`, `saves.download`): sem a cap, esconde o recurso e avisa "atualize o Prisma" com o

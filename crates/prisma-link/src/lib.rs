@@ -22,7 +22,7 @@ pub use client::{CONNECT_TIMEOUT, Client};
 #[cfg(windows)]
 pub use pipe::{current_user_sid, default_pipe_name, pipe_name, share_pipe_name, token_user_sid};
 #[cfg(windows)]
-pub use server::{ServerInfo, serve, serve_events};
+pub use server::{ServerInfo, serve, serve_events, serve_events_with};
 
 pub const PROTOCOL: u32 = 1;
 pub const MAX_FRAME: u32 = 65_536;

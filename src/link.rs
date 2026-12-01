@@ -9,7 +9,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use prisma_link::{cap, fail as code, AudioDevice, Controller, FpsLimit, GameInvite, HdrMode, InviteState, MeterView, NvidiaKind, NvidiaSetting, NvidiaValue, OptionValue, Page as LinkPage, PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, ServerInfo, ShareMode, VolumeChange};
+use prisma_link::{cap, fail as code, AudioDevice, Controller, FpsLimit, GameInvite, HdrMode, InviteState, MeterView, NvidiaKind, NvidiaSetting, NvidiaValue, OptionValue, Page as LinkPage, PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, ShareMode, VolumeChange};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -380,10 +380,6 @@ fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, ended: fn()) {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        let info = ServerInfo {
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            caps: caps(),
-        };
         let handler = |req| {
             // Só mexe no radial: responde daqui, sem esperar a janela, que pode estar ocupada
             // justo quando o Guia é apertado.
@@ -412,7 +408,7 @@ fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, ended: fn()) {
                 Err(_) => timeout_reply(wait),
             }
         };
-        let res = prisma_link::serve_events(&name, info, &events, handler, ended);
+        let res = prisma_link::serve_events_with(&name, env!("CARGO_PKG_VERSION"), caps, &events, handler, ended);
         if let Err(e) = res {
             crate::config::log(&format!("ponte com o launcher: pipe {name} indisponível ({e})"));
         }

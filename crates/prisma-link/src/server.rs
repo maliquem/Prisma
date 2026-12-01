@@ -47,6 +47,19 @@ pub fn serve_events(
     name: &str,
     info: ServerInfo,
     events: &Receiver<Reply>,
+    handler: impl FnMut(Request) -> Option<Reply>,
+    ended: impl FnMut(),
+) -> io::Result<()> {
+    serve_events_with(name, &info.app_version, || info.caps.clone(), events, handler, ended)
+}
+
+/// Como `serve_events`, mas chama `caps` a cada `Request::Hello` para refletir funções
+/// ligadas ou desligadas sem reiniciar o servidor.
+pub fn serve_events_with(
+    name: &str,
+    app_version: &str,
+    mut caps: impl FnMut() -> Vec<String>,
+    events: &Receiver<Reply>,
     mut handler: impl FnMut(Request) -> Option<Reply>,
     mut ended: impl FnMut(),
 ) -> io::Result<()> {
@@ -63,7 +76,7 @@ pub fn serve_events(
                 continue;
             }
         }
-        let _ = attend(&pipe, &info, events, &mut handler);
+        let _ = attend(&pipe, app_version, &mut caps, events, &mut handler);
         let _ = unsafe { DisconnectNamedPipe(handle) };
         ended();
     }
@@ -72,7 +85,8 @@ pub fn serve_events(
 /// Atende um cliente até fim, erro de leitura ou de escrita.
 fn attend(
     mut pipe: &File,
-    info: &ServerInfo,
+    app_version: &str,
+    caps: &mut impl FnMut() -> Vec<String>,
     events: &Receiver<Reply>,
     handler: &mut impl FnMut(Request) -> Option<Reply>,
 ) -> io::Result<()> {
@@ -98,8 +112,8 @@ fn attend(
                 greeted = true;
                 Some(Reply::Capabilities {
                     protocol: PROTOCOL,
-                    app_version: info.app_version.clone(),
-                    caps: info.caps.clone(),
+                    app_version: app_version.to_string(),
+                    caps: caps(),
                 })
             }
             _ if !greeted => return Ok(()),

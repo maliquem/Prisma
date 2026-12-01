@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use prisma_link::{
     Client, PROTOCOL, Page, Reply, Request, ServerInfo, current_user_sid, pipe_name, read_frame,
-    serve, serve_events, share_pipe_name, write_frame,
+    serve, serve_events, serve_events_with, share_pipe_name, write_frame,
 };
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -459,4 +459,30 @@ fn watcher_gets_events_while_idle_and_between_replies() {
     assert_eq!(c.events().unwrap(), vec![ev("b.exe")]);
     drop(c);
     end_rx.recv_timeout(WAIT).expect("ended roda quando o cliente sai");
+}
+
+#[test]
+fn hello_reads_fresh_caps_on_reconnect() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let name = unique_name();
+    let (_, ev_rx) = mpsc::sync_channel::<Reply>(1);
+    let backup_on = Arc::new(AtomicBool::new(false));
+    let flag = backup_on.clone();
+    let n = name.clone();
+    thread::spawn(move || {
+        let _ = serve_events_with(
+            &n,
+            "2.4.0",
+            move || if flag.load(Ordering::Relaxed) { vec!["saves".into()] } else { vec![] },
+            &ev_rx,
+            |_| Some(Reply::Done),
+            || {},
+        );
+    });
+    let first = connect(&name);
+    assert!(first.capabilities().caps.is_empty());
+    drop(first);
+    backup_on.store(true, Ordering::Relaxed);
+    let second = connect(&name);
+    assert_eq!(second.capabilities().caps, ["saves"]);
 }
