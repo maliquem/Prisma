@@ -1,8 +1,8 @@
 # Plano: Roadmap de Melhorias e Novas Funções (Prisma 2.4+)
 
 Serve para: guiar as 6 fases de melhorias e novas funções do Prisma.
-Estado (2026-12-01): Fase 0 (aed6b64, ea09b52) e Fase 1 (68f0831, ff15bb3, prismashare.github.io/c/ publicado) concluídas na master; Fase 2 concluída na branch `fase-2-gpu-downsampling`; Fase 3 (Backup: DriveFS, Teste de upload, Limite de taxa e Ignorados) implementada na branch `fase-3-backup` aguardando revisão/merge pela Mestre.
-Próximo passo: revisão/merge da Fase 3 pela Mestre e início da Fase 4.
+Estado (2026-12-01): Fase 0 (aed6b64, ea09b52) e Fase 1 (68f0831, ff15bb3, prismashare.github.io/c/ publicado) concluídas na master; Fase 2 concluída na branch `fase-2-gpu-downsampling`; Fase 3 (Backup) implementada na branch `fase-3-backup`; Fase 4 (Lembretes) implementada na branch `fase-4-lembretes` (aguardando revisão final e merge pela Mestre).
+Próximo passo: executar a `analise` da branch `fase-4-lembretes`, corrigir eventuais achados e enviar relatório para merge na Mestre.
 
 ---
 
@@ -44,14 +44,15 @@ Próximo passo: revisão/merge da Fase 3 pela Mestre e início da Fase 4.
 - Monitor do app Google Drive (`src/backup/drivefs.rs`, `src/pages/backup_drivefs.rs`): leitor somente-leitura via `winsqlite3.dll` em snapshot temporário de `%LocalAppData%\Google\DriveFS` (`is_my_drive = 0`), cruzado com `scan::scan_ex` para progresso na nuvem e paridade granular por pasta/arquivo na aba "App do Drive" (`--test-page=backup-drivefs`, `backup-drivefs-files`, `backup-drivefs-empty`).
 - Contador de itens ignorados (`src/backup/scan.rs`): `Skipped { links, online, excluded, inaccessible }` exposto no snapshot e no resumo/dica de `src/pages/backup.rs`.
 
-## 4. Fase 4 — Nova função: Lembretes (Mockup obrigatório antes de codar)
+## 4. Fase 4 — Nova função: Lembretes (IMPLEMENTADA em `fase-4-lembretes`)
 
-- Gate 1: criar `docs/mockup-lembretes.html` (padrão Grafite) com tela da aba (ordenação por tipo/título/importância/data, recorrência, gatilhos, histórico 10–200, Telegram, sincronização) e estilos de notificação por tipo/importância; aguardar aprovação da usuária.
-- Motor e UI: agendamento, persistência, histórico configurável (10–200), som via WASAPI (`pad_sound.rs`), notificações flutuantes com opção de prioridade máxima (acima de borderless e opção explícita para tentar interromper/sobrepor FSE).
-- Gatilhos: abrir URL (`http/https`) ou programa local ao disparar (automático ou por botão).
-- Telegram: envio via bot (`api.telegram.org`, WinHTTP), token no Credential Manager e teste na UI.
-- Sincronização entre Prismas: Google Drive (`reminders.json`, padrão `saves.rs`) + P2P via `iroh` entre PCs pareados.
-- Registrar na barra lateral, Menu Radial, Atalhos, `res/*.tsv` e `docs/MAPA.md`.
+- Gate 1 (aprovado): `docs/mockup-lembretes.html` (4 abas e 4 estilos de notificação).
+- Motor, ordenação e histórico (`src/reminders/mod.rs`): Lembretes com tipo personalizado, importância (`Baixa`..`Máxima`), recorrência (`Único`, `Diário`, `Semanal`, `Mensal`, a cada N min/h), soneca, ativação/pausa, busca, filtro por tipo, ordenação por data/importância/tipo/título e histórico configurável de 10 a 200 disparos (`lembretes.json` + merge LWW com tombstones e `last_ack_slot`).
+- Notificações e som WASAPI (`src/reminders/notify.rs`, `src/reminders/sound.rs`): 4 estilos visuais por importância e por tipo, 5 posições empilhadas, *Sempre no topo* (borderless), opção explícita de *Prioridade máxima (FSE)* (`SHQueryUserNotificationState` + alternância segura opcional) e 4 tons WASAPI com volume e teste ao vivo.
+- Gatilhos seguros (`src/reminders/mod.rs`): validação estrita de URLs (`http`/`https`) e executáveis locais (`.exe`/`.com`/`.bat`/`.cmd`) com modo botão ou disparo automático.
+- Telegram (`src/reminders/telegram.rs`): envio assíncrono via WinHTTP para `api.telegram.org`, token salvo exclusivamente no Gerenciador de Credenciais do Windows (`Prisma/lembretes/telegram`), regra por importância/lembrete e botão *Testar envio*.
+- Sincronização A4 (`src/reminders/sync_drive.rs`, `src/reminders/p2p.rs`): Google Drive (`Prisma Lembretes/reminders.json`, mesmo OAuth do Backup) + P2P em tempo real via `iroh` (`#[cfg(feature = "stream")]`, compilação limpa sob `--no-default-features`).
+- UI e integração (`src/pages/reminders.rs`, `src/pages/mod.rs`, `src/sys/remap.rs`, `src/app.rs`, `res/*.tsv`, `docs/MAPA.md`): página Lembretes na barra lateral, `funcs_off` com desligamento real, Menu Radial/Atalhos (`ACTIONS[61]`), traduções PT/EN/ES/RU/ZH e previews `--test-page=reminders*`.
 
 ## 5. Fase 5 — Compartilhamento de arquivos P2P (Pesquisa e plano antes de codar)
 

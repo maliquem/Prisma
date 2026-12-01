@@ -3666,3 +3666,227 @@ envio cancelado	загрузка отменена
 winsqlite3.dll indisponível	winsqlite3.dll недоступна
 caminho inválido	недопустимый путь
 consulta inválida	недопустимый запрос
+Lembretes	Напоминания
+Página Lembretes	Страница «Напоминания»
+Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização.	Напоминания по расписанию со звуком, настройкой приоритета, действиями, Telegram и синхронизацией.
+Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização entre Prismas.	Напоминания по расписанию со звуком, приоритетом, действиями, Telegram и синхронизацией между Prisma.
+Pessoal	Личное
+Trabalho	Работа
+Viagem	Поездки
+Máxima	Макс.
+Importância	Важность
+Título	Заголовок
+Único	Один раз
+Diário	Ежедневно
+Semanal	Еженедельно
+Mensal	Ежемесячно
+A cada 1 minuto	Каждую 1 минуту
+A cada {} minutos	Каждые {} мин.
+A cada 1 hora	Каждый 1 час
+A cada {} horas	Каждые {} ч.
+A cada N minutos	Каждые N минут
+A cada N horas	Каждые N часов
+Discreta	Скромный
+Destacada	Выделенный
+Agressiva	Агрессивный
+Canto inferior direito	Правый нижний угол
+Canto superior direito	Правый верхний угол
+Canto inferior esquerdo	Левый нижний угол
+Canto superior esquerdo	Левый верхний угол
+Centro da tela	Центр экрана
+Sino leve	Мягкий звон
+Toque Prisma	Тон Prisma
+Alerta duplo	Двойной сигнал
+Sirene curta	Короткая сирена
+5 s	5 с
+12 s	12 с
+30 s	30 с
+60 s	60 с
+Até confirmar	Пока не подтвердят
+Alta e Máxima + marcados	Высокая и Макс. + отмеченные
+Todos os lembretes	Все напоминания
+Somente marcados	Только отмеченные
+Abrir link da internet	Открыть веб-ссылку
+Abrir programa do PC	Запустить программу на ПК
+Botão na notificação	Кнопка на уведомлении
+Abrir automaticamente ao disparar	Открывать автоматически при срабатывании
++ Novo lembrete	+ Новое напоминание
+Notificações	Уведомления
+Sincronização & Telegram	Синхронизация и Telegram
+● Drive + P2P ativos ({} PCs)	● Drive + P2P активны ({} ПК)
+● Drive ativo	● Drive активен
+● P2P ativo ({} PCs)	● P2P активен ({} ПК)
+Sincronização desligada	Синхронизация отключена
+Buscar por título, tipo ou detalhes...	Поиск по названию, типу или описанию...
+Nenhum lembrete agendado ainda.	Напоминаний пока нет.
+Nenhum lembrete encontrado neste filtro.	По этому фильтру напоминания не найдены.
+Crie um lembrete com alerta na tela, som WASAPI, gatilho de link/programa, Telegram e sincronização.	Создайте напоминание со всплывающим окном, звуком WASAPI, запуском ссылки/программы, Telegram и синхронизацией.
+Testar aviso	Проверить
+Ativar/desativar	Включить/выключить
+FSE	FSE
+Adiado	Отложено
+Sem detalhes adicionais.	Без дополнительных сведений.
+botão	кнопка
+Gatilho	Действие
+Histórico de disparos	История срабатываний
+Guarda os últimos 10 a 200 lembretes disparados (sincronizado entre Prismas).	Хранит от 10 до 200 последних срабатываний (синхронизируется между Prisma).
+Guardar últimos:	Хранить последние:
+Limpar histórico?	Очистить историю?
+Os registros anteriores somem também nos PCs sincronizados.	Прежние записи исчезнут и на синхронизированных ПК.
+Histórico limpo	История очищена
+Histórico vazio.	История пуста.
+Reagendar	Перенести
+Disparado em	Сработало
+Reagendado para daqui a 1 hora	Перенесено на 1 час вперёд
+Cada nível de importância (ou regra própria por Tipo) escolhe o estilo visual, posição, som WASAPI e se pode tentar sobrepor jogos em Fullscreen Exclusivo (FSE).	Каждый уровень важности (или правило по типу) задаёт стиль, расположение, звук WASAPI и попытку показа поверх эксклюзивного полноэкранного режима (FSE).
+Regras por tipo	Правила по типу
++ Adicionar regra	+ Добавить правило
+Ou digite o tipo…	Или введите свой тип…
+Obs. sobre Fullscreen Exclusivo (FSE): a opção Prioridade máxima é opcional e desligada por padrão nos níveis Baixa/Normal/Alta. Quando ativa, tenta exibir a janela acima de borderless/DWM e, se o driver bloquear em FSE verdadeiro, pode alternar foco brevemente para garantir que o alerta apareça.	Примечание об FSE: Высший приоритет отключён по умолчанию для уровней Низкий/Обычный/Высокий. Если включён, окно старается показаться поверх borderless/DWM и при блокировке истинного FSE может кратковременно переключить фокус.
+Testar agora	Проверить сейчас
+Testar som	Тест звука
+Prévia	Предпросмотр
+Exemplo ao vivo com estilo, som e prioridade configurados.	Живой пример с настроенным стилем, звуком и приоритетом.
+Estilo visual	Стиль окна
+Posição	Расположение
+Duração na tela	Длительность на экране
+Som WASAPI	Звук WASAPI
+Sempre no topo (borderless)	Поверх всех окон (borderless)
+Prioridade máxima (FSE)	Высший приоритет (FSE)
+Enviar no Telegram	Отправлять в Telegram
+Bot do Telegram	Бот Telegram
+Conectado	Подключено
+Sem token	Нет токена
+Falta Chat ID	Не указан Chat ID
+Token do bot (Cofre do Windows)	Токен бота (Хранилище Windows)
+Não configurado	Не настроен
+Colar token	Вставить токен
+Digitar	Ввести
+Excluir	Удалить
+Copiar	Копировать
+Token salvo no Cofre do Windows	Токен сохранён в Хранилище Windows
+Copie o token do BotFather antes de colar	Сначала скопируйте токен от @BotFather
+Token removido do Cofre	Токен удалён из Хранилища
+Chat ID de destino	Chat ID получателя
+Ex.: 1948273610 ou @canal	Напр.: 1948273610 или @канал
+Testar envio	Проверить отправку
+Mensagem de teste enviada ✓	Тестовое сообщение отправлено ✓
+Enviando mensagem de teste…	Отправка тестового сообщения…
+Enviado de forma assíncrona via WinHTTP (api.telegram.org). O token nunca vai para config.ini nem para logs.	Асинхронная отправка через WinHTTP (api.telegram.org). Токен никогда не попадает в config.ini или логи.
+Sincronização entre Prismas	Синхронизация между Prisma
+Google Drive assíncrono (reminders.json)	Асинхронный Google Drive (reminders.json)
+Desligado. Mescla por id e última edição (tombstones evitam duplicados).	Отключено. Слияние по id и времени изменения (метки удаления предотвращают дубликаты).
+Conta Google desconectada. Entre na aba Backup → Conta para sincronizar.	Аккаунт Google не подключён. Войдите во вкладке Резерв → Аккаунт для синхронизации.
+Sincronizando reminders.json com o Google Drive…	Синхронизация reminders.json с Google Drive…
+Última sincronização:	Последняя синхронизация:
+Pronto para sincronizar (mesmo OAuth do Backup).	Готово к синхронизации (использует OAuth резервного копирования).
+Sincronizar agora	Синхронизировать
+Abrir Backup	Открыть резерв
+Sincronização com o Drive iniciada	Синхронизация с Drive запущена
+P2P em tempo real (via iroh)	P2P в реальном времени (iroh)
+P2P em tempo real	P2P в реальном времени
+P2P indisponível nesta cópia (compilada sem a feature stream).	P2P недоступен в этой сборке (скомпилирована без функции stream).
+ativo	активен
+Gerar código	Создать код
+Código (ex.: K7M2-QX9P)	Код (напр.: K7M2-QX9P)
+Publicado ✓	Опубликован ✓
+Sem relé	Нет ретранслятора
+Publicando…	Публикация…
+Código:	Код:
+Código de pareamento P2P copiado	Код сопряжения P2P скопирован
+Nenhum PC pareado ainda.	Сопряжённых ПК пока нет.
+Token do Bot do Telegram	Токен бота Telegram
+Salvo apenas no Gerenciador de Credenciais do Windows.	Хранится только в Диспетчере учётных данных Windows.
+Cole ou digite o token do @BotFather (ex.: 123456:AAH...)	Вставьте или введите токен от @BotFather (напр.: 123456:AAH...)
+Editar lembrete	Изменить напоминание
+Novo lembrete	Новое напоминание
+Ex.: Tomar remédio, Reunião semanal…	Напр.: Принять лекарство, Встреча…
+Personalizado…	Свой тип…
+Digite o nome do tipo personalizado	Введите название своего типа
+Data e hora	Дата и время
++15 min	+15 мин
++1 hora	+1 час
+Amanhã	Завтра
+Repetição	Повтор
+Detalhes / corpo	Подробности
+Observações mostradas na notificação e no Telegram…	Заметки, отображаемые в уведомлении и Telegram…
+Gatilho ao ativar	Действие при срабатывании
+Modo do gatilho	Режим запуска
+Link (http:// ou https://)	Ссылка (http:// или https://)
+Caminho do programa local	Путь к локальной программе
+Procurar .exe	Выбрать .exe
+Gatilho válido ✓	Корректное действие ✓
+Enviar também no Telegram	Также отправить в Telegram
+Prioridade máxima até em jogo Fullscreen Exclusivo (FSE)	Высший приоритет даже поверх игр в полноэкранном режиме (FSE)
+Pode alternar foco se o driver bloquear sobreposição em FSE verdadeiro.	Может ненадолго переключить фокус, если драйвер блокирует оверлей в истинном FSE.
+Salvar lembrete	Сохранить напоминание
+Informe um título para o lembrete	Укажите заголовок напоминания
+Notificações — 4 estilos	Уведомления — 4 стиля
+Prévia dos cartões flutuantes por nível de importância e prioridade FSE.	Предпросмотр всплывающих карточек по уровню важности и приоритету FSE.
+{} · FSE	{} · FSE
+Abrir link ↗	Открыть ссылку ↗
+Abrir programa ↗	Запустить программу ↗
+Adiar {} min	Отложить на {} мин
+Confirmar ✓	Подтвердить ✓
+OK	OK
+Concluir	Готово
+Telegram ✓	Telegram ✓
+Informe um link http:// ou https://	Укажите ссылку http:// или https://
+O link contém caracteres inválidos	Ссылка содержит недопустимые символы
+Apenas links http:// ou https:// são permitidos	Разрешены только ссылки http:// или https://
+Endereço da internet inválido	Недопустимый веб-адрес
+Informe o caminho de um programa local	Укажите путь к локальной программе
+O caminho contém caracteres inválidos	Путь содержит недопустимые символы
+Caminhos de rede (UNC) não são permitidos	Сетевые пути (UNC) запрещены
+Faltou fechar as aspas do caminho	Не закрыта кавычка в пути
+Use 'Abrir link da internet' para endereços web	Для веб-адресов выберите «Открыть веб-ссылку»
+Informe o caminho completo local (ex.: C:\Pasta\app.exe)	Укажите полный локальный путь (напр.: C:\Папка\app.exe)
+Permitido apenas executável local (.exe, .com, .bat, .cmd)	Разрешены только локальные исполняемые файлы (.exe, .com, .bat, .cmd)
+Programa não encontrado nesse caminho	Программа по этому пути не найдена
+Link aberto	Ссылка открыта
+Não consegui abrir o link	Не удалось открыть ссылку
+Programa aberto	Программа запущена
+Não consegui abrir o programa	Не удалось запустить программу
+Disparado (FSE)	Сработало (FSE)
+Disparado	Сработало
+Adiado 15 min	Отложено на 15 мин
+Confirmado	Подтверждено
+Token vazio	Пустой токен
+Token inválido do BotFather (esperado número:chave sem espaços)	Неверный токен @BotFather (ожидается номер:ключ без пробелов)
+Não consegui gravar o token no Gerenciador de Credenciais	Не удалось сохранить токен в Диспетчере учётных данных
+Informe o Chat ID de destino	Укажите Chat ID получателя
+falha ao enviar	ошибка отправки
+Telegram {}: {}	Telegram {}: {}
+Token do bot não configurado no Cofre do Windows	Токен бота не настроен в Хранилище Windows
+Código inválido (use 8 letras/números, ex.: K7M2-QX9P)	Неверный код (8 букв/цифр, напр.: K7M2-QX9P)
+Não achei o PC ({})	ПК не найден ({})
+O outro PC não respondeu	Другой ПК не ответил
+Pareamento recusado ou código vencido	Сопряжение отклонено или код устарел
+Pareado com «{}» ✓	Сопряжено с «{}» ✓
+WinHTTP indisponível	WinHTTP недоступен
+{} ilegível no Drive	{} нечитаем на Drive
+Lembrete	Напоминание
+Prisma Lembretes	Напоминания Prisma
+Horário: {} · PC: {}	Время: {} · ПК: {}
+Gatilho: {}	Действие: {}
+Mensagem de teste enviada por {}.	Тестовое сообщение от {}.
+Backup mensal das fotos	Ежемесячная копия фото
+Conferir arquivos na aba Backup e rodar verificação.	Проверить файлы во вкладке Резерв и запустить проверку.
+Reunião semanal	Еженедельная встреча
+Link da chamada agendada às 16:30 com a equipe.	Ссылка на созвон с командой в 16:30.
+Comprar passagem de avião	Купить авиабилет
+Tarifa promocional até 18h · Voo GRU → LIS.	Акционный тариф до 18:00 · Рейс GRU → LIS.
+Tarifa promocional até 18h · Voo GRU → LIS · conferir milhas e datas de retorno com antecedência.	Промо-тариф до 18:00 · Рейс GRU → LIS · проверить мили и даты обратного вылета.
+Tomar remédio	Принять лекарство
+Dose das 20:00 — exige confirmação manual para fechar (FSE ativo).	Вечерний приём 20:00 — требуется ручное подтверждение (FSE активен).
+Dose noturna com água — exige confirmação manual para fechar.	Вечерний приём с водой — закрывается только вручную.
+Reunião semanal com nome de projeto longo para testar quebra e corte	Еженедельная встреча с длинным названием проекта для проверки обрезки
+Pauta: alinhamento das entregas da semana e revisão de arquitetura.	Повестка: согласование задач недели и обзор архитектуры.
+Abrir utilitário local de catálogo após o envio.	Открыть локальную утилиту каталога после загрузки.
+Pausa para alongar	Перерыв на разминку
+Checar e-mails financeiros	Проверить финансовую почту
+Link aberto · Telegram ✓	Ссылка открыта · Telegram ✓
+Confirmado (FSE)	Подтверждено (FSE)
+Atualizar drivers GPU	Обновить драйверы GPU
+Concluído	Выполнено
+Alertas com som, gatilhos, Telegram e sincronização.	Напоминания со звуком, действиями, Telegram и синхронизацией.

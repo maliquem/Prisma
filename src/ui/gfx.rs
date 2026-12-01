@@ -575,12 +575,15 @@ impl Canvas {
     /// Uma linha que diminui a letra, até 11 px, quando o texto não cabe; serve aos botões e
     /// seletores, cujo texto em outros idiomas pode passar da largura.
     pub fn text_fit(&self, r: Rect, s: &str, size: f32, c: Color, align: Align, weight: Weight) {
-        let t = crate::i18n::tr(s);
+        self.text_fit_raw(r, &crate::i18n::tr(s), size, c, align, weight)
+    }
+
+    pub fn text_fit_raw(&self, r: Rect, t: &str, size: f32, c: Color, align: Align, weight: Weight) {
         let mut sz = size;
-        while sz > 11.0 && measure_raw(&t, sz, weight) > r.w {
+        while sz > 11.0 && measure_raw(t, sz, weight) > r.w {
             sz -= 1.0;
         }
-        self.text_ex(r, &t, sz, c, align, weight, false)
+        self.text_ex(r, t, sz, c, align, weight, false)
     }
 
     /// Como `text_wrap`, com as linhas centradas.
@@ -589,7 +592,11 @@ impl Canvas {
     }
 
     pub fn text_wrap(&self, r: Rect, s: &str, size: f32, c: Color, weight: Weight) {
-        self.text_ex(r, &crate::i18n::tr(s), size, c, Align::Left, weight, true)
+        self.text_wrap_raw(r, &crate::i18n::tr(s), size, c, weight)
+    }
+
+    pub fn text_wrap_raw(&self, r: Rect, s: &str, size: f32, c: Color, weight: Weight) {
+        self.text_ex(r, s, size, c, Align::Left, weight, true)
     }
 
     fn text_ex(&self, r: Rect, s: &str, size: f32, c: Color, a: Align, wt: Weight, wrap: bool) {

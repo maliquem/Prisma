@@ -26,6 +26,7 @@ pub mod nvidia;
 mod optimize;
 pub mod picker;
 mod plan_edit;
+pub mod reminders;
 pub mod report;
 pub mod search;
 mod services;
@@ -87,6 +88,7 @@ pub enum Page {
     Shaders,
     Controllers,
     Shortcuts,
+    Reminders,
     Widget,
     Adjust,
     Report,
@@ -233,6 +235,11 @@ const ICON_TOOL: Icon = &[
 const ICON_UPD: Icon = &[&[(12., 4.), (12., 15.)], &[(7., 10.), (12., 15.), (17., 10.)], &[(4., 15.), (4., 20.), (20., 20.), (20., 15.)]];
 const ICON_COPY: Icon = &[&[(8., 8.), (20., 8.), (20., 20.), (8., 20.), (8., 8.)], &[(16., 8.), (16., 4.), (4., 4.), (4., 16.), (8., 16.)]];
 const ICON_CLOUD: Icon = &[&[(7., 19.), (4.5, 17.8), (3.2, 15.5), (3.8, 12.6), (6.8, 11.), (8., 7.8), (11., 5.8), (14.5, 6.2), (16.8, 8.8), (17.2, 11.), (19.6, 11.8), (20.9, 14.2), (20.3, 17.4), (17.8, 19.), (7., 19.)]];
+const ICON_BELL: Icon = &[
+    &[(12., 3.), (12., 4.5)],
+    &[(6., 15.), (6., 10.), (7., 6.5), (9.5, 4.8), (12., 4.5), (14.5, 4.8), (17., 6.5), (18., 10.), (18., 15.), (20., 17.5), (4., 17.5), (6., 15.)],
+    &[(9.5, 18.5), (10.5, 20.), (13.5, 20.), (14.5, 18.5)],
+];
 const ICON_BOOT: Icon = &[&[(12., 4.), (12., 16.)], &[(7., 9.), (12., 4.), (17., 9.)], &[(5., 20.), (19., 20.)]];
 const ICON_SVC: Icon = &[
     &[(4., 5.), (20., 5.), (20., 10.), (4., 10.), (4., 5.)],
@@ -310,7 +317,7 @@ pub fn shown(cfg: &crate::config::Config, p: Page) -> bool {
 
 /// Ordem das ações "Página ..." (33 a 60): a da barra lateral antes dos grupos, com Cópias, Atalhos, Desempenho,
 /// Shaders, Atualizações, Jogos e Backup no fim. Nunca muda, mesmo que a barra mude: os números já gravados dependem dela.
-const ACTION_PAGES: [Page; 28] = [
+const ACTION_PAGES: [Page; 29] = [
     Page::Monitor,
     Page::Meter,
     Page::Storage,
@@ -339,6 +346,7 @@ const ACTION_PAGES: [Page; 28] = [
     Page::Updates,
     Page::Games,
     Page::Backup,
+    Page::Reminders,
 ];
 
 /// Os itens da barra lateral na ordem das ações "Página ...".
@@ -417,12 +425,13 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
     (Page::Volume, "Som", ICON_VOL, "Volume, aparelhos e equalizador de cada saída e de cada programa."),
     (Page::Controllers, "Controles", ICON_PAD, "Botões, macros, menu radial e teclado na tela para controles."),
     (Page::Shortcuts, "Atalhos", ICON_KEYS, "Combinações de teclas que abrem programas de qualquer lugar do Windows."),
+    (Page::Reminders, "Lembretes", ICON_BELL, "Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização."),
     (Page::Widget, "Widget", ICON_WID, "Uso, temperatura, plano de energia, HDR e VRR por cima de tudo."),
     (Page::Adjust, "Configurações", ICON_ADJ, ""),
 ];
 
 /// Grupos da barra lateral: nome e quantos itens seguidos de `NAV` entram nele.
-const GROUPS: [(&str, usize); 5] = [("Sistema", 7), ("Manutenção", 8), ("Jogos e tela", 8), ("Entrada e som", 3), ("Prisma", 2)];
+const GROUPS: [(&str, usize); 5] = [("Sistema", 7), ("Manutenção", 8), ("Jogos e tela", 8), ("Entrada e som", 3), ("Prisma", 3)];
 
 /// Grupo do item `i` de `NAV`.
 fn group_of(i: usize) -> usize {
@@ -602,6 +611,7 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         Page::Shaders => shaders::draw(&mut ui, app, area),
         Page::Controllers => controllers::draw(&mut ui, app, area),
         Page::Shortcuts => shortcuts::draw(&mut ui, app, area),
+        Page::Reminders => reminders::draw(&mut ui, app, area),
         Page::Widget => widget::draw(&mut ui, app, area),
         Page::Adjust => adjust::draw(&mut ui, app, area),
         Page::Report => report::draw(&mut ui, app, area),
@@ -994,7 +1004,8 @@ mod tests {
         assert!(nav_page(25).is_some_and(|n| n.0 == Page::Updates));
         assert!(nav_page(26).is_some_and(|n| n.0 == Page::Games));
         assert!(nav_page(27).is_some_and(|n| n.0 == Page::Backup));
-        assert!(nav_page(28).is_none());
+        assert!(nav_page(28).is_some_and(|n| n.0 == Page::Reminders));
+        assert!(nav_page(29).is_none());
     }
 
     /// Tudo começa ligado; desligar e religar volta ao começo; o início e Configurações não desligam,

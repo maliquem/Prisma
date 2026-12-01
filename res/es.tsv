@@ -3666,3 +3666,227 @@ envio cancelado	subida cancelada
 winsqlite3.dll indisponível	winsqlite3.dll no disponible
 caminho inválido	ruta no válida
 consulta inválida	consulta no válida
+Lembretes	Recordatorios
+Página Lembretes	Página Recordatorios
+Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização.	Alertas programadas con sonido, prioridad configurable, activadores, Telegram y sincronización.
+Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização entre Prismas.	Alertas programadas con sonido, prioridad configurable, activadores, Telegram y sincronización entre Prismas.
+Pessoal	Personal
+Trabalho	Trabajo
+Viagem	Viajes
+Máxima	Máxima
+Importância	Importancia
+Título	Título
+Único	Una vez
+Diário	Diario
+Semanal	Semanal
+Mensal	Mensual
+A cada 1 minuto	Cada 1 minuto
+A cada {} minutos	Cada {} minutos
+A cada 1 hora	Cada 1 hora
+A cada {} horas	Cada {} horas
+A cada N minutos	Cada N minutos
+A cada N horas	Cada N horas
+Discreta	Discreta
+Destacada	Destacada
+Agressiva	Agresiva
+Canto inferior direito	Esquina inferior derecha
+Canto superior direito	Esquina superior derecha
+Canto inferior esquerdo	Esquina inferior izquierda
+Canto superior esquerdo	Esquina superior izquierda
+Centro da tela	Centro de la pantalla
+Sino leve	Campana suave
+Toque Prisma	Tono Prisma
+Alerta duplo	Alerta doble
+Sirene curta	Sirena corta
+5 s	5 s
+12 s	12 s
+30 s	30 s
+60 s	60 s
+Até confirmar	Hasta confirmar
+Alta e Máxima + marcados	Alta y Máxima + marcados
+Todos os lembretes	Todos los recordatorios
+Somente marcados	Solo los marcados
+Abrir link da internet	Abrir enlace web
+Abrir programa do PC	Abrir programa del PC
+Botão na notificação	Botón en la notificación
+Abrir automaticamente ao disparar	Abrir automáticamente al activar
++ Novo lembrete	+ Nuevo recordatorio
+Notificações	Notificaciones
+Sincronização & Telegram	Sincronización y Telegram
+● Drive + P2P ativos ({} PCs)	● Drive + P2P activos ({} PC)
+● Drive ativo	● Drive activo
+● P2P ativo ({} PCs)	● P2P activo ({} PC)
+Sincronização desligada	Sincronización desactivada
+Buscar por título, tipo ou detalhes...	Buscar por título, tipo o detalles...
+Nenhum lembrete agendado ainda.	Aún no hay recordatorios programados.
+Nenhum lembrete encontrado neste filtro.	Ningún recordatorio coincide con este filtro.
+Crie um lembrete com alerta na tela, som WASAPI, gatilho de link/programa, Telegram e sincronização.	Crea un recordatorio con alerta en pantalla, sonido WASAPI, enlace o programa, Telegram y sincronización.
+Testar aviso	Probar aviso
+Ativar/desativar	Activar/desactivar
+FSE	FSE
+Adiado	Pospuesto
+Sem detalhes adicionais.	Sin detalles adicionales.
+botão	botón
+Gatilho	Activador
+Histórico de disparos	Historial de activaciones
+Guarda os últimos 10 a 200 lembretes disparados (sincronizado entre Prismas).	Guarda los últimos 10 a 200 recordatorios activados (sincronizado entre Prismas).
+Guardar últimos:	Guardar últimos:
+Limpar histórico?	¿Borrar historial?
+Os registros anteriores somem também nos PCs sincronizados.	Los registros anteriores también se eliminarán en los PC sincronizados.
+Histórico limpo	Historial borrado
+Histórico vazio.	El historial está vacío.
+Reagendar	Reprogramar
+Disparado em	Activado el
+Reagendado para daqui a 1 hora	Reprogramado para dentro de 1 hora
+Cada nível de importância (ou regra própria por Tipo) escolhe o estilo visual, posição, som WASAPI e se pode tentar sobrepor jogos em Fullscreen Exclusivo (FSE).	Cada nivel de importancia (o regla por Tipo) elige estilo visual, posición, sonido WASAPI y si intenta superponer juegos en pantalla completa exclusiva (FSE).
+Regras por tipo	Reglas por tipo
++ Adicionar regra	+ Añadir regla
+Ou digite o tipo…	O escribe el tipo…
+Obs. sobre Fullscreen Exclusivo (FSE): a opção Prioridade máxima é opcional e desligada por padrão nos níveis Baixa/Normal/Alta. Quando ativa, tenta exibir a janela acima de borderless/DWM e, se o driver bloquear em FSE verdadeiro, pode alternar foco brevemente para garantir que o alerta apareça.	Nota sobre FSE: Prioridad máxima es opcional y viene desactivada en Baja/Normal/Alta. Al activarla, intenta mostrarse sobre borderless/DWM y, si el controlador bloquea FSE real, puede cambiar brevemente el foco para mostrar la alerta.
+Testar agora	Probar ahora
+Testar som	Probar sonido
+Prévia	Vista previa
+Exemplo ao vivo com estilo, som e prioridade configurados.	Ejemplo en vivo con estilo, sonido y prioridad configurados.
+Estilo visual	Estilo visual
+Posição	Posición
+Duração na tela	Duración en pantalla
+Som WASAPI	Sonido WASAPI
+Sempre no topo (borderless)	Siempre encima (sin bordes)
+Prioridade máxima (FSE)	Prioridad máxima (FSE)
+Enviar no Telegram	Enviar por Telegram
+Bot do Telegram	Bot de Telegram
+Conectado	Conectado
+Sem token	Sin token
+Falta Chat ID	Falta Chat ID
+Token do bot (Cofre do Windows)	Token del bot (Almacén de Windows)
+Não configurado	No configurado
+Colar token	Pegar token
+Digitar	Escribir
+Excluir	Eliminar
+Copiar	Copiar
+Token salvo no Cofre do Windows	Token guardado en el Almacén de Windows
+Copie o token do BotFather antes de colar	Copia el token de @BotFather antes de pegar
+Token removido do Cofre	Token eliminado del Almacén
+Chat ID de destino	Chat ID de destino
+Ex.: 1948273610 ou @canal	Ej.: 1948273610 o @canal
+Testar envio	Probar envío
+Mensagem de teste enviada ✓	Mensaje de prueba enviado ✓
+Enviando mensagem de teste…	Enviando mensaje de prueba…
+Enviado de forma assíncrona via WinHTTP (api.telegram.org). O token nunca vai para config.ini nem para logs.	Enviado de forma asíncrona por WinHTTP (api.telegram.org). El token nunca va a config.ini ni a los registros.
+Sincronização entre Prismas	Sincronización entre Prismas
+Google Drive assíncrono (reminders.json)	Google Drive asíncrono (reminders.json)
+Desligado. Mescla por id e última edição (tombstones evitam duplicados).	Desactivado. Combina por id y última edición (las marcas evitan duplicados).
+Conta Google desconectada. Entre na aba Backup → Conta para sincronizar.	Cuenta de Google desconectada. Inicia sesión en Backup → Cuenta para sincronizar.
+Sincronizando reminders.json com o Google Drive…	Sincronizando reminders.json con Google Drive…
+Última sincronização:	Última sincronización:
+Pronto para sincronizar (mesmo OAuth do Backup).	Listo para sincronizar (usa el mismo OAuth de Backup).
+Sincronizar agora	Sincronizar ahora
+Abrir Backup	Abrir Backup
+Sincronização com o Drive iniciada	Sincronización con Drive iniciada
+P2P em tempo real (via iroh)	P2P en tiempo real (vía iroh)
+P2P em tempo real	P2P en tiempo real
+P2P indisponível nesta cópia (compilada sem a feature stream).	P2P no disponible en esta copia (compilada sin la función stream).
+ativo	activo
+Gerar código	Generar código
+Código (ex.: K7M2-QX9P)	Código (ej.: K7M2-QX9P)
+Publicado ✓	Publicado ✓
+Sem relé	Sin relé
+Publicando…	Publicando…
+Código:	Código:
+Código de pareamento P2P copiado	Código de emparejamiento P2P copiado
+Nenhum PC pareado ainda.	Aún no hay PC emparejados.
+Token do Bot do Telegram	Token del Bot de Telegram
+Salvo apenas no Gerenciador de Credenciais do Windows.	Guardado solo en el Administrador de credenciales de Windows.
+Cole ou digite o token do @BotFather (ex.: 123456:AAH...)	Pega o escribe el token de @BotFather (ej.: 123456:AAH...)
+Editar lembrete	Editar recordatorio
+Novo lembrete	Nuevo recordatorio
+Ex.: Tomar remédio, Reunião semanal…	Ej.: Tomar medicina, Reunión semanal…
+Personalizado…	Personalizado…
+Digite o nome do tipo personalizado	Escribe el nombre del tipo personalizado
+Data e hora	Fecha y hora
++15 min	+15 min
++1 hora	+1 hora
+Amanhã	Mañana
+Repetição	Repetición
+Detalhes / corpo	Detalles / cuerpo
+Observações mostradas na notificação e no Telegram…	Notas mostradas en la notificación y en Telegram…
+Gatilho ao ativar	Activador al disparar
+Modo do gatilho	Modo del activador
+Link (http:// ou https://)	Enlace (http:// o https://)
+Caminho do programa local	Ruta del programa local
+Procurar .exe	Buscar .exe
+Gatilho válido ✓	Activador válido ✓
+Enviar também no Telegram	Enviar también por Telegram
+Prioridade máxima até em jogo Fullscreen Exclusivo (FSE)	Prioridad máxima incluso sobre juegos en pantalla completa exclusiva (FSE)
+Pode alternar foco se o driver bloquear sobreposição em FSE verdadeiro.	Puede cambiar brevemente el foco si el controlador bloquea la superposición en FSE real.
+Salvar lembrete	Guardar recordatorio
+Informe um título para o lembrete	Indica un título para el recordatorio
+Notificações — 4 estilos	Notificaciones — 4 estilos
+Prévia dos cartões flutuantes por nível de importância e prioridade FSE.	Vista previa de tarjetas flotantes según nivel de importancia y prioridad FSE.
+{} · FSE	{} · FSE
+Abrir link ↗	Abrir enlace ↗
+Abrir programa ↗	Abrir programa ↗
+Adiar {} min	Posponer {} min
+Confirmar ✓	Confirmar ✓
+OK	OK
+Concluir	Completar
+Telegram ✓	Telegram ✓
+Informe um link http:// ou https://	Indica un enlace http:// o https://
+O link contém caracteres inválidos	El enlace contiene caracteres no válidos
+Apenas links http:// ou https:// são permitidos	Solo se permiten enlaces http:// o https://
+Endereço da internet inválido	Dirección web no válida
+Informe o caminho de um programa local	Indica la ruta de un programa local
+O caminho contém caracteres inválidos	La ruta contiene caracteres no válidos
+Caminhos de rede (UNC) não são permitidos	No se permiten rutas de red (UNC)
+Faltou fechar as aspas do caminho	Falta cerrar las comillas de la ruta
+Use 'Abrir link da internet' para endereços web	Usa 'Abrir enlace web' para direcciones web
+Informe o caminho completo local (ex.: C:\Pasta\app.exe)	Indica la ruta local completa (ej.: C:\Carpeta\app.exe)
+Permitido apenas executável local (.exe, .com, .bat, .cmd)	Solo se permiten ejecutables locales (.exe, .com, .bat, .cmd)
+Programa não encontrado nesse caminho	No se encontró el programa en esa ruta
+Link aberto	Enlace abierto
+Não consegui abrir o link	No se pudo abrir el enlace
+Programa aberto	Programa abierto
+Não consegui abrir o programa	No se pudo abrir el programa
+Disparado (FSE)	Activado (FSE)
+Disparado	Activado
+Adiado 15 min	Pospuesto 15 min
+Confirmado	Confirmado
+Token vazio	Token vacío
+Token inválido do BotFather (esperado número:chave sem espaços)	Token de @BotFather no válido (se espera número:clave sin espacios)
+Não consegui gravar o token no Gerenciador de Credenciais	No se pudo guardar el token en el Administrador de credenciales
+Informe o Chat ID de destino	Indica el Chat ID de destino
+falha ao enviar	error al enviar
+Telegram {}: {}	Telegram {}: {}
+Token do bot não configurado no Cofre do Windows	Token del bot no configurado en el Almacén de Windows
+Código inválido (use 8 letras/números, ex.: K7M2-QX9P)	Código no válido (usa 8 letras/números, ej.: K7M2-QX9P)
+Não achei o PC ({})	No se encontró el PC ({})
+O outro PC não respondeu	El otro PC no respondió
+Pareamento recusado ou código vencido	Emparejamiento rechazado o código caducado
+Pareado com «{}» ✓	Emparejado con «{}» ✓
+WinHTTP indisponível	WinHTTP no disponible
+{} ilegível no Drive	{} ilegible en Drive
+Lembrete	Recordatorio
+Prisma Lembretes	Recordatorios Prisma
+Horário: {} · PC: {}	Hora: {} · PC: {}
+Gatilho: {}	Activador: {}
+Mensagem de teste enviada por {}.	Mensaje de prueba enviado por {}.
+Backup mensal das fotos	Copia mensual de fotos
+Conferir arquivos na aba Backup e rodar verificação.	Revisar archivos en la pestaña Backup y ejecutar verificación.
+Reunião semanal	Reunión semanal
+Link da chamada agendada às 16:30 com a equipe.	Enlace de la llamada programada a las 16:30 con el equipo.
+Comprar passagem de avião	Comprar billete de avión
+Tarifa promocional até 18h · Voo GRU → LIS.	Tarifa promocional hasta las 18:00 · Vuelo GRU → LIS.
+Tarifa promocional até 18h · Voo GRU → LIS · conferir milhas e datas de retorno com antecedência.	Tarifa promocional hasta las 18:00 · Vuelo GRU → LIS · revisar millas y regreso.
+Tomar remédio	Tomar medicina
+Dose das 20:00 — exige confirmação manual para fechar (FSE ativo).	Dosis de las 20:00 — requiere confirmación manual para cerrar (FSE activo).
+Dose noturna com água — exige confirmação manual para fechar.	Dosis nocturna con agua — requiere confirmación manual.
+Reunião semanal com nome de projeto longo para testar quebra e corte	Reunión semanal con un nombre de proyecto largo para probar el recorte
+Pauta: alinhamento das entregas da semana e revisão de arquitetura.	Orden del día: entregas semanales y revisión de arquitectura.
+Abrir utilitário local de catálogo após o envio.	Abrir utilidad local de catálogo tras la subida.
+Pausa para alongar	Pausa para estirar
+Checar e-mails financeiros	Revisar correos financieros
+Link aberto · Telegram ✓	Enlace abierto · Telegram ✓
+Confirmado (FSE)	Confirmado (FSE)
+Atualizar drivers GPU	Actualizar controladores GPU
+Concluído	Completado
+Alertas com som, gatilhos, Telegram e sincronização.	Alertas con sonido, activadores, Telegram y sincronización.

@@ -15,6 +15,7 @@ mod meter;
 mod overlays;
 mod pages;
 mod paste;
+mod reminders;
 mod report;
 mod shader;
 mod shader_profile;

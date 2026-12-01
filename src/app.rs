@@ -82,6 +82,10 @@ const WM_PASTE_KEY: u32 = WM_APP + 99;
 const WM_DEL_KEY: u32 = WM_APP + 108;
 /// Página Backup: escolher a pasta ou o cliente do Google; WPARAM é `pages::backup::PICK_*`.
 pub const WM_PICK_BACKUP: u32 = WM_APP + 109;
+/// Página Lembretes: escolher executável para gatilho local.
+pub const WM_PICK_REMINDER: u32 = WM_APP + 110;
+/// Acorda a thread da interface quando há mudança de lembretes, ações em notificações ou fechamento de aviso remoto.
+pub const WM_REMINDERS_WAKE: u32 = WM_APP + 111;
 /// Escolher o .exe de um atalho da página Atalhos; WPARAM é o atalho.
 const WM_PICK_RUN: u32 = WM_APP + 100;
 /// Janelas da página Shaders; o WPARAM diz qual (`pages::shaders::PICK_*`).
@@ -319,6 +323,14 @@ fn hk_page(id: i32) -> Page {
         HK_MACRO => Page::Controllers,
         HK_SHADER | HK_SHADER_MENU => Page::Shaders,
         HK_HDR_MENU => Page::Hdr,
+        id if (HK_ACT..HK_ACT_END).contains(&id) => {
+            let n = (id - HK_ACT) as u8;
+            if n >= crate::sys::remap::PAGES && n < crate::sys::remap::MACRO_REC {
+                crate::pages::nav_page((n - crate::sys::remap::PAGES) as usize).map_or(Page::Shortcuts, |p| p.0)
+            } else {
+                Page::Shortcuts
+            }
+        }
         id if id >= HK_RUN => Page::Shortcuts,
         _ => Page::Volume,
     }
@@ -570,6 +582,7 @@ pub struct App {
     pub cp: crate::pages::copies::Data,
     pub bk: crate::pages::backup::Data,
     pub su: crate::pages::updates::Data,
+    pub rm: crate::pages::reminders::Data,
     pub boot_sig: Option<String>,
     pub services: Vec<services::Service>,
     pub svc_filter: u8,
@@ -810,6 +823,7 @@ pub fn start(background: bool) {
             cp: Default::default(),
             bk: Default::default(),
             su: Default::default(),
+            rm: Default::default(),
             boot_sig: None,
             services: Vec::new(),
             svc_filter: 0,
@@ -1216,6 +1230,7 @@ pub fn start(background: bool) {
                 "--page=share" => Page::Share,
                 "--page=shaders" => Page::Shaders,
                 "--page=controllers" => Page::Controllers,
+                "--page=reminders" => Page::Reminders,
                 "--page=widget" => Page::Widget,
                 "--page=adjust" => Page::Adjust,
                 "--page=report" => Page::Report,
@@ -1242,6 +1257,9 @@ pub fn start(background: bool) {
             crate::link::set_backup_on(app.on(Page::Backup));
             if app.on(Page::Backup) {
                 crate::backup::start();
+            }
+            if app.on(Page::Reminders) {
+                crate::reminders::start(hub);
             }
         }
         let open = !background && !testing;
@@ -1284,6 +1302,7 @@ pub fn shutdown() {
     crate::sys::remap::flush_last();
     crate::sys::pads::release_pads();
     crate::pages::share::shutdown();
+    crate::reminders::stop();
     with(|a| a.meter.leave(&mut a.cfg));
     with(|a| {
         if a.rec_start.is_some() {
@@ -2166,6 +2185,13 @@ impl App {
                 crate::backup::pause(!on);
             }
             Page::Shaders if !on => pages::shaders::restart(),
+            Page::Reminders => {
+                if on {
+                    crate::reminders::start(self.hub);
+                } else {
+                    crate::reminders::stop();
+                }
+            }
             _ => {}
         }
         self.register_hotkeys();
@@ -3529,6 +3555,11 @@ impl App {
                     crate::pages::backup::test_fill(&mut self.bk, p);
                 }
                 Some("updates") => self.page = Page::Updates,
+                #[cfg(debug_assertions)]
+                Some(p) if p == "reminders" || p.starts_with("reminders-") => {
+                    self.page = Page::Reminders;
+                    crate::pages::reminders::test_fill(&mut self.rm, p);
+                }
                 Some("shortcuts") => self.page = Page::Shortcuts,
                 Some("optimize") => self.page = Page::Optimize,
                 Some("energy") => self.page = Page::Energy,
@@ -4420,6 +4451,7 @@ impl App {
             Page::Copies => crate::pages::copies::enter(self),
             Page::Backup => crate::pages::backup::enter(self),
             Page::Updates => crate::pages::updates::enter(self),
+            Page::Reminders => crate::pages::reminders::enter(self),
             Page::Search => {
                 self.load_disks();
                 self.find_drives = crate::sys::mft::drives();
@@ -4831,6 +4863,12 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     if a.on(Page::Updates) {
                         crate::pages::updates::tick(a);
                     }
+                    if a.on(Page::Reminders) {
+                        crate::reminders::tick(&mut a.toast);
+                        if a.page == Page::Reminders && a.rm.rev != crate::reminders::revision() {
+                            a.invalidate();
+                        }
+                    }
                 } else if w.0 == TIMER_PADS {
                     if a.page == Page::Controllers && a.main.is_some() {
                         crate::pages::controllers::tick(a);
@@ -5036,6 +5074,27 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     a.invalidate();
                 });
             }
+            LRESULT(0)
+        }
+        WM_PICK_REMINDER => {
+            if let Some(path) = capture::choose_exe(h) {
+                with(|a| {
+                    crate::pages::reminders::picked_exe(a, &path);
+                    a.invalidate();
+                });
+            }
+            LRESULT(0)
+        }
+        WM_REMINDERS_WAKE => {
+            with(|a| {
+                crate::reminders::notify::drain_closed();
+                if a.on(Page::Reminders) {
+                    crate::reminders::tick(&mut a.toast);
+                }
+                if a.page == Page::Reminders {
+                    a.invalidate();
+                }
+            });
             LRESULT(0)
         }
         WM_PICK_COPY => {

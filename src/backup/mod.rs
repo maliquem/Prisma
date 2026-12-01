@@ -36,12 +36,12 @@
 #![allow(dead_code)]
 
 pub mod drivefs;
-mod gdrive;
-mod http;
+pub(crate) mod gdrive;
+pub(crate) mod http;
 mod index;
-mod oauth;
+pub(crate) mod oauth;
 mod plan;
-mod provider;
+pub(crate) mod provider;
 mod run;
 pub mod saves;
 mod scan;

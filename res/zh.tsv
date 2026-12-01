@@ -3666,3 +3666,227 @@ envio cancelado	上传已取消
 winsqlite3.dll indisponível	winsqlite3.dll 不可用
 caminho inválido	无效路径
 consulta inválida	无效查询
+Lembretes	提醒
+Página Lembretes	提醒页面
+Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização.	带声音、可配置优先级、触发器、Telegram 和同步的定时提醒。
+Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização entre Prismas.	带声音、可配置优先级、触发器、Telegram 及多台 Prisma 同步的定时提醒。
+Pessoal	个人
+Trabalho	工作
+Viagem	旅行
+Máxima	最高
+Importância	重要程度
+Título	标题
+Único	单次
+Diário	每天
+Semanal	每周
+Mensal	每月
+A cada 1 minuto	每 1 分钟
+A cada {} minutos	每 {} 分钟
+A cada 1 hora	每 1 小时
+A cada {} horas	每 {} 小时
+A cada N minutos	每隔 N 分钟
+A cada N horas	每隔 N 小时
+Discreta	低调
+Destacada	高亮
+Agressiva	强提醒
+Canto inferior direito	右下角
+Canto superior direito	右上角
+Canto inferior esquerdo	左下角
+Canto superior esquerdo	左上角
+Centro da tela	屏幕中央
+Sino leve	轻柔铃声
+Toque Prisma	Prisma 提示音
+Alerta duplo	双响警报
+Sirene curta	短促警报声
+5 s	5 秒
+12 s	12 秒
+30 s	30 秒
+60 s	60 秒
+Até confirmar	直到确认
+Alta e Máxima + marcados	高和最高 + 已勾选
+Todos os lembretes	所有提醒
+Somente marcados	仅已勾选
+Abrir link da internet	打开网页链接
+Abrir programa do PC	打开本地程序
+Botão na notificação	通知上的按钮
+Abrir automaticamente ao disparar	触发时自动打开
++ Novo lembrete	+ 新建提醒
+Notificações	通知
+Sincronização & Telegram	同步与 Telegram
+● Drive + P2P ativos ({} PCs)	● Drive + P2P 运行中（{} 台电脑）
+● Drive ativo	● Drive 运行中
+● P2P ativo ({} PCs)	● P2P 运行中（{} 台电脑）
+Sincronização desligada	同步已关闭
+Buscar por título, tipo ou detalhes...	按标题、类型或详情搜索...
+Nenhum lembrete agendado ainda.	还没有定时提醒。
+Nenhum lembrete encontrado neste filtro.	此筛选条件下没有找到提醒。
+Crie um lembrete com alerta na tela, som WASAPI, gatilho de link/programa, Telegram e sincronização.	创建带有屏幕提醒、WASAPI 声音、链接/程序触发器、Telegram 与同步的提醒。
+Testar aviso	测试弹窗
+Ativar/desativar	启用/停用
+FSE	FSE
+Adiado	已推迟
+Sem detalhes adicionais.	无更多详情。
+botão	按钮
+Gatilho	触发器
+Histórico de disparos	触发历史
+Guarda os últimos 10 a 200 lembretes disparados (sincronizado entre Prismas).	保存最近 10 到 200 条已触发提醒（多台 Prisma 之间同步）。
+Guardar últimos:	保留最近:
+Limpar histórico?	清空历史记录？
+Os registros anteriores somem também nos PCs sincronizados.	先前的记录也会在同步的其他电脑上清除。
+Histórico limpo	历史记录已清空
+Histórico vazio.	历史记录为空。
+Reagendar	重新安排
+Disparado em	触发于
+Reagendado para daqui a 1 hora	已重新安排在 1 小时后
+Cada nível de importância (ou regra própria por Tipo) escolhe o estilo visual, posição, som WASAPI e se pode tentar sobrepor jogos em Fullscreen Exclusivo (FSE).	每个重要程度（或按类型的自定义规则）可设置外观样式、位置、WASAPI 声音以及是否尝试覆盖独占全屏（FSE）游戏。
+Regras por tipo	按类型规则
++ Adicionar regra	+ 添加规则
+Ou digite o tipo…	或输入自定义类型…
+Obs. sobre Fullscreen Exclusivo (FSE): a opção Prioridade máxima é opcional e desligada por padrão nos níveis Baixa/Normal/Alta. Quando ativa, tenta exibir a janela acima de borderless/DWM e, se o driver bloquear em FSE verdadeiro, pode alternar foco brevemente para garantir que o alerta apareça.	关于独占全屏（FSE）：最高优先级为可选项，在低/普通/高重要度下默认关闭。开启后会尝试置于无边框/DWM 之上；若驱动阻止真正的独占全屏叠加，可能会短暂切换焦点以确保显示提醒。
+Testar agora	立即测试
+Testar som	测试声音
+Prévia	预览
+Exemplo ao vivo com estilo, som e prioridade configurados.	使用当前样式、声音和优先级设置的实时示例。
+Estilo visual	视觉样式
+Posição	位置
+Duração na tela	屏幕停留时长
+Som WASAPI	WASAPI 提示音
+Sempre no topo (borderless)	始终置顶（无边框）
+Prioridade máxima (FSE)	最高优先级（FSE）
+Enviar no Telegram	发送到 Telegram
+Bot do Telegram	Telegram 机器人
+Conectado	已连接
+Sem token	无令牌
+Falta Chat ID	缺少 Chat ID
+Token do bot (Cofre do Windows)	机器人令牌（Windows 凭据管理器）
+Não configurado	未配置
+Colar token	粘贴令牌
+Digitar	输入
+Excluir	删除
+Copiar	复制
+Token salvo no Cofre do Windows	令牌已保存到 Windows 凭据管理器
+Copie o token do BotFather antes de colar	请先从 @BotFather 复制令牌再粘贴
+Token removido do Cofre	已从凭据管理器移除令牌
+Chat ID de destino	目标 Chat ID
+Ex.: 1948273610 ou @canal	例如：1948273610 或 @channel
+Testar envio	测试发送
+Mensagem de teste enviada ✓	测试消息已发送 ✓
+Enviando mensagem de teste…	正在发送测试消息…
+Enviado de forma assíncrona via WinHTTP (api.telegram.org). O token nunca vai para config.ini nem para logs.	通过 WinHTTP（api.telegram.org）异步发送。令牌绝不会写入 config.ini 或日志。
+Sincronização entre Prismas	Prisma 之间同步
+Google Drive assíncrono (reminders.json)	异步 Google Drive（reminders.json）
+Desligado. Mescla por id e última edição (tombstones evitam duplicados).	已关闭。按 id 与最后更新时间合并（墓碑机制避免重复）。
+Conta Google desconectada. Entre na aba Backup → Conta para sincronizar.	Google 账号未连接。请在「备份 → 账号」中登录以启用同步。
+Sincronizando reminders.json com o Google Drive…	正在与 Google Drive 同步 reminders.json…
+Última sincronização:	上次同步：
+Pronto para sincronizar (mesmo OAuth do Backup).	就绪，可开始同步（复用备份的 OAuth 授权）。
+Sincronizar agora	立即同步
+Abrir Backup	打开备份
+Sincronização com o Drive iniciada	已启动 Drive 同步
+P2P em tempo real (via iroh)	实时 P2P（通过 iroh）
+P2P em tempo real	实时 P2P
+P2P indisponível nesta cópia (compilada sem a feature stream).	此版本不可用 P2P（编译时未启用 stream 特性）。
+ativo	运行中
+Gerar código	生成配对码
+Código (ex.: K7M2-QX9P)	配对码（例：K7M2-QX9P）
+Publicado ✓	已发布 ✓
+Sem relé	无中继
+Publicando…	正在发布…
+Código:	配对码：
+Código de pareamento P2P copiado	已复制 P2P 配对码
+Nenhum PC pareado ainda.	尚未配对任何电脑。
+Token do Bot do Telegram	Telegram 机器人令牌
+Salvo apenas no Gerenciador de Credenciais do Windows.	仅保存在 Windows 凭据管理器中。
+Cole ou digite o token do @BotFather (ex.: 123456:AAH...)	粘贴或输入 @BotFather 令牌（例：123456:AAH...）
+Editar lembrete	编辑提醒
+Novo lembrete	新建提醒
+Ex.: Tomar remédio, Reunião semanal…	例：服药、每周例会…
+Personalizado…	自定义…
+Digite o nome do tipo personalizado	输入自定义类型名称
+Data e hora	日期与时间
++15 min	+15 分钟
++1 hora	+1 小时
+Amanhã	明天
+Repetição	重复
+Detalhes / corpo	详情/正文
+Observações mostradas na notificação e no Telegram…	显示在通知和 Telegram 中的说明内容…
+Gatilho ao ativar	触发器类型
+Modo do gatilho	触发方式
+Link (http:// ou https://)	链接（http:// 或 https://）
+Caminho do programa local	本地程序路径
+Procurar .exe	浏览 .exe
+Gatilho válido ✓	触发器有效 ✓
+Enviar também no Telegram	同时发送到 Telegram
+Prioridade máxima até em jogo Fullscreen Exclusivo (FSE)	最高优先级，甚至尝试覆盖独占全屏（FSE）游戏
+Pode alternar foco se o driver bloquear sobreposição em FSE verdadeiro.	若驱动阻止真独占全屏叠加，可能会短暂切换窗口焦点。
+Salvar lembrete	保存提醒
+Informe um título para o lembrete	请输入提醒标题
+Notificações — 4 estilos	通知弹窗 — 4 种样式
+Prévia dos cartões flutuantes por nível de importância e prioridade FSE.	按重要程度和 FSE 优先级展示的悬浮通知卡片预览。
+{} · FSE	{} · FSE
+Abrir link ↗	打开链接 ↗
+Abrir programa ↗	打开程序 ↗
+Adiar {} min	推迟 {} 分钟
+Confirmar ✓	确认 ✓
+OK	确定
+Concluir	完成
+Telegram ✓	Telegram ✓
+Informe um link http:// ou https://	请输入 http:// 或 https:// 链接
+O link contém caracteres inválidos	链接包含无效字符
+Apenas links http:// ou https:// são permitidos	仅允许 http:// 或 https:// 链接
+Endereço da internet inválido	无效的网址
+Informe o caminho de um programa local	请输入本地程序路径
+O caminho contém caracteres inválidos	路径包含无效字符
+Caminhos de rede (UNC) não são permitidos	不允许使用网络路径（UNC）
+Faltou fechar as aspas do caminho	路径缺少闭合引号
+Use 'Abrir link da internet' para endereços web	网址请使用「打开网页链接」
+Informe o caminho completo local (ex.: C:\Pasta\app.exe)	请输入完整本地路径（例：C:\Folder\app.exe）
+Permitido apenas executável local (.exe, .com, .bat, .cmd)	仅允许本地可执行文件（.exe、.com、.bat、.cmd）
+Programa não encontrado nesse caminho	在该路径未找到程序
+Link aberto	已打开链接
+Não consegui abrir o link	无法打开链接
+Programa aberto	已打开程序
+Não consegui abrir o programa	无法打开程序
+Disparado (FSE)	已触发（FSE）
+Disparado	已触发
+Adiado 15 min	已推迟 15 分钟
+Confirmado	已确认
+Token vazio	令牌为空
+Token inválido do BotFather (esperado número:chave sem espaços)	@BotFather 令牌无效（应为无空格的 数字:密钥 格式）
+Não consegui gravar o token no Gerenciador de Credenciais	无法将令牌写入凭据管理器
+Informe o Chat ID de destino	请输入目标 Chat ID
+falha ao enviar	发送失败
+Telegram {}: {}	Telegram {}: {}
+Token do bot não configurado no Cofre do Windows	尚未在 Windows 凭据管理器中配置机器人令牌
+Código inválido (use 8 letras/números, ex.: K7M2-QX9P)	配对码无效（请使用 8 位字母/数字，例：K7M2-QX9P）
+Não achei o PC ({})	未找到电脑（{}）
+O outro PC não respondeu	对方电脑未响应
+Pareamento recusado ou código vencido	配对被拒绝或配对码已过期
+Pareado com «{}» ✓	已与「{}」配对 ✓
+WinHTTP indisponível	WinHTTP 不可用
+{} ilegível no Drive	Drive 上的 {} 无法读取
+Lembrete	提醒
+Prisma Lembretes	Prisma 提醒
+Horário: {} · PC: {}	时间：{} · 电脑：{}
+Gatilho: {}	触发器：{}
+Mensagem de teste enviada por {}.	由 {} 发送的测试消息。
+Backup mensal das fotos	每月照片备份
+Conferir arquivos na aba Backup e rodar verificação.	在「备份」标签页检查文件并运行校验。
+Reunião semanal	每周例会
+Link da chamada agendada às 16:30 com a equipe.	16:30 团队会议通话链接。
+Comprar passagem de avião	购买机票
+Tarifa promocional até 18h · Voo GRU → LIS.	优惠票价截止 18:00 · 航班 GRU → LIS。
+Tarifa promocional até 18h · Voo GRU → LIS · conferir milhas e datas de retorno com antecedência.	18:00 前特价票 · GRU → LIS · 提前确认里程与返程日期。
+Tomar remédio	服药
+Dose das 20:00 — exige confirmação manual para fechar (FSE ativo).	20:00 剂量 — 需手动确认才关闭（FSE 已开启）。
+Dose noturna com água — exige confirmação manual para fechar.	晚间温水服药 — 需手动确认关闭。
+Reunião semanal com nome de projeto longo para testar quebra e corte	包含超长项目名称的每周例会（用于测试换行与省略号截断）
+Pauta: alinhamento das entregas da semana e revisão de arquitetura.	议程：确认本周交付目标与架构评审。
+Abrir utilitário local de catálogo após o envio.	上传完成后打开本地目录工具。
+Pausa para alongar	起身拉伸休息
+Checar e-mails financeiros	检查财务邮件
+Link aberto · Telegram ✓	已打开链接 · Telegram ✓
+Confirmado (FSE)	已确认（FSE）
+Atualizar drivers GPU	更新显卡驱动
+Concluído	已完成
+Alertas com som, gatilhos, Telegram e sincronização.	带声音、触发器、Telegram 和同步的提醒。

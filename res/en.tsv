@@ -3672,3 +3672,227 @@ envio cancelado	upload cancelled
 winsqlite3.dll indisponível	winsqlite3.dll unavailable
 caminho inválido	invalid path
 consulta inválida	invalid query
+Lembretes	Reminders
+Página Lembretes	Reminders page
+Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização.	Scheduled alerts with sound, configurable priority, triggers, Telegram and sync.
+Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização entre Prismas.	Scheduled alerts with sound, configurable priority, triggers, Telegram and Prisma sync.
+Pessoal	Personal
+Trabalho	Work
+Viagem	Travel
+Máxima	Max
+Importância	Importance
+Título	Title
+Único	Once
+Diário	Daily
+Semanal	Weekly
+Mensal	Monthly
+A cada 1 minuto	Every 1 minute
+A cada {} minutos	Every {} minutes
+A cada 1 hora	Every 1 hour
+A cada {} horas	Every {} hours
+A cada N minutos	Every N minutes
+A cada N horas	Every N hours
+Discreta	Subtle
+Destacada	Highlighted
+Agressiva	Aggressive
+Canto inferior direito	Bottom right corner
+Canto superior direito	Top right corner
+Canto inferior esquerdo	Bottom left corner
+Canto superior esquerdo	Top left corner
+Centro da tela	Center of screen
+Sino leve	Soft chime
+Toque Prisma	Prisma chime
+Alerta duplo	Double alert
+Sirene curta	Short siren
+5 s	5 s
+12 s	12 s
+30 s	30 s
+60 s	60 s
+Até confirmar	Until confirmed
+Alta e Máxima + marcados	High & Max + checked
+Todos os lembretes	All reminders
+Somente marcados	Checked only
+Abrir link da internet	Open web link
+Abrir programa do PC	Open local program
+Botão na notificação	Button on notification
+Abrir automaticamente ao disparar	Open automatically when fired
++ Novo lembrete	+ New reminder
+Notificações	Notifications
+Sincronização & Telegram	Sync & Telegram
+● Drive + P2P ativos ({} PCs)	● Drive + P2P active ({} PCs)
+● Drive ativo	● Drive active
+● P2P ativo ({} PCs)	● P2P active ({} PCs)
+Sincronização desligada	Sync off
+Buscar por título, tipo ou detalhes...	Search by title, type or details...
+Nenhum lembrete agendado ainda.	No reminders scheduled yet.
+Nenhum lembrete encontrado neste filtro.	No reminders match this filter.
+Crie um lembrete com alerta na tela, som WASAPI, gatilho de link/programa, Telegram e sincronização.	Create a reminder with on-screen alert, WASAPI sound, link/program trigger, Telegram and sync.
+Testar aviso	Test alert
+Ativar/desativar	Enable/disable
+FSE	FSE
+Adiado	Snoozed
+Sem detalhes adicionais.	No extra details.
+botão	button
+Gatilho	Trigger
+Histórico de disparos	Trigger history
+Guarda os últimos 10 a 200 lembretes disparados (sincronizado entre Prismas).	Keeps the last 10 to 200 triggered reminders (synced across Prismas).
+Guardar últimos:	Keep last:
+Limpar histórico?	Clear history?
+Os registros anteriores somem também nos PCs sincronizados.	Past entries will also be removed on synced PCs.
+Histórico limpo	History cleared
+Histórico vazio.	History is empty.
+Reagendar	Reschedule
+Disparado em	Triggered at
+Reagendado para daqui a 1 hora	Rescheduled for 1 hour from now
+Cada nível de importância (ou regra própria por Tipo) escolhe o estilo visual, posição, som WASAPI e se pode tentar sobrepor jogos em Fullscreen Exclusivo (FSE).	Each importance level (or custom Type rule) chooses visual style, position, WASAPI sound, and whether to attempt Exclusive Fullscreen (FSE) overlay.
+Regras por tipo	Per-type rules
++ Adicionar regra	+ Add rule
+Ou digite o tipo…	Or type custom name…
+Obs. sobre Fullscreen Exclusivo (FSE): a opção Prioridade máxima é opcional e desligada por padrão nos níveis Baixa/Normal/Alta. Quando ativa, tenta exibir a janela acima de borderless/DWM e, se o driver bloquear em FSE verdadeiro, pode alternar foco brevemente para garantir que o alerta apareça.	FSE note: Top priority is optional and OFF by default on Low/Normal/High levels. When enabled, it attempts to display above borderless/DWM and, if the driver blocks true Exclusive Fullscreen, may briefly switch focus so the alert appears.
+Testar agora	Test now
+Testar som	Test sound
+Prévia	Preview
+Exemplo ao vivo com estilo, som e prioridade configurados.	Live example with configured style, sound and priority.
+Estilo visual	Visual style
+Posição	Position
+Duração na tela	On-screen duration
+Som WASAPI	WASAPI sound
+Sempre no topo (borderless)	Always on top (borderless)
+Prioridade máxima (FSE)	Top priority (FSE)
+Enviar no Telegram	Send to Telegram
+Bot do Telegram	Telegram Bot
+Conectado	Connected
+Sem token	No token
+Falta Chat ID	Missing Chat ID
+Token do bot (Cofre do Windows)	Bot token (Windows Vault)
+Não configurado	Not configured
+Colar token	Paste token
+Digitar	Enter
+Excluir	Delete
+Copiar	Copy
+Token salvo no Cofre do Windows	Token saved in Windows Vault
+Copie o token do BotFather antes de colar	Copy the token from @BotFather before pasting
+Token removido do Cofre	Token removed from Vault
+Chat ID de destino	Target Chat ID
+Ex.: 1948273610 ou @canal	e.g. 1948273610 or @channel
+Testar envio	Test send
+Mensagem de teste enviada ✓	Test message sent ✓
+Enviando mensagem de teste…	Sending test message…
+Enviado de forma assíncrona via WinHTTP (api.telegram.org). O token nunca vai para config.ini nem para logs.	Sent asynchronously via WinHTTP (api.telegram.org). Token is never stored in config.ini or logs.
+Sincronização entre Prismas	Sync between Prismas
+Google Drive assíncrono (reminders.json)	Async Google Drive (reminders.json)
+Desligado. Mescla por id e última edição (tombstones evitam duplicados).	Off. Merges by id and latest update (tombstones prevent duplicates).
+Conta Google desconectada. Entre na aba Backup → Conta para sincronizar.	Google account disconnected. Sign in under Backup → Account to sync.
+Sincronizando reminders.json com o Google Drive…	Syncing reminders.json with Google Drive…
+Última sincronização:	Last sync:
+Pronto para sincronizar (mesmo OAuth do Backup).	Ready to sync (reuses Backup OAuth).
+Sincronizar agora	Sync now
+Abrir Backup	Open Backup
+Sincronização com o Drive iniciada	Drive sync started
+P2P em tempo real (via iroh)	Real-time P2P (via iroh)
+P2P em tempo real	Real-time P2P
+P2P indisponível nesta cópia (compilada sem a feature stream).	P2P unavailable in this build (compiled without the stream feature).
+ativo	active
+Gerar código	Generate code
+Código (ex.: K7M2-QX9P)	Code (e.g. K7M2-QX9P)
+Publicado ✓	Published ✓
+Sem relé	No relay
+Publicando…	Publishing…
+Código:	Code:
+Código de pareamento P2P copiado	P2P pairing code copied
+Nenhum PC pareado ainda.	No paired PCs yet.
+Token do Bot do Telegram	Telegram Bot Token
+Salvo apenas no Gerenciador de Credenciais do Windows.	Stored only in Windows Credential Manager.
+Cole ou digite o token do @BotFather (ex.: 123456:AAH...)	Paste or enter the @BotFather token (e.g. 123456:AAH...)
+Editar lembrete	Edit reminder
+Novo lembrete	New reminder
+Ex.: Tomar remédio, Reunião semanal…	e.g. Take medication, Weekly meeting…
+Personalizado…	Custom…
+Digite o nome do tipo personalizado	Enter custom type name
+Data e hora	Date and time
++15 min	+15 min
++1 hora	+1 hour
+Amanhã	Tomorrow
+Repetição	Repeat
+Detalhes / corpo	Details / body
+Observações mostradas na notificação e no Telegram…	Notes shown in the notification and Telegram…
+Gatilho ao ativar	Trigger on alert
+Modo do gatilho	Trigger mode
+Link (http:// ou https://)	Link (http:// or https://)
+Caminho do programa local	Local program path
+Procurar .exe	Browse .exe
+Gatilho válido ✓	Valid trigger ✓
+Enviar também no Telegram	Also send to Telegram
+Prioridade máxima até em jogo Fullscreen Exclusivo (FSE)	Top priority even over Exclusive Fullscreen (FSE) games
+Pode alternar foco se o driver bloquear sobreposição em FSE verdadeiro.	May switch focus briefly if the driver blocks overlay in true FSE.
+Salvar lembrete	Save reminder
+Informe um título para o lembrete	Enter a reminder title
+Notificações — 4 estilos	Notifications — 4 styles
+Prévia dos cartões flutuantes por nível de importância e prioridade FSE.	Preview of floating cards by importance level and FSE priority.
+{} · FSE	{} · FSE
+Abrir link ↗	Open link ↗
+Abrir programa ↗	Open program ↗
+Adiar {} min	Snooze {} min
+Confirmar ✓	Confirm ✓
+OK	OK
+Concluir	Done
+Telegram ✓	Telegram ✓
+Informe um link http:// ou https://	Enter an http:// or https:// link
+O link contém caracteres inválidos	The link contains invalid characters
+Apenas links http:// ou https:// são permitidos	Only http:// or https:// links are allowed
+Endereço da internet inválido	Invalid web address
+Informe o caminho de um programa local	Enter a local program path
+O caminho contém caracteres inválidos	The path contains invalid characters
+Caminhos de rede (UNC) não são permitidos	Network paths (UNC) are not allowed
+Faltou fechar as aspas do caminho	Closing quote is missing in the path
+Use 'Abrir link da internet' para endereços web	Use 'Open web link' for web addresses
+Informe o caminho completo local (ex.: C:\Pasta\app.exe)	Enter the full local path (e.g. C:\Folder\app.exe)
+Permitido apenas executável local (.exe, .com, .bat, .cmd)	Only local executables allowed (.exe, .com, .bat, .cmd)
+Programa não encontrado nesse caminho	Program not found at that path
+Link aberto	Link opened
+Não consegui abrir o link	Could not open the link
+Programa aberto	Program opened
+Não consegui abrir o programa	Could not open the program
+Disparado (FSE)	Triggered (FSE)
+Disparado	Triggered
+Adiado 15 min	Snoozed 15 min
+Confirmado	Confirmed
+Token vazio	Empty token
+Token inválido do BotFather (esperado número:chave sem espaços)	Invalid @BotFather token (expected id:secret with no spaces)
+Não consegui gravar o token no Gerenciador de Credenciais	Could not save token to Credential Manager
+Informe o Chat ID de destino	Enter the target Chat ID
+falha ao enviar	send failed
+Telegram {}: {}	Telegram {}: {}
+Token do bot não configurado no Cofre do Windows	Bot token not configured in Windows Vault
+Código inválido (use 8 letras/números, ex.: K7M2-QX9P)	Invalid code (use 8 letters/digits, e.g. K7M2-QX9P)
+Não achei o PC ({})	PC not found ({})
+O outro PC não respondeu	The other PC did not respond
+Pareamento recusado ou código vencido	Pairing rejected or code expired
+Pareado com «{}» ✓	Paired with "{}" ✓
+WinHTTP indisponível	WinHTTP unavailable
+{} ilegível no Drive	{} unreadable on Drive
+Lembrete	Reminder
+Prisma Lembretes	Prisma Reminders
+Horário: {} · PC: {}	Time: {} · PC: {}
+Gatilho: {}	Trigger: {}
+Mensagem de teste enviada por {}.	Test message sent by {}.
+Backup mensal das fotos	Monthly photo backup
+Conferir arquivos na aba Backup e rodar verificação.	Check files in the Backup tab and run a verification.
+Reunião semanal	Weekly meeting
+Link da chamada agendada às 16:30 com a equipe.	Call link scheduled at 16:30 with the team.
+Comprar passagem de avião	Buy flight ticket
+Tarifa promocional até 18h · Voo GRU → LIS.	Promo fare until 18:00 · Flight GRU → LIS.
+Tarifa promocional até 18h · Voo GRU → LIS · conferir milhas e datas de retorno com antecedência.	Promo fare until 18:00 · Flight GRU → LIS · check miles and return dates ahead.
+Tomar remédio	Take medication
+Dose das 20:00 — exige confirmação manual para fechar (FSE ativo).	20:00 dose — requires manual confirmation to close (FSE active).
+Dose noturna com água — exige confirmação manual para fechar.	Evening dose with water — requires manual confirmation to close.
+Reunião semanal com nome de projeto longo para testar quebra e corte	Weekly meeting with a very long project title to test wrapping and clipping
+Pauta: alinhamento das entregas da semana e revisão de arquitetura.	Agenda: weekly deliverables alignment and architecture review.
+Abrir utilitário local de catálogo após o envio.	Open local catalog utility after upload.
+Pausa para alongar	Stretch break
+Checar e-mails financeiros	Check finance emails
+Link aberto · Telegram ✓	Link opened · Telegram ✓
+Confirmado (FSE)	Confirmed (FSE)
+Atualizar drivers GPU	Update GPU drivers
+Concluído	Done
+Alertas com som, gatilhos, Telegram e sincronização.	Alerts with sound, triggers, Telegram and sync.
