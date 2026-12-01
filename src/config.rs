@@ -474,6 +474,8 @@ pub struct Config {
     pub pad_xbox: bool,
     /// Ponte: todos os controles juntos num Xbox só.
     pub pad_xbox_merge: bool,
+    /// Ponte: manter o Xbox virtual conectado só quando houver um jogo em primeiro plano.
+    pub pad_xbox_game_only: bool,
     /// O usbip-win2 veio com a instalação da ponte pelo Prisma: a remoção tira ele também.
     pub xbridge_usbip: bool,
     /// Ações do radial do Prisma, de cima no sentido do relógio (`sys::radial::EMPTY`: vazio).
@@ -676,6 +678,7 @@ impl Default for Config {
             dsx_udp: false,
             pad_xbox: false,
             pad_xbox_merge: false,
+            pad_xbox_game_only: false,
             xbridge_usbip: false,
             pad_radial: radial_default(),
             pad_radial_prog: std::array::from_fn(|_| Default::default()),
@@ -895,6 +898,24 @@ impl Config {
         // Quem já usa não vê as boas-vindas, e a versão instalada sempre abriu como administrador.
         c.welcome = false;
         c.always_admin = crate::startup::is_installed();
+        let power_seen = c.parse_lines(&text);
+        if !power_seen {
+            c.meter_items |= crate::meter::ITEM_POWER;
+        }
+        c.drop_helpers();
+        // A lista substitui a lembrança antiga por programa.
+        for p in c.profiles.iter_mut().filter(|p| p.borderless) {
+            p.borderless = false;
+            if !c.fs_apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&p.exe)) {
+                c.fs_apps.push(FsApp { exe: p.exe.clone(), path: String::new(), auto: true, kind: 0 });
+            }
+        }
+        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(game_lines(&c.text()));
+        c
+    }
+
+    fn parse_lines(&mut self, text: &str) -> bool {
+        let c = self;
         let mut power_seen = false;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -1072,6 +1093,7 @@ impl Config {
                 "dsx_udp" => c.dsx_udp = b,
                 "pad_xbox" => c.pad_xbox = b,
                 "pad_xbox_merge" => c.pad_xbox_merge = b,
+                "pad_xbox_game_only" => c.pad_xbox_game_only = b,
                 "xbridge_usbip" => c.xbridge_usbip = b,
                 "pad_radial" => c.pad_radial = parse_radial(v).unwrap_or_else(radial_default),
                 "pad_radial_prog" => c.pad_radial_prog = parse_radial_prog(v),
@@ -1125,20 +1147,7 @@ impl Config {
                 _ => {}
             }
         }
-        // O plano de energia entrou no medidor completo depois: aparece uma vez para quem já usava.
-        if !power_seen {
-            c.meter_items |= crate::meter::ITEM_POWER;
-        }
-        c.drop_helpers();
-        // A lista substitui a lembrança antiga por programa.
-        for p in c.profiles.iter_mut().filter(|p| p.borderless) {
-            p.borderless = false;
-            if !c.fs_apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&p.exe)) {
-                c.fs_apps.push(FsApp { exe: p.exe.clone(), path: String::new(), auto: true, kind: 0 });
-            }
-        }
-        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(game_lines(&c.text()));
-        c
+        power_seen
     }
 
     /// O config.ini como `save` grava.
@@ -1236,6 +1245,7 @@ impl Config {
         let _ = writeln!(s, "dsx_udp={}", b(self.dsx_udp));
         let _ = writeln!(s, "pad_xbox={}", b(self.pad_xbox));
         let _ = writeln!(s, "pad_xbox_merge={}", b(self.pad_xbox_merge));
+        let _ = writeln!(s, "pad_xbox_game_only={}", b(self.pad_xbox_game_only));
         let _ = writeln!(s, "xbridge_usbip={}", b(self.xbridge_usbip));
         let _ = writeln!(s, "pad_radial={}", self.pad_radial.map(|a| a.to_string()).join(","));
         let _ = writeln!(s, "pad_fixed={}", self.pad_fixed.iter().map(|(k, n)| format!("{k}\t{n}")).collect::<Vec<_>>().join("|"));
@@ -1705,5 +1715,21 @@ mod tests {
         assert!(!g.idle(30, 129));
         assert!(g.idle(30, 130));
         assert!(!MeterGame::default().idle(7, 500));
+    }
+
+    #[test]
+    fn pad_xbox_game_only_round_trip() {
+        let mut c = Config::default();
+        assert!(!c.pad_xbox_game_only);
+        c.pad_xbox_game_only = true;
+        let text = c.text();
+        assert!(text.contains("pad_xbox_game_only=1\n"));
+        let mut back = Config::default();
+        back.parse_lines(&text);
+        assert!(back.pad_xbox_game_only);
+        let mut off = Config::default();
+        off.pad_xbox_game_only = true;
+        off.parse_lines("pad_xbox_game_only=0\n");
+        assert!(!off.pad_xbox_game_only);
     }
 }

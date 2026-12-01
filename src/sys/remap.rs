@@ -2162,6 +2162,11 @@ pub fn kbm() -> bool {
     KBM.load(Ordering::Relaxed)
 }
 
+/// Jogos explícitos do Medidor (em minúsculas), para o detector de jogo da ponte Xbox.
+pub fn games() -> Vec<String> {
+    RUN.lock().unwrap().as_ref().map(|r| r.games.clone()).unwrap_or_default()
+}
+
 /// O motor do perfil já começou (roda nos dois modos, Nativo e Teclado e mouse).
 pub fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
@@ -2818,7 +2823,7 @@ fn on_focus(pid: u32, full: bool) {
         }
         let named = |n: &str| r.profiles.iter().position(|p| p.name == n).unwrap_or(0);
         // Como o modo jogo da energia: navegador, player, acesso remoto e lançador nunca são jogo.
-        let game = r.games.contains(&exe) || (!super::power::not_game(&exe) && (full || super::power::in_library(&path)));
+        let game = super::power::is_game(&exe, &path, full, &r.games);
         // O mesmo programa (só voltou o foco, ou o perfil foi gravado): fica o perfil de agora.
         let keep = (r.exe == exe).then_some(r.cur);
         // O último usado vale sempre que o jogo só voltou ao foco (Alt+Tab); ao abrir de novo, só

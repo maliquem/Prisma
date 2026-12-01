@@ -3605,3 +3605,14 @@ Print Screen liberado do Windows	Print Screen released from Windows
 Não consegui mudar a opção do Windows	Could not change the Windows setting
 A função Backup está desligada	Backup is turned off
 Esta função está desligada no Prisma	This feature is turned off in Prisma
+Aguardando um jogo abrir.	Waiting for a game to open.
+aguardando um jogo abrir no host	waiting for a game to open on host
+Controle virtual	Virtual controller
+Sempre conectado	Always connected
+Só quando houver um jogo	Only when a game is running
+Em «Só quando houver um jogo», o controle Xbox virtual só liga quando há um jogo em primeiro plano.	In "Only when a game is running", the virtual Xbox controller only connects when a game is in the foreground.
+Microfone do host	Host microphone
+Microfone padrão do Windows	Windows default microphone
+Microfone do host ligado: quem assiste escuta o microfone deste PC.	Host microphone is on: viewers can hear this PC's microphone.
+Microfone do host ligado na configuração própria de algum aparelho.	Host microphone is on in some device's custom settings.
+Desligar microfone do host	Turn off host microphone

@@ -135,6 +135,12 @@ struct State {
     net_for: String,
     /// Saídas e entradas de som, lidas a cada 5 s.
     sound_devs: (Vec<crate::sys::audio::Device>, Vec<crate::sys::audio::Device>, Option<Instant>),
+    /// Fotos de teste: mostra o aviso de microfone do host ligado.
+    test_mic: bool,
+    /// Alturas medidas dos cartões roláveis.
+    main_lh: f32,
+    host_lh: f32,
+    host_rh: f32,
 }
 
 /// Fotos de teste: `--test-tab=N` abre numa aba e `--test-invite` mostra a janela do convite.
@@ -160,6 +166,9 @@ fn test_setup() -> State {
                 s.test_invite = Some(Shown { code: "K7M2-QX9P".into(), long: Some("PRISMA-EXEMPLO".into()), published: Some(true), until: stream::unix_now() + 598 });
                 s.seen = "K7M2-QX9P".into();
                 s.popup = true;
+            }
+            if a == "--test-mic" {
+                s.test_mic = true;
             }
         }
     }
@@ -604,6 +613,34 @@ fn invite_sheet(ui: &mut Ui, app: &mut App, st: &mut State, s: &Shown) {
     }
 }
 
+fn mic_warn_banner(ui: &mut Ui, app: &mut App, all: &mut Opts, ids: &[String], test_mic: &mut bool, force_on: bool, x: f32, y: f32, w: f32) -> (f32, bool) {
+    let (global_on, own_on) = all.host_mic_active(ids);
+    let active = global_on || own_on || force_on || *test_mic;
+    if !active {
+        return (0.0, false);
+    }
+    let msg = if !(global_on || force_on || *test_mic) && own_on {
+        "Microfone do host ligado na configuração própria de algum aparelho."
+    } else {
+        "Microfone do host ligado: quem assiste escuta o microfone deste PC."
+    };
+    let text = crate::i18n::tr(msg);
+    let th = crate::ui::gfx::measure(&text, 12.0, Weight::Regular, Some(w - 20.0)).1.ceil();
+    let bh = 52.0 + th;
+    let box_r = rect(x, y, w, bh);
+    ui.c.round(box_r, 8.0, CARD2);
+    ui.c.round_line(box_r, 8.0, WARN, 1.0);
+    ui.c.text_wrap(rect(x + 10.0, y + 8.0, w - 20.0, th), msg, 12.0, WARN, Weight::Regular);
+    let turned_off = ui.button("sh-host-mic-off", rect(x + 10.0, y + 14.0 + th, w - 20.0, 30.0), "Desligar microfone do host", false);
+    if turned_off {
+        *test_mic = false;
+        if Opts::clear_host_mic(all, ids).is_err() {
+            app.toast.info("Não deu para salvar. Com o serviço, abra o Prisma como administrador.");
+        }
+    }
+    (bh + 8.0, turned_off)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &mut Opts, client: &mut ClientOpts, shown: &Option<Shown>, x: f32, top: f32, w: f32, h: f32) {
     let service = stream::service::installed();
@@ -615,9 +652,13 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     let ix = l.x + 16.0;
     let iw = l.w - 32.0;
     ui.title(rect(ix, l.y + 12.0, iw, 22.0), "Este PC");
-    let mut y = l.y + 40.0;
+    let sy = l.y + 38.0;
+    let sh = (l.bottom() - sy - 10.0).max(0.0);
+    let sw = if st.main_lh > sh { iw - crate::ui::BAR_W - 4.0 } else { iw };
+    ui.begin_scroll("sh-main-l", rect(ix, sy, iw - 2.0, sh), st.main_lh);
+    let mut y = sy + 2.0;
     let me = stream::me().map(|(n, id)| format!("«{n}», id {id}")).unwrap_or_default();
-    ui.c.text_raw(rect(ix, y, iw, 20.0), &me, 13.0, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_raw(rect(ix, y, sw, 20.0), &me, 13.0, TEXT2, Align::Left, Weight::Regular);
     y += 24.0;
     let hosting = st.host.as_mut().is_some_and(Proc::alive);
     let state = if service {
@@ -641,19 +682,19 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     } else {
         format!("{} {}", crate::i18n::tr("Conectados agora:"), room.join(", "))
     };
-    ui.c.text_raw(rect(ix, y, iw, 20.0), &state, 13.0, if !room.is_empty() || failing { WARN } else if service || hosting { ACCENT } else { MUTED }, Align::Left, Weight::Regular);
+    ui.c.text_raw(rect(ix, y, sw, 20.0), &state, 13.0, if !room.is_empty() || failing { WARN } else if service || hosting { ACCENT } else { MUTED }, Align::Left, Weight::Regular);
     y += 26.0;
     // A tela inteira (o monitor da aba Host) ou só uma janela; a lista abre no fim.
-    ui.label(rect(ix, y, iw, 18.0), "O que as pessoas veem", TEXT2);
+    ui.label(rect(ix, y, sw, 18.0), "O que as pessoas veem", TEXT2);
     let src_y = y + 20.0;
     y += 70.0;
     // Validade do convite ao lado das permissões.
     let min_w = 150.0;
-    ui.label(rect(ix, y, iw - min_w - GAP, 18.0), "Quem parear agora pode", TEXT2);
-    ui.label(rect(ix + iw - min_w, y, min_w, 18.0), "Convite vale", TEXT2);
+    ui.label(rect(ix, y, sw - min_w - GAP, 18.0), "Quem parear agora pode", TEXT2);
+    ui.label(rect(ix + sw - min_w, y, min_w, 18.0), "Convite vale", TEXT2);
     let sel_y = y + 20.0;
     y += 70.0;
-    let bw = ((iw - GAP) / 2.0).floor();
+    let bw = ((sw - GAP) / 2.0).floor();
     if service {
         ui.c.text_wrap(rect(ix, y, bw, 40.0), "Ligado pelo serviço do Windows.", 13.0, MUTED, Weight::Regular);
     } else if hosting {
@@ -680,22 +721,22 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
                 crate::i18n::tr("vence em {}").replace("{}", &clock(s.left()))
             };
             let t = format!("{} {} ({when})", crate::i18n::tr("Último convite:"), s.code);
-            ui.c.text_raw(rect(ix, y, iw - 100.0, 32.0), &t, 13.0, TEXT2, Align::Left, Weight::Regular);
-            if ui.button("sh-show", rect(ix + iw - 92.0, y, 92.0, 32.0), "Mostrar", false) {
+            ui.c.text_raw(rect(ix, y, sw - 100.0, 32.0), &t, 13.0, TEXT2, Align::Left, Weight::Regular);
+            if ui.button("sh-show", rect(ix + sw - 92.0, y, 92.0, 32.0), "Mostrar", false) {
                 st.popup = true;
             }
         }
         None => {
             let note = if service || hosting { "Ctrl+Alt+Shift+Q, neste PC, desconecta todo mundo na hora." } else { "Os aparelhos pareados conectam quando o compartilhamento está ligado." };
-            ui.c.text_wrap(rect(ix, y, iw, 36.0), note, 13.0, MUTED, Weight::Regular);
+            ui.c.text_wrap(rect(ix, y, sw, 36.0), note, 13.0, MUTED, Weight::Regular);
         }
     }
     y += 44.0;
 
     // Serviço do Windows.
     let srv = if service { "Serviço do Windows instalado" } else { "Serviço do Windows" };
-    ui.c.text(rect(ix, y, iw - 130.0, 20.0), srv, 14.0, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text_wrap(rect(ix, y + 22.0, iw - 130.0, 36.0), "Para usar a tela de bloqueio, o UAC e o Ctrl+Alt+Del de longe. Pede administrador.", 12.0, MUTED, Weight::Regular);
+    ui.c.text(rect(ix, y, sw - 130.0, 20.0), srv, 14.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_wrap(rect(ix, y + 22.0, sw - 130.0, 36.0), "Para usar a tela de bloqueio, o UAC e o Ctrl+Alt+Del de longe. Pede administrador.", 12.0, MUTED, Weight::Regular);
     let label = if st.service_busy {
         "Aguarde"
     } else if service {
@@ -703,7 +744,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     } else {
         "Instalar"
     };
-    if ui.button("sh-srv", rect(ix + iw - 120.0, y + 6.0, 120.0, 40.0), label, false) && !st.service_busy {
+    if ui.button("sh-srv", rect(ix + sw - 120.0, y + 6.0, 120.0, 40.0), label, false) && !st.service_busy {
         if service {
             ui.ask("sh-srv-off", "Remover o serviço?", "O compartilhamento da tela de bloqueio para, e os aparelhos pareados voltam para este usuário.");
         } else {
@@ -724,13 +765,59 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
         service_job("--stream-service-remove", app.elevated);
     }
     y += 60.0;
+    let viewer_ids: Vec<String> = stream::device_rows().into_iter().filter(|d| d.viewer).map(|d| d.id).collect();
+    let (mh, _) = mic_warn_banner(ui, app, new_opts, &viewer_ids, &mut st.test_mic, false, ix, y, sw);
+    y += mh;
     let host_lines = tail(&st.host);
-    let log_r = rect(ix, y, iw, l.bottom() - y - 12.0);
     if host_lines.is_empty() {
-        ui.c.text_wrap(rect(ix, y, iw, 60.0), NOTICE, 12.0, MUTED, Weight::Regular);
-    } else if log_r.h > 40.0 {
-        log_view(ui, "sh-host-log", log_r, &host_lines);
+        let nh = crate::ui::gfx::measure(&crate::i18n::tr(NOTICE), 12.0, Weight::Regular, Some(sw)).1.ceil();
+        ui.c.text_wrap(rect(ix, y, sw, nh), NOTICE, 12.0, MUTED, Weight::Regular);
+        y += nh + 6.0;
+    } else {
+        let lh = (l.bottom() - 10.0 - y).max(110.0);
+        log_view(ui, "sh-host-log", rect(ix, y, sw, lh), &host_lines);
+        y += lh + 6.0;
     }
+    if (st.main_lh - (y - sy)).abs() > 0.5 {
+        ui.s.needs_redraw = true;
+    }
+    st.main_lh = y - sy;
+
+    let names: Vec<&str> = PRESETS.iter().rev().map(|p| p.1).collect();
+    let mut s = PRESETS.iter().rev().position(|p| p.2 == opts.invite).unwrap_or(0);
+    if ui.select("sh-preset", rect(ix, sel_y, sw - min_w - GAP, 40.0), &opt(&names), &mut s) {
+        new_opts.invite = PRESETS.iter().rev().nth(s).map_or(SOUND, |p| p.2);
+    }
+    let mins: Vec<String> = stream::INVITE_MINUTES.iter().map(|m| minutes_name(*m)).collect();
+    let mut m = stream::INVITE_MINUTES.iter().position(|x| *x == opts.invite_min).unwrap_or(1);
+    if ui.select("sh-inv-min", rect(ix + sw - min_w, sel_y, min_w, 40.0), &mins, &mut m) {
+        new_opts.invite_min = stream::INVITE_MINUTES[m];
+    }
+
+    if st.share_wins.1.is_none_or(|t| t.elapsed().as_secs() >= 2) {
+        st.share_wins = (stream::host::share_windows(), Some(Instant::now()));
+    }
+    let chosen = stream::host::chosen_window(opts.window);
+    if opts.window.0 != 0 && chosen.is_none() {
+        new_opts.window = (0, 0);
+    }
+    let short = |t: &str| if t.chars().count() > 60 { format!("{}…", t.chars().take(59).collect::<String>()) } else { t.to_string() };
+    let only = crate::i18n::tr("Só a janela:").into_owned();
+    let mut vals = vec![(0u64, 0u32)];
+    let mut names = vec![crate::i18n::tr("Tela inteira").into_owned()];
+    for w in &st.share_wins.0 {
+        vals.push((w.hwnd, w.pid));
+        names.push(format!("{only} {}", short(&w.title)));
+    }
+    if let Some(h) = chosen.filter(|_| !vals.contains(&opts.window)) {
+        vals.push(opts.window);
+        names.push(format!("{only} {}", short(&crate::sys::procs::window_title(h))));
+    }
+    let mut s = vals.iter().position(|v| *v == new_opts.window).unwrap_or(0);
+    if ui.select("sh-src", rect(ix, src_y, sw, 40.0), &names, &mut s) {
+        new_opts.window = vals[s];
+    }
+    ui.end_scroll();
 
     // ---------- Aparelhos ----------
     let r = rect(l.right() + GAP, top, w - lw - GAP, h);
@@ -1062,42 +1149,6 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
         }
     }
 
-    // Listas por último, para abrirem por cima do resto.
-    let names: Vec<&str> = PRESETS.iter().rev().map(|p| p.1).collect();
-    let mut s = PRESETS.iter().rev().position(|p| p.2 == opts.invite).unwrap_or(0);
-    if ui.select("sh-preset", rect(ix, sel_y, iw - min_w - GAP, 40.0), &opt(&names), &mut s) {
-        new_opts.invite = PRESETS.iter().rev().nth(s).map_or(SOUND, |p| p.2);
-    }
-    let mins: Vec<String> = stream::INVITE_MINUTES.iter().map(|m| minutes_name(*m)).collect();
-    let mut m = stream::INVITE_MINUTES.iter().position(|x| *x == opts.invite_min).unwrap_or(1);
-    if ui.select("sh-inv-min", rect(ix + iw - min_w, sel_y, min_w, 40.0), &mins, &mut m) {
-        new_opts.invite_min = stream::INVITE_MINUTES[m];
-    }
-
-    // Tela inteira ou uma janela aberta. Uma escolha de janela que já fechou volta para a tela inteira.
-    if st.share_wins.1.is_none_or(|t| t.elapsed().as_secs() >= 2) {
-        st.share_wins = (stream::host::share_windows(), Some(Instant::now()));
-    }
-    let chosen = stream::host::chosen_window(opts.window);
-    if opts.window.0 != 0 && chosen.is_none() {
-        new_opts.window = (0, 0);
-    }
-    let short = |t: &str| if t.chars().count() > 60 { format!("{}…", t.chars().take(59).collect::<String>()) } else { t.to_string() };
-    let only = crate::i18n::tr("Só a janela:").into_owned();
-    let mut vals = vec![(0u64, 0u32)];
-    let mut names = vec![crate::i18n::tr("Tela inteira").into_owned()];
-    for w in &st.share_wins.0 {
-        vals.push((w.hwnd, w.pid));
-        names.push(format!("{only} {}", short(&w.title)));
-    }
-    if let Some(h) = chosen.filter(|_| !vals.contains(&opts.window)) {
-        vals.push(opts.window);
-        names.push(format!("{only} {}", short(&crate::sys::procs::window_title(h))));
-    }
-    let mut s = vals.iter().position(|v| *v == new_opts.window).unwrap_or(0);
-    if ui.select("sh-src", rect(ix, src_y, iw, 40.0), &names, &mut s) {
-        new_opts.window = vals[s];
-    }
 }
 
 /// Valores das listas do host, com o 0 como automático.
@@ -1156,7 +1207,7 @@ fn host_tab(ui: &mut Ui, app: &mut App, st: &mut State, all: &mut Opts, x: f32, 
     }
     let target = st.host_for.clone();
     let own_before = target.as_deref().is_some_and(Opts::has_own);
-    let before = match &target {
+    let mut before = match &target {
         Some(id) => Opts::load_for(id),
         None => all.clone(),
     };
@@ -1169,14 +1220,19 @@ fn host_tab(ui: &mut Ui, app: &mut App, st: &mut State, all: &mut Opts, x: f32, 
     ui.card(l);
     let ix = l.x + 16.0;
     let iw = l.w - 32.0;
-    // As listas abrem por cima: guardo onde ficam e desenho no fim.
     let ctl = 240.0f32.min(iw * 0.55);
     ui.title(rect(ix, l.y + 12.0, iw - ctl - 8.0, 22.0), "Imagem");
     let for_r = rect(ix + iw - ctl, l.y + 6.0, ctl, 34.0);
-    let mut y = l.y + 48.0;
+    let sy = l.y + 46.0;
+    let lsh = (l.bottom() - sy - 10.0).max(0.0);
+    let has_lbar = st.host_lh > lsh;
+    let sw = if has_lbar { iw - crate::ui::BAR_W - 2.0 } else { iw };
+    let sctl = 240.0f32.min(sw * 0.55);
+    ui.begin_scroll("sh-host-l", rect(ix, sy, iw - 2.0, lsh), st.host_lh);
+    let mut y = sy + 2.0;
     match &target {
         None => {
-            let name_r = row(ui, ix, y, iw, "Nome deste PC", ctl);
+            let name_r = row(ui, ix, y, sw, "Nome deste PC", sctl);
             let field = st.name_field.get_or_insert_with(|| all.name.clone());
             ui.search("sh-name", name_r, field, &std::env::var("COMPUTERNAME").unwrap_or_default());
             let clean: String = field.chars().filter(|c| !c.is_control()).take(40).collect();
@@ -1185,90 +1241,49 @@ fn host_tab(ui: &mut Ui, app: &mut App, st: &mut State, all: &mut Opts, x: f32, 
             }
         }
         Some(_) => {
-            ui.check("sh-own", rect(ix, y + 3.0, iw, 30.0), "Configuração própria para este aparelho", &mut own);
+            ui.check("sh-own", rect(ix, y + 3.0, sw, 30.0), "Configuração própria para este aparelho", &mut own);
         }
     }
     y += 44.0;
-    let mon_r = row(ui, ix, y, iw, "Monitor", ctl);
+    let mon_r = row(ui, ix, y, sw, "Monitor", sctl);
     y += 44.0;
-    let gpu_r = row(ui, ix, y, iw, "Placa de vídeo", ctl);
+    let gpu_r = row(ui, ix, y, sw, "Placa de vídeo", sctl);
     y += 44.0;
-    let res_r = row(ui, ix, y, iw, "Resolução máxima", ctl);
+    let res_r = row(ui, ix, y, sw, "Resolução máxima", sctl);
     y += 44.0;
-    let fps_r = row(ui, ix, y, iw, "Quadros por segundo", ctl);
+    let fps_r = row(ui, ix, y, sw, "Quadros por segundo", sctl);
     y += 44.0;
-    let prio_r = row(ui, ix, y, iw, "Prioridade", ctl);
+    let prio_r = row(ui, ix, y, sw, "Prioridade", sctl);
     y += 44.0;
-    let codec_r = row(ui, ix, y, iw, "Codec", ctl);
+    let codec_r = row(ui, ix, y, sw, "Codec", sctl);
     y += 44.0;
-    let mbps_r = row(ui, ix, y, iw, "Limite de banda", ctl);
+    let mbps_r = row(ui, ix, y, sw, "Limite de banda", sctl);
     y += 46.0;
-    ui.check("sh-10", rect(ix, y, iw, 30.0), "10 bits: HDR10 com as duas telas em HDR, e degradês sem faixas para quem pede", &mut o.ten_bit);
-    y += 32.0;
-    ui.check("sh-444", rect(ix, y, iw, 30.0), "Aceitar 4:4:4 quando quem assiste pede", &mut o.allow444);
-    y += 32.0;
-    ui.check("sh-hdr", rect(ix, y, iw, 30.0), "Desligar o HDR quando quem assiste não tem HDR", &mut o.hdr_off);
-    y += 36.0;
-    let foot = rect(ix, y, iw, (l.bottom() - y - 12.0).max(0.0));
-    if o.codec == "pyrowave" {
-        // O PyroWave troca compressão por atraso: só cabe em rede rápida, e o relé nunca leva.
-        ui.c.text_wrap(foot, "PyroWave: uns 200 Mbit/s em 1080p60 e mais em 4K. Só na rede local ou pela VPN (ZeroTier, Tailscale), nunca pelo relé; fora delas, e com quem assiste numa versão sem ele, vale o automático.", 12.0, WARN, Weight::Regular);
-    } else {
-        ui.c.text_wrap(foot, "Os automáticos seguem quem assiste: a altura da tela, o menor entre os Hz dos dois lados e o melhor codec que os dois têm. O 4:4:4 e o HDR10 caem sozinhos se o outro lado não tiver.", 12.0, MUTED, Weight::Regular);
-    }
-
-    let r = rect(l.right() + GAP, top, w - lw - GAP, h);
-    ui.card(r);
-    let rx = r.x + 16.0;
-    let rw = r.w - 32.0;
-    ui.title(rect(rx, r.y + 12.0, rw, 22.0), "Som, mouse e teclado");
-    let mut y = r.y + 44.0;
-    let rctl = 240.0f32.min(rw * 0.55);
-    let snd_r = row(ui, rx, y, rw, "Som que vai", rctl);
-    y += 44.0;
-    let out_r = row(ui, rx, y, rw, "Saída capturada", rctl);
-    y += 44.0;
-    let in_r = row(ui, rx, y, rw, "Entrada junto", rctl);
-    y += 44.0;
-    ui.check("sh-calls", rect(rx, y, rw, 30.0), "Tirar do som o programa de chamada", &mut o.no_calls);
-    y += 40.0;
-    // Pessoas e cadeia valem para todos os aparelhos.
-    if target.is_none() {
-        let mut guests = all.guests as u32;
-        ui.label(rect(rx, y, rw - 160.0, 36.0), "Pessoas ao mesmo tempo", TEXT2);
-        if ui.stepper("sh-guests", rect(rx + rw - 150.0, y, 150.0, 36.0), &mut guests, (1, 4), 1, "") {
-            all.guests = guests as usize;
-        }
-        y += 46.0;
-    }
-    ui.check("sh-one", rect(rx, y, rw, 30.0), "Uma pessoa por vez no mouse e no teclado", &mut o.one_at_a_time);
-    y += 32.0;
-    ui.check("sh-first", rect(rx, y, rw, 30.0), "O mouse e o teclado deste PC têm prioridade", &mut o.host_first);
-    y += 32.0;
-    if target.is_none() {
-        ui.check("sh-chain", rect(rx, y, rw, 30.0), "Recusar conexões enquanto este PC assiste a outro", &mut all.no_chain);
-        y += 32.0;
-        // A NVML só trava o clock com o serviço (SYSTEM) ou elevado: sem eles, a caixa já diz.
-        let can = stream::service_dir().join("servico.tsv").exists() || crate::startup::is_elevated();
-        let label = if crate::pages::nvidia::available() && can {
-            "GPU em desempenho máximo enquanto compartilha"
-        } else if crate::pages::nvidia::available() {
-            "GPU em desempenho máximo enquanto compartilha (sem efeito: precisa do serviço do Prisma ou do Prisma como administrador)"
-        } else {
-            "GPU em desempenho máximo enquanto compartilha (sem efeito: só placas NVIDIA)"
-        };
-        ui.check("sh-gpumax", rect(rx, y, rw, 30.0), label, &mut all.gpu_max);
-        y += 32.0;
-    }
-    y += 6.0;
-    let note = if target.is_some() {
-        "Configuração própria: vale quando este aparelho conecta. Com mais de uma pessoa ao mesmo tempo, vale a de quem conectou primeiro. Nome, pessoas, porta, controles e atalhos são os de todos."
-    } else {
-        "Com prioridade, quem assiste para por 1 segundo quando alguém mexe no mouse ou no teclado daqui. Uma pessoa por vez: a vez passa depois de 2 segundos sem mexer. O Windows só deixa tirar um programa de chamada (Discord, Teams, Zoom, WhatsApp, Skype, Telegram, Slack, Signal), e só da saída padrão: sai o que estiver tocando. Uma saída escolhida manda o que toca nela. GPU em desempenho máximo: enquanto alguém assiste, a placa NVIDIA fica no clock máximo da GPU e da memória, e fica livre de novo no fim; precisa do serviço ou do Prisma como administrador, e se a placa não obedecer aparece um aviso. As mudanças valem na hora; as da imagem recomeçam o vídeo por um instante."
+    let check_fit = |ui: &mut Ui, key: &str, x: f32, y: f32, w: f32, label: &str, val: &mut bool| -> f32 {
+        let th = crate::ui::gfx::measure(&crate::i18n::tr(label), 14.0, Weight::Regular, Some((w - 28.0).max(40.0))).1.ceil();
+        let ch = if th > 24.0 { th + 10.0 } else { 30.0 };
+        ui.check(key, rect(x, y, w, ch), label, val);
+        ch + 4.0
     };
-    ui.c.text_wrap(rect(rx, y, rw, (r.bottom() - y - 12.0).max(0.0)), note, 12.0, MUTED, Weight::Regular);
+    y += check_fit(ui, "sh-10", ix, y, sw, "10 bits: HDR10 com as duas telas em HDR, e degradês sem faixas para quem pede", &mut o.ten_bit);
+    y += check_fit(ui, "sh-444", ix, y, sw, "Aceitar 4:4:4 quando quem assiste pede", &mut o.allow444);
+    y += check_fit(ui, "sh-hdr", ix, y, sw, "Desligar o HDR quando quem assiste não tem HDR", &mut o.hdr_off);
+    y += 4.0;
+    let (foot_text, foot_color) = if o.codec == "pyrowave" {
+        // O PyroWave troca compressão por atraso: só cabe em rede rápida, e o relé nunca leva.
+        ("PyroWave: uns 200 Mbit/s em 1080p60 e mais em 4K. Só na rede local ou pela VPN (ZeroTier, Tailscale), nunca pelo relé; fora delas, e com quem assiste numa versão sem ele, vale o automático.", WARN)
+    } else {
+        ("Os automáticos seguem quem assiste: a altura da tela, o menor entre os Hz dos dois lados e o melhor codec que os dois têm. O 4:4:4 e o HDR10 caem sozinhos se o outro lado não tiver.", MUTED)
+    };
+    let fh = crate::ui::gfx::measure(&crate::i18n::tr(foot_text), 12.0, Weight::Regular, Some(sw)).1.ceil();
+    ui.c.text_wrap(rect(ix, y, sw, fh), foot_text, 12.0, foot_color, Weight::Regular);
+    y += fh + 6.0;
+    if (st.host_lh - (y - sy)).abs() > 0.5 {
+        ui.s.needs_redraw = true;
+    }
+    st.host_lh = y - sy;
 
-    // Listas.
+    // Listas do lado esquerdo dentro da rolagem.
     let mons = stream::host::monitors();
     let mut mon_vals: Vec<u32> = vec![0];
     let mut mon_names = vec![crate::i18n::tr("Principal").into_owned()];
@@ -1307,6 +1322,73 @@ fn host_tab(ui: &mut Ui, app: &mut App, st: &mut State, all: &mut Opts, x: f32, 
     let mbps_vals: Vec<u32> = MBPS.iter().copied().filter(|&m| m <= cap).collect();
     let mbps_names: Vec<String> = mbps_vals.iter().map(|&m| if m == 0 { crate::i18n::tr("Automático").into_owned() } else { format!("{m} Mbit/s") }).collect();
     pick(ui, "sh-mbps", mbps_r, &mbps_vals, mbps_names, &mut o.mbps);
+    ui.end_scroll();
+
+    let r = rect(l.right() + GAP, top, w - lw - GAP, h);
+    ui.card(r);
+    let rx = r.x + 16.0;
+    let rw = r.w - 32.0;
+    ui.title(rect(rx, r.y + 12.0, rw, 22.0), "Som, mouse e teclado");
+    let rsy = r.y + 44.0;
+    let rsh = (r.bottom() - rsy - 10.0).max(0.0);
+    let rsw = if st.host_rh > rsh { rw - crate::ui::BAR_W - 4.0 } else { rw };
+    let rctl = 240.0f32.min(rsw * 0.55);
+    ui.begin_scroll("sh-host-r", rect(rx, rsy, rw - 2.0, rsh), st.host_rh);
+    let mut y = rsy + 2.0;
+    let snd_r = row(ui, rx, y, rsw, "Som que vai", rctl);
+    y += 44.0;
+    let out_r = row(ui, rx, y, rsw, "Saída capturada", rctl);
+    y += 44.0;
+    let in_r = row(ui, rx, y, rsw, "Microfone do host", rctl);
+    y += 44.0;
+    let viewer_ids: Vec<String> = viewers.iter().map(|v| v.0.clone()).collect();
+    let (mh, mic_off) = mic_warn_banner(ui, app, all, &viewer_ids, &mut st.test_mic, !o.sound_in.is_empty(), rx, y, rsw);
+    if mic_off {
+        o.sound_in.clear();
+        before.sound_in.clear();
+    }
+    y += mh;
+    y += check_fit(ui, "sh-calls", rx, y, rsw, "Tirar do som o programa de chamada", &mut o.no_calls) + 6.0;
+    // Pessoas, controles virtuais e cadeia valem para todos os aparelhos.
+    let mut pad_mode_r = None;
+    if target.is_none() {
+        let mut guests = all.guests as u32;
+        ui.label(rect(rx, y, rsw - 160.0, 36.0), "Pessoas ao mesmo tempo", TEXT2);
+        if ui.stepper("sh-guests", rect(rx + rsw - 150.0, y, 150.0, 36.0), &mut guests, (1, 4), 1, "") {
+            all.guests = guests as usize;
+        }
+        y += 46.0;
+        pad_mode_r = Some(row(ui, rx, y, rsw, "Controle virtual", rctl));
+        y += 44.0;
+    }
+    y += check_fit(ui, "sh-one", rx, y, rsw, "Uma pessoa por vez no mouse e no teclado", &mut o.one_at_a_time);
+    y += check_fit(ui, "sh-first", rx, y, rsw, "O mouse e o teclado deste PC têm prioridade", &mut o.host_first);
+    if target.is_none() {
+        y += check_fit(ui, "sh-chain", rx, y, rsw, "Recusar conexões enquanto este PC assiste a outro", &mut all.no_chain);
+        // A NVML só trava o clock com o serviço (SYSTEM) ou elevado: sem eles, a caixa já diz.
+        let can = stream::service_dir().join("servico.tsv").exists() || crate::startup::is_elevated();
+        let label = if crate::pages::nvidia::available() && can {
+            "GPU em desempenho máximo enquanto compartilha"
+        } else if crate::pages::nvidia::available() {
+            "GPU em desempenho máximo enquanto compartilha (sem efeito: precisa do serviço do Prisma ou do Prisma como administrador)"
+        } else {
+            "GPU em desempenho máximo enquanto compartilha (sem efeito: só placas NVIDIA)"
+        };
+        y += check_fit(ui, "sh-gpumax", rx, y, rsw, label, &mut all.gpu_max);
+    }
+    y += 6.0;
+    let note = if target.is_some() {
+        "Configuração própria: vale quando este aparelho conecta. Com mais de uma pessoa ao mesmo tempo, vale a de quem conectou primeiro. Nome, pessoas, porta, controles e atalhos são os de todos."
+    } else {
+        "Com prioridade, quem assiste para por 1 segundo quando alguém mexe no mouse ou no teclado daqui. Uma pessoa por vez: a vez passa depois de 2 segundos sem mexer. O Windows só deixa tirar um programa de chamada (Discord, Teams, Zoom, WhatsApp, Skype, Telegram, Slack, Signal), e só da saída padrão: sai o que estiver tocando. Uma saída escolhida manda o que toca nela. GPU em desempenho máximo: enquanto alguém assiste, a placa NVIDIA fica no clock máximo da GPU e da memória, e fica livre de novo no fim; precisa do serviço ou do Prisma como administrador, e se a placa não obedecer aparece um aviso. As mudanças valem na hora; as da imagem recomeçam o vídeo por um instante."
+    };
+    let nh = crate::ui::gfx::measure(&crate::i18n::tr(note), 12.0, Weight::Regular, Some(rsw)).1.ceil();
+    ui.c.text_wrap(rect(rx, y, rsw, nh), note, 12.0, MUTED, Weight::Regular);
+    y += nh + 6.0;
+    if (st.host_rh - (y - rsy)).abs() > 0.5 {
+        ui.s.needs_redraw = true;
+    }
+    st.host_rh = y - rsy;
 
     // Programas com som agora, lidos a cada 5 s.
     if st.sound_apps.1.is_none_or(|t| t.elapsed().as_secs() >= 5) {
@@ -1350,7 +1432,7 @@ fn host_tab(ui: &mut Ui, app: &mut App, st: &mut State, all: &mut Opts, x: f32, 
         o.sound_out = vals[s].clone();
     }
     let mut vals: Vec<String> = vec![String::new(), stream::MIC_DEFAULT.to_string()];
-    let mut names = vec![crate::i18n::tr("Nenhuma").into_owned(), crate::i18n::tr("A padrão do Windows").into_owned()];
+    let mut names = vec![crate::i18n::tr("Desligado").into_owned(), crate::i18n::tr("Microfone padrão do Windows").into_owned()];
     for d in &st.sound_devs.1 {
         vals.push(d.id.clone());
         names.push(d.name.clone());
@@ -1363,6 +1445,13 @@ fn host_tab(ui: &mut Ui, app: &mut App, st: &mut State, all: &mut Opts, x: f32, 
     if ui.select("sh-in", in_r, &names, &mut s) {
         o.sound_in = vals[s].clone();
     }
+    if let Some(pr) = pad_mode_r {
+        let mut mode = usize::from(all.pad_mode == "jogo");
+        if ui.select("sh-pad-mode", pr, &opt(&["Sempre conectado", "Só quando houver um jogo"]), &mut mode) {
+            all.pad_mode = if mode == 1 { "jogo" } else { "sempre" }.to_string();
+        }
+    }
+    ui.end_scroll();
 
     // Para quem valem as opções.
     let mut for_names = vec![crate::i18n::tr("Todos os aparelhos").into_owned()];
@@ -1378,12 +1467,13 @@ fn host_tab(ui: &mut Ui, app: &mut App, st: &mut State, all: &mut Opts, x: f32, 
         None => {
             if edit != before {
                 let name = all.name.clone();
-                let (guests, chain, gpu_max) = (all.guests, all.no_chain, all.gpu_max);
+                let (guests, chain, gpu_max, pad_mode) = (all.guests, all.no_chain, all.gpu_max, all.pad_mode.clone());
                 *all = edit;
                 all.name = name;
                 all.guests = guests;
                 all.no_chain = chain;
                 all.gpu_max = gpu_max;
+                all.pad_mode = pad_mode;
             }
         }
         Some(id) => {
@@ -1922,18 +2012,15 @@ fn pads_tab(ui: &mut Ui, o: &mut Opts, c: &mut ClientOpts, x: f32, top: f32, w: 
     ui.label(rect(rx, y, rw, 18.0), "Virtuais de quem assiste a este PC", MUTED);
     y += 24.0;
     let list = std::fs::read_to_string(stream::host::pads_path()).unwrap_or_default();
-    let mut any = false;
-    for line in list.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if let [who, pad, player, idle] = f[..] {
-            any = true;
-            let mut t = format!("{who}, {} {pad}: {} {player}", crate::i18n::tr("controle"), crate::i18n::tr("jogador"));
-            if idle == "1" {
-                t += &format!(" ({})", crate::i18n::tr("parado"));
-            }
-            ui.c.text_raw(rect(rx, y, rw, 22.0), &t, 13.0, TEXT, Align::Left, Weight::Regular);
-            y += 26.0;
+    let lines = stream::host::parse_pads_lines(&list);
+    let any = !lines.is_empty();
+    for (who, pad, player, idle) in lines {
+        let mut t = format!("{who}, {} {pad}: {} {player}", crate::i18n::tr("controle"), crate::i18n::tr("jogador"));
+        if idle == "1" {
+            t += &format!(" ({})", crate::i18n::tr("parado"));
         }
+        ui.c.text_raw(rect(rx, y, rw, 22.0), &t, 13.0, TEXT, Align::Left, Weight::Regular);
+        y += 26.0;
     }
     if !any {
         ui.c.text(rect(rx, y, rw, 22.0), "Nenhum agora.", 13.0, TEXT2, Align::Left, Weight::Regular);

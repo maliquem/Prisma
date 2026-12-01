@@ -789,15 +789,21 @@ impl<'a> Ui<'a> {
             *val = !*val;
         }
         self.named(n, label, a11y::Role::Check, Some(*val));
-        let bx = rect(r.x, r.y + (r.h - 18.0) / 2.0, 18.0, 18.0);
+        let wrap = r.h > 36.0;
+        let by = if wrap { r.y + 4.0 } else { r.y + (r.h - 18.0) / 2.0 };
+        let bx = rect(r.x, by, 18.0, 18.0);
         if *val {
             self.c.round(bx, 4.0, ACCENT);
             self.c.icon(bx.x, bx.y, 18.0, &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]], ON_ACCENT);
         } else {
             self.c.round_line(bx, 4.0, BORDER2, 1.0);
         }
-        let t = rect(r.x + 28.0, r.y, r.w - 28.0, r.h);
-        self.c.text(t, label, 14.0, TEXT, Align::Left, Weight::Regular);
+        let t = rect(r.x + 28.0, r.y + if wrap { 2.0 } else { 0.0 }, r.w - 28.0, r.h);
+        if wrap {
+            self.c.text_wrap(t, label, 14.0, TEXT, Weight::Regular);
+        } else {
+            self.c.text(t, label, 14.0, TEXT, Align::Left, Weight::Regular);
+        }
         clicked
     }
 

@@ -416,7 +416,11 @@ fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
         app.apply_pads();
     }
     let note = if xbox {
-        bridge_note(&stage)
+        if stage == xbridge::Stage::Ready && app.cfg.pad_xbox_game_only && !xbridge::active() && !remap::anti_cheat_front() && !remap::stopped() {
+            "Aguardando um jogo abrir."
+        } else {
+            bridge_note(&stage)
+        }
     } else if map && !app.cfg.pad_desktop {
         "Modo Desktop desligado: fora e dentro dos jogos, o perfil do programa ou o Base, que não muda nada."
     } else if map {
@@ -1087,11 +1091,13 @@ fn bridge_note(s: &xbridge::Stage) -> &'static str {
     }
 }
 
-/// Ponte do controle Xbox (Fase 8): estado, juntar os controles, instalar e remover.
+/// Ponte do controle Xbox (Fase 8): estado, juntar os controles, modo, instalar e remover.
 fn bridge(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     let stage = xbridge::stage();
     let line = if stage == xbridge::Stage::Ready && !app.cfg.pad_xbox {
         "Ponte pronta. Escolha Virar controle Xbox no cartão do controle."
+    } else if stage == xbridge::Stage::Ready && app.cfg.pad_xbox_game_only && !xbridge::active() && !remap::anti_cheat_front() && !remap::stopped() {
+        "Aguardando um jogo abrir."
     } else if stage == xbridge::Stage::Ready && xbridge::reboot_asked() && !remap::anti_cheat_front() && !remap::stopped() {
         "Ponte instalada e funcionando. O Windows pede para reiniciar o PC para terminar a instalação do driver."
     } else {
@@ -1102,7 +1108,7 @@ fn bridge(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
         note = format!("{note} ({})", crate::i18n::tr(e));
     }
     let nh = crate::ui::gfx::measure(&note, 12.0, Weight::Regular, Some(at.w - 32.0)).1.ceil();
-    let r = rect(at.x, at.y, at.w, 140.0 + nh);
+    let r = rect(at.x, at.y, at.w, 182.0 + nh);
     ui.card(r);
     ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Ponte do controle Xbox");
     ui.c.text_wrap(rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, nh), &note, 12.0, TEXT2, Weight::Regular);
@@ -1112,9 +1118,20 @@ fn bridge(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
         app.apply_pads();
     }
     ui.tip(rect(r.x + 10.0, y, r.w - 20.0, 36.0), "Os botões de todos valem juntos; em cada stick e gatilho vale o mais apertado. A vibração do jogo vai a todos.");
+    let my = y + 42.0;
+    let lw = (r.w - 32.0 - 216.0).clamp(80.0, 136.0);
+    ui.c.text_fit(rect(r.x + 16.0, my, lw, 34.0), &crate::i18n::tr("Controle virtual"), 12.0, TEXT2, Align::Left, Weight::Regular);
+    let mut mode = usize::from(app.cfg.pad_xbox_game_only);
+    let mopts = [crate::i18n::tr("Sempre conectado").into_owned(), crate::i18n::tr("Só quando houver um jogo").into_owned()];
+    if ui.select("pad-xbox-mode", rect(r.x + 24.0 + lw, my, r.w - 40.0 - lw, 34.0), &mopts, &mut mode) {
+        app.cfg.pad_xbox_game_only = mode == 1;
+        app.cfg.save();
+        app.apply_pads();
+    }
+    ui.tip(rect(r.x + 16.0, my, lw, 34.0), "Em «Só quando houver um jogo», o controle Xbox virtual só liga quando há um jogo em primeiro plano.");
     let bw = ((r.w - 40.0) / 2.0).floor();
-    let b1 = rect(r.x + 16.0, y + 44.0, bw, 34.0);
-    let b2 = rect(r.x + 24.0 + bw, y + 44.0, bw, 34.0);
+    let b1 = rect(r.x + 16.0, y + 86.0, bw, 34.0);
+    let b2 = rect(r.x + 24.0 + bw, y + 86.0, bw, 34.0);
     let busy = stage.busy();
     let installed = !matches!(stage, xbridge::Stage::Absent);
     if !installed {

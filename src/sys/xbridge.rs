@@ -537,6 +537,7 @@ fn note(line: &str) {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static MERGE: AtomicBool = AtomicBool::new(false);
+static GAME_ONLY: AtomicBool = AtomicBool::new(false);
 /// Virtuais ligados agora (a ponte age).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Vagas do XInput que são dos virtuais: o Prisma não lê elas como controle.
@@ -548,13 +549,18 @@ static START_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Liga ou desliga a ponte e a junção dos controles (`apply_pads`). A linha da ponte roda sempre:
 /// fora do modo Xbox ela fecha o VIIPER.
-pub fn configure(on: bool, merge_all: bool) {
+pub fn configure(on: bool, merge_all: bool, game_only: bool) {
     ON.store(on, Ordering::Relaxed);
     MERGE.store(merge_all, Ordering::Relaxed);
+    GAME_ONLY.store(game_only, Ordering::Relaxed);
     START_FAILED.store(false, Ordering::Relaxed);
     if !STARTED.swap(true, Ordering::Relaxed) {
         let _ = std::thread::Builder::new().name("ponte".into()).spawn(run);
     }
+}
+
+fn should_run(on: bool, pads_now: bool, stage: &Stage, stopped: bool, anti_cheat: bool, game_only: bool, fg_game: bool) -> bool {
+    on && pads_now && *stage == Stage::Ready && !stopped && !anti_cheat && (!game_only || fg_game)
 }
 
 /// Fecha o servidor do VIIPER (o da pasta dele): sem o modo Xbox, ou sem o Prisma, ele não serve
@@ -663,6 +669,9 @@ fn run() {
     // Servidor do VIIPER: None sem saber (fecha o que sobrou do login), depois se o Prisma o deixou aberto.
     let mut server: Option<bool> = None;
     let mut no_pads: Option<Instant> = None;
+    let mut game_checked: Option<Instant> = None;
+    let mut game_now = false;
+    let mut game_only_prev = false;
     // Desliga tudo o que a ponte ligou: vagas, vibração e controles escondidos.
     let stop = |sent: &mut Vec<(String, (u8, u8))>, hidden: &mut Vec<String>| {
         ACTIVE.store(false, Ordering::Relaxed);
@@ -674,11 +683,22 @@ fn run() {
     };
     loop {
         let on = ON.load(Ordering::Relaxed);
+        let game_only = GAME_ONLY.load(Ordering::Relaxed);
         // Sem controle ligado por 30 s, o VIIPER fecha; volta quando um controle aparece.
-        let pads_now = !pads::list().is_empty();
+        let local_pads = pads::local_list();
+        let pads_now = !local_pads.is_empty();
         no_pads = if pads_now { None } else { no_pads.or(Some(Instant::now())) };
         let idle = no_pads.is_some_and(|t| t.elapsed() >= Duration::from_secs(30));
-        let want = on && pads_now && stage() == Stage::Ready && !super::remap::stopped() && !super::remap::anti_cheat_front();
+        if !game_only {
+            game_now = true;
+            game_checked = None;
+        } else if on && pads_now && (game_checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) || !game_only_prev) {
+            let games = super::remap::games();
+            game_now = super::power::foreground_is_game(&games);
+            game_checked = Some(Instant::now());
+        }
+        game_only_prev = game_only;
+        let want = should_run(on, pads_now, &stage(), super::remap::stopped(), super::remap::anti_cheat_front(), game_only, game_now);
         if !want {
             fails = 0;
             if runner.take().is_some() || !hidden.is_empty() {
@@ -703,7 +723,8 @@ fn run() {
             server = Some(true);
             // shortcut: toda vaga do XInput livre com a ponte ligada fica com os virtuais (o índice
             // que o driver dá pode chegar tarde); um Xbox físico ligado depois só entra ao religar a ponte.
-            OWN.store(!crate::stream::pads::xinput_mask() & 0xF, Ordering::Relaxed);
+            let share = crate::stream::host::share_pad_masks().0;
+            OWN.store(!crate::stream::pads::xinput_mask() & !share & 0xF, Ordering::Relaxed);
             freed = Instant::now();
             match Bridge::viiper() {
                 Ok(b) => runner = Some(Runner::new(b)),
@@ -720,10 +741,11 @@ fn run() {
         // O virtual de antes pode segurar uma vaga por uns segundos depois de solto, e o novo pega ela:
         // a vaga que se solta também é dos virtuais, senão o Prisma leria o próprio Xbox virtual.
         if freed.elapsed() >= Duration::from_millis(250) {
-            OWN.fetch_or(!crate::stream::pads::xinput_mask() & 0xF, Ordering::Relaxed);
+            let share = crate::stream::host::share_pad_masks().0;
+            OWN.fetch_or(!crate::stream::pads::xinput_mask() & !share & 0xF, Ordering::Relaxed);
             freed = Instant::now();
         }
-        let list: Vec<(String, Input)> = pads::list().into_iter().map(|p| (to_game(p.input, super::remap::swallowed(&p.key), super::radial::holding(&p.key)), p.key)).map(|(i, k)| (k, i)).collect();
+        let list: Vec<(String, Input)> = local_pads.into_iter().map(|p| (to_game(p.input, super::remap::swallowed(&p.key), super::radial::holding(&p.key)), p.key)).map(|(i, k)| (k, i)).collect();
         // Só acrescenta: um controle que some por um instante (reconexão, o reinício do HidHide)
         // fica escondido até a ponte parar. Mostrar e esconder de novo a cada sumiço deixava o jogo
         // pegar o físico e reiniciava o controle em laço.
@@ -988,5 +1010,17 @@ mod tests {
         assert_eq!(fresh, ["xinput:1"]);
         hidden.extend(fresh);
         assert_eq!(hidden, ["ds", "xinput:1"]);
+    }
+
+    #[test]
+    fn game_only_controls_when_bridge_runs() {
+        assert!(should_run(true, true, &Stage::Ready, false, false, false, false));
+        assert!(!should_run(true, true, &Stage::Ready, false, false, true, false));
+        assert!(should_run(true, true, &Stage::Ready, false, false, true, true));
+        assert!(!should_run(true, true, &Stage::Ready, true, false, true, true));
+        assert!(!should_run(true, true, &Stage::Ready, false, true, true, true));
+        assert!(!should_run(true, false, &Stage::Ready, false, false, false, true));
+        assert!(!should_run(false, true, &Stage::Ready, false, false, false, true));
+        assert!(!should_run(true, true, &Stage::Absent, false, false, false, true));
     }
 }

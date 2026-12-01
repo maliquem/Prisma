@@ -103,7 +103,9 @@
   $("foot").innerHTML = T.foot;
 
   // Mesmas regras do Prisma: base32 de Crockford, 8 letras, O vira 0 e I/L viram 1.
-  var raw = decodeURIComponent((location.hash || "").slice(1)).toUpperCase()
+  var hash = (location.hash || "").slice(1);
+  try { hash = decodeURIComponent(hash); } catch (e) {}
+  var raw = hash.toUpperCase()
     .replace(/[\s-]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
   var ok = /^[0-9A-HJKMNP-TV-Z]{8}$/.test(raw);
   if (!ok) {

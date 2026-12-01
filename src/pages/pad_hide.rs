@@ -34,6 +34,7 @@ pub fn card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     let mut y = r.y + 48.0 + nh;
     if pads.is_empty() {
         ui.c.text_fit(rect(r.x + 16.0, y, r.w - 32.0, 34.0), "Nenhum controle que dê para esconder", 12.0, MUTED, Align::Left, Weight::Regular);
+        y += 42.0;
     }
     let bw = 150.0_f32.min((r.w - 32.0) / 2.0);
     for p in pads {

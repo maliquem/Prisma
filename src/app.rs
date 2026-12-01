@@ -4325,7 +4325,7 @@ impl App {
         crate::sys::remap::set_desktop(self.cfg.pad_desktop);
         crate::sys::remap::set_fixed(&self.cfg.pad_fixed);
         crate::sys::dsx::set_enabled(self.cfg.dsx_udp && pads);
-        crate::sys::xbridge::configure(self.cfg.pad_xbox && pads, self.cfg.pad_xbox_merge);
+        crate::sys::xbridge::configure(self.cfg.pad_xbox && pads, self.cfg.pad_xbox_merge, self.cfg.pad_xbox_game_only);
         let c = &self.cfg;
         crate::sys::radial::set_programs(c.pad_radial_prog.clone().map(|(_, p)| p));
         crate::sys::osk::configure(c.pad_osk_two, c.pad_osk_letters_right, c.pad_osk_dodge, c.pad_osk_repeat, c.pad_osk_repeat_ms);
