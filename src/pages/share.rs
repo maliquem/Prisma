@@ -304,15 +304,22 @@ pub fn files_picked(app: &mut App, kind: usize, paths: Vec<String>) {
     }
 }
 
-/// Atualiza estado de sessão de tela para auto-ativação do compartilhamento de arquivos.
+/// Atualiza estado de sessão de tela e uso de `main_sk` para auto-ativar Arquivos ou retomar standalone.
 pub fn sync_files_session() {
-    let hosting = STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|s| s.host.as_mut().map(Proc::alive))
-        .unwrap_or(false);
-    files::tick_session(hosting);
+    let (hosting, main_busy) = match STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        Some(s) => {
+            let hosting = s.host.as_mut().is_some_and(Proc::alive);
+            let busy = hosting
+                || s.view.as_mut().is_some_and(Proc::alive)
+                || s.pair.as_mut().is_some_and(Proc::alive)
+                || s.invite.as_mut().is_some_and(Proc::alive)
+                || s.kvm.as_mut().is_some_and(|k| k.0.alive())
+                || s.ear.as_mut().is_some_and(|e| e.0.alive());
+            (hosting, busy)
+        }
+        None => (false, false),
+    };
+    files::tick_session(hosting, main_busy);
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -773,16 +780,15 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
         ui.c.round(rect(ix, card.y + 32.0, 6.0, 6.0), 3.0, dot_col);
         ui.c.text_raw(rect(ix + 11.0, card.y + 26.0, iw - 11.0, 16.0), &sub, 11.5, if p.online { TEXT2 } else { MUTED }, Align::Left, Weight::Regular);
 
-        let mut btn_hit = false;
+        let sel_r = if !p.allowed && p.id != "local" { rect(card.x, card.y, card.w, 46.0) } else { card };
+        if ui.hit_as(&format!("sh-f-peer{i}"), sel_r, &p.name, crate::ui::a11y::Role::Button, Some(sel)) {
+            st.files_peer = p.id.clone();
+        }
         if !p.allowed && p.id != "local" {
             let perm_r = rect(ix, card.y + 49.0, iw, 26.0);
             if ui.button(&format!("sh-f-allow{i}"), perm_r, "Permitir arquivos", false) {
                 allow_target = Some(p.id.clone());
-                btn_hit = true;
             }
-        }
-        if !btn_hit && ui.hit(&format!("sh-f-peer{i}"), card) {
-            st.files_peer = p.id.clone();
         }
         py += rh;
     }
@@ -804,7 +810,9 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
     // ---------- Coluna direita: Itens compartilhados + Transferências ----------
     let rx = comp_c.right() + GAP;
     let rw = (w - lw - GAP).max(260.0);
-    let items_h = ((body_h - GAP) * 0.50).clamp(160.0, body_h - 176.0);
+    let min_tx = 120.0f32;
+    let max_items = (body_h - GAP - min_tx).max(80.0);
+    let items_h = ((body_h - GAP) * 0.50).clamp(80.0f32.min(max_items), max_items);
     let items_c = rect(rx, body_y, rw, items_h);
     ui.card(items_c);
     let irx = items_c.x + 14.0;
@@ -894,7 +902,7 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
 
     // ---------- Painel inferior: Transferências ----------
     let tx_y = items_c.bottom() + GAP;
-    let tx_h = (body_h - items_h - GAP).max(120.0);
+    let tx_h = (body_h - items_h - GAP).max(80.0);
     let tx_c = rect(rx, tx_y, rw, tx_h);
     ui.card(tx_c);
     let tx = tx_c.x + 14.0;
@@ -949,7 +957,7 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
             let pct = if t.total_bytes > 0 { ((t.done_bytes.saturating_mul(100)) / t.total_bytes).min(100) } else if t.state == FileTransferState::Done { 100 } else { 0 };
             let sub_r = rect(row.x + 10.0, row.y + 27.0, (row.w - 20.0 - if active_tx { cancel_w + 8.0 } else { 0.0 }).max(80.0), 16.0);
             let (sub_s, sub_col) = match t.state {
-                FileTransferState::Failed => (t.error.as_deref().unwrap_or("Falha na transferência").to_string(), WARN),
+                FileTransferState::Failed => (t.error.as_deref().map_or_else(|| crate::i18n::tr("Falha na transferência").into_owned(), str::to_string), WARN),
                 FileTransferState::Done => (format!("100% · {}", size_text(t.total_bytes)), TEXT2),
                 FileTransferState::Canceled => (format!("{} / {}", size_text(t.done_bytes), size_text(t.total_bytes)), MUTED),
                 _ => (format!("{pct}% · {} / {} · {}", size_text(t.done_bytes), size_text(t.total_bytes), fmt_rate(t.rate_bps)), TEXT2),

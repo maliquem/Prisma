@@ -144,13 +144,7 @@ fn main() {
         if want_admin && !startup::is_elevated() && FindWindowW(w!("PrismaHub"), None).is_err() && startup::open_as_admin() {
             // A cópia de administrador abre sem argumentos: a pasta vai quando a janela dela existir.
             if let Some((kind, dir)) = &folder {
-                for _ in 0..100 {
-                    if let Ok(h) = FindWindowW(w!("PrismaHub"), None) {
-                        send_folder(h, *kind, dir);
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
+                deliver_folder(*kind, dir, 100);
             }
             return;
         }
@@ -159,11 +153,12 @@ fn main() {
         let _mutex = CreateMutexW(None, true, name);
         // Acesso negado também quer dizer que existe: a outra cópia roda como administrador.
         if matches!(GetLastError(), ERROR_ALREADY_EXISTS | ERROR_ACCESS_DENIED) {
+            if let Some((kind, dir)) = &folder {
+                // Em multi-seleção com o Prisma recém-aberto, o 1º processo ainda pode estar criando PrismaHub.
+                deliver_folder(*kind, dir, 50);
+                return;
+            }
             if let Ok(h) = FindWindowW(w!("PrismaHub"), None) {
-                if let Some((kind, dir)) = &folder {
-                    send_folder(h, *kind, dir);
-                    return;
-                }
                 let monitor = std::env::args().any(|a| a == "--taskmgr") as usize;
                 let show = if link { app::SHOW_SHARE } else { monitor };
                 let _ = PostMessageW(Some(h), app::WM_SHOW, WPARAM(show), LPARAM(0));
@@ -216,6 +211,18 @@ fn main() {
         // de saída do Windows e derrubava o processo aqui, depois de tudo salvo.
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
+}
+
+/// Espera a janela `PrismaHub` aparecer (até `tries * 100 ms`) e envia `dir` por `WM_COPYDATA`.
+unsafe fn deliver_folder(kind: sys::shellmenu::Open, dir: &str, tries: usize) -> bool {
+    for _ in 0..tries {
+        if let Ok(h) = FindWindowW(w!("PrismaHub"), None) {
+            send_folder(h, kind, dir);
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 
 /// Manda à cópia aberta a pasta escolhida no menu do Explorer (WM_COPYDATA, texto em UTF-16).

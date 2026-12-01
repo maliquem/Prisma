@@ -1275,12 +1275,14 @@ pub fn start(background: bool) {
             std::thread::spawn(|| crate::sys::copy::set_menu(true));
         }
         #[cfg(feature = "stream")]
-        if !testing && app.on(Page::Share) {
+        {
             crate::stream::files::set_wake_hwnd(hub.0 as isize);
-            if crate::stream::weblink::has_pending() {
-                app.page = Page::Share;
+            if !testing && app.on(Page::Share) {
+                if crate::stream::weblink::has_pending() {
+                    app.page = Page::Share;
+                }
+                share_start();
             }
-            share_start();
         }
         APP.with(|a| *a.borrow_mut() = Some(app));
         if open {

@@ -996,8 +996,8 @@ impl Reply {
                 clamp(e, 160);
             }
         }
-        // Mantém ativas primeiro e corta o histórico antigo se exceder.
-        transfers.sort_by_key(|t| matches!(t.state, FileTransferState::Running | FileTransferState::Queued) as u8 ^ 1);
+        // Mantém ativas primeiro e as concluídas mais recentes no topo ao truncar.
+        transfers.sort_by_key(|t| (matches!(t.state, FileTransferState::Running | FileTransferState::Queued) as u8 ^ 1, std::cmp::Reverse(t.id)));
         let mut item_cap = peers.iter().map(|p| p.items.len()).max().unwrap_or(0);
         let mut tx_cap = transfers.len();
         while !fits(&peers, &transfers) && (item_cap > 0 || tx_cap > 0) {
@@ -1739,8 +1739,9 @@ mod tests {
         crate::frame::write_frame(&mut wire, &fitted).unwrap();
         match &fitted {
             Reply::FilesStatus { transfers, .. } => {
-                // Transferência ativa preservada no topo mesmo após truncamento.
+                // Transferência ativa e concluídas mais recentes preservadas ao truncar.
                 assert!(transfers.iter().any(|t| t.state == FileTransferState::Running));
+                assert!(transfers.iter().any(|t| t.id == 398));
             }
             other => panic!("{other:?}"),
         }

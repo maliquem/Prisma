@@ -55,8 +55,9 @@ pub fn allow_peer(peer_id: &str) -> Result<(), String> {
     imp::allow_peer(peer_id)
 }
 
-pub fn tick_session(hosting_alive: bool) {
-    imp::tick_session(hosting_alive);
+#[cfg_attr(not(feature = "stream"), allow(dead_code))]
+pub fn tick_session(hosting_alive: bool, main_busy: bool) {
+    imp::tick_session(hosting_alive, main_busy);
 }
 
 #[cfg_attr(not(feature = "stream"), allow(dead_code))]
@@ -64,6 +65,7 @@ pub fn release_main_ep() {
     imp::release_main_ep();
 }
 
+#[cfg_attr(not(feature = "stream"), allow(dead_code))]
 pub fn shutdown() {
     imp::shutdown();
 }
@@ -122,7 +124,7 @@ mod imp {
     pub fn allow_peer(_peer_id: &str) -> Result<(), String> {
         Err("Esta cópia do Prisma foi compilada sem o compartilhamento.".into())
     }
-    pub fn tick_session(_hosting_alive: bool) {}
+    pub fn tick_session(_hosting_alive: bool, _main_busy: bool) {}
     pub fn release_main_ep() {}
     pub fn shutdown() {}
 }
@@ -165,6 +167,7 @@ mod imp {
     const TICKET_TTL_SECS: u64 = 12 * 3600;
     const DISCOVERY_INTERVAL: Duration = Duration::from_secs(20);
     const SESSION_POLL: Duration = Duration::from_millis(800);
+    const MAX_HISTORY_TRANSFERS: usize = 100;
     const RESERVED_DOS: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
@@ -216,19 +219,12 @@ mod imp {
         (!out.as_os_str().is_empty()).then_some(out)
     }
 
-    fn is_reparse_point(p: &Path) -> bool {
-        match std::fs::symlink_metadata(p) {
-            Ok(m) => m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0),
-            Err(_) => false,
-        }
-    }
-
     fn canonical_no_reparse(root: &Path) -> io::Result<PathBuf> {
-        if is_reparse_point(root) {
+        if crate::sys::is_link(root) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "atalhos e junções não são compartilhados"));
         }
         let canon = std::fs::canonicalize(root)?;
-        if is_reparse_point(&canon) {
+        if crate::sys::is_link(&canon) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "atalho bloqueado"));
         }
         Ok(canon)
@@ -250,7 +246,7 @@ mod imp {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "componente inválido"));
                 };
                 cur.push(seg);
-                if is_reparse_point(&cur) {
+                if crate::sys::is_link(&cur) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "atalho/junção bloqueado"));
                 }
             }
@@ -269,7 +265,7 @@ mod imp {
 
     /// Garante que `dest_root` existe e todos os subdiretórios criados abaixo dela são pastas reais (sem junções).
     fn ensure_safe_dest_parent(dest_root: &Path, target: &Path) -> io::Result<()> {
-        if is_reparse_point(dest_root) {
+        if crate::sys::is_link(dest_root) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pasta de destino é um atalho"));
         }
         std::fs::create_dir_all(dest_root)?;
@@ -278,7 +274,7 @@ mod imp {
         let mut cur = dest_root.to_path_buf();
         for comp in rel.components() {
             cur.push(comp);
-            if is_reparse_point(&cur) {
+            if crate::sys::is_link(&cur) {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "atalho na pasta de destino"));
             }
             if !cur.exists() {
@@ -819,16 +815,19 @@ mod imp {
         files_id: EndpointId,
         conn: Connection,
         stable_id: usize,
+        outbound: bool,
         name: String,
         role: String,
         route: String,
         in_session: bool,
         allowed: bool,
+        ticket: Option<SessionTicket>,
         catalog: Vec<FileItem>,
         ctrl_tx: tokio::sync::mpsc::Sender<CtrlMsg>,
     }
 
     struct PendingDir {
+        peer_main: EndpointId,
         total_bytes: u64,
         files: Vec<DirEntryInfo>,
         done_tx: Option<oneshot::Sender<Result<(u64, Vec<DirEntryInfo>), String>>>,
@@ -875,6 +874,25 @@ mod imp {
         session: SessionContext,
     }
 
+    impl NodeState {
+        fn drain_pending_dirs(&mut self, peer_main: &EndpointId) -> Vec<oneshot::Sender<Result<(u64, Vec<DirEntryInfo>), String>>> {
+            let keys: Vec<u64> = self
+                .pending_dirs
+                .iter()
+                .filter_map(|(k, pd)| (pd.peer_main == *peer_main).then_some(*k))
+                .collect();
+            let mut failed = Vec::new();
+            for k in keys {
+                if let Some(mut pd) = self.pending_dirs.remove(&k) {
+                    if let Some(tx) = pd.done_tx.take() {
+                        failed.push(tx);
+                    }
+                }
+            }
+            failed
+        }
+    }
+
     type AuthHook = Arc<dyn Fn(&EndpointId, Option<&SessionTicket>, &SessionContext) -> Option<(String, bool, bool)> + Send + Sync>;
     type WakeHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -884,10 +902,27 @@ mod imp {
         my_name: Arc<Mutex<String>>,
         auth: AuthHook,
         on_wake: WakeHook,
+        roster_wake: AtomicBool,
         data_sem: Arc<Semaphore>,
         state: Mutex<NodeState>,
         #[cfg(test)]
         corrupt_next_tail: AtomicBool,
+    }
+
+    fn prune_transfers(list: &mut Vec<FileTransfer>) {
+        let inactive = list.iter().filter(|t| !matches!(t.state, FileTransferState::Running | FileTransferState::Queued)).count();
+        if inactive <= MAX_HISTORY_TRANSFERS {
+            return;
+        }
+        let mut to_drop = inactive - MAX_HISTORY_TRANSFERS;
+        list.retain(|t| {
+            if to_drop > 0 && !matches!(t.state, FileTransferState::Running | FileTransferState::Queued) {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 
     impl FilesNode {
@@ -899,6 +934,7 @@ mod imp {
                 my_name: Arc::new(Mutex::new(net::clean_name(&name))),
                 auth,
                 on_wake,
+                roster_wake: AtomicBool::new(false),
                 data_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS)),
                 state: Mutex::new(NodeState {
                     next_id: 1,
@@ -962,18 +998,20 @@ mod imp {
                 added_entries.push((name, canon, is_dir, bytes, file_count));
             }
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut count = 0usize;
-            for (name, root, is_dir, bytes, file_count) in added_entries {
-                if st.shares.iter().any(|s| s.root == root) {
-                    continue;
+            let mut new_entries = Vec::new();
+            for entry in added_entries {
+                if !st.shares.iter().any(|s| s.root == entry.1) && !new_entries.iter().any(|n: &(_, PathBuf, _, _, _)| n.1 == entry.1) {
+                    new_entries.push(entry);
                 }
-                if st.shares.len() >= MAX_CATALOG_ITEMS {
-                    return Err(format!("limite de {MAX_CATALOG_ITEMS} itens compartilhados"));
-                }
+            }
+            if st.shares.len() + new_entries.len() > MAX_CATALOG_ITEMS {
+                return Err(format!("limite de {MAX_CATALOG_ITEMS} itens compartilhados"));
+            }
+            let count = new_entries.len();
+            for (name, root, is_dir, bytes, file_count) in new_entries {
                 let id = st.next_id;
                 st.next_id += 1;
                 st.shares.push(SharedEntry { id, name, root, is_dir, bytes, file_count });
-                count += 1;
             }
             if count > 0 {
                 st.catalog_rev += 1;
@@ -1092,11 +1130,33 @@ mod imp {
             }
         }
 
-        fn register_authed_peer(&self, conn: Connection, main_id: EndpointId, files_id: EndpointId, name: String, role: String, in_session: bool, allowed: bool, ctrl_tx: tokio::sync::mpsc::Sender<CtrlMsg>) {
+        #[allow(clippy::too_many_arguments)]
+        fn register_authed_peer(
+            &self,
+            conn: Connection,
+            main_id: EndpointId,
+            files_id: EndpointId,
+            outbound: bool,
+            name: String,
+            role: String,
+            in_session: bool,
+            allowed: bool,
+            ticket: Option<SessionTicket>,
+            ctrl_tx: tokio::sync::mpsc::Sender<CtrlMsg>,
+        ) -> bool {
             let stable_id = conn.stable_id();
             let route_s = short_route(&route::route_of(&conn));
             let old_conn = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(prev) = st.peers.get(&main_id) {
+                    if prev.stable_id != stable_id && prev.conn.close_reason().is_none() && prev.outbound != outbound {
+                        // Desempate determinístico quando os dois PCs discam um para o outro ao mesmo tempo.
+                        let keep_outbound = self.main_id() > main_id;
+                        if outbound != keep_outbound {
+                            return false;
+                        }
+                    }
+                }
                 st.authed_conns.insert(stable_id, PeerAuthInfo { main_id, allowed });
                 let prev = st.peers.insert(
                     main_id,
@@ -1105,11 +1165,13 @@ mod imp {
                         files_id,
                         conn,
                         stable_id,
+                        outbound,
                         name,
                         role,
                         route: route_s,
                         in_session,
                         allowed,
+                        ticket,
                         catalog: Vec::new(),
                         ctrl_tx,
                     },
@@ -1120,22 +1182,47 @@ mod imp {
                 old.close(0u32.into(), b"substituida");
             }
             (self.on_wake)();
+            true
         }
 
         fn unregister_peer(&self, main_id: &EndpointId, stable_id: usize) {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.authed_conns.remove(&stable_id);
-            if st.peers.get(main_id).is_some_and(|p| p.stable_id == stable_id) {
-                st.peers.remove(main_id);
+            let mut failed = Vec::new();
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.authed_conns.remove(&stable_id);
+                if st.peers.get(main_id).is_some_and(|p| p.stable_id == stable_id) {
+                    st.peers.remove(main_id);
+                    failed = st.drain_pending_dirs(main_id);
+                }
             }
-            let fail_ids: Vec<u64> = st
-                .pending_dirs
-                .iter()
-                .filter_map(|(k, _)| Some(*k))
-                .collect();
-            let _ = fail_ids;
-            drop(st);
+            for tx in failed {
+                let _ = tx.send(Err("computador desconectado".into()));
+            }
             (self.on_wake)();
+        }
+
+        fn spawn_data_accept(self: &Arc<Self>, conn: Connection) -> tokio::task::JoinHandle<()> {
+            let me = self.clone();
+            tokio::spawn(async move {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let me2 = me.clone();
+                    let c = conn.clone();
+                    tokio::spawn(async move {
+                        let Ok(Some(req)) = read_ctrl_frame::<StreamReq>(&mut recv, CONTROL_FRAME_MAX).await else {
+                            return;
+                        };
+                        match req {
+                            StreamReq::GetFile { share_id, rel_path, offset, prefix_hash, expected_size, expected_modified_unix } => {
+                                me2.serve_get_file(c, send, recv, share_id, rel_path, offset, prefix_hash, expected_size, expected_modified_unix).await;
+                            }
+                            StreamReq::Hello { .. } => {
+                                let _ = write_ctrl_frame(&mut send, &DataResp::FileErr { reason: "hello duplicado".into() }).await;
+                                let _ = send.finish();
+                            }
+                        }
+                    });
+                }
+            })
         }
 
         async fn connect_peer(self: Arc<Self>, ep: &Endpoint, target: impl Into<iroh::EndpointAddr>, expected_main: Option<EndpointId>) -> Result<(), String> {
@@ -1181,7 +1268,9 @@ mod imp {
                 conn.close(1u32.into(), b"nao autorizado");
                 return Err("par não autorizado para arquivos".into());
             };
-            self.run_ctrl_loop(conn, send, recv, peer_main, target_files_id, net::clean_name(&name), role, in_session, allowed).await;
+            let accept_task = self.spawn_data_accept(conn.clone());
+            self.run_ctrl_loop(conn, send, recv, peer_main, target_files_id, true, net::clean_name(&name), role, in_session, allowed, peer_ticket).await;
+            accept_task.abort();
             Ok(())
         }
 
@@ -1239,17 +1328,18 @@ mod imp {
                             if write_ctrl_frame(&mut send, &ack).await.is_err() {
                                 return;
                             }
-                            me.run_ctrl_loop(c, send, recv, peer_main, remote_ep, net::clean_name(&name), role, in_session, allowed).await;
+                            me.run_ctrl_loop(c, send, recv, peer_main, remote_ep, false, net::clean_name(&name), role, in_session, allowed, ticket).await;
                         }
+                        StreamReq::Hello { .. } => c.close(1u32.into(), b"proto desconhecido"),
                         StreamReq::GetFile { share_id, rel_path, offset, prefix_hash, expected_size, expected_modified_unix } => {
                             me.serve_get_file(c, send, recv, share_id, rel_path, offset, prefix_hash, expected_size, expected_modified_unix).await;
                         }
-                        _ => c.close(1u32.into(), b"pedido desconhecido"),
                     }
                 });
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         async fn run_ctrl_loop(
             self: Arc<Self>,
             conn: Connection,
@@ -1257,14 +1347,19 @@ mod imp {
             mut recv: RecvStream,
             peer_main: EndpointId,
             peer_files: EndpointId,
+            outbound: bool,
             peer_name: String,
             role: String,
             in_session: bool,
             allowed: bool,
+            ticket: Option<SessionTicket>,
         ) {
             let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<CtrlMsg>(32);
             let stable_id = conn.stable_id();
-            self.register_authed_peer(conn.clone(), peer_main, peer_files, peer_name.clone(), role, in_session, allowed, ctrl_tx.clone());
+            if !self.register_authed_peer(conn.clone(), peer_main, peer_files, outbound, peer_name.clone(), role, in_session, allowed, ticket, ctrl_tx.clone()) {
+                conn.close(0u32.into(), b"duplicada");
+                return;
+            }
 
             let (rev, items) = self.catalog_wire();
             let _ = ctrl_tx.try_send(CtrlMsg::Catalog { rev, items });
@@ -1312,6 +1407,7 @@ mod imp {
                                 st.session.session_id = session_id;
                                 st.session.roster_peers = peers;
                                 st.session.your_ticket = valid_ticket;
+                                self.roster_wake.store(true, Ordering::Release);
                             }
                         }
                         (self.on_wake)();
@@ -1416,48 +1512,59 @@ mod imp {
             };
             let Ok(_permit) = self.data_sem.clone().acquire_owned().await else { return };
 
-            let mut file = match safe_open_shared_file(&entry.root, entry.is_dir, rel_path.as_deref()) {
-                Ok(f) => f,
+            let prep_root = entry.root.clone();
+            let prep_is_dir = entry.is_dir;
+            let prep_rel = rel_path.clone();
+            let prep = tokio::task::spawn_blocking(move || -> Result<(File, u64, u64, u64, blake3::Hasher, Box<[u8]>), String> {
+                let mut file = safe_open_shared_file(&prep_root, prep_is_dir, prep_rel.as_deref()).map_err(|e| e.to_string())?;
+                let meta = file.metadata().map_err(|_| "erro ao ler arquivo".to_string())?;
+                let size = meta.len();
+                let mod_u = modified_unix(&meta);
+                let mut full_hasher = blake3::Hasher::new();
+                let mut buf = vec![0u8; CHUNK_SIZE].into_boxed_slice();
+                let mut actual_offset = 0u64;
+
+                if offset > 0 && offset <= size && prefix_hash.is_some() && expected_size.is_none_or(|s| s == size) && expected_modified_unix.is_none_or(|m| m == mod_u) {
+                    let mut left = offset;
+                    let mut ok_prefix = true;
+                    while left > 0 {
+                        let want = (left as usize).min(buf.len());
+                        match file.read(&mut buf[..want]) {
+                            Ok(0) | Err(_) => {
+                                ok_prefix = false;
+                                break;
+                            }
+                            Ok(n) => {
+                                full_hasher.update(&buf[..n]);
+                                left -= n as u64;
+                            }
+                        }
+                    }
+                    if ok_prefix && Some(*full_hasher.finalize().as_bytes()) == prefix_hash {
+                        actual_offset = offset;
+                    } else {
+                        full_hasher = blake3::Hasher::new();
+                        let _ = file.seek(SeekFrom::Start(0));
+                    }
+                }
+                Ok((file, size, mod_u, actual_offset, full_hasher, buf))
+            })
+            .await;
+
+            let (file, size, mod_u, actual_offset, full_hasher, buf) = match prep {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    let _ = write_ctrl_frame(&mut send, &DataResp::FileErr { reason: e }).await;
+                    let _ = send.finish();
+                    return;
+                }
                 Err(e) => {
                     let _ = write_ctrl_frame(&mut send, &DataResp::FileErr { reason: e.to_string() }).await;
                     let _ = send.finish();
                     return;
                 }
             };
-            let Ok(meta) = file.metadata() else {
-                let _ = write_ctrl_frame(&mut send, &DataResp::FileErr { reason: "erro ao ler arquivo".into() }).await;
-                let _ = send.finish();
-                return;
-            };
-            let size = meta.len();
-            let mod_u = modified_unix(&meta);
-            let mut full_hasher = blake3::Hasher::new();
-            let mut buf = vec![0u8; CHUNK_SIZE].into_boxed_slice();
-            let mut actual_offset = 0u64;
-
-            if offset > 0 && offset <= size && prefix_hash.is_some() && expected_size.is_none_or(|s| s == size) && expected_modified_unix.is_none_or(|m| m == mod_u) {
-                let mut left = offset;
-                let mut ok_prefix = true;
-                while left > 0 {
-                    let want = (left as usize).min(buf.len());
-                    match file.read(&mut buf[..want]) {
-                        Ok(0) | Err(_) => {
-                            ok_prefix = false;
-                            break;
-                        }
-                        Ok(n) => {
-                            full_hasher.update(&buf[..n]);
-                            left -= n as u64;
-                        }
-                    }
-                }
-                if ok_prefix && Some(*full_hasher.finalize().as_bytes()) == prefix_hash {
-                    actual_offset = offset;
-                } else {
-                    full_hasher = blake3::Hasher::new();
-                    let _ = file.seek(SeekFrom::Start(0));
-                }
-            }
+            let mut io_state = Some((file, buf, full_hasher));
 
             if write_ctrl_frame(&mut send, &DataResp::FileHead { size, modified_unix: mod_u, offset: actual_offset }).await.is_err() {
                 return;
@@ -1487,6 +1594,7 @@ mod imp {
                     dest: None,
                     error: None,
                 });
+                prune_transfers(&mut st.transfers);
                 id
             };
             (self.on_wake)();
@@ -1504,24 +1612,47 @@ mod imp {
                     final_err = Some("cancelado".into());
                     break;
                 }
-                let want = (remaining as usize).min(buf.len());
-                let n = match file.read(&mut buf[..want]) {
-                    Ok(0) => {
+                let (mut f, mut b, mut h) = io_state.take().expect("io_state");
+                let want = (remaining as usize).min(b.len());
+                let read_res = tokio::task::spawn_blocking(move || {
+                    let n = f.read(&mut b[..want]);
+                    if let Ok(k) = &n {
+                        if *k > 0 {
+                            h.update(&b[..*k]);
+                        }
+                    }
+                    (f, b, h, n)
+                })
+                .await;
+                let n = match read_res {
+                    Ok((f, b, h, Ok(0))) => {
+                        io_state = Some((f, b, h));
                         let _ = send.reset(2u32.into());
                         final_err = Some("arquivo mudou durante envio".into());
                         break;
                     }
-                    Ok(n) => n,
+                    Ok((f, b, h, Ok(n))) => {
+                        io_state = Some((f, b, h));
+                        n
+                    }
+                    Ok((f, b, h, Err(e))) => {
+                        io_state = Some((f, b, h));
+                        let _ = send.reset(2u32.into());
+                        final_err = Some(e.to_string());
+                        break;
+                    }
                     Err(e) => {
                         let _ = send.reset(2u32.into());
                         final_err = Some(e.to_string());
                         break;
                     }
                 };
-                full_hasher.update(&buf[..n]);
-                let write_res = tokio::select! {
-                    r = send.write_all(&buf[..n]) => Some(r),
-                    _ = cancel_notify.notified() => None,
+                let write_res = {
+                    let buf_ref = &io_state.as_ref().expect("io_state").1;
+                    tokio::select! {
+                        r = send.write_all(&buf_ref[..n]) => Some(r),
+                        _ = cancel_notify.notified() => None,
+                    }
                 };
                 match write_res {
                     None => {
@@ -1553,19 +1684,22 @@ mod imp {
                     (self.on_wake)();
                 }
             }
+            let final_hasher = io_state.map(|(_f, _b, h)| h);
 
             if final_err.is_none() {
-                #[cfg_attr(not(test), allow(unused_mut))]
-                let mut hash = *full_hasher.finalize().as_bytes();
-                #[cfg(test)]
-                if self.corrupt_next_tail.swap(false, Ordering::AcqRel) {
-                    hash[0] ^= 0xFF;
-                }
-                if let Err(e) = write_ctrl_frame(&mut send, &DataTail::FileTail { blake3: hash }).await {
-                    final_err = Some(e);
-                } else {
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
+                if let Some(full_hasher) = final_hasher {
+                    #[cfg_attr(not(test), allow(unused_mut))]
+                    let mut hash = *full_hasher.finalize().as_bytes();
+                    #[cfg(test)]
+                    if self.corrupt_next_tail.swap(false, Ordering::AcqRel) {
+                        hash[0] ^= 0xFF;
+                    }
+                    if let Err(e) = write_ctrl_frame(&mut send, &DataTail::FileTail { blake3: hash }).await {
+                        final_err = Some(e);
+                    } else {
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
+                    }
                 }
             }
 
@@ -1592,6 +1726,7 @@ mod imp {
                         }
                     }
                 }
+                prune_transfers(&mut st.transfers);
             }
             (self.on_wake)();
         }
@@ -1606,7 +1741,7 @@ mod imp {
                 let req_id = st.next_id;
                 st.next_id += 1;
                 let (done_tx, rx) = oneshot::channel();
-                st.pending_dirs.insert(req_id, PendingDir { total_bytes: 0, files: Vec::new(), done_tx: Some(done_tx) });
+                st.pending_dirs.insert(req_id, PendingDir { peer_main: *peer_main, total_bytes: 0, files: Vec::new(), done_tx: Some(done_tx) });
                 (ctrl_tx, req_id, rx)
             };
             ctrl_tx.send(CtrlMsg::ListDir { req_id, share_id }).await.map_err(|_| "canal fechado".to_string())?;
@@ -1621,7 +1756,7 @@ mod imp {
         }
 
         fn try_load_resume(part_path: &Path, meta_path: &Path, share_id: u64, rel_key: &str) -> Option<(u64, u64, u64, [u8; 32], blake3::Hasher)> {
-            if is_reparse_point(part_path) || is_reparse_point(meta_path) {
+            if crate::sys::is_link(part_path) || crate::sys::is_link(meta_path) {
                 return None;
             }
             let raw = std::fs::read(meta_path).ok()?;
@@ -1650,6 +1785,13 @@ mod imp {
             Some((meta.written, meta.size, meta.modified_unix, digest, hasher))
         }
 
+        fn write_part_meta(meta_path: &Path, share_id: u64, rel_key: &str, size: u64, modified_unix: u64, written: u64) {
+            let m = PartMeta { share_id, rel_path: rel_key.to_string(), size, modified_unix, written };
+            if let Ok(bytes) = serde_json::to_vec(&m) {
+                let _ = std::fs::write(meta_path, bytes);
+            }
+        }
+
         #[allow(clippy::too_many_arguments)]
         async fn download_one_file(
             self: Arc<Self>,
@@ -1660,26 +1802,30 @@ mod imp {
             rel_path: Option<String>,
             cancel_flag: Arc<AtomicBool>,
             cancel_notify: Arc<Notify>,
-            on_progress: impl Fn(i64) + Send + Sync,
+            on_progress: impl Fn(u64, u64) + Send + Sync,
             last_resume_offset: Option<Arc<AtomicU64>>,
         ) -> Result<PathBuf, String> {
             let Ok(_permit) = self.data_sem.clone().acquire_owned().await else {
-                return Err("semáfaro fechado".into());
+                return Err("semáforo fechado".into());
             };
             if cancel_flag.load(Ordering::Acquire) {
                 return Err("cancelado".into());
             }
-            ensure_safe_dest_parent(&dest_root, &desired_dest).map_err(|e| e.to_string())?;
             let (part_path, meta_path) = part_paths(&desired_dest);
-            if is_reparse_point(&part_path) || is_reparse_point(&meta_path) {
-                return Err("atalho bloqueado no arquivo parcial".into());
-            }
             let rel_key = rel_path.clone().unwrap_or_default();
-            let resume = Self::try_load_resume(&part_path, &meta_path, share_id, &rel_key);
-            let (req_offset, prefix_hash, exp_size, exp_mod, pre_hasher) = match resume {
-                Some((off, sz, m, digest, h)) => (off, Some(digest), Some(sz), Some(m), Some(h)),
-                None => (0, None, None, None, None),
-            };
+            let (prep_root, prep_dest, prep_part, prep_meta, prep_key) = (dest_root.clone(), desired_dest.clone(), part_path.clone(), meta_path.clone(), rel_key.clone());
+            let (req_offset, prefix_hash, exp_size, exp_mod, pre_hasher) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                ensure_safe_dest_parent(&prep_root, &prep_dest).map_err(|e| e.to_string())?;
+                if crate::sys::is_link(&prep_part) || crate::sys::is_link(&prep_meta) {
+                    return Err("atalho bloqueado no arquivo parcial".into());
+                }
+                Ok(match Self::try_load_resume(&prep_part, &prep_meta, share_id, &prep_key) {
+                    Some((off, sz, m, digest, h)) => (off, Some(digest), Some(sz), Some(m), Some(h)),
+                    None => (0, None, None, None, None),
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())??;
 
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
             write_ctrl_frame(
@@ -1697,7 +1843,9 @@ mod imp {
             let _ = send.finish();
 
             let resp = tokio::select! {
-                r = read_ctrl_frame::<DataResp>(&mut recv, 64 * 1024) => r?,
+                r = tokio::time::timeout(Duration::from_secs(20), read_ctrl_frame::<DataResp>(&mut recv, 64 * 1024)) => {
+                    r.map_err(|_| "tempo esgotado aguardando resposta do arquivo".to_string())??
+                }
                 _ = cancel_notify.notified() => {
                     let _ = recv.stop(1u32.into());
                     let _ = send.reset(1u32.into());
@@ -1720,26 +1868,26 @@ mod imp {
                 track.store(offset, Ordering::Relaxed);
             }
             if offset > 0 {
-                on_progress(offset as i64);
+                // Retomada avança o progresso visual, mas não infla a taxa de rede.
+                on_progress(offset, 0);
             }
 
-            let (mut file, mut full_hasher) = if offset > 0 {
-                let mut f = OpenOptions::new().write(true).open(&part_path).map_err(|e| e.to_string())?;
-                f.set_len(offset).map_err(|e| e.to_string())?;
-                f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-                (f, pre_hasher.unwrap_or_default())
-            } else {
-                let f = OpenOptions::new().create(true).write(true).truncate(true).open(&part_path).map_err(|e| e.to_string())?;
-                (f, blake3::Hasher::new())
-            };
-
-            let save_meta = |written: u64| {
-                let m = PartMeta { share_id, rel_path: rel_key.clone(), size, modified_unix: mod_u, written };
-                if let Ok(bytes) = serde_json::to_vec(&m) {
-                    let _ = std::fs::write(&meta_path, bytes);
-                }
-            };
-            save_meta(offset);
+            let (op_part, op_meta, op_key) = (part_path.clone(), meta_path.clone(), rel_key.clone());
+            let (mut file, mut full_hasher) = tokio::task::spawn_blocking(move || -> Result<(File, blake3::Hasher), String> {
+                let pair = if offset > 0 {
+                    let mut f = OpenOptions::new().write(true).open(&op_part).map_err(|e| e.to_string())?;
+                    f.set_len(offset).map_err(|e| e.to_string())?;
+                    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                    (f, pre_hasher.unwrap_or_default())
+                } else {
+                    let f = OpenOptions::new().create(true).write(true).truncate(true).open(&op_part).map_err(|e| e.to_string())?;
+                    (f, blake3::Hasher::new())
+                };
+                Self::write_part_meta(&op_meta, share_id, &op_key, size, mod_u, offset);
+                Ok(pair)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
 
             let mut buf = vec![0u8; CHUNK_SIZE].into_boxed_slice();
             let mut remaining = size.saturating_sub(offset);
@@ -1748,10 +1896,14 @@ mod imp {
 
             while remaining > 0 {
                 if cancel_flag.load(Ordering::Acquire) {
-                    let _ = file.flush();
-                    save_meta(written);
                     let _ = recv.stop(1u32.into());
                     let _ = send.reset(1u32.into());
+                    let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = file.flush();
+                        Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                    })
+                    .await;
                     return Err("cancelado".into());
                 }
                 let want = (remaining as usize).min(buf.len());
@@ -1761,63 +1913,159 @@ mod imp {
                 };
                 let n = match read_res {
                     None => {
-                        let _ = file.flush();
-                        save_meta(written);
                         let _ = recv.stop(1u32.into());
                         let _ = send.reset(1u32.into());
+                        let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = file.flush();
+                            Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                        })
+                        .await;
                         return Err("cancelado".into());
                     }
                     Some(Ok(Some(0))) => continue,
                     Some(Ok(Some(n))) => n,
                     Some(Ok(None)) => {
-                        let _ = file.flush();
-                        save_meta(written);
+                        let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = file.flush();
+                            Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                        })
+                        .await;
                         return Err("transferência interrompida antes do fim".into());
                     }
                     Some(Err(e)) => {
-                        let _ = file.flush();
-                        save_meta(written);
+                        let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = file.flush();
+                            Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                        })
+                        .await;
                         return Err(e.to_string());
                     }
                 };
-                if let Err(e) = file.write_all(&buf[..n]) {
-                    save_meta(written);
-                    return Err(e.to_string());
-                }
-                full_hasher.update(&buf[..n]);
                 remaining -= n as u64;
                 written += n as u64;
                 unsaved_bytes += n as u64;
-                on_progress(n as i64);
-                if unsaved_bytes >= 1024 * 1024 {
+                let save_now = unsaved_bytes >= 1024 * 1024;
+                if save_now {
                     unsaved_bytes = 0;
-                    save_meta(written);
                 }
+                let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                let wres = tokio::task::spawn_blocking(move || {
+                    let r = file.write_all(&buf[..n]);
+                    if r.is_ok() {
+                        full_hasher.update(&buf[..n]);
+                        if save_now {
+                            Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                        }
+                    } else {
+                        Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written.saturating_sub(n as u64));
+                    }
+                    (file, buf, full_hasher, r)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                file = wres.0;
+                buf = wres.1;
+                full_hasher = wres.2;
+                if let Err(e) = wres.3 {
+                    return Err(e.to_string());
+                }
+                on_progress(n as u64, n as u64);
             }
-            file.flush().map_err(|e| e.to_string())?;
-            drop(file);
 
-            let DataTail::FileTail { blake3: expected } = match read_ctrl_frame::<DataTail>(&mut recv, 4096).await {
-                Ok(Some(t)) => t,
-                Ok(None) => {
-                    save_meta(written);
+            let tail_res = tokio::select! {
+                r = tokio::time::timeout(Duration::from_secs(20), read_ctrl_frame::<DataTail>(&mut recv, 4096)) => r,
+                _ = cancel_notify.notified() => {
+                    let _ = recv.stop(1u32.into());
+                    let _ = send.reset(1u32.into());
+                    let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = file.flush();
+                        Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                    })
+                    .await;
+                    return Err("cancelado".into());
+                }
+            };
+            let DataTail::FileTail { blake3: expected } = match tail_res {
+                Ok(Ok(Some(t))) => t,
+                Ok(Ok(None)) => {
+                    let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = file.flush();
+                        Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                    })
+                    .await;
                     return Err("faltou assinatura final BLAKE3".into());
                 }
-                Err(e) => {
-                    save_meta(written);
+                Ok(Err(e)) => {
+                    let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = file.flush();
+                        Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                    })
+                    .await;
                     return Err(e);
+                }
+                Err(_) => {
+                    let (pm, rk) = (meta_path.clone(), rel_key.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = file.flush();
+                        Self::write_part_meta(&pm, share_id, &rk, size, mod_u, written);
+                    })
+                    .await;
+                    return Err("tempo esgotado aguardando assinatura final BLAKE3".into());
                 }
             };
 
-            if *full_hasher.finalize().as_bytes() != expected {
-                let _ = std::fs::remove_file(&part_path);
+            tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+                file.flush().map_err(|e| e.to_string())?;
+                drop(file);
+                if *full_hasher.finalize().as_bytes() != expected {
+                    let _ = std::fs::remove_file(&part_path);
+                    let _ = std::fs::remove_file(&meta_path);
+                    return Err("falha na verificação de integridade BLAKE3".into());
+                }
+                let final_path = rename_unique(&part_path, &desired_dest).map_err(|e| e.to_string())?;
                 let _ = std::fs::remove_file(&meta_path);
-                return Err("falha na verificação de integridade BLAKE3".into());
-            }
+                Ok(final_path)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
 
-            let final_path = rename_unique(&part_path, &desired_dest).map_err(|e| e.to_string())?;
-            let _ = std::fs::remove_file(&meta_path);
-            Ok(final_path)
+        fn progress_reporter(
+            self: &Arc<Self>,
+            tx_id: u64,
+            done_atomic: Arc<AtomicU64>,
+            rate_state: Arc<Mutex<(Instant, u64)>>,
+        ) -> impl Fn(u64, u64) + Send + Sync + Clone {
+            let me = self.clone();
+            move |done_delta: u64, net_delta: u64| {
+                let new_done = if done_delta > 0 {
+                    done_atomic.fetch_add(done_delta, Ordering::Relaxed) + done_delta
+                } else {
+                    done_atomic.load(Ordering::Relaxed)
+                };
+                let mut rs = rate_state.lock().unwrap_or_else(|e| e.into_inner());
+                rs.1 = rs.1.saturating_add(net_delta);
+                let elapsed = rs.0.elapsed();
+                if elapsed >= Duration::from_millis(250) {
+                    let bps = ((rs.1 as f64) / elapsed.as_secs_f64()) as u64;
+                    rs.0 = Instant::now();
+                    rs.1 = 0;
+                    drop(rs);
+                    let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(t) = st.transfers.iter_mut().find(|t| t.id == tx_id) {
+                        t.done_bytes = new_done.min(t.total_bytes.max(new_done));
+                        t.rate_bps = bps;
+                    }
+                    drop(st);
+                    (me.on_wake)();
+                }
+            }
         }
 
         fn spawn_download(
@@ -1841,7 +2089,7 @@ mod imp {
             };
             let clean_name = safe_single_name(&item.name).ok_or_else(|| "nome do item inválido".to_string())?.to_string();
             let dest_root = PathBuf::from(dest_dir.trim());
-            if dest_root.as_os_str().is_empty() || dest_dir.chars().any(|c| c.is_control()) {
+            if dest_root.as_os_str().is_empty() || !dest_root.is_absolute() || dest_dir.chars().any(|c| c.is_control()) {
                 return Err("pasta de destino inválida".into());
             }
 
@@ -1865,6 +2113,7 @@ mod imp {
                     dest: Some(dest_dir.to_string()),
                     error: None,
                 });
+                prune_transfers(&mut st.transfers);
                 id
             };
             (self.on_wake)();
@@ -1873,34 +2122,7 @@ mod imp {
             rt.spawn(async move {
                 let done_atomic = Arc::new(AtomicU64::new(0));
                 let rate_state = Arc::new(Mutex::new((Instant::now(), 0u64)));
-                let on_prog = {
-                    let me = me.clone();
-                    let done_atomic = done_atomic.clone();
-                    let rate_state = rate_state.clone();
-                    move |delta: i64| {
-                        let new_done = if delta >= 0 {
-                            done_atomic.fetch_add(delta as u64, Ordering::Relaxed) + delta as u64
-                        } else {
-                            done_atomic.load(Ordering::Relaxed)
-                        };
-                        let mut rs = rate_state.lock().unwrap_or_else(|e| e.into_inner());
-                        rs.1 = rs.1.saturating_add(delta.max(0) as u64);
-                        let elapsed = rs.0.elapsed();
-                        if elapsed >= Duration::from_millis(250) {
-                            let bps = ((rs.1 as f64) / elapsed.as_secs_f64()) as u64;
-                            rs.0 = Instant::now();
-                            rs.1 = 0;
-                            drop(rs);
-                            let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(t) = st.transfers.iter_mut().find(|t| t.id == tx_id) {
-                                t.done_bytes = new_done.min(t.total_bytes.max(new_done));
-                                t.rate_bps = bps;
-                            }
-                            drop(st);
-                            (me.on_wake)();
-                        }
-                    }
-                };
+                let on_prog = me.progress_reporter(tx_id, done_atomic.clone(), rate_state);
 
                 let res: Result<(), String> = if !item.is_dir {
                     let desired = dest_root.join(&clean_name);
@@ -1909,11 +2131,15 @@ mod imp {
                     #[cfg(not(test))]
                     let track = None;
                     me.clone()
-                        .download_one_file(conn, dest_root, desired, share_id, None, cancel_flag.clone(), cancel_notify.clone(), &on_prog, track)
+                        .download_one_file(conn, dest_root, desired, share_id, None, cancel_flag.clone(), cancel_notify.clone(), on_prog, track)
                         .await
                         .map(|_| ())
                 } else {
-                    match me.list_remote_dir(&peer_main, share_id).await {
+                    let listed = tokio::select! {
+                        r = me.list_remote_dir(&peer_main, share_id) => r,
+                        _ = cancel_notify.notified() => Err("cancelado".into()),
+                    };
+                    match listed {
                         Err(e) => Err(e),
                         Ok((total_bytes, files)) => {
                             {
@@ -1923,45 +2149,38 @@ mod imp {
                                 }
                             }
                             let base_dir = dest_root.join(&clean_name);
-                            if let Err(e) = ensure_safe_dest_parent(&dest_root, &base_dir.join(".mark")) {
-                                Err(e.to_string())
+                            let prep = {
+                                let (dr, bd) = (dest_root.clone(), base_dir.clone());
+                                tokio::task::spawn_blocking(move || ensure_safe_dest_parent(&dr, &bd.join(".mark")).map_err(|e| e.to_string()))
+                                    .await
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| r)
+                            };
+                            if let Err(e) = prep {
+                                Err(e)
                             } else if files.is_empty() {
                                 Ok(())
                             } else {
                                 let mut set = tokio::task::JoinSet::new();
                                 let mut iter = files.into_iter();
                                 let mut first_err: Option<String> = None;
+                                let spawn_next = |set: &mut tokio::task::JoinSet<Result<(), String>>, entry: DirEntryInfo| -> Option<String> {
+                                    let Some(rel) = safe_rel_path(&entry.rel_path) else {
+                                        return Some("caminho relativo inseguro".into());
+                                    };
+                                    let desired = base_dir.join(rel);
+                                    let (m, c, dr, cf, cn, prog) = (me.clone(), conn.clone(), dest_root.clone(), cancel_flag.clone(), cancel_notify.clone(), on_prog.clone());
+                                    set.spawn(async move {
+                                        m.download_one_file(c, dr, desired, share_id, Some(entry.rel_path), cf, cn, prog, None).await.map(|_| ())
+                                    });
+                                    None
+                                };
                                 for _ in 0..MAX_CONCURRENT_STREAMS {
                                     if let Some(entry) = iter.next() {
-                                        let Some(rel) = safe_rel_path(&entry.rel_path) else {
-                                            first_err = Some("caminho relativo inseguro".into());
+                                        if let Some(err) = spawn_next(&mut set, entry) {
+                                            first_err = Some(err);
                                             break;
-                                        };
-                                        let desired = base_dir.join(rel);
-                                        let (m, c, dr, cf, cn) = (me.clone(), conn.clone(), dest_root.clone(), cancel_flag.clone(), cancel_notify.clone());
-                                        let (da, rs, m2) = (done_atomic.clone(), rate_state.clone(), me.clone());
-                                        set.spawn(async move {
-                                            let prog = |delta: i64| {
-                                                let new_done = da.fetch_add(delta.max(0) as u64, Ordering::Relaxed) + delta.max(0) as u64;
-                                                let mut rlock = rs.lock().unwrap_or_else(|e| e.into_inner());
-                                                rlock.1 = rlock.1.saturating_add(delta.max(0) as u64);
-                                                let elapsed = rlock.0.elapsed();
-                                                if elapsed >= Duration::from_millis(250) {
-                                                    let bps = ((rlock.1 as f64) / elapsed.as_secs_f64()) as u64;
-                                                    rlock.0 = Instant::now();
-                                                    rlock.1 = 0;
-                                                    drop(rlock);
-                                                    let mut st = m2.state.lock().unwrap_or_else(|e| e.into_inner());
-                                                    if let Some(t) = st.transfers.iter_mut().find(|t| t.id == tx_id) {
-                                                        t.done_bytes = new_done;
-                                                        t.rate_bps = bps;
-                                                    }
-                                                    drop(st);
-                                                    (m2.on_wake)();
-                                                }
-                                            };
-                                            m.download_one_file(c, dr, desired, share_id, Some(entry.rel_path), cf, cn, prog, None).await.map(|_| ())
-                                        });
+                                        }
                                     }
                                 }
                                 while let Some(joined) = set.join_next().await {
@@ -1984,32 +2203,8 @@ mod imp {
                                     }
                                     if first_err.is_none() {
                                         if let Some(entry) = iter.next() {
-                                            if let Some(rel) = safe_rel_path(&entry.rel_path) {
-                                                let desired = base_dir.join(rel);
-                                                let (m, c, dr, cf, cn) = (me.clone(), conn.clone(), dest_root.clone(), cancel_flag.clone(), cancel_notify.clone());
-                                                let (da, rs, m2) = (done_atomic.clone(), rate_state.clone(), me.clone());
-                                                set.spawn(async move {
-                                                    let prog = |delta: i64| {
-                                                        let new_done = da.fetch_add(delta.max(0) as u64, Ordering::Relaxed) + delta.max(0) as u64;
-                                                        let mut rlock = rs.lock().unwrap_or_else(|e| e.into_inner());
-                                                        rlock.1 = rlock.1.saturating_add(delta.max(0) as u64);
-                                                        let elapsed = rlock.0.elapsed();
-                                                        if elapsed >= Duration::from_millis(250) {
-                                                            let bps = ((rlock.1 as f64) / elapsed.as_secs_f64()) as u64;
-                                                            rlock.0 = Instant::now();
-                                                            rlock.1 = 0;
-                                                            drop(rlock);
-                                                            let mut st = m2.state.lock().unwrap_or_else(|e| e.into_inner());
-                                                            if let Some(t) = st.transfers.iter_mut().find(|t| t.id == tx_id) {
-                                                                t.done_bytes = new_done;
-                                                                t.rate_bps = bps;
-                                                            }
-                                                            drop(st);
-                                                            (m2.on_wake)();
-                                                        }
-                                                    };
-                                                    m.download_one_file(c, dr, desired, share_id, Some(entry.rel_path), cf, cn, prog, None).await.map(|_| ())
-                                                });
+                                            if let Some(err) = spawn_next(&mut set, entry) {
+                                                first_err = Some(err);
                                             }
                                         }
                                     }
@@ -2044,6 +2239,7 @@ mod imp {
                             }
                         }
                     }
+                    prune_transfers(&mut st.transfers);
                 }
                 (me.on_wake)();
             });
@@ -2065,8 +2261,10 @@ mod imp {
         cmd_tx: Mutex<Option<mpsc::Sender<Cmd>>>,
         manual_active: AtomicBool,
         host_process_alive: AtomicBool,
+        main_busy: AtomicBool,
         in_session: AtomicBool,
         ep_active: AtomicBool,
+        main_block_until: Mutex<Option<Instant>>,
         wake_hwnd: AtomicIsize,
         next_wake: Mutex<Instant>,
     }
@@ -2079,8 +2277,10 @@ mod imp {
             cmd_tx: Mutex::new(None),
             manual_active: AtomicBool::new(false),
             host_process_alive: AtomicBool::new(false),
+            main_busy: AtomicBool::new(false),
             in_session: AtomicBool::new(false),
             ep_active: AtomicBool::new(false),
+            main_block_until: Mutex::new(None),
             wake_hwnd: AtomicIsize::new(0),
             next_wake: Mutex::new(Instant::now()),
         })
@@ -2116,8 +2316,8 @@ mod imp {
             return Some((role, in_sess, allowed));
         }
         if let (Some(t), Some(host_id)) = (ticket, session.host_main_id) {
-            let sid = (!session.session_id.is_empty()).then_some(session.session_id.as_str());
-            if let Some((t_main, _)) = verify_ticket(t, &host_id, sid, unix_now()) {
+            let sid = (!session.session_id.is_empty()).then_some(session.session_id.as_str())?;
+            if let Some((t_main, _)) = verify_ticket(t, &host_id, Some(sid), unix_now()) {
                 if t_main == *peer_main {
                     return Some(("Sessão".into(), true, true));
                 }
@@ -2200,6 +2400,7 @@ mod imp {
         let mut main_ep: Option<(Endpoint, tokio::task::JoinHandle<()>)> = None;
         let mut main_blocked = false;
         let mut last_discovery = Instant::now() - DISCOVERY_INTERVAL;
+        let pending_dials: Arc<Mutex<HashSet<EndpointId>>> = Arc::new(Mutex::new(HashSet::new()));
 
         macro_rules! handle_cmd {
             ($cmd:expr) => {
@@ -2209,11 +2410,13 @@ mod imp {
                         hub().manual_active.store(on, Ordering::Release);
                         if on {
                             main_blocked = false;
+                            *hub().main_block_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             last_discovery = Instant::now() - DISCOVERY_INTERVAL;
                         }
                     }
                     Cmd::ReleaseMainEp(done) => {
                         main_blocked = true;
+                        *hub().main_block_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_secs(3));
                         if let Some((ep, task)) = main_ep.take() {
                             task.abort();
                             rt.block_on(ep.close());
@@ -2317,8 +2520,17 @@ mod imp {
                     }
                 }
 
+                // Reabilita listener standalone quando host/viewer terminam e a janela de transição expira.
+                if main_blocked && !in_session && !hub().main_busy.load(Ordering::Acquire) && !hub().host_process_alive.load(Ordering::Acquire) {
+                    let expired = hub().main_block_until.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| Instant::now() >= t);
+                    if expired {
+                        main_blocked = false;
+                        *hub().main_block_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                }
+
                 // Standalone main_ep: somente fora de host/view/serviço e sem release_main_ep recente.
-                let host_busy = in_session || main_blocked || hub().host_process_alive.load(Ordering::Acquire) || crate::stream::service::installed();
+                let host_busy = in_session || main_blocked || hub().main_busy.load(Ordering::Acquire) || hub().host_process_alive.load(Ordering::Acquire) || crate::stream::service::installed();
                 if host_busy {
                     if let Some((ep, task)) = main_ep.take() {
                         task.abort();
@@ -2348,56 +2560,128 @@ mod imp {
                     }
                 }
 
+                // Desconecta pares cuja permissão foi revogada ou cujo tíquete perdeu validade.
+                let (session_snap, peer_checks) = {
+                    let st = node.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let list: Vec<(EndpointId, usize, Option<SessionTicket>, String, bool, bool)> = st
+                        .peers
+                        .values()
+                        .map(|p| (p.main_id, p.stable_id, p.ticket.clone(), p.role.clone(), p.in_session, p.allowed))
+                        .collect();
+                    (st.session.clone(), list)
+                };
+                if !peer_checks.is_empty() {
+                    let mut revoked = Vec::new();
+                    let mut refreshed = Vec::new();
+                    for (mid, sid, ticket, old_role, old_sess, old_allowed) in peer_checks {
+                        match (node.auth)(&mid, ticket.as_ref(), &session_snap) {
+                            Some((new_role, new_sess, true)) => {
+                                if new_role != old_role || new_sess != old_sess || !old_allowed {
+                                    refreshed.push((mid, sid, new_role, new_sess));
+                                }
+                            }
+                            _ => revoked.push((mid, sid)),
+                        }
+                    }
+                    if !revoked.is_empty() || !refreshed.is_empty() {
+                        let mut closed_conns = Vec::new();
+                        let mut failed_dirs = Vec::new();
+                        {
+                            let mut st = node.state.lock().unwrap_or_else(|e| e.into_inner());
+                            for (mid, sid, new_role, new_sess) in refreshed {
+                                if let Some(p) = st.peers.get_mut(&mid).filter(|p| p.stable_id == sid) {
+                                    p.role = new_role;
+                                    p.in_session = new_sess;
+                                    p.allowed = true;
+                                }
+                            }
+                            for (mid, sid) in &revoked {
+                                st.authed_conns.remove(sid);
+                                if st.peers.get(mid).is_some_and(|p| p.stable_id == *sid) {
+                                    if let Some(p) = st.peers.remove(mid) {
+                                        closed_conns.push(p.conn);
+                                    }
+                                    failed_dirs.extend(st.drain_pending_dirs(mid));
+                                }
+                            }
+                        }
+                        for c in closed_conns {
+                            c.close(1u32.into(), b"permissao revogada");
+                        }
+                        for tx in failed_dirs {
+                            let _ = tx.send(Err("permissão para arquivos revogada".into()));
+                        }
+                        if !revoked.is_empty() && session_snap.is_host {
+                            node.broadcast_roster();
+                        }
+                        emit_wake();
+                    }
+                }
+
                 // Descoberta P2P periódica (pares pareados + colegas do Roster da sessão).
+                if node.roster_wake.swap(false, Ordering::AcqRel) {
+                    last_discovery = Instant::now() - DISCOVERY_INTERVAL;
+                }
                 if last_discovery.elapsed() >= DISCOVERY_INTERVAL {
                     last_discovery = Instant::now();
                     if let Some((ep, _)) = &files_ep {
                         let mut targets: Vec<(EndpointId, Option<EndpointId>)> = Vec::new();
                         let cache = load_peer_cache();
                         let connected: HashSet<EndpointId> = node.state.lock().unwrap_or_else(|e| e.into_inner()).peers.keys().copied().collect();
+                        let dialing: HashSet<EndpointId> = pending_dials.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
                         for d in net::load() {
-                            if !connected.contains(&d.id) && (d.role == net::Role::Host || (d.role == net::Role::Viewer && d.perms & FILES != 0)) {
+                            if !connected.contains(&d.id) && !dialing.contains(&d.id) && (d.role == net::Role::Host || (d.role == net::Role::Viewer && d.perms & FILES != 0)) {
                                 targets.push((d.id, cache.get(&d.id).copied()));
                             }
                         }
                         if let Some(v) = &viewing {
-                            if !connected.contains(&v.id) && !targets.iter().any(|t| t.0 == v.id) {
+                            if !connected.contains(&v.id) && !dialing.contains(&v.id) && !targets.iter().any(|t| t.0 == v.id) {
                                 targets.push((v.id, cache.get(&v.id).copied()));
                             }
                         }
                         let roster = node.state.lock().unwrap_or_else(|e| e.into_inner()).session.roster_peers.clone();
                         for rp in roster {
                             if let (Some(mid), Some(fid)) = (net::id_from_hex(&rp.main_id), net::id_from_hex(&rp.files_id)) {
-                                if mid != node.main_id() && !connected.contains(&mid) && !targets.iter().any(|t| t.0 == mid) {
+                                if mid != node.main_id() && !connected.contains(&mid) && !dialing.contains(&mid) && !targets.iter().any(|t| t.0 == mid) {
                                     targets.push((mid, Some(fid)));
                                 }
                             }
                         }
 
-                        let ep_c = ep.clone();
-                        let n_c = node.clone();
-                        rt.spawn(async move {
-                            for (mid, cached_fid) in targets {
-                                let fid = match cached_fid {
-                                    Some(f) => Some(f),
-                                    None => resolve_files_id(&n_c.main_sk, &ep_c, mid).await,
-                                };
-                                if let Some(fid) = fid {
-                                    remember_peer_files_id(mid, fid);
-                                    let n2 = n_c.clone();
+                        if !targets.is_empty() {
+                            let ep_c = ep.clone();
+                            let n_c = node.clone();
+                            let dials = pending_dials.clone();
+                            rt.spawn(async move {
+                                let mut set = tokio::task::JoinSet::new();
+                                for (mid, cached_fid) in targets {
+                                    if !dials.lock().unwrap_or_else(|e| e.into_inner()).insert(mid) {
+                                        continue;
+                                    }
                                     let ep2 = ep_c.clone();
-                                    tokio::spawn(async move {
-                                        if n2.clone().connect_peer(&ep2, fid, Some(mid)).await.is_err() && cached_fid.is_some() {
-                                            if let Some(fresh_fid) = resolve_files_id(&n2.main_sk, &ep2, mid).await {
-                                                remember_peer_files_id(mid, fresh_fid);
-                                                let _ = n2.connect_peer(&ep2, fresh_fid, Some(mid)).await;
+                                    let n2 = n_c.clone();
+                                    let dials2 = dials.clone();
+                                    set.spawn(async move {
+                                        let fid = match cached_fid {
+                                            Some(f) => Some(f),
+                                            None => resolve_files_id(&n2.main_sk, &ep2, mid).await,
+                                        };
+                                        if let Some(fid) = fid {
+                                            remember_peer_files_id(mid, fid);
+                                            if n2.clone().connect_peer(&ep2, fid, Some(mid)).await.is_err() && cached_fid.is_some() {
+                                                if let Some(fresh_fid) = resolve_files_id(&n2.main_sk, &ep2, mid).await {
+                                                    remember_peer_files_id(mid, fresh_fid);
+                                                    let _ = n2.connect_peer(&ep2, fresh_fid, Some(mid)).await;
+                                                }
                                             }
                                         }
+                                        dials2.lock().unwrap_or_else(|e| e.into_inner()).remove(&mid);
                                     });
                                 }
-                            }
-                        });
+                                while set.join_next().await.is_some() {}
+                            });
+                        }
                     }
                 }
             }
@@ -2553,17 +2837,22 @@ mod imp {
             return Err("aparelho não encontrado na lista".into());
         };
         net::set_device(&net::hex(&dev.id), dev.perms | FILES, dev.ask).map_err(|e| e.to_string())?;
+        if let Some(n) = hub().node.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            n.roster_wake.store(true, Ordering::Release);
+        }
         send_cmd(Cmd::SessionTick);
         emit_wake();
         Ok(())
     }
 
-    pub fn tick_session(hosting_alive: bool) {
-        let prev = hub().host_process_alive.swap(hosting_alive, Ordering::AcqRel);
-        if hosting_alive || prev != hosting_alive || read_viewing_host().is_some() {
+    pub fn tick_session(hosting_alive: bool, main_busy: bool) {
+        let prev_host = hub().host_process_alive.swap(hosting_alive, Ordering::AcqRel);
+        let prev_busy = hub().main_busy.swap(main_busy, Ordering::AcqRel);
+        let srv_room = crate::stream::service::installed() && !host::room().is_empty();
+        if hosting_alive || srv_room || prev_host != hosting_alive || prev_busy != main_busy || read_viewing_host().is_some() {
             if hub().node.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                 send_cmd(Cmd::SessionTick);
-            } else if hosting_alive || read_viewing_host().is_some() {
+            } else if hosting_alive || srv_room || read_viewing_host().is_some() {
                 let _ = ensure_node();
                 send_cmd(Cmd::SessionTick);
             }
@@ -2587,6 +2876,8 @@ mod imp {
         *hub().node.lock().unwrap_or_else(|e| e.into_inner()) = None;
         hub().manual_active.store(false, Ordering::Release);
         hub().host_process_alive.store(false, Ordering::Release);
+        hub().main_busy.store(false, Ordering::Release);
+        *hub().main_block_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[cfg(test)]
@@ -2990,6 +3281,27 @@ mod imp {
                     FileTransferState::Canceled
                 );
 
+                // 9) Host baixa share_id 1 do visitante B (upload pela conexão de saída de B) e rejeita destino relativo.
+                assert!(node_b.spawn_download(&tokio::runtime::Handle::current(), &net::hex(&host_id), 1, "pasta_relativa", None).is_err());
+                let host_dst = dir.join("dst-host");
+                std::fs::create_dir_all(&host_dst).unwrap();
+                for _ in 0..40 {
+                    if node_host.state.lock().unwrap().peers.get(&b_id).is_some_and(|p| p.catalog.len() == 1) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let h_tx = node_host.spawn_download(&tokio::runtime::Handle::current(), &net::hex(&b_id), 1, &host_dst.display().to_string(), None).unwrap();
+                for _ in 0..80 {
+                    let st = node_host.state.lock().unwrap();
+                    if st.transfers.iter().find(|t| t.id == h_tx).is_some_and(|t| t.state == FileTransferState::Done) {
+                        break;
+                    }
+                    drop(st);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert_eq!(std::fs::read(host_dst.join("a.txt")).unwrap(), b"ola pasta");
+
                 b_connect.abort();
                 c_connect.abort();
                 c_task.abort();
@@ -3002,6 +3314,42 @@ mod imp {
                 ep_s.close().await;
             });
 
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn junction_and_symlink_blocked() {
+            let dir = temp_dir("junction");
+            let outside = dir.join("fora");
+            let shared = dir.join("compartilhado");
+            let junc_in_shared = shared.join("atalho");
+            let top_junc = dir.join("atalho_raiz");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&shared).unwrap();
+            std::fs::write(outside.join("secreto.txt"), b"sigilo").unwrap();
+            std::fs::write(shared.join("normal.txt"), b"visivel").unwrap();
+
+            let mk1 = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", &junc_in_shared.display().to_string(), &outside.display().to_string()])
+                .output()
+                .unwrap();
+            let mk2 = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", &top_junc.display().to_string(), &outside.display().to_string()])
+                .output()
+                .unwrap();
+            assert!(mk1.status.success() && mk2.status.success());
+
+            let sk = SecretKey::from_bytes(&[55; 32]);
+            let node = FilesNode::new(sk, "Teste".into(), Arc::new(|_, _, _| None), Arc::new(|| {}));
+            assert!(node.add_paths(&[top_junc.display().to_string()]).is_err());
+
+            let (bytes, entries) = scan_dir(&shared).unwrap();
+            assert_eq!(bytes, 7);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].rel_path, "normal.txt");
+
+            let _ = std::fs::remove_dir(&junc_in_shared);
+            let _ = std::fs::remove_dir(&top_junc);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
