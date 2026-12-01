@@ -3893,3 +3893,11 @@ Alertas com som, gatilhos, Telegram e sincronização.	Alertas con sonido, activ
 Adiado {} min	Pospuesto {} min
 Soneca padrão	Posponer por defecto
 Procurar…	Examinar…
+Abrir Google Cloud Console	Abrir Google Cloud Console
+Crie um projeto → ative a Google Drive API → Credenciais → ID do cliente OAuth (App para computador) → baixe o JSON.	Crea un proyecto → habilita Google Drive API → Credenciales → ID de cliente OAuth (App de escritorio) → descarga el JSON.
+O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup. Cada app precisa de um cliente OAuth próprio para abrir o login no navegador.	Prisma solo ve en Drive los archivos que él mismo subió, en la carpeta Prisma Backup. Cada app necesita su propio cliente OAuth para abrir el inicio de sesión en el navegador.
+Abrir @BotFather	Abrir @BotFather
+Guia oficial de Bots	Guía oficial de Bots
+Crie o bot com /newbot no @BotFather e copie o token da API.	Crea el bot con /newbot en @BotFather y copia el token de la API.
+Documentação oficial da Bot API do Telegram.	Documentación oficial de la Bot API de Telegram.
+Atalhos globais para abrir programas e funções do Prisma.	Atajos globales para abrir programas y funciones de Prisma.

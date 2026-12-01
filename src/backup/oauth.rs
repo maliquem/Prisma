@@ -56,8 +56,17 @@ fn parse_client(text: &str) -> Option<Client> {
     (!id.is_empty()).then_some(Client { id, secret })
 }
 
+fn parse_embedded(id: Option<&str>, secret: Option<&str>) -> Option<Client> {
+    let id = id.map(str::trim).filter(|s| !s.is_empty())?;
+    let secret = secret.map(str::trim).unwrap_or_default().to_string();
+    Some(Client { id: id.to_string(), secret })
+}
+
 fn client() -> Option<Client> {
-    parse_client(&std::fs::read_to_string(client_path()).ok()?)
+    if let Some(c) = std::fs::read_to_string(client_path()).ok().and_then(|s| parse_client(&s)) {
+        return Some(c);
+    }
+    parse_embedded(option_env!("PRISMA_GDRIVE_CLIENT_ID"), option_env!("PRISMA_GDRIVE_CLIENT_SECRET"))
 }
 
 pub fn has_client() -> bool {
@@ -277,6 +286,8 @@ mod tests {
         assert_eq!(parse_client(ok).unwrap().id, "1-abc.apps.googleusercontent.com");
         assert!(parse_client(r#"{"web":{"client_id":"a"}}"#).is_none(), "cliente web não serve");
         assert!(parse_client("lixo").is_none());
+        assert_eq!(parse_embedded(Some("  id-1  "), Some(" sec ")).unwrap().id, "id-1");
+        assert!(parse_embedded(Some("   "), None).is_none());
     }
 
     #[test]

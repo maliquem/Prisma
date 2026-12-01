@@ -868,13 +868,23 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
 fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     let st = app.bk.speedtest.clone().unwrap_or_default();
     let left_w = ((b.w - 12.0) * 0.48).round().max(396.0);
-    let top_h = if b.h >= 430.0 { 214.0 } else { 200.0 };
+    let top_h = (b.h - 190.0).clamp(192.0, 232.0);
+    let compact = top_h < 222.0;
 
     let top = rect(b.x, b.y, left_w, top_h);
     ui.card(top);
     let x = top.x + 20.0;
     let w = top.w - 40.0;
-    ui.title(rect(x, top.y + 14.0, w, 20.0), "Conta do Google");
+    let link_lbl = "Abrir Google Cloud Console";
+    let link_w = (measure(&tr(link_lbl), 12.5, Weight::Semibold, None).0 + 8.0).min(w * 0.62);
+    ui.title(rect(x, top.y + 12.0, w - link_w - 8.0, 20.0), "Conta do Google");
+    let link_r = rect(top.right() - 20.0 - link_w, top.y + 11.0, link_w, 22.0);
+    let link_hover = ui.is_hover(link_r);
+    ui.c.text_fit(link_r, link_lbl, 12.5, if link_hover { TEXT } else { ACCENT }, Align::Right, Weight::Semibold);
+    ui.tip(link_r, "Crie um projeto → ative a Google Drive API → Credenciais → ID do cliente OAuth (App para computador) → baixe o JSON.");
+    if ui.hit("bk-console-link", link_r) {
+        crate::report::open_url("https://console.cloud.google.com/apis/credentials");
+    }
     let (text, color) = if !s.has_client {
         ("Falta importar o cliente do Google: o arquivo JSON do app para computador.", WARN)
     } else if s.login_busy {
@@ -884,60 +894,60 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     } else {
         ("Desconectada. Entre para o Prisma poder enviar.", TEXT2)
     };
-    ui.c.text_wrap(rect(x, top.y + 40.0, w, 36.0), text, 13.5, color, Weight::Regular);
+    ui.c.text_wrap(rect(x, top.y + if compact { 36.0 } else { 40.0 }, w, 36.0), text, 13.5, color, Weight::Regular);
     if let Some(e) = &s.login_error {
-        ui.c.text_fit(rect(x, top.y + 76.0, w, 18.0), e, 12.5, WARN, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(x, top.y + 72.0, w, 18.0), e, 12.5, WARN, Align::Left, Weight::Regular);
     }
-    let by = top.y + if s.login_error.is_some() { 98.0 } else { 86.0 };
+    let by = top.y + if s.login_error.is_some() { 94.0 } else if compact { 76.0 } else { 84.0 };
     let b1 = (w * 0.41).floor().clamp(140.0, 190.0);
     let b2 = (w * 0.25).floor().clamp(88.0, 140.0);
     let b3 = (w - b1 - b2 - 16.0).min(140.0);
-    if ui.button("bk-client", rect(x, by, b1, 38.0), "Importar cliente", !s.has_client) {
+    if ui.button("bk-client", rect(x, by, b1, 36.0), "Importar cliente", !s.has_client) {
         pick(app, PICK_CLIENT);
     }
-    if ui.button_ex("bk-login", rect(x + b1 + 8.0, by, b2, 38.0), "Entrar", s.has_client && !s.logged_in, s.has_client && !s.logged_in && !s.login_busy) {
+    if ui.button_ex("bk-login", rect(x + b1 + 8.0, by, b2, 36.0), "Entrar", s.has_client && !s.logged_in, s.has_client && !s.logged_in && !s.login_busy) {
         backup::login();
         app.bk.stale();
     }
-    if ui.button_ex("bk-logout", rect(x + b1 + b2 + 16.0, by, b3, 38.0), "Sair da conta", false, s.logged_in) {
+    if ui.button_ex("bk-logout", rect(x + b1 + b2 + 16.0, by, b3, 36.0), "Sair da conta", false, s.logged_in) {
         ui.ask("bk-logout-ask", "Sair da conta do Google?", "O backup para até você entrar de novo. O que está no Drive fica lá.");
     }
     if ui.answered("bk-logout-ask") {
         backup::logout();
         app.bk.stale();
     }
-    ui.c.text_wrap(rect(x, by + 46.0, w, 40.0), "O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup.", 12.0, MUTED, Weight::Regular);
+    ui.c.text_wrap(rect(x, by + 42.0, w, 50.0), "O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup. Cada app precisa de um cliente OAuth próprio para abrir o login no navegador.", 11.5, MUTED, Weight::Regular);
 
-    let adv = rect(b.x, top.bottom() + 12.0, left_w, b.bottom() - top.bottom() - 12.0);
+    let adv = rect(b.x, top.bottom() + 12.0, left_w, (b.bottom() - top.bottom() - 12.0).max(176.0));
     ui.card(adv);
-    ui.title(rect(x, adv.y + 14.0, w, 20.0), "Avançado");
+    ui.title(rect(x, adv.y + 12.0, w, 20.0), "Avançado");
     let col2 = (w * 0.52).round().max(184.0);
-    ui.label(rect(x, adv.y + 42.0, col2 - 8.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
+    ui.label(rect(x, adv.y + 38.0, col2 - 8.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
     let mut threads = s.threads as u32;
-    if ui.stepper("bk-threads", rect(x, adv.y + 62.0, 120.0, 34.0), &mut threads, (1, 16), 1, "") {
+    if ui.stepper("bk-threads", rect(x, adv.y + 58.0, 120.0, 34.0), &mut threads, (1, 16), 1, "") {
         backup::set_threads(threads as usize);
         app.bk.stale();
     }
-    ui.label(rect(x + col2, adv.y + 42.0, w - col2, 18.0), "Tamanho do pedaço", MUTED);
+    ui.label(rect(x + col2, adv.y + 38.0, w - col2, 18.0), "Tamanho do pedaço", MUTED);
     let names: Vec<String> = CHUNKS.iter().map(|c| format!("{c} {}", tr("MB"))).collect();
     let mut chunk = CHUNKS.iter().position(|&c| c >= s.chunk_mb).unwrap_or(CHUNKS.len() - 1);
-    let chunk_r = rect(x + col2, adv.y + 62.0, (w - col2).min(170.0), 34.0);
+    let chunk_r = rect(x + col2, adv.y + 58.0, (w - col2).min(170.0), 34.0);
     if ui.select("bk-chunk", chunk_r, &names, &mut chunk) {
         backup::set_chunk_mb(CHUNKS[chunk]);
         app.bk.stale();
     }
     ui.tip(chunk_r, "Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.");
 
-    ui.label(rect(x, adv.y + 110.0, w, 18.0), "Limite de envio", MUTED);
+    ui.label(rect(x, adv.y + 102.0, w, 18.0), "Limite de envio", MUTED);
     let mut rate = s.rate_limit_mb;
     let rate_max = rate.max(500);
-    let rate_r = rect(x, adv.y + 130.0, 150.0, 34.0);
+    let rate_r = rect(x, adv.y + 122.0, 150.0, 34.0);
     if ui.stepper("bk-rate", rate_r, &mut rate, (0, rate_max), 1, " MB/s") {
         backup::set_rate_limit_mb(rate);
         app.bk.stale();
     }
     ui.tip(rate_r, "Limita a taxa total de upload do backup em MB/s (0 = ilimitado).");
-    ui.c.text_fit(rect(x + 162.0, adv.y + 130.0, w - 162.0, 34.0), "0 = ilimitado", 12.0, MUTED, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(x + 162.0, adv.y + 122.0, w - 162.0, 34.0), "0 = ilimitado", 12.0, MUTED, Align::Left, Weight::Regular);
 
     let sp = rect(b.x + left_w + 12.0, b.y, b.w - left_w - 12.0, b.h);
     ui.card(sp);
@@ -1147,7 +1157,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
     d.sel = 1;
     d.tab = match page {
         p if p.starts_with("backup-rules") => 1,
-        "backup-account" | "backup-speedtest" | "backup-speedtest-running" => TAB_ACCOUNT,
+        "backup-account" | "backup-no-client" | "backup-speedtest" | "backup-speedtest-running" => TAB_ACCOUNT,
         p if p.starts_with("backup-drivefs") => TAB_DRIVEFS,
         p if p.starts_with("backup-saves") => TAB_SAVES,
         _ => 0,
@@ -1181,9 +1191,12 @@ pub fn test_fill(d: &mut Data, page: &str) {
     };
     backup_drivefs::test_fill(&mut d.dfs, page);
     backup_saves::test_fill(&mut d.saves, page);
-    if page == "backup-saves-login" {
+    if page == "backup-saves-login" || page == "backup-no-client" {
         if let Some(s) = &mut d.snap {
             s.logged_in = false;
+            if page == "backup-no-client" {
+                s.has_client = false;
+            }
         }
     }
     d.tree = page.starts_with("backup-tree").then_some(tree);

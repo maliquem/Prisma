@@ -188,16 +188,19 @@ fn imp_color(imp: Importance) -> Color {
     }
 }
 
-fn toggle_switch(ui: &mut Ui, key: &str, r: Rect, a11y_label: &str, val: &mut bool) -> bool {
+/// Caixa de marcar padrão do Prisma sem rótulo (usada na esquerda do cartão na lista de lembretes).
+fn check_box(ui: &mut Ui, key: &str, r: Rect, a11y_label: &str, val: &mut bool) -> bool {
     let hit = ui.hit_as(key, r, a11y_label, Role::Check, Some(*val));
     if hit {
         *val = !*val;
     }
-    let track = rect(r.x + (r.w - 38.0).max(0.0) / 2.0, r.y + (r.h - 20.0) / 2.0, 38.0, 20.0);
-    let bg = if *val { ACCENT } else { rgb(0x454b57) };
-    ui.c.round(track, 10.0, bg);
-    let cx = if *val { track.x + 28.0 } else { track.x + 10.0 };
-    ui.c.circle(cx, track.y + 10.0, 7.5, if *val { ON_ACCENT } else { TEXT });
+    let bx = rect(r.x + (r.w - 18.0).max(0.0) / 2.0, r.y + (r.h - 18.0).max(0.0) / 2.0, 18.0, 18.0);
+    if *val {
+        ui.c.round(bx, 4.0, ACCENT);
+        ui.c.icon(bx.x, bx.y, 18.0, &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]], ON_ACCENT);
+    } else {
+        ui.c.round_line(bx, 4.0, BORDER2, 1.0);
+    }
     hit
 }
 
@@ -405,7 +408,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.c.round_line(card, 10.0, BORDER, 1.0);
 
         let mut on = r.enabled;
-        if toggle_switch(ui, &format!("rem-tog-{idx}"), rect(card.x + 14.0, card.y + (ROW_H - 28.0) / 2.0, 42.0, 28.0), "Ativar/desativar", &mut on) {
+        if check_box(ui, &format!("rem-tog-{idx}"), rect(card.x + 12.0, card.y + (ROW_H - 28.0) / 2.0, 28.0, 28.0), "Ativar/desativar", &mut on) {
             if !app.rm.test {
                 reminders::toggle_reminder(&r.id);
                 app.rm.stale();
@@ -414,7 +417,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
             }
         }
 
-        let cx = card.x + 68.0;
+        let cx = card.x + 50.0;
         let cw = (card.right() - 16.0 - btns_w - 14.0 - cx).max(140.0);
 
         // Linha 1: título + pílulas.
@@ -855,7 +858,7 @@ fn draw_rule_card(
     }
     y += 42.0;
 
-    // 5..7 Toggles
+    // 5..7 Checkboxes
     let toggles = [
         ("top", "Sempre no topo (borderless)", &mut rule.always_on_top),
         ("fse", "Prioridade máxima (FSE)", &mut rule.fse_priority),
@@ -863,8 +866,7 @@ fn draw_rule_card(
     ];
     for (tk, label, val) in toggles {
         ui.c.line(x, y, x + w, y, LINE, 1.0);
-        ui.c.text_fit(rect(x, y + 2.0, w - 50.0, 32.0), label, 13.0, TEXT, Align::Left, Weight::Regular);
-        if toggle_switch(ui, &format!("rem-tg-{key}-{tk}"), rect(x + w - 42.0, y + 4.0, 42.0, 28.0), label, val) {
+        if ui.check(&format!("rem-tg-{key}-{tk}"), rect(x, y + 4.0, w, 30.0), label, val) {
             changed = true;
         }
         y += 38.0;
@@ -927,6 +929,23 @@ fn draw_telegram_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     ui.c.line(x, y, x + w, y, LINE, 1.0);
     y += 10.0;
     ui.c.text(rect(x, y, w, 20.0), "Token do bot (Cofre do Windows)", 13.0, TEXT2, Align::Left, Weight::Regular);
+    y += 22.0;
+    let bf_lbl = "Abrir @BotFather";
+    let doc_lbl = "Guia oficial de Bots";
+    let bf_w = measure(&tr(bf_lbl), 12.0, Weight::Semibold, None).0 + 8.0;
+    let doc_w = measure(&tr(doc_lbl), 12.0, Weight::Semibold, None).0 + 8.0;
+    let bf_r = rect(x, y, bf_w.min(w * 0.48), 20.0);
+    let doc_r = rect(bf_r.right() + 10.0, y, doc_w.min((w - bf_r.w - 10.0).max(40.0)), 20.0);
+    ui.c.text_fit(bf_r, bf_lbl, 12.0, if ui.is_hover(bf_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
+    ui.tip(bf_r, "Crie o bot com /newbot no @BotFather e copie o token da API.");
+    if ui.hit("rem-tg-botfather", bf_r) {
+        crate::report::open_url("https://t.me/BotFather");
+    }
+    ui.c.text_fit(doc_r, doc_lbl, 12.0, if ui.is_hover(doc_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
+    ui.tip(doc_r, "Documentação oficial da Bot API do Telegram.");
+    if ui.hit("rem-tg-docs", doc_r) {
+        crate::report::open_url("https://core.telegram.org/bots/tutorial");
+    }
     y += 24.0;
     let hint = app.rm.tg_hint.clone().unwrap_or_else(|| tr("Não configurado").into_owned());
     let paste_lbl = tr("Colar token");
@@ -1051,9 +1070,8 @@ fn draw_prisma_sync_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     // Google Drive
     ui.c.line(x, y, x + w, y, LINE, 1.0);
     y += 10.0;
-    ui.c.text_fit(rect(x, y, w - 52.0, 20.0), "Google Drive assíncrono (reminders.json)", 13.5, TEXT, Align::Left, Weight::Semibold);
     let mut d_on = app.rm.snap.drive_sync;
-    if toggle_switch(ui, "rem-drive-tog", rect(x + w - 42.0, y - 2.0, 42.0, 28.0), "Google Drive", &mut d_on) {
+    if ui.check("rem-drive-tog", rect(x, y - 2.0, w, 26.0), "Google Drive assíncrono (reminders.json)", &mut d_on) {
         if !app.rm.test {
             reminders::mutate(|s| s.drive_sync = d_on);
             app.rm.stale();
@@ -1093,9 +1111,8 @@ fn draw_prisma_sync_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     // P2P via iroh
     ui.c.line(x, y, x + w, y, LINE, 1.0);
     y += 10.0;
-    ui.c.text_fit(rect(x, y, w - 52.0, 20.0), "P2P em tempo real (via iroh)", 13.5, TEXT, Align::Left, Weight::Semibold);
     let mut p_on = app.rm.snap.p2p_sync && app.rm.p2p.available;
-    if toggle_switch(ui, "rem-p2p-tog", rect(x + w - 42.0, y - 2.0, 42.0, 28.0), "P2P em tempo real", &mut p_on) {
+    if ui.check("rem-p2p-tog", rect(x, y - 2.0, w, 26.0), "P2P em tempo real (via iroh)", &mut p_on) {
         if app.rm.p2p.available {
             if !app.rm.test {
                 reminders::mutate(|s| s.p2p_sync = p_on);
@@ -1105,7 +1122,7 @@ fn draw_prisma_sync_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
             }
         }
     }
-    y += 22.0;
+    y += 28.0;
 
     if !app.rm.p2p.available {
         ui.c.text_wrap(
@@ -1200,13 +1217,27 @@ fn draw_prisma_sync_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
 // ---------- Modais (Editor + Token Telegram) ----------
 
 fn draw_token_modal(ui: &mut Ui, app: &mut App) {
-    let b = ui.sheet(520.0, 210.0);
+    let b = ui.sheet(520.0, 236.0);
     let x = b.x + 24.0;
     let w = b.w - 48.0;
     ui.title(rect(x, b.y + 18.0, w - 40.0, 24.0), "Token do Bot do Telegram");
     ui.c.text(rect(x, b.y + 46.0, w, 20.0), "Salvo apenas no Gerenciador de Credenciais do Windows.", 12.5, MUTED, Align::Left, Weight::Regular);
+    let bf_lbl = "Abrir @BotFather";
+    let doc_lbl = "Guia oficial de Bots";
+    let bf_w = measure(&tr(bf_lbl), 12.0, Weight::Semibold, None).0 + 8.0;
+    let doc_w = measure(&tr(doc_lbl), 12.0, Weight::Semibold, None).0 + 8.0;
+    let bf_r = rect(x, b.y + 70.0, bf_w.min(w * 0.48), 20.0);
+    let doc_r = rect(bf_r.right() + 12.0, b.y + 70.0, doc_w.min((w - bf_r.w - 12.0).max(40.0)), 20.0);
+    ui.c.text_fit(bf_r, bf_lbl, 12.0, if ui.is_hover(bf_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
+    if ui.hit("rem-tok-botfather", bf_r) {
+        crate::report::open_url("https://t.me/BotFather");
+    }
+    ui.c.text_fit(doc_r, doc_lbl, 12.0, if ui.is_hover(doc_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
+    if ui.hit("rem-tok-docs", doc_r) {
+        crate::report::open_url("https://core.telegram.org/bots/tutorial");
+    }
     if let Some(tok) = &mut app.rm.token_modal {
-        ui.search("rem-tok-in", rect(x, b.y + 78.0, w, 36.0), tok, "Cole ou digite o token do @BotFather (ex.: 123456:AAH...)");
+        ui.search("rem-tok-in", rect(x, b.y + 100.0, w, 36.0), tok, "Cole ou digite o token do @BotFather (ex.: 123456:AAH...)");
     }
     let cancel_r = rect(b.right() - 250.0, b.bottom() - 56.0, 108.0, 36.0);
     let save_r = rect(b.right() - 134.0, b.bottom() - 56.0, 110.0, 36.0);
@@ -1384,17 +1415,15 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
         y += 22.0;
     }
 
-    // Toggles Telegram + FSE
-    let card_r = rect(x, y, fw, 84.0);
+    // Checkboxes Telegram + FSE
+    let card_r = rect(x, y, fw, 88.0);
     ui.c.round(card_r, 8.0, SIDE);
     ui.c.round_line(card_r, 8.0, BORDER, 1.0);
-    ui.c.text(rect(x + 12.0, y + 6.0, fw - 70.0, 26.0), "Enviar também no Telegram", 13.0, TEXT, Align::Left, Weight::Regular);
-    toggle_switch(ui, "rem-ed-tg", rect(x + fw - 54.0, y + 5.0, 42.0, 28.0), "Enviar também no Telegram", &mut ed.telegram);
+    ui.check("rem-ed-tg", rect(x + 12.0, y + 6.0, fw - 24.0, 26.0), "Enviar também no Telegram", &mut ed.telegram);
     ui.c.line(x + 12.0, y + 36.0, x + fw - 12.0, y + 36.0, LINE, 1.0);
-    ui.c.text(rect(x + 12.0, y + 40.0, fw - 70.0, 18.0), "Prioridade máxima até em jogo Fullscreen Exclusivo (FSE)", 13.0, TEXT, Align::Left, Weight::Regular);
-    ui.c.text_fit(rect(x + 12.0, y + 60.0, fw - 70.0, 18.0), "Pode alternar foco se o driver bloquear sobreposição em FSE verdadeiro.", 11.5, MUTED, Align::Left, Weight::Regular);
-    toggle_switch(ui, "rem-ed-fse", rect(x + fw - 54.0, y + 44.0, 42.0, 28.0), "Prioridade máxima (FSE)", &mut ed.fse);
-    y += 88.0;
+    ui.check("rem-ed-fse", rect(x + 12.0, y + 40.0, fw - 24.0, 24.0), "Prioridade máxima até em jogo Fullscreen Exclusivo (FSE)", &mut ed.fse);
+    ui.c.text_fit(rect(x + 40.0, y + 64.0, fw - 52.0, 18.0), "Pode alternar foco se o driver bloquear sobreposição em FSE verdadeiro.", 11.5, MUTED, Align::Left, Weight::Regular);
+    y += 92.0;
 
     let total_ed_h = y - body_r.y;
     if (total_ed_h - ed.scroll_h).abs() > 1.0 {

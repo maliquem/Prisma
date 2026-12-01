@@ -3893,3 +3893,11 @@ Alertas com som, gatilhos, Telegram e sincronização.	带声音、触发器、T
 Adiado {} min	已推迟 {} 分钟
 Soneca padrão	默认推迟
 Procurar…	浏览…
+Abrir Google Cloud Console	打开 Google Cloud Console
+Crie um projeto → ative a Google Drive API → Credenciais → ID do cliente OAuth (App para computador) → baixe o JSON.	创建项目 → 启用 Google Drive API → 凭据 → OAuth 客户端 ID（桌面应用）→ 下载 JSON。
+O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup. Cada app precisa de um cliente OAuth próprio para abrir o login no navegador.	Prisma 在云端硬盘中只能看到自己上传的文件（位于 Prisma Backup 文件夹）。每个应用都需要独立的 OAuth 客户端才能在浏览器中打开登录。
+Abrir @BotFather	打开 @BotFather
+Guia oficial de Bots	官方机器人指南
+Crie o bot com /newbot no @BotFather e copie o token da API.	在 @BotFather 中使用 /newbot 创建机器人并复制 API 令牌。
+Documentação oficial da Bot API do Telegram.	Telegram Bot API 官方文档。
+Atalhos globais para abrir programas e funções do Prisma.	用于打开程序和 Prisma 功能的全局快捷键。

@@ -5,18 +5,23 @@ use super::picker::Target;
 use super::*;
 use crate::app::RUN_KEYS_MAX;
 use crate::config::RunKey;
+use crate::i18n::tr;
 
 /// Altura de uma linha das listas: a caixa do atalho (36) e, embaixo dela, o aviso de 10 pt.
 const ROW: f32 = 52.0;
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    header(ui, a, "Atalhos", "Combinações de teclas que abrem programas e chamam as funções do Prisma de qualquer lugar do Windows.");
+    header(ui, a, "Atalhos", "Atalhos globais para abrir programas e funções do Prisma.");
     let x = a.x + 28.0;
     let w = a.w - 56.0;
-    let top = 88.0;
+    ui.tabs("sc-tab", x, 88.0, &["Programas", "Funções do Prisma"].map(tr), &mut app.shortcuts_tab, true, None);
+    let top = 136.0;
+    let k = rect(x, top, w, (a.h - 20.0 - top).max(170.0));
+    if app.shortcuts_tab != 0 {
+        actions(ui, app, k);
+        return;
+    }
     let n = app.cfg.run_keys.len();
-    let room = a.h - 20.0 - top;
-    let k = rect(x, top, w, (room * 0.42).max(170.0));
     ui.card(k);
     ui.title(rect(k.x + 16.0, k.y + 12.0, k.w - 160.0, 22.0), "Atalhos de programa");
     if ui.button_ex("run-add", rect(k.right() - 124.0, k.y + 8.0, 108.0, 32.0), "Adicionar", false, n < RUN_KEYS_MAX) {
@@ -92,7 +97,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.cfg.save();
         app.register_hotkeys();
     }
-    actions(ui, app, rect(x, k.bottom() + 12.0, w, (top + room - k.bottom() - 12.0).max(120.0)));
 }
 
 /// Ações do Prisma que um atalho pode chamar: todas as do radial e dos botões do controle, menos as

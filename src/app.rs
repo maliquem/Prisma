@@ -480,6 +480,8 @@ pub struct App {
     pub tw_tab: u8,
     /// Aba de Configurações: 0 Geral, 1 Funções.
     pub adj_tab: usize,
+    /// Aba de Atalhos: 0 Programas, 1 Funções do Prisma.
+    pub shortcuts_tab: usize,
     pub tw_layers: Vec<char>,
     pub tw_on: HashSet<&'static str>,
     pub tw_journal: Vec<tweaks::Entry>,
@@ -738,6 +740,7 @@ pub fn start(background: bool) {
             disk_load: None,
             tw_tab: 0,
             adj_tab: 0,
+            shortcuts_tab: 0,
             tw_layers: Vec::new(),
             tw_on: HashSet::new(),
             tw_journal: tweaks::load_journal(),
@@ -3561,6 +3564,10 @@ impl App {
                     crate::pages::reminders::test_fill(&mut self.rm, p);
                 }
                 Some("shortcuts") => self.page = Page::Shortcuts,
+                Some("shortcuts-prisma") => {
+                    self.page = Page::Shortcuts;
+                    self.shortcuts_tab = 1;
+                }
                 Some("optimize") => self.page = Page::Optimize,
                 Some("energy") => self.page = Page::Energy,
                 Some("fullscreen") => self.page = Page::Fullscreen,
