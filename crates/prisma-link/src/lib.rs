@@ -125,6 +125,8 @@ pub mod cap {
     pub const SAVES_DOWNLOAD: &str = "saves.download";
     /// `Request::SaveGames` -> `Reply::SaveGames` (descobrir jogos e emuladores no Drive).
     pub const SAVES_GAMES: &str = "saves.games";
+    /// `Request::SaveSlotsJob` e `Request::SaveGamesJob` (respondem `SaveJob`, sem travar o pipe).
+    pub const SAVES_ASYNC: &str = "saves.async";
 }
 
 /// Códigos estáveis de `Reply::Failed`.

@@ -1886,9 +1886,16 @@ pub fn set_fixed(list: &[(String, String)]) {
     }
 }
 
+fn emit_events(events: Vec<pads::Event>, notify_link: bool) {
+    if notify_link {
+        crate::link::options_changed("");
+    }
+    events.into_iter().for_each(pads::emit);
+}
+
 /// Troca pedida por um controle (radial ou ligação). Com perfil próprio, troca só o dele e avisa
-/// para gravar; senão, o de todos, até o foco mudar de programa.
-fn pad_switch(r: &mut Run, key: &str, to: usize, acts: &mut Vec<Act>, events: &mut Vec<pads::Event>) {
+/// para gravar; senão, o de todos, até o foco mudar de programa. Devolve se o perfil global mudou.
+fn pad_switch(r: &mut Run, key: &str, to: usize, acts: &mut Vec<Act>, events: &mut Vec<pads::Event>) -> bool {
     let to = no_desktop(&r.profiles, to, desktop_allowed());
     let name = r.profiles[to].name.clone();
     if r.fixed.contains_key(key) {
@@ -1898,22 +1905,25 @@ fn pad_switch(r: &mut Run, key: &str, to: usize, acts: &mut Vec<Act>, events: &m
         acts.extend(r.engines.get_mut(key).map(|e| e.0.release_all()).unwrap_or_default());
         pads::buzz(r.profiles[to].buzz);
         events.push(pads::Event::PadProfile { key: key.to_string(), name });
+        false
     } else {
-        acts.extend(switch(r, to));
+        let (a, changed) = switch(r, to);
+        acts.extend(a);
         events.push(pads::Event::Profile { name });
+        changed
     }
 }
 
 /// Troca de perfil pedida pelo radial aberto no controle `key`.
 pub fn switch_pad(key: &str, name: &str) {
-    let (mut acts, mut events) = (vec![], vec![]);
+    let (mut acts, mut events, mut notify) = (vec![], vec![], false);
     if let Some(r) = RUN.lock().unwrap().as_mut() {
         if let Some(to) = r.profiles.iter().position(|p| p.name == name) {
-            pad_switch(r, key, to, &mut acts, &mut events);
+            notify = pad_switch(r, key, to, &mut acts, &mut events);
         }
     }
     send(&acts);
-    events.into_iter().for_each(pads::emit);
+    emit_events(events, notify);
 }
 
 /// Ao abrir um programa com vários perfis: o último usado nele (ligado) ou o padrão dele.
@@ -2111,6 +2121,19 @@ pub fn remove(name: &str) {
     reload();
 }
 
+fn apply_reload(r: &mut Run, fresh: Vec<Profile>) -> (Vec<Act>, bool) {
+    let name = r.profiles[r.cur].name.clone();
+    let names: Vec<String> = r.profiles.iter().map(|p| p.name.clone()).collect();
+    r.profiles = fresh;
+    r.cur = r.profiles.iter().position(|p| p.name == name).unwrap_or(0);
+    r.want = None;
+    set_keys(r);
+    let changed = r.profiles.len() != names.len()
+        || r.profiles.iter().zip(&names).any(|(a, b)| a.name != *b)
+        || r.profiles[r.cur].name != name;
+    (r.engines.values_mut().flat_map(|e| e.0.release_all()).collect(), changed)
+}
+
 /// Relê os perfis. Solta tudo antes: as camadas e as teclas podem ter mudado.
 fn reload() {
     super::macros::stop_all();
@@ -2118,17 +2141,15 @@ fn reload() {
     let fresh = load_profiles();
     #[cfg(test)]
     tests::LOADED.lock().unwrap().push(std::thread::current().id());
-    let acts = {
+    let (acts, changed) = {
         let mut g = RUN.lock().unwrap();
         let Some(r) = g.as_mut() else { return };
-        let name = r.profiles[r.cur].name.clone();
-        r.profiles = fresh;
-        r.cur = r.profiles.iter().position(|p| p.name == name).unwrap_or(0);
-        r.want = None;
-        set_keys(r);
-        r.engines.values_mut().flat_map(|e| e.0.release_all()).collect::<Vec<_>>()
+        apply_reload(r, fresh)
     };
     send(&acts);
+    if changed {
+        crate::link::options_changed("");
+    }
     // O programa em foco é conferido de novo: um perfil novo pode ser o dele.
     *FOCUS.lock().unwrap() = (None, 0, false);
 }
@@ -2381,6 +2402,7 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
     let inp = if gtrig { &quiet } else { inp };
     let mut events = vec![];
     let mut radial = None;
+    let mut notify = false;
     let acts = 'feed: {
         let mut g = RUN.lock().unwrap();
         let Some(r) = g.as_mut() else { return };
@@ -2389,7 +2411,7 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
             let to = if r.profiles[prof_of(r, key)].name == DESKTOP { BASE } else { DESKTOP };
             if let Some(to) = r.profiles.iter().position(|p| p.name == to) {
                 let mut acts = vec![];
-                pad_switch(r, key, to, &mut acts, &mut events);
+                notify |= pad_switch(r, key, to, &mut acts, &mut events);
                 break 'feed acts;
             }
         }
@@ -2414,7 +2436,9 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
         };
         if fire {
             let on = !STOPPED.load(Ordering::Relaxed);
-            acts.extend(stop(r, on));
+            let (a, changed) = stop(r, on);
+            acts.extend(a);
+            notify |= changed;
             events.push(pads::Event::Stopped { on });
         }
         if !STOPPED.load(Ordering::Relaxed) {
@@ -2444,9 +2468,9 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
                 let e = r.engines.get_mut(key).unwrap();
                 e.0.safe = r.ac;
                 let step = e.0.step(p, &Input { buttons, ..*inp }, arrived);
-                handle(r, key, step, &mut acts, &mut events);
+                notify |= handle(r, key, step, &mut acts, &mut events);
             }
-            apply_want(r, arrived, &mut acts, &mut events);
+            notify |= apply_want(r, arrived, &mut acts, &mut events);
         }
         acts
     };
@@ -2460,7 +2484,7 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
             r.lat.push(us);
         }
     }
-    events.into_iter().for_each(pads::emit);
+    emit_events(events, notify);
     if let Some(o) = radial {
         pads::trace(|| format!("abre o radial pelo botão {o:#x}"));
         super::radial::open_from(o, key);
@@ -2469,8 +2493,9 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
 }
 
 /// O que o motor do controle (ou do teclado) `key` pediu: ações, programas, perfis e macros saem
-/// como eventos; teclas e cliques vão para `acts`.
-fn handle(r: &mut Run, key: &str, step: Vec<Act>, acts: &mut Vec<Act>, events: &mut Vec<pads::Event>) {
+/// como eventos; teclas e cliques vão para `acts`. Devolve se o perfil global mudou.
+fn handle(r: &mut Run, key: &str, step: Vec<Act>, acts: &mut Vec<Act>, events: &mut Vec<pads::Event>) -> bool {
+    let mut notify = false;
     let mine = prof_of(r, key);
     for a in step {
                 match a {
@@ -2484,7 +2509,7 @@ fn handle(r: &mut Run, key: &str, step: Vec<Act>, acts: &mut Vec<Act>, events: &
                     Act::Cmd(Out::Profile(n)) => {
                         // Troca na mão: vale até o foco mudar de programa.
                         if let Some(to) = r.profiles[mine].strings.get(n as usize).and_then(|s| r.profiles.iter().position(|p| p.name == *s)) {
-                            pad_switch(r, key, to, acts, events);
+                            notify |= pad_switch(r, key, to, acts, events);
                         }
                     }
                     Act::Down(Out::Macro(_)) if r.ac => {
@@ -2512,16 +2537,20 @@ fn handle(r: &mut Run, key: &str, step: Vec<Act>, acts: &mut Vec<Act>, events: &
                     a => acts.push(a),
                 }
     }
+    notify
 }
 
 /// Troca de perfil pelo foco, esperando a folga e nada apertado.
-fn apply_want(r: &mut Run, now: Instant, acts: &mut Vec<Act>, events: &mut Vec<pads::Event>) {
+fn apply_want(r: &mut Run, now: Instant, acts: &mut Vec<Act>, events: &mut Vec<pads::Event>) -> bool {
     if let Some((to, at)) = r.want {
         if now >= at && r.engines.values().all(|e| e.0.idle()) {
-            acts.extend(switch(r, to));
+            let (a, changed) = switch(r, to);
+            acts.extend(a);
             events.push(pads::Event::Profile { name: r.profiles[to].name.clone() });
+            return changed;
         }
     }
+    false
 }
 
 /// Tecla `vk` (ou botão do mouse 4 a 6) apertada ou solta, vinda do gancho. Devolve se o Prisma
@@ -2540,6 +2569,7 @@ pub fn key_event(vk: u16, down: bool) -> bool {
     let now = Instant::now();
     let mut acts = vec![];
     let mut events = vec![];
+    let mut notify = false;
     let swallow = {
         let mut g = RUN.lock().unwrap();
         let Some(r) = g.as_mut() else { return false };
@@ -2573,7 +2603,7 @@ pub fn key_event(vk: u16, down: bool) -> bool {
         }
         let held = r.kheld;
         let step = r.engines.get_mut(KBD).unwrap().0.step(&kp, &Input { buttons: held, ..Default::default() }, now);
-        handle(r, KBD, step, &mut acts, &mut events);
+        notify |= handle(r, KBD, step, &mut acts, &mut events);
         let mine = r.kswallow & bit != 0;
         if !down {
             r.kswallow &= !bit;
@@ -2581,7 +2611,7 @@ pub fn key_event(vk: u16, down: bool) -> bool {
         mine
     };
     send(&acts);
-    events.into_iter().for_each(pads::emit);
+    emit_events(events, notify);
     swallow
 }
 
@@ -2643,6 +2673,7 @@ pub fn key_tick() {
     let now = Instant::now();
     let mut acts = vec![];
     let mut events = vec![];
+    let mut notify = false;
     {
         let mut g = RUN.lock().unwrap();
         let Some(r) = g.as_mut() else { return };
@@ -2650,13 +2681,13 @@ pub fn key_tick() {
             let held = r.kheld;
             if let Some(e) = r.engines.get_mut(KBD) {
                 let step = e.0.step(&kp, &Input { buttons: held, ..Default::default() }, now);
-                handle(r, KBD, step, &mut acts, &mut events);
+                notify |= handle(r, KBD, step, &mut acts, &mut events);
             }
         }
-        apply_want(r, now, &mut acts, &mut events);
+        notify |= apply_want(r, now, &mut acts, &mut events);
     }
     send(&acts);
-    events.into_iter().for_each(pads::emit);
+    emit_events(events, notify);
     // Sem controle mandando relatórios, o foco é olhado daqui, fora da thread do gancho (ler a
     // pasta de um jogo pode demorar). A cada 9 voltas (270 ms): `focus_tick` só olha a cada 250 ms.
     static LOOKING: AtomicBool = AtomicBool::new(false);
@@ -2670,9 +2701,11 @@ pub fn key_tick() {
 }
 
 /// Passa ao perfil `to` e solta tudo dos controles: as teclas da camada velha não ficam presas.
-fn switch(r: &mut Run, to: usize) -> Vec<Act> {
+/// Devolve as ações de soltura e se o índice ativo mudou.
+fn switch(r: &mut Run, to: usize) -> (Vec<Act>, bool) {
     super::macros::stop_all();
     r.want = None;
+    let changed = r.cur != to;
     r.cur = to;
     // Perfil do programa em foco: fica como o último usado nele.
     let name = &r.profiles[to].name;
@@ -2684,21 +2717,21 @@ fn switch(r: &mut Run, to: usize) -> Vec<Act> {
     set_keys(r);
     // No Nativo o XInput só lê depressa com um perfil que age (`live`); a mensagem é assíncrona.
     pads::poke();
-    r.engines.values_mut().flat_map(|e| e.0.release_all()).collect()
+    (r.engines.values_mut().flat_map(|e| e.0.release_all()).collect(), changed)
 }
 
-/// Para (`on`) ou volta o mapeamento, soltando tudo.
-fn stop(r: &mut Run, on: bool) -> Vec<Act> {
+/// Para (`on`) ou volta o mapeamento, soltando tudo. Devolve se o estado `stopped` mudou.
+fn stop(r: &mut Run, on: bool) -> (Vec<Act>, bool) {
     super::macros::stop_all();
-    STOPPED.store(on, Ordering::Relaxed);
+    let changed = STOPPED.swap(on, Ordering::Relaxed) != on;
     pads::buzz(r.profiles[r.cur].buzz);
     set_keys(r);
-    r.engines.values_mut().flat_map(|e| e.0.release_all()).collect()
+    (r.engines.values_mut().flat_map(|e| e.0.release_all()).collect(), changed)
 }
 
 /// Troca de perfil pedida de fora (Prisma Launcher): vale até o programa em foco mudar.
 pub fn switch_to(name: &str) -> bool {
-    let acts = {
+    let (acts, changed) = {
         let mut g = RUN.lock().unwrap();
         let Some(r) = g.as_mut() else { return false };
         let Some(to) = r.profiles.iter().position(|p| p.name == name) else { return false };
@@ -2706,14 +2739,20 @@ pub fn switch_to(name: &str) -> bool {
     };
     send(&acts);
     pads::emit(pads::Event::Profile { name: name.to_string() });
+    if changed {
+        crate::link::options_changed("");
+    }
     true
 }
 
 /// Parada pedida de fora; devolve se ficou parado.
 pub fn set_stopped(on: bool) -> bool {
-    let acts = RUN.lock().unwrap().as_mut().map(|r| stop(r, on)).unwrap_or_default();
+    let (acts, changed) = RUN.lock().unwrap().as_mut().map_or_else(|| (vec![], STOPPED.swap(on, Ordering::Relaxed) != on), |r| stop(r, on));
     send(&acts);
     pads::emit(pads::Event::Stopped { on });
+    if changed {
+        crate::link::options_changed("");
+    }
     on
 }
 
@@ -3072,8 +3111,11 @@ mod tests {
         panic!("só parou junto com a macro de outro controle");
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn set_enabled_turns_engine_off_and_back_on() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_enabled(false);
         assert!(!enabled());
         assert!(!live());
@@ -3102,6 +3144,7 @@ mod tests {
 
     #[test]
     fn reload_reads_the_disk_before_taking_the_lock() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Com o `RUN` travado aqui, o `reload` tem de ler o disco antes de parar na trava.
         let g = RUN.lock().unwrap();
         let t = std::thread::spawn(reload);
@@ -3881,5 +3924,97 @@ buzz 9
         ] {
             assert_eq!(Profile::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn options_changed_tracks_pad_state_and_profile_changes() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_run = RUN.lock().unwrap().take();
+        let saved_on = ON.swap(true, Ordering::Relaxed);
+        let saved_kbm = KBM.swap(true, Ordering::Relaxed);
+        let saved_stopped = STOPPED.swap(false, Ordering::Relaxed);
+
+        let mut r = test_run();
+        r.profiles[0].name = DESKTOP.into();
+        r.profiles[1].name = "Corrida".into();
+        r.fixed.insert("pad-fixed".into(), "Corrida".into());
+        *RUN.lock().unwrap() = Some(r);
+
+        let ev = prisma_link::Reply::OptionsChanged { exe: String::new() };
+
+        // `switch_to` emite só quando o perfil ativo realmente muda.
+        let (ok, got) = crate::link::with_events_for_test(|| {
+            assert!(switch_to("Corrida"));
+            assert!(switch_to("Corrida"));
+            assert!(!switch_to("NaoExiste"));
+            assert!(switch_to(DESKTOP));
+        });
+        let _ = ok;
+        assert_eq!(got, vec![ev.clone(), ev.clone()]);
+
+        // `set_stopped` emite só quando `stopped` muda.
+        let (_, got) = crate::link::with_events_for_test(|| {
+            assert!(set_stopped(true));
+            assert!(set_stopped(true));
+            assert!(!set_stopped(false));
+        });
+        assert_eq!(got, vec![ev.clone(), ev.clone()]);
+
+        // Troca por foco (`apply_want`), controle (`pad_switch`) e parada (`stop`) emitem 1 vez por mudança real.
+        let (_, got) = crate::link::with_events_for_test(|| {
+            let t0 = Instant::now();
+            let mut events = vec![];
+            let notify;
+            {
+                let mut g = RUN.lock().unwrap();
+                let r = g.as_mut().unwrap();
+                r.want = Some((1, t0));
+                let mut acts = vec![];
+                notify = apply_want(r, t0, &mut acts, &mut events);
+                assert!(notify);
+                // Ticks seguintes com foco já trocado não disparam de novo.
+                assert!(!apply_want(r, t0 + Duration::from_millis(50), &mut acts, &mut events));
+                // Controle com perfil próprio não muda o perfil global.
+                assert!(!pad_switch(r, "pad-fixed", 0, &mut acts, &mut events));
+                assert!(acts.is_empty());
+            }
+            emit_events(events, notify);
+
+            let (mut events, mut notify) = (vec![], false);
+            {
+                let mut g = RUN.lock().unwrap();
+                let r = g.as_mut().unwrap();
+                let mut acts = vec![];
+                // Controle sem perfil próprio muda o perfil global.
+                notify |= pad_switch(r, "pad-global", 0, &mut acts, &mut events);
+                // Parada de emergência ligada muda `stopped` uma vez; repetir `true` não reemite.
+                let (_, c1) = stop(r, true);
+                let (_, c2) = stop(r, true);
+                assert!(c1 && !c2);
+                notify |= c1;
+            }
+            emit_events(events, notify);
+        });
+        assert_eq!(got, vec![ev.clone(), ev]);
+
+        // `apply_reload` emite quando lista de perfis ou perfil ativo mudam, e não emite em edição interna.
+        {
+            let mut g = RUN.lock().unwrap();
+            let r = g.as_mut().unwrap();
+            let mut same = r.profiles.clone();
+            same[1].buzz = 1;
+            assert!(!apply_reload(r, same).1);
+            let mut added = r.profiles.clone();
+            let mut p3 = Profile::base();
+            p3.name = "Novo".into();
+            added.push(p3);
+            assert!(apply_reload(r, added).1);
+        }
+
+        // Restaura estado global para os demais testes.
+        *RUN.lock().unwrap() = saved_run;
+        ON.store(saved_on, Ordering::Relaxed);
+        KBM.store(saved_kbm, Ordering::Relaxed);
+        STOPPED.store(saved_stopped, Ordering::Relaxed);
     }
 }

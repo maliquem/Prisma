@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prisma_link::{cap, fail as code, AudioDevice, Controller, FpsLimit, GameInvite, HdrMode, InviteState, MeterView, NvidiaKind, NvidiaSetting, NvidiaValue, OptionValue, Page as LinkPage, PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, ShareMode, VolumeChange};
@@ -190,7 +190,9 @@ type Entry = (Instant, Request, SyncSender<Outcome>);
 static QUEUE: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 
 /// Avisos para o launcher que pediu `Watch` (`options_changed`).
-static EVENTS: OnceLock<SyncSender<Reply>> = OnceLock::new();
+static EVENTS: Mutex<Option<SyncSender<Reply>>> = Mutex::new(None);
+#[cfg(test)]
+static EVENTS_TEST: Mutex<()> = Mutex::new(());
 static BACKUP_ON: AtomicBool = AtomicBool::new(true);
 
 pub fn set_backup_on(on: bool) {
@@ -209,6 +211,8 @@ fn is_save_request(req: &Request) -> bool {
             | Request::SaveConfig { .. }
             | Request::SaveStatus { .. }
             | Request::SaveGames
+            | Request::SaveSlotsJob { .. }
+            | Request::SaveGamesJob
     )
 }
 
@@ -253,12 +257,29 @@ fn req_page(req: &Request) -> Option<Page> {
 /// Jogos abertos pelo launcher (`GameStarted`): o processo e o nome que o launcher mostra.
 static GAMES: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 
-/// Avisa o launcher que uma opção do jogo `exe` (o nome do .exe) mudou. Sem launcher olhando,
-/// o aviso se perde.
+/// Avisa o launcher que uma opção do jogo `exe` (o nome do .exe) ou o estado global (`exe` vazio:
+/// gravação, plano de energia, perfil/estado de controle) mudou. Sem launcher olhando, o aviso se perde.
 pub fn options_changed(exe: &str) {
-    if let Some(tx) = EVENTS.get() {
+    if let Some(tx) = EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let _ = tx.try_send(Reply::OptionsChanged { exe: exe.to_string() });
     }
+}
+
+#[cfg(test)]
+pub(crate) fn with_events_for_test<R>(f: impl FnOnce() -> R) -> (R, Vec<Reply>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _g = EVENTS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let (tx, rx) = sync_channel(64);
+    *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    let _reset = Reset;
+    let res = f();
+    drop(_reset);
+    (res, rx.try_iter().collect())
 }
 
 /// Nome do jogo aberto pelo launcher mais recente que ainda roda.
@@ -355,7 +376,7 @@ fn caps_with(nvidia: bool, on: impl Fn(Page) -> bool) -> Vec<String> {
         caps.extend([cap::PAGE_SHADERS, cap::SHADERS, cap::SHADERS_PRESET]);
     }
     if on(Page::Backup) {
-        caps.extend([cap::PAGE_BACKUP, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES]);
+        caps.extend([cap::PAGE_BACKUP, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC]);
     }
     if nvidia && on(Page::Nvidia) {
         caps.extend([cap::NVIDIA, cap::PAGE_NVIDIA]);
@@ -374,7 +395,7 @@ pub fn start(hub: HWND) {
     // Teste com o Prisma em uso aberto (ele prende o pipe): a versão de desenvolvimento usa outro nome.
     let dev = std::env::var("PRISMA_LINK_PIPE").ok().filter(|_| cfg!(debug_assertions));
     let (tx, events) = sync_channel(64);
-    let _ = EVENTS.set(tx);
+    *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     // O launcher saiu: o Guia volta a ser só do Prisma.
     serve_on(dev.unwrap_or_else(|| prisma_link::pipe_name(&sid)), hub, events, || radial::set_launcher(0, false));
     if cfg!(feature = "stream") {
@@ -769,7 +790,9 @@ impl App {
             | Request::SaveSlotEdit { .. }
             | Request::SaveDownload { .. }
             | Request::SaveStatus { .. }
-            | Request::SaveGames => Outcome::Done,
+            | Request::SaveGames
+            | Request::SaveSlotsJob { .. }
+            | Request::SaveGamesJob => Outcome::Done,
         }
     }
 
@@ -1179,16 +1202,13 @@ impl App {
             Ok(f) => f,
             Err(e) => return fail(code::INVALID, e),
         };
-        match &fixed {
-            None => self.cfg.power_auto = true,
-            Some(f) => {
-                self.cfg.power_auto = false;
-                self.cfg.plan_fixed = f.clone();
-            }
-        }
+        let cfg_changed = apply_power_cfg(&mut self.cfg.power_auto, &mut self.cfg.plan_fixed, &fixed);
         self.cfg.save();
-        self.apply_power_choice();
+        let switched = self.apply_power_choice();
         self.invalidate();
+        if !switched && cfg_changed {
+            options_changed("");
+        }
         match fixed {
             Some(f) if !self.active_plan.eq_ignore_ascii_case(&f) => fail(code::FAILED, "O Windows não trocou o plano"),
             _ => Outcome::Done,
@@ -1238,6 +1258,19 @@ fn fixed_plan(id: &str, plans: &[power::Plan]) -> Result<Option<String>, &'stati
         return Ok(None);
     }
     plans.iter().find(|p| p.id.eq_ignore_ascii_case(id)).map(|p| Some(p.id.clone())).ok_or("Esse plano não existe")
+}
+
+/// Atualiza `power_auto` e `plan_fixed` a partir da escolha e diz se o que `PowerPlans` mostra mudou.
+fn apply_power_cfg(power_auto: &mut bool, plan_fixed: &mut String, fixed: &Option<String>) -> bool {
+    let before = (*power_auto, plan_fixed.clone());
+    match fixed {
+        None => *power_auto = true,
+        Some(f) => {
+            *power_auto = false;
+            *plan_fixed = f.clone();
+        }
+    }
+    *power_auto != before.0 || !plan_fixed.eq_ignore_ascii_case(&before.1)
 }
 
 /// Liga, desliga ou alterna o HDR da tela. Espera a tela trocar (até 10 s).
@@ -1323,7 +1356,7 @@ mod tests {
                 cap::HDR_AUTO, cap::SOUND_DEVICES, cap::REPLAY_OPTIONS, cap::FULLSCREENIZER, cap::OPTIMIZE,
                 cap::METER_ON_LAUNCH, cap::HDR_ON_LAUNCH, cap::SOUND_GAME_VOLUME, cap::SOUND_EQ,
                 cap::LAUNCH_HDR, cap::LAUNCH_HDR_WORKDIR, cap::GAMES, cap::HDR_MODE, cap::HDR_NATIVE, cap::SHADERS, cap::SHADERS_PRESET,
-                cap::WATCH, cap::CONTROLLERS_GUIDE, cap::CAPTURE_GAME_DIRS, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES,
+                cap::WATCH, cap::CONTROLLERS_GUIDE, cap::CAPTURE_GAME_DIRS, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC,
             ] {
                 assert!(has(c), "{c}");
             }
@@ -1339,7 +1372,7 @@ mod tests {
         let off = caps_with(true, |p| !matches!(p, Page::Backup | Page::Games | Page::Shaders | Page::Nvidia));
         let has_off = |c: &str| off.iter().any(|x| x == c);
         for absent in [
-            cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::PAGE_BACKUP,
+            cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC, cap::PAGE_BACKUP,
             cap::GAMES, cap::PAGE_GAME_PROFILE,
             cap::SHADERS, cap::SHADERS_PRESET, cap::PAGE_SHADERS,
             cap::NVIDIA, cap::PAGE_NVIDIA,
@@ -1392,6 +1425,8 @@ mod tests {
             Request::SetOption { exe: String::new(), pid: 0, option: OptionValue::Shaders(true) },
             Request::SetOption { exe: String::new(), pid: 0, option: OptionValue::ShaderPreset(String::new()) },
             Request::LaunchGame { exe: String::new(), args: Vec::new(), working_dir: None },
+            Request::SaveSlotsJob { game: String::new() },
+            Request::SaveGamesJob,
         ];
         for r in &answer {
             assert_eq!(wait_of(r), Wait::Answer, "{r:?}");
@@ -1640,7 +1675,7 @@ mod tests {
 
     #[test]
     fn backup_off_blocks_save_requests_and_maps_pages() {
-        for req in [Request::SaveStatus { job: 1 }, Request::SaveGames] {
+        for req in [Request::SaveStatus { job: 1 }, Request::SaveGames, Request::SaveSlotsJob { game: "Jogo".into() }, Request::SaveGamesJob] {
             assert!(save_if_off(&req).is_none());
             set_backup_on(false);
             let blocked = save_if_off(&req);
@@ -1655,6 +1690,53 @@ mod tests {
         assert_eq!(link_page(LinkPage::GameProfile), Some(Page::Games));
         assert_eq!(link_page(LinkPage::Backup), Some(Page::Backup));
         assert_eq!(link_page(LinkPage::Shaders), Some(Page::Shaders));
+    }
+
+    #[test]
+    fn power_cfg_update_tracks_real_changes() {
+        let mut auto = true;
+        let mut fixed = String::new();
+        assert!(!apply_power_cfg(&mut auto, &mut fixed, &None));
+        assert!(apply_power_cfg(&mut auto, &mut fixed, &Some("plan-a".into())));
+        assert!(!auto && fixed == "plan-a");
+        assert!(!apply_power_cfg(&mut auto, &mut fixed, &Some("PLAN-A".into())));
+        assert!(apply_power_cfg(&mut auto, &mut fixed, &None));
+        assert!(auto && fixed == "PLAN-A");
+        assert!(apply_power_cfg(&mut auto, &mut fixed, &Some("plan-a".into())));
+    }
+
+    #[test]
+    fn options_changed_reaches_watching_client() {
+        let _g = EVENTS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let pipe = format!(r"\\.\pipe\prisma-link-watch-test-{}", std::process::id());
+        let (tx, rx) = sync_channel(16);
+        *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let pipe_srv = pipe.clone();
+        std::thread::spawn(move || {
+            let _ = prisma_link::serve_events_with(&pipe_srv, "test", || caps_with(false, |_| true), &rx, |_| Some(Reply::Done), || {});
+        });
+        let start = Instant::now();
+        let mut client = loop {
+            match prisma_link::Client::connect(&pipe, "test") {
+                Ok(c) => break c,
+                Err(_) if start.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("não conectou ao pipe: {e}"),
+            }
+        };
+        assert!(client.capabilities().has(cap::SAVES_ASYNC));
+        client.send(&Request::Watch).unwrap();
+        assert_eq!(client.recv_timeout(Duration::from_secs(2)).unwrap(), Reply::Done);
+        options_changed("");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let events = loop {
+            let ev = client.events().unwrap();
+            if !ev.is_empty() || Instant::now() >= deadline {
+                break ev;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert_eq!(events, vec![Reply::OptionsChanged { exe: String::new() }]);
     }
 
     #[test]

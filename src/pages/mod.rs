@@ -684,7 +684,9 @@ fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
         if ui.hit_as("energy-auto", r, "Troca automática", crate::ui::a11y::Role::Check, Some(auto)) {
             app.cfg.power_auto = !auto;
             app.cfg.save();
-            app.apply_power_choice();
+            if !app.apply_power_choice() {
+                crate::link::options_changed("");
+            }
             ui.s.needs_redraw = true;
         }
         app.title_hot.push(r);

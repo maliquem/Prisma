@@ -1358,6 +1358,8 @@ impl App {
     }
 
     pub fn refresh_plans(&mut self) {
+        let had = !self.plans.is_empty();
+        let prev_plans: Vec<(String, String)> = self.plans.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
         // O nome dos planos do Prisma acompanha o idioma; só grava quando muda, e como a criação, só na versão instalada.
         if self.installed {
             power::rename_prisma_plans();
@@ -1365,6 +1367,9 @@ impl App {
         self.plans = power::list();
         self.plan_values = self.plans.iter().map(power::values).collect();
         self.active_plan = power::active().unwrap_or_default();
+        if had && self.plans.iter().map(|p| (&p.id, &p.name)).ne(prev_plans.iter().map(|(i, n)| (i, n))) {
+            crate::link::options_changed("");
+        }
     }
 
     pub fn register_hotkeys(&mut self) {
@@ -2127,7 +2132,9 @@ impl App {
                     self.eq_last = None;
                 }
             }
-            Page::Energy if on => self.apply_power_choice(),
+            Page::Energy if on => {
+                self.apply_power_choice();
+            }
             Page::Energy => {
                 if self.cfg.power_auto && !self.cfg.plan_rest.is_empty() {
                     let plan = self.cfg.plan_rest.clone();
@@ -3699,6 +3706,7 @@ impl App {
                 self.register_hotkeys();
             }
             Defaults::Fullscreen => self.register_hotkeys(),
+            Defaults::Energy => crate::link::options_changed(""),
             _ => {}
         }
         self.toast.info("As opções desta tela voltaram ao padrão");
@@ -3830,7 +3838,8 @@ impl App {
     }
 
     /// A troca automática manda: o plano do momento (jogo ou repouso). Desligada: o plano fixo, se houver.
-    pub fn apply_power_choice(&mut self) {
+    /// Devolve se trocou o plano ativo do Windows.
+    pub fn apply_power_choice(&mut self) -> bool {
         self.active_plan = power::active().unwrap_or_default();
         let plan = if !self.cfg.power_auto {
             self.cfg.plan_fixed.clone()
@@ -3839,13 +3848,15 @@ impl App {
         } else {
             self.cfg.plan_game.clone()
         };
-        self.apply_plan(&plan);
+        self.apply_plan(&plan)
     }
 
-    fn apply_plan(&mut self, id: &str) {
+    fn apply_plan(&mut self, id: &str) -> bool {
         if !id.is_empty() && self.active_plan != id && power::set_active(id) {
             self.active_plan = id.to_string();
+            return true;
         }
+        false
     }
 
     fn on_tick(&mut self) {
@@ -4316,6 +4327,9 @@ impl App {
     /// Passa ao leitor de controles os limites dos avisos e, ao mapeamento, se está ligado e quais
     /// são os jogos do Medidor (usam o perfil Base).
     pub fn apply_pads(&self) {
+        let was_on = crate::sys::remap::enabled();
+        let was_kbm = crate::sys::remap::kbm();
+        let was_bridge = crate::sys::xbridge::enabled();
         crate::sys::pads::set_limits(self.cfg.pad_low, self.cfg.pad_jitter_ms);
         // Controles desligado: o Prisma ainda lê os controles para navegar nele mesmo, mas não mapeia nem abre o radial.
         let pads = self.on(Page::Controllers);
@@ -4334,6 +4348,9 @@ impl App {
         crate::sys::remap::set_fixed(&self.cfg.pad_fixed);
         crate::sys::dsx::set_enabled(self.cfg.dsx_udp && pads);
         crate::sys::xbridge::configure(self.cfg.pad_xbox && pads, self.cfg.pad_xbox_merge, self.cfg.pad_xbox_game_only);
+        if (was_on, was_kbm, was_bridge) != (crate::sys::remap::enabled(), crate::sys::remap::kbm(), crate::sys::xbridge::enabled()) {
+            crate::link::options_changed("");
+        }
         let c = &self.cfg;
         crate::sys::radial::set_programs(c.pad_radial_prog.clone().map(|(_, p)| p));
         crate::sys::osk::configure(c.pad_osk_two, c.pad_osk_letters_right, c.pad_osk_dodge, c.pad_osk_repeat, c.pad_osk_repeat_ms);

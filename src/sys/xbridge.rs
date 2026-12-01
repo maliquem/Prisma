@@ -581,6 +581,10 @@ pub fn stop_server() {
     }
 }
 
+pub fn enabled() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }

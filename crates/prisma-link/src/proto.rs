@@ -240,13 +240,19 @@ pub enum Request {
         slot: String,
         dest: String,
     },
-    /// Estado de um trabalho de `SaveBackup`, `SaveSync`, `SaveRestore`, `SaveSlotEdit`, `SaveDownload` ou `SaveConfig` (`saves`). Responde
-    /// `SaveJob`. O Prisma guarda o resultado dos 32 trabalhos mais recentes.
+    /// Estado de um trabalho de `SaveBackup`, `SaveSync`, `SaveRestore`, `SaveSlotEdit`, `SaveDownload`, `SaveConfig`,
+    /// `SaveSlotsJob` ou `SaveGamesJob` (`saves`). Responde `SaveJob`. O Prisma guarda o resultado dos 32 trabalhos mais recentes.
     SaveStatus {
         job: u64,
     },
     /// Jogos de PC e emuladores já salvos no Drive (`saves.games`). Responde `SaveGames`.
     SaveGames,
+    /// Slots do jogo no Drive, o mais novo primeiro (`saves.async`). Responde `SaveJob`; `done.slots` traz a lista.
+    SaveSlotsJob {
+        game: String,
+    },
+    /// Jogos de PC e emuladores já salvos no Drive (`saves.async`). Responde `SaveJob`; `done.games` e `done.emulators` trazem as listas.
+    SaveGamesJob,
     #[serde(other)]
     Unknown,
 }
@@ -506,6 +512,15 @@ pub enum SaveState {
         /// antes de abrir a Steam: com ele a nuvem fica desligada e eles não voltam.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         steam_back: Vec<String>,
+        /// `SaveSlotsJob`: slots do jogo no Drive (`Some([])` quando o jogo não tem slots).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slots: Option<Vec<SaveSlot>>,
+        /// `SaveGamesJob`: nomes dos jogos de PC no Drive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        games: Option<Vec<String>>,
+        /// `SaveGamesJob`: nomes dos emuladores no Drive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emulators: Option<Vec<String>>,
     },
     /// Progresso nos dois lados: `local_changed` (segundos Unix) é a última mudança do save daqui, `slot` o
     /// mais novo do Drive, de outro PC.
@@ -781,7 +796,7 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recording_target: Option<ShareMode>,
     },
-    /// Resposta a `SaveBackup`, `SaveSync`, `SaveRestore` e `SaveStatus`.
+    /// Resposta a `SaveBackup`, `SaveSync`, `SaveRestore`, `SaveSlotEdit`, `SaveDownload`, `SaveSlotsJob`, `SaveGamesJob` e `SaveStatus`.
     SaveJob {
         job: u64,
         #[serde(flatten)]
@@ -1303,6 +1318,8 @@ mod tests {
             (Request::SaveSlotEdit { game: "Jogo".into(), slot: "s.zip".into(), label: Some(String::new()), pinned: None }, r#"{"type":"save_slot_edit","game":"Jogo","slot":"s.zip","label":""}"#),
             (Request::SaveDownload { game: "Jogo".into(), slot: "s.zip".into(), dest: "D".into() }, r#"{"type":"save_download","game":"Jogo","slot":"s.zip","dest":"D"}"#),
             (Request::SaveGames, r#"{"type":"save_games"}"#),
+            (Request::SaveSlotsJob { game: "Jogo".into() }, r#"{"type":"save_slots_job","game":"Jogo"}"#),
+            (Request::SaveGamesJob, r#"{"type":"save_games_job"}"#),
         ];
         for (req, json) in cases {
             assert_eq!(serde_json::to_string(&req).unwrap(), json);
@@ -1314,13 +1331,29 @@ mod tests {
             (SaveState::Busy, r#"{"type":"save_job","job":7,"state":"busy"}"#),
             (SaveState::Failed { code: "drive".into(), reason: "x".into() }, r#"{"type":"save_job","job":7,"state":"failed","code":"drive","reason":"x"}"#),
             (SaveState::Ask { local_changed: 5, slot: slot.clone() }, r#"{"type":"save_job","job":7,"state":"ask","local_changed":5,"slot":{"name":"2026-11-28 10-00-00 - PC.zip","taken_at":1,"pc":"PC","size":2,"before_restore":false,"same_as_local":true,"label":"Chefe","pinned":true}}"#),
-            (SaveState::Done { slot: None, files: 2, states: 1, path: None, state_from: None, steam_back: Vec::new() }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":2,"states":1}"#),
+            (SaveState::Done { slot: None, files: 2, states: 1, path: None, state_from: None, steam_back: Vec::new(), slots: None, games: None, emulators: None }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":2,"states":1}"#),
             (
-                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: Some(StateFrom { pc: "NOTEBOOK".into(), version: "2.0.2".into() }), steam_back: Vec::new() },
+                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: Some(StateFrom { pc: "NOTEBOOK".into(), version: "2.0.2".into() }), steam_back: Vec::new(), slots: None, games: None, emulators: None },
                 r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"state_from":{"pc":"NOTEBOOK","version":"2.0.2"}}"#,
             ),
-            (SaveState::Done { slot: None, files: 1, states: 0, path: Some("D/J - s.zip".into()), state_from: None, steam_back: Vec::new() }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":1,"states":0,"path":"D/J - s.zip"}"#),
-            (SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: vec!["save_r0.sav".into()] }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"steam_back":["save_r0.sav"]}"#),
+            (SaveState::Done { slot: None, files: 1, states: 0, path: Some("D/J - s.zip".into()), state_from: None, steam_back: Vec::new(), slots: None, games: None, emulators: None }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":1,"states":0,"path":"D/J - s.zip"}"#),
+            (SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: vec!["save_r0.sav".into()], slots: None, games: None, emulators: None }, r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"steam_back":["save_r0.sav"]}"#),
+            (
+                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new(), slots: Some(vec![slot.clone()]), games: None, emulators: None },
+                r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"slots":[{"name":"2026-11-28 10-00-00 - PC.zip","taken_at":1,"pc":"PC","size":2,"before_restore":false,"same_as_local":true,"label":"Chefe","pinned":true}]}"#,
+            ),
+            (
+                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new(), slots: Some(Vec::new()), games: None, emulators: None },
+                r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"slots":[]}"#,
+            ),
+            (
+                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new(), slots: None, games: Some(vec!["Jogo".into()]), emulators: Some(vec!["PCSX2".into()]) },
+                r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"games":["Jogo"],"emulators":["PCSX2"]}"#,
+            ),
+            (
+                SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new(), slots: None, games: Some(Vec::new()), emulators: Some(Vec::new()) },
+                r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"games":[],"emulators":[]}"#,
+            ),
         ] {
             let r = Reply::SaveJob { job: 7, state: st.clone() };
             assert_eq!(serde_json::to_string(&r).unwrap(), json);
@@ -1329,6 +1362,35 @@ mod tests {
                 _ => panic!("{json}"),
             }
         }
+        // Retrocompatibilidade: Done antigo sem `slots`/`games`/`emulators` lê como None, e par antigo
+        // ignora os campos novos e lê os pedidos novos como Unknown.
+        match serde_json::from_str::<Reply>(r#"{"type":"save_job","job":4,"state":"done","slot":null,"files":0,"states":0}"#).unwrap() {
+            Reply::SaveJob { job: 4, state: SaveState::Done { slots, games, emulators, .. } } => {
+                assert_eq!((slots, games, emulators), (None, None, None));
+            }
+            other => panic!("{other:?}"),
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldRequest {
+            SaveGames,
+            #[serde(other)]
+            Unknown,
+        }
+        for json in [r#"{"type":"save_slots_job","game":"Jogo"}"#, r#"{"type":"save_games_job"}"#] {
+            assert_eq!(serde_json::from_str::<OldRequest>(json).unwrap(), OldRequest::Unknown);
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldReply {
+            SaveJob { job: u64, state: String, #[serde(default)] files: u32 },
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(
+            serde_json::from_str::<OldReply>(r#"{"type":"save_job","job":7,"state":"done","slot":null,"files":0,"states":0,"slots":[],"games":["A"],"emulators":["B"]}"#).unwrap(),
+            OldReply::SaveJob { job: 7, state: "done".into(), files: 0 }
+        );
         // Estado novo que este lado não conhece: Unknown.
         match serde_json::from_str::<Reply>(r#"{"type":"save_job","job":1,"state":"paused"}"#).unwrap() {
             Reply::SaveJob { state, .. } => assert_eq!(state, SaveState::Unknown),

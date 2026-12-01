@@ -486,3 +486,66 @@ fn hello_reads_fresh_caps_on_reconnect() {
     let second = connect(&name);
     assert_eq!(second.capabilities().caps, ["saves"]);
 }
+
+#[test]
+fn saves_async_jobs_round_trip_over_pipe() {
+    use prisma_link::{SaveSlot, SaveState};
+    let slot = SaveSlot { name: "2026-12-01 10-00-00 - PC.zip".into(), taken_at: 10, pc: "PC".into(), size: 99, ..Default::default() };
+    let slot_ret = slot.clone();
+    let (name, rx) = spawn_server(move |req| match req {
+        Request::SaveSlotsJob { .. } => Some(Reply::SaveJob { job: 1, state: SaveState::Busy }),
+        Request::SaveGamesJob => Some(Reply::SaveJob { job: 2, state: SaveState::Busy }),
+        Request::SaveStatus { job: 1 } => Some(Reply::SaveJob {
+            job: 1,
+            state: SaveState::Done {
+                slot: None,
+                files: 0,
+                states: 0,
+                path: None,
+                state_from: None,
+                steam_back: Vec::new(),
+                slots: Some(vec![slot_ret.clone()]),
+                games: None,
+                emulators: None,
+            },
+        }),
+        Request::SaveStatus { job: 2 } => Some(Reply::SaveJob {
+            job: 2,
+            state: SaveState::Done {
+                slot: None,
+                files: 0,
+                states: 0,
+                path: None,
+                state_from: None,
+                steam_back: Vec::new(),
+                slots: None,
+                games: Some(vec![]),
+                emulators: Some(vec!["PCSX2".into()]),
+            },
+        }),
+        _ => None,
+    });
+    let mut c = connect(&name);
+    c.send(&Request::SaveSlotsJob { game: "Hades".into() }).unwrap();
+    assert_eq!(c.recv_timeout(WAIT).unwrap(), Reply::SaveJob { job: 1, state: SaveState::Busy });
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), Request::SaveSlotsJob { game: "Hades".into() });
+    c.send(&Request::SaveStatus { job: 1 }).unwrap();
+    match c.recv_timeout(WAIT).unwrap() {
+        Reply::SaveJob { job: 1, state: SaveState::Done { slots, games, emulators, .. } } => {
+            assert_eq!(slots, Some(vec![slot]));
+            assert_eq!((games, emulators), (None, None));
+        }
+        other => panic!("{other:?}"),
+    }
+    c.send(&Request::SaveGamesJob).unwrap();
+    assert_eq!(c.recv_timeout(WAIT).unwrap(), Reply::SaveJob { job: 2, state: SaveState::Busy });
+    c.send(&Request::SaveStatus { job: 2 }).unwrap();
+    match c.recv_timeout(WAIT).unwrap() {
+        Reply::SaveJob { job: 2, state: SaveState::Done { slots, games, emulators, .. } } => {
+            assert_eq!(slots, None);
+            assert_eq!(games, Some(vec![]));
+            assert_eq!(emulators, Some(vec!["PCSX2".into()]));
+        }
+        other => panic!("{other:?}"),
+    }
+}

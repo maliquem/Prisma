@@ -92,7 +92,12 @@ pub fn active() -> Option<String> {
 
 pub fn set_active(id: &str) -> bool {
     let Some(g) = parse_guid(id) else { return false };
-    unsafe { PowerSetActiveScheme(None, Some(&g)).0 == 0 }
+    let changed = active().is_none_or(|a| !a.eq_ignore_ascii_case(&guid_str(&g)));
+    let ok = unsafe { PowerSetActiveScheme(None, Some(&g)).0 == 0 };
+    if ok && changed {
+        crate::link::options_changed("");
+    }
+    ok
 }
 
 #[derive(Clone, Default)]

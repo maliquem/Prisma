@@ -1126,7 +1126,7 @@ impl Saves {
     /// Antes de abrir o jogo.
     pub fn sync_game(&self, pv: &dyn Provider, g: &SaveGame) -> Res<SaveState> {
         self.remember(g);
-        let done = |slot| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new() };
+        let done = done_state;
         if self.mode(g) == SteamMode::Together {
             // A Steam sincroniza; o Prisma nunca troca o save local sozinho.
             return Ok(done(None));
@@ -1621,17 +1621,35 @@ enum Job {
     Keep(Option<String>, Option<u32>),
     /// Jogo, slot e pasta de destino.
     Download(String, String, String),
+    /// Slots de um jogo no Drive.
+    Slots(String),
+    /// Jogos de PC e emuladores no Drive.
+    Games,
 }
 
 impl Job {
-    /// Pedido igual a um que está na fila vira o mesmo trabalho; restaurar e editar levam dados, nunca juntam.
+    /// Pedido igual a um que está na fila vira o mesmo trabalho; restaurar, editar e consultas levam dados ou ordem, nunca juntam.
     fn kind(&self) -> Option<&'static str> {
         match self {
             Job::Backup(_) => Some("backup"),
             Job::Sync(_) => Some("sync"),
             Job::Enable(_) => Some("enable"),
-            Job::Restore(..) | Job::Align(_) | Job::Edit(..) | Job::Keep(..) | Job::Download(..) => None,
+            Job::Restore(..) | Job::Align(_) | Job::Edit(..) | Job::Keep(..) | Job::Download(..) | Job::Slots(_) | Job::Games => None,
         }
+    }
+}
+
+fn done_state(slot: Option<SaveSlot>) -> SaveState {
+    SaveState::Done {
+        slot,
+        files: 0,
+        states: 0,
+        path: None,
+        state_from: None,
+        steam_back: Vec::new(),
+        slots: None,
+        games: None,
+        emulators: None,
     }
 }
 
@@ -1643,6 +1661,43 @@ struct Jobs {
     tx: Option<Sender<(u64, Job)>>,
     /// Id do trabalho rodando agora (pedido igual a ele vira trabalho novo: o save pode ter mudado de novo).
     running: u64,
+}
+
+impl Jobs {
+    fn enqueue(&mut self, key: &str, job: Job) -> (u64, Option<std::sync::mpsc::Receiver<(u64, Job)>>) {
+        let key = match job.kind() {
+            Some(k) => format!("{k}:{key}"),
+            None => String::new(),
+        };
+        if let Some((id, ..)) = self.list.iter().find(|(id, k, st)| !key.is_empty() && *k == key && *st == SaveState::Busy && *id != self.running) {
+            return (*id, None);
+        }
+        self.next += 1;
+        let id = self.next;
+        self.list.push_back((id, key, SaveState::Busy));
+        while self.list.len() > KEPT_JOBS {
+            self.list.pop_front();
+        }
+        let rx = if self.tx.is_none() {
+            let (tx, rx) = channel::<(u64, Job)>();
+            self.tx = Some(tx);
+            Some(rx)
+        } else {
+            None
+        };
+        let _ = self.tx.as_ref().map(|tx| tx.send((id, job)));
+        (id, rx)
+    }
+
+    fn finish(&mut self, id: u64, st: SaveState) {
+        if let Some(e) = self.list.iter_mut().find(|e| e.0 == id) {
+            e.2 = st;
+        }
+    }
+
+    fn status(&self, id: u64) -> SaveState {
+        self.list.iter().find(|e| e.0 == id).map_or(SaveState::Unknown, |e| e.2.clone())
+    }
 }
 
 static JOBS: Mutex<Jobs> = Mutex::new(Jobs { next: 0, list: VecDeque::new(), tx: None, running: 0 });
@@ -1683,20 +1738,21 @@ pub fn pc_name() -> String {
 }
 
 fn run(s: &Saves, pv: &dyn Provider, job: Job) -> SaveState {
-    let done = |slot| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new() };
     let r = match job {
-        Job::Backup(SaveTarget::Game(g)) => s.backup_game(pv, &g).map(done),
+        Job::Backup(SaveTarget::Game(g)) => s.backup_game(pv, &g).map(done_state),
         Job::Sync(SaveTarget::Game(g)) => s.sync_game(pv, &g),
         Job::Backup(SaveTarget::Emulator(e)) | Job::Sync(SaveTarget::Emulator(e)) if e.name.is_empty() => Err((fail::INVALID, "emulador sem nome".into())),
-        Job::Backup(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, true).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from, steam_back: Vec::new() }),
-        Job::Sync(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, false).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from, steam_back: Vec::new() }),
-        Job::Download(game, slot, dest) => s.download_slot(pv, &game, &slot, &dest).map(|p| SaveState::Done { slot: None, files: 1, states: 0, path: Some(p), state_from: None, steam_back: Vec::new() }),
-        Job::Restore(g, slot) => s.restore_game(pv, &g, &slot).map(|(slot, steam_back)| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None, steam_back }),
-        Job::Enable(g) => s.enable(pv, &g).map(done),
+        Job::Backup(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, true).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from, steam_back: Vec::new(), slots: None, games: None, emulators: None }),
+        Job::Sync(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, false).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from, steam_back: Vec::new(), slots: None, games: None, emulators: None }),
+        Job::Download(game, slot, dest) => s.download_slot(pv, &game, &slot, &dest).map(|p| SaveState::Done { slot: None, files: 1, states: 0, path: Some(p), state_from: None, steam_back: Vec::new(), slots: None, games: None, emulators: None }),
+        Job::Restore(g, slot) => s.restore_game(pv, &g, &slot).map(|(slot, steam_back)| SaveState::Done { slot, files: 0, states: 0, path: None, state_from: None, steam_back, slots: None, games: None, emulators: None }),
+        Job::Enable(g) => s.enable(pv, &g).map(done_state),
         // Tenta todos; devolve a primeira falha (`steam_open` com a Steam aberta).
-        Job::Align(list) => list.iter().map(|g| s.align_steam(g)).fold(Ok(()), |acc, r| acc.and(r)).map(|_| done(None)),
-        Job::Edit(game, slot, label, pinned) => s.edit_slot(pv, &game, &slot, label.as_deref(), pinned).map(|x| done(Some(x))),
-        Job::Keep(game, keep) => s.push_keep(pv, game.as_deref(), keep).map(|_| done(None)),
+        Job::Align(list) => list.iter().map(|g| s.align_steam(g)).fold(Ok(()), |acc, r| acc.and(r)).map(|_| done_state(None)),
+        Job::Edit(game, slot, label, pinned) => s.edit_slot(pv, &game, &slot, label.as_deref(), pinned).map(|x| done_state(Some(x))),
+        Job::Keep(game, keep) => s.push_keep(pv, game.as_deref(), keep).map(|_| done_state(None)),
+        Job::Slots(game) => s.list_slots(pv, &game).map(|slots| SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new(), slots: Some(slots), games: None, emulators: None }),
+        Job::Games => s.list_games(pv).map(|(games, emulators)| SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new(), slots: None, games: Some(games), emulators: Some(emulators) }),
     };
     r.unwrap_or_else(|(code, reason)| {
         crate::config::log(&format!("saves: {code}: {reason}"));
@@ -1707,22 +1763,8 @@ fn run(s: &Saves, pv: &dyn Provider, job: Job) -> SaveState {
 /// Põe o trabalho na fila (um por vez, numa thread). O mesmo pedido para o mesmo jogo, ainda esperando na fila,
 /// devolve o id dele.
 fn submit(key: &str, job: Job) -> u64 {
-    let mut j = JOBS.lock().unwrap();
-    let key = match job.kind() {
-        Some(k) => format!("{k}:{key}"),
-        None => String::new(),
-    };
-    if let Some((id, ..)) = j.list.iter().find(|(id, k, st)| !key.is_empty() && *k == key && *st == SaveState::Busy && *id != j.running) {
-        return *id;
-    }
-    j.next += 1;
-    let id = j.next;
-    j.list.push_back((id, key, SaveState::Busy));
-    while j.list.len() > KEPT_JOBS {
-        j.list.pop_front();
-    }
-    if j.tx.is_none() {
-        let (tx, rx) = channel::<(u64, Job)>();
+    let (id, rx) = JOBS.lock().unwrap().enqueue(key, job);
+    if let Some(rx) = rx {
         let _ = std::thread::Builder::new().name("saves".into()).spawn(move || {
             for (id, job) in rx {
                 JOBS.lock().unwrap().running = id;
@@ -1731,23 +1773,15 @@ fn submit(key: &str, job: Job) -> u64 {
                     Some(d) => run(saves(), &*d, job),
                     None => SaveState::Failed { code: fail::DRIVE.into(), reason: "rede: WinHTTP não abriu".into() },
                 };
-                if let Some(e) = JOBS.lock().unwrap().list.iter_mut().find(|e| e.0 == id) {
-                    e.2 = st;
-                }
+                JOBS.lock().unwrap().finish(id, st);
             }
         });
-        j.tx = Some(tx);
     }
-    let _ = j.tx.as_ref().map(|tx| tx.send((id, job)));
     id
 }
 
 fn status(id: u64) -> SaveState {
-    JOBS.lock().unwrap().list.iter().find(|e| e.0 == id).map_or(SaveState::Unknown, |e| e.2.clone())
-}
-
-fn job_reply(job: u64) -> Reply {
-    Reply::SaveJob { job, state: status(job) }
+    JOBS.lock().unwrap().status(id)
 }
 
 /// `reason` é detalhe em português (log); o launcher mostra o texto dele pelo `code`.
@@ -1755,30 +1789,50 @@ fn refused(code: &str, reason: &str) -> Reply {
     Reply::Failed { code: code.into(), reason: reason.into() }
 }
 
-/// Pedidos de saves do launcher, atendidos na thread do pipe (não esperam a janela). None: não é de saves.
-pub fn answer(req: &Request) -> Option<Reply> {
-    let need = |t: &SaveTarget| -> Option<Reply> {
-        if t.name().is_empty() {
+fn answer_async(
+    req: &Request,
+    logged_in: bool,
+    submit_fn: &mut dyn FnMut(&str, Job) -> u64,
+    status_fn: &mut dyn FnMut(u64) -> SaveState,
+) -> Option<Reply> {
+    let need_name = |name: &str| -> Option<Reply> {
+        if name.is_empty() {
             return Some(refused(fail::INVALID, "jogo sem nome"));
         }
-        (!super::oauth::logged_in()).then(|| refused(fail::NO_LOGIN, "conecte a conta do Google na página Backup do Prisma"))
+        (!logged_in).then(|| refused(fail::NO_LOGIN, "conecte a conta do Google na página Backup do Prisma"))
+    };
+    let need = |t: &SaveTarget| need_name(t.name());
+    let mut queued = |key: &str, job: Job| {
+        let id = submit_fn(key, job);
+        Reply::SaveJob { job: id, state: status_fn(id) }
     };
     Some(match req {
-        Request::SaveBackup { target } => need(target).unwrap_or_else(|| job_reply(submit(target.name(), Job::Backup(target.clone())))),
-        Request::SaveSync { target } => need(target).unwrap_or_else(|| job_reply(submit(target.name(), Job::Sync(target.clone())))),
+        Request::SaveBackup { target } => need(target).unwrap_or_else(|| queued(target.name(), Job::Backup(target.clone()))),
+        Request::SaveSync { target } => need(target).unwrap_or_else(|| queued(target.name(), Job::Sync(target.clone()))),
         Request::SaveRestore { game, slot } => {
             let t = SaveTarget::Game(game.clone());
-            need(&t).unwrap_or_else(|| job_reply(submit(&game.name, Job::Restore(game.clone(), slot.clone()))))
+            need(&t).unwrap_or_else(|| queued(&game.name, Job::Restore(game.clone(), slot.clone())))
         }
-        Request::SaveStatus { job } => job_reply(*job),
-        Request::SaveSlotEdit { game, slot, label, pinned } => {
-            let t = SaveTarget::Game(SaveGame { name: game.clone(), ..Default::default() });
-            need(&t).unwrap_or_else(|| job_reply(submit(game, Job::Edit(game.clone(), slot.clone(), label.clone(), *pinned))))
+        Request::SaveStatus { job } => Reply::SaveJob { job: *job, state: status_fn(*job) },
+        Request::SaveSlotEdit { game, slot, label, pinned } => need_name(game).unwrap_or_else(|| queued(game, Job::Edit(game.clone(), slot.clone(), label.clone(), *pinned))),
+        Request::SaveDownload { game, slot, dest } => need_name(game).unwrap_or_else(|| queued(game, Job::Download(game.clone(), slot.clone(), dest.clone()))),
+        Request::SaveSlotsJob { game } => need_name(game).unwrap_or_else(|| queued(game, Job::Slots(game.clone()))),
+        Request::SaveGamesJob => {
+            if !logged_in {
+                return Some(refused(fail::NO_LOGIN, "conecte a conta do Google na página Backup do Prisma"));
+            }
+            queued("", Job::Games)
         }
-        Request::SaveDownload { game, slot, dest } => {
-            let t = SaveTarget::Game(SaveGame { name: game.clone(), ..Default::default() });
-            need(&t).unwrap_or_else(|| job_reply(submit(game, Job::Download(game.clone(), slot.clone(), dest.clone()))))
-        }
+        _ => return None,
+    })
+}
+
+/// Pedidos de saves do launcher, atendidos na thread do pipe (não esperam a janela). None: não é de saves.
+pub fn answer(req: &Request) -> Option<Reply> {
+    if let Some(r) = answer_async(req, super::oauth::logged_in(), &mut submit, &mut status) {
+        return Some(r);
+    }
+    Some(match req {
         Request::SaveSlots { game } => {
             if !super::oauth::logged_in() {
                 return Some(refused(fail::NO_LOGIN, "conecte a conta do Google na página Backup do Prisma"));
@@ -1891,7 +1945,7 @@ pub fn run_test(action: &str) -> i32 {
             let m = if m == "launcher" { SteamMode::LauncherOnly } else { SteamMode::Together };
             match s.config(Some(&SaveTarget::Game(game)), (k == "enable").then_some(true), None, Some(m), None).1 {
                 Some(job) => run(&s, &d, job),
-                None => SaveState::Done { slot: None, files: 0, states: 0, path: None, state_from: None, steam_back: Vec::new() },
+                None => done_state(None),
             }
         }
         "slots" => match s.list_slots(&d, &game.name) {
@@ -2343,6 +2397,141 @@ mod tests {
             s.list_games(&fake).unwrap(),
             (vec!["Elden Ring".into(), "zelda".into()], vec!["pcsx2".into(), "RetroArch".into()])
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slots_e_games_assincronos_com_drive_falso() {
+        struct Fake {
+            items: HashMap<String, Vec<Remote>>,
+            fail_on: Option<String>,
+        }
+        impl Provider for Fake {
+            fn root(&self) -> &str { "root" }
+            fn mkdir(&self, _: &str, _: &str) -> Result<String, String> { Ok("gs".into()) }
+            fn list(&self, parent: &str) -> Result<Vec<Remote>, String> {
+                if self.fail_on.as_deref() == Some(parent) {
+                    return Err("rede indisponível".into());
+                }
+                Ok(self.items.get(parent).cloned().unwrap_or_default())
+            }
+            fn upload(&self, _: &Up, _: &Ctl) -> Result<(Remote, [u8; 32]), String> { unreachable!() }
+            fn trash(&self, _: &str) -> Result<(), String> { unreachable!() }
+        }
+        let dir = |id: &str, name: &str| Remote { id: id.into(), name: name.into(), dir: true, ..Default::default() };
+        let zip = |id: &str, name: &str| Remote {
+            id: id.into(),
+            name: name.into(),
+            modified: "2026-12-01T10:00:00.000Z".into(),
+            size: 123,
+            digest: "abc".into(),
+            label: "Chefe".into(),
+            pinned: true,
+            ..Default::default()
+        };
+        let base = std::env::temp_dir().join(format!("prisma-saves-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let s = Saves::new(base.clone(), &["Game Saves"], "PC");
+        let fake = Fake {
+            items: [
+                ("root".into(), vec![dir("gs", "Game Saves")]),
+                ("gs".into(), vec![dir("pc", PC_DIR), dir("emu", EMU_DIR)]),
+                ("pc".into(), vec![dir("g1", "Elden Ring"), dir("g2", "zelda")]),
+                ("emu".into(), vec![dir("e1", "pcsx2")]),
+                ("g1".into(), vec![zip("z1", &slot_name("2026-12-01 07-00-00", "PC", false))]),
+            ]
+            .into(),
+            fail_on: None,
+        };
+
+        let jobs = Mutex::new(Jobs::default());
+        let rx_slot = Mutex::new(None);
+        let ask = |req: &Request, logged_in: bool| -> Option<Reply> {
+            let mut submit_local = |k: &str, j: Job| -> u64 {
+                let (id, rx) = jobs.lock().unwrap().enqueue(k, j);
+                if let Some(rx) = rx {
+                    *rx_slot.lock().unwrap() = Some(rx);
+                }
+                id
+            };
+            let mut status_local = |id: u64| jobs.lock().unwrap().status(id);
+            answer_async(req, logged_in, &mut submit_local, &mut status_local)
+        };
+
+        // Nome vazio ou sem login recusa na hora, sem abrir trabalho.
+        assert!(matches!(
+            ask(&Request::SaveSlotsJob { game: String::new() }, true),
+            Some(Reply::Failed { ref code, .. }) if code == fail::INVALID
+        ));
+        assert!(matches!(
+            ask(&Request::SaveSlotsJob { game: "Elden Ring".into() }, false),
+            Some(Reply::Failed { ref code, .. }) if code == fail::NO_LOGIN
+        ));
+        assert!(matches!(
+            ask(&Request::SaveGamesJob, false),
+            Some(Reply::Failed { ref code, .. }) if code == fail::NO_LOGIN
+        ));
+
+        // Pedidos válidos respondem imediatamente `SaveJob { state: Busy }` sem esperar o Drive.
+        let Reply::SaveJob { job: j_slots, state: SaveState::Busy } = ask(&Request::SaveSlotsJob { game: "Elden Ring".into() }, true).unwrap() else {
+            panic!("esperava Busy para SaveSlotsJob");
+        };
+        let Reply::SaveJob { job: j_empty, state: SaveState::Busy } = ask(&Request::SaveSlotsJob { game: "Sem Slots".into() }, true).unwrap() else {
+            panic!("esperava Busy para SaveSlotsJob vazio");
+        };
+        let Reply::SaveJob { job: j_games, state: SaveState::Busy } = ask(&Request::SaveGamesJob, true).unwrap() else {
+            panic!("esperava Busy para SaveGamesJob");
+        };
+        // `SaveSlotsJob` depois de `SaveSlotEdit` não junta no trabalho anterior (mantém ordem FIFO).
+        let Reply::SaveJob { job: j_edit, .. } = ask(&Request::SaveSlotEdit { game: "Elden Ring".into(), slot: "z".into(), label: None, pinned: None }, true).unwrap() else {
+            panic!();
+        };
+        let Reply::SaveJob { job: j_slots_after, .. } = ask(&Request::SaveSlotsJob { game: "Elden Ring".into() }, true).unwrap() else {
+            panic!();
+        };
+        assert_ne!(j_slots, j_slots_after);
+        assert!(j_slots_after > j_edit);
+
+        // Executa os trabalhos pendentes contra o Drive falso e confere `SaveStatus`.
+        let rx = rx_slot.lock().unwrap().take().unwrap();
+        while let Ok((id, job)) = rx.try_recv() {
+            jobs.lock().unwrap().running = id;
+            let st = run(&s, &fake, job);
+            jobs.lock().unwrap().finish(id, st);
+        }
+
+        match ask(&Request::SaveStatus { job: j_slots }, true).unwrap() {
+            Reply::SaveJob { job, state: SaveState::Done { slots: Some(v), games: None, emulators: None, .. } } if job == j_slots => {
+                assert_eq!(v.len(), 1);
+                assert_eq!(v[0].label.as_deref(), Some("Chefe"));
+                assert!(v[0].pinned);
+            }
+            other => panic!("{other:?}"),
+        }
+        match ask(&Request::SaveStatus { job: j_empty }, true).unwrap() {
+            Reply::SaveJob { job, state: SaveState::Done { slots: Some(v), games: None, emulators: None, .. } } if job == j_empty => {
+                assert!(v.is_empty(), "jogo sem pasta deve devolver Some([])");
+            }
+            other => panic!("{other:?}"),
+        }
+        match ask(&Request::SaveStatus { job: j_games }, true).unwrap() {
+            Reply::SaveJob { job, state: SaveState::Done { slots: None, games: Some(g), emulators: Some(e), .. } } if job == j_games => {
+                assert_eq!(g, ["Elden Ring", "zelda"]);
+                assert_eq!(e, ["pcsx2"]);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Drive vazio devolve Some([]) em ambos; falha do Drive vira `SaveState::Failed { code: "drive" }`.
+        let empty = Fake { items: [("root".into(), vec![])].into(), fail_on: None };
+        assert!(matches!(
+            run(&s, &empty, Job::Games),
+            SaveState::Done { slots: None, games: Some(ref g), emulators: Some(ref e), .. } if g.is_empty() && e.is_empty()
+        ));
+        let broken = Fake { items: fake.items.clone(), fail_on: Some("gs".into()) };
+        assert!(matches!(run(&s, &broken, Job::Games), SaveState::Failed { ref code, .. } if code == fail::DRIVE));
+        assert!(matches!(run(&s, &broken, Job::Slots("Elden Ring".into())), SaveState::Failed { ref code, .. } if code == fail::DRIVE));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

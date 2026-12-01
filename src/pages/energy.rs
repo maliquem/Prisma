@@ -40,7 +40,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if ui.check("auto", rect(a.right() - 200.0, 30.0, 172.0, 34.0), "Troca automática", &mut auto) {
         app.cfg.power_auto = auto;
         app.cfg.save();
-        app.apply_power_choice();
+        if !app.apply_power_choice() {
+            crate::link::options_changed("");
+        }
     }
 
     defaults_button(ui, app, a.right() - 304.0, crate::config::Defaults::Energy, "Volta os planos, a troca automática e o que conta como carga ao padrão.");
@@ -220,7 +222,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let fixed_ids: Vec<String> = std::iter::once(String::new()).chain(ids.iter().cloned()).collect();
         if plan_select(ui, "pfixed", rect(r0.x + 16.0, r0.y + 34.0, r0.w - 32.0, 44.0), &fixed_names, &fixed_ids, &mut app.cfg.plan_fixed) {
             app.cfg.save();
-            app.apply_power_choice();
+            if !app.apply_power_choice() {
+                crate::link::options_changed("");
+            }
         }
     }
     if changed {
