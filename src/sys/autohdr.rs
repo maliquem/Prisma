@@ -176,7 +176,7 @@ pub fn launch_option() -> String {
 /// `prisma.exe --hdr [--dir <pasta>] jogo.exe [argumentos]`: abre o jogo com o HDR do Prisma se ele
 /// for a escolha, espera o jogo fechar (a Steam conta o tempo por este processo) e passa os ajustes ao vivo.
 pub fn run_args() -> bool {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     if args.first().map(String::as_str) != Some("--hdr") {
         return false;
     }
@@ -202,10 +202,30 @@ fn parse_hdr_args(args: &[String]) -> Option<(Option<String>, String, Vec<String
     Some((work_dir, exe, it.cloned().collect()))
 }
 
+/// Coloca aspas ao redor de um argumento com espaço, tab ou vazio e dobra `\` finais para o parser do Windows.
+// shortcut: não escapa `"` interno; `working_dir` já recusa `"` em `link.rs`.
+fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t']) {
+        return a.to_string();
+    }
+    let bs = a.bytes().rev().take_while(|&b| b == b'\\').count();
+    format!("\"{a}{}\"", "\\".repeat(bs))
+}
+
 /// Junta os argumentos de volta numa linha de comando.
-// shortcut: aspas só em volta de quem tem espaço, sem escapar `\"`; trocar se um jogo precisar.
 fn join(args: &[String]) -> String {
-    args.iter().map(|a| if a.is_empty() || a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ")
+    args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ")
+}
+
+fn elevated_hdr_args(path: &str, args: &[String], working_dir: Option<&str>) -> String {
+    let mut parts = vec!["--hdr".to_string()];
+    if let Some(d) = working_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        parts.push("--dir".into());
+        parts.push(d.into());
+    }
+    parts.push(path.into());
+    parts.extend(args.iter().cloned());
+    join(&parts)
 }
 
 /// A escolha do jogo `exe` (caminho ou nome) é o HDR do Prisma.
@@ -415,11 +435,8 @@ pub fn open(path: &str, args: &[String], working_dir: Option<&str>) -> bool {
         .map(str::to_string)
         .unwrap_or_else(|| std::path::Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default());
     if crate::startup::is_elevated() {
-        let mut prefix = String::from("--hdr ");
-        if let Some(d) = custom {
-            prefix.push_str(&format!("--dir {} ", join(&[d.to_string()])));
-        }
-        return super::quick::run_as_user(&me, &format!("{prefix}\"{path}\" {}", join(args)), &dir, Default::default());
+        let cmdline = elevated_hdr_args(path, args, custom);
+        return super::quick::run_as_user(&me, &cmdline, &dir, Default::default());
     }
     let mut cmd = std::process::Command::new(me);
     cmd.arg("--hdr");
@@ -444,6 +461,24 @@ mod tests {
         );
         assert_eq!(parse_hdr_args(&s(&["--hdr"])), None);
         assert_eq!(parse_hdr_args(&s(&["--outro", "g.exe"])), None);
+    }
+
+    #[test]
+    fn formats_elevated_hdr_args_with_trailing_backslashes() {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(elevated_hdr_args("C:\\g\\g.exe", &[], None), "--hdr C:\\g\\g.exe");
+        assert_eq!(
+            elevated_hdr_args("C:\\My Games\\g.exe", &s(&["-w", "with space"]), Some("C:\\Program Files\\My Game\\")),
+            "--hdr --dir \"C:\\Program Files\\My Game\\\\\" \"C:\\My Games\\g.exe\" -w \"with space\""
+        );
+        assert_eq!(
+            elevated_hdr_args("C:\\g\\g.exe", &[], Some("C:\\Program Files\\My Game\\\\")),
+            "--hdr --dir \"C:\\Program Files\\My Game\\\\\\\\\" C:\\g\\g.exe"
+        );
+        assert_eq!(
+            elevated_hdr_args("C:\\g\\g.exe", &[], Some("C:\\Games\\Jogo")),
+            "--hdr --dir C:\\Games\\Jogo C:\\g\\g.exe"
+        );
     }
 
     #[test]

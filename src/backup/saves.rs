@@ -939,9 +939,11 @@ impl Saves {
 
     /// Pastas de jogos de PC e emuladores existentes no Drive (todos os PCs que usam esta conta).
     pub fn list_games(&self, pv: &dyn Provider) -> Res<(Vec<String>, Vec<String>)> {
+        let Some(top) = self.folder(pv, &[], false)? else { return Ok((Vec::new(), Vec::new())) };
+        let roots = pv.list(&top).map_err(drive_err)?;
         let children = |sub: &str| -> Res<Vec<String>> {
-            let Some(folder) = self.folder(pv, &[sub], false)? else { return Ok(Vec::new()) };
-            let mut names: Vec<String> = pv.list(&folder).map_err(drive_err)?.into_iter().filter(|r| r.dir).map(|r| r.name).collect();
+            let Some(dir) = roots.iter().find(|r| r.dir && r.name == sub) else { return Ok(Vec::new()) };
+            let mut names: Vec<String> = pv.list(&dir.id).map_err(drive_err)?.into_iter().filter(|r| r.dir).map(|r| r.name).collect();
             names.sort_by_key(|n| n.to_lowercase());
             names.dedup();
             Ok(names)

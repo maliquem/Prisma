@@ -144,6 +144,12 @@ fn rev_of(reply: &Reply) -> u64 {
     h.finish()
 }
 
+/// Pasta de trabalho opcional do `LaunchGame`: tem que ser caminho absoluto existente e sem `"` ou controle.
+fn valid_work_dir(d: &str) -> bool {
+    let p = std::path::Path::new(d);
+    !d.contains('"') && !d.chars().any(char::is_control) && p.is_absolute() && p.is_dir()
+}
+
 /// O Compartilhar tela está em "Só a janela" com uma janela que ainda existe.
 fn share_window() -> bool {
     #[cfg(feature = "stream")]
@@ -663,10 +669,8 @@ impl App {
                     return fail(code::NOT_SUPPORTED, "O jogo não usa o HDR do Prisma");
                 }
                 let wd = working_dir.as_deref().map(str::trim).filter(|d| !d.is_empty());
-                if let Some(d) = wd {
-                    if d.contains('"') || d.chars().any(char::is_control) || !std::path::Path::new(d).is_dir() {
-                        return fail(code::INVALID, "Pasta de trabalho inválida");
-                    }
+                if wd.is_some_and(|d| !valid_work_dir(d)) {
+                    return fail(code::INVALID, "Pasta de trabalho inválida");
                 }
                 if autohdr::open(&exe, &args, wd) { Outcome::Reply(Reply::Done) } else { fail(code::FAILED, "O Prisma não abriu o jogo") }
             }
@@ -1651,5 +1655,16 @@ mod tests {
         assert_eq!(link_page(LinkPage::GameProfile), Some(Page::Games));
         assert_eq!(link_page(LinkPage::Backup), Some(Page::Backup));
         assert_eq!(link_page(LinkPage::Shaders), Some(Page::Shaders));
+    }
+
+    #[test]
+    fn validates_launch_working_dir() {
+        let dir = std::env::temp_dir();
+        assert!(valid_work_dir(&dir.to_string_lossy()));
+        assert!(!valid_work_dir("."));
+        assert!(!valid_work_dir("relative\\dir"));
+        assert!(!valid_work_dir(&format!("{}\"x", dir.display())));
+        assert!(!valid_work_dir(&format!("{}\nx", dir.display())));
+        assert!(!valid_work_dir(&dir.join("prisma_missing_workdir_xyz").to_string_lossy()));
     }
 }
