@@ -837,7 +837,7 @@ Aba com os ajustes de cada jogo num lugar só. A lista junta os jogos das lojas 
 
 ### 4.30 Lembretes (`src/pages/reminders.rs`, `src/reminders/`)
 
-`crate::reminders::start(hub)` em `app.rs:1262` (fora do modo teste e com `Page::Reminders` ligada em `funcs_off`) carrega `<dados>\lembretes\lembretes.json` e inicia Drive/P2P se habilitados; `app.rs:2190-2192` (`set_func`) e `shutdown` (`app.rs:1305`) param motor, sons, popups, Drive e P2P. Desenho em `src/pages/reminders.rs`: `check_box` `:192`, `draw` `:241` (`Data` `:30`, `Editor` `:55`, `draw_telegram_card` com links `@BotFather` / Guia oficial de Bots, `draw_token_modal`, `test_fill`), usando caixas de marcar padrão em vez de switches. `WM_PICK_REMINDER` (`app.rs:86`, `:5080`) escolhe executável local (`.exe`/`.com`/`.bat`/`.cmd`) via `capture::choose_program`; `WM_REMINDERS_WAKE` (`app.rs:88`, `:5089`) drena popups fechados e processa ações na thread da UI.
+`crate::reminders::start(hub)` em `app.rs:1262` (fora do modo teste e com `Page::Reminders` ligada em `funcs_off`) carrega `<dados>\lembretes\lembretes.json` e inicia Drive/P2P se habilitados; `app.rs:2190-2192` (`set_func`) e `shutdown` (`app.rs:1305`) param motor, sons, popups, Drive e P2P. Desenho em `src/pages/reminders.rs`: `draw_telegram_links` `:192`, `draw` `:245` (`Data` `:30`, `Editor` `:55`, `draw_telegram_card`, `draw_token_modal`, `test_fill`), usando `ui.check` / `ui.check_box` (`src/ui/mod.rs:793`) no lugar de switches. `WM_PICK_REMINDER` (`app.rs:86`, `:5080`) escolhe executável local (`.exe`/`.com`/`.bat`/`.cmd`) via `capture::choose_program`; `WM_REMINDERS_WAKE` (`app.rs:88`, `:5089`) drena popups fechados e processa ações na thread da UI.
 
 | Função | Como é chamada | Onde no código | Observações |
 |---|---|---|---|

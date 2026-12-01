@@ -424,7 +424,7 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
     (Page::Shaders, "Shaders", ICON_SHADER, "Filtros do RetroArch por cima de qualquer jogo: CRT, scanlines, nitidez."),
     (Page::Volume, "Som", ICON_VOL, "Volume, aparelhos e equalizador de cada saída e de cada programa."),
     (Page::Controllers, "Controles", ICON_PAD, "Botões, macros, menu radial e teclado na tela para controles."),
-    (Page::Shortcuts, "Atalhos", ICON_KEYS, "Combinações de teclas que abrem programas de qualquer lugar do Windows."),
+    (Page::Shortcuts, "Atalhos", ICON_KEYS, "Atalhos globais para abrir programas e funções do Prisma."),
     (Page::Reminders, "Lembretes", ICON_BELL, "Alertas agendados com som, prioridade configurável, gatilhos, Telegram e sincronização."),
     (Page::Widget, "Widget", ICON_WID, "Uso, temperatura, plano de energia, HDR e VRR por cima de tudo."),
     (Page::Adjust, "Configurações", ICON_ADJ, ""),

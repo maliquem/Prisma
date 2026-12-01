@@ -188,20 +188,24 @@ fn imp_color(imp: Importance) -> Color {
     }
 }
 
-/// Caixa de marcar padrão do Prisma sem rótulo (usada na esquerda do cartão na lista de lembretes).
-fn check_box(ui: &mut Ui, key: &str, r: Rect, a11y_label: &str, val: &mut bool) -> bool {
-    let hit = ui.hit_as(key, r, a11y_label, Role::Check, Some(*val));
-    if hit {
-        *val = !*val;
+/// Links clicáveis com acessibilidade e dica para criação/API de bots no Telegram.
+fn draw_telegram_links(ui: &mut Ui, prefix: &str, x: f32, y: f32, w: f32, gap: f32) {
+    let bf_lbl = "Abrir @BotFather";
+    let doc_lbl = "Guia oficial de Bots";
+    let bf_w = measure(bf_lbl, 12.0, Weight::Semibold, None).0 + 8.0;
+    let doc_w = measure(doc_lbl, 12.0, Weight::Semibold, None).0 + 8.0;
+    let bf_r = rect(x, y, bf_w.min(w * 0.48), 20.0);
+    let doc_r = rect(bf_r.right() + gap, y, doc_w.min((w - bf_r.w - gap).max(40.0)), 20.0);
+    ui.c.text_fit(bf_r, bf_lbl, 12.0, if ui.is_hover(bf_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
+    ui.tip(bf_r, "Crie o bot com /newbot no @BotFather e copie o token da API.");
+    if ui.hit_as(&format!("{prefix}-botfather"), bf_r, bf_lbl, Role::Button, None) {
+        crate::report::open_url("https://t.me/BotFather");
     }
-    let bx = rect(r.x + (r.w - 18.0).max(0.0) / 2.0, r.y + (r.h - 18.0).max(0.0) / 2.0, 18.0, 18.0);
-    if *val {
-        ui.c.round(bx, 4.0, ACCENT);
-        ui.c.icon(bx.x, bx.y, 18.0, &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]], ON_ACCENT);
-    } else {
-        ui.c.round_line(bx, 4.0, BORDER2, 1.0);
+    ui.c.text_fit(doc_r, doc_lbl, 12.0, if ui.is_hover(doc_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
+    ui.tip(doc_r, "Documentação oficial da Bot API do Telegram.");
+    if ui.hit_as(&format!("{prefix}-docs"), doc_r, doc_lbl, Role::Button, None) {
+        crate::report::open_url("https://core.telegram.org/bots/tutorial");
     }
-    hit
 }
 
 fn clip_text(s: &str, size: f32, w: f32) -> String {
@@ -408,7 +412,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.c.round_line(card, 10.0, BORDER, 1.0);
 
         let mut on = r.enabled;
-        if check_box(ui, &format!("rem-tog-{idx}"), rect(card.x + 12.0, card.y + (ROW_H - 28.0) / 2.0, 28.0, 28.0), "Ativar/desativar", &mut on) {
+        if ui.check_box(&format!("rem-tog-{idx}"), rect(card.x + 12.0, card.y + (ROW_H - 28.0) / 2.0, 28.0, 28.0), "Ativar/desativar", &mut on) {
             if !app.rm.test {
                 reminders::toggle_reminder(&r.id);
                 app.rm.stale();
@@ -930,22 +934,7 @@ fn draw_telegram_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     y += 10.0;
     ui.c.text(rect(x, y, w, 20.0), "Token do bot (Cofre do Windows)", 13.0, TEXT2, Align::Left, Weight::Regular);
     y += 22.0;
-    let bf_lbl = "Abrir @BotFather";
-    let doc_lbl = "Guia oficial de Bots";
-    let bf_w = measure(&tr(bf_lbl), 12.0, Weight::Semibold, None).0 + 8.0;
-    let doc_w = measure(&tr(doc_lbl), 12.0, Weight::Semibold, None).0 + 8.0;
-    let bf_r = rect(x, y, bf_w.min(w * 0.48), 20.0);
-    let doc_r = rect(bf_r.right() + 10.0, y, doc_w.min((w - bf_r.w - 10.0).max(40.0)), 20.0);
-    ui.c.text_fit(bf_r, bf_lbl, 12.0, if ui.is_hover(bf_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
-    ui.tip(bf_r, "Crie o bot com /newbot no @BotFather e copie o token da API.");
-    if ui.hit("rem-tg-botfather", bf_r) {
-        crate::report::open_url("https://t.me/BotFather");
-    }
-    ui.c.text_fit(doc_r, doc_lbl, 12.0, if ui.is_hover(doc_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
-    ui.tip(doc_r, "Documentação oficial da Bot API do Telegram.");
-    if ui.hit("rem-tg-docs", doc_r) {
-        crate::report::open_url("https://core.telegram.org/bots/tutorial");
-    }
+    draw_telegram_links(ui, "rem-tg", x, y, w, 10.0);
     y += 24.0;
     let hint = app.rm.tg_hint.clone().unwrap_or_else(|| tr("Não configurado").into_owned());
     let paste_lbl = tr("Colar token");
@@ -1222,20 +1211,7 @@ fn draw_token_modal(ui: &mut Ui, app: &mut App) {
     let w = b.w - 48.0;
     ui.title(rect(x, b.y + 18.0, w - 40.0, 24.0), "Token do Bot do Telegram");
     ui.c.text(rect(x, b.y + 46.0, w, 20.0), "Salvo apenas no Gerenciador de Credenciais do Windows.", 12.5, MUTED, Align::Left, Weight::Regular);
-    let bf_lbl = "Abrir @BotFather";
-    let doc_lbl = "Guia oficial de Bots";
-    let bf_w = measure(&tr(bf_lbl), 12.0, Weight::Semibold, None).0 + 8.0;
-    let doc_w = measure(&tr(doc_lbl), 12.0, Weight::Semibold, None).0 + 8.0;
-    let bf_r = rect(x, b.y + 70.0, bf_w.min(w * 0.48), 20.0);
-    let doc_r = rect(bf_r.right() + 12.0, b.y + 70.0, doc_w.min((w - bf_r.w - 12.0).max(40.0)), 20.0);
-    ui.c.text_fit(bf_r, bf_lbl, 12.0, if ui.is_hover(bf_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
-    if ui.hit("rem-tok-botfather", bf_r) {
-        crate::report::open_url("https://t.me/BotFather");
-    }
-    ui.c.text_fit(doc_r, doc_lbl, 12.0, if ui.is_hover(doc_r) { TEXT } else { ACCENT }, Align::Left, Weight::Semibold);
-    if ui.hit("rem-tok-docs", doc_r) {
-        crate::report::open_url("https://core.telegram.org/bots/tutorial");
-    }
+    draw_telegram_links(ui, "rem-tok", x, b.y + 70.0, w, 12.0);
     if let Some(tok) = &mut app.rm.token_modal {
         ui.search("rem-tok-in", rect(x, b.y + 100.0, w, 36.0), tok, "Cole ou digite o token do @BotFather (ex.: 123456:AAH...)");
     }

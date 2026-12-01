@@ -876,13 +876,13 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     let x = top.x + 20.0;
     let w = top.w - 40.0;
     let link_lbl = "Abrir Google Cloud Console";
-    let link_w = (measure(&tr(link_lbl), 12.5, Weight::Semibold, None).0 + 8.0).min(w * 0.62);
+    let link_w = (measure(link_lbl, 12.5, Weight::Semibold, None).0 + 8.0).min(w * 0.62);
     ui.title(rect(x, top.y + 12.0, w - link_w - 8.0, 20.0), "Conta do Google");
     let link_r = rect(top.right() - 20.0 - link_w, top.y + 11.0, link_w, 22.0);
     let link_hover = ui.is_hover(link_r);
     ui.c.text_fit(link_r, link_lbl, 12.5, if link_hover { TEXT } else { ACCENT }, Align::Right, Weight::Semibold);
-    ui.tip(link_r, "Crie um projeto → ative a Google Drive API → Credenciais → ID do cliente OAuth (App para computador) → baixe o JSON.");
-    if ui.hit("bk-console-link", link_r) {
+    ui.tip(link_r, "Crie um projeto → ative a Google Drive API → Tela de consentimento (Em produção + escopo drive.file) → ID do cliente OAuth (App para computador) → baixe o JSON.");
+    if ui.hit_as("bk-console-link", link_r, link_lbl, crate::ui::a11y::Role::Button, None) {
         crate::report::open_url("https://console.cloud.google.com/apis/credentials");
     }
     let (text, color) = if !s.has_client {
@@ -894,11 +894,12 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     } else {
         ("Desconectada. Entre para o Prisma poder enviar.", TEXT2)
     };
-    ui.c.text_wrap(rect(x, top.y + if compact { 36.0 } else { 40.0 }, w, 36.0), text, 13.5, color, Weight::Regular);
+    let text_y = top.y + if compact { 34.0 } else { 38.0 };
+    ui.c.text_wrap(rect(x, text_y, w, 36.0), text, 13.5, color, Weight::Regular);
     if let Some(e) = &s.login_error {
-        ui.c.text_fit(rect(x, top.y + 72.0, w, 18.0), e, 12.5, WARN, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(x, text_y + 36.0, w, 18.0), e, 12.5, WARN, Align::Left, Weight::Regular);
     }
-    let by = top.y + if s.login_error.is_some() { 94.0 } else if compact { 76.0 } else { 84.0 };
+    let by = text_y + if s.login_error.is_some() { 56.0 } else { 40.0 };
     let b1 = (w * 0.41).floor().clamp(140.0, 190.0);
     let b2 = (w * 0.25).floor().clamp(88.0, 140.0);
     let b3 = (w - b1 - b2 - 16.0).min(140.0);
@@ -916,38 +917,45 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
         backup::logout();
         app.bk.stale();
     }
-    ui.c.text_wrap(rect(x, by + 42.0, w, 50.0), "O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup. Cada app precisa de um cliente OAuth próprio para abrir o login no navegador.", 11.5, MUTED, Weight::Regular);
+    let foot_y = by + 40.0;
+    ui.c.text_wrap(rect(x, foot_y, w, (top.bottom() - foot_y - 6.0).max(24.0)), "O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup. Cada app precisa de um cliente OAuth próprio para abrir o login no navegador.", 11.5, MUTED, Weight::Regular);
 
-    let adv = rect(b.x, top.bottom() + 12.0, left_w, (b.bottom() - top.bottom() - 12.0).max(176.0));
+    let adv = rect(b.x, top.bottom() + 12.0, left_w, (b.bottom() - top.bottom() - 12.0).max(146.0));
     ui.card(adv);
-    ui.title(rect(x, adv.y + 12.0, w, 20.0), "Avançado");
+    let tight = adv.h < 176.0;
+    ui.title(rect(x, adv.y + if tight { 10.0 } else { 12.0 }, w, 20.0), "Avançado");
     let col2 = (w * 0.52).round().max(184.0);
-    ui.label(rect(x, adv.y + 38.0, col2 - 8.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
+    let row1_ly = adv.y + if tight { 32.0 } else { 38.0 };
+    let row1_cy = adv.y + if tight { 50.0 } else { 58.0 };
+    let ctrl_h = if tight { 30.0 } else { 34.0 };
+    ui.label(rect(x, row1_ly, col2 - 8.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
     let mut threads = s.threads as u32;
-    if ui.stepper("bk-threads", rect(x, adv.y + 58.0, 120.0, 34.0), &mut threads, (1, 16), 1, "") {
+    if ui.stepper("bk-threads", rect(x, row1_cy, 120.0, ctrl_h), &mut threads, (1, 16), 1, "") {
         backup::set_threads(threads as usize);
         app.bk.stale();
     }
-    ui.label(rect(x + col2, adv.y + 38.0, w - col2, 18.0), "Tamanho do pedaço", MUTED);
+    ui.label(rect(x + col2, row1_ly, w - col2, 18.0), "Tamanho do pedaço", MUTED);
     let names: Vec<String> = CHUNKS.iter().map(|c| format!("{c} {}", tr("MB"))).collect();
     let mut chunk = CHUNKS.iter().position(|&c| c >= s.chunk_mb).unwrap_or(CHUNKS.len() - 1);
-    let chunk_r = rect(x + col2, adv.y + 58.0, (w - col2).min(170.0), 34.0);
+    let chunk_r = rect(x + col2, row1_cy, (w - col2).min(170.0), ctrl_h);
     if ui.select("bk-chunk", chunk_r, &names, &mut chunk) {
         backup::set_chunk_mb(CHUNKS[chunk]);
         app.bk.stale();
     }
     ui.tip(chunk_r, "Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.");
 
-    ui.label(rect(x, adv.y + 102.0, w, 18.0), "Limite de envio", MUTED);
+    let row2_ly = adv.y + if tight { 88.0 } else { 102.0 };
+    let row2_cy = adv.y + if tight { 108.0 } else { 122.0 };
+    ui.label(rect(x, row2_ly, w, 18.0), "Limite de envio", MUTED);
     let mut rate = s.rate_limit_mb;
     let rate_max = rate.max(500);
-    let rate_r = rect(x, adv.y + 122.0, 150.0, 34.0);
+    let rate_r = rect(x, row2_cy, 150.0, ctrl_h);
     if ui.stepper("bk-rate", rate_r, &mut rate, (0, rate_max), 1, " MB/s") {
         backup::set_rate_limit_mb(rate);
         app.bk.stale();
     }
     ui.tip(rate_r, "Limita a taxa total de upload do backup em MB/s (0 = ilimitado).");
-    ui.c.text_fit(rect(x + 162.0, adv.y + 122.0, w - 162.0, 34.0), "0 = ilimitado", 12.0, MUTED, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(x + 162.0, row2_cy, w - 162.0, ctrl_h), "0 = ilimitado", 12.0, MUTED, Align::Left, Weight::Regular);
 
     let sp = rect(b.x + left_w + 12.0, b.y, b.w - left_w - 12.0, b.h);
     ui.card(sp);

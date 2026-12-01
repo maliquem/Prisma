@@ -3901,3 +3901,4 @@ Guia oficial de Bots	官方机器人指南
 Crie o bot com /newbot no @BotFather e copie o token da API.	在 @BotFather 中使用 /newbot 创建机器人并复制 API 令牌。
 Documentação oficial da Bot API do Telegram.	Telegram Bot API 官方文档。
 Atalhos globais para abrir programas e funções do Prisma.	用于打开程序和 Prisma 功能的全局快捷键。
+Crie um projeto → ative a Google Drive API → Tela de consentimento (Em produção + escopo drive.file) → ID do cliente OAuth (App para computador) → baixe o JSON.	创建项目 → 启用 Google Drive API → 权限同意屏幕（生产状态 + drive.file 范围）→ OAuth 客户端 ID（桌面应用）→ 下载 JSON。

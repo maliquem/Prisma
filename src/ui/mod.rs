@@ -782,34 +782,43 @@ impl<'a> Ui<'a> {
     }
 
     pub fn check(&mut self, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
-        self.check_in(key, r, label, val, false)
+        self.check_in(key, r, Some(label), label, val, false)
     }
 
     pub fn check_wrap(&mut self, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
-        self.check_in(key, r, label, val, true)
+        self.check_in(key, r, Some(label), label, val, true)
     }
 
-    fn check_in(&mut self, key: &str, r: Rect, label: &str, val: &mut bool, wrap: bool) -> bool {
+    /// Caixa de marcar sem rótulo visível, centralizada em `r`.
+    pub fn check_box(&mut self, key: &str, r: Rect, a11y_label: &str, val: &mut bool) -> bool {
+        self.check_in(key, r, None, a11y_label, val, false)
+    }
+
+    fn check_in(&mut self, key: &str, r: Rect, shown: Option<&str>, a11y_label: &str, val: &mut bool, wrap: bool) -> bool {
         let id = hash_id(key);
         let n = self.s.targets.len();
         let clicked = self.clickable(id, r);
         if clicked {
             *val = !*val;
         }
-        self.named(n, label, a11y::Role::Check, Some(*val));
-        let by = if wrap { r.y + 4.0 } else { r.y + (r.h - 18.0) / 2.0 };
-        let bx = rect(r.x, by, 18.0, 18.0);
+        self.named(n, a11y_label, a11y::Role::Check, Some(*val));
+        let bx = match shown {
+            Some(_) => rect(r.x, if wrap { r.y + 4.0 } else { r.y + (r.h - 18.0) / 2.0 }, 18.0, 18.0),
+            None => rect(r.x + (r.w - 18.0).max(0.0) / 2.0, r.y + (r.h - 18.0).max(0.0) / 2.0, 18.0, 18.0),
+        };
         if *val {
             self.c.round(bx, 4.0, ACCENT);
             self.c.icon(bx.x, bx.y, 18.0, &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]], ON_ACCENT);
         } else {
             self.c.round_line(bx, 4.0, BORDER2, 1.0);
         }
-        let t = rect(r.x + 28.0, r.y + if wrap { 2.0 } else { 0.0 }, r.w - 28.0, r.h);
-        if wrap {
-            self.c.text_wrap(t, label, 14.0, TEXT, Weight::Regular);
-        } else {
-            self.c.text(t, label, 14.0, TEXT, Align::Left, Weight::Regular);
+        if let Some(label) = shown {
+            let t = rect(r.x + 28.0, r.y + if wrap { 2.0 } else { 0.0 }, r.w - 28.0, r.h);
+            if wrap {
+                self.c.text_wrap(t, label, 14.0, TEXT, Weight::Regular);
+            } else {
+                self.c.text(t, label, 14.0, TEXT, Align::Left, Weight::Regular);
+            }
         }
         clicked
     }
