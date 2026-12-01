@@ -1385,6 +1385,10 @@ impl Config {
             tries += 1;
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        if !cfg!(test) && std::env::var_os("PRISMA_CONFIG").is_none() {
+            let games: Vec<String> = self.meter_games.iter().map(|g| g.exe.clone()).collect();
+            crate::stream::Opts::save_games(&games);
+        }
     }
 
     /// Entrada do programa na lista de som, criada se ainda não existir.

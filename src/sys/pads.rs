@@ -302,7 +302,7 @@ pub fn xinput_slot(key: &str) -> Option<u8> {
 
 /// Apenas controles locais (exclui virtuais do Compartilhar tela, para a ponte Xbox não duplicar).
 pub fn local_list() -> Vec<Pad> {
-    let (share_slots, _) = crate::stream::host::share_pad_masks();
+    let (share_slots, _, _) = crate::stream::host::share_pad_masks();
     list()
         .into_iter()
         .filter(|p| !p.share && xinput_slot(&p.key).is_none_or(|i| share_slots & (1 << i) == 0))
@@ -1842,7 +1842,6 @@ unsafe fn poll_xinput() {
     let ig = IG.lock().unwrap().clone();
     let get = if ig.is_empty() { None } else { xinput_get() };
     let mut masks = crate::stream::host::share_pad_masks();
-    let mut refreshed = false;
     let mut active = 0u8;
     let mut seen = [false; 4];
     if let Some(get) = get {
@@ -1852,16 +1851,18 @@ unsafe fn poll_xinput() {
             if super::xbridge::own_slot(i) || get(i as u32, &mut st) != 0 {
                 continue;
             }
+            let key = format!("xinput:{i}");
+            let known = PADS.lock().unwrap().iter().any(|p| p.key == key);
+            if !known {
+                masks = crate::stream::host::share_pad_masks();
+            }
+            let (share_slots, share_no_kbm, plugging) = masks;
+            if plugging && !known {
+                continue;
+            }
             *slot = true;
             let bit = 1u8 << i;
             active |= bit;
-            let key = format!("xinput:{i}");
-            if !refreshed && !PADS.lock().unwrap().iter().any(|p| p.key == key) {
-                crate::stream::host::invalidate_share_pad_masks();
-                masks = crate::stream::host::share_pad_masks();
-                refreshed = true;
-            }
-            let (share_slots, share_no_kbm) = masks;
             let is_share = share_slots & bit != 0;
             let no_kbm = share_no_kbm & bit != 0;
             let mut bat = XINPUT_BATTERY_INFORMATION::default();

@@ -4315,8 +4315,12 @@ impl App {
         crate::sys::pads::set_limits(self.cfg.pad_low, self.cfg.pad_jitter_ms);
         // Controles desligado: o Prisma ainda lê os controles para navegar nele mesmo, mas não mapeia nem abre o radial.
         let pads = self.on(Page::Controllers);
+        let games: Vec<String> = self.cfg.meter_games.iter().map(|g| g.exe.clone()).collect();
+        if !cfg!(test) {
+            crate::stream::Opts::save_games(&games);
+        }
         if pads {
-            crate::sys::remap::configure(self.cfg.pad_map, self.cfg.meter_games.iter().map(|g| g.exe.clone()).collect());
+            crate::sys::remap::configure(self.cfg.pad_map, games);
         } else {
             crate::sys::remap::set_enabled(false);
             crate::sys::osk::close();

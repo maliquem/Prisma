@@ -552,41 +552,84 @@ pub(crate) fn parse_pad_masks(s: &str) -> (u8, u8) {
     (slots, no_kbm)
 }
 
-pub(crate) fn read_pad_masks_in(dirs: &[&std::path::Path]) -> (u8, u8) {
-    let (mut slots, mut no_kbm) = (0u8, 0u8);
+pub(crate) fn pad_plug_path() -> std::path::PathBuf {
+    super::dir().join("plugando.txt")
+}
+
+struct PadPlugGuard(Option<std::path::PathBuf>);
+
+impl Drop for PadPlugGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+            invalidate_share_pad_masks();
+        }
+    }
+}
+
+fn stamp_of(p: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+type MaskStamp = [Option<(u64, std::time::SystemTime)>; 6];
+
+fn mask_stamp(u: &std::path::Path, s: &std::path::Path) -> MaskStamp {
+    [
+        stamp_of(&u.join("sala.txt")),
+        stamp_of(&u.join("controles.txt")),
+        stamp_of(&u.join("plugando.txt")),
+        stamp_of(&s.join("sala.txt")),
+        stamp_of(&s.join("controles.txt")),
+        stamp_of(&s.join("plugando.txt")),
+    ]
+}
+
+pub(crate) fn read_pad_masks_in(dirs: &[&std::path::Path]) -> (u8, u8, bool) {
+    let (mut slots, mut no_kbm, mut plugging) = (0u8, 0u8, false);
     for d in dirs {
         let has_room = std::fs::read_to_string(d.join("sala.txt")).is_ok_and(|s| !s.trim().is_empty());
         if !has_room {
             continue;
+        }
+        if std::fs::metadata(d.join("plugando.txt"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|e| e < Duration::from_secs(3))
+        {
+            plugging = true;
         }
         let Ok(text) = std::fs::read_to_string(d.join("controles.txt")) else { continue };
         let (a, b) = parse_pad_masks(&text);
         slots |= a;
         no_kbm |= b;
     }
-    (slots, no_kbm)
+    (slots, no_kbm, plugging)
 }
 
-static SHARE_PADS_CACHE: Mutex<Option<(Instant, (u8, u8))>> = Mutex::new(None);
+static SHARE_PADS_CACHE: Mutex<Option<(Instant, MaskStamp, (u8, u8, bool))>> = Mutex::new(None);
 
 pub fn invalidate_share_pad_masks() {
     *SHARE_PADS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Máscaras de slots XInput virtuais abertos pelo Compartilhar em `user_dir()` ou `service_dir()`,
-/// com cache leve (~200 ms): `(share_slots, share_no_kbm)`.
-pub fn share_pad_masks() -> (u8, u8) {
+/// com invalidação imediata quando `sala.txt`, `controles.txt` ou `plugando.txt` mudam:
+/// `(share_slots, share_no_kbm, plugging)`.
+pub fn share_pad_masks() -> (u8, u8, bool) {
+    let (u, s) = (super::user_dir(), super::service_dir());
+    let stamp = mask_stamp(u.as_path(), s.as_path());
     {
         let g = SHARE_PADS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, v)) = *g {
-            if at.elapsed() < Duration::from_millis(200) {
-                return v;
+        if let Some((at, prev, v)) = &*g {
+            if *prev == stamp && at.elapsed() < Duration::from_millis(200) {
+                return *v;
             }
         }
     }
-    let (u, s) = (super::user_dir(), super::service_dir());
     let v = read_pad_masks_in(&[u.as_path(), s.as_path()]);
-    *SHARE_PADS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), v));
+    *SHARE_PADS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), stamp, v));
     v
 }
 
@@ -676,6 +719,7 @@ pub(super) fn serve(d: &D3d, first: Joiner, joins: Option<&mpsc::Receiver<Joiner
             Ok(End::Gone) => {
                 write_room("");
                 let _ = std::fs::write(pads_path(), "");
+                let _ = std::fs::remove_file(pad_plug_path());
                 invalidate_share_pad_masks();
                 eprintln!("todo mundo saiu");
                 return None;
@@ -685,6 +729,7 @@ pub(super) fn serve(d: &D3d, first: Joiner, joins: Option<&mpsc::Receiver<Joiner
             Err(e) => {
                 write_room("");
                 let _ = std::fs::write(pads_path(), "");
+                let _ = std::fs::remove_file(pad_plug_path());
                 invalidate_share_pad_masks();
                 eprintln!("a sessão parou: {e:?}");
                 return None;
@@ -1498,6 +1543,14 @@ fn pad_msg(room: &mut Room, m: PadMsg, out: &mut Vec<u8>) -> bool {
     if room.pads() >= MAX_PADS {
         return refuse(room, PAD_FULL, out);
     }
+    let _plug_guard = if cfg!(not(test)) {
+        let p = pad_plug_path();
+        let _ = std::fs::write(&p, "1");
+        invalidate_share_pad_masks();
+        PadPlugGuard(Some(p))
+    } else {
+        PadPlugGuard(None)
+    };
     let dev = match room.bridge().and_then(|b| b.plug()) {
         Ok(d) => d,
         Err(e) => {
@@ -1516,6 +1569,9 @@ fn pad_msg(room: &mut Room, m: PadMsg, out: &mut Vec<u8>) -> bool {
     g.refused[i] = PAD_OK;
     g.send(&Msg::PadInfo { pad: m.pad, player, slot: s.dev.slot().unwrap_or(255), why: PAD_OK }, out);
     g.pads[i] = Some(s);
+    if cfg!(not(test)) {
+        write_pads(room);
+    }
     true
 }
 
@@ -1551,7 +1607,17 @@ fn clear_pad_refusal(room: &mut Room, why: u8) {
 
 /// Vibração, controles parados, modo jogo e o aviso de vaga repetido de tempos em tempos.
 fn pads_tick(room: &mut Room, game_only: bool, out: &mut Vec<u8>, repeat_info: bool) {
-    pads_tick_with(room, game_only, || crate::sys::power::foreground_is_game(&crate::sys::remap::games()), out, repeat_info);
+    pads_tick_with(
+        room,
+        game_only,
+        || {
+            let mut games = crate::sys::remap::games();
+            games.extend(super::Opts::load_games());
+            crate::sys::power::foreground_is_game(&games)
+        },
+        out,
+        repeat_info,
+    );
 }
 
 fn pads_tick_with(room: &mut Room, game_only: bool, game_fn: impl FnOnce() -> bool, out: &mut Vec<u8>, repeat_info: bool) {
@@ -3028,16 +3094,19 @@ mod tests {
         let _ = std::fs::create_dir_all(&d_closed);
         let _ = std::fs::create_dir_all(&d_user);
         let _ = std::fs::create_dir_all(&d_svc);
-        // Sala vazia/fechada: ignora controles.txt velho.
+        // Sala vazia/fechada: ignora controles.txt e plugando.txt velhos.
         std::fs::write(d_closed.join("sala.txt"), "  \n").unwrap();
         std::fs::write(d_closed.join("controles.txt"), "Old\t1\t1\t0\t0\t0\n").unwrap();
+        std::fs::write(d_closed.join("plugando.txt"), "1").unwrap();
         // Sala aberta do usuário: slot 1 sem mouse/teclado; serviço: slot 2 com mouse/teclado.
         std::fs::write(d_user.join("sala.txt"), "k1\t2\tdireto\tAna\n").unwrap();
         std::fs::write(d_user.join("controles.txt"), "Ana\t1\t1\t0\t1\t0\n").unwrap();
         std::fs::write(d_svc.join("sala.txt"), "k2\t7\tdireto\tBeto\n").unwrap();
         std::fs::write(d_svc.join("controles.txt"), "Beto\t1\t2\t0\t2\t1\n").unwrap();
 
-        assert_eq!(read_pad_masks_in(&[&d_closed, &d_user, &d_svc]), (0b0110, 0b0010));
+        assert_eq!(read_pad_masks_in(&[&d_closed, &d_user, &d_svc]), (0b0110, 0b0010, false));
+        std::fs::write(d_svc.join("plugando.txt"), "1").unwrap();
+        assert_eq!(read_pad_masks_in(&[&d_closed, &d_user, &d_svc]), (0b0110, 0b0010, true));
         let _ = std::fs::remove_dir_all(&base);
     }
 

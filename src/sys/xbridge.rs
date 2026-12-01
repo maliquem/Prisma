@@ -538,6 +538,8 @@ fn note(line: &str) {
 static ON: AtomicBool = AtomicBool::new(false);
 static MERGE: AtomicBool = AtomicBool::new(false);
 static GAME_ONLY: AtomicBool = AtomicBool::new(false);
+/// Pausada por `pad_xbox_game_only`: pronta para rodar, só aguardando um jogo abrir.
+static WAITING_GAME: AtomicBool = AtomicBool::new(false);
 /// Virtuais ligados agora (a ponte age).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Vagas do XInput que são dos virtuais: o Prisma não lê elas como controle.
@@ -563,6 +565,10 @@ fn should_run(on: bool, pads_now: bool, stage: &Stage, stopped: bool, anti_cheat
     on && pads_now && *stage == Stage::Ready && !stopped && !anti_cheat && (!game_only || fg_game)
 }
 
+fn is_waiting_game(on: bool, pads_now: bool, stage: &Stage, stopped: bool, anti_cheat: bool, game_only: bool, fg_game: bool) -> bool {
+    on && pads_now && *stage == Stage::Ready && !stopped && !anti_cheat && game_only && !fg_game
+}
+
 /// Fecha o servidor do VIIPER (o da pasta dele): sem o modo Xbox, ou sem o Prisma, ele não serve
 /// para nada. Também tira o início automático que o instalador do VIIPER cria no login.
 pub fn stop_server() {
@@ -577,6 +583,10 @@ pub fn stop_server() {
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn waiting_game() -> bool {
+    WAITING_GAME.load(Ordering::Relaxed)
 }
 
 /// A vaga `i` do XInput é de um controle virtual da ponte.
@@ -698,7 +708,11 @@ fn run() {
             game_checked = Some(Instant::now());
         }
         game_only_prev = game_only;
-        let want = should_run(on, pads_now, &stage(), super::remap::stopped(), super::remap::anti_cheat_front(), game_only, game_now);
+        let st = stage();
+        let stopped = super::remap::stopped();
+        let anti_cheat = super::remap::anti_cheat_front();
+        WAITING_GAME.store(is_waiting_game(on, pads_now, &st, stopped, anti_cheat, game_only, game_now), Ordering::Relaxed);
+        let want = should_run(on, pads_now, &st, stopped, anti_cheat, game_only, game_now);
         if !want {
             fails = 0;
             if runner.take().is_some() || !hidden.is_empty() {
@@ -712,6 +726,8 @@ fn run() {
             std::thread::sleep(Duration::from_millis(250));
             continue;
         }
+        let (share, _, plugging) = crate::stream::host::share_pad_masks();
+        OWN.fetch_and(!share, Ordering::Relaxed);
         if runner.is_none() {
             if !revive(&Win) {
                 note("ponte: o servidor do VIIPER não subiu");
@@ -723,8 +739,11 @@ fn run() {
             server = Some(true);
             // shortcut: toda vaga do XInput livre com a ponte ligada fica com os virtuais (o índice
             // que o driver dá pode chegar tarde); um Xbox físico ligado depois só entra ao religar a ponte.
-            let share = crate::stream::host::share_pad_masks().0;
-            OWN.store(!crate::stream::pads::xinput_mask() & !share & 0xF, Ordering::Relaxed);
+            if !plugging {
+                OWN.store(!crate::stream::pads::xinput_mask() & !share & 0xF, Ordering::Relaxed);
+            } else {
+                OWN.store(0, Ordering::Relaxed);
+            }
             freed = Instant::now();
             match Bridge::viiper() {
                 Ok(b) => runner = Some(Runner::new(b)),
@@ -740,8 +759,8 @@ fn run() {
         }
         // O virtual de antes pode segurar uma vaga por uns segundos depois de solto, e o novo pega ela:
         // a vaga que se solta também é dos virtuais, senão o Prisma leria o próprio Xbox virtual.
-        if freed.elapsed() >= Duration::from_millis(250) {
-            let share = crate::stream::host::share_pad_masks().0;
+        let need = if MERGE.load(Ordering::Relaxed) { usize::from(!local_pads.is_empty()) } else { local_pads.len().min(4) };
+        if !plugging && freed.elapsed() >= Duration::from_millis(250) && (OWN.load(Ordering::Relaxed).count_ones() as usize) < need {
             OWN.fetch_or(!crate::stream::pads::xinput_mask() & !share & 0xF, Ordering::Relaxed);
             freed = Instant::now();
         }
@@ -1022,5 +1041,12 @@ mod tests {
         assert!(!should_run(true, false, &Stage::Ready, false, false, false, true));
         assert!(!should_run(false, true, &Stage::Ready, false, false, false, true));
         assert!(!should_run(true, true, &Stage::Absent, false, false, false, true));
+
+        assert!(!is_waiting_game(true, true, &Stage::Ready, false, false, false, false));
+        assert!(is_waiting_game(true, true, &Stage::Ready, false, false, true, false));
+        assert!(!is_waiting_game(true, true, &Stage::Ready, false, false, true, true));
+        assert!(!is_waiting_game(true, true, &Stage::Ready, true, false, true, false));
+        assert!(!is_waiting_game(true, true, &Stage::Ready, false, true, true, false));
+        assert!(!is_waiting_game(true, false, &Stage::Ready, false, false, true, false));
     }
 }

@@ -402,25 +402,56 @@ sem_cadeia={}\nporta={}\njanela={}:{}\nupnp={}\natalho_emergencia={}\ngpu={}\nso
     /// Zera `sound_in` nas opções globais e em todas as configurações próprias salvas.
     #[cfg_attr(not(feature = "stream"), allow(dead_code))]
     pub fn clear_host_mic_in(dir: &std::path::Path, all: &mut Opts, ids: &[String]) -> std::io::Result<()> {
-        if !all.sound_in.is_empty() {
-            all.sound_in.clear();
+        let mut next = all.clone();
+        if !next.sound_in.is_empty() {
+            next.sound_in.clear();
             std::fs::create_dir_all(dir)?;
-            crate::config::write_safe(&dir.join("opcoes.txt"), all.text())?;
+            crate::config::write_safe(&dir.join("opcoes.txt"), next.text())?;
         }
         for p in Self::client_paths_in(dir, ids) {
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            let mut merged = Self::parse(&Self::merge(&all.text(), &Self::old_reduced(&text)));
+            let mut merged = Self::parse(&Self::merge(&next.text(), &Self::old_reduced(&text)));
             if !merged.sound_in.is_empty() {
                 merged.sound_in.clear();
-                crate::config::write_safe(&p, merged.own_text(all))?;
+                crate::config::write_safe(&p, merged.own_text(&next))?;
             }
         }
+        *all = next;
         Ok(())
     }
 
     #[cfg_attr(not(feature = "stream"), allow(dead_code))]
     pub fn clear_host_mic(&mut self, ids: &[String]) -> std::io::Result<()> {
         Self::clear_host_mic_in(&dir(), self, ids)
+    }
+
+    /// Lista de executáveis de jogos conhecidos sincronizada com os processos separados do host.
+    pub fn save_games_in(dir: &std::path::Path, games: &[String]) {
+        let mut clean: Vec<&str> = games.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        clean.sort_by_key(|s| s.to_ascii_lowercase());
+        clean.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let text: String = clean.into_iter().map(|s| format!("{s}\n")).collect();
+        let path = dir.join("jogos.txt");
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let _ = crate::config::write_safe(&path, text);
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn save_games(games: &[String]) {
+        Self::save_games_in(&dir(), games);
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn load_games_in(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("jogos.txt")).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn load_games() -> Vec<String> {
+        Self::load_games_in(&dir())
     }
 
     /// Tira a configuração própria: o aparelho volta a seguir a de todos, menos nas redes, que são
@@ -802,6 +833,21 @@ som_programa=\nsem_chamadas=1\num_por_vez=1\nhost_primeiro=1\ngpu=NVIDIA GeForce
         let a_merged = Opts::parse(&Opts::merge(&disk_all.text(), &std::fs::read_to_string(sub.join(format!("{dev_a}.txt"))).unwrap()));
         assert_eq!(a_merged.sound_in, "");
         assert_eq!(a_merged.codec, "av1");
+
+        // Falha ao gravar preserva `all` em memória (sem esconder aviso falso na UI).
+        all.sound_in = MIC_DEFAULT.into();
+        let op_path = dir.join("opcoes.txt");
+        let mut ro = std::fs::metadata(&op_path).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(&op_path, ro).unwrap();
+        assert!(Opts::clear_host_mic_in(&dir, &mut all, &ids).is_err());
+        assert_eq!(all.sound_in, MIC_DEFAULT);
+        let mut rw = std::fs::metadata(&op_path).unwrap().permissions();
+        rw.set_readonly(false);
+        std::fs::set_permissions(&op_path, rw).unwrap();
+
+        Opts::save_games_in(&dir, &["GameA.exe".into(), "gamea.exe".into(), " GameB.exe ".into()]);
+        assert_eq!(Opts::load_games_in(&dir), vec!["GameA.exe", "GameB.exe"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

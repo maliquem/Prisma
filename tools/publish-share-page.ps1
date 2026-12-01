@@ -99,10 +99,16 @@ try {
         Pop-Location
     }
 
-    & $gh api "repos/$repo/pages" 2>$null | Out-Null
+    $pages = & $gh api "repos/$repo/pages" 2>$null
     if ($LASTEXITCODE) {
         '{"source":{"branch":"main","path":"/"}}' | & $gh api -X POST "repos/$repo/pages" --input - | Out-Null
         if ($LASTEXITCODE) { throw 'Push feito, mas falhou ao habilitar o GitHub Pages.' }
+    } else {
+        $info = $pages | ConvertFrom-Json
+        if ($info.source.branch -ne 'main' -or $info.source.path -ne '/') {
+            '{"source":{"branch":"main","path":"/"}}' | & $gh api -X PUT "repos/$repo/pages" --input - | Out-Null
+            if ($LASTEXITCODE) { throw 'Push feito, mas falhou ao ajustar branch/path do GitHub Pages.' }
+        }
     }
     Write-Host "Publicado em https://$org.github.io/c/#"
 } finally {

@@ -782,6 +782,14 @@ impl<'a> Ui<'a> {
     }
 
     pub fn check(&mut self, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
+        self.check_in(key, r, label, val, false)
+    }
+
+    pub fn check_wrap(&mut self, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
+        self.check_in(key, r, label, val, true)
+    }
+
+    fn check_in(&mut self, key: &str, r: Rect, label: &str, val: &mut bool, wrap: bool) -> bool {
         let id = hash_id(key);
         let n = self.s.targets.len();
         let clicked = self.clickable(id, r);
@@ -789,7 +797,6 @@ impl<'a> Ui<'a> {
             *val = !*val;
         }
         self.named(n, label, a11y::Role::Check, Some(*val));
-        let wrap = r.h > 36.0;
         let by = if wrap { r.y + 4.0 } else { r.y + (r.h - 18.0) / 2.0 };
         let bx = rect(r.x, by, 18.0, 18.0);
         if *val {

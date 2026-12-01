@@ -416,7 +416,7 @@ fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
         app.apply_pads();
     }
     let note = if xbox {
-        if stage == xbridge::Stage::Ready && app.cfg.pad_xbox_game_only && !xbridge::active() && !remap::anti_cheat_front() && !remap::stopped() {
+        if stage == xbridge::Stage::Ready && xbridge::waiting_game() {
             "Aguardando um jogo abrir."
         } else {
             bridge_note(&stage)
@@ -1096,10 +1096,10 @@ fn bridge(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     let stage = xbridge::stage();
     let line = if stage == xbridge::Stage::Ready && !app.cfg.pad_xbox {
         "Ponte pronta. Escolha Virar controle Xbox no cartão do controle."
-    } else if stage == xbridge::Stage::Ready && app.cfg.pad_xbox_game_only && !xbridge::active() && !remap::anti_cheat_front() && !remap::stopped() {
-        "Aguardando um jogo abrir."
     } else if stage == xbridge::Stage::Ready && xbridge::reboot_asked() && !remap::anti_cheat_front() && !remap::stopped() {
         "Ponte instalada e funcionando. O Windows pede para reiniciar o PC para terminar a instalação do driver."
+    } else if stage == xbridge::Stage::Ready && xbridge::waiting_game() {
+        "Aguardando um jogo abrir."
     } else {
         bridge_note(&stage)
     };
