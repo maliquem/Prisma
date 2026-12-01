@@ -2167,6 +2167,36 @@ pub fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
+/// Desliga ou religa o mapeamento de controles e teclas sem perder os perfis carregados.
+pub fn set_enabled(on: bool) {
+    let was = ON.swap(on, Ordering::Relaxed);
+    if !on {
+        super::macros::stop_all();
+        let acts = {
+            let mut g = RUN.lock().unwrap();
+            if let Some(r) = g.as_mut() {
+                r.want = None;
+                set_keys(r);
+                r.engines.values_mut().flat_map(|e| e.0.release_all()).collect::<Vec<_>>()
+            } else {
+                super::keymap::sync(0);
+                Vec::new()
+            }
+        };
+        if !acts.is_empty() {
+            send(&acts);
+        }
+        if was {
+            super::pads::poke();
+        }
+    } else if !was {
+        if let Some(r) = RUN.lock().unwrap().as_mut() {
+            set_keys(r);
+        }
+        super::pads::poke();
+    }
+}
+
 /// Ligações que abrem e fecham o teclado do Prisma, como máscaras de botões (o botão com a
 /// combinação dele), no perfil em uso e nos perfis próprios de cada controle.
 pub fn keyboard_buttons() -> Vec<Buttons> {
@@ -3031,6 +3061,18 @@ mod tests {
             return;
         }
         panic!("só parou junto com a macro de outro controle");
+    }
+
+    #[test]
+    fn set_enabled_turns_engine_off_and_back_on() {
+        set_enabled(false);
+        assert!(!enabled());
+        assert!(!live());
+        configure(false, vec![]);
+        assert!(enabled());
+        set_enabled(false);
+        assert!(!enabled());
+        assert!(!live());
     }
 
     #[test]

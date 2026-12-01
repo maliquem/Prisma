@@ -3,8 +3,21 @@ use crate::app::{native_fps, ACT_RECORD, ACT_RECORD_FULL, ACT_SHOT};
 use crate::capture;
 use crate::capture::engine::bitrate;
 use crate::capture::mux::Codec;
+use crate::sys::reg;
 
 const GAP: f32 = 12.0;
+
+fn win_print_screen_on() -> bool {
+    reg::dword(reg::Hive::User, "Control Panel\\Keyboard", "PrintScreenKeyForSnippingEnabled") == Some(1)
+}
+
+fn disable_win_print_screen() -> bool {
+    reg::write_dword(reg::Hive::User, "Control Panel\\Keyboard", "PrintScreenKeyForSnippingEnabled", 0)
+}
+
+fn uses_print_screen(c: &crate::config::Config) -> bool {
+    [c.hk_shot, c.hk_shot_full, c.hk_shot_win, c.hk_shot_mon].iter().any(|h| h.vk == 0x2C)
+}
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header(ui, a, "Captura", "Tudo fica no seu PC. Nada é enviado.");
@@ -136,6 +149,19 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // Listas por último, para abrirem por cima do resto.
     let opt = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let win_prtsc = (uses_print_screen(&app.cfg) && win_print_screen_on())
+        || (cfg!(debug_assertions) && std::env::args().any(|a| a == "--test-prtsc"));
+    if win_prtsc {
+        ui.label(rect(col(1), fy, fw, 22.0), "Print Screen pelo Windows", WARN);
+        if ui.button("c-win-prtsc", rect(col(1), fy + 28.0, fw, 44.0), "Liberar Print Screen", false) {
+            if disable_win_print_screen() {
+                app.toast.info("Print Screen liberado do Windows");
+                app.register_hotkeys();
+            } else {
+                app.toast.info("Não consegui mudar a opção do Windows");
+            }
+        }
+    }
     let c = &mut app.cfg;
     let mut s = c.shot_hdr as usize;
     if ui.select("fmt", rect(col(0), fy + 28.0, fw, 44.0), &opt(&["PNG em SDR", "PNG e JPEG XR em HDR"]), &mut s) {

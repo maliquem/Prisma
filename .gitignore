@@ -5,3 +5,7 @@
 /reports
 /update-key.bin
 pad_trace.txt
+/rustrustup
+crates/*/Cargo.lock
+shader-hook/Cargo.lock
+tools/*/Cargo.lock

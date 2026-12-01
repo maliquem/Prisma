@@ -3593,3 +3593,8 @@ Vale em todos os PCs. Cada jogo pode ter o próprio número.	适用于所有电�
 A Steam sincroniza entre os PCs e o Prisma só guarda os backups. Restaurar desliga a nuvem do jogo até a Steam fechar.	Steam 在电脑之间同步，Prisma 只保存备份。还原会关闭该游戏的云同步，直到 Steam 关闭。
 A nuvem da Steam dos jogos com backup fica desligada, e o Prisma sincroniza o save antes de o jogo abrir.	已开启备份的游戏会关闭 Steam 云，Prisma 会在游戏启动前同步存档。
 Saves	存档
+Print Screen pelo Windows	Windows 占用了 Print Screen
+Liberar Print Screen	解除占用 Print Screen
+Print Screen liberado do Windows	已解除 Windows 对 Print Screen 的占用
+Não consegui mudar a opção do Windows	无法更改此 Windows 设置
+A função Backup está desligada	备份功能已关闭

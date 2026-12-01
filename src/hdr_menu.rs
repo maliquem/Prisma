@@ -154,7 +154,7 @@ impl HdrMenu {
         crate::sys::nav::set_menu(true);
     }
 
-    fn hide(&mut self) {
+    pub(crate) fn hide(&mut self) {
         if let (Some(l), Some(_)) = (&self.live, self.scanning.take()) {
             l.scan_set(0);
         }

@@ -3593,3 +3593,8 @@ Vale em todos os PCs. Cada jogo pode ter o próprio número.	Действует 
 A Steam sincroniza entre os PCs e o Prisma só guarda os backups. Restaurar desliga a nuvem do jogo até a Steam fechar.	Steam синхронизирует ПК, а Prisma только хранит копии. Восстановление отключает облако игры, пока Steam не закроется.
 A nuvem da Steam dos jogos com backup fica desligada, e o Prisma sincroniza o save antes de o jogo abrir.	Steam Cloud игр с копированием отключён, а Prisma синхронизирует сохранение до запуска игры.
 Saves	Сохранения
+Print Screen pelo Windows	Windows занял Print Screen
+Liberar Print Screen	Освободить Print Screen
+Print Screen liberado do Windows	Print Screen освобождён от Windows
+Não consegui mudar a opção do Windows	Не удалось изменить параметр Windows
+A função Backup está desligada	Функция резервного копирования отключена

@@ -119,6 +119,15 @@ static PASTE_HOOK: AtomicBool = AtomicBool::new(false);
 static PASTE_HELD: AtomicBool = AtomicBool::new(false);
 static DEL_HOOK: AtomicBool = AtomicBool::new(false);
 static DEL_HELD: AtomicBool = AtomicBool::new(false);
+/// Print Screen (VK_SNAPSHOT) nos atalhos de foto: no Windows 11 a Captura de Tela toma a tecla antes do RegisterHotKey.
+const SHOT_IDS: [i32; 4] = [HK_SHOT, HK_SHOT_FULL, HK_SHOT_WIN, HK_SHOT_MON];
+static SHOT_VK: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static SHOT_MODS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static SHOT_HELD: [AtomicBool; 4] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+
+fn needs_shot_hook(id: i32, hk: Hotkey) -> Option<usize> {
+    (hk.vk == VK_SNAPSHOT.0 as u32).then(|| SHOT_IDS.iter().position(|&x| x == id)).flatten()
+}
 
 fn apply_route(pid: u32, a: &crate::config::SndApp) -> bool {
     audio::set_route(pid, false, &a.output) && audio::set_route(pid, true, &a.input)
@@ -210,6 +219,26 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     let _ = PostMessageW(Some(hub), WM_HOTKEY, WPARAM(HK_FORCE as usize), LPARAM(0));
                 }
                 return LRESULT(1);
+            }
+        }
+        if !injected {
+            for i in 0..SHOT_IDS.len() {
+                let svk = SHOT_VK[i].load(Ordering::Relaxed);
+                if svk != 0 && vk == svk {
+                    let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
+                    if !press {
+                        // A Captura do Windows 11 dispara ao soltar o Print Screen: engolir o KEYUP também.
+                        if SHOT_HELD[i].swap(false, Ordering::Relaxed) {
+                            return LRESULT(1);
+                        }
+                    } else if held_mods() == SHOT_MODS[i].load(Ordering::Relaxed) {
+                        if !SHOT_HELD[i].swap(true, Ordering::Relaxed) {
+                            let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
+                            let _ = PostMessageW(Some(hub), WM_HOTKEY, WPARAM(SHOT_IDS[i] as usize), LPARAM(0));
+                        }
+                        return LRESULT(1);
+                    }
+                }
             }
         }
     }
@@ -630,8 +659,10 @@ pub fn start(background: bool) {
         let _ = ChangeWindowMessageFilterEx(hub, WM_COPYDATA, MSGFLT_ALLOW, None);
         let cfg = Config::load();
         // Gancho na pasta do carregador de mods: um Prisma novo leva o gancho novo (o mapa muda junto).
-        for g in cfg.hdr_games.iter().filter(|g| !g.mods.is_empty()) {
-            crate::sys::inject::put_native(&g.mods);
+        if crate::pages::is_on(&cfg, Page::Hdr) {
+            for g in cfg.hdr_games.iter().filter(|g| !g.mods.is_empty()) {
+                crate::sys::inject::put_native(&g.mods);
+            }
         }
         // Filtro de upscale que ficou ligado (o Prisma fechou com o jogo no Fullscreenizer): sem isso o motor
         // desenha por cima do jogo em janela na próxima vez.
@@ -1200,6 +1231,7 @@ pub fn start(background: bool) {
         let testing = std::env::args().any(|a| a.starts_with("--test-"));
         if !testing {
             SetTimer(Some(hub), TIMER_ROOM, 1000, None);
+            crate::link::set_backup_on(app.on(Page::Backup));
             if app.on(Page::Backup) {
                 crate::backup::start();
             }
@@ -1368,6 +1400,11 @@ impl App {
             // A versão de teste não pega o Alt+F4 do PC: ela roda junto com programas de verdade.
             #[cfg(debug_assertions)]
             if id == HK_FORCE && !std::env::args().any(|a| a.starts_with("--test-force-key=")) {
+                continue;
+            }
+            if let Some(slot) = needs_shot_hook(id, hk) {
+                SHOT_VK[slot].store(hk.vk, Ordering::Relaxed);
+                SHOT_MODS[slot].store(hk.mods, Ordering::Relaxed);
                 continue;
             }
             if !self.try_register(id, hk, norepeat) {
@@ -1695,6 +1732,10 @@ impl App {
     fn unhook_force_key(&mut self) {
         FORCE_VK.store(0, Ordering::Relaxed);
         SHADER_VK.store(0, Ordering::Relaxed);
+        for i in 0..SHOT_IDS.len() {
+            SHOT_VK[i].store(0, Ordering::Relaxed);
+            SHOT_HELD[i].store(false, Ordering::Relaxed);
+        }
         self.sync_hook();
     }
 
@@ -1713,7 +1754,8 @@ impl App {
         PASTE_HOOK.store(paste, Ordering::Relaxed);
         let del = self.cfg.del_key && self.on(Page::Copies);
         DEL_HOOK.store(del, Ordering::Relaxed);
-        let want = tm || paste || del || FORCE_VK.load(Ordering::Relaxed) != 0 || SHADER_VK.load(Ordering::Relaxed) != 0;
+        let shot = SHOT_VK.iter().any(|v| v.load(Ordering::Relaxed) != 0);
+        let want = tm || paste || del || shot || FORCE_VK.load(Ordering::Relaxed) != 0 || SHADER_VK.load(Ordering::Relaxed) != 0;
         if want && self.force_hook.is_none() {
             let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
             self.force_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(inst.into()), 0) }.ok();
@@ -2074,10 +2116,27 @@ impl App {
                 }
             }
             Page::Energy if on => self.apply_power_choice(),
+            Page::Energy => {
+                if self.cfg.power_auto && !self.cfg.plan_rest.is_empty() {
+                    let plan = self.cfg.plan_rest.clone();
+                    self.apply_plan(&plan);
+                }
+            }
+            Page::Fullscreen if !on => {
+                for p in self.full.restore_all() {
+                    crate::shader_profile::upscale_off(std::path::Path::new(&p));
+                }
+            }
+            Page::Controllers if !on => {
+                self.set_keyboard(false, None);
+                crate::sys::macros::stop_all();
+            }
+            Page::Hdr if !on => self.hdr_menu.hide(),
             Page::Share if on => share_start(),
             Page::Share => pages::share::shutdown(),
             // Desligada, nada sobe: o motor que já roda fica em pausa.
             Page::Backup => {
+                crate::link::set_backup_on(on);
                 if on {
                     crate::backup::start();
                 }
@@ -2562,6 +2621,9 @@ impl App {
     /// shaders (modo Por cima) desenha o filtro sobre a janela. Anti-cheat: nada, como nos shaders.
     fn fs_upscale(&self, path: &str, exe: &str, a: crate::sys::fullscreen::Applied) -> Option<&'static str> {
         use crate::shader_profile as sp;
+        if !self.on(Page::Shaders) {
+            return None;
+        }
         let kind = self.cfg.fs_apps.iter().find(|p| p.exe.eq_ignore_ascii_case(exe)).map_or(0, |p| p.kind);
         let key = &self.cfg.fs_filters[kind];
         sp::upscale_preset(key, a.native, a.monitor)?;
@@ -3370,6 +3432,9 @@ impl App {
             if let Some(n) = arg("--test-lang=").and_then(|v| v.parse().ok()) {
                 crate::i18n::set_lang(n);
             }
+            if arg("--test-page=").is_some() {
+                self.welcome = None;
+            }
             // `--test-page=share`: a página Compartilhar tela por cima das Novidades; `--test-en`: inglês.
             match arg("--test-page=").as_deref() {
                 Some("share") => self.page = Page::Share,
@@ -3803,10 +3868,18 @@ impl App {
             }
         }
         let fg_exe = self.fg_exe.clone();
-        self.usage.note(&self.snap.groups, &fg_exe, secs);
-        self.hdr_watch();
+        if self.on(Page::Optimize) {
+            self.usage.note(&self.snap.groups, &fg_exe, secs);
+        }
+        if self.on(Page::Hdr) {
+            self.hdr_watch();
+        }
 
-        let ev = self.detector.tick(&self.cfg, self.snap.cpu, self.snap.gpu.util, &self.snap.groups);
+        let ev = if self.on(Page::Capture) || self.on(Page::Energy) || self.on(Page::Optimize) || self.on(Page::Share) {
+            self.detector.tick(&self.cfg, self.snap.cpu, self.snap.gpu.util, &self.snap.groups)
+        } else {
+            Event::None
+        };
         match ev {
             Event::Enter { game } => {
                 if game.is_some() && self.cfg.replay_on && self.on(Page::Capture) {
@@ -3886,7 +3959,7 @@ impl App {
                 self.tm_check = None;
             }
         }
-        if self.last_save.elapsed().as_secs() > 300 {
+        if self.on(Page::Optimize) && self.last_save.elapsed().as_secs() > 300 {
             self.last_save = Instant::now();
             self.usage.save();
         }
@@ -3915,7 +3988,7 @@ impl App {
             }
         }
         let Some(p) = self.cfg.profile(exe).cloned() else { return };
-        if p.volume >= 0 {
+        if self.on(Page::Volume) && p.volume >= 0 {
             for s in audio::for_process(self.fg_pid) {
                 s.set_volume(p.volume as f32 / 100.0);
             }
@@ -3945,7 +4018,16 @@ impl App {
     /// Avisos dos controles, pelo aviso do próprio Prisma (como o do volume).
     fn pad_events(&mut self) {
         use crate::sys::pads::{Battery, Event, Link};
+        let pads_on = self.on(Page::Controllers);
         for e in crate::sys::pads::take_events() {
+            if !pads_on {
+                match e {
+                    Event::Nav(c) => self.pad_nav(c),
+                    Event::Menu(c) if self.on(Page::Hdr) => self.hdr_menu_pad(c),
+                    _ => {}
+                }
+                continue;
+            }
             if self.cfg.pad_speaker {
                 if let Some(c) = crate::sys::pad_sound::for_event(&e) {
                     crate::sys::pad_sound::play(c);
@@ -4133,6 +4215,7 @@ impl App {
     fn pad_action(&mut self, id: u8, pad: &str) -> Option<String> {
         let name = crate::sys::pads::list().into_iter().find(|p| p.key == pad);
         match id {
+            14 if !self.on(Page::Hdr) => return None,
             14 => {
                 // O Windows leva até alguns segundos para trocar a tela: fora da janela.
                 std::thread::spawn(|| {
@@ -4164,6 +4247,7 @@ impl App {
             }
             25 => return name.map(|p| format!("{}: {}", p.name, crate::pages::controllers::battery_label(&p))),
             28 => self.show_main(),
+            29..=31 if !self.on(Page::Energy) => return None,
             29..=31 => {
                 let plan = match id {
                     29 => String::new(),
@@ -4173,6 +4257,7 @@ impl App {
                 let ok = matches!(self.link_power(&plan), crate::link::Outcome::Done);
                 return Some(crate::i18n::tr(if ok { crate::sys::remap::ACTIONS[id as usize] } else { "O Windows não trocou o plano" }).into_owned());
             }
+            32 if !self.on(Page::Share) => return None,
             32 => {
                 #[cfg(feature = "stream")]
                 {
@@ -4190,6 +4275,7 @@ impl App {
                     }
                 }
             }
+            n if n >= crate::sys::remap::SOUND && !self.on(Page::Volume) => return None,
             n if n >= crate::sys::remap::SOUND => self.sound_default((n - crate::sys::remap::SOUND) as usize),
             n => match action_hotkey(n) {
                 0 => {}
@@ -4205,7 +4291,12 @@ impl App {
         crate::sys::pads::set_limits(self.cfg.pad_low, self.cfg.pad_jitter_ms);
         // Controles desligado: o Prisma ainda lê os controles para navegar nele mesmo, mas não mapeia nem abre o radial.
         let pads = self.on(Page::Controllers);
-        crate::sys::remap::configure(self.cfg.pad_map && pads, self.cfg.meter_games.iter().map(|g| g.exe.clone()).collect());
+        if pads {
+            crate::sys::remap::configure(self.cfg.pad_map, self.cfg.meter_games.iter().map(|g| g.exe.clone()).collect());
+        } else {
+            crate::sys::remap::set_enabled(false);
+            crate::sys::osk::close();
+        }
         crate::sys::remap::set_reopen_last(self.cfg.pad_reopen_last);
         crate::sys::remap::set_desktop(self.cfg.pad_desktop);
         crate::sys::remap::set_fixed(&self.cfg.pad_fixed);
@@ -4667,7 +4758,9 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     if a.on(Page::Copies) {
                         crate::pages::copies::tick(a);
                     }
-                    crate::pages::backup_saves::tick(a);
+                    if a.on(Page::Backup) {
+                        crate::pages::backup_saves::tick(a);
+                    }
                     if a.page == Page::Backup {
                         a.invalidate();
                     }
@@ -5682,6 +5775,18 @@ mod window_tests {
         // Segunda tela à esquerda, com coordenadas negativas.
         let (x, _, w, _) = centered(RECT { left: -1920, top: 0, right: 0, bottom: 1032 }, 1296, 859, 16);
         assert!(x >= -1920 && x + w <= 0);
+    }
+
+    #[test]
+    fn print_screen_uses_shot_hook_only_for_capture_hotkeys() {
+        let prtsc = Hotkey::new(0, VK_SNAPSHOT.0 as u32);
+        let alt_prtsc = Hotkey::new(MOD_ALT, VK_SNAPSHOT.0 as u32);
+        assert_eq!(needs_shot_hook(HK_SHOT, prtsc), Some(0));
+        assert_eq!(needs_shot_hook(HK_SHOT_FULL, prtsc), Some(1));
+        assert_eq!(needs_shot_hook(HK_SHOT_WIN, alt_prtsc), Some(2));
+        assert_eq!(needs_shot_hook(HK_SHOT_MON, prtsc), Some(3));
+        assert_eq!(needs_shot_hook(HK_SHOT, Hotkey::new(3, 0x41)), None);
+        assert_eq!(needs_shot_hook(HK_FULL, prtsc), None);
     }
 }
 

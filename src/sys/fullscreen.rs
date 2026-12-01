@@ -266,6 +266,15 @@ impl Fullscreenizer {
         });
         gone
     }
+
+    /// Devolve todas as janelas já mexidas ao tamanho normal (ao desligar a função).
+    pub fn restore_all(&mut self) -> Vec<String> {
+        let items: Vec<(isize, String)> = self.saved.iter().map(|(&h, s)| (h, s.path.clone())).collect();
+        for (h, _) in &items {
+            self.restore(HWND(*h as *mut _));
+        }
+        items.into_iter().filter_map(|(_, p)| (!p.is_empty()).then_some(p)).collect()
+    }
 }
 
 /// True quando a janela cobre o monitor inteiro, com ou sem bordas.

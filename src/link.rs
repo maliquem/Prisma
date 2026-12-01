@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -183,6 +184,25 @@ static QUEUE: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 
 /// Avisos para o launcher que pediu `Watch` (`options_changed`).
 static EVENTS: OnceLock<SyncSender<Reply>> = OnceLock::new();
+static BACKUP_ON: AtomicBool = AtomicBool::new(true);
+
+pub fn set_backup_on(on: bool) {
+    BACKUP_ON.store(on, Ordering::Relaxed);
+}
+
+fn is_save_request(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::SaveBackup { .. }
+            | Request::SaveSync { .. }
+            | Request::SaveRestore { .. }
+            | Request::SaveSlotEdit { .. }
+            | Request::SaveDownload { .. }
+            | Request::SaveSlots { .. }
+            | Request::SaveConfig { .. }
+            | Request::SaveStatus { .. }
+    )
+}
 
 /// Jogos abertos pelo launcher (`GameStarted`): o processo e o nome que o launcher mostra.
 static GAMES: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
@@ -311,8 +331,16 @@ fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, ended: fn()) {
                 return Some(Reply::Done);
             }
             // Saves: o trabalho com o Drive roda na thread dos saves; a janela não entra.
-            if let Some(r) = crate::backup::saves::answer(&req) {
-                return Some(r);
+            if is_save_request(&req) {
+                if !BACKUP_ON.load(Ordering::Relaxed) {
+                    return Some(Reply::Failed {
+                        code: code::NOT_SUPPORTED.into(),
+                        reason: crate::i18n::tr("A função Backup está desligada").into_owned(),
+                    });
+                }
+                if let Some(r) = crate::backup::saves::answer(&req) {
+                    return Some(r);
+                }
             }
             let wait = wait_of(&req);
             let (tx, rx) = sync_channel(1);

@@ -1190,7 +1190,9 @@ impl Meter {
                 cfg.save();
             }
         }
-        self.apply_game_plan(listed.as_ref());
+        if crate::pages::is_on(cfg, crate::pages::Page::Energy) {
+            self.apply_game_plan(listed.as_ref());
+        }
         self.session.opened = listed.as_ref().and_then(|g| driver_limit(g, 1));
         self.session.opened_preset = listed.as_ref().map_or(0, |g| g.preset);
         let hdr_wanted = match listed.as_ref().map_or(0, |g| g.hdr) {
@@ -1202,7 +1204,7 @@ impl Meter {
                 _ => false,
             },
         };
-        if hdr_wanted {
+        if hdr_wanted && crate::pages::is_on(cfg, crate::pages::Page::Hdr) {
             if let Some((adapter, output, on)) = hdr::hdr_output() {
                 if !on && hdr::set_hdr(adapter, output, true) {
                     self.hdr_before = Some(false);
