@@ -43,8 +43,10 @@ mod imp {
     use windows::Win32::Security::Cryptography::*;
 
     use super::{InviteInfo, P2pSnapshot, PeerInfo};
-    use crate::reminders::{apply_remote_doc, invalidate_ui, is_active, my_pc_name, reminders_dir, sync_doc_copy, SyncDoc};
+    use crate::reminders::{apply_remote_doc, invalidate_ui, is_active, mark_sync_settled, my_pc_name, reminders_dir, sync_doc_copy, SyncDoc};
     use crate::stream::{code, unix_now};
+
+    static PEERS_LOCK: Mutex<()> = Mutex::new(());
 
     const ALPN_SYNC: &[u8] = b"prisma/lembretes/1";
     const ALPN_PAIR: &[u8] = b"prisma/lembretes-pair/1";
@@ -160,7 +162,7 @@ mod imp {
         reminders_dir().join("pares.tsv")
     }
 
-    fn load_peers() -> Vec<Peer> {
+    fn load_peers_unlocked() -> Vec<Peer> {
         let Ok(txt) = std::fs::read_to_string(peers_path()) else {
             return Vec::new();
         };
@@ -175,7 +177,12 @@ mod imp {
             .collect()
     }
 
-    fn save_peers(list: &[Peer]) -> io::Result<()> {
+    fn load_peers() -> Vec<Peer> {
+        let _g = PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_peers_unlocked()
+    }
+
+    fn save_peers_unlocked(list: &[Peer]) -> io::Result<()> {
         let dir = reminders_dir();
         std::fs::create_dir_all(&dir)?;
         let mut s = String::from("# PCs pareados no Lembretes (id, nome)\n");
@@ -186,14 +193,17 @@ mod imp {
     }
 
     fn remember_peer(id: EndpointId, name: &str) {
-        let mut list = load_peers();
-        let name = clean_name(name);
-        if let Some(p) = list.iter_mut().find(|p| p.id == id) {
-            p.name = name;
-        } else {
-            list.push(Peer { id, name });
+        {
+            let _g = PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut list = load_peers_unlocked();
+            let name = clean_name(name);
+            if let Some(p) = list.iter_mut().find(|p| p.id == id) {
+                p.name = name;
+            } else {
+                list.push(Peer { id, name });
+            }
+            let _ = save_peers_unlocked(&list);
         }
-        let _ = save_peers(&list);
         invalidate_ui();
     }
 
@@ -250,9 +260,12 @@ mod imp {
 
     pub fn remove_peer(id_hex: &str) {
         if let Some(id) = id_from_hex(id_hex) {
-            let mut list = load_peers();
-            list.retain(|p| p.id != id);
-            let _ = save_peers(&list);
+            {
+                let _g = PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut list = load_peers_unlocked();
+                list.retain(|p| p.id != id);
+                let _ = save_peers_unlocked(&list);
+            }
             state().lock().unwrap_or_else(|e| e.into_inner()).online.remove(&id);
             invalidate_ui();
         }
@@ -341,7 +354,7 @@ mod imp {
                         Cmd::KickSync => kick_now = true,
                         Cmd::MakeInvite => {
                             let ep_c = ep.clone();
-                            make_invite(ep_c);
+                            tokio::spawn(make_invite_async(ep_c));
                         }
                         Cmd::PairCode(raw) => {
                             let ep_c = ep.clone();
@@ -376,10 +389,12 @@ mod imp {
         invalidate_ui();
     }
 
-    fn make_invite(ep: Endpoint) {
+    async fn make_invite_async(ep: Endpoint) {
         let shown = code::new_code();
         let norm = code::normalize(&shown).unwrap_or_default();
-        let root = code::stretch(&norm);
+        let Ok(root) = tokio::task::spawn_blocking(move || code::stretch(&norm)).await else {
+            return;
+        };
         let secret = code::secret(&root);
         let until = unix_now() + INVITE_SECS;
         {
@@ -396,23 +411,22 @@ mod imp {
         }
         invalidate_ui();
         let addr = ep.addr();
-        tokio::spawn(async move {
-            let n = code::publish(&root, &addr, until).await;
-            let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(inv) = &mut g.invite {
-                if inv.secret == secret {
-                    inv.published = Some(n > 0);
-                }
+        let n = code::publish(&root, &addr, until).await;
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inv) = &mut g.invite {
+            if inv.secret == secret {
+                inv.published = Some(n > 0);
             }
-            drop(g);
-            invalidate_ui();
-        });
+        }
+        drop(g);
+        invalidate_ui();
     }
 
     async fn run_pair_client(ep: Endpoint, raw: String) {
         let res: Result<String, String> = async {
             let norm = code::normalize(&raw).ok_or_else(|| "Código inválido (use 8 letras/números, ex.: K7M2-QX9P)".to_string())?;
-            let root = code::stretch(&norm);
+            let norm_c = norm.clone();
+            let root = tokio::task::spawn_blocking(move || code::stretch(&norm_c)).await.map_err(|e| e.to_string())?;
             let addr = code::resolve(&root)
                 .await
                 .map_err(|e| crate::i18n::tr("Não achei o PC ({})").replace("{}", &e.to_string()))?;
@@ -569,6 +583,7 @@ mod imp {
     async fn sync_all_peers(ep: &Endpoint) {
         let peers = load_peers();
         if peers.is_empty() {
+            mark_sync_settled();
             return;
         }
         let (local_doc, _) = sync_doc_copy();
@@ -609,6 +624,7 @@ mod imp {
                 changed_status = true;
             }
         }
+        mark_sync_settled();
         if changed_status {
             invalidate_ui();
         }

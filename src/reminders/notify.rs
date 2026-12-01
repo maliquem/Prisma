@@ -125,18 +125,89 @@ fn card_width(style: NotifStyle) -> f32 {
     }
 }
 
-/// Calcula altura necessária do cartão na largura do estilo escolhido.
-pub fn card_size(p: &NotifPayload) -> (f32, f32) {
-    let w = card_width(p.style);
-    let inner_w = w - 34.0;
-    let title_h = measure(&p.title, 14.5, Weight::Semibold, Some((inner_w - 110.0).max(120.0))).1.max(22.0);
-    let body_h = if p.body.trim().is_empty() {
+struct CardLayout {
+    w: f32,
+    h: f32,
+    badge_text: String,
+    badge_w: f32,
+    title_text: String,
+    title_w: f32,
+    title_h: f32,
+    body_h: f32,
+    trig_raw: Option<&'static str>,
+    bw: f32,
+    snooze_lbl: String,
+    sw: f32,
+    ok_raw: &'static str,
+    ow: f32,
+    two_rows: bool,
+}
+
+fn card_layout(w: f32, p: &NotifPayload) -> CardLayout {
+    let pad_l = 18.0;
+    let pad_r = 14.0;
+    let inner_w = w - pad_l - pad_r;
+    let badge_text = if p.fse_priority {
+        tr("{} · FSE").replace("{}", &tr(p.importance.label()))
+    } else if !p.kind.trim().is_empty() {
+        tr(p.kind.trim()).into_owned()
+    } else {
+        tr(p.importance.label()).into_owned()
+    };
+    let badge_w = (measure_raw(&badge_text, 11.5, Weight::Semibold) + 16.0).min(130.0);
+    let title_w = (inner_w - badge_w - 28.0).max(90.0);
+    let title_text = if p.style == NotifStyle::Aggressive { format!("⚠ {}", p.title) } else { p.title.clone() };
+    let title_h = measure_raw_box(&title_text, 14.5, Weight::Semibold, Some(title_w)).1.max(22.0);
+    let body_trimmed = p.body.trim();
+    let body_h = if body_trimmed.is_empty() {
         0.0
     } else {
-        measure(p.body.trim(), 13.0, Weight::Regular, Some(inner_w)).1 + 8.0
+        measure_raw_box(body_trimmed, 13.0, Weight::Regular, Some(inner_w)).1 + 2.0
     };
-    let h = (14.0 + title_h + 6.0 + body_h + 12.0 + 32.0 + 14.0).max(96.0);
-    (w, h)
+    let trig_raw = match p.trigger.kind {
+        TriggerKind::Url if p.trigger.mode == TriggerMode::Button => Some("Abrir link ↗"),
+        TriggerKind::App if p.trigger.mode == TriggerMode::Button => Some("Abrir programa ↗"),
+        _ => None,
+    };
+    let bw = trig_raw.map_or(0.0, |tl| (measure_raw(&tr(tl), 12.5, Weight::Semibold) + 22.0).min(148.0));
+    let snooze_lbl = tr("Adiar {} min").replace("{}", &p.snooze_mins.max(1).to_string());
+    let sw = (measure_raw(&snooze_lbl, 12.5, Weight::Regular) + 22.0).min(132.0);
+    let ok_raw = if p.style == NotifStyle::Aggressive {
+        "Confirmar ✓"
+    } else if p.style == NotifStyle::Subtle {
+        "OK"
+    } else {
+        "Concluir"
+    };
+    let ow = (measure_raw(&tr(ok_raw), 12.5, Weight::Semibold) + 24.0).clamp(64.0, 126.0);
+    let needed_single = if trig_raw.is_some() { bw + 8.0 + sw + 8.0 + ow } else { sw + 8.0 + ow };
+    let two_rows = needed_single > inner_w;
+    let body_step = if body_h > 0.0 { body_h + 10.0 } else { 4.0 };
+    let btns_h = if two_rows { 66.0 } else { 30.0 };
+    let h = (12.0 + title_h + 6.0 + body_step + btns_h + 12.0).max(96.0);
+    CardLayout {
+        w,
+        h,
+        badge_text,
+        badge_w,
+        title_text,
+        title_w,
+        title_h,
+        body_h,
+        trig_raw,
+        bw,
+        snooze_lbl,
+        sw,
+        ok_raw,
+        ow,
+        two_rows,
+    }
+}
+
+/// Calcula altura necessária do cartão na largura do estilo escolhido.
+pub fn card_size(p: &NotifPayload) -> (f32, f32) {
+    let m = card_layout(card_width(p.style), p);
+    (m.w, m.h)
 }
 
 /// Desenha uma notificação no `Canvas`; quando `ui` é `Some`, torna os botões interativos e devolve
@@ -153,46 +224,35 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload
     // Faixa colorida à esquerda (4 px dentro da borda arredondada).
     c.round(rect(r.x + 1.0, r.y + 6.0, 4.0, (r.h - 12.0).max(12.0)), 2.0, stripe_col);
 
+    let m = card_layout(r.w, p);
     let pad_l = 18.0;
     let pad_r = 14.0;
     let inner_w = r.w - pad_l - pad_r;
     let mut act = None;
 
     let close_r = rect(r.right() - 30.0, r.y + 10.0, 20.0, 20.0);
-    let badge_text = if p.fse_priority {
-        tr("{} · FSE").replace("{}", &tr(p.importance.label()))
-    } else if !p.kind.trim().is_empty() {
-        tr(p.kind.trim()).into_owned()
-    } else {
-        tr(p.importance.label()).into_owned()
-    };
-    let badge_w = (measure_raw(&badge_text, 11.5, Weight::Semibold) + 16.0).min(130.0);
-    let title_w = (inner_w - badge_w - 28.0).max(90.0);
-    let title_text = if p.style == NotifStyle::Aggressive { format!("⚠ {}", p.title) } else { p.title.clone() };
-    let title_h = measure(&title_text, 14.5, Weight::Semibold, Some(title_w)).1.max(22.0);
-
-    c.text_wrap_raw(rect(r.x + pad_l, r.y + 12.0, title_w, title_h), &title_text, 14.5, TEXT, Weight::Semibold);
+    c.text_wrap_raw(rect(r.x + pad_l, r.y + 12.0, m.title_w, m.title_h), &m.title_text, 14.5, TEXT, Weight::Semibold);
     let badge_col = match p.importance {
         Importance::Low => MUTED,
         Importance::Normal => ACCENT,
         Importance::High => WARN,
         Importance::Max => REC,
     };
-    let badge_r = rect(close_r.x - badge_w - 6.0, r.y + 11.0, badge_w, 22.0);
+    let badge_r = rect(close_r.x - m.badge_w - 6.0, r.y + 11.0, m.badge_w, 22.0);
     c.round(badge_r, 11.0, badge_col.alpha(0.16));
     c.round_line(badge_r, 11.0, badge_col.alpha(0.55), 1.0);
-    c.text_fit_raw(badge_r.inset_xy(6.0, 0.0), &badge_text, 11.5, badge_col, Align::Center, Weight::Semibold);
+    c.text_fit_raw(badge_r.inset_xy(6.0, 0.0), &m.badge_text, 11.5, badge_col, Align::Center, Weight::Semibold);
 
-    let mut y = r.y + 12.0 + title_h + 6.0;
-    if !p.body.trim().is_empty() {
-        let bh = measure(p.body.trim(), 13.0, Weight::Regular, Some(inner_w)).1;
-        c.text_wrap_raw(rect(r.x + pad_l, y, inner_w, bh + 2.0), p.body.trim(), 13.0, TEXT2, Weight::Regular);
-        y += bh + 10.0;
+    let mut y = r.y + 12.0 + m.title_h + 6.0;
+    if m.body_h > 0.0 {
+        c.text_wrap_raw(rect(r.x + pad_l, y, inner_w, m.body_h), p.body.trim(), 13.0, TEXT2, Weight::Regular);
+        y += m.body_h + 10.0;
     } else {
         y += 4.0;
     }
 
-    let by = (r.bottom() - 42.0).max(y);
+    let btns_total = if m.two_rows { 66.0 } else { 30.0 };
+    let by = (r.bottom() - 12.0 - btns_total).max(y);
     let mut u = ui.map(|s| Ui::begin(c, s));
     if let Some(u) = u.as_mut() {
         if u.is_hover(close_r) {
@@ -207,15 +267,8 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload
     }
 
     let mut bx = r.x + pad_l;
-    let trig_label = match p.trigger.kind {
-        TriggerKind::Url if p.trigger.mode == TriggerMode::Button => Some("Abrir link ↗"),
-        TriggerKind::App if p.trigger.mode == TriggerMode::Button => Some("Abrir programa ↗"),
-        _ => None,
-    };
-    if let Some(tl) = trig_label {
-        let ttxt = tr(tl);
-        let bw = (measure_raw(&ttxt, 12.5, Weight::Semibold) + 22.0).min(140.0);
-        let br = rect(bx, by, bw, 30.0);
+    if let Some(tl) = m.trig_raw {
+        let br = rect(bx, by, m.bw.min(inner_w), 30.0);
         if let Some(u) = u.as_mut() {
             if u.button("notif-trig", br, tl, true) {
                 act = Some(NotifAction::Trigger);
@@ -224,40 +277,37 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload
             c.round(br, 8.0, ACCENT);
             c.text_fit(br.inset_xy(6.0, 0.0), tl, 12.5, ON_ACCENT, Align::Center, Weight::Semibold);
         }
-        bx += bw + 8.0;
+        bx += br.w + 8.0;
     }
 
-    let snooze_lbl = tr("Adiar {} min").replace("{}", &p.snooze_mins.max(1).to_string());
-    let sw = (measure_raw(&snooze_lbl, 12.5, Weight::Regular) + 22.0).min(126.0);
-    let sr = rect(bx, by, sw, 30.0);
+    let sr = rect(bx, by, m.sw.min((r.right() - pad_r - bx).max(60.0)), 30.0);
     if let Some(u) = u.as_mut() {
-        if u.button("notif-snooze", sr, &snooze_lbl, false) {
+        if u.button("notif-snooze", sr, &m.snooze_lbl, false) {
             act = Some(NotifAction::Snooze(p.snooze_mins.max(1)));
         }
     } else {
         c.round_line(sr, 8.0, BORDER2, 1.0);
-        c.text_fit_raw(sr.inset_xy(6.0, 0.0), &snooze_lbl, 12.5, TEXT, Align::Center, Weight::Regular);
+        c.text_fit_raw(sr.inset_xy(6.0, 0.0), &m.snooze_lbl, 12.5, TEXT, Align::Center, Weight::Regular);
     }
 
-    let ok_raw = if p.style == NotifStyle::Aggressive { "Confirmar ✓" } else if p.style == NotifStyle::Subtle { "OK" } else { "Concluir" };
-    let ok_lbl = tr(ok_raw);
-    let ow = (measure_raw(&ok_lbl, 12.5, Weight::Semibold) + 24.0).clamp(64.0, 120.0);
-    let or = rect(r.right() - pad_r - ow, by, ow, 30.0);
-    let ok_primary = trig_label.is_none();
+    let ok_y = if m.two_rows { by + 36.0 } else { by };
+    let or = rect(r.right() - pad_r - m.ow, ok_y, m.ow, 30.0);
+    let ok_primary = m.trig_raw.is_none();
     if let Some(u) = u.as_mut() {
-        if u.button("notif-ok", or, ok_raw, ok_primary) {
+        if u.button("notif-ok", or, m.ok_raw, ok_primary) {
             act = Some(NotifAction::Confirm);
         }
     } else if ok_primary {
         c.round(or, 8.0, ACCENT);
-        c.text_fit(or.inset_xy(6.0, 0.0), ok_raw, 12.5, ON_ACCENT, Align::Center, Weight::Semibold);
+        c.text_fit(or.inset_xy(6.0, 0.0), m.ok_raw, 12.5, ON_ACCENT, Align::Center, Weight::Semibold);
     } else {
         c.round_line(or, 8.0, BORDER2, 1.0);
-        c.text_fit(or.inset_xy(6.0, 0.0), ok_raw, 12.5, TEXT, Align::Center, Weight::Semibold);
+        c.text_fit(or.inset_xy(6.0, 0.0), m.ok_raw, 12.5, TEXT, Align::Center, Weight::Semibold);
     }
 
-    if p.telegram_sent && bx + sw + 8.0 + 74.0 < or.x {
-        let tg_r = rect(or.x - 82.0, by + 4.0, 74.0, 22.0);
+    let tg_left_limit = if m.two_rows { r.x + pad_l } else { sr.right() + 8.0 };
+    if p.telegram_sent && tg_left_limit + 74.0 + 8.0 <= or.x {
+        let tg_r = rect(or.x - 82.0, ok_y + 4.0, 74.0, 22.0);
         c.round(tg_r, 11.0, ACCENT.alpha(0.14));
         c.text_fit(tg_r.inset_xy(4.0, 0.0), "Telegram ✓", 11.0, ACCENT, Align::Center, Weight::Semibold);
     }
@@ -505,5 +555,17 @@ mod tests {
         let (ws, hs) = card_size(&short);
         let (wl, hl) = card_size(&long);
         assert!(ws < wl && hs < hl);
+
+        // Subtle estreito (340 px) com gatilho + título comprido: ativa 2 linhas sem cortar nem sobrepor botões.
+        let mut subtle_trig = short.clone();
+        subtle_trig.title = "Título comprido em duas linhas no modo discreto para validar altura".into();
+        subtle_trig.trigger = Trigger { kind: TriggerKind::App, mode: TriggerMode::Button, value: r"C:\Windows\System32\notepad.exe".into() };
+        let m = card_layout(ws, &subtle_trig);
+        let inner_w = ws - 32.0;
+        if !m.two_rows {
+            assert!(m.bw + 8.0 + m.sw + 8.0 + m.ow <= inner_w + 0.5);
+        } else {
+            assert!(m.h >= 12.0 + m.title_h + 6.0 + 4.0 + 66.0 + 12.0);
+        }
     }
 }

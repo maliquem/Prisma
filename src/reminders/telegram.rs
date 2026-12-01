@@ -193,6 +193,7 @@ mod tests {
             trigger: super::super::Trigger { kind: TriggerKind::Url, mode: super::super::TriggerMode::Button, value: "https://exemplo.com?a=1&b=2".into() },
             telegram: true,
             fse: false,
+            fse_override: None,
             updated_at: 1,
             updated_by: "pc".into(),
         };

@@ -4864,6 +4864,7 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                         crate::pages::updates::tick(a);
                     }
                     if a.on(Page::Reminders) {
+                        crate::reminders::notify::drain_closed();
                         crate::reminders::tick(&mut a.toast);
                         if a.page == Page::Reminders && a.rm.rev != crate::reminders::revision() {
                             a.invalidate();
@@ -5077,7 +5078,7 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             LRESULT(0)
         }
         WM_PICK_REMINDER => {
-            if let Some(path) = capture::choose_exe(h) {
+            if let Some(path) = capture::choose_program(h) {
                 with(|a| {
                     crate::pages::reminders::picked_exe(a, &path);
                     a.invalidate();
@@ -5091,6 +5092,7 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 if a.on(Page::Reminders) {
                     crate::reminders::tick(&mut a.toast);
                 }
+                crate::reminders::notify::drain_closed();
                 if a.page == Page::Reminders {
                     a.invalidate();
                 }

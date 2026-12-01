@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{FILETIME, HWND, SYSTEMTIME};
@@ -156,8 +157,11 @@ impl Repeat {
 
 fn step_after(now_utc: i64, anchor_utc: i64, step_secs: i64) -> i64 {
     let diff = now_utc - anchor_utc;
-    let k = if diff < 0 { 0 } else { diff / step_secs + 1 };
-    anchor_utc + k.max(1) * step_secs
+    if diff < 0 {
+        return anchor_utc;
+    }
+    let k = diff / step_secs + 1;
+    anchor_utc + k * step_secs
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -382,6 +386,9 @@ pub struct Reminder {
     pub telegram: bool,
     /// Tentativa explícita de sobrepor Fullscreen Exclusivo (FSE), desligada por padrão nos níveis menores.
     pub fse: bool,
+    /// Sobrescrita explícita por lembrete (`Some(false)` desliga FSE mesmo com a regra da importância ligada).
+    #[serde(default)]
+    pub fse_override: Option<bool>,
     pub updated_at: u64,
     pub updated_by: String,
 }
@@ -477,6 +484,9 @@ impl RemindersState {
     }
 
     pub fn effective_fse(&self, r: &Reminder) -> bool {
+        if let Some(ov) = r.fse_override {
+            return ov;
+        }
         r.fse || self.rule_for(r).fse_priority
     }
 
@@ -710,9 +720,20 @@ pub fn execute_trigger(t: &Trigger) -> Result<&'static str, &'static str> {
             let (exe, args) = parse_app_cmd(&t.value)?;
             let exe_s = exe.display().to_string();
             let dir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let ext = exe.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             let ok = if crate::startup::is_elevated() {
                 use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
-                crate::sys::quick::run_as_user(&exe_s, &args, &dir, CREATE_NEW_CONSOLE)
+                if matches!(ext.as_str(), "bat" | "cmd") {
+                    let cmd_exe = crate::sys::system_tool("cmd");
+                    let cmd_args = if args.is_empty() {
+                        format!("/c \"{exe_s}\"")
+                    } else {
+                        format!("/c \"\"{exe_s}\" {args}\"")
+                    };
+                    crate::sys::quick::run_as_user(&cmd_exe.display().to_string(), &cmd_args, &dir, CREATE_NEW_CONSOLE)
+                } else {
+                    crate::sys::quick::run_as_user(&exe_s, &args, &dir, CREATE_NEW_CONSOLE)
+                }
             } else {
                 use std::os::windows::process::CommandExt;
                 let mut cmd = std::process::Command::new(&exe);
@@ -785,9 +806,35 @@ pub fn merge_sync_doc(local: &mut SyncDoc, remote: &SyncDoc, history_limit: usiz
 
     let mut rems: BTreeMap<String, Reminder> = BTreeMap::new();
     for r in local.reminders.iter().chain(&remote.reminders) {
-        let replace = rems.get(&r.id).is_none_or(|cur| (r.updated_at, &r.updated_by) > (cur.updated_at, &cur.updated_by));
-        if replace {
-            rems.insert(r.id.clone(), r.clone());
+        match rems.get_mut(&r.id) {
+            None => {
+                rems.insert(r.id.clone(), r.clone());
+            }
+            Some(cur) => {
+                let ord = (r.updated_at, &r.updated_by).cmp(&(cur.updated_at, &cur.updated_by));
+                if ord.is_gt() {
+                    *cur = r.clone();
+                } else if ord.is_eq() {
+                    // Sem edição humana divergente: converge slots operacionais monotonicamente.
+                    cur.last_ack_slot = match (cur.last_ack_slot, r.last_ack_slot) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let take_r_slot = r.last_fired_slot > cur.last_fired_slot;
+                    cur.last_fired_slot = match (cur.last_fired_slot, r.last_fired_slot) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if cur.repeat.is_recurring() {
+                        cur.due_utc = cur.due_utc.max(r.due_utc);
+                    } else if take_r_slot {
+                        cur.due_utc = r.due_utc;
+                    }
+                    if take_r_slot {
+                        cur.snoozed_until_utc = r.snoozed_until_utc;
+                    }
+                }
+            }
         }
     }
 
@@ -891,7 +938,9 @@ struct SyncStatus {
 struct Engine {
     state: RemindersState,
     hub: isize,
-    dirty_sync: bool,
+    local_gen: u64,
+    start_utc: i64,
+    boot_sync_grace_until: Option<Instant>,
     sync_status: SyncStatus,
     pending_actions: Vec<PendingNotifAction>,
     active_fired: HashMap<String, i64>,
@@ -906,7 +955,9 @@ fn engine() -> &'static Mutex<Engine> {
         Mutex::new(Engine {
             state: load_state(),
             hub: 0,
-            dirty_sync: false,
+            local_gen: 1,
+            start_utc: 0,
+            boot_sync_grace_until: None,
             sync_status: SyncStatus::default(),
             pending_actions: Vec::new(),
             active_fired: HashMap::new(),
@@ -924,9 +975,16 @@ pub fn is_active() -> bool {
 
 pub fn start(hub: HWND) {
     let was = ACTIVE.swap(true, Ordering::Relaxed);
+    let now_s = utc_now_secs();
     let (drive_on, p2p_on) = {
         let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
         g.hub = hub.0 as isize;
+        g.start_utc = now_s;
+        g.boot_sync_grace_until = if g.state.drive_sync || g.state.p2p_sync {
+            Some(Instant::now() + Duration::from_secs(8))
+        } else {
+            None
+        };
         (g.state.drive_sync, g.state.p2p_sync)
     };
     if !was {
@@ -966,9 +1024,29 @@ pub fn snapshot() -> RemindersState {
     engine().lock().unwrap_or_else(|e| e.into_inner()).state.clone()
 }
 
+#[cfg(feature = "stream")]
 pub fn sync_doc_copy() -> (SyncDoc, usize) {
     let g = engine().lock().unwrap_or_else(|e| e.into_inner());
     (g.state.doc.clone(), g.state.history_limit as usize)
+}
+
+pub fn sync_doc_with_gen() -> (SyncDoc, usize, u64) {
+    let g = engine().lock().unwrap_or_else(|e| e.into_inner());
+    (g.state.doc.clone(), g.state.history_limit as usize, g.local_gen)
+}
+
+pub fn local_gen() -> u64 {
+    engine().lock().unwrap_or_else(|e| e.into_inner()).local_gen
+}
+
+pub fn mark_sync_settled() {
+    let had_grace = {
+        let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
+        g.boot_sync_grace_until.take().is_some()
+    };
+    if had_grace {
+        invalidate_ui();
+    }
 }
 
 pub fn drive_status() -> (bool, Option<String>, u64) {
@@ -998,29 +1076,37 @@ pub fn set_telegram_status(ok: bool, msg: String) {
 }
 
 pub fn mutate<R>(f: impl FnOnce(&mut RemindersState) -> R) -> R {
-    let (res, drive_on, p2p_on) = {
+    let (res, doc_changed, drive_on, p2p_on) = {
         let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
+        let before_doc = g.state.doc.clone();
         let res = f(&mut g.state);
         g.state.history_limit = g.state.history_limit.clamp(HIST_MIN, HIST_MAX);
         let lim = g.state.history_limit as usize;
         if g.state.doc.history.len() > lim {
             g.state.doc.history.truncate(lim);
         }
+        let doc_changed = g.state.doc != before_doc;
+        if doc_changed {
+            g.local_gen = g.local_gen.wrapping_add(1);
+        }
         save_state(&g.state);
-        g.dirty_sync = true;
-        (res, g.state.drive_sync, g.state.p2p_sync)
+        (res, doc_changed, g.state.drive_sync, g.state.p2p_sync)
     };
     REV.fetch_add(1, Ordering::Relaxed);
     if ACTIVE.load(Ordering::Relaxed) {
         if drive_on {
             sync_drive::start();
-            sync_drive::kick();
+            if doc_changed {
+                sync_drive::kick();
+            }
         } else {
             sync_drive::stop();
         }
         if p2p_on {
             p2p::start();
-            p2p::kick();
+            if doc_changed {
+                p2p::kick();
+            }
         } else {
             p2p::stop();
         }
@@ -1098,6 +1184,9 @@ pub fn reschedule_from_history(entry: &HistoryEntry, plus_secs: i64) -> String {
         if let Some(r) = s.doc.reminders.iter_mut().find(|x| x.id == entry.reminder_id) {
             r.enabled = true;
             r.snoozed_until_utc = Some(target);
+            if !r.repeat.is_recurring() {
+                r.due_utc = target;
+            }
             r.updated_at = now_ms;
             r.updated_by = dev;
             return r.id.clone();
@@ -1118,6 +1207,7 @@ pub fn reschedule_from_history(entry: &HistoryEntry, plus_secs: i64) -> String {
             trigger: Trigger::default(),
             telegram: false,
             fse: entry.importance == Importance::Max,
+            fse_override: None,
             updated_at: now_ms,
             updated_by: dev,
         });
@@ -1136,9 +1226,11 @@ pub fn push_notif_action(reminder_id: String, fired_slot: i64, action: NotifActi
 pub fn apply_remote_doc(remote: &SyncDoc) -> bool {
     let (changed, to_close) = {
         let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
+        g.boot_sync_grace_until = None;
         let lim = g.state.history_limit as usize;
         let changed = merge_sync_doc(&mut g.state.doc, remote, lim);
         if changed {
+            g.local_gen = g.local_gen.wrapping_add(1);
             save_state(&g.state);
         }
         let mut close = Vec::new();
@@ -1222,7 +1314,11 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
     let mut jobs = Vec::new();
     let (drive_on, p2p_on, chat_id) = {
         let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
-        let dev = g.state.device_id.clone();
+        let grace_active = g.boot_sync_grace_until.is_some_and(|t| Instant::now() < t);
+        if !grace_active {
+            g.boot_sync_grace_until = None;
+        }
+        let start_utc = g.start_utc;
         let snooze_mins = g.state.snooze_mins.max(1);
         let lim = g.state.history_limit as usize;
         let chat = g.state.telegram_chat_id.trim().to_string();
@@ -1235,26 +1331,21 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
                 continue;
             }
             let eff = r.effective_due();
-            if eff > now_s || r.last_fired_slot == Some(eff) {
+            if grace_active && eff < start_utc {
+                continue;
+            }
+            if eff > now_s || r.last_fired_slot.is_some_and(|lf| lf >= eff) {
                 continue;
             }
             let rule = rules_snap.rule_for(r);
-            let fse = r.fse || rule.fse_priority;
+            let fse = rules_snap.effective_fse(r);
             let send_tg = rules_snap.should_send_telegram(r);
             let auto_trig = (r.trigger.kind != TriggerKind::None && r.trigger.mode == TriggerMode::Auto).then(|| r.trigger.clone());
 
-            r.last_fired_slot = Some(eff);
-            r.snoozed_until_utc = None;
-            if let Some(next) = r.repeat.next_after(now_s, r.due_utc) {
-                r.due_utc = next;
-            }
-            r.updated_at = now_ms;
-            r.updated_by = dev.clone();
+            advance_on_fire(r, eff, now_s);
             fired_any = true;
 
-            let mut action_parts = vec![
-                if fse { crate::i18n::tr("Disparado (FSE)").into_owned() } else { crate::i18n::tr("Disparado").into_owned() }
-            ];
+            let mut action_parts = vec![if fse { "Disparado (FSE)" } else { "Disparado" }.to_string()];
             if send_tg {
                 action_parts.push("Telegram".into());
             }
@@ -1297,8 +1388,8 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
         }
 
         if fired_any {
+            g.local_gen = g.local_gen.wrapping_add(1);
             save_state(&g.state);
-            g.dirty_sync = true;
             REV.fetch_add(1, Ordering::Relaxed);
         }
         (g.state.drive_sync, g.state.p2p_sync, chat)
@@ -1325,6 +1416,17 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
             sync_drive::kick();
         }
         invalidate_ui();
+    }
+}
+
+fn advance_on_fire(r: &mut Reminder, eff: i64, now_s: i64) {
+    r.last_fired_slot = Some(eff);
+    r.snoozed_until_utc = None;
+    if let Some(next) = r.repeat.next_after(now_s, r.due_utc) {
+        r.due_utc = next;
+    } else {
+        // Único adiado/reagendado consome este slot sem manter due_utc antigo pendente.
+        r.due_utc = eff;
     }
 }
 
@@ -1370,13 +1472,16 @@ fn process_pending_actions(app_toast: &mut crate::overlays::Toast) {
                 if let Some(r) = g.state.doc.reminders.iter_mut().find(|r| r.id == act.reminder_id) {
                     r.enabled = true;
                     r.snoozed_until_utc = Some(target);
+                    if !r.repeat.is_recurring() {
+                        r.due_utc = target;
+                    }
                     r.updated_at = now_ms;
                     r.updated_by = dev;
                     changed = true;
                 }
                 g.active_fired.remove(&act.reminder_id);
                 drop(g);
-                record_action_note(&act.reminder_id, act.fired_slot, &crate::i18n::tr("Adiado {} min").replace("{}", &mins.to_string()), now_ms, &pc);
+                record_action_note(&act.reminder_id, act.fired_slot, &format!("Adiado {mins} min"), now_ms, &pc);
                 to_close.insert(act.reminder_id);
             }
             NotifAction::Confirm => {
@@ -1400,14 +1505,18 @@ fn process_pending_actions(app_toast: &mut crate::overlays::Toast) {
         }
     }
 
+    let had_close = !to_close.is_empty();
     for id in to_close {
         notify::close_for(&id);
+    }
+    if had_close {
+        notify::drain_closed();
     }
     if changed {
         let (drive_on, p2p_on) = {
             let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
+            g.local_gen = g.local_gen.wrapping_add(1);
             save_state(&g.state);
-            g.dirty_sync = true;
             (g.state.drive_sync, g.state.p2p_sync)
         };
         REV.fetch_add(1, Ordering::Relaxed);
@@ -1417,6 +1526,7 @@ fn process_pending_actions(app_toast: &mut crate::overlays::Toast) {
         if drive_on {
             sync_drive::kick();
         }
+        invalidate_ui();
     }
 }
 
@@ -1424,7 +1534,8 @@ fn record_action_note(reminder_id: &str, fired_slot: i64, note: &str, now_ms: u6
     let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
     let lim = g.state.history_limit as usize;
     if let Some(h) = g.state.doc.history.iter_mut().find(|h| h.reminder_id == reminder_id && (now_ms.saturating_sub(h.ts_ms)) < 3_600_000) {
-        h.action = format!("{note} ({pc})");
+        h.action = note.to_string();
+        h.pc = pc.to_string();
         h.ts_ms = now_ms;
         return;
     }
@@ -1467,6 +1578,7 @@ mod tests {
             trigger: Trigger::default(),
             telegram: false,
             fse: false,
+            fse_override: None,
             updated_at: 100,
             updated_by: "pcA".into(),
         }
@@ -1585,5 +1697,57 @@ mod tests {
         assert!(!st.imp_rules[Importance::Normal as usize].fse_priority);
         assert!(!st.imp_rules[Importance::High as usize].fse_priority);
         assert!(st.imp_rules[Importance::Max as usize].fse_priority);
+    }
+
+    #[test]
+    fn snoozed_once_and_interval_recurrence_behave_correctly() {
+        // 1. Repeat::Once adiado dispara no horário adiado e NÃO redispara 1 s depois pelo due_utc antigo.
+        let mut r = sample("once1", "Único", "Pessoal", Importance::Normal, 1000);
+        r.snoozed_until_utc = Some(1600);
+        let eff = r.effective_due();
+        assert_eq!(eff, 1600);
+        advance_on_fire(&mut r, eff, 1600);
+        assert_eq!(r.last_fired_slot, Some(1600));
+        assert_eq!(r.snoozed_until_utc, None);
+        assert_eq!(r.due_utc, 1600);
+        // No tick seguinte (1601), last_fired_slot >= eff bloqueia o re-disparo.
+        assert!(r.last_fired_slot.is_some_and(|lf| lf >= r.effective_due()));
+
+        // 2. Repeat::EveryMinutes(30) com soneca às 20:10 preserva a ocorrência regular das 20:30.
+        let t2000 = local_civil_to_utc(2026, 12, 1, 20, 0);
+        let t2010 = t2000 + 600;
+        let t2030 = t2000 + 1800;
+        assert_eq!(Repeat::EveryMinutes(30).next_after(t2010, t2030), Some(t2030));
+        assert_eq!(Repeat::EveryHours(1).next_after(t2010, t2000 + 3600), Some(t2000 + 3600));
+    }
+
+    #[test]
+    fn offline_tick_cannot_resurrect_remote_delete_or_confirm_and_fse_override_works() {
+        let mut pc_a = SyncDoc::default();
+        let mut pc_b = SyncDoc::default();
+        let mut r = sample("rem1", "Remédio", "Saúde", Importance::Max, 1000);
+        r.updated_at = 100;
+        r.updated_by = "pcA".into();
+        pc_a.reminders.push(r.clone());
+        pc_b.reminders.push(r.clone());
+
+        // PC A confirma (ou apaga) em T1 = 200; PC B estava offline e dispara automaticamente em T2 = 500.
+        pc_a.reminders.clear();
+        pc_a.tombstones.push(Tombstone { id: "rem1".into(), deleted_at: 200, deleted_by: "pcA".into() });
+        let eff = pc_b.reminders[0].effective_due();
+        advance_on_fire(&mut pc_b.reminders[0], eff, 500);
+        // O avanço automático de agenda não sobe updated_at acima de 200: tombstone vence sem ressuscitar.
+        assert!(merge_sync_doc(&mut pc_b, &pc_a, 50));
+        assert!(pc_b.reminders.is_empty());
+
+        // Sobrescrita explícita de FSE em importância Máxima funciona para desligar.
+        let mut st = RemindersState::default();
+        let mut r_max = sample("m", "Max", "Saúde", Importance::Max, 1000);
+        assert!(st.effective_fse(&r_max));
+        r_max.fse_override = Some(false);
+        assert!(!st.effective_fse(&r_max));
+        st.type_rules.push(TypeRule { kind: "Saúde".into(), rule: NotifRule::default_for(Importance::Low) });
+        r_max.fse_override = Some(true);
+        assert!(st.effective_fse(&r_max));
     }
 }

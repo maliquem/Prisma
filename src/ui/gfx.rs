@@ -321,10 +321,10 @@ pub fn measure_raw(text: &str, size: f32, weight: Weight) -> f32 {
     })
 }
 
-/// Mede o texto em DIPs. `max_w` limita a largura quando há quebra de linha.
-pub fn measure(text: &str, size: f32, weight: Weight, max_w: Option<f32>) -> (f32, f32) {
+/// Mede o texto em DIPs (sem traduzir). `max_w` limita a largura quando há quebra de linha.
+pub fn measure_raw_box(text: &str, size: f32, weight: Weight, max_w: Option<f32>) -> (f32, f32) {
     let f = format(size, weight, max_w.is_some());
-    let t = wide(&crate::i18n::tr(text));
+    let t = wide(text);
     shared(|s| unsafe {
         let layout = s
             .dw
@@ -334,6 +334,11 @@ pub fn measure(text: &str, size: f32, weight: Weight, max_w: Option<f32>) -> (f3
         let _ = layout.GetMetrics(&mut m);
         (m.widthIncludingTrailingWhitespace, m.height)
     })
+}
+
+/// Mede o texto em DIPs. `max_w` limita a largura quando há quebra de linha.
+pub fn measure(text: &str, size: f32, weight: Weight, max_w: Option<f32>) -> (f32, f32) {
+    measure_raw_box(&crate::i18n::tr(text), size, weight, max_w)
 }
 
 /// Texto longo do guia: já vem no idioma certo e `**` marca negrito.

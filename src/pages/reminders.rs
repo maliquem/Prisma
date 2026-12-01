@@ -48,6 +48,8 @@ pub struct Data {
     test_popup: bool,
     pub notifs_h: f32,
     pub sync_h: f32,
+    pub tg_card_h: f32,
+    pub sync_card_h: f32,
 }
 
 pub struct Editor {
@@ -75,7 +77,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    fn new(r: Option<&Reminder>, types: &[String], base_rules: &[NotifRule; 4]) -> Self {
+    fn new(r: Option<&Reminder>, types: &[String], snap: &RemindersState) -> Self {
         let (y, m, d, h, mi) = match r {
             Some(x) => utc_to_local_civil(x.effective_due()),
             None => {
@@ -118,8 +120,8 @@ impl Editor {
             trig_kind: r.map_or(0, |x| x.trigger.kind as usize),
             trig_mode: r.map_or(0, |x| x.trigger.mode as usize),
             trig_val: r.map_or_else(String::new, |x| x.trigger.value.clone()),
-            telegram: r.map_or_else(|| base_rules[imp].telegram, |x| x.telegram),
-            fse: r.map_or_else(|| base_rules[imp].fse_priority, |x| x.fse),
+            telegram: r.map_or_else(|| snap.imp_rules[imp].telegram, |x| x.telegram),
+            fse: r.map_or_else(|| snap.imp_rules[imp].fse_priority, |x| snap.effective_fse(x)),
             err: None,
             scroll_h: 480.0,
         }
@@ -203,6 +205,23 @@ fn clip_text(s: &str, size: f32, w: f32) -> String {
     clip_text_wt(s, size, Weight::Regular, w)
 }
 
+fn tr_action(raw: &str) -> String {
+    let parts: Vec<String> = raw
+        .split(" · ")
+        .map(|part| {
+            if let Some(rest) = part.strip_prefix("Adiado ") {
+                if let Some(mins) = rest.strip_suffix(" min") {
+                    if mins.trim().parse::<u32>().is_ok() {
+                        return tr("Adiado {} min").replace("{}", mins.trim());
+                    }
+                }
+            }
+            tr(part).into_owned()
+        })
+        .collect();
+    parts.join(" · ")
+}
+
 fn clip_text_wt(s: &str, size: f32, wt: Weight, w: f32) -> String {
     if w <= 12.0 || measure_raw(s, size, wt) <= w {
         return s.to_string();
@@ -250,8 +269,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.c.text_fit_raw(sync_r.inset_xy(8.0, 0.0), &sync_text, 12.0, sync_col, Align::Center, Weight::Semibold);
     if ui.button("rem-new-btn", new_r, "+ Novo lembrete", true) {
         let types = reminder_types(&app.rm.snap.doc.reminders);
-        let rules = app.rm.snap.imp_rules.clone();
-        app.rm.edit = Some(Editor::new(None, &types, &rules));
+        app.rm.edit = Some(Editor::new(None, &types, &app.rm.snap));
     }
 
     let x = a.x + 28.0;
@@ -363,8 +381,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
             Weight::Regular,
         );
         if ui.button("rem-empty-new", rect(list_area.x + 20.0, list_area.y + 78.0, 170.0, 36.0), "+ Novo lembrete", true) {
-            let rules = app.rm.snap.imp_rules.clone();
-            app.rm.edit = Some(Editor::new(None, &types, &rules));
+            app.rm.edit = Some(Editor::new(None, &types, &app.rm.snap));
         }
         return;
     }
@@ -462,8 +479,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
             reminders::fire_preview(r, &rule, app.rm.snap.snooze_mins);
         }
         if ui.button(&format!("rem-edit-{idx}"), rect(bx_test + test_w + 8.0, by, edit_w, 34.0), "Editar", false) {
-            let rules = app.rm.snap.imp_rules.clone();
-            app.rm.edit = Some(Editor::new(Some(r), &types, &rules));
+            app.rm.edit = Some(Editor::new(Some(r), &types, &app.rm.snap));
         }
     }
     ui.end_scroll();
@@ -543,7 +559,7 @@ fn draw_history(ui: &mut Ui, app: &mut App, a: Rect) {
             draw_pill(ui.c, cx + title_w + 8.0, card.y + 12.0, &type_lbl, TEXT2, 0.12);
         }
 
-        let meta = format!("{} {} · {} · PC: {}", tr("Disparado em"), fmt_datetime(h.fired_at_utc), h.action, h.pc);
+        let meta = format!("{} {} · {} · PC: {}", tr("Disparado em"), fmt_datetime(h.fired_at_utc), tr_action(&h.action), h.pc);
         let mr = rect(cx, card.y + 38.0, cw, 20.0);
         let ms = clip_text(&meta, 12.0, cw);
         ui.c.text_raw(mr, &ms, 12.0, MUTED, Align::Left, Weight::Regular);
@@ -571,7 +587,8 @@ fn draw_notifs(ui: &mut Ui, app: &mut App, a: Rect) {
     let w = view.w - 4.0;
     let mut y = view.y;
 
-    let info = rect(view.x, y, w, 46.0);
+    let info_w = (w - 248.0).max(280.0);
+    let info = rect(view.x, y, info_w, 52.0);
     ui.c.round(info, 8.0, rgb(0x1d2833));
     ui.c.round_line(info, 8.0, rgb(0x3b5d7a), 1.0);
     ui.c.text_wrap(
@@ -581,7 +598,20 @@ fn draw_notifs(ui: &mut Ui, app: &mut App, a: Rect) {
         rgb(0xcfe6fb),
         Weight::Regular,
     );
-    y += 58.0;
+    let sn_card = rect(info.right() + 10.0, y, w - info_w - 10.0, 52.0);
+    ui.card(sn_card);
+    ui.c.round_line(sn_card, 12.0, BORDER, 1.0);
+    ui.c.text_fit(rect(sn_card.x + 12.0, sn_card.y + 10.0, sn_card.w - 126.0, 32.0), "Soneca padrão", 12.5, TEXT2, Align::Left, Weight::Regular);
+    let mut sn_mins = app.rm.snap.snooze_mins.max(1);
+    if ui.stepper("rem-snooze-def", rect(sn_card.right() - 108.0, sn_card.y + 11.0, 96.0, 30.0), &mut sn_mins, (1, 120), 5, " min") {
+        if !app.rm.test {
+            reminders::mutate(|s| s.snooze_mins = sn_mins);
+            app.rm.stale();
+        } else {
+            app.rm.snap.snooze_mins = sn_mins;
+        }
+    }
+    y += 64.0;
 
     let cols = if w >= 820.0 { 2 } else { 1 };
     let col_w = if cols == 2 { (w - 14.0) / 2.0 } else { w };
@@ -763,6 +793,7 @@ fn draw_rule_card(
             trigger: Trigger::default(),
             telegram: rule.telegram,
             fse: rule.fse_priority,
+            fse_override: None,
             updated_at: 0,
             updated_by: String::new(),
         };
@@ -850,19 +881,23 @@ fn draw_sync(ui: &mut Ui, app: &mut App, a: Rect) {
     let w = view.w - 4.0;
     let cols = if w >= 860.0 { 2 } else { 1 };
     let col_w = if cols == 2 { (w - 14.0) / 2.0 } else { w };
-    let pair_h = (app.rm.sync_h - 16.0).max(365.0);
+    let tg_h = app.rm.tg_card_h.max(365.0);
+    let sync_h = app.rm.sync_card_h.max(365.0);
+    let pair_h = tg_h.max(sync_h);
 
     // Cartão 1: Telegram
-    let tg_card = rect(view.x, view.y, col_w, if cols == 2 { pair_h } else { 365.0 });
+    let tg_card = rect(view.x, view.y, col_w, if cols == 2 { pair_h } else { tg_h });
     let tg_used = draw_telegram_card(ui, app, tg_card);
 
     // Cartão 2: Sincronização entre Prismas (Drive + P2P)
-    let (sx, sy) = if cols == 2 { (view.x + col_w + 14.0, view.y) } else { (view.x, view.y + tg_used + 14.0) };
-    let sync_card = rect(sx, sy, col_w, if cols == 2 { pair_h } else { 385.0 });
+    let (sx, sy) = if cols == 2 { (view.x + col_w + 14.0, view.y) } else { (view.x, view.y + tg_h + 14.0) };
+    let sync_card = rect(sx, sy, col_w, if cols == 2 { pair_h } else { sync_h });
     let sync_used = draw_prisma_sync_card(ui, app, sync_card);
 
     let total = if cols == 2 { tg_used.max(sync_used) } else { tg_used + 14.0 + sync_used } + 16.0;
-    if (total - app.rm.sync_h).abs() > 1.0 {
+    if (tg_used - app.rm.tg_card_h).abs() > 1.0 || (sync_used - app.rm.sync_card_h).abs() > 1.0 || (total - app.rm.sync_h).abs() > 1.0 {
+        app.rm.tg_card_h = tg_used;
+        app.rm.sync_card_h = sync_used;
         app.rm.sync_h = total;
         ui.s.needs_redraw = true;
     }
@@ -1210,7 +1245,8 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
         return;
     }
 
-    let body_r = rect(x, b.y + 50.0, w - 12.0, mh - 116.0);
+    let foot_res = if ed.err.is_some() { 92.0 } else { 66.0 };
+    let body_r = rect(x, b.y + 50.0, w - 12.0, mh - 50.0 - foot_res);
     ui.begin_scroll("rem-ed-scroll", body_r, ed.scroll_h);
     let fw = body_r.w - 4.0;
     let half = (fw - 12.0) / 2.0;
@@ -1334,7 +1370,7 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
         let val_w = if pick_w > 0.0 { fw - pick_w - 8.0 } else { fw };
         let hint = if ed.trig_kind == 1 { "https://exemplo.com" } else { r"C:\Pasta\programa.exe" };
         ui.search("rem-ed-tval", rect(x, y, val_w, 32.0), &mut ed.trig_val, hint);
-        if ed.trig_kind == 2 && ui.button("rem-ed-pick-exe", rect(x + val_w + 8.0, y, pick_w, 32.0), "Procurar .exe", false) {
+        if ed.trig_kind == 2 && ui.button("rem-ed-pick-exe", rect(x + val_w + 8.0, y, pick_w, 32.0), "Procurar…", false) {
             unsafe {
                 let _ = PostMessageW(Some(app.hub), crate::app::WM_PICK_REMINDER, WPARAM(0), LPARAM(0));
             }
@@ -1368,7 +1404,7 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
     ui.end_scroll();
 
     if let Some(err) = &ed.err {
-        ui.c.text_fit(rect(x, b.bottom() - 78.0, w, 18.0), err, 12.5, REC, Align::Left, Weight::Semibold);
+        ui.c.text_fit(rect(x, b.bottom() - 82.0, w, 20.0), err, 12.5, REC, Align::Left, Weight::Semibold);
     }
 
     let by = b.bottom() - 52.0;
@@ -1423,7 +1459,7 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
             _ => Repeat::Once,
         };
         let due_utc = local_civil_to_utc(ed.year as i64, ed.month, ed.day, ed.hour, ed.minute);
-        let item = Reminder {
+        let mut item = Reminder {
             id: ed.editing_id.clone().unwrap_or_else(new_id),
             enabled: true,
             title,
@@ -1438,9 +1474,14 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
             trigger,
             telegram: ed.telegram,
             fse: ed.fse,
+            fse_override: None,
             updated_at: 0,
             updated_by: String::new(),
         };
+        let rule_fse = app.rm.snap.rule_for(&item).fse_priority;
+        if ed.fse != rule_fse {
+            item.fse_override = Some(ed.fse);
+        }
         if !app.rm.test {
             reminders::upsert_reminder(item);
             app.rm.stale();
@@ -1574,6 +1615,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
                 trigger: Trigger { kind: TriggerKind::Url, mode: TriggerMode::Auto, value: "https://passagens.exemplo.com/gru-lis".into() },
                 telegram: true,
                 fse: false,
+                fse_override: None,
                 updated_at: 100,
                 updated_by: "Desktop-Casa".into(),
             },
@@ -1592,6 +1634,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
                 trigger: Trigger::default(),
                 telegram: true,
                 fse: true,
+                fse_override: None,
                 updated_at: 200,
                 updated_by: "Desktop-Casa".into(),
             },
@@ -1610,6 +1653,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
                 trigger: Trigger { kind: TriggerKind::Url, mode: TriggerMode::Button, value: "https://meet.exemplo.com/sala".into() },
                 telegram: false,
                 fse: false,
+                fse_override: None,
                 updated_at: 300,
                 updated_by: "Notebook-Trabalho".into(),
             },
@@ -1628,6 +1672,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
                 trigger: Trigger { kind: TriggerKind::App, mode: TriggerMode::Button, value: r"C:\Program Files\Prisma\prisma.exe --page=backup".into() },
                 telegram: false,
                 fse: false,
+                fse_override: None,
                 updated_at: 400,
                 updated_by: "Desktop-Casa".into(),
             },
@@ -1719,6 +1764,6 @@ pub fn test_fill(d: &mut Data, page: &str) {
     if page == "reminders-edit" {
         let types = reminder_types(&d.snap.doc.reminders);
         let first = d.snap.doc.reminders.first().cloned();
-        d.edit = Some(Editor::new(first.as_ref(), &types, &d.snap.imp_rules));
+        d.edit = Some(Editor::new(first.as_ref(), &types, &d.snap));
     }
 }

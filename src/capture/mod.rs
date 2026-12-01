@@ -784,12 +784,20 @@ pub fn save_file(owner: HWND, kind: &str, spec: PCWSTR, ext: PCWSTR, file: &str)
 }
 
 pub fn choose_exe(owner: HWND) -> Option<String> {
+    choose_with(owner, w!("*.exe"))
+}
+
+pub fn choose_program(owner: HWND) -> Option<String> {
+    choose_with(owner, w!("*.exe;*.com;*.bat;*.cmd"))
+}
+
+fn choose_with(owner: HWND, spec: windows::core::PCWSTR) -> Option<String> {
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::*;
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let name = HSTRING::from(crate::i18n::tr("Programas").as_ref());
-        let f = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.exe") }];
+        let f = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: spec }];
         d.SetFileTypes(&f).ok()?;
         d.Show(Some(owner)).ok()?;
         let item = d.GetResult().ok()?;
