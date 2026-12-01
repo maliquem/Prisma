@@ -2036,6 +2036,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     // PyroWave: só pedido, com todos numa versão que o tenha e todos na rede local ou na VPN (nunca pelo
     // relé). HDR10 nas mesmas condições do NVENC; 4:4:4 quando todos pedem e o host aceita, em
     // qualquer placa (o PyroWave não depende do NVDEC).
+    let downscale = out_w < src_w || out_h < src_h;
     let mut wave = None;
     if codec_opt == "pyrowave" && !room.wave_failed {
         let far: Vec<String> = room.guests.iter().filter(|g| !g.link.near()).map(|g| format!("«{}» ({})", g.name, g.link.route())).collect();
@@ -2047,8 +2048,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             let vf = VideoFmt { hdr10: want_hdr, yuv444: flags & ASKS_444 != 0 && opts.allow444, deep: false };
             let bits = mbps.map(|m| m as u64 * 1_000_000).unwrap_or_else(|| super::wave::auto_bits(out_w, out_h, fps, vf));
             // Quando reduz resolução, o Downscale (Lanczos2) entrega já em `out_w` × `out_h`.
-            let in_w = if out_w < src_w || out_h < src_h { out_w } else { src_w };
-            let in_h = if out_w < src_w || out_h < src_h { out_h } else { src_h };
+            let (in_w, in_h) = if downscale { (out_w, out_h) } else { (src_w, src_h) };
             match super::wave::WaveEncoder::new(d, in_w, in_h, out_w, out_h, fps, bits, vf) {
                 Ok(w) => {
                     eprintln!("vídeo: {}x{} a {} quadros/s, PyroWave {}, {:.0} Mbit/s ({})", out_w, out_h, fps, super::wave::fmt_name(vf), bits as f64 / 1e6, w.name());
@@ -2098,7 +2098,6 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     }
     // A textura do meio recebe a captura: a do PyroWave é compartilhada com o Vulkan dele.
     // HDR10 sai em PQ de 10 bits; senão a tela em HDR vira SDR antes de codificar.
-    let downscale = out_w < src_w || out_h < src_h;
     let (mut enc, mid, codec, vf) = match (wave, made) {
         (Some(w), _) => {
             let vf = w.vf;

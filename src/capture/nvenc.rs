@@ -438,9 +438,16 @@ mod tests {
             return;
         }
         unsafe {
-            let enc = Nvenc::new(&d.dev, Codec::Av1, 1920, 1080, 60, 12_000_000, VideoFmt::default()).unwrap();
+            let Some(mut enc) = [Codec::Av1, Codec::Hevc, Codec::H264]
+                .into_iter()
+                .find_map(|c| Nvenc::new(&d.dev, c, 1920, 1080, 60, 12_000_000, VideoFmt::default()).ok())
+            else {
+                return;
+            };
             assert_eq!(enc.cfg.rcParams.multiPass, NV_ENC_MULTI_PASS::DISABLED);
             assert_eq!(enc.cfg.rcParams.rateControlMode, NV_ENC_PARAMS_RC_MODE::CBR);
+            assert!(enc.set_bitrate(6_000_000));
+            assert_eq!(enc.cfg.rcParams.multiPass, NV_ENC_MULTI_PASS::DISABLED);
         }
     }
 }

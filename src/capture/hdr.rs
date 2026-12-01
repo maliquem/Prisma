@@ -2,6 +2,7 @@
 //! SDR: mesma curva da foto, em shader. HDR10: leva para BT.2020 e PQ.
 
 use windows::core::*;
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -335,6 +336,9 @@ impl Downscale {
         out_w: u32,
         out_h: u32,
     ) -> Result<Self> {
+        if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 || (src_w == out_w && src_h == out_h) {
+            return Err(Error::from(E_INVALIDARG));
+        }
         unsafe {
             let vb = compile(VS, s!("vs_5_0"))?;
             let mut vs = None;
@@ -503,24 +507,24 @@ mod tests {
             d.ctx.PSSetShaderResources(0, Some(&[None]));
             d.ctx.OMSetRenderTargets(None, None);
 
-            let read = |t: &ID3D11Texture2D| -> Vec<u8> {
-                let sd = D3D11_TEXTURE2D_DESC { Width: dw, Height: dh, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
+            let read = |t: &ID3D11Texture2D, rw: u32, rh: u32, fmt: DXGI_FORMAT| -> Vec<u8> {
+                let sd = D3D11_TEXTURE2D_DESC { Width: rw, Height: rh, MipLevels: 1, ArraySize: 1, Format: fmt, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
                 let mut st = None;
                 d.dev.CreateTexture2D(&sd, None, Some(&mut st)).unwrap();
                 let st = st.unwrap();
                 d.ctx.CopyResource(&st, t);
                 let mut map = D3D11_MAPPED_SUBRESOURCE::default();
                 d.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
-                let mut out = vec![0u8; (dw * dh * 4) as usize];
-                for y in 0..dh {
+                let mut out = vec![0u8; (rw * rh * 4) as usize];
+                for y in 0..rh {
                     let row = (map.pData as *const u8).add((y * map.RowPitch) as usize);
-                    std::ptr::copy_nonoverlapping(row, out.as_mut_ptr().add((y * dw * 4) as usize), (dw * 4) as usize);
+                    std::ptr::copy_nonoverlapping(row, out.as_mut_ptr().add((y * rw * 4) as usize), (rw * 4) as usize);
                 }
                 d.ctx.Unmap(&st, 0);
                 out
             };
-            let got_l2 = read(ds.output());
-            let got_bil = read(&bil_out);
+            let got_l2 = read(ds.output(), dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM);
+            let got_bil = read(&bil_out, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM);
 
             // Reference CPU Lanczos2
             let mut mid_ref = vec![0.0f64; (dw * sh) as usize];
@@ -560,7 +564,31 @@ mod tests {
             assert!(p_l2 > 45.0, "GPU Lanczos2 diverged from CPU ref: {p_l2:.2} dB");
             assert!(p_l2 - p_bil > 12.0, "expected >12 dB gain over bilinear: L2={p_l2:.2} vs Bil={p_bil:.2}");
 
-            // Also verify 10-bit PQ HDR10 texture format (DXGI_FORMAT_R10G10B10A2_UNORM) works with Downscale.
+            // Guard invalid args (zero dims and no-op 1:1).
+            assert!(Downscale::new_into(&d.dev, &src_tex, &bil_out, 0, sh, dw, dh).is_err());
+            assert!(Downscale::new_into(&d.dev, &src_tex, &bil_out, sw, sh, sw, sh).is_err());
+
+            // Single-axis branches: horizontal-only and vertical-only.
+            let ds_h = Downscale::new(&d.dev, &src_tex, sw, sh, dw, sh, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            ds_h.draw(&d.ctx);
+            let got_h = read(ds_h.output(), dw, sh, DXGI_FORMAT_B8G8R8A8_UNORM);
+            let mse_h: f64 = mid_ref.iter().enumerate().map(|(i, &r)| {
+                let d = got_h[i * 4] as f64 - r.round().clamp(0.0, 255.0);
+                d * d
+            }).sum::<f64>() / (dw * sh) as f64;
+            assert!(mse_h < 2.0, "horizontal-only Lanczos2 mse too high: {mse_h:.3}");
+
+            let ds_v = Downscale::new(&d.dev, &src_tex, sw, sh, sw, dh, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            ds_v.draw(&d.ctx);
+            let got_v = read(ds_v.output(), sw, dh, DXGI_FORMAT_B8G8R8A8_UNORM);
+            let (mut min_v, mut max_v) = (255u8, 0u8);
+            for ch in got_v.chunks_exact(4) {
+                min_v = min_v.min(ch[0]);
+                max_v = max_v.max(ch[0]);
+            }
+            assert!(min_v < 120 && max_v > 180, "vertical-only range unexpected: {min_v}..{max_v}");
+
+            // Also verify 10-bit PQ HDR10 texture format (DXGI_FORMAT_R10G10B10A2_UNORM) output pixels.
             let mut ten_px = vec![0u32; (sw * sh) as usize];
             for (dst, ch) in ten_px.iter_mut().zip(src_px.chunks_exact(4)) {
                 let (b, g, r) = ((ch[0] as u32) << 2, (ch[1] as u32) << 2, (ch[2] as u32) << 2);
@@ -573,6 +601,17 @@ mod tests {
             d.dev.CreateTexture2D(&ten_desc, Some(&ten_init), Some(&mut ten_tex)).unwrap();
             let ds10 = Downscale::new(&d.dev, &ten_tex.unwrap(), sw, sh, dw, dh, DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
             ds10.draw(&d.ctx);
+            let got10 = read(ds10.output(), dw, dh, DXGI_FORMAT_R10G10B10A2_UNORM);
+            let (mut min10, mut max10) = (1023u32, 0u32);
+            for ch in got10.chunks_exact(4) {
+                let v = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                let r = v & 0x3FF;
+                let g = (v >> 10) & 0x3FF;
+                assert_eq!(r, g, "10-bit grayscale channels diverged: {r} vs {g}");
+                min10 = min10.min(r);
+                max10 = max10.max(r);
+            }
+            assert!(min10 < 200 && max10 > 800, "10-bit output range unexpected: {min10}..{max10}");
         }
     }
 }

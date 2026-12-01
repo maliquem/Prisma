@@ -40,7 +40,7 @@ use super::decoder::{Decoded, Decoder};
 use super::engine::ConvOut;
 use super::live_enc::{LiveEncoder, VideoFmt};
 use super::engine::{bgra_texture, even, Prep};
-use super::hdr::ToneMap;
+use super::hdr::{Downscale, ToneMap};
 use super::mux::{Codec, Pkt};
 use super::{d3d, monitor_color, monitor_item, D3d};
 
@@ -296,7 +296,8 @@ unsafe fn one(d: &D3d, mon: HMONITOR, codec: Codec, r: &Run) -> Result<String> {
     };
 
     let hdr10 = r.fmt.hdr10;
-    let mid = bgra_texture(&d.dev, src_w, src_h, if hdr10 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM })?;
+    let mid_fmt = if hdr10 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+    let mid = bgra_texture(&d.dev, src_w, src_h, mid_fmt)?;
     // Tela em HDR vira SDR antes de codificar (a opção A do estudo). Com HDR10 pedido, sai PQ; numa
     // tela SDR as cores ficam erradas, mas o caminho de 10 bits inteiro é exercitado.
     let tone = if color.hdr || hdr10 { Some(ToneMap::new(&d.dev, &mid, hdr10, color.white_nits)?) } else { None };
@@ -309,7 +310,16 @@ unsafe fn one(d: &D3d, mon: HMONITOR, codec: Codec, r: &Run) -> Result<String> {
     } else {
         ConvOut::Nv12
     };
-    let mut conv = Prep::new(&d.dev, &d.ctx, &mid, src_w, src_h, out_w, out_h, r.fps, out_fmt)?;
+    let scale = if out_w < src_w || out_h < src_h {
+        Some(Downscale::new(&d.dev, &mid, src_w, src_h, out_w, out_h, mid_fmt)?)
+    } else {
+        None
+    };
+    let (in_tex, cw, ch) = match &scale {
+        Some(s) => (s.output(), out_w, out_h),
+        None => (&mid, src_w, src_h),
+    };
+    let mut conv = Prep::new(&d.dev, &d.ctx, in_tex, cw, ch, out_w, out_h, r.fps, out_fmt)?;
     let mut enc = LiveEncoder::open(&d.dev, codec, out_w, out_h, r.fps, bits, r.fmt)?;
     let mut dec_err = None;
     // O 4:4:4 vai para o NVDEC (o Media Foundation não decodifica 4:4:4).
@@ -406,6 +416,9 @@ unsafe fn one(d: &D3d, mon: HMONITOR, codec: Codec, r: &Run) -> Result<String> {
         enc.pump(&mut pkts)?;
         if enc.ready() {
             if let Some((pts, got)) = pending.take() {
+                if let Some(ds) = &scale {
+                    ds.draw(&d.ctx);
+                }
                 let t = conv.convert(&d.ctx)?;
                 // A hora vem antes de entregar: o NVENC codifica dentro da chamada (e espera a GPU
                 // terminar a conversão), então esse tempo é da codificação, não do preparo.
