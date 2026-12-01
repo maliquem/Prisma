@@ -47,6 +47,7 @@ pub struct Nvenc {
     idx: u32,
     force: Cell<bool>,
     ready: Vec<Pkt>,
+    /// Nome do codificador e recursos ativos, para o registro da transmissão.
     pub name: String,
     /// Renova a imagem aos poucos, sem quadro-chave periódico.
     pub intra_refresh: bool,
@@ -209,6 +210,8 @@ impl Nvenc {
         rc.vbvInitialDelay = rc.vbvBufferSize;
         rc.set_enableLookahead(0);
         rc.lookaheadDepth = 0;
+        // P1 em latência ultrabaixa vem com 2ª passagem em 1/4 da resolução, que roda no motor 3D e baixa o PSNR.
+        rc.multiPass = NV_ENC_MULTI_PASS::DISABLED;
         rc.set_zeroReorderDelay(1);
         // AQ espacial, desligado como no Sunshine: `PRISMA_AQ=1..15` liga com essa força, para a bancada
         // medir texto parado em 10 e 40 Mbit. Pode deixar o texto mais nítido e escurecer sombras.
@@ -420,6 +423,24 @@ impl Drop for Nvenc {
             if !self.enc.is_null() {
                 let _ = (self.api.nvEncDestroyEncoder)(self.enc);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_session_disables_multipass_two_pass_3d() {
+        let Ok(d) = crate::capture::d3d() else { return };
+        if require_nvenc().is_err() {
+            return;
+        }
+        unsafe {
+            let enc = Nvenc::new(&d.dev, Codec::Av1, 1920, 1080, 60, 12_000_000, VideoFmt::default()).unwrap();
+            assert_eq!(enc.cfg.rcParams.multiPass, NV_ENC_MULTI_PASS::DISABLED);
+            assert_eq!(enc.cfg.rcParams.rateControlMode, NV_ENC_PARAMS_RC_MODE::CBR);
         }
     }
 }

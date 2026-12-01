@@ -235,3 +235,344 @@ impl ToneMap {
         }
     }
 }
+
+fn lanczos2_ps(horiz: bool, clamp_out: bool) -> String {
+    let axis = if horiz { "pos.x" } else { "pos.y" };
+    let sample = if horiz {
+        "src.Load(int3(clamp(idx, 0, int(src_n) - 1), int(pos.y), 0))"
+    } else {
+        "src.Load(int3(int(pos.x), clamp(idx, 0, int(src_n) - 1), 0))"
+    };
+    let finish = if clamp_out { "saturate(acc / wsum)" } else { "acc / wsum" };
+    format!(
+        r#"
+Texture2D src : register(t0);
+cbuffer C : register(b0) {{ float4 dim; }};
+float lanczos2(float x) {{
+    float ax = abs(x);
+    if (ax >= 2.0) return 0.0;
+    if (ax < 1e-5) return 1.0;
+    float px = 3.14159265 * x;
+    return (2.0 * sin(px) * sin(px * 0.5)) / (px * px);
+}}
+float4 main(float4 pos : SV_Position) : SV_Target {{
+    float src_n = dim.x;
+    float out_n = dim.y;
+    float ratio = src_n / out_n;
+    float inv_r = min(1.0, out_n / src_n);
+    float center = ({axis}) * ratio - 0.5;
+    float support = 2.0 / inv_r;
+    int start = int(ceil(center - support));
+    int stop = int(floor(center + support));
+    float3 acc = 0.0;
+    float wsum = 0.0;
+    [loop]
+    for (int idx = start; idx <= stop; idx++) {{
+        float w = lanczos2((float(idx) - center) * inv_r);
+        acc += ({sample}).rgb * w;
+        wsum += w;
+    }}
+    wsum = max(wsum, 1e-6);
+    return float4({finish}, 1.0);
+}}
+"#
+    )
+}
+
+unsafe fn make_pass(
+    dev: &ID3D11Device,
+    ps_src: &str,
+    src_n: u32,
+    out_n: u32,
+) -> Result<(ID3D11PixelShader, ID3D11Buffer)> {
+    let pb = compile(ps_src, s!("ps_5_0"))?;
+    let mut ps = None;
+    dev.CreatePixelShader(&pb, None, Some(&mut ps))?;
+    let data = [src_n as f32, out_n as f32, 0.0, 0.0];
+    let bd = D3D11_BUFFER_DESC {
+        ByteWidth: 16,
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        ..Default::default()
+    };
+    let init = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr() as *const _, ..Default::default() };
+    let mut cb = None;
+    dev.CreateBuffer(&bd, Some(&init), Some(&mut cb))?;
+    Ok((ps.unwrap(), cb.unwrap()))
+}
+
+struct ScaleStage {
+    srv: ID3D11ShaderResourceView,
+    rtv: ID3D11RenderTargetView,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    w: u32,
+    h: u32,
+}
+
+/// Redução de resolução separável em Lanczos2 (2 lóbulos, H → intermediário FP16 → V).
+/// Preserva texto fino e bordas quando o host tem mais resolução que quem assiste, inclusive em HDR10.
+pub struct Downscale {
+    vs: ID3D11VertexShader,
+    stages: Vec<ScaleStage>,
+    out: ID3D11Texture2D,
+}
+
+impl Downscale {
+    /// Cria uma textura própria de saída (`out_w` × `out_h`) em `fmt` com `BindFlags` para codificar.
+    pub fn new(dev: &ID3D11Device, src: &ID3D11Texture2D, src_w: u32, src_h: u32, out_w: u32, out_h: u32, fmt: DXGI_FORMAT) -> Result<Self> {
+        let out = unsafe { crate::capture::engine::bgra_texture(dev, out_w, out_h, fmt)? };
+        Self::new_into(dev, src, &out, src_w, src_h, out_w, out_h)
+    }
+
+    /// Escreve o resultado direto em `out` (ex.: a textura compartilhada do PyroWave).
+    pub fn new_into(
+        dev: &ID3D11Device,
+        src: &ID3D11Texture2D,
+        out: &ID3D11Texture2D,
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<Self> {
+        unsafe {
+            let vb = compile(VS, s!("vs_5_0"))?;
+            let mut vs = None;
+            dev.CreateVertexShader(&vb, None, Some(&mut vs))?;
+            let vs = vs.unwrap();
+
+            let mut src_srv = None;
+            dev.CreateShaderResourceView(src, None, Some(&mut src_srv))?;
+            let src_srv = src_srv.unwrap();
+            let mut dst_rtv = None;
+            dev.CreateRenderTargetView(out, None, Some(&mut dst_rtv))?;
+            let dst_rtv = dst_rtv.unwrap();
+
+            let mut stages = Vec::with_capacity(2);
+            match (src_w != out_w, src_h != out_h) {
+                (true, true) => {
+                    // Intermediário em ponto flutuante: não corta os lóbulos negativos do passe horizontal.
+                    let md = D3D11_TEXTURE2D_DESC {
+                        Width: out_w,
+                        Height: src_h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                        ..Default::default()
+                    };
+                    let mut mid = None;
+                    dev.CreateTexture2D(&md, None, Some(&mut mid))?;
+                    let mid = mid.unwrap();
+                    let mut mid_rtv = None;
+                    dev.CreateRenderTargetView(&mid, None, Some(&mut mid_rtv))?;
+                    let mut mid_srv = None;
+                    dev.CreateShaderResourceView(&mid, None, Some(&mut mid_srv))?;
+
+                    let (ps_h, cb_h) = make_pass(dev, &lanczos2_ps(true, false), src_w, out_w)?;
+                    let (ps_v, cb_v) = make_pass(dev, &lanczos2_ps(false, true), src_h, out_h)?;
+                    stages.push(ScaleStage { srv: src_srv, rtv: mid_rtv.unwrap(), ps: ps_h, cb: cb_h, w: out_w, h: src_h });
+                    stages.push(ScaleStage { srv: mid_srv.unwrap(), rtv: dst_rtv, ps: ps_v, cb: cb_v, w: out_w, h: out_h });
+                }
+                (true, false) => {
+                    let (ps_h, cb_h) = make_pass(dev, &lanczos2_ps(true, true), src_w, out_w)?;
+                    stages.push(ScaleStage { srv: src_srv, rtv: dst_rtv, ps: ps_h, cb: cb_h, w: out_w, h: out_h });
+                }
+                (false, true) => {
+                    let (ps_v, cb_v) = make_pass(dev, &lanczos2_ps(false, true), src_h, out_h)?;
+                    stages.push(ScaleStage { srv: src_srv, rtv: dst_rtv, ps: ps_v, cb: cb_v, w: out_w, h: out_h });
+                }
+                (false, false) => {}
+            }
+            Ok(Self { vs, stages, out: out.clone() })
+        }
+    }
+
+    pub fn output(&self) -> &ID3D11Texture2D {
+        &self.out
+    }
+
+    pub fn draw(&self, ctx: &ID3D11DeviceContext) {
+        unsafe {
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.IASetInputLayout(None);
+            ctx.VSSetShader(&self.vs, None);
+            for s in &self.stages {
+                let vp = D3D11_VIEWPORT { Width: s.w as f32, Height: s.h as f32, MaxDepth: 1.0, ..Default::default() };
+                ctx.OMSetRenderTargets(Some(&[Some(s.rtv.clone())]), None);
+                ctx.RSSetViewports(Some(&[vp]));
+                ctx.PSSetShader(&s.ps, None);
+                ctx.PSSetShaderResources(0, Some(&[Some(s.srv.clone())]));
+                ctx.PSSetConstantBuffers(0, Some(&[Some(s.cb.clone())]));
+                ctx.Draw(3, 0);
+                ctx.PSSetShaderResources(0, Some(&[None]));
+                ctx.OMSetRenderTargets(None, None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lanczos2_cpu(x: f64) -> f64 {
+        let ax = x.abs();
+        if ax >= 2.0 {
+            return 0.0;
+        }
+        if ax < 1e-5 {
+            return 1.0;
+        }
+        let px = std::f64::consts::PI * x;
+        (2.0 * px.sin() * (px * 0.5).sin()) / (px * px)
+    }
+
+    #[test]
+    fn lanczos2_weights_conserve_dc() {
+        for (src_n, out_n) in [(3840u32, 1920u32), (3840, 1280), (2560, 1920), (3440, 1920)] {
+            let ratio = src_n as f64 / out_n as f64;
+            let inv_r = (out_n as f64 / src_n as f64).min(1.0);
+            let support = 2.0 / inv_r;
+            for out_idx in [0, 1, out_n / 2, out_n - 1] {
+                let center = (out_idx as f64 + 0.5) * ratio - 0.5;
+                let start = (center - support).ceil() as i32;
+                let stop = (center + support).floor() as i32;
+                let sum: f64 = (start..=stop).map(|i| lanczos2_cpu((i as f64 - center) * inv_r)).sum();
+                let expected = 1.0 / inv_r;
+                assert!((sum - expected).abs() < 0.05 * expected, "weight integral drifted for {src_n}->{out_n} at {out_idx}: {sum} vs {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn lanczos2_gpu_beats_bilinear_on_text_and_hairlines() {
+        let Ok(d) = crate::capture::d3d() else { return };
+        unsafe {
+            let (sw, sh, dw, dh) = (1920u32, 1080u32, 960u32, 540u32);
+            let mut src_px = vec![0u8; (sw * sh * 4) as usize];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let i = ((y * sw + x) * 4) as usize;
+                    let on = x % 4 == 0 || y % 4 == 0 || (x < sw / 2 && ((x / 2) ^ (y / 2)) & 1 == 1);
+                    let v = if on { 235 } else { 25 };
+                    src_px[i] = v;
+                    src_px[i + 1] = v;
+                    src_px[i + 2] = v;
+                    src_px[i + 3] = 255;
+                }
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: sw,
+                Height: sh,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA { pSysMem: src_px.as_ptr() as *const _, SysMemPitch: sw * 4, SysMemSlicePitch: 0 };
+            let mut src_tex = None;
+            d.dev.CreateTexture2D(&desc, Some(&init), Some(&mut src_tex)).unwrap();
+            let src_tex = src_tex.unwrap();
+
+            let ds = Downscale::new(&d.dev, &src_tex, sw, sh, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            ds.draw(&d.ctx);
+
+            // Bilinear baseline via ToAyuv-like linear sampler shader
+            let bil_out = crate::capture::engine::bgra_texture(&d.dev, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            let vb = compile(VS, s!("vs_5_0")).unwrap();
+            let pb = compile("Texture2D s:register(t0); SamplerState smp:register(s0); float4 main(float4 p:SV_Position,float2 t:T):SV_Target{return s.SampleLevel(smp,t,0);}", s!("ps_5_0")).unwrap();
+            let (mut vs, mut ps, mut smp, mut srv, mut rtv) = (None, None, None, None, None);
+            d.dev.CreateVertexShader(&vb, None, Some(&mut vs)).unwrap();
+            d.dev.CreatePixelShader(&pb, None, Some(&mut ps)).unwrap();
+            d.dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut smp)).unwrap();
+            d.dev.CreateShaderResourceView(&src_tex, None, Some(&mut srv)).unwrap();
+            d.dev.CreateRenderTargetView(&bil_out, None, Some(&mut rtv)).unwrap();
+            d.ctx.OMSetRenderTargets(Some(&[Some(rtv.unwrap())]), None);
+            d.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: dw as f32, Height: dh as f32, MaxDepth: 1.0, ..Default::default() }]));
+            d.ctx.VSSetShader(&vs.unwrap(), None);
+            d.ctx.PSSetShader(&ps.unwrap(), None);
+            d.ctx.PSSetShaderResources(0, Some(&[Some(srv.unwrap())]));
+            d.ctx.PSSetSamplers(0, Some(&[Some(smp.unwrap())]));
+            d.ctx.Draw(3, 0);
+            d.ctx.PSSetShaderResources(0, Some(&[None]));
+            d.ctx.OMSetRenderTargets(None, None);
+
+            let read = |t: &ID3D11Texture2D| -> Vec<u8> {
+                let sd = D3D11_TEXTURE2D_DESC { Width: dw, Height: dh, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
+                let mut st = None;
+                d.dev.CreateTexture2D(&sd, None, Some(&mut st)).unwrap();
+                let st = st.unwrap();
+                d.ctx.CopyResource(&st, t);
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                d.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+                let mut out = vec![0u8; (dw * dh * 4) as usize];
+                for y in 0..dh {
+                    let row = (map.pData as *const u8).add((y * map.RowPitch) as usize);
+                    std::ptr::copy_nonoverlapping(row, out.as_mut_ptr().add((y * dw * 4) as usize), (dw * 4) as usize);
+                }
+                d.ctx.Unmap(&st, 0);
+                out
+            };
+            let got_l2 = read(ds.output());
+            let got_bil = read(&bil_out);
+
+            // Reference CPU Lanczos2
+            let mut mid_ref = vec![0.0f64; (dw * sh) as usize];
+            for y in 0..sh {
+                for x in 0..dw {
+                    let c = (x as f64 + 0.5) * 2.0 - 0.5;
+                    let (mut acc, mut ws) = (0.0, 0.0);
+                    for ix in (c - 4.0).ceil() as i32..=(c + 4.0).floor() as i32 {
+                        let w = lanczos2_cpu((ix as f64 - c) * 0.5);
+                        acc += src_px[((y * sw + ix.clamp(0, sw as i32 - 1) as u32) * 4) as usize] as f64 * w;
+                        ws += w;
+                    }
+                    mid_ref[(y * dw + x) as usize] = acc / ws;
+                }
+            }
+            let psnr = |img: &[u8]| -> f64 {
+                let mut sse = 0.0;
+                for y in 0..dh {
+                    let c = (y as f64 + 0.5) * 2.0 - 0.5;
+                    for x in 0..dw {
+                        let (mut acc, mut ws) = (0.0, 0.0);
+                        for iy in (c - 4.0).ceil() as i32..=(c + 4.0).floor() as i32 {
+                            let w = lanczos2_cpu((iy as f64 - c) * 0.5);
+                            acc += mid_ref[(iy.clamp(0, sh as i32 - 1) as u32 * dw + x) as usize] * w;
+                            ws += w;
+                        }
+                        let ref_v = (acc / ws).round().clamp(0.0, 255.0);
+                        let d = img[((y * dw + x) * 4) as usize] as f64 - ref_v;
+                        sse += d * d;
+                    }
+                }
+                let mse = sse / (dw * dh) as f64;
+                if mse > 0.0 { 10.0 * (255.0 * 255.0 / mse).log10() } else { 99.0 }
+            };
+            let p_l2 = psnr(&got_l2);
+            let p_bil = psnr(&got_bil);
+            assert!(p_l2 > 45.0, "GPU Lanczos2 diverged from CPU ref: {p_l2:.2} dB");
+            assert!(p_l2 - p_bil > 12.0, "expected >12 dB gain over bilinear: L2={p_l2:.2} vs Bil={p_bil:.2}");
+
+            // Also verify 10-bit PQ HDR10 texture format (DXGI_FORMAT_R10G10B10A2_UNORM) works with Downscale.
+            let mut ten_px = vec![0u32; (sw * sh) as usize];
+            for (dst, ch) in ten_px.iter_mut().zip(src_px.chunks_exact(4)) {
+                let (b, g, r) = ((ch[0] as u32) << 2, (ch[1] as u32) << 2, (ch[2] as u32) << 2);
+                *dst = r | (g << 10) | (b << 20) | (3 << 30);
+            }
+            let mut ten_desc = desc;
+            ten_desc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            let ten_init = D3D11_SUBRESOURCE_DATA { pSysMem: ten_px.as_ptr() as *const _, SysMemPitch: sw * 4, SysMemSlicePitch: 0 };
+            let mut ten_tex = None;
+            d.dev.CreateTexture2D(&ten_desc, Some(&ten_init), Some(&mut ten_tex)).unwrap();
+            let ds10 = Downscale::new(&d.dev, &ten_tex.unwrap(), sw, sh, dw, dh, DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
+            ds10.draw(&d.ctx);
+        }
+    }
+}

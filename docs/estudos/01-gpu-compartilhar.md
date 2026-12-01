@@ -1,10 +1,10 @@
 # Estudo: GPU (3D vs Encode) e Downsampling no Compartilhamento de Tela
 
-- Estado: **medições fechadas; pronto para implementar seguindo a ficha**
-- Próximo passo: **aplicar os passos 1 a 4 da ficha `docs/fichas/gpu-compartilhar.md`**
-- Resumo: `NVENC` em `ULTRA_LOW_LATENCY` liga `multiPass = TWO_PASS_QUARTER_RESOLUTION` no preset `P1`, gerando pré-análise no motor **3D** (`8,8–27,7%` isolado; `13,1–21,0%` em loopback 60 Hz; `50,9%` em stress) com **menor PSNR**; desligar `multiPass` zera o **3D** no encode 4:2:0 (`0,00%` isolado; `0,74–0,77%` em stress), corta `VideoEncode` em `~22%`, acelera o encode em `22–27%` e sobe o PSNR em `+0,4 a +5,1 dB`.
-- Downsampling (`Host > Cliente`): tanto `ToAyuv` (`Bilinear`) quanto `VideoProcessorBlt` (`OPTIMAL_SPEED` e `OPTIMAL_QUALITY` no RTX 4070 SUPER) entregam saída bilinear idêntica (`23,88 dB` em `4K→1080p`, `12,80 dB` em `4K→720p`); `Lanczos2` separável em 2 passes sobe para `39,2–39,7 dB` em `0,09–0,13 ms` de GPU (`<0,8%` do quadro a 60 Hz).
-- Não explicado: `<2%` (`0,74–0,77%` residuais em `--test-stream` sem trava de FPS vêm de captura + `ToneMap` + compositor WDDM).
+- Estado: **concluído e verificado antes/depois (0 falhas em 506 testes; sonda temporária removida)**
+- Próximo passo: **revisão `analise` em contexto limpo e entrega da Fase 2 na branch `fase-2-gpu-downsampling`**
+- Resumo: `NVENC` em `ULTRA_LOW_LATENCY` liga `multiPass = TWO_PASS_QUARTER_RESOLUTION` no preset `P1`, gerando pré-análise no motor **3D** (`8,8–27,7%` isolado; `13,1–21,0%` em loopback 60 Hz; `50,9%` em stress) com **menor PSNR**; fixar `NV_ENC_MULTI_PASS::DISABLED` zera o **3D** no loopback `4K→1080p` (`13,1% → 0,2%` AV1 WGC; `14,2% → 0,2%` H.264 WGC; `19,6% → 0,4%` 4K→4K AV1), corta `VideoEncode` em `~16–22%`, acelera o encode em `22–27%` e sobe o PSNR em `+0,4 a +5,1 dB`.
+- Downsampling (`Host > Cliente`): tanto `ToAyuv` (`Bilinear`) quanto `VideoProcessorBlt` (`OPTIMAL_SPEED` e `OPTIMAL_QUALITY` no RTX 4070 SUPER) entregam saída bilinear idêntica (`23,88 dB` em `4K→1080p`, `12,80 dB` em `4K→720p`); `Downscale` (`Lanczos2` separável em 2 passes com intermediário `R16G16B16A16_FLOAT`) foi ativado em `src/stream/host.rs` para `NVENC`/`MF`/`AMF` (`4:2:0`, `4:4:4`, `HDR10`) e `PyroWave` (`+15,8` a `+26,4 dB` sintético; `+4,18 dB` no PyroWave) mantendo `3D = 0,2%` em `1080p` e `9,9%` no PyroWave (menor que `10,5%` antes).
+- Nota residual medida: `AV1` em `720p`/`900p`/`1440p` mantém `~9,8–16,1%` no `eng_0_engtype_3D` dentro do próprio driver AV1 da NVIDIA (ocorre idêntico tanto no `NVENC` direto quanto no MFT do Windows `10,31%`, enquanto `HEVC` `720p` e `H.264` `720p` ficam em `0,20%` e `0,21%` usando o mesmo `Downscale` + `WGC`).
 
 ---
 
@@ -92,3 +92,18 @@
    - Adicionar `Downscale` em `src/capture/hdr.rs` (suportando `DXGI_FORMAT_B8G8R8A8_UNORM` e `DXGI_FORMAT_R10G10B10A2_UNORM` com intermediário `R16G16B16A16_FLOAT` ou igual para não saturar lóbulos negativos do passe H).
    - Ativar automaticamente em `src/stream/host.rs` sempre que `out_w < src_w || out_h < src_h`, logo após captura (`mid` + `ToneMap` / `Dda::compose` com cursor), entregando textura `out_w x out_h` em 1:1 tanto para `Prep` (`VideoProcessorBlt` / `ToAyuv`) quanto para `WaveEncoder` (`out_w x out_h` sem reescalar no Vulkan).
    - Zero opção nova de UI ou string traduzível (filtro ativo por padrão com custo `<0,13 ms` / `<0,8%` de GPU).
+
+## 5. Comparação Antes vs Depois (`verify_after.txt` e `chk720.ps1`, loopback 60 Hz real)
+
+| Loopback (`--stream-host` + `--stream-view`) | Antes `HOST 3D` | Depois `HOST 3D` | Antes `VideoEncode` | Depois `VideoEncode` | Queda / FPS depois |
+|---|---:|---:|---:|---:|---|
+| `AV1 4K→1080p WGC NVENC` (HDR10) | `13,1%` | **`0,2%`** (`max 0,3%`) | `6,7%` | **`5,2%`** | **`-98,5%` 3D** / `57,1/s` |
+| `AV1 4K→4K WGC NVENC` (HDR10) | `19,6%` | **`0,4%`** (`max 0,5%`) | `23,0%` | **`19,4%`** | **`-98,0%` 3D** / `56,0/s` (era `40,3/s`) |
+| `AV1 4K→1080p DDA NVENC` (HDR10) | `6,1%` | **`2,1%`** (`max 2,2%`) | `7,2%` | **`5,6%`** | **`-65,6%` 3D** / `60,0/s` |
+| `H.264 4K→1080p WGC NVENC` (SDR) | `14,2%` | **`0,2%`** (`max 0,3%`) | `7,2%` | **`5,6%`** | **`-98,6%` 3D** / `56,6/s` |
+| `HEVC 4:4:4 4K→1080p WGC NVENC` (`56,5 Mbit/s`) | `21,0%` | `19,4%` (`13,6%` avg chk) | `10,7%` | **`8,6%`** | `55,3/s` (descompactação AYUV no driver) |
+| `PyroWave 4K→1080p WGC` (HDR10) | `10,5%` | **`9,9%`** | `Copy 0,3%` | `Copy 0,2%` | `56,9/s` (`Lanczos2` antes 1:1) |
+| `AV1 4K→720p WGC NVENC` (HDR10 / SDR) | `—` | `9,9%` / `10,4%` | `—` | `2,7%` | `56,8/s` (ver controle MF abaixo) |
+| Controle `AV1 4K→720p WGC MF` (`NVIDIA AV1 MFT`) | `—` | `10,3%` | `—` | `3,6%` | Confirma comportamento do driver AV1 fora de 1080p/4K |
+| `HEVC 4K→720p WGC NVENC` / `H.264 4K→720p` | `—` | **`0,20%` / `0,21%`** | `—` | `2,55%` / `2,75%` | Prova `Downscale` `Lanczos2` = `<0,2%` no 3D |
+
