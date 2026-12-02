@@ -11,15 +11,17 @@ const VERBS: [(&str, &str, &str); 2] = [
     ("PrismaSearch", "--search=", "Pesquisar aqui com o Prisma"),
     ("PrismaSpace", "--space=", "Ver o espaço em disco com o Prisma"),
 ];
-const SHARE_BASES: [&str; 2] = ["*", "Directory"];
+const ITEM_BASES: [&str; 2] = ["*", "Directory"];
 const SHARE_VERB: (&str, &str, &str) = ("PrismaShareFile", "--share-file=", "Compartilhar no Prisma");
+const DRIVE_VERB: (&str, &str, &str) = ("PrismaBackupDrive", "--backup-drive=", "Subir para o Drive");
 
-/// O que o menu pede: abrir Pesquisar, Espaço em disco ou Compartilhar arquivos neste caminho.
+/// O que o menu pede: abrir Pesquisar, Espaço em disco, Compartilhar ou Backup no Drive neste caminho.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Open {
     Search = 1,
     Space = 2,
     ShareFile = 3,
+    BackupDrive = 4,
 }
 
 impl Open {
@@ -28,6 +30,7 @@ impl Open {
             Open::Search => VERBS[0].1,
             Open::Space => VERBS[1].1,
             Open::ShareFile => SHARE_VERB.1,
+            Open::BackupDrive => DRIVE_VERB.1,
         }
     }
     pub fn from(n: usize) -> Option<Open> {
@@ -35,38 +38,41 @@ impl Open {
             1 => Some(Open::Search),
             2 => Some(Open::Space),
             3 => Some(Open::ShareFile),
+            4 => Some(Open::BackupDrive),
             _ => None,
         }
+    }
+}
+
+fn push_verb(out: &mut Vec<(String, &'static str, String)>, bases: &[&str], verb: &str, flag: &str, text: &str, arg: &str, exe: &str, label: &impl Fn(&str) -> String) {
+    for base in bases {
+        let key = format!("Software\\Classes\\{base}\\shell\\{verb}");
+        out.push((key.clone(), "", label(text)));
+        out.push((key.clone(), "Icon", format!("\"{exe}\",0")));
+        out.push((format!("{key}\\command"), "", format!("\"{exe}\" {flag}\"{arg}\"")));
     }
 }
 
 /// Chave (sob HKCU), nome do valor ("" é o padrão) e texto de cada valor gravado.
 fn entries(exe: &str, label: impl Fn(&str) -> String) -> Vec<(String, &'static str, String)> {
     let mut out = Vec::new();
-    for base in BASES {
-        for (verb, flag, text) in VERBS {
-            let key = format!("Software\\Classes\\{base}\\shell\\{verb}");
-            out.push((key.clone(), "", label(text)));
-            out.push((key.clone(), "Icon", format!("\"{exe}\",0")));
-            out.push((format!("{key}\\command"), "", format!("\"{exe}\" {flag}\"%V\"")));
-        }
+    for (verb, flag, text) in VERBS {
+        push_verb(&mut out, &BASES, verb, flag, text, "%V", exe, &label);
     }
     if cfg!(feature = "stream") {
         let (verb, flag, text) = SHARE_VERB;
-        for base in SHARE_BASES {
-            let key = format!("Software\\Classes\\{base}\\shell\\{verb}");
-            out.push((key.clone(), "", label(text)));
-            out.push((key.clone(), "Icon", format!("\"{exe}\",0")));
-            out.push((format!("{key}\\command"), "", format!("\"{exe}\" {flag}\"%1\"")));
-        }
+        push_verb(&mut out, &ITEM_BASES, verb, flag, text, "%1", exe, &label);
     }
+    let (verb, flag, text) = DRIVE_VERB;
+    push_verb(&mut out, &ITEM_BASES, verb, flag, text, "%1", exe, &label);
     out
 }
 
 fn verb_keys() -> impl Iterator<Item = String> {
     let base = BASES.into_iter().flat_map(|b| VERBS.into_iter().map(move |(v, _, _)| format!("Software\\Classes\\{b}\\shell\\{v}")));
-    let share = SHARE_BASES.into_iter().map(|b| format!("Software\\Classes\\{b}\\shell\\{}", SHARE_VERB.0));
-    base.chain(share)
+    let item_verbs = [SHARE_VERB.0, DRIVE_VERB.0];
+    let items = ITEM_BASES.into_iter().flat_map(move |b| item_verbs.into_iter().map(move |v| format!("Software\\Classes\\{b}\\shell\\{v}")));
+    base.chain(items)
 }
 
 /// Grava (no idioma atual e com o caminho deste .exe) ou apaga as entradas.
@@ -88,28 +94,35 @@ pub fn set(on: bool) -> bool {
     })
 }
 
+fn clean_item(rest: &str) -> Option<String> {
+    if rest.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let clean = rest.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let b = clean.as_bytes();
+    let drive_root = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if drive_root {
+        return None;
+    }
+    let drive_item = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let unc_item = clean.starts_with("\\\\") && clean[2..].split('\\').filter(|s| !s.is_empty()).count() >= 3;
+    if (!drive_item && !unc_item) || !std::path::Path::new(clean).exists() {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
 /// A pasta ou item pedido pelo menu, se a linha de comando trouxe uma.
 pub fn from_args(args: &[String]) -> Option<(Open, String)> {
     args.iter().find_map(|a| {
         if let Some(rest) = a.strip_prefix("--share-file=") {
-            if rest.chars().any(|c| c.is_control()) {
-                return None;
-            }
-            let clean = rest.trim().trim_matches('"').trim_end_matches(['\\', '/']);
-            if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
-                return None;
-            }
-            let b = clean.as_bytes();
-            let drive_root = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-            if drive_root {
-                return None;
-            }
-            let drive_item = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
-            let unc_item = clean.starts_with("\\\\") && clean[2..].split('\\').filter(|s| !s.is_empty()).count() >= 3;
-            if (!drive_item && !unc_item) || !std::path::Path::new(clean).exists() {
-                return None;
-            }
-            return Some((Open::ShareFile, clean.to_string()));
+            return clean_item(rest).map(|p| (Open::ShareFile, p));
+        }
+        if let Some(rest) = a.strip_prefix("--backup-drive=") {
+            return clean_item(rest).map(|p| (Open::BackupDrive, p));
         }
         let (kind, rest) = if let Some(r) = a.strip_prefix("--search=") {
             (Open::Search, r)
@@ -154,7 +167,7 @@ mod tests {
     #[test]
     fn builds_the_keys() {
         let e = entries(r"C:\Program Files\Prisma\prisma.exe", |t| t.to_string());
-        let expected_len = if cfg!(feature = "stream") { 24 } else { 18 };
+        let expected_len = if cfg!(feature = "stream") { 30 } else { 24 };
         assert_eq!(e.len(), expected_len);
         assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Drive\shell\PrismaSpace\command"
             && n.is_empty()
@@ -167,7 +180,12 @@ mod tests {
             assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Directory\shell\PrismaShareFile" && n.is_empty() && v == "Compartilhar no Prisma"));
             assert!(!e.iter().any(|(k, _, _)| k.contains("Drive\\shell\\PrismaShareFile") || k.contains("Background\\shell\\PrismaShareFile")));
         }
-        assert_eq!(verb_keys().count(), 8);
+        assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\*\shell\PrismaBackupDrive\command"
+            && n.is_empty()
+            && v == r#""C:\Program Files\Prisma\prisma.exe" --backup-drive="%1""#));
+        assert!(e.iter().any(|(k, n, v)| k == r"Software\Classes\Directory\shell\PrismaBackupDrive" && n.is_empty() && v == "Subir para o Drive"));
+        assert!(!e.iter().any(|(k, _, _)| k.contains("Drive\\shell\\PrismaBackupDrive") || k.contains("Background\\shell\\PrismaBackupDrive")));
+        assert_eq!(verb_keys().count(), 10);
     }
 
     #[test]
@@ -178,13 +196,15 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(&file, b"ok").unwrap();
 
-        assert_eq!(from_args(&args(&format!("--share-file={}", file.display()))), Some((Open::ShareFile, file.display().to_string())));
-        assert_eq!(from_args(&args(&format!("--share-file={}\\", sub.display()))), Some((Open::ShareFile, sub.display().to_string())));
-        assert_eq!(from_args(&args("--share-file=")), None);
-        assert_eq!(from_args(&args("--share-file=C:\\")), None);
-        assert_eq!(from_args(&args("--share-file=D:\"")), None);
-        assert_eq!(from_args(&args(&format!("--share-file={}\x07", file.display()))), None);
-        assert_eq!(from_args(&args(&format!("--share-file={}", dir.join("nao_existe.bin").display()))), None);
+        for (flag, expected) in [("--share-file=", Open::ShareFile), ("--backup-drive=", Open::BackupDrive)] {
+            assert_eq!(from_args(&args(&format!("{flag}{}", file.display()))), Some((expected, file.display().to_string())));
+            assert_eq!(from_args(&args(&format!("{flag}{}\\", sub.display()))), Some((expected, sub.display().to_string())));
+            assert_eq!(from_args(&args(flag)), None);
+            assert_eq!(from_args(&args(&format!("{flag}C:\\"))), None);
+            assert_eq!(from_args(&args(&format!("{flag}D:\""))), None);
+            assert_eq!(from_args(&args(&format!("{flag}{}\x07", file.display()))), None);
+            assert_eq!(from_args(&args(&format!("{flag}{}", dir.join("nao_existe.bin").display()))), None);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

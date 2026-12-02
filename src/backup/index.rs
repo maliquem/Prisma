@@ -72,6 +72,12 @@ impl Index {
     /// numa pasta dele (entra com data 0, nome via `plan::fix_name`). Nome ou pasta trocados lá não contam: vale
     /// o caminho do PC e o id segue o mesmo. Devolve se mudou algo.
     pub fn apply(&mut self, ch: &[Change]) -> bool {
+        self.apply_for(ch, None)
+    }
+
+    /// Como [`Index::apply`], mas quando `only_file` é `Some(nome)` (item único), ignora criação de
+    /// subpastas e de outros arquivos fora de `nome` na raiz da pasta `<PC>`.
+    pub fn apply_for(&mut self, ch: &[Change], only_file: Option<&str>) -> bool {
         let by_id = self.by_id();
         let mut dir_of: HashMap<String, String> = self.dirs.iter().map(|(r, id)| (id.clone(), r.clone())).collect();
         let mut hit = false;
@@ -91,7 +97,7 @@ impl Index {
                         more = true;
                     }
                     Some(_) => {}
-                    None if c.gone => {}
+                    None if c.gone || only_file.is_some() => {}
                     None => {
                         if let Some(p) = c.parents.iter().find_map(|p| dir_of.get(p)).cloned() {
                             let rel = plan::join(&p, &plan::fix_name(&c.item.name));
@@ -131,7 +137,11 @@ impl Index {
                 }
             } else if !c.gone && !by_id.contains_key(&c.id) {
                 if let Some(p) = c.parents.iter().find_map(|p| dir_of.get(p)) {
-                    let rel = plan::join(p, &plan::fix_name(&c.item.name));
+                    let fixed = plan::fix_name(&c.item.name);
+                    if only_file.is_some_and(|name| !p.is_empty() || !fixed.eq_ignore_ascii_case(name)) {
+                        continue;
+                    }
+                    let rel = plan::join(p, &fixed);
                     match self.files.get(&rel) {
                         None => {}
                         Some(e) if e.gone => {}
@@ -225,5 +235,20 @@ mod tests {
         let mut ix = base.clone();
         assert!(!ix.apply(&[file("Z", "r", "e.txt", "zz", false)]));
         assert_eq!(ix.files["e.txt"].id, "X");
+    }
+
+    #[test]
+    fn aplica_mudancas_só_do_arquivo_único() {
+        use super::super::provider::Remote;
+        let dir = |id: &str, parent: &str, name: &str| Change { id: id.into(), gone: false, parents: vec![parent.into()], item: Remote { id: id.into(), name: name.into(), dir: true, ..Default::default() } };
+        let file = |id: &str, parent: &str, name: &str, sha: &str| Change { id: id.into(), gone: false, parents: vec![parent.into()], item: Remote { id: id.into(), name: name.into(), size: sha.len() as u64, sha256: sha.into(), ..Default::default() } };
+        let mut ix = Index::default();
+        ix.dirs.insert(String::new(), "pc".into());
+        ix.files.insert("contrato.pdf".into(), Entry { size: 2, mtime: 5, sha: "aa".into(), id: "C1".into(), ..Default::default() });
+        // Subpasta irmã e outro arquivo em <PC> não entram no índice; edição em contrato.pdf entra.
+        assert!(ix.apply_for(&[dir("D9", "pc", "OutraPasta"), file("F9", "pc", "outro.txt", "zz"), file("C1", "pc", "contrato.pdf", "bbb")], Some("contrato.pdf")));
+        assert!(!ix.dirs.contains_key("OutraPasta"));
+        assert!(!ix.files.contains_key("outro.txt"));
+        assert_eq!(ix.files["contrato.pdf"].rsha, "bbb");
     }
 }

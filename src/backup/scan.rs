@@ -115,6 +115,18 @@ pub fn scan_ex(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Scan> {
     Some(Scan { files: out, skipped })
 }
 
+/// Varre um arquivo único (`rel` é o nome dele no Drive). `None` quando a pasta-mãe não existe (ou
+/// o caminho virou pasta); `Some(vazio)` quando a pasta existe e o arquivo sumiu localmente.
+pub fn scan_file(path: &Path, rel: &str) -> Option<Scan> {
+    if let Some((size, mtime)) = stat(path) {
+        return Some(Scan { files: vec![Local { rel: rel.into(), size, mtime }], skipped: Skipped::default() });
+    }
+    if path.exists() || !path.parent().is_some_and(Path::is_dir) {
+        return None;
+    }
+    Some(Scan::default())
+}
+
 /// Tamanho e data de um arquivo agora.
 pub fn stat(p: &Path) -> Option<(u64, u64)> {
     use std::os::windows::fs::MetadataExt;
@@ -130,6 +142,12 @@ pub fn stat(p: &Path) -> Option<(u64, u64)> {
 /// Mudanças em caminhos que `skip` recusa (a pasta de dados do Prisma) não contam: senão a gravação do índice
 /// acordaria a vigia e daria uma rodada atrás da outra.
 pub fn watch(root: PathBuf, alive: impl Fn() -> bool, skip: impl Fn(&str) -> bool, changed: impl Fn()) {
+    watch_dir(root, true, alive, skip, changed);
+}
+
+/// Vigia `root` (com subpastas quando `recursive` é verdadeiro) e chama `changed` quando algo não
+/// recusado por `skip` muda. Pasta ausente: tenta de novo a cada minuto.
+pub fn watch_dir(root: PathBuf, recursive: bool, alive: impl Fn() -> bool, skip: impl Fn(&str) -> bool, changed: impl Fn()) {
     while alive() {
         let h = unsafe {
             CreateFileW(
@@ -150,7 +168,7 @@ pub fn watch(root: PathBuf, alive: impl Fn() -> bool, skip: impl Fn(&str) -> boo
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
         loop {
             let mut got = 0u32;
-            let ok = unsafe { ReadDirectoryChangesW(h, buf.as_mut_ptr() as *mut _, (buf.len() * 4) as u32, true, filter, Some(&mut got), None, None) };
+            let ok = unsafe { ReadDirectoryChangesW(h, buf.as_mut_ptr() as *mut _, (buf.len() * 4) as u32, recursive, filter, Some(&mut got), None, None) };
             if ok.is_err() || !alive() {
                 break;
             }
@@ -241,5 +259,23 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn varre_arquivo_unico() {
+        let dir = std::env::temp_dir().join(format!("prisma-backup-scan-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("doc.txt");
+        std::fs::write(&file, b"abcd").unwrap();
+        let got = scan_file(&file, "doc.txt").unwrap();
+        assert_eq!(got.files.len(), 1);
+        assert_eq!(got.files[0].rel, "doc.txt");
+        assert_eq!(got.files[0].size, 4);
+        std::fs::remove_file(&file).unwrap();
+        // Pasta-mãe existe e arquivo sumiu: devolve lista vazia (não ausente).
+        assert_eq!(scan_file(&file, "doc.txt"), Some(Scan::default()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(scan_file(&file, "doc.txt").is_none());
     }
 }

@@ -3907,3 +3907,26 @@ Crie o bot com /newbot no @BotFather e copie o token da API.	在 @BotFather 中�
 Documentação oficial da Bot API do Telegram.	Telegram Bot API 官方文档。
 Atalhos globais para abrir programas e funções do Prisma.	用于打开程序和 Prisma 功能的全局快捷键。
 Crie um projeto → ative a Google Drive API → Tela de consentimento (Em produção + escopo drive.file) → ID do cliente OAuth (App para computador) → baixe o JSON.	创建项目 → 启用 Google Drive API → 权限同意屏幕（生产状态 + drive.file 范围）→ OAuth 客户端 ID（桌面应用）→ 下载 JSON。
+Subir para o Drive	上传到云端硬盘
+Menu do Prisma no botão direito do Explorer	在资源管理器右键菜单中显示 Prisma 菜单
+Adiciona Pesquisar, Espaço em disco, Compartilhar no Prisma e Subir para o Drive ao botão direito do Explorer.	将搜索、磁盘空间、通过 Prisma 共享以及上传到云端硬盘添加到资源管理器右键菜单。
+Envia as pastas e arquivos que você escolher para o seu Google Drive.	将您选择的文件夹和文件上传到 Google 云端硬盘。
+Adicione uma pasta ou arquivo para começar. Eles vão para a pasta Prisma Backup do seu Drive.	添加文件夹或文件以开始。它们会保存在云端硬盘的 Prisma Backup 文件夹中。
+Nenhuma pasta ou arquivo no backup ainda.	备份中还没有文件夹或文件。
+Arquivo ou disco ausente	文件或磁盘缺失
+Só este arquivo	仅此文件
+Fazer agora, só este arquivo	立即仅上传此文件
+O arquivo ou o disco não está aqui. Nada é feito com ele até voltar.	文件或磁盘缺失。在它恢复之前不会进行任何操作。
+Tirar este arquivo do backup?	从备份中移除此文件？
+O Prisma para de enviar o arquivo. O que já está no Drive fica lá, e nada muda no PC.	Prisma 将停止上传此文件。云端硬盘中已有的文件会保留，电脑上不会有任何改动。
+arquivo não encontrado	未找到文件
+esse arquivo já está no backup	此文件已在备份中
+esse arquivo já está dentro de uma pasta do backup	此文件已位于某个备份文件夹内
+já existe um arquivo dessa pasta no backup	备份中已有此文件夹中的文件
+Este arquivo já está no backup — enviando agora	此文件已在备份中 — 正在上传
+Este item já está no backup — conferindo agora	此项目已在备份中 — 正在检查
+Já existe um arquivo dessa pasta no backup	备份中已有此文件夹中的文件
+Arquivo adicionado ao backup — enviando para o Drive	已将文件添加到备份 — 正在上传到云端硬盘
+Pasta adicionada ao backup — enviando para o Drive	已将文件夹添加到备份 — 正在上传到云端硬盘
+Arquivo adicionado ao backup. Entre na conta do Google para enviar.	已将文件添加到备份。请登录 Google 账号以上传。
+Pasta adicionada ao backup. Entre na conta do Google para enviar.	已将文件夹添加到备份。请登录 Google 账号以上传。

@@ -22,6 +22,7 @@ pub const PICK_FOLDER: usize = 0;
 pub const PICK_CLIENT: usize = 1;
 /// A pasta para onde baixar um slot de save.
 pub const PICK_SAVE_DEST: usize = 2;
+pub const PICK_FILE: usize = 3;
 
 const TAB_SAVES: usize = 2;
 const TAB_DRIVEFS: usize = 3;
@@ -155,12 +156,89 @@ pub fn picked(app: &mut App, kind: usize, path: &str) {
             Ok(()) => app.toast.info("Cliente importado"),
             Err(why) => app.toast.info(why),
         }
-    } else if backup::folders().iter().any(|f| backup::same_or_inside(&f.root, path)) {
+    } else if let Some(hit) = backup::folders().into_iter().find(|f| backup::same_or_inside(&f.root, path)) {
         // A mesma recusa de `backup::add`, antes de a pessoa escolher na árvore à toa.
-        app.toast.info("essa pasta já está no backup, ou dentro de outra que está");
+        app.toast.info(if hit.is_file {
+            "já existe um arquivo dessa pasta no backup"
+        } else {
+            "essa pasta já está no backup, ou dentro de outra que está"
+        });
     } else {
         let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
         app.bk.tree = Some(Tree::new(None, path.to_path_buf(), excl));
+    }
+    app.bk.stale();
+}
+
+/// Arquivos escolhidos dentro do Prisma (`Adicionar arquivo`).
+pub fn picked_files(app: &mut App, paths: &[String]) {
+    let mut last_id = None;
+    let mut first_err = None;
+    for p in paths {
+        match backup::add_file(Path::new(p)) {
+            Ok(id) => last_id = Some(id),
+            Err(why) => {
+                first_err.get_or_insert(why);
+            }
+        }
+    }
+    if let Some(id) = last_id {
+        app.bk.sel = id;
+        app.bk.tree = None;
+        app.bk.removal = None;
+        app.bk.tab = 0;
+        if let Some(why) = first_err {
+            app.toast.info(why);
+        } else if !backup::logged_in() {
+            app.toast.info("Arquivo adicionado ao backup. Entre na conta do Google para enviar.");
+        }
+    } else if let Some(why) = first_err {
+        app.toast.info(why);
+    }
+    app.bk.stale();
+}
+
+/// Chamado pelo menu do botão direito do Explorer ("Subir para o Drive") em arquivo ou pasta.
+pub fn open_from_explorer(app: &mut App, raw: &str) {
+    app.bk.tree = None;
+    app.bk.removal = None;
+    app.bk.tab = 0;
+    let path = Path::new(raw);
+    if let Some(hit) = backup::folders().into_iter().find(|f| backup::same_or_inside(&f.root, path)) {
+        app.bk.sel = hit.id;
+        if hit.is_file && path.is_file() {
+            backup::run_folder(hit.id);
+            app.toast.info("Este arquivo já está no backup — enviando agora");
+        } else if !hit.is_file {
+            backup::run_folder(hit.id);
+            app.toast.info("Este item já está no backup — conferindo agora");
+        } else {
+            app.toast.info("Já existe um arquivo dessa pasta no backup");
+        }
+    } else if path.is_file() {
+        match backup::add_file(path) {
+            Ok(id) => {
+                app.bk.sel = id;
+                app.toast.info(if backup::logged_in() {
+                    "Arquivo adicionado ao backup — enviando para o Drive"
+                } else {
+                    "Arquivo adicionado ao backup. Entre na conta do Google para enviar."
+                });
+            }
+            Err(why) => app.toast.info(why),
+        }
+    } else {
+        match backup::add(path) {
+            Ok(id) => {
+                app.bk.sel = id;
+                app.toast.info(if backup::logged_in() {
+                    "Pasta adicionada ao backup — enviando para o Drive"
+                } else {
+                    "Pasta adicionada ao backup. Entre na conta do Google para enviar."
+                });
+            }
+            Err(why) => app.toast.info(why),
+        }
     }
     app.bk.stale();
 }
@@ -412,12 +490,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     backup_saves::tick(app);
     backup_saves::ask(ui, app);
     if app.bk.removal.is_some() {
-        header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", 28.0);
+        header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", 28.0);
         removal(ui, app, rect(a.x + 28.0, 88.0, a.w - 56.0, a.h - 108.0));
         return;
     }
     if let Some(t) = &mut app.bk.tree {
-        header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", 28.0);
+        header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", 28.0);
         if let Some(save) = backup_tree::draw(ui, t, rect(a.x + 28.0, 88.0, a.w - 56.0, a.h - 108.0)) {
             if save {
                 confirm(app);
@@ -435,7 +513,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     // Saves e App do Drive usam toda a altura, sem os botões nem o rodapé das pastas do Prisma.
     let own_layout = matches!(app.bk.tab, TAB_SAVES | TAB_DRIVEFS);
-    header_room(ui, a, "Backup", "Envia as pastas que você escolher para o seu Google Drive.", if own_layout { 28.0 } else { 340.0 });
+    header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", if own_layout { 28.0 } else { 340.0 });
     let any = !s.folders.is_empty();
     if !own_layout {
         if ui.button_ex("bk-run", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Fazer agora", true, any) {
@@ -475,7 +553,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         match s.folders.iter().find(|f| f.id == app.bk.sel) {
             Some(v) if app.bk.tab == 0 => state(ui, app, v, r),
             Some(v) => rules(ui, app, v, r),
-            None => ui.c.text_wrap(rect(r.x + 20.0, r.y + 20.0, r.w - 40.0, 80.0), "Adicione uma pasta para começar. Ela vai para a pasta Prisma Backup do seu Drive.", 14.0, MUTED, Weight::Regular),
+            None => ui.c.text_wrap(rect(r.x + 20.0, r.y + 20.0, r.w - 40.0, 80.0), "Adicione uma pasta ou arquivo para começar. Eles vão para a pasta Prisma Backup do seu Drive.", 14.0, MUTED, Weight::Regular),
         }
     }
     progress(ui, app, &s, rect(x, body.bottom() + 12.0, body.w, 94.0));
@@ -483,9 +561,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
 fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
     ui.card(l);
-    let list = rect(l.x + 8.0, l.y + 8.0, l.w - 16.0, l.h - 68.0);
+    let list = rect(l.x + 8.0, l.y + 8.0, l.w - 16.0, l.h - 104.0);
     if s.folders.is_empty() {
-        ui.c.text_wrap(rect(l.x + 16.0, l.y + 16.0, l.w - 32.0, 60.0), "Nenhuma pasta no backup ainda.", 13.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(l.x + 16.0, l.y + 16.0, l.w - 32.0, 60.0), "Nenhuma pasta ou arquivo no backup ainda.", 13.0, MUTED, Weight::Regular);
     }
     ui.begin_scroll("bk-folders", list, s.folders.len() as f32 * 54.0);
     for (i, f) in s.folders.iter().enumerate() {
@@ -499,7 +577,7 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
         }
         ui.c.text_raw(rect(r.x + 12.0, r.y + 7.0, r.w - 24.0, 20.0), &f.name, 14.0, TEXT, Align::Left, Weight::Regular);
         let (note, color) = if f.absent {
-            (tr("Pasta ou disco ausente").into_owned(), WARN)
+            (tr(if f.is_file { "Arquivo ou disco ausente" } else { "Pasta ou disco ausente" }).into_owned(), WARN)
         } else if app.bk.held(f.id).is_some() {
             (tr("Esperando a sua resposta").into_owned(), WARN)
         } else if !f.scanned {
@@ -509,12 +587,16 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
         } else {
             (tr("Nada pendente").into_owned(), MUTED)
         };
-        ui.c.text_raw(rect(r.x + 12.0, r.y + 27.0, r.w - 24.0, 18.0), &note, 12.0, color, Align::Left, Weight::Regular);
+        let sub = if f.is_file { format!("{} · {note}", tr("Arquivo")) } else { note };
+        ui.c.text_raw(rect(r.x + 12.0, r.y + 27.0, r.w - 24.0, 18.0), &sub, 12.0, color, Align::Left, Weight::Regular);
         ui.tip(r, &f.root.display().to_string());
     }
     ui.end_scroll();
-    if ui.button("bk-add", rect(l.x + 12.0, l.bottom() - 52.0, l.w - 24.0, 40.0), "Adicionar pasta", false) {
+    if ui.button("bk-add", rect(l.x + 12.0, l.bottom() - 90.0, l.w - 24.0, 36.0), "Adicionar pasta", false) {
         pick(app, PICK_FOLDER);
+    }
+    if ui.button("bk-add-file", rect(l.x + 12.0, l.bottom() - 48.0, l.w - 24.0, 36.0), "Adicionar arquivo", false) {
+        pick(app, PICK_FILE);
     }
 }
 
@@ -522,17 +604,25 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
 fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     let x = r.x + 16.0;
     let w = r.w - 32.0;
-    ui.c.text_raw(rect(x, r.y + 14.0, w - 330.0, 36.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
-    let files = rect(r.right() - 326.0, r.y + 14.0, 150.0, 36.0);
-    if ui.button_ex("bk-files", files, "Escolher arquivos", false, !f.absent) {
-        open_tree(app, f.id);
+    let path_w = if f.is_file { w - 170.0 } else { w - 330.0 };
+    ui.c.text_raw(rect(x, r.y + 14.0, path_w, 36.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
+    if !f.is_file {
+        let files = rect(r.right() - 326.0, r.y + 14.0, 150.0, 36.0);
+        if ui.button_ex("bk-files", files, "Escolher arquivos", false, !f.absent) {
+            open_tree(app, f.id);
+        }
+        ui.tip(files, "Marcar ou desmarcar o que desta pasta vai para o Drive");
     }
-    ui.tip(files, "Marcar ou desmarcar o que desta pasta vai para o Drive");
-    if ui.button_ex("bk-run1", rect(r.right() - 166.0, r.y + 14.0, 150.0, 36.0), "Só esta pasta", false, !f.absent) {
+    let (run_lbl, run_tip) = if f.is_file {
+        ("Só este arquivo", "Fazer agora, só este arquivo")
+    } else {
+        ("Só esta pasta", "Fazer agora, só nesta pasta")
+    };
+    if ui.button_ex("bk-run1", rect(r.right() - 166.0, r.y + 14.0, 150.0, 36.0), run_lbl, false, !f.absent) {
         backup::run_folder(f.id);
         app.bk.stale();
     }
-    ui.tip(rect(r.right() - 166.0, r.y + 14.0, 150.0, 36.0), "Fazer agora, só nesta pasta");
+    ui.tip(rect(r.right() - 166.0, r.y + 14.0, 150.0, 36.0), run_tip);
 
     // Parada no limite: a faixa empurra o resto para baixo.
     let mut top = r.y + 60.0;
@@ -584,7 +674,11 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     let list = rect(r.x + 8.0, top + 128.0, r.w - 16.0, r.bottom() - top - 136.0);
     if d.items.is_empty() {
         let why = if f.absent {
-            "A pasta ou o disco não está aqui. Nada é feito com ela até voltar."
+            if f.is_file {
+                "O arquivo ou o disco não está aqui. Nada é feito com ele até voltar."
+            } else {
+                "A pasta ou o disco não está aqui. Nada é feito com ela até voltar."
+            }
         } else if !f.scanned {
             "O estado aparece depois da primeira conferência da pasta."
         } else {
@@ -688,7 +782,8 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         _ => 66.0,
     };
     let limit_h = if app.bk.ask_limit { 146.0 } else { 88.0 };
-    ui.begin_scroll("bk-rules", area, 510.0 + limit_h + chips_h + fields + (f.excl.len() - backup_tree::unchecked(&f.excl)) as f32 * 30.0);
+    let base_h = if f.is_file { 330.0 } else { 510.0 + (f.excl.len() - backup_tree::unchecked(&f.excl)) as f32 * 30.0 };
+    ui.begin_scroll("bk-rules", area, base_h + limit_h + chips_h + fields);
     let mut y = area.y + 8.0;
     ui.c.text_raw(rect(x, y, w, 20.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
     y += 32.0;
@@ -805,47 +900,49 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     ui.c.text_raw(rect(x, y, w, 20.0), &next_text(&f, v.next), 13.0, TEXT2, Align::Left, Weight::Regular);
     y += 36.0;
 
-    ui.title(rect(x, y, w, 20.0), "Não enviar");
-    y += 28.0;
-    if ui.button_ex("bk-files2", rect(x, y, 260.0, 34.0), "Escolher arquivos e pastas", false, !v.absent) {
-        open_tree(app, f.id);
-    }
-    ui.c.text_raw(rect(x + 274.0, y, w - 274.0, 34.0), &backup_tree::count_text(&f.excl), 13.0, TEXT2, Align::Left, Weight::Regular);
-    y += 46.0;
-    ui.c.text(rect(x, y, w, 18.0), "Nomes de arquivo ou pasta; * e ? valem qualquer coisa.", 12.0, MUTED, Align::Left, Weight::Regular);
-    y += 26.0;
     let mut drop = None;
-    // As entradas com `\` são o que a árvore desmarcou: aqui ficam só os nomes.
-    for (i, p) in f.excl.iter().enumerate().filter(|(_, p)| !p.starts_with('\\')) {
-        ui.c.text_raw(rect(x + 8.0, y, w.min(420.0) - 48.0, 28.0), p, 13.0, TEXT2, Align::Left, Weight::Regular);
-        let xr = rect(x + w.min(420.0) - 30.0, y + 2.0, 24.0, 24.0);
-        let hov = ui.is_hover(xr);
-        ui.c.icon(xr.x + 4.0, xr.y + 4.0, 16.0, ICON_X, if hov { WARN } else { MUTED });
-        ui.tip(xr, "Tirar da lista");
-        if ui.hit(&format!("bk-x{i}"), xr) {
-            drop = Some(i);
+    if !f.is_file {
+        ui.title(rect(x, y, w, 20.0), "Não enviar");
+        y += 28.0;
+        if ui.button_ex("bk-files2", rect(x, y, 260.0, 34.0), "Escolher arquivos e pastas", false, !v.absent) {
+            open_tree(app, f.id);
         }
-        y += 30.0;
-    }
-    ui.search("bk-pat", rect(x, y + 4.0, 280.0, 36.0), &mut app.bk.pattern, "Ex.: node_modules ou *.iso");
-    if ui.button("bk-pat-add", rect(x + 290.0, y + 4.0, 130.0, 36.0), "Adicionar", false) {
-        match pattern(&app.bk.pattern, &f.excl) {
-            Ok(p) => {
-                let mut list = f.excl.clone();
-                list.push(p);
-                backup::set_excl(f.id, list);
-                app.bk.pattern.clear();
-                app.bk.stale();
+        ui.c.text_raw(rect(x + 274.0, y, w - 274.0, 34.0), &backup_tree::count_text(&f.excl), 13.0, TEXT2, Align::Left, Weight::Regular);
+        y += 46.0;
+        ui.c.text(rect(x, y, w, 18.0), "Nomes de arquivo ou pasta; * e ? valem qualquer coisa.", 12.0, MUTED, Align::Left, Weight::Regular);
+        y += 26.0;
+        // As entradas com `\` são o que a árvore desmarcou: aqui ficam só os nomes.
+        for (i, p) in f.excl.iter().enumerate().filter(|(_, p)| !p.starts_with('\\')) {
+            ui.c.text_raw(rect(x + 8.0, y, w.min(420.0) - 48.0, 28.0), p, 13.0, TEXT2, Align::Left, Weight::Regular);
+            let xr = rect(x + w.min(420.0) - 30.0, y + 2.0, 24.0, 24.0);
+            let hov = ui.is_hover(xr);
+            ui.c.icon(xr.x + 4.0, xr.y + 4.0, 16.0, ICON_X, if hov { WARN } else { MUTED });
+            ui.tip(xr, "Tirar da lista");
+            if ui.hit(&format!("bk-x{i}"), xr) {
+                drop = Some(i);
             }
-            Err(why) => app.toast.info(why),
+            y += 30.0;
         }
-    }
-    y += 48.0;
-    if ui.button("bk-defaults", rect(x, y, 200.0, 34.0), "Voltar ao padrão", false) {
-        // O padrão volta só nos nomes: o que a árvore desmarcou fica.
-        let ticks = f.excl.iter().filter(|e| e.starts_with('\\')).cloned();
-        backup::set_excl(f.id, DEFAULT_EXCL.iter().map(|s| s.to_string()).chain(ticks).collect());
-        app.bk.stale();
+        ui.search("bk-pat", rect(x, y + 4.0, 280.0, 36.0), &mut app.bk.pattern, "Ex.: node_modules ou *.iso");
+        if ui.button("bk-pat-add", rect(x + 290.0, y + 4.0, 130.0, 36.0), "Adicionar", false) {
+            match pattern(&app.bk.pattern, &f.excl) {
+                Ok(p) => {
+                    let mut list = f.excl.clone();
+                    list.push(p);
+                    backup::set_excl(f.id, list);
+                    app.bk.pattern.clear();
+                    app.bk.stale();
+                }
+                Err(why) => app.toast.info(why),
+            }
+        }
+        y += 48.0;
+        if ui.button("bk-defaults", rect(x, y, 200.0, 34.0), "Voltar ao padrão", false) {
+            // O padrão volta só nos nomes: o que a árvore desmarcou fica.
+            let ticks = f.excl.iter().filter(|e| e.starts_with('\\')).cloned();
+            backup::set_excl(f.id, DEFAULT_EXCL.iter().map(|s| s.to_string()).chain(ticks).collect());
+            app.bk.stale();
+        }
     }
     ui.end_scroll();
     if let Some(i) = drop {
@@ -857,7 +954,12 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
 
     let ask = format!("bk-del{}", f.id);
     if ui.button("bk-del", rect(x, r.bottom() - 52.0, 200.0, 40.0), "Tirar do backup", false) {
-        ui.ask(&ask, "Tirar esta pasta do backup?", "O Prisma para de enviar a pasta. O que já está no Drive fica lá, e nada muda no PC.");
+        let (ask_t, ask_b) = if f.is_file {
+            ("Tirar este arquivo do backup?", "O Prisma para de enviar o arquivo. O que já está no Drive fica lá, e nada muda no PC.")
+        } else {
+            ("Tirar esta pasta do backup?", "O Prisma para de enviar a pasta. O que já está no Drive fica lá, e nada muda no PC.")
+        };
+        ui.ask(&ask, ask_t, ask_b);
     }
     if ui.answered(&ask) {
         backup::remove(f.id);
@@ -1123,32 +1225,46 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
 pub fn test_fill(d: &mut Data, page: &str) {
     use crate::backup::{ComboResult, Recommendation};
 
-    let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now() };
-    d.folders = vec![
-        folder(1, "Documentos", r"C:\Users\a\Documents", Schedule::Weekly(0b0111110, 20 * 60 + 30)),
-        folder(2, "Fotos da viagem com um nome bem comprido", r"D:\Fotos\Fotos da viagem com um nome bem comprido", Schedule::OnChange),
-        folder(3, "Projetos", r"E:\Projetos", Schedule::Manual),
-    ];
-    let tree = backup_tree::test_tree(page == "backup-tree-add", d.folders[0].excl.clone());
-    if tree.id.is_some() {
+    let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now(), is_file: false };
+    d.folders = if page == "backup-empty" {
+        Vec::new()
+    } else {
+        vec![
+            folder(1, "Documentos", r"C:\Users\a\Documents", Schedule::Weekly(0b0111110, 20 * 60 + 30)),
+            folder(2, "Fotos da viagem com um nome bem comprido", r"D:\Fotos\Fotos da viagem com um nome bem comprido", Schedule::OnChange),
+            folder(3, "Projetos", r"E:\Projetos", Schedule::Manual),
+            Folder { id: 4, root: r"C:\Users\a\Desktop\contrato-2026.pdf".into(), name: "contrato-2026.pdf".into(), rules: Rules::default(), excl: Vec::new(), sched: Schedule::OnChange, last: copylist::now(), is_file: true },
+        ]
+    };
+    let tree = backup_tree::test_tree(page == "backup-tree-add", d.folders.first().map(|f| f.excl.clone()).unwrap_or_default());
+    if tree.id.is_some() && !d.folders.is_empty() {
         d.folders[0].excl = tree.excl.clone();
     }
-    let view = |f: &Folder, absent, n: [usize; 4], skipped| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], skipped, scanned: true, sched: f.sched, next: f.sched.next(f.last) };
-    let views = vec![
-        view(&d.folders[0], false, [12_480, 3, 27, 214], Skipped { links: 1, online: 2, excluded: 14, inaccessible: 0 }),
-        view(&d.folders[1], false, [840, 0, 0, 0], Skipped::default()),
-        view(&d.folders[2], true, [0, 0, 112, 0], Skipped::default()),
-    ];
-    d.items = [
-        ("Contratos\\2026\\contrato de aluguel assinado.pdf", 2_400_000, Status::Pending),
-        ("Notas\\lista.txt", 1_200, Status::Both),
-        ("Videos\\gravação da reunião de planejamento do trimestre com a equipe inteira, versão final.mkv", 3_800_000_000, Status::Pending),
-        ("Notas\\rascunho.docx", 48_000, Status::LocalOnly),
-        ("Antigos\\relatorio-2019.xlsx", 310_000, Status::RemoteOnly),
-    ]
-    .into_iter()
-    .map(|(rel, size, status)| Item { rel: rel.into(), size, status })
-    .collect();
+    let view = |f: &Folder, absent, n: [usize; 4], skipped| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), is_file: f.is_file, absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], skipped, scanned: true, sched: f.sched, next: f.sched.next(f.last) };
+    let views = if d.folders.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            view(&d.folders[0], false, [12_480, 3, 27, 214], Skipped { links: 1, online: 2, excluded: 14, inaccessible: 0 }),
+            view(&d.folders[1], false, [840, 0, 0, 0], Skipped::default()),
+            view(&d.folders[2], true, [0, 0, 112, 0], Skipped::default()),
+            view(&d.folders[3], false, [1, 0, 0, 0], Skipped::default()),
+        ]
+    };
+    d.items = if matches!(page, "backup-file" | "backup-file-rules") {
+        vec![Item { rel: "contrato-2026.pdf".into(), size: 2_400_000, status: Status::Both }]
+    } else {
+        [
+            ("Contratos\\2026\\contrato de aluguel assinado.pdf", 2_400_000, Status::Pending),
+            ("Notas\\lista.txt", 1_200, Status::Both),
+            ("Videos\\gravação da reunião de planejamento do trimestre com a equipe inteira, versão final.mkv", 3_800_000_000, Status::Pending),
+            ("Notas\\rascunho.docx", 48_000, Status::LocalOnly),
+            ("Antigos\\relatorio-2019.xlsx", 310_000, Status::RemoteOnly),
+        ]
+        .into_iter()
+        .map(|(rel, size, status)| Item { rel: rel.into(), size, status })
+        .collect()
+    };
     let progress = backup::Progress {
         running: true,
         files_done: 96,
@@ -1162,8 +1278,9 @@ pub fn test_fill(d: &mut Data, page: &str) {
     };
     let rate_limit_mb = if matches!(page, "backup-account" | "backup-speedtest" | "backup") { 15 } else { 0 };
     d.snap = Some(Snapshot { folders: views, progress, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32, rate_limit_mb });
-    d.sel = 1;
+    d.sel = if matches!(page, "backup-file" | "backup-file-rules") { 4 } else { 1 };
     d.tab = match page {
+        "backup-file-rules" => 1,
         p if p.starts_with("backup-rules") => 1,
         "backup-account" | "backup-no-client" | "backup-speedtest" | "backup-speedtest-running" => TAB_ACCOUNT,
         p if p.starts_with("backup-drivefs") => TAB_DRIVEFS,

@@ -50,10 +50,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         let mx = if app.elevated { 16.0 } else { 272.0 };
         let mut on = app.cfg.explorer_menu;
-        let label = "Pesquisar e Espaço em disco no botão direito do Explorer";
-        if ui.check("explorer-menu", rect(r0.x + mx, r0.y + 100.0, r0.w - mx - 16.0, 44.0), label, &mut on) {
+        let chk_r = rect(r0.x + mx, r0.y + 100.0, r0.w - mx - 16.0, 44.0);
+        let label = "Menu do Prisma no botão direito do Explorer";
+        if ui.check("explorer-menu", chk_r, label, &mut on) {
             app.set_explorer_menu(on);
         }
+        ui.tip(chk_r, "Adiciona Pesquisar, Espaço em disco, Compartilhar no Prisma e Subir para o Drive ao botão direito do Explorer.");
     } else {
         let t = "Instalar libera o início com o Windows e a troca do Gerenciador de Tarefas.";
         ui.c.text(rect(r0.x + 16.0, r0.y + 62.0, r0.w - 32.0, 22.0), t, 13.0, TEXT2, Align::Left, Weight::Regular);

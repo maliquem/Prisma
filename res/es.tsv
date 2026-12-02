@@ -4015,3 +4015,26 @@ Carregando…	Cargando…
 Não consegui ler o pacote em segundo plano	No se pudo leer el paquete en segundo plano
 Arquivo ou pasta protegida do sistema	Archivo o carpeta protegida del sistema
 Lixeira recusou	La Papelera rechazó el elemento
+Subir para o Drive	Subir a Drive
+Menu do Prisma no botão direito do Explorer	Menú de Prisma en el clic derecho del Explorador
+Adiciona Pesquisar, Espaço em disco, Compartilhar no Prisma e Subir para o Drive ao botão direito do Explorer.	Añade Buscar, Espacio en disco, Compartir en Prisma y Subir a Drive al menú contextual del Explorador.
+Envia as pastas e arquivos que você escolher para o seu Google Drive.	Sube las carpetas y archivos que elijas a tu Google Drive.
+Adicione uma pasta ou arquivo para começar. Eles vão para a pasta Prisma Backup do seu Drive.	Añade una carpeta o archivo para empezar. Van a la carpeta Prisma Backup de tu Drive.
+Nenhuma pasta ou arquivo no backup ainda.	Todavía no hay carpetas ni archivos en la copia.
+Arquivo ou disco ausente	Archivo o disco ausente
+Só este arquivo	Solo este archivo
+Fazer agora, só este arquivo	Hacer ahora, solo este archivo
+O arquivo ou o disco não está aqui. Nada é feito com ele até voltar.	El archivo o el disco no está aquí. No se hace nada con él hasta que vuelva.
+Tirar este arquivo do backup?	¿Quitar este archivo de la copia?
+O Prisma para de enviar o arquivo. O que já está no Drive fica lá, e nada muda no PC.	Prisma deja de subir el archivo. Lo que ya está en Drive se queda allí y nada cambia en el PC.
+arquivo não encontrado	archivo no encontrado
+esse arquivo já está no backup	ese archivo ya está en la copia
+esse arquivo já está dentro de uma pasta do backup	ese archivo ya está dentro de una carpeta de la copia
+já existe um arquivo dessa pasta no backup	ya hay un archivo de esa carpeta en la copia
+Este arquivo já está no backup — enviando agora	Este archivo ya está en la copia — subiendo ahora
+Este item já está no backup — conferindo agora	Este elemento ya está en la copia — comprobando ahora
+Já existe um arquivo dessa pasta no backup	Ya hay un archivo de esa carpeta en la copia
+Arquivo adicionado ao backup — enviando para o Drive	Archivo añadido a la copia — subiendo a Drive
+Pasta adicionada ao backup — enviando para o Drive	Carpeta añadida a la copia — subiendo a Drive
+Arquivo adicionado ao backup. Entre na conta do Google para enviar.	Archivo añadido a la copia. Inicia sesión con Google para subirlo.
+Pasta adicionada ao backup. Entre na conta do Google para enviar.	Carpeta añadida a la copia. Inicia sesión con Google para subirla.

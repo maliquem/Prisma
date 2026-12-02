@@ -4619,6 +4619,10 @@ impl App {
                 self.toast.info("Esta função está desligada no Prisma");
                 return;
             }
+            Open::BackupDrive if !self.on(Page::Backup) => {
+                self.toast.info("Esta função está desligada no Prisma");
+                return;
+            }
             Open::ShareFile => {
                 self.page = Page::Share;
                 crate::pages::share::open_files_tab();
@@ -4633,6 +4637,10 @@ impl App {
                     }
                     Err(e) => self.toast.info(&e),
                 }
+            }
+            Open::BackupDrive => {
+                self.page = Page::Backup;
+                crate::pages::backup::open_from_explorer(self, dir);
             }
             Open::Search => {
                 self.page = Page::Search;

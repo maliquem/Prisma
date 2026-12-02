@@ -60,7 +60,7 @@ pub use speedtest::{ComboResult, Recommendation, SpeedTestSnapshot};
 
 use run::Engine;
 
-/// Uma pasta do backup. `name` é o nome dela no Drive (único entre as pastas).
+/// Uma pasta ou arquivo avulso do backup. `name` é o nome dele no Drive (único entre os itens).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Folder {
     pub id: u32,
@@ -71,6 +71,35 @@ pub struct Folder {
     pub sched: Schedule,
     /// Última rodada que enviou, em minutos locais (0 = nunca).
     pub last: i64,
+    /// Item único em vez de pasta (enviado direto para `Prisma Backup/<PC>/<name>`).
+    pub is_file: bool,
+}
+
+impl Folder {
+    /// Caminho real no disco para um `rel` do índice. Em arquivo único, `self.name` aponta para `self.root`
+    /// e outros nomes relativos (ex.: cópia de conflito) ficam na pasta-mãe dele.
+    pub fn local_path(&self, rel: &str) -> PathBuf {
+        if !self.is_file {
+            self.root.join(rel)
+        } else if rel.eq_ignore_ascii_case(&self.name) {
+            self.root.clone()
+        } else {
+            self.root.parent().unwrap_or(Path::new("")).join(rel)
+        }
+    }
+
+    /// Pasta raiz do item presente no disco (ou pasta-mãe montada, em arquivo único).
+    pub fn parent_present(&self) -> bool {
+        if self.is_file {
+            self.root.parent().is_some_and(Path::is_dir)
+        } else {
+            self.root.is_dir()
+        }
+    }
+
+    pub fn shown(&self, rel: &str) -> String {
+        if self.is_file { rel.to_string() } else { format!("{}\\{rel}", self.name) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +107,7 @@ pub struct FolderView {
     pub id: u32,
     pub name: String,
     pub root: PathBuf,
+    pub is_file: bool,
     /// Pasta ou disco ausente: nada acontece com ela.
     pub absent: bool,
     pub both: usize,
@@ -146,6 +176,32 @@ pub fn same_or_inside(a: &Path, b: &Path) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
+fn unique_name(list: &[Folder], root: &Path, is_file: bool) -> String {
+    let base = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("Disco {}", root.display().to_string().trim_end_matches(['\\', ':'])));
+    let taken = |cand: &str| list.iter().any(|f| f.name.eq_ignore_ascii_case(cand));
+    if !taken(&base) {
+        return base;
+    }
+    let split = is_file.then(|| base.rfind('.').filter(|&i| i > 0)).flatten();
+    for n in 2.. {
+        let cand = match split {
+            Some(i) => format!("{} ({n}){}", &base[..i], &base[i..]),
+            None => format!("{base} ({n})"),
+        };
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    base
+}
+
+fn bad_path(p: &Path) -> bool {
+    p.display().to_string().contains(['\t', '\n', '\r'])
+}
+
 /// Põe uma pasta no backup e pede a primeira rodada dela.
 pub fn add(root: &Path) -> Result<u32, &'static str> {
     add_with(root, DEFAULT_EXCL.iter().map(|s| s.to_string()).collect())
@@ -154,26 +210,41 @@ pub fn add(root: &Path) -> Result<u32, &'static str> {
 /// `add` já com a seleção da árvore: `excl` é a lista inteira (como em `set_excl`, padrões incluídos), e a
 /// primeira rodada já não envia o que ficou de fora.
 pub fn add_with(root: &Path, excl: Vec<String>) -> Result<u32, &'static str> {
-    if !root.is_absolute() || !root.is_dir() {
+    if !root.is_absolute() || !root.is_dir() || bad_path(root) {
         return Err("pasta não encontrada");
     }
     let e = engine();
     let id = {
         let mut list = e.folders.lock().unwrap_or_else(|e| e.into_inner());
-        if list.iter().any(|f| same_or_inside(&f.root, root)) {
-            return Err("essa pasta já está no backup, ou dentro de outra que está");
+        if let Some(hit) = list.iter().find(|f| same_or_inside(&f.root, root)) {
+            return Err(if hit.is_file { "já existe um arquivo dessa pasta no backup" } else { "essa pasta já está no backup, ou dentro de outra que está" });
         }
-        let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| format!("Disco {}", root.display().to_string().trim_end_matches(['\\', ':'])));
-        let mut name = base.clone();
-        for n in 2.. {
-            if !list.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
-                break;
-            }
-            name = format!("{base} ({n})");
-        }
+        let name = unique_name(&list, root, false);
         let id = e.next_id.fetch_add(1, Relaxed);
         let excl = clean(excl);
-        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched: Schedule::default(), last: 0 });
+        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched: Schedule::default(), last: 0, is_file: false });
+        id
+    };
+    e.save_folders();
+    let _ = std::fs::remove_file(e.idx_path(id));
+    e.kick_one(id);
+    Ok(id)
+}
+
+/// Põe um arquivo único no backup (enviado direto para `Prisma Backup/<PC>/<nome>`) e pede a primeira rodada.
+pub fn add_file(path: &Path) -> Result<u32, &'static str> {
+    if !path.is_absolute() || !path.is_file() || bad_path(path) {
+        return Err("arquivo não encontrado");
+    }
+    let e = engine();
+    let id = {
+        let mut list = e.folders.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = list.iter().find(|f| same_or_inside(&f.root, path)) {
+            return Err(if hit.is_file { "esse arquivo já está no backup" } else { "esse arquivo já está dentro de uma pasta do backup" });
+        }
+        let name = unique_name(&list, path, true);
+        let id = e.next_id.fetch_add(1, Relaxed);
+        list.push(Folder { id, root: path.to_path_buf(), name, rules: Rules::default(), excl: Vec::new(), sched: Schedule::default(), last: 0, is_file: true });
         id
     };
     e.save_folders();
@@ -239,6 +310,7 @@ pub fn snapshot() -> Snapshot {
             let [both, local_only, remote_only, pending] = v.map_or([0; 4], |v| v.1);
             FolderView {
                 id: f.id,
+                is_file: f.is_file,
                 absent: v.is_some_and(|v| v.0),
                 both,
                 local_only,
@@ -498,7 +570,7 @@ mod test {
             e.lim_files.store(f, Relaxed);
             e.lim_pct.store(p, Relaxed);
         }
-        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0 }];
+        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0, is_file: false }];
         let Some(drive) = e.drive() else { return 2 };
         let check = std::env::args().any(|a| a == "--backup-check");
         let s = e.round(Some(&*drive as &dyn Provider), check, None);
@@ -567,5 +639,38 @@ mod test {
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("relatorio.txt")).and_then(|mut f| f.write_all(line.as_bytes()));
         }
         r.is_err() as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arquivo_unico_nome_e_caminhos() {
+        let f = |id, root: &str, name: &str, is_file| Folder {
+            id,
+            root: PathBuf::from(root),
+            name: name.into(),
+            rules: Rules::default(),
+            excl: vec![],
+            sched: Schedule::OnChange,
+            last: 0,
+            is_file,
+        };
+        let list = vec![
+            f(1, r"C:\A\relatorio.pdf", "relatorio.pdf", true),
+            f(2, r"C:\A\README", "README", true),
+            f(3, r"C:\A\.env", ".env", true),
+            f(4, r"D:\Dados", "Dados", false),
+        ];
+        assert_eq!(unique_name(&list, Path::new(r"E:\B\relatorio.pdf"), true), "relatorio (2).pdf");
+        assert_eq!(unique_name(&list, Path::new(r"E:\B\README"), true), "README (2)");
+        assert_eq!(unique_name(&list, Path::new(r"E:\B\.env"), true), ".env (2)");
+        assert_eq!(list[0].local_path("relatorio.pdf"), PathBuf::from(r"C:\A\relatorio.pdf"));
+        assert_eq!(list[0].local_path("relatorio (conflito 2026-12-02).pdf"), PathBuf::from(r"C:\A\relatorio (conflito 2026-12-02).pdf"));
+        // Dois arquivos na mesma pasta não colidem entre si; dentro de uma pasta no backup colide.
+        assert!(!same_or_inside(Path::new(r"C:\A\relatorio.pdf"), Path::new(r"C:\A\outro.pdf")));
+        assert!(same_or_inside(Path::new(r"D:\Dados"), Path::new(r"D:\Dados\sub\foto.png")));
     }
 }

@@ -4021,3 +4021,26 @@ Carregando…	Loading…
 Não consegui ler o pacote em segundo plano	Could not read package in background
 Arquivo ou pasta protegida do sistema	Protected system file or folder
 Lixeira recusou	Recycle Bin rejected this item
+Subir para o Drive	Upload to Drive
+Menu do Prisma no botão direito do Explorer	Prisma menu in the Explorer right-click menu
+Adiciona Pesquisar, Espaço em disco, Compartilhar no Prisma e Subir para o Drive ao botão direito do Explorer.	Adds Search, Disk space, Share with Prisma, and Upload to Drive to the Explorer right-click menu.
+Envia as pastas e arquivos que você escolher para o seu Google Drive.	Uploads the folders and files you choose to your Google Drive.
+Adicione uma pasta ou arquivo para começar. Eles vão para a pasta Prisma Backup do seu Drive.	Add a folder or file to get started. They go into the Prisma Backup folder on your Drive.
+Nenhuma pasta ou arquivo no backup ainda.	No folders or files in the backup yet.
+Arquivo ou disco ausente	File or disk missing
+Só este arquivo	This file only
+Fazer agora, só este arquivo	Run now, this file only
+O arquivo ou o disco não está aqui. Nada é feito com ele até voltar.	The file or disk is missing. Nothing is done with it until it returns.
+Tirar este arquivo do backup?	Remove this file from the backup?
+O Prisma para de enviar o arquivo. O que já está no Drive fica lá, e nada muda no PC.	Prisma stops uploading the file. Anything already on Drive stays there, and nothing changes on the PC.
+arquivo não encontrado	file not found
+esse arquivo já está no backup	this file is already in the backup
+esse arquivo já está dentro de uma pasta do backup	this file is already inside a backup folder
+já existe um arquivo dessa pasta no backup	a file from this folder is already in the backup
+Este arquivo já está no backup — enviando agora	This file is already in the backup — uploading now
+Este item já está no backup — conferindo agora	This item is already in the backup — checking now
+Já existe um arquivo dessa pasta no backup	A file from this folder is already in the backup
+Arquivo adicionado ao backup — enviando para o Drive	File added to backup — uploading to Drive
+Pasta adicionada ao backup — enviando para o Drive	Folder added to backup — uploading to Drive
+Arquivo adicionado ao backup. Entre na conta do Google para enviar.	File added to backup. Sign in to your Google account to upload.
+Pasta adicionada ao backup. Entre na conta do Google para enviar.	Folder added to backup. Sign in to your Google account to upload.

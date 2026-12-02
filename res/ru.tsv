@@ -3907,3 +3907,26 @@ Crie o bot com /newbot no @BotFather e copie o token da API.	Создайте б
 Documentação oficial da Bot API do Telegram.	Официальная документация Telegram Bot API.
 Atalhos globais para abrir programas e funções do Prisma.	Глобальные сочетания для запуска программ и функций Prisma.
 Crie um projeto → ative a Google Drive API → Tela de consentimento (Em produção + escopo drive.file) → ID do cliente OAuth (App para computador) → baixe o JSON.	Создайте проект → включите Google Drive API → Экран согласия (В производстве + доступ drive.file) → ID клиента OAuth (Приложение для ПК) → скачайте JSON.
+Subir para o Drive	Загрузить на Диск
+Menu do Prisma no botão direito do Explorer	Меню Prisma в контекстном меню Проводника
+Adiciona Pesquisar, Espaço em disco, Compartilhar no Prisma e Subir para o Drive ao botão direito do Explorer.	Добавляет Поиск, Место на диске, Поделиться в Prisma и Загрузить на Диск в контекстное меню Проводника.
+Envia as pastas e arquivos que você escolher para o seu Google Drive.	Отправляет выбранные папки и файлы на ваш Google Диск.
+Adicione uma pasta ou arquivo para começar. Eles vão para a pasta Prisma Backup do seu Drive.	Добавьте папку или файл, чтобы начать. Они попадут в папку Prisma Backup на вашем Диске.
+Nenhuma pasta ou arquivo no backup ainda.	В резервной копии пока нет папок или файлов.
+Arquivo ou disco ausente	Файл или диск отсутствует
+Só este arquivo	Только этот файл
+Fazer agora, só este arquivo	Синхронизировать сейчас только этот файл
+O arquivo ou o disco não está aqui. Nada é feito com ele até voltar.	Файл или диск отсутствует. Ничего не делается, пока он не вернётся.
+Tirar este arquivo do backup?	Убрать этот файл из резервной копии?
+O Prisma para de enviar o arquivo. O que já está no Drive fica lá, e nada muda no PC.	Prisma перестанет отправлять файл. То, что уже на Диске, останется там, а на ПК ничего не изменится.
+arquivo não encontrado	файл не найден
+esse arquivo já está no backup	этот файл уже в резервной копии
+esse arquivo já está dentro de uma pasta do backup	этот файл уже находится внутри папки резервной копии
+já existe um arquivo dessa pasta no backup	в резервной копии уже есть файл из этой папки
+Este arquivo já está no backup — enviando agora	Этот файл уже в резервной копии — отправляем сейчас
+Este item já está no backup — conferindo agora	Этот элемент уже в резервной копии — проверяем сейчас
+Já existe um arquivo dessa pasta no backup	В резервной копии уже есть файл из этой папки
+Arquivo adicionado ao backup — enviando para o Drive	Файл добавлен в резервную копию — отправка на Диск
+Pasta adicionada ao backup — enviando para o Drive	Папка добавлена в резервную копию — отправка на Диск
+Arquivo adicionado ao backup. Entre na conta do Google para enviar.	Файл добавлен в резервную копию. Войдите в аккаунт Google для отправки.
+Pasta adicionada ao backup. Entre na conta do Google para enviar.	Папка добавлена в резервную копию. Войдите в аккаунт Google для отправки.

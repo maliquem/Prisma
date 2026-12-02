@@ -198,16 +198,26 @@ pub(crate) unsafe fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRE
             LRESULT(0)
         }
         WM_PICK_BACKUP => {
-            let path = if w.0 == crate::pages::backup::PICK_CLIENT {
-                capture::choose_file(h, "JSON", w!("*.json"))
+            if w.0 == crate::pages::backup::PICK_FILE {
+                let paths = capture::choose_many(h, false);
+                if !paths.is_empty() {
+                    with(|a| {
+                        crate::pages::backup::picked_files(a, &paths);
+                        a.invalidate();
+                    });
+                }
             } else {
-                capture::choose_folder(h)
-            };
-            if let Some(path) = path {
-                with(|a| {
-                    crate::pages::backup::picked(a, w.0, &path);
-                    a.invalidate();
-                });
+                let path = if w.0 == crate::pages::backup::PICK_CLIENT {
+                    capture::choose_file(h, "JSON", w!("*.json"))
+                } else {
+                    capture::choose_folder(h)
+                };
+                if let Some(path) = path {
+                    with(|a| {
+                        crate::pages::backup::picked(a, w.0, &path);
+                        a.invalidate();
+                    });
+                }
             }
             LRESULT(0)
         }
