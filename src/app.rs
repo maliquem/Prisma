@@ -182,8 +182,8 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(1);
             }
         }
-        let injected = (*(l.0 as *const KBDLLHOOKSTRUCT)).flags.0 & LLKHF_INJECTED.0 != 0;
-        if vk == 0x56 && !injected && PASTE_HOOK.load(Ordering::Relaxed) {
+        let own_fallback = (*(l.0 as *const KBDLLHOOKSTRUCT)).dwExtraInfo == crate::sys::copy::FALLBACK_MARK;
+        if vk == 0x56 && !own_fallback && PASTE_HOOK.load(Ordering::Relaxed) {
             let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
             if !press {
                 PASTE_HELD.store(false, Ordering::Relaxed);
@@ -198,7 +198,7 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
         }
-        if vk == VK_DELETE.0 as u32 && !injected && DEL_HOOK.load(Ordering::Relaxed) {
+        if vk == VK_DELETE.0 as u32 && !own_fallback && DEL_HOOK.load(Ordering::Relaxed) {
             let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
             if !press {
                 DEL_HELD.store(false, Ordering::Relaxed);
@@ -284,12 +284,8 @@ pub enum HkAsk {
 /// Janela de acesso remoto (a de assistir do Prisma, Parsec, Área de Trabalho Remota...): com ela na frente, os
 /// atalhos são do PC do outro lado, e este Prisma solta os dele para as teclas passarem.
 fn remote_window(class: &str, exe: &str) -> bool {
-    class == "PrismaAssistir"
+    class.starts_with("PrismaAssistir")
         || ["parsecd.exe", "mstsc.exe", "msrdc.exe", "moonlight.exe", "rustdesk.exe", "anydesk.exe", "teamviewer.exe"].iter().any(|e| exe.eq_ignore_ascii_case(e))
-}
-
-fn should_pause_hotkeys(ui_capturing: bool, remote_front: bool) -> bool {
-    ui_capturing || remote_front
 }
 
 fn hk_keys(list: &[(i32, Hotkey, &str, bool)]) -> Vec<(i32, Hotkey)> {
@@ -1461,7 +1457,7 @@ impl App {
             now = hk_keys(&list);
         }
         if self.hotkeys_paused {
-            self.hk_last = now;
+            // Preserva `hk_last` para que ao despausar `hk_changed` dispare `HkAsk::Taken` se a nova tecla já tiver dono.
             self.sync_hook();
             return;
         }
@@ -1697,7 +1693,7 @@ impl App {
     }
 
     fn sync_hotkey_pause(&mut self) {
-        let want = should_pause_hotkeys(self.ui_capturing, self.remote_front);
+        let want = self.ui_capturing || self.remote_front;
         if self.hotkeys_paused == want {
             return;
         }
@@ -1821,12 +1817,17 @@ impl App {
         PASTE_HOOK.store(paste, Ordering::Relaxed);
         let del = active && self.cfg.del_key && self.on(Page::Copies);
         DEL_HOOK.store(del, Ordering::Relaxed);
-        let shot = active && SHOT_VK.iter().any(|v| v.load(Ordering::Relaxed) != 0);
+        let shot = SHOT_VK.iter().any(|v| v.load(Ordering::Relaxed) != 0);
         let want = active && (tm || paste || del || shot || FORCE_VK.load(Ordering::Relaxed) != 0 || SHADER_VK.load(Ordering::Relaxed) != 0);
         if want && self.force_hook.is_none() {
             let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
             self.force_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(inst.into()), 0) }.ok();
         } else if !want {
+            TM_HELD.store(false, Ordering::Relaxed);
+            PASTE_HELD.store(false, Ordering::Relaxed);
+            DEL_HELD.store(false, Ordering::Relaxed);
+            SHADER_HELD.store(false, Ordering::Relaxed);
+            FORCE_HELD.store(false, Ordering::Relaxed);
             if let Some(h) = self.force_hook.take() {
                 unsafe {
                     let _ = UnhookWindowsHookEx(h);
@@ -4003,25 +4004,20 @@ impl App {
         let secs = self.last_tick.elapsed().as_secs().max(1);
         self.last_tick = Instant::now();
 
-        if let Some((h, pid, exe)) = self.fg_info() {
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_pid = if fg.is_invalid() { 0 } else { procs::window_pid(fg) };
+        let fg_exe = (fg_pid != 0).then(|| procs::image_path(fg_pid).map(|p| procs::exe_name(&p))).flatten();
+        if let Some(exe) = fg_exe.as_deref() {
             if self.on(Page::Fullscreen) {
-                self.full.follow(h);
+                self.full.follow(fg);
             }
-            if pid != self.fg_pid {
-                self.fg_pid = pid;
-                self.fg_exe = exe.clone();
-                self.apply_profile(h, &exe);
+            if fg_pid != self.fg_pid {
+                self.fg_pid = fg_pid;
+                self.fg_exe = exe.to_string();
+                self.apply_profile(fg, exe);
             }
         }
-        let remote = unsafe {
-            let h = GetForegroundWindow();
-            if h.is_invalid() {
-                false
-            } else {
-                let exe = procs::image_path(procs::window_pid(h)).map(|p| procs::exe_name(&p)).unwrap_or_default();
-                remote_window(&procs::class_of(h), &exe)
-            }
-        };
+        let remote = !fg.is_invalid() && remote_window(&procs::class_of(fg), fg_exe.as_deref().unwrap_or(""));
         if remote != self.remote_front {
             self.remote_front = remote;
             self.sync_hotkey_pause();
@@ -4786,15 +4782,18 @@ impl App {
                 }
             }
         }
+        let mut again = std::mem::take(&mut m.ui.needs_redraw);
         let cap = m.ui.capturing != 0;
         if cap != self.ui_capturing {
             self.ui_capturing = cap;
             self.sync_hotkey_pause();
+            if !cap && (self.hk_ask.is_some() || !self.hk_errors.is_empty()) {
+                again = true;
+            }
         }
         // Onde o controle é lido (campo de tecla, gravação, medição), ele não navega pelo Prisma.
         crate::sys::nav::pause(m.ui.capturing != 0 || crate::sys::macros::recording() || crate::pages::controllers::measuring(&self.pads));
         m.ui.publish(m.hwnd, m.scale);
-        let again = std::mem::take(&mut m.ui.needs_redraw);
         let hwnd = m.hwnd;
         self.main = Some(m);
         if again {
@@ -5608,10 +5607,12 @@ mod window_tests {
     #[test]
     fn remote_window_frees_hotkeys() {
         assert!(remote_window("PrismaAssistir", "prisma.exe"));
+        assert!(remote_window("PrismaAssistirMenu", "prisma.exe"));
         assert!(remote_window("", "parsecd.exe"));
         assert!(remote_window("", "MSTSC.EXE"));
         assert!(!remote_window("PrismaMain", "prisma.exe"));
         assert!(!remote_window("", "notepad.exe"));
+        assert_ne!(crate::sys::copy::FALLBACK_MARK, 0);
     }
 
     #[test]
@@ -5682,21 +5683,6 @@ mod window_tests {
         assert_eq!(needs_shot_hook(HK_SHOT_MON, prtsc), Some(3));
         assert_eq!(needs_shot_hook(HK_SHOT, Hotkey::new(3, 0x41)), None);
         assert_eq!(needs_shot_hook(HK_FULL, prtsc), None);
-    }
-
-    #[test]
-    fn hotkey_pause_keeps_remote_and_ui_capture_independent() {
-        assert!(!should_pause_hotkeys(false, false));
-        assert!(should_pause_hotkeys(true, false));
-        assert!(should_pause_hotkeys(false, true));
-        assert!(should_pause_hotkeys(true, true));
-        // Simula PrismaAssistir em foco (`remote_front = true`) e um repaint da janela principal atrás (`ui_capturing = false`).
-        let (mut ui, mut remote) = (false, true);
-        assert!(should_pause_hotkeys(ui, remote));
-        ui = false;
-        assert!(should_pause_hotkeys(ui, remote));
-        remote = false;
-        assert!(!should_pause_hotkeys(ui, remote));
     }
 }
 

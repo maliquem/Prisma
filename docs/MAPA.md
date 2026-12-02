@@ -65,9 +65,9 @@ Convenção: `arquivo:linha nome`. "Atalho" é a combinação global (chaves `hk
 1. O Windows manda `WM_HOTKEY` para `hub_proc` (`src/app.rs:4578`).
 2. `on_hotkey` (`src/app.rs:1642`) escolhe a ação pelo número `HK_*` (`src/app.rs:259-291`).
 3. Os números são registrados por `register_hotkeys` (`src/app.rs:1330`), que lê os campos `hk_*` de `Config` (`src/config.rs:307`, em diante).
-4. O atalho de fechar à força tem gancho próprio (`hook_force_key` e `sync_hook` `src/app.rs:1744`), e os atalhos de foto com `Print Screen` (`VK_SNAPSHOT`) entram pelo gancho de teclado (`SHOT_VK` e `needs_shot_hook` `src/app.rs:128`, em `key_hook` `:155`) para engolir inclusive o `KEYUP` da Captura do Windows.
-5. Os atalhos ficam pausados enquanto o teclado do Prisma ou a captura de atalho está aberta (`pause_hotkeys`, `src/app.rs:1432`).
-   - `remote_window` `app.rs:235`: com uma janela de acesso remoto na frente (a de assistir do Prisma, classe PrismaAssistir, Parsec, Área de Trabalho Remota, Moonlight, RustDesk, AnyDesk, TeamViewer), `on_tick` solta os atalhos por `pause_hotkeys`, para as teclas irem ao PC do outro lado.
+4. O atalho de fechar à força tem gancho próprio (`hook_force_key` e `sync_hook` `src/app.rs:1803`), e os atalhos de foto com `Print Screen` (`VK_SNAPSHOT`) entram pelo gancho de teclado (`SHOT_VK` e `needs_shot_hook` `src/app.rs:138`, em `key_hook` `:170`) para engolir inclusive o `KEYUP` da Captura do Windows e aceitar teclas vindas do acesso remoto (enquanto `Ctrl+V` e `Shift+Del` filtram pela marca `copy::FALLBACK_MARK`).
+5. Os atalhos e ganchos ficam pausados quando a UI captura um atalho (`ui_capturing`) ou uma janela remota está em frente (`remote_front`), coordenados por `sync_hotkey_pause` (`src/app.rs:1699`) e `unregister_all_hotkeys` (`:1428`) via `hotkeys_paused`.
+   - `remote_window` `app.rs:286`: com uma janela de acesso remoto na frente (a de assistir do Prisma e o menu dela, classe `PrismaAssistir*`, Parsec, Área de Trabalho Remota, Moonlight, RustDesk, AnyDesk, TeamViewer), `on_tick` atualiza `remote_front` e solta os atalhos por `sync_hotkey_pause`, para as teclas irem ao PC do outro lado.
    - Teste `remote_window_frees_hotkeys`.
 
 ### 2.2 Controle (do controle físico até a ação)

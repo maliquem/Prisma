@@ -760,6 +760,9 @@ fn explorer_list_focus(desktop: bool) -> Option<windows::Win32::Foundation::HWND
     }
 }
 
+/// Marca enviada pelo fallback de `Ctrl+V` / `Shift+Del` no Explorer para `key_hook` não interceptar o próprio envio.
+pub const FALLBACK_MARK: usize = 0x5052_4350;
+
 /// Manda o Ctrl+V de volta para o Explorer, como tecla enviada por programa (o gancho deixa passar).
 pub fn send_paste() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_V};
@@ -772,7 +775,7 @@ pub fn send_keys(modifier: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: FALLBACK_MARK, ..Default::default() } },
     };
     let held = unsafe { GetAsyncKeyState(modifier.0 as i32) } as u16 & 0x8000 != 0;
     let list: Vec<INPUT> = if held {

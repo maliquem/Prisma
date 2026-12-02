@@ -778,7 +778,7 @@ unsafe extern "system" fn immersive_hook(code: i32, w: WPARAM, l: LPARAM) -> LRE
         let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0;
         let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
         let vk = VIRTUAL_KEY(k.vkCode as u16);
-        let grab = matches!(vk, VK_LWIN | VK_RWIN) || (vk == VK_TAB && alt) || (vk == VK_ESCAPE && (alt || ctrl));
+        let grab = matches!(vk, VK_LWIN | VK_RWIN | VK_SNAPSHOT) || (vk == VK_TAB && alt) || (vk == VK_ESCAPE && (alt || ctrl));
         if mine && k.flags.0 & LLKHF_INJECTED.0 == 0 {
             if let Ok(mut keys) = KEYS.try_lock() {
                 let (scan, extended) = (k.scanCode as u16, k.flags.0 & LLKHF_EXTENDED.0 != 0);
