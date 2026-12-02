@@ -365,7 +365,11 @@ impl Nvenc {
         l.version = self.ver.lock_bitstream_ver();
         l.outputBitstream = self.out;
         ok("ler o pacote", (self.api.nvEncLockBitstream)(self.enc, &mut l))?;
-        let data = std::slice::from_raw_parts(l.bitstreamBufferPtr as *const u8, l.bitstreamSizeInBytes as usize).to_vec();
+        let data = if l.bitstreamBufferPtr.is_null() || l.bitstreamSizeInBytes == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(l.bitstreamBufferPtr as *const u8, l.bitstreamSizeInBytes as usize).to_vec()
+        };
         let key = l.pictureType == NV_ENC_PIC_TYPE::IDR || l.pictureType == NV_ENC_PIC_TYPE::I;
         let pts = l.outputTimeStamp as i64;
         let _ = (self.api.nvEncUnlockBitstream)(self.enc, self.out);
@@ -384,6 +388,7 @@ impl Nvenc {
 
     /// Troca a taxa sem quadro-chave nem reabrir a sessão. Falso se o NVENC recusou.
     pub unsafe fn set_bitrate(&mut self, bitrate: u32) -> bool {
+        let prev = self.cfg.rcParams;
         let rc = &mut self.cfg.rcParams;
         rc.averageBitRate = bitrate;
         rc.maxBitRate = bitrate;
@@ -395,7 +400,11 @@ impl Nvenc {
         p.reInitEncodeParams = self.ip;
         // resetEncoder e forceIDR ficam em 0: só a taxa muda, a imagem segue sem quadro-chave.
         p.bit_fields = 0;
-        (self.api.nvEncReconfigureEncoder)(self.enc, &mut p) == NVENCSTATUS::SUCCESS
+        let ok = (self.api.nvEncReconfigureEncoder)(self.enc, &mut p) == NVENCSTATUS::SUCCESS;
+        if !ok {
+            self.cfg.rcParams = prev;
+        }
+        ok
     }
 
     /// Deixa de usar como referência o quadro com esta hora. Falso se o NVENC não aceitou.
@@ -462,13 +471,13 @@ mod tests {
         if require_nvenc().is_err() {
             return;
         }
-        let bits = 29_000_000u32;
-        let Some((mut enc, codec)) = [Codec::Av1, Codec::Hevc, Codec::H264]
-            .into_iter()
-            .find_map(|c| unsafe { Nvenc::new(&d.dev, c, 1920, 1080, 60, bits, VideoFmt::default()) }.ok().map(|e| (e, c)))
-        else {
-            return;
-        };
+        let cases = [
+            // No shader de ruído 100% em tela cheia, `TWO_PASS_QUARTER_RESOLUTION` mede 1,92x em AV1 (vs ~6,8x em `DISABLED`).
+            (Codec::Av1, VideoFmt::default(), ConvOut::Nv12, 29_000_000u32, 22usize, 10usize),
+            (Codec::Hevc, VideoFmt::default(), ConvOut::Nv12, 29_000_000u32, 20, 10),
+            (Codec::H264, VideoFmt::default(), ConvOut::Nv12, 29_000_000u32, 20, 10),
+            (Codec::Hevc, VideoFmt { yuv444: true, ..Default::default() }, ConvOut::Ayuv, 56_500_000u32, 15, 10),
+        ];
         unsafe {
             let ps_src = r#"
 cbuffer C : register(b0) { float4 p; };
@@ -495,36 +504,49 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             let mut rtv = None;
             d.dev.CreateRenderTargetView(&mid, None, Some(&mut rtv)).unwrap();
             let rtv = rtv.unwrap();
-            let mut conv = Prep::new(&d.dev, &d.ctx, &mid, 1920, 1080, 1920, 1080, 60, ConvOut::Nv12).unwrap();
-            let mut pkts = Vec::new();
-            let mut max_bytes = 0usize;
-            for i in 0..60u32 {
-                let is_static = (15..35).contains(&i);
-                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                d.ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).unwrap();
-                *(m.pData as *mut [f32; 4]) = [i as f32, if is_static { 1.0 } else { 0.0 }, 0.0, 0.0];
-                d.ctx.Unmap(&cb, 0);
-                let vp = D3D11_VIEWPORT { Width: 1920.0, Height: 1080.0, MaxDepth: 1.0, ..Default::default() };
-                d.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-                d.ctx.RSSetViewports(Some(&[vp]));
-                d.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                d.ctx.VSSetShader(&vs, None);
-                d.ctx.PSSetShader(&ps, None);
-                d.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-                d.ctx.Draw(3, 0);
-                d.ctx.OMSetRenderTargets(None, None);
-                let out_t = conv.convert(&d.ctx).unwrap();
-                enc.feed(&out_t, i as i64 * 166_667).unwrap();
-                enc.pump(&mut pkts);
-                if i >= 5 {
-                    for p in &pkts {
-                        max_bytes = max_bytes.max(p.data.len());
+
+            let mut tested = 0usize;
+            let mut fails = Vec::new();
+            for (codec, vf, conv_out, bits, lim_num, lim_den) in cases {
+                let Ok(mut enc) = Nvenc::new(&d.dev, codec, 1920, 1080, 60, bits, vf) else { continue };
+                tested += 1;
+                let mut conv = Prep::new(&d.dev, &d.ctx, &mid, 1920, 1080, 1920, 1080, 60, conv_out).unwrap();
+                let mut pkts = Vec::new();
+                let mut max_bytes = 0usize;
+                for i in 0..60u32 {
+                    let is_static = (15..35).contains(&i);
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    d.ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).unwrap();
+                    *(m.pData as *mut [f32; 4]) = [i as f32, if is_static { 1.0 } else { 0.0 }, 0.0, 0.0];
+                    d.ctx.Unmap(&cb, 0);
+                    let vp = D3D11_VIEWPORT { Width: 1920.0, Height: 1080.0, MaxDepth: 1.0, ..Default::default() };
+                    d.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                    d.ctx.RSSetViewports(Some(&[vp]));
+                    d.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    d.ctx.VSSetShader(&vs, None);
+                    d.ctx.PSSetShader(&ps, None);
+                    d.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+                    d.ctx.Draw(3, 0);
+                    d.ctx.OMSetRenderTargets(None, None);
+                    let out_t = conv.convert(&d.ctx).unwrap();
+                    enc.feed(&out_t, i as i64 * 166_667).unwrap();
+                    enc.pump(&mut pkts);
+                    if i >= 5 {
+                        for p in &pkts {
+                            max_bytes = max_bytes.max(p.data.len());
+                        }
                     }
+                    pkts.clear();
                 }
-                pkts.clear();
+                let target = (bits as usize) / 60 / 8;
+                let ratio = max_bytes as f64 / target as f64;
+                if max_bytes * lim_den > target * lim_num {
+                    let max_r = lim_num as f64 / lim_den as f64;
+                    fails.push(format!("{codec:?} {vf:?}: {max_bytes} B ({ratio:.2}x) > {max_r:.2}x {target} B"));
+                }
             }
-            let target = (bits as usize) / 60 / 8;
-            assert!(max_bytes <= target * 2, "{codec:?} estourou CBR na retomada: {max_bytes} B > 2x {target} B");
+            assert!(tested > 0);
+            assert!(fails.is_empty(), "{}", fails.join("\n"));
         }
     }
 }

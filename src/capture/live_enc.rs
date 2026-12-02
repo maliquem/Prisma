@@ -96,6 +96,11 @@ impl LiveEncoder {
         }
     }
 
+    /// Consome a textura de entrada na volta de `feed` (seguro reutilizar a mesma textura quando parada).
+    pub fn sync_input(&self) -> bool {
+        !matches!(self, LiveEncoder::Mf(_))
+    }
+
     pub fn pump(&mut self, out: &mut Vec<Pkt>) -> Result<()> {
         match self {
             LiveEncoder::Mf(e) => e.pump(out),

@@ -113,12 +113,144 @@ fn newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
+#[derive(Default)]
+struct RxOut {
+    frame: Option<Frame>,
+    lost: u32,
+    nack: Option<u32>,
+}
+
+/// Remontagem de quadros no vídeo padrão (`!wave`) com janela de dois quadros em voo para
+/// aceitar pacotes reconstruídos pelo FEC mesmo depois de o quadro seguinte já ter começado.
+struct StdRx {
+    prev: Option<Asm>,
+    cur: Option<Asm>,
+    expect: Option<u32>,
+    waiting_key: bool,
+    seen_key: bool,
+}
+
+impl StdRx {
+    fn new() -> Self {
+        Self { prev: None, cur: None, expect: None, waiting_key: true, seen_key: false }
+    }
+
+    fn reset(&mut self) {
+        self.prev = None;
+        self.cur = None;
+        self.expect = None;
+        self.waiting_key = true;
+        self.seen_key = false;
+    }
+
+    fn new_asm(frame: u32, count: u16, key: bool, pts: i64) -> Asm {
+        Asm { frame, count, got: 0, key, pts, parts: vec![None; count as usize], more: vec![false; count as usize] }
+    }
+
+    fn evict(&mut self, p: Asm, recover: bool, out: &mut RxOut) {
+        let (lost, nack_id) = match self.expect {
+            Some(e) if newer(p.frame.wrapping_add(1), e) => (p.frame.wrapping_sub(e).wrapping_add(1).min(1000), e),
+            _ => (1, p.frame),
+        };
+        out.lost += lost;
+        self.expect = Some(p.frame.wrapping_add(1));
+        if recover && !self.waiting_key {
+            out.nack.get_or_insert(nack_id);
+        } else {
+            self.waiting_key = true;
+        }
+    }
+
+    fn finish(&mut self, a: Asm, recover: bool, out: &mut RxOut) {
+        if let Some(e) = self.expect.filter(|&e| newer(a.frame, e)) {
+            out.lost += a.frame.wrapping_sub(e).min(1000);
+            if !a.key {
+                if recover && !self.waiting_key {
+                    out.nack.get_or_insert(e);
+                } else {
+                    self.waiting_key = true;
+                }
+            }
+        }
+        self.expect = Some(a.frame.wrapping_add(1));
+        if a.key {
+            self.waiting_key = false;
+            self.seen_key = true;
+        }
+        if !self.waiting_key {
+            let data = a.parts.into_iter().flatten().flatten().collect();
+            out.frame = Some(Frame { key: a.key, pts: a.pts, data });
+        } else if self.seen_key {
+            out.lost += 1;
+        }
+    }
+
+    fn push(&mut self, frame: u32, idx: u16, count: u16, key: bool, pts: i64, data: &[u8], recover: bool) -> RxOut {
+        let mut out = RxOut::default();
+        if count == 0 || idx >= count {
+            return out;
+        }
+        if let Some(e) = self.expect.filter(|&e| newer(e, frame)) {
+            if key && e.wrapping_sub(frame) > 64 {
+                self.reset();
+            } else {
+                return out;
+            }
+        }
+        let is_prev = if self.cur.as_ref().is_some_and(|a| a.frame == frame) {
+            false
+        } else if self.prev.as_ref().is_some_and(|a| a.frame == frame) {
+            true
+        } else if self.cur.is_none() {
+            self.cur = Some(Self::new_asm(frame, count, key, pts));
+            false
+        } else if newer(frame, self.cur.as_ref().unwrap().frame) {
+            if let Some(p) = self.prev.take() {
+                self.evict(p, recover, &mut out);
+            }
+            self.prev = self.cur.take();
+            self.cur = Some(Self::new_asm(frame, count, key, pts));
+            false
+        } else if self.prev.is_none() {
+            self.prev = Some(Self::new_asm(frame, count, key, pts));
+            true
+        } else if newer(frame, self.prev.as_ref().unwrap().frame) {
+            let p = self.prev.take().unwrap();
+            self.evict(p, recover, &mut out);
+            self.prev = Some(Self::new_asm(frame, count, key, pts));
+            true
+        } else {
+            return out;
+        };
+
+        let slot_asm = if is_prev { self.prev.as_mut().unwrap() } else { self.cur.as_mut().unwrap() };
+        if slot_asm.count != count {
+            return out;
+        }
+        let slot = &mut slot_asm.parts[idx as usize];
+        if slot.is_none() {
+            *slot = Some(data.to_vec());
+            slot_asm.got += 1;
+        }
+        if is_prev && self.prev.as_ref().is_some_and(|a| a.got == a.count) {
+            let a = self.prev.take().unwrap();
+            self.finish(a, recover, &mut out);
+        } else if !is_prev && self.cur.as_ref().is_some_and(|a| a.got == a.count) {
+            // A perda de `prev`, se existia, é contabilizada por `expect` dentro de `finish`.
+            self.prev = None;
+            let a = self.cur.take().unwrap();
+            self.finish(a, recover, &mut out);
+        }
+        out
+    }
+}
+
 fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
     let mut buf = vec![0u8; 2048];
     let mut out = Vec::with_capacity(64);
     let mut cur: Option<Asm> = None;
     let mut expect: Option<u32> = None;
-    let mut waiting_key = true;
+    let mut std_rx = StdRx::new();
     let mut last_req = Instant::now() - Duration::from_secs(1);
     let mut last_ping = Instant::now() - Duration::from_secs(1);
     let mut last_hello = Instant::now() - Duration::from_secs(2);
@@ -171,7 +303,7 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
             link.send(&out);
         }
         if sh.want_key.swap(false, Ordering::Relaxed) {
-            waiting_key = true;
+            std_rx.waiting_key = true;
         }
         if clip.is_none() && sh.perms.load(Ordering::Relaxed) & COPY != 0 {
             clip = Some(super::clip::start());
@@ -199,7 +331,7 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
             }
             rich.tick(&*link, Instant::now());
         }
-        if waiting_key && !wave && sh.got_info.load(Ordering::Relaxed) && last_req.elapsed() > Duration::from_millis(150) {
+        if std_rx.waiting_key && !wave && sh.got_info.load(Ordering::Relaxed) && last_req.elapsed() > Duration::from_millis(150) {
             write(&mut out, &Msg::KeyReq);
             link.send(&out);
             last_req = Instant::now();
@@ -242,7 +374,13 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
                     continue;
                 }
                 recover = r;
-                wave = codec == VideoCodec::Wave;
+                let now_wave = codec == VideoCodec::Wave;
+                if now_wave != wave {
+                    cur = None;
+                    expect = None;
+                    std_rx.reset();
+                }
+                wave = now_wave;
                 sh.got_info.store(true, Ordering::Relaxed);
                 sh.perms.store(perms, Ordering::Relaxed);
                 push(Event::Info { codec, w, h, fps, perms, hdr10, yuv444, priority, deep });
@@ -336,19 +474,16 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
                     fixed.extend(fec.data(frame, count, idx, key, pts, data));
                 }
                 meter.video(frame, count, pts, data.len(), now());
-                if let Some(e) = expect.filter(|&e| newer(e, frame)) {
-                    // Quadro-chave muito atrás do esperado: o host recomeçou o vídeo (outros quadros
-                    // por segundo, outra opção) e a contagem voltou. Sem isto, tudo seria descartado
-                    // como atrasado e a imagem pararia. Hosts novos continuam a contagem. No PyroWave,
-                    // todo quadro vale como chave.
-                    if !((key || wave) && e.wrapping_sub(frame) > 64) {
-                        continue;
-                    }
-                    expect = None;
-                    cur = None;
-                    waiting_key = true;
-                }
                 if wave {
+                    if let Some(e) = expect.filter(|&e| newer(e, frame)) {
+                        // Quadro-chave muito atrás do esperado: o host recomeçou o vídeo (outros quadros
+                        // por segundo, outra opção) e a contagem voltou. No PyroWave, todo quadro vale como chave.
+                        if e.wrapping_sub(frame) <= 64 {
+                            continue;
+                        }
+                        expect = None;
+                        cur = None;
+                    }
                     // Chegou pedaço de um quadro mais novo: o anterior vai como está (o PyroWave
                     // preenche o que faltou com menos detalhe). Nada de pedir quadro-chave.
                     if cur.as_ref().is_some_and(|a| a.frame != frame) {
@@ -379,54 +514,18 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
                         expect = Some(a.frame.wrapping_add(1));
                         push(Event::Wave { pts: a.pts, parts: super::wave::join(a.parts, &a.more) });
                     }
-                    continue;
-                }
-                if let Some(a) = &cur {
-                    if a.frame != frame {
-                        if !newer(frame, a.frame) {
-                            continue;
-                        }
-                        // Chegou pedaço de um quadro mais novo com este incompleto: perdeu-se algo.
-                        sh.lost.fetch_add(1, Ordering::Relaxed);
-                        if recover && !waiting_key {
-                            write(&mut out, &Msg::Nack { frame: a.frame });
-                            link.send(&out);
-                            sh.recovered.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            waiting_key = true;
-                        }
-                        cur = None;
+                } else {
+                    let r = std_rx.push(frame, idx, count, key, pts, data, recover);
+                    if r.lost > 0 {
+                        sh.lost.fetch_add(r.lost, Ordering::Relaxed);
                     }
-                }
-                let a = cur.get_or_insert_with(|| Asm { frame, count, got: 0, key, pts, parts: vec![None; count as usize], more: vec![false; count as usize] });
-                if a.count != count {
-                    continue;
-                }
-                let slot = &mut a.parts[idx as usize];
-                if slot.is_none() {
-                    *slot = Some(data.to_vec());
-                    a.got += 1;
-                }
-                if a.got == a.count {
-                    let a = cur.take().unwrap();
-                    if let Some(e) = expect.filter(|&e| e != a.frame) {
-                        // Um quadro inteiro sumiu no caminho.
-                        sh.lost.fetch_add(1, Ordering::Relaxed);
-                        if recover && !waiting_key {
-                            write(&mut out, &Msg::Nack { frame: e });
-                            link.send(&out);
-                            sh.recovered.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            waiting_key = true;
-                        }
+                    if let Some(f) = r.nack {
+                        write(&mut out, &Msg::Nack { frame: f });
+                        link.send(&out);
+                        sh.recovered.fetch_add(1, Ordering::Relaxed);
                     }
-                    expect = Some(a.frame.wrapping_add(1));
-                    if a.key {
-                        waiting_key = false;
-                    }
-                    if !waiting_key {
-                        let data = a.parts.into_iter().flatten().flatten().collect();
-                        push(Event::Frame(Frame { key: a.key, pts: a.pts, data }));
+                    if let Some(f) = r.frame {
+                        push(Event::Frame(f));
                     }
                 }
             }
@@ -2351,5 +2450,49 @@ mod tests {
         assert_eq!(vrr_gap(Duration::from_millis(3), hz), Duration::from_nanos(5_333_333));
         assert_eq!(vrr_gap(Duration::from_millis(20), hz), Duration::ZERO);
         assert!(vrr_gap(Duration::ZERO, 0) > Duration::ZERO);
+    }
+
+    #[test]
+    fn fec_late_packet_completes_prev_frame_after_next_started() {
+        let mut rx = StdRx::new();
+        // Quadro 10 (key): chegam 2 de 3 pacotes.
+        assert!(rx.push(10, 0, 3, true, 100, b"a", false).frame.is_none());
+        assert!(rx.push(10, 1, 3, true, 100, b"b", false).frame.is_none());
+        // Começa o quadro 11 antes da paridade do FEC refazer o pacote 2 de 10.
+        let r = rx.push(11, 0, 2, false, 110, b"x", false);
+        assert!(r.frame.is_none() && r.lost == 0 && r.nack.is_none());
+        // O FEC devolve o pacote faltante do quadro 10: completa na hora sem perda.
+        let r = rx.push(10, 2, 3, true, 100, b"c", false);
+        let f10 = r.frame.expect("quadro 10 deveria completar em prev");
+        assert!(f10.key && f10.pts == 100 && f10.data == b"abc");
+        assert_eq!((r.lost, r.nack), (0, None));
+        // O resto do quadro 11 completa em seguida sem falhas.
+        let r = rx.push(11, 1, 2, false, 110, b"y", false);
+        let f11 = r.frame.expect("quadro 11 deveria completar");
+        assert!(!f11.key && f11.data == b"xy");
+        assert_eq!((r.lost, r.nack), (0, None));
+    }
+
+    #[test]
+    fn lost_counts_multi_frame_gap_and_waiting_key_discards() {
+        let mut rx = StdRx::new();
+        assert!(rx.push(10, 0, 1, true, 100, b"k10", false).frame.is_some());
+        // Somem 11, 12 e 13; P-frame 14 chega inteiro sem `recover` -> espera key e conta 4 perdidos (3 da lacuna + 14 descartado).
+        let r = rx.push(14, 0, 1, false, 140, b"p14", false);
+        assert!(r.frame.is_none() && r.nack.is_none() && r.lost == 4, "lost={}", r.lost);
+        // P-frame 15 completo enquanto espera keyframe conta mais 1 perdido.
+        let r = rx.push(15, 0, 1, false, 150, b"p15", false);
+        assert!(r.frame.is_none() && r.lost == 1, "lost={}", r.lost);
+        // Keyframe 16 destrava e não soma perda.
+        let r = rx.push(16, 0, 1, true, 160, b"k16", false);
+        assert!(r.frame.is_some() && r.lost == 0);
+        // Com `recover = true`: 17 e 18 parciais; quando 19 começa, 17 sai como perdido e pede Nack(17); 18 completa depois sem perda.
+        assert!(rx.push(17, 0, 2, false, 170, b"a", true).frame.is_none());
+        assert!(rx.push(18, 0, 2, false, 180, b"x", true).frame.is_none());
+        let r = rx.push(19, 0, 2, false, 190, b"m", true);
+        assert_eq!((r.lost, r.nack), (1, Some(17)));
+        let r = rx.push(18, 1, 2, false, 180, b"y", true);
+        let f18 = r.frame.expect("quadro 18 deveria completar depois do Nack de 17");
+        assert_eq!((f18.data.as_slice(), r.lost, r.nack), (b"xy".as_slice(), 0, None));
     }
 }

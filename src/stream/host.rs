@@ -1679,7 +1679,7 @@ fn pads_tick_with(room: &mut Room, game_only: bool, game_fn: impl FnOnce() -> bo
             }
         }
     }
-    if dirty || repeat_info {
+    if dirty || (repeat_info && room.pads() > 0) {
         write_pads(room);
     }
 }
@@ -1723,8 +1723,8 @@ struct Ready {
 /// O codificador da sessão: o NVENC (depois da conversão para NV12, P010 ou AYUV) ou o PyroWave,
 /// que lê a captura direto e faz cada quadro sozinho, sem quadro-chave.
 enum Coder {
-    Nv { enc: LiveEncoder, conv: Prep, scale: Option<Downscale> },
-    Wave { enc: super::wave::WaveEncoder, scale: Option<Downscale> },
+    Nv { enc: LiveEncoder, conv: Prep, scale: Option<Downscale>, last_tex: Option<ID3D11Texture2D> },
+    Wave { enc: super::wave::WaveEncoder, scale: Option<Downscale>, scaled: bool },
 }
 
 impl Coder {
@@ -1764,19 +1764,29 @@ impl Coder {
     }
 
     /// Codifica o quadro que está na textura do meio. O PyroWave devolve o quadro na hora, já em
-    /// pacotes de até `space` bytes; o NVENC devolve depois, por [`Coder::pump`].
-    unsafe fn feed(&mut self, ctx: &ID3D11DeviceContext, pts: i64, space: usize, out: &mut Vec<Ready>) -> Result<()> {
+    /// pacotes de até `space` bytes; o NVENC devolve depois, por [`Coder::pump`]. Quando a imagem não
+    /// mudou (`!fresh`) e o codificador é síncrono na textura de entrada, reaproveita a última textura.
+    unsafe fn feed(&mut self, ctx: &ID3D11DeviceContext, pts: i64, fresh: bool, space: usize, out: &mut Vec<Ready>) -> Result<()> {
         match self {
-            Coder::Nv { enc, conv, scale } => {
+            Coder::Nv { enc, conv, scale, last_tex } => {
+                if !fresh && enc.sync_input() {
+                    if let Some(t) = last_tex {
+                        return enc.feed(t, pts);
+                    }
+                }
                 if let Some(ds) = scale {
                     ds.draw(ctx);
                 }
                 let t = conv.convert(ctx)?;
+                *last_tex = enc.sync_input().then(|| t.clone());
                 enc.feed(&t, pts)
             }
-            Coder::Wave { enc, scale } => {
+            Coder::Wave { enc, scale, scaled } => {
                 if let Some(ds) = scale {
-                    ds.draw(ctx);
+                    if fresh || !*scaled {
+                        ds.draw(ctx);
+                        *scaled = true;
+                    }
                 }
                 out.push(Ready { key: false, pts, chunks: enc.encode(ctx, space)? });
                 Ok(())
@@ -1825,19 +1835,27 @@ fn local_cursor(guests: &[Guest]) -> bool {
 
 /// Hora de dar um quadro ao codificador, numa grade de horários (`due`) que anda um intervalo por
 /// quadro. Um quadro novo vale até 0,1 intervalo antes da hora: a captura oscila em volta do vsync.
+/// Se o quadro anterior foi uma repetição parada (`last_was_repeat`), o próximo quadro novo entra na hora.
 /// Contar do quadro anterior, e não da grade, deixava a tela de 119 Hz sair a ~64 de 60 por segundo
 /// (o primeiro quadro depois de 0,9 intervalo); contar do fim do NVENC deixava a de 60 Hz sair a ~53.
 /// No ritmo constante (`repeat`), sem quadro novo, o mesmo vai de novo na hora exata.
-fn time_to_feed(now: i64, due: i64, interval: i64, fresh: bool, repeat: bool) -> bool {
-    if fresh { now >= due - interval / 10 } else { repeat && now >= due }
+fn time_to_feed(now: i64, due: i64, interval: i64, fresh: bool, repeat: bool, last_was_repeat: bool) -> bool {
+    if fresh { last_was_repeat || now >= due - interval / 10 } else { repeat && now >= due }
 }
 
 /// A hora do quadro seguinte: um intervalo depois desta, mais 1/10 do atraso, para a grade seguir
 /// devagar a fase da captura (sem isso, a 119,88 Hz ela escorrega e pula um quadro por segundo). Se o
-/// vídeo ficou parado ou atrasou mais de um intervalo, 0,9 intervalo depois de agora (sem rajada).
+/// vídeo ficou parado ou atrasou mais de um intervalo, 0,9 intervalo depois de agora (sem rajada);
+/// se furou a fila antes da hora (após repetição estática), reancora em `now + interval`.
 fn next_due(now: i64, due: i64, interval: i64) -> i64 {
     let late = now - due;
-    if late > interval { now + interval * 9 / 10 } else { due + interval + late.max(0) / 10 }
+    if late > interval {
+        now + interval * 9 / 10
+    } else if late < -interval / 10 {
+        now + interval
+    } else {
+        due + interval + late.max(0) / 10
+    }
 }
 
 /// De onde vem a imagem: WGC (com o cursor do Windows) ou Desktop Duplication (no serviço, para
@@ -2105,10 +2123,10 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                 let fmt = if vf.hdr10 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM };
                 let mid = bgra_texture(&d.dev, src_w, src_h, fmt)?;
                 let scale = Some(Downscale::new_into(&d.dev, &mid, w.input(), src_w, src_h, out_w, out_h)?);
-                (Coder::Wave { enc: w, scale }, mid, VideoCodec::Wave, vf)
+                (Coder::Wave { enc: w, scale, scaled: false }, mid, VideoCodec::Wave, vf)
             } else {
                 let mid = w.input().clone();
-                (Coder::Wave { enc: w, scale: None }, mid, VideoCodec::Wave, vf)
+                (Coder::Wave { enc: w, scale: None, scaled: false }, mid, VideoCodec::Wave, vf)
             }
         }
         (None, Some((e, c, vf))) => {
@@ -2133,7 +2151,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                 None => (&mid, src_w, src_h),
             };
             let conv = Prep::new(&d.dev, &d.ctx, in_tex, cw, ch, out_w, out_h, fps, out_fmt)?;
-            (Coder::Nv { enc: e, conv, scale }, mid, VideoCodec::Std(c), vf)
+            (Coder::Nv { enc: e, conv, scale, last_tex: None }, mid, VideoCodec::Std(c), vf)
         }
         (None, None) => return Err(Error::new(E_FAIL, "nenhum codec em comum com quem assiste")),
     };
@@ -2235,6 +2253,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     // Quadros dados ao codificador; o ritmo constante só repete depois do primeiro.
     let mut fed = 0u32;
     let mut pending: Option<i64> = None;
+    let mut last_was_repeat = false;
     let mut pkts: Vec<Pkt> = Vec::new();
     let mut ready: Vec<Ready> = Vec::new();
     let pacer = super::pace::Pacer::new();
@@ -2666,13 +2685,15 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                     enc.pump(space, &mut pkts, &mut ready)?;
                     // A Desktop Duplication entrega cada mudança (o mouse também): o ritmo fica aqui.
                     let t = now();
-                    if enc.ready() && time_to_feed(t, due, interval, pending.is_some(), constant && fed > 0) {
+                    if enc.ready() && time_to_feed(t, due, interval, pending.is_some(), constant && fed > 0, last_was_repeat) {
                         due = next_due(t, due, interval);
                         if fed_gaps.len() < GAPS_KEPT {
                             fed_gaps.push(fed_at.elapsed().as_nanos() as i64 / 100);
                         }
                         fed_at = Instant::now();
                         // Ritmo constante com a tela parada: o último quadro de novo.
+                        let fresh = pending.is_some();
+                        last_was_repeat = !fresh;
                         let pts = match pending.take() {
                             Some(pts) => {
                                 match &cross {
@@ -2686,7 +2707,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                             }
                             None => now(),
                         };
-                        enc.feed(&d.ctx, pts, space, &mut ready)?;
+                        enc.feed(&d.ctx, pts, fresh, space, &mut ready)?;
                         fed += 1;
                     }
                     return Ok(());
@@ -2734,15 +2755,17 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             }
             enc.pump(space, &mut pkts, &mut ready)?;
             let t = now();
-            if enc.ready() && time_to_feed(t, due, interval, pending.is_some(), constant && fed > 0) {
+            if enc.ready() && time_to_feed(t, due, interval, pending.is_some(), constant && fed > 0, last_was_repeat) {
                 due = next_due(t, due, interval);
                 if fed_gaps.len() < GAPS_KEPT {
                     fed_gaps.push(fed_at.elapsed().as_nanos() as i64 / 100);
                 }
                 fed_at = Instant::now();
                 // Ritmo constante com a tela parada: o último quadro de novo.
+                let fresh = pending.is_some();
+                last_was_repeat = !fresh;
                 let pts = pending.take().unwrap_or_else(now);
-                enc.feed(&d.ctx, pts, space, &mut ready)?;
+                enc.feed(&d.ctx, pts, fresh, space, &mut ready)?;
                 fed += 1;
             }
             Ok(())
@@ -2859,18 +2882,22 @@ mod tests {
         let i = 10_000_000 / 60;
         let ms = |v: i64| v * 10_000;
         // O quadro do vsync seguinte chega um pouco antes da hora: vale.
-        assert!(time_to_feed(ms(16), i, i, true, false));
-        assert!(!time_to_feed(ms(14), i, i, true, true));
+        assert!(time_to_feed(ms(16), i, i, true, false, false));
+        assert!(!time_to_feed(ms(14), i, i, true, true, false));
+        // Quadro novo 2 ms depois de uma repetição estática entra na hora e reancora a grade.
+        assert!(time_to_feed(ms(2), i, i, true, true, true));
+        assert_eq!(next_due(ms(2), i, i), ms(2) + i);
+        assert!(!time_to_feed(ms(2), i, i, true, true, false));
         // Tela parada: só o ritmo constante repete, e só na hora.
-        assert!(!time_to_feed(ms(40), i, i, false, false));
-        assert!(!time_to_feed(ms(16), i, i, false, true));
-        assert!(time_to_feed(ms(17), i, i, false, true));
+        assert!(!time_to_feed(ms(40), i, i, false, false, false));
+        assert!(!time_to_feed(ms(16), i, i, false, true, false));
+        assert!(time_to_feed(ms(17), i, i, false, true, false));
         // Vídeo a 60: a 119 Hz sai um quadro sim, outro não (595 em 10 s, não ~640); a 144 Hz, perto de 600.
         let fed_at = |hz: i64| {
             let (mut due, mut fed) = (0, 0);
             for k in 0..hz * 10 {
                 let t = k * 10_000_000 / hz;
-                if time_to_feed(t, due, i, true, false) {
+                if time_to_feed(t, due, i, true, false, false) {
                     due = next_due(t, due, i);
                     fed += 1;
                 }

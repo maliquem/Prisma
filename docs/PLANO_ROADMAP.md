@@ -33,7 +33,7 @@ Próximo passo: assinar e publicar o rascunho da `v2.5.0` com `tools/publish.ps1
 ## 2. Fase 2 — Compartilhamento de tela: GPU (3D vs Encode) e Downsampling (CONCLUÍDA em `fase-2-gpu-downsampling`)
 
 - Estudo e ficha concluídos em `docs/estudos/01-gpu-compartilhar.md` e `docs/fichas/gpu-compartilhar.md` (medições por passe e engine `3D`, `Copy`, `VideoEncode`).
-- GPU 3D vs Encode: fixado `rc.multiPass = NV_ENC_MULTI_PASS::DISABLED` em `src/capture/nvenc.rs` (eliminando pré-análise em 1/4 da resolução no motor `3D`; `HOST 3D` caiu `13,1% → 0,2%` em `AV1 4K→1080p`, `19,6% → 0,4%` em `4K→4K` e `14,2% → 0,2%` em `H.264`).
+- GPU 3D vs Encode: originalmente fixou `rc.multiPass = NV_ENC_MULTI_PASS::DISABLED` em `src/capture/nvenc.rs`; depois revertido para `TWO_PASS_QUARTER_RESOLUTION` (ver `docs/estudos/02-drop-frames-v250.md`) para eliminar estouro CBR 5,1x em parado→movimento, mantendo o `Downscale` `Lanczos2`.
 - Downsampling (`Host > Cliente`): implementado `Downscale` (`Lanczos2` separável em `src/capture/hdr.rs` para `BGRA8` e `R10G10B10A2`), ligado em `src/stream/host.rs` para `NVENC`/`MF`/`AMF` e `PyroWave` (`+15,8` a `+26,4 dB` sintético; `+4,18 dB` no PyroWave; custo `<0,13 ms` GPU), com 3 testes em `hdr.rs` e `nvenc.rs`.
 
 ## 3. Fase 3 — Backup (DriveFS, Teste de upload e Limite de taxa) (CONCLUÍDA em `master`: `93bb7b6`, `de59bc4`)
