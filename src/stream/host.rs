@@ -15,6 +15,7 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::eRender;
 use windows::Win32::Media::MediaFoundation::*;
@@ -1743,6 +1744,34 @@ fn pads_tick_with(room: &mut Room, game_only: bool, game_fn: impl FnOnce() -> bo
     }
 }
 
+/// Ordem dos formatos e codecs tentados no host: 4:4:4 primeiro, depois HDR10, 10 bits SDR e 4:2:0 8 bits.
+/// Em GPU NVIDIA com 4:2:0 fora de 1080p e 4K (ex.: 720p, 1440p), o AV1 cai em CUDA no motor 3D,
+/// então prioriza HEVC antes de AV1.
+fn codec_tries(want444: bool, want_hdr: bool, want_deep: bool, nvidia: bool, w: u32, h: u32) -> Vec<(Codec, VideoFmt)> {
+    let full = VideoFmt { yuv444: true, ..Default::default() };
+    let ten = VideoFmt { hdr10: true, ..Default::default() };
+    let deep = VideoFmt { deep: true, ..Default::default() };
+    let hevc_first = nvidia && !matches!((w, h), (1920, 1080) | (3840, 2160));
+    let pair = if hevc_first { [Codec::Hevc, Codec::Av1] } else { [Codec::Av1, Codec::Hevc] };
+    let std = if hevc_first { [Codec::Hevc, Codec::Av1, Codec::H264] } else { [Codec::Av1, Codec::Hevc, Codec::H264] };
+    let mut tries = Vec::new();
+    if want444 {
+        tries.push((Codec::Hevc, full));
+    }
+    if want_hdr {
+        tries.extend(pair.map(|c| (c, ten)));
+    }
+    if want_deep {
+        tries.extend(pair.map(|c| (c, deep)));
+    }
+    tries.extend(std.map(|c| (c, VideoFmt::default())));
+    tries
+}
+
+fn is_nvidia(dev: &ID3D11Device) -> bool {
+    unsafe { dev.cast::<IDXGIDevice>().and_then(|x| x.GetAdapter()).and_then(|a| a.GetDesc()).is_ok_and(|x| x.VendorId == 0x10de) }
+}
+
 /// O formato no registro: ", HDR10", ", 4:4:4", ", 10 bits" ou nada.
 fn fmt_extra(vf: VideoFmt) -> &'static str {
     if vf.hdr10 {
@@ -2094,20 +2123,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     let ten_bit = std::env::var("PRISMA_HDR10").map(|v| v != "0").unwrap_or(opts.ten_bit);
     let want_hdr = color.hdr && flags & SEES_HDR != 0 && ten_bit;
     let want_deep = !want_hdr && flags & ASKS_10 != 0 && ten_bit;
-    let full = VideoFmt { yuv444: true, ..Default::default() };
-    let ten = VideoFmt { hdr10: true, ..Default::default() };
-    let deep = VideoFmt { deep: true, ..Default::default() };
-    let mut tries: Vec<(Codec, VideoFmt)> = Vec::new();
-    if want444 {
-        tries.push((Codec::Hevc, full));
-    }
-    if want_hdr {
-        tries.extend([(Codec::Av1, ten), (Codec::Hevc, ten)]);
-    }
-    if want_deep {
-        tries.extend([(Codec::Av1, deep), (Codec::Hevc, deep)]);
-    }
-    tries.extend([Codec::Av1, Codec::Hevc, Codec::H264].map(|c| (c, VideoFmt::default())));
+    let tries = codec_tries(want444, want_hdr, want_deep, is_nvidia(&d.dev), out_w, out_h);
     let mbps = std::env::var("PRISMA_MBPS").ok().and_then(|v| v.parse::<u32>().ok()).or((opts.mbps > 0).then_some(opts.mbps));
 
     // PyroWave: só pedido, com todos numa versão que o tenha e todos na rede local ou na VPN (nunca pelo
@@ -3277,5 +3293,26 @@ mod tests {
         assert_ne!(pick(&o_app, None, dev_a, 99, None), pick(&o_app, None, dev_b, 99, None));
         let o_dev = Opts { sound_out: "fixed".into(), ..Opts::default() };
         assert_eq!(pick(&o_dev, None, dev_a, 0, None), pick(&o_dev, None, dev_b, 0, None));
+    }
+
+    #[test]
+    fn nvidia_outside_1080p_and_4k_prefers_hevc_before_av1_in_420() {
+        let std = |c| (c, VideoFmt::default());
+        let hdr = |c| (c, VideoFmt { hdr10: true, ..Default::default() });
+        let deep = |c| (c, VideoFmt { deep: true, ..Default::default() });
+        let full = (Codec::Hevc, VideoFmt { yuv444: true, ..Default::default() });
+
+        // NVIDIA em 720p e 1440p prioriza HEVC antes de AV1 em todos os modos 4:2:0, mantendo 4:4:4 primeiro.
+        for (w, h) in [(1280, 720), (2560, 1440), (1600, 900)] {
+            assert_eq!(codec_tries(false, false, false, true, w, h), vec![std(Codec::Hevc), std(Codec::Av1), std(Codec::H264)]);
+            assert_eq!(codec_tries(false, true, false, true, w, h), vec![hdr(Codec::Hevc), hdr(Codec::Av1), std(Codec::Hevc), std(Codec::Av1), std(Codec::H264)]);
+            assert_eq!(codec_tries(false, false, true, true, w, h), vec![deep(Codec::Hevc), deep(Codec::Av1), std(Codec::Hevc), std(Codec::Av1), std(Codec::H264)]);
+            assert_eq!(codec_tries(true, false, false, true, w, h), vec![full, std(Codec::Hevc), std(Codec::Av1), std(Codec::H264)]);
+        }
+        // Em 1080p e 4K (e em GPU não-NVIDIA em qualquer resolução), mantém AV1 antes de HEVC.
+        for (nvidia, w, h) in [(true, 1920, 1080), (true, 3840, 2160), (false, 1280, 720), (false, 2560, 1440)] {
+            assert_eq!(codec_tries(false, false, false, nvidia, w, h), vec![std(Codec::Av1), std(Codec::Hevc), std(Codec::H264)]);
+            assert_eq!(codec_tries(false, true, false, nvidia, w, h), vec![hdr(Codec::Av1), hdr(Codec::Hevc), std(Codec::Av1), std(Codec::Hevc), std(Codec::H264)]);
+        }
     }
 }
