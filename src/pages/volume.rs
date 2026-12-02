@@ -257,6 +257,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let names: Vec<&str> = keys.iter().filter(|k| mods & k.1 != 0).map(|k| k.0).collect();
     let now = format!("Agora: {} + tecla de volume ou mudo", names.join(" + "));
     ui.label(rect(r0.x + 16.0, r0.y + 90.0, r0.w - 32.0, 20.0), &now, TEXT2);
+    if let Some(e) = app.hk_errors.iter().find(|e| ["Aumentar volume: ", "Diminuir volume: ", "Mudo: "].iter().any(|p| e.starts_with(p))) {
+        ui.c.text_fit(rect(r0.x + 16.0, r0.y + 110.0, r0.w - 32.0, 16.0), &crate::app::hk_in_use_msg(e), 11.5, WARN, Align::Left, Weight::Regular);
+    }
 
     let r1 = rect(x + cw + 12.0, top, cw, 132.0);
     ui.card(r1);

@@ -120,8 +120,19 @@ const PICKER_SIZE: (f32, f32) = (540.0, 680.0);
 const PICKER_MIN: (f32, f32) = (420.0, 400.0);
 
 /// Print Screen (`VK_SNAPSHOT`): no Windows 11 a Captura de Tela toma a tecla antes do RegisterHotKey.
-fn uses_hook_only(hk: Hotkey) -> bool {
+pub(crate) fn uses_hook_only(hk: Hotkey) -> bool {
     hk.vk == VK_SNAPSHOT.0 as u32
+}
+
+/// Só `HK_SHADER_MENU` fora de `Print Screen` fica de fora do gancho, para `GetAsyncKeyState` do motor ver a tecla.
+fn should_hook_key(id: i32, hk: Hotkey) -> bool {
+    id != HK_SHADER_MENU || uses_hook_only(hk)
+}
+
+/// Formata a mensagem curta de atalho em uso para exibir nas abas (Som, Fullscreenizer, Shaders).
+pub(crate) fn hk_in_use_msg(err: &str) -> String {
+    let combo = err.rsplit_once(": ").map_or("", |x| x.1).trim_end_matches(" já está em uso");
+    crate::i18n::tr("{} já está em uso por outro programa").replace("{}", combo)
 }
 
 fn apply_route(pid: u32, a: &crate::config::SndApp) -> bool {
@@ -1368,9 +1379,11 @@ impl App {
                 continue;
             }
             if self.try_register(id, hk, norepeat) || id == HK_FORCE {
-                // Todo atalho aceito também entra no gancho dedicado: `RegisterHotKey` sozinho falha em jogos
-                // (`RIDEV_NOHOTKEYS`/DirectInput) e teclas de mídia com modificador, mas fica de reserva para janelas elevadas.
-                self.hook_keys.push(crate::sys::hotkeys::HookKey { id, vk: hk.vk, mods: hk.mods, norepeat });
+                // Todo atalho aceito também entra no gancho dedicado (menos `HK_SHADER_MENU`, que o motor lê por
+                // `GetAsyncKeyState`): `RegisterHotKey` falha em jogos (`RIDEV_NOHOTKEYS`/DirectInput) e teclas de mídia.
+                if should_hook_key(id, hk) {
+                    self.hook_keys.push(crate::sys::hotkeys::HookKey { id, vk: hk.vk, mods: hk.mods, norepeat });
+                }
             } else {
                 errors.push(hk_error(name, hk));
                 if hk_changed(&self.hk_last, id, hk) {
@@ -1409,7 +1422,7 @@ impl App {
                 if let Some(i) = self.hk_errors.iter().position(|x| *x == e) {
                     self.hk_errors.remove(i);
                 }
-                if !self.hook_keys.iter().any(|k| k.id == id) {
+                if should_hook_key(id, hk) && !self.hook_keys.iter().any(|k| k.id == id) {
                     self.hook_keys.push(crate::sys::hotkeys::HookKey { id, vk: hk.vk, mods: hk.mods, norepeat });
                 }
                 got = true;
@@ -1610,15 +1623,7 @@ impl App {
     }
 
     pub(crate) fn fg_info(&self) -> Option<(HWND, u32, String)> {
-        unsafe {
-            let h = GetForegroundWindow();
-            if h.is_invalid() {
-                return None;
-            }
-            let pid = procs::window_pid(h);
-            let exe = procs::image_path(pid).map(|p| procs::exe_name(&p))?;
-            Some((h, pid, exe))
-        }
+        self.fg_window().filter(|(_, _, exe)| !exe.is_empty())
     }
 
     /// Janela e PID em foco mesmo quando o Windows esconde o caminho do executável (processo protegido).
@@ -1628,11 +1633,18 @@ impl App {
             if h.is_invalid() {
                 return None;
             }
-            let pid = procs::window_pid(h);
+            let mut pid = procs::window_pid(h);
             if pid == 0 {
                 return None;
             }
-            let exe = procs::image_path(pid).map(|p| procs::exe_name(&p)).unwrap_or_default();
+            let mut exe = procs::image_path(pid).map(|p| procs::exe_name(&p)).unwrap_or_default();
+            if exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+                let real = procs::app_pid(h, pid);
+                if real != pid {
+                    pid = real;
+                    exe = procs::image_path(pid).map(|p| procs::exe_name(&p)).unwrap_or_default();
+                }
+            }
             Some((h, pid, exe))
         }
     }
@@ -5680,9 +5692,15 @@ mod window_tests {
     fn print_screen_always_uses_hook_only() {
         let prtsc = Hotkey::new(0, VK_SNAPSHOT.0 as u32);
         let alt_prtsc = Hotkey::new(MOD_ALT, VK_SNAPSHOT.0 as u32);
+        let m_hk = Hotkey::new(MOD_CTRL | MOD_ALT, b'M' as u32);
         assert!(uses_hook_only(prtsc));
         assert!(uses_hook_only(alt_prtsc));
         assert!(!uses_hook_only(Hotkey::new(3, 0x41)));
+        assert!(!should_hook_key(HK_SHADER_MENU, m_hk));
+        assert!(should_hook_key(HK_SHADER_MENU, prtsc));
+        assert!(should_hook_key(HK_FULL, Hotkey::new(MOD_CTRL | MOD_ALT, b'F' as u32)));
+        assert!(should_hook_key(HK_VOL_UP, Hotkey::new(MOD_CTRL, VK_VOL_UP)));
+        assert!(should_hook_key(HK_SHADER, Hotkey::new(MOD_CTRL | MOD_ALT, b'H' as u32)));
     }
 
     #[test]

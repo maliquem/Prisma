@@ -160,6 +160,10 @@ fn trigger_once(slot: &mut Option<u32>, time_ms: u32, msg: u32, w: usize, l: isi
     if already { KeyAction::Swallow } else { KeyAction::Post { msg, w, l } }
 }
 
+fn take_fresh(slot: &mut Option<u32>, time_ms: u32) -> bool {
+    slot.take().is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS)
+}
+
 fn decide_key(
     st: &mut MatchState,
     vk: u32,
@@ -172,7 +176,7 @@ fn decide_key(
 ) -> KeyAction {
     if vk == VK_ESCAPE.0 as u32 && st.spec.tm {
         if !down {
-            if st.tm_held.take().is_some() {
+            if take_fresh(&mut st.tm_held, time_ms) {
                 return KeyAction::Swallow;
             }
         } else if mods == MOD_CTRL | MOD_SHIFT {
@@ -181,7 +185,7 @@ fn decide_key(
     }
     if vk == 0x56 && !own_fallback && st.spec.paste {
         if !down {
-            if st.paste_held.take().is_some() {
+            if take_fresh(&mut st.paste_held, time_ms) {
                 return KeyAction::Swallow;
             }
         } else if mods == MOD_CTRL {
@@ -192,7 +196,7 @@ fn decide_key(
     }
     if vk == VK_DELETE.0 as u32 && !own_fallback && st.spec.del {
         if !down {
-            if st.del_held.take().is_some() {
+            if take_fresh(&mut st.del_held, time_ms) {
                 return KeyAction::Swallow;
             }
         } else if mods == MOD_SHIFT {
@@ -204,7 +208,7 @@ fn decide_key(
     if !down {
         let mut swallowed = false;
         for (i, k) in st.spec.keys.iter().enumerate() {
-            if k.vk == vk && st.held[i].take().is_some() {
+            if k.vk == vk && take_fresh(&mut st.held[i], time_ms) {
                 swallowed = true;
             }
         }
@@ -279,18 +283,12 @@ unsafe fn apply_pending(hook: &mut Option<HHOOK>) {
     };
     let want = pending.spec.want();
     LOCAL.with(|cell| cell.borrow_mut().apply(pending.spec));
-    if !want {
-        if let Some(h) = hook.take() {
-            let _ = UnhookWindowsHookEx(h);
-        }
-        return;
-    }
-    if pending.rearm {
+    if !want || pending.rearm {
         if let Some(h) = hook.take() {
             let _ = UnhookWindowsHookEx(h);
         }
     }
-    if hook.is_none() {
+    if want && hook.is_none() {
         let inst = GetModuleHandleW(None).unwrap_or_default();
         *hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(inst.into()), 0).ok();
     }
@@ -348,10 +346,12 @@ mod tests {
         assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 100, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
         assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 400, false, no_exp, no_exp), KeyAction::Swallow);
         assert_eq!(decide_key(&mut st, 0x46, 0, false, 450, false, no_exp, no_exp), KeyAction::Swallow);
-        // Keyup perdido (UAC / troca de janela): após HELD_STALE_MS volta a disparar sem exigir keyup antigo.
+        // Keyup perdido (UAC / troca de janela): após HELD_STALE_MS soltura comum dessa tecla passa livre e o atalho volta.
         assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 1000, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
-        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 2600, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
-        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, false, 2650, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x46, 0, true, 2600, false, no_exp, no_exp), KeyAction::Pass);
+        assert_eq!(decide_key(&mut st, 0x46, 0, false, 2650, false, no_exp, no_exp), KeyAction::Pass);
+        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 2700, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
+        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, false, 2750, false, no_exp, no_exp), KeyAction::Swallow);
         // Volume (`norepeat: false`): dispara a cada repetição segurando.
         assert_eq!(decide_key(&mut st, 0xAF, MOD_CTRL, true, 3000, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 10, l: 0 });
         assert_eq!(decide_key(&mut st, 0xAF, MOD_CTRL, true, 3100, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 10, l: 0 });

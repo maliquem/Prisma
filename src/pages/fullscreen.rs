@@ -52,6 +52,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.cfg.save();
         app.register_hotkeys();
     }
+    if let Some(e) = app.hk_errors.iter().find(|e| e.starts_with("Fullscreenizer: ")) {
+        ui.c.text_fit(rect(r0.x + 268.0, r0.y + 44.0, (r0.w - 284.0).max(0.0), 24.0), &crate::app::hk_in_use_msg(e), 11.5, WARN, Align::Left, Weight::Regular);
+    }
     let r1 = rect(x + cw + 12.0, top, cw, 92.0);
     ui.card(r1);
     let fw = (r1.w - 44.0) / 2.0;

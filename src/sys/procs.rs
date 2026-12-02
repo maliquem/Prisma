@@ -245,7 +245,7 @@ fn real_window(h: HWND) -> HWND {
 }
 
 /// Apps da Loja rodam dentro do ApplicationFrameHost: encerrar ele fecharia todos.
-fn app_pid(h: HWND, host: u32) -> u32 {
+pub fn app_pid(h: HWND, host: u32) -> u32 {
     unsafe extern "system" fn found(c: HWND, l: LPARAM) -> windows::core::BOOL {
         let (host, out) = &mut *(l.0 as *mut (u32, u32));
         let pid = window_pid(c);

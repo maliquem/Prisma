@@ -224,6 +224,9 @@ pub fn menu_focused(app: &mut App) {
     let Some(full) = crate::sys::procs::image_path(pid) else { return };
     let path = sp::path_for(Path::new(&full));
     if running(&path) {
+        if crate::app::uses_hook_only(app.cfg.hk_shader[1]) {
+            let _ = crate::shader::cost::ask_menu(pid);
+        }
         return;
     }
     if crate::meter::anti_cheat(&full) {
@@ -883,8 +886,7 @@ fn keys_card(ui: &mut Ui, app: &mut App, r: Rect) {
     }
     // O liga/desliga é do app; os outros três o motor registra quando abre.
     if let Some(e) = app.hk_errors.iter().find(|e| e.starts_with("Shader liga / desliga")) {
-        let msg = crate::i18n::tr("{} já está em uso por outro programa").replace("{}", e.rsplit_once(": ").map_or("", |x| x.1).trim_end_matches(" já está em uso"));
-        ui.c.text_fit(rect(r.x + 16.0, r.bottom() - 26.0, r.w - 32.0, 20.0), &msg, 12.0, WARN, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(r.x + 16.0, r.bottom() - 26.0, r.w - 32.0, 20.0), &crate::app::hk_in_use_msg(e), 12.0, WARN, Align::Left, Weight::Regular);
     }
 }
 
