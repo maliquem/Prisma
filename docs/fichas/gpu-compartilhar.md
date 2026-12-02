@@ -1,6 +1,6 @@
 # Ficha de ataque: GPU 3D vs Encode e Downsampling (Fase 2)
 
-- Estado: **concluída (todos os passos implementados, medidos e limpos)**
+- Estado: **concluída (atualizada pelo estudo [02-drop-frames-v250.md](../estudos/02-drop-frames-v250.md): passo 1 revertido para `TWO_PASS_QUARTER_RESOLUTION` por estouro CBR 5,1x na transição parado→movimento)**
 - Alvo: zerar `eng_0_engtype_3D` do `NVENC` (`13–21% → <1%`) e adicionar downsampling `Lanczos2` quando `Host > Cliente` (`+15,8` a `+26,4 dB`).
 
 1. **`src/capture/nvenc.rs` (`Nvenc::config`)** — fixar `rc.multiPass = NV_ENC_MULTI_PASS::DISABLED`.

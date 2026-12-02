@@ -210,8 +210,8 @@ impl Nvenc {
         rc.vbvInitialDelay = rc.vbvBufferSize;
         rc.set_enableLookahead(0);
         rc.lookaheadDepth = 0;
-        // P1 em latência ultrabaixa vem com 2ª passagem em 1/4 da resolução, que roda no motor 3D e baixa o PSNR.
-        rc.multiPass = NV_ENC_MULTI_PASS::DISABLED;
+        // A 2ª passagem em 1/4 da resolução estabiliza o CBR com buffer de 1 quadro ao sair de tela parada (sem ela, estoura rajadas >5x).
+        rc.multiPass = NV_ENC_MULTI_PASS::TWO_PASS_QUARTER_RESOLUTION;
         rc.set_zeroReorderDelay(1);
         // AQ espacial, desligado como no Sunshine: `PRISMA_AQ=1..15` liga com essa força, para a bancada
         // medir texto parado em 10 e 40 Mbit. Pode deixar o texto mais nítido e escurecer sombras.
@@ -432,7 +432,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_session_disables_multipass_two_pass_3d() {
+    fn live_session_keeps_two_pass_quarter_res_cbr() {
         let Ok(d) = crate::capture::d3d() else { return };
         if require_nvenc().is_err() {
             return;
@@ -444,10 +444,87 @@ mod tests {
             else {
                 return;
             };
-            assert_eq!(enc.cfg.rcParams.multiPass, NV_ENC_MULTI_PASS::DISABLED);
+            assert_eq!(enc.cfg.rcParams.multiPass, NV_ENC_MULTI_PASS::TWO_PASS_QUARTER_RESOLUTION);
             assert_eq!(enc.cfg.rcParams.rateControlMode, NV_ENC_PARAMS_RC_MODE::CBR);
             assert!(enc.set_bitrate(6_000_000));
-            assert_eq!(enc.cfg.rcParams.multiPass, NV_ENC_MULTI_PASS::DISABLED);
+            assert_eq!(enc.cfg.rcParams.multiPass, NV_ENC_MULTI_PASS::TWO_PASS_QUARTER_RESOLUTION);
+        }
+    }
+
+    #[test]
+    fn static_to_motion_cbr_stays_bounded() {
+        use crate::capture::engine::{bgra_texture, ConvOut, Prep};
+        use windows::core::s;
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        let Ok(d) = crate::capture::d3d() else { return };
+        if require_nvenc().is_err() {
+            return;
+        }
+        let bits = 29_000_000u32;
+        let Some((mut enc, codec)) = [Codec::Av1, Codec::Hevc, Codec::H264]
+            .into_iter()
+            .find_map(|c| unsafe { Nvenc::new(&d.dev, c, 1920, 1080, 60, bits, VideoFmt::default()) }.ok().map(|e| (e, c)))
+        else {
+            return;
+        };
+        unsafe {
+            let ps_src = r#"
+cbuffer C : register(b0) { float4 p; };
+float4 main(float4 pos : SV_Position) : SV_Target {
+    int ph = int(p.x);
+    int st = int(p.y);
+    int px = int(pos.x) + (st == 0 ? ph * 17 : 0);
+    int py = int(pos.y) + (st == 0 ? ph * 7 : 0);
+    float bar = ((px / 32 + py / 32) & 1) ? 0.85 : 0.15;
+    uint hsh = uint(px * 73856093) ^ uint(py * 19349663) ^ uint((st == 0 ? ph : 0) * 83492791);
+    float grain = float(((hsh ^ (hsh >> 13)) * 1274126177u >> 24) & 255u) / 255.0;
+    return float4(saturate(bar * 0.7 + grain * 0.3), saturate((1.0 - bar) * 0.6 + grain * 0.4), saturate(frac(float(px + py) / 257.0)), 1.0);
+}
+"#;
+            let vb = crate::capture::hdr::compile(crate::capture::hdr::VS, s!("vs_5_0")).unwrap();
+            let pb = crate::capture::hdr::compile(ps_src, s!("ps_5_0")).unwrap();
+            let (mut vs, mut ps, mut cb) = (None, None, None);
+            d.dev.CreateVertexShader(&vb, None, Some(&mut vs)).unwrap();
+            d.dev.CreatePixelShader(&pb, None, Some(&mut ps)).unwrap();
+            let bd = D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_DYNAMIC, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default() };
+            d.dev.CreateBuffer(&bd, None, Some(&mut cb)).unwrap();
+            let (vs, ps, cb) = (vs.unwrap(), ps.unwrap(), cb.unwrap());
+            let mid = bgra_texture(&d.dev, 1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            let mut rtv = None;
+            d.dev.CreateRenderTargetView(&mid, None, Some(&mut rtv)).unwrap();
+            let rtv = rtv.unwrap();
+            let mut conv = Prep::new(&d.dev, &d.ctx, &mid, 1920, 1080, 1920, 1080, 60, ConvOut::Nv12).unwrap();
+            let mut pkts = Vec::new();
+            let mut max_bytes = 0usize;
+            for i in 0..60u32 {
+                let is_static = (15..35).contains(&i);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                d.ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).unwrap();
+                *(m.pData as *mut [f32; 4]) = [i as f32, if is_static { 1.0 } else { 0.0 }, 0.0, 0.0];
+                d.ctx.Unmap(&cb, 0);
+                let vp = D3D11_VIEWPORT { Width: 1920.0, Height: 1080.0, MaxDepth: 1.0, ..Default::default() };
+                d.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                d.ctx.RSSetViewports(Some(&[vp]));
+                d.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                d.ctx.VSSetShader(&vs, None);
+                d.ctx.PSSetShader(&ps, None);
+                d.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+                d.ctx.Draw(3, 0);
+                d.ctx.OMSetRenderTargets(None, None);
+                let out_t = conv.convert(&d.ctx).unwrap();
+                enc.feed(&out_t, i as i64 * 166_667).unwrap();
+                enc.pump(&mut pkts);
+                if i >= 5 {
+                    for p in &pkts {
+                        max_bytes = max_bytes.max(p.data.len());
+                    }
+                }
+                pkts.clear();
+            }
+            let target = (bits as usize) / 60 / 8;
+            assert!(max_bytes <= target * 2, "{codec:?} estourou CBR na retomada: {max_bytes} B > 2x {target} B");
         }
     }
 }
