@@ -617,7 +617,7 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
     };
 
     // ---------- Barra superior (estado, ligar/desligar, destino e botões de adicionar) ----------
-    let bar_h = 92.0;
+    let bar_h = 124.0;
     let bar = rect(x, top, w, bar_h);
     ui.card(bar);
     let bx = bar.x + 14.0;
@@ -692,6 +692,13 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
     ui.tip(path_r, &app.cfg.files_dest);
     if ui.button("sh-f-dest", choose_r, "Escolher...", false) {
         post_pick(2);
+    }
+
+    let r3y = bar.y + 86.0;
+    let mut notify_on = app.cfg.files_notify;
+    if ui.check("sh-f-notify", rect(bx, r3y, bw, 30.0), "Avisar na tela quando alguém compartilhar um arquivo na sessão", &mut notify_on) {
+        app.cfg.files_notify = notify_on;
+        app.cfg.save();
     }
 
     // ---------- Corpo em duas colunas ----------

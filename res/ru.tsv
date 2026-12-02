@@ -3933,3 +3933,9 @@ Pasta adicionada ao backup. Entre na conta do Google para enviar.	Папка д�
 Ainda não conferido	Ещё не проверен
 O estado aparece depois da primeira conferência do arquivo.	Состояние появится после первой проверки файла.
 Adicionar arquivo	Добавить файл
+Avisar na tela quando alguém compartilhar um arquivo na sessão	Показывать запрос на экране, когда кто-то делится файлом в сеансе
+Arquivo compartilhado	Общий файл
+Pasta compartilhada	Общая папка
+{} compartilhou o arquivo {}. Deseja baixar?	{} поделился файлом {}. Скачать?
+{} compartilhou a pasta {}. Deseja baixar?	{} поделился папкой {}. Скачать?
+Download iniciado	Загрузка начата

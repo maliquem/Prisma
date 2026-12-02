@@ -246,6 +246,7 @@ pub(crate) unsafe fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRE
         WM_FILES_WAKE => {
             crate::link::files_changed();
             with(|a| {
+                a.poll_file_notices();
                 if a.page == Page::Share && a.main.is_some() {
                     a.invalidate();
                 }

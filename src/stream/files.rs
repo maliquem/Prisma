@@ -16,6 +16,17 @@ pub struct FilesSnapshot {
     pub transfers: Vec<FileTransfer>,
 }
 
+/// Novo arquivo ou pasta compartilhado por outro PC na sessão de tela.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedFileNotice {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub share_id: u64,
+    pub name: String,
+    pub is_dir: bool,
+    pub bytes: u64,
+}
+
 #[cfg_attr(not(feature = "stream"), allow(dead_code))]
 pub fn set_wake_hwnd(hwnd: isize) {
     imp::set_wake_hwnd(hwnd);
@@ -58,6 +69,12 @@ pub fn allow_peer(peer_id: &str) -> Result<(), String> {
 #[cfg_attr(not(feature = "stream"), allow(dead_code))]
 pub fn tick_session(hosting_alive: bool, main_busy: bool) {
     imp::tick_session(hosting_alive, main_busy);
+}
+
+/// Retira novos avisos de arquivos compartilhados por colegas da sessão de tela.
+#[cfg_attr(not(feature = "stream"), allow(dead_code))]
+pub fn take_notices() -> Vec<SharedFileNotice> {
+    imp::take_notices()
 }
 
 #[cfg_attr(not(feature = "stream"), allow(dead_code))]
@@ -125,13 +142,16 @@ mod imp {
         Err("Esta cópia do Prisma foi compilada sem o compartilhamento.".into())
     }
     pub fn tick_session(_hosting_alive: bool, _main_busy: bool) {}
+    pub fn take_notices() -> Vec<super::SharedFileNotice> {
+        Vec::new()
+    }
     pub fn release_main_ep() {}
     pub fn shutdown() {}
 }
 
 #[cfg(feature = "stream")]
 mod imp {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fs::{File, OpenOptions};
     use std::io::{self, Read, Seek, SeekFrom, Write};
     use std::os::windows::ffi::OsStrExt;
@@ -151,7 +171,7 @@ mod imp {
     use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-    use super::{FileItem, FilePeer, FileTransfer, FileTransferState, FilesSnapshot, ALPN_FILES};
+    use super::{FileItem, FilePeer, FileTransfer, FileTransferState, FilesSnapshot, SharedFileNotice, ALPN_FILES};
     use crate::stream::{host, net, route, user_dir, FILES};
 
     const KDF_CONTEXT: &str = "Prisma 2026-12 arquivos P2P v1";
@@ -872,6 +892,9 @@ mod imp {
         cancels: HashMap<u64, (Arc<AtomicBool>, Arc<Notify>)>,
         pending_dirs: HashMap<u64, PendingDir>,
         session: SessionContext,
+        /// Itens já vistos na sessão atual `(peer_main_id, share_id)` para não repetir o aviso.
+        prompted_items: HashSet<(EndpointId, u64)>,
+        incoming_notices: VecDeque<SharedFileNotice>,
     }
 
     impl NodeState {
@@ -946,6 +969,8 @@ mod imp {
                     cancels: HashMap::new(),
                     pending_dirs: HashMap::new(),
                     session: SessionContext::default(),
+                    prompted_items: HashSet::new(),
+                    incoming_notices: VecDeque::new(),
                 }),
                 #[cfg(test)]
                 corrupt_next_tail: AtomicBool::new(false),
@@ -1387,13 +1412,39 @@ mod imp {
                                 Some(FileItem { id: i.id, name, is_dir: i.is_dir, bytes: i.bytes, file_count: i.file_count })
                             })
                             .collect();
+                        let mut new_notice = false;
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(p) = st.peers.get_mut(&peer_main) {
-                            if p.stable_id == stable_id {
-                                p.catalog = safe_items;
+                        let session_active = st.session.is_host || st.session.host_main_id.is_some();
+                        let meta = st
+                            .peers
+                            .get_mut(&peer_main)
+                            .filter(|p| p.stable_id == stable_id)
+                            .map(|p| {
+                                p.catalog = safe_items.clone();
+                                (p.in_session, p.allowed, p.name.clone())
+                            });
+                        if let Some((in_sess, allowed, pname)) = meta {
+                            if session_active && in_sess && allowed {
+                                let pid_hex = net::hex(&peer_main);
+                                for item in &safe_items {
+                                    if st.prompted_items.insert((peer_main, item.id)) {
+                                        st.incoming_notices.push_back(SharedFileNotice {
+                                            peer_id: pid_hex.clone(),
+                                            peer_name: pname.clone(),
+                                            share_id: item.id,
+                                            name: item.name.clone(),
+                                            is_dir: item.is_dir,
+                                            bytes: item.bytes,
+                                        });
+                                        new_notice = true;
+                                    }
+                                }
                             }
                         }
                         drop(st);
+                        if new_notice {
+                            emit_wake_ex(true);
+                        }
                         (self.on_wake)();
                     }
                     CtrlMsg::Roster { session_id, peers, your_ticket } => {
@@ -1407,6 +1458,11 @@ mod imp {
                                 st.session.session_id = session_id;
                                 st.session.roster_peers = peers;
                                 st.session.your_ticket = valid_ticket;
+                                let host_id = st.session.host_main_id;
+                                let roster_ids: HashSet<String> = st.session.roster_peers.iter().map(|r| r.main_id.clone()).collect();
+                                for p in st.peers.values_mut() {
+                                    p.in_session = host_id == Some(p.main_id) || roster_ids.contains(&net::hex(&p.main_id));
+                                }
                                 self.roster_wake.store(true, Ordering::Release);
                             }
                         }
@@ -2291,13 +2347,17 @@ mod imp {
     }
 
     fn emit_wake() {
+        emit_wake_ex(false);
+    }
+
+    fn emit_wake_ex(force: bool) {
         let hwnd = hub().wake_hwnd.load(Ordering::Acquire);
         if hwnd == 0 {
             return;
         }
         let mut last = hub().next_wake.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if now < *last {
+        if !force && now < *last {
             return;
         }
         *last = now + Duration::from_millis(80);
@@ -2312,7 +2372,10 @@ mod imp {
         if let Some(d) = list.iter().find(|d| d.id == *peer_main) {
             let allowed = net::files_allowed_in_list(&list, peer_main);
             let role = if d.role == net::Role::Host { "Host" } else { "Visitante" }.to_string();
-            let in_sess = session.host_main_id == Some(*peer_main) || session.guests.contains(peer_main);
+            let peer_hex = net::hex(peer_main);
+            let in_sess = session.host_main_id == Some(*peer_main)
+                || session.guests.contains(peer_main)
+                || session.roster_peers.iter().any(|r| r.main_id == peer_hex);
             return Some((role, in_sess, allowed));
         }
         if let (Some(t), Some(host_id)) = (ticket, session.host_main_id) {
@@ -2401,6 +2464,7 @@ mod imp {
         let mut main_blocked = false;
         let mut last_discovery = Instant::now() - DISCOVERY_INTERVAL;
         let pending_dials: Arc<Mutex<HashSet<EndpointId>>> = Arc::new(Mutex::new(HashSet::new()));
+        let mut prev_in_session = false;
 
         macro_rules! handle_cmd {
             ($cmd:expr) => {
@@ -2466,11 +2530,27 @@ mod imp {
                     st.session.session_id.clear();
                     st.session.your_ticket = None;
                     st.session.roster_peers.clear();
+                    if prev_in_session {
+                        st.prompted_items.clear();
+                        st.incoming_notices.clear();
+                    }
                 }
                 let host_id = st.session.host_main_id;
+                let roster_ids: HashSet<String> = st.session.roster_peers.iter().map(|r| r.main_id.clone()).collect();
                 for p in st.peers.values_mut() {
-                    p.in_session = host_id == Some(p.main_id) || guests.contains(&p.main_id);
+                    p.in_session = in_session && (host_id == Some(p.main_id) || guests.contains(&p.main_id) || roster_ids.contains(&net::hex(&p.main_id)));
                 }
+                if in_session && !prev_in_session {
+                    // Itens que já estavam no catálogo antes da sessão não disparam aviso.
+                    let known: Vec<(EndpointId, u64)> = st
+                        .peers
+                        .values()
+                        .filter(|p| p.in_session)
+                        .flat_map(|p| p.catalog.iter().map(move |i| (p.main_id, i.id)))
+                        .collect();
+                    st.prompted_items.extend(known);
+                }
+                prev_in_session = in_session;
                 let changed_sess = prev_guests != st.session.guests || prev_host != st.session.host_main_id;
                 drop(st);
                 if changed_sess {
@@ -2857,6 +2937,12 @@ mod imp {
                 send_cmd(Cmd::SessionTick);
             }
         }
+    }
+
+    pub fn take_notices() -> Vec<SharedFileNotice> {
+        let Some(node) = hub().node.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return Vec::new() };
+        let out = node.state.lock().unwrap_or_else(|e| e.into_inner()).incoming_notices.drain(..).collect();
+        out
     }
 
     pub fn release_main_ep() {
@@ -3266,6 +3352,19 @@ mod imp {
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
+                // Avisos de sessão: quem compartilhou (Host) não recebe do próprio item; clientes (B e C) recebem sem duplicar.
+                let drain_notices = |n: &FilesNode| -> Vec<SharedFileNotice> {
+                    n.state.lock().unwrap().incoming_notices.drain(..).collect()
+                };
+                assert!(drain_notices(&node_b).iter().any(|n| n.share_id == big_id && n.peer_id == net::hex(&host_id)));
+                assert!(drain_notices(&node_c).iter().any(|n| n.share_id == big_id && n.peer_id == net::hex(&host_id)));
+                assert!(drain_notices(&node_host).iter().all(|n| n.peer_id != net::hex(&host_id)));
+                {
+                    let st = node_host.state.lock().unwrap();
+                    node_host.broadcast_catalog_locked(&st);
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                assert!(drain_notices(&node_b).is_empty(), "reenvio do mesmo catálogo não duplica aviso");
                 let c_tx = node_b.spawn_download(&tokio::runtime::Handle::current(), &net::hex(&host_id), big_id, &dst_dir.display().to_string(), None).unwrap();
                 node_b.cancel_transfer(c_tx).unwrap();
                 for _ in 0..40 {
@@ -3301,6 +3400,24 @@ mod imp {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 assert_eq!(std::fs::read(host_dst.join("a.txt")).unwrap(), b"ola pasta");
+
+                // 10) Visitante B compartilha item novo na sessão: Host e C recebem aviso, B não recebe.
+                let notice_file = dir.join("aviso-b.txt");
+                std::fs::write(&notice_file, b"aviso").unwrap();
+                let b_new = node_b.add_paths(&[notice_file.display().to_string()]).unwrap();
+                assert_eq!(b_new, 1);
+                let b_share_id = node_b.state.lock().unwrap().shares.last().unwrap().id;
+                for _ in 0..60 {
+                    let h_ok = node_host.state.lock().unwrap().incoming_notices.iter().any(|n| n.share_id == b_share_id);
+                    let c_ok = node_c.state.lock().unwrap().incoming_notices.iter().any(|n| n.share_id == b_share_id);
+                    if h_ok && c_ok {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(node_host.state.lock().unwrap().incoming_notices.iter().any(|n| n.share_id == b_share_id && n.name == "aviso-b.txt"));
+                assert!(node_c.state.lock().unwrap().incoming_notices.iter().any(|n| n.share_id == b_share_id && n.name == "aviso-b.txt"));
+                assert!(node_b.state.lock().unwrap().incoming_notices.iter().all(|n| n.name != "aviso-b.txt"));
 
                 b_connect.abort();
                 c_connect.abort();

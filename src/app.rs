@@ -455,10 +455,13 @@ pub struct App {
     /// Até onde os avisos do compartilhamento já foram mostrados (ms desde 1970; 0 antes da primeira olhada).
     notices_since: u128,
     pub prompt: Prompt,
+    pub file_prompt: Prompt,
     pub hdr_menu: crate::hdr_menu::HdrMenu,
     /// Pergunta do compartilhamento aberta no `prompt`: para onde vai a escolha (permitir,
     /// confiar) e se é um pareamento.
     pub share_ask: Option<(std::sync::mpsc::SyncSender<(bool, bool)>, bool)>,
+    file_notice_cur: Option<crate::stream::files::SharedFileNotice>,
+    file_notice_queue: std::collections::VecDeque<crate::stream::files::SharedFileNotice>,
     pub usage: Usage,
     pub hk_errors: Vec<String>,
     /// Pergunta pendente sobre o atalho que acabou de ser gravado.
@@ -728,8 +731,11 @@ pub fn start(background: bool) {
             room_seen: None,
             notices_since: 0,
             prompt: Prompt::new(),
+            file_prompt: Prompt::new_bottom(),
             hdr_menu: crate::hdr_menu::HdrMenu::new(),
             share_ask: None,
+            file_notice_cur: None,
+            file_notice_queue: std::collections::VecDeque::new(),
             usage: Usage::load(),
             hk_errors: Vec::new(),
             hk_ask: None,
@@ -2256,6 +2262,7 @@ impl App {
     /// A cada segundo: avisa quem conectou a este PC e quem saiu. A primeira olhada só anota.
     fn room_watch(&mut self) {
         crate::pages::share::sync_files_session();
+        self.poll_file_notices();
         // Avisos dos processos do compartilhamento (opções trocadas, atalhos): uma nota rápida na tela.
         let first = self.notices_since == 0;
         if first {
@@ -3577,6 +3584,23 @@ impl App {
             // `--test-page=share`: a página Compartilhar tela por cima das Novidades; `--test-en`: inglês.
             match arg("--test-page=").as_deref() {
                 Some("share") => self.page = Page::Share,
+                #[cfg(debug_assertions)]
+                Some(p @ ("share-file-prompt" | "share-file-prompt-long")) => {
+                    self.page = Page::Share;
+                    crate::pages::share::open_files_tab();
+                    let long = p == "share-file-prompt-long";
+                    let title = file_notice_title(false, if long { 2 } else { 0 });
+                    let body = if long {
+                        format_shared_notice(
+                            "COMPUTADOR-ESCRITORIO-PRINCIPAL",
+                            "pacote-de-atualizacao-completa-com-nome-comprido-v2.5.2-final.zip",
+                            false,
+                        )
+                    } else {
+                        format_shared_notice("DESKTOP-SALA", "instalador-v2.5.exe", false)
+                    };
+                    self.file_prompt.preview_raw(title, vec![body], &[("Sim", true), ("Não", false)], (0.0, 24.0));
+                }
                 Some("games") => self.page = Page::Games,
                 Some("games-open") => {
                     self.page = Page::Games;
@@ -3762,10 +3786,12 @@ impl App {
                     pages::search::draw_popup(&mut ui, self, rect(0.0, 0.0, w, h));
                     ui.end();
                 } else {
+                    let full_h = h;
                     let h = h - ui.s.top;
                     let h = if ui.s.pad { h - crate::ui::PAD_BAR } else { h };
                     ui.s.view_h = h;
                     pages::draw(ui, self, rect(0.0, 0.0, w, h));
+                    self.file_prompt.draw_preview(&canvas, w, full_h);
                 }
                 let _ = rt.EndDraw(None, None);
             }
@@ -3969,6 +3995,56 @@ impl App {
         // Pergunta do compartilhamento fechada sem escolha vale como recusa (canal perdido).
         self.share_ask = None;
         self.prompt.hide();
+    }
+
+    pub fn poll_file_notices(&mut self) {
+        let notices = crate::stream::files::take_notices();
+        if notices.is_empty() || !self.cfg.files_notify || !self.on(Page::Share) {
+            return;
+        }
+        let prev_more = self.file_notice_queue.len();
+        for n in notices {
+            let dup_cur = self.file_notice_cur.as_ref().is_some_and(|c| c.peer_id == n.peer_id && c.share_id == n.share_id);
+            let dup_q = self.file_notice_queue.iter().any(|c| c.peer_id == n.peer_id && c.share_id == n.share_id);
+            if !dup_cur && !dup_q {
+                self.file_notice_queue.push_back(n);
+            }
+        }
+        if self.file_notice_cur.is_none() {
+            self.show_next_file_notice();
+        } else if let Some(cur) = &self.file_notice_cur {
+            if self.file_notice_queue.len() != prev_more {
+                self.file_prompt.set_title(file_notice_title(cur.is_dir, self.file_notice_queue.len()));
+            }
+        }
+    }
+
+    fn show_next_file_notice(&mut self) {
+        let Some(cur) = self.file_notice_queue.pop_front() else {
+            self.file_notice_cur = None;
+            self.file_prompt.hide();
+            return;
+        };
+        let title = file_notice_title(cur.is_dir, self.file_notice_queue.len());
+        let body = format_shared_notice(&cur.peer_name, &cur.name, cur.is_dir);
+        self.file_notice_cur = Some(cur);
+        self.file_prompt.ask_raw(title, vec![body], &[("Sim", true), ("Não", false)], (0.0, 24.0), None, false);
+    }
+
+    pub fn file_prompt_mouse(&mut self, msg: u32, x: f32, y: f32) {
+        let Some(i) = self.file_prompt.mouse(msg, x, y) else { return };
+        if let Some(cur) = self.file_notice_cur.take() {
+            if i == 0 {
+                match crate::stream::files::start_download(&cur.peer_id, cur.share_id, &self.cfg.files_dest) {
+                    Ok(_) => {
+                        crate::link::files_changed();
+                        self.toast.info("Download iniciado");
+                    }
+                    Err(e) => self.toast.info(&e),
+                }
+            }
+        }
+        self.show_next_file_notice();
     }
 
     /// A troca automática manda: o plano do momento (jogo ou repouso). Desligada: o plano fixo, se houver.
@@ -5706,6 +5782,36 @@ mod window_tests {
         assert_eq!(needs_shot_hook(HK_SHOT, Hotkey::new(3, 0x41)), None);
         assert_eq!(needs_shot_hook(HK_FULL, prtsc), None);
     }
+
+    #[test]
+    fn shared_file_notice_keeps_braces_in_names() {
+        assert_eq!(
+            format_shared_notice("PC-{1}", "arq-{2}.zip", false),
+            "PC-{1} compartilhou o arquivo arq-{2}.zip. Deseja baixar?"
+        );
+        assert_eq!(
+            format_shared_notice("Host", "Pasta {}", true),
+            "Host compartilhou a pasta Pasta {}. Deseja baixar?"
+        );
+    }
+}
+
+fn file_notice_title(is_dir: bool, more: usize) -> String {
+    let base = crate::i18n::tr(if is_dir { "Pasta compartilhada" } else { "Arquivo compartilhado" });
+    if more > 0 { format!("{base} (+{more})") } else { base.into_owned() }
+}
+
+pub fn format_shared_notice(peer: &str, name: &str, is_dir: bool) -> String {
+    let tmpl = crate::i18n::tr(if is_dir {
+        "{} compartilhou a pasta {}. Deseja baixar?"
+    } else {
+        "{} compartilhou o arquivo {}. Deseja baixar?"
+    });
+    let mut parts = tmpl.split("{}");
+    let p0 = parts.next().unwrap_or("");
+    let p1 = parts.next().unwrap_or(" ");
+    let p2 = parts.next().unwrap_or("");
+    format!("{p0}{peer}{p1}{name}{p2}")
 }
 
 /// Tamanho mínimo da janela principal, em pixels: com o menu Compacto ela fica mais estreita. Nunca

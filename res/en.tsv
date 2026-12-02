@@ -4046,3 +4046,9 @@ Arquivo adicionado ao backup. Entre na conta do Google para enviar.	File added t
 Pasta adicionada ao backup. Entre na conta do Google para enviar.	Folder added to backup. Sign in to your Google account to upload.
 Ainda não conferido	Not checked yet
 O estado aparece depois da primeira conferência do arquivo.	Status appears after the first check of the file.
+Avisar na tela quando alguém compartilhar um arquivo na sessão	Show an on-screen prompt when someone shares a file in the session
+Arquivo compartilhado	Shared file
+Pasta compartilhada	Shared folder
+{} compartilhou o arquivo {}. Deseja baixar?	{} shared the file {}. Do you want to download it?
+{} compartilhou a pasta {}. Deseja baixar?	{} shared the folder {}. Do you want to download it?
+Download iniciado	Download started

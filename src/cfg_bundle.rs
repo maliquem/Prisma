@@ -270,7 +270,7 @@ pub fn feature_of_ini_key(k: &str) -> Option<Feature> {
         "game" | "game_api" | "profile" => Feature::Games,
         "hk_optimize" | "black" | "white" | "ignored" | "opt_skip" => Feature::Optimize,
         "hk_shader" => Feature::Shaders,
-        "files_dest" => Feature::Share,
+        "files_dest" | "files_notify" => Feature::Share,
         _ => return None,
     })
 }

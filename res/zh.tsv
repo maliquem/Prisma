@@ -3933,3 +3933,9 @@ Pasta adicionada ao backup. Entre na conta do Google para enviar.	已将文件�
 Ainda não conferido	尚未检查
 O estado aparece depois da primeira conferência do arquivo.	首次检查该文件后将显示状态。
 Adicionar arquivo	添加文件
+Avisar na tela quando alguém compartilhar um arquivo na sessão	有人在会话中共享文件时在屏幕上提示
+Arquivo compartilhado	已共享的文件
+Pasta compartilhada	已共享的文件夹
+{} compartilhou o arquivo {}. Deseja baixar?	{} 共享了文件 {}。是否下载？
+{} compartilhou a pasta {}. Deseja baixar?	{} 共享了文件夹 {}。是否下载？
+Download iniciado	已开始下载

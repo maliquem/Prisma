@@ -877,14 +877,23 @@ pub fn register(name: PCWSTR, proc_: unsafe extern "system" fn(HWND, u32, WPARAM
     }
 }
 
-/// Monitor em que está a janela em foco, em pixels.
-pub fn focus_monitor() -> RECT {
+fn monitor_rect(work: bool) -> RECT {
     unsafe {
         let m = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(m, &mut mi);
-        mi.rcMonitor
+        if work { mi.rcWork } else { mi.rcMonitor }
     }
+}
+
+/// Monitor em que está a janela em foco, em pixels.
+pub fn focus_monitor() -> RECT {
+    monitor_rect(false)
+}
+
+/// Área útil do monitor em foco (sem a barra de tarefas), em pixels.
+pub fn focus_work() -> RECT {
+    monitor_rect(true)
 }
 
 /// Tempo dos avisos escolhido em Configurações, em segundos.
@@ -965,8 +974,13 @@ impl Toast {
     }
 }
 
-/// Pergunta com botões no canto da tela, sem tirar o foco do jogo: a de fechar programas e a de
-/// quem pede para entrar no compartilhamento de tela.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PromptPos {
+    TopRight,
+    BottomCenter,
+}
+
+/// Pergunta com botões na tela, sem tirar o foco do jogo: no canto superior direito ou no centro inferior.
 pub struct Prompt {
     surface: Layered,
     ui: UiState,
@@ -975,16 +989,20 @@ pub struct Prompt {
     body: Vec<String>,
     /// Texto e destaque de cada botão, da esquerda para a direita.
     buttons: Vec<(&'static str, bool)>,
-    /// Distância do canto superior direito, para não cobrir o medidor.
+    /// Distância da borda (`TopRight`: direita/topo; `BottomCenter`: margem inferior em `.1`).
     gap: (f32, f32),
+    pos: PromptPos,
+    /// Título e corpo já vêm prontos no idioma certo (evita retraduzir nomes de PC/arquivo).
+    raw: bool,
     pub open: bool,
 }
 
 /// Sem resposta em 10 s, a pergunta de fechar programas some.
 pub const PROMPT_MS: u32 = 10_000;
 const PROMPT_W: (f32, f32) = (300.0, 440.0);
+const PROMPT_BOTTOM_W: (f32, f32) = (340.0, 520.0);
 
-unsafe extern "system" fn prompt_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+unsafe extern "system" fn prompt_proc_inner(h: HWND, m: u32, w: WPARAM, l: LPARAM, bottom: bool) -> LRESULT {
     let pt = || {
         let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(h) as f32 / 96.0;
         ((l.0 & 0xffff) as i16 as f32 / scale, ((l.0 >> 16) & 0xffff) as i16 as f32 / scale)
@@ -993,10 +1011,16 @@ unsafe extern "system" fn prompt_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let (x, y) = pt();
-            crate::app::with(|a| a.prompt_mouse(m, x, y));
+            crate::app::with(|a| {
+                if bottom {
+                    a.file_prompt_mouse(m, x, y);
+                } else {
+                    a.prompt_mouse(m, x, y);
+                }
+            });
             return LRESULT(0);
         }
-        WM_TIMER => {
+        WM_TIMER if !bottom => {
             let _ = KillTimer(Some(h), 1);
             crate::app::with(|a| a.prompt_hide());
             return LRESULT(0);
@@ -1006,31 +1030,94 @@ unsafe extern "system" fn prompt_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
     DefWindowProcW(h, m, w, l)
 }
 
+unsafe extern "system" fn prompt_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    prompt_proc_inner(h, m, w, l, false)
+}
+
+unsafe extern "system" fn file_prompt_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    prompt_proc_inner(h, m, w, l, true)
+}
+
+struct PromptLayout {
+    w: f32,
+    h: f32,
+    room: f32,
+    th: f32,
+    lines: Vec<f32>,
+    widths: Vec<f32>,
+    row: f32,
+    btn_gap: f32,
+}
+
 impl Prompt {
     pub fn new() -> Self {
         register(w!("PrismaPrompt"), prompt_proc);
         let hwnd = create_overlay(w!("PrismaPrompt"), false);
-        Self { surface: Layered::new(hwnd), ui: UiState::default(), title: String::new(), body: Vec::new(), buttons: Vec::new(), gap: (24.0, 24.0), open: false }
+        Self {
+            surface: Layered::new(hwnd),
+            ui: UiState::default(),
+            title: String::new(),
+            body: Vec::new(),
+            buttons: Vec::new(),
+            gap: (24.0, 24.0),
+            pos: PromptPos::TopRight,
+            raw: false,
+            open: false,
+        }
+    }
+
+    pub fn new_bottom() -> Self {
+        register(w!("PrismaFilePrompt"), file_prompt_proc);
+        let hwnd = create_overlay(w!("PrismaFilePrompt"), false);
+        Self {
+            surface: Layered::new(hwnd),
+            ui: UiState::default(),
+            title: String::new(),
+            body: Vec::new(),
+            buttons: Vec::new(),
+            gap: (0.0, 24.0),
+            pos: PromptPos::BottomCenter,
+            raw: true,
+            open: false,
+        }
     }
 
     /// `limit`: some sozinha depois desses ms (`prompt_hide`); `None` fica até a resposta.
     /// `captured`: aparece em capturas (Parsec, compartilhamento), para quem usa este PC de longe poder
     /// responder; sem ele, fica fora de fotos e vídeos.
     pub fn ask(&mut self, title: String, body: Vec<String>, buttons: &[(&'static str, bool)], gap: (f32, f32), limit: Option<u32>, captured: bool) {
+        self.ask_ex(title, body, buttons, gap, limit, captured, false);
+    }
+
+    pub fn ask_raw(&mut self, title: String, body: Vec<String>, buttons: &[(&'static str, bool)], gap: (f32, f32), limit: Option<u32>, captured: bool) {
+        self.ask_ex(title, body, buttons, gap, limit, captured, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_ex(&mut self, title: String, body: Vec<String>, buttons: &[(&'static str, bool)], gap: (f32, f32), limit: Option<u32>, captured: bool, raw: bool) {
         self.title = title;
         self.body = body;
         self.buttons = buttons.to_vec();
         self.gap = gap;
+        self.raw = raw;
         self.open = true;
         self.ui = UiState::default();
         self.redraw();
         unsafe {
             let _ = SetWindowDisplayAffinity(self.surface.hwnd, if captured { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
             let _ = KillTimer(Some(self.surface.hwnd), 1);
+            let _ = SetWindowPos(self.surface.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             let _ = ShowWindow(self.surface.hwnd, SW_SHOWNOACTIVATE);
             if let Some(ms) = limit {
                 SetTimer(Some(self.surface.hwnd), 1, ms, None);
             }
+        }
+    }
+
+    pub fn set_title(&mut self, title: String) {
+        self.title = title;
+        if self.open {
+            self.redraw();
         }
     }
 
@@ -1064,42 +1151,119 @@ impl Prompt {
         self.redraw()
     }
 
-    fn redraw(&mut self) -> Option<usize> {
+    fn layout(&self) -> PromptLayout {
         const PAD: f32 = 14.0;
-        let mon = focus_monitor();
-        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.surface.hwnd) } as f32 / 96.0;
-        // Botões do tamanho do texto no idioma atual; a caixa cresce até PROMPT_W.1 e o texto quebra.
+        let btn_gap = if self.pos == PromptPos::BottomCenter { 12.0 } else { 10.0 };
+        let (min_w, max_w) = if self.pos == PromptPos::BottomCenter { PROMPT_BOTTOM_W } else { PROMPT_W };
         let widths: Vec<f32> = self.buttons.iter().map(|(t, _)| (measure(t, 13.0, Weight::Semibold, None).0 + 28.0).max(84.0)).collect();
-        let row = widths.iter().sum::<f32>() + 10.0 * widths.len().saturating_sub(1) as f32;
-        let widest = std::iter::once(measure(&self.title, 14.0, Weight::Semibold, None).0).chain(self.body.iter().map(|l| measure(l, 13.0, Weight::Regular, None).0)).fold(row, f32::max);
-        let w = (widest + 2.0 * PAD).clamp(PROMPT_W.0, PROMPT_W.1);
+        let row = widths.iter().sum::<f32>() + btn_gap * widths.len().saturating_sub(1) as f32;
+        let box_measure = |text: &str, size: f32, wt: Weight, wrap: Option<f32>| {
+            if self.raw { measure_raw_box(text, size, wt, wrap) } else { measure(text, size, wt, wrap) }
+        };
+        let widest = std::iter::once(box_measure(&self.title, 14.0, Weight::Semibold, None).0)
+            .chain(self.body.iter().map(|l| box_measure(l, 13.0, Weight::Regular, None).0))
+            .fold(row, f32::max);
+        let w = (widest + 2.0 * PAD).clamp(min_w, max_w);
         let room = w - 2.0 * PAD;
-        let th = measure(&self.title, 14.0, Weight::Semibold, Some(room)).1.max(22.0);
-        let lines: Vec<f32> = self.body.iter().map(|l| measure(l, 13.0, Weight::Regular, Some(room)).1.max(18.0)).collect();
+        let th = box_measure(&self.title, 14.0, Weight::Semibold, Some(room)).1.max(22.0);
+        let lines: Vec<f32> = self.body.iter().map(|l| box_measure(l, 13.0, Weight::Regular, Some(room)).1.max(18.0)).collect();
         let h = 10.0 + th + lines.iter().sum::<f32>() + 12.0 + 34.0 + 12.0;
-        let (x, y) = (mon.right - ((w + self.gap.0) * scale) as i32, mon.top + (self.gap.1 * scale) as i32);
+        PromptLayout { w, h, room, th, lines, widths, row, btn_gap }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_card(
+        c: &Canvas,
+        ui: &mut UiState,
+        pos: PromptPos,
+        raw: bool,
+        title: &str,
+        body: &[String],
+        buttons: &[(&'static str, bool)],
+        r: Rect,
+        lay: &PromptLayout,
+    ) -> Option<usize> {
+        const PAD: f32 = 14.0;
         let mut answer = None;
-        let (title, body, buttons) = (&self.title, &self.body, &self.buttons);
+        c.round(r, 14.0, rgb(0x14161c).alpha(0.96));
+        if pos == PromptPos::BottomCenter {
+            c.round_line(r, 14.0, BORDER, 1.0);
+        }
+        let mut u = Ui::begin(c, ui);
+        if raw {
+            c.text_wrap_raw(rect(r.x + PAD, r.y + 10.0, lay.room, lay.th), title, 14.0, WHITE, Weight::Semibold);
+        } else {
+            c.text_wrap(rect(r.x + PAD, r.y + 10.0, lay.room, lay.th), title, 14.0, WHITE, Weight::Semibold);
+        }
+        let mut ty = r.y + 10.0 + lay.th;
+        for (l, lh) in body.iter().zip(&lay.lines) {
+            if raw {
+                c.text_wrap_raw(rect(r.x + PAD, ty, lay.room, *lh), l, 13.0, rgb(0xd3d7df), Weight::Regular);
+            } else {
+                c.text_wrap(rect(r.x + PAD, ty, lay.room, *lh), l, 13.0, rgb(0xd3d7df), Weight::Regular);
+            }
+            ty += lh;
+        }
+        let mut bx = if pos == PromptPos::BottomCenter { r.x + (lay.w - lay.row) / 2.0 } else { r.x + PAD };
+        for (i, ((label, primary), bw)) in buttons.iter().zip(&lay.widths).enumerate() {
+            if u.button(&format!("p{i}"), rect(bx, r.y + lay.h - 46.0, *bw, 34.0), label, *primary) {
+                answer = Some(i);
+            }
+            bx += bw + lay.btn_gap;
+        }
+        u.end();
+        answer
+    }
+
+    fn redraw(&mut self) -> Option<usize> {
+        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.surface.hwnd) } as f32 / 96.0;
+        let lay = self.layout();
+        let (x, y) = match self.pos {
+            PromptPos::TopRight => {
+                let mon = focus_monitor();
+                (mon.right - ((lay.w + self.gap.0) * scale) as i32, mon.top + (self.gap.1 * scale) as i32)
+            }
+            PromptPos::BottomCenter => {
+                let work = focus_work();
+                let w_px = (lay.w * scale).round() as i32;
+                let max_x = (work.right - w_px).max(work.left);
+                let cx = ((work.left + work.right - w_px) / 2).clamp(work.left, max_x);
+                let cy = (work.bottom - ((lay.h + self.gap.1) * scale) as i32).max(work.top);
+                (cx, cy)
+            }
+        };
+        let mut answer = None;
+        let (pos, raw, title, body, buttons) = (self.pos, self.raw, &self.title, &self.body, &self.buttons);
         let ui = &mut self.ui;
-        self.surface.paint(x, y, w, h, |c, r| {
-            c.round(r, 14.0, rgb(0x14161c).alpha(0.96));
-            let mut u = Ui::begin(c, ui);
-            c.text_wrap(rect(PAD, 10.0, room, th), title, 14.0, WHITE, Weight::Semibold);
-            let mut ty = 10.0 + th;
-            for (l, lh) in body.iter().zip(&lines) {
-                c.text_wrap(rect(PAD, ty, room, *lh), l, 13.0, rgb(0xd3d7df), Weight::Regular);
-                ty += lh;
-            }
-            let mut bx = PAD;
-            for (i, ((label, primary), bw)) in buttons.iter().zip(&widths).enumerate() {
-                if u.button(&format!("p{i}"), rect(bx, h - 46.0, *bw, 34.0), label, *primary) {
-                    answer = Some(i);
-                }
-                bx += bw + 10.0;
-            }
-            u.end();
+        self.surface.paint(x, y, lay.w, lay.h, |c, r| {
+            answer = Self::paint_card(c, ui, pos, raw, title, body, buttons, r, &lay);
         });
         answer
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn preview_raw(&mut self, title: String, body: Vec<String>, buttons: &[(&'static str, bool)], gap: (f32, f32)) {
+        self.title = title;
+        self.body = body;
+        self.buttons = buttons.to_vec();
+        self.gap = gap;
+        self.raw = true;
+        self.open = true;
+        self.ui = UiState::default();
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn draw_preview(&mut self, c: &Canvas, view_w: f32, view_h: f32) {
+        if !self.open {
+            return;
+        }
+        let lay = self.layout();
+        let x = ((view_w - lay.w) / 2.0).max(8.0);
+        let y = (view_h - lay.h - self.gap.1).max(8.0);
+        self.ui.top = 0.0;
+        c.set_top(0.0);
+        c.translate(0.0, 0.0);
+        Self::paint_card(c, &mut self.ui, self.pos, self.raw, &self.title, &self.body, &self.buttons, rect(x, y, lay.w, lay.h), &lay);
     }
 }
 

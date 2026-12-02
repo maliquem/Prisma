@@ -587,6 +587,8 @@ pub struct Config {
     pub del_key: bool,
     /// Pasta de destino padrão dos arquivos recebidos P2P (`Downloads\Prisma`).
     pub files_dest: String,
+    /// Mostra pergunta na tela quando alguém compartilha um arquivo na sessão de tela.
+    pub files_notify: bool,
 }
 
 impl Default for Config {
@@ -754,6 +756,7 @@ impl Default for Config {
             paste_key: false,
             del_key: false,
             files_dest: default_files_dest(),
+            files_notify: true,
         }
     }
 }
@@ -1189,6 +1192,7 @@ impl Config {
                         c.files_dest = p.to_string();
                     }
                 }
+                "files_notify" => c.files_notify = b,
                 _ => {}
             }
         }
@@ -1333,6 +1337,7 @@ impl Config {
         let _ = writeln!(s, "un_restore={}", b(self.un_restore));
         let clean_files_dest: String = self.files_dest.chars().filter(|c| !c.is_control()).collect();
         let _ = writeln!(s, "files_dest={clean_files_dest}");
+        let _ = writeln!(s, "files_notify={}", b(self.files_notify));
         let _ = writeln!(s, "load_gpu_pct={}", self.load_gpu_pct);
         let _ = writeln!(s, "load_gpu_secs={}", self.load_gpu_secs);
         let _ = writeln!(s, "load_cpu_pct={}", self.load_cpu_pct);
@@ -1792,12 +1797,16 @@ mod tests {
     fn files_dest_round_trip() {
         let mut c = Config::default();
         assert!(c.files_dest.ends_with("Prisma"));
+        assert!(c.files_notify);
         c.files_dest = r"D:\Recebidos\Prisma".into();
+        c.files_notify = false;
         let text = c.text();
         assert!(text.contains("files_dest=D:\\Recebidos\\Prisma\n"));
+        assert!(text.contains("files_notify=0\n"));
         let mut back = Config::default();
         back.parse_lines(&text);
         assert_eq!(back.files_dest, r"D:\Recebidos\Prisma");
+        assert!(!back.files_notify);
         // Valor vazio ou com caractere de controle não sobrescreve o padrão.
         let mut guard = Config::default();
         let orig = guard.files_dest.clone();
