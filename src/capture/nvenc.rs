@@ -451,7 +451,7 @@ impl Nvenc {
                 }
             }
         } else if len > target / 2 {
-            self.high_frames += 1;
+            self.high_frames = self.high_frames.saturating_add(1);
             if self.high_frames >= 2
                 && self.reconfigure(|rc| {
                     rc.set_enableMinQP(0);
@@ -582,13 +582,14 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     int mode = int(p.y);
     int ph = int(p.x);
     int scroll = int(p.z);
+    int max_x = int(p.w) > 0 ? int(p.w) : 1860;
     int x = int(pos.x);
     int y = int(pos.y) + scroll;
     float3 col = float3(0.08, 0.09, 0.11);
     if (x < 240) {
         col = float3(0.11, 0.12, 0.15);
         if ((y % 20) == 5 && x >= 16 && x <= 210) col = float3(0.75, 0.78, 0.85);
-    } else if (x >= 260 && x <= 1860) {
+    } else if (x >= 260 && x <= max_x) {
         int row = y / 16;
         int ry = y % 16;
         int cx = (x - 260) / 7;
@@ -670,9 +671,10 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     let max_r = lim_num as f64 / lim_den as f64;
                     fails.push(format!("S1 {codec:?} {vf:?}: {max_bytes} B ({:.2}x) > {max_r:.2}x {target} B", max_bytes as f64 / target as f64));
                 }
+                drop((enc, conv));
 
                 // 2) Transição UI estático -> movimento (S2 UI: scroll -> parado -> scroll -> janela móvel, sem quadro-chave nem estouro).
-                let Ok(mut enc_ui) = Nvenc::new(&d.dev, codec, 1920, 1080, 60, bits, vf) else { continue };
+                let mut enc_ui = Nvenc::new(&d.dev, codec, 1920, 1080, 60, bits, vf).expect("segunda sessão NVENC após fechar a primeira");
                 let mut conv_ui = Prep::new(&d.dev, &d.ctx, &mid, 1920, 1080, 1920, 1080, 60, conv_out).unwrap();
                 let mut max_ui = 0usize;
                 let mut max_ui_i = 0u32;
@@ -727,7 +729,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 let mut conv = Prep::new(&d.dev, &d.ctx, &mid4k, 3840, 2160, 3840, 2160, 60, ConvOut::Nv12).unwrap();
                 let mut pkts = Vec::new();
                 for i in 0..10u32 {
-                    draw(&ps_u, &rtv4k, 3840, 2160, [0.0, 0.0, (i * 5) as f32, 0.0]);
+                    draw(&ps_u, &rtv4k, 3840, 2160, [0.0, 0.0, (i * 5) as f32, 3780.0]);
                     let out_t = conv.convert(&d.ctx).unwrap();
                     enc.feed(&out_t, i as i64 * 166_667).unwrap();
                     enc.pump(&mut pkts);
@@ -742,7 +744,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 for i in 0..60u32 {
                     let target_t = std::time::Duration::from_secs_f64((i + 1) as f64 / 60.0);
                     let f0 = std::time::Instant::now();
-                    draw(&ps_u, &rtv4k, 3840, 2160, [0.0, 0.0, ((i + 10) * 5) as f32, 0.0]);
+                    draw(&ps_u, &rtv4k, 3840, 2160, [0.0, 0.0, ((i + 10) * 5) as f32, 3780.0]);
                     let out_t = conv.convert(&d.ctx).unwrap();
                     enc.feed(&out_t, (i + 10) as i64 * 166_667).unwrap();
                     enc.pump(&mut pkts);
