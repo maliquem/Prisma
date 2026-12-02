@@ -1,88 +1,84 @@
-estado: estudo concluído em 2026-12-02 (branch `estudo-nvenc-3d`, RTX 4070 SUPER / driver 621.01)
-próximo passo: aplicar [docs/fichas/nvenc-3d-sem-engasgos.md](../fichas/nvenc-3d-sem-engasgos.md) em `src/capture/nvenc.rs` e `src/stream/host.rs`
-meta: zerar uso desnecessário de `eng_0_engtype_3D` pelo NVENC sem reviver bursts >2x da v2.5.0
-hoje: 4:2:0 `mp2` consome 18.8–49.8% 3D (e AV1 `mp2` estoura até 3.60x/48.0M em ruído e 4.10x no misto); `HEVC 4:4:4 AYUV mp2` consome 23.9–40.9% 3D em teste isolado e ~38% parado / até ~100% em desktop real mesmo com NVML em 1–6%
-conta do 3D: shaders DX11 (`Downscale`+`ToAyuv` = 0.15% / `Prep Nv12` = 0.29%) não são gargalo; o culpado é execução CUDA interna no WDDM `HwSchMode=2` (`Comp=0%`), que infla cada kernel CUDA (~0.02 ms reais) para 8–75% no PDH `3D` e escala com o FPS de submissão
-custo zero de 3D provado: 4:2:0 (`AV1`, `HEVC NV12/P010`, `H.264 NV12`) com `TWO_PASS_FULL_RESOLUTION` (`mp2_full`) + `minQP` (`96` no AV1 0..255; `24` no HEVC/H.264) e `ldscale=1` mantém `3D = 0.22–0.23%` (`max 0.23%`) e pico `<= 1.39x` em S1/S2/misto
-4:4:4 em Ada: todo caminho 4:4:4 (`AYUV`, `ARGB`, `ABGR`, `H.264 4:4:4`, `CUDA YUV444`) aciona CUDA/3D no driver; solução é frear `!fresh` parado em `Coder::Nv` (`2 Hz` = `5.28%` vs `40.92%` a `60 Hz`), manter `intra_refresh=1` + `ldscale=1`, e usar `4:2:0` por padrão quando 4:4:4 não for indispensável
-resíduo não explicado: <= 10% (jitter PDH entre segundos num mesmo loop CUDA — ex. `[72.1, 8.8]` — com `NVML = 1–4%` e `wall` constante `0.13–2.2 ms`, explicado pela quantização do escalonador WDDM/HAGS em janelas CUDA curtas)
+# Estudo: Motor WDDM 3D do NVENC sem engasgos (v2.5.1)
 
-# Estudo: motor WDDM 3D do NVENC sem engasgos
+- Estado: **medição concluída em `--release` (`fila-build -Sozinho`) na `RTX 4070 SUPER`; sonda temporária removida.**
+- Meta: zerar consumo desnecessário de WDDM `eng_0_engtype_3D` pelo `NVENC` (`<= 0,5%` em `4:2:0` e menor custo possível em `4:4:4`) sem perder nitidez de texto nem reviver rajadas `>1,5x` da `v2.5.0`.
+- Conta (`1080p60`): em `4:2:0` hoje, `eng_0_engtype_3D` = `22,3%–49,8%` = `0,15%–0,29%` (DX11 `Downscale`/`ToAyuv`/`Prep Nv12`) + `22,0%–49,5%` (CUDA interno da 1ª passagem `TWO_PASS_QUARTER_RESOLUTION` no WDDM `HwSchMode=2`, com `Comp=0%`) + `< 0,1%` residual (`<= 0,5%` do baseline). Trocar `TWO_PASS_QUARTER_RESOLUTION` por `TWO_PASS_FULL_RESOLUTION` + `minQP` dinâmico zera CUDA/3D para **`0,22%–0,23%`**, mantém pico **`<= 1,42x`** e preserva `61–69 dB` em texto estático.
+- Próximo passo: executar [docs/fichas/nvenc-3d-sem-engasgos.md](../fichas/nvenc-3d-sem-engasgos.md) em `src/capture/nvenc.rs`.
 
-## 1. Ambiente, referência e hipótese inicial
+---
 
-- `medido`: GPU `NVIDIA GeForce RTX 4070 SUPER`, driver `621.01`, `HwSchMode = 2` (HAGS ativo), monitor `3840x2160 @ 119 Hz`, `clk = 2520–2940 / 10701 MHz`, 1 engine NVENC (`NUM_ENCODER_ENGINES = 1`), `AV1 yuv444 = 0`, `HEVC yuv444 = 1`, `H264 yuv444 = 1` (sessão de produção ativa `prisma.exe` em `1080p60 HEVC 4:4:4 56.5M` mediu `10.83–16.89%` `3D` e `10.05–10.60%` `VideoEncode` enquanto `nvidia-smi` mostrava `6%` GPU / `10%` Enc / `51.47W`).
-- `decidido` cenários de teste (`1920x1080 @ 60 fps`):
-  - `S1` (ruído sintético): `15` mov -> `20` parado -> `25` mov (`29M` em 4:2:0 = alvo `59.0 KB/q`; `56.5M` em 4:4:4 = alvo `114.9 KB/q`).
-  - `S2` (UI desktop realista com texto 1 px): `20` scroll -> `25` parado -> `25` scroll -> `20` janela móvel.
+## 1. Ambiente, captura de métricas e cenários (Decidido / Medido)
+
+- Hardware: `NVIDIA GeForce RTX 4070 SUPER`, driver `621.01`, `HwSchMode = 2` (HAGS ativo), monitor `3840x2160 @ 119 Hz`, `clk = 2520–2940 / 10701 MHz`, `NUM_ENCODER_ENGINES = 1`.
+- Caps `NVENC` na placa (`nvEncGetEncodeCaps`): `AV1 yuv444 = 0`, `HEVC yuv444 = 1`, `H.264 yuv444 = 1`.
+- Métrica de motor WDDM: PDH `\GPU Engine(*)\Utilization Percentage` filtrado por PID (`eng_0_engtype_3D`, `eng_6_engtype_VideoEncode`, `Compute`), somado a `NVML` (`util`, `watts`, `mhz`), `frameAvgQP` (`NV_ENC_LOCK_BITSTREAM`) e decodificação em hardware via `NVDEC/CUVID` (`Y-PSNR` quadro inteiro e região de texto 1 px `x=280..920, y=60..340`).
+- Reprodutibilidade no repositório: `cargo test --release --locked capture::nvenc:: -- --nocapture` valida `static_to_motion_cbr_stays_bounded` (`src/capture/nvenc.rs:464`) e `live_session_keeps_two_pass_quarter_res_cbr` (`src/capture/nvenc.rs:444`); os demais números vieram de sonda temporária `D3D11 + CUDA + NVENC` executada pela `fila-build.ps1 -Sozinho` antes de limpar `src/`.
+- Cenários a `60 fps` (salvo indicação de `720p60`/`1440p60`/`4K60`/`1080p120`):
+  - `S1` (ruído shader idêntico ao `nvenc.rs:482`): `15` mov -> `20` parado -> `25` mov (`29M` em `4:2:0` = alvo `59,0 KB/q`; `56,5M` em `4:4:4` = alvo `114,9 KB/q`).
+  - `S2 UI` (editor escuro com texto 1 px): `20` scroll -> `25` parado -> `25` scroll -> `20` janela móvel (`PSNR` medido nos quadros `44` estático e `69` scroll).
+  - `Ciclo misto 4s/6s`: alterna `60q` parado -> `60q` UI/janela/ruído em tempo real medindo PDH `3D%`, `VEnc%`, `NVML%`, `wall` e pico `KB`.
   - `ContMotion180f`: `180` quadros contínuos de ruído em movimento (`60 fps`).
-  - `Ciclo misto 6s` (`360` quadros temporizados a `60 fps`): alterna `60q parado -> 40q UI/scroll/janela/ruído -> 20q...` medindo simultaneamente PDH `eng_0_engtype_3D`, `VEnc`, `NVML` e pico `KB`.
 
-## 2. Decomposição do custo 3D (D3D11 vs CUDA vs WDDM HAGS)
+## 2. Causa raiz do motor WDDM `3D` (`eng_0_engtype_3D`) (Medido)
 
-| Passo / carga (`60 Hz`, salvo nota) | `3D` médio (`max`) | `VEnc` | `Comp` | `NVML` | `wall` / `gpu` | Veredito |
+| Passe ou carga isolada (`1080p60`, salvo nota) | `3D` médio (`max`) | `VEnc` | `Comp` | `NVML` | `wall` / `gpu` | Achado |
 |---|---:|---:|---:|---:|---:|---|
-| `idle_no_cuda_60hz` | `0.00%` (`0.00%`) | `0.00%` | `0.00%` | `1.0%` | `0.00 ms` | linha base limpa |
-| `idle_cuda_ctx_60hz` (só contexto CUDA) | `0.05%` (`0.10%`) | `0.00%` | `0.00%` | `1.0%` | `0.00 ms` | contexto ocioso não gera 3D |
-| `pass: render_noise_1080` (DX11 sintético) | `0.04%` | `0.00%` | `0.00%` | — | `gpu 0.012 ms` | custo DX11 desprezível |
-| `pass: downscale_4k->1080_lanczos2` | `0.15%` | `0.00%` | `0.00%` | — | `gpu 0.149 ms` | `Downscale` não causa 38–100% |
-| `pass: to_ayuv_1080` (`ToAyuv` DX11) | `0.04%` | `0.00%` | `0.00%` | — | `gpu 0.026 ms` | `ToAyuv` não causa 38–100% |
-| `pass: downscale_4k->1080 + to_ayuv` | `0.15%` | `0.00%` | `0.00%` | — | `gpu 0.162 ms` | pré-processamento completo <= `0.2%` |
-| `pass: vp_nv12_1080` / `vp_nv12_4k->1080` | `0.29%` / `0.67%` | `0.00%` | `0.00%` | — | — | `VideoProcessorBlt` também leve |
-| `cuda_gen_only_60hz_sync` (1 kernel PTX, sem NVENC) | `31.22%` (`33.28%`) | `0.00%` | `0.00%` | `2.0%` | `0.13 ms` | CUDA puro cai em `eng_0_engtype_3D` |
-| `cuda_gen_only_120hz_sync` (sem NVENC) | `54.35%` (`57.88%`) | `0.00%` | `0.00%` | `2.5%` | `0.13 ms` | escala ~2x com FPS de submissão |
-| `cuda_gen_only_60hz_async` (sem `StreamSynchronize`) | `57.40%` (`75.67%`) | `0.00%` | `0.00%` | `1.5%` | `0.03 ms` | sync no host não é o causador |
-| `cuda_gen_blocksync_60hz` (`CU_CTX_SCHED_BLOCKING_SYNC`) | `66.83%` (`89.39%`) | `0.00%` | `0.00%` | `1.0%` | `0.13 ms` | flag blocking sync não reduz 3D |
-| `cuda_d3d_conv_only_60hz` (fence DX11->CUDA+PTX, sem NVENC) | `8.18%` (`10.78%`) | `0.00%` | `0.00%` | `2.0%` | `0.19 ms` | `Copy2D`+PTX `0.021+0.021 ms`, PDH inflado |
-| `cu_av1_420_nv12_mp0_static_60fps` (`CUDA NV12`, parado) | `40.41%` (`72.05%`) | `5.54%` | `0.00%` | `2.5%` | `1.16 ms` | só trocar `DIRECTX->CUDA` cria `40%` 3D |
+| `idle_no_cuda_60hz` / `idle_cuda_ctx_60hz` | `0,00%` / `0,05%` | `0,00%` | `0,00%` | `1,0%` | `0,00 ms` | contexto CUDA ocioso não gera `3D` |
+| `pass: downscale_4k->1080_lanczos2` (DX11) | `0,15%` | `0,00%` | `0,00%` | — | `gpu 0,149 ms` | `Downscale` não causa `38–100%` |
+| `pass: to_ayuv_1080` (`ToAyuv` DX11) | `0,04%` | `0,00%` | `0,00%` | — | `gpu 0,026 ms` | `ToAyuv` não causa `38–100%` |
+| `pass: downscale_4k->1080 + to_ayuv` (DX11) | `0,15%` | `0,00%` | `0,00%` | — | `gpu 0,162 ms` | pipeline 4:4:4 DX11 completo <= `0,15%` |
+| `pass: vp_nv12_1080` / `vp_nv12_4k->1080` | `0,29%` / `0,67%` | `0,00%` | `0,00%` | — | — | `VideoProcessorBlt` também leve |
+| `cuda_gen_only_60hz_sync` (1 kernel PTX, sem NVENC) | `31,22%` (`33,28%`) | `0,00%` | `0,00%` | `2,0%` | `0,13 ms` | kernel PTX de `~0,02 ms` cai em `3D` |
+| `cuda_gen_only_120hz_sync` (sem NVENC) | `54,35%` (`57,88%`) | `0,00%` | `0,00%` | `2,5%` | `0,13 ms` | escala ~2x com FPS de submissão |
+| `cuda_gen_only_60hz_async` (sem `StreamSynchronize`) | `57,40%` (`75,67%`) | `0,00%` | `0,00%` | `1,5%` | `0,03 ms` | sync na CPU não é a causa |
+| `cuda_gen_blocksync_60hz` (`CU_CTX_SCHED_BLOCKING_SYNC`) | `66,83%` (`89,39%`) | `0,00%` | `0,00%` | `1,0%` | `0,13 ms` | flag de bloqueio não reduz `3D` |
+| `cuda_d3d_conv_only_60hz` (`Copy2D`+PTX `0,021+0,021 ms`) | `8,18%` (`10,78%`) | `0,00%` | `0,00%` | `2,0%` | `0,19 ms` | interop `DX11->CUDA` também cai em `3D` |
+| `cu_av1_420_nv12_mp0_static_60fps` (`CUDA NV12`, parado) | `40,41%` (`72,05%`) | `5,54%` | `0,00%` | `2,5%` | `1,16 ms` | só usar `DEVICE_TYPE::CUDA` dispara `40%` `3D` |
 
-- `medido`: no driver GeForce `621.01` com HAGS, **toda** fila CUDA reporta `Comp=0.00%` e aparece em `eng_0_engtype_3D`, faturada por janela de despacho WDDM e escalando quase linearmente com FPS (`dx_hevc_444_ayuv_mp0`: `10 fps=2.15%`, `30 fps=10.46%`, `60 fps=10.80%`, `120 fps=28.69%`; `dx_hevc_444_ayuv_mp2_full`: `10 fps=9.71%`, `30 fps=19.17%`, `60 fps=39.48%`, `120 fps=78.73%`; `dx_hevc_420_nv12_mp2`: `10 fps=1.02%`, `60 fps=22.29%`, `120 fps=64.73%`).
+- `medido`: no driver GeForce `621.01` com `HwSchMode=2`, toda execução CUDA reporta `Comp=0,00%` e cai no contador PDH `eng_0_engtype_3D`, escalando com a taxa de envios por segundo (`dx_hevc_444_ayuv_mp0`: `10 fps=2,15%`, `30 fps=10,46%`, `60 fps=10,80%`, `120 fps=28,69%`; `dx_hevc_420_nv12_mp2`: `10 fps=1,02%`, `60 fps=22,29%`, `120 fps=64,73%`) enquanto o uso real de SM no `NVML` permanece `1%–5%`.
 
-## 3. Comparativo NVENC 4:2:0 e 4:4:4 (3D%, VEnc e escalonamento)
+## 3. Motores e escalas por codec/resolução/FPS (`NVENC DIRECTX` vs `CUDA`) (Medido)
 
-| Modo NVENC (`1080p60`, mov = ruído salvo nota) | `3D` médio (`max`) | `VEnc` | `NVML` | `wall` | Observação |
-|---|---:|---:|---:|---:|---|
-| `dx_av1_420_nv12_mp0_60fps` | `0.23%` (`0.23%`) | `7.09%` | `3.5%` | `1.82 ms` | zero CUDA (`120 fps = 0.45%`) |
-| `dx_av1_420_nv12_mp2_motion` (`TWO_PASS_QUARTER`) | `23.33%` (`25.97%`) | `8.91%` | — | `2.23 ms` | pass-1 quarter-res usa CUDA (`real_nvenc`: `36.27%`) |
-| `dx_av1_420_nv12_mp2_full_60fps` (`TWO_PASS_FULL`) | `0.23%` (`0.24%`) | `15.63%` | `3.0%` | `3.33 ms` | **ambas passagens em NVENC** (`120 fps = 0.46%`) |
-| `dx_hevc_420_nv12_mp0_60fps` | `0.23%` (`0.23%`) | `6.40%` | `2.5%` | `1.74 ms` | zero CUDA (`120 fps = 0.46%`) |
-| `dx_hevc_420_nv12_mp2_60fps` (`TWO_PASS_QUARTER`) | `22.29%` (`36.50%`) | `8.94%` | `3.5%` | `2.30 ms` | `120 fps = 64.73%`; `real_nvenc_hevc420`: `49.77%` |
-| `dx_hevc_420_nv12_mp2_full_60fps` | `0.22%` (`0.22%`) | `10.39%` | `2.5%` | `2.36 ms` | **zero CUDA no 3D** |
-| `dx_hevc_420_p010_mp0_60fps` / `mp2_full_60fps` | `0.23%` / `0.23%` | `5.60%` / `10.82%` | `3.0%` | `1.53` / `2.36 ms` | `real_nvenc_hevc10_mp2`: `8.58%` -> `0.23%` |
-| `dx_h264_420_nv12_mp0` / `mp2` / `mp2_full` | `0.21%` / `29.24%` / `0.23%` | `7.39` / `9.62` / `12.66%` | `3.0%` | `1.83` / `2.33` / `2.67 ms` | 100% consistente com HEVC/AV1 4:2:0 |
-| `real_nvenc_hevc444_mp2_60fps` (UI `Nvenc::new`) | `40.92%` (`53.86%`) | `11.16%` | `2.5%` | `2.25 ms` | baseline atual `v2.5.1` (`mix`: `35.88%`, max `66.10%`) |
-| `dx_hevc_444_ayuv_mp0_60fps` / `_pres_aq_60` | `10.80%` / `15.42%` | `9.52%` | `3.0%` | `2.10` / `2.03 ms` | contínuo cai ~2.6–3.8x vs `mp2`, mas `mix`: `52.2–52.9%` |
-| `dx_hevc_444_ayuv_mp0_noir_60` (`intra_refresh=0`) | `30.65%` (`46.24%`) | `9.50%` | `2.5%` | `2.03 ms` | desligar `intra_refresh` piora 3D em ~2–3x |
-| `dx_hevc_444_ayuv_mp0_2fps_static` (idle 2 Hz) | `5.28%` (`13.93%`) | `0.47%` | `0.7%` | `2.69 ms` | frear `!fresh` reduz ~87% do 3D parado vs `40.92%` |
-| `dx_hevc_444_argb_mp0` / `abgr_mp0` / `h264_444_mp0` | `25.92%` / `32.69%` / `17.79%` | `9.0–11.0%` | `1.5–2.0%` | `1.91–2.22 ms` | outro formato DX11 empacotado não evita CUDA |
-| `cu_hevc_444_yuv444_mp0_60fps` / `d3d_to_cuda` | `39.57%` / `29.99%` | `10.29%` | `1.5%` | `2.08 ms` | `YUV444` planar CUDA não reduz 3D (`120 fps=69.29%`) |
-| `cu_hevc_444_yuv444_mp2_full_60fps` | `9.43%` (`11.29%`) | `30.52%` | `2.5%` | `5.46 ms` | menos submissões 3D, porém consome ~3x mais `VEnc` |
+| Configuração (`60 fps` salvo nota) | `3D` médio (`max`) | `VEnc` | `NVML` | `wall` | `S1` pico (`ratio`) | Observação |
+|---|---:|---:|---:|---:|---:|---|
+| `AV1 1080p60` `mp0` / `mp2_quarter` | `0,23%` / `23,33%` (`36,27%` `Nvenc`) | `7,09%` / `8,91%` | `3,5%` | `1,82 / 2,23 ms` | `3,71x` / `1,92x` | `mp2` em `ContMotion180f` estoura `48,0M` (`3,60x`) |
+| **`AV1 1080p60` `mp2_full` (`mq96`)** | **`0,22%` (`0,23%`)** | `15,63%` (`11,35%` mix) | `3,0%` | `3,33 ms` | **`71,2 KB` (`1,21x`)** | **`120 fps`: `0,45%` `3D`, `29,88%` `VEnc`, `3,14 ms`, `1,29x`** |
+| `AV1 4K60` `mp0` / `mp2` / **`mp2_full+mq96`** | `0,39%` / `49,21%` / **`0,38%`** | `19,99%` / `27,46%` / **`39,17%`** | `3,0%` | `3,95 / 5,51 / 7,13 ms` | `1,99x` / `1,93x` / **`1,07x`** | cabe com folga nos `16,67 ms` em `4K60` |
+| `AV1 720p60` `mp0` / `mp2` / `mp2_full+mq96` | `42,59%` / `64,11%` / `73,96%` | `3,70%` / `4,80%` / `7,89%` | `2,0–3,5%` | `1,37–2,02 ms` | `5,69x` / `2,05x` / `1,18x` | driver AV1 roda CUDA em `720p` até em `mp0` |
+| `AV1 1440p60` `mp0` / `mp2_full+mq96` | `53,29%` / `56,61%` | `11,04%` / `23,85%` | `3,0–3,5%` | `2,76 / 4,75 ms` | `3,19x` / `1,13x` | idem `01-gpu-compartilhar.md:7` em `1440p` |
+| `HEVC 4:2:0 1080p60` `mp0` / `mp2` (`Nvenc`) | `0,23%` / `22,29%` (`49,77%` `Nvenc`) | `6,40%` / `8,94%` | `2,5–3,5%` | `1,74 / 2,30 ms` | `1,35x` / `1,11x` | `mp2 120 fps = 64,73%` `3D` |
+| **`HEVC 4:2:0` `mp2_full+mq24` (`720p/1080p/120Hz/1440p/4K`)** | **`0,19% / 0,22% / 0,42% / 0,25% / 0,41%`** | `7,58 / 11,23 / 28,75 / 25,03 / 51,69%` | `1,5–10,5%` | `1,89 / 2,41 / 3,03 / 4,83 / 9,52 ms` | **`0,95x–1,06x`** | **zero `3D` em todas resoluções testadas** |
+| `HEVC 4:2:0 10-bit P010` `mp0` / `mp2` / **`mp2_full`** | `0,23%` / `8,58%` / **`0,23%`** | `5,60%` / `7,17%` / `10,82%` | `3,0–4,0%` | `1,53 / 1,93 / 2,36 ms` | — | `P010` segue exatamente o `NV12` |
+| `H.264 4:2:0` `mp0` / `mp2` / **`mp2_full+mq24`** (`1080p60`) | `0,21%` / `29,24%` / **`0,23%`** | `7,39%` / `9,62%` / `14,48%` | `2,8–3,0%` | `1,83 / 2,33 / 3,05 ms` | **`0,96x`** | `120Hz=0,42%`, `4K60=0,38%` (`VEnc 61,0%`, `10,9 ms`) |
+| `HEVC 4:4:4 AYUV` `mp2` (`0 Hz` / `2 Hz` / `60 Hz` reuse / `UI`) | `0,18%` / `1,39%` / `34,88%` / `40,92%` | `0,00 / 0,49 / 10,91 / 11,16%` | `3,0–5,3%` | `0 / 2,34 / 2,08 / 2,25 ms` | `1,12x` (`128,2 KB`) | em `host.rs:1901` só `constant` reenvia parado |
+| `HEVC 4:4:4` `mp0_60fps` / `_noir_60` / `argb` / `abgr` / `mp2_full` | `10,80%` / `30,65%` / `25,92%` / `32,69%` / `39,48%` | `9,37–22,31%` | `1,5–3,0%` | `1,91–4,21 ms` | `1,18x` (`mp0`) / `1,00x` | Ada usa CUDA em `4:4:4` em todo formato DX11 |
+| `CUDA HEVC 4:4:4 YUV444` `mp0` / `mp2` / `mp2_full` | `39,57%` / `26,18%` / `9,43%` | `10,29 / 11,6 / 30,52%` | `1,5–2,5%` | `2,08 / 2,4 / 5,46 ms` | `1,27x` (`mp0`) | `YUV444` planar CUDA não elimina `3D` (`120fps=69,3%`) |
 
-- `hipótese` (alinhada a todas as medições): no encoder Ada, o modo `4:4:4` executa conversão/pré-análise em CUDA independentemente de o buffer chegar como `AYUV`, `ARGB`, `ABGR` ou `YUV444` planar em contexto CUDA; `TWO_PASS_QUARTER_RESOLUTION` executa a 1ª passagem em CUDA para todos os formatos; `TWO_PASS_FULL_RESOLUTION` roda integralmente na ASIC `VideoEncode` em `4:2:0` (`NV12`/`P010`).
+- `medido` discrepância de produção: em repouso remoto na sessão ativa durante o estudo, o `prisma.exe` (`HEVC 4:4:4`, `dinâmico`) oscilou entre `0,00%` e `10,83%–16,89%` `3D` (`VEnc 10%`); o patamar de `~38%` parado observado pela usuária ocorre quando há feed contínuo em `60 Hz` (`HEVC444_mp2_60hz_reuse` = `34,88%`, max `58,65%`, ou atualizações contínuas de cursor/UI), chegando perto de `100%` com animação a `60–119 Hz` (`mix_hevc444_mp0` pico `92,17%`, `dx_hevc_444_ayuv_mp2_full_120fps` pico `89,86%`). Em `src/stream/host.rs:1901-1903` (`time_to_feed`), `ritmo: dinâmico` (`constant == false`) já envia `0 Hz` sem alteração na tela.
 
-## 4. Paridade `Nvenc::new` vs `ProbeEnc` e controle de bursts (S1, S2, ContMotion, Misto)
+## 4. Knobs de 1-pass vs 2-pass `mp2_full` e qualidade de texto (`S1`, `S2 UI`, `Misto`, `100M`) (Medido)
 
-- **Achado crítico de configuração (`HEVC 4:4:4`)**: o preset `P1/ULTRA_LOW_LATENCY` define `lowDelayKeyFrameScale = 1` em `AV1`, `HEVC` e `H.264`. Zerar esse campo (`ldscale = 0`) causou o burst de `339.3 KB (2.95x)` em `HEVC 4:4:4 S1`; preservar `ldscale = 1` devolve `128.2 KB (1.12x)`, idêntico a `Nvenc::new`.
-- **Achado crítico no `AV1` (`Nvenc_rs` atual e `q_index`)**:
-  - Na v2.5.1 atual (`Nvenc_rs_AV1_420`, `mp2_quarter`), o `AV1` **falha CBR mesmo em movimento contínuo**: `ContMotion180f` atingiu `48.0M` para alvo `29.0M` (`max 212.3 KB = 3.60x`, `107/175` quadros `>1.5x`), `S1` atingiu `113.5 KB (1.92x, 39.1M)` e o ciclo misto `241.8 KB (4.10x)` com `28.69%` `3D`.
-  - No NVENC `AV1`, `minQP`/`maxQP` operam em `q_index` (`1..255`), não `0..51`: `minQP <= 28` quase não atua em `AV1`, enquanto `maxQP = 44` explode para `23.77x`. `minQP = 96` (ou dinâmico `112` em tela quieta via `nvEncReconfigureEncoder` sem IDR, `~20 us`/troca) combinado a `mp2_full` estabiliza os 3 cenários a `0.22%` 3D.
+- **Preservar `lowDelayKeyFrameScale = 1`:** o preset `P1/ULTRA_LOW_LATENCY` já define `ldscale = 1` em `AV1`, `HEVC` e `H.264`. Zerar esse campo para `0` causou o burst de `339,3 KB (2,95x)` em `HEVC 4:4:4 mp2 S1`; mantendo `ldscale = 1`, o resultado iguala `Nvenc::new` (`128,2 KB = 1,12x`).
+- **Escala de `minQP`/`maxQP` no `AV1`:** no `NVENC AV1`, os campos `NV_ENC_QP` usam `q_index` `1..255` (não `0..51`): `minQP <= 28` quase não restringe e `maxQP = 44` explode para `23,77x` em `S1`.
+- **Qualidade estática de texto vs `minQP` fixo (`S2 UI` via `NVDEC Y-PSNR`):**
+  - `minQP` permanente (`96` no `AV1`, `24` no `HEVC`/`H.264`) impede o CBR de refinar texto 1 px parado mesmo em `100 Mbps`, derrubando `psnr_st` de `74,4 -> 42,6 dB` (`AV1`), `54,1 -> 44,2 dB` (`HEVC`) e `62,0 -> 40,5 dB` (`H.264`).
+  - **`minQP` dinâmico (`dyn`)** — ativar `set_enableMinQP(1)` via `nvEncReconfigureEncoder` (`~20 us`, zero IDR) apenas após quadro quieto (`< alvo / 4`) e desligar `2` quadros após retorno de movimento (`> alvo / 2`) — preserva qualidade integral de texto em `HEVC`/`H.264` e mantém todos os picos `<= 1,42x` no ciclo misto.
 
-| Codec / perfil (alvo `29M = 59.0 KB` 4:2:0; `56.5M = 114.9 KB` 4:4:4) | `S1` max (`ratio`, `>1.5x`) | `S2 UI` max (`ratio`, Mbps) | Ciclo misto `6s` max (`ratio`) | `3D` médio (`max`) misto |
-|---|---:|---:|---:|---:|
-| `AV1` `Nvenc_rs` (`mp2_quarter`, hoje) | `113.5 KB` (`1.92x`, `27`) | `91.9 KB` (`1.56x`, `17.2M`) | `241.8 KB` (`4.10x`) | `28.69%` (`52.15%`) |
-| `AV1` `mp0` baseline | `218.9 KB` (`3.71x`) | `195.3 KB` (`3.31x`) | — | `~0.23%` (estoura bursts) |
-| **`AV1` `mp2_full + minQP=96`** | **`71.2 KB` (`1.21x`, `0`)** | **`72.3 KB` (`1.23x`, `1.7M`)** | **`82.3 KB` (`1.39x`)** | **`0.22%` (`0.23%`)** |
-| `AV1` `mp2_full + dyn_minQP=112` (só tela quieta) | — | (`1.03x` c/ `mp0`) | `85.5 KB` (`1.45x`) | `0.23%` (`0.23%`) |
-| `HEVC 4:2:0` `Nvenc_rs` (`mp2_quarter`, hoje) | `65.5 KB` (`1.11x`, `0`) | `59.2 KB` (`1.00x`, `10.9M`) | — | (`22.3–49.8%` em 60fps mov/UI) |
-| **`HEVC 4:2:0` `mp2_full + minQP=24` (`ldscale=1`)** | **`56.1 KB` (`0.95x`, `0`)** | **`57.3 KB` (`0.97x`, `2.4M`)** | **`60.2 KB` (`1.02x`)** | **`0.22%` (`0.23%`)** |
-| `HEVC 4:2:0` `mp0 + minQP=24` (`ldscale=1`) | `81.2 KB` (`1.38x`, `0`) | `59.7 KB` (`1.01x`, `2.9M`) | `134.7 KB` (`2.28x` c/ `strict+0.5`) | `0.23%` (`0.23%`) |
-| `H.264 4:2:0` `Nvenc_rs` (`mp2_quarter`, hoje) | `60.5 KB` (`1.03x`, `0`) | `58.9 KB` (`1.00x`, `19.7M`) | — | (`29.2%` em 60fps mov) |
-| **`H.264 4:2:0` `mp2_full + minQP=24` (`ldscale=1`)** | **`56.4 KB` (`0.96x`, `0`)** | **`58.7 KB` (`1.00x`, `2.3M`)** | **`64.1 KB` (`1.09x`)** | **`0.23%` (`0.23%`)** |
-| `HEVC 4:4:4` `Nvenc_rs` (`mp2_quarter`, hoje) | `128.2 KB` (`1.12x`, `0`) | `111.2 KB` (`0.97x`, `16.3M`) | `126.7 KB` (`1.10x`) | `35.88%` (`66.10%`) |
-| `HEVC 4:4:4` `mp0` (`ldscale=1`, sem `minQP`) | `135.7 KB` (`1.18x`, `0`) | `130.5 KB` (`1.13x`, `psnr 37.1`) | **`1246.9 KB` (`10.8x`)** | `52.90%` (`87.61%`) |
-| `HEVC 4:4:4` `mp0 + minQP=24` (`ldscale=1`) | `135.7 KB` (`1.18x`, `0`) | `103.1 KB` (`0.90x`, `psnr 40.6`) | `195.3 KB` (`1.70x`) | `52.20%` (`92.17%`) |
+| Codec / perfil (`ldscale=1`, `1080p60`) | `S1` pico (`ratio`) | `S2 UI` pico (`29M`, `Mbps`) | `Misto` pico (`ratio`) | `3D` misto (`max`) | `PSNR` st (quadro / txt 1px) |
+|---|---:|---:|---:|---:|---:|
+| `AV1` `Nvenc_rs` (`mp2_quarter`, hoje) | `113,5 KB` (`1,92x`) | `91,9 KB` (`1,56x`, `17,2M`) | `241,8 KB` (`4,10x`) | `28,69%` (`52,15%`) | `73,8 / 74,4 dB` (`qp=0`) |
+| `AV1` `mp0` + `vbv=0,5` / `disSps` / `aq8` / `mq96` | `3,71x / 3,71x / 4,01x / 3,94x` | — / — / — / `1,22x` (`1,7M`) | `15,46x / 15,46x / 14,23x / 5,02x` | `0,23 / 0,23 / 18,26 / 0,22%` | — / — / — / `47,5 / 42,5 dB` |
+| `AV1` `mp2_full` (sem `minQP`, `29M` / `100M`) | `71,2 KB` (`1,21x`) | `124,6 KB` (`2,11x`, `15,9M`) / `1,25x` | `178,9 KB` (`3,03x`) | `0,22%` (`0,23%`) | `72,0 / 79,5 dB` (`100M: 70,4`) |
+| `AV1` `mp2_full` + `mq64` / `mq80` / `mq96` (fixo) | `71,2 KB` (`1,21x` `mq80/96`) | `1,43x (2,0M) / 1,28x / 1,23x (1,7M)` | `82,3 KB` (`1,39x` `mq96`) | `0,22%` (`0,23%`) | `50,5/46,1` / `49,0/44,6` / `46,9/42,6 dB` |
+| **`AV1` `mp2_full` + `dyn96`** (`< alvo/4`) | **`71,2 KB` (`1,21x`)** | `124,6 KB` (`2,11x`, `15,9M`) | **`83,9 KB` (`1,42x`)** | **`0,23%` (`0,23%`)** | **`72,0 / 79,5 dB`** (`100M dyn112: 43,2`) |
+| `HEVC 4:2:0` `Nvenc_rs` (`mp2_quarter`, hoje) | `65,5 KB` (`1,11x`) | `59,2 KB` (`1,00x`, `10,9M`) | — | (`22,3–49,8%` em 60fps) | `60,4 / 54,1 dB` (`qp=0`) |
+| `HEVC 4:2:0` `mp0` + `vbv0,5` / `disSps` / `aq8` / `mq24` | `1,33x / 1,38x / 1,32x / 1,38x` | — / — / — / `1,01x` (`2,9M`) | `14,20x / 14,21x / 13,11x / 2,27x` | `0,23 / 0,23 / 45,99 / 0,23%` | — / — / — / `48,5 / 43,8 dB` |
+| `HEVC 4:2:0` `mp2_full` + `mq18` / `mq24` (fixo) | `56,1 KB` (`0,95x` `mq24`) | `0,99x (3,7M) / 0,97x (2,4M)` | `60,2 KB` (`1,02x` `mq24`) | `0,22%` (`0,23%`) | `53,3/48,3` / `49,0/44,2 dB` |
+| **`HEVC 4:2:0` `mp2_full` + `dyn24`** (`< alvo/4`) | **`56,1 KB` (`0,95x`)** | **`58,3 KB` (`0,99x`, `12,9M`)** | **`59,3 KB` (`1,01x`)** | **`0,22%` (`0,23%`)** | **`61,1 / 56,1 dB`** (`100M: 52,3/46,9`) |
+| `H.264 4:2:0` `Nvenc_rs` (`mp2_quarter`, hoje) | `60,5 KB` (`1,03x`) | `58,9 KB` (`1,00x`, `19,7M`) | — | (`29,2%` em 60fps mov) | `68,2 / 62,0 dB` (`qp=0`) |
+| `H.264 4:2:0` `mp0` + `vbv0,5` / `aq8` / `mq24` | `1,04x / 1,50x / 1,47x` | — / — / `0,97x` (`3,1M`) | `11,97x / 8,88x / 1,98x` | `0,23 / 45,07 / 0,23%` | — / — / `45,1 / 40,3 dB` |
+| **`H.264 4:2:0` `mp2_full` + `dyn24`** (`< alvo/4`) | **`56,4 KB` (`0,96x`)** | **`57,5 KB` (`0,97x`, `11,5M`)** | **`59,0 KB` (`1,00x`)** | **`0,23%` (`0,23%`)** | **`69,2 / 64,5 dB`** (vs `45,1/40,5` fixo) |
+| `HEVC 4:4:4` `Nvenc_rs` (`mp2_quarter`, hoje) | `128,2 KB` (`1,12x`) | `111,2 KB` (`0,97x`, `16,3M`) | `126,7 KB` (`1,10x`) | `35,88%` (`66,10%`) | `49,1 / 48,5 dB` |
+| `HEVC 4:4:4` `mp2_full` / `mp0_mq24` / `mp0` sem `minQP` | `1,00x / 1,18x / 1,18x` | `1,00x / 0,90x / 1,13x` | `0,99x / 1,70x / 10,8x` | `49,29 / 52,20 / 52,90%` | `49,1/48,6` / `46,0/42,9` / `37,1` (scroll est.) |
 
-## 5. Limites e decisões decorrentes
-
-- `decidido`: a ficha em [docs/fichas/nvenc-3d-sem-engasgos.md](../fichas/nvenc-3d-sem-engasgos.md) adota `TWO_PASS_FULL_RESOLUTION + minQP` (`96` no `AV1`, `24` no `HEVC/H.264`, preservando `ldscale=1`) para `4:2:0` (`0.22–0.23%` 3D), e para `HEVC 4:4:4` mantém proteção contra bursts (`mp2` ou `mp0 + minQP=24`) somada a throttle do reenvio `!fresh` em `Coder::Nv` (`~5.3%` 3D parado a `2 Hz`).
-- `falta` medir apenas após aplicar o patch no código de produção: validação visual subjetiva de texto fino com `minQP = 96` (ou `dyn_minQP = 112` só parado) em `AV1` e comportamento do contador de `eng_0_engtype_3D` em sessão real com `host.rs`.
+- `falta`: em `AV1 S2 UI`, o gatilho `len < target/4` não armou nos `25` quadros parados de `29M` porque o refinamento estático até `79,5 dB` manteve pacotes `> 14,7 KB` (diferente do `ciclo misto` com `60` quadros parados, onde armou e travou `83,9 KB = 1,42x`); na implementação do passo 2, verificar se armar por `frameAvgQP < 48 || len < target/4` trava também `AV1 S2 UI <= 1,4x` mantendo `>70 dB` no primeiro quadro parado.
