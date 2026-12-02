@@ -1,8 +1,8 @@
 # Plano: Roadmap de Melhorias e Novas Funções (Prisma 2.4+)
 
 Serve para: guiar as 6 fases de melhorias e novas funções do Prisma.
-Estado (2026-12-01): Fase 0 (aed6b64, ea09b52) e Fase 1 (68f0831, ff15bb3, prismashare.github.io/c/ publicado) concluídas na master; Fase 2 concluída na branch `fase-2-gpu-downsampling`; Fase 3 (Backup) implementada na branch `fase-3-backup`; Fase 4 (Lembretes) implementada na branch `fase-4-lembretes` (aguardando revisão final e merge pela Mestre).
-Próximo passo: executar a `analise` da branch `fase-4-lembretes`, corrigir eventuais achados e enviar relatório para merge na Mestre.
+Estado (2026-12-01): Fases 0 a 5 concluídas na `master` (base até `3a4b2fb`); Fase 6 implementada na branch `fase-6-export-qualidade` (revisão `analise` e merge na `master` pendentes).
+Próximo passo: executar a `analise` da branch `fase-6-export-qualidade`, corrigir achados confirmados e enviar o relatório final para merge.
 
 ---
 
@@ -36,15 +36,15 @@ Próximo passo: executar a `analise` da branch `fase-4-lembretes`, corrigir even
 - GPU 3D vs Encode: fixado `rc.multiPass = NV_ENC_MULTI_PASS::DISABLED` em `src/capture/nvenc.rs` (eliminando pré-análise em 1/4 da resolução no motor `3D`; `HOST 3D` caiu `13,1% → 0,2%` em `AV1 4K→1080p`, `19,6% → 0,4%` em `4K→4K` e `14,2% → 0,2%` em `H.264`).
 - Downsampling (`Host > Cliente`): implementado `Downscale` (`Lanczos2` separável em `src/capture/hdr.rs` para `BGRA8` e `R10G10B10A2`), ligado em `src/stream/host.rs` para `NVENC`/`MF`/`AMF` e `PyroWave` (`+15,8` a `+26,4 dB` sintético; `+4,18 dB` no PyroWave; custo `<0,13 ms` GPU), com 3 testes em `hdr.rs` e `nvenc.rs`.
 
-## 3. Fase 3 — Backup (DriveFS, Teste de upload e Limite de taxa)
+## 3. Fase 3 — Backup (DriveFS, Teste de upload e Limite de taxa) (CONCLUÍDA em `master`: `93bb7b6`, `de59bc4`)
 
-- Status: implementada na branch `fase-3-backup` (revisão e verificação finais em andamento).
+- Status: concluída na `master`.
 - Teste de velocidade de upload (`src/backup/speedtest.rs`): `ZeroStream` em RAM via `Http::send_cancel` sem limite de taxa nem disco, adaptando `(threads, chunk_mb)` à velocidade medida, recomendando a combinação com menor RAM dentro de 5% do pico e limpando sessões/arquivos temporários; UI em `src/pages/backup.rs` (`--test-page=backup-speedtest`, `backup-speedtest-running`) com aplicação em 1 clique.
 - Limite de taxa de upload (`src/backup/http.rs`, `src/backup/gdrive.rs`): `RateLimiter` GCRA atômico compartilhado (`0` = ilimitado, persistido em `folders.tsv` `opts`), fatias `16..=256 KiB` e `effective_chunk_for` limitando o bloco para respeitar o timeout de 300 s do WinHTTP; editável na aba Conta (`0..=500 MB/s`) e exibido em `progress()`.
 - Monitor do app Google Drive (`src/backup/drivefs.rs`, `src/pages/backup_drivefs.rs`): leitor somente-leitura via `winsqlite3.dll` em snapshot temporário de `%LocalAppData%\Google\DriveFS` (`is_my_drive = 0`), cruzado com `scan::scan_ex` para progresso na nuvem e paridade granular por pasta/arquivo na aba "App do Drive" (`--test-page=backup-drivefs`, `backup-drivefs-files`, `backup-drivefs-empty`).
 - Contador de itens ignorados (`src/backup/scan.rs`): `Skipped { links, online, excluded, inaccessible }` exposto no snapshot e no resumo/dica de `src/pages/backup.rs`.
 
-## 4. Fase 4 — Nova função: Lembretes (IMPLEMENTADA em `fase-4-lembretes`)
+## 4. Fase 4 — Nova função: Lembretes (CONCLUÍDA em `master`: `1143441`, `515042f`, `f879248`, `3d180ba`)
 
 - Gate 1 (aprovado): `docs/mockup-lembretes.html` (4 abas e 4 estilos de notificação).
 - Motor, ordenação e histórico (`src/reminders/mod.rs`): Lembretes com tipo personalizado, importância (`Baixa`..`Máxima`), recorrência (`Único`, `Diário`, `Semanal`, `Mensal`, a cada N min/h), soneca, ativação/pausa, busca, filtro por tipo, ordenação por data/importância/tipo/título e histórico configurável de 10 a 200 disparos (`lembretes.json` + merge LWW com tombstones e `last_ack_slot`).
@@ -54,14 +54,15 @@ Próximo passo: executar a `analise` da branch `fase-4-lembretes`, corrigir even
 - Sincronização A4 (`src/reminders/sync_drive.rs`, `src/reminders/p2p.rs`): Google Drive (`Prisma Lembretes/reminders.json`, mesmo OAuth do Backup) + P2P em tempo real via `iroh` (`#[cfg(feature = "stream")]`, compilação limpa sob `--no-default-features`).
 - UI e integração (`src/pages/reminders.rs`, `src/pages/mod.rs`, `src/sys/remap.rs`, `src/app.rs`, `res/*.tsv`, `docs/MAPA.md`): página Lembretes na barra lateral, `funcs_off` com desligamento real, Menu Radial/Atalhos (`ACTIONS[61]`), traduções PT/EN/ES/RU/ZH e previews `--test-page=reminders*`.
 
-## 5. Fase 5 — Compartilhamento de arquivos P2P (Pesquisa e plano antes de codar)
+## 5. Fase 5 — Compartilhamento de arquivos P2P (CONCLUÍDA em `master`: `580fd8d`, `13e8022`, `3a4b2fb`)
 
-- Gate 1: pesquisar e gravar `docs/PLANO_ARQUIVOS_P2P.md` (protocolo `ALPN_FILES` sobre streams QUIC bidirecionais do `iroh`, streaming com buffer fixo, retomada, hash, pastas, permissões); aguardar aprovação da usuária.
-- UI e modo autônomo: aba Arquivos no Compartilhar (cada PC identificado + lista de arquivos/pastas + Baixar P2P), funcionando com ou sem compartilhamento de tela ligado.
-- Menu do Explorer: entrada em `src/sys/shellmenu.rs` para enviar arquivos/pastas ao compartilhamento (`--share-file=`).
-- Ponte Launcher: contratos `Request`/`Reply` e `cap::FILES` em `crates/prisma-link`.
+- Status: concluída na `master` (`docs/PLANO_ARQUIVOS_P2P.md`, `src/stream/files.rs`, aba Arquivos em `src/pages/share.rs`, menu em `src/sys/shellmenu.rs` e contratos P2P em `crates/prisma-link`).
 
-## 6. Fase 6 — Exportar/Importar por função e Qualidade
+## 6. Fase 6 — Exportar/Importar por função e Qualidade (IMPLEMENTADA em `fase-6-export-qualidade`)
 
-- Exportar/Importar por função (`.prisma-cfg.zip`): seleção granular na saída e na entrada, aviso quando função importada estiver em `funcs_off`, adaptação automática de caminhos de programas via Registro (`Uninstall` + `App Paths`), lojas (`sys/stores.rs`) e Menu Iniciar (`sys/catalog.rs`), omitindo chaves/tokens por padrão.
-- Melhorias finais: `games.rs` usar qualquer IA configurada (`safeupd::chosen`/`ask`), exclusão em thread em `pages/analyze.rs`, EQ reaplicar perfil ao trocar saída de som com jogo aberto, Shift+Del elevado via arquivo/`stdin`, endurecimento de `unwrap()` críticos e modularização complementar de `src/app.rs`.
+- Exportar/Importar granular por função (`.prisma-cfg.zip`): `src/cfg_bundle.rs` (`miniz_oxide` + `serde_json`, allowlist para 15 funções omitindo chaves/tokens/identidade/aparelhos, validação anti path traversal e zip-bomb, detecção e opção para religar `funcs_off`, adaptação de `.exe` via Registro/lojas/Menu Iniciar) e 3ª aba `Exportar` em `src/pages/adjust.rs` (`--test-page=adjust-export`, `adjust-export-preview`, traduções PT/EN/ES).
+- Multi-IA em Jogos: `src/games.rs` e `src/pages/games.rs` usam `safeupd::keys_of`/`ask` com fallback automático entre Gemini, DeepSeek, Claude e ChatGPT.
+- Exclusão em thread no Espaço em disco: `src/pages/analyze.rs` move exclusão (Lixeira e permanente) para worker thread (`DeleteShared`, `WM_ANALYZE_DONE`) sem travar a UI.
+- EQ reaplicado ao trocar saída de som com jogo aberto: watcher `DefaultOutputClient` (`src/sys/audio.rs`) + `GameEq` (`src/sys/eq.rs`) e `WM_EQ_DEVICE` (`src/app.rs`).
+- Shift+Del elevado sem limite de linha de comando: `--erase-admin-file=<arquivo>` em `src/sys/erase.rs` e `src/erase.rs`, com validação de caminho/reparse point e exclusão após leitura.
+- Endurecimento e modularização: remoção de `unwrap()`/`expect()` críticos em runtime em `src/app.rs` e módulos tocados, e extração de `src/app_dialogs.rs`.

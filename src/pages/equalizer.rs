@@ -132,6 +132,8 @@ fn flush(st: &mut State, app: &mut App) {
     if let Err(e) = r {
         app.log(&format!("equalizador: {e}"));
         app.toast.info("Não consegui gravar o perfil do equalizador");
+    } else {
+        app.eq_sync.invalidate();
     }
 }
 

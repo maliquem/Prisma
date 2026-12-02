@@ -1010,6 +1010,34 @@ pub fn stop() {
     p2p::stop();
 }
 
+pub fn reload_from_disk() {
+    let mut st = load_state();
+    let (drive_on, p2p_on, active) = {
+        let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
+        if !g.state.device_id.is_empty() {
+            st.device_id = g.state.device_id.clone();
+        }
+        g.state = st;
+        g.local_gen += 1;
+        g.active_fired.clear();
+        (g.state.drive_sync, g.state.p2p_sync, is_active())
+    };
+    REV.fetch_add(1, Ordering::Relaxed);
+    if active {
+        if drive_on {
+            sync_drive::start();
+        } else {
+            sync_drive::stop();
+        }
+        if p2p_on {
+            p2p::start();
+        } else {
+            p2p::stop();
+        }
+    }
+    invalidate_ui();
+}
+
 pub fn invalidate_ui() {
     REV.fetch_add(1, Ordering::Relaxed);
     let hub = engine().lock().unwrap_or_else(|e| e.into_inner()).hub;

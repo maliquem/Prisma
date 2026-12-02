@@ -56,7 +56,7 @@ pub struct State {
 
 impl State {
     fn error(&self, p: &Path, why: &str) {
-        self.errors.lock().unwrap().push((p.display().to_string(), why.to_string()));
+        self.errors.lock().unwrap_or_else(|e| e.into_inner()).push((p.display().to_string(), why.to_string()));
     }
 }
 
@@ -399,7 +399,7 @@ impl Ctx {
         if !local(&self.items[top]) {
             return;
         }
-        let mut d = self.st.denied.lock().unwrap();
+        let mut d = self.st.denied.lock().unwrap_or_else(|e| e.into_inner());
         if !d.contains(&self.items[top]) {
             d.push(self.items[top].clone());
         }
@@ -435,7 +435,7 @@ impl Ctx {
         if !self.admin || !self.delete || first.as_ref().err() != Some(&ERR_DENIED) {
             return first;
         }
-        *self.st.current.lock().unwrap() = path.display().to_string();
+        *self.st.current.lock().unwrap_or_else(|e| e.into_inner()) = path.display().to_string();
         let mut r = if take_over(raw(dir), name, &self.st) { open_in(raw(dir), name, access) } else { first };
         // O plano B vai pelo caminho em texto: só se a pasta mãe ainda está nele (ninguém trocou uma
         // pasta do caminho por junção) e o item não é link, para o takeown não sair do lugar.
@@ -488,7 +488,7 @@ struct Queue {
 
 impl Queue {
     fn push(&self, j: Job) {
-        self.jobs.lock().unwrap().0.push(j);
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).0.push(j);
         self.cv.notify_one();
     }
 }
@@ -648,7 +648,7 @@ fn walk(ctx: &Arc<Ctx>) {
         for _ in 0..threads {
             s.spawn(|| loop {
                 let job = {
-                    let mut g = q.jobs.lock().unwrap();
+                    let mut g = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if let Some(j) = g.0.pop() {
                             g.1 += 1;
@@ -658,12 +658,12 @@ fn walk(ctx: &Arc<Ctx>) {
                             q.cv.notify_all();
                             return;
                         }
-                        g = q.cv.wait(g).unwrap();
+                        g = q.cv.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
                 };
                 // O nó solto aqui pode apagar a pasta dele (e as de cima): antes de dizer que terminou.
                 run(ctx, &q, job);
-                let mut g = q.jobs.lock().unwrap();
+                let mut g = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 g.1 -= 1;
                 if g.1 == 0 && g.0.is_empty() {
                     q.cv.notify_all();
@@ -696,7 +696,7 @@ pub fn erase(items: &[PathBuf], st: &Arc<State>, admin: bool) {
     }
     let phase = if st.cancel.load(Relaxed) {
         CANCELED
-    } else if !admin && !st.denied.lock().unwrap().is_empty() {
+    } else if !admin && !st.denied.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         NEED_ADMIN
     } else {
         DONE
@@ -706,31 +706,103 @@ pub fn erase(items: &[PathBuf], st: &Arc<State>, admin: bool) {
 
 // --- pedido para a cópia de administrador ---
 
-/// `--erase-admin=<apagados>,<bytes>|<caminho>|<caminho>...`: a linha de comando da cópia elevada
-/// não muda depois do pedido (um arquivo no %TEMP% poderia ser trocado por outro programa).
-pub fn admin_arg(done: u64, freed: u64, items: &[PathBuf]) -> String {
-    let mut s = format!("--erase-admin=\"{done},{freed}");
-    for p in items {
-        s.push('|');
-        s.push_str(&p.display().to_string());
-    }
-    s.push('"');
-    s
+const MAX_ADMIN_FILE: u64 = 16 * 1024 * 1024;
+static ADMIN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn valid_item_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    p.is_absolute()
+        && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && !s.chars().any(|c| matches!(c, '"' | '<' | '>' | '*' | '?') || (c as u32) < 32)
 }
 
-/// Lê o pedido; caminho que não é absoluto ou que tem caractere proibido recusa tudo.
-pub fn parse_admin(v: &str) -> Option<(u64, u64, Vec<PathBuf>)> {
-    let mut parts = v.trim_matches('"').split('|');
-    let (done, freed) = parts.next()?.split_once(',')?;
-    let items: Vec<PathBuf> = parts.map(PathBuf::from).collect();
-    let ok = |p: &PathBuf| {
-        let s = p.to_string_lossy();
-        p.is_absolute() && !s.chars().any(|c| matches!(c, '"' | '<' | '>' | '*' | '?') || (c as u32) < 32)
-    };
-    if items.is_empty() || !items.iter().all(ok) {
+/// Grava o pedido da cópia de administrador em arquivo UTF-8 único na pasta `dir` (sem limite
+/// de 32 KB da linha de comando): linha 1 `<apagados>,<bytes>`, depois um caminho absoluto por linha.
+pub fn write_admin_file_in(dir: &Path, done: u64, freed: u64, items: &[PathBuf]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    if items.is_empty() || !items.iter().all(|p| valid_item_path(p)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "lista inválida"));
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut body = format!("{done},{freed}\n");
+    for p in items {
+        body.push_str(&p.to_string_lossy());
+        body.push('\n');
+    }
+    for _ in 0..32 {
+        let seq = ADMIN_SEQ.fetch_add(1, Relaxed);
+        let path = dir.join(format!("prisma_erase_admin_{}_{seq}.txt", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(body.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "nome temporário ocupado"))
+}
+
+pub fn write_admin_file(done: u64, freed: u64, items: &[PathBuf]) -> std::io::Result<PathBuf> {
+    write_admin_file_in(&std::env::temp_dir(), done, freed, items)
+}
+
+pub fn admin_file_arg(path: &Path) -> String {
+    format!("--erase-admin-file=\"{}\"", path.display())
+}
+
+/// Lê e apaga o arquivo temporário criado para a cópia elevada, validando contra path traversal e reparse points.
+pub fn read_admin_file_in(allowed_dir: &Path, raw: &str) -> Option<(u64, u64, Vec<PathBuf>)> {
+    use std::io::Read;
+    let raw = raw.trim().trim_matches('"');
+    if raw.is_empty() || raw.starts_with("\\\\") || raw.chars().any(|c| matches!(c, '"' | '<' | '>' | '*' | '?') || (c as u32) < 32) {
+        return None;
+    }
+    let p = Path::new(raw);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+        return None;
+    }
+    let parent = p.parent()?;
+    if norm(parent) != norm(allowed_dir) {
+        return None;
+    }
+    // Abre o próprio arquivo sem seguir reparse point/junção e confere pelo handle que o pai real bate com `allowed_dir`.
+    let h = open_path(p, FILE_GENERIC_READ.0).ok()?;
+    let (a, _) = attrs(&h)?;
+    if a & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return None;
+    }
+    let real = final_path(&h)?;
+    let allowed_real = std::fs::canonicalize(allowed_dir).unwrap_or_else(|_| allowed_dir.to_path_buf());
+    let real_parent = real.parent()?;
+    if norm(real_parent) != norm(&allowed_real) {
+        return None;
+    }
+    let mut file = std::fs::File::from(h);
+    let len = file.metadata().ok()?.len();
+    if len == 0 || len > MAX_ADMIN_FILE {
+        drop(file);
+        let _ = std::fs::remove_file(p);
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    let read_res = file.read_to_end(&mut bytes);
+    drop(file);
+    let _ = std::fs::remove_file(p);
+    read_res.ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    let (done, freed) = lines.next()?.split_once(',')?;
+    let items: Vec<PathBuf> = lines.map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect();
+    if items.is_empty() || !items.iter().all(|item| valid_item_path(item)) {
         return None;
     }
     Some((done.parse().ok()?, freed.parse().ok()?, items))
+}
+
+pub fn read_admin_file(raw: &str) -> Option<(u64, u64, Vec<PathBuf>)> {
+    read_admin_file_in(&std::env::temp_dir(), raw)
 }
 
 // --- histórico ---
@@ -1013,13 +1085,38 @@ mod tests {
 
     #[test]
     fn pedido_de_administrador() {
-        let items = vec![PathBuf::from(r"C:\Windows.old"), PathBuf::from(r"D:\Jogos\Velho jogo")];
-        let arg = admin_arg(12, 3400, &items);
-        let v = arg.strip_prefix("--erase-admin=").unwrap();
-        assert_eq!(parse_admin(v), Some((12, 3400, items)));
-        for bad in ["", "1,2", "1,2|", "x,2|C:\\a", "1,2|relativo", "1,2|C:\\a\"b", "1,2|C:\\a|C:\\b\n", "1|C:\\a"] {
-            assert!(parse_admin(bad).is_none(), "{bad:?}");
-        }
+        let d = scratch("admin_file");
+        let items: Vec<PathBuf> = (0..600).map(|i| PathBuf::from(format!(r"D:\Jogos\PastaMuitoLongaParaPassarDe32KB\Subpasta_{i:04}\arquivo_{i:04}.bin"))).collect();
+        let total_chars: usize = items.iter().map(|p| p.to_string_lossy().len() + 1).sum();
+        assert!(total_chars > 32_000, "deve passar de 32 KB: {total_chars}");
+
+        let path = write_admin_file_in(&d, 12, 3400, &items).unwrap();
+        let arg = admin_file_arg(&path);
+        assert!(arg.len() < 512, "linha de comando continua curta: {}", arg.len());
+        let v = arg.strip_prefix("--erase-admin-file=").unwrap();
+        assert_eq!(read_admin_file_in(&d, v), Some((12, 3400, items.clone())));
+        assert!(!path.exists(), "cópia elevada deve apagar o arquivo logo após ler");
+
+        // Rejeita path traversal, caminhos fora de allowed_dir e conteúdo inválido.
+        assert!(write_admin_file_in(&d, 0, 0, &[PathBuf::from(r"C:\ok\..\ruim")]).is_err());
+        let traversal = d.join("sub").join("..").join("fora.txt");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(&traversal, "1,2\nC:\\a\n").unwrap();
+        assert!(read_admin_file_in(&d, &traversal.to_string_lossy()).is_none());
+        let bad_content = d.join("bad.txt");
+        std::fs::write(&bad_content, "1,2\nC:\\a\\..\\b\n").unwrap();
+        assert!(read_admin_file_in(&d, &bad_content.to_string_lossy()).is_none());
+
+        // Rejeita junção (reparse point) redirecionando para fora de allowed_dir.
+        let outside = d.join("outside");
+        let link = d.join("linkdir");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "1,2\nC:\\ok\n").unwrap();
+        let ok = std::process::Command::new(crate::sys::system_tool("cmd")).args(["/c", "mklink", "/J"]).arg(&link).arg(&outside).stdout(std::process::Stdio::null()).status().unwrap().success();
+        assert!(ok, "mklink /J falhou");
+        assert!(read_admin_file_in(&d, &link.join("secret.txt").to_string_lossy()).is_none());
+        assert!(outside.join("secret.txt").exists(), "não deve apagar arquivo fora da pasta");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

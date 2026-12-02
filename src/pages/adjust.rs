@@ -1,17 +1,31 @@
 use super::*;
+use crate::app::{WM_CFG_EXPORT, WM_CFG_IMPORT};
+use crate::cfg_bundle::{self, Feature, ImportPreview};
 use crate::config::Defaults;
+use crate::i18n::tr;
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     // As abas ficam no cabeçalho, ao lado do Padrão: embaixo empurrariam a aba Geral para fora da janela.
-    let names = ["Geral", "Funções"].map(crate::i18n::tr);
+    let names = ["Geral", "Funções", "Exportar"];
     let tabs_w: f32 = names.iter().map(|n| crate::ui::gfx::measure(n, 14.0, Weight::Semibold, None).0 + 32.0).sum();
     let tx = a.right() - 124.0 - 12.0 - tabs_w;
-    header_room(ui, a, "Configurações", "Início com o Windows, permissões e atalhos gerais.", a.right() - tx + 12.0);
+    let sub = if app.adj_tab == 2 {
+        "Exportar e importar por função."
+    } else {
+        "Início com o Windows, permissões e atalhos gerais."
+    };
+    let hw = (tx - 12.0 - (a.x + 28.0)).max(80.0);
+    ui.c.text(rect(a.x + 28.0, 22.0, hw, 32.0), "Configurações", 24.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(a.x + 28.0, 54.0, hw, 20.0), sub, 14.0, MUTED, Align::Left, Weight::Regular);
     ui.tabs("adj-tab", tx, 31.0, &names, &mut app.adj_tab, true, None);
     let x = a.x + 28.0;
     let w = a.w - 56.0;
     if app.adj_tab == 1 {
         super::funcs_list(ui, app, rect(x, 88.0, w, a.h - 88.0 - 20.0));
+        return;
+    }
+    if app.adj_tab == 2 {
+        draw_export(ui, app, rect(x, 88.0, w, a.h - 88.0 - 16.0));
         return;
     }
     defaults_button(ui, app, a.right() - 124.0, Defaults::Settings, "Volta os atalhos de Otimizar, Fechar à força, Reiniciar o Explorer e Mostrar ou esconder o Prisma, o idioma, o tempo dos avisos e a busca de atualização ao padrão.");
@@ -243,7 +257,7 @@ fn admin_check(ui: &mut Ui, app: &mut App, r: Rect) {
 fn draw_update(ui: &mut Ui, app: &mut App, r: Rect) {
     use crate::sys::update::{self, Phase};
     ui.card(r);
-    let s = app.upd.lock().unwrap().clone();
+    let s = app.upd.lock().unwrap_or_else(|e| e.into_inner()).clone();
     ui.title(rect(r.x + 16.0, r.y + 10.0, 260.0, 22.0), "Atualizações");
     let version = format!("Versão {}", update::current());
     ui.label(rect(r.x + 16.0, r.y + 32.0, 260.0, 18.0), &version, MUTED);
@@ -299,5 +313,292 @@ fn draw_update(ui: &mut Ui, app: &mut App, r: Rect) {
     if ui.check("welcome", rect(r.x + 430.0, r.y + 60.0, r.w - 446.0, 44.0), "Mostrar as boas-vindas ao abrir", &mut hello) {
         app.cfg.welcome = hello;
         app.cfg.save();
+    }
+}
+
+fn wrap_h(s: &str, size: f32, w: f32) -> f32 {
+    measure_raw_box(s, size, Weight::Regular, Some(w.max(60.0))).1
+}
+
+fn security_notice_text() -> std::borrow::Cow<'static, str> {
+    tr("Por segurança, chaves de IA, token do Telegram, conta Google, segredos de compartilhamento e identidade do PC nunca entram no arquivo exportado.")
+}
+
+fn draw_security_card(ui: &Ui, x: f32, y: f32, cw: f32) -> f32 {
+    let iw = cw - 32.0;
+    let body = security_notice_text();
+    let bh = wrap_h(&body, 12.5, iw);
+    let h = 38.0 + bh + 12.0;
+    let r = rect(x, y, cw, h);
+    ui.card(r);
+    ui.c.round_line(r, 12.0, WARN.alpha(0.55), 1.0);
+    ui.c.text(rect(x + 16.0, y + 10.0, iw, 22.0), "Privacidade garantida", 14.0, WARN, Align::Left, Weight::Semibold);
+    ui.c.text_wrap_raw(rect(x + 16.0, y + 36.0, iw, bh + 2.0), &body, 12.5, TEXT2, Weight::Regular);
+    h
+}
+
+fn post_hub(app: &App, msg: u32) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    unsafe {
+        let _ = PostMessageW(Some(app.hub), msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn format_last_result(s: &cfg_bundle::ApplySummary) -> String {
+    let tmpl = if s.re_enabled > 0 {
+        tr("Última importação: {f} funções aplicadas · {r} religadas · {a} caminhos adaptados · {u} sem correspondência.")
+    } else {
+        tr("Última importação: {f} funções aplicadas · {a} caminhos adaptados · {u} sem correspondência.")
+    };
+    tmpl.replace("{f}", &s.functions.to_string())
+        .replace("{r}", &s.re_enabled.to_string())
+        .replace("{a}", &s.paths_adapted.to_string())
+        .replace("{u}", &s.paths_unmatched.to_string())
+}
+
+fn draw_export(ui: &mut Ui, app: &mut App, view: Rect) {
+    let cw = view.w - 12.0;
+    if let Some(preview) = app.cfg_ui.preview.take() {
+        draw_export_preview(ui, app, view, cw, preview);
+    } else {
+        draw_export_main(ui, app, view, cw);
+    }
+}
+
+fn draw_export_main(ui: &mut Ui, app: &mut App, view: Rect, cw: f32) {
+    let iw = cw - 32.0;
+    let sec_h = 38.0 + wrap_h(&security_notice_text(), 12.5, iw) + 12.0;
+    let exp_sub = tr("Escolha quais funções incluir no arquivo .prisma-cfg.zip.");
+    let exp_sub_h = wrap_h(&exp_sub, 12.5, iw);
+    let rows = Feature::ALL.len().div_ceil(2) as f32;
+    let exp_h = 40.0 + exp_sub_h + 10.0 + rows * 30.0 + 10.0 + 48.0;
+
+    let imp_sub = tr("Abra um pacote .prisma-cfg.zip para revisar as funções, religar funções desligadas e adaptar caminhos antes de aplicar.");
+    let imp_sub_h = wrap_h(&imp_sub, 12.5, iw);
+    let last_txt = app.cfg_ui.last_result.as_ref().map(format_last_result);
+    let last_h = last_txt.as_ref().map_or(0.0, |t| 10.0 + wrap_h(t, 12.5, iw));
+    let imp_h = 38.0 + imp_sub_h + 12.0 + 40.0 + last_h + 14.0;
+
+    let total_h = sec_h + 12.0 + exp_h + 12.0 + imp_h + 4.0;
+    ui.begin_scroll("adj-exp", view, total_h);
+
+    let x = view.x;
+    let mut y = view.y;
+    y += draw_security_card(ui, x, y, cw) + 12.0;
+
+    // Cartão de exportação
+    let er = rect(x, y, cw, exp_h);
+    ui.card(er);
+    let ix = x + 16.0;
+    let mut ey = y + 12.0;
+    ui.title(rect(ix, ey, (iw - 252.0).max(80.0), 26.0), "Exportar configurações");
+    if ui.button("exp-none", rect(x + cw - 16.0 - 112.0, ey - 2.0, 112.0, 30.0), "Desmarcar", false) {
+        app.cfg_ui.set_all_export(false);
+    }
+    if ui.button("exp-all", rect(x + cw - 16.0 - 112.0 - 8.0 - 124.0, ey - 2.0, 124.0, 30.0), "Marcar todas", false) {
+        app.cfg_ui.set_all_export(true);
+    }
+    ey += 28.0;
+    ui.c.text_wrap_raw(rect(ix, ey, iw, exp_sub_h + 2.0), &exp_sub, 12.5, MUTED, Weight::Regular);
+    ey += exp_sub_h + 10.0;
+
+    let col_w = (iw - 12.0) / 2.0;
+    for (i, &f) in Feature::ALL.iter().enumerate() {
+        let col = (i % 2) as f32;
+        let row = (i / 2) as f32;
+        let cr = rect(ix + col * (col_w + 12.0), ey + row * 30.0, col_w, 28.0);
+        ui.check(&format!("exp-{}", f.id()), cr, f.label(), &mut app.cfg_ui.export_sel[f.index()]);
+    }
+    ey += rows * 30.0 + 10.0;
+
+    let count = app.cfg_ui.selected_features().len();
+    let count_txt = tr("{n} de {total} funções selecionadas")
+        .replace("{n}", &count.to_string())
+        .replace("{total}", &Feature::ALL.len().to_string());
+    ui.c.text_fit_raw(rect(ix, ey + 9.0, (iw - 268.0).max(60.0), 20.0), &count_txt, 13.0, MUTED, Align::Left, Weight::Regular);
+    if ui.button_ex("exp-go", rect(x + cw - 16.0 - 252.0, ey, 252.0, 38.0), "Exportar (.prisma-cfg.zip)…", true, count > 0) {
+        post_hub(app, WM_CFG_EXPORT);
+    }
+
+    y += exp_h + 12.0;
+
+    // Cartão de importação
+    let ir = rect(x, y, cw, imp_h);
+    ui.card(ir);
+    let mut iy = y + 12.0;
+    ui.title(rect(ix, iy, iw, 24.0), "Importar configurações");
+    iy += 26.0;
+    ui.c.text_wrap_raw(rect(ix, iy, iw, imp_sub_h + 2.0), &imp_sub, 12.5, MUTED, Weight::Regular);
+    iy += imp_sub_h + 12.0;
+    if ui.button("imp-open", rect(ix, iy, 252.0, 38.0), "Importar (.prisma-cfg.zip)…", false) {
+        post_hub(app, WM_CFG_IMPORT);
+    }
+    if let Some(txt) = &last_txt {
+        ui.c.text_wrap_raw(rect(ix, iy + 48.0, iw, last_h), txt, 12.5, ACCENT, Weight::Regular);
+    }
+
+    ui.end_scroll();
+}
+
+fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut preview: ImportPreview) {
+    let iw = cw - 32.0;
+    let sec_h = 38.0 + wrap_h(&security_notice_text(), 12.5, iw) + 12.0;
+
+    let avail: Vec<Feature> = Feature::ALL.iter().copied().filter(|f| preview.available[f.index()]).collect();
+    let meta = tr("Origem: {pc} · Versão {ver} · {n} funções disponíveis")
+        .replace("{pc}", &preview.manifest.pc_name)
+        .replace("{ver}", &preview.manifest.app_version)
+        .replace("{n}", &avail.len().to_string());
+    let meta_h = wrap_h(&meta, 12.5, iw);
+    let rows = avail.len().div_ceil(2).max(1) as f32;
+    let pkg_h = 44.0 + meta_h + 12.0 + 36.0 + rows * 30.0 + 12.0;
+
+    let off_msg = if preview.off_features.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = preview.off_features.iter().map(|f| tr(f.label()).into_owned()).collect();
+        tr("Estas funções estão desligadas em Configurações → Funções e continuarão ocultas se você não as religar: {list}.")
+            .replace("{list}", &names.join(", "))
+    };
+    let off_h = if off_msg.is_empty() { 0.0 } else { 38.0 + wrap_h(&off_msg, 12.5, iw) + 12.0 };
+
+    let path_sum = tr("{a} caminhos adaptados automaticamente para este PC · {u} sem correspondência.")
+        .replace("{a}", &preview.paths.adapted.to_string())
+        .replace("{u}", &preview.paths.unmatched.to_string());
+    let path_sum_h = wrap_h(&path_sum, 12.5, iw);
+    let sample_lines: Vec<(String, Color)> = preview
+        .paths
+        .adapted_samples
+        .iter()
+        .take(2)
+        .map(|(old, new)| (format!("{old}  →  {new}"), MUTED))
+        .chain(
+            preview
+                .paths
+                .unmatched_samples
+                .iter()
+                .take(2)
+                .map(|old| (format!("{}: {old}", tr("Sem correspondência")), WARN)),
+        )
+        .collect();
+    let samples_h: f32 = sample_lines.iter().map(|(s, _)| wrap_h(s, 11.5, iw) + 4.0).sum();
+    let path_h = 38.0 + path_sum_h + if sample_lines.is_empty() { 0.0 } else { 6.0 + samples_h } + 12.0;
+
+    let total_h = sec_h
+        + 12.0
+        + pkg_h
+        + 12.0
+        + if off_h > 0.0 { off_h + 12.0 } else { 0.0 }
+        + path_h
+        + 12.0
+        + 44.0;
+    ui.begin_scroll("adj-exp", view, total_h);
+
+    let x = view.x;
+    let ix = x + 16.0;
+    let mut y = view.y;
+    let mut cancel = false;
+    let mut changed = false;
+    let mut apply_mode: Option<bool> = None;
+
+    y += draw_security_card(ui, x, y, cw) + 12.0;
+
+    // Cartão de prévia do pacote
+    ui.card(rect(x, y, cw, pkg_h));
+    let mut py = y + 12.0;
+    ui.c.text_fit_raw(rect(ix, py, (iw - 120.0).max(80.0), 26.0), &preview.file_name, 15.0, TEXT, Align::Left, Weight::Semibold);
+    if ui.button("imp-cancel", rect(x + cw - 16.0 - 108.0, py - 2.0, 108.0, 30.0), "Cancelar", false) {
+        cancel = true;
+    }
+    py += 30.0;
+    ui.c.text_wrap_raw(rect(ix, py, iw, meta_h + 2.0), &meta, 12.5, MUTED, Weight::Regular);
+    py += meta_h + 12.0;
+
+    ui.title(rect(ix, py + 2.0, (iw - 252.0).max(80.0), 24.0), "Funções do pacote");
+    if ui.button("imp-none", rect(x + cw - 16.0 - 112.0, py, 112.0, 30.0), "Desmarcar", false) {
+        for &f in &avail {
+            preview.selected[f.index()] = false;
+        }
+        changed = true;
+    }
+    if ui.button("imp-all", rect(x + cw - 16.0 - 112.0 - 8.0 - 124.0, py, 124.0, 30.0), "Marcar todas", false) {
+        for &f in &avail {
+            preview.selected[f.index()] = true;
+        }
+        changed = true;
+    }
+    py += 36.0;
+
+    let col_w = (iw - 12.0) / 2.0;
+    for (i, &f) in avail.iter().enumerate() {
+        let col = (i % 2) as f32;
+        let row = (i / 2) as f32;
+        let cx = ix + col * (col_w + 12.0);
+        let cy = py + row * 30.0;
+        let is_off = f.pages().iter().any(|&p| !super::is_on(&app.cfg, p));
+        let check_w = if is_off { (col_w - 92.0).max(120.0) } else { col_w };
+        if ui.check(&format!("imp-{}", f.id()), rect(cx, cy, check_w, 28.0), f.label(), &mut preview.selected[f.index()]) {
+            changed = true;
+        }
+        if is_off {
+            ui.c.text_fit(rect(cx + check_w + 4.0, cy + 5.0, col_w - check_w - 4.0, 18.0), "desligada", 11.5, WARN, Align::Right, Weight::Semibold);
+        }
+    }
+    y += pkg_h + 12.0;
+
+    // Aviso funcs_off
+    if off_h > 0.0 {
+        let or = rect(x, y, cw, off_h);
+        ui.card(or);
+        ui.c.round_line(or, 12.0, WARN.alpha(0.7), 1.0);
+        ui.c.text(rect(ix, y + 10.0, iw, 22.0), "Funções desligadas neste PC", 14.0, WARN, Align::Left, Weight::Semibold);
+        ui.c.text_wrap_raw(rect(ix, y + 36.0, iw, off_h - 46.0), &off_msg, 12.5, TEXT2, Weight::Regular);
+        y += off_h + 12.0;
+    }
+
+    // Resumo de caminhos adaptados
+    ui.card(rect(x, y, cw, path_h));
+    let mut cy = y + 10.0;
+    ui.c.text(rect(ix, cy, iw, 22.0), "Caminhos de jogos e programas", 14.0, TEXT, Align::Left, Weight::Semibold);
+    cy += 26.0;
+    let sum_col = if preview.paths.unmatched > 0 { WARN } else if preview.paths.adapted > 0 { ACCENT } else { TEXT2 };
+    ui.c.text_wrap_raw(rect(ix, cy, iw, path_sum_h + 2.0), &path_sum, 12.5, sum_col, Weight::Regular);
+    cy += path_sum_h + 6.0;
+    for (line, col) in &sample_lines {
+        let lh = wrap_h(line, 11.5, iw);
+        ui.c.text_wrap_raw(rect(ix, cy, iw, lh + 2.0), line, 11.5, *col, Weight::Regular);
+        cy += lh + 4.0;
+    }
+    y += path_h + 12.0;
+
+    let can_apply = preview.any_selected();
+    if preview.off_features.is_empty() {
+        if ui.button_ex("imp-apply", rect(x, y, 220.0, 38.0), "Aplicar selecionadas", true, can_apply) {
+            apply_mode = Some(false);
+        }
+    } else {
+        if ui.button_ex("imp-apply-on", rect(x, y, 210.0, 38.0), "Religar e aplicar", true, can_apply) {
+            apply_mode = Some(true);
+        }
+        if ui.button_ex("imp-apply-keep", rect(x + 222.0, y, 256.0, 38.0), "Importar mantendo desligadas", false, can_apply) {
+            apply_mode = Some(false);
+        }
+    }
+
+    ui.end_scroll();
+
+    if cancel {
+        return;
+    }
+    if changed {
+        preview.recompute(&app.cfg);
+    }
+    app.cfg_ui.preview = Some(preview);
+    if let Some(re_enable) = apply_mode {
+        match cfg_bundle::apply_preview(app, re_enable) {
+            Ok(s) => app.toast.info(&format_last_result(&s)),
+            Err(e) => app.toast.info(&e),
+        }
     }
 }

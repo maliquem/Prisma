@@ -307,7 +307,8 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     let missing = info.is_some_and(|i| !i.exists) && !path.is_empty();
     // De onde copiar: os outros jogos com algum ajuste.
     let sources: Vec<&Row> = all.iter().filter(|r| r.funcs != 0 && !r.exe.eq_ignore_ascii_case(exe)).collect();
-    let has_key = !app.cfg.safe_key.trim().is_empty();
+    let ais = crate::sys::safeupd::keys_of(&app.cfg);
+    let has_key = !ais.is_empty();
     let ai = gm::ai_state(exe);
     // A coluna da direita do cartão: copiar, perguntar à IA e tirar ou apagar, um embaixo do outro.
     let right = !sources.is_empty() as usize + has_key as usize + (manual || missing) as usize;
@@ -369,8 +370,8 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
             app.toast.info(&crate::i18n::tr("Ajustes de {} copiados.").replace("{}", &name));
         }
     }
-    if has_key && ui.button_ex("gm-ai", next(), "Perguntar à IA", false, ai != Some(gm::Ai::Asking)) {
-        gm::ask_ai(&app.cfg.safe_key, name, exe, hub(app));
+    if has_key && ui.button_ex("gm-ai", next(), "Perguntar à IA", false, !matches!(ai, Some(gm::Ai::Asking(_)))) {
+        gm::ask_ai(ais, name, exe, hub(app));
     }
     if missing {
         if ui.button("gm-del", next(), "Apagar", false) {
@@ -445,12 +446,17 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
 /// Devolve o (exe, caminho) novo quando o exe trocou.
 fn ai_line(ui: &mut Ui, app: &mut App, r: Rect, a: &gm::Ai, exe: &str, path: &str, manual: bool) -> Option<(String, String)> {
     let i = match a {
-        gm::Ai::Asking => {
-            ui.c.text_fit(r, "IA: procurando na PCGamingWiki…", 13.0, MUTED, Align::Left, Weight::Regular);
+        gm::Ai::Asking(who) => {
+            let msg = if who.is_empty() {
+                crate::i18n::tr("IA: procurando na PCGamingWiki…").into_owned()
+            } else {
+                format!("{} ({who})", crate::i18n::tr("IA: procurando na PCGamingWiki…"))
+            };
+            ui.c.text_fit(r, &msg, 13.0, MUTED, Align::Left, Weight::Regular);
             return None;
         }
-        gm::Ai::Failed(e) => {
-            ui.c.text_fit(r, &crate::i18n::tr("IA: não deu certo ({}).").replace("{}", &super::updates::why("Gemini", e)), 13.0, WARN, Align::Left, Weight::Regular);
+        gm::Ai::Failed(who, e) => {
+            ui.c.text_fit(r, &crate::i18n::tr("IA: não deu certo ({}).").replace("{}", &super::updates::why(who, e)), 13.0, WARN, Align::Left, Weight::Regular);
             return None;
         }
         gm::Ai::Done(i) => i,

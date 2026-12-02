@@ -336,7 +336,7 @@ pub fn set_default(id: &str) -> bool {
     if id.is_empty() {
         return false;
     }
-    unsafe {
+    let ok = unsafe {
         let Ok(unk) = CoCreateInstance::<_, IUnknown>(&POLICY_CLIENT, None, CLSCTX_ALL) else { return false };
         let mut p = std::ptr::null_mut();
         if unk.query(&POLICY_CONFIG, &mut p).is_err() || p.is_null() {
@@ -350,5 +350,89 @@ pub fn set_default(id: &str) -> bool {
         }
         release(p);
         ok
+    };
+    if ok {
+        RENDER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    ok
+}
+
+static RENDER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static WATCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WATCH_HUB: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[implement(IMMNotificationClient, IAgileObject)]
+struct DefaultOutputClient;
+
+impl IAgileObject_Impl for DefaultOutputClient_Impl {}
+
+impl IMMNotificationClient_Impl for DefaultOutputClient_Impl {
+    fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _pwstrdefaultdeviceid: &PCWSTR) -> Result<()> {
+        if flow == eRender && role == eConsole {
+            RENDER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let hub = WATCH_HUB.load(std::sync::atomic::Ordering::Relaxed);
+            if hub != 0 {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(windows::Win32::Foundation::HWND(hub as *mut _)),
+                        crate::app::WM_EQ_DEVICE,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _pwstrdeviceid: &PCWSTR, _key: &windows::Win32::Foundation::PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct WatchReg {
+    _enum: IMMDeviceEnumerator,
+    _client: IMMNotificationClient,
+}
+
+// SAFETY: O IMMDeviceEnumerator criado na thread principal fica guardado parado até o fim do processo.
+unsafe impl Send for WatchReg {}
+unsafe impl Sync for WatchReg {}
+
+static WATCH_REG: std::sync::OnceLock<Option<WatchReg>> = std::sync::OnceLock::new();
+
+/// Registra notificação do Windows para troca da saída padrão de áudio (uma vez por processo).
+pub fn watch_default_output(hub: isize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    WATCH_HUB.store(hub, Relaxed);
+    WATCH_REG.get_or_init(|| unsafe {
+        let en = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let client: IMMNotificationClient = DefaultOutputClient.into();
+        if en.RegisterEndpointNotificationCallback(&client).is_err() {
+            return None;
+        }
+        WATCH_ACTIVE.store(true, Relaxed);
+        Some(WatchReg { _enum: en, _client: client })
+    });
+    WATCH_ACTIVE.load(Relaxed)
+}
+
+pub fn default_output_seq() -> u64 {
+    RENDER_SEQ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn default_output_watched() -> bool {
+    WATCH_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }

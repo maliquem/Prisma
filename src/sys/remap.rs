@@ -2098,7 +2098,7 @@ pub fn has_file(name: &str) -> bool {
     profiles_dir().join(file_name(name)).exists()
 }
 
-fn file_name(name: &str) -> String {
+pub fn file_name(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect();
     format!("{}.txt", s.trim())
 }
@@ -2136,14 +2136,14 @@ fn apply_reload(r: &mut Run, fresh: Vec<Profile>) -> (Vec<Act>, bool) {
 }
 
 /// Relê os perfis. Solta tudo antes: as camadas e as teclas podem ter mudado.
-fn reload() {
+pub fn reload() {
     super::macros::stop_all();
     // O disco é lido antes de travar: o gancho de teclado também pega o `RUN`.
     let fresh = load_profiles();
     #[cfg(test)]
     tests::LOADED.lock().unwrap().push(std::thread::current().id());
     let (acts, changed) = {
-        let mut g = RUN.lock().unwrap();
+        let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = g.as_mut() else { return };
         apply_reload(r, fresh)
     };
@@ -2152,7 +2152,7 @@ fn reload() {
         crate::link::options_changed("");
     }
     // O programa em foco é conferido de novo: um perfil novo pode ser o dele.
-    *FOCUS.lock().unwrap() = (None, 0, false);
+    *FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = (None, 0, false);
 }
 
 /// O motor do perfil roda nos dois modos; fora dos jogos vale o Desktop em qualquer um. `kbm` é o

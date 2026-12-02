@@ -68,7 +68,7 @@ static BEFORE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// A lista do Prisma Launcher: a parte com `first` troca a das lojas, as outras somam.
 pub fn receive(list: &mut Vec<Game>, games: Vec<StoreGame>, first: bool) {
-    let fresh = merge(list, games, first, &mut BEFORE.lock().unwrap());
+    let fresh = merge(list, games, first, &mut BEFORE.lock().unwrap_or_else(|e| e.into_inner()));
     FRESH.fetch_add(fresh, Ordering::Relaxed);
 }
 
@@ -144,7 +144,7 @@ static EXTRA: Mutex<Option<(Instant, Extra)>> = Mutex::new(None);
 
 /// Os perfis de fora do config, lidos de novo a cada dois segundos no máximo (a tela redesenha muito).
 pub fn extra() -> Extra {
-    let mut g = EXTRA.lock().unwrap();
+    let mut g = EXTRA.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((t, e)) = g.as_ref() {
         if t.elapsed() < Duration::from_secs(2) {
             return e.clone();
@@ -161,7 +161,7 @@ pub fn extra() -> Extra {
 
 /// Depois de mudar um perfil de fora do config, para a lista já mostrar.
 pub fn forget_extra() {
-    *EXTRA.lock().unwrap() = None;
+    *EXTRA.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// O perfil de controle `pick` passa a abrir com o jogo: fica só com ele (como na aba Controles) e vira o
@@ -497,7 +497,7 @@ pub fn info(path: &str, hub: isize) -> Option<Info> {
     if path.is_empty() {
         return Some(Info::default());
     }
-    let mut g = INFO.lock().unwrap();
+    let mut g = INFO.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.get_or_insert_with(Infos::default);
     if let Some(v) = c.map.get(path) {
         return *v;
@@ -510,7 +510,7 @@ pub fn info(path: &str, hub: isize) -> Option<Info> {
             let mut done = 0;
             loop {
                 let next = {
-                    let mut g = INFO.lock().unwrap();
+                    let mut g = INFO.lock().unwrap_or_else(|e| e.into_inner());
                     let c = g.get_or_insert_with(Infos::default);
                     let next = c.queue.pop();
                     c.busy = next.is_some();
@@ -520,7 +520,7 @@ pub fn info(path: &str, hub: isize) -> Option<Info> {
                 let exists = Path::new(&p).is_file();
                 let (api, guessed) = if exists { detect(Path::new(&p)) } else { (0, false) };
                 let i = Info { exists, api, guessed, anti_cheat: if exists { crate::meter::anti_cheat_name(&p) } else { None } };
-                if let Some(c) = INFO.lock().unwrap().as_mut() {
+                if let Some(c) = INFO.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     c.map.insert(p, Some(i));
                 }
                 done += 1;
@@ -536,7 +536,7 @@ pub fn info(path: &str, hub: isize) -> Option<Info> {
 
 /// A aba abriu: mede de novo (o jogo pode ter sido instalado ou apagado).
 pub fn forget_info() {
-    if let Some(c) = INFO.lock().unwrap().as_mut() {
+    if let Some(c) = INFO.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if !c.busy {
             c.map.clear();
         }
@@ -562,10 +562,10 @@ pub struct AiInfo {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ai {
-    Asking,
+    Asking(String),
     Done(AiInfo),
-    /// O motivo curto do `safeupd` (rede, chave, limite, resposta).
-    Failed(String),
+    /// O nome da IA e o motivo curto do `safeupd` (rede, chave, limite, saldo, resposta).
+    Failed(String, String),
 }
 
 static AI: Mutex<Option<HashMap<String, Ai>>> = Mutex::new(None);
@@ -615,34 +615,52 @@ pub fn find_exe(dir: &Path, name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Pergunta fora da tela; a resposta sai em `ai_state` e a aba é avisada para redesenhar.
-pub fn ask_ai(key: &str, name: &str, exe: &str, hub: isize) {
+fn ask_ai_with(ais: &[(crate::sys::safeupd::Ai, String)], prompt: &str, mut caller: impl FnMut(crate::sys::safeupd::Ai, &str, &str) -> Result<String, String>) -> Ai {
+    let mut last = None;
+    for (ai, key) in ais {
+        match caller(*ai, key, prompt) {
+            Ok(t) => match parse_ai(&t) {
+                Some(info) => return Ai::Done(info),
+                None => last = Some((ai.name().to_string(), "resposta".to_string())),
+            },
+            Err(e) => last = Some((ai.name().to_string(), e)),
+        }
+    }
+    match last {
+        Some((ai, err)) => Ai::Failed(ai, err),
+        None => Ai::Failed("IA".into(), "chave".into()),
+    }
+}
+
+/// Pergunta fora da tela usando as IAs configuradas; a resposta sai em `ai_state` e a aba é avisada para redesenhar.
+pub fn ask_ai(ais: Vec<(crate::sys::safeupd::Ai, String)>, name: &str, exe: &str, hub: isize) {
+    if ais.is_empty() {
+        return;
+    }
+    let who = ais.iter().map(|(a, _)| a.name()).collect::<Vec<_>>().join(", ");
     let id = exe.to_lowercase();
-    AI.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.clone(), Ai::Asking);
-    let (key, prompt) = (key.to_string(), ai_prompt(name, exe));
+    AI.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id.clone(), Ai::Asking(who));
+    let prompt = ai_prompt(name, exe);
     let _ = std::thread::Builder::new().name("perguntar-ia".into()).spawn(move || {
-        let got = match crate::sys::safeupd::ask_gemini(&key, &prompt) {
-            Ok(t) => parse_ai(&t).map_or(Ai::Failed("resposta".into()), Ai::Done),
-            Err(e) => Ai::Failed(e),
-        };
-        AI.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, got);
+        let got = ask_ai_with(&ais, &prompt, |ai, key, p| crate::sys::safeupd::ask(ai, key, p, true).map(|r| r.0));
+        AI.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, got);
         redraw(hub);
     });
 }
 
 pub fn ai_state(exe: &str) -> Option<Ai> {
-    AI.lock().unwrap().as_ref()?.get(&exe.to_lowercase()).cloned()
+    AI.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&exe.to_lowercase()).cloned()
 }
 
-/// Foto de teste (`--test-ai`): uma resposta pronta, sem chamar o Gemini.
+/// Foto de teste (`--test-ai`): uma resposta pronta, sem chamar a IA.
 #[cfg(debug_assertions)]
 pub fn fake_ai(exe: &str) {
     let i = AiInfo { exe: "Jogo-Win64-Shipping.exe".into(), api: DX11 | DX12, anti_cheat: Some("Easy Anti-Cheat".into()), hdr: Some(true) };
-    AI.lock().unwrap().get_or_insert_with(HashMap::new).insert(exe.to_lowercase(), Ai::Done(i));
+    AI.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(exe.to_lowercase(), Ai::Done(i));
 }
 
 pub fn forget_ai(exe: &str) {
-    if let Some(m) = AI.lock().unwrap().as_mut() {
+    if let Some(m) = AI.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         m.remove(&exe.to_lowercase());
     }
 }
@@ -810,14 +828,14 @@ pub fn start_scan(root: PathBuf, hub: isize) {
     let _ = std::thread::Builder::new().name("escanear".into()).spawn(move || {
         let programs: Vec<(String, String)> = crate::sys::uninstall::list().into_iter().map(|p| (p.name, p.location)).collect();
         let found = scan(&root, &programs);
-        *SCANNED.lock().unwrap() = Some(found);
+        *SCANNED.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
         SCANNING.store(false, Ordering::Relaxed);
         redraw(hub);
     });
 }
 
 pub fn take_scan() -> Option<Vec<Found>> {
-    SCANNED.lock().unwrap().take()
+    SCANNED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 #[cfg(test)]
@@ -1049,5 +1067,40 @@ mod tests {
         let t = r#"{"exe":"não sei","apis":["DirectX 9.0c"],"anti_cheat":"","native_hdr":null}"#;
         assert_eq!(parse_ai(t), Some(AiInfo { exe: String::new(), api: DX9, anti_cheat: Some(String::new()), hdr: None }));
         assert_eq!(parse_ai("sem json"), None);
+    }
+
+    #[test]
+    fn multi_ai_choice_fallback_and_errors() {
+        use crate::sys::safeupd::{self, Ai as UpdAi};
+        let mut cfg = Config::default();
+        cfg.safe_ais = UpdAi::Claude.bit() | UpdAi::ChatGpt.bit();
+        cfg.safe_claude_key = "  sk-ant  ".into();
+        cfg.safe_gpt_key = "sk-gpt".into();
+        cfg.safe_key = "gemini-desmarcado".into();
+        let ais = safeupd::keys_of(&cfg);
+        assert_eq!(ais, vec![(UpdAi::Claude, "sk-ant".to_string()), (UpdAi::ChatGpt, "sk-gpt".to_string())]);
+
+        // Fallback automático: Claude falha por limite e ChatGPT responde JSON válido.
+        let mut called = Vec::new();
+        let got = ask_ai_with(&ais, "prompt", |ai, key, _| {
+            called.push((ai, key.to_string()));
+            match ai {
+                UpdAi::Claude => Err("limite".into()),
+                UpdAi::ChatGpt => Ok(r#"{"exe":"Game.exe","apis":["Vulkan"],"anti_cheat":"","native_hdr":false}"#.into()),
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(called, vec![(UpdAi::Claude, "sk-ant".into()), (UpdAi::ChatGpt, "sk-gpt".into())]);
+        assert_eq!(got, Ai::Done(AiInfo { exe: "Game.exe".into(), api: VULKAN, anti_cheat: Some(String::new()), hdr: Some(false) }));
+
+        // Erro mantém o nome real da IA que falhou (não hardcoded Gemini).
+        let ds_only = vec![(UpdAi::DeepSeek, "ds-key".to_string())];
+        let fail = ask_ai_with(&ds_only, "prompt", |_, _, _| Err("saldo".into()));
+        assert_eq!(fail, Ai::Failed("DeepSeek".into(), "saldo".into()));
+
+        // Resposta inválida vira erro "resposta" da IA consultada.
+        let gpt_only = vec![(UpdAi::ChatGpt, "gpt-key".to_string())];
+        let bad = ask_ai_with(&gpt_only, "prompt", |_, _, _| Ok("texto sem json".into()));
+        assert_eq!(bad, Ai::Failed("ChatGPT".into(), "resposta".into()));
     }
 }

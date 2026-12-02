@@ -1,7 +1,7 @@
 //! Telas da janela principal, na direção visual Grafite.
 
 mod adjust;
-mod analyze;
+pub mod analyze;
 pub mod backup;
 mod backup_drivefs;
 pub mod backup_saves;

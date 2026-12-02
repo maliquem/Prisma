@@ -15,7 +15,7 @@ const EVERY_NAMES: [&str; 5] = ["Desligado", "Todo dia", "A cada 2 dias", "A cad
 const WAIT: [u32; 3] = [24, 72, 96];
 const WAIT_NAMES: [&str; 3] = ["24 horas", "3 dias", "4 dias"];
 fn keys(cfg: &crate::config::Config) -> Vec<(Ai, String)> {
-    safeupd::chosen(cfg.safe_ais, [&cfg.safe_key, &cfg.safe_ds_key, &cfg.safe_claude_key, &cfg.safe_gpt_key])
+    safeupd::keys_of(cfg)
 }
 
 #[derive(Default)]

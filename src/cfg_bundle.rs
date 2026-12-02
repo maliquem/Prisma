@@ -1,0 +1,1750 @@
+//! Exportação e importação granular de configurações por função (`.prisma-cfg.zip`).
+//!
+//! Segurança: usa lista explícita (allowlist) de chaves e arquivos por função, omitindo
+//! sempre chaves de API, tokens, identidade P2P, aparelhos pareados e credenciais do Windows.
+//! Na leitura de `.zip`, valida nomes contra path traversal e limita tamanhos contra zip-bomb.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Config, FsApp, HdrGame, RunKey};
+use crate::pages::{self, Page};
+
+pub const FORMAT_VERSION: u32 = 1;
+const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENTRIES: usize = 512;
+const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feature {
+    General,
+    Shortcuts,
+    Fullscreen,
+    SoundEq,
+    MonitorHdr,
+    Energy,
+    Nvidia,
+    Capture,
+    Controllers,
+    Games,
+    Optimize,
+    Shaders,
+    Reminders,
+    Backup,
+    Share,
+}
+
+impl Feature {
+    pub const ALL: [Feature; 15] = [
+        Feature::General,
+        Feature::Shortcuts,
+        Feature::Fullscreen,
+        Feature::SoundEq,
+        Feature::MonitorHdr,
+        Feature::Energy,
+        Feature::Nvidia,
+        Feature::Capture,
+        Feature::Controllers,
+        Feature::Games,
+        Feature::Optimize,
+        Feature::Shaders,
+        Feature::Reminders,
+        Feature::Backup,
+        Feature::Share,
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&f| f == self).unwrap_or(0)
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Shortcuts => "shortcuts",
+            Self::Fullscreen => "fullscreen",
+            Self::SoundEq => "sound_eq",
+            Self::MonitorHdr => "monitor_hdr",
+            Self::Energy => "energy",
+            Self::Nvidia => "nvidia",
+            Self::Capture => "capture",
+            Self::Controllers => "controllers",
+            Self::Games => "games",
+            Self::Optimize => "optimize",
+            Self::Shaders => "shaders",
+            Self::Reminders => "reminders",
+            Self::Backup => "backup",
+            Self::Share => "share",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "Geral",
+            Self::Shortcuts => "Atalhos",
+            Self::Fullscreen => "Fullscreen",
+            Self::SoundEq => "Som/EQ",
+            Self::MonitorHdr => "Monitor/HDR",
+            Self::Energy => "Energia",
+            Self::Nvidia => "NVIDIA",
+            Self::Capture => "Captura",
+            Self::Controllers => "Controles",
+            Self::Games => "Jogos",
+            Self::Optimize => "Otimizar",
+            Self::Shaders => "Shaders",
+            Self::Reminders => "Lembretes",
+            Self::Backup => "Backup (pastas/regras)",
+            Self::Share => "Compartilhar (opções)",
+        }
+    }
+
+    pub fn pages(self) -> &'static [Page] {
+        match self {
+            Self::General => &[],
+            Self::Shortcuts => &[Page::Shortcuts],
+            Self::Fullscreen => &[Page::Fullscreen],
+            Self::SoundEq => &[Page::Volume],
+            Self::MonitorHdr => &[Page::Meter, Page::Hdr],
+            Self::Energy => &[Page::Energy],
+            Self::Nvidia => &[Page::Nvidia],
+            Self::Capture => &[Page::Capture],
+            Self::Controllers => &[Page::Controllers],
+            Self::Games => &[Page::Games],
+            Self::Optimize => &[Page::Optimize],
+            Self::Shaders => &[Page::Shaders],
+            Self::Reminders => &[Page::Reminders],
+            Self::Backup => &[Page::Backup],
+            Self::Share => &[Page::Share],
+        }
+    }
+}
+
+/// Chaves de `config.ini` que nunca entram no pacote (segredos, tokens ou estado exclusivo da máquina).
+pub const EXCLUDED_INI_KEYS: [&str; 9] = [
+    "safe_key",
+    "safe_ds_key",
+    "safe_claude_key",
+    "safe_gpt_key",
+    "share_name",
+    "always_admin",
+    "upd_checked",
+    "upd_found",
+    "seen_version",
+];
+
+pub fn feature_of_ini_key(k: &str) -> Option<Feature> {
+    Some(match k {
+        "lang"
+        | "toast_secs"
+        | "update_auto"
+        | "welcome"
+        | "side_compact"
+        | "explorer_menu"
+        | "paste_key"
+        | "del_key"
+        | "tm_hook"
+        | "un_restore"
+        | "un_silent"
+        | "tw_log"
+        | "perf_always"
+        | "widget_on"
+        | "widget_style"
+        | "widget_items"
+        | "widget_x"
+        | "widget_y"
+        | "widget_dock"
+        | "widget_dock_left"
+        | "widget_panel"
+        | "search_on"
+        | "search_drives"
+        | "search_apps"
+        | "search_web"
+        | "search_engines"
+        | "search_cmds"
+        | "search_term"
+        | "safe_every"
+        | "safe_wait"
+        | "safe_ais"
+        | "hk_force"
+        | "hk_explorer"
+        | "hk_show"
+        | "hk_find"
+        | "hk_widget"
+        | "funcs_off" => Feature::General,
+        "run_key" | "act_key" | "run_key_uac" => Feature::Shortcuts,
+        "hk_fullscreen" | "fs_remember" | "fs_fit" | "fs_filter_3d" | "fs_filter_mix" | "fs_filter_2d" | "fs_app" => Feature::Fullscreen,
+        "vol_mods" | "vol_step" | "vol_osd" | "snd_keep" | "snd_app" | "eq_app" | "eq_dev" | "snd_key" => Feature::SoundEq,
+        "meter_hdr"
+        | "meter_items"
+        | "meter_power"
+        | "meter_compact"
+        | "meter_op_compact"
+        | "meter_op_full"
+        | "hk_meter_compact"
+        | "hk_meter_full"
+        | "hk_meter_off"
+        | "meter_pos_compact"
+        | "meter_pos_full"
+        | "hk_log"
+        | "meter_log_min"
+        | "meter_log_auto"
+        | "meter_hide_days"
+        | "hk_meter_keys"
+        | "meter_need_key"
+        | "hk_limit_toggle"
+        | "hk_hdr_menu"
+        | "hk_limit_up"
+        | "hk_limit_down"
+        | "meter_game"
+        | "hdr_game"
+        | "hdr_profile" => Feature::MonitorHdr,
+        "power_auto"
+        | "plan_game"
+        | "plan_rest"
+        | "plan_fixed"
+        | "on_game"
+        | "game_action"
+        | "rule_fullscreen"
+        | "rule_gpu"
+        | "rule_cpu"
+        | "rule_library"
+        | "load_gpu_pct"
+        | "load_gpu_secs"
+        | "load_cpu_pct"
+        | "load_cpu_secs" => Feature::Energy,
+        "nv_game" => Feature::Nvidia,
+        "hk_shot"
+        | "hk_shot_full"
+        | "hk_shot_win"
+        | "hk_shot_mon"
+        | "hk_record"
+        | "hk_record_full"
+        | "hk_replay"
+        | "cap_dir"
+        | "cap_target"
+        | "cap_mode"
+        | "cap_codec"
+        | "cap_hdr"
+        | "cap_sys_audio"
+        | "cap_mic"
+        | "cap_cursor"
+        | "shot_hdr"
+        | "replay_on"
+        | "replay_secs" => Feature::Capture,
+        "hk_macro"
+        | "pad_notify"
+        | "pad_map"
+        | "pad_low"
+        | "pad_jitter_ms"
+        | "pad_speaker"
+        | "dsx_udp"
+        | "pad_xbox"
+        | "pad_xbox_merge"
+        | "pad_xbox_game_only"
+        | "xbridge_usbip"
+        | "pad_radial"
+        | "pad_radial_two"
+        | "pad_radial_left"
+        | "pad_radial_prog"
+        | "pad_fixed"
+        | "pad_hide"
+        | "pad_radial_btn"
+        | "pad_radial_ms"
+        | "pad_radial_tap"
+        | "pad_radial_keep"
+        | "pad_reopen_last"
+        | "pad_desktop"
+        | "pad_osk_two"
+        | "pad_osk_letters_right"
+        | "pad_osk_dodge"
+        | "pad_osk_repeat"
+        | "pad_osk_repeat_ms"
+        | "pad_radial_ok"
+        | "pad_radial_back"
+        | "pad_guide"
+        | "pad_gamebar_prev" => Feature::Controllers,
+        "game" | "game_api" | "profile" => Feature::Games,
+        "hk_optimize" | "black" | "white" | "ignored" | "opt_skip" => Feature::Optimize,
+        "hk_shader" => Feature::Shaders,
+        "files_dest" => Feature::Share,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub app_version: String,
+    pub created_unix: u64,
+    pub pc_name: String,
+    pub functions: Vec<Feature>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DataDirs {
+    pub data: PathBuf,
+    pub eq: PathBuf,
+    pub share: PathBuf,
+    pub share_user: PathBuf,
+}
+
+impl DataDirs {
+    pub fn system() -> Self {
+        Self {
+            data: crate::config::data_dir(),
+            eq: crate::sys::eq::dir(),
+            share: crate::stream::dir(),
+            share_user: crate::stream::user_dir(),
+        }
+    }
+}
+
+// --- Leitura e escrita segura de .zip (miniz_oxide) ---
+
+fn crc_table() -> &'static [u32; 256] {
+    static T: OnceLock<[u32; 256]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for i in 0..256 {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            t[i] = c;
+        }
+        t
+    })
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let t = crc_table();
+    !data.iter().fold(!0u32, |c, &b| t[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8))
+}
+
+fn is_forbidden_bundle_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    let file = low.rsplit('/').next().unwrap_or(&low);
+    matches!(file, "identidade.bin" | "aparelhos.tsv" | "client.json" | "servico.tsv")
+        || file.ends_with(".key")
+        || file.ends_with(".pem")
+        || file.ends_with(".bin")
+        || file.ends_with(".dmp")
+}
+
+fn safe_zip_name(name: &str) -> Option<&str> {
+    if name.is_empty()
+        || name.len() > 260
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return None;
+    }
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        let upper = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper.as_bytes()[3].is_ascii_digit())
+        {
+            return None;
+        }
+    }
+    if is_forbidden_bundle_name(name) {
+        return None;
+    }
+    Some(name)
+}
+
+fn zip_write(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    if entries.len() > MAX_ENTRIES {
+        return Err("Muitos arquivos no pacote".into());
+    }
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in entries {
+        safe_zip_name(name).ok_or_else(|| format!("Nome inválido no pacote: {name}"))?;
+        let crc = crc32(data);
+        let comp = miniz_oxide::deflate::compress_to_vec(data, 6);
+        let off = u32::try_from(out.len()).map_err(|_| "Pacote grande demais".to_string())?;
+        let nlen = u16::try_from(name.len()).map_err(|_| "Nome grande demais".to_string())?;
+        let clen = u32::try_from(comp.len()).map_err(|_| "Entrada grande demais".to_string())?;
+        let ulen = u32::try_from(data.len()).map_err(|_| "Entrada grande demais".to_string())?;
+
+        // Local file header (flag bit 11 = UTF-8, método 8 = deflate)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&clen.to_le_bytes());
+        out.extend_from_slice(&ulen.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&comp);
+
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&8u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&clen.to_le_bytes());
+        central.extend_from_slice(&ulen.to_le_bytes());
+        central.extend_from_slice(&nlen.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&off.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = u32::try_from(out.len()).map_err(|_| "Pacote grande demais".to_string())?;
+    let cd_len = u32::try_from(central.len()).map_err(|_| "Diretório grande demais".to_string())?;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_len.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+fn u16_le(b: &[u8], off: usize) -> Option<u16> {
+    b.get(off..off + 2).and_then(|s| s.try_into().ok()).map(u16::from_le_bytes)
+}
+
+fn u32_le(b: &[u8], off: usize) -> Option<u32> {
+    b.get(off..off + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes)
+}
+
+fn zip_read(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
+    if bytes.len() < 22 || bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err("Arquivo .zip inválido ou grande demais".into());
+    }
+    let min_eocd = bytes.len().saturating_sub(22 + u16::MAX as usize);
+    let eocd_off = (min_eocd..=bytes.len() - 22)
+        .rev()
+        .find(|&i| {
+            u32_le(bytes, i) == Some(0x0605_4B50)
+                && u16_le(bytes, i + 20).is_some_and(|c| i + 22 + c as usize == bytes.len())
+        })
+        .ok_or_else(|| "Cabeçalho do .zip não encontrado".to_string())?;
+    if u16_le(bytes, eocd_off + 4) != Some(0) || u16_le(bytes, eocd_off + 6) != Some(0) {
+        return Err("Arquivo .zip em várias partes não suportado".into());
+    }
+    let total_entries = u16_le(bytes, eocd_off + 10).unwrap_or(0) as usize;
+    if total_entries == 0 || total_entries > MAX_ENTRIES {
+        return Err("Quantidade inválida de arquivos no .zip".into());
+    }
+    let cd_size = u32_le(bytes, eocd_off + 12).unwrap_or(0) as usize;
+    let cd_off = u32_le(bytes, eocd_off + 16).unwrap_or(0) as usize;
+    let cd_end = cd_off.checked_add(cd_size).ok_or_else(|| "Índice do .zip inválido".to_string())?;
+    if cd_end > eocd_off {
+        return Err("Índice do .zip corrompido".into());
+    }
+
+    let mut out = HashMap::with_capacity(total_entries);
+    let mut pos = cd_off;
+    let mut total_uncomp = 0usize;
+    for _ in 0..total_entries {
+        if pos + 46 > cd_end || u32_le(bytes, pos) != Some(0x0201_4B50) {
+            return Err("Entrada corrompida no índice do .zip".into());
+        }
+        let flags = u16_le(bytes, pos + 8).unwrap_or(0);
+        if flags & 0x0001 != 0 {
+            return Err("Arquivo .zip protegido por senha não é suportado".into());
+        }
+        let method = u16_le(bytes, pos + 10).unwrap_or(0);
+        let crc = u32_le(bytes, pos + 16).unwrap_or(0);
+        let comp_size = u32_le(bytes, pos + 20).unwrap_or(0) as usize;
+        let uncomp_decl = u32_le(bytes, pos + 24).unwrap_or(0) as usize;
+        let nlen = u16_le(bytes, pos + 28).unwrap_or(0) as usize;
+        let elen = u16_le(bytes, pos + 30).unwrap_or(0) as usize;
+        let clen = u16_le(bytes, pos + 32).unwrap_or(0) as usize;
+        let local_off = u32_le(bytes, pos + 42).unwrap_or(0) as usize;
+
+        if uncomp_decl > MAX_ENTRY_BYTES || comp_size > MAX_ARCHIVE_BYTES {
+            return Err("Arquivo interno passa do limite de segurança".into());
+        }
+        let name_end = pos + 46 + nlen;
+        if name_end + elen + clen > cd_end {
+            return Err("Nome cortado no índice do .zip".into());
+        }
+        let name = std::str::from_utf8(&bytes[pos + 46..name_end]).map_err(|_| "Nome inválido em UTF-8 no .zip".to_string())?;
+        if name.ends_with('/') {
+            // Ignora entradas explícitas de diretório desde que não tenham traversal.
+            let stripped = name.trim_end_matches('/');
+            if !stripped.is_empty() && safe_zip_name(stripped).is_none() {
+                return Err(format!("Caminho proibido no .zip: {name}"));
+            }
+            pos = name_end + elen + clen;
+            continue;
+        }
+        let safe_name = safe_zip_name(name).ok_or_else(|| format!("Caminho inválido ou proibido no .zip: {name}"))?;
+        if out.contains_key(safe_name) {
+            return Err(format!("Entrada duplicada no .zip: {safe_name}"));
+        }
+
+        if local_off + 30 > cd_off || u32_le(bytes, local_off) != Some(0x0403_4B50) {
+            return Err(format!("Cabeçalho local inválido para {safe_name}"));
+        }
+        let l_nlen = u16_le(bytes, local_off + 26).unwrap_or(0) as usize;
+        let l_elen = u16_le(bytes, local_off + 28).unwrap_or(0) as usize;
+        let data_start = local_off.checked_add(30 + l_nlen + l_elen).ok_or_else(|| "Offset inválido".to_string())?;
+        let data_end = data_start.checked_add(comp_size).ok_or_else(|| "Tamanho inválido".to_string())?;
+        if data_end > cd_off {
+            return Err(format!("Dados cortados para {safe_name}"));
+        }
+        let comp = &bytes[data_start..data_end];
+        let budget = MAX_TOTAL_BYTES.saturating_sub(total_uncomp).min(MAX_ENTRY_BYTES);
+        let raw = match method {
+            0 => {
+                if comp.len() > budget {
+                    return Err("Conteúdo descompactado passa do limite de segurança".into());
+                }
+                comp.to_vec()
+            }
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(comp, budget)
+                .map_err(|_| "Conteúdo inválido ou acima do limite de segurança (anti zip-bomb)".to_string())?,
+            _ => return Err(format!("Método de compressão não suportado em {safe_name}")),
+        };
+        if raw.len() != uncomp_decl || crc32(&raw) != crc {
+            return Err(format!("Conferência CRC falhou em {safe_name}"));
+        }
+        total_uncomp = total_uncomp.saturating_add(raw.len());
+        out.insert(safe_name.to_string(), raw);
+        pos = name_end + elen + clen;
+    }
+    Ok(out)
+}
+
+// --- Resolução automática de caminhos de programas (.exe) ---
+
+#[derive(Clone, Debug)]
+pub struct ProgramEntry {
+    pub path: String,
+    pub install_dir: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProgramIndex {
+    by_exe: HashMap<String, Vec<ProgramEntry>>,
+    install_dirs: Vec<String>,
+    known_roots: Vec<String>,
+    existing: Option<HashSet<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathResolve {
+    Unchanged,
+    Adapted(String),
+    Unmatched,
+}
+
+fn norm_win(s: &str) -> String {
+    s.trim().replace('/', "\\")
+}
+
+fn exe_filename(s: &str) -> String {
+    norm_win(s).rsplit('\\').next().unwrap_or("").to_ascii_lowercase()
+}
+
+fn clean_reg_exe(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or("").trim().to_string();
+    }
+    let low = s.to_ascii_lowercase();
+    if let Some(i) = low.find(".exe") {
+        return s[..i + 4].trim().to_string();
+    }
+    s.split(',').next().unwrap_or("").trim().to_string()
+}
+
+fn looks_like_local_program(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.contains("://") || s.starts_with("\\\\") || s.starts_with("//") {
+        return false;
+    }
+    let b = s.as_bytes();
+    let has_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let low = s.to_ascii_lowercase();
+    has_drive && (low.ends_with(".exe") || low.ends_with(".com") || low.ends_with(".bat") || low.ends_with(".cmd"))
+}
+
+impl ProgramIndex {
+    pub fn from_entries(entries: Vec<ProgramEntry>, install_dirs: Vec<String>, known_roots: Vec<String>, existing_override: Option<HashSet<String>>) -> Self {
+        let mut by_exe: HashMap<String, Vec<ProgramEntry>> = HashMap::new();
+        let mut dirs: Vec<String> = Vec::new();
+        let mut seen_dir = HashSet::new();
+        for d in install_dirs {
+            let clean = norm_win(&d).trim_end_matches('\\').to_string();
+            if !clean.is_empty() && seen_dir.insert(clean.to_ascii_lowercase()) {
+                dirs.push(clean);
+            }
+        }
+        for e in entries {
+            let key = exe_filename(&e.path);
+            if !key.is_empty() {
+                by_exe.entry(key).or_default().push(e);
+            }
+        }
+        Self { by_exe, install_dirs: dirs, known_roots, existing: existing_override }
+    }
+
+    pub fn collect_system() -> Self {
+        use crate::sys::reg::{self, Hive};
+        let mut entries = Vec::new();
+        let mut dirs = Vec::new();
+
+        // 1. Registro Uninstall
+        for p in crate::sys::uninstall::list() {
+            if !p.location.is_empty() && Path::new(&p.location).is_dir() {
+                dirs.push(p.location.clone());
+            }
+            let exe = clean_reg_exe(&p.icon);
+            if exe.to_ascii_lowercase().ends_with(".exe") && Path::new(&exe).is_file() {
+                entries.push(ProgramEntry { path: exe, install_dir: p.location, name: p.name });
+            }
+        }
+
+        // 2. Registro App Paths (HKLM, WOW6432Node e HKCU)
+        for (hive, key) in [
+            (Hive::Machine, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths"),
+            (Hive::Machine, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths"),
+            (Hive::User, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths"),
+        ] {
+            for sub in reg::subkeys(hive, key) {
+                let full = format!("{key}\\{sub}");
+                let Some(val) = reg::text(hive, &full, "") else { continue };
+                let exe = clean_reg_exe(&val);
+                if exe.to_ascii_lowercase().ends_with(".exe") && Path::new(&exe).is_file() {
+                    let install_dir = reg::text(hive, &full, "Path")
+                        .or_else(|| Path::new(&exe).parent().map(|d| d.display().to_string()))
+                        .unwrap_or_default();
+                    entries.push(ProgramEntry { path: exe, install_dir, name: sub });
+                }
+            }
+        }
+
+        // 3. Lojas (Steam / Epic / etc.)
+        for g in crate::sys::stores::games() {
+            if Path::new(&g.path).is_file() {
+                let install_dir = Path::new(&g.path).parent().map(|d| d.display().to_string()).unwrap_or_default();
+                entries.push(ProgramEntry { path: g.path, install_dir, name: g.name });
+            }
+        }
+
+        // 4. Menu Iniciar
+        for s in crate::sys::catalog::start_apps() {
+            if !s.path.is_empty() && Path::new(&s.path).is_file() {
+                let install_dir = Path::new(&s.path).parent().map(|d| d.display().to_string()).unwrap_or_default();
+                entries.push(ProgramEntry { path: s.path, install_dir, name: s.name });
+            }
+        }
+
+        let mut roots = Vec::new();
+        for env in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData", "AppData"] {
+            if let Ok(v) = std::env::var(env) {
+                if !v.is_empty() {
+                    roots.push(v);
+                }
+            }
+        }
+        Self::from_entries(entries, dirs, roots, None)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        match &self.existing {
+            Some(set) => set.contains(&norm_win(path).to_ascii_lowercase()),
+            None => Path::new(path).is_file(),
+        }
+    }
+
+    /// Resolve caminho de `.exe` inexistente no PC atual usando Uninstall/App Paths/Lojas/Menu Iniciar.
+    pub fn resolve(&self, orig: &str) -> PathResolve {
+        let orig = orig.trim();
+        if !looks_like_local_program(orig) {
+            return PathResolve::Unchanged;
+        }
+        let norm = norm_win(orig);
+        if self.exists(&norm) {
+            return PathResolve::Unchanged;
+        }
+        let low = norm.to_ascii_lowercase();
+        let exe = exe_filename(&norm);
+
+        // 1. Tenta sufixo relativo em diretórios padrão do Windows atual (%ProgramFiles%, etc.)
+        for marker in ["\\program files (x86)\\", "\\program files\\", "\\appdata\\local\\", "\\appdata\\roaming\\"] {
+            if let Some(idx) = low.find(marker) {
+                let rel = &norm[idx + marker.len()..];
+                for root in &self.known_roots {
+                    let cand = format!("{}\\{rel}", norm_win(root).trim_end_matches('\\'));
+                    if self.exists(&cand) {
+                        return PathResolve::Adapted(cand);
+                    }
+                }
+            }
+        }
+
+        // 2. Tenta sufixo após `steamapps\common\<jogo>\...` ou `<install_dir>\...`
+        let segs: Vec<&str> = norm.split('\\').collect();
+        if let Some(pos) = segs.iter().position(|s| s.eq_ignore_ascii_case("common")) {
+            if pos + 2 < segs.len() {
+                let game_dir = segs[pos + 1];
+                let rel = segs[pos + 2..].join("\\");
+                if let Some(hit) = self
+                    .by_exe
+                    .get(&exe)
+                    .into_iter()
+                    .flatten()
+                    .find(|e| norm_win(&e.path).to_ascii_lowercase().contains(&format!("\\{}\\{}", game_dir.to_ascii_lowercase(), rel.to_ascii_lowercase())))
+                {
+                    return PathResolve::Adapted(hit.path.clone());
+                }
+            }
+        }
+
+        // 3. Tenta `<install_dir>\<exe>` ou `<install_dir>\<pai>\<exe>` nos diretórios do Uninstall
+        let orig_exe = norm.rsplit('\\').next().unwrap_or(&exe);
+        let parent_orig = Path::new(&norm).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let parent_name = parent_orig.to_ascii_lowercase();
+        for dir in &self.install_dirs {
+            let direct = format!("{dir}\\{orig_exe}");
+            if self.exists(&direct) {
+                if let Some(hit) = self.by_exe.get(&exe).into_iter().flatten().find(|c| norm_win(&c.path).eq_ignore_ascii_case(&direct)) {
+                    return PathResolve::Adapted(hit.path.clone());
+                }
+                return PathResolve::Adapted(direct);
+            }
+            if !parent_orig.is_empty() {
+                let sub = format!("{dir}\\{parent_orig}\\{orig_exe}");
+                if self.exists(&sub) {
+                    if let Some(hit) = self.by_exe.get(&exe).into_iter().flatten().find(|c| norm_win(&c.path).eq_ignore_ascii_case(&sub)) {
+                        return PathResolve::Adapted(hit.path.clone());
+                    }
+                    return PathResolve::Adapted(sub);
+                }
+            }
+        }
+
+        // 4. Correspondência direta pelo nome do `.exe` no índice (App Paths, Uninstall, Lojas, Menu Iniciar)
+        if let Some(cands) = self.by_exe.get(&exe) {
+            if let Some(best) = cands
+                .iter()
+                .filter(|c| self.exists(&c.path))
+                .max_by_key(|c| {
+                    let cp = Path::new(&c.path).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                    let same_parent = usize::from(!parent_name.is_empty() && cp == parent_name);
+                    let same_dir_name = usize::from(!parent_name.is_empty() && norm_win(&c.install_dir).to_ascii_lowercase().ends_with(&parent_name));
+                    let same_name = usize::from(!parent_name.is_empty() && c.name.to_ascii_lowercase().contains(&parent_name));
+                    (same_parent, same_dir_name, same_name)
+                })
+            {
+                return PathResolve::Adapted(best.path.clone());
+            }
+        }
+
+        PathResolve::Unmatched
+    }
+
+    /// Resolve comando com possíveis argumentos (ex.: `"C:\Pasta\app.exe" --flag`), preservando os argumentos.
+    pub fn resolve_cmd(&self, raw: &str) -> (String, PathResolve) {
+        let s = raw.trim();
+        let (exe_part, args) = if let Some(rest) = s.strip_prefix('"') {
+            match rest.split_once('"') {
+                Some((e, tail)) => (e.trim(), tail.trim()),
+                None => return (raw.to_string(), PathResolve::Unchanged),
+            }
+        } else {
+            let low = s.to_ascii_lowercase();
+            let split = [".exe ", ".com ", ".bat ", ".cmd "]
+                .iter()
+                .filter_map(|ext| low.find(ext).map(|i| i + 4))
+                .min();
+            match split {
+                Some(i) => (s[..i].trim(), s[i..].trim()),
+                None => (s, ""),
+            }
+        };
+        match self.resolve(exe_part) {
+            PathResolve::Adapted(new_exe) => {
+                let rebuilt = if args.is_empty() {
+                    if new_exe.contains(' ') { format!("\"{new_exe}\"") } else { new_exe }
+                } else {
+                    format!("\"{new_exe}\" {args}")
+                };
+                (rebuilt, PathResolve::Adapted(exe_part.to_string()))
+            }
+            other => (raw.to_string(), other),
+        }
+    }
+}
+
+// --- Exportação e Importação ---
+
+#[derive(Clone, Debug, Default)]
+pub struct PathReport {
+    pub adapted: usize,
+    pub unmatched: usize,
+    pub adapted_samples: Vec<(String, String)>,
+    pub unmatched_samples: Vec<String>,
+}
+
+impl PathReport {
+    fn record(&mut self, orig: &str, res: &PathResolve, new_val: &str) {
+        match res {
+            PathResolve::Unchanged => {}
+            PathResolve::Adapted(_) => {
+                self.adapted += 1;
+                if self.adapted_samples.len() < 4 {
+                    self.adapted_samples.push((orig.to_string(), new_val.to_string()));
+                }
+            }
+            PathResolve::Unmatched => {
+                self.unmatched += 1;
+                if self.unmatched_samples.len() < 4 {
+                    self.unmatched_samples.push(orig.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn collect_txt_dir(dir: &Path, zip_prefix: &str, files: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let entry = format!("{zip_prefix}/{name}");
+            if safe_zip_name(&entry).is_some() {
+                if let Ok(b) = std::fs::read(&p) {
+                    files.push((entry, b));
+                }
+            }
+        }
+    }
+}
+
+pub fn export_to_bytes(cfg: &Config, features: &[Feature], dirs: &DataDirs) -> Result<Vec<u8>, String> {
+    if features.is_empty() {
+        return Err("Escolha pelo menos uma função para exportar".into());
+    }
+    let want: HashSet<Feature> = features.iter().copied().collect();
+    let mut ordered_features: Vec<Feature> = Feature::ALL.iter().copied().filter(|f| want.contains(f)).collect();
+    let mut ini_by_feat: HashMap<Feature, String> = HashMap::new();
+    for line in cfg.text().lines() {
+        let Some((k, _)) = line.split_once('=') else { continue };
+        if EXCLUDED_INI_KEYS.contains(&k) {
+            continue;
+        }
+        if let Some(f) = feature_of_ini_key(k) {
+            if want.contains(&f) {
+                let buf = ini_by_feat.entry(f).or_default();
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+    }
+
+    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+    for &f in &ordered_features {
+        if let Some(text) = ini_by_feat.remove(&f) {
+            if !text.is_empty() {
+                owned.push((format!("config/{}.ini", f.id()), text.into_bytes()));
+            }
+        }
+    }
+
+    if want.contains(&Feature::SoundEq) {
+        if let Ok(rd) = std::fs::read_dir(&dirs.eq) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("perfil-") && name.ends_with(".txt") && e.path().is_file() {
+                    if let Ok(b) = std::fs::read(e.path()) {
+                        owned.push((format!("files/eq/{name}"), b));
+                    }
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(dirs.eq.join("perfis")) {
+            for g in rd.flatten() {
+                if g.path().is_dir() {
+                    let guid = g.file_name().to_string_lossy().into_owned();
+                    collect_txt_dir(&g.path(), &format!("files/eq/perfis/{guid}"), &mut owned);
+                }
+            }
+        }
+    }
+    if want.contains(&Feature::Controllers) {
+        collect_txt_dir(&dirs.data.join("perfis"), "files/perfis", &mut owned);
+    }
+    if want.contains(&Feature::Fullscreen) {
+        collect_txt_dir(&dirs.data.join("shaders").join("perfis").join("fullscreenizer"), "files/shaders_fs", &mut owned);
+    }
+    if want.contains(&Feature::Shaders) {
+        let sroot = dirs.data.join("shaders");
+        if let Ok(b) = std::fs::read(sroot.join("teclas.txt")) {
+            owned.push(("files/shaders/teclas.txt".into(), b));
+        }
+        collect_txt_dir(&sroot.join("perfis"), "files/shaders/perfis", &mut owned);
+        if let Ok(rd) = std::fs::read_dir(&sroot) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("slangp")) {
+                    if let Ok(b) = std::fs::read(&p) {
+                        owned.push((format!("files/shaders/presets/{}", e.file_name().to_string_lossy()), b));
+                    }
+                }
+            }
+        }
+    }
+    if want.contains(&Feature::Reminders) {
+        if let Ok(b) = std::fs::read(dirs.data.join("lembretes").join("lembretes.json")) {
+            owned.push(("files/lembretes/lembretes.json".into(), b));
+        }
+    }
+    if want.contains(&Feature::Backup) {
+        if let Ok(b) = std::fs::read(dirs.data.join("backup").join("folders.tsv")) {
+            owned.push(("files/backup/folders.tsv".into(), b));
+        }
+    }
+    if want.contains(&Feature::Share) {
+        for base in [&dirs.share, &dirs.share_user] {
+            let op = base.join("opcoes.txt");
+            if let Ok(text) = std::fs::read_to_string(&op) {
+                let mut opts = crate::stream::Opts::parse(&text);
+                opts.window = (0, 0);
+                owned.push(("files/compartilhar/opcoes.txt".into(), opts.text().into_bytes()));
+                break;
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(dirs.share_user.join("cliente.txt")) {
+            let opts = crate::stream::ClientOpts::parse(&text);
+            owned.push(("files/compartilhar/cliente.txt".into(), opts.text().into_bytes()));
+        }
+        if let Ok(b) = std::fs::read(dirs.share_user.join("tela_virtual.txt")) {
+            owned.push(("files/compartilhar/tela_virtual.txt".into(), b));
+        }
+    }
+
+    if ordered_features.is_empty() {
+        return Err("Nenhuma função selecionada".into());
+    }
+    // Mantém apenas as funções que de fato foram pedidas (mesmo se sem arquivos extras).
+    ordered_features.sort_by_key(|f| f.index());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let pc_name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let manifest = Manifest {
+        version: FORMAT_VERSION,
+        app_version: crate::sys::update::current().to_string(),
+        created_unix: now,
+        pc_name,
+        functions: ordered_features,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(owned.len() + 1);
+    entries.push(("manifest.json", &manifest_bytes));
+    for (k, v) in &owned {
+        entries.push((k.as_str(), v.as_slice()));
+    }
+    zip_write(&entries)
+}
+
+fn adapt_path_field(val: &str, index: &ProgramIndex, report: &mut PathReport) -> String {
+    match index.resolve(val) {
+        PathResolve::Unchanged => val.to_string(),
+        PathResolve::Adapted(ref p) => {
+            report.record(val, &PathResolve::Adapted(p.clone()), p);
+            p.clone()
+        }
+        PathResolve::Unmatched => {
+            report.record(val, &PathResolve::Unmatched, val);
+            val.to_string()
+        }
+    }
+}
+
+fn adapt_ini_for_feature(feat: Feature, raw: &str, index: &ProgramIndex, report: &mut PathReport) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if EXCLUDED_INI_KEYS.contains(&k) || feature_of_ini_key(k) != Some(feat) {
+            continue;
+        }
+        let rewritten = match k {
+            "run_key" => RunKey::parse(v).map(|mut r| {
+                r.path = adapt_path_field(&r.path, index, report);
+                format!("run_key={}", r.line())
+            }),
+            "fs_app" => FsApp::parse(v).map(|mut a| {
+                a.path = adapt_path_field(&a.path, index, report);
+                format!("fs_app={}", a.line())
+            }),
+            "snd_app" => {
+                let mut tmp = Config::default();
+                tmp.parse_lines(&format!("{line}\n"));
+                tmp.snd_apps.pop().map(|mut a| {
+                    a.path = adapt_path_field(&a.path, index, report);
+                    format!("snd_app={}|{}|{}|{}|{}|{}", a.exe, a.output, a.input, u8::from(a.pinned), a.volume, a.path)
+                })
+            }
+            "meter_game" => {
+                let mut tmp = Config::default();
+                tmp.parse_lines(&format!("{line}\n"));
+                tmp.meter_games.pop().map(|mut g| {
+                    g.path = adapt_path_field(&g.path, index, report);
+                    format!("meter_game={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", g.exe, g.view, g.limit_mode, g.limit_fps, u8::from(g.limit_real), u8::from(g.measured), g.hdr, g.preset, g.path, u8::from(g.inject), u8::from(g.inject_off), g.power, g.last, g.show)
+                })
+            }
+            "hdr_game" => HdrGame::parse(v).map(|mut g| {
+                g.path = adapt_path_field(&g.path, index, report);
+                format!("hdr_game={}", g.line())
+            }),
+            "game" => crate::games::Game::parse(v).map(|mut g| {
+                g.path = adapt_path_field(&g.path, index, report);
+                format!("game={}", g.line())
+            }),
+            "pad_radial_prog" => {
+                let mut tmp = Config::default();
+                tmp.parse_lines(&format!("{line}\n"));
+                for (_, p) in &mut tmp.pad_radial_prog {
+                    if !p.is_empty() {
+                        *p = adapt_path_field(p, index, report);
+                    }
+                }
+                let joined = tmp.pad_radial_prog.iter().map(|(n, p)| format!("{n}\t{p}")).collect::<Vec<_>>().join("|");
+                Some(format!("pad_radial_prog={joined}"))
+            }
+            _ => Some(line.to_string()),
+        };
+        if let Some(l) = rewritten {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn adapt_pad_profile(text: &str, index: &ProgramIndex, report: &mut PathReport) -> String {
+    let Some(mut p) = crate::sys::remap::Profile::parse(text) else { return text.to_string() };
+    let run_indices: HashSet<u8> = p
+        .layers
+        .iter()
+        .flat_map(|l| l.binds.iter().chain(&l.keys))
+        .filter_map(|b| match b.out {
+            crate::sys::remap::Out::Run(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    for i in run_indices {
+        if let Some(s) = p.strings.get_mut(i as usize) {
+            if !s.starts_with("http://") && !s.starts_with("https://") {
+                *s = adapt_path_field(s, index, report);
+            }
+        }
+    }
+    p.to_text()
+}
+
+fn adapt_shader_profile(text: &str, index: &ProgramIndex, report: &mut PathReport) -> String {
+    let mut p = crate::shader_profile::Profile::parse(text);
+    let raw = p.exe.to_string_lossy().into_owned();
+    if !raw.is_empty() {
+        let next = adapt_path_field(&raw, index, report);
+        p.exe = PathBuf::from(next);
+    }
+    p.text()
+}
+
+fn adapt_reminders_json(raw: &[u8], index: &ProgramIndex, report: &mut PathReport) -> Option<Vec<u8>> {
+    let mut st: crate::reminders::RemindersState = serde_json::from_slice(raw).ok()?;
+    for r in &mut st.doc.reminders {
+        if r.trigger.kind == crate::reminders::TriggerKind::App && !r.trigger.value.trim().is_empty() {
+            let orig = r.trigger.value.clone();
+            let (next, res) = index.resolve_cmd(&orig);
+            report.record(&orig, &res, &next);
+            r.trigger.value = next;
+        }
+    }
+    serde_json::to_vec_pretty(&st).ok()
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportPreview {
+    pub file_name: String,
+    pub manifest: Manifest,
+    pub available: [bool; 15],
+    pub selected: [bool; 15],
+    pub off_features: Vec<Feature>,
+    pub per_feature_paths: [PathReport; 15],
+    pub paths: PathReport,
+    pub entries: HashMap<String, Vec<u8>>,
+}
+
+impl ImportPreview {
+    pub fn recompute(&mut self, cfg: &Config) {
+        self.off_features.clear();
+        self.paths = PathReport::default();
+        for f in Feature::ALL {
+            let i = f.index();
+            if !(self.available[i] && self.selected[i]) {
+                continue;
+            }
+            if f.pages().iter().any(|&p| !pages::is_on(cfg, p)) {
+                self.off_features.push(f);
+            }
+            let pr = &self.per_feature_paths[i];
+            self.paths.adapted += pr.adapted;
+            self.paths.unmatched += pr.unmatched;
+            for s in &pr.adapted_samples {
+                if self.paths.adapted_samples.len() < 4 {
+                    self.paths.adapted_samples.push(s.clone());
+                }
+            }
+            for s in &pr.unmatched_samples {
+                if self.paths.unmatched_samples.len() < 4 {
+                    self.paths.unmatched_samples.push(s.clone());
+                }
+            }
+        }
+    }
+
+    pub fn any_selected(&self) -> bool {
+        Feature::ALL.iter().any(|f| self.available[f.index()] && self.selected[f.index()])
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ApplySummary {
+    pub functions: usize,
+    pub re_enabled: usize,
+    pub paths_adapted: usize,
+    pub paths_unmatched: usize,
+}
+
+fn feature_of_extra_path(path: &str) -> Option<Feature> {
+    if path.starts_with("files/eq/") {
+        Some(Feature::SoundEq)
+    } else if path.starts_with("files/perfis/") {
+        Some(Feature::Controllers)
+    } else if path.starts_with("files/shaders_fs/") {
+        Some(Feature::Fullscreen)
+    } else if path.starts_with("files/shaders/") {
+        Some(Feature::Shaders)
+    } else if path == "files/lembretes/lembretes.json" {
+        Some(Feature::Reminders)
+    } else if path == "files/backup/folders.tsv" {
+        Some(Feature::Backup)
+    } else if path.starts_with("files/compartilhar/") {
+        Some(Feature::Share)
+    } else {
+        None
+    }
+}
+
+pub fn inspect_zip_bytes(file_name: &str, bytes: &[u8], cfg: &Config, index: &ProgramIndex) -> Result<ImportPreview, String> {
+    let entries = zip_read(bytes)?;
+    let mraw = entries.get("manifest.json").ok_or_else(|| "O arquivo não tem manifest.json".to_string())?;
+    let manifest: Manifest = serde_json::from_slice(mraw).map_err(|_| "manifest.json inválido".to_string())?;
+    if manifest.version == 0 || manifest.version > FORMAT_VERSION {
+        return Err(format!("Versão de pacote não suportada: {}", manifest.version));
+    }
+    if manifest.functions.is_empty() {
+        return Err("O pacote não traz nenhuma função".into());
+    }
+
+    let mut available = [false; 15];
+    for &f in &manifest.functions {
+        available[f.index()] = true;
+    }
+    let selected = available;
+    let mut per_feature_paths: [PathReport; 15] = std::array::from_fn(|_| PathReport::default());
+
+    for f in Feature::ALL {
+        let idx = f.index();
+        if !available[idx] {
+            continue;
+        }
+        if let Some(raw) = entries.get(&format!("config/{}.ini", f.id())) {
+            let text = String::from_utf8_lossy(raw);
+            let _ = adapt_ini_for_feature(f, &text, index, &mut per_feature_paths[idx]);
+        }
+    }
+    for (k, v) in &entries {
+        match feature_of_extra_path(k) {
+            Some(Feature::Controllers) if k.ends_with(".txt") => {
+                let _ = adapt_pad_profile(&String::from_utf8_lossy(v), index, &mut per_feature_paths[Feature::Controllers.index()]);
+            }
+            Some(Feature::Shaders) if k.starts_with("files/shaders/perfis/") && k.ends_with(".txt") => {
+                let _ = adapt_shader_profile(&String::from_utf8_lossy(v), index, &mut per_feature_paths[Feature::Shaders.index()]);
+            }
+            Some(Feature::Reminders) => {
+                let _ = adapt_reminders_json(v, index, &mut per_feature_paths[Feature::Reminders.index()]);
+            }
+            _ => {}
+        }
+    }
+
+    let mut preview = ImportPreview {
+        file_name: file_name.to_string(),
+        manifest,
+        available,
+        selected,
+        off_features: Vec::new(),
+        per_feature_paths,
+        paths: PathReport::default(),
+        entries,
+    };
+    preview.recompute(cfg);
+    Ok(preview)
+}
+
+fn write_safe_parent(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    crate::config::write_safe(path, data).map_err(|e| e.to_string())
+}
+
+pub fn apply_preview_in(
+    preview: &ImportPreview,
+    cfg: &mut Config,
+    dirs: &DataDirs,
+    index: &ProgramIndex,
+    re_enable_off: bool,
+) -> Result<ApplySummary, String> {
+    let selected: HashSet<Feature> = Feature::ALL
+        .iter()
+        .copied()
+        .filter(|f| preview.available[f.index()] && preview.selected[f.index()])
+        .collect();
+    if selected.is_empty() {
+        return Err("Nenhuma função selecionada para importar".into());
+    }
+
+    // 1. Mescla apenas as chaves das funções selecionadas preservando as demais funções e todos os segredos.
+    let mut merged = String::new();
+    for line in cfg.text().lines() {
+        let Some((k, _)) = line.split_once('=') else { continue };
+        if EXCLUDED_INI_KEYS.contains(&k) || feature_of_ini_key(k).is_none_or(|f| !selected.contains(&f)) {
+            merged.push_str(line);
+            merged.push('\n');
+        }
+    }
+    let mut report = PathReport::default();
+    for &f in &Feature::ALL {
+        if !selected.contains(&f) {
+            continue;
+        }
+        if let Some(raw) = preview.entries.get(&format!("config/{}.ini", f.id())) {
+            merged.push_str(&adapt_ini_for_feature(f, &String::from_utf8_lossy(raw), index, &mut report));
+        }
+    }
+
+    let mut next = Config::default();
+    next.first_run = cfg.first_run;
+    next.keep_file = cfg.keep_file;
+    next.welcome = cfg.welcome;
+    next.always_admin = cfg.always_admin;
+    next.upd_checked = cfg.upd_checked;
+    next.upd_found = cfg.upd_found.clone();
+    next.seen_version = cfg.seen_version.clone();
+    next.parse_lines(&merged);
+    if !selected.contains(&Feature::General) {
+        next.funcs_off = cfg.funcs_off.clone();
+    }
+
+    let mut re_enabled = 0usize;
+    if re_enable_off {
+        for &f in &selected {
+            for &p in f.pages() {
+                if !pages::is_on(&next, p) {
+                    pages::set_on(&mut next, p, true);
+                    re_enabled += 1;
+                }
+            }
+        }
+    }
+    *cfg = next;
+
+    // 2. Grava os arquivos extras das funções selecionadas (validados e adaptados).
+    for (k, v) in &preview.entries {
+        let Some(feat) = feature_of_extra_path(k) else { continue };
+        if !selected.contains(&feat) || safe_zip_name(k).is_none() {
+            continue;
+        }
+        match feat {
+            Feature::SoundEq => {
+                let rel = k.strip_prefix("files/eq/").unwrap_or("");
+                if rel.starts_with("perfil-") && rel.ends_with(".txt") && !rel.contains('/') {
+                    let text = String::from_utf8_lossy(v);
+                    let (prof, _) = prisma_eq::Profile::import(&text);
+                    write_safe_parent(&dirs.eq.join(rel), prof.to_text().as_bytes())?;
+                } else if let Some(rest) = rel.strip_prefix("perfis/") {
+                    if let Some((guid, file)) = rest.split_once('/') {
+                        if !file.contains('/') && file.ends_with(".txt") {
+                            let text = String::from_utf8_lossy(v);
+                            let (prof, _) = prisma_eq::Profile::import(&text);
+                            let name = crate::sys::eq::clean_name(file.strip_suffix(".txt").unwrap_or(file));
+                            if !name.is_empty() && !guid.is_empty() {
+                                crate::sys::eq::save_in(&dirs.eq, guid, &name, &prof)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Feature::Controllers => {
+                if let Some(name) = k.strip_prefix("files/perfis/") {
+                    if !name.contains('/') && name.ends_with(".txt") {
+                        let adapted = adapt_pad_profile(&String::from_utf8_lossy(v), index, &mut report);
+                        if let Some(p) = crate::sys::remap::Profile::parse(&adapted) {
+                            let file = crate::sys::remap::file_name(&p.name);
+                            write_safe_parent(&dirs.data.join("perfis").join(file), p.to_text().as_bytes())?;
+                        }
+                    }
+                }
+            }
+            Feature::Fullscreen => {
+                if let Some(name) = k.strip_prefix("files/shaders_fs/") {
+                    if !name.contains('/') && name.ends_with(".txt") {
+                        let p = crate::shader_profile::Profile::parse(&String::from_utf8_lossy(v));
+                        write_safe_parent(&dirs.data.join("shaders").join("perfis").join("fullscreenizer").join(name), p.text().as_bytes())?;
+                    }
+                }
+            }
+            Feature::Shaders => {
+                let sroot = dirs.data.join("shaders");
+                if k == "files/shaders/teclas.txt" {
+                    let keys = crate::shader_profile::Keys::parse(&String::from_utf8_lossy(v));
+                    keys.save(&sroot.join("teclas.txt")).map_err(|e| e.to_string())?;
+                } else if let Some(name) = k.strip_prefix("files/shaders/perfis/") {
+                    if !name.contains('/') && name.ends_with(".txt") {
+                        let adapted = adapt_shader_profile(&String::from_utf8_lossy(v), index, &mut report);
+                        write_safe_parent(&sroot.join("perfis").join(name), adapted.as_bytes())?;
+                    }
+                } else if let Some(name) = k.strip_prefix("files/shaders/presets/") {
+                    if !name.contains('/') && name.ends_with(".slangp") {
+                        write_safe_parent(&sroot.join(name), v)?;
+                    }
+                }
+            }
+            Feature::Reminders => {
+                if let Some(adapted) = adapt_reminders_json(v, index, &mut report) {
+                    write_safe_parent(&dirs.data.join("lembretes").join("lembretes.json"), &adapted)?;
+                }
+            }
+            Feature::Backup => {
+                write_safe_parent(&dirs.data.join("backup").join("folders.tsv"), v)?;
+            }
+            Feature::Share => {
+                if k == "files/compartilhar/opcoes.txt" {
+                    let mut opts = crate::stream::Opts::parse(&String::from_utf8_lossy(v));
+                    opts.window = (0, 0);
+                    let target = if dirs.share.join("servico.tsv").exists() { &dirs.share } else { &dirs.share_user };
+                    write_safe_parent(&target.join("opcoes.txt"), opts.text().as_bytes())?;
+                } else if k == "files/compartilhar/cliente.txt" {
+                    let opts = crate::stream::ClientOpts::parse(&String::from_utf8_lossy(v));
+                    write_safe_parent(&dirs.share_user.join("cliente.txt"), opts.text().as_bytes())?;
+                } else if k == "files/compartilhar/tela_virtual.txt" {
+                    write_safe_parent(&dirs.share_user.join("tela_virtual.txt"), v)?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ApplySummary {
+        functions: selected.len(),
+        re_enabled,
+        paths_adapted: report.adapted,
+        paths_unmatched: report.unmatched,
+    })
+}
+
+/// Estado da aba Exportar em Configurações (`pages::adjust`).
+pub struct UiData {
+    pub export_sel: [bool; 15],
+    pub preview: Option<ImportPreview>,
+    pub last_result: Option<ApplySummary>,
+}
+
+impl Default for UiData {
+    fn default() -> Self {
+        Self { export_sel: [true; 15], preview: None, last_result: None }
+    }
+}
+
+impl UiData {
+    pub fn selected_features(&self) -> Vec<Feature> {
+        Feature::ALL.iter().copied().filter(|f| self.export_sel[f.index()]).collect()
+    }
+
+    pub fn set_all_export(&mut self, on: bool) {
+        self.export_sel = [on; 15];
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn fill_test_preview(&mut self, cfg: &mut Config) {
+        pages::set_on(cfg, Page::Hdr, false);
+        pages::set_on(cfg, Page::Reminders, false);
+        let mut available = [false; 15];
+        for f in [Feature::Shortcuts, Feature::SoundEq, Feature::MonitorHdr, Feature::Games, Feature::Reminders, Feature::Backup, Feature::Share] {
+            available[f.index()] = true;
+        }
+        let mut per_feature_paths: [PathReport; 15] = std::array::from_fn(|_| PathReport::default());
+        per_feature_paths[Feature::Shortcuts.index()] = PathReport {
+            adapted: 1,
+            unmatched: 0,
+            adapted_samples: vec![(r"D:\OldApps\7zFM.exe".into(), r"C:\Program Files\7-Zip\7zFM.exe".into())],
+            unmatched_samples: Vec::new(),
+        };
+        per_feature_paths[Feature::Games.index()] = PathReport {
+            adapted: 1,
+            unmatched: 1,
+            adapted_samples: vec![(r"D:\Steam\steamapps\common\Hades\x64\Hades.exe".into(), r"E:\SteamLibrary\steamapps\common\Hades\x64\Hades.exe".into())],
+            unmatched_samples: vec![r"D:\Antigo\NaoInstalado.exe".into()],
+        };
+        let mut preview = ImportPreview {
+            file_name: "perfil-notebook.prisma-cfg.zip".into(),
+            manifest: Manifest {
+                version: FORMAT_VERSION,
+                app_version: crate::sys::update::current().to_string(),
+                created_unix: 1_796_169_600,
+                pc_name: "NOTEBOOK-JOGO".into(),
+                functions: Feature::ALL.iter().copied().filter(|f| available[f.index()]).collect(),
+            },
+            available,
+            selected: available,
+            off_features: Vec::new(),
+            per_feature_paths,
+            paths: PathReport::default(),
+            entries: HashMap::new(),
+        };
+        preview.recompute(cfg);
+        self.preview = Some(preview);
+    }
+}
+
+/// Fluxo chamado pelos diálogos do Windows (`WM_CFG_EXPORT` / `WM_CFG_IMPORT`).
+pub fn export_file(app: &crate::app::App, path: &str) -> Result<usize, String> {
+    let feats = app.cfg_ui.selected_features();
+    let bytes = export_to_bytes(&app.cfg, &feats, &DataDirs::system())?;
+    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+    Ok(feats.len())
+}
+
+pub fn load_preview(cfg: &Config, path: &str) -> Result<ImportPreview, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_ARCHIVE_BYTES as u64 {
+        return Err("Arquivo .prisma-cfg.zip grande demais".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
+    let index = ProgramIndex::collect_system();
+    inspect_zip_bytes(&name, &bytes, cfg, &index)
+}
+
+pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<ApplySummary, String> {
+    let Some(preview) = app.cfg_ui.preview.take() else {
+        return Err("Nenhuma prévia aberta".into());
+    };
+    let selected_controllers = preview.available[Feature::Controllers.index()] && preview.selected[Feature::Controllers.index()];
+    let selected_reminders = preview.available[Feature::Reminders.index()] && preview.selected[Feature::Reminders.index()];
+    let selected_backup = preview.available[Feature::Backup.index()] && preview.selected[Feature::Backup.index()];
+    let selected_volume = preview.available[Feature::SoundEq.index()] && preview.selected[Feature::SoundEq.index()];
+    let selected_general = preview.available[Feature::General.index()] && preview.selected[Feature::General.index()];
+
+    let index = ProgramIndex::collect_system();
+    let res = apply_preview_in(&preview, &mut app.cfg, &DataDirs::system(), &index, re_enable_off);
+    let summary = match res {
+        Ok(s) => s,
+        Err(e) => {
+            app.cfg_ui.preview = Some(preview);
+            return Err(e);
+        }
+    };
+    app.cfg.save();
+
+    // Aplica efeitos em memória de tudo o que foi importado ou religado.
+    if selected_general || re_enable_off {
+        crate::i18n::set_lang(app.cfg.lang);
+        crate::overlays::set_notice_secs(app.cfg.toast_secs);
+        app.sync_explorer_menu();
+        app.sync_hook();
+        app.set_widget(app.cfg.widget_on && app.on(Page::Widget));
+    }
+    app.register_hotkeys();
+    app.replay_changed();
+    app.apply_pads();
+    app.radial.update(&app.cfg);
+    if selected_controllers {
+        crate::sys::remap::reload();
+    }
+    if selected_volume || re_enable_off {
+        app.eq_sync.invalidate();
+        crate::sys::keepalive::set(if app.on(Page::Volume) { app.cfg.snd_keep } else { 0 });
+    }
+    if selected_reminders {
+        crate::reminders::reload_from_disk();
+    }
+    if selected_backup {
+        crate::backup::reload_folders();
+    }
+    crate::games::forget_extra();
+    crate::games::forget_info();
+    app.apply_power_choice();
+    crate::link::options_changed("");
+
+    app.cfg_ui.last_result = Some(summary.clone());
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dirs(tag: &str) -> (PathBuf, DataDirs) {
+        let root = std::env::temp_dir().join(format!("prisma-bundle-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = DataDirs {
+            data: root.join("data"),
+            eq: root.join("eq"),
+            share: root.join("share"),
+            share_user: root.join("share"),
+        };
+        std::fs::create_dir_all(&dirs.data).unwrap();
+        std::fs::create_dir_all(&dirs.eq).unwrap();
+        std::fs::create_dir_all(&dirs.share).unwrap();
+        (root, dirs)
+    }
+
+    #[test]
+    fn every_config_key_is_classified_and_secrets_excluded() {
+        let cfg = Config::default();
+        for line in cfg.text().lines() {
+            let k = line.split_once('=').unwrap().0;
+            let mapped = feature_of_ini_key(k).is_some();
+            let excluded = EXCLUDED_INI_KEYS.contains(&k);
+            assert!(mapped ^ excluded, "chave '{k}' deve estar exatamente em whitelist ou excluídos");
+        }
+        // Chaves de lista (vazias no Default) também precisam estar classificadas.
+        for k in [
+            "snd_app", "eq_app", "eq_dev", "snd_key", "run_key", "act_key", "meter_game", "hdr_game",
+            "hdr_profile", "nv_game", "game", "game_api", "fs_app", "black", "white", "ignored", "opt_skip", "profile",
+        ] {
+            assert!(feature_of_ini_key(k).is_some(), "chave de lista '{k}' sem função");
+        }
+        for secret in ["safe_key", "safe_ds_key", "safe_claude_key", "safe_gpt_key", "share_name"] {
+            assert!(feature_of_ini_key(secret).is_none());
+            assert!(EXCLUDED_INI_KEYS.contains(&secret));
+        }
+    }
+
+    #[test]
+    fn export_omits_all_secrets_and_selective_import_keeps_other_functions() {
+        let (root, dirs) = scratch_dirs("secrets");
+        // Segredos que não podem jamais entrar no .prisma-cfg.zip
+        std::fs::write(dirs.share.join("identidade.bin"), b"SECRET_KEY_BYTES").unwrap();
+        std::fs::write(dirs.share.join("aparelhos.tsv"), b"peer_id\tMeuOutroPC\n").unwrap();
+        std::fs::write(dirs.share.join("servico.tsv"), b"secret").unwrap();
+        std::fs::write(dirs.share.join("opcoes.txt"), "pessoas=4\ncodec=av1\n").unwrap();
+        std::fs::write(dirs.share.join("cliente.txt"), "vsync=1\nfps=120\n").unwrap();
+        std::fs::create_dir_all(dirs.data.join("backup")).unwrap();
+        std::fs::write(dirs.data.join("backup/client.json"), r#"{"installed":{"client_secret":"TOP_SECRET"}}"#).unwrap();
+        std::fs::write(dirs.data.join("backup/folders.tsv"), "opts\t4\t16\t2\t50\t10\t1\t0\nfolder\t1\tD:\\Docs\tDocs\t1,0,0,0,0\tm\t0\t\n").unwrap();
+        std::fs::create_dir_all(dirs.data.join("lembretes")).unwrap();
+        std::fs::write(dirs.data.join("lembretes/identidade.bin"), b"REM_SECRET").unwrap();
+        let rem = crate::reminders::RemindersState {
+            device_id: "pc1".into(),
+            telegram_chat_id: "12345".into(),
+            ..Default::default()
+        };
+        std::fs::write(dirs.data.join("lembretes/lembretes.json"), serde_json::to_vec(&rem).unwrap()).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.safe_key = "AIzaSySecretGemini".into();
+        cfg.safe_ds_key = "sk-deepseek-secret".into();
+        cfg.safe_claude_key = "sk-ant-secret".into();
+        cfg.safe_gpt_key = "sk-openai-secret".into();
+        cfg.share_names.push(("deadbeef".into(), "PC Secreto".into()));
+        cfg.run_keys.push(RunKey { key: crate::config::Hotkey::new(2, 65), admin: true, path: r"C:\Windows\notepad.exe".into() });
+        cfg.black.push("discord.exe".into());
+
+        let zip = export_to_bytes(&cfg, &Feature::ALL, &dirs).unwrap();
+        let entries = zip_read(&zip).unwrap();
+        for (name, data) in &entries {
+            let txt = String::from_utf8_lossy(data);
+            assert!(!name.contains("identidade") && !name.contains("aparelhos") && !name.contains("client.json") && !name.contains("servico.tsv"), "arquivo secreto vazou: {name}");
+            for secret in ["AIzaSySecretGemini", "sk-deepseek-secret", "sk-ant-secret", "sk-openai-secret", "TOP_SECRET", "SECRET_KEY_BYTES", "REM_SECRET", "deadbeef", "MeuOutroPC"] {
+                assert!(!txt.contains(secret), "segredo '{secret}' vazou em {name}");
+            }
+        }
+        assert!(entries.contains_key("files/backup/folders.tsv"));
+        assert!(entries.contains_key("files/compartilhar/opcoes.txt"));
+        assert!(entries.contains_key("files/lembretes/lembretes.json"));
+
+        // Importa SOMENTE Atalhos em um Config que já tem segredos e outra configuração em Otimizar.
+        let mut target = Config::default();
+        target.safe_key = "MINHA_CHAVE_ATUAL".into();
+        target.black.push("meu_app.exe".into());
+        let idx = ProgramIndex::default();
+        let mut prev = inspect_zip_bytes("teste.prisma-cfg.zip", &zip, &target, &idx).unwrap();
+        for f in Feature::ALL {
+            prev.selected[f.index()] = f == Feature::Shortcuts;
+        }
+        prev.recompute(&target);
+        let summary = apply_preview_in(&prev, &mut target, &dirs, &idx, false).unwrap();
+        assert_eq!(summary.functions, 1);
+        assert_eq!(target.run_keys.len(), 1);
+        assert_eq!(target.safe_key, "MINHA_CHAVE_ATUAL");
+        assert_eq!(target.black, vec!["meu_app.exe"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_path_traversal_forbidden_names_and_zip_bomb() {
+        // Traversal e nomes proibidos no writer/reader
+        assert!(safe_zip_name("../evil.txt").is_none());
+        assert!(safe_zip_name("/etc/passwd").is_none());
+        assert!(safe_zip_name("a\\b.txt").is_none());
+        assert!(safe_zip_name("C:/windows/x.txt").is_none());
+        assert!(safe_zip_name("files/CON.txt").is_none());
+        assert!(safe_zip_name("files/share/identidade.bin").is_none());
+        assert!(safe_zip_name("files/aparelhos.tsv").is_none());
+
+        // Forja um zip onde o header mente dizendo tamanho pequeno, mas o stream deflate expande acima do teto.
+        let big = vec![b'A'; MAX_ENTRY_BYTES + 4096];
+        let mut bad_zip = zip_write(&[("config/general.ini", &big)]).unwrap();
+        // Altera uncomp_size no Central Directory e Local Header para tentar enganar o parser.
+        let fake_u32 = 100u32.to_le_bytes();
+        bad_zip[22..26].copy_from_slice(&fake_u32);
+        let cd_off = bad_zip.len() - 22 - (46 + "config/general.ini".len());
+        bad_zip[cd_off + 24..cd_off + 28].copy_from_slice(&fake_u32);
+        assert!(zip_read(&bad_zip).is_err());
+
+        // Traversal injetado diretamente no .zip binário
+        let mut trav = zip_write(&[("config/general.ini", b"lang=1\n")]).unwrap();
+        let needle = b"config/general.ini";
+        let repl = b"../evil/config.ini";
+        assert_eq!(needle.len(), repl.len());
+        for w in 0..=trav.len() - needle.len() {
+            if &trav[w..w + needle.len()] == needle {
+                trav[w..w + needle.len()].copy_from_slice(repl);
+            }
+        }
+        assert!(zip_read(&trav).is_err());
+    }
+
+    #[test]
+    fn detects_funcs_off_and_adapts_program_paths() {
+        let (root, dirs) = scratch_dirs("adapt");
+        let existing_set: HashSet<String> = [
+            r"c:\program files\7-zip\7zfm.exe".to_string(),
+            r"e:\games\steamapps\common\hades\x64\hades.exe".to_string(),
+            r"c:\apps\discord\discord.exe".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let index = ProgramIndex::from_entries(
+            vec![
+                ProgramEntry { path: r"C:\Program Files\7-Zip\7zFM.exe".into(), install_dir: r"C:\Program Files\7-Zip".into(), name: "7-Zip".into() },
+                ProgramEntry { path: r"E:\Games\steamapps\common\Hades\x64\Hades.exe".into(), install_dir: r"E:\Games\steamapps\common\Hades".into(), name: "Hades".into() },
+                ProgramEntry { path: r"C:\Apps\Discord\Discord.exe".into(), install_dir: r"C:\Apps\Discord".into(), name: "Discord".into() },
+            ],
+            vec![r"C:\Apps\Discord".into()],
+            vec![r"C:\Program Files".into()],
+            Some(existing_set),
+        );
+
+        let mut src = Config::default();
+        src.run_keys.push(RunKey { key: crate::config::Hotkey::new(2, 65), admin: false, path: r"D:\Tools\7-Zip\7zFM.exe".into() });
+        src.games.push(crate::games::Game { name: "Hades".into(), path: r"D:\SteamLibrary\steamapps\common\Hades\x64\Hades.exe".into(), store: "Steam".into(), size: 1 });
+        src.games.push(crate::games::Game { name: "Ausente".into(), path: r"Z:\Velho\SumiuParaSempre.exe".into(), store: "".into(), size: 1 });
+        let rem = crate::reminders::RemindersState {
+            device_id: "old".into(),
+            doc: crate::reminders::SyncDoc {
+                version: 1,
+                reminders: vec![crate::reminders::Reminder {
+                    id: "r1".into(),
+                    enabled: true,
+                    title: "Abrir Discord".into(),
+                    kind: "Pessoal".into(),
+                    importance: crate::reminders::Importance::Normal,
+                    body: "".into(),
+                    due_utc: 1000,
+                    snoozed_until_utc: None,
+                    last_fired_slot: None,
+                    last_ack_slot: None,
+                    repeat: crate::reminders::Repeat::Once,
+                    trigger: crate::reminders::Trigger {
+                        kind: crate::reminders::TriggerKind::App,
+                        mode: crate::reminders::TriggerMode::Button,
+                        value: r#""F:\OutroDisco\Discord\Discord.exe" --minimized"#.into(),
+                    },
+                    telegram: false,
+                    fse: false,
+                    fse_override: None,
+                    updated_at: 1,
+                    updated_by: "old".into(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        std::fs::create_dir_all(dirs.data.join("lembretes")).unwrap();
+        std::fs::write(dirs.data.join("lembretes/lembretes.json"), serde_json::to_vec(&rem).unwrap()).unwrap();
+
+        let zip = export_to_bytes(&src, &[Feature::Shortcuts, Feature::Games, Feature::Reminders], &dirs).unwrap();
+
+        // PC de destino com Jogos e Lembretes desligados em funcs_off.
+        let mut dst = Config::default();
+        pages::set_on(&mut dst, Page::Games, false);
+        pages::set_on(&mut dst, Page::Reminders, false);
+
+        let prev = inspect_zip_bytes("pc.prisma-cfg.zip", &zip, &dst, &index).unwrap();
+        assert_eq!(prev.off_features, vec![Feature::Games, Feature::Reminders]);
+        assert_eq!(prev.paths.adapted, 3);
+        assert_eq!(prev.paths.unmatched, 1);
+
+        // 1) Importa mantendo desligadas
+        let mut dst_keep = dst.clone();
+        let s1 = apply_preview_in(&prev, &mut dst_keep, &dirs, &index, false).unwrap();
+        assert_eq!((s1.re_enabled, s1.paths_adapted, s1.paths_unmatched), (0, 3, 1));
+        assert!(!pages::is_on(&dst_keep, Page::Games));
+        assert!(!pages::is_on(&dst_keep, Page::Reminders));
+        assert_eq!(dst_keep.run_keys[0].path, r"C:\Program Files\7-Zip\7zFM.exe");
+        assert_eq!(dst_keep.games[0].path, r"E:\Games\steamapps\common\Hades\x64\hades.exe".replace("hades.exe", "Hades.exe"));
+        assert_eq!(dst_keep.games[1].path, r"Z:\Velho\SumiuParaSempre.exe");
+        let rem_saved: crate::reminders::RemindersState = serde_json::from_slice(&std::fs::read(dirs.data.join("lembretes/lembretes.json")).unwrap()).unwrap();
+        assert_eq!(rem_saved.doc.reminders[0].trigger.value, r#""C:\Apps\Discord\Discord.exe" --minimized"#);
+
+        // 2) Importa religando as funções desligadas
+        let mut dst_on = dst;
+        let s2 = apply_preview_in(&prev, &mut dst_on, &dirs, &index, true).unwrap();
+        assert_eq!(s2.re_enabled, 2);
+        assert!(pages::is_on(&dst_on, Page::Games));
+        assert!(pages::is_on(&dst_on, Page::Reminders));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

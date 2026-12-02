@@ -3942,3 +3942,50 @@ Este item já está compartilhado	This item is already shared
 compartilhar arquivos	file sharing
 arquivo	file
 arquivos	files
+Fullscreen	Fullscreen
+Som/EQ	Sound/EQ
+Monitor/HDR	Display/HDR
+NVIDIA	NVIDIA
+Backup (pastas/regras)	Backup (folders/rules)
+Compartilhar (opções)	Screen share (options)
+Exportar e importar por função.	Export and import by feature.
+Privacidade garantida	Privacy protection
+Por segurança, chaves de IA, token do Telegram, conta Google, segredos de compartilhamento e identidade do PC nunca entram no arquivo exportado.	For security, AI keys, Telegram token, Google account, screen-share secrets, and PC identity are never included in the exported file.
+Exportar configurações	Export settings
+Desmarcar	Deselect all
+Marcar todas	Select all
+Escolha quais funções incluir no arquivo .prisma-cfg.zip.	Choose which features to include in the .prisma-cfg.zip file.
+{n} de {total} funções selecionadas	{n} of {total} features selected
+Exportar (.prisma-cfg.zip)…	Export (.prisma-cfg.zip)…
+Importar configurações	Import settings
+Abra um pacote .prisma-cfg.zip para revisar as funções, religar funções desligadas e adaptar caminhos antes de aplicar.	Open a .prisma-cfg.zip package to review features, re-enable disabled features, and adapt program paths before applying.
+Importar (.prisma-cfg.zip)…	Import (.prisma-cfg.zip)…
+Última importação: {f} funções aplicadas · {r} religadas · {a} caminhos adaptados · {u} sem correspondência.	Last import: {f} features applied · {r} re-enabled · {a} paths adapted · {u} unmatched.
+Última importação: {f} funções aplicadas · {a} caminhos adaptados · {u} sem correspondência.	Last import: {f} features applied · {a} paths adapted · {u} unmatched.
+Origem: {pc} · Versão {ver} · {n} funções disponíveis	Source: {pc} · Version {ver} · {n} features available
+Funções do pacote	Features in package
+desligada	disabled
+Funções desligadas neste PC	Features disabled on this PC
+Estas funções estão desligadas em Configurações → Funções e continuarão ocultas se você não as religar: {list}.	These features are turned off in Settings → Features and will stay hidden unless you re-enable them: {list}.
+Caminhos de jogos e programas	Game and program paths
+{a} caminhos adaptados automaticamente para este PC · {u} sem correspondência.	{a} paths automatically adapted for this PC · {u} unmatched.
+Sem correspondência	Unmatched
+Aplicar selecionadas	Apply selected
+Religar e aplicar	Re-enable & apply
+Importar mantendo desligadas	Import keeping disabled
+Pacotes do Prisma	Prisma packages
+Configuração exportada ({n} funções)	Settings exported ({n} features)
+Apagando	Deleting
+Escolha pelo menos uma função para exportar	Choose at least one feature to export
+Arquivo .prisma-cfg.zip grande demais	.prisma-cfg.zip file is too large
+Nenhuma prévia aberta	No preview open
+Nenhuma função selecionada para importar	No features selected to import
+Arquivo ZIP inválido ou corrompido	Invalid or corrupted ZIP file
+Pacote sem manifest.json válido	Package missing valid manifest.json
+Versão do pacote incompatível	Incompatible package version
+Arquivo .zip muito grande (limite de segurança)	.zip file too large (security limit)
+Caminho inválido dentro do arquivo .zip	Invalid path inside .zip archive
+Entrada no .zip grande demais (limite de segurança)	Entry in .zip too large (security limit)
+Conteúdo descompactado grande demais (limite de segurança)	Uncompressed contents too large (security limit)
+Limite de arquivos dentro do .zip excedido	Maximum file count inside .zip exceeded
+Pacote vazio ou truncado	Empty or truncated package

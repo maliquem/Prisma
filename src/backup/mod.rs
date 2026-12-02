@@ -132,7 +132,11 @@ pub fn start() {
 }
 
 pub fn folders() -> Vec<Folder> {
-    engine().folders.lock().unwrap().clone()
+    engine().folders.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn reload_folders() {
+    engine().load_folders();
 }
 
 /// Uma é a outra, ou está dentro dela (a tela recusa antes de abrir a árvore).

@@ -1,9 +1,176 @@
 //! Espaço em disco: pastas, tipos de arquivo e mapa visual.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::sys::mft::{self, Scan};
+
+#[derive(Default)]
+pub struct DeleteShared {
+    pub running: AtomicBool,
+    pub done: AtomicUsize,
+    pub total: AtomicUsize,
+    pub recycle: AtomicBool,
+    pub result: Mutex<Option<DeleteDone>>,
+    pub pending_fails: Mutex<Vec<String>>,
+}
+
+pub struct DeleteDone {
+    pub recycle: bool,
+    pub scan_version: u32,
+    pub removed_ids: Vec<u32>,
+    pub freed: u64,
+    pub logs: Vec<String>,
+    pub fails: Vec<String>,
+}
+
+fn post_analyze_wake(hub: isize, progress_only: bool) {
+    if hub != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(windows::Win32::Foundation::HWND(hub as *mut _)),
+                crate::app::WM_ANALYZE_DONE,
+                windows::Win32::Foundation::WPARAM(usize::from(progress_only)),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
+fn run_delete_sync(
+    items: Vec<(u32, String, u64)>,
+    recycle: bool,
+    scan_version: u32,
+    shared: &DeleteShared,
+    hub: isize,
+    deleter: &dyn Fn(&str, bool) -> Result<(), String>,
+) {
+    let mut removed_ids = Vec::with_capacity(items.len());
+    let mut logs = Vec::new();
+    let mut fails = Vec::new();
+    let mut freed = 0u64;
+    let total = items.len();
+    for (id, path, size) in items {
+        match deleter(&path, recycle) {
+            Ok(()) => {
+                freed += size;
+                removed_ids.push(id);
+                logs.push(if recycle { format!("apagou para a Lixeira {path}") } else { format!("apagou para sempre {path}") });
+            }
+            Err(e) => {
+                fails.push(if recycle { path } else { format!("{path}: {e}") });
+            }
+        }
+        let n = shared.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == total || n % 16 == 0 {
+            post_analyze_wake(hub, true);
+        }
+    }
+    *shared.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(DeleteDone {
+        recycle,
+        scan_version,
+        removed_ids,
+        freed,
+        logs,
+        fails,
+    });
+    shared.running.store(false, Ordering::Release);
+    post_analyze_wake(hub, false);
+}
+
+fn start_delete_with(
+    items: Vec<(u32, String, u64)>,
+    recycle: bool,
+    scan_version: u32,
+    shared: Arc<DeleteShared>,
+    hub: isize,
+    deleter: impl Fn(&str, bool) -> Result<(), String> + Send + Sync + 'static,
+) -> bool {
+    if items.is_empty() || shared.running.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    shared.done.store(0, Ordering::Relaxed);
+    shared.total.store(items.len(), Ordering::Relaxed);
+    shared.recycle.store(recycle, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("analisar-apagar".into()).spawn(move || {
+        run_delete_sync(items, recycle, scan_version, &shared, hub, &deleter);
+    });
+    true
+}
+
+fn os_delete(path: &str, recycle: bool) -> Result<(), String> {
+    if recycle {
+        if crate::sys::uninstall::to_recycle(path) {
+            Ok(())
+        } else {
+            Err("Lixeira recusou".into())
+        }
+    } else {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
+
+fn apply_delete_to_state(scan: &mut Option<Scan>, scan_sel: &mut Option<u32>, scan_pick: &mut Vec<u32>, scan_anchor: &mut usize, res: &DeleteDone) {
+    if let Some(s) = scan.as_mut() {
+        if s.version == res.scan_version {
+            for &id in &res.removed_ids {
+                s.forget(id);
+            }
+            if res.recycle || scan_sel.is_some_and(|sel| !s.exists(sel)) {
+                *scan_sel = None;
+            }
+            scan_pick.retain(|id| s.exists(*id));
+            if scan_pick.is_empty() {
+                *scan_anchor = 0;
+            } else {
+                *scan_anchor = (*scan_anchor).min(scan_pick.len() - 1);
+            }
+        }
+    }
+}
+
+fn apply_delete_result(app: &mut App, res: DeleteDone) -> Vec<String> {
+    {
+        let mut g = app.scan.lock().unwrap_or_else(|e| e.into_inner());
+        apply_delete_to_state(&mut g, &mut app.scan_sel, &mut app.scan_pick, &mut app.scan_anchor, &res);
+    }
+    for line in &res.logs {
+        app.log(line);
+    }
+    if res.recycle {
+        app.toast.info(if res.removed_ids.is_empty() { "Não consegui apagar" } else { "Enviado para a Lixeira" });
+        Vec::new()
+    } else {
+        if !res.removed_ids.is_empty() {
+            app.toast.info(&format!("{} arquivos apagados, {} liberados", res.removed_ids.len(), fmt_size(res.freed)));
+        }
+        res.fails
+    }
+}
+
+/// Quando uma exclusão em segundo plano termina com o usuário em outra aba, atualiza a árvore e
+/// guarda falhas para mostrar o aviso assim que voltar para Espaço em disco.
+pub fn drain_finished_bg(app: &mut App) {
+    let taken = app.scan_del.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(res) = taken {
+        let fails = apply_delete_result(app, res);
+        if !fails.is_empty() {
+            app.scan_del.pending_fails.lock().unwrap_or_else(|e| e.into_inner()).extend(fails);
+        }
+    }
+}
+
+fn show_fails(ui: &mut Ui, fails: &[String]) {
+    if fails.is_empty() {
+        return;
+    }
+    let mut body = fails.iter().take(12).cloned().collect::<Vec<_>>().join("\n");
+    if fails.len() > 12 {
+        body += &format!("\n{}", crate::i18n::tr(&format!("e mais {}", fails.len() - 12)));
+    }
+    ui.notice("Alguns arquivos não foram apagados", &body);
+}
 
 const PALETTE: [u32; 8] = [0x4a7fb5, 0x5c9e8f, 0xb58a4a, 0x8f6fb0, 0xb56a6a, 0x6f8fb0, 0x8fa35c, 0xb07a9e];
 
@@ -123,7 +290,15 @@ impl RawArg for std::process::Command {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    let sub = match app.scan.lock().unwrap().as_ref() {
+    let taken = app.scan_del.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(res) = taken {
+        let fails = apply_delete_result(app, res);
+        show_fails(ui, &fails);
+    }
+    let pending = std::mem::take(&mut *app.scan_del.pending_fails.lock().unwrap_or_else(|e| e.into_inner()));
+    show_fails(ui, &pending);
+
+    let sub = match app.scan.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         Some(s) => {
             let how = if s.used_mft { "lendo a tabela do NTFS" } else { "percorrendo as pastas" };
             format!("{} arquivos em {:.1} s, {how}", s.files, s.elapsed.as_secs_f32()).replace('.', crate::i18n::comma())
@@ -136,10 +311,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let opts: Vec<String> = drives.iter().map(|d| format!("Disco {d}:")).collect();
     let sel = rect(a.right() - 300.0, 28.0, 150.0, 40.0);
     let running = app.scan_progress.running.load(Ordering::Relaxed);
+    let deleting = app.scan_del.running.load(Ordering::Acquire);
     let label = if running { "Analisando…" } else { "Analisar" };
-    if ui.button_ex("scan", rect(a.right() - 142.0, 28.0, 114.0, 40.0), label, true, !running) {
+    if ui.button_ex("scan", rect(a.right() - 142.0, 28.0, 114.0, 40.0), label, true, !running && !deleting) {
         if let Some(d) = drives.get(app.scan_drive) {
-            *app.scan.lock().unwrap() = None;
+            *app.scan.lock().unwrap_or_else(|e| e.into_inner()) = None;
             app.scan_at = None;
             app.scan_sel = None;
             mft::start(*d, app.scan_progress.clone(), app.scan.clone());
@@ -150,7 +326,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let top = 88.0;
     let h = a.h - top - 20.0;
     let guard = app.scan.clone();
-    let lock = guard.lock().unwrap();
+    let lock = guard.lock().unwrap_or_else(|e| e.into_inner());
     // A pasta pedida pelo menu do Explorer espera a análise terminar.
     if let Some(s) = lock.as_ref().filter(|_| app.scan_goto.is_some()) {
         if let Some(i) = app.scan_goto.take().and_then(|d| s.find(&d)) {
@@ -181,54 +357,39 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         Some(s) => draw_result(ui, app, s, rect(x, top, a.w - 56.0, h)),
     }
     drop(lock);
+    let hub = app.hub.0 as isize;
     if let Some(i) = app.scan_delete.take() {
-        let mut g = guard.lock().unwrap();
-        if let Some(s) = g.as_mut() {
-            let path = s.path(i);
-            if !mft::protected(&path) && crate::sys::uninstall::to_recycle(&path) {
-                s.forget(i);
-                drop(g);
-                app.log(&format!("apagou para a Lixeira {path}"));
-                app.toast.info("Enviado para a Lixeira");
-                app.scan_sel = None;
-            } else {
-                drop(g);
-                app.toast.info("Não consegui apagar");
-            }
+        let item = {
+            let g = guard.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().and_then(|s| {
+                let path = s.path(i);
+                (s.exists(i) && !mft::protected(&path)).then(|| (s.version, vec![(i, path, s.nodes[i as usize].size)]))
+            })
+        };
+        if let Some((ver, items)) = item {
+            start_delete_with(items, true, ver, app.scan_del.clone(), hub, os_delete);
+        } else {
+            app.toast.info("Não consegui apagar");
         }
     }
     let purge = std::mem::take(&mut app.scan_purge);
     if !purge.is_empty() {
-        let mut g = guard.lock().unwrap();
-        if let Some(s) = g.as_mut() {
-            let (mut n, mut freed, mut fails) = (0, 0, Vec::new());
-            // shortcut: apaga durante o desenho; milhares de arquivos seguram a tela alguns segundos, passar para uma thread se incomodar.
-            for i in purge {
-                let path = s.path(i);
-                if !s.exists(i) || mft::system_file(&path) {
-                    continue;
-                }
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        freed += s.nodes[i as usize].size;
-                        n += 1;
-                        s.forget(i);
-                        app.log(&format!("apagou para sempre {path}"));
-                    }
-                    Err(e) => fails.push(format!("{path}: {e}")),
-                }
-            }
-            drop(g);
-            if n > 0 {
-                app.toast.info(&format!("{n} arquivos apagados, {} liberados", fmt_size(freed)));
-            }
-            if !fails.is_empty() {
-                let mut body = fails.iter().take(12).cloned().collect::<Vec<_>>().join("\n");
-                if fails.len() > 12 {
-                    body += &format!("\n{}", crate::i18n::tr(&format!("e mais {}", fails.len() - 12)));
-                }
-                ui.notice("Alguns arquivos não foram apagados", &body);
-            }
+        let batch = {
+            let g = guard.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|s| {
+                let list: Vec<(u32, String, u64)> = purge
+                    .into_iter()
+                    .filter(|&i| s.exists(i))
+                    .filter_map(|i| {
+                        let path = s.path(i);
+                        (!mft::system_file(&path)).then(|| (i, path, s.nodes[i as usize].size))
+                    })
+                    .collect();
+                (s.version, list)
+            })
+        };
+        if let Some((ver, items)) = batch {
+            start_delete_with(items, false, ver, app.scan_del.clone(), hub, os_delete);
         }
     }
 
@@ -279,7 +440,7 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         }
         ui.c.text(rect(l.x + 64.0, l.y + 52.0, l.w - 196.0, 34.0), &path, 13.0, TEXT2, Align::Left, Weight::Regular);
         // Lê de novo só esta pasta: a diferença de tamanho sobe até a raiz.
-        let busy = app.scan_progress.running.load(Ordering::Relaxed);
+        let busy = app.scan_progress.running.load(Ordering::Relaxed) || app.scan_del.running.load(Ordering::Acquire);
         if ui.button_ex("scan-re", rect(l.right() - 124.0, l.y + 52.0, 112.0, 34.0), if busy { "Atualizando…" } else { "Atualizar" }, false, !busy) {
             mft::refresh(path.clone(), cur, app.scan_progress.clone(), app.scan.clone());
         }
@@ -305,6 +466,17 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         _ => app.scan_type.as_ref().map_or(Vec::new(), |t| t.2.clone()),
     };
     let typed = app.scan_tab == 2;
+    let deleting = app.scan_del.running.load(Ordering::Acquire);
+    let del_done = app.scan_del.done.load(Ordering::Relaxed);
+    let del_total = app.scan_del.total.load(Ordering::Relaxed);
+    let del_recycle = app.scan_del.recycle.load(Ordering::Relaxed);
+    let del_status = deleting.then(|| {
+        if del_recycle || del_total <= 1 {
+            crate::i18n::tr("Apagando…").into_owned()
+        } else {
+            format!("{} {del_done}/{del_total}…", crate::i18n::tr("Apagando"))
+        }
+    });
     ui.begin_rows("tree", list, kids.len() as f32 * 40.0);
     let first = (ui.scroll_y() / 40.0) as usize;
     let last = first + (list.h / 40.0) as usize + 2;
@@ -334,7 +506,7 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
                 if !app.scan_pick.contains(&k) {
                     (app.scan_pick, app.scan_anchor) = (vec![k], row);
                 }
-                ui.menu("scan-file", &[("Abrir no Explorador", true), ("Excluir para sempre", true)]);
+                ui.menu("scan-file", &[("Abrir no Explorador", true), ("Excluir para sempre", !deleting)]);
             }
         } else if !entered && ui.hit(&format!("n{k}"), rect(r.x, r.y, r.w - 40.0, r.h)) {
             sel = Some(k);
@@ -366,37 +538,54 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
 
     // Ações sobre o item escolhido; sem escolha, valem para a pasta aberta.
     let f = rect(l.x + 12.0, l.bottom() - foot, l.w - 24.0, foot - 10.0);
+    let draw_del_bar = |ui: &Ui| {
+        if deleting && del_total > 0 {
+            let b = rect(f.x, f.y + 34.0, f.w, 4.0);
+            ui.c.round(b, 2.0, SIDE);
+            ui.c.round(rect(b.x, b.y, b.w * (del_done as f32 / del_total as f32).min(1.0), 4.0), 2.0, ACCENT);
+        }
+    };
     if typed {
         ui.c.line(f.x, f.y, f.right(), f.y, LINE, 1.0);
         let first = app.scan_pick.first().map(|i| s.path(*i));
-        let tp = first.clone().unwrap_or_else(|| "Clique num arquivo para escolher; o botão direito abre o menu.".to_string());
-        ui.c.text(rect(f.x, f.y + 6.0, f.w, 34.0), &tp, 12.0, TEXT2, Align::Left, Weight::Regular);
+        let tp = del_status.clone().or_else(|| first.clone()).unwrap_or_else(|| "Clique num arquivo para escolher; o botão direito abre o menu.".to_string());
+        ui.c.text(rect(f.x, f.y + 6.0, f.w, 28.0), &tp, 12.0, if deleting { ACCENT } else { TEXT2 }, Align::Left, Weight::Regular);
+        draw_del_bar(ui);
         let bw = (f.w - 8.0) / 2.0;
         if ui.button_ex("exp-f", rect(f.x, f.y + 42.0, bw, 44.0), "Abrir no Explorador", false, first.is_some()) {
             open_in_explorer(first.as_deref().unwrap_or_default(), true);
         }
-        if ui.button_ex("del-f", rect(f.x + bw + 8.0, f.y + 42.0, bw, 44.0), "Excluir para sempre", false, first.is_some()) {
+        let del_label = if deleting { "Apagando…" } else { "Excluir para sempre" };
+        if ui.button_ex("del-f", rect(f.x + bw + 8.0, f.y + 42.0, bw, 44.0), del_label, false, first.is_some() && !deleting) {
             ask_purge(ui, app, s);
         }
     } else {
         let target = sel.unwrap_or(cur);
         let tp = s.path(target);
         ui.c.line(f.x, f.y, f.right(), f.y, LINE, 1.0);
-        ui.c.text(rect(f.x, f.y + 6.0, f.w, 34.0), &tp, 12.0, TEXT2, Align::Left, Weight::Regular);
+        let line_text = del_status.as_deref().unwrap_or(&tp);
+        ui.c.text(rect(f.x, f.y + 6.0, f.w, 28.0), line_text, 12.0, if deleting { ACCENT } else { TEXT2 }, Align::Left, Weight::Regular);
+        draw_del_bar(ui);
         let bw = (f.w - 8.0) / 2.0;
         if ui.button("exp", rect(f.x, f.y + 42.0, bw, 44.0), "Abrir no Explorador", false) {
             open_in_explorer(&tp, target != s.root);
         }
-        let can = app.elevated && sel.is_some() && !mft::protected(&tp);
-        let label = if app.elevated { "Apagar" } else { "Apagar pede admin" };
+        let can = app.elevated && sel.is_some() && !mft::protected(&tp) && !deleting;
+        let label = if deleting {
+            "Apagando…"
+        } else if app.elevated {
+            "Apagar"
+        } else {
+            "Apagar pede admin"
+        };
         if ui.button_ex("del", rect(f.x + bw + 8.0, f.y + 42.0, bw, 44.0), label, false, can) {
             ui.ask("scan-del", "Enviar para a Lixeira?", &tp);
         }
     }
-    if ui.answered("scan-purge") {
+    if ui.answered("scan-purge") && !deleting {
         app.scan_purge = deletable(app, s).0;
     }
-    if ui.answered("scan-del") {
+    if ui.answered("scan-del") && !deleting {
         app.scan_delete = sel;
     }
 
@@ -468,5 +657,75 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         app.scan_sel = None;
         ui.reset_scroll("tree");
         ui.s.needs_redraw = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_delete_updates_scan_and_selection() {
+        let dir = std::env::temp_dir().join(format!("prisma-analyze-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.bin");
+        let f2 = dir.join("b.bin");
+        let f3 = dir.join("c.bin");
+        std::fs::write(&f1, vec![1u8; 200]).unwrap();
+        std::fs::write(&f2, vec![2u8; 300]).unwrap();
+        std::fs::write(&f3, vec![3u8; 400]).unwrap();
+
+        let scan = mft::scan_dir_for_test(&dir);
+        let ver = scan.version;
+        let find_file = |name: &str| scan.children(scan.root).iter().copied().find(|&id| scan.name(id) == name).unwrap();
+        let id1 = find_file("a.bin");
+        let id2 = find_file("b.bin");
+        let id3 = find_file("c.bin");
+        let missing_id = 9999u32;
+
+        let shared = Arc::new(DeleteShared::default());
+        let items = vec![
+            (id1, f1.to_string_lossy().into_owned(), 200),
+            (missing_id, dir.join("nao_existe.bin").to_string_lossy().into_owned(), 50),
+            (id2, f2.to_string_lossy().into_owned(), 300),
+        ];
+        assert!(start_delete_with(items, false, ver, shared.clone(), 0, os_delete));
+        // Segunda tentativa concorrente é ignorada enquanto roda.
+        assert!(!start_delete_with(vec![(id3, f3.to_string_lossy().into_owned(), 400)], false, ver, shared.clone(), 0, os_delete));
+
+        for _ in 0..200 {
+            if !shared.running.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!shared.running.load(Ordering::Acquire));
+        assert_eq!(shared.done.load(Ordering::Relaxed), 3);
+        assert_eq!(shared.total.load(Ordering::Relaxed), 3);
+
+        let res = shared.result.lock().unwrap().take().unwrap();
+        assert_eq!(res.removed_ids, vec![id1, id2]);
+        assert_eq!(res.freed, 500);
+        assert_eq!(res.fails.len(), 1);
+        assert!(!f1.exists() && !f2.exists() && f3.exists());
+
+        // Atualiza a árvore e limpa a seleção dos arquivos apagados pelo caminho real de produção.
+        let mut scan_opt = Some(scan);
+        let mut pick = vec![id1, id2, id3];
+        let mut sel = Some(id1);
+        let mut anchor = 2usize;
+        apply_delete_to_state(&mut scan_opt, &mut sel, &mut pick, &mut anchor, &res);
+        let scan = scan_opt.unwrap();
+
+        assert!(!scan.exists(id1));
+        assert!(!scan.exists(id2));
+        assert!(scan.exists(id3));
+        assert_eq!(scan.nodes[scan.root as usize].size, 400);
+        assert_eq!(sel, None);
+        assert_eq!(pick, vec![id3]);
+        assert_eq!(anchor, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

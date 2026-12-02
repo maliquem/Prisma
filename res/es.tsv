@@ -3936,3 +3936,50 @@ Este item já está compartilhado	Este elemento ya se comparte
 compartilhar arquivos	compartir archivos
 arquivo	archivo
 arquivos	archivos
+Fullscreen	Fullscreen
+Som/EQ	Sonido/EQ
+Monitor/HDR	Monitor/HDR
+NVIDIA	NVIDIA
+Backup (pastas/regras)	Respaldo (carpetas/reglas)
+Compartilhar (opções)	Compartir (opciones)
+Exportar e importar por função.	Exportar e importar por función.
+Privacidade garantida	Privacidad garantizada
+Por segurança, chaves de IA, token do Telegram, conta Google, segredos de compartilhamento e identidade do PC nunca entram no arquivo exportado.	Por seguridad, claves de IA, token de Telegram, cuenta de Google, secretos de pantalla compartida e identidad del PC nunca se incluyen en el archivo exportado.
+Exportar configurações	Exportar configuración
+Desmarcar	Desmarcar
+Marcar todas	Marcar todas
+Escolha quais funções incluir no arquivo .prisma-cfg.zip.	Elige qué funciones incluir en el archivo .prisma-cfg.zip.
+{n} de {total} funções selecionadas	{n} de {total} funciones seleccionadas
+Exportar (.prisma-cfg.zip)…	Exportar (.prisma-cfg.zip)…
+Importar configurações	Importar configuración
+Abra um pacote .prisma-cfg.zip para revisar as funções, religar funções desligadas e adaptar caminhos antes de aplicar.	Abre un paquete .prisma-cfg.zip para revisar funciones, reactivar las desactivadas y adaptar rutas antes de aplicar.
+Importar (.prisma-cfg.zip)…	Importar (.prisma-cfg.zip)…
+Última importação: {f} funções aplicadas · {r} religadas · {a} caminhos adaptados · {u} sem correspondência.	Última importación: {f} funciones aplicadas · {r} reactivadas · {a} rutas adaptadas · {u} sin coincidencia.
+Última importação: {f} funções aplicadas · {a} caminhos adaptados · {u} sem correspondência.	Última importación: {f} funciones aplicadas · {a} rutas adaptadas · {u} sin coincidencia.
+Origem: {pc} · Versão {ver} · {n} funções disponíveis	Origen: {pc} · Versión {ver} · {n} funciones disponibles
+Funções do pacote	Funciones del paquete
+desligada	desactivada
+Funções desligadas neste PC	Funciones desactivadas en este PC
+Estas funções estão desligadas em Configurações → Funções e continuarão ocultas se você não as religar: {list}.	Estas funciones están desactivadas en Configuración → Funciones y seguirán ocultas si no las reactivas: {list}.
+Caminhos de jogos e programas	Rutas de juegos y programas
+{a} caminhos adaptados automaticamente para este PC · {u} sem correspondência.	{a} rutas adaptadas automáticamente para este PC · {u} sin coincidencia.
+Sem correspondência	Sin coincidencia
+Aplicar selecionadas	Aplicar seleccionadas
+Religar e aplicar	Reactivar y aplicar
+Importar mantendo desligadas	Importar manteniendo desactivadas
+Pacotes do Prisma	Paquetes de Prisma
+Configuração exportada ({n} funções)	Configuración exportada ({n} funciones)
+Apagando	Eliminando
+Escolha pelo menos uma função para exportar	Elige al menos una función para exportar
+Arquivo .prisma-cfg.zip grande demais	El archivo .prisma-cfg.zip es demasiado grande
+Nenhuma prévia aberta	No hay vista previa abierta
+Nenhuma função selecionada para importar	No hay funciones seleccionadas para importar
+Arquivo ZIP inválido ou corrompido	Archivo ZIP inválido o dañado
+Pacote sem manifest.json válido	El paquete no tiene un manifest.json válido
+Versão do pacote incompatível	Versión de paquete incompatible
+Arquivo .zip muito grande (limite de segurança)	Archivo .zip demasiado grande (límite de seguridad)
+Caminho inválido dentro do arquivo .zip	Ruta inválida dentro del archivo .zip
+Entrada no .zip grande demais (limite de segurança)	Entrada del .zip demasiado grande (límite de seguridad)
+Conteúdo descompactado grande demais (limite de segurança)	Contenido descomprimido demasiado grande (límite de seguridad)
+Limite de arquivos dentro do .zip excedido	Límite de archivos dentro del .zip superado
+Pacote vazio ou truncado	Paquete vacío o truncado

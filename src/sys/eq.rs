@@ -59,6 +59,63 @@ pub fn apply(want: Option<(&str, &str)>) -> Result<(), String> {
     apply_in(&dir(), want)
 }
 
+/// Acompanha o perfil de EQ ativo do jogo em execução e reaplica quando muda o jogo,
+/// o perfil ou o dispositivo de saída (inclusive troca da saída padrão do Windows).
+#[derive(Default, Debug)]
+pub struct GameEq {
+    last: Option<Option<(String, String)>>,
+    last_seq: u64,
+    cached_default_guid: String,
+}
+
+impl GameEq {
+    pub fn invalidate(&mut self) {
+        self.last = None;
+        self.last_seq = 0;
+    }
+
+    pub fn sync_in(
+        &mut self,
+        base: &Path,
+        active: Option<(&str, &str)>,
+        default_seq: u64,
+        watched: bool,
+        read_default_id: impl FnOnce() -> Option<String>,
+    ) -> Result<bool, String> {
+        let want = match active {
+            None => None,
+            Some((chosen_out, profile)) => {
+                let guid = if !chosen_out.is_empty() {
+                    guid_of(chosen_out)
+                } else {
+                    if !watched || self.last_seq != default_seq || self.last.is_none() {
+                        self.cached_default_guid = read_default_id().map(|id| guid_of(&id)).unwrap_or_default();
+                        self.last_seq = default_seq;
+                    }
+                    self.cached_default_guid.clone()
+                };
+                Some((guid, profile.to_string()))
+            }
+        };
+        if self.last.as_ref() == Some(&want) {
+            return Ok(false);
+        }
+        let res = apply_in(base, want.as_ref().filter(|(g, _)| !g.is_empty()).map(|(g, p)| (g.as_str(), p.as_str())));
+        self.last = Some(want);
+        res.map(|()| true)
+    }
+
+    pub fn sync(
+        &mut self,
+        active: Option<(&str, &str)>,
+        default_seq: u64,
+        watched: bool,
+        read_default_id: impl FnOnce() -> Option<String>,
+    ) -> Result<bool, String> {
+        self.sync_in(&dir(), active, default_seq, watched, read_default_id)
+    }
+}
+
 /// Nome que serve de arquivo: sem os caracteres que o Windows recusa, até 60 letras.
 pub fn clean_name(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c)).take(60).collect::<String>().trim().trim_end_matches('.').to_string()
@@ -188,6 +245,57 @@ Filter 1: ON PK Fc 100 Hz Gain 2 dB Q 1").unwrap();
         assert_eq!(std::fs::read_to_string(base.join("perfil-g.txt")).unwrap(), "");
         remove_in(&base, "g", "Fone 2").unwrap();
         assert!(profiles_in(&base, "g").is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reaplica_ao_trocar_saida_com_jogo_aberto() {
+        let base = std::env::temp_dir().join(format!("prisma-eq-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(r"perfis\g1")).unwrap();
+        std::fs::create_dir_all(base.join(r"perfis\g2")).unwrap();
+        std::fs::write(base.join(r"perfis\g1\FPS.txt"), "preamp=-2").unwrap();
+        std::fs::write(base.join(r"perfis\g2\FPS.txt"), "preamp=4").unwrap();
+
+        let mut eq = GameEq::default();
+        let mut reads = 0usize;
+        let d1 = || {
+            reads += 1;
+            Some("{0.0.0.00000000}.{g1}".to_string())
+        };
+        // 1. Jogo abre usando a saída padrão g1.
+        assert!(eq.sync_in(&base, Some(("", "FPS")), 1, true, d1).unwrap());
+        assert_eq!(reads, 1);
+        assert_eq!(std::fs::read_to_string(base.join("jogo-g1.txt")).unwrap(), "preamp=-2");
+
+        // 2. Mesma seq com watcher ativo: não consulta COM de novo nem reaplica.
+        assert!(!eq.sync_in(&base, Some(("", "FPS")), 1, true, || {
+            reads += 1;
+            Some("{0.0.0.00000000}.{g1}".to_string())
+        }).unwrap());
+        assert_eq!(reads, 1);
+
+        // 3. Saída padrão muda para g2 com jogo ainda aberto: remove jogo-g1.txt e grava jogo-g2.txt.
+        assert!(eq.sync_in(&base, Some(("", "FPS")), 2, true, || {
+            reads += 1;
+            Some("{0.0.0.00000000}.{g2}".to_string())
+        }).unwrap());
+        assert_eq!(reads, 2);
+        assert!(!base.join("jogo-g1.txt").exists());
+        assert_eq!(std::fs::read_to_string(base.join("jogo-g2.txt")).unwrap(), "preamp=4");
+
+        // 4. Troca para g3 que não tem o perfil "FPS": limpa o anterior e retorna erro.
+        assert!(eq.sync_in(&base, Some(("", "FPS")), 3, true, || Some("{0.0.0.00000000}.{g3}".into())).is_err());
+        assert!(!base.join("jogo-g2.txt").exists());
+        assert!(!base.join("jogo-g3.txt").exists());
+
+        // 5. Volta para g1 (ou escolha explícita em snd_apps): reaplica normalmente.
+        assert!(eq.sync_in(&base, Some(("{0.0.0.00000000}.{g1}", "FPS")), 3, true, || None).unwrap());
+        assert_eq!(std::fs::read_to_string(base.join("jogo-g1.txt")).unwrap(), "preamp=-2");
+
+        // 6. Jogo fecha: limpa tudo.
+        assert!(eq.sync_in(&base, None, 3, true, || None).unwrap());
+        assert!(!base.join("jogo-g1.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

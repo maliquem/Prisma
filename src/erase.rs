@@ -82,9 +82,9 @@ pub fn run_args() -> bool {
         test(&dir);
         return true;
     }
-    if let Some(v) = std::env::args().find_map(|a| a.strip_prefix("--erase-admin=").map(str::to_string)) {
+    if let Some(v) = std::env::args().find_map(|a| a.strip_prefix("--erase-admin-file=").map(str::to_string)) {
         // Só a cópia que o Windows elevou; os caminhos passam de novo pela recusa no motor.
-        if let (true, Some((done, freed, items))) = (crate::startup::is_elevated(), erase::parse_admin(&v)) {
+        if let (true, Some((done, freed, items))) = (crate::startup::is_elevated(), erase::read_admin_file(&v)) {
             open(items, true, false, (done, freed));
         }
         return true;
@@ -261,9 +261,9 @@ fn view(o: &Win) -> View {
         pending: o.st.pending.load(Relaxed),
         plan_b: o.st.plan_b.load(Relaxed),
         step: st.step.load(Relaxed),
-        current: st.current.lock().unwrap().clone(),
+        current: st.current.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         refused: o.refused.clone(),
-        errors: o.st.errors.lock().unwrap().clone(),
+        errors: o.st.errors.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     }
 }
 
@@ -286,7 +286,7 @@ fn record(st: &State, items: &[PathBuf], base: (u64, u64)) {
         files: base.0 + st.done.load(Relaxed),
         bytes: base.1 + st.freed.load(Relaxed),
         pending: st.pending.load(Relaxed),
-        errors: st.errors.lock().unwrap().len() as u32,
+        errors: st.errors.lock().unwrap_or_else(|e| e.into_inner()).len() as u32,
         plan_b: st.plan_b.load(Relaxed),
         items: items.iter().map(|p| p.display().to_string()).collect(),
     };
@@ -317,21 +317,23 @@ fn start(o: &mut Win) {
 }
 
 /// Sem administrador, o Windows negou algo: abre a cópia de administrador com tudo que foi escolhido
-/// (o que já saiu ela pula). Recusada a confirmação do Windows, a janela mostra e grava o histórico.
+/// (o que já saiu ela pula) via arquivo temporário UTF-8 sem limite de tamanho. Recusada a confirmação
+/// do Windows, remove o temporário, mostra e grava o histórico.
 fn hand_off(h: HWND, o: &mut Win) {
     o.st.phase.store(erase::HANDED, Relaxed);
     repaint(o);
-    let arg = erase::admin_arg(o.st.done.load(Relaxed), o.st.freed.load(Relaxed), &o.items);
-    // shortcut: a linha de comando aceita uns 32 mil caracteres; uma escolha maior que isso
-    // falha como recusa e mostra o erro, sem perder nada.
-    if arg.len() < 32_000 && crate::startup::run_elevated(&arg) {
-        unsafe {
-            let _ = DestroyWindow(h);
+    if let Ok(path) = erase::write_admin_file(o.st.done.load(Relaxed), o.st.freed.load(Relaxed), &o.items) {
+        let arg = erase::admin_file_arg(&path);
+        if crate::startup::run_elevated(&arg) {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+            return;
         }
-        return;
+        let _ = std::fs::remove_file(&path);
     }
-    let first = o.st.denied.lock().unwrap().first().map(|p| p.display().to_string()).unwrap_or_default();
-    o.st.errors.lock().unwrap().push((first, tr("O Windows não deu a permissão de administrador").into_owned()));
+    let first = o.st.denied.lock().unwrap_or_else(|e| e.into_inner()).first().map(|p| p.display().to_string()).unwrap_or_default();
+    o.st.errors.lock().unwrap_or_else(|e| e.into_inner()).push((first, tr("O Windows não deu a permissão de administrador").into_owned()));
     o.st.phase.store(erase::DONE, Relaxed);
     record(&o.st, &o.items, o.base);
     o.done_at = Some(Instant::now());
@@ -423,7 +425,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     o.done_at.get_or_insert(now);
                 }
                 // Tudo saiu, sem erro nem nada para o reinício: fecha sozinha depois de mostrar.
-                let clean = o.st.phase.load(Relaxed) == erase::DONE && o.st.errors.lock().unwrap().is_empty() && o.st.pending.load(Relaxed) == 0 && o.refused.is_empty();
+                let clean = o.st.phase.load(Relaxed) == erase::DONE && o.st.errors.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && o.st.pending.load(Relaxed) == 0 && o.refused.is_empty();
                 if finished && clean && o.done_at.is_some_and(|at| now.duration_since(at).as_millis() >= 1200) {
                     close(h, o);
                 }

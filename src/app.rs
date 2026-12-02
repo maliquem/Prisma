@@ -40,7 +40,7 @@ pub const WM_TRAY: u32 = WM_APP + 2;
 pub const WM_SHOW: u32 = WM_APP + 3;
 /// WPARAM do WM_SHOW: abrir em Compartilhar tela (chegou um link de convite).
 pub const SHOW_SHARE: usize = 2;
-const WM_PICK: u32 = WM_APP + 4;
+pub(crate) const WM_PICK: u32 = WM_APP + 4;
 const TIMER_HUD: usize = 7;
 const TIMER_METER: usize = 77;
 /// A página Compartilhar tela se atualiza enquanto está aberta.
@@ -52,15 +52,15 @@ const TIMER_PADS: usize = 80;
 /// O aviso da gravação de macro se atualiza enquanto ela grava.
 const TIMER_MACRO: usize = 81;
 const WM_UPDATED: u32 = WM_APP + 77;
-const WM_PICK_FS: u32 = WM_APP + 78;
-const WM_PICK_SND: u32 = WM_APP + 79;
-const WM_PICK_GAME: u32 = WM_APP + 80;
-const WM_POW_IN: u32 = WM_APP + 81;
-const WM_PICK_METER: u32 = WM_APP + 83;
-const WM_PICK_NV: u32 = WM_APP + 91;
-const WM_PICK_PAD: u32 = WM_APP + 94;
-const WM_PAD_IN: u32 = WM_APP + 95;
-const WM_PAD_OUT: u32 = WM_APP + 96;
+pub(crate) const WM_PICK_FS: u32 = WM_APP + 78;
+pub(crate) const WM_PICK_SND: u32 = WM_APP + 79;
+pub(crate) const WM_PICK_GAME: u32 = WM_APP + 80;
+pub(crate) const WM_POW_IN: u32 = WM_APP + 81;
+pub(crate) const WM_PICK_METER: u32 = WM_APP + 83;
+pub(crate) const WM_PICK_NV: u32 = WM_APP + 91;
+pub(crate) const WM_PICK_PAD: u32 = WM_APP + 94;
+pub(crate) const WM_PAD_IN: u32 = WM_APP + 95;
+pub(crate) const WM_PAD_OUT: u32 = WM_APP + 96;
 /// Avisa a janela que a cópia de administrador do equalizador terminou (de outra thread).
 pub fn post_eq_done(hub: isize, ok: bool) {
     unsafe {
@@ -69,17 +69,19 @@ pub fn post_eq_done(hub: isize, ok: bool) {
 }
 
 /// Equalizador: importar e exportar perfil, e a cópia de administrador do motor terminou (WPARAM 1: deu certo).
-const WM_EQ_IN: u32 = WM_APP + 101;
-const WM_EQ_OUT: u32 = WM_APP + 102;
-const WM_EQ_DONE: u32 = WM_APP + 103;
+pub(crate) const WM_EQ_IN: u32 = WM_APP + 101;
+pub(crate) const WM_EQ_OUT: u32 = WM_APP + 102;
+pub(crate) const WM_EQ_DONE: u32 = WM_APP + 103;
+/// Saída padrão de áudio mudou: reavalia o perfil de EQ do jogo aberto.
+pub const WM_EQ_DEVICE: u32 = WM_APP + 114;
 /// Escolher o .exe de um lugar do radial; WPARAM é o lugar.
-const WM_PICK_RADIAL: u32 = WM_APP + 97;
+pub(crate) const WM_PICK_RADIAL: u32 = WM_APP + 97;
 /// Página Cópias: escolher arquivos (0), pastas (1) ou o destino (2) da lista aberta.
 pub const WM_PICK_COPY: u32 = WM_APP + 98;
 /// Ctrl+V numa pasta do Explorer (`PASTE_HOOK`); `lparam` é o controle em foco.
-const WM_PASTE_KEY: u32 = WM_APP + 99;
+pub(crate) const WM_PASTE_KEY: u32 = WM_APP + 99;
 /// Shift+Del numa pasta do Explorer ou na Área de Trabalho (`DEL_HOOK`); `lparam` é o controle em foco.
-const WM_DEL_KEY: u32 = WM_APP + 108;
+pub(crate) const WM_DEL_KEY: u32 = WM_APP + 108;
 /// Página Backup: escolher a pasta ou o cliente do Google; WPARAM é `pages::backup::PICK_*`.
 pub const WM_PICK_BACKUP: u32 = WM_APP + 109;
 /// Página Lembretes: escolher executável para gatilho local.
@@ -90,19 +92,24 @@ pub const WM_REMINDERS_WAKE: u32 = WM_APP + 111;
 pub const WM_FILES_WAKE: u32 = WM_APP + 112;
 /// Aba Arquivos: escolher arquivos (0), pastas (1) ou pasta de destino (2).
 pub const WM_PICK_FILES: u32 = WM_APP + 113;
+/// Espaço em disco: progresso ou término de exclusão em segundo plano.
+pub const WM_ANALYZE_DONE: u32 = WM_APP + 115;
+/// Configurações → Exportar: escolher destino do pacote `.prisma-cfg.zip` ou abrir pacote para prévia.
+pub const WM_CFG_EXPORT: u32 = WM_APP + 116;
+pub const WM_CFG_IMPORT: u32 = WM_APP + 117;
 /// Escolher o .exe de um atalho da página Atalhos; WPARAM é o atalho.
-const WM_PICK_RUN: u32 = WM_APP + 100;
+pub(crate) const WM_PICK_RUN: u32 = WM_APP + 100;
 /// Janelas da página Shaders; o WPARAM diz qual (`pages::shaders::PICK_*`).
 pub const WM_PICK_SHADER: u32 = WM_APP + 104;
-const WM_PICK_MODS: u32 = WM_APP + 105;
+pub(crate) const WM_PICK_MODS: u32 = WM_APP + 105;
 /// Página Jogos; o WPARAM diz o quê (`pages::games::ADD`, `SCAN` ou `REDRAW`).
 pub const WM_PICK_GAMES: u32 = WM_APP + 106;
 /// A barra lateral voltou ao menu Completo: a janela cresce até o mínimo dele.
 pub const WM_SIDE_FULL: u32 = WM_APP + 107;
-const WM_POW_OUT: u32 = WM_APP + 82;
-const WM_REPORT_PHOTO: u32 = WM_APP + 84;
-const WM_REPORT_DONE: u32 = WM_APP + 85;
-const WM_PICK_WIN: u32 = WM_APP + 86;
+pub(crate) const WM_POW_OUT: u32 = WM_APP + 82;
+pub(crate) const WM_REPORT_PHOTO: u32 = WM_APP + 84;
+pub(crate) const WM_REPORT_DONE: u32 = WM_APP + 85;
+pub(crate) const WM_PICK_WIN: u32 = WM_APP + 86;
 const WM_SETUP_DONE: u32 = WM_APP + 87;
 const WM_EXPLORER_DONE: u32 = WM_APP + 88;
 const WM_TM_DONE: u32 = WM_APP + 89;
@@ -441,7 +448,7 @@ pub struct App {
     pub widget: Widget,
     pub toast: Toast,
     keyboard: Keyboard,
-    radial: Radial,
+    pub(crate) radial: Radial,
     pub pads: crate::pages::controllers::State,
     pub eq: crate::pages::equalizer::State,
     /// Quem estava na sala do compartilhamento na última olhada (chave, nome).
@@ -482,8 +489,9 @@ pub struct App {
     /// Leitura de discos e redes em segundo plano para a página Discos e redes; existe enquanto corre.
     pub disk_load: Option<Arc<Mutex<Option<(Vec<disks::Disk>, Vec<nets::Net>)>>>>,
     pub tw_tab: u8,
-    /// Aba de Configurações: 0 Geral, 1 Funções.
+    /// Aba de Configurações: 0 Geral, 1 Funções, 2 Exportar.
     pub adj_tab: usize,
+    pub cfg_ui: crate::cfg_bundle::UiData,
     /// Aba de Atalhos: 0 Programas, 1 Funções do Prisma.
     pub shortcuts_tab: usize,
     pub tw_layers: Vec<char>,
@@ -543,8 +551,8 @@ pub struct App {
     pub find_drives: Vec<char>,
     pub pick_list: crate::sys::catalog::Shared,
     snd_seen: std::collections::HashSet<u32>,
-    /// Perfil de EQ de jogo posto por último: (guid, perfil); `None` antes do primeiro tick.
-    eq_last: Option<Option<(String, String)>>,
+    /// Rastreia o dispositivo e o perfil de EQ de jogo aplicados por último.
+    pub eq_sync: crate::sys::eq::GameEq,
     /// Processos de programas fixos e quantas vezes o volume guardado já foi tentado neles.
     snd_vol_tries: std::collections::HashMap<u32, u8>,
     upd_last: Option<Instant>,
@@ -581,6 +589,7 @@ pub struct App {
     pub scan_anchor: usize,
     /// Arquivos a apagar para sempre, já confirmados.
     pub scan_purge: Vec<u32>,
+    pub scan_del: std::sync::Arc<crate::pages::analyze::DeleteShared>,
     pub installed: bool,
     pub boot_items: Vec<autostart::Item>,
     pub boot_sel: Option<usize>,
@@ -666,7 +675,7 @@ pub fn start(background: bool) {
         RegisterClassW(&picker);
         let find = WNDCLASSW { lpfnWndProc: Some(find_proc), lpszClassName: w!("PrismaFind"), ..main };
         RegisterClassW(&find);
-        let hub = CreateWindowExW(
+        let Ok(hub) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("PrismaHub"),
             w!("Prisma"),
@@ -679,8 +688,9 @@ pub fn start(background: bool) {
             None,
             Some(inst.into()),
             None,
-        )
-        .expect("janela de controle");
+        ) else {
+            return;
+        };
         // Sem isso, uma cópia comum não consegue avisar a cópia aberta como administrador.
         let _ = ChangeWindowMessageFilterEx(hub, WM_SHOW, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(hub, WM_COPYDATA, MSGFLT_ALLOW, None);
@@ -744,6 +754,7 @@ pub fn start(background: bool) {
             disk_load: None,
             tw_tab: 0,
             adj_tab: 0,
+            cfg_ui: Default::default(),
             shortcuts_tab: 0,
             tw_layers: Vec::new(),
             tw_on: HashSet::new(),
@@ -792,7 +803,7 @@ pub fn start(background: bool) {
             find_drives: Vec::new(),
             pick_list: Default::default(),
             snd_seen: std::collections::HashSet::new(),
-            eq_last: None,
+            eq_sync: Default::default(),
             snd_vol_tries: std::collections::HashMap::new(),
             upd_last: None,
             started: Instant::now(),
@@ -824,6 +835,7 @@ pub fn start(background: bool) {
             scan_pick: Vec::new(),
             scan_anchor: 0,
             scan_purge: Vec::new(),
+            scan_del: Default::default(),
             installed: crate::startup::is_installed(),
             boot_items: Vec::new(),
             boot_sel: None,
@@ -1260,6 +1272,7 @@ pub fn start(background: bool) {
         tray_add(hub, true);
         let testing = std::env::args().any(|a| a.starts_with("--test-"));
         if !testing {
+            audio::watch_default_output(hub.0 as isize);
             SetTimer(Some(hub), TIMER_ROOM, 1000, None);
             crate::link::set_backup_on(app.on(Page::Backup));
             if app.on(Page::Backup) {
@@ -2015,7 +2028,7 @@ impl App {
             self.toast.info("A gravação parou por um erro");
             return;
         }
-        let info = e.info.lock().unwrap().clone();
+        let info = e.info.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let bytes = e.status.bytes.load(Ordering::Relaxed);
         self.hud.update(t.elapsed().as_secs(), &info, bytes);
     }
@@ -2093,7 +2106,7 @@ impl App {
     fn got_disks(&mut self, list: Vec<disks::Disk>, net: Vec<nets::Net>) {
         self.disks = list;
         self.nets = net;
-        if self.health.lock().unwrap().is_empty() {
+        if self.health.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             disks::spawn_health(&self.disks, self.health.clone());
         }
     }
@@ -2110,7 +2123,7 @@ impl App {
             self.disk_load = Some(slot.clone());
             let window = self.main.as_ref().map_or(0, |m| m.hwnd.0 as isize);
             let _ = std::thread::Builder::new().name("discos".into()).spawn(move || {
-                *slot.lock().unwrap() = Some((disks::list(), nets::list()));
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((disks::list(), nets::list()));
                 if window != 0 {
                     unsafe {
                         let _ = InvalidateRect(Some(HWND(window as *mut _)), None, false);
@@ -2162,7 +2175,7 @@ impl App {
                 crate::sys::keepalive::set(if on { self.cfg.snd_keep } else { 0 });
                 if !on {
                     let _ = crate::sys::eq::apply(None);
-                    self.eq_last = None;
+                    self.eq_sync.invalidate();
                 }
             }
             Page::Energy if on => {
@@ -2248,33 +2261,33 @@ impl App {
 
     /// Letras em discos com nota abaixo de Bom.
     pub fn suspect_letters(&self) -> Vec<char> {
-        let h = self.health.lock().unwrap();
+        let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
         let bad = |n: u32| h.get(&n).is_some_and(|v| matches!(v.level, disks::Level::Warn | disks::Level::Risk));
         self.disks.iter().filter(|d| bad(d.number)).flat_map(|d| d.volumes.iter().map(|v| v.letter)).collect()
     }
 
     /// Roda em segundo plano e espera a saúde dos discos para não dar falso "tudo certo".
     pub fn start_audit(&mut self) {
-        *self.audit.lock().unwrap() = None;
+        *self.audit.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let list: Vec<(u32, String, Vec<char>)> =
             self.disks.iter().map(|d| (d.number, d.name.clone(), d.volumes.iter().map(|v| v.letter).collect())).collect();
         let (slot, health) = (self.audit.clone(), self.health.clone());
         let _ = std::thread::Builder::new().name("auditoria".into()).spawn(move || {
             for _ in 0..120 {
-                if health.lock().unwrap().len() >= list.len() {
+                if health.lock().unwrap_or_else(|e| e.into_inner()).len() >= list.len() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
-            let h: Vec<(u32, disks::Health)> = health.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
-            *slot.lock().unwrap() = Some(audit::run(&list, &h));
+            let h: Vec<(u32, disks::Health)> = health.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (*k, v.clone())).collect();
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(audit::run(&list, &h));
         });
     }
 
     pub fn tw_undo(&mut self, id: &str) {
         let rep = tweaks::undo(id, &mut self.tw_journal);
         {
-            let mut run = self.tw_run.lock().unwrap();
+            let mut run = self.tw_run.lock().unwrap_or_else(|e| e.into_inner());
             let what = if id.is_empty() { "Desfazendo tudo" } else { "Desfazendo" };
             run.lines.push(format!("▸ {}  {what}", crate::sys::tools::clock()));
             run.lines.extend(rep.lines.iter().cloned());
@@ -2314,7 +2327,7 @@ impl App {
     /// minimizado ou na bandeja, o programa nunca interrompe.
     fn update_tick(&mut self) {
         use crate::sys::update::{self, Phase};
-        let s = self.upd.lock().unwrap().clone();
+        let s = self.upd.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if self.upd_wait && !matches!(s.phase, Phase::Checking) {
             self.upd_wait = false;
@@ -2360,11 +2373,14 @@ impl App {
     }
 
     pub fn tool_busy(&self) -> bool {
-        self.tool_logs.values().any(|t| t.lock().unwrap().running)
+        self.tool_logs.values().any(|t| t.lock().unwrap_or_else(|e| e.into_inner()).running)
     }
 
     pub fn update_now(&mut self) {
-        let busy = self.tw_run.lock().unwrap().running || self.tool_busy() || self.un_job.lock().unwrap().running || self.rec_start.is_some();
+        let busy = self.tw_run.lock().unwrap_or_else(|e| e.into_inner()).running
+            || self.tool_busy()
+            || self.un_job.lock().unwrap_or_else(|e| e.into_inner()).running
+            || self.rec_start.is_some();
         if busy {
             self.toast.info("Espere a tarefa em andamento terminar.");
         } else if self.installed && !self.elevated {
@@ -2654,6 +2670,9 @@ impl App {
         if !said.is_empty() {
             self.toast.info(&said.join(" · "));
         }
+        if self.on(Page::Volume) {
+            self.eq_tick();
+        }
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -2738,24 +2757,17 @@ impl App {
         if chosen.is_empty() { audio::default_id(false).unwrap_or_default() } else { chosen }
     }
 
-    /// Jogo aberto com perfil de EQ escolhido: o perfil vai para o aparelho dele; fechou, sai.
-    // shortcut: o aparelho é lido quando o jogo abre ou o perfil muda; trocar o padrão do Windows com
-    // o jogo aberto não move o perfil.
-    fn eq_tick(&mut self) {
+    /// Jogo aberto com perfil de EQ escolhido: o perfil vai para o aparelho dele; se a saída padrão
+    /// ou a rota do jogo mudar com o jogo aberto, limpa o aparelho anterior e reaplica no novo.
+    pub(crate) fn eq_tick(&mut self) {
         let game = self.snap.groups.iter().find_map(|g| self.cfg.eq_apps.iter().find(|(e, _)| e.eq_ignore_ascii_case(&g.exe)));
-        let want = match (game, &self.eq_last) {
-            (None, _) => None,
-            // Mesmo perfil já posto: não pergunta o aparelho de novo.
-            (Some((_, p)), Some(Some((g, last)))) if p == last => Some((g.clone(), p.clone())),
-            (Some((exe, p)), _) => Some((crate::sys::eq::guid_of(&self.eq_device(exe)), p.clone())),
-        };
-        if self.eq_last.as_ref() == Some(&want) {
-            return;
-        }
-        if let Err(e) = crate::sys::eq::apply(want.as_ref().filter(|(g, _)| !g.is_empty()).map(|(g, p)| (g.as_str(), p.as_str()))) {
+        let active = game.map(|(exe, prof)| {
+            let chosen = self.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(exe)).map(|a| a.output.as_str()).unwrap_or("");
+            (chosen, prof.as_str())
+        });
+        if let Err(e) = self.eq_sync.sync(active, audio::default_output_seq(), audio::default_output_watched(), || audio::default_id(false)) {
             self.log(&format!("equalizador: {e}"));
         }
-        self.eq_last = Some(want);
     }
 
     /// Programa fixo que abre volta com o volume guardado. O Windows só mostra a sessão de
@@ -2815,7 +2827,7 @@ impl App {
     }
 
     /// Janela da lista, presa à principal. Quem está aberto entra também, mesmo sem atalho no Iniciar.
-    fn show_picker(&mut self) {
+    pub(crate) fn show_picker(&mut self) {
         if let Some(p) = &self.pick_win {
             unsafe {
                 let _ = ShowWindow(p.hwnd, SW_RESTORE);
@@ -2833,7 +2845,7 @@ impl App {
                 open.push((exe, path));
             }
         }
-        *self.pick_list.lock().unwrap() = None;
+        *self.pick_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
         unsafe {
             let inst = GetModuleHandleW(None).unwrap_or_default();
             let title = HSTRING::from(crate::i18n::tr("Adicionar programa").as_ref());
@@ -2854,7 +2866,10 @@ impl App {
                 let _ = DestroyWindow(h);
                 return;
             };
-            let base: ID2D1RenderTarget = rt.cast().unwrap();
+            let Ok(base) = rt.cast::<ID2D1RenderTarget>() else {
+                let _ = DestroyWindow(h);
+                return;
+            };
             let mut ui = UiState::default();
             crate::ui::focus_on(&mut ui, crate::pages::picker::SEARCH);
             self.pick_win = Some(MainWin { hwnd: h, rt, canvas: Canvas::new(base), ui, scale, w: c.right as f32 / scale, h: c.bottom as f32 / scale });
@@ -2888,9 +2903,10 @@ impl App {
         if lost {
             let px = (m.w * m.scale, m.h * m.scale);
             if let Ok(rt) = hwnd_target(m.hwnd, px.0 as u32, px.1 as u32, 96.0 * m.scale) {
-                let base: ID2D1RenderTarget = rt.cast().unwrap();
-                m.canvas = Canvas::new(base);
-                m.rt = rt;
+                if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
+                    m.canvas = Canvas::new(base);
+                    m.rt = rt;
+                }
             }
         }
         let hwnd = m.hwnd;
@@ -2919,19 +2935,19 @@ impl App {
 
     pub fn close_plan(&mut self) {
         self.pw_edit = None;
-        *self.pw_list.lock().unwrap() = None;
+        *self.pw_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.refresh_plans();
     }
 
     pub fn set_plan_value(&mut self, plan: &Plan, index: usize, dc: bool, value: u32) {
         use crate::sys::powerplan;
-        let Some(s) = self.pw_list.lock().unwrap().as_ref().and_then(|l| l.get(index).cloned()) else { return };
+        let Some(s) = self.pw_list.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(index).cloned()) else { return };
         powerplan::backup(&crate::config::data_dir().join("planos"), &plan.id);
         if !powerplan::write(&plan.guid, &s, dc, value, plan.id == self.active_plan) {
             let hint = if self.elevated { "O Windows não aceitou esse valor" } else { "Precisa do Prisma como administrador" };
             return self.toast.info(hint);
         }
-        if let Some(item) = self.pw_list.lock().unwrap().as_mut().and_then(|l| l.get_mut(index)) {
+        if let Some(item) = self.pw_list.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|l| l.get_mut(index)) {
             if dc {
                 item.dc = value;
             } else {
@@ -3237,7 +3253,7 @@ impl App {
     }
 
     fn meter_paint(&mut self) {
-        let info = self.hdr.lock().unwrap().info.clone();
+        let info = self.hdr.lock().unwrap_or_else(|e| e.into_inner()).info.clone();
         let light = info.as_ref().and_then(|i| i.screens.first()).and_then(|s| s.windows.map(|l| (s.mode == 2, l)));
         self.meter.paint(&self.cfg, &self.snap, light);
     }
@@ -3324,7 +3340,7 @@ impl App {
         if !self.search_live() {
             return;
         }
-        if self.cfg.search_drives.is_empty() && self.health.lock().unwrap().len() < self.disks.len() {
+        if self.cfg.search_drives.is_empty() && self.health.lock().unwrap_or_else(|e| e.into_inner()).len() < self.disks.len() {
             return;
         }
         crate::sys::index::set(true, self.search_letters());
@@ -3376,7 +3392,10 @@ impl App {
                 return;
             };
             let s = dpi as f32 / 96.0;
-            let base: ID2D1RenderTarget = rt.cast().unwrap();
+            let Ok(base) = rt.cast::<ID2D1RenderTarget>() else {
+                let _ = DestroyWindow(hw);
+                return;
+            };
             let mut ui = UiState::default();
             crate::ui::focus_on(&mut ui, POP_SEARCH);
             self.find_win = Some(MainWin { hwnd: hw, rt, canvas: Canvas::new(base), ui, scale: s, w: c.right as f32 / s, h: c.bottom as f32 / s });
@@ -3436,9 +3455,10 @@ impl App {
         if lost {
             let px = (m.w * m.scale, m.h * m.scale);
             if let Ok(rt) = hwnd_target(m.hwnd, px.0 as u32, px.1 as u32, 96.0 * m.scale) {
-                let base: ID2D1RenderTarget = rt.cast().unwrap();
-                m.canvas = Canvas::new(base);
-                m.rt = rt;
+                if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
+                    m.canvas = Canvas::new(base);
+                    m.rt = rt;
+                }
             }
         }
         let hwnd = m.hwnd;
@@ -3588,6 +3608,16 @@ impl App {
                     self.page = Page::Adjust;
                     self.adj_tab = 1;
                 }
+                Some("adjust-export") => {
+                    self.page = Page::Adjust;
+                    self.adj_tab = 2;
+                }
+                #[cfg(debug_assertions)]
+                Some("adjust-export-preview") => {
+                    self.page = Page::Adjust;
+                    self.adj_tab = 2;
+                    self.cfg_ui.fill_test_preview(&mut self.cfg);
+                }
                 Some("welcome-funcs") => {
                     self.welcome = Some(crate::pages::welcome::Choices { funcs: true, ..crate::pages::welcome::Choices::new() })
                 }
@@ -3707,7 +3737,7 @@ impl App {
 
     pub fn close_picker(&mut self) {
         self.pick_for = None;
-        *self.pick_list.lock().unwrap() = None;
+        *self.pick_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.invalidate();
     }
 
@@ -3913,7 +3943,7 @@ impl App {
     }
 
     fn on_tick(&mut self) {
-        self.snap = self.shared.lock().unwrap().clone();
+        self.snap = self.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
         #[cfg(debug_assertions)]
         self.test_shot_tick();
         crate::sys::cmds::term_tick();
@@ -4438,23 +4468,23 @@ impl App {
         }
         match self.page {
             Page::Volume => self.sessions = audio::sessions(),
-            Page::Hdr if opened || self.hdr.lock().unwrap().stale() => self.load_hdr(),
+            Page::Hdr if opened || self.hdr.lock().unwrap_or_else(|e| e.into_inner()).stale() => self.load_hdr(),
             Page::Optimize => self.refresh_candidates(),
             Page::Fullscreen => self.refresh_windows(),
             Page::Games if opened => crate::pages::games::refresh(),
             Page::Energy => self.active_plan = power::active().unwrap_or_default(),
             Page::Tweaks => {
                 self.load_disks();
-                if self.audit.lock().unwrap().is_none() {
+                if self.audit.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                     self.start_audit();
                 }
                 if self.tw_apps.is_empty() {
-                    if let Some(v) = self.tw_apps_slot.lock().unwrap().take() {
+                    if let Some(v) = self.tw_apps_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         self.tw_apps = v;
                     } else {
                         let slot = self.tw_apps_slot.clone();
                         let _ = std::thread::Builder::new().name("apps".into()).spawn(move || {
-                            *slot.lock().unwrap() = Some(tweaks::installed_apps());
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tweaks::installed_apps());
                         });
                     }
                 }
@@ -4493,7 +4523,8 @@ impl App {
         }
         let fast = matches!(self.page, Page::Storage | Page::Tools | Page::Tweaks)
             || self.scan_progress.running.load(Ordering::Relaxed)
-            || self.un_job.lock().unwrap().running;
+            || self.scan_del.running.load(Ordering::Relaxed)
+            || self.un_job.lock().unwrap_or_else(|e| e.into_inner()).running;
         monitor::FAST.store(fast && self.main.is_some(), Ordering::Relaxed);
         let detail = matches!(self.page, Page::Monitor | Page::Optimize);
         monitor::DETAIL.store(detail && self.main.is_some(), Ordering::Relaxed);
@@ -4560,9 +4591,9 @@ impl App {
                     Some(i) => {
                         self.scan_drive = i;
                         self.scan_goto = Some(dir.to_string());
-                        let same = self.scan.lock().unwrap().as_ref().is_some_and(|s| s.drive == c);
+                        let same = self.scan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.drive == c);
                         if !same && !self.scan_progress.running.load(Ordering::Relaxed) {
-                            *self.scan.lock().unwrap() = None;
+                            *self.scan.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             self.scan_at = None;
                             self.scan_sel = None;
                             mft::start(c, self.scan_progress.clone(), self.scan.clone());
@@ -4615,7 +4646,7 @@ impl App {
         }
         unsafe {
             let inst = GetModuleHandleW(None).unwrap_or_default();
-            let h = CreateWindowExW(
+            let Ok(h) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("PrismaMain"),
                 w!("Prisma"),
@@ -4628,8 +4659,9 @@ impl App {
                 None,
                 Some(inst.into()),
                 None,
-            )
-            .expect("janela principal");
+            ) else {
+                return;
+            };
             crate::sys::nav::set_window(h.0 as isize);
             dark_caption(h);
             let dpi = GetDpiForWindow(h);
@@ -4642,8 +4674,14 @@ impl App {
             let _ = SetWindowPos(h, None, x, y, ww, wh, SWP_NOZORDER | SWP_FRAMECHANGED);
             let mut c = RECT::default();
             let _ = GetClientRect(h, &mut c);
-            let rt = hwnd_target(h, c.right as u32, c.bottom as u32, dpi as f32).expect("alvo de desenho");
-            let base: ID2D1RenderTarget = rt.cast().unwrap();
+            let Ok(rt) = hwnd_target(h, c.right as u32, c.bottom as u32, dpi as f32) else {
+                let _ = DestroyWindow(h);
+                return;
+            };
+            let Ok(base) = rt.cast::<ID2D1RenderTarget>() else {
+                let _ = DestroyWindow(h);
+                return;
+            };
             self.main = Some(MainWin {
                 hwnd: h,
                 rt,
@@ -4697,9 +4735,10 @@ impl App {
             let dpi = 96.0 * m.scale;
             let px = D2D_SIZE_U { width: (m.w * m.scale) as u32, height: (m.h * m.scale) as u32 };
             if let Ok(rt) = hwnd_target(m.hwnd, px.width, px.height, dpi) {
-                let base: ID2D1RenderTarget = rt.cast().unwrap();
-                m.canvas = Canvas::new(base);
-                m.rt = rt;
+                if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
+                    m.canvas = Canvas::new(base);
+                    m.rt = rt;
+                }
             }
         }
         self.pause_hotkeys(m.ui.capturing != 0);
@@ -4757,7 +4796,7 @@ impl App {
 
     fn tray_menu(&mut self) {
         unsafe {
-            let menu = CreatePopupMenu().unwrap();
+            let Ok(menu) = CreatePopupMenu() else { return };
             let item = |s: &str| HSTRING::from(crate::i18n::tr(s).as_ref());
             let _ = AppendMenuW(menu, MF_STRING, TRAY_OPEN as usize, &item("Abrir o Prisma"));
             if self.on(Page::Widget) {
@@ -4928,385 +4967,6 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             });
             LRESULT(0)
         }
-        WM_PICK_SND => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    a.cfg.snd_entry(&procs::exe_name(&path), &path);
-                    a.cfg.save();
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_REPORT_PHOTO => {
-            if let Some(path) = capture::choose_file(h, "Imagens", w!("*.png;*.jpg;*.jpeg;*.bmp;*.webp")) {
-                with(|a| {
-                    match capture::load_image(&path) {
-                        Some((w, h, px)) => a.report.photo = Some(crate::report::Photo::new(w, h, px)),
-                        None => a.toast.info("Não consegui abrir essa imagem"),
-                    }
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_REPORT_DONE => {
-            with(|a| a.invalidate());
-            LRESULT(0)
-        }
-        WM_POW_IN => {
-            if let Some(path) = capture::choose_file(h, "Planos de energia", w!("*.pow")) {
-                with(|a| {
-                    let done = crate::sys::powerplan::import(&path).is_some();
-                    a.refresh_plans();
-                    a.toast.info(if done { "Plano importado" } else { "Não consegui importar esse arquivo" });
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_POW_OUT => {
-            let plan = APP.with(|a| a.borrow().as_ref().and_then(|a| a.plans.iter().find(|p| p.id == a.pw_sel).cloned()));
-            if let Some(plan) = plan {
-                if let Some(path) = capture::save_file(h, "Planos de energia", w!("*.pow"), w!("pow"), &plan.name) {
-                    let done = crate::sys::powerplan::export(&path, &plan.id);
-                    with(|a| {
-                        let failed = if a.elevated { "Não consegui exportar o plano" } else { "Precisa do Prisma como administrador" };
-                        a.toast.info(if done { "Plano exportado" } else { failed });
-                    });
-                }
-            }
-            LRESULT(0)
-        }
-        WM_PICK_WIN => {
-            with(|a| a.show_picker());
-            LRESULT(0)
-        }
-        WM_PICK_METER => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    a.add_meter_game(&procs::exe_name(&path), &path);
-                    a.cfg.save();
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_GAME => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    let exe = procs::exe_name(&path);
-                    if !a.cfg.hdr_games.iter().any(|g| g.exe.eq_ignore_ascii_case(&exe)) {
-                        a.cfg.hdr_games.push(crate::config::HdrGame { exe, path, ..Default::default() });
-                    }
-                    a.cfg.save();
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PAD_OUT => {
-            let p = APP.with(|a| a.borrow().as_ref().and_then(crate::pages::pad_profiles::current));
-            if let Some(p) = p {
-                if let Some(path) = capture::save_file(h, "Perfis de controle", w!("*.txt"), w!("txt"), &p.name) {
-                    let done = std::fs::write(&path, p.to_text()).is_ok();
-                    with(|a| a.toast.info(if done { "Perfil exportado" } else { "Não consegui exportar o perfil" }));
-                }
-            }
-            LRESULT(0)
-        }
-        WM_EQ_OUT => {
-            if let Some((name, p)) = APP.with(|a| a.borrow().as_ref().and_then(crate::pages::equalizer::current)) {
-                if let Some(path) = capture::save_file(h, "Perfis de equalizador", w!("*.txt"), w!("txt"), &name) {
-                    let done = std::fs::write(&path, p.to_text()).is_ok();
-                    with(|a| a.toast.info(if done { "Perfil exportado" } else { "Não consegui exportar o perfil" }));
-                }
-            }
-            LRESULT(0)
-        }
-        WM_EQ_IN => {
-            if let Some(path) = capture::choose_file(h, "Perfis de equalizador", w!("*.txt")) {
-                // Arquivo de fora: tamanho limitado; o que não deu para ler fica de fora e é contado.
-                let path = std::path::PathBuf::from(path);
-                let r = crate::sys::eq::import_file(&path);
-                let file = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                with(|a| {
-                    match r {
-                        Ok((p, skipped)) => crate::pages::equalizer::imported(a, &file, p, skipped.len()),
-                        Err(_) => a.toast.info("Não consegui ler esse arquivo"),
-                    }
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_EQ_DONE => {
-            with(|a| {
-                crate::pages::equalizer::job_done(a, w.0 == 1);
-                a.invalidate();
-            });
-            LRESULT(0)
-        }
-        WM_PAD_IN => {
-            if let Some(path) = capture::choose_file(h, "Perfis de controle", w!("*.txt")) {
-                // Arquivo de fora: tamanho limitado e tudo conferido pelo `parse`.
-                let p = std::fs::metadata(&path)
-                    .ok()
-                    .filter(|m| m.len() <= 256 * 1024)
-                    .and_then(|_| std::fs::read_to_string(&path).ok())
-                    .and_then(|t| crate::sys::remap::Profile::parse(&t));
-                with(|a| {
-                    match p {
-                        Some(p) => crate::pages::pad_profiles::imported(a, p),
-                        None => a.toast.info("Esse arquivo não é um perfil de controle do Prisma"),
-                    }
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PASTE_KEY => {
-            // Pasta que não é do disco (dentro de um .zip, Este Computador): o Ctrl+V volta para o
-            // Explorer, que cola do jeito dele. O gancho deixa passar teclas enviadas por programa.
-            match crate::sys::copy::explorer_folder(HWND(l.0 as *mut _)) {
-                Some(dir) => {
-                    if let Ok(ch) = std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg(format!("--paste={}", dir.display())).spawn() {
-                        let _ = unsafe { AllowSetForegroundWindow(ch.id()) };
-                    }
-                }
-                None => crate::sys::copy::send_paste(),
-            }
-            LRESULT(0)
-        }
-        WM_DEL_KEY => {
-            // Lixeira, biblioteca, dentro de um .zip, celular ou nada escolhido: o Shift+Del volta
-            // para o Explorer. Os caminhos vão pela entrada do processo, que nenhum outro programa troca.
-            match crate::sys::copy::explorer_selection(HWND(l.0 as *mut _)) {
-                Some(items) => {
-                    use std::io::Write;
-                    let ch = std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg("--erase").stdin(std::process::Stdio::piped()).spawn();
-                    if let Ok(mut ch) = ch {
-                        let _ = unsafe { AllowSetForegroundWindow(ch.id()) };
-                        let list: String = items.iter().map(|p| format!("{}\n", p.display())).collect();
-                        if let Some(mut pipe) = ch.stdin.take() {
-                            let _ = pipe.write_all(list.as_bytes());
-                        }
-                    }
-                }
-                None => crate::sys::copy::send_keys(VK_SHIFT, VK_DELETE),
-            }
-            LRESULT(0)
-        }
-        WM_PICK_BACKUP => {
-            let path = if w.0 == crate::pages::backup::PICK_CLIENT {
-                capture::choose_file(h, "JSON", w!("*.json"))
-            } else {
-                capture::choose_folder(h)
-            };
-            if let Some(path) = path {
-                with(|a| {
-                    crate::pages::backup::picked(a, w.0, &path);
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_REMINDER => {
-            if let Some(path) = capture::choose_program(h) {
-                with(|a| {
-                    crate::pages::reminders::picked_exe(a, &path);
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_REMINDERS_WAKE => {
-            with(|a| {
-                crate::reminders::notify::drain_closed();
-                if a.on(Page::Reminders) {
-                    crate::reminders::tick(&mut a.toast);
-                }
-                crate::reminders::notify::drain_closed();
-                if a.page == Page::Reminders {
-                    a.invalidate();
-                }
-            });
-            LRESULT(0)
-        }
-        WM_FILES_WAKE => {
-            crate::link::files_changed();
-            with(|a| {
-                if a.page == Page::Share && a.main.is_some() {
-                    a.invalidate();
-                }
-            });
-            LRESULT(0)
-        }
-        WM_PICK_FILES => {
-            let paths = match w.0 {
-                0 => capture::choose_many(h, false),
-                1 => capture::choose_many(h, true),
-                _ => capture::choose_folder(h).into_iter().collect(),
-            };
-            if !paths.is_empty() {
-                with(|a| {
-                    crate::pages::share::files_picked(a, w.0, paths);
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_COPY => {
-            let paths = match w.0 {
-                0 => capture::choose_many(h, false),
-                1 => capture::choose_many(h, true),
-                _ => capture::choose_folder(h).into_iter().collect(),
-            };
-            if !paths.is_empty() {
-                with(|a| {
-                    crate::pages::copies::picked(a, w.0, paths);
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_SHADER => {
-            use crate::pages::shaders as shd;
-            let path = match w.0 {
-                shd::PICK_EXE => capture::choose_exe(h),
-                shd::PICK_IMAGE => capture::choose_file(h, "Imagens", w!("*.png;*.jpg;*.jpeg;*.bmp")),
-                _ => capture::choose_file(h, "Presets de shader", w!("*.slangp")),
-            };
-            if let Some(path) = path {
-                with(|a| {
-                    shd::picked(a, w.0, path);
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_GAMES => {
-            use crate::pages::games as gp;
-            match w.0 {
-                gp::ADD => {
-                    if let Some(path) = capture::choose_file(h, "Programas", w!("*.exe;*.dll")) {
-                        with(|a| gp::added(a, &path));
-                    }
-                }
-                gp::SCAN => {
-                    if let Some(dir) = capture::choose_folder(h) {
-                        with(|a| crate::games::start_scan(dir.into(), a.hub.0 as isize));
-                    }
-                }
-                _ => {}
-            }
-            with(|a| a.invalidate());
-            LRESULT(0)
-        }
-        WM_PICK_RUN => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    crate::pages::shortcuts::set_program(a, w.0, &path);
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_RADIAL => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    crate::pages::controllers::set_radial_program(a, w.0.min(crate::sys::radial::ALL - 1), &path);
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_PAD => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    if w.0 == 1 {
-                        crate::pages::pad_profiles::set_game(a, &path);
-                    } else {
-                        crate::pages::pad_profiles::set_program(a, &path);
-                    }
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_NV => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    crate::pages::nvidia::add_game(a, &procs::exe_name(&path));
-                    a.cfg.save();
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_FS => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    a.cfg.fs_note(&procs::exe_name(&path), &path);
-                    a.cfg.save();
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK if w.0 == 1 => {
-            if let Some(path) = capture::choose_exe(h) {
-                with(|a| {
-                    if autostart::add(&path) {
-                        a.log(&format!("inicialização adicionou {path}"));
-                        a.boot_items = autostart::list();
-                        a.sort_boot(a.boot_sort);
-                        a.invalidate();
-                    }
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK if w.0 >= 2 => {
-            if let Some(dir) = capture::choose_folder(h) {
-                with(|a| {
-                    if w.0 == 2 {
-                        a.tool_src = dir;
-                    } else {
-                        a.tool_dst = dir;
-                    }
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK_MODS => {
-            // Pelo nome: com a janela de pastas aberta a lista ainda pode mudar e o índice apontar para outro jogo.
-            let exe = with(|a| a.cfg.hdr_games.get(w.0).map(|g| g.exe.clone())).flatten();
-            if let Some((exe, dir)) = exe.zip(capture::choose_folder(h)) {
-                with(|a| {
-                    let i = a.cfg.hdr_games.iter().position(|g| g.exe == exe);
-                    if let Some(i) = i.filter(|_| crate::sys::inject::put_native(&dir)) {
-                        a.cfg.hdr_games[i].mods = dir;
-                        a.cfg.save();
-                    } else {
-                        a.toast.info("Não consegui gravar o gancho nessa pasta.");
-                    }
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
-        WM_PICK => {
-            if let Some(dir) = capture::choose_folder(h) {
-                with(|a| {
-                    a.cfg.cap_dir = dir;
-                    a.cfg.save();
-                    a.invalidate();
-                });
-            }
-            LRESULT(0)
-        }
         WM_TRAY => {
             match l.0 as u32 {
                 WM_LBUTTONUP => {
@@ -5319,7 +4979,7 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             LRESULT(0)
         }
-        _ => DefWindowProcW(h, m, w, l),
+        _ => crate::app_dialogs::handle(h, m, w, l).unwrap_or_else(|| DefWindowProcW(h, m, w, l)),
     }
 }
 
@@ -5831,7 +5491,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 a.nets = Vec::new();
                 a.disk_load = None;
                 a.scan_progress.cancel.store(true, Ordering::Relaxed);
-                *a.scan.lock().unwrap() = None;
+                *a.scan.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 a.scan_at = None;
                 a.boot_items = Vec::new();
                 a.services = Vec::new();
@@ -5868,7 +5528,7 @@ fn centered(wa: RECT, want_w: i32, want_h: i32, margin: i32) -> (i32, i32, i32, 
 
 /// O resultado de uma leitura em segundo plano, se já chegou; ao pegar, a leitura deixa de existir.
 fn take_ready<T>(load: &mut Option<Arc<Mutex<Option<T>>>>) -> Option<T> {
-    let got = load.as_ref()?.lock().unwrap().take();
+    let got = load.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).take();
     if got.is_some() {
         *load = None;
     }

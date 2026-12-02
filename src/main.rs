@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod app_dialogs;
 mod backup;
 mod capture;
+mod cfg_bundle;
 mod config;
 mod games;
 mod crash;

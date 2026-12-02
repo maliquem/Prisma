@@ -881,6 +881,28 @@ fn scan_walk(drive: char, p: &Progress) -> Scan {
     s
 }
 
+#[cfg(test)]
+pub fn scan_dir_for_test(root: &std::path::Path) -> Scan {
+    let p = Progress::default();
+    let Walked { nodes, names, .. } = walk(root.to_path_buf(), &p);
+    let mut s = Scan {
+        drive: 'C',
+        nodes,
+        root: 0,
+        names,
+        first: Vec::new(),
+        list: Vec::new(),
+        types: Vec::new(),
+        files: 0,
+        elapsed: Duration::ZERO,
+        used_mft: false,
+        largest: Vec::new(),
+        version: next_version(),
+    };
+    s.finish();
+    s
+}
+
 pub type Slot = Arc<Mutex<Option<Scan>>>;
 
 pub fn start(drive: char, p: Arc<Progress>, slot: Slot) {

@@ -926,7 +926,7 @@ impl Config {
         c
     }
 
-    fn parse_lines(&mut self, text: &str) -> bool {
+    pub(crate) fn parse_lines(&mut self, text: &str) -> bool {
         let c = self;
         let mut power_seen = false;
         for line in text.lines() {
@@ -1169,7 +1169,7 @@ impl Config {
     }
 
     /// O config.ini como `save` grava.
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let mut s = String::new();
         let hk = |s: &mut String, k: &str, h: Hotkey| {
             let _ = writeln!(s, "{k}={},{}", h.mods, h.vk);
@@ -1392,7 +1392,9 @@ impl Config {
             return;
         }
         let path = config_path();
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
         // Antivírus, backup ou OneDrive podem segurar o arquivo por um instante: tenta como o read_text.
         let mut tries = 0;
         while let Err(e) = write_safe(&path, &s) {
@@ -1419,8 +1421,9 @@ impl Config {
             }
             return &mut self.snd_apps[i];
         }
+        let i = self.snd_apps.len();
         self.snd_apps.push(SndApp { exe: exe.to_string(), path: path.to_string(), volume: -1, ..Default::default() });
-        self.snd_apps.last_mut().unwrap()
+        &mut self.snd_apps[i]
     }
 
     pub fn fs_auto(&self, exe: &str) -> bool {
@@ -1547,8 +1550,9 @@ impl Config {
         if let Some(i) = self.profiles.iter().position(|p| p.exe.eq_ignore_ascii_case(exe)) {
             return &mut self.profiles[i];
         }
+        let i = self.profiles.len();
         self.profiles.push(Profile { exe: exe.into(), volume: -1, ..Default::default() });
-        self.profiles.last_mut().unwrap()
+        &mut self.profiles[i]
     }
 
     pub fn profile(&self, exe: &str) -> Option<&Profile> {

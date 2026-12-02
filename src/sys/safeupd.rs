@@ -525,20 +525,20 @@ pub fn chosen(mask: u8, keys: [&str; 4]) -> Vec<(Ai, String)> {
         .collect()
 }
 
+/// As IAs marcadas na `Config` que têm chave, na ordem de `ALL`.
+pub fn keys_of(cfg: &crate::config::Config) -> Vec<(Ai, String)> {
+    chosen(cfg.safe_ais, [&cfg.safe_key, &cfg.safe_ds_key, &cfg.safe_claude_key, &cfg.safe_gpt_key])
+}
+
 /// Pergunta a uma IA; `search` liga a busca na web. Devolve o texto e as páginas que ela leu. A chave
 /// vai só no cabeçalho, nunca no log nem no endereço.
-fn ask(ai: Ai, key: &str, prompt: &str, search: bool) -> Result<(String, Vec<String>), String> {
+pub fn ask(ai: Ai, key: &str, prompt: &str, search: bool) -> Result<(String, Vec<String>), String> {
     match ai {
         Ai::Gemini => gemini(key, prompt, search),
         Ai::DeepSeek => deepseek(key, prompt, search),
         Ai::Claude => claude(key, prompt, search),
         Ai::ChatGpt => chatgpt(key, prompt, search),
     }
-}
-
-/// Uma pergunta ao Gemini com a busca do Google, para quem não é desta página (a aba Jogos).
-pub fn ask_gemini(key: &str, prompt: &str) -> Result<String, String> {
-    gemini(key, prompt, true).map(|r| r.0)
 }
 
 fn gemini(key: &str, prompt: &str, search: bool) -> Result<(String, Vec<String>), String> {
