@@ -416,7 +416,7 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
     (Page::Tweaks, "Ajustes do Windows", ICON_TW, "Só o que tem efeito comprovado. Tudo pode ser desfeito."),
     (Page::Tools, "Ferramentas", ICON_TOOL, "O que o Windows esconde em linha de comando, com resultado em português."),
     (Page::Copies, "Cópias", ICON_COPY, "Cópias com pausa e conferência, e listas para rodar na hora marcada."),
-    (Page::Backup, "Backup", ICON_CLOUD, "Envia as pastas que você escolher para o seu Google Drive."),
+    (Page::Backup, "Backup", ICON_CLOUD, "Envia as pastas e arquivos que você escolher para o seu Google Drive."),
     (Page::Updates, "Atualizações", ICON_UPD, "Avisa quando sai driver da NVIDIA ou atualização do Windows e diz se vale instalar."),
     (Page::Optimize, "Otimizar", ICON_OPT, "Fecha programas parados antes de jogar. Nada é fechado sem você confirmar."),
     (Page::Energy, "Energia", ICON_POW, "Troca o plano de energia sozinho entre repouso, carga alta e jogo."),

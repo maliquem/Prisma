@@ -138,10 +138,14 @@ impl Index {
             } else if !c.gone && !by_id.contains_key(&c.id) {
                 if let Some(p) = c.parents.iter().find_map(|p| dir_of.get(p)) {
                     let fixed = plan::fix_name(&c.item.name);
-                    if only_file.is_some_and(|name| !p.is_empty() || !fixed.eq_ignore_ascii_case(name)) {
-                        continue;
-                    }
-                    let rel = plan::join(p, &fixed);
+                    let rel = if let Some(name) = only_file {
+                        if !p.is_empty() || !fixed.eq_ignore_ascii_case(name) {
+                            continue;
+                        }
+                        name.to_string()
+                    } else {
+                        plan::join(p, &fixed)
+                    };
                     match self.files.get(&rel) {
                         None => {}
                         Some(e) if e.gone => {}
@@ -250,5 +254,11 @@ mod tests {
         assert!(!ix.dirs.contains_key("OutraPasta"));
         assert!(!ix.files.contains_key("outro.txt"));
         assert_eq!(ix.files["contrato.pdf"].rsha, "bbb");
+
+        // Diferença de maiúsculas no Drive grava pela capitalização local (`name`) sem duplicar.
+        let mut fresh = Index::default();
+        fresh.dirs.insert(String::new(), "pc".into());
+        assert!(fresh.apply_for(&[file("C2", "pc", "CONTRATO.PDF", "cc")], Some("contrato.pdf")));
+        assert!(fresh.files.contains_key("contrato.pdf") && !fresh.files.contains_key("CONTRATO.PDF"));
     }
 }

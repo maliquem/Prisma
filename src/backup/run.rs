@@ -919,7 +919,9 @@ impl Engine {
             for r in pv.list(base)? {
                 if !r.dir {
                     let path = plan::fix_name(&r.name);
-                    if known_ids.contains(&r.id) || path.eq_ignore_ascii_case(&w.f.name) {
+                    if path.eq_ignore_ascii_case(&w.f.name) {
+                        remote.insert(r.id.clone(), (w.f.name.clone(), r));
+                    } else if known_ids.contains(&r.id) {
                         remote.insert(r.id.clone(), (path, r));
                     }
                 }
@@ -1006,8 +1008,13 @@ impl Engine {
         });
         match res {
             Ok((size, sha)) => {
-                let mtime = scan::stat(&path).map_or(0, |s| s.1);
-                w.ix.lock().unwrap().files.insert(g.rel.clone(), Entry { size, mtime, sha, id: g.id.clone(), ..Default::default() });
+                if w.f.is_file && !g.rel.eq_ignore_ascii_case(&w.f.name) {
+                    // Cópia de conflito já salva na pasta-mãe: não entra como rastreada por `scan_file`.
+                    w.ix.lock().unwrap().files.remove(&g.rel);
+                } else {
+                    let mtime = scan::stat(&path).map_or(0, |s| s.1);
+                    w.ix.lock().unwrap().files.insert(g.rel.clone(), Entry { size, mtime, sha, id: g.id.clone(), ..Default::default() });
+                }
                 self.stats.lock().unwrap().downloaded += 1;
                 finish(size);
             }
@@ -1638,6 +1645,37 @@ mod tests {
         assert_eq!(fake.find("unico.txt").id, drive_id);
         let stored = fake.items.lock().unwrap().iter().find(|i| i.1.id == drive_id).unwrap().2.clone();
         assert_eq!(stored, b"v2 maior");
+
+        // Fase 2 em arquivo único: conflito baixa a cópia na pasta-mãe e NÃO entra em laço nas rodadas seguintes.
+        {
+            let mut list = e.folders.lock().unwrap();
+            list[1].rules = Rules { new: true, changed: true, del_remote: true, del_local: false, download: true };
+        }
+        fake.edit("unico.txt", b"versao do drive");
+        std::fs::write(&f1, b"versao local em conflito").unwrap();
+        let s = e.round(Some(&fake), false, Some(&only));
+        assert_eq!((s.conflicts, s.downloaded, s.files), (1, 1, 1), "{s:?}");
+        assert!(std::fs::read_dir(&avulsos).unwrap().flatten().any(|d| d.file_name().to_string_lossy().contains("(conflito")));
+        let s = e.round(Some(&fake), false, Some(&only));
+        assert_eq!((s.downloaded, s.trashed_drive, s.files), (0, 0, 0), "{s:?}");
+
+        // `reconcile` com diferença de maiúsculas no Drive adota a chave local sem duplicar envio.
+        {
+            let mut it = fake.items.lock().unwrap();
+            let entry = it.iter_mut().find(|i| !i.1.dir && i.1.name == "unico.txt").unwrap();
+            entry.1.name = "UNICO.TXT".into();
+            entry.2 = b"versao local em conflito".to_vec();
+            entry.1.size = entry.2.len() as u64;
+            entry.1.sha256 = hex(&crate::sys::Sha::digest(&entry.2).unwrap());
+        }
+        let _ = std::fs::remove_file(e.idx_path(2));
+        let _ = std::fs::remove_file(e.dir.join(CURSOR));
+        let s = e.round(Some(&fake), true, Some(&only));
+        assert_eq!((s.files, s.errors.len()), (0, 0), "{s:?}");
+        let view2 = e.view(2).unwrap();
+        assert_eq!(view2.items.len(), 1);
+        assert_eq!(view2.items[0].rel, "unico.txt");
+        assert_eq!(view2.items[0].status, Status::Both);
 
         let _ = std::fs::remove_dir_all(&base);
     }

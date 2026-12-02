@@ -169,11 +169,15 @@ pub fn reload_folders() {
     engine().load_folders();
 }
 
+/// `child` é `parent` ou fica dentro dela (sem diferença de maiúsculas).
+pub fn inside_path(child: &Path, parent: &Path) -> bool {
+    let low = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    low(child).starts_with(&low(parent))
+}
+
 /// Uma é a outra, ou está dentro dela (a tela recusa antes de abrir a árvore).
 pub fn same_or_inside(a: &Path, b: &Path) -> bool {
-    let low = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    let (a, b) = (low(a), low(b));
-    a.starts_with(&b) || b.starts_with(&a)
+    inside_path(a, b) || inside_path(b, a)
 }
 
 fn unique_name(list: &[Folder], root: &Path, is_file: bool) -> String {

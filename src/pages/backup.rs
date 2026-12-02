@@ -198,25 +198,48 @@ pub fn picked_files(app: &mut App, paths: &[String]) {
     app.bk.stale();
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ExplorerHit {
+    RunFile(u32),
+    RunFolder(u32),
+    ConflictFile(u32),
+    None,
+}
+
+fn classify_explorer(folders: &[Folder], path: &Path, is_dir: bool) -> ExplorerHit {
+    for f in folders {
+        if backup::inside_path(path, &f.root) {
+            return if f.is_file { ExplorerHit::RunFile(f.id) } else { ExplorerHit::RunFolder(f.id) };
+        }
+        if is_dir && f.is_file && backup::inside_path(&f.root, path) {
+            return ExplorerHit::ConflictFile(f.id);
+        }
+    }
+    ExplorerHit::None
+}
+
 /// Chamado pelo menu do botão direito do Explorer ("Subir para o Drive") em arquivo ou pasta.
 pub fn open_from_explorer(app: &mut App, raw: &str) {
     app.bk.tree = None;
     app.bk.removal = None;
     app.bk.tab = 0;
     let path = Path::new(raw);
-    if let Some(hit) = backup::folders().into_iter().find(|f| backup::same_or_inside(&f.root, path)) {
-        app.bk.sel = hit.id;
-        if hit.is_file && path.is_file() {
-            backup::run_folder(hit.id);
+    match classify_explorer(&backup::folders(), path, path.is_dir()) {
+        ExplorerHit::RunFile(id) => {
+            app.bk.sel = id;
+            backup::run_folder(id);
             app.toast.info("Este arquivo já está no backup — enviando agora");
-        } else if !hit.is_file {
-            backup::run_folder(hit.id);
+        }
+        ExplorerHit::RunFolder(id) => {
+            app.bk.sel = id;
+            backup::run_folder(id);
             app.toast.info("Este item já está no backup — conferindo agora");
-        } else {
+        }
+        ExplorerHit::ConflictFile(id) => {
+            app.bk.sel = id;
             app.toast.info("Já existe um arquivo dessa pasta no backup");
         }
-    } else if path.is_file() {
-        match backup::add_file(path) {
+        ExplorerHit::None if path.is_file() => match backup::add_file(path) {
             Ok(id) => {
                 app.bk.sel = id;
                 app.toast.info(if backup::logged_in() {
@@ -226,9 +249,8 @@ pub fn open_from_explorer(app: &mut App, raw: &str) {
                 });
             }
             Err(why) => app.toast.info(why),
-        }
-    } else {
-        match backup::add(path) {
+        },
+        ExplorerHit::None => match backup::add(path) {
             Ok(id) => {
                 app.bk.sel = id;
                 app.toast.info(if backup::logged_in() {
@@ -238,7 +260,7 @@ pub fn open_from_explorer(app: &mut App, raw: &str) {
                 });
             }
             Err(why) => app.toast.info(why),
-        }
+        },
     }
     app.bk.stale();
 }
@@ -347,7 +369,11 @@ fn removal(ui: &mut Ui, app: &mut App, a: Rect) {
     let empty: [Vec<String>; 2] = Default::default();
     let (drive, pc) = sim.map_or((&empty[0], &empty[1]), |s| (&s.trash_drive, &s.trash_pc));
     let note = if folder.absent {
-        Some("A pasta ou o disco não está aqui. Nada é feito com ela até voltar.")
+        Some(if folder.is_file {
+            "O arquivo ou o disco não está aqui. Nada é feito com ele até voltar."
+        } else {
+            "A pasta ou o disco não está aqui. Nada é feito com ela até voltar."
+        })
     } else if busy {
         Some("Simulando…")
     } else if sim.is_none() {
@@ -581,7 +607,7 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
         } else if app.bk.held(f.id).is_some() {
             (tr("Esperando a sua resposta").into_owned(), WARN)
         } else if !f.scanned {
-            (tr("Ainda não conferida").into_owned(), MUTED)
+            (tr(if f.is_file { "Ainda não conferido" } else { "Ainda não conferida" }).into_owned(), MUTED)
         } else if f.pending > 0 {
             (tr(&format!("Pendentes: {}", f.pending)).into_owned(), ACCENT)
         } else {
@@ -680,7 +706,11 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
                 "A pasta ou o disco não está aqui. Nada é feito com ela até voltar."
             }
         } else if !f.scanned {
-            "O estado aparece depois da primeira conferência da pasta."
+            if f.is_file {
+                "O estado aparece depois da primeira conferência do arquivo."
+            } else {
+                "O estado aparece depois da primeira conferência da pasta."
+            }
         } else {
             "Nenhum arquivo aqui."
         };
@@ -1357,5 +1387,30 @@ mod tests {
         assert_eq!(pattern("  *.iso ", &[]), Ok("*.iso".into()));
         assert!(pattern("a\\b", &[]).is_err() && pattern(" ", &[]).is_err());
         assert!(pattern("Thumbs.DB", &["thumbs.db".into()]).is_err());
+    }
+
+    #[test]
+    fn classifica_caminho_do_explorer() {
+        let f = |id, root: &str, is_file| Folder {
+            id,
+            root: root.into(),
+            name: String::new(),
+            rules: Rules::default(),
+            excl: vec![],
+            sched: Schedule::OnChange,
+            last: 0,
+            is_file,
+        };
+        let list = vec![
+            f(1, r"C:\Users\Ana\Docs\Sub", false),
+            f(2, r"D:\Notas\recibo.pdf", true),
+        ];
+        assert_eq!(classify_explorer(&list, Path::new(r"C:\Users\Ana\Docs\Sub"), true), ExplorerHit::RunFolder(1));
+        assert_eq!(classify_explorer(&list, Path::new(r"C:\Users\Ana\Docs\Sub\a.txt"), false), ExplorerHit::RunFolder(1));
+        assert_eq!(classify_explorer(&list, Path::new(r"D:\Notas\recibo.pdf"), false), ExplorerHit::RunFile(2));
+        // Clicar na pasta-mãe de uma subpasta no backup não roda a subpasta nem finge que a pasta inteira está protegida.
+        assert_eq!(classify_explorer(&list, Path::new(r"C:\Users\Ana\Docs"), true), ExplorerHit::None);
+        // Pasta-mãe de um arquivo avulso avisa o conflito nele.
+        assert_eq!(classify_explorer(&list, Path::new(r"D:\Notas"), true), ExplorerHit::ConflictFile(2));
     }
 }
