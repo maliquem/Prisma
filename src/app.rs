@@ -236,31 +236,30 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(1);
             }
         }
-        if !injected {
-            let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
-            if !press {
-                let mut swallowed = false;
-                for i in 0..SHOT_IDS.len() {
-                    let svk = SHOT_VK[i].load(Ordering::Relaxed);
-                    if svk != 0 && vk == svk && SHOT_HELD[i].swap(false, Ordering::Relaxed) {
-                        swallowed = true;
-                    }
+        // Só `Ctrl+V` e `Shift+Del` filtram `!injected` (podem reinjetar fallback); Print Screen (`SHOT_VK`) aceita acesso remoto.
+        let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
+        if !press {
+            let mut swallowed = false;
+            for i in 0..SHOT_IDS.len() {
+                let svk = SHOT_VK[i].load(Ordering::Relaxed);
+                if svk != 0 && vk == svk && SHOT_HELD[i].swap(false, Ordering::Relaxed) {
+                    swallowed = true;
                 }
-                if swallowed {
+            }
+            if swallowed {
+                return LRESULT(1);
+            }
+        } else {
+            let mods = held_mods();
+            let already = SHOT_HELD.iter().any(|h| h.load(Ordering::Relaxed));
+            for i in 0..SHOT_IDS.len() {
+                let svk = SHOT_VK[i].load(Ordering::Relaxed);
+                if svk != 0 && vk == svk && mods == SHOT_MODS[i].load(Ordering::Relaxed) {
+                    if !already && !SHOT_HELD[i].swap(true, Ordering::Relaxed) {
+                        let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
+                        let _ = PostMessageW(Some(hub), WM_HOTKEY, WPARAM(SHOT_IDS[i] as usize), LPARAM(0));
+                    }
                     return LRESULT(1);
-                }
-            } else {
-                let mods = held_mods();
-                let already = SHOT_HELD.iter().any(|h| h.load(Ordering::Relaxed));
-                for i in 0..SHOT_IDS.len() {
-                    let svk = SHOT_VK[i].load(Ordering::Relaxed);
-                    if svk != 0 && vk == svk && mods == SHOT_MODS[i].load(Ordering::Relaxed) {
-                        if !already && !SHOT_HELD[i].swap(true, Ordering::Relaxed) {
-                            let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
-                            let _ = PostMessageW(Some(hub), WM_HOTKEY, WPARAM(SHOT_IDS[i] as usize), LPARAM(0));
-                        }
-                        return LRESULT(1);
-                    }
                 }
             }
         }
@@ -287,6 +286,10 @@ pub enum HkAsk {
 fn remote_window(class: &str, exe: &str) -> bool {
     class == "PrismaAssistir"
         || ["parsecd.exe", "mstsc.exe", "msrdc.exe", "moonlight.exe", "rustdesk.exe", "anydesk.exe", "teamviewer.exe"].iter().any(|e| exe.eq_ignore_ascii_case(e))
+}
+
+fn should_pause_hotkeys(ui_capturing: bool, remote_front: bool) -> bool {
+    ui_capturing || remote_front
 }
 
 fn hk_keys(list: &[(i32, Hotkey, &str, bool)]) -> Vec<(i32, Hotkey)> {
@@ -632,9 +635,12 @@ pub struct App {
     last_save: Instant,
     /// Última nova tentativa dos atalhos que o Windows recusou (a outra cópia do Prisma pode ter fechado).
     hk_retry: Instant,
-    capturing_keys: bool,
+    /// Campo de captura de atalho aberto na janela principal.
+    ui_capturing: bool,
     /// Uma janela de acesso remoto está na frente: atalhos soltos (`remote_window`).
     remote_front: bool,
+    /// Atalhos globais e ganchos pausados (`ui_capturing || remote_front`).
+    hotkeys_paused: bool,
     engine: Option<Handle>,
     rec_start: Option<Instant>,
     /// Pasta da gravação em curso, para o aviso ao parar.
@@ -874,8 +880,9 @@ pub fn start(background: bool) {
             title_hot: Vec::new(),
             last_save: Instant::now(),
             hk_retry: Instant::now(),
-            capturing_keys: false,
+            ui_capturing: false,
             remote_front: false,
+            hotkeys_paused: false,
             engine: None,
             rec_start: None,
             rec_dir: String::new(),
@@ -1418,8 +1425,7 @@ impl App {
         }
     }
 
-    pub fn register_hotkeys(&mut self) {
-        self.unhook_force_key();
+    fn unregister_all_hotkeys(&self) {
         unsafe {
             for id in [HK_FULL, HK_WIDGET, HK_OPT, HK_SHOT, HK_SHOT_FULL, HK_SHOT_WIN, HK_SHOT_MON, HK_REC, HK_REC_FULL, HK_METER_C, HK_METER_F, HK_METER_O, HK_LIMIT_T, HK_LIMIT_UP, HK_LIMIT_DOWN, HK_LOG, HK_METER_KEYS, HK_REPLAY, HK_FORCE, HK_EXPLORER, HK_FIND, HK_MACRO, HK_SHOW, HK_SHADER, HK_SHADER_MENU, HK_HDR_MENU, HK_VOL_UP, HK_VOL_DOWN, HK_MUTE] {
                 let _ = UnregisterHotKey(Some(self.hub), id);
@@ -1434,6 +1440,11 @@ impl App {
                 let _ = UnregisterHotKey(Some(self.hub), id);
             }
         }
+    }
+
+    pub fn register_hotkeys(&mut self) {
+        self.unregister_all_hotkeys();
+        self.unhook_force_key();
         self.hk_errors.clear();
         let mut list = self.hotkey_list();
         let mut now = hk_keys(&list);
@@ -1448,6 +1459,11 @@ impl App {
             self.hk_ask = Some(HkAsk::Swap { id, hk, other });
             list = self.hotkey_list();
             now = hk_keys(&list);
+        }
+        if self.hotkeys_paused {
+            self.hk_last = now;
+            self.sync_hook();
+            return;
         }
         let mut errors = Vec::new();
         let mut taken = None;
@@ -1505,7 +1521,7 @@ impl App {
     /// De tempos em tempos, tenta de novo só os atalhos que falharam: quem os segurava (a outra cópia do Prisma)
     /// pode ter fechado. Não mexe em pergunta, config nem no gancho do Fechar à força.
     fn retry_hotkeys(&mut self) {
-        if self.hk_errors.is_empty() || self.capturing_keys || self.hk_retry.elapsed().as_secs() < 5 {
+        if self.hk_errors.is_empty() || self.hotkeys_paused || self.hk_retry.elapsed().as_secs() < 5 {
             return;
         }
         self.hk_retry = Instant::now();
@@ -1680,25 +1696,15 @@ impl App {
         self.register_hotkeys();
     }
 
-    fn pause_hotkeys(&mut self, on: bool) {
-        if self.capturing_keys == on {
+    fn sync_hotkey_pause(&mut self) {
+        let want = should_pause_hotkeys(self.ui_capturing, self.remote_front);
+        if self.hotkeys_paused == want {
             return;
         }
-        self.capturing_keys = on;
-        if on {
+        self.hotkeys_paused = want;
+        if want {
+            self.unregister_all_hotkeys();
             self.unhook_force_key();
-            unsafe {
-                for id in [HK_FULL, HK_WIDGET, HK_OPT, HK_SHOT, HK_SHOT_FULL, HK_SHOT_WIN, HK_SHOT_MON, HK_REC, HK_REC_FULL, HK_METER_C, HK_METER_F, HK_METER_O, HK_LIMIT_T, HK_LIMIT_UP, HK_LIMIT_DOWN, HK_LOG, HK_METER_KEYS, HK_REPLAY, HK_FORCE, HK_EXPLORER, HK_FIND, HK_MACRO, HK_SHOW, HK_SHADER, HK_HDR_MENU] {
-                    let _ = UnregisterHotKey(Some(self.hub), id);
-                }
-                // Os da página Atalhos também: a combinação gravada não pode abrir o programa.
-                for i in 0..RUN_KEYS_MAX as i32 {
-                    let _ = UnregisterHotKey(Some(self.hub), HK_RUN + i);
-                }
-                for id in HK_ACT..HK_ACT_END {
-                    let _ = UnregisterHotKey(Some(self.hub), id);
-                }
-            }
         } else {
             self.register_hotkeys();
         }
@@ -1802,19 +1808,21 @@ impl App {
     /// quando o Windows recusou a troca do Gerenciador, Ctrl+V no Explorer e o liga/desliga do shader.
     pub fn sync_hook(&mut self) {
         FORCE_HUB.store(self.hub.0 as isize, Ordering::Relaxed);
+        let active = !self.hotkeys_paused;
         // A versão de teste só pega o Ctrl+Shift+Esc quando o teste pede: o PC continua em uso.
-        let tm = if cfg!(debug_assertions) {
-            std::env::args().any(|a| a == "--try-tm-hook")
-        } else {
-            self.cfg.tm_hook && !self.replaces_tm
-        };
+        let tm = active
+            && if cfg!(debug_assertions) {
+                std::env::args().any(|a| a == "--try-tm-hook")
+            } else {
+                self.cfg.tm_hook && !self.replaces_tm
+            };
         TM_HOOK.store(tm, Ordering::Relaxed);
-        let paste = self.cfg.paste_key && self.on(Page::Copies);
+        let paste = active && self.cfg.paste_key && self.on(Page::Copies);
         PASTE_HOOK.store(paste, Ordering::Relaxed);
-        let del = self.cfg.del_key && self.on(Page::Copies);
+        let del = active && self.cfg.del_key && self.on(Page::Copies);
         DEL_HOOK.store(del, Ordering::Relaxed);
-        let shot = SHOT_VK.iter().any(|v| v.load(Ordering::Relaxed) != 0);
-        let want = tm || paste || del || shot || FORCE_VK.load(Ordering::Relaxed) != 0 || SHADER_VK.load(Ordering::Relaxed) != 0;
+        let shot = active && SHOT_VK.iter().any(|v| v.load(Ordering::Relaxed) != 0);
+        let want = active && (tm || paste || del || shot || FORCE_VK.load(Ordering::Relaxed) != 0 || SHADER_VK.load(Ordering::Relaxed) != 0);
         if want && self.force_hook.is_none() {
             let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
             self.force_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(inst.into()), 0) }.ok();
@@ -4004,11 +4012,19 @@ impl App {
                 self.fg_exe = exe.clone();
                 self.apply_profile(h, &exe);
             }
-            let remote = remote_window(&procs::class_of(h), &exe);
-            if remote != self.remote_front {
-                self.remote_front = remote;
-                self.pause_hotkeys(remote);
+        }
+        let remote = unsafe {
+            let h = GetForegroundWindow();
+            if h.is_invalid() {
+                false
+            } else {
+                let exe = procs::image_path(procs::window_pid(h)).map(|p| procs::exe_name(&p)).unwrap_or_default();
+                remote_window(&procs::class_of(h), &exe)
             }
+        };
+        if remote != self.remote_front {
+            self.remote_front = remote;
+            self.sync_hotkey_pause();
         }
         let fg_exe = self.fg_exe.clone();
         if self.on(Page::Optimize) {
@@ -4770,7 +4786,11 @@ impl App {
                 }
             }
         }
-        self.pause_hotkeys(m.ui.capturing != 0);
+        let cap = m.ui.capturing != 0;
+        if cap != self.ui_capturing {
+            self.ui_capturing = cap;
+            self.sync_hotkey_pause();
+        }
         // Onde o controle é lido (campo de tecla, gravação, medição), ele não navega pelo Prisma.
         crate::sys::nav::pause(m.ui.capturing != 0 || crate::sys::macros::recording() || crate::pages::controllers::measuring(&self.pads));
         m.ui.publish(m.hwnd, m.scale);
@@ -5513,6 +5533,10 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 crate::sys::nav::set_window(0);
                 a.report.window_closed();
                 a.main = None;
+                if a.ui_capturing {
+                    a.ui_capturing = false;
+                    a.sync_hotkey_pause();
+                }
                 a.refreshed_page = None;
                 a.sessions.clear();
                 a.exe_paths.clear();
@@ -5658,6 +5682,21 @@ mod window_tests {
         assert_eq!(needs_shot_hook(HK_SHOT_MON, prtsc), Some(3));
         assert_eq!(needs_shot_hook(HK_SHOT, Hotkey::new(3, 0x41)), None);
         assert_eq!(needs_shot_hook(HK_FULL, prtsc), None);
+    }
+
+    #[test]
+    fn hotkey_pause_keeps_remote_and_ui_capture_independent() {
+        assert!(!should_pause_hotkeys(false, false));
+        assert!(should_pause_hotkeys(true, false));
+        assert!(should_pause_hotkeys(false, true));
+        assert!(should_pause_hotkeys(true, true));
+        // Simula PrismaAssistir em foco (`remote_front = true`) e um repaint da janela principal atrás (`ui_capturing = false`).
+        let (mut ui, mut remote) = (false, true);
+        assert!(should_pause_hotkeys(ui, remote));
+        ui = false;
+        assert!(should_pause_hotkeys(ui, remote));
+        remote = false;
+        assert!(!should_pause_hotkeys(ui, remote));
     }
 }
 
