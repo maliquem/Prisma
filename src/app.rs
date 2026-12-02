@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -118,153 +119,13 @@ pub const WM_FIND_DONE: u32 = WM_APP + 90;
 const PICKER_SIZE: (f32, f32) = (540.0, 680.0);
 const PICKER_MIN: (f32, f32) = (420.0, 400.0);
 
-static FORCE_VK: AtomicU32 = AtomicU32::new(0);
-static FORCE_MODS: AtomicU32 = AtomicU32::new(0);
-static FORCE_HUB: AtomicIsize = AtomicIsize::new(0);
-static FORCE_HELD: AtomicBool = AtomicBool::new(false);
-/// Liga/desliga do shader também pelo gancho: há jogos que bloqueiam os atalhos do Windows com eles em foco.
-static SHADER_VK: AtomicU32 = AtomicU32::new(0);
-static SHADER_MODS: AtomicU32 = AtomicU32::new(0);
-static SHADER_HELD: AtomicBool = AtomicBool::new(false);
-/// Ctrl+Shift+Esc pelo gancho, quando o Windows não deixa trocar o Gerenciador no registro.
-static TM_HOOK: AtomicBool = AtomicBool::new(false);
-static TM_HELD: AtomicBool = AtomicBool::new(false);
-/// Ctrl+V nas pastas do Explorer vai para a janela de cópia do Prisma.
-static PASTE_HOOK: AtomicBool = AtomicBool::new(false);
-static PASTE_HELD: AtomicBool = AtomicBool::new(false);
-static DEL_HOOK: AtomicBool = AtomicBool::new(false);
-static DEL_HELD: AtomicBool = AtomicBool::new(false);
-/// Print Screen (VK_SNAPSHOT) nos atalhos de foto: no Windows 11 a Captura de Tela toma a tecla antes do RegisterHotKey.
-const SHOT_IDS: [i32; 4] = [HK_SHOT, HK_SHOT_FULL, HK_SHOT_WIN, HK_SHOT_MON];
-static SHOT_VK: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-static SHOT_MODS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-static SHOT_HELD: [AtomicBool; 4] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
-
-fn needs_shot_hook(id: i32, hk: Hotkey) -> Option<usize> {
-    (hk.vk == VK_SNAPSHOT.0 as u32).then(|| SHOT_IDS.iter().position(|&x| x == id)).flatten()
+/// Print Screen (`VK_SNAPSHOT`): no Windows 11 a Captura de Tela toma a tecla antes do RegisterHotKey.
+fn uses_hook_only(hk: Hotkey) -> bool {
+    hk.vk == VK_SNAPSHOT.0 as u32
 }
 
 fn apply_route(pid: u32, a: &crate::config::SndApp) -> bool {
     audio::set_route(pid, false, &a.output) && audio::set_route(pid, true, &a.input)
-}
-
-fn held_mods() -> u32 {
-    let down = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0 };
-    let mut m = 0;
-    if down(VK_CONTROL) {
-        m |= MOD_CTRL;
-    }
-    if down(VK_MENU) {
-        m |= MOD_ALT;
-    }
-    if down(VK_SHIFT) {
-        m |= MOD_SHIFT;
-    }
-    if down(VK_LWIN) || down(VK_RWIN) {
-        m |= MOD_WIN;
-    }
-    m
-}
-
-/// Roda a cada tecla do sistema: precisa ser curto.
-unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == 0 {
-        let vk = (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode;
-        if vk == VK_ESCAPE.0 as u32 && TM_HOOK.load(Ordering::Relaxed) {
-            let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
-            if !press {
-                TM_HELD.store(false, Ordering::Relaxed);
-            } else if held_mods() == MOD_CTRL | MOD_SHIFT {
-                if !TM_HELD.swap(true, Ordering::Relaxed) {
-                    let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
-                    let _ = PostMessageW(Some(hub), WM_SHOW, WPARAM(1), LPARAM(0));
-                }
-                return LRESULT(1);
-            }
-        }
-        let own_fallback = (*(l.0 as *const KBDLLHOOKSTRUCT)).dwExtraInfo == crate::sys::copy::FALLBACK_MARK;
-        if vk == 0x56 && !own_fallback && PASTE_HOOK.load(Ordering::Relaxed) {
-            let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
-            if !press {
-                PASTE_HELD.store(false, Ordering::Relaxed);
-            } else if held_mods() == MOD_CTRL {
-                if let Some(focus) = crate::sys::copy::explorer_paste_target() {
-                    // Segurar o V não abre uma janela por repetição da tecla.
-                    if !PASTE_HELD.swap(true, Ordering::Relaxed) {
-                        let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
-                        let _ = PostMessageW(Some(hub), WM_PASTE_KEY, WPARAM(0), LPARAM(focus.0 as isize));
-                    }
-                    return LRESULT(1);
-                }
-            }
-        }
-        if vk == VK_DELETE.0 as u32 && !own_fallback && DEL_HOOK.load(Ordering::Relaxed) {
-            let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
-            if !press {
-                DEL_HELD.store(false, Ordering::Relaxed);
-            } else if held_mods() == MOD_SHIFT {
-                if let Some(focus) = crate::sys::copy::explorer_del_target() {
-                    if !DEL_HELD.swap(true, Ordering::Relaxed) {
-                        let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
-                        let _ = PostMessageW(Some(hub), WM_DEL_KEY, WPARAM(0), LPARAM(focus.0 as isize));
-                    }
-                    return LRESULT(1);
-                }
-            }
-        }
-        if vk == SHADER_VK.load(Ordering::Relaxed) {
-            let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
-            if !press {
-                SHADER_HELD.store(false, Ordering::Relaxed);
-            } else if held_mods() == SHADER_MODS.load(Ordering::Relaxed) {
-                if !SHADER_HELD.swap(true, Ordering::Relaxed) {
-                    let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
-                    let _ = PostMessageW(Some(hub), WM_HOTKEY, WPARAM(HK_SHADER as usize), LPARAM(0));
-                }
-                return LRESULT(1);
-            }
-        }
-        if vk == FORCE_VK.load(Ordering::Relaxed) {
-            let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
-            if !press {
-                FORCE_HELD.store(false, Ordering::Relaxed);
-            } else if held_mods() == FORCE_MODS.load(Ordering::Relaxed) {
-                if !FORCE_HELD.swap(true, Ordering::Relaxed) {
-                    let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
-                    let _ = PostMessageW(Some(hub), WM_HOTKEY, WPARAM(HK_FORCE as usize), LPARAM(0));
-                }
-                return LRESULT(1);
-            }
-        }
-        // Só `Ctrl+V` e `Shift+Del` filtram `!injected` (podem reinjetar fallback); Print Screen (`SHOT_VK`) aceita acesso remoto.
-        let press = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
-        if !press {
-            let mut swallowed = false;
-            for i in 0..SHOT_IDS.len() {
-                let svk = SHOT_VK[i].load(Ordering::Relaxed);
-                if svk != 0 && vk == svk && SHOT_HELD[i].swap(false, Ordering::Relaxed) {
-                    swallowed = true;
-                }
-            }
-            if swallowed {
-                return LRESULT(1);
-            }
-        } else {
-            let mods = held_mods();
-            let already = SHOT_HELD.iter().any(|h| h.load(Ordering::Relaxed));
-            for i in 0..SHOT_IDS.len() {
-                let svk = SHOT_VK[i].load(Ordering::Relaxed);
-                if svk != 0 && vk == svk && mods == SHOT_MODS[i].load(Ordering::Relaxed) {
-                    if !already && !SHOT_HELD[i].swap(true, Ordering::Relaxed) {
-                        let hub = HWND(FORCE_HUB.load(Ordering::Relaxed) as *mut _);
-                        let _ = PostMessageW(Some(hub), WM_HOTKEY, WPARAM(SHOT_IDS[i] as usize), LPARAM(0));
-                    }
-                    return LRESULT(1);
-                }
-            }
-        }
-    }
-    CallNextHookEx(None, code, w, l)
 }
 pub const ACT_SHOT: i32 = HK_SHOT;
 pub const ACT_RECORD: i32 = HK_REC;
@@ -520,7 +381,7 @@ pub struct App {
     tm_check: Option<Instant>,
     /// A troca do Gerenciador foi recusada: Configurações avisa uma vez.
     pub tm_refused: bool,
-    force_hook: Option<HHOOK>,
+    hook_keys: Vec<crate::sys::hotkeys::HookKey>,
     pub meter: crate::meter::Meter,
     pub rec_window: bool,
     /// Janela que a gravação pedida pelo launcher grava; 0 é a janela em primeiro plano.
@@ -782,7 +643,7 @@ pub fn start(background: bool) {
             setup_plan: None,
             tm_check: None,
             tm_refused: false,
-            force_hook: None,
+            hook_keys: Vec::new(),
             meter: crate::meter::Meter::new(),
             rec_window: true,
             rec_hwnd: 0,
@@ -1282,6 +1143,7 @@ pub fn start(background: bool) {
         let testing = std::env::args().any(|a| a.starts_with("--test-"));
         let open = !background && !testing;
         if !testing {
+            let _ = WTSRegisterSessionNotification(hub, NOTIFY_FOR_THIS_SESSION);
             audio::watch_default_output(hub.0 as isize);
             SetTimer(Some(hub), TIMER_ROOM, 1000, None);
             crate::link::set_backup_on(app.on(Page::Backup));
@@ -1340,6 +1202,7 @@ fn share_start() {
 }
 
 pub fn shutdown() {
+    crate::sys::hotkeys::stop();
     // O TerminateProcess não manda o Up: sem isto, tecla ou clique segurado pelo controle fica preso no Windows.
     crate::sys::remap::release_held();
     // A macro parada solta a tecla da thread dela, até uns 10 ms depois.
@@ -1358,6 +1221,7 @@ pub fn shutdown() {
         a.usage.save();
         crate::sys::index::flush();
         crate::sys::cmds::term_stop();
+        let _ = unsafe { WTSUnRegisterSessionNotification(a.hub) };
         tray_remove(a.hub);
     });
 }
@@ -1458,8 +1322,16 @@ impl App {
     }
 
     pub fn register_hotkeys(&mut self) {
+        self.register_hotkeys_ex(false);
+    }
+
+    pub fn rearm_hotkeys(&mut self) {
+        self.register_hotkeys_ex(true);
+    }
+
+    fn register_hotkeys_ex(&mut self, rearm: bool) {
         self.unregister_all_hotkeys();
-        self.unhook_force_key();
+        self.hook_keys.clear();
         self.hk_errors.clear();
         let mut list = self.hotkey_list();
         let mut now = hk_keys(&list);
@@ -1477,12 +1349,11 @@ impl App {
         }
         if self.hotkeys_paused {
             // Preserva `hk_last` para que ao despausar `hk_changed` dispare `HkAsk::Taken` se a nova tecla já tiver dono.
-            self.sync_hook();
+            self.sync_hook_ex(false);
             return;
         }
         let mut errors = Vec::new();
         let mut taken = None;
-        let mut force_hook = None;
         for &(id, hk, name, norepeat) in &list {
             if hk.vk == 0 {
                 continue;
@@ -1492,19 +1363,18 @@ impl App {
             if id == HK_FORCE && !std::env::args().any(|a| a.starts_with("--test-force-key=")) {
                 continue;
             }
-            if let Some(slot) = needs_shot_hook(id, hk) {
-                SHOT_VK[slot].store(hk.vk, Ordering::Relaxed);
-                SHOT_MODS[slot].store(hk.mods, Ordering::Relaxed);
+            if uses_hook_only(hk) {
+                self.hook_keys.push(crate::sys::hotkeys::HookKey { id, vk: hk.vk, mods: hk.mods, norepeat });
                 continue;
             }
-            if !self.try_register(id, hk, norepeat) {
-                if id == HK_FORCE {
-                    force_hook = Some(hk);
-                } else {
-                    errors.push(hk_error(name, hk));
-                    if hk_changed(&self.hk_last, id, hk) {
-                        taken = Some(hk);
-                    }
+            if self.try_register(id, hk, norepeat) || id == HK_FORCE {
+                // Todo atalho aceito também entra no gancho dedicado: `RegisterHotKey` sozinho falha em jogos
+                // (`RIDEV_NOHOTKEYS`/DirectInput) e teclas de mídia com modificador, mas fica de reserva para janelas elevadas.
+                self.hook_keys.push(crate::sys::hotkeys::HookKey { id, vk: hk.vk, mods: hk.mods, norepeat });
+            } else {
+                errors.push(hk_error(name, hk));
+                if hk_changed(&self.hk_last, id, hk) {
+                    taken = Some(hk);
                 }
             }
         }
@@ -1513,10 +1383,7 @@ impl App {
         }
         self.hk_last = now;
         self.hk_errors = errors;
-        if let Some(hk) = force_hook {
-            self.hook_force_key(hk);
-        }
-        self.sync_hook();
+        self.sync_hook_ex(rearm);
     }
 
     fn try_register(&self, id: i32, hk: Hotkey, norepeat: bool) -> bool {
@@ -1524,17 +1391,11 @@ impl App {
         if norepeat {
             m |= MOD_NOREPEAT;
         }
-        let ok = unsafe { RegisterHotKey(Some(self.hub), id, m, hk.vk) }.is_ok();
-        // Só a combinação que é nossa: a de outro programa continua dele.
-        if ok && id == HK_SHADER {
-            SHADER_VK.store(hk.vk, Ordering::Relaxed);
-            SHADER_MODS.store(hk.mods, Ordering::Relaxed);
-        }
-        ok
+        unsafe { RegisterHotKey(Some(self.hub), id, m, hk.vk) }.is_ok()
     }
 
     /// De tempos em tempos, tenta de novo só os atalhos que falharam: quem os segurava (a outra cópia do Prisma)
-    /// pode ter fechado. Não mexe em pergunta, config nem no gancho do Fechar à força.
+    /// pode ter fechado. Não mexe em pergunta nem no gancho do Fechar à força.
     fn retry_hotkeys(&mut self) {
         if self.hk_errors.is_empty() || self.hotkeys_paused || self.hk_retry.elapsed().as_secs() < 5 {
             return;
@@ -1547,6 +1408,9 @@ impl App {
                 // Uma só: dois atalhos iguais na lista dão dois avisos iguais, e o segundo continua recusado.
                 if let Some(i) = self.hk_errors.iter().position(|x| *x == e) {
                     self.hk_errors.remove(i);
+                }
+                if !self.hook_keys.iter().any(|k| k.id == id) {
+                    self.hook_keys.push(crate::sys::hotkeys::HookKey { id, vk: hk.vk, mods: hk.mods, norepeat });
                 }
                 got = true;
             }
@@ -1719,9 +1583,10 @@ impl App {
         self.hotkeys_paused = want;
         if want {
             self.unregister_all_hotkeys();
-            self.unhook_force_key();
+            self.hook_keys.clear();
+            self.sync_hook_ex(false);
         } else {
-            self.register_hotkeys();
+            self.register_hotkeys_ex(true);
         }
     }
 
@@ -1752,6 +1617,22 @@ impl App {
             }
             let pid = procs::window_pid(h);
             let exe = procs::image_path(pid).map(|p| procs::exe_name(&p))?;
+            Some((h, pid, exe))
+        }
+    }
+
+    /// Janela e PID em foco mesmo quando o Windows esconde o caminho do executável (processo protegido).
+    fn fg_window(&self) -> Option<(HWND, u32, String)> {
+        unsafe {
+            let h = GetForegroundWindow();
+            if h.is_invalid() {
+                return None;
+            }
+            let pid = procs::window_pid(h);
+            if pid == 0 {
+                return None;
+            }
+            let exe = procs::image_path(pid).map(|p| procs::exe_name(&p)).unwrap_or_default();
             Some((h, pid, exe))
         }
     }
@@ -1802,27 +1683,19 @@ impl App {
         }
     }
 
-    /// Outro programa já registrou a combinação: o gancho recebe a tecla antes de todos.
-    fn hook_force_key(&mut self, hk: Hotkey) {
-        FORCE_VK.store(hk.vk, Ordering::Relaxed);
-        FORCE_MODS.store(hk.mods, Ordering::Relaxed);
-        self.sync_hook();
-    }
-
-    fn unhook_force_key(&mut self) {
-        FORCE_VK.store(0, Ordering::Relaxed);
-        SHADER_VK.store(0, Ordering::Relaxed);
-        for i in 0..SHOT_IDS.len() {
-            SHOT_VK[i].store(0, Ordering::Relaxed);
-            SHOT_HELD[i].store(false, Ordering::Relaxed);
-        }
-        self.sync_hook();
-    }
-
-    /// Um gancho só para as teclas: Fechar à força quando outro programa tem a combinação, Ctrl+Shift+Esc
-    /// quando o Windows recusou a troca do Gerenciador, Ctrl+V no Explorer e o liga/desliga do shader.
+    /// Atualiza os atalhos e teclas especiais vigiados pela thread dedicada de gancho.
     pub fn sync_hook(&mut self) {
-        FORCE_HUB.store(self.hub.0 as isize, Ordering::Relaxed);
+        self.sync_hook_ex(false);
+    }
+
+    fn sync_hook_ex(&mut self, rearm: bool) {
+        #[cfg(debug_assertions)]
+        if std::env::args().any(|a| a.starts_with("--test-"))
+            && !std::env::args().any(|a| a.starts_with("--test-force-key=") || a == "--try-tm-hook")
+        {
+            crate::sys::hotkeys::sync(crate::sys::hotkeys::HookSpec::default(), false);
+            return;
+        }
         let active = !self.hotkeys_paused;
         // A versão de teste só pega o Ctrl+Shift+Esc quando o teste pede: o PC continua em uso.
         let tm = active
@@ -1831,28 +1704,21 @@ impl App {
             } else {
                 self.cfg.tm_hook && !self.replaces_tm
             };
-        TM_HOOK.store(tm, Ordering::Relaxed);
         let paste = active && self.cfg.paste_key && self.on(Page::Copies);
-        PASTE_HOOK.store(paste, Ordering::Relaxed);
         let del = active && self.cfg.del_key && self.on(Page::Copies);
-        DEL_HOOK.store(del, Ordering::Relaxed);
-        let shot = SHOT_VK.iter().any(|v| v.load(Ordering::Relaxed) != 0);
-        let want = active && (tm || paste || del || shot || FORCE_VK.load(Ordering::Relaxed) != 0 || SHADER_VK.load(Ordering::Relaxed) != 0);
-        if want && self.force_hook.is_none() {
-            let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
-            self.force_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(inst.into()), 0) }.ok();
-        } else if !want {
-            TM_HELD.store(false, Ordering::Relaxed);
-            PASTE_HELD.store(false, Ordering::Relaxed);
-            DEL_HELD.store(false, Ordering::Relaxed);
-            SHADER_HELD.store(false, Ordering::Relaxed);
-            FORCE_HELD.store(false, Ordering::Relaxed);
-            if let Some(h) = self.force_hook.take() {
-                unsafe {
-                    let _ = UnhookWindowsHookEx(h);
-                }
-            }
-        }
+        crate::sys::hotkeys::sync(
+            crate::sys::hotkeys::HookSpec {
+                hub: self.hub.0 as isize,
+                wm_show: WM_SHOW,
+                wm_paste: WM_PASTE_KEY,
+                wm_del: WM_DEL_KEY,
+                tm,
+                paste,
+                del,
+                keys: if active { self.hook_keys.clone() } else { Vec::new() },
+            },
+            rearm,
+        );
     }
 
     /// Substituir a cópia do Windows: só a configuração e o gancho do Prisma aberto, nada no Windows.
@@ -2648,19 +2514,24 @@ impl App {
     }
 
     fn volume(&mut self, ch: audio::Change) {
-        let Some((_, pid, exe)) = self.fg_info() else { return };
-        let name = exe.trim_end_matches(".exe").to_string();
+        let Some((h, pid, exe)) = self.fg_window() else { return };
+        let label = if !exe.is_empty() {
+            exe.trim_end_matches(".exe").to_string()
+        } else {
+            let t = procs::window_title(h);
+            if t.is_empty() { "Programa".to_string() } else { t }
+        };
         match audio::change_focused(pid, ch) {
             Some((vol, muted)) => {
                 if self.cfg.vol_osd {
-                    self.toast.volume(&name, vol, muted);
+                    self.toast.volume(&label, vol, muted);
                 }
                 if self.detector.game_pid == pid && !exe.is_empty() {
                     self.cfg.profile_mut(&exe).volume = (vol * 100.0).round() as i32;
                     self.cfg.save();
                 }
             }
-            None => self.toast.info(&format!("{name} não tem som tocando")),
+            None => self.toast.info(&format!("{label} não tem som tocando")),
         }
     }
 
@@ -2713,7 +2584,7 @@ impl App {
     }
 
     fn toggle_fullscreen(&mut self) {
-        let Some((h, _, exe)) = self.fg_info() else { return };
+        let Some((h, _, exe)) = self.fg_window() else { return };
         if let Some((on, warn)) = self.fs_toggle(h, &exe) {
             let msg = format!("{} · {} desfaz", if on { "Sem bordas" } else { "Janela restaurada" }, self.cfg.hk_fullscreen.label());
             self.toast.info(warn.unwrap_or(&msg));
@@ -2727,7 +2598,9 @@ impl App {
         let mut warn = None;
         match r {
             Some(a) => {
-                self.note_fullscreen(h, exe);
+                if !exe.is_empty() {
+                    self.note_fullscreen(h, exe);
+                }
                 warn = self.fs_upscale(&path, exe, a);
             }
             None if !path.is_empty() => crate::shader_profile::upscale_off(std::path::Path::new(&path)),
@@ -5003,9 +4876,18 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
     let tb = *TASKBAR_MSG.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
     if m == tb {
         tray_add(h, true);
+        with(|a| a.rearm_hotkeys());
         return LRESULT(0);
     }
     match m {
+        WM_POWERBROADCAST if matches!(w.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+            with(|a| a.rearm_hotkeys());
+            LRESULT(1)
+        }
+        WM_WTSSESSION_CHANGE if matches!(w.0 as u32, WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT) => {
+            with(|a| a.rearm_hotkeys());
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             with(|a| a.on_hotkey(w.0 as i32));
             LRESULT(0)
@@ -5795,15 +5677,12 @@ mod window_tests {
     }
 
     #[test]
-    fn print_screen_uses_shot_hook_only_for_capture_hotkeys() {
+    fn print_screen_always_uses_hook_only() {
         let prtsc = Hotkey::new(0, VK_SNAPSHOT.0 as u32);
         let alt_prtsc = Hotkey::new(MOD_ALT, VK_SNAPSHOT.0 as u32);
-        assert_eq!(needs_shot_hook(HK_SHOT, prtsc), Some(0));
-        assert_eq!(needs_shot_hook(HK_SHOT_FULL, prtsc), Some(1));
-        assert_eq!(needs_shot_hook(HK_SHOT_WIN, alt_prtsc), Some(2));
-        assert_eq!(needs_shot_hook(HK_SHOT_MON, prtsc), Some(3));
-        assert_eq!(needs_shot_hook(HK_SHOT, Hotkey::new(3, 0x41)), None);
-        assert_eq!(needs_shot_hook(HK_FULL, prtsc), None);
+        assert!(uses_hook_only(prtsc));
+        assert!(uses_hook_only(alt_prtsc));
+        assert!(!uses_hook_only(Hotkey::new(3, 0x41)));
     }
 
     #[test]

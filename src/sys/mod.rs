@@ -33,6 +33,7 @@ pub mod nav;
 pub mod osk;
 pub mod macros;
 pub mod keymap;
+pub mod hotkeys;
 pub mod pads;
 pub mod pad_sound;
 pub mod bt_audio;
