@@ -22,6 +22,7 @@ fn fmt_gb(b: u64) -> String {
 /// Itens que o widget pode mostrar, na ordem dos bits de `widget_items`.
 pub const ITEMS: [&str; 9] = ["Uso da CPU", "Uso da GPU", "RAM", "VRAM", "Temperatura da CPU", "Temperatura da GPU", "Plano de energia", "HDR", "VRR"];
 pub const ALL_ITEMS: u16 = (1 << ITEMS.len()) - 1;
+const GPU_USE: usize = 1;
 const CPU_TEMP: usize = 4;
 const GPU_TEMP: usize = 5;
 const PLAN: usize = 6;
@@ -282,6 +283,7 @@ impl Widget {
         let mask = cfg.widget_items;
         let panel = self.panel.as_ref().is_some_and(|p| p.open);
         crate::sys::cputemp::WIDGET.store(self.visible && (panel || has(mask, CPU_TEMP)), Relaxed);
+        crate::sys::monitor::WIDGET_GPU.store(self.visible && (panel || has(mask, GPU_USE)), Relaxed);
         crate::sys::monitor::GPU_TEMP.store(self.visible && (panel || has(mask, GPU_TEMP)), Relaxed);
         if !self.visible {
             return;

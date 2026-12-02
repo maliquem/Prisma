@@ -347,7 +347,7 @@ A barra lateral é `NAV` (`src/pages/mod.rs:381`), em cinco grupos (`GROUPS` `:4
 
 | Função | Como é chamada | Onde no código | Observações |
 |---|---|---|---|
-| Ver processos e uso de CPU, RAM e GPU | Página Monitor | `pages/monitor.rs:53` `draw`; `sys/monitor.rs:419` `spawn` | Uso de memória: `sys/monitor.rs:96` `ram_pct`, `:103` `vram_pct`. |
+| Ver processos e uso de CPU, RAM e GPU | Página Monitor | `pages/monitor.rs:53` `draw`; `sys/monitor.rs:419` `spawn`; `merge_gpu` `sys/monitor.rs:664`; `WIDGET_GPU` `sys/monitor.rs:122` (`overlays.rs:286`) | Uso de memória: `sys/monitor.rs:96` `ram_pct`, `:103` `vram_pct`. Carga total da GPU (`util`) usa NVML (`GpuReading.util_ok` `sys/nvml.rs:62`) em placas NVIDIA e cai para `kmt` nas demais; VRAM em uso (`used`) fica no `kmt`. |
 | Encerrar um processo | Botão (com pergunta) | `ask_end` `pages/monitor.rs:38` | |
 | Reiniciar o Explorer | Botão ou atalho | `ask_explorer` `pages/monitor.rs:45`; `restart_explorer` `src/app.rs:1778` | Atalho `HK_EXPLORER` (`app.rs:308`), ação 22. |
 | Fechar à força | Botão ou atalho | `force_close` `src/app.rs:1743`; `force_stubborn` `app.rs:3665`; `sys/procs.rs:266` `force_close` | Atalho `HK_FORCE` (`app.rs:297`), ação 21. |
@@ -547,7 +547,7 @@ A barra lateral é `NAV` (`src/pages/mod.rs:381`), em cinco grupos (`GROUPS` `:4
 | Backups | Automático | `sys/drs.rs:323` `backup_dir`; `:328` `backups` | |
 | VRR da tela (item VRR do Widget) | Automático, no máximo a cada 5 s e quando a tela muda | `sys/drs.rs:276` `vrr_active` (`NvAPI_Disp_GetVRRInfo` pelo nome GDI da tela, `:277`); `:298` `vrr_state` (bit 4: tela em modo VRR agora; G-SYNC ligado sem VRR ativo não conta); `overlays.rs:277` (agenda) e `:280` (thread `vrr`); `overlays.rs:155` (`WM_EXITSIZEMOVE`: troca de tela zera o VRR) | Testes `vrr_only_on_when_display_in_vrr_mode` em `sys/drs.rs` (`vrr_tests`). |
 | Teste | `--test-drs=` | `app.rs:917`; `sys/drs.rs:451` `test`; `:460` `test_page`; `:487` `test_clear` | |
-| Medir a GPU | Automático | `sys/nvml.rs` (o grep não listou as funções: arquivo marcado como binário) | Não mapeado. |
+| Medir a GPU | Automático | `sys/nvml.rs:60` `GpuReading` (`util`, `util_ok`); `:94` `Nvml::load`; `:153` `Nvml::read` | Carga real da GPU vem da NVML; usado em Monitor/Desempenho/Painel/Widget (`WIDGET_GPU` `sys/monitor.rs:122`). |
 | Driver pelo Launcher | `NvidiaCatalog`, `NvidiaGet`, `NvidiaSet` | `src/link.rs:420`, `:427`, `:448` | |
 
 ### 4.17 Captura (`src/pages/capture.rs`, `draw` linha 9)
@@ -676,7 +676,7 @@ A barra lateral é `NAV` (`src/pages/mod.rs:381`), em cinco grupos (`GROUPS` `:4
 | Prévia na página | Página | `overlays.rs:823` `preview` | |
 | Monitor onde ele fica | Automático | `overlays.rs:885` `focus_monitor` | |
 | Prender na barra de tarefas (só no estilo 0) | Config `widget_dock` (cartão `wg-dock`, `pages/widget.rs:29`) e `widget_dock_left` (lado, cartão `wg-side`, `:36`) | `update` `overlays.rs:301` escolhe a barra (`taskbar` `:385`); `set_parent` `:207` prende ou solta (`:312`-`:313`); `ok_docked` `:356` confere o pai; `Taskbar` `:361`, `Taskbar::room` `:374` (espaço livre ao lado dos ícones); `DOCKED` `:128` (preso: não arrasta, `widget_proc` `:131`); `recreate` `:193` (Explorer reiniciou) | Teste `taskbar_room_beside_icons` `overlays.rs:837` (`widget_tests` `:833`). Preso, o widget aparece em capturas (Parsec, compartilhamento); solto, fica fora delas. |
-| Painel detalhado (clique no widget preso) | Config `widget_panel` (cartão `wg-panel`, `pages/widget.rs:43`); sem ela, o clique abre o Prisma no Monitor | `click` `overlays.rs:464`; `toggle_panel` `:464` (liga `PANEL` `:485`); `close_panel` `:495` (desliga `:499`); `panel_proc` `:437` (perder o foco fecha; `WM_PANEL_CLOSE` `:433`); `paint_panel` `:507` (fade por `Layered.alpha`, `src/ui/layered.rs:25`, em `:528`; `ANIM_MS` `:430`, `PANEL_W` `:431`); `detail` `:563` monta as seções (`Panel` `:421`, `Section` `:534`, `cell` `:541`, `mma` `:546`, `uptime` `:554`); `draw_panel` `:650`; `PANEL` `src/sys/monitor.rs:117` (com o painel aberto, a NVML também é lida, `monitor.rs:472`) | |
+| Painel detalhado (clique no widget preso) | Config `widget_panel` (cartão `wg-panel`, `pages/widget.rs:43`); sem ela, o clique abre o Prisma no Monitor | `click` `overlays.rs:464`; `toggle_panel` `:464` (liga `PANEL` `:485`); `close_panel` `:495` (desliga `:499`); `panel_proc` `:437` (perder o foco fecha; `WM_PANEL_CLOSE` `:433`); `paint_panel` `:507` (fade por `Layered.alpha`, `src/ui/layered.rs:25`, em `:528`; `ANIM_MS` `:430`, `PANEL_W` `:431`); `detail` `:563` monta as seções (`Panel` `:421`, `Section` `:534`, `cell` `:541`, `mma` `:546`, `uptime` `:554`); `draw_panel` `:650`; `PANEL` `src/sys/monitor.rs:117` e `WIDGET_GPU` `src/sys/monitor.rs:122` (com o painel aberto ou item `Uso da GPU` visível, a NVML é lida em `monitor.rs:475`, guardada por `nvml_missing` `:434`) | |
 | Configs do widget (`widget_dock`, `widget_dock_left`, `widget_panel`) | Desligadas de fábrica; chaves de mesmo nome no `config.ini` | Campos `src/config.rs:349`, `:351`, `:353`; padrão, leitura e escrita em `config.rs`; `reset` (dentro de `Config::reset`, `config.rs:1297`) | |
 
 ### 4.21 Configurações (`src/pages/adjust.rs`, `draw` linha 7)

@@ -59,6 +59,7 @@ unsafe impl Send for Nvml {}
 #[derive(Default, Clone, Copy)]
 pub struct GpuReading {
     pub util: f32,
+    pub util_ok: bool,
     pub used: u64,
     pub total: u64,
     pub temp: u32,
@@ -156,6 +157,7 @@ impl Nvml {
             let mut u = Utilization::default();
             if (self.util)(self.dev, &mut u) == 0 {
                 r.util = u.gpu as f32;
+                r.util_ok = true;
                 r.mem_util = u.memory;
             }
             if let Some(f) = self.reasons {

@@ -119,6 +119,8 @@ pub static PANEL: AtomicBool = AtomicBool::new(false);
 pub static METER: AtomicBool = AtomicBool::new(false);
 /// O widget mostra a temperatura da GPU: lida pelo Windows, sem a biblioteca da NVIDIA.
 pub static GPU_TEMP: AtomicBool = AtomicBool::new(false);
+/// O widget mostra o uso da GPU: carrega a NVML só quando há placa NVIDIA.
+pub static WIDGET_GPU: AtomicBool = AtomicBool::new(false);
 /// Atualiza a cada segundo, sem as leituras caras do modo detalhado.
 pub static FAST: AtomicBool = AtomicBool::new(false);
 /// Página Desempenho aberta, ou a opção de medir com a janela fechada ligada.
@@ -429,6 +431,7 @@ pub fn spawn(hub: isize, msg: u32) -> Arc<Mutex<Snapshot>> {
 fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
     let mut kmt = Kmt::new();
     let mut nvml: Option<Nvml> = None;
+    let mut nvml_missing = false;
     let mut gpu_name = String::new();
     let mut gpu_driver = String::new();
     let mhz = base_mhz();
@@ -468,13 +471,15 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         unsafe {
             let _ = GlobalMemoryStatusEx(&mut mem);
         }
-        // A biblioteca da NVIDIA pesa cerca de 20 MB: só fica carregada com a janela aberta.
-        let want_nvml = detail || perf_on || PANEL.load(Ordering::Relaxed);
-        if want_nvml && nvml.is_none() {
+        // A biblioteca da NVIDIA pesa cerca de 20 MB: só fica carregada com a janela, painel ou uso da GPU visível.
+        let want_nvml = detail || perf_on || PANEL.load(Ordering::Relaxed) || WIDGET_GPU.load(Ordering::Relaxed);
+        if want_nvml && nvml.is_none() && !nvml_missing {
             nvml = Nvml::load();
             if let Some(n) = &nvml {
                 gpu_name = n.name.clone();
                 gpu_driver = n.driver.clone();
+            } else {
+                nvml_missing = true;
             }
         } else if !want_nvml {
             nvml = None;
@@ -495,11 +500,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         if GPU_TEMP.load(Ordering::Relaxed) {
             gpu.temp = kmt.as_ref().map_or(0, |k| k.temp());
         }
-        if let Some(n) = &nvml {
-            // Uso e VRAM em uso vêm do Windows; o resto, só a NVIDIA sabe.
-            let (util, used) = (gpu.util, gpu.used);
-            gpu = super::nvml::GpuReading { util, used, ..n.read() };
-        }
+        gpu = merge_gpu(gpu, nvml.as_ref().map(|n| n.read()));
 
         if detail && !trace_tried {
             trace_tried = true;
@@ -659,13 +660,47 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
     }
 }
 
+/// Junta a leitura do Windows (`kmt`) com a da NVIDIA (`nv`): carga real vem da NVML, VRAM em uso fica no Windows.
+fn merge_gpu(kmt: super::nvml::GpuReading, nv: Option<super::nvml::GpuReading>) -> super::nvml::GpuReading {
+    let Some(nv) = nv else { return kmt };
+    super::nvml::GpuReading {
+        util: if nv.util_ok { nv.util } else { kmt.util },
+        used: kmt.used,
+        total: if nv.total > 0 { nv.total } else { kmt.total },
+        temp: if nv.temp > 0 { nv.temp } else { kmt.temp },
+        ..nv
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{merge_gpu, super::nvml::GpuReading};
+
     #[test]
     fn disk_by_letter() {
         let disks = vec![("0 C: D:".to_string(), 10.0), ("1 E:".to_string(), 80.0), ("_Total".to_string(), 45.0)];
         assert_eq!(super::disk_of(&disks, "D:"), Some(0));
         assert_eq!(super::disk_of(&disks, "e:"), Some(1));
         assert_eq!(super::disk_of(&disks, "F:"), None);
+    }
+
+    #[test]
+    fn merge_gpu_prefers_nvml_util_and_keeps_kmt_vram() {
+        let kmt = GpuReading { util: 94.0, used: 4096, total: 8192, temp: 52, ..Default::default() };
+        assert_eq!(merge_gpu(kmt, None).util, 94.0);
+
+        let nv = GpuReading { util: 12.0, util_ok: true, used: 5000, total: 12288, temp: 61, mhz: 2400, ..Default::default() };
+        let merged = merge_gpu(kmt, Some(nv));
+        assert_eq!(merged.util, 12.0);
+        assert_eq!(merged.used, 4096);
+        assert_eq!(merged.total, 12288);
+        assert_eq!(merged.temp, 61);
+        assert_eq!(merged.mhz, 2400);
+
+        let partial = GpuReading { util: 0.0, util_ok: false, total: 0, temp: 0, ..Default::default() };
+        let fallback = merge_gpu(kmt, Some(partial));
+        assert_eq!(fallback.util, 94.0);
+        assert_eq!(fallback.total, 8192);
+        assert_eq!(fallback.temp, 52);
     }
 }
