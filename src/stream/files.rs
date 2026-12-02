@@ -24,7 +24,6 @@ pub struct SharedFileNotice {
     pub share_id: u64,
     pub name: String,
     pub is_dir: bool,
-    pub bytes: u64,
 }
 
 #[cfg_attr(not(feature = "stream"), allow(dead_code))]
@@ -484,6 +483,8 @@ mod imp {
         is_dir: bool,
         bytes: u64,
         file_count: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pre_session: bool,
     }
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -828,6 +829,7 @@ mod imp {
         is_dir: bool,
         bytes: u64,
         file_count: u32,
+        pre_session: bool,
     }
 
     struct ActivePeer {
@@ -892,12 +894,71 @@ mod imp {
         cancels: HashMap<u64, (Arc<AtomicBool>, Arc<Notify>)>,
         pending_dirs: HashMap<u64, PendingDir>,
         session: SessionContext,
-        /// Itens já vistos na sessão atual `(peer_main_id, share_id)` para não repetir o aviso.
-        prompted_items: HashSet<(EndpointId, u64)>,
+        /// Itens já vistos na sessão atual `(peer_main_id, share_id, nome)` para não repetir o aviso.
+        prompted_items: HashSet<(EndpointId, u64, String)>,
+        peer_catalog_revs: HashMap<EndpointId, u64>,
         incoming_notices: VecDeque<SharedFileNotice>,
     }
 
     impl NodeState {
+        fn wire_items(&self) -> Vec<WireShareItem> {
+            self.shares
+                .iter()
+                .map(|s| WireShareItem {
+                    id: s.id,
+                    name: s.name.clone(),
+                    is_dir: s.is_dir,
+                    bytes: s.bytes,
+                    file_count: s.file_count,
+                    pre_session: s.pre_session,
+                })
+                .collect()
+        }
+
+        fn apply_peer_catalog(&mut self, peer_main: EndpointId, stable_id: usize, rev: u64, items: Vec<WireShareItem>) -> bool {
+            let parsed: Vec<(FileItem, bool)> = items
+                .into_iter()
+                .filter_map(|i| {
+                    let name = safe_single_name(&i.name)?.to_string();
+                    Some((FileItem { id: i.id, name, is_dir: i.is_dir, bytes: i.bytes, file_count: i.file_count }, i.pre_session))
+                })
+                .collect();
+            let catalog: Vec<FileItem> = parsed.iter().map(|(item, _)| item.clone()).collect();
+            let session_active = self.session.is_host || self.session.host_main_id.is_some();
+            let meta = self
+                .peers
+                .get_mut(&peer_main)
+                .filter(|p| p.stable_id == stable_id)
+                .map(|p| {
+                    p.catalog = catalog;
+                    (p.in_session, p.allowed, p.name.clone())
+                });
+            let Some((in_sess, allowed, pname)) = meta else {
+                return false;
+            };
+            if !session_active || !in_sess || !allowed {
+                return false;
+            }
+            if self.peer_catalog_revs.insert(peer_main, rev).is_some_and(|prev| rev < prev) {
+                self.prompted_items.retain(|(id, _, _)| *id != peer_main);
+            }
+            let pid_hex = net::hex(&peer_main);
+            let mut new_notice = false;
+            for (item, pre_session) in &parsed {
+                if !pre_session && self.prompted_items.insert((peer_main, item.id, item.name.clone())) {
+                    self.incoming_notices.push_back(SharedFileNotice {
+                        peer_id: pid_hex.clone(),
+                        peer_name: pname.clone(),
+                        share_id: item.id,
+                        name: item.name.clone(),
+                        is_dir: item.is_dir,
+                    });
+                    new_notice = true;
+                }
+            }
+            new_notice
+        }
+
         fn drain_pending_dirs(&mut self, peer_main: &EndpointId) -> Vec<oneshot::Sender<Result<(u64, Vec<DirEntryInfo>), String>>> {
             let keys: Vec<u64> = self
                 .pending_dirs
@@ -970,6 +1031,7 @@ mod imp {
                     pending_dirs: HashMap::new(),
                     session: SessionContext::default(),
                     prompted_items: HashSet::new(),
+                    peer_catalog_revs: HashMap::new(),
                     incoming_notices: VecDeque::new(),
                 }),
                 #[cfg(test)]
@@ -987,12 +1049,7 @@ mod imp {
 
         fn catalog_wire(&self) -> (u64, Vec<WireShareItem>) {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let items = st
-                .shares
-                .iter()
-                .map(|s| WireShareItem { id: s.id, name: s.name.clone(), is_dir: s.is_dir, bytes: s.bytes, file_count: s.file_count })
-                .collect();
-            (st.catalog_rev, items)
+            (st.catalog_rev, st.wire_items())
         }
 
         fn add_paths(&self, paths: &[String]) -> Result<usize, String> {
@@ -1032,11 +1089,12 @@ mod imp {
             if st.shares.len() + new_entries.len() > MAX_CATALOG_ITEMS {
                 return Err(format!("limite de {MAX_CATALOG_ITEMS} itens compartilhados"));
             }
+            let pre_session = !(st.session.is_host || st.session.host_main_id.is_some());
             let count = new_entries.len();
             for (name, root, is_dir, bytes, file_count) in new_entries {
                 let id = st.next_id;
                 st.next_id += 1;
-                st.shares.push(SharedEntry { id, name, root, is_dir, bytes, file_count });
+                st.shares.push(SharedEntry { id, name, root, is_dir, bytes, file_count, pre_session });
             }
             if count > 0 {
                 st.catalog_rev += 1;
@@ -1074,14 +1132,7 @@ mod imp {
         }
 
         fn broadcast_catalog_locked(&self, st: &NodeState) {
-            let msg = CtrlMsg::Catalog {
-                rev: st.catalog_rev,
-                items: st
-                    .shares
-                    .iter()
-                    .map(|s| WireShareItem { id: s.id, name: s.name.clone(), is_dir: s.is_dir, bytes: s.bytes, file_count: s.file_count })
-                    .collect(),
-            };
+            let msg = CtrlMsg::Catalog { rev: st.catalog_rev, items: st.wire_items() };
             for p in st.peers.values() {
                 let _ = p.ctrl_tx.try_send(msg.clone());
             }
@@ -1404,44 +1455,12 @@ mod imp {
                     _ => break,
                 };
                 match msg {
-                    CtrlMsg::Catalog { items, .. } => {
-                        let safe_items: Vec<FileItem> = items
-                            .into_iter()
-                            .filter_map(|i| {
-                                let name = safe_single_name(&i.name)?.to_string();
-                                Some(FileItem { id: i.id, name, is_dir: i.is_dir, bytes: i.bytes, file_count: i.file_count })
-                            })
-                            .collect();
-                        let mut new_notice = false;
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let session_active = st.session.is_host || st.session.host_main_id.is_some();
-                        let meta = st
-                            .peers
-                            .get_mut(&peer_main)
-                            .filter(|p| p.stable_id == stable_id)
-                            .map(|p| {
-                                p.catalog = safe_items.clone();
-                                (p.in_session, p.allowed, p.name.clone())
-                            });
-                        if let Some((in_sess, allowed, pname)) = meta {
-                            if session_active && in_sess && allowed {
-                                let pid_hex = net::hex(&peer_main);
-                                for item in &safe_items {
-                                    if st.prompted_items.insert((peer_main, item.id)) {
-                                        st.incoming_notices.push_back(SharedFileNotice {
-                                            peer_id: pid_hex.clone(),
-                                            peer_name: pname.clone(),
-                                            share_id: item.id,
-                                            name: item.name.clone(),
-                                            is_dir: item.is_dir,
-                                            bytes: item.bytes,
-                                        });
-                                        new_notice = true;
-                                    }
-                                }
-                            }
-                        }
-                        drop(st);
+                    CtrlMsg::Catalog { rev, items } => {
+                        let new_notice = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .apply_peer_catalog(peer_main, stable_id, rev, items);
                         if new_notice {
                             emit_wake_ex(true);
                         }
@@ -2532,23 +2551,17 @@ mod imp {
                     st.session.roster_peers.clear();
                     if prev_in_session {
                         st.prompted_items.clear();
+                        st.peer_catalog_revs.clear();
                         st.incoming_notices.clear();
+                        for s in &mut st.shares {
+                            s.pre_session = true;
+                        }
                     }
                 }
                 let host_id = st.session.host_main_id;
                 let roster_ids: HashSet<String> = st.session.roster_peers.iter().map(|r| r.main_id.clone()).collect();
                 for p in st.peers.values_mut() {
                     p.in_session = in_session && (host_id == Some(p.main_id) || guests.contains(&p.main_id) || roster_ids.contains(&net::hex(&p.main_id)));
-                }
-                if in_session && !prev_in_session {
-                    // Itens que já estavam no catálogo antes da sessão não disparam aviso.
-                    let known: Vec<(EndpointId, u64)> = st
-                        .peers
-                        .values()
-                        .filter(|p| p.in_session)
-                        .flat_map(|p| p.catalog.iter().map(move |i| (p.main_id, i.id)))
-                        .collect();
-                    st.prompted_items.extend(known);
                 }
                 prev_in_session = in_session;
                 let changed_sess = prev_guests != st.session.guests || prev_host != st.session.host_main_id;
@@ -3352,13 +3365,17 @@ mod imp {
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                // Avisos de sessão: quem compartilhou (Host) não recebe do próprio item; clientes (B e C) recebem sem duplicar.
+                // Avisos de sessão: pré-sessão não avisa; item compartilhado na sessão notifica B e C sem duplicar e sem avisar quem enviou.
                 let drain_notices = |n: &FilesNode| -> Vec<SharedFileNotice> {
                     n.state.lock().unwrap().incoming_notices.drain(..).collect()
                 };
-                assert!(drain_notices(&node_b).iter().any(|n| n.share_id == big_id && n.peer_id == net::hex(&host_id)));
-                assert!(drain_notices(&node_c).iter().any(|n| n.share_id == big_id && n.peer_id == net::hex(&host_id)));
-                assert!(drain_notices(&node_host).iter().all(|n| n.peer_id != net::hex(&host_id)));
+                let b_notices = drain_notices(&node_b);
+                let c_notices = drain_notices(&node_c);
+                assert_eq!(b_notices.len(), 1, "pré-sessão não notifica; só o item da sessão: {b_notices:?}");
+                assert_eq!(c_notices.len(), 1, "pré-sessão não notifica; só o item da sessão: {c_notices:?}");
+                assert!(b_notices[0].share_id == big_id && b_notices[0].peer_id == net::hex(&host_id));
+                assert!(c_notices[0].share_id == big_id && c_notices[0].peer_id == net::hex(&host_id));
+                assert!(drain_notices(&node_host).is_empty());
                 {
                     let st = node_host.state.lock().unwrap();
                     node_host.broadcast_catalog_locked(&st);
@@ -3419,14 +3436,47 @@ mod imp {
                 assert!(node_c.state.lock().unwrap().incoming_notices.iter().any(|n| n.share_id == b_share_id && n.name == "aviso-b.txt"));
                 assert!(node_b.state.lock().unwrap().incoming_notices.iter().all(|n| n.name != "aviso-b.txt"));
 
+                // 11) Visitante B reinicia no meio da sessão (next_id volta para 1): novo item ainda gera aviso no Host.
+                node_host.state.lock().unwrap().incoming_notices.clear();
                 b_connect.abort();
+                ab.abort();
+                ep_b.close().await;
+                let node_b2 = FilesNode::new(
+                    peer_b_sk.clone(),
+                    "PC-B".into(),
+                    Arc::new(move |who, _, _| (*who == host_id).then(|| ("Host".into(), true, true))),
+                    Arc::new(|| {}),
+                );
+                node_b2.state.lock().unwrap().session.host_main_id = Some(host_id);
+                let ep_b2 = loopback_ep(node_b2.files_sk.clone(), vec![ALPN_FILES.to_vec()]).await;
+                let b2_connect = tokio::spawn({
+                    let nb2 = node_b2.clone();
+                    let epb2 = ep_b2.clone();
+                    let ha = h_addr.clone();
+                    async move { nb2.connect_peer(&epb2, ha, Some(host_id)).await }
+                });
+                for _ in 0..60 {
+                    if node_host.state.lock().unwrap().peers.get(&b_id).is_some_and(|p| p.catalog.is_empty()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert_eq!(node_b2.add_paths(&[notice_file.display().to_string()]).unwrap(), 1);
+                for _ in 0..60 {
+                    if node_host.state.lock().unwrap().incoming_notices.iter().any(|n| n.share_id == 1 && n.name == "aviso-b.txt") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(node_host.state.lock().unwrap().incoming_notices.iter().any(|n| n.share_id == 1 && n.name == "aviso-b.txt"));
+
+                b2_connect.abort();
                 c_connect.abort();
                 c_task.abort();
                 ah.abort();
-                ab.abort();
                 ac.abort();
                 ep_h.close().await;
-                ep_b.close().await;
+                ep_b2.close().await;
                 ep_c.close().await;
                 ep_s.close().await;
             });

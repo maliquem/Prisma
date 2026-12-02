@@ -825,6 +825,13 @@ pub fn preview(c: &Canvas, style: u8, area: Rect, s: &Snapshot, st: &Status, mas
     c.translate(0.0, 0.0);
 }
 
+fn bottom_center_pos(work: RECT, w_px: i32, h_px: i32, gap_px: i32) -> (i32, i32) {
+    let max_x = (work.right - w_px).max(work.left);
+    let cx = ((work.left + work.right - w_px) / 2).clamp(work.left, max_x);
+    let cy = (work.bottom - h_px - gap_px).max(work.top);
+    (cx, cy)
+}
+
 #[cfg(test)]
 mod widget_tests {
     use super::*;
@@ -862,6 +869,14 @@ mod widget_tests {
         assert_eq!(names, ["CPU", "CPU °C", "HDR"]);
         let none = items(&s, &Status::default(), 1 << GPU_TEMP | 1 << VRR);
         assert_eq!((none[0].big.as_str(), none[1].detail.as_str()), ("—", "—"));
+    }
+
+    #[test]
+    fn bottom_center_clamps_negative_and_narrow_work_area() {
+        let sec = RECT { left: -1920, top: 0, right: 0, bottom: 1032 };
+        assert_eq!(bottom_center_pos(sec, 420, 110, 24), (-1170, 898));
+        let narrow = RECT { left: 10, top: 20, right: 210, bottom: 100 };
+        assert_eq!(bottom_center_pos(narrow, 420, 110, 24), (10, 20));
     }
 }
 
@@ -1225,11 +1240,7 @@ impl Prompt {
             }
             PromptPos::BottomCenter => {
                 let work = focus_work();
-                let w_px = (lay.w * scale).round() as i32;
-                let max_x = (work.right - w_px).max(work.left);
-                let cx = ((work.left + work.right - w_px) / 2).clamp(work.left, max_x);
-                let cy = (work.bottom - ((lay.h + self.gap.1) * scale) as i32).max(work.top);
-                (cx, cy)
+                bottom_center_pos(work, (lay.w * scale).round() as i32, (lay.h * scale).round() as i32, (self.gap.1 * scale) as i32)
             }
         };
         let mut answer = None;
@@ -1239,6 +1250,17 @@ impl Prompt {
             answer = Self::paint_card(c, ui, pos, raw, title, body, buttons, r, &lay);
         });
         answer
+    }
+
+    /// Distância livre a partir do pé do monitor para um `Toast` aparecer acima do aviso inferior.
+    pub fn bottom_lift(&self) -> f32 {
+        if !self.open || self.pos != PromptPos::BottomCenter {
+            return 56.0;
+        }
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.surface.hwnd) };
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let tb = (focus_monitor().bottom - focus_work().bottom).max(0) as f32 / scale;
+        (tb + self.gap.1 + self.layout().h + 12.0).max(56.0)
     }
 
     #[cfg(debug_assertions)]

@@ -699,6 +699,9 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
     if ui.check("sh-f-notify", rect(bx, r3y, bw, 30.0), "Avisar na tela quando alguém compartilhar um arquivo na sessão", &mut notify_on) {
         app.cfg.files_notify = notify_on;
         app.cfg.save();
+        if !notify_on {
+            app.clear_file_notices();
+        }
     }
 
     // ---------- Corpo em duas colunas ----------

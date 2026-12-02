@@ -2235,7 +2235,10 @@ impl App {
             }
             Page::Hdr if !on => self.hdr_menu.hide(),
             Page::Share if on => share_start(),
-            Page::Share => pages::share::shutdown(),
+            Page::Share => {
+                self.clear_file_notices();
+                pages::share::shutdown();
+            }
             // Desligada, nada sobe: o motor que já roda fica em pausa.
             Page::Backup => {
                 crate::link::set_backup_on(on);
@@ -3997,54 +4000,74 @@ impl App {
         self.prompt.hide();
     }
 
+    pub fn clear_file_notices(&mut self) {
+        self.file_notice_queue.clear();
+        self.file_notice_cur = None;
+        self.file_prompt.hide();
+    }
+
     pub fn poll_file_notices(&mut self) {
         let notices = crate::stream::files::take_notices();
-        if notices.is_empty() || !self.cfg.files_notify || !self.on(Page::Share) {
+        let enabled = self.cfg.files_notify && self.on(Page::Share);
+        if !enabled {
+            self.clear_file_notices();
             return;
         }
-        let prev_more = self.file_notice_queue.len();
-        for n in notices {
-            let dup_cur = self.file_notice_cur.as_ref().is_some_and(|c| c.peer_id == n.peer_id && c.share_id == n.share_id);
-            let dup_q = self.file_notice_queue.iter().any(|c| c.peer_id == n.peer_id && c.share_id == n.share_id);
-            if !dup_cur && !dup_q {
-                self.file_notice_queue.push_back(n);
-            }
+        if notices.is_empty() {
+            return;
         }
-        if self.file_notice_cur.is_none() {
-            self.show_next_file_notice();
-        } else if let Some(cur) = &self.file_notice_cur {
-            if self.file_notice_queue.len() != prev_more {
-                self.file_prompt.set_title(file_notice_title(cur.is_dir, self.file_notice_queue.len()));
+        match sync_file_notices(enabled, &mut self.file_notice_cur, &mut self.file_notice_queue, notices) {
+            FileNoticeSync::Keep => {}
+            FileNoticeSync::Clear => self.file_prompt.hide(),
+            FileNoticeSync::Show => {
+                self.file_notice_cur = None;
+                let Some(next) = self.file_notice_queue.pop_front() else { return };
+                self.show_file_notice(next);
+            }
+            FileNoticeSync::Title => {
+                if let Some(cur) = &self.file_notice_cur {
+                    self.file_prompt.set_title(file_notice_title(cur.is_dir, self.file_notice_queue.len()));
+                }
             }
         }
     }
 
-    fn show_next_file_notice(&mut self) {
-        let Some(cur) = self.file_notice_queue.pop_front() else {
-            self.file_notice_cur = None;
-            self.file_prompt.hide();
-            return;
-        };
+    fn show_file_notice(&mut self, cur: crate::stream::files::SharedFileNotice) {
         let title = file_notice_title(cur.is_dir, self.file_notice_queue.len());
         let body = format_shared_notice(&cur.peer_name, &cur.name, cur.is_dir);
         self.file_notice_cur = Some(cur);
         self.file_prompt.ask_raw(title, vec![body], &[("Sim", true), ("Não", false)], (0.0, 24.0), None, false);
     }
 
+    fn show_next_file_notice(&mut self) {
+        if !self.cfg.files_notify || !self.on(Page::Share) {
+            self.clear_file_notices();
+            return;
+        }
+        let Some(cur) = self.file_notice_queue.pop_front() else {
+            self.file_notice_cur = None;
+            self.file_prompt.hide();
+            return;
+        };
+        self.show_file_notice(cur);
+    }
+
     pub fn file_prompt_mouse(&mut self, msg: u32, x: f32, y: f32) {
         let Some(i) = self.file_prompt.mouse(msg, x, y) else { return };
-        if let Some(cur) = self.file_notice_cur.take() {
-            if i == 0 {
-                match crate::stream::files::start_download(&cur.peer_id, cur.share_id, &self.cfg.files_dest) {
-                    Ok(_) => {
-                        crate::link::files_changed();
-                        self.toast.info("Download iniciado");
-                    }
-                    Err(e) => self.toast.info(&e),
-                }
-            }
-        }
+        let res = self.file_notice_cur.take().filter(|_| i == 0).map(|cur| {
+            crate::stream::files::start_download(&cur.peer_id, cur.share_id, &self.cfg.files_dest)
+        });
         self.show_next_file_notice();
+        if let Some(res) = res {
+            let msg = match res {
+                Ok(_) => {
+                    crate::link::files_changed();
+                    "Download iniciado".to_string()
+                }
+                Err(e) => e,
+            };
+            self.toast.info_at(&msg, self.file_prompt.bottom_lift());
+        }
     }
 
     /// A troca automática manda: o plano do momento (jogo ou repouso). Desligada: o plano fixo, se houver.
@@ -5793,6 +5816,70 @@ mod window_tests {
             format_shared_notice("Host", "Pasta {}", true),
             "Host compartilhou a pasta Pasta {}. Deseja baixar?"
         );
+    }
+
+    #[test]
+    fn file_notice_queue_dedups_advances_and_clears() {
+        let notice = |peer: &str, id: u64, name: &str| crate::stream::files::SharedFileNotice {
+            peer_id: peer.into(),
+            peer_name: "PC".into(),
+            share_id: id,
+            name: name.into(),
+            is_dir: false,
+        };
+        let mut cur = None;
+        let mut q = std::collections::VecDeque::new();
+        assert_eq!(
+            sync_file_notices(true, &mut cur, &mut q, vec![notice("a", 1, "um.zip"), notice("a", 1, "um.zip"), notice("a", 2, "dois.zip")]),
+            FileNoticeSync::Show
+        );
+        assert_eq!(q.len(), 2);
+        cur = q.pop_front();
+        // Mesmo peer/share_id com nome novo (reinício no meio da sessão) entra na fila; duplicata do atual ou da fila é ignorada.
+        assert_eq!(
+            sync_file_notices(true, &mut cur, &mut q, vec![notice("a", 1, "um.zip"), notice("a", 2, "dois.zip"), notice("a", 1, "novo.zip")]),
+            FileNoticeSync::Title
+        );
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.back().unwrap().name, "novo.zip");
+        assert_eq!(sync_file_notices(false, &mut cur, &mut q, vec![notice("b", 1, "x.zip")]), FileNoticeSync::Clear);
+        assert!(cur.is_none() && q.is_empty());
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FileNoticeSync {
+    Keep,
+    Show,
+    Title,
+    Clear,
+}
+
+fn sync_file_notices(
+    enabled: bool,
+    cur: &mut Option<crate::stream::files::SharedFileNotice>,
+    queue: &mut std::collections::VecDeque<crate::stream::files::SharedFileNotice>,
+    notices: Vec<crate::stream::files::SharedFileNotice>,
+) -> FileNoticeSync {
+    if !enabled {
+        let had = cur.take().is_some() || !queue.is_empty();
+        queue.clear();
+        return if had { FileNoticeSync::Clear } else { FileNoticeSync::Keep };
+    }
+    let prev_more = queue.len();
+    for n in notices {
+        let dup_cur = cur.as_ref().is_some_and(|c| c.peer_id == n.peer_id && c.share_id == n.share_id && c.name == n.name);
+        let dup_q = queue.iter().any(|c| c.peer_id == n.peer_id && c.share_id == n.share_id && c.name == n.name);
+        if !dup_cur && !dup_q {
+            queue.push_back(n);
+        }
+    }
+    if cur.is_none() {
+        if queue.is_empty() { FileNoticeSync::Keep } else { FileNoticeSync::Show }
+    } else if queue.len() != prev_more {
+        FileNoticeSync::Title
+    } else {
+        FileNoticeSync::Keep
     }
 }
 
