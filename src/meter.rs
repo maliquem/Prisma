@@ -162,20 +162,47 @@ static FULL_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Tecla que o gancho pegou, entregue ao painel.
 const WM_METER_KEY: u32 = WM_APP + 41;
 
-/// Com os controles abertos, as teclas deles vão para o medidor e não para o jogo. O jogo
-/// continua em foco: em tela cheia com outra resolução, tirar o foco dele faria a tela trocar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookAction {
+    Pass,
+    Meter,
+    Block,
+}
+
+fn hook_action(vk: u32, mods: bool) -> HookAction {
+    if mods || matches!(vk, 0x10..=0x12 | 0x2C | 0x5B | 0x5C | 0xA0..=0xA5) {
+        HookAction::Pass
+    } else if matches!(vk, 0x08 | 0x0D | 0x1B | 0x25..=0x28 | 0x30..=0x39 | 0x60..=0x69) {
+        HookAction::Meter
+    } else {
+        HookAction::Block
+    }
+}
+
+/// Com os controles abertos, as teclas do medidor vêm para cá e as demais sem modificador são
+/// bloqueadas para não irem ao jogo; modificadores e atalhos globais passam normalmente.
 unsafe extern "system" fn controls_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 && CONTROLS.load(Relaxed) {
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
-        let vk = k.vkCode;
-        let ours = matches!(vk, 0x08 | 0x0D | 0x1B | 0x25..=0x28 | 0x30..=0x39 | 0x60..=0x69);
-        let mods = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
-        if ours && !mods {
-            if w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN {
-                let h = HWND(FULL_HWND.load(Relaxed) as *mut _);
-                let _ = PostMessageW(Some(h), WM_METER_KEY, WPARAM(vk as usize), LPARAM(0));
+        let mods = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+            || GetAsyncKeyState(VK_MENU.0 as i32) < 0
+            || GetAsyncKeyState(VK_LWIN.0 as i32) < 0
+            || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
+        let down = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
+        match hook_action(k.vkCode, mods) {
+            HookAction::Pass => {}
+            HookAction::Meter => {
+                if down {
+                    let h = HWND(FULL_HWND.load(Relaxed) as *mut _);
+                    let _ = PostMessageW(Some(h), WM_METER_KEY, WPARAM(k.vkCode as usize), LPARAM(0));
+                }
+                return LRESULT(1);
             }
-            return LRESULT(1);
+            HookAction::Block => {
+                if down {
+                    return LRESULT(1);
+                }
+            }
         }
     }
     CallNextHookEx(None, code, w, l)
@@ -257,6 +284,7 @@ pub enum Input {
     Move(f32, f32),
     Click(f32, f32),
     Key(u32),
+    Focus(isize),
     Lost,
 }
 
@@ -287,7 +315,7 @@ unsafe extern "system" fn meter_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
     };
     match m {
         WM_NCHITTEST => LRESULT(if mouse { HTCLIENT as isize } else { HTTRANSPARENT as isize }),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => LRESULT(if mouse { MA_ACTIVATE as isize } else { MA_NOACTIVATE as isize }),
         WM_METER_KEY if open => {
             crate::app::with(|a| a.meter_input(Input::Key(w.0 as u32)));
             LRESULT(0)
@@ -304,6 +332,7 @@ unsafe extern "system" fn meter_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             crate::app::with(|a| a.meter_input(Input::Move(-1.0, -1.0)));
             LRESULT(0)
         }
+        WM_LBUTTONDOWN if mouse => LRESULT(0),
         WM_LBUTTONUP if mouse => {
             let (x, y) = point();
             crate::app::with(|a| a.meter_input(Input::Click(x, y)));
@@ -313,9 +342,17 @@ unsafe extern "system" fn meter_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             crate::app::with(|a| a.meter_input(Input::Key(w.0 as u32)));
             LRESULT(0)
         }
-        WM_ACTIVATE if open && w.0 & 0xffff == 0 => {
-            crate::app::with(|a| a.meter_input(Input::Lost));
-            LRESULT(0)
+        WM_ACTIVATE => {
+            if w.0 & 0xffff == 0 {
+                if open {
+                    crate::app::with(|a| a.meter_input(Input::Lost));
+                    return LRESULT(0);
+                }
+            } else if !open && mouse {
+                crate::app::with(|a| a.meter_input(Input::Focus(l.0)));
+                return LRESULT(0);
+            }
+            DefWindowProcW(h, m, w, l)
         }
         _ => DefWindowProcW(h, m, w, l),
     }
@@ -718,39 +755,53 @@ impl Meter {
         CONTROLS.load(Relaxed)
     }
 
-    /// Abre ou fecha os controles. O jogo continua em foco: as teclas dos controles chegam por
-    /// um gancho, e o clique no painel não tira o foco dele.
+    /// Abre ou fecha os controles. O completo assume o foco (soltando o cursor do jogo) e
+    /// bloqueia teclas sem modificador pelo gancho; ao fechar, devolve o foco ao jogo.
     pub fn set_controls(&mut self, on: bool) {
         if on == self.interacting() {
             return;
         }
         CONTROLS.store(on, Relaxed);
         self.typing = None;
-        self.clickable(on || MOUSE.load(Relaxed));
         unsafe {
             if on {
-                self.back = GetForegroundWindow();
+                let fg = GetForegroundWindow();
+                if fg != self.full.hwnd {
+                    self.back = fg;
+                }
                 self.row = 0;
+                self.clickable(true);
                 let mut hook = HOOK.lock().unwrap();
                 if hook.is_none() {
                     *hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(controls_hook), None, 0).ok().map(|h| h.0 as isize);
+                }
+                if GetForegroundWindow() != self.full.hwnd {
+                    activate_topmost(self.full.hwnd);
+                } else {
+                    let _ = ClipCursor(None);
                 }
             } else {
                 self.hover = None;
                 if let Some(hk) = HOOK.lock().unwrap().take() {
                     let _ = UnhookWindowsHookEx(HHOOK(hk as *mut _));
                 }
+                self.clickable(MOUSE.load(Relaxed));
+                restore_focus(self.back, self.full.hwnd);
             }
         }
     }
 
-    /// O completo recebe o mouse (sem `WS_EX_TRANSPARENT`) ou deixa ele passar para o jogo.
+    /// O completo recebe o mouse e foco (sem `WS_EX_TRANSPARENT` e `WS_EX_NOACTIVATE`) ou passa tudo ao jogo.
     fn clickable(&self, on: bool) {
         let h = self.full.hwnd;
         unsafe {
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            let t = WS_EX_TRANSPARENT.0 as isize;
-            SetWindowLongPtrW(h, GWL_EXSTYLE, if on { ex & !t } else { ex | t });
+            let bits = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
+            let next = if on { ex & !bits } else { ex | bits };
+            if next != ex {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, next);
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
         }
     }
 
@@ -772,6 +823,12 @@ impl Meter {
     pub fn input(&mut self, input: Input) -> Option<(Row, usize)> {
         let at = |list: &[(Rect, Row, usize)], x: f32, y: f32| list.iter().find(|h| x >= h.0.x && x < h.0.right() && y >= h.0.y && y < h.0.bottom()).map(|h| (h.1, h.2));
         match input {
+            Input::Focus(prev) => {
+                if prev != 0 && prev != self.full.hwnd.0 as isize {
+                    self.back = HWND(prev as *mut _);
+                }
+                self.set_controls(true);
+            }
             Input::Lost => self.set_controls(false),
             Input::Move(x, y) => self.hover = at(&self.hits, x, y),
             Input::Click(x, y) => {
@@ -1055,7 +1112,8 @@ impl Meter {
         self.save_limit(cfg);
         let want = (self.view == VIEW_COMPACT && cfg.meter_compact & COMPACT_CPU_TEMP != 0) || (self.view == VIEW_FULL && cfg.meter_items & ITEM_CPU != 0) || self.log.is_some();
         crate::sys::cputemp::WANTED.store(want, Relaxed);
-        if self.interacting() && unsafe { GetForegroundWindow() } != self.back {
+        let fg = unsafe { GetForegroundWindow() };
+        if self.interacting() && fg != self.full.hwnd && fg != self.back {
             self.set_controls(false);
         }
         let power_shown = self.view == VIEW_FULL || (self.view == VIEW_COMPACT && cfg.meter_compact & COMPACT_POWER != 0);
@@ -1071,7 +1129,7 @@ impl Meter {
             None if !self.session.exe.is_empty() => self.leave(cfg),
             _ => {}
         }
-        let focused = self.session.pid != 0 && fg_pid == self.session.pid;
+        let focused = self.session.pid != 0 && (fg_pid == self.session.pid || (self.interacting() && fg == self.full.hwnd));
         let (top, own) = self.tracker.as_ref().map_or((None, 0), |t| t.presenters(self.session.pid));
         self.keep_tracking(focused && top.is_none());
         let live = self.stats.frames > 0;
@@ -1733,6 +1791,30 @@ fn show_topmost(hwnd: HWND) {
     }
 }
 
+/// Puxa o painel completo para o foco sem perder o topo sobre jogos e solta cursor preso (`ClipCursor`).
+unsafe fn activate_topmost(h: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    let fg = GetForegroundWindow();
+    let fg_thread = GetWindowThreadProcessId(fg, None);
+    let me = GetCurrentThreadId();
+    let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+    let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    let _ = BringWindowToTop(h);
+    let _ = SetForegroundWindow(h);
+    let _ = SetFocus(Some(h));
+    let _ = ClipCursor(None);
+    if attached {
+        let _ = AttachThreadInput(me, fg_thread, false);
+    }
+}
+
+/// Devolve o foco à janela de trás quando o completo fecha os controles ainda em primeiro plano.
+unsafe fn restore_focus(back: HWND, own: HWND) {
+    if !back.is_invalid() && back != own && IsWindow(Some(back)).as_bool() && GetForegroundWindow() == own {
+        let _ = SetForegroundWindow(back);
+    }
+}
+
 /// Listra de tempo de quadro: calma quando igual, laranja quando trava.
 fn strip(c: &Canvas, r: Rect, s: &Stats) {
     let mid = r.y + r.h / 2.0;
@@ -1993,5 +2075,24 @@ mod tests {
         assert_eq!(anti_cheat_name(&exe), None);
         let _ = std::fs::remove_dir_all(root);
         assert_eq!(anti_cheat_name(r"C:\Jogos\steamapps\common\Counter-Strike Global Offensive\cs2.exe"), Some("VAC"));
+    }
+
+    #[test]
+    fn controls_hook_routes_meter_blocks_game_and_passes_hotkeys() {
+        use super::{hook_action, HookAction};
+        // Setas, Enter, Esc e números sem modificador vão para o medidor.
+        for vk in [0x08u32, 0x0D, 0x1B, 0x25, 0x26, 0x27, 0x28, 0x30, 0x39, 0x60, 0x69] {
+            assert_eq!(hook_action(vk, false), HookAction::Meter, "vk={vk:#x}");
+        }
+        // Teclas de jogo sem modificador (WASD, Espaço, Tab) ficam bloqueadas para não vazar ao jogo.
+        for vk in [b'W' as u32, b'A' as u32, b'S' as u32, b'D' as u32, 0x20, 0x09] {
+            assert_eq!(hook_action(vk, false), HookAction::Block, "vk={vk:#x}");
+        }
+        // Com modificador (atalho global Ctrl+Alt+2 etc.) ou teclas de modificador/PrintScreen, passam.
+        assert_eq!(hook_action(0x32, true), HookAction::Pass);
+        assert_eq!(hook_action(b'W' as u32, true), HookAction::Pass);
+        for vk in [0x10u32, 0x11, 0x12, 0x2C, 0x5B, 0x5C, 0xA0, 0xA5] {
+            assert_eq!(hook_action(vk, false), HookAction::Pass, "mod={vk:#x}");
+        }
     }
 }

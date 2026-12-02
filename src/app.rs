@@ -3067,6 +3067,11 @@ impl App {
         self.meter_timer();
         if view != crate::meter::VIEW_OFF {
             self.load_hdr();
+            self.meter_paint();
+            if view == crate::meter::VIEW_FULL && !self.cfg.meter_need_key {
+                self.meter.set_controls(true);
+                self.meter_paint();
+            }
         }
     }
 
@@ -3136,12 +3141,14 @@ impl App {
             if !self.on(Page::Shaders) {
                 return;
             }
+            self.meter.set_controls(false);
             if !crate::shader::cost::ask_menu(pid) {
                 crate::pages::shaders::menu_focused(self);
             }
         } else if !self.on(Page::Hdr) {
             return;
         } else if self.hdr_menu.is_open() || crate::sys::inject::HdrLive::connect(pid).is_some() {
+            self.meter.set_controls(false);
             self.hdr_menu_key();
         } else {
             self.show_main();
