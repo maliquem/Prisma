@@ -91,19 +91,38 @@ pub const REASONS: [(u64, &str); 6] = [
     (0x1, "idle"),
 ];
 
+struct LoadGuard {
+    lib: HMODULE,
+    shutdown: Option<unsafe extern "C" fn() -> i32>,
+}
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(s) = self.shutdown {
+                s();
+            }
+            let _ = FreeLibrary(self.lib);
+        }
+    }
+}
+
 impl Nvml {
     pub fn load() -> Option<Self> {
         unsafe {
             let lib = LoadLibraryW(w!("nvml.dll")).ok()?;
+            let mut guard = LoadGuard { lib, shutdown: None };
             macro_rules! sym {
                 ($n:literal) => {
                     std::mem::transmute(GetProcAddress(lib, PCSTR($n.as_ptr()))?)
                 };
             }
+            let shutdown: unsafe extern "C" fn() -> i32 = sym!(b"nvmlShutdown\0");
             let init: unsafe extern "C" fn() -> i32 = sym!(b"nvmlInit_v2\0");
             if init() != 0 {
                 return None;
             }
+            guard.shutdown = Some(shutdown);
             let get: unsafe extern "C" fn(u32, *mut *mut c_void) -> i32 =
                 sym!(b"nvmlDeviceGetHandleByIndex_v2\0");
             let mut dev = std::ptr::null_mut();
@@ -116,7 +135,7 @@ impl Nvml {
             get_name(dev, buf.as_mut_ptr(), 96);
             let end = buf.iter().position(|c| *c == 0).unwrap_or(0);
             let name = String::from_utf8_lossy(&buf[..end]).replace("NVIDIA GeForce ", "");
-            Some(Self {
+            let out = Self {
                 name,
                 dev,
                 util: sym!(b"nvmlDeviceGetUtilizationRates\0"),
@@ -145,9 +164,11 @@ impl Nvml {
                         None => String::new(),
                     }
                 },
-                shutdown: sym!(b"nvmlShutdown\0"),
+                shutdown,
                 lib,
-            })
+            };
+            std::mem::forget(guard);
+            Some(out)
         }
     }
 

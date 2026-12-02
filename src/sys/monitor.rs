@@ -121,6 +121,8 @@ pub static METER: AtomicBool = AtomicBool::new(false);
 pub static GPU_TEMP: AtomicBool = AtomicBool::new(false);
 /// O widget mostra o uso da GPU: carrega a NVML só quando há placa NVIDIA.
 pub static WIDGET_GPU: AtomicBool = AtomicBool::new(false);
+/// A aba Widget aberta precisa do mesmo cálculo nas prévias.
+pub static WIDGET_PREVIEW: AtomicBool = AtomicBool::new(false);
 /// Atualiza a cada segundo, sem as leituras caras do modo detalhado.
 pub static FAST: AtomicBool = AtomicBool::new(false);
 /// Página Desempenho aberta, ou a opção de medir com a janela fechada ligada.
@@ -431,7 +433,8 @@ pub fn spawn(hub: isize, msg: u32) -> Arc<Mutex<Snapshot>> {
 fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
     let mut kmt = Kmt::new();
     let mut nvml: Option<Nvml> = None;
-    let mut nvml_missing = false;
+    let mut nvml_at: Option<Instant> = None;
+    let mut gpu_from_nvml: Option<bool> = None;
     let mut gpu_name = String::new();
     let mut gpu_driver = String::new();
     let mhz = base_mhz();
@@ -472,17 +475,19 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
             let _ = GlobalMemoryStatusEx(&mut mem);
         }
         // A biblioteca da NVIDIA pesa cerca de 20 MB: só fica carregada com a janela, painel ou uso da GPU visível.
-        let want_nvml = detail || perf_on || PANEL.load(Ordering::Relaxed) || WIDGET_GPU.load(Ordering::Relaxed);
-        if want_nvml && nvml.is_none() && !nvml_missing {
-            nvml = Nvml::load();
-            if let Some(n) = &nvml {
-                gpu_name = n.name.clone();
-                gpu_driver = n.driver.clone();
-            } else {
-                nvml_missing = true;
+        let want_nvml = detail || perf_on || PANEL.load(Ordering::Relaxed) || WIDGET_GPU.load(Ordering::Relaxed) || WIDGET_PREVIEW.load(Ordering::Relaxed);
+        if want_nvml {
+            if nvml.is_none() && nvml_at.map_or(true, |t| t.elapsed().as_secs() >= 60) {
+                nvml_at = Some(Instant::now());
+                nvml = Nvml::load();
+                if let Some(n) = &nvml {
+                    gpu_name = n.name.clone();
+                    gpu_driver = n.driver.clone();
+                }
             }
-        } else if !want_nvml {
+        } else {
             nvml = None;
+            nvml_at = None;
         }
         // O driver só fica aberto enquanto alguém mostra a temperatura; sem ele, tenta de novo a cada 30 s.
         if (detail && super::cputemp::WANTED.load(Ordering::Relaxed)) || perf_on || super::cputemp::WIDGET.load(Ordering::Relaxed) {
@@ -500,7 +505,9 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         if GPU_TEMP.load(Ordering::Relaxed) {
             gpu.temp = kmt.as_ref().map_or(0, |k| k.temp());
         }
-        gpu = merge_gpu(gpu, nvml.as_ref().map(|n| n.read()));
+        let nv = nvml.as_ref().map(|n| n.read());
+        let from_nvml = nv.as_ref().is_some_and(|r| r.util_ok);
+        gpu = merge_gpu(gpu, nv);
 
         if detail && !trace_tried {
             trace_tried = true;
@@ -615,6 +622,11 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
 
         let ram_used = mem.ullTotalPhys - mem.ullAvailPhys;
         push(&mut h_cpu, cpu);
+        // Trocar entre kmt (fila WDDM) e NVML (carga real) muda a escala do histórico de 1 minuto.
+        if gpu_from_nvml.is_some_and(|prev| prev != from_nvml) {
+            h_gpu.clear();
+        }
+        gpu_from_nvml = Some(from_nvml);
         push(&mut h_gpu, gpu.util);
         push(&mut h_ram, mem.dwMemoryLoad as f32);
         let vp = if gpu.total > 0 { gpu.used as f32 / gpu.total as f32 * 100.0 } else { 0.0 };
@@ -696,6 +708,9 @@ mod tests {
         assert_eq!(merged.total, 12288);
         assert_eq!(merged.temp, 61);
         assert_eq!(merged.mhz, 2400);
+
+        let idle = GpuReading { util: 0.0, util_ok: true, ..Default::default() };
+        assert_eq!(merge_gpu(kmt, Some(idle)).util, 0.0);
 
         let partial = GpuReading { util: 0.0, util_ok: false, total: 0, temp: 0, ..Default::default() };
         let fallback = merge_gpu(kmt, Some(partial));

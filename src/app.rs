@@ -4583,6 +4583,7 @@ impl App {
         let detail = matches!(self.page, Page::Monitor | Page::Optimize);
         monitor::DETAIL.store(detail && self.main.is_some(), Ordering::Relaxed);
         monitor::PERF.store((self.page == Page::Performance && self.main.is_some()) || self.perf_always(), Ordering::Relaxed);
+        monitor::WIDGET_PREVIEW.store(self.page == Page::Widget && self.main.is_some(), Ordering::Relaxed);
     }
 
     fn refresh_windows(&mut self) {
