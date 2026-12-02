@@ -132,13 +132,18 @@ pub(crate) unsafe fn open_process_mode(pid: u32, exclude: bool) -> Result<Source
     Ok(Source { client, capture })
 }
 
-pub(crate) unsafe fn read(s: &Source, out: &mut Vec<f32>) {
-    while s.capture.GetNextPacketSize().unwrap_or(0) > 0 {
+pub(crate) unsafe fn read(s: &Source, out: &mut Vec<f32>) -> bool {
+    loop {
+        match s.capture.GetNextPacketSize() {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
         let mut data = std::ptr::null_mut();
         let mut frames = 0;
         let mut flags = 0;
         if s.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
-            return;
+            return false;
         }
         let n = frames as usize * 2;
         if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
@@ -146,7 +151,9 @@ pub(crate) unsafe fn read(s: &Source, out: &mut Vec<f32>) {
         } else {
             out.extend_from_slice(std::slice::from_raw_parts(data as *const f32, n));
         }
-        let _ = s.capture.ReleaseBuffer(frames);
+        if s.capture.ReleaseBuffer(frames).is_err() {
+            return false;
+        }
     }
 }
 
@@ -247,7 +254,7 @@ pub fn probe(pid: u32, ms: u64) -> String {
         let t0 = std::time::Instant::now();
         while t0.elapsed().as_millis() < ms as u128 {
             std::thread::sleep(Duration::from_millis(20));
-            read(&s, &mut v);
+            let _ = read(&s, &mut v);
         }
         let _ = s.client.Stop();
         let peak = v.iter().fold(0.0f32, |a, x| a.max(x.abs()));
@@ -272,10 +279,10 @@ unsafe fn run(system: bool, pid: u32, mic: bool, stop: &AtomicBool, tx: &Sender<
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(10));
         if let Some(s) = &sys {
-            read(s, &mut a);
+            let _ = read(s, &mut a);
         }
         if let Some(m) = &micro {
-            read(m, &mut b);
+            let _ = read(m, &mut b);
         }
         // Sem som tocando o Windows não entrega nada: completa com silêncio para manter o tempo.
         let expected = (now_100ns() - start) * RATE as i64 / 10_000_000;

@@ -61,7 +61,15 @@ pub(super) fn send_until(link: Arc<dyn Link>, perms: &AtomicU8, quit: &AtomicBoo
             }
         }
         if let Some(s) = &src {
-            unsafe { sound::read(s, &mut raw) };
+            if !unsafe { sound::read(s, &mut raw) } {
+                unsafe {
+                    let _ = s.client.Stop();
+                }
+                src = None;
+                raw.clear();
+                block.clear();
+                continue;
+            }
         }
         for lr in raw.chunks_exact(2) {
             block.push(mono(lr));

@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER, HANDLE, PROPERTYKEY, S_FALSE};
+use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HANDLE, PROPERTYKEY, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::Apo::*;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -135,6 +135,10 @@ fn format_of(t: Option<&IAudioMediaType>) -> Option<(bool, u32, u32, f32, u32)> 
     Some((u.guidFormatType == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, u.dwSamplesPerFrame, u.dwBytesPerSampleContainer, u.fFramesPerSecond, u.dwChannelMask))
 }
 
+fn is_f32_fmt(f: Option<(bool, u32, u32, f32, u32)>) -> bool {
+    matches!(f, Some((true, ch, 4, rate, _)) if ch > 0 && rate > 0.0)
+}
+
 fn format_text(t: Option<&IAudioMediaType>) -> String {
     match format_of(t) {
         Some((float, ch, bytes, rate, mask)) => format!("{} {ch} canais {} bits {rate} Hz máscara 0x{mask:X}", if float { "float" } else { "inteiro" }, bytes * 8),
@@ -180,20 +184,50 @@ impl Apo {
         }
     }
 
-    /// Aceita só float, e o mesmo formato do outro lado (o APO trabalha no lugar, sem converter).
-    fn supported(&self, side: &str, opposite: Option<&IAudioMediaType>, requested: Option<&IAudioMediaType>) -> Result<IAudioMediaType> {
-        let req = requested.ok_or(E_POINTER)?;
-        let float = format_of(Some(req)).is_some_and(|f| f.0);
-        // Mesma taxa, canais e tamanho de amostra do outro lado (o APO só copia); máscara e bits válidos
-        // podem diferir sem atrapalhar a cópia.
-        let same = match (opposite, format_of(Some(req))) {
-            (None, _) => true,
-            (Some(o), Some((_, ch, bytes, rate, _))) => format_of(Some(o)).is_some_and(|(of, och, obytes, orate, _)| of && och == ch && obytes == bytes && orate == rate),
-            _ => false,
+    /// Aceita f32 igual dos dois lados (`S_OK`) e sugere o formato do outro lado (`S_FALSE`) quando
+    /// o pedido difere em taxa, canais ou profundidade — sem isso `IsFormatSupported` do WASAPI falha.
+    fn supported_raw(&self, side: &str, opposite: *mut c_void, requested: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        unsafe { *out = std::ptr::null_mut() };
+        if requested.is_null() {
+            return E_POINTER;
+        }
+        let Some(req) = (unsafe { IAudioMediaType::from_raw_borrowed(&requested) }) else {
+            return E_POINTER;
         };
-        let ok = float && same;
-        log(&format!("instância {} {side}: pedido [{}] outro lado [{}] → {}", self.id, format_text(Some(req)), format_text(opposite), if ok { "aceito" } else { "recusado" }));
-        if ok { Ok(req.clone()) } else { Err(APOERR_FORMAT_NOT_SUPPORTED.into()) }
+        let opp = unsafe { IAudioMediaType::from_raw_borrowed(&opposite) };
+        let req_f = format_of(Some(req));
+        let opp_f = format_of(opp);
+        match opp {
+            None if is_f32_fmt(req_f) => {
+                unsafe { *out = req.clone().into_raw() };
+                log(&format!("instância {} {side}: pedido [{}] outro lado [nenhum] → aceito", self.id, format_text(Some(req))));
+                S_OK
+            }
+            None => {
+                log(&format!("instância {} {side}: pedido [{}] outro lado [nenhum] → recusado", self.id, format_text(Some(req))));
+                APOERR_FORMAT_NOT_SUPPORTED
+            }
+            Some(o) if !is_f32_fmt(opp_f) => {
+                log(&format!("instância {} {side}: pedido [{}] outro lado [{}] → recusado", self.id, format_text(Some(req)), format_text(Some(o))));
+                APOERR_FORMAT_NOT_SUPPORTED
+            }
+            Some(o) => {
+                let (_, och, obytes, orate, _) = opp_f.unwrap();
+                if is_f32_fmt(req_f) && req_f.is_some_and(|(_, ch, bytes, rate, _)| ch == och && bytes == obytes && rate == orate) {
+                    unsafe { *out = req.clone().into_raw() };
+                    log(&format!("instância {} {side}: pedido [{}] outro lado [{}] → aceito", self.id, format_text(Some(req)), format_text(Some(o))));
+                    S_OK
+                } else {
+                    let msg = format_text(Some(o));
+                    unsafe { *out = o.clone().into_raw() };
+                    log(&format!("instância {} {side}: pedido [{}] outro lado [{msg}] → sugerido [{msg}]", self.id, format_text(Some(req))));
+                    S_FALSE
+                }
+            }
+        }
     }
 }
 
@@ -270,12 +304,13 @@ impl IAudioProcessingObject_Impl for Agg {
         })
     }
 
-    fn IsInputFormatSupported(&self, poppositeformat: Ref<IAudioMediaType>, prequestedinputformat: Ref<IAudioMediaType>) -> Result<IAudioMediaType> {
-        guard(Err(E_FAIL.into()), "IsInputFormatSupported", || self.supported("entrada", poppositeformat.as_ref(), prequestedinputformat.as_ref()))
+    // `APO_VTBL` aponta direto para `apo_is_*_format_supported` para poder devolver `S_FALSE` com `*ppSupported`.
+    fn IsInputFormatSupported(&self, _poppositeformat: Ref<IAudioMediaType>, _prequestedinputformat: Ref<IAudioMediaType>) -> Result<IAudioMediaType> {
+        Err(E_NOTIMPL.into())
     }
 
-    fn IsOutputFormatSupported(&self, poppositeformat: Ref<IAudioMediaType>, prequestedoutputformat: Ref<IAudioMediaType>) -> Result<IAudioMediaType> {
-        guard(Err(E_FAIL.into()), "IsOutputFormatSupported", || self.supported("saída", poppositeformat.as_ref(), prequestedoutputformat.as_ref()))
+    fn IsOutputFormatSupported(&self, _poppositeformat: Ref<IAudioMediaType>, _prequestedoutputformat: Ref<IAudioMediaType>) -> Result<IAudioMediaType> {
+        Err(E_NOTIMPL.into())
     }
 
     fn GetInputChannelCount(&self) -> Result<u32> {
@@ -295,7 +330,7 @@ impl IAudioProcessingObjectConfiguration_Impl for Agg {
                 log(&format!("instância {} LockForProcess sem formato", self.id));
                 return Err(E_INVALIDARG.into());
             };
-            if !float {
+            if !is_f32_fmt(Some((float, ch, bytes, rate, mask))) {
                 return Err(APOERR_FORMAT_NOT_SUPPORTED.into());
             }
             self.channels.store(ch, Relaxed);
@@ -397,9 +432,38 @@ pub struct Agg {
     state: Apo,
 }
 
+unsafe extern "system" fn apo_is_input_format_supported(
+    this: *mut c_void,
+    opposite: *mut c_void,
+    requested: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    guard(E_FAIL, "IsInputFormatSupported", || unsafe {
+        let agg = &*((this as *const *const c_void).offset(-1) as *const Agg);
+        agg.supported_raw("entrada", opposite, requested, out)
+    })
+}
+
+unsafe extern "system" fn apo_is_output_format_supported(
+    this: *mut c_void,
+    opposite: *mut c_void,
+    requested: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    guard(E_FAIL, "IsOutputFormatSupported", || unsafe {
+        let agg = &*((this as *const *const c_void).offset(-1) as *const Agg);
+        agg.supported_raw("saída", opposite, requested, out)
+    })
+}
+
 // Os OFFSETs contam ponteiros do campo da interface até o começo do `Agg`.
 static UNK_VTBL: windows_core::IUnknown_Vtbl = windows_core::IUnknown_Vtbl { QueryInterface: inner_qi, AddRef: inner_addref, Release: inner_release };
-static APO_VTBL: IAudioProcessingObject_Vtbl = IAudioProcessingObject_Vtbl::new::<Agg, -1>();
+static APO_VTBL: IAudioProcessingObject_Vtbl = {
+    let mut v = IAudioProcessingObject_Vtbl::new::<Agg, -1>();
+    v.IsInputFormatSupported = apo_is_input_format_supported;
+    v.IsOutputFormatSupported = apo_is_output_format_supported;
+    v
+};
 static RT_VTBL: IAudioProcessingObjectRT_Vtbl = IAudioProcessingObjectRT_Vtbl::new::<Agg, -2>();
 static CFG_VTBL: IAudioProcessingObjectConfiguration_Vtbl = IAudioProcessingObjectConfiguration_Vtbl::new::<Agg, -3>();
 static SFX_VTBL: IAudioSystemEffects2_Vtbl = IAudioSystemEffects2_Vtbl::new::<Agg, -4>();

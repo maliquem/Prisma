@@ -1284,6 +1284,11 @@ pub fn start(background: bool) {
             if app.on(Page::Reminders) {
                 crate::reminders::start(hub);
             }
+            std::thread::spawn(|| {
+                if let Some(line) = crate::sys::eqapo::refresh_dll() {
+                    crate::config::log(&format!("equalizador: {line}"));
+                }
+            });
         }
         let open = !background && !testing;
         // O .exe pode ter mudado de lugar (atualização, portátil movido): o item aponta para este.

@@ -806,7 +806,8 @@ fn top_pids(names: &[&str]) -> Vec<(u32, String)> {
 /// De onde vem o som: o PC todo, só um programa, o PC sem um programa, ou uma saída escolhida.
 #[derive(Clone, PartialEq, Debug)]
 enum SoundFrom {
-    All,
+    /// O PC todo, na saída padrão atual (id do Windows para perceber quando a saída padrão troca).
+    All(String),
     Only(u32),
     Without(u32),
     /// A saída escolhida nas opções (id do Windows): o que toca nela, sem tirar programa.
@@ -873,7 +874,7 @@ fn sound_from(opts: &Opts, viewer_here: Option<u32>, keep: Option<u32>) -> (Soun
             return (SoundFrom::Without(pid), format!("sem {name} (programa de chamada){note}"));
         }
     }
-    (SoundFrom::All, format!("o PC todo{note}"))
+    (SoundFrom::All(crate::sys::audio::default_id(false).unwrap_or_default()), format!("o PC todo{note}"))
 }
 
 /// Som do PC em blocos de 5 ms, para quem tem a permissão de som. A origem segue as opções e os
@@ -881,8 +882,8 @@ fn sound_from(opts: &Opts, viewer_here: Option<u32>, keep: Option<u32>) -> (Soun
 /// captura quando a decisão muda (procurar processos e sessões de som atrasaria os blocos).
 /// Quem tem `true` ao lado recebe o som em Opus.
 pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: Option<u32>, stop: Arc<AtomicBool>) {
-    // A origem do som, e a entrada que vai junto (vazio: nenhuma).
-    type Choice = (SoundFrom, String, String);
+    // A origem do som, e a entrada que vai junto ((chave que inclui a entrada padrão, id/padrao)).
+    type Choice = (SoundFrom, String, (String, String));
     let choice: Arc<Mutex<Option<Choice>>> = Arc::new(Mutex::new(None));
     let chooser = {
         let (choice, stop) = (choice.clone(), stop.clone());
@@ -898,7 +899,12 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
                     SoundFrom::Without(p) => Some(p),
                     _ => None,
                 };
-                *choice.lock().unwrap() = Some((from, text, opts.sound_in.clone()));
+                let mic_key = if opts.sound_in == super::MIC_DEFAULT {
+                    crate::sys::audio::default_id(true).unwrap_or_else(|| super::MIC_DEFAULT.to_string())
+                } else {
+                    opts.sound_in.clone()
+                };
+                *choice.lock().unwrap() = Some((from, text, (mic_key, opts.sound_in)));
                 for _ in 0..10 {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -912,8 +918,10 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut src: Option<sound::Source> = None;
         let mut from: Option<SoundFrom> = None;
+        let mut last_src_err = String::new();
         let mut mic: Option<sound::Source> = None;
         let mut mic_from: Option<String> = None;
+        let mut last_mic_err = String::new();
         let (mut a, mut m) = (Vec::<f32>::new(), Vec::<f32>::new());
         let mut pcm: Vec<f32> = Vec::new();
         let mut block = Vec::with_capacity(AUDIO_BLOCK * 4);
@@ -923,7 +931,7 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
         let mut seq = 0u32;
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(2));
-            if let Some((want, text, want_mic)) = choice.lock().unwrap().take() {
+            if let Some((want, text, (mic_key, want_mic))) = choice.lock().unwrap().take() {
                 if from.as_ref() != Some(&want) {
                     if let Some(s) = src.take() {
                         let _ = s.client.Stop();
@@ -932,49 +940,76 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
                     let s = match &want {
                         SoundFrom::Only(pid) => sound::open_process_mode(*pid, false),
                         SoundFrom::Without(pid) => sound::open_process_mode(*pid, true),
-                        SoundFrom::All => sound::open(eRender, true),
-                        SoundFrom::Device(id) => sound::open_on(id, eRender, true),
+                        SoundFrom::All(id) | SoundFrom::Device(id) => sound::open_on(id, eRender, true),
                     };
-                    from = Some(want);
                     match s {
                         Ok(s) => {
+                            last_src_err.clear();
                             eprintln!("som: {text}");
+                            from = Some(want);
                             src = Some(s);
                         }
-                        Err(e) => eprintln!("sem som ({text}): {e:?}"),
+                        Err(e) => {
+                            from = None;
+                            let err = format!("sem som ({text}): {e:?}");
+                            if err != last_src_err {
+                                eprintln!("{err}");
+                                last_src_err = err;
+                            }
+                        }
                     }
                 }
-                if mic_from.as_ref() != Some(&want_mic) {
+                if mic_from.as_ref() != Some(&mic_key) {
                     if let Some(s) = mic.take() {
                         let _ = s.client.Stop();
                     }
                     m.clear();
                     if want_mic.is_empty() {
+                        last_mic_err.clear();
                         if mic_from.as_ref().is_some_and(|old| !old.is_empty()) {
                             eprintln!("microfone do host desligado");
                         }
+                        mic_from = Some(mic_key);
                     } else {
                         let id = if want_mic == super::MIC_DEFAULT { "" } else { want_mic.as_str() };
                         let name = if id.is_empty() { "a entrada padrão".to_string() } else { format!("«{}»", device_name(id, true)) };
                         match sound::open_on(id, windows::Win32::Media::Audio::eCapture, false) {
                             Ok(s) => {
+                                last_mic_err.clear();
                                 eprintln!("entrada junto com o som: {name}");
+                                mic_from = Some(mic_key);
                                 mic = Some(s);
                             }
-                            Err(e) => eprintln!("a entrada {name} não abriu: {e:?}"),
+                            Err(e) => {
+                                mic_from = None;
+                                let err = format!("a entrada {name} não abriu: {e:?}");
+                                if err != last_mic_err {
+                                    eprintln!("{err}");
+                                    last_mic_err = err;
+                                }
+                            }
                         }
                     }
-                    mic_from = Some(want_mic);
                 }
             }
             if let Some(s) = &src {
-                sound::read(s, &mut a);
+                if !sound::read(s, &mut a) {
+                    let _ = s.client.Stop();
+                    src = None;
+                    from = None;
+                    a.clear();
+                }
+            }
+            if let Some(s) = &mic {
+                if !sound::read(s, &mut m) {
+                    let _ = s.client.Stop();
+                    mic = None;
+                    mic_from = None;
+                    m.clear();
+                }
             }
             match &mic {
-                Some(s) => {
-                    sound::read(s, &mut m);
-                    mix(&mut a, &mut m, &mut pcm);
-                }
+                Some(_) => mix(&mut a, &mut m, &mut pcm),
                 None => pcm.append(&mut a),
             }
             while pcm.len() >= AUDIO_BLOCK * 2 {
@@ -3192,5 +3227,11 @@ mod tests {
         pads_tick_with(&mut r, false, || false, &mut out, false);
         assert!(pad_msg(&mut r, msg(0, 0, 4, 0x1000), &mut out));
         assert_eq!(r.pads(), 1);
+    }
+
+    #[test]
+    fn sound_from_all_detects_default_device_change() {
+        assert_eq!(SoundFrom::All("dev-a".into()), SoundFrom::All("dev-a".into()));
+        assert_ne!(SoundFrom::All("dev-a".into()), SoundFrom::All("dev-b".into()));
     }
 }

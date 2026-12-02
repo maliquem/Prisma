@@ -3,12 +3,12 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Foundation::{E_POINTER, S_OK};
+use windows::Win32::Foundation::{E_POINTER, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::Apo::*;
 use windows::Win32::Media::Audio::WAVEFORMATEX;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::IClassFactory;
-use windows_core::{BOOL, GUID, IUnknown, Interface, Ref, Result, implement};
+use windows_core::{BOOL, GUID, HRESULT, IUnknown, Interface, Ref, Result, implement};
 
 const RATE: u32 = 48_000;
 const CH: u32 = 2;
@@ -20,12 +20,38 @@ struct MediaType {
     wfx: std::cell::UnsafeCell<WAVEFORMATEX>,
 }
 
-fn media(float: bool) -> IAudioMediaType {
+fn media_fmt(float: bool, ch: u32, rate: u32) -> IAudioMediaType {
     let bytes = if float { 4 } else { 2 };
     let guid = if float { KSDATAFORMAT_SUBTYPE_IEEE_FLOAT } else { GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71) };
-    let u = UNCOMPRESSEDAUDIOFORMAT { guidFormatType: guid, dwSamplesPerFrame: CH, dwBytesPerSampleContainer: bytes, dwValidBitsPerSample: bytes * 8, fFramesPerSecond: RATE as f32, dwChannelMask: 3 };
-    let wfx = WAVEFORMATEX { wFormatTag: if float { 3 } else { 1 }, nChannels: CH as u16, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * CH * bytes, nBlockAlign: (CH * bytes) as u16, wBitsPerSample: (bytes * 8) as u16, cbSize: 0 };
+    let mask = if ch == 8 { 0x63F } else { 3 };
+    let u = UNCOMPRESSEDAUDIOFORMAT { guidFormatType: guid, dwSamplesPerFrame: ch, dwBytesPerSampleContainer: bytes, dwValidBitsPerSample: bytes * 8, fFramesPerSecond: rate as f32, dwChannelMask: mask };
+    let wfx = WAVEFORMATEX { wFormatTag: if float { 3 } else { 1 }, nChannels: ch as u16, nSamplesPerSec: rate, nAvgBytesPerSec: rate * ch * bytes, nBlockAlign: (ch * bytes) as u16, wBitsPerSample: (bytes * 8) as u16, cbSize: 0 };
     MediaType { u, wfx: wfx.into() }.into()
+}
+
+fn media(float: bool) -> IAudioMediaType {
+    media_fmt(float, CH, RATE)
+}
+
+unsafe fn query_format_raw(
+    apo: &IAudioProcessingObject,
+    input: bool,
+    opp: Option<&IAudioMediaType>,
+    req: Option<&IAudioMediaType>,
+) -> (HRESULT, Option<IAudioMediaType>) {
+    let vtbl = Interface::vtable(apo);
+    let mut raw_out = std::ptr::null_mut();
+    let f = if input { vtbl.IsInputFormatSupported } else { vtbl.IsOutputFormatSupported };
+    let hr = unsafe {
+        f(
+            apo.as_raw(),
+            opp.map_or(std::ptr::null_mut(), Interface::as_raw),
+            req.map_or(std::ptr::null_mut(), Interface::as_raw),
+            &mut raw_out,
+        )
+    };
+    let out = if raw_out.is_null() { None } else { Some(unsafe { IAudioMediaType::from_raw(raw_out) }) };
+    (hr, out)
 }
 
 impl IAudioMediaType_Impl for MediaType_Impl {
@@ -103,11 +129,46 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
     let bytes = unsafe { std::slice::from_raw_parts(&init as *const _ as *const u8, std::mem::size_of_val(&init)) };
     unsafe { apo.Initialize(bytes) }?;
 
-    // Formato: float igual dos dois lados passa; inteiro é recusado.
+    // Formato: f32 igual dos dois lados devolve S_OK; taxa/canais/inteiro diferentes sugerem o outro lado com S_FALSE.
     let f = media(true);
     let back = unsafe { apo.IsInputFormatSupported(&f, &f) }?;
     assert_eq!(back.as_raw(), f.as_raw());
-    assert!(unsafe { apo.IsOutputFormatSupported(&f, &media(false)) }.is_err());
+    let f192 = media_fmt(true, 2, 192_000);
+    let f8ch192 = media_fmt(true, 8, 192_000);
+    let i16_48 = media(false);
+    // 1. Entrada igual -> S_OK + req
+    let (hr, sug) = unsafe { query_format_raw(&apo, true, Some(&f), Some(&f)) };
+    assert_eq!(hr, S_OK);
+    assert_eq!(sug.as_ref().map(Interface::as_raw), Some(f.as_raw()));
+    // 2. Taxa diferente (48k vs 192k) -> S_FALSE + 192k
+    let (hr, sug) = unsafe { query_format_raw(&apo, true, Some(&f192), Some(&f)) };
+    assert_eq!(hr, S_FALSE);
+    assert_eq!(sug.as_ref().map(Interface::as_raw), Some(f192.as_raw()));
+    // 3. Canais diferentes (8ch vs 2ch) -> S_FALSE + 2ch
+    let (hr, sug) = unsafe { query_format_raw(&apo, true, Some(&f192), Some(&f8ch192)) };
+    assert_eq!(hr, S_FALSE);
+    assert_eq!(sug.as_ref().map(Interface::as_raw), Some(f192.as_raw()));
+    // 4. Inteiro pedido vs float oposto -> S_FALSE + float oposto (entrada e saída)
+    let (hr, sug) = unsafe { query_format_raw(&apo, false, Some(&f192), Some(&i16_48)) };
+    assert_eq!(hr, S_FALSE);
+    assert_eq!(sug.as_ref().map(Interface::as_raw), Some(f192.as_raw()));
+    // 5. Sem formato oposto e float -> S_OK + req
+    let (hr, sug) = unsafe { query_format_raw(&apo, true, None, Some(&f)) };
+    assert_eq!(hr, S_OK);
+    assert_eq!(sug.as_ref().map(Interface::as_raw), Some(f.as_raw()));
+    // 6. Sem formato oposto e inteiro -> APOERR_FORMAT_NOT_SUPPORTED
+    let (hr, sug) = unsafe { query_format_raw(&apo, false, None, Some(&i16_48)) };
+    assert_eq!(hr, APOERR_FORMAT_NOT_SUPPORTED);
+    assert!(sug.is_none());
+    // 7. Oposto não é float -> APOERR_FORMAT_NOT_SUPPORTED
+    let (hr, sug) = unsafe { query_format_raw(&apo, true, Some(&i16_48), Some(&f)) };
+    assert_eq!(hr, APOERR_FORMAT_NOT_SUPPORTED);
+    assert!(sug.is_none());
+    // 8. Ponteiro nulo -> E_POINTER
+    let (hr, sug) = unsafe { query_format_raw(&apo, true, Some(&f), None) };
+    assert_eq!(hr, E_POINTER);
+    assert!(sug.is_none());
+    assert_eq!(unsafe { (Interface::vtable(&apo).IsInputFormatSupported)(apo.as_raw(), f.as_raw(), f.as_raw(), std::ptr::null_mut()) }, E_POINTER);
 
     let frames = 480u32;
     let n = (frames * CH) as usize;
@@ -194,7 +255,7 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
     drop((via_agg, agg_rt, agg, inner, factory));
 
     let text = std::fs::read_to_string(&log).expect("log não foi escrito");
-    for wanted in ["criada", "Initialize", "versão 2", "aceito", "recusado", "LockForProcess: entrada [float 2 canais 32 bits 48000 Hz", "chamadas=9 quadros=4320 silenciosos=1 copias=6", "sem perfil", "com aviso", "perfil.txt (0 filtros", "sozinha", "agregada", "instância 2 destruída"] {
+    for wanted in ["criada", "Initialize", "versão 2", "aceito", "sugerido", "recusado", "LockForProcess: entrada [float 2 canais 32 bits 48000 Hz", "chamadas=9 quadros=4320 silenciosos=1 copias=6", "sem perfil", "com aviso", "perfil.txt (0 filtros", "sozinha", "agregada", "instância 2 destruída"] {
         assert!(text.contains(wanted), "falta \"{wanted}\" no log:\n{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);

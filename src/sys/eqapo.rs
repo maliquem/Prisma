@@ -160,14 +160,51 @@ fn install(ids: &[String]) -> Result<(), String> {
     res
 }
 
-fn install_stopped(ids: &[String]) -> Result<(), String> {
-    let dll = dll_path();
+fn write_dll(dll: &std::path::Path) -> Result<(), String> {
     if let Some(dir) = dll.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("pasta da DLL: {e}"))?;
     }
-    if std::fs::read(&dll).ok().as_deref() != Some(DLL) {
-        std::fs::write(&dll, DLL).map_err(|e| format!("não gravei {}: {e}", dll.display()))?;
+    if std::fs::read(dll).ok().as_deref() == Some(DLL) {
+        return Ok(());
     }
+    let t = std::time::Instant::now();
+    loop {
+        match std::fs::write(dll, DLL) {
+            Ok(()) => return Ok(()),
+            Err(e) if t.elapsed() > std::time::Duration::from_secs(5) => {
+                return Err(format!("não gravei {}: {e}", dll.display()));
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+    }
+}
+
+/// Atualiza a DLL já instalada quando o Prisma muda de versão, como administrador.
+pub fn refresh_dll() -> Option<String> {
+    if !registered() || !crate::startup::is_installed() {
+        return None;
+    }
+    let dll = dll_path();
+    if std::fs::read(&dll).ok().as_deref() == Some(DLL) {
+        return None;
+    }
+    if !crate::startup::is_elevated() {
+        return Some("o motor do equalizador é de outra versão, e trocar pede administrador".into());
+    }
+    audio_stop();
+    let res = write_dll(&dll);
+    audio_start();
+    let msg = match res {
+        Ok(()) => format!("motor do equalizador trocado pela versão {}", env!("CARGO_PKG_VERSION")),
+        Err(e) => format!("não deu para trocar o motor do equalizador pela versão {}: {e}", env!("CARGO_PKG_VERSION")),
+    };
+    log(&msg);
+    Some(msg)
+}
+
+fn install_stopped(ids: &[String]) -> Result<(), String> {
+    write_dll(&dll_path())?;
+    let dll = dll_path();
     let com = com_key();
     let apo = apo_key();
     let mut ok = write_text(&com, "", "Prisma EQ")
