@@ -1,8 +1,8 @@
 # Plano: Roadmap de Melhorias e Novas Funções (Prisma 2.4+)
 
 Serve para: guiar as 6 fases de melhorias e novas funções do Prisma.
-Estado (2026-12-01): Fases 0 a 5 concluídas na `master` (base até `3a4b2fb`); Fase 6 concluída e revisada (`analise` + QA visual) na branch `fase-6-export-qualidade` (merge na `master` pendente).
-Próximo passo: fazer o merge de `fase-6-export-qualidade` na `master` para validação da build final.
+Estado (2026-12-01): Fases 0 a 6 concluídas na `master` e preparadas para o release `v2.5.0`.
+Próximo passo: assinar e publicar o rascunho da `v2.5.0` com `tools/publish.ps1 -Version 2.5.0`.
 
 ---
 
