@@ -24,6 +24,55 @@ fn mono(lr: &[f32]) -> i16 {
     (((lr[0] + lr[1]) * 0.5).clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
+fn mic_step<S>(
+    perm: bool,
+    src: &mut Option<S>,
+    last_try: &mut Option<Instant>,
+    last_err: &mut String,
+    now: Instant,
+    open: impl FnOnce() -> std::result::Result<S, String>,
+    stop: impl FnOnce(S),
+    read: impl FnOnce(&S) -> bool,
+) -> bool {
+    if !perm {
+        if let Some(s) = src.take() {
+            stop(s);
+            eprintln!("microfone: parado (o host não deu a permissão)");
+        }
+        *last_try = None;
+        last_err.clear();
+        return false;
+    }
+    if src.is_none() && last_try.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+        *last_try = Some(now);
+        match open() {
+            Ok(s) => {
+                last_err.clear();
+                eprintln!("microfone: mandando a entrada padrão ao host");
+                *src = Some(s);
+            }
+            Err(e) => {
+                let err = format!("microfone: a entrada padrão não abriu: {e}");
+                if err != *last_err {
+                    eprintln!("{err}");
+                    *last_err = err;
+                }
+            }
+        }
+    }
+    if let Some(s) = src.as_ref() {
+        if !read(s) {
+            if let Some(s) = src.take() {
+                stop(s);
+            }
+            *last_try = None;
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
 /// Quem assiste: capta a entrada padrão e manda ao host enquanto ele der a permissão, até `quit`.
 // shortcut: PCM de 16 bits (~770 kbit/s falando); passar para o Opus quando ele chegar ao compartilhamento.
 pub(super) fn send_until(link: Arc<dyn Link>, perms: &AtomicU8, quit: &AtomicBool) {
@@ -31,45 +80,30 @@ pub(super) fn send_until(link: Arc<dyn Link>, perms: &AtomicU8, quit: &AtomicBoo
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut src: Option<sound::Source> = None;
+    let mut last_try: Option<Instant> = None;
+    let mut last_err = String::new();
     let mut raw: Vec<f32> = Vec::new();
     let mut block: Vec<i16> = Vec::with_capacity(MIC_BLOCK);
     let mut bytes = Vec::with_capacity(MIC_BLOCK * 2);
     let mut out = Vec::with_capacity(MTU);
     while !quit.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
-        if perms.load(Ordering::Relaxed) & MIC == 0 {
-            if let Some(s) = src.take() {
-                unsafe {
-                    let _ = s.client.Stop();
-                }
-                eprintln!("microfone: parado (o host não deu a permissão)");
-            }
+        let ok = mic_step(
+            perms.load(Ordering::Relaxed) & MIC != 0,
+            &mut src,
+            &mut last_try,
+            &mut last_err,
+            Instant::now(),
+            || unsafe { sound::open_on("", eCapture, false) }.map_err(|e| format!("{e:?}")),
+            |s| unsafe {
+                let _ = s.client.Stop();
+            },
+            |s| unsafe { sound::read(s, &mut raw) },
+        );
+        if !ok {
             raw.clear();
             block.clear();
             continue;
-        }
-        if src.is_none() {
-            match unsafe { sound::open_on("", eCapture, false) } {
-                Ok(s) => {
-                    eprintln!("microfone: mandando a entrada padrão ao host");
-                    src = Some(s);
-                }
-                Err(e) => {
-                    eprintln!("microfone: a entrada padrão não abriu: {e:?}");
-                    return;
-                }
-            }
-        }
-        if let Some(s) = &src {
-            if !unsafe { sound::read(s, &mut raw) } {
-                unsafe {
-                    let _ = s.client.Stop();
-                }
-                src = None;
-                raw.clear();
-                block.clear();
-                continue;
-            }
         }
         for lr in raw.chunks_exact(2) {
             block.push(mono(lr));
@@ -169,5 +203,27 @@ mod tests {
         c.push("b", &[3, 0]);
         assert_eq!(c.spk.audio.lock().unwrap().back(), Some(&3));
         assert_eq!(c.owner.as_ref().unwrap().0, "b");
+    }
+
+    #[test]
+    fn microfone_tenta_de_novo_sem_morrer() {
+        let (mut src, mut last_try, mut last_err) = (None::<u32>, None, String::new());
+        let t0 = Instant::now();
+        // Falha inicial não encerra; espera 1 s antes de tentar outra vez.
+        assert!(!mic_step(true, &mut src, &mut last_try, &mut last_err, t0, || Err("ocupado".into()), |_| {}, |_| true));
+        assert!(src.is_none());
+        let mut called = false;
+        assert!(!mic_step(true, &mut src, &mut last_try, &mut last_err, t0 + Duration::from_millis(200), || { called = true; Ok(1) }, |_| {}, |_| true));
+        assert!(!called);
+        // Após 1 s, abre e lê normalmente.
+        assert!(mic_step(true, &mut src, &mut last_try, &mut last_err, t0 + Duration::from_secs(1), || Ok(1), |_| {}, |_| true));
+        assert_eq!(src, Some(1));
+        // Erro de leitura solta o dispositivo e reabre na chamada seguinte.
+        let mut stopped = 0;
+        assert!(!mic_step(true, &mut src, &mut last_try, &mut last_err, t0 + Duration::from_secs(2), || Ok(2), |s| stopped = s, |_| false));
+        assert_eq!(stopped, 1);
+        assert!(src.is_none());
+        assert!(mic_step(true, &mut src, &mut last_try, &mut last_err, t0 + Duration::from_secs(2), || Ok(2), |_| {}, |_| true));
+        assert_eq!(src, Some(2));
     }
 }

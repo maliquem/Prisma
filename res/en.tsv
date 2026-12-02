@@ -2685,6 +2685,11 @@ O Windows vai pedir administrador. O Prisma copia o motor para Arquivos de Progr
 Remover de todos	Remove from all
 Remover o equalizador de todos os aparelhos?	Remove the equalizer from all devices?
 O Windows vai pedir administrador. Cada aparelho volta à configuração original, o motor sai do Windows e o som reinicia. Os perfis ficam guardados.	Windows will ask for administrator. Each device returns to its original configuration, the engine leaves Windows and the sound restarts. The profiles are kept.
+O motor do equalizador foi atualizado nesta versão do Prisma e precisa atualizar no Windows.	The equalizer engine was updated in this version of Prisma and needs to be updated in Windows.
+Atualizar motor…	Update engine…
+Atualizar o motor do equalizador?	Update the equalizer engine?
+O Windows vai pedir administrador. O motor será atualizado e o som do Windows reinicia (alguns segundos de silêncio).	Windows will ask for administrator. The engine will be updated and Windows sound restarts (a few seconds of silence).
+O motor do equalizador precisa atualizar (abra Som > Equalizador)	The equalizer engine needs an update (open Sound > Equalizer)
 Equalizador	Equalizer
 Paramétrico	Parametric
 Gráfico	Graphic

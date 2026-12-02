@@ -2679,6 +2679,11 @@ O Windows vai pedir administrador. O Prisma copia o motor para Arquivos de Progr
 Remover de todos	Удалить везде
 Remover o equalizador de todos os aparelhos?	Удалить эквалайзер со всех устройств?
 O Windows vai pedir administrador. Cada aparelho volta à configuração original, o motor sai do Windows e o som reinicia. Os perfis ficam guardados.	Windows запросит права администратора. Каждое устройство вернётся к исходной конфигурации, движок будет удалён из Windows, а звук перезапустится. Профили сохранятся.
+O motor do equalizador foi atualizado nesta versão do Prisma e precisa atualizar no Windows.	Движок эквалайзера был обновлён в этой версии Prisma и требует обновления в Windows.
+Atualizar motor…	Обновить движок…
+Atualizar o motor do equalizador?	Обновить движок эквалайзера?
+O Windows vai pedir administrador. O motor será atualizado e o som do Windows reinicia (alguns segundos de silêncio).	Windows запросит права администратора. Движок будет обновлён, а звук Windows перезапустится (несколько секунд тишины).
+O motor do equalizador precisa atualizar (abra Som > Equalizador)	Движок эквалайзера требует обновления (откройте Звук > Эквалайзер)
 Equalizador	Эквалайзер
 Paramétrico	Параметрический
 Gráfico	Графический

@@ -2679,6 +2679,11 @@ O Windows vai pedir administrador. O Prisma copia o motor para Arquivos de Progr
 Remover de todos	从所有设备移除
 Remover o equalizador de todos os aparelhos?	要从所有设备移除均衡器吗？
 O Windows vai pedir administrador. Cada aparelho volta à configuração original, o motor sai do Windows e o som reinicia. Os perfis ficam guardados.	Windows 会请求管理员权限。每个设备都会恢复到原始配置，引擎会从 Windows 中移除，声音会重启。配置文件会保留。
+O motor do equalizador foi atualizado nesta versão do Prisma e precisa atualizar no Windows.	均衡器引擎已在当前版本的 Prisma 中更新，需要在 Windows 中更新。
+Atualizar motor…	更新引擎…
+Atualizar o motor do equalizador?	更新均衡器引擎？
+O Windows vai pedir administrador. O motor será atualizado e o som do Windows reinicia (alguns segundos de silêncio).	Windows 将请求管理员权限。引擎将被更新，Windows 声音会重启（静音几秒钟）。
+O motor do equalizador precisa atualizar (abra Som > Equalizador)	均衡器引擎需要更新（请打开 声音 > 均衡器）
 Equalizador	均衡器
 Paramétrico	参量
 Gráfico	图形

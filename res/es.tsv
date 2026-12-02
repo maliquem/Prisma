@@ -2679,6 +2679,11 @@ O Windows vai pedir administrador. O Prisma copia o motor para Arquivos de Progr
 Remover de todos	Quitar de todos
 Remover o equalizador de todos os aparelhos?	¿Quitar el ecualizador de todos los dispositivos?
 O Windows vai pedir administrador. Cada aparelho volta à configuração original, o motor sai do Windows e o som reinicia. Os perfis ficam guardados.	Windows pedirá administrador. Cada dispositivo vuelve a su configuración original, el motor sale de Windows y el sonido se reinicia. Los perfiles se conservan.
+O motor do equalizador foi atualizado nesta versão do Prisma e precisa atualizar no Windows.	El motor del ecualizador se actualizó en esta versión de Prisma y necesita actualizarse en Windows.
+Atualizar motor…	Actualizar motor…
+Atualizar o motor do equalizador?	¿Actualizar el motor del ecualizador?
+O Windows vai pedir administrador. O motor será atualizado e o som do Windows reinicia (alguns segundos de silêncio).	Windows pedirá administrador. El motor se actualizará y el sonido de Windows se reinicia (unos segundos de silencio).
+O motor do equalizador precisa atualizar (abra Som > Equalizador)	El motor del ecualizador necesita actualizarse (abre Sonido > Ecualizador)
 Equalizador	Ecualizador
 Paramétrico	Paramétrico
 Gráfico	Gráfico

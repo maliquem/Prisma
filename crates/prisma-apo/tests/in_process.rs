@@ -164,10 +164,12 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
     let (hr, sug) = unsafe { query_format_raw(&apo, true, Some(&i16_48), Some(&f)) };
     assert_eq!(hr, APOERR_FORMAT_NOT_SUPPORTED);
     assert!(sug.is_none());
-    // 8. Ponteiro nulo -> E_POINTER
+    // 8. Ponteiro nulo (requested, out ou this) -> E_POINTER
     let (hr, sug) = unsafe { query_format_raw(&apo, true, Some(&f), None) };
     assert_eq!(hr, E_POINTER);
     assert!(sug.is_none());
+    let mut raw_dummy = std::ptr::null_mut();
+    assert_eq!(unsafe { (Interface::vtable(&apo).IsInputFormatSupported)(std::ptr::null_mut(), f.as_raw(), f.as_raw(), &mut raw_dummy) }, E_POINTER);
     assert_eq!(unsafe { (Interface::vtable(&apo).IsInputFormatSupported)(apo.as_raw(), f.as_raw(), f.as_raw(), std::ptr::null_mut()) }, E_POINTER);
 
     let frames = 480u32;
@@ -184,7 +186,11 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
         release(do_);
         Ok(())
     };
-    // Sem perfil: passa o som sem mexer.
+    // Sem perfil: passa o som sem mexer. Antes, confere que LockForProcess recusa entrada/saída diferentes.
+    let (di_bad, do_bad) = (descriptor(&mut input, &f), descriptor(&mut output, &f192));
+    assert!(unsafe { cfg.LockForProcess(&[&di_bad as *const _], &[&do_bad as *const _]) }.is_err());
+    release(di_bad);
+    release(do_bad);
     lock(&mut input, &mut output)?;
     assert_eq!(unsafe { apo.GetInputChannelCount() }?, CH);
 

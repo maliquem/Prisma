@@ -1274,6 +1274,7 @@ pub fn start(background: bool) {
         app.widget.set_visible(app.cfg.widget_on && app.on(Page::Widget));
         tray_add(hub, true);
         let testing = std::env::args().any(|a| a.starts_with("--test-"));
+        let open = !background && !testing;
         if !testing {
             audio::watch_default_output(hub.0 as isize);
             SetTimer(Some(hub), TIMER_ROOM, 1000, None);
@@ -1284,13 +1285,20 @@ pub fn start(background: bool) {
             if app.on(Page::Reminders) {
                 crate::reminders::start(hub);
             }
-            std::thread::spawn(|| {
-                if let Some(line) = crate::sys::eqapo::refresh_dll() {
-                    crate::config::log(&format!("equalizador: {line}"));
-                }
-            });
+            let need_eq_refresh = !app.elevated && crate::sys::eqapo::needs_refresh();
+            if open && need_eq_refresh {
+                app.toast.info("O motor do equalizador precisa atualizar (abra Som > Equalizador)");
+            }
+            if !need_eq_refresh {
+                std::thread::spawn(|| {
+                    if let Some(line) = crate::sys::eqapo::refresh_dll() {
+                        crate::config::log(&format!("equalizador: {line}"));
+                    }
+                });
+            } else {
+                crate::config::log("equalizador: o motor do equalizador é de outra versão, e trocar pede administrador");
+            }
         }
-        let open = !background && !testing;
         // O .exe pode ter mudado de lugar (atualização, portátil movido): o item aponta para este.
         if !testing && !cfg!(debug_assertions) && crate::sys::copy::menu_on() {
             std::thread::spawn(|| crate::sys::copy::set_menu(true));

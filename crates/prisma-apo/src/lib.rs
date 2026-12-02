@@ -325,12 +325,21 @@ impl IAudioProcessingObjectConfiguration_Impl for Agg {
                 log(&format!("instância {} LockForProcess recusado: {nin} entradas, {nout} saídas", self.id));
                 return Err(E_INVALIDARG.into());
             }
-            let (i, o) = unsafe { (&**ins, &**outs) };
+            let (pi, po) = unsafe { (*ins, *outs) };
+            if pi.is_null() || po.is_null() {
+                log(&format!("instância {} LockForProcess com descritor nulo", self.id));
+                return Err(E_INVALIDARG.into());
+            }
+            let (i, o) = unsafe { (&*pi, &*po) };
             let Some((float, ch, bytes, rate, mask)) = format_of(i.pFormat.as_ref()) else {
                 log(&format!("instância {} LockForProcess sem formato", self.id));
                 return Err(E_INVALIDARG.into());
             };
-            if !is_f32_fmt(Some((float, ch, bytes, rate, mask))) {
+            let Some((o_float, o_ch, o_bytes, o_rate, _)) = format_of(o.pFormat.as_ref()) else {
+                log(&format!("instância {} LockForProcess sem formato na saída", self.id));
+                return Err(E_INVALIDARG.into());
+            };
+            if !is_f32_fmt(Some((float, ch, bytes, rate, mask))) || !o_float || o_ch != ch || o_bytes != bytes || o_rate != rate {
                 return Err(APOERR_FORMAT_NOT_SUPPORTED.into());
             }
             self.channels.store(ch, Relaxed);
@@ -438,6 +447,9 @@ unsafe extern "system" fn apo_is_input_format_supported(
     requested: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
     guard(E_FAIL, "IsInputFormatSupported", || unsafe {
         let agg = &*((this as *const *const c_void).offset(-1) as *const Agg);
         agg.supported_raw("entrada", opposite, requested, out)
@@ -450,6 +462,9 @@ unsafe extern "system" fn apo_is_output_format_supported(
     requested: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
     guard(E_FAIL, "IsOutputFormatSupported", || unsafe {
         let agg = &*((this as *const *const c_void).offset(-1) as *const Agg);
         agg.supported_raw("saída", opposite, requested, out)

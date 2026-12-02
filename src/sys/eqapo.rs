@@ -87,7 +87,7 @@ pub fn active_on(guid: &str) -> bool {
     list13(guid).is_some_and(|l| l.iter().any(has)) || reg::text(Hive::Machine, &fx_key(guid), &format!("{FX},5")).is_some_and(|s| has(&s))
 }
 
-/// Abre a cópia de administrador. `op`: `install:<guid>,...`, `remove:<guid>,...` ou `remove`.
+/// Abre a cópia de administrador. `op`: `install:<guid>,...`, `remove:<guid>,...`, `remove` ou `refresh`.
 /// Devolve se deu certo (false também quando o pedido do Windows foi recusado).
 pub fn run_elevated(op: &str) -> bool {
     crate::startup::run_elevated_wait(&format!("--eq={op}")) == Some(0)
@@ -100,6 +100,7 @@ pub fn run_arg() -> Option<i32> {
         Some(("install", ids)) => install(&ids.split(',').map(str::to_string).collect::<Vec<_>>()),
         Some(("remove", ids)) => remove(Some(&ids.split(',').map(str::to_string).collect::<Vec<_>>())),
         None if op == "remove" => remove(None),
+        None if op == "refresh" => refresh(),
         _ => Err("pedido desconhecido".into()),
     };
     if let Err(e) = &ok {
@@ -160,16 +161,16 @@ fn install(ids: &[String]) -> Result<(), String> {
     res
 }
 
-fn write_dll(dll: &std::path::Path) -> Result<(), String> {
+fn write_dll_to(dll: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = dll.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("pasta da DLL: {e}"))?;
     }
-    if std::fs::read(dll).ok().as_deref() == Some(DLL) {
+    if std::fs::read(dll).ok().as_deref() == Some(bytes) {
         return Ok(());
     }
     let t = std::time::Instant::now();
     loop {
-        match std::fs::write(dll, DLL) {
+        match std::fs::write(dll, bytes) {
             Ok(()) => return Ok(()),
             Err(e) if t.elapsed() > std::time::Duration::from_secs(5) => {
                 return Err(format!("não gravei {}: {e}", dll.display()));
@@ -179,32 +180,44 @@ fn write_dll(dll: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Atualiza a DLL já instalada quando o Prisma muda de versão, como administrador.
-pub fn refresh_dll() -> Option<String> {
-    if !registered() || !crate::startup::is_installed() {
-        return None;
-    }
+/// A DLL já instalada no Windows difere da versão embutida neste Prisma.
+pub fn needs_refresh() -> bool {
+    registered() && crate::startup::is_installed() && std::fs::read(dll_path()).ok().as_deref() != Some(DLL)
+}
+
+fn refresh() -> Result<(), String> {
     let dll = dll_path();
     if std::fs::read(&dll).ok().as_deref() == Some(DLL) {
+        return Ok(());
+    }
+    audio_stop();
+    let res = write_dll_to(&dll, DLL);
+    audio_start();
+    let msg = match &res {
+        Ok(()) => format!("motor do equalizador trocado pela versão {}", env!("CARGO_PKG_VERSION")),
+        Err(e) => format!("não deu para trocar o motor do equalizador pela versão {}: {e}", env!("CARGO_PKG_VERSION")),
+    };
+    log(&msg);
+    res
+}
+
+/// Atualiza a DLL já instalada quando o Prisma muda de versão, como administrador.
+pub fn refresh_dll() -> Option<String> {
+    if !needs_refresh() {
         return None;
     }
     if !crate::startup::is_elevated() {
         return Some("o motor do equalizador é de outra versão, e trocar pede administrador".into());
     }
-    audio_stop();
-    let res = write_dll(&dll);
-    audio_start();
-    let msg = match res {
+    Some(match refresh() {
         Ok(()) => format!("motor do equalizador trocado pela versão {}", env!("CARGO_PKG_VERSION")),
         Err(e) => format!("não deu para trocar o motor do equalizador pela versão {}: {e}", env!("CARGO_PKG_VERSION")),
-    };
-    log(&msg);
-    Some(msg)
+    })
 }
 
 fn install_stopped(ids: &[String]) -> Result<(), String> {
-    write_dll(&dll_path())?;
     let dll = dll_path();
+    write_dll_to(&dll, DLL)?;
     let com = com_key();
     let apo = apo_key();
     let mut ok = write_text(&com, "", "Prisma EQ")
@@ -384,5 +397,25 @@ mod tests {
         assert!(valid_guid("6f1e3a52-8c47-4d0b-9a3e-2b5c7d9e1f40"));
         assert!(!valid_guid(r"..\..\x"));
         assert!(!valid_guid("6f1e3a52-8c47-4d0b-9a3e-2b5c7d9e1f4}"));
+    }
+
+    #[test]
+    fn write_dll_skips_unchanged_and_updates_changed() {
+        let dir = std::env::temp_dir().join(format!("prisma-eqapo-dll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dll = dir.join("prisma_apo.dll");
+        write_dll_to(&dll, b"v1").unwrap();
+        assert_eq!(std::fs::read(&dll).unwrap(), b"v1");
+        let mut p = std::fs::metadata(&dll).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&dll, p).unwrap();
+        // Bytes iguais não tentam sobrescrever o arquivo (nem falham com somente leitura).
+        write_dll_to(&dll, b"v1").unwrap();
+        let mut p = std::fs::metadata(&dll).unwrap().permissions();
+        p.set_readonly(false);
+        std::fs::set_permissions(&dll, p).unwrap();
+        write_dll_to(&dll, b"v2").unwrap();
+        assert_eq!(std::fs::read(&dll).unwrap(), b"v2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

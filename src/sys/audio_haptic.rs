@@ -157,7 +157,8 @@ fn run() {
 }
 
 unsafe fn work() -> Result<()> {
-    let src = crate::capture::sound::open(eRender, true)?;
+    let mut src = crate::capture::sound::open(eRender, true).ok();
+    let mut retry_src = Instant::now();
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let mut pads = usb_pads(&en);
     let mut found = Instant::now();
@@ -170,6 +171,10 @@ unsafe fn work() -> Result<()> {
             Some((s, t)) if t.elapsed() < Duration::from_secs(2) => s,
             _ => break,
         };
+        if src.is_none() && retry_src.elapsed() >= Duration::from_secs(1) {
+            retry_src = Instant::now();
+            src = crate::capture::sound::open(eRender, true).ok();
+        }
         // Controle novo no cabo: procura de novo a cada 3 s.
         if found.elapsed() > Duration::from_secs(3) {
             pads = usb_pads(&en);
@@ -179,7 +184,13 @@ unsafe fn work() -> Result<()> {
         usb.gain = gain(strength);
         bt.gain = gain(strength);
         frames.clear();
-        crate::capture::sound::read(&src, &mut frames);
+        if let Some(s) = &src {
+            if !crate::capture::sound::read(s, &mut frames) {
+                let _ = s.client.Stop();
+                src = None;
+                retry_src = Instant::now();
+            }
+        }
         let mono: Vec<f32> = frames.chunks_exact(2).map(|f| usb.next(f[0], f[1])).collect();
         // Força para o motor: o pico dos últimos 10 ms.
         let peak = mono.iter().fold(0.0f32, |a, v| a.max(v.abs()));
@@ -223,7 +234,9 @@ unsafe fn work() -> Result<()> {
     for (client, _, _, _) in &pads {
         let _ = client.Stop();
     }
-    let _ = src.client.Stop();
+    if let Some(s) = &src {
+        let _ = s.client.Stop();
+    }
     Ok(())
 }
 

@@ -145,8 +145,12 @@ pub(crate) unsafe fn read(s: &Source, out: &mut Vec<f32>) -> bool {
         if s.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
             return false;
         }
+        if frames == 0 {
+            let _ = s.capture.ReleaseBuffer(0);
+            return true;
+        }
         let n = frames as usize * 2;
-        if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+        if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0) || data.is_null() {
             out.resize(out.len() + n, 0.0);
         } else {
             out.extend_from_slice(std::slice::from_raw_parts(data as *const f32, n));
@@ -263,14 +267,19 @@ pub fn probe(pid: u32, ms: u64) -> String {
 }
 
 unsafe fn run(system: bool, pid: u32, mic: bool, stop: &AtomicBool, tx: &Sender<Pkt>) -> Result<()> {
-    let sys = if system {
-        open(eRender, true).ok()
-    } else if pid != 0 {
-        open_process(pid).ok()
-    } else {
-        None
+    let open_sys = || {
+        if system {
+            open(eRender, true).ok()
+        } else if pid != 0 {
+            open_process(pid).ok()
+        } else {
+            None
+        }
     };
-    let micro = if mic { open(eCapture, false).ok() } else { None };
+    let mut sys = open_sys();
+    let mut micro = if mic { open(eCapture, false).ok() } else { None };
+    let mut retry_sys = std::time::Instant::now();
+    let mut retry_mic = std::time::Instant::now();
     let aac = Aac::new()?;
     let start = now_100ns();
     let mut produced: i64 = 0;
@@ -278,11 +287,27 @@ unsafe fn run(system: bool, pid: u32, mic: bool, stop: &AtomicBool, tx: &Sender<
     let mut pcm = vec![0i16; FRAME * 2];
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(10));
+        if sys.is_none() && (system || pid != 0) && retry_sys.elapsed() >= Duration::from_secs(1) {
+            retry_sys = std::time::Instant::now();
+            sys = open_sys();
+        }
+        if micro.is_none() && mic && retry_mic.elapsed() >= Duration::from_secs(1) {
+            retry_mic = std::time::Instant::now();
+            micro = open(eCapture, false).ok();
+        }
         if let Some(s) = &sys {
-            let _ = read(s, &mut a);
+            if !read(s, &mut a) {
+                let _ = s.client.Stop();
+                sys = None;
+                retry_sys = std::time::Instant::now();
+            }
         }
         if let Some(m) = &micro {
-            let _ = read(m, &mut b);
+            if !read(m, &mut b) {
+                let _ = m.client.Stop();
+                micro = None;
+                retry_mic = std::time::Instant::now();
+            }
         }
         // Sem som tocando o Windows não entrega nada: completa com silêncio para manter o tempo.
         let expected = (now_100ns() - start) * RATE as i64 / 10_000_000;

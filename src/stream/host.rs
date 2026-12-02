@@ -808,8 +808,8 @@ fn top_pids(names: &[&str]) -> Vec<(u32, String)> {
 enum SoundFrom {
     /// O PC todo, na saída padrão atual (id do Windows para perceber quando a saída padrão troca).
     All(String),
-    Only(u32),
-    Without(u32),
+    Only(u32, String),
+    Without(u32, String),
     /// A saída escolhida nas opções (id do Windows): o que toca nela, sem tirar programa.
     Device(String),
 }
@@ -848,10 +848,34 @@ fn call_to_exclude(keep: Option<u32>) -> Option<(u32, String)> {
 
 /// A escolha do som e o texto para o registro. `keep`: o programa que já está fora do som.
 fn sound_from(opts: &Opts, viewer_here: Option<u32>, keep: Option<u32>) -> (SoundFrom, String) {
+    let def_out = crate::sys::audio::default_id(false).unwrap_or_default();
+    sound_from_with(
+        opts,
+        viewer_here,
+        keep,
+        &def_out,
+        |id| crate::sys::audio::devices(false).iter().any(|d| d.id == id),
+        |id| device_name(id, false),
+        top_pids,
+        call_to_exclude,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sound_from_with(
+    opts: &Opts,
+    viewer_here: Option<u32>,
+    keep: Option<u32>,
+    def_out: &str,
+    has_dev: impl Fn(&str) -> bool,
+    dev_name: impl Fn(&str) -> String,
+    find_pids: impl Fn(&[&str]) -> Vec<(u32, String)>,
+    call_exclude: impl Fn(Option<u32>) -> Option<(u32, String)>,
+) -> (SoundFrom, String) {
     // Uma saída escolhida: o Windows só tira programa do som da saída padrão.
     if !opts.sound_out.is_empty() {
-        if crate::sys::audio::devices(false).iter().any(|d| d.id == opts.sound_out) {
-            return (SoundFrom::Device(opts.sound_out.clone()), format!("da saída «{}»", device_name(&opts.sound_out, false)));
+        if has_dev(&opts.sound_out) {
+            return (SoundFrom::Device(opts.sound_out.clone()), format!("da saída «{}»", dev_name(&opts.sound_out)));
         }
         eprintln!("a saída de som escolhida não está ligada: vai a padrão");
     }
@@ -860,21 +884,21 @@ fn sound_from(opts: &Opts, viewer_here: Option<u32>, keep: Option<u32>) -> (Soun
     if opts.no_calls && is_call_app(&opts.sound_app) {
         note = format!(" ({} é programa de chamada e a opção tira ele do som)", opts.sound_app);
     } else if !opts.sound_app.is_empty() {
-        match top_pids(&[opts.sound_app.as_str()]).first() {
-            Some((pid, _)) => return (SoundFrom::Only(*pid), format!("só de {}", opts.sound_app)),
+        match find_pids(&[opts.sound_app.as_str()]).first() {
+            Some((pid, _)) => return (SoundFrom::Only(*pid, def_out.to_string()), format!("só de {}", opts.sound_app)),
             None => note = format!(" ({} não está aberto)", opts.sound_app),
         }
     }
     // Quem assiste no mesmo PC: o som da janela dele voltaria em eco.
     if let Some(pid) = viewer_here {
-        return (SoundFrom::Without(pid), format!("sem a janela que assiste neste PC{note}"));
+        return (SoundFrom::Without(pid, def_out.to_string()), format!("sem a janela que assiste neste PC{note}"));
     }
     if opts.no_calls {
-        if let Some((pid, name)) = call_to_exclude(keep) {
-            return (SoundFrom::Without(pid), format!("sem {name} (programa de chamada){note}"));
+        if let Some((pid, name)) = call_exclude(keep) {
+            return (SoundFrom::Without(pid, def_out.to_string()), format!("sem {name} (programa de chamada){note}"));
         }
     }
-    (SoundFrom::All(crate::sys::audio::default_id(false).unwrap_or_default()), format!("o PC todo{note}"))
+    (SoundFrom::All(def_out.to_string()), format!("o PC todo{note}"))
 }
 
 /// Som do PC em blocos de 5 ms, para quem tem a permissão de som. A origem segue as opções e os
@@ -896,7 +920,7 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
                 let opts = room_opts();
                 let (from, text) = sound_from(&opts, viewer_here, keep);
                 keep = match from {
-                    SoundFrom::Without(p) => Some(p),
+                    SoundFrom::Without(p, _) => Some(p),
                     _ => None,
                 };
                 let mic_key = if opts.sound_in == super::MIC_DEFAULT {
@@ -938,8 +962,8 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
                     }
                     a.clear();
                     let s = match &want {
-                        SoundFrom::Only(pid) => sound::open_process_mode(*pid, false),
-                        SoundFrom::Without(pid) => sound::open_process_mode(*pid, true),
+                        SoundFrom::Only(pid, _) => sound::open_process_mode(*pid, false),
+                        SoundFrom::Without(pid, _) => sound::open_process_mode(*pid, true),
                         SoundFrom::All(id) | SoundFrom::Device(id) => sound::open_on(id, eRender, true),
                     };
                     match s {
@@ -3230,8 +3254,28 @@ mod tests {
     }
 
     #[test]
-    fn sound_from_all_detects_default_device_change() {
-        assert_eq!(SoundFrom::All("dev-a".into()), SoundFrom::All("dev-a".into()));
-        assert_ne!(SoundFrom::All("dev-a".into()), SoundFrom::All("dev-b".into()));
+    fn sound_from_tracks_default_output_across_modes() {
+        let dev_a = "out-a";
+        let dev_b = "out-b";
+        let pick = |o: &Opts, viewer: Option<u32>, def: &str, pid: u32, call: Option<(u32, &str)>| {
+            sound_from_with(
+                o,
+                viewer,
+                None,
+                def,
+                |id| id == "fixed",
+                |id| id.to_string(),
+                |_| if pid != 0 { vec![(pid, "jogo.exe".into())] } else { Vec::new() },
+                |_| call.as_ref().map(|(p, n)| (*p, (*n).to_string())),
+            )
+            .0
+        };
+        let o_calls = Opts { no_calls: true, ..Opts::default() };
+        assert_ne!(pick(&o_calls, None, dev_a, 0, None), pick(&o_calls, None, dev_b, 0, None));
+        assert_ne!(pick(&o_calls, None, dev_a, 0, Some((42, "discord.exe"))), pick(&o_calls, None, dev_b, 0, Some((42, "discord.exe"))));
+        let o_app = Opts { no_calls: false, sound_app: "jogo.exe".into(), ..Opts::default() };
+        assert_ne!(pick(&o_app, None, dev_a, 99, None), pick(&o_app, None, dev_b, 99, None));
+        let o_dev = Opts { sound_out: "fixed".into(), ..Opts::default() };
+        assert_eq!(pick(&o_dev, None, dev_a, 0, None), pick(&o_dev, None, dev_b, 0, None));
     }
 }

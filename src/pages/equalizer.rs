@@ -42,8 +42,8 @@ pub struct State {
     imported: Option<Profile>,
     bufs: HashMap<String, String>,
     compare: bool,
-    /// Estado do motor: quando leu, registrado no Windows, ligado neste aparelho.
-    apo: Option<(Instant, bool, bool)>,
+    /// Estado do motor: quando leu, registrado no Windows, ligado neste aparelho, precisa atualizar.
+    apo: Option<(Instant, bool, bool, bool)>,
     busy: bool,
     pending: String,
     body_h: f32,
@@ -214,11 +214,11 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         st.out = Some((now, audio::output_of(&st.dev).unwrap_or_default()));
     }
     let g = guid(st);
-    if st.apo.is_none_or(|(t, _, _)| now.duration_since(t) > Duration::from_secs(3)) && !st.busy {
-        st.apo = Some((now, eqapo::registered(), eqapo::active_on(&g)));
+    if st.apo.is_none_or(|(t, _, _, _)| now.duration_since(t) > Duration::from_secs(3)) && !st.busy {
+        st.apo = Some((now, eqapo::registered(), eqapo::active_on(&g), eqapo::needs_refresh()));
     }
     let out = st.out.as_ref().map(|o| o.1.clone()).unwrap_or_default();
-    let (_, registered, active) = st.apo.unwrap_or((now, false, false));
+    let (_, registered, active, needs_refresh) = st.apo.unwrap_or((now, false, false, false));
     let rate = if out.rate > 0 { out.rate as f64 } else { 48_000.0 };
     let names: Vec<&'static str> = prisma_eq::channel_names(out.mask, out.channels.max(2) as usize).into_iter().filter(|n| !n.is_empty()).collect();
 
@@ -350,6 +350,8 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         (tr("Esperando o Windows…").into_owned(), MUTED)
     } else if spatial {
         (tr("Com {} ligado, o Windows não passa o som deste aparelho pelo equalizador. Desligue o som espacial dele para usar.").replace("{}", &out.spatial), WARN)
+    } else if registered && needs_refresh {
+        (tr("O motor do equalizador foi atualizado nesta versão do Prisma e precisa atualizar no Windows.").into_owned(), WARN)
     } else if active {
         (tr("Ligado neste aparelho. O som de todos os programas passa pelo perfil do aparelho.").into_owned(), TEXT2)
     } else if registered {
@@ -374,7 +376,12 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
             &tr("O Windows vai pedir administrador. O Prisma copia o motor para Arquivos de Programas, coloca no aparelho e reinicia o som do Windows (alguns segundos de silêncio). A configuração original do aparelho fica guardada para voltar igual ao remover. Nada é baixado.\n\nO motor ainda não é assinado: para o Windows carregar, a proteção do motor de áudio fica desligada (o Equalizer APO faz o mesmo). Conteúdo protegido, como alguns filmes em streaming, pode tocar em qualidade menor ou não tocar."),
         );
     }
-    if registered && ui.button_ex("eq-apo-rm", b0, "Remover de todos", false, !st.busy) {
+    if registered && needs_refresh {
+        if ui.button_ex("eq-apo-upd", b0, "Atualizar motor…", true, !st.busy) {
+            st.pending = "refresh".into();
+            ui.ask("eq-apo", &tr("Atualizar o motor do equalizador?"), &tr("O Windows vai pedir administrador. O motor será atualizado e o som do Windows reinicia (alguns segundos de silêncio)."));
+        }
+    } else if registered && ui.button_ex("eq-apo-rm", b0, "Remover de todos", false, !st.busy) {
         st.pending = "remove".into();
         ui.ask("eq-apo", &tr("Remover o equalizador de todos os aparelhos?"), &tr("O Windows vai pedir administrador. Cada aparelho volta à configuração original, o motor sai do Windows e o som reinicia. Os perfis ficam guardados."));
     }
