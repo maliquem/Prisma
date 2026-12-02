@@ -159,6 +159,10 @@ static CONTROLS: AtomicBool = AtomicBool::new(false);
 static MOUSE: AtomicBool = AtomicBool::new(false);
 /// Janela do completo, para o gancho do teclado mandar as teclas.
 static FULL_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Janela em foco logo antes de um clique ativar o completo (`WM_MOUSEACTIVATE`), quando `lParam` vem zero entre processos.
+static PRE_CLICK_FG: AtomicIsize = AtomicIsize::new(0);
+/// Mantém o layout atual entre `WM_ACTIVATE` (clique) e `WM_LBUTTONUP` para não deslocar os botões antes de soltar o clique.
+static HOLD_LAYOUT: AtomicBool = AtomicBool::new(false);
 /// Tecla que o gancho pegou, entregue ao painel.
 const WM_METER_KEY: u32 = WM_APP + 41;
 
@@ -186,6 +190,7 @@ unsafe extern "system" fn controls_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
         let mods = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
             || GetAsyncKeyState(VK_MENU.0 as i32) < 0
+            || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0
             || GetAsyncKeyState(VK_LWIN.0 as i32) < 0
             || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
         let down = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
@@ -306,6 +311,14 @@ pub const OPEN_SHADER: usize = 0;
 /// De winuser.h: no crate windows ele só vem com a feature Win32_UI_Controls.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+unsafe fn any_mod_key() -> bool {
+    GetKeyState(VK_CONTROL.0 as i32) < 0
+        || GetKeyState(VK_MENU.0 as i32) < 0
+        || GetKeyState(VK_SHIFT.0 as i32) < 0
+        || GetKeyState(VK_LWIN.0 as i32) < 0
+        || GetKeyState(VK_RWIN.0 as i32) < 0
+}
+
 unsafe extern "system" fn meter_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let open = CONTROLS.load(Relaxed);
     let mouse = open || (MOUSE.load(Relaxed) && h.0 as isize == FULL_HWND.load(Relaxed));
@@ -315,12 +328,24 @@ unsafe extern "system" fn meter_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
     };
     match m {
         WM_NCHITTEST => LRESULT(if mouse { HTCLIENT as isize } else { HTTRANSPARENT as isize }),
-        WM_MOUSEACTIVATE => LRESULT(if mouse { MA_ACTIVATE as isize } else { MA_NOACTIVATE as isize }),
+        WM_MOUSEACTIVATE => {
+            if mouse && !open {
+                let fg = GetForegroundWindow().0 as isize;
+                if fg != h.0 as isize {
+                    PRE_CLICK_FG.store(fg, Relaxed);
+                }
+                HOLD_LAYOUT.store(true, Relaxed);
+            }
+            LRESULT(if mouse { MA_ACTIVATE as isize } else { MA_NOACTIVATE as isize })
+        }
         WM_METER_KEY if open => {
             crate::app::with(|a| a.meter_input(Input::Key(w.0 as u32)));
             LRESULT(0)
         }
         WM_MOUSEMOVE if mouse => {
+            if (GetKeyState(VK_LBUTTON.0 as i32) as i16) >= 0 {
+                HOLD_LAYOUT.store(false, Relaxed);
+            }
             // Avisa quando o cursor sai, para o destaque do botão não ficar aceso.
             let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             let _ = TrackMouseEvent(&mut t);
@@ -329,28 +354,35 @@ unsafe extern "system" fn meter_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             LRESULT(0)
         }
         WM_MOUSELEAVE if mouse => {
+            HOLD_LAYOUT.store(false, Relaxed);
             crate::app::with(|a| a.meter_input(Input::Move(-1.0, -1.0)));
             LRESULT(0)
         }
         WM_LBUTTONDOWN if mouse => LRESULT(0),
         WM_LBUTTONUP if mouse => {
+            HOLD_LAYOUT.store(false, Relaxed);
             let (x, y) = point();
             crate::app::with(|a| a.meter_input(Input::Click(x, y)));
             LRESULT(0)
         }
-        WM_KEYDOWN if open => {
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            HOLD_LAYOUT.store(false, Relaxed);
+            DefWindowProcW(h, m, w, l)
+        }
+        WM_KEYDOWN if open && !any_mod_key() => {
             crate::app::with(|a| a.meter_input(Input::Key(w.0 as u32)));
             LRESULT(0)
         }
         WM_ACTIVATE => {
             if w.0 & 0xffff == 0 {
+                HOLD_LAYOUT.store(false, Relaxed);
+                PRE_CLICK_FG.store(0, Relaxed);
                 if open {
                     crate::app::with(|a| a.meter_input(Input::Lost));
-                    return LRESULT(0);
                 }
             } else if !open && mouse {
-                crate::app::with(|a| a.meter_input(Input::Focus(l.0)));
-                return LRESULT(0);
+                let prev = if l.0 != 0 { l.0 } else { PRE_CLICK_FG.swap(0, Relaxed) };
+                crate::app::with(|a| a.meter_input(Input::Focus(prev)));
             }
             DefWindowProcW(h, m, w, l)
         }
@@ -755,6 +787,14 @@ impl Meter {
         CONTROLS.load(Relaxed)
     }
 
+    pub fn back_hwnd(&self) -> HWND {
+        self.back
+    }
+
+    pub fn set_back(&mut self, hwnd: HWND) {
+        self.back = hwnd;
+    }
+
     /// Abre ou fecha os controles. O completo assume o foco (soltando o cursor do jogo) e
     /// bloqueia teclas sem modificador pelo gancho; ao fechar, devolve o foco ao jogo.
     pub fn set_controls(&mut self, on: bool) {
@@ -781,6 +821,7 @@ impl Meter {
                     let _ = ClipCursor(None);
                 }
             } else {
+                HOLD_LAYOUT.store(false, Relaxed);
                 self.hover = None;
                 if let Some(hk) = HOOK.lock().unwrap().take() {
                     let _ = UnhookWindowsHookEx(HHOOK(hk as *mut _));
@@ -1113,7 +1154,7 @@ impl Meter {
         let want = (self.view == VIEW_COMPACT && cfg.meter_compact & COMPACT_CPU_TEMP != 0) || (self.view == VIEW_FULL && cfg.meter_items & ITEM_CPU != 0) || self.log.is_some();
         crate::sys::cputemp::WANTED.store(want, Relaxed);
         let fg = unsafe { GetForegroundWindow() };
-        if self.interacting() && fg != self.full.hwnd && fg != self.back {
+        if self.interacting() && fg != self.full.hwnd {
             self.set_controls(false);
         }
         let power_shown = self.view == VIEW_FULL || (self.view == VIEW_COMPACT && cfg.meter_compact & COMPACT_POWER != 0);
@@ -1594,8 +1635,9 @@ impl Meter {
             let text = s.latency.map_or("Só em jogos com Reflex".to_string(), |v| format!("{v:.0} ms"));
             out.push(Line::Pair("Latência do PC".into(), text, TEXT));
         }
-        // Os botões ficam sempre à vista. O atalho só libera o mouse e o teclado para eles.
-        let open = self.interacting();
+        // Os botões ficam sempre à vista. Enquanto um clique está em curso no completo recém-ativado
+        // (`HOLD_LAYOUT`), mantém as seções de antes para não deslocar os alvos antes do `WM_LBUTTONUP`.
+        let open = self.interacting() && !HOLD_LAYOUT.load(Relaxed);
         let playing = !self.session.exe.is_empty();
         if on(ITEM_LIMIT) || open || self.limit_write.is_some() {
             out.push(Line::Head("Limitador".into()));
@@ -1797,7 +1839,8 @@ unsafe fn activate_topmost(h: HWND) {
     let fg = GetForegroundWindow();
     let fg_thread = GetWindowThreadProcessId(fg, None);
     let me = GetCurrentThreadId();
-    let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+    let hung = !fg.is_invalid() && IsHungAppWindow(fg).as_bool();
+    let attached = !hung && fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     let _ = BringWindowToTop(h);
     let _ = SetForegroundWindow(h);

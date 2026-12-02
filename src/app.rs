@@ -3136,21 +3136,38 @@ impl App {
     /// Botões do completo. O shader: o motor do jogo abre o menu dele; sem motor, o mesmo caminho do atalho do
     /// menu (cria o perfil e abre já com o menu). O HDR: com o HDR do Prisma no jogo, o menu dele (o mesmo do
     /// atalho, que pega o jogo em foco: o medidor não tira o foco); sem ele, a página HDR, onde se liga.
+    fn focus_meter_game(&mut self, pid: u32) {
+        if pid != 0 && procs::window_pid(self.meter.back_hwnd()) != pid {
+            if let Some(w) = procs::main_window(pid) {
+                self.meter.set_back(w);
+            }
+        }
+        self.meter.set_controls(false);
+        if pid != 0 && procs::window_pid(unsafe { GetForegroundWindow() }) != pid {
+            if let Some(w) = procs::main_window(pid) {
+                unsafe {
+                    crate::paste::to_front(w);
+                }
+            }
+        }
+    }
+
     fn meter_open(&mut self, which: usize, pid: u32) {
         if which == crate::meter::OPEN_SHADER {
             if !self.on(Page::Shaders) {
                 return;
             }
-            self.meter.set_controls(false);
+            self.focus_meter_game(pid);
             if !crate::shader::cost::ask_menu(pid) {
                 crate::pages::shaders::menu_focused(self);
             }
         } else if !self.on(Page::Hdr) {
             return;
         } else if self.hdr_menu.is_open() || crate::sys::inject::HdrLive::connect(pid).is_some() {
-            self.meter.set_controls(false);
+            self.focus_meter_game(pid);
             self.hdr_menu_key();
         } else {
+            self.meter.set_controls(false);
             self.show_main();
             self.go(Page::Hdr);
         }
