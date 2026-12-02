@@ -93,19 +93,32 @@ fn start_delete_with(
     shared.done.store(0, Ordering::Relaxed);
     shared.total.store(items.len(), Ordering::Relaxed);
     shared.recycle.store(recycle, Ordering::Relaxed);
-    let _ = std::thread::Builder::new().name("analisar-apagar".into()).spawn(move || {
-        run_delete_sync(items, recycle, scan_version, &shared, hub, &deleter);
-    });
+    let slot = shared.clone();
+    if std::thread::Builder::new()
+        .name("analisar-apagar".into())
+        .spawn(move || {
+            run_delete_sync(items, recycle, scan_version, &slot, hub, &deleter);
+        })
+        .is_err()
+    {
+        shared.running.store(false, Ordering::Release);
+        return false;
+    }
     true
 }
 
 fn os_delete(path: &str, recycle: bool) -> Result<(), String> {
+    if mft::system_file(path) {
+        return Err("Arquivo ou pasta protegida do sistema".into());
+    }
     if recycle {
         if crate::sys::uninstall::to_recycle(path) {
             Ok(())
         } else {
             Err("Lixeira recusou".into())
         }
+    } else if std::path::Path::new(path).is_dir() {
+        std::fs::remove_dir_all(path).map_err(|e| e.to_string())
     } else {
         std::fs::remove_file(path).map_err(|e| e.to_string())
     }
@@ -366,8 +379,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 (s.exists(i) && !mft::protected(&path)).then(|| (s.version, vec![(i, path, s.nodes[i as usize].size)]))
             })
         };
-        if let Some((ver, items)) = item {
-            start_delete_with(items, true, ver, app.scan_del.clone(), hub, os_delete);
+        if let Some((ver, items)) = item.filter(|(_, l)| !l.is_empty()) {
+            if !start_delete_with(items, true, ver, app.scan_del.clone(), hub, os_delete) {
+                app.toast.info("Não consegui apagar");
+            }
         } else {
             app.toast.info("Não consegui apagar");
         }
@@ -388,8 +403,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 (s.version, list)
             })
         };
-        if let Some((ver, items)) = batch {
-            start_delete_with(items, false, ver, app.scan_del.clone(), hub, os_delete);
+        if let Some((ver, items)) = batch.filter(|(_, l)| !l.is_empty()) {
+            if !start_delete_with(items, false, ver, app.scan_del.clone(), hub, os_delete) {
+                app.toast.info("Não consegui apagar");
+            }
         }
     }
 

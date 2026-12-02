@@ -801,6 +801,7 @@ pub fn read_admin_file_in(allowed_dir: &Path, raw: &str) -> Option<(u64, u64, Ve
     Some((done.parse().ok()?, freed.parse().ok()?, items))
 }
 
+/// shortcut: usa `%TEMP%` do processo atual (mesmo usuário no UAC split-token), pode recusar se elevar com outra conta admin.
 pub fn read_admin_file(raw: &str) -> Option<(u64, u64, Vec<PathBuf>)> {
     read_admin_file_in(&std::env::temp_dir(), raw)
 }

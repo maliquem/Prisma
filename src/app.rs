@@ -2157,6 +2157,15 @@ impl App {
     pub fn set_func(&mut self, page: Page, on: bool) {
         pages::set_on(&mut self.cfg, page, on);
         self.cfg.save();
+        self.sync_func(page, on);
+        self.register_hotkeys();
+        self.apply_pads();
+        self.refresh_page();
+        self.invalidate();
+    }
+
+    /// Aplica os efeitos em memória de ligar ou desligar uma página sem regravar o `config.ini`.
+    pub(crate) fn sync_func(&mut self, page: Page, on: bool) {
         match page {
             Page::Meter if !on => {
                 self.meter.leave(&mut self.cfg);
@@ -2217,13 +2226,9 @@ impl App {
             }
             _ => {}
         }
-        self.register_hotkeys();
-        self.apply_pads();
         if page == Page::Controllers && !on {
             self.radial.update(&self.cfg);
         }
-        self.refresh_page();
-        self.invalidate();
     }
 
     /// A cada segundo: avisa quem conectou a este PC e quem saiu. A primeira olhada só anota.

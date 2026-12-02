@@ -912,7 +912,7 @@ pub fn start(drive: char, p: Arc<Progress>, slot: Slot) {
     p.running.store(true, Ordering::Relaxed);
     let _ = std::thread::Builder::new().name("analise".into()).spawn(move || {
         let s = scan_mft(drive, &p).unwrap_or_else(|| scan_walk(drive, &p));
-        *slot.lock().unwrap() = Some(s);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
         p.running.store(false, Ordering::Relaxed);
     });
 }
@@ -928,7 +928,7 @@ pub fn refresh(path: String, dir: u32, p: Arc<Progress>, slot: Slot) {
         let w = walk(std::path::PathBuf::from(&path), &p);
         if !p.cancel.load(Ordering::Relaxed) {
             // Outra análise pode ter chegado no meio: só troca se a pasta ainda é a mesma.
-            if let Some(s) = slot.lock().unwrap().as_mut().filter(|s| s.find(&path) == Some(dir)) {
+            if let Some(s) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|s| s.find(&path) == Some(dir)) {
                 s.replace(dir, w);
             }
         }

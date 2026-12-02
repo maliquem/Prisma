@@ -3980,12 +3980,39 @@ Escolha pelo menos uma função para exportar	Choose at least one feature to exp
 Arquivo .prisma-cfg.zip grande demais	.prisma-cfg.zip file is too large
 Nenhuma prévia aberta	No preview open
 Nenhuma função selecionada para importar	No features selected to import
-Arquivo ZIP inválido ou corrompido	Invalid or corrupted ZIP file
-Pacote sem manifest.json válido	Package missing valid manifest.json
-Versão do pacote incompatível	Incompatible package version
-Arquivo .zip muito grande (limite de segurança)	.zip file too large (security limit)
-Caminho inválido dentro do arquivo .zip	Invalid path inside .zip archive
-Entrada no .zip grande demais (limite de segurança)	Entry in .zip too large (security limit)
-Conteúdo descompactado grande demais (limite de segurança)	Uncompressed contents too large (security limit)
-Limite de arquivos dentro do .zip excedido	Maximum file count inside .zip exceeded
-Pacote vazio ou truncado	Empty or truncated package
+Muitos arquivos no pacote	Too many files in package
+Nome inválido no pacote: {}	Invalid file name in package: {}
+Pacote grande demais	Package is too large
+Nome grande demais	File name is too large
+Entrada grande demais	Package entry is too large
+Diretório grande demais	ZIP directory is too large
+Arquivo .zip inválido ou grande demais	Invalid or oversized .zip archive
+Cabeçalho do .zip não encontrado	ZIP central directory header not found
+Arquivo .zip em várias partes não suportado	Multi-part .zip archives are not supported
+Quantidade inválida de arquivos no .zip	Invalid file count inside .zip archive
+Índice do .zip inválido	Invalid .zip central directory
+Índice do .zip corrompido	Corrupted .zip central directory
+Entrada corrompida no índice do .zip	Corrupted entry in .zip index
+Arquivo .zip protegido por senha não é suportado	Password-protected .zip archives are not supported
+Arquivo interno passa do limite de segurança	Archive entry exceeds safety size limit
+Nome cortado no índice do .zip	Truncated file name in .zip index
+Nome inválido em UTF-8 no .zip	Invalid UTF-8 file name inside .zip archive
+Caminho inválido ou proibido no .zip: {}	Invalid or forbidden path in .zip archive: {}
+Entrada duplicada no .zip: {}	Duplicate entry in .zip archive: {}
+Cabeçalho local inválido para {}	Invalid local ZIP header for {}
+Offset inválido no .zip	Invalid offset in .zip archive
+Tamanho inválido no .zip	Invalid entry size in .zip archive
+Dados cortados para {}	Truncated data for {}
+Conteúdo descompactado passa do limite de segurança	Uncompressed content exceeds safety limit
+Conteúdo inválido ou acima do limite de segurança (anti zip-bomb)	Invalid content or exceeds safety limit (zip-bomb protection)
+Método de compressão não suportado em {}	Unsupported compression method in {}
+Conferência CRC falhou em {}	CRC check failed for {}
+Nenhuma função selecionada	No features selected
+O arquivo não tem manifest.json	Archive is missing manifest.json
+manifest.json inválido	Invalid manifest.json
+Versão de pacote não suportada: {}	Unsupported package version: {}
+O pacote não traz nenhuma função	Package contains no features
+Carregando…	Loading…
+Não consegui ler o pacote em segundo plano	Could not read package in background
+Arquivo ou pasta protegida do sistema	Protected system file or folder
+Lixeira recusou	Recycle Bin rejected this item

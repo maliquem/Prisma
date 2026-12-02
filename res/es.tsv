@@ -3974,12 +3974,39 @@ Escolha pelo menos uma função para exportar	Elige al menos una función para e
 Arquivo .prisma-cfg.zip grande demais	El archivo .prisma-cfg.zip es demasiado grande
 Nenhuma prévia aberta	No hay vista previa abierta
 Nenhuma função selecionada para importar	No hay funciones seleccionadas para importar
-Arquivo ZIP inválido ou corrompido	Archivo ZIP inválido o dañado
-Pacote sem manifest.json válido	El paquete no tiene un manifest.json válido
-Versão do pacote incompatível	Versión de paquete incompatible
-Arquivo .zip muito grande (limite de segurança)	Archivo .zip demasiado grande (límite de seguridad)
-Caminho inválido dentro do arquivo .zip	Ruta inválida dentro del archivo .zip
-Entrada no .zip grande demais (limite de segurança)	Entrada del .zip demasiado grande (límite de seguridad)
-Conteúdo descompactado grande demais (limite de segurança)	Contenido descomprimido demasiado grande (límite de seguridad)
-Limite de arquivos dentro do .zip excedido	Límite de archivos dentro del .zip superado
-Pacote vazio ou truncado	Paquete vacío o truncado
+Muitos arquivos no pacote	Demasiados archivos en el paquete
+Nome inválido no pacote: {}	Nombre inválido en el paquete: {}
+Pacote grande demais	El paquete es demasiado grande
+Nome grande demais	El nombre es demasiado largo
+Entrada grande demais	Entrada del paquete demasiado grande
+Diretório grande demais	El índice ZIP es demasiado grande
+Arquivo .zip inválido ou grande demais	Archivo .zip inválido o demasiado grande
+Cabeçalho do .zip não encontrado	No se encontró el encabezado del .zip
+Arquivo .zip em várias partes não suportado	No se admiten archivos .zip divididos en varias partes
+Quantidade inválida de arquivos no .zip	Cantidad inválida de archivos en el .zip
+Índice do .zip inválido	Índice del .zip inválido
+Índice do .zip corrompido	Índice del .zip dañado
+Entrada corrompida no índice do .zip	Entrada dañada en el índice del .zip
+Arquivo .zip protegido por senha não é suportado	No se admiten archivos .zip protegidos con contraseña
+Arquivo interno passa do limite de segurança	Un archivo interno supera el límite de seguridad
+Nome cortado no índice do .zip	Nombre truncado en el índice del .zip
+Nome inválido em UTF-8 no .zip	Nombre UTF-8 inválido en el .zip
+Caminho inválido ou proibido no .zip: {}	Ruta inválida o prohibida en el .zip: {}
+Entrada duplicada no .zip: {}	Entrada duplicada en el .zip: {}
+Cabeçalho local inválido para {}	Encabezado local inválido para {}
+Offset inválido no .zip	Desplazamiento inválido en el .zip
+Tamanho inválido no .zip	Tamaño inválido en el .zip
+Dados cortados para {}	Datos truncados para {}
+Conteúdo descompactado passa do limite de segurança	El contenido descomprimido supera el límite de seguridad
+Conteúdo inválido ou acima do limite de segurança (anti zip-bomb)	Contenido inválido o por encima del límite de seguridad (anti zip-bomb)
+Método de compressão não suportado em {}	Método de compresión no compatible en {}
+Conferência CRC falhou em {}	Falló la comprobación CRC en {}
+Nenhuma função selecionada	Ninguna función seleccionada
+O arquivo não tem manifest.json	El archivo no contiene manifest.json
+manifest.json inválido	manifest.json inválido
+Versão de pacote não suportada: {}	Versión de paquete no compatible: {}
+O pacote não traz nenhuma função	El paquete no incluye ninguna función
+Carregando…	Cargando…
+Não consegui ler o pacote em segundo plano	No se pudo leer el paquete en segundo plano
+Arquivo ou pasta protegida do sistema	Archivo o carpeta protegida del sistema
+Lixeira recusou	La Papelera rechazó el elemento

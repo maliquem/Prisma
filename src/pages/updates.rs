@@ -75,14 +75,14 @@ fn elevated(app: &mut App, name: &'static str, arg: String) {
     app.su.op = Some(name);
     std::thread::spawn(move || {
         let code = winupd::run_elevated(&arg);
-        *OP.lock().unwrap() = Some((name, code));
+        *OP.lock().unwrap_or_else(|e| e.into_inner()) = Some((name, code));
     });
 }
 
 /// A cada segundo: recolhe o que as threads terminaram e começa a conferência quando chega a hora.
 pub fn tick(app: &mut App) {
     load(app);
-    let done = DONE.lock().unwrap().take();
+    let done = DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((st, notes, manual)) = done {
         app.su.running = false;
         safeupd::save(&st);
@@ -104,7 +104,7 @@ pub fn tick(app: &mut App) {
         }
         app.invalidate();
     }
-    let op = OP.lock().unwrap().take();
+    let op = OP.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((name, code)) = op {
         app.su.op = None;
         let msg = match code {

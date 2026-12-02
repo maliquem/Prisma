@@ -159,7 +159,7 @@ pub fn add_with(root: &Path, excl: Vec<String>) -> Result<u32, &'static str> {
     }
     let e = engine();
     let id = {
-        let mut list = e.folders.lock().unwrap();
+        let mut list = e.folders.lock().unwrap_or_else(|e| e.into_inner());
         if list.iter().any(|f| same_or_inside(&f.root, root)) {
             return Err("essa pasta já está no backup, ou dentro de outra que está");
         }
@@ -185,7 +185,7 @@ pub fn add_with(root: &Path, excl: Vec<String>) -> Result<u32, &'static str> {
 /// Tira a pasta do backup. O que já está no Drive fica lá.
 pub fn remove(id: u32) {
     let e = engine();
-    e.folders.lock().unwrap().retain(|f| f.id != id);
+    e.folders.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.id != id);
     e.save_folders();
     e.forget_view(id);
     let _ = std::fs::remove_file(e.idx_path(id));
@@ -193,12 +193,12 @@ pub fn remove(id: u32) {
 
 fn change(id: u32, f: impl FnOnce(&mut Folder)) {
     let e = engine();
-    if let Some(x) = e.folders.lock().unwrap().iter_mut().find(|x| x.id == id) {
+    if let Some(x) = e.folders.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|x| x.id == id) {
         f(x);
     }
     e.save_folders();
     // Agendada ou "só manual": a mudança vale na próxima rodada dela, sem enviar agora.
-    if e.folders.lock().unwrap().iter().any(|x| x.id == id && x.sched == Schedule::OnChange) {
+    if e.folders.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| x.id == id && x.sched == Schedule::OnChange) {
         e.kick_one(id);
     }
 }
@@ -219,7 +219,7 @@ fn clean(excl: Vec<String>) -> Vec<String> {
 /// Troca a agenda; o próximo horário conta a partir de agora.
 pub fn set_schedule(id: u32, sched: Schedule) {
     let e = engine();
-    if let Some(x) = e.folders.lock().unwrap().iter_mut().find(|x| x.id == id) {
+    if let Some(x) = e.folders.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|x| x.id == id) {
         x.sched = sched;
         x.last = crate::sys::copylist::now();
     }
@@ -227,7 +227,7 @@ pub fn set_schedule(id: u32, sched: Schedule) {
 }
 
 pub fn next_run(id: u32) -> Option<i64> {
-    engine().folders.lock().unwrap().iter().find(|f| f.id == id).and_then(|f| f.sched.next(f.last))
+    engine().folders.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.id == id).and_then(|f| f.sched.next(f.last))
 }
 
 pub fn snapshot() -> Snapshot {
@@ -259,7 +259,7 @@ pub fn snapshot() -> Snapshot {
         has_client: oauth::has_client(),
         logged_in: oauth::logged_in(),
         login_busy: LOGIN_BUSY.load(Relaxed),
-        login_error: LOGIN_ERROR.lock().unwrap().clone(),
+        login_error: LOGIN_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         threads: e.threads.load(Relaxed),
         chunk_mb: e.chunk.load(Relaxed) >> 20,
         rate_limit_mb: e.rate_mb.load(Relaxed),
@@ -403,7 +403,7 @@ pub fn login() {
     if LOGIN_BUSY.swap(true, Relaxed) {
         return;
     }
-    *LOGIN_ERROR.lock().unwrap() = None;
+    *LOGIN_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     std::thread::spawn(|| {
         // O navegador abre por ShellExecute, que pede COM na thread.
         unsafe {
@@ -415,7 +415,7 @@ pub fn login() {
         };
         match res {
             Ok(()) => engine().kick(false),
-            Err(e) => *LOGIN_ERROR.lock().unwrap() = Some(e),
+            Err(e) => *LOGIN_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(e),
         }
         LOGIN_BUSY.store(false, Relaxed);
     });

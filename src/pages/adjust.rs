@@ -6,7 +6,7 @@ use crate::i18n::tr;
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     // As abas ficam no cabeçalho, ao lado do Padrão: embaixo empurrariam a aba Geral para fora da janela.
-    let names = ["Geral", "Funções", "Exportar"];
+    let names = ["Geral", "Funções", "Exportar"].map(tr);
     let tabs_w: f32 = names.iter().map(|n| crate::ui::gfx::measure(n, 14.0, Weight::Semibold, None).0 + 32.0).sum();
     let tx = a.right() - 124.0 - 12.0 - tabs_w;
     let sub = if app.adj_tab == 2 {
@@ -431,7 +431,8 @@ fn draw_export_main(ui: &mut Ui, app: &mut App, view: Rect, cw: f32) {
     iy += 26.0;
     ui.c.text_wrap_raw(rect(ix, iy, iw, imp_sub_h + 2.0), &imp_sub, 12.5, MUTED, Weight::Regular);
     iy += imp_sub_h + 12.0;
-    if ui.button("imp-open", rect(ix, iy, 252.0, 38.0), "Importar (.prisma-cfg.zip)…", false) {
+    let imp_label = if app.cfg_ui.loading { "Carregando…" } else { "Importar (.prisma-cfg.zip)…" };
+    if ui.button_ex("imp-open", rect(ix, iy, 252.0, 38.0), imp_label, false, !app.cfg_ui.loading) {
         post_hub(app, WM_CFG_IMPORT);
     }
     if let Some(txt) = &last_txt {

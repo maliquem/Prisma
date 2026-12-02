@@ -47,6 +47,27 @@ impl MeterGame {
     pub fn idle(&self, days: u32, today: u32) -> bool {
         days > 0 && self.last > 0 && today.saturating_sub(self.last) >= days
     }
+
+    pub fn line(&self) -> String {
+        let b = |v: bool| u8::from(v);
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.exe,
+            self.view,
+            self.limit_mode,
+            self.limit_fps,
+            b(self.limit_real),
+            b(self.measured),
+            self.hdr,
+            self.preset,
+            self.path,
+            b(self.inject),
+            b(self.inject_off),
+            self.power,
+            self.last,
+            self.show,
+        )
+    }
 }
 
 /// Escolha do HDR de um jogo.
@@ -173,7 +194,7 @@ impl Hotkey {
 
 pub fn vk_name(vk: u32) -> String {
     match vk {
-        0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).unwrap().to_string(),
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).unwrap_or('?').to_string(),
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         0x2C => "Print Screen".into(),
         0x13 => "Pause".into(),
@@ -232,6 +253,12 @@ pub struct SndApp {
     pub pinned: bool,
     /// Volume guardado, de 0 a 100; -1 é nenhum.
     pub volume: i32,
+}
+
+impl SndApp {
+    pub fn line(&self) -> String {
+        format!("{}|{}|{}|{}|{}|{}", self.exe, self.output, self.input, u8::from(self.pinned), self.volume, self.path)
+    }
 }
 
 /// Atalho que troca a saída e a entrada padrão do Windows. Id vazio não muda aquele lado.
@@ -1314,7 +1341,7 @@ impl Config {
             let _ = writeln!(s, "share_name={id}|{name}");
         }
         for a in &self.snd_apps {
-            let _ = writeln!(s, "snd_app={}|{}|{}|{}|{}|{}", a.exe, a.output, a.input, b(a.pinned), a.volume, a.path);
+            let _ = writeln!(s, "snd_app={}", a.line());
         }
         for (exe, profile) in &self.eq_apps {
             let _ = writeln!(s, "eq_app={exe}|{profile}");
@@ -1351,7 +1378,7 @@ impl Config {
         hk(&mut s, "hk_limit_up", self.hk_limit_up);
         hk(&mut s, "hk_limit_down", self.hk_limit_down);
         for g in &self.meter_games {
-            let _ = writeln!(s, "meter_game={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", g.exe, g.view, g.limit_mode, g.limit_fps, b(g.limit_real), b(g.measured), g.hdr, g.preset, g.path, b(g.inject), b(g.inject_off), g.power, g.last, g.show);
+            let _ = writeln!(s, "meter_game={}", g.line());
         }
         for g in &self.hdr_games {
             let _ = writeln!(s, "hdr_game={}", g.line());

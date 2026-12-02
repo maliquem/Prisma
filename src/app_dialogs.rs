@@ -435,21 +435,37 @@ pub(crate) unsafe fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRE
             }
             LRESULT(0)
         }
+        WM_CFG_IMPORT if w.0 == 1 => {
+            with(|a| {
+                a.cfg_ui.loading = false;
+                let res = a.cfg_ui.load_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(res) = res {
+                    match res {
+                        Ok(p) => {
+                            a.cfg_ui.preview = Some(p);
+                            a.cfg_ui.last_result = None;
+                        }
+                        Err(e) => a.toast.info(&e),
+                    }
+                }
+                a.invalidate();
+            });
+            LRESULT(0)
+        }
         WM_CFG_IMPORT => {
             if let Some(path) = capture::choose_file(h, "Pacotes do Prisma", w!("*.prisma-cfg.zip;*.zip")) {
-                let prev = with(|a| crate::cfg_bundle::load_preview(&a.cfg, &path));
-                if let Some(res) = prev {
-                    with(|a| {
-                        match res {
-                            Ok(p) => {
-                                a.cfg_ui.preview = Some(p);
-                                a.cfg_ui.last_result = None;
-                            }
-                            Err(e) => a.toast.info(&e),
-                        }
+                with(|a| {
+                    if a.cfg_ui.loading {
+                        return;
+                    }
+                    a.cfg_ui.loading = true;
+                    a.invalidate();
+                    if !crate::cfg_bundle::start_load_preview(&a.cfg, path, a.cfg_ui.load_slot.clone(), h.0 as isize) {
+                        a.cfg_ui.loading = false;
+                        a.toast.info("Não consegui ler o pacote em segundo plano");
                         a.invalidate();
-                    });
-                }
+                    }
+                });
             }
             LRESULT(0)
         }

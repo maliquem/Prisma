@@ -1,8 +1,8 @@
 # Plano: Roadmap de Melhorias e Novas Funções (Prisma 2.4+)
 
 Serve para: guiar as 6 fases de melhorias e novas funções do Prisma.
-Estado (2026-12-01): Fases 0 a 5 concluídas na `master` (base até `3a4b2fb`); Fase 6 implementada na branch `fase-6-export-qualidade` (revisão `analise` e merge na `master` pendentes).
-Próximo passo: executar a `analise` da branch `fase-6-export-qualidade`, corrigir achados confirmados e enviar o relatório final para merge.
+Estado (2026-12-01): Fases 0 a 5 concluídas na `master` (base até `3a4b2fb`); Fase 6 concluída e revisada (`analise` + QA visual) na branch `fase-6-export-qualidade` (merge na `master` pendente).
+Próximo passo: fazer o merge de `fase-6-export-qualidade` na `master` para validação da build final.
 
 ---
 
@@ -58,7 +58,7 @@ Próximo passo: executar a `analise` da branch `fase-6-export-qualidade`, corrig
 
 - Status: concluída na `master` (`docs/PLANO_ARQUIVOS_P2P.md`, `src/stream/files.rs`, aba Arquivos em `src/pages/share.rs`, menu em `src/sys/shellmenu.rs` e contratos P2P em `crates/prisma-link`).
 
-## 6. Fase 6 — Exportar/Importar por função e Qualidade (IMPLEMENTADA em `fase-6-export-qualidade`)
+## 6. Fase 6 — Exportar/Importar por função e Qualidade (PRONTA para merge em `fase-6-export-qualidade`)
 
 - Exportar/Importar granular por função (`.prisma-cfg.zip`): `src/cfg_bundle.rs` (`miniz_oxide` + `serde_json`, allowlist para 15 funções omitindo chaves/tokens/identidade/aparelhos, validação anti path traversal e zip-bomb, detecção e opção para religar `funcs_off`, adaptação de `.exe` via Registro/lojas/Menu Iniciar) e 3ª aba `Exportar` em `src/pages/adjust.rs` (`--test-page=adjust-export`, `adjust-export-preview`, traduções PT/EN/ES).
 - Multi-IA em Jogos: `src/games.rs` e `src/pages/games.rs` usam `safeupd::keys_of`/`ask` com fallback automático entre Gemini, DeepSeek, Claude e ChatGPT.

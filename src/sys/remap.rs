@@ -148,7 +148,8 @@ pub const MAX_TEXT: usize = 500;
 /// poderia tratar como programa ou arquivo.
 pub fn link_ok(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    (l.starts_with("https://") || l.starts_with("http://")) && s.len() > l.find("//").unwrap() + 2 && s.len() <= 500 && !s.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
+    let Some(pos) = l.find("//") else { return false };
+    (l.starts_with("https://") || l.starts_with("http://")) && s.len() > pos + 2 && s.len() <= 500 && !s.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
 }
 
 /// Abreviação vazia (o texto só sai por ligação) ou de 2 a 16 letras e números, em minúsculas.
@@ -1574,8 +1575,7 @@ impl Engine {
                     self.btn[i].turbo = Some((o, next, down, half));
                 }
             }
-            if self.btn[i].tap.as_ref().is_some_and(|t| now >= t.0) {
-                let (_, o) = self.btn[i].tap.take().unwrap();
+            if let Some((_, o)) = self.btn[i].tap.as_ref().is_some_and(|t| now >= t.0).then(|| self.btn[i].tap.take()).flatten() {
                 for o in o {
                     self.tap(o, &mut acts);
                 }
@@ -1694,17 +1694,18 @@ impl Engine {
                 s.3 |= click || n > 1;
             }
             (Some(_), None) => {
-                let (t0, from, to, spoiled) = self.swipe.take().unwrap();
-                // Em larguras do touchpad: a altura é uns 0,55 da largura.
-                let (dx, dy) = (to.0 - from.0, (to.1 - from.1) * 0.55);
-                let t = now.saturating_duration_since(t0);
-                if spoiled || t > Duration::from_millis(800) {
-                } else if dx.abs().max(dy.abs()) < 0.03 && t < Duration::from_millis(250) {
-                    return quads | self.half | TPTAP;
-                } else if !mouse && dx.abs() > 0.2 && dx.abs() > dy.abs() * 1.5 {
-                    return quads | self.half | if dx > 0.0 { TPR } else { TPL };
-                } else if !mouse && dy.abs() > 0.12 && dy.abs() > dx.abs() * 1.5 {
-                    return quads | self.half | if dy > 0.0 { TPD } else { TPU };
+                if let Some((t0, from, to, spoiled)) = self.swipe.take() {
+                    // Em larguras do touchpad: a altura é uns 0,55 da largura.
+                    let (dx, dy) = (to.0 - from.0, (to.1 - from.1) * 0.55);
+                    let t = now.saturating_duration_since(t0);
+                    if spoiled || t > Duration::from_millis(800) {
+                    } else if dx.abs().max(dy.abs()) < 0.03 && t < Duration::from_millis(250) {
+                        return quads | self.half | TPTAP;
+                    } else if !mouse && dx.abs() > 0.2 && dx.abs() > dy.abs() * 1.5 {
+                        return quads | self.half | if dx > 0.0 { TPR } else { TPL };
+                    } else if !mouse && dy.abs() > 0.12 && dy.abs() > dx.abs() * 1.5 {
+                        return quads | self.half | if dy > 0.0 { TPD } else { TPU };
+                    }
                 }
             }
             (None, None) => {}
@@ -1881,7 +1882,7 @@ fn prof_of(r: &Run, key: &str) -> usize {
 
 /// Perfis próprios de cada controle, vindos da configuração.
 pub fn set_fixed(list: &[(String, String)]) {
-    if let Some(r) = RUN.lock().unwrap().as_mut() {
+    if let Some(r) = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         r.fixed = list.iter().cloned().collect();
         pads::trace(|| format!("perfis por controle {:?}", r.fixed));
     }
@@ -1918,7 +1919,7 @@ fn pad_switch(r: &mut Run, key: &str, to: usize, acts: &mut Vec<Act>, events: &m
 /// Troca de perfil pedida pelo radial aberto no controle `key`.
 pub fn switch_pad(key: &str, name: &str) {
     let (mut acts, mut events, mut notify) = (vec![], vec![], false);
-    if let Some(r) = RUN.lock().unwrap().as_mut() {
+    if let Some(r) = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if let Some(to) = r.profiles.iter().position(|p| p.name == name) {
             notify = pad_switch(r, key, to, &mut acts, &mut events);
         }
@@ -1942,10 +1943,10 @@ static WATCHING: AtomicBool = AtomicBool::new(false);
 pub fn set_desktop(on: bool) {
     if DESK_ON.swap(on, Ordering::Relaxed) != on {
         // O programa em foco é conferido de novo, para o perfil sair do Desktop (ou voltar a ele).
-        if let Some(r) = RUN.lock().unwrap().as_mut() {
+        if let Some(r) = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             r.exe.clear();
         }
-        *FOCUS.lock().unwrap() = (None, 0, false);
+        *FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = (None, 0, false);
     }
 }
 
@@ -1987,8 +1988,8 @@ fn save_last() {
 /// pega a gravação de `save_last` no meio.
 pub fn flush_last() {
     static WRITE: Mutex<()> = Mutex::new(());
-    let _w = WRITE.lock().unwrap();
-    let Some(text) = RUN.lock().unwrap().as_ref().map(|r| r.last.iter().map(|(e, n)| format!("{e}\t{n}\n")).collect::<String>()) else { return };
+    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(text) = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.last.iter().map(|(e, n)| format!("{e}\t{n}\n")).collect::<String>()) else { return };
     let _ = crate::config::write_safe(&last_path(), text);
 }
 
@@ -2000,7 +2001,7 @@ fn load_last() -> HashMap<String, String> {
 /// Perfis para o radial trocar: os do programa em foco ou, sem nenhum, todos.
 /// shortcut: só os 4 primeiros, um por direção do direcional; mais pede outra tela no radial.
 pub fn program_profiles() -> Vec<String> {
-    let g = RUN.lock().unwrap();
+    let g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     let Some(r) = g.as_ref() else { return vec![] };
     let mine: Vec<String> = r.profiles.iter().filter(|p| p.games.contains(&r.exe)).map(|p| p.name.clone()).collect();
     let list = if mine.is_empty() { r.profiles.iter().map(|p| p.name.clone()).collect() } else { mine };
@@ -2090,7 +2091,7 @@ fn desktop_y_hold(p: &mut Profile) {
 
 /// Perfis como estão agora: Desktop, Base e os da pasta.
 pub fn profiles() -> Vec<Profile> {
-    RUN.lock().unwrap().as_ref().map_or_else(load_profiles, |r| r.profiles.clone())
+    RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(load_profiles, |r| r.profiles.clone())
 }
 
 /// O perfil tem arquivo próprio (para Desktop e Base: foi mudado e pode voltar ao de fábrica).
@@ -2159,7 +2160,7 @@ pub fn reload() {
 /// modo Teclado e mouse. `games` são os .exe do Medidor.
 pub fn configure(kbm: bool, games: Vec<String>) {
     {
-        let mut g = RUN.lock().unwrap();
+        let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
         let r = g.get_or_insert_with(|| Run { profiles: load_profiles(), cur: 0, games: vec![], engines: HashMap::new(), want: None, lat: vec![], warned: HashSet::new(), ac: false, ac_seen: HashMap::new(), kbd: None, kheld: 0, kswallow: 0, typed: String::new(), exe: String::new(), last: load_last(), pids: HashMap::new(), fixed: HashMap::new() });
         // `|`, não `||`: o KBM muda mesmo na primeira vez.
         let changed = !ON.swap(true, Ordering::Relaxed) | (KBM.swap(kbm, Ordering::Relaxed) != kbm);
@@ -2173,7 +2174,7 @@ fn set_options(r: &mut Run, games: Vec<String>, mode_changed: bool) {
     r.games = games.into_iter().map(|s| s.to_lowercase()).collect();
     if mode_changed {
         r.exe.clear();
-        *FOCUS.lock().unwrap() = (None, 0, false);
+        *FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = (None, 0, false);
         // Só aqui: `set_keys` zera as teclas apertadas, e mexer em outra opção não deve soltá-las.
         set_keys(r);
     }
@@ -2186,7 +2187,7 @@ pub fn kbm() -> bool {
 
 /// Jogos explícitos do Medidor (em minúsculas), para o detector de jogo da ponte Xbox.
 pub fn games() -> Vec<String> {
-    RUN.lock().unwrap().as_ref().map(|r| r.games.clone()).unwrap_or_default()
+    RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.games.clone()).unwrap_or_default()
 }
 
 /// O motor do perfil já começou (roda nos dois modos, Nativo e Teclado e mouse).
@@ -2204,7 +2205,7 @@ pub fn set_enabled(on: bool) {
         }
         super::radial::close();
         let acts = {
-            let mut g = RUN.lock().unwrap();
+            let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(r) = g.as_mut() {
                 r.want = None;
                 set_keys(r);
@@ -2221,7 +2222,7 @@ pub fn set_enabled(on: bool) {
             super::pads::poke();
         }
     } else if !was {
-        if let Some(r) = RUN.lock().unwrap().as_mut() {
+        if let Some(r) = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             set_keys(r);
         }
         super::pads::poke();
@@ -2231,7 +2232,7 @@ pub fn set_enabled(on: bool) {
 /// Ligações que abrem e fecham o teclado do Prisma, como máscaras de botões (o botão com a
 /// combinação dele), no perfil em uso e nos perfis próprios de cada controle.
 pub fn keyboard_buttons() -> Vec<Buttons> {
-    let g = RUN.lock().unwrap();
+    let g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     let Some(r) = g.as_ref().filter(|_| enabled()) else { return vec![] };
     let mut v: Vec<Buttons> = r
         .profiles
@@ -2252,7 +2253,7 @@ pub fn stopped() -> bool {
 
 /// O programa em foco tem anti-cheat (visto pela troca de foco do motor).
 pub fn anti_cheat_front() -> bool {
-    RUN.lock().unwrap().as_ref().is_some_and(|r| r.ac)
+    RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|r| r.ac)
 }
 
 /// Luz que o editor de perfis mostra enquanto está aberto, na frente da do perfil em uso.
@@ -2267,20 +2268,20 @@ static NEXT: Mutex<(Option<(Light, bool)>, Option<[Trig; 2]>)> = Mutex::new((Non
 /// Fim do quadro da página Controles: a mostra passa a ser a que o quadro pediu (nada, se o
 /// editor não foi desenhado).
 pub fn preview_commit() {
-    let (l, t) = std::mem::take(&mut *NEXT.lock().unwrap());
-    *PREVIEW.lock().unwrap() = l;
-    *PREVIEW_TRIG.lock().unwrap() = t;
+    let (l, t) = std::mem::take(&mut *NEXT.lock().unwrap_or_else(|e| e.into_inner()));
+    *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = l;
+    *PREVIEW_TRIG.lock().unwrap_or_else(|e| e.into_inner()) = t;
 }
 
 /// Sai da página Controles: solta a mostra na hora.
 pub fn preview_clear() {
-    *NEXT.lock().unwrap() = (None, None);
+    *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
     preview_commit();
 }
 
 /// O editor experimenta estes gatilhos no controle enquanto está aberto; `None` solta a mostra.
 pub fn preview_trig(t: Option<[Trig; 2]>) {
-    NEXT.lock().unwrap().1 = t;
+    NEXT.lock().unwrap_or_else(|e| e.into_inner()).1 = t;
 }
 
 /// Háptico do perfil que o controle `key` usa. A parada de emergência ou função desligada desliga.
@@ -2288,7 +2289,7 @@ pub fn haptic(key: &str) -> Haptic {
     if STOPPED.load(Ordering::Relaxed) || !ON.load(Ordering::Relaxed) {
         return Haptic::default();
     }
-    let g = RUN.lock().unwrap();
+    let g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().map_or(Haptic::default(), |r| r.profiles[prof_of(r, key)].haptic)
 }
 
@@ -2298,10 +2299,10 @@ pub fn triggers(key: &str) -> [Trig; 2] {
     if STOPPED.load(Ordering::Relaxed) || !ON.load(Ordering::Relaxed) {
         return [Trig::Pass; 2];
     }
-    if let Some(t) = *PREVIEW_TRIG.lock().unwrap() {
+    if let Some(t) = *PREVIEW_TRIG.lock().unwrap_or_else(|e| e.into_inner()) {
         return t;
     }
-    let g = RUN.lock().unwrap();
+    let g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     let p = g.as_ref().map_or([Trig::Pass; 2], |r| r.profiles[prof_of(r, key)].trig);
     // Mod do DSX: o gatilho que ele pediu passa na frente do perfil.
     let m = super::dsx::triggers();
@@ -2310,7 +2311,7 @@ pub fn triggers(key: &str) -> [Trig; 2] {
 
 /// O editor de perfis mostra esta luz no controle enquanto está aberto; `None` solta a mostra.
 pub fn preview_light(l: Option<(Light, bool)>) {
-    NEXT.lock().unwrap().0 = l;
+    NEXT.lock().unwrap_or_else(|e| e.into_inner()).0 = l;
 }
 
 /// Luz do perfil em uso e se vale pelo Bluetooth. Vale com o mapeamento em Nativo (a luz não mexe
@@ -2319,14 +2320,14 @@ pub fn light(key: &str) -> Option<(Light, bool)> {
     if STOPPED.load(Ordering::Relaxed) || !ON.load(Ordering::Relaxed) {
         return None;
     }
-    if let Some(l) = *PREVIEW.lock().unwrap() {
+    if let Some(l) = *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) {
         return Some(l);
     }
     // Mod do DSX: a cor pedida vale também pelo Bluetooth, como no DSX.
     if let Some(c) = super::dsx::light() {
         return Some((Light::Color(c), true));
     }
-    let g = RUN.lock().unwrap();
+    let g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().and_then(|r| {
         let p = &r.profiles[prof_of(r, key)];
         p.light.map(|l| (l, p.light_bt))
@@ -2336,18 +2337,18 @@ pub fn light(key: &str) -> Option<(Light, bool)> {
 /// Perfil em uso no controle `key` (o próprio dele ou o do programa); sem controle, o do programa.
 /// Vale também com o mapeamento parado.
 pub fn profile_for(key: Option<&str>) -> Option<String> {
-    let g = RUN.lock().unwrap();
+    let g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().map(|r| r.profiles[key.map_or(r.cur, |k| prof_of(r, k))].name.clone())
 }
 
 pub fn active() -> Option<String> {
-    let g = RUN.lock().unwrap();
+    let g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().filter(|_| enabled()).map(|r| r.profiles[r.cur].name.clone())
 }
 
 /// Mediana e p99 do tempo interno, em µs.
 pub fn latency() -> Option<(u32, u32)> {
-    let mut v = RUN.lock().unwrap().as_ref()?.lat.clone();
+    let mut v = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.lat.clone();
     if v.len() < 20 {
         return None;
     }
@@ -2363,7 +2364,7 @@ fn native_runs(p: &Profile) -> bool {
 
 /// O motor age agora no controle em uso: Teclado e mouse, ou Nativo fora do Base de fábrica.
 pub fn live() -> bool {
-    ON.load(Ordering::Relaxed) && (KBM.load(Ordering::Relaxed) || RUN.lock().unwrap().as_ref().is_some_and(|r| native_runs(&r.profiles[r.cur])))
+    ON.load(Ordering::Relaxed) && (KBM.load(Ordering::Relaxed) || RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|r| native_runs(&r.profiles[r.cur])))
 }
 
 /// Um relatório novo do controle `key`, que chegou em `arrived`.
@@ -2371,7 +2372,7 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
     #[cfg(debug_assertions)]
     {
         static LAST: Mutex<Vec<(String, pads::Buttons)>> = Mutex::new(Vec::new());
-        let mut l = LAST.lock().unwrap();
+        let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
         match l.iter_mut().find(|(k, _)| k == key) {
             Some((_, b)) if *b == inp.buttons => {}
             Some((_, b)) => {
@@ -2405,7 +2406,7 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
     let mut radial = None;
     let mut notify = false;
     let acts = 'feed: {
-        let mut g = RUN.lock().unwrap();
+        let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = g.as_mut() else { return };
         // Para quando a detecção de jogo errar: vale em qualquer modo, menos com a parada ligada.
         if swap && !STOPPED.load(Ordering::Relaxed) {
@@ -2448,7 +2449,7 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
             #[cfg(debug_assertions)]
             {
                 static USED: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
-                let mut u = USED.lock().unwrap();
+                let mut u = USED.lock().unwrap_or_else(|e| e.into_inner());
                 if !u.iter().any(|(k, m)| k == key && *m == mine) {
                     u.retain(|(k, _)| k != key);
                     u.push((key.to_string(), mine));
@@ -2466,10 +2467,11 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
             }
             for buttons in trig.steps {
                 let p = &r.profiles[mine];
-                let e = r.engines.get_mut(key).unwrap();
-                e.0.safe = r.ac;
-                let step = e.0.step(p, &Input { buttons, ..*inp }, arrived);
-                notify |= handle(r, key, step, &mut acts, &mut events);
+                if let Some(e) = r.engines.get_mut(key) {
+                    e.0.safe = r.ac;
+                    let step = e.0.step(p, &Input { buttons, ..*inp }, arrived);
+                    notify |= handle(r, key, step, &mut acts, &mut events);
+                }
             }
             notify |= apply_want(r, arrived, &mut acts, &mut events);
         }
@@ -2478,7 +2480,7 @@ pub fn feed(key: &str, inp: &Input, arrived: Instant) {
     if !acts.is_empty() {
         send(&acts);
         let us = arrived.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        if let Some(r) = RUN.lock().unwrap().as_mut() {
+        if let Some(r) = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             if r.lat.len() >= 4096 {
                 r.lat.drain(..2048);
             }
@@ -2572,11 +2574,12 @@ pub fn key_event(vk: u16, down: bool) -> bool {
     let mut events = vec![];
     let mut notify = false;
     let swallow = {
-        let mut g = RUN.lock().unwrap();
+        let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = g.as_mut() else { return false };
-        let Some(i) = r.kbd.as_ref().and_then(|k| k.1.iter().position(|&s| s == vk)) else { return false };
+        let Some((kp_arc, keys)) = r.kbd.as_ref() else { return false };
+        let Some(i) = keys.iter().position(|&s| s == vk) else { return false };
         let bit: Buttons = 1 << i;
-        let kp = Arc::clone(&r.kbd.as_ref().unwrap().0);
+        let kp = Arc::clone(kp_arc);
         let live = ON.load(Ordering::Relaxed) && !STOPPED.load(Ordering::Relaxed) && !super::nav::front() && !FRONT_ADMIN.load(Ordering::Relaxed) && !r.ac;
         let e = r.engines.entry(KBD.into()).or_insert_with(|| (Engine { prev: 0, ..Engine::default() }, None));
         if down && r.kheld & bit != 0 {
@@ -2603,8 +2606,10 @@ pub fn key_event(vk: u16, down: bool) -> bool {
             r.kheld &= !bit;
         }
         let held = r.kheld;
-        let step = r.engines.get_mut(KBD).unwrap().0.step(&kp, &Input { buttons: held, ..Default::default() }, now);
-        notify |= handle(r, KBD, step, &mut acts, &mut events);
+        if let Some(e) = r.engines.get_mut(KBD) {
+            let step = e.0.step(&kp, &Input { buttons: held, ..Default::default() }, now);
+            notify |= handle(r, KBD, step, &mut acts, &mut events);
+        }
         let mine = r.kswallow & bit != 0;
         if !down {
             r.kswallow &= !bit;
@@ -2618,7 +2623,7 @@ pub fn key_event(vk: u16, down: bool) -> bool {
 
 /// Abreviação do texto rápido terminada por esta tecla: quantas letras apagar e o texto.
 fn expansion(vk: u16) -> Option<(usize, String)> {
-    let mut g = RUN.lock().unwrap();
+    let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     let r = g.as_mut()?;
     let live = ON.load(Ordering::Relaxed) && !STOPPED.load(Ordering::Relaxed) && !super::nav::front() && !FRONT_ADMIN.load(Ordering::Relaxed) && !r.ac;
     let texts = &r.profiles[r.cur].texts;
@@ -2676,7 +2681,7 @@ pub fn key_tick() {
     let mut events = vec![];
     let mut notify = false;
     {
-        let mut g = RUN.lock().unwrap();
+        let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = g.as_mut() else { return };
         if let Some(kp) = r.kbd.as_ref().map(|k| Arc::clone(&k.0)) {
             let held = r.kheld;
@@ -2733,7 +2738,7 @@ fn stop(r: &mut Run, on: bool) -> (Vec<Act>, bool) {
 /// Troca de perfil pedida de fora (Prisma Launcher): vale até o programa em foco mudar.
 pub fn switch_to(name: &str) -> bool {
     let (acts, changed) = {
-        let mut g = RUN.lock().unwrap();
+        let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = g.as_mut() else { return false };
         let Some(to) = r.profiles.iter().position(|p| p.name == name) else { return false };
         switch(r, to)
@@ -2748,7 +2753,7 @@ pub fn switch_to(name: &str) -> bool {
 
 /// Parada pedida de fora; devolve se ficou parado.
 pub fn set_stopped(on: bool) -> bool {
-    let (acts, changed) = RUN.lock().unwrap().as_mut().map_or_else(|| (vec![], STOPPED.swap(on, Ordering::Relaxed) != on), |r| stop(r, on));
+    let (acts, changed) = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or_else(|| (vec![], STOPPED.swap(on, Ordering::Relaxed) != on), |r| stop(r, on));
     send(&acts);
     pads::emit(pads::Event::Stopped { on });
     if changed {
@@ -2761,7 +2766,7 @@ pub fn set_stopped(on: bool) -> bool {
 /// jogo que abre em janela e só depois vai para a tela cheia, o que o aviso de foco do Windows não dá.
 fn focus_tick(now: Instant) {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    let mut last = FOCUS.lock().unwrap();
+    let mut last = FOCUS.lock().unwrap_or_else(|e| e.into_inner());
     if last.0.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250)) {
         return;
     }
@@ -2780,7 +2785,7 @@ fn focus_tick(now: Instant) {
 /// Solta tudo o que os controles seguram (o teclado do Prisma abriu).
 pub fn release_held() {
     super::macros::stop_all();
-    let acts: Vec<Act> = RUN.lock().unwrap().as_mut().map(|r| r.engines.values_mut().flat_map(|e| e.0.release_all()).collect()).unwrap_or_default();
+    let acts: Vec<Act> = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|r| r.engines.values_mut().flat_map(|e| e.0.release_all()).collect()).unwrap_or_default();
     send(&acts);
 }
 
@@ -2790,9 +2795,9 @@ pub fn forget(key: &str) {
     super::nav::forget(key);
     super::osk::forget(key);
     super::radial::forget(key);
-    CHORD.lock().unwrap().retain(|k| k != key);
-    MODE_HELD.lock().unwrap().retain(|k| k != key);
-    let acts = RUN.lock().unwrap().as_mut().and_then(|r| r.engines.remove(key)).map(|mut e| e.0.release_all()).unwrap_or_default();
+    CHORD.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k != key);
+    MODE_HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k != key);
+    let acts = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|r| r.engines.remove(key)).map(|mut e| e.0.release_all()).unwrap_or_default();
     send(&acts);
 }
 
@@ -2802,7 +2807,7 @@ static CHORD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Guia com um gatilho no controle `key`: vale do aperto até soltar Guia e gatilhos.
 fn chord(key: &str, inp: &Input) -> bool {
     let guide = inp.buttons & pads::GUIDE != 0;
-    let mut c = CHORD.lock().unwrap();
+    let mut c = CHORD.lock().unwrap_or_else(|e| e.into_inner());
     let at = c.iter().position(|k| k == key);
     match at {
         None if guide && (inp.lt > 0.4 || inp.rt > 0.4) => c.push(key.to_string()),
@@ -2818,13 +2823,13 @@ fn chord(key: &str, inp: &Input) -> bool {
 /// Xbox virtual: Guia e gatilhos durante a troca Desktop/Base. Com o radial aberto, a ponte não
 /// repassa nada (`radial::holding`).
 pub fn swallowed(key: &str) -> pads::Buttons {
-    if desktop_allowed() && CHORD.lock().unwrap().iter().any(|k| k == key) { pads::GUIDE | LT | RT } else { 0 }
+    if desktop_allowed() && CHORD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| k == key) { pads::GUIDE | LT | RT } else { 0 }
 }
 
 static MODE_HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn mode_swap(key: &str, on: bool) -> bool {
-    let mut h = MODE_HELD.lock().unwrap();
+    let mut h = MODE_HELD.lock().unwrap_or_else(|e| e.into_inner());
     match (on, h.iter().position(|k| k == key)) {
         (true, None) => {
             h.push(key.to_string());
@@ -2848,12 +2853,12 @@ fn on_focus(pid: u32, full: bool) {
     let exe = super::procs::exe_name(&path).to_lowercase();
     let elevated = !crate::startup::is_elevated() && is_elevated(pid);
     FRONT_ADMIN.store(elevated, Ordering::Relaxed);
-    let seen = RUN.lock().unwrap().as_ref().and_then(|r| r.ac_seen.get(&exe).copied());
+    let seen = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|r| r.ac_seen.get(&exe).copied());
     // Fora da trava: ler a pasta do jogo pode demorar.
     let ac = seen.unwrap_or_else(|| crate::meter::anti_cheat(&path));
     let mut events = vec![];
     let mut entered_ac = false;
-    if let Some(r) = RUN.lock().unwrap().as_mut() {
+    if let Some(r) = RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         r.ac_seen.insert(exe.clone(), ac);
         let was = std::mem::replace(&mut r.ac, ac);
         entered_ac = ac && !was;

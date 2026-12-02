@@ -370,7 +370,7 @@ fn zip_write(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for &(name, data) in entries {
-        safe_zip_name(name).ok_or_else(|| format!("Nome inválido no pacote: {name}"))?;
+        safe_zip_name(name).ok_or_else(|| crate::i18n::tr("Nome inválido no pacote: {}").replace("{}", name))?;
         let crc = crc32(data);
         let comp = miniz_oxide::deflate::compress_to_vec(data, 6);
         let off = u32::try_from(out.len()).map_err(|_| "Pacote grande demais".to_string())?;
@@ -491,25 +491,25 @@ fn zip_read(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
             // Ignora entradas explícitas de diretório desde que não tenham traversal.
             let stripped = name.trim_end_matches('/');
             if !stripped.is_empty() && safe_zip_name(stripped).is_none() {
-                return Err(format!("Caminho proibido no .zip: {name}"));
+                return Err(crate::i18n::tr("Caminho inválido ou proibido no .zip: {}").replace("{}", name));
             }
             pos = name_end + elen + clen;
             continue;
         }
-        let safe_name = safe_zip_name(name).ok_or_else(|| format!("Caminho inválido ou proibido no .zip: {name}"))?;
+        let safe_name = safe_zip_name(name).ok_or_else(|| crate::i18n::tr("Caminho inválido ou proibido no .zip: {}").replace("{}", name))?;
         if out.contains_key(safe_name) {
-            return Err(format!("Entrada duplicada no .zip: {safe_name}"));
+            return Err(crate::i18n::tr("Entrada duplicada no .zip: {}").replace("{}", safe_name));
         }
 
         if local_off + 30 > cd_off || u32_le(bytes, local_off) != Some(0x0403_4B50) {
-            return Err(format!("Cabeçalho local inválido para {safe_name}"));
+            return Err(crate::i18n::tr("Cabeçalho local inválido para {}").replace("{}", safe_name));
         }
         let l_nlen = u16_le(bytes, local_off + 26).unwrap_or(0) as usize;
         let l_elen = u16_le(bytes, local_off + 28).unwrap_or(0) as usize;
-        let data_start = local_off.checked_add(30 + l_nlen + l_elen).ok_or_else(|| "Offset inválido".to_string())?;
-        let data_end = data_start.checked_add(comp_size).ok_or_else(|| "Tamanho inválido".to_string())?;
+        let data_start = local_off.checked_add(30 + l_nlen + l_elen).ok_or_else(|| "Offset inválido no .zip".to_string())?;
+        let data_end = data_start.checked_add(comp_size).ok_or_else(|| "Tamanho inválido no .zip".to_string())?;
         if data_end > cd_off {
-            return Err(format!("Dados cortados para {safe_name}"));
+            return Err(crate::i18n::tr("Dados cortados para {}").replace("{}", safe_name));
         }
         let comp = &bytes[data_start..data_end];
         let budget = MAX_TOTAL_BYTES.saturating_sub(total_uncomp).min(MAX_ENTRY_BYTES);
@@ -521,11 +521,11 @@ fn zip_read(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
                 comp.to_vec()
             }
             8 => miniz_oxide::inflate::decompress_to_vec_with_limit(comp, budget)
-                .map_err(|_| "Conteúdo inválido ou acima do limite de segurança (anti zip-bomb)".to_string())?,
-            _ => return Err(format!("Método de compressão não suportado em {safe_name}")),
+                .map_err(|_| crate::i18n::tr("Conteúdo inválido ou acima do limite de segurança (anti zip-bomb)").into_owned())?,
+            _ => return Err(crate::i18n::tr("Método de compressão não suportado em {}").replace("{}", safe_name)),
         };
         if raw.len() != uncomp_decl || crc32(&raw) != crc {
-            return Err(format!("Conferência CRC falhou em {safe_name}"));
+            return Err(crate::i18n::tr("Conferência CRC falhou em {}").replace("{}", safe_name));
         }
         total_uncomp = total_uncomp.saturating_add(raw.len());
         out.insert(safe_name.to_string(), raw);
@@ -787,11 +787,11 @@ impl ProgramIndex {
         match self.resolve(exe_part) {
             PathResolve::Adapted(new_exe) => {
                 let rebuilt = if args.is_empty() {
-                    if new_exe.contains(' ') { format!("\"{new_exe}\"") } else { new_exe }
+                    if new_exe.contains(' ') { format!("\"{new_exe}\"") } else { new_exe.clone() }
                 } else {
                     format!("\"{new_exe}\" {args}")
                 };
-                (rebuilt, PathResolve::Adapted(exe_part.to_string()))
+                (rebuilt, PathResolve::Adapted(new_exe))
             }
             other => (raw.to_string(), other),
         }
@@ -919,7 +919,12 @@ pub fn export_to_bytes(cfg: &Config, features: &[Feature], dirs: &DataDirs) -> R
     }
     if want.contains(&Feature::Reminders) {
         if let Ok(b) = std::fs::read(dirs.data.join("lembretes").join("lembretes.json")) {
-            owned.push(("files/lembretes/lembretes.json".into(), b));
+            if let Ok(mut st) = serde_json::from_slice::<crate::reminders::RemindersState>(&b) {
+                sanitize_reminders_state(&mut st);
+                if let Ok(clean) = serde_json::to_vec_pretty(&st) {
+                    owned.push(("files/lembretes/lembretes.json".into(), clean));
+                }
+            }
         }
     }
     if want.contains(&Feature::Backup) {
@@ -1004,7 +1009,7 @@ fn adapt_ini_for_feature(feat: Feature, raw: &str, index: &ProgramIndex, report:
                 tmp.parse_lines(&format!("{line}\n"));
                 tmp.snd_apps.pop().map(|mut a| {
                     a.path = adapt_path_field(&a.path, index, report);
-                    format!("snd_app={}|{}|{}|{}|{}|{}", a.exe, a.output, a.input, u8::from(a.pinned), a.volume, a.path)
+                    format!("snd_app={}", a.line())
                 })
             }
             "meter_game" => {
@@ -1012,7 +1017,7 @@ fn adapt_ini_for_feature(feat: Feature, raw: &str, index: &ProgramIndex, report:
                 tmp.parse_lines(&format!("{line}\n"));
                 tmp.meter_games.pop().map(|mut g| {
                     g.path = adapt_path_field(&g.path, index, report);
-                    format!("meter_game={}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", g.exe, g.view, g.limit_mode, g.limit_fps, u8::from(g.limit_real), u8::from(g.measured), g.hdr, g.preset, g.path, u8::from(g.inject), u8::from(g.inject_off), g.power, g.last, g.show)
+                    format!("meter_game={}", g.line())
                 })
             }
             "hdr_game" => HdrGame::parse(v).map(|mut g| {
@@ -1075,8 +1080,25 @@ fn adapt_shader_profile(text: &str, index: &ProgramIndex, report: &mut PathRepor
     p.text()
 }
 
-fn adapt_reminders_json(raw: &[u8], index: &ProgramIndex, report: &mut PathReport) -> Option<Vec<u8>> {
+fn sanitize_reminders_state(st: &mut crate::reminders::RemindersState) {
+    st.device_id.clear();
+    st.telegram_chat_id.clear();
+    st.drive_last_sync = 0;
+}
+
+fn adapt_reminders_json(
+    raw: &[u8],
+    index: &ProgramIndex,
+    report: &mut PathReport,
+    local_keep: Option<&crate::reminders::RemindersState>,
+) -> Option<Vec<u8>> {
     let mut st: crate::reminders::RemindersState = serde_json::from_slice(raw).ok()?;
+    sanitize_reminders_state(&mut st);
+    if let Some(local) = local_keep {
+        st.device_id = local.device_id.clone();
+        st.telegram_chat_id = local.telegram_chat_id.clone();
+        st.drive_last_sync = local.drive_last_sync;
+    }
     for r in &mut st.doc.reminders {
         if r.trigger.kind == crate::reminders::TriggerKind::App && !r.trigger.value.trim().is_empty() {
             let orig = r.trigger.value.clone();
@@ -1098,6 +1120,7 @@ pub struct ImportPreview {
     pub per_feature_paths: [PathReport; 15],
     pub paths: PathReport,
     pub entries: HashMap<String, Vec<u8>>,
+    pub index: ProgramIndex,
 }
 
 impl ImportPreview {
@@ -1166,7 +1189,7 @@ pub fn inspect_zip_bytes(file_name: &str, bytes: &[u8], cfg: &Config, index: &Pr
     let mraw = entries.get("manifest.json").ok_or_else(|| "O arquivo não tem manifest.json".to_string())?;
     let manifest: Manifest = serde_json::from_slice(mraw).map_err(|_| "manifest.json inválido".to_string())?;
     if manifest.version == 0 || manifest.version > FORMAT_VERSION {
-        return Err(format!("Versão de pacote não suportada: {}", manifest.version));
+        return Err(crate::i18n::tr("Versão de pacote não suportada: {}").replace("{}", &manifest.version.to_string()));
     }
     if manifest.functions.is_empty() {
         return Err("O pacote não traz nenhuma função".into());
@@ -1198,7 +1221,7 @@ pub fn inspect_zip_bytes(file_name: &str, bytes: &[u8], cfg: &Config, index: &Pr
                 let _ = adapt_shader_profile(&String::from_utf8_lossy(v), index, &mut per_feature_paths[Feature::Shaders.index()]);
             }
             Some(Feature::Reminders) => {
-                let _ = adapt_reminders_json(v, index, &mut per_feature_paths[Feature::Reminders.index()]);
+                let _ = adapt_reminders_json(v, index, &mut per_feature_paths[Feature::Reminders.index()], None);
             }
             _ => {}
         }
@@ -1213,6 +1236,7 @@ pub fn inspect_zip_bytes(file_name: &str, bytes: &[u8], cfg: &Config, index: &Pr
         per_feature_paths,
         paths: PathReport::default(),
         entries,
+        index: index.clone(),
     };
     preview.recompute(cfg);
     Ok(preview)
@@ -1348,8 +1372,12 @@ pub fn apply_preview_in(
                 }
             }
             Feature::Reminders => {
-                if let Some(adapted) = adapt_reminders_json(v, index, &mut report) {
-                    write_safe_parent(&dirs.data.join("lembretes").join("lembretes.json"), &adapted)?;
+                let dest = dirs.data.join("lembretes").join("lembretes.json");
+                let local = std::fs::read(&dest)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<crate::reminders::RemindersState>(&b).ok());
+                if let Some(adapted) = adapt_reminders_json(v, index, &mut report, local.as_ref()) {
+                    write_safe_parent(&dest, &adapted)?;
                 }
             }
             Feature::Backup => {
@@ -1385,11 +1413,19 @@ pub struct UiData {
     pub export_sel: [bool; 15],
     pub preview: Option<ImportPreview>,
     pub last_result: Option<ApplySummary>,
+    pub loading: bool,
+    pub load_slot: std::sync::Arc<std::sync::Mutex<Option<Result<ImportPreview, String>>>>,
 }
 
 impl Default for UiData {
     fn default() -> Self {
-        Self { export_sel: [true; 15], preview: None, last_result: None }
+        Self {
+            export_sel: [true; 15],
+            preview: None,
+            last_result: None,
+            loading: false,
+            load_slot: Default::default(),
+        }
     }
 }
 
@@ -1438,6 +1474,7 @@ impl UiData {
             per_feature_paths,
             paths: PathReport::default(),
             entries: HashMap::new(),
+            index: ProgramIndex::default(),
         };
         preview.recompute(cfg);
         self.preview = Some(preview);
@@ -1463,18 +1500,47 @@ pub fn load_preview(cfg: &Config, path: &str) -> Result<ImportPreview, String> {
     inspect_zip_bytes(&name, &bytes, cfg, &index)
 }
 
+pub fn start_load_preview(
+    cfg: &Config,
+    path: String,
+    slot: std::sync::Arc<std::sync::Mutex<Option<Result<ImportPreview, String>>>>,
+    hub: isize,
+) -> bool {
+    let cfg_clone = cfg.clone();
+    std::thread::Builder::new()
+        .name("cfg-import".into())
+        .spawn(move || {
+            let res = load_preview(&cfg_clone, &path);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            if hub != 0 {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(windows::Win32::Foundation::HWND(hub as *mut _)),
+                        crate::app::WM_CFG_IMPORT,
+                        windows::Win32::Foundation::WPARAM(1),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        })
+        .is_ok()
+}
+
 pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<ApplySummary, String> {
     let Some(preview) = app.cfg_ui.preview.take() else {
         return Err("Nenhuma prévia aberta".into());
     };
-    let selected_controllers = preview.available[Feature::Controllers.index()] && preview.selected[Feature::Controllers.index()];
-    let selected_reminders = preview.available[Feature::Reminders.index()] && preview.selected[Feature::Reminders.index()];
-    let selected_backup = preview.available[Feature::Backup.index()] && preview.selected[Feature::Backup.index()];
-    let selected_volume = preview.available[Feature::SoundEq.index()] && preview.selected[Feature::SoundEq.index()];
-    let selected_general = preview.available[Feature::General.index()] && preview.selected[Feature::General.index()];
+    let is_selected = |f: Feature| preview.available[f.index()] && preview.selected[f.index()];
+    let selected_controllers = is_selected(Feature::Controllers);
+    let selected_reminders = is_selected(Feature::Reminders);
+    let selected_backup = is_selected(Feature::Backup);
+    let selected_volume = is_selected(Feature::SoundEq);
+    let selected_general = is_selected(Feature::General);
+    let selected_shaders = is_selected(Feature::Shaders);
+    let selected_fullscreen = is_selected(Feature::Fullscreen);
+    let before: Vec<(Page, bool)> = pages::ACTION_PAGES.iter().copied().map(|p| (p, app.on(p))).collect();
 
-    let index = ProgramIndex::collect_system();
-    let res = apply_preview_in(&preview, &mut app.cfg, &DataDirs::system(), &index, re_enable_off);
+    let res = apply_preview_in(&preview, &mut app.cfg, &DataDirs::system(), &preview.index, re_enable_off);
     let summary = match res {
         Ok(s) => s,
         Err(e) => {
@@ -1484,7 +1550,13 @@ pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<A
     };
     app.cfg.save();
 
-    // Aplica efeitos em memória de tudo o que foi importado ou religado.
+    // Sincroniza motores e serviços de todas as funções cujo estado ligado/desligado mudou.
+    for (p, was) in before {
+        let now = app.on(p);
+        if now != was {
+            app.sync_func(p, now);
+        }
+    }
     if selected_general || re_enable_off {
         crate::i18n::set_lang(app.cfg.lang);
         crate::overlays::set_notice_secs(app.cfg.toast_secs);
@@ -1498,6 +1570,9 @@ pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<A
     app.radial.update(&app.cfg);
     if selected_controllers {
         crate::sys::remap::reload();
+    }
+    if selected_shaders || selected_fullscreen {
+        crate::pages::shaders::restart();
     }
     if selected_volume || re_enable_off {
         app.eq_sync.invalidate();
@@ -1513,6 +1588,8 @@ pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<A
     crate::games::forget_info();
     app.apply_power_choice();
     crate::link::options_changed("");
+    app.refresh_page();
+    app.invalidate();
 
     app.cfg_ui.last_result = Some(summary.clone());
     Ok(summary)
@@ -1594,7 +1671,7 @@ mod tests {
         for (name, data) in &entries {
             let txt = String::from_utf8_lossy(data);
             assert!(!name.contains("identidade") && !name.contains("aparelhos") && !name.contains("client.json") && !name.contains("servico.tsv"), "arquivo secreto vazou: {name}");
-            for secret in ["AIzaSySecretGemini", "sk-deepseek-secret", "sk-ant-secret", "sk-openai-secret", "TOP_SECRET", "SECRET_KEY_BYTES", "REM_SECRET", "deadbeef", "MeuOutroPC"] {
+            for secret in ["AIzaSySecretGemini", "sk-deepseek-secret", "sk-ant-secret", "sk-openai-secret", "TOP_SECRET", "SECRET_KEY_BYTES", "REM_SECRET", "deadbeef", "MeuOutroPC", "12345", "pc1"] {
                 assert!(!txt.contains(secret), "segredo '{secret}' vazou em {name}");
             }
         }
@@ -1726,6 +1803,15 @@ mod tests {
         assert_eq!(prev.paths.adapted, 3);
         assert_eq!(prev.paths.unmatched, 1);
 
+        // Simula o PC de destino com seu próprio identificador/Telegram guardados localmente.
+        let local_rem = crate::reminders::RemindersState {
+            device_id: "pc-atual".into(),
+            telegram_chat_id: "local-chat-99".into(),
+            drive_last_sync: 777,
+            ..Default::default()
+        };
+        std::fs::write(dirs.data.join("lembretes/lembretes.json"), serde_json::to_vec(&local_rem).unwrap()).unwrap();
+
         // 1) Importa mantendo desligadas
         let mut dst_keep = dst.clone();
         let s1 = apply_preview_in(&prev, &mut dst_keep, &dirs, &index, false).unwrap();
@@ -1733,10 +1819,13 @@ mod tests {
         assert!(!pages::is_on(&dst_keep, Page::Games));
         assert!(!pages::is_on(&dst_keep, Page::Reminders));
         assert_eq!(dst_keep.run_keys[0].path, r"C:\Program Files\7-Zip\7zFM.exe");
-        assert_eq!(dst_keep.games[0].path, r"E:\Games\steamapps\common\Hades\x64\hades.exe".replace("hades.exe", "Hades.exe"));
+        assert_eq!(dst_keep.games[0].path, r"E:\Games\steamapps\common\Hades\x64\Hades.exe");
         assert_eq!(dst_keep.games[1].path, r"Z:\Velho\SumiuParaSempre.exe");
         let rem_saved: crate::reminders::RemindersState = serde_json::from_slice(&std::fs::read(dirs.data.join("lembretes/lembretes.json")).unwrap()).unwrap();
         assert_eq!(rem_saved.doc.reminders[0].trigger.value, r#""C:\Apps\Discord\Discord.exe" --minimized"#);
+        assert_eq!(rem_saved.device_id, "pc-atual");
+        assert_eq!(rem_saved.telegram_chat_id, "local-chat-99");
+        assert_eq!(rem_saved.drive_last_sync, 777);
 
         // 2) Importa religando as funções desligadas
         let mut dst_on = dst;

@@ -323,7 +323,7 @@ pub fn shown(cfg: &crate::config::Config, p: Page) -> bool {
 
 /// Ordem das ações "Página ..." (33 a 60): a da barra lateral antes dos grupos, com Cópias, Atalhos, Desempenho,
 /// Shaders, Atualizações, Jogos e Backup no fim. Nunca muda, mesmo que a barra mude: os números já gravados dependem dela.
-const ACTION_PAGES: [Page; 29] = [
+pub(crate) const ACTION_PAGES: [Page; 29] = [
     Page::Monitor,
     Page::Meter,
     Page::Storage,
