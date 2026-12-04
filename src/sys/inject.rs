@@ -293,8 +293,9 @@ impl Limiter {
             let dir = working_dir
                 .filter(|d| !d.is_empty())
                 .map(std::path::Path::new)
-                .or_else(|| std::path::Path::new(exe).parent())
-                .ok_or("caminho sem pasta")?;
+                .or_else(|| std::path::Path::new(exe).parent().filter(|p| !p.as_os_str().is_empty()));
+            let cwd = dir.map(|d| HSTRING::from(d.as_os_str()));
+            let cwd_ptr = cwd.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
             let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
             let mut line: Vec<u16> = format!("\"{exe}\" {args}").trim_end().encode_utf16().chain(Some(0)).collect();
@@ -304,7 +305,7 @@ impl Limiter {
                 .map(|id| steam_env_block(std::env::vars_os(), &id))
                 .unwrap_or_default();
             let block = (!env.is_empty()).then_some(env.as_ptr() as *const std::ffi::c_void);
-            CreateProcessW(&HSTRING::from(exe), Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, block, &HSTRING::from(dir), &si, &mut pi).map_err(|e| e.message())?;
+            CreateProcessW(&HSTRING::from(exe), Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, block, cwd_ptr, &si, &mut pi).map_err(|e| e.message())?;
             let mut me = Self { pid: pi.dwProcessId, process: pi.hProcess, hook: None, map: HANDLE::default(), view: std::ptr::null(), since: Instant::now(), status: Status::Waiting };
             // A memória nasce aqui, com o HDR já pedido: a DLL só abre a mesma.
             me.create();
@@ -671,7 +672,7 @@ fn steam_env_block(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsS
         .filter(|(k, _)| !steam(k))
         .chain([("SteamAppId".into(), app_id.into()), ("SteamGameId".into(), app_id.into())])
         .collect();
-    pairs.sort_by(|a, b| a.0.to_string_lossy().to_uppercase().cmp(&b.0.to_string_lossy().to_uppercase()));
+    pairs.sort_by_cached_key(|(k, _)| k.to_string_lossy().to_uppercase());
     let mut env = Vec::new();
     for (k, v) in pairs {
         env.extend(k.encode_wide().chain(Some(b'=' as u16)).chain(v.encode_wide()).chain(Some(0)));

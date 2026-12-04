@@ -234,45 +234,79 @@ fn max_guests() -> usize {
 }
 
 /// HDR opção B: com a opção ligada, o HDR do Windows desliga enquanto alguém sem tela HDR assiste,
-/// e volta quando a sala esvazia. A marca no disco faz ele voltar no próximo início do Prisma,
-/// mesmo se o Prisma cair no meio.
-struct HdrOff(Option<(windows::Win32::Foundation::LUID, u32)>);
+/// e volta quando a sala esvazia ou todo mundo passa a ver HDR. A marca no disco também trava o HDR
+/// automático do Medidor mesmo se o desktop já estava em SDR (`- - - pid` não religa HDR em queda).
+// shortcut: `hdr::hdr_output()` escolhe a primeira saída HDR ativa, mesmo se outra tela for transmitida.
+#[derive(Default)]
+struct HdrOff {
+    restore: Option<(windows::Win32::Foundation::LUID, u32)>,
+    marked: bool,
+}
 
 fn hdr_mark() -> std::path::PathBuf {
     super::dir().join("hdr_desligado.txt")
 }
 
+fn hdr_off_want(env_override: Option<&str>, opt_off: bool, sdr_guest: bool) -> bool {
+    let off = env_override.map(|v| v == "desligar").unwrap_or(opt_off);
+    off && sdr_guest
+}
+
 impl HdrOff {
-    fn new(first: &Hello) -> Self {
-        let off = std::env::var("PRISMA_HDR").map(|v| v == "desligar").unwrap_or_else(|_| room_opts().hdr_off);
-        if !off || first.flags & SEES_HDR != 0 {
-            return HdrOff(None);
+    fn sync(&mut self, guests: &[Guest], opt_off: bool) {
+        self.sync_flags(guests.iter().any(|g| g.hello.flags & SEES_HDR == 0), opt_off);
+    }
+
+    fn sync_flags(&mut self, sdr_guest: bool, opt_off: bool) {
+        let env = std::env::var("PRISMA_HDR").ok();
+        if hdr_off_want(env.as_deref(), opt_off, sdr_guest) == self.marked {
+            return;
         }
-        let Some((adapter, output, true)) = crate::sys::hdr::hdr_output() else { return HdrOff(None) };
-        let mark = format!("{} {} {} {}\n", adapter.LowPart, adapter.HighPart, output, std::process::id());
-        if std::fs::create_dir_all(super::dir()).and_then(|_| std::fs::write(hdr_mark(), mark)).is_err() {
-            eprintln!("HDR: não deu para gravar a marca de volta; o HDR fica ligado");
-            return HdrOff(None);
-        }
-        if crate::sys::hdr::set_hdr(adapter, output, false) {
-            eprintln!("HDR do Windows desligado enquanto alguém assiste");
-            HdrOff(Some((adapter, output)))
+        if !self.marked {
+            if std::fs::create_dir_all(super::dir()).is_err() {
+                eprintln!("HDR: não deu para gravar a marca de volta; o HDR fica ligado");
+                return;
+            }
+            let pid = std::process::id();
+            if let Some((adapter, output, true)) = crate::sys::hdr::hdr_output() {
+                let mark = format!("{} {} {} {pid}\n", adapter.LowPart, adapter.HighPart, output);
+                if std::fs::write(hdr_mark(), mark).is_err() {
+                    eprintln!("HDR: não deu para gravar a marca de volta; o HDR fica ligado");
+                    return;
+                }
+                if crate::sys::hdr::set_hdr(adapter, output, false) {
+                    eprintln!("HDR do Windows desligado enquanto alguém assiste");
+                    self.restore = Some((adapter, output));
+                    self.marked = true;
+                } else {
+                    let _ = std::fs::remove_file(hdr_mark());
+                    eprintln!("HDR: o Windows não desligou; seguindo com a conversão");
+                }
+            } else if std::fs::write(hdr_mark(), format!("- - - {pid}\n")).is_ok() {
+                self.restore = None;
+                self.marked = true;
+            }
         } else {
+            self.release();
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some((adapter, output)) = self.restore.take() {
+            if crate::sys::hdr::set_hdr(adapter, output, true) {
+                eprintln!("HDR do Windows ligado de novo");
+            }
+        }
+        if self.marked {
             let _ = std::fs::remove_file(hdr_mark());
-            eprintln!("HDR: o Windows não desligou; seguindo com a conversão");
-            HdrOff(None)
+            self.marked = false;
         }
     }
 }
 
 impl Drop for HdrOff {
     fn drop(&mut self) {
-        if let Some((adapter, output)) = self.0 {
-            if crate::sys::hdr::set_hdr(adapter, output, true) {
-                eprintln!("HDR do Windows ligado de novo");
-            }
-            let _ = std::fs::remove_file(hdr_mark());
-        }
+        self.release();
     }
 }
 
@@ -729,14 +763,15 @@ pub fn restore_hdr() {
 /// Devolve o endereço de alguém novo que chegou pelo UDP, se for o caso.
 pub(super) fn serve(d: &D3d, first: Joiner, joins: Option<&mpsc::Receiver<Joiner>>) -> Option<(Hello, SocketAddr)> {
     *LEAD.lock().unwrap() = first.id.clone();
-    let _hdr = HdrOff::new(&first.hello);
+    let mut hdr_off = HdrOff::default();
+    hdr_off.sync_flags(first.hello.flags & SEES_HDR == 0, room_opts().hdr_off);
     let h = &first.hello;
     let _virtual = crate::sys::vdd::Virtual::for_monitor(room_opts().monitor, h.w, h.h, h.hz, h.flags & SEES_HDR != 0);
     let mut room = Room { guests: vec![Guest::new(first)], bridge: None, bridge_err: None, anti_cheat: false, checked: Instant::now() - Duration::from_secs(10), no_game: false, game_checked: Instant::now() - Duration::from_secs(10), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax::new() };
     let g = &room.guests[0];
     eprintln!("chegou «{}»: tela {}x{} a {} Hz, {} ({})", g.name, g.hello.w, g.hello.h, g.hello.hz, perms_text(g.perms), g.link.route());
     loop {
-        match unsafe { session(d, &mut room, joins) } {
+        match unsafe { session(d, &mut room, joins, &mut hdr_off) } {
             Ok(End::Gone) => {
                 write_room("");
                 let _ = std::fs::write(pads_path(), "");
@@ -2057,9 +2092,10 @@ fn window_closed(room: &Room) -> End {
     End::Gone
 }
 
-unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner>>) -> Result<End> {
+unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner>>, hdr_off: &mut HdrOff) -> Result<End> {
     *LEAD.lock().unwrap() = room.guests[0].id.clone();
     let mut opts = room_opts();
+    hdr_off.sync(&room.guests, opts.hdr_off);
     // Só uma janela, se foi escolhida. Fechada antes de começar: o compartilhamento para (nunca
     // cai sozinho para a tela inteira).
     let win = chosen_window(opts.window);
@@ -2432,6 +2468,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             if fresh != opts {
                 super::notice("Opções do host aplicadas na conexão", "");
                 room.gpu.follow(fresh.gpu_max);
+                hdr_off.sync(&room.guests, fresh.hdr_off);
                 if fresh.video_differs(&opts) {
                     eprintln!("opções do vídeo mudaram: recomeçando");
                     result = End::Again;
@@ -2557,6 +2594,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                     g.link.send(&infos[g.perms as usize]);
                     enc.force_key();
                     room.guests.push(g);
+                    hdr_off.sync(&room.guests, opts.hdr_off);
                     *audio_links.lock().unwrap() = hearing(&room.guests);
                 } else {
                     room.guests.push(g);
@@ -2753,6 +2791,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                 write_pads(room);
                 break;
             }
+            hdr_off.sync(&room.guests, opts.hdr_off);
         }
         if pads_dirty {
             write_pads(room);
@@ -3339,8 +3378,14 @@ mod tests {
     #[test]
     fn hdr_mark_held_checks_live_pid_across_paths() {
         assert_eq!(parse_hdr_mark_pid("1234 0 1 9876\n"), Some(9876));
+        assert_eq!(parse_hdr_mark_pid("- - - 9876\n"), Some(9876));
         assert_eq!(parse_hdr_mark_pid("1234 0 1"), None);
         assert_eq!(parse_hdr_mark_pid("1234 0 1 abc"), None);
+        assert!(!hdr_off_want(None, true, false));
+        assert!(hdr_off_want(None, true, true));
+        assert!(!hdr_off_want(None, false, true));
+        assert!(hdr_off_want(Some("desligar"), false, true));
+        assert!(!hdr_off_want(Some("desligar"), true, false));
 
         let base = std::env::temp_dir().join(format!("prisma-hdr-mark-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -3349,14 +3394,17 @@ mod tests {
         let p_bad = base.join("bad.txt");
         let p_dead = base.join("dead.txt");
         let p_live = base.join("live.txt");
+        let p_sdr = base.join("sdr.txt");
         std::fs::write(&p_bad, "1 2 3 nope\n").unwrap();
         std::fs::write(&p_dead, "1 2 3 111\n").unwrap();
         std::fs::write(&p_live, "1 2 3 222\n").unwrap();
+        std::fs::write(&p_sdr, "- - - 222\n").unwrap();
 
         let is_live = |pid: u32| pid == 222;
         assert!(!hdr_mark_held(&[p_missing.clone(), p_bad.clone()], is_live));
         assert!(!hdr_mark_held(&[p_dead.clone()], is_live));
         assert!(hdr_mark_held(&[p_dead, p_live], is_live));
+        assert!(hdr_mark_held(&[p_sdr], is_live));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -407,6 +407,14 @@ fn serve(l: &crate::sys::inject::Limiter, name: &str, mut hdr: Hdr) {
     }
 }
 
+fn exe_dir(exe: &str, working_dir: Option<&str>) -> Option<std::path::PathBuf> {
+    working_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::path::Path::new(exe).parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()))
+}
+
 fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
     let name = super::procs::exe_name(exe);
     let cfg = crate::config::Config::load();
@@ -417,12 +425,12 @@ fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
             Err(e) => crate::config::log(&format!("HDR do Prisma: {name} abre sem ele ({e})")),
         }
     }
-    let dir = working_dir
-        .filter(|d| !d.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::path::Path::new(exe).parent().map(|p| p.to_path_buf()))
-        .unwrap_or_default();
-    let _ = std::process::Command::new(exe).args(args).current_dir(dir).status();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args);
+    if let Some(dir) = exe_dir(exe, working_dir) {
+        cmd.current_dir(dir);
+    }
+    let _ = cmd.status();
 }
 
 /// "Abrir com HDR" de um jogo fora da Steam, ou o jogo que o Prisma Launcher pediu: o Prisma abre outra
@@ -431,12 +439,11 @@ pub fn open(path: &str, args: &[String], working_dir: Option<&str>) -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     let me = me.display().to_string();
     let custom = working_dir.map(str::trim).filter(|d| !d.is_empty());
-    let dir = custom
-        .map(str::to_string)
-        .unwrap_or_else(|| std::path::Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default());
+    let dir = exe_dir(path, custom);
     if crate::startup::is_elevated() {
         let cmdline = elevated_hdr_args(path, args, custom);
-        let ok = super::quick::run_as_user(&me, &cmdline, &dir, Default::default());
+        let dir_s = dir.as_deref().map(|d| d.to_string_lossy()).unwrap_or_default();
+        let ok = super::quick::run_as_user(&me, &cmdline, &dir_s, Default::default());
         if !ok {
             crate::config::log(&format!("HDR do Prisma: não consegui abrir {path} como usuário"));
         }
@@ -447,13 +454,24 @@ pub fn open(path: &str, args: &[String], working_dir: Option<&str>) -> bool {
     if let Some(d) = custom {
         cmd.args(["--dir", d]);
     }
-    cmd.arg(path).args(args).current_dir(dir).spawn().is_ok()
+    cmd.arg(path).args(args);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    cmd.spawn().is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sys::inject::Scan;
+
+    #[test]
+    fn exe_dir_skips_empty_parent_for_bare_exe() {
+        assert_eq!(exe_dir("jogo.exe", None), None);
+        assert_eq!(exe_dir("C:\\Games\\jogo.exe", None), Some(std::path::PathBuf::from("C:\\Games")));
+        assert_eq!(exe_dir("jogo.exe", Some("  C:\\Work  ")), Some(std::path::PathBuf::from("C:\\Work")));
+    }
 
     #[test]
     fn parses_hdr_args_with_optional_dir() {

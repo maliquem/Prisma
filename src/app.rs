@@ -5573,6 +5573,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 monitor::FAST.store(false, Ordering::Relaxed);
                 monitor::DETAIL.store(false, Ordering::Relaxed);
                 monitor::PERF.store(a.perf_always(), Ordering::Relaxed);
+                monitor::WIDGET_PREVIEW.store(false, Ordering::Relaxed);
                 a.cfg.save();
                 let me = windows::Win32::System::Threading::GetCurrentProcess();
                 let _ = windows::Win32::System::Memory::SetProcessWorkingSetSizeEx(me, usize::MAX, usize::MAX, Default::default());

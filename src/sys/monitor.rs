@@ -267,6 +267,7 @@ impl GpuCounters {
             let mut engine = PDH_HCOUNTER::default();
             let mut memory = PDH_HCOUNTER::default();
             let mut perf = PDH_HCOUNTER::default();
+            // shortcut: soma o motor 3D de todas as placas (iGPU incluída); separar por LUID se houver duas.
             PdhAddEnglishCounterW(query, w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"), 0, &mut engine);
             PdhAddEnglishCounterW(query, w!("\\GPU Process Memory(*)\\Dedicated Usage"), 0, &mut memory);
             PdhAddEnglishCounterW(query, w!("\\Processor Information(_Total)\\% Processor Performance"), 0, &mut perf);
@@ -474,7 +475,8 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         unsafe {
             let _ = GlobalMemoryStatusEx(&mut mem);
         }
-        // A biblioteca da NVIDIA pesa cerca de 20 MB: só fica carregada com a janela, painel ou uso da GPU visível.
+        // A biblioteca da NVIDIA pesa cerca de 20 MB: só fica carregada com a janela, painel ou uso da GPU visível;
+        // em segundo plano (`GPU_WANTED` da Energia), fica só no `kmt` leve.
         let want_nvml = detail || perf_on || PANEL.load(Ordering::Relaxed) || WIDGET_GPU.load(Ordering::Relaxed) || WIDGET_PREVIEW.load(Ordering::Relaxed);
         if want_nvml {
             if nvml.is_none() && nvml_at.map_or(true, |t| t.elapsed().as_secs() >= 60) {
