@@ -2985,12 +2985,11 @@ Sem o HDR do Prisma na última abertura: outro mod trocou o formato da imagem (n
 Para jogo aberto por um lançador de mods (me3 do ELDEN RING Reforged): escolha a pasta de DLLs dele (dll\offline) e o gancho entra com o jogo, sem injeção.	适用于通过模组启动器打开的游戏（ELDEN RING Reforged 的 me3）：选择其 DLL 文件夹（dll\offline），钩子会随游戏加载，无需注入。
 Feche o jogo antes de tirar o gancho.	移除钩子前请先关闭游戏。
 Não consegui gravar o gancho nessa pasta.	无法将钩子写入该文件夹。
-Jogo da Steam: cole a linha abaixo em Propriedades > Opções de inicialização. Depois é só abrir pela Steam.	Steam 游戏：把下面这一行粘贴到 属性 > 启动选项 中。之后直接从 Steam 打开即可。
+Jogo da Steam: o botão Abrir com HDR abre o jogo com o HDR. Para abrir pela biblioteca da Steam, cole a linha abaixo em Propriedades > Opções de inicialização.	Steam 游戏：“以 HDR 打开”按钮会以 HDR 打开游戏。若要从 Steam 库打开，请把下面这一行粘贴到 属性 > 启动选项 中。
 Abra o jogo pelo botão Abrir com HDR, ou use a linha abaixo nas opções de inicialização do launcher.	用“以 HDR 打开”按钮打开游戏，或把下面这一行用在启动器的启动选项中。
 Copiar linha	复制该行
 Linha copiada.	已复制该行。
 Não consegui copiar.	无法复制。
-Abrir pela Steam	通过 Steam 打开
 Abrir com HDR	以 HDR 打开
 Não consegui abrir o jogo.	无法打开游戏。
 Paper white	纸白

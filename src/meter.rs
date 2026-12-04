@@ -1303,12 +1303,14 @@ impl Meter {
                 _ => false,
             },
         };
-        if hdr_wanted && crate::pages::is_on(cfg, crate::pages::Page::Hdr) {
+        if should_enable_hdr(hdr_wanted, crate::pages::is_on(cfg, crate::pages::Page::Hdr), crate::stream::host::hdr_suppressed()) {
             if let Some((adapter, output, on)) = hdr::hdr_output() {
                 if !on && hdr::set_hdr(adapter, output, true) {
                     self.hdr_before = Some(false);
                 }
             }
+        } else if hdr_wanted && crate::pages::is_on(cfg, crate::pages::Page::Hdr) {
+            crate::config::log("medidor: HDR mantido desligado enquanto alguém sem HDR assiste");
         }
         // Sem escolha do jogo, o medidor só aparece pelo atalho.
         match listed.as_ref().map_or(0, |g| g.show) {
@@ -2076,6 +2078,11 @@ pub fn first_limit(hz: f32) -> u32 {
     safe_cap(hz).max(30)
 }
 
+/// Só liga o HDR ao abrir o jogo se o usuário pediu, a aba HDR está ativa e o compartilhamento não o desligou.
+fn should_enable_hdr(wanted: bool, page_on: bool, suppressed: bool) -> bool {
+    wanted && page_on && !suppressed
+}
+
 #[cfg(test)]
 mod tests {
     use super::anti_cheat_name;
@@ -2137,5 +2144,13 @@ mod tests {
         for vk in [0x10u32, 0x11, 0x12, 0x2C, 0x5B, 0x5C, 0xA0, 0xA5] {
             assert_eq!(hook_action(vk, false), HookAction::Pass, "mod={vk:#x}");
         }
+    }
+
+    #[test]
+    fn suppressed_share_hdr_blocks_meter_auto_enable() {
+        assert!(super::should_enable_hdr(true, true, false));
+        assert!(!super::should_enable_hdr(true, true, true));
+        assert!(!super::should_enable_hdr(false, true, false));
+        assert!(!super::should_enable_hdr(true, false, false));
     }
 }

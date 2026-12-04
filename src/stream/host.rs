@@ -305,12 +305,32 @@ fn gpu_unlock() -> i32 {
     crate::sys::nvml::Nvml::load().map_or(-1, |nv| nv.reset_locked_clocks())
 }
 
-/// A marca é de outro Prisma que ainda está compartilhando (o serviço, com o Prisma aberto ao lado)?
+/// Extrai o PID gravado na marca `hdr_desligado.txt` (`low high output pid`).
+fn parse_hdr_mark_pid(s: &str) -> Option<u32> {
+    s.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// Se a marca `hdr_desligado.txt` em algum dos caminhos pertence a um processo ainda ativo.
+fn hdr_mark_held(paths: &[std::path::PathBuf], alive: impl Fn(u32) -> bool) -> bool {
+    paths.iter().any(|path| std::fs::read_to_string(path).ok().and_then(|s| parse_hdr_mark_pid(&s)).is_some_and(&alive))
+}
+
+/// Há uma sessão de compartilhamento ativa segurando o HDR do Windows desligado (`hdr_desligado.txt`)?
+pub fn hdr_suppressed() -> bool {
+    hdr_mark_held(&[super::user_dir().join("hdr_desligado.txt"), super::service_dir().join("hdr_desligado.txt")], |pid| held_by_prisma(pid, true))
+}
+
+/// A marca pertence a um processo do Prisma ainda ativo; `allow_self` inclui este próprio processo.
 /// Um número de processo reaproveitado por outro programa não segura a marca.
-fn held_by_other(pid: Option<u32>) -> bool {
+fn held_by_prisma(pid: u32, allow_self: bool) -> bool {
     use crate::sys::procs::{exe_name, image_path, is_alive};
     let me = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-    pid.is_some_and(|p| p != std::process::id() && is_alive(p) && image_path(p).is_none_or(|path| exe_name(&path).eq_ignore_ascii_case(&me)))
+    (allow_self || pid != std::process::id()) && is_alive(pid) && image_path(pid).is_none_or(|path| exe_name(&path).eq_ignore_ascii_case(&me))
+}
+
+/// A marca é de outro Prisma que ainda está compartilhando (o serviço, com o Prisma aberto ao lado)?
+fn held_by_other(pid: Option<u32>) -> bool {
+    pid.is_some_and(|p| held_by_prisma(p, false))
 }
 
 /// Marca da 1.9.3, que punha o perfil do .exe em "Preferir desempenho máximo" no DRS: o .exe, o
@@ -691,10 +711,10 @@ pub fn restore_hdr() {
     }
     for path in [super::user_dir().join("hdr_desligado.txt"), super::service_dir().join("hdr_desligado.txt")] {
         let Ok(s) = std::fs::read_to_string(&path) else { continue };
-        let v: Vec<i64> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-        if held_by_other(v.get(3).map(|&p| p as u32)) {
+        if held_by_other(parse_hdr_mark_pid(&s)) {
             continue;
         }
+        let v: Vec<i64> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
         if let [low, high, output, ..] = v[..] {
             let adapter = windows::Win32::Foundation::LUID { LowPart: low as u32, HighPart: high as i32 };
             if crate::sys::hdr::set_hdr(adapter, output as u32, true) {
@@ -3314,5 +3334,29 @@ mod tests {
             assert_eq!(codec_tries(false, false, false, nvidia, w, h), vec![std(Codec::Av1), std(Codec::Hevc), std(Codec::H264)]);
             assert_eq!(codec_tries(false, true, false, nvidia, w, h), vec![hdr(Codec::Av1), hdr(Codec::Hevc), std(Codec::Av1), std(Codec::Hevc), std(Codec::H264)]);
         }
+    }
+
+    #[test]
+    fn hdr_mark_held_checks_live_pid_across_paths() {
+        assert_eq!(parse_hdr_mark_pid("1234 0 1 9876\n"), Some(9876));
+        assert_eq!(parse_hdr_mark_pid("1234 0 1"), None);
+        assert_eq!(parse_hdr_mark_pid("1234 0 1 abc"), None);
+
+        let base = std::env::temp_dir().join(format!("prisma-hdr-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let p_missing = base.join("missing.txt");
+        let p_bad = base.join("bad.txt");
+        let p_dead = base.join("dead.txt");
+        let p_live = base.join("live.txt");
+        std::fs::write(&p_bad, "1 2 3 nope\n").unwrap();
+        std::fs::write(&p_dead, "1 2 3 111\n").unwrap();
+        std::fs::write(&p_live, "1 2 3 222\n").unwrap();
+
+        let is_live = |pid: u32| pid == 222;
+        assert!(!hdr_mark_held(&[p_missing.clone(), p_bad.clone()], is_live));
+        assert!(!hdr_mark_held(&[p_dead.clone()], is_live));
+        assert!(hdr_mark_held(&[p_dead, p_live], is_live));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

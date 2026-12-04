@@ -299,16 +299,10 @@ impl Limiter {
             let mut pi = PROCESS_INFORMATION::default();
             let mut line: Vec<u16> = format!("\"{exe}\" {args}").trim_end().encode_utf16().chain(Some(0)).collect();
             // Aberto fora da Steam, o jogo pode se reabrir por ela, e a cópia nova viria sem a DLL. Com o
-            // número do jogo no ambiente, como a Steam faz, ele segue nesta cópia.
-            let mut env: Vec<u16> = Vec::new();
-            if let Some(id) = super::stores::steam_app_id(std::path::Path::new(exe)) {
-                // `vars_os`: `vars` derruba o Prisma com uma variável que não seja Unicode válido.
-                let steam = |k: &std::ffi::OsStr| k.eq_ignore_ascii_case("SteamAppId") || k.eq_ignore_ascii_case("SteamGameId");
-                for (k, v) in std::env::vars_os().filter(|(k, _)| !steam(k)).chain([("SteamAppId".into(), id.clone().into()), ("SteamGameId".into(), id.into())]) {
-                    env.extend(k.encode_wide().chain(Some(b'=' as u16)).chain(v.encode_wide()).chain(Some(0)));
-                }
-                env.push(0);
-            }
+            // número do jogo no ambiente (em ordem para CREATE_UNICODE_ENVIRONMENT), ele segue nesta cópia.
+            let env: Vec<u16> = super::stores::steam_app_id(std::path::Path::new(exe))
+                .map(|id| steam_env_block(std::env::vars_os(), &id))
+                .unwrap_or_default();
             let block = (!env.is_empty()).then_some(env.as_ptr() as *const std::ffi::c_void);
             CreateProcessW(&HSTRING::from(exe), Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, block, &HSTRING::from(dir), &si, &mut pi).map_err(|e| e.message())?;
             let mut me = Self { pid: pi.dwProcessId, process: pi.hProcess, hook: None, map: HANDLE::default(), view: std::ptr::null(), since: Instant::now(), status: Status::Waiting };
@@ -649,4 +643,39 @@ mod tests {
         let h = Hdr::from_profile(Some(&p(50.0, 0.0, 0.05)));
         assert_eq!((h.peak, h.paper, h.black), (1000.0, 200.0, 0.05));
     }
+
+    #[test]
+    fn steam_env_block_sorts_case_insensitively_and_replaces_steam_ids() {
+        use std::ffi::OsString;
+        let vars = [
+            ("WINDIR", "C:\\Windows"),
+            ("steamappid", "999"),
+            ("ALPHA", "1"),
+            ("STEAMGAMEID", "888"),
+            ("Path", "C:\\Bin"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let block = super::steam_env_block(vars, "595520");
+        assert!(block.ends_with(&[0, 0]));
+        let decoded = String::from_utf16(&block[..block.len() - 2]).unwrap();
+        let entries: Vec<&str> = decoded.split('\0').collect();
+        assert_eq!(entries, vec!["ALPHA=1", "Path=C:\\Bin", "SteamAppId=595520", "SteamGameId=595520", "WINDIR=C:\\Windows"]);
+    }
+}
+
+/// Bloco de ambiente Unicode ordenado sem diferenciar maiúsculas para `CreateProcessW(..., CREATE_UNICODE_ENVIRONMENT)`.
+fn steam_env_block(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>, app_id: &str) -> Vec<u16> {
+    let steam = |k: &std::ffi::OsStr| k.eq_ignore_ascii_case("SteamAppId") || k.eq_ignore_ascii_case("SteamGameId");
+    let mut pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = vars
+        .filter(|(k, _)| !steam(k))
+        .chain([("SteamAppId".into(), app_id.into()), ("SteamGameId".into(), app_id.into())])
+        .collect();
+    pairs.sort_by(|a, b| a.0.to_string_lossy().to_uppercase().cmp(&b.0.to_string_lossy().to_uppercase()));
+    let mut env = Vec::new();
+    for (k, v) in pairs {
+        env.extend(k.encode_wide().chain(Some(b'=' as u16)).chain(v.encode_wide()).chain(Some(0)));
+    }
+    env.push(0);
+    env
 }

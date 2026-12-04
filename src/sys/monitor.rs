@@ -551,7 +551,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         } else if !perf_on {
             perf_counters = None;
         }
-        let pr = perf_counters.as_mut().map(|c| c.read()).unwrap_or_default();
+        let mut pr = perf_counters.as_mut().map(|c| c.read()).unwrap_or_default();
         let mut rows = Vec::with_capacity(if detail { procs.len() } else { 0 });
         for p in procs {
             let before = prev_time.get(&p.pid).copied().unwrap_or(p.time);
@@ -608,6 +608,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         prev_time = times;
         prev_io = io_map;
         let mut groups: Vec<Group> = groups.into_values().collect();
+        reconcile_gpu(gpu.util, &mut groups, &mut rows, &mut pr.eng);
         if perf_on {
             for g in &mut groups {
                 let peak = peaks.entry(g.exe.to_ascii_lowercase()).or_default();
@@ -672,6 +673,36 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
     }
 }
 
+/// Alinha o uso por processo e das engines 3D/Compute à carga total da placa (`total`):
+/// o contador do Windows (fila WDDM) pode passar da carga real da NVML. Copy, Encode e Decode
+/// são motores separados na placa e mantêm a leitura própria (com os processos cabendo nela).
+fn reconcile_gpu(total: f32, groups: &mut [Group], rows: &mut [ProcRow], eng: &mut [f32; super::perf::ENGINES]) {
+    let total = total.max(0.0);
+    let sum_gpu: f32 = groups.iter().map(|g| g.gpu).sum();
+    if sum_gpu > total && sum_gpu > 0.0 {
+        let scale = total / sum_gpu;
+        for g in groups.iter_mut() {
+            g.gpu *= scale;
+        }
+        for r in rows.iter_mut() {
+            r.gpu *= scale;
+        }
+    }
+    for k in [0, 4] {
+        eng[k] = eng[k].min(total);
+    }
+    for k in 0..super::perf::ENGINES {
+        let cap = eng[k].max(0.0);
+        let sum_k: f32 = groups.iter().map(|g| g.eng[k]).sum();
+        if sum_k > cap && sum_k > 0.0 {
+            let scale = cap / sum_k;
+            for g in groups.iter_mut() {
+                g.eng[k] *= scale;
+            }
+        }
+    }
+}
+
 /// Junta a leitura do Windows (`kmt`) com a da NVIDIA (`nv`): carga real vem da NVML, VRAM em uso fica no Windows.
 fn merge_gpu(kmt: super::nvml::GpuReading, nv: Option<super::nvml::GpuReading>) -> super::nvml::GpuReading {
     let Some(nv) = nv else { return kmt };
@@ -717,5 +748,49 @@ mod tests {
         assert_eq!(fallback.util, 94.0);
         assert_eq!(fallback.total, 8192);
         assert_eq!(fallback.temp, 52);
+    }
+
+    #[test]
+    fn reconcile_gpu_aligns_overreported_processes_and_3d_but_preserves_media_engines() {
+        use super::{reconcile_gpu, Group, ProcRow};
+        let mut groups = vec![
+            Group { exe: "jogo.exe".into(), gpu: 43.0, eng: [44.0, 2.0, 0.0, 0.0, 28.0], ..Default::default() },
+            Group { exe: "prisma.exe".into(), gpu: 1.0, eng: [1.0, 0.0, 18.0, 0.0, 2.0], ..Default::default() },
+        ];
+        let mut rows = vec![
+            ProcRow { pid: 1, gpu: 43.0, ..Default::default() },
+            ProcRow { pid: 2, gpu: 1.0, ..Default::default() },
+        ];
+        let mut eng = [45.0, 2.0, 18.0, 0.0, 30.0];
+        reconcile_gpu(24.0, &mut groups, &mut rows, &mut eng);
+
+        let sum_g: f32 = groups.iter().map(|g| g.gpu).sum();
+        let sum_r: f32 = rows.iter().map(|r| r.gpu).sum();
+        assert!((sum_g - 24.0).abs() < 0.01, "sum_g={sum_g}");
+        assert!((sum_r - 24.0).abs() < 0.01, "sum_r={sum_r}");
+        assert!((groups[0].gpu - 43.0 * (24.0 / 44.0)).abs() < 0.01);
+        assert_eq!(eng, [24.0, 2.0, 18.0, 0.0, 24.0]);
+        assert!((groups.iter().map(|g| g.eng[0]).sum::<f32>() - 24.0).abs() < 0.01);
+        assert_eq!(groups[1].eng[2], 18.0);
+    }
+
+    #[test]
+    fn reconcile_gpu_does_not_upscale_and_zeroes_3d_when_total_is_zero() {
+        use super::{reconcile_gpu, Group, ProcRow};
+        let mut groups = vec![Group { exe: "a.exe".into(), gpu: 15.0, eng: [12.0, 0.0, 0.0, 0.0, 0.0], ..Default::default() }];
+        let mut rows = vec![ProcRow { pid: 1, gpu: 15.0, ..Default::default() }];
+        let mut eng = [12.0, 0.0, 0.0, 0.0, 0.0];
+        reconcile_gpu(60.0, &mut groups, &mut rows, &mut eng);
+        assert_eq!(groups[0].gpu, 15.0);
+        assert_eq!(rows[0].gpu, 15.0);
+        assert_eq!(eng[0], 12.0);
+
+        eng[2] = 12.0;
+        reconcile_gpu(0.0, &mut groups, &mut rows, &mut eng);
+        assert_eq!(groups[0].gpu, 0.0);
+        assert_eq!(rows[0].gpu, 0.0);
+        assert_eq!(eng[0], 0.0);
+        assert_eq!(groups[0].eng[0], 0.0);
+        assert_eq!(eng[2], 12.0);
     }
 }

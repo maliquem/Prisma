@@ -517,8 +517,6 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
         }
         let p = rect(r.x + 52.0, y, r.w - 68.0, PRISMA_H - 12.0);
         let (anti_cheat, steam) = game_facts(&g.path);
-        // Pela Steam o jogo com anti-cheat abre pelo lançador dele (start_protected_game), que o Prisma recusa.
-        let steam = steam.filter(|_| !(anti_cheat && g.ac_off));
         if anti_cheat {
             // Marcado, a caixa fica no lugar da explicação de como abrir.
             let at = if g.ac_off {
@@ -537,7 +535,7 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
             }
         } else {
             let how = if steam.is_some() {
-                "Jogo da Steam: cole a linha abaixo em Propriedades > Opções de inicialização. Depois é só abrir pela Steam."
+                "Jogo da Steam: o botão Abrir com HDR abre o jogo com o HDR. Para abrir pela biblioteca da Steam, cole a linha abaixo em Propriedades > Opções de inicialização."
             } else {
                 "Abra o jogo pelo botão Abrir com HDR, ou use a linha abaixo nas opções de inicialização do launcher."
             };
@@ -577,8 +575,8 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
                 let ok = crate::capture::copy_text(app.paint_window.0, &line);
                 app.toast.info(if ok { "Linha copiada." } else { "Não consegui copiar." });
             }
-            if ui.button(&format!("hdr-go{i}"), rect(p.right() - 150.0, p.y + 38.0, 150.0, 34.0), if steam.is_some() { "Abrir pela Steam" } else { "Abrir com HDR" }, true) {
-                launch = Some((g.path.clone(), steam));
+            if ui.button(&format!("hdr-go{i}"), rect(p.right() - 150.0, p.y + 38.0, 150.0, 34.0), "Abrir com HDR", true) {
+                launch = Some(g.path.clone());
             }
         }
         // Automático: a calibração da tela e a análise, com o ajuste fino guardado como diferença.
@@ -648,12 +646,10 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
         app.cfg.save();
         app.register_hotkeys();
     }
-    if let Some((path, steam)) = launch {
-        let ok = match steam {
-            Some(id) => crate::sys::quick::open_as_user(&format!("steam://rungameid/{id}")),
-            None => autohdr::open(&path, &[], None),
-        };
-        if !ok {
+    if let Some(path) = launch {
+        // Sempre pelo Prisma: o `steam://rungameid` abre o exe direto, sem o HDR, se a linha não estiver nas
+        // Opções de inicialização. O `Limiter::launch` já põe o SteamAppId no ambiente do jogo.
+        if !autohdr::open(&path, &[], None) {
             app.toast.info("Não consegui abrir o jogo.");
         }
     }

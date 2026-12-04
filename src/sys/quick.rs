@@ -375,11 +375,12 @@ pub(crate) fn run_as_user(file: &str, args: &str, dir: &str, window: PROCESS_CRE
     let Some(token) = crate::sys::procs::shell_pid().and_then(crate::sys::procs::shell_token) else { return false };
     let mut line: Vec<u16> = format!("\"{file}\" {args}").encode_utf16().chain([0]).collect();
     let app = HSTRING::from(file);
-    let cwd = HSTRING::from(dir);
+    let cwd = (!dir.is_empty()).then(|| HSTRING::from(dir));
+    let cwd_ptr = cwd.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
     let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     let mut pi = PROCESS_INFORMATION::default();
     unsafe {
-        let ok = CreateProcessWithTokenW(token, LOGON_WITH_PROFILE, &app, Some(PWSTR(line.as_mut_ptr())), window | CREATE_UNICODE_ENVIRONMENT, None, &cwd, &si, &mut pi).is_ok();
+        let ok = CreateProcessWithTokenW(token, LOGON_WITH_PROFILE, &app, Some(PWSTR(line.as_mut_ptr())), window | CREATE_UNICODE_ENVIRONMENT, None, cwd_ptr, &si, &mut pi).is_ok();
         let _ = CloseHandle(token);
         if ok {
             let _ = CloseHandle(pi.hThread);

@@ -436,7 +436,11 @@ pub fn open(path: &str, args: &[String], working_dir: Option<&str>) -> bool {
         .unwrap_or_else(|| std::path::Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default());
     if crate::startup::is_elevated() {
         let cmdline = elevated_hdr_args(path, args, custom);
-        return super::quick::run_as_user(&me, &cmdline, &dir, Default::default());
+        let ok = super::quick::run_as_user(&me, &cmdline, &dir, Default::default());
+        if !ok {
+            crate::config::log(&format!("HDR do Prisma: não consegui abrir {path} como usuário"));
+        }
+        return ok;
     }
     let mut cmd = std::process::Command::new(me);
     cmd.arg("--hdr");

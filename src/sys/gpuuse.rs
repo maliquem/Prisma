@@ -26,19 +26,20 @@ impl GpuUse {
         [self.total, self.d3, self.encode, self.decode, self.copy]
     }
 
-    /// O total da placa e o que o processo `pid` gasta em cada tipo de motor, de uma leitura do `perf`.
+    /// O total da placa e o que o processo `pid` gasta em cada tipo de motor, alinhando 3D ao total da NVML quando disponível.
     // shortcut: o "Video Codec" da AMD (codifica e decodifica no mesmo motor) só entra no total.
-    pub fn of(r: &Reading, pid: u32) -> Self {
+    pub fn of_nvml(r: &Reading, pid: u32, nv_util: Option<f32>) -> Self {
         let e = r.pid_eng.get(&pid).copied().unwrap_or_default();
-        Self { total: pct(r.busiest), d3: pct(e[0]), encode: pct(e[2]), decode: pct(e[3]), copy: pct(e[1]) }
-    }
-
-    /// Substitui o total pelo valor da NVML quando disponível.
-    pub fn with_nvml_total(mut self, util: Option<f32>) -> Self {
-        if let Some(u) = util {
-            self.total = pct(u);
-        }
-        self
+        let (total, d3) = match nv_util {
+            Some(u) => {
+                let u = u.max(0.0);
+                let scaled = if r.eng[0] > u && r.eng[0] > 0.0 { e[0] * (u / r.eng[0]) } else { e[0] };
+                let total = pct(u);
+                (total, pct(scaled).min(total))
+            }
+            None => (pct(r.busiest), pct(e[0])),
+        };
+        Self { total, d3, encode: pct(e[2]), decode: pct(e[3]), copy: pct(e[1]) }
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
@@ -80,7 +81,7 @@ impl Watch {
                     }
                     drop(s);
                     let nv_util = nv.as_ref().map(|n| n.read()).filter(|g| g.util_ok).map(|g| g.util);
-                    let v = GpuUse::of(&r.read(), std::process::id()).with_nvml_total(nv_util);
+                    let v = GpuUse::of_nvml(&r.read(), std::process::id(), nv_util);
                     me.lock().unwrap().last = Some(v);
                 }
             });
@@ -108,10 +109,11 @@ mod tests {
         .into_iter()
         .map(|(n, v)| (n.to_string(), v))
         .collect();
-        let u = GpuUse::of(&crate::sys::perf::engines(&items), 7);
+        let reading = crate::sys::perf::engines(&items);
+        let u = GpuUse::of_nvml(&reading, 7, None);
         assert_eq!(u, GpuUse { total: 70, d3: 20, encode: 12, decode: 3, copy: 2 });
-        assert_eq!(u.with_nvml_total(Some(14.4)).total, 14);
-        assert_eq!(u.with_nvml_total(None).total, 70);
+        assert_eq!(GpuUse::of_nvml(&reading, 7, Some(35.2)), GpuUse { total: 35, d3: 10, encode: 12, decode: 3, copy: 2 });
+        assert_eq!(GpuUse::of_nvml(&reading, 7, Some(80.0)), GpuUse { total: 80, d3: 20, encode: 12, decode: 3, copy: 2 });
         assert_eq!(GpuUse::from_bytes(&u.bytes()), Some(u));
         assert_eq!(GpuUse::from_bytes(&[1, 2]), None);
     }

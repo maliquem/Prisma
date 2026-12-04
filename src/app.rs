@@ -3445,6 +3445,9 @@ impl App {
         if arg("--test-page=").is_some_and(|p| p.starts_with("perf")) {
             monitor::PERF.store(true, Ordering::Relaxed);
         }
+        if arg("--test-page=").as_deref() == Some("hdr") && self.hdr.lock().unwrap_or_else(|e| e.into_inner()).info.is_none() {
+            self.load_hdr();
+        }
         if el + 2 >= delay {
             if let Some(q) = arg("--test-query=") {
                 if self.find.q.is_empty() {
