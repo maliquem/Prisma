@@ -849,11 +849,32 @@ pub fn data_dir() -> PathBuf {
 
 /// Linhas do config.ini com opções de um jogo, as que o `Options` do launcher lê.
 const GAME_KEYS: [&str; 6] = ["opt_skip=", "snd_app=", "eq_app=", "meter_game=", "hdr_game=", "fs_app="];
+/// Linhas globais refletidas em `Reply::Options` (não entram por jogo em `diff_games`).
+const GLOBAL_KEYS: [&str; 6] = ["replay_on=", "replay_secs=", "cap_hdr=", "cap_target=", "cap_mode=", "meter_hdr="];
 
 type GameLines = std::collections::HashMap<String, String>;
 
 /// As linhas de jogo que `load` leu ou `save` gravou por último, para avisar só quem mudou.
 static SAVED: std::sync::Mutex<Option<GameLines>> = std::sync::Mutex::new(None);
+/// Último bloco de `GLOBAL_KEYS` gravado em `save`, para emitir `options_changed("")`.
+static SAVED_GLOBAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn global_lines(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if GLOBAL_KEYS.iter().any(|k| line.starts_with(k)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn changed_global(text: &str) -> bool {
+    let new = global_lines(text);
+    let old = SAVED_GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).replace(new.clone());
+    old.is_some_and(|prev| prev != new)
+}
 
 /// As linhas de `GAME_KEYS`, juntas pelo exe (o primeiro campo).
 fn game_lines(text: &str) -> GameLines {
@@ -1420,6 +1441,9 @@ impl Config {
         for exe in changed_games(&s) {
             crate::link::options_changed(&exe);
         }
+        if changed_global(&s) {
+            crate::link::options_changed("");
+        }
         if self.keep_file {
             return;
         }
@@ -1812,5 +1836,16 @@ mod tests {
         let orig = guard.files_dest.clone();
         guard.parse_lines("files_dest=\nfiles_dest=C:\\bad\x07\n");
         assert_eq!(guard.files_dest, orig);
+    }
+
+    #[test]
+    fn global_keys_trigger_change_detection() {
+        let mut c = Config::default();
+        let t1 = c.text();
+        assert!(!global_lines(&t1).is_empty());
+        c.replay_on = !c.replay_on;
+        c.meter_hdr = 2;
+        let t2 = c.text();
+        assert_ne!(global_lines(&t1), global_lines(&t2));
     }
 }

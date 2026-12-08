@@ -4100,6 +4100,10 @@ impl App {
             }
             Event::None => {}
         }
+        #[cfg(feature = "stream")]
+        if self.on(Page::Share) && !fg_exe.is_empty() && crate::link::has_armed_invite() {
+            self.link_game_entered(&fg_exe);
+        }
 
         let now = Instant::now();
         let mut done = Vec::new();

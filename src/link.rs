@@ -9,7 +9,9 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use prisma_link::{cap, fail as code, AudioDevice, Controller, FpsLimit, GameInvite, HdrMode, InviteState, MeterView, NvidiaKind, NvidiaSetting, NvidiaValue, OptionValue, Page as LinkPage, PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, ShareMode, VolumeChange};
+use prisma_link::{cap, fail as code, AudioDevice, Controller, FpsLimit, GameInvite, HdrMode, MeterView, NvidiaKind, NvidiaSetting, NvidiaValue, OptionValue, Page as LinkPage, PowerPlan, ReplayOptions, ReplayResolution, Reply, Request, ShareMode, VolumeChange};
+#[cfg(feature = "stream")]
+use prisma_link::InviteState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -119,20 +121,90 @@ fn controller_of(p: &crate::sys::pads::Pad) -> Controller {
 /// O convite armado pelo launcher: `(estado, minutos, perms, temporario)`.
 static GAME_INVITE: Mutex<Option<(GameInvite, Option<u32>, Option<u8>, bool)>> = Mutex::new(None);
 
+#[cfg(feature = "stream")]
+pub fn has_armed_invite() -> bool {
+    GAME_INVITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(i, _, _, _)| i.state == InviteState::Armed)
+}
+
 /// Guarda o resultado do convite do jogo `exe`, se ninguém o cancelou ou armou outro enquanto isso.
+#[cfg(feature = "stream")]
 fn invite_done(exe: &str, reply: Reply) {
-    let mut g = GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((i, _, _, _)) = g.as_mut().filter(|(i, _, _, _)| i.state == InviteState::Creating && i.exe.eq_ignore_ascii_case(exe)) else { return };
-    match reply {
-        Reply::ShareInviteCode { code, link } => {
-            i.state = InviteState::Ready;
-            (i.code, i.link) = (code, link);
+    let changed = {
+        let mut g = GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((i, _, _, _)) = g.as_mut().filter(|(i, _, _, _)| i.state == InviteState::Creating && i.exe.eq_ignore_ascii_case(exe)) else { return };
+        match reply {
+            Reply::ShareInviteCode { code, link } => {
+                i.state = InviteState::Ready;
+                (i.code, i.link) = (code, link);
+                true
+            }
+            Reply::ShareInviteFailed { reason } => {
+                i.state = InviteState::Failed;
+                i.reason = reason;
+                true
+            }
+            _ => false,
         }
-        Reply::ShareInviteFailed { reason } => {
-            i.state = InviteState::Failed;
-            i.reason = reason;
+    };
+    if changed {
+        options_changed(exe);
+    }
+}
+
+const SAFE_FRAME: usize = (prisma_link::MAX_FRAME as usize).saturating_sub(1024);
+
+/// Garante que respostas com listas longas (`Options`, `FilesAdded`) caibam em `MAX_FRAME`.
+fn fit_reply(reply: &mut Reply) {
+    let fits = |r: &Reply| serde_json::to_vec(r).map(|v| v.len() <= SAFE_FRAME).unwrap_or(false);
+    while !fits(reply) {
+        let shrunk = match reply {
+            Reply::Options { shader_presets, eq_profiles, audio_out, audio_in, .. } => {
+                if !shader_presets.is_empty() {
+                    shader_presets.truncate(shader_presets.len() / 2);
+                    true
+                } else if !eq_profiles.is_empty() {
+                    eq_profiles.truncate(eq_profiles.len() / 2);
+                    true
+                } else {
+                    let mut trimmed = false;
+                    for d in audio_out.iter_mut().chain(audio_in.iter_mut()) {
+                        if d.name.len() > 80 {
+                            let mut end = 80;
+                            while end > 0 && !d.name.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            d.name.truncate(end);
+                            trimmed = true;
+                        }
+                    }
+                    if !trimmed && (!audio_out.is_empty() || !audio_in.is_empty()) {
+                        audio_out.truncate(audio_out.len() / 2);
+                        audio_in.truncate(audio_in.len() / 2);
+                        trimmed = true;
+                    }
+                    trimmed
+                }
+            }
+            Reply::FilesAdded { items, addrs, .. } => {
+                if !items.is_empty() {
+                    items.truncate(items.len() / 2);
+                    true
+                } else if !addrs.is_empty() {
+                    addrs.truncate(addrs.len() / 2);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !shrunk {
+            break;
         }
-        _ => {}
     }
 }
 
@@ -244,7 +316,7 @@ fn option_page(opt: &OptionValue) -> Option<Page> {
 
 fn req_page(req: &Request) -> Option<Page> {
     match req {
-        Request::SaveReplay | Request::WindowShot { .. } | Request::RecordScreen | Request::RecordWindow { .. } => Some(Page::Capture),
+        Request::SaveReplay | Request::CaptureDirs | Request::WindowShot { .. } | Request::RecordScreen | Request::RecordWindow { .. } => Some(Page::Capture),
         Request::ShareInvite { .. }
         | Request::ShareInviteForGame { .. }
         | Request::ShareInviteCancel { .. }
@@ -260,8 +332,8 @@ fn req_page(req: &Request) -> Option<Page> {
         | Request::FilesDownloadFrom { .. }
         | Request::FilesCancel { .. } => Some(Page::Share),
         Request::MeterView { .. } => Some(Page::Meter),
-        Request::SetPadProfile { .. } | Request::PadStop { .. } | Request::PadMap { .. } | Request::PadBridge { .. } | Request::Keyboard { .. } => Some(Page::Controllers),
-        Request::SetPowerPlan { .. } => Some(Page::Energy),
+        Request::Controllers | Request::PadProfiles | Request::SetPadProfile { .. } | Request::PadStop { .. } | Request::PadMap { .. } | Request::PadBridge { .. } | Request::Keyboard { .. } => Some(Page::Controllers),
+        Request::PowerPlans | Request::SetPowerPlan { .. } => Some(Page::Energy),
         Request::Fullscreen { .. } => Some(Page::Fullscreen),
         Request::Volume { .. } => Some(Page::Volume),
         Request::Hdr { .. } | Request::LaunchGame { .. } => Some(Page::Hdr),
@@ -637,13 +709,15 @@ impl App {
             #[cfg(not(feature = "stream"))]
             Request::ShareInvite { .. } => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
             #[cfg(feature = "stream")]
-            Request::ShareRevokeTemp => {
+            Request::ShareRevokeTemp => Outcome::Later(Box::new(|| {
                 crate::stream::files::clear_temp_peers();
-                match crate::stream::net::revoke_temp_viewers() {
-                    Ok(()) => Outcome::Done,
-                    Err(e) => fail(code::FAILED, &e),
+                let res = crate::stream::net::revoke_temp_viewers();
+                files_changed();
+                match res {
+                    Ok(()) => Reply::Done,
+                    Err(e) => Reply::Failed { code: code::FAILED.into(), reason: e },
                 }
-            }
+            })),
             #[cfg(not(feature = "stream"))]
             Request::ShareRevokeTemp => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
             #[cfg(feature = "stream")]
@@ -826,9 +900,9 @@ impl App {
             #[cfg(feature = "stream")]
             Request::ShareAsk { name, perms, code } => {
                 let rx = self.share_ask(&crate::stream::net::clean_name(&name), &crate::stream::perms_text(perms), code.as_deref());
-                // Espera na thread do pipe, sem prazo, como a caixa antiga. Canal perdido é recusa.
+                // Espera na thread do pipe com limite de 60 s para não travar o pipe -share indefinidamente.
                 Outcome::Later(Box::new(move || {
-                    let (allow, trust) = rx.recv().unwrap_or((false, false));
+                    let (allow, trust) = rx.recv_timeout(Duration::from_secs(60)).unwrap_or((false, false));
                     Reply::ShareAnswer { allow, trust }
                 }))
             }
@@ -871,13 +945,13 @@ impl App {
                 if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty() || p.chars().any(|c| c.is_control())) {
                     return fail(code::INVALID, "caminho inválido");
                 }
-                match crate::stream::files::add_paths(&paths, true) {
+                Outcome::Later(Box::new(move || match crate::stream::files::add_paths(&paths, true) {
                     Ok(_) => {
                         files_changed();
-                        Outcome::Done
+                        Reply::Done
                     }
-                    Err(e) => fail(code::INVALID, &e),
-                }
+                    Err(e) => Reply::Failed { code: code::INVALID.into(), reason: e },
+                }))
             }
             #[cfg(feature = "stream")]
             Request::FilesAddTargeted { paths, allow_peers, exclusive } => {
@@ -887,7 +961,9 @@ impl App {
                 Outcome::Later(Box::new(move || match crate::stream::files::add_paths_targeted(&paths, &allow_peers, exclusive) {
                     Ok((main_id, files_id, addrs, items)) => {
                         files_changed();
-                        Reply::FilesAdded { main_id, files_id, addrs, items }
+                        let mut reply = Reply::FilesAdded { main_id, files_id, addrs, items };
+                        fit_reply(&mut reply);
+                        reply
                     }
                     Err(e) => Reply::Failed { code: code::INVALID.into(), reason: e },
                 }))
@@ -895,13 +971,13 @@ impl App {
             #[cfg(feature = "stream")]
             Request::FilesDownloadFrom { peer_id, files_id, addrs, share_id, dest } => {
                 let dest_dir = dest.filter(|d| !d.trim().is_empty()).unwrap_or_else(|| self.cfg.files_dest.clone());
-                match crate::stream::files::start_download_from(&peer_id, files_id.as_deref(), &addrs, share_id, &dest_dir) {
+                Outcome::Later(Box::new(move || match crate::stream::files::start_download_from(&peer_id, files_id.as_deref(), &addrs, share_id, &dest_dir) {
                     Ok(transfer_id) => {
                         files_changed();
-                        Outcome::Reply(Reply::FileTransferStarted { transfer_id })
+                        Reply::FileTransferStarted { transfer_id }
                     }
-                    Err(e) => fail(code::INVALID, &e),
-                }
+                    Err(e) => Reply::Failed { code: code::INVALID.into(), reason: e },
+                }))
             }
             #[cfg(feature = "stream")]
             Request::FilesRemove { id } => match crate::stream::files::remove_item(id) {
@@ -914,13 +990,13 @@ impl App {
             #[cfg(feature = "stream")]
             Request::FilesDownload { peer_id, share_id, dest } => {
                 let dest_dir = dest.filter(|d| !d.trim().is_empty()).unwrap_or_else(|| self.cfg.files_dest.clone());
-                match crate::stream::files::start_download(&peer_id, share_id, &dest_dir) {
+                Outcome::Later(Box::new(move || match crate::stream::files::start_download(&peer_id, share_id, &dest_dir) {
                     Ok(transfer_id) => {
                         files_changed();
-                        Outcome::Reply(Reply::FileTransferStarted { transfer_id })
+                        Reply::FileTransferStarted { transfer_id }
                     }
-                    Err(e) => fail(code::INVALID, &e),
-                }
+                    Err(e) => Reply::Failed { code: code::INVALID.into(), reason: e },
+                }))
             }
             #[cfg(feature = "stream")]
             Request::FilesCancel { transfer_id } => match crate::stream::files::cancel_transfer(transfer_id) {
@@ -1058,6 +1134,7 @@ impl App {
                 recording,
                 recording_target,
             };
+            fit_reply(&mut reply);
             let r = rev_of(&reply);
             if let Reply::Options { rev, .. } = &mut reply {
                 *rev = r;
@@ -1204,6 +1281,9 @@ impl App {
                     if !has && !full {
                         return fail(code::INVALID, "Falta o .exe do jogo");
                     }
+                    if file.is_some() && full && crate::meter::anti_cheat(exe_path) {
+                        return fail(code::NOT_SUPPORTED, "Jogo com anti-cheat: o shader não entra nele");
+                    }
                     let set = |p: &mut crate::shader_profile::Profile| {
                         p.passes.clear();
                         p.params.clear();
@@ -1216,7 +1296,10 @@ impl App {
                     }
                 }
             }
-            OptionValue::AudioOut(id) | OptionValue::AudioIn(id) if !id.is_empty() && !audio::devices(false).iter().chain(&audio::devices(true)).any(|d| d.id == id) => {
+            OptionValue::AudioOut(id) if !id.is_empty() && !audio::devices(false).iter().any(|d| d.id == id) => {
+                return fail(code::INVALID, "Valor fora das opções");
+            }
+            OptionValue::AudioIn(id) if !id.is_empty() && !audio::devices(true).iter().any(|d| d.id == id) => {
                 return fail(code::INVALID, "Valor fora das opções");
             }
             OptionValue::AudioOut(id) => crate::pages::volume::set_device(self, &exe, path, false, id),
@@ -1287,6 +1370,9 @@ impl App {
                 // Com o jogo aberto, vale já.
                 if let (Some(v), true) = (v, pid != 0) {
                     for s in audio::for_process(pid) {
+                        if v > 0 {
+                            s.set_mute(false);
+                        }
                         s.set_volume(v as f32 / 100.0);
                     }
                 }
@@ -1338,6 +1424,7 @@ impl App {
             return fail(code::FAILED, "Não deu para salvar. Com o serviço, abra o Prisma como administrador.");
         }
         crate::pages::share::reload_opts();
+        options_changed("");
         self.invalidate();
         Outcome::Done
     }
@@ -1435,12 +1522,16 @@ fn apply_power_cfg(power_auto: &mut bool, plan_fixed: &mut String, fixed: &Optio
     *power_auto != before.0 || !plan_fixed.eq_ignore_ascii_case(&before.1)
 }
 
-/// Liga, desliga ou alterna o HDR da tela. Espera a tela trocar (até 10 s).
+/// Liga, desliga ou alterna o HDR da tela. Espera até 6 s (abaixo do prazo de 10 s do launcher).
 fn hdr_reply(on: Option<bool>) -> Reply {
     let failed = |c: &str, r: &str| Reply::Failed { code: c.into(), reason: crate::i18n::tr(r).into_owned() };
     let Some((adapter, output, now)) = crate::sys::hdr::hdr_output() else { return failed(code::NOT_SUPPORTED, "Nenhuma tela aceita HDR") };
     let want = on.unwrap_or(!now);
-    if want == now || crate::sys::hdr::set_hdr(adapter, output, want) {
+    if want == now {
+        return Reply::Toggled { on: want };
+    }
+    if crate::sys::hdr::set_hdr_for(adapter, output, want, Duration::from_secs(6)) {
+        options_changed("");
         Reply::Toggled { on: want }
     } else {
         failed(code::FAILED, "O Windows não trocou o HDR")
@@ -1861,7 +1952,10 @@ mod tests {
         assert_eq!(req_page(&Request::SetPowerPlan { id: String::new() }), Some(Page::Energy));
         assert_eq!(req_page(&Request::SetOption { exe: "g.exe".into(), pid: 1, option: OptionValue::Shaders(true) }), Some(Page::Shaders));
         assert_eq!(req_page(&Request::Games { games: Vec::new(), first: true }), Some(Page::Games));
-        assert_eq!(req_page(&Request::Controllers), None);
+        assert_eq!(req_page(&Request::CaptureDirs), Some(Page::Capture));
+        assert_eq!(req_page(&Request::PowerPlans), Some(Page::Energy));
+        assert_eq!(req_page(&Request::Controllers), Some(Page::Controllers));
+        assert_eq!(req_page(&Request::PadProfiles), Some(Page::Controllers));
         assert_eq!(link_page(LinkPage::GameProfile), Some(Page::Games));
         assert_eq!(link_page(LinkPage::Backup), Some(Page::Backup));
         assert_eq!(link_page(LinkPage::Shaders), Some(Page::Shaders));
@@ -1931,5 +2025,66 @@ mod tests {
         assert!(!valid_work_dir(&format!("{}\"x", dir.display())));
         assert!(!valid_work_dir(&format!("{}\nx", dir.display())));
         assert!(!valid_work_dir(&dir.join("prisma_missing_workdir_xyz").to_string_lossy()));
+    }
+
+    #[test]
+    fn fit_reply_clamps_oversized_options_and_files_added() {
+        let mut opts = Reply::Options {
+            meter: MeterView::Off,
+            fps_limit: FpsLimit::Off,
+            hdr: None,
+            auto_hdr: None,
+            auto_hdr_windows: false,
+            hdr_on_launch: false,
+            audio_out: Vec::new(),
+            audio_in: Vec::new(),
+            audio_out_id: String::new(),
+            audio_in_id: String::new(),
+            volume: None,
+            muted: false,
+            share_mode: ShareMode::Screen,
+            replay: ReplayOptions { on: false, secs: 30, target: ShareMode::Screen, resolution: ReplayResolution::Native, hdr: false },
+            fullscreenizer: false,
+            optimize: false,
+            rev: 0,
+            invite: None,
+            eq_profiles: (0..1000).map(|i| format!("Perfil de equalizador numero {i}")).collect(),
+            eq_profile: String::new(),
+            hdr_mode: HdrMode::Default,
+            native_hdr: None,
+            shaders: false,
+            shader_preset: String::new(),
+            shader_presets: (0..2000).map(|i| format!("pasta\\subpasta\\PresetDeShaderMuitoLongo_{i}.ini")).collect(),
+            recording: false,
+            recording_target: None,
+        };
+        fit_reply(&mut opts);
+        assert!(serde_json::to_vec(&opts).unwrap().len() <= SAFE_FRAME);
+
+        let mut added = Reply::FilesAdded {
+            main_id: "m".into(),
+            files_id: "f".into(),
+            addrs: (0..200).map(|i| format!("192.168.1.{}:45123", i % 250)).collect(),
+            items: (0..1000)
+                .map(|i| prisma_link::FileItem { id: i, name: format!("arquivo_muito_longo_de_teste_{i}.bin"), bytes: 1024, is_dir: false, file_count: 1 })
+                .collect(),
+        };
+        fit_reply(&mut added);
+        assert!(serde_json::to_vec(&added).unwrap().len() <= SAFE_FRAME);
+    }
+
+    #[cfg(feature = "stream")]
+    #[test]
+    fn invite_done_emits_options_changed() {
+        let (_g, _reset, rx) = install_events_for_test();
+        *GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            GameInvite { exe: "jogo.exe".into(), state: InviteState::Creating, code: String::new(), link: String::new(), reason: String::new() },
+            None,
+            None,
+            false,
+        ));
+        invite_done("jogo.exe", Reply::ShareInviteCode { code: "ABC-123".into(), link: "https://example.invalid/#ABC".into() });
+        assert_eq!(rx.try_recv().unwrap(), Reply::OptionsChanged { exe: "jogo.exe".into() });
+        *GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

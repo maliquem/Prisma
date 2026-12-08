@@ -126,8 +126,8 @@ pub fn gdi_name(m: windows::Win32::Graphics::Gdi::HMONITOR) -> String {
     wide_text(&mi.szDevice)
 }
 
-/// Liga ou desliga o HDR e espera a tela chegar lá.
-pub fn set_hdr(adapter: LUID, output: u32, on: bool) -> bool {
+/// Liga ou desliga o HDR e espera a tela chegar lá por até `wait`.
+pub fn set_hdr_for(adapter: LUID, output: u32, on: bool, wait: std::time::Duration) -> bool {
     #[repr(C)]
     struct SetState {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -141,14 +141,22 @@ pub fn set_hdr(adapter: LUID, output: u32, on: bool) -> bool {
     if unsafe { DisplayConfigSetDeviceInfo(&s.header) } != 0 {
         return false;
     }
-    for _ in 0..200 {
+    let start = std::time::Instant::now();
+    loop {
         let mut color = ColorInfo2::default();
         if info_type(&mut color, DISPLAYCONFIG_DEVICE_INFO_TYPE(15), adapter, output) && (color.mode == 2) == on {
             return true;
         }
+        if start.elapsed() >= wait {
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    false
+}
+
+/// Liga ou desliga o HDR e espera a tela chegar lá.
+pub fn set_hdr(adapter: LUID, output: u32, on: bool) -> bool {
+    set_hdr_for(adapter, output, on, std::time::Duration::from_secs(10))
 }
 
 #[derive(Clone, Default, Debug)]

@@ -278,13 +278,18 @@ pub fn revoke_temp_viewers() -> std::result::Result<(), String> {
             revoke_invite().map_err(|e| format!("não deu para revogar convite temporário: {e}"))?;
         }
     }
+    let mut first_err: Option<String> = None;
     for (d, _) in temp {
         if d.role == Role::Viewer {
-            super::host::ask_room(&format!("desconectar {}", hex(&d.id)))
-                .map_err(|e| format!("não deu para desconectar convidado temporário: {e}"))?;
+            if let Err(e) = super::host::ask_room(&format!("desconectar {}", hex(&d.id))) {
+                first_err.get_or_insert_with(|| format!("não deu para desconectar convidado temporário: {e}"));
+            }
         }
     }
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Apenas os aparelhos permanentes (`aparelhos.tsv`), sem misturar convidados temporários.

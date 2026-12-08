@@ -1789,6 +1789,47 @@ fn refused(code: &str, reason: &str) -> Reply {
     Reply::Failed { code: code.into(), reason: reason.into() }
 }
 
+const SAFE_SAVE_FRAME: usize = (prisma_link::MAX_FRAME as usize).saturating_sub(1024);
+
+/// Garante que respostas com listas longas (`SaveSlots`, `SaveGames`, `SaveJob`) caibam em `MAX_FRAME`.
+fn fit_save_reply(reply: &mut Reply) {
+    let fits = |r: &Reply| serde_json::to_vec(r).map(|v| v.len() <= SAFE_SAVE_FRAME).unwrap_or(false);
+    while !fits(reply) {
+        let shrunk = match reply {
+            Reply::SaveSlots { slots } if !slots.is_empty() => {
+                slots.truncate(slots.len() / 2);
+                true
+            }
+            Reply::SaveGames { games, emulators } if !games.is_empty() || !emulators.is_empty() => {
+                if games.len() >= emulators.len() && !games.is_empty() {
+                    games.truncate(games.len() / 2);
+                } else {
+                    emulators.truncate(emulators.len() / 2);
+                }
+                true
+            }
+            Reply::SaveJob { state: SaveState::Done { slots: Some(slots), .. }, .. } if !slots.is_empty() => {
+                slots.truncate(slots.len() / 2);
+                true
+            }
+            Reply::SaveJob { state: SaveState::Done { games: Some(games), emulators: Some(emulators), .. }, .. }
+                if !games.is_empty() || !emulators.is_empty() =>
+            {
+                if games.len() >= emulators.len() && !games.is_empty() {
+                    games.truncate(games.len() / 2);
+                } else {
+                    emulators.truncate(emulators.len() / 2);
+                }
+                true
+            }
+            _ => false,
+        };
+        if !shrunk {
+            break;
+        }
+    }
+}
+
 fn answer_async(
     req: &Request,
     logged_in: bool,
@@ -1804,7 +1845,9 @@ fn answer_async(
     let need = |t: &SaveTarget| need_name(t.name());
     let mut queued = |key: &str, job: Job| {
         let id = submit_fn(key, job);
-        Reply::SaveJob { job: id, state: status_fn(id) }
+        let mut r = Reply::SaveJob { job: id, state: status_fn(id) };
+        fit_save_reply(&mut r);
+        r
     };
     Some(match req {
         Request::SaveBackup { target } => need(target).unwrap_or_else(|| queued(target.name(), Job::Backup(target.clone()))),
@@ -1813,7 +1856,11 @@ fn answer_async(
             let t = SaveTarget::Game(game.clone());
             need(&t).unwrap_or_else(|| queued(&game.name, Job::Restore(game.clone(), slot.clone())))
         }
-        Request::SaveStatus { job } => Reply::SaveJob { job: *job, state: status_fn(*job) },
+        Request::SaveStatus { job } => {
+            let mut r = Reply::SaveJob { job: *job, state: status_fn(*job) };
+            fit_save_reply(&mut r);
+            r
+        }
         Request::SaveSlotEdit { game, slot, label, pinned } => need_name(game).unwrap_or_else(|| queued(game, Job::Edit(game.clone(), slot.clone(), label.clone(), *pinned))),
         Request::SaveDownload { game, slot, dest } => need_name(game).unwrap_or_else(|| queued(game, Job::Download(game.clone(), slot.clone(), dest.clone()))),
         Request::SaveSlotsJob { game } => need_name(game).unwrap_or_else(|| queued(game, Job::Slots(game.clone()))),
@@ -1834,12 +1881,19 @@ pub fn answer(req: &Request) -> Option<Reply> {
     }
     Some(match req {
         Request::SaveSlots { game } => {
+            if game.trim().is_empty() {
+                return Some(refused(fail::INVALID, "jogo sem nome"));
+            }
             if !super::oauth::logged_in() {
                 return Some(refused(fail::NO_LOGIN, "conecte a conta do Google na página Backup do Prisma"));
             }
             let Some(d) = super::engine().drive() else { return Some(refused(fail::DRIVE, "rede: WinHTTP não abriu")) };
             match saves().list_slots(&*d, game) {
-                Ok(slots) => Reply::SaveSlots { slots },
+                Ok(slots) => {
+                    let mut r = Reply::SaveSlots { slots };
+                    fit_save_reply(&mut r);
+                    r
+                }
                 Err((code, reason)) => Reply::Failed { code: code.into(), reason },
             }
         }
@@ -1849,7 +1903,11 @@ pub fn answer(req: &Request) -> Option<Reply> {
             }
             let Some(d) = super::engine().drive() else { return Some(refused(fail::DRIVE, "rede: WinHTTP não abriu")) };
             match saves().list_games(&*d) {
-                Ok((games, emulators)) => Reply::SaveGames { games, emulators },
+                Ok((games, emulators)) => {
+                    let mut r = Reply::SaveGames { games, emulators };
+                    fit_save_reply(&mut r);
+                    r
+                }
                 Err((code, reason)) => Reply::Failed { code: code.into(), reason },
             }
         }
@@ -2533,5 +2591,51 @@ mod tests {
         assert!(matches!(run(&s, &broken, Job::Slots("Elden Ring".into())), SaveState::Failed { ref code, .. } if code == fail::DRIVE));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fit_save_reply_truncates_oversized_replies() {
+        let slots: Vec<prisma_link::SaveSlot> = (0..600)
+            .map(|i| prisma_link::SaveSlot {
+                name: format!("slot-{i}"),
+                pc: "PC".into(),
+                taken_at: 1_700_000_000,
+                size: 1024,
+                label: Some("Rótulo longo de teste para ocupar espaço no quadro JSON".into()),
+                pinned: false,
+                before_restore: false,
+                same_as_local: false,
+            })
+            .collect();
+        let mut r1 = Reply::SaveSlots { slots: slots.clone() };
+        fit_save_reply(&mut r1);
+        assert!(serde_json::to_vec(&r1).unwrap().len() <= SAFE_SAVE_FRAME);
+
+        let games: Vec<String> = (0..3000).map(|i| format!("Jogo muito longo numero {i} com nome grande")).collect();
+        let mut r2 = Reply::SaveGames { games: games.clone(), emulators: vec!["pcsx2".into()] };
+        fit_save_reply(&mut r2);
+        assert!(serde_json::to_vec(&r2).unwrap().len() <= SAFE_SAVE_FRAME);
+
+        let mut r3 = Reply::SaveJob {
+            job: 1,
+            state: SaveState::Done {
+                slot: None,
+                files: 0,
+                states: 0,
+                state_from: None,
+                steam_back: Vec::new(),
+                path: None,
+                slots: Some(slots),
+                games: None,
+                emulators: None,
+            },
+        };
+        fit_save_reply(&mut r3);
+        assert!(serde_json::to_vec(&r3).unwrap().len() <= SAFE_SAVE_FRAME);
+
+        assert!(matches!(
+            answer(&Request::SaveSlots { game: "  ".into() }),
+            Some(Reply::Failed { ref code, .. }) if code == fail::INVALID
+        ));
     }
 }
