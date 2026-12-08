@@ -237,6 +237,15 @@ impl Widget {
         DOCKED.store(self.docked, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub fn sync_capture(&self) {
+        if !self.docked {
+            crate::capture::hide_from_capture(self.surface.hwnd);
+        }
+        if let Some(p) = &self.panel {
+            crate::capture::hide_from_capture(p.surface.hwnd);
+        }
+    }
+
     pub fn set_visible(&mut self, on: bool) {
         self.visible = on;
         self.status_at = None;
@@ -945,6 +954,10 @@ impl Toast {
         Self { surface: Layered::new(hwnd), timer: 0 }
     }
 
+    pub fn sync_capture(&self) {
+        crate::capture::hide_from_capture(self.surface.hwnd);
+    }
+
     fn show(&mut self, w: f32, h: f32, bottom: f32, draw: impl FnOnce(&Canvas, Rect)) {
         let mon = focus_monitor();
         let hwnd = self.surface.hwnd;
@@ -1009,6 +1022,7 @@ pub struct Prompt {
     pos: PromptPos,
     /// Título e corpo já vêm prontos no idioma certo (evita retraduzir nomes de PC/arquivo).
     raw: bool,
+    captured: bool,
     pub open: bool,
 }
 
@@ -1077,6 +1091,7 @@ impl Prompt {
             gap: (24.0, 24.0),
             pos: PromptPos::TopRight,
             raw: false,
+            captured: false,
             open: false,
         }
     }
@@ -1093,6 +1108,7 @@ impl Prompt {
             gap: (0.0, 24.0),
             pos: PromptPos::BottomCenter,
             raw: true,
+            captured: false,
             open: false,
         }
     }
@@ -1115,11 +1131,12 @@ impl Prompt {
         self.buttons = buttons.to_vec();
         self.gap = gap;
         self.raw = raw;
+        self.captured = captured;
         self.open = true;
         self.ui = UiState::default();
         self.redraw();
+        crate::capture::set_capture_affinity(self.surface.hwnd, !(captured || crate::capture::sharing()));
         unsafe {
-            let _ = SetWindowDisplayAffinity(self.surface.hwnd, if captured { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
             let _ = KillTimer(Some(self.surface.hwnd), 1);
             let _ = SetWindowPos(self.surface.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             let _ = ShowWindow(self.surface.hwnd, SW_SHOWNOACTIVATE);
@@ -1127,6 +1144,10 @@ impl Prompt {
                 SetTimer(Some(self.surface.hwnd), 1, ms, None);
             }
         }
+    }
+
+    pub fn sync_capture(&self) {
+        crate::capture::set_capture_affinity(self.surface.hwnd, !(self.captured || crate::capture::sharing()));
     }
 
     pub fn set_title(&mut self, title: String) {
@@ -1319,6 +1340,10 @@ impl Hud {
         Self { surface: Layered::new(hwnd) }
     }
 
+    pub fn sync_capture(&self) {
+        crate::capture::hide_from_capture(self.surface.hwnd);
+    }
+
     pub fn hide(&mut self) {
         unsafe {
             let _ = ShowWindow(self.surface.hwnd, SW_HIDE);
@@ -1361,6 +1386,10 @@ impl MacroHud {
         let hwnd = create_overlay(w!("PrismaMacroHud"), true);
         crate::capture::hide_from_capture(hwnd);
         Self { surface: Layered::new(hwnd) }
+    }
+
+    pub fn sync_capture(&self) {
+        crate::capture::hide_from_capture(self.surface.hwnd);
     }
 
     /// `timed`: some sozinho depois do tempo dos avisos.

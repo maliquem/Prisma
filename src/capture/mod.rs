@@ -808,11 +808,28 @@ fn choose_with(owner: HWND, spec: windows::core::PCWSTR) -> Option<String> {
     }
 }
 
-/// Deixa uma janela nossa de fora de fotos e vídeos.
-pub fn hide_from_capture(h: HWND) {
+static SHARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn sharing() -> bool {
+    SHARING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Atualiza se há compartilhamento de tela ativo e devolve `true` quando mudou.
+pub fn set_sharing(on: bool) -> bool {
+    SHARING.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
+/// Controla se uma janela nossa sai de capturas (`WDA_EXCLUDEFROMCAPTURE`) ou aparece (`WDA_NONE`).
+pub fn set_capture_affinity(h: HWND, hide: bool) {
     unsafe {
-        let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetWindowDisplayAffinity(h, if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
     }
+}
+
+/// Deixa uma janela nossa de fora de fotos e vídeos; durante o compartilhamento de tela ativo,
+/// usa `WDA_NONE` porque a Desktop Duplication pinta janelas ocultas como um bloco preto.
+pub fn hide_from_capture(h: HWND) {
+    set_capture_affinity(h, !sharing());
 }
 
 #[cfg(test)]
@@ -879,5 +896,16 @@ mod tests {
         // Cabeçalho que se diz menor que o de verdade, e tamanhos que estouram a conta.
         assert!(!super::dib_fits(1000, 12, 3, 2, 3));
         assert!(!super::dib_fits(usize::MAX, 40, usize::MAX / 2, 3, 4));
+    }
+
+    #[test]
+    fn sharing_state_toggles_affinity_flag() {
+        let _ = set_sharing(false);
+        assert!(!sharing());
+        assert!(set_sharing(true));
+        assert!(sharing());
+        assert!(!set_sharing(true));
+        assert!(set_sharing(false));
+        assert!(!sharing());
     }
 }

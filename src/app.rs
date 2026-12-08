@@ -584,6 +584,7 @@ pub fn start(background: bool) {
             crate::shader_profile::upscale_off(std::path::Path::new(&a.path));
         }
         monitor::PERF.store(cfg.perf_always && crate::pages::is_on(&cfg, Page::Performance), Ordering::Relaxed);
+        crate::capture::set_sharing(crate::pages::is_on(&cfg, Page::Share) && !crate::stream::host::room().is_empty());
         let shared = monitor::spawn(hub.0 as isize, WM_TICK);
         let mut app = App {
             hub,
@@ -2140,6 +2141,17 @@ impl App {
         }
     }
 
+    fn sync_capture_overlays(&self) {
+        self.widget.sync_capture();
+        self.toast.sync_capture();
+        self.prompt.sync_capture();
+        self.file_prompt.sync_capture();
+        self.hud.sync_capture();
+        self.macro_hud.sync_capture();
+        self.meter.sync_capture();
+        self.hdr_menu.sync_capture();
+    }
+
     /// A cada segundo: avisa quem conectou a este PC e quem saiu. A primeira olhada só anota.
     fn room_watch(&mut self) {
         crate::pages::share::sync_files_session();
@@ -2157,6 +2169,9 @@ impl App {
             self.toast.info(&notes.join(" · "));
         }
         let now: Vec<(String, String)> = crate::stream::host::room().into_iter().map(|p| (p.key, p.name)).collect();
+        if crate::capture::set_sharing(!now.is_empty()) {
+            self.sync_capture_overlays();
+        }
         let Some(before) = self.room_seen.replace(now.clone()) else { return };
         let title = crate::i18n::tr("Compartilhar tela").into_owned();
         let came = now.iter().filter(|n| !before.iter().any(|b| b.0 == n.0));
@@ -3896,7 +3911,7 @@ impl App {
 
     pub fn poll_file_notices(&mut self) {
         let notices = crate::stream::files::take_notices();
-        let enabled = self.cfg.files_notify && self.on(Page::Share);
+        let enabled = self.cfg.files_notify && self.on(Page::Share) && !crate::link::launcher_connected();
         if !enabled {
             self.clear_file_notices();
             return;
@@ -3928,7 +3943,7 @@ impl App {
     }
 
     fn show_next_file_notice(&mut self) {
-        if !self.cfg.files_notify || !self.on(Page::Share) {
+        if !self.cfg.files_notify || !self.on(Page::Share) || crate::link::launcher_connected() {
             self.clear_file_notices();
             return;
         }
@@ -4989,6 +5004,8 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 } else if w.0 == TIMER_ROOM {
                     if a.on(Page::Share) {
                         a.room_watch();
+                    } else if crate::capture::set_sharing(false) {
+                        a.sync_capture_overlays();
                     }
                     if a.on(Page::Copies) {
                         crate::pages::copies::tick(a);

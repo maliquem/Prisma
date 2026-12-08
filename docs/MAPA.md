@@ -160,7 +160,7 @@ Convenção: `arquivo:linha nome`. "Atalho" é a combinação global (chaves `hk
 |---|---|---|
 | OpenPage | 383 | `go(page)` (`app.rs:1848`) |
 | SaveReplay | 400 | `save_replay` (`app.rs:1902`) |
-| ShareInvite | 405 | `pages::share::create_invite` (`share.rs:230`) |
+| ShareInvite | 633 | `pages::share::create_invite_quiet_ex` (`share.rs:432`, sem abrir `invite_sheet` nem toast no Prisma) |
 | CaptureDirs | 415 | devolve `cap_dir` |
 | GameStarted / GameStopped | 416 / 420 | registra e tira jogo do Medidor e do Fullscreen |
 | MeterView | 424 | `set_meter_view` (`app.rs:2907`) |
@@ -574,7 +574,7 @@ A barra lateral é `NAV` (`src/pages/mod.rs:381`), em cinco grupos (`GROUPS` `:4
 | Função | Como é chamada | Onde no código | Observações |
 |---|---|---|---|
 | Tela principal e abas | Página | `pages/share.rs:455` `draw`; `:648` `main_tab`; `:358` `tabs` | |
-| Criar convite (código ou link) | Botão; Launcher `ShareInvite` | `create_invite` `pages/share.rs:277`; `invite_in` `:287`; `invite_of` `:256`; `link.rs:339` | Validade em minutos (`share_invite.minutes`). |
+| Criar convite (código ou link) | Botão; Launcher `ShareInvite` | `create_invite` `pages/share.rs:427`; `create_invite_quiet_ex` `:432`; `invite_in` `:457`; `invite_of`; `link.rs:633` | Validade em minutos (`share_invite.minutes`), `perms`/`temporary` (`share_invite.perms`). Pelo Launcher, `quiet_invite` não abre `invite_sheet` no Prisma. |
 | Link curto `prismashare.github.io/c/#` | Link criado pelo convite | `stream/weblink.rs` (`PAGE`); `docs/c/index.html` e `docs/c/root-index.html`; `tools/publish-share-page.ps1` (`-DryRun`) | O script cria/atualiza `prismashare/prismashare.github.io` com `gh` + `git`. |
 | Quem transmite (host) | Aba Host | `pages/share.rs:1188` `host_tab`; `stream/host.rs` (`codec_tries` `:1750` com `is_nvidia` `:1771` prioriza `HEVC` antes de `AV1` em `4:2:0` fora de `1080p`/`4K`; `Coder` `:1813`, `feed` `:1857` aplica `Downscale` `hdr.rs:316` quando `out_w < src_w \|\| out_h < src_h` antes de `Prep`/`WaveEncoder`) | Config `share_names`, `cap_target`. Quebra de linha em `ui::check_wrap` (`ui/mod.rs:788`); `ui::check` (`:784`) segue centralizado. Testes em `capture/hdr.rs`, `capture/nvenc.rs` e `stream/host.rs`. |
 | Microfone do host com aviso | Aba Host (`Microfone do host`, `Desligado` / `Microfone padrão do Windows`) e aviso + botão **Desligar microfone do host** nas abas Principal e Host (`--test-mic`) | `pages/share.rs:617` `mic_warn_banner` (chamado em `main_tab` `:648` e `host_tab` `:1188`); `stream/opts.rs:382` `host_mic_active_in`, `:398` `host_mic_active`, `:404` `clear_host_mic_in`, `:422` `clear_host_mic`; `stream/host.rs:881` `audio` (para `mic` e limpa `m` ao desligar/sair) | Olha o global (`opcoes.txt`) e todos os `opcoes-cliente/*.txt`; em erro de gravação não limpa em memória. Teste `host_mic_defaults_overrides_and_clear` em `stream/opts.rs`. |
@@ -594,7 +594,7 @@ A barra lateral é `NAV` (`src/pages/mod.rs:381`), em cinco grupos (`GROUPS` `:4
 | Codificador AMF direto (AMD) | Automático, sem HDR10 nem 4:4:4; `PRISMA_ENC=amf` força, `mf` pula | `capture/amf.rs` `Amf::new`, `feed`, `set_bitrate`, `capture/live_enc.rs` `LiveEncoder::open` | Teste do layout da variante em `amf.rs`. |
 | Tela virtual (opcional, com o driver instalado) | Cartão **Tela virtual** na aba Rede; seletor **Monitor** na aba Host | `src/sys/vdd.rs`, `src/pages/share.rs:1809` `virtual_card` | Liga só na conexão; não funciona pelo serviço. |
 | Microfone de quem assiste (opcional, VB-CABLE no host) | Caixa **sh-mic** na aba Cliente; cartão **Microfone de quem assiste (VB-CABLE)** na aba Rede | `stream/mic.rs`, `src/sys/vbcable.rs`, `pages/share.rs:1848` `cable_card` e `:1767` `driver_card` | |
-| Pareamento pela internet (código curto) | Convite da página; `--stream-pair=CÓDIGO` | `stream/net.rs` `make_invite`, `pair`, `with_host`; `stream/code.rs` `publish`, `resolve` | Testes em `code.rs` e `net.rs`. |
+| Pareamento pela internet (código curto) | Convite da página; `--stream-pair=CÓDIGO` | `stream/net.rs` `make_invite_ex`, `pair`, `with_host`; `stream/code.rs` `publish`, `resolve` | Testes em `code.rs` e `net.rs`. |
 | Teclas e controle remoto | Aba Teclas | `pages/share.rs:1892` `keys_tab`; `stream/kvm.rs` | |
 | Controles locais repassados | Aba Controles | `pages/share.rs:1939` `local_pads`; `:1965` `pads_tab` (lê `controles.txt` por `stream/host.rs:525` `parse_pads_lines`); `stream/pads.rs` | |
 | Parar transmissão | Botão | `pages/share.rs:297` `stop` | |

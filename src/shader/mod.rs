@@ -293,10 +293,12 @@ fn run(path: &Path) -> Res<()> {
             if polled.elapsed().as_millis() >= 250 {
                 polled = Instant::now();
                 eng.poll(&d.dev);
-                // record=1: a janela por cima entra na captura do monitor (gravar e transmitir com o shader).
-                if record != Some(eng.profile.record) {
-                    record = Some(eng.profile.record);
-                    let _ = SetWindowDisplayAffinity(overlay, if eng.profile.record { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
+                // record=1 ou compartilhamento ativo: a janela sai de `WDA_EXCLUDEFROMCAPTURE` para não virar bloco preto na Desktop Duplication.
+                let show = eng.profile.record || !crate::stream::host::room().is_empty();
+                if record != Some(show) {
+                    record = Some(show);
+                    crate::capture::set_capture_affinity(overlay, !show);
+                    menu.sync_capture(show);
                 }
                 // O medidor do app mostra o custo e pode pedir o menu (botão Shader).
                 if cost.as_mut().is_some_and(|c| c.tick(shown, load.0, load.1, &eng.path)) {

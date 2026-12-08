@@ -636,6 +636,11 @@ impl Meter {
         }
     }
 
+    pub fn sync_capture(&self) {
+        crate::capture::hide_from_capture(self.compact.hwnd);
+        crate::capture::hide_from_capture(self.full.hwnd);
+    }
+
     fn hide_all(&mut self) {
         self.set_mouse(false);
         unsafe {

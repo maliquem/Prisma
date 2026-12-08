@@ -124,6 +124,10 @@ impl HdrMenu {
         self.live.is_some()
     }
 
+    pub fn sync_capture(&self) {
+        crate::capture::hide_from_capture(self.surface.hwnd);
+    }
+
     fn open(&mut self, live: HdrLive, game: Option<(usize, &HdrGame)>, pid: u32, name: String, cal: Hdr) {
         self.start = live.get();
         self.now = self.start;

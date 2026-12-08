@@ -451,10 +451,6 @@ pub fn revoke_invite() -> std::io::Result<()> {
 
 /// `--stream-invite`: um convite novo vai para o arquivo que o host lê no pedido de pareamento (o
 /// do serviço, ou o da página na pasta deste usuário), e o código curto vai para os relés.
-pub fn make_invite(perms: u8, minutes: u32) {
-    make_invite_ex(perms, minutes, false);
-}
-
 pub fn make_invite_ex(perms: u8, minutes: u32, temporary: bool) {
     let sk = match identity() {
         Ok(k) => k,

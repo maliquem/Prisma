@@ -429,10 +429,6 @@ pub fn create_invite(app: &mut App, minutes: Option<u32>) -> Option<(PathBuf, u3
 }
 
 /// Igual a `create_invite`, sem abrir a janela do convite dentro do Prisma (usado pelo Launcher).
-pub fn create_invite_quiet(app: &mut App, minutes: Option<u32>) -> Option<(PathBuf, u32)> {
-    create_invite_mode(app, minutes, true, None, false)
-}
-
 pub fn create_invite_quiet_ex(app: &mut App, minutes: Option<u32>, perms: Option<u8>, temporary: bool) -> Option<(PathBuf, u32)> {
     create_invite_mode(app, minutes, true, perms, temporary)
 }

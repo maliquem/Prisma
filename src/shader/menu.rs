@@ -62,6 +62,7 @@ pub struct Menu {
     pad_prev: u16,
     nav: [super::Press; 8],
     shown: bool,
+    capture_visible: bool,
     /// Lista de presets aberta pelo Insert: (posição dos passes onde o escolhido entra, sem trocar a cadeia; linha
     /// do menu para onde o Backspace volta).
     adding: Option<(usize, usize)>,
@@ -77,7 +78,14 @@ impl Menu {
     pub fn new() -> Self {
         // `--shader-menu`: o app abriu o motor pelo atalho do menu, que já vem aberto.
         let open = std::env::args().any(|a| a == "--shader-menu");
-        Self { layer: None, open, keys_on: false, sel: 0, view: View::Main, dir: Default::default(), files: vec![], params: vec![], params_of: vec![], pad_prev: 0, nav: Default::default(), shown: false, adding: None, load: None }
+        Self { layer: None, open, keys_on: false, sel: 0, view: View::Main, dir: Default::default(), files: vec![], params: vec![], params_of: vec![], pad_prev: 0, nav: Default::default(), shown: false, capture_visible: false, adding: None, load: None }
+    }
+
+    pub fn sync_capture(&mut self, visible: bool) {
+        self.capture_visible = visible;
+        if let Some(l) = &self.layer {
+            crate::capture::set_capture_affinity(l.hwnd, !visible);
+        }
     }
 
     pub fn toggle(&mut self) {
@@ -276,10 +284,8 @@ impl Menu {
         let layer = self.layer.get_or_insert_with(|| {
             crate::overlays::register(w!("PrismaShaderMenu"), wndproc);
             let l = Layered::new(create_overlay(w!("PrismaShaderMenu"), true));
-            unsafe {
-                // O menu nunca entra em gravação nem transmissão.
-                let _ = SetWindowDisplayAffinity(l.hwnd, WDA_EXCLUDEFROMCAPTURE);
-            }
+            // O menu fica fora da gravação/transmissão normal, mas aparece se `capture_visible` estiver ligado.
+            crate::capture::set_capture_affinity(l.hwnd, !self.capture_visible);
             l
         });
         let hint: &[&str] = match self.view {
