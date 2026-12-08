@@ -2165,7 +2165,8 @@ impl App {
         #[cfg(feature = "stream")]
         crate::stream::cursor::restore_orphan();
         let notes = crate::stream::take_notices(&mut self.notices_since);
-        if !first && !notes.is_empty() {
+        let launcher_on = crate::link::launcher_connected();
+        if !first && !notes.is_empty() && !launcher_on {
             self.toast.info(&notes.join(" · "));
         }
         let now: Vec<(String, String)> = crate::stream::host::room().into_iter().map(|p| (p.key, p.name)).collect();
@@ -2183,7 +2184,9 @@ impl App {
         if msgs.is_empty() {
             return;
         }
-        self.toast.info(&format!("{title}\n{}", msgs.join("\n")));
+        if !launcher_on {
+            self.toast.info(&format!("{title}\n{}", msgs.join("\n")));
+        }
         if self.page == Page::Share {
             self.invalidate();
         }

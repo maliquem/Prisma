@@ -228,14 +228,14 @@ fn read_temp_list() -> Vec<(Device, u64)> {
     out
 }
 
-fn remember_temp(dev: Device, expires_at: u64) -> io::Result<()> {
-    let _lock = devices_lock(dev.role);
-    let path = temp_devices_path_for(dev.role);
-    let mut rows: Vec<(Device, u64)> = read_temp_file(&path)
-        .into_iter()
-        .filter(|(d, _)| !(d.role == dev.role && d.id == dev.id))
-        .collect();
-    rows.push((dev, expires_at));
+fn write_temp_file(path: &std::path::Path, rows: &[(Device, u64)]) -> io::Result<()> {
+    if rows.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
     let mut s = String::from("# Convidados temporários do Prisma\n");
     for (d, exp) in rows {
         s += &format!(
@@ -250,23 +250,41 @@ fn remember_temp(dev: Device, expires_at: u64) -> io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    crate::config::write_safe(&path, s)
+    crate::config::write_safe(path, s)
 }
 
-pub fn revoke_temp_viewers() {
+fn remember_temp(dev: Device, expires_at: u64) -> io::Result<()> {
+    let _lock = devices_lock(dev.role);
+    let path = temp_devices_path_for(dev.role);
+    let mut rows: Vec<(Device, u64)> = read_temp_file(&path)
+        .into_iter()
+        .filter(|(d, _)| !(d.role == dev.role && d.id == dev.id))
+        .collect();
+    rows.push((dev, expires_at));
+    write_temp_file(&path, &rows)
+}
+
+pub fn revoke_temp_viewers() -> std::result::Result<(), String> {
     let _lock = devices_lock(Role::Viewer);
-    let temp = read_temp_file(&temp_devices_path_for(Role::Viewer));
-    let _ = std::fs::remove_file(temp_devices_path_for(Role::Viewer));
+    let path = temp_devices_path_for(Role::Viewer);
+    let temp = read_temp_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(format!("não deu para remover convidados temporários: {e}"));
+        }
+    }
     if let Ok(inv) = std::fs::read_to_string(invite_path()) {
         if inv.lines().next().is_some_and(|l| l.split('\t').nth(3) == Some("temp")) {
-            let _ = revoke_invite();
+            revoke_invite().map_err(|e| format!("não deu para revogar convite temporário: {e}"))?;
         }
     }
     for (d, _) in temp {
         if d.role == Role::Viewer {
-            let _ = super::host::ask_room(&format!("desconectar {}", hex(&d.id)));
+            super::host::ask_room(&format!("desconectar {}", hex(&d.id)))
+                .map_err(|e| format!("não deu para desconectar convidado temporário: {e}"))?;
         }
     }
+    Ok(())
 }
 
 /// Apenas os aparelhos permanentes (`aparelhos.tsv`), sem misturar convidados temporários.
@@ -292,8 +310,8 @@ pub(super) fn load() -> Vec<Device> {
     let mut list = load_permanent();
     for (t, _) in read_temp_list() {
         if let Some(existing) = list.iter_mut().find(|d| d.role == t.role && d.id == t.id) {
-            existing.perms = t.perms;
-            existing.ask = t.ask;
+            // Convite temporário nunca rebaixa permissões nem desliga `ask = true` de um par permanente.
+            existing.perms |= t.perms;
         } else {
             list.push(t);
         }
@@ -372,6 +390,7 @@ fn devices_lock(role: Role) -> Option<std::fs::File> {
     loop {
         match std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path) {
             Ok(f) => return Some(f),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return None,
             Err(_) if t.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => return None,
         }
@@ -466,7 +485,8 @@ pub fn make_invite_ex(perms: u8, minutes: u32, temporary: bool) {
     if let Err(e) = crate::config::write_safe(&invite_path(), line) {
         return eprintln!("não deu para gravar o convite: {e}");
     }
-    eprintln!("Convite novo ({}; vale {minutes} minutos e uma vez).", perms_text(perms));
+    let how = if temporary { "temporário" } else { "uma vez" };
+    eprintln!("Convite novo ({}; vale {minutes} minutos, {how}).", perms_text(perms));
     eprintln!("{EXPIRES_LINE}{until}");
     eprintln!("{CODE_LINE}{shown}");
     // O relé e os IPs vêm do host que está rodando (o ajudante do serviço ou a página).
@@ -1686,13 +1706,24 @@ pub fn allow(arg: &str) {
     };
     let _lock = devices_lock(Role::Viewer);
     let mut list = load_permanent();
-    let Some(dev) = find(&list, Role::Viewer, key) else {
+    let tpath = temp_devices_path_for(Role::Viewer);
+    let mut temps = read_temp_file(&tpath);
+    let all: Vec<Device> = list.iter().cloned().chain(temps.iter().map(|(d, _)| d.clone())).collect();
+    let Some(dev) = find(&all, Role::Viewer, key) else {
         return eprintln!("nenhum aparelho que assiste com o nome «{key}» (veja --stream-devices)");
     };
+    let mut perm_hit = false;
     for d in list.iter_mut().filter(|d| d.role == Role::Viewer && d.id == dev.id) {
         d.perms = perms;
+        perm_hit = true;
     }
-    match save(&list, Role::Viewer) {
+    let mut temp_hit = false;
+    for (d, _) in temps.iter_mut().filter(|(d, _)| d.role == Role::Viewer && d.id == dev.id) {
+        d.perms = perms;
+        temp_hit = true;
+    }
+    let res = (if perm_hit { save(&list, Role::Viewer) } else { Ok(()) }).and_then(|()| if temp_hit { write_temp_file(&tpath, &temps) } else { Ok(()) });
+    match res {
         Ok(()) => eprintln!("«{}» agora: {} (vale na próxima conexão)", dev.name, perms_text(perms)),
         Err(e) => eprintln!("não deu para salvar: {e}"),
     }
@@ -1719,19 +1750,46 @@ pub fn device_rows() -> Vec<DeviceRow> {
 pub fn set_device(id: &str, perms: u8, ask: bool) -> io::Result<()> {
     let _lock = devices_lock(Role::Viewer);
     let mut list = load_permanent();
+    let mut perm_hit = false;
     for d in list.iter_mut().filter(|d| d.role == Role::Viewer && hex(&d.id) == id) {
         d.perms = perms;
         d.ask = ask;
+        perm_hit = true;
     }
-    save(&list, Role::Viewer)
+    if perm_hit {
+        save(&list, Role::Viewer)?;
+    }
+    let tpath = temp_devices_path_for(Role::Viewer);
+    let mut temps = read_temp_file(&tpath);
+    let mut temp_hit = false;
+    for (d, _) in temps.iter_mut().filter(|(d, _)| d.role == Role::Viewer && hex(&d.id) == id) {
+        d.perms = perms;
+        d.ask = ask;
+        temp_hit = true;
+    }
+    if temp_hit {
+        write_temp_file(&tpath, &temps)?;
+    }
+    Ok(())
 }
 
 pub fn forget_device(viewer: bool, id: &str) -> io::Result<()> {
     let role = if viewer { Role::Viewer } else { Role::Host };
     let _lock = devices_lock(role);
     let mut list = load_permanent();
+    let before = list.len();
     list.retain(|d| !(d.role == role && hex(&d.id) == id));
-    save(&list, role)
+    if list.len() != before {
+        save(&list, role)?;
+    }
+    let tpath = temp_devices_path_for(role);
+    let mut temps = read_temp_file(&tpath);
+    let tbefore = temps.len();
+    temps.retain(|(d, _)| !(d.role == role && hex(&d.id) == id));
+    if temps.len() != tbefore {
+        write_temp_file(&tpath, &temps)?;
+    }
+    Ok(())
 }
 
 /// Nome e id curto deste PC, para a página.
@@ -1746,10 +1804,18 @@ pub fn forget(key: &str) {
     for role in [Role::Viewer, Role::Host] {
         let _lock = devices_lock(role);
         let mut list = load_permanent();
-        let Some(dev) = find(&list, role, key) else { continue };
+        let tpath = temp_devices_path_for(role);
+        let mut temps = read_temp_file(&tpath);
+        let all: Vec<Device> = list.iter().cloned().chain(temps.iter().map(|(d, _)| d.clone())).collect();
+        let Some(dev) = find(&all, role, key) else { continue };
         found = true;
+        let before = list.len();
         list.retain(|d| !(d.role == role && d.id == dev.id));
-        match save(&list, role) {
+        let tbefore = temps.len();
+        temps.retain(|(d, _)| !(d.role == role && d.id == dev.id));
+        let res = (if list.len() != before { save(&list, role) } else { Ok(()) })
+            .and_then(|()| if temps.len() != tbefore { write_temp_file(&tpath, &temps) } else { Ok(()) });
+        match res {
             Ok(()) => eprintln!("esquecido: «{}»", dev.name),
             Err(e) => eprintln!("não deu para salvar: {e}"),
         }
@@ -1975,5 +2041,15 @@ mod tests {
         assert!(files_allowed_in_list(&[host_ok.clone()], &peer));
         // Se também existe entrada Viewer sem `FILES`, a restrição do Viewer prevalece para entrada.
         assert!(!files_allowed_in_list(&[host_ok, viewer_no], &peer));
+    }
+
+    #[test]
+    fn temp_invite_allows_multiple_peers_and_does_not_overwrite_permanent() {
+        let a = SecretKey::from_bytes(&[11; 32]).public();
+        let b = SecretKey::from_bytes(&[12; 32]).public();
+        let mut inv = Invite { secret: [9; 16], until: unix_now() + 600, tries: Vec::new(), used: false, perms: SOUND, temporary: true };
+        assert!(inv.check(&[9; 16], a));
+        assert!(inv.check(&[9; 16], b));
+        assert!(!inv.used);
     }
 }

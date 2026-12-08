@@ -23,11 +23,11 @@ $info = & $gh release view $tag --json isDraft | ConvertFrom-Json
 if (-not $info.isDraft) { throw "$tag não está em rascunho." }
 
 # 3. Compila e assina aqui. Embute o cliente OAuth do Google Drive para ninguém precisar gerar JSON.
-if (-not $env:PRISMA_GDRIVE_CLIENT_ID) {
+if (-not $env:PRISMA_GDRIVE_CLIENT_ID -or -not $env:PRISMA_GDRIVE_CLIENT_SECRET) {
     foreach ($cj in (Join-Path $env:APPDATA 'Prisma\backup\client.json'), (Join-Path $root 'PrismaData\backup\client.json')) {
         if (Test-Path $cj) {
             $inst = (Get-Content $cj -Raw -Encoding utf8 | ConvertFrom-Json).installed
-            if ($inst.client_id) {
+            if ($inst.client_id -and $inst.client_secret) {
                 $env:PRISMA_GDRIVE_CLIENT_ID = [string]$inst.client_id
                 $env:PRISMA_GDRIVE_CLIENT_SECRET = [string]$inst.client_secret
                 break
@@ -35,8 +35,8 @@ if (-not $env:PRISMA_GDRIVE_CLIENT_ID) {
         }
     }
 }
-if (-not $env:PRISMA_GDRIVE_CLIENT_ID) {
-    throw 'Falta PRISMA_GDRIVE_CLIENT_ID (ou backup\client.json em %APPDATA%\Prisma) para embutir o cliente do Google Drive na release.'
+if (-not $env:PRISMA_GDRIVE_CLIENT_ID -or -not $env:PRISMA_GDRIVE_CLIENT_SECRET) {
+    throw 'Faltam PRISMA_GDRIVE_CLIENT_ID e PRISMA_GDRIVE_CLIENT_SECRET (ou backup\client.json em %APPDATA%\Prisma) para embutir o cliente do Google Drive na release.'
 }
 $env:RUSTUP_HOME = 'K:\rust\rustup'; $env:CARGO_HOME = 'K:\rust\cargo'; $env:PATH = "K:\rust\cargo\bin;$env:PATH"
 # A DLL de shaders sai também em 32 bits, para os jogos de 32 bits.

@@ -638,15 +638,21 @@ impl App {
             Request::ShareInvite { .. } => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
             #[cfg(feature = "stream")]
             Request::ShareRevokeTemp => {
-                crate::stream::net::revoke_temp_viewers();
-                Outcome::Done
+                crate::stream::files::clear_temp_peers();
+                match crate::stream::net::revoke_temp_viewers() {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => fail(code::FAILED, &e),
+                }
             }
             #[cfg(not(feature = "stream"))]
             Request::ShareRevokeTemp => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
             #[cfg(feature = "stream")]
             Request::ShareJoin { link } => {
                 let trimmed = link.trim();
-                if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+                let valid = !trimmed.is_empty()
+                    && !trimmed.chars().any(|c| c.is_control())
+                    && (crate::stream::code::normalize(trimmed).is_some() || trimmed.starts_with("PRISMA-"));
+                if !valid {
                     return fail(code::INVALID, "convite inválido");
                 }
                 if crate::pages::share::join_invite_ui(self, trimmed) {
@@ -843,10 +849,10 @@ impl App {
             }
             Request::SetOption { exe, pid, option } => self.link_set_option(&exe, pid, option),
             #[cfg(feature = "stream")]
-            Request::FilesIdentity => match crate::stream::files::identity_info() {
-                Ok((main_id, files_id, addrs)) => Outcome::Reply(Reply::FilesIdentity { main_id, files_id, addrs }),
-                Err(e) => fail(code::FAILED, &e),
-            },
+            Request::FilesIdentity => Outcome::Later(Box::new(|| match crate::stream::files::identity_info() {
+                Ok((main_id, files_id, addrs)) => Reply::FilesIdentity { main_id, files_id, addrs },
+                Err(e) => Reply::Failed { code: code::FAILED.into(), reason: e },
+            })),
             #[cfg(feature = "stream")]
             Request::FilesStatus => {
                 let s = crate::stream::files::snapshot();
@@ -878,13 +884,13 @@ impl App {
                 if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty() || p.chars().any(|c| c.is_control())) {
                     return fail(code::INVALID, "caminho inválido");
                 }
-                match crate::stream::files::add_paths_targeted(&paths, &allow_peers, exclusive) {
+                Outcome::Later(Box::new(move || match crate::stream::files::add_paths_targeted(&paths, &allow_peers, exclusive) {
                     Ok((main_id, files_id, addrs, items)) => {
                         files_changed();
-                        Outcome::Reply(Reply::FilesAdded { main_id, files_id, addrs, items })
+                        Reply::FilesAdded { main_id, files_id, addrs, items }
                     }
-                    Err(e) => fail(code::INVALID, &e),
-                }
+                    Err(e) => Reply::Failed { code: code::INVALID.into(), reason: e },
+                }))
             }
             #[cfg(feature = "stream")]
             Request::FilesDownloadFrom { peer_id, files_id, addrs, share_id, dest } => {
@@ -1591,6 +1597,11 @@ mod tests {
             Request::FilesRemove { id: 1 },
             Request::FilesDownload { peer_id: String::new(), share_id: 1, dest: None },
             Request::FilesCancel { transfer_id: 1 },
+            Request::ShareRevokeTemp,
+            Request::ShareJoin { link: String::new() },
+            Request::FilesIdentity,
+            Request::FilesAddTargeted { paths: Vec::new(), allow_peers: Vec::new(), exclusive: false },
+            Request::FilesDownloadFrom { peer_id: String::new(), files_id: None, addrs: Vec::new(), share_id: 1, dest: None },
         ];
         for r in &answer {
             assert_eq!(wait_of(r), Wait::Answer, "{r:?}");

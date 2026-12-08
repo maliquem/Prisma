@@ -436,9 +436,10 @@ pub fn create_invite_quiet_ex(app: &mut App, minutes: Option<u32>, perms: Option
 pub fn join_invite_ui(_app: &mut App, link: &str) -> bool {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(test_setup);
-    stop(&mut st.pair);
-    st.pair = spawn(st, &[format!("--stream-join={link}")], "parear.log");
-    st.pair.is_some()
+    stop(&mut st.view);
+    st.view = spawn(st, &[format!("--stream-join={link}")], "assistir.log");
+    st.view_name = "Transmissão".into();
+    st.view.is_some()
 }
 
 fn create_invite_mode(_app: &mut App, minutes: Option<u32>, quiet: bool, perms: Option<u8>, temporary: bool) -> Option<(PathBuf, u32)> {

@@ -107,6 +107,11 @@ pub fn release_main_ep() {
 }
 
 #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+pub fn clear_temp_peers() {
+    imp::clear_temp_peers();
+}
+
+#[cfg_attr(not(feature = "stream"), allow(dead_code))]
 pub fn shutdown() {
     imp::shutdown();
 }
@@ -189,6 +194,7 @@ mod imp {
         Vec::new()
     }
     pub fn release_main_ep() {}
+    pub fn clear_temp_peers() {}
     pub fn shutdown() {}
 }
 
@@ -759,52 +765,79 @@ mod imp {
         let _ = crate::config::write_safe(&cache_path(), out);
     }
 
-    static TEMP_PEERS_LOCK: Mutex<()> = Mutex::new(());
+    static TEMP_PEERS: Mutex<Option<HashMap<EndpointId, u64>>> = Mutex::new(None);
+    static DOWNLOAD_ONLY_PEERS: Mutex<Option<HashMap<EndpointId, u64>>> = Mutex::new(None);
 
     fn temp_file_peers_path() -> PathBuf {
         user_dir().join("arquivos-pares-temp.tsv")
     }
 
-    /// Autoriza temporariamente (24 h) pares de amigos do Launcher a baixar/enviar arquivos.
+    fn load_temp_peers_map(slot: &mut Option<HashMap<EndpointId, u64>>, now: u64) -> &mut HashMap<EndpointId, u64> {
+        let map = slot.get_or_insert_with(|| {
+            let mut m = HashMap::new();
+            if let Ok(s) = std::fs::read_to_string(temp_file_peers_path()) {
+                for l in s.lines() {
+                    let Some((h, e)) = l.split_once('\t') else { continue };
+                    if let (Some(id), Ok(until)) = (net::id_from_hex(h.trim()), e.trim().parse::<u64>()) {
+                        if until > now {
+                            m.insert(id, until);
+                        }
+                    }
+                }
+            }
+            m
+        });
+        map.retain(|_, &mut until| until > now);
+        map
+    }
+
+    /// Autoriza temporariamente (24 h) pares de amigos do Launcher a baixar arquivos compartilhados.
     fn allow_temp_file_peers(peers: &[EndpointId]) {
         if peers.is_empty() {
             return;
         }
-        let _g = TEMP_PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = TEMP_PEERS.lock().unwrap_or_else(|e| e.into_inner());
         let now = unix_now();
         let exp = now.saturating_add(24 * 3600);
-        let mut map = HashMap::<EndpointId, u64>::new();
-        if let Ok(s) = std::fs::read_to_string(temp_file_peers_path()) {
-            for l in s.lines() {
-                let Some((h, e)) = l.split_once('\t') else { continue };
-                if let (Some(id), Ok(until)) = (net::id_from_hex(h.trim()), e.trim().parse::<u64>()) {
-                    if until > now {
-                        map.insert(id, until);
-                    }
-                }
-            }
-        }
+        let map = load_temp_peers_map(&mut g, now);
         for &p in peers {
             map.insert(p, exp);
         }
         let mut out = String::new();
-        for (id, until) in map {
-            out += &format!("{}\t{until}\n", net::hex(&id));
+        for (id, until) in map.iter() {
+            out += &format!("{}\t{until}\n", net::hex(id));
         }
         let _ = std::fs::create_dir_all(user_dir());
         let _ = crate::config::write_safe(&temp_file_peers_path(), out);
     }
 
-    fn is_temp_file_peer(peer: &EndpointId) -> bool {
-        let _g = TEMP_PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(s) = std::fs::read_to_string(temp_file_peers_path()) else {
-            return false;
-        };
+    /// Autoriza apenas conexão de saída para baixar arquivos de `peer` (sem expor nosso catálogo a ele).
+    fn allow_download_only_peer(peer: EndpointId) {
+        let mut g = DOWNLOAD_ONLY_PEERS.lock().unwrap_or_else(|e| e.into_inner());
         let now = unix_now();
-        s.lines().any(|l| {
-            let Some((h, e)) = l.split_once('\t') else { return false };
-            net::id_from_hex(h.trim()) == Some(*peer) && e.trim().parse::<u64>().is_ok_and(|until| until > now)
-        })
+        let map = g.get_or_insert_with(HashMap::new);
+        map.retain(|_, &mut until| until > now);
+        map.insert(peer, now.saturating_add(3600));
+    }
+
+    fn is_temp_file_peer(peer: &EndpointId) -> bool {
+        let mut g = TEMP_PEERS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = unix_now();
+        load_temp_peers_map(&mut g, now).contains_key(peer)
+    }
+
+    fn is_download_only_peer(peer: &EndpointId) -> bool {
+        let mut g = DOWNLOAD_ONLY_PEERS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = unix_now();
+        let Some(map) = g.as_mut() else { return false };
+        map.retain(|_, &mut until| until > now);
+        map.contains_key(peer)
+    }
+
+    pub fn clear_temp_peers() {
+        *TEMP_PEERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashMap::new());
+        *DOWNLOAD_ONLY_PEERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = std::fs::remove_file(temp_file_peers_path());
     }
 
     pub(super) fn remember_presence_files_id(main_id: EndpointId, info: &[u8]) {
@@ -1154,10 +1187,10 @@ mod imp {
         }
 
         fn add_paths(&self, paths: &[String]) -> Result<usize, String> {
-            self.add_paths_with_peers(paths, None).map(|v| v.len())
+            self.add_paths_with_peers(paths, None, false).map(|v| v.len())
         }
 
-        fn add_paths_with_peers(&self, paths: &[String], allowed: Option<Vec<EndpointId>>) -> Result<Vec<FileItem>, String> {
+        fn add_paths_with_peers(&self, paths: &[String], allowed: Option<Vec<EndpointId>>, exclusive: bool) -> Result<Vec<FileItem>, String> {
             let mut added_entries = Vec::new();
             for raw in paths {
                 let p = Path::new(raw);
@@ -1190,21 +1223,28 @@ mod imp {
             let mut new_entries = Vec::new();
             for entry in added_entries {
                 if let Some(existing) = st.shares.iter_mut().find(|s| s.root == entry.1) {
-                    // Se já está compartilhado, amplia o conjunto de pares permitidos quando necessário.
-                    match (&mut existing.allowed_peers, &allowed) {
-                        (Some(_), None) => {
-                            existing.allowed_peers = None;
+                    // Com `exclusive`, restringe ao conjunto pedido; senão, amplia os pares permitidos.
+                    if exclusive {
+                        if existing.allowed_peers != allowed {
+                            existing.allowed_peers = allowed.clone();
                             changed = true;
                         }
-                        (Some(cur), Some(extra)) => {
-                            for id in extra {
-                                if !cur.contains(id) {
-                                    cur.push(*id);
-                                    changed = true;
+                    } else {
+                        match (&mut existing.allowed_peers, &allowed) {
+                            (Some(_), None) => {
+                                existing.allowed_peers = None;
+                                changed = true;
+                            }
+                            (Some(cur), Some(extra)) => {
+                                for id in extra {
+                                    if !cur.contains(id) {
+                                        cur.push(*id);
+                                        changed = true;
+                                    }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     out_items.push(FileItem {
                         id: existing.id,
@@ -2616,6 +2656,9 @@ mod imp {
         if is_temp_file_peer(peer_main) {
             return Some(("Amigo".into(), false, true));
         }
+        if is_download_only_peer(peer_main) {
+            return Some(("Amigo".into(), false, false));
+        }
         None
     }
 
@@ -3120,8 +3163,7 @@ mod imp {
         out
     }
 
-    pub fn identity_info() -> Result<(String, String, Vec<String>), String> {
-        let n = ensure_node()?;
+    fn ensure_active_ep() {
         if !hub().manual_active.load(Ordering::Acquire) {
             hub().manual_active.store(true, Ordering::Release);
             send_cmd(Cmd::SetActive(true));
@@ -3130,6 +3172,11 @@ mod imp {
         while hub().files_ep.lock().unwrap_or_else(|e| e.into_inner()).is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(40));
         }
+    }
+
+    pub fn identity_info() -> Result<(String, String, Vec<String>), String> {
+        let n = ensure_node()?;
+        ensure_active_ep();
         Ok((net::hex(&n.main_id()), net::hex(&n.files_id()), current_files_addrs()))
     }
 
@@ -3150,16 +3197,9 @@ mod imp {
             return Err("selecione ao menos um destinatário".into());
         }
         allow_temp_file_peers(&peer_ids);
-        if !hub().manual_active.load(Ordering::Acquire) {
-            hub().manual_active.store(true, Ordering::Release);
-            send_cmd(Cmd::SetActive(true));
-        }
         let allowed = if exclusive || !peer_ids.is_empty() { Some(peer_ids) } else { None };
-        let items = n.add_paths_with_peers(paths, allowed)?;
-        let deadline = Instant::now() + Duration::from_millis(800);
-        while hub().files_ep.lock().unwrap_or_else(|e| e.into_inner()).is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(40));
-        }
+        let items = n.add_paths_with_peers(paths, allowed, exclusive)?;
+        ensure_active_ep();
         Ok((net::hex(&n.main_id()), net::hex(&n.files_id()), current_files_addrs(), items))
     }
 
@@ -3176,13 +3216,16 @@ mod imp {
         if dest_root.as_os_str().is_empty() || !dest_root.is_absolute() || dest.chars().any(|c| c.is_control()) {
             return Err("pasta de destino inválida".into());
         }
+        let explicit_fid = match files_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(net::id_from_hex(s).ok_or_else(|| "files_id inválido".to_string())?),
+            None => None,
+        };
         let n = ensure_node()?;
-        allow_temp_file_peers(&[peer_main]);
+        allow_download_only_peer(peer_main);
         if !hub().manual_active.load(Ordering::Acquire) {
             hub().manual_active.store(true, Ordering::Release);
             send_cmd(Cmd::SetActive(true));
         }
-        let explicit_fid = files_id.and_then(|s| net::id_from_hex(s.trim()));
         if let Some(fid) = explicit_fid {
             remember_peer_files_id(peer_main, fid);
         }
@@ -3255,6 +3298,7 @@ mod imp {
                 }
             };
 
+            let mut conn_err_rx: Option<oneshot::Receiver<String>> = None;
             let already = n.state.lock().unwrap_or_else(|e| e.into_inner()).peers.contains_key(&peer_main);
             if !already {
                 let fid = match explicit_fid {
@@ -3275,10 +3319,15 @@ mod imp {
                         addr = addr.with_ip_addr(sa);
                     }
                 }
-                if let Err(e) = n.clone().connect_peer(&ep, addr, Some(peer_main)).await {
-                    fail_tx(format!("não consegui conectar: {e}"));
-                    return;
-                }
+                let (err_tx, err_rx) = oneshot::channel();
+                conn_err_rx = Some(err_rx);
+                let n_conn = n.clone();
+                let ep_conn = ep.clone();
+                net::rt().spawn(async move {
+                    if let Err(e) = n_conn.connect_peer(&ep_conn, addr, Some(peer_main)).await {
+                        let _ = err_tx.send(e);
+                    }
+                });
             }
 
             let wait_start = Instant::now();
@@ -3286,6 +3335,12 @@ mod imp {
                 if cancel_flag.load(Ordering::Acquire) {
                     fail_tx("cancelado".into());
                     return;
+                }
+                if let Some(rx) = conn_err_rx.as_mut() {
+                    if let Ok(e) = rx.try_recv() {
+                        fail_tx(format!("não consegui conectar: {e}"));
+                        return;
+                    }
                 }
                 let ready = {
                     let st = n.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3405,6 +3460,7 @@ mod imp {
         hub().host_process_alive.store(false, Ordering::Release);
         hub().main_busy.store(false, Ordering::Release);
         *hub().main_block_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear_temp_peers();
     }
 
     #[cfg(test)]
@@ -3945,6 +4001,26 @@ mod imp {
 
             let _ = std::fs::remove_dir(&junc_in_shared);
             let _ = std::fs::remove_dir(&top_junc);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn exclusive_targeted_share_narrows_existing_entry() {
+            let dir = temp_dir("exclusive");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("doc.txt");
+            std::fs::write(&file, b"conteudo").unwrap();
+            let sk = SecretKey::from_bytes(&[61; 32]);
+            let a = SecretKey::from_bytes(&[62; 32]).public();
+            let b = SecretKey::from_bytes(&[63; 32]).public();
+            let node = FilesNode::new(sk, "Teste".into(), Arc::new(|_, _, _| None), Arc::new(|| {}));
+            // Compartilhado primeiro para todos (`allowed_peers = None`).
+            node.add_paths(&[file.display().to_string()]).unwrap();
+            assert_eq!(node.catalog_wire_for(Some(&b)).1.len(), 1);
+            // Depois compartilhado com `exclusive = true` só para `a`: `b` deixa de ver.
+            node.add_paths_with_peers(&[file.display().to_string()], Some(vec![a]), true).unwrap();
+            assert_eq!(node.catalog_wire_for(Some(&a)).1.len(), 1);
+            assert!(node.catalog_wire_for(Some(&b)).1.is_empty());
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
