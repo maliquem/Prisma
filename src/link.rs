@@ -116,13 +116,13 @@ fn controller_of(p: &crate::sys::pads::Pad) -> Controller {
     }
 }
 
-/// O convite armado pelo launcher e os minutos pedidos.
-static GAME_INVITE: Mutex<Option<(GameInvite, Option<u32>)>> = Mutex::new(None);
+/// O convite armado pelo launcher: `(estado, minutos, perms, temporario)`.
+static GAME_INVITE: Mutex<Option<(GameInvite, Option<u32>, Option<u8>, bool)>> = Mutex::new(None);
 
 /// Guarda o resultado do convite do jogo `exe`, se ninguém o cancelou ou armou outro enquanto isso.
 fn invite_done(exe: &str, reply: Reply) {
     let mut g = GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((i, _)) = g.as_mut().filter(|(i, _)| i.state == InviteState::Creating && i.exe.eq_ignore_ascii_case(exe)) else { return };
+    let Some((i, _, _, _)) = g.as_mut().filter(|(i, _, _, _)| i.state == InviteState::Creating && i.exe.eq_ignore_ascii_case(exe)) else { return };
     match reply {
         Reply::ShareInviteCode { code, link } => {
             i.state = InviteState::Ready;
@@ -194,9 +194,14 @@ static EVENTS: Mutex<Option<SyncSender<Reply>>> = Mutex::new(None);
 #[cfg(test)]
 static EVENTS_TEST: Mutex<()> = Mutex::new(());
 static BACKUP_ON: AtomicBool = AtomicBool::new(true);
+static LAUNCHER_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_backup_on(on: bool) {
     BACKUP_ON.store(on, Ordering::Relaxed);
+}
+
+pub fn launcher_connected() -> bool {
+    LAUNCHER_CONNECTED.load(Ordering::Relaxed)
 }
 
 fn is_save_request(req: &Request) -> bool {
@@ -243,11 +248,16 @@ fn req_page(req: &Request) -> Option<Page> {
         Request::ShareInvite { .. }
         | Request::ShareInviteForGame { .. }
         | Request::ShareInviteCancel { .. }
+        | Request::ShareRevokeTemp
+        | Request::ShareJoin { .. }
+        | Request::FilesIdentity
         | Request::FilesStatus
         | Request::FilesSetActive { .. }
         | Request::FilesAdd { .. }
+        | Request::FilesAddTargeted { .. }
         | Request::FilesRemove { .. }
         | Request::FilesDownload { .. }
+        | Request::FilesDownloadFrom { .. }
         | Request::FilesCancel { .. } => Some(Page::Share),
         Request::MeterView { .. } => Some(Page::Meter),
         Request::SetPadProfile { .. } | Request::PadStop { .. } | Request::PadMap { .. } | Request::PadBridge { .. } | Request::Keyboard { .. } => Some(Page::Controllers),
@@ -334,8 +344,12 @@ fn caps_with(nvidia: bool, on: impl Fn(Page) -> bool) -> Vec<String> {
                 cap::SHARE_INVITE_GAME,
                 cap::SHARE_INVITE,
                 cap::SHARE_INVITE_MINUTES,
+                cap::SHARE_INVITE_PERMS,
+                cap::SHARE_TEMP,
+                cap::SHARE_JOIN,
                 cap::SHARE_ASK,
                 cap::FILES,
+                cap::FILES_SHARE,
             ]);
         }
     }
@@ -422,14 +436,17 @@ pub fn start(hub: HWND) {
     let (tx, events) = sync_channel(64);
     *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     // O launcher saiu: o Guia volta a ser só do Prisma.
-    serve_on(dev.unwrap_or_else(|| prisma_link::pipe_name(&sid)), hub, events, || radial::set_launcher(0, false));
+    serve_on(dev.unwrap_or_else(|| prisma_link::pipe_name(&sid)), hub, events, true, || {
+        LAUNCHER_CONNECTED.store(false, Ordering::Relaxed);
+        radial::set_launcher(0, false);
+    });
     if cfg!(feature = "stream") {
         // Sem avisos: quem usa este pipe é o serviço de compartilhar tela.
-        serve_on(prisma_link::share_pipe_name(&sid), hub, sync_channel(0).1, || {});
+        serve_on(prisma_link::share_pipe_name(&sid), hub, sync_channel(0).1, false, || {});
     }
 }
 
-fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, ended: fn()) {
+fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, is_launcher: bool, ended: fn()) {
     let hub = hub.0 as isize;
     std::thread::spawn(move || {
         // O `Options` lê os aparelhos e as sessões de som nesta thread.
@@ -464,7 +481,13 @@ fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, ended: fn()) {
                 Err(_) => timeout_reply(wait),
             }
         };
-        let res = prisma_link::serve_events_with(&name, env!("CARGO_PKG_VERSION"), caps, &events, handler, ended);
+        let cap_fn = || {
+            if is_launcher {
+                LAUNCHER_CONNECTED.store(true, Ordering::Relaxed);
+            }
+            caps()
+        };
+        let res = prisma_link::serve_events_with(&name, env!("CARGO_PKG_VERSION"), cap_fn, &events, handler, ended);
         if let Err(e) = res {
             crate::config::log(&format!("ponte com o launcher: pipe {name} indisponível ({e})"));
         }
@@ -607,16 +630,33 @@ impl App {
                 Outcome::Done
             }
             #[cfg(feature = "stream")]
-            Request::ShareInvite { minutes } => match crate::pages::share::create_invite(self, minutes) {
-                Some((log, pid)) => {
-                    // Convite criado por outro programa não passa em silêncio.
-                    self.toast.info("Convite do Compartilhar tela criado pelo Prisma Launcher");
-                    Outcome::InviteLog { log, pid }
-                }
+            Request::ShareInvite { minutes, perms, temporary } => match crate::pages::share::create_invite_quiet_ex(self, minutes, perms, temporary.unwrap_or(false)) {
+                Some((log, pid)) => Outcome::InviteLog { log, pid },
                 None => Outcome::Failed(code::FAILED, "não deu para criar o convite".into()),
             },
             #[cfg(not(feature = "stream"))]
             Request::ShareInvite { .. } => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
+            #[cfg(feature = "stream")]
+            Request::ShareRevokeTemp => {
+                crate::stream::net::revoke_temp_viewers();
+                Outcome::Done
+            }
+            #[cfg(not(feature = "stream"))]
+            Request::ShareRevokeTemp => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
+            #[cfg(feature = "stream")]
+            Request::ShareJoin { link } => {
+                let trimmed = link.trim();
+                if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+                    return fail(code::INVALID, "convite inválido");
+                }
+                if crate::pages::share::join_invite_ui(self, trimmed) {
+                    Outcome::Done
+                } else {
+                    fail(code::FAILED, "não consegui abrir o compartilhamento")
+                }
+            }
+            #[cfg(not(feature = "stream"))]
+            Request::ShareJoin { .. } => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
             Request::CaptureDirs => Outcome::CaptureDirs(self.cfg.cap_dir.clone()),
             Request::GameStarted { pid, exe, name } => {
                 self.detector.hint(pid, &exe);
@@ -790,18 +830,23 @@ impl App {
             Request::ShareAsk { .. } => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
             Request::Options { exe, pid } => self.link_options(&procs::exe_name(&exe), pid),
             #[cfg(feature = "stream")]
-            Request::ShareInviteForGame { exe, minutes, .. } => self.link_arm_invite(procs::exe_name(&exe), minutes),
+            Request::ShareInviteForGame { exe, minutes, perms, temporary, .. } => self.link_arm_invite(procs::exe_name(&exe), minutes, perms, temporary.unwrap_or(false)),
             #[cfg(not(feature = "stream"))]
             Request::ShareInviteForGame { .. } => fail(code::NOT_SUPPORTED, "indisponível"),
             Request::ShareInviteCancel { exe } => {
                 let exe = procs::exe_name(&exe);
                 let mut g = GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner());
-                if g.as_ref().is_some_and(|(i, _)| exe.is_empty() || i.exe.eq_ignore_ascii_case(&exe)) {
+                if g.as_ref().is_some_and(|(i, _, _, _)| exe.is_empty() || i.exe.eq_ignore_ascii_case(&exe)) {
                     *g = None;
                 }
                 Outcome::Done
             }
             Request::SetOption { exe, pid, option } => self.link_set_option(&exe, pid, option),
+            #[cfg(feature = "stream")]
+            Request::FilesIdentity => match crate::stream::files::identity_info() {
+                Ok((main_id, files_id, addrs)) => Outcome::Reply(Reply::FilesIdentity { main_id, files_id, addrs }),
+                Err(e) => fail(code::FAILED, &e),
+            },
             #[cfg(feature = "stream")]
             Request::FilesStatus => {
                 let s = crate::stream::files::snapshot();
@@ -824,6 +869,30 @@ impl App {
                     Ok(_) => {
                         files_changed();
                         Outcome::Done
+                    }
+                    Err(e) => fail(code::INVALID, &e),
+                }
+            }
+            #[cfg(feature = "stream")]
+            Request::FilesAddTargeted { paths, allow_peers, exclusive } => {
+                if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty() || p.chars().any(|c| c.is_control())) {
+                    return fail(code::INVALID, "caminho inválido");
+                }
+                match crate::stream::files::add_paths_targeted(&paths, &allow_peers, exclusive) {
+                    Ok((main_id, files_id, addrs, items)) => {
+                        files_changed();
+                        Outcome::Reply(Reply::FilesAdded { main_id, files_id, addrs, items })
+                    }
+                    Err(e) => fail(code::INVALID, &e),
+                }
+            }
+            #[cfg(feature = "stream")]
+            Request::FilesDownloadFrom { peer_id, files_id, addrs, share_id, dest } => {
+                let dest_dir = dest.filter(|d| !d.trim().is_empty()).unwrap_or_else(|| self.cfg.files_dest.clone());
+                match crate::stream::files::start_download_from(&peer_id, files_id.as_deref(), &addrs, share_id, &dest_dir) {
+                    Ok(transfer_id) => {
+                        files_changed();
+                        Outcome::Reply(Reply::FileTransferStarted { transfer_id })
                     }
                     Err(e) => fail(code::INVALID, &e),
                 }
@@ -856,11 +925,14 @@ impl App {
                 Err(e) => fail(code::INVALID, &e),
             },
             #[cfg(not(feature = "stream"))]
-            Request::FilesStatus
+            Request::FilesIdentity
+            | Request::FilesStatus
             | Request::FilesSetActive { .. }
             | Request::FilesAdd { .. }
+            | Request::FilesAddTargeted { .. }
             | Request::FilesRemove { .. }
             | Request::FilesDownload { .. }
+            | Request::FilesDownloadFrom { .. }
             | Request::FilesCancel { .. } => Outcome::Failed(code::NOT_SUPPORTED, "indisponível".into()),
             // `Watch` fica no prisma-link; `LauncherGuide` e os saves, na thread do pipe: não chegam aqui.
             Request::Hello { .. }
@@ -969,7 +1041,7 @@ impl App {
                 fullscreenizer,
                 optimize,
                 rev: 0,
-                invite: GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(i, _)| i.clone()),
+                invite: GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(i, _, _, _)| i.clone()),
                 eq_profiles: crate::sys::eq::profiles(&crate::sys::eq::guid_of(&if eq_out.is_empty() { audio::default_id(false).unwrap_or_default() } else { eq_out })),
                 eq_profile,
                 hdr_mode,
@@ -990,12 +1062,12 @@ impl App {
 
     /// Arma o convite só do jogo `exe`; se o jogo já está em primeiro plano, cria agora.
     #[cfg(feature = "stream")]
-    fn link_arm_invite(&mut self, exe: String, minutes: Option<u32>) -> Outcome {
+    fn link_arm_invite(&mut self, exe: String, minutes: Option<u32>, perms: Option<u8>, temporary: bool) -> Outcome {
         if exe.is_empty() {
             return fail(code::INVALID, "Falta o .exe do jogo");
         }
         let armed = GameInvite { exe: exe.clone(), state: InviteState::Armed, code: String::new(), link: String::new(), reason: String::new() };
-        *GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner()) = Some((armed, minutes));
+        *GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner()) = Some((armed, minutes, perms, temporary));
         if self.fg_info().is_some_and(|(_, _, e)| e.eq_ignore_ascii_case(&exe)) {
             self.link_game_entered(&exe);
         }
@@ -1006,25 +1078,24 @@ impl App {
     /// cria o convite. O código chega pelo registro, numa thread, e aparece no `Options`.
     #[cfg(feature = "stream")]
     pub fn link_game_entered(&mut self, game: &str) {
-        let minutes = {
+        let (minutes, perms, temporary) = {
             let mut g = GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((i, m)) = g.as_mut().filter(|(i, _)| i.state == InviteState::Armed && i.exe.eq_ignore_ascii_case(game)) else { return };
+            let Some((i, m, p, t)) = g.as_mut().filter(|(i, _, _, _)| i.state == InviteState::Armed && i.exe.eq_ignore_ascii_case(game)) else { return };
             i.state = InviteState::Creating;
-            *m
+            (*m, *p, *t)
         };
         let window = self.fg_info().filter(|(_, _, e)| e.eq_ignore_ascii_case(game)).map(|(h, _, _)| procs::window_pid(h));
         let res = match window {
             None => Err("Janela do jogo não encontrada".to_string()),
             Some(pid) => match self.link_share_mode(ShareMode::Game, pid) {
                 Outcome::Failed(_, reason) => Err(reason),
-                _ => crate::pages::share::create_invite(self, minutes).ok_or_else(|| "não deu para criar o convite".to_string()),
+                _ => crate::pages::share::create_invite_quiet_ex(self, minutes, perms, temporary).ok_or_else(|| "não deu para criar o convite".to_string()),
             },
         };
         let game = game.to_string();
         match res {
             Err(reason) => invite_done(&game, Reply::ShareInviteFailed { reason }),
             Ok((log, pid)) => {
-                self.toast.info("Convite do Compartilhar tela criado pelo Prisma Launcher");
                 std::thread::spawn(move || invite_done(&game, wait_invite(&log, INVITE_WAIT, || crate::sys::procs::is_alive(pid))));
             }
         }
@@ -1504,7 +1575,7 @@ mod tests {
             Request::ShareAsk { name: String::new(), perms: 0, code: None },
             Request::Options { exe: String::new(), pid: 0 },
             Request::SetOption { exe: String::new(), pid: 0, option: OptionValue::Optimize(true) },
-            Request::ShareInviteForGame { exe: String::new(), minutes: None, to: None },
+            Request::ShareInviteForGame { exe: String::new(), minutes: None, to: None, perms: None, temporary: None },
             Request::ShareInviteCancel { exe: String::new() },
             Request::Games { games: Vec::new(), first: true },
             Request::SetOption { exe: String::new(), pid: 0, option: OptionValue::HdrMode(HdrMode::Prisma) },
@@ -1525,7 +1596,7 @@ mod tests {
             assert_eq!(wait_of(r), Wait::Answer, "{r:?}");
             assert!(matches!(timeout_reply(Wait::Answer), Some(Reply::Failed { code, .. }) if code == "busy"));
         }
-        assert_eq!(wait_of(&Request::ShareInvite { minutes: Some(5) }), Wait::Invite);
+        assert_eq!(wait_of(&Request::ShareInvite { minutes: Some(5), perms: None, temporary: None }), Wait::Invite);
         assert_eq!(wait_of(&Request::CaptureDirs), Wait::Dirs);
         assert_eq!(wait_of(&Request::SaveReplay), Wait::Nothing);
         assert_eq!(wait_of(&Request::GameStopped { pid: 1 }), Wait::Nothing);

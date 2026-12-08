@@ -18,10 +18,14 @@ pub enum Request {
     OpenPage {
         page: Page,
     },
-    /// `minutes` só com a capacidade `share_invite.minutes`; sem ele, a validade da página.
+    /// `minutes` só com `share_invite.minutes`; `perms` e `temporary` com `share_invite.perms`.
     ShareInvite {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        perms: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temporary: Option<bool>,
     },
     SaveReplay,
     CaptureDirs,
@@ -142,12 +146,22 @@ pub enum Request {
         /// Reservado: amigo que vai receber o link (chat). Hoje é ignorado.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        perms: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temporary: Option<bool>,
     },
     /// Desarma o convite do jogo `exe`; vazio desarma qualquer um. Responde `Done`. Um convite já
     /// criado continua valendo (a página Compartilhar tela o revoga).
     ShareInviteCancel {
         #[serde(default)]
         exe: String,
+    },
+    /// Revoga convites e acessos temporários de transmissão (`share.temp`). Responde `Done`.
+    ShareRevokeTemp,
+    /// Entra direto numa transmissão pelo link/código (`share.join`). Responde `Done` ou `Failed`.
+    ShareJoin {
+        link: String,
     },
     /// Abre o jogo `exe` (caminho do .exe) com `args` pelo Prisma, quando a escolha dele na aba HDR é
     /// o HDR do Prisma (`launch.hdr`): o Prisma precisa entrar antes do jogo criar a imagem. Responde
@@ -277,6 +291,27 @@ pub enum Request {
     /// Cancela uma transferência ativa (`files`). Responde `Ok` ou `Error`.
     FilesCancel {
         transfer_id: u64,
+    },
+    /// Identidade e endereços P2P deste PC para arquivos (`files.share`). Responde `FilesIdentity`.
+    FilesIdentity,
+    /// Compartilha caminhos para pares específicos (ou todos autorizados se `allow_peers` vazio).
+    FilesAddTargeted {
+        paths: Vec<String>,
+        #[serde(default)]
+        allow_peers: Vec<String>,
+        #[serde(default)]
+        exclusive: bool,
+    },
+    /// Baixa item de um par remoto (aprendendo `files_id` e `addrs` se não pareado).
+    FilesDownloadFrom {
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        addrs: Vec<String>,
+        share_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dest: Option<String>,
     },
     #[serde(other)]
     Unknown,
@@ -948,6 +983,22 @@ pub enum Reply {
     },
     /// Aviso, sem pedido (só depois de `Request::Watch`): estado de arquivos P2P mudou.
     FilesChanged,
+    /// Identidade P2P de arquivos deste PC (`files.share`).
+    FilesIdentity {
+        main_id: String,
+        files_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        addrs: Vec<String>,
+    },
+    /// Itens adicionados por `FilesAddTargeted` (`files.share`).
+    FilesAdded {
+        main_id: String,
+        files_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        addrs: Vec<String>,
+        #[serde(default)]
+        items: Vec<FileItem>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -1120,13 +1171,15 @@ mod tests {
     #[test]
     fn old_share_invite_still_parses() {
         let r: Request = serde_json::from_str(r#"{"type":"share_invite"}"#).unwrap();
-        assert_eq!(r, Request::ShareInvite { minutes: None });
+        assert_eq!(r, Request::ShareInvite { minutes: None, perms: None, temporary: None });
         assert_eq!(
-            serde_json::to_string(&Request::ShareInvite { minutes: None }).unwrap(),
+            serde_json::to_string(&Request::ShareInvite { minutes: None, perms: None, temporary: None }).unwrap(),
             r#"{"type":"share_invite"}"#
         );
         let r: Request = serde_json::from_str(r#"{"type":"share_invite","minutes":30}"#).unwrap();
-        assert_eq!(r, Request::ShareInvite { minutes: Some(30) });
+        assert_eq!(r, Request::ShareInvite { minutes: Some(30), perms: None, temporary: None });
+        let rt: Request = serde_json::from_str(r#"{"type":"share_invite","minutes":10,"perms":3,"temporary":true}"#).unwrap();
+        assert_eq!(rt, Request::ShareInvite { minutes: Some(10), perms: Some(3), temporary: Some(true) });
     }
 
     #[test]
@@ -1233,8 +1286,8 @@ mod tests {
             (Request::SetOption { exe: "g.exe".into(), pid: 0, option: OptionValue::EqProfile("FPS".into()) }, r#"{"type":"set_option","exe":"g.exe","pid":0,"option":{"eq_profile":"FPS"}}"#),
             (Request::SetOption { exe: "g.exe".into(), pid: 7, option: OptionValue::ShareMode(ShareMode::Game) }, r#"{"type":"set_option","exe":"g.exe","pid":7,"option":{"share_mode":"game"}}"#),
             (Request::SetOption { exe: "g.exe".into(), pid: 0, option: OptionValue::Replay(replay) }, r#"{"type":"set_option","exe":"g.exe","pid":0,"option":{"replay":{"on":true,"secs":30,"target":"game","resolution":"1440p","hdr":false}}}"#),
-            (Request::ShareInviteForGame { exe: "g.exe".into(), minutes: None, to: None }, r#"{"type":"share_invite_for_game","exe":"g.exe"}"#),
-            (Request::ShareInviteForGame { exe: "g.exe".into(), minutes: Some(30), to: Some("ana".into()) }, r#"{"type":"share_invite_for_game","exe":"g.exe","minutes":30,"to":"ana"}"#),
+            (Request::ShareInviteForGame { exe: "g.exe".into(), minutes: None, to: None, perms: None, temporary: None }, r#"{"type":"share_invite_for_game","exe":"g.exe"}"#),
+            (Request::ShareInviteForGame { exe: "g.exe".into(), minutes: Some(30), to: Some("ana".into()), perms: None, temporary: None }, r#"{"type":"share_invite_for_game","exe":"g.exe","minutes":30,"to":"ana"}"#),
             (Request::ShareInviteCancel { exe: "g.exe".into() }, r#"{"type":"share_invite_cancel","exe":"g.exe"}"#),
             (
                 Request::LaunchGame { exe: "C:/g/g.exe".into(), args: vec!["-w".into()], working_dir: None },

@@ -129,6 +129,22 @@ pub mod cap {
     pub const SAVES_ASYNC: &str = "saves.async";
     /// Compartilhamento de arquivos P2P (`FilesStatus`, `FilesSetActive`, `FilesAdd`, `FilesRemove`, `FilesDownload`, `FilesCancel`).
     pub const FILES: &str = "files";
+    /// `ShareInvite` e `ShareInviteForGame` aceitam `perms` e `temporary`.
+    pub const SHARE_INVITE_PERMS: &str = "share_invite.perms";
+    /// `ShareRevokeTemp`: encerra convites e acessos temporários da sessão.
+    pub const SHARE_TEMP: &str = "share.temp";
+    /// `ShareJoin`: pareia (se preciso) e entra direto na transmissão pelo link/código.
+    pub const SHARE_JOIN: &str = "share.join";
+    /// Arquivos direcionados a pares da conversa (`FilesIdentity`, `FilesAddTargeted`, `FilesDownloadFrom`).
+    pub const FILES_SHARE: &str = "files.share";
+}
+
+/// Bits de permissão para `ShareInvite::perms` e `ShareAsk::perms`.
+pub mod share_perms {
+    pub const SOUND: u8 = 1;
+    pub const PAD: u8 = 2;
+    pub const WATCH: u8 = SOUND;
+    pub const PLAY: u8 = SOUND | PAD;
 }
 
 /// Códigos estáveis de `Reply::Failed`.

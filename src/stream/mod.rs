@@ -914,6 +914,10 @@ pub fn run_args() -> bool {
                 net::pair(v);
                 return true;
             }
+            if let Some(v) = a.strip_prefix("--stream-join=") {
+                net::join_invite(v);
+                return true;
+            }
             if let Some(v) = a.strip_prefix("--stream-connect=") {
                 net::connect(v);
                 return true;

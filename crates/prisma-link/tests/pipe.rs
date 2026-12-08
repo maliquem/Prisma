@@ -205,7 +205,7 @@ fn reply_comes_back() {
         _ => None,
     });
     let mut c = connect(&name);
-    c.send(&Request::ShareInvite { minutes: None }).unwrap();
+    c.send(&Request::ShareInvite { minutes: None, perms: None, temporary: None }).unwrap();
     assert_eq!(
         c.recv().unwrap(),
         Reply::ShareInviteCode {
@@ -377,7 +377,7 @@ fn recv_timeout_gives_up_and_still_reads_replies() {
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     assert!(start.elapsed() >= Duration::from_millis(150));
     assert!(start.elapsed() < WAIT);
-    c.send(&Request::ShareInvite { minutes: None }).unwrap();
+    c.send(&Request::ShareInvite { minutes: None, perms: None, temporary: None }).unwrap();
     assert_eq!(
         c.recv_timeout(WAIT).unwrap(),
         Reply::ShareInviteFailed { reason: "x".into() }

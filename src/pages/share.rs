@@ -111,6 +111,8 @@ struct State {
     popup: bool,
     /// O último código que a janela já mostrou sozinha.
     seen: String,
+    /// Convite criado pelo Prisma Launcher: não abre `invite_sheet` sozinho no Prisma.
+    quiet_invite: bool,
     /// O código revogado antes de vencer.
     revoked: String,
     /// Código que chegou por link, esperando a resposta da pergunta.
@@ -422,22 +424,54 @@ pub(crate) fn invite_of(lines: &[String]) -> Option<Shown> {
 /// estiverem ligados, para o convite anterior e abre o novo. Devolve o registro do convite e o
 /// processo que o escreve. `minutes` troca a validade da página só neste convite (o
 /// `--stream-invite` limita de 1 a 60).
-pub fn create_invite(_app: &mut App, minutes: Option<u32>) -> Option<(PathBuf, u32)> {
+pub fn create_invite(app: &mut App, minutes: Option<u32>) -> Option<(PathBuf, u32)> {
+    create_invite_mode(app, minutes, false, None, false)
+}
+
+/// Igual a `create_invite`, sem abrir a janela do convite dentro do Prisma (usado pelo Launcher).
+pub fn create_invite_quiet(app: &mut App, minutes: Option<u32>) -> Option<(PathBuf, u32)> {
+    create_invite_mode(app, minutes, true, None, false)
+}
+
+pub fn create_invite_quiet_ex(app: &mut App, minutes: Option<u32>, perms: Option<u8>, temporary: bool) -> Option<(PathBuf, u32)> {
+    create_invite_mode(app, minutes, true, perms, temporary)
+}
+
+pub fn join_invite_ui(_app: &mut App, link: &str) -> bool {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.get_or_insert_with(test_setup);
+    stop(&mut st.pair);
+    st.pair = spawn(st, &[format!("--stream-join={link}")], "parear.log");
+    st.pair.is_some()
+}
+
+fn create_invite_mode(_app: &mut App, minutes: Option<u32>, quiet: bool, perms: Option<u8>, temporary: bool) -> Option<(PathBuf, u32)> {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(test_setup);
     let mut opts = st.opts.get_or_insert_with(Opts::load).clone();
     if let Some(m) = minutes {
         opts.invite_min = m;
     }
-    invite_in(st, &opts)
+    if let Some(p) = perms {
+        opts.invite = p;
+    }
+    invite_in(st, &opts, quiet, temporary)
 }
 
-fn invite_in(st: &mut State, opts: &Opts) -> Option<(PathBuf, u32)> {
+fn invite_in(st: &mut State, opts: &Opts, quiet: bool, temporary: bool) -> Option<(PathBuf, u32)> {
     if !stream::service::installed() && !st.host.as_mut().is_some_and(Proc::alive) {
         st.host = spawn(st, &["--stream-share".to_string()], "host.log");
     }
     stop(&mut st.invite);
-    st.invite = spawn(st, &[format!("--stream-invite={},{}", stream::perms_key(opts.invite), opts.invite_min)], "convite.log");
+    st.quiet_invite = quiet;
+    if quiet {
+        st.popup = false;
+    }
+    let mut arg = format!("--stream-invite={},{}", stream::perms_key(opts.invite), opts.invite_min);
+    if temporary {
+        arg.push_str(",temp");
+    }
+    st.invite = spawn(st, &[arg], "convite.log");
     st.revoked.clear();
     st.invite.as_ref().map(|p| (p.log.clone(), p.child.id()))
 }
@@ -1041,8 +1075,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let invite_lines = tail(&st.invite);
     let shown = invite_of(&invite_lines).or_else(|| st.test_invite.clone());
     if let Some(s) = &shown {
-        if s.code != st.seen {
-            st.seen = s.code.clone();
+        if should_open_invite(&s.code, &mut st.seen, st.quiet_invite) {
             st.popup = true;
         }
     }
@@ -1272,7 +1305,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     }
     // O convite vale para o host que estiver ligado; sem host, liga junto.
     if ui.button("sh-inv", rect(ix + bw + GAP, y, bw, 40.0), "Criar convite", true) {
-        invite_in(st, opts);
+        invite_in(st, opts, false, false);
     }
     y += 46.0;
     match shown {
@@ -2651,8 +2684,24 @@ pub fn shutdown() {
     files::shutdown();
 }
 
+fn should_open_invite(code: &str, seen: &mut String, quiet_invite: bool) -> bool {
+    if code == *seen {
+        return false;
+    }
+    *seen = code.to_string();
+    !quiet_invite
+}
+
 #[cfg(test)]
 mod net_seen_tests {
+    #[test]
+    fn quiet_invite_updates_seen_without_opening_popup() {
+        let mut seen = String::new();
+        assert!(!super::should_open_invite("ABCD-1234", &mut seen, true));
+        assert_eq!(seen, "ABCD-1234");
+        assert!(super::should_open_invite("EFGH-5678", &mut seen, false));
+        assert!(!super::should_open_invite("EFGH-5678", &mut seen, false));
+    }
     #[test]
     fn reads_rede_txt() {
         let opened = crate::i18n::tr("o roteador abriu a porta").into_owned();

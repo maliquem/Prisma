@@ -71,7 +71,7 @@ mod tests {
         for page in [Page::Meter, Page::Share, Page::GameProfile] {
             rt(Request::OpenPage { page });
         }
-        rt(Request::ShareInvite { minutes: None });
+        rt(Request::ShareInvite { minutes: None, perms: None, temporary: None });
         rt(Request::SaveReplay);
     }
 
@@ -94,8 +94,8 @@ mod tests {
     #[test]
     fn prefix_is_u32_le() {
         let mut buf = Vec::new();
-        write_frame(&mut buf, &Request::ShareInvite { minutes: None }).unwrap();
-        let json = serde_json::to_string(&Request::ShareInvite { minutes: None }).unwrap();
+        write_frame(&mut buf, &Request::ShareInvite { minutes: None, perms: None, temporary: None }).unwrap();
+        let json = serde_json::to_string(&Request::ShareInvite { minutes: None, perms: None, temporary: None }).unwrap();
         assert_eq!(&buf[..4], &(json.len() as u32).to_le_bytes());
         assert_eq!(&buf[4..], json.as_bytes());
     }

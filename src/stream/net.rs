@@ -186,18 +186,116 @@ fn moved_mark() -> PathBuf {
     user_dir().join("aparelhos-movidos.txt")
 }
 
-/// Os dois papéis. Com o serviço, cada arquivo vale só para o seu papel.
-pub(super) fn load() -> Vec<Device> {
+fn temp_devices_path_for(role: Role) -> PathBuf {
+    match role {
+        Role::Viewer => dir().join("aparelhos-temp.tsv"),
+        Role::Host => user_dir().join("aparelhos-temp-hosts.tsv"),
+    }
+}
+
+fn read_temp_file(path: &std::path::Path) -> Vec<(Device, u64)> {
+    let Ok(s) = std::fs::read_to_string(path) else { return Vec::new() };
+    let now = unix_now();
+    s.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            if l.is_empty() || l.starts_with('#') {
+                return None;
+            }
+            let mut f = l.split('\t');
+            let role = match f.next()? {
+                "assiste" => Role::Viewer,
+                "host" => Role::Host,
+                _ => return None,
+            };
+            let id = id_from_hex(f.next()?)?;
+            let perms = parse_perms(f.next()?).unwrap_or(SOUND);
+            let ask = f.next()? == "perguntar";
+            let name = clean_name(f.next()?);
+            let expires: u64 = f.next()?.parse().ok()?;
+            (expires > now).then_some((Device { role, id, name, perms, ask, macs: Vec::new(), nets: Vec::new() }, expires))
+        })
+        .collect()
+}
+
+/// Temporários da sessão atual (`Role::Viewer` em `dir()`, `Role::Host` em `user_dir()`).
+fn read_temp_list() -> Vec<(Device, u64)> {
+    let mut out = read_temp_file(&temp_devices_path_for(Role::Viewer));
+    let hosts_path = temp_devices_path_for(Role::Host);
+    if hosts_path != temp_devices_path_for(Role::Viewer) {
+        out.extend(read_temp_file(&hosts_path));
+    }
+    out
+}
+
+fn remember_temp(dev: Device, expires_at: u64) -> io::Result<()> {
+    let _lock = devices_lock(dev.role);
+    let path = temp_devices_path_for(dev.role);
+    let mut rows: Vec<(Device, u64)> = read_temp_file(&path)
+        .into_iter()
+        .filter(|(d, _)| !(d.role == dev.role && d.id == dev.id))
+        .collect();
+    rows.push((dev, expires_at));
+    let mut s = String::from("# Convidados temporários do Prisma\n");
+    for (d, exp) in rows {
+        s += &format!(
+            "{}\t{}\t{}\t{}\t{}\t{exp}\n",
+            if d.role == Role::Viewer { "assiste" } else { "host" },
+            hex(&d.id),
+            perms_key(d.perms),
+            if d.ask { "perguntar" } else { "confiar" },
+            d.name
+        );
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    crate::config::write_safe(&path, s)
+}
+
+pub fn revoke_temp_viewers() {
+    let _lock = devices_lock(Role::Viewer);
+    let temp = read_temp_file(&temp_devices_path_for(Role::Viewer));
+    let _ = std::fs::remove_file(temp_devices_path_for(Role::Viewer));
+    if let Ok(inv) = std::fs::read_to_string(invite_path()) {
+        if inv.lines().next().is_some_and(|l| l.split('\t').nth(3) == Some("temp")) {
+            let _ = revoke_invite();
+        }
+    }
+    for (d, _) in temp {
+        if d.role == Role::Viewer {
+            let _ = super::host::ask_room(&format!("desconectar {}", hex(&d.id)));
+        }
+    }
+}
+
+/// Apenas os aparelhos permanentes (`aparelhos.tsv`), sem misturar convidados temporários.
+fn load_permanent() -> Vec<Device> {
     let (shared, mine) = (devices_path(Role::Viewer), devices_path(Role::Host));
     if shared == mine {
-        return read_list(&shared);
+        read_list(&shared)
+    } else {
+        let migrate = !moved_mark().exists();
+        let (list, extra) = join_lists(read_list(&shared), read_list(&mine), migrate);
+        if migrate {
+            let own: Vec<Device> = read_list(&mine).into_iter().chain(extra).collect();
+            if write_list(&mine, &own).is_ok() {
+                let _ = std::fs::write(moved_mark(), "");
+            }
+        }
+        list
     }
-    let migrate = !moved_mark().exists();
-    let (list, extra) = join_lists(read_list(&shared), read_list(&mine), migrate);
-    if migrate {
-        let own: Vec<Device> = read_list(&mine).into_iter().chain(extra).collect();
-        if write_list(&mine, &own).is_ok() {
-            let _ = std::fs::write(moved_mark(), "");
+}
+
+/// Os dois papéis (permanentes + temporários válidos da sessão). Com o serviço, cada arquivo vale só para o seu papel.
+pub(super) fn load() -> Vec<Device> {
+    let mut list = load_permanent();
+    for (t, _) in read_temp_list() {
+        if let Some(existing) = list.iter_mut().find(|d| d.role == t.role && d.id == t.id) {
+            existing.perms = t.perms;
+            existing.ask = t.ask;
+        } else {
+            list.push(t);
         }
     }
     list
@@ -283,7 +381,7 @@ fn devices_lock(role: Role) -> Option<std::fs::File> {
 fn remember(dev: Device) -> io::Result<()> {
     let role = dev.role;
     let _lock = devices_lock(role);
-    let mut list = load();
+    let mut list = load_permanent();
     list.retain(|d| !(d.role == dev.role && d.id == dev.id));
     list.push(dev);
     save(&list, role)
@@ -310,6 +408,8 @@ struct Invite {
     used: bool,
     /// Permissões de quem parear com este convite.
     perms: u8,
+    /// Convite temporário de sessão: permite vários amigos e autoriza sem pareamento permanente.
+    temporary: bool,
 }
 
 /// Convite do serviço, num arquivo: segredo, permissões e validade (segundos desde 1970).
@@ -327,7 +427,8 @@ fn load_invite_file() -> Option<Invite> {
     let secret: [u8; 16] = data_encoding::HEXLOWER_PERMISSIVE.decode(f.next()?.as_bytes()).ok()?.try_into().ok()?;
     let perms = parse_perms(f.next()?)?;
     let until = f.next()?.parse::<u64>().ok()?;
-    Some(Invite { secret, until, tries: Vec::new(), used: false, perms })
+    let temporary = f.next().is_some_and(|v| v.trim() == "temp");
+    Some(Invite { secret, until, tries: Vec::new(), used: false, perms, temporary })
 }
 
 /// Quanto um convite da página pode valer, em minutos.
@@ -351,6 +452,10 @@ pub fn revoke_invite() -> std::io::Result<()> {
 /// `--stream-invite`: um convite novo vai para o arquivo que o host lê no pedido de pareamento (o
 /// do serviço, ou o da página na pasta deste usuário), e o código curto vai para os relés.
 pub fn make_invite(perms: u8, minutes: u32) {
+    make_invite_ex(perms, minutes, false);
+}
+
+pub fn make_invite_ex(perms: u8, minutes: u32, temporary: bool) {
     let sk = match identity() {
         Ok(k) => k,
         Err(e) => return eprintln!("{e}"),
@@ -360,7 +465,8 @@ pub fn make_invite(perms: u8, minutes: u32) {
     let secret = code::secret(&root);
     let minutes = minutes.clamp(1, 60);
     let until = unix_now() + minutes as u64 * 60;
-    let line = format!("{}\t{}\t{}\n", data_encoding::HEXLOWER.encode(&secret), perms_key(perms), until);
+    let suffix = if temporary { "\ttemp" } else { "" };
+    let line = format!("{}\t{}\t{}{suffix}\n", data_encoding::HEXLOWER.encode(&secret), perms_key(perms), until);
     if let Err(e) = crate::config::write_safe(&invite_path(), line) {
         return eprintln!("não deu para gravar o convite: {e}");
     }
@@ -784,25 +890,44 @@ async fn pair_host(conn: Connection, me: EndpointId, invite: Arc<Mutex<Invite>>)
         }
         let (secret, name) = msg.split_at(16);
         let name = clean_name(&String::from_utf8_lossy(name));
-        let perms = invite.lock().unwrap().perms;
-        if !invite.lock().unwrap().check(secret, who) {
+        let check = {
+            let mut g = invite.lock().unwrap();
+            g.check(secret, who).then_some((g.perms, g.temporary))
+        };
+        let Some((perms, temporary)) = check else {
             eprintln!("pedido de pareamento de «{name}» recusado: convite errado, usado ou vencido");
             let _ = send.write_all(&[0]).await;
             let _ = send.finish();
             return None;
-        }
-        let code = sas(&me, &who, secret);
-        eprintln!("«{name}» quer parear. Código de confirmação: {code}");
-        let n2 = name.clone();
-        let answer = tokio::task::spawn_blocking(move || approve_pair(&n2, &code, perms)).await.ok()?;
+        };
+        let answer = if temporary {
+            Some(false)
+        } else {
+            let code = sas(&me, &who, secret);
+            eprintln!("«{name}» quer parear. Código de confirmação: {code}");
+            let n2 = name.clone();
+            tokio::task::spawn_blocking(move || approve_pair(&n2, &code, perms)).await.ok()?
+        };
         let mut reply = vec![answer.is_some() as u8];
         if let Some(ask) = answer {
-            invite.lock().unwrap().used = true;
-            // O convite do serviço vale uma vez.
-            let _ = std::fs::remove_file(invite_path());
-            match remember(Device { role: Role::Viewer, id: who, name: name.clone(), perms, ask, macs: Vec::new(), nets: Vec::new() }) {
-                Ok(()) => eprintln!("pareado com «{name}»"),
-                Err(e) => eprintln!("pareou, mas não deu para guardar: {e}"),
+            let dev = Device { role: Role::Viewer, id: who, name: name.clone(), perms, ask, macs: Vec::new(), nets: Vec::new() };
+            if temporary {
+                // Convite temporário de grupo/voz vale para vários amigos e expira ao fim da sessão.
+                if let Err(e) = remember_temp(dev, unix_now() + 6 * 3600) {
+                    eprintln!("não deu para guardar acesso temporário: {e}");
+                    let _ = send.write_all(&[0]).await;
+                    let _ = send.finish();
+                    return None;
+                }
+                eprintln!("acesso temporário concedido a «{name}» ({})", perms_text(perms));
+            } else {
+                invite.lock().unwrap().used = true;
+                // O convite do serviço vale uma vez.
+                let _ = std::fs::remove_file(invite_path());
+                match remember(dev) {
+                    Ok(()) => eprintln!("pareado com «{name}»"),
+                    Err(e) => eprintln!("pareou, mas não deu para guardar: {e}"),
+                }
             }
             reply.extend_from_slice(my_name().as_bytes());
         } else {
@@ -968,7 +1093,7 @@ async fn accept_loop(ep: Endpoint, invite: Arc<Mutex<Invite>>, tx: mpsc::Sender<
                 // Um convite revogado chega com a mesma chave e a validade zerada.
                 if let Some(i) = load_invite_file() {
                     let mut cur = invite.lock().unwrap();
-                    if cur.secret != i.secret || cur.until != i.until {
+                    if cur.secret != i.secret || cur.until != i.until || cur.perms != i.perms || cur.temporary != i.temporary {
                         *cur = i;
                     }
                 }
@@ -1063,7 +1188,7 @@ fn host_with(invite_perms: Option<u8>, service: bool) {
     let root = code::stretch(&code::normalize(&shown).unwrap_or_default());
     let secret = if invite_perms.is_some() { code::secret(&root) } else { random::<16>() };
     // Sem convite na partida, ele começa usado: só vale o do arquivo.
-    let invite = Arc::new(Mutex::new(Invite { secret, until: unix_now() + INVITE_TTL.as_secs(), tries: Vec::new(), used: invite_perms.is_none(), perms: invite_perms.unwrap_or(SOUND) }));
+    let invite = Arc::new(Mutex::new(Invite { secret, until: unix_now() + INVITE_TTL.as_secs(), tries: Vec::new(), used: invite_perms.is_none(), perms: invite_perms.unwrap_or(SOUND), temporary: false }));
     match invite_perms {
         Some(perms) => {
             // O convite da partida é o mais novo: um da página que sobrou no arquivo não o troca.
@@ -1169,6 +1294,47 @@ async fn ask_pair(ep: &Endpoint, addr: EndpointAddr, secret: &[u8; 16]) -> std::
     match reply.split_first() {
         Some((1, name)) => Ok(clean_name(&String::from_utf8_lossy(name))),
         _ => Err("o outro PC recusou, ou o convite venceu".to_string()),
+    }
+}
+
+/// Pareia pelo código/link (guardando como temporário se ainda não pareado) e já abre a tela assistindo.
+pub fn join_invite(text: &str) {
+    eprintln!("{NOTICE}");
+    let (host, secret): (EndpointAddr, _) = if let Some(raw) = code::normalize(text) {
+        let root = code::stretch(&raw);
+        match rt().block_on(code::resolve(&root)) {
+            Ok(addr) => (addr, code::secret(&root)),
+            Err(e) => return eprintln!("não achei o código ({e})"),
+        }
+    } else if let Some(x) = parse_invite(text) {
+        x
+    } else {
+        return eprintln!("convite inválido");
+    };
+    let sk = match identity() {
+        Ok(k) => k,
+        Err(e) => return eprintln!("{e}"),
+    };
+    let host_id = host.id;
+    let r: std::result::Result<(), String> = rt().block_on(async {
+        let ep = endpoint(sk.clone(), Vec::new(), false, super::route::Picker::viewer(Vec::new())).await?;
+        let name = ask_pair(&ep, host, &secret).await?;
+        if !load().iter().any(|d| d.role == Role::Host && d.id == host_id) {
+            let _ = remember_temp(
+                Device { role: Role::Host, id: host_id, name, perms: 0, ask: false, macs: Vec::new(), nets: Vec::new() },
+                unix_now() + 6 * 3600,
+            );
+        }
+        if let Some(Some(info)) = ask_presence(&ep, &sk, host_id, &[]).await {
+            set_wol(host_id, &info);
+            super::files::remember_presence_files_id(host_id, &info);
+        }
+        ep.close().await;
+        Ok(())
+    });
+    match r {
+        Ok(()) => with_host_impl(&hex(&host_id), true, |link, _| view::open(link, None, None)),
+        Err(e) => eprintln!("não foi possível entrar na transmissão: {e}"),
     }
 }
 
@@ -1340,7 +1506,7 @@ fn set_wol(id: EndpointId, info: &[u8]) {
         return;
     }
     let _lock = devices_lock(Role::Host);
-    let mut list = load();
+    let mut list = load_permanent();
     let mut changed = false;
     for d in list.iter_mut().filter(|d| d.role == Role::Host && d.id == id && (d.macs != macs || d.nets != nets)) {
         (d.macs, d.nets, changed) = (macs.clone(), nets.clone(), true);
@@ -1523,7 +1689,7 @@ pub fn allow(arg: &str) {
         return eprintln!("permissão desconhecida: «{value}» (use total, jogar, teclado-mouse, ver, video, ou uma lista de som, controle, teclado, mouse)");
     };
     let _lock = devices_lock(Role::Viewer);
-    let mut list = load();
+    let mut list = load_permanent();
     let Some(dev) = find(&list, Role::Viewer, key) else {
         return eprintln!("nenhum aparelho que assiste com o nome «{key}» (veja --stream-devices)");
     };
@@ -1556,7 +1722,7 @@ pub fn device_rows() -> Vec<DeviceRow> {
 /// Muda permissões e confiança de um aparelho que assiste a este PC.
 pub fn set_device(id: &str, perms: u8, ask: bool) -> io::Result<()> {
     let _lock = devices_lock(Role::Viewer);
-    let mut list = load();
+    let mut list = load_permanent();
     for d in list.iter_mut().filter(|d| d.role == Role::Viewer && hex(&d.id) == id) {
         d.perms = perms;
         d.ask = ask;
@@ -1567,7 +1733,7 @@ pub fn set_device(id: &str, perms: u8, ask: bool) -> io::Result<()> {
 pub fn forget_device(viewer: bool, id: &str) -> io::Result<()> {
     let role = if viewer { Role::Viewer } else { Role::Host };
     let _lock = devices_lock(role);
-    let mut list = load();
+    let mut list = load_permanent();
     list.retain(|d| !(d.role == role && hex(&d.id) == id));
     save(&list, role)
 }
@@ -1583,7 +1749,7 @@ pub fn forget(key: &str) {
     // Um papel de cada vez: com o serviço, cada um tem o seu arquivo (e a sua trava).
     for role in [Role::Viewer, Role::Host] {
         let _lock = devices_lock(role);
-        let mut list = load();
+        let mut list = load_permanent();
         let Some(dev) = find(&list, role, key) else { continue };
         found = true;
         list.retain(|d| !(d.role == role && d.id == dev.id));
@@ -1668,7 +1834,7 @@ mod tests {
     #[test]
     fn invite_limits() {
         let (a, b) = (SecretKey::from_bytes(&[1; 32]).public(), SecretKey::from_bytes(&[2; 32]).public());
-        let new = |until| Invite { secret: [5; 16], until, tries: Vec::new(), used: false, perms: SOUND };
+        let new = |until| Invite { secret: [5; 16], until, tries: Vec::new(), used: false, perms: SOUND, temporary: false };
         let mut inv = new(unix_now() + 600);
         for _ in 0..4 {
             assert!(!inv.check(&[6; 16], a));
@@ -1750,7 +1916,7 @@ mod tests {
         let r = rt().block_on(async {
             let a = Endpoint::builder(presets::Minimal).relay_mode(iroh::RelayMode::Disabled).alpns(vec![ALPN_PAIR.to_vec()]).bind().await.unwrap();
             let b = Endpoint::builder(presets::Minimal).relay_mode(iroh::RelayMode::Disabled).bind().await.unwrap();
-            let invite = Arc::new(Mutex::new(Invite { secret: [1; 16], until: unix_now() + 600, tries: Vec::new(), used: false, perms: SOUND }));
+            let invite = Arc::new(Mutex::new(Invite { secret: [1; 16], until: unix_now() + 600, tries: Vec::new(), used: false, perms: SOUND, temporary: false }));
             let (a2, inv2) = (a.clone(), invite.clone());
             let host = tokio::spawn(async move {
                 let conn = a2.accept().await.unwrap().accept().unwrap().await.unwrap();

@@ -63,16 +63,16 @@ pub fn run_args(a: &str) -> bool {
                 let _ = std::fs::write(dir.with_extension("resultado.txt"), format!("{r:?}"));
                 return true;
             }
-            // `--stream-invite=permissões[,minutos]`.
+            // `--stream-invite=permissões[,minutos[,temp]]`.
             if a == "--stream-invite" || a.starts_with("--stream-invite=") {
                 let v = a.strip_prefix("--stream-invite=").unwrap_or("ver");
-                let (v, minutes) = match v.split_once(',') {
-                    Some((p, m)) => (p, m.trim().parse().unwrap_or(10)),
-                    None => (v, 10),
-                };
-                match super::parse_perms(v) {
-                    Some(p) => super::net::make_invite(p, minutes),
-                    None => eprintln!("permissão desconhecida: «{v}»"),
+                let mut parts = v.split(',');
+                let perms_s = parts.next().unwrap_or("ver");
+                let minutes = parts.next().and_then(|m| m.trim().parse().ok()).unwrap_or(10);
+                let temporary = parts.next().is_some_and(|t| t.trim() == "temp");
+                match super::parse_perms(perms_s) {
+                    Some(p) => super::net::make_invite_ex(p, minutes, temporary),
+                    None => eprintln!("permissão desconhecida: «{perms_s}»"),
                 }
                 return true;
             }
