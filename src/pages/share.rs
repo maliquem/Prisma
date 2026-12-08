@@ -1125,6 +1125,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         if new_opts.save().is_err() {
             app.toast.info("Não deu para salvar. Com o serviço, abra o Prisma como administrador.");
         } else {
+            if new_opts.window != opts.window {
+                crate::link::options_changed("");
+            }
             st.opts = Some(new_opts);
         }
     }

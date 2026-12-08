@@ -1791,35 +1791,44 @@ fn refused(code: &str, reason: &str) -> Reply {
 
 const SAFE_SAVE_FRAME: usize = (prisma_link::MAX_FRAME as usize).saturating_sub(1024);
 
+fn shrink_save(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (len * 3 / 4).min(len - 1)
+}
+
 /// Garante que respostas com listas longas (`SaveSlots`, `SaveGames`, `SaveJob`) caibam em `MAX_FRAME`.
 fn fit_save_reply(reply: &mut Reply) {
     let fits = |r: &Reply| serde_json::to_vec(r).map(|v| v.len() <= SAFE_SAVE_FRAME).unwrap_or(false);
     while !fits(reply) {
         let shrunk = match reply {
             Reply::SaveSlots { slots } if !slots.is_empty() => {
-                slots.truncate(slots.len() / 2);
+                slots.truncate(shrink_save(slots.len()));
                 true
             }
             Reply::SaveGames { games, emulators } if !games.is_empty() || !emulators.is_empty() => {
                 if games.len() >= emulators.len() && !games.is_empty() {
-                    games.truncate(games.len() / 2);
+                    games.truncate(shrink_save(games.len()));
                 } else {
-                    emulators.truncate(emulators.len() / 2);
+                    emulators.truncate(shrink_save(emulators.len()));
                 }
                 true
             }
             Reply::SaveJob { state: SaveState::Done { slots: Some(slots), .. }, .. } if !slots.is_empty() => {
-                slots.truncate(slots.len() / 2);
+                slots.truncate(shrink_save(slots.len()));
                 true
             }
-            Reply::SaveJob { state: SaveState::Done { games: Some(games), emulators: Some(emulators), .. }, .. }
-                if !games.is_empty() || !emulators.is_empty() =>
-            {
-                if games.len() >= emulators.len() && !games.is_empty() {
-                    games.truncate(games.len() / 2);
-                } else {
-                    emulators.truncate(emulators.len() / 2);
-                }
+            Reply::SaveJob { state: SaveState::Done { games: Some(games), .. }, .. } if !games.is_empty() => {
+                games.truncate(shrink_save(games.len()));
+                true
+            }
+            Reply::SaveJob { state: SaveState::Done { emulators: Some(emulators), .. }, .. } if !emulators.is_empty() => {
+                emulators.truncate(shrink_save(emulators.len()));
+                true
+            }
+            Reply::SaveJob { state: SaveState::Done { steam_back, .. }, .. } if !steam_back.is_empty() => {
+                steam_back.truncate(shrink_save(steam_back.len()));
                 true
             }
             _ => false,
@@ -1837,7 +1846,7 @@ fn answer_async(
     status_fn: &mut dyn FnMut(u64) -> SaveState,
 ) -> Option<Reply> {
     let need_name = |name: &str| -> Option<Reply> {
-        if name.is_empty() {
+        if name.trim().is_empty() {
             return Some(refused(fail::INVALID, "jogo sem nome"));
         }
         (!logged_in).then(|| refused(fail::NO_LOGIN, "conecte a conta do Google na página Backup do Prisma"))
@@ -1912,7 +1921,7 @@ pub fn answer(req: &Request) -> Option<Reply> {
             }
         }
         Request::SaveConfig { target, on, keep, steam_mode, pc } => {
-            if target.as_ref().is_some_and(|t| t.name().is_empty()) {
+            if target.as_ref().is_some_and(|t| t.name().trim().is_empty()) {
                 return Some(refused(fail::INVALID, "jogo sem nome"));
             }
             let pc = match config_pc_req(target.as_ref(), pc.as_deref()) {
@@ -2610,11 +2619,13 @@ mod tests {
         let mut r1 = Reply::SaveSlots { slots: slots.clone() };
         fit_save_reply(&mut r1);
         assert!(serde_json::to_vec(&r1).unwrap().len() <= SAFE_SAVE_FRAME);
+        assert!(matches!(r1, Reply::SaveSlots { ref slots } if !slots.is_empty()));
 
         let games: Vec<String> = (0..3000).map(|i| format!("Jogo muito longo numero {i} com nome grande")).collect();
         let mut r2 = Reply::SaveGames { games: games.clone(), emulators: vec!["pcsx2".into()] };
         fit_save_reply(&mut r2);
         assert!(serde_json::to_vec(&r2).unwrap().len() <= SAFE_SAVE_FRAME);
+        assert!(matches!(r2, Reply::SaveGames { ref games, .. } if !games.is_empty()));
 
         let mut r3 = Reply::SaveJob {
             job: 1,

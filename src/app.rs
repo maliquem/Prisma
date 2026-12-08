@@ -1159,6 +1159,7 @@ pub fn start(background: bool) {
             audio::watch_default_output(hub.0 as isize);
             SetTimer(Some(hub), TIMER_ROOM, 1000, None);
             crate::link::set_backup_on(app.on(Page::Backup));
+            crate::link::set_hdr_on(app.on(Page::Hdr));
             if app.on(Page::Backup) {
                 crate::backup::start();
             }
@@ -2112,7 +2113,12 @@ impl App {
                 self.set_keyboard(false, None);
                 crate::sys::macros::stop_all();
             }
-            Page::Hdr if !on => self.hdr_menu.hide(),
+            Page::Hdr => {
+                crate::link::set_hdr_on(on);
+                if !on {
+                    self.hdr_menu.hide();
+                }
+            }
             Page::Share if on => share_start(),
             Page::Share => {
                 self.clear_file_notices();
@@ -3872,7 +3878,7 @@ impl App {
         let gap = self.meter.corner_gap(&self.cfg);
         // Uma pergunta nova toma o lugar da anterior: a anterior perde o canal e vale como recusa.
         self.share_ask = Some((tx, code.is_some()));
-        self.prompt.ask(title, body, buttons, gap, None, true);
+        self.prompt.ask(title, body, buttons, gap, Some(58_000), true);
         rx
     }
 
@@ -4025,13 +4031,13 @@ impl App {
         let fg = unsafe { GetForegroundWindow() };
         let fg_pid = if fg.is_invalid() { 0 } else { procs::window_pid(fg) };
         let fg_exe = (fg_pid != 0).then(|| procs::image_path(fg_pid).map(|p| procs::exe_name(&p))).flatten();
-        if let Some(exe) = fg_exe.as_deref() {
-            if self.on(Page::Fullscreen) {
-                self.full.follow(fg);
-            }
-            if fg_pid != self.fg_pid {
-                self.fg_pid = fg_pid;
-                self.fg_exe = exe.to_string();
+        if fg_exe.is_some() && self.on(Page::Fullscreen) {
+            self.full.follow(fg);
+        }
+        if fg_pid != self.fg_pid {
+            self.fg_pid = fg_pid;
+            self.fg_exe = fg_exe.clone().unwrap_or_default();
+            if let Some(exe) = fg_exe.as_deref() {
                 self.apply_profile(fg, exe);
             }
         }
@@ -4101,8 +4107,10 @@ impl App {
             Event::None => {}
         }
         #[cfg(feature = "stream")]
-        if self.on(Page::Share) && !fg_exe.is_empty() && crate::link::has_armed_invite() {
-            self.link_game_entered(&fg_exe);
+        if self.on(Page::Share) && crate::link::has_armed_invite() {
+            if let Some((_, _, exe)) = self.fg_info() {
+                self.link_game_entered(&exe);
+            }
         }
 
         let now = Instant::now();
@@ -4400,7 +4408,9 @@ impl App {
                 // O Windows leva até alguns segundos para trocar a tela: fora da janela.
                 std::thread::spawn(|| {
                     let ok = crate::sys::hdr::hdr_output().is_some_and(|(a, o, now)| crate::sys::hdr::set_hdr(a, o, !now));
-                    if !ok {
+                    if ok {
+                        crate::link::options_changed("");
+                    } else {
                         crate::sys::pads::emit(crate::sys::pads::Event::Notice { text: "O Windows não trocou o HDR".into() });
                     }
                 });

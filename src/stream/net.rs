@@ -268,21 +268,25 @@ pub fn revoke_temp_viewers() -> std::result::Result<(), String> {
     let _lock = devices_lock(Role::Viewer);
     let path = temp_devices_path_for(Role::Viewer);
     let temp = read_temp_file(&path);
-    if let Err(e) = std::fs::remove_file(&path) {
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(format!("não deu para remover convidados temporários: {e}"));
-        }
-    }
+    let mut first_err: Option<String> = None;
     if let Ok(inv) = std::fs::read_to_string(invite_path()) {
         if inv.lines().next().is_some_and(|l| l.split('\t').nth(3) == Some("temp")) {
-            revoke_invite().map_err(|e| format!("não deu para revogar convite temporário: {e}"))?;
+            if let Err(e) = revoke_invite() {
+                first_err.get_or_insert_with(|| format!("não deu para revogar convite temporário: {e}"));
+            }
         }
     }
-    let mut first_err: Option<String> = None;
     for (d, _) in temp {
         if d.role == Role::Viewer {
             if let Err(e) = super::host::ask_room(&format!("desconectar {}", hex(&d.id))) {
                 first_err.get_or_insert_with(|| format!("não deu para desconectar convidado temporário: {e}"));
+            }
+        }
+    }
+    if first_err.is_none() {
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(format!("não deu para remover convidados temporários: {e}"));
             }
         }
     }

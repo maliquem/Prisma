@@ -277,7 +277,10 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
                 _ => eq::save(&g, &name, &st.imported.take().unwrap_or_default()),
             };
             match r {
-                Ok(()) => choose(st, app, &name),
+                Ok(()) => {
+                    choose(st, app, &name);
+                    crate::link::options_changed("");
+                }
                 Err(e) => {
                     app.log(&format!("equalizador: {e}"));
                     app.toast.info("Não consegui gravar o perfil do equalizador");
@@ -329,6 +332,7 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
                 k.eq.clear();
             }
             choose(st, app, "");
+            crate::link::options_changed("");
         }
     }
     st.naming = new_naming;

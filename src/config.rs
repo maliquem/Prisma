@@ -876,6 +876,12 @@ fn changed_global(text: &str) -> bool {
     old.is_some_and(|prev| prev != new)
 }
 
+fn init_baseline(c: &Config) {
+    let text = c.text();
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(game_lines(&text));
+    *SAVED_GLOBAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(global_lines(&text));
+}
+
 /// As linhas de `GAME_KEYS`, juntas pelo exe (o primeiro campo).
 fn game_lines(text: &str) -> GameLines {
     let mut m = GameLines::new();
@@ -950,7 +956,10 @@ impl Config {
         let mut c = Config::default();
         let text = match read_text(&config_path()) {
             Ok(Some(t)) => t,
-            Ok(None) => return c,
+            Ok(None) => {
+                init_baseline(&c);
+                return c;
+            }
             Err(e) => {
                 log(&format!("o config.ini não abriu ({e}): configurações de fábrica nesta sessão, sem gravar por cima"));
                 (c.first_run, c.welcome, c.keep_file) = (false, false, true);
@@ -973,7 +982,7 @@ impl Config {
                 c.fs_apps.push(FsApp { exe: p.exe.clone(), path: String::new(), auto: true, kind: 0 });
             }
         }
-        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(game_lines(&c.text()));
+        init_baseline(&c);
         c
     }
 
@@ -1841,11 +1850,11 @@ mod tests {
     #[test]
     fn global_keys_trigger_change_detection() {
         let mut c = Config::default();
-        let t1 = c.text();
-        assert!(!global_lines(&t1).is_empty());
+        init_baseline(&c);
+        assert!(!changed_global(&c.text()));
         c.replay_on = !c.replay_on;
         c.meter_hdr = 2;
-        let t2 = c.text();
-        assert_ne!(global_lines(&t1), global_lines(&t2));
+        assert!(changed_global(&c.text()));
+        assert!(!changed_global(&c.text()));
     }
 }

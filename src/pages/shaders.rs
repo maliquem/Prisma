@@ -418,8 +418,10 @@ pub fn tick(app: &mut App) {
             let path = path.clone();
             if s.save_at.is_none() && mtime(&path) != s.mtime {
                 if let Ok(p) = Profile::load(&path) {
+                    let exe = exe_of(&p);
                     s.profiles[s.sel].1 = p;
                     s.mtime = mtime(&path);
+                    crate::link::options_changed(&exe);
                 }
             }
         }
@@ -615,21 +617,22 @@ fn presets(lib: Vec<String>) -> impl Iterator<Item = String> {
 /// A biblioteca lida há pouco: o launcher pergunta o tempo todo e a pasta tem milhares de arquivos.
 static LIB_SCAN: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
 
+fn lib_cached() -> Vec<String> {
+    let mut g = LIB_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    match &*g {
+        Some((at, v)) if at.elapsed().as_secs() < 30 => v.clone(),
+        _ => {
+            let v = scan(&sp::lib_dir());
+            *g = Some((Instant::now(), v.clone()));
+            v
+        }
+    }
+}
+
 /// `presets` para o `Reply::Options`, só até onde cabe no quadro do pipe (`MAX_FRAME` é de 64 KB).
 /// shortcut: o que passa do limite não aparece no launcher; a página Shaders mostra todos.
 pub fn offered() -> Vec<String> {
-    let lib = {
-        let mut g = LIB_SCAN.lock().unwrap_or_else(|e| e.into_inner());
-        match &*g {
-            Some((at, v)) if at.elapsed().as_secs() < 30 => v.clone(),
-            _ => {
-                let v = scan(&sp::lib_dir());
-                *g = Some((Instant::now(), v.clone()));
-                v
-            }
-        }
-    };
-    fit(presets(lib), 40_000)
+    fit(presets(lib_cached()), 40_000)
 }
 
 fn fit(list: impl Iterator<Item = String>, budget: usize) -> Vec<String> {
@@ -644,7 +647,7 @@ fn fit(list: impl Iterator<Item = String>, budget: usize) -> Vec<String> {
 
 /// O arquivo do preset `name`, se é um dos de `presets` (o launcher não escolhe caminho).
 pub fn preset_file(name: &str) -> Option<PathBuf> {
-    presets(scan(&sp::lib_dir())).any(|p| p == name).then(|| name.strip_prefix("..\\").map_or_else(|| sp::lib_dir().join(name), |m| sp::root().join(m)))
+    presets(lib_cached()).any(|p| p == name).then(|| name.strip_prefix("..\\").map_or_else(|| sp::lib_dir().join(name), |m| sp::root().join(m)))
 }
 
 /// O preset do perfil na forma de `presets`: vazio sem passes ou com uma cadeia de vários.
@@ -709,6 +712,8 @@ fn export(app: &mut App, s: &mut St, name: &str) {
     match crate::shader::slangp(&p, &root) {
         Ok(text) if crate::config::write_safe(&to, &text).is_ok() => {
             s.lib = None;
+            *LIB_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            crate::link::options_changed("");
             app.toast.info(&crate::i18n::tr("Preset salvo em shaders\\{}").replace("{}", &to.file_name().unwrap_or_default().to_string_lossy()));
         }
         Ok(_) => app.toast.info("Não deu para gravar o preset"),

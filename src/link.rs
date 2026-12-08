@@ -157,44 +157,52 @@ fn invite_done(exe: &str, reply: Reply) {
 
 const SAFE_FRAME: usize = (prisma_link::MAX_FRAME as usize).saturating_sub(1024);
 
+fn shrink_step(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (len * 3 / 4).min(len - 1)
+}
+
 /// Garante que respostas com listas longas (`Options`, `FilesAdded`) caibam em `MAX_FRAME`.
 fn fit_reply(reply: &mut Reply) {
     let fits = |r: &Reply| serde_json::to_vec(r).map(|v| v.len() <= SAFE_FRAME).unwrap_or(false);
     while !fits(reply) {
         let shrunk = match reply {
             Reply::Options { shader_presets, eq_profiles, audio_out, audio_in, .. } => {
-                if !shader_presets.is_empty() {
-                    shader_presets.truncate(shader_presets.len() / 2);
-                    true
-                } else if !eq_profiles.is_empty() {
-                    eq_profiles.truncate(eq_profiles.len() / 2);
-                    true
-                } else {
-                    let mut trimmed = false;
-                    for d in audio_out.iter_mut().chain(audio_in.iter_mut()) {
-                        if d.name.len() > 80 {
-                            let mut end = 80;
-                            while end > 0 && !d.name.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            d.name.truncate(end);
-                            trimmed = true;
+                let mut trimmed = false;
+                for d in audio_out.iter_mut().chain(audio_in.iter_mut()) {
+                    if d.name.len() > 80 {
+                        let mut end = 80;
+                        while end > 0 && !d.name.is_char_boundary(end) {
+                            end -= 1;
                         }
-                    }
-                    if !trimmed && (!audio_out.is_empty() || !audio_in.is_empty()) {
-                        audio_out.truncate(audio_out.len() / 2);
-                        audio_in.truncate(audio_in.len() / 2);
+                        d.name.truncate(end);
                         trimmed = true;
                     }
-                    trimmed
+                }
+                if trimmed {
+                    true
+                } else if !shader_presets.is_empty() {
+                    shader_presets.truncate(shrink_step(shader_presets.len()));
+                    true
+                } else if !eq_profiles.is_empty() {
+                    eq_profiles.truncate(shrink_step(eq_profiles.len()));
+                    true
+                } else if !audio_out.is_empty() || !audio_in.is_empty() {
+                    audio_out.truncate(shrink_step(audio_out.len()));
+                    audio_in.truncate(shrink_step(audio_in.len()));
+                    true
+                } else {
+                    false
                 }
             }
             Reply::FilesAdded { items, addrs, .. } => {
                 if !items.is_empty() {
-                    items.truncate(items.len() / 2);
+                    items.truncate(shrink_step(items.len()));
                     true
                 } else if !addrs.is_empty() {
-                    addrs.truncate(addrs.len() / 2);
+                    addrs.truncate(shrink_step(addrs.len()));
                     true
                 } else {
                     false
@@ -266,10 +274,15 @@ static EVENTS: Mutex<Option<SyncSender<Reply>>> = Mutex::new(None);
 #[cfg(test)]
 static EVENTS_TEST: Mutex<()> = Mutex::new(());
 static BACKUP_ON: AtomicBool = AtomicBool::new(true);
+static HDR_ON: AtomicBool = AtomicBool::new(true);
 static LAUNCHER_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_backup_on(on: bool) {
     BACKUP_ON.store(on, Ordering::Relaxed);
+}
+
+pub fn set_hdr_on(on: bool) {
+    HDR_ON.store(on, Ordering::Relaxed);
 }
 
 pub fn launcher_connected() -> bool {
@@ -538,6 +551,16 @@ fn serve_on(name: String, hub: HWND, events: Receiver<Reply>, is_launcher: bool,
             }
             if let Some(r) = crate::backup::saves::answer(&req) {
                 return Some(r);
+            }
+            if let Request::Hdr { on } = req {
+                return Some(if !HDR_ON.load(Ordering::Relaxed) {
+                    Reply::Failed {
+                        code: code::DISABLED.into(),
+                        reason: crate::i18n::tr("Esta função está desligada no Prisma").into_owned(),
+                    }
+                } else {
+                    hdr_reply(on)
+                });
             }
             let wait = wait_of(&req);
             let (tx, rx) = sync_channel(1);
@@ -1161,18 +1184,32 @@ impl App {
     /// cria o convite. O código chega pelo registro, numa thread, e aparece no `Options`.
     #[cfg(feature = "stream")]
     pub fn link_game_entered(&mut self, game: &str) {
+        let Some((h, _, _)) = self.fg_info().filter(|(_, _, e)| e.eq_ignore_ascii_case(game)) else {
+            return;
+        };
         let (minutes, perms, temporary) = {
             let mut g = GAME_INVITE.lock().unwrap_or_else(|e| e.into_inner());
             let Some((i, m, p, t)) = g.as_mut().filter(|(i, _, _, _)| i.state == InviteState::Armed && i.exe.eq_ignore_ascii_case(game)) else { return };
             i.state = InviteState::Creating;
             (*m, *p, *t)
         };
-        let window = self.fg_info().filter(|(_, _, e)| e.eq_ignore_ascii_case(game)).map(|(h, _, _)| procs::window_pid(h));
-        let res = match window {
-            None => Err("Janela do jogo não encontrada".to_string()),
-            Some(pid) => match self.link_share_mode(ShareMode::Game, pid) {
-                Outcome::Failed(_, reason) => Err(reason),
-                _ => crate::pages::share::create_invite_quiet_ex(self, minutes, perms, temporary).ok_or_else(|| "não deu para criar o convite".to_string()),
+        options_changed(game);
+        let pid = procs::window_pid(h);
+        let prev_window = crate::stream::Opts::load().window;
+        let res = match self.link_share_mode(ShareMode::Game, pid) {
+            Outcome::Failed(_, reason) => Err(reason),
+            _ => match crate::pages::share::create_invite_quiet_ex(self, minutes, perms, temporary) {
+                Some(ok) => Ok(ok),
+                None => {
+                    let mut opts = crate::stream::Opts::load();
+                    if opts.window != prev_window {
+                        opts.window = prev_window;
+                        let _ = opts.save();
+                        crate::pages::share::reload_opts();
+                        options_changed("");
+                    }
+                    Err("não deu para criar o convite".to_string())
+                }
             },
         };
         let game = game.to_string();
@@ -1249,7 +1286,8 @@ impl App {
                 self.cfg.save();
             }
             OptionValue::Shaders(on) => {
-                let has = crate::shader_profile::path_for(std::path::Path::new(exe_path)).exists();
+                let prof_path = crate::shader_profile::path_for(std::path::Path::new(exe_path));
+                let has = prof_path.exists();
                 // Criar o perfil precisa do caminho inteiro, com `\` ou `/`; só o nome não basta.
                 let full = exe_path.contains(['\\', '/']);
                 // Sem perfil, desligar já é o que ele está.
@@ -1257,7 +1295,14 @@ impl App {
                     if !has && !full {
                         return fail(code::INVALID, "Falta o .exe do jogo");
                     }
-                    if on && full && crate::meter::anti_cheat(exe_path) {
+                    let check_exe = if full {
+                        Some(exe_path.to_string())
+                    } else {
+                        crate::shader_profile::Profile::load(&prof_path)
+                            .ok()
+                            .map(|p| p.exe.to_string_lossy().into_owned())
+                    };
+                    if on && check_exe.as_deref().is_some_and(crate::meter::anti_cheat) {
                         return fail(code::NOT_SUPPORTED, "Jogo com anti-cheat: o shader não entra nele");
                     }
                     if let Err(e) = crate::pages::shaders::edit_game(self, exe_path, on, |p| p.on = on) {
@@ -1266,7 +1311,8 @@ impl App {
                 }
             }
             OptionValue::ShaderPreset(name) => {
-                let has = crate::shader_profile::path_for(std::path::Path::new(exe_path)).exists();
+                let prof_path = crate::shader_profile::path_for(std::path::Path::new(exe_path));
+                let has = prof_path.exists();
                 // Criar o perfil precisa do caminho inteiro, com `\` ou `/`; só o nome não basta.
                 let full = exe_path.contains(['\\', '/']);
                 let file = match name.is_empty() {
@@ -1281,7 +1327,14 @@ impl App {
                     if !has && !full {
                         return fail(code::INVALID, "Falta o .exe do jogo");
                     }
-                    if file.is_some() && full && crate::meter::anti_cheat(exe_path) {
+                    let check_exe = if full {
+                        Some(exe_path.to_string())
+                    } else {
+                        crate::shader_profile::Profile::load(&prof_path)
+                            .ok()
+                            .map(|p| p.exe.to_string_lossy().into_owned())
+                    };
+                    if file.is_some() && check_exe.as_deref().is_some_and(crate::meter::anti_cheat) {
                         return fail(code::NOT_SUPPORTED, "Jogo com anti-cheat: o shader não entra nele");
                     }
                     let set = |p: &mut crate::shader_profile::Profile| {
