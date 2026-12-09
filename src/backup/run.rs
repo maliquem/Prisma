@@ -279,17 +279,36 @@ impl Engine {
         self.kick_one(id);
     }
 
-    /// O que uma rodada com `rules` faria agora (sem rede: pelo índice). Varre a pasta: segundos numa grande.
+    /// O que uma rodada com `rules` apagaria agora (sem rede e sem varrer a pasta inteira: só confere no disco os
+    /// caminhos já presentes no índice, O(|índice|)).
+    /// shortcut: sem varrer arquivos novos fora do índice, um renomeado ainda aparece como apagado aqui e só é
+    /// reconhecido como renomeado na rodada real (mais seguro para a confirmação).
     pub fn simulate(&self, id: u32, rules: plan::Rules) -> Option<Sim> {
-        let mut f = self.folders.lock().unwrap().iter().find(|f| f.id == id)?.clone();
-        f.rules = rules;
-        let w = self.load(f);
-        let mut p = self.replan(&w);
-        // Renomeado no PC não vai para a lixeira do Drive: troca de nome lá.
-        for (_, from, _) in matched(&w.ix.lock().unwrap(), &w.f, &p.moves) {
-            p.trash_drive.retain(|r| *r != from);
-            p.gets.retain(|g| g.rel != from);
-        }
+        let f = self.folders.lock().unwrap().iter().find(|f| f.id == id)?.clone();
+        let ix = Index::load(&self.idx_path(f.id));
+        let disk = if f.is_file {
+            scan::scan_file(&f.root, &f.name).map(|s| s.files)
+        } else if !f.root.is_dir() {
+            None
+        } else {
+            let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
+            let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| inside(rel, o));
+            let mut here = Vec::new();
+            for rel in ix.files.keys() {
+                if skip(rel) {
+                    continue;
+                }
+                if let Some((size, mtime)) = scan::stat_local(&f.local_path(rel)) {
+                    here.push(scan::Local { rel: rel.clone(), size, mtime });
+                }
+            }
+            // Se todos os arquivos do índice sumiram e há muitos, só considera ausente se a pasta estiver vazia.
+            if here.is_empty() && ix.files.len() >= plan::MANY && scan::has_any_file(&f.root, &skip) {
+                here.push(scan::Local { rel: String::new(), size: 0, mtime: 0 });
+            }
+            Some(here)
+        };
+        let p = plan::plan(&ix, disk.as_deref(), rules, &f.excl);
         Some(p.sim())
     }
 
@@ -1499,6 +1518,12 @@ mod tests {
         let held = e.waiting(1).unwrap();
         assert_eq!(held.trash_drive.len(), 3);
         assert_eq!(e.simulate(1, all).unwrap().trash_drive, held.trash_drive);
+        // Pasta ausente: simulate devolve lista vazia sem travar nem apagar nada.
+        let away = base.join("Pasta-fora");
+        std::fs::rename(&root, &away).unwrap();
+        let sim_ghost = e.simulate(1, all).unwrap();
+        assert!(sim_ghost.trash_drive.is_empty() && sim_ghost.trash_pc.is_empty());
+        std::fs::rename(&away, &root).unwrap();
         e.confirm(1, true);
         assert!(e.waiting(1).is_none());
         let s = e.round(Some(&fake), false, None);

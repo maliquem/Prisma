@@ -134,6 +134,62 @@ pub fn stat(p: &Path) -> Option<(u64, u64)> {
     m.is_file().then(|| (m.file_size(), m.last_write_time()))
 }
 
+/// Como `stat`, mas seguindo as mesmas regras de `scan_ex` (caminho longo, sem seguir link/junção
+/// nem contar arquivo só online).
+pub fn stat_local(p: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(long(p)).ok()?;
+    let attr = m.file_attributes();
+    let dir = attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let link = m.file_type().is_symlink() || (attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && dir);
+    let online = attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0;
+    (!dir && !link && !online).then(|| (m.file_size(), m.last_write_time()))
+}
+
+/// Diz se existe ao menos um arquivo regular não excluído em `root`, parando no primeiro encontrado.
+pub fn has_any_file(root: &Path, skip: &dyn Fn(&str) -> bool) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    let mut stack = vec![String::new()];
+    while let Some(dir) = stack.pop() {
+        let pat = HSTRING::from(long(&root.join(&dir).join("*")));
+        let mut d = WIN32_FIND_DATAW::default();
+        let Ok(h) = (unsafe { FindFirstFileExW(&pat, FindExInfoBasic, &mut d as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) }) else {
+            continue;
+        };
+        let mut found = false;
+        loop {
+            let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
+            let name = String::from_utf16_lossy(&d.cFileName[..len]);
+            let attr = d.dwFileAttributes;
+            let link = attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && matches!(d.dwReserved0, MOUNT_POINT | SYMLINK);
+            let online = attr & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0;
+            if name != "." && name != ".." && !link && !online {
+                let rel = if dir.is_empty() { name } else { format!("{dir}\\{name}") };
+                if !skip(&rel) {
+                    if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                        stack.push(rel);
+                    } else {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if unsafe { FindNextFileW(h, &mut d) }.is_err() {
+                break;
+            }
+        }
+        unsafe {
+            let _ = FindClose(h);
+        }
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
 /// Vigia `root` (com subpastas) e chama `changed` a cada lote de mudanças, enquanto `alive` disser sim.
 /// Pasta ausente: tenta de novo a cada minuto.
 /// shortcut: a thread de uma pasta tirada da lista só sai na próxima mudança nela (ou no próximo minuto, se
