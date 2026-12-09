@@ -812,7 +812,7 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         _ => 66.0,
     };
     let limit_h = if app.bk.ask_limit { 146.0 } else { 88.0 };
-    let base_h = if f.is_file { 330.0 } else { 510.0 + (f.excl.len() - backup_tree::unchecked(&f.excl)) as f32 * 30.0 };
+    let base_h = if f.is_file { 330.0 } else { 580.0 + (f.excl.len() - backup_tree::unchecked(&f.excl)) as f32 * 30.0 };
     ui.begin_scroll("bk-rules", area, base_h + limit_h + chips_h + fields);
     let mut y = area.y + 8.0;
     ui.c.text_raw(rect(x, y, w, 20.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
@@ -938,7 +938,15 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
             open_tree(app, f.id);
         }
         ui.c.text_raw(rect(x + 274.0, y, w - 274.0, 34.0), &backup_tree::count_text(&f.excl), 13.0, TEXT2, Align::Left, Weight::Regular);
-        y += 46.0;
+        y += 42.0;
+        let mut ign_build = f.ignore_build;
+        if ui.check("bk-ign-build", rect(x, y, w, 30.0), "Ignorar pastas de build, dependências e cache", &mut ign_build) {
+            backup::set_ignore_build(f.id, ign_build);
+            app.bk.stale();
+        }
+        y += 30.0;
+        ui.c.text_wrap(rect(x, y, w, 36.0), "node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.", 12.0, MUTED, Weight::Regular);
+        y += 40.0;
         ui.c.text(rect(x, y, w, 18.0), "Nomes de arquivo ou pasta; * e ? valem qualquer coisa.", 12.0, MUTED, Align::Left, Weight::Regular);
         y += 26.0;
         // As entradas com `\` são o que a árvore desmarcou: aqui ficam só os nomes.
@@ -1255,7 +1263,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
 pub fn test_fill(d: &mut Data, page: &str) {
     use crate::backup::{ComboResult, Recommendation};
 
-    let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now(), is_file: false };
+    let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now(), is_file: false, ignore_build: true };
     d.folders = if page == "backup-empty" {
         Vec::new()
     } else {
@@ -1263,7 +1271,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
             folder(1, "Documentos", r"C:\Users\a\Documents", Schedule::Weekly(0b0111110, 20 * 60 + 30)),
             folder(2, "Fotos da viagem com um nome bem comprido", r"D:\Fotos\Fotos da viagem com um nome bem comprido", Schedule::OnChange),
             folder(3, "Projetos", r"E:\Projetos", Schedule::Manual),
-            Folder { id: 4, root: r"C:\Users\a\Desktop\contrato-2026.pdf".into(), name: "contrato-2026.pdf".into(), rules: Rules::default(), excl: Vec::new(), sched: Schedule::OnChange, last: copylist::now(), is_file: true },
+            Folder { id: 4, root: r"C:\Users\a\Desktop\contrato-2026.pdf".into(), name: "contrato-2026.pdf".into(), rules: Rules::default(), excl: Vec::new(), sched: Schedule::OnChange, last: copylist::now(), is_file: true, ignore_build: false },
         ]
     };
     let tree = backup_tree::test_tree(page == "backup-tree-add", d.folders.first().map(|f| f.excl.clone()).unwrap_or_default());
@@ -1400,6 +1408,7 @@ mod tests {
             sched: Schedule::OnChange,
             last: 0,
             is_file,
+            ignore_build: !is_file,
         };
         let list = vec![
             f(1, r"C:\Users\Ana\Docs\Sub", false),

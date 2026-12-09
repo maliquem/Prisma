@@ -4045,3 +4045,5 @@ Pasta compartilhada	Carpeta compartida
 {} compartilhou o arquivo {}. Deseja baixar?	{} compartió el archivo {}. ¿Deseas descargarlo?
 {} compartilhou a pasta {}. Deseja baixar?	{} compartió la carpeta {}. ¿Deseas descargarla?
 Download iniciado	Descarga iniciada
+Ignorar pastas de build, dependências e cache	Ignorar carpetas de compilación, dependencias y caché
+node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, cachés y artefactos de compilación.

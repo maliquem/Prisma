@@ -3938,3 +3938,5 @@ Pasta compartilhada	Общая папка
 {} compartilhou o arquivo {}. Deseja baixar?	{} поделился файлом {}. Скачать?
 {} compartilhou a pasta {}. Deseja baixar?	{} поделился папкой {}. Скачать?
 Download iniciado	Загрузка начата
+Ignorar pastas de build, dependências e cache	Игнорировать папки сборки, зависимостей и кэша
+node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, кэши и артефакты сборки.

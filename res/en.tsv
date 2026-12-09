@@ -4051,3 +4051,5 @@ Pasta compartilhada	Shared folder
 {} compartilhou o arquivo {}. Deseja baixar?	{} shared the file {}. Do you want to download it?
 {} compartilhou a pasta {}. Deseja baixar?	{} shared the folder {}. Do you want to download it?
 Download iniciado	Download started
+Ignorar pastas de build, dependências e cache	Ignore build, dependency, and cache folders
+node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, caches, and build artifacts.

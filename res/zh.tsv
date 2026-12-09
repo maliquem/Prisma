@@ -3938,3 +3938,5 @@ Pasta compartilhada	已共享的文件夹
 {} compartilhou o arquivo {}. Deseja baixar?	{} 共享了文件 {}。是否下载？
 {} compartilhou a pasta {}. Deseja baixar?	{} 共享了文件夹 {}。是否下载？
 Download iniciado	已开始下载
+Ignorar pastas de build, dependências e cache	忽略构建、依赖和缓存文件夹
+node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle、缓存和编译产物。

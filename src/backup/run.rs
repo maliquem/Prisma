@@ -286,16 +286,19 @@ impl Engine {
     pub fn simulate(&self, id: u32, rules: plan::Rules) -> Option<Sim> {
         let f = self.folders.lock().unwrap().iter().find(|f| f.id == id)?.clone();
         let ix = Index::load(&self.idx_path(f.id));
+        let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
+        let build_on = !f.is_file && f.ignore_build;
+        let cache = scan::BuildCache::default();
+        let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| inside(rel, o));
+        let build_skip = |rel: &str| build_on && cache.is_build_file(&f.root, rel);
         let disk = if f.is_file {
             scan::scan_file(&f.root, &f.name).map(|s| s.files)
-        } else if !f.root.is_dir() {
+        } else if std::fs::read_dir(&f.root).is_err() {
             None
         } else {
-            let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
-            let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| inside(rel, o));
             let mut here = Vec::new();
             for rel in ix.files.keys() {
-                if skip(rel) {
+                if skip(rel) || build_skip(rel) {
                     continue;
                 }
                 if let Some((size, mtime)) = scan::stat_local(&f.local_path(rel)) {
@@ -303,12 +306,16 @@ impl Engine {
                 }
             }
             // Se todos os arquivos do índice sumiram e há muitos, só considera ausente se a pasta estiver vazia.
-            if here.is_empty() && ix.files.len() >= plan::MANY && scan::has_any_file(&f.root, &skip) {
-                here.push(scan::Local { rel: String::new(), size: 0, mtime: 0 });
+            if here.is_empty() && ix.files.len() >= plan::MANY {
+                match scan::has_any_file(&f.root, build_on, &skip) {
+                    None => return Some(Sim::default()),
+                    Some(true) => here.push(scan::Local { rel: String::new(), size: 0, mtime: 0 }),
+                    Some(false) => {}
+                }
             }
             Some(here)
         };
-        let p = plan::plan(&ix, disk.as_deref(), rules, &f.excl);
+        let p = plan::plan_ex(&ix, disk.as_deref(), rules, &f.excl, &build_skip);
         Some(p.sim())
     }
 
@@ -415,7 +422,7 @@ impl Engine {
     }
 
     /// `folders.tsv`: `opts<TAB>threads<TAB>chunk<TAB>próximo id<TAB>limite em arquivos<TAB>limite em %<TAB>pergunta<TAB>limite MB/s` e uma linha por pasta,
-    /// `folder<TAB>id<TAB>raiz<TAB>nome<TAB>regras<TAB>agenda<TAB>última rodada<TAB>exclusões com |`.
+    /// `folder<TAB>id<TAB>raiz<TAB>nome<TAB>regras<TAB>agenda<TAB>última rodada<TAB>exclusões com |<TAB>ignore_build (1/0)`.
     pub fn load_folders(&self) {
         let text = std::fs::read_to_string(self.dir.join("folders.tsv")).unwrap_or_default();
         let mut out = Vec::new();
@@ -435,9 +442,10 @@ impl Engine {
                         }
                     }
                 }
-                [kind @ ("folder" | "file"), id, root, name, rules, sched, last, excl] => {
+                [kind @ ("folder" | "file"), id, root, name, rules, sched, last, excl, rest @ ..] => {
                     let Ok(id) = id.parse() else { continue };
                     let excl = excl.split('|').filter(|e| !e.is_empty()).map(str::to_string).collect();
+                    let is_file = *kind == "file";
                     out.push(Folder {
                         id,
                         root: root.into(),
@@ -446,7 +454,8 @@ impl Engine {
                         excl,
                         sched: Schedule::parse(sched),
                         last: last.parse().unwrap_or(0),
-                        is_file: *kind == "file",
+                        is_file,
+                        ignore_build: !is_file && rest.first() != Some(&"0"),
                     });
                 }
                 _ => {}
@@ -463,7 +472,8 @@ impl Engine {
         let mut out = format!("opts\t{}\t{}\t{}\t{lf}\t{lp}\t{on}\t{rate}\n", self.threads.load(Relaxed), self.chunk.load(Relaxed), self.next_id.load(Relaxed));
         for f in self.folders.lock().unwrap().iter() {
             let kind = if f.is_file { "file" } else { "folder" };
-            out += &format!("{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
+            let ign = u8::from(f.ignore_build);
+            out += &format!("{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ign}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
         }
         let _ = std::fs::create_dir_all(&self.dir);
         let path = self.dir.join("folders.tsv");
@@ -565,7 +575,10 @@ impl Engine {
                 let own = me.dir.strip_prefix(&root).ok().map(|p| p.display().to_string());
                 let skip = |rel: &str| match &watch_file {
                     Some(name) => !rel.eq_ignore_ascii_case(name),
-                    None => own.as_deref().is_some_and(|o| inside(rel, o)),
+                    None => {
+                        let ign = me.folders.lock().unwrap().iter().find(|g| g.id == f.id).is_some_and(|g| g.ignore_build);
+                        own.as_deref().is_some_and(|o| inside(rel, o)) || (ign && scan::BuildCache::default().is_build_watch(&f.root, rel))
+                    }
                 };
                 scan::watch_dir(root, recursive, alive, skip, || me.dirty(f.id));
                 me.watched.lock().unwrap().remove(&f.id);
@@ -625,7 +638,7 @@ impl Engine {
             // A pasta de dados do Prisma dentro de uma pasta do backup: o índice mudaria a cada rodada.
             let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
             let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| inside(rel, o));
-            match scan::scan_ex(&f.root, &skip) {
+            match scan::scan_ex_opts(&f.root, f.ignore_build, &skip) {
                 Some(s) => (Some(s.files), s.skipped),
                 None => (None, Skipped::default()),
             }
@@ -634,7 +647,9 @@ impl Engine {
     }
 
     fn replan(&self, w: &Work) -> Plan {
-        plan::plan(&w.ix.lock().unwrap(), w.disk.as_deref(), w.f.rules, &w.f.excl)
+        let build_on = !w.f.is_file && w.f.ignore_build;
+        let cache = scan::BuildCache::default();
+        plan::plan_ex(&w.ix.lock().unwrap(), w.disk.as_deref(), w.f.rules, &w.f.excl, &|rel| build_on && cache.is_build_file(&w.f.root, rel))
     }
 
     fn show(&self, w: &Work, p: &Plan) {
@@ -898,7 +913,9 @@ impl Engine {
             Some((true, ok)) => ok,
             _ => Sim::default(),
         };
-        let total = w.ix.lock().unwrap().files.keys().filter(|r| !plan::excluded(r, &w.f.excl)).count();
+        let build_on = !w.f.is_file && w.f.ignore_build;
+        let cache = scan::BuildCache::default();
+        let total = w.ix.lock().unwrap().files.keys().filter(|r| !plan::excluded(r, &w.f.excl) && !(build_on && cache.is_build_file(&w.f.root, r))).count();
         let rest = p.trash_drive.iter().filter(|r| !ok.trash_drive.contains(r)).count() + p.trash_pc.iter().filter(|r| !ok.trash_pc.contains(r)).count();
         if self.lim_on.load(Relaxed) && plan::over_limit(rest, total, self.lim_files.load(Relaxed), self.lim_pct.load(Relaxed) as u8) {
             let (go_d, held_d): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_drive).into_iter().partition(|r| ok.trash_drive.contains(r));
@@ -1354,14 +1371,14 @@ mod tests {
         let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
         e.threads.store(4, Relaxed);
         let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
-        e.folders.lock().unwrap().push(Folder { id: 1, root: root.clone(), name: "Pasta".into(), rules: Rules::default(), excl, sched: Schedule::OnChange, last: 0, is_file: false });
+        e.folders.lock().unwrap().push(Folder { id: 1, root: root.clone(), name: "Pasta".into(), rules: Rules::default(), excl, sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true });
         (base, e)
     }
 
     #[test]
     fn quem_roda() {
         let e = Engine::new(std::env::temp_dir().join("prisma-backup-due"), "T");
-        let f = |id, sched, last| Folder { id, root: PathBuf::new(), name: String::new(), rules: Rules::default(), excl: vec![], sched, last, is_file: false };
+        let f = |id, sched, last| Folder { id, root: PathBuf::new(), name: String::new(), rules: Rules::default(), excl: vec![], sched, last, is_file: false, ignore_build: true };
         let (now, old) = (1 + 10 * 1440, Instant::now().checked_sub(SETTLE + Duration::from_secs(1)).unwrap());
         *e.folders.lock().unwrap() = vec![f(1, Schedule::OnChange, 0), f(2, Schedule::Manual, 0), f(3, Schedule::Daily(0), 1), f(4, Schedule::OnChange, 0)];
         let sorted = |s: HashSet<u32>| {
@@ -1636,9 +1653,9 @@ mod tests {
 
         let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
         *e.folders.lock().unwrap() = vec![
-            Folder { id: 1, root: pasta, name: "Pasta".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: false },
-            Folder { id: 2, root: f1.clone(), name: "unico.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true },
-            Folder { id: 3, root: f2.clone(), name: "irmao.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true },
+            Folder { id: 1, root: pasta, name: "Pasta".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true },
+            Folder { id: 2, root: f1.clone(), name: "unico.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false },
+            Folder { id: 3, root: f2.clone(), name: "irmao.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false },
         ];
         e.save_folders();
         let e2 = Engine::new(base.join("dados"), "Prisma Backup Teste");
@@ -1701,6 +1718,60 @@ mod tests {
         assert_eq!(view2.items.len(), 1);
         assert_eq!(view2.items[0].rel, "unico.txt");
         assert_eq!(view2.items[0].status, Status::Both);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ignore_build_e_simulate_bordas() {
+        let base = std::env::temp_dir().join(format!("prisma-backup-ignbuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Pasta");
+        std::fs::create_dir_all(root.join("node_modules\\pkg")).unwrap();
+        for i in 0..12 {
+            std::fs::write(root.join(format!("a{i}.txt")), format!("x{i}")).unwrap();
+        }
+        std::fs::write(root.join("node_modules\\pkg\\dep.js"), "dep").unwrap();
+
+        let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
+        // 1) Round-trip de folders.tsv (9 colunas com 0/1) + retrocompatibilidade com 8 colunas.
+        *e.folders.lock().unwrap() = vec![Folder {
+            id: 1,
+            root: root.clone(),
+            name: "Pasta".into(),
+            rules: Rules::default(),
+            excl: vec![],
+            sched: Schedule::Manual,
+            last: 0,
+            is_file: false,
+            ignore_build: false,
+        }];
+        e.save_folders();
+        let e2 = Engine::new(base.join("dados"), "Prisma Backup Teste");
+        e2.load_folders();
+        assert!(!e2.folders.lock().unwrap()[0].ignore_build);
+        std::fs::write(e.dir.join("folders.tsv"), format!("folder\t1\t{}\tPasta\t11000\tmanual\t0\tThumbs.db\n", root.display())).unwrap();
+        e2.load_folders();
+        assert!(e2.folders.lock().unwrap()[0].ignore_build, "arquivo antigo de 8 colunas deve ligar ignore_build por padrão");
+
+        // 2) Envia tudo (incluindo node_modules) com ignore_build = false; depois liga ignore_build:
+        // o arquivo já indexado sob node_modules NÃO entra em trash_drive no simulate nem no round.
+        let fake = Fake::default();
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!(s.files, 13, "{s:?}");
+        e.folders.lock().unwrap()[0].ignore_build = true;
+        let del = Rules { del_remote: true, ..Rules::default() };
+        assert!(e.simulate(1, del).unwrap().trash_drive.is_empty());
+
+        // 3) Todos os 12 indexados sumiram, mas a pasta tem outro arquivo não indexado -> NÃO é ausente.
+        for i in 0..12 {
+            std::fs::remove_file(root.join(format!("a{i}.txt"))).unwrap();
+        }
+        // Só sobra node_modules (ignorado) -> pasta conta como vazia/ausente (proteção MANY).
+        assert!(e.simulate(1, del).unwrap().trash_drive.is_empty());
+        // Com um arquivo válido novo na pasta -> não é ausente e lista os 12 para a lixeira do Drive.
+        std::fs::write(root.join("novo.txt"), "ok").unwrap();
+        assert_eq!(e.simulate(1, del).unwrap().trash_drive.len(), 12);
 
         let _ = std::fs::remove_dir_all(&base);
     }

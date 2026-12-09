@@ -192,6 +192,109 @@ pub fn excluded(rel: &str, excl: &[String]) -> bool {
     })
 }
 
+/// Marcadores de projeto encontrados numa pasta para decidir se pastas ambíguas (`target`, `build`, `dist`,
+/// `out`, `obj`, `bin`) são saída de compilação em vez de pasta comum do usuário.
+pub const MARKER_CARGO_MAVEN: u8 = 1;
+pub const MARKER_CODE_PROJECT: u8 = 2;
+pub const MARKER_DOTNET: u8 = 4;
+
+/// Marcadores de projeto identificados pelo nome de um arquivo irmão na mesma pasta.
+pub fn marker_flags(name: &str) -> u8 {
+    let lo = name.to_ascii_lowercase();
+    let mut m = 0u8;
+    if matches!(lo.as_str(), "cargo.toml" | "pom.xml") {
+        m |= MARKER_CARGO_MAVEN | MARKER_CODE_PROJECT;
+    }
+    if matches!(
+        lo.as_str(),
+        "package.json"
+            | "cmakelists.txt"
+            | "pyproject.toml"
+            | "setup.py"
+            | "makefile"
+            | "meson.build"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "tsconfig.json"
+    ) || lo.starts_with("vite.config.")
+        || lo.starts_with("webpack.config.")
+        || lo.starts_with("next.config.")
+    {
+        m |= MARKER_CODE_PROJECT;
+    }
+    if lo.ends_with(".csproj") || lo.ends_with(".vbproj") || lo.ends_with(".fsproj") || lo.ends_with(".sln") {
+        m |= MARKER_DOTNET | MARKER_CODE_PROJECT;
+    }
+    m
+}
+
+/// Pastas que são sempre dependências, build ou cache (sem risco de apagar/pular conteúdo pessoal).
+pub fn is_build_dir_name(name: &str) -> bool {
+    let lo = name.to_ascii_lowercase();
+    matches!(
+        lo.as_str(),
+        "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | ".nox"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | ".turbo"
+            | ".parcel-cache"
+            | ".vite"
+            | ".angular"
+            | ".pnpm-store"
+            | ".yarn"
+            | "bower_components"
+            | ".gradle"
+            | ".idea"
+            | ".vs"
+            | "deriveddata"
+            | "ipch"
+            | ".zig-cache"
+            | "zig-out"
+            | ".cache"
+            | "code cache"
+            | "gpucache"
+            | "shadercache"
+            | "dawncache"
+            | "grshadercache"
+    ) || lo.starts_with("cmake-build-")
+}
+
+/// Pastas cujo nome só indica saída de build quando há arquivo de projeto ao lado.
+pub fn is_context_build_dir(name: &str, markers: u8) -> bool {
+    if markers == 0 {
+        return false;
+    }
+    let lo = name.to_ascii_lowercase();
+    match lo.as_str() {
+        "target" => markers & MARKER_CARGO_MAVEN != 0,
+        "build" | "dist" | "out" => markers & MARKER_CODE_PROJECT != 0,
+        "obj" | "bin" => markers & MARKER_DOTNET != 0,
+        _ => lo.starts_with("build-") && markers & MARKER_CODE_PROJECT != 0,
+    }
+}
+
+pub fn is_maybe_context_build_dir(name: &str) -> bool {
+    let lo = name.to_ascii_lowercase();
+    matches!(lo.as_str(), "target" | "build" | "dist" | "out" | "obj" | "bin") || lo.starts_with("build-")
+}
+
+/// Extensões típicas de artefatos intermediários de compilação (sem `.obj`, usado em modelos 3D).
+pub fn is_build_file_name(name: &str) -> bool {
+    let lo = name.to_ascii_lowercase();
+    [".pyc", ".pyo", ".pdb", ".ilk", ".ipdb", ".iobj", ".tlog", ".pch", ".idb", ".sbr", ".bsc"]
+        .iter()
+        .any(|ext| lo.ends_with(ext))
+}
+
 /// Nome do Drive que o Windows recusa (`<>:"/\|?*`, controle, ponto ou espaço no fim, CON, NUL, COM1...):
 /// troca por `_`.
 pub fn fix_name(name: &str) -> String {
@@ -217,22 +320,26 @@ pub fn conflict_name(name: &str, date: &str) -> String {
 }
 
 pub fn plan(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]) -> Plan {
+    plan_ex(ix, disk, rules, excl, &|_| false)
+}
+
+pub fn plan_ex(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String], extra_skip: &dyn Fn(&str) -> bool) -> Plan {
     let mut p = Plan::default();
-    let known = ix.files.iter().filter(|(r, _)| !excluded(r, excl));
+    let known: Vec<(&String, &super::index::Entry)> = ix.files.iter().filter(|(r, _)| !excluded(r, excl) && !extra_skip(r)).collect();
     let missing = disk.is_none();
-    let disk: Vec<&Local> = disk.map(|d| d.iter().filter(|l| !excluded(&l.rel, excl)).collect()).unwrap_or_default();
-    let count = known.clone().count();
+    let disk: Vec<&Local> = disk.map(|d| d.iter().filter(|l| !excluded(&l.rel, excl) && !extra_skip(&l.rel)).collect()).unwrap_or_default();
+    let count = known.len();
     p.absent = missing || disk.is_empty() && count >= MANY;
     if p.absent {
-        p.items = known.filter(|(_, e)| !e.gone).map(|(r, e)| Item { rel: r.clone(), size: e.size, status: Status::RemoteOnly }).collect();
+        p.items = known.iter().filter(|(_, e)| !e.gone).map(|(r, e)| Item { rel: (*r).clone(), size: e.size, status: Status::RemoteOnly }).collect();
         return p;
     }
     // A pasta inteira sumiu do Drive (apagada lá, ou outra conta): nada vai para a Lixeira do Windows.
-    let drive_gone = count >= MANY && known.clone().all(|(_, e)| e.gone);
+    let drive_gone = count >= MANY && known.iter().all(|(_, e)| e.gone);
     let here: HashSet<&str> = disk.iter().map(|l| l.rel.as_str()).collect();
     // Enviados que sumiram do PC, pelo tamanho: candidatos a renomeado.
     let mut vanished: HashMap<u64, Vec<String>> = HashMap::new();
-    for (r, e) in known.clone().filter(|(r, _)| !here.contains(r.as_str())) {
+    for &(r, e) in known.iter().filter(|(r, _)| !here.contains(r.as_str())) {
         if !e.gone && e.rsha.is_empty() && !e.sha.is_empty() && e.mtime != 0 && e.size > 0 {
             vanished.entry(e.size).or_default().push(r.clone());
         }
@@ -276,7 +383,7 @@ pub fn plan(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]) -
         }
         p.items.push(Item { rel: l.rel.clone(), size: l.size, status });
     }
-    for (r, e) in known.filter(|(r, _)| !here.contains(r.as_str())) {
+    for &(r, e) in known.iter().filter(|(r, _)| !here.contains(r.as_str())) {
         let mut status = Status::Pending;
         if e.gone {
             p.forget.push(r.clone());

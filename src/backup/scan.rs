@@ -61,6 +61,59 @@ pub fn scan(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Vec<Local>> {
 /// Como `scan`, devolvendo também a contagem de itens ignorados (junções/links, só online, excluídos e pastas
 /// sem acesso).
 pub fn scan_ex(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Scan> {
+    scan_ex_opts(root, false, skip)
+}
+
+struct RawEntry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    mtime: u64,
+}
+
+/// Lê as entradas de `dir` sob `root`, contando links/online pulados e marcadores de projeto.
+/// Devolve `None` se `FindFirstFileExW` falhar ao abrir a pasta.
+fn read_dir_entries(root: &Path, dir: &str, ignore_build: bool, skipped: &mut Skipped) -> Option<(Vec<RawEntry>, u8)> {
+    let pat = HSTRING::from(long(&root.join(dir).join("*")));
+    let mut d = WIN32_FIND_DATAW::default();
+    let h = unsafe { FindFirstFileExW(&pat, FindExInfoBasic, &mut d as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) }.ok()?;
+    let mut entries = Vec::new();
+    let mut markers = 0u8;
+    loop {
+        let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
+        let name = String::from_utf16_lossy(&d.cFileName[..len]);
+        let attr = d.dwFileAttributes;
+        let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        let link = attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && matches!(d.dwReserved0, MOUNT_POINT | SYMLINK);
+        let online = !is_dir && attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0;
+        if name != "." && name != ".." {
+            if link {
+                skipped.links += 1;
+            } else if online {
+                skipped.online += 1;
+            } else {
+                if ignore_build && !is_dir {
+                    markers |= super::plan::marker_flags(&name);
+                }
+                let size = (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64;
+                let mtime = (d.ftLastWriteTime.dwHighDateTime as u64) << 32 | d.ftLastWriteTime.dwLowDateTime as u64;
+                entries.push(RawEntry { name, is_dir, size, mtime });
+            }
+        }
+        if unsafe { FindNextFileW(h, &mut d) }.is_err() {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindClose(h);
+    }
+    Some((entries, markers))
+}
+
+/// Como `scan_ex`, podendo detectar e pular automaticamente pastas de build, dependências e cache
+/// sem descer dentro delas (inclusive pastas ambíguas como `target`/`build`/`dist` só quando há
+/// arquivo de projeto ao lado na mesma pasta).
+pub fn scan_ex_opts(root: &Path, ignore_build: bool, skip: &dyn Fn(&str) -> bool) -> Option<Scan> {
     if !root.is_dir() {
         return None;
     }
@@ -69,10 +122,7 @@ pub fn scan_ex(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Scan> {
     let mut stack = vec![String::new()];
     let mut first = true;
     while let Some(dir) = stack.pop() {
-        let pat = HSTRING::from(long(&root.join(&dir).join("*")));
-        let mut d = WIN32_FIND_DATAW::default();
-        let h = unsafe { FindFirstFileExW(&pat, FindExInfoBasic, &mut d as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) };
-        let Ok(h) = h else {
+        let Some((entries, markers)) = read_dir_entries(root, &dir, ignore_build, &mut skipped) else {
             if first {
                 return None;
             }
@@ -80,39 +130,107 @@ pub fn scan_ex(root: &Path, skip: &dyn Fn(&str) -> bool) -> Option<Scan> {
             continue;
         };
         first = false;
-        loop {
-            let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
-            let name = String::from_utf16_lossy(&d.cFileName[..len]);
-            let attr = d.dwFileAttributes;
-            let link = attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && matches!(d.dwReserved0, MOUNT_POINT | SYMLINK);
-            let online = attr & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0;
-            if name != "." && name != ".." {
-                if link {
-                    skipped.links += 1;
-                } else if online {
-                    skipped.online += 1;
+        for e in entries {
+            let rel = if dir.is_empty() { e.name.clone() } else { format!("{dir}\\{}", e.name) };
+            let build = ignore_build
+                && if e.is_dir {
+                    super::plan::is_build_dir_name(&e.name) || super::plan::is_context_build_dir(&e.name, markers)
                 } else {
-                    let rel = if dir.is_empty() { name } else { format!("{dir}\\{name}") };
-                    if skip(&rel) {
-                        skipped.excluded += 1;
-                    } else if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                        stack.push(rel);
-                    } else {
-                        let size = (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64;
-                        let mtime = (d.ftLastWriteTime.dwHighDateTime as u64) << 32 | d.ftLastWriteTime.dwLowDateTime as u64;
-                        out.push(Local { rel, size, mtime });
-                    }
-                }
+                    super::plan::is_build_file_name(&e.name)
+                };
+            if build || skip(&rel) {
+                skipped.excluded += 1;
+            } else if e.is_dir {
+                stack.push(rel);
+            } else {
+                out.push(Local { rel, size: e.size, mtime: e.mtime });
             }
-            if unsafe { FindNextFileW(h, &mut d) }.is_err() {
-                break;
-            }
-        }
-        unsafe {
-            let _ = FindClose(h);
         }
     }
     Some(Scan { files: out, skipped })
+}
+
+/// Cache de marcadores de projeto por diretório durante uma operação (`simulate`, `replan`, vigia),
+/// evitando repetir `read_dir` no mesmo diretório-pai para milhares de caminhos.
+#[derive(Default)]
+pub struct BuildCache(std::cell::RefCell<std::collections::HashMap<PathBuf, u8>>);
+
+impl BuildCache {
+    fn markers(&self, dir: &Path) -> u8 {
+        let mut map = self.0.borrow_mut();
+        if let Some(&m) = map.get(dir) {
+            return m;
+        }
+        let m = dir_markers(dir);
+        map.insert(dir.to_path_buf(), m);
+        m
+    }
+
+    /// Diz se o caminho de **arquivo** `rel` (sob `root`) cai numa pasta ou extensão de build/cache.
+    pub fn is_build_file(&self, root: &Path, rel: &str) -> bool {
+        let parts: Vec<&str> = rel.split('\\').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return false;
+        }
+        let last = parts.len() - 1;
+        if super::plan::is_build_file_name(parts[last]) {
+            return true;
+        }
+        let mut cur = root.to_path_buf();
+        for &part in &parts[..last] {
+            if super::plan::is_build_dir_name(part) {
+                return true;
+            }
+            if super::plan::is_maybe_context_build_dir(part) && super::plan::is_context_build_dir(part, self.markers(&cur)) {
+                return true;
+            }
+            cur.push(part);
+        }
+        false
+    }
+
+    /// Diz se um evento do vigia em `rel` (que pode ser arquivo OU pasta) cai em build/cache.
+    pub fn is_build_watch(&self, root: &Path, rel: &str) -> bool {
+        let parts: Vec<&str> = rel.split('\\').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return false;
+        }
+        let last = parts.len() - 1;
+        if super::plan::is_build_file_name(parts[last]) {
+            return true;
+        }
+        let mut cur = root.to_path_buf();
+        for (idx, &part) in parts.iter().enumerate() {
+            let is_dir_part = idx < last || cur.join(part).is_dir();
+            if is_dir_part {
+                if super::plan::is_build_dir_name(part) {
+                    return true;
+                }
+                if super::plan::is_maybe_context_build_dir(part) && super::plan::is_context_build_dir(part, self.markers(&cur)) {
+                    return true;
+                }
+            }
+            cur.push(part);
+        }
+        false
+    }
+}
+
+/// Marcadores de projeto encontrados nos arquivos diretamente dentro de `dir`.
+pub fn dir_markers(dir: &Path) -> u8 {
+    let Ok(rd) = std::fs::read_dir(long(dir)) else { return 0 };
+    let mut m = 0u8;
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| !t.is_dir()) {
+            m |= super::plan::marker_flags(&e.file_name().to_string_lossy());
+        }
+    }
+    m
+}
+
+/// Atalho sem cache para testes/checagem pontual de arquivo.
+pub fn is_build_rel(root: &Path, rel: &str) -> bool {
+    BuildCache::default().is_build_file(root, rel)
 }
 
 /// Varre um arquivo único (`rel` é o nome dele no Drive). `None` quando a pasta-mãe não existe (ou
@@ -147,47 +265,40 @@ pub fn stat_local(p: &Path) -> Option<(u64, u64)> {
 }
 
 /// Diz se existe ao menos um arquivo regular não excluído em `root`, parando no primeiro encontrado.
-pub fn has_any_file(root: &Path, skip: &dyn Fn(&str) -> bool) -> bool {
+/// Devolve `None` se a raiz não existir ou não puder ser aberta (ex.: acesso negado).
+pub fn has_any_file(root: &Path, ignore_build: bool, skip: &dyn Fn(&str) -> bool) -> Option<bool> {
     if !root.is_dir() {
-        return false;
+        return None;
     }
+    let mut skipped = Skipped::default();
     let mut stack = vec![String::new()];
+    let mut first = true;
     while let Some(dir) = stack.pop() {
-        let pat = HSTRING::from(long(&root.join(&dir).join("*")));
-        let mut d = WIN32_FIND_DATAW::default();
-        let Ok(h) = (unsafe { FindFirstFileExW(&pat, FindExInfoBasic, &mut d as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) }) else {
+        let Some((entries, markers)) = read_dir_entries(root, &dir, ignore_build, &mut skipped) else {
+            if first {
+                return None;
+            }
             continue;
         };
-        let mut found = false;
-        loop {
-            let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
-            let name = String::from_utf16_lossy(&d.cFileName[..len]);
-            let attr = d.dwFileAttributes;
-            let link = attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && matches!(d.dwReserved0, MOUNT_POINT | SYMLINK);
-            let online = attr & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0;
-            if name != "." && name != ".." && !link && !online {
-                let rel = if dir.is_empty() { name } else { format!("{dir}\\{name}") };
-                if !skip(&rel) {
-                    if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                        stack.push(rel);
-                    } else {
-                        found = true;
-                        break;
-                    }
+        first = false;
+        for e in entries {
+            let rel = if dir.is_empty() { e.name.clone() } else { format!("{dir}\\{}", e.name) };
+            let build = ignore_build
+                && if e.is_dir {
+                    super::plan::is_build_dir_name(&e.name) || super::plan::is_context_build_dir(&e.name, markers)
+                } else {
+                    super::plan::is_build_file_name(&e.name)
+                };
+            if !build && !skip(&rel) {
+                if e.is_dir {
+                    stack.push(rel);
+                } else {
+                    return Some(true);
                 }
             }
-            if unsafe { FindNextFileW(h, &mut d) }.is_err() {
-                break;
-            }
-        }
-        unsafe {
-            let _ = FindClose(h);
-        }
-        if found {
-            return true;
         }
     }
-    false
+    Some(false)
 }
 
 /// Vigia `root` (com subpastas) e chama `changed` a cada lote de mudanças, enquanto `alive` disser sim.
@@ -283,6 +394,53 @@ mod tests {
         assert!(scan(&root.join("nao existe"), &|_| false).is_none());
         // Pasta vazia existe: lista vazia, não ausente.
         assert_eq!(scan(&root.join("fora"), &|_| true), Some(vec![]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignora_build_dependencias_e_cache() {
+        let root = std::env::temp_dir().join(format!("prisma-backup-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Projeto Rust: target/ deve ser ignorado, src/ fica.
+        std::fs::create_dir_all(root.join("rust_app\\target\\debug")).unwrap();
+        std::fs::create_dir_all(root.join("rust_app\\src")).unwrap();
+        std::fs::write(root.join("rust_app\\Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.join("rust_app\\src\\main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("rust_app\\target\\debug\\app.exe"), "bin").unwrap();
+        // Projeto JS: node_modules/ e dist/ ignorados, index.js fica.
+        std::fs::create_dir_all(root.join("web\\node_modules\\pkg")).unwrap();
+        std::fs::create_dir_all(root.join("web\\dist")).unwrap();
+        std::fs::write(root.join("web\\package.json"), "{}").unwrap();
+        std::fs::write(root.join("web\\index.js"), "1").unwrap();
+        std::fs::write(root.join("web\\node_modules\\pkg\\a.js"), "2").unwrap();
+        std::fs::write(root.join("web\\dist\\bundle.js"), "3").unwrap();
+        // Pasta comum sem arquivo de projeto: target/, build-notas.txt e modelo.obj NÃO são ignorados; .venv e *.pdb são.
+        std::fs::create_dir_all(root.join("docs\\target")).unwrap();
+        std::fs::create_dir_all(root.join("docs\\.venv\\lib")).unwrap();
+        std::fs::write(root.join("docs\\target\\notas.txt"), "ok").unwrap();
+        std::fs::write(root.join("docs\\build-notas.txt"), "ok").unwrap();
+        std::fs::write(root.join("docs\\modelo.obj"), "3d").unwrap();
+        std::fs::write(root.join("docs\\.venv\\lib\\x.py"), "skip").unwrap();
+        std::fs::write(root.join("docs\\debug.pdb"), "skip").unwrap();
+
+        let s = scan_ex_opts(&root, true, &|_| false).unwrap();
+        let mut rels: Vec<_> = s.files.iter().map(|f| f.rel.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, ["docs\\build-notas.txt", "docs\\modelo.obj", "docs\\target\\notas.txt", "rust_app\\Cargo.toml", "rust_app\\src\\main.rs", "web\\index.js", "web\\package.json"]);
+        let cache = BuildCache::default();
+        assert!(cache.is_build_file(&root, "rust_app\\target\\debug\\app.exe"));
+        assert!(cache.is_build_watch(&root, "rust_app\\target"));
+        assert!(cache.is_build_file(&root, "web\\node_modules\\pkg\\a.js"));
+        assert!(cache.is_build_file(&root, "web\\dist\\bundle.js"));
+        assert!(cache.is_build_file(&root, "docs\\.venv\\lib\\x.py"));
+        assert!(cache.is_build_file(&root, "docs\\debug.pdb"));
+        assert!(!cache.is_build_file(&root, "docs\\target\\notas.txt"));
+        assert!(!cache.is_build_file(&root, "docs\\build-notas.txt"));
+        assert!(!cache.is_build_file(&root, "docs\\modelo.obj"));
+        assert!(!cache.is_build_file(&root, "rust_app\\src\\main.rs"));
+        // Com a opção desligada, tudo entra.
+        let all = scan_ex_opts(&root, false, &|_| false).unwrap();
+        assert_eq!(all.files.len(), 12);
         let _ = std::fs::remove_dir_all(&root);
     }
 

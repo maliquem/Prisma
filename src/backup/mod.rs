@@ -73,6 +73,8 @@ pub struct Folder {
     pub last: i64,
     /// Item único em vez de pasta (enviado direto para `Prisma Backup/<PC>/<name>`).
     pub is_file: bool,
+    /// Pula automaticamente pastas de build, dependências e cache (ex.: `node_modules`, `target`, `.venv`).
+    pub ignore_build: bool,
 }
 
 impl Folder {
@@ -226,7 +228,7 @@ pub fn add_with(root: &Path, excl: Vec<String>) -> Result<u32, &'static str> {
         let name = unique_name(&list, root, false);
         let id = e.next_id.fetch_add(1, Relaxed);
         let excl = clean(excl);
-        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched: Schedule::default(), last: 0, is_file: false });
+        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched: Schedule::default(), last: 0, is_file: false, ignore_build: true });
         id
     };
     e.save_folders();
@@ -248,7 +250,7 @@ pub fn add_file(path: &Path) -> Result<u32, &'static str> {
         }
         let name = unique_name(&list, path, true);
         let id = e.next_id.fetch_add(1, Relaxed);
-        list.push(Folder { id, root: path.to_path_buf(), name, rules: Rules::default(), excl: Vec::new(), sched: Schedule::default(), last: 0, is_file: true });
+        list.push(Folder { id, root: path.to_path_buf(), name, rules: Rules::default(), excl: Vec::new(), sched: Schedule::default(), last: 0, is_file: true, ignore_build: false });
         id
     };
     e.save_folders();
@@ -284,6 +286,10 @@ pub fn set_rules(id: u32, rules: Rules) {
 
 pub fn set_excl(id: u32, excl: Vec<String>) {
     change(id, |f| f.excl = clean(excl));
+}
+
+pub fn set_ignore_build(id: u32, on: bool) {
+    change(id, |f| f.ignore_build = on);
 }
 
 fn clean(excl: Vec<String>) -> Vec<String> {
@@ -574,7 +580,7 @@ mod test {
             e.lim_files.store(f, Relaxed);
             e.lim_pct.store(p, Relaxed);
         }
-        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0, is_file: false }];
+        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0, is_file: false, ignore_build: true }];
         let Some(drive) = e.drive() else { return 2 };
         let check = std::env::args().any(|a| a == "--backup-check");
         let s = e.round(Some(&*drive as &dyn Provider), check, None);
@@ -661,6 +667,7 @@ mod tests {
             sched: Schedule::OnChange,
             last: 0,
             is_file,
+            ignore_build: !is_file,
         };
         let list = vec![
             f(1, r"C:\A\relatorio.pdf", "relatorio.pdf", true),
