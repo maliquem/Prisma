@@ -4055,3 +4055,58 @@ Ignorar pastas de build, dependências e cache	Ignore build, dependency, and cac
 node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, caches, and build artifacts.
 Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive	Rescans the folder on this PC and updates the list and counts without uploading to Drive
 Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.	Folder added. Adjust the rules and click “This folder only” or “Run now” when ready to upload.
+Torrent	Torrent
+Cota no disco:	Disk quota:
+Usuário (opcional)	Username (optional)
+Senha (opcional)	Password (optional)
+Senha salva (trocar)	Saved password (change)
+Conectar	Connect
+Conectando…	Connecting…
+Ative Opções → Web UI no qBittorrent e clique em Conectar.	Enable Options → Web UI in qBittorrent and click Connect.
+Sem seleção	Not selected
+Em andamento	Running
+com erro	failed
+Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Conectar.	No torrents listed yet. Add the torrent paused in qBittorrent and click Connect.
+Conecte ao qBittorrent para escolher um torrent. Você poderá selecionar apenas as pastas ou arquivos que quer arquivar no Google Drive.	Connect to qBittorrent to pick a torrent. You can select only the folders or files you want to archive to Google Drive.
+Este torrent ainda não tem arquivos selecionados. Escolha as pastas ou arquivos que deseja enviar — o Prisma baixa dentro da cota de disco, sobe cada arquivo pronto para o Drive e apaga do PC.	This torrent has no selected files yet. Pick the folders or files you want to archive — Prisma downloads within the disk quota, uploads each completed file to Drive, and deletes it from your PC.
+Carregando arquivos…	Loading files…
+Selecionar arquivos…	Select files…
+no Drive	in Drive
+Em disco	On disk
+Limite diário do Drive (750 GB) — retomando automaticamente	Drive daily limit (750 GB) — resuming automatically
+Enviando	Uploading
+Tentar falhas	Retry failed
+Na fila	Queued
+Baixando	Downloading
+No Drive	In Drive
+Com erro	Failed
+Erro	Error
+arquivos selecionados	files selected
+Filtrar arquivos do torrent	Filter torrent files
+Marcar tudo	Select all
+Limpar tudo	Clear all
+Salvar seleção	Save selection
+Seleção salva — clique em Iniciar para começar.	Selection saved — click Start to begin.
+Entre na conta do Google para arquivar torrents no Drive.	Sign in to your Google account to archive torrents to Drive.
+Ir para Conta	Go to Account
+Limite máximo ocupado no seu HD enquanto o Prisma baixa, envia pro Drive e apaga.	Maximum local disk space used while Prisma downloads, uploads to Drive, and deletes completed files.
+Cota diária do Drive	Drive daily quota
+torrent	torrent
+torrents	torrents
+Pause o envio antes de alterar a seleção de arquivos.	Pause the transfer before changing the file selection.
+Entre na conta do Google (aba Conta) antes de iniciar.	Sign in to your Google account (Account tab) before starting.
+Já existe um torrent em andamento — pause-o antes de iniciar outro.	Another torrent is already running — pause it before starting a new one.
+Selecione os arquivos desse torrent antes de iniciar.	Select the files for this torrent before starting.
+Selecione ao menos um arquivo.	Select at least one file.
+Cota local ocupada por arquivos com erro — clique em Tentar falhas ou aumente a cota.	Local disk quota is filled by failed files — click Retry failed or increase the quota.
+qBittorrent pediu login — informe usuário/senha ou ative 'Ignorar autenticação em localhost' na Web UI.	qBittorrent requires login — enter username/password or enable 'Bypass authentication for clients on localhost' in Web UI.
+Login recusado pelo qBittorrent (usuário ou senha incorretos).	Login rejected by qBittorrent (wrong username or password).
+Endereço do qBittorrent deve começar com http:// ou https://.	qBittorrent address must start with http:// or https://.
+Tamanho no Drive não confere com o arquivo local — mantido no PC.	File size in Drive does not match the local file — kept on PC.
+O Drive não confirmou o SHA-256 do arquivo — mantido no PC.	Drive did not confirm the file SHA-256 — kept on PC.
+Testando…	Testing…
+Testar conexão	Test connection
+Porta da Web UI do qBittorrent (ex.: 8080 ou 8081).	qBittorrent Web UI port (e.g. 8080 or 8081).
+Retomar sozinho se o PC reiniciar	Auto-resume if PC restarts
+Retomando automaticamente (aguardando o qBittorrent abrir)…	Auto-resuming (waiting for qBittorrent to open)…
+Ative Opções → Web UI no qBittorrent, ajuste a porta se precisar e clique em Testar conexão.	Enable Options → Web UI in qBittorrent, adjust the port if needed, and click Test connection.

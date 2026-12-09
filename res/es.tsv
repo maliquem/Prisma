@@ -4049,3 +4049,58 @@ Ignorar pastas de build, dependências e cache	Ignorar carpetas de compilación,
 node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, cachés y artefactos de compilación.
 Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive	Vuelve a explorar la carpeta en el PC y actualiza la lista y los totales sin subir nada a Drive
 Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.	Carpeta añadida. Ajusta las reglas y haz clic en “Solo esta carpeta” o “Hacer ahora” cuando quieras subir.
+Torrent	Torrent
+Cota no disco:	Cuota en disco:
+Usuário (opcional)	Usuario (opcional)
+Senha (opcional)	Contraseña (opcional)
+Senha salva (trocar)	Contraseña guardada (cambiar)
+Conectar	Conectar
+Conectando…	Conectando…
+Ative Opções → Web UI no qBittorrent e clique em Conectar.	Activa Opciones → Interfaz web en qBittorrent y pulsa Conectar.
+Sem seleção	Sin selección
+Em andamento	En curso
+com erro	con error
+Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Conectar.	Aún no hay torrents listados. Añade el torrent en pausa en qBittorrent y pulsa Conectar.
+Conecte ao qBittorrent para escolher um torrent. Você poderá selecionar apenas as pastas ou arquivos que quer arquivar no Google Drive.	Conéctate a qBittorrent para elegir un torrent. Podrás seleccionar solo las carpetas o archivos que quieres archivar en Google Drive.
+Este torrent ainda não tem arquivos selecionados. Escolha as pastas ou arquivos que deseja enviar — o Prisma baixa dentro da cota de disco, sobe cada arquivo pronto para o Drive e apaga do PC.	Este torrent aún no tiene archivos seleccionados. Elige las carpetas o archivos que quieres archivar — Prisma descarga dentro de la cuota de disco, sube cada archivo terminado a Drive y lo borra del PC.
+Carregando arquivos…	Cargando archivos…
+Selecionar arquivos…	Seleccionar archivos…
+no Drive	en Drive
+Em disco	En disco
+Limite diário do Drive (750 GB) — retomando automaticamente	Límite diario de Drive (750 GB) — reanudando automáticamente
+Enviando	Subiendo
+Tentar falhas	Reintentar fallos
+Na fila	En cola
+Baixando	Descargando
+No Drive	En Drive
+Com erro	Con error
+Erro	Error
+arquivos selecionados	archivos seleccionados
+Filtrar arquivos do torrent	Filtrar archivos del torrent
+Marcar tudo	Marcar todo
+Limpar tudo	Limpiar todo
+Salvar seleção	Guardar selección
+Seleção salva — clique em Iniciar para começar.	Selección guardada — pulsa Iniciar para empezar.
+Entre na conta do Google para arquivar torrents no Drive.	Inicia sesión en Google para archivar torrents en Drive.
+Ir para Conta	Ir a Cuenta
+Limite máximo ocupado no seu HD enquanto o Prisma baixa, envia pro Drive e apaga.	Espacio máximo ocupado en el disco mientras Prisma descarga, sube a Drive y borra los archivos terminados.
+Cota diária do Drive	Cuota diaria de Drive
+torrent	torrent
+torrents	torrents
+Pause o envio antes de alterar a seleção de arquivos.	Pausa el envío antes de cambiar la selección de archivos.
+Entre na conta do Google (aba Conta) antes de iniciar.	Inicia sesión en Google (pestaña Cuenta) antes de empezar.
+Já existe um torrent em andamento — pause-o antes de iniciar outro.	Ya hay un torrent en curso — páusalo antes de iniciar otro.
+Selecione os arquivos desse torrent antes de iniciar.	Selecciona los archivos de este torrent antes de iniciar.
+Selecione ao menos um arquivo.	Selecciona al menos un archivo.
+Cota local ocupada por arquivos com erro — clique em Tentar falhas ou aumente a cota.	La cuota local está ocupada por archivos con error — pulsa Reintentar fallos o aumenta la cuota.
+qBittorrent pediu login — informe usuário/senha ou ative 'Ignorar autenticação em localhost' na Web UI.	qBittorrent pidió inicio de sesión — introduce usuario/contraseña o activa 'Omitir autenticación para clientes en localhost' en la Web UI.
+Login recusado pelo qBittorrent (usuário ou senha incorretos).	Inicio de sesión rechazado por qBittorrent (usuario o contraseña incorrectos).
+Endereço do qBittorrent deve começar com http:// ou https://.	La dirección de qBittorrent debe empezar por http:// o https://.
+Tamanho no Drive não confere com o arquivo local — mantido no PC.	El tamaño en Drive no coincide con el archivo local — conservado en el PC.
+O Drive não confirmou o SHA-256 do arquivo — mantido no PC.	Drive no confirmó el SHA-256 del archivo — conservado en el PC.
+Testando…	Probando…
+Testar conexão	Probar conexión
+Porta da Web UI do qBittorrent (ex.: 8080 ou 8081).	Puerto de la Web UI de qBittorrent (ej.: 8080 o 8081).
+Retomar sozinho se o PC reiniciar	Reanudar solo si el PC se reinicia
+Retomando automaticamente (aguardando o qBittorrent abrir)…	Reanudando automáticamente (esperando a que abra qBittorrent)…
+Ative Opções → Web UI no qBittorrent, ajuste a porta se precisar e clique em Testar conexão.	Activa Opciones → Interfaz web en qBittorrent, ajusta el puerto si hace falta y pulsa Probar conexión.

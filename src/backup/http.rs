@@ -140,6 +140,61 @@ impl Reply {
     pub fn json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).unwrap_or_default()
     }
+
+    /// Valor de um cookie vindo em `Set-Cookie: name=value; ...`.
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        for line in self.headers.lines() {
+            let Some((k, v)) = line.split_once(':') else { continue };
+            if !k.trim().eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            let pair = v.trim().split(';').next().unwrap_or("");
+            if let Some((cn, cv)) = pair.split_once('=') {
+                let cv = cv.trim();
+                if cn.trim().eq_ignore_ascii_case(name) && !cv.is_empty() {
+                    return Some(cv.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Separa `http://` ou `https://`, host, porta e caminho.
+fn parse_url(url: &str) -> Result<(bool, &str, u16, String), String> {
+    let (secure, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err("endereço sem http:// ou https://".into());
+    };
+    let (authority, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
+    if authority.is_empty() {
+        return Err("endereço sem host".into());
+    }
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        // IPv6 literal: [::1]:8080 ou [::1]
+        let (h, tail) = r.split_once(']').ok_or("endereço IPv6 inválido")?;
+        if tail.is_empty() {
+            (h, default_port)
+        } else if let Some(ps) = tail.strip_prefix(':') {
+            (h, ps.parse::<u16>().map_err(|_| "porta inválida")?)
+        } else {
+            return Err("endereço IPv6 inválido".into());
+        }
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        (h, ps.parse::<u16>().map_err(|_| "porta inválida")?)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() {
+        return Err("endereço sem host".into());
+    }
+    if port == 0 {
+        return Err("porta inválida".into());
+    }
+    Ok((secure, host, port, path))
 }
 
 /// Resposta maior que isto é erro: o backup só recebe JSON pequeno.
@@ -164,6 +219,19 @@ impl Http {
             // Pedaço de 32 MiB num link lento passa dos 30 s padrão de envio.
             let _ = WinHttpSetTimeouts(session.0, 0, 30_000, 300_000, 300_000);
             Some(Http { session, limiter })
+        }
+    }
+
+    /// Sessão para serviços locais (ex.: qBittorrent em 127.0.0.1), sem proxy do sistema e timeout curto.
+    pub fn local() -> Option<Http> {
+        let agent = HSTRING::from(format!("Prisma/{}", env!("CARGO_PKG_VERSION")));
+        unsafe {
+            let session = Handle(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+            if session.0.is_null() {
+                return None;
+            }
+            let _ = WinHttpSetTimeouts(session.0, 0, 10_000, 30_000, 30_000);
+            Some(Http { session, limiter: Arc::new(RateLimiter::new(0)) })
         }
     }
 
@@ -200,15 +268,15 @@ impl Http {
 
     #[allow(clippy::too_many_arguments)]
     fn exchange(&self, verb: &str, url: &str, headers: &str, len: u64, body: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>, mut out: Option<&mut dyn std::io::Write>, throttled: bool, cancel: Option<&AtomicBool>) -> Result<Reply, String> {
-        let rest = url.strip_prefix("https://").ok_or("endereço sem https")?;
-        let (host, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
+        let (secure, host, port, path) = parse_url(url)?;
         let len32 = u32::try_from(len).map_err(|_| "pedaço grande demais".to_string())?;
         unsafe {
-            let conn = Handle(WinHttpConnect(self.session.0, &HSTRING::from(host), 443, 0));
+            let conn = Handle(WinHttpConnect(self.session.0, &HSTRING::from(host), port, 0));
             if conn.0.is_null() {
                 return Err(fail("conexão"));
             }
-            let req = Handle(WinHttpOpenRequest(conn.0, &HSTRING::from(verb), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE));
+            let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+            let req = Handle(WinHttpOpenRequest(conn.0, &HSTRING::from(verb), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
             if req.0.is_null() {
                 return Err(fail("pedido"));
             }
@@ -354,5 +422,20 @@ mod tests {
         let t = Instant::now();
         assert!(!l2.acquire(50_000, Some(&cancel)));
         assert!(t.elapsed() < Duration::from_secs(1), "demorou para cancelar: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn parse_url_e_cookie() {
+        assert_eq!(parse_url("https://www.googleapis.com/drive/v3/files").unwrap(), (true, "www.googleapis.com", 443, "/drive/v3/files".into()));
+        assert_eq!(parse_url("http://127.0.0.1:8080/api/v2/app/version").unwrap(), (false, "127.0.0.1", 8080, "/api/v2/app/version".into()));
+        assert_eq!(parse_url("http://localhost").unwrap(), (false, "localhost", 80, "/".into()));
+        assert_eq!(parse_url("http://[::1]:8080/a").unwrap(), (false, "::1", 8080, "/a".into()));
+        assert!(parse_url("ftp://127.0.0.1").is_err());
+        assert!(parse_url("http://127.0.0.1:abc/a").is_err());
+        assert!(parse_url("http://127.0.0.1:0/a").is_err());
+
+        let r = Reply { status: 200, headers: "HTTP/1.1 200 OK\r\nSet-Cookie: SID=; path=/\r\nSet-Cookie: SID=abc123; HttpOnly; path=/\r\n".into(), body: Vec::new() };
+        assert_eq!(r.cookie("SID").as_deref(), Some("abc123"));
+        assert_eq!(r.cookie("outro"), None);
     }
 }

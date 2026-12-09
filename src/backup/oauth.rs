@@ -99,10 +99,10 @@ fn b64url(data: &[u8]) -> String {
     crate::sys::quick::b64(data).trim_end_matches('=').replace('+', "-").replace('/', "_")
 }
 
-fn read_cred() -> Option<String> {
+pub(super) fn read_cred_key(key: &str) -> Option<String> {
     unsafe {
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
-        CredReadW(&HSTRING::from(cred()), CRED_TYPE_GENERIC, None, &mut p).ok()?;
+        CredReadW(&HSTRING::from(key), CRED_TYPE_GENERIC, None, &mut p).ok()?;
         let c = &*p;
         let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
         let s = String::from_utf8(blob.to_vec()).ok();
@@ -111,8 +111,8 @@ fn read_cred() -> Option<String> {
     }
 }
 
-fn write_cred(token: &str) -> bool {
-    let mut target: Vec<u16> = cred().encode_utf16().chain([0]).collect();
+pub(super) fn write_cred_key(key: &str, token: &str) -> bool {
+    let mut target: Vec<u16> = key.encode_utf16().chain([0]).collect();
     let mut user: Vec<u16> = "Prisma".encode_utf16().chain([0]).collect();
     let mut blob = token.as_bytes().to_vec();
     let c = CREDENTIALW {
@@ -125,6 +125,20 @@ fn write_cred(token: &str) -> bool {
         ..Default::default()
     };
     unsafe { CredWriteW(&c, 0).is_ok() }
+}
+
+pub(super) fn delete_cred_key(key: &str) {
+    unsafe {
+        let _ = CredDeleteW(&HSTRING::from(key), CRED_TYPE_GENERIC, None);
+    }
+}
+
+fn read_cred() -> Option<String> {
+    read_cred_key(cred())
+}
+
+fn write_cred(token: &str) -> bool {
+    write_cred_key(cred(), token)
 }
 
 pub fn logged_in() -> bool {

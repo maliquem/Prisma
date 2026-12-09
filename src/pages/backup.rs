@@ -14,6 +14,7 @@ use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::sys::copylist;
 use super::backup_drivefs;
+use super::backup_torrent;
 use super::backup_tree::{self, Tree};
 use super::backup_saves;
 
@@ -26,7 +27,8 @@ pub const PICK_FILE: usize = 3;
 
 const TAB_SAVES: usize = 2;
 const TAB_DRIVEFS: usize = 3;
-pub(super) const TAB_ACCOUNT: usize = 4;
+const TAB_TORRENT: usize = 4;
+pub(super) const TAB_ACCOUNT: usize = 5;
 
 const DAYS: [&str; 7] = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 const KINDS: [&str; 6] = ["Sempre que tiver algo novo", "A cada algumas horas", "Todo dia", "Dias da semana", "Todo mês", "Só quando eu mandar"];
@@ -103,6 +105,8 @@ pub struct Data {
     pub(super) saves: backup_saves::State,
     /// A aba App do Drive (`DriveFS`).
     pub(super) dfs: backup_drivefs::State,
+    /// A aba Torrent → Drive.
+    pub(super) torrent: backup_torrent::State,
 }
 
 impl Data {
@@ -539,8 +543,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if !s.folders.iter().any(|f| f.id == app.bk.sel) {
         app.bk.sel = s.folders.first().map_or(0, |f| f.id);
     }
-    // Saves e App do Drive usam toda a altura, sem os botões nem o rodapé das pastas do Prisma.
-    let own_layout = matches!(app.bk.tab, TAB_SAVES | TAB_DRIVEFS);
+    // Saves, App do Drive e Torrent usam toda a altura, sem os botões nem o rodapé das pastas do Prisma.
+    let own_layout = matches!(app.bk.tab, TAB_SAVES | TAB_DRIVEFS | TAB_TORRENT);
     header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", if own_layout { 28.0 } else { 340.0 });
     let any = !s.folders.is_empty();
     if !own_layout {
@@ -557,7 +561,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     let x = a.x + 28.0;
-    ui.tabs("bk-tab", x, 88.0, &["Estado", "Regras e agenda", "Saves", "App do Drive", "Conta"].map(tr), &mut app.bk.tab, true, None);
+    ui.tabs("bk-tab", x, 88.0, &["Estado", "Regras e agenda", "Saves", "App do Drive", "Torrent", "Conta"].map(tr), &mut app.bk.tab, true, None);
     if app.bk.tab == TAB_SAVES {
         backup_saves::draw(ui, app, s.logged_in, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
         // Clicar na aba muda de quadro: o cabeçalho e o rodapé acompanham no próximo.
@@ -566,6 +570,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if app.bk.tab == TAB_DRIVEFS {
         backup_drivefs::draw(ui, app, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
+        ui.s.needs_redraw |= !own_layout;
+        return;
+    }
+    if app.bk.tab == TAB_TORRENT {
+        backup_torrent::draw(ui, app, s.logged_in, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
         ui.s.needs_redraw |= !own_layout;
         return;
     }
@@ -1344,6 +1353,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
         p if p.starts_with("backup-rules") => 1,
         "backup-account" | "backup-no-client" | "backup-speedtest" | "backup-speedtest-running" => TAB_ACCOUNT,
         p if p.starts_with("backup-drivefs") => TAB_DRIVEFS,
+        p if p.starts_with("backup-torrent") => TAB_TORRENT,
         p if p.starts_with("backup-saves") => TAB_SAVES,
         _ => 0,
     };
@@ -1376,6 +1386,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
     };
     backup_drivefs::test_fill(&mut d.dfs, page);
     backup_saves::test_fill(&mut d.saves, page);
+    backup_torrent::test_fill(&mut d.torrent, page);
     if page == "backup-saves-login" || page == "backup-no-client" {
         if let Some(s) = &mut d.snap {
             s.logged_in = false;

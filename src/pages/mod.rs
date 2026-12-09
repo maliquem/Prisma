@@ -5,6 +5,7 @@ pub mod analyze;
 pub mod backup;
 mod backup_drivefs;
 pub mod backup_saves;
+mod backup_torrent;
 mod backup_tree;
 mod capture;
 pub mod copies;

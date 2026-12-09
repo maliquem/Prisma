@@ -3942,3 +3942,58 @@ Ignorar pastas de build, dependências e cache	忽略构建、依赖和缓存文
 node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle、缓存和编译产物。
 Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive	重新扫描电脑上的文件夹并更新列表和计数，不会上传到 Drive
 Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.	已添加文件夹。调整规则后，点击“仅此文件夹”或“立即执行”即可开始上传。
+Torrent	种子
+Cota no disco:	磁盘配额:
+Usuário (opcional)	用户名（可选）
+Senha (opcional)	密码（可选）
+Senha salva (trocar)	已保存密码（修改）
+Conectar	连接
+Conectando…	正在连接…
+Ative Opções → Web UI no qBittorrent e clique em Conectar.	请在 qBittorrent 中启用 选项 → Web UI，然后点击连接。
+Sem seleção	未选择
+Em andamento	进行中
+com erro	失败
+Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Conectar.	暂无种子列表。请先在 qBittorrent 中暂停添加种子，再点击连接。
+Conecte ao qBittorrent para escolher um torrent. Você poderá selecionar apenas as pastas ou arquivos que quer arquivar no Google Drive.	连接 qBittorrent 以选择种子。你可以只勾选需要归档到 Google 云端硬盘的文件夹或文件。
+Este torrent ainda não tem arquivos selecionados. Escolha as pastas ou arquivos que deseja enviar — o Prisma baixa dentro da cota de disco, sobe cada arquivo pronto para o Drive e apaga do PC.	此种子尚未选择文件。勾选要归档的文件夹或文件——Prisma 会在磁盘配额内分段下载，每完成一个文件就立即上传到云端硬盘并从本地删除。
+Carregando arquivos…	正在加载文件…
+Selecionar arquivos…	选择文件…
+no Drive	已上传
+Em disco	本地占用
+Limite diário do Drive (750 GB) — retomando automaticamente	云端硬盘每日限额（750 GB）— 将自动恢复
+Enviando	正在上传
+Tentar falhas	重试失败项
+Na fila	排队中
+Baixando	下载中
+No Drive	已上传
+Com erro	失败
+Erro	错误
+arquivos selecionados	个文件已选
+Filtrar arquivos do torrent	筛选种子文件
+Marcar tudo	全选
+Limpar tudo	清空
+Salvar seleção	保存选择
+Seleção salva — clique em Iniciar para começar.	选择已保存 — 点击开始即可运行。
+Entre na conta do Google para arquivar torrents no Drive.	请先登录 Google 账号以将种子归档到云端硬盘。
+Ir para Conta	前往账号
+Limite máximo ocupado no seu HD enquanto o Prisma baixa, envia pro Drive e apaga.	Prisma 在下载、上传到云端硬盘并删除已完成文件期间占用的最大本地磁盘空间。
+Cota diária do Drive	云端硬盘每日限额
+torrent	个种子
+torrents	个种子
+Pause o envio antes de alterar a seleção de arquivos.	更改文件选择前请先暂停传输。
+Entre na conta do Google (aba Conta) antes de iniciar.	开始前请先在“账号”标签页登录 Google 账号。
+Já existe um torrent em andamento — pause-o antes de iniciar outro.	已有另一个种子正在运行 — 请先暂停后再启动新的。
+Selecione os arquivos desse torrent antes de iniciar.	开始前请先选择此种子的文件。
+Selecione ao menos um arquivo.	请至少选择一个文件。
+Cota local ocupada por arquivos com erro — clique em Tentar falhas ou aumente a cota.	本地配额已被失败文件占满 — 请点击重试失败项或增大配额。
+qBittorrent pediu login — informe usuário/senha ou ative 'Ignorar autenticação em localhost' na Web UI.	qBittorrent 需要登录 — 请填写用户名/密码，或在 Web UI 中启用“对本地主机上的客户端跳过身份验证”。
+Login recusado pelo qBittorrent (usuário ou senha incorretos).	qBittorrent 拒绝登录（用户名或密码错误）。
+Endereço do qBittorrent deve começar com http:// ou https://.	qBittorrent 地址必须以 http:// 或 https:// 开头。
+Tamanho no Drive não confere com o arquivo local — mantido no PC.	云端硬盘中的文件大小与本地不符 — 已保留在本地。
+O Drive não confirmou o SHA-256 do arquivo — mantido no PC.	云端硬盘未确认文件 SHA-256 — 已保留在本地。
+Testando…	测试中…
+Testar conexão	测试连接
+Porta da Web UI do qBittorrent (ex.: 8080 ou 8081).	qBittorrent Web UI 端口（如 8080 或 8081）。
+Retomar sozinho se o PC reiniciar	电脑重启后自动继续
+Retomando automaticamente (aguardando o qBittorrent abrir)…	正在自动继续（等待 qBittorrent 启动）…
+Ative Opções → Web UI no qBittorrent, ajuste a porta se precisar e clique em Testar conexão.	请在 qBittorrent 中启用 选项 → Web UI，按需修改端口并点击测试连接。

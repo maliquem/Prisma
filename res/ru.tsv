@@ -3942,3 +3942,58 @@ Ignorar pastas de build, dependências e cache	Игнорировать папк
 node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, кэши и артефакты сборки.
 Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive	Повторно сканирует папку на ПК и обновляет список и счётчики без загрузки на Диск
 Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.	Папка добавлена. Настройте правила и нажмите «Только эта папка» или «Выполнить», когда будете готовы загрузить.
+Torrent	Торрент
+Cota no disco:	Квота на диске:
+Usuário (opcional)	Логин (необязательно)
+Senha (opcional)	Пароль (необязательно)
+Senha salva (trocar)	Пароль сохранён (сменить)
+Conectar	Подключить
+Conectando…	Подключение…
+Ative Opções → Web UI no qBittorrent e clique em Conectar.	Включите Настройки → Веб-интерфейс в qBittorrent и нажмите Подключить.
+Sem seleção	Не выбрано
+Em andamento	В работе
+com erro	с ошибкой
+Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Conectar.	Торрентов пока нет. Добавьте торрент на паузе в qBittorrent и нажмите Подключить.
+Conecte ao qBittorrent para escolher um torrent. Você poderá selecionar apenas as pastas ou arquivos que quer arquivar no Google Drive.	Подключитесь к qBittorrent, чтобы выбрать торрент. Вы сможете отметить только нужные папки или файлы для архивации на Google Диск.
+Este torrent ainda não tem arquivos selecionados. Escolha as pastas ou arquivos que deseja enviar — o Prisma baixa dentro da cota de disco, sobe cada arquivo pronto para o Drive e apaga do PC.	Для этого торрента ещё не выбраны файлы. Выберите нужные папки или файлы — Prisma скачает их в пределах квоты диска, загрузит каждый готовый файл на Диск и удалит с ПК.
+Carregando arquivos…	Загрузка списка…
+Selecionar arquivos…	Выбрать файлы…
+no Drive	на Диске
+Em disco	На диске
+Limite diário do Drive (750 GB) — retomando automaticamente	Дневной лимит Диска (750 ГБ) — автоматическое продолжение
+Enviando	Загрузка
+Tentar falhas	Повторить ошибки
+Na fila	В очереди
+Baixando	Скачивание
+No Drive	На Диске
+Com erro	С ошибкой
+Erro	Ошибка
+arquivos selecionados	файлов выбрано
+Filtrar arquivos do torrent	Фильтр файлов торрента
+Marcar tudo	Выбрать все
+Limpar tudo	Снять все
+Salvar seleção	Сохранить выбор
+Seleção salva — clique em Iniciar para começar.	Выбор сохранён — нажмите Старт для запуска.
+Entre na conta do Google para arquivar torrents no Drive.	Войдите в аккаунт Google для архивации торрентов на Диск.
+Ir para Conta	К аккаунту
+Limite máximo ocupado no seu HD enquanto o Prisma baixa, envia pro Drive e apaga.	Максимум места на диске, пока Prisma скачивает, загружает на Диск и удаляет готовые файлы.
+Cota diária do Drive	Дневной лимит Диска
+torrent	торрент
+torrents	торрентов
+Pause o envio antes de alterar a seleção de arquivos.	Приостановите передачу перед изменением выбора файлов.
+Entre na conta do Google (aba Conta) antes de iniciar.	Войдите в аккаунт Google (вкладка Аккаунт) перед запуском.
+Já existe um torrent em andamento — pause-o antes de iniciar outro.	Другой торрент уже выполняется — поставьте его на паузу перед запуском нового.
+Selecione os arquivos desse torrent antes de iniciar.	Выберите файлы этого торрента перед запуском.
+Selecione ao menos um arquivo.	Выберите хотя бы один файл.
+Cota local ocupada por arquivos com erro — clique em Tentar falhas ou aumente a cota.	Квота диска занята файлами с ошибками — нажмите Повторить ошибки или увеличьте квоту.
+qBittorrent pediu login — informe usuário/senha ou ative 'Ignorar autenticação em localhost' na Web UI.	qBittorrent требует вход — введите логин/пароль или включите «Не требовать авторизацию для клиентов на localhost» в Web UI.
+Login recusado pelo qBittorrent (usuário ou senha incorretos).	qBittorrent отклонил вход (неверный логин или пароль).
+Endereço do qBittorrent deve começar com http:// ou https://.	Адрес qBittorrent должен начинаться с http:// или https://.
+Tamanho no Drive não confere com o arquivo local — mantido no PC.	Размер на Диске не совпадает с локальным файлом — файл оставлен на ПК.
+O Drive não confirmou o SHA-256 do arquivo — mantido no PC.	Диск не подтвердил SHA-256 файла — файл оставлен на ПК.
+Testando…	Проверка…
+Testar conexão	Проверить связь
+Porta da Web UI do qBittorrent (ex.: 8080 ou 8081).	Порт Web UI qBittorrent (напр., 8080 или 8081).
+Retomar sozinho se o PC reiniciar	Автопродолжение после перезагрузки ПК
+Retomando automaticamente (aguardando o qBittorrent abrir)…	Автоматическое продолжение (ожидание запуска qBittorrent)…
+Ative Opções → Web UI no qBittorrent, ajuste a porta se precisar e clique em Testar conexão.	Включите Настройки → Веб-интерфейс в qBittorrent, укажите порт и нажмите Проверить связь.

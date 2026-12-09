@@ -42,11 +42,13 @@ mod index;
 pub(crate) mod oauth;
 mod plan;
 pub(crate) mod provider;
+pub mod qbt;
 mod run;
 pub mod saves;
 mod scan;
 mod schedule;
 mod speedtest;
+pub mod torrent;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -162,6 +164,7 @@ pub fn start() {
     }
     let e = engine().clone();
     let _ = std::thread::Builder::new().name("backup".into()).spawn(move || e.serve());
+    torrent::start();
 }
 
 pub fn folders() -> Vec<Folder> {
@@ -441,6 +444,10 @@ pub fn set_chunk_mb(mb: u64) {
     let e = engine();
     e.chunk.store(run::fit_chunk(mb << 20), Relaxed);
     e.save_folders();
+}
+
+pub(crate) fn chunk_bytes() -> u64 {
+    engine().chunk.load(Relaxed)
 }
 
 /// Limite global de upload em MB/s (`0` = ilimitado).
