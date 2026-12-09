@@ -4047,3 +4047,5 @@ Pasta compartilhada	Carpeta compartida
 Download iniciado	Descarga iniciada
 Ignorar pastas de build, dependências e cache	Ignorar carpetas de compilación, dependencias y caché
 node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, cachés y artefactos de compilación.
+Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive	Vuelve a explorar la carpeta en el PC y actualiza la lista y los totales sin subir nada a Drive
+Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.	Carpeta añadida. Ajusta las reglas y haz clic en “Solo esta carpeta” o “Hacer ahora” cuando quieras subir.

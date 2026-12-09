@@ -3940,3 +3940,5 @@ Pasta compartilhada	Общая папка
 Download iniciado	Загрузка начата
 Ignorar pastas de build, dependências e cache	Игнорировать папки сборки, зависимостей и кэша
 node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, кэши и артефакты сборки.
+Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive	Повторно сканирует папку на ПК и обновляет список и счётчики без загрузки на Диск
+Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.	Папка добавлена. Настройте правила и нажмите «Только эта папка» или «Выполнить», когда будете готовы загрузить.

@@ -205,6 +205,12 @@ pub struct Engine {
     decided: Mutex<HashMap<u32, (bool, Sim)>>,
     /// Caminhos que a tela mandou tirar do Drive (`trash_remote`).
     purge: Mutex<HashMap<u32, Vec<String>>>,
+    /// Pastas com revarredura local da lista em andamento (`true` = rodar mais uma vez ao terminar).
+    rescanning: Mutex<HashMap<u32, bool>>,
+    /// Sobe em toda atualização de `views` (`show`/`prune_view`) para a tela recarregar a lista.
+    view_gen: AtomicU64,
+    /// Sobe quando `round()` atualiza o estado das pastas, evitando que `rescan_one` velho sobrescreva.
+    round_gen: AtomicU64,
 }
 
 /// Uma pasta durante a rodada.
@@ -256,6 +262,9 @@ impl Engine {
             waiting: Mutex::default(),
             decided: Mutex::default(),
             purge: Mutex::default(),
+            rescanning: Mutex::default(),
+            view_gen: AtomicU64::new(0),
+            round_gen: AtomicU64::new(0),
         }
     }
 
@@ -340,6 +349,83 @@ impl Engine {
 
     pub fn forget_view(&self, id: u32) {
         self.views.lock().unwrap().remove(&id);
+    }
+
+    pub fn view_gen(&self) -> u64 {
+        self.view_gen.load(Relaxed)
+    }
+
+    pub fn clear_waiting(&self, id: u32) {
+        self.waiting.lock().unwrap().remove(&id);
+        self.decided.lock().unwrap().remove(&id);
+    }
+
+    /// Filtra na hora o `View` já carregado na tela contra as exclusões atuais da pasta (sem esperar a varredura).
+    pub fn prune_view(&self, id: u32) {
+        let Some(f) = self.folders.lock().unwrap().iter().find(|f| f.id == id).cloned() else { return };
+        if f.is_file {
+            return;
+        }
+        let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
+        let cache = scan::BuildCache::default();
+        let mut views = self.views.lock().unwrap();
+        if let Some(v) = views.get_mut(&id) {
+            v.items.retain(|it| {
+                !plan::excluded(&it.rel, &f.excl)
+                    && !own.as_deref().is_some_and(|o| inside(&it.rel, o))
+                    && !(f.ignore_build && cache.is_build_file(&f.root, &it.rel))
+            });
+            self.view_gen.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Revarre a pasta localmente em segundo plano e atualiza lista e contagens sem enviar nada ao Drive.
+    /// Chamadas repetidas para a mesma pasta se fundem numa única revarredura extra ao terminar.
+    pub fn rescan_one(self: &Arc<Self>, id: u32) {
+        {
+            let mut r = self.rescanning.lock().unwrap();
+            if let Some(again) = r.get_mut(&id) {
+                *again = true;
+                return;
+            }
+            r.insert(id, false);
+        }
+        let me = self.clone();
+        let res = std::thread::Builder::new().name("backup-lista".into()).spawn(move || loop {
+            let gen0 = me.round_gen.load(Relaxed);
+            let f = me.folders.lock().unwrap().iter().find(|f| f.id == id).cloned();
+            let done = f.map(|f| {
+                let w = me.load(f);
+                let p = me.replan(&w);
+                (w, p)
+            });
+            let again = {
+                let mut r = me.rescanning.lock().unwrap();
+                if r.get(&id).copied().unwrap_or(false) {
+                    r.insert(id, false);
+                    true
+                } else {
+                    r.remove(&id);
+                    false
+                }
+            };
+            if again {
+                continue;
+            }
+            if let Some((w, p)) = done {
+                if me.round_gen.load(Relaxed) == gen0 {
+                    me.show(&w, &p);
+                }
+            }
+            break;
+        });
+        if res.is_err() {
+            self.rescanning.lock().unwrap().remove(&id);
+        }
+    }
+
+    pub fn is_rescanning(&self, id: u32) -> bool {
+        self.rescanning.lock().unwrap().contains_key(&id)
     }
 
     pub fn set_rate_mb(&self, mb: u32) {
@@ -590,6 +676,7 @@ impl Engine {
     /// delas. Sem provedor (sem login): só varre e mostra o estado.
     pub fn round(&self, pv: Option<&dyn Provider>, check: bool, only: Option<&HashSet<u32>>) -> Summary {
         let start = Instant::now();
+        self.round_gen.fetch_add(1, Relaxed);
         self.running.store(true, Relaxed);
         self.stop.store(false, Relaxed);
         for a in [&self.total, &self.done, &self.files] {
@@ -657,6 +744,7 @@ impl Engine {
         if self.folders.lock().unwrap().iter().any(|f| f.id == w.f.id) {
             let skipped = if p.absent { Skipped::default() } else { w.skipped };
             self.views.lock().unwrap().insert(w.f.id, View { absent: p.absent, items: p.items.clone(), skipped });
+            self.view_gen.fetch_add(1, Relaxed);
         }
     }
 
@@ -1772,6 +1860,20 @@ mod tests {
         // Com um arquivo válido novo na pasta -> não é ausente e lista os 12 para a lixeira do Drive.
         std::fs::write(root.join("novo.txt"), "ok").unwrap();
         assert_eq!(e.simulate(1, del).unwrap().trash_drive.len(), 12);
+
+        // 4) `prune_view` remove imediatamente itens recém-excluídos e `rescan_one` reconta sem enviar nada.
+        let e = Arc::new(e);
+        e.rescan_one(1);
+        for _ in 0..100 {
+            if !e.is_rescanning(1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(e.view(1).unwrap().items.iter().any(|i| i.rel == "novo.txt"));
+        e.folders.lock().unwrap()[0].excl.push("*.txt".into());
+        e.prune_view(1);
+        assert!(e.view(1).unwrap().items.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

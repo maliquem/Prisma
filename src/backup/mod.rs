@@ -134,6 +134,7 @@ pub struct Snapshot {
     pub threads: usize,
     pub chunk_mb: u64,
     pub rate_limit_mb: u32,
+    pub view_gen: u64,
 }
 
 static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
@@ -208,14 +209,18 @@ fn bad_path(p: &Path) -> bool {
     p.display().to_string().contains(['\t', '\n', '\r'])
 }
 
-/// Põe uma pasta no backup e pede a primeira rodada dela.
+/// Põe uma pasta no backup (ex.: menu do Explorer) e pede a primeira rodada imediatamente.
 pub fn add(root: &Path) -> Result<u32, &'static str> {
-    add_with(root, DEFAULT_EXCL.iter().map(|s| s.to_string()).collect())
+    add_inner(root, DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), Schedule::default(), true)
 }
 
-/// `add` já com a seleção da árvore: `excl` é a lista inteira (como em `set_excl`, padrões incluídos), e a
-/// primeira rodada já não envia o que ficou de fora.
+/// `add` pela árvore da tela: entra em `Manual` e só varre localmente (sem enviar antes de ela ajustar
+/// regras e exclusões em "Regras e agenda").
 pub fn add_with(root: &Path, excl: Vec<String>) -> Result<u32, &'static str> {
+    add_inner(root, excl, Schedule::Manual, false)
+}
+
+fn add_inner(root: &Path, excl: Vec<String>, sched: Schedule, start_now: bool) -> Result<u32, &'static str> {
     if !root.is_absolute() || !root.is_dir() || bad_path(root) {
         return Err("pasta não encontrada");
     }
@@ -228,12 +233,16 @@ pub fn add_with(root: &Path, excl: Vec<String>) -> Result<u32, &'static str> {
         let name = unique_name(&list, root, false);
         let id = e.next_id.fetch_add(1, Relaxed);
         let excl = clean(excl);
-        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched: Schedule::default(), last: 0, is_file: false, ignore_build: true });
+        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched, last: 0, is_file: false, ignore_build: true });
         id
     };
     e.save_folders();
     let _ = std::fs::remove_file(e.idx_path(id));
-    e.kick_one(id);
+    if start_now {
+        e.kick_one(id);
+    } else {
+        e.rescan_one(id);
+    }
     Ok(id)
 }
 
@@ -281,15 +290,60 @@ fn change(id: u32, f: impl FnOnce(&mut Folder)) {
 }
 
 pub fn set_rules(id: u32, rules: Rules) {
-    change(id, |f| f.rules = rules);
+    let e = engine();
+    let on_change = {
+        let mut list = e.folders.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = list.iter_mut().find(|x| x.id == id) {
+            x.rules = rules;
+            x.sched == Schedule::OnChange
+        } else {
+            false
+        }
+    };
+    e.save_folders();
+    if on_change {
+        e.kick_one(id);
+    } else {
+        e.rescan_one(id);
+    }
 }
 
 pub fn set_excl(id: u32, excl: Vec<String>) {
-    change(id, |f| f.excl = clean(excl));
+    change_excl(id, |f| f.excl = clean(excl));
 }
 
 pub fn set_ignore_build(id: u32, on: bool) {
-    change(id, |f| f.ignore_build = on);
+    change_excl(id, |f| f.ignore_build = on);
+}
+
+fn change_excl(id: u32, f: impl FnOnce(&mut Folder)) {
+    let e = engine();
+    let on_change = {
+        let mut list = e.folders.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = list.iter_mut().find(|x| x.id == id) {
+            f(x);
+            x.sched == Schedule::OnChange
+        } else {
+            false
+        }
+    };
+    e.save_folders();
+    e.clear_waiting(id);
+    e.prune_view(id);
+    if on_change {
+        e.kick_one(id);
+    } else {
+        e.rescan_one(id);
+    }
+}
+
+/// Atualiza a lista e as contagens da pasta no PC sem enviar nada ao Drive.
+pub fn rescan_folder(id: u32) {
+    engine().rescan_one(id);
+}
+
+pub fn rescanning(id: u32) -> bool {
+    engine().is_rescanning(id)
 }
 
 fn clean(excl: Vec<String>) -> Vec<String> {
@@ -345,6 +399,7 @@ pub fn snapshot() -> Snapshot {
         threads: e.threads.load(Relaxed),
         chunk_mb: e.chunk.load(Relaxed) >> 20,
         rate_limit_mb: e.rate_mb.load(Relaxed),
+        view_gen: e.view_gen(),
     }
 }
 

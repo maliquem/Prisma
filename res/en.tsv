@@ -4053,3 +4053,5 @@ Pasta compartilhada	Shared folder
 Download iniciado	Download started
 Ignorar pastas de build, dependências e cache	Ignore build, dependency, and cache folders
 node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle, caches, and build artifacts.
+Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive	Rescans the folder on this PC and updates the list and counts without uploading to Drive
+Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.	Folder added. Adjust the rules and click “This folder only” or “Run now” when ready to upload.

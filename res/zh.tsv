@@ -3940,3 +3940,5 @@ Pasta compartilhada	已共享的文件夹
 Download iniciado	已开始下载
 Ignorar pastas de build, dependências e cache	忽略构建、依赖和缓存文件夹
 node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.	node_modules, target, build, dist, .venv, __pycache__, .gradle、缓存和编译产物。
+Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive	重新扫描电脑上的文件夹并更新列表和计数，不会上传到 Drive
+Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.	已添加文件夹。调整规则后，点击“仅此文件夹”或“立即执行”即可开始上传。

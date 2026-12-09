@@ -48,6 +48,7 @@ struct ListKey {
     filter: usize,
     search: String,
     counts: [usize; 4],
+    view_gen: u64,
     last: Option<SystemTime>,
 }
 
@@ -273,6 +274,7 @@ fn confirm(app: &mut App) {
             Ok(id) => {
                 app.bk.sel = id;
                 app.bk.tab = 1;
+                app.toast.info("Pasta adicionada. Ajuste as regras e clique em “Só esta pasta” ou “Fazer agora” quando quiser enviar.");
             }
             Err(why) => {
                 app.toast.info(why);
@@ -630,10 +632,29 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
 fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     let x = r.x + 16.0;
     let w = r.w - 32.0;
-    let path_w = if f.is_file { w - 170.0 } else { w - 330.0 };
-    ui.c.text_raw(rect(x, r.y + 14.0, path_w, 36.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_raw(rect(x, r.y + 12.0, w, 20.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
+    let mut by = r.y + 38.0;
+    let mut bx = x;
+    let mut place = |bw: f32| {
+        if bx > x && bx + bw > x + w {
+            bx = x;
+            by += 40.0;
+        }
+        let out = rect(bx, by, bw.min(w), 34.0);
+        bx += bw + 8.0;
+        out
+    };
+    let busy = !app.bk.test && backup::rescanning(f.id);
+    let scan_lbl = if busy { "Atualizando…" } else { "Atualizar lista" };
+    let scan_r = place(144.0);
+    if ui.button_ex("bk-rescan", scan_r, scan_lbl, false, !busy) {
+        backup::rescan_folder(f.id);
+        app.bk.stale();
+        ui.s.needs_redraw = true;
+    }
+    ui.tip(scan_r, "Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive");
     if !f.is_file {
-        let files = rect(r.right() - 326.0, r.y + 14.0, 150.0, 36.0);
+        let files = place(152.0);
         if ui.button_ex("bk-files", files, "Escolher arquivos", false, !f.absent) {
             open_tree(app, f.id);
         }
@@ -644,14 +665,15 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     } else {
         ("Só esta pasta", "Fazer agora, só nesta pasta")
     };
-    if ui.button_ex("bk-run1", rect(r.right() - 166.0, r.y + 14.0, 150.0, 36.0), run_lbl, false, !f.absent) {
+    let run_r = place(148.0);
+    if ui.button_ex("bk-run1", run_r, run_lbl, false, !f.absent) {
         backup::run_folder(f.id);
         app.bk.stale();
     }
-    ui.tip(rect(r.right() - 166.0, r.y + 14.0, 150.0, 36.0), run_tip);
+    ui.tip(run_r, run_tip);
 
     // Parada no limite: a faixa empurra o resto para baixo.
-    let mut top = r.y + 60.0;
+    let mut top = by + 44.0;
     if let Some(n) = app.bk.held(f.id) {
         let band = rect(x, top, w, 40.0);
         ui.c.round(band, 8.0, SIDE);
@@ -688,7 +710,7 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     ui.search("bk-search", rect(x, top + 84.0, w, 34.0), &mut app.bk.search, "Procurar arquivo");
 
     let d = &mut app.bk;
-    let key = ListKey { id: f.id, filter: d.filter, search: d.search.clone(), counts: [f.both, f.local_only, f.remote_only, f.pending], last: d.snap.as_ref().and_then(|s| s.progress.last) };
+    let key = ListKey { id: f.id, filter: d.filter, search: d.search.clone(), counts: [f.both, f.local_only, f.remote_only, f.pending], view_gen: d.snap.as_ref().map_or(0, |s| s.view_gen), last: d.snap.as_ref().and_then(|s| s.progress.last) };
     if !d.test && d.key.as_ref() != Some(&key) {
         if d.key.as_ref().is_none_or(|k| (k.id, k.filter, &k.search) != (key.id, key.filter, &key.search)) {
             ui.reset_scroll("bk-items");
@@ -1315,7 +1337,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
         ..Default::default()
     };
     let rate_limit_mb = if matches!(page, "backup-account" | "backup-speedtest" | "backup") { 15 } else { 0 };
-    d.snap = Some(Snapshot { folders: views, progress, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32, rate_limit_mb });
+    d.snap = Some(Snapshot { folders: views, progress, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32, rate_limit_mb, view_gen: 0 });
     d.sel = if matches!(page, "backup-file" | "backup-file-rules") { 4 } else { 1 };
     d.tab = match page {
         "backup-file-rules" => 1,
