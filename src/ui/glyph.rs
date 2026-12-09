@@ -20,7 +20,7 @@ impl Style {
     pub fn of(f: Family, vid: u16) -> Self {
         match f {
             Family::DualSense | Family::Ds4 => Style::PlayStation,
-            Family::Xbox => Style::Xbox,
+            Family::Xbox | Family::Steam => Style::Xbox,
             // O 8BitDo vem com as letras na posição da Nintendo (B embaixo, A à direita).
             Family::EightBitDo | Family::Switch => Style::Nintendo,
             Family::Generic if vid == 0x057e => Style::Nintendo,
@@ -312,6 +312,7 @@ mod tests {
     fn style_follows_the_controller_and_nintendo_swaps_letters_by_position() {
         assert_eq!(Style::of(Family::DualSense, 0x054c), Style::PlayStation);
         assert_eq!(Style::of(Family::Xbox, 0x045e), Style::Xbox);
+        assert_eq!(Style::of(Family::Steam, 0x28de), Style::Xbox);
         assert_eq!(Style::of(Family::Generic, 0x057e), Style::Nintendo);
         assert_eq!(Style::of(Family::Generic, 0x1234), Style::Numbers);
         // O bit A é o botão de baixo: no Nintendo ele se chama B; o da direita (bit B) é o A.

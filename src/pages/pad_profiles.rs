@@ -433,7 +433,7 @@ fn buttons(f: Family) -> Vec<(pads::Buttons, String)> {
     for (b, n) in [(remap::LSU, "LS ↑"), (remap::LSD, "LS ↓"), (remap::LSL, "LS ←"), (remap::LSR, "LS →"), (remap::RSU, "RS ↑"), (remap::RSD, "RS ↓"), (remap::RSL, "RS ←"), (remap::RSR, "RS →")] {
         v.push((b, n.into()));
     }
-    if sony {
+    if sony || f == Family::Steam {
         for (b, n) in [(remap::TPU, "Touchpad ↑"), (remap::TPD, "Touchpad ↓"), (remap::TPL, "Touchpad ←"), (remap::TPR, "Touchpad →")] {
             v.push((b, n.into()));
         }
@@ -796,7 +796,7 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
             // A cópia não herda o padrão do programa: o padrão continua sendo um só.
             p.main &= rename;
             if !rename {
-                p.made_for = if matches!(family, Family::Generic | Family::EightBitDo | Family::Switch) { Family::Xbox } else { family };
+                p.made_for = if matches!(family, Family::Generic | Family::EightBitDo | Family::Switch | Family::Steam) { Family::Xbox } else { family };
             }
             let mut ok = remap::save(&p);
             if ok && rename {

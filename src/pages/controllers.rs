@@ -250,6 +250,25 @@ pub(super) fn button_names(f: Family) -> &'static [(pads::Buttons, &'static str)
         ],
         // Nomes do Pro Controller do Switch.
         Family::Switch => &[(A, "B"), (B, "A"), (X, "Y"), (Y, "X"), (LB, "L"), (RB, "R"), (LS, "L3"), (RS, "R3"), (BACK, "-"), (START, "+"), (GUIDE, "Home"), (PAD, "Capture")],
+        // Controles nativamente Steam Input (HORIPAD for Steam, Steam Controller e Steam Deck).
+        Family::Steam => &[
+            (A, "A"),
+            (B, "B"),
+            (X, "X"),
+            (Y, "Y"),
+            (LB, "LB"),
+            (RB, "RB"),
+            (LS, "L3"),
+            (RS, "R3"),
+            (BACK, "View"),
+            (START, "Menu"),
+            (GUIDE, "Steam"),
+            (PAD, "Touchpad"),
+            (L4, "L4"),
+            (R4, "R4"),
+            (PL, "PL"),
+            (PR, "PR"),
+        ],
         _ => &[(A, "A"), (B, "B"), (X, "X"), (Y, "Y"), (LB, "LB"), (RB, "RB"), (LS, "LS"), (RS, "RS"), (BACK, "View"), (START, "Menu"), (GUIDE, "Xbox")],
     }
 }
@@ -310,8 +329,8 @@ fn draw_page(ui: &mut Ui, app: &mut App, a: Rect) {
                     y = live.bottom() + 12.0;
                 } else {
                     y = draw_test(ui, app, p, rect(x, y, col, 0.0));
-                    y = draw_motion(ui, p, rect(x, y, col, 0.0));
                 }
+                y = draw_motion(ui, p, rect(x, y, col, 0.0));
                 y = draw_changes(ui, app, p.family, rect(x, y, col, 0.0));
                 ui.end_scroll();
                 if (y - top - app.pads.art_h).abs() > 0.5 {
@@ -667,7 +686,7 @@ fn art(f: Family) -> Option<(&'static str, &'static [u8], &'static [Hit])> {
         Family::DualSense => Some(("pad-ds", include_bytes!("../../res/pads/ds.png"), HITS_DS)),
         Family::Ds4 => Some(("pad-ds4", include_bytes!("../../res/pads/ds4.png"), HITS_DS4)),
         Family::Xbox => Some(("pad-xbox", include_bytes!("../../res/pads/xbox.png"), HITS_XBOX)),
-        Family::EightBitDo | Family::Switch | Family::Generic => None,
+        Family::EightBitDo | Family::Switch | Family::Steam | Family::Generic => None,
     }
 }
 
@@ -788,11 +807,13 @@ fn draw_test(ui: &mut Ui, app: &mut App, p: &Pad, at: Rect) -> f32 {
     r.bottom() + 12.0
 }
 
-/// Cartão do gyro e do touchpad (DualSense e DualShock 4): os três giros ao vivo, a calibração e
-/// os dedos no touchpad.
+/// Cartão do gyro e do touchpad (Sony, Steam e controles com IMU): os três giros ao vivo,
+/// a calibração e os dedos no touchpad quando o controle tem.
 fn draw_motion(ui: &mut Ui, p: &Pad, at: Rect) -> f32 {
     let tr = |s: &str| crate::i18n::tr(s).into_owned();
-    if !matches!(p.family, Family::DualSense | Family::Ds4) {
+    let sony = matches!(p.family, Family::DualSense | Family::Ds4);
+    let has_touch = sony || p.family == Family::Steam;
+    if !sony && !p.input.motion {
         return at.y;
     }
     let x = at.x + 16.0;
@@ -806,10 +827,10 @@ fn draw_motion(ui: &mut Ui, p: &Pad, at: Rect) -> f32 {
         ui.c.text_wrap(rect(x, r.y + 42.0, w, 40.0), &tr("Pelo Bluetooth, o gyro e o touchpad chegam quando o controle passa ao modo completo, que o Prisma pede ao conectar. Se não aparecerem, desligue e ligue o controle."), 12.0, MUTED, Weight::Regular);
         return r.bottom() + 12.0;
     }
-    let pad_h = (w * 0.45).floor();
-    let r = rect(at.x, at.y, at.w, 72.0 + 3.0 * 26.0 + 12.0 + pad_h + 16.0);
+    let pad_h = if has_touch { (w * 0.45).floor() } else { 0.0 };
+    let r = rect(at.x, at.y, at.w, 72.0 + 3.0 * 26.0 + if has_touch { 12.0 + pad_h + 16.0 } else { 12.0 });
     ui.card(r);
-    ui.title(rect(x, r.y + 12.0, w - 124.0, 22.0), "Gyro e touchpad");
+    ui.title(rect(x, r.y + 12.0, w - 124.0, 22.0), if has_touch { "Gyro e touchpad" } else { "Gyro" });
     let c = p.gyro_cal;
     if ui.button_ex("pad-gyro-cal", rect(r.right() - 132.0, r.y + 8.0, 116.0, 32.0), "Calibrar", false, !c.ask) {
         pads::calibrate_gyro();
@@ -837,15 +858,17 @@ fn draw_motion(ui: &mut Ui, p: &Pad, at: Rect) -> f32 {
         y += 26.0;
     }
     // Touchpad: o retângulo com um ponto por dedo.
-    let tp = rect(x, y + 12.0, w, pad_h);
-    ui.c.round_line(tp, 8.0, BORDER2, 1.5);
-    for (f, t) in i.touch.iter().enumerate() {
-        if let Some((tx, ty)) = t {
-            ui.c.circle(tp.x + tx * tp.w, tp.y + ty * tp.h, if f == 0 { 7.0 } else { 6.0 }, ACCENT);
+    if has_touch {
+        let tp = rect(x, y + 12.0, w, pad_h);
+        ui.c.round_line(tp, 8.0, BORDER2, 1.5);
+        for (f, t) in i.touch.iter().enumerate() {
+            if let Some((tx, ty)) = t {
+                ui.c.circle(tp.x + tx * tp.w, tp.y + ty * tp.h, if f == 0 { 7.0 } else { 6.0 }, ACCENT);
+            }
         }
-    }
-    if i.touch.iter().all(Option::is_none) {
-        ui.c.text_fit(tp, &tr("Toque no touchpad"), 12.0, MUTED, Align::Center, Weight::Regular);
+        if i.touch.iter().all(Option::is_none) {
+            ui.c.text_fit(tp, &tr("Toque no touchpad"), 12.0, MUTED, Align::Center, Weight::Regular);
+        }
     }
     r.bottom() + 12.0
 }

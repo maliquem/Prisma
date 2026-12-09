@@ -82,6 +82,9 @@ pub enum Family {
     /// Pro Controller do Switch e os que se passam por ele (o 8BitDo Pro 3 no modo S): relatório
     /// completo 0x30 com gyro, bateria e sticks calibrados.
     Switch,
+    /// Controles nativamente Steam Input (HORIPAD for Steam, Valve Steam Controller e Steam Deck):
+    /// botões no desenho Xbox com botões de trás, gyro e bateria.
+    Steam,
     /// HID genérico: botões numerados e eixos na ordem do controle.
     Generic,
 }
@@ -315,7 +318,7 @@ pub fn generic_buttons() -> u8 {
     list().iter().filter(|p| p.family == Family::Generic).map(|p| p.generic_buttons).max().filter(|n| *n > 0).unwrap_or(32)
 }
 
-/// Fotos de teste (`--test-pad=ds|ds4|xbox|8bitdo|switch|generic`, só no build de depuração): um controle de mentira com
+/// Fotos de teste (`--test-pad=ds|ds4|xbox|8bitdo|switch|steam|generic`, só no build de depuração): um controle de mentira com
 /// Cruz/A e R1/RB apertados, o gatilho esquerdo no meio e o stick esquerdo fora do centro.
 #[cfg(debug_assertions)]
 static FAKE: Mutex<Option<Pad>> = Mutex::new(None);
@@ -327,12 +330,13 @@ pub fn fake(kind: &str) {
         "ds4" => Family::Ds4,
         "8bitdo" => Family::EightBitDo,
         "switch" => Family::Switch,
+        "steam" => Family::Steam,
         "generic" => Family::Generic,
         _ => Family::Xbox,
     };
-    let extra = if family == Family::EightBitDo { L4 | PR } else { 0 };
+    let extra = if matches!(family, Family::EightBitDo | Family::Steam) { L4 | PR } else { 0 };
     let input = Input { buttons: A | RB | extra, lt: 0.6, lx: 0.6, ly: 0.4, gyro: [24.0, -90.0, 6.0], motion: family != Family::Xbox, touch: [Some((0.3, 0.45)), None], ..Default::default() };
-    let pad = Pad { key: "test".into(), name: nice_name(family, ""), family, link: Link::Usb, vid: 0, pid: 0, battery: Battery::Percent { pct: 82, charging: false }, input, rate: None, generic_buttons: 0, generic_axes: vec![], low_warned: false, jitter_warned: false, gyro_cal: GyroCal::default(), share: false };
+    let pad = Pad { key: "test".into(), name: nice_name(family, 0, ""), family, link: Link::Usb, vid: 0, pid: 0, battery: Battery::Percent { pct: 82, charging: false }, input, rate: None, generic_buttons: 0, generic_axes: vec![], low_warned: false, jitter_warned: false, gyro_cal: GyroCal::default(), share: false };
     let pad = if family != Family::Generic {
         pad
     } else {
@@ -980,15 +984,34 @@ unsafe fn devices() -> Vec<Dev> {
             HidD_FreePreparsedData(pre);
             r
         };
-        if ok && caps.UsagePage == 1 && (caps.Usage == 4 || caps.Usage == 5) {
+        let std_pad = caps.UsagePage == 1 && (caps.Usage == 4 || caps.Usage == 5);
+        if ok && (std_pad || caps.UsagePage >= 0xff00) {
             let mut a = HIDD_ATTRIBUTES { Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
             let _ = HidD_GetAttributes(h, &mut a);
-            out.push(Dev { path, vid: a.VendorID, pid: a.ProductID, name: hid_string(h, HidD_GetProductString), serial: hid_string(h, HidD_GetSerialNumberString), input_len: caps.InputReportByteLength, output_len: caps.OutputReportByteLength });
+            if std_pad || is_valve_steam_hid(a.VendorID, a.ProductID, caps.InputReportByteLength, &path) {
+                out.push(Dev { path, vid: a.VendorID, pid: a.ProductID, name: hid_string(h, HidD_GetProductString), serial: hid_string(h, HidD_GetSerialNumberString), input_len: caps.InputReportByteLength, output_len: caps.OutputReportByteLength });
+            }
         }
         let _ = CloseHandle(h);
     }
     let _ = SetupDiDestroyDeviceInfoList(set);
     out
+}
+
+/// Interface HID própria dos controles Valve (`0x28DE`): teclado e mouse ficam nas interfaces 0 e 1
+/// (página 1); o controle em si usa página de fabricante (`>= 0xFF00`) na interface 2 (com fio e
+/// Steam Deck), 1 a 4 (dongle sem fio) ou BLE.
+fn is_valve_steam_hid(vid: u16, pid: u16, input_len: u16, path: &str) -> bool {
+    if vid != 0x28de {
+        return false;
+    }
+    let p = path.to_ascii_lowercase();
+    match pid {
+        0x1102 | 0x1205 => p.contains("&mi_02"),
+        0x1142 => ["&mi_01", "&mi_02", "&mi_03", "&mi_04"].iter().any(|m| p.contains(m)),
+        0x1105 | 0x1106 => input_len >= 20,
+        _ => false,
+    }
 }
 
 fn family(vid: u16, pid: u16) -> Family {
@@ -999,17 +1022,25 @@ fn family(vid: u16, pid: u16) -> Family {
         // SN30 Pro têm firmware com outro formato e seguem como genéricos.
         (0x2dc8, 0x6003 | 0x6006 | 0x6009 | 0x6012 | 0x301b | 0x202f) => Family::EightBitDo,
         (0x057e, 0x2009) => Family::Switch,
+        // Controles nativamente Steam Input: HORIPAD for Steam (USB/BT), Steam Controller (USB/dongle/BLE) e Steam Deck.
+        (0x0f0d, 0x01ab | 0x0196) | (0x28de, 0x1102 | 0x1142 | 0x1105 | 0x1106 | 0x1205) => Family::Steam,
         _ => Family::Generic,
     }
 }
 
 /// Nome curto para a tela e os avisos: os controles Sony se chamam "Wireless Controller" no USB.
-fn nice_name(f: Family, name: &str) -> String {
+fn nice_name(f: Family, pid: u16, name: &str) -> String {
     match f {
         Family::DualSense => "DualSense".into(),
         Family::Ds4 => "DualShock 4".into(),
         Family::EightBitDo if name.is_empty() => "8BitDo".into(),
         Family::Switch if name.is_empty() => "Pro Controller".into(),
+        Family::Steam if name.is_empty() => match pid {
+            0x01ab | 0x0196 => "HORIPAD for Steam",
+            0x1205 => "Steam Deck",
+            _ => "Steam Controller",
+        }
+        .into(),
         _ if name.is_empty() => "Controle".into(),
         _ => name.to_string(),
     }
@@ -1541,6 +1572,391 @@ pub fn switch_pro(cal: &mut StickCal, r: &[u8]) -> Option<(Input, Option<Battery
     }
 }
 
+/// Estado entre relatórios para controles Valve Steam Controller (USB, dongle sem fio e BLE):
+/// remonta pacotes BLE de 18 bytes, separa stick esquerdo / touchpad esquerdo intercalados e
+/// guarda a última bateria vinda de pacotes de status.
+#[derive(Clone, Debug)]
+pub struct SteamState {
+    ble_buf: [u8; 145],
+    ble_next: u8,
+    buttons: u64,
+    lt: f32,
+    rt: f32,
+    stick: [i16; 2],
+    lpad: [i16; 2],
+    rpad: [i16; 2],
+    accel: [i16; 3],
+    gyro: [i16; 3],
+    motion: bool,
+    bat: Option<Battery>,
+    /// Dongle `0x1142` avisou que o controle desligou (`WIRELESS_EVENT_DISCONNECT`).
+    pub disconnected: bool,
+}
+
+impl Default for SteamState {
+    fn default() -> Self {
+        Self {
+            ble_buf: [0; 145],
+            ble_next: 0,
+            buttons: 0,
+            lt: 0.0,
+            rt: 0.0,
+            stick: [0; 2],
+            lpad: [0; 2],
+            rpad: [0; 2],
+            accel: [0; 3],
+            gyro: [0; 3],
+            motion: false,
+            bat: None,
+            disconnected: false,
+        }
+    }
+}
+
+impl SteamState {
+    fn sc_input(&self) -> Input {
+        let mut btns = self.buttons;
+        // Sem dedo no pad esquerdo e sem intercalar stick+pad, clique do pad esquerdo vale como LS.
+        if btns & (0x0008_0000 | 0x0080_0000) == 0 && btns & 0x0002_0000 != 0 {
+            btns = (btns & !0x0002_0000) | 0x0040_0000;
+        }
+        let mut b = 0;
+        for (mask, v) in [
+            (0x0000_0004u64, RB),
+            (0x0000_0008, LB),
+            (0x0000_0010, Y),
+            (0x0000_0020, B),
+            (0x0000_0040, X),
+            (0x0000_0080, A),
+            (0x0000_0100, UP),
+            (0x0000_0200, RIGHT),
+            (0x0000_0400, LEFT),
+            (0x0000_0800, DOWN),
+            (0x0000_1000, BACK),
+            (0x0000_2000, GUIDE),
+            (0x0000_4000, START),
+            (0x0000_8000, PL),
+            (0x0001_0000, PR),
+            (0x0002_0000, PAD),
+            (0x0004_0000, RS),
+            (0x0040_0000, LS),
+        ] {
+            if btns & mask != 0 {
+                b |= v;
+            }
+        }
+        let s16 = |v: i16| (v as f32 / 32767.0).clamp(-1.0, 1.0);
+        let rpad_on = btns & 0x0010_0000 != 0;
+        // Pad direito é o stick direito no Steam Controller; o esquerdo alimenta `touch[0]` na
+        // metade esquerda (0..0.5) para não disparar stick e touchpad ao mesmo tempo.
+        let lpad_touch = (btns & 0x0008_0000 != 0).then(|| {
+            (((self.lpad[0] as f32 / 65536.0 + 0.5) * 0.5).clamp(0.0, 0.5), (-self.lpad[1] as f32 / 65536.0 + 0.5).clamp(0.0, 1.0))
+        });
+        let mut i = Input {
+            buttons: b,
+            lx: s16(self.stick[0]),
+            ly: s16(self.stick[1]),
+            rx: if rpad_on { s16(self.rpad[0]) } else { 0.0 },
+            ry: if rpad_on { s16(self.rpad[1]) } else { 0.0 },
+            lt: self.lt,
+            rt: self.rt,
+            touch: [lpad_touch, None],
+            ..Default::default()
+        };
+        if self.motion {
+            let dps = 2000.0 / 32768.0;
+            let g = 2.0 / 32768.0;
+            i.gyro = [self.gyro[0] as f32 * dps, self.gyro[2] as f32 * dps, self.gyro[1] as f32 * dps];
+            i.accel = [self.accel[0] as f32 * g, self.accel[2] as f32 * g, -self.accel[1] as f32 * g];
+            i.motion = true;
+        }
+        i
+    }
+}
+
+/// Relatório do HORI Wireless HORIPAD for Steam (protocolo lido no driver do SDL, zlib; nada
+/// copiado): 0x07 no USB/dongle, 0x00 no Bluetooth. Byte 1-4 sticks; 5-7 direcional e botões
+/// (inclui FL/FR como L4/R4, M1/M2 como PL/PR e QAM como PAD); 8 RT, 9 LT; 12-23 gyro e
+/// acelerômetro (±2048 °/s, ±8 g); 24 bateria.
+pub fn steam_hori(r: &[u8]) -> Option<(Input, Option<Battery>)> {
+    if !matches!(r.first()?, 0x07 | 0x00) || r.len() < 10 {
+        return None;
+    }
+    let set = |byte: u8, map: &[(u8, Buttons)]| map.iter().filter(|m| byte & m.0 != 0).fold(0, |b, m| b | m.1);
+    let b = hat_bits(r[5] & 0x0f)
+        | set(r[5], &[(0x10, A), (0x20, B), (0x40, PAD), (0x80, X)])
+        | set(r[6], &[(0x01, Y), (0x02, PL), (0x04, LB), (0x08, RB), (0x40, BACK), (0x80, START)])
+        | set(r[7], &[(0x01, GUIDE), (0x02, LS), (0x04, RS), (0x08, PR), (0x40, R4), (0x80, L4)]);
+    let mut i = Input {
+        buttons: b,
+        lx: stick(r[1]),
+        ly: -stick(r[2]),
+        rx: stick(r[3]),
+        ry: -stick(r[4]),
+        rt: r[8] as f32 / 255.0,
+        lt: r[9] as f32 / 255.0,
+        ..Default::default()
+    };
+    if r.len() >= 24 {
+        let le = |at: usize| i16::from_le_bytes([r[at], r[at + 1]]) as f32;
+        let (gx, gy, gz) = (-le(16), -le(12), -le(14));
+        let (ax, ay, az) = (le(22), -le(20), le(18));
+        if gx != 0.0 || gy != 0.0 || gz != 0.0 || ax != 0.0 || ay != 0.0 || az != 0.0 {
+            let dps = 2048.0 / 32768.0;
+            let g = 8.0 / 32768.0;
+            i.gyro = [gx * dps, gy * dps, gz * dps];
+            i.accel = [ax * g, ay * g, az * g];
+            i.motion = true;
+        }
+    }
+    let bat = r.get(24).map(|&v| {
+        let pct = ((v & 0x0f) * 10).min(100);
+        Battery::Percent { pct, charging: v & 0x10 != 0 && pct < 100 }
+    });
+    Some((i, bat))
+}
+
+/// Relatório do Steam Deck (`0x28DE:0x1205`, pacote tipo 0x09 de 64 bytes; no Windows o HID sem
+/// número de relatório acrescenta um 0x00 na frente). Inclui L4/R4, L5/R5 (PL/PR), touchpads e IMU.
+pub fn steam_deck(r: &[u8]) -> Option<(Input, Option<Battery>)> {
+    let r = if r.len() == 65 && r[0] == 0 { &r[1..] } else { r };
+    if r.len() < 60 || r[0] != 0x01 || r[1] != 0x00 || r[2] != 0x09 || r[3] != 0x40 {
+        return None;
+    }
+    let u32le = |at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+    let i16le = |at: usize| i16::from_le_bytes([r[at], r[at + 1]]);
+    let u16le = |at: usize| u16::from_le_bytes([r[at], r[at + 1]]);
+    let (bl, bh) = (u32le(8), u32le(12));
+    let mut b = 0;
+    for (mask, v) in [
+        (0x0000_0004u32, RB),
+        (0x0000_0008, LB),
+        (0x0000_0010, Y),
+        (0x0000_0020, B),
+        (0x0000_0040, X),
+        (0x0000_0080, A),
+        (0x0000_0100, UP),
+        (0x0000_0200, RIGHT),
+        (0x0000_0400, LEFT),
+        (0x0000_0800, DOWN),
+        (0x0000_1000, BACK),
+        (0x0000_2000, GUIDE),
+        (0x0000_4000, START),
+        (0x0000_8000, PL),
+        (0x0001_0000, PR),
+        (0x0002_0000, PAD),
+        (0x0004_0000, PAD),
+        (0x0040_0000, LS),
+        (0x0400_0000, RS),
+    ] {
+        if bl & mask != 0 {
+            b |= v;
+        }
+    }
+    if bh & 0x0000_0200 != 0 {
+        b |= L4;
+    }
+    if bh & 0x0000_0400 != 0 {
+        b |= R4;
+    }
+    let s16 = |at: usize| (i16le(at) as f32 / 32767.0).clamp(-1.0, 1.0);
+    // shortcut: dois pads de um dedo entram como um único `touch[0]` dividido ao meio (esquerdo
+    // 0..0.5, direito 0.5..1.0) para não disparar rolagem de dois dedos no motor do `remap`.
+    let pad_half = |at: usize, right: bool| {
+        let x = ((i16le(at) as f32 / 65536.0 + 0.5) * 0.5 + if right { 0.5 } else { 0.0 }).clamp(0.0, 1.0);
+        let y = (-i16le(at + 2) as f32 / 65536.0 + 0.5).clamp(0.0, 1.0);
+        (x, y)
+    };
+    let touch0 = (bl & 0x0010_0000 != 0)
+        .then(|| pad_half(20, true))
+        .or_else(|| (bl & 0x0008_0000 != 0).then(|| pad_half(16, false)));
+    let dps = 2000.0 / 32768.0;
+    let g = 2.0 / 32768.0;
+    let (ax, ay, az) = (i16le(24) as f32, i16le(26) as f32, i16le(28) as f32);
+    let (gx, gy, gz) = (i16le(30) as f32, i16le(32) as f32, i16le(34) as f32);
+    let motion = ax != 0.0 || ay != 0.0 || az != 0.0 || gx != 0.0 || gy != 0.0 || gz != 0.0;
+    Some((
+        Input {
+            buttons: b,
+            lx: s16(48),
+            ly: s16(50),
+            rx: s16(52),
+            ry: s16(54),
+            lt: (u16le(44) as f32 / 32767.0).clamp(0.0, 1.0),
+            rt: (u16le(46) as f32 / 32767.0).clamp(0.0, 1.0),
+            gyro: if motion { [gx * dps, gz * dps, -gy * dps] } else { [0.0; 3] },
+            accel: if motion { [ax * g, az * g, -ay * g] } else { [0.0; 3] },
+            motion,
+            touch: [touch0, None],
+            ..Default::default()
+        },
+        None,
+    ))
+}
+
+/// Relatório do Valve Steam Controller (`0x28DE:0x1102/1142/1105/1106`): USB, dongle sem fio e BLE
+/// segmentado em fatias de 18 bytes (protocolo lido no driver do SDL, zlib; nada copiado).
+pub fn steam_controller(st: &mut SteamState, link: Link, r: &[u8]) -> Option<(Input, Option<Battery>)> {
+    let trig8 = |v: u8| ((((v as u16) << 7) | v as u16) as f32 / 26000.0).clamp(0.0, 1.0);
+    if link == Link::Bluetooth || (r.len() >= 20 && r[0] == 0x03) {
+        if r.len() < 20 || r[0] != 0x03 {
+            return None;
+        }
+        let hdr = r[1];
+        if hdr & 0x80 == 0 {
+            return None;
+        }
+        let seg = hdr & 0x07;
+        if seg != st.ble_next {
+            st.ble_next = 0;
+            if seg != 0 {
+                return None;
+            }
+        }
+        let off = seg as usize * 18;
+        st.ble_buf[off..off + 18].copy_from_slice(&r[2..20]);
+        if hdr & 0x40 == 0 {
+            st.ble_next = seg + 1;
+            return None;
+        }
+        let len = off + 18;
+        st.ble_next = 0;
+        let pkt = &st.ble_buf[..len];
+        if pkt.len() < 2 || pkt[0] & 0x0f != 4 {
+            return None;
+        }
+        let mask = (pkt[0] as u16 & 0xf0) | ((pkt[1] as u16) << 8);
+        let mut p = 2usize;
+        let take = |p: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = p.checked_add(n)?;
+            let slice = pkt.get(*p..end)?;
+            *p = end;
+            Some(slice)
+        };
+        if mask & 0x0010 != 0 {
+            let s = take(&mut p, 3)?;
+            let mut b = st.buttons.to_le_bytes();
+            b[..3].copy_from_slice(s);
+            st.buttons = u64::from_le_bytes(b);
+        }
+        if mask & 0x0020 != 0 {
+            let s = take(&mut p, 2)?;
+            st.lt = trig8(s[0]);
+            st.rt = trig8(s[1]);
+        }
+        if mask & 0x0040 != 0 {
+            let s = take(&mut p, 3)?;
+            let mut b = st.buttons.to_le_bytes();
+            b[5..8].copy_from_slice(s);
+            st.buttons = u64::from_le_bytes(b);
+        }
+        if mask & 0x0080 != 0 {
+            let s = take(&mut p, 4)?;
+            st.stick = [i16::from_le_bytes([s[0], s[1]]), i16::from_le_bytes([s[2], s[3]])];
+        }
+        if mask & 0x0100 != 0 {
+            let s = take(&mut p, 4)?;
+            st.lpad = [i16::from_le_bytes([s[0], s[1]]), i16::from_le_bytes([s[2], s[3]])];
+        }
+        if mask & 0x0200 != 0 {
+            let s = take(&mut p, 4)?;
+            st.rpad = [i16::from_le_bytes([s[0], s[1]]), i16::from_le_bytes([s[2], s[3]])];
+        }
+        if mask & 0x0400 != 0 {
+            let s = take(&mut p, 6)?;
+            st.accel = [i16::from_le_bytes([s[0], s[1]]), i16::from_le_bytes([s[2], s[3]]), i16::from_le_bytes([s[4], s[5]])];
+            st.motion = true;
+        }
+        if mask & 0x0800 != 0 {
+            let s = take(&mut p, 6)?;
+            st.gyro = [i16::from_le_bytes([s[0], s[1]]), i16::from_le_bytes([s[2], s[3]]), i16::from_le_bytes([s[4], s[5]])];
+            st.motion = true;
+        }
+        st.disconnected = false;
+        return Some((st.sc_input(), st.bat));
+    }
+    let r = if r.len() == 65 && r[0] == 0 { &r[1..] } else { r };
+    if r.len() < 5 || r[0] != 0x01 || r[1] != 0x00 {
+        return None;
+    }
+    match r[2] {
+        // Evento sem fio do dongle: 1 = desconectado, 2/3 = conectado.
+        3 => {
+            if r[4] == 1 {
+                *st = SteamState { disconnected: true, ..Default::default() };
+            } else {
+                st.disconnected = false;
+            }
+            None
+        }
+        // Status periódico (dongle/sem fio): byte 14 traz o nível da bateria (0-100).
+        4 if r.len() >= 15 => {
+            st.bat = Some(Battery::Percent { pct: r[14].min(100), charging: false });
+            None
+        }
+        1 if r.len() >= 40 => parse_sc_usb(st, r, false),
+        7 if r.len() >= 33 => parse_sc_usb(st, r, true),
+        _ => None,
+    }
+}
+
+fn parse_sc_usb(st: &mut SteamState, r: &[u8], ble_in_usb: bool) -> Option<(Input, Option<Battery>)> {
+    let i16le = |at: usize| i16::from_le_bytes([r[at], r[at + 1]]);
+    let trig8 = |v: u8| ((((v as u16) << 7) | v as u16) as f32 / 26000.0).clamp(0.0, 1.0);
+    st.disconnected = false;
+    let raw = u64::from_le_bytes([r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]]);
+    st.lt = trig8(r[11]);
+    st.rt = trig8(r[12]);
+    st.buttons = raw & !0x00ff_ff00_0000;
+    let (lx, ly) = (i16le(16), i16le(18));
+    if raw & 0x0008_0000 != 0 {
+        st.lpad = [lx, ly];
+        if raw & 0x0080_0000 == 0 {
+            st.stick = [0, 0];
+        }
+    } else {
+        st.stick = [lx, ly];
+        if raw & 0x0080_0000 == 0 {
+            st.lpad = [0, 0];
+            if st.buttons & 0x0002_0000 != 0 {
+                st.buttons = (st.buttons & !0x0002_0000) | 0x0040_0000;
+            }
+        }
+    }
+    if raw & 0x0080_0000 != 0 {
+        st.buttons |= 0x0008_0000;
+    }
+    st.rpad = [i16le(20), i16le(22)];
+    if ble_in_usb {
+        match r[24] {
+            2 => {
+                st.accel = [i16le(25), i16le(27), i16le(29)];
+                st.motion = true;
+            }
+            3 => {
+                st.gyro = [i16le(25), i16le(27), i16le(29)];
+                st.motion = true;
+            }
+            _ => {}
+        }
+    } else {
+        st.accel = [i16le(28), i16le(30), i16le(32)];
+        st.gyro = [i16le(34), i16le(36), i16le(38)];
+        st.motion = st.accel != [0; 3] || st.gyro != [0; 3];
+    }
+    Some((st.sc_input(), st.bat))
+}
+
+/// Despacha o relatório de qualquer controle nativamente Steam Input pelo par `(vid, pid)`.
+pub fn steam(vid: u16, pid: u16, link: Link, st: &mut SteamState, r: &[u8]) -> Option<(Input, Option<Battery>)> {
+    match (vid, pid) {
+        (0x0f0d, 0x01ab | 0x0196) => steam_hori(r),
+        (0x28de, 0x1205) => steam_deck(r),
+        (0x28de, 0x1102 | 0x1142 | 0x1105 | 0x1106) => steam_controller(st, link, r),
+        _ => None,
+    }
+}
+
 fn ds_battery(b: u8) -> Battery {
     let level = b & 0x0f;
     match b >> 4 {
@@ -1600,19 +2016,22 @@ unsafe fn read_loop(d: Dev) {
     };
     let mut pre = PHIDP_PREPARSED_DATA::default();
     let generic = (fam == Family::Generic && !xinput && HidD_GetPreparsedData(h, &mut pre)).then(|| generic_axes(pre));
-    let name = nice_name(fam, &d.name);
+    let name = nice_name(fam, d.pid, &d.name);
     // O DualSense e o DualShock 4 mandam relatórios sem parar, mesmo parados: 2 s de silêncio é
     // controle desligado. Por Bluetooth o Windows mantém o aparelho HID do controle pareado, e a
     // leitura não dá erro nenhum: sem isso o controle ficava na lista para sempre.
     // shortcut: o genérico pode só mandar relatório quando algo muda, então fica na lista até o
     // Windows tirar o aparelho; um genérico Bluetooth desligado pode ficar, até medir o 8BitDo.
-    let streams = matches!(fam, Family::DualSense | Family::Ds4 | Family::EightBitDo | Family::Switch);
+    // Steam Controller por BLE só envia relatório quando algo muda: não entra no corte por 2 s de silêncio.
+    let streams = matches!(fam, Family::DualSense | Family::Ds4 | Family::EightBitDo | Family::Switch | Family::Steam)
+        && !(fam == Family::Steam && matches!(d.pid, 0x1105 | 0x1106));
     let mut sticks = StickCal::default();
+    let mut steam_st = SteamState::default();
     if fam == Family::EightBitDo {
         eightbitdo_mode(&d.path, d.pid);
     } else if fam == Family::Switch {
         sticks = switch_setup(&d.path, d.input_len as usize, d.output_len as usize);
-    } else if streams && link == Link::Bluetooth {
+    } else if matches!(fam, Family::DualSense | Family::Ds4) && link == Link::Bluetooth {
         full_mode(&d.path);
     }
     let mut shown = false;
@@ -1709,8 +2128,19 @@ unsafe fn read_loop(d: Dev) {
             Some((axes, _)) => Some((generic_input(pre, axes, &mut buf[..got as usize]), None)),
             None if fam == Family::EightBitDo => eightbitdo(d.pid, &buf[..got as usize]),
             None if fam == Family::Switch => switch_pro(&mut sticks, &buf[..got as usize]),
+            None if fam == Family::Steam => steam(d.vid, d.pid, link, &mut steam_st, &buf[..got as usize]),
             None => sony(fam, link, &buf[..got as usize]),
         };
+        if fam == Family::Steam && steam_st.disconnected {
+            if shown {
+                show(false);
+                shown = false;
+                gaps.clear();
+                cal = GyroCal::default();
+                pct = None;
+            }
+            continue;
+        }
         #[cfg(debug_assertions)]
         {
             let r = &buf[..got as usize];
@@ -1731,9 +2161,12 @@ unsafe fn read_loop(d: Dev) {
         if let Some((inp, _)) = parsed.as_mut() {
             super::macros::pad_input(&d.path, inp, now);
         }
-        if !shown {
+        if !shown && parsed.is_some() {
             show(true);
             shown = true;
+        }
+        if !shown {
+            continue;
         }
         let fed = parsed.as_ref().map(|x| x.0);
         let mut pads = PADS.lock().unwrap();
@@ -2143,6 +2576,145 @@ mod tests {
         let (i, _) = switch_pro(&mut cal, &s).unwrap();
         assert_eq!((i.buttons, i.lx, i.ly), (B | LEFT, 0.0, -1.0));
         assert!(switch_pro(&mut cal, &[0x31; 49]).is_none());
+    }
+
+    #[test]
+    fn steam_family_and_hid_filter() {
+        assert_eq!(family(0x0f0d, 0x01ab), Family::Steam);
+        assert_eq!(family(0x0f0d, 0x0196), Family::Steam);
+        assert_eq!(family(0x28de, 0x1102), Family::Steam);
+        assert_eq!(family(0x28de, 0x1142), Family::Steam);
+        assert_eq!(family(0x28de, 0x1106), Family::Steam);
+        assert_eq!(family(0x28de, 0x1205), Family::Steam);
+        assert!(is_valve_steam_hid(0x28de, 0x1205, 65, r"\\?\hid#vid_28de&pid_1205&mi_02#7&1234"));
+        assert!(!is_valve_steam_hid(0x28de, 0x1205, 9, r"\\?\hid#vid_28de&pid_1205&mi_00#7&1234"));
+        assert!(is_valve_steam_hid(0x28de, 0x1142, 65, r"\\?\hid#vid_28de&pid_1142&mi_03#7&1234"));
+        assert!(!is_valve_steam_hid(0x28de, 0x1142, 9, r"\\?\hid#vid_28de&pid_1142&mi_00#7&1234"));
+        assert!(is_valve_steam_hid(0x28de, 0x1106, 20, r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}"));
+        assert!(!is_valve_steam_hid(0x054c, 0x0ce6, 64, r"\\?\hid#vid_054c&pid_0ce6&mi_02"));
+    }
+
+    #[test]
+    fn steam_hori_usb_and_bt_report() {
+        let mut r = [0u8; 32];
+        r[0] = 0x07; // USB/dongle
+        r[1..5].copy_from_slice(&[0xff, 0x00, 0x80, 0x80]); // stick esquerdo direita + cima
+        r[5] = 0x02 | 0x10 | 0x40; // direita, A, QAM (PAD)
+        r[6] = 0x01 | 0x02 | 0x04 | 0x80; // Y, M1 (PL), LB, START
+        r[7] = 0x01 | 0x08 | 0x40 | 0x80; // GUIDE, M2 (PR), FR (R4), FL (L4)
+        r[8] = 255; // RT
+        r[9] = 128; // LT
+        // Gyro pitch = -16384 -> +1024 °/s; accel y = -4096 -> +1 g.
+        r[16..18].copy_from_slice(&(-16384i16).to_le_bytes());
+        r[20..22].copy_from_slice(&(-4096i16).to_le_bytes());
+        r[24] = 0x17; // 70%, carregando
+        let (i, bat) = steam(0x0f0d, 0x01ab, Link::Usb, &mut SteamState::default(), &r).unwrap();
+        assert_eq!(i.buttons, RIGHT | A | PAD | Y | PL | LB | START | GUIDE | PR | R4 | L4);
+        assert!((i.lx - 1.0).abs() < 0.01 && (i.ly - 1.0).abs() < 0.01);
+        assert!((i.rt - 1.0).abs() < 1e-4 && (i.lt - 0.5).abs() < 0.01);
+        assert!(i.motion && (i.gyro[0] - 1024.0).abs() < 0.1 && (i.accel[1] - 1.0).abs() < 0.01);
+        assert_eq!(bat, Some(Battery::Percent { pct: 70, charging: true }));
+        // Bluetooth usa cabeçalho 0x00; pacotes de firmware (0x08) são ignorados.
+        r[0] = 0x00;
+        assert!(steam_hori(&r).is_some());
+        r[0] = 0x08;
+        assert!(steam_hori(&r).is_none());
+    }
+
+    #[test]
+    fn steam_deck_report_64_and_65_bytes() {
+        let mut r = [0u8; 64];
+        r[..4].copy_from_slice(&[0x01, 0x00, 0x09, 0x40]);
+        // bl: A (0x80) | UP (0x100) | GUIDE (0x2000) | L5/PL (0x8000) | LPad touch (0x80000) | L3 (0x400000)
+        let bl: u32 = 0x80 | 0x100 | 0x2000 | 0x8000 | 0x80000 | 0x400000;
+        // bh: L4 (0x200) | R4 (0x400)
+        let bh: u32 = 0x200 | 0x400;
+        r[8..12].copy_from_slice(&bl.to_le_bytes());
+        r[12..16].copy_from_slice(&bh.to_le_bytes());
+        // Left pad no centro (0, 0) -> (0.5, 0.5).
+        r[28..30].copy_from_slice(&16384i16.to_le_bytes()); // accel z = 1 g
+        r[30..32].copy_from_slice(&16384i16.to_le_bytes()); // gyro x = 1000 °/s
+        r[44..46].copy_from_slice(&32767u16.to_le_bytes()); // LT cheio
+        r[48..50].copy_from_slice(&32767i16.to_le_bytes()); // LX = +1
+        r[50..52].copy_from_slice(&32767i16.to_le_bytes()); // LY = +1 (cima)
+        let (i, bat) = steam(0x28de, 0x1205, Link::Usb, &mut SteamState::default(), &r).unwrap();
+        assert_eq!(i.buttons, A | UP | GUIDE | PL | LS | L4 | R4);
+        assert_eq!(bat, None);
+        assert!((i.lx - 1.0).abs() < 1e-4 && (i.ly - 1.0).abs() < 1e-4 && (i.lt - 1.0).abs() < 1e-4);
+        assert!(i.motion && (i.gyro[0] - 1000.0).abs() < 0.1 && (i.accel[1] - 1.0).abs() < 1e-3);
+        // Left pad no centro -> metade esquerda (0.25, 0.5).
+        assert_eq!(i.touch[0], Some((0.25, 0.5)));
+        assert_eq!(i.touch[1], None);
+        // IMU zerado não marca `motion = true`.
+        let mut quiet = r;
+        quiet[24..36].fill(0);
+        assert!(!steam_deck(&quiet).unwrap().0.motion);
+        // Prefixo 0x00 de 65 bytes do Windows ReadFile.
+        let mut r65 = [0u8; 65];
+        r65[1..].copy_from_slice(&r);
+        assert_eq!(steam_deck(&r65).unwrap().0.buttons, i.buttons);
+        r[2] = 0x04;
+        assert!(steam_deck(&r).is_none());
+    }
+
+    #[test]
+    fn steam_controller_usb_dongle_status_and_ble() {
+        let mut st = SteamState::default();
+        // Pacote de status do dongle com bateria em 85%.
+        let mut status = [0u8; 64];
+        status[..4].copy_from_slice(&[0x01, 0x00, 0x04, 11]);
+        status[14] = 85;
+        assert!(steam(0x28de, 0x1142, Link::Usb, &mut st, &status).is_none());
+        // Pacote de estado com stick esquerdo (sem dedo no pad), clique vira LS, gatilho e pás.
+        let mut pkt = [0u8; 64];
+        pkt[..4].copy_from_slice(&[0x01, 0x00, 0x01, 0x3c]);
+        let btns: u64 = 0x80 | 0x8000 | 0x10000 | 0x20000; // A | PL | PR | LeftPadClick (sem dedo -> LS)
+        pkt[8..16].copy_from_slice(&btns.to_le_bytes());
+        pkt[11] = 202; // LT perto de 1.0
+        pkt[16..18].copy_from_slice(&16384i16.to_le_bytes()); // stick X = +0.5
+        pkt[20..22].copy_from_slice(&32767i16.to_le_bytes()); // rpad X sem toque -> rx deve ser 0
+        pkt[34..36].copy_from_slice(&8192i16.to_le_bytes()); // gyro X = 500 °/s
+        let (i, bat) = steam(0x28de, 0x1142, Link::Usb, &mut st, &pkt).unwrap();
+        assert_eq!(i.buttons, A | PL | PR | LS);
+        assert!((i.lx - 0.5).abs() < 0.01 && i.rx == 0.0 && i.lt > 0.95 && i.motion && (i.gyro[0] - 500.0).abs() < 0.2);
+        assert_eq!(bat, Some(Battery::Percent { pct: 85, charging: false }));
+        // Evento de desconexão do dongle limpa bateria e estado anterior.
+        let mut disc = [0u8; 64];
+        disc[..5].copy_from_slice(&[0x01, 0x00, 0x03, 1, 1]);
+        assert!(steam(0x28de, 0x1142, Link::Usb, &mut st, &disc).is_none());
+        assert!(st.disconnected && st.bat.is_none() && !st.motion);
+        // Pacote tipo 7 (ble_in_usb): tipo 3 traz gyro em r[25..31].
+        let mut p7 = [0u8; 64];
+        p7[..4].copy_from_slice(&[0x01, 0x00, 0x07, 33]);
+        p7[24] = 3;
+        p7[25..27].copy_from_slice(&8192i16.to_le_bytes());
+        let (i, bat) = steam(0x28de, 0x1142, Link::Usb, &mut st, &p7).unwrap();
+        assert!(i.motion && (i.gyro[0] - 500.0).abs() < 0.2 && bat.is_none());
+        // BLE: segmento fora de ordem é ignorado, depois remontagem de 2 segmentos (com padding > 20 bytes)
+        // traz botões (B + GUIDE + LeftPadClick -> LS), gatilho, stick, pad direito e gyro.
+        let mut ble_st = SteamState::default();
+        let mut bad = [0u8; 20];
+        bad[0] = 0x03;
+        bad[1] = 0x80 | 0x01; // índice 1 sem ter recebido 0
+        assert!(steam(0x28de, 0x1106, Link::Bluetooth, &mut ble_st, &bad).is_none());
+        let mut s0 = [0u8; 24]; // acolchoado (> 20 bytes)
+        s0[0] = 0x03;
+        s0[1] = 0x80; // dados, segmento 0 (não é o último)
+        // mask = ButtonChunk1(0x10) | ButtonChunk2(0x20) | LeftJoystick(0x80) | RightTrackpad(0x200) | IMUGyro(0x800)
+        s0[2] = 0x04 | 0x10 | 0x20 | 0x80;
+        s0[3] = 0x02 | 0x08;
+        s0[4..7].copy_from_slice(&[0x20, 0x20, 0x12]); // B (0x20) | GUIDE (0x2000) | LeftPadClick (0x20000) | RightPadTouch (0x100000)
+        s0[7..9].copy_from_slice(&[0, 202]); // RT perto de 1.0
+        s0[9..13].copy_from_slice(&[0x00, 0x40, 0x00, 0x00]); // LX = +0.5
+        s0[13..17].copy_from_slice(&[0xff, 0x7f, 0x00, 0x00]); // rpad X = +1.0
+        s0[17..19].copy_from_slice(&8192i16.to_le_bytes()); // gyro X = 500 °/s (primeiros 2 bytes do chunk)
+        assert!(steam(0x28de, 0x1106, Link::Bluetooth, &mut ble_st, &s0).is_none());
+        let mut s1 = [0u8; 20];
+        s1[0] = 0x03;
+        s1[1] = 0x80 | 0x40 | 0x01; // dados + último + segmento 1 (4 bytes restantes do gyro)
+        let (i, _) = steam(0x28de, 0x1106, Link::Bluetooth, &mut ble_st, &s1).unwrap();
+        assert_eq!(i.buttons, B | GUIDE | LS);
+        assert!((i.lx - 0.5).abs() < 0.01 && (i.rx - 1.0).abs() < 0.01 && i.rt > 0.95 && i.motion && (i.gyro[0] - 500.0).abs() < 0.2);
     }
 
     #[test]

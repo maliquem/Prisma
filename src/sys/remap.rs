@@ -268,7 +268,7 @@ pub fn is_action(n: u8) -> bool {
 pub fn prisma_actions() -> impl Iterator<Item = u8> {
     (0..ACTIONS.len() as u8).chain(MACRO_REC..MACRO_REC + MORE.len() as u8)
 }
-const FAMILIES: [pads::Family; 6] = [pads::Family::DualSense, pads::Family::Ds4, pads::Family::Xbox, pads::Family::EightBitDo, pads::Family::Switch, pads::Family::Generic];
+const FAMILIES: [pads::Family; 7] = [pads::Family::DualSense, pads::Family::Ds4, pads::Family::Xbox, pads::Family::EightBitDo, pads::Family::Switch, pads::Family::Steam, pads::Family::Generic];
 
 /// Família no arquivo do perfil (linha `mpad`).
 fn family_text(f: pads::Family) -> &'static str {
@@ -278,6 +278,7 @@ fn family_text(f: pads::Family) -> &'static str {
         pads::Family::Xbox => "xbox",
         pads::Family::EightBitDo => "8bitdo",
         pads::Family::Switch => "switch",
+        pads::Family::Steam => "steam",
         pads::Family::Generic => "generic",
     }
 }
@@ -1109,7 +1110,7 @@ impl Profile {
     /// Partes do controle que o perfil usa e que um controle da família `fam` não tem.
     pub fn lost_on(&self, fam: pads::Family) -> Vec<&'static str> {
         let sony = matches!(fam, pads::Family::DualSense | pads::Family::Ds4);
-        let gyro = sony || matches!(fam, pads::Family::EightBitDo | pads::Family::Switch);
+        let gyro = sony || matches!(fam, pads::Family::EightBitDo | pads::Family::Switch | pads::Family::Steam);
         let binds = || self.layers.iter().flat_map(|l| &l.binds);
         let on = |m: &Option<Motion>| matches!(m, Some(Motion::Mouse(_) | Motion::Stick(_)));
         let touch = binds().any(|b| (b.button | b.with) & (TPU | TPD | TPL | TPR | TPTAP | TPCL | TPCR | TPUL | TPUR | TPDL | TPDR) != 0) || self.layers.iter().any(|l| on(&l.touch));
@@ -1119,9 +1120,9 @@ impl Profile {
                 v.push(name);
             }
         };
-        lose(touch, sony, "touchpad");
+        lose(touch, sony || fam == pads::Family::Steam, "touchpad");
         lose(self.layers.iter().any(|l| on(&l.gyro)), gyro, "giroscópio");
-        lose(binds().any(|b| (b.button | b.with) & (pads::L4 | pads::R4 | pads::PL | pads::PR) != 0), matches!(fam, pads::Family::EightBitDo | pads::Family::Generic), "botões de trás");
+        lose(binds().any(|b| (b.button | b.with) & (pads::L4 | pads::R4 | pads::PL | pads::PR) != 0), matches!(fam, pads::Family::EightBitDo | pads::Family::Steam | pads::Family::Generic), "botões de trás");
         lose(binds().any(|b| (b.button | b.with) & EXTRA != 0), fam == pads::Family::Generic, "botões extras");
         lose(self.light.is_some(), sony, "barra de luz");
         lose(binds().any(|b| (b.button | b.with) & pads::MUTE != 0), fam == pads::Family::DualSense, "botão de mute");
