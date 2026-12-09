@@ -2966,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "prisma"
-version = "2.5.8"
+version = "2.5.9"
 dependencies = [
  "blake3",
  "data-encoding",
