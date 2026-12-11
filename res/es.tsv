@@ -4511,3 +4511,48 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	Bajar estado mínimo d
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Establece PROCTHROTTLEMIN = 5% en el plan AC activo.
 crítico	crítico
 Desfazer ({})	Deshacer ({})
+
+Início	Inicio
+Central do Prisma	Central de Prisma
+Central do Prisma com telemetria e ações rápidas.	Central de Prisma con telemetría en vivo y acciones rápidas.
+Hub	Hub
+Ajuda	Ayuda
+Ação	Acción
+Visual	Vista
+Início com o Windows, permissões, idioma e funções.	Inicio con Windows, permisos, idioma y funciones.
+Manual completo de todas as funções do Prisma.	Manual completo de todas las funciones de Prisma.
+Enviar relatório de problema com detalhes técnicos.	Enviar informe de error con detalles técnicos.
+O que mudou nas versões recentes do Prisma.	Novedades de las versiones recientes de Prisma.
+Abrir lista de programas parados para liberar memória.	Abrir lista de programas inactivos para liberar memoria.
+Alternar troca automática de energia	Alternar cambio automático de energía
+Liga ou desliga a troca entre repouso e modo jogo.	Activa o desactiva el cambio entre reposo y modo juego.
+Mostrar ou esconder o Widget	Mostrar u ocultar Widget
+Alterna a barra de telemetria por cima das telas.	Alterna la barra flotante de telemetría.
+Alternar barra lateral compacta	Alternar barra lateral compacta
+Alterna entre barra completa com nomes ou só ícones.	Cambia entre barra completa con nombres o solo iconos.
+Ir para uma função ou ação…	Ir a una función o acción…
+↑↓ navegar · Enter abrir · Esc fechar	↑↓ navegar · Enter abrir · Esc cerrar
+Nenhum resultado encontrado.	Sin resultados.
+Buscar função…	Buscar función…
+Abrir busca rápida de funções e ações (Ctrl+K)	Abrir búsqueda rápida de funciones y acciones (Ctrl+K)
+Alterna energia entre repouso e jogo	Cambia energía entre reposo y juego
+Liga o HDR ao abrir jogos	Activa HDR al abrir juegos
+Widget na tela	Widget en pantalla
+Uso, temperatura e plano por cima de tudo	Uso, temperatura y plan sobre todo
+Controle como mouse	Mando como ratón
+Ativa o perfil Desktop fora de jogos	Activa el perfil Escritorio fuera de juegos
+Ponte Xbox	Puente Xbox
+Entrega controle virtual aos jogos	Entrega mando virtual a los juegos
+Ctrl+V no Explorador com pausa e fila	Ctrl+V en el Explorador con pausa y cola
+Plano ativo	Plan activo
+Carga alta detectada	Carga alta detectada
+Computador estável · Em repouso	Equipo estable · En reposo
+Interruptores rápidos	Interruptores rápidos
+Pressione Ctrl+K para buscar qualquer função	Pulsa Ctrl+K para buscar cualquier función
+Jogos e acessos rápidos	Juegos y accesos rápidos
+Filtros CRT e nitidez em tempo real.	Filtros CRT y nitidez en tiempo real.
+Varredura de discos, GPU, boot e memória.	Análisis de discos, GPU, arranque y memoria.
+Volume por programa e equalizador 7.1.	Volumen por programa y ecualizador 7.1.
+Veredito para driver NVIDIA e Windows.	Veredicto de driver NVIDIA y Windows.
+Carga / Jogo	Carga / Juego
+por	durante

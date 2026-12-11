@@ -1,0 +1,1984 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prisma 3.0 — Conceito de Redesign (100% Rust · Direct2D + DWM)</title>
+<style>
+  :root {
+    --bg-desktop: #07090c;
+    --bg-app: #0f1217;
+    --bg-rail: rgba(18, 22, 29, 0.92);
+    --bg-title: rgba(15, 18, 23, 0.94);
+    --card: #171b23;
+    --card-2: #1e232e;
+    --card-hover: #222836;
+    --border: rgba(255, 255, 255, 0.075);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --sheen: rgba(255, 255, 255, 0.09);
+
+    --text: #eef1f7;
+    --text-2: #b9c1cf;
+    --muted: #7f899b;
+
+    --cyan: #72c6ff;
+    --cyan-dim: rgba(114, 198, 255, 0.14);
+    --cyan-glow: rgba(114, 198, 255, 0.28);
+    --emerald: #56e39f;
+    --emerald-dim: rgba(86, 227, 159, 0.14);
+    --amber: #ffb469;
+    --amber-dim: rgba(255, 180, 105, 0.15);
+    --coral: #ff6464;
+    --coral-dim: rgba(255, 100, 100, 0.15);
+    --violet: #a98bff;
+    --violet-dim: rgba(169, 139, 255, 0.15);
+
+    --prism-grad: linear-gradient(115deg, #72c6ff 0%, #a98bff 48%, #ffb469 100%);
+    --radius-win: 14px;
+    --radius-card: 14px;
+    --radius-sm: 9px;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background:
+      radial-gradient(900px 420px at 15% -10%, rgba(114, 198, 255, 0.11), transparent 65%),
+      radial-gradient(700px 420px at 88% 12%, rgba(169, 139, 255, 0.09), transparent 65%),
+      radial-gradient(700px 420px at 65% 110%, rgba(255, 180, 105, 0.06), transparent 65%),
+      var(--bg-desktop);
+    color: var(--text);
+    font: 13.5px/1.42 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    padding: 14px 20px 18px;
+    display: flex;
+    flex-direction: column;
+    overflow-x: hidden;
+  }
+
+  /* Barra informativa externa ao mockup */
+  .meta-bar {
+    width: 100%;
+    max-width: 1340px;
+    margin: 0 auto 10px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 0 4px;
+  }
+  .meta-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .meta-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: rgba(114, 198, 255, 0.12);
+    color: var(--cyan);
+    border: 1px solid rgba(114, 198, 255, 0.25);
+  }
+  .meta-hint {
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .meta-actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+
+  /* Janela simulada do Prisma (Win11 DWM Mica + Rounded Corners) */
+  .app-shell {
+    width: 100%;
+    max-width: 1340px;
+    flex: 1;
+    min-height: 520px;
+    max-height: 820px;
+    margin: 0 auto;
+    background: var(--bg-app);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-win);
+    box-shadow:
+      0 28px 80px rgba(0, 0, 0, 0.65),
+      0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* Linha prismática sutil no topo da janela */
+  .app-shell::before {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; top: 0;
+    height: 1.5px;
+    background: linear-gradient(90deg, transparent 5%, rgba(114, 198, 255, 0.55) 28%, rgba(169, 139, 255, 0.5) 55%, rgba(255, 180, 105, 0.45) 80%, transparent 95%);
+    pointer-events: none;
+    z-index: 20;
+  }
+
+  /* Barra de título */
+  .titlebar {
+    height: 48px;
+    flex: none;
+    background: var(--bg-title);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 0 0 14px;
+    gap: 12px;
+    user-select: none;
+  }
+  .tb-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 180px;
+  }
+  .logo-mark {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    background: linear-gradient(145deg, #1b2230, #12161f);
+    border: 1px solid var(--border-strong);
+    display: grid;
+    place-items: center;
+    box-shadow: 0 2px 10px rgba(114, 198, 255, 0.16);
+  }
+  .tb-title {
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.01em;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tb-ver {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted);
+    background: rgba(255,255,255,0.05);
+    padding: 1px 6px;
+    border-radius: 99px;
+  }
+
+  /* Busca / Command Palette Pill */
+  .cmd-trigger {
+    flex: 1;
+    max-width: 420px;
+    height: 32px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px 0 12px;
+    color: var(--muted);
+    cursor: pointer;
+    transition: border-color 160ms var(--ease), background 160ms var(--ease);
+  }
+  .cmd-trigger:hover {
+    border-color: rgba(114, 198, 255, 0.42);
+    background: var(--card-2);
+    color: var(--text-2);
+  }
+  .cmd-trigger-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .kbd {
+    font: 600 10.5px/1 Consolas, "Cascadia Mono", monospace;
+    color: var(--text-2);
+    background: rgba(255,255,255,0.07);
+    border: 1px solid var(--border);
+    padding: 3px 6px;
+    border-radius: 5px;
+  }
+
+  /* Controles direitos da barra de título */
+  .tb-right {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    gap: 6px;
+  }
+  .power-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 160ms var(--ease);
+    white-space: nowrap;
+  }
+  .power-pill:hover { border-color: var(--border-strong); background: var(--card-2); }
+  .power-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--cyan);
+    box-shadow: 0 0 8px var(--cyan);
+  }
+  .power-pill[data-mode="rest"] .power-dot { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+  .power-pill[data-mode="game"] .power-dot { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+
+  .tb-icon-btn {
+    width: 32px; height: 30px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-2);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    position: relative;
+    transition: background 140ms, color 140ms;
+  }
+  .tb-icon-btn:hover { background: var(--card-2); color: var(--text); }
+  .tb-badge {
+    position: absolute;
+    top: 4px; right: 5px;
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: var(--coral);
+    border: 1.5px solid var(--bg-title);
+  }
+
+  .win-caps {
+    display: flex;
+    height: 100%;
+    margin-left: 4px;
+  }
+  .win-cap {
+    width: 44px;
+    height: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 120ms, color 120ms;
+  }
+  .win-cap:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+  .win-cap.close:hover { background: #c42b1c; color: #fff; }
+
+  /* Corpo principal: Rail + Stage */
+  .workspace {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+
+  /* Barra lateral enxuta por Hubs */
+  .rail {
+    width: 224px;
+    flex: none;
+    background: var(--bg-rail);
+    border-right: 1px solid var(--border);
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    transition: width 200ms var(--ease);
+    overflow: hidden;
+  }
+  .app-shell.compact .rail {
+    width: 68px;
+    padding: 12px 8px;
+  }
+  .rail-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .rail-sec {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding: 10px 10px 4px;
+    white-space: nowrap;
+  }
+  .app-shell.compact .rail-sec {
+    height: 12px;
+    padding: 0;
+    margin: 4px 10px;
+    border-top: 1px solid var(--border);
+    font-size: 0;
+  }
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    height: 38px;
+    padding: 0 11px;
+    border-radius: 10px;
+    color: var(--text-2);
+    cursor: pointer;
+    border: 1px solid transparent;
+    background: transparent;
+    font: inherit;
+    font-size: 13.5px;
+    text-align: left;
+    position: relative;
+    transition: background 150ms var(--ease), color 150ms var(--ease), border-color 150ms var(--ease);
+    white-space: nowrap;
+  }
+  .nav-item:hover {
+    background: rgba(255,255,255,0.045);
+    color: var(--text);
+  }
+  .nav-item.active {
+    background: linear-gradient(90deg, rgba(114, 198, 255, 0.16), rgba(169, 139, 255, 0.06));
+    border-color: rgba(114, 198, 255, 0.28);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .nav-item.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 8px;
+    bottom: 8px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--prism-grad);
+  }
+  .nav-item svg { flex: none; opacity: 0.85; }
+  .nav-item.active svg { color: var(--cyan); opacity: 1; }
+  .nav-pill {
+    margin-left: auto;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: rgba(255,255,255,0.07);
+    color: var(--text-2);
+  }
+  .nav-pill.live {
+    background: var(--emerald-dim);
+    color: var(--emerald);
+  }
+  .app-shell.compact .nav-label,
+  .app-shell.compact .nav-pill,
+  .app-shell.compact .rail-footer-card { display: none; }
+  .app-shell.compact .nav-item { justify-content: center; padding: 0; }
+
+  .rail-bottom {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .rail-footer-card {
+    background: linear-gradient(135deg, rgba(114,198,255,0.08), rgba(169,139,255,0.06));
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+  .rail-footer-card b { color: var(--text); display: block; margin-bottom: 2px; font-size: 12px; }
+
+  /* Área da página */
+  .stage {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 20px 26px 26px;
+    background:
+      radial-gradient(620px 260px at 82% 0%, rgba(114, 198, 255, 0.055), transparent 70%),
+      var(--bg-app);
+  }
+  .stage::-webkit-scrollbar { width: 8px; }
+  .stage::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
+  .stage::-webkit-scrollbar-track { background: transparent; }
+
+  .screen { display: none; animation: fadeIn 180ms var(--ease); }
+  .screen.active { display: block; }
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Tipografia & Cabeçalho de página */
+  .page-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  .page-head h1 {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+  }
+  .page-sub {
+    color: var(--muted);
+    font-size: 13px;
+    margin-top: 4px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Cartões e superfícies */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    box-shadow: 0 1px 0 var(--sheen) inset;
+    border-radius: var(--radius-card);
+    padding: 15px 17px;
+  }
+  .card.interactive {
+    transition: transform 150ms var(--ease), border-color 150ms var(--ease), background 150ms var(--ease);
+    cursor: pointer;
+  }
+  .card.interactive:hover {
+    border-color: var(--border-strong);
+    background: var(--card-hover);
+    transform: translateY(-1px);
+  }
+  .card-hero {
+    background:
+      linear-gradient(125deg, rgba(114, 198, 255, 0.13) 0%, rgba(169, 139, 255, 0.08) 48%, rgba(255, 180, 105, 0.08) 100%),
+      var(--card);
+    border: 1px solid rgba(114, 198, 255, 0.25);
+    box-shadow: 0 1px 0 rgba(255,255,255,0.12) inset, 0 12px 32px rgba(0,0,0,0.22);
+    border-radius: var(--radius-card);
+    padding: 16px 20px;
+  }
+
+  /* Botões, pílulas, switches e segmentos */
+  .btn {
+    height: 34px;
+    padding: 0 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--card-2);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    transition: background 140ms, border-color 140ms, transform 100ms;
+    white-space: nowrap;
+  }
+  .btn:hover { background: #272d3b; border-color: rgba(255,255,255,0.22); }
+  .btn:active { transform: scale(0.98); }
+  .btn.pri {
+    background: var(--cyan);
+    border-color: var(--cyan);
+    color: #091520;
+    font-weight: 600;
+    box-shadow: 0 4px 16px rgba(114, 198, 255, 0.24);
+  }
+  .btn.pri:hover { background: #94d5ff; }
+  .btn.prism {
+    background: var(--prism-grad);
+    border-color: transparent;
+    color: #0a1018;
+    font-weight: 700;
+    box-shadow: 0 4px 18px rgba(114, 198, 255, 0.22);
+  }
+  .btn.danger {
+    border-color: rgba(255, 100, 100, 0.35);
+    color: #ff9a9a;
+    background: rgba(255, 100, 100, 0.08);
+  }
+  .btn.danger:hover { background: rgba(255, 100, 100, 0.16); }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: rgba(255,255,255,0.06);
+    color: var(--text-2);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .badge.cyan { background: var(--cyan-dim); color: var(--cyan); border-color: rgba(114,198,255,0.28); }
+  .badge.ok { background: var(--emerald-dim); color: var(--emerald); border-color: rgba(86,227,159,0.28); }
+  .badge.warn { background: var(--amber-dim); color: var(--amber); border-color: rgba(255,180,105,0.3); }
+  .badge.violet { background: var(--violet-dim); color: var(--violet); border-color: rgba(169,139,255,0.28); }
+  .badge.rec { background: var(--coral-dim); color: var(--coral); border-color: rgba(255,100,100,0.3); }
+
+  .seg {
+    display: inline-flex;
+    background: #11141a;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 140ms var(--ease);
+  }
+  .seg button.on {
+    background: var(--card-2);
+    color: var(--text);
+    box-shadow: 0 1px 0 var(--sheen) inset;
+  }
+
+  /* Switch moderno */
+  .switch {
+    width: 40px;
+    height: 22px;
+    border-radius: 999px;
+    background: #282e3b;
+    border: 1px solid var(--border-strong);
+    position: relative;
+    cursor: pointer;
+    flex: none;
+    transition: background 180ms var(--ease), border-color 180ms var(--ease);
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 16px; height: 16px;
+    border-radius: 50%;
+    background: #d5dce8;
+    transition: transform 180ms var(--ease), background 180ms;
+  }
+  .switch.on {
+    background: rgba(114, 198, 255, 0.28);
+    border-color: var(--cyan);
+  }
+  .switch.on::after {
+    transform: translateX(18px);
+    background: var(--cyan);
+    box-shadow: 0 0 8px var(--cyan);
+  }
+
+  /* Grids */
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .mt-12 { margin-top: 12px; }
+  .mt-16 { margin-top: 16px; }
+
+  /* Telemetry KPI cards */
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    line-height: 1.1;
+  }
+  .kpi-unit { font-size: 13px; font-weight: 500; color: var(--muted); }
+  .kpi-foot {
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: var(--text-2);
+    display: flex;
+    justify-content: space-between;
+  }
+  canvas.spark {
+    width: 100%;
+    height: 44px;
+    display: block;
+    margin-top: 8px;
+  }
+
+  /* Quick Action tiles (Início) */
+  .quick-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .qtile {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    transition: border-color 140ms, background 140ms;
+  }
+  .qtile:hover { border-color: var(--border-strong); background: var(--card-2); }
+  .qtile-info { min-width: 0; }
+  .qtile-title { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qtile-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Recent Games strip */
+  .game-mini {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    cursor: pointer;
+    transition: border-color 150ms, transform 150ms;
+  }
+  .game-mini:hover { border-color: rgba(114,198,255,0.4); transform: translateY(-2px); }
+  .game-mini-top { display: flex; align-items: center; gap: 11px; }
+  .game-art {
+    width: 40px; height: 40px;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    font-weight: 800;
+    font-size: 15px;
+    flex: none;
+    color: #fff;
+    border: 1px solid rgba(255,255,255,0.18);
+  }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
+
+  /* Tela Jogos (Master-Detail) */
+  .games-layout {
+    display: grid;
+    grid-template-columns: 280px 1fr;
+    gap: 14px;
+    align-items: start;
+  }
+  .game-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .g-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 11px;
+    border-radius: 11px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: all 140ms var(--ease);
+    text-align: left;
+    color: inherit;
+    font: inherit;
+  }
+  .g-item:hover { background: var(--card-2); border-color: var(--border-strong); }
+  .g-item.on {
+    background: linear-gradient(90deg, rgba(114, 198, 255, 0.14), rgba(23, 27, 35, 0.9));
+    border-color: rgba(114, 198, 255, 0.45);
+  }
+  .g-item-meta { min-width: 0; flex: 1; }
+  .g-item-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .g-item-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  .slider-wrap { display: flex; align-items: center; gap: 10px; width: 100%; }
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 6px;
+    border-radius: 99px;
+    background: #252b38;
+    outline: none;
+    flex: 1;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 16px; height: 16px;
+    border-radius: 50%;
+    background: var(--cyan);
+    border: 2px solid #0f1217;
+    box-shadow: 0 0 8px var(--cyan-glow);
+    cursor: pointer;
+  }
+
+  /* Tela Monitor */
+  .mon-layout {
+    display: grid;
+    grid-template-columns: 1fr 270px;
+    gap: 12px;
+  }
+  .proc-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .proc-table th {
+    text-align: left;
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11.5px;
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .proc-table td {
+    padding: 8px 8px;
+    border-bottom: 1px solid rgba(255,255,255,0.035);
+    vertical-align: middle;
+  }
+  .proc-table tr:hover td { background: rgba(255,255,255,0.03); }
+  .proc-table tr.sel td { background: rgba(114, 198, 255, 0.11); }
+  .bar-cell {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .mini-bar {
+    flex: 1;
+    height: 5px;
+    background: rgba(255,255,255,0.07);
+    border-radius: 99px;
+    overflow: hidden;
+    min-width: 44px;
+  }
+  .mini-bar > i {
+    display: block;
+    height: 100%;
+    border-radius: 99px;
+    background: var(--cyan);
+  }
+  .cores-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .core-box {
+    background: #12161d;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 6px;
+    text-align: center;
+  }
+  .core-box span { display: block; font-size: 10.5px; color: var(--muted); }
+  .core-box b { font-size: 12.5px; color: var(--text); }
+
+  /* Tela Energia */
+  .energy-flow {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr auto 1fr;
+    gap: 10px;
+    align-items: stretch;
+  }
+  .flow-arrow {
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+    font-size: 18px;
+  }
+  .timeline-track {
+    height: 36px;
+    background: #11141a;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    padding: 3px;
+    gap: 3px;
+  }
+  .tl-seg {
+    height: 100%;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  /* Tela Shaders & HDR (Split Comparison) */
+  .shader-layout {
+    display: grid;
+    grid-template-columns: 1.45fr 1fr;
+    gap: 14px;
+  }
+  .compare-box {
+    position: relative;
+    height: 340px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    background: #090b10;
+    user-select: none;
+    cursor: ew-resize;
+  }
+  .compare-box canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .compare-divider {
+    position: absolute;
+    top: 0; bottom: 0;
+    width: 2px;
+    background: #fff;
+    box-shadow: 0 0 12px rgba(114, 198, 255, 0.9);
+    pointer-events: none;
+  }
+  .compare-knob {
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 34px; height: 34px;
+    border-radius: 50%;
+    background: var(--bg-app);
+    border: 2px solid #fff;
+    display: grid;
+    place-items: center;
+    font-size: 12px;
+    font-weight: 700;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.6);
+  }
+  .compare-tag {
+    position: absolute;
+    top: 12px;
+    padding: 4px 10px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: rgba(12, 15, 21, 0.82);
+    border: 1px solid var(--border-strong);
+    pointer-events: none;
+  }
+  .pass-chain {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Command Palette & Rust Spec Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 7, 10, 0.72);
+    backdrop-filter: blur(8px);
+    display: none;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 9vh 16px;
+    z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .palette {
+    width: 100%;
+    max-width: 580px;
+    background: #141820;
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    box-shadow: 0 28px 80px rgba(0,0,0,0.75);
+    overflow: hidden;
+  }
+  .palette-input {
+    width: 100%;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    padding: 15px 18px;
+    color: var(--text);
+    font: 15px/1.3 "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    outline: none;
+  }
+  .palette-list {
+    max-height: 340px;
+    overflow-y: auto;
+    padding: 8px;
+  }
+  .pal-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-radius: 9px;
+    cursor: pointer;
+    gap: 10px;
+  }
+  .pal-item:hover, .pal-item.hot { background: var(--card-2); }
+  .pal-item small { color: var(--muted); font-size: 12px; }
+
+  .rust-sheet {
+    width: 100%;
+    max-width: 780px;
+    max-height: 82vh;
+    overflow-y: auto;
+    background: #141820;
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    padding: 20px 24px;
+    box-shadow: 0 28px 80px rgba(0,0,0,0.75);
+  }
+  .rust-sheet h2 { margin: 0 0 6px; font-size: 19px; }
+  .rust-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .rust-box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+  }
+  .rust-box b { color: var(--cyan); font-size: 13px; display: block; margin-bottom: 4px; }
+  .rust-box code {
+    font: 11.5px/1.4 Consolas, "Cascadia Mono", monospace;
+    color: var(--amber);
+    background: rgba(255,255,255,0.05);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+
+  @media (max-width: 1060px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .quick-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .games-layout, .mon-layout, .shader-layout { grid-template-columns: 1fr; }
+    .energy-flow { grid-template-columns: 1fr; }
+    .flow-arrow { transform: rotate(90deg); height: 18px; }
+  }
+  @media (max-width: 720px) {
+    .grid-3, .grid-2, .rust-grid { grid-template-columns: 1fr; }
+    .rail { width: 68px; padding: 12px 8px; }
+    .nav-label, .nav-pill, .rail-footer-card { display: none; }
+    .nav-item { justify-content: center; padding: 0; }
+  }
+</style>
+</head>
+<body>
+
+<div class="meta-bar">
+  <div class="meta-left">
+    <span class="meta-tag">◆ Prisma 3.0 · Mockup Interativo</span>
+    <span class="meta-hint">Clique nas abas à esquerda, na pílula de energia, nos switches, no comparador de Shaders ou pressione <span class="kbd">Ctrl+K</span></span>
+  </div>
+  <div class="meta-actions">
+    <button class="btn" id="btn-compact" title="Alternar barra lateral compacta">⇄ Rail Compacto</button>
+    <button class="btn pri" id="btn-rust">⚙ Mapa 100% Rust (Direct2D + DWM)</button>
+  </div>
+</div>
+
+<div class="app-shell" id="shell">
+  <!-- Barra de título própria -->
+  <header class="titlebar">
+    <div class="tb-brand">
+      <div class="logo-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 64 64" fill="none">
+          <path d="M5,34 L19,30" stroke="#eef1f7" stroke-width="4.5" stroke-linecap="round"/>
+          <path d="M38,30 L60,16 L60,27 Z" fill="#72c6ff"/>
+          <path d="M38,30 L60,27 L60,38 Z" fill="#ffb469"/>
+          <path d="M38,30 L60,38 L60,49 Z" fill="#ff6464"/>
+          <path d="M29,10 L49,50 H9 Z" stroke="#72c6ff" stroke-width="5.5" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="tb-title">Prisma <span class="tb-ver">v3</span></div>
+    </div>
+
+    <div class="cmd-trigger" id="cmd-open" role="button" tabindex="0">
+      <span class="cmd-trigger-left">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        Buscar função, jogo ou ação…
+      </span>
+      <span class="kbd">Ctrl K</span>
+    </div>
+
+    <div class="tb-right">
+      <button class="power-pill" id="power-pill" data-mode="game" title="Clique para alternar o modo de energia simulado">
+        <span class="power-dot"></span>
+        <span id="power-pill-label">Prisma Jogo · Auto</span>
+      </button>
+      <button class="tb-icon-btn" id="btn-replay" title="Salvar replay dos últimos 30s">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="#ff6464" stroke="none"/></svg>
+      </button>
+      <button class="tb-icon-btn" title="Lembretes e alertas (2 ativos)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <span class="tb-badge"></span>
+      </button>
+      <div class="win-caps">
+        <button class="win-cap" aria-label="Minimizar">─</button>
+        <button class="win-cap" aria-label="Maximizar">□</button>
+        <button class="win-cap close" aria-label="Fechar">✕</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- Barra lateral agrupada em Hubs (substitui os 29 itens soltos) -->
+    <aside class="rail">
+      <div class="rail-list">
+        <div class="rail-sec">Principal</div>
+        <button class="nav-item active" data-screen="home">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+          <span class="nav-label">Início</span>
+          <span class="nav-pill live">Ao vivo</span>
+        </button>
+        <button class="nav-item" data-screen="games">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 11h4M8 9v4M15 12h.01M18 10h.01M7 6h10l3 9a2 2 0 0 1-2 3l-3-2H9l-3 2a2 2 0 0 1-2-3z"/></svg>
+          <span class="nav-label">Jogos & Perfis</span>
+          <span class="nav-pill">14</span>
+        </button>
+        <button class="nav-item" data-screen="shaders">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></svg>
+          <span class="nav-label">Shaders & HDR</span>
+          <span class="nav-pill">DX12</span>
+        </button>
+
+        <div class="rail-sec">Desempenho</div>
+        <button class="nav-item" data-screen="monitor">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+          <span class="nav-label">Monitor & PC</span>
+        </button>
+        <button class="nav-item" data-screen="energy">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>
+          <span class="nav-label">Energia & Otimizar</span>
+        </button>
+
+        <div class="rail-sec">Mais módulos (Ctrl+K)</div>
+        <button class="nav-item" onclick="openPaletteWith('Som')">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>
+          <span class="nav-label">Som & Controles</span>
+        </button>
+        <button class="nav-item" onclick="openPaletteWith('Backup')">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span class="nav-label">Cópias & Backup</span>
+        </button>
+      </div>
+
+      <div class="rail-bottom">
+        <div class="rail-footer-card">
+          <b>Prisma Launcher</b>
+          Ponte ativa · 14 jogos sincronizados
+        </div>
+        <button class="nav-item" onclick="openPaletteWith('Configurações')">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09A1.65 1.65 0 0 0 11 3.09V3a2 2 0 1 1 4 0v.09c0 .69.4 1.31 1 1.51.6.25 1.28.11 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06c-.44.54-.58 1.22-.33 1.82.2.6.82 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.69 0-1.31.4-1.51 1z"/></svg>
+          <span class="nav-label">Configurações</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Conteúdo -->
+    <main class="stage">
+
+      <!-- ==================== TELA 1: INÍCIO ==================== -->
+      <section class="screen active" id="scr-home">
+        <div class="page-head">
+          <div>
+            <h1>Central do Prisma</h1>
+            <div class="page-sub">
+              <span class="badge ok">● Tudo estável</span>
+              <span>RTX 4070 Super · Ryzen 7 7800X3D · 32 GB DDR5 · 144 Hz VRR</span>
+            </div>
+          </div>
+          <div class="head-actions">
+            <button class="btn" onclick="showScreen('monitor')">Abrir Monitor completo</button>
+            <button class="btn prism" id="btn-opt-hero">⚡ Otimizar antes de jogar</button>
+          </div>
+        </div>
+
+        <!-- Hero Card do jogo ativo / estado -->
+        <div class="card-hero" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:14px">
+            <div class="game-art" style="width:48px;height:48px;background:linear-gradient(135deg,#0f4c75,#3282b8)">CP</div>
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:16px" id="hero-state-title">Cyberpunk 2077 em foco · Perfil aplicado</strong>
+                <span class="badge cyan">DX12</span>
+                <span class="badge warn" id="hero-power-badge">Prisma Jogo</span>
+                <span class="badge violet">HDR Auto</span>
+              </div>
+              <div style="color:var(--text-2);font-size:12.5px;margin-top:4px">
+                Limitador em <b>120 FPS</b> · Shader <b>CRT-Lottes-Light (0.38 ms)</b> · DualSense via Bluetooth (78%)
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="btn" onclick="showScreen('games')">Ajustar este jogo</button>
+            <button class="btn pri" onclick="showScreen('shaders')">Menu Shader</button>
+          </div>
+        </div>
+
+        <!-- 4 KPIs com gráficos de área suaves (Direct2D PathGeometry + Gradient) -->
+        <div class="grid-4 mt-12">
+          <div class="card interactive" onclick="showScreen('monitor')">
+            <div class="kpi-head"><span>CPU</span><span>4.85 GHz · 58 °C</span></div>
+            <div class="kpi-val">34<span class="kpi-unit">%</span></div>
+            <canvas class="spark" data-color="#72c6ff" data-series="24,28,27,32,36,33,31,35,38,34,33,34"></canvas>
+            <div class="kpi-foot"><span>8 núcleos ativos</span><span style="color:var(--emerald)">Sem throttle</span></div>
+          </div>
+          <div class="card interactive" onclick="showScreen('monitor')">
+            <div class="kpi-head"><span>GPU</span><span>62 °C · 184 W</span></div>
+            <div class="kpi-val">71<span class="kpi-unit">%</span></div>
+            <canvas class="spark" data-color="#a98bff" data-series="48,54,60,66,73,69,68,74,72,70,71,71"></canvas>
+            <div class="kpi-foot"><span>VRAM 7.4 / 12 GB</span><span>P1 NVENC pronto</span></div>
+          </div>
+          <div class="card interactive" onclick="showScreen('games')">
+            <div class="kpi-head"><span>Medidor · Frame Time</span><span>Reflex On</span></div>
+            <div class="kpi-val">118<span class="kpi-unit">FPS</span></div>
+            <canvas class="spark" data-color="#56e39f" data-series="116,119,120,117,118,120,119,116,118,119,118,118"></canvas>
+            <div class="kpi-foot"><span>8.4 ms médio</span><span style="color:var(--cyan)">1% low: 106</span></div>
+          </div>
+          <div class="card interactive" onclick="showScreen('energy')">
+            <div class="kpi-head"><span>Memória & Saúde</span><span>32 GB DDR5</span></div>
+            <div class="kpi-val">13.8<span class="kpi-unit">GB</span></div>
+            <canvas class="spark" data-color="#ffb469" data-series="14.2,14.1,14.0,14.3,13.9,13.9,13.8,13.8,13.9,13.8,13.8,13.8"></canvas>
+            <div class="kpi-foot"><span>1.9 GB recuperável</span><span style="color:var(--amber)">SSD 98% OK</span></div>
+          </div>
+        </div>
+
+        <!-- Ações rápidas 1-clique -->
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:18px 0 10px">
+          <strong style="font-size:14.5px">Interruptores rápidos</strong>
+          <span style="font-size:12px;color:var(--muted)">Mesmos controles do Radial e dos Atalhos globais</span>
+        </div>
+        <div class="quick-grid">
+          <div class="qtile" onclick="toggleSwitch(this)">
+            <div class="qtile-info">
+              <div class="qtile-title">HDR Automático</div>
+              <div class="qtile-sub">Liga ao abrir jogos da lista</div>
+            </div>
+            <div class="switch on"></div>
+          </div>
+          <div class="qtile" onclick="toggleSwitch(this)">
+            <div class="qtile-info">
+              <div class="qtile-title">Limitador de FPS (120)</div>
+              <div class="qtile-sub">Ativo por jogo · Ctrl+Alt+L</div>
+            </div>
+            <div class="switch on"></div>
+          </div>
+          <div class="qtile" onclick="toggleSwitch(this)">
+            <div class="qtile-info">
+              <div class="qtile-title">Shaders RetroArch</div>
+              <div class="qtile-sub">Modo Injeção ativo · 0.38 ms</div>
+            </div>
+            <div class="switch on"></div>
+          </div>
+          <div class="qtile" onclick="toggleSwitch(this)">
+            <div class="qtile-info">
+              <div class="qtile-title">Replay em segundo plano</div>
+              <div class="qtile-sub">Últimos 30 s · NVENC P1</div>
+            </div>
+            <div class="switch"></div>
+          </div>
+          <div class="qtile" onclick="toggleSwitch(this)">
+            <div class="qtile-info">
+              <div class="qtile-title">Controle como mouse</div>
+              <div class="qtile-sub">Modo Desktop · DualSense</div>
+            </div>
+            <div class="switch"></div>
+          </div>
+          <div class="qtile" onclick="toggleSwitch(this)">
+            <div class="qtile-info">
+              <div class="qtile-title">Widget na barra</div>
+              <div class="qtile-sub">CPU, GPU, Temp e Plano</div>
+            </div>
+            <div class="switch on"></div>
+          </div>
+        </div>
+
+        <!-- Jogos recentes + Pulso do sistema -->
+        <div class="grid-3 mt-16">
+          <div class="game-mini" onclick="selectGame(0); showScreen('games')">
+            <div class="game-mini-top">
+              <div class="game-art" style="background:linear-gradient(135deg,#0f4c75,#3282b8)">CP</div>
+              <div>
+                <div style="font-weight:600">Cyberpunk 2077</div>
+                <div style="font-size:11.5px;color:var(--muted)">Steam · DX12 · Hoje</div>
+              </div>
+            </div>
+            <div class="chip-row">
+              <span class="badge cyan">120 FPS</span>
+              <span class="badge violet">HDR Auto</span>
+              <span class="badge warn">Prisma Jogo</span>
+            </div>
+          </div>
+          <div class="game-mini" onclick="selectGame(1); showScreen('games')">
+            <div class="game-mini-top">
+              <div class="game-art" style="background:linear-gradient(135deg,#4f2a1d,#b87333)">ER</div>
+              <div>
+                <div style="font-weight:600">Elden Ring</div>
+                <div style="font-size:11.5px;color:var(--muted)">Steam · DX12 · Ontem</div>
+              </div>
+            </div>
+            <div class="chip-row">
+              <span class="badge cyan">60 FPS</span>
+              <span class="badge ok">EQ Fone</span>
+              <span class="badge">DualSense</span>
+            </div>
+          </div>
+          <div class="game-mini" onclick="selectGame(2); showScreen('games')">
+            <div class="game-mini-top">
+              <div class="game-art" style="background:linear-gradient(135deg,#2b1e4a,#6b4ba3)">HK</div>
+              <div>
+                <div style="font-weight:600">Hollow Knight</div>
+                <div style="font-size:11.5px;color:var(--muted)">GOG · DX11 · Há 3 dias</div>
+              </div>
+            </div>
+            <div class="chip-row">
+              <span class="badge violet">Shader CRT</span>
+              <span class="badge cyan">Sem bordas</span>
+              <span class="badge ok">144 FPS</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TELA 2: JOGOS & PERFIS ==================== -->
+      <section class="screen" id="scr-games">
+        <div class="page-head">
+          <div>
+            <h1>Jogos & Perfis</h1>
+            <div class="page-sub">Todos os ajustes de cada jogo reunidos num único painel visual.</div>
+          </div>
+          <div class="head-actions">
+            <button class="btn">Escanear pasta…</button>
+            <button class="btn pri">+ Adicionar .exe ou .dll</button>
+          </div>
+        </div>
+
+        <div class="games-layout">
+          <!-- Lista lateral de jogos -->
+          <div class="card" style="padding:12px">
+            <input type="text" id="game-filter" placeholder="Filtrar jogos…" style="width:100%;background:#101319;border:1px solid var(--border);border-radius:8px;padding:8px 10px;color:var(--text);font:inherit;font-size:12.5px;margin-bottom:10px;outline:none">
+            <div class="game-list" id="game-list">
+              <button class="g-item on" onclick="selectGame(0)">
+                <div class="game-art" style="width:34px;height:34px;font-size:12px;background:linear-gradient(135deg,#0f4c75,#3282b8)">CP</div>
+                <div class="g-item-meta">
+                  <div class="g-item-name">Cyberpunk 2077</div>
+                  <div class="g-item-sub">5 módulos ativos · DX12</div>
+                </div>
+              </button>
+              <button class="g-item" onclick="selectGame(1)">
+                <div class="game-art" style="width:34px;height:34px;font-size:12px;background:linear-gradient(135deg,#4f2a1d,#b87333)">ER</div>
+                <div class="g-item-meta">
+                  <div class="g-item-name">Elden Ring</div>
+                  <div class="g-item-sub">4 módulos ativos · DX12</div>
+                </div>
+              </button>
+              <button class="g-item" onclick="selectGame(2)">
+                <div class="game-art" style="width:34px;height:34px;font-size:12px;background:linear-gradient(135deg,#2b1e4a,#6b4ba3)">HK</div>
+                <div class="g-item-meta">
+                  <div class="g-item-name">Hollow Knight</div>
+                  <div class="g-item-sub">3 módulos ativos · DX11</div>
+                </div>
+              </button>
+              <button class="g-item" onclick="selectGame(3)">
+                <div class="game-art" style="width:34px;height:34px;font-size:12px;background:linear-gradient(135deg,#1d4035,#3e8e72)">BF</div>
+                <div class="g-item-meta">
+                  <div class="g-item-name">Breath of Fire IV</div>
+                  <div class="g-item-sub">Shader + Controle · Vulkan</div>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <!-- Detalhe do jogo selecionado -->
+          <div>
+            <div class="card-hero" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:14px">
+                <div class="game-art" id="gd-art" style="width:52px;height:52px;font-size:17px;background:linear-gradient(135deg,#0f4c75,#3282b8)">CP</div>
+                <div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <h2 id="gd-name" style="margin:0;font-size:19px">Cyberpunk 2077</h2>
+                    <span class="badge cyan" id="gd-api">DX12</span>
+                    <span class="badge" id="gd-store">Steam · 68.4 GB</span>
+                  </div>
+                  <div id="gd-path" style="color:var(--muted);font-size:12px;margin-top:3px">D:\Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px">
+                <button class="btn">Copiar de outro jogo…</button>
+                <button class="btn pri">▶ Abrir com HDR</button>
+              </div>
+            </div>
+
+            <div class="grid-2 mt-12">
+              <div class="card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                  <strong>Medidor & Limite de FPS</strong>
+                  <span class="badge ok">Ativo</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--text-2);margin-bottom:6px">
+                  <span>Limite de FPS</span>
+                  <strong id="fps-val" style="color:var(--cyan)">120 FPS</strong>
+                </div>
+                <div class="slider-wrap">
+                  <input type="range" min="30" max="240" step="5" value="120" oninput="document.getElementById('fps-val').textContent=this.value+' FPS'">
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+                  <div>
+                    <div style="font-size:13px;font-weight:500">HDR Automático do Windows</div>
+                    <div style="font-size:11.5px;color:var(--muted)">Calibração: 1000 nits · Curva sRGB-PQ</div>
+                  </div>
+                  <div class="switch on" onclick="this.classList.toggle('on')"></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                  <strong>Energia & Driver NVIDIA</strong>
+                  <span class="badge warn">Prisma Jogo</span>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+                  <span class="badge cyan">Modo Baixa Latência: Ultra</span>
+                  <span class="badge">G-Sync: Tela cheia</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;padding-top:10px;border-top:1px solid var(--border)">
+                  <div>
+                    <div style="font-size:13px;font-weight:500">Reconhecer como jogo no Energia</div>
+                    <div style="font-size:11.5px;color:var(--muted)">Troca para Prisma Jogo assim que abrir</div>
+                  </div>
+                  <div class="switch on" onclick="this.classList.toggle('on')"></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                  <strong>Shaders RetroArch</strong>
+                  <span class="badge violet">0.38 ms GPU</span>
+                </div>
+                <div style="font-size:13px;font-weight:500" id="gd-shader">crt-lottes-multipass.slangp</div>
+                <div style="font-size:11.5px;color:var(--muted);margin-top:2px">Modo Injeção (sem anti-cheat detectado)</div>
+                <div style="display:flex;gap:8px;margin-top:12px">
+                  <button class="btn" onclick="showScreen('shaders')">Editar parâmetros</button>
+                  <button class="btn">Desativar</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                  <strong>Som & Controle</strong>
+                  <span class="badge ok">DualSense BT</span>
+                </div>
+                <div style="font-size:12.5px;color:var(--text-2);display:flex;flex-direction:column;gap:6px">
+                  <div style="display:flex;justify-content:space-between"><span>Saída padrão</span><b>Fone Arctis Nova</b></div>
+                  <div style="display:flex;justify-content:space-between"><span>Equalizador</span><b>Curva Imersão (-3 dB)</b></div>
+                  <div style="display:flex;justify-content:space-between"><span>Perfil do controle</span><b>FPS Giroscópio</b></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TELA 3: MONITOR & PC ==================== -->
+      <section class="screen" id="scr-monitor">
+        <div class="page-head">
+          <div>
+            <h1>Monitor & Desempenho</h1>
+            <div class="page-sub">2.418 threads · RTX 4070 Super · 32 GB RAM · Tudo sem abrir o Gerenciador antigo</div>
+          </div>
+          <div class="head-actions">
+            <button class="btn">Reiniciar Explorer</button>
+            <button class="btn pri">⚡ Liberar ~1.9 GB parados</button>
+          </div>
+        </div>
+
+        <div class="mon-layout">
+          <div class="card" style="padding:14px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+              <div class="seg" id="mon-seg">
+                <button class="on" onclick="segClick(this)">Programas</button>
+                <button onclick="segClick(this)">Detalhes</button>
+                <button onclick="segClick(this)">Rede & Disco</button>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input type="text" placeholder="Buscar processo ou PID…" style="background:#101319;border:1px solid var(--border);border-radius:8px;padding:6px 10px;color:var(--text);font:inherit;font-size:12.5px;width:200px;outline:none">
+                <button class="btn danger">Finalizar tarefa</button>
+              </div>
+            </div>
+
+            <table class="proc-table">
+              <thead>
+                <tr><th>Programa</th><th>CPU</th><th>RAM</th><th>GPU</th><th>VRAM</th><th>Disco</th></tr>
+              </thead>
+              <tbody id="proc-body">
+                <tr class="sel" onclick="selRow(this)">
+                  <td><b>Cyberpunk 2077</b> <span class="badge cyan">Jogo</span></td>
+                  <td><div class="bar-cell"><span>24%</span><div class="mini-bar"><i style="width:48%"></i></div></div></td>
+                  <td><div class="bar-cell"><span>6.8 GB</span><div class="mini-bar"><i style="width:65%;background:var(--violet)"></i></div></div></td>
+                  <td><div class="bar-cell"><span>64%</span><div class="mini-bar"><i style="width:64%;background:var(--amber)"></i></div></div></td>
+                  <td>6.9 GB</td>
+                  <td>12 MB/s</td>
+                </tr>
+                <tr onclick="selRow(this)">
+                  <td><b>Google Chrome</b> <span style="color:var(--muted)">(14)</span></td>
+                  <td><div class="bar-cell"><span>4.2%</span><div class="mini-bar"><i style="width:14%"></i></div></div></td>
+                  <td><div class="bar-cell"><span>2.1 GB</span><div class="mini-bar"><i style="width:28%;background:var(--violet)"></i></div></div></td>
+                  <td><div class="bar-cell"><span>3%</span><div class="mini-bar"><i style="width:6%;background:var(--amber)"></i></div></div></td>
+                  <td>310 MB</td>
+                  <td>0.4 MB/s</td>
+                </tr>
+                <tr onclick="selRow(this)">
+                  <td><b>Discord</b> <span style="color:var(--muted)">(5)</span></td>
+                  <td><div class="bar-cell"><span>1.8%</span><div class="mini-bar"><i style="width:8%"></i></div></div></td>
+                  <td><div class="bar-cell"><span>490 MB</span><div class="mini-bar"><i style="width:10%;background:var(--violet)"></i></div></div></td>
+                  <td><div class="bar-cell"><span>1%</span><div class="mini-bar"><i style="width:3%;background:var(--amber)"></i></div></div></td>
+                  <td>95 MB</td>
+                  <td>0.1 MB/s</td>
+                </tr>
+                <tr onclick="selRow(this)">
+                  <td><b>Prisma</b> <span class="badge ok">Leve</span></td>
+                  <td><div class="bar-cell"><span>0.3%</span><div class="mini-bar"><i style="width:2%;background:var(--emerald)"></i></div></div></td>
+                  <td><div class="bar-cell"><span>28 MB</span><div class="mini-bar"><i style="width:2%;background:var(--emerald)"></i></div></div></td>
+                  <td><div class="bar-cell"><span>0%</span><div class="mini-bar"><i style="width:1%"></i></div></div></td>
+                  <td>14 MB</td>
+                  <td>0 MB/s</td>
+                </tr>
+                <tr onclick="selRow(this)">
+                  <td><b>Steam Client</b> <span style="color:var(--muted)">(6)</span></td>
+                  <td><div class="bar-cell"><span>0.9%</span><div class="mini-bar"><i style="width:5%"></i></div></div></td>
+                  <td><div class="bar-cell"><span>620 MB</span><div class="mini-bar"><i style="width:14%;background:var(--violet)"></i></div></div></td>
+                  <td><div class="bar-cell"><span>0%</span><div class="mini-bar"><i style="width:1%"></i></div></div></td>
+                  <td>42 MB</td>
+                  <td>0.2 MB/s</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Painel direito: Mapa de núcleos + GPU -->
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <strong>Núcleos da CPU</strong>
+                <span style="font-size:12px;color:var(--cyan)">4.85 GHz</span>
+              </div>
+              <div class="cores-grid">
+                <div class="core-box"><span>C0</span><b>48%</b></div>
+                <div class="core-box"><span>C1</span><b>39%</b></div>
+                <div class="core-box"><span>C2</span><b>62%</b></div>
+                <div class="core-box"><span>C3</span><b>41%</b></div>
+                <div class="core-box"><span>C4</span><b>28%</b></div>
+                <div class="core-box"><span>C5</span><b>31%</b></div>
+                <div class="core-box"><span>C6</span><b>19%</b></div>
+                <div class="core-box"><span>C7</span><b>22%</b></div>
+              </div>
+            </div>
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <strong>Curva GPU · 62 °C</strong>
+                <span class="badge ok">2580 MHz</span>
+              </div>
+              <canvas class="spark" data-color="#a98bff" data-series="35,44,58,64,69,71,68,72,70,69,71,71" style="height:68px"></canvas>
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-top:6px">
+                <span>Codificador NVENC: 0%</span>
+                <span>Ventoinha: 44%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TELA 4: ENERGIA & OTIMIZAR ==================== -->
+      <section class="screen" id="scr-energy">
+        <div class="page-head">
+          <div>
+            <h1>Energia & Automação</h1>
+            <div class="page-sub" id="energy-sub">Troca automática ligada · Alterna em &lt;50 ms entre repouso, carga e jogo</div>
+          </div>
+          <div class="head-actions">
+            <button class="btn">Restaurar padrão</button>
+            <button class="btn pri">Criar / Atualizar planos Prisma</button>
+          </div>
+        </div>
+
+        <!-- Fluxo visual em 3 estágios -->
+        <div class="energy-flow">
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <span class="badge ok">Repouso & Leve</span>
+              <span style="font-size:11.5px;color:var(--muted)">Fica aqui por padrão</span>
+            </div>
+            <strong style="font-size:16px">Prisma Repouso</strong>
+            <div style="font-size:12px;color:var(--text-2);margin-top:6px">EPP 75% · Mín 5% · Boost moderado · Silencioso e frio</div>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <span class="badge cyan">Gatilho automático</span>
+              <span style="font-size:11.5px;color:var(--muted)">Regra de carga</span>
+            </div>
+            <strong style="font-size:15px">CPU &gt; 45% por 5 s</strong>
+            <div style="font-size:12px;color:var(--text-2);margin-top:6px">Ou qualquer jogo fullscreen / Launcher detectado</div>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="card-hero" style="padding:15px 17px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <span class="badge warn">● Em uso agora</span>
+              <span style="font-size:11.5px;color:var(--text-2)">Cyberpunk 2077</span>
+            </div>
+            <strong style="font-size:16px">Prisma Jogo</strong>
+            <div style="font-size:12px;color:var(--text-2);margin-top:6px">EPP 0% · Sem core parking · Resposta máxima</div>
+          </div>
+        </div>
+
+        <!-- Linha do tempo das últimas 2 horas -->
+        <div class="card mt-12">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+            <strong>Últimas 2 horas</strong>
+            <div style="display:flex;gap:10px;font-size:12px;color:var(--text-2)">
+              <span>● 1h 14m Repouso</span>
+              <span style="color:var(--cyan)">● 12m Carga alta</span>
+              <span style="color:var(--amber)">● 34m Modo Jogo</span>
+            </div>
+          </div>
+          <div class="timeline-track">
+            <div class="tl-seg" style="width:39%;background:#222836;color:var(--text-2)">Repouso · 50m</div>
+            <div class="tl-seg" style="width:13%;background:rgba(114,198,255,0.28);color:var(--cyan)">Build Rust</div>
+            <div class="tl-seg" style="width:20%;background:#222836;color:var(--text-2)">Repouso · 24m</div>
+            <div class="tl-seg" style="width:28%;background:linear-gradient(90deg,rgba(255,180,105,0.35),rgba(114,198,255,0.3));color:#fff">Cyberpunk 2077 · 34m</div>
+          </div>
+        </div>
+
+        <!-- Planos na tomada -->
+        <div class="card mt-12">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+            <strong>Seus planos na tomada</strong>
+            <div style="display:flex;gap:8px">
+              <button class="btn">Importar</button>
+              <button class="btn">Exportar</button>
+              <button class="btn pri">Editar plano selecionado</button>
+            </div>
+          </div>
+          <table class="proc-table">
+            <thead>
+              <tr><th>Plano do Windows</th><th>Mínimo</th><th>EPP</th><th>Boost</th><th>Núcleos ativos</th><th>Estado</th></tr>
+            </thead>
+            <tbody>
+              <tr class="sel" onclick="selRow(this)">
+                <td><b>Prisma Jogo</b></td><td>100%</td><td>0%</td><td>Agressivo</td><td>100%</td><td><span class="badge warn">Ativo</span></td>
+              </tr>
+              <tr onclick="selRow(this)">
+                <td><b>Prisma Repouso</b></td><td>5%</td><td>75%</td><td>Eficiente ativado</td><td>50%</td><td><span class="badge ok">Ocioso</span></td>
+              </tr>
+              <tr onclick="selRow(this)">
+                <td>Equilibrado (Windows)</td><td>5%</td><td>50%</td><td>Agressivo</td><td>100%</td><td><span class="badge">Reserva</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ==================== TELA 5: SHADERS & HDR ==================== -->
+      <section class="screen" id="scr-shaders">
+        <div class="page-head">
+          <div>
+            <h1>Shaders & HDR Estúdio</h1>
+            <div class="page-sub">Arraste a barra central para comparar Original vs Shader + HDR ao vivo</div>
+          </div>
+          <div class="head-actions">
+            <span class="badge ok">Injeção DX11 / DX12 / Vulkan / GL</span>
+            <button class="btn pri">Salvar perfil</button>
+          </div>
+        </div>
+
+        <div class="shader-layout">
+          <div class="card" style="padding:12px">
+            <div class="compare-box" id="compare-box">
+              <canvas id="cv-before"></canvas>
+              <canvas id="cv-after"></canvas>
+              <span class="compare-tag" style="left:12px">Original (1x)</span>
+              <span class="compare-tag" style="right:12px;border-color:rgba(114,198,255,0.45);color:var(--cyan)">CRT-Lottes + HDR (0.38 ms)</span>
+              <div class="compare-divider" id="compare-div" style="left:54%">
+                <div class="compare-knob">⇄</div>
+              </div>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;flex-wrap:wrap;gap:8px">
+              <div class="pass-chain">
+                <span class="badge">Pass 0 · Stock</span>
+                <span style="color:var(--muted)">→</span>
+                <span class="badge violet">Pass 1 · CRT-Lottes</span>
+                <span style="color:var(--muted)">→</span>
+                <span class="badge cyan">Pass 2 · Halation</span>
+              </div>
+              <span style="font-size:12px;color:var(--emerald)">● Custo medido: 0.38 ms / quadro</span>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div class="card">
+              <strong style="display:block;margin-bottom:10px">Ajustes do filtro ao vivo</strong>
+              <div style="display:flex;flex-direction:column;gap:12px">
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px">
+                    <span>Intensidade de Scanlines</span><b id="s-scan">65%</b>
+                  </div>
+                  <div class="slider-wrap"><input type="range" min="0" max="100" value="65" oninput="document.getElementById('s-scan').textContent=this.value+'%';drawShaderPreview()"></div>
+                </div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px">
+                    <span>Máscara de fósforo & Brilho</span><b id="s-glow">40%</b>
+                  </div>
+                  <div class="slider-wrap"><input type="range" min="0" max="100" value="40" oninput="document.getElementById('s-glow').textContent=this.value+'%';drawShaderPreview()"></div>
+                </div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px">
+                    <span>Pico HDR do gancho</span><b id="s-nits">1000 nits</b>
+                  </div>
+                  <div class="slider-wrap"><input type="range" min="400" max="1600" step="50" value="1000" oninput="document.getElementById('s-nits').textContent=this.value+' nits'"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <strong style="display:block;margin-bottom:8px">Presets rápidos</strong>
+              <div style="display:flex;flex-wrap:wrap;gap:6px">
+                <button class="btn pri">CRT Lottes Leve</button>
+                <button class="btn">BVM Trinitron</button>
+                <button class="btn">xBRZ Nitidez</button>
+                <button class="btn">LCD Handheld</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<!-- ==================== COMMAND PALETTE (CTRL+K) ==================== -->
+<div class="modal-backdrop" id="palette-modal">
+  <div class="palette">
+    <input type="text" class="palette-input" id="palette-input" placeholder="Ir para qualquer uma das 30+ funções, jogos ou ações…">
+    <div class="palette-list" id="palette-list"></div>
+  </div>
+</div>
+
+<!-- ==================== ESPECIFICAÇÃO 100% RUST ==================== -->
+<div class="modal-backdrop" id="rust-modal">
+  <div class="rust-sheet">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <h2>Como tudo isso continua 100% Rust (sem WebView/Electron)</h2>
+      <button class="btn" onclick="document.getElementById('rust-modal').classList.remove('open')">Fechar</button>
+    </div>
+    <p style="color:var(--text-2);font-size:13px;margin:6px 0 0">
+      Todo o visual acima mapeia direto para o motor existente em <code>src/ui/gfx.rs</code> e <code>src/ui/mod.rs</code> usando apenas a crate <code>windows</code>:
+    </p>
+    <div class="rust-grid">
+      <div class="rust-box">
+        <b>1. Vidro Nativo Windows 11 (DWM)</b>
+        <code>DwmSetWindowAttribute</code> com <code>DWMWA_SYSTEMBACKDROP_TYPE</code> (Mica / Mica Alt) e <code>DWMWA_WINDOW_CORNER_PREFERENCE</code> arredonda e dá transparência real com 0% de sobrecarga de CPU.
+      </div>
+      <div class="rust-box">
+        <b>2. Brilho Prismático & Bordas Specular</b>
+        <code>ID2D1LinearGradientBrush</code> e <code>ID2D1RadialGradientBrush</code> no <code>gfx.rs</code> desenham os gradientes dos cards hero, da linha prismática e da barra ativa.
+      </div>
+      <div class="rust-box">
+        <b>3. Gráficos de Área Suaves & Anéis</b>
+        <code>ID2D1PathGeometry</code> com preenchimento gradiente vertical substitui as sparklines secas; <code>ID2D1ArcSegment</code> cria os medidores circulares.
+      </div>
+      <div class="rust-box">
+        <b>4. Animações 120 FPS com 0% em Repouso</b>
+        O <code>UiState</code> mantém <code>anim_until</code>: ativa um timer de 8–16 ms apenas durante 180 ms ao trocar aba, mover toggle ou hover, e volta a dormir (zero redraw ocioso).
+      </div>
+      <div class="rust-box">
+        <b>5. Menos Poluição sem Perder Recursos</b>
+        As 30 páginas continuam intactas, mas agrupadas em 5 Hubs + paleta instantânea <code>Ctrl+K</code> (e modo clássico opcional em Configurações).
+      </div>
+      <div class="rust-box">
+        <b>6. Zero Dependência Nova</b>
+        Nenhuma crate pesada necessária: apenas features Direct2D/DWM já presentes no <code>Cargo.toml</code>, mantendo o binário pequeno e &lt;30 MB de RAM.
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+// Navegação entre telas
+function showScreen(id) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  document.getElementById('scr-' + id).classList.add('active');
+  document.querySelectorAll('.rail .nav-item[data-screen]').forEach(b => {
+    b.classList.toggle('active', b.dataset.screen === id);
+  });
+  if (id === 'shaders') drawShaderPreview();
+  requestAnimationFrame(drawAllSparks);
+}
+document.querySelectorAll('.rail .nav-item[data-screen]').forEach(btn => {
+  btn.addEventListener('click', () => showScreen(btn.dataset.screen));
+});
+
+// Rail compacto
+document.getElementById('btn-compact').addEventListener('click', () => {
+  document.getElementById('shell').classList.toggle('compact');
+  setTimeout(drawAllSparks, 210);
+});
+
+// Pílula de energia interativa na barra de título
+const MODES = [
+  { mode: 'game', label: 'Prisma Jogo · Auto', hero: 'Cyberpunk 2077 em foco · Perfil aplicado', badge: 'Prisma Jogo' },
+  { mode: 'rest', label: 'Prisma Repouso · Auto', hero: 'Computador ocioso · Economia silenciosa', badge: 'Prisma Repouso' },
+  { mode: 'auto', label: 'Troca Automática · Pronta', hero: 'Aguardando carga ou jogo · 14 perfis prontos', badge: 'Auto' },
+];
+let modeIdx = 0;
+document.getElementById('power-pill').addEventListener('click', () => {
+  modeIdx = (modeIdx + 1) % MODES.length;
+  const m = MODES[modeIdx];
+  const pill = document.getElementById('power-pill');
+  pill.dataset.mode = m.mode;
+  document.getElementById('power-pill-label').textContent = m.label;
+  document.getElementById('hero-state-title').textContent = m.hero;
+  document.getElementById('hero-power-badge').textContent = m.badge;
+});
+
+function toggleSwitch(tile) {
+  tile.querySelector('.switch').classList.toggle('on');
+}
+function segClick(btn) {
+  btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('on'));
+  btn.classList.add('on');
+}
+function selRow(tr) {
+  tr.parentElement.querySelectorAll('tr').forEach(r => r.classList.remove('sel'));
+  tr.classList.add('sel');
+}
+
+// Dados da tela Jogos
+const GAMES = [
+  { art: 'CP', bg: 'linear-gradient(135deg,#0f4c75,#3282b8)', name: 'Cyberpunk 2077', api: 'DX12', store: 'Steam · 68.4 GB', path: 'D:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe', shader: 'crt-lottes-multipass.slangp' },
+  { art: 'ER', bg: 'linear-gradient(135deg,#4f2a1d,#b87333)', name: 'Elden Ring', api: 'DX12', store: 'Steam · 51.2 GB', path: 'D:\\Games\\ELDEN RING\\Game\\eldenring.exe', shader: 'Desligado (anti-cheat)' },
+  { art: 'HK', bg: 'linear-gradient(135deg,#2b1e4a,#6b4ba3)', name: 'Hollow Knight', api: 'DX11', store: 'GOG · 9.1 GB', path: 'D:\\Games\\Hollow Knight\\hollow_knight.exe', shader: 'crt-royale-fast.slangp' },
+  { art: 'BF', bg: 'linear-gradient(135deg,#1d4035,#3e8e72)', name: 'Breath of Fire IV', api: 'Vulkan', store: 'Recomp · 1.4 GB', path: 'D:\\Jogos\\BoF4-Recomp\\bof4_recomp.exe', shader: 'crt-consumer-ntsc.slangp' },
+];
+function selectGame(i) {
+  const g = GAMES[i];
+  document.querySelectorAll('#game-list .g-item').forEach((el, idx) => el.classList.toggle('on', idx === i));
+  const art = document.getElementById('gd-art');
+  art.textContent = g.art; art.style.background = g.bg;
+  document.getElementById('gd-name').textContent = g.name;
+  document.getElementById('gd-api').textContent = g.api;
+  document.getElementById('gd-store').textContent = g.store;
+  document.getElementById('gd-path').textContent = g.path;
+  document.getElementById('gd-shader').textContent = g.shader;
+}
+
+// Sparklines em área suave (simulando Direct2D PathGeometry + Gradient)
+function drawAllSparks() {
+  document.querySelectorAll('canvas.spark').forEach(cv => {
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.clientWidth, h = cv.clientHeight;
+    if (!w || !h) return;
+    cv.width = w * dpr; cv.height = h * dpr;
+    const ctx = cv.getContext('2d');
+    ctx.scale(dpr, dpr);
+    const vals = cv.dataset.series.split(',').map(Number);
+    const col = cv.dataset.color || '#72c6ff';
+    const min = Math.min(...vals) * 0.88;
+    const max = Math.max(...vals) * 1.06 || 1;
+    const pts = vals.map((v, i) => [
+      (i / (vals.length - 1)) * w,
+      h - 4 - ((v - min) / (max - min)) * (h - 10)
+    ]);
+
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, col + '48');
+    grad.addColorStop(1, col + '00');
+
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], h);
+    pts.forEach(([x, y]) => ctx.lineTo(x, y));
+    ctx.lineTo(pts[pts.length - 1][0], h);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    const last = pts[pts.length - 1];
+    ctx.beginPath();
+    ctx.arc(last[0] - 2, last[1], 3, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.fill();
+  });
+}
+
+// Comparador Before/After na tela Shaders
+let splitPct = 54;
+function drawShaderPreview() {
+  const box = document.getElementById('compare-box');
+  const cvA = document.getElementById('cv-before');
+  const cvB = document.getElementById('cv-after');
+  const w = box.clientWidth, h = box.clientHeight;
+  if (!w || !h) return;
+  [cvA, cvB].forEach(c => { c.width = w; c.height = h; });
+
+  function paintScene(ctx, filtered) {
+    const sky = ctx.createLinearGradient(0, 0, 0, h);
+    sky.addColorStop(0, filtered ? '#110d2b' : '#1b1929');
+    sky.addColorStop(0.6, filtered ? '#311a4f' : '#3a2c48');
+    sky.addColorStop(1, '#090d16');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, h);
+
+    // Sol/Lua retrô + montanhas
+    ctx.beginPath();
+    ctx.arc(w * 0.52, h * 0.44, 64, 0, Math.PI * 2);
+    const sun = ctx.createLinearGradient(0, h * 0.25, 0, h * 0.62);
+    sun.addColorStop(0, filtered ? '#ffd27d' : '#d8b48a');
+    sun.addColorStop(1, filtered ? '#ff5f87' : '#a85b6a');
+    ctx.fillStyle = sun;
+    ctx.fill();
+
+    ctx.fillStyle = filtered ? '#101628' : '#1a1e29';
+    ctx.beginPath();
+    ctx.moveTo(0, h * 0.72);
+    ctx.lineTo(w * 0.24, h * 0.48);
+    ctx.lineTo(w * 0.45, h * 0.68);
+    ctx.lineTo(w * 0.72, h * 0.42);
+    ctx.lineTo(w, h * 0.70);
+    ctx.lineTo(w, h);
+    ctx.lineTo(0, h);
+    ctx.fill();
+
+    // Grade neon
+    ctx.strokeStyle = filtered ? 'rgba(114, 198, 255, 0.55)' : 'rgba(140, 160, 190, 0.28)';
+    ctx.lineWidth = 1;
+    for (let y = h * 0.72; y < h; y += 14) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+    for (let i = -8; i <= 8; i++) {
+      ctx.beginPath();
+      ctx.moveTo(w * 0.5 + i * 28, h * 0.72);
+      ctx.lineTo(w * 0.5 + i * 95, h);
+      ctx.stroke();
+    }
+    if (filtered) {
+      const scan = Number(document.querySelector('#scr-shaders input[type=range]')?.value || 65) / 100;
+      ctx.fillStyle = `rgba(0, 0, 0, ${0.38 * scan})`;
+      for (let y = 0; y < h; y += 3) ctx.fillRect(0, y, w, 1.3);
+    }
+  }
+
+  paintScene(cvA.getContext('2d'), false);
+  const ctxB = cvB.getContext('2d');
+  ctxB.save();
+  ctxB.beginPath();
+  ctxB.rect(w * (splitPct / 100), 0, w, h);
+  ctxB.clip();
+  paintScene(ctxB, true);
+  ctxB.restore();
+  document.getElementById('compare-div').style.left = splitPct + '%';
+}
+
+const cmpBox = document.getElementById('compare-box');
+let dragging = false;
+function updateSplit(e) {
+  const r = cmpBox.getBoundingClientRect();
+  splitPct = Math.max(8, Math.min(92, ((e.clientX - r.left) / r.width) * 100));
+  drawShaderPreview();
+}
+cmpBox.addEventListener('pointerdown', e => { dragging = true; cmpBox.setPointerCapture(e.pointerId); updateSplit(e); });
+cmpBox.addEventListener('pointermove', e => { if (dragging) updateSplit(e); });
+cmpBox.addEventListener('pointerup', () => dragging = false);
+
+// Command Palette (Ctrl+K)
+const ALL_PAGES = [
+  ['Início', 'Central com telemetria e ações rápidas', 'home', 'Hub'],
+  ['Jogos & Perfis', 'Configuração unificada por jogo', 'games', 'Hub'],
+  ['Shaders & HDR', 'Filtros RetroArch e calibração HDR', 'shaders', 'Estúdio'],
+  ['Monitor & Desempenho', 'Processos, CPU por núcleo, GPU e RAM', 'monitor', 'Sistema'],
+  ['Energia & Otimizar', 'Prisma Repouso / Prisma Jogo automático', 'energy', 'Sistema'],
+  ['Som & Equalizador', 'Volume por programa e curva paramétrica 7.1', 'home', 'Áudio'],
+  ['Controles & Radial', 'DualSense, macros e teclado na tela', 'home', 'Entrada'],
+  ['Diagnóstico do PC', 'Varredura determinística de hardware e boot', 'monitor', 'Manutenção'],
+  ['Cópias & Shift+Del', 'Cópia pausável e exclusão direta', 'home', 'Arquivos'],
+  ['Backup Google Drive', 'Sincronização de pastas e saves', 'home', 'Nuvem'],
+  ['Atualizações Seguras', 'Análise NVIDIA e Windows Update', 'home', 'Manutenção'],
+  ['Captura & Compartilhar', 'Screenshots, NVENC Replay e Co-op P2P', 'home', 'Mídia'],
+];
+function renderPalette(q = '') {
+  const list = document.getElementById('palette-list');
+  const ql = q.toLowerCase();
+  const hits = ALL_PAGES.filter(([n, d]) => n.toLowerCase().includes(ql) || d.toLowerCase().includes(ql));
+  list.innerHTML = hits.map(([n, d, scr, tag], i) => `
+    <div class="pal-item ${i === 0 ? 'hot' : ''}" onclick="showScreen('${scr}');closePalette()">
+      <div><div style="font-weight:600;font-size:13px">${n}</div><small>${d}</small></div>
+      <span class="badge">${tag}</span>
+    </div>
+  `).join('') || '<div style="padding:18px;text-align:center;color:var(--muted)">Nenhum resultado</div>';
+}
+function openPaletteWith(q = '') {
+  document.getElementById('palette-modal').classList.add('open');
+  const inp = document.getElementById('palette-input');
+  inp.value = q;
+  renderPalette(q);
+  setTimeout(() => inp.focus(), 20);
+}
+function closePalette() { document.getElementById('palette-modal').classList.remove('open'); }
+document.getElementById('cmd-open').addEventListener('click', () => openPaletteWith(''));
+document.getElementById('palette-input').addEventListener('input', e => renderPalette(e.target.value));
+document.getElementById('palette-modal').addEventListener('click', e => { if (e.target.id === 'palette-modal') closePalette(); });
+document.getElementById('btn-rust').addEventListener('click', () => document.getElementById('rust-modal').classList.add('open'));
+document.getElementById('rust-modal').addEventListener('click', e => { if (e.target.id === 'rust-modal') e.target.classList.remove('open'); });
+
+window.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPaletteWith(''); }
+  if (e.key === 'Escape') { closePalette(); document.getElementById('rust-modal').classList.remove('open'); }
+});
+window.addEventListener('resize', () => { drawAllSparks(); drawShaderPreview(); });
+drawAllSparks();
+</script>
+</body>
+</html>

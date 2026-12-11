@@ -4517,3 +4517,48 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	Lower minimum CPU stat
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Sets PROCTHROTTLEMIN = 5% on the active AC plan.
 crítico	critical
 Desfazer ({})	Undo ({})
+
+Início	Home
+Central do Prisma	Prisma Hub
+Central do Prisma com telemetria e ações rápidas.	Prisma hub with live telemetry and quick actions.
+Hub	Hub
+Ajuda	Help
+Ação	Action
+Visual	View
+Início com o Windows, permissões, idioma e funções.	Start with Windows, permissions, language, and features.
+Manual completo de todas as funções do Prisma.	Complete guide to all Prisma features.
+Enviar relatório de problema com detalhes técnicos.	Send a bug report with technical details.
+O que mudou nas versões recentes do Prisma.	What changed in recent Prisma versions.
+Abrir lista de programas parados para liberar memória.	Open idle programs list to free memory.
+Alternar troca automática de energia	Toggle automatic power switching
+Liga ou desliga a troca entre repouso e modo jogo.	Switches automatically between idle and game power plans.
+Mostrar ou esconder o Widget	Show or hide Widget
+Alterna a barra de telemetria por cima das telas.	Toggles the telemetry overlay bar.
+Alternar barra lateral compacta	Toggle compact sidebar
+Alterna entre barra completa com nomes ou só ícones.	Switch between full sidebar with labels or icons only.
+Ir para uma função ou ação…	Jump to a feature or action…
+↑↓ navegar · Enter abrir · Esc fechar	↑↓ navigate · Enter open · Esc close
+Nenhum resultado encontrado.	No results found.
+Buscar função…	Search feature…
+Abrir busca rápida de funções e ações (Ctrl+K)	Open quick search for features and actions (Ctrl+K)
+Alterna energia entre repouso e jogo	Switches power between idle and game
+Liga o HDR ao abrir jogos	Turns on HDR when launching games
+Widget na tela	On-screen widget
+Uso, temperatura e plano por cima de tudo	Usage, temperature, and power plan overlay
+Controle como mouse	Controller as mouse
+Ativa o perfil Desktop fora de jogos	Enables Desktop profile outside games
+Ponte Xbox	Xbox bridge
+Entrega controle virtual aos jogos	Exposes virtual controller to games
+Ctrl+V no Explorador com pausa e fila	Explorer Ctrl+V with pause and queue
+Plano ativo	Active plan
+Carga alta detectada	High load detected
+Computador estável · Em repouso	System steady · Idle
+Interruptores rápidos	Quick switches
+Pressione Ctrl+K para buscar qualquer função	Press Ctrl+K to search any feature
+Jogos e acessos rápidos	Games and quick access
+Filtros CRT e nitidez em tempo real.	Real-time CRT and sharpening filters.
+Varredura de discos, GPU, boot e memória.	Disk, GPU, boot, and memory diagnostics.
+Volume por programa e equalizador 7.1.	Per-app volume and 7.1 equalizer.
+Veredito para driver NVIDIA e Windows.	NVIDIA driver and Windows update verdict.
+Carga / Jogo	Load / Game
+por	for

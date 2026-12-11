@@ -186,6 +186,13 @@ pub struct UiState {
     /// Nome e papel de cada alvo, na mesma ordem, para o Narrador (vazios até um leitor pedir).
     names: Vec<a11y::Node>,
     last_names: Vec<a11y::Node>,
+    /// Micro-animações (hover, switches): dorme em 0% CPU assim que os valores chegam ao alvo.
+    anim: HashMap<u64, f32>,
+    pub animating: bool,
+    anim_at: Option<std::time::Instant>,
+    dt: f32,
+    /// Modal de camada superior aberto (ex.: paleta `Ctrl+K`): sinaliza `covered()`.
+    pub modal: bool,
 }
 
 impl UiState {
@@ -203,9 +210,9 @@ impl UiState {
         }
     }
 
-    /// Há lista ou pergunta na frente: janelas filhas do Windows ficariam por cima delas.
+    /// Há lista, pergunta ou modal na frente: janelas filhas do Windows ficariam por cima delas.
     pub fn covered(&self) -> bool {
-        self.popup.is_some() || self.ask.is_some()
+        self.popup.is_some() || self.ask.is_some() || self.modal
     }
 
     /// Fecha a pergunta aberta como se a resposta fosse não.
@@ -380,6 +387,14 @@ pub struct Ui<'a> {
 
 impl<'a> Ui<'a> {
     pub fn begin(c: &'a Canvas, s: &'a mut UiState) -> Self {
+        let now = std::time::Instant::now();
+        s.dt = if s.animating {
+            s.anim_at.map_or(0.016, |t| t.elapsed().as_secs_f32().clamp(0.004, 0.05))
+        } else {
+            0.016
+        };
+        s.anim_at = Some(now);
+        s.animating = false;
         let blocked = s.popup.is_some() || s.ask.is_some();
         // Teste: `PRISMA_TEST_MOUSE=x,y` deixa o mouse parado ali, para a foto mostrar a dica.
         #[cfg(debug_assertions)]
@@ -469,6 +484,25 @@ impl<'a> Ui<'a> {
 
     pub fn is_hover(&self, r: Rect) -> bool {
         self.hover(r)
+    }
+
+    /// Interpola suavemente um estado visual até `target`; para sozinho ao assentar.
+    pub fn anim(&mut self, key: u64, target: f32, speed: f32) -> f32 {
+        let dt = self.s.dt;
+        let cur = *self.s.anim.entry(key).or_insert(target);
+        let diff = target - cur;
+        if diff.abs() <= 0.008 {
+            self.s.anim.insert(key, target);
+            return target;
+        }
+        let next = cur + diff * (1.0 - (-speed * dt).exp());
+        let done = (target - next).abs() <= 0.008;
+        let val = if done { target } else { next };
+        self.s.anim.insert(key, val);
+        if !done {
+            self.s.animating = true;
+        }
+        val
     }
 
     /// Área rolável. O conteúdo desenhado depois disso usa coordenadas sem rolagem.
@@ -673,10 +707,112 @@ impl<'a> Ui<'a> {
 
     pub fn card(&self, r: Rect) {
         self.c.round(r, 12.0, CARD);
+        self.c.round_line(r, 12.0, BORDER, 1.0);
+        if r.w > 28.0 {
+            self.c.line(r.x + 12.0, r.y + 1.0, r.right() - 12.0, r.y + 1.0, SHEEN, 1.0);
+        }
     }
 
     pub fn card_on(&self, r: Rect) {
         self.c.round(r, 12.0, CARD2);
+        self.c.round_line(r, 12.0, ACCENT.alpha(0.35), 1.0);
+        if r.w > 28.0 {
+            self.c.line(r.x + 12.0, r.y + 1.0, r.right() - 12.0, r.y + 1.0, ACCENT.alpha(0.22), 1.0);
+        }
+    }
+
+    /// Cartão de destaque com gradiente prismático suave.
+    pub fn card_hero(&self, r: Rect) {
+        self.c.round(r, 14.0, CARD);
+        self.c.round_grad_h(
+            r,
+            14.0,
+            &[
+                (0.0, ACCENT.alpha(0.14)),
+                (0.5, VIOLET.alpha(0.09)),
+                (1.0, WARN.alpha(0.08)),
+            ],
+        );
+        self.c.round_line(r, 14.0, ACCENT.alpha(0.32), 1.0);
+        if r.w > 32.0 {
+            self.c.line(r.x + 14.0, r.y + 1.0, r.right() - 14.0, r.y + 1.0, WHITE.alpha(0.14), 1.0);
+        }
+    }
+
+    /// Etiqueta pílula colorida (traduzida). Devolve a largura ocupada.
+    pub fn badge(&self, x: f32, y: f32, h: f32, text: &str, color: Color) -> f32 {
+        let t = crate::i18n::tr(text);
+        self.badge_raw(x, y, h, &t, color)
+    }
+
+    /// Etiqueta pílula colorida (texto cru, sem tradução). Devolve a largura ocupada.
+    pub fn badge_raw(&self, x: f32, y: f32, h: f32, text: &str, color: Color) -> f32 {
+        let w = (measure_raw(text, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        let r = rect(x, y, w, h);
+        self.c.round(r, h / 2.0, color.alpha(0.14));
+        self.c.round_line(r, h / 2.0, color.alpha(0.34), 1.0);
+        self.c.text_raw(r, text, 11.5, color, Align::Center, Weight::Semibold);
+        w
+    }
+
+    /// Interruptor pílula moderno à esquerda + rótulo à direita.
+    pub fn switch(&mut self, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
+        let id = hash_id(key);
+        let n = self.s.targets.len();
+        let clicked = self.clickable(id, r);
+        if clicked {
+            *val = !*val;
+        }
+        self.named(n, label, a11y::Role::Check, Some(*val));
+        let hover = self.hover(r);
+        let t = self.anim(id ^ 0x55, if *val { 1.0 } else { 0.0 }, 18.0);
+        let pill = rect(r.x, r.y + (r.h - 20.0) / 2.0, 36.0, 20.0);
+        let track = rgb(0x252c3b).lerp(ACCENT.alpha(0.30), t);
+        let rim = if hover { BORDER2 } else { BORDER }.lerp(ACCENT, t);
+        self.c.round(pill, 10.0, track);
+        self.c.round_line(pill, 10.0, rim, 1.0);
+        let cx = pill.x + 10.0 + 16.0 * t;
+        let cy = pill.y + 10.0;
+        if t > 0.2 {
+            self.c.circle(cx, cy, 8.5, ACCENT.alpha(0.22 * t));
+        }
+        self.c.circle(cx, cy, 6.5, TEXT2.lerp(ACCENT, t));
+        self.c.text(rect(r.x + 44.0, r.y, (r.w - 44.0).max(0.0), r.h), label, 13.5, TEXT, Align::Left, Weight::Regular);
+        clicked
+    }
+
+    /// Cartão interativo com título, subtítulo e interruptor pílula à direita.
+    pub fn switch_tile(&mut self, key: &str, r: Rect, title: &str, sub: &str, val: &mut bool) -> bool {
+        let id = hash_id(key);
+        let hover = self.hover(r);
+        let n = self.s.targets.len();
+        let clicked = self.clickable(id, r);
+        if clicked {
+            *val = !*val;
+        }
+        self.named(n, title, a11y::Role::Check, Some(*val));
+        let t = self.anim(id ^ 0x57, if *val { 1.0 } else { 0.0 }, 18.0);
+        let bg = if hover { CARD2 } else { CARD };
+        self.c.round(r, 12.0, bg);
+        let rim = if *val { ACCENT.alpha(0.30) } else if hover { BORDER2 } else { BORDER };
+        self.c.round_line(r, 12.0, rim, 1.0);
+        if r.w > 28.0 {
+            self.c.line(r.x + 12.0, r.y + 1.0, r.right() - 12.0, r.y + 1.0, SHEEN, 1.0);
+        }
+        let tw = (r.w - 68.0).max(20.0);
+        self.c.text_fit(rect(r.x + 14.0, r.y + 10.0, tw, 20.0), title, 13.5, TEXT, Align::Left, Weight::Semibold);
+        self.c.text_fit(rect(r.x + 14.0, r.y + 31.0, tw, 18.0), sub, 11.5, MUTED, Align::Left, Weight::Regular);
+        let pill = rect(r.right() - 52.0, r.y + (r.h - 22.0) / 2.0, 38.0, 22.0);
+        let track = rgb(0x252c3b).lerp(ACCENT.alpha(0.30), t);
+        self.c.round(pill, 11.0, track);
+        self.c.round_line(pill, 11.0, BORDER.lerp(ACCENT, t), 1.0);
+        let cx = pill.x + 11.0 + 16.0 * t;
+        let cy = pill.y + 11.0;
+        if t > 0.2 {
+            self.c.circle(cx, cy, 9.0, ACCENT.alpha(0.24 * t));
+        }
+        self.c.circle(cx, cy, 7.0, TEXT2.lerp(ACCENT, t));
+        clicked
     }
 
     pub fn title(&self, r: Rect, s: &str) {
@@ -691,6 +827,32 @@ impl<'a> Ui<'a> {
         self.button_ex(key, r, label, primary, true)
     }
 
+    /// Botão principal em gradiente prismático (para a ação de destaque da tela).
+    pub fn button_prism(&mut self, key: &str, r: Rect, label: &str, on: bool) -> bool {
+        let id = hash_id(key);
+        let hover = on && self.hover(r);
+        let n = self.s.targets.len();
+        let clicked = on && self.clickable(id, r);
+        self.named(n, label, a11y::Role::Button, None);
+        if on {
+            let boost = if hover { 0.14 } else { 0.0 };
+            self.c.round_grad_h(
+                r,
+                9.0,
+                &[
+                    (0.0, ACCENT.lerp(WHITE, boost)),
+                    (0.52, VIOLET.lerp(WHITE, boost)),
+                    (1.0, WARN.lerp(WHITE, boost)),
+                ],
+            );
+            self.c.text_fit(rect(r.x + 8.0, r.y, r.w - 16.0, r.h), label, 13.5, ON_ACCENT, Align::Center, Weight::Semibold);
+        } else {
+            self.c.round(r, 9.0, LINE);
+            self.c.text_fit(rect(r.x + 8.0, r.y, r.w - 16.0, r.h), label, 13.5, MUTED, Align::Center, Weight::Semibold);
+        }
+        clicked
+    }
+
     pub fn button_ex(&mut self, key: &str, r: Rect, label: &str, primary: bool, on: bool) -> bool {
         let id = hash_id(key);
         let hover = on && self.hover(r);
@@ -701,18 +863,26 @@ impl<'a> Ui<'a> {
             let bg = if !on {
                 LINE
             } else if hover {
-                rgb(0xa9d9ff)
+                rgb(0x98d8ff)
             } else {
                 ACCENT
             };
-            self.c.round(r, 8.0, bg);
+            self.c.round(r, 9.0, bg);
+            if on && r.w > 20.0 {
+                self.c.line(r.x + 9.0, r.y + 1.0, r.right() - 9.0, r.y + 1.0, WHITE.alpha(0.28), 1.0);
+            }
             let fg = if on { ON_ACCENT } else { MUTED };
             self.c.text_fit(rect(r.x + 6.0, r.y, r.w - 12.0, r.h), label, 14.0, fg, Align::Center, Weight::Semibold);
         } else {
-            if hover {
-                self.c.round(r, 8.0, CARD2);
-            }
-            self.c.round_line(r, 8.0, if on { BORDER2 } else { BORDER }, 1.0);
+            let bg = if !on {
+                SIDE
+            } else if hover {
+                rgb(0x283042)
+            } else {
+                CARD2
+            };
+            self.c.round(r, 9.0, bg);
+            self.c.round_line(r, 9.0, if !on { BORDER } else if hover { BORDER2 } else { BORDER }, 1.0);
             self.c.text_fit(rect(r.x + 6.0, r.y, r.w - 12.0, r.h), label, 14.0, if on { TEXT } else { MUTED }, Align::Center, Weight::Regular);
         }
         clicked
@@ -723,9 +893,14 @@ impl<'a> Ui<'a> {
         names.iter().map(|n| measure(n, 14.0, Weight::Semibold, None).0 + 28.0 + 4.0).sum::<f32>() - 4.0
     }
 
-    /// Abas (ou escolha de uma entre poucas): a escolhida em CARD2 com traço ACCENT embaixo, as
-    /// outras só texto. Fica fora do azul cheio, que é da ação da página. Devolve true ao trocar.
+    /// Abas (ou escolha de uma entre poucas): trilho escuro rebaixado com a escolha em CARD2 e traço prismático.
     pub fn segment(&mut self, key: &str, x: f32, y: f32, h: f32, names: &[&str], sel: &mut usize) -> bool {
+        let total_w = Self::segment_width(names);
+        if total_w > 0.0 {
+            let track = rect(x - 3.0, y - 2.0, total_w + 6.0, h + 4.0);
+            self.c.round(track, 10.0, BG);
+            self.c.round_line(track, 10.0, BORDER, 1.0);
+        }
         let mut cx = x;
         let mut changed = false;
         for (i, name) in names.iter().enumerate() {
@@ -744,9 +919,10 @@ impl<'a> Ui<'a> {
             let on = *sel == i;
             if on {
                 self.c.round(r, 8.0, CARD2);
-                self.c.round(rect(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 2.0), 1.0, ACCENT);
+                self.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
+                self.c.round_grad_h(rect(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 2.0), 1.0, &[(0.0, ACCENT), (1.0, VIOLET)]);
             } else if hover {
-                self.c.round(r, 8.0, LINE);
+                self.c.round(r, 8.0, LINE.alpha(0.65));
             }
             let color = if on || hover { TEXT } else { TEXT2 };
             self.c.text(r, name, 14.0, color, Align::Center, if on { Weight::Semibold } else { Weight::Regular });
@@ -756,9 +932,7 @@ impl<'a> Ui<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Abas sob o título de uma página: a escolhida em CARD2, as outras em MUTED, e o botão de aba
-    /// do controle troca entre elas. `names` já vêm traduzidos; `key` + o número é o id de cada aba.
-    /// `on` falso deixa as abas paradas; a aba `warn` vem em WARN.
+    /// Abas sob o título de uma página: a escolhida em CARD2 com indicador luminoso, as outras em MUTED.
     pub fn tabs<S: AsRef<str>>(&mut self, key: &str, x: f32, y: f32, names: &[S], sel: &mut usize, on: bool, warn: Option<usize>) {
         if on {
             self.tab_step(sel, names.len());
@@ -769,13 +943,18 @@ impl<'a> Ui<'a> {
             let w = measure(name, 14.0, Weight::Semibold, None).0 + 28.0;
             let r = rect(cx, y, w, 34.0);
             let cur = *sel == i;
+            let hover = on && self.hover(r);
             if cur {
-                self.c.round(r, 8.0, CARD2);
+                self.c.round(r, 9.0, CARD2);
+                self.c.round_line(r, 9.0, BORDER2.alpha(0.7), 1.0);
+                self.c.round_grad_h(rect(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 2.0), 1.0, &[(0.0, ACCENT), (1.0, VIOLET)]);
+            } else if hover {
+                self.c.round(r, 9.0, CARD);
             }
             if on && self.hit(&format!("{key}{i}"), r) {
                 *sel = i;
             }
-            let color = if warn == Some(i) { WARN } else if cur { TEXT } else { MUTED };
+            let color = if warn == Some(i) { WARN } else if cur || hover { TEXT } else { MUTED };
             self.c.text_raw(r, name, 14.0, color, Align::Center, if cur { Weight::Semibold } else { Weight::Regular });
             cx += w + 4.0;
         }
@@ -802,15 +981,17 @@ impl<'a> Ui<'a> {
             *val = !*val;
         }
         self.named(n, a11y_label, a11y::Role::Check, Some(*val));
+        let hover = self.hover(r);
         let bx = match shown {
             Some(_) => rect(r.x, if wrap { r.y + 4.0 } else { r.y + (r.h - 18.0) / 2.0 }, 18.0, 18.0),
             None => rect(r.x + (r.w - 18.0).max(0.0) / 2.0, r.y + (r.h - 18.0).max(0.0) / 2.0, 18.0, 18.0),
         };
         if *val {
-            self.c.round(bx, 4.0, ACCENT);
+            self.c.round(bx, 5.0, ACCENT);
             self.c.icon(bx.x, bx.y, 18.0, &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]], ON_ACCENT);
         } else {
-            self.c.round_line(bx, 4.0, BORDER2, 1.0);
+            self.c.round(bx, 5.0, BG);
+            self.c.round_line(bx, 5.0, if hover { ACCENT.alpha(0.75) } else { BORDER2 }, 1.2);
         }
         if let Some(label) = shown {
             let t = rect(r.x + 28.0, r.y + if wrap { 2.0 } else { 0.0 }, r.w - 28.0, r.h);
@@ -874,8 +1055,8 @@ impl<'a> Ui<'a> {
             self.s.popup_new = true;
             self.s.needs_redraw = true;
         }
-        self.c.round(r, 8.0, SIDE);
-        self.c.round_line(r, 8.0, if hover { BORDER2 } else { BORDER }, 1.0);
+        self.c.round(r, 9.0, BG);
+        self.c.round_line(r, 9.0, if hover { BORDER2 } else { BORDER }, 1.0);
         let label = options.get(*sel).map(String::as_str).unwrap_or("");
         let gap = match glyphs.get(*sel).copied().unwrap_or(0) {
             0 => 0.0,
@@ -1005,8 +1186,8 @@ impl<'a> Ui<'a> {
     /// Número com botões de menos e mais.
     pub fn stepper(&mut self, key: &str, r: Rect, val: &mut u32, range: (u32, u32), step: u32, unit: &str) -> bool {
         let mut changed = false;
-        self.c.round(r, 8.0, SIDE);
-        self.c.round_line(r, 8.0, BORDER, 1.0);
+        self.c.round(r, 9.0, BG);
+        self.c.round_line(r, 9.0, BORDER, 1.0);
         let less = rect(r.x, r.y, 30.0, r.h);
         let more = rect(r.right() - 30.0, r.y, 30.0, r.h);
         if self.clickable(hash_id(&format!("{key}-")), less) {
@@ -1100,9 +1281,17 @@ impl<'a> Ui<'a> {
             }
         }
         let cy = r.y + r.h / 2.0;
-        self.c.round(rect(r.x, cy - 2.0, r.w, 4.0), 2.0, BORDER);
-        self.c.round(rect(r.x, cy - 2.0, r.w * *val, 4.0), 2.0, ACCENT);
-        self.c.circle(r.x + r.w * *val, cy, 7.0, if hover { WHITE } else { ACCENT });
+        let fill_w = (r.w * *val).max(0.0);
+        self.c.round(rect(r.x, cy - 3.0, r.w, 6.0), 3.0, LINE);
+        if fill_w > 1.0 {
+            self.c.round_grad_h(rect(r.x, cy - 3.0, fill_w, 6.0), 3.0, &[(0.0, ACCENT), (1.0, VIOLET)]);
+        }
+        let kx = r.x + fill_w;
+        if hover || self.s.active == id {
+            self.c.circle(kx, cy, 11.0, ACCENT.alpha(0.22));
+        }
+        self.c.circle(kx, cy, 7.5, if hover || self.s.active == id { WHITE } else { ACCENT });
+        self.c.circle_line(kx, cy, 7.5, BG, 2.0);
         changed
     }
 
@@ -1152,8 +1341,8 @@ impl<'a> Ui<'a> {
                 self.s.capturing = 0;
             }
         }
-        self.c.round(r, 8.0, SIDE);
-        self.c.round_line(r, 8.0, if active { ACCENT } else { BORDER }, 1.0);
+        self.c.round(r, 9.0, BG);
+        self.c.round_line(r, 9.0, if active { ACCENT } else { BORDER }, 1.0);
         let txt = if active { "Pressione as teclas".to_string() } else { hk.label() };
         let color = if active { ACCENT } else { TEXT };
         self.c.text(r.inset_xy(10.0, 0.0), &txt, 14.0, color, Align::Left, Weight::Regular);
@@ -1254,8 +1443,8 @@ impl<'a> Ui<'a> {
             }
             self.s.kill_word = 0;
         }
-        self.c.round(r, 8.0, SIDE);
-        self.c.round_line(r, 8.0, if on { ACCENT } else { BORDER }, 1.0);
+        self.c.round(r, 9.0, BG);
+        self.c.round_line(r, 9.0, if on { ACCENT } else { BORDER }, 1.0);
         let t = r.inset_xy(10.0, 0.0);
         if text.is_empty() && !on {
             self.c.text(t, hint, 14.0, MUTED, Align::Left, Weight::Regular);

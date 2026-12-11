@@ -37,7 +37,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     };
     header(ui, a, "Energia", &sub);
     let mut auto = app.cfg.power_auto;
-    if ui.check("auto", rect(a.right() - 200.0, 30.0, 172.0, 34.0), "Troca automática", &mut auto) {
+    if ui.switch("auto", rect(a.right() - 208.0, 30.0, 180.0, 34.0), "Troca automática", &mut auto) {
         app.cfg.power_auto = auto;
         app.cfg.save();
         if !app.apply_power_choice() {
@@ -45,7 +45,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
 
-    defaults_button(ui, app, a.right() - 304.0, crate::config::Defaults::Energy, "Volta os planos, a troca automática e o que conta como carga ao padrão.");
+    defaults_button(ui, app, a.right() - 314.0, crate::config::Defaults::Energy, "Volta os planos, a troca automática e o que conta como carga ao padrão.");
 
     let x = a.x + 28.0;
     let w = a.w - 56.0;
@@ -58,10 +58,23 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let r2 = rect(x + 2.0 * (cw + 12.0), top, cw, 92.0);
     let auto = app.cfg.power_auto;
     if auto {
-        ui.card_on(r0);
-        ui.card(r1);
-        ui.label(rect(r0.x + 16.0, r0.y + 10.0, r0.w - 32.0, 18.0), "Com jogo ou carga pesada", TEXT2);
-        ui.label(rect(r1.x + 16.0, r1.y + 10.0, r1.w - 32.0, 18.0), "No resto do tempo", TEXT2);
+        let in_load = app.detector.mode != Mode::Rest;
+        if in_load {
+            ui.card_hero(r0);
+            ui.card(r1);
+        } else {
+            ui.card(r0);
+            ui.card_on(r1);
+        }
+        let bw0 = measure("Em uso", 11.5, Weight::Semibold, None).0 + 18.0;
+        ui.label(rect(r0.x + 16.0, r0.y + 10.0, r0.w - 32.0 - if in_load { bw0 + 8.0 } else { 0.0 }, 18.0), "Com jogo ou carga pesada", TEXT2);
+        if in_load {
+            ui.badge(r0.right() - 16.0 - bw0, r0.y + 8.0, 20.0, "Em uso", WARN);
+        }
+        ui.label(rect(r1.x + 16.0, r1.y + 10.0, r1.w - 32.0 - if !in_load { bw0 + 8.0 } else { 0.0 }, 18.0), "No resto do tempo", TEXT2);
+        if !in_load {
+            ui.badge(r1.right() - 16.0 - bw0, r1.y + 8.0, 20.0, "Em uso", OK);
+        }
     } else {
         // Troca desligada: um plano só, que fica até a troca voltar.
         let f = rect(x, top, 2.0 * cw + 12.0, 92.0);
@@ -76,23 +89,45 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let tl_y = top + 104.0;
     let tl = rect(x, tl_y, w, 84.0);
     ui.card(tl);
-    ui.title(rect(tl.x + 16.0, tl.y + 10.0, 300.0, 22.0), "Últimas 2 horas");
+    ui.title(rect(tl.x + 16.0, tl.y + 10.0, 240.0, 22.0), "Últimas 2 horas");
     let bar = rect(tl.x + 16.0, tl.y + 42.0, tl.w - 32.0, 28.0);
-    ui.c.round(bar, 6.0, SIDE);
+    ui.c.round(bar, 8.0, BG);
+    ui.c.round_line(bar, 8.0, BORDER, 1.0);
     let now = Instant::now();
     let span = 2.0 * 3600.0;
+    let (mut sec_rest, mut sec_busy) = (0.0f32, 0.0f32);
+    ui.c.push_clip(bar.inset(2.0));
     for s in &app.detector.timeline {
         let ago0 = (now - s.start).as_secs_f32().min(span);
         let ago1 = s.end.map_or(0.0, |e| (now - e).as_secs_f32());
+        let dur = (ago0 - ago1).max(0.0);
+        if s.mode == Mode::Rest {
+            sec_rest += dur;
+        } else {
+            sec_busy += dur;
+        }
         let x0 = bar.right() - ago0 / span * bar.w;
         let x1 = bar.right() - ago1 / span * bar.w;
-        let r = rect(x0, bar.y, (x1 - x0).max(1.0), bar.h);
-        let (bg, fg) = if s.mode == Mode::Rest { (LINE, TEXT) } else { (ACCENT, ON_ACCENT) };
-        ui.c.fill(r, bg);
-        if r.w > 60.0 {
-            ui.c.text(r.inset_xy(8.0, 0.0), &s.label, 12.0, fg, Align::Left, Weight::Regular);
+        let r = rect(x0, bar.y + 2.0, (x1 - x0).max(2.0), bar.h - 4.0);
+        let (bg, fg) = match s.mode {
+            Mode::Rest => (LINE, TEXT2),
+            Mode::Load => (ACCENT, ON_ACCENT),
+            Mode::Game => (WARN, ON_ACCENT),
+        };
+        ui.c.round(r, 5.0, bg);
+        if r.w > 64.0 {
+            ui.c.text_fit(r.inset_xy(8.0, 0.0), &s.label, 12.0, fg, Align::Left, Weight::Semibold);
         }
     }
+    ui.c.pop_clip();
+    let sum = format!(
+        "{}: {} min · {}: {} min",
+        crate::i18n::tr("Repouso"),
+        (sec_rest / 60.0).round() as u32,
+        crate::i18n::tr("Carga / Jogo"),
+        (sec_busy / 60.0).round() as u32
+    );
+    ui.c.text_raw(rect(tl.x + 260.0, tl.y + 11.0, tl.w - 276.0, 20.0), &sum, 12.0, MUTED, Align::Right, Weight::Regular);
 
     let by = tl_y + 96.0;
     let bh = a.h - by - 20.0;
@@ -158,7 +193,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.menu("pw-menu", &[("Exportar", true), ("Editar", true)]);
         }
         if app.plans[i].id == app.active_plan {
-            ui.c.text(rect(r.x + 16.0, y, 14.0, 32.0), "●", 10.0, ACCENT, Align::Left, Weight::Regular);
+            let dot_col = if app.detector.mode == Mode::Rest { OK } else { WARN };
+            ui.c.circle(r.x + 18.0, y + 16.0, 5.5, dot_col.alpha(0.24));
+            ui.c.circle(r.x + 18.0, y + 16.0, 3.5, dot_col);
         }
         ui.c.text(rect(r.x + 32.0, y, r.w - total - 44.0, 32.0), &v.name, 14.0, TEXT, Align::Left, Weight::Regular);
         let bad = bad_plan(i, v.min as u32);

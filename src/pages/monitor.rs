@@ -59,12 +59,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         fmt_gb(s.ram_total)
     );
     header_room(ui, a, "Monitor", &sub, 384.0);
-    if ui.button("opt-now", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Otimizar agora", true) {
+    if ui.button_prism("opt-now", rect(a.right() - 168.0, 24.0, 140.0, 40.0), "Otimizar agora", true) {
         app.page = Page::Optimize;
         app.refresh_page();
         ui.s.needs_redraw = true;
     }
-    if ui.button("explorer", rect(a.right() - 364.0, 24.0, 184.0, 44.0), "Reiniciar o Explorer", false) {
+    if ui.button("explorer", rect(a.right() - 364.0, 24.0, 184.0, 40.0), "Reiniciar o Explorer", false) {
         ask_explorer(ui);
     }
     if ui.answered("explorer") {
@@ -76,22 +76,26 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let top = 88.0;
     let cw = (w - 36.0) / 4.0;
     let cards = [
-        ("CPU", format!("{:.0}", s.cpu), "%", if s.ghz > 0.0 { format!("{:.2} GHz", s.ghz).replace('.', crate::i18n::comma()) } else { String::new() }, &s.hist_cpu),
-        ("GPU", format!("{:.0}", s.gpu.util), "%", format!("{} °C", s.gpu.temp), &s.hist_gpu),
-        ("RAM", format!("{:.1}", s.ram_used as f64 / (1u64 << 30) as f64).replace('.', crate::i18n::comma()), "GB", format!("de {}", fmt_gb(s.ram_total)), &s.hist_ram),
-        ("VRAM", format!("{:.1}", s.gpu.used as f64 / (1u64 << 30) as f64).replace('.', crate::i18n::comma()), "GB", format!("de {}", fmt_gb(s.gpu.total)), &s.hist_vram),
+        ("CPU", format!("{:.0}", s.cpu), "%", if s.ghz > 0.0 { format!("{:.2} GHz", s.ghz).replace('.', crate::i18n::comma()) } else { String::new() }, &s.hist_cpu, ACCENT),
+        ("GPU", format!("{:.0}", s.gpu.util), "%", format!("{} °C", s.gpu.temp), &s.hist_gpu, VIOLET),
+        ("RAM", format!("{:.1}", s.ram_used as f64 / (1u64 << 30) as f64).replace('.', crate::i18n::comma()), "GB", format!("de {}", fmt_gb(s.ram_total)), &s.hist_ram, WARN),
+        ("VRAM", format!("{:.1}", s.gpu.used as f64 / (1u64 << 30) as f64).replace('.', crate::i18n::comma()), "GB", format!("de {}", fmt_gb(s.gpu.total)), &s.hist_vram, OK),
     ];
-    for (i, (name, val, unit, right, hist)) in cards.iter().enumerate() {
+    for (i, (name, val, unit, right, hist, base_col)) in cards.iter().enumerate() {
         let r = rect(x + i as f32 * (cw + 12.0), top, cw, 118.0);
-        ui.card(r);
-        ui.c.text(rect(r.x + 16.0, r.y + 10.0, 80.0, 20.0), name, 13.0, MUTED, Align::Left, Weight::Regular);
-        ui.c.text(rect(r.x + 60.0, r.y + 10.0, r.w - 76.0, 20.0), right, 13.0, MUTED, Align::Right, Weight::Regular);
+        if ui.is_hover(r) {
+            ui.card_on(r);
+        } else {
+            ui.card(r);
+        }
+        ui.c.text(rect(r.x + 16.0, r.y + 10.0, 80.0, 20.0), name, 13.0, MUTED, Align::Left, Weight::Semibold);
+        ui.c.text(rect(r.x + 60.0, r.y + 10.0, r.w - 76.0, 20.0), right, 12.5, TEXT2, Align::Right, Weight::Regular);
         ui.c.text(rect(r.x + 16.0, r.y + 30.0, r.w - 32.0, 42.0), val, 32.0, TEXT, Align::Left, Weight::Semibold);
         let vw = measure(val, 32.0, Weight::Semibold, None).0;
         ui.c.text(rect(r.x + 22.0 + vw, r.y + 42.0, 40.0, 28.0), unit, 14.0, MUTED, Align::Left, Weight::Regular);
         let vals: Vec<f32> = hist.iter().copied().collect();
-        let hot = vals.last().copied().unwrap_or(0.0) >= 80.0;
-        ui.c.sparkline(rect(r.x + 16.0, r.y + 76.0, r.w - 32.0, 32.0), &vals, if hot { WARN } else { ACCENT }, 1.5);
+        let hot = vals.last().copied().unwrap_or(0.0) >= 85.0;
+        ui.c.sparkline(rect(r.x + 16.0, r.y + 76.0, r.w - 32.0, 32.0), &vals, if hot { REC } else { *base_col }, 1.8);
         // Abre o Desempenho na seção do cartão (a ordem lá é GPU, CPU, RAM, VRAM).
         if ui.hit(&format!("perf-{name}"), r) {
             app.perf_tab = [1, 0, 2, 3][i];
@@ -259,9 +263,25 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         // Programa com vários processos não tem um PID só: Ir para detalhes mostra cada um.
         let pid_text = if p.pids.len() == 1 { pid.to_string() } else { "—".to_string() };
         ui.c.text(rect(cx - 66.0, y, 60.0, 34.0), &pid_text, 13.0, MUTED, Align::Right, Weight::Regular);
+        let ram_frac = (p.ram as f32 / s.ram_total.max(1) as f32).clamp(0.0, 1.0);
+        let bars: [Option<(f32, Color)>; 6] = [
+            Some(((p.cpu / 100.0).clamp(0.0, 1.0), ACCENT)),
+            Some((ram_frac, VIOLET)),
+            Some(((p.gpu / 100.0).clamp(0.0, 1.0), WARN)),
+            None,
+            None,
+            None,
+        ];
         for (j, v) in vals.iter().enumerate() {
             let cw = cols[j].1;
-            ui.c.text(rect(cx, y, cw, 34.0), v, 13.0, TEXT, Align::Right, Weight::Regular);
+            ui.c.text(rect(cx, y, cw, 30.0), v, 13.0, TEXT, Align::Right, Weight::Regular);
+            if let Some((frac, col)) = bars[j] {
+                if frac > 0.01 {
+                    let bw = (cw * frac).clamp(2.0, cw);
+                    ui.c.round(rect(cx, y + 29.0, cw, 2.5), 1.2, LINE.alpha(0.65));
+                    ui.c.round(rect(cx + cw - bw, y + 29.0, bw, 2.5), 1.2, col);
+                }
+            }
             cx += cw + 6.0;
         }
         if ui.hit(&format!("row{}", if details { pid.to_string() } else { p.exe.clone() }), r) {
@@ -343,9 +363,20 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         for (k, v) in [a0, b0].iter().enumerate() {
             let bw = (col - 2.0) / 2.0;
             let bx = cx + k as f32 * (bw + 2.0);
-            ui.c.round(rect(bx, by2, bw, bar_h), 3.0, SIDE);
-            let h = bar_h * v / 100.0;
-            ui.c.round(rect(bx, by2 + bar_h - h, bw, h), 3.0, if *v >= 70.0 { WARN } else { ACCENT });
+            ui.c.round(rect(bx, by2, bw, bar_h), 3.0, BG);
+            let h = (bar_h * v / 100.0).clamp(0.0, bar_h);
+            let bar_col = if *v >= 90.0 {
+                REC
+            } else if *v >= 70.0 {
+                WARN
+            } else if *v >= 45.0 {
+                VIOLET
+            } else {
+                ACCENT
+            };
+            if h > 0.5 {
+                ui.c.round(rect(bx, by2 + bar_h - h, bw, h), 3.0, bar_col);
+            }
         }
         ui.c.text(rect(cx, by2 + bar_h + 2.0, col, 18.0), &i.to_string(), 12.0, MUTED, Align::Center, Weight::Regular);
     }

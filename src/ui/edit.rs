@@ -16,8 +16,8 @@ const EM_SETSEL: u32 = 0xB1;
 const EM_LINESCROLL: u32 = 0xB6;
 const EM_SETLIMITTEXT: u32 = 0xC5;
 const EM_SETMARGINS: u32 = 0xD3;
-const PAPER: COLORREF = COLORREF(0x00221d1b);
-const INK: COLORREF = COLORREF(0x00eeeae8);
+const PAPER: COLORREF = COLORREF(0x001f1713);
+const INK: COLORREF = COLORREF(0x00f7f1ee);
 
 static OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 

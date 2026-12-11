@@ -20,12 +20,14 @@ mod fullscreen;
 pub mod games;
 pub mod guide;
 pub(crate) mod hdr;
+mod home;
 pub mod meter;
 mod monitor;
 mod perf;
 pub mod news;
 pub mod nvidia;
 mod optimize;
+pub mod palette;
 pub mod picker;
 mod plan_edit;
 pub mod reminders;
@@ -70,6 +72,7 @@ use crate::ui::Ui;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
+    Home,
     Monitor,
     Performance,
     Meter,
@@ -106,6 +109,12 @@ pub enum Page {
 }
 
 pub type Icon = &'static [&'static [(f32, f32)]];
+
+pub(super) const ICON_HOME: Icon = &[
+    &[(3., 11.), (12., 3.5), (21., 11.)],
+    &[(5.5, 9.5), (5.5, 20.), (18.5, 20.), (18.5, 9.5)],
+    &[(10., 20.), (10., 14.), (14., 14.), (14., 20.)],
+];
 
 const ICON_MON: Icon = &[&[(3., 12.), (7., 12.), (10., 20.), (14., 4.), (17., 12.), (21., 12.)]];
 const ICON_OPT: Icon = &[&[(13., 3.), (5., 14.), (11., 14.), (10., 21.), (18., 10.), (12., 10.), (13., 3.)]];
@@ -463,6 +472,7 @@ fn group_of(i: usize) -> usize {
 
 /// Onde fica cada item `nav` (índices de `NAV`) no conteúdo da barra lateral e a altura dele todo:
 /// cada grupo abre com `cap` (o nome dele, ou um traço na barra compacta) e cada item ocupa `step`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn side_rows(nav: &[usize], cap: f32, step: f32) -> (Vec<f32>, f32) {
     let (mut ys, mut y, mut group) = (Vec::new(), 0.0, usize::MAX);
     for &i in nav {
@@ -481,6 +491,7 @@ const HELP: &[(Page, &str, Icon)] = &[(Page::Guide, "Guia e tutorial", ICON_HELP
 
 const SIDE_W: f32 = 216.0;
 /// Altura do nome de um grupo na barra lateral.
+#[cfg_attr(not(test), allow(dead_code))]
 const GROUP_CAP: f32 = 18.0;
 /// Altura de cada item da barra lateral.
 const SIDE_STEP: f32 = 33.0;
@@ -496,10 +507,9 @@ pub fn min_width(compact: bool) -> f32 {
 const KOFI_URL: &str = "https://ko-fi.com/maliquem";
 const KOFI_ICON: &[u8] = include_bytes!("../../res/kofi.bgra");
 /// Altura da barra de título do Prisma (no lugar da do Windows): a página começa abaixo dela.
-pub const TITLE_H: f32 = 40.0;
+pub const TITLE_H: f32 = 44.0;
 /// Largura de cada botão da janela (minimizar, maximizar, fechar) na barra de título.
 const CAP_W: f32 = 46.0;
-const LOGO: Icon = &[&[(12., 3.), (3., 20.), (21., 20.), (12., 3.)], &[(12., 3.), (12., 14.5)], &[(3., 20.), (12., 14.5)], &[(21., 20.), (12., 14.5)]];
 const CLOSE_HOT: Color = rgb(0xc42b1c);
 
 /// Botão da janela sob `x`, `y` (em coordenadas da página: a barra de título fica entre `-TITLE_H`
@@ -515,6 +525,10 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
     if !shown(&app.cfg, app.page) && NAV.iter().any(|n| n.0 == app.page) {
         app.page = Page::Adjust;
     }
+    ui.s.modal = app.palette.open;
+    if app.palette.open {
+        ui.block();
+    }
     if ui.s.top > 0.0 {
         title_bar(&mut ui, app, full.w);
     }
@@ -524,63 +538,133 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
             t.hide();
         }
         welcome::draw(&mut ui, app, full);
+        palette::draw(&mut ui, app);
         ui.end();
         return;
     }
     let mini = app.cfg.side_compact;
     let side_w = if mini { MINI_W } else { SIDE_W };
-    let (cap, step) = if mini { (MINI_CAP, MINI_BTN + 2.0) } else { (GROUP_CAP, SIDE_STEP) };
+    let (cap, step) = if mini { (MINI_CAP, MINI_BTN + 2.0) } else { (24.0, SIDE_STEP) };
     let side = rect(0.0, 0.0, side_w, full.h);
     ui.c.fill(side, SIDE);
+    ui.c.line(side_w - 0.5, 0.0, side_w - 0.5, full.h, BORDER, 1.0);
 
+    // Botão fixo "Início" (Central do Prisma) sempre à mão no topo da barra lateral.
+    let home_r = if mini {
+        rect((side_w - MINI_BTN) / 2.0, 8.0, MINI_BTN, MINI_BTN)
+    } else {
+        rect(12.0, 8.0, SIDE_W - 24.0, 36.0)
+    };
+    let home_cur = app.page == Page::Home;
+    let home_hov = ui.is_hover(home_r);
+    if home_cur {
+        ui.c.round_grad_h(home_r, 9.0, &[(0.0, ACCENT.alpha(0.18)), (1.0, VIOLET.alpha(0.06))]);
+        ui.c.round_line(home_r, 9.0, ACCENT.alpha(0.32), 1.0);
+        ui.c.round_grad_v(rect(home_r.x, home_r.y + 7.0, 3.0, home_r.h - 14.0), 1.5, ACCENT, VIOLET);
+    } else if home_hov {
+        ui.c.round(home_r, 9.0, CARD);
+    }
+    if mini {
+        ui.c.icon(home_r.x + 11.0, home_r.y + 11.0, 22.0, ICON_HOME, if home_cur { ACCENT } else { TEXT2 });
+        ui.tip_right(home_r, "Início");
+    } else {
+        ui.c.icon(home_r.x + 12.0, home_r.y + (home_r.h - 18.0) / 2.0, 18.0, ICON_HOME, if home_cur { ACCENT } else { TEXT2 });
+        ui.c.text(rect(home_r.x + 40.0, home_r.y, home_r.w - 48.0, home_r.h), "Início", 14.0, if home_cur { WHITE } else { TEXT2 }, Align::Left, if home_cur { Weight::Semibold } else { Weight::Regular });
+    }
+    if ui.hit_as("nav-home", home_r, "Início", crate::ui::a11y::Role::Tab, Some(home_cur)) && !home_cur {
+        crate::report::note("page: Início");
+        app.page = Page::Home;
+        app.refresh_page();
+        ui.s.needs_redraw = true;
+    }
+    let sep_y = home_r.bottom() + 7.0;
+    ui.c.line(14.0, sep_y, side_w - 14.0, sep_y, LINE, 1.0);
+
+    // Se a página ativa pertence a um grupo dobrado, mantém esse grupo aberto para nunca sumir.
+    let active_group = NAV.iter().position(|n| n.0 == app.page).map(group_of);
     let nav: Vec<_> = NAV.iter().enumerate().filter(|(_, n)| shown(&app.cfg, n.0)).collect();
-    let (ys, content) = side_rows(&nav.iter().map(|(i, _)| *i).collect::<Vec<_>>(), cap, step);
+
+    // Calcula posições na barra lateral respeitando grupos dobráveis no modo completo.
+    let mut rows: Vec<(Option<usize>, Option<(usize, &(Page, &str, Icon, &str))>, f32)> = Vec::new();
+    let mut cur_y = 0.0f32;
+    let mut last_g = usize::MAX;
+    for &(i, entry) in &nav {
+        let g = group_of(i);
+        let folded = !mini && app.side_folded.get(g).copied().unwrap_or(false) && active_group != Some(g);
+        if g != last_g {
+            if last_g != usize::MAX && !mini {
+                cur_y += 6.0;
+            }
+            rows.push((Some(g), None, cur_y));
+            cur_y += cap;
+            last_g = g;
+        }
+        if !folded {
+            rows.push((None, Some((i, entry)), cur_y));
+            cur_y += step;
+        }
+    }
+    let content = cur_y + 8.0;
+
     // Em janela baixa a lista rola, com a barra à direita (sem passar da barra lateral).
-    let top = 6.0;
+    let top = sep_y + 6.0;
     let view = rect(0.0, top, side_w - crate::ui::BAR_GAP - crate::ui::BAR_W, (full.h - 8.0 - top).max(64.0));
-    // Página nova (pelo controle, um atalho ou ao abrir), janela de outra altura ou o outro jeito da
-    // barra: a lista rola até o item da página aberta.
     if app.side_seen != Some((app.page, view.h + side_w)) {
         app.side_seen = Some((app.page, view.h + side_w));
-        if let Some(k) = nav.iter().position(|(_, n)| n.0 == app.page) {
+        if let Some(dy) = rows.iter().find_map(|(_, it, dy)| it.filter(|(_, e)| e.0 == app.page).map(|_| *dy)) {
             let v = ui.scroll_y_of("side");
-            // O nome do grupo acima do item entra junto.
-            let to = v.clamp(ys[k] + step - view.h, (ys[k] - cap).max(0.0));
+            let to = v.clamp(dy + step - view.h, (dy - cap).max(0.0));
             if to != v {
                 ui.set_scroll("side", to);
             }
         }
     }
     ui.begin_scroll("side", view, content);
-    let mut group = usize::MAX;
-    for ((i, (page, label, icon, _)), dy) in nav.into_iter().zip(ys) {
+    for (cap_g, item, dy) in rows {
         let y = top + dy;
-        if group_of(i) != group {
-            // O primeiro grupo não leva traço em cima.
-            if mini && group != usize::MAX {
-                ui.c.fill(rect(16.0, y - (MINI_CAP + 1.0) / 2.0, side_w - 32.0, 1.0), BORDER);
+        if let Some(g) = cap_g {
+            if mini {
+                if dy > 0.0 {
+                    ui.c.fill(rect(16.0, y + cap / 2.0, side_w - 32.0, 1.0), BORDER);
+                }
+            } else {
+                let hr = rect(12.0, y, SIDE_W - 28.0, cap);
+                let folded = app.side_folded.get(g).copied().unwrap_or(false) && active_group != Some(g);
+                let hhov = ui.is_hover(hr);
+                ui.c.text(rect(hr.x + 10.0, hr.y, hr.w - 28.0, hr.h), GROUPS[g].0, 11.5, if hhov { TEXT2 } else { MUTED }, Align::Left, Weight::Semibold);
+                let (cx, cy) = (hr.right() - 10.0, hr.y + hr.h / 2.0);
+                let cc = if hhov { TEXT2 } else { MUTED };
+                if folded {
+                    ui.c.line(cx - 2.0, cy - 3.5, cx + 2.0, cy, cc, 1.3);
+                    ui.c.line(cx + 2.0, cy, cx - 2.0, cy + 3.5, cc, 1.3);
+                } else {
+                    ui.c.line(cx - 3.5, cy - 1.5, cx, cy + 2.0, cc, 1.3);
+                    ui.c.line(cx, cy + 2.0, cx + 3.5, cy - 1.5, cc, 1.3);
+                }
+                if ui.hit(&format!("nav-grp-{g}"), hr) {
+                    app.side_folded[g] = !folded;
+                    ui.s.needs_redraw = true;
+                }
             }
-            group = group_of(i);
-            if !mini {
-                ui.c.text(rect(24.0, y - GROUP_CAP, SIDE_W - 48.0, GROUP_CAP), GROUPS[group].0, 12.0, MUTED, Align::Left, Weight::Semibold);
-            }
+            continue;
         }
+        let Some((_, (page, label, icon, _))) = item else { continue };
         let r = if mini { rect((side_w - MINI_BTN) / 2.0, y, MINI_BTN, MINI_BTN) } else { rect(12.0, y, SIDE_W - 28.0, SIDE_STEP - 1.0) };
         let current = app.page == *page;
         let hover = ui.is_hover(r);
-        if current || hover {
-            ui.c.round(r, 8.0, if current { CARD2 } else { CARD });
-        }
-        // A página aberta: traço azul à esquerda e ícone azul, além do fundo.
         if current {
-            ui.c.round(rect(r.x, r.y + 8.0, 3.0, r.h - 16.0), 1.5, ACCENT);
+            ui.c.round_grad_h(r, 9.0, &[(0.0, ACCENT.alpha(0.18)), (1.0, VIOLET.alpha(0.06))]);
+            ui.c.round_line(r, 9.0, ACCENT.alpha(0.32), 1.0);
+            ui.c.round_grad_v(rect(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, ACCENT, VIOLET);
+        } else if hover {
+            ui.c.round(r, 9.0, CARD);
         }
         let color = if current { WHITE } else { TEXT2 };
         if mini {
             ui.c.icon(r.x + 11.0, r.y + 11.0, 22.0, icon, if current { ACCENT } else { color });
         } else {
             ui.c.icon(r.x + 12.0, r.y + (r.h - 18.0) / 2.0, 18.0, icon, if current { ACCENT } else { color });
-            ui.c.text(rect(r.x + 42.0, r.y, r.w - 48.0, r.h), label, 14.0, color, Align::Left, if current { Weight::Semibold } else { Weight::Regular });
+            ui.c.text(rect(r.x + 40.0, r.y, r.w - 46.0, r.h), label, 13.5, color, Align::Left, if current { Weight::Semibold } else { Weight::Regular });
         }
         if ui.hit_as(&format!("nav-{label}"), r, label, crate::ui::a11y::Role::Tab, Some(current)) && !current {
             crate::report::note(&format!("page: {label}"));
@@ -601,6 +685,7 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         }
     }
     match app.page {
+        Page::Home => home::draw(&mut ui, app, area),
         Page::Monitor => monitor::draw(&mut ui, app, area),
         Page::Performance => perf::draw(&mut ui, app, area),
         Page::Meter => meter::draw(&mut ui, app, area),
@@ -635,27 +720,41 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         Page::Guide => guide::draw(&mut ui, app, area),
         Page::News => news::draw(&mut ui, app, area),
     }
+    palette::draw(&mut ui, app);
     update_prompt(&mut ui, app);
     hotkey_prompt(&mut ui, app);
     ui.end();
 }
 
-/// Barra de título do Prisma, no lugar da do Windows (entre `-TITLE_H` e 0): nome, Ko-fi, Guia,
-/// Reportar bug, o botão da energia automática, o do jeito da barra lateral e os botões da janela.
-/// Guarda em `app.title_hot` o que é clicável; o resto arrasta a janela (`WM_NCHITTEST`, app.rs).
+/// Barra de título do Prisma, no lugar da do Windows (entre `-TITLE_H` e 0): emblema prismático,
+/// Ko-fi, Guia, Reportar bug, busca rápida (`Ctrl+K`), pílula da energia automática, modo da barra
+/// lateral e botões da janela. Guarda em `app.title_hot` o que é clicável; o resto arrasta a janela.
 fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
     let y = -TITLE_H;
     ui.c.fill(rect(0.0, y, w, TITLE_H), SIDE);
-    ui.c.icon(14.0, y + 10.0, 20.0, LOGO, ACCENT);
-    ui.c.text(rect(42.0, y, 80.0, TITLE_H), "Prisma", 14.0, TEXT, Align::Left, Weight::Semibold);
+    // Linha prismática sutil no topo da janela e divisória limpa embaixo.
+    ui.c.grad_h(
+        rect(0.0, y, w, 1.5),
+        &[
+            (0.0, SIDE),
+            (0.26, ACCENT.alpha(0.65)),
+            (0.55, VIOLET.alpha(0.55)),
+            (0.82, WARN.alpha(0.50)),
+            (1.0, SIDE),
+        ],
+    );
+    ui.c.line(0.0, -0.5, w, -0.5, BORDER, 1.0);
+
+    ui.c.prism_logo(14.0, y + 10.0, 24.0);
+    ui.c.text(rect(44.0, y, 80.0, TITLE_H), "Prisma", 14.5, TEXT, Align::Left, Weight::Semibold);
     app.title_hot.clear();
-    let by = y + 6.0;
+    let by = y + 8.0;
     let bg = |ui: &Ui, r: Rect, on: bool| {
         if on || ui.is_hover(r) {
-            ui.c.round(r, 6.0, if on { ACCENT } else { CARD2 });
+            ui.c.round(r, 7.0, if on { ACCENT } else { CARD2 });
         }
     };
-    let mut x = 42.0 + crate::ui::gfx::measure("Prisma", 14.0, Weight::Semibold, None).0 + 12.0;
+    let mut x = 44.0 + crate::ui::gfx::measure("Prisma", 14.5, Weight::Semibold, None).0 + 12.0;
     let coffee = rect(x, by, 32.0, 28.0);
     bg(ui, coffee, false);
     ui.image("kofi", 64, KOFI_ICON, rect(coffee.x + 7.0, coffee.y + 5.0, 18.0, 18.0));
@@ -681,32 +780,38 @@ fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
         }
         app.title_hot.push(r);
     }
-    x += 36.0 + 14.0;
+    x += 36.0 + 12.0;
 
-    // Energia desligada: sem o botão dela. O clique liga e desliga a troca automática.
+    // Pílula de energia ancorada à direita (antes do botão de barra compacta e dos botões da janela).
     let modes_x = w - 4.0 * CAP_W;
+    let mut right_limit = modes_x - 10.0;
     if is_on(&app.cfg, Page::Energy) {
         let auto = app.cfg.power_auto;
         let plan = app.plans.iter().find(|p| p.id == app.active_plan).map(|p| p.name.as_str()).unwrap_or("Plano desconhecido");
-        let state = if !auto && !app.cfg.plan_fixed.is_empty() {
-            "Plano fixo"
+        let (state, dot_col) = if !auto && !app.cfg.plan_fixed.is_empty() {
+            ("Plano fixo", MUTED)
         } else if !auto {
-            "Troca desligada"
+            ("Troca desligada", MUTED)
         } else {
             match app.detector.mode {
-                crate::sys::power::Mode::Rest => "Repouso",
-                crate::sys::power::Mode::Load => "Carga alta",
-                crate::sys::power::Mode::Game => "Modo jogo ativo",
+                crate::sys::power::Mode::Rest => ("Repouso", OK),
+                crate::sys::power::Mode::Load => ("Carga alta", ACCENT),
+                crate::sys::power::Mode::Game => ("Modo jogo ativo", WARN),
             }
         };
-        // O nome do plano vem do Windows (e pode ser traduzido): fica com no máximo 200, e diminui até caber.
-        let pw = crate::ui::gfx::measure(plan, 14.0, Weight::Semibold, None).0.min(200.0);
-        let sw = crate::ui::gfx::measure(state, 12.0, Weight::Regular, None).0;
-        let r = rect(x, by, (10.0 + 18.0 + 8.0 + pw + 10.0 + sw + 10.0).min(modes_x - 8.0 - x), 28.0);
-        bg(ui, r, false);
-        ui.c.icon(r.x + 10.0, r.y + 5.0, 18.0, ICON_POW, if auto { ACCENT } else { TEXT2 });
-        ui.c.text_fit(rect(r.x + 36.0, r.y, pw, r.h), plan, 14.0, TEXT, Align::Left, Weight::Semibold);
-        ui.c.text(rect(r.x + 46.0 + pw, r.y, sw + 4.0, r.h), state, 12.0, if auto { ACCENT } else { MUTED }, Align::Left, Weight::Regular);
+        let pw = crate::ui::gfx::measure(plan, 13.0, Weight::Semibold, None).0.min(180.0);
+        let sw = crate::ui::gfx::measure(state, 11.5, Weight::Regular, None).0;
+        let pill_w = (12.0 + 10.0 + 8.0 + pw + 8.0 + sw + 12.0).min((right_limit - x - 12.0).max(120.0));
+        let r = rect(right_limit - pill_w, by, pill_w, 28.0);
+        let hover = ui.is_hover(r);
+        ui.c.round(r, 14.0, if hover { CARD2 } else { CARD });
+        ui.c.round_line(r, 14.0, if hover { BORDER2 } else { BORDER }, 1.0);
+        ui.c.circle(r.x + 15.0, r.y + 14.0, 5.5, dot_col.alpha(0.24));
+        ui.c.circle(r.x + 15.0, r.y + 14.0, 3.5, dot_col);
+        ui.c.text_fit_raw(rect(r.x + 26.0, r.y, pw, r.h), plan, 13.0, TEXT, Align::Left, Weight::Semibold);
+        if r.w >= 26.0 + pw + 10.0 + sw {
+            ui.c.text(rect(r.x + 34.0 + pw, r.y, sw + 4.0, r.h), state, 11.5, if auto { dot_col } else { MUTED }, Align::Left, Weight::Regular);
+        }
         let tip = if auto { "Troca automática ligada. Clique para deixar o plano fixo." } else { "Troca automática desligada. Clique para ligar." };
         ui.tip(r, tip);
         if ui.hit_as("energy-auto", r, "Troca automática", crate::ui::a11y::Role::Check, Some(auto)) {
@@ -718,6 +823,31 @@ fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
             ui.s.needs_redraw = true;
         }
         app.title_hot.push(r);
+        right_limit = r.x - 10.0;
+    }
+
+    // Pílula de busca rápida (Paleta de comandos Ctrl+K), quando há espaço confortável.
+    let cmd_avail = right_limit - x;
+    if cmd_avail >= 164.0 {
+        let cw = cmd_avail.min(264.0);
+        let cr = rect(x, by, cw, 28.0);
+        let hov = ui.is_hover(cr);
+        ui.c.round(cr, 8.0, if hov { CARD2 } else { BG });
+        ui.c.round_line(cr, 8.0, if hov { ACCENT.alpha(0.55) } else { BORDER }, 1.0);
+        ui.c.icon(cr.x + 9.0, cr.y + 6.0, 15.0, ICON_FIND, if hov { ACCENT } else { MUTED });
+        let kbd_w = 46.0;
+        ui.c.text_fit(rect(cr.x + 30.0, cr.y, cr.w - 36.0 - kbd_w, cr.h), "Buscar função…", 12.5, if hov { TEXT2 } else { MUTED }, Align::Left, Weight::Regular);
+        let kr = rect(cr.right() - kbd_w - 4.0, cr.y + 4.0, kbd_w, 20.0);
+        ui.c.round(kr, 5.0, CARD);
+        ui.c.round_line(kr, 5.0, BORDER, 1.0);
+        ui.c.text_raw(kr, "Ctrl+K", 10.5, TEXT2, Align::Center, Weight::Semibold);
+        ui.tip(cr, "Abrir busca rápida de funções e ações (Ctrl+K)");
+        if ui.hit_as("cmd-palette", cr, "Buscar função…", crate::ui::a11y::Role::Button, None) {
+            app.palette.open();
+            crate::ui::focus_on(ui.s, "pal-q");
+            ui.s.needs_redraw = true;
+        }
+        app.title_hot.push(cr);
     }
 
     // O jeito da barra lateral, ao lado do minimizar: Compacto (só ícones) ou Completo (com nomes).

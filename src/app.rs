@@ -52,6 +52,7 @@ const TIMER_ROOM: usize = 79;
 const TIMER_PADS: usize = 80;
 /// O aviso da gravação de macro se atualiza enquanto ela grava.
 const TIMER_MACRO: usize = 81;
+const TIMER_ANIM: usize = 82;
 const WM_UPDATED: u32 = WM_APP + 77;
 pub(crate) const WM_PICK_FS: u32 = WM_APP + 78;
 pub(crate) const WM_PICK_SND: u32 = WM_APP + 79;
@@ -316,6 +317,10 @@ pub struct App {
     pub side_seen: Option<(Page, f32)>,
     /// Botões da barra de título no último desenho: lá o clique é do Prisma, no resto arrasta a janela.
     pub title_hot: Vec<crate::ui::gfx::Rect>,
+    /// Paleta de comandos rápida (`Ctrl+K`).
+    pub palette: crate::pages::palette::Palette,
+    /// Grupos dobrados na barra lateral (modo completo).
+    pub side_folded: [bool; 5],
     pub full: Fullscreenizer,
     pub detector: Detector,
     pub widget: Widget,
@@ -594,7 +599,7 @@ pub fn start(background: bool) {
             shared,
             snap: Snapshot::default(),
             main: None,
-            page: Page::Monitor,
+            page: Page::Home,
             refreshed_page: None,
             full: Fullscreenizer::default(),
             detector: Detector::new(),
@@ -757,6 +762,8 @@ pub fn start(background: bool) {
             last_tick: Instant::now(),
             side_seen: None,
             title_hot: Vec::new(),
+            palette: Default::default(),
+            side_folded: [false; 5],
             last_save: Instant::now(),
             hk_retry: Instant::now(),
             ui_capturing: false,
@@ -1117,6 +1124,8 @@ pub fn start(background: bool) {
                 "--page=tweaks" => Page::Tweaks,
                 "--page=tools" => Page::Tools,
                 "--page=copies" => Page::Copies,
+                "--taskmgr" => Page::Monitor,
+                "--page=home" => Page::Home,
                 "--page=backup" => Page::Backup,
                 "--page=games" => Page::Games,
                 "--page=updates" => Page::Updates,
@@ -3501,6 +3510,9 @@ impl App {
             if arg("--test-page=").is_some() {
                 self.welcome = None;
             }
+            if arg("--test-side=").as_deref() == Some("full") {
+                self.cfg.side_compact = false;
+            }
             // `--test-page=share`: a página Compartilhar tela por cima das Novidades; `--test-en`: inglês.
             match arg("--test-page=").as_deref() {
                 Some("share") => self.page = Page::Share,
@@ -3557,6 +3569,11 @@ impl App {
                 Some("shaders") => self.page = Page::Shaders,
                 Some("sound") => self.page = Page::Volume,
                 Some("guide") => self.page = Page::Guide,
+                Some("home") => self.page = Page::Home,
+                Some("palette") => {
+                    self.page = Page::Home;
+                    self.palette.open();
+                }
                 Some("monitor") => self.page = Page::Monitor,
                 Some(p @ ("perf" | "perf-cpu" | "perf-ram" | "perf-vram")) => {
                     self.page = Page::Performance;
@@ -4557,6 +4574,7 @@ impl App {
             }
         }
         match self.page {
+            Page::Home => self.active_plan = power::active().unwrap_or_default(),
             Page::Volume => self.sessions = audio::sessions(),
             Page::Hdr if opened || self.hdr.lock().unwrap_or_else(|e| e.into_inner()).stale() => self.load_hdr(),
             Page::Optimize => self.refresh_candidates(),
@@ -4842,6 +4860,7 @@ impl App {
             }
         }
         let mut again = std::mem::take(&mut m.ui.needs_redraw);
+        let anim = m.ui.animating;
         let cap = m.ui.capturing != 0;
         if cap != self.ui_capturing {
             self.ui_capturing = cap;
@@ -4859,11 +4878,43 @@ impl App {
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
+        } else if anim {
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_ANIM, 16, None);
+            }
         }
     }
 
     fn on_key(&mut self, vk: u32) {
+        let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         let Some(m) = &mut self.main else { return };
+        if m.ui.capturing == 0 && vk == 0x4B && held(VK_CONTROL) && !held(VK_MENU) && !held(VK_LWIN) && !held(VK_RWIN) {
+            if self.palette.open {
+                self.palette.close();
+                m.ui.modal = false;
+                m.ui.focus = 0;
+            } else {
+                self.palette.open();
+                m.ui.modal = true;
+                crate::ui::focus_on(&mut m.ui, "pal-q");
+            }
+            self.invalidate();
+            return;
+        }
+        if vk == 0x1B && self.palette.open {
+            self.palette.close();
+            m.ui.modal = false;
+            m.ui.focus = 0;
+            self.invalidate();
+            return;
+        }
+        if self.palette.open && m.ui.capturing == 0 {
+            crate::ui::focus_on(&mut m.ui, "pal-q");
+            if nav_key(&mut m.ui, vk) {
+                self.invalidate();
+            }
+            return;
+        }
         if vk == 0x1B && m.ui.close_ask() {
             self.invalidate();
             return;
@@ -5168,8 +5219,12 @@ unsafe fn frame_px(h: HWND) -> i32 {
 unsafe fn dark_caption(h: HWND) {
     let dark: BOOL = true.into();
     let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-    let cap: u32 = 0x00221d1b;
+    let cap: u32 = 0x001f1713;
     let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &cap as *const _ as _, 4);
+    let round: u32 = 2;
+    let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
+    let border: u32 = 0x0046352d;
+    let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &border as *const _ as _, 4);
 }
 
 fn find_mouse(a: &mut App, l: LPARAM) {
@@ -5401,6 +5456,11 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 let _ = EndPaint(h, &ps);
                 Some(0)
             }
+            WM_TIMER if w.0 == TIMER_ANIM => {
+                let _ = KillTimer(Some(h), TIMER_ANIM);
+                a.invalidate();
+                Some(0)
+            }
             WM_ERASEBKGND => Some(1),
             WM_NCHITTEST => {
                 let d = DefWindowProcW(h, m, w, l);
@@ -5604,6 +5664,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             WM_DESTROY => {
                 crate::sys::nav::set_window(0);
                 a.report.window_closed();
+                a.palette.close();
                 a.main = None;
                 if a.ui_capturing {
                     a.ui_capturing = false;

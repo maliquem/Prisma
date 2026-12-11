@@ -4404,3 +4404,48 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	Снизить мин.
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Задаёт PROCTHROTTLEMIN = 5% в активной схеме питания от сети.
 crítico	крит.
 Desfazer ({})	Отменить ({})
+
+Início	Главная
+Central do Prisma	Центр Prisma
+Central do Prisma com telemetria e ações rápidas.	Центр Prisma с телеметрией и быстрыми действиями.
+Hub	Центр
+Ajuda	Справка
+Ação	Действие
+Visual	Вид
+Início com o Windows, permissões, idioma e funções.	Автозапуск с Windows, права, язык и функции.
+Manual completo de todas as funções do Prisma.	Полное руководство по всем функциям Prisma.
+Enviar relatório de problema com detalhes técnicos.	Отправить отчёт об ошибке с техническими данными.
+O que mudou nas versões recentes do Prisma.	Что нового в последних версиях Prisma.
+Abrir lista de programas parados para liberar memória.	Открыть список фоновых программ для освобождения памяти.
+Alternar troca automática de energia	Переключить автосмену питания
+Liga ou desliga a troca entre repouso e modo jogo.	Включает или отключает переключение между простоем и игровым режимом.
+Mostrar ou esconder o Widget	Показать или скрыть виджет
+Alterna a barra de telemetria por cima das telas.	Переключает панель телеметрии поверх окон.
+Alternar barra lateral compacta	Переключить компактную панель
+Alterna entre barra completa com nomes ou só ícones.	Переключает полную боковую панель и режим значков.
+Ir para uma função ou ação…	Перейти к функции или действию…
+↑↓ navegar · Enter abrir · Esc fechar	↑↓ выбор · Enter открыть · Esc закрыть
+Nenhum resultado encontrado.	Ничего не найдено.
+Buscar função…	Найти функцию…
+Abrir busca rápida de funções e ações (Ctrl+K)	Открыть быстрый поиск функций и действий (Ctrl+K)
+Alterna energia entre repouso e jogo	Переключает питание между простоем и игрой
+Liga o HDR ao abrir jogos	Включает HDR при запуске игр
+Widget na tela	Виджет на экране
+Uso, temperatura e plano por cima de tudo	Загрузка, температура и план питания поверх окон
+Controle como mouse	Геймпад как мышь
+Ativa o perfil Desktop fora de jogos	Включает профиль рабочего стола вне игр
+Ponte Xbox	Мост Xbox
+Entrega controle virtual aos jogos	Передаёт виртуальный контроллер играм
+Ctrl+V no Explorador com pausa e fila	Ctrl+V в Проводнике с паузой и очередью
+Plano ativo	Активный план
+Carga alta detectada	Обнаружена высокая нагрузка
+Computador estável · Em repouso	Система стабильна · Простой
+Interruptores rápidos	Быстрые переключатели
+Pressione Ctrl+K para buscar qualquer função	Нажмите Ctrl+K для поиска любой функции
+Jogos e acessos rápidos	Игры и быстрый доступ
+Filtros CRT e nitidez em tempo real.	Фильтры CRT и резкости в реальном времени.
+Varredura de discos, GPU, boot e memória.	Диагностика дисков, GPU, загрузки и памяти.
+Volume por programa e equalizador 7.1.	Громкость по программам и эквалайзер 7.1.
+Veredito para driver NVIDIA e Windows.	Вердикт по драйверу NVIDIA и Windows.
+Carga / Jogo	Нагрузка / Игра
+por	в течение

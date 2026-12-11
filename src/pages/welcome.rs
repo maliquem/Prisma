@@ -88,7 +88,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, full: Rect) {
     let total = 668.0;
     let mut y = ((full.h - total) / 2.0).max(16.0);
 
-    ui.c.icon(x, y + 4.0, 30.0, &[&[(12., 3.), (3., 20.), (21., 20.), (12., 3.)], &[(12., 3.), (12., 20.)]], ACCENT);
+    ui.c.prism_logo(x, y + 3.0, 32.0);
     ui.c.text(rect(x + 42.0, y, w - 242.0, 38.0), "Boas-vindas ao Prisma", 24.0, TEXT, Align::Left, Weight::Semibold);
     let langs: Vec<String> = crate::i18n::NAMES.iter().map(|n| n.to_string()).collect();
     let mut lang = app.cfg.lang as usize;

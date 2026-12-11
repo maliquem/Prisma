@@ -75,6 +75,11 @@ pub fn open_first(app: &mut App) {
     }
 }
 
+/// Abre diretamente o jogo `r` vindo da Central do Prisma (Início).
+pub fn open_row(app: &mut App, r: &Row) {
+    ST.with(|s| open_game(app, &mut s.borrow_mut(), r));
+}
+
 /// O .exe ou .dll escolhido em Adicionar.
 pub fn added(app: &mut App, path: &str) {
     if gm::add(&mut app.cfg.games, path, "") {
@@ -176,7 +181,7 @@ fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
         ui.c.text_wrap(rect(x, y + 4.0, w, 40.0), t, 13.0, MUTED, Weight::Regular);
         return;
     }
-    const ROW: f32 = 56.0;
+    const ROW: f32 = 62.0;
     ui.begin_scroll("gm-list", view, rows.len() as f32 * ROW);
     let mut open = None;
     for (i, r) in rows.iter().enumerate() {
@@ -185,36 +190,66 @@ fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
         if top + ROW < view.y + ui.scroll_y() || top > view.bottom() + ui.scroll_y() {
             continue;
         }
-        let rr = rect(view.x, top, view.w, ROW - 4.0);
+        let rr = rect(view.x, top, view.w, ROW - 6.0);
         if ui.is_hover(rr) {
-            ui.c.round(rr, 8.0, CARD2);
+            ui.card_on(rr);
+        } else {
+            ui.card(rr);
         }
         // Pelo caminho: os jogos de RPG Maker, por exemplo, são todos Game.exe.
         if ui.hit_as(&format!("gm-r{}", if r.path.is_empty() { &r.exe } else { &r.path }), rr, &r.name, crate::ui::a11y::Role::Item, None) {
             open = Some(r.clone());
         }
-        ui.file_icon(&r.path, &r.exe, rect(rr.x + 10.0, top + 13.0, 26.0, 26.0));
-        let funcs = func_names(r.funcs);
-        let fw = if funcs.is_empty() { 0.0 } else { crate::ui::gfx::measure(&funcs, 12.0, Weight::Regular, None).0.min(rr.w * 0.4) + 16.0 };
-        ui.c.text_fit(rect(rr.x + 48.0, top + 6.0, rr.w - 60.0 - fw, 22.0), &r.name, 14.0, TEXT, Align::Left, Weight::Regular);
+        ui.file_icon(&r.path, &r.exe, rect(rr.x + 12.0, top + 14.0, 28.0, 28.0));
+        // Pílulas coloridas dos módulos ativos, alinhadas à direita.
+        let mut pill_w = 0.0f32;
+        let active_pills: Vec<(&str, Color)> = SECTIONS
+            .iter()
+            .filter(|s| r.funcs & s.0 != 0)
+            .map(|s| {
+                let c = match s.0 {
+                    gm::HDR | gm::SHADER => VIOLET,
+                    gm::ENERGY => WARN,
+                    gm::SOUND | gm::NVIDIA => OK,
+                    _ => ACCENT,
+                };
+                (s.3, c)
+            })
+            .collect();
+        let max_pills = rr.w * 0.44;
+        let mut fit_pills: Vec<(String, f32, Color)> = Vec::new();
+        for (lbl, c) in active_pills {
+            let t = crate::i18n::tr(lbl).into_owned();
+            let w = (measure_raw(&t, 11.5, Weight::Semibold) + 16.0).max(28.0);
+            if pill_w + w + 6.0 > max_pills {
+                break;
+            }
+            pill_w += w + 6.0;
+            fit_pills.push((t, w, c));
+        }
+        let fw = if fit_pills.is_empty() { 0.0 } else { pill_w + 14.0 };
+        ui.c.text_fit(rect(rr.x + 50.0, top + 7.0, rr.w - 62.0 - fw, 22.0), &r.name, 14.0, TEXT, Align::Left, Weight::Semibold);
         let info = gm::info(&r.path, hub(app));
         let missing = info.is_some_and(|i| !i.exists) && !r.path.is_empty();
         let sub = if missing { format!("{} · {}", r.exe, crate::i18n::tr("exe não encontrado")) } else { r.exe.clone() };
-        let sw = rr.w - 60.0 - fw;
-        ui.c.text_fit(rect(rr.x + 48.0, top + 28.0, sw, 18.0), &sub, 12.0, if missing { WARN } else { MUTED }, Align::Left, Weight::Regular);
-        // A API e o anti-cheat, em etiquetas depois do exe, as que couberem.
-        let mut tx = rr.x + 48.0 + crate::ui::gfx::measure(&sub, 12.0, Weight::Regular, None).0 + 10.0;
-        for t in tags(app, r, info) {
-            let tw = crate::ui::gfx::measure(&t, 11.0, Weight::Regular, None).0 + 14.0;
-            if tx + tw > rr.x + 48.0 + sw {
+        let sw = rr.w - 62.0 - fw;
+        ui.c.text_fit(rect(rr.x + 50.0, top + 30.0, sw, 18.0), &sub, 12.0, if missing { WARN } else { MUTED }, Align::Left, Weight::Regular);
+        // A API e o anti-cheat, em etiquetas coloridas depois do exe, as que couberem.
+        let mut tx = rr.x + 50.0 + crate::ui::gfx::measure(&sub, 12.0, Weight::Regular, None).0 + 10.0;
+        for (ti, t) in tags(app, r, info).into_iter().enumerate() {
+            let tw = (measure_raw(&t, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if tx + tw > rr.x + 50.0 + sw {
                 break;
             }
-            ui.c.round_line(rect(tx, top + 29.0, tw, 17.0), 8.5, BORDER2, 1.0);
-            ui.c.text(rect(tx, top + 29.0, tw, 17.0), &t, 11.0, TEXT2, Align::Center, Weight::Regular);
+            let tc = if ti == 0 && !t.eq_ignore_ascii_case("Anti-cheat") { ACCENT } else { WARN };
+            ui.badge_raw(tx, top + 29.0, 19.0, &t, tc);
             tx += tw + 6.0;
         }
-        if !funcs.is_empty() {
-            ui.c.text_fit(rect(rr.right() - fw, top, fw - 12.0, ROW - 4.0), &funcs, 12.0, TEXT2, Align::Right, Weight::Regular);
+        let mut px = rr.right() - 12.0;
+        for (t, w, c) in fit_pills.into_iter().rev() {
+            px -= w;
+            ui.badge_raw(px, top + (ROW - 6.0 - 22.0) / 2.0, 22.0, &t, c);
+            px -= 6.0;
         }
     }
     ui.end_scroll();

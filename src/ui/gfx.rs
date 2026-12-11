@@ -63,22 +63,35 @@ impl Color {
     pub const fn alpha(self, a: f32) -> Color {
         Color { a, ..self }
     }
+
+    pub fn lerp(self, to: Color, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        Color {
+            r: self.r + (to.r - self.r) * t,
+            g: self.g + (to.g - self.g) * t,
+            b: self.b + (to.b - self.b) * t,
+            a: self.a + (to.a - self.a) * t,
+        }
+    }
 }
 
-pub const BG: Color = rgb(0x17191d);
-pub const SIDE: Color = rgb(0x1b1d22);
-pub const CARD: Color = rgb(0x24272e);
-pub const CARD2: Color = rgb(0x2c3038);
-pub const LINE: Color = rgb(0x343843);
-pub const BORDER: Color = rgb(0x3b404b);
-pub const BORDER2: Color = rgb(0x5a6170);
-pub const TEXT: Color = rgb(0xe8eaee);
-pub const TEXT2: Color = rgb(0xc3c7cf);
-pub const MUTED: Color = rgb(0xa4a9b4);
-pub const ACCENT: Color = rgb(0x7cc4ff);
-pub const ON_ACCENT: Color = rgb(0x0e1a24);
-pub const WARN: Color = rgb(0xffb26b);
-pub const REC: Color = rgb(0xff5a52);
+pub const BG: Color = rgb(0x0f1217);
+pub const SIDE: Color = rgb(0x13171f);
+pub const CARD: Color = rgb(0x181c25);
+pub const CARD2: Color = rgb(0x202633);
+pub const LINE: Color = rgb(0x272e3d);
+pub const BORDER: Color = rgb(0x2d3546);
+pub const BORDER2: Color = rgb(0x455066);
+pub const TEXT: Color = rgb(0xeef1f7);
+pub const TEXT2: Color = rgb(0xb9c1cf);
+pub const MUTED: Color = rgb(0x8892a6);
+pub const ACCENT: Color = rgb(0x72c6ff);
+pub const ON_ACCENT: Color = rgb(0x091520);
+pub const WARN: Color = rgb(0xffb469);
+pub const REC: Color = rgb(0xff6464);
+pub const OK: Color = rgb(0x56e39f);
+pub const VIOLET: Color = rgb(0xa98bff);
+pub const SHEEN: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 pub const WHITE: Color = rgb(0xffffff);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -408,8 +421,32 @@ impl Canvas {
         unsafe { self.rt.Clear(Some(&cc(c))) }
     }
 
+    fn linear_brush(&self, p0: (f32, f32), p1: (f32, f32), stops: &[(f32, Color)]) -> Option<ID2D1LinearGradientBrush> {
+        let gs: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|(pos, c)| D2D1_GRADIENT_STOP { position: *pos, color: cc(*c) })
+            .collect();
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: windows_numerics::Vector2 { X: p0.0, Y: p0.1 },
+            endPoint: windows_numerics::Vector2 { X: p1.0, Y: p1.1 },
+        };
+        unsafe {
+            let coll = self.rt.CreateGradientStopCollection(&gs, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            self.rt.CreateLinearGradientBrush(&props, None, &coll).ok()
+        }
+    }
+
     pub fn fill(&self, r: Rect, c: Color) {
         unsafe { self.rt.FillRectangle(&r.d2d(), self.b(c)) }
+    }
+
+    /// Retângulo com gradiente horizontal.
+    pub fn grad_h(&self, r: Rect, stops: &[(f32, Color)]) {
+        if let Some(b) = self.linear_brush((r.x, r.y), (r.right(), r.y), stops) {
+            unsafe { self.rt.FillRectangle(&r.d2d(), &b) }
+        } else if let Some((_, c)) = stops.first() {
+            self.fill(r, *c);
+        }
     }
 
     pub fn round(&self, r: Rect, radius: f32, c: Color) {
@@ -417,6 +454,63 @@ impl Canvas {
         note_box(r);
         let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
         unsafe { self.rt.FillRoundedRectangle(&rr, self.b(c)) }
+    }
+
+    /// Retângulo arredondado com gradiente horizontal.
+    pub fn round_grad_h(&self, r: Rect, radius: f32, stops: &[(f32, Color)]) {
+        #[cfg(debug_assertions)]
+        note_box(r);
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        if let Some(b) = self.linear_brush((r.x, r.y), (r.right(), r.y), stops) {
+            unsafe { self.rt.FillRoundedRectangle(&rr, &b) }
+        } else if let Some((_, c)) = stops.first() {
+            unsafe { self.rt.FillRoundedRectangle(&rr, self.b(*c)) }
+        }
+    }
+
+    /// Retângulo arredondado com gradiente vertical.
+    pub fn round_grad_v(&self, r: Rect, radius: f32, top: Color, bottom: Color) {
+        #[cfg(debug_assertions)]
+        note_box(r);
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        if let Some(b) = self.linear_brush((r.x, r.y), (r.x, r.bottom()), &[(0.0, top), (1.0, bottom)]) {
+            unsafe { self.rt.FillRoundedRectangle(&rr, &b) }
+        } else {
+            unsafe { self.rt.FillRoundedRectangle(&rr, self.b(top)) }
+        }
+    }
+
+    /// Polígono fechado preenchido (grade em coordenadas absolutas).
+    pub fn poly_fill(&self, pts: &[(f32, f32)], c: Color) {
+        if pts.len() < 3 {
+            return;
+        }
+        unsafe {
+            let Ok(path) = self.factory.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(windows_numerics::Vector2 { X: pts[0].0, Y: pts[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+            for p in &pts[1..] {
+                sink.AddLine(windows_numerics::Vector2 { X: p.0, Y: p.1 });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.rt.FillGeometry(&path, self.b(c), None);
+        }
+    }
+
+    /// Emblema prismático oficial (feixe branco entrando e refratando em ciano, âmbar e coral).
+    pub fn prism_logo(&self, x: f32, y: f32, size: f32) {
+        let k = size / 64.0;
+        let pt = |px: f32, py: f32| (x + px * k, y + py * k);
+        self.line(x + 5.0 * k, y + 34.0 * k, x + 19.0 * k, y + 30.0 * k, TEXT, (4.5 * k).max(1.2));
+        self.poly_fill(&[pt(38.0, 30.0), pt(60.0, 16.0), pt(60.0, 27.0)], ACCENT);
+        self.poly_fill(&[pt(38.0, 30.0), pt(60.0, 27.0), pt(60.0, 38.0)], WARN);
+        self.poly_fill(&[pt(38.0, 30.0), pt(60.0, 38.0), pt(60.0, 49.0)], REC);
+        let tri = [pt(29.0, 10.0), pt(49.0, 50.0), pt(9.0, 50.0)];
+        let sw = (5.0 * k).max(1.5);
+        self.line(tri[0].0, tri[0].1, tri[1].0, tri[1].1, ACCENT, sw);
+        self.line(tri[1].0, tri[1].1, tri[2].0, tri[2].1, ACCENT, sw);
+        self.line(tri[2].0, tri[2].1, tri[0].0, tri[0].1, ACCENT, sw);
     }
 
     pub fn round_line(&self, r: Rect, radius: f32, c: Color, w: f32) {
@@ -528,14 +622,31 @@ impl Canvas {
         }
     }
 
-    /// Linha de um gráfico. Valores de 0 a 100, do mais antigo ao mais novo.
+    /// Linha de um gráfico com área suave em gradiente. Valores de 0 a 100, do mais antigo ao mais novo.
     pub fn sparkline(&self, r: Rect, vals: &[f32], c: Color, w: f32) {
         if vals.len() < 2 {
             return;
         }
         let dx = r.w / (vals.len() - 1) as f32;
-        let y = |v: f32| r.bottom() - v.clamp(0.0, 100.0) / 100.0 * r.h;
+        let pad_top = 2.0f32.min(r.h * 0.12);
+        let span = (r.h - pad_top - 1.0).max(1.0);
+        let y = |v: f32| r.bottom() - 1.0 - v.clamp(0.0, 100.0) / 100.0 * span;
         unsafe {
+            // Área preenchida sob a curva em gradiente vertical suave.
+            if let Ok(area) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = area.Open() {
+                    sink.BeginFigure(windows_numerics::Vector2 { X: r.x, Y: r.bottom() }, D2D1_FIGURE_BEGIN_FILLED);
+                    for (i, v) in vals.iter().enumerate() {
+                        sink.AddLine(windows_numerics::Vector2 { X: r.x + i as f32 * dx, Y: y(*v) });
+                    }
+                    sink.AddLine(windows_numerics::Vector2 { X: r.right(), Y: r.bottom() });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    if let Some(grad) = self.linear_brush((r.x, r.y), (r.x, r.bottom()), &[(0.0, c.alpha(0.28)), (1.0, c.alpha(0.0))]) {
+                        self.rt.FillGeometry(&area, &grad, None);
+                    }
+                }
+            }
             let Ok(path) = self.factory.CreatePathGeometry() else { return };
             let Ok(sink) = path.Open() else { return };
             sink.BeginFigure(
@@ -547,7 +658,11 @@ impl Canvas {
             }
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             let _ = sink.Close();
-            self.rt.DrawGeometry(&path, self.b(c), w, None);
+            self.rt.DrawGeometry(&path, self.b(c), w.max(1.7), None);
+        }
+        if let Some(&last) = vals.last() {
+            let ly = y(last);
+            self.circle(r.right() - 1.5, ly, 2.5, c);
         }
     }
 

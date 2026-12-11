@@ -4404,3 +4404,48 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	将休息计划中的�
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	在当前交流电源计划中将 PROCTHROTTLEMIN 设为 5%。
 crítico	严重
 Desfazer ({})	撤销 ({})
+
+Início	主页
+Central do Prisma	Prisma 中心
+Central do Prisma com telemetria e ações rápidas.	带实时遥测与快捷操作的 Prisma 中心。
+Hub	中心
+Ajuda	帮助
+Ação	操作
+Visual	视图
+Início com o Windows, permissões, idioma e funções.	随 Windows 启动、权限、语言和功能。
+Manual completo de todas as funções do Prisma.	Prisma 全部功能的完整指南。
+Enviar relatório de problema com detalhes técnicos.	发送附带技术细节的问题报告。
+O que mudou nas versões recentes do Prisma.	Prisma 近期版本的更新内容。
+Abrir lista de programas parados para liberar memória.	打开空闲程序列表以释放内存。
+Alternar troca automática de energia	切换自动电源计划
+Liga ou desliga a troca entre repouso e modo jogo.	开启或关闭空闲与游戏电源计划自动切换。
+Mostrar ou esconder o Widget	显示或隐藏小组件
+Alterna a barra de telemetria por cima das telas.	切换置顶遥测状态栏。
+Alternar barra lateral compacta	切换紧凑侧边栏
+Alterna entre barra completa com nomes ou só ícones.	在完整名称和仅图标侧边栏之间切换。
+Ir para uma função ou ação…	跳转到功能或操作…
+↑↓ navegar · Enter abrir · Esc fechar	↑↓ 选择 · Enter 打开 · Esc 关闭
+Nenhum resultado encontrado.	未找到结果。
+Buscar função…	搜索功能…
+Abrir busca rápida de funções e ações (Ctrl+K)	打开功能和操作快速搜索 (Ctrl+K)
+Alterna energia entre repouso e jogo	在空闲与游戏间自动切换电源
+Liga o HDR ao abrir jogos	启动游戏时自动开启 HDR
+Widget na tela	屏幕小组件
+Uso, temperatura e plano por cima de tudo	置顶显示占用率、温度与电源计划
+Controle como mouse	手柄模拟鼠标
+Ativa o perfil Desktop fora de jogos	在游戏外启用桌面配置
+Ponte Xbox	Xbox 桥接
+Entrega controle virtual aos jogos	向游戏提供虚拟控制器
+Ctrl+V no Explorador com pausa e fila	资源管理器 Ctrl+V 支持暂停和队列
+Plano ativo	当前计划
+Carga alta detectada	检测到高负载
+Computador estável · Em repouso	系统稳定 · 空闲
+Interruptores rápidos	快捷开关
+Pressione Ctrl+K para buscar qualquer função	按 Ctrl+K 搜索任意功能
+Jogos e acessos rápidos	游戏与快捷入口
+Filtros CRT e nitidez em tempo real.	实时 CRT 与锐化滤镜。
+Varredura de discos, GPU, boot e memória.	磁盘、GPU、启动与内存诊断。
+Volume por programa e equalizador 7.1.	按程序调节音量与 7.1 均衡器。
+Veredito para driver NVIDIA e Windows.	NVIDIA 驱动与 Windows 更新建议。
+Carga / Jogo	负载 / 游戏
+por	持续
