@@ -1108,7 +1108,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
             }
             y += 44.0;
         } else {
-            changed |= ui.check(&format!("pp-hair{i}"), rect(x, y, w.min(320.0), 34.0), "Hair trigger", &mut p.hair[i - 2]);
+            changed |= ui.switch(&format!("pp-hair{i}"), rect(x, y, w.min(320.0), 34.0), "Hair trigger", &mut p.hair[i - 2]);
             y += 40.0;
             // Gatilho adaptativo: só o DualSense tem os motores do gatilho.
             if family == Family::DualSense {
@@ -1176,6 +1176,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     let glyphs = family != Family::Generic;
     let style = crate::ui::glyph::Style::of(family, 0);
     // Origem: botões do controle, ou teclas e botões do mouse.
+    ui.c.line(x, y - 4.0, x + w, y - 4.0, LINE, 1.0);
     ui.title(rect(x, y + 4.0, w, 22.0), "Ligações");
     y += 32.0;
     let srcs = [tr("Botões do controle"), tr("Teclado e mouse")];
@@ -1207,14 +1208,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
         let c = rect(bx, by, cw, 26.0);
         let on = *bit == ed.button;
         let used = p.layers[ed.layer].binds.iter().any(|b| b.button == *bit);
-        ui.c.round(c, 6.0, if on { ACCENT } else { CARD2 });
+        let hov = ui.is_hover(c);
+        ui.c.round(c, 7.0, if on { ACCENT } else if used { ACCENT.alpha(0.16) } else if hov { CARD2 } else { BG.lerp(CARD2, 0.5) });
         if used && !on {
-            ui.c.round_line(c, 6.0, ACCENT, 1.0);
+            ui.c.round_line(c, 7.0, ACCENT.alpha(0.65), 1.0);
+        } else if !on {
+            ui.c.round_line(c, 7.0, if hov { BORDER2 } else { BORDER }, 1.0);
         }
         if glyphs {
-            crate::ui::glyph::draw(ui.c, c.x + 9.0, c.y + 13.0, 18.0, style, *bit, if on { ON_ACCENT } else { TEXT2 });
+            crate::ui::glyph::draw(ui.c, c.x + 9.0, c.y + 13.0, 18.0, style, *bit, if on { ON_ACCENT } else if used { ACCENT } else { TEXT2 });
         } else {
-            ui.c.text_raw(c, label, 12.0, if on { ON_ACCENT } else { TEXT2 }, Align::Center, Weight::Semibold);
+            ui.c.text_raw(c, label, 12.0, if on { ON_ACCENT } else if used { ACCENT } else { TEXT2 }, Align::Center, Weight::Semibold);
         }
         ui.tip(c, label);
         if ui.hit(&format!("pp-b{bit}"), c) {
@@ -1249,13 +1253,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     }
     let mut drop = None;
     for (i, b) in own.iter().enumerate() {
+        let row_r = rect(x, y - 2.0, w, 38.0);
+        let hov = ui.is_hover(row_r);
+        ui.c.round(row_r, 8.0, if hov { CARD2 } else { BG.lerp(CARD, 0.55) });
+        ui.c.round_line(row_r, 8.0, if hov { BORDER2 } else { LINE }, 1.0);
         let mut t = format!("{} → {}", tr(WHENS.iter().find(|w| w.0 == b.when).map_or("", |w| w.1)), describe(b.out, &p));
         if b.with != 0 {
             let with: Vec<String> = if keys_mode { vec![src_name(b.with)] } else { chips.iter().filter(|c| b.with & c.0 != 0).map(|c| c.1.clone()).collect() };
             t += &tr(", junto com {}").replace("{}", &with.join(" + "));
         }
-        ui.c.text_fit(rect(x, y, w - 130.0, 34.0), &t, 13.0, TEXT, Align::Left, Weight::Regular);
-        if ui.button(&format!("pp-rm{i}"), rect(x + w - 120.0, y, 120.0, 32.0), "Remover", false) {
+        ui.c.text_fit(rect(x + 10.0, y, w - 142.0, 34.0), &t, 13.0, TEXT, Align::Left, Weight::Regular);
+        if ui.button(&format!("pp-rm{i}"), rect(x + w - 124.0, y + 1.0, 120.0, 32.0), "Remover", false) {
             drop = Some(b.clone());
         }
         y += 40.0;
@@ -1383,12 +1391,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
 
     // Turbo do botão escolhido: à parte das ligações, vale em todas as camadas do perfil.
     if !keys_mode {
+    ui.c.line(x, y - 8.0, x + w, y - 8.0, LINE, 1.0);
     ui.c.text_fit(rect(x, y, w, 22.0), &tr("Turbo do botão {}").replace("{}", &name), 14.0, TEXT, Align::Left, Weight::Semibold);
     y += 30.0;
     let ti = p.turbo.iter().position(|t| t.button == ed.button);
     let mut t = ti.map_or_else(|| remap::Turbo::new(ed.button), |i| p.turbo[i]);
     let before = t;
-    ui.check("pp-t-on", rect(x, y, third, 34.0), "Ligado", &mut t.on);
+    ui.switch("pp-t-on", rect(x, y, third, 34.0), "Ligado", &mut t.on);
     let speeds: Vec<String> = SPEEDS_T.iter().map(|s| tr(s)).collect();
     let mut sp = (t.speed.clamp(2, 5) - 2) as usize;
     if ui.select("pp-t-speed", rect(x + third + 8.0, y, third, 34.0), &speeds, &mut sp) {
@@ -1522,7 +1531,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
         }
         y += 44.0;
         if p.light.is_some() {
-            changed |= ui.check("pp-light-bt", rect(x, y, w.min(360.0), 34.0), "Também pelo Bluetooth", &mut p.light_bt);
+            changed |= ui.switch("pp-light-bt", rect(x, y, w.min(360.0), 34.0), "Também pelo Bluetooth", &mut p.light_bt);
             y += 44.0;
         }
         // Vibração de confirmação: ao passar para este perfil e na parada de emergência.
@@ -1561,6 +1570,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     }
 
     // Zonas mortas: valem para o perfil todo.
+    ui.c.line(x, y - 6.0, x + w, y - 6.0, LINE, 1.0);
     ui.title(rect(x, y + 4.0, w, 22.0), "Zona morta");
     y += 32.0;
     for i in 0..4 {
@@ -1580,7 +1590,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     // começado fora daqui (atalho, radial, combinação): os passos aparecem ao vivo do mesmo jeito.
     let live = macros::live();
     ed.rec = live.is_some();
-    ui.title(rect(x, y + 4.0, w, 22.0), "Macros");
+    let mtw = measure("Macros", 15.0, Weight::Semibold, None).0;
+    ui.title(rect(x, y + 4.0, mtw + 8.0, 22.0), "Macros");
+    if ed.rec {
+        ui.badge(x + mtw + 12.0, y + 4.0, 21.0, "Gravando", REC);
+    }
     y += 32.0;
     let names: Vec<String> = p.macros.iter().map(|m| m.name.clone()).collect();
     if let Some(l) = &live {
@@ -1608,7 +1622,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     let has = ed.mac < p.macros.len();
     if let Some(l) = &live {
         let t = format!("{:02}:{:02}", l.secs / 60, l.secs % 60);
-        ui.c.text_fit(rect(x, y, 2.0 * third + 8.0, 34.0), &t, 13.0, WARN, Align::Left, Weight::Semibold);
+        ui.c.text_fit(rect(x, y, 2.0 * third + 8.0, 34.0), &t, 13.0, REC, Align::Left, Weight::Semibold);
     } else if has {
         let modes: Vec<String> = MODE_NAMES.iter().map(|s| tr(s)).collect();
         let mut mi = remap::MODES.iter().position(|x| x.0 == p.macros[ed.mac].mode).unwrap_or(0);
@@ -1643,23 +1657,27 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     let pstyle = pad.map_or(gstyle, |(f, vid)| crate::ui::glyph::Style::of(f, vid));
     let mut drop = None;
     for (i, &s) in steps.iter().enumerate() {
-        let mut tx = x;
+        let row_r = rect(x, y - 2.0, w, 38.0);
+        let hov = ui.is_hover(row_r);
+        ui.c.round(row_r, 8.0, if hov { CARD2 } else { BG.lerp(CARD, 0.55) });
+        ui.c.round_line(row_r, 8.0, if hov { BORDER2 } else { LINE }, 1.0);
+        let mut tx = x + 8.0;
         if let Step::Down(Out::Pad(b)) | Step::Up(Out::Pad(b)) = s {
-            tx += crate::ui::glyph::draw(ui.c, x, y + 17.0, 18.0, pstyle, 1 << b, TEXT2) + 8.0;
+            tx += crate::ui::glyph::draw(ui.c, tx, y + 17.0, 18.0, pstyle, 1 << b, TEXT2) + 8.0;
         }
-        ui.c.text_fit(rect(tx, y, 2.0 * third + 8.0 - 150.0 - (tx - x), 34.0), &step_text(s, &p, pad), 13.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(tx, y, (2.0 * third + 4.0 - 150.0 - (tx - x)).max(60.0), 34.0), &step_text(s, &p, pad), 13.0, TEXT, Align::Left, Weight::Regular);
         if ed.rec {
             y += 40.0;
             continue;
         }
         if let Step::Wait(ms) = s {
             let mut v = ms;
-            if ui.stepper(&format!("pp-ms{i}"), rect(x + 2.0 * third + 8.0 - 140.0, y, 140.0, 34.0), &mut v, (10, remap::MAX_WAIT), 10, "ms") {
+            if ui.stepper(&format!("pp-ms{i}"), rect(x + 2.0 * third + 4.0 - 140.0, y, 140.0, 34.0), &mut v, (10, remap::MAX_WAIT), 10, "ms") {
                 p.macros[ed.mac].steps[i] = Step::Wait(v);
                 changed = true;
             }
         }
-        if ui.button_ex(&format!("pp-mrm{i}"), rect(x + 2.0 * (third + 8.0), y, third, 32.0), "Remover", false, true) {
+        if ui.button_ex(&format!("pp-mrm{i}"), rect(x + 2.0 * (third + 8.0), y + 1.0, third - 4.0, 32.0), "Remover", false, true) {
             drop = Some(i);
         }
         y += 40.0;
@@ -1701,14 +1719,19 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
 
     // Texto rápido: sai por uma ligação (destino Texto rápido) ou pela abreviação digitada.
     y += 12.0;
+    ui.c.line(x, y - 4.0, x + w, y - 4.0, LINE, 1.0);
     ui.title(rect(x, y + 4.0, w, 22.0), "Texto rápido");
     y += 32.0;
     let mut gone = None;
     for (i, t) in p.texts.iter().enumerate() {
+        let row_r = rect(x, y - 2.0, w, 38.0);
+        let hov = ui.is_hover(row_r);
+        ui.c.round(row_r, 8.0, if hov { CARD2 } else { BG.lerp(CARD, 0.55) });
+        ui.c.round_line(row_r, 8.0, if hov { BORDER2 } else { LINE }, 1.0);
         let a = if t.abbr.is_empty() { tr("Sem abreviação") } else { t.abbr.clone() };
-        ui.c.text_fit(rect(x, y, third, 34.0), &a, 13.0, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(x + 8.0, y, third - 8.0, 34.0), &a, 13.0, if t.abbr.is_empty() { MUTED } else { ACCENT }, Align::Left, if t.abbr.is_empty() { Weight::Regular } else { Weight::Semibold });
         ui.c.text_fit(rect(x + third + 8.0, y, third, 34.0), &t.text, 13.0, TEXT, Align::Left, Weight::Regular);
-        if ui.button_ex(&format!("pp-trm{i}"), rect(x + 2.0 * (third + 8.0), y, third, 32.0), "Remover", false, true) {
+        if ui.button_ex(&format!("pp-trm{i}"), rect(x + 2.0 * (third + 8.0), y + 1.0, third - 4.0, 32.0), "Remover", false, true) {
             gone = Some(i);
         }
         y += 40.0;

@@ -17,7 +17,9 @@ pub fn card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
         let nh = crate::ui::gfx::measure(&note, 12.0, Weight::Regular, Some(at.w - 32.0)).1.ceil();
         let r = rect(at.x, at.y, at.w, 56.0 + nh);
         ui.card(r);
-        ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Esconder do jogo");
+        let bw = (measure("Não instalado", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 40.0 - bw).max(60.0), 22.0), "Esconder do jogo");
+        ui.badge(r.right() - 16.0 - bw, r.y + 11.0, 21.0, "Não instalado", MUTED);
         ui.c.text_wrap(rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, nh), &note, 12.0, TEXT2, Weight::Regular);
         return r.bottom() + 12.0;
     }
@@ -28,8 +30,14 @@ pub fn card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     let nh = crate::ui::gfx::measure(&note, 12.0, Weight::Regular, Some(at.w - 32.0)).1.ceil();
     let rows = pads.len().max(1) as f32;
     let r = rect(at.x, at.y, at.w, 98.0 + nh + rows * 42.0);
-    ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Esconder do jogo");
+    if !lg.devs.is_empty() {
+        ui.card_on(r);
+    } else {
+        ui.card(r);
+    }
+    let hbw = (measure_raw("HidHide", 11.5, Weight::Semibold) + 18.0).max(28.0);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 40.0 - hbw).max(60.0), 22.0), "Esconder do jogo");
+    ui.badge_raw(r.right() - 16.0 - hbw, r.y + 11.0, 21.0, "HidHide", OK);
     ui.c.text_wrap(rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, nh), &note, 12.0, TEXT2, Weight::Regular);
     let mut y = r.y + 48.0 + nh;
     if pads.is_empty() {
@@ -99,24 +107,42 @@ pub fn drivers(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
             (true, true) => crate::i18n::tr("Instalado").into_owned(),
             (false, _) => crate::i18n::tr("Não instalado").into_owned(),
         };
-        let t = format!("{}\n{}\n{}\n{}", k.name, state, crate::i18n::tr(&format!("No GitHub: {gh}")), crate::i18n::tr(what));
-        let h = crate::ui::gfx::measure(&t, 12.0, Weight::Regular, Some(w - bw - 8.0)).1.ceil().max(76.0);
+        let t = format!("{state}\n{}\n{}", crate::i18n::tr(&format!("No GitHub: {gh}")), crate::i18n::tr(what));
+        let h = (26.0 + crate::ui::gfx::measure(&t, 12.0, Weight::Regular, Some((w - bw - 20.0).max(80.0))).1.ceil()).max(82.0);
         (installed, mine, latest, t, h)
     }).collect();
-    let wh = if warn { crate::ui::gfx::measure(&warn_text, 12.0, Weight::Regular, Some(w)).1.ceil() + 54.0 } else { 0.0 };
-    let r = rect(at.x, at.y, at.w, 52.0 + rows.iter().map(|row| row.4 + 12.0).sum::<f32>() + wh);
+    let warn_th = if warn { crate::ui::gfx::measure(&warn_text, 12.0, Weight::Regular, Some((w - 20.0).max(80.0))).1.ceil() } else { 0.0 };
+    let wh = if warn { warn_th + 70.0 } else { 0.0 };
+    let r = rect(at.x, at.y, at.w, 54.0 + rows.iter().map(|row| row.4 + 16.0).sum::<f32>() + wh);
     ui.card(r);
     ui.title(rect(r.x + 16.0, r.y + 12.0, w, 22.0), "Drivers");
     let mut y = r.y + 44.0;
     for ((k, _), (installed, mine, latest, t, h)) in kits.iter().zip(rows) {
         let k: &'static Kit = k;
-        ui.c.text_wrap(rect(r.x + 16.0, y, w - bw - 8.0, h), &t, 12.0, TEXT2, Weight::Regular);
-        let bx = r.right() - 16.0 - bw;
-        let id = k.name.to_ascii_lowercase();
+        let sub_r = rect(r.x + 12.0, y, w + 8.0, h + 6.0);
+        ui.c.round(sub_r, 9.0, BG.lerp(CARD, 0.55));
+        ui.c.round_line(sub_r, 9.0, LINE, 1.0);
+        let text_w = (w - bw - 20.0).max(80.0);
         let update = matches!(&latest, Some(Some(v)) if !mine.is_empty() && nefarius::newer(v, &mine));
+        let (st_lbl, st_col) = if !installed {
+            ("Não instalado", MUTED)
+        } else if update {
+            ("Atualizar", WARN)
+        } else {
+            ("Instalado", OK)
+        };
+        let nw = measure_raw(k.name, 13.5, Weight::Semibold);
+        ui.c.text_raw(rect(r.x + 20.0, y + 6.0, nw + 6.0, 20.0), k.name, 13.5, TEXT, Align::Left, Weight::Semibold);
+        let sbw = (measure(st_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        if r.x + 20.0 + nw + 10.0 + sbw <= r.x + 20.0 + text_w {
+            ui.badge(r.x + 20.0 + nw + 10.0, y + 6.0, 19.0, st_lbl, st_col);
+        }
+        ui.c.text_wrap(rect(r.x + 20.0, y + 28.0, text_w, h - 24.0), &t, 12.0, TEXT2, Weight::Regular);
+        let bx = r.right() - 20.0 - bw;
+        let id = k.name.to_ascii_lowercase();
         let action = if !installed { Some("Instalar") } else if update { Some("Atualizar") } else { None };
         if let Some(a) = action {
-            if ui.button_ex(&format!("drv-inst-{id}"), rect(bx, y, bw, 34.0), a, true, !busy) {
+            if ui.button_ex(&format!("drv-inst-{id}"), rect(bx, y + 6.0, bw, 34.0), a, true, !busy) {
                 let body = if k.name == nefarius::HIDHIDE.name {
                     "O Prisma baixa o instalador oficial do GitHub da Nefarius, confere a assinatura e abre o instalador. O Windows pede permissão de administrador e pode pedir para reiniciar. Se foi o Prisma que instalou o HidHide, ele sai junto na desinstalação do Prisma."
                 } else {
@@ -129,7 +155,7 @@ pub fn drivers(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
         if ui.answered(&format!("drv-inst-{id}")) {
             run_install(k);
         }
-        if installed && ui.button_ex(&format!("drv-rm-{id}"), rect(bx, y + 42.0, bw, 34.0), "Desinstalar", false, !busy) {
+        if installed && ui.button_ex(&format!("drv-rm-{id}"), rect(bx, y + 46.0, bw, 34.0), "Desinstalar", false, !busy) {
             ui.ask(&format!("drv-rm-{id}"), &format!("Desinstalar o {}?", k.name), "O Prisma abre o desinstalador oficial do driver. O Windows pede permissão de administrador e pode pedir para reiniciar. Sem o HidHide, o jogo volta a ver os controles físicos; sem o ViGEmBus, a ponte e os controles de quem assiste param de funcionar.");
         }
         if ui.answered(&format!("drv-rm-{id}")) {
@@ -148,12 +174,14 @@ pub fn drivers(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
                 })
             });
         }
-        y += h + 12.0;
+        y += h + 16.0;
     }
     if warn {
-        let th = wh - 54.0;
-        ui.c.text_wrap(rect(r.x + 16.0, y, w, th), &warn_text, 12.0, WARN, Weight::Regular);
-        if ui.button_ex("drv-fix-hidhide", rect(r.x + 16.0, y + th + 8.0, w, 34.0), "Reparar o HidHide", true, !busy) {
+        let box_r = rect(r.x + 16.0, y, w, warn_th + 16.0);
+        ui.c.round(box_r, 9.0, WARN.alpha(0.10));
+        ui.c.round_line(box_r, 9.0, WARN.alpha(0.45), 1.0);
+        ui.c.text_wrap(rect(box_r.x + 10.0, box_r.y + 8.0, w - 20.0, warn_th + 2.0), &warn_text, 12.0, WARN, Weight::Regular);
+        if ui.button_ex("drv-fix-hidhide", rect(r.x + 16.0, box_r.bottom() + 8.0, w, 34.0), "Reparar o HidHide", true, !busy) {
             ui.ask("drv-fix-hidhide", "Reparar o HidHide?", "O Prisma baixa a versão mais nova do instalador oficial e abre o instalador, que tira a versão atual e instala de novo. O Windows pede permissão de administrador e pode pedir para reiniciar; depois do reinício, abra o instalador de novo se ele pedir.");
         }
         if ui.answered("drv-fix-hidhide") {

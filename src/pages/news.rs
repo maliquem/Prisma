@@ -36,7 +36,7 @@ pub fn has_news(from: &str) -> bool {
 }
 
 enum Kind {
-    Version,
+    Version(&'static str, bool, f32),
     Item,
 }
 
@@ -70,7 +70,9 @@ fn build(en: bool, w: f32, from: Option<String>) -> Layout {
     let mut y = 0.0;
     for (i, (v, items)) in list.iter().enumerate() {
         y += if i == 0 { 0.0 } else { 22.0 };
-        add(&mut out, &mut y, Kind::Version, &crate::i18n::tr(&format!("Versão {v}")), 19.0, w, 10.0);
+        let label = crate::i18n::tr(&format!("Versão {v}"));
+        let tw = measure_raw(&label, 19.0, Weight::Regular);
+        add(&mut out, &mut y, Kind::Version(v, i == 0, tw), &label, 19.0, w, 10.0);
         for (item_en, item_pt) in items {
             add(&mut out, &mut y, Kind::Item, if en { item_en } else { item_pt }, 14.0, w - 18.0, 8.0);
         }
@@ -85,7 +87,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         None => "O que mudou em cada versão".to_string(),
     };
     header_room(ui, a, "Novidades", &sub, 400.0);
-    if ui.button("news-ok", rect(a.right() - 148.0, 30.0, 120.0, 36.0), "Continuar", true) {
+    if ui.button_prism("news-ok", rect(a.right() - 148.0, 30.0, 120.0, 36.0), "Continuar", true) {
         app.page = Page::Monitor;
         app.news_from = None;
         app.news = None;
@@ -96,8 +98,24 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.news_from = None;
         ui.reset_scroll("news");
     }
-    let top = 88.0;
-    let body = rect(a.x + 28.0, top, (a.w - 56.0).min(MAX_W), a.h - top - 20.0);
+    let cur_ver = current();
+    let body_w = (a.w - 56.0).min(MAX_W + 40.0);
+    let hero = rect(a.x + 28.0, 88.0, body_w, 64.0);
+    ui.card_hero(hero);
+    ui.c.prism_logo(hero.x + 16.0, hero.y + 16.0, 32.0);
+    let ver_tag = format!("v{cur_ver}");
+    let vbw = (measure_raw(&ver_tag, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    let nbw = (measure("Novidades", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    let htw = (hero.w - 88.0 - vbw - nbw - 16.0).max(120.0);
+    ui.c.text_fit_raw(rect(hero.x + 60.0, hero.y + 12.0, htw, 22.0), &format!("Prisma {cur_ver}"), 16.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(hero.x + 60.0, hero.y + 35.0, htw, 19.0), &sub, 12.5, TEXT2, Align::Left, Weight::Regular);
+    let vbx = hero.right() - 16.0 - vbw;
+    ui.badge_raw(vbx, hero.y + 21.0, 22.0, &ver_tag, ACCENT);
+    ui.badge(vbx - 8.0 - nbw, hero.y + 21.0, 22.0, "Novidades", VIOLET);
+
+    let body_card = rect(a.x + 28.0, hero.bottom() + 12.0, body_w, (a.h - hero.bottom() - 32.0).max(120.0));
+    ui.card(body_card);
+    let body = body_card.inset_xy(20.0, 14.0);
     let en = crate::i18n::is_english();
     let n = match app.news.take() {
         Some(n) if n.en == en && n.w == body.w && n.from == app.news_from => n,
@@ -105,13 +123,22 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     };
     ui.begin_scroll("news", body, n.height);
     let seen = ui.scroll_y();
+    let use_bw = (measure("Em uso", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
     for b in n.blocks.iter().filter(|b| b.y + b.h >= seen && b.y <= seen + body.h) {
         let Some(l) = &b.layout else { continue };
         let y = body.y + b.y;
         match b.kind {
-            Kind::Version => ui.c.draw_layout(l, body.x, y, ACCENT),
+            Kind::Version(v, first, tw) => {
+                if !first {
+                    ui.c.line(body.x, y - 10.0, body.right() - 16.0, y - 10.0, LINE, 1.0);
+                }
+                ui.c.draw_layout(l, body.x, y, ACCENT);
+                if cur_ver == v && body.x + tw + 12.0 + use_bw <= body.right() - 16.0 {
+                    ui.badge(body.x + tw + 12.0, y + 3.0, 21.0, "Em uso", OK);
+                }
+            }
             Kind::Item => {
-                ui.c.circle(body.x + 6.0, y + 10.0, 2.5, MUTED);
+                ui.c.circle(body.x + 6.0, y + 10.0, 2.5, ACCENT.alpha(0.85));
                 ui.c.draw_layout(l, body.x + 18.0, y, TEXT2);
             }
         }
