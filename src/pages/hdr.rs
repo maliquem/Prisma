@@ -28,11 +28,49 @@ fn row(ui: &Ui, r: Rect, y: f32, label: &str, value: &str, color: Color) {
 }
 
 fn screen_card(ui: &Ui, r: Rect, s: &Screen) {
-    ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Tela");
+    ui.card_hero(r);
+    let mut bx = r.right() - 16.0;
+    if s.overridden {
+        let ew = (crate::ui::gfx::measure_raw("EDID", 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - ew > r.x + 80.0 {
+            bx -= ew;
+            ui.badge_raw(bx, r.y + 11.0, 22.0, "EDID", WARN);
+            bx -= 6.0;
+        }
+    }
+    if let Some(p) = &s.profile {
+        let pt = format!("{} nits", nits(p.light.peak));
+        let pw = (crate::ui::gfx::measure_raw(&pt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - pw > r.x + 80.0 {
+            bx -= pw;
+            ui.badge_raw(bx, r.y + 11.0, 22.0, &pt, ACCENT);
+            bx -= 6.0;
+        }
+    } else if s.mode == 2 && s.sdr_white > 0.0 {
+        let st = format!("{} nits", nits(s.sdr_white));
+        let sw = (crate::ui::gfx::measure_raw(&st, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - sw > r.x + 80.0 {
+            bx -= sw;
+            ui.badge_raw(bx, r.y + 11.0, 22.0, &st, ACCENT);
+            bx -= 6.0;
+        }
+    }
+    let (hdr_lbl, hdr_col) = match s.mode {
+        2 => ("HDR ligado", OK),
+        1 => ("HDR desligado", MUTED),
+        _ if s.hdr_support => ("HDR desligado", MUTED),
+        _ => ("Sem suporte a HDR", WARN),
+    };
+    let hw = (crate::ui::gfx::measure_raw(&crate::i18n::tr(hdr_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if bx - hw > r.x + 80.0 {
+        bx -= hw;
+        ui.badge(bx, r.y + 11.0, 22.0, hdr_lbl, hdr_col);
+        bx -= 6.0;
+    }
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (bx - (r.x + 16.0) - 8.0).max(50.0), 22.0), "Tela");
     let y = r.y + 42.0;
     let (mode, color) = match s.mode {
-        2 => ("HDR ligado", ACCENT),
+        2 => ("HDR ligado", OK),
         1 => ("HDR desligado, cor ampla", TEXT),
         _ if s.hdr_support => ("HDR desligado", TEXT),
         _ => ("Sem suporte a HDR", MUTED),
@@ -52,8 +90,31 @@ fn close(a: [[f32; 2]; 3], b: [[f32; 2]; 3]) -> bool {
 }
 
 fn profile_card(ui: &Ui, r: Rect, s: &Screen) {
-    ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Perfil de calibração");
+    if s.profile.is_some() {
+        ui.card_on(r);
+    } else {
+        ui.card(r);
+    }
+    let mut bx = r.right() - 16.0;
+    let edid = s.hardware.as_ref().or(s.active.as_ref());
+    if let Some(p) = &s.profile {
+        if edid.is_some_and(|e| !close(p.primaries, e.primaries)) {
+            let aw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Atenção"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx - aw > r.x + 150.0 {
+                bx -= aw;
+                ui.badge(bx, r.y + 11.0, 22.0, "Atenção", WARN);
+                bx -= 6.0;
+            }
+        }
+        let pt = format!("{} nits", nits(p.light.peak));
+        let pw = (crate::ui::gfx::measure_raw(&pt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - pw > r.x + 150.0 {
+            bx -= pw;
+            ui.badge_raw(bx, r.y + 11.0, 22.0, &pt, ACCENT);
+            bx -= 6.0;
+        }
+    }
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (bx - (r.x + 16.0) - 8.0).max(80.0), 22.0), "Perfil de calibração");
     let y = r.y + 42.0;
     let Some(p) = &s.profile else {
         ui.c.text_wrap(rect(r.x + 16.0, y + 4.0, r.w - 32.0, 44.0), "Nenhum perfil de calibração ativo nesta tela.", 13.0, MUTED, Weight::Regular);
@@ -68,7 +129,6 @@ fn profile_card(ui: &Ui, r: Rect, s: &Screen) {
     };
     row(ui, r, y + ROW * 2.0, "Saturação", &sat.0, sat.1);
     row(ui, r, y + ROW * 3.0, "Curva", if p.neutral_curve { "Neutra" } else { "Corrigida" }, TEXT);
-    let edid = s.hardware.as_ref().or(s.active.as_ref());
     let (text, color) = match edid {
         Some(e) if close(p.primaries, e.primaries) => ("Conferem com a tela", TEXT),
         Some(_) => ("Não conferem com a tela", WARN),
@@ -227,7 +287,14 @@ fn start(app: &App, s: &Screen) {
 
 fn start_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
     ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Calibração própria");
+    let (st_lbl, st_col) = if s.mode == 2 { ("HDR ligado", OK) } else { ("HDR desligado", WARN) };
+    let sbw = (crate::ui::gfx::measure_raw(&crate::i18n::tr(st_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    let title_w = (r.w - 32.0 - sbw - 10.0).max(120.0);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, title_w, 22.0), "Calibração própria");
+    let tx_end = r.x + 16.0 + crate::ui::gfx::measure("Calibração própria", 15.0, Weight::Semibold, None).0 + 10.0;
+    if tx_end + sbw <= r.right() - 16.0 {
+        ui.badge(tx_end, r.y + 11.0, 22.0, st_lbl, st_col);
+    }
     let text = "Você ajusta os padrões a olho e o Prisma grava o resultado como perfil de HDR. Antes de começar, deixe a TV no modo de imagem em que você joga, desligue o mapeamento dinâmico (use HGIG se houver), desligue a luz noturna do Windows e deixe a sala como quando você joga. Leva cerca de 5 minutos e abre em tela cheia.";
     ui.c.text_wrap(rect(r.x + 16.0, r.y + 42.0, r.w - 32.0, 62.0), text, 13.0, TEXT2, Weight::Regular);
     let y = r.y + 110.0;
@@ -238,7 +305,7 @@ fn start_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
         app.hdr_mode = sel;
     }
     if s.mode == 2 {
-        if ui.button("hdr-start", rect(r.right() - 216.0, y, 200.0, 36.0), "Começar calibração", true) {
+        if ui.button_prism("hdr-start", rect(r.right() - 216.0, y, 200.0, 36.0), "Começar calibração", true) {
             start(app, s);
         }
     } else {
@@ -251,7 +318,7 @@ fn review_row(ui: &Ui, r: Rect, y: f32, label: &str, value: f32) {
 }
 
 fn review_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen, m: Measured) {
-    ui.card(r);
+    ui.card_hero(r);
     ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Resultado da calibração");
     let half = rect(r.x, r.y, r.w / 2.0, r.h);
     let side = rect(r.x + r.w / 2.0, r.y, r.w / 2.0, r.h);
@@ -279,7 +346,7 @@ fn review_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen, m: Measured) {
     if !honest {
         let text = "A forma não sumiu antes de 4000 nits: a TV está suavizando em vez de cortar, e o resultado não é confiável. Desligue o mapeamento dinâmico ou use HGIG e repita.";
         ui.c.text_wrap(rect(r.x + 16.0, by - 8.0, r.w - 148.0, 44.0), text, 13.0, WARN, Weight::Regular);
-    } else if ui.button("hdr-save", rect(r.right() - 340.0, by, 200.0, 36.0), "Salvar e ativar", true) {
+    } else if ui.button_prism("hdr-save", rect(r.right() - 340.0, by, 200.0, 36.0), "Salvar e ativar", true) {
         let e = s.hardware.as_ref().or(s.active.as_ref());
         let spec = Spec {
             file: hdrcal::file_name(MODES[app.hdr_mode].1),
@@ -302,12 +369,20 @@ fn saved_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen, list: &[HdrProfil
     let mut pick = None;
     for (i, p) in list.iter().enumerate() {
         let x = r.x + 16.0;
-        ui.c.text(rect(x, y, 170.0, 36.0), &p.mode, 13.0, TEXT, Align::Left, Weight::Regular);
+        let is_active = p.file.eq_ignore_ascii_case(active);
+        let row_r = rect(r.x + 10.0, y, r.w - 20.0, 34.0);
+        if is_active {
+            ui.card_on(row_r);
+        } else if ui.is_hover(row_r) {
+            ui.c.round(row_r, 8.0, CARD2);
+        }
+        ui.c.text(rect(x, y, 170.0, 34.0), &p.mode, 13.0, TEXT, Align::Left, Weight::Regular);
         let text = format!("Pico {} · Tela cheia {} · Preto {}", nits(p.peak), nits(p.full), nits(p.black));
-        ui.c.text(rect(x + 170.0, y, r.w - 330.0, 36.0), &text, 13.0, TEXT2, Align::Left, Weight::Regular);
-        if p.file.eq_ignore_ascii_case(active) {
-            ui.c.text(rect(r.right() - 124.0, y, 108.0, 36.0), "Ativo", 13.0, ACCENT, Align::Center, Weight::Regular);
-        } else if ui.button(&format!("hdr-use{i}"), rect(r.right() - 124.0, y + 2.0, 108.0, 32.0), "Ativar", false) {
+        ui.c.text(rect(x + 170.0, y, r.w - 330.0, 34.0), &text, 13.0, TEXT2, Align::Left, Weight::Regular);
+        if is_active {
+            let bw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Ativo"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+            ui.badge(r.right() - 16.0 - bw, y + 6.0, 22.0, "Ativo", OK);
+        } else if ui.button(&format!("hdr-use{i}"), rect(r.right() - 124.0, y + 1.0, 108.0, 32.0), "Ativar", false) {
             pick = Some(p.file.clone());
         }
         y += 38.0;
@@ -454,7 +529,45 @@ pub(super) fn mode_options(native: u8, current: u8) -> Vec<(u8, &'static str)> {
 
 fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
     ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 150.0, 22.0), "HDR do jogo");
+    let mut bx = r.right() - 134.0;
+    if !autohdr::global_on() {
+        let bw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("HDR desligado"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - bw > r.x + 140.0 {
+            bx -= bw;
+            ui.badge(bx, r.y + 11.0, 22.0, "HDR desligado", WARN);
+            bx -= 6.0;
+        }
+    }
+    if let Some(i) = chosen(app) {
+        let g = &app.cfg.hdr_games[i];
+        let (ac, _) = game_facts(&g.path);
+        if ac {
+            let aw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Anti-cheat"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx - aw > r.x + 140.0 {
+                bx -= aw;
+                ui.badge(bx, r.y + 11.0, 22.0, "Anti-cheat", WARN);
+                bx -= 6.0;
+            }
+        }
+        if g.mode == autohdr::PRISMA {
+            let pw = (crate::ui::gfx::measure_raw("Prisma HDR", 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx - pw > r.x + 140.0 {
+                bx -= pw;
+                ui.badge_raw(bx, r.y + 11.0, 22.0, "Prisma HDR", VIOLET);
+                bx -= 6.0;
+            }
+        }
+        if let Some(sc) = g.scan.filter(|sc| sc.mode != 0) {
+            let st = format!("{} nits", nits(sc.peak));
+            let sw = (crate::ui::gfx::measure_raw(&st, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx - sw > r.x + 140.0 {
+                bx -= sw;
+                ui.badge_raw(bx, r.y + 11.0, 22.0, &st, ACCENT);
+                bx -= 6.0;
+            }
+        }
+    }
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (bx - (r.x + 16.0) - 8.0).max(100.0), 22.0), "HDR do jogo");
     picker::add_button(ui, app, rect(r.right() - 124.0, r.y + 8.0, 108.0, 32.0), Pick::HdrGame);
     let (text, color) = if autohdr::global_on() {
         ("Um HDR por jogo. Vale a partir da próxima vez que o jogo abrir.", TEXT2)
@@ -526,7 +639,13 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
                 p.y + 44.0
             };
             let mut off = g.ac_off;
-            if ui.check(&format!("hdr-ac{i}"), rect(p.x, at, p.w, 36.0), "Abro sem o anti-cheat (offline, mods); com ele rodando, o Prisma não entra", &mut off) {
+            let ac_lbl = "Abro sem o anti-cheat (offline, mods); com ele rodando, o Prisma não entra";
+            let ac_hit = if crate::ui::gfx::measure(ac_lbl, 13.5, Weight::Regular, None).0 + 52.0 <= p.w {
+                ui.switch(&format!("hdr-ac{i}"), rect(p.x, at, p.w, 36.0), ac_lbl, &mut off)
+            } else {
+                ui.check(&format!("hdr-ac{i}"), rect(p.x, at, p.w, 36.0), ac_lbl, &mut off)
+            };
+            if ac_hit {
                 ac = Some((i, off));
             }
             if !g.ac_off {

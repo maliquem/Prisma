@@ -123,13 +123,28 @@ fn default_label(s: &Setting, v: Option<Value>) -> String {
 /// Uma linha: nome com a explicação ao passar o mouse e o controle. Devolve a mudança pedida.
 fn row(ui: &mut Ui, s: &Setting, v: Option<Value>, r: Rect) -> Option<Option<u32>> {
     let mine = v.is_some_and(|v| v.mine);
+    let rr = r.inset_xy(6.0, 2.0);
+    if ui.is_hover(rr) {
+        ui.card_on(rr);
+    } else if mine {
+        ui.c.round(rr, 8.0, CARD2.alpha(0.6));
+        ui.c.round_line(rr, 8.0, ACCENT.alpha(0.35), 1.0);
+    }
     if mine {
         ui.c.round(rect(r.x + 14.0, r.y + r.h / 2.0 - 4.0, 8.0, 8.0), 4.0, ACCENT);
     }
-    let name = rect(r.x + 30.0, r.y, r.w - CTL_W - 56.0, r.h);
+    let ctl = rect(r.right() - CTL_W - 14.0, r.y + 6.0, CTL_W, r.h - 12.0);
+    let mut name_w = r.w - CTL_W - 56.0;
+    if mine {
+        let bw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Personalizado"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if name_w - bw - 12.0 > 180.0 {
+            ui.badge(ctl.x - 10.0 - bw, r.y + (r.h - 20.0) / 2.0, 20.0, "Personalizado", ACCENT);
+            name_w -= bw + 12.0;
+        }
+    }
+    let name = rect(r.x + 30.0, r.y, name_w, r.h);
     ui.c.text_fit(name, s.name, 14.0, TEXT, Align::Left, Weight::Regular);
     ui.tip(name, s.tip);
-    let ctl = rect(r.right() - CTL_W - 14.0, r.y + 6.0, CTL_W, r.h - 12.0);
     let key = format!("nv-{:08x}", s.id);
     match &s.kind {
         Kind::List(list) => {
@@ -188,7 +203,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     let ver = drs::driver_version().unwrap_or(0);
     let ver = format!("{}{}{:02}", ver / 100, crate::i18n::comma(), ver % 100);
-    header_room(ui, a, "Driver NVIDIA", &format!("Driver {ver}. As mudanças valem na próxima vez que o jogo abrir."), 200.0);
+    header_room(ui, a, "Driver NVIDIA", &format!("Driver {ver}. As mudanças valem na próxima vez que o jogo abrir."), 330.0);
+    let drv_badge = format!("Driver {ver}");
+    let drv_w = (crate::ui::gfx::measure_raw(&drv_badge, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    ui.badge_raw(a.right() - 28.0 - 160.0 - 10.0 - drv_w, 37.0, 22.0, &drv_badge, OK);
     if ui.button("nv-bk", rect(a.right() - 28.0 - 160.0, 30.0, 160.0, 36.0), "Backups", false) {
         st.backups = drs::backups();
         if st.backups.is_empty() {
@@ -245,6 +263,38 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     if st.snap.as_ref().is_none_or(|s| s.0 != who || s.1 != ids) {
         st.snap = drs::snapshot(&who, &ids).map(|s| (who.clone(), ids.clone(), s));
     }
+    if st.nv_reg.is_none() {
+        st.nv_reg = Some(shadercache::find_nvidia_display_reg());
+    }
+    let custom_drs = st.snap.as_ref().map_or(0, |(_, _, snap)| snap.values.iter().flatten().filter(|v| v.mine).count());
+    let vrr_cur = st.nv_reg.as_ref().and_then(|o| o.as_ref()).and_then(|r| r.vrr_frame_split);
+    let vrr_lfc = vrr_cur == Some(VRR_SPLIT_LOWEST_LFC);
+    let vrr_custom = vrr_cur.is_some_and(|v| v != VRR_SPLIT_DEFAULT);
+    let total_custom = custom_drs + usize::from(who == Profile::Global && vrr_custom);
+    let mut px = if own { x + 622.0 } else { x + 464.0 };
+    let max_px = a.right() - 28.0;
+    let (prof_lbl, prof_col) = match (&who, &st.snap) {
+        (Profile::Global, _) => ("Global", ACCENT),
+        (_, Some((_, _, s))) if !s.name.is_empty() => ("Ativo", OK),
+        _ => ("Padrão", MUTED),
+    };
+    let pbw = (crate::ui::gfx::measure_raw(&crate::i18n::tr(prof_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if px + pbw <= max_px {
+        px += ui.badge(px, 99.0, 22.0, prof_lbl, prof_col) + 6.0;
+    }
+    if total_custom > 0 {
+        let mod_lbl = format!("{} · {total_custom}", crate::i18n::tr("Personalizado"));
+        let mbw = (crate::ui::gfx::measure_raw(&mod_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if px + mbw <= max_px {
+            px += ui.badge_raw(px, 99.0, 22.0, &mod_lbl, ACCENT) + 6.0;
+        }
+    }
+    if who == Profile::Global && vrr_lfc {
+        let lbw = (crate::ui::gfx::measure_raw("LFC", 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if px + lbw <= max_px {
+            ui.badge_raw(px, 99.0, 22.0, "LFC", VIOLET);
+        }
+    }
     let about = match (&who, &st.snap) {
         (Profile::Global, _) => "Vale para todos os jogos, menos o que o perfil de cada jogo troca.".to_string(),
         (_, Some((_, _, s))) if !s.name.is_empty() => format!("Perfil no driver: {}", s.name),
@@ -257,9 +307,6 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     ui.card(card);
     let group = nvset::GROUPS[st.tab.min(nvset::GROUPS.len() - 1)].1;
     let rows: Vec<&Setting> = shown(&who, group).collect();
-    if st.nv_reg.is_none() {
-        st.nv_reg = Some(shadercache::find_nvidia_display_reg());
-    }
     let show_vrr = st.tab == 0 && who == Profile::Global && st.nv_reg.as_ref().and_then(|o| o.as_ref()).is_some();
     let total_rows = rows.len() + usize::from(show_vrr);
     let mut change = None;
@@ -282,16 +329,31 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
             let r = rect(inner.x, inner.y + rows.len() as f32 * ROW, inner.w, ROW);
             let cur = reg_info.vrr_frame_split;
             let custom = cur.is_some_and(|v| v != VRR_SPLIT_DEFAULT);
-            if custom {
-                ui.c.round(rect(r.x + 14.0, r.y + r.h / 2.0 - 4.0, 8.0, 8.0), 4.0, ACCENT);
+            let rr = r.inset_xy(6.0, 2.0);
+            if ui.is_hover(rr) {
+                ui.card_on(rr);
+            } else if custom {
+                ui.c.round(rr, 8.0, VIOLET.alpha(0.08));
+                ui.c.round_line(rr, 8.0, VIOLET.alpha(0.40), 1.0);
             }
-            let name = rect(r.x + 30.0, r.y, r.w - CTL_W - 56.0, r.h);
+            if custom {
+                ui.c.round(rect(r.x + 14.0, r.y + r.h / 2.0 - 4.0, 8.0, 8.0), 4.0, VIOLET);
+            }
+            let ctl = rect(r.right() - CTL_W - 14.0, r.y + 6.0, CTL_W, r.h - 12.0);
+            let mut name_w = r.w - CTL_W - 56.0;
+            if custom {
+                let lbw = (crate::ui::gfx::measure_raw("LFC", 11.5, Weight::Semibold) + 18.0).max(28.0);
+                if name_w - lbw - 12.0 > 180.0 {
+                    ui.badge_raw(ctl.x - 10.0 - lbw, r.y + (r.h - 20.0) / 2.0, 20.0, "LFC", VIOLET);
+                    name_w -= lbw + 12.0;
+                }
+            }
+            let name = rect(r.x + 30.0, r.y, name_w, r.h);
             ui.c.text_fit(name, "Multiplicador LFC do G-SYNC (OLED/VRR)", 14.0, TEXT, Align::Left, Weight::Regular);
             ui.tip(
                 name,
                 "Controla quando o LFC dobra quadros no G-SYNC (vrrFrameSplitBehavior). Menor multiplicador reduz cintilação em OLED perto de 60 FPS. Pede administrador e reinício; reversível no Diário do Diagnóstico.",
             );
-            let ctl = rect(r.right() - CTL_W - 14.0, r.y + 6.0, CTL_W, r.h - 12.0);
             let mut opts = vec![
                 "Padrão (NVIDIA)".to_string(),
                 "Menor multiplicador LFC (anti-cintilação)".to_string(),

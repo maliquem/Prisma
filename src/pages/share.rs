@@ -533,6 +533,15 @@ fn row(ui: &mut Ui, x: f32, y: f32, w: f32, label: &str, ctl_w: f32) -> Rect {
     rect(x + w - ctl_w, y, ctl_w, 36.0)
 }
 
+/// Interruptor moderno quando o rótulo cabe em `r.w` sem cortar; senão caixa de marcar.
+fn switch_fit(ui: &mut Ui, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
+    if crate::ui::gfx::measure(label, 13.5, Weight::Regular, None).0 + 52.0 <= r.w {
+        ui.switch(key, r, label, val)
+    } else {
+        ui.check(key, r, label, val)
+    }
+}
+
 /// Linha de abas sob o título. Com alguém conectado, aparece a aba Conectados, com quantos são.
 fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize, present: usize, files_badge: usize) {
     let mut names: Vec<String> = TABS.iter().map(|n| crate::i18n::tr(n).into_owned()).collect();
@@ -552,10 +561,19 @@ fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize, present: usize, files_badg
 #[allow(clippy::too_many_arguments)]
 fn room_tab(ui: &mut Ui, app: &mut App, present: &[stream::host::Present], x: f32, top: f32, w: f32, h: f32) {
     let c = rect(x, top, w, h);
-    ui.card(c);
+    if !present.is_empty() {
+        ui.card_hero(c);
+    } else {
+        ui.card(c);
+    }
     let ix = c.x + 16.0;
     let iw = c.w - 32.0;
-    ui.title(rect(ix, c.y + 12.0, iw, 22.0), "Conectados agora");
+    let cnt_lbl = format!("{} ({})", crate::i18n::tr("Conectado"), present.len());
+    let cnt_w = (crate::ui::gfx::measure_raw(&cnt_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if !present.is_empty() {
+        ui.badge_raw(c.right() - 16.0 - cnt_w, c.y + 11.0, 22.0, &cnt_lbl, OK);
+    }
+    ui.title(rect(ix, c.y + 12.0, (iw - cnt_w - 10.0).max(100.0), 22.0), "Conectados agora");
     let mut y = c.y + 44.0;
     let devices = stream::device_rows();
     const ROW: f32 = 64.0;
@@ -571,7 +589,11 @@ fn room_tab(ui: &mut Ui, app: &mut App, present: &[stream::host::Present], x: f3
     ui.begin_scroll("sh-room", list, content);
     for (i, p) in present.iter().enumerate() {
         let row = rect(ix, y, iw, ROW - 8.0);
-        ui.c.round(row, 8.0, CARD2);
+        if ui.is_hover(row) {
+            ui.card_on(row);
+        } else {
+            ui.c.round(row, 8.0, CARD2);
+        }
         let px = row.x + 12.0;
         let right = row.right() - 12.0;
         let ban_r = rect(right - btn, row.y + 12.0, btn, 32.0);
@@ -650,22 +672,22 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
     // ---------- Barra superior (estado, ligar/desligar, destino e botões de adicionar) ----------
     let bar_h = 124.0;
     let bar = rect(x, top, w, bar_h);
-    ui.card(bar);
+    if snap.active {
+        ui.card_hero(bar);
+    } else {
+        ui.card(bar);
+    }
     let bx = bar.x + 14.0;
     let bw = bar.w - 28.0;
     let r1y = bar.y + 10.0;
 
     let remote_online = snap.peers.iter().filter(|p| p.id != "local" && p.online).count();
-    let status_text = if snap.in_session {
-        if remote_online > 0 {
-            crate::i18n::tr("Sessão de tela · {} PC(s)").replace("{}", &remote_online.to_string())
-        } else {
-            crate::i18n::tr("Sessão de tela").into_owned()
-        }
+    let (st_lbl, st_col) = if snap.in_session {
+        ("Conectado", OK)
     } else if snap.active {
-        crate::i18n::tr("Online · {} PC(s)").replace("{}", &remote_online.to_string())
+        ("Online", OK)
     } else {
-        crate::i18n::tr("Desligado").into_owned()
+        ("Desligado", MUTED)
     };
     let toggle_lbl = if snap.manual_active || (snap.active && !snap.in_session) { "Desligar" } else { "Ligar arquivos" };
     let toggle_w = bw_f(toggle_lbl);
@@ -676,19 +698,23 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
     let add_dir_r = rect(right_end - add_dir_w, r1y, add_dir_w, 32.0);
     let add_file_r = rect(add_dir_r.x - 8.0 - add_file_w, r1y, add_file_w, 32.0);
     let max_left = (add_file_r.x - bx - 12.0).max(160.0);
-    let st_text_w = crate::ui::gfx::measure(&status_text, 13.5, Weight::Semibold, None).0 + 18.0;
-    let toggle_r = rect((bx + st_text_w + 10.0).min(bx + max_left - toggle_w), r1y, toggle_w, 32.0);
-    let st_w = (toggle_r.x - bx - 8.0).max(80.0);
 
-    ui.c.round(rect(bx, r1y + 12.0, 8.0, 8.0), 4.0, if snap.active { ACCENT } else { MUTED });
-    ui.c.text_fit_raw(
-        rect(bx + 14.0, r1y + 5.0, st_w - 14.0, 22.0),
-        &status_text,
-        13.5,
-        if snap.active { ACCENT } else { MUTED },
-        Align::Left,
-        Weight::Semibold,
-    );
+    let mut px_f = bx;
+    let st_bw = (crate::ui::gfx::measure_raw(&crate::i18n::tr(st_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if px_f + st_bw <= bx + max_left - toggle_w - 8.0 {
+        px_f += ui.badge(px_f, r1y + 5.0, 22.0, st_lbl, st_col) + 6.0;
+    } else {
+        ui.c.round(rect(px_f, r1y + 12.0, 8.0, 8.0), 4.0, st_col);
+        px_f += 14.0;
+    }
+    if snap.active && remote_online > 0 {
+        let pc_lbl = format!("{remote_online} PC(s)");
+        let pc_bw = (crate::ui::gfx::measure_raw(&pc_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if px_f + pc_bw <= bx + max_left - toggle_w - 8.0 {
+            px_f += ui.badge_raw(px_f, r1y + 5.0, 22.0, &pc_lbl, ACCENT) + 6.0;
+        }
+    }
+    let toggle_r = rect((px_f + 4.0).min(bx + max_left - toggle_w), r1y, toggle_w, 32.0);
     if !snap.in_session {
         if ui.button("sh-f-toggle", toggle_r, toggle_lbl, !snap.active) {
             if let Some(tf) = &mut st.test_files {
@@ -727,7 +753,7 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
 
     let r3y = bar.y + 86.0;
     let mut notify_on = app.cfg.files_notify;
-    if ui.check("sh-f-notify", rect(bx, r3y, bw, 30.0), "Avisar na tela quando alguém compartilhar um arquivo na sessão", &mut notify_on) {
+    if switch_fit(ui, "sh-f-notify", rect(bx, r3y, bw, 30.0), "Avisar na tela quando alguém compartilhar um arquivo na sessão", &mut notify_on) {
         app.cfg.files_notify = notify_on;
         app.cfg.save();
         if !notify_on {
@@ -762,9 +788,14 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
         let rh = peer_h(p);
         let card = rect(plist_r.x, py, (plist_r.w - 6.0).max(80.0), rh - 6.0);
         let sel = st.files_peer == p.id;
-        ui.c.round(card, 8.0, CARD2);
-        if sel {
-            ui.c.round_line(card, 8.0, ACCENT, 1.5);
+        if sel || ui.is_hover(card) {
+            ui.card_on(card);
+            if sel {
+                ui.c.round_line(card, 8.0, ACCENT, 1.5);
+            }
+        } else {
+            ui.c.round(card, 8.0, CARD2);
+            ui.c.round_line(card, 8.0, BORDER, 1.0);
         }
         let ix = card.x + 10.0;
         let iw = (card.w - 20.0).max(40.0);
@@ -888,7 +919,11 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
         let mut iy = ilist_r.y;
         for (i, item) in sel_peer.items.iter().enumerate() {
             let row = rect(ilist_r.x, iy, (ilist_r.w - 6.0).max(120.0), ITEM_H - 6.0);
-            ui.c.round(row, 8.0, CARD2);
+            if ui.is_hover(row) {
+                ui.card_on(row);
+            } else {
+                ui.c.round(row, 8.0, CARD2);
+            }
             let act_r = rect(row.right() - 10.0 - act_w, row.y + 9.0, act_w, 30.0);
             let kind_lbl = crate::i18n::tr(if item.is_dir { "Pasta" } else { "Arquivo" }).into_owned();
             let kw = (crate::ui::gfx::measure(&kind_lbl, 11.0, Weight::Semibold, None).0 + 14.0).max(48.0);
@@ -969,7 +1004,11 @@ fn files_tab(ui: &mut Ui, app: &mut App, st: &mut State, snap: FilesSnapshot, x:
         let mut ty = tlist_r.y;
         for (i, t) in snap.transfers.iter().enumerate() {
             let row = rect(tlist_r.x, ty, (tlist_r.w - 6.0).max(120.0), TX_H - 6.0);
-            ui.c.round(row, 8.0, CARD2);
+            if ui.is_hover(row) {
+                ui.card_on(row);
+            } else {
+                ui.c.round(row, 8.0, CARD2);
+            }
             let dir_tag = if t.upload { "↑ " } else { "↓ " };
             let active_tx = matches!(t.state, FileTransferState::Running | FileTransferState::Queued);
             let right_w = if active_tx { cancel_w } else { bw_f("Concluído") };
@@ -1249,22 +1288,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
 
     // ---------- Este PC ----------
     let l = rect(x, top, lw, h);
-    ui.card(l);
-    let ix = l.x + 16.0;
-    let iw = l.w - 32.0;
-    ui.title(rect(ix, l.y + 12.0, iw, 22.0), "Este PC");
-    let mut y = l.y + 40.0;
-    let me = stream::me().map(|(n, id)| format!("«{n}», id {id}")).unwrap_or_default();
-    ui.c.text_raw(rect(ix, y, iw, 20.0), &me, 13.0, TEXT2, Align::Left, Weight::Regular);
-    y += 22.0;
     let hosting = st.host.as_mut().is_some_and(Proc::alive);
-    let state = if service {
-        "O serviço do Windows compartilha este PC, inclusive a tela de bloqueio."
-    } else if hosting {
-        "Compartilhando. Os aparelhos pareados já podem conectar."
-    } else {
-        "Desligado."
-    };
     // Quem está conectado: o host grava a lista a cada mudança.
     let room: Vec<String> = match &st.test_room {
         Some(r) => r.iter().map(|p| p.name.clone()).collect(),
@@ -1272,6 +1296,68 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
         None => Vec::new(),
     };
     let failing = service && stream::service::failing();
+    if service || hosting || !room.is_empty() {
+        ui.card_hero(l);
+    } else {
+        ui.card(l);
+    }
+    let ix = l.x + 16.0;
+    let iw = l.w - 32.0;
+    let mut b_right = l.right() - 16.0;
+    let test_bw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Em teste"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if b_right - test_bw > ix + 80.0 {
+        b_right -= test_bw;
+        ui.badge(b_right, l.y + 11.0, 22.0, "Em teste", WARN);
+        b_right -= 6.0;
+    }
+    if !room.is_empty() {
+        let clbl = format!("{} ({})", crate::i18n::tr("Conectado"), room.len());
+        let cbw = (crate::ui::gfx::measure_raw(&clbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if b_right - cbw > ix + 80.0 {
+            b_right -= cbw;
+            ui.badge_raw(b_right, l.y + 11.0, 22.0, &clbl, OK);
+            b_right -= 6.0;
+        }
+    } else if failing {
+        let ebw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Erro"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if b_right - ebw > ix + 80.0 {
+            b_right -= ebw;
+            ui.badge(b_right, l.y + 11.0, 22.0, "Erro", WARN);
+            b_right -= 6.0;
+        }
+    } else if service || hosting {
+        let hbw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Host"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if b_right - hbw > ix + 80.0 {
+            b_right -= hbw;
+            ui.badge(b_right, l.y + 11.0, 22.0, "Host", ACCENT);
+            b_right -= 6.0;
+        }
+        let obw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Online"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if b_right - obw > ix + 80.0 {
+            b_right -= obw;
+            ui.badge(b_right, l.y + 11.0, 22.0, "Online", OK);
+            b_right -= 6.0;
+        }
+    } else {
+        let dbw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Desligado"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if b_right - dbw > ix + 80.0 {
+            b_right -= dbw;
+            ui.badge(b_right, l.y + 11.0, 22.0, "Desligado", MUTED);
+            b_right -= 6.0;
+        }
+    }
+    ui.title(rect(ix, l.y + 12.0, (b_right - ix - 8.0).max(60.0), 22.0), "Este PC");
+    let mut y = l.y + 40.0;
+    let me = stream::me().map(|(n, id)| format!("«{n}», id {id}")).unwrap_or_default();
+    ui.c.text_raw(rect(ix, y, iw, 20.0), &me, 13.0, TEXT2, Align::Left, Weight::Regular);
+    y += 22.0;
+    let state = if service {
+        "O serviço do Windows compartilha este PC, inclusive a tela de bloqueio."
+    } else if hosting {
+        "Compartilhando. Os aparelhos pareados já podem conectar."
+    } else {
+        "Desligado."
+    };
     let state = if failing && room.is_empty() {
         crate::i18n::tr("O serviço está caindo: reabra o Prisma como administrador.").into_owned()
     } else if room.is_empty() {
@@ -1279,7 +1365,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     } else {
         format!("{} {}", crate::i18n::tr("Conectados agora:"), room.join(", "))
     };
-    ui.c.text_raw(rect(ix, y, iw, 20.0), &state, 13.0, if !room.is_empty() || failing { WARN } else if service || hosting { ACCENT } else { MUTED }, Align::Left, Weight::Regular);
+    ui.c.text_fit_raw(rect(ix, y, iw, 20.0), &state, 13.0, if !room.is_empty() || failing { WARN } else if service || hosting { ACCENT } else { MUTED }, Align::Left, Weight::Regular);
     y += 24.0;
     // A tela inteira (o monitor da aba Host) ou só uma janela; a lista abre no fim.
     ui.label(rect(ix, y, iw, 18.0), "O que as pessoas veem", TEXT2);
@@ -1304,7 +1390,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
         st.host = spawn(st, &["--stream-share".to_string()], "host.log");
     }
     // O convite vale para o host que estiver ligado; sem host, liga junto.
-    if ui.button("sh-inv", rect(ix + bw + GAP, y, bw, 40.0), "Criar convite", true) {
+    if ui.button_prism("sh-inv", rect(ix + bw + GAP, y, bw, 40.0), "Criar convite", true) {
         invite_in(st, opts, false, false);
     }
     y += 46.0;
@@ -1380,7 +1466,27 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     ui.card(r);
     let rx = r.x + 16.0;
     let rw = r.w - 32.0;
-    ui.title(rect(rx, r.y + 12.0, rw, 22.0), "Aparelhos pareados");
+    let watching = st.view.as_mut().is_some_and(Proc::alive).then(|| st.view_name.clone());
+    let kvm_alive = st.kvm.as_mut().is_some_and(|k| k.0.alive());
+    let ear_alive = st.ear.as_mut().is_some_and(|e| e.0.alive());
+    let mut r_right = r.right() - 16.0;
+    if watching.is_some() {
+        let abw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Assistindo"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if r_right - abw > rx + 140.0 {
+            r_right -= abw;
+            ui.badge(r_right, r.y + 11.0, 22.0, "Assistindo", ACCENT);
+            r_right -= 6.0;
+        }
+    }
+    if kvm_alive || ear_alive {
+        let cbw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Conectado"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if r_right - cbw > rx + 140.0 {
+            r_right -= cbw;
+            ui.badge(r_right, r.y + 11.0, 22.0, "Conectado", OK);
+            r_right -= 6.0;
+        }
+    }
+    ui.title(rect(rx, r.y + 12.0, (r_right - rx - 8.0).max(100.0), 22.0), "Aparelhos pareados");
     let mut y = r.y + 40.0;
     ui.label(rect(rx, y, rw, 18.0), "Parear com outro PC", TEXT2);
     y += 20.0;
@@ -1413,7 +1519,6 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     y += 40.0;
 
     // Latência de cada modo ligado: a última linha de cada um, por PC, e as últimas de todos.
-    let watching = st.view.as_mut().is_some_and(Proc::alive).then(|| st.view_name.clone());
     let lat_of = |lines: &[String]| -> Vec<String> { lines.iter().filter_map(|l| l.strip_prefix(stream::LAT_LINE)).map(lat_words).collect() };
     let view_lat = if watching.is_some() { lat_of(&view_log) } else { Vec::new() };
     let kvm_lat = lat_of(&kvm_log);
@@ -1526,10 +1631,15 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
     for (i, d) in rows.iter().enumerate() {
         let rh = height_of(d);
         let row = rect(rx, yy, rw, rh - 8.0);
+        if ui.is_hover(row) {
+            ui.card_on(row);
+        } else {
+            ui.c.round(row, 10.0, CARD2);
+            ui.c.round_line(row, 10.0, BORDER, 1.0);
+        }
         if let Some(l) = lat_line(d) {
             ui.c.text_raw(rect(row.x + 12.0, row.bottom() - 26.0, row.w - 24.0, 18.0), &l, 12.0, ACCENT, Align::Left, Weight::Regular);
         }
-        ui.c.round(row, 8.0, CARD2);
         let px = row.x + 12.0;
         let pw = row.w - 24.0;
         let editing = st.renaming.as_ref().is_some_and(|e| e.0 == d.id);
@@ -1590,7 +1700,7 @@ fn main_tab(ui: &mut Ui, app: &mut App, st: &mut State, opts: &Opts, new_opts: &
                 }
             }
             let mut ask = d.ask;
-            let changed_ask = ui.check(&format!("sh-ask{i}"), rect(px, row.y + 130.0 + drop, pw, 24.0), "Perguntar a cada conexão", &mut ask);
+            let changed_ask = switch_fit(ui, &format!("sh-ask{i}"), rect(px, row.y + 130.0 + drop, pw, 26.0), "Perguntar a cada conexão", &mut ask);
             if perms != d.perms || changed_ask {
                 changes.push((d.id.clone(), perms, ask));
             }
@@ -1868,7 +1978,7 @@ fn host_tab(ui: &mut Ui, app: &mut App, st: &mut State, all: &mut Opts, x: f32, 
             ui.check_wrap(key, rect(x, y, w, ch), label, val);
             ch + 4.0
         } else {
-            ui.check(key, rect(x, y, w, 30.0), label, val);
+            switch_fit(ui, key, rect(x, y, w, 30.0), label, val);
             34.0
         }
     };
@@ -2113,28 +2223,28 @@ fn client_tab(ui: &mut Ui, app: &App, c: &mut ClientOpts, x: f32, top: f32, w: f
     let iw = l.w - 32.0;
     ui.title(rect(ix, l.y + 12.0, iw, 22.0), "Janela de quem assiste");
     let mut y = l.y + 44.0;
-    ui.check("sh-full", rect(ix, y, iw, 30.0), "Abrir em tela cheia sem borda", &mut c.fullscreen);
+    switch_fit(ui, "sh-full", rect(ix, y, iw, 30.0), "Abrir em tela cheia sem borda", &mut c.fullscreen);
     y += 34.0;
-    ui.check("sh-vsync", rect(ix, y, iw, 30.0), "VSync: sem rasgos na imagem, com um pouco mais de atraso", &mut c.vsync);
+    switch_fit(ui, "sh-vsync", rect(ix, y, iw, 30.0), "VSync: sem rasgos na imagem, com um pouco mais de atraso", &mut c.vsync);
     y += 34.0;
-    ui.check("sh-vrr", rect(ix, y, iw, 30.0), "Tela G-SYNC ou FreeSync: cada quadro na hora, sem rasgar", &mut c.vrr);
+    switch_fit(ui, "sh-vrr", rect(ix, y, iw, 30.0), "Tela G-SYNC ou FreeSync: cada quadro na hora, sem rasgar", &mut c.vrr);
     y += 34.0;
-    ui.check("sh-upscale", rect(ix, y, iw, 30.0), "Super-resolução da placa (NVIDIA RTX ou Intel)", &mut c.upscale);
+    switch_fit(ui, "sh-upscale", rect(ix, y, iw, 30.0), "Super-resolução da placa (NVIDIA RTX ou Intel)", &mut c.upscale);
     y += 40.0;
     let ctl = 240.0f32.min(iw * 0.55);
     let imm_r = row(ui, ix, y, iw, "Modo imersivo", ctl);
     y += 46.0;
     let rm = rect(ix, y, iw, 30.0);
-    ui.check("sh-relmouse", rm, "Mouse relativo nos jogos: a câmera gira sem bater na borda", &mut c.relative_mouse);
+    switch_fit(ui, "sh-relmouse", rm, "Mouse relativo nos jogos: a câmera gira sem bater na borda", &mut c.relative_mouse);
     ui.tip(rm, "Quando um jogo do outro PC esconde e prende o cursor (tiro, câmera em terceira pessoa), este PC manda só o quanto o mouse andou, como no Parsec. Fora disso, o mouse vai como sempre. O outro PC precisa estar nesta versão.");
     y += 34.0;
-    ui.check("sh-ask444", rect(ix, y, iw, 30.0), "Pedir 4:4:4 (texto mais nítido; HEVC só em NVIDIA ou Intel)", &mut c.ask444);
+    switch_fit(ui, "sh-ask444", rect(ix, y, iw, 30.0), "Pedir 4:4:4 (texto mais nítido; HEVC só em NVIDIA ou Intel)", &mut c.ask444);
     y += 34.0;
-    ui.check("sh-ask10", rect(ix, y, iw, 30.0), "Pedir 10 bits (degradês sem faixas; host com NVIDIA)", &mut c.ask10);
+    switch_fit(ui, "sh-ask10", rect(ix, y, iw, 30.0), "Pedir 10 bits (degradês sem faixas; host com NVIDIA)", &mut c.ask10);
     y += 34.0;
-    ui.check("sh-mute", rect(ix, y, iw, 30.0), "Começar sem o som do outro PC", &mut c.mute);
+    switch_fit(ui, "sh-mute", rect(ix, y, iw, 30.0), "Começar sem o som do outro PC", &mut c.mute);
     y += 34.0;
-    ui.check("sh-mic", rect(ix, y, iw, 30.0), "Mandar meu microfone ao outro PC (se ele permitir)", &mut c.mic);
+    switch_fit(ui, "sh-mic", rect(ix, y, iw, 30.0), "Mandar meu microfone ao outro PC (se ele permitir)", &mut c.mic);
     ui.tip(rect(ix, y, iw, 30.0), "Lá, os programas ouvem a sua voz no microfone CABLE Output. O outro PC precisa do VB-CABLE e da permissão Microfone para este aparelho.");
     y += 38.0;
     ui.label(rect(ix, y, iw, 18.0), "Telas lado a lado: esquerda, meio e direita", TEXT2);
@@ -2165,10 +2275,10 @@ fn client_tab(ui: &mut Ui, app: &App, c: &mut ClientOpts, x: f32, top: f32, w: f
     y += 44.0;
     let cgpu_r = row(ui, rx, y, rw, "Placa de vídeo", rctl);
     y += 46.0;
-    ui.check("sh-warn", rect(rx, y, rw, 30.0), "Avisar quando a conexão piorar", &mut c.warn);
+    switch_fit(ui, "sh-warn", rect(rx, y, rw, 30.0), "Avisar quando a conexão piorar", &mut c.warn);
     y += 34.0;
     let lc = rect(rx, y, rw, 30.0);
-    ui.check("sh-lcursor", lc, "Cursor local: o mouse anda na hora, mesmo com latência alta", &mut c.local_cursor);
+    switch_fit(ui, "sh-lcursor", lc, "Cursor local: o mouse anda na hora, mesmo com latência alta", &mut c.local_cursor);
     ui.tip(lc, "O outro PC manda o formato do cursor e para de desenhá-lo no vídeo; este PC desenha com o próprio mouse. Quando o jogo esconde o cursor ou o prende na janela, volta ao normal. Só vale com uma pessoa só assistindo.");
     y += 40.0;
     ui.c.text_wrap(
@@ -2241,7 +2351,7 @@ fn net_tab(ui: &mut Ui, app: &mut App, st: &mut State, o: &mut Opts, x: f32, top
         ui.c.text(rect(ix, y, iw, 18.0), "Use um número de 1024 a 65535.", 12.0, WARN, Align::Left, Weight::Regular);
     }
     y += 24.0;
-    ui.check("sh-upnp", rect(ix, y, iw, 30.0), "Pedir ao roteador para abrir a porta (UPnP, NAT-PMP, PCP)", &mut o.upnp);
+    switch_fit(ui, "sh-upnp", rect(ix, y, iw, 30.0), "Pedir ao roteador para abrir a porta (UPnP, NAT-PMP, PCP)", &mut o.upnp);
     y += 40.0;
     // O `rede.txt` fica no disco depois que o host para: só vale com o host no ar.
     let live = stream::service::installed() || st.host.as_mut().is_some_and(Proc::alive);
@@ -2384,8 +2494,21 @@ fn driver_card(ui: &mut Ui, id: &str, title: &str, x: f32, bottom: f32, w: f32, 
     }
     let nh = crate::ui::gfx::measure(&note, 12.0, Weight::Regular, Some(w - 32.0)).1.ceil();
     let r = rect(x, bottom - (100.0 + nh), w, 100.0 + nh);
-    ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), title);
+    if *stage == Stage::Ready {
+        ui.card_on(r);
+    } else {
+        ui.card(r);
+    }
+    let (st_lbl, st_col) = match stage {
+        Stage::Ready => ("Pronto", OK),
+        Stage::Absent => ("Não instalado", MUTED),
+        Stage::Downloading | Stage::Installing | Stage::Removing => ("Aguardando", ACCENT),
+        Stage::Reboot => ("Aguardando", WARN),
+        Stage::Failed(_) => ("Erro", WARN),
+    };
+    let sbw = (crate::ui::gfx::measure_raw(&crate::i18n::tr(st_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    ui.badge(r.right() - 16.0 - sbw, r.y + 11.0, 22.0, st_lbl, st_col);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 40.0 - sbw).max(80.0), 22.0), title);
     ui.c.text_wrap(rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, nh), &note, 12.0, TEXT2, Weight::Regular);
     let bw = ((r.w - 40.0) / 2.0).floor();
     let b1 = rect(r.x + 16.0, r.y + 50.0 + nh, bw, 34.0);
@@ -2581,9 +2704,9 @@ fn pads_tab(ui: &mut Ui, o: &mut Opts, c: &mut ClientOpts, x: f32, top: f32, w: 
     let mut y = l.y + 44.0;
     let bridge_r = row(ui, ix, y, iw, "Controles virtuais no host", 200.0);
     y += 46.0;
-    ui.check("sh-pbg", rect(ix, y, iw, 30.0), "Mandar o controle com a janela em segundo plano", &mut c.pad_background);
+    switch_fit(ui, "sh-pbg", rect(ix, y, iw, 30.0), "Mandar o controle com a janela em segundo plano", &mut c.pad_background);
     y += 34.0;
-    ui.check("sh-pkeys", rect(ix, y, iw, 30.0), "Usar o teclado como controle", &mut c.pad_keys);
+    switch_fit(ui, "sh-pkeys", rect(ix, y, iw, 30.0), "Usar o teclado como controle", &mut c.pad_keys);
     y += 40.0;
     ui.c.text_wrap(
         rect(ix, y, iw, (l.bottom() - y - 12.0).max(0.0)),

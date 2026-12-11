@@ -6,6 +6,7 @@ use crate::capture::mux::Codec;
 use crate::sys::reg;
 
 const GAP: f32 = 12.0;
+static REC_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 fn win_print_screen_on() -> bool {
     reg::dword(reg::Hive::User, "Control Panel\\Keyboard", "PrintScreenKeyForSnippingEnabled") == Some(1)
@@ -21,15 +22,25 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.post_action(ACT_SHOT);
     }
     defaults_button(ui, app, a.right() - 532.0, crate::config::Defaults::Capture, "Volta atalhos, pasta, formatos, som e replay ao padrão.");
-    if app.is_recording() {
-        if ui.button("rec", rect(a.right() - 308.0, 24.0, 280.0, 44.0), "Parar", true) {
+    let rec = app.is_recording();
+    let rec_secs = {
+        let mut g = REC_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if rec {
+            Some(g.get_or_insert_with(std::time::Instant::now).elapsed().as_secs())
+        } else {
+            *g = None;
+            None
+        }
+    };
+    if rec {
+        if ui.button_prism("rec", rect(a.right() - 308.0, 24.0, 280.0, 44.0), "Parar", true) {
             app.post_action(ACT_RECORD);
         }
     } else {
-        if ui.button("rec", rect(a.right() - 308.0, 24.0, 144.0, 44.0), "Gravar Janela", true) {
+        if ui.button_prism("rec", rect(a.right() - 308.0, 24.0, 144.0, 44.0), "Gravar Janela", true) {
             app.post_action(ACT_RECORD);
         }
-        if ui.button("rec-full", rect(a.right() - 156.0, 24.0, 128.0, 44.0), "Gravar Tela", true) {
+        if ui.button("rec-full", rect(a.right() - 156.0, 24.0, 128.0, 44.0), "Gravar Tela", false) {
             app.post_action(ACT_RECORD_FULL);
         }
     }
@@ -44,8 +55,51 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let h = a.h - top - 20.0;
 
     let l = rect(x, top, lw, h);
-    ui.card(l);
-    ui.title(rect(l.x + 16.0, l.y + 12.0, 200.0, 22.0), "Vídeo");
+    if rec {
+        ui.card_hero(l);
+    } else {
+        ui.card(l);
+    }
+    let mut bx = l.right() - 16.0;
+    let gpu_up = app.snap.gpu_name.to_ascii_uppercase();
+    let (enc_lbl, enc_col) = if gpu_up.contains("NVIDIA") {
+        ("NVENC", ACCENT)
+    } else if gpu_up.contains("AMD") || gpu_up.contains("RADEON") {
+        ("AMF", VIOLET)
+    } else {
+        ("CPU", MUTED)
+    };
+    let enc_w = (crate::ui::gfx::measure_raw(enc_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if bx - enc_w > l.x + 150.0 {
+        bx -= enc_w;
+        ui.badge_raw(bx, l.y + 11.0, 22.0, enc_lbl, enc_col);
+        bx -= 6.0;
+    }
+    if app.cfg.cap_hdr {
+        let hw = (crate::ui::gfx::measure_raw("HDR10", 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - hw > l.x + 150.0 {
+            bx -= hw;
+            ui.badge_raw(bx, l.y + 11.0, 22.0, "HDR10", VIOLET);
+            bx -= 6.0;
+        }
+    }
+    if let Some(secs) = rec_secs {
+        let rec_txt = format!("REC  {:02}:{:02}", secs / 60, secs % 60);
+        let rw_b = (crate::ui::gfx::measure_raw(&rec_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - rw_b > l.x + 140.0 {
+            bx -= rw_b;
+            ui.badge_raw(bx, l.y + 11.0, 22.0, &rec_txt, REC);
+            bx -= 6.0;
+        }
+    } else if app.cfg.replay_on {
+        let rw_b = (crate::ui::gfx::measure_raw("Replay", 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - rw_b > l.x + 140.0 {
+            bx -= rw_b;
+            ui.badge_raw(bx, l.y + 11.0, 22.0, "Replay", OK);
+            bx -= 6.0;
+        }
+    }
+    ui.title(rect(l.x + 16.0, l.y + 12.0, (bx - (l.x + 16.0) - 8.0).max(60.0), 22.0), "Vídeo");
     let fw = (l.w - 44.0) / 2.0;
     let col = |i: usize| l.x + 16.0 + i as f32 * (fw + 12.0);
     let y0 = l.y + 42.0;
@@ -58,9 +112,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut y = y1 + 76.0;
     let mut changed = false;
     let c = &mut app.cfg;
-    changed |= ui.check("c-sys", rect(col(0), y, 170.0, 44.0), "Som do sistema", &mut c.cap_sys_audio);
-    changed |= ui.check("c-mic", rect(col(0) + 180.0, y, 130.0, 44.0), "Microfone", &mut c.cap_mic);
-    changed |= ui.check("c-cur", rect(col(0) + 320.0, y, 170.0, 44.0), "Mostrar o cursor", &mut c.cap_cursor);
+    let sw_w = (l.w - 48.0) / 3.0;
+    changed |= ui.switch("c-sys", rect(col(0), y, sw_w, 44.0), "Som do sistema", &mut c.cap_sys_audio);
+    changed |= ui.switch("c-mic", rect(col(0) + sw_w + 8.0, y, sw_w, 44.0), "Microfone", &mut c.cap_mic);
+    changed |= ui.switch("c-cur", rect(col(0) + 2.0 * (sw_w + 8.0), y, sw_w, 44.0), "Mostrar o cursor", &mut c.cap_cursor);
     y += 44.0;
     let sound = if c.cap_sys_audio {
         "Som do sistema ligado: grava todos os sons do PC."
@@ -88,13 +143,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.c.text(e.inset_xy(14.0, 0.0), "Estimativa, varia com a cena", 13.0, TEXT2, Align::Right, Weight::Regular);
     y += 60.0;
 
-    ui.title(rect(col(0), y, 300.0, 22.0), "Replay");
+    ui.title(rect(col(0), y, 120.0, 22.0), "Replay");
+    let rep_lbl = if c.replay_on { "Ativo" } else { "Desligado" };
+    let rep_col = if c.replay_on { OK } else { MUTED };
+    let rep_x = col(0) + crate::ui::gfx::measure("Replay", 15.0, Weight::Semibold, None).0 + 12.0;
+    ui.badge(rep_x, y, 22.0, rep_lbl, rep_col);
     y += 26.0;
     let txt = "Em modo jogo, guarda os últimos segundos na memória. O atalho salva sem interromper.";
     ui.c.text_wrap(rect(col(0), y, l.w - 32.0, 40.0), txt, 13.0, MUTED, Weight::Regular);
     y += 42.0;
     let mut on = c.replay_on;
-    let replay_toggled = ui.check("c-rep", rect(col(0), y, 180.0, 44.0), "Ligar replay", &mut on);
+    let replay_toggled = ui.switch("c-rep", rect(col(0), y, 180.0, 44.0), "Ligar replay", &mut on);
     if replay_toggled {
         c.replay_on = on;
         changed = true;

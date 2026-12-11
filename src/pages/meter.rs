@@ -55,13 +55,41 @@ fn opts(v: &[&str]) -> Vec<String> {
 }
 
 fn general(ui: &mut Ui, app: &mut App, r: Rect) {
-    ui.card(r);
+    ui.card_hero(r);
+    let mut bx = r.right() - 16.0;
+    let pawn_ok = pawnio_installed();
+    let pawn_lbl = format!("PawnIO: {}", crate::i18n::tr(if pawn_ok { "Instalado" } else { "Não instalado" }));
+    let pw = (crate::ui::gfx::measure_raw(&pawn_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if bx - pw > r.x + 120.0 {
+        bx -= pw;
+        ui.badge_raw(bx, r.y + 11.0, 22.0, &pawn_lbl, if pawn_ok { OK } else { WARN });
+        bx -= 6.0;
+    }
+    let (hdr_lbl, hdr_col) = if app.cfg.meter_hdr != 0 { ("HDR automático", VIOLET) } else { ("HDR desligado", MUTED) };
+    let hw = (crate::ui::gfx::measure_raw(&crate::i18n::tr(hdr_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if bx - hw > r.x + 120.0 {
+        bx -= hw;
+        ui.badge(bx, r.y + 11.0, 22.0, hdr_lbl, hdr_col);
+        bx -= 6.0;
+    }
+    if !app.meter.session.exe.is_empty() {
+        let gname = app_name(&app.meter.session.exe);
+        let gw = (crate::ui::gfx::measure_raw(gname, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - gw > r.x + 120.0 {
+            bx -= gw;
+            ui.badge_raw(bx, r.y + 11.0, 22.0, gname, ACCENT);
+            bx -= 6.0;
+        }
+    }
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (bx - (r.x + 16.0) - 8.0).max(60.0), 22.0), "Geral");
+
     let (x, w) = (r.x + 16.0, (r.w - 56.0) / 3.0);
     let mut changed = false;
-    ui.label(rect(x, r.y + 12.0, w, 18.0), "HDR automático", TEXT2);
-    let hdr_r = rect(x, r.y + 34.0, w, 40.0);
+    let top = r.y + 42.0;
+    ui.label(rect(x, top, w, 18.0), "HDR automático", TEXT2);
+    let hdr_r = rect(x, top + 22.0, w, 40.0);
     ui.c.text_wrap(
-        rect(x, r.y + 82.0, w, 104.0),
+        rect(x, top + 70.0, w, 104.0),
         "Liga o HDR do Windows quando o jogo abre e desliga quando ele fecha. Se o HDR já estava ligado, ele continua ligado. Em Todos, vale para todo jogo que o modo jogo do Energia reconhece; Não ligar, na lista, tira um jogo. O medidor só aparece pelo atalho.",
         12.0,
         MUTED,
@@ -72,7 +100,7 @@ fn general(ui: &mut Ui, app: &mut App, r: Rect) {
     let keys: [(&str, &str, u8); 3] = [("mt-k1", "Mostrar compacto", 0), ("mt-k2", "Mostrar completo", 1), ("mt-k3", "Esconder tudo", 2)];
     let mut hk = false;
     for (i, (key, name, which)) in keys.iter().enumerate() {
-        let y = r.y + 12.0 + i as f32 * 60.0;
+        let y = top + i as f32 * 60.0;
         ui.label(rect(kx, y, w, 18.0), name, TEXT2);
         let target = match which {
             0 => &mut app.cfg.hk_meter_compact,
@@ -83,19 +111,19 @@ fn general(ui: &mut Ui, app: &mut App, r: Rect) {
     }
 
     let ox = kx + w + 12.0;
-    ui.label(rect(ox, r.y + 12.0, w, 18.0), "Opacidade do compacto", TEXT2);
-    changed |= ui.stepper("mt-o1", rect(ox, r.y + 34.0, w, 36.0), &mut app.cfg.meter_op_compact, (20, 100), 4, "%");
-    ui.label(rect(ox, r.y + 86.0, w, 18.0), "Opacidade do completo", TEXT2);
-    changed |= ui.stepper("mt-o2", rect(ox, r.y + 108.0, w, 36.0), &mut app.cfg.meter_op_full, (20, 100), 4, "%");
-    ui.label(rect(x, r.y + 196.0, w, 18.0), "Posição do compacto", TEXT2);
+    ui.label(rect(ox, top, w, 18.0), "Opacidade do compacto", TEXT2);
+    changed |= ui.stepper("mt-o1", rect(ox, top + 22.0, w, 36.0), &mut app.cfg.meter_op_compact, (20, 100), 4, "%");
+    ui.label(rect(ox, top + 74.0, w, 18.0), "Opacidade do completo", TEXT2);
+    changed |= ui.stepper("mt-o2", rect(ox, top + 96.0, w, 36.0), &mut app.cfg.meter_op_full, (20, 100), 4, "%");
+    ui.label(rect(x, top + 184.0, w, 18.0), "Posição do compacto", TEXT2);
     let mut s = app.cfg.meter_pos_compact as usize;
-    if ui.select("mt-pc", rect(x, r.y + 218.0, w, 40.0), &opts(&["Superior esquerdo", "Superior centro", "Superior direito"]), &mut s) {
+    if ui.select("mt-pc", rect(x, top + 206.0, w, 40.0), &opts(&["Superior esquerdo", "Superior centro", "Superior direito"]), &mut s) {
         app.cfg.meter_pos_compact = s as u8;
         changed = true;
     }
-    ui.label(rect(kx, r.y + 196.0, w, 18.0), "Posição do completo", TEXT2);
+    ui.label(rect(kx, top + 184.0, w, 18.0), "Posição do completo", TEXT2);
     let mut s = app.cfg.meter_pos_full as usize;
-    if ui.select("mt-pf", rect(kx, r.y + 218.0, w, 40.0), &opts(&["Lado direito", "Lado esquerdo"]), &mut s) {
+    if ui.select("mt-pf", rect(kx, top + 206.0, w, 40.0), &opts(&["Lado direito", "Lado esquerdo"]), &mut s) {
         app.cfg.meter_pos_full = s as u8;
         changed = true;
     }
@@ -138,7 +166,7 @@ fn items(ui: &mut Ui, app: &mut App, r: Rect) {
             changed = true;
         }
     }
-    pawnio_row(ui, rect(r.x + 16.0, y + 66.0, r.w - 32.0, 40.0));
+    pawnio_row(ui, rect(r.x + 16.0, y + 66.0, r.w - 32.0, 46.0));
     if changed {
         app.cfg.save();
     }
@@ -159,18 +187,26 @@ pub(super) fn pawnio_row(ui: &mut Ui, r: Rect) {
     use crate::sys::cputemp::setup::{self, STATE};
     let state = STATE.load(std::sync::atomic::Ordering::Relaxed);
     let bw = 180.0;
+    let installed = pawnio_installed();
+    let (badge_lbl, badge_col) = match state {
+        setup::DOWNLOADING | setup::RUNNING => ("Baixando", ACCENT),
+        setup::FAILED => ("Erro", WARN),
+        _ if installed => ("Instalado", OK),
+        _ => ("Não instalado", WARN),
+    };
     let text = match state {
         setup::DOWNLOADING => crate::i18n::tr("Baixando o instalador oficial do PawnIO…").into_owned(),
         setup::RUNNING => crate::i18n::tr("Siga o instalador do PawnIO. O Prisma confere quando ele fechar.").into_owned(),
         setup::FAILED => format!("{} {}", crate::i18n::tr("O PawnIO não foi instalado:"), crate::i18n::tr(&setup::ERROR.lock().unwrap())),
-        _ if pawnio_installed() => crate::i18n::tr("Temperatura da CPU pelo PawnIO, um driver gratuito e aberto. Instalado.").into_owned(),
+        _ if installed => crate::i18n::tr("Temperatura da CPU pelo PawnIO, um driver gratuito e aberto. Instalado.").into_owned(),
         _ => crate::i18n::tr("A temperatura da CPU precisa do PawnIO, um driver gratuito e aberto, como o do Steam. O Prisma baixa o instalador oficial e confere a assinatura.").into_owned(),
     };
     let busy = matches!(state, setup::DOWNLOADING | setup::RUNNING);
-    let offer = !busy && !pawnio_installed();
+    let offer = !busy && !installed;
     let tw = if offer { r.w - bw - 12.0 } else { r.w };
-    ui.c.text_wrap(rect(r.x, r.y + 2.0, tw, r.h), &text, 12.0, if state == setup::FAILED { WARN } else { MUTED }, Weight::Regular);
-    if offer && ui.button("mt-pawnio", rect(r.right() - bw, r.y, bw, 36.0), "Instalar PawnIO", false) {
+    let b_w = ui.badge(r.x, r.y + 6.0, 22.0, badge_lbl, badge_col);
+    ui.c.text_wrap(rect(r.x + b_w + 10.0, r.y + 4.0, (tw - b_w - 10.0).max(40.0), r.h - 4.0), &text, 12.0, if state == setup::FAILED { WARN } else { MUTED }, Weight::Regular);
+    if offer && ui.button("mt-pawnio", rect(r.right() - bw, r.y + 4.0, bw, 36.0), "Instalar PawnIO", false) {
         ui.ask("mt-pawnio", "Instalar o PawnIO?", "O PawnIO é um driver gratuito e de código aberto, assinado pela Microsoft, que lê sensores do processador. O Prisma baixa o instalador oficial (pawnio.eu), confere a assinatura e abre ele para você aceitar. Para tirar depois, use Aplicativos instalados do Windows.");
     }
     if ui.answered("mt-pawnio") {
@@ -179,26 +215,62 @@ pub(super) fn pawnio_row(ui: &mut Ui, r: Rect) {
 }
 
 fn limiter(ui: &mut Ui, app: &mut App, r: Rect) {
-    ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Limitador durante o jogo");
-    ui.label(rect(r.x + 16.0, r.y + 36.0, r.w - 32.0, 18.0), "Com o jogo aberto, estes atalhos mudam o limite dele, e o medidor completo mostra o resultado.", MUTED);
+    ui.card_on(r);
+    let mut bx = r.right() - 16.0;
+    let ac_any = app.meter.session.anti_cheat || app.cfg.meter_games.iter().any(|g| crate::meter::anti_cheat(&g.path));
+    let dyn_any = app.cfg.meter_games.iter().any(|g| g.limit_mode == 3);
+    let inj_any = app.cfg.meter_games.iter().any(|g| !crate::meter::anti_cheat(&g.path) && crate::meter::uses_injection(g) && g.limit_mode != 0);
+    let active_any = app.cfg.meter_games.iter().any(|g| g.limit_mode != 0);
+    let (st_lbl, st_col) = if active_any { ("Ativo", OK) } else { ("Desligado", MUTED) };
+    let sw0 = (crate::ui::gfx::measure_raw(&crate::i18n::tr(st_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if bx - sw0 > r.x + 220.0 {
+        bx -= sw0;
+        ui.badge(bx, r.y + 11.0, 22.0, st_lbl, st_col);
+        bx -= 6.0;
+    }
+    if dyn_any {
+        let dw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Dinâmico"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - dw > r.x + 220.0 {
+            bx -= dw;
+            ui.badge(bx, r.y + 11.0, 22.0, "Dinâmico", VIOLET);
+            bx -= 6.0;
+        }
+    }
+    if inj_any {
+        let iw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Injeção"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - iw > r.x + 220.0 {
+            bx -= iw;
+            ui.badge(bx, r.y + 11.0, 22.0, "Injeção", ACCENT);
+            bx -= 6.0;
+        }
+    }
+    if ac_any {
+        let aw = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Anti-cheat"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - aw > r.x + 220.0 {
+            bx -= aw;
+            ui.badge(bx, r.y + 11.0, 22.0, "Anti-cheat", WARN);
+            bx -= 6.0;
+        }
+    }
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (bx - (r.x + 16.0) - 8.0).max(120.0), 22.0), "Limitador durante o jogo");
+    ui.label(rect(r.x + 16.0, r.y + 38.0, r.w - 32.0, 18.0), "Com o jogo aberto, estes atalhos mudam o limite dele, e o medidor completo mostra o resultado.", MUTED);
     let (x, w) = (r.x + 16.0, (r.w - 68.0) / 4.0);
     let keys: [(&str, &str, u8); 4] = [("mt-k8", "Controles no medidor", 3), ("mt-k4", "Trocar o modo", 0), ("mt-k5", "Aumentar o limite", 1), ("mt-k6", "Diminuir o limite", 2)];
     let mut hk = false;
     for (i, (key, name, which)) in keys.iter().enumerate() {
         let kx = x + i as f32 * (w + 12.0);
-        ui.label(rect(kx, r.y + 62.0, w, 18.0), name, TEXT2);
+        ui.label(rect(kx, r.y + 64.0, w, 18.0), name, TEXT2);
         let target = match which {
             0 => &mut app.cfg.hk_limit_toggle,
             1 => &mut app.cfg.hk_limit_up,
             2 => &mut app.cfg.hk_limit_down,
             _ => &mut app.cfg.hk_meter_keys,
         };
-        hk |= ui.hotkey(key, rect(kx, r.y + 82.0, w, 36.0), target);
+        hk |= ui.hotkey(key, rect(kx, r.y + 84.0, w, 36.0), target);
     }
-    ui.label(rect(r.x + 16.0, r.y + 126.0, r.w - 32.0, 18.0), "A injeção muda o limite na hora. Se falhar ou houver anti-cheat, ele vai para o driver e vale ao reabrir o jogo.", MUTED);
+    ui.label(rect(r.x + 16.0, r.y + 128.0, r.w - 32.0, 18.0), "A injeção muda o limite na hora. Se falhar ou houver anti-cheat, ele vai para o driver e vale ao reabrir o jogo.", MUTED);
     // Padrão: o completo aceita o mouse com o cursor em cima dele, e o jogo segue com o controle.
-    if ui.check("mt-needkey", rect(r.x + 16.0, r.y + 150.0, r.w - 32.0, 32.0), "Mexer no medidor completo só depois do atalho Controles no medidor", &mut app.cfg.meter_need_key) {
+    if ui.switch("mt-needkey", rect(r.x + 16.0, r.y + 154.0, r.w - 32.0, 32.0), "Mexer no medidor completo só depois do atalho Controles no medidor", &mut app.cfg.meter_need_key) {
         app.cfg.save();
     }
     if hk {
@@ -323,21 +395,57 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
     let mut power: Option<(usize, String)> = None;
     for (k, &i) in list.iter().enumerate() {
         let top = y + 24.0 + k as f32 * row_h;
+        let row_r = rect(r.x + 8.0, top, r.w - 16.0, row_h - 4.0);
+        if ui.is_hover(row_r) {
+            ui.card_on(row_r);
+        } else {
+            ui.c.round(row_r, 10.0, CARD2.alpha(0.45));
+            ui.c.round_line(row_r, 10.0, BORDER.alpha(0.6), 1.0);
+        }
         let g = &mut app.cfg.meter_games[i];
         ui.file_icon(&g.path, &g.exe, rect(r.x + 16.0, top + 13.0, 26.0, 26.0));
         // Sem espaço, o plano de energia vai para a linha do nome, à direita.
         let power_label = crate::ui::gfx::measure("Energia", 12.0, Weight::Regular, None).0 + 8.0;
         let room = if narrow { r.w - 84.0 - POWER_W - power_label } else { power_x - r.x - 64.0 };
-        ui.c.text(rect(r.x + 52.0, top + 6.0, room, 22.0), app_name(&g.exe), 14.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(r.x + 52.0, top + 6.0, room, 22.0), app_name(&g.exe), 14.0, TEXT, Align::Left, Weight::Semibold);
         let protected = crate::meter::anti_cheat(&g.path);
-        let note = if protected {
-            "Anti-cheat detectado"
+        let uses_inj = !protected && crate::meter::uses_injection(g);
+        let mut bx = r.x + 52.0;
+        let max_bx = r.x + 52.0 + room;
+        let (b_lbl, b_col) = if protected {
+            ("Anti-cheat", WARN)
         } else if g.inject_off {
-            "Limite pelo driver: a injeção falhou"
+            ("Driver", WARN)
+        } else if uses_inj && g.limit_mode != 0 {
+            ("Injeção", ACCENT)
+        } else if g.limit_mode == 3 {
+            ("Dinâmico", VIOLET)
+        } else if g.limit_mode != 0 {
+            ("Ativo", OK)
         } else {
-            "Nenhum anti-cheat detectado"
+            ("Desligado", MUTED)
         };
-        ui.c.text(rect(r.x + 52.0, top + 28.0, room, 18.0), note, 12.0, MUTED, Align::Left, Weight::Regular);
+        let bw0 = (crate::ui::gfx::measure_raw(&crate::i18n::tr(b_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx + bw0 <= max_bx {
+            bx += ui.badge(bx, top + 29.0, 19.0, b_lbl, b_col) + 6.0;
+        }
+        if g.limit_mode == 3 && b_lbl != "Dinâmico" {
+            let bw1 = (crate::ui::gfx::measure_raw(&crate::i18n::tr("Dinâmico"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + bw1 <= max_bx {
+                bx += ui.badge(bx, top + 29.0, 19.0, "Dinâmico", VIOLET) + 6.0;
+            }
+        }
+        let note_rem = (max_bx - bx).max(0.0);
+        if note_rem > 70.0 {
+            let note = if protected {
+                "Anti-cheat detectado"
+            } else if g.inject_off {
+                "Limite pelo driver: a injeção falhou"
+            } else {
+                "Nenhum anti-cheat detectado"
+            };
+            ui.c.text_fit(rect(bx, top + 29.0, note_rem, 19.0), note, 12.0, MUTED, Align::Left, Weight::Regular);
+        }
         if narrow {
             heads(ui, top + 50.0);
         }
@@ -492,7 +600,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let w = a.w - 56.0;
     let top = 88.0;
     let view = rect(x, top, w, a.h - top - 20.0);
-    let (h1, h2, hl, hr) = (272.0, 330.0, 192.0, 172.0);
+    let (h1, h2, hl, hr) = (300.0, 338.0, 200.0, 172.0);
     let n = shown(app).len();
     let note = if app.cfg.meter_games.len() > n || SHOW_IDLE.load(std::sync::atomic::Ordering::Relaxed) { 34.0 } else { 0.0 };
     let h3 = 88.0 + note + n.max(1) as f32 * if is_narrow(w) { ROW_NARROW } else { ROW };

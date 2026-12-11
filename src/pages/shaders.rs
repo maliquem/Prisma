@@ -791,13 +791,21 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 }
 
 fn game_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
-    ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 140.0, 22.0), "Perfil do jogo");
+    let (cur_on, cur_running) = s.profiles.get(s.sel).map_or((false, false), |(path, p)| (p.on, !s.anti_cheat && running(path)));
+    if cur_running || (cur_on && !s.anti_cheat) {
+        ui.card_hero(r);
+    } else if s.profiles.get(s.sel).is_some() {
+        ui.card_on(r);
+    } else {
+        ui.card(r);
+    }
+    let sw_w = (crate::ui::gfx::measure("Ligado", 13.5, Weight::Regular, None).0 + 52.0).clamp(96.0, 140.0);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - sw_w - 32.0).max(80.0), 22.0), "Perfil do jogo");
     let ix = r.x + 16.0;
     let iw = r.w - 32.0;
     if let Some(p) = s.cur() {
         let mut on = p.on;
-        if ui.check("shd-on", rect(r.right() - 110.0, r.y + 10.0, 100.0, 26.0), "Ligado", &mut on) {
+        if ui.switch("shd-on", rect(r.right() - 14.0 - sw_w, r.y + 10.0, sw_w, 26.0), "Ligado", &mut on) {
             p.on = on;
             s.changed();
         }
@@ -815,16 +823,51 @@ fn game_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
     let n = p.passes.len();
     let meta = crate::i18n::tr(if n == 1 { "{} · 1 passe" } else { "{} · {} passes" }).replacen("{}", &exe, 1).replacen("{}", &n.to_string(), 1);
     ui.c.text_fit(rect(ix, r.y + 88.0, iw, 20.0), &meta, 12.0, MUTED, Align::Left, Weight::Regular);
+    let mut bx = ix;
+    let max_bx = ix + iw;
+    let (badge_lbl, badge_col) = if s.anti_cheat {
+        ("Anti-cheat", WARN)
+    } else if running(path) {
+        ("Aplicando agora", OK)
+    } else if p.on {
+        ("Ligado", ACCENT)
+    } else {
+        ("Desligado", MUTED)
+    };
+    let bw0 = (crate::ui::gfx::measure_raw(&crate::i18n::tr(badge_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if bx + bw0 <= max_bx {
+        bx += ui.badge(bx, r.y + 112.0, 22.0, badge_lbl, badge_col) + 6.0;
+    }
+    if !s.anti_cheat {
+        let can = p.api.is_empty() || prisma_shader::link::api_supported(&p.api);
+        let (mode_lbl, mode_col) = if can && p.inject { ("Injeção", VIOLET) } else { ("Por cima", TEXT2) };
+        let bw1 = (crate::ui::gfx::measure_raw(&crate::i18n::tr(mode_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx + bw1 <= max_bx {
+            bx += ui.badge(bx, r.y + 112.0, 22.0, mode_lbl, mode_col) + 6.0;
+        }
+        let active_passes = p.passes.iter().filter(|x| x.on).count();
+        if active_passes > 0 {
+            let p_txt = if active_passes == 1 {
+                crate::i18n::tr("1 passe").into_owned()
+            } else {
+                crate::i18n::tr("{} passes").replace("{}", &active_passes.to_string())
+            };
+            let bw2 = (crate::ui::gfx::measure_raw(&p_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + bw2 <= max_bx {
+                ui.badge_raw(bx, r.y + 112.0, 22.0, &p_txt, VIOLET);
+            }
+        }
+    }
     let (state, color) = if s.anti_cheat {
         ("Anti-cheat: o shader não entra neste jogo", WARN)
     } else if running(path) {
-        ("Aplicando agora", ACCENT)
+        ("Aplicando agora", OK)
     } else if p.on {
         ("Ligado: entra quando o jogo abrir", TEXT2)
     } else {
         ("Desligado", MUTED)
     };
-    ui.c.text_fit(rect(ix, r.y + 110.0, iw, 20.0), state, 13.0, color, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(ix, r.y + 142.0, iw, 20.0), state, 13.0, color, Align::Left, Weight::Regular);
 }
 
 fn lib_card(ui: &mut Ui, s: &mut St, r: Rect) {
@@ -941,42 +984,64 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
     let mut act: Option<(usize, i8)> = None;
     let n = p.passes.len();
     for (i, pass) in p.passes.iter().enumerate() {
-        let row = rect(ix - 8.0, y, iw + 16.0, 42.0);
+        let row = rect(ix - 4.0, y, iw + 8.0, 46.0);
         if i == s.pass {
-            ui.c.round(row, 8.0, CARD2);
+            ui.card_on(row);
+            ui.c.round(rect(row.x + 2.0, row.y + 7.0, 3.0, row.h - 14.0), 1.5, if pass.on { VIOLET } else { ACCENT });
         } else if ui.is_hover(row) {
-            ui.c.round(row, 8.0, LINE);
+            ui.c.round(row, 10.0, CARD2);
+            ui.c.round_line(row, 10.0, BORDER2, 1.0);
+        } else {
+            ui.c.round(row, 10.0, SIDE);
+            ui.c.round_line(row, 10.0, BORDER, 1.0);
         }
         // A linha antes dos botões: o clique fica com o último controle registrado sob o mouse.
         if ui.hit(&format!("shd-row{i}"), row) {
             s.pass = i;
         }
         let color = if pass.on { TEXT } else { MUTED };
-        ui.c.text_raw(rect(ix, y, 22.0, 42.0), &format!("{}", i + 1), 14.0, ACCENT, Align::Left, Weight::Semibold);
+        let num_r = rect(ix + 4.0, y + 11.0, 24.0, 24.0);
+        ui.c.round(num_r, 6.0, if pass.on { VIOLET.alpha(0.22) } else { LINE });
+        ui.c.round_line(num_r, 6.0, if pass.on { VIOLET.alpha(0.6) } else { BORDER }, 1.0);
+        ui.c.text_raw(num_r, &format!("{}", i + 1), 12.5, if pass.on { VIOLET } else { MUTED }, Align::Center, Weight::Semibold);
         let name = pass.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let rel = pass.path.strip_prefix(&lib).or_else(|_| pass.path.strip_prefix(&root)).unwrap_or(&pass.path).to_string_lossy().into_owned();
         let np = s.params.iter().filter(|x| x.pass == i).count();
-        let tw = iw - 22.0 - 150.0;
-        ui.c.text_fit(rect(ix + 22.0, y + 3.0, tw, 20.0), &name, 14.0, color, Align::Left, Weight::Semibold);
-        let sub = crate::i18n::tr("{} · {} parâmetros").replacen("{}", &rel, 1).replacen("{}", &np.to_string(), 1);
-        ui.c.text_fit(rect(ix + 22.0, y + 22.0, tw, 18.0), &sub, 11.0, MUTED, Align::Left, Weight::Regular);
         let bx = ix + iw - 146.0;
-        if ui.button_ex(&format!("shd-up{i}"), rect(bx, y + 6.0, 30.0, 30.0), "▲", false, i > 0) {
+        let mut tw = iw - 34.0 - 150.0;
+        let (plbl, pcol) = if !pass.on {
+            (Some("Desligado"), MUTED)
+        } else if i == s.pass {
+            (Some("Ativo"), VIOLET)
+        } else {
+            (None, MUTED)
+        };
+        if let Some(lbl) = plbl {
+            let pbw = (crate::ui::gfx::measure_raw(&crate::i18n::tr(lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if tw - pbw - 8.0 >= 100.0 {
+                ui.badge(bx - 6.0 - pbw, y + 13.0, 20.0, lbl, pcol);
+                tw -= pbw + 10.0;
+            }
+        }
+        ui.c.text_fit(rect(ix + 34.0, y + 4.0, tw, 20.0), &name, 14.0, color, Align::Left, Weight::Semibold);
+        let sub = crate::i18n::tr("{} · {} parâmetros").replacen("{}", &rel, 1).replacen("{}", &np.to_string(), 1);
+        ui.c.text_fit(rect(ix + 34.0, y + 24.0, tw, 18.0), &sub, 11.0, MUTED, Align::Left, Weight::Regular);
+        if ui.button_ex(&format!("shd-up{i}"), rect(bx, y + 8.0, 30.0, 30.0), "▲", false, i > 0) {
             act = Some((i, -1));
         }
-        if ui.button_ex(&format!("shd-dn{i}"), rect(bx + 34.0, y + 6.0, 30.0, 30.0), "▼", false, i + 1 < n) {
+        if ui.button_ex(&format!("shd-dn{i}"), rect(bx + 34.0, y + 8.0, 30.0, 30.0), "▼", false, i + 1 < n) {
             act = Some((i, 1));
         }
         let mut on = pass.on;
-        let cb = rect(bx + 76.0, y + 6.0, 30.0, 30.0);
+        let cb = rect(bx + 76.0, y + 8.0, 30.0, 30.0);
         if ui.check(&format!("shd-po{i}"), cb, "", &mut on) {
             act = Some((i, 2));
         }
         ui.tip(cb, "Ligar ou desligar só este passe");
-        if ui.button(&format!("shd-x{i}"), rect(bx + 112.0, y + 6.0, 30.0, 30.0), "✕", false) {
+        if ui.button(&format!("shd-x{i}"), rect(bx + 112.0, y + 8.0, 30.0, 30.0), "✕", false) {
             act = Some((i, 3));
         }
-        y += 46.0;
+        y += 52.0;
     }
     let mut pass = s.pass;
     if let (Some((i, op)), Some(cur)) = (act, s.cur()) {
@@ -1075,7 +1140,13 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
     y += 40.0;
 
     let mut rec = p.record;
-    if ui.check("shd-rec", rect(ix, y, iw, 28.0), "Gravar e transmitir com o shader", &mut rec) {
+    let rec_lbl = "Gravar e transmitir com o shader";
+    let rec_toggled = if crate::ui::gfx::measure(rec_lbl, 13.5, Weight::Regular, None).0 + 52.0 <= iw {
+        ui.switch("shd-rec", rect(ix, y, iw, 28.0), rec_lbl, &mut rec)
+    } else {
+        ui.check("shd-rec", rect(ix, y, iw, 28.0), rec_lbl, &mut rec)
+    };
+    if rec_toggled {
         if let Some(c) = s.cur() {
             c.record = rec;
         }
@@ -1153,7 +1224,7 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         ui.end_scroll();
         return;
     }
-    if ui.button("shd-save", rect(ix + iw - bw, y, bw, 36.0), "Salvar perfil", true) {
+    if ui.button_prism("shd-save", rect(ix + iw - bw, y, bw, 36.0), "Salvar perfil", true) {
         s.flush();
         s.saved = s.cur().cloned();
         app.toast.info("Perfil salvo para este jogo");
