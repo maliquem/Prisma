@@ -124,6 +124,67 @@ fn filetime(t: FILETIME) -> u64 {
     (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
 }
 
+/// Remove `.exe` sem diferenciar maiúsculas/minúsculas (evita pastas `Game.EXE ...` quebrarem o pareamento).
+pub(crate) fn exe_stem(exe: &str) -> &str {
+    if exe.len() >= 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &exe[..exe.len() - 4]
+    } else {
+        exe
+    }
+}
+
+/// Amostrador leve de carga de threads de um PID para o Radar ao vivo do Medidor (somente sem anti-cheat).
+#[derive(Default)]
+pub(crate) struct ThreadSampler {
+    times: HashMap<u32, (u64, u64)>,
+    names: HashMap<u32, String>,
+    sampled: Option<Instant>,
+}
+
+impl ThreadSampler {
+    pub(crate) fn clear(&mut self) {
+        self.times.clear();
+        self.names.clear();
+        self.sampled = None;
+    }
+
+    pub(crate) fn sample(&mut self, pid: u32) -> ThreadLoad {
+        let mut load = ThreadLoad::default();
+        if pid == 0 {
+            return load;
+        }
+        let span = self.sampled.map(|s| s.elapsed().as_secs_f32() * 1e7);
+        self.sampled = Some(Instant::now());
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return load };
+            let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut more = Thread32First(snap, &mut e).is_ok();
+            while more {
+                if e.th32OwnerProcessID == pid {
+                    if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
+                        let (mut a, mut b, mut kernel, mut user) = Default::default();
+                        if GetThreadTimes(h, &mut a, &mut b, &mut kernel, &mut user).is_ok() {
+                            let (k, u) = (filetime(kernel), filetime(user));
+                            let name = self.names.entry(e.th32ThreadID).or_insert_with(|| thread_name(h));
+                            if let (Some(span), Some((ok, ou))) = (span, self.times.get(&e.th32ThreadID).copied()) {
+                                if span > 0.0 {
+                                    let pct = (k + u).saturating_sub(ok + ou) as f32 / span * 100.0;
+                                    stutter::classify_thread(name, pct, &mut load);
+                                }
+                            }
+                            self.times.insert(e.th32ThreadID, (k, u));
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+                more = Thread32Next(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        load
+    }
+}
+
 /// Nome que o próprio jogo deu à thread, quando deu.
 unsafe fn thread_name(h: HANDLE) -> String {
     let Ok(p) = GetThreadDescription(h) else { return String::new() };
@@ -410,7 +471,7 @@ impl Log {
     /// `threads` fica desligado em jogos com anti-cheat, que não devem ver outro programa abrindo suas threads.
     pub fn start(exe: &str, head: String, threads: bool, limit: Option<u32>) -> Option<Self> {
         let stamp = crate::sys::tools::now_stamp().replace(':', "-");
-        let dir = root().join(format!("{} {stamp}", exe.trim_end_matches(".exe")));
+        let dir = root().join(format!("{} {stamp}", exe_stem(exe)));
         std::fs::create_dir_all(&dir).ok()?;
         let summary = dir.join("resumo.txt");
         std::fs::write(&summary, head).ok()?;

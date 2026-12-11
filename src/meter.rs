@@ -252,6 +252,8 @@ pub struct Meter {
     power_before: Option<(String, String)>,
     /// Amostras dos últimos 60 s para o Radar ao vivo no medidor completo (sem gravar em disco).
     live_samples: VecDeque<stutter::SecondSample>,
+    /// Amostrador leve de threads para o Radar ao vivo (só quando o medidor completo está aberto e sem anti-cheat).
+    live_threads: gamelog::ThreadSampler,
     /// Contador de quedas de iFlip já contabilizadas pelo `tick` de 1 Hz (independente do `paint` a 4 Hz).
     last_iflip_drops: u32,
     /// Controlador de limite dinâmico adaptativo (modo 3).
@@ -747,6 +749,7 @@ impl Meter {
             plans_open: false,
             power_before: None,
             live_samples: VecDeque::new(),
+            live_threads: gamelog::ThreadSampler::default(),
             last_iflip_drops: 0,
             dyn_cap: DynamicCap::default(),
             fg_guard_note: None,
@@ -1224,13 +1227,15 @@ impl Meter {
         self.limit_write = Some((g.exe.clone(), Instant::now()));
         self.set_tag(text.clone());
         let base_fps = if g.limit_mode == 0 { 0 } else { g.limit_fps };
-        let fg_active = !self.found.lock().unwrap().frame_gen.is_empty() || self.session.smooth_motion || self.multiplier().is_some();
+        let mult = self.multiplier();
+        // Só ativa a guarda de FG com geração comprovada (multiplicador > 1 ou Smooth Motion), nunca só pela DLL presente.
+        let fg_active = self.session.smooth_motion || mult.is_some();
         let (eff_fps, eff_mode, _) = resolve_fg_guard(
             fg_active,
             base_fps,
             g.pace_mode as u32,
             g.limit_real,
-            self.multiplier().unwrap_or(2),
+            mult.unwrap_or(2),
             drs::driver_version().is_some(),
         );
         let swap_up = g.swap_upgrade;
@@ -1268,23 +1273,21 @@ impl Meter {
         } else {
             g.limit_fps
         };
-        // Guarda automática contra Frame Generation (DLSS FG, FSR FG, XeSS FG, Smooth Motion ou multiplicador ativo).
-        let fg_dll = !self.found.lock().unwrap().frame_gen.is_empty();
+        // Guarda automática contra Frame Generation só quando há geração ativa (Smooth Motion ou multiplicador > 1).
         let mult = self.multiplier();
-        let fg_active = fg_dll || self.session.smooth_motion || mult.is_some();
+        let fg_active = self.session.smooth_motion || mult.is_some();
         let has_nv = drs::driver_version().is_some();
         let (value, pace_mode, fg_note) = if fg_active {
             resolve_fg_guard(true, base_fps, g.pace_mode as u32, g.limit_real, mult.unwrap_or(2), has_nv)
         } else {
-            let screen = if g.limit_real { mult.unwrap_or(1) } else { 1 };
-            (base_fps * screen, g.pace_mode as u32, None)
+            (base_fps, g.pace_mode as u32, None)
         };
         self.fg_guard_note = fg_note;
         if self.session.anti_cheat {
             self.fall_back(cfg, "Anti-cheat: limite vale ao reabrir.", "anti-cheat detectado");
             return;
         }
-        if self.limiter.is_none() && !self.session.inject_tried && focused && (live || self.tracker.is_none()) && self.session.started.is_some_and(|t| t.elapsed().as_secs() >= INJECT_AFTER) && (value > 0 || g.swap_upgrade) {
+        if self.limiter.is_none() && !self.session.inject_tried && focused && (live || self.tracker.is_none()) && self.session.started.is_some_and(|t| t.elapsed().as_secs() >= INJECT_AFTER) && value > 0 {
             self.session.inject_tried = true;
             // Sem rastreamento não há alvo medido: vale o processo do jogo.
             let pid = if self.target != 0 { self.target } else { self.session.pid };
@@ -1367,14 +1370,18 @@ impl Meter {
         self.keep_limiter(cfg, focused, live, snap.gpu.util as f32);
         let gen = self.multiplier().unwrap_or(0);
         let Some(t) = &mut self.tracker else { return };
-        if self.view == VIEW_OFF {
-            self.stats = t.stats();
-        }
+        // `tick` drena o segundo completo (1 Hz); `paint` a 4 Hz usa `peek_stats` sem zerar contadores.
+        self.stats = t.stats();
         let iflip_dropped_1s = self.stats.iflip_drops > self.last_iflip_drops;
         self.last_iflip_drops = self.stats.iflip_drops;
         if self.stats.frames > 0 && !self.session.exe.is_empty() {
             let group = snap.groups.iter().find(|g| g.pids.contains(&self.target));
             let disk_mb = group.map_or(0.0, |g| g.disk as f32 / (1 << 20) as f32);
+            let threads = if self.view == VIEW_FULL && !self.session.anti_cheat && self.target != 0 {
+                self.live_threads.sample(self.target)
+            } else {
+                stutter::ThreadLoad::default()
+            };
             if self.live_samples.len() >= 60 {
                 self.live_samples.pop_front();
             }
@@ -1390,7 +1397,7 @@ impl Meter {
                 game_disk_mb_s: disk_mb,
                 present_mode: self.stats.present_mode,
                 iflip_dropped: iflip_dropped_1s,
-                threads: stutter::ThreadLoad::default(),
+                threads,
                 worst_ms: self.stats.worst,
                 median_ms: self.stats.ms,
             });
@@ -1433,6 +1440,12 @@ impl Meter {
         if pid != self.target {
             self.target = pid;
             self.scanned = None;
+            self.live_threads.clear();
+            if pid != 0 && !self.session.exe.is_empty() {
+                if let Some(mode) = entry(cfg, &self.session.exe).map(|g| g.cpu_sets).filter(|&m| m != 0) {
+                    crate::sys::cpusets::apply(pid, mode);
+                }
+            }
             let reflex = frames::reflex_pids().contains(&pid);
             if let Some(t) = &mut self.tracker {
                 t.set_target(pid);
@@ -1495,6 +1508,7 @@ impl Meter {
     fn enter(&mut self, cfg: &mut Config, exe: String, pid: u32, path: String, snap: &monitor::Snapshot) {
         self.stop_log(cfg);
         self.live_samples.clear();
+        self.live_threads.clear();
         self.last_iflip_drops = 0;
         self.dyn_cap.reset();
         self.fg_guard_note = None;
@@ -1518,9 +1532,9 @@ impl Meter {
         }
         if crate::pages::is_on(cfg, crate::pages::Page::Energy) {
             self.apply_game_plan(listed.as_ref());
-            if let Some(mode) = listed.as_ref().map(|g| g.cpu_sets).filter(|&m| m != 0) {
-                crate::sys::cpusets::apply(pid, mode);
-            }
+        }
+        if let Some(mode) = listed.as_ref().map(|g| g.cpu_sets).filter(|&m| m != 0) {
+            crate::sys::cpusets::apply(pid, mode);
         }
         self.session.opened = listed.as_ref().and_then(|g| driver_limit(g, 1));
         self.session.opened_preset = listed.as_ref().map_or(0, |g| g.preset);
@@ -1600,6 +1614,7 @@ impl Meter {
         self.session = Session::default();
         self.stats = Stats::default();
         self.live_samples.clear();
+        self.live_threads.clear();
         self.last_iflip_drops = 0;
         self.apply_view(VIEW_OFF);
         self.tracker = None;
@@ -1620,7 +1635,7 @@ impl Meter {
     /// Chamado quatro vezes por segundo com o medidor na tela.
     pub fn paint(&mut self, cfg: &Config, snap: &monitor::Snapshot, hdr_light: Option<(bool, hdr::Light)>) {
         if let Some(t) = &self.tracker {
-            self.stats = t.stats();
+            self.stats = t.peek_stats();
         }
         if self.tag.as_ref().is_some_and(|t| t.1.elapsed().as_secs() >= 6) {
             self.tag = None;
@@ -1940,9 +1955,9 @@ impl Meter {
                         self.session.opened.map_or("Sem limite".to_string(), |v| format!("{v} FPS"))
                     };
                     out.push(Line::Pair("Ativo agora".into(), now, TEXT));
-                    if self.limiter.as_ref().is_some_and(|l| l.swap_upgraded()) {
-                        out.push(Line::Pair("Swapchain".into(), "Flip + Tearing".into(), ACCENT));
-                    }
+                }
+                if self.limiter.as_ref().is_some_and(|l| l.swap_upgraded()) {
+                    out.push(Line::Pair("Swapchain".into(), "Flip + Tearing".into(), ACCENT));
                 }
             } else {
                 out.push(Line::Pair("Modo".into(), "Desligado".to_string(), TEXT));

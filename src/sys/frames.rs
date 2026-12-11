@@ -190,8 +190,18 @@ impl State {
     }
 
     /// História limpa, sem perder o que não é história.
+    /// Quando o mesmo alvo volta depois de pausa/Alt+Tab (`STALE_MS`), preserva `iflip_drops` e `last_mode`.
     fn fresh(&mut self, target: u32) -> Self {
-        Self { target, quiet: self.quiet, rec: self.rec.take(), presents: std::mem::take(&mut self.presents), ..Default::default() }
+        let same = target == self.target && target != 0;
+        Self {
+            target,
+            quiet: self.quiet,
+            rec: self.rec.take(),
+            presents: std::mem::take(&mut self.presents),
+            iflip_drops: if same { self.iflip_drops } else { 0 },
+            last_mode: if same { self.last_mode } else { PresentMode::Unknown },
+            ..Default::default()
+        }
     }
 }
 
@@ -673,7 +683,17 @@ impl Tracker {
         (top, own)
     }
 
+    /// Leitura de 1 Hz (drena contadores por segundo e contabiliza quedas de DirectFlip).
     pub fn stats(&self) -> Stats {
+        self.stats_with_reset(true)
+    }
+
+    /// Leitura não destrutiva para o desenho a 4 Hz: não zera contadores do segundo em curso.
+    pub fn peek_stats(&self) -> Stats {
+        self.stats_with_reset(false)
+    }
+
+    fn stats_with_reset(&self, drain: bool) -> Stats {
         let mut out = Stats::default();
         let mut g = STATE.lock().unwrap();
         let Some(s) = g.as_mut() else { return out };
@@ -685,6 +705,8 @@ impl Tracker {
         if s.times.back().is_some_and(|last| (now - last) as f32 * tick > STALE_MS) {
             // Número antigo parece medição: sem quadro novo, a história sai inteira.
             *s = s.fresh(s.target);
+            out.iflip_drops = s.iflip_drops;
+            out.present_mode = s.last_mode;
             return out;
         }
         let ms: Vec<f32> = s.times.iter().zip(s.times.iter().skip(1)).map(|(a, b)| (b - a) as f32 * tick).filter(|v| *v > 0.0).collect();
@@ -693,22 +715,26 @@ impl Tracker {
         let raw_mode = pick_present_mode(s.modes, if s.flips > 0 { PresentMode::HardwareIndependentFlip } else { s.last_mode });
         // Se houve flip direto nos últimos 250 ms, PresentHistory solto na borda não conta como queda para DWM.
         let mode = if !raw_mode.is_direct() && recent_direct && s.last_mode.is_direct() { s.last_mode } else { raw_mode };
-        if s.last_mode.is_direct() && !mode.is_direct() && mode != PresentMode::Unknown {
-            s.iflip_drops += 1;
-            out.iflip_dropped_now = true;
-        }
-        if mode != PresentMode::Unknown {
-            s.last_mode = mode;
+        if drain {
+            if s.last_mode.is_direct() && !mode.is_direct() && mode != PresentMode::Unknown {
+                s.iflip_drops += 1;
+                out.iflip_dropped_now = true;
+            }
+            if mode != PresentMode::Unknown {
+                s.last_mode = mode;
+            }
         }
         out.present_mode = mode;
         out.iflip_drops = s.iflip_drops;
         out.direct = s.flips > 0 || mode.is_direct();
         out.by_flip = s.by_flip > 0;
         out.by_user = s.by_user > 0;
-        s.by_user = 0;
-        s.flips = 0;
-        s.by_flip = 0;
-        s.modes = [0; 5];
+        if drain {
+            s.by_user = 0;
+            s.flips = 0;
+            s.by_flip = 0;
+            s.modes = [0; 5];
+        }
         let last = *s.times.back().unwrap_or(&0);
         let since = |list: &VecDeque<i64>, t: f32| list.iter().rev().take_while(|v| (last - **v) as f32 * tick < t).count();
         // Cadência real de exibição na tela (`MsBetweenDisplayChange`), separada do `Present()`.
@@ -881,5 +907,17 @@ mod tests {
         assert_eq!(pick_present_mode([0, 5, 0, 10, 0], PresentMode::Unknown), PresentMode::HardwareComposedIndependentFlip);
         assert_eq!(pick_present_mode([0, 0, 0, 10, 0], PresentMode::Unknown), PresentMode::ComposedFlip);
         assert_eq!(pick_present_mode([0, 0, 0, 0, 4], PresentMode::Unknown), PresentMode::ComposedCopy);
+    }
+
+    #[test]
+    fn fresh_preserves_iflip_drops_only_on_same_target() {
+        let mut s = State { target: 42, iflip_drops: 3, last_mode: PresentMode::HardwareIndependentFlip, ..Default::default() };
+        let same = s.fresh(42);
+        assert_eq!(same.iflip_drops, 3);
+        assert_eq!(same.last_mode, PresentMode::HardwareIndependentFlip);
+        let mut s2 = same;
+        let other = s2.fresh(99);
+        assert_eq!(other.iflip_drops, 0);
+        assert_eq!(other.last_mode, PresentMode::Unknown);
     }
 }

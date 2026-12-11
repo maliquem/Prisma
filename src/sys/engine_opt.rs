@@ -317,15 +317,15 @@ pub fn set_launch_arg(exe: &str, arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Texto pronto para colar em Opções de Inicialização da Steam.
-pub fn steam_launch_option(exe: &str, needs_wrapper: bool) -> String {
+/// Texto pronto para colar em Opções de Inicialização da Steam (`None` se nem wrapper nem argumento estiver ativo).
+pub fn steam_launch_option(exe: &str, needs_wrapper: bool) -> Option<String> {
     let arg = get(exe).launch_arg;
-    if needs_wrapper {
-        crate::sys::autohdr::launch_option()
-    } else if !arg.is_empty() && is_allowed_launch_arg(&arg) {
-        arg
-    } else {
-        crate::sys::autohdr::launch_option()
+    let valid_arg = (!arg.is_empty() && is_allowed_launch_arg(&arg)).then_some(arg);
+    match (needs_wrapper, valid_arg) {
+        (true, Some(a)) => Some(format!("{} {a}", crate::sys::autohdr::launch_option())),
+        (true, None) => Some(crate::sys::autohdr::launch_option()),
+        (false, Some(a)) => Some(a),
+        (false, None) => None,
     }
 }
 
@@ -590,8 +590,10 @@ pub fn find_unity_boot_config(exe_path: &Path) -> Option<PathBuf> {
 pub fn recommended_unity_workers() -> u8 {
     let topo = crate::sys::cpusets::topology();
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-    let phys = if topo.kind == crate::sys::cpusets::TopologyKind::Hybrid && !topo.p_core_ids.is_empty() {
-        (topo.p_core_ids.len() / 2).max(2)
+    let phys = if topo.kind == crate::sys::cpusets::TopologyKind::Hybrid && topo.p_physical_cores > 0 {
+        topo.p_physical_cores
+    } else if topo.physical_cores > 0 {
+        topo.physical_cores
     } else {
         (logical / 2).max(2)
     };
@@ -1234,8 +1236,20 @@ pub fn latest_metric(exe: &str) -> Option<SessionMetric> {
     latest_metric_in(&crate::sys::gamelog::root(), exe)
 }
 
+/// Confere prefixo de carimbo `YYYY-MM-DD ` (ou `YYYY-MM-DD_`), impedindo `doom.exe` de casar com `doom eternal 2026-...`.
+fn is_log_stamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && (b.len() == 10 || b[10] == b' ' || b[10] == b'_')
+}
+
 pub fn latest_metric_in(root: &Path, exe: &str) -> Option<SessionMetric> {
-    let stem = exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_ascii_lowercase();
+    let stem = crate::sys::gamelog::exe_stem(exe).to_ascii_lowercase();
     if stem.is_empty() {
         return None;
     }
@@ -1244,7 +1258,9 @@ pub fn latest_metric_in(root: &Path, exe: &str) -> Option<SessionMetric> {
         .ok()?
         .flatten()
         .filter_map(|e| {
-            let ok = e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name().to_string_lossy().to_ascii_lowercase().starts_with(&prefix);
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            let ok = e.file_type().is_ok_and(|t| t.is_dir())
+                && name.strip_prefix(&prefix).is_some_and(is_log_stamp);
             if !ok {
                 return None;
             }
@@ -1568,6 +1584,12 @@ mod tests {
         let latest = latest_metric_in(&root, "eldenring.exe").unwrap();
         assert_eq!(latest.ts_unix, 200);
         assert!((latest.low1 - 71.0).abs() < 0.1);
+        // Prefixo curto não pode casar com outro jogo (ex.: `doom.exe` não pode ler pasta de `doom eternal`).
+        let sequel = root.join("doom eternal 2026-12-11 10-00-00");
+        std::fs::create_dir_all(&sequel).unwrap();
+        std::fs::write(sequel.join("metrics.json"), serde_json::to_string(&m2).unwrap()).unwrap();
+        assert!(latest_metric_in(&root, "doom.exe").is_none());
+        assert!(latest_metric_in(&root, "EldenRing.EXE").is_some());
         let (msg, improved) = format_before_after(&m1, &latest);
         assert!(improved);
         assert!(msg.contains("46") && msg.contains("71"));

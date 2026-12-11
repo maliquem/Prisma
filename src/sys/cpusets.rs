@@ -46,6 +46,10 @@ pub struct Topology {
     /// IDs de CPU Set do CCD 1 (em `MultiCcd`; nos X3D é o CCD de frequência).
     pub ccd1_ids: Vec<u32>,
     pub total_logical: usize,
+    /// Núcleos físicos totais distintos (`(group, core_index)`).
+    pub physical_cores: usize,
+    /// Núcleos físicos P-cores (em `Hybrid`; 0 fora de `Hybrid`).
+    pub p_physical_cores: usize,
 }
 
 impl Topology {
@@ -72,6 +76,13 @@ impl Topology {
     }
 }
 
+fn unique_cores(entries: impl Iterator<Item = (u16, u8)>) -> usize {
+    let mut cores: Vec<(u16, u8)> = entries.collect();
+    cores.sort_unstable();
+    cores.dedup();
+    cores.len()
+}
+
 /// Função pura: classifica a topologia a partir da lista crua de `SYSTEM_CPU_SET_INFORMATION`.
 pub fn analyze_topology(entries: &[CpuSetEntry]) -> Topology {
     let total_logical = entries.len();
@@ -82,9 +93,12 @@ pub fn analyze_topology(entries: &[CpuSetEntry]) -> Topology {
             ccd0_ids: Vec::new(),
             ccd1_ids: Vec::new(),
             total_logical: 0,
+            physical_cores: 0,
+            p_physical_cores: 0,
         };
     }
 
+    let physical_cores = unique_cores(entries.iter().map(|e| (e.group, e.core_index)));
     let min_eff = entries.iter().map(|e| e.efficiency_class).min().unwrap_or(0);
     let max_eff = entries.iter().map(|e| e.efficiency_class).max().unwrap_or(0);
     if max_eff > min_eff {
@@ -94,12 +108,17 @@ pub fn analyze_topology(entries: &[CpuSetEntry]) -> Topology {
             .filter(|e| e.efficiency_class == max_eff)
             .map(|e| e.id)
             .collect();
+        let p_physical_cores = unique_cores(
+            entries.iter().filter(|e| e.efficiency_class == max_eff).map(|e| (e.group, e.core_index)),
+        );
         return Topology {
             kind: TopologyKind::Hybrid,
             p_core_ids,
             ccd0_ids: Vec::new(),
             ccd1_ids: Vec::new(),
             total_logical,
+            physical_cores,
+            p_physical_cores,
         };
     }
 
@@ -125,6 +144,8 @@ pub fn analyze_topology(entries: &[CpuSetEntry]) -> Topology {
             ccd0_ids,
             ccd1_ids,
             total_logical,
+            physical_cores,
+            p_physical_cores: 0,
         };
     }
 
@@ -134,6 +155,8 @@ pub fn analyze_topology(entries: &[CpuSetEntry]) -> Topology {
         ccd0_ids: Vec::new(),
         ccd1_ids: Vec::new(),
         total_logical,
+        physical_cores,
+        p_physical_cores: 0,
     }
 }
 
@@ -196,6 +219,8 @@ pub fn topology() -> &'static Topology {
                     ccd0_ids: Vec::new(),
                     ccd1_ids: Vec::new(),
                     total_logical: 24,
+                    physical_cores: 16,
+                    p_physical_cores: 8,
                 };
             }
             if kind.eq_ignore_ascii_case("ccd") {
@@ -205,6 +230,8 @@ pub fn topology() -> &'static Topology {
                     ccd0_ids: (256..272).collect(),
                     ccd1_ids: (272..288).collect(),
                     total_logical: 32,
+                    physical_cores: 16,
+                    p_physical_cores: 0,
                 };
             }
         }
@@ -291,5 +318,21 @@ mod tests {
     fn live_query_returns_at_least_one_logical_cpu() {
         let entries = query_system_entries();
         assert!(!entries.is_empty());
+    }
+
+    #[test]
+    fn counts_physical_cores_without_assuming_smt() {
+        // Intel Core Ultra 200S / Arrow Lake (8 P-cores sem HT + 16 E-cores)
+        let mut entries = Vec::new();
+        for i in 0..8 {
+            entries.push(CpuSetEntry { id: 256 + i, group: 0, core_index: i as u8, llc_index: 0, efficiency_class: 1 });
+        }
+        for i in 0..16 {
+            entries.push(CpuSetEntry { id: 264 + i, group: 0, core_index: (8 + i) as u8, llc_index: 0, efficiency_class: 0 });
+        }
+        let topo = analyze_topology(&entries);
+        assert_eq!(topo.kind, TopologyKind::Hybrid);
+        assert_eq!(topo.p_physical_cores, 8);
+        assert_eq!(topo.physical_cores, 24);
     }
 }

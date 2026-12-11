@@ -124,7 +124,7 @@ impl Feature {
 }
 
 /// Chaves de `config.ini` que nunca entram no pacote (segredos, tokens ou estado exclusivo da máquina).
-pub const EXCLUDED_INI_KEYS: [&str; 9] = [
+pub const EXCLUDED_INI_KEYS: [&str; 10] = [
     "safe_key",
     "safe_ds_key",
     "safe_claude_key",
@@ -134,6 +134,7 @@ pub const EXCLUDED_INI_KEYS: [&str; 9] = [
     "upd_checked",
     "upd_found",
     "seen_version",
+    "plans_rev",
 ];
 
 pub fn feature_of_ini_key(k: &str) -> Option<Feature> {
@@ -1292,6 +1293,7 @@ pub fn apply_preview_in(
     next.upd_checked = cfg.upd_checked;
     next.upd_found = cfg.upd_found.clone();
     next.seen_version = cfg.seen_version.clone();
+    next.plans_rev = cfg.plans_rev;
     next.parse_lines(&merged);
     if !selected.contains(&Feature::General) {
         next.funcs_off = cfg.funcs_off.clone();

@@ -776,7 +776,9 @@ pub fn start(background: bool) {
             macro_hud: crate::overlays::MacroHud::new(),
             cfg,
         };
-        app.first_run();
+        if !app.first_run() {
+            app.sync_prisma_plans();
+        }
         #[cfg(debug_assertions)]
         for a in std::env::args() {
             if let Some(path) = a.strip_prefix("--test-grab=") {
@@ -1282,19 +1284,87 @@ fn tray_remove(hub: HWND) {
 }
 
 impl App {
-    /// Na primeira vez, cria os planos do Prisma. O jogo segue no plano que já estava.
-    fn first_run(&mut self) {
+    /// Na primeira vez, cria os planos do Prisma e vincula ambos à troca automática.
+    fn first_run(&mut self) -> bool {
         if !self.cfg.first_run {
-            return;
+            return false;
         }
         self.cfg.first_run = false;
         // O modo portátil não deixa rastros: planos só na versão instalada.
-        if self.installed {
-            if let (Some(rest), _) = power::ensure_prisma_plans() {
-                self.cfg.plan_rest = rest;
+        if self.installed && !std::env::args().any(|a| a.starts_with("--test-")) {
+            let res = power::reapply_prisma_plans();
+            self.bind_prisma_plans(&res, true);
+            if res.applied {
+                self.cfg.plans_rev = power::PLANS_REV;
             }
         }
         self.cfg.save();
+        true
+    }
+
+    /// Reaplica os planos Prisma uma única vez após atualização de perfil, mantendo os mesmos GUIDs.
+    fn sync_prisma_plans(&mut self) {
+        if !self.installed || self.cfg.plans_rev >= power::PLANS_REV || std::env::args().any(|a| a.starts_with("--test-")) {
+            return;
+        }
+        let plans = power::list();
+        let had_any = plans
+            .iter()
+            .any(|p| power::is_prisma(&p.name, power::NAME_REST) || power::is_prisma(&p.name, power::NAME_GAME));
+        if !had_any {
+            self.cfg.plans_rev = power::PLANS_REV;
+            self.cfg.save();
+            return;
+        }
+        self.backup_prisma_plans(&plans);
+        let res = power::reapply_prisma_plans();
+        if !res.applied {
+            return;
+        }
+        self.bind_prisma_plans(&res, false);
+        self.cfg.plans_rev = power::PLANS_REV;
+        self.cfg.save();
+    }
+
+    fn backup_prisma_plans(&self, plans: &[Plan]) {
+        let dir = crate::config::data_dir().join("planos");
+        for p in plans {
+            if power::is_prisma(&p.name, power::NAME_REST) || power::is_prisma(&p.name, power::NAME_GAME) {
+                crate::sys::powerplan::backup(&dir, &p.id);
+            }
+        }
+    }
+
+    fn bind_prisma_plans(&mut self, res: &power::PrismaPlans, force: bool) {
+        if let Some(rest) = &res.rest {
+            if force || self.cfg.plan_rest.is_empty() || self.cfg.plan_rest.eq_ignore_ascii_case(power::BALANCED_ID) {
+                self.cfg.plan_rest = rest.clone();
+            }
+        }
+        if let Some(game) = &res.game {
+            if force || self.cfg.plan_game.is_empty() || self.cfg.plan_game.eq_ignore_ascii_case(power::HIGH_PERF_ID) {
+                self.cfg.plan_game = game.clone();
+            }
+        }
+    }
+
+    /// Cria ou refaz Prisma Repouso e Prisma Jogo no mesmo GUID (botão da aba Energia).
+    pub fn apply_prisma_plans(&mut self, creating: bool) {
+        let cur = power::list();
+        self.backup_prisma_plans(&cur);
+        let res = power::reapply_prisma_plans();
+        if !res.applied {
+            self.refresh_plans();
+            let hint = if self.elevated { "O Windows não aplicou os planos" } else { "Precisa do Prisma como administrador" };
+            self.toast.info(hint);
+            return;
+        }
+        self.bind_prisma_plans(&res, creating);
+        self.cfg.plans_rev = power::PLANS_REV;
+        self.cfg.save();
+        self.refresh_plans();
+        self.apply_power_choice();
+        self.toast.info(if creating { "Planos Prisma criados" } else { "Planos Prisma atualizados" });
     }
 
     /// Abrir uma versão mais nova que a última aberta mostra o que mudou desde ela. `before` é a
@@ -3787,6 +3857,14 @@ impl App {
     pub fn reset_defaults(&mut self, page: Defaults) {
         let prev_power = (self.cfg.power_auto, self.cfg.plan_fixed.clone());
         self.cfg.reset(page);
+        if matches!(page, Defaults::Energy) {
+            if let Some(p) = self.plans.iter().find(|p| power::is_prisma(&p.name, power::NAME_REST)) {
+                self.cfg.plan_rest = p.id.clone();
+            }
+            if let Some(p) = self.plans.iter().find(|p| power::is_prisma(&p.name, power::NAME_GAME)) {
+                self.cfg.plan_game = p.id.clone();
+            }
+        }
         self.cfg.save();
         match page {
             Defaults::Capture => {
@@ -3806,8 +3884,11 @@ impl App {
                 self.register_hotkeys();
             }
             Defaults::Fullscreen => self.register_hotkeys(),
-            Defaults::Energy if self.cfg.power_auto != prev_power.0 || !self.cfg.plan_fixed.eq_ignore_ascii_case(&prev_power.1) => {
-                crate::link::options_changed("");
+            Defaults::Energy => {
+                let switched = self.apply_power_choice();
+                if !switched && (self.cfg.power_auto != prev_power.0 || !self.cfg.plan_fixed.eq_ignore_ascii_case(&prev_power.1)) {
+                    crate::link::options_changed("");
+                }
             }
             _ => {}
         }

@@ -223,6 +223,9 @@ unsafe extern "system" fn probe_veh(info: *mut ExceptionPointers) -> i32 {
 struct CacheLine([u8; 64]);
 
 #[cfg(target_arch = "x86_64")]
+static PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_arch = "x86_64")]
 unsafe fn cpu_wait_mwaitx(cycles: u32) {
     let line = CacheLine([0u8; 64]);
     let ptr = line.0.as_ptr();
@@ -238,7 +241,7 @@ unsafe fn cpu_wait_mwaitx(cycles: u32) {
         "mov ecx, 2",
         ".byte 0x0f, 0x01, 0xfb",
         "xchg rbx, {tmp}",
-        in("rax") ptr,
+        inout("rax") ptr => _,
         tmp = inout(reg) cycles as u64 => _,
         out("rcx") _,
         out("rdx") _,
@@ -263,6 +266,7 @@ unsafe fn cpu_wait_tpause(cycles: u32) {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn probe_guarded(use_mwaitx: bool) -> bool {
+    let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     PROBE_FAULTED.store(false, SeqCst);
     let h = AddVectoredExceptionHandler(1, probe_veh);
     if h.is_null() {
@@ -270,23 +274,8 @@ unsafe fn probe_guarded(use_mwaitx: bool) -> bool {
     }
     let line = CacheLine([0u8; 64]);
     let ptr = line.0.as_ptr();
-    let mut start_ip: usize = 0;
-    let mut end_ip: usize = 0;
-    std::arch::asm!(
-        "lea {s}, [rip + 2f]",
-        "lea {e}, [rip + 3f]",
-        "jmp 4f",
-        "2:",
-        "nop",
-        "3:",
-        "nop",
-        "4:",
-        s = out(reg) start_ip,
-        e = out(reg) end_ip,
-        options(nostack, nomem),
-    );
-    let _ = (start_ip, end_ip);
     // Executa 1 instrução mínima protegida por rótulos exatos [2f..3f] no VEH.
+    // Em MWAITX, `xchg rbx` envolve [2f..3f] (monitorx não usa RBX), garantindo restauração de RBX mesmo em #UD/#GP.
     let mut ok = true;
     if use_mwaitx {
         std::arch::asm!(
@@ -294,19 +283,19 @@ unsafe fn probe_guarded(use_mwaitx: bool) -> bool {
             "lea r9, [rip + 3f]",
             "mov [{trap}], r8",
             "mov [{rec}], r9",
+            "xchg rbx, {tmp}",
             "2:",
             "xor ecx, ecx",
             "xor edx, edx",
             ".byte 0x0f, 0x01, 0xfa",
-            "xchg rbx, {tmp}",
             "xor eax, eax",
             "mov ecx, 2",
             ".byte 0x0f, 0x01, 0xfb",
-            "xchg rbx, {tmp}",
             "3:",
+            "xchg rbx, {tmp}",
             trap = in(reg) &PROBE_TRAP_RIP as *const AtomicUsize,
             rec = in(reg) &PROBE_RECOVER_RIP as *const AtomicUsize,
-            in("rax") ptr,
+            inout("rax") ptr => _,
             tmp = inout(reg) 64u64 => _,
             out("r8") _,
             out("r9") _,
@@ -911,6 +900,12 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
     }
 
     let mut out_flags = flags;
+    if mode != PACE_REFLEX && !ctx.dev.is_null() {
+        let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
+        if r.enabled {
+            let _ = r.configure(ctx.dev, false, 0);
+        }
+    }
     match mode {
         PACE_FRONT => {
             s.pace_active_mode.store(2, Relaxed);
@@ -942,10 +937,6 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
         }
         _ => {
             // PACE_ASYNC (padrão VRR): espera acontece DEPOIS do Present.
-            let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-            if r.enabled && !ctx.dev.is_null() {
-                let _ = r.configure(ctx.dev, false, 0);
-            }
             s.pace_active_mode.store(1, Relaxed);
             s.reflex_active.store(0, Relaxed);
         }

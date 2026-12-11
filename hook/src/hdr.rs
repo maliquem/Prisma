@@ -144,7 +144,16 @@ unsafe fn register_upgraded(chain: Ptr, added_flags: u32) {
         }
     }
     let mut list = UPGRADED.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|u| u.chain != chain as usize);
+    list.retain(|u| {
+        if u.chain == chain as usize {
+            if u.wait_handle != 0 && u.wait_handle != wait_handle {
+                let _ = CloseHandle(HANDLE(u.wait_handle as *mut _));
+            }
+            false
+        } else {
+            true
+        }
+    });
     list.push(UpgradedChain { chain: chain as usize, added_flags, wait_handle });
     if let Some(s) = shared() {
         s.swap_upgraded.store(1, Relaxed);

@@ -174,8 +174,14 @@ CPU acima de 35% por 20 s	CPU 高于 35% 持续 20 秒
 Carga alta há {} min	高负载持续 {} 分钟
 Com jogo ou carga pesada	运行游戏或高负载时
 Criar planos Prisma	创建 Prisma 电源计划
+Refazer planos Prisma	重建 Prisma 计划
+Planos Prisma criados	Prisma 电源计划已创建
+Planos Prisma atualizados	Prisma 电源计划已更新
+O Windows não aplicou os planos	Windows 未应用这些电源计划
 Prisma Jogo	Prisma 游戏
 Prisma Repouso	Prisma 空闲
+Consumo, calor e ruído baixos no ocioso e em tarefas leves, mantendo resposta ágil.	空闲与轻度任务时保持低功耗、低温和静音，同时响应灵敏。
+Desempenho máximo e baixa latência em jogos e tarefas pesadas, preservando o agendador do Windows.	游戏和重负载时提供最高性能与低延迟，同时保留 Windows 调度器行为。
 Em repouso	空闲时
 Energia	电源
 GPU 3D acima de 40% por 5 s	GPU 3D 高于 40% 持续 5 秒
