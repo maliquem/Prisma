@@ -137,7 +137,6 @@ pub enum FixOp {
         key: String,
         value_name: String,
     },
-    FlushDns,
 
     // --- S2 (Admin via --diag-apply, reversível no diário) ---
     MovePagefile {
@@ -158,6 +157,9 @@ pub enum FixOp {
     ToggleMpo {
         disable: bool,
     },
+    ToggleHags {
+        enable: bool,
+    },
 
     // --- S3 (Admin, confirmação dupla + pré-checagens rígidas) ---
     OfflineFailingDisk {
@@ -165,6 +167,8 @@ pub enum FixOp {
         expected_model: String,
         expected_serial: String,
         expected_size: u64,
+        #[serde(default)]
+        expected_unique_id: String,
     },
     DisableLegacyDriver {
         service: String,
@@ -194,7 +198,6 @@ pub enum Shortcut {
     ToolsAdvanced,
     ToolsDrivers,
     ToolsMemory,
-    Tweaks,
     Energy,
     DisplaySettings,
     CoreIsolation,
@@ -308,6 +311,8 @@ pub struct DiskSnap {
     pub number: u32,
     pub model: String,
     pub serial: String,
+    #[serde(default)]
+    pub unique_id: String,
     pub bus: String,
     pub ssd: bool,
     pub size_bytes: u64,
@@ -371,6 +376,8 @@ pub struct OomEvent {
 pub struct ProcLeakSnap {
     pub pid: u32,
     pub name: String,
+    #[serde(default)]
+    pub cpu_pct: f32,
     pub ram_mb: u64,
     pub handles: u32,
     pub gdi: u32,
@@ -417,6 +424,8 @@ pub struct VulkanLayerSnap {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct VideoSnap {
     pub nvml: Option<NvmlDiag>,
+    #[serde(default)]
+    pub dxgi_vram_bytes: u64,
     pub nv_global_pstate_pref: Option<u32>,
     pub nvlddmkm_153_30d: u32,
     pub nvlddmkm_153_3d: u32,
@@ -427,6 +436,10 @@ pub struct VideoSnap {
     pub edid_overrides: Vec<String>,
     pub hags_on: Option<bool>,
     pub mpo_disabled: bool,
+    #[serde(default)]
+    pub unsupported_modes_allowed: Option<u32>,
+    #[serde(default)]
+    pub dx_user_global_settings: String,
     pub vulkan_layers: Vec<VulkanLayerSnap>,
     pub active_overlays: Vec<String>,
 }
@@ -449,7 +462,11 @@ pub struct NicPowerSnap {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct LoopingServiceSnap {
+    /// Nome real do serviço no SCM (`lpServiceName`), usado pelo `OpenServiceW`.
     pub name: String,
+    /// Nome de exibição do Windows (`lpDisplayName`), mostrado na UI.
+    #[serde(default)]
+    pub display_name: String,
     pub crash_count_30d: u32,
     pub distinct_boots: u32,
 }
@@ -472,8 +489,12 @@ pub struct DriversSnap {
     pub usb_bt_failures_30d: u32,
     pub usb_bt_details: Vec<String>,
     pub looping_services: Vec<LoopingServiceSnap>,
+    #[serde(default)]
+    pub scm_7009_timeouts_30d: u32,
     pub crashing_apps: Vec<CrashingAppSnap>,
     pub winlogon_1002_30d: u32,
+    #[serde(default)]
+    pub app_4176_30d: u32,
     pub wu_failures_20_30d: u32,
 }
 
@@ -487,6 +508,9 @@ pub struct PowerPlanDiag {
     pub pcie_aspm_ac: Option<u32>,
     pub proc_throttle_min_ac: Option<u32>,
     pub proc_throttle_max_ac: Option<u32>,
+    /// Saída resumida de `powercfg /requests` (somente quando elevado).
+    #[serde(default)]
+    pub power_requests: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -599,20 +623,29 @@ fn replace_ci(haystack: &str, needle: &str, replacement: &str) -> String {
 
 /// Exporta relatório técnico em Markdown limpo, sem dados pessoais.
 pub fn export_report(rep: &DiagReport) -> String {
+    use crate::i18n::tr;
     let mut s = String::new();
-    s.push_str("# Relatório de Diagnóstico do Sistema — Prisma\n\n");
+    s.push_str(&format!("# {}\n\n", tr("Relatório de Diagnóstico do Sistema — Prisma")));
     s.push_str(&format!(
-        "- Modo: {} | Tempo de coleta: {:.1} s\n",
-        if rep.snapshot.elevated { "Administrador (completo)" } else { "Usuário padrão (sem UAC)" },
+        "- {}: {} | {}: {:.1} s\n",
+        tr("Modo"),
+        if rep.snapshot.elevated { tr("Varredura completa (Admin)") } else { tr("Modo padrão (sem UAC)") },
+        tr("Tempo de coleta"),
         rep.snapshot.collect_duration_ms as f64 / 1000.0
     ));
     s.push_str(&format!(
-        "- Resumo: {} Crítico · {} Alto · {} Médio · {} Dica · {} OK\n",
-        rep.counts.critico, rep.counts.alto, rep.counts.medio, rep.counts.dica, rep.counts.ok
+        "- {}: {} {} · {} {} · {} {} · {} {} · {} {}\n",
+        tr("Resumo"),
+        rep.counts.critico, tr("Crítico"),
+        rep.counts.alto, tr("Alto"),
+        rep.counts.medio, tr("Médio"),
+        rep.counts.dica, tr("Dica"),
+        rep.counts.ok, tr("OK")
     ));
     if !rep.snapshot.smbios.board_product.is_empty() {
         s.push_str(&format!(
-            "- Placa-mãe: {} {} | BIOS: {} ({})\n",
+            "- {}: {} {} | BIOS: {} ({})\n",
+            tr("Placa-mãe"),
             rep.snapshot.smbios.board_manufacturer,
             rep.snapshot.smbios.board_product,
             rep.snapshot.smbios.bios_version,
@@ -624,7 +657,7 @@ pub fn export_report(rep: &DiagReport) -> String {
     }
     if let Some(nv) = &rep.snapshot.video.nvml {
         s.push_str(&format!(
-            "- GPU: {} (driver {}) | PCIe {}.0 x{} (máx {}.0 x{}) | BAR1 {:.0} MiB\n",
+            "- GPU: {} (driver {}) | PCIe {}.0 x{} (max {}.0 x{}) | BAR1 {:.0} MiB\n",
             nv.name,
             nv.driver,
             nv.curr_pcie_gen,
@@ -635,16 +668,16 @@ pub fn export_report(rep: &DiagReport) -> String {
         ));
     }
     if !rep.snapshot.partial_timeouts.is_empty() {
-        s.push_str(&format!("- Coletores com timeout parcial: {}\n", rep.snapshot.partial_timeouts.join(", ")));
+        s.push_str(&format!("- {}: {}\n", tr("Coletores com timeout parcial"), rep.snapshot.partial_timeouts.join(", ")));
     }
-    s.push_str("\n## Achados\n\n");
+    s.push_str(&format!("\n## {}\n\n", tr("Achados")));
     for d in &rep.diagnoses {
         s.push_str(&format!(
             "### [{}] {} ({} · {} · {})\n{}\n",
-            d.severity.label(),
+            tr(d.severity.label()),
             d.title,
-            d.confidence.label(),
-            d.domain.label(),
+            tr(d.confidence.label()),
+            tr(d.domain.label()),
             d.code,
             d.summary
         ));
@@ -652,9 +685,9 @@ pub fn export_report(rep: &DiagReport) -> String {
             s.push_str(&format!("- {e}\n"));
         }
         if !d.fixes.is_empty() {
-            s.push_str("- Propostas automáticas:\n");
+            s.push_str(&format!("- {}:\n", tr("Melhorias propostas")));
             for f in &d.fixes {
-                s.push_str(&format!("  - [{}] {} — Risco: {}\n", f.tier.label(), f.title, f.risk_warning));
+                s.push_str(&format!("  - [{}] {} — {} {}\n", tr(f.tier.label()), f.title, tr("Aviso de risco:"), f.risk_warning));
             }
         }
         s.push('\n');

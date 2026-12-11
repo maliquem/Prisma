@@ -24,10 +24,13 @@ impl Hive {
         }
     }
     pub fn parse(s: &str) -> Hive {
-        if s == "HKLM" {
-            Hive::Machine
-        } else {
-            Hive::User
+        Self::try_parse(s).unwrap_or(Hive::User)
+    }
+    pub fn try_parse(s: &str) -> Option<Hive> {
+        match s {
+            "HKLM" => Some(Hive::Machine),
+            "HKCU" => Some(Hive::User),
+            _ => None,
         }
     }
 }

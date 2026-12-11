@@ -4077,7 +4077,7 @@ Colocar {} ({}) em Offline	Перевести {} ({}) в Offline
 Marca PhysicalDrive{} (modelo {}, serial {}) como Offline no Windows (validado antes de executar).	Переводит PhysicalDrive{} (модель {}, серийный {}) в Offline в Windows (с повторной проверкой).
 ALTO IMPACTO: o disco desaparece do Explorador de Arquivos até ser religado no Gerenciamento de Disco. Confirme que já copiou os dados importantes antes de aplicar.	ВЫСОКИЙ РИСК: диск исчезнет из Проводника до включения в «Управлении дисками». Сначала скопируйте важные данные.
 Mover pagefile.sys para {}: (gerenciado pelo sistema)	Перенести pagefile.sys на {}: (по выбору системы)
-Altera PagingFiles para `{}:\\pagefile.sys 0 0` liberando o espaço preso em C:.	Задаёт PagingFiles `{}:\\pagefile.sys 0 0`, освобождая место на C:.
+Altera PagingFiles para `{}:\pagefile.sys 0 0` liberando o espaço preso em C:.	Задаёт PagingFiles `{}:\pagefile.sys 0 0`, освобождая место на C:.
 Pagefile fora de C:: o Windows não consegue gravar dump de tela azul (BSOD) sem um pagefile mínimo em C:. Requer reinício e pode ser desfeito no Diário.	Pagefile не на C:: Windows не запишет дамп BSOD без минимального файла подкачки на C:. Нужна перезагрузка; обратимо в журнале.
 Sem perda de dados pessoais. O plano AC ativo pode consumir ligeiramente mais energia em repouso; reversível em 1 clique no Diário.	Без потери личных данных. План питания от сети может потреблять чуть больше в простое; обратимо в журнале.
 Guia passo a passo: Link PCIe e BIOS ({})	Пошаговое руководство: PCIe и BIOS ({})
@@ -4131,3 +4131,276 @@ C: com {} livres ({}%) e pagefile.sys fixo de {} MB ocupando o disco do sistema.
 1. Abra o painel do {} > Proteção / Exceções de verificação em tempo real (e Advanced Threat Defense, se existir).	1. Откройте панель {} > Защита / Исключения проверки в реальном времени.
 2. Copie e adicione apenas estas pastas verificadas de build, cache e bibliotecas de jogos (uma por linha):	2. Скопируйте и добавьте только эти проверенные папки сборок, кэша и игр (по одной в строке):
 3. Reinicie o PC após aplicar as exclusões para liberar o Kernel NonPaged Pool já acumulado e clique em Revalidar agora.	3. Перезагрузите ПК после добавления исключений для очистки NonPaged Pool и нажмите «Перепроверить».
+Hardware e PCIe	Оборудование и PCIe
+Discos e armazenamento	Диски и накопители
+Boot e desligamento	Загрузка и выключение
+Memória e kernel pool	Память и пул ядра
+Vídeo e GPU	Видео и GPU
+Drivers e dispositivos	Драйверы и устройства
+Energia e Windows	Питание и Windows
+Sintoma ao vivo	Живой симптом
+Atualizar BIOS para o modelo exato	Обновить BIOS для точной модели платы
+Reativar XMP/DOCP, SVM e Re-Size BAR	Снова включить XMP/DOCP, SVM и Re-Size BAR
+Ativar XMP / DOCP / EXPO na BIOS	Включить XMP / DOCP / EXPO в BIOS
+Ativar SVM Mode (AMD) ou Intel Virtualization Technology (VT-x)	Включить SVM Mode (AMD) или Intel Virtualization Technology (VT-x)
+Kernel NonPaged Pool	Невыгружаемый пул ядра
+Link PCIe da GPU	Линия PCIe видеокарты
+Largura PCIe caiu — problema físico/slot/riser ou negociação do barramento.	Ширина PCIe снизилась — проблема слота/райзера или согласования шины.
+Desempenho da CPU (% Perf)	Производительность ЦП (% Perf)
+CPU limitada por PROCHOT, temperatura ou plano de energia.	ЦП ограничен по PROCHOT, температуре или схеме питания.
+Latência DPC	Задержка DPC
+Pico de DPC em driver de kernel causando travamentos e engasgos.	Всплеск DPC в драйвере ядра вызывает фризы и заикания.
+Interrupções (ISR)	Прерывания (ISR)
+Tempestade de interrupções de hardware/driver.	Шторм аппаратных прерываний или драйвера.
+Memória de kernel inflada acima do normal.	Пул ядра разросся выше нормы.
+Limitação na GPU	Троттлинг GPU
+Sem throttle	Без троттлинга
+A GPU reduziu clock por proteção térmica ou de energia.	GPU снизила частоты из-за защиты по температуре или питанию.
+Eventos nos últimos 3 min	События за последние 3 мин
+{} evento(s)	{} событий
+Checklist de BIOS para {}	Чек-лист BIOS для {}
+Nunca interrompa a energia durante uma atualização de BIOS. Confira o modelo exato impresso na placa antes de baixar o arquivo.	Не отключайте питание во время обновления BIOS. Проверьте точную модель на плате перед загрузкой.
+1. Modelo exato identificado via SMBIOS: `{}` (BIOS {}).	1. Точная модель по SMBIOS: `{}` (BIOS {}).
+2. Entre na BIOS e ajuste/verifique: {}.	2. Зайдите в BIOS и проверьте/настройте: {}.
+3. Salve e reinicie (F10) e clique em Revalidar agora no Prisma para confirmar que o valor mudou.	3. Сохраните и перезагрузите (F10), затем нажмите «Перепроверить» в Prisma.
+Relatório de Diagnóstico do Sistema — Prisma	Отчёт диагностики системы — Prisma
+Tempo de coleta	Время сбора
+Resumo	Сводка
+Placa-mãe	Материнская плата
+Coletores com timeout parcial	Сборщики с частичным таймаутом
+Achados	Находки
+Limpar instaladores antigos do NVIDIA App ({})	Очистить старые установщики NVIDIA App ({})
+Remove apenas `ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts` (preserva `NGX`/DLSS).	Удаляет только `ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts` (сохраняя `NGX`/DLSS).
+Remove apenas arquivos temporários de atualização do NVIDIA App; não altera drivers nem DLLs de DLSS.	Удаляет только временные файлы обновлений NVIDIA App; драйверы и DLSS не затрагиваются.
+Limpar caches seguros ({})	Очистить безопасные кэши ({})
+Remove apenas caches verificados (pip, npm, D3DSCache e pastas temporárias órfãs > 2 dias em %TEMP%). Preserva NGX/DLSS, pastas pessoais e de código.	Удаляет только проверенные кэши (pip, npm, D3DSCache и старые папки > 2 дней в %TEMP%). Не трогает NGX/DLSS, личные файлы и код.
+Sem perda de dados pessoais. Shaders e caches de pacotes são recriados automaticamente no próximo uso (o 1º carregamento pode levar alguns segundos a mais).	Без потери личных данных. Шейдеры и кэши пакетов пересоздадутся при следующем запуске (первая загрузка займёт на пару секунд больше).
+Fase 3 (Kernel-General 12 → Wininit 12): {}.	Фаза 3 (Kernel-General 12 → Wininit 12): {}.
+Maior intervalo travado: {} em {}.	Наибольшая задержка: {} в {}.
+Boot lento ({}) atribuído a {}	Медленная загрузка ({}) из-за {}
+Durante a inicialização do kernel houve uma pausa longa isolada em um único volume ou driver PnP.	При запуске ядра возникла длительная пауза на одном томе или PnP-драйвере.
+Desligamento de {}: {}% ({}) desmontando disco virtual (VHDMP)	Выключение {}: {}% ({}) на отключение виртуального диска (VHDMP)
+Boot de {}: {}% ({}) em {}	Загрузка {}: {}% ({}) в {}
+Instabilidade de barramento PCIe da GPU (erros de retransmissão)	Нестабильность шины PCIe видеокарты (ошибки повторов)
+O barramento PCIe da GPU registrou retransmissões de link combinadas com erros de vídeo e/ou BIOS antiga — sinal de contato instável no slot, riser ou firmware.	Шина PCIe видеокарты зафиксировала повторы пакетов вместе с ошибками видео или старым BIOS — признак плохого контакта, райзера или прошивки.
+Controladora SATA compartilhada afetando outros discos saudáveis	Общий контроллер SATA влияет на исправные диски
+Os resets de barramento (`storahci 129`) causados por {} ({}) congelam temporariamente os demais discos ligados na mesma controladora.	Сбросы шины (`storahci 129`), вызванные {} ({}), временно подвешивают остальные диски на том же контроллере.
+Controladora compartilhada: {}.	Общий контроллер: {}.
+Disco com falha: {} — {}× disk 7 e {}× reset 129 em 30 dias.	Сбойный диск: {} — {}× disk 7 и {}× сброс 129 за 30 дней.
+Discos saudáveis afetados pelo mesmo barramento: {}.	Исправные диски на той же шине: {}.
+Largura PCIe da placa de vídeo degradada	Снижена ширина линии PCIe видеокарты
+Erros de retransmissão PCIe na placa de vídeo	Ошибки повторов PCIe на видеокарте
+A largura de pistas PCIe nunca diminui por economia de energia — rodar abaixo de x16 indica mau contato no slot, cabo riser, bifurcação ou BIOS.	Ширина линий PCIe не снижается для энергосбережения — работа ниже x16 указывает на плохой контакт, райзер, бифуркацию или BIOS.
+O contador de retransmissões PCIe está acima de zero apesar da largura cheia — sinal de ruído no link, mau contato no slot ou cabo riser.	Счётчик повторов PCIe больше нуля при полной ширине — признак помех, плохого контакта или райзера.
+Largura PCIe reduzida em {} (x{} de x{})	Снижена ширина PCIe у {} (x{} из x{})
+O SSD NVMe está negociando menos pistas PCIe do que suporta, limitando a taxa máxima de leitura/gravação.	NVMe SSD работает на меньшем числе линий PCIe, ограничивая скорость чтения и записи.
+O dispositivo PCIe está operando abaixo da largura máxima de pistas da placa e da porta pai.	Устройство PCIe работает ниже максимальной ширины карты и родительского порта.
+BIOS com {} meses sem atualização ({})	BIOS не обновлялся {} мес. ({})
+Firmwares com mais de 2 anos frequentemente ficam sem correções de compatibilidade PCIe, estabilidade de RAM/AGESA e segurança.	Прошивки старше 2 лет часто лишены исправлений совместимости PCIe, стабильности RAM/AGESA и безопасности.
+Placa-mãe exata: {} {}.	Точная модель платы: {} {}.
+BIOS atual: {} (data {}).	Текущий BIOS: {} (дата {}).
+Memória RAM rodando abaixo da velocidade nominal (XMP/DOCP desligado)	ОЗУ работает ниже номинальной частоты (XMP/DOCP выкл.)
+Os módulos estão operando no perfil JEDEC básico em vez da frequência nominal de fábrica.	Модули работают на базовом профиле JEDEC вместо номинальной заводской частоты.
+Memória RAM operando em Single-Channel	ОЗУ работает в одноканальном режиме
+Usar apenas 1 pente ou 2 pentes no mesmo canal corta a largura de banda de memória pela metade em jogos limitados por CPU.	Один модуль или два в одном канале вдвое режут пропускную способность памяти в процессорозависимых играх.
+Pentes de RAM com velocidades nominais misturadas	Модули ОЗУ с разной номинальной частотой
+Todos os pentes ficam limitados ao mais lento e o perfil XMP pode ficar instável.	Все планки ограничены самой медленной, а профиль XMP может работать нестабильно.
+Temperatura lida da CPU: {} °C.	Температура ЦП: {} °C.
+Kernel-Processor-Power ID 35/37 (limitação por firmware/PROCHOT): {} eventos em 30 dias.	Kernel-Processor-Power ID 35/37 (ограничение прошивки/PROCHOT): {} событий за 30 дней.
+CPU sofrendo limitação severa (PROCHOT / temperatura / firmware)	Сильный троттлинг ЦП (PROCHOT / перегрев / прошивка)
+O processador está rodando muito abaixo do clock esperado sob carga.	Процессор работает значительно ниже ожидаемой частоты под нагрузкой.
+Virtualização (SVM / VT-x) desligada na BIOS	Виртуализация (SVM / VT-x) отключена в BIOS
+O Hyper-V registrou evento 42: recursos que dependem de virtualização (WSL2, máquinas virtuais, segurança) falham até ligar SVM/VT-x.	Hyper-V записал событие 42: WSL2, ВМ и функции безопасности не работают без включения SVM/VT-x.
+Evento `Microsoft-Windows-Hyper-V-Hypervisor` ID 42 recente no log System.	Недавнее событие `Microsoft-Windows-Hyper-V-Hypervisor` ID 42 в журнале System.
+Integridade da Memória (HVCI) ativa	Целостность памяти (HVCI) включена
+Proteção contra drivers maliciosos ligada (custo típico de ~2% em 4K a ~6% em jogos limitados por CPU). O Prisma nunca desliga automaticamente.	Защита от вредоносных драйверов активна (обычно ~2% в 4K до ~6% в процессорозависимых играх). Prisma не отключает её автоматически.
+Consultar Isolamento de Núcleo (HVCI)	Проверить изоляцию ядра (HVCI)
+Informativo: desligar HVCI reduz a proteção contra drivers maliciosos; mantenha ligado salvo necessidade específica.	Справочно: отключение HVCI снижает защиту от вредоносных драйверов; оставляйте включённым без особой причины.
+Abra Segurança do Windows > Segurança do dispositivo > Isolamento de núcleo para revisar a configuração.	Откройте «Безопасность Windows» > «Безопасность устройства» > «Изоляция ядра».
+Abrir Isolamento de Núcleo	Открыть изоляцию ядра
+WHEA-Logger (erros de hardware): {} eventos em 30 dias.	WHEA-Logger (ошибки оборудования): {} событий за 30 дней.
+Kernel-Power 41 (reinício inesperado / perda de energia): {} vezes em 30 dias.	Kernel-Power 41 (внезапная перезагрузка / потеря питания): {} раз за 30 дней.
+Dumps gravados: {} em Minidump · {} em LiveKernelReports\WATCHDOG.	Сохранённые дампы: {} в Minidump · {} в LiveKernelReports\WATCHDOG.
+Erros de hardware (WHEA) ou telas azuis (BSOD) recentes	Недавние аппаратные ошибки (WHEA) или BSOD
+Foram encontrados registros de erro de hardware ou travamento fatal do kernel nos últimos 30 dias.	За последние 30 дней найдены записи об аппаратных ошибках или критических сбоях ядра.
+Investigar memória e logs de falha	Проверить память и журналы сбоев
+Sem alterações automáticas: o teste de memória reinicia o PC para validar a RAM antes do Windows subir.	Без автоизменений: диагностика памяти перезагрузит ПК для проверки ОЗУ до запуска Windows.
+Rode o Diagnóstico de Memória do Windows para descartar erros de RAM/XMP.	Запустите диагностику памяти Windows, чтобы исключить ошибки ОЗУ/XMP.
+Testar memória no Prisma	Проверить память в Prisma
+Inspecione os detalhes completos dos eventos WHEA/BugCheck no Visualizador de Eventos.	Просмотрите полные сведения о событиях WHEA/BugCheck в Просмотре событий.
+Abrir Visualizador de Eventos	Открыть Просмотр событий
+Vida útil restante estimada do SSD (SMART): {}%.	Оценочный остаток ресурса SSD (SMART): {}%.
+Temperatura lida do disco (SMART): {} °C.	Температура диска (SMART): {} °C.
+Bit 'dirty' (sistema de arquivos marcado para verificação) em: {}.	Установлен флаг «dirty» (требуется проверка ФС) на: {}.
+`disk` ID 7 (setores ruins): {} eventos em 30 dias.	`disk` ID 7 (битые сектора): {} событий за 30 дней.
+Reset de controladora (ID 129): {} eventos em 30 dias.	Сброс контроллера (ID 129): {} событий за 30 дней.
+NTFS ID 55 (estrutura corrompida): {} eventos em 30 dias.	NTFS ID 55 (повреждение структуры): {} событий за 30 дней.
+Storage-ClassPnP (500/502/505): {} retentativas/falhas em 30 dias.	Storage-ClassPnP (500/502/505): {} повторов/сбоев за 30 дней.
+Disco {} ({}) em estado crítico — copie seus dados primeiro	Диск {} ({}) в критическом состоянии — сначала скопируйте данные
+Alerta preventivo de saúde em {} ({})	Предупреждение о состоянии диска {} ({})
+O disco apresenta falha física ativa. Nunca rode `chkdsk /r` nele: faça backup resiliente primeiro e depois coloque em Offline / substitua.	У диска активный физический сбой. Не запускайте `chkdsk /r`: сначала сделайте копию, затем переведите в Offline / замените.
+Há setores instáveis, desgaste avançado ou erros de E/S registrados. Faça backup preventivo antes que o quadro piore.	Обнаружены нестабильные сектора, сильный износ или ошибки ввода-вывода. Сделайте резервную копию заранее.
+Travamento de E/S > 30 s detectado em `{}`	Зависание ввода-вывода > 30 с на `{}`
+O NTFS registrou operação de disco travada por dezenas de segundos (ID 147).	NTFS зафиксировал зависание операции с диском на десятки секунд (ID 147).
+Volume C:: {} livres de {} ({}%).	Том C:: свободно {} из {} ({}%).
+Volsnap (IDs 6/15/36 — falha por falta de espaço de sombra): {} eventos em 30 dias.	Volsnap (IDs 6/15/36 — нехватка места теневых копий): {} событий за 30 дней.
+Pasta `C:\Windows.old` presente (pode ser removida pela Limpeza de Disco do Windows se não precisar reverter versão).	Найдена папка `C:\Windows.old` (можно удалить через Очистку диска, если откат Windows не нужен).
+Espaço livre baixo no disco do Windows C: ({})	Мало свободного места на диске Windows C: ({})
+SSDs com pouco espaço livre perdem o cache SLC e causam travamentos severos em gravações, atualizações e memória virtual.	SSD с малым запасом места теряют SLC-кэш и вызывают сильные фризы при записи, обновлениях и подкачке.
+Caches seguros acumulados ({} · {} pastas órfãs em %TEMP%)	Накопленные безопасные кэши ({} · {} старых папок в %TEMP%)
+Caches temporários de desenvolvimento/shaders, instaladores antigos do NVIDIA App e pastas órfãs podem ser limpos sem afetar dados pessoais nem DLSS/NGX.	Временные кэши разработки/шейдеров, старые установщики NVIDIA App и лишние папки можно безопасно очистить без влияния на личные файлы и DLSS/NGX.
+TRIM desativado com SSD instalado	TRIM отключён при наличии SSD
+Sem TRIM, o SSD perde velocidade de escrita progressivamente e sofre maior desgaste.	Без TRIM скорость записи SSD постепенно падает, а износ растёт.
+Reativar TRIM (DisableDeleteNotify = 0)	Включить TRIM (DisableDeleteNotify = 0)
+Define DisableDeleteNotify/NtfsDisableDeleteNotify = 0 e ativa o TRIM em tempo real via fsutil.	Задаёт DisableDeleteNotify/NtfsDisableDeleteNotify = 0 и включает TRIM через fsutil.
+Comportamento padrão recomendado pelo Windows para qualquer SSD moderno; reversível no Diário.	Рекомендуемое поведение Windows по умолчанию для современных SSD; обратимо в журнале.
+Desligamento lento ({})	Медленное выключение ({})
+Um aplicativo, serviço ou disco virtual (VHDMP) atrasou a fase de encerramento do Windows.	Приложение, служба или виртуальный диск (VHDMP) задержали выключение Windows.
+Duração medida do boot: {}.	Измеренное время загрузки: {}.
+O canal `Diagnostics-Performance` listou drivers/serviços que atrasaram a inicialização.	Журнал `Diagnostics-Performance` указал драйверы/службы, замедлившие запуск.
+O boot ultrapassou 45 s sem um driver isolado registrado em `Diagnostics-Performance`; confira apps de inicialização e volumes externos.	Загрузка превысила 45 с без одного виновного драйвера в `Diagnostics-Performance`; проверьте автозагрузку и внешние диски.
+Rode o diagnóstico como Administrador para incluir o canal `Diagnostics-Performance` com detalhe por driver.	Запустите диагностику от имени администратора, чтобы включить журнал `Diagnostics-Performance` по драйверам.
+Último boot acima de 45 s ({})	Последняя загрузка дольше 45 с ({})
+Kernel NonPaged Pool elevado ({})	Высокий NonPaged Pool ядра ({})
+Drivers de kernel estão retendo memória física não paginável (frequentemente amplificado por varredura de antivírus em pastas de build/jogos).	Драйверы ядра удерживают много невыгружаемой памяти (часто усиливается проверкой антивирусом папок игр и сборок).
+Soma dos top 3 processos está bem abaixo do teto de commit — indica acúmulo distribuído em kernel pool ou uptime longo.	Сумма топ-3 процессов значительно ниже лимита памяти — вероятна утечка пула ядра или долгий аптайм.
+Esgotamento recorrente de memória virtual (Commit Limit)	Повторяющееся исчерпание виртуальной памяти (Commit Limit)
+O Windows atingiu o teto de memória virtual repetidas vezes, causando fechamento súbito de jogos e aplicativos.	Windows неоднократно упиралась в предел виртуальной памяти, что вызывает вылеты игр и программ.
+Arquivo de paginação (pagefile.sys) desligado	Файл подкачки (pagefile.sys) отключён
+Com o pagefile desligado, jogos e compilações fecham abruptamente ao atingir o teto de commit mesmo havendo RAM livre.	Без файла подкачки игры и сборки вылетают при достижении лимита памяти даже при свободной ОЗУ.
+Commit total ({}) quase igual à RAM física ({}).	Общий лимит памяти ({}) почти равен физической ОЗУ ({}).
+Pagefile fixo ({} MB) estrangulando C:	Фиксированный pagefile ({} МБ) забивает C:
+Há outra partição NTFS em SSD ({}:) com folga acima de 80 GB para abrigar o pagefile gerenciado pelo sistema.	На другом NTFS-разделе SSD ({}:) свободно более 80 ГБ для системного файла подкачки.
+Vazamento crítico de objetos GDI/USER em `{}`	Критическая утечка объектов GDI/USER в `{}`
+O teto do Windows é 10.000 objetos por processo — ao encostar no limite, menus ficam pretos e o app trava.	Лимит Windows — 10 000 объектов на процесс; при приближении меню чернеют и программа зависает.
+Possível vazamento de Handles em `{}` ({} handles)	Возможная утечка дескрипторов в `{}` ({} шт.)
+Número incomum de handles abertos para um processo de usuário; reiniciar o aplicativo libera o consumo.	Необычно много открытых дескрипторов для пользовательского процесса; перезапуск освободит ресурсы.
+Driver Verifier esquecido ativo no Windows	В Windows оставлен включённым Driver Verifier
+O Driver Verifier força checagens pesadas em cada chamada de kernel, derrubando drasticamente o FPS e provocando BSODs.	Driver Verifier включает тяжёлые проверки вызовов ядра, резко снижая FPS и вызывая BSOD.
+Desligar Driver Verifier (`verifier /reset`)	Отключить Driver Verifier (`verifier /reset`)
+Limpa as chaves VerifyDrivers/VerifyDriverLevel via `verifier /reset`.	Очищает параметры VerifyDrivers/VerifyDriverLevel через `verifier /reset`.
+Desativa apenas o modo de depuração do Driver Verifier e requer reinício para surtir efeito.	Отключает только режим отладки Driver Verifier; требуется перезагрузка.
+Religar MPO do DWM (padrão)	Включить MPO в DWM (по умолчанию)
+Desligar MPO temporariamente para teste	Временно отключить MPO для проверки
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (5 = desligado, ausente = padrão).	Переключает `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (5 = выкл., нет = по умолчанию).
+Pede reinício. Desligar MPO pode eliminar engasgos/telas pretas em HDMI 2.1/VRR e pode ser revertido no Diário.	Требует перезагрузки. Отключение MPO может убрать фризы и чёрные экраны HDMI 2.1/VRR; обратимо в журнале.
+Desligar HAGS (agendamento de GPU por hardware) para teste	Отключить HAGS (аппаратное планирование GPU) для проверки
+Religar HAGS (agendamento de GPU por hardware)	Включить HAGS (аппаратное планирование GPU)
+Alterna `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode` (2 = ligado, 1 = desligado).	Переключает `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode` (2 = вкл., 1 = выкл.).
+Pede reinício. Frame Generation (DLSS 3/4) exige HAGS ligado; útil para testar travamentos TDR/stutter e reversível no Diário.	Требует перезагрузки. Frame Generation (DLSS 3/4) требует HAGS; полезно для проверки TDR/фризов, обратимо в журнале.
+Erros de driver de vídeo / TDR detectados	Обнаружены ошибки видеодрайвера / TDR
+O driver gráfico sofreu reinicializações ou falhas recentes. Em telas HDMI 2.1/VRR, teste Win+Ctrl+Shift+B quando engasgar e avalie MPO/HAGS/DDU.	Видеодрайвер недавно сбрасывался или сбоил. На HDMI 2.1/VRR проверьте Win+Ctrl+Shift+B и оцените MPO/HAGS/DDU.
+Monitor capaz de {} Hz rodando em {} Hz	Монитор {} Гц работает на {} Гц
+A taxa de atualização está limitada a 60 Hz na resolução atual.	Частота обновления ограничена 60 Гц в текущем разрешении.
+Ajustar taxa de atualização no Windows	Настроить частоту обновления в Windows
+Sem risco: o Windows reverte automaticamente em 15 segundos se a tela não suportar o modo.	Без риска: Windows вернёт режим через 15 секунд, если экран его не поддержит.
+Abra Configurações > Sistema > Tela > Tela avançada e troque de {} Hz para {} Hz.	Откройте Параметры > Система > Дисплей > Расширенные параметры и смените {} Гц на {} Гц.
+GPU presa em P0 em repouso ({} W no perfil global)	GPU застряла в P0 в простое ({} Вт из-за глобального профиля)
+O perfil global NVIDIA está em 'Preferir desempenho máximo', impedindo a placa de baixar clocks e consumo na área de trabalho.	Глобальный профиль NVIDIA задан на «Макс. производительность», мешая снижению частот и энергопотребления на рабочем столе.
+Voltar energia global da NVIDIA para Padrão	Вернуть глобальное питание NVIDIA к стандарту
+Remove o override global `0x1057EB71` (mantendo seus perfis por jogo intactos).	Удаляет глобальное переопределение `0x1057EB71` (сохраняя профили отдельных игр).
+Sem risco: a GPU sobe normalmente para P0 ao abrir jogos e economiza energia/temperatura no desktop.	Без риска: в играх GPU по-прежнему выходит в P0, а на рабочем столе меньше греется и потребляет.
+Remover camada Vulkan inexistente ({})	Удалить отсутствующий слой Vulkan ({})
+Apaga a entrada órfã em {}\{}.	Удаляет осиротевшую запись в {}\{}.
+O arquivo .json já não existe no disco; remover evita atrasos na inicialização de jogos Vulkan.	Файл .json отсутствует на диске; удаление ускорит запуск Vulkan-игр.
+{} camada(s) Vulkan apontando para arquivo inexistente	{} слоёв Vulkan указывают на отсутствующие файлы
+Restos de ferramentas desinstaladas no registro do Vulkan podem atrasar ou derrubar jogos Vulkan.	Остатки удалённых программ в реестре Vulkan могут тормозить или ломать Vulkan-игры.
+Camada implícita de profiler/overlay Vulkan ativa globalmente	Глобально активен тяжёлый слой профайлера/оверлея Vulkan
+Camadas como Nsight, RenderDoc ou Overwolf injetam em todo app Vulkan e podem causar stutter ou conflito com anti-cheat.	Слои вроде Nsight, RenderDoc или Overwolf внедряются во все Vulkan-программы, вызывая фризы или конфликты с античитом.
+{} overlays/hooks ativos ao mesmo tempo	Одновременно активно {} оверлеев/хуков
+Vários hooks de tela simultâneos aumentam risco de microstutter e crash em jogos DirectX/Vulkan.	Несколько одновременных оверлеев повышают риск микрофризов и вылетов в играх DirectX/Vulkan.
+{} dispositivo(s) com falha PnP no Gerenciador de Dispositivos	{} устройств с ошибкой PnP в Диспетчере устройств
+Dispositivos com erro de inicialização ou driver ausente podem causar timeouts no boot e instabilidade USB/PCIe.	Устройства с ошибкой запуска или без драйвера могут вызывать задержки загрузки и сбои USB/PCIe.
+Inspecionar dispositivos com falha PnP	Проверить устройства с ошибками PnP
+Somente leitura até você reinstalar ou atualizar o driver do dispositivo listado.	Только чтение, пока вы сами не обновите или переустановите драйвер устройства.
+Consulte a lista detalhada de dispositivos com problema na ferramenta Drivers do Prisma.	Посмотрите подробный список проблемных устройств в инструменте «Драйверы» Prisma.
+Abrir Drivers com problema	Открыть проблемные драйверы
+Se necessário, atualize ou desinstale o dispositivo defeituoso pelo Gerenciador de Dispositivos.	При необходимости обновите или удалите сбойное устройство в Диспетчере устройств.
+Abrir Gerenciador de Dispositivos	Открыть Диспетчер устройств
+Desativar driver legado `{}`	Отключить устаревший драйвер `{}`
+Define Start = 4 (Desativado) no serviço de driver `{}`.	Задаёт Start = 4 (Отключено) для службы драйвера `{}`.
+ALTO IMPACTO: o periférico ou aplicativo antigo que depende deste driver deixará de funcionar até reverter no Diário.	ВЫСОКОЕ ВЛИЯНИЕ: старое устройство или программа, зависящие от этого драйвера, перестанут работать до отката в журнале.
+Drivers de kernel legados, duplicados ou filtros USB detectados	Найдены устаревшие, дублирующиеся драйверы ядра или USB-фильтры
+Drivers antigos de terceiros em modo kernel costumam quebrar HVCI, causar BSODs ou conflitar com dispositivos virtuais.	Старые сторонние драйверы ядра часто ломают HVCI, вызывают BSOD или конфликтуют с виртуальными устройствами.
+Baixar pacotes oficiais de driver	Скачать официальные пакеты драйверов
+Baixe sempre apenas do portal oficial do fabricante; evite instaladores de terceiros.	Скачивайте драйверы только с официальных сайтов производителей; избегайте сторонних утилит.
+Copie os portais oficiais abaixo e instale a versão mais recente para o seu modelo:	Скопируйте официальные адреса ниже и установите свежую версию для вашей модели:
+{} driver(s) principais defasados (Chipset/Rede/GPU)	Устарело {} основных драйверов (чипсет/сеть/GPU)
+Atualizar pelos pacotes oficiais do fabricante corrige travamentos de energia, USB e desempenho.	Обновление с официальных сайтов исправляет ошибки питания, USB и производительности.
+Latência DPC/Interrupções elevada (DPC {}% · ISR {}%)	Высокая задержка DPC/прерываний (DPC {}% · ISR {}%)
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio e stutter global.	Драйвер ядра тратит слишком много времени ЦП на прерывания — частая причина треска звука и фризов.
+Desativar economia agressiva (EEE/Green) em {}	Отключить агрессивное энергосбережение (EEE/Green) на {}
+Define {} como 0 na chave de classe Net\{}.	Задаёт {} = 0 в разделе класса Net\{}.
+Pede reinício ou reconexão da rede. Pode aumentar ligeiramente o consumo da placa de rede em repouso; reversível no Diário.	Требует перезагрузки или переподключения сети. Немного повышает потребление NIC в простое; обратимо в журнале.
+Placa de rede com economia agressiva (EEE / Green Ethernet) em desktop	Сетевая карта с агрессивным энергосбережением (EEE / Green Ethernet) на ПК
+Em desktops ligados na tomada, EEE/PowerSaving pode introduzir micro-quedas ou picos de ping.	На стационарных ПК EEE/PowerSaving может вызывать кратковременные обрывы и скачки пинга.
+Falhas repetidas de USB ou Bluetooth ({} em 30 dias)	Повторяющиеся сбои USB или Bluetooth ({} за 30 дней)
+Verifique a porta/hub USB, alimentação dos periféricos e a versão de Chipset/BIOS.	Проверьте порт/хаб USB, питание периферии и версию драйвера чипсета/BIOS.
+Desativar serviço em loop `{}`	Отключить падающую службу `{}`
+Para e define o serviço `{}` como Desativado (reversível no Diário).	Останавливает и отключает службу `{}` (обратимо в журнале).
+A função associada ao serviço `{}` deixará de rodar até você reativar no Diário.	Функции службы `{}` перестанут работать до включения обратно в журнале.
+Service Control Manager 7009 (timeout aguardando resposta de serviço): {} eventos em 30 dias.	Service Control Manager 7009 (таймаут ответа службы): {} событий за 30 дней.
+Timeouts repetidos ao iniciar serviços ({} eventos SCM 7009)	Повторяющиеся таймауты запуска служб ({} событий SCM 7009)
+{} serviço(s) caindo em loop repetidamente	{} служб циклически падают
+Serviços quebrados consomem CPU e geram spam no Event Log a cada inicialização.	Сломанные службы тратят ресурсы ЦП и засоряют журнал событий при каждом запуске.
+Aplicativos ou atualizações falhando repetidamente	Приложения или обновления Windows постоянно сбоят
+Um executável está falhando em sequência (Application Error 1000), o shell reiniciou ou atualizações do Windows estão falhando.	Программа постоянно падает (Application Error 1000), перезапускалась оболочка или не ставятся обновления Windows.
+Ver detalhes dos erros no Visualizador de Eventos	Посмотреть ошибки в Просмотре событий
+Somente leitura: inspecione o módulo com falha para decidir se atualiza ou reinstala o aplicativo.	Только чтение: проверьте сбойный модуль, чтобы решить, обновить или переустановить программу.
+Abra o Visualizador de Eventos > Logs do Windows > Aplicativo para ver o módulo exato da falha.	Откройте Просмотр событий > Журналы Windows > Приложение, чтобы увидеть точный модуль сбоя.
+Processador capado em {}% no plano `{}`	ЦП ограничен до {}% в схеме `{}`
+O estado máximo do processador abaixo de 100% desliga o Turbo Boost e corta drasticamente o desempenho.	Макс. состояние процессора ниже 100% отключает Turbo Boost и резко снижает производительность.
+Spin-down de HD mecânico ativo ({} min)	Остановка шпинделя HDD включена ({} мин)
+Desligar HDs mecânicos após inatividade provoca travamentos de 3–5 segundos toda vez que o Explorer ou um jogo precisa acordá-los.	Остановка HDD при простое вызывает зависания на 3–5 секунд при каждом обращении Проводника или игры.
+Suspensão seletiva USB ativa em desktop	Временное отключение USB активно на настольном ПК
+Pode derrubar HDs externos USB, DACs de áudio e receptores sem fio durante o uso.	Может отключать внешние USB-диски, ЦАПы и беспроводные приёмники во время работы.
+Economia de energia PCIe (ASPM) ativa em desktop	Энергосбережение PCIe (ASPM) активно на настольном ПК
+Em desktops com GPU dedicada, ASPM pode induzir erros de link PCIe e engasgos ao acordar o barramento.	На ПК с дискретной GPU режим ASPM может вызывать ошибки PCIe и фризы при пробуждении шины.
+Estado mínimo da CPU em 100% em plano de repouso	Мин. состояние ЦП 100% в схеме покоя
+Mantém clocks e tensão altos mesmo com o PC parado, aumentando calor e ruído das ventoinhas.	Держит высокие частоты и напряжение даже в простое, увеличивая нагрев и шум вентиляторов.
+{} processo(s)/driver(s) impedindo o PC de entrar em suspensão	{} процессов/драйверов мешают переходу ПК в сон
+O comando `powercfg /requests` detectou bloqueios ativos impedindo a tela ou o sistema de descansar.	Команда `powercfg /requests` выявила активные блокировки сна экрана или системы.
+Revisar energia e repouso no Prisma	Проверить питание и сон в Prisma
+Somente leitura: feche o aplicativo listado ou ajuste o plano de energia.	Только чтение: закройте указанную программу или измените схему питания.
+Abra a aba Energia do Prisma para conferir planos ativos e opções de suspensão.	Откройте раздел «Питание» в Prisma, чтобы проверить схемы и параметры сна.
+Abrir Energia no Prisma	Открыть «Питание» в Prisma
+`ClearPageFileAtShutdown` ligado (atrasa desligamento e desgasta SSD)	Включён `ClearPageFileAtShutdown` (замедляет выключение и изнашивает SSD)
+O Windows está zerando gigabytes inteiros do pagefile a cada desligamento.	Windows обнуляет гигабайты файла подкачки при каждом выключении.
+Desligar ClearPageFileAtShutdown (= 0)	Отключить ClearPageFileAtShutdown (= 0)
+Grava ClearPageFileAtShutdown = 0 (padrão do Windows).	Устанавливает ClearPageFileAtShutdown = 0 (по умолчанию в Windows).
+Comportamento padrão do Windows; apenas máquinas com exigência de conformidade forense mantêm zeragem no desligamento.	Стандартное поведение Windows; очистка при выключении нужна лишь при строгих требованиях безопасности.
+`WaitToKillServiceTimeout` alto ({} ms)	Высокий `WaitToKillServiceTimeout` ({} мс)
+Serviços que travam no encerramento seguram o desligamento por mais tempo do que o normal.	Зависшие службы задерживают выключение дольше обычного.
+Inicialização Rápida ligada com {} dias de uptime e falhas de driver	Быстрый запуск включён при аптайме {} дн. и ошибках драйверов
+Desligar o Windows com Fast Startup hiberna o kernel em vez de zerá-lo, preservando estados corrompidos de drivers.	Выключение с быстрым запуском отправляет ядро в гибернацию вместо сброса, сохраняя сбои драйверов.
+Desligar Inicialização Rápida (HiberbootEnabled = 0)	Отключить быстрый запуск (HiberbootEnabled = 0)
+Define `Power\HiberbootEnabled = 0` para que Desligar faça boot limpo do kernel.	Задаёт `Power\HiberbootEnabled = 0` для чистой загрузки ядра после выключения.
+Pede reinício. O boot após Desligar pode levar alguns segundos a mais, mas evita carregar estado corrompido de drivers.	Требует перезагрузки. Запуск после выключения может занять на пару секунд больше, но избавит от сбоев драйверов.
+O caminho do TrustedInstaller foi modificado, o que quebra Windows Update e reparos do sistema.	Путь службы TrustedInstaller изменён, что ломает Центр обновлений и восстановление системы.
+Abrir reparo do Windows (DISM + SFC)	Открыть восстановление Windows (DISM + SFC)
+Abre a ferramenta Reparar o Windows (DISM + SFC) na página Ferramentas e inicia automaticamente se já estiver como Administrador.	Открывает «Восстановить Windows» (DISM + SFC) в Инструментах и сразу запускает при правах администратора.
+Leva de 10 a 30 minutos e usa o disco do sistema. Confirme que o disco do Windows está saudável antes.	Занимает 10–30 минут и нагружает системный диск. Сначала убедитесь, что диск Windows исправен.
+Reinício pendente do Windows	Ожидается перезагрузка Windows
+Há atualizações aguardando reinício — reinicie antes de aplicar ajustes ou avaliar reparos.	Обновления ждут перезагрузки — перезагрузите ПК перед применением исправлений.
+Chave RebootPending / RebootRequired ativa no registro.	В реестре установлен флаг RebootPending / RebootRequired.
+Política AllowTelemetry = 0 em edição Windows Pro/Home (pode gerar avisos/bloqueios em recursos de diagnóstico).	Политика AllowTelemetry = 0 в Windows Pro/Home (может вызывать предупреждения в диагностике).
+{} pacotes em Appx\Deprovisioned (indício de debloater externo prévio).	{} пакетов в Appx\Deprovisioned (признак стороннего деблоатера).
+Ajustes manuais / políticas fora do padrão detectados no Windows	Найдены нестандартные правки / политики Windows
+Informativo: chaves modificadas por scripts externos podem alterar o escalonador de CPU ou recursos da Loja/Windows Update.	Справочно: правки сторонних скриптов могут влиять на планировщик ЦП, Store или Центр обновлений.
+Abra o Prisma como Administrador para iniciar DISM + SFC direto em Ferramentas.	Запустите Prisma от имени администратора для прямого запуска DISM + SFC.
+Aviso da última execução	Уведомление последнего запуска
+Top Kernel Pool na amostra	Топ пула ядра в выборке
+Top processos na amostra	Топ процессов в выборке
+Desligar economia PCIe (ASPM) no plano AC	Отключить энергосбережение PCIe (ASPM) в схеме от сети
+Define Gerenciamento de Energia do Estado de Link PCI Express = Desligado (0) no plano ativo.	Задаёт управление питанием состояния связи PCI Express = Откл. (0) в активной схеме.
+Restaurar estado máximo do processador para 100%	Восстановить макс. состояние процессора до 100%
+Define PROCTHROTTLEMAX = 100% no plano de energia AC ativo.	Задаёт PROCTHROTTLEMAX = 100% в активной схеме питания от сети.
+Desligar spin-down de HDs (DISKIDLE = 0)	Отключить остановку HDD (DISKIDLE = 0)
+Define 'Desligar disco rígido após' = Nunca (0) no plano AC ativo.	Задаёт «Отключать жёсткий диск через» = Никогда (0) в активной схеме.
+Desligar Suspensão Seletiva USB (AC)	Отключить временное отключение USB (от сети)
+Define USB_SUSP = 0 (Desativado) no plano de energia ativo.	Задаёт USB_SUSP = 0 (Отключено) в активной схеме питания.
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0).	Задаёт управление питанием шины PCIe = Откл. (0).
+Reduzir estado mínimo da CPU para 5% no plano de repouso	Снизить мин. состояние ЦП до 5% в схеме покоя
+Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Задаёт PROCTHROTTLEMIN = 5% в активной схеме питания от сети.
+crítico	крит.
+Desfazer ({})	Отменить ({})

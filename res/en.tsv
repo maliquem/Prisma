@@ -4190,7 +4190,7 @@ Colocar {} ({}) em Offline	Set {} ({}) Offline
 Marca PhysicalDrive{} (modelo {}, serial {}) como Offline no Windows (validado antes de executar).	Marks PhysicalDrive{} (model {}, serial {}) Offline in Windows (re-verified before applying).
 ALTO IMPACTO: o disco desaparece do Explorador de Arquivos até ser religado no Gerenciamento de Disco. Confirme que já copiou os dados importantes antes de aplicar.	HIGH IMPACT: the drive disappears from File Explorer until brought back Online in Disk Management. Confirm you have backed up important data before applying.
 Mover pagefile.sys para {}: (gerenciado pelo sistema)	Move pagefile.sys to {}: (system-managed)
-Altera PagingFiles para `{}:\\pagefile.sys 0 0` liberando o espaço preso em C:.	Changes PagingFiles to `{}:\\pagefile.sys 0 0` freeing space locked on C:.
+Altera PagingFiles para `{}:\pagefile.sys 0 0` liberando o espaço preso em C:.	Changes PagingFiles to `{}:\pagefile.sys 0 0` freeing space locked on C:.
 Pagefile fora de C:: o Windows não consegue gravar dump de tela azul (BSOD) sem um pagefile mínimo em C:. Requer reinício e pode ser desfeito no Diário.	Pagefile off C:: Windows cannot write BSOD crash dumps without a minimum pagefile on C:. Requires restart and can be reverted in the Journal.
 Sem perda de dados pessoais. O plano AC ativo pode consumir ligeiramente mais energia em repouso; reversível em 1 clique no Diário.	No personal data loss. The active AC power plan may draw slightly more idle power; reversible in 1 click from the Journal.
 Guia passo a passo: Link PCIe e BIOS ({})	Step-by-step guide: PCIe Link & BIOS ({})
@@ -4245,3 +4245,275 @@ C: com {} livres ({}%) e pagefile.sys fixo de {} MB ocupando o disco do sistema.
 1. Abra o painel do {} > Proteção / Exceções de verificação em tempo real (e Advanced Threat Defense, se existir).	1. Open the {} panel > Protection / Real-time scan exceptions (and Advanced Threat Defense, if present).
 2. Copie e adicione apenas estas pastas verificadas de build, cache e bibliotecas de jogos (uma por linha):	2. Copy and add only these verified build, cache, and game library folders (one per line):
 3. Reinicie o PC após aplicar as exclusões para liberar o Kernel NonPaged Pool já acumulado e clique em Revalidar agora.	3. Restart the PC after adding exclusions to clear the accumulated Kernel NonPaged Pool, then click Revalidate now.
+Hardware e PCIe	Hardware & PCIe
+Discos e armazenamento	Disks & storage
+Boot e desligamento	Boot & shutdown
+Memória e kernel pool	Memory & kernel pool
+Vídeo e GPU	Video & GPU
+Drivers e dispositivos	Drivers & devices
+Energia e Windows	Power & Windows
+Sintoma ao vivo	Live symptom
+Atualizar BIOS para o modelo exato	Update BIOS for the exact board model
+Reativar XMP/DOCP, SVM e Re-Size BAR	Re-enable XMP/DOCP, SVM, and Re-Size BAR
+Ativar XMP / DOCP / EXPO na BIOS	Enable XMP / DOCP / EXPO in BIOS
+Ativar SVM Mode (AMD) ou Intel Virtualization Technology (VT-x)	Enable SVM Mode (AMD) or Intel Virtualization Technology (VT-x)
+Link PCIe da GPU	GPU PCIe link
+Largura PCIe caiu — problema físico/slot/riser ou negociação do barramento.	PCIe link width dropped — physical slot/riser issue or bus negotiation fault.
+Desempenho da CPU (% Perf)	CPU performance (% Perf)
+CPU limitada por PROCHOT, temperatura ou plano de energia.	CPU throttled by PROCHOT, temperature, or power plan.
+Latência DPC	DPC latency
+Pico de DPC em driver de kernel causando travamentos e engasgos.	Kernel driver DPC spike causing freezes and stutters.
+Interrupções (ISR)	Interrupts (ISR)
+Tempestade de interrupções de hardware/driver.	Hardware/driver interrupt storm.
+Memória de kernel inflada acima do normal.	Kernel pool memory inflated above normal.
+Limitação na GPU	GPU throttling
+Sem throttle	No throttle
+A GPU reduziu clock por proteção térmica ou de energia.	GPU lowered clocks due to thermal or power protection.
+Eventos nos últimos 3 min	Events in last 3 min
+{} evento(s)	{} event(s)
+Checklist de BIOS para {}	BIOS checklist for {}
+Nunca interrompa a energia durante uma atualização de BIOS. Confira o modelo exato impresso na placa antes de baixar o arquivo.	Never cut power during a BIOS update. Verify the exact board model printed on the PCB before downloading.
+1. Modelo exato identificado via SMBIOS: `{}` (BIOS {}).	1. Exact model detected via SMBIOS: `{}` (BIOS {}).
+2. Entre na BIOS e ajuste/verifique: {}.	2. Enter BIOS and check/adjust: {}.
+3. Salve e reinicie (F10) e clique em Revalidar agora no Prisma para confirmar que o valor mudou.	3. Save & restart (F10), then click Revalidate now in Prisma to confirm the change.
+Relatório de Diagnóstico do Sistema — Prisma	System Diagnostics Report — Prisma
+Tempo de coleta	Collection time
+Resumo	Summary
+Placa-mãe	Motherboard
+Coletores com timeout parcial	Collectors with partial timeout
+Achados	Findings
+Limpar instaladores antigos do NVIDIA App ({})	Clean old NVIDIA App installers ({})
+Remove apenas `ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts` (preserva `NGX`/DLSS).	Removes only `ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts` (keeps `NGX`/DLSS).
+Remove apenas arquivos temporários de atualização do NVIDIA App; não altera drivers nem DLLs de DLSS.	Removes only temporary NVIDIA App update files; does not touch drivers or DLSS DLLs.
+Limpar caches seguros ({})	Clean safe caches ({})
+Remove apenas caches verificados (pip, npm, D3DSCache e pastas temporárias órfãs > 2 dias em %TEMP%). Preserva NGX/DLSS, pastas pessoais e de código.	Removes only verified caches (pip, npm, D3DSCache, and orphan temp folders > 2 days in %TEMP%). Preserves NGX/DLSS, personal, and code folders.
+Sem perda de dados pessoais. Shaders e caches de pacotes são recriados automaticamente no próximo uso (o 1º carregamento pode levar alguns segundos a mais).	No personal data loss. Shaders and package caches are rebuilt automatically on next use (first load may take a few extra seconds).
+Fase 3 (Kernel-General 12 → Wininit 12): {}.	Phase 3 (Kernel-General 12 → Wininit 12): {}.
+Maior intervalo travado: {} em {}.	Longest stall gap: {} in {}.
+Boot lento ({}) atribuído a {}	Slow boot ({}) attributed to {}
+Durante a inicialização do kernel houve uma pausa longa isolada em um único volume ou driver PnP.	During kernel startup there was an isolated long stall on a single volume or PnP driver.
+Desligamento de {}: {}% ({}) desmontando disco virtual (VHDMP)	Shutdown of {}: {}% ({}) detaching virtual disk (VHDMP)
+Boot de {}: {}% ({}) em {}	Boot of {}: {}% ({}) in {}
+Instabilidade de barramento PCIe da GPU (erros de retransmissão)	GPU PCIe bus instability (link replay errors)
+O barramento PCIe da GPU registrou retransmissões de link combinadas com erros de vídeo e/ou BIOS antiga — sinal de contato instável no slot, riser ou firmware.	The GPU PCIe bus logged link replays alongside video errors and/or an outdated BIOS — a sign of unstable slot contact, riser, or firmware.
+Controladora SATA compartilhada afetando outros discos saudáveis	Shared SATA controller affecting healthy sibling drives
+Os resets de barramento (`storahci 129`) causados por {} ({}) congelam temporariamente os demais discos ligados na mesma controladora.	Bus resets (`storahci 129`) triggered by {} ({}) temporarily freeze other drives attached to the same controller.
+Controladora compartilhada: {}.	Shared controller: {}.
+Disco com falha: {} — {}× disk 7 e {}× reset 129 em 30 dias.	Failing drive: {} — {}× disk 7 and {}× reset 129 in 30 days.
+Discos saudáveis afetados pelo mesmo barramento: {}.	Healthy drives impacted on the same bus: {}.
+Largura PCIe da placa de vídeo degradada	Degraded GPU PCIe link width
+Erros de retransmissão PCIe na placa de vídeo	GPU PCIe link replay errors
+A largura de pistas PCIe nunca diminui por economia de energia — rodar abaixo de x16 indica mau contato no slot, cabo riser, bifurcação ou BIOS.	PCIe lane width never drops for power saving — running below x16 indicates poor slot seating, riser cable, bifurcation, or BIOS issue.
+O contador de retransmissões PCIe está acima de zero apesar da largura cheia — sinal de ruído no link, mau contato no slot ou cabo riser.	PCIe replay counter is non-zero despite full width — a sign of link noise, poor slot seating, or riser cable.
+Largura PCIe reduzida em {} (x{} de x{})	Reduced PCIe width on {} (x{} of x{})
+O SSD NVMe está negociando menos pistas PCIe do que suporta, limitando a taxa máxima de leitura/gravação.	The NVMe SSD is negotiating fewer PCIe lanes than supported, capping peak read/write throughput.
+O dispositivo PCIe está operando abaixo da largura máxima de pistas da placa e da porta pai.	The PCIe device is running below both its maximum lane width and its parent port width.
+BIOS com {} meses sem atualização ({})	BIOS outdated by {} months ({})
+Firmwares com mais de 2 anos frequentemente ficam sem correções de compatibilidade PCIe, estabilidade de RAM/AGESA e segurança.	Firmware older than 2 years often lacks PCIe compatibility, RAM/AGESA stability, and security fixes.
+Placa-mãe exata: {} {}.	Exact motherboard: {} {}.
+BIOS atual: {} (data {}).	Current BIOS: {} (date {}).
+Memória RAM rodando abaixo da velocidade nominal (XMP/DOCP desligado)	RAM running below rated speed (XMP/DOCP off)
+Os módulos estão operando no perfil JEDEC básico em vez da frequência nominal de fábrica.	Memory modules are running on the base JEDEC profile instead of their factory rated speed.
+Memória RAM operando em Single-Channel	RAM running in Single-Channel mode
+Usar apenas 1 pente ou 2 pentes no mesmo canal corta a largura de banda de memória pela metade em jogos limitados por CPU.	Using 1 stick or 2 sticks on the same channel halves memory bandwidth in CPU-bound games.
+Pentes de RAM com velocidades nominais misturadas	Mixed rated RAM module speeds
+Todos os pentes ficam limitados ao mais lento e o perfil XMP pode ficar instável.	All sticks are capped to the slowest module and XMP may become unstable.
+Temperatura lida da CPU: {} °C.	Measured CPU temperature: {} °C.
+Kernel-Processor-Power ID 35/37 (limitação por firmware/PROCHOT): {} eventos em 30 dias.	Kernel-Processor-Power ID 35/37 (firmware/PROCHOT limit): {} events in 30 days.
+CPU sofrendo limitação severa (PROCHOT / temperatura / firmware)	Severe CPU throttling (PROCHOT / thermal / firmware)
+O processador está rodando muito abaixo do clock esperado sob carga.	The processor is running well below expected clock speeds under load.
+Virtualização (SVM / VT-x) desligada na BIOS	Virtualization (SVM / VT-x) disabled in BIOS
+O Hyper-V registrou evento 42: recursos que dependem de virtualização (WSL2, máquinas virtuais, segurança) falham até ligar SVM/VT-x.	Hyper-V logged event 42: features requiring virtualization (WSL2, VMs, security) fail until SVM/VT-x is enabled.
+Evento `Microsoft-Windows-Hyper-V-Hypervisor` ID 42 recente no log System.	Recent `Microsoft-Windows-Hyper-V-Hypervisor` event ID 42 in System log.
+Integridade da Memória (HVCI) ativa	Memory Integrity (HVCI) enabled
+Proteção contra drivers maliciosos ligada (custo típico de ~2% em 4K a ~6% em jogos limitados por CPU). O Prisma nunca desliga automaticamente.	Malicious-driver protection is on (typical cost ~2% at 4K to ~6% in CPU-bound games). Prisma never disables it automatically.
+Consultar Isolamento de Núcleo (HVCI)	Check Core Isolation (HVCI)
+Informativo: desligar HVCI reduz a proteção contra drivers maliciosos; mantenha ligado salvo necessidade específica.	Informational: disabling HVCI reduces driver security; keep it enabled unless specifically needed.
+Abra Segurança do Windows > Segurança do dispositivo > Isolamento de núcleo para revisar a configuração.	Open Windows Security > Device security > Core isolation to review this setting.
+Abrir Isolamento de Núcleo	Open Core Isolation
+WHEA-Logger (erros de hardware): {} eventos em 30 dias.	WHEA-Logger (hardware errors): {} events in 30 days.
+Kernel-Power 41 (reinício inesperado / perda de energia): {} vezes em 30 dias.	Kernel-Power 41 (unexpected restart / power loss): {} times in 30 days.
+Dumps gravados: {} em Minidump · {} em LiveKernelReports\WATCHDOG.	Saved dumps: {} in Minidump · {} in LiveKernelReports\WATCHDOG.
+Erros de hardware (WHEA) ou telas azuis (BSOD) recentes	Recent hardware errors (WHEA) or BSOD crashes
+Foram encontrados registros de erro de hardware ou travamento fatal do kernel nos últimos 30 dias.	Hardware error or fatal kernel crash records were found in the last 30 days.
+Investigar memória e logs de falha	Investigate memory and crash logs
+Sem alterações automáticas: o teste de memória reinicia o PC para validar a RAM antes do Windows subir.	No automatic changes: Windows Memory Diagnostic restarts the PC to test RAM before Windows boots.
+Rode o Diagnóstico de Memória do Windows para descartar erros de RAM/XMP.	Run Windows Memory Diagnostic to rule out RAM/XMP errors.
+Testar memória no Prisma	Test memory in Prisma
+Inspecione os detalhes completos dos eventos WHEA/BugCheck no Visualizador de Eventos.	Inspect full WHEA/BugCheck event details in Event Viewer.
+Abrir Visualizador de Eventos	Open Event Viewer
+Vida útil restante estimada do SSD (SMART): {}%.	Estimated remaining SSD life (SMART): {}%.
+Temperatura lida do disco (SMART): {} °C.	Measured drive temperature (SMART): {} °C.
+Bit 'dirty' (sistema de arquivos marcado para verificação) em: {}.	'Dirty' bit set (filesystem flagged for check) on: {}.
+`disk` ID 7 (setores ruins): {} eventos em 30 dias.	`disk` ID 7 (bad sectors): {} events in 30 days.
+Reset de controladora (ID 129): {} eventos em 30 dias.	Controller reset (ID 129): {} events in 30 days.
+NTFS ID 55 (estrutura corrompida): {} eventos em 30 dias.	NTFS ID 55 (corrupt structure): {} events in 30 days.
+Storage-ClassPnP (500/502/505): {} retentativas/falhas em 30 dias.	Storage-ClassPnP (500/502/505): {} retries/failures in 30 days.
+Disco {} ({}) em estado crítico — copie seus dados primeiro	Drive {} ({}) in critical condition — back up your data first
+Alerta preventivo de saúde em {} ({})	Preventive drive health warning on {} ({})
+O disco apresenta falha física ativa. Nunca rode `chkdsk /r` nele: faça backup resiliente primeiro e depois coloque em Offline / substitua.	This drive has active physical failure. Never run `chkdsk /r` on it: run resilient backup first, then take it Offline / replace it.
+Há setores instáveis, desgaste avançado ou erros de E/S registrados. Faça backup preventivo antes que o quadro piore.	Unstable sectors, advanced wear, or I/O errors were recorded. Back up preventively before it worsens.
+Travamento de E/S > 30 s detectado em `{}`	I/O stall > 30 s detected on `{}`
+O NTFS registrou operação de disco travada por dezenas de segundos (ID 147).	NTFS logged a disk operation stalled for tens of seconds (ID 147).
+Volume C:: {} livres de {} ({}%).	Volume C:: {} free of {} ({}%).
+Volsnap (IDs 6/15/36 — falha por falta de espaço de sombra): {} eventos em 30 dias.	Volsnap (IDs 6/15/36 — shadow copy space error): {} events in 30 days.
+Pasta `C:\Windows.old` presente (pode ser removida pela Limpeza de Disco do Windows se não precisar reverter versão).	`C:\Windows.old` folder is present (can be removed via Windows Disk Cleanup if you do not need to roll back).
+Espaço livre baixo no disco do Windows C: ({})	Low free space on Windows drive C: ({})
+SSDs com pouco espaço livre perdem o cache SLC e causam travamentos severos em gravações, atualizações e memória virtual.	SSDs with little free space lose SLC caching and cause severe stutters during writes, updates, and paging.
+Caches seguros acumulados ({} · {} pastas órfãs em %TEMP%)	Accumulated safe caches ({} · {} orphan folders in %TEMP%)
+Caches temporários de desenvolvimento/shaders, instaladores antigos do NVIDIA App e pastas órfãs podem ser limpos sem afetar dados pessoais nem DLSS/NGX.	Temporary dev/shader caches, old NVIDIA App installers, and orphan folders can be cleaned without touching personal files or DLSS/NGX.
+TRIM desativado com SSD instalado	TRIM disabled while an SSD is installed
+Sem TRIM, o SSD perde velocidade de escrita progressivamente e sofre maior desgaste.	Without TRIM, an SSD progressively loses write speed and suffers increased wear.
+Reativar TRIM (DisableDeleteNotify = 0)	Re-enable TRIM (DisableDeleteNotify = 0)
+Define DisableDeleteNotify/NtfsDisableDeleteNotify = 0 e ativa o TRIM em tempo real via fsutil.	Sets DisableDeleteNotify/NtfsDisableDeleteNotify = 0 and enables live TRIM via fsutil.
+Comportamento padrão recomendado pelo Windows para qualquer SSD moderno; reversível no Diário.	Recommended default Windows behavior for any modern SSD; reversible in Journal.
+Desligamento lento ({})	Slow shutdown ({})
+Um aplicativo, serviço ou disco virtual (VHDMP) atrasou a fase de encerramento do Windows.	An app, service, or virtual disk (VHDMP) delayed Windows shutdown.
+Duração medida do boot: {}.	Measured boot duration: {}.
+O canal `Diagnostics-Performance` listou drivers/serviços que atrasaram a inicialização.	`Diagnostics-Performance` listed drivers/services that slowed startup.
+O boot ultrapassou 45 s sem um driver isolado registrado em `Diagnostics-Performance`; confira apps de inicialização e volumes externos.	Boot exceeded 45 s with no single driver flagged in `Diagnostics-Performance`; check startup apps and external volumes.
+Rode o diagnóstico como Administrador para incluir o canal `Diagnostics-Performance` com detalhe por driver.	Run diagnostics as Administrator to include the `Diagnostics-Performance` channel with per-driver timing.
+Último boot acima de 45 s ({})	Last boot exceeded 45 s ({})
+Kernel NonPaged Pool elevado ({})	High Kernel NonPaged Pool ({})
+Drivers de kernel estão retendo memória física não paginável (frequentemente amplificado por varredura de antivírus em pastas de build/jogos).	Kernel drivers are holding excessive non-pageable RAM (often amplified by antivirus scanning build/game folders).
+Soma dos top 3 processos está bem abaixo do teto de commit — indica acúmulo distribuído em kernel pool ou uptime longo.	Top 3 processes sum well below the commit limit — indicates distributed kernel pool growth or long uptime.
+Esgotamento recorrente de memória virtual (Commit Limit)	Recurring virtual memory exhaustion (Commit Limit)
+O Windows atingiu o teto de memória virtual repetidas vezes, causando fechamento súbito de jogos e aplicativos.	Windows repeatedly hit the virtual memory commit limit, causing games and apps to crash abruptly.
+Arquivo de paginação (pagefile.sys) desligado	Paging file (pagefile.sys) disabled
+Com o pagefile desligado, jogos e compilações fecham abruptamente ao atingir o teto de commit mesmo havendo RAM livre.	Without a pagefile, games and builds crash abruptly at the commit limit even when free RAM remains.
+Commit total ({}) quase igual à RAM física ({}).	Total commit ({}) nearly equals physical RAM ({}).
+Pagefile fixo ({} MB) estrangulando C:	Fixed pagefile ({} MB) choking C:
+Há outra partição NTFS em SSD ({}:) com folga acima de 80 GB para abrigar o pagefile gerenciado pelo sistema.	Another NTFS SSD partition ({}:) has over 80 GB free to host a system-managed pagefile.
+Vazamento crítico de objetos GDI/USER em `{}`	Critical GDI/USER object leak in `{}`
+O teto do Windows é 10.000 objetos por processo — ao encostar no limite, menus ficam pretos e o app trava.	Windows caps each process at 10,000 objects — nearing the limit causes black menus and freezes.
+Possível vazamento de Handles em `{}` ({} handles)	Possible handle leak in `{}` ({} handles)
+Número incomum de handles abertos para um processo de usuário; reiniciar o aplicativo libera o consumo.	Unusually high open handle count for a user process; restarting the app releases it.
+Driver Verifier esquecido ativo no Windows	Driver Verifier left enabled in Windows
+O Driver Verifier força checagens pesadas em cada chamada de kernel, derrubando drasticamente o FPS e provocando BSODs.	Driver Verifier forces heavy checks on every kernel call, tanking FPS and triggering BSODs.
+Desligar Driver Verifier (`verifier /reset`)	Disable Driver Verifier (`verifier /reset`)
+Limpa as chaves VerifyDrivers/VerifyDriverLevel via `verifier /reset`.	Clears VerifyDrivers/VerifyDriverLevel keys via `verifier /reset`.
+Desativa apenas o modo de depuração do Driver Verifier e requer reinício para surtir efeito.	Disables only Driver Verifier debugging mode and requires a restart to take effect.
+Religar MPO do DWM (padrão)	Re-enable DWM MPO (default)
+Desligar MPO temporariamente para teste	Temporarily disable MPO for testing
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (5 = desligado, ausente = padrão).	Toggles `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (5 = disabled, absent = default).
+Pede reinício. Desligar MPO pode eliminar engasgos/telas pretas em HDMI 2.1/VRR e pode ser revertido no Diário.	Requires restart. Disabling MPO can resolve HDMI 2.1/VRR stutters/black screens and can be reverted in Journal.
+Desligar HAGS (agendamento de GPU por hardware) para teste	Disable HAGS (Hardware-Accelerated GPU Scheduling) for testing
+Religar HAGS (agendamento de GPU por hardware)	Re-enable HAGS (Hardware-Accelerated GPU Scheduling)
+Alterna `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode` (2 = ligado, 1 = desligado).	Toggles `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode` (2 = on, 1 = off).
+Pede reinício. Frame Generation (DLSS 3/4) exige HAGS ligado; útil para testar travamentos TDR/stutter e reversível no Diário.	Requires restart. Frame Generation (DLSS 3/4) requires HAGS enabled; useful for troubleshooting TDR/stutter and reversible in Journal.
+Erros de driver de vídeo / TDR detectados	Display driver / TDR errors detected
+O driver gráfico sofreu reinicializações ou falhas recentes. Em telas HDMI 2.1/VRR, teste Win+Ctrl+Shift+B quando engasgar e avalie MPO/HAGS/DDU.	The display driver recently reset or failed. On HDMI 2.1/VRR displays, try Win+Ctrl+Shift+B on stutter and evaluate MPO/HAGS/DDU.
+Monitor capaz de {} Hz rodando em {} Hz	{} Hz monitor running at {} Hz
+A taxa de atualização está limitada a 60 Hz na resolução atual.	Refresh rate is capped at 60 Hz at the current resolution.
+Ajustar taxa de atualização no Windows	Adjust refresh rate in Windows
+Sem risco: o Windows reverte automaticamente em 15 segundos se a tela não suportar o modo.	No risk: Windows automatically reverts after 15 seconds if the display rejects the mode.
+Abra Configurações > Sistema > Tela > Tela avançada e troque de {} Hz para {} Hz.	Open Settings > System > Display > Advanced display and switch from {} Hz to {} Hz.
+GPU presa em P0 em repouso ({} W no perfil global)	GPU stuck in P0 at idle ({} W from global profile)
+O perfil global NVIDIA está em 'Preferir desempenho máximo', impedindo a placa de baixar clocks e consumo na área de trabalho.	Global NVIDIA profile is set to 'Prefer maximum performance', preventing idle downclocking on desktop.
+Voltar energia global da NVIDIA para Padrão	Reset NVIDIA global power mode to Default
+Remove o override global `0x1057EB71` (mantendo seus perfis por jogo intactos).	Removes global override `0x1057EB71` (keeping your per-game profiles intact).
+Sem risco: a GPU sobe normalmente para P0 ao abrir jogos e economiza energia/temperatura no desktop.	No risk: the GPU still boosts to P0 in games while saving power and heat on desktop.
+Remover camada Vulkan inexistente ({})	Remove missing Vulkan layer ({})
+Apaga a entrada órfã em {}\{}.	Deletes the orphan registry entry in {}\{}.
+O arquivo .json já não existe no disco; remover evita atrasos na inicialização de jogos Vulkan.	The .json file no longer exists on disk; removing it avoids Vulkan game startup delays.
+{} camada(s) Vulkan apontando para arquivo inexistente	{} Vulkan layer(s) pointing to missing files
+Restos de ferramentas desinstaladas no registro do Vulkan podem atrasar ou derrubar jogos Vulkan.	Leftovers from uninstalled tools in the Vulkan registry can slow down or crash Vulkan games.
+Camada implícita de profiler/overlay Vulkan ativa globalmente	Heavy Vulkan profiler/overlay implicit layer active globally
+Camadas como Nsight, RenderDoc ou Overwolf injetam em todo app Vulkan e podem causar stutter ou conflito com anti-cheat.	Layers like Nsight, RenderDoc, or Overwolf inject into every Vulkan app and can cause stutter or anti-cheat conflicts.
+{} overlays/hooks ativos ao mesmo tempo	{} active overlays/hooks at the same time
+Vários hooks de tela simultâneos aumentam risco de microstutter e crash em jogos DirectX/Vulkan.	Multiple simultaneous screen hooks increase microstutter and crash risk in DirectX/Vulkan games.
+{} dispositivo(s) com falha PnP no Gerenciador de Dispositivos	{} device(s) with PnP errors in Device Manager
+Dispositivos com erro de inicialização ou driver ausente podem causar timeouts no boot e instabilidade USB/PCIe.	Devices failing to start or missing drivers can cause boot timeouts and USB/PCIe instability.
+Inspecionar dispositivos com falha PnP	Inspect devices with PnP errors
+Somente leitura até você reinstalar ou atualizar o driver do dispositivo listado.	Read-only until you reinstall or update the listed device driver.
+Consulte a lista detalhada de dispositivos com problema na ferramenta Drivers do Prisma.	Review the detailed list of failing devices in Prisma's Drivers tool.
+Abrir Drivers com problema	Open Failing Drivers
+Se necessário, atualize ou desinstale o dispositivo defeituoso pelo Gerenciador de Dispositivos.	If needed, update or uninstall the faulty device in Device Manager.
+Abrir Gerenciador de Dispositivos	Open Device Manager
+Desativar driver legado `{}`	Disable legacy driver `{}`
+Define Start = 4 (Desativado) no serviço de driver `{}`.	Sets Start = 4 (Disabled) on driver service `{}`.
+ALTO IMPACTO: o periférico ou aplicativo antigo que depende deste driver deixará de funcionar até reverter no Diário.	HIGH IMPACT: any old peripheral or app relying on this driver will stop working until reverted in Journal.
+Drivers de kernel legados, duplicados ou filtros USB detectados	Legacy kernel drivers, duplicate virtual drivers, or USB filters detected
+Drivers antigos de terceiros em modo kernel costumam quebrar HVCI, causar BSODs ou conflitar com dispositivos virtuais.	Old third-party kernel drivers often break HVCI, cause BSODs, or conflict with virtual devices.
+Baixar pacotes oficiais de driver	Download official driver packages
+Baixe sempre apenas do portal oficial do fabricante; evite instaladores de terceiros.	Always download only from the official vendor portal; avoid third-party driver updaters.
+Copie os portais oficiais abaixo e instale a versão mais recente para o seu modelo:	Copy the official portals below and install the latest version for your hardware:
+{} driver(s) principais defasados (Chipset/Rede/GPU)	{} outdated core driver(s) (Chipset/Network/GPU)
+Atualizar pelos pacotes oficiais do fabricante corrige travamentos de energia, USB e desempenho.	Updating via official vendor packages fixes power, USB, and performance bugs.
+Latência DPC/Interrupções elevada (DPC {}% · ISR {}%)	High DPC/Interrupt latency (DPC {}% · ISR {}%)
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio e stutter global.	A kernel driver is spending excessive CPU time in interrupts — a classic cause of audio crackle and system stutter.
+Desativar economia agressiva (EEE/Green) em {}	Disable aggressive power saving (EEE/Green) on {}
+Define {} como 0 na chave de classe Net\{}.	Sets {} to 0 in Net class key Net\{}.
+Pede reinício ou reconexão da rede. Pode aumentar ligeiramente o consumo da placa de rede em repouso; reversível no Diário.	Requires restart or network reconnect. Slightly increases idle NIC power draw; reversible in Journal.
+Placa de rede com economia agressiva (EEE / Green Ethernet) em desktop	Network adapter using aggressive power saving (EEE / Green Ethernet) on desktop
+Em desktops ligados na tomada, EEE/PowerSaving pode introduzir micro-quedas ou picos de ping.	On AC-powered desktops, EEE/PowerSaving can cause brief dropouts or ping spikes.
+Falhas repetidas de USB ou Bluetooth ({} em 30 dias)	Repeated USB or Bluetooth failures ({} in 30 days)
+Verifique a porta/hub USB, alimentação dos periféricos e a versão de Chipset/BIOS.	Check the USB port/hub, peripheral power draw, and Chipset/BIOS versions.
+Desativar serviço em loop `{}`	Disable crashing service `{}`
+Para e define o serviço `{}` como Desativado (reversível no Diário).	Stops and sets service `{}` to Disabled (reversible in Journal).
+A função associada ao serviço `{}` deixará de rodar até você reativar no Diário.	Features provided by `{}` will stop running until you re-enable it in Journal.
+Service Control Manager 7009 (timeout aguardando resposta de serviço): {} eventos em 30 dias.	Service Control Manager 7009 (service response timeout): {} events in 30 days.
+Timeouts repetidos ao iniciar serviços ({} eventos SCM 7009)	Repeated service startup timeouts ({} SCM 7009 events)
+{} serviço(s) caindo em loop repetidamente	{} service(s) crashing repeatedly in a loop
+Serviços quebrados consomem CPU e geram spam no Event Log a cada inicialização.	Broken services waste CPU and flood the Event Log on every boot.
+Aplicativos ou atualizações falhando repetidamente	Apps or Windows updates crashing repeatedly
+Um executável está falhando em sequência (Application Error 1000), o shell reiniciou ou atualizações do Windows estão falhando.	An executable is crashing repeatedly (Application Error 1000), the shell restarted, or Windows updates are failing.
+Ver detalhes dos erros no Visualizador de Eventos	View error details in Event Viewer
+Somente leitura: inspecione o módulo com falha para decidir se atualiza ou reinstala o aplicativo.	Read-only: inspect the faulting module to decide whether to update or reinstall the app.
+Abra o Visualizador de Eventos > Logs do Windows > Aplicativo para ver o módulo exato da falha.	Open Event Viewer > Windows Logs > Application to see the exact faulting module.
+Processador capado em {}% no plano `{}`	CPU capped at {}% in plan `{}`
+O estado máximo do processador abaixo de 100% desliga o Turbo Boost e corta drasticamente o desempenho.	Maximum processor state below 100% disables Turbo Boost and severely cuts performance.
+Spin-down de HD mecânico ativo ({} min)	Mechanical HDD spin-down enabled ({} min)
+Desligar HDs mecânicos após inatividade provoca travamentos de 3–5 segundos toda vez que o Explorer ou um jogo precisa acordá-los.	Spinning down mechanical HDDs causes 3–5 second freezes whenever Explorer or a game wakes them.
+Suspensão seletiva USB ativa em desktop	USB selective suspend enabled on desktop
+Pode derrubar HDs externos USB, DACs de áudio e receptores sem fio durante o uso.	Can disconnect USB external drives, audio DACs, and wireless receivers during use.
+Economia de energia PCIe (ASPM) ativa em desktop	PCIe power saving (ASPM) enabled on desktop
+Em desktops com GPU dedicada, ASPM pode induzir erros de link PCIe e engasgos ao acordar o barramento.	On desktops with a dedicated GPU, ASPM can trigger PCIe link errors and wake-up stutters.
+Estado mínimo da CPU em 100% em plano de repouso	Minimum CPU state at 100% in rest power plan
+Mantém clocks e tensão altos mesmo com o PC parado, aumentando calor e ruído das ventoinhas.	Keeps clocks and voltage high even at idle, raising heat and fan noise.
+{} processo(s)/driver(s) impedindo o PC de entrar em suspensão	{} process(es)/driver(s) preventing system sleep
+O comando `powercfg /requests` detectou bloqueios ativos impedindo a tela ou o sistema de descansar.	`powercfg /requests` detected active overrides blocking display or system sleep.
+Revisar energia e repouso no Prisma	Review power and sleep in Prisma
+Somente leitura: feche o aplicativo listado ou ajuste o plano de energia.	Read-only: close the listed app or adjust your power plan.
+Abra a aba Energia do Prisma para conferir planos ativos e opções de suspensão.	Open Prisma's Power page to review active plans and sleep settings.
+Abrir Energia no Prisma	Open Power in Prisma
+`ClearPageFileAtShutdown` ligado (atrasa desligamento e desgasta SSD)	`ClearPageFileAtShutdown` enabled (slows shutdown and wears SSD)
+O Windows está zerando gigabytes inteiros do pagefile a cada desligamento.	Windows is zeroing out gigabytes of the pagefile on every shutdown.
+Desligar ClearPageFileAtShutdown (= 0)	Disable ClearPageFileAtShutdown (= 0)
+Grava ClearPageFileAtShutdown = 0 (padrão do Windows).	Sets ClearPageFileAtShutdown = 0 (Windows default).
+Comportamento padrão do Windows; apenas máquinas com exigência de conformidade forense mantêm zeragem no desligamento.	Standard Windows default; only forensic compliance machines need pagefile wiping at shutdown.
+`WaitToKillServiceTimeout` alto ({} ms)	High `WaitToKillServiceTimeout` ({} ms)
+Serviços que travam no encerramento seguram o desligamento por mais tempo do que o normal.	Hung services hold up shutdown longer than normal.
+Inicialização Rápida ligada com {} dias de uptime e falhas de driver	Fast Startup enabled with {} days uptime and driver errors
+Desligar o Windows com Fast Startup hiberna o kernel em vez de zerá-lo, preservando estados corrompidos de drivers.	Shutting down with Fast Startup hibernates the kernel instead of resetting it, preserving broken driver state.
+Desligar Inicialização Rápida (HiberbootEnabled = 0)	Disable Fast Startup (HiberbootEnabled = 0)
+Define `Power\HiberbootEnabled = 0` para que Desligar faça boot limpo do kernel.	Sets `Power\HiberbootEnabled = 0` so Shut Down performs a clean kernel boot.
+Pede reinício. O boot após Desligar pode levar alguns segundos a mais, mas evita carregar estado corrompido de drivers.	Requires restart. Cold boot may take a few extra seconds, but avoids reloading stale driver state.
+O caminho do TrustedInstaller foi modificado, o que quebra Windows Update e reparos do sistema.	TrustedInstaller's path was altered, breaking Windows Update and system repairs.
+Abrir reparo do Windows (DISM + SFC)	Open Windows Repair (DISM + SFC)
+Abre a ferramenta Reparar o Windows (DISM + SFC) na página Ferramentas e inicia automaticamente se já estiver como Administrador.	Opens Repair Windows (DISM + SFC) in Tools and starts automatically if already elevated.
+Leva de 10 a 30 minutos e usa o disco do sistema. Confirme que o disco do Windows está saudável antes.	Takes 10 to 30 minutes and stresses the system drive. Make sure the Windows drive is healthy first.
+Reinício pendente do Windows	Windows restart pending
+Há atualizações aguardando reinício — reinicie antes de aplicar ajustes ou avaliar reparos.	Updates are waiting for a restart — reboot before applying fixes or evaluating repairs.
+Chave RebootPending / RebootRequired ativa no registro.	RebootPending / RebootRequired registry flag is set.
+Política AllowTelemetry = 0 em edição Windows Pro/Home (pode gerar avisos/bloqueios em recursos de diagnóstico).	AllowTelemetry = 0 policy on Windows Pro/Home (may cause warnings/blocks in diagnostic features).
+{} pacotes em Appx\Deprovisioned (indício de debloater externo prévio).	{} packages in Appx\Deprovisioned (sign of prior third-party debloater).
+Ajustes manuais / políticas fora do padrão detectados no Windows	Non-standard manual tweaks / policies detected in Windows
+Informativo: chaves modificadas por scripts externos podem alterar o escalonador de CPU ou recursos da Loja/Windows Update.	Informational: registry keys edited by external scripts can affect the CPU scheduler, Store, or Windows Update.
+Abra o Prisma como Administrador para iniciar DISM + SFC direto em Ferramentas.	Run Prisma as Administrator to start DISM + SFC directly in Tools.
+Aviso da última execução	Last run notice
+Top Kernel Pool na amostra	Top Kernel Pool in sample
+Top processos na amostra	Top processes in sample
+Desligar economia PCIe (ASPM) no plano AC	Disable PCIe power saving (ASPM) on AC plan
+Define Gerenciamento de Energia do Estado de Link PCI Express = Desligado (0) no plano ativo.	Sets PCI Express Link State Power Management = Off (0) on the active plan.
+Restaurar estado máximo do processador para 100%	Restore maximum processor state to 100%
+Define PROCTHROTTLEMAX = 100% no plano de energia AC ativo.	Sets PROCTHROTTLEMAX = 100% on the active AC power plan.
+Desligar spin-down de HDs (DISKIDLE = 0)	Disable HDD spin-down (DISKIDLE = 0)
+Define 'Desligar disco rígido após' = Nunca (0) no plano AC ativo.	Sets 'Turn off hard disk after' = Never (0) on the active AC plan.
+Desligar Suspensão Seletiva USB (AC)	Disable USB Selective Suspend (AC)
+Define USB_SUSP = 0 (Desativado) no plano de energia ativo.	Sets USB_SUSP = 0 (Disabled) on the active power plan.
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0).	Sets PCIe Link State Power Management = Off (0).
+Reduzir estado mínimo da CPU para 5% no plano de repouso	Lower minimum CPU state to 5% on rest plan
+Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Sets PROCTHROTTLEMIN = 5% on the active AC plan.
+crítico	critical
+Desfazer ({})	Undo ({})

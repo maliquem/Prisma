@@ -26,7 +26,7 @@ const PROTECTED_SERVICES: &[&str] = &[
     "schedule", "wuauserv", "bits", "cryptsvc", "bfe", "mpssvc", "winmgmt", "dhcp", "dnscache",
     "nsi", "samss", "lsass", "gpsvc", "profsvc", "power", "brokerinfrastructure", "systemeventsbroker",
     "coremessagingregistrar", "staterepository", "audiosrv", "audioendpointbuilder", "themes",
-    "uxsms", "nvdisplay.containerlocalSystem", "amd external events utility",
+    "uxsms", "nvdisplay.containerlocalsystem", "amdee", "amdfendrmgr",
 ];
 
 pub fn is_protected_service(name: &str) -> bool {
@@ -141,16 +141,27 @@ fn write_sz(h: Hive, key: &str, name: &str, val: &str) -> bool {
     reg::write(h, key, name, windows::Win32::System::Registry::REG_SZ.0, &bytes)
 }
 
+/// Confere se algum componente de diretório do caminho bate com uma pasta protegida (nunca substring no nome do usuário).
+fn has_protected_component(path: &Path) -> bool {
+    const FORBIDDEN: &[&str] = &[
+        "downloads", "documents", "desktop", "prisma", "prisma launcher", "ngx", "src", "build-dev", "build-pgogen", "ref", "gold", "perfil",
+    ];
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    // Ignora `C:\Users\<usuario>` (índices 0="users", 1="<usuario>") para que contas chamadas "Gold"/"Perfil" possam limpar %TEMP%.
+    let skip_user_idx = if comps.first().is_some_and(|c| c == "users") && comps.len() >= 2 { 2 } else { 0 };
+    comps[skip_user_idx..].iter().any(|c| FORBIDDEN.contains(&c.as_str()))
+}
+
 /// Remove diretório recursivamente SEM seguir reparse points/junções e recusando caminhos protegidos.
-fn safe_remove_dir_contents(root: &Path, only_old_orphans: bool) -> u64 {
-    if !root.is_dir() || crate::sys::is_link(root) {
+pub(crate) fn safe_remove_dir_contents(root: &Path, only_old_orphans: bool) -> u64 {
+    if !root.is_dir() || crate::sys::is_link(root) || has_protected_component(root) {
         return 0;
-    }
-    let low = root.to_string_lossy().to_ascii_lowercase();
-    for forbidden in ["\\downloads", "\\documents", "\\desktop", "\\prisma", "\\ngx", "\\src", "build-dev", "ref", "gold", "perfil"] {
-        if low.contains(forbidden) {
-            return 0;
-        }
     }
     let cutoff = SystemTime::now().checked_sub(Duration::from_secs(2 * 86_400)).unwrap_or(UNIX_EPOCH);
     let mut freed = 0u64;
@@ -221,14 +232,10 @@ fn remove_tree_no_links(dir: &Path) -> u64 {
     freed
 }
 
-fn set_service_start_type(service: &str, start_type: u32, stop_now: bool) -> Result<u32, String> {
-    if is_protected_service(service) {
-        return Err(format!("Serviço protegido `{service}` recusado."));
-    }
+fn query_service_start_type(service: &str) -> Result<u32, String> {
     unsafe {
-        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|_| "Sem acesso ao SCM (requer Administrador).".to_string())?;
-        let access = SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | if stop_now { SERVICE_STOP } else { 0 };
-        let h = match OpenServiceW(scm, &HSTRING::from(service), access) {
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|_| "Sem acesso ao SCM.".to_string())?;
+        let h = match OpenServiceW(scm, &HSTRING::from(service), SERVICE_QUERY_CONFIG) {
             Ok(h) => h,
             Err(_) => {
                 let _ = CloseServiceHandle(scm);
@@ -237,12 +244,36 @@ fn set_service_start_type(service: &str, start_type: u32, stop_now: bool) -> Res
         };
         let mut need = 0u32;
         let _ = QueryServiceConfigW(h, None, 0, &mut need);
-        let mut buf = vec![0u8; need as usize + 16];
+        // Buffer alinhado em 8 bytes (Vec<u64>) para QUERY_SERVICE_CONFIGW.
+        let mut buf = vec![0u64; ((need as usize) + 16).div_ceil(8)];
+        let byte_len = (buf.len() * 8) as u32;
         let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
-        let prev = if QueryServiceConfigW(h, Some(cfg), buf.len() as u32, &mut need).is_ok() {
-            (*cfg).dwStartType.0
+        let res = if QueryServiceConfigW(h, Some(cfg), byte_len, &mut need).is_ok() {
+            // SAFETY: `buf` é `Vec<u64>` (alinhamento 8) com tamanho `>= need`, preenchido por `QueryServiceConfigW`.
+            Ok((*cfg).dwStartType.0)
         } else {
-            3
+            Err(format!("Falha ao consultar configuração de `{service}`."))
+        };
+        let _ = CloseServiceHandle(h);
+        let _ = CloseServiceHandle(scm);
+        res
+    }
+}
+
+fn set_service_start_type(service: &str, start_type: u32, stop_now: bool) -> Result<u32, String> {
+    if is_protected_service(service) {
+        return Err(format!("Serviço protegido `{service}` recusado."));
+    }
+    let prev = query_service_start_type(service)?;
+    unsafe {
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|_| "Sem acesso ao SCM (requer Administrador).".to_string())?;
+        let access = SERVICE_CHANGE_CONFIG | if stop_now { SERVICE_STOP } else { 0 };
+        let h = match OpenServiceW(scm, &HSTRING::from(service), access) {
+            Ok(h) => h,
+            Err(_) => {
+                let _ = CloseServiceHandle(scm);
+                return Err(format!("Serviço `{service}` não encontrado ou sem permissão."));
+            }
         };
         if stop_now {
             let mut st = SERVICE_STATUS::default();
@@ -330,24 +361,12 @@ fn execute_one(fix: &AutoFix) -> Result<(Vec<PrevState>, String), String> {
             if Path::new(value_name).exists() {
                 return Err("Arquivo Vulkan existe no disco; limpeza recusada.".into());
             }
-            let h = Hive::parse(hive);
+            let h = Hive::try_parse(hive).ok_or("Hive de registro inválida.")?;
             let prev = capture_reg(h, key, value_name, None);
             if !reg::delete(h, key, value_name) {
                 return Err("Falha ao remover camada Vulkan órfã.".into());
             }
             Ok((vec![prev], format!("Camada Vulkan órfã `{value_name}` removida.")))
-        }
-        FixOp::FlushDns => {
-            let ok = std::process::Command::new(crate::sys::system_tool("ipconfig"))
-                .arg("/flushdns")
-                .creation_flags(NO_WINDOW)
-                .status()
-                .is_ok_and(|s| s.success());
-            if ok {
-                Ok((Vec::new(), "Cache DNS limpo.".into()))
-            } else {
-                Err("ipconfig /flushdns falhou.".into())
-            }
         }
         FixOp::MovePagefile { target_drive } => {
             let drv = target_drive.to_ascii_uppercase();
@@ -426,7 +445,12 @@ fn execute_one(fix: &AutoFix) -> Result<(Vec<PrevState>, String), String> {
             if !ok {
                 return Err("Falha ao reativar TRIM.".into());
             }
-            Ok((vec![p1, p2], "TRIM reativado.".into()))
+            // Aplica imediatamente no kernel ativo sem depender de reinício.
+            let _ = std::process::Command::new(crate::sys::system_tool("fsutil"))
+                .args(["behavior", "set", "DisableDeleteNotify", "0"])
+                .creation_flags(NO_WINDOW)
+                .status();
+            Ok((vec![p1, p2], "TRIM reativado imediatamente (registro + fsutil).".into()))
         }
         FixOp::ResetDriverVerifier => {
             let ok = std::process::Command::new(crate::sys::system_tool("verifier"))
@@ -462,8 +486,17 @@ fn execute_one(fix: &AutoFix) -> Result<(Vec<PrevState>, String), String> {
             }
             Ok((vec![prev], if *disable { "MPO desativado para teste (pede reinício)." } else { "MPO restaurado para o padrão (pede reinício)." }.into()))
         }
-        FixOp::OfflineFailingDisk { disk_number, expected_model, expected_serial, expected_size } => {
-            // Pré-checagem rígida em tempo real: confere número, modelo, serial, tamanho e NÃO é disco do Windows!
+        FixOp::ToggleHags { enable } => {
+            let key = "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers";
+            let val: u32 = if *enable { 2 } else { 1 };
+            let prev = capture_reg(Hive::Machine, key, "HwSchMode", Some(val.to_le_bytes().to_vec()));
+            if !reg::write_dword(Hive::Machine, key, "HwSchMode", val) {
+                return Err("Falha ao alterar HwSchMode (HAGS).".into());
+            }
+            Ok((vec![prev], if *enable { "HAGS ativado (pede reinício)." } else { "HAGS desativado para teste (pede reinício)." }.into()))
+        }
+        FixOp::OfflineFailingDisk { disk_number, expected_model, expected_serial, expected_size, expected_unique_id } => {
+            // Pré-checagem rígida em tempo real: confere número, modelo, serial, tamanho, UniqueId e NÃO é disco do Windows!
             let list = disks::list();
             let win_letter = crate::sys::windows_dir()
                 .to_string_lossy()
@@ -480,10 +513,15 @@ fn execute_one(fix: &AutoFix) -> Result<(Vec<PrevState>, String), String> {
             if live.name != *expected_model || live.serial != *expected_serial || live.size != *expected_size {
                 return Err("BLOQUEADO: a identidade do disco mudou desde a varredura.".into());
             }
-            // Valida também IsBoot/IsSystem no PowerShell antes de Set-Disk.
+            let uid_check = if !expected_unique_id.is_empty() {
+                format!("if ($d.UniqueId -ne {}) {{ throw 'UniqueId não confere' }}; ", crate::sys::quick::ps_quote(expected_unique_id))
+            } else {
+                String::new()
+            };
             let ps_script = format!(
                 "$d = Get-Disk -Number {disk_number} -ErrorAction Stop; \
                  if ($d.IsBoot -or $d.IsSystem) {{ throw 'Disco de boot/sistema bloqueado' }}; \
+                 {uid_check}\
                  Set-Disk -Number {disk_number} -IsOffline $true -ErrorAction Stop"
             );
             let out = std::process::Command::new(crate::sys::system_tool("powershell"))
@@ -549,7 +587,7 @@ fn undo_one_local(entry_id: &str) -> Result<String, String> {
                 }
             }
             PrevState::RegValue { hive, key, name, prev_ty, prev_bytes, applied_bytes } => {
-                let h = Hive::parse(hive);
+                let h = Hive::try_parse(hive).ok_or("Hive inválida no diário.")?;
                 let live = reg::read(h, key, name).map(|(_, b)| b);
                 if live != *applied_bytes {
                     return Err(format!("Valor `{name}` foi alterado depois por outro programa; reversão cancelada."));
@@ -563,10 +601,11 @@ fn undo_one_local(entry_id: &str) -> Result<String, String> {
                 }
             }
             PrevState::ServiceStart { service, prev_start, applied_start } => {
-                let cur = set_service_start_type(service, *prev_start, false)?;
+                let cur = query_service_start_type(service)?;
                 if cur != *applied_start {
-                    // Mesmo que outro processo tenha alterado, já restauramos para prev_start? Melhor conferir antes!
+                    return Err(format!("Serviço `{service}` foi alterado depois fora do Prisma; reversão cancelada."));
                 }
+                let _ = set_service_start_type(service, *prev_start, false)?;
             }
             PrevState::DiskOnline { disk_number, .. } => {
                 let ps = format!("Set-Disk -Number {disk_number} -IsOffline $false -ErrorAction Stop");
@@ -679,6 +718,7 @@ pub fn read_batch_file_in(allowed_dir: &Path, raw: &str) -> Option<String> {
 }
 
 /// Ponto de entrada elevado: `--diag-apply=<arquivo-json-temp>` ou `--diag-scan`.
+/// shortcut: usa `%TEMP%` e `%APPDATA%` do processo atual (mesmo usuário no UAC split-token); pode recusar se elevar com outra conta admin (over-the-shoulder UAC).
 pub fn run_arg() -> Option<i32> {
     if std::env::args().any(|a| a == "--diag-scan") {
         let rep = super::scan();
@@ -795,15 +835,25 @@ pub fn apply_selected(selected: &[AutoFix]) -> BatchResult {
                 let _ = std::fs::remove_file(&tmp);
                 res.errors.push("Permissão de administrador recusada pelo usuário.".into());
             }
-            Some(_) => {
-                if let Ok(txt) = std::fs::read_to_string(batch_result_path()) {
-                    if let Ok(sub) = serde_json::from_str::<BatchResult>(&txt) {
-                        res.applied.extend(sub.applied);
-                        res.errors.extend(sub.errors);
-                        res.needs_reboot |= sub.needs_reboot;
-                        res.open_tools_repair |= sub.open_tools_repair;
+            Some(code) => {
+                let _ = std::fs::remove_file(&tmp);
+                match std::fs::read_to_string(batch_result_path()) {
+                    Ok(txt) => {
+                        let _ = std::fs::remove_file(batch_result_path());
+                        match serde_json::from_str::<BatchResult>(&txt) {
+                            Ok(sub) => {
+                                res.applied.extend(sub.applied);
+                                res.errors.extend(sub.errors);
+                                res.needs_reboot |= sub.needs_reboot;
+                                res.open_tools_repair |= sub.open_tools_repair;
+                                if code != 0 && res.errors.is_empty() {
+                                    res.errors.push(format!("Execução elevada retornou código {code}."));
+                                }
+                            }
+                            Err(_) => res.errors.push(format!("Falha ao ler resposta do batch elevado (código {code}).")),
+                        }
                     }
-                    let _ = std::fs::remove_file(batch_result_path());
+                    Err(_) => res.errors.push(format!("O processo elevado encerrou sem gravar resultado (código {code}).")),
                 }
             }
         }
@@ -837,12 +887,22 @@ pub fn undo_entry(entry: &JournalEntry) -> BatchResult {
             let _ = std::fs::remove_file(&tmp);
             r.errors.push("Permissão de administrador recusada.".into());
         }
-        Some(_) => {
-            if let Ok(txt) = std::fs::read_to_string(batch_result_path()) {
-                if let Ok(sub) = serde_json::from_str::<BatchResult>(&txt) {
-                    r = sub;
+        Some(code) => {
+            let _ = std::fs::remove_file(&tmp);
+            match std::fs::read_to_string(batch_result_path()) {
+                Ok(txt) => {
+                    let _ = std::fs::remove_file(batch_result_path());
+                    match serde_json::from_str::<BatchResult>(&txt) {
+                        Ok(sub) => {
+                            r = sub;
+                            if code != 0 && r.errors.is_empty() {
+                                r.errors.push(format!("Reversão elevada retornou código {code}."));
+                            }
+                        }
+                        Err(_) => r.errors.push(format!("Falha ao ler resposta da reversão elevada (código {code}).")),
+                    }
                 }
-                let _ = std::fs::remove_file(batch_result_path());
+                Err(_) => r.errors.push(format!("A reversão elevada encerrou sem gravar resultado (código {code}).")),
             }
         }
     }
@@ -891,5 +951,58 @@ mod tests {
         assert_eq!(read_back, "{\"ok\":1}");
         assert!(!f.exists(), "batch temp file must be deleted immediately after read");
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn protected_components_allow_username_gold_but_block_protected_dirs() {
+        assert!(!has_protected_component(Path::new(r"C:\Users\Gold\AppData\Local\Temp")));
+        assert!(!has_protected_component(Path::new(r"C:\Users\Alfred\AppData\Local\pip\cache")));
+        assert!(has_protected_component(Path::new(r"C:\Users\Gold\Downloads")));
+        assert!(has_protected_component(Path::new(r"K:\src\Prisma")));
+        assert!(has_protected_component(Path::new(r"D:\projetos\gold\cache")));
+        assert!(has_protected_component(Path::new(r"C:\ProgramData\NVIDIA\NGX")));
+    }
+
+    #[test]
+    fn safe_remove_dir_contents_removes_cache_files_and_validates_allowlists() {
+        let base = std::env::temp_dir().join(format!("prisma_safe_clean_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.bin"), b"12345678").unwrap();
+        std::fs::write(base.join("sub\\b.bin"), b"abcdef").unwrap();
+        let freed = safe_remove_dir_contents(&base, false);
+        assert_eq!(freed, 14);
+        assert!(!base.join("a.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Allowlist Vulkan rejeita hive desconhecida e chave fora de Khronos.
+        let bad_vk = AutoFix {
+            id: "vk".into(),
+            title: "vk".into(),
+            what_changes: String::new(),
+            tier: RiskTier::S1,
+            needs_admin: false,
+            needs_reboot: false,
+            reversible: true,
+            risk_warning: "x".into(),
+            op: FixOp::CleanMissingVulkanLayer {
+                hive: "INVALID".into(),
+                key: "SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers".into(),
+                value_name: "C:\\nonexistent_layer_12345.json".into(),
+            },
+        };
+        assert!(execute_one(&bad_vk).is_err());
+        let bad_key = AutoFix {
+            op: FixOp::CleanMissingVulkanLayer {
+                hive: "HKCU".into(),
+                key: "SOFTWARE\\Evil".into(),
+                value_name: "C:\\nonexistent_layer_12345.json".into(),
+            },
+            ..bad_vk
+        };
+        assert!(execute_one(&bad_key).is_err());
+        assert_eq!(Hive::try_parse("HKLM"), Some(Hive::Machine));
+        assert_eq!(Hive::try_parse("HKCU"), Some(Hive::User));
+        assert_eq!(Hive::try_parse("BOGUS"), None);
     }
 }

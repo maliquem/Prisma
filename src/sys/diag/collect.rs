@@ -70,19 +70,20 @@ pub fn collect_all() -> SystemSnapshot {
     let elevated = crate::startup::is_elevated();
     let mut partial_timeouts = Vec::new();
 
-    // Dispara todos os coletores pesados em paralelo (pool de 3 s sobrepõe EventLog/SetupAPI/PDH/Caches).
+    // Dispara todos os coletores pesados em paralelo (pool de 1,4 s mantém varredura < 3 s em PC saudável).
     let h_pci = spawn_timed("pcie", pci::collect);
     let h_smbios = spawn_timed("smbios", smbios::collect);
-    let h_pool = spawn_timed("pool", || pool::collect_with_interval(3000));
+    let h_pool = spawn_timed("pool", || pool::collect_with_interval(1400));
     let h_cpu = spawn_timed("cpu-pdh", collect_cpu_and_dpc);
     let h_sec = spawn_timed("security", collect_security);
     let h_crashes = spawn_timed("crashes", collect_crashes);
     let h_storage = spawn_timed("storage", move || collect_storage(elevated));
+    let h_caches = spawn_timed("caches", || collect_caches(Instant::now() + Duration::from_millis(2400)));
     let h_timeline = spawn_timed("timeline", move || timeline::collect(elevated));
     let h_mem = spawn_timed("memory", collect_memory_static);
     let h_video = spawn_timed("video", collect_video);
     let h_drivers = spawn_timed("drivers", collect_drivers_and_events);
-    let h_power = spawn_timed("power", collect_power_and_windows);
+    let h_power = spawn_timed("power", move || collect_power_and_windows(elevated));
 
     let deadline = t0 + COLLECTOR_TIMEOUT;
 
@@ -93,13 +94,15 @@ pub fn collect_all() -> SystemSnapshot {
     let security = wait_timed(h_sec, deadline, &mut partial_timeouts);
     let crashes = wait_timed(h_crashes, deadline, &mut partial_timeouts);
     let mut storage = wait_timed(h_storage, deadline, &mut partial_timeouts);
+    let caches = wait_timed(h_caches, deadline, &mut partial_timeouts);
     let (timeline_info, ntfs_147) = wait_timed(h_timeline, deadline, &mut partial_timeouts);
     let mut memory = wait_timed(h_mem, deadline, &mut partial_timeouts);
     let video = wait_timed(h_video, deadline, &mut partial_timeouts);
     let mut drivers = wait_timed(h_drivers, deadline, &mut partial_timeouts);
     let (power_diag, win_cfg) = wait_timed(h_power, deadline, &mut partial_timeouts);
 
-    // Cruza dados entre coletores (controladoras SATA -> discos, PnP/drivers -> drivers, pool -> memory, ntfs 147 -> storage).
+    // Cruza dados entre coletores (controladoras SATA -> discos, PnP/drivers -> drivers, pool -> memory, caches/ntfs 147 -> storage).
+    storage.caches = caches;
     storage.ntfs_147_stalls = ntfs_147;
     for d in &mut storage.disks {
         let model_up = d.model.to_ascii_uppercase();
@@ -114,6 +117,12 @@ pub fn collect_all() -> SystemSnapshot {
     memory.pool = pool_snap;
     drivers.pnp_problems = setup.pnp_problems;
     drivers.outdated_drivers = setup.outdated_drivers;
+    if !setup.usb_descriptor_failures.is_empty() {
+        drivers.usb_bt_failures_30d = drivers.usb_bt_failures_30d.saturating_add(setup.usb_descriptor_failures.len() as u32);
+        for u in setup.usb_descriptor_failures {
+            drivers.usb_bt_details.push(format!("USB\\VID_0000&PID_0002: {u}"));
+        }
+    }
 
     SystemSnapshot {
         collected_at_ms: now_epoch_ms(),
@@ -464,6 +473,8 @@ fn collect_storage(elevated: bool) -> StorageSnap {
     let mut err7: HashMap<u32, u32> = HashMap::new();
     let mut err_other: HashMap<u32, u32> = HashMap::new();
     let mut err129: HashMap<u32, u32> = HashMap::new();
+    let mut global_129_sata = 0u32;
+    let mut global_129_nvme = 0u32;
     let mut err55_vol: HashMap<char, u32> = HashMap::new();
     let mut volsnap_errors_30d = 0u32;
 
@@ -482,9 +493,10 @@ fn collect_storage(elevated: bool) -> StorageSnap {
         } else if p == "storahci" || p == "stornvme" {
             if let Some(n) = extract_disk_num(&e.data) {
                 *err129.entry(n).or_default() += 1;
+            } else if p == "stornvme" {
+                global_129_nvme += 1;
             } else {
-                // Alguns eventos 129 citam apenas o caminho do dispositivo; atribui ao primeiro disco com erro 7 ou marca global (u32::MAX).
-                *err129.entry(u32::MAX).or_default() += 1;
+                global_129_sata += 1;
             }
         } else if p == "ntfs" && e.id == 55 {
             if let Some(ch) = e.data.chars().zip(e.data.chars().skip(1)).find(|&(a, b)| a.is_ascii_alphabetic() && b == ':').map(|(a, _)| a.to_ascii_uppercase()) {
@@ -500,7 +512,32 @@ fn collect_storage(elevated: bool) -> StorageSnap {
         }
     }
 
-    let global_129 = err129.get(&u32::MAX).copied().unwrap_or(0);
+    // Dispara SMART individual por disco em threads próprias com timeout de 2,5 s cada,
+    // para que um único HD travado nunca descarte C: nem os discos saudáveis.
+    let smart_rxs: Vec<(u32, mpsc::Receiver<disks::Health>)> = if elevated {
+        raw_disks
+            .iter()
+            .map(|d| {
+                let (n, bus, ssd) = (d.number, d.bus, d.ssd);
+                let (tx, rx) = mpsc::channel();
+                let _ = std::thread::Builder::new().name(format!("diag-smart-{n}")).spawn(move || {
+                    let _ = tx.send(disks::read_health(n, bus, ssd));
+                });
+                (n, rx)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let smart_deadline = Instant::now() + Duration::from_millis(2_500);
+    let mut smart_map: HashMap<u32, disks::Health> = HashMap::new();
+    for (n, rx) in smart_rxs {
+        let left = smart_deadline.saturating_duration_since(Instant::now());
+        if let Ok(h) = rx.recv_timeout(left) {
+            smart_map.insert(n, h);
+        }
+    }
+
     let mut out_disks = Vec::with_capacity(raw_disks.len());
     for d in &raw_disks {
         let is_win = d.volumes.iter().any(|v| v.letter.eq_ignore_ascii_case(&win_letter));
@@ -521,6 +558,7 @@ fn collect_storage(elevated: bool) -> StorageSnap {
             number: d.number,
             model: d.name.clone(),
             serial: d.serial.clone(),
+            unique_id: d.serial.clone(),
             bus: d.bus_name().to_string(),
             ssd: d.ssd,
             size_bytes: d.size,
@@ -533,11 +571,13 @@ fn collect_storage(elevated: bool) -> StorageSnap {
             classpnp_errors_30d: classpnp_by_disk.get(&d.number).copied().unwrap_or(0),
             ..Default::default()
         };
-        if ds.controller_reset_129_30d == 0 && global_129 > 0 && ds.disk_err_7_30d > 0 && ds.bus == "SATA" {
-            ds.controller_reset_129_30d = global_129;
+        if ds.controller_reset_129_30d == 0 && global_129_sata > 0 && ds.disk_err_7_30d > 0 && ds.bus == "SATA" {
+            ds.controller_reset_129_30d = global_129_sata;
         }
-        if elevated {
-            let h = disks::read_health(d.number, d.bus, d.ssd);
+        if ds.controller_reset_129_30d == 0 && global_129_nvme > 0 && ds.bus == "NVMe" {
+            ds.controller_reset_129_30d = global_129_nvme;
+        }
+        if let Some(h) = smart_map.remove(&d.number) {
             if h.level != disks::Level::Unknown {
                 ds.smart_read = true;
                 ds.smart_failing = h.level == disks::Level::Risk;
@@ -557,15 +597,12 @@ fn collect_storage(elevated: bool) -> StorageSnap {
     let trim_disabled = reg::dword(Hive::Machine, fs_key, "DisableDeleteNotify") == Some(1)
         || reg::dword(Hive::Machine, fs_key, "NtfsDisableDeleteNotify") == Some(1);
 
-    let cache_deadline = Instant::now() + Duration::from_millis(2_400);
-    let caches = collect_caches(cache_deadline);
-
     StorageSnap {
         disks: out_disks,
         volsnap_errors_30d,
         ntfs_147_stalls: Vec::new(),
         trim_disabled,
-        caches,
+        caches: CacheSnap::default(),
     }
 }
 
@@ -672,6 +709,79 @@ fn collect_verified_av_exclusions() -> Vec<String> {
     out
 }
 
+fn proc_cpu_100ns(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut cr, mut ex, mut kt, mut ut) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ok = GetProcessTimes(h, &mut cr, &mut ex, &mut kt, &mut ut).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let k = ((kt.dwHighDateTime as u64) << 32) | kt.dwLowDateTime as u64;
+        let u = ((ut.dwHighDateTime as u64) << 32) | ut.dwLowDateTime as u64;
+        Some(k.saturating_add(u))
+    }
+}
+
+/// Amostra top processos com % CPU real (delta via `GetProcessTimes`) + RAM/Handles/GDI para o Modo Sintoma ao Vivo.
+pub fn sample_process_cpu_and_leaks(wait_ms: u64) -> Vec<ProcLeakSnap> {
+    let mut t1: HashMap<u32, (String, u64)> = HashMap::new();
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            if Process32FirstW(snap, &mut e).is_ok() {
+                loop {
+                    if e.th32ProcessID > 4 {
+                        if let Some(cpu) = proc_cpu_100ns(e.th32ProcessID) {
+                            t1.insert(e.th32ProcessID, (crate::sys::from_wide(&e.szExeFile), cpu));
+                        }
+                    }
+                    if Process32NextW(snap, &mut e).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(wait_ms));
+    let dt_100ns = (start.elapsed().as_nanos() / 100).max(1) as f64;
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+
+    let mut out = Vec::new();
+    for (pid, (name, c1)) in t1 {
+        let Some(c2) = proc_cpu_100ns(pid) else { continue };
+        let cpu_pct = ((c2.saturating_sub(c1) as f64 / (dt_100ns * cpus)) * 100.0).clamp(0.0, 100.0) as f32;
+        let (mut handles, mut gdi, mut user_objs, mut ram_mb) = (0u32, 0u32, 0u32, 0u64);
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let _ = GetProcessHandleCount(h, &mut handles);
+                gdi = GetGuiResources(h, GR_GDIOBJECTS);
+                user_objs = GetGuiResources(h, GR_USEROBJECTS);
+                let mut pmc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+                if GetProcessMemoryInfo(h, &mut pmc, pmc.cb).is_ok() {
+                    ram_mb = (pmc.WorkingSetSize as u64) >> 20;
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+        if cpu_pct >= 1.0 || gdi >= 1_000 || user_objs >= 1_000 || handles >= 5_000 || ram_mb >= 512 {
+            out.push(ProcLeakSnap { pid, name, cpu_pct, ram_mb, handles, gdi, user_objs });
+        }
+    }
+    out.sort_by(|a, b| {
+        let sa = (a.cpu_pct * 500.0) as u64 + (a.gdi.max(a.user_objs) as u64) * 10 + a.handles as u64 + a.ram_mb;
+        let sb = (b.cpu_pct * 500.0) as u64 + (b.gdi.max(b.user_objs) as u64) * 10 + b.handles as u64 + b.ram_mb;
+        sb.cmp(&sa)
+    });
+    out.truncate(10);
+    out
+}
+
 pub fn scan_process_leaks() -> Vec<ProcLeakSnap> {
     let mut out = Vec::new();
     unsafe {
@@ -701,7 +811,7 @@ pub fn scan_process_leaks() -> Vec<ProcLeakSnap> {
                         let _ = CloseHandle(h);
                         let name = crate::sys::from_wide(&e.szExeFile);
                         if gdi >= 1_000 || user_objs >= 1_000 || handles >= 5_000 || ram_mb >= 512 {
-                            out.push(ProcLeakSnap { pid, name, ram_mb, handles, gdi, user_objs });
+                            out.push(ProcLeakSnap { pid, name, cpu_pct: 0.0, ram_mb, handles, gdi, user_objs });
                         }
                     }
                 }
@@ -987,9 +1097,20 @@ fn collect_video() -> VideoSnap {
 
     let hags_on = reg::dword(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", "HwSchMode").map(|v| v == 2);
     let mpo_disabled = reg::dword(Hive::Machine, "SOFTWARE\\Microsoft\\Windows\\Dwm", "OverlayTestMode") == Some(5);
+    let unsupported_modes_allowed = reg::dword(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", "UnsupportedMonitorModesAllowed");
+    let dx_user_global_settings = reg::text(Hive::User, "Software\\Microsoft\\DirectX\\UserGpuPreferences", "DirectXUserGlobalSettings").unwrap_or_default();
+    let dxgi_vram_bytes = unsafe {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        CreateDXGIFactory1::<IDXGIFactory1>()
+            .ok()
+            .and_then(|f| f.EnumAdapters1(0).ok())
+            .and_then(|a| a.GetDesc1().ok())
+            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    };
 
     VideoSnap {
         nvml: nvml_diag,
+        dxgi_vram_bytes,
         nv_global_pstate_pref,
         nvlddmkm_153_30d: nv153_30,
         nvlddmkm_153_3d: nv153_3,
@@ -1000,6 +1121,8 @@ fn collect_video() -> VideoSnap {
         edid_overrides: collect_edid_overrides(),
         hags_on,
         mpo_disabled,
+        unsupported_modes_allowed,
+        dx_user_global_settings,
         vulkan_layers: collect_vulkan_layers(),
         active_overlays,
     }
@@ -1014,7 +1137,7 @@ fn file_year(path: &Path) -> Option<u32> {
     Some(1970 + ((secs / 86_400) as f64 / 365.2425) as u32)
 }
 
-fn resolve_driver_path(raw: &str) -> PathBuf {
+pub(crate) fn resolve_driver_path(raw: &str) -> PathBuf {
     let s = raw.trim().trim_matches('"');
     if let Some(rest) = s.strip_prefix("\\SystemRoot\\").or_else(|| s.strip_prefix("SystemRoot\\")) {
         return crate::sys::windows_dir().join(rest);
@@ -1028,6 +1151,41 @@ fn resolve_driver_path(raw: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// True quando a informação de versão do binário indica driver inbox da Microsoft.
+pub(crate) fn is_microsoft_file(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    crate::sys::fileinfo::company(&s).is_some_and(|c| c.to_ascii_lowercase().contains("microsoft"))
+}
+
+fn scm_display_to_service_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) }) else { return map };
+    unsafe {
+        let (mut need, mut count, mut resume) = (0u32, 0u32, 0u32);
+        let _ = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, None, &mut need, &mut count, Some(&mut resume), None);
+        let mut buf = vec![0u64; ((need as usize) + 4096).div_ceil(8)];
+        let bytes = std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8);
+        resume = 0;
+        if EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, Some(bytes), &mut need, &mut count, Some(&mut resume), None).is_ok() {
+            // SAFETY: `buf` é `Vec<u64>` (alinhamento 8) e `max_n` limita a fatia ao buffer alocado.
+            let max_n = (buf.len() * 8) / std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let items = std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW, (count as usize).min(max_n));
+            for s in items {
+                let svc = if s.lpServiceName.is_null() { continue } else { s.lpServiceName.to_string().unwrap_or_default() };
+                let disp = if s.lpDisplayName.is_null() { String::new() } else { s.lpDisplayName.to_string().unwrap_or_default() };
+                if !svc.is_empty() {
+                    map.insert(svc.to_ascii_lowercase(), svc.clone());
+                    if !disp.is_empty() {
+                        map.insert(disp.to_ascii_lowercase(), svc);
+                    }
+                }
+            }
+        }
+        let _ = CloseServiceHandle(scm);
+    }
+    map
+}
+
 fn collect_kernel_drivers() -> (Vec<LegacyDriverSnap>, Vec<(String, String)>) {
     let mut legacy = Vec::new();
     let mut running_names: HashSet<String> = HashSet::new();
@@ -1039,10 +1197,14 @@ fn collect_kernel_drivers() -> (Vec<LegacyDriverSnap>, Vec<(String, String)>) {
     unsafe {
         let (mut need, mut count, mut resume) = (0u32, 0u32, 0u32);
         let _ = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_ACTIVE, None, &mut need, &mut count, Some(&mut resume), None);
-        let mut buf = vec![0u8; need as usize + 4096];
+        // Buffer alinhado em 8 bytes (Vec<u64>) para ENUM_SERVICE_STATUS_PROCESSW.
+        let mut buf = vec![0u64; ((need as usize) + 4096).div_ceil(8)];
+        let bytes = std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8);
         resume = 0;
-        if EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_ACTIVE, Some(&mut buf), &mut need, &mut count, Some(&mut resume), None).is_ok() {
-            let items = std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW, count as usize);
+        if EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_ACTIVE, Some(bytes), &mut need, &mut count, Some(&mut resume), None).is_ok() {
+            // SAFETY: `buf` tem alinhamento 8 e `max_n` garante que `count` nunca ultrapassa o buffer.
+            let max_n = (buf.len() * 8) / std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let items = std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW, (count as usize).min(max_n));
             for s in items {
                 let svc = if s.lpServiceName.is_null() { continue } else { s.lpServiceName.to_string().unwrap_or_default() };
                 running_names.insert(svc.to_ascii_lowercase());
@@ -1052,8 +1214,8 @@ fn collect_kernel_drivers() -> (Vec<LegacyDriverSnap>, Vec<(String, String)>) {
                 if !path.is_file() {
                     continue;
                 }
-                let path_low = path.to_string_lossy().to_ascii_lowercase();
-                // Ignora drivers inbox da Microsoft (identificados por prefixo/nome ou lista conhecida).
+                let path_str = path.to_string_lossy().into_owned();
+                let path_low = path_str.to_ascii_lowercase();
                 let known_third_party_legacy = [
                     "bazisvirtualcdbus",
                     "oculus_vigembus",
@@ -1068,16 +1230,23 @@ fn collect_kernel_drivers() -> (Vec<LegacyDriverSnap>, Vec<(String, String)>) {
                 let is_known_legacy = known_third_party_legacy.iter().any(|k| svc.to_ascii_lowercase().contains(k) || path_low.contains(k));
                 let yr = file_year(&path).unwrap_or(cur_year);
                 let age = cur_year.saturating_sub(yr);
-                // Verifica se o .sys é de fora do conjunto padrão Microsoft ou está na lista conhecida.
-                if is_known_legacy || (age >= 7 && !path_low.contains("\\windows\\system32\\drivers\\")) {
-                    legacy.push(LegacyDriverSnap {
-                        service: svc,
-                        path: path.to_string_lossy().into_owned(),
-                        year: yr,
-                        vendor: if is_known_legacy { "Terceiro legado".into() } else { "Terceiro".into() },
-                        is_win7_ddk: yr <= 2015,
-                    });
+                if !is_known_legacy && age <= 6 {
+                    continue;
                 }
+                let company = crate::sys::fileinfo::company(&path_str).unwrap_or_default();
+                let desc = crate::sys::fileinfo::description(&path_str).unwrap_or_default();
+                let is_ms = company.to_ascii_lowercase().contains("microsoft");
+                if is_ms && !is_known_legacy {
+                    continue;
+                }
+                let is_win7_ddk = yr <= 2015 || desc.to_ascii_lowercase().contains("win7") || desc.to_ascii_lowercase().contains("ddk");
+                legacy.push(LegacyDriverSnap {
+                    service: svc,
+                    path: path_str,
+                    year: yr,
+                    vendor: if company.is_empty() { "Terceiro".into() } else { company },
+                    is_win7_ddk,
+                });
             }
         }
         let _ = CloseServiceHandle(scm);
@@ -1163,34 +1332,43 @@ fn collect_drivers_and_events() -> DriversSnap {
         .map(|e| format!("{} ({} {}): {}", e.time, e.provider, e.id, e.data.chars().take(80).collect::<String>()))
         .collect();
 
-    // Serviços caindo em loop (SCM 7034 / 7031).
+    // Serviços caindo em loop (SCM 7034 / 7031) e timeouts (SCM 7009).
+    let scm_map = scm_display_to_service_map();
     let scm_x = format!(
-        "*[System[Provider[@Name='Service Control Manager'] and (EventID=7034 or EventID=7031) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
+        "*[System[Provider[@Name='Service Control Manager'] and (EventID=7034 or EventID=7031 or EventID=7009) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
     );
     let scm_evs = events::query_channel("System", &scm_x, 150);
-    let mut svc_counts: HashMap<String, (u32, HashSet<String>)> = HashMap::new();
+    let mut svc_counts: HashMap<String, (String, u32, HashSet<String>)> = HashMap::new();
+    let mut scm_7009_timeouts_30d = 0u32;
     for e in scm_evs {
-        let name = e.field("param1").unwrap_or_else(|| e.data.split_whitespace().next().unwrap_or("")).trim().to_string();
-        if name.is_empty() {
+        if e.id == 7009 {
+            scm_7009_timeouts_30d += 1;
             continue;
         }
+        let raw_disp = e.field("param1").unwrap_or_else(|| e.data.split_whitespace().next().unwrap_or("")).trim().to_string();
+        if raw_disp.is_empty() {
+            continue;
+        }
+        // Resolve DisplayName localizado para o ServiceName real do SCM (exigido pelo OpenServiceW).
+        let svc_name = scm_map.get(&raw_disp.to_ascii_lowercase()).cloned().unwrap_or_else(|| raw_disp.clone());
         let day = e.time.chars().take(10).collect::<String>();
-        let entry = svc_counts.entry(name).or_insert_with(|| (0, HashSet::new()));
-        entry.0 += 1;
-        entry.1.insert(day);
+        let entry = svc_counts.entry(svc_name).or_insert_with(|| (raw_disp, 0, HashSet::new()));
+        entry.1 += 1;
+        entry.2.insert(day);
     }
     let mut looping_services: Vec<LoopingServiceSnap> = svc_counts
         .into_iter()
-        .filter(|(_, (c, days))| *c >= 2 && days.len() >= 2)
-        .map(|(name, (crash_count_30d, days))| LoopingServiceSnap {
+        .filter(|(_, (_, c, days))| *c >= 2 && days.len() >= 2)
+        .map(|(name, (display_name, crash_count_30d, days))| LoopingServiceSnap {
             name,
+            display_name,
             crash_count_30d,
             distinct_boots: days.len() as u32,
         })
         .collect();
     looping_services.sort_by(|a, b| b.crash_count_30d.cmp(&a.crash_count_30d));
 
-    // App crashes (1000 em 7d) + Winlogon 1002 em 30d.
+    // App crashes (1000 em 7d), Winlogon 1002 e Application 4176 em 30d.
     let app1000_x = format!("*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {t7}]]]");
     let app1000 = events::query_channel("Application", &app1000_x, 150);
     let mut exe_counts: HashMap<String, u32> = HashMap::new();
@@ -1209,6 +1387,8 @@ fn collect_drivers_and_events() -> DriversSnap {
 
     let wl_x = format!("*[System[Provider[@Name='Microsoft-Windows-Winlogon'] and EventID=1002 and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
     let winlogon_1002_30d = events::query_channel("Application", &wl_x, 30).len() as u32;
+    let app4176_x = format!("*[System[(EventID=4176) and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
+    let app_4176_30d = events::query_channel("Application", &app4176_x, 30).len() as u32;
 
     let wu_x = format!("*[System[Provider[@Name='Microsoft-Windows-WindowsUpdateClient'] and EventID=20 and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
     let wu_failures_20_30d = events::query_channel("System", &wu_x, 30).len() as u32;
@@ -1224,8 +1404,10 @@ fn collect_drivers_and_events() -> DriversSnap {
         usb_bt_failures_30d,
         usb_bt_details,
         looping_services,
+        scm_7009_timeouts_30d,
         crashing_apps,
         winlogon_1002_30d,
+        app_4176_30d,
         wu_failures_20_30d,
     }
 }
@@ -1248,7 +1430,40 @@ fn read_ac_idx(scheme: &windows::core::GUID, sub: &windows::core::GUID, set: &wi
     (r.0 == 0).then_some(v)
 }
 
-fn collect_power_and_windows() -> (PowerPlanDiag, WindowsCfgSnap) {
+fn collect_power_requests() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(out) = std::process::Command::new(crate::sys::system_tool("powercfg"))
+        .arg("/requests")
+        .creation_flags(NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut active = Vec::new();
+    let mut sec = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.ends_with(':') {
+            sec = t.trim_end_matches(':').to_string();
+        } else if !t.eq_ignore_ascii_case("None.") && !t.eq_ignore_ascii_case("Nenhum.") && (t.starts_with('[') || !sec.is_empty()) {
+            active.push(if sec.is_empty() { t.to_string() } else { format!("{sec}: {t}") });
+            if active.len() >= 8 {
+                break;
+            }
+        }
+    }
+    active
+}
+
+fn collect_power_and_windows(elevated: bool) -> (PowerPlanDiag, WindowsCfgSnap) {
     let mut pd = PowerPlanDiag {
         has_battery: powerplan::has_battery(),
         ..Default::default()
@@ -1263,6 +1478,9 @@ fn collect_power_and_windows() -> (PowerPlanDiag, WindowsCfgSnap) {
             pd.proc_throttle_min_ac = read_ac_idx(&plan.guid, &SUB_PROC, &SET_PROC_MIN);
             pd.proc_throttle_max_ac = read_ac_idx(&plan.guid, &SUB_PROC, &SET_PROC_MAX);
         }
+    }
+    if elevated {
+        pd.power_requests = collect_power_requests();
     }
 
     let (build, display_version) = audit::build();
@@ -1295,4 +1513,23 @@ fn collect_power_and_windows() -> (PowerPlanDiag, WindowsCfgSnap) {
     };
 
     (pd, wc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pagefile_disk_num_bugcheck_and_driver_path() {
+        assert_eq!(parse_fixed_c_pagefile_mb(&["C:\\pagefile.sys 16384 24576".into()]), Some(24576));
+        assert_eq!(parse_fixed_c_pagefile_mb(&["C:\\pagefile.sys 0 0".into()]), None);
+        assert_eq!(parse_fixed_c_pagefile_mb(&["K:\\pagefile.sys 16384 16384".into()]), None);
+        assert_eq!(extract_disk_num("\\Device\\Harddisk2\\DR2"), Some(2));
+        assert_eq!(extract_disk_num("PhysicalDrive0 timeout"), Some(0));
+        assert_eq!(extract_disk_num("no disk here"), None);
+        assert_eq!(parse_bugcheck_code("The computer has rebooted from a bugcheck: 0x00000116 (0x1, 0x2)"), Some(0x116));
+        assert_eq!(parse_bugcheck_code("no hex here"), None);
+        assert!(resolve_driver_path("\\??\\C:\\Drivers\\foo.sys").to_string_lossy().ends_with("foo.sys"));
+        assert!(resolve_driver_path("System32\\drivers\\bar.sys").to_string_lossy().to_ascii_lowercase().contains("system32\\drivers\\bar.sys"));
+    }
 }

@@ -4077,7 +4077,7 @@ Colocar {} ({}) em Offline	将 {} ({}) 设为脱机
 Marca PhysicalDrive{} (modelo {}, serial {}) como Offline no Windows (validado antes de executar).	在 Windows 中将 PhysicalDrive{}（型号 {}，序列号 {}）设为脱机（执行前实时校验）。
 ALTO IMPACTO: o disco desaparece do Explorador de Arquivos até ser religado no Gerenciamento de Disco. Confirme que já copiou os dados importantes antes de aplicar.	高影响：该磁盘将从资源管理器消失，直到在磁盘管理中重新联机。应用前请确认已备份重要数据。
 Mover pagefile.sys para {}: (gerenciado pelo sistema)	将 pagefile.sys 移至 {}:（系统托管）
-Altera PagingFiles para `{}:\\pagefile.sys 0 0` liberando o espaço preso em C:.	将 PagingFiles 改为 `{}:\\pagefile.sys 0 0` 以释放 C: 盘空间。
+Altera PagingFiles para `{}:\pagefile.sys 0 0` liberando o espaço preso em C:.	将 PagingFiles 改为 `{}:\pagefile.sys 0 0` 以释放 C: 盘空间。
 Pagefile fora de C:: o Windows não consegue gravar dump de tela azul (BSOD) sem um pagefile mínimo em C:. Requer reinício e pode ser desfeito no Diário.	分页文件离开 C:：若 C: 无最小分页文件，Windows 将无法保存蓝屏转储。需重启，可在日志中撤销。
 Sem perda de dados pessoais. O plano AC ativo pode consumir ligeiramente mais energia em repouso; reversível em 1 clique no Diário.	不会丢失个人数据。当前交流电源计划待机功耗可能略增；可在日志中一键撤销。
 Guia passo a passo: Link PCIe e BIOS ({})	分步指南：PCIe 链路与 BIOS ({})
@@ -4131,3 +4131,276 @@ C: com {} livres ({}%) e pagefile.sys fixo de {} MB ocupando o disco do sistema.
 1. Abra o painel do {} > Proteção / Exceções de verificação em tempo real (e Advanced Threat Defense, se existir).	1. 打开 {} 面板 > 防护 / 实时扫描排除项（及高级威胁防护，如有）。
 2. Copie e adicione apenas estas pastas verificadas de build, cache e bibliotecas de jogos (uma por linha):	2. 复制并仅添加以下经验证的构建、缓存和游戏库目录（每行一个）：
 3. Reinicie o PC após aplicar as exclusões para liberar o Kernel NonPaged Pool já acumulado e clique em Revalidar agora.	3. 添加排除项后重启电脑以释放已累积的非分页内核池，再点击“立即重新验证”。
+Hardware e PCIe	硬件与 PCIe
+Discos e armazenamento	磁盘与存储
+Boot e desligamento	启动与关机
+Memória e kernel pool	内存与内核池
+Vídeo e GPU	视频与显卡
+Drivers e dispositivos	驱动与设备
+Energia e Windows	电源与 Windows
+Sintoma ao vivo	实时症状
+Atualizar BIOS para o modelo exato	更新精确主板型号的 BIOS
+Reativar XMP/DOCP, SVM e Re-Size BAR	重新启用 XMP/DOCP、SVM 和 Re-Size BAR
+Ativar XMP / DOCP / EXPO na BIOS	在 BIOS 中启用 XMP / DOCP / EXPO
+Ativar SVM Mode (AMD) ou Intel Virtualization Technology (VT-x)	启用 SVM Mode (AMD) 或 Intel 虚拟化技术 (VT-x)
+Kernel NonPaged Pool	内核非分页池
+Link PCIe da GPU	显卡 PCIe 链路
+Largura PCIe caiu — problema físico/slot/riser ou negociação do barramento.	PCIe 通道宽度下降——可能是插槽/延长线接触不良或总线协商故障。
+Desempenho da CPU (% Perf)	CPU 性能 (% Perf)
+CPU limitada por PROCHOT, temperatura ou plano de energia.	CPU 受 PROCHOT、温度或电源计划限制。
+Latência DPC	DPC 延迟
+Pico de DPC em driver de kernel causando travamentos e engasgos.	内核驱动 DPC 峰值导致卡顿与掉帧。
+Interrupções (ISR)	中断 (ISR)
+Tempestade de interrupções de hardware/driver.	硬件/驱动中断风暴。
+Memória de kernel inflada acima do normal.	内核内存池高于正常水平。
+Limitação na GPU	GPU 降频限制
+Sem throttle	无降频
+A GPU reduziu clock por proteção térmica ou de energia.	GPU 因温度或功耗保护降低了频率。
+Eventos nos últimos 3 min	最近 3 分钟内的事件
+{} evento(s)	{} 个事件
+Checklist de BIOS para {}	{} 的 BIOS 检查清单
+Nunca interrompa a energia durante uma atualização de BIOS. Confira o modelo exato impresso na placa antes de baixar o arquivo.	更新 BIOS 期间切勿断电。下载前请核对主板上印制的精确型号。
+1. Modelo exato identificado via SMBIOS: `{}` (BIOS {}).	1. 通过 SMBIOS 识别的精确型号：`{}`（BIOS {}）。
+2. Entre na BIOS e ajuste/verifique: {}.	2. 进入 BIOS 并检查/调整：{}。
+3. Salve e reinicie (F10) e clique em Revalidar agora no Prisma para confirmar que o valor mudou.	3. 保存并重启 (F10)，然后在 Prisma 中点击“立即重新验证”以确认生效。
+Relatório de Diagnóstico do Sistema — Prisma	系统诊断报告 — Prisma
+Tempo de coleta	采集耗时
+Resumo	摘要
+Placa-mãe	主板
+Coletores com timeout parcial	部分超时的采集器
+Achados	诊断发现
+Limpar instaladores antigos do NVIDIA App ({})	清理旧版 NVIDIA App 安装包 ({})
+Remove apenas `ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts` (preserva `NGX`/DLSS).	仅删除 `ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts`（保留 `NGX`/DLSS）。
+Remove apenas arquivos temporários de atualização do NVIDIA App; não altera drivers nem DLLs de DLSS.	仅删除 NVIDIA App 更新临时文件，不会影响驱动或 DLSS DLL。
+Limpar caches seguros ({})	清理安全缓存 ({})
+Remove apenas caches verificados (pip, npm, D3DSCache e pastas temporárias órfãs > 2 dias em %TEMP%). Preserva NGX/DLSS, pastas pessoais e de código.	仅清理已验证缓存（pip、npm、D3DSCache 及 %TEMP% 中超过 2 天的孤立目录），保留 NGX/DLSS、个人与代码目录。
+Sem perda de dados pessoais. Shaders e caches de pacotes são recriados automaticamente no próximo uso (o 1º carregamento pode levar alguns segundos a mais).	不会丢失个人数据。着色器与包缓存将在下次使用时自动重建（首次加载可能多耗时数秒）。
+Fase 3 (Kernel-General 12 → Wininit 12): {}.	阶段 3（Kernel-General 12 → Wininit 12）：{}。
+Maior intervalo travado: {} em {}.	最长卡顿间隔：{}（位于 {}）。
+Boot lento ({}) atribuído a {}	启动缓慢 ({}) 归因于 {}
+Durante a inicialização do kernel houve uma pausa longa isolada em um único volume ou driver PnP.	内核启动期间在单个卷或 PnP 驱动上出现明显卡顿。
+Desligamento de {}: {}% ({}) desmontando disco virtual (VHDMP)	关机耗时 {}：{}% ({}) 用于卸载虚拟磁盘 (VHDMP)
+Boot de {}: {}% ({}) em {}	启动耗时 {}：{}% ({}) 位于 {}
+Instabilidade de barramento PCIe da GPU (erros de retransmissão)	显卡 PCIe 总线不稳定（链路重传错误）
+O barramento PCIe da GPU registrou retransmissões de link combinadas com erros de vídeo e/ou BIOS antiga — sinal de contato instável no slot, riser ou firmware.	显卡 PCIe 总线记录到链路重传，且伴随显示错误或旧版 BIOS，提示插槽接触、延长线或固件问题。
+Controladora SATA compartilhada afetando outros discos saudáveis	共享 SATA 控制器影响同控制器健康硬盘
+Os resets de barramento (`storahci 129`) causados por {} ({}) congelam temporariamente os demais discos ligados na mesma controladora.	由 {} ({}) 引发的总线重置 (`storahci 129`) 会暂时冻结同一控制器上的其他健康硬盘。
+Controladora compartilhada: {}.	共享控制器：{}。
+Disco com falha: {} — {}× disk 7 e {}× reset 129 em 30 dias.	故障硬盘：{} — 30 天内 {} 次 disk 7 及 {} 次 129 重置。
+Discos saudáveis afetados pelo mesmo barramento: {}.	受同一总线影响的健康硬盘：{}。
+Largura PCIe da placa de vídeo degradada	显卡 PCIe 通道宽度降级
+Erros de retransmissão PCIe na placa de vídeo	显卡 PCIe 链路重传错误
+A largura de pistas PCIe nunca diminui por economia de energia — rodar abaixo de x16 indica mau contato no slot, cabo riser, bifurcação ou BIOS.	PCIe 通道宽度不会因节能降低——低于 x16 表示插槽接触不良、延长线、拆分设置或 BIOS 问题。
+O contador de retransmissões PCIe está acima de zero apesar da largura cheia — sinal de ruído no link, mau contato no slot ou cabo riser.	虽保持满宽但 PCIe 重传计数大于零，提示链路信号噪声、插槽接触或延长线问题。
+Largura PCIe reduzida em {} (x{} de x{})	{} 的 PCIe 宽度降级 (x{} / x{})
+O SSD NVMe está negociando menos pistas PCIe do que suporta, limitando a taxa máxima de leitura/gravação.	NVMe 固态硬盘协商的 PCIe 通道数低于规格，限制了最大读写带宽。
+O dispositivo PCIe está operando abaixo da largura máxima de pistas da placa e da porta pai.	该 PCIe 设备运行宽度低于自身与父端口支持的最大通道数。
+BIOS com {} meses sem atualização ({})	BIOS 已 {} 个月未更新 ({})
+Firmwares com mais de 2 anos frequentemente ficam sem correções de compatibilidade PCIe, estabilidade de RAM/AGESA e segurança.	超过 2 年的固件常缺少 PCIe 兼容性、内存/AGESA 稳定性及安全修复。
+Placa-mãe exata: {} {}.	精确主板型号：{} {}。
+BIOS atual: {} (data {}).	当前 BIOS：{}（日期 {}）。
+Memória RAM rodando abaixo da velocidade nominal (XMP/DOCP desligado)	内存运行低于标称频率（未启用 XMP/DOCP）
+Os módulos estão operando no perfil JEDEC básico em vez da frequência nominal de fábrica.	内存条当前运行在基础 JEDEC 频率而非出厂标称频率。
+Memória RAM operando em Single-Channel	内存运行在单通道模式
+Usar apenas 1 pente ou 2 pentes no mesmo canal corta a largura de banda de memória pela metade em jogos limitados por CPU.	单根内存或双根插在同一通道会使受 CPU 限制的游戏内存带宽减半。
+Pentes de RAM com velocidades nominais misturadas	混插了不同标称频率的内存条
+Todos os pentes ficam limitados ao mais lento e o perfil XMP pode ficar instável.	所有内存都会受限于最慢的一根，且 XMP 可能不稳定。
+Temperatura lida da CPU: {} °C.	读取到的 CPU 温度：{} °C。
+Kernel-Processor-Power ID 35/37 (limitação por firmware/PROCHOT): {} eventos em 30 dias.	Kernel-Processor-Power ID 35/37（固件/PROCHOT 限制）：30 天内 {} 次。
+CPU sofrendo limitação severa (PROCHOT / temperatura / firmware)	CPU 严重降频（PROCHOT / 过热 / 固件限制）
+O processador está rodando muito abaixo do clock esperado sob carga.	处理器在负载下运行频率远低于预期。
+Virtualização (SVM / VT-x) desligada na BIOS	BIOS 中未启用虚拟化 (SVM / VT-x)
+O Hyper-V registrou evento 42: recursos que dependem de virtualização (WSL2, máquinas virtuais, segurança) falham até ligar SVM/VT-x.	Hyper-V 记录了事件 42：依赖虚拟化的功能（WSL2、虚拟机、安全特性）在启用 SVM/VT-x 前无法工作。
+Evento `Microsoft-Windows-Hyper-V-Hypervisor` ID 42 recente no log System.	系统日志中近期存在 `Microsoft-Windows-Hyper-V-Hypervisor` 事件 ID 42。
+Integridade da Memória (HVCI) ativa	内存完整性 (HVCI) 已启用
+Proteção contra drivers maliciosos ligada (custo típico de ~2% em 4K a ~6% em jogos limitados por CPU). O Prisma nunca desliga automaticamente.	已开启恶意驱动防护（4K 下典型开销约 2%，CPU 受限游戏约 6%）。Prisma 绝不会自动关闭它。
+Consultar Isolamento de Núcleo (HVCI)	查看内核隔离 (HVCI)
+Informativo: desligar HVCI reduz a proteção contra drivers maliciosos; mantenha ligado salvo necessidade específica.	提示：关闭 HVCI 会降低驱动安全性，除非确有需要，建议保持开启。
+Abra Segurança do Windows > Segurança do dispositivo > Isolamento de núcleo para revisar a configuração.	打开 Windows 安全中心 > 设备安全性 > 内核隔离以查看设置。
+Abrir Isolamento de Núcleo	打开内核隔离
+WHEA-Logger (erros de hardware): {} eventos em 30 dias.	WHEA-Logger（硬件错误）：30 天内 {} 次事件。
+Kernel-Power 41 (reinício inesperado / perda de energia): {} vezes em 30 dias.	Kernel-Power 41（意外重启/断电）：30 天内 {} 次。
+Dumps gravados: {} em Minidump · {} em LiveKernelReports\WATCHDOG.	已保存转储：Minidump 中 {} 个 · LiveKernelReports\WATCHDOG 中 {} 个。
+Erros de hardware (WHEA) ou telas azuis (BSOD) recentes	近期存在硬件错误 (WHEA) 或蓝屏 (BSOD)
+Foram encontrados registros de erro de hardware ou travamento fatal do kernel nos últimos 30 dias.	过去 30 天内检测到硬件错误或致命内核崩溃记录。
+Investigar memória e logs de falha	排查内存与崩溃日志
+Sem alterações automáticas: o teste de memória reinicia o PC para validar a RAM antes do Windows subir.	不自动修改：内存诊断会重启电脑，在 Windows 启动前检测内存。
+Rode o Diagnóstico de Memória do Windows para descartar erros de RAM/XMP.	运行 Windows 内存诊断以排除内存/XMP 错误。
+Testar memória no Prisma	在 Prisma 中检测内存
+Inspecione os detalhes completos dos eventos WHEA/BugCheck no Visualizador de Eventos.	在事件查看器中检查完整的 WHEA/BugCheck 事件详情。
+Abrir Visualizador de Eventos	打开事件查看器
+Vida útil restante estimada do SSD (SMART): {}%.	SSD 预估剩余寿命 (SMART)：{}%。
+Temperatura lida do disco (SMART): {} °C.	磁盘温度 (SMART)：{} °C。
+Bit 'dirty' (sistema de arquivos marcado para verificação) em: {}.	检测到脏位标记（文件系统需要检查）：{}。
+`disk` ID 7 (setores ruins): {} eventos em 30 dias.	`disk` ID 7（坏扇区）：30 天内 {} 次事件。
+Reset de controladora (ID 129): {} eventos em 30 dias.	控制器重置 (ID 129)：30 天内 {} 次事件。
+NTFS ID 55 (estrutura corrompida): {} eventos em 30 dias.	NTFS ID 55（结构损坏）：30 天内 {} 次事件。
+Storage-ClassPnP (500/502/505): {} retentativas/falhas em 30 dias.	Storage-ClassPnP (500/502/505)：30 天内 {} 次重试/失败。
+Disco {} ({}) em estado crítico — copie seus dados primeiro	磁盘 {} ({}) 处于危急状态——请先备份数据
+Alerta preventivo de saúde em {} ({})	{} ({}) 的预防性健康警告
+O disco apresenta falha física ativa. Nunca rode `chkdsk /r` nele: faça backup resiliente primeiro e depois coloque em Offline / substitua.	该硬盘存在物理故障。切勿运行 `chkdsk /r`：请先进行容错备份，再将其脱机或更换。
+Há setores instáveis, desgaste avançado ou erros de E/S registrados. Faça backup preventivo antes que o quadro piore.	检测到不稳定扇区、高度磨损或 I/O 错误，请提前备份以防恶化。
+Travamento de E/S > 30 s detectado em `{}`	在 `{}` 上检测到超过 30 秒的 I/O 卡顿
+O NTFS registrou operação de disco travada por dezenas de segundos (ID 147).	NTFS 记录到磁盘操作卡顿长达数十秒 (ID 147)。
+Volume C:: {} livres de {} ({}%).	C: 卷：可用 {} / 共 {} ({}%)。
+Volsnap (IDs 6/15/36 — falha por falta de espaço de sombra): {} eventos em 30 dias.	Volsnap (ID 6/15/36 — 卷影空间不足)：30 天内 {} 次事件。
+Pasta `C:\Windows.old` presente (pode ser removida pela Limpeza de Disco do Windows se não precisar reverter versão).	存在 `C:\Windows.old` 文件夹（如无需回退系统版本，可通过磁盘清理删除）。
+Espaço livre baixo no disco do Windows C: ({})	Windows 系统盘 C: 可用空间不足 ({})
+SSDs com pouco espaço livre perdem o cache SLC e causam travamentos severos em gravações, atualizações e memória virtual.	可用空间过少的 SSD 会失去 SLC 缓存，导致写入、更新和虚拟内存严重卡顿。
+Caches seguros acumulados ({} · {} pastas órfãs em %TEMP%)	已累积可安全清理缓存 ({} · %TEMP% 中 {} 个孤立目录)
+Caches temporários de desenvolvimento/shaders, instaladores antigos do NVIDIA App e pastas órfãs podem ser limpos sem afetar dados pessoais nem DLSS/NGX.	可安全清理开发/着色器缓存、旧版 NVIDIA App 安装包与孤立目录，不影响个人数据和 DLSS/NGX。
+TRIM desativado com SSD instalado	已安装 SSD 但 TRIM 被禁用
+Sem TRIM, o SSD perde velocidade de escrita progressivamente e sofre maior desgaste.	未启用 TRIM 会导致 SSD 写入性能逐渐下降并加速磨损。
+Reativar TRIM (DisableDeleteNotify = 0)	重新启用 TRIM (DisableDeleteNotify = 0)
+Define DisableDeleteNotify/NtfsDisableDeleteNotify = 0 e ativa o TRIM em tempo real via fsutil.	将 DisableDeleteNotify/NtfsDisableDeleteNotify 设为 0 并通过 fsutil 实时启用 TRIM。
+Comportamento padrão recomendado pelo Windows para qualquer SSD moderno; reversível no Diário.	现代 SSD 的 Windows 推荐默认行为，可在日志中撤销。
+Desligamento lento ({})	关机缓慢 ({})
+Um aplicativo, serviço ou disco virtual (VHDMP) atrasou a fase de encerramento do Windows.	某个应用、服务或虚拟磁盘 (VHDMP) 拖慢了 Windows 关机过程。
+Duração medida do boot: {}.	测得启动耗时：{}。
+O canal `Diagnostics-Performance` listou drivers/serviços que atrasaram a inicialização.	`Diagnostics-Performance` 列出了拖慢启动的驱动或服务。
+O boot ultrapassou 45 s sem um driver isolado registrado em `Diagnostics-Performance`; confira apps de inicialização e volumes externos.	启动超过 45 秒但 `Diagnostics-Performance` 未指明单一驱动；请检查开机自启程序和外接磁盘。
+Rode o diagnóstico como Administrador para incluir o canal `Diagnostics-Performance` com detalhe por driver.	请以管理员身份运行诊断，以包含按驱动记录耗时的 `Diagnostics-Performance` 日志。
+Último boot acima de 45 s ({})	上次启动超过 45 秒 ({})
+Kernel NonPaged Pool elevado ({})	内核非分页池偏高 ({})
+Drivers de kernel estão retendo memória física não paginável (frequentemente amplificado por varredura de antivírus em pastas de build/jogos).	内核驱动占用了过多不可分页物理内存（常因杀毒软件扫描编译或游戏目录而放大）。
+Soma dos top 3 processos está bem abaixo do teto de commit — indica acúmulo distribuído em kernel pool ou uptime longo.	前 3 个进程内存之和远低于提交上限——表明存在分散的内核池累积或长时间未重启。
+Esgotamento recorrente de memória virtual (Commit Limit)	虚拟内存（提交上限）反复耗尽
+O Windows atingiu o teto de memória virtual repetidas vezes, causando fechamento súbito de jogos e aplicativos.	Windows 多次触及虚拟内存上限，导致游戏和应用程序突然闪退。
+Arquivo de paginação (pagefile.sys) desligado	分页文件 (pagefile.sys) 已关闭
+Com o pagefile desligado, jogos e compilações fecham abruptamente ao atingir o teto de commit mesmo havendo RAM livre.	关闭分页文件后，即使仍有空闲内存，游戏和编译也会在达到提交上限时突然崩溃。
+Commit total ({}) quase igual à RAM física ({}).	总提交内存 ({}) 几乎等于物理内存 ({})。
+Pagefile fixo ({} MB) estrangulando C:	固定分页文件 ({} MB) 挤占 C: 空间
+Há outra partição NTFS em SSD ({}:) com folga acima de 80 GB para abrigar o pagefile gerenciado pelo sistema.	另一个 SSD 上的 NTFS 分区 ({}:) 拥有超过 80 GB 可用空间，适合托管系统管理分页文件。
+Vazamento crítico de objetos GDI/USER em `{}`	`{}` 存在严重 GDI/USER 对象泄漏
+O teto do Windows é 10.000 objetos por processo — ao encostar no limite, menus ficam pretos e o app trava.	Windows 单进程上限为 10,000 个对象——逼近上限时会出现黑框菜单和应用卡死。
+Possível vazamento de Handles em `{}` ({} handles)	`{}` 可能存在句柄泄漏（{} 个句柄）
+Número incomum de handles abertos para um processo de usuário; reiniciar o aplicativo libera o consumo.	用户进程打开的句柄数异常偏高，重启该应用即可释放。
+Driver Verifier esquecido ativo no Windows	Windows 中残留开启的驱动程序验证程序 (Driver Verifier)
+O Driver Verifier força checagens pesadas em cada chamada de kernel, derrubando drasticamente o FPS e provocando BSODs.	Driver Verifier 会对每次内核调用执行高开销检查，导致帧率暴跌和蓝屏。
+Desligar Driver Verifier (`verifier /reset`)	关闭 Driver Verifier (`verifier /reset`)
+Limpa as chaves VerifyDrivers/VerifyDriverLevel via `verifier /reset`.	通过 `verifier /reset` 清除 VerifyDrivers/VerifyDriverLevel 注册表项。
+Desativa apenas o modo de depuração do Driver Verifier e requer reinício para surtir efeito.	仅关闭 Driver Verifier 调试模式，重启后生效。
+Religar MPO do DWM (padrão)	重新启用 DWM MPO（默认）
+Desligar MPO temporariamente para teste	临时禁用 MPO 以便排查
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (5 = desligado, ausente = padrão).	切换 `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode`（5 = 禁用，删除 = 默认）。
+Pede reinício. Desligar MPO pode eliminar engasgos/telas pretas em HDMI 2.1/VRR e pode ser revertido no Diário.	需要重启。禁用 MPO 可改善 HDMI 2.1/VRR 卡顿或黑屏，可在日志中撤销。
+Desligar HAGS (agendamento de GPU por hardware) para teste	关闭 HAGS（硬件加速 GPU 计划）进行排查
+Religar HAGS (agendamento de GPU por hardware)	重新开启 HAGS（硬件加速 GPU 计划）
+Alterna `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode` (2 = ligado, 1 = desligado).	切换 `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode`（2 = 开启，1 = 关闭）。
+Pede reinício. Frame Generation (DLSS 3/4) exige HAGS ligado; útil para testar travamentos TDR/stutter e reversível no Diário.	需要重启。帧生成 (DLSS 3/4) 需要开启 HAGS；可用于排查 TDR/卡顿，并在日志中撤销。
+Erros de driver de vídeo / TDR detectados	检测到显示驱动 / TDR 错误
+O driver gráfico sofreu reinicializações ou falhas recentes. Em telas HDMI 2.1/VRR, teste Win+Ctrl+Shift+B quando engasgar e avalie MPO/HAGS/DDU.	显卡驱动近期发生重置或崩溃。在 HDMI 2.1/VRR 显示器上卡顿时可按 Win+Ctrl+Shift+B 测试，并评估 MPO/HAGS/DDU。
+Monitor capaz de {} Hz rodando em {} Hz	支持 {} Hz 的显示器当前运行在 {} Hz
+A taxa de atualização está limitada a 60 Hz na resolução atual.	当前分辨率下刷新率被限制在 60 Hz。
+Ajustar taxa de atualização no Windows	在 Windows 中调整刷新率
+Sem risco: o Windows reverte automaticamente em 15 segundos se a tela não suportar o modo.	无风险：如显示器不支持该模式，Windows 将在 15 秒后自动还原。
+Abra Configurações > Sistema > Tela > Tela avançada e troque de {} Hz para {} Hz.	打开 设置 > 系统 > 屏幕 > 高级显示器设置，将 {} Hz 更改为 {} Hz。
+GPU presa em P0 em repouso ({} W no perfil global)	显卡空闲时锁定在 P0 状态（全局配置耗时 {} W）
+O perfil global NVIDIA está em 'Preferir desempenho máximo', impedindo a placa de baixar clocks e consumo na área de trabalho.	NVIDIA 全局配置设为“首选最高性能”，导致桌面空闲时无法降频省电。
+Voltar energia global da NVIDIA para Padrão	将 NVIDIA 全局电源管理恢复为默认
+Remove o override global `0x1057EB71` (mantendo seus perfis por jogo intactos).	移除全局覆盖项 `0x1057EB71`（保留各游戏独立配置不变）。
+Sem risco: a GPU sobe normalmente para P0 ao abrir jogos e economiza energia/temperatura no desktop.	无风险：运行游戏时显卡仍会正常升频至 P0，桌面空闲更省电降温。
+Remover camada Vulkan inexistente ({})	移除不存在的 Vulkan 图层 ({})
+Apaga a entrada órfã em {}\{}.	删除 {}\{} 中的孤立注册表项。
+O arquivo .json já não existe no disco; remover evita atrasos na inicialização de jogos Vulkan.	该 .json 文件已不存在，移除可避免 Vulkan 游戏启动变慢。
+{} camada(s) Vulkan apontando para arquivo inexistente	{} 个 Vulkan 图层指向不存在的文件
+Restos de ferramentas desinstaladas no registro do Vulkan podem atrasar ou derrubar jogos Vulkan.	卸载工具后遗留在 Vulkan 注册表中的项可能导致 Vulkan 游戏卡顿或崩溃。
+Camada implícita de profiler/overlay Vulkan ativa globalmente	全局启用了高开销的 Vulkan 性能分析器/叠加层
+Camadas como Nsight, RenderDoc ou Overwolf injetam em todo app Vulkan e podem causar stutter ou conflito com anti-cheat.	Nsight、RenderDoc 或 Overwolf 等图层会注入所有 Vulkan 程序，可能引起卡顿或反作弊冲突。
+{} overlays/hooks ativos ao mesmo tempo	同时运行了 {} 个叠加层/钩子
+Vários hooks de tela simultâneos aumentam risco de microstutter e crash em jogos DirectX/Vulkan.	多个画面叠加层同时注入会增加 DirectX/Vulkan 游戏微卡顿与崩溃风险。
+{} dispositivo(s) com falha PnP no Gerenciador de Dispositivos	设备管理器中有 {} 个设备出现 PnP 故障
+Dispositivos com erro de inicialização ou driver ausente podem causar timeouts no boot e instabilidade USB/PCIe.	启动失败或缺少驱动的设备可能导致开机超时和 USB/PCIe 不稳定。
+Inspecionar dispositivos com falha PnP	排查存在 PnP 故障的设备
+Somente leitura até você reinstalar ou atualizar o driver do dispositivo listado.	仅只读检查，直到您手动重装或更新所列设备的驱动。
+Consulte a lista detalhada de dispositivos com problema na ferramenta Drivers do Prisma.	在 Prisma 的“驱动”工具中查看故障设备的详细列表。
+Abrir Drivers com problema	打开故障驱动列表
+Se necessário, atualize ou desinstale o dispositivo defeituoso pelo Gerenciador de Dispositivos.	如有需要，可在设备管理器中更新或卸载故障设备。
+Abrir Gerenciador de Dispositivos	打开设备管理器
+Desativar driver legado `{}`	禁用旧版驱动 `{}`
+Define Start = 4 (Desativado) no serviço de driver `{}`.	将驱动服务 `{}` 的 Start 设为 4（已禁用）。
+ALTO IMPACTO: o periférico ou aplicativo antigo que depende deste driver deixará de funcionar até reverter no Diário.	高影响：依赖该驱动的旧外设或应用将停止工作，直到在日志中撤销。
+Drivers de kernel legados, duplicados ou filtros USB detectados	检测到旧版内核驱动、重复虚拟驱动或 USB 过滤器
+Drivers antigos de terceiros em modo kernel costumam quebrar HVCI, causar BSODs ou conflitar com dispositivos virtuais.	老旧第三方内核驱动常导致 HVCI 异常、蓝屏或与虚拟设备冲突。
+Baixar pacotes oficiais de driver	下载官方驱动安装包
+Baixe sempre apenas do portal oficial do fabricante; evite instaladores de terceiros.	请务必仅从厂商官网下载，避免使用第三方驱动安装器。
+Copie os portais oficiais abaixo e instale a versão mais recente para o seu modelo:	复制下方官方地址并为您的型号安装最新版本：
+{} driver(s) principais defasados (Chipset/Rede/GPU)	{} 个核心驱动已过时（芯片组/网卡/显卡）
+Atualizar pelos pacotes oficiais do fabricante corrige travamentos de energia, USB e desempenho.	通过厂商官方安装包更新可修复电源、USB 和性能问题。
+Latência DPC/Interrupções elevada (DPC {}% · ISR {}%)	DPC/中断延迟过高 (DPC {}% · ISR {}%)
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio e stutter global.	某个内核驱动在中断中消耗过多 CPU 时间，常导致音频爆音和全局卡顿。
+Desativar economia agressiva (EEE/Green) em {}	禁用 {} 的激进节能 (EEE/Green)
+Define {} como 0 na chave de classe Net\{}.	将 {} 设为 0（Net 类键 Net\{}）。
+Pede reinício ou reconexão da rede. Pode aumentar ligeiramente o consumo da placa de rede em repouso; reversível no Diário.	需要重启或重新联网。可能略微增加网卡待机功耗，可在日志中撤销。
+Placa de rede com economia agressiva (EEE / Green Ethernet) em desktop	台式机网卡启用了激进节能 (EEE / Green Ethernet)
+Em desktops ligados na tomada, EEE/PowerSaving pode introduzir micro-quedas ou picos de ping.	在插电运行的台式机上，EEE/节能模式可能导致短暂掉线或延迟飙升。
+Falhas repetidas de USB ou Bluetooth ({} em 30 dias)	USB 或蓝牙反复故障（30 天内 {} 次）
+Verifique a porta/hub USB, alimentação dos periféricos e a versão de Chipset/BIOS.	请检查 USB 接口/集线器、外设供电以及芯片组/BIOS 版本。
+Desativar serviço em loop `{}`	禁用循环崩溃的服务 `{}`
+Para e define o serviço `{}` como Desativado (reversível no Diário).	停止并将服务 `{}` 设为禁用（可在日志中撤销）。
+A função associada ao serviço `{}` deixará de rodar até você reativar no Diário.	与服务 `{}` 相关的功能将停止运行，直到在日志中恢复。
+Service Control Manager 7009 (timeout aguardando resposta de serviço): {} eventos em 30 dias.	服务控制管理器 7009（等待服务响应超时）：30 天内 {} 次事件。
+Timeouts repetidos ao iniciar serviços ({} eventos SCM 7009)	服务启动反复超时（{} 次 SCM 7009 事件）
+{} serviço(s) caindo em loop repetidamente	{} 个服务反复循环崩溃
+Serviços quebrados consomem CPU e geram spam no Event Log a cada inicialização.	损坏的服务会占用 CPU 并在每次启动时向事件日志刷屏。
+Aplicativos ou atualizações falhando repetidamente	应用程序或 Windows 更新反复失败
+Um executável está falhando em sequência (Application Error 1000), o shell reiniciou ou atualizações do Windows estão falhando.	某个程序连续崩溃 (Application Error 1000)、外壳重启或 Windows 更新持续失败。
+Ver detalhes dos erros no Visualizador de Eventos	在事件查看器中查看错误详情
+Somente leitura: inspecione o módulo com falha para decidir se atualiza ou reinstala o aplicativo.	仅只读查看：检查故障模块以决定更新或重装该应用。
+Abra o Visualizador de Eventos > Logs do Windows > Aplicativo para ver o módulo exato da falha.	打开 事件查看器 > Windows 日志 > 应用程序 查看具体出错模块。
+Processador capado em {}% no plano `{}`	处理器上限被锁定在 {}%（电源计划 `{}`）
+O estado máximo do processador abaixo de 100% desliga o Turbo Boost e corta drasticamente o desempenho.	最大处理器状态低于 100% 会关闭睿频并大幅削弱性能。
+Spin-down de HD mecânico ativo ({} min)	机械硬盘休眠停转已开启 ({} 分钟)
+Desligar HDs mecânicos após inatividade provoca travamentos de 3–5 segundos toda vez que o Explorer ou um jogo precisa acordá-los.	闲置停转机械硬盘会在资源管理器或游戏唤醒硬盘时引发 3–5 秒卡顿。
+Suspensão seletiva USB ativa em desktop	台式机启用了 USB 选择性暂停
+Pode derrubar HDs externos USB, DACs de áudio e receptores sem fio durante o uso.	可能导致外置 USB 硬盘、音频 DAC 和无线接收器在使用中断连。
+Economia de energia PCIe (ASPM) ativa em desktop	台式机启用了 PCIe 链路电源管理 (ASPM)
+Em desktops com GPU dedicada, ASPM pode induzir erros de link PCIe e engasgos ao acordar o barramento.	在配备独显的台式机上，ASPM 可能引发 PCIe 链路错误和唤醒卡顿。
+Estado mínimo da CPU em 100% em plano de repouso	休息电源计划中最小处理器状态为 100%
+Mantém clocks e tensão altos mesmo com o PC parado, aumentando calor e ruído das ventoinhas.	即使电脑空闲也保持高频率和电压，增加发热量与风扇噪音。
+{} processo(s)/driver(s) impedindo o PC de entrar em suspensão	{} 个进程/驱动正在阻止电脑休眠
+O comando `powercfg /requests` detectou bloqueios ativos impedindo a tela ou o sistema de descansar.	`powercfg /requests` 检测到活跃请求正阻止显示器或系统进入睡眠。
+Revisar energia e repouso no Prisma	在 Prisma 中查看电源与休眠
+Somente leitura: feche o aplicativo listado ou ajuste o plano de energia.	仅只读查看：关闭所列应用或调整电源计划。
+Abra a aba Energia do Prisma para conferir planos ativos e opções de suspensão.	打开 Prisma 的“电源”页面查看当前计划与休眠选项。
+Abrir Energia no Prisma	在 Prisma 中打开电源页
+`ClearPageFileAtShutdown` ligado (atrasa desligamento e desgasta SSD)	`ClearPageFileAtShutdown` 已开启（拖慢关机并损耗 SSD）
+O Windows está zerando gigabytes inteiros do pagefile a cada desligamento.	Windows 每次关机都会清零数 GB 的分页文件。
+Desligar ClearPageFileAtShutdown (= 0)	关闭 ClearPageFileAtShutdown (= 0)
+Grava ClearPageFileAtShutdown = 0 (padrão do Windows).	将 ClearPageFileAtShutdown 设为 0（Windows 默认值）。
+Comportamento padrão do Windows; apenas máquinas com exigência de conformidade forense mantêm zeragem no desligamento.	Windows 默认行为；仅满足取证合规要求的设备才需要关机清零。
+`WaitToKillServiceTimeout` alto ({} ms)	`WaitToKillServiceTimeout` 偏高 ({} ms)
+Serviços que travam no encerramento seguram o desligamento por mais tempo do que o normal.	关机时卡住的服务会比正常情况拖延更久。
+Inicialização Rápida ligada com {} dias de uptime e falhas de driver	开启了快速启动，已连续运行 {} 天且存在驱动错误
+Desligar o Windows com Fast Startup hiberna o kernel em vez de zerá-lo, preservando estados corrompidos de drivers.	启用快速启动时关机仅休眠内核而非重置，会保留损坏的驱动状态。
+Desligar Inicialização Rápida (HiberbootEnabled = 0)	关闭快速启动 (HiberbootEnabled = 0)
+Define `Power\HiberbootEnabled = 0` para que Desligar faça boot limpo do kernel.	设置 `Power\HiberbootEnabled = 0`，使关机后执行干净的内核启动。
+Pede reinício. O boot após Desligar pode levar alguns segundos a mais, mas evita carregar estado corrompido de drivers.	需要重启。关机后再开机可能多花几秒，但可避免载入损坏的驱动状态。
+O caminho do TrustedInstaller foi modificado, o que quebra Windows Update e reparos do sistema.	TrustedInstaller 服务路径被篡改，会破坏 Windows 更新与系统修复。
+Abrir reparo do Windows (DISM + SFC)	打开 Windows 修复 (DISM + SFC)
+Abre a ferramenta Reparar o Windows (DISM + SFC) na página Ferramentas e inicia automaticamente se já estiver como Administrador.	在“工具”页打开修复 Windows (DISM + SFC)，如已以管理员运行则自动开始。
+Leva de 10 a 30 minutos e usa o disco do sistema. Confirme que o disco do Windows está saudável antes.	耗时约 10 至 30 分钟并持续读写系统盘。请先确认 Windows 系统盘健康。
+Reinício pendente do Windows	Windows 有待重启
+Há atualizações aguardando reinício — reinicie antes de aplicar ajustes ou avaliar reparos.	有更新正等待重启——请先重启再应用调整或评估修复。
+Chave RebootPending / RebootRequired ativa no registro.	注册表中存在 RebootPending / RebootRequired 标记。
+Política AllowTelemetry = 0 em edição Windows Pro/Home (pode gerar avisos/bloqueios em recursos de diagnóstico).	Windows 专业版/家庭版设置了 AllowTelemetry = 0 策略（可能导致诊断功能告警或受限）。
+{} pacotes em Appx\Deprovisioned (indício de debloater externo prévio).	Appx\Deprovisioned 中存在 {} 个包（表明曾使用第三方精简工具）。
+Ajustes manuais / políticas fora do padrão detectados no Windows	检测到非标准的 Windows 手动修改/策略
+Informativo: chaves modificadas por scripts externos podem alterar o escalonador de CPU ou recursos da Loja/Windows Update.	提示：外部脚本修改的注册表项可能影响 CPU 调度器、应用商店或 Windows 更新。
+Abra o Prisma como Administrador para iniciar DISM + SFC direto em Ferramentas.	请以管理员身份打开 Prisma，以便在工具页直接启动 DISM + SFC。
+Aviso da última execução	上次执行提示
+Top Kernel Pool na amostra	采样中最高的内核池标签
+Top processos na amostra	采样中负载最高的进程
+Desligar economia PCIe (ASPM) no plano AC	在交流电源计划中关闭 PCIe 节能 (ASPM)
+Define Gerenciamento de Energia do Estado de Link PCI Express = Desligado (0) no plano ativo.	在当前计划中将 PCI Express 链接状态电源管理设为关闭 (0)。
+Restaurar estado máximo do processador para 100%	将最大处理器状态恢复为 100%
+Define PROCTHROTTLEMAX = 100% no plano de energia AC ativo.	在当前交流电源计划中将 PROCTHROTTLEMAX 设为 100%。
+Desligar spin-down de HDs (DISKIDLE = 0)	关闭机械硬盘停转 (DISKIDLE = 0)
+Define 'Desligar disco rígido após' = Nunca (0) no plano AC ativo.	在当前交流电源计划中将“在此时间后关闭硬盘”设为从不 (0)。
+Desligar Suspensão Seletiva USB (AC)	关闭 USB 选择性暂停（交流电）
+Define USB_SUSP = 0 (Desativado) no plano de energia ativo.	在当前电源计划中将 USB_SUSP 设为 0（禁用）。
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0).	将 PCIe 链接状态电源管理设为关闭 (0)。
+Reduzir estado mínimo da CPU para 5% no plano de repouso	将休息计划中的最小处理器状态降至 5%
+Define PROCTHROTTLEMIN = 5% no plano AC ativo.	在当前交流电源计划中将 PROCTHROTTLEMIN 设为 5%。
+crítico	严重
+Desfazer ({})	撤销 ({})

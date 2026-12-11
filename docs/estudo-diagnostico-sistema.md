@@ -1,8 +1,8 @@
 # Estudo: Diagnóstico determinístico do sistema no Prisma (sem IA)
 
 Serve para: especificar um motor completo de varredura, correlação de causa raiz, propostas automáticas com aviso de risco e guias passo a passo no Prisma, 100% em código/scripts locais (zero IA).
-Estado (2026-12-11): Fases 1–4 implementadas no branch `feat/diagnostico-sistema` (`src/sys/diag/`, `src/pages/diag.rs`, `events.rs`, `nvml.rs`, `disks.rs`, `pages/tweaks.rs`, `remap.rs`, `res/*.tsv`, `docs/MAPA.md`).
-Próximo passo: concluir verificação visual por fotos, revisão (`watcher` + `analise`) e build de teste para aprovação.
+Estado (2026-12-11): Fases 1–4 implementadas, revisadas (`watcher` + `analise`) e auditadas visualmente (PT/EN/RU) no branch `feat/diagnostico-sistema` (`src/sys/diag/`, `src/pages/diag.rs`, `pages/tools.rs`, `events.rs`, `nvml.rs`, `disks.rs`, `fileinfo.rs`, `reg.rs`, `pages/tweaks.rs`, `remap.rs`, `res/*.tsv`, `docs/MAPA.md`).
+Próximo passo: aprovação da usuária no branch `feat/diagnostico-sistema` para merge em `master`.
 Detalhado em: arquitetura (seção 2), 8 domínios de varredura (seção 3), regras de correlação (seção 4), catálogo de reparos com risco (seção 5) e fases (seção 8).
 
 ---

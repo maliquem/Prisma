@@ -45,6 +45,8 @@ pub struct LiveSample {
     pub cpu_temp: Option<f32>,
     pub pool_nonpaged_bytes: u64,
     pub pool_paged_bytes: u64,
+    #[serde(default)]
+    pub pool_nonpaged_delta_bytes: i64,
     pub top_pool_tags: Vec<pool::PoolTagEntry>,
     pub top_procs: Vec<ProcLeakSnap>,
     pub recent_events_3m: Vec<String>,
@@ -113,12 +115,14 @@ pub fn save_if_healthy(rep: &DiagReport) {
     }
 }
 
-/// Captura instantânea de ~3 s para o Modo "Sintoma ao Vivo".
+/// Captura instantânea de ~3 s para o Modo "Sintoma ao Vivo" (CPU PDH, taxa de Kernel Pool e CPU por processo em paralelo).
 pub fn capture_live() -> LiveDiff {
-    let cpu = collect::sample_cpu_pdh(2500);
+    let h_pool = std::thread::spawn(|| pool::collect_with_interval(2400));
+    let h_procs = std::thread::spawn(|| collect::sample_process_cpu_and_leaks(2400));
+    let cpu = collect::sample_cpu_pdh(2400);
     let nv = nvml::Nvml::load().map(|n| n.diag_info());
-    let pool_s = pool::collect_once();
-    let mut top_procs = collect::scan_process_leaks();
+    let pool_s = h_pool.join().unwrap_or_default();
+    let mut top_procs = h_procs.join().unwrap_or_default();
     top_procs.truncate(5);
 
     // Eventos dos últimos 3 minutos (180_000 ms).
@@ -165,6 +169,7 @@ pub fn capture_live() -> LiveDiff {
         cpu_temp: cpu.temp_c,
         pool_nonpaged_bytes: pool_s.nonpaged_bytes,
         pool_paged_bytes: pool_s.paged_bytes,
+        pool_nonpaged_delta_bytes: pool_s.nonpaged_delta_bytes,
         top_pool_tags: pool_s.top_nonpaged.into_iter().take(5).collect(),
         top_procs,
         recent_events_3m: recent,
@@ -176,6 +181,7 @@ pub fn capture_live() -> LiveDiff {
 
 /// Função pura: compara `Baseline → Agora` destacando apenas desvios reais.
 pub fn diff_live(baseline: Option<&LiveBaseline>, now: LiveSample) -> LiveDiff {
+    use crate::i18n::tr;
     let mut devs = Vec::new();
     let mb = |b: u64| format!("{:.0} MB", b as f64 / (1024.0 * 1024.0));
 
@@ -185,10 +191,10 @@ pub fn diff_live(baseline: Option<&LiveBaseline>, now: LiveSample) -> LiveDiff {
     if ref_w >= 8 && now.pcie_width > 0 && now.pcie_width < ref_w {
         devs.push(LiveDeviation {
             severity: Severity::Critico,
-            metric: "Link PCIe da GPU".into(),
+            metric: tr("Link PCIe da GPU").into_owned(),
             before: format!("PCIe {}.0 x{}", ref_g.max(1), ref_w),
             now: format!("PCIe {}.0 x{}", now.pcie_gen, now.pcie_width),
-            note: "Largura PCIe caiu — problema físico/slot/riser ou negociação do barramento.".into(),
+            note: tr("Largura PCIe caiu — problema físico/slot/riser ou negociação do barramento.").into_owned(),
         });
     }
 
@@ -197,10 +203,10 @@ pub fn diff_live(baseline: Option<&LiveBaseline>, now: LiveSample) -> LiveDiff {
     if now.cpu_perf_pct > 0.0 && now.cpu_perf_pct < 50.0 && base_perf - now.cpu_perf_pct >= 25.0 {
         devs.push(LiveDeviation {
             severity: Severity::Critico,
-            metric: "Desempenho da CPU (% Perf)".into(),
+            metric: tr("Desempenho da CPU (% Perf)").into_owned(),
             before: format!("{base_perf:.0}%"),
             now: format!("{:.0}%", now.cpu_perf_pct),
-            note: "CPU limitada por PROCHOT, temperatura ou plano de energia.".into(),
+            note: tr("CPU limitada por PROCHOT, temperatura ou plano de energia.").into_owned(),
         });
     }
 
@@ -209,36 +215,39 @@ pub fn diff_live(baseline: Option<&LiveBaseline>, now: LiveSample) -> LiveDiff {
     if now.cpu_dpc_pct >= 5.0 || (now.cpu_dpc_pct - base_dpc >= 4.0 && now.cpu_dpc_pct >= 3.0) {
         devs.push(LiveDeviation {
             severity: Severity::Alto,
-            metric: "Latência DPC".into(),
+            metric: tr("Latência DPC").into_owned(),
             before: format!("{base_dpc:.1}%"),
             now: format!("{:.1}%", now.cpu_dpc_pct),
-            note: "Pico de DPC em driver de kernel causando travamentos e engasgos.".into(),
+            note: tr("Pico de DPC em driver de kernel causando travamentos e engasgos.").into_owned(),
         });
     }
     let base_int = baseline.map_or(1.0, |b| b.cpu_int_pct);
     if now.cpu_int_pct >= 5.0 {
         devs.push(LiveDeviation {
             severity: Severity::Alto,
-            metric: "Interrupções (ISR)".into(),
+            metric: tr("Interrupções (ISR)").into_owned(),
             before: format!("{base_int:.1}%"),
             now: format!("{:.1}%", now.cpu_int_pct),
-            note: "Tempestade de interrupções de hardware/driver.".into(),
+            note: tr("Tempestade de interrupções de hardware/driver.").into_owned(),
         });
     }
 
-    // 4) Kernel NonPaged Pool
+    // 4) Kernel NonPaged Pool (nível ou crescimento contínuo)
     let base_np = baseline.map_or(500 << 20, |b| b.pool_nonpaged_bytes.max(256 << 20));
-    if now.pool_nonpaged_bytes > (900 << 20) || now.pool_nonpaged_bytes > base_np.saturating_add(400 << 20) {
+    if now.pool_nonpaged_bytes > (900 << 20)
+        || now.pool_nonpaged_bytes > base_np.saturating_add(400 << 20)
+        || now.pool_nonpaged_delta_bytes > (16 << 20)
+    {
         let top = now
             .top_pool_tags
             .first()
             .map_or_else(String::new, |t| format!(" (`{}` · {})", t.tag, t.driver));
         devs.push(LiveDeviation {
             severity: Severity::Alto,
-            metric: "Kernel NonPaged Pool".into(),
+            metric: tr("Kernel NonPaged Pool").into_owned(),
             before: mb(base_np),
             now: format!("{}{top}", mb(now.pool_nonpaged_bytes)),
-            note: "Memória de kernel inflada acima do normal.".into(),
+            note: tr("Memória de kernel inflada acima do normal.").into_owned(),
         });
     }
 
@@ -252,10 +261,10 @@ pub fn diff_live(baseline: Option<&LiveBaseline>, now: LiveSample) -> LiveDiff {
         }
         devs.push(LiveDeviation {
             severity: Severity::Alto,
-            metric: "Limitação na GPU".into(),
-            before: "Sem throttle".into(),
+            metric: tr("Limitação na GPU").into_owned(),
+            before: tr("Sem throttle").into_owned(),
             now: format!("{} ({}°C · {:.0} W)", r.join(", "), now.gpu_temp, now.gpu_watts),
-            note: "A GPU reduziu clock por proteção térmica ou de energia.".into(),
+            note: tr("A GPU reduziu clock por proteção térmica ou de energia.").into_owned(),
         });
     }
 
@@ -263,9 +272,9 @@ pub fn diff_live(baseline: Option<&LiveBaseline>, now: LiveSample) -> LiveDiff {
     if !now.recent_events_3m.is_empty() {
         devs.push(LiveDeviation {
             severity: Severity::Alto,
-            metric: "Eventos nos últimos 3 min".into(),
+            metric: tr("Eventos nos últimos 3 min").into_owned(),
             before: "0".into(),
-            now: format!("{} evento(s)", now.recent_events_3m.len()),
+            now: tr("{} evento(s)").replacen("{}", &now.recent_events_3m.len().to_string(), 1),
             note: now.recent_events_3m[0].clone(),
         });
     }
@@ -286,10 +295,11 @@ pub fn diff_reports(before: &DiagReport, after: &DiagReport) -> Vec<ReportDelta>
     let mut out = Vec::new();
     let bad_before = before.counts.critico + before.counts.alto + before.counts.medio;
     let bad_after = after.counts.critico + after.counts.alto + after.counts.medio;
+    let crit_lbl = crate::i18n::tr("crítico");
     out.push(ReportDelta {
         label: "Alertas ativos".into(),
-        before: format!("{bad_before} ({} crítico)", before.counts.critico),
-        after: format!("{bad_after} ({} crítico)", after.counts.critico),
+        before: format!("{bad_before} ({} {crit_lbl})", before.counts.critico),
+        after: format!("{bad_after} ({} {crit_lbl})", after.counts.critico),
         improved: bad_after < bad_before,
     });
 

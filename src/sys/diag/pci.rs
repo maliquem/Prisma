@@ -33,7 +33,9 @@ pub struct PcieDeviceInfo {
     pub parent_id: String,
     pub parent_max_width: u32,
     pub parent_max_speed: u32,
-    pub location_paths: Vec<String>,
+    /// Maior recurso de memória BAR da GPU (via CfgMgr32, para Re-Size BAR em AMD/Intel sem NVML).
+    #[serde(default)]
+    pub max_bar_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -61,6 +63,8 @@ pub struct SetupApiResult {
     pub outdated_drivers: Vec<DriverAgeInfo>,
     /// Mapa normalizado (modelo ou serial em maiúsculas) → (controller_id, controller_name).
     pub disk_controllers: Vec<(String, String, String)>,
+    /// Dispositivos USB com falha de descritor (`USB\VID_0000&PID_0002`).
+    pub usb_descriptor_failures: Vec<String>,
 }
 
 fn prop_u32(set: HDEVINFO, info: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<u32> {
@@ -92,24 +96,6 @@ fn prop_string(set: HDEVINFO, info: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Optio
     let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
     let s = String::from_utf16_lossy(&wide[..end]).trim().to_string();
     (!s.is_empty()).then_some(s)
-}
-
-fn prop_string_list(set: HDEVINFO, info: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Vec<String> {
-    let mut ty = DEVPROPTYPE(0);
-    let mut req = 0u32;
-    let _ = unsafe { SetupDiGetDevicePropertyW(set, info, key, &mut ty, None, Some(&mut req), 0) };
-    if req < 2 || req > 65_536 {
-        return Vec::new();
-    }
-    let mut buf = vec![0u8; req as usize];
-    if unsafe { SetupDiGetDevicePropertyW(set, info, key, &mut ty, Some(&mut buf), Some(&mut req), 0) }.is_err() {
-        return Vec::new();
-    }
-    let wide: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    wide.split(|&c| c == 0)
-        .filter(|s| !s.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
 }
 
 fn prop_filetime_ym(set: HDEVINFO, info: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<(u32, u32, String)> {
@@ -188,6 +174,52 @@ pub fn decode_pcie_speed(raw: u32) -> u32 {
     if (1..=6).contains(&raw) { raw } else { 0 }
 }
 
+/// Lê o maior recurso de memória (BAR) alocado a um nó PCI via CfgMgr32 (para Re-Size BAR em GPUs AMD/Intel).
+fn max_mem_bar_bytes(dev_inst: u32) -> u64 {
+    let mut conf = 0usize;
+    if unsafe { CM_Get_First_Log_Conf(Some(&mut conf), dev_inst, ALLOC_LOG_CONF) } != CR_SUCCESS {
+        return 0;
+    }
+    let mut best = 0u64;
+    let mut cur = conf;
+    loop {
+        let mut next = 0usize;
+        let mut res_type = CM_RESTYPE(0);
+        if unsafe { CM_Get_Next_Res_Des(&mut next, cur, ResType_All, Some(&mut res_type), 0) } != CR_SUCCESS {
+            break;
+        }
+        if cur != conf {
+            unsafe { let _ = CM_Free_Res_Des_Handle(cur); }
+        }
+        cur = next;
+        let mut sz = 0u32;
+        if (res_type == ResType_Mem || res_type == ResType_MemLarge)
+            && unsafe { CM_Get_Res_Des_Data_Size(&mut sz, cur, 0) } == CR_SUCCESS
+            && sz >= 24
+            && sz <= 4096
+        {
+            let mut buf = vec![0u64; (sz as usize).div_ceil(8)];
+            if unsafe { CM_Get_Res_Des_Data(cur, buf.as_mut_ptr() as *mut _, sz, 0) } == CR_SUCCESS {
+                let b = unsafe {
+                    // SAFETY: `buf` tem `buf.len() * 8 >= sz` bytes inicializados.
+                    std::slice::from_raw_parts(buf.as_ptr() as *const u8, sz as usize)
+                };
+                // MEM_DES / MEM_LARGE_DES: `MD_Count`(4), `MD_Type`(4), `MD_Alloc_Base`(8), `MD_Alloc_End`(8) em offsets 8 e 16.
+                let base = u64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8]));
+                let end = u64::from_le_bytes(b[16..24].try_into().unwrap_or([0; 8]));
+                if end > base {
+                    best = best.max(end - base + 1);
+                }
+            }
+        }
+    }
+    if cur != conf {
+        unsafe { let _ = CM_Free_Res_Des_Handle(cur); }
+    }
+    unsafe { let _ = CM_Free_Log_Conf_Handle(conf); }
+    best
+}
+
 pub fn collect() -> SetupApiResult {
     let mut out = SetupApiResult::default();
     let now = now_ym();
@@ -219,8 +251,14 @@ pub fn collect() -> SetupApiResult {
         let name = prop_string(set, &dev, &DEVPKEY_Device_FriendlyName)
             .or_else(|| prop_string(set, &dev, &DEVPKEY_Device_DeviceDesc))
             .unwrap_or_else(|| id.clone());
+        let name_up = name.to_ascii_uppercase();
+        let name_low = name.to_ascii_lowercase();
         let class_name = prop_string(set, &dev, &DEVPKEY_Device_Class).unwrap_or_default();
         let parent_id = prop_string(set, &dev, &DEVPKEY_Device_Parent).unwrap_or_default();
+
+        if id_up.contains("USB\\VID_0000&PID_0002") {
+            out.usb_descriptor_failures.push(format!("{name} ({id})"));
+        }
 
         // 1) Problemas PnP (ignora CM_PROB_DISABLED = 22).
         let mut status = CM_DEVNODE_STATUS_FLAGS(0);
@@ -246,8 +284,9 @@ pub fn collect() -> SetupApiResult {
             node_info.insert(id_up.clone(), (name.clone(), mw, ms));
 
             let is_gpu = class_name.eq_ignore_ascii_case("Display");
-            let is_nvme = class_name.eq_ignore_ascii_case("SCSIAdapter") && name.to_ascii_uppercase().contains("NVM");
+            let is_nvme = class_name.eq_ignore_ascii_case("SCSIAdapter") && name_up.contains("NVM");
             if (is_gpu || is_nvme || mw >= 4) && (cw > 0 || mw > 0) {
+                let max_bar_bytes = if is_gpu { max_mem_bar_bytes(dev.DevInst) } else { 0 };
                 raw_pcie.push(PcieDeviceInfo {
                     instance_id: id.clone(),
                     name: name.clone(),
@@ -261,7 +300,7 @@ pub fn collect() -> SetupApiResult {
                     parent_id: parent_id.clone(),
                     parent_max_width: 0,
                     parent_max_speed: 0,
-                    location_paths: prop_string_list(set, &dev, &DEVPKEY_Device_LocationPaths),
+                    max_bar_bytes,
                 });
             }
         } else if class_name.eq_ignore_ascii_case("DiskDrive") {
@@ -270,25 +309,31 @@ pub fn collect() -> SetupApiResult {
             node_info.insert(id_up.clone(), (name.clone(), 0, 0));
         }
 
-        // 3) Idade de drivers relevantes (GPU, Rede, Chipset).
+        // 3) Idade de drivers relevantes (GPU, Rede, Chipset — ignorando inbox da Microsoft de 2006-06-21).
         let is_gpu_drv = class_name.eq_ignore_ascii_case("Display")
-            && !name.to_ascii_lowercase().contains("microsoft basic")
-            && !name.to_ascii_lowercase().contains("parsec")
-            && !name.to_ascii_lowercase().contains("virtual");
+            && !name_low.contains("microsoft basic")
+            && !name_low.contains("parsec")
+            && !name_low.contains("virtual");
         let is_net_drv = class_name.eq_ignore_ascii_case("Net")
             && id_up.starts_with("PCI\\")
-            && !name.to_ascii_lowercase().contains("virtual")
-            && !name.to_ascii_lowercase().contains("wan miniport");
+            && !name_low.contains("virtual")
+            && !name_low.contains("wan miniport");
         let is_chipset_drv = class_name.eq_ignore_ascii_case("System")
             && id_up.starts_with("PCI\\")
-            && (name.to_ascii_uppercase().contains("AMD") || name.to_ascii_uppercase().contains("INTEL"))
-            && (name.to_ascii_uppercase().contains("PCI")
-                || name.to_ascii_uppercase().contains("SMBUS")
-                || name.to_ascii_uppercase().contains("CHIPSET")
-                || name.to_ascii_uppercase().contains("PSP")
-                || name.to_ascii_uppercase().contains("GPIO"));
+            && (name_up.contains("AMD") || name_up.contains("INTEL"))
+            && (name_up.contains("PCI")
+                || name_up.contains("SMBUS")
+                || name_up.contains("CHIPSET")
+                || name_up.contains("PSP")
+                || name_up.contains("GPIO"));
 
         if is_gpu_drv || is_net_drv || is_chipset_drv {
+            let provider = prop_string(set, &dev, &DEVPKEY_Device_DriverProvider).unwrap_or_default();
+            let is_ms_inbox = provider.eq_ignore_ascii_case("Microsoft")
+                || provider.to_ascii_lowercase().contains("standard system");
+            if is_chipset_drv && is_ms_inbox {
+                continue;
+            }
             if let Some((y, m, date_str)) = prop_filetime_ym(set, &dev, &DEVPKEY_Device_DriverDate) {
                 let age = months_since(now, (y, m));
                 let threshold = if is_gpu_drv {

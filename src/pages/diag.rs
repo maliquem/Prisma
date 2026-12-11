@@ -30,6 +30,7 @@ pub struct State {
     pub show_journal: bool,
     pub journal: Vec<JournalEntry>,
     pub status_msg: Option<String>,
+    applying_ids: Vec<String>,
     scan_slot: Arc<Mutex<Option<Result<DiagReport, String>>>>,
     live_slot: Arc<Mutex<Option<LiveDiff>>>,
     apply_slot: Arc<Mutex<Option<BatchResult>>>,
@@ -43,7 +44,7 @@ impl State {
 
 pub fn enter(app: &mut App) {
     app.diag.load_journal();
-    if app.diag.report.is_none() && !app.diag.scanning {
+    if app.diag.report.is_none() && !app.diag.scanning && !app.diag.live_running {
         start_scan(app, false);
     }
 }
@@ -87,6 +88,8 @@ fn start_apply(app: &mut App, selected: Vec<AutoFix>) {
     }
     app.diag.applying = true;
     app.diag.last_batch = None;
+    app.diag.status_msg = None;
+    app.diag.applying_ids = selected.iter().map(|f| f.id.clone()).collect();
     let slot = app.diag.apply_slot.clone();
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = std::thread::Builder::new().name("diag-apply".into()).spawn(move || {
@@ -101,6 +104,8 @@ fn start_undo(app: &mut App, entry: JournalEntry) {
         return;
     }
     app.diag.applying = true;
+    app.diag.status_msg = None;
+    app.diag.applying_ids.clear();
     let slot = app.diag.apply_slot.clone();
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = std::thread::Builder::new().name("diag-undo".into()).spawn(move || {
@@ -167,13 +172,18 @@ pub fn tick(app: &mut App) {
         let got = app.diag.apply_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(res) = got {
             app.diag.applying = false;
-            let open_repair = res.open_tools_repair;
+            let applied_ids = std::mem::take(&mut app.diag.applying_ids);
+            let open_repair = res.open_tools_repair && res.errors.is_empty();
             let ok_n = res.applied.len();
             let err_n = res.errors.len();
             if ok_n > 0 {
                 app.diag.post_apply_banner = true;
-                app.diag.selected_fixes.clear();
-                app.diag.s3_ack.clear();
+                if err_n == 0 {
+                    for id in &applied_ids {
+                        app.diag.selected_fixes.remove(id);
+                    }
+                    app.diag.s3_ack.clear();
+                }
             }
             app.diag.last_batch = Some(res);
             app.diag.load_journal();
@@ -186,7 +196,7 @@ pub fn tick(app: &mut App) {
             };
             app.toast.info(&summary);
             if open_repair {
-                open_shortcut(app, &Shortcut::ToolsRepair);
+                crate::pages::tools::start_repair(app);
             }
             dirty = true;
         }
@@ -300,7 +310,6 @@ fn open_shortcut(app: &mut App, sc: &Shortcut) {
             app.tool_sel = crate::pages::tools::index_of(Id::Memory);
             app.go(Page::Tools);
         }
-        Shortcut::Tweaks => app.go(Page::Tweaks),
         Shortcut::Energy => app.go(Page::Energy),
         Shortcut::DisplaySettings => {
             let _ = std::process::Command::new(crate::sys::system_tool("explorer")).arg("ms-settings:display-advanced").spawn();
@@ -321,6 +330,9 @@ fn open_shortcut(app: &mut App, sc: &Shortcut) {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
+    if app.diag.show_journal {
+        ui.block();
+    }
     header(
         ui,
         a,
@@ -375,12 +387,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     bx += w_exp + 8.0;
 
     let jcount = app.diag.journal.len();
-    let undo_lbl = if jcount > 0 {
-        format!("{} ({jcount})", crate::i18n::tr("Desfazer"))
-    } else {
-        crate::i18n::tr("Desfazer").into_owned()
-    };
-    let w_undo = (measure_raw_box(&undo_lbl, 13.5, Weight::Regular, None).0 + 24.0).max(96.0);
+    let undo_lbl = if jcount > 0 { format!("Desfazer ({jcount})") } else { "Desfazer".to_string() };
+    let w_undo = (measure(&undo_lbl, 13.5, Weight::Regular, None).0 + 24.0).max(96.0);
     if ui.button_ex("diag-journal", rect(bx, bar_y, w_undo, bh), &undo_lbl, false, true) {
         app.diag.load_journal();
         app.diag.show_journal = !app.diag.show_journal;
@@ -482,10 +490,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             }
         }
     } else {
-        ui.c.text(rect(left_card.x + 14.0, left_card.y + 16.0, left_card.w - 28.0, 20.0), "Pronto para diagnosticar", 13.5, TEXT, Align::Left, Weight::Semibold);
-        ui.c.text(rect(left_card.x + 14.0, left_card.y + 40.0, left_card.w - 28.0, 18.0), "8 domínios em paralelo · sem IA · somente leitura.", 12.0, MUTED, Align::Left, Weight::Regular);
-        ui.c.text(rect(right_card.x + 14.0, right_card.y + 16.0, right_card.w - 28.0, 20.0), "Sem UAC na varredura padrão", 13.5, TEXT2, Align::Left, Weight::Semibold);
-        ui.c.text(rect(right_card.x + 14.0, right_card.y + 40.0, right_card.w - 28.0, 18.0), "Use Como Admin para incluir SMART ao vivo e Diagnostics-Performance.", 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(left_card.x + 14.0, left_card.y + 16.0, left_card.w - 28.0, 20.0), "Pronto para diagnosticar", 13.5, TEXT, Align::Left, Weight::Semibold);
+        ui.c.text_fit(rect(left_card.x + 14.0, left_card.y + 40.0, left_card.w - 28.0, 18.0), "8 domínios em paralelo · sem IA · somente leitura.", 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(right_card.x + 14.0, right_card.y + 16.0, right_card.w - 28.0, 20.0), "Sem UAC na varredura padrão", 13.5, TEXT2, Align::Left, Weight::Semibold);
+        ui.c.text_fit(rect(right_card.x + 14.0, right_card.y + 40.0, right_card.w - 28.0, 18.0), "Use Como Admin para incluir SMART ao vivo e Diagnostics-Performance.", 12.0, MUTED, Align::Left, Weight::Regular);
     }
 
     // ---------- Área rolável principal ----------
@@ -498,7 +506,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let ch = if app.diag.scanning {
             110.0
         } else if app.diag.report.is_none() {
-            156.0
+            measure_empty_card(w) + 8.0
         } else {
             let mut s = 0.0f32;
             for d in &diag_list {
@@ -550,9 +558,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 req_scan_revalidate = true;
             }
             by += 28.0;
+        } else if app.diag.status_msg.is_some() && app.diag.deltas.is_empty() && app.diag.last_batch.is_none() {
+            ui.c.text(rect(r.x + 14.0, by, r.w - 28.0, 22.0), "Aviso da última execução", 13.5, REC, Align::Left, Weight::Semibold);
+            by += 26.0;
         } else {
             ui.c.text(rect(r.x + 14.0, by, title_w, 22.0), "Comparação Antes → Depois da última revalidação", 13.5, ACCENT, Align::Left, Weight::Semibold);
             by += 26.0;
+        }
+        if let Some(err) = &app.diag.status_msg {
+            let line = format!("! {err}");
+            let h = wrap_h_raw(&line, 12.0, Weight::Regular, r.w - 28.0);
+            ui.c.text_wrap_raw(rect(r.x + 14.0, by, r.w - 28.0, h), &line, 12.0, REC, Weight::Regular);
+            by += h + 4.0;
         }
         if let Some(batch) = &app.diag.last_batch {
             for msg in batch.applied.iter().take(4) {
@@ -571,7 +588,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             }
         }
         for delta in &app.diag.deltas {
-            let line = format!("{}: {} → {}", crate::i18n::tr(&delta.label), delta.before, delta.after);
+            let lbl = crate::i18n::tr(&delta.label);
+            let sep = if lbl.ends_with(':') { "" } else { ":" };
+            let line = format!("{lbl}{sep} {} → {}", delta.before, delta.after);
             let col = if delta.improved { rgb(0x6bd69b) } else { TEXT2 };
             ui.c.text_raw(rect(r.x + 14.0, by, r.w - 28.0, 18.0), &line, 12.5, col, Align::Left, Weight::Semibold);
             by += 20.0;
@@ -593,8 +612,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 req_dismiss_live = true;
             }
             ly += 28.0;
+            let delta_mb = diff.sample.pool_nonpaged_delta_bytes / (1024 * 1024);
+            let delta_tag = if delta_mb != 0 { format!(" ({delta_mb:+} MB)") } else { String::new() };
             let meta = format!(
-                "{} · PCIe {}.0 x{} · CPU Perf {:.0}% · DPC {:.1}% · PoolNP {:.0} MB",
+                "{} · PCIe {}.0 x{} · CPU Perf {:.0}% · DPC {:.1}% · PoolNP {:.0} MB{delta_tag}",
                 if diff.has_baseline { crate::i18n::tr("Com baseline salvo") } else { crate::i18n::tr("Sem baseline prévio (referência padrão)") },
                 diff.sample.pcie_gen,
                 diff.sample.pcie_width,
@@ -616,6 +637,37 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                     ly += h + 6.0;
                 }
             }
+            if !diff.sample.top_pool_tags.is_empty() {
+                ly += 2.0;
+                ui.c.text(rect(r.x + 14.0, ly, r.w - 28.0, 18.0), "Top Kernel Pool na amostra", 12.0, ACCENT, Align::Left, Weight::Semibold);
+                ly += 20.0;
+                for tag in diff.sample.top_pool_tags.iter().take(3) {
+                    let line = format!(
+                        "• `{}` — {:.0} MB ({})",
+                        tag.tag,
+                        tag.nonpaged_bytes as f64 / (1024.0 * 1024.0),
+                        tag.driver
+                    );
+                    let h = wrap_h_raw(&line, 11.5, Weight::Regular, r.w - 32.0);
+                    ui.c.text_wrap_raw(rect(r.x + 16.0, ly, r.w - 32.0, h), &line, 11.5, TEXT2, Weight::Regular);
+                    ly += h + 3.0;
+                }
+                ly += 4.0;
+            }
+            if !diff.sample.top_procs.is_empty() {
+                ui.c.text(rect(r.x + 14.0, ly, r.w - 28.0, 18.0), "Top processos na amostra", 12.0, ACCENT, Align::Left, Weight::Semibold);
+                ly += 20.0;
+                for p in diff.sample.top_procs.iter().take(5) {
+                    let line = format!(
+                        "• {} — CPU {:.1}% · RAM {} MB · {} handles · {} GDI",
+                        p.name, p.cpu_pct, p.ram_mb, p.handles, p.gdi
+                    );
+                    let h = wrap_h_raw(&line, 11.5, Weight::Regular, r.w - 32.0);
+                    ui.c.text_wrap_raw(rect(r.x + 16.0, ly, r.w - 32.0, h), &line, 11.5, TEXT2, Weight::Regular);
+                    ly += h + 3.0;
+                }
+                ly += 4.0;
+            }
             if diff.suggest_gpu_reset_test {
                 let tip_txt = "Teste imediato para queda de frames sem pico de CPU/DPC: pressione Win+Ctrl+Shift+B (reinicia apenas o driver de vídeo/DWM em 1 s). Se destravar na hora, o problema é handshake HDMI/VRR/DWM ou driver — não hardware PCIe.";
                 let th = wrap_h(tip_txt, 12.0, Weight::Regular, r.w - 52.0);
@@ -633,19 +685,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let r = rect(scroll_area.x, y, card_w, 100.0);
         ui.card(r);
         ui.c.text(rect(r.x + 18.0, r.y + 22.0, r.w - 36.0, 22.0), "Analisando o sistema em paralelo…", 15.0, ACCENT, Align::Left, Weight::Semibold);
-        ui.c.text(rect(r.x + 18.0, r.y + 50.0, r.w - 36.0, 20.0), "Lendo PCIe, SMBIOS/BIOS/RAM, Discos/Eventos, Timeline de boot, Kernel Pool, Vídeo, Drivers e Energia (< 4 s).", 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_wrap(rect(r.x + 18.0, r.y + 50.0, r.w - 36.0, 40.0), "Lendo PCIe, SMBIOS/BIOS/RAM, Discos/Eventos, Timeline de boot, Kernel Pool, Vídeo, Drivers e Energia (< 4 s).", 12.5, TEXT2, Weight::Regular);
     } else if app.diag.report.is_none() {
-        let r = rect(scroll_area.x, y, card_w, 148.0);
+        let empty_desc = "Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.";
+        let dh = wrap_h(empty_desc, 13.0, Weight::Regular, card_w - 40.0);
+        let r = rect(scroll_area.x, y, card_w, measure_empty_card(card_w));
         ui.card(r);
         ui.c.text(rect(r.x + 20.0, r.y + 20.0, r.w - 40.0, 24.0), "Diagnóstico determinístico completo do PC", 16.0, TEXT, Align::Left, Weight::Semibold);
-        ui.c.text_wrap(
-            rect(r.x + 20.0, r.y + 48.0, r.w - 40.0, 38.0),
-            "Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.",
-            13.0,
-            TEXT2,
-            Weight::Regular,
-        );
-        if ui.button("diag-empty-go", rect(r.x + 20.0, r.y + 96.0, 200.0, 36.0), "Fazer diagnóstico agora", true) {
+        ui.c.text_wrap(rect(r.x + 20.0, r.y + 48.0, r.w - 40.0, dh), empty_desc, 13.0, TEXT2, Weight::Regular);
+        let btn_lbl = "Fazer diagnóstico agora";
+        let bw = (measure(btn_lbl, 13.5, Weight::Semibold, None).0 + 32.0).max(200.0);
+        if ui.button("diag-empty-go", rect(r.x + 20.0, r.y + 58.0 + dh, bw, 36.0), btn_lbl, true) {
             req_scan_revalidate = true;
         }
     } else {
@@ -912,8 +962,8 @@ fn draw_journal_sheet(ui: &mut Ui, app: &mut App) {
         let ry = list_r.y + i as f32 * 64.0;
         let row = rect(list_r.x, ry, list_r.w - 10.0, 58.0);
         ui.c.round(row, 8.0, CARD2);
-        pill(ui, row.x + 10.0, row.y + 10.0, e.tier.label(), tier_color(e.tier));
-        ui.c.text_fit(rect(row.x + 124.0, row.y + 10.0, row.w - 230.0, 20.0), &e.title, 13.0, TEXT, Align::Left, Weight::Semibold);
+        let pw = pill(ui, row.x + 10.0, row.y + 10.0, e.tier.label(), tier_color(e.tier));
+        ui.c.text_fit_raw(rect(row.x + 18.0 + pw, row.y + 10.0, (row.w - pw - 122.0).max(80.0), 20.0), &e.title, 13.0, TEXT, Align::Left, Weight::Semibold);
         let sub = if e.needs_reboot { "Reversível · pede reinício" } else { "Reversível na hora" };
         ui.c.text(rect(row.x + 10.0, row.y + 35.0, row.w - 120.0, 16.0), sub, 11.5, MUTED, Align::Left, Weight::Regular);
         if ui.button_ex(&format!("ju-{i}"), rect(row.right() - 96.0, row.y + 13.0, 86.0, 32.0), "Desfazer", false, e.reversible && !app.diag.applying) {
@@ -928,11 +978,20 @@ fn draw_journal_sheet(ui: &mut Ui, app: &mut App) {
 
 // ---------- Cálculo determinístico das alturas dos blocos ----------
 
+fn measure_empty_card(w: f32) -> f32 {
+    let empty_desc = "Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.";
+    let dh = wrap_h(empty_desc, 13.0, Weight::Regular, w - 40.0);
+    (58.0 + dh + 52.0).max(148.0)
+}
+
 fn measure_post_banner(app: &App, w: f32) -> f32 {
-    if !app.diag.post_apply_banner && app.diag.deltas.is_empty() && app.diag.last_batch.is_none() {
+    if !app.diag.post_apply_banner && app.diag.deltas.is_empty() && app.diag.last_batch.is_none() && app.diag.status_msg.is_none() {
         return 0.0;
     }
     let mut h = 44.0f32;
+    if let Some(err) = &app.diag.status_msg {
+        h += wrap_h_raw(&format!("! {err}"), 12.0, Weight::Regular, w - 28.0) + 4.0;
+    }
     if let Some(b) = &app.diag.last_batch {
         for m in b.applied.iter().take(4) {
             h += wrap_h_raw(m, 12.0, Weight::Regular, w - 28.0) + 2.0;
@@ -961,6 +1020,30 @@ fn measure_live_panel(app: &App, w: f32) -> f32 {
             let row_text = format!("{} : {} → {} — {}", dev.metric, dev.before, dev.now, dev.note);
             h += wrap_h_raw(&row_text, 12.5, Weight::Regular, w - 42.0) + 6.0;
         }
+    }
+    if !diff.sample.top_pool_tags.is_empty() {
+        h += 22.0;
+        for tag in diff.sample.top_pool_tags.iter().take(3) {
+            let line = format!(
+                "• `{}` — {:.0} MB ({})",
+                tag.tag,
+                tag.nonpaged_bytes as f64 / (1024.0 * 1024.0),
+                tag.driver
+            );
+            h += wrap_h_raw(&line, 11.5, Weight::Regular, w - 32.0) + 3.0;
+        }
+        h += 4.0;
+    }
+    if !diff.sample.top_procs.is_empty() {
+        h += 20.0;
+        for p in diff.sample.top_procs.iter().take(5) {
+            let line = format!(
+                "• {} — CPU {:.1}% · RAM {} MB · {} handles · {} GDI",
+                p.name, p.cpu_pct, p.ram_mb, p.handles, p.gdi
+            );
+            h += wrap_h_raw(&line, 11.5, Weight::Regular, w - 32.0) + 3.0;
+        }
+        h += 4.0;
     }
     if diff.suggest_gpu_reset_test {
         let tip_txt = "Teste imediato para queda de frames sem pico de CPU/DPC: pressione Win+Ctrl+Shift+B (reinicia apenas o driver de vídeo/DWM em 1 s). Se destravar na hora, o problema é handshake HDMI/VRR/DWM ou driver — não hardware PCIe.";
@@ -1198,8 +1281,9 @@ pub fn test_fill(st: &mut State, mode: &str) {
     if mode == "diag-live" {
         st.expanded.clear();
         st.post_apply_banner = true;
+        let crit_lbl = crate::i18n::tr("crítico");
         st.deltas = vec![
-            ReportDelta { label: "Alertas ativos".into(), before: "4 (3 crítico)".into(), after: "1 (0 crítico)".into(), improved: true },
+            ReportDelta { label: "Alertas ativos".into(), before: format!("4 (3 {crit_lbl})"), after: format!("1 (0 {crit_lbl})"), improved: true },
             ReportDelta { label: "Espaço livre em C:".into(), before: "18.0 GB".into(), after: "46.4 GB".into(), improved: true },
         ];
         st.live_diff = Some(baseline::diff_live(
@@ -1212,7 +1296,15 @@ pub fn test_fill(st: &mut State, mode: &str) {
                 cpu_perf_pct: 104.0,
                 cpu_dpc_pct: 0.6,
                 pool_nonpaged_bytes: 2_900 << 20,
-                top_pool_tags: vec![pool::PoolTagEntry { tag: "#FCI".into(), driver: "Bitdefender File Cache (atc.sys)".into(), ..Default::default() }],
+                pool_nonpaged_delta_bytes: 32 << 20,
+                top_pool_tags: vec![
+                    pool::PoolTagEntry { tag: "#FCI".into(), nonpaged_bytes: 1_820 << 20, driver: "Bitdefender File Cache (atc.sys)".into(), ..Default::default() },
+                    pool::PoolTagEntry { tag: "FMfn".into(), nonpaged_bytes: 410 << 20, driver: "Filter Manager (fltmgr.sys)".into(), ..Default::default() },
+                ],
+                top_procs: vec![
+                    diag::ProcLeakSnap { pid: 4120, name: "game.exe".into(), cpu_pct: 34.2, ram_mb: 4820, handles: 1940, gdi: 210, user_objs: 95 },
+                    diag::ProcLeakSnap { pid: 8824, name: "browser.exe".into(), cpu_pct: 8.6, ram_mb: 2310, handles: 3420, gdi: 480, user_objs: 310 },
+                ],
                 recent_events_3m: vec!["2026-12-11T14:05:10 nvlddmkm (ID 153): GPU reset".into()],
                 ..Default::default()
             },
@@ -1224,7 +1316,7 @@ pub fn test_fill(st: &mut State, mode: &str) {
             JournalEntry {
                 id: "j1".into(),
                 timestamp_ms: 1_765_000_000_000,
-                title: "Desligar PCIe ASPM no plano AC".into(),
+                title: crate::i18n::tr("Desligar PCIe ASPM no plano AC").into_owned(),
                 tier: RiskTier::S1,
                 needs_admin: false,
                 needs_reboot: false,
@@ -1234,7 +1326,7 @@ pub fn test_fill(st: &mut State, mode: &str) {
             JournalEntry {
                 id: "j2".into(),
                 timestamp_ms: 1_765_000_000_100,
-                title: "Mover pagefile.sys para K: (gerenciado pelo sistema)".into(),
+                title: crate::i18n::tr("Mover pagefile.sys para K: (gerenciado pelo sistema)").into_owned(),
                 tier: RiskTier::S2,
                 needs_admin: true,
                 needs_reboot: true,

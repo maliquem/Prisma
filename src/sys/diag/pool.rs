@@ -78,7 +78,7 @@ pub fn lookup_static_tag(tag: &str) -> Option<(&'static str, &'static str, bool)
         ("aswN", "Avast/AVG Net (aswNetSec)", "Antivírus", true),
         ("McAf", "McAfee / Trellix", "Antivírus", true),
         ("mfeh", "McAfee (mfehidk.sys)", "Antivírus", true),
-        ("eamon", "ESET (eamonm.sys)", "Antivírus", true),
+        ("eamM", "ESET (eamonm.sys)", "Antivírus", true),
         ("Eset", "ESET Kernel", "Antivírus", true),
         ("MBAM", "Malwarebytes (mbam.sys)", "Antivírus", true),
         ("WdFl", "Windows Defender (WdFilter.sys)", "Antivírus", true),
@@ -222,24 +222,29 @@ pub fn lookup_static_tag(tag: &str) -> Option<(&'static str, &'static str, bool)
 
 fn read_raw_tags() -> Option<HashMap<[u8; 4], (u64, u64)>> {
     let mut len = 256 * 1024u32;
-    let mut buf = vec![0u8; len as usize];
+    // Buffer alinhado em 8 bytes (Vec<u64>) para cumprir o alinhamento de SystemPoolTag em x64.
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
     for _ in 0..6 {
         let mut ret = 0u32;
-        let st = unsafe { NtQuerySystemInformation(SYSTEM_POOLTAG_INFORMATION, buf.as_mut_ptr() as *mut c_void, len, &mut ret) };
+        let byte_len = (buf.len() * 8) as u32;
+        let st = unsafe { NtQuerySystemInformation(SYSTEM_POOLTAG_INFORMATION, buf.as_mut_ptr() as *mut c_void, byte_len, &mut ret) };
         if st == 0 {
-            if buf.len() < 8 {
+            let bytes = unsafe {
+                // SAFETY: `buf` é memória inicializada de `buf.len() * 8` bytes válida por toda esta leitura.
+                std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 8)
+            };
+            if bytes.len() < 8 {
                 return None;
             }
-            let count = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
-            // Em x64, Count (u32) + padding (4 bytes) = 8 bytes antes do array de SYSTEM_POOLTAG.
+            let count = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
             let header = std::mem::align_of::<SystemPoolTag>().max(4);
             let stride = std::mem::size_of::<SystemPoolTag>();
-            let max_items = buf.len().saturating_sub(header) / stride;
+            let max_items = bytes.len().saturating_sub(header) / stride;
             let n = count.min(max_items);
             let mut map = HashMap::with_capacity(n);
             for i in 0..n {
-                let ptr = unsafe { buf.as_ptr().add(header + i * stride) as *const SystemPoolTag };
-                let item = unsafe { *ptr };
+                // SAFETY: `header + i * stride + stride <= bytes.len()` garantido por `max_items`; `read_unaligned` evita UB.
+                let item = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(header + i * stride) as *const SystemPoolTag) };
                 let e = map.entry(item.tag).or_insert((0u64, 0u64));
                 e.0 = e.0.saturating_add(item.nonpaged_used as u64);
                 e.1 = e.1.saturating_add(item.paged_used as u64);
@@ -248,7 +253,7 @@ fn read_raw_tags() -> Option<HashMap<[u8; 4], (u64, u64)>> {
         }
         if st == STATUS_INFO_LENGTH_MISMATCH {
             len = ret.max(len.saturating_mul(2)).min(64 * 1024 * 1024);
-            buf.resize(len as usize, 0);
+            buf.resize((len as usize).div_ceil(8), 0);
         } else {
             return None;
         }
@@ -272,14 +277,45 @@ fn cache_path() -> PathBuf {
     crate::config::data_dir().join("pool_tag_cache.json")
 }
 
-/// Fallback: procura os 4 bytes de tags desconhecidas (> 32 MB) nos `.sys` de drivers de terceiros em `System32\drivers`.
+/// Lista caminhos de `.sys` de drivers de terceiros ativos no SCM (evita varrer inbox Microsoft em ordem alfabética).
+fn active_third_party_sys_paths() -> Vec<PathBuf> {
+    use windows::Win32::System::Services::*;
+    use crate::sys::reg::{self, Hive};
+    let mut out = Vec::new();
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) }) else { return out };
+    unsafe {
+        let (mut need, mut count, mut resume) = (0u32, 0u32, 0u32);
+        let _ = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_ACTIVE, None, &mut need, &mut count, Some(&mut resume), None);
+        let mut buf = vec![0u64; ((need as usize) + 4096).div_ceil(8)];
+        let bytes = std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8);
+        resume = 0;
+        if EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_ACTIVE, Some(bytes), &mut need, &mut count, Some(&mut resume), None).is_ok() {
+            // SAFETY: `buf` é `Vec<u64>` (alinhamento 8) e `count` itens cabem no buffer preenchido pelo SCM.
+            let max_n = (buf.len() * 8) / std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let items = std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW, (count as usize).min(max_n));
+            for s in items {
+                let svc = if s.lpServiceName.is_null() { continue } else { s.lpServiceName.to_string().unwrap_or_default() };
+                let Some(img) = reg::text(Hive::Machine, &format!("SYSTEM\\CurrentControlSet\\Services\\{svc}"), "ImagePath") else { continue };
+                let p = super::collect::resolve_driver_path(&img);
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sys")) && p.is_file() {
+                    if !super::collect::is_microsoft_file(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let _ = CloseServiceHandle(scm);
+    }
+    out
+}
+
+/// Fallback: procura os 4 bytes de tags desconhecidas (> 32 MB) nos `.sys` de drivers de terceiros ativos.
 fn resolve_unknown_via_sys(unknown_tags: &[[u8; 4]]) -> HashMap<[u8; 4], String> {
     let mut found = HashMap::new();
     if unknown_tags.is_empty() {
         return found;
     }
-    let drivers_dir = crate::sys::system_dir().join("drivers");
-    let Ok(rd) = std::fs::read_dir(&drivers_dir) else { return found };
+    let candidates = active_third_party_sys_paths();
     let mut cache: SysTagCache = std::fs::read_to_string(cache_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -287,20 +323,19 @@ fn resolve_unknown_via_sys(unknown_tags: &[[u8; 4]]) -> HashMap<[u8; 4], String>
     let mut dirty = false;
     let mut scanned = 0usize;
 
-    for entry in rd.flatten() {
-        if found.len() >= unknown_tags.len() || scanned >= 180 {
+    for path in candidates {
+        if found.len() >= unknown_tags.len() || scanned >= 80 {
             break;
         }
-        let path = entry.path();
-        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sys")) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
         let len = meta.len();
         if len == 0 || len > 16 * 1024 * 1024 {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        if name.is_empty() {
+            continue;
+        }
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         let entry_cache = cache.files.get(&name).filter(|(mt, _)| *mt == mtime);
 
@@ -349,13 +384,7 @@ fn resolve_unknown_via_sys(unknown_tags: &[[u8; 4]]) -> HashMap<[u8; 4], String>
     found
 }
 
-/// Coleta instantânea (1 amostra) — usada no Modo Sintoma ao Vivo.
-pub fn collect_once() -> PoolSnap {
-    let Some(s1) = read_raw_tags() else { return PoolSnap::default() };
-    build_snap(&s1, &s1, 0, false)
-}
-
-/// Coleta padrão: 2 amostras separadas por `interval_ms` (ex.: 3000 ms) para medir crescimento.
+/// Coleta padrão: 2 amostras separadas por `interval_ms` (ex.: 1400 ms ou 2400 ms) para medir crescimento.
 pub fn collect_with_interval(interval_ms: u64) -> PoolSnap {
     let Some(s1) = read_raw_tags() else { return PoolSnap::default() };
     if interval_ms > 0 {

@@ -8,6 +8,15 @@ use windows::Win32::Storage::FileSystem::*;
 
 /// Descrição gravada no executável, como "Google Chrome".
 pub fn description(path: &str) -> Option<String> {
+    string_prop(path, "FileDescription")
+}
+
+/// Fabricante gravado na versão do binário (ex.: "Microsoft Corporation").
+pub fn company(path: &str) -> Option<String> {
+    string_prop(path, "CompanyName")
+}
+
+fn string_prop(path: &str, field: &str) -> Option<String> {
     unsafe {
         let wide = HSTRING::from(path);
         let size = GetFileVersionInfoSizeW(&wide, None);
@@ -23,7 +32,7 @@ pub fn description(path: &str) -> Option<String> {
         }
         let lang = p as *const u16;
         let (l, c) = (*lang, *lang.add(1));
-        let key = HSTRING::from(format!("\\StringFileInfo\\{l:04x}{c:04x}\\FileDescription"));
+        let key = HSTRING::from(format!("\\StringFileInfo\\{l:04x}{c:04x}\\{field}"));
         if !VerQueryValueW(data.as_ptr() as *const _, &key, &mut p, &mut n).as_bool() || n == 0 {
             return None;
         }

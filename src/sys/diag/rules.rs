@@ -139,7 +139,25 @@ fn disk_offline_fix(d: &DiskSnap) -> Option<AutoFix> {
             expected_model: d.model.clone(),
             expected_serial: d.serial.clone(),
             expected_size: d.size_bytes,
+            expected_unique_id: d.unique_id.clone(),
         },
+    })
+}
+
+fn clean_nv_ota_fix(snap: &SystemSnapshot) -> Option<AutoFix> {
+    if snap.storage.caches.nvidia_ota_bytes < (256 << 20) {
+        return None;
+    }
+    Some(AutoFix {
+        id: "clean-nv-ota".into(),
+        title: t1("Limpar instaladores antigos do NVIDIA App ({})", fmt_mb(snap.storage.caches.nvidia_ota_bytes)),
+        what_changes: t("Remove apenas `ProgramData\\NVIDIA Corporation\\NVIDIA App\\UpdateFramework\\ota-artifacts` (preserva `NGX`/DLSS)."),
+        tier: RiskTier::S2,
+        needs_admin: true,
+        needs_reboot: false,
+        reversible: false,
+        risk_warning: t("Remove apenas arquivos temporários de atualização do NVIDIA App; não altera drivers nem DLLs de DLSS."),
+        op: FixOp::CleanNvidiaOtaArtifacts,
     })
 }
 
@@ -163,13 +181,13 @@ fn clean_s1_caches_fix(snap: &SystemSnapshot) -> Option<AutoFix> {
     }
     Some(AutoFix {
         id: "clean-s1-caches".into(),
-        title: format!("Limpar caches seguros ({})", fmt_gb(c.s1_cleanable_bytes())),
-        what_changes: "Remove apenas caches verificados (pip, npm, D3DSCache e pastas temporárias órfãs > 2 dias em %TEMP%). Preserva NGX/DLSS, pastas pessoais e de código.".into(),
+        title: t1("Limpar caches seguros ({})", fmt_gb(c.s1_cleanable_bytes())),
+        what_changes: t("Remove apenas caches verificados (pip, npm, D3DSCache e pastas temporárias órfãs > 2 dias em %TEMP%). Preserva NGX/DLSS, pastas pessoais e de código."),
         tier: RiskTier::S1,
         needs_admin: false,
         needs_reboot: false,
         reversible: false,
-        risk_warning: "Sem perda de dados pessoais. Shaders e caches de pacotes são recriados automaticamente no próximo uso (o 1º carregamento pode levar alguns segundos a mais).".into(),
+        risk_warning: t("Sem perda de dados pessoais. Shaders e caches de pacotes são recriados automaticamente no próximo uso (o 1º carregamento pode levar alguns segundos a mais)."),
         op: FixOp::CleanSafeCaches { targets },
     })
 }
@@ -267,19 +285,23 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         let gap = cyc.boot_gap_ms.unwrap();
         let target = cyc.boot_gap_target.as_deref().unwrap_or("dispositivo/volume");
         covered_slow_boot = true;
+        let mut ev = vec![
+            cyc.attribution.clone(),
+            t1("Fase 3 (Kernel-General 12 → Wininit 12): {}.", fmt_secs(cyc.phase3_boot_kernel_ms.unwrap())),
+            t2("Maior intervalo travado: {} em {}.", fmt_secs(gap), target),
+        ];
+        for c in snap.timeline.diag_perf_culprits.iter().take(3) {
+            ev.push(c.clone());
+        }
         out.push(Diagnosis {
             id: "corr-c2-boot-gap".into(),
             code: "C2".into(),
             domain: Domain::Boot,
             severity: if gap >= 25_000 { Severity::Alto } else { Severity::Medio },
             confidence: Confidence::Comprovado,
-            title: format!("Boot lento ({}) atribuído a {target}", fmt_secs(cyc.phase3_boot_kernel_ms.unwrap())),
-            summary: "Durante a inicialização do kernel houve uma pausa longa isolada em um único volume ou driver PnP.".into(),
-            evidence: vec![
-                cyc.attribution.clone(),
-                format!("Fase 3 (Kernel-General 12 → Wininit 12): {}.", fmt_secs(cyc.phase3_boot_kernel_ms.unwrap())),
-                format!("Maior intervalo travado: {} em {target}.", fmt_secs(gap)),
-            ],
+            title: t2("Boot lento ({}) atribuído a {}", fmt_secs(cyc.phase3_boot_kernel_ms.unwrap()), target),
+            summary: t("Durante a inicialização do kernel houve uma pausa longa isolada em um único volume ou driver PnP."),
+            evidence: ev,
             fixes: Vec::new(),
             guide: None,
         });
@@ -288,18 +310,19 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     // =========================================================================
     // CORRELAÇÃO C3: Instabilidade PCIe / Drop de frames intermitente
     // =========================================================================
-    let gpu_pcie_degraded = snap.video.nvml.as_ref().is_some_and(|nv| {
-        (nv.max_pcie_width >= 8 && nv.curr_pcie_width > 0 && nv.curr_pcie_width < nv.max_pcie_width)
-            || nv.pcie_replay.is_some_and(|r| r > 0)
+    let gpu_width_degraded = snap.video.nvml.as_ref().is_some_and(|nv| {
+        nv.max_pcie_width >= 8 && nv.curr_pcie_width > 0 && nv.curr_pcie_width < nv.max_pcie_width
     }) || snap.pcie_devices.iter().any(|p| {
         p.is_gpu && p.max_width >= 8 && p.current_width > 0 && p.current_width < p.max_width && (p.parent_max_width == 0 || p.parent_max_width >= 16)
     });
+    let gpu_replay_only = !gpu_width_degraded
+        && snap.video.nvml.as_ref().is_some_and(|nv| nv.pcie_replay.is_some_and(|r| r > 0));
     let has_gpu_crash = snap.video.nvlddmkm_153_30d > 0
         || snap.video.display_tdr_4101_30d > 0
         || snap.crashes.bugchecks.iter().any(|b| matches!(b.code, 0x10E | 0x116 | 0x119 | 0x141));
     let old_bios = snap.smbios.bios_age_months.is_some_and(|m| m > 24);
 
-    if gpu_pcie_degraded && (has_gpu_crash || old_bios) {
+    if (gpu_width_degraded || gpu_replay_only) && (has_gpu_crash || old_bios) {
         covered_pcie_gpu = true;
         if old_bios {
             covered_bios_age = true;
@@ -361,10 +384,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             id: "corr-c3-pcie-instability".into(),
             code: "C3".into(),
             domain: Domain::Hardware,
-            severity: Severity::Critico,
+            severity: if gpu_width_degraded { Severity::Critico } else { Severity::Alto },
             confidence: if has_gpu_crash { Confidence::Comprovado } else { Confidence::Forte },
-            title: t("Instabilidade de barramento PCIe da GPU (largura degradada)"),
-            summary: t("A placa de vídeo está negociando menos pistas PCIe do que suporta, combinada com erros de vídeo e/ou BIOS antiga — causa clássica de quedas bruscas de FPS, microstutter e travamentos `nvlddmkm 153`."),
+            title: if gpu_width_degraded {
+                t("Instabilidade de barramento PCIe da GPU (largura degradada)")
+            } else {
+                t("Instabilidade de barramento PCIe da GPU (erros de retransmissão)")
+            },
+            summary: if gpu_width_degraded {
+                t("A placa de vídeo está negociando menos pistas PCIe do que suporta, combinada com erros de vídeo e/ou BIOS antiga — causa clássica de quedas bruscas de FPS, microstutter e travamentos `nvlddmkm 153`.")
+            } else {
+                t("O barramento PCIe da GPU registrou retransmissões de link combinadas com erros de vídeo e/ou BIOS antiga — sinal de contato instável no slot, riser ou firmware.")
+            },
             evidence: ev,
             fixes,
             guide: Some(guides::pcie_and_bios_guide(snap, has_gpu_crash)),
@@ -421,18 +452,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         if let Some(cf) = clean_s1_caches_fix(snap) {
             fixes.push(cf);
         }
-        if snap.storage.caches.nvidia_ota_bytes >= (256 << 20) {
-            fixes.push(AutoFix {
-                id: "clean-nv-ota".into(),
-                title: format!("Limpar instaladores antigos do NVIDIA App ({})", fmt_mb(snap.storage.caches.nvidia_ota_bytes)),
-                what_changes: "Remove apenas `ProgramData\\NVIDIA Corporation\\NVIDIA App\\UpdateFramework\\ota-artifacts` (preserva `NGX`/DLSS).".into(),
-                tier: RiskTier::S2,
-                needs_admin: true,
-                needs_reboot: false,
-                reversible: false,
-                risk_warning: "Remove apenas arquivos temporários de atualização do NVIDIA App; não altera drivers nem DLLs de DLSS.".into(),
-                op: FixOp::CleanNvidiaOtaArtifacts,
-            });
+        if let Some(nf) = clean_nv_ota_fix(snap) {
+            fixes.push(nf);
         }
         if c_tight_with_pf {
             if let Some(target) = find_pagefile_target_ssd(snap) {
@@ -496,16 +517,16 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 domain: Domain::Discos,
                 severity: Severity::Alto,
                 confidence: Confidence::Comprovado,
-                title: format!("Controladora SATA compartilhada afetando outros discos saudáveis"),
-                summary: format!(
+                title: t("Controladora SATA compartilhada afetando outros discos saudáveis"),
+                summary: t2(
                     "Os resets de barramento (`storahci 129`) causados por {} ({}) congelam temporariamente os demais discos ligados na mesma controladora.",
                     if bad_vols.is_empty() { format!("Disco {}", bad.number) } else { bad_vols.join("/") },
-                    bad.model
+                    &bad.model,
                 ),
                 evidence: vec![
-                    format!("Controladora compartilhada: {}.", bad.controller_name),
-                    format!("Disco com falha: {} — {}× disk 7 e {}× reset 129 em 30 dias.", bad.model, bad.disk_err_7_30d, bad.controller_reset_129_30d),
-                    format!("Discos saudáveis afetados pelo mesmo barramento: {}.", sib_list.join(", ")),
+                    t1("Controladora compartilhada: {}.", &bad.controller_name),
+                    t3("Disco com falha: {} — {}× disk 7 e {}× reset 129 em 30 dias.", &bad.model, bad.disk_err_7_30d, bad.controller_reset_129_30d),
+                    t1("Discos saudáveis afetados pelo mesmo barramento: {}.", sib_list.join(", ")),
                 ],
                 fixes: Vec::new(),
                 guide: Some(guides::failing_disk_guide(bad)),
@@ -516,44 +537,98 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     // =========================================================================
     // REGRAS INDIVIDUAIS — 3.1 Hardware, PCIe, BIOS, RAM, CPU, Segurança, BSOD
     // =========================================================================
-    if !covered_pcie_gpu && gpu_pcie_degraded {
+    if !covered_pcie_gpu && (gpu_width_degraded || gpu_replay_only) {
         let mut ev = Vec::new();
         if let Some(nv) = &snap.video.nvml {
             ev.push(format!("NVML: {} em PCIe {}.0 x{} (máx {}.0 x{}).", nv.name, nv.curr_pcie_gen, nv.curr_pcie_width, nv.max_pcie_gen, nv.max_pcie_width));
             if let Some(r) = nv.pcie_replay.filter(|&x| x > 0) {
-                ev.push(format!("PCIe ReplayCounter: {r}."));
+                ev.push(t1("Contador de retransmissões PCIe (ReplayCounter): {} erros de link.", r));
             }
+        }
+        if let Some(p) = snap.pcie_devices.iter().find(|p| p.is_gpu && p.current_width > 0 && p.current_width < p.max_width) {
+            ev.push(format!("SetupAPI: `{}` em x{} / Gen {} (máx x{}, porta pai x{}).", p.name, p.current_width, p.current_speed, p.max_width, p.parent_max_width));
         }
         out.push(Diagnosis {
             id: "hw-pcie-width".into(),
             code: "HW_PCIE".into(),
             domain: Domain::Hardware,
-            severity: Severity::Critico,
+            severity: if gpu_width_degraded { Severity::Critico } else { Severity::Alto },
             confidence: Confidence::Comprovado,
-            title: "Largura PCIe da placa de vídeo degradada".into(),
-            summary: "A largura de pistas PCIe nunca diminui por economia de energia — rodar abaixo de x16 indica mau contato no slot, cabo riser, bifurcação ou BIOS.".into(),
+            title: if gpu_width_degraded {
+                t("Largura PCIe da placa de vídeo degradada")
+            } else {
+                t("Erros de retransmissão PCIe na placa de vídeo")
+            },
+            summary: if gpu_width_degraded {
+                t("A largura de pistas PCIe nunca diminui por economia de energia — rodar abaixo de x16 indica mau contato no slot, cabo riser, bifurcação ou BIOS.")
+            } else {
+                t("O contador de retransmissões PCIe está acima de zero apesar da largura cheia — sinal de ruído no link, mau contato no slot ou cabo riser.")
+            },
             evidence: ev,
             fixes: Vec::new(),
             guide: Some(guides::pcie_and_bios_guide(snap, false)),
         });
     }
 
-    // Re-Size BAR (BAR1 <= 256 MiB em GPU >= 8 GB VRAM)
-    if let Some(nv) = &snap.video.nvml {
-        if nv.vram_total >= (8u64 << 30) && nv.bar1_total > 0 && nv.bar1_total <= (256u64 << 20) {
+    // Largura PCIe degradada em SSD NVMe ou outras placas PCIe >= x4
+    for p in snap.pcie_devices.iter().filter(|p| !p.is_gpu) {
+        let nvme_deg = p.is_nvme && p.max_width >= 4 && p.current_width > 0 && p.current_width < p.max_width;
+        let card_deg = !p.is_nvme
+            && p.max_width >= 4
+            && p.current_width > 0
+            && p.current_width < p.max_width
+            && (p.parent_max_width == 0 || p.parent_max_width >= p.max_width);
+        if nvme_deg || card_deg {
             out.push(Diagnosis {
-                id: "hw-rebar".into(),
-                code: "HW_REBAR".into(),
+                id: format!("hw-pcie-dev-{}", p.instance_id.replace(['\\', '&'], "_")),
+                code: "HW_PCIE_DEV".into(),
                 domain: Domain::Hardware,
-                severity: Severity::Dica,
+                severity: if nvme_deg { Severity::Alto } else { Severity::Medio },
                 confidence: Confidence::Comprovado,
-                title: t("Re-Size BAR (Above 4G Decoding) desligado na GPU"),
-                summary: t("A GPU tem 8 GB+ de VRAM mas a janela BAR1 está limitada a 256 MiB. Religar Above 4G + Re-Size BAR na BIOS melhora o desempenho em jogos compatíveis."),
-                evidence: vec![format!("GPU {}: VRAM {}, BAR1 {}.", nv.name, fmt_gb(nv.vram_total), fmt_mb(nv.bar1_total))],
+                title: t3("Largura PCIe reduzida em {} (x{} de x{})", &p.name, p.current_width, p.max_width),
+                summary: if nvme_deg {
+                    t("O SSD NVMe está negociando menos pistas PCIe do que suporta, limitando a taxa máxima de leitura/gravação.")
+                } else {
+                    t("O dispositivo PCIe está operando abaixo da largura máxima de pistas da placa e da porta pai.")
+                },
+                evidence: vec![format!(
+                    "{}: PCIe Gen {} x{} (máx Gen {} x{}, porta pai x{}).",
+                    p.name, p.current_speed, p.current_width, p.max_speed, p.max_width, p.parent_max_width
+                )],
                 fixes: Vec::new(),
-                guide: Some(guides::bios_only_guide(snap, &["Above 4G Decoding = Enabled", "Re-Size BAR Support = Auto/Enabled"])),
+                guide: None,
             });
         }
+    }
+
+    // Re-Size BAR (BAR1 <= 256 MiB em GPU >= 8 GB VRAM — NVML ou fallback AMD/Intel via DXGI + CfgMgr32)
+    let rebar_info: Option<(String, u64, u64)> = if let Some(nv) = &snap.video.nvml {
+        if nv.vram_total >= (8u64 << 30) && nv.bar1_total > 0 && nv.bar1_total <= (256u64 << 20) {
+            Some((nv.name.clone(), nv.vram_total, nv.bar1_total))
+        } else {
+            None
+        }
+    } else if snap.video.dxgi_vram_bytes >= (8u64 << 30) {
+        snap.pcie_devices
+            .iter()
+            .find(|p| p.is_gpu && p.max_bar_bytes > 0 && p.max_bar_bytes <= (256u64 << 20))
+            .map(|p| (p.name.clone(), snap.video.dxgi_vram_bytes, p.max_bar_bytes))
+    } else {
+        None
+    };
+    if let Some((gpu_name, vram_b, bar_b)) = rebar_info {
+        out.push(Diagnosis {
+            id: "hw-rebar".into(),
+            code: "HW_REBAR".into(),
+            domain: Domain::Hardware,
+            severity: Severity::Dica,
+            confidence: Confidence::Comprovado,
+            title: t("Re-Size BAR (Above 4G Decoding) desligado na GPU"),
+            summary: t("A GPU tem 8 GB+ de VRAM mas a janela BAR1 está limitada a 256 MiB. Religar Above 4G + Re-Size BAR na BIOS melhora o desempenho em jogos compatíveis."),
+            evidence: vec![format!("GPU {gpu_name}: VRAM {}, BAR1 {}.", fmt_gb(vram_b), fmt_mb(bar_b))],
+            fixes: Vec::new(),
+            guide: Some(guides::bios_only_guide(snap, &["Above 4G Decoding = Enabled", "Re-Size BAR Support = Auto/Enabled"])),
+        });
     }
 
     // BIOS antiga (> 24 meses) quando não entrou em C3
@@ -563,13 +638,13 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             id: "hw-bios-age".into(),
             code: "HW_BIOS".into(),
             domain: Domain::Hardware,
-            severity: Severity::Medio,
+            severity: if snap.video.nvlddmkm_153_30d > 0 { Severity::Alto } else { Severity::Medio },
             confidence: Confidence::Comprovado,
-            title: format!("BIOS com {} meses sem atualização ({})", months, snap.smbios.bios_version),
-            summary: "Firmwares com mais de 2 anos frequentemente ficam sem correções de compatibilidade PCIe, estabilidade de RAM/AGESA e segurança.".into(),
+            title: t2("BIOS com {} meses sem atualização ({})", months, &snap.smbios.bios_version),
+            summary: t("Firmwares com mais de 2 anos frequentemente ficam sem correções de compatibilidade PCIe, estabilidade de RAM/AGESA e segurança."),
             evidence: vec![
-                format!("Placa-mãe exata: {} {}.", snap.smbios.board_manufacturer, snap.smbios.board_product),
-                format!("BIOS atual: {} (data {}).", snap.smbios.bios_version, snap.smbios.bios_date),
+                t2("Placa-mãe exata: {} {}.", &snap.smbios.board_manufacturer, &snap.smbios.board_product),
+                t2("BIOS atual: {} (data {}).", &snap.smbios.bios_version, &snap.smbios.bios_date),
             ],
             fixes: Vec::new(),
             guide: Some(guides::bios_only_guide(snap, &["Atualizar BIOS para o modelo exato", "Reativar XMP/DOCP, SVM e Re-Size BAR"])),
@@ -590,8 +665,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Hardware,
             severity: Severity::Medio,
             confidence: Confidence::Comprovado,
-            title: "Memória RAM rodando abaixo da velocidade nominal (XMP/DOCP desligado)".into(),
-            summary: "Os módulos estão operando no perfil JEDEC básico em vez da frequência nominal de fábrica.".into(),
+            title: t("Memória RAM rodando abaixo da velocidade nominal (XMP/DOCP desligado)"),
+            summary: t("Os módulos estão operando no perfil JEDEC básico em vez da frequência nominal de fábrica."),
             evidence: ev,
             fixes: Vec::new(),
             guide: Some(guides::bios_only_guide(snap, &["Ativar XMP / DOCP / EXPO na BIOS"])),
@@ -604,8 +679,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Hardware,
             severity: Severity::Medio,
             confidence: Confidence::Forte,
-            title: "Memória RAM operando em Single-Channel".into(),
-            summary: "Usar apenas 1 pente ou 2 pentes no mesmo canal corta a largura de banda de memória pela metade em jogos limitados por CPU.".into(),
+            title: t("Memória RAM operando em Single-Channel"),
+            summary: t("Usar apenas 1 pente ou 2 pentes no mesmo canal corta a largura de banda de memória pela metade em jogos limitados por CPU."),
             evidence: snap
                 .smbios
                 .modules
@@ -615,15 +690,16 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             fixes: Vec::new(),
             guide: None,
         });
-    } else if snap.smbios.has_mixed_speeds() {
+    }
+    if snap.smbios.has_mixed_speeds() {
         out.push(Diagnosis {
             id: "hw-ram-mixed".into(),
             code: "HW_RAM_MIX".into(),
             domain: Domain::Hardware,
             severity: Severity::Dica,
             confidence: Confidence::Comprovado,
-            title: "Pentes de RAM com velocidades nominais misturadas".into(),
-            summary: "Todos os pentes ficam limitados ao mais lento e o perfil XMP pode ficar instável.".into(),
+            title: t("Pentes de RAM com velocidades nominais misturadas"),
+            summary: t("Todos os pentes ficam limitados ao mais lento e o perfil XMP pode ficar instável."),
             evidence: snap
                 .smbios
                 .modules
@@ -637,6 +713,7 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
 
     // CPU throttling / PROCHOT / temperatura >= 92°C
     let cpu_throttled = (snap.cpu.usage_pct > 20.0 && snap.cpu.perf_pct > 0.0 && snap.cpu.perf_pct < 45.0)
+        || (snap.cpu.perf_limit_pct > 0.0 && snap.cpu.perf_limit_pct < 75.0)
         || snap.cpu.power_throttle_events_35_37 >= 3
         || snap.cpu.temp_c.is_some_and(|t| t >= 92.0);
     if cpu_throttled {
@@ -644,11 +721,14 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             "CPU {}: uso {:.0}%, % Perf {:.0}%, freq {:.0} MHz.",
             snap.cpu.name, snap.cpu.usage_pct, snap.cpu.perf_pct, snap.cpu.freq_mhz
         )];
-        if let Some(t) = snap.cpu.temp_c {
-            ev.push(format!("Temperatura lida da CPU: {t:.0} °C."));
+        if snap.cpu.perf_limit_flags != 0 || (snap.cpu.perf_limit_pct > 0.0 && snap.cpu.perf_limit_pct < 99.0) {
+            ev.push(format!("Performance Limit: {:.0}% (flags 0x{:X}).", snap.cpu.perf_limit_pct, snap.cpu.perf_limit_flags));
+        }
+        if let Some(temp) = snap.cpu.temp_c {
+            ev.push(t1("Temperatura lida da CPU: {} °C.", format!("{temp:.0}")));
         }
         if snap.cpu.power_throttle_events_35_37 > 0 {
-            ev.push(format!("Kernel-Processor-Power ID 35/37 (limitação por firmware/PROCHOT): {} eventos em 30 dias.", snap.cpu.power_throttle_events_35_37));
+            ev.push(t1("Kernel-Processor-Power ID 35/37 (limitação por firmware/PROCHOT): {} eventos em 30 dias.", snap.cpu.power_throttle_events_35_37));
         }
         out.push(Diagnosis {
             id: "hw-cpu-throttle".into(),
@@ -660,8 +740,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 Severity::Alto
             },
             confidence: Confidence::Comprovado,
-            title: "CPU sofrendo limitação severa (PROCHOT / temperatura / firmware)".into(),
-            summary: "O processador está rodando muito abaixo do clock esperado sob carga.".into(),
+            title: t("CPU sofrendo limitação severa (PROCHOT / temperatura / firmware)"),
+            summary: t("O processador está rodando muito abaixo do clock esperado sob carga."),
             evidence: ev,
             fixes: Vec::new(),
             guide: None,
@@ -676,25 +756,38 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Hardware,
             severity: Severity::Alto,
             confidence: Confidence::Comprovado,
-            title: "Virtualização (SVM / VT-x) desligada na BIOS".into(),
-            summary: "O Hyper-V registrou evento 42: recursos que dependem de virtualização (WSL2, máquinas virtuais, segurança) falham até ligar SVM/VT-x.".into(),
-            evidence: vec!["Evento `Microsoft-Windows-Hyper-V-Hypervisor` ID 42 recente no log System.".into()],
+            title: t("Virtualização (SVM / VT-x) desligada na BIOS"),
+            summary: t("O Hyper-V registrou evento 42: recursos que dependem de virtualização (WSL2, máquinas virtuais, segurança) falham até ligar SVM/VT-x."),
+            evidence: vec![t("Evento `Microsoft-Windows-Hyper-V-Hypervisor` ID 42 recente no log System.")],
             fixes: Vec::new(),
             guide: Some(guides::bios_only_guide(snap, &["Ativar SVM Mode (AMD) ou Intel Virtualization Technology (VT-x)"])),
         });
     }
     if snap.security.hvci_running {
+        let mut ev = vec!["NtQuerySystemInformation(103): HVCI ativo.".to_string()];
+        if let Some(vbs) = &snap.security.kernel_boot_124_vbs {
+            ev.push(format!("Kernel-Boot 124: {vbs}"));
+        }
         out.push(Diagnosis {
             id: "sec-hvci-info".into(),
             code: "SEC_HVCI".into(),
             domain: Domain::Hardware,
             severity: Severity::Dica,
             confidence: Confidence::Comprovado,
-            title: "Integridade da Memória (HVCI) ativa".into(),
-            summary: "Proteção contra drivers maliciosos ligada (custo típico de ~2% em 4K a ~6% em jogos limitados por CPU). O Prisma nunca desliga automaticamente.".into(),
-            evidence: vec!["NtQuerySystemInformation(103): HVCI ativo.".into()],
+            title: t("Integridade da Memória (HVCI) ativa"),
+            summary: t("Proteção contra drivers maliciosos ligada (custo típico de ~2% em 4K a ~6% em jogos limitados por CPU). O Prisma nunca desliga automaticamente."),
+            evidence: ev,
             fixes: Vec::new(),
-            guide: None,
+            guide: Some(StepGuide {
+                title: t("Consultar Isolamento de Núcleo (HVCI)"),
+                risk_banner: t("Informativo: desligar HVCI reduz a proteção contra drivers maliciosos; mantenha ligado salvo necessidade específica."),
+                prechecks: Vec::new(),
+                steps: vec![GuideStep {
+                    text: t("Abra Segurança do Windows > Segurança do dispositivo > Isolamento de núcleo para revisar a configuração."),
+                    copy_block: None,
+                    shortcut: Some((t("Abrir Isolamento de Núcleo"), Shortcut::CoreIsolation)),
+                }],
+            }),
         });
     }
 
@@ -702,20 +795,21 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     if snap.crashes.whea_count_30d > 0 || !snap.crashes.bugchecks.is_empty() || snap.crashes.kernel_power_41_30d >= 2 {
         let mut ev = Vec::new();
         if snap.crashes.whea_count_30d > 0 {
-            ev.push(format!("WHEA-Logger (erros de hardware): {} eventos em 30 dias.", snap.crashes.whea_count_30d));
+            ev.push(t1("WHEA-Logger (erros de hardware): {} eventos em 30 dias.", snap.crashes.whea_count_30d));
             ev.extend(snap.crashes.whea_details.iter().take(2).cloned());
         }
         if snap.crashes.kernel_power_41_30d > 0 {
-            ev.push(format!("Kernel-Power 41 (reinício inesperado / perda de energia): {} vezes em 30 dias.", snap.crashes.kernel_power_41_30d));
+            ev.push(t1("Kernel-Power 41 (reinício inesperado / perda de energia): {} vezes em 30 dias.", snap.crashes.kernel_power_41_30d));
         }
         for bc in snap.crashes.bugchecks.iter().take(4) {
             let (name, hint) = decode_bugcheck(bc.code);
-            ev.push(format!("BSOD 0x{:X} ({name}) em {} — {hint}", bc.code, bc.time));
+            ev.push(format!("BSOD 0x{:X} ({name}) em {} — {}", bc.code, bc.time, tr(hint)));
         }
         if snap.crashes.minidump_count > 0 || snap.crashes.watchdog_count > 0 {
-            ev.push(format!(
+            ev.push(t2(
                 "Dumps gravados: {} em Minidump · {} em LiveKernelReports\\WATCHDOG.",
-                snap.crashes.minidump_count, snap.crashes.watchdog_count
+                snap.crashes.minidump_count,
+                snap.crashes.watchdog_count,
             ));
         }
         let sev = if snap.crashes.whea_count_30d >= 3 || snap.crashes.bugchecks.len() >= 2 {
@@ -729,11 +823,27 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Hardware,
             severity: sev,
             confidence: Confidence::Comprovado,
-            title: "Erros de hardware (WHEA) ou telas azuis (BSOD) recentes".into(),
-            summary: "Foram encontrados registros de erro de hardware ou travamento fatal do kernel nos últimos 30 dias.".into(),
+            title: t("Erros de hardware (WHEA) ou telas azuis (BSOD) recentes"),
+            summary: t("Foram encontrados registros de erro de hardware ou travamento fatal do kernel nos últimos 30 dias."),
             evidence: ev,
             fixes: Vec::new(),
-            guide: None,
+            guide: Some(StepGuide {
+                title: t("Investigar memória e logs de falha"),
+                risk_banner: t("Sem alterações automáticas: o teste de memória reinicia o PC para validar a RAM antes do Windows subir."),
+                prechecks: Vec::new(),
+                steps: vec![
+                    GuideStep {
+                        text: t("Rode o Diagnóstico de Memória do Windows para descartar erros de RAM/XMP."),
+                        copy_block: None,
+                        shortcut: Some((t("Testar memória no Prisma"), Shortcut::ToolsMemory)),
+                    },
+                    GuideStep {
+                        text: t("Inspecione os detalhes completos dos eventos WHEA/BugCheck no Visualizador de Eventos."),
+                        copy_block: None,
+                        shortcut: Some((t("Abrir Visualizador de Eventos"), Shortcut::EventViewer)),
+                    },
+                ],
+            }),
         });
     }
 
@@ -744,13 +854,19 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         if covered_disks.contains(&d.number) {
             continue;
         }
-        let critical_disk = d.smart_uncorrectable > 0
+        let critical_disk = d.smart_failing
+            || d.smart_uncorrectable > 0
             || d.disk_err_7_30d >= 5
             || d.controller_reset_129_30d >= 3
             || d.smart_media_errors > 0
             || (d.smart_pending > 0 && (d.disk_err_7_30d > 0 || d.disk_err_11_51_153_157 > 0));
         let preventive_disk = !critical_disk
-            && (d.smart_pending > 0 || d.smart_reallocated > 0 || d.disk_err_7_30d > 0 || d.ntfs_55_30d > 0 || d.classpnp_errors_30d >= 3);
+            && (d.smart_pending > 0
+                || d.smart_reallocated > 0
+                || d.smart_life_pct.is_some_and(|l| l <= 10)
+                || d.disk_err_7_30d > 0
+                || d.ntfs_55_30d > 0
+                || d.classpnp_errors_30d >= 3);
 
         if critical_disk || preventive_disk {
             let vols: Vec<String> = d.volumes.iter().map(|v| format!("{}:", v.letter)).collect();
@@ -762,17 +878,27 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                     d.smart_summary, d.smart_pending, d.smart_uncorrectable, d.smart_reallocated, d.smart_media_errors
                 ));
             }
+            if let Some(life) = d.smart_life_pct {
+                ev.push(t1("Vida útil restante estimada do SSD (SMART): {}%.", life));
+            }
+            if let Some(temp) = d.smart_temp.filter(|&c| c >= 55) {
+                ev.push(t1("Temperatura lida do disco (SMART): {} °C.", temp));
+            }
+            let dirty_vols: Vec<String> = d.volumes.iter().filter(|v| v.dirty == Some(true)).map(|v| format!("{}:", v.letter)).collect();
+            if !dirty_vols.is_empty() {
+                ev.push(t1("Bit 'dirty' (sistema de arquivos marcado para verificação) em: {}.", dirty_vols.join(", ")));
+            }
             if d.disk_err_7_30d > 0 {
-                ev.push(format!("`disk` ID 7 (setores ruins): {} eventos em 30 dias.", d.disk_err_7_30d));
+                ev.push(t1("`disk` ID 7 (setores ruins): {} eventos em 30 dias.", d.disk_err_7_30d));
             }
             if d.controller_reset_129_30d > 0 {
-                ev.push(format!("Reset de controladora (ID 129): {} eventos em 30 dias.", d.controller_reset_129_30d));
+                ev.push(t1("Reset de controladora (ID 129): {} eventos em 30 dias.", d.controller_reset_129_30d));
             }
             if d.ntfs_55_30d > 0 {
-                ev.push(format!("NTFS ID 55 (estrutura corrompida): {} eventos em 30 dias.", d.ntfs_55_30d));
+                ev.push(t1("NTFS ID 55 (estrutura corrompida): {} eventos em 30 dias.", d.ntfs_55_30d));
             }
             if d.classpnp_errors_30d > 0 {
-                ev.push(format!("Storage-ClassPnP (500/502/505): {} retentativas/falhas em 30 dias.", d.classpnp_errors_30d));
+                ev.push(t1("Storage-ClassPnP (500/502/505): {} retentativas/falhas em 30 dias.", d.classpnp_errors_30d));
             }
 
             let mut fixes = Vec::new();
@@ -788,14 +914,14 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 severity: if critical_disk { Severity::Critico } else { Severity::Alto },
                 confidence: Confidence::Comprovado,
                 title: if critical_disk {
-                    format!("Disco {vtag} ({}) em estado crítico — copie seus dados primeiro", d.model)
+                    t2("Disco {} ({}) em estado crítico — copie seus dados primeiro", &vtag, &d.model)
                 } else {
-                    format!("Alerta preventivo de saúde em {vtag} ({})", d.model)
+                    t2("Alerta preventivo de saúde em {} ({})", &vtag, &d.model)
                 },
                 summary: if critical_disk {
-                    "O disco apresenta falha física ativa. Nunca rode `chkdsk /r` nele: faça backup resiliente primeiro e depois coloque em Offline / substitua.".into()
+                    t("O disco apresenta falha física ativa. Nunca rode `chkdsk /r` nele: faça backup resiliente primeiro e depois coloque em Offline / substitua.")
                 } else {
-                    "Há setores instáveis ou erros de E/S registrados. Faça backup preventivo antes que o quadro piore.".into()
+                    t("Há setores instáveis, desgaste avançado ou erros de E/S registrados. Faça backup preventivo antes que o quadro piore.")
                 },
                 evidence: ev,
                 fixes,
@@ -813,8 +939,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Discos,
             severity: if worst.latency_ms >= 30_000 { Severity::Alto } else { Severity::Medio },
             confidence: Confidence::Comprovado,
-            title: format!("Travamento de E/S > 30 s detectado em `{}`", if worst.volume.is_empty() { &worst.device_model } else { &worst.volume }),
-            summary: "O NTFS registrou operação de disco travada por dezenas de segundos (ID 147).".into(),
+            title: t1("Travamento de E/S > 30 s detectado em `{}`", if worst.volume.is_empty() { &worst.device_model } else { &worst.volume }),
+            summary: t("O NTFS registrou operação de disco travada por dezenas de segundos (ID 147)."),
             evidence: snap
                 .storage
                 .ntfs_147_stalls
@@ -833,13 +959,23 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             let crit = c_free_pct < 8.0 || cv.free_bytes < (20 << 30) || snap.storage.volsnap_errors_30d > 0;
             let med = !crit && (c_free_pct < 15.0 || cv.free_bytes < (30 << 30));
             if crit || med {
-                let mut ev = vec![format!("Volume C:: {} livres de {} ({:.1}%).", fmt_gb(cv.free_bytes), fmt_gb(cv.total_bytes), c_free_pct)];
+                let mut ev = vec![t3("Volume C:: {} livres de {} ({}%).", fmt_gb(cv.free_bytes), fmt_gb(cv.total_bytes), format!("{c_free_pct:.1}"))];
                 if snap.storage.volsnap_errors_30d > 0 {
-                    ev.push(format!("Volsnap (IDs 6/15/36 — falha por falta de espaço de sombra): {} eventos em 30 dias.", snap.storage.volsnap_errors_30d));
+                    ev.push(t1("Volsnap (IDs 6/15/36 — falha por falta de espaço de sombra): {} eventos em 30 dias.", snap.storage.volsnap_errors_30d));
+                }
+                let c = &snap.storage.caches;
+                if c.win_temp_bytes >= (512 << 20) || c.wu_download_bytes >= (512 << 20) {
+                    ev.push(format!("Windows\\Temp: {} · SoftwareDistribution\\Download: {}.", fmt_mb(c.win_temp_bytes), fmt_mb(c.wu_download_bytes)));
+                }
+                if c.windows_old_present {
+                    ev.push(t("Pasta `C:\\Windows.old` presente (pode ser removida pela Limpeza de Disco do Windows se não precisar reverter versão)."));
                 }
                 let mut fixes = Vec::new();
                 if let Some(cf) = clean_s1_caches_fix(snap) {
                     fixes.push(cf);
+                }
+                if let Some(nf) = clean_nv_ota_fix(snap) {
+                    fixes.push(nf);
                 }
                 if snap.memory.pagefile_fixed_c_mb.is_some_and(|mb| mb >= 16_000) {
                     if let Some(target) = find_pagefile_target_ssd(snap) {
@@ -852,8 +988,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                     domain: Domain::Discos,
                     severity: if crit { Severity::Critico } else { Severity::Medio },
                     confidence: Confidence::Comprovado,
-                    title: format!("Espaço livre baixo no disco do Windows C: ({})", fmt_gb(cv.free_bytes)),
-                    summary: "SSDs com pouco espaço livre perdem o cache SLC e causam travamentos severos em gravações, atualizações e memória virtual.".into(),
+                    title: t1("Espaço livre baixo no disco do Windows C: ({})", fmt_gb(cv.free_bytes)),
+                    summary: t("SSDs com pouco espaço livre perdem o cache SLC e causam travamentos severos em gravações, atualizações e memória virtual."),
                     evidence: ev,
                     fixes,
                     guide: None,
@@ -862,24 +998,49 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         }
     }
 
-    // Caches seguros / explosão de %TEMP% (se ainda não criou card com S1 caches)
+    // Caches seguros / instaladores NVIDIA OTA / explosão de %TEMP% (se ainda não oferecidos em cards anteriores)
     let caches_big = snap.storage.caches.s1_cleanable_bytes() >= (3 << 30) || snap.storage.caches.user_temp_orphan_dirs > 2_000;
-    if caches_big && !out.iter().any(|d| d.fixes.iter().any(|f| f.id == "clean-s1-caches")) {
-        if let Some(cf) = clean_s1_caches_fix(snap) {
+    let nv_ota_big = snap.storage.caches.nvidia_ota_bytes >= (256 << 20);
+    let has_s1_already = out.iter().any(|d| d.fixes.iter().any(|f| f.id == "clean-s1-caches"));
+    let has_nv_already = out.iter().any(|d| d.fixes.iter().any(|f| f.id == "clean-nv-ota"));
+    if (caches_big && !has_s1_already) || (nv_ota_big && !has_nv_already) {
+        let mut fixes = Vec::new();
+        if caches_big && !has_s1_already {
+            if let Some(cf) = clean_s1_caches_fix(snap) {
+                fixes.push(cf);
+            }
+        }
+        if nv_ota_big && !has_nv_already {
+            if let Some(nf) = clean_nv_ota_fix(snap) {
+                fixes.push(nf);
+            }
+        }
+        if !fixes.is_empty() {
             let c = &snap.storage.caches;
+            let mut ev = vec![
+                format!("%TEMP% órfãos (>2d): {} ({} pastas)", fmt_mb(c.user_temp_bytes), c.user_temp_orphan_dirs),
+                format!("pip: {} · npm: {} · D3DSCache: {}", fmt_mb(c.pip_bytes), fmt_mb(c.npm_bytes), fmt_mb(c.d3ds_bytes)),
+            ];
+            if c.nvidia_ota_bytes >= (256 << 20) {
+                ev.push(format!("NVIDIA App ota-artifacts: {}.", fmt_mb(c.nvidia_ota_bytes)));
+            }
+            if c.win_temp_bytes >= (512 << 20) || c.wu_download_bytes >= (512 << 20) {
+                ev.push(format!("Windows\\Temp: {} · SoftwareDistribution\\Download: {}.", fmt_mb(c.win_temp_bytes), fmt_mb(c.wu_download_bytes)));
+            }
+            if c.windows_old_present {
+                ev.push(t("Pasta `C:\\Windows.old` presente (pode ser removida pela Limpeza de Disco do Windows se não precisar reverter versão)."));
+            }
+            let total_clean = c.s1_cleanable_bytes() + c.nvidia_ota_bytes;
             out.push(Diagnosis {
                 id: "disk-safe-caches".into(),
                 code: "DISK_CACHE".into(),
                 domain: Domain::Discos,
                 severity: Severity::Medio,
                 confidence: Confidence::Comprovado,
-                title: format!("Caches seguros acumulados ({} · {} pastas órfãs em %TEMP%)", fmt_gb(c.s1_cleanable_bytes()), c.user_temp_orphan_dirs),
-                summary: "Caches temporários de desenvolvimento/shaders e pastas órfãs podem ser limpos sem afetar dados pessoais nem DLSS/NGX.".into(),
-                evidence: vec![
-                    format!("%TEMP% órfãos (>2d): {} ({} pastas)", fmt_mb(c.user_temp_bytes), c.user_temp_orphan_dirs),
-                    format!("pip: {} · npm: {} · D3DSCache: {}", fmt_mb(c.pip_bytes), fmt_mb(c.npm_bytes), fmt_mb(c.d3ds_bytes)),
-                ],
-                fixes: vec![cf],
+                title: t2("Caches seguros acumulados ({} · {} pastas órfãs em %TEMP%)", fmt_gb(total_clean), c.user_temp_orphan_dirs),
+                summary: t("Caches temporários de desenvolvimento/shaders, instaladores antigos do NVIDIA App e pastas órfãs podem ser limpos sem afetar dados pessoais nem DLSS/NGX."),
+                evidence: ev,
+                fixes,
                 guide: None,
             });
         }
@@ -893,18 +1054,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Discos,
             severity: Severity::Alto,
             confidence: Confidence::Comprovado,
-            title: "TRIM desativado com SSD instalado".into(),
-            summary: "Sem TRIM, o SSD perde velocidade de escrita progressivamente e sofre maior desgaste.".into(),
+            title: t("TRIM desativado com SSD instalado"),
+            summary: t("Sem TRIM, o SSD perde velocidade de escrita progressivamente e sofre maior desgaste."),
             evidence: vec!["HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem: DisableDeleteNotify = 1.".into()],
             fixes: vec![AutoFix {
                 id: "enable-trim".into(),
-                title: "Reativar TRIM (DisableDeleteNotify = 0)".into(),
-                what_changes: "Define DisableDeleteNotify e NtfsDisableDeleteNotify como 0 no registro do sistema.".into(),
+                title: t("Reativar TRIM (DisableDeleteNotify = 0)"),
+                what_changes: t("Define DisableDeleteNotify/NtfsDisableDeleteNotify = 0 e ativa o TRIM em tempo real via fsutil."),
                 tier: RiskTier::S2,
                 needs_admin: true,
                 needs_reboot: false,
                 reversible: true,
-                risk_warning: "Comportamento padrão recomendado pelo Windows para qualquer SSD moderno; reversível no Diário.".into(),
+                risk_warning: t("Comportamento padrão recomendado pelo Windows para qualquer SSD moderno; reversível no Diário."),
                 op: FixOp::EnableTrim,
             }],
             guide: None,
@@ -918,14 +1079,15 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         if let Some(cyc) = snap.timeline.cycles.iter().find(|c| c.phase1_apps_ms.is_some_and(|ms| ms > 30_000) || c.vhdmp_delay_ms.is_some_and(|ms| ms >= 15_000)) {
             let mut ev = vec![cyc.attribution.clone()];
             ev.extend(cyc.phase1_blockers.iter().take(4).cloned());
+            ev.extend(snap.timeline.diag_perf_culprits.iter().take(3).cloned());
             out.push(Diagnosis {
                 id: "boot-slow-shutdown".into(),
                 code: "BOOT_SHUTDOWN".into(),
                 domain: Domain::Boot,
                 severity: Severity::Medio,
                 confidence: Confidence::Forte,
-                title: format!("Desligamento lento ({})", fmt_secs(cyc.total_shutdown_ms.unwrap_or(0))),
-                summary: "Um aplicativo, serviço ou disco virtual (VHDMP) atrasou a fase de encerramento do Windows.".into(),
+                title: t1("Desligamento lento ({})", fmt_secs(cyc.total_shutdown_ms.unwrap_or(0))),
+                summary: t("Um aplicativo, serviço ou disco virtual (VHDMP) atrasou a fase de encerramento do Windows."),
                 evidence: ev,
                 fixes: Vec::new(),
                 guide: None,
@@ -934,15 +1096,24 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     }
     if !covered_slow_boot {
         if let Some(ms) = snap.timeline.last_boot_ms.filter(|&m| m > 45_000) {
+            let mut ev = vec![t1("Duração medida do boot: {}.", fmt_secs(ms))];
+            ev.extend(snap.timeline.diag_perf_culprits.iter().take(4).cloned());
+            let summary = if !snap.timeline.diag_perf_culprits.is_empty() {
+                t("O canal `Diagnostics-Performance` listou drivers/serviços que atrasaram a inicialização.")
+            } else if snap.elevated {
+                t("O boot ultrapassou 45 s sem um driver isolado registrado em `Diagnostics-Performance`; confira apps de inicialização e volumes externos.")
+            } else {
+                t("Rode o diagnóstico como Administrador para incluir o canal `Diagnostics-Performance` com detalhe por driver.")
+            };
             out.push(Diagnosis {
                 id: "boot-slow-generic".into(),
                 code: "BOOT_SLOW".into(),
                 domain: Domain::Boot,
                 severity: Severity::Dica,
-                confidence: Confidence::Indicativo,
-                title: format!("Último boot acima de 45 s ({})", fmt_secs(ms)),
-                summary: "Rode o diagnóstico como Administrador para incluir o canal `Diagnostics-Performance` com detalhe por driver.".into(),
-                evidence: vec![format!("Duração medida do boot: {}.", fmt_secs(ms))],
+                confidence: if snap.timeline.diag_perf_culprits.is_empty() { Confidence::Indicativo } else { Confidence::Forte },
+                title: t1("Último boot acima de 45 s ({})", fmt_secs(ms)),
+                summary,
+                evidence: ev,
                 fixes: Vec::new(),
                 guide: None,
             });
@@ -953,14 +1124,20 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     // 3.4 Memória, Kernel Pool, Pagefile, OOM, Process leaks, Driver Verifier
     // =========================================================================
     if !covered_pool_c4 && pool_high {
-        let mut ev = vec![format!(
-            "NonPaged Pool: {} ({:.1}% da RAM) · variação na amostra: {:+} MB.",
+        let mut ev = vec![t3(
+            "Kernel NonPaged Pool em {} ({}% da RAM; variação na amostra: {} MB).",
             fmt_mb(np_bytes),
-            np_pct,
-            snap.memory.pool.nonpaged_delta_bytes / (1024 * 1024)
+            format!("{np_pct:.1}"),
+            format!("{:+}", snap.memory.pool.nonpaged_delta_bytes / (1024 * 1024)),
         )];
-        for t in snap.memory.pool.top_nonpaged.iter().take(4) {
-            ev.push(format!("Tag `{}`: {} — {} ({}).", t.tag, fmt_mb(t.nonpaged_bytes), t.driver, t.category));
+        for t_tag in snap.memory.pool.top_nonpaged.iter().take(4) {
+            ev.push(format!("Tag `{}`: {} — {} ({}).", t_tag.tag, fmt_mb(t_tag.nonpaged_bytes), t_tag.driver, t_tag.category));
+        }
+        if snap.memory.pool.paged_bytes > (1500 << 20) {
+            ev.push(format!("Paged Pool: {}.", fmt_mb(snap.memory.pool.paged_bytes)));
+            for pt in snap.memory.pool.top_paged.iter().take(2) {
+                ev.push(format!("Paged Tag `{}`: {} — {}.", pt.tag, fmt_mb(pt.paged_bytes), pt.driver));
+            }
         }
         let top_drv = snap.memory.pool.top_nonpaged.first().map_or("driver de filtro", |t| t.driver.as_str());
         let guide = if !snap.memory.detected_av.is_empty() || snap.memory.pool.top_nonpaged.iter().any(|t| t.is_antivirus || t.tag.starts_with("FM")) {
@@ -974,8 +1151,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Memoria,
             severity: if np_bytes > (1500 << 20) || np_pct > 6.0 { Severity::Critico } else { Severity::Alto },
             confidence: Confidence::Comprovado,
-            title: format!("Kernel NonPaged Pool elevado ({})", fmt_mb(np_bytes)),
-            summary: "Drivers de kernel estão retendo memória física não paginável (frequentemente amplificado por varredura de antivírus em pastas de build/jogos).".into(),
+            title: t1("Kernel NonPaged Pool elevado ({})", fmt_mb(np_bytes)),
+            summary: t("Drivers de kernel estão retendo memória física não paginável (frequentemente amplificado por varredura de antivírus em pastas de build/jogos)."),
             evidence: ev,
             fixes: Vec::new(),
             guide,
@@ -983,13 +1160,13 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     }
 
     if !covered_oom_c4 && oom_high {
-        let mut ev = vec![format!("{} eventos `Resource-Exhaustion-Detector` (ID 2004) em 30 dias.", snap.memory.oom_2004_30d.len())];
+        let mut ev = vec![t1("Esgotamento de memória (Resource-Exhaustion-Detector 2004): {} eventos nos últimos 30 dias.", snap.memory.oom_2004_30d.len())];
         if let Some(last) = snap.memory.oom_2004_30d.first() {
             let sum_mb: u64 = last.top_procs.iter().map(|(_, m)| *m).sum();
             let list: Vec<String> = last.top_procs.iter().map(|(n, m)| format!("{n} ({m} MB)")).collect();
             ev.push(format!("Último ({}): teto de commit {} MB · top processos: {}.", last.time, last.commit_limit_mb, list.join(", ")));
             if last.commit_limit_mb > 0 && sum_mb * 2 < last.commit_limit_mb {
-                ev.push("Soma dos top 3 processos está bem abaixo do teto de commit — indica acúmulo distribuído em kernel pool ou uptime longo.".into());
+                ev.push(t("Soma dos top 3 processos está bem abaixo do teto de commit — indica acúmulo distribuído em kernel pool ou uptime longo."));
             }
         }
         out.push(Diagnosis {
@@ -998,8 +1175,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Memoria,
             severity: Severity::Alto,
             confidence: Confidence::Comprovado,
-            title: "Esgotamento recorrente de memória virtual (Commit Limit)".into(),
-            summary: "O Windows atingiu o teto de memória virtual repetidas vezes, causando fechamento súbito de jogos e aplicativos.".into(),
+            title: t("Esgotamento recorrente de memória virtual (Commit Limit)"),
+            summary: t("O Windows atingiu o teto de memória virtual repetidas vezes, causando fechamento súbito de jogos e aplicativos."),
             evidence: ev,
             fixes: Vec::new(),
             guide: None,
@@ -1013,9 +1190,9 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Memoria,
             severity: Severity::Critico,
             confidence: Confidence::Comprovado,
-            title: "Arquivo de paginação (pagefile.sys) desligado".into(),
-            summary: "Com o pagefile desligado, jogos e compilações fecham abruptamente ao atingir o teto de commit mesmo havendo RAM livre.".into(),
-            evidence: vec![format!("Commit total ({}) quase igual à RAM física ({}).", fmt_gb(snap.memory.total_commit_bytes), fmt_gb(snap.memory.total_phys_bytes))],
+            title: t("Arquivo de paginação (pagefile.sys) desligado"),
+            summary: t("Com o pagefile desligado, jogos e compilações fecham abruptamente ao atingir o teto de commit mesmo havendo RAM livre."),
+            evidence: vec![t2("Commit total ({}) quase igual à RAM física ({}).", fmt_gb(snap.memory.total_commit_bytes), fmt_gb(snap.memory.total_phys_bytes))],
             fixes: Vec::new(),
             guide: None,
         });
@@ -1030,8 +1207,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 domain: Domain::Memoria,
                 severity: Severity::Alto,
                 confidence: Confidence::Comprovado,
-                title: format!("Pagefile fixo ({} MB) estrangulando C:", snap.memory.pagefile_fixed_c_mb.unwrap_or(0)),
-                summary: format!("Há outra partição NTFS em SSD ({target}:) com folga acima de 80 GB para abrigar o pagefile gerenciado pelo sistema."),
+                title: t1("Pagefile fixo ({} MB) estrangulando C:", snap.memory.pagefile_fixed_c_mb.unwrap_or(0)),
+                summary: t1("Há outra partição NTFS em SSD ({}:) com folga acima de 80 GB para abrigar o pagefile gerenciado pelo sistema.", target),
                 evidence: vec![format!("C: livre: {} · PagingFiles: {}", fmt_gb(c_vol.unwrap().free_bytes), snap.memory.paging_files_raw.join("; "))],
                 fixes: vec![pagefile_move_fix(target)],
                 guide: None,
@@ -1039,37 +1216,44 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         }
     }
 
-    // Vazamento de processo (GDI > 5000, USER > 5000, Handles > 15000)
+    // Vazamento de processo (GDI > 5000, USER > 5000, Handles > 15000) — nunca deixa Handles ocultar um vazamento crítico de GDI/USER.
+    let mut found_gdi = false;
+    let mut found_handle = false;
     for p in &snap.memory.top_leaks {
         let low = p.name.to_ascii_lowercase();
         let is_sys = low == "system" || low == "svchost.exe";
-        if p.gdi > 5_000 || p.user_objs > 5_000 {
+        if !found_gdi && (p.gdi > 5_000 || p.user_objs > 5_000) {
+            found_gdi = true;
+            let cpu_note = if p.cpu_pct >= 1.0 { format!(" · CPU {:.1}%", p.cpu_pct) } else { String::new() };
             out.push(Diagnosis {
                 id: format!("mem-gdi-leak-{}", p.pid),
                 code: "MEM_GDI".into(),
                 domain: Domain::Memoria,
                 severity: Severity::Critico,
                 confidence: Confidence::Comprovado,
-                title: format!("Vazamento crítico de objetos GDI/USER em `{}`", p.name),
-                summary: "O teto do Windows é 10.000 objetos por processo — ao encostar no limite, menus ficam pretos e o app trava.".into(),
-                evidence: vec![format!("PID {} (`{}`): GDI {}, USER {}, Handles {}, RAM {} MB.", p.pid, p.name, p.gdi, p.user_objs, p.handles, p.ram_mb)],
+                title: t1("Vazamento crítico de objetos GDI/USER em `{}`", &p.name),
+                summary: t("O teto do Windows é 10.000 objetos por processo — ao encostar no limite, menus ficam pretos e o app trava."),
+                evidence: vec![format!("PID {} (`{}`): GDI {}, USER {}, Handles {}, RAM {} MB{cpu_note}.", p.pid, p.name, p.gdi, p.user_objs, p.handles, p.ram_mb)],
                 fixes: Vec::new(),
                 guide: None,
             });
-            break;
-        } else if !is_sys && p.handles > 15_000 {
+        } else if !found_handle && !is_sys && p.handles > 15_000 {
+            found_handle = true;
+            let cpu_note = if p.cpu_pct >= 1.0 { format!(" · CPU {:.1}%", p.cpu_pct) } else { String::new() };
             out.push(Diagnosis {
                 id: format!("mem-handle-leak-{}", p.pid),
                 code: "MEM_HANDLES".into(),
                 domain: Domain::Memoria,
                 severity: Severity::Alto,
                 confidence: Confidence::Forte,
-                title: format!("Possível vazamento de Handles em `{}` ({} handles)", p.name, p.handles),
-                summary: "Número incomum de handles abertos para um processo de usuário; reiniciar o aplicativo libera o consumo.".into(),
-                evidence: vec![format!("PID {} (`{}`): {} handles · {} MB RAM.", p.pid, p.name, p.handles, p.ram_mb)],
+                title: t2("Possível vazamento de Handles em `{}` ({} handles)", &p.name, p.handles),
+                summary: t("Número incomum de handles abertos para um processo de usuário; reiniciar o aplicativo libera o consumo."),
+                evidence: vec![format!("PID {} (`{}`): {} handles · {} MB RAM{cpu_note}.", p.pid, p.name, p.handles, p.ram_mb)],
                 fixes: Vec::new(),
                 guide: None,
             });
+        }
+        if found_gdi && found_handle {
             break;
         }
     }
@@ -1082,18 +1266,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Memoria,
             severity: Severity::Critico,
             confidence: Confidence::Comprovado,
-            title: "Driver Verifier esquecido ativo no Windows".into(),
-            summary: "O Driver Verifier força checagens pesadas em cada chamada de kernel, derrubando drasticamente o FPS e provocando BSODs.".into(),
+            title: t("Driver Verifier esquecido ativo no Windows"),
+            summary: t("O Driver Verifier força checagens pesadas em cada chamada de kernel, derrubando drasticamente o FPS e provocando BSODs."),
             evidence: vec![format!("Memory Management\\VerifyDrivers = `{}`.", snap.memory.verify_drivers)],
             fixes: vec![AutoFix {
                 id: "reset-verifier".into(),
-                title: "Desligar Driver Verifier (`verifier /reset`)".into(),
-                what_changes: "Limpa as chaves VerifyDrivers/VerifyDriverLevel via `verifier /reset`.".into(),
+                title: t("Desligar Driver Verifier (`verifier /reset`)"),
+                what_changes: t("Limpa as chaves VerifyDrivers/VerifyDriverLevel via `verifier /reset`."),
                 tier: RiskTier::S2,
                 needs_admin: true,
                 needs_reboot: true,
                 reversible: false,
-                risk_warning: "Desativa apenas o modo de depuração do Driver Verifier e requer reinício para surtir efeito.".into(),
+                risk_warning: t("Desativa apenas o modo de depuração do Driver Verifier e requer reinício para surtir efeito."),
                 op: FixOp::ResetDriverVerifier,
             }],
             guide: None,
@@ -1115,32 +1299,51 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         if !snap.video.edid_overrides.is_empty() {
             ev.push(format!("EDID_OVERRIDE ativo em: {}.", snap.video.edid_overrides.join(", ")));
         }
+        if let Some(u) = snap.video.unsupported_modes_allowed.filter(|&v| v != 0) {
+            ev.push(format!("UnsupportedMonitorModesAllowed = {u}."));
+        }
+        if !snap.video.dx_user_global_settings.is_empty() {
+            ev.push(format!("DirectXUserGlobalSettings: {}.", snap.video.dx_user_global_settings));
+        }
         ev.push(format!(
             "HAGS: {} · MPO: {}.",
             match snap.video.hags_on { Some(true) => "Ligado", Some(false) => "Desligado", None => "Padrão" },
             if snap.video.mpo_disabled { "Desligado (OverlayTestMode=5)" } else { "Ligado (padrão)" }
         ));
-        let mpo_toggle = AutoFix {
+        let mut fixes = vec![AutoFix {
             id: "toggle-mpo".into(),
-            title: if snap.video.mpo_disabled { "Religar MPO do DWM (padrão)" } else { "Desligar MPO temporariamente para teste" }.into(),
-            what_changes: "Alterna `HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\\OverlayTestMode` (5 = desligado, ausente = padrão).".into(),
+            title: if snap.video.mpo_disabled { t("Religar MPO do DWM (padrão)") } else { t("Desligar MPO temporariamente para teste") },
+            what_changes: t("Alterna `HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\\OverlayTestMode` (5 = desligado, ausente = padrão)."),
             tier: RiskTier::S2,
             needs_admin: true,
             needs_reboot: true,
             reversible: true,
-            risk_warning: "Pede reinício. Desligar MPO pode eliminar engasgos/telas pretas em HDMI 2.1/VRR e pode ser revertido no Diário.".into(),
+            risk_warning: t("Pede reinício. Desligar MPO pode eliminar engasgos/telas pretas em HDMI 2.1/VRR e pode ser revertido no Diário."),
             op: FixOp::ToggleMpo { disable: !snap.video.mpo_disabled },
-        };
+        }];
+        if let Some(hags_on) = snap.video.hags_on {
+            fixes.push(AutoFix {
+                id: "toggle-hags".into(),
+                title: if hags_on { t("Desligar HAGS (agendamento de GPU por hardware) para teste") } else { t("Religar HAGS (agendamento de GPU por hardware)") },
+                what_changes: t("Alterna `HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\HwSchMode` (2 = ligado, 1 = desligado)."),
+                tier: RiskTier::S2,
+                needs_admin: true,
+                needs_reboot: true,
+                reversible: true,
+                risk_warning: t("Pede reinício. Frame Generation (DLSS 3/4) exige HAGS ligado; útil para testar travamentos TDR/stutter e reversível no Diário."),
+                op: FixOp::ToggleHags { enable: !hags_on },
+            });
+        }
         out.push(Diagnosis {
             id: "vid-gpu-tdr".into(),
             code: "VID_TDR".into(),
             domain: Domain::Video,
             severity: if total_gpu_errs >= 5 || snap.video.nvlddmkm_153_3d >= 2 { Severity::Critico } else { Severity::Alto },
             confidence: Confidence::Comprovado,
-            title: "Erros de driver de vídeo / TDR detectados".into(),
-            summary: "O driver gráfico sofreu reinicializações ou falhas recentes. Em telas HDMI 2.1/VRR, teste Win+Ctrl+Shift+B quando engasgar e avalie MPO/DDU.".into(),
+            title: t("Erros de driver de vídeo / TDR detectados"),
+            summary: t("O driver gráfico sofreu reinicializações ou falhas recentes. Em telas HDMI 2.1/VRR, teste Win+Ctrl+Shift+B quando engasgar e avalie MPO/HAGS/DDU."),
             evidence: ev,
-            fixes: vec![mpo_toggle],
+            fixes,
             guide: None,
         });
     }
@@ -1154,18 +1357,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 domain: Domain::Video,
                 severity: Severity::Alto,
                 confidence: Confidence::Comprovado,
-                title: format!("Monitor capaz de {} Hz rodando em {} Hz", disp.max_hz, disp.current_hz),
-                summary: "A taxa de atualização está limitada a 60 Hz na resolução atual.".into(),
+                title: t2("Monitor capaz de {} Hz rodando em {} Hz", disp.max_hz, disp.current_hz),
+                summary: t("A taxa de atualização está limitada a 60 Hz na resolução atual."),
                 evidence: vec![format!("{} ({}×{}): atual {} Hz · máximo suportado {} Hz.", disp.device, disp.width, disp.height, disp.current_hz, disp.max_hz)],
                 fixes: Vec::new(),
                 guide: Some(StepGuide {
-                    title: "Ajustar taxa de atualização no Windows".into(),
-                    risk_banner: "Sem risco: o Windows reverte automaticamente em 15 segundos se a tela não suportar o modo.".into(),
+                    title: t("Ajustar taxa de atualização no Windows"),
+                    risk_banner: t("Sem risco: o Windows reverte automaticamente em 15 segundos se a tela não suportar o modo."),
                     prechecks: Vec::new(),
                     steps: vec![GuideStep {
-                        text: format!("Abra Configurações > Sistema > Tela > Tela avançada e troque de {} Hz para {} Hz.", disp.current_hz, disp.max_hz),
+                        text: t2("Abra Configurações > Sistema > Tela > Tela avançada e troque de {} Hz para {} Hz.", disp.current_hz, disp.max_hz),
                         copy_block: None,
-                        shortcut: Some(("Abrir Tela do Windows".into(), Shortcut::DisplaySettings)),
+                        shortcut: Some((t("Abrir Tela do Windows"), Shortcut::DisplaySettings)),
                     }],
                 }),
             });
@@ -1181,18 +1384,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 domain: Domain::Video,
                 severity: Severity::Medio,
                 confidence: Confidence::Comprovado,
-                title: format!("GPU presa em P0 em repouso ({:.0} W no perfil global)", nv.watts),
-                summary: "O perfil global NVIDIA está em 'Preferir desempenho máximo', impedindo a placa de baixar clocks e consumo na área de trabalho.".into(),
+                title: t1("GPU presa em P0 em repouso ({} W no perfil global)", format!("{:.0}", nv.watts)),
+                summary: t("O perfil global NVIDIA está em 'Preferir desempenho máximo', impedindo a placa de baixar clocks e consumo na área de trabalho."),
                 evidence: vec![format!("NVML: uso {:.0}%, {:.1} W, P-State P0 · DRS global 0x1057EB71 = 1.", nv.util, nv.watts)],
                 fixes: vec![AutoFix {
                     id: "nv-global-pstate-default".into(),
-                    title: "Voltar energia global da NVIDIA para Padrão".into(),
-                    what_changes: "Remove o override global `0x1057EB71` (mantendo seus perfis por jogo intactos).".into(),
+                    title: t("Voltar energia global da NVIDIA para Padrão"),
+                    what_changes: t("Remove o override global `0x1057EB71` (mantendo seus perfis por jogo intactos)."),
                     tier: RiskTier::S1,
                     needs_admin: false,
                     needs_reboot: false,
                     reversible: true,
-                    risk_warning: "Sem risco: a GPU sobe normalmente para P0 ao abrir jogos e economiza energia/temperatura no desktop.".into(),
+                    risk_warning: t("Sem risco: a GPU sobe normalmente para P0 ao abrir jogos e economiza energia/temperatura no desktop."),
                     op: FixOp::NvidiaGlobalDefaultPstate,
                 }],
                 guide: None,
@@ -1200,28 +1403,30 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         }
     }
 
-    // Camadas Vulkan quebradas ou profilers pesados ativos
+    // Camadas Vulkan quebradas (HKCU como S1 sem Admin; HKLM/WOW6432Node como S2 com Admin) ou profilers pesados ativos
     let missing_vk: Vec<&VulkanLayerSnap> = snap.video.vulkan_layers.iter().filter(|l| !l.exists).collect();
     if !missing_vk.is_empty() {
         let fixes: Vec<AutoFix> = missing_vk
             .iter()
-            .filter(|l| l.hive == "HKCU")
             .take(5)
             .enumerate()
-            .map(|(i, l)| AutoFix {
-                id: format!("clean-vk-{i}"),
-                title: format!("Remover camada Vulkan inexistente ({})", l.path.rsplit('\\').next().unwrap_or(&l.path)),
-                what_changes: format!("Apaga a entrada órfã em {}\\{}.", l.hive, l.key),
-                tier: RiskTier::S1,
-                needs_admin: false,
-                needs_reboot: false,
-                reversible: true,
-                risk_warning: "O arquivo .json já não existe no disco; remover evita atrasos na inicialização de jogos Vulkan.".into(),
-                op: FixOp::CleanMissingVulkanLayer {
-                    hive: l.hive.clone(),
-                    key: l.key.clone(),
-                    value_name: l.path.clone(),
-                },
+            .map(|(i, l)| {
+                let is_hklm = !l.hive.eq_ignore_ascii_case("HKCU");
+                AutoFix {
+                    id: format!("clean-vk-{i}"),
+                    title: t1("Remover camada Vulkan inexistente ({})", l.path.rsplit('\\').next().unwrap_or(&l.path)),
+                    what_changes: t2("Apaga a entrada órfã em {}\\{}.", &l.hive, &l.key),
+                    tier: if is_hklm { RiskTier::S2 } else { RiskTier::S1 },
+                    needs_admin: is_hklm,
+                    needs_reboot: false,
+                    reversible: true,
+                    risk_warning: t("O arquivo .json já não existe no disco; remover evita atrasos na inicialização de jogos Vulkan."),
+                    op: FixOp::CleanMissingVulkanLayer {
+                        hive: l.hive.clone(),
+                        key: l.key.clone(),
+                        value_name: l.path.clone(),
+                    },
+                }
             })
             .collect();
         out.push(Diagnosis {
@@ -1230,8 +1435,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Video,
             severity: Severity::Medio,
             confidence: Confidence::Comprovado,
-            title: format!("{} camada(s) Vulkan apontando para arquivo inexistente", missing_vk.len()),
-            summary: "Restos de ferramentas desinstaladas no registro do Vulkan podem atrasar ou derrubar jogos Vulkan.".into(),
+            title: t1("{} camada(s) Vulkan apontando para arquivo inexistente", missing_vk.len()),
+            summary: t("Restos de ferramentas desinstaladas no registro do Vulkan podem atrasar ou derrubar jogos Vulkan."),
             evidence: missing_vk.iter().take(5).map(|l| format!("[{}] {}", l.hive, l.path)).collect(),
             fixes,
             guide: None,
@@ -1245,8 +1450,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Video,
             severity: Severity::Dica,
             confidence: Confidence::Comprovado,
-            title: "Camada implícita de profiler/overlay Vulkan ativa globalmente".into(),
-            summary: "Camadas como Nsight, RenderDoc ou Overwolf injetam em todo app Vulkan e podem causar stutter ou conflito com anti-cheat.".into(),
+            title: t("Camada implícita de profiler/overlay Vulkan ativa globalmente"),
+            summary: t("Camadas como Nsight, RenderDoc ou Overwolf injetam em todo app Vulkan e podem causar stutter ou conflito com anti-cheat."),
             evidence: heavy_vk.iter().map(|l| format!("[{}] {}", l.hive, l.path)).collect(),
             fixes: Vec::new(),
             guide: None,
@@ -1261,8 +1466,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Video,
             severity: Severity::Dica,
             confidence: Confidence::Indicativo,
-            title: format!("{} overlays/hooks ativos ao mesmo tempo", snap.video.active_overlays.len()),
-            summary: "Vários hooks de tela simultâneos aumentam risco de microstutter e crash em jogos DirectX/Vulkan.".into(),
+            title: t1("{} overlays/hooks ativos ao mesmo tempo", snap.video.active_overlays.len()),
+            summary: t("Vários hooks de tela simultâneos aumentam risco de microstutter e crash em jogos DirectX/Vulkan."),
             evidence: vec![format!("Detectados agora: {}.", snap.video.active_overlays.join(", "))],
             fixes: Vec::new(),
             guide: None,
@@ -1272,24 +1477,45 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     // =========================================================================
     // 3.6 Drivers, PnP, USB, DPC/Interrupt, NIC, Serviços em loop
     // =========================================================================
-    if !snap.drivers.pnp_problems.is_empty() {
+    if !snap.drivers.pnp_problems.is_empty() || !snap.drivers.pnp_219_timeouts.is_empty() {
+        let mut ev: Vec<String> = snap
+            .drivers
+            .pnp_problems
+            .iter()
+            .take(6)
+            .map(|p| format!("{} (código {}): {}", p.name, p.problem_code, p.problem_label))
+            .collect();
+        for t219 in snap.drivers.pnp_219_timeouts.iter().take(4) {
+            ev.push(format!("Kernel-PnP 219 (timeout de carregamento): {t219}"));
+        }
+        let n_pnp = snap.drivers.pnp_problems.len().max(snap.drivers.pnp_219_timeouts.len());
         out.push(Diagnosis {
             id: "drv-pnp-problems".into(),
             code: "DRV_PNP".into(),
             domain: Domain::Drivers,
             severity: Severity::Alto,
             confidence: Confidence::Comprovado,
-            title: format!("{} dispositivo(s) com falha PnP no Gerenciador de Dispositivos", snap.drivers.pnp_problems.len()),
-            summary: "Dispositivos com erro de inicialização ou driver ausente podem causar timeouts no boot e instabilidade USB/PCIe.".into(),
-            evidence: snap
-                .drivers
-                .pnp_problems
-                .iter()
-                .take(6)
-                .map(|p| format!("{} (código {}): {}", p.name, p.problem_code, p.problem_label))
-                .collect(),
+            title: t1("{} dispositivo(s) com falha PnP no Gerenciador de Dispositivos", n_pnp),
+            summary: t("Dispositivos com erro de inicialização ou driver ausente podem causar timeouts no boot e instabilidade USB/PCIe."),
+            evidence: ev,
             fixes: Vec::new(),
-            guide: None,
+            guide: Some(StepGuide {
+                title: t("Inspecionar dispositivos com falha PnP"),
+                risk_banner: t("Somente leitura até você reinstalar ou atualizar o driver do dispositivo listado."),
+                prechecks: Vec::new(),
+                steps: vec![
+                    GuideStep {
+                        text: t("Consulte a lista detalhada de dispositivos com problema na ferramenta Drivers do Prisma."),
+                        copy_block: None,
+                        shortcut: Some((t("Abrir Drivers com problema"), Shortcut::ToolsDrivers)),
+                    },
+                    GuideStep {
+                        text: t("Se necessário, atualize ou desinstale o dispositivo defeituoso pelo Gerenciador de Dispositivos."),
+                        copy_block: None,
+                        shortcut: Some((t("Abrir Gerenciador de Dispositivos"), Shortcut::DeviceManager)),
+                    },
+                ],
+            }),
         });
     }
 
@@ -1297,16 +1523,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         let mut ev = Vec::new();
         let mut fixes = Vec::new();
         for l in &snap.drivers.legacy_drivers {
-            ev.push(format!("Driver legado ativo: `{}` ({}) — ano {}.", l.service, l.path, l.year));
+            let vendor_tag = if l.vendor.is_empty() { String::new() } else { format!(" · {}", l.vendor) };
+            let ddk_tag = if l.is_win7_ddk { " [Win7 DDK]" } else { "" };
+            ev.push(format!("Driver legado ativo: `{}` ({}) — ano {}{vendor_tag}{ddk_tag}.", l.service, l.path, l.year));
             fixes.push(AutoFix {
                 id: format!("disable-drv-{}", l.service),
-                title: format!("Desativar driver legado `{}`", l.service),
-                what_changes: format!("Define Start = 4 (Desativado) no serviço de driver `{}`.", l.service),
+                title: t1("Desativar driver legado `{}`", &l.service),
+                what_changes: t1("Define Start = 4 (Desativado) no serviço de driver `{}`.", &l.service),
                 tier: RiskTier::S3,
                 needs_admin: true,
                 needs_reboot: true,
                 reversible: true,
-                risk_warning: "ALTO IMPACTO: o periférico ou aplicativo antigo que depende deste driver deixará de funcionar até reverter no Diário.".into(),
+                risk_warning: t("ALTO IMPACTO: o periférico ou aplicativo antigo que depende deste driver deixará de funcionar até reverter no Diário."),
                 op: FixOp::DisableLegacyDriver { service: l.service.clone() },
             });
         }
@@ -1322,8 +1550,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Drivers,
             severity: Severity::Medio,
             confidence: Confidence::Forte,
-            title: "Drivers de kernel legados, duplicados ou filtros USB detectados".into(),
-            summary: "Drivers antigos de terceiros em modo kernel costumam quebrar HVCI, causar BSODs ou conflitar com dispositivos virtuais.".into(),
+            title: t("Drivers de kernel legados, duplicados ou filtros USB detectados"),
+            summary: t("Drivers antigos de terceiros em modo kernel costumam quebrar HVCI, causar BSODs ou conflitar com dispositivos virtuais."),
             evidence: ev,
             fixes,
             guide: None,
@@ -1331,14 +1559,44 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     }
 
     if !snap.drivers.outdated_drivers.is_empty() {
+        let mut links: Vec<&'static str> = Vec::new();
+        for d in &snap.drivers.outdated_drivers {
+            let low = d.device_name.to_ascii_lowercase();
+            if (low.contains("amd") || low.contains("radeon") || low.contains("ryzen")) && !links.contains(&"AMD: https://www.amd.com/en/support/download/drivers.html") {
+                links.push("AMD: https://www.amd.com/en/support/download/drivers.html");
+            }
+            if low.contains("intel") && !links.contains(&"Intel: https://www.intel.com/content/www/us/en/download-center/home.html") {
+                links.push("Intel: https://www.intel.com/content/www/us/en/download-center/home.html");
+            }
+            if (low.contains("nvidia") || low.contains("geforce") || low.contains("rtx")) && !links.contains(&"NVIDIA: https://www.nvidia.com/drivers") {
+                links.push("NVIDIA: https://www.nvidia.com/drivers");
+            }
+            if low.contains("realtek") && !links.contains(&"Realtek: https://www.realtek.com/Download/Index") {
+                links.push("Realtek: https://www.realtek.com/Download/Index");
+            }
+        }
+        let guide = if !links.is_empty() {
+            Some(StepGuide {
+                title: t("Baixar pacotes oficiais de driver"),
+                risk_banner: t("Baixe sempre apenas do portal oficial do fabricante; evite instaladores de terceiros."),
+                prechecks: Vec::new(),
+                steps: vec![GuideStep {
+                    text: t("Copie os portais oficiais abaixo e instale a versão mais recente para o seu modelo:"),
+                    copy_block: Some(links.join("\n")),
+                    shortcut: None,
+                }],
+            })
+        } else {
+            None
+        };
         out.push(Diagnosis {
             id: "drv-outdated".into(),
             code: "DRV_OLD".into(),
             domain: Domain::Drivers,
             severity: Severity::Medio,
             confidence: Confidence::Forte,
-            title: format!("{} driver(s) principais defasados (Chipset/Rede/GPU)", snap.drivers.outdated_drivers.len()),
-            summary: "Atualizar pelos pacotes oficiais do fabricante corrige travamentos de energia, USB e desempenho.".into(),
+            title: t1("{} driver(s) principais defasados (Chipset/Rede/GPU)", snap.drivers.outdated_drivers.len()),
+            summary: t("Atualizar pelos pacotes oficiais do fabricante corrige travamentos de energia, USB e desempenho."),
             evidence: snap
                 .drivers
                 .outdated_drivers
@@ -1346,7 +1604,7 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 .map(|d| format!("[{}] {} — versão {} ({}, {} meses).", d.category, d.device_name, d.version, d.driver_date, d.age_months))
                 .collect(),
             fixes: Vec::new(),
-            guide: None,
+            guide,
         });
     }
 
@@ -1358,8 +1616,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Drivers,
             severity: Severity::Alto,
             confidence: Confidence::Comprovado,
-            title: format!("Latência DPC/Interrupções elevada (DPC {:.1}% · ISR {:.1}%)", snap.cpu.dpc_pct, snap.cpu.interrupt_pct),
-            summary: "Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio e stutter global.".into(),
+            title: t2("Latência DPC/Interrupções elevada (DPC {}% · ISR {}%)", format!("{:.1}", snap.cpu.dpc_pct), format!("{:.1}", snap.cpu.interrupt_pct)),
+            summary: t("Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio e stutter global."),
             evidence: vec![
                 format!("PDH % DPC Time: {:.1}% · % Interrupt Time: {:.1}%.", snap.cpu.dpc_pct, snap.cpu.interrupt_pct),
                 format!("Resolução atual do timer: {} ms.", snap.cpu.timer_resolution_100ns.map_or("n/d".into(), |v| format!("{:.2}", v as f64 / 10_000.0))),
@@ -1378,13 +1636,13 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             ev.push(format!("{}: {}", nic.name, flags.join(", ")));
             fixes.push(AutoFix {
                 id: format!("nic-eee-{}", nic.reg_subkey),
-                title: format!("Desativar economia agressiva (EEE/Green) em {}", nic.name),
-                what_changes: format!("Define {} como 0 na chave de classe Net\\{}.", flags.join(", "), nic.reg_subkey),
+                title: t1("Desativar economia agressiva (EEE/Green) em {}", &nic.name),
+                what_changes: t2("Define {} como 0 na chave de classe Net\\{}.", flags.join(", "), &nic.reg_subkey),
                 tier: RiskTier::S2,
                 needs_admin: true,
                 needs_reboot: true,
                 reversible: true,
-                risk_warning: "Pede reinício ou reconexão da rede. Pode aumentar ligeiramente o consumo da placa de rede em repouso; reversível no Diário.".into(),
+                risk_warning: t("Pede reinício ou reconexão da rede. Pode aumentar ligeiramente o consumo da placa de rede em repouso; reversível no Diário."),
                 op: FixOp::DisableNicPowerSaving {
                     reg_subkey: nic.reg_subkey.clone(),
                     values: nic.active_flags.iter().map(|(k, _)| (k.clone(), "0".to_string())).collect(),
@@ -1397,8 +1655,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Drivers,
             severity: Severity::Dica,
             confidence: Confidence::Indicativo,
-            title: "Placa de rede com economia agressiva (EEE / Green Ethernet) em desktop".into(),
-            summary: "Em desktops ligados na tomada, EEE/PowerSaving pode introduzir micro-quedas ou picos de ping.".into(),
+            title: t("Placa de rede com economia agressiva (EEE / Green Ethernet) em desktop"),
+            summary: t("Em desktops ligados na tomada, EEE/PowerSaving pode introduzir micro-quedas ou picos de ping."),
             evidence: ev,
             fixes,
             guide: None,
@@ -1413,33 +1671,41 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Drivers,
             severity: Severity::Medio,
             confidence: Confidence::Forte,
-            title: format!("Falhas repetidas de USB ou Bluetooth ({} em 30 dias)", snap.drivers.usb_bt_failures_30d),
-            summary: "Verifique a porta/hub USB, alimentação dos periféricos e a versão de Chipset/BIOS.".into(),
+            title: t1("Falhas repetidas de USB ou Bluetooth ({} em 30 dias)", snap.drivers.usb_bt_failures_30d),
+            summary: t("Verifique a porta/hub USB, alimentação dos periféricos e a versão de Chipset/BIOS."),
             evidence: snap.drivers.usb_bt_details.clone(),
             fixes: Vec::new(),
             guide: None,
         });
     }
 
-    // Serviços caindo em loop (SCM 7034)
-    if !snap.drivers.looping_services.is_empty() {
+    // Serviços caindo em loop (SCM 7034/7031) ou timeouts SCM 7009
+    if !snap.drivers.looping_services.is_empty() || snap.drivers.scm_7009_timeouts_30d >= 3 {
         let mut ev = Vec::new();
         let mut fixes = Vec::new();
         for s in snap.drivers.looping_services.iter().take(4) {
-            ev.push(format!("Serviço `{}` caiu {} vezes em {} dias/boots diferentes (SCM 7034/7031).", s.name, s.crash_count_30d, s.distinct_boots));
+            let shown = if s.display_name.is_empty() || s.display_name.eq_ignore_ascii_case(&s.name) {
+                s.name.clone()
+            } else {
+                format!("{} ({})", s.display_name, s.name)
+            };
+            ev.push(format!("Serviço `{shown}` caiu {} vezes em {} dias/boots diferentes (SCM 7034/7031).", s.crash_count_30d, s.distinct_boots));
             if !fixes::is_protected_service(&s.name) {
                 fixes.push(AutoFix {
                     id: format!("disable-svc-{}", s.name),
-                    title: format!("Desativar serviço em loop `{}`", s.name),
-                    what_changes: format!("Para e define o serviço `{}` como Desativado (reversível no Diário).", s.name),
+                    title: t1("Desativar serviço em loop `{}`", &shown),
+                    what_changes: t1("Para e define o serviço `{}` como Desativado (reversível no Diário).", &s.name),
                     tier: RiskTier::S2,
                     needs_admin: true,
                     needs_reboot: false,
                     reversible: true,
-                    risk_warning: format!("A função associada ao serviço `{}` deixará de rodar até você reativar no Diário.", s.name),
+                    risk_warning: t1("A função associada ao serviço `{}` deixará de rodar até você reativar no Diário.", &shown),
                     op: FixOp::DisableLoopingService { service: s.name.clone() },
                 });
             }
+        }
+        if snap.drivers.scm_7009_timeouts_30d > 0 {
+            ev.push(t1("Service Control Manager 7009 (timeout aguardando resposta de serviço): {} eventos em 30 dias.", snap.drivers.scm_7009_timeouts_30d));
         }
         out.push(Diagnosis {
             id: "drv-looping-svc".into(),
@@ -1447,16 +1713,24 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Drivers,
             severity: Severity::Medio,
             confidence: Confidence::Comprovado,
-            title: format!("{} serviço(s) caindo em loop repetidamente", snap.drivers.looping_services.len()),
-            summary: "Serviços quebrados consomem CPU e geram spam no Event Log a cada inicialização.".into(),
+            title: if snap.drivers.looping_services.is_empty() {
+                t1("Timeouts repetidos ao iniciar serviços ({} eventos SCM 7009)", snap.drivers.scm_7009_timeouts_30d)
+            } else {
+                t1("{} serviço(s) caindo em loop repetidamente", snap.drivers.looping_services.len())
+            },
+            summary: t("Serviços quebrados consomem CPU e geram spam no Event Log a cada inicialização."),
             evidence: ev,
             fixes,
             guide: None,
         });
     }
 
-    // Apps caindo >= 5x em 7d ou Winlogon 1002
-    if !snap.drivers.crashing_apps.is_empty() || snap.drivers.winlogon_1002_30d >= 2 {
+    // Apps caindo >= 5x em 7d, Winlogon 1002, App 4176 ou falhas repetidas do Windows Update
+    if !snap.drivers.crashing_apps.is_empty()
+        || snap.drivers.winlogon_1002_30d >= 2
+        || snap.drivers.app_4176_30d >= 2
+        || snap.drivers.wu_failures_20_30d >= 3
+    {
         let mut ev = Vec::new();
         for a in snap.drivers.crashing_apps.iter().take(4) {
             ev.push(format!("`{}` fechou com erro (App 1000) {} vezes em 7 dias.", a.exe, a.count_7d));
@@ -1464,17 +1738,32 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         if snap.drivers.winlogon_1002_30d >= 2 {
             ev.push(format!("Winlogon 1002 (shell reiniciado): {} vezes em 30 dias.", snap.drivers.winlogon_1002_30d));
         }
+        if snap.drivers.app_4176_30d >= 2 {
+            ev.push(format!("Application 4176 (falha de componente/app): {} vezes em 30 dias.", snap.drivers.app_4176_30d));
+        }
+        if snap.drivers.wu_failures_20_30d >= 3 {
+            ev.push(format!("WindowsUpdateClient 20 (falha ao instalar atualização): {} vezes em 30 dias.", snap.drivers.wu_failures_20_30d));
+        }
         out.push(Diagnosis {
             id: "drv-app-crashes".into(),
             code: "DRV_APP_CRASH".into(),
             domain: Domain::Drivers,
             severity: Severity::Medio,
             confidence: Confidence::Comprovado,
-            title: "Aplicativos fechando com erro repetidamente".into(),
-            summary: "Um executável está falhando em sequência (Application Error 1000) ou o shell está reiniciando.".into(),
+            title: t("Aplicativos ou atualizações falhando repetidamente"),
+            summary: t("Um executável está falhando em sequência (Application Error 1000), o shell reiniciou ou atualizações do Windows estão falhando."),
             evidence: ev,
             fixes: Vec::new(),
-            guide: None,
+            guide: Some(StepGuide {
+                title: t("Ver detalhes dos erros no Visualizador de Eventos"),
+                risk_banner: t("Somente leitura: inspecione o módulo com falha para decidir se atualiza ou reinstala o aplicativo."),
+                prechecks: Vec::new(),
+                steps: vec![GuideStep {
+                    text: t("Abra o Visualizador de Eventos > Logs do Windows > Aplicativo para ver o módulo exato da falha."),
+                    copy_block: None,
+                    shortcut: Some((t("Abrir Visualizador de Eventos"), Shortcut::EventViewer)),
+                }],
+            }),
         });
     }
 
@@ -1501,8 +1790,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Critico,
             confidence: Confidence::Comprovado,
-            title: format!("Processador capado em {cur}% no plano `{}`", snap.power.active_name),
-            summary: "O estado máximo do processador abaixo de 100% desliga o Turbo Boost e corta drasticamente o desempenho.".into(),
+            title: t2("Processador capado em {}% no plano `{}`", cur, &snap.power.active_name),
+            summary: t("O estado máximo do processador abaixo de 100% desliga o Turbo Boost e corta drasticamente o desempenho."),
             evidence: vec![format!("Plano ativo `{}`: PROCTHROTTLEMAX (AC) = {cur}%.", snap.power.active_name)],
             fixes,
             guide: None,
@@ -1530,8 +1819,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Medio,
             confidence: Confidence::Comprovado,
-            title: format!("Spin-down de HD mecânico ativo ({} min)", secs / 60),
-            summary: "Desligar HDs mecânicos após inatividade provoca travamentos de 3–5 segundos toda vez que o Explorer ou um jogo precisa acordá-los.".into(),
+            title: t1("Spin-down de HD mecânico ativo ({} min)", secs / 60),
+            summary: t("Desligar HDs mecânicos após inatividade provoca travamentos de 3–5 segundos toda vez que o Explorer ou um jogo precisa acordá-los."),
             evidence: vec![format!("Plano `{}`: DISKIDLE AC = {secs} s com HD mecânico presente.", snap.power.active_name)],
             fixes,
             guide: None,
@@ -1558,15 +1847,16 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Medio,
             confidence: Confidence::Forte,
-            title: "Suspensão seletiva USB ativa em desktop".into(),
-            summary: "Pode derrubar HDs externos USB, DACs de áudio e receptores sem fio durante o uso.".into(),
+            title: t("Suspensão seletiva USB ativa em desktop"),
+            summary: t("Pode derrubar HDs externos USB, DACs de áudio e receptores sem fio durante o uso."),
             evidence: vec![format!("Plano `{}`: USB_SUSP AC = Ligado (desktop sem bateria).", snap.power.active_name)],
             fixes,
             guide: None,
         });
     }
 
-    if !covered_pcie_gpu && !snap.power.has_battery && snap.power.pcie_aspm_ac.is_some_and(|v| v != 0) && snap.video.nvml.is_some() {
+    let has_dedicated_gpu = snap.video.nvml.is_some() || snap.pcie_devices.iter().any(|p| p.is_gpu);
+    if !covered_pcie_gpu && !snap.power.has_battery && snap.power.pcie_aspm_ac.is_some_and(|v| v != 0) && has_dedicated_gpu {
         let fixes = power_fix(
             snap,
             "pcie-aspm-off",
@@ -1585,15 +1875,21 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: if total_gpu_errs > 0 { Severity::Alto } else { Severity::Dica },
             confidence: Confidence::Forte,
-            title: "Economia de energia PCIe (ASPM) ativa em desktop".into(),
-            summary: "Em desktops com GPU dedicada, ASPM pode induzir erros de link PCIe e engasgos ao acordar o barramento.".into(),
+            title: t("Economia de energia PCIe (ASPM) ativa em desktop"),
+            summary: t("Em desktops com GPU dedicada, ASPM pode induzir erros de link PCIe e engasgos ao acordar o barramento."),
             evidence: vec![format!("Plano `{}`: PCIe ASPM AC = {}.", snap.power.active_name, snap.power.pcie_aspm_ac.unwrap_or(0))],
             fixes,
             guide: None,
         });
     }
 
-    if snap.power.proc_throttle_min_ac == Some(100) && snap.power.active_name.to_ascii_lowercase().contains("repouso") {
+    let is_rest_plan = crate::i18n::every(crate::sys::power::NAME_REST)
+        .any(|n| snap.power.active_name.eq_ignore_ascii_case(n))
+        || {
+            let low = snap.power.active_name.to_ascii_lowercase();
+            low.contains("repouso") || low.contains("rest")
+        };
+    if snap.power.proc_throttle_min_ac == Some(100) && is_rest_plan {
         let fixes = power_fix(
             snap,
             "proc-min-5",
@@ -1612,11 +1908,35 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Dica,
             confidence: Confidence::Comprovado,
-            title: "Estado mínimo da CPU em 100% em plano de repouso".into(),
-            summary: "Mantém clocks e tensão altos mesmo com o PC parado, aumentando calor e ruído das ventoinhas.".into(),
+            title: t("Estado mínimo da CPU em 100% em plano de repouso"),
+            summary: t("Mantém clocks e tensão altos mesmo com o PC parado, aumentando calor e ruído das ventoinhas."),
             evidence: vec![format!("Plano `{}`: PROCTHROTTLEMIN AC = 100%.", snap.power.active_name)],
             fixes,
             guide: None,
+        });
+    }
+
+    if !snap.power.power_requests.is_empty() {
+        out.push(Diagnosis {
+            id: "pwr-requests-active".into(),
+            code: "PWR_REQUESTS".into(),
+            domain: Domain::Energia,
+            severity: Severity::Dica,
+            confidence: Confidence::Comprovado,
+            title: t1("{} processo(s)/driver(s) impedindo o PC de entrar em suspensão", snap.power.power_requests.len()),
+            summary: t("O comando `powercfg /requests` detectou bloqueios ativos impedindo a tela ou o sistema de descansar."),
+            evidence: snap.power.power_requests.clone(),
+            fixes: Vec::new(),
+            guide: Some(StepGuide {
+                title: t("Revisar energia e repouso no Prisma"),
+                risk_banner: t("Somente leitura: feche o aplicativo listado ou ajuste o plano de energia."),
+                prechecks: Vec::new(),
+                steps: vec![GuideStep {
+                    text: t("Abra a aba Energia do Prisma para conferir planos ativos e opções de suspensão."),
+                    copy_block: None,
+                    shortcut: Some((t("Abrir Energia no Prisma"), Shortcut::Energy)),
+                }],
+            }),
         });
     }
 
@@ -1627,18 +1947,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Alto,
             confidence: Confidence::Comprovado,
-            title: "`ClearPageFileAtShutdown` ligado (atrasa desligamento e desgasta SSD)".into(),
-            summary: "O Windows está zerando gigabytes inteiros do pagefile a cada desligamento.".into(),
+            title: t("`ClearPageFileAtShutdown` ligado (atrasa desligamento e desgasta SSD)"),
+            summary: t("O Windows está zerando gigabytes inteiros do pagefile a cada desligamento."),
             evidence: vec!["Memory Management\\ClearPageFileAtShutdown = 1.".into()],
             fixes: vec![AutoFix {
                 id: "clear-pf-zero".into(),
-                title: "Desligar ClearPageFileAtShutdown (= 0)".into(),
-                what_changes: "Grava ClearPageFileAtShutdown = 0 (padrão do Windows).".into(),
+                title: t("Desligar ClearPageFileAtShutdown (= 0)"),
+                what_changes: t("Grava ClearPageFileAtShutdown = 0 (padrão do Windows)."),
                 tier: RiskTier::S2,
                 needs_admin: true,
                 needs_reboot: false,
                 reversible: true,
-                risk_warning: "Comportamento padrão do Windows; apenas máquinas com exigência de conformidade forense mantêm zeragem no desligamento.".into(),
+                risk_warning: t("Comportamento padrão do Windows; apenas máquinas com exigência de conformidade forense mantêm zeragem no desligamento."),
                 op: FixOp::SetClearPageFileAtShutdownZero,
             }],
             guide: None,
@@ -1652,8 +1972,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Medio,
             confidence: Confidence::Comprovado,
-            title: format!("`WaitToKillServiceTimeout` alto ({} ms)", snap.windows.wait_to_kill_service_ms.unwrap()),
-            summary: "Serviços que travam no encerramento seguram o desligamento por mais tempo do que o normal.".into(),
+            title: t1("`WaitToKillServiceTimeout` alto ({} ms)", snap.windows.wait_to_kill_service_ms.unwrap()),
+            summary: t("Serviços que travam no encerramento seguram o desligamento por mais tempo do que o normal."),
             evidence: vec![format!("Control\\WaitToKillServiceTimeout = {} ms (padrão: 5000 ms).", snap.windows.wait_to_kill_service_ms.unwrap())],
             fixes: Vec::new(),
             guide: None,
@@ -1667,18 +1987,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Dica,
             confidence: Confidence::Indicativo,
-            title: format!("Inicialização Rápida ligada com {} dias de uptime e falhas de driver", snap.memory.uptime_hours / 24),
-            summary: "Desligar o Windows com Fast Startup hiberna o kernel em vez de zerá-lo, preservando estados corrompidos de drivers.".into(),
+            title: t1("Inicialização Rápida ligada com {} dias de uptime e falhas de driver", snap.memory.uptime_hours / 24),
+            summary: t("Desligar o Windows com Fast Startup hiberna o kernel em vez de zerá-lo, preservando estados corrompidos de drivers."),
             evidence: vec![format!("HiberbootEnabled = 1 · Uptime do kernel: {} horas.", snap.memory.uptime_hours)],
             fixes: vec![AutoFix {
                 id: "disable-fast-startup".into(),
-                title: "Desligar Inicialização Rápida (HiberbootEnabled = 0)".into(),
-                what_changes: "Define `Power\\HiberbootEnabled = 0` para que Desligar faça boot limpo do kernel.".into(),
+                title: t("Desligar Inicialização Rápida (HiberbootEnabled = 0)"),
+                what_changes: t("Define `Power\\HiberbootEnabled = 0` para que Desligar faça boot limpo do kernel."),
                 tier: RiskTier::S2,
                 needs_admin: true,
                 needs_reboot: true,
                 reversible: true,
-                risk_warning: "Pede reinício. O boot após Desligar pode levar alguns segundos a mais, mas evita carregar estado corrompido de drivers.".into(),
+                risk_warning: t("Pede reinício. O boot após Desligar pode levar alguns segundos a mais, mas evita carregar estado corrompido de drivers."),
                 op: FixOp::DisableFastStartup,
             }],
             guide: None,
@@ -1692,18 +2012,18 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Critico,
             confidence: Confidence::Comprovado,
-            title: "Serviço TrustedInstaller alterado".into(),
-            summary: "O caminho do TrustedInstaller foi modificado, o que quebra Windows Update e reparos do sistema.".into(),
+            title: t("Serviço TrustedInstaller alterado"),
+            summary: t("O caminho do TrustedInstaller foi modificado, o que quebra Windows Update e reparos do sistema."),
             evidence: vec!["Services\\TrustedInstaller\\ImagePath não aponta para TrustedInstaller.exe.".into()],
             fixes: vec![AutoFix {
                 id: "run-dism-sfc".into(),
-                title: "Abrir reparo do Windows (DISM + SFC)".into(),
-                what_changes: "Abre a ferramenta Reparar o Windows (DISM + SFC) na página Ferramentas.".into(),
+                title: t("Abrir reparo do Windows (DISM + SFC)"),
+                what_changes: t("Abre a ferramenta Reparar o Windows (DISM + SFC) na página Ferramentas e inicia automaticamente se já estiver como Administrador."),
                 tier: RiskTier::S3,
                 needs_admin: true,
                 needs_reboot: false,
                 reversible: false,
-                risk_warning: "Leva de 10 a 30 minutos e usa o disco do sistema. Confirme que o disco do Windows está saudável antes.".into(),
+                risk_warning: t("Leva de 10 a 30 minutos e usa o disco do sistema. Confirme que o disco do Windows está saudável antes."),
                 op: FixOp::RunDismSfc,
             }],
             guide: None,
@@ -1717,9 +2037,36 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             domain: Domain::Energia,
             severity: Severity::Medio,
             confidence: Confidence::Comprovado,
-            title: "Reinício pendente do Windows".into(),
-            summary: "Há atualizações aguardando reinício — reinicie antes de aplicar ajustes ou avaliar reparos.".into(),
-            evidence: vec!["Chave RebootPending / RebootRequired ativa no registro.".into()],
+            title: t("Reinício pendente do Windows"),
+            summary: t("Há atualizações aguardando reinício — reinicie antes de aplicar ajustes ou avaliar reparos."),
+            evidence: vec![t("Chave RebootPending / RebootRequired ativa no registro.")],
+            fixes: Vec::new(),
+            guide: None,
+        });
+    }
+
+    // Tweaks externos ou políticas fora do padrão que explicam sintomas sutis (informativo Dica)
+    let prio_non_default = snap.windows.win32_priority_separation.filter(|&v| !matches!(v, 2 | 38));
+    if snap.windows.telemetry_zero_on_pro || snap.windows.deprovisioned_apps >= 5 || prio_non_default.is_some() {
+        let mut ev = Vec::new();
+        if let Some(v) = prio_non_default {
+            ev.push(format!("Win32PrioritySeparation = 0x{v:X} ({v}) — fora do padrão do Windows (2 ou 38)."));
+        }
+        if snap.windows.telemetry_zero_on_pro {
+            ev.push(t("Política AllowTelemetry = 0 em edição Windows Pro/Home (pode gerar avisos/bloqueios em recursos de diagnóstico)."));
+        }
+        if snap.windows.deprovisioned_apps >= 5 {
+            ev.push(t1("{} pacotes em Appx\\Deprovisioned (indício de debloater externo prévio).", snap.windows.deprovisioned_apps));
+        }
+        out.push(Diagnosis {
+            id: "win-external-tweaks".into(),
+            code: "WIN_CFG".into(),
+            domain: Domain::Energia,
+            severity: Severity::Dica,
+            confidence: Confidence::Indicativo,
+            title: t("Ajustes manuais / políticas fora do padrão detectados no Windows"),
+            summary: t("Informativo: chaves modificadas por scripts externos podem alterar o escalonador de CPU ou recursos da Loja/Windows Update."),
+            evidence: ev,
             fixes: Vec::new(),
             guide: None,
         });
@@ -1966,5 +2313,134 @@ mod tests {
         assert!(rep.diagnoses.iter().any(|d| d.code == "C2"));
         assert!(rep.diagnoses.iter().any(|d| d.code == "VID_HZ"));
         assert!(rep.diagnoses.iter().any(|d| d.code == "PWR_CPU_CAP" && d.severity == Severity::Critico));
+    }
+
+    #[test]
+    fn disk_smart_failing_and_low_life_trigger_correctly() {
+        let mut s = base_healthy_snap();
+        s.storage.disks.push(DiskSnap {
+            number: 1,
+            model: "OldSSD 512G".into(),
+            serial: "SSD-FAIL".into(),
+            bus: "SATA".into(),
+            ssd: true,
+            size_bytes: 512 << 30,
+            smart_read: true,
+            smart_failing: true,
+            ..Default::default()
+        });
+        s.storage.disks.push(DiskSnap {
+            number: 2,
+            model: "WornNVMe 1TB".into(),
+            serial: "NV-WORN".into(),
+            bus: "NVMe".into(),
+            ssd: true,
+            size_bytes: 1000 << 30,
+            smart_read: true,
+            smart_life_pct: Some(8),
+            ..Default::default()
+        });
+        let rep = evaluate_snapshot(s);
+        assert!(rep.diagnoses.iter().any(|d| d.code == "DISK_FAIL" && d.severity == Severity::Critico && d.title.contains("OldSSD")));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "DISK_WARN" && d.severity == Severity::Alto && d.title.contains("WornNVMe")));
+    }
+
+    #[test]
+    fn pcie_replay_at_full_width_is_alto_not_critico() {
+        let mut s = base_healthy_snap();
+        s.video.nvml = Some(NvmlDiag {
+            name: "RTX 4080".into(),
+            curr_pcie_gen: 4,
+            max_pcie_gen: 4,
+            curr_pcie_width: 16,
+            max_pcie_width: 16,
+            pcie_replay: Some(5),
+            ..Default::default()
+        });
+        let rep = evaluate_snapshot(s);
+        let d = rep.diagnoses.iter().find(|d| d.code == "HW_PCIE").expect("HW_PCIE missing");
+        assert_eq!(d.severity, Severity::Alto);
+    }
+
+    #[test]
+    fn nvme_degraded_width_and_amd_rebar_fire() {
+        let mut s = base_healthy_snap();
+        s.video.dxgi_vram_bytes = 16 << 30;
+        s.pcie_devices.push(pci::PcieDeviceInfo {
+            instance_id: "PCI\\VEN_1002&DEV_744C".into(),
+            name: "AMD Radeon RX 7900 XT".into(),
+            is_gpu: true,
+            current_width: 16,
+            max_width: 16,
+            max_bar_bytes: 256 << 20,
+            ..Default::default()
+        });
+        s.pcie_devices.push(pci::PcieDeviceInfo {
+            instance_id: "PCI\\VEN_144D&DEV_A80A".into(),
+            name: "Samsung 980 PRO".into(),
+            is_nvme: true,
+            current_width: 2,
+            max_width: 4,
+            current_speed: 4,
+            max_speed: 4,
+            ..Default::default()
+        });
+        let rep = evaluate_snapshot(s);
+        assert!(rep.diagnoses.iter().any(|d| d.code == "HW_REBAR"));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "HW_PCIE_DEV" && d.severity == Severity::Alto));
+    }
+
+    #[test]
+    fn mem_gdi_not_masked_by_earlier_handle_leak() {
+        let mut s = base_healthy_snap();
+        s.memory.top_leaks = vec![
+            ProcLeakSnap { pid: 100, name: "browser.exe".into(), handles: 18_000, gdi: 400, ram_mb: 1200, ..Default::default() },
+            ProcLeakSnap { pid: 200, name: "broken_ui.exe".into(), handles: 900, gdi: 7_500, ram_mb: 300, ..Default::default() },
+        ];
+        let rep = evaluate_snapshot(s);
+        assert!(rep.diagnoses.iter().any(|d| d.code == "MEM_HANDLES"));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "MEM_GDI" && d.severity == Severity::Critico));
+    }
+
+    #[test]
+    fn ram_mixed_speeds_fires_with_single_channel() {
+        let mut s = base_healthy_snap();
+        s.smbios.modules = vec![
+            smbios::RamModule { device_locator: "DIMM_A1".into(), bank_locator: "BANK 0".into(), size_mb: 8192, rated_speed_mhz: 3200, configured_speed_mhz: 2666, memory_type: "DDR4".into(), ..Default::default() },
+            smbios::RamModule { device_locator: "DIMM_A2".into(), bank_locator: "BANK 0".into(), size_mb: 8192, rated_speed_mhz: 2666, configured_speed_mhz: 2666, memory_type: "DDR4".into(), ..Default::default() },
+        ];
+        let rep = evaluate_snapshot(s);
+        assert!(rep.diagnoses.iter().any(|d| d.code == "HW_RAM_CH"));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "HW_RAM_MIX"));
+    }
+
+    #[test]
+    fn rest_plan_english_and_non_nvml_aspm_and_hklm_vulkan_s2() {
+        let mut s = base_healthy_snap();
+        s.power.active_guid = "381b4222-f694-41f0-9685-ff5bb260df2e".into();
+        s.power.active_name = "Prisma Rest".into();
+        s.power.proc_throttle_min_ac = Some(100);
+        s.power.pcie_aspm_ac = Some(2);
+        s.pcie_devices.push(pci::PcieDeviceInfo {
+            instance_id: "PCI\\VEN_1002&DEV_744C".into(),
+            name: "AMD Radeon RX 7800 XT".into(),
+            is_gpu: true,
+            current_width: 16,
+            max_width: 16,
+            ..Default::default()
+        });
+        s.video.vulkan_layers.push(VulkanLayerSnap {
+            hive: "HKLM".into(),
+            key: "SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers".into(),
+            path: "C:\\Program Files\\OldTool\\layer.json".into(),
+            exists: false,
+            disabled: false,
+            is_heavy_profiler: false,
+        });
+        let rep = evaluate_snapshot(s);
+        assert!(rep.diagnoses.iter().any(|d| d.code == "PWR_CPU_MIN"));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "PWR_ASPM"));
+        let vk = rep.diagnoses.iter().find(|d| d.code == "VID_VK_ORPHAN").expect("VID_VK_ORPHAN missing");
+        assert!(vk.fixes.iter().any(|f| f.tier == RiskTier::S2 && f.needs_admin));
     }
 }

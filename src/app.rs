@@ -207,7 +207,9 @@ fn hk_page(id: i32) -> Page {
         HK_HDR_MENU => Page::Hdr,
         id if (HK_ACT..HK_ACT_END).contains(&id) => {
             let n = (id - HK_ACT) as u8;
-            if n >= crate::sys::remap::PAGES && n < crate::sys::remap::MACRO_REC {
+            if n == crate::sys::remap::DIAG_LIVE {
+                Page::Diag
+            } else if n >= crate::sys::remap::PAGES && n < crate::sys::remap::MACRO_REC {
                 crate::pages::nav_page((n - crate::sys::remap::PAGES) as usize).map_or(Page::Shortcuts, |p| p.0)
             } else {
                 Page::Shortcuts

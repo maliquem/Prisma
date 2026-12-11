@@ -97,6 +97,21 @@ pub fn index_of(id: Id) -> usize {
     LIST.iter().position(|it| it.id == id).unwrap_or(0)
 }
 
+/// Abre a ferramenta Reparar o Windows (DISM + SFC) e inicia direto quando já elevado e livre.
+pub fn start_repair(app: &mut App) {
+    let idx = index_of(Id::Repair);
+    app.tool_sel = idx;
+    app.go(Page::Tools);
+    if app.elevated && !app.tool_busy() {
+        let shared = app.tool_log(idx);
+        if let Some((steps, verdict)) = plan(Id::Repair, app, 'C') {
+            tools::start(steps, verdict, shared);
+        }
+    } else if !app.elevated {
+        app.toast.info(&crate::i18n::tr("Abra o Prisma como Administrador para iniciar DISM + SFC direto em Ferramentas."));
+    }
+}
+
 fn elevate_needed(id: Id) -> bool {
     !matches!(id, Id::Crashes | Id::Flush | Id::Winget | Id::Wake | Id::Drivers | Id::Memresult | Id::Panels | Id::Copy)
 }

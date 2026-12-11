@@ -50,10 +50,9 @@ pub struct TimelineInfo {
     pub cycles: Vec<CycleTimeline>,
     pub last_shutdown_ms: Option<u64>,
     pub last_boot_ms: Option<u64>,
-    pub worst_shutdown_ms: Option<u64>,
-    pub worst_boot_ms: Option<u64>,
-    pub diag_perf_boot_ms: Option<u64>,
-    pub diag_perf_shutdown_ms: Option<u64>,
+    /// Drivers/serviços citados por `Diagnostics-Performance/Operational` (IDs 101–110 / 201–210, quando elevado).
+    #[serde(default)]
+    pub diag_perf_culprits: Vec<String>,
 }
 
 /// Conjunto de eventos brutos de entrada para reconstrução pura (testável unitariamente).
@@ -332,7 +331,7 @@ pub fn build_timeline(inp: &TimelineInputs) -> TimelineInfo {
         }
     }
 
-    // Lê Diagnostics-Performance/Operational (quando elevado) para boot (100) / shutdown (200).
+    // Lê Diagnostics-Performance/Operational (quando elevado): boot (100), shutdown (200) e gargalos (101..110 / 201..210).
     let diag_perf_boot_ms = inp
         .diag_perf
         .iter()
@@ -343,20 +342,39 @@ pub fn build_timeline(inp: &TimelineInputs) -> TimelineInfo {
         .iter()
         .find(|e| e.id == 200)
         .and_then(|e| e.field("ShutdownTime").and_then(|v| v.parse::<u64>().ok()));
+    let mut diag_perf_culprits = Vec::new();
+    for e in &inp.diag_perf {
+        if matches!(e.id, 101..=110 | 201..=210) {
+            let name = e
+                .field("FriendlyName")
+                .or_else(|| e.field("Name"))
+                .or_else(|| e.field("FileName"))
+                .unwrap_or("")
+                .trim();
+            let ms = e
+                .field("TotalTime")
+                .or_else(|| e.field("DegradationTime"))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            if !name.is_empty() && ms >= 1_000 {
+                let kind = if e.id < 200 { "Boot" } else { "Shutdown" };
+                let line = format!("[{kind} ID {}] {name} ({})", e.id, format_secs(ms));
+                if !diag_perf_culprits.contains(&line) {
+                    diag_perf_culprits.push(line);
+                }
+            }
+        }
+    }
+    diag_perf_culprits.truncate(8);
 
     let last_shutdown_ms = cycles.iter().find_map(|c| c.total_shutdown_ms).or(diag_perf_shutdown_ms);
     let last_boot_ms = cycles.iter().find_map(|c| c.total_boot_ms).or(diag_perf_boot_ms);
-    let worst_shutdown_ms = cycles.iter().filter_map(|c| c.total_shutdown_ms).max().or(diag_perf_shutdown_ms);
-    let worst_boot_ms = cycles.iter().filter_map(|c| c.total_boot_ms).max().or(diag_perf_boot_ms);
 
     TimelineInfo {
         cycles,
         last_shutdown_ms,
         last_boot_ms,
-        worst_shutdown_ms,
-        worst_boot_ms,
-        diag_perf_boot_ms,
-        diag_perf_shutdown_ms,
+        diag_perf_culprits,
     }
 }
 
@@ -383,18 +401,20 @@ fn build_attribution(cyc: &CycleTimeline) -> String {
     if let (Some(tot), Some(vhd)) = (cyc.total_shutdown_ms, cyc.vhdmp_delay_ms) {
         if tot > 0 {
             let pct = ((vhd as f64 / tot as f64) * 100.0).min(100.0);
-            return format!(
-                "Desligamento de {}: {:.1}% ({}) desmontando disco virtual (VHDMP)",
-                format_secs(tot),
-                pct,
-                format_secs(vhd)
-            );
+            return crate::i18n::tr("Desligamento de {}: {}% ({}) desmontando disco virtual (VHDMP)")
+                .replacen("{}", &format_secs(tot), 1)
+                .replacen("{}", &format!("{pct:.1}"), 1)
+                .replacen("{}", &format_secs(vhd), 1);
         }
     }
     if let (Some(boot), Some(gap), Some(target)) = (cyc.total_boot_ms, cyc.boot_gap_ms, &cyc.boot_gap_target) {
         if boot > 0 {
             let pct = ((gap as f64 / boot as f64) * 100.0).min(100.0);
-            return format!("Boot de {}: {:.1}% ({}) em {}", format_secs(boot), pct, format_secs(gap), target);
+            return crate::i18n::tr("Boot de {}: {}% ({}) em {}")
+                .replacen("{}", &format_secs(boot), 1)
+                .replacen("{}", &format!("{pct:.1}"), 1)
+                .replacen("{}", &format_secs(gap), 1)
+                .replacen("{}", target, 1);
         }
     }
     match (cyc.total_shutdown_ms, cyc.total_boot_ms) {

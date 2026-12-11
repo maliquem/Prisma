@@ -103,22 +103,22 @@ pub fn bios_only_guide(snap: &SystemSnapshot, goals: &[&str]) -> StepGuide {
         goals.join(", ")
     };
     StepGuide {
-        title: format!("Checklist de BIOS para {board}"),
-        risk_banner: "Nunca interrompa a energia durante uma atualização de BIOS. Confira o modelo exato impresso na placa antes de baixar o arquivo.".into(),
+        title: t1("Checklist de BIOS para {}", &board),
+        risk_banner: t("Nunca interrompa a energia durante uma atualização de BIOS. Confira o modelo exato impresso na placa antes de baixar o arquivo."),
         prechecks: bios_prechecks(snap),
         steps: vec![
             GuideStep {
-                text: format!("1. Modelo exato identificado via SMBIOS: `{board}` (BIOS {} de {}).", snap.smbios.bios_version, snap.smbios.bios_date),
+                text: t2("1. Modelo exato identificado via SMBIOS: `{}` (BIOS {}).", &board, format!("{} ({})", snap.smbios.bios_version, snap.smbios.bios_date)),
                 copy_block: Some(board),
                 shortcut: None,
             },
             GuideStep {
-                text: format!("2. Entre na BIOS e ajuste/verifique: {checklist}."),
+                text: t1("2. Entre na BIOS e ajuste/verifique: {}.", &checklist),
                 copy_block: None,
                 shortcut: Some(("Reiniciar na BIOS".into(), Shortcut::ToolsFirmware)),
             },
             GuideStep {
-                text: "3. Salve e reinicie (F10) e clique em Revalidar agora no Prisma para confirmar que o valor mudou.".into(),
+                text: t("3. Salve e reinicie (F10) e clique em Revalidar agora no Prisma para confirmar que o valor mudou."),
                 copy_block: None,
                 shortcut: None,
             },

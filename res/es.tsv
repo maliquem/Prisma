@@ -4184,7 +4184,7 @@ Colocar {} ({}) em Offline	Poner {} ({}) sin conexión (Offline)
 Marca PhysicalDrive{} (modelo {}, serial {}) como Offline no Windows (validado antes de executar).	Marca PhysicalDrive{} (modelo {}, serie {}) como Offline en Windows (revalidado antes de ejecutar).
 ALTO IMPACTO: o disco desaparece do Explorador de Arquivos até ser religado no Gerenciamento de Disco. Confirme que já copiou os dados importantes antes de aplicar.	ALTO IMPACTO: el disco desaparece del Explorador hasta volver a ponerlo en línea en Administración de discos. Confirma que ya hiciste copia de seguridad.
 Mover pagefile.sys para {}: (gerenciado pelo sistema)	Mover pagefile.sys a {}: (administrado por el sistema)
-Altera PagingFiles para `{}:\\pagefile.sys 0 0` liberando o espaço preso em C:.	Cambia PagingFiles a `{}:\\pagefile.sys 0 0` liberando el espacio ocupado en C:.
+Altera PagingFiles para `{}:\pagefile.sys 0 0` liberando o espaço preso em C:.	Cambia PagingFiles a `{}:\pagefile.sys 0 0` liberando el espacio ocupado en C:.
 Pagefile fora de C:: o Windows não consegue gravar dump de tela azul (BSOD) sem um pagefile mínimo em C:. Requer reinício e pode ser desfeito no Diário.	Pagefile fuera de C:: Windows no puede guardar volcados BSOD sin un pagefile mínimo en C:. Requiere reinicio y puede deshacerse en el Diario.
 Sem perda de dados pessoais. O plano AC ativo pode consumir ligeiramente mais energia em repouso; reversível em 1 clique no Diário.	Sin pérdida de datos personales. El plan AC activo puede consumir algo más en reposo; reversible en 1 clic desde el Diario.
 Guia passo a passo: Link PCIe e BIOS ({})	Guía paso a paso: Enlace PCIe y BIOS ({})
@@ -4238,3 +4238,276 @@ C: com {} livres ({}%) e pagefile.sys fixo de {} MB ocupando o disco do sistema.
 1. Abra o painel do {} > Proteção / Exceções de verificação em tempo real (e Advanced Threat Defense, se existir).	1. Abre el panel de {} > Protección / Excepciones de análisis en tiempo real.
 2. Copie e adicione apenas estas pastas verificadas de build, cache e bibliotecas de jogos (uma por linha):	2. Copia y añade solo estas carpetas verificadas de compilación, caché y bibliotecas de juegos:
 3. Reinicie o PC após aplicar as exclusões para liberar o Kernel NonPaged Pool já acumulado e clique em Revalidar agora.	3. Reinicia el PC tras aplicar las exclusiones para liberar el Kernel NonPaged Pool y pulsa Revalidar ahora.
+Hardware e PCIe	Hardware y PCIe
+Discos e armazenamento	Discos y almacenamiento
+Boot e desligamento	Arranque y apagado
+Memória e kernel pool	Memoria y kernel pool
+Vídeo e GPU	Vídeo y GPU
+Drivers e dispositivos	Controladores y dispositivos
+Energia e Windows	Energía y Windows
+Sintoma ao vivo	Síntoma en vivo
+Atualizar BIOS para o modelo exato	Actualizar BIOS para el modelo exacto
+Reativar XMP/DOCP, SVM e Re-Size BAR	Reactivar XMP/DOCP, SVM y Re-Size BAR
+Ativar XMP / DOCP / EXPO na BIOS	Activar XMP / DOCP / EXPO en la BIOS
+Ativar SVM Mode (AMD) ou Intel Virtualization Technology (VT-x)	Activar SVM Mode (AMD) o Intel Virtualization Technology (VT-x)
+Kernel NonPaged Pool	Kernel NonPaged Pool
+Link PCIe da GPU	Enlace PCIe de la GPU
+Largura PCIe caiu — problema físico/slot/riser ou negociação do barramento.	El ancho PCIe bajó — problema físico de ranura/riser o negociación del bus.
+Desempenho da CPU (% Perf)	Rendimiento de CPU (% Perf)
+CPU limitada por PROCHOT, temperatura ou plano de energia.	CPU limitada por PROCHOT, temperatura o plan de energía.
+Latência DPC	Latencia DPC
+Pico de DPC em driver de kernel causando travamentos e engasgos.	Pico de DPC en un controlador de kernel causando tirones.
+Interrupções (ISR)	Interrupciones (ISR)
+Tempestade de interrupções de hardware/driver.	Tormenta de interrupciones de hardware/controlador.
+Memória de kernel inflada acima do normal.	Memoria de kernel por encima de lo normal.
+Limitação na GPU	Limitación de GPU
+Sem throttle	Sin limitación
+A GPU reduziu clock por proteção térmica ou de energia.	La GPU redujo frecuencias por protección térmica o de energía.
+Eventos nos últimos 3 min	Eventos en los últimos 3 min
+{} evento(s)	{} evento(s)
+Checklist de BIOS para {}	Lista de BIOS para {}
+Nunca interrompa a energia durante uma atualização de BIOS. Confira o modelo exato impresso na placa antes de baixar o arquivo.	Nunca cortes la energía al actualizar la BIOS. Verifica el modelo exacto impreso en la placa antes de descargar.
+1. Modelo exato identificado via SMBIOS: `{}` (BIOS {}).	1. Modelo exacto detectado por SMBIOS: `{}` (BIOS {}).
+2. Entre na BIOS e ajuste/verifique: {}.	2. Entra en la BIOS y revisa/ajusta: {}.
+3. Salve e reinicie (F10) e clique em Revalidar agora no Prisma para confirmar que o valor mudou.	3. Guarda y reinicia (F10) y pulsa Revalidar ahora en Prisma para confirmar el cambio.
+Relatório de Diagnóstico do Sistema — Prisma	Informe de Diagnóstico del Sistema — Prisma
+Tempo de coleta	Tiempo de recolección
+Resumo	Resumen
+Placa-mãe	Placa base
+Coletores com timeout parcial	Recolectores con tiempo agotado parcial
+Achados	Hallazgos
+Limpar instaladores antigos do NVIDIA App ({})	Limpiar instaladores antiguos de NVIDIA App ({})
+Remove apenas `ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts` (preserva `NGX`/DLSS).	Elimina solo `ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts` (conserva `NGX`/DLSS).
+Remove apenas arquivos temporários de atualização do NVIDIA App; não altera drivers nem DLLs de DLSS.	Elimina solo temporales de actualización de NVIDIA App; no toca controladores ni DLLs de DLSS.
+Limpar caches seguros ({})	Limpiar cachés seguras ({})
+Remove apenas caches verificados (pip, npm, D3DSCache e pastas temporárias órfãs > 2 dias em %TEMP%). Preserva NGX/DLSS, pastas pessoais e de código.	Elimina solo cachés verificadas (pip, npm, D3DSCache y carpetas huérfanas > 2 días en %TEMP%). Conserva NGX/DLSS y carpetas personales o de código.
+Sem perda de dados pessoais. Shaders e caches de pacotes são recriados automaticamente no próximo uso (o 1º carregamento pode levar alguns segundos a mais).	Sin pérdida de datos personales. Shaders y cachés de paquetes se recrean al usarlos (la 1.ª carga puede tardar unos segundos más).
+Fase 3 (Kernel-General 12 → Wininit 12): {}.	Fase 3 (Kernel-General 12 → Wininit 12): {}.
+Maior intervalo travado: {} em {}.	Mayor pausa bloqueada: {} en {}.
+Boot lento ({}) atribuído a {}	Arranque lento ({}) atribuido a {}
+Durante a inicialização do kernel houve uma pausa longa isolada em um único volume ou driver PnP.	Durante el inicio del kernel hubo una pausa larga aislada en un solo volumen o controlador PnP.
+Desligamento de {}: {}% ({}) desmontando disco virtual (VHDMP)	Apagado de {}: {}% ({}) desmontando disco virtual (VHDMP)
+Boot de {}: {}% ({}) em {}	Arranque de {}: {}% ({}) en {}
+Instabilidade de barramento PCIe da GPU (erros de retransmissão)	Inestabilidad del bus PCIe de la GPU (errores de retransmisión)
+O barramento PCIe da GPU registrou retransmissões de link combinadas com erros de vídeo e/ou BIOS antiga — sinal de contato instável no slot, riser ou firmware.	El bus PCIe de la GPU registró retransmisiones junto con errores de vídeo o BIOS antigua — señal de mal contacto, riser o firmware.
+Controladora SATA compartilhada afetando outros discos saudáveis	Controladora SATA compartida afectando otros discos sanos
+Os resets de barramento (`storahci 129`) causados por {} ({}) congelam temporariamente os demais discos ligados na mesma controladora.	Los reinicios de bus (`storahci 129`) causados por {} ({}) congelan temporalmente los demás discos de la misma controladora.
+Controladora compartilhada: {}.	Controladora compartida: {}.
+Disco com falha: {} — {}× disk 7 e {}× reset 129 em 30 dias.	Disco con fallo: {} — {}× disk 7 y {}× reset 129 en 30 días.
+Discos saudáveis afetados pelo mesmo barramento: {}.	Discos sanos afectados en el mismo bus: {}.
+Largura PCIe da placa de vídeo degradada	Ancho de enlace PCIe de la GPU degradado
+Erros de retransmissão PCIe na placa de vídeo	Errores de retransmisión PCIe en la GPU
+A largura de pistas PCIe nunca diminui por economia de energia — rodar abaixo de x16 indica mau contato no slot, cabo riser, bifurcação ou BIOS.	El ancho PCIe nunca baja por ahorro de energía — ir por debajo de x16 indica mal contacto, cable riser, bifurcación o BIOS.
+O contador de retransmissões PCIe está acima de zero apesar da largura cheia — sinal de ruído no link, mau contato no slot ou cabo riser.	El contador de retransmisiones PCIe es mayor que cero pese al ancho completo — señal de ruido, mal contacto o riser.
+Largura PCIe reduzida em {} (x{} de x{})	Ancho PCIe reducido en {} (x{} de x{})
+O SSD NVMe está negociando menos pistas PCIe do que suporta, limitando a taxa máxima de leitura/gravação.	El SSD NVMe negocia menos líneas PCIe de las soportadas, limitando la velocidad máxima.
+O dispositivo PCIe está operando abaixo da largura máxima de pistas da placa e da porta pai.	El dispositivo PCIe opera por debajo del ancho máximo de la tarjeta y del puerto padre.
+BIOS com {} meses sem atualização ({})	BIOS sin actualizar hace {} meses ({})
+Firmwares com mais de 2 anos frequentemente ficam sem correções de compatibilidade PCIe, estabilidade de RAM/AGESA e segurança.	Los firmwares de más de 2 años suelen carecer de correcciones de PCIe, estabilidad de RAM/AGESA y seguridad.
+Placa-mãe exata: {} {}.	Placa base exacta: {} {}.
+BIOS atual: {} (data {}).	BIOS actual: {} (fecha {}).
+Memória RAM rodando abaixo da velocidade nominal (XMP/DOCP desligado)	Memoria RAM por debajo de su velocidad nominal (XMP/DOCP desactivado)
+Os módulos estão operando no perfil JEDEC básico em vez da frequência nominal de fábrica.	Los módulos operan en el perfil JEDEC básico en lugar de su frecuencia nominal de fábrica.
+Memória RAM operando em Single-Channel	Memoria RAM funcionando en Single-Channel
+Usar apenas 1 pente ou 2 pentes no mesmo canal corta a largura de banda de memória pela metade em jogos limitados por CPU.	Usar 1 módulo o 2 en el mismo canal reduce a la mitad el ancho de banda en juegos limitados por CPU.
+Pentes de RAM com velocidades nominais misturadas	Módulos de RAM con velocidades nominales mezcladas
+Todos os pentes ficam limitados ao mais lento e o perfil XMP pode ficar instável.	Todos los módulos quedan limitados al más lento y el perfil XMP puede volverse inestable.
+Temperatura lida da CPU: {} °C.	Temperatura medida de CPU: {} °C.
+Kernel-Processor-Power ID 35/37 (limitação por firmware/PROCHOT): {} eventos em 30 dias.	Kernel-Processor-Power ID 35/37 (límite firmware/PROCHOT): {} eventos en 30 días.
+CPU sofrendo limitação severa (PROCHOT / temperatura / firmware)	Limitación severa de CPU (PROCHOT / temperatura / firmware)
+O processador está rodando muito abaixo do clock esperado sob carga.	El procesador funciona muy por debajo de la frecuencia esperada bajo carga.
+Virtualização (SVM / VT-x) desligada na BIOS	Virtualización (SVM / VT-x) desactivada en la BIOS
+O Hyper-V registrou evento 42: recursos que dependem de virtualização (WSL2, máquinas virtuais, segurança) falham até ligar SVM/VT-x.	Hyper-V registró el evento 42: funciones como WSL2 o máquinas virtuales fallan hasta activar SVM/VT-x.
+Evento `Microsoft-Windows-Hyper-V-Hypervisor` ID 42 recente no log System.	Evento reciente `Microsoft-Windows-Hyper-V-Hypervisor` ID 42 en el registro Sistema.
+Integridade da Memória (HVCI) ativa	Integridad de memoria (HVCI) activa
+Proteção contra drivers maliciosos ligada (custo típico de ~2% em 4K a ~6% em jogos limitados por CPU). O Prisma nunca desliga automaticamente.	Protección contra controladores maliciosos activa (~2% en 4K a ~6% en juegos limitados por CPU). Prisma nunca la desactiva automáticamente.
+Consultar Isolamento de Núcleo (HVCI)	Revisar Aislamiento de núcleo (HVCI)
+Informativo: desligar HVCI reduz a proteção contra drivers maliciosos; mantenha ligado salvo necessidade específica.	Informativo: desactivar HVCI reduce la protección contra controladores maliciosos; mantenlo activo salvo necesidad.
+Abra Segurança do Windows > Segurança do dispositivo > Isolamento de núcleo para revisar a configuração.	Abre Seguridad de Windows > Seguridad del dispositivo > Aislamiento de núcleo para revisar el ajuste.
+Abrir Isolamento de Núcleo	Abrir Aislamiento de núcleo
+WHEA-Logger (erros de hardware): {} eventos em 30 dias.	WHEA-Logger (errores de hardware): {} eventos en 30 días.
+Kernel-Power 41 (reinício inesperado / perda de energia): {} vezes em 30 dias.	Kernel-Power 41 (reinicio inesperado / corte de energía): {} veces en 30 días.
+Dumps gravados: {} em Minidump · {} em LiveKernelReports\WATCHDOG.	Volcados guardados: {} en Minidump · {} en LiveKernelReports\WATCHDOG.
+Erros de hardware (WHEA) ou telas azuis (BSOD) recentes	Errores de hardware (WHEA) o pantallas azules (BSOD) recientes
+Foram encontrados registros de erro de hardware ou travamento fatal do kernel nos últimos 30 dias.	Se encontraron registros de error de hardware o fallo fatal del kernel en los últimos 30 días.
+Investigar memória e logs de falha	Investigar memoria y registros de fallos
+Sem alterações automáticas: o teste de memória reinicia o PC para validar a RAM antes do Windows subir.	Sin cambios automáticos: la prueba de memoria reinicia el PC para validar la RAM antes de iniciar Windows.
+Rode o Diagnóstico de Memória do Windows para descartar erros de RAM/XMP.	Ejecuta el Diagnóstico de memoria de Windows para descartar errores de RAM/XMP.
+Testar memória no Prisma	Probar memoria en Prisma
+Inspecione os detalhes completos dos eventos WHEA/BugCheck no Visualizador de Eventos.	Revisa los detalles completos de WHEA/BugCheck en el Visor de eventos.
+Abrir Visualizador de Eventos	Abrir Visor de eventos
+Vida útil restante estimada do SSD (SMART): {}%.	Vida útil restante estimada del SSD (SMART): {}%.
+Temperatura lida do disco (SMART): {} °C.	Temperatura medida del disco (SMART): {} °C.
+Bit 'dirty' (sistema de arquivos marcado para verificação) em: {}.	Bit 'dirty' activo (sistema de archivos marcado para revisión) en: {}.
+`disk` ID 7 (setores ruins): {} eventos em 30 dias.	`disk` ID 7 (sectores dañados): {} eventos en 30 días.
+Reset de controladora (ID 129): {} eventos em 30 dias.	Reinicio de controladora (ID 129): {} eventos en 30 días.
+NTFS ID 55 (estrutura corrompida): {} eventos em 30 dias.	NTFS ID 55 (estructura dañada): {} eventos en 30 días.
+Storage-ClassPnP (500/502/505): {} retentativas/falhas em 30 dias.	Storage-ClassPnP (500/502/505): {} reintentos/fallos en 30 días.
+Disco {} ({}) em estado crítico — copie seus dados primeiro	Disco {} ({}) en estado crítico — respalda tus datos primero
+Alerta preventivo de saúde em {} ({})	Alerta preventiva de salud en {} ({})
+O disco apresenta falha física ativa. Nunca rode `chkdsk /r` nele: faça backup resiliente primeiro e depois coloque em Offline / substitua.	El disco presenta fallo físico activo. Nunca ejecutes `chkdsk /r`: haz respaldo resiliente primero y luego ponlo Offline o reemplázalo.
+Há setores instáveis, desgaste avançado ou erros de E/S registrados. Faça backup preventivo antes que o quadro piore.	Se registraron sectores inestables, desgaste avanzado o errores de E/S. Haz copia preventiva antes de que empeore.
+Travamento de E/S > 30 s detectado em `{}`	Bloqueo de E/S > 30 s detectado en `{}`
+O NTFS registrou operação de disco travada por dezenas de segundos (ID 147).	NTFS registró una operación de disco bloqueada durante decenas de segundos (ID 147).
+Volume C:: {} livres de {} ({}%).	Volumen C:: {} libres de {} ({}%).
+Volsnap (IDs 6/15/36 — falha por falta de espaço de sombra): {} eventos em 30 dias.	Volsnap (IDs 6/15/36 — error por falta de espacio sombra): {} eventos en 30 días.
+Pasta `C:\Windows.old` presente (pode ser removida pela Limpeza de Disco do Windows se não precisar reverter versão).	Existe `C:\Windows.old` (puede borrarse con el Liberador de espacio si no necesitas revertir versión).
+Espaço livre baixo no disco do Windows C: ({})	Poco espacio libre en el disco de Windows C: ({})
+SSDs com pouco espaço livre perdem o cache SLC e causam travamentos severos em gravações, atualizações e memória virtual.	Los SSD con poco espacio pierden caché SLC y causan tirones graves al escribir, actualizar o paginar.
+Caches seguros acumulados ({} · {} pastas órfãs em %TEMP%)	Cachés seguras acumuladas ({} · {} carpetas huérfanas en %TEMP%)
+Caches temporários de desenvolvimento/shaders, instaladores antigos do NVIDIA App e pastas órfãs podem ser limpos sem afetar dados pessoais nem DLSS/NGX.	Las cachés temporales, instaladores antiguos de NVIDIA App y carpetas huérfanas pueden limpiarse sin afectar datos personales ni DLSS/NGX.
+TRIM desativado com SSD instalado	TRIM desactivado con un SSD instalado
+Sem TRIM, o SSD perde velocidade de escrita progressivamente e sofre maior desgaste.	Sin TRIM, el SSD pierde velocidad de escritura progresivamente y sufre mayor desgaste.
+Reativar TRIM (DisableDeleteNotify = 0)	Reactivar TRIM (DisableDeleteNotify = 0)
+Define DisableDeleteNotify/NtfsDisableDeleteNotify = 0 e ativa o TRIM em tempo real via fsutil.	Configura DisableDeleteNotify/NtfsDisableDeleteNotify = 0 y activa TRIM en vivo vía fsutil.
+Comportamento padrão recomendado pelo Windows para qualquer SSD moderno; reversível no Diário.	Comportamiento predeterminado recomendado por Windows para cualquier SSD moderno; reversible en el Diario.
+Desligamento lento ({})	Apagado lento ({})
+Um aplicativo, serviço ou disco virtual (VHDMP) atrasou a fase de encerramento do Windows.	Una aplicación, servicio o disco virtual (VHDMP) retrasó el apagado de Windows.
+Duração medida do boot: {}.	Duración medida del arranque: {}.
+O canal `Diagnostics-Performance` listou drivers/serviços que atrasaram a inicialização.	El canal `Diagnostics-Performance` listó controladores/servicios que retrasaron el arranque.
+O boot ultrapassou 45 s sem um driver isolado registrado em `Diagnostics-Performance`; confira apps de inicialização e volumes externos.	El arranque superó 45 s sin un controlador aislado en `Diagnostics-Performance`; revisa apps de inicio y discos externos.
+Rode o diagnóstico como Administrador para incluir o canal `Diagnostics-Performance` com detalhe por driver.	Ejecuta el diagnóstico como Administrador para incluir `Diagnostics-Performance` con detalle por controlador.
+Último boot acima de 45 s ({})	Último arranque superior a 45 s ({})
+Kernel NonPaged Pool elevado ({})	Kernel NonPaged Pool elevado ({})
+Drivers de kernel estão retendo memória física não paginável (frequentemente amplificado por varredura de antivírus em pastas de build/jogos).	Los controladores del kernel retienen demasiada RAM no paginable (a menudo por análisis del antivirus en carpetas de compilación/juegos).
+Soma dos top 3 processos está bem abaixo do teto de commit — indica acúmulo distribuído em kernel pool ou uptime longo.	La suma de los 3 procesos principales está muy debajo del límite de commit — indica crecimiento en kernel pool o mucho tiempo encendido.
+Esgotamento recorrente de memória virtual (Commit Limit)	Agotamiento recurrente de memoria virtual (Commit Limit)
+O Windows atingiu o teto de memória virtual repetidas vezes, causando fechamento súbito de jogos e aplicativos.	Windows alcanzó varias veces el límite de memoria virtual, cerrando juegos y programas de golpe.
+Arquivo de paginação (pagefile.sys) desligado	Archivo de paginación (pagefile.sys) desactivado
+Com o pagefile desligado, jogos e compilações fecham abruptamente ao atingir o teto de commit mesmo havendo RAM livre.	Sin pagefile, los juegos y compilaciones se cierran al llegar al límite de commit aunque quede RAM libre.
+Commit total ({}) quase igual à RAM física ({}).	Commit total ({}) casi igual a la RAM física ({}).
+Pagefile fixo ({} MB) estrangulando C:	Pagefile fijo ({} MB) saturando C:
+Há outra partição NTFS em SSD ({}:) com folga acima de 80 GB para abrigar o pagefile gerenciado pelo sistema.	Hay otra partición NTFS en SSD ({}:) con más de 80 GB libres para alojar el pagefile administrado por el sistema.
+Vazamento crítico de objetos GDI/USER em `{}`	Fuga crítica de objetos GDI/USER en `{}`
+O teto do Windows é 10.000 objetos por processo — ao encostar no limite, menus ficam pretos e o app trava.	El límite de Windows es 10.000 objetos por proceso — al acercarse, los menús se vuelven negros y la app se congela.
+Possível vazamento de Handles em `{}` ({} handles)	Posible fuga de handles en `{}` ({} handles)
+Número incomum de handles abertos para um processo de usuário; reiniciar o aplicativo libera o consumo.	Número inusual de handles abiertos para un proceso de usuario; reiniciar la app libera el consumo.
+Driver Verifier esquecido ativo no Windows	Driver Verifier dejado activo en Windows
+O Driver Verifier força checagens pesadas em cada chamada de kernel, derrubando drasticamente o FPS e provocando BSODs.	Driver Verifier fuerza comprobaciones pesadas en cada llamada al kernel, desplomando FPS y causando BSOD.
+Desligar Driver Verifier (`verifier /reset`)	Desactivar Driver Verifier (`verifier /reset`)
+Limpa as chaves VerifyDrivers/VerifyDriverLevel via `verifier /reset`.	Limpia las claves VerifyDrivers/VerifyDriverLevel mediante `verifier /reset`.
+Desativa apenas o modo de depuração do Driver Verifier e requer reinício para surtir efeito.	Desactiva solo el modo de depuración de Driver Verifier y requiere reinicio.
+Religar MPO do DWM (padrão)	Reactivar MPO de DWM (predeterminado)
+Desligar MPO temporariamente para teste	Desactivar MPO temporalmente para pruebas
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (5 = desligado, ausente = padrão).	Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (5 = desactivado, ausente = predeterminado).
+Pede reinício. Desligar MPO pode eliminar engasgos/telas pretas em HDMI 2.1/VRR e pode ser revertido no Diário.	Requiere reinicio. Desactivar MPO puede evitar tirones o pantallas negras en HDMI 2.1/VRR y es reversible en el Diario.
+Desligar HAGS (agendamento de GPU por hardware) para teste	Desactivar HAGS (programación de GPU por hardware) para pruebas
+Religar HAGS (agendamento de GPU por hardware)	Reactivar HAGS (programación de GPU por hardware)
+Alterna `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode` (2 = ligado, 1 = desligado).	Alterna `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode` (2 = activado, 1 = desactivado).
+Pede reinício. Frame Generation (DLSS 3/4) exige HAGS ligado; útil para testar travamentos TDR/stutter e reversível no Diário.	Requiere reinicio. Frame Generation (DLSS 3/4) requiere HAGS activo; útil para probar fallos TDR/tirones y reversible en el Diario.
+Erros de driver de vídeo / TDR detectados	Errores de controlador de vídeo / TDR detectados
+O driver gráfico sofreu reinicializações ou falhas recentes. Em telas HDMI 2.1/VRR, teste Win+Ctrl+Shift+B quando engasgar e avalie MPO/HAGS/DDU.	El controlador gráfico sufrió reinicios o fallos recientes. En pantallas HDMI 2.1/VRR prueba Win+Ctrl+Shift+B y evalúa MPO/HAGS/DDU.
+Monitor capaz de {} Hz rodando em {} Hz	Monitor capaz de {} Hz funcionando a {} Hz
+A taxa de atualização está limitada a 60 Hz na resolução atual.	La frecuencia de actualización está limitada a 60 Hz en la resolución actual.
+Ajustar taxa de atualização no Windows	Ajustar frecuencia de actualización en Windows
+Sem risco: o Windows reverte automaticamente em 15 segundos se a tela não suportar o modo.	Sin riesgo: Windows revierte automáticamente tras 15 s si la pantalla no admite el modo.
+Abra Configurações > Sistema > Tela > Tela avançada e troque de {} Hz para {} Hz.	Abre Configuración > Sistema > Pantalla > Pantalla avanzada y cambia de {} Hz a {} Hz.
+GPU presa em P0 em repouso ({} W no perfil global)	GPU fija en P0 en reposo ({} W por perfil global)
+O perfil global NVIDIA está em 'Preferir desempenho máximo', impedindo a placa de baixar clocks e consumo na área de trabalho.	El perfil global de NVIDIA está en 'Preferir máximo rendimiento', impidiendo bajar frecuencias y consumo en el escritorio.
+Voltar energia global da NVIDIA para Padrão	Restaurar energía global de NVIDIA a Predeterminado
+Remove o override global `0x1057EB71` (mantendo seus perfis por jogo intactos).	Elimina el ajuste global `0x1057EB71` (manteniendo tus perfiles por juego intactos).
+Sem risco: a GPU sobe normalmente para P0 ao abrir jogos e economiza energia/temperatura no desktop.	Sin riesgo: la GPU sube normalmente a P0 al jugar y ahorra energía y calor en el escritorio.
+Remover camada Vulkan inexistente ({})	Eliminar capa Vulkan inexistente ({})
+Apaga a entrada órfã em {}\{}.	Elimina la entrada huérfana en {}\{}.
+O arquivo .json já não existe no disco; remover evita atrasos na inicialização de jogos Vulkan.	El archivo .json ya no existe en disco; quitarlo evita retrasos al iniciar juegos Vulkan.
+{} camada(s) Vulkan apontando para arquivo inexistente	{} capa(s) Vulkan apuntando a archivos inexistentes
+Restos de ferramentas desinstaladas no registro do Vulkan podem atrasar ou derrubar jogos Vulkan.	Restos de herramientas desinstaladas en el registro Vulkan pueden ralentizar o cerrar juegos Vulkan.
+Camada implícita de profiler/overlay Vulkan ativa globalmente	Capa implícita de perfilador/overlay Vulkan activa globalmente
+Camadas como Nsight, RenderDoc ou Overwolf injetam em todo app Vulkan e podem causar stutter ou conflito com anti-cheat.	Capas como Nsight, RenderDoc u Overwolf se inyectan en cada app Vulkan y pueden causar tirones o conflictos con anti-cheat.
+{} overlays/hooks ativos ao mesmo tempo	{} overlays/hooks activos a la vez
+Vários hooks de tela simultâneos aumentam risco de microstutter e crash em jogos DirectX/Vulkan.	Varios hooks simultáneos aumentan el riesgo de microstutter y cierres en juegos DirectX/Vulkan.
+{} dispositivo(s) com falha PnP no Gerenciador de Dispositivos	{} dispositivo(s) con fallo PnP en el Administrador de dispositivos
+Dispositivos com erro de inicialização ou driver ausente podem causar timeouts no boot e instabilidade USB/PCIe.	Dispositivos con error de inicio o sin controlador pueden causar retrasos en el arranque e inestabilidad USB/PCIe.
+Inspecionar dispositivos com falha PnP	Inspeccionar dispositivos con fallo PnP
+Somente leitura até você reinstalar ou atualizar o driver do dispositivo listado.	Solo lectura hasta que reinstales o actualices el controlador del dispositivo indicado.
+Consulte a lista detalhada de dispositivos com problema na ferramenta Drivers do Prisma.	Consulta la lista detallada de dispositivos con error en la herramienta Drivers de Prisma.
+Abrir Drivers com problema	Abrir Controladores con problema
+Se necessário, atualize ou desinstale o dispositivo defeituoso pelo Gerenciador de Dispositivos.	Si hace falta, actualiza o desinstala el dispositivo con fallo en el Administrador de dispositivos.
+Abrir Gerenciador de Dispositivos	Abrir Administrador de dispositivos
+Desativar driver legado `{}`	Desactivar controlador antiguo `{}`
+Define Start = 4 (Desativado) no serviço de driver `{}`.	Establece Start = 4 (Desactivado) en el servicio de controlador `{}`.
+ALTO IMPACTO: o periférico ou aplicativo antigo que depende deste driver deixará de funcionar até reverter no Diário.	ALTO IMPACTO: el periférico o app antigua que dependa de este controlador dejará de funcionar hasta revertir en el Diario.
+Drivers de kernel legados, duplicados ou filtros USB detectados	Controladores de kernel antiguos, duplicados o filtros USB detectados
+Drivers antigos de terceiros em modo kernel costumam quebrar HVCI, causar BSODs ou conflitar com dispositivos virtuais.	Los controladores antiguos de terceros suelen romper HVCI, causar BSOD o chocar con dispositivos virtuales.
+Baixar pacotes oficiais de driver	Descargar paquetes oficiales de controladores
+Baixe sempre apenas do portal oficial do fabricante; evite instaladores de terceiros.	Descarga siempre solo desde el portal oficial del fabricante; evita instaladores de terceros.
+Copie os portais oficiais abaixo e instale a versão mais recente para o seu modelo:	Copia los portales oficiales abajo e instala la versión más reciente para tu modelo:
+{} driver(s) principais defasados (Chipset/Rede/GPU)	{} controlador(es) principales desactualizados (Chipset/Red/GPU)
+Atualizar pelos pacotes oficiais do fabricante corrige travamentos de energia, USB e desempenho.	Actualizar con paquetes oficiales del fabricante corrige fallos de energía, USB y rendimiento.
+Latência DPC/Interrupções elevada (DPC {}% · ISR {}%)	Latencia DPC/Interrupciones alta (DPC {}% · ISR {}%)
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio e stutter global.	Un controlador de kernel consume demasiado tiempo de CPU en interrupciones — causa típica de chasquidos de audio y tirones.
+Desativar economia agressiva (EEE/Green) em {}	Desactivar ahorro agresivo (EEE/Green) en {}
+Define {} como 0 na chave de classe Net\{}.	Establece {} en 0 en la clave de clase Net\{}.
+Pede reinício ou reconexão da rede. Pode aumentar ligeiramente o consumo da placa de rede em repouso; reversível no Diário.	Requiere reinicio o reconexión de red. Puede aumentar levemente el consumo en reposo; reversible en el Diario.
+Placa de rede com economia agressiva (EEE / Green Ethernet) em desktop	Tarjeta de red con ahorro agresivo (EEE / Green Ethernet) en escritorio
+Em desktops ligados na tomada, EEE/PowerSaving pode introduzir micro-quedas ou picos de ping.	En PCs de escritorio, EEE/PowerSaving puede causar microcortes o picos de ping.
+Falhas repetidas de USB ou Bluetooth ({} em 30 dias)	Fallos repetidos de USB o Bluetooth ({} en 30 días)
+Verifique a porta/hub USB, alimentação dos periféricos e a versão de Chipset/BIOS.	Revisa el puerto/hub USB, la alimentación de los periféricos y la versión de Chipset/BIOS.
+Desativar serviço em loop `{}`	Desactivar servicio en bucle `{}`
+Para e define o serviço `{}` como Desativado (reversível no Diário).	Detiene y desactiva el servicio `{}` (reversible en el Diario).
+A função associada ao serviço `{}` deixará de rodar até você reativar no Diário.	La función asociada a `{}` dejará de ejecutarse hasta reactivarla en el Diario.
+Service Control Manager 7009 (timeout aguardando resposta de serviço): {} eventos em 30 dias.	Service Control Manager 7009 (tiempo agotado de servicio): {} eventos en 30 días.
+Timeouts repetidos ao iniciar serviços ({} eventos SCM 7009)	Tiempos agotados repetidos al iniciar servicios ({} eventos SCM 7009)
+{} serviço(s) caindo em loop repetidamente	{} servicio(s) cayendo en bucle repetidamente
+Serviços quebrados consomem CPU e geram spam no Event Log a cada inicialização.	Los servicios rotos consumen CPU y saturan el visor de eventos en cada inicio.
+Aplicativos ou atualizações falhando repetidamente	Aplicaciones o actualizaciones fallando repetidamente
+Um executável está falhando em sequência (Application Error 1000), o shell reiniciou ou atualizações do Windows estão falhando.	Un ejecutable falla repetidamente (Application Error 1000), el shell se reinició o fallan las actualizaciones de Windows.
+Ver detalhes dos erros no Visualizador de Eventos	Ver detalles de errores en el Visor de eventos
+Somente leitura: inspecione o módulo com falha para decidir se atualiza ou reinstala o aplicativo.	Solo lectura: inspecciona el módulo con fallo para decidir si actualizas o reinstalas la app.
+Abra o Visualizador de Eventos > Logs do Windows > Aplicativo para ver o módulo exato da falha.	Abre Visor de eventos > Registros de Windows > Aplicación para ver el módulo exacto del fallo.
+Processador capado em {}% no plano `{}`	Procesador limitado al {}% en el plan `{}`
+O estado máximo do processador abaixo de 100% desliga o Turbo Boost e corta drasticamente o desempenho.	El estado máximo del procesador menor a 100% desactiva Turbo Boost y recorta mucho el rendimiento.
+Spin-down de HD mecânico ativo ({} min)	Apagado de disco mecánico activo ({} min)
+Desligar HDs mecânicos após inatividade provoca travamentos de 3–5 segundos toda vez que o Explorer ou um jogo precisa acordá-los.	Apagar discos mecánicos tras inactividad provoca pausas de 3–5 s cada vez que el Explorador o un juego los despierta.
+Suspensão seletiva USB ativa em desktop	Suspensión selectiva USB activa en escritorio
+Pode derrubar HDs externos USB, DACs de áudio e receptores sem fio durante o uso.	Puede desconectar discos USB externos, DACs de audio y receptores inalámbricos durante el uso.
+Economia de energia PCIe (ASPM) ativa em desktop	Ahorro de energía PCIe (ASPM) activo en escritorio
+Em desktops com GPU dedicada, ASPM pode induzir erros de link PCIe e engasgos ao acordar o barramento.	En equipos de escritorio con GPU dedicada, ASPM puede inducir errores PCIe y tirones al despertar el bus.
+Estado mínimo da CPU em 100% em plano de repouso	Estado mínimo de CPU al 100% en plan de reposo
+Mantém clocks e tensão altos mesmo com o PC parado, aumentando calor e ruído das ventoinhas.	Mantiene frecuencias y voltaje altos en reposo, aumentando calor y ruido de ventiladores.
+{} processo(s)/driver(s) impedindo o PC de entrar em suspensão	{} proceso(s)/controlador(es) impidiendo la suspensión del PC
+O comando `powercfg /requests` detectou bloqueios ativos impedindo a tela ou o sistema de descansar.	`powercfg /requests` detectó bloqueos activos que impiden que la pantalla o el equipo entren en reposo.
+Revisar energia e repouso no Prisma	Revisar energía y reposo en Prisma
+Somente leitura: feche o aplicativo listado ou ajuste o plano de energia.	Solo lectura: cierra la aplicación listada o ajusta el plan de energía.
+Abra a aba Energia do Prisma para conferir planos ativos e opções de suspensão.	Abre la pestaña Energía de Prisma para revisar los planes activos y opciones de suspensión.
+Abrir Energia no Prisma	Abrir Energía en Prisma
+`ClearPageFileAtShutdown` ligado (atrasa desligamento e desgasta SSD)	`ClearPageFileAtShutdown` activo (retrasa el apagado y desgasta el SSD)
+O Windows está zerando gigabytes inteiros do pagefile a cada desligamento.	Windows está poniendo a cero gigabytes del pagefile en cada apagado.
+Desligar ClearPageFileAtShutdown (= 0)	Desactivar ClearPageFileAtShutdown (= 0)
+Grava ClearPageFileAtShutdown = 0 (padrão do Windows).	Graba ClearPageFileAtShutdown = 0 (predeterminado de Windows).
+Comportamento padrão do Windows; apenas máquinas com exigência de conformidade forense mantêm zeragem no desligamento.	Comportamiento estándar de Windows; solo equipos con requisitos forenses mantienen el borrado al apagar.
+`WaitToKillServiceTimeout` alto ({} ms)	`WaitToKillServiceTimeout` alto ({} ms)
+Serviços que travam no encerramento seguram o desligamento por mais tempo do que o normal.	Los servicios que se bloquean retrasan el apagado más de lo normal.
+Inicialização Rápida ligada com {} dias de uptime e falhas de driver	Inicio rápido activo con {} días encendido y fallos de controlador
+Desligar o Windows com Fast Startup hiberna o kernel em vez de zerá-lo, preservando estados corrompidos de drivers.	Apagar con Inicio rápido hiberna el kernel en vez de reiniciarlo, conservando estados corruptos de controladores.
+Desligar Inicialização Rápida (HiberbootEnabled = 0)	Desactivar Inicio rápido (HiberbootEnabled = 0)
+Define `Power\HiberbootEnabled = 0` para que Desligar faça boot limpo do kernel.	Establece `Power\HiberbootEnabled = 0` para que Apagar haga un inicio limpio del kernel.
+Pede reinício. O boot após Desligar pode levar alguns segundos a mais, mas evita carregar estado corrompido de drivers.	Requiere reinicio. El arranque tras Apagar puede tardar unos segundos más, pero evita cargar controladores corruptos.
+O caminho do TrustedInstaller foi modificado, o que quebra Windows Update e reparos do sistema.	La ruta de TrustedInstaller fue modificada, rompiendo Windows Update y las reparaciones del sistema.
+Abrir reparo do Windows (DISM + SFC)	Abrir reparación de Windows (DISM + SFC)
+Abre a ferramenta Reparar o Windows (DISM + SFC) na página Ferramentas e inicia automaticamente se já estiver como Administrador.	Abre Reparar Windows (DISM + SFC) en Herramientas y comienza automáticamente si ya es Administrador.
+Leva de 10 a 30 minutos e usa o disco do sistema. Confirme que o disco do Windows está saudável antes.	Tarda de 10 a 30 minutos y usa el disco del sistema. Confirma antes que el disco de Windows está sano.
+Reinício pendente do Windows	Reinicio pendiente de Windows
+Há atualizações aguardando reinício — reinicie antes de aplicar ajustes ou avaliar reparos.	Hay actualizaciones esperando reinicio — reinicia antes de aplicar cambios o evaluar reparaciones.
+Chave RebootPending / RebootRequired ativa no registro.	Clave RebootPending / RebootRequired activa en el registro.
+Política AllowTelemetry = 0 em edição Windows Pro/Home (pode gerar avisos/bloqueios em recursos de diagnóstico).	Política AllowTelemetry = 0 en Windows Pro/Home (puede causar avisos o bloqueos en diagnóstico).
+{} pacotes em Appx\Deprovisioned (indício de debloater externo prévio).	{} paquetes en Appx\Deprovisioned (indicio de debloater externo previo).
+Ajustes manuais / políticas fora do padrão detectados no Windows	Ajustes manuales / políticas fuera de estándar detectados en Windows
+Informativo: chaves modificadas por scripts externos podem alterar o escalonador de CPU ou recursos da Loja/Windows Update.	Informativo: claves modificadas por scripts externos pueden afectar al planificador de CPU o a Store/Windows Update.
+Abra o Prisma como Administrador para iniciar DISM + SFC direto em Ferramentas.	Abre Prisma como Administrador para iniciar DISM + SFC directo en Herramientas.
+Aviso da última execução	Aviso de la última ejecución
+Top Kernel Pool na amostra	Top Kernel Pool en la muestra
+Top processos na amostra	Top procesos en la muestra
+Desligar economia PCIe (ASPM) no plano AC	Desactivar ahorro PCIe (ASPM) en el plan AC
+Define Gerenciamento de Energia do Estado de Link PCI Express = Desligado (0) no plano ativo.	Configura Administración de energía del estado de vínculo PCI Express = Desactivado (0) en el plan activo.
+Restaurar estado máximo do processador para 100%	Restaurar estado máximo del procesador al 100%
+Define PROCTHROTTLEMAX = 100% no plano de energia AC ativo.	Establece PROCTHROTTLEMAX = 100% en el plan AC activo.
+Desligar spin-down de HDs (DISKIDLE = 0)	Desactivar apagado de HDD (DISKIDLE = 0)
+Define 'Desligar disco rígido após' = Nunca (0) no plano AC ativo.	Establece 'Apagar disco duro tras' = Nunca (0) en el plan AC activo.
+Desligar Suspensão Seletiva USB (AC)	Desactivar Suspensión selectiva USB (AC)
+Define USB_SUSP = 0 (Desativado) no plano de energia ativo.	Establece USB_SUSP = 0 (Desactivado) en el plan de energía activo.
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0).	Establece Administración de energía PCIe = Desactivado (0).
+Reduzir estado mínimo da CPU para 5% no plano de repouso	Bajar estado mínimo de CPU al 5% en el plan de reposo
+Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Establece PROCTHROTTLEMIN = 5% en el plan AC activo.
+crítico	crítico
+Desfazer ({})	Deshacer ({})
