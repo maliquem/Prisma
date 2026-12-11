@@ -99,9 +99,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let rules_w = 300.0;
     let t = rect(x, by, w - rules_w - 12.0, bh);
     ui.card(t);
-    ui.title(rect(t.x + 16.0, t.y + 10.0, 300.0, 22.0), "Seus planos na tomada");
+    let has_prisma = app.plans.iter().any(|p| power::is_prisma(&p.name, power::NAME_REST))
+        && app.plans.iter().any(|p| power::is_prisma(&p.name, power::NAME_GAME));
+    let mk_w = 186.0;
+    let split = t.w < 720.0;
+    let stacked = t.w < 510.0;
+    ui.title(rect(t.x + 16.0, t.y + 10.0, if split { t.w - 32.0 } else { t.w - 522.0 }, 22.0), "Seus planos na tomada");
     let chosen = app.plans.iter().find(|p| p.id == app.pw_sel).map(|p| p.id.clone());
-    let (bx, by2) = (t.right() - 16.0, t.y + 8.0);
+    let bx = t.right() - 16.0;
+    let by2 = if stacked { t.y + 80.0 } else if split { t.y + 38.0 } else { t.y + 8.0 };
     if ui.button("pw-edit", rect(bx - 84.0, by2, 84.0, 36.0), "Editar", false) {
         match &chosen {
             Some(id) => app.open_plan(id),
@@ -117,19 +123,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if ui.button("pw-in", rect(bx - 284.0, by2, 92.0, 36.0), "Importar", false) {
         app.import_plan();
     }
-    let has_prisma = app.plans.iter().any(|p| power::is_prisma(&p.name, power::NAME_REST));
-    if !has_prisma && ui.button("mk", rect(bx - 462.0, by2, 170.0, 36.0), "Criar planos Prisma", true) {
-        let (rest, game) = power::ensure_prisma_plans();
-        if let Some(r) = rest {
-            app.cfg.plan_rest = r;
-        }
-        let _ = game;
-        app.cfg.save();
-        app.refresh_plans();
+    let mk_label = if has_prisma { "Refazer planos Prisma" } else { "Criar planos Prisma" };
+    let mk_rect = if stacked { rect(t.x + 16.0, t.y + 38.0, mk_w, 36.0) } else { rect(bx - 292.0 - mk_w, by2, mk_w, 36.0) };
+    if ui.button("mk", mk_rect, mk_label, !has_prisma) {
+        app.apply_prisma_plans(!has_prisma);
     }
     let cols = [("Mínimo", 70.0), ("EPP", 50.0), ("Boost", 104.0), ("Núcleos", 70.0)];
     let total: f32 = cols.iter().map(|c| c.1 + 8.0).sum();
-    let hy = t.y + 44.0;
+    let hy = if stacked { t.y + 124.0 } else if split { t.y + 82.0 } else { t.y + 52.0 };
     ui.label(rect(t.x + 40.0, hy, 200.0, 20.0), "Plano", MUTED);
     let mut cx = t.right() - 16.0 - total;
     for (n, cw) in &cols {

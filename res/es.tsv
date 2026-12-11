@@ -174,8 +174,14 @@ CPU acima de 35% por 20 s	CPU por encima del 35% durante 20 s
 Carga alta há {} min	Carga alta durante {} min
 Com jogo ou carga pesada	Con un juego o carga pesada
 Criar planos Prisma	Crear planes de Prisma
+Refazer planos Prisma	Rehacer planes Prisma
+Planos Prisma criados	Planes de Prisma creados
+Planos Prisma atualizados	Planes de Prisma actualizados
+O Windows não aplicou os planos	Windows no aplicó los planes
 Prisma Jogo	Prisma Juegos
 Prisma Repouso	Prisma Reposo
+Consumo, calor e ruído baixos no ocioso e em tarefas leves, mantendo resposta ágil.	Bajo consumo, calor y ruido en reposo y tareas ligeras, manteniendo una respuesta ágil.
+Desempenho máximo e baixa latência em jogos e tarefas pesadas, preservando o agendador do Windows.	Máximo rendimiento y baja latencia en juegos y cargas pesadas, preservando el programador de Windows.
 Em repouso	En reposo
 Energia	Energía
 GPU 3D acima de 40% por 5 s	GPU 3D por encima del 40% durante 5 s
