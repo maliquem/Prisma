@@ -163,18 +163,33 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if ui.button("mk", mk_rect, mk_label, !has_prisma) {
         app.apply_prisma_plans(!has_prisma);
     }
-    let cols = [("Mínimo", 70.0), ("EPP", 50.0), ("Boost", 104.0), ("Núcleos", 70.0)];
+    let all_cols = [("Mínimo", 70.0), ("EPP", 50.0), ("Boost", 104.0), ("Núcleos", 70.0)];
+    let mut col_n = all_cols.len();
+    while col_n > 1 {
+        let used: f32 = all_cols[..col_n].iter().map(|c| c.1 + 8.0).sum();
+        if t.w - 60.0 - used >= 150.0 {
+            break;
+        }
+        col_n -= 1;
+    }
+    let cols = &all_cols[..col_n];
     let total: f32 = cols.iter().map(|c| c.1 + 8.0).sum();
     let hy = if stacked { t.y + 124.0 } else if split { t.y + 82.0 } else { t.y + 52.0 };
-    ui.label(rect(t.x + 40.0, hy, 200.0, 20.0), "Plano", MUTED);
+    ui.label(rect(t.x + 40.0, hy, (t.w - total - 60.0).max(60.0), 20.0), "Plano", MUTED);
     let mut cx = t.right() - 16.0 - total;
-    for (n, cw) in &cols {
+    for (n, cw) in cols {
         ui.c.text(rect(cx, hy, *cw, 20.0), n, 12.0, MUTED, Align::Left, Weight::Regular);
         cx += cw + 8.0;
     }
     let bad_plan = |i: usize, min: u32| app.plans[i].id.starts_with("a1841308") && min >= 100;
     let warn = app.plan_values.iter().enumerate().any(|(i, v)| bad_plan(i, v.min as u32));
-    let list = rect(t.x + 8.0, hy + 24.0, t.w - 16.0, t.bottom() - hy - 24.0 - if warn { 34.0 } else { 8.0 });
+    let warn_msg = "Sua Economia de energia mantém a CPU em 100% mínimo, então quase não economiza.";
+    let warn_h = if warn {
+        measure(warn_msg, 12.5, Weight::Regular, Some((t.w - 32.0).max(120.0))).1.ceil().max(20.0) + 12.0
+    } else {
+        8.0
+    };
+    let list = rect(t.x + 8.0, hy + 24.0, t.w - 16.0, (t.bottom() - hy - 24.0 - warn_h).max(40.0));
     ui.begin_scroll("plans", list, app.plan_values.len() as f32 * 32.0);
     for (i, v) in app.plan_values.iter().enumerate() {
         let y = list.y + i as f32 * 32.0;
@@ -198,11 +213,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.c.circle(r.x + 18.0, y + 16.0, 5.5, dot_col.alpha(0.24));
             ui.c.circle(r.x + 18.0, y + 16.0, 3.5, dot_col);
         }
-        ui.c.text(rect(r.x + 32.0, y, r.w - total - 44.0, 32.0), &v.name, 14.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(r.x + 32.0, y, (r.w - total - 44.0).max(40.0), 32.0), &v.name, 14.0, TEXT, Align::Left, Weight::Regular);
         let bad = bad_plan(i, v.min as u32);
         let cells = [format!("{}%", v.min), v.epp.to_string(), power::boost_name(v.boost).to_string(), format!("{}%", v.park)];
         let mut cx = t.right() - 16.0 - total;
-        for (j, c) in cells.iter().enumerate() {
+        for (j, c) in cells[..cols.len()].iter().enumerate() {
             let color = if bad && j == 0 { WARN } else { TEXT };
             ui.c.text(rect(cx, y, cols[j].1, 32.0), c, 14.0, color, Align::Left, Weight::Regular);
             cx += cols[j].1 + 8.0;
@@ -219,8 +234,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         None => {}
     }
     if warn {
-        let msg = "Sua Economia de energia mantém a CPU em 100% mínimo, então quase não economiza.";
-        ui.c.text(rect(t.x + 16.0, t.bottom() - 28.0, t.w - 32.0, 20.0), msg, 13.0, WARN, Align::Left, Weight::Regular);
+        ui.c.text_wrap(rect(t.x + 16.0, t.bottom() - warn_h + 4.0, t.w - 32.0, warn_h - 4.0), warn_msg, 12.5, WARN, Weight::Regular);
     }
 
     let rr = rect(t.right() + 12.0, by, rules_w, bh);
