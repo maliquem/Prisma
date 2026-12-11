@@ -3,10 +3,12 @@
 
 use super::picker::{self, Target};
 use super::*;
+use crate::sys::diag::{self, fixes::BatchResult, AutoFix, FixOp, RiskTier};
 use crate::sys::drs::{self, Profile, Snapshot, Value};
 use crate::sys::nvset::{self, Kind, Setting};
+use crate::sys::shadercache::{self, NvDisplayReg, VRR_SPLIT_DEFAULT, VRR_SPLIT_LOWEST_LFC};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const ROW: f32 = 48.0;
 const CTL_W: f32 = 320.0;
@@ -19,6 +21,10 @@ struct State {
     tab: usize,
     /// Perfil e ids lidos, com o que o driver disse de cada um.
     snap: Option<(Profile, Vec<u32>, Snapshot)>,
+    /// Subchave de classe NVIDIA para leitura/gravação de `vrrFrameSplitBehavior`.
+    nv_reg: Option<Option<NvDisplayReg>>,
+    vrr_busy: bool,
+    vrr_slot: Option<Arc<Mutex<Option<BatchResult>>>>,
     backups: Vec<PathBuf>,
     restore: Option<PathBuf>,
 }
@@ -55,6 +61,38 @@ pub fn add_game(app: &mut App, exe: &str) {
 pub fn stale() {
     if let Some(st) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         st.snap = None;
+        st.nv_reg = None;
+    }
+}
+
+/// Recolhe o resultado assíncrono da gravação elevada de `vrrFrameSplitBehavior`.
+pub fn tick(app: &mut App) {
+    let mut done: Option<BatchResult> = None;
+    {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.as_mut() {
+            if st.vrr_busy {
+                let res = st
+                    .vrr_slot
+                    .as_ref()
+                    .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+                if let Some(res) = res {
+                    st.vrr_busy = false;
+                    st.vrr_slot = None;
+                    st.nv_reg = None;
+                    done = Some(res);
+                }
+            }
+        }
+    }
+    if let Some(res) = done {
+        app.diag.load_journal();
+        if let Some(err) = res.errors.first() {
+            app.toast.info(err);
+        } else if let Some(ok) = res.applied.first() {
+            app.toast.info(ok);
+        }
+        app.invalidate();
     }
 }
 
@@ -219,18 +257,57 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     ui.card(card);
     let group = nvset::GROUPS[st.tab.min(nvset::GROUPS.len() - 1)].1;
     let rows: Vec<&Setting> = shown(&who, group).collect();
+    if st.nv_reg.is_none() {
+        st.nv_reg = Some(shadercache::find_nvidia_display_reg());
+    }
+    let show_vrr = st.tab == 0 && who == Profile::Global && st.nv_reg.as_ref().and_then(|o| o.as_ref()).is_some();
+    let total_rows = rows.len() + usize::from(show_vrr);
     let mut change = None;
+    let mut vrr_change: Option<bool> = None;
     let inner = rect(card.x, card.y + 6.0, card.w, card.h - 12.0);
     #[cfg(debug_assertions)]
     if std::env::var("PRISMA_TEST_BOTTOM").is_ok_and(|v| v == "1") {
         ui.stick_bottom("nv-list");
     }
-    ui.begin_scroll("nv-list", inner, rows.len() as f32 * ROW);
+    ui.begin_scroll("nv-list", inner, total_rows as f32 * ROW);
     for (i, s) in rows.iter().enumerate() {
         let v = st.snap.as_ref().and_then(|(_, ids, snap)| ids.iter().position(|id| *id == s.id).and_then(|k| snap.values[k]));
         let r = rect(inner.x, inner.y + i as f32 * ROW, inner.w, ROW);
         if let Some(c) = row(ui, s, v, r) {
             change = Some((s.id, c));
+        }
+    }
+    if show_vrr {
+        if let Some(reg_info) = st.nv_reg.as_ref().and_then(|o| o.as_ref()) {
+            let r = rect(inner.x, inner.y + rows.len() as f32 * ROW, inner.w, ROW);
+            let cur = reg_info.vrr_frame_split;
+            let custom = cur.is_some_and(|v| v != VRR_SPLIT_DEFAULT);
+            if custom {
+                ui.c.round(rect(r.x + 14.0, r.y + r.h / 2.0 - 4.0, 8.0, 8.0), 4.0, ACCENT);
+            }
+            let name = rect(r.x + 30.0, r.y, r.w - CTL_W - 56.0, r.h);
+            ui.c.text_fit(name, "Multiplicador LFC do G-SYNC (OLED/VRR)", 14.0, TEXT, Align::Left, Weight::Regular);
+            ui.tip(
+                name,
+                "Controla quando o LFC dobra quadros no G-SYNC (vrrFrameSplitBehavior). Menor multiplicador reduz cintilação em OLED perto de 60 FPS. Pede administrador e reinício; reversível no Diário do Diagnóstico.",
+            );
+            let ctl = rect(r.right() - CTL_W - 14.0, r.y + 6.0, CTL_W, r.h - 12.0);
+            let mut opts = vec![
+                "Padrão (NVIDIA)".to_string(),
+                "Menor multiplicador LFC (anti-cintilação)".to_string(),
+            ];
+            let mut sel = match cur {
+                None | Some(VRR_SPLIT_DEFAULT) => 0,
+                Some(VRR_SPLIT_LOWEST_LFC) => 1,
+                Some(other) => {
+                    opts.push(format!("0x{other:08X}"));
+                    2
+                }
+            };
+            let before = sel;
+            if ui.select("nv-vrr-split", ctl, &opts, &mut sel) && sel != before && sel <= 1 {
+                vrr_change = Some(sel == 1);
+            }
         }
     }
     ui.end_scroll();
@@ -239,6 +316,35 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
         st.who = sel;
         st.snap = None;
         ui.s.needs_redraw = true;
+    }
+
+    if let Some(lowest_mult) = vrr_change {
+        if st.vrr_busy {
+            app.toast.info("Aguardando permissão de administrador…");
+        } else if let Some(subkey) = st.nv_reg.as_ref().and_then(|o| o.as_ref()).map(|r| r.subkey.clone()) {
+            let fix = AutoFix {
+                id: "nv-vrr-split".into(),
+                title: if lowest_mult {
+                    crate::i18n::tr("Usar Menor multiplicador LFC (`vrrFrameSplitBehavior = 0x80010055`)").into_owned()
+                } else {
+                    crate::i18n::tr("Restaurar multiplicador LFC padrão da NVIDIA").into_owned()
+                },
+                what_changes: crate::i18n::tr("Altera `vrrFrameSplitBehavior` na chave de vídeo NVIDIA (reversível no Diário).").into_owned(),
+                tier: RiskTier::S2,
+                needs_admin: true,
+                needs_reboot: true,
+                reversible: true,
+                risk_warning: crate::i18n::tr("Pede administrador e reinício do PC; reversível em 1 clique no Diário do Diagnóstico.").into_owned(),
+                op: FixOp::SetNvidiaVrrFrameSplit { reg_subkey: subkey, lowest_mult },
+            };
+            let slot = Arc::new(Mutex::new(None));
+            st.vrr_busy = true;
+            st.vrr_slot = Some(slot.clone());
+            let _ = std::thread::Builder::new().name("nv-vrr-split".into()).spawn(move || {
+                let res = diag::fixes::apply_selected(&[fix]);
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+        }
     }
 
     if let Some((id, value)) = change {

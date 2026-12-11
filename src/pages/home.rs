@@ -244,10 +244,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let card_w = (w - 24.0) / 3.0;
     let fallbacks: Vec<(Page, &str, &str, Color)> = [
+        (Page::Meter, "Medidor", "FPS, Limitador 2.0, Reflex e Radar de engasgos.", ACCENT),
         (Page::Shaders, "Shaders", "Filtros CRT e nitidez em tempo real.", VIOLET),
         (Page::Diag, "Diagnóstico", "Varredura de discos, GPU, boot e memória.", OK),
-        (Page::Volume, "Som", "Volume por programa e equalizador 7.1.", ACCENT),
-        (Page::Updates, "Atualizações", "Veredito para driver NVIDIA e Windows.", WARN),
+        (Page::Nvidia, "Driver NVIDIA", "Cache de shaders, VRR LFC e perfis por jogo.", WARN),
     ]
     .into_iter()
     .filter(|(p, _, _, _)| shown(&app.cfg, *p))
@@ -265,6 +265,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.file_icon(&g.path, &g.exe, rect(r.x + 14.0, r.y + 14.0, 32.0, 32.0));
             ui.c.text_fit_raw(rect(r.x + 56.0, r.y + 12.0, r.w - 70.0, 20.0), &g.name, 14.0, TEXT, Align::Left, Weight::Semibold);
             ui.c.text_fit_raw(rect(r.x + 56.0, r.y + 32.0, r.w - 70.0, 16.0), &g.exe, 11.5, MUTED, Align::Left, Weight::Regular);
+            let mut tx = r.x + 14.0;
+            if let Some(info) = gm::info(&g.path, app.hub.0 as isize).filter(|i| i.engine != gm::EngineKind::Unknown) {
+                let eng = gm::engine_label(info.engine, info.engine_ver, false);
+                let tw = (measure_raw(&eng, 11.5, Weight::Semibold) + 18.0).max(28.0);
+                if tx + tw <= r.right() - 12.0 {
+                    tx += ui.badge_raw(tx, r.bottom() - 34.0, 22.0, &eng, VIOLET) + 5.0;
+                }
+            }
             let tags = [
                 (gm::METER, "Medidor", ACCENT),
                 (gm::HDR, "HDR", VIOLET),
@@ -274,7 +282,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 (gm::PAD, "Controle", ACCENT),
                 (gm::NVIDIA, "NVIDIA", OK),
             ];
-            let mut tx = r.x + 14.0;
             for (bit, label, col) in tags {
                 if g.funcs & bit == 0 {
                     continue;

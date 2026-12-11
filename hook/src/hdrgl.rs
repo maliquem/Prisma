@@ -5,6 +5,7 @@
 //! Janela sem HDR, MSAA no buffer do GL ou qualquer falha: o salto sai e o jogo segue como era.
 //! shortcut: uma janela por vez; um jogo que apresente em duas ao mesmo tempo fica trocando entre elas.
 
+use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
 
 use windows::core::*;
@@ -16,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, WindowFromDC, HDC};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::hdr::{self, INSIDE};
-use crate::{export, Ptr, VirtualProtect};
+use crate::{export, export_loaded, pace, Ptr, VirtualProtect};
 
 const READ_FRAMEBUFFER: u32 = 0x8CA8;
 const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
@@ -46,6 +47,7 @@ type CreateD3D11 = unsafe extern "system" fn(Ptr, u32, Ptr, u32, *const u32, u32
 extern "system" {
     fn FlushInstructionCache(process: Ptr, at: Ptr, size: usize) -> i32;
     fn GetCurrentProcess() -> Ptr;
+    fn VirtualAlloc(addr: Ptr, size: usize, alloc_type: u32, protect: u32) -> Ptr;
 }
 
 /// As funções do GL que o passe usa. As do GL 1.1 vêm do `opengl32.dll`; as outras, do driver.
@@ -159,6 +161,8 @@ unsafe impl Send for Window {}
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 /// O começo original do `wglSwapBuffers` e o endereço dele.
 static ORIGINAL: Mutex<Option<(usize, [u8; JUMP])>> = Mutex::new(None);
+/// Trampolim executável para chamar o `wglSwapBuffers` original mantendo o pacing ativo sem desengatar.
+static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 
 fn window() -> MutexGuard<'static, Option<Window>> {
     WINDOW.lock().unwrap_or_else(|e| e.into_inner())
@@ -439,7 +443,7 @@ unsafe fn give_up() -> usize {
 }
 
 unsafe extern "system" fn on_swap(hdc: HDC) -> BOOL {
-    if !INSIDE.get() {
+    if !INSIDE.get() && hdr::wanted() {
         match swap(hdc) {
             Ok(Some(sync)) => {
                 let chain = window().as_ref().map(|w| w.chain.clone());
@@ -452,6 +456,14 @@ unsafe extern "system" fn on_swap(hdc: HDC) -> BOOL {
             Ok(None) => {}
             Err(e) => hdr::note(e.code()),
         }
+    }
+    let tramp = TRAMPOLINE.load(Acquire);
+    if tramp != 0 {
+        let state = if INSIDE.get() { None } else { pace::before_simple_present() };
+        let old: Swap = std::mem::transmute(tramp);
+        let ok = old(hdc);
+        pace::after_simple_present(state);
+        return ok;
     }
     let at = give_up();
     if at == 0 {
@@ -469,10 +481,135 @@ fn jump(to: usize) -> [u8; JUMP] {
     b
 }
 
-/// O salto entra no começo do `wglSwapBuffers`. O `SwapBuffers` do GDI passa por ele.
-/// shortcut: sem trampolim: a troca original só volta tirando o salto de vez (`give_up`).
+/// Decodifica instruções seguras do prólogo x64 de `wglSwapBuffers` (>= 12 bytes),
+/// realocando `mov r64, [rip + disp32]` (`48 8B /r` mod=00 rm=101, usado no Win11 para `__security_cookie`)
+/// para carga absoluta de 64 bits. Recusa qualquer opcode desconhecido/overlay externo devolvendo `None`.
+fn build_trampoline_bytes(src: &[u8], orig_addr: usize) -> Option<Vec<u8>> {
+    let mut off = 0usize;
+    let mut out = Vec::with_capacity(48);
+    while off < JUMP {
+        let b0 = *src.get(off)?;
+        // push reg (50..57) ou nop (90)
+        if (0x50..=0x57).contains(&b0) || b0 == 0x90 {
+            out.push(b0);
+            off += 1;
+            continue;
+        }
+        // REX (40/41) + push reg (50..57)
+        if matches!(b0, 0x40 | 0x41) {
+            let b1 = *src.get(off + 1)?;
+            if (0x50..=0x57).contains(&b1) {
+                out.extend_from_slice(&[b0, b1]);
+                off += 2;
+                continue;
+            }
+            return None;
+        }
+        // xor r32, r32 (33 c0..ff)
+        if b0 == 0x33 {
+            let modrm = *src.get(off + 1)?;
+            if (modrm & 0xC0) == 0xC0 {
+                out.extend_from_slice(&[b0, modrm]);
+                off += 2;
+                continue;
+            }
+            return None;
+        }
+        // REX.W (48): sub rsp, imm8/imm32 | mov [rsp+disp8], r64 | mov r64, r64 | mov r64, [rip+disp32]
+        if b0 == 0x48 {
+            let b1 = *src.get(off + 1)?;
+            if b1 == 0x83 && *src.get(off + 2)? == 0xEC {
+                let imm = *src.get(off + 3)?;
+                out.extend_from_slice(&[0x48, 0x83, 0xEC, imm]);
+                off += 4;
+                continue;
+            }
+            if b1 == 0x81 && *src.get(off + 2)? == 0xEC {
+                out.extend_from_slice(src.get(off..off + 7)?);
+                off += 7;
+                continue;
+            }
+            if b1 == 0x89 {
+                let modrm = *src.get(off + 2)?;
+                let mode = modrm >> 6;
+                let rm = modrm & 7;
+                if mode == 3 {
+                    out.extend_from_slice(&[0x48, 0x89, modrm]);
+                    off += 3;
+                    continue;
+                }
+                if mode == 1 && rm == 4 {
+                    // mov [rsp + disp8], reg (sib=24)
+                    out.extend_from_slice(src.get(off..off + 5)?);
+                    off += 5;
+                    continue;
+                }
+                if mode == 2 && rm == 4 {
+                    // mov [rsp + disp32], reg
+                    out.extend_from_slice(src.get(off..off + 8)?);
+                    off += 8;
+                    continue;
+                }
+                return None;
+            }
+            if b1 == 0x8B {
+                let modrm = *src.get(off + 2)?;
+                let mode = modrm >> 6;
+                let reg = (modrm >> 3) & 7;
+                let rm = modrm & 7;
+                // mov r64, [rip + disp32] (reg != rsp, rbp)
+                if mode == 0 && rm == 5 && reg != 4 && reg != 5 {
+                    let disp = i32::from_le_bytes(src.get(off + 3..off + 7)?.try_into().ok()?);
+                    let next_rip = (orig_addr + off + 7) as i64;
+                    let target = next_rip.wrapping_add(disp as i64) as u64;
+                    // mov reg, imm64; mov reg, [reg]
+                    out.push(0x48);
+                    out.push(0xB8 + reg);
+                    out.extend_from_slice(&target.to_le_bytes());
+                    out.push(0x48);
+                    out.push(0x8B);
+                    out.push((reg << 3) | reg);
+                    off += 7;
+                    continue;
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    out.extend_from_slice(&jump(orig_addr + off));
+    Some(out)
+}
+
+unsafe fn alloc_trampoline(at: usize) -> usize {
+    let src = std::slice::from_raw_parts(at as *const u8, 24);
+    let Some(code) = build_trampoline_bytes(src, at) else { return 0 };
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    let mem = VirtualAlloc(std::ptr::null_mut(), 64, MEM_COMMIT_RESERVE, EXECUTE_READWRITE);
+    if mem.is_null() {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(code.as_ptr(), mem as *mut u8, code.len());
+    FlushInstructionCache(GetCurrentProcess(), mem, code.len());
+    mem as usize
+}
+
+/// O salto entra no começo do `wglSwapBuffers` (com trampolim realocado para pacing contínuo).
 pub unsafe fn install() -> bool {
     let at = export("opengl32.dll", b"wglSwapBuffers\0") as usize;
+    install_at(at)
+}
+
+/// Pacing em jogos OpenGL já abertos (somente se `opengl32.dll` já estiver carregada).
+pub unsafe fn install_pace_if_loaded() -> bool {
+    let at = export_loaded("opengl32.dll", b"wglSwapBuffers\0") as usize;
+    if at == 0 {
+        return false;
+    }
+    install_at(at)
+}
+
+unsafe fn install_at(at: usize) -> bool {
     if at == 0 {
         return false;
     }
@@ -480,6 +617,12 @@ pub unsafe fn install() -> bool {
     if original.is_some() {
         return true;
     }
+    let tramp = alloc_trampoline(at);
+    // Sem HDR e sem trampolim seguro (ex.: outro overlay já desviou), não arrisca quebrar o jogo.
+    if tramp == 0 && !hdr::wanted() {
+        return false;
+    }
+    TRAMPOLINE.store(tramp, Release);
     let mut bytes = [0u8; JUMP];
     std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), JUMP);
     if !write(at, &jump(on_swap as *const () as usize)) {
@@ -506,5 +649,28 @@ mod tests {
         assert_eq!(sync_of(Some(1)), 1);
         assert_eq!(sync_of(Some(-1)), 1);
         assert_eq!(sync_of(Some(9)), 4);
+    }
+
+    #[test]
+    fn trampoline_relocates_win11_wgl_swap_buffers_prologue() {
+        // Bytes reais do opengl32.dll!wglSwapBuffers no Windows 11 x64:
+        // push rbp; push rdi; sub rsp, 0x58; mov rax, [rip + 0x000dbd1a]
+        let prologue = [
+            0x40, 0x55, 0x57, 0x48, 0x83, 0xec, 0x58,
+            0x48, 0x8b, 0x05, 0x1a, 0xbd, 0x0d, 0x00,
+            0x33, 0xff, 0x48, 0x89, 0xbc, 0x24, 0x88, 0x00, 0x00, 0x00,
+        ];
+        let base = 0x7FF8_0000_1000usize;
+        let code = build_trampoline_bytes(&prologue, base).expect("win11 prologue must decode");
+        // 7 bytes copiados + 13 bytes de carga absoluta (mov rax, abs; mov rax, [rax]) + 12 bytes jump = 32 bytes.
+        assert_eq!(code.len(), 32);
+        let expected_cookie = (base + 14 + 0x000d_bd1a) as u64;
+        assert_eq!(&code[7..9], &[0x48, 0xB8]);
+        assert_eq!(u64::from_le_bytes(code[9..17].try_into().unwrap()), expected_cookie);
+        assert_eq!(&code[17..20], &[0x48, 0x8B, 0x00]);
+        assert_eq!(u64::from_le_bytes(code[22..30].try_into().unwrap()), (base + 14) as u64);
+
+        // Desvio de overlay externo (E9 jmp rel32) é recusado com segurança.
+        assert!(build_trampoline_bytes(&[0xE9, 0x10, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90], base).is_none());
     }
 }

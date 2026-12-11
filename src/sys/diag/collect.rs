@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 
 use super::*;
-use crate::sys::{audit, cputemp, disks, drs, events, nvml, perf, power, powerplan, procs, reg::{self, Hive}};
+use crate::sys::{audit, cputemp, disks, drs, events, nvml, perf, power, powerplan, procs, reg::{self, Hive}, shadercache};
 
 const COLLECTOR_TIMEOUT: Duration = Duration::from_secs(5);
 const DAY_MS: u64 = 86_400_000;
@@ -432,16 +432,28 @@ fn collect_caches(deadline: Instant) -> CacheSnap {
     let prog_data = crate::sys::known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData);
     let win = crate::sys::windows_dir();
     let (user_temp_bytes, user_temp_orphan_dirs) = scan_user_temp_orphans(deadline);
+    let nv_dx = shadercache::scan_dir_stats(&shadercache::nv_dx_cache_dir(), 4_000, deadline);
+    let nv_gl = shadercache::scan_dir_stats(&shadercache::nv_gl_cache_dir(), 2_000, deadline);
+    let nv_legacy = shadercache::scan_dir_stats(&shadercache::nv_legacy_cache_dir(), 1_500, deadline);
+    let steam_sc = shadercache::scan_steam_shadercache(2_500, deadline);
     CacheSnap {
         user_temp_bytes,
         user_temp_orphan_dirs,
         pip_bytes: dir_size_bounded(&local_app.join("pip\\cache"), 2_000, deadline),
         npm_bytes: dir_size_bounded(&local_app.join("npm-cache"), 2_000, deadline),
-        d3ds_bytes: dir_size_bounded(&local_app.join("D3DSCache"), 1_500, deadline),
+        d3ds_bytes: dir_size_bounded(&shadercache::d3ds_cache_dir(), 1_500, deadline),
         nvidia_ota_bytes: dir_size_bounded(&prog_data.join("NVIDIA Corporation\\NVIDIA App\\UpdateFramework\\ota-artifacts"), 500, deadline),
         win_temp_bytes: dir_size_bounded(&win.join("Temp"), 1_000, deadline),
         wu_download_bytes: dir_size_bounded(&win.join("SoftwareDistribution\\Download"), 1_000, deadline),
         windows_old_present: win.with_file_name("Windows.old").is_dir(),
+        nv_dx_bytes: nv_dx.bytes,
+        nv_dx_files: nv_dx.files,
+        nv_dx_newest_s: nv_dx.newest_epoch_s,
+        nv_gl_bytes: nv_gl.bytes,
+        nv_gl_files: nv_gl.files,
+        nv_legacy_bytes: nv_legacy.bytes,
+        steam_shader_bytes: steam_sc.bytes,
+        steam_shader_files: steam_sc.files,
     }
 }
 
@@ -1034,9 +1046,18 @@ fn collect_edid_overrides() -> Vec<String> {
 
 fn collect_video() -> VideoSnap {
     let nvml_diag = nvml::Nvml::load().map(|n| n.diag_info());
-    let nv_global_pstate_pref = drs::snapshot(&drs::Profile::Global, &[drs::PREFERRED_PSTATE])
-        .and_then(|s| s.values.into_iter().next().flatten())
-        .map(|v| v.now);
+    let drs_snap = drs::snapshot(
+        &drs::Profile::Global,
+        &[drs::PREFERRED_PSTATE, drs::SHADER_CACHE_ON, drs::SHADER_CACHE_SIZE, drs::SHADER_PRECOMPILE],
+    );
+    let nv_drs_read = drs_snap.is_some();
+    let drs_val = |idx: usize| drs_snap.as_ref().and_then(|s| s.values.get(idx).copied().flatten());
+    let nv_global_pstate_pref = drs_val(0).map(|v| v.now);
+    let nv_shader_cache_on = drs_val(1).map(|v| v.now);
+    let nv_shader_cache_size = drs_val(2).map(|v| v.now);
+    let nv_shader_cache_size_mine = drs_val(2).is_some_and(|v| v.mine);
+    let nv_precompile_shaders = drs_val(3).map(|v| v.now);
+    let nv_reg = shadercache::find_nvidia_display_reg();
 
     let t30 = 30 * DAY_MS;
     let now_ms = now_epoch_ms();
@@ -1097,6 +1118,7 @@ fn collect_video() -> VideoSnap {
 
     let hags_on = reg::dword(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", "HwSchMode").map(|v| v == 2);
     let mpo_disabled = reg::dword(Hive::Machine, "SOFTWARE\\Microsoft\\Windows\\Dwm", "OverlayTestMode") == Some(5);
+    let mpo_min_fps_zero = reg::dword(Hive::Machine, "SOFTWARE\\Microsoft\\Windows\\Dwm", "OverlayMinFPS") == Some(0);
     let unsupported_modes_allowed = reg::dword(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", "UnsupportedMonitorModesAllowed");
     let dx_user_global_settings = reg::text(Hive::User, "Software\\Microsoft\\DirectX\\UserGpuPreferences", "DirectXUserGlobalSettings").unwrap_or_default();
     let dxgi_vram_bytes = unsafe {
@@ -1121,10 +1143,20 @@ fn collect_video() -> VideoSnap {
         edid_overrides: collect_edid_overrides(),
         hags_on,
         mpo_disabled,
+        mpo_min_fps_zero,
         unsupported_modes_allowed,
         dx_user_global_settings,
         vulkan_layers: collect_vulkan_layers(),
         active_overlays,
+        nv_drs_read,
+        nv_shader_cache_on,
+        nv_shader_cache_size,
+        nv_shader_cache_size_mine,
+        nv_precompile_shaders,
+        nv_display_subkey: nv_reg.as_ref().map_or_else(String::new, |r| r.subkey.clone()),
+        nv_driver_date: nv_reg.as_ref().map_or_else(String::new, |r| r.driver_date.clone()),
+        nv_driver_date_epoch_s: nv_reg.as_ref().and_then(|r| r.driver_date_epoch_s),
+        nv_vrr_frame_split: nv_reg.as_ref().and_then(|r| r.vrr_frame_split),
     }
 }
 
@@ -1463,21 +1495,34 @@ fn collect_power_requests() -> Vec<String> {
     active
 }
 
+/// True quando `SystemStartOptions` contém a opção de boot `USEPLATFORMCLOCK` ativa.
+pub(crate) fn has_useplatformclock(start_options: &str) -> bool {
+    start_options.split_whitespace().any(|tok| {
+        let up = tok.trim_start_matches('/').to_ascii_uppercase();
+        up == "USEPLATFORMCLOCK" || up == "USEPLATFORMCLOCK=YES" || up == "USEPLATFORMCLOCK=TRUE" || up == "USEPLATFORMCLOCK=1"
+    })
+}
+
 fn collect_power_and_windows(elevated: bool) -> (PowerPlanDiag, WindowsCfgSnap) {
     let mut pd = PowerPlanDiag {
         has_battery: powerplan::has_battery(),
         ..Default::default()
     };
+    let all_plans = power::list();
     if let Some(active_id) = power::active() {
         pd.active_guid = active_id.clone();
-        if let Some(plan) = power::list().into_iter().find(|p| p.id.eq_ignore_ascii_case(&active_id)) {
-            pd.active_name = plan.name;
+        if let Some(plan) = all_plans.iter().find(|p| p.id.eq_ignore_ascii_case(&active_id)) {
+            pd.active_name = plan.name.clone();
             pd.disk_idle_ac_sec = read_ac_idx(&plan.guid, &SUB_DISK, &SET_DISKIDLE);
             pd.usb_selective_suspend_ac = read_ac_idx(&plan.guid, &SUB_USB, &SET_USB_SUSP);
             pd.pcie_aspm_ac = read_ac_idx(&plan.guid, &SUB_PCIE, &SET_PCIE_ASPM);
             pd.proc_throttle_min_ac = read_ac_idx(&plan.guid, &SUB_PROC, &SET_PROC_MIN);
             pd.proc_throttle_max_ac = read_ac_idx(&plan.guid, &SUB_PROC, &SET_PROC_MAX);
         }
+    }
+    if let Some(game_plan) = all_plans.iter().find(|p| power::is_prisma(&p.name, power::NAME_GAME)) {
+        pd.prisma_game_guid = game_plan.id.clone();
+        pd.prisma_game_aspm_ac = read_ac_idx(&game_plan.guid, &SUB_PCIE, &SET_PCIE_ASPM);
     }
     if elevated {
         pd.power_requests = collect_power_requests();
@@ -1498,6 +1543,13 @@ fn collect_power_and_windows(elevated: bool) -> (PowerPlanDiag, WindowsCfgSnap) 
         .find_map(|k| reg::dword(Hive::Machine, k, "AllowTelemetry"))
         == Some(0);
     let deprovisioned_apps = reg::subkey_count(Hive::Machine, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Deprovisioned");
+    let dynamic_lighting_enabled = reg::dword(Hive::User, "Software\\Microsoft\\Lighting", "AmbientLightingEnabled");
+    let start_opts = reg::text(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control", "SystemStartOptions").unwrap_or_default();
+    let use_platform_clock = has_useplatformclock(&start_opts);
+    let mut qpf_hz = 0i64;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut qpf_hz);
+    }
 
     let wc = WindowsCfgSnap {
         build,
@@ -1510,6 +1562,9 @@ fn collect_power_and_windows(elevated: bool) -> (PowerPlanDiag, WindowsCfgSnap) 
         trusted_installer_ok,
         telemetry_zero_on_pro,
         deprovisioned_apps,
+        dynamic_lighting_enabled,
+        use_platform_clock,
+        qpf_hz,
     };
 
     (pd, wc)
@@ -1531,5 +1586,9 @@ mod tests {
         assert_eq!(parse_bugcheck_code("no hex here"), None);
         assert!(resolve_driver_path("\\??\\C:\\Drivers\\foo.sys").to_string_lossy().ends_with("foo.sys"));
         assert!(resolve_driver_path("System32\\drivers\\bar.sys").to_string_lossy().to_ascii_lowercase().contains("system32\\drivers\\bar.sys"));
+        assert!(has_useplatformclock(" NOEXECUTE=OPTIN USEPLATFORMCLOCK NOVGA "));
+        assert!(has_useplatformclock("/useplatformclock=yes"));
+        assert!(!has_useplatformclock("NOEXECUTE=OPTIN USEPLATFORMCLOCK=NO"));
+        assert!(!has_useplatformclock("FLIGHTSIGNING NOEXECUTE=OPTIN HYPERVISORLAUNCHTYPE=AUTO"));
     }
 }

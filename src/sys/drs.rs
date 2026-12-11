@@ -14,6 +14,11 @@ pub const DLSS_OVERRIDE: u32 = 0x10E4_1E01;
 /// Gerenciamento de energia: 1 é "Preferir desempenho máximo". Só para devolver a marca da 1.9.3
 /// (o driver lê o perfil quando o processo abre, então gravar com o Prisma aberto não valia).
 pub const PREFERRED_PSTATE: u32 = 0x1057_EB71;
+pub const SHADER_CACHE_ON: u32 = 0x0019_8FFF;
+pub const SHADER_CACHE_SIZE: u32 = 0x00AC_8497;
+pub const SHADER_PRECOMPILE: u32 = 0x00EA_D189;
+pub const SHADER_CACHE_10GB: u32 = 0x2800;
+pub const SHADER_CACHE_UNLIMITED: u32 = 0xFFFF_FFFF;
 
 const NAME_BYTES: usize = 4096;
 const SETTING_SIZE: usize = 0x3020;

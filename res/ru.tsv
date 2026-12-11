@@ -2739,7 +2739,6 @@ Remover a tela virtual?	Удалить виртуальный экран?
 O Prisma vai baixar o Virtual Display Driver (VirtualDrivers, programa livre de terceiros, assinado) e o NefCon, que instala o driver, das páginas oficiais deles no GitHub, e conferir os dois. O Windows pede permissão de administrador; o certificado do driver entra em Editores Confiáveis. A tela virtual só liga quando alguém conecta com ela escolhida em Monitor, e desliga ao sair. Para desfazer: este cartão, Remover.	Prisma скачает Virtual Display Driver (VirtualDrivers, свободная сторонняя программа, с подписью) и NefCon, который устанавливает драйвер, с их официальных страниц на GitHub и проверит оба. Windows запросит права администратора; сертификат драйвера попадёт в «Доверенные издатели». Виртуальный экран включается, только когда кто-то подключается с ним, выбранным в разделе «Монитор», и выключается при выходе. Чтобы отменить: эта карточка, «Удалить».
 Sai só o que o Prisma pôs: o driver, o certificado dele em Editores Confiáveis e a pasta C:\VirtualDisplayDriver. O que já estava no PC antes fica. O Windows pede permissão de administrador.	Будет удалено только то, что установил Prisma: драйвер, его сертификат в «Доверенных издателях» и папка C:\VirtualDisplayDriver. То, что уже было на ПК раньше, останется. Windows запросит права администратора.
 Instalada fora do Prisma; para remover, use o instalador dela.	Установлен не через Prisma; чтобы удалить, используйте его собственный установщик.
-o download falhou	загрузка не удалась
 não deu para abrir o que foi baixado	не удалось открыть скачанное
 Mandar meu microfone ao outro PC (se ele permitir)	Передать мой микрофон на другой ПК (если он разрешит)
 Lá, os programas ouvem a sua voz no microfone CABLE Output. O outro PC precisa do VB-CABLE e da permissão Microfone para este aparelho.	Там программы слышат ваш голос через микрофон CABLE Output. На другом ПК нужны VB-CABLE и разрешение «Микрофон» для этого устройства.
@@ -4002,7 +4001,6 @@ Capturar sintoma agora	Снять симптом сейчас
 Varredura determinística de hardware, discos, boot, memória, GPU e energia.	Детерминированная проверка железа, дисков, загрузки, памяти, GPU и питания.
 Varredura determinística de hardware, discos, boot, memória, GPU e energia (zero IA).	Детерминированная проверка железа, дисков, загрузки, памяти, GPU и питания (без ИИ).
 Fazer diagnóstico	Запустить диагностику
-Analisando…	Проверка…
 Como Admin	От админа
 Inclui SMART ao vivo dos discos e Diagnostics-Performance.	Включает живой SMART дисков и Diagnostics-Performance.
 Sintoma agora	Симптом сейчас
@@ -4097,7 +4095,6 @@ Conta Microsoft detectada: atualizar a BIOS reseta o TPM e pode exigir redefinir
 Conta local do Windows detectada (sem dependência de PIN Windows Hello na nuvem).	Обнаружена локальная учётная запись Windows.
 Abrir Cópia de disco com defeito	Открыть копирование с неисправного диска
 Abrir Gerenciamento de Disco	Открыть Управление дисками
-Reiniciar na BIOS	Перезагрузить в BIOS
 Reiniciar em Modo de Segurança	Перезагрузить в безопасный режим
 Abrir Tela do Windows	Открыть настройки дисплея
 Ver Discos e redes	Открыть Диски и сети
@@ -4404,7 +4401,6 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	Снизить мин.
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Задаёт PROCTHROTTLEMIN = 5% в активной схеме питания от сети.
 crítico	крит.
 Desfazer ({})	Отменить ({})
-
 Início	Главная
 Central do Prisma	Центр Prisma
 Central do Prisma com telemetria e ações rápidas.	Центр Prisma с телеметрией и быстрыми действиями.
@@ -4449,3 +4445,204 @@ Volume por programa e equalizador 7.1.	Громкость по программ�
 Veredito para driver NVIDIA e Windows.	Вердикт по драйверу NVIDIA и Windows.
 Carga / Jogo	Нагрузка / Игра
 por	в течение
+Engine: medindo…	Движок: определение…
+Engine: {}	Движок: {}
+Engine: não identificada	Движок: не определён
+Engine	Движок
+Flip direto (iFlip)	Прямой флип (iFlip)
+Flip direto (MPO)	Прямой флип (MPO)
+Flip exclusivo (FSE)	Эксклюзивный флип (FSE)
+Composto (Flip DWM)	Композитинг (DWM Flip)
+Composto (Cópia DWM)	Композитинг (DWM Copy)
+Modo desconhecido	Неизвестный режим
+Quedas de Flip direto: {}	Сбросы прямого флипа: {}
+Quedas de Flip direto	Сбросы прямого флипа
+Na tela	На экране
+Radar	Радар
+Radar de engasgos	Радар статтеров
+Pausas de carregamento (> 1,5 s)	Паузы загрузки (> 1,5 с)
+{} ({}% do tempo)	{} ({}% времени)
+{}x, pior {} ms, 1º em {} s	{}x, худший {} мс, первый на {} с
+Compilação de shaders / PSO	Компиляция шейдеров / PSO
+Streaming de cenário / disco	Стриминг мира / диск
+Pausa de memória do Unity (GC)	Пауза сборки мусора Unity (GC)
+Estouro de VRAM (troca pela PCIe)	Переполнение VRAM (обмен по PCIe)
+Queda de Flip direto (DWM)	Сброс прямого флипа (DWM)
+Fila da GPU saturada	Очередь рендера GPU переполнена
+Oscilação de clock sob limite	Колебание частоты под лимитом
+Limite térmico ou de energia da GPU	Троттлинг GPU по температуре/питанию
+Thread da CPU no limite	Упор в один поток ЦП
+Engasgo sem causa isolada	Статтер без явной причины
+Na Unreal, aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; os primeiros minutos após trocar o driver sempre recompilam.	В Unreal увеличьте кэш шейдеров в Драйвере NVIDIA (>= 10 ГБ) и включите предкомпиляцию; первые минуты после обновления драйвера всегда идёт перекомпиляция.
+Aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; após trocar o driver, o cache precisa aquecer de novo.	Увеличьте кэш шейдеров в Драйвере NVIDIA (>= 10 ГБ) и включите предкомпиляцию; после обновления драйвера кэш прогревается заново.
+Picos de carregamento/travessia na Unreal: confira espaço livre e saúde do SSD em Diagnóstico e o orçamento de texturas/VRAM.	Пики стриминга в Unreal: проверьте свободное место и состояние SSD в Диагностике, а также бюджет текстур/VRAM.
+Picos ligados à leitura de disco/streaming: confira espaço livre e saúde do SSD em Diagnóstico.	Пики связаны с чтением диска/стримингом: проверьте место и состояние SSD в Диагностике.
+Padrão rítmico típico de coleta de lixo (GC) do Unity em intervalos regulares na thread principal.	Ритмичный паттерн, типичный для пауз сборщика мусора (GC) Unity в главном потоке.
+A VRAM encostou no limite e transbordou pela PCIe: reduza texturas/RT e feche apps pesados em segundo plano.	VRAM достигла предела и пошёл обмен по PCIe: снизьте текстуры/RT и закройте тяжёлые фоновые приложения.
+O jogo saiu de Flip direto para composto pelo Windows: feche sobreposições ou apps acelerados (navegador/Discord) por cima.	Игра перешла с прямого флипа на композитинг Windows: закройте оверлеи и аппаратно-ускоренные окна (браузер/Discord) поверх.
+GPU em 97%+ sem Reflex ou limite: ative Reflex no jogo ou limite o FPS logo abaixo da taxa sustentada.	GPU на 97%+ без Reflex и лимита: включите Reflex в игре или ограничьте FPS чуть ниже устойчивого уровня.
+O clock da GPU oscilou com o limite ligado: teste Desempenho máximo apenas no perfil deste jogo na aba Driver NVIDIA.	Частота GPU колебалась под лимитом: попробуйте «Максимальная производительность» только в профиле этой игры во вкладке Драйвер NVIDIA.
+Temperatura ou limite de energia segurou o clock da GPU durante os engasgos.	Температура или лимит питания снижали частоту GPU во время статтеров.
+Uma thread do jogo saturou um núcleo com a GPU sobrando: reduzir carga de CPU (distância, multidão, RT) ajuda mais que baixar resolução.	Один поток игры забил ядро ЦП при запасе GPU: снижение нагрузки на ЦП (дальность, толпа, RT) поможет сильнее, чем снижение разрешения.
+Veja segundos.csv e threads.csv nos instantes listados para conferir processos externos ou carga interna da engine.	Проверьте segundos.csv и threads.csv в указанные моменты на предмет сторонних процессов или нагрузки движка.
+Shaders / PSO	Шейдеры / PSO
+Disco / streaming	Диск / стриминг
+GC do Unity	GC Unity
+Estouro de VRAM	Нехватка VRAM
+Queda de Flip direto	Сброс флипа
+Fila da GPU cheia	Очередь GPU
+Clock oscilando	Скачки частот
+Térmico / energia	Нагрев / питание
+Thread CPU cheia	Упор в ЦП
+Sem causa isolada	Без явной причины
+P-cores (desempenho)	P-ядра (производительность)
+CCD 0 (3D V-Cache)	CCD 0 (3D V-Cache)
+CCD 1 (frequência)	CCD 1 (частотный)
+Núcleos da CPU	Ядра ЦП
+Multiplicador LFC do G-SYNC (OLED/VRR)	Множитель LFC G-SYNC (OLED/VRR)
+Controla quando o LFC dobra quadros no G-SYNC (vrrFrameSplitBehavior). Menor multiplicador reduz cintilação em OLED perto de 60 FPS. Pede administrador e reinício; reversível no Diário do Diagnóstico.	Управляет моментом удвоения кадров LFC в G-SYNC (vrrFrameSplitBehavior). Минимальный множитель снижает мерцание OLED около 60 FPS. Нужны права администратора и перезагрузка; обратимо в журнале диагностики.
+Padrão (NVIDIA)	По умолчанию (NVIDIA)
+Menor multiplicador LFC (anti-cintilação)	Мин. множитель LFC (антимерцание)
+Aguardando permissão de administrador…	Ожидание прав администратора…
+Usar Menor multiplicador LFC (`vrrFrameSplitBehavior = 0x80010055`)	Использовать мин. множитель LFC (`vrrFrameSplitBehavior = 0x80010055`)
+Restaurar multiplicador LFC padrão da NVIDIA	Восстановить стандартный множитель LFC NVIDIA
+Altera `vrrFrameSplitBehavior` na chave de vídeo NVIDIA (reversível no Diário).	Изменяет `vrrFrameSplitBehavior` в ключе видеодрайвера NVIDIA (обратимо в журнале).
+Pede administrador e reinício do PC; reversível em 1 clique no Diário do Diagnóstico.	Требуются права администратора и перезагрузка ПК; обратимо в 1 клик в журнале диагностики.
+Multiplicador LFC ajustado para Menor multiplicador (0x80010055; pede reinício).	Множитель LFC установлен на минимальный (0x80010055; нужна перезагрузка).
+Multiplicador LFC restaurado para o padrão NVIDIA (pede reinício).	Множитель LFC сброшен к значению по умолчанию NVIDIA (нужна перезагрузка).
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) e `OverlayMinFPS` (=0) juntos (necessário no Win 11 24H2/25H2).	Переключает `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) и `OverlayMinFPS` (=0) вместе (необходимо в Win 11 24H2/25H2).
+Padrão do driver (~4 GB)	По умолчанию драйвера (~4 ГБ)
+Cache de shaders da NVIDIA desligado	Кэш шейдеров NVIDIA отключён
+Com o cache de shaders desligado, cada partida recompila shaders do zero, gerando engasgos pesados em jogos DX11/DX12/Vulkan.	При отключённом кэше шейдеров каждый запуск компилирует шейдеры с нуля, вызывая сильные статтеры в играх DX11/DX12/Vulkan.
+Ligar cache de shaders NVIDIA e definir para 10 GB	Включить кэш шейдеров NVIDIA и задать 10 ГБ
+Ativa `0x00198FFF = 1` e define `0x00AC8497 = 10 GB` no perfil global NVIDIA.	Включает `0x00198FFF = 1` и задаёт `0x00AC8497 = 10 ГБ` в глобальном профиле NVIDIA.
+Usa até 10 GB em disco para guardar shaders compilados e eliminar recompilações repetidas; reversível no Diário.	Использует до 10 ГБ на диске для хранения скомпилированных шейдеров и устранения повторных компиляций; обратимо в журнале.
+Cache de shaders NVIDIA pequeno ({})	Малый кэш шейдеров NVIDIA ({})
+O teto padrão de ~4 GB expulsa shaders antigos ao alternar entre poucos jogos modernos (UE4/UE5/DX12), fazendo o shader stutter voltar.	Лимит по умолчанию ~4 ГБ вытесняет старые шейдеры при переключении между современными играми (UE4/UE5/DX12), возвращая фризы компиляции.
+Aumentar cache de shaders NVIDIA para 10 GB	Увеличить кэш шейдеров NVIDIA до 10 ГБ
+Grava `Tamanho do cache de shaders = 10 GB` (0x2800) no perfil global NVIDIA.	Записывает `Размер кэша шейдеров = 10 ГБ` (0x2800) в глобальный профиль NVIDIA.
+Reserva até 10 GB em C: conforme os jogos compilam shaders; reversível em 1 clique no Diário.	Занимает до 10 ГБ на C: по мере компиляции шейдеров играми; обратимо в 1 клик в журнале.
+Definir cache de shaders NVIDIA como Ilimitado	Задать безлимитный кэш шейдеров NVIDIA
+Grava `Tamanho do cache de shaders = Ilimitado` (0xFFFFFFFF) no perfil global NVIDIA.	Записывает `Размер кэша шейдеров = Без ограничений` (0xFFFFFFFF) в глобальный профиль NVIDIA.
+Evita expulsão de shaders entre vários jogos; monitore o espaço livre em C: se jogar muitos títulos grandes.	Исключает вытеснение шейдеров между играми; следите за свободным местом на C:, если играете во много крупных игр.
+Driver NVIDIA recente ({}): recompilação de shaders nas primeiras partidas é esperada.	Недавний драйвер NVIDIA ({}): перекомпиляция шейдеров при первых запусках ожидаема.
+Limpar caches de shader da GPU ({})	Очистить кэши шейдеров ГП ({})
+Limpa apenas DXCache, GLCache, NV_Cache e D3DSCache (sem tocar em Steam nem NGX/DLSS).	Очищает только DXCache, GLCache, NV_Cache и D3DSCache (не трогает Steam и NGX/DLSS).
+Use somente se estiver com travamentos por cache corrompido ou precisando liberar espaço: a próxima abertura de cada jogo vai recompilar shaders.	Используйте только при фризах из-за повреждённого кэша или нехватке места: следующий запуск каждой игры перекомпилирует шейдеры.
+Driver NVIDIA recém-atualizado: cache de shaders em reconstrução	Драйвер NVIDIA недавно обновлён: кэш шейдеров перестраивается
+Caches de shaders da GPU ocupando {}	Кэши шейдеров ГП занимают {}
+Após atualizar o driver de vídeo, o cache de shaders é reconstruído sob demanda — engasgos nos primeiros minutos de cada jogo são normais até o cache encher.	После обновления видеодрайвера кэш шейдеров перестраивается по мере игры — фризы в первые минуты каждого запуска нормальны.
+Caches de shader grandes são normais quando você joga vários títulos, mas limpar seletivamente ajuda se um jogo passou a engasgar após atualização.	Большой кэш шейдеров нормален при игре в несколько игр, но выборочная очистка помогает, если игра начала статтерить после обновления.
+Ajuste opcional para cintilação VRR/OLED perto de 60 FPS (LFC NVIDIA)	Опциональная настройка против мерцания VRR/OLED около 60 FPS (LFC NVIDIA)
+Em monitores/TVs OLED ou VRR >= 120 Hz, o padrão da NVIDIA dobra quadros (LFC) cedo demais perto de 60 FPS. Trocar `vrrFrameSplitBehavior` para Menor multiplicador reduz a cintilação (também acessível em Driver NVIDIA).	На OLED и VRR-экранах >= 120 Гц стандартный LFC NVIDIA удваивает кадры слишком рано около 60 FPS. Переключение `vrrFrameSplitBehavior` на минимальный множитель снижает мерцание (также доступно в разделе «Драйвер NVIDIA»).
+Grava `vrrFrameSplitBehavior = 0x80010055` na subchave NVIDIA `{}` (reversível no Diário).	Записывает `vrrFrameSplitBehavior = 0x80010055` в подраздел NVIDIA `{}` (обратимо в журнале).
+Pede reinício. Aplique apenas se notar cintilação (flicker) em jogos travados a 60 FPS com G-SYNC/VRR; reversível no Diário ou na aba Driver NVIDIA.	Требует перезагрузки. Применяйте только при мерцании в играх на 60 FPS с G-SYNC/VRR; обратимо в журнале или во вкладке «Драйвер NVIDIA».
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio, engasgos ao mexer a câmera (mouse 4000/8000 Hz) e stutter global.	Драйвер ядра расходует слишком много времени ЦП на прерывания — частая причина треска звука, рывков при повороте камеры (мышь 4000/8000 Гц) и общих статтеров.
+Investigar picos de DPC e polling de mouse	Проверка пиков DPC и частоты опроса мыши
+Testes sem risco: ajudam a isolar se o pico vem de mouse 4K/8KHz (`usbxhci.sys`), rede, áudio ou GPU.	Безопасные проверки: помогают определить, вызваны ли пики мышью 4K/8K Гц (`usbxhci.sys`), сетью, звуком или ГП.
+Se usa mouse com taxa de 4000 Hz ou 8000 Hz, teste reduzir temporariamente para 1000–2000 Hz e observe se o engasgo ao girar a câmera some.	Если используется мышь на 4000 или 8000 Гц, временно снизьте частоту до 1000–2000 Гц и проверьте, исчезнут ли рывки при повороте камеры.
+Conecte o receptor do mouse direto em uma porta USB traseira da placa-mãe (evite hubs ou painel frontal) e confira drivers de Chipset, Rede e Áudio.	Подключите приёмник мыши напрямую в задний порт USB материнской платы (без хабов и передней панели) и проверьте драйверы чипсета, сети и звука.
+Economia PCIe (ASPM) ligada no plano `Prisma Jogo`	Энергосбережение PCIe (ASPM) включено в плане `Prisma Игра`
+Ao abrir jogos com o plano Prisma Jogo, o ASPM ativo pode causar microstutter de link PCIe em desktops.	При игре с планом Prisma Игра активный ASPM может вызывать микростаттеры шины PCIe на ПК.
+Desligar PCIe ASPM no plano `Prisma Jogo`	Отключить PCIe ASPM в плане `Prisma Игра`
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0) no plano `Prisma Jogo`.	Устанавливает управление питанием шины PCIe = Откл. (0) в плане `Prisma Игра`.
+Sem risco: vale apenas durante jogos quando o plano Prisma Jogo estiver ativo; reversível no Diário.	Без риска: действует только во время игр при активном плане Prisma Игра; обратимо в журнале.
+Iluminação Dinâmica do Windows ativa	Динамическое освещение Windows включено
+No Windows 11 24H2/25H2, a Iluminação Dinâmica (RGB nativo) é causa conhecida de engasgos rítmicos a cada ~1 segundo em jogos, mesmo sem controle RGB configurado.	В Windows 11 24H2/25H2 динамическое освещение (встроенное RGB) — известная причина ритмичных фризов раз в ~1 секунду в играх, даже без настроенной подсветки.
+Desligar Iluminação Dinâmica do Windows	Отключить динамическое освещение Windows
+Grava `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (sem Admin, reversível no Diário).	Записывает `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (без прав админа, обратимо в журнале).
+Desativa apenas o controle nativo de LEDs RGB pelo Windows; periféricos continuam funcionando normalmente.	Отключает только встроенное управление RGB-подсветкой Windows; периферия работает как обычно.
+HPET forçado no boot (`useplatformclock`) — piora framepacing	Принудительный HPET при загрузке (`useplatformclock`) — ухудшает фреймпейсинг
+Forçar `useplatformclock` substitui o relógio TSC invariante por um temporizador bem mais lento, gerando overhead em cada leitura de tempo e piorando o ritmo de quadros.	Принудительный `useplatformclock` заменяет инвариантный TSC гораздо более медленным таймером, добавляя накладные расходы и ухудшая плавность кадров.
+Remover `useplatformclock` do boot (restaurar TSC padrão)	Удалить `useplatformclock` из загрузки (восстановить стандартный TSC)
+Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padrão do Windows.	Выполняет `bcdedit /deletevalue useplatformclock`, возвращая стандартный таймер Windows.
+Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	Требует перезагрузки. Восстанавливает стандарт Windows (инвариантный TSC); обратимо в журнале.
+Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	Пик DPC в драйвере ядра вызывает фризы (если мышь на 4000/8000 Гц, попробуйте снизить до 1000 Гц / проверить usbxhci.sys).
+Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	Шторм прерываний оборудования/драйвера (проверьте мышь 4K/8K Гц, USB, сеть и звук).
+Cadência	Ритм кадров
+Async (VRR)	Async (VRR)
+Async	Async
+Front-Edge	Front-Edge
+Latent Sync	Latent Sync
+Pelo driver	Через драйвер
+Upgrade de Swapchain	Обновление Swapchain
+Flip + Tearing	Flip + Tearing
+Swapchain	Swapchain
+FG detectado: cadência via Reflex.	Обнаружен FG: ритм через Reflex.
+FG detectado: injeção pausada (use Driver/Reflex).	Обнаружен FG: инъекция приостановлена (используйте драйвер/Reflex).
+Engine · Unreal 5	Движок · Unreal 5
+Engine · Unreal 4	Движок · Unreal 4
+Engine · Unity IL2CPP	Движок · Unity IL2CPP
+Engine · Unity Mono	Движок · Unity Mono
+Engine · Unity	Движок · Unity
+API de vídeo	Графический API
+Padrão do jogo	По умолчанию игры
+DirectX 11 (-dx11)	DirectX 11 (-dx11)
+DirectX 12 (-dx12)	DirectX 12 (-dx12)
+DirectX 12 (-force-d3d12)	DirectX 12 (-force-d3d12)
+DirectX 11 (-force-d3d11)	DirectX 11 (-force-d3d11)
+Vulkan (-force-vulkan)	Vulkan (-force-vulkan)
+DX11 BitBlt (-force-d3d11-bitblt-model)	DX11 BitBlt (-force-d3d11-bitblt-model)
+Pool de texturas	Пул текстур
+Auto (VRAM)	Авто (VRAM)
+Tearing DX12 (VRR)	Тиринг DX12 (VRR)
+Ativar (AllowTearing)	Включить (AllowTearing)
+Opções avançadas	Доп. параметры
+Streaming suave (2 ms)	Плавный стриминг (2 мс)
+GC espaçado (120 s)	Реже GC (120 с)
+Ambos (com aviso)	Оба (с предупреждением)
+Aplicar ajuste avançado da Unreal?	Применить расширенную настройку Unreal?
+Pode causar leve pop-in de texturas (streaming 2 ms) ou maior uso de RAM (GC 120 s). O original fica salvo no diário.	Может вызвать лёгкую подгрузку текстур (2 мс) или больший расход ОЗУ (GC 120 с). Оригинал сохранён в журнале.
+GC incremental	Инкрементальный GC
+Suave (3 ms)	Плавно (3 мс)
+Agressivo (2 ms)	Агрессивно (2 мс)
+Folgado (5 ms)	Свободно (5 мс)
+Render multi-thread	Многопот. рендер
+Gfx Jobs	Gfx Jobs
+Native Gfx Jobs	Native Gfx Jobs
+Workers de CPU	Потоки CPU
+Auto (núcleos físicos)	Авто (физ. ядра)
+Física 50 Hz (VRR)	Физика 50 Гц (VRR)
+Ativo: {} FPS (múltiplo de 50)	Активно: {} FPS (кратно 50)
+Testar {} FPS	Проверить {} FPS
+Limite ajustado para {} FPS (múltiplo de 50 Hz).	Лимит задан: {} FPS (кратно 50 Гц).
+DXVK (DX11)	DXVK (DX11)
+Remover DXVK	Удалить DXVK
+DXVK removido da pasta do jogo.	DXVK удалён из папки игры.
+Baixando DXVK…	Загрузка DXVK…
+Instalar DXVK	Установить DXVK
+DXVK instalado: {}	DXVK установлен: {}
+Baixar DXVK-GPLAsync	Скачать DXVK-GPLAsync
+DXVK pronto: {}	DXVK готов: {}
+Placebos no Engine.ini: {}	Плацебо в Engine.ini: {}
+Limpar placebos	Очистить плацебо
+Placebos removidos: {}	Удалено плацебо: {}
+Abra o jogo uma vez para gerar o Engine.ini.	Запустите игру один раз, чтобы создать Engine.ini.
+Engine.ini não encontrado.	Engine.ini не найден.
+boot.config da Unity não encontrado.	boot.config Unity не найден.
+Referência salva. Jogue e grave um registro no Medidor.	Эталон сохранён. Поиграйте и запишите лог в Измерителе.
+Mudanças gravadas no diário (reversível).	Изменения сохранены в журнале (обратимо).
+Copiar opção Steam	Опция для Steam
+Opção copiada para a Steam.	Параметр запуска скопирован для Steam.
+Ajustes de engine desfeitos.	Настройки движка отменены.
+Antes → Depois: 1% low {} → {} FPS · Engasgos {}% → {}%	До → После: 1% low {} → {} FPS · Статтер {}% → {}%
+O arquivo está somente leitura: {}	Файл только для чтения: {}
+Arquivo alterado fora do Prisma; restauração cancelada para não perder suas edições.	Файл изменён вне Prisma; откат отменён, чтобы сохранить ваши правки.
+Sem conexão para buscar o DXVK.	Нет подключения для загрузки DXVK.
+Resposta inválida ao buscar o DXVK.	Некорректный ответ при поиске DXVK.
+Pacote .tar.gz do DXVK não encontrado.	Архив .tar.gz DXVK не найден.
+Não consegui extrair o pacote do DXVK.	Не удалось распаковать архив DXVK.
+DLLs válidas do DXVK não encontradas no pacote.	В архиве не найдены рабочие DLL DXVK.
+DXVK bloqueado: anti-cheat detectado.	DXVK заблокирован: обнаружен античит.
+Pasta do jogo não encontrada.	Папка игры не найдена.
+Não consegui ler a arquitetura do executável.	Не удалось определить разрядность файла.
+Baixe o DXVK-GPLAsync antes de instalar.	Сначала скачайте DXVK-GPLAsync.
+Cache DXVK sem binários {}.	В кэше DXVK нет файлов {}.
+Já existe {} na pasta do jogo; instalação cancelada para não sobrescrever mods.	В папке игры уже есть {}; установка отменена, чтобы не затереть моды.
+Removidos {} arquivos; {} foram alterados fora do Prisma e mantidos.	Удалено файлов: {}; изменено вне Prisma и сохранено: {}.
+Alguns arquivos DXVK foram alterados fora do Prisma e mantidos.	Некоторые файлы DXVK изменены вне Prisma и сохранены.
+Argumento de inicialização não permitido.	Недопустимый параметр запуска.
+Erro HTTP {} ao baixar DXVK.	Ошибка HTTP {} при загрузке DXVK.
+Não consegui calcular o hash do arquivo salvo.	Не удалось вычислить хеш сохранённого файла.
+FPS, Limitador 2.0, Reflex e Radar de engasgos.	FPS, Лимитер 2.0, Reflex и Радар статтеров.
+Cache de shaders, VRR LFC e perfis por jogo.	Кэш шейдеров, VRR LFC и профили игр.

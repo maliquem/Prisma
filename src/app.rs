@@ -5115,6 +5115,9 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     if a.on(Page::Diag) {
                         crate::pages::diag::tick(a);
                     }
+                    if a.on(Page::Nvidia) {
+                        crate::pages::nvidia::tick(a);
+                    }
                 } else if w.0 == TIMER_PADS {
                     if a.page == Page::Controllers && a.main.is_some() {
                         crate::pages::controllers::tick(a);

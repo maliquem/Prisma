@@ -38,8 +38,22 @@ struct Entry {
     title: &'static str,
     sub: &'static str,
     tag: &'static str,
+    keywords: &'static str,
     icon: Icon,
     target: Target,
+}
+
+fn page_keywords(p: Page) -> &'static str {
+    match p {
+        Page::Meter => "framepacing fps stutter engasgo radar reflex swapchain limitador tearing async front-edge latent sync fg",
+        Page::Games => "framepacing engine unreal ue4 ue5 unity dxvk gplasync boot.config engine.ini placebo cpusets perfil",
+        Page::Nvidia => "vrr lfc oled flicker vrrFrameSplitBehavior shader cache drs gsync",
+        Page::Diag => "stutter dpc mpo hpet useplatformclock dynamic lighting aspm shader cache",
+        Page::Energy => "prisma jogo prisma repouso epp boost core parking",
+        Page::Volume => "equalizador eq apo 7.1 canal audio",
+        Page::Shaders => "crt scanline slangp retroarch filtro",
+        _ => "",
+    }
 }
 
 fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
@@ -48,6 +62,7 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
         title: "Início",
         sub: "Central do Prisma com telemetria e ações rápidas.",
         tag: "Hub",
+        keywords: "home central hub dashboard",
         icon: ICON_HOME,
         target: Target::Page(Page::Home),
     });
@@ -57,12 +72,13 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
         }
         let g = group_of(i);
         let sub = if what.is_empty() { "Início com o Windows, permissões, idioma e funções." } else { what };
-        out.push(Entry { title: label, sub, tag: GROUPS[g].0, icon, target: Target::Page(page) });
+        out.push(Entry { title: label, sub, tag: GROUPS[g].0, keywords: page_keywords(page), icon, target: Target::Page(page) });
     }
     out.push(Entry {
         title: "Guia e tutorial",
         sub: "Manual completo de todas as funções do Prisma.",
         tag: "Ajuda",
+        keywords: "ajuda manual help",
         icon: ICON_HELP,
         target: Target::Page(Page::Guide),
     });
@@ -70,6 +86,7 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
         title: "Reportar bug",
         sub: "Enviar relatório de problema com detalhes técnicos.",
         tag: "Ajuda",
+        keywords: "erro falha issue github",
         icon: ICON_BUG,
         target: Target::Page(Page::Report),
     });
@@ -77,6 +94,7 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
         title: "Novidades",
         sub: "O que mudou nas versões recentes do Prisma.",
         tag: "Ajuda",
+        keywords: "changelog versao update",
         icon: ICON_UPD,
         target: Target::Page(Page::News),
     });
@@ -85,6 +103,7 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
             title: "Otimizar agora",
             sub: "Abrir lista de programas parados para liberar memória.",
             tag: "Ação",
+            keywords: "ram memoria limpar",
             icon: ICON_OPT,
             target: Target::Optimize,
         });
@@ -94,6 +113,7 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
             title: "Alternar troca automática de energia",
             sub: "Liga ou desliga a troca entre repouso e modo jogo.",
             tag: "Ação",
+            keywords: "energia plano repouso jogo",
             icon: ICON_POW,
             target: Target::TogglePowerAuto,
         });
@@ -103,6 +123,7 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
             title: "Mostrar ou esconder o Widget",
             sub: "Alterna a barra de telemetria por cima das telas.",
             tag: "Ação",
+            keywords: "barra overlay widget",
             icon: ICON_WID,
             target: Target::ToggleWidget,
         });
@@ -111,6 +132,7 @@ fn entries(cfg: &crate::config::Config) -> Vec<Entry> {
         title: "Alternar barra lateral compacta",
         sub: "Alterna entre barra completa com nomes ou só ícones.",
         tag: "Visual",
+        keywords: "menu sidebar compacto icones",
         icon: ICON_ADJ,
         target: Target::ToggleCompact,
     });
@@ -135,6 +157,7 @@ fn filter_entries(all: Vec<Entry>, query: &str) -> Vec<Entry> {
             hit(e.title)
                 || hit(e.sub)
                 || hit(e.tag)
+                || hit(e.keywords)
                 || hit(&crate::i18n::tr(e.title))
                 || hit(&crate::i18n::tr(e.sub))
                 || hit(&crate::i18n::tr(e.tag))
@@ -330,7 +353,9 @@ mod tests {
         assert!(all.iter().all(|e| !matches!(e.target, Target::Page(Page::Shaders))));
         let hits = filter_entries(all.clone(), "energia");
         assert!(hits.iter().any(|e| matches!(e.target, Target::Page(Page::Energy))));
-        let folded = filter_entries(all, "otimiz");
+        let folded = filter_entries(all.clone(), "otimiz");
         assert!(folded.iter().any(|e| matches!(e.target, Target::Optimize)));
+        assert!(filter_entries(all.clone(), "dxvk").iter().any(|e| matches!(e.target, Target::Page(Page::Games))));
+        assert!(filter_entries(all, "stutter").iter().any(|e| matches!(e.target, Target::Page(Page::Meter))));
     }
 }
