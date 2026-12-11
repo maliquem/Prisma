@@ -3997,3 +3997,137 @@ Porta da Web UI do qBittorrent (ex.: 8080 ou 8081).	qBittorrent Web UI 端口（
 Retomar sozinho se o PC reiniciar	电脑重启后自动继续
 Retomando automaticamente (aguardando o qBittorrent abrir)…	正在自动继续（等待 qBittorrent 启动）…
 Ative Opções → Web UI no qBittorrent, ajuste a porta se precisar e clique em Testar conexão.	请在 qBittorrent 中启用 选项 → Web UI，按需修改端口并点击测试连接。
+Página Diagnóstico	诊断页面
+Capturar sintoma agora	立即捕获实时症状
+Varredura determinística de hardware, discos, boot, memória, GPU e energia.	硬件、磁盘、启动、内存、GPU 与电源的确定性扫描。
+Varredura determinística de hardware, discos, boot, memória, GPU e energia (zero IA).	硬件、磁盘、启动、内存、GPU 与电源的确定性扫描（无 AI）。
+Fazer diagnóstico	运行诊断
+Analisando…	扫描中…
+Como Admin	以管理员运行
+Inclui SMART ao vivo dos discos e Diagnostics-Performance.	包含磁盘实时 SMART 与 Diagnostics-Performance。
+Sintoma agora	实时症状
+Capturando (3 s)…	捕获中 (3 秒)…
+Captura PCIe, GPU, CPU, DPC, Pool e eventos dos últimos 3 min e compara com o baseline saudável.	捕获近 3 分钟的 PCIe、GPU、CPU、DPC、内核池与事件，并与健康基线对比。
+Relatório copiado (sem dados pessoais) e salvo em diag_report.md.	报告已复制（无个人隐私）并保存为 diag_report.md。
+Varredura completa (Admin)	完整扫描（管理员）
+Modo padrão (sem UAC)	标准模式（免 UAC）
+Crítico	严重
+Alto	高
+Dica	提示
+Comprovado	已证实
+Indicativo	提示性
+S1 · Seguro	S1 · 安全
+S2 · Admin	S2 · 管理员
+S3 · Alto impacto	S3 · 高影响
+Último desligamento	上次关机
+Boot	启动
+Pronto para diagnosticar	准备就绪
+8 domínios em paralelo · sem IA · somente leitura.	8 个域并行 · 无 AI · 只读。
+Sem UAC na varredura padrão	标准扫描无需 UAC
+Use Como Admin para incluir SMART ao vivo e Diagnostics-Performance.	点击“以管理员运行”可包含实时 SMART 和 Diagnostics-Performance。
+Melhorias aplicadas — revalide o PC para confirmar o Antes → Depois	修复已应用 — 请重新验证以查看前后对比
+Revalidar agora	立即重新验证
+Comparação Antes → Depois da última revalidação	上次重新验证的前后对比
+Algumas alterações só entram em vigor após reiniciar o Windows.	部分更改需重启 Windows 后生效。
+Sintoma ao Vivo: capturando 3 s de PCIe, GPU, CPU, DPC, Pool e eventos…	实时症状：正在捕获 3 秒 PCIe、GPU、CPU、DPC、内核池与事件…
+Sintoma ao Vivo — Comparação Normal → Agora	实时症状 — 正常 → 当前对比
+Com baseline salvo	已使用保存的基线
+Sem baseline prévio (referência padrão)	无历史基线（使用默认参考）
+Nenhum desvio relevante em CPU, DPC, PCIe ou Kernel Pool durante os 3 segundos capturados.	在这 3 秒内未检测到 CPU、DPC、PCIe 或内核池异常。
+Teste imediato para queda de frames sem pico de CPU/DPC: pressione Win+Ctrl+Shift+B (reinicia apenas o driver de vídeo/DWM em 1 s). Se destravar na hora, o problema é handshake HDMI/VRR/DWM ou driver — não hardware PCIe.	无 CPU/DPC 峰值时掉帧的即时测试：按 Win+Ctrl+Shift+B（1 秒内重启显卡驱动/DWM）。若立刻恢复，则问题在 HDMI/VRR/DWM 握手或驱动，而非 PCIe 硬件。
+Analisando o sistema em paralelo…	正在并行扫描系统…
+Lendo PCIe, SMBIOS/BIOS/RAM, Discos/Eventos, Timeline de boot, Kernel Pool, Vídeo, Drivers e Energia (< 4 s).	正在读取 PCIe、SMBIOS/BIOS/RAM、磁盘/事件、启动时间线、内核池、视频、驱动和电源（< 4 秒）。
+Diagnóstico determinístico completo do PC	完整确定性 PC 诊断
+Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.	关联分析 PCIe、BIOS/RAM、磁盘/SMART、重启/启动时间线、内核池泄漏、GPU 错误、旧驱动与电源——100% 本地、无 AI，未经确认不会修改任何设置。
+Fazer diagnóstico agora	立即开始诊断
+Ocultar	收起
+Evidências medidas	实测证据
+Melhorias propostas	建议修复项
+Aviso de risco:	风险提示：
+Admin	管理员
+Reversível no Diário	可在日志中撤销
+Confirmo que li o aviso de alto impacto (S3) e já fiz backup dos dados importantes.	我确认已阅读高影响风险提示 (S3) 并已备份重要数据。
+Aplicando…	应用中…
+Aplicar selecionadas	应用所选项
+Copiado para a área de transferência.	已复制到剪贴板。
+Diário de alterações do Diagnóstico	诊断更改日志
+Só desfaz se o valor atual ainda for o que o Prisma aplicou.	仅当当前值仍为 Prisma 写入的值时才执行撤销。
+Nenhuma alteração registrada no diário ainda.	日志中尚无更改记录。
+Reversível · pede reinício	可撤销 · 需重启
+Reversível na hora	可立即撤销
+Capturando sintoma ao vivo (3 s)…	正在捕获实时症状（3 秒）…
+Sintoma ao vivo capturado: sem desvios de CPU/DPC/PCIe; veja o teste sugerido.	实时症状已捕获：无 CPU/DPC/PCIe 异常，请查看建议测试。
+Sintoma ao vivo capturado: {} desvio(s) encontrado(s).	实时症状已捕获：发现 {} 项异常。
+{} melhoria(s) aplicada(s). Clique em Revalidar agora.	已应用 {} 项修复，请点击“立即重新验证”。
+{} aplicada(s), {} erro(s). Veja detalhes no painel.	已应用 {} 项，{} 项失败，请在面板查看详情。
+Resumo rápido da Auditoria	审计快速摘要
+A análise completa (PCIe, BIOS, SMART, boot, Kernel Pool, propostas e guias) agora fica em Diagnóstico.	完整分析（PCIe、BIOS、SMART、启动、内核池、修复项与指南）现位于“诊断”页面。
+Abrir Diagnóstico	打开诊断
+Desligamento/reinício lento causado por disco travando ({})	磁盘卡顿导致关机/重启缓慢 ({})
+A lentidão no desligamento e os erros de disco têm a mesma causa raiz: o Windows fica preso esperando o flush final de uma unidade com setores/barramento falhando.	关机缓慢与磁盘错误源于同一根因：Windows 在等待存在坏道/总线故障的硬盘完成最终刷新。
+Instabilidade de barramento PCIe da GPU (largura degradada)	显卡 PCIe 总线不稳定（通道宽度降级）
+A placa de vídeo está negociando menos pistas PCIe do que suporta, combinada com erros de vídeo e/ou BIOS antiga — causa clássica de quedas bruscas de FPS, microstutter e travamentos `nvlddmkm 153`.	显卡运行的 PCIe 通道少于标称值，同时伴随显卡错误或过旧 BIOS——这是掉帧、微卡顿和 `nvlddmkm 153` 的典型原因。
+Lentidão progressiva: pressão combinada de Kernel Pool, memória virtual e espaço em C:	渐进式卡顿：内核池、虚拟内存与 C: 空间叠加压力
+O acúmulo de Kernel NonPaged Pool, eventos de falta de commit e o estrangulamento de C:/pagefile se retroalimentam ao longo do uso.	非分页内核池膨胀、提交内存不足与 C: 盘分页文件空间紧缺相互加剧。
+Re-Size BAR (Above 4G Decoding) desligado na GPU	显卡 Re-Size BAR (Above 4G Decoding) 未开启
+A GPU tem 8 GB+ de VRAM mas a janela BAR1 está limitada a 256 MiB. Religar Above 4G + Re-Size BAR na BIOS melhora o desempenho em jogos compatíveis.	显卡具备 8 GB 以上显存但 BAR1 仅限 256 MiB。在 BIOS 中重新开启 Above 4G + Re-Size BAR 可提升游戏性能。
+Nenhum problema crítico ou moderado detectado	未检测到严重或中等问题
+PCIe, discos, boot, memória, vídeo, drivers e energia passaram nas checagens sem alertas graves.	PCIe、磁盘、启动、内存、视频、驱动和电源均已通过检查，无严重告警。
+Colocar {} ({}) em Offline	将 {} ({}) 设为脱机
+Marca PhysicalDrive{} (modelo {}, serial {}) como Offline no Windows (validado antes de executar).	在 Windows 中将 PhysicalDrive{}（型号 {}，序列号 {}）设为脱机（执行前实时校验）。
+ALTO IMPACTO: o disco desaparece do Explorador de Arquivos até ser religado no Gerenciamento de Disco. Confirme que já copiou os dados importantes antes de aplicar.	高影响：该磁盘将从资源管理器消失，直到在磁盘管理中重新联机。应用前请确认已备份重要数据。
+Mover pagefile.sys para {}: (gerenciado pelo sistema)	将 pagefile.sys 移至 {}:（系统托管）
+Altera PagingFiles para `{}:\\pagefile.sys 0 0` liberando o espaço preso em C:.	将 PagingFiles 改为 `{}:\\pagefile.sys 0 0` 以释放 C: 盘空间。
+Pagefile fora de C:: o Windows não consegue gravar dump de tela azul (BSOD) sem um pagefile mínimo em C:. Requer reinício e pode ser desfeito no Diário.	分页文件离开 C:：若 C: 无最小分页文件，Windows 将无法保存蓝屏转储。需重启，可在日志中撤销。
+Sem perda de dados pessoais. O plano AC ativo pode consumir ligeiramente mais energia em repouso; reversível em 1 clique no Diário.	不会丢失个人数据。当前交流电源计划待机功耗可能略增；可在日志中一键撤销。
+Guia passo a passo: Link PCIe e BIOS ({})	分步指南：PCIe 链路与 BIOS ({})
+RISCO FÍSICO/FIRMWARE: Nunca desligue a energia durante atualização de BIOS (EZ Flash). Se o BitLocker estiver ligado, salve a chave de recuperação antes.	硬件/固件风险：更新 BIOS 时切勿断电。如开启 BitLocker，请先备份恢复密钥。
+Plano de resgate: {} ({})	数据救援计划：{} ({})
+RISCO DE PERDA DE DADOS: Faça backup antes de qualquer ação. Nunca desplugue o cabo SATA com o PC ligado.	数据丢失风险：执行任何操作前请先备份。切勿在开机状态下拔插 SATA 线。
+Disco secundário confirmado (não é o disco do Windows).	已确认为副盘（非 Windows 系统盘）。
+Este é o disco do Windows: colocá-lo Offline é bloqueado por segurança.	此为 Windows 系统盘：出于安全已禁止设为脱机。
+Exclusões recomendadas no antivírus ({})	建议的杀毒软件排除项 ({})
+REGRA FIXA DE SEGURANÇA: Nunca adicione `Downloads`, Área de Trabalho ou pastas de navegadores às exclusões do antivírus. O Prisma nunca desativa sua proteção automaticamente.	固定安全规则：切勿将“下载”、桌面或浏览器目录加入排除项。Prisma 绝不会自动关闭杀毒保护。
+{} pastas reais de compilação/jogos/cache verificadas neste PC.	已在此电脑验证 {} 个真实构建/游戏/缓存目录。
+Antivírus com Autodefesa bloqueiam alterações automáticas: adicione as pastas abaixo manualmente no painel do antivírus.	杀毒软件自我保护阻止自动修改：请在杀毒软件界面中手动添加以下目录。
+ALERTA BITLOCKER ATIVO em C:: salve a chave de recuperação de 48 dígitos na sua conta Microsoft antes de mexer na BIOS — atualizar a BIOS pode travar o Windows pedindo a chave.	C: 盘 BITLOCKER 已开启警告：修改 BIOS 前请先备份 48 位恢复密钥，更新 BIOS 可能触发锁定要求输入密钥。
+BitLocker em C: desligado — seguro atualizar a BIOS sem risco de bloqueio de criptografia.	C: 盘 BitLocker 已关闭——可安全更新 BIOS。
+Status do BitLocker não confirmado: confira em Configurações > Privacidade e segurança > Criptografia de dispositivo antes de atualizar a BIOS.	BitLocker 状态未确认：更新 BIOS 前请在设置中检查设备加密状态。
+Conta Microsoft detectada: atualizar a BIOS reseta o TPM e pode exigir redefinir o PIN do Windows Hello. Tenha sua senha e o app Authenticator à mão.	检测到 Microsoft 账户：更新 BIOS 会重置 TPM，可能需要重设 Windows Hello PIN。请准备好密码与验证器。
+Conta local do Windows detectada (sem dependência de PIN Windows Hello na nuvem).	检测到本地 Windows 账户（无云端 PIN 依赖）。
+Abrir Cópia de disco com defeito	打开故障盘数据复制
+Abrir Gerenciamento de Disco	打开磁盘管理
+Reiniciar na BIOS	重启进入 BIOS
+Reiniciar em Modo de Segurança	重启进入安全模式
+Abrir Tela do Windows	打开 Windows 显示设置
+Ver Discos e redes	查看磁盘与网络
+Alertas ativos	活跃告警
+Espaço livre em C:	C: 可用空间
+Link PCIe GPU	显卡 PCIe 链路
+Desligar PCIe ASPM no plano AC	在交流电源计划中关闭 PCIe ASPM
+Mover pagefile.sys para K: (gerenciado pelo sistema)	将 pagefile.sys 移至 K:（系统托管）
+Desligamento/reinício de {}: {}% ({}) em `{}` de `{}`{}	关机/重启耗时 {}：{}% ({}) 耗费于 `{}`（`{}`{}）
+Ntfs/Operational 147: volume `{}` ({}) travou por {} em `{}` (processo `{}`).	Ntfs/Operational 147：卷 `{}` ({}) 卡顿 {}（操作 `{}`，进程 `{}`）。
+Driver `disk` ID 7 (blocos defeituosos): {} eventos em 30 dias no Disco {}.	`disk` 驱动 ID 7（坏块）：30 天内出现 {} 次事件（磁盘 {}）。
+Controladora (`storahci`/`stornvme`) ID 129 (reset de barramento): {} vezes em 30 dias.	控制器（`storahci`/`stornvme`）ID 129（总线重置）：30 天内 {} 次。
+SMART: pendentes {}, incorrigíveis {}, realocados {}.	SMART：待映射 {}，无法校正 {}，已重映射 {}。
+GPU {} rodando em PCIe {}.0 x{} (máximo da placa: {}.0 x{} — largura nunca reduz por economia de energia).	显卡 {} 当前运行于 PCIe {}.0 x{}（最高 {}.0 x{}——通道宽度不会因省电而降低）。
+Contador de retransmissões PCIe (ReplayCounter): {} erros de link.	PCIe 重传计数器 (ReplayCounter)：{} 次链路错误。
+Erros `nvlddmkm` ID 153: {} em 30 dias ({} nos últimos 3 dias).	`nvlddmkm` ID 153 错误：30 天内 {} 次（近 3 天 {} 次）。
+BIOS {} ({}, {} meses) na placa `{}`.	主板 `{}` 的 BIOS {}（{}，已 {} 个月）。
+Kernel NonPaged Pool em {} ({}% da RAM; variação na amostra: {} MB).	非分页内核池 {}（占内存 {}%；采样变化：{} MB）。
+Esgotamento de memória (Resource-Exhaustion-Detector 2004): {} eventos nos últimos 30 dias.	虚拟内存耗尽 (Resource-Exhaustion-Detector 2004)：近 30 天 {} 次。
+C: com {} livres ({}%) e pagefile.sys fixo de {} MB ocupando o disco do sistema.	C: 仅剩 {} ({}%)，且固定 {} MB 的 pagefile.sys 占用系统盘空间。
+1. Desligue o PC da tomada, aperte o botão Power por 5 s para descarregar e reencaixe a placa de vídeo no slot PCIe x16 principal (se usar cabo riser, teste direto na placa-mãe e limpe suavemente os contatos dourados com borracha limpa).	1. 断电拔线，长按电源键 5 秒放电，将显卡重新插紧至主 PCIe x16 插槽（如有延长线请直插主板测试）。
+2. Confira a BIOS da placa exata `{}` (atual: {}). Baixe somente a BIOS do modelo EXATO (atenção a sufixos como `(WI-FI)` vs `WIFI II`), coloque no pendrive FAT32 e atualize pelo utilitário da própria BIOS (EZ Flash / Q-Flash / M-Flash).	2. 核对精确主板型号 `{}` 的 BIOS（当前：{}），使用 FAT32 U 盘在 BIOS 内更新。
+3. Após atualizar/revisar a BIOS, reative: XMP/DOCP (RAM na velocidade nominal), SVM / VT-x (virtualização), Above 4G Decoding + Re-Size BAR (desempenho GPU), e confira se PCIe Bifurcation está em Auto/x16.	3. 更新 BIOS 后请重新启用 XMP/DOCP、SVM/VT-x、Above 4G + Re-Size BAR，并确认 PCIe Bifurcation 为 Auto/x16。
+4. Se a largura/estabilidade PCIe continuar oscilando, teste fixar `PCIEX16 Link Speed = Gen 3` na BIOS para isolar ruído elétrico de slot/riser.	4. 如 PCIe 链路仍不稳定，请在 BIOS 中尝试将 `PCIEX16 Link Speed` 固定为 `Gen 3`。
+5. Se os erros `nvlddmkm` / TDR persistirem com o link em x16 estável, faça instalação limpa do driver usando DDU em Modo de Segurança (desconectado da internet).	5. 若稳定在 x16 后仍有 `nvlddmkm`/TDR 错误，请断网在安全模式下使用 DDU 彻底重装驱动。
+1. NÃO rode `chkdsk /r` em {} ({}): varreduras de superfície forçam leituras repetidas em setores morrendo e podem travar o disco de vez.	1. 切勿对 {} ({}) 运行 `chkdsk /r`：表面扫描会反复读取垂死扇区，可能导致硬盘彻底损坏。
+2. Copie imediatamente os arquivos importantes usando a cópia resiliente do Prisma (lê uma vez, pula setores defeituosos e registra o que falhou).	2. 立即使用 Prisma 的容错复制功能备份重要文件（只读一次，跳过坏道并记录失败项）。
+3. Depois do backup, coloque o disco em Offline (pela proposta S3 acima ou pelo Gerenciamento de Disco) para eliminar travamentos no Windows e nos desligamentos.	3. 备份完成后，将该盘设为脱机（通过上方 S3 选项或磁盘管理）以消除系统与关机卡顿。
+4. Com o PC desligado da tomada, desconecte o cabo SATA e de energia do disco (ou troque o cabo SATA se suspeitar de mau contato) e substitua a unidade.	4. 彻底断电后拔下 SATA 线和电源线（或更换 SATA 线排查接触不良）并更换硬盘。
+3. Como este é o disco do Windows, clone/reinstale o sistema em um SSD saudável assim que o backup terminar.	3. 此盘为 Windows 系统盘，备份完成后请尽快克隆或重装系统到健康 SSD。
+1. Abra o painel do {} > Proteção / Exceções de verificação em tempo real (e Advanced Threat Defense, se existir).	1. 打开 {} 面板 > 防护 / 实时扫描排除项（及高级威胁防护，如有）。
+2. Copie e adicione apenas estas pastas verificadas de build, cache e bibliotecas de jogos (uma por linha):	2. 复制并仅添加以下经验证的构建、缓存和游戏库目录（每行一个）：
+3. Reinicie o PC após aplicar as exclusões para liberar o Kernel NonPaged Pool já acumulado e clique em Revalidar agora.	3. 添加排除项后重启电脑以释放已累积的非分页内核池，再点击“立即重新验证”。

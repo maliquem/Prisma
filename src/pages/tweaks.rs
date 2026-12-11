@@ -32,8 +32,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
 fn draw_audit(ui: &mut Ui, app: &mut App, r: Rect) {
     ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, 500.0, 22.0), "O que o Prisma achou neste PC");
-    ui.label(rect(r.x + 16.0, r.y + 34.0, 500.0, 18.0), "Só leitura: nada foi alterado.", MUTED);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, 480.0, 22.0), "Resumo rápido da Auditoria");
+    ui.label(
+        rect(r.x + 16.0, r.y + 34.0, (r.w - 380.0).max(200.0), 18.0),
+        "A análise completa (PCIe, BIOS, SMART, boot, Kernel Pool, propostas e guias) agora fica em Diagnóstico.",
+        MUTED,
+    );
+    if ui.button("aud-diag", rect(r.right() - 354.0, r.y + 12.0, 190.0, 38.0), "Abrir Diagnóstico", true) {
+        app.go(Page::Diag);
+    }
     if ui.button("aud", rect(r.right() - 156.0, r.y + 12.0, 140.0, 38.0), "Verificar de novo", false) {
         app.start_audit();
     }

@@ -3997,3 +3997,137 @@ Porta da Web UI do qBittorrent (ex.: 8080 ou 8081).	Порт Web UI qBittorrent 
 Retomar sozinho se o PC reiniciar	Автопродолжение после перезагрузки ПК
 Retomando automaticamente (aguardando o qBittorrent abrir)…	Автоматическое продолжение (ожидание запуска qBittorrent)…
 Ative Opções → Web UI no qBittorrent, ajuste a porta se precisar e clique em Testar conexão.	Включите Настройки → Веб-интерфейс в qBittorrent, укажите порт и нажмите Проверить связь.
+Página Diagnóstico	Страница Диагностика
+Capturar sintoma agora	Снять симптом сейчас
+Varredura determinística de hardware, discos, boot, memória, GPU e energia.	Детерминированная проверка железа, дисков, загрузки, памяти, GPU и питания.
+Varredura determinística de hardware, discos, boot, memória, GPU e energia (zero IA).	Детерминированная проверка железа, дисков, загрузки, памяти, GPU и питания (без ИИ).
+Fazer diagnóstico	Запустить диагностику
+Analisando…	Проверка…
+Como Admin	От админа
+Inclui SMART ao vivo dos discos e Diagnostics-Performance.	Включает живой SMART дисков и Diagnostics-Performance.
+Sintoma agora	Симптом сейчас
+Capturando (3 s)…	Захват (3 с)…
+Captura PCIe, GPU, CPU, DPC, Pool e eventos dos últimos 3 min e compara com o baseline saudável.	Снимает PCIe, GPU, CPU, DPC, Pool и события за 3 мин и сравнивает с эталоном.
+Relatório copiado (sem dados pessoais) e salvo em diag_report.md.	Отчёт скопирован (без личных данных) и сохранён в diag_report.md.
+Varredura completa (Admin)	Полная проверка (Админ)
+Modo padrão (sem UAC)	Обычный режим (без UAC)
+Crítico	Критично
+Alto	Высокий
+Dica	Совет
+Comprovado	Подтверждено
+Indicativo	Косвенно
+S1 · Seguro	S1 · Безопасно
+S2 · Admin	S2 · Админ
+S3 · Alto impacto	S3 · Высокий риск
+Último desligamento	Последнее выключение
+Boot	Загрузка
+Pronto para diagnosticar	Готово к диагностике
+8 domínios em paralelo · sem IA · somente leitura.	8 областей параллельно · без ИИ · только чтение.
+Sem UAC na varredura padrão	Без UAC при обычной проверке
+Use Como Admin para incluir SMART ao vivo e Diagnostics-Performance.	Нажмите «От админа» для живого SMART и Diagnostics-Performance.
+Melhorias aplicadas — revalide o PC para confirmar o Antes → Depois	Исправления применены — перепроверьте ПК для сравнения До → После
+Revalidar agora	Перепроверить
+Comparação Antes → Depois da última revalidação	Сравнение До → После последней перепроверки
+Algumas alterações só entram em vigor após reiniciar o Windows.	Некоторые изменения вступят в силу после перезагрузки Windows.
+Sintoma ao Vivo: capturando 3 s de PCIe, GPU, CPU, DPC, Pool e eventos…	Живой симптом: сбор 3 с данных PCIe, GPU, CPU, DPC, Pool и событий…
+Sintoma ao Vivo — Comparação Normal → Agora	Живой симптом — сравнение Норма → Сейчас
+Com baseline salvo	С сохранённым эталоном
+Sem baseline prévio (referência padrão)	Без эталона (стандартные пороги)
+Nenhum desvio relevante em CPU, DPC, PCIe ou Kernel Pool durante os 3 segundos capturados.	За 3 секунды заметных отклонений CPU, DPC, PCIe или Kernel Pool не найдено.
+Teste imediato para queda de frames sem pico de CPU/DPC: pressione Win+Ctrl+Shift+B (reinicia apenas o driver de vídeo/DWM em 1 s). Se destravar na hora, o problema é handshake HDMI/VRR/DWM ou driver — não hardware PCIe.	Быстрая проверка падений FPS без скачков CPU/DPC: нажмите Win+Ctrl+Shift+B (перезапуск видеодрайвера/DWM за 1 с). Если сразу отпустит, причина в HDMI/VRR/DWM или драйвере, а не в шине PCIe.
+Analisando o sistema em paralelo…	Параллельная проверка системы…
+Lendo PCIe, SMBIOS/BIOS/RAM, Discos/Eventos, Timeline de boot, Kernel Pool, Vídeo, Drivers e Energia (< 4 s).	Чтение PCIe, SMBIOS/BIOS/RAM, дисков/событий, загрузки, Kernel Pool, видео, драйверов и питания (< 4 с).
+Diagnóstico determinístico completo do PC	Полная детерминированная диагностика ПК
+Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.	Сопоставляет PCIe, BIOS/RAM, диски/SMART, таймлайн загрузки, утечки Kernel Pool, ошибки GPU, старые драйверы и питание — 100% локально, без ИИ и без изменений без подтверждения.
+Fazer diagnóstico agora	Запустить диагностику сейчас
+Ocultar	Скрыть
+Evidências medidas	Измеренные факты
+Melhorias propostas	Предлагаемые исправления
+Aviso de risco:	Предупреждение о риске:
+Admin	Админ
+Reversível no Diário	Обратимо в журнале
+Confirmo que li o aviso de alto impacto (S3) e já fiz backup dos dados importantes.	Подтверждаю, что прочитал предупреждение (S3) и сделал резервную копию важных данных.
+Aplicando…	Применение…
+Aplicar selecionadas	Применить выбранные
+Copiado para a área de transferência.	Скопировано в буфер обмена.
+Diário de alterações do Diagnóstico	Журнал изменений Диагностики
+Só desfaz se o valor atual ainda for o que o Prisma aplicou.	Откат выполняется только если текущее значение не менялось вне Prisma.
+Nenhuma alteração registrada no diário ainda.	В журнале пока нет записей.
+Reversível · pede reinício	Обратимо · нужна перезагрузка
+Reversível na hora	Обратимо сразу
+Capturando sintoma ao vivo (3 s)…	Захват живого симптома (3 с)…
+Sintoma ao vivo capturado: sem desvios de CPU/DPC/PCIe; veja o teste sugerido.	Живой симптом снят: отклонений CPU/DPC/PCIe нет; см. предложенный тест.
+Sintoma ao vivo capturado: {} desvio(s) encontrado(s).	Живой симптом снят: найдено отклонений — {}.
+{} melhoria(s) aplicada(s). Clique em Revalidar agora.	Применено исправлений: {}. Нажмите «Перепроверить».
+{} aplicada(s), {} erro(s). Veja detalhes no painel.	Применено: {}, ошибок: {}. Подробности на панели.
+Resumo rápido da Auditoria	Краткая сводка аудита
+A análise completa (PCIe, BIOS, SMART, boot, Kernel Pool, propostas e guias) agora fica em Diagnóstico.	Полный анализ (PCIe, BIOS, SMART, загрузка, Kernel Pool, исправления и инструкции) теперь в разделе «Диагностика».
+Abrir Diagnóstico	Открыть Диагностику
+Desligamento/reinício lento causado por disco travando ({})	Медленное выключение/перезагрузка из-за зависания диска ({})
+A lentidão no desligamento e os erros de disco têm a mesma causa raiz: o Windows fica preso esperando o flush final de uma unidade com setores/barramento falhando.	Задержка выключения и ошибки диска имеют одну причину: Windows ждёт сброса кэша на неисправный диск.
+Instabilidade de barramento PCIe da GPU (largura degradada)	Нестабильность шины PCIe видеокарты (снижена ширина)
+A placa de vídeo está negociando menos pistas PCIe do que suporta, combinada com erros de vídeo e/ou BIOS antiga — causa clássica de quedas bruscas de FPS, microstutter e travamentos `nvlddmkm 153`.	Видеокарта работает на меньшем числе линий PCIe вместе с ошибками видео или старым BIOS — классическая причина просадок FPS и `nvlddmkm 153`.
+Lentidão progressiva: pressão combinada de Kernel Pool, memória virtual e espaço em C:	Нарастающее замедление: Kernel Pool, файл подкачки и нехватка места на C:
+O acúmulo de Kernel NonPaged Pool, eventos de falta de commit e o estrangulamento de C:/pagefile se retroalimentam ao longo do uso.	Рост NonPaged Pool, ошибки нехватки commit и нехватка места на C: взаимно усиливают тормоза.
+Re-Size BAR (Above 4G Decoding) desligado na GPU	Re-Size BAR (Above 4G Decoding) отключён на GPU
+A GPU tem 8 GB+ de VRAM mas a janela BAR1 está limitada a 256 MiB. Religar Above 4G + Re-Size BAR na BIOS melhora o desempenho em jogos compatíveis.	У видеокарты 8+ ГБ VRAM, но BAR1 ограничен 256 МиБ. Включение Above 4G + Re-Size BAR в BIOS ускоряет игры.
+Nenhum problema crítico ou moderado detectado	Критических и средних проблем не обнаружено
+PCIe, discos, boot, memória, vídeo, drivers e energia passaram nas checagens sem alertas graves.	PCIe, диски, загрузка, память, видео, драйверы и питание прошли проверку без серьёзных проблем.
+Colocar {} ({}) em Offline	Перевести {} ({}) в Offline
+Marca PhysicalDrive{} (modelo {}, serial {}) como Offline no Windows (validado antes de executar).	Переводит PhysicalDrive{} (модель {}, серийный {}) в Offline в Windows (с повторной проверкой).
+ALTO IMPACTO: o disco desaparece do Explorador de Arquivos até ser religado no Gerenciamento de Disco. Confirme que já copiou os dados importantes antes de aplicar.	ВЫСОКИЙ РИСК: диск исчезнет из Проводника до включения в «Управлении дисками». Сначала скопируйте важные данные.
+Mover pagefile.sys para {}: (gerenciado pelo sistema)	Перенести pagefile.sys на {}: (по выбору системы)
+Altera PagingFiles para `{}:\\pagefile.sys 0 0` liberando o espaço preso em C:.	Задаёт PagingFiles `{}:\\pagefile.sys 0 0`, освобождая место на C:.
+Pagefile fora de C:: o Windows não consegue gravar dump de tela azul (BSOD) sem um pagefile mínimo em C:. Requer reinício e pode ser desfeito no Diário.	Pagefile не на C:: Windows не запишет дамп BSOD без минимального файла подкачки на C:. Нужна перезагрузка; обратимо в журнале.
+Sem perda de dados pessoais. O plano AC ativo pode consumir ligeiramente mais energia em repouso; reversível em 1 clique no Diário.	Без потери личных данных. План питания от сети может потреблять чуть больше в простое; обратимо в журнале.
+Guia passo a passo: Link PCIe e BIOS ({})	Пошаговое руководство: PCIe и BIOS ({})
+RISCO FÍSICO/FIRMWARE: Nunca desligue a energia durante atualização de BIOS (EZ Flash). Se o BitLocker estiver ligado, salve a chave de recuperação antes.	РИСК ПРОШИВКИ: Не отключайте питание во время обновления BIOS. При включённом BitLocker сначала сохраните ключ восстановления.
+Plano de resgate: {} ({})	План спасения: {} ({})
+RISCO DE PERDA DE DADOS: Faça backup antes de qualquer ação. Nunca desplugue o cabo SATA com o PC ligado.	РИСК ПОТЕРИ ДАННЫХ: Сделайте резервную копию до любых действий. Не отключайте кабель SATA при включённом ПК.
+Disco secundário confirmado (não é o disco do Windows).	Подтверждён вторичный диск (не системный диск Windows).
+Este é o disco do Windows: colocá-lo Offline é bloqueado por segurança.	Это системный диск Windows: перевод в Offline заблокирован.
+Exclusões recomendadas no antivírus ({})	Рекомендуемые исключения антивируса ({})
+REGRA FIXA DE SEGURANÇA: Nunca adicione `Downloads`, Área de Trabalho ou pastas de navegadores às exclusões do antivírus. O Prisma nunca desativa sua proteção automaticamente.	ПРАВИЛО БЕЗОПАСНОСТИ: Никогда не добавляйте «Загрузки», Рабочий стол и папки браузеров в исключения. Prisma не отключает защиту сам.
+{} pastas reais de compilação/jogos/cache verificadas neste PC.	На этом ПК проверено реальных папок сборки/игр/кэша: {}.
+Antivírus com Autodefesa bloqueiam alterações automáticas: adicione as pastas abaixo manualmente no painel do antivírus.	Самозащита антивируса блокирует автоизменения: добавьте папки вручную.
+ALERTA BITLOCKER ATIVO em C:: salve a chave de recuperação de 48 dígitos na sua conta Microsoft antes de mexer na BIOS — atualizar a BIOS pode travar o Windows pedindo a chave.	ВНИМАНИЕ — BITLOCKER АКТИВЕН на C:: сохраните 48-значный ключ восстановления перед обновлением BIOS.
+BitLocker em C: desligado — seguro atualizar a BIOS sem risco de bloqueio de criptografia.	BitLocker на C: выключен — обновление BIOS безопасно.
+Status do BitLocker não confirmado: confira em Configurações > Privacidade e segurança > Criptografia de dispositivo antes de atualizar a BIOS.	Статус BitLocker не подтверждён: проверьте в Параметрах перед обновлением BIOS.
+Conta Microsoft detectada: atualizar a BIOS reseta o TPM e pode exigir redefinir o PIN do Windows Hello. Tenha sua senha e o app Authenticator à mão.	Обнаружена учётная запись Microsoft: обновление BIOS сбрасывает TPM и может потребовать сброс PIN Windows Hello.
+Conta local do Windows detectada (sem dependência de PIN Windows Hello na nuvem).	Обнаружена локальная учётная запись Windows.
+Abrir Cópia de disco com defeito	Открыть копирование с неисправного диска
+Abrir Gerenciamento de Disco	Открыть Управление дисками
+Reiniciar na BIOS	Перезагрузить в BIOS
+Reiniciar em Modo de Segurança	Перезагрузить в безопасный режим
+Abrir Tela do Windows	Открыть настройки дисплея
+Ver Discos e redes	Открыть Диски и сети
+Alertas ativos	Активные предупреждения
+Espaço livre em C:	Свободно на C:
+Link PCIe GPU	Линия PCIe GPU
+Desligar PCIe ASPM no plano AC	Отключить PCIe ASPM в плане питания
+Mover pagefile.sys para K: (gerenciado pelo sistema)	Перенести pagefile.sys на K: (по выбору системы)
+Desligamento/reinício de {}: {}% ({}) em `{}` de `{}`{}	Выключение/перезагрузка {}: {}% ({}) занял `{}` на `{}`{}
+Ntfs/Operational 147: volume `{}` ({}) travou por {} em `{}` (processo `{}`).	Ntfs/Operational 147: том `{}` ({}) завис на {} во время `{}` (процесс `{}`).
+Driver `disk` ID 7 (blocos defeituosos): {} eventos em 30 dias no Disco {}.	Драйвер `disk` ID 7 (битые блоки): {} событий за 30 дней на диске {}.
+Controladora (`storahci`/`stornvme`) ID 129 (reset de barramento): {} vezes em 30 dias.	Контроллер (`storahci`/`stornvme`) ID 129 (сброс шины): {} раз за 30 дней.
+SMART: pendentes {}, incorrigíveis {}, realocados {}.	SMART: нестабильных {}, неисправимых {}, переназначенных {}.
+GPU {} rodando em PCIe {}.0 x{} (máximo da placa: {}.0 x{} — largura nunca reduz por economia de energia).	GPU {} работает в PCIe {}.0 x{} (макс.: {}.0 x{} — число линий не снижается для энергосбережения).
+Contador de retransmissões PCIe (ReplayCounter): {} erros de link.	Счётчик повторов PCIe (ReplayCounter): {} ошибок связи.
+Erros `nvlddmkm` ID 153: {} em 30 dias ({} nos últimos 3 dias).	Ошибки `nvlddmkm` ID 153: {} за 30 дней ({} за последние 3 дня).
+BIOS {} ({}, {} meses) na placa `{}`.	BIOS {} ({}, {} мес.) на плате `{}`.
+Kernel NonPaged Pool em {} ({}% da RAM; variação na amostra: {} MB).	Kernel NonPaged Pool: {} ({}% ОЗУ; дельта: {} МБ).
+Esgotamento de memória (Resource-Exhaustion-Detector 2004): {} eventos nos últimos 30 dias.	Нехватка памяти (Resource-Exhaustion-Detector 2004): {} событий за 30 дней.
+C: com {} livres ({}%) e pagefile.sys fixo de {} MB ocupando o disco do sistema.	На C: свободно {} ({}%), фиксированный pagefile.sys {} МБ занимает системный диск.
+1. Desligue o PC da tomada, aperte o botão Power por 5 s para descarregar e reencaixe a placa de vídeo no slot PCIe x16 principal (se usar cabo riser, teste direto na placa-mãe e limpe suavemente os contatos dourados com borracha limpa).	1. Обесточьте ПК, зажмите кнопку питания на 5 с и переустановите видеокарту в основной слот PCIe x16 (без райзера).
+2. Confira a BIOS da placa exata `{}` (atual: {}). Baixe somente a BIOS do modelo EXATO (atenção a sufixos como `(WI-FI)` vs `WIFI II`), coloque no pendrive FAT32 e atualize pelo utilitário da própria BIOS (EZ Flash / Q-Flash / M-Flash).	2. Проверьте BIOS для точной модели `{}` (текущий: {}) и обновите с флешки FAT32 через утилиту BIOS.
+3. Após atualizar/revisar a BIOS, reative: XMP/DOCP (RAM na velocidade nominal), SVM / VT-x (virtualização), Above 4G Decoding + Re-Size BAR (desempenho GPU), e confira se PCIe Bifurcation está em Auto/x16.	3. После обновления BIOS снова включите XMP/DOCP, SVM/VT-x, Above 4G + Re-Size BAR и проверьте PCIe Bifurcation (Auto/x16).
+4. Se a largura/estabilidade PCIe continuar oscilando, teste fixar `PCIEX16 Link Speed = Gen 3` na BIOS para isolar ruído elétrico de slot/riser.	4. Если ширина PCIe продолжает скакать, проверьте режим `PCIEX16 Link Speed = Gen 3` в BIOS.
+5. Se os erros `nvlddmkm` / TDR persistirem com o link em x16 estável, faça instalação limpa do driver usando DDU em Modo de Segurança (desconectado da internet).	5. Если ошибки `nvlddmkm`/TDR сохраняются при стабильном x16, переустановите драйвер через DDU в безопасном режиме.
+1. NÃO rode `chkdsk /r` em {} ({}): varreduras de superfície forçam leituras repetidas em setores morrendo e podem travar o disco de vez.	1. НЕ запускайте `chkdsk /r` на {} ({}): проверка поверхности добивает умирающие сектора.
+2. Copie imediatamente os arquivos importantes usando a cópia resiliente do Prisma (lê uma vez, pula setores defeituosos e registra o que falhou).	2. Срочно скопируйте важные файлы через устойчивое копирование Prisma (читает один раз и пропускает битые сектора).
+3. Depois do backup, coloque o disco em Offline (pela proposta S3 acima ou pelo Gerenciamento de Disco) para eliminar travamentos no Windows e nos desligamentos.	3. После резервной копии переведите диск в Offline (предложение S3 выше или Управление дисками), чтобы убрать зависания.
+4. Com o PC desligado da tomada, desconecte o cabo SATA e de energia do disco (ou troque o cabo SATA se suspeitar de mau contato) e substitua a unidade.	4. При обесточенном ПК отключите кабель SATA и питания диска и замените накопитель.
+3. Como este é o disco do Windows, clone/reinstale o sistema em um SSD saudável assim que o backup terminar.	3. Так как это диск Windows, перенесите систему на исправный SSD сразу после бэкапа.
+1. Abra o painel do {} > Proteção / Exceções de verificação em tempo real (e Advanced Threat Defense, se existir).	1. Откройте панель {} > Защита / Исключения проверки в реальном времени.
+2. Copie e adicione apenas estas pastas verificadas de build, cache e bibliotecas de jogos (uma por linha):	2. Скопируйте и добавьте только эти проверенные папки сборок, кэша и игр (по одной в строке):
+3. Reinicie o PC após aplicar as exclusões para liberar o Kernel NonPaged Pool já acumulado e clique em Revalidar agora.	3. Перезагрузите ПК после добавления исключений для очистки NonPaged Pool и нажмите «Перепроверить».

@@ -159,7 +159,7 @@ pub fn abbr_ok(a: &str) -> bool {
 
 /// Ações do Prisma que um botão pode chamar: todas as que têm atalho, mais HDR, Bluetooth e
 /// bateria. A ordem é a do arquivo: só cresce no fim. `SOUND + n` troca para a combinação de som n.
-pub const ACTIONS: [&str; 62] = [
+pub const ACTIONS: [&str; 63] = [
     "Foto da área",
     "Foto da tela inteira",
     "Foto da janela em foco",
@@ -224,6 +224,7 @@ pub const ACTIONS: [&str; 62] = [
     "Página Jogos",
     "Página Backup",
     "Página Lembretes",
+    "Página Diagnóstico",
 ];
 /// Ação que abre e fecha o teclado do Prisma (`sys::osk`).
 pub const KEYBOARD: u8 = 26;
@@ -237,7 +238,7 @@ pub const MACRO_REC: u8 = 90;
 /// Ações fora de `ACTIONS` (que termina nas páginas), a partir de `MACRO_REC`. A ordem é a do arquivo:
 /// só crescem no fim, até antes de `SOUND`. Função nova do Prisma entra aqui (e ganha atalho na
 /// página Atalhos e lugar no radial sozinha).
-pub const MORE: [&str; 7] = [
+pub const MORE: [&str; 8] = [
     "Gravar macro e parar",
     "Foto do monitor do mouse",
     "Mostrar e esconder o Prisma",
@@ -245,9 +246,12 @@ pub const MORE: [&str; 7] = [
     "Ligar e desligar o shader",
     "Menu do shader no jogo",
     "Ligar e desligar o modo Desktop",
+    "Capturar sintoma agora",
 ];
 /// Ação que liga e desliga o modo Desktop (`set_desktop`).
 pub const DESKTOP_MODE: u8 = 96;
+/// Ação que dispara a captura do Modo Sintoma ao Vivo (3 s) e abre a página Diagnóstico.
+pub const DIAG_LIVE: u8 = 97;
 /// "Foto do monitor do mouse": captura, como 0 a 5 (o radial some antes da foto).
 pub const SHOT_MON: u8 = 91;
 
@@ -314,6 +318,7 @@ pub fn action_section(n: u8) -> Option<&'static str> {
         92 => "Configurações",
         93 => "HDR",
         94 | 95 => "Shaders",
+        DIAG_LIVE => "Diagnóstico",
         29..=31 => "Energia",
         32 => "Compartilhar tela",
         n if n >= SOUND => "Som",
@@ -3922,7 +3927,7 @@ buzz 9
             "prisma-profile 1\nname x\ntext ob-g Oi\nlayer - B",
             "prisma-profile 1\nname x\ntext obg Oi\ntext obg Tchau\nlayer - B",
             "prisma-profile 1\nname x\ntext obg Oi\nlayer - B\nbind 0 A press text 1",
-            "prisma-profile 1\nname x\nlayer - B\nbind 0 A press action 62",
+            "prisma-profile 1\nname x\nlayer - B\nbind 0 A press action 63",
             "prisma-profile 1\nname x\nlayer - B\nbind 0 A press action 112",
             "prisma-profile 1\nname x\nlayer - B\nturbo A 1 500 on",
             "prisma-profile 1\nname x\nlayer - B\nturbo A 2 500 maybe",

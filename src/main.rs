@@ -96,6 +96,10 @@ fn main() {
     if let Some(code) = sys::eqapo::run_arg() {
         std::process::exit(code);
     }
+    // Cópia de administrador do Diagnóstico (--diag-apply=<json> ou --diag-scan) e sai.
+    if let Some(code) = sys::diag::run_arg() {
+        std::process::exit(code);
+    }
     // Cópia vigia da tela virtual: espera o host sair, de qualquer jeito, e devolve as telas daqui.
     if sys::vdd::run_arg() {
         return;

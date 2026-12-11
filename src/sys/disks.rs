@@ -283,6 +283,11 @@ pub struct Health {
     pub temp: Option<i32>,
     pub hours: Option<u64>,
     pub details: Vec<(String, String)>,
+    pub pending: u64,
+    pub uncorrectable: u64,
+    pub reallocated: u64,
+    pub media_errors: u64,
+    pub life_pct: Option<u32>,
 }
 
 fn nvme(h: HANDLE) -> Option<Health> {
@@ -342,6 +347,9 @@ fn nvme(h: HANDLE) -> Option<Health> {
             ("Desligamentos incorretos".into(), unsafe_off.to_string()),
             ("Erros de mídia".into(), errors.to_string()),
         ],
+        media_errors: errors,
+        life_pct: Some(life),
+        ..Default::default()
     })
 }
 
@@ -484,10 +492,15 @@ fn judge_smart(attrs: &[Attr], failing: bool, ssd: bool) -> Health {
         temp,
         hours,
         details,
+        pending,
+        uncorrectable: uncorrect,
+        reallocated: realloc,
+        media_errors: 0,
+        life_pct: life,
     }
 }
 
-fn read_health(number: u32, bus: u32, ssd: bool) -> Health {
+pub(crate) fn read_health(number: u32, bus: u32, ssd: bool) -> Health {
     let none = |s: &str| Health { summary: s.to_string(), ..Default::default() };
     let access = (GENERIC_READ.0 | GENERIC_WRITE.0) as u32;
     let Some(h) = open(&format!("\\\\.\\PhysicalDrive{number}"), access) else {

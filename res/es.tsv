@@ -4104,3 +4104,137 @@ Porta da Web UI do qBittorrent (ex.: 8080 ou 8081).	Puerto de la Web UI de qBitt
 Retomar sozinho se o PC reiniciar	Reanudar solo si el PC se reinicia
 Retomando automaticamente (aguardando o qBittorrent abrir)…	Reanudando automáticamente (esperando a que abra qBittorrent)…
 Ative Opções → Web UI no qBittorrent, ajuste a porta se precisar e clique em Testar conexão.	Activa Opciones → Interfaz web en qBittorrent, ajusta el puerto si hace falta y pulsa Probar conexión.
+Página Diagnóstico	Página Diagnóstico
+Capturar sintoma agora	Capturar síntoma ahora
+Varredura determinística de hardware, discos, boot, memória, GPU e energia.	Escaneo determinista de hardware, discos, arranque, memoria, GPU y energía.
+Varredura determinística de hardware, discos, boot, memória, GPU e energia (zero IA).	Escaneo determinista de hardware, discos, arranque, memoria, GPU y energía (sin IA).
+Fazer diagnóstico	Ejecutar diagnóstico
+Analisando…	Analizando…
+Como Admin	Como Admin
+Inclui SMART ao vivo dos discos e Diagnostics-Performance.	Incluye SMART en vivo de discos y Diagnostics-Performance.
+Sintoma agora	Síntoma ahora
+Capturando (3 s)…	Capturando (3 s)…
+Captura PCIe, GPU, CPU, DPC, Pool e eventos dos últimos 3 min e compara com o baseline saudável.	Captura PCIe, GPU, CPU, DPC, Pool y eventos de los últimos 3 min y compara con la línea base sana.
+Relatório copiado (sem dados pessoais) e salvo em diag_report.md.	Informe copiado (sin datos personales) y guardado en diag_report.md.
+Varredura completa (Admin)	Escaneo completo (Admin)
+Modo padrão (sem UAC)	Modo estándar (sin UAC)
+Crítico	Crítico
+Alto	Alto
+Dica	Consejo
+Comprovado	Comprobado
+Indicativo	Indicativo
+S1 · Seguro	S1 · Seguro
+S2 · Admin	S2 · Admin
+S3 · Alto impacto	S3 · Alto impacto
+Último desligamento	Último apagado
+Boot	Arranque
+Pronto para diagnosticar	Listo para diagnosticar
+8 domínios em paralelo · sem IA · somente leitura.	8 dominios en paralelo · sin IA · solo lectura.
+Sem UAC na varredura padrão	Sin UAC en el escaneo estándar
+Use Como Admin para incluir SMART ao vivo e Diagnostics-Performance.	Usa Como Admin para incluir SMART en vivo y Diagnostics-Performance.
+Melhorias aplicadas — revalide o PC para confirmar o Antes → Depois	Mejoras aplicadas — revalida el PC para confirmar Antes → Después
+Revalidar agora	Revalidar ahora
+Comparação Antes → Depois da última revalidação	Comparación Antes → Después de la última revalidación
+Algumas alterações só entram em vigor após reiniciar o Windows.	Algunos cambios solo surten efecto tras reiniciar Windows.
+Sintoma ao Vivo: capturando 3 s de PCIe, GPU, CPU, DPC, Pool e eventos…	Síntoma en vivo: capturando 3 s de PCIe, GPU, CPU, DPC, Pool y eventos…
+Sintoma ao Vivo — Comparação Normal → Agora	Síntoma en vivo — Comparación Normal → Ahora
+Com baseline salvo	Con línea base guardada
+Sem baseline prévio (referência padrão)	Sin línea base previa (referencia estándar)
+Nenhum desvio relevante em CPU, DPC, PCIe ou Kernel Pool durante os 3 segundos capturados.	Sin desviaciones relevantes en CPU, DPC, PCIe o Kernel Pool durante los 3 segundos capturados.
+Teste imediato para queda de frames sem pico de CPU/DPC: pressione Win+Ctrl+Shift+B (reinicia apenas o driver de vídeo/DWM em 1 s). Se destravar na hora, o problema é handshake HDMI/VRR/DWM ou driver — não hardware PCIe.	Prueba inmediata para caída de fotogramas sin pico de CPU/DPC: pulsa Win+Ctrl+Shift+B (reinicia solo el controlador gráfico/DWM en 1 s). Si se destraba al instante, el problema es HDMI/VRR/DWM o controlador, no hardware PCIe.
+Analisando o sistema em paralelo…	Analizando el sistema en paralelo…
+Lendo PCIe, SMBIOS/BIOS/RAM, Discos/Eventos, Timeline de boot, Kernel Pool, Vídeo, Drivers e Energia (< 4 s).	Leyendo PCIe, SMBIOS/BIOS/RAM, Discos/Eventos, línea de arranque, Kernel Pool, Vídeo, Controladores y Energía (< 4 s).
+Diagnóstico determinístico completo do PC	Diagnóstico determinista completo del PC
+Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.	Cruza PCIe, BIOS/RAM, discos/SMART, línea de reinicio/arranque, fugas de Kernel Pool, errores de GPU, controladores antiguos y energía — 100% local, sin IA y sin cambiar nada sin tu confirmación.
+Fazer diagnóstico agora	Ejecutar diagnóstico ahora
+Ocultar	Ocultar
+Evidências medidas	Evidencias medidas
+Melhorias propostas	Mejoras propuestas
+Aviso de risco:	Aviso de riesgo:
+Admin	Admin
+Reversível no Diário	Reversible en el Diario
+Confirmo que li o aviso de alto impacto (S3) e já fiz backup dos dados importantes.	Confirmo que leí el aviso de alto impacto (S3) y respaldé mis datos importantes.
+Aplicando…	Aplicando…
+Aplicar selecionadas	Aplicar seleccionadas
+Copiado para a área de transferência.	Copiado al portapapeles.
+Diário de alterações do Diagnóstico	Diario de cambios del Diagnóstico
+Só desfaz se o valor atual ainda for o que o Prisma aplicou.	Solo deshace si el valor actual sigue siendo el aplicado por Prisma.
+Nenhuma alteração registrada no diário ainda.	Aún no hay cambios registrados en el diario.
+Reversível · pede reinício	Reversible · requiere reinicio
+Reversível na hora	Reversible al instante
+Capturando sintoma ao vivo (3 s)…	Capturando síntoma en vivo (3 s)…
+Sintoma ao vivo capturado: sem desvios de CPU/DPC/PCIe; veja o teste sugerido.	Síntoma en vivo capturado: sin desvíos de CPU/DPC/PCIe; mira la prueba sugerida.
+Sintoma ao vivo capturado: {} desvio(s) encontrado(s).	Síntoma en vivo capturado: {} desvío(s) encontrado(s).
+{} melhoria(s) aplicada(s). Clique em Revalidar agora.	{} mejora(s) aplicada(s). Pulsa Revalidar ahora.
+{} aplicada(s), {} erro(s). Veja detalhes no painel.	{} aplicada(s), {} error(es). Revisa los detalles en el panel.
+Resumo rápido da Auditoria	Resumen rápido de Auditoría
+A análise completa (PCIe, BIOS, SMART, boot, Kernel Pool, propostas e guias) agora fica em Diagnóstico.	El análisis completo (PCIe, BIOS, SMART, arranque, Kernel Pool, mejoras y guías) ahora está en Diagnóstico.
+Abrir Diagnóstico	Abrir Diagnóstico
+Desligamento/reinício lento causado por disco travando ({})	Apagado/reinicio lento causado por disco bloqueado ({})
+A lentidão no desligamento e os erros de disco têm a mesma causa raiz: o Windows fica preso esperando o flush final de uma unidade com setores/barramento falhando.	La lentitud al apagar y los errores de disco tienen la misma causa raíz: Windows se queda esperando el vaciado final de una unidad con sectores/bus fallando.
+Instabilidade de barramento PCIe da GPU (largura degradada)	Inestabilidad del bus PCIe de la GPU (ancho degradado)
+A placa de vídeo está negociando menos pistas PCIe do que suporta, combinada com erros de vídeo e/ou BIOS antiga — causa clássica de quedas bruscas de FPS, microstutter e travamentos `nvlddmkm 153`.	La GPU negocia menos líneas PCIe de las soportadas junto con errores de vídeo o BIOS antigua — causa clásica de caídas bruscas de FPS y errores `nvlddmkm 153`.
+Lentidão progressiva: pressão combinada de Kernel Pool, memória virtual e espaço em C:	Lentitud progresiva: presión combinada de Kernel Pool, memoria virtual y espacio en C:
+O acúmulo de Kernel NonPaged Pool, eventos de falta de commit e o estrangulamento de C:/pagefile se retroalimentam ao longo do uso.	El crecimiento de Kernel NonPaged Pool, eventos de falta de commit y poco espacio en C:/pagefile se retroalimentan con el uso.
+Re-Size BAR (Above 4G Decoding) desligado na GPU	Re-Size BAR (Above 4G Decoding) desactivado en la GPU
+A GPU tem 8 GB+ de VRAM mas a janela BAR1 está limitada a 256 MiB. Religar Above 4G + Re-Size BAR na BIOS melhora o desempenho em jogos compatíveis.	La GPU tiene 8 GB+ de VRAM pero BAR1 está limitado a 256 MiB. Activar Above 4G + Re-Size BAR en la BIOS mejora el rendimiento en juegos compatibles.
+Nenhum problema crítico ou moderado detectado	No se detectaron problemas críticos ni moderados
+PCIe, discos, boot, memória, vídeo, drivers e energia passaram nas checagens sem alertas graves.	PCIe, discos, arranque, memoria, vídeo, controladores y energía pasaron las comprobaciones sin alertas graves.
+Colocar {} ({}) em Offline	Poner {} ({}) sin conexión (Offline)
+Marca PhysicalDrive{} (modelo {}, serial {}) como Offline no Windows (validado antes de executar).	Marca PhysicalDrive{} (modelo {}, serie {}) como Offline en Windows (revalidado antes de ejecutar).
+ALTO IMPACTO: o disco desaparece do Explorador de Arquivos até ser religado no Gerenciamento de Disco. Confirme que já copiou os dados importantes antes de aplicar.	ALTO IMPACTO: el disco desaparece del Explorador hasta volver a ponerlo en línea en Administración de discos. Confirma que ya hiciste copia de seguridad.
+Mover pagefile.sys para {}: (gerenciado pelo sistema)	Mover pagefile.sys a {}: (administrado por el sistema)
+Altera PagingFiles para `{}:\\pagefile.sys 0 0` liberando o espaço preso em C:.	Cambia PagingFiles a `{}:\\pagefile.sys 0 0` liberando el espacio ocupado en C:.
+Pagefile fora de C:: o Windows não consegue gravar dump de tela azul (BSOD) sem um pagefile mínimo em C:. Requer reinício e pode ser desfeito no Diário.	Pagefile fuera de C:: Windows no puede guardar volcados BSOD sin un pagefile mínimo en C:. Requiere reinicio y puede deshacerse en el Diario.
+Sem perda de dados pessoais. O plano AC ativo pode consumir ligeiramente mais energia em repouso; reversível em 1 clique no Diário.	Sin pérdida de datos personales. El plan AC activo puede consumir algo más en reposo; reversible en 1 clic desde el Diario.
+Guia passo a passo: Link PCIe e BIOS ({})	Guía paso a paso: Enlace PCIe y BIOS ({})
+RISCO FÍSICO/FIRMWARE: Nunca desligue a energia durante atualização de BIOS (EZ Flash). Se o BitLocker estiver ligado, salve a chave de recuperação antes.	RIESGO FÍSICO/FIRMWARE: Nunca cortes la corriente durante una actualización de BIOS. Si BitLocker está activo, guarda primero la clave de recuperación.
+Plano de resgate: {} ({})	Plan de rescate: {} ({})
+RISCO DE PERDA DE DADOS: Faça backup antes de qualquer ação. Nunca desplugue o cabo SATA com o PC ligado.	RIESGO DE PÉRDIDA DE DATOS: Haz copia de seguridad antes de actuar. Nunca desconectes el cable SATA con el PC encendido.
+Disco secundário confirmado (não é o disco do Windows).	Disco secundario confirmado (no es el disco de Windows).
+Este é o disco do Windows: colocá-lo Offline é bloqueado por segurança.	Este es el disco de Windows: ponerlo Offline está bloqueado por seguridad.
+Exclusões recomendadas no antivírus ({})	Exclusiones recomendadas en el antivirus ({})
+REGRA FIXA DE SEGURANÇA: Nunca adicione `Downloads`, Área de Trabalho ou pastas de navegadores às exclusões do antivírus. O Prisma nunca desativa sua proteção automaticamente.	REGLA FIJA DE SEGURIDAD: Nunca añadas `Descargas`, Escritorio o carpetas de navegadores a exclusiones. Prisma nunca desactiva tu antivirus automáticamente.
+{} pastas reais de compilação/jogos/cache verificadas neste PC.	{} carpetas reales de compilación/juegos/caché verificadas en este PC.
+Antivírus com Autodefesa bloqueiam alterações automáticas: adicione as pastas abaixo manualmente no painel do antivírus.	La autodefensa del antivirus bloquea cambios automáticos: añade las carpetas abajo manualmente.
+ALERTA BITLOCKER ATIVO em C:: salve a chave de recuperação de 48 dígitos na sua conta Microsoft antes de mexer na BIOS — atualizar a BIOS pode travar o Windows pedindo a chave.	ALERTA BITLOCKER ACTIVO en C:: guarda la clave de recuperación de 48 dígitos en tu cuenta Microsoft antes de tocar la BIOS.
+BitLocker em C: desligado — seguro atualizar a BIOS sem risco de bloqueio de criptografia.	BitLocker en C: desactivado — seguro actualizar la BIOS sin riesgo de bloqueo.
+Status do BitLocker não confirmado: confira em Configurações > Privacidade e segurança > Criptografia de dispositivo antes de atualizar a BIOS.	Estado de BitLocker sin confirmar: revísalo en Configuración antes de actualizar la BIOS.
+Conta Microsoft detectada: atualizar a BIOS reseta o TPM e pode exigir redefinir o PIN do Windows Hello. Tenha sua senha e o app Authenticator à mão.	Cuenta Microsoft detectada: actualizar la BIOS reinicia el TPM y puede pedir restablecer tu PIN de Windows Hello.
+Conta local do Windows detectada (sem dependência de PIN Windows Hello na nuvem).	Cuenta local de Windows detectada (sin dependencia de PIN en la nube).
+Abrir Cópia de disco com defeito	Abrir Copia de disco dañado
+Abrir Gerenciamento de Disco	Abrir Administración de discos
+Reiniciar na BIOS	Reiniciar en la BIOS
+Reiniciar em Modo de Segurança	Reiniciar en Modo seguro
+Abrir Tela do Windows	Abrir Pantalla de Windows
+Ver Discos e redes	Ver Discos y redes
+Alertas ativos	Alertas activas
+Espaço livre em C:	Espacio libre en C:
+Link PCIe GPU	Enlace PCIe GPU
+Desligar PCIe ASPM no plano AC	Desactivar PCIe ASPM en el plan AC
+Mover pagefile.sys para K: (gerenciado pelo sistema)	Mover pagefile.sys a K: (administrado por el sistema)
+Desligamento/reinício de {}: {}% ({}) em `{}` de `{}`{}	Apagado/reinicio de {}: {}% ({}) en `{}` de `{}`{}
+Ntfs/Operational 147: volume `{}` ({}) travou por {} em `{}` (processo `{}`).	Ntfs/Operational 147: volumen `{}` ({}) bloqueado por {} en `{}` (proceso `{}`).
+Driver `disk` ID 7 (blocos defeituosos): {} eventos em 30 dias no Disco {}.	Controlador `disk` ID 7 (sectores dañados): {} eventos en 30 días en Disco {}.
+Controladora (`storahci`/`stornvme`) ID 129 (reset de barramento): {} vezes em 30 dias.	Controladora (`storahci`/`stornvme`) ID 129 (reinicio de bus): {} veces en 30 días.
+SMART: pendentes {}, incorrigíveis {}, realocados {}.	SMART: pendientes {}, incorregibles {}, reasignados {}.
+GPU {} rodando em PCIe {}.0 x{} (máximo da placa: {}.0 x{} — largura nunca reduz por economia de energia).	GPU {} funcionando en PCIe {}.0 x{} (máximo: {}.0 x{} — el ancho nunca baja por ahorro de energía).
+Contador de retransmissões PCIe (ReplayCounter): {} erros de link.	Contador de retransmisiones PCIe (ReplayCounter): {} errores de enlace.
+Erros `nvlddmkm` ID 153: {} em 30 dias ({} nos últimos 3 dias).	Errores `nvlddmkm` ID 153: {} en 30 días ({} en los últimos 3 días).
+BIOS {} ({}, {} meses) na placa `{}`.	BIOS {} ({}, {} meses) en placa `{}`.
+Kernel NonPaged Pool em {} ({}% da RAM; variação na amostra: {} MB).	Kernel NonPaged Pool en {} ({}% de RAM; cambio en muestra: {} MB).
+Esgotamento de memória (Resource-Exhaustion-Detector 2004): {} eventos nos últimos 30 dias.	Agotamiento de memoria (Resource-Exhaustion-Detector 2004): {} eventos en los últimos 30 días.
+C: com {} livres ({}%) e pagefile.sys fixo de {} MB ocupando o disco do sistema.	C: con {} libres ({}%) y pagefile.sys fijo de {} MB ocupando el disco del sistema.
+1. Desligue o PC da tomada, aperte o botão Power por 5 s para descarregar e reencaixe a placa de vídeo no slot PCIe x16 principal (se usar cabo riser, teste direto na placa-mãe e limpe suavemente os contatos dourados com borracha limpa).	1. Desenchufa el PC, pulsa Encendido 5 s para descargar y vuelve a insertar la GPU en la ranura PCIe x16 principal (sin riser si usas uno).
+2. Confira a BIOS da placa exata `{}` (atual: {}). Baixe somente a BIOS do modelo EXATO (atenção a sufixos como `(WI-FI)` vs `WIFI II`), coloque no pendrive FAT32 e atualize pelo utilitário da própria BIOS (EZ Flash / Q-Flash / M-Flash).	2. Revisa la BIOS del modelo EXACTO `{}` (actual: {}) y actualiza desde USB FAT32 con la utilidad de la BIOS.
+3. Após atualizar/revisar a BIOS, reative: XMP/DOCP (RAM na velocidade nominal), SVM / VT-x (virtualização), Above 4G Decoding + Re-Size BAR (desempenho GPU), e confira se PCIe Bifurcation está em Auto/x16.	3. Tras actualizar la BIOS, reactiva XMP/DOCP, SVM/VT-x, Above 4G + Re-Size BAR y verifica PCIe Bifurcation en Auto/x16.
+4. Se a largura/estabilidade PCIe continuar oscilando, teste fixar `PCIEX16 Link Speed = Gen 3` na BIOS para isolar ruído elétrico de slot/riser.	4. Si el enlace PCIe sigue oscilando, prueba fijar `PCIEX16 Link Speed = Gen 3` en la BIOS.
+5. Se os erros `nvlddmkm` / TDR persistirem com o link em x16 estável, faça instalação limpa do driver usando DDU em Modo de Segurança (desconectado da internet).	5. Si persisten errores `nvlddmkm`/TDR con x16 estable, reinstala el driver con DDU en Modo seguro sin internet.
+1. NÃO rode `chkdsk /r` em {} ({}): varreduras de superfície forçam leituras repetidas em setores morrendo e podem travar o disco de vez.	1. NO ejecutes `chkdsk /r` en {} ({}): el análisis de superficie fuerza sectores moribundos y puede bloquear el disco.
+2. Copie imediatamente os arquivos importantes usando a cópia resiliente do Prisma (lê uma vez, pula setores defeituosos e registra o que falhou).	2. Copia enseguida los archivos importantes con la copia resiliente de Prisma (lee una vez y salta sectores dañados).
+3. Depois do backup, coloque o disco em Offline (pela proposta S3 acima ou pelo Gerenciamento de Disco) para eliminar travamentos no Windows e nos desligamentos.	3. Tras la copia, pon el disco Offline (propuesta S3 o Administración de discos) para eliminar los bloqueos.
+4. Com o PC desligado da tomada, desconecte o cabo SATA e de energia do disco (ou troque o cabo SATA se suspeitar de mau contato) e substitua a unidade.	4. Con el PC desenchufado, desconecta el cable SATA y de alimentación y reemplaza la unidad.
+3. Como este é o disco do Windows, clone/reinstale o sistema em um SSD saudável assim que o backup terminar.	3. Como es el disco de Windows, clona o reinstala el sistema en un SSD sano al terminar el respaldo.
+1. Abra o painel do {} > Proteção / Exceções de verificação em tempo real (e Advanced Threat Defense, se existir).	1. Abre el panel de {} > Protección / Excepciones de análisis en tiempo real.
+2. Copie e adicione apenas estas pastas verificadas de build, cache e bibliotecas de jogos (uma por linha):	2. Copia y añade solo estas carpetas verificadas de compilación, caché y bibliotecas de juegos:
+3. Reinicie o PC após aplicar as exclusões para liberar o Kernel NonPaged Pool já acumulado e clique em Revalidar agora.	3. Reinicia el PC tras aplicar las exclusiones para liberar el Kernel NonPaged Pool y pulsa Revalidar ahora.

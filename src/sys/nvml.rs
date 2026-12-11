@@ -293,6 +293,88 @@ impl Nvml {
             if gpu != 0 { gpu } else if mem == 3 { 0 } else { mem }
         }
     }
+
+    /// Leituras extras para diagnóstico: PCIe atual/máximo, replay counter, BAR1 e P-State.
+    pub fn diag_info(&self) -> NvmlDiag {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Bar1Mem {
+            bar1_total: u64,
+            bar1_free: u64,
+            bar1_used: u64,
+        }
+        let r = self.read();
+        let mut d = NvmlDiag {
+            name: self.name.clone(),
+            driver: self.driver.clone(),
+            curr_pcie_gen: r.pcie_gen,
+            curr_pcie_width: r.pcie_width,
+            vram_total: r.total,
+            vram_used: r.used,
+            util: r.util,
+            watts: r.watts,
+            temp: r.temp,
+            mhz: r.mhz,
+            max_mhz: r.max_mhz,
+            reasons: r.reasons,
+            ..Default::default()
+        };
+        unsafe {
+            if let Some(f) = self.sym(b"nvmlDeviceGetMaxPcieLinkGeneration\0") {
+                let f: GetValue = std::mem::transmute(f);
+                let _ = f(self.dev, &mut d.max_pcie_gen);
+            }
+            if let Some(f) = self.sym(b"nvmlDeviceGetMaxPcieLinkWidth\0") {
+                let f: GetValue = std::mem::transmute(f);
+                let _ = f(self.dev, &mut d.max_pcie_width);
+            }
+            if let Some(f) = self.sym(b"nvmlDeviceGetPcieReplayCounter\0") {
+                let f: GetValue = std::mem::transmute(f);
+                let mut v = 0u32;
+                if f(self.dev, &mut v) == 0 {
+                    d.pcie_replay = Some(v);
+                }
+            }
+            if let Some(f) = self.sym(b"nvmlDeviceGetBAR1MemoryInfo\0") {
+                let f: unsafe extern "C" fn(*mut c_void, *mut Bar1Mem) -> i32 = std::mem::transmute(f);
+                let mut b = Bar1Mem::default();
+                if f(self.dev, &mut b) == 0 {
+                    d.bar1_total = b.bar1_total;
+                    d.bar1_used = b.bar1_used;
+                }
+            }
+            if let Some(f) = self.sym(b"nvmlDeviceGetPerformanceState\0") {
+                let f: GetValue = std::mem::transmute(f);
+                let mut p = 0u32;
+                if f(self.dev, &mut p) == 0 {
+                    d.pstate = Some(p);
+                }
+            }
+        }
+        d
+    }
+}
+
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct NvmlDiag {
+    pub name: String,
+    pub driver: String,
+    pub curr_pcie_gen: u32,
+    pub max_pcie_gen: u32,
+    pub curr_pcie_width: u32,
+    pub max_pcie_width: u32,
+    pub pcie_replay: Option<u32>,
+    pub bar1_total: u64,
+    pub bar1_used: u64,
+    pub pstate: Option<u32>,
+    pub vram_total: u64,
+    pub vram_used: u64,
+    pub util: f32,
+    pub watts: f32,
+    pub temp: u32,
+    pub mhz: u32,
+    pub max_mhz: u32,
+    pub reasons: u64,
 }
 
 impl Drop for Nvml {

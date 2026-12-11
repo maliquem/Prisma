@@ -9,6 +9,7 @@ mod backup_torrent;
 mod backup_tree;
 mod capture;
 pub mod copies;
+pub mod diag;
 pub mod updates;
 pub mod controllers;
 pub mod pad_profiles;
@@ -79,6 +80,7 @@ pub enum Page {
     Services,
     Uninstall,
     Tweaks,
+    Diag,
     Tools,
     Copies,
     Backup,
@@ -235,6 +237,10 @@ const ICON_TW: Icon = &[
     &[(12., 3.), (19., 6.), (19., 12.), (16., 18.), (12., 21.), (8., 18.), (5., 12.), (5., 6.), (12., 3.)],
     &[(9., 12.), (11., 14.), (15., 10.)],
 ];
+const ICON_DIAG: Icon = &[
+    &[(12., 3.), (19., 6.), (19., 12.), (16., 18.), (12., 21.), (8., 18.), (5., 12.), (5., 6.), (12., 3.)],
+    &[(6.5, 12.), (9.5, 12.), (11., 8.5), (13., 15.5), (14.5, 12.), (17.5, 12.)],
+];
 const ICON_TOOL: Icon = &[
     &[(5., 19.), (13., 11.)],
     &[(13., 11.), (12., 7.), (15., 4.), (19., 4.), (16., 7.), (17., 8.), (20., 5.), (20., 9.), (17., 12.), (13., 11.)],
@@ -324,7 +330,7 @@ pub fn shown(cfg: &crate::config::Config, p: Page) -> bool {
 
 /// Ordem das ações "Página ..." (33 a 60): a da barra lateral antes dos grupos, com Cópias, Atalhos, Desempenho,
 /// Shaders, Atualizações, Jogos e Backup no fim. Nunca muda, mesmo que a barra mude: os números já gravados dependem dela.
-pub(crate) const ACTION_PAGES: [Page; 29] = [
+pub(crate) const ACTION_PAGES: [Page; 30] = [
     Page::Monitor,
     Page::Meter,
     Page::Storage,
@@ -354,6 +360,7 @@ pub(crate) const ACTION_PAGES: [Page; 29] = [
     Page::Games,
     Page::Backup,
     Page::Reminders,
+    Page::Diag,
 ];
 
 /// Os itens da barra lateral na ordem das ações "Página ...".
@@ -387,6 +394,7 @@ pub fn action_icon(id: u8) -> Icon {
         92 => ICON_ADJ,
         93 => ICON_HDR,
         94 | 95 => ICON_SHADER,
+        crate::sys::remap::DIAG_LIVE => ICON_DIAG,
         n if n >= crate::sys::remap::PAGES && n < crate::sys::remap::MACRO_REC => nav_page((n - crate::sys::remap::PAGES) as usize).map_or(ICON_PAD, |p| p.1),
         n if n >= crate::sys::remap::SOUND && n < crate::sys::radial::PROFILES => ICON_VOL,
         crate::sys::radial::PROGRAM => ICON_APP,
@@ -414,6 +422,7 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
     (Page::Services, "Serviços", ICON_SVC, "Serviços do Windows, com o que cada um faz."),
     (Page::Uninstall, "Desinstalar", ICON_DEL, "Remove programas e as sobras que eles deixam."),
     (Page::Search, "Pesquisar", ICON_FIND, "Acha arquivos e pastas pelo nome em todos os discos, enquanto você digita."),
+    (Page::Diag, "Diagnóstico", ICON_DIAG, "Varredura determinística de hardware, discos, boot, memória, GPU e energia."),
     (Page::Tweaks, "Ajustes do Windows", ICON_TW, "Só o que tem efeito comprovado. Tudo pode ser desfeito."),
     (Page::Tools, "Ferramentas", ICON_TOOL, "O que o Windows esconde em linha de comando, com resultado em português."),
     (Page::Copies, "Cópias", ICON_COPY, "Cópias com pausa e conferência, e listas para rodar na hora marcada."),
@@ -438,7 +447,7 @@ const NAV: &[(Page, &str, Icon, &str)] = &[
 ];
 
 /// Grupos da barra lateral: nome e quantos itens seguidos de `NAV` entram nele.
-const GROUPS: [(&str, usize); 5] = [("Sistema", 7), ("Manutenção", 8), ("Jogos e tela", 8), ("Entrada e som", 3), ("Prisma", 3)];
+const GROUPS: [(&str, usize); 5] = [("Sistema", 7), ("Manutenção", 9), ("Jogos e tela", 8), ("Entrada e som", 3), ("Prisma", 3)];
 
 /// Grupo do item `i` de `NAV`.
 fn group_of(i: usize) -> usize {
@@ -602,6 +611,7 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         Page::Services => services::draw(&mut ui, app, area),
         Page::Uninstall => uninstall::draw(&mut ui, app, area),
         Page::Tweaks => tweaks::draw(&mut ui, app, area),
+        Page::Diag => diag::draw(&mut ui, app, area),
         Page::Tools => tools::draw(&mut ui, app, area),
         Page::Copies => copies::draw(&mut ui, app, area),
         Page::Backup => backup::draw(&mut ui, app, area),
@@ -1012,7 +1022,8 @@ mod tests {
         assert!(nav_page(26).is_some_and(|n| n.0 == Page::Games));
         assert!(nav_page(27).is_some_and(|n| n.0 == Page::Backup));
         assert!(nav_page(28).is_some_and(|n| n.0 == Page::Reminders));
-        assert!(nav_page(29).is_none());
+        assert!(nav_page(29).is_some_and(|n| n.0 == Page::Diag));
+        assert!(nav_page(30).is_none());
     }
 
     /// Tudo começa ligado; desligar e religar volta ao começo; o início e Configurações não desligam,

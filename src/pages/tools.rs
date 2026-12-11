@@ -92,6 +92,11 @@ const DNS: &[(&str, &str, &str)] = &[
 
 const CHK_MODES: [&str; 4] = ["Só verificar, sem reparar", "Reparar online (/scan)", "Corrigir (/f)", "Corrigir e ler a superfície (/r)"];
 
+/// Índice na lista `LIST` da ferramenta `id`, para atalhos vindos de outras páginas (ex.: Diagnóstico).
+pub fn index_of(id: Id) -> usize {
+    LIST.iter().position(|it| it.id == id).unwrap_or(0)
+}
+
 fn elevate_needed(id: Id) -> bool {
     !matches!(id, Id::Crashes | Id::Flush | Id::Winget | Id::Wake | Id::Drivers | Id::Memresult | Id::Panels | Id::Copy)
 }

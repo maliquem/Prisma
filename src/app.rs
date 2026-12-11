@@ -267,7 +267,7 @@ fn action_hotkey(n: u8) -> i32 {
         HK_FIND, 0, 0, 0, 0,
     ];
     // Mesma ordem de `remap::MORE`.
-    const MORE: [i32; crate::sys::remap::MORE.len()] = [HK_MACRO, HK_SHOT_MON, HK_SHOW, HK_HDR_MENU, HK_SHADER, HK_SHADER_MENU, 0];
+    const MORE: [i32; crate::sys::remap::MORE.len()] = [HK_MACRO, HK_SHOT_MON, HK_SHOW, HK_HDR_MENU, HK_SHADER, HK_SHADER_MENU, 0, 0];
     let m = crate::sys::remap::MACRO_REC;
     if n >= m { MORE.get((n - m) as usize) } else { HK.get(n as usize) }.copied().unwrap_or(0)
 }
@@ -432,6 +432,7 @@ pub struct App {
     upd_last: Option<Instant>,
     started: Instant,
     pub audit: audit::Shared,
+    pub diag: crate::pages::diag::State,
     pub tool_sel: usize,
     pub tool_drive: usize,
     pub tool_mode: usize,
@@ -689,6 +690,7 @@ pub fn start(background: bool) {
             upd_last: None,
             started: Instant::now(),
             audit: Default::default(),
+            diag: Default::default(),
             tool_sel: 0,
             tool_drive: 0,
             tool_mode: 0,
@@ -1132,6 +1134,7 @@ pub fn start(background: bool) {
                 "--page=shaders" => Page::Shaders,
                 "--page=controllers" => Page::Controllers,
                 "--page=reminders" => Page::Reminders,
+                "--page=diag" => Page::Diag,
                 "--page=widget" => Page::Widget,
                 "--page=adjust" => Page::Adjust,
                 "--page=report" => Page::Report,
@@ -3581,6 +3584,11 @@ impl App {
                     self.page = Page::Reminders;
                     crate::pages::reminders::test_fill(&mut self.rm, p);
                 }
+                #[cfg(debug_assertions)]
+                Some(p) if p == "diag" || p.starts_with("diag-") => {
+                    self.page = Page::Diag;
+                    crate::pages::diag::test_fill(&mut self.diag, p);
+                }
                 Some("shortcuts") => self.page = Page::Shortcuts,
                 Some("shortcuts-prisma") => {
                     self.page = Page::Shortcuts;
@@ -4432,6 +4440,13 @@ impl App {
                 self.invalidate();
                 return Some(crate::i18n::tr(if self.cfg.pad_desktop { "Modo Desktop ligado" } else { "Modo Desktop desligado: fora dos jogos vale o Base" }).into_owned());
             }
+            crate::sys::remap::DIAG_LIVE if !self.on(Page::Diag) => return None,
+            crate::sys::remap::DIAG_LIVE => {
+                crate::pages::diag::start_live_capture(self);
+                self.go(Page::Diag);
+                self.show_main();
+                return Some(crate::i18n::tr("Capturando sintoma ao vivo (3 s)…").into_owned());
+            }
             crate::sys::remap::RADIAL => {
                 crate::sys::radial::open_action(pad);
                 self.radial.update(&self.cfg);
@@ -4570,6 +4585,7 @@ impl App {
             Page::Backup => crate::pages::backup::enter(self),
             Page::Updates => crate::pages::updates::enter(self),
             Page::Reminders => crate::pages::reminders::enter(self),
+            Page::Diag => crate::pages::diag::enter(self),
             Page::Search => {
                 self.load_disks();
                 self.find_drives = crate::sys::mft::drives();
@@ -5042,6 +5058,9 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                         if a.page == Page::Reminders && a.rm.rev != crate::reminders::revision() {
                             a.invalidate();
                         }
+                    }
+                    if a.on(Page::Diag) {
+                        crate::pages::diag::tick(a);
                     }
                 } else if w.0 == TIMER_PADS {
                     if a.page == Page::Controllers && a.main.is_some() {
