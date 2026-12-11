@@ -228,7 +228,7 @@ fn seen_api(app: &App, exe: &str) -> Option<u8> {
     app.cfg.game_apis.iter().find(|(e, _)| e.eq_ignore_ascii_case(exe)).map(|(_, a)| *a)
 }
 
-/// As etiquetas da linha: a API e o anti-cheat. `info` vem de `gm::info`, que guarda o que mediu. A API só
+/// As etiquetas da linha: a API, a engine e o anti-cheat. `info` vem de `gm::info`, que guarda o que mediu. A API só
 /// adivinhada pelos arquivos leva "?", como o "provável" da página.
 fn tags(app: &App, r: &Row, info: Option<gm::Info>) -> Vec<String> {
     let mut out = Vec::new();
@@ -236,6 +236,9 @@ fn tags(app: &App, r: &Row, info: Option<gm::Info>) -> Vec<String> {
         out.push(gm::api_names(a));
     } else if let Some(i) = info.filter(|i| i.api != 0) {
         out.push(if i.guessed { format!("{}?", gm::api_names(i.api)) } else { gm::api_names(i.api) });
+    }
+    if let Some(i) = info.filter(|i| i.engine != gm::EngineKind::Unknown) {
+        out.push(gm::engine_label(i.engine, i.engine_ver, false));
     }
     match info.and_then(|i| i.anti_cheat) {
         Some("") => out.push(crate::i18n::tr("Anti-cheat").into_owned()),
@@ -313,7 +316,7 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     // A coluna da direita do cartão: copiar, perguntar à IA e tirar ou apagar, um embaixo do outro.
     let right = !sources.is_empty() as usize + has_key as usize + (manual || missing) as usize;
     // A resposta da IA vai embaixo de tudo, na largura toda do cartão.
-    let ai_y = 96.0f32.max(12.0 + right as f32 * 44.0);
+    let ai_y = 124.0f32.max(12.0 + right as f32 * 44.0);
     let info_h = if ai.is_some() { ai_y + 48.0 } else { ai_y + 8.0 };
     // Duas colunas, cada cartão na mais curta, na ordem de `SECTIONS`.
     let two = w >= 760.0;
@@ -342,6 +345,11 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
         }
         _ => crate::i18n::tr("API: não encontrada").into_owned(),
     };
+    let engine = match info {
+        None if !path.is_empty() => crate::i18n::tr("Engine: medindo…").into_owned(),
+        Some(i) if i.engine != gm::EngineKind::Unknown => crate::i18n::tr("Engine: {}").replace("{}", &gm::engine_label(i.engine, i.engine_ver, true)),
+        _ => crate::i18n::tr("Engine: não identificada").into_owned(),
+    };
     let ac = match info.map(|i| i.anti_cheat) {
         Some(Some("")) => crate::i18n::tr("Anti-cheat: detectado").into_owned(),
         Some(Some(n)) => crate::i18n::tr("Anti-cheat: {}").replace("{}", n),
@@ -353,7 +361,8 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     let place = if path.is_empty() { crate::i18n::tr("Pasta: desconhecida (só o perfil conhece o jogo)").into_owned() } else { crate::i18n::tr("Pasta: {}").replace("{}", &folder) };
     ui.c.text_fit(rect(ir.x + 16.0, ir.y + 12.0, lw, 22.0), &place, 13.0, TEXT2, Align::Left, Weight::Regular);
     ui.c.text_fit(rect(ir.x + 16.0, ir.y + 40.0, lw, 22.0), &api, 13.0, TEXT2, Align::Left, Weight::Regular);
-    ui.c.text_fit(rect(ir.x + 16.0, ir.y + 68.0, lw, 22.0), if missing { "O exe não foi encontrado nesse caminho." } else { &ac }, 13.0, if missing { WARN } else { TEXT2 }, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(ir.x + 16.0, ir.y + 68.0, lw, 22.0), &engine, 13.0, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(ir.x + 16.0, ir.y + 96.0, lw, 22.0), if missing { "O exe não foi encontrado nesse caminho." } else { &ac }, 13.0, if missing { WARN } else { TEXT2 }, Align::Left, Weight::Regular);
     let mut ry = ir.y + 12.0;
     let mut next = || {
         let r = rect(ir.right() - 16.0 - bw, ry, bw, 36.0);

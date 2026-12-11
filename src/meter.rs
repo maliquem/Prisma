@@ -15,9 +15,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{Config, MeterGame};
 use crate::i18n::comma;
 use crate::overlays::{focus_monitor, register};
-use crate::sys::frames::{self, Stats, Tracker};
+use crate::sys::frames::{self, PresentMode, Stats, Tracker};
 use crate::sys::gamelog::{self, Log};
 use crate::sys::inject::{self, Limiter, Status};
+use crate::sys::stutter;
 use crate::sys::{drs, fileinfo, hdr, monitor, power};
 use crate::ui::gfx::*;
 use crate::ui::layered::{create_overlay, Layered};
@@ -86,6 +87,8 @@ pub struct Session {
     pub pid: u32,
     pub started: Option<Instant>,
     pub anti_cheat: bool,
+    pub engine: crate::games::EngineKind,
+    pub engine_ver: [u16; 3],
     /// Limite com que o jogo abriu: o driver só lê nessa hora.
     pub opened: Option<u32>,
     opened_preset: u8,
@@ -145,6 +148,10 @@ pub struct Meter {
     plans_open: bool,
     /// Plano que estava ativo antes do plano do jogo, para voltar quando ele fecha.
     power_before: Option<(String, String)>,
+    /// Amostras dos últimos 60 s para o Radar ao vivo no medidor completo (sem gravar em disco).
+    live_samples: VecDeque<stutter::SecondSample>,
+    /// Contador de quedas de iFlip já contabilizadas pelo `tick` de 1 Hz (independente do `paint` a 4 Hz).
+    last_iflip_drops: u32,
 }
 
 /// Opção do campo do plano de energia: abre e fecha a lista.
@@ -633,6 +640,8 @@ impl Meter {
             plans_at: None,
             plans_open: false,
             power_before: None,
+            live_samples: VecDeque::new(),
+            last_iflip_drops: 0,
         }
     }
 
@@ -741,7 +750,9 @@ impl Meter {
         } else {
             String::new()
         };
-        let head = format!("{}\n{}\n{}\n{gpu}", self.session.exe, crate::sys::tools::now_stamp(), crate::report::machine(snap, 1.0));
+        let eng = crate::games::engine_label(self.session.engine, self.session.engine_ver, true);
+        let eng_line = if eng.is_empty() { String::new() } else { format!("Engine: {eng}\n") };
+        let head = format!("{}\n{}\n{eng_line}{}\n{gpu}", self.session.exe, crate::sys::tools::now_stamp(), crate::report::machine(snap, 1.0));
         let limit = (cfg.meter_log_min > 0).then(|| cfg.meter_log_min * 60);
         self.log = Log::start(&self.session.exe, head, !self.session.anti_cheat, limit);
         if self.log.is_none() {
@@ -777,7 +788,12 @@ impl Meter {
         tail += &format!("Reflex: {}\n", found.reflex);
         tail += &format!("{}: {}\n", crate::i18n::tr("Perfil DLSS"), game.map_or(0, |g| g.preset));
         tail += &format!("Anti-cheat: {}\n", self.session.anti_cheat);
-        self.saved = Some(log.finish(tail));
+        let ctx = stutter::Context {
+            engine: self.session.engine,
+            has_reflex: found.reflex,
+            has_limit: injected.is_some() || self.session.opened.is_some(),
+        };
+        self.saved = Some(log.finish(tail, ctx));
         self.set_tag("Registro salvo".to_string());
     }
 
@@ -1185,9 +1201,36 @@ impl Meter {
         if self.view == VIEW_OFF {
             self.stats = t.stats();
         }
+        let iflip_dropped_1s = self.stats.iflip_drops > self.last_iflip_drops;
+        self.last_iflip_drops = self.stats.iflip_drops;
+        if self.stats.frames > 0 && !self.session.exe.is_empty() {
+            let group = snap.groups.iter().find(|g| g.pids.contains(&self.target));
+            let disk_mb = group.map_or(0.0, |g| g.disk as f32 / (1 << 20) as f32);
+            if self.live_samples.len() >= 60 {
+                self.live_samples.pop_front();
+            }
+            self.live_samples.push_back(stutter::SecondSample {
+                t_s: self.session.started.map_or(0.0, |st| st.elapsed().as_secs_f32()),
+                gpu_util: snap.gpu.util,
+                gpu_mhz: snap.gpu.mhz,
+                gpu_max_mhz: snap.gpu.max_mhz,
+                gpu_reasons: snap.gpu.reasons,
+                vram_used: snap.gpu.used,
+                vram_total: snap.gpu.total,
+                pcie_mb_s: snap.gpu.pcie_tx + snap.gpu.pcie_rx,
+                game_disk_mb_s: disk_mb,
+                present_mode: self.stats.present_mode,
+                iflip_dropped: iflip_dropped_1s,
+                threads: stutter::ThreadLoad::default(),
+                worst_ms: self.stats.worst,
+                median_ms: self.stats.ms,
+            });
+        }
         if let Some(log) = &mut self.log {
             t.set_recording(true);
-            log.second(gamelog::Second { stats: self.stats.clone(), snap: snap.clone(), frames: t.take_frames(), pid: self.target, gen });
+            let mut st = self.stats.clone();
+            st.iflip_dropped_now = iflip_dropped_1s;
+            log.second(gamelog::Second { stats: st, snap: snap.clone(), frames: t.take_frames(), pid: self.target, gen });
             log.gen_secs += (gen > 0) as u32;
             log.gen_max = log.gen_max.max(gen);
             // O Lossless Scaling gera quadros por fora do jogo: aberto durante a gravação, fica anotado.
@@ -1282,7 +1325,10 @@ impl Meter {
 
     fn enter(&mut self, cfg: &mut Config, exe: String, pid: u32, path: String, snap: &monitor::Snapshot) {
         self.stop_log(cfg);
-        self.session = Session { exe: exe.clone(), pid, anti_cheat: anti_cheat(&path), started: Some(Instant::now()), ..Default::default() };
+        self.live_samples.clear();
+        self.last_iflip_drops = 0;
+        let (engine, engine_ver) = if path.is_empty() { (crate::games::EngineKind::Unknown, [0; 3]) } else { crate::games::detect_engine(std::path::Path::new(&path)) };
+        self.session = Session { exe: exe.clone(), pid, anti_cheat: anti_cheat(&path), engine, engine_ver, started: Some(Instant::now()), ..Default::default() };
         *self.found.lock().unwrap() = Found::default();
         self.scanned = None;
         self.hidden = false;
@@ -1372,6 +1418,8 @@ impl Meter {
         }
         self.session = Session::default();
         self.stats = Stats::default();
+        self.live_samples.clear();
+        self.last_iflip_drops = 0;
         self.apply_view(VIEW_OFF);
         self.tracker = None;
         self.target = 0;
@@ -1610,16 +1658,29 @@ impl Meter {
         } else {
             Some("Nenhum anti-cheat detectado")
         };
-        let mode = if s.direct { "Flip direto" } else { "Composto pelo Windows" };
-        let mut tags = shield.unwrap_or_default().to_string();
+        let mode = if s.present_mode != PresentMode::Unknown {
+            s.present_mode.label()
+        } else if s.direct {
+            "Flip direto"
+        } else {
+            "Composto pelo Windows"
+        };
+        let mut tags = shield.map(|s| crate::i18n::tr(s).into_owned()).unwrap_or_default();
         if on(ITEM_MODE) {
             if !tags.is_empty() {
                 tags += " · ";
             }
-            tags += mode;
+            tags += &crate::i18n::tr(mode);
         }
         if !tags.is_empty() {
             out.push(Line::Note(tags, TEXT2));
+        }
+        if on(ITEM_MODE) && self.session.engine != crate::games::EngineKind::Unknown {
+            out.push(Line::Pair("Engine".into(), crate::games::engine_label(self.session.engine, self.session.engine_ver, true), TEXT));
+        }
+        if on(ITEM_MODE) && s.iflip_drops > 0 {
+            let msg = crate::i18n::tr("Quedas de Flip direto: {}").replace("{}", &s.iflip_drops.to_string());
+            out.push(Line::Note(msg, WARN));
         }
         if let Some(time) = self.rec_clock() {
             out.push(Line::Rec(time));
@@ -1636,6 +1697,25 @@ impl Meter {
         if on(ITEM_FRAME) {
             let text = if s.frames > 0 { format!("{} ms · variação {} ms", num(s.ms, 1), num(s.dev, 1)) } else { "Sem quadros agora".to_string() };
             out.push(Line::Pair("Frame time".into(), text, if s.spike { WARN } else { TEXT }));
+            if let Some(dms) = s.display_ms.filter(|&d| s.frames > 0 && ((d - s.ms).abs() > 1.0 || self.multiplier().is_some())) {
+                let ddev = s.display_dev.unwrap_or(0.0);
+                out.push(Line::Pair("Na tela".into(), format!("{} ms · ±{} ms", num(dms, 1), num(ddev, 1)), TEXT));
+            }
+            if s.frames > 0 && s.spikes_1m > 0 {
+                let st = format!("{}% ({})", num(s.stutter_pct, 1), s.spikes_1m);
+                out.push(Line::Pair("Engasgos".into(), st, if s.stutter_pct >= 2.0 { WARN } else { TEXT }));
+            }
+            if !self.live_samples.is_empty() && (s.spikes_1m > 0 || s.iflip_drops > 0) {
+                let ctx = stutter::Context {
+                    engine: self.session.engine,
+                    has_reflex: found.reflex,
+                    has_limit: self.limiter.as_ref().and_then(|l| l.limit()).is_some() || self.session.opened.is_some(),
+                };
+                let slice: Vec<stutter::SecondSample> = self.live_samples.iter().copied().collect();
+                if let Some((cause, _)) = stutter::live_cause(&slice, ctx) {
+                    out.push(Line::Pair("Radar".into(), crate::i18n::tr(cause.short_title()).into_owned(), WARN));
+                }
+            }
             out.push(Line::Strip);
         }
         if on(ITEM_LATENCY) {

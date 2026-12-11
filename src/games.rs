@@ -472,6 +472,204 @@ pub fn seen_exe(list: &mut [Game], path: &str, parent: Option<&str>) -> Option<S
     Some(g.name.clone())
 }
 
+/// Motor gráfico detectado pelos arquivos da pasta do jogo, sem injeção.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum EngineKind {
+    #[default]
+    Unknown,
+    Unreal5,
+    Unreal4,
+    UnityIl2Cpp,
+    UnityMono,
+    Unity,
+    ReEngine,
+    Source2,
+    Frostbite,
+    Creation,
+    Godot,
+}
+
+impl EngineKind {
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Unreal5 => "Unreal 5",
+            Self::Unreal4 => "Unreal 4",
+            Self::UnityIl2Cpp => "Unity IL2CPP",
+            Self::UnityMono => "Unity Mono",
+            Self::Unity => "Unity",
+            Self::ReEngine => "RE Engine",
+            Self::Source2 => "Source 2",
+            Self::Frostbite => "Frostbite",
+            Self::Creation => "Creation",
+            Self::Godot => "Godot",
+        }
+    }
+
+    pub fn full_name(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Unreal5 => "Unreal Engine 5",
+            Self::Unreal4 => "Unreal Engine 4",
+            Self::UnityIl2Cpp => "Unity (IL2CPP)",
+            Self::UnityMono => "Unity (Mono)",
+            Self::Unity => "Unity",
+            Self::ReEngine => "RE Engine",
+            Self::Source2 => "Source 2",
+            Self::Frostbite => "Frostbite",
+            Self::Creation => "Creation Engine",
+            Self::Godot => "Godot",
+        }
+    }
+
+    pub fn is_unity(self) -> bool {
+        matches!(self, Self::UnityIl2Cpp | Self::UnityMono | Self::Unity)
+    }
+
+    pub fn is_unreal(self) -> bool {
+        matches!(self, Self::Unreal4 | Self::Unreal5)
+    }
+}
+
+/// Extrai os três primeiros números de uma string de versão ("2022.3.41.58412" -> [2022, 3, 41]).
+pub fn parse_ver3(s: &str) -> [u16; 3] {
+    let mut out = [0u16; 3];
+    let mut it = s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());
+    for slot in &mut out {
+        if let Some(p) = it.next() {
+            *slot = p.parse().unwrap_or(0);
+        }
+    }
+    out
+}
+
+/// Texto curto (etiqueta) ou completo (cartão e resumo) da engine detectada.
+pub fn engine_label(kind: EngineKind, ver: [u16; 3], full: bool) -> String {
+    let base = if full { kind.full_name() } else { kind.short_name() };
+    if base.is_empty() {
+        return String::new();
+    }
+    if full && ver[0] > 0 {
+        if ver[2] > 0 {
+            format!("{base} ({}.{}.{})", ver[0], ver[1], ver[2])
+        } else {
+            format!("{base} ({}.{})", ver[0], ver[1])
+        }
+    } else {
+        base.to_string()
+    }
+}
+
+fn dir_has_ext(dir: &Path, ext: &str) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+        e.file_type().is_ok_and(|t| t.is_file())
+            && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))
+    })
+}
+
+fn is_library_root(d: &Path) -> bool {
+    const LIBRARIES: [&str; 4] = ["common", "epic games", "gog games", "xboxgames"];
+    d.parent().is_none() || d.file_name().is_some_and(|n| LIBRARIES.iter().any(|l| n.eq_ignore_ascii_case(l)))
+}
+
+/// Identifica a engine pelos arquivos da pasta do executável (zero injeção, sem busca profunda).
+pub fn detect_engine(path: &Path) -> (EngineKind, [u16; 3]) {
+    let Some(dir) = path.parent() else { return (EngineKind::Unknown, [0; 3]) };
+    let exe_low = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+
+    // 1. Unity: UnityPlayer.dll ou pasta *_Data com boot.config / globalgamemanagers.
+    let unity_dll = dir.join("UnityPlayer.dll");
+    let data_dir = std::fs::read_dir(dir).into_iter().flatten().flatten().find_map(|e| {
+        let ok = e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name().to_string_lossy().to_ascii_lowercase().ends_with("_data");
+        ok.then(|| e.path()).filter(|p| p.join("boot.config").is_file() || p.join("globalgamemanagers").is_file() || p.join("Managed").is_dir())
+    });
+    if unity_dll.is_file() || data_dir.is_some() {
+        let ver = if unity_dll.is_file() {
+            crate::sys::fileinfo::version(&unity_dll.to_string_lossy()).map(|v| parse_ver3(&v)).unwrap_or([0; 3])
+        } else {
+            [0; 3]
+        };
+        let kind = if dir.join("GameAssembly.dll").is_file() {
+            EngineKind::UnityIl2Cpp
+        } else if data_dir.as_ref().is_some_and(|d| d.join("Managed").join("Assembly-CSharp.dll").is_file() || d.join("Managed").is_dir()) {
+            EngineKind::UnityMono
+        } else {
+            EngineKind::Unity
+        };
+        return (kind, ver);
+    }
+
+    // 2. Unreal Engine 4 / 5: *-Win64-Shipping.exe ou estrutura Binaries\Win64 + Engine\Binaries / Content\Paks.
+    let ue_shipping = exe_low.ends_with("-win64-shipping.exe") || exe_low.ends_with("-win32-shipping.exe") || exe_low.ends_with("-wingdk-shipping.exe");
+    let mut ue_root: Option<&Path> = None;
+    let mut has_paks = false;
+    let mut has_iostore = false;
+    for anc in dir.ancestors().take(4).take_while(|d| !is_library_root(d)) {
+        let has_engine = anc.join("Engine").join("Binaries").is_dir();
+        if has_engine {
+            ue_root = Some(anc);
+        }
+        let paks = anc.join("Content").join("Paks");
+        if paks.is_dir() {
+            has_paks = true;
+            has_iostore |= dir_has_ext(&paks, "utoc") || dir_has_ext(&paks, "ucas");
+            ue_root.get_or_insert(anc);
+        }
+        // Em alguns jogos Content\Paks fica em <Raiz>\<Projeto>\Content\Paks; só varrer filhas
+        // na própria pasta do exe ou numa raiz UE já confirmada (`Engine\Binaries`), nunca em
+        // diretórios pais compartilhados (ex.: D:\Jogos\) para não pegar jogos irmãos.
+        if (anc == dir || has_engine) && !has_paks {
+            if let Ok(rd) = std::fs::read_dir(anc) {
+                for e in rd.flatten() {
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        let sub = e.path().join("Content").join("Paks");
+                        if sub.is_dir() {
+                            has_paks = true;
+                            has_iostore |= dir_has_ext(&sub, "utoc") || dir_has_ext(&sub, "ucas");
+                            ue_root.get_or_insert(anc);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ue_shipping || (ue_root.is_some() && has_paks) {
+        let exe_ver = crate::sys::fileinfo::version(&path.to_string_lossy()).map(|v| parse_ver3(&v)).unwrap_or([0; 3]);
+        let agility = dir.join("D3D12").join("D3D12Core.dll").is_file();
+        let (kind, ver) = match exe_ver[0] {
+            5 => (EngineKind::Unreal5, exe_ver),
+            4 => (EngineKind::Unreal4, exe_ver),
+            _ if agility && has_iostore => (EngineKind::Unreal5, [0; 3]),
+            _ if agility && !has_paks => (EngineKind::Unreal5, [0; 3]),
+            _ => (EngineKind::Unreal4, [0; 3]),
+        };
+        return (kind, ver);
+    }
+
+    // 3. Outras engines populares (assinaturas diretas em até 2 níveis).
+    for anc in dir.ancestors().take(3).take_while(|d| !is_library_root(d)) {
+        if anc.join("re_chunk_000.pak").is_file() {
+            return (EngineKind::ReEngine, [0; 3]);
+        }
+        if anc.join("Engine.BuildInfo.dll").is_file() || (anc.join("Data").join("Win32").is_dir() && anc.join("Data").join("initfs_Win32").is_file()) {
+            return (EngineKind::Frostbite, [0; 3]);
+        }
+        if anc.join("engine2.dll").is_file() || (anc.join("tier0.dll").is_file() && anc.join("scenesystem.dll").is_file()) {
+            return (EngineKind::Source2, [0; 3]);
+        }
+        let data = anc.join("Data");
+        if data.is_dir() && (dir_has_ext(&data, "esm") || dir_has_ext(&data, "ba2")) {
+            return (EngineKind::Creation, [0; 3]);
+        }
+    }
+    if !stem.is_empty() && dir.join(format!("{stem}.pck")).is_file() {
+        return (EngineKind::Godot, [0; 3]);
+    }
+    (EngineKind::Unknown, [0; 3])
+}
+
 /// O que se sabe do executável, medido fora da tela.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Info {
@@ -481,6 +679,8 @@ pub struct Info {
     pub guessed: bool,
     /// O anti-cheat achado: o nome, ou vazio quando o sinal não diz qual.
     pub anti_cheat: Option<&'static str>,
+    pub engine: EngineKind,
+    pub engine_ver: [u16; 3],
 }
 
 #[derive(Default)]
@@ -519,7 +719,8 @@ pub fn info(path: &str, hub: isize) -> Option<Info> {
                 let Some(p) = next else { break };
                 let exists = Path::new(&p).is_file();
                 let (api, guessed) = if exists { detect(Path::new(&p)) } else { (0, false) };
-                let i = Info { exists, api, guessed, anti_cheat: if exists { crate::meter::anti_cheat_name(&p) } else { None } };
+                let (engine, engine_ver) = if exists { detect_engine(Path::new(&p)) } else { (EngineKind::Unknown, [0; 3]) };
+                let i = Info { exists, api, guessed, anti_cheat: if exists { crate::meter::anti_cheat_name(&p) } else { None }, engine, engine_ver };
                 if let Some(c) = INFO.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     c.map.insert(p, Some(i));
                 }
@@ -1102,5 +1303,77 @@ mod tests {
         let gpt_only = vec![(UpdAi::ChatGpt, "gpt-key".to_string())];
         let bad = ask_ai_with(&gpt_only, "prompt", |_, _, _| Ok("texto sem json".into()));
         assert_eq!(bad, Ai::Failed("ChatGPT".into(), "resposta".into()));
+    }
+
+    #[test]
+    fn detects_engines_from_disk() {
+        let root = std::env::temp_dir().join(format!("prisma-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        // Unity IL2CPP e Unity Mono
+        let u_il2 = mk(r"UnityA\Game.exe");
+        mk(r"UnityA\UnityPlayer.dll");
+        mk(r"UnityA\GameAssembly.dll");
+        mk(r"UnityA\Game_Data\boot.config");
+        assert_eq!(detect_engine(&u_il2).0, EngineKind::UnityIl2Cpp);
+
+        let u_mono = mk(r"UnityB\Game.exe");
+        mk(r"UnityB\Game_Data\Managed\Assembly-CSharp.dll");
+        assert_eq!(detect_engine(&u_mono).0, EngineKind::UnityMono);
+
+        // Unreal 5 (IoStore + Agility SDK) vs Unreal 4 (só .pak)
+        let ue5 = mk(r"UE5Game\Proj\Binaries\Win64\Proj-Win64-Shipping.exe");
+        mk(r"UE5Game\Proj\Binaries\Win64\D3D12\D3D12Core.dll");
+        mk(r"UE5Game\Proj\Content\Paks\pakchunk0.utoc");
+        assert_eq!(detect_engine(&ue5).0, EngineKind::Unreal5);
+
+        let ue4 = mk(r"UE4Game\Proj\Binaries\Win64\Proj-Win64-Shipping.exe");
+        mk(r"UE4Game\Proj\Content\Paks\pakchunk0.pak");
+        assert_eq!(detect_engine(&ue4).0, EngineKind::Unreal4);
+
+        // RE Engine, Source 2, Frostbite, Creation, Godot e desconhecida
+        let re = mk(r"RE\re4.exe");
+        mk(r"RE\re_chunk_000.pak");
+        assert_eq!(detect_engine(&re).0, EngineKind::ReEngine);
+
+        let s2 = mk(r"S2\game\bin\win64\cs2.exe");
+        mk(r"S2\game\bin\win64\engine2.dll");
+        assert_eq!(detect_engine(&s2).0, EngineKind::Source2);
+
+        let fb = mk(r"FB\bf.exe");
+        mk(r"FB\Engine.BuildInfo.dll");
+        assert_eq!(detect_engine(&fb).0, EngineKind::Frostbite);
+
+        let ce = mk(r"CE\Starfield.exe");
+        mk(r"CE\Data\Starfield.esm");
+        assert_eq!(detect_engine(&ce).0, EngineKind::Creation);
+
+        let gd = mk(r"GD\Indie.exe");
+        mk(r"GD\Indie.pck");
+        assert_eq!(detect_engine(&gd).0, EngineKind::Godot);
+
+        let unk = mk(r"Plain\app.exe");
+        assert_eq!(detect_engine(&unk).0, EngineKind::Unknown);
+
+        // Jogo comum ao lado de um jogo Unreal na mesma pasta pai (ex.: D:\Jogos\) não pode herdar Unreal.
+        let sibling_plain = mk(r"SharedGames\NormalGame\app.exe");
+        mk(r"SharedGames\OtherUE\Content\Paks\pakchunk0.pak");
+        assert_eq!(detect_engine(&sibling_plain).0, EngineKind::Unknown);
+
+        // Jogo Unreal com <Raiz>\Engine\Binaries e <Raiz>\MeuProj\Content\Paks ainda é reconhecido.
+        let nested_ue = mk(r"SharedGames\RealUE\MeuProj\Binaries\Win64\Game.exe");
+        mk(r"SharedGames\RealUE\Engine\Binaries\ThirdParty\dummy.dll");
+        mk(r"SharedGames\RealUE\MeuProj\Content\Paks\pakchunk0.pak");
+        assert_eq!(detect_engine(&nested_ue).0, EngineKind::Unreal4);
+
+        assert_eq!(parse_ver3("2022.3.41.58412"), [2022, 3, 41]);
+        assert_eq!(engine_label(EngineKind::Unreal5, [5, 4, 4], true), "Unreal Engine 5 (5.4.4)");
+        assert_eq!(engine_label(EngineKind::UnityIl2Cpp, [2022, 3, 41], false), "Unity IL2CPP");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -4511,3 +4511,53 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	Bajar estado mínimo d
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Establece PROCTHROTTLEMIN = 5% en el plan AC activo.
 crítico	crítico
 Desfazer ({})	Deshacer ({})
+Engine: medindo…	Motor: detectando…
+Engine: {}	Motor: {}
+Engine: não identificada	Motor: no identificado
+Engine	Motor
+Flip direto (iFlip)	Flip directo (iFlip)
+Flip direto (MPO)	Flip directo (MPO)
+Flip exclusivo (FSE)	Flip exclusivo (FSE)
+Composto (Flip DWM)	Compuesto (Flip DWM)
+Composto (Cópia DWM)	Compuesto (Copia DWM)
+Modo desconhecido	Modo desconocido
+Quedas de Flip direto: {}	Caídas de Flip directo: {}
+Quedas de Flip direto	Caídas de Flip directo
+Na tela	En pantalla
+Radar	Radar
+Radar de engasgos	Radar de tirones
+Pausas de carregamento (> 1,5 s)	Pausas de carga (> 1,5 s)
+{} ({}% do tempo)	{} ({}% del tiempo)
+{}x, pior {} ms, 1º em {} s	{}x, peor {} ms, 1.º en {} s
+Compilação de shaders / PSO	Compilación de shaders / PSO
+Streaming de cenário / disco	Streaming de escenario / disco
+Pausa de memória do Unity (GC)	Pausa de memoria de Unity (GC)
+Estouro de VRAM (troca pela PCIe)	Desbordamiento de VRAM (PCIe)
+Queda de Flip direto (DWM)	Caída de Flip directo (DWM)
+Fila da GPU saturada	Cola de la GPU saturada
+Oscilação de clock sob limite	Oscilación de reloj con límite
+Limite térmico ou de energia da GPU	Límite térmico o de energía de GPU
+Thread da CPU no limite	Hilo de CPU al límite
+Engasgo sem causa isolada	Tirón sin causa aislada
+Na Unreal, aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; os primeiros minutos após trocar o driver sempre recompilam.	En Unreal, sube la caché de shaders en Controlador NVIDIA (>= 10 GB) y activa la precompilación; los primeros minutos tras actualizar el controlador siempre recompilan.
+Aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; após trocar o driver, o cache precisa aquecer de novo.	Sube la caché de shaders en Controlador NVIDIA (>= 10 GB) y activa la precompilación; tras cambiar el controlador, la caché vuelve a calentarse.
+Picos de carregamento/travessia na Unreal: confira espaço livre e saúde do SSD em Diagnóstico e o orçamento de texturas/VRAM.	Picos de carga/recorrido en Unreal: revisa espacio libre y salud del SSD en Diagnóstico y el presupuesto de texturas/VRAM.
+Picos ligados à leitura de disco/streaming: confira espaço livre e saúde do SSD em Diagnóstico.	Picos ligados a lectura de disco/streaming: revisa espacio libre y salud del SSD en Diagnóstico.
+Padrão rítmico típico de coleta de lixo (GC) do Unity em intervalos regulares na thread principal.	Patrón rítmico típico de recolección de basura (GC) de Unity a intervalos regulares en el hilo principal.
+A VRAM encostou no limite e transbordou pela PCIe: reduza texturas/RT e feche apps pesados em segundo plano.	La VRAM llegó al límite y desbordó por PCIe: baja texturas/RT y cierra apps pesadas en segundo plano.
+O jogo saiu de Flip direto para composto pelo Windows: feche sobreposições ou apps acelerados (navegador/Discord) por cima.	El juego pasó de Flip directo a composición de Windows: cierra superposiciones o apps aceleradas (navegador/Discord) encima.
+GPU em 97%+ sem Reflex ou limite: ative Reflex no jogo ou limite o FPS logo abaixo da taxa sustentada.	GPU al 97%+ sin Reflex ni límite: activa Reflex en el juego o limita los FPS justo por debajo de la tasa sostenida.
+O clock da GPU oscilou com o limite ligado: teste Desempenho máximo apenas no perfil deste jogo na aba Driver NVIDIA.	El reloj de la GPU osciló con el límite activo: prueba Rendimiento máximo solo en el perfil de este juego en Controlador NVIDIA.
+Temperatura ou limite de energia segurou o clock da GPU durante os engasgos.	La temperatura o el límite de energía frenaron el reloj de la GPU durante los tirones.
+Uma thread do jogo saturou um núcleo com a GPU sobrando: reduzir carga de CPU (distância, multidão, RT) ajuda mais que baixar resolução.	Un hilo del juego saturó un núcleo con GPU libre: bajar carga de CPU (distancia, multitud, RT) ayuda más que bajar resolución.
+Veja segundos.csv e threads.csv nos instantes listados para conferir processos externos ou carga interna da engine.	Revisa segundos.csv y threads.csv en los instantes listados para ver procesos externos o carga interna del motor.
+Shaders / PSO	Shaders / PSO
+Disco / streaming	Disco / streaming
+GC do Unity	GC de Unity
+Estouro de VRAM	VRAM llena
+Queda de Flip direto	Caída de Flip
+Fila da GPU cheia	Cola GPU llena
+Clock oscilando	Reloj inestable
+Térmico / energia	Térmico / energía
+Thread CPU cheia	Hilo CPU lleno
+Sem causa isolada	Sin causa aislada

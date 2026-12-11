@@ -4517,3 +4517,53 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	Lower minimum CPU stat
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Sets PROCTHROTTLEMIN = 5% on the active AC plan.
 crítico	critical
 Desfazer ({})	Undo ({})
+Engine: medindo…	Engine: detecting…
+Engine: {}	Engine: {}
+Engine: não identificada	Engine: unknown
+Engine	Engine
+Flip direto (iFlip)	Direct flip (iFlip)
+Flip direto (MPO)	Direct flip (MPO)
+Flip exclusivo (FSE)	Exclusive flip (FSE)
+Composto (Flip DWM)	Composed (DWM Flip)
+Composto (Cópia DWM)	Composed (DWM Copy)
+Modo desconhecido	Unknown mode
+Quedas de Flip direto: {}	Direct flip drops: {}
+Quedas de Flip direto	Direct flip drops
+Na tela	On screen
+Radar	Radar
+Radar de engasgos	Stutter radar
+Pausas de carregamento (> 1,5 s)	Loading pauses (> 1.5 s)
+{} ({}% do tempo)	{} ({}% of time)
+{}x, pior {} ms, 1º em {} s	{}x, worst {} ms, first at {} s
+Compilação de shaders / PSO	Shader / PSO compilation
+Streaming de cenário / disco	World streaming / disk I/O
+Pausa de memória do Unity (GC)	Unity memory pause (GC)
+Estouro de VRAM (troca pela PCIe)	VRAM overflow (PCIe spill)
+Queda de Flip direto (DWM)	Direct flip drop (DWM)
+Fila da GPU saturada	GPU render queue saturated
+Oscilação de clock sob limite	Clock oscillation under cap
+Limite térmico ou de energia da GPU	GPU thermal or power throttling
+Thread da CPU no limite	Single CPU thread maxed out
+Engasgo sem causa isolada	Unclassified stutter
+Na Unreal, aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; os primeiros minutos após trocar o driver sempre recompilam.	In Unreal, raise the NVIDIA Driver shader cache (>= 10 GB) and enable precompilation; the first minutes after a driver update always recompile.
+Aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; após trocar o driver, o cache precisa aquecer de novo.	Raise the NVIDIA Driver shader cache (>= 10 GB) and enable precompilation; after a driver update the cache must warm up again.
+Picos de carregamento/travessia na Unreal: confira espaço livre e saúde do SSD em Diagnóstico e o orçamento de texturas/VRAM.	Unreal streaming/traversal spikes: check SSD free space and health in Diagnostics and your texture/VRAM budget.
+Picos ligados à leitura de disco/streaming: confira espaço livre e saúde do SSD em Diagnóstico.	Spikes linked to disk reads/streaming: check SSD free space and health in Diagnostics.
+Padrão rítmico típico de coleta de lixo (GC) do Unity em intervalos regulares na thread principal.	Rhythmic pattern typical of Unity garbage collection (GC) pauses at regular intervals on the main thread.
+A VRAM encostou no limite e transbordou pela PCIe: reduza texturas/RT e feche apps pesados em segundo plano.	VRAM hit its ceiling and spilled over PCIe: lower textures/RT and close heavy background apps.
+O jogo saiu de Flip direto para composto pelo Windows: feche sobreposições ou apps acelerados (navegador/Discord) por cima.	The game dropped from direct flip to Windows composition: close overlays or GPU-accelerated apps (browser/Discord) on top.
+GPU em 97%+ sem Reflex ou limite: ative Reflex no jogo ou limite o FPS logo abaixo da taxa sustentada.	GPU at 97%+ without Reflex or a cap: enable Reflex in-game or cap FPS just below sustained rate.
+O clock da GPU oscilou com o limite ligado: teste Desempenho máximo apenas no perfil deste jogo na aba Driver NVIDIA.	GPU clock oscillated under the cap: try Prefer maximum performance only on this game profile in the NVIDIA Driver tab.
+Temperatura ou limite de energia segurou o clock da GPU durante os engasgos.	Temperature or power limit held back GPU clocks during the stutters.
+Uma thread do jogo saturou um núcleo com a GPU sobrando: reduzir carga de CPU (distância, multidão, RT) ajuda mais que baixar resolução.	A game thread saturated one CPU core with GPU headroom left: lowering CPU load (draw distance, crowd, RT) helps more than lowering resolution.
+Veja segundos.csv e threads.csv nos instantes listados para conferir processos externos ou carga interna da engine.	Check segundos.csv and threads.csv at the listed timestamps for external processes or internal engine load.
+Shaders / PSO	Shaders / PSO
+Disco / streaming	Disk / streaming
+GC do Unity	Unity GC
+Estouro de VRAM	VRAM overflow
+Queda de Flip direto	Direct flip drop
+Fila da GPU cheia	GPU queue full
+Clock oscilando	Clock wobble
+Térmico / energia	Thermal / power
+Thread CPU cheia	CPU thread maxed
+Sem causa isolada	Unclassified

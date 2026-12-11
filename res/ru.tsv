@@ -4404,3 +4404,53 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	Снизить мин.
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Задаёт PROCTHROTTLEMIN = 5% в активной схеме питания от сети.
 crítico	крит.
 Desfazer ({})	Отменить ({})
+Engine: medindo…	Движок: определение…
+Engine: {}	Движок: {}
+Engine: não identificada	Движок: не определён
+Engine	Движок
+Flip direto (iFlip)	Прямой флип (iFlip)
+Flip direto (MPO)	Прямой флип (MPO)
+Flip exclusivo (FSE)	Эксклюзивный флип (FSE)
+Composto (Flip DWM)	Композитинг (DWM Flip)
+Composto (Cópia DWM)	Композитинг (DWM Copy)
+Modo desconhecido	Неизвестный режим
+Quedas de Flip direto: {}	Сбросы прямого флипа: {}
+Quedas de Flip direto	Сбросы прямого флипа
+Na tela	На экране
+Radar	Радар
+Radar de engasgos	Радар статтеров
+Pausas de carregamento (> 1,5 s)	Паузы загрузки (> 1,5 с)
+{} ({}% do tempo)	{} ({}% времени)
+{}x, pior {} ms, 1º em {} s	{}x, худший {} мс, первый на {} с
+Compilação de shaders / PSO	Компиляция шейдеров / PSO
+Streaming de cenário / disco	Стриминг мира / диск
+Pausa de memória do Unity (GC)	Пауза сборки мусора Unity (GC)
+Estouro de VRAM (troca pela PCIe)	Переполнение VRAM (обмен по PCIe)
+Queda de Flip direto (DWM)	Сброс прямого флипа (DWM)
+Fila da GPU saturada	Очередь рендера GPU переполнена
+Oscilação de clock sob limite	Колебание частоты под лимитом
+Limite térmico ou de energia da GPU	Троттлинг GPU по температуре/питанию
+Thread da CPU no limite	Упор в один поток ЦП
+Engasgo sem causa isolada	Статтер без явной причины
+Na Unreal, aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; os primeiros minutos após trocar o driver sempre recompilam.	В Unreal увеличьте кэш шейдеров в Драйвере NVIDIA (>= 10 ГБ) и включите предкомпиляцию; первые минуты после обновления драйвера всегда идёт перекомпиляция.
+Aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; após trocar o driver, o cache precisa aquecer de novo.	Увеличьте кэш шейдеров в Драйвере NVIDIA (>= 10 ГБ) и включите предкомпиляцию; после обновления драйвера кэш прогревается заново.
+Picos de carregamento/travessia na Unreal: confira espaço livre e saúde do SSD em Diagnóstico e o orçamento de texturas/VRAM.	Пики стриминга в Unreal: проверьте свободное место и состояние SSD в Диагностике, а также бюджет текстур/VRAM.
+Picos ligados à leitura de disco/streaming: confira espaço livre e saúde do SSD em Diagnóstico.	Пики связаны с чтением диска/стримингом: проверьте место и состояние SSD в Диагностике.
+Padrão rítmico típico de coleta de lixo (GC) do Unity em intervalos regulares na thread principal.	Ритмичный паттерн, типичный для пауз сборщика мусора (GC) Unity в главном потоке.
+A VRAM encostou no limite e transbordou pela PCIe: reduza texturas/RT e feche apps pesados em segundo plano.	VRAM достигла предела и пошёл обмен по PCIe: снизьте текстуры/RT и закройте тяжёлые фоновые приложения.
+O jogo saiu de Flip direto para composto pelo Windows: feche sobreposições ou apps acelerados (navegador/Discord) por cima.	Игра перешла с прямого флипа на композитинг Windows: закройте оверлеи и аппаратно-ускоренные окна (браузер/Discord) поверх.
+GPU em 97%+ sem Reflex ou limite: ative Reflex no jogo ou limite o FPS logo abaixo da taxa sustentada.	GPU на 97%+ без Reflex и лимита: включите Reflex в игре или ограничьте FPS чуть ниже устойчивого уровня.
+O clock da GPU oscilou com o limite ligado: teste Desempenho máximo apenas no perfil deste jogo na aba Driver NVIDIA.	Частота GPU колебалась под лимитом: попробуйте «Максимальная производительность» только в профиле этой игры во вкладке Драйвер NVIDIA.
+Temperatura ou limite de energia segurou o clock da GPU durante os engasgos.	Температура или лимит питания снижали частоту GPU во время статтеров.
+Uma thread do jogo saturou um núcleo com a GPU sobrando: reduzir carga de CPU (distância, multidão, RT) ajuda mais que baixar resolução.	Один поток игры забил ядро ЦП при запасе GPU: снижение нагрузки на ЦП (дальность, толпа, RT) поможет сильнее, чем снижение разрешения.
+Veja segundos.csv e threads.csv nos instantes listados para conferir processos externos ou carga interna da engine.	Проверьте segundos.csv и threads.csv в указанные моменты на предмет сторонних процессов или нагрузки движка.
+Shaders / PSO	Шейдеры / PSO
+Disco / streaming	Диск / стриминг
+GC do Unity	GC Unity
+Estouro de VRAM	Нехватка VRAM
+Queda de Flip direto	Сброс флипа
+Fila da GPU cheia	Очередь GPU
+Clock oscilando	Скачки частот
+Térmico / energia	Нагрев / питание
+Thread CPU cheia	Упор в ЦП
+Sem causa isolada	Без явной причины

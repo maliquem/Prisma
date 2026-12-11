@@ -11,12 +11,13 @@ use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
-use windows::Win32::System::Performance::QueryPerformanceFrequency;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 
 use super::frames::Stats;
 use super::monitor::Snapshot;
+use super::stutter::{self, Context as StutterCtx, SecondSample, ThreadLoad};
 use crate::i18n::tr;
 
 /// Abaixo disto uma thread não entra no arquivo, em % de um núcleo.
@@ -38,7 +39,7 @@ pub struct Second {
 
 enum Msg {
     Second(Box<Second>),
-    End(String),
+    End(String, StutterCtx),
 }
 
 pub struct Log {
@@ -103,6 +104,8 @@ struct Writer {
     power_pct: f32,
     reasons: [u32; super::nvml::REASONS.len()],
     vram_total: u64,
+    /// Amostras por segundo para o Radar determinístico de engasgos no fim da sessão.
+    samples: Vec<SecondSample>,
 }
 
 fn opt(v: Option<f32>) -> String {
@@ -134,7 +137,7 @@ impl Writer {
         let t = self.begin.elapsed().as_secs_f32();
         if self.rows == 0 {
             let cores: String = (0..s.snap.threads.len()).map(|i| format!(",core{i}_pct")).collect();
-            let _ = writeln!(self.seconds, "t_s,fps,frametime_ms,worst_ms,dev_ms,avg_fps,low1_fps,low01_fps,real_fps,latency_ms,frame_gen_x,direct_flip,counted_by_flip,spike,frames_kept,cpu_pct,cpu_ghz,gpu_pct,gpu_mhz,gpu_mem_mhz,gpu_c,gpu_w,fan_pct,vram_gb,ram_gb,game_cpu_pct,game_ram_gb,game_gpu_pct,game_vram_gb,game_disk_mb_s,game_net_mb_s,gpu_mem_ctrl_pct,gpu_power_limit_w,gpu_power_pct,gpu_clock_limited_by,gpu_max_mhz,pcie_tx_mb_s,pcie_rx_mb_s,vram_total_gb,cpu_c{cores}");
+            let _ = writeln!(self.seconds, "t_s,fps,frametime_ms,worst_ms,dev_ms,avg_fps,low1_fps,low01_fps,real_fps,latency_ms,frame_gen_x,direct_flip,counted_by_flip,spike,frames_kept,cpu_pct,cpu_ghz,gpu_pct,gpu_mhz,gpu_mem_mhz,gpu_c,gpu_w,fan_pct,vram_gb,ram_gb,game_cpu_pct,game_ram_gb,game_gpu_pct,game_vram_gb,game_disk_mb_s,game_net_mb_s,gpu_mem_ctrl_pct,gpu_power_limit_w,gpu_power_pct,gpu_clock_limited_by,gpu_max_mhz,pcie_tx_mb_s,pcie_rx_mb_s,vram_total_gb,cpu_c,display_ms,display_dev_ms,stutter_pct,present_mode,iflip_drops{cores}");
             let _ = writeln!(self.frames, "t_ms,frametime_ms");
             let _ = writeln!(self.threads, "t_s,tid,name,cpu_pct_of_core,kernel_pct_of_core");
         }
@@ -146,7 +149,7 @@ impl Writer {
         let power_pct = if gp.power_limit > 0.0 { gp.watts / gp.power_limit * 100.0 } else { 0.0 };
         let limited: Vec<&str> = super::nvml::REASONS.iter().filter(|r| gp.reasons & r.0 != 0).map(|r| r.1).collect();
         let extra = format!(
-            ",{},{:.1},{:.1},{},{},{:.1},{:.1},{:.2},{}",
+            ",{},{:.1},{:.1},{},{},{:.1},{:.1},{:.2},{},{},{},{:.2},{},{}",
             gp.mem_util,
             gp.power_limit,
             power_pct,
@@ -155,7 +158,12 @@ impl Writer {
             gp.pcie_tx,
             gp.pcie_rx,
             gb(gp.total),
-            sn.cpu_temp.map_or(String::new(), |t| format!("{t:.1}"))
+            sn.cpu_temp.map_or(String::new(), |t| format!("{t:.1}")),
+            opt(st.display_ms),
+            opt(st.display_dev),
+            st.stutter_pct,
+            st.present_mode.csv_name(),
+            st.iflip_drops
         );
         for (i, r) in super::nvml::REASONS.iter().enumerate() {
             self.reasons[i] += (gp.reasons & r.0 != 0) as u32;
@@ -190,8 +198,34 @@ impl Writer {
         for (sum, v) in self.cores.iter_mut().zip(&sn.threads) {
             *sum += v;
         }
-        if self.read_threads {
-            self.sample_threads(s.pid, t);
+        let threads = if self.read_threads { self.sample_threads(s.pid, t) } else { ThreadLoad::default() };
+        // Ancora `SecondSample.t_s` na mesma origem QPC (`self.first`) usada em `frame_at`,
+        // evitando deslocamento se o jogo levar segundos de splash antes do 1º quadro.
+        if let Some(first) = self.first {
+            let qpc = s.frames.last().copied().unwrap_or_else(|| {
+                let mut now = 0i64;
+                unsafe {
+                    let _ = QueryPerformanceCounter(&mut now);
+                }
+                now
+            });
+            let t_rel = ((qpc - first) as f64 * self.ms_per_tick / 1000.0).max(0.0) as f32;
+            self.samples.push(SecondSample {
+                t_s: t_rel,
+                gpu_util: sn.gpu.util,
+                gpu_mhz: sn.gpu.mhz,
+                gpu_max_mhz: sn.gpu.max_mhz,
+                gpu_reasons: sn.gpu.reasons,
+                vram_used: sn.gpu.used,
+                vram_total: sn.gpu.total,
+                pcie_mb_s: sn.gpu.pcie_tx + sn.gpu.pcie_rx,
+                game_disk_mb_s: mb(g.disk),
+                present_mode: st.present_mode,
+                iflip_dropped: st.iflip_dropped_now,
+                threads,
+                worst_ms: st.worst,
+                median_ms: st.ms,
+            });
         }
         let _ = self.seconds.flush();
         let _ = self.frames.flush();
@@ -199,24 +233,26 @@ impl Writer {
     }
 
     /// Uso de cada thread do jogo desde a última leitura, em % de um núcleo.
-    fn sample_threads(&mut self, pid: u32, t: f32) {
+    fn sample_threads(&mut self, pid: u32, t: f32) -> ThreadLoad {
+        let mut load = ThreadLoad::default();
         let span = self.sampled.map(|s| s.elapsed().as_secs_f32() * 1e7);
         self.sampled = Some(Instant::now());
         unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return };
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return load };
             let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
             let mut more = Thread32First(snap, &mut e).is_ok();
             while more {
                 if e.th32OwnerProcessID == pid {
-                    self.read_thread(e.th32ThreadID, span, t);
+                    self.read_thread(e.th32ThreadID, span, t, &mut load);
                 }
                 more = Thread32Next(snap, &mut e).is_ok();
             }
             let _ = CloseHandle(snap);
         }
+        load
     }
 
-    unsafe fn read_thread(&mut self, tid: u32, span: Option<f32>, t: f32) {
+    unsafe fn read_thread(&mut self, tid: u32, span: Option<f32>, t: f32, load: &mut ThreadLoad) {
         let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else { return };
         let (mut a, mut b, mut kernel, mut user) = Default::default();
         if GetThreadTimes(h, &mut a, &mut b, &mut kernel, &mut user).is_ok() {
@@ -230,6 +266,7 @@ impl Writer {
                 total.sum += pct;
                 total.max = total.max.max(pct);
                 total.seen += 1;
+                stutter::classify_thread(&total.name, pct, load);
                 if pct >= THREAD_MIN {
                     let _ = writeln!(self.threads, "{t:.2},{tid},{},{pct:.1},{:.1}", total.name, (k - ok) as f32 / span * 100.0);
                 }
@@ -239,7 +276,7 @@ impl Writer {
         let _ = CloseHandle(h);
     }
 
-    fn finish(&mut self, tail: &str) {
+    fn finish(&mut self, tail: &str, ctx: StutterCtx) {
         let Ok(mut out) = std::fs::OpenOptions::new().append(true).open(&self.summary) else { return };
         let _ = writeln!(out, "\n{tail}");
         let line = |out: &mut File, name: &str, value: String| {
@@ -264,12 +301,35 @@ impl Writer {
             line(&mut out, "Frame time p99,9", format!("{:.2} ms", pick(0.999)));
             line(&mut out, "Pior quadro", format!("{:.2} ms", sorted[sorted.len() - 1]));
         }
-        let limit = (median * 2.5).max(median + 8.0);
-        let mut spikes: Vec<(f32, f32)> = self.frame_ms.iter().zip(&self.frame_at).filter(|p| *p.0 > limit).map(|(m, a)| (*m, *a)).collect();
-        line(&mut out, "Engasgos", spikes.len().to_string());
+        let rep = stutter::analyze(&self.frame_ms, &self.frame_at, &self.samples, ctx);
+        let limit = rep.threshold_ms.max((median * 2.5).max(median + 8.0));
+        let mut spikes: Vec<(f32, f32)> = self.frame_ms.iter().zip(&self.frame_at).filter(|p| *p.0 > rep.threshold_ms && *p.0 <= stutter::LOADING_MS).map(|(m, a)| (*m, *a)).collect();
+        let _ = limit;
+        let spikes_val = tr("{} ({}% do tempo)").replacen("{}", &rep.gameplay_spikes.to_string(), 1).replacen("{}", &format!("{:.2}", rep.stutter_pct), 1);
+        line(&mut out, "Engasgos", spikes_val);
+        if rep.loading_hitches > 0 {
+            line(&mut out, "Pausas de carregamento (> 1,5 s)", rep.loading_hitches.to_string());
+        }
+        if rep.dominant_mode != super::frames::PresentMode::Unknown {
+            line(&mut out, "Modo de exibição", tr(rep.dominant_mode.label()).into_owned());
+        }
+        if rep.iflip_drops > 0 {
+            line(&mut out, "Quedas de Flip direto", rep.iflip_drops.to_string());
+        }
         spikes.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (ms, at) in spikes.iter().take(WORST_SHOWN) {
             let _ = writeln!(out, "  {:.1} s: {ms:.1} ms", at / 1000.0);
+        }
+        if !rep.findings.is_empty() {
+            let _ = writeln!(out, "\n{}:", tr("Radar de engasgos"));
+            for f in &rep.findings {
+                let detail = tr("{}x, pior {} ms, 1º em {} s")
+                    .replacen("{}", &f.count.to_string(), 1)
+                    .replacen("{}", &format!("{:.1}", f.worst_ms), 1)
+                    .replacen("{}", &format!("{:.1}", f.first_at_s), 1);
+                let _ = writeln!(out, "  - {} ({detail})", tr(f.cause.title()));
+                let _ = writeln!(out, "    {}", tr(f.cause.hint(ctx.engine)));
+            }
         }
         let _ = writeln!(out);
         line(&mut out, "CPU média", format!("{:.1}%", self.cpu / rows));
@@ -365,6 +425,7 @@ impl Log {
             power_pct: 0.0,
             reasons: [0; super::nvml::REASONS.len()],
             vram_total: 0,
+            samples: Vec::new(),
         };
         let (tx, rx) = channel();
         let thread = std::thread::Builder::new()
@@ -373,7 +434,7 @@ impl Log {
                 for m in rx {
                     match m {
                         Msg::Second(s) => w.second(&s),
-                        Msg::End(tail) => w.finish(&tail),
+                        Msg::End(tail, ctx) => w.finish(&tail, ctx),
                     }
                 }
             })
@@ -386,8 +447,8 @@ impl Log {
     }
 
     /// Fecha os arquivos com o resumo final. `tail` traz o que só se soube durante o jogo.
-    pub fn finish(mut self, tail: String) -> PathBuf {
-        let _ = self.tx.send(Msg::End(tail));
+    pub fn finish(mut self, tail: String, ctx: StutterCtx) -> PathBuf {
+        let _ = self.tx.send(Msg::End(tail, ctx));
         drop(self.tx);
         if let Some(t) = self.thread.take() {
             let _ = t.join();

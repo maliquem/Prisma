@@ -4404,3 +4404,53 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	将休息计划中的�
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	在当前交流电源计划中将 PROCTHROTTLEMIN 设为 5%。
 crítico	严重
 Desfazer ({})	撤销 ({})
+Engine: medindo…	引擎：检测中…
+Engine: {}	引擎：{}
+Engine: não identificada	引擎：未识别
+Engine	引擎
+Flip direto (iFlip)	直接翻转 (iFlip)
+Flip direto (MPO)	直接翻转 (MPO)
+Flip exclusivo (FSE)	独占翻转 (FSE)
+Composto (Flip DWM)	合成 (DWM Flip)
+Composto (Cópia DWM)	合成 (DWM 复制)
+Modo desconhecido	未知模式
+Quedas de Flip direto: {}	直接翻转回退次数：{}
+Quedas de Flip direto	直接翻转回退
+Na tela	实际显示
+Radar	诊断
+Radar de engasgos	卡顿雷达
+Pausas de carregamento (> 1,5 s)	加载停顿 (> 1.5 秒)
+{} ({}% do tempo)	{}（占总时长 {}%）
+{}x, pior {} ms, 1º em {} s	{} 次，最差 {} ms，首次于 {} 秒
+Compilação de shaders / PSO	着色器 / PSO 编译
+Streaming de cenário / disco	场景流式加载 / 磁盘
+Pausa de memória do Unity (GC)	Unity 内存回收停顿 (GC)
+Estouro de VRAM (troca pela PCIe)	显存溢出（经 PCIe 交换）
+Queda de Flip direto (DWM)	直接翻转回退 (DWM)
+Fila da GPU saturada	GPU 渲染队列饱和
+Oscilação de clock sob limite	帧率限制下频率波动
+Limite térmico ou de energia da GPU	GPU 温度或功耗限频
+Thread da CPU no limite	单核 CPU 线程满载
+Engasgo sem causa isolada	未归类卡顿
+Na Unreal, aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; os primeiros minutos após trocar o driver sempre recompilam.	在 Unreal 游戏中，请在 NVIDIA 驱动中将着色器缓存调至 >= 10 GB 并开启预编译；更新驱动后的前几分钟仍会重新编译。
+Aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; após trocar o driver, o cache precisa aquecer de novo.	请在 NVIDIA 驱动中将着色器缓存设为 >= 10 GB 并开启预编译；更新驱动后缓存需重新预热。
+Picos de carregamento/travessia na Unreal: confira espaço livre e saúde do SSD em Diagnóstico e o orçamento de texturas/VRAM.	Unreal 场景流式加载尖峰：请在诊断中检查 SSD 剩余空间和健康度，并留意纹理与显存预算。
+Picos ligados à leitura de disco/streaming: confira espaço livre e saúde do SSD em Diagnóstico.	卡顿与磁盘读取/流式加载相关：请在诊断中检查 SSD 空间与健康状态。
+Padrão rítmico típico de coleta de lixo (GC) do Unity em intervalos regulares na thread principal.	主线程上呈现规律间隔停顿，符合 Unity 垃圾回收 (GC) 的典型特征。
+A VRAM encostou no limite e transbordou pela PCIe: reduza texturas/RT e feche apps pesados em segundo plano.	显存触顶并经 PCIe 溢出至内存：请降低纹理或光追设置，并关闭高占用的后台应用。
+O jogo saiu de Flip direto para composto pelo Windows: feche sobreposições ou apps acelerados (navegador/Discord) por cima.	游戏从直接翻转回退到 Windows 合成：请关闭覆盖层或置顶的硬件加速窗口（如浏览器/Discord）。
+GPU em 97%+ sem Reflex ou limite: ative Reflex no jogo ou limite o FPS logo abaixo da taxa sustentada.	GPU 长期 97%+ 且无 Reflex 或限帧：请在游戏内开启 Reflex，或将帧率限制在稳定水平略下方。
+O clock da GPU oscilou com o limite ligado: teste Desempenho máximo apenas no perfil deste jogo na aba Driver NVIDIA.	限帧下 GPU 频率出现波动：建议仅在 NVIDIA 驱动页的该游戏配置中尝试「最高性能优先」。
+Temperatura ou limite de energia segurou o clock da GPU durante os engasgos.	卡顿期间温度墙或功耗墙限制了 GPU 频率。
+Uma thread do jogo saturou um núcleo com a GPU sobrando: reduzir carga de CPU (distância, multidão, RT) ajuda mais que baixar resolução.	单个游戏线程跑满一个核心而 GPU 仍有余量：降低 CPU 负载（视距、人群、光追）比降分辨率更有效。
+Veja segundos.csv e threads.csv nos instantes listados para conferir processos externos ou carga interna da engine.	请查看对应时间点的 segundos.csv 与 threads.csv，排查外部进程或引擎内部负载。
+Shaders / PSO	着色器 / PSO
+Disco / streaming	磁盘 / 流加载
+GC do Unity	Unity 内存回收
+Estouro de VRAM	显存溢出
+Queda de Flip direto	直接翻转回退
+Fila da GPU cheia	GPU 队列满
+Clock oscilando	频率波动
+Térmico / energia	温度 / 功耗墙
+Thread CPU cheia	CPU 单核满载
+Sem causa isolada	未归类

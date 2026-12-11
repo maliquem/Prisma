@@ -16,6 +16,7 @@ pub mod etw;
 pub mod events;
 pub mod fileinfo;
 pub mod frames;
+pub mod stutter;
 pub mod fullscreen;
 pub mod gamelog;
 pub mod inject;
