@@ -288,13 +288,17 @@ impl Writer {
         let mut sorted = self.frame_ms.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
         let (mut median, mut top_gpu, mut top_thread) = (0.0, self.gpu / rows, 0.0f32);
+        let (mut fps_avg, mut low1, mut low01) = (0.0f32, 0.0f32, 0.0f32);
         if !sorted.is_empty() {
             let pick = |q: f32| sorted[((sorted.len() - 1) as f32 * q) as usize];
             median = pick(0.5);
             let span: f32 = sorted.iter().sum();
-            line(&mut out, "FPS médio", format!("{:.1}", sorted.len() as f32 * 1000.0 / span));
-            line(&mut out, "1% low", format!("{:.1}", 1000.0 / pick(0.99)));
-            line(&mut out, "0,1% low", format!("{:.1}", 1000.0 / pick(0.999)));
+            fps_avg = sorted.len() as f32 * 1000.0 / span;
+            low1 = 1000.0 / pick(0.99);
+            low01 = 1000.0 / pick(0.999);
+            line(&mut out, "FPS médio", format!("{fps_avg:.1}"));
+            line(&mut out, "1% low", format!("{low1:.1}"));
+            line(&mut out, "0,1% low", format!("{low01:.1}"));
             line(&mut out, "Frame time mediano", format!("{median:.2} ms"));
             line(&mut out, "Frame time p95", format!("{:.2} ms", pick(0.95)));
             line(&mut out, "Frame time p99", format!("{:.2} ms", pick(0.99)));
@@ -302,6 +306,21 @@ impl Writer {
             line(&mut out, "Pior quadro", format!("{:.2} ms", sorted[sorted.len() - 1]));
         }
         let rep = stutter::analyze(&self.frame_ms, &self.frame_at, &self.samples, ctx);
+        if fps_avg > 0.0 {
+            if let Some(dir) = self.summary.parent() {
+                let m = super::engine_opt::SessionMetric {
+                    ts_unix: super::engine_opt::now_unix(),
+                    fps_avg,
+                    low1,
+                    low01,
+                    stutter_pct: rep.stutter_pct,
+                    spikes: rep.gameplay_spikes,
+                };
+                if let Ok(json) = serde_json::to_string(&m) {
+                    let _ = std::fs::write(dir.join("metrics.json"), json);
+                }
+            }
+        }
         let limit = rep.threshold_ms.max((median * 2.5).max(median + 8.0));
         let mut spikes: Vec<(f32, f32)> = self.frame_ms.iter().zip(&self.frame_at).filter(|p| *p.0 > rep.threshold_ms && *p.0 <= stutter::LOADING_MS).map(|(m, a)| (*m, *a)).collect();
         let _ = limit;

@@ -8,7 +8,7 @@ use std::path::Path;
 use super::*;
 use crate::config::{FsApp, HdrGame, MeterGame};
 use crate::games::{self as gm, Found, Row};
-use crate::sys::autohdr;
+use crate::sys::{autohdr, engine_opt};
 
 /// `WM_PICK_GAMES`: adicionar um .exe ou .dll, escanear uma pasta, ou só redesenhar (medida pronta).
 pub const ADD: usize = 0;
@@ -45,6 +45,19 @@ struct St {
     copy: Option<(String, String)>,
     /// A janela de escolher de qual jogo copiar está aberta, com o que foi digitado.
     copying: Option<String>,
+    /// Cache leve da seção Engine (evita ler Engine.ini/boot.config/gamelog a cada quadro).
+    eng_cache: Option<(String, EngineView)>,
+    /// Escolha avançada de UE aguardando confirmação do usuário (`ui.ask`).
+    eng_pending_adv: Option<usize>,
+}
+
+#[derive(Clone, Default)]
+struct EngineView {
+    ini_exists: bool,
+    placebos: usize,
+    dxvk_cache: Option<engine_opt::DxvkCache>,
+    before_after: Option<(String, bool)>,
+    has_baseline: bool,
 }
 
 thread_local! {
@@ -258,6 +271,8 @@ fn open_game(app: &mut App, s: &mut St, r: &Row) {
     s.outputs = crate::sys::audio::devices(false);
     s.eq = crate::sys::eq::profiles(&crate::sys::eq::guid_of(&app.eq_device(&r.exe)));
     s.nv.remove(&r.exe.to_lowercase());
+    s.eng_cache = None;
+    s.eng_pending_adv = None;
 }
 
 /// Linha de um cartão: o nome à esquerda e a caixa do controle à direita, que volta.
@@ -324,11 +339,27 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     let cw = if two { (w - 16.0) / 2.0 } else { w };
     let mut col = [top + info_h + 16.0; 2];
     let mut cards = Vec::new();
-    for sec in SECTIONS.iter().filter(|sec| on & sec.0 != 0) {
+    let eng_kind = info.map(|i| i.engine).unwrap_or(gm::EngineKind::Unknown);
+    let has_engine = eng_kind.is_unreal() || eng_kind.is_unity();
+    let eng_rows = if eng_kind.is_unity() { 7 } else { 6 };
+    let mut engine_rect = None;
+    for (idx, sec) in SECTIONS.iter().filter(|sec| on & sec.0 != 0).enumerate() {
         let h = card_h(rows_of(sec.0, app, exe, &extra));
         let c = if two && col[1] < col[0] { 1 } else { 0 };
         cards.push((sec, rect(x + c as f32 * (cw + 16.0), col[c], cw, h)));
         col[c] += h + 16.0;
+        if idx == 0 && has_engine {
+            let eh = card_h(eng_rows);
+            let ec = if two && col[1] < col[0] { 1 } else { 0 };
+            engine_rect = Some(rect(x + ec as f32 * (cw + 16.0), col[ec], cw, eh));
+            col[ec] += eh + 16.0;
+        }
+    }
+    if engine_rect.is_none() && has_engine {
+        let eh = card_h(eng_rows);
+        let ec = if two && col[1] < col[0] { 1 } else { 0 };
+        engine_rect = Some(rect(x + ec as f32 * (cw + 16.0), col[ec], cw, eh));
+        col[ec] += eh + 16.0;
     }
     let content = col[0].max(col[1]) - top;
     ui.begin_scroll("gm-game", view, content);
@@ -403,8 +434,10 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
         app.cfg.games.retain(|g| !g.path.eq_ignore_ascii_case(path));
         app.cfg.game_apis.retain(|(e, _)| !e.eq_ignore_ascii_case(exe));
         app.cfg.save();
+        engine_opt::clear_game(exe);
         gm::forget_ai(exe);
         s.nv.remove(&exe.to_lowercase());
+        s.eng_cache = None;
         s.open = None;
     }
     if let Some(a) = &ai {
@@ -448,6 +481,9 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
             reset(app, sec.0, exe);
             s.nv.remove(&exe.to_lowercase());
         }
+    }
+    if let Some(er) = engine_rect {
+        engine_card(ui, app, er, exe, path, eng_kind, protected, s);
     }
     ui.end_scroll();
 }
@@ -910,6 +946,281 @@ fn full(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str) {
         (None, false) => {}
     }
     app.cfg.save();
+}
+
+fn engine_view(exe: &str, path: &str, kind: gm::EngineKind, s: &mut St) -> EngineView {
+    let key = exe.to_ascii_lowercase();
+    if let Some((k, v)) = &s.eng_cache {
+        if *k == key {
+            return v.clone();
+        }
+    }
+    let p = Path::new(path);
+    let ini = if kind.is_unreal() {
+        engine_opt::find_ue_engine_ini(p)
+    } else if kind.is_unity() {
+        engine_opt::find_unity_boot_config(p)
+    } else {
+        None
+    };
+    let placebos = if kind.is_unreal() {
+        ini.as_ref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map_or(0, |t| engine_opt::scan_ue_placebos(&t).len())
+    } else {
+        0
+    };
+    let cur = engine_opt::get(exe);
+    let ba = engine_opt::before_after(exe).map(|(b, a)| engine_opt::format_before_after(&b, &a));
+    let v = EngineView {
+        ini_exists: ini.is_some(),
+        placebos,
+        dxvk_cache: engine_opt::cached_dxvk(),
+        before_after: ba,
+        has_baseline: cur.baseline.is_some(),
+    };
+    s.eng_cache = Some((key, v.clone()));
+    v
+}
+
+/// Seção Engine (Fase 4 — Unreal 4/5 e Unity, 100% opt-in e reversível pelo diário).
+fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind: gm::EngineKind, protected: bool, s: &mut St) {
+    match engine_opt::dxvk_dl_state() {
+        engine_opt::DxvkDlState::Done(ver) => {
+            engine_opt::clear_dxvk_dl_notice();
+            s.eng_cache = None;
+            app.toast.info(&crate::i18n::tr("DXVK pronto: {}").replace("{}", &ver));
+        }
+        engine_opt::DxvkDlState::Failed(err) => {
+            engine_opt::clear_dxvk_dl_notice();
+            app.toast.info(&err);
+        }
+        _ => {}
+    }
+    let cur = engine_opt::get(exe);
+    let adjusted = cur.is_adjusted();
+    let view = engine_view(exe, path, kind, s);
+    let opts = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let title = format!("Engine · {}", kind.short_name());
+    ui.card(r);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 140.0, 24.0), &title);
+    let pill = if adjusted { "ajustado" } else { "padrão" };
+    ui.c.text(rect(r.right() - 120.0, r.y + 12.0, 104.0, 24.0), pill, 12.0, if adjusted { ACCENT } else { MUTED }, Align::Right, Weight::Regular);
+
+    let exe_p = Path::new(path);
+    let vram = app.snap.gpu.total;
+    let status_row: usize;
+
+    if kind.is_unreal() {
+        let launch_labels: Vec<String> = engine_opt::UE_LAUNCH_OPTS.iter().map(|(_, l)| l.to_string()).collect();
+        let mut lm = engine_opt::UE_LAUNCH_OPTS.iter().position(|(a, _)| a.eq_ignore_ascii_case(&cur.launch_arg)).unwrap_or(0);
+        if ui.select("gm-eng-api", row(ui, r, 0, "API de vídeo"), &launch_labels, &mut lm) {
+            match engine_opt::set_launch_arg(exe, engine_opt::UE_LAUNCH_OPTS[lm].0) {
+                Ok(()) => s.eng_cache = None,
+                Err(e) => app.toast.info(&e),
+            }
+        }
+        let mut pm = engine_opt::UE_POOL_MB.iter().position(|&v| v == cur.ue.pool_mb).unwrap_or(0);
+        if ui.select("gm-eng-pool", row(ui, r, 1, "Pool de texturas"), &opts(&engine_opt::UE_POOL_LABELS), &mut pm) {
+            let mut next = cur.ue.clone();
+            next.pool_mb = engine_opt::UE_POOL_MB[pm];
+            match engine_opt::apply_ue_opts(exe, exe_p, next, vram) {
+                Ok(()) => s.eng_cache = None,
+                Err(e) => app.toast.info(&e),
+            }
+        }
+        let mut tm = cur.ue.allow_tearing as usize;
+        if ui.select("gm-eng-tear", row(ui, r, 2, "Tearing DX12 (VRR)"), &opts(&["Padrão do jogo", "Ativar (AllowTearing)"]), &mut tm) {
+            let mut next = cur.ue.clone();
+            next.allow_tearing = tm == 1;
+            match engine_opt::apply_ue_opts(exe, exe_p, next, vram) {
+                Ok(()) => s.eng_cache = None,
+                Err(e) => app.toast.info(&e),
+            }
+        }
+        let mut am = cur.ue.adv_index();
+        if ui.select(
+            "gm-eng-adv",
+            row(ui, r, 3, "Opções avançadas"),
+            &opts(&["Desligado", "Streaming suave (2 ms)", "GC espaçado (120 s)", "Ambos (com aviso)"]),
+            &mut am,
+        ) {
+            if am == 0 {
+                let mut next = cur.ue.clone();
+                next.set_adv_index(0);
+                match engine_opt::apply_ue_opts(exe, exe_p, next, vram) {
+                    Ok(()) => s.eng_cache = None,
+                    Err(e) => app.toast.info(&e),
+                }
+            } else {
+                s.eng_pending_adv = Some(am);
+                ui.ask(
+                    "gm-eng-adv-ask",
+                    "Aplicar ajuste avançado da Unreal?",
+                    "Pode causar leve pop-in de texturas (streaming 2 ms) ou maior uso de RAM (GC 120 s). O original fica salvo no diário.",
+                );
+            }
+        }
+        if ui.answered("gm-eng-adv-ask") {
+            if let Some(am) = s.eng_pending_adv.take() {
+                let mut next = cur.ue.clone();
+                next.set_adv_index(am);
+                match engine_opt::apply_ue_opts(exe, exe_p, next, vram) {
+                    Ok(()) => s.eng_cache = None,
+                    Err(e) => app.toast.info(&e),
+                }
+            }
+        }
+        status_row = 5;
+    } else {
+        let launch_labels: Vec<String> = engine_opt::UNITY_LAUNCH_OPTS.iter().map(|(_, l)| l.to_string()).collect();
+        let mut lm = engine_opt::UNITY_LAUNCH_OPTS.iter().position(|(a, _)| a.eq_ignore_ascii_case(&cur.launch_arg)).unwrap_or(0);
+        if ui.select("gm-eng-api", row(ui, r, 0, "API de vídeo"), &launch_labels, &mut lm) {
+            match engine_opt::set_launch_arg(exe, engine_opt::UNITY_LAUNCH_OPTS[lm].0) {
+                Ok(()) => s.eng_cache = None,
+                Err(e) => app.toast.info(&e),
+            }
+        }
+        let mut gm_idx = engine_opt::UNITY_GC_MS.iter().position(|&v| v == cur.unity.gc_slice_ms).unwrap_or(0);
+        if ui.select("gm-eng-gc", row(ui, r, 1, "GC incremental"), &opts(&engine_opt::UNITY_GC_LABELS), &mut gm_idx) {
+            let mut next = cur.unity.clone();
+            next.gc_slice_ms = engine_opt::UNITY_GC_MS[gm_idx];
+            match engine_opt::apply_unity_opts(exe, exe_p, next) {
+                Ok(()) => s.eng_cache = None,
+                Err(e) => app.toast.info(&e),
+            }
+        }
+        let mut gx = (cur.unity.gfx_jobs as usize).min(2);
+        if ui.select("gm-eng-gfx", row(ui, r, 2, "Render multi-thread"), &opts(&["Padrão do jogo", "Gfx Jobs", "Native Gfx Jobs"]), &mut gx) {
+            let mut next = cur.unity.clone();
+            next.gfx_jobs = gx as u8;
+            match engine_opt::apply_unity_opts(exe, exe_p, next) {
+                Ok(()) => s.eng_cache = None,
+                Err(e) => app.toast.info(&e),
+            }
+        }
+        let mut wk = engine_opt::UNITY_WORKERS.iter().position(|&v| v == cur.unity.job_workers).unwrap_or(0);
+        if ui.select("gm-eng-wrk", row(ui, r, 3, "Workers de CPU"), &opts(&engine_opt::UNITY_WORKER_LABELS), &mut wk) {
+            let mut next = cur.unity.clone();
+            next.job_workers = engine_opt::UNITY_WORKERS[wk];
+            match engine_opt::apply_unity_opts(exe, exe_p, next) {
+                Ok(()) => s.eng_cache = None,
+                Err(e) => app.toast.info(&e),
+            }
+        }
+        // Linha 5 da Unity: sugestão de teto múltiplo de 50 Hz para mitigar judder de FixedUpdate em VRR.
+        let hz_r = row(ui, r, 5, "Física 50 Hz (VRR)");
+        let mg = app.cfg.meter_games.iter().find(|g| g.exe.eq_ignore_ascii_case(exe));
+        let fixed_cap = mg.filter(|g| g.limit_mode == 2 && (g.limit_fps == 50 || g.limit_fps == 100)).map(|g| g.limit_fps);
+        if let Some(fps) = fixed_cap {
+            let txt = crate::i18n::tr("Ativo: {} FPS (múltiplo de 50)").replace("{}", &fps.to_string());
+            ui.c.text_fit(hz_r, &txt, 12.0, ACCENT, Align::Left, Weight::Regular);
+        } else {
+            let cap = engine_opt::unity_50hz_cap(app.refresh_hz());
+            let btn_lbl = crate::i18n::tr("Testar {} FPS").replace("{}", &cap.to_string());
+            if ui.button("gm-eng-50hz", hz_r, &btn_lbl, false) {
+                let mut row_g = mg.cloned().unwrap_or_else(|| App::meter_row(exe, path));
+                row_g.limit_mode = 2;
+                row_g.limit_fps = cap;
+                if let Some(i) = app.cfg.meter_games.iter().position(|g| g.exe.eq_ignore_ascii_case(exe)) {
+                    app.cfg.meter_games[i] = row_g.clone();
+                } else {
+                    app.cfg.meter_games.push(row_g.clone());
+                }
+                let _ = crate::meter::write_limit(&row_g);
+                app.cfg.save();
+                app.toast.info(&crate::i18n::tr("Limite ajustado para {} FPS (múltiplo de 50 Hz).").replace("{}", &cap.to_string()));
+            }
+        }
+        status_row = 6;
+    }
+
+    // Linha 4 (comum a UE e Unity): DXVK / DXVK-GPLAsync gerenciado (bloqueado sob anti-cheat).
+    let dr = row(ui, r, 4, "DXVK (DX11)");
+    if protected {
+        ui.c.text(dr, "Anti-cheat", 12.0, MUTED, Align::Left, Weight::Regular);
+    } else if cur.dxvk.is_some() {
+        if ui.button("gm-eng-dxvk-rm", dr, "Remover DXVK", false) {
+            match engine_opt::remove_dxvk(exe) {
+                Ok(_) => {
+                    s.eng_cache = None;
+                    app.toast.info("DXVK removido da pasta do jogo.");
+                }
+                Err(e) => {
+                    s.eng_cache = None;
+                    app.toast.info(&e);
+                }
+            }
+        }
+    } else if matches!(engine_opt::dxvk_dl_state(), engine_opt::DxvkDlState::Running) {
+        let _ = ui.button_ex("gm-eng-dxvk-wait", dr, "Baixando DXVK…", false, false);
+    } else if view.dxvk_cache.is_some() {
+        if ui.button("gm-eng-dxvk-in", dr, "Instalar DXVK", false) {
+            match engine_opt::install_dxvk(exe, exe_p) {
+                Ok(ver) => {
+                    s.eng_cache = None;
+                    app.toast.info(&crate::i18n::tr("DXVK instalado: {}").replace("{}", &ver));
+                }
+                Err(e) => app.toast.info(&e),
+            }
+        }
+    } else if ui.button("gm-eng-dxvk-dl", dr, "Baixar DXVK-GPLAsync", false) {
+        engine_opt::start_dxvk_download(hub(app));
+    }
+
+    // Linha de status: placebos no Engine.ini, delta Antes -> Depois, ou estado do diário.
+    if kind.is_unreal() && view.placebos > 0 {
+        let pr = row(ui, r, status_row, "");
+        let y = r.y + 48.0 + status_row as f32 * 44.0;
+        let lbl = crate::i18n::tr("Placebos no Engine.ini: {}").replace("{}", &view.placebos.to_string());
+        ui.c.text_fit(rect(r.x + 16.0, y, pr.x - r.x - 24.0, 36.0), &lbl, 12.0, WARN, Align::Left, Weight::Regular);
+        if ui.button("gm-eng-clean", pr, "Limpar placebos", false) {
+            match engine_opt::clean_ue_placebos(exe, exe_p, vram) {
+                Ok(n) => {
+                    s.eng_cache = None;
+                    app.toast.info(&crate::i18n::tr("Placebos removidos: {}").replace("{}", &n.to_string()));
+                }
+                Err(e) => app.toast.info(&e),
+            }
+        }
+    } else if let Some((delta, improved)) = &view.before_after {
+        note(ui, r, status_row, delta, if *improved { ACCENT } else { WARN });
+    } else if !view.ini_exists {
+        let miss = if kind.is_unreal() {
+            "Abra o jogo uma vez para gerar o Engine.ini."
+        } else {
+            "boot.config da Unity não encontrado."
+        };
+        note(ui, r, status_row, miss, MUTED);
+    } else if view.has_baseline {
+        note(ui, r, status_row, "Referência salva. Jogue e grave um registro no Medidor.", MUTED);
+    } else {
+        note(ui, r, status_row, "Mudanças gravadas no diário (reversível).", MUTED);
+    }
+
+    // Rodapé: Copiar opção Steam + Voltar ao padrão (reversível pelo diário).
+    let fy = r.bottom() - 48.0;
+    let bw = (r.w - 48.0) / 2.0;
+    if ui.button("gm-eng-steam", rect(r.x + 16.0, fy, bw, 36.0), "Copiar opção Steam", false) {
+        let needs_wrapper = app.cfg.hdr_games.iter().any(|h| h.exe.eq_ignore_ascii_case(exe) && h.mode == autohdr::PRISMA)
+            || app.cfg.meter_games.iter().any(|g| g.exe.eq_ignore_ascii_case(exe) && g.swap_upgrade);
+        let opt = engine_opt::steam_launch_option(exe, needs_wrapper);
+        if crate::capture::copy_text(app.hub, &opt) {
+            app.toast.info("Opção copiada para a Steam.");
+        }
+    }
+    if ui.button_ex("gm-eng-reset", rect(r.right() - 16.0 - bw, fy, bw, 36.0), "Voltar ao padrão", false, adjusted) {
+        match engine_opt::undo_game(exe) {
+            Ok(()) => {
+                s.eng_cache = None;
+                app.toast.info("Ajustes de engine desfeitos.");
+            }
+            Err(e) => {
+                s.eng_cache = None;
+                app.toast.info(&e);
+            }
+        }
+    }
 }
 
 fn nvidia(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, s: &mut St) {

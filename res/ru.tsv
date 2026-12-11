@@ -4529,3 +4529,77 @@ Flip + Tearing	Flip + Tearing
 Swapchain	Swapchain
 FG detectado: cadência via Reflex.	Обнаружен FG: ритм через Reflex.
 FG detectado: injeção pausada (use Driver/Reflex).	Обнаружен FG: инъекция приостановлена (используйте драйвер/Reflex).
+Engine · Unreal 5	Движок · Unreal 5
+Engine · Unreal 4	Движок · Unreal 4
+Engine · Unity IL2CPP	Движок · Unity IL2CPP
+Engine · Unity Mono	Движок · Unity Mono
+Engine · Unity	Движок · Unity
+API de vídeo	Графический API
+Padrão do jogo	По умолчанию игры
+DirectX 11 (-dx11)	DirectX 11 (-dx11)
+DirectX 12 (-dx12)	DirectX 12 (-dx12)
+DirectX 12 (-force-d3d12)	DirectX 12 (-force-d3d12)
+DirectX 11 (-force-d3d11)	DirectX 11 (-force-d3d11)
+Vulkan (-force-vulkan)	Vulkan (-force-vulkan)
+DX11 BitBlt (-force-d3d11-bitblt-model)	DX11 BitBlt (-force-d3d11-bitblt-model)
+Pool de texturas	Пул текстур
+Auto (VRAM)	Авто (VRAM)
+Tearing DX12 (VRR)	Тиринг DX12 (VRR)
+Ativar (AllowTearing)	Включить (AllowTearing)
+Opções avançadas	Доп. параметры
+Streaming suave (2 ms)	Плавный стриминг (2 мс)
+GC espaçado (120 s)	Реже GC (120 с)
+Ambos (com aviso)	Оба (с предупреждением)
+Aplicar ajuste avançado da Unreal?	Применить расширенную настройку Unreal?
+Pode causar leve pop-in de texturas (streaming 2 ms) ou maior uso de RAM (GC 120 s). O original fica salvo no diário.	Может вызвать лёгкую подгрузку текстур (2 мс) или больший расход ОЗУ (GC 120 с). Оригинал сохранён в журнале.
+GC incremental	Инкрементальный GC
+Suave (3 ms)	Плавно (3 мс)
+Agressivo (2 ms)	Агрессивно (2 мс)
+Folgado (5 ms)	Свободно (5 мс)
+Render multi-thread	Многопот. рендер
+Gfx Jobs	Gfx Jobs
+Native Gfx Jobs	Native Gfx Jobs
+Workers de CPU	Потоки CPU
+Auto (núcleos físicos)	Авто (физ. ядра)
+Física 50 Hz (VRR)	Физика 50 Гц (VRR)
+Ativo: {} FPS (múltiplo de 50)	Активно: {} FPS (кратно 50)
+Testar {} FPS	Проверить {} FPS
+Limite ajustado para {} FPS (múltiplo de 50 Hz).	Лимит задан: {} FPS (кратно 50 Гц).
+DXVK (DX11)	DXVK (DX11)
+Remover DXVK	Удалить DXVK
+DXVK removido da pasta do jogo.	DXVK удалён из папки игры.
+Baixando DXVK…	Загрузка DXVK…
+Instalar DXVK	Установить DXVK
+DXVK instalado: {}	DXVK установлен: {}
+Baixar DXVK-GPLAsync	Скачать DXVK-GPLAsync
+DXVK pronto: {}	DXVK готов: {}
+Placebos no Engine.ini: {}	Плацебо в Engine.ini: {}
+Limpar placebos	Очистить плацебо
+Placebos removidos: {}	Удалено плацебо: {}
+Abra o jogo uma vez para gerar o Engine.ini.	Запустите игру один раз, чтобы создать Engine.ini.
+Engine.ini não encontrado.	Engine.ini не найден.
+boot.config da Unity não encontrado.	boot.config Unity не найден.
+Referência salva. Jogue e grave um registro no Medidor.	Эталон сохранён. Поиграйте и запишите лог в Измерителе.
+Mudanças gravadas no diário (reversível).	Изменения сохранены в журнале (обратимо).
+Copiar opção Steam	Опция для Steam
+Opção copiada para a Steam.	Параметр запуска скопирован для Steam.
+Ajustes de engine desfeitos.	Настройки движка отменены.
+Antes → Depois: 1% low {} → {} FPS · Engasgos {}% → {}%	До → После: 1% low {} → {} FPS · Статтер {}% → {}%
+O arquivo está somente leitura: {}	Файл только для чтения: {}
+Arquivo alterado fora do Prisma; restauração cancelada para não perder suas edições.	Файл изменён вне Prisma; откат отменён, чтобы сохранить ваши правки.
+Sem conexão para buscar o DXVK.	Нет подключения для загрузки DXVK.
+Resposta inválida ao buscar o DXVK.	Некорректный ответ при поиске DXVK.
+Pacote .tar.gz do DXVK não encontrado.	Архив .tar.gz DXVK не найден.
+Não consegui extrair o pacote do DXVK.	Не удалось распаковать архив DXVK.
+DLLs válidas do DXVK não encontradas no pacote.	В архиве не найдены рабочие DLL DXVK.
+DXVK bloqueado: anti-cheat detectado.	DXVK заблокирован: обнаружен античит.
+Pasta do jogo não encontrada.	Папка игры не найдена.
+Não consegui ler a arquitetura do executável.	Не удалось определить разрядность файла.
+Baixe o DXVK-GPLAsync antes de instalar.	Сначала скачайте DXVK-GPLAsync.
+Cache DXVK sem binários {}.	В кэше DXVK нет файлов {}.
+Já existe {} na pasta do jogo; instalação cancelada para não sobrescrever mods.	В папке игры уже есть {}; установка отменена, чтобы не затереть моды.
+Removidos {} arquivos; {} foram alterados fora do Prisma e mantidos.	Удалено файлов: {}; изменено вне Prisma и сохранено: {}.
+Alguns arquivos DXVK foram alterados fora do Prisma e mantidos.	Некоторые файлы DXVK изменены вне Prisma и сохранены.
+Argumento de inicialização não permitido.	Недопустимый параметр запуска.
+Erro HTTP {} ao baixar DXVK.	Ошибка HTTP {} при загрузке DXVK.
+Não consegui calcular o hash do arquivo salvo.	Не удалось вычислить хеш сохранённого файла.

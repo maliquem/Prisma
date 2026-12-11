@@ -4642,3 +4642,77 @@ Flip + Tearing	Flip + Tearing
 Swapchain	Swapchain
 FG detectado: cadência via Reflex.	FG detected: pacing via Reflex.
 FG detectado: injeção pausada (use Driver/Reflex).	FG detected: injection paused (use Driver/Reflex).
+Engine · Unreal 5	Engine · Unreal 5
+Engine · Unreal 4	Engine · Unreal 4
+Engine · Unity IL2CPP	Engine · Unity IL2CPP
+Engine · Unity Mono	Engine · Unity Mono
+Engine · Unity	Engine · Unity
+API de vídeo	Graphics API
+Padrão do jogo	Game default
+DirectX 11 (-dx11)	DirectX 11 (-dx11)
+DirectX 12 (-dx12)	DirectX 12 (-dx12)
+DirectX 12 (-force-d3d12)	DirectX 12 (-force-d3d12)
+DirectX 11 (-force-d3d11)	DirectX 11 (-force-d3d11)
+Vulkan (-force-vulkan)	Vulkan (-force-vulkan)
+DX11 BitBlt (-force-d3d11-bitblt-model)	DX11 BitBlt (-force-d3d11-bitblt-model)
+Pool de texturas	Texture pool
+Auto (VRAM)	Auto (VRAM)
+Tearing DX12 (VRR)	DX12 tearing (VRR)
+Ativar (AllowTearing)	Enable (AllowTearing)
+Opções avançadas	Advanced options
+Streaming suave (2 ms)	Smooth streaming (2 ms)
+GC espaçado (120 s)	Spaced GC (120 s)
+Ambos (com aviso)	Both (with warning)
+Aplicar ajuste avançado da Unreal?	Apply advanced Unreal tweak?
+Pode causar leve pop-in de texturas (streaming 2 ms) ou maior uso de RAM (GC 120 s). O original fica salvo no diário.	May cause slight texture pop-in (2 ms streaming) or higher RAM usage (120 s GC). The original is saved in the journal.
+GC incremental	Incremental GC
+Suave (3 ms)	Smooth (3 ms)
+Agressivo (2 ms)	Aggressive (2 ms)
+Folgado (5 ms)	Relaxed (5 ms)
+Render multi-thread	Multi-thread render
+Gfx Jobs	Gfx Jobs
+Native Gfx Jobs	Native Gfx Jobs
+Workers de CPU	CPU workers
+Auto (núcleos físicos)	Auto (physical cores)
+Física 50 Hz (VRR)	50 Hz physics (VRR)
+Ativo: {} FPS (múltiplo de 50)	Active: {} FPS (50 Hz multiple)
+Testar {} FPS	Test {} FPS
+Limite ajustado para {} FPS (múltiplo de 50 Hz).	Cap set to {} FPS (50 Hz multiple).
+DXVK (DX11)	DXVK (DX11)
+Remover DXVK	Remove DXVK
+DXVK removido da pasta do jogo.	DXVK removed from the game folder.
+Baixando DXVK…	Downloading DXVK…
+Instalar DXVK	Install DXVK
+DXVK instalado: {}	DXVK installed: {}
+Baixar DXVK-GPLAsync	Download DXVK-GPLAsync
+DXVK pronto: {}	DXVK ready: {}
+Placebos no Engine.ini: {}	Placebos in Engine.ini: {}
+Limpar placebos	Clean placebos
+Placebos removidos: {}	Placebos removed: {}
+Abra o jogo uma vez para gerar o Engine.ini.	Launch the game once to create Engine.ini.
+Engine.ini não encontrado.	Engine.ini not found.
+boot.config da Unity não encontrado.	Unity boot.config not found.
+Referência salva. Jogue e grave um registro no Medidor.	Baseline saved. Play and record a log in Meter.
+Mudanças gravadas no diário (reversível).	Changes saved to journal (reversible).
+Copiar opção Steam	Copy Steam option
+Opção copiada para a Steam.	Launch option copied for Steam.
+Ajustes de engine desfeitos.	Engine tweaks reverted.
+Antes → Depois: 1% low {} → {} FPS · Engasgos {}% → {}%	Before → After: 1% low {} → {} FPS · Stutter {}% → {}%
+O arquivo está somente leitura: {}	File is read-only: {}
+Arquivo alterado fora do Prisma; restauração cancelada para não perder suas edições.	File was edited outside Prisma; restore cancelled to keep your edits.
+Sem conexão para buscar o DXVK.	No connection to fetch DXVK.
+Resposta inválida ao buscar o DXVK.	Invalid response while fetching DXVK.
+Pacote .tar.gz do DXVK não encontrado.	DXVK .tar.gz package not found.
+Não consegui extrair o pacote do DXVK.	Could not extract the DXVK archive.
+DLLs válidas do DXVK não encontradas no pacote.	No valid DXVK DLLs found in archive.
+DXVK bloqueado: anti-cheat detectado.	DXVK blocked: anti-cheat detected.
+Pasta do jogo não encontrada.	Game folder not found.
+Não consegui ler a arquitetura do executável.	Could not read executable architecture.
+Baixe o DXVK-GPLAsync antes de instalar.	Download DXVK-GPLAsync before installing.
+Cache DXVK sem binários {}.	DXVK cache missing {} binaries.
+Já existe {} na pasta do jogo; instalação cancelada para não sobrescrever mods.	{} already exists in the game folder; install cancelled to protect mods.
+Removidos {} arquivos; {} foram alterados fora do Prisma e mantidos.	Removed {} files; {} were modified outside Prisma and kept.
+Alguns arquivos DXVK foram alterados fora do Prisma e mantidos.	Some DXVK files were modified outside Prisma and kept.
+Argumento de inicialização não permitido.	Launch argument not allowed.
+Erro HTTP {} ao baixar DXVK.	HTTP error {} while downloading DXVK.
+Não consegui calcular o hash do arquivo salvo.	Could not compute hash of saved file.

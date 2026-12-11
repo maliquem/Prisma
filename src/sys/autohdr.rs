@@ -418,7 +418,8 @@ fn exe_dir(exe: &str, working_dir: Option<&str>) -> Option<std::path::PathBuf> {
 fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
     let name = super::procs::exe_name(exe);
     let cfg = crate::config::Config::load();
-    let line = join(args);
+    let merged = super::engine_opt::merge_launch_args(args, &super::engine_opt::launch_args_for(&name));
+    let line = join(&merged);
     let swap_up = cfg.meter_games.iter().any(|g| g.exe.eq_ignore_ascii_case(&name) && g.swap_upgrade);
     if let Some(hdr) = game_hdr(&cfg, &name) {
         match allowed(&cfg, exe).and_then(|_| crate::sys::inject::Limiter::launch_ex(exe, &line, Some(&hdr), working_dir, swap_up)) {
@@ -438,7 +439,7 @@ fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
         }
     }
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(args);
+    cmd.args(&merged);
     if let Some(dir) = exe_dir(exe, working_dir) {
         cmd.current_dir(dir);
     }

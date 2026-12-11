@@ -68,6 +68,7 @@ pub mod vdd;
 pub mod xbridge;
 pub mod hidhide;
 pub mod nefarius;
+pub mod engine_opt;
 
 use std::path::PathBuf;
 
