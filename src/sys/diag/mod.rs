@@ -115,6 +115,9 @@ pub enum SafeCacheTarget {
     PipCache,
     NpmCache,
     D3dsCache,
+    NvidiaDxCache,
+    NvidiaGlCache,
+    NvidiaLegacyCache,
 }
 
 /// Operações de melhoria estritamente tipadas (allowlist). Nunca executa strings/scripts arbitrários.
@@ -129,6 +132,13 @@ pub enum FixOp {
         label: String,
     },
     NvidiaGlobalDefaultPstate,
+    SetNvidiaShaderCache {
+        enable: bool,
+        size: Option<u32>,
+    },
+    SetDynamicLighting {
+        enable: bool,
+    },
     CleanSafeCaches {
         targets: Vec<SafeCacheTarget>,
     },
@@ -160,6 +170,11 @@ pub enum FixOp {
     ToggleHags {
         enable: bool,
     },
+    SetNvidiaVrrFrameSplit {
+        reg_subkey: String,
+        lowest_mult: bool,
+    },
+    RemoveUsePlatformClock,
 
     // --- S3 (Admin, confirmação dupla + pré-checagens rígidas) ---
     OfflineFailingDisk {
@@ -348,6 +363,22 @@ pub struct CacheSnap {
     pub win_temp_bytes: u64,
     pub wu_download_bytes: u64,
     pub windows_old_present: bool,
+    #[serde(default)]
+    pub nv_dx_bytes: u64,
+    #[serde(default)]
+    pub nv_dx_files: u32,
+    #[serde(default)]
+    pub nv_dx_newest_s: u64,
+    #[serde(default)]
+    pub nv_gl_bytes: u64,
+    #[serde(default)]
+    pub nv_gl_files: u32,
+    #[serde(default)]
+    pub nv_legacy_bytes: u64,
+    #[serde(default)]
+    pub steam_shader_bytes: u64,
+    #[serde(default)]
+    pub steam_shader_files: u32,
 }
 
 impl CacheSnap {
@@ -437,11 +468,31 @@ pub struct VideoSnap {
     pub hags_on: Option<bool>,
     pub mpo_disabled: bool,
     #[serde(default)]
+    pub mpo_min_fps_zero: bool,
+    #[serde(default)]
     pub unsupported_modes_allowed: Option<u32>,
     #[serde(default)]
     pub dx_user_global_settings: String,
     pub vulkan_layers: Vec<VulkanLayerSnap>,
     pub active_overlays: Vec<String>,
+    #[serde(default)]
+    pub nv_drs_read: bool,
+    #[serde(default)]
+    pub nv_shader_cache_on: Option<u32>,
+    #[serde(default)]
+    pub nv_shader_cache_size: Option<u32>,
+    #[serde(default)]
+    pub nv_shader_cache_size_mine: bool,
+    #[serde(default)]
+    pub nv_precompile_shaders: Option<u32>,
+    #[serde(default)]
+    pub nv_display_subkey: String,
+    #[serde(default)]
+    pub nv_driver_date: String,
+    #[serde(default)]
+    pub nv_driver_date_epoch_s: Option<u64>,
+    #[serde(default)]
+    pub nv_vrr_frame_split: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -511,6 +562,11 @@ pub struct PowerPlanDiag {
     /// Saída resumida de `powercfg /requests` (somente quando elevado).
     #[serde(default)]
     pub power_requests: Vec<String>,
+    /// Plano `Prisma Jogo` (mesmo quando não está ativo no momento da varredura).
+    #[serde(default)]
+    pub prisma_game_guid: String,
+    #[serde(default)]
+    pub prisma_game_aspm_ac: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -525,6 +581,12 @@ pub struct WindowsCfgSnap {
     pub trusted_installer_ok: bool,
     pub telemetry_zero_on_pro: bool,
     pub deprovisioned_apps: u32,
+    #[serde(default)]
+    pub dynamic_lighting_enabled: Option<u32>,
+    #[serde(default)]
+    pub use_platform_clock: bool,
+    #[serde(default)]
+    pub qpf_hz: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

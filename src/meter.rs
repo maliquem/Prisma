@@ -1342,6 +1342,9 @@ impl Meter {
         }
         if crate::pages::is_on(cfg, crate::pages::Page::Energy) {
             self.apply_game_plan(listed.as_ref());
+            if let Some(mode) = listed.as_ref().map(|g| g.cpu_sets).filter(|&m| m != 0) {
+                crate::sys::cpusets::apply(pid, mode);
+            }
         }
         self.session.opened = listed.as_ref().and_then(|g| driver_limit(g, 1));
         self.session.opened_preset = listed.as_ref().map_or(0, |g| g.preset);

@@ -4454,3 +4454,67 @@ Clock oscilando	Скачки частот
 Térmico / energia	Нагрев / питание
 Thread CPU cheia	Упор в ЦП
 Sem causa isolada	Без явной причины
+P-cores (desempenho)	P-ядра (производительность)
+CCD 0 (3D V-Cache)	CCD 0 (3D V-Cache)
+CCD 1 (frequência)	CCD 1 (частотный)
+Núcleos da CPU	Ядра ЦП
+Multiplicador LFC do G-SYNC (OLED/VRR)	Множитель LFC G-SYNC (OLED/VRR)
+Controla quando o LFC dobra quadros no G-SYNC (vrrFrameSplitBehavior). Menor multiplicador reduz cintilação em OLED perto de 60 FPS. Pede administrador e reinício; reversível no Diário do Diagnóstico.	Управляет моментом удвоения кадров LFC в G-SYNC (vrrFrameSplitBehavior). Минимальный множитель снижает мерцание OLED около 60 FPS. Нужны права администратора и перезагрузка; обратимо в журнале диагностики.
+Padrão (NVIDIA)	По умолчанию (NVIDIA)
+Menor multiplicador LFC (anti-cintilação)	Мин. множитель LFC (антимерцание)
+Aguardando permissão de administrador…	Ожидание прав администратора…
+Usar Menor multiplicador LFC (`vrrFrameSplitBehavior = 0x80010055`)	Использовать мин. множитель LFC (`vrrFrameSplitBehavior = 0x80010055`)
+Restaurar multiplicador LFC padrão da NVIDIA	Восстановить стандартный множитель LFC NVIDIA
+Altera `vrrFrameSplitBehavior` na chave de vídeo NVIDIA (reversível no Diário).	Изменяет `vrrFrameSplitBehavior` в ключе видеодрайвера NVIDIA (обратимо в журнале).
+Pede administrador e reinício do PC; reversível em 1 clique no Diário do Diagnóstico.	Требуются права администратора и перезагрузка ПК; обратимо в 1 клик в журнале диагностики.
+Multiplicador LFC ajustado para Menor multiplicador (0x80010055; pede reinício).	Множитель LFC установлен на минимальный (0x80010055; нужна перезагрузка).
+Multiplicador LFC restaurado para o padrão NVIDIA (pede reinício).	Множитель LFC сброшен к значению по умолчанию NVIDIA (нужна перезагрузка).
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) e `OverlayMinFPS` (=0) juntos (necessário no Win 11 24H2/25H2).	Переключает `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) и `OverlayMinFPS` (=0) вместе (необходимо в Win 11 24H2/25H2).
+Padrão do driver (~4 GB)	По умолчанию драйвера (~4 ГБ)
+Cache de shaders da NVIDIA desligado	Кэш шейдеров NVIDIA отключён
+Com o cache de shaders desligado, cada partida recompila shaders do zero, gerando engasgos pesados em jogos DX11/DX12/Vulkan.	При отключённом кэше шейдеров каждый запуск компилирует шейдеры с нуля, вызывая сильные статтеры в играх DX11/DX12/Vulkan.
+Ligar cache de shaders NVIDIA e definir para 10 GB	Включить кэш шейдеров NVIDIA и задать 10 ГБ
+Ativa `0x00198FFF = 1` e define `0x00AC8497 = 10 GB` no perfil global NVIDIA.	Включает `0x00198FFF = 1` и задаёт `0x00AC8497 = 10 ГБ` в глобальном профиле NVIDIA.
+Usa até 10 GB em disco para guardar shaders compilados e eliminar recompilações repetidas; reversível no Diário.	Использует до 10 ГБ на диске для хранения скомпилированных шейдеров и устранения повторных компиляций; обратимо в журнале.
+Cache de shaders NVIDIA pequeno ({})	Малый кэш шейдеров NVIDIA ({})
+O teto padrão de ~4 GB expulsa shaders antigos ao alternar entre poucos jogos modernos (UE4/UE5/DX12), fazendo o shader stutter voltar.	Лимит по умолчанию ~4 ГБ вытесняет старые шейдеры при переключении между современными играми (UE4/UE5/DX12), возвращая фризы компиляции.
+Aumentar cache de shaders NVIDIA para 10 GB	Увеличить кэш шейдеров NVIDIA до 10 ГБ
+Grava `Tamanho do cache de shaders = 10 GB` (0x2800) no perfil global NVIDIA.	Записывает `Размер кэша шейдеров = 10 ГБ` (0x2800) в глобальный профиль NVIDIA.
+Reserva até 10 GB em C: conforme os jogos compilam shaders; reversível em 1 clique no Diário.	Занимает до 10 ГБ на C: по мере компиляции шейдеров играми; обратимо в 1 клик в журнале.
+Definir cache de shaders NVIDIA como Ilimitado	Задать безлимитный кэш шейдеров NVIDIA
+Grava `Tamanho do cache de shaders = Ilimitado` (0xFFFFFFFF) no perfil global NVIDIA.	Записывает `Размер кэша шейдеров = Без ограничений` (0xFFFFFFFF) в глобальный профиль NVIDIA.
+Evita expulsão de shaders entre vários jogos; monitore o espaço livre em C: se jogar muitos títulos grandes.	Исключает вытеснение шейдеров между играми; следите за свободным местом на C:, если играете во много крупных игр.
+Driver NVIDIA recente ({}): recompilação de shaders nas primeiras partidas é esperada.	Недавний драйвер NVIDIA ({}): перекомпиляция шейдеров при первых запусках ожидаема.
+Limpar caches de shader da GPU ({})	Очистить кэши шейдеров ГП ({})
+Limpa apenas DXCache, GLCache, NV_Cache e D3DSCache (sem tocar em Steam nem NGX/DLSS).	Очищает только DXCache, GLCache, NV_Cache и D3DSCache (не трогает Steam и NGX/DLSS).
+Use somente se estiver com travamentos por cache corrompido ou precisando liberar espaço: a próxima abertura de cada jogo vai recompilar shaders.	Используйте только при фризах из-за повреждённого кэша или нехватке места: следующий запуск каждой игры перекомпилирует шейдеры.
+Driver NVIDIA recém-atualizado: cache de shaders em reconstrução	Драйвер NVIDIA недавно обновлён: кэш шейдеров перестраивается
+Caches de shaders da GPU ocupando {}	Кэши шейдеров ГП занимают {}
+Após atualizar o driver de vídeo, o cache de shaders é reconstruído sob demanda — engasgos nos primeiros minutos de cada jogo são normais até o cache encher.	После обновления видеодрайвера кэш шейдеров перестраивается по мере игры — фризы в первые минуты каждого запуска нормальны.
+Caches de shader grandes são normais quando você joga vários títulos, mas limpar seletivamente ajuda se um jogo passou a engasgar após atualização.	Большой кэш шейдеров нормален при игре в несколько игр, но выборочная очистка помогает, если игра начала статтерить после обновления.
+Ajuste opcional para cintilação VRR/OLED perto de 60 FPS (LFC NVIDIA)	Опциональная настройка против мерцания VRR/OLED около 60 FPS (LFC NVIDIA)
+Em monitores/TVs OLED ou VRR >= 120 Hz, o padrão da NVIDIA dobra quadros (LFC) cedo demais perto de 60 FPS. Trocar `vrrFrameSplitBehavior` para Menor multiplicador reduz a cintilação (também acessível em Driver NVIDIA).	На OLED и VRR-экранах >= 120 Гц стандартный LFC NVIDIA удваивает кадры слишком рано около 60 FPS. Переключение `vrrFrameSplitBehavior` на минимальный множитель снижает мерцание (также доступно в разделе «Драйвер NVIDIA»).
+Grava `vrrFrameSplitBehavior = 0x80010055` na subchave NVIDIA `{}` (reversível no Diário).	Записывает `vrrFrameSplitBehavior = 0x80010055` в подраздел NVIDIA `{}` (обратимо в журнале).
+Pede reinício. Aplique apenas se notar cintilação (flicker) em jogos travados a 60 FPS com G-SYNC/VRR; reversível no Diário ou na aba Driver NVIDIA.	Требует перезагрузки. Применяйте только при мерцании в играх на 60 FPS с G-SYNC/VRR; обратимо в журнале или во вкладке «Драйвер NVIDIA».
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio, engasgos ao mexer a câmera (mouse 4000/8000 Hz) e stutter global.	Драйвер ядра расходует слишком много времени ЦП на прерывания — частая причина треска звука, рывков при повороте камеры (мышь 4000/8000 Гц) и общих статтеров.
+Investigar picos de DPC e polling de mouse	Проверка пиков DPC и частоты опроса мыши
+Testes sem risco: ajudam a isolar se o pico vem de mouse 4K/8KHz (`usbxhci.sys`), rede, áudio ou GPU.	Безопасные проверки: помогают определить, вызваны ли пики мышью 4K/8K Гц (`usbxhci.sys`), сетью, звуком или ГП.
+Se usa mouse com taxa de 4000 Hz ou 8000 Hz, teste reduzir temporariamente para 1000–2000 Hz e observe se o engasgo ao girar a câmera some.	Если используется мышь на 4000 или 8000 Гц, временно снизьте частоту до 1000–2000 Гц и проверьте, исчезнут ли рывки при повороте камеры.
+Conecte o receptor do mouse direto em uma porta USB traseira da placa-mãe (evite hubs ou painel frontal) e confira drivers de Chipset, Rede e Áudio.	Подключите приёмник мыши напрямую в задний порт USB материнской платы (без хабов и передней панели) и проверьте драйверы чипсета, сети и звука.
+Economia PCIe (ASPM) ligada no plano `Prisma Jogo`	Энергосбережение PCIe (ASPM) включено в плане `Prisma Игра`
+Ao abrir jogos com o plano Prisma Jogo, o ASPM ativo pode causar microstutter de link PCIe em desktops.	При игре с планом Prisma Игра активный ASPM может вызывать микростаттеры шины PCIe на ПК.
+Desligar PCIe ASPM no plano `Prisma Jogo`	Отключить PCIe ASPM в плане `Prisma Игра`
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0) no plano `Prisma Jogo`.	Устанавливает управление питанием шины PCIe = Откл. (0) в плане `Prisma Игра`.
+Sem risco: vale apenas durante jogos quando o plano Prisma Jogo estiver ativo; reversível no Diário.	Без риска: действует только во время игр при активном плане Prisma Игра; обратимо в журнале.
+Iluminação Dinâmica do Windows ativa	Динамическое освещение Windows включено
+No Windows 11 24H2/25H2, a Iluminação Dinâmica (RGB nativo) é causa conhecida de engasgos rítmicos a cada ~1 segundo em jogos, mesmo sem controle RGB configurado.	В Windows 11 24H2/25H2 динамическое освещение (встроенное RGB) — известная причина ритмичных фризов раз в ~1 секунду в играх, даже без настроенной подсветки.
+Desligar Iluminação Dinâmica do Windows	Отключить динамическое освещение Windows
+Grava `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (sem Admin, reversível no Diário).	Записывает `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (без прав админа, обратимо в журнале).
+Desativa apenas o controle nativo de LEDs RGB pelo Windows; periféricos continuam funcionando normalmente.	Отключает только встроенное управление RGB-подсветкой Windows; периферия работает как обычно.
+HPET forçado no boot (`useplatformclock`) — piora framepacing	Принудительный HPET при загрузке (`useplatformclock`) — ухудшает фреймпейсинг
+Forçar `useplatformclock` substitui o relógio TSC invariante por um temporizador bem mais lento, gerando overhead em cada leitura de tempo e piorando o ritmo de quadros.	Принудительный `useplatformclock` заменяет инвариантный TSC гораздо более медленным таймером, добавляя накладные расходы и ухудшая плавность кадров.
+Remover `useplatformclock` do boot (restaurar TSC padrão)	Удалить `useplatformclock` из загрузки (восстановить стандартный TSC)
+Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padrão do Windows.	Выполняет `bcdedit /deletevalue useplatformclock`, возвращая стандартный таймер Windows.
+Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	Требует перезагрузки. Восстанавливает стандарт Windows (инвариантный TSC); обратимо в журнале.
+Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	Пик DPC в драйвере ядра вызывает фризы (если мышь на 4000/8000 Гц, попробуйте снизить до 1000 Гц / проверить usbxhci.sys).
+Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	Шторм прерываний оборудования/драйвера (проверьте мышь 4K/8K Гц, USB, сеть и звук).

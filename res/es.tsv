@@ -4561,3 +4561,67 @@ Clock oscilando	Reloj inestable
 Térmico / energia	Térmico / energía
 Thread CPU cheia	Hilo CPU lleno
 Sem causa isolada	Sin causa aislada
+P-cores (desempenho)	Núcleos P (rendimiento)
+CCD 0 (3D V-Cache)	CCD 0 (3D V-Cache)
+CCD 1 (frequência)	CCD 1 (frecuencia)
+Núcleos da CPU	Núcleos de CPU
+Multiplicador LFC do G-SYNC (OLED/VRR)	Multiplicador LFC de G-SYNC (OLED/VRR)
+Controla quando o LFC dobra quadros no G-SYNC (vrrFrameSplitBehavior). Menor multiplicador reduz cintilação em OLED perto de 60 FPS. Pede administrador e reinício; reversível no Diário do Diagnóstico.	Controla cuándo LFC duplica fotogramas en G-SYNC (vrrFrameSplitBehavior). El multiplicador menor reduce el parpadeo OLED cerca de 60 FPS. Requiere administrador y reinicio; reversible en el Diario.
+Padrão (NVIDIA)	Predeterminado (NVIDIA)
+Menor multiplicador LFC (anti-cintilação)	Multiplicador LFC menor (antiparpadeo)
+Aguardando permissão de administrador…	Esperando permiso de administrador…
+Usar Menor multiplicador LFC (`vrrFrameSplitBehavior = 0x80010055`)	Usar multiplicador LFC menor (`vrrFrameSplitBehavior = 0x80010055`)
+Restaurar multiplicador LFC padrão da NVIDIA	Restaurar multiplicador LFC predeterminado de NVIDIA
+Altera `vrrFrameSplitBehavior` na chave de vídeo NVIDIA (reversível no Diário).	Cambia `vrrFrameSplitBehavior` en la clave de vídeo de NVIDIA (reversible en el Diario).
+Pede administrador e reinício do PC; reversível em 1 clique no Diário do Diagnóstico.	Requiere administrador y reinicio del PC; reversible en 1 clic en el Diario de Diagnóstico.
+Multiplicador LFC ajustado para Menor multiplicador (0x80010055; pede reinício).	Multiplicador LFC ajustado al multiplicador menor (0x80010055; requiere reinicio).
+Multiplicador LFC restaurado para o padrão NVIDIA (pede reinício).	Multiplicador LFC restaurado al valor predeterminado de NVIDIA (requiere reinicio).
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) e `OverlayMinFPS` (=0) juntos (necessário no Win 11 24H2/25H2).	Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) y `OverlayMinFPS` (=0) juntos (necesario en Win 11 24H2/25H2).
+Padrão do driver (~4 GB)	Predeterminado del controlador (~4 GB)
+Cache de shaders da NVIDIA desligado	Caché de shaders de NVIDIA desactivada
+Com o cache de shaders desligado, cada partida recompila shaders do zero, gerando engasgos pesados em jogos DX11/DX12/Vulkan.	Con la caché de shaders desactivada, cada partida recompila shaders desde cero, provocando tirones graves en juegos DX11/DX12/Vulkan.
+Ligar cache de shaders NVIDIA e definir para 10 GB	Activar caché de shaders NVIDIA y fijar en 10 GB
+Ativa `0x00198FFF = 1` e define `0x00AC8497 = 10 GB` no perfil global NVIDIA.	Activa `0x00198FFF = 1` y fija `0x00AC8497 = 10 GB` en el perfil global de NVIDIA.
+Usa até 10 GB em disco para guardar shaders compilados e eliminar recompilações repetidas; reversível no Diário.	Usa hasta 10 GB de disco para guardar shaders compilados y evitar recompilaciones repetidas; reversible en el Diario.
+Cache de shaders NVIDIA pequeno ({})	Caché de shaders NVIDIA pequeña ({})
+O teto padrão de ~4 GB expulsa shaders antigos ao alternar entre poucos jogos modernos (UE4/UE5/DX12), fazendo o shader stutter voltar.	El límite predeterminado de ~4 GB expulsa shaders antiguos al alternar entre pocos juegos modernos (UE4/UE5/DX12), haciendo volver el stutter.
+Aumentar cache de shaders NVIDIA para 10 GB	Aumentar caché de shaders NVIDIA a 10 GB
+Grava `Tamanho do cache de shaders = 10 GB` (0x2800) no perfil global NVIDIA.	Graba `Tamaño de caché de shaders = 10 GB` (0x2800) en el perfil global de NVIDIA.
+Reserva até 10 GB em C: conforme os jogos compilam shaders; reversível em 1 clique no Diário.	Reserva hasta 10 GB en C: a medida que los juegos compilan shaders; reversible en 1 clic en el Diario.
+Definir cache de shaders NVIDIA como Ilimitado	Fijar caché de shaders NVIDIA en Ilimitado
+Grava `Tamanho do cache de shaders = Ilimitado` (0xFFFFFFFF) no perfil global NVIDIA.	Graba `Tamaño de caché de shaders = Ilimitado` (0xFFFFFFFF) en el perfil global de NVIDIA.
+Evita expulsão de shaders entre vários jogos; monitore o espaço livre em C: se jogar muitos títulos grandes.	Evita la expulsión de shaders entre varios juegos; vigila el espacio libre en C: si juegas muchos títulos grandes.
+Driver NVIDIA recente ({}): recompilação de shaders nas primeiras partidas é esperada.	Controlador NVIDIA reciente ({}): la recompilación de shaders en las primeras partidas es normal.
+Limpar caches de shader da GPU ({})	Limpiar cachés de shaders de la GPU ({})
+Limpa apenas DXCache, GLCache, NV_Cache e D3DSCache (sem tocar em Steam nem NGX/DLSS).	Limpia solo DXCache, GLCache, NV_Cache y D3DSCache (sin tocar Steam ni NGX/DLSS).
+Use somente se estiver com travamentos por cache corrompido ou precisando liberar espaço: a próxima abertura de cada jogo vai recompilar shaders.	Úsalo solo si sufres tirones por caché corrupta o necesitas espacio: el próximo inicio de cada juego recompilará shaders.
+Driver NVIDIA recém-atualizado: cache de shaders em reconstrução	Controlador NVIDIA recién actualizado: caché de shaders en reconstrucción
+Caches de shaders da GPU ocupando {}	Cachés de shaders de la GPU ocupando {}
+Após atualizar o driver de vídeo, o cache de shaders é reconstruído sob demanda — engasgos nos primeiros minutos de cada jogo são normais até o cache encher.	Tras actualizar el controlador gráfico, la caché de shaders se reconstruye bajo demanda: los tirones en los primeros minutos de cada juego son normales.
+Caches de shader grandes são normais quando você joga vários títulos, mas limpar seletivamente ajuda se um jogo passou a engasgar após atualização.	Las cachés grandes son normales al jugar varios títulos, pero una limpieza selectiva ayuda si un juego empezó a dar tirones tras una actualización.
+Ajuste opcional para cintilação VRR/OLED perto de 60 FPS (LFC NVIDIA)	Ajuste opcional para parpadeo VRR/OLED cerca de 60 FPS (LFC NVIDIA)
+Em monitores/TVs OLED ou VRR >= 120 Hz, o padrão da NVIDIA dobra quadros (LFC) cedo demais perto de 60 FPS. Trocar `vrrFrameSplitBehavior` para Menor multiplicador reduz a cintilação (também acessível em Driver NVIDIA).	En pantallas OLED o VRR >= 120 Hz, el ajuste predeterminado de NVIDIA duplica fotogramas (LFC) demasiado pronto cerca de 60 FPS. Cambiar `vrrFrameSplitBehavior` reduce el parpadeo (también en Controlador NVIDIA).
+Grava `vrrFrameSplitBehavior = 0x80010055` na subchave NVIDIA `{}` (reversível no Diário).	Graba `vrrFrameSplitBehavior = 0x80010055` en la subclave NVIDIA `{}` (reversible en el Diario).
+Pede reinício. Aplique apenas se notar cintilação (flicker) em jogos travados a 60 FPS com G-SYNC/VRR; reversível no Diário ou na aba Driver NVIDIA.	Requiere reinicio. Aplícalo solo si notas parpadeo en juegos a 60 FPS con G-SYNC/VRR; reversible en el Diario o en Controlador NVIDIA.
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio, engasgos ao mexer a câmera (mouse 4000/8000 Hz) e stutter global.	Un controlador de kernel está consumiendo demasiado tiempo de CPU en interrupciones: causa típica de chasquidos de audio, tirones al mover la cámara (ratón 4000/8000 Hz) y stutter global.
+Investigar picos de DPC e polling de mouse	Investigar picos de DPC y polling del ratón
+Testes sem risco: ajudam a isolar se o pico vem de mouse 4K/8KHz (`usbxhci.sys`), rede, áudio ou GPU.	Pruebas sin riesgo: ayudan a aislar si el pico proviene de un ratón 4K/8KHz (`usbxhci.sys`), red, audio o GPU.
+Se usa mouse com taxa de 4000 Hz ou 8000 Hz, teste reduzir temporariamente para 1000–2000 Hz e observe se o engasgo ao girar a câmera some.	Si usas un ratón de 4000 Hz u 8000 Hz, prueba bajar temporalmente a 1000–2000 Hz y comprueba si desaparecen los tirones al girar la cámara.
+Conecte o receptor do mouse direto em uma porta USB traseira da placa-mãe (evite hubs ou painel frontal) e confira drivers de Chipset, Rede e Áudio.	Conecta el receptor del ratón directamente a un puerto USB trasero de la placa base (evita hubs o panel frontal) y revisa los controladores de Chipset, Red y Audio.
+Economia PCIe (ASPM) ligada no plano `Prisma Jogo`	Ahorro PCIe (ASPM) activado en el plan `Prisma Juego`
+Ao abrir jogos com o plano Prisma Jogo, o ASPM ativo pode causar microstutter de link PCIe em desktops.	Al jugar con el plan Prisma Juego, el ASPM activo puede causar microstutter de enlace PCIe en sobremesa.
+Desligar PCIe ASPM no plano `Prisma Jogo`	Desactivar PCIe ASPM en el plan `Prisma Juego`
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0) no plano `Prisma Jogo`.	Establece la administración de energía del estado de enlace PCIe = Desactivado (0) en `Prisma Juego`.
+Sem risco: vale apenas durante jogos quando o plano Prisma Jogo estiver ativo; reversível no Diário.	Sin riesgo: solo se aplica al jugar con el plan Prisma Juego activo; reversible en el Diario.
+Iluminação Dinâmica do Windows ativa	Iluminación Dinámica de Windows activa
+No Windows 11 24H2/25H2, a Iluminação Dinâmica (RGB nativo) é causa conhecida de engasgos rítmicos a cada ~1 segundo em jogos, mesmo sem controle RGB configurado.	En Windows 11 24H2/25H2, la Iluminación Dinámica (RGB nativo) es causa conocida de tirones rítmicos cada ~1 segundo en juegos, incluso sin RGB configurado.
+Desligar Iluminação Dinâmica do Windows	Desactivar Iluminación Dinámica de Windows
+Grava `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (sem Admin, reversível no Diário).	Graba `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (sin Admin, reversible en el Diario).
+Desativa apenas o controle nativo de LEDs RGB pelo Windows; periféricos continuam funcionando normalmente.	Desactiva solo el control nativo de LEDs RGB de Windows; los periféricos siguen funcionando con normalidad.
+HPET forçado no boot (`useplatformclock`) — piora framepacing	HPET forzado en el arranque (`useplatformclock`) — empeora el framepacing
+Forçar `useplatformclock` substitui o relógio TSC invariante por um temporizador bem mais lento, gerando overhead em cada leitura de tempo e piorando o ritmo de quadros.	Forzar `useplatformclock` sustituye el reloj TSC invariante por un temporizador mucho más lento, añadiendo sobrecarga y empeorando el ritmo de fotogramas.
+Remover `useplatformclock` do boot (restaurar TSC padrão)	Quitar `useplatformclock` del arranque (restaurar TSC predeterminado)
+Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padrão do Windows.	Ejecuta `bcdedit /deletevalue useplatformclock` para volver al temporizador predeterminado de Windows.
+Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	Requiere reinicio. Restaura el valor oficial de Windows (TSC invariante); reversible en el Diario.
+Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	Pico de DPC en un controlador de kernel provocando tirones (si usas ratón de 4000/8000 Hz, prueba bajar a 1000 Hz / revisar usbxhci.sys).
+Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	Tormenta de interrupciones de hardware/controlador (revisa ratón 4K/8KHz, USB, red y audio).

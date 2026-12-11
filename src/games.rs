@@ -233,7 +233,7 @@ pub fn rows(cfg: &Config, extra: &Extra, on: u16) -> Vec<Row> {
         if g.limit_mode != 0 || g.hdr != 0 || g.preset != 0 || g.show != 0 {
             mark(METER, &g.exe, &g.path);
         }
-        if !g.power.is_empty() {
+        if !g.power.is_empty() || g.cpu_sets != 0 {
             mark(ENERGY, &g.exe, &g.path);
         }
     }

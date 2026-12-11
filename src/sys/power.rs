@@ -11,6 +11,8 @@ use super::{fullscreen, procs};
 use crate::config::Config;
 
 const SUB_PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
+const SUB_PCIE: GUID = GUID::from_u128(0x501a4d13_42af_4429_9fd1_a8218c268e20);
+const PCIE_ASPM: GUID = GUID::from_u128(0xee12f906_d277_404b_b6da_e5fa1a576df5);
 const MIN_STATE: GUID = GUID::from_u128(0x893dee8e_2bef_41e0_89c6_b55d0929964c);
 const MAX_STATE: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
 const BOOST_MODE: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
@@ -204,11 +206,22 @@ pub fn ensure_prisma_plans() -> (Option<String>, Option<String>) {
         )
     });
     let game = find_prisma(&plans, NAME_GAME).or_else(|| {
-        create_plan(
+        let id = create_plan(
             &HIGH_PERF,
             &crate::i18n::tr(NAME_GAME),
             &[(MIN_STATE, 100), (MAX_STATE, 100), (EPP, 0), (BOOST_MODE, 2), (PARK_MIN, 100)],
-        )
+        );
+        // Em desktops sem bateria, garante PCIe ASPM desligado no plano Prisma Jogo para evitar engasgos de link.
+        if let Some(ref gid) = id {
+            if !super::powerplan::has_battery() {
+                if let Some(g) = parse_guid(gid) {
+                    unsafe {
+                        let _ = PowerWriteACValueIndex(None, &g, Some(&SUB_PCIE), Some(&PCIE_ASPM), 0);
+                    }
+                }
+            }
+        }
+        id
     });
     (rest, game)
 }

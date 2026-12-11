@@ -281,6 +281,7 @@ fn rows_of(bit: u16, app: &App, exe: &str, extra: &gm::Extra) -> usize {
         gm::HDR => 2,
         gm::SOUND => 3 + app.cfg.snd_apps.iter().any(|a| a.exe.eq_ignore_ascii_case(exe) && a.pinned) as usize,
         gm::SHADER | gm::FULL | gm::NVIDIA => 2,
+        gm::ENERGY => 1 + crate::sys::cpusets::topology().selectable() as usize,
         _ => 1,
     }
 }
@@ -598,6 +599,7 @@ fn reset(app: &mut App, bit: u16, exe: &str) {
         gm::ENERGY => {
             if let Some(g) = app.cfg.meter_games.iter_mut().find(|g| same(&g.exe)) {
                 g.power.clear();
+                g.cpu_sets = 0;
             }
         }
         gm::HDR => {
@@ -747,6 +749,22 @@ fn energy(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str) {
             }
         }
         app.cfg.save();
+    }
+    let topo = crate::sys::cpusets::topology();
+    if topo.selectable() {
+        let labels: Vec<String> = topo.mode_labels().into_iter().map(String::from).collect();
+        let cur = at.map_or(0, |i| app.cfg.meter_games[i].cpu_sets as usize);
+        let mut sel = cur.min(labels.len().saturating_sub(1));
+        if ui.select("gm-cpu", row(ui, r, 1, "Núcleos da CPU"), &labels, &mut sel) && sel != cur {
+            match at {
+                Some(i) => app.cfg.meter_games[i].cpu_sets = sel as u8,
+                None => {
+                    app.cfg.meter_games.push(MeterGame { cpu_sets: sel as u8, ..app.new_meter_game(exe, path) });
+                    app.apply_pads();
+                }
+            }
+            app.cfg.save();
+        }
     }
 }
 

@@ -35,6 +35,8 @@ pub struct MeterGame {
     pub last: u32,
     /// Medidor que abre sozinho com o jogo: 0 nenhum, 1 compacto, 2 completo.
     pub show: u8,
+    /// Preferência suave de núcleos (`SetProcessDefaultCpuSets`): 0 padrão, 1 P-cores/CCD0, 2 CCD1.
+    pub cpu_sets: u8,
 }
 
 /// Hoje, em dias desde 1970.
@@ -50,7 +52,7 @@ impl MeterGame {
 
     pub fn line(&self) -> String {
         let b = |v: bool| u8::from(v);
-        format!(
+        let mut s = format!(
             "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.exe,
             self.view,
@@ -66,7 +68,11 @@ impl MeterGame {
             self.power,
             self.last,
             self.show,
-        )
+        );
+        if self.cpu_sets != 0 {
+            let _ = write!(s, "|{}", self.cpu_sets);
+        }
+        s
     }
 }
 
@@ -1117,7 +1123,7 @@ impl Config {
                     if p.len() >= 9 {
                         let n = |s: &str| s.parse().unwrap_or(0);
                         let flag = |i: usize| p.get(i).is_some_and(|v| *v == "1");
-                        c.meter_games.push(MeterGame { exe: p[0].into(), view: n(p[1]), limit_mode: n(p[2]), limit_fps: p[3].parse().unwrap_or(0), limit_real: p[4] == "1", measured: p[5] == "1", hdr: n(p[6]), preset: n(p[7]), path: p[8].into(), inject: p.get(9).map_or(true, |v| *v == "1"), inject_off: flag(10), power: p.get(11).map_or(String::new(), |v| v.to_string()), last: p.get(12).and_then(|v| v.parse().ok()).filter(|d| *d > 0).unwrap_or_else(today), show: p.get(13).map_or(0, |v| n(v)) });
+                        c.meter_games.push(MeterGame { exe: p[0].into(), view: n(p[1]), limit_mode: n(p[2]), limit_fps: p[3].parse().unwrap_or(0), limit_real: p[4] == "1", measured: p[5] == "1", hdr: n(p[6]), preset: n(p[7]), path: p[8].into(), inject: p.get(9).map_or(true, |v| *v == "1"), inject_off: flag(10), power: p.get(11).map_or(String::new(), |v| v.to_string()), last: p.get(12).and_then(|v| v.parse().ok()).filter(|d| *d > 0).unwrap_or_else(today), show: p.get(13).map_or(0, |v| n(v)), cpu_sets: p.get(14).map_or(0, |v| n(v)) });
                     }
                 }
                 "hdr_game" => c.hdr_games.extend(HdrGame::parse(v)),
@@ -1666,6 +1672,18 @@ mod tests {
         assert_eq!(c.snd_apps.iter().map(|a| a.exe.as_str()).collect::<Vec<_>>(), ["steamwebhelper.exe"]);
         assert_eq!(c.opt_skip, ["explorer.exe"]);
         assert_eq!(c.meter_games.iter().map(|g| g.exe.as_str()).collect::<Vec<_>>(), ["g.exe"]);
+    }
+
+    #[test]
+    fn meter_game_cpu_sets_roundtrips_and_stays_backwards_compatible() {
+        let mut c = Config::default();
+        c.parse_lines("meter_game=old.exe|0|0|0|0|0|0|0|C:\\old.exe|1|0||100|0\nmeter_game=x3d.exe|0|0|0|0|0|0|0|C:\\x3d.exe|1|0||100|0|1\n");
+        assert_eq!(c.meter_games.len(), 2);
+        assert_eq!(c.meter_games[0].cpu_sets, 0);
+        assert_eq!(c.meter_games[1].cpu_sets, 1);
+        assert_eq!(c.meter_games[0].line().split('|').count(), 14);
+        assert_eq!(c.meter_games[1].line().split('|').count(), 15);
+        assert!(c.meter_games[1].line().ends_with("|1"));
     }
 
     #[test]

@@ -4454,3 +4454,67 @@ Clock oscilando	频率波动
 Térmico / energia	温度 / 功耗墙
 Thread CPU cheia	CPU 单核满载
 Sem causa isolada	未归类
+P-cores (desempenho)	性能核（P-cores）
+CCD 0 (3D V-Cache)	CCD 0（3D V-Cache）
+CCD 1 (frequência)	CCD 1（高频）
+Núcleos da CPU	CPU 核心
+Multiplicador LFC do G-SYNC (OLED/VRR)	G-SYNC LFC 倍频器（OLED/VRR）
+Controla quando o LFC dobra quadros no G-SYNC (vrrFrameSplitBehavior). Menor multiplicador reduz cintilação em OLED perto de 60 FPS. Pede administrador e reinício; reversível no Diário do Diagnóstico.	控制 G-SYNC 下 LFC 何时倍帧（vrrFrameSplitBehavior）。最小倍频器可减少 OLED 在 60 FPS 附近的闪烁。需要管理员权限和重启；可在诊断日志中撤销。
+Padrão (NVIDIA)	默认（NVIDIA）
+Menor multiplicador LFC (anti-cintilação)	最小 LFC 倍频器（抗闪烁）
+Aguardando permissão de administrador…	正在等待管理员权限…
+Usar Menor multiplicador LFC (`vrrFrameSplitBehavior = 0x80010055`)	使用最小 LFC 倍频器（`vrrFrameSplitBehavior = 0x80010055`）
+Restaurar multiplicador LFC padrão da NVIDIA	恢复 NVIDIA 默认 LFC 倍频器
+Altera `vrrFrameSplitBehavior` na chave de vídeo NVIDIA (reversível no Diário).	修改 NVIDIA 显示注册表项中的 `vrrFrameSplitBehavior`（可在日志中撤销）。
+Pede administrador e reinício do PC; reversível em 1 clique no Diário do Diagnóstico.	需要管理员权限并重启电脑；可在诊断日志中一键撤销。
+Multiplicador LFC ajustado para Menor multiplicador (0x80010055; pede reinício).	LFC 倍频器已设为最小倍频器（0x80010055；需重启）。
+Multiplicador LFC restaurado para o padrão NVIDIA (pede reinício).	LFC 倍频器已恢复为 NVIDIA 默认值（需重启）。
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) e `OverlayMinFPS` (=0) juntos (necessário no Win 11 24H2/25H2).	同时切换 `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode`（=5）与 `OverlayMinFPS`（=0）（Win 11 24H2/25H2 必需）。
+Padrão do driver (~4 GB)	驱动默认（约 4 GB）
+Cache de shaders da NVIDIA desligado	NVIDIA 着色器缓存已关闭
+Com o cache de shaders desligado, cada partida recompila shaders do zero, gerando engasgos pesados em jogos DX11/DX12/Vulkan.	关闭着色器缓存后，每次启动都会从零重新编译着色器，在 DX11/DX12/Vulkan 游戏中造成严重卡顿。
+Ligar cache de shaders NVIDIA e definir para 10 GB	开启 NVIDIA 着色器缓存并设为 10 GB
+Ativa `0x00198FFF = 1` e define `0x00AC8497 = 10 GB` no perfil global NVIDIA.	在 NVIDIA 全局配置中开启 `0x00198FFF = 1` 并将 `0x00AC8497` 设为 10 GB。
+Usa até 10 GB em disco para guardar shaders compilados e eliminar recompilações repetidas; reversível no Diário.	最多占用 10 GB 磁盘空间保存已编译着色器以避免重复编译；可在日志中撤销。
+Cache de shaders NVIDIA pequeno ({})	NVIDIA 着色器缓存偏小（{}）
+O teto padrão de ~4 GB expulsa shaders antigos ao alternar entre poucos jogos modernos (UE4/UE5/DX12), fazendo o shader stutter voltar.	约 4 GB 的默认上限会在切换几款现代游戏（UE4/UE5/DX12）后淘汰旧着色器，导致着色器卡顿反复出现。
+Aumentar cache de shaders NVIDIA para 10 GB	将 NVIDIA 着色器缓存增至 10 GB
+Grava `Tamanho do cache de shaders = 10 GB` (0x2800) no perfil global NVIDIA.	在 NVIDIA 全局配置中写入“着色器缓存大小 = 10 GB”（0x2800）。
+Reserva até 10 GB em C: conforme os jogos compilam shaders; reversível em 1 clique no Diário.	随着游戏编译着色器，最多在 C 盘占用 10 GB；可在日志中一键撤销。
+Definir cache de shaders NVIDIA como Ilimitado	将 NVIDIA 着色器缓存设为无限制
+Grava `Tamanho do cache de shaders = Ilimitado` (0xFFFFFFFF) no perfil global NVIDIA.	在 NVIDIA 全局配置中写入“着色器缓存大小 = 无限制”（0xFFFFFFFF）。
+Evita expulsão de shaders entre vários jogos; monitore o espaço livre em C: se jogar muitos títulos grandes.	避免在多款游戏之间淘汰着色器；若游玩多款大型游戏，请留意 C 盘剩余空间。
+Driver NVIDIA recente ({}): recompilação de shaders nas primeiras partidas é esperada.	近期更新了 NVIDIA 驱动（{}）：前几次游玩时重新编译着色器属于正常现象。
+Limpar caches de shader da GPU ({})	清理 GPU 着色器缓存（{}）
+Limpa apenas DXCache, GLCache, NV_Cache e D3DSCache (sem tocar em Steam nem NGX/DLSS).	仅清理 DXCache、GLCache、NV_Cache 和 D3DSCache（不触及 Steam 或 NGX/DLSS）。
+Use somente se estiver com travamentos por cache corrompido ou precisando liberar espaço: a próxima abertura de cada jogo vai recompilar shaders.	仅在怀疑缓存损坏导致卡顿或需要释放空间时使用：每个游戏下次启动将重新编译着色器。
+Driver NVIDIA recém-atualizado: cache de shaders em reconstrução	NVIDIA 驱动刚更新：正在重建着色器缓存
+Caches de shaders da GPU ocupando {}	GPU 着色器缓存占用 {}
+Após atualizar o driver de vídeo, o cache de shaders é reconstruído sob demanda — engasgos nos primeiros minutos de cada jogo são normais até o cache encher.	更新显卡驱动后，着色器缓存会按需重建——每款游戏前几分钟出现卡顿属于正常现象。
+Caches de shader grandes são normais quando você joga vários títulos, mas limpar seletivamente ajuda se um jogo passou a engasgar após atualização.	游玩多款游戏时较大的着色器缓存很正常，但如果某款游戏更新后开始卡顿，选择性清理会有所帮助。
+Ajuste opcional para cintilação VRR/OLED perto de 60 FPS (LFC NVIDIA)	VRR/OLED 60 FPS 附近闪烁可选优化（NVIDIA LFC）
+Em monitores/TVs OLED ou VRR >= 120 Hz, o padrão da NVIDIA dobra quadros (LFC) cedo demais perto de 60 FPS. Trocar `vrrFrameSplitBehavior` para Menor multiplicador reduz a cintilação (também acessível em Driver NVIDIA).	在 OLED 或 >= 120 Hz VRR 显示器上，NVIDIA 默认会在 60 FPS 附近过早触发 LFC 倍帧。将 `vrrFrameSplitBehavior` 改为最小倍频器可减少闪烁（也可在 NVIDIA 驱动页面设置）。
+Grava `vrrFrameSplitBehavior = 0x80010055` na subchave NVIDIA `{}` (reversível no Diário).	向 NVIDIA 子键 `{}` 写入 `vrrFrameSplitBehavior = 0x80010055`（可在日志中撤销）。
+Pede reinício. Aplique apenas se notar cintilação (flicker) em jogos travados a 60 FPS com G-SYNC/VRR; reversível no Diário ou na aba Driver NVIDIA.	需要重启。仅在开启 G-SYNC/VRR 且 60 FPS 游戏中出现闪烁时启用；可在日志或 NVIDIA 驱动页撤销。
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio, engasgos ao mexer a câmera (mouse 4000/8000 Hz) e stutter global.	内核驱动在中断上消耗了过多 CPU 时间——这是音频爆音、转动视角卡顿（4000/8000 Hz 鼠标）和全局卡顿的常见原因。
+Investigar picos de DPC e polling de mouse	排查 DPC 峰值与鼠标回报率
+Testes sem risco: ajudam a isolar se o pico vem de mouse 4K/8KHz (`usbxhci.sys`), rede, áudio ou GPU.	无风险排查：帮助定位峰值是否来自 4K/8KHz 鼠标（`usbxhci.sys`）、网卡、声卡或 GPU。
+Se usa mouse com taxa de 4000 Hz ou 8000 Hz, teste reduzir temporariamente para 1000–2000 Hz e observe se o engasgo ao girar a câmera some.	若使用 4000 Hz 或 8000 Hz 鼠标，请尝试暂时降至 1000–2000 Hz，观察转动视角时的卡顿是否消失。
+Conecte o receptor do mouse direto em uma porta USB traseira da placa-mãe (evite hubs ou painel frontal) e confira drivers de Chipset, Rede e Áudio.	将鼠标接收器直插主板后置 USB 口（避免集线器或机箱前置口），并检查芯片组、网卡和声卡驱动。
+Economia PCIe (ASPM) ligada no plano `Prisma Jogo`	`Prisma 游戏` 电源计划中开启了 PCIe 节能（ASPM）
+Ao abrir jogos com o plano Prisma Jogo, o ASPM ativo pode causar microstutter de link PCIe em desktops.	在台式机上使用 Prisma 游戏计划时，开启 ASPM 可能导致 PCIe 链路微卡顿。
+Desligar PCIe ASPM no plano `Prisma Jogo`	在 `Prisma 游戏` 计划中关闭 PCIe ASPM
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0) no plano `Prisma Jogo`.	在 `Prisma 游戏` 计划中将 PCI Express 链接状态电源管理设为关闭（0）。
+Sem risco: vale apenas durante jogos quando o plano Prisma Jogo estiver ativo; reversível no Diário.	无风险：仅在游戏期间启用 Prisma 游戏计划时生效；可在日志中撤销。
+Iluminação Dinâmica do Windows ativa	Windows 动态光效已开启
+No Windows 11 24H2/25H2, a Iluminação Dinâmica (RGB nativo) é causa conhecida de engasgos rítmicos a cada ~1 segundo em jogos, mesmo sem controle RGB configurado.	在 Windows 11 24H2/25H2 中，动态光效（原生 RGB）是导致游戏每隔约 1 秒出现规律性卡顿的已知原因，即使未配置 RGB 设备也是如此。
+Desligar Iluminação Dinâmica do Windows	关闭 Windows 动态光效
+Grava `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (sem Admin, reversível no Diário).	写入 `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0`（无需管理员权限，可在日志中撤销）。
+Desativa apenas o controle nativo de LEDs RGB pelo Windows; periféricos continuam funcionando normalmente.	仅关闭 Windows 原生 RGB 灯光控制；外设仍正常工作。
+HPET forçado no boot (`useplatformclock`) — piora framepacing	启动项强制开启了 HPET（`useplatformclock`）— 影响帧步调
+Forçar `useplatformclock` substitui o relógio TSC invariante por um temporizador bem mais lento, gerando overhead em cada leitura de tempo e piorando o ritmo de quadros.	强制启用 `useplatformclock` 会用慢得多的计时器替代不变 TSC 时钟，增加每次计时查询的开销并破坏帧步调。
+Remover `useplatformclock` do boot (restaurar TSC padrão)	从启动项移除 `useplatformclock`（恢复默认 TSC）
+Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padrão do Windows.	运行 `bcdedit /deletevalue useplatformclock` 以恢复 Windows 默认计时器。
+Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	需要重启。恢复 Windows 官方默认值（不变 TSC）；可在日志中撤销。
+Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	内核驱动 DPC 峰值导致卡顿（若使用 4000/8000 Hz 鼠标，请尝试降至 1000 Hz 或检查 usbxhci.sys）。
+Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	硬件/驱动中断风暴（请检查 4K/8KHz 鼠标、USB、网卡和声卡）。
