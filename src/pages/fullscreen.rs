@@ -71,7 +71,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.register_hotkeys();
     }
     if let Some(e) = app.hk_errors.iter().find(|e| e.starts_with("Fullscreenizer: ")) {
-        ui.c.text_fit(rect(r0.x + 268.0, r0.y + 44.0, (r0.w - 284.0).max(0.0), 24.0), &crate::app::hk_in_use_msg(e), 11.5, WARN, Align::Left, Weight::Regular);
+        ui.c.text_wrap(rect(r0.x + 268.0, r0.y + 36.0, (r0.w - 284.0).max(0.0), 42.0), &crate::app::hk_in_use_msg(e), 12.0, WARN, Weight::Regular);
     }
     let any_filter = app.cfg.fs_filters.iter().any(|f| !f.is_empty());
     let r1 = rect(x + cw + 12.0, top, cw, 92.0);
@@ -158,7 +158,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let h = a.h - top - 20.0;
     let t = rect(x, top, cw, h);
     ui.card(t);
-    let fit_col = if app.cfg.fs_fit == Fit::Keep { TEXT2 } else { ACCENT };
+    let fit_col = if app.cfg.fs_fit == Fit::Aspect { TEXT2 } else { ACCENT };
     let fit_bw = (crate::ui::gfx::measure_raw(&fits[f], 11.5, Weight::Semibold) + 18.0).max(28.0);
     let mut title_w = t.w - 32.0;
     if fit_bw + 130.0 < t.w - 32.0 {

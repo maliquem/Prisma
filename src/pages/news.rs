@@ -70,7 +70,8 @@ fn build(en: bool, w: f32, from: Option<String>) -> Layout {
     let mut y = 0.0;
     for (i, (v, items)) in list.iter().enumerate() {
         y += if i == 0 { 0.0 } else { 22.0 };
-        let label = crate::i18n::tr(&format!("Versão {v}"));
+        let raw = format!("Versão {v}");
+        let label = crate::i18n::tr(&raw);
         let tw = measure_raw(&label, 19.0, Weight::Regular);
         add(&mut out, &mut y, Kind::Version(v, i == 0, tw), &label, 19.0, w, 10.0);
         for (item_en, item_pt) in items {

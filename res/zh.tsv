@@ -4646,3 +4646,9 @@ Erro HTTP {} ao baixar DXVK.	下载 DXVK 时出现 HTTP 错误 {}。
 Não consegui calcular o hash do arquivo salvo.	无法计算已保存文件的哈希值。
 FPS, Limitador 2.0, Reflex e Radar de engasgos.	FPS、限帧器 2.0、Reflex 与卡顿雷达。
 Cache de shaders, VRR LFC e perfis por jogo.	着色器缓存、VRR LFC 与逐游戏配置。
+Em teste	测试中
+Assistindo	观看中
+Global	全局
+Portátil	便携版
+Agendado	已定时
+Sincronizado	已同步

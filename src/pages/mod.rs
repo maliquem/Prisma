@@ -799,7 +799,7 @@ fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
                 crate::sys::power::Mode::Game => ("Modo jogo ativo", WARN),
             }
         };
-        let pw = crate::ui::gfx::measure(plan, 13.0, Weight::Semibold, None).0.min(180.0);
+        let pw = crate::ui::gfx::measure_raw(plan, 13.0, Weight::Semibold).min(180.0);
         let sw = crate::ui::gfx::measure(state, 11.5, Weight::Regular, None).0;
         let pill_w = (12.0 + 10.0 + 8.0 + pw + 8.0 + sw + 12.0).min((right_limit - x - 12.0).max(120.0));
         let r = rect(right_limit - pill_w, by, pill_w, 28.0);
