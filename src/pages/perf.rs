@@ -10,9 +10,22 @@ use std::collections::VecDeque;
 const TABS: [&str; 4] = ["GPU", "CPU", "RAM", "VRAM"];
 const ENGINE_NAMES: [&str; ENGINES] = ["3D", "Copy", "Encode", "Decode", "Compute"];
 /// Cores das fatias por programa na barra da VRAM; o resto fica cinza.
-const SLICES: [Color; 5] = [ACCENT, WARN, rgb(0x8fd694), rgb(0xc59bff), rgb(0xff8fb1)];
+const SLICES: [Color; 5] = [ACCENT, VIOLET, OK, WARN, REC];
 const ROW: f32 = 34.0;
 const GAP: f32 = 12.0;
+
+/// Cor semântica por percentual de carga (0..100).
+fn load_color(v: f32) -> Color {
+    if v >= 85.0 {
+        REC
+    } else if v >= 60.0 {
+        WARN
+    } else if v >= 30.0 {
+        VIOLET
+    } else {
+        ACCENT
+    }
+}
 
 fn dec(v: f32, n: usize) -> String {
     format!("{v:.n$}").replace('.', crate::i18n::comma())
@@ -66,13 +79,14 @@ fn chart(ui: &mut Ui, r: Rect, title: &str, right: &str, vals: &VecDeque<f32>, c
     ui.c.text(rect(r.x + 14.0, r.y + 8.0, r.w - 120.0, 20.0), title, 13.0, MUTED, Align::Left, Weight::Regular);
     ui.c.text(rect(r.right() - 120.0, r.y + 8.0, 106.0, 20.0), right, 13.0, TEXT, Align::Right, Weight::Semibold);
     let g = rect(r.x + 14.0, r.y + 34.0, r.w - 28.0, r.h - 46.0);
-    ui.c.round(g, 4.0, SIDE);
+    ui.c.round(g, 6.0, BG);
+    ui.c.round_line(g, 6.0, BORDER, 1.0);
     for k in 1..4 {
         let y = g.y + g.h * k as f32 / 4.0;
-        ui.c.line(g.x, y, g.right(), y, LINE, 1.0);
+        ui.c.line(g.x + 1.0, y, g.right() - 1.0, y, LINE.alpha(0.8), 1.0);
     }
     let v: Vec<f32> = vals.iter().copied().collect();
-    ui.c.sparkline(g, &v, c, 1.5);
+    ui.c.sparkline(g.inset(2.0), &v, c, 1.8);
 }
 
 /// Barra empilhada com legenda embaixo: (nome, bytes, cor).
@@ -81,13 +95,19 @@ fn stack(ui: &mut Ui, r: Rect, title: &str, right: &str, parts: &[(String, u64, 
     ui.c.text(rect(r.x + 14.0, r.y + 8.0, r.w - 240.0, 20.0), title, 13.0, MUTED, Align::Left, Weight::Regular);
     ui.c.text(rect(r.right() - 254.0, r.y + 8.0, 240.0, 20.0), right, 13.0, TEXT, Align::Right, Weight::Semibold);
     let bar = rect(r.x + 14.0, r.y + 34.0, r.w - 28.0, 16.0);
-    ui.c.round(bar, 4.0, SIDE);
-    let mut x = bar.x;
+    ui.c.round(bar, 5.0, BG);
+    let mut x = bar.x + 1.0;
+    let right_lim = bar.right() - 1.0;
+    let inner_w = (bar.w - 2.0).max(0.0);
     for (_, b, c) in parts {
-        let w = bar.w * *b as f32 / total.max(1) as f32;
-        ui.c.fill(rect(x, bar.y, w.min(bar.right() - x), bar.h), *c);
+        let w = inner_w * *b as f32 / total.max(1) as f32;
+        let seg_w = w.min(right_lim - x).max(0.0);
+        if seg_w > 0.5 {
+            ui.c.fill(rect(x, bar.y + 1.0, seg_w, bar.h - 2.0), *c);
+        }
         x += w;
     }
+    ui.c.round_line(bar, 5.0, BORDER, 1.0);
     let mut lx = bar.x;
     for (name, b, c) in parts {
         let t = format!("{name} {} GB", gb(*b));
@@ -95,7 +115,7 @@ fn stack(ui: &mut Ui, r: Rect, title: &str, right: &str, parts: &[(String, u64, 
         if lx + tw > r.right() - 14.0 {
             break;
         }
-        ui.c.round(rect(lx, bar.bottom() + 12.0, 10.0, 10.0), 2.0, *c);
+        ui.c.round(rect(lx, bar.bottom() + 12.0, 10.0, 10.0), 3.0, *c);
         ui.c.text_raw(rect(lx + 14.0, bar.bottom() + 6.0, tw, 22.0), &t, 12.0, TEXT2, Align::Left, Weight::Regular);
         lx += tw;
     }
@@ -129,9 +149,10 @@ fn table(ui: &mut Ui, app: &mut App, r: Rect, key: &str, title: &str, cols: &[(&
         let lr = rect(list.x, y, list.w, ROW);
         let pid = row.g.pids.first().copied().unwrap_or(0);
         if app.perf_sel.as_deref() == Some(row.g.exe.as_str()) {
-            ui.c.round(lr, 6.0, CARD2);
+            ui.c.round(lr, 8.0, CARD2);
+            ui.c.round_line(lr, 8.0, ACCENT.alpha(0.35), 1.0);
         } else if ui.is_hover(lr) {
-            ui.c.round(lr, 6.0, CARD2.alpha(0.5));
+            ui.c.round(lr, 8.0, CARD2.alpha(0.7));
         }
         match app.path_of(&row.g.exe, pid) {
             Some(path) => ui.file_icon(&path, &row.g.exe, rect(lr.x + 10.0, y + 8.0, 18.0, 18.0)),
@@ -257,7 +278,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 y += 40.0 + GAP;
             }
             let half = (w - GAP) / 2.0;
-            chart(ui, rect(x, y, half, 170.0), "Uso total · 60 s", &format!("{:.0}%", s.cpu), &s.hist_cpu, ACCENT);
+            chart(ui, rect(x, y, half, 170.0), "Uso total · 60 s", &format!("{:.0}%", s.cpu), &s.hist_cpu, load_color(s.cpu));
             threads(ui, rect(x + half + GAP, y, half, 170.0), &s);
             y += 170.0 + GAP;
             let mut gs: Vec<&Group> = s.groups.iter().collect();
@@ -278,14 +299,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let parts = [
                 (tr("Em uso").into_owned(), in_use, ACCENT),
                 (tr("Modificada").into_owned(), p.modified, WARN),
-                (tr("Em espera (cache)").into_owned(), p.standby, rgb(0x8fd694)),
+                (tr("Em espera (cache)").into_owned(), p.standby, OK),
                 (tr("Livre").into_owned(), p.free, BORDER2),
             ];
             let right = format!("{} {} {} GB {}", gb(in_use), tr("de"), gb(s.ram_total), tr("em uso"));
             stack(ui, rect(x, y, w, 84.0), "Composição", &right, &parts, s.ram_total);
             y += 84.0 + GAP;
             let half = (w - GAP) / 2.0;
-            chart(ui, rect(x, y, half, 190.0), "Em uso · 60 s", &format!("{:.0}%", s.ram_pct()), &s.hist_ram, ACCENT);
+            let ram_col = if s.ram_pct() >= 85.0 { REC } else if s.ram_pct() >= 70.0 { WARN } else { VIOLET };
+            chart(ui, rect(x, y, half, 190.0), "Em uso · 60 s", &format!("{:.0}%", s.ram_pct()), &s.hist_ram, ram_col);
             let d = rect(x + half + GAP, y, half, 190.0);
             ui.card(d);
             ui.c.text(rect(d.x + 14.0, d.y + 8.0, d.w - 28.0, 20.0), "Detalhes", 13.0, MUTED, Align::Left, Weight::Regular);
@@ -339,7 +361,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let scale = if s.gpu.used > 0 && sum > s.gpu.used { sum as f64 / s.gpu.used as f64 } else { 1.0 };
             stack(ui, rect(x, y, w, 84.0), "Dedicada por programa", &format!("{:.0}%", pct(s.gpu.used, s.gpu.total)), &parts, (s.gpu.total as f64 * scale) as u64);
             y += 84.0 + GAP;
-            chart(ui, rect(x, y, w, 150.0), "Dedicada · 60 s", &format!("{:.0}%", s.vram_pct()), &s.hist_vram, ACCENT);
+            let vram_col = if s.vram_pct() >= 85.0 { REC } else if s.vram_pct() >= 70.0 { WARN } else { OK };
+            chart(ui, rect(x, y, w, 150.0), "Dedicada · 60 s", &format!("{:.0}%", s.vram_pct()), &s.hist_vram, vram_col);
             y += 150.0 + GAP;
             let rows: Vec<Row> = gs.into_iter().map(|g| Row { g, vals: vec![fmt_mem(g.vram), fmt_mem(g.shared), fmt_mem(g.vram_peak)] }).collect();
             let cols = [("Dedicada", 90.0), ("Compartilhada", 110.0), ("Pico (sessão)", 110.0)];
@@ -373,19 +396,33 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let ew = (w - GAP * (ENGINES as f32 - 1.0)) / ENGINES as f32;
             for i in 0..ENGINES {
                 let r = rect(x + i as f32 * (ew + GAP), y, ew, 84.0);
+                let eng = s.perf.eng[i];
+                let col = load_color(eng);
                 ui.card(r);
                 ui.c.text_raw(rect(r.x + 14.0, r.y + 8.0, r.w - 28.0, 20.0), ENGINE_NAMES[i], 13.0, MUTED, Align::Left, Weight::Regular);
-                ui.c.text_raw(rect(r.x + 14.0, r.y + 8.0, r.w - 28.0, 20.0), &format!("{:.0}%", s.perf.eng[i]), 13.0, TEXT, Align::Right, Weight::Semibold);
+                let pct_col = if eng >= 85.0 { REC } else if eng >= 60.0 { WARN } else { TEXT };
+                ui.c.text_raw(rect(r.x + 14.0, r.y + 8.0, r.w - 28.0, 20.0), &format!("{eng:.0}%"), 13.0, pct_col, Align::Right, Weight::Semibold);
+                let bar = rect(r.x + 14.0, r.y + 30.0, r.w - 28.0, 3.0);
+                ui.c.round(bar, 1.5, BG);
+                let bw = bar.w * (eng.clamp(0.0, 100.0) / 100.0);
+                if bw > 1.0 {
+                    ui.c.round(rect(bar.x, bar.y, bw, bar.h), 1.5, col);
+                }
+                let g = rect(r.x + 14.0, r.y + 38.0, r.w - 28.0, 36.0);
+                ui.c.round(g, 5.0, BG);
+                ui.c.round_line(g, 5.0, BORDER, 1.0);
                 let v: Vec<f32> = s.hist_eng[i].iter().copied().collect();
-                ui.c.sparkline(rect(r.x + 14.0, r.y + 36.0, r.w - 28.0, 38.0), &v, if s.perf.eng[i] >= 80.0 { WARN } else { ACCENT }, 1.5);
+                ui.c.sparkline(g.inset(2.0), &v, col, 1.6);
             }
             y += 84.0 + GAP;
             let third = (w - GAP * 2.0) / 3.0;
-            chart(ui, rect(x, y, third, 150.0), "Uso total · 60 s", &format!("{:.0}%", g.util), &s.hist_gpu, ACCENT);
+            let gpu_col = if g.util >= 85.0 { REC } else if g.util >= 65.0 { WARN } else { VIOLET };
+            chart(ui, rect(x, y, third, 150.0), "Uso total · 60 s", &format!("{:.0}%", g.util), &s.hist_gpu, gpu_col);
             let clock = if nv { format!("{} MHz", g.mhz) } else { dash() };
             chart(ui, rect(x + third + GAP, y, third, 150.0), "Clock do núcleo · 60 s", &clock, &s.hist_gclock, ACCENT);
             let temp = if g.temp > 0 { format!("{} °C", g.temp) } else { dash() };
-            chart(ui, rect(x + (third + GAP) * 2.0, y, third, 150.0), "Temperatura · 60 s", &temp, &s.hist_gtemp, WARN);
+            let temp_col = if g.temp >= 85 { REC } else if g.temp >= 72 { WARN } else { OK };
+            chart(ui, rect(x + (third + GAP) * 2.0, y, third, 150.0), "Temperatura · 60 s", &temp, &s.hist_gtemp, temp_col);
             y += 150.0 + GAP;
             let mut gs: Vec<&Group> = s.groups.iter().filter(|g| g.eng.iter().any(|v| *v > 0.0) || g.vram > 0).collect();
             gs.sort_by(|a, b| b.eng.iter().sum::<f32>().total_cmp(&a.eng.iter().sum::<f32>()).then(b.vram.cmp(&a.vram)));
@@ -416,9 +453,13 @@ fn threads(ui: &mut Ui, r: Rect, s: &Snapshot) {
     let (cw, ch) = (g.w / cols as f32, g.h / lines as f32);
     for (i, v) in s.threads.iter().enumerate() {
         let c = rect(g.x + (i % cols) as f32 * cw, g.y + (i / cols) as f32 * ch, cw - 4.0, ch - 4.0);
-        ui.c.round(c, 3.0, SIDE);
+        ui.c.round(c, 4.0, BG);
+        ui.c.round_line(c, 4.0, BORDER, 1.0);
         let h = c.h * v.clamp(0.0, 100.0) / 100.0;
-        ui.c.round(rect(c.x, c.bottom() - h, c.w, h), 3.0, if *v >= 70.0 { WARN.alpha(0.6) } else { ACCENT.alpha(0.45) });
+        let col = load_color(*v);
+        if h > 1.0 {
+            ui.c.round_grad_v(rect(c.x + 1.0, c.bottom() - h, (c.w - 2.0).max(0.0), h), 3.0, col.alpha(0.62), col.alpha(0.24));
+        }
         if ch >= 30.0 {
             let mhz = s.perf.thread_perf.get(i).map(|p| p / 100.0 * s.base_mhz / 1000.0).filter(|g| *g > 0.0);
             ui.c.text_raw(rect(c.x, c.y + 1.0, c.w, 14.0), &format!("{v:.0}%"), 11.0, TEXT, Align::Center, Weight::Regular);

@@ -124,6 +124,11 @@ fn folder_list(ui: &mut Ui, d: &mut State, folders: &[DfsFolder], l: Rect) {
         let r = rect(list.x, list.y + i as f32 * FOLD_H, list.w, FOLD_H - 4.0);
         if d.sel == f.id {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+            ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         if ui.hit(&format!("bk-dfsf{}", f.id), r) {
             d.sel = f.id;
@@ -141,12 +146,13 @@ fn folder_list(ui: &mut Ui, d: &mut State, folders: &[DfsFolder], l: Rect) {
             (format!("{pct} · {}", tr("Na nuvem")), TEXT2)
         };
         ui.c.text_raw(rect(r.x + 12.0, r.y + 26.0, r.w - 24.0, 18.0), &note, 12.0, color, Align::Left, Weight::Regular);
-        let bar = rect(r.x + 12.0, r.y + 47.0, r.w - 24.0, 4.0);
-        ui.c.round(bar, 2.0, SIDE);
+        let bar = rect(r.x + 12.0, r.y + 47.0, r.w - 24.0, 5.0);
+        ui.c.round(bar, 2.5, BG);
         if !f.absent {
             let k = (f.pct() / 100.0).clamp(0.0, 1.0);
             if k > 0.0 {
-                ui.c.round(rect(bar.x, bar.y, (bar.w * k).max(4.0), bar.h), 2.0, ACCENT);
+                let fw = (bar.w * k).max(4.0).min(bar.w);
+                ui.c.round_grad_h(rect(bar.x, bar.y, fw, bar.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT), (1.0, OK)]);
             }
         }
         ui.tip(r, &f.root.display().to_string());
@@ -187,12 +193,14 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
     };
     ui.c.text_fit(rect(x, r.y + 38.0, w, 18.0), &summary, 12.5, TEXT2, Align::Left, Weight::Regular);
 
-    let bar = rect(x, r.y + 60.0, w, 6.0);
-    ui.c.round(bar, 3.0, SIDE);
+    let bar = rect(x, r.y + 60.0, w, 8.0);
+    ui.c.round(bar, 4.0, BG);
+    ui.c.round_line(bar, 4.0, BORDER, 1.0);
     if !f.absent {
         let k = (f.pct() / 100.0).clamp(0.0, 1.0);
         if k > 0.0 {
-            ui.c.round(rect(bar.x, bar.y, (bar.w * k).max(6.0), bar.h), 3.0, ACCENT);
+            let fw = ((bar.w - 2.0) * k).max(4.0).min(bar.w - 2.0);
+            ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT), (0.55, VIOLET), (1.0, OK)]);
         }
     }
 
@@ -216,9 +224,11 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
     for (i, (label, (count, bytes))) in FILTERS.iter().zip(cards).enumerate() {
         let t = rect(x + i as f32 * (tw + 8.0), top, tw, 76.0);
         let on = d.filter == i;
-        ui.c.round(t, 8.0, if on { CARD2 } else { SIDE });
-        ui.c.round_line(t, 8.0, if on { ACCENT } else { BORDER }, 1.0);
-        ui.c.text_raw(rect(t.x, t.y + 6.0, t.w, 22.0), &count.to_string(), 17.0, TEXT, Align::Center, Weight::Semibold);
+        let hov = ui.is_hover(t);
+        let tc = [TEXT, OK, ACCENT, VIOLET][i];
+        ui.c.round(t, 10.0, if on || hov { CARD2 } else { BG });
+        ui.c.round_line(t, 10.0, if on { tc.alpha(0.65) } else if hov { BORDER2 } else { BORDER }, 1.0);
+        ui.c.text_raw(rect(t.x, t.y + 6.0, t.w, 22.0), &count.to_string(), 17.0, if count > 0 { tc } else { TEXT }, Align::Center, Weight::Semibold);
         ui.c.text_wrap_center(rect(t.x + 4.0, t.y + 28.0, t.w - 8.0, 28.0), label, 11.5, if on { TEXT } else { MUTED }, Weight::Regular);
         ui.c.text_raw(rect(t.x + 4.0, t.y + 56.0, t.w - 8.0, 16.0), &size_text(bytes), 11.0, MUTED, Align::Center, Weight::Regular);
         if ui.hit(&format!("bk-dfsc{i}"), t) {
@@ -305,11 +315,12 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
             ui.c.text_raw(rect(row.x + 10.0, row.y + 23.0, name_w, 16.0), &sub_info, 11.5, MUTED, Align::Left, Weight::Regular);
             ui.c.text_raw(rect(row.right() - 210.0, row.y + 4.0, 96.0, 20.0), &size_text(s.total_local_bytes()), 12.0, TEXT2, Align::Right, Weight::Regular);
             let p = s.pct();
-            ui.c.text_raw(rect(row.right() - 106.0, row.y + 4.0, 96.0, 20.0), &fmt_pct(p), 12.5, if s.pending_files == 0 { ACCENT } else { TEXT }, Align::Right, Weight::Semibold);
-            let sbar = rect(row.right() - 196.0, row.y + 29.0, 186.0, 4.0);
-            ui.c.round(sbar, 2.0, SIDE);
+            ui.c.text_raw(rect(row.right() - 106.0, row.y + 4.0, 96.0, 20.0), &fmt_pct(p), 12.5, if s.pending_files == 0 { OK } else { TEXT }, Align::Right, Weight::Semibold);
+            let sbar = rect(row.right() - 196.0, row.y + 29.0, 186.0, 5.0);
+            ui.c.round(sbar, 2.5, BG);
             if p > 0.0 {
-                ui.c.round(rect(sbar.x, sbar.y, (sbar.w * (p / 100.0)).max(4.0), sbar.h), 2.0, ACCENT);
+                let fw = (sbar.w * (p / 100.0)).max(4.0).min(sbar.w);
+                ui.c.round_grad_h(rect(sbar.x, sbar.y, fw, sbar.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT), (1.0, OK)]);
             }
             if ui.hit(&format!("bk-dfs-sub{n}"), row) {
                 clicked_sub = Some(if s.name.is_empty() { String::new() } else { format!("{}\\", s.name) });

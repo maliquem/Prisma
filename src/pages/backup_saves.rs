@@ -393,6 +393,10 @@ fn list(ui: &mut Ui, d: &mut State, l: Rect) {
     let general = rect(a.x, a.y, a.w, 36.0);
     if d.sel == Some(Sel::General) {
         ui.c.round(general, 8.0, CARD2);
+        ui.c.round_line(general, 8.0, ACCENT.alpha(0.38), 1.0);
+    } else if ui.is_hover(general) {
+        ui.c.round(general, 8.0, CARD2);
+        ui.c.round_line(general, 8.0, BORDER2.alpha(0.65), 1.0);
     }
     if ui.hit("bk-sv-general", general) {
         pick_sel = Some(Sel::General);
@@ -411,6 +415,11 @@ fn list(ui: &mut Ui, d: &mut State, l: Rect) {
             let r = rect(a.x, y, a.w, 46.0);
             if d.sel.as_ref() == Some(&sel) {
                 ui.c.round(r, 8.0, CARD2);
+                ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+                ui.c.round(rect(r.x + 2.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, ACCENT);
+            } else if ui.is_hover(r) {
+                ui.c.round(r, 8.0, CARD2);
+                ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
             }
             if ui.hit(&format!("bk-sv-{emu}{i}"), r) {
                 pick_sel = Some(sel);
@@ -418,7 +427,7 @@ fn list(ui: &mut Ui, d: &mut State, l: Rect) {
             ui.c.text_raw(rect(r.x + 12.0, r.y + 5.0, r.w - 24.0, 20.0), name, 14.0, TEXT, Align::Left, Weight::Regular);
             let last = if row.last == 0 { tr("sem backup").into_owned() } else { when(row.last) };
             let note = format!("{} · {last}", tr(if row.on { "Ligado" } else { "Desligado" }));
-            ui.c.text_raw(rect(r.x + 12.0, r.y + 24.0, r.w - 24.0, 18.0), &note, 12.0, if row.on { ACCENT } else { MUTED }, Align::Left, Weight::Regular);
+            ui.c.text_raw(rect(r.x + 12.0, r.y + 24.0, r.w - 24.0, 18.0), &note, 12.0, if row.on { OK } else { MUTED }, Align::Left, Weight::Regular);
             ui.tip(r, name);
             y += 48.0;
         }
@@ -445,9 +454,13 @@ fn head(ui: &mut Ui, r: Rect, row: &Row, busy: Option<Kind>, check: &str) -> (bo
     let w = r.w - 32.0;
     ui.c.text_raw(rect(x, r.y + 14.0, w - 196.0, 36.0), row.target.name(), 16.0, TEXT, Align::Left, Weight::Semibold);
     ui.tip(rect(x, r.y + 14.0, w - 196.0, 36.0), row.target.name());
-    let now = ui.button_ex("bk-sv-now", rect(r.right() - 196.0, r.y + 14.0, 180.0, 36.0), "Fazer backup agora", true, busy.is_none());
+    let now = ui.button_prism("bk-sv-now", rect(r.right() - 196.0, r.y + 14.0, 180.0, 36.0), "Fazer backup agora", busy.is_none());
     let mut on = row.on;
-    let toggled = ui.check("bk-sv-on", rect(x, r.y + 56.0, w, 28.0), check, &mut on);
+    let toggled = if measure(check, 13.5, Weight::Regular, None).0 + 50.0 <= w {
+        ui.switch("bk-sv-on", rect(x, r.y + 56.0, w, 28.0), check, &mut on)
+    } else {
+        ui.check("bk-sv-on", rect(x, r.y + 56.0, w, 28.0), check, &mut on)
+    };
     let (line, color) = match busy {
         Some(k) => (tr(busy_text(k)).into_owned(), ACCENT),
         None if row.last == 0 => (tr("Ainda sem backup neste PC").into_owned(), MUTED),

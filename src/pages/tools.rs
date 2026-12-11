@@ -384,15 +384,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     for (row, (g, i)) in rows.iter().enumerate() {
         let y = list.y + row as f32 * 34.0;
         match g {
-            Some(g) => ui.c.text(rect(list.x + 10.0, y + 8.0, list.w - 20.0, 24.0), g, 12.0, MUTED, Align::Left, Weight::Semibold),
+            Some(g) => ui.c.text(rect(list.x + 10.0, y + 8.0, list.w - 20.0, 24.0), g, 12.0, ACCENT, Align::Left, Weight::Semibold),
             None => {
                 let r = rect(list.x, y, list.w, 32.0);
                 if app.tool_sel == *i {
-                    ui.c.round(r, 6.0, CARD2);
+                    ui.c.round(r, 8.0, CARD2);
+                    ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+                    ui.c.round(rect(r.x + 2.0, r.y + 6.0, 3.0, r.h - 12.0), 1.5, ACCENT);
                 } else if ui.is_hover(r) {
-                    ui.c.round(r, 6.0, CARD2.alpha(0.5));
+                    ui.c.round(r, 8.0, CARD2);
+                    ui.c.round_line(r, 8.0, BORDER2.alpha(0.6), 1.0);
                 }
-                ui.c.text(r.inset_xy(10.0, 0.0), LIST[*i].title, 14.0, TEXT, Align::Left, Weight::Regular);
+                ui.c.text_fit(r.inset_xy(12.0, 0.0), LIST[*i].title, 14.0, if app.tool_sel == *i { TEXT } else { TEXT2 }, Align::Left, if app.tool_sel == *i { Weight::Semibold } else { Weight::Regular });
                 if ui.hit(&format!("t{i}"), r) {
                     app.tool_sel = *i;
                     app.tool_ack = false;
@@ -408,7 +411,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.card(r);
     let px = r.x + 16.0;
     let pw = r.w - 32.0;
-    ui.title(rect(px, r.y + 12.0, pw, 22.0), it.title);
+    let mut rx_badge = r.right() - 16.0;
+    if elevate_needed(it.id) {
+        let aw = (measure("Admin", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        rx_badge -= aw;
+        ui.badge(rx_badge, r.y + 12.0, 22.0, "Admin", WARN);
+        rx_badge -= 6.0;
+    }
+    let gw = (measure(it.group, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    rx_badge -= gw;
+    ui.badge(rx_badge, r.y + 12.0, 22.0, it.group, ACCENT);
+    ui.c.text_fit(rect(px, r.y + 12.0, (rx_badge - px - 10.0).max(120.0), 22.0), it.title, 15.0, TEXT, Align::Left, Weight::Semibold);
     ui.c.text_wrap(rect(px, r.y + 38.0, pw, 42.0), it.desc, 13.0, TEXT2, Weight::Regular);
     let mut y = r.y + 88.0;
 
@@ -455,8 +468,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if it.id == Id::Copy {
         ui.label(rect(px, y, 300.0, 18.0), "De onde", TEXT2);
         let s = rect(px, y + 20.0, pw, 40.0);
-        ui.c.round(s, 8.0, SIDE);
-        ui.c.round_line(s, 8.0, BORDER, 1.0);
+        ui.c.round(s, 8.0, BG);
+        ui.c.round_line(s, 8.0, if ui.is_hover(s) { BORDER2 } else { BORDER }, 1.0);
         let shown = if app.tool_src.is_empty() { "Escolher pasta" } else { app.tool_src.as_str() };
         ui.c.text(s.inset_xy(10.0, 0.0), shown, 14.0, TEXT, Align::Left, Weight::Regular);
         if ui.hit("csrc", s) {
@@ -465,8 +478,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         y += 68.0;
         ui.label(rect(px, y, 300.0, 18.0), "Para onde (outro disco)", TEXT2);
         let d = rect(px, y + 20.0, pw, 40.0);
-        ui.c.round(d, 8.0, SIDE);
-        ui.c.round_line(d, 8.0, BORDER, 1.0);
+        ui.c.round(d, 8.0, BG);
+        ui.c.round_line(d, 8.0, if ui.is_hover(d) { BORDER2 } else { BORDER }, 1.0);
         let shown = if app.tool_dst.is_empty() { "Escolher pasta" } else { app.tool_dst.as_str() };
         ui.c.text(d.inset_xy(10.0, 0.0), shown, 14.0, TEXT, Align::Left, Weight::Regular);
         if ui.hit("cdst", d) {
@@ -523,7 +536,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     let ok = !busy && !need_admin && blocked.is_none();
     let mut go = false;
-    if ui.button_ex("go", rect(px, by, bw, 44.0), &label, true, ok) {
+    if ui.button_prism("go", rect(px, by, bw, 44.0), &label, ok) {
         if it.writes {
             ui.ask("tool-go", "Executar esta ferramenta?", &format!("{}. {}", it.title, it.desc));
         } else {
@@ -542,18 +555,22 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let oy = by + 56.0;
     let out = rect(px, oy, pw, r.bottom() - oy - 14.0);
-    ui.c.round(out, 8.0, SIDE);
+    ui.c.round(out, 10.0, BG);
+    ui.c.round_line(out, 10.0, BORDER, 1.0);
     let mut body = out.inset(10.0);
     // O resultado fica no fim: os textos dele apontam para a saída acima.
     if let Some((lv, msg)) = &run.verdict {
         let color = match lv {
-            Level::Good => ACCENT,
+            Level::Good => OK,
             Level::Warn => WARN,
             Level::Risk => REC,
             Level::Unknown => TEXT2,
         };
-        ui.c.text_wrap(rect(body.x, body.bottom() - 40.0, body.w, 40.0), msg, 14.0, color, Weight::Semibold);
-        body = rect(body.x, body.y, body.w, body.h - 46.0);
+        let vr = rect(body.x, body.bottom() - 44.0, body.w, 44.0);
+        ui.c.round(vr, 8.0, color.alpha(0.12));
+        ui.c.round_line(vr, 8.0, color.alpha(0.38), 1.0);
+        ui.c.text_wrap(vr.inset_xy(10.0, 5.0), msg, 13.5, color, Weight::Semibold);
+        body = rect(body.x, body.y, body.w, (body.h - 52.0).max(24.0));
     } else if run.running {
         ui.c.text(rect(body.x, body.bottom() - 22.0, body.w, 22.0), &run.step, 14.0, ACCENT, Align::Left, Weight::Semibold);
         body = rect(body.x, body.y, body.w, body.h - 28.0);

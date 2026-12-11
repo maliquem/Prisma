@@ -185,7 +185,7 @@ fn show_fails(ui: &mut Ui, fails: &[String]) {
     ui.notice("Alguns arquivos não foram apagados", &body);
 }
 
-const PALETTE: [u32; 8] = [0x4a7fb5, 0x5c9e8f, 0xb58a4a, 0x8f6fb0, 0xb56a6a, 0x6f8fb0, 0x8fa35c, 0xb07a9e];
+const PALETTE: [u32; 8] = [0x3a9bd9, 0x7c5fd9, 0x2ea67a, 0xd48b3c, 0xd45764, 0x4b7bd9, 0x45a8b8, 0xa864c9];
 
 fn tint(s: &str) -> Color {
     let h = s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
@@ -326,7 +326,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let running = app.scan_progress.running.load(Ordering::Relaxed);
     let deleting = app.scan_del.running.load(Ordering::Acquire);
     let label = if running { "Analisando…" } else { "Analisar" };
-    if ui.button_ex("scan", rect(a.right() - 142.0, 28.0, 114.0, 40.0), label, true, !running && !deleting) {
+    if ui.button_prism("scan", rect(a.right() - 142.0, 28.0, 114.0, 40.0), label, !running && !deleting) {
         if let Some(d) = drives.get(app.scan_drive) {
             *app.scan.lock().unwrap_or_else(|e| e.into_inner()) = None;
             app.scan_at = None;
@@ -362,9 +362,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             };
             ui.c.text(rect(r.x, r.y + r.h / 2.0 - 34.0, r.w, 24.0), &msg, 15.0, TEXT2, Align::Center, Weight::Regular);
             if running && total > 0 {
-                let b = rect(r.x + r.w / 2.0 - 180.0, r.y + r.h / 2.0, 360.0, 6.0);
-                ui.c.round(b, 3.0, SIDE);
-                ui.c.round(rect(b.x, b.y, b.w * done as f32 / total as f32, 6.0), 3.0, ACCENT);
+                let b = rect(r.x + r.w / 2.0 - 180.0, r.y + r.h / 2.0, 360.0, 8.0);
+                ui.c.round(b, 4.0, BG);
+                ui.c.round_line(b, 4.0, BORDER, 1.0);
+                let fw = ((b.w - 2.0) * (done as f32 / total as f32).clamp(0.0, 1.0)).max(0.0);
+                if fw > 1.0 {
+                    ui.c.round_grad_h(rect(b.x + 1.0, b.y + 1.0, fw, b.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT), (0.55, VIOLET), (1.0, WARN)]);
+                }
             }
         }
         Some(s) => draw_result(ui, app, s, rect(x, top, a.w - 56.0, h)),
@@ -501,10 +505,13 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         let n = &s.nodes[k as usize];
         let y = list.y + row as f32 * 40.0;
         let r = rect(list.x, y, list.w, 38.0);
-        if if typed { app.scan_pick.contains(&k) } else { sel == Some(k) } {
-            ui.c.round(r, 6.0, CARD2);
+        let is_sel = if typed { app.scan_pick.contains(&k) } else { sel == Some(k) };
+        if is_sel {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
         } else if ui.is_hover(r) {
-            ui.c.round(r, 6.0, CARD2.alpha(0.5));
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         let go = rect(r.right() - 34.0, y + 4.0, 28.0, 28.0);
         let mut entered = false;
@@ -536,10 +543,23 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
             ui.c.text(rect(r.x + 10.0, y + 22.0, r.w - 20.0, 16.0), &s.path(n.parent), 11.0, MUTED, Align::Left, Weight::Regular);
             continue;
         }
-        let frac = n.size as f32 / if app.scan_tab == 0 { total as f32 } else { big as f32 };
+        let frac = (n.size as f32 / if app.scan_tab == 0 { total as f32 } else { big as f32 }).clamp(0.0, 1.0);
         let bar = r.w - 60.0;
-        ui.c.round(rect(r.x + 10.0, y + 28.0, bar, 3.0), 1.5, SIDE);
-        ui.c.round(rect(r.x + 10.0, y + 28.0, bar * frac, 3.0), 1.5, ACCENT);
+        let br = rect(r.x + 10.0, y + 28.0, bar, 4.0);
+        ui.c.round(br, 2.0, BG);
+        let fw = bar * frac;
+        if fw > 1.0 {
+            let (c0, c1) = if frac >= 0.55 {
+                (WARN, REC)
+            } else if frac >= 0.25 {
+                (ACCENT, VIOLET)
+            } else if n.is_dir() {
+                (ACCENT, OK)
+            } else {
+                (VIOLET, ACCENT)
+            };
+            ui.c.round_grad_h(rect(br.x, br.y, fw, br.h), 2.0f32.min(fw / 2.0), &[(0.0, c0), (1.0, c1)]);
+        }
     }
     ui.end_scroll();
     app.scan_sel = sel;
@@ -557,9 +577,12 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
     let f = rect(l.x + 12.0, l.bottom() - foot, l.w - 24.0, foot - 10.0);
     let draw_del_bar = |ui: &Ui| {
         if deleting && del_total > 0 {
-            let b = rect(f.x, f.y + 34.0, f.w, 4.0);
-            ui.c.round(b, 2.0, SIDE);
-            ui.c.round(rect(b.x, b.y, b.w * (del_done as f32 / del_total as f32).min(1.0), 4.0), 2.0, ACCENT);
+            let b = rect(f.x, f.y + 34.0, f.w, 5.0);
+            ui.c.round(b, 2.5, BG);
+            let fw = b.w * (del_done as f32 / del_total as f32).clamp(0.0, 1.0);
+            if fw > 1.0 {
+                ui.c.round_grad_h(rect(b.x, b.y, fw, b.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT), (0.6, VIOLET), (1.0, WARN)]);
+            }
         }
     };
     if typed {
@@ -620,7 +643,10 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         let color = tint(name);
         let hover = ui.is_hover(*c);
         let r = c.inset(1.0);
-        ui.c.round(r, 3.0, if hover { color } else { color.alpha(0.82) });
+        ui.c.round(r, 4.0, if hover { color } else { color.alpha(0.84) });
+        if hover {
+            ui.c.round_line(r, 4.0, WHITE.alpha(0.45), 1.0);
+        }
         if r.w > 54.0 && r.h > 22.0 {
             ui.c.text(rect(r.x + 6.0, r.y + 3.0, r.w - 10.0, 18.0), name, 12.0, WHITE, Align::Left, Weight::Regular);
             if r.h > 42.0 {
@@ -643,9 +669,11 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         let y = list.y + i as f32 * 30.0;
         let row = rect(list.x, y, list.w, 30.0);
         if typed && app.scan_type.as_ref().is_some_and(|t| t.0 == ty.ext) {
-            ui.c.round(row, 6.0, CARD2);
+            ui.c.round(row, 8.0, CARD2);
+            ui.c.round_line(row, 8.0, ACCENT.alpha(0.38), 1.0);
         } else if ui.is_hover(row) {
-            ui.c.round(row, 6.0, CARD2.alpha(0.5));
+            ui.c.round(row, 8.0, CARD2);
+            ui.c.round_line(row, 8.0, BORDER2.alpha(0.6), 1.0);
         }
         // Clique no tipo: lista os arquivos dele, do maior para o menor.
         if ui.hit(&format!("ty{i}"), row) {

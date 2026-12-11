@@ -113,10 +113,20 @@ fn prisma_on(letter: char) -> bool {
 
 fn level_color(l: Level) -> Color {
     match l {
-        Level::Good => ACCENT,
+        Level::Good => OK,
         Level::Warn => WARN,
         Level::Risk => REC,
         Level::Unknown => MUTED,
+    }
+}
+
+fn temp_color(t: i32) -> Color {
+    if t >= 60 {
+        REC
+    } else if t >= 50 {
+        WARN
+    } else {
+        ACCENT
     }
 }
 
@@ -185,10 +195,13 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
     for (i, d) in app.disks.iter().enumerate() {
         let r = rect(list.x, list.y + i as f32 * (row_h + 10.0), list.w, row_h);
         let sel = app.disk_sel == i;
-        if sel {
+        if sel || ui.is_hover(r) {
             ui.card_on(r);
         } else {
             ui.card(r);
+        }
+        if sel {
+            ui.c.round(rect(r.x + 2.0, r.y + 14.0, 3.0, r.h - 28.0), 1.5, ACCENT);
         }
         if ui.hit(&format!("d{i}"), r) {
             pick = Some(i);
@@ -197,7 +210,7 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
         let lvl = hl.map_or(Level::Unknown, |h| h.level);
         let tx = r.x + 16.0;
         let name = if d.name.is_empty() { format!("Disco {}", d.number) } else { d.name.clone() };
-        let side = 196.0;
+        let side = 212.0;
         ui.c.text(rect(tx, r.y + 10.0, r.w - side - 32.0, 22.0), &name, 15.0, TEXT, Align::Left, Weight::Semibold);
         let letters: Vec<String> = d.volumes.iter().map(|v| format!("{}:", v.letter)).collect();
         let sub = format!("{} {} · {} · {}", d.kind(), d.bus_name(), fmt_size(d.size), letters.join(" "));
@@ -206,25 +219,46 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
         // Espaço usado somando os volumes do disco.
         let (total, free) = d.volumes.iter().fold((0, 0), |s, v| (s.0 + v.total, s.1 + v.free));
         if total > 0 {
-            let used = 1.0 - free as f32 / total as f32;
-            let bar = rect(tx, r.y + 62.0, r.w - side - 32.0, 6.0);
-            ui.c.round(bar, 3.0, SIDE);
-            ui.c.round(rect(bar.x, bar.y, bar.w * used, bar.h), 3.0, if used > 0.95 { WARN } else { ACCENT });
+            let used = (1.0 - free as f32 / total as f32).clamp(0.0, 1.0);
+            let bar = rect(tx, r.y + 60.0, r.w - side - 32.0, 8.0);
+            ui.c.round(bar, 4.0, BG);
+            ui.c.round_line(bar, 4.0, BORDER, 1.0);
+            let fw = (bar.w - 2.0).max(0.0) * used;
+            if fw > 1.0 {
+                let (c0, c1) = if used > 0.92 {
+                    (WARN, REC)
+                } else if used > 0.80 {
+                    (ACCENT, WARN)
+                } else {
+                    (ACCENT, VIOLET)
+                };
+                let rad = 3.0f32.min(fw / 2.0);
+                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, &[(0.0, c0), (1.0, c1)]);
+            }
             let t = format!("{} livres de {}", fmt_size(free), fmt_size(total));
             ui.c.text(rect(tx, r.y + 74.0, bar.w, 18.0), &t, 12.0, MUTED, Align::Left, Weight::Regular);
         }
 
         let sx = r.right() - side;
         let color = level_color(lvl);
-        ui.c.circle(sx + 6.0, r.y + 21.0, 5.0, color);
-        ui.c.text(rect(sx + 18.0, r.y + 10.0, 80.0, 22.0), level_name(lvl), 14.0, color, Align::Left, Weight::Semibold);
+        let bw = ui.badge(sx, r.y + 10.0, 22.0, level_name(lvl), color);
         if let Some(t) = hl.and_then(|h| h.temp) {
-            ui.c.text(rect(sx + 90.0, r.y + 10.0, 90.0, 22.0), &format!("{t} °C"), 13.0, TEXT2, Align::Right, Weight::Regular);
+            let tc = temp_color(t);
+            let ts = format!("{t} °C");
+            let tw = (measure_raw(&ts, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if sx + bw + 6.0 + tw <= r.right() - 16.0 {
+                ui.badge_raw(r.right() - 16.0 - tw, r.y + 10.0, 22.0, &ts, tc);
+            } else {
+                ui.c.text_raw(rect(sx + bw + 4.0, r.y + 10.0, (r.right() - 16.0 - sx - bw - 4.0).max(0.0), 22.0), &ts, 12.5, tc, Align::Right, Weight::Semibold);
+            }
         }
         let line = format!("Ler {} · Gravar {}", fmt_rate(d.read), fmt_rate(d.write));
-        ui.c.text(rect(sx, r.y + 34.0, side - 16.0, 18.0), &line, 12.0, TEXT2, Align::Left, Weight::Regular);
-        ui.c.text(rect(sx, r.y + 52.0, side - 16.0, 18.0), &format!("Ativo {:.0}%", d.active), 12.0, MUTED, Align::Left, Weight::Regular);
-        ui.c.sparkline(rect(sx, r.y + 74.0, side - 16.0, 26.0), &d.hist, ACCENT, 1.5);
+        ui.c.text(rect(sx, r.y + 36.0, side - 16.0, 18.0), &line, 12.0, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text(rect(sx, r.y + 54.0, side - 16.0, 18.0), &format!("Ativo {:.0}%", d.active), 12.0, MUTED, Align::Left, Weight::Regular);
+        let sg = rect(sx, r.y + 74.0, side - 16.0, 26.0);
+        ui.c.round(sg, 4.0, BG);
+        ui.c.round_line(sg, 4.0, BORDER, 1.0);
+        ui.c.sparkline(sg.inset(1.5), &d.hist, ACCENT, 1.6);
     }
     ui.end_scroll();
     if let Some(i) = pick {
@@ -259,11 +293,13 @@ fn draw_health(ui: &mut Ui, app: &mut App, r: Rect, health: &std::collections::H
     let empty = Health::default();
     let hl = health.get(&d.number);
     let lvl = hl.map_or(Level::Unknown, |h| h.level);
-    let v = rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, 40.0);
-    ui.c.text(v, level_name(lvl), 26.0, level_color(lvl), Align::Left, Weight::Semibold);
+    let h0 = hl.unwrap_or(&empty);
+    let badge_w = ui.badge(r.x + 16.0, r.y + 50.0, 24.0, level_name(lvl), level_color(lvl));
+    if let Some(t) = h0.temp {
+        ui.c.text_raw(rect(r.x + 24.0 + badge_w, r.y + 46.0, (r.w - 40.0 - badge_w).max(40.0), 30.0), &format!("{t} °C"), 22.0, temp_color(t), Align::Right, Weight::Semibold);
+    }
     let summary = hl.map_or("Lendo o disco…", |h| h.summary.as_str());
     ui.c.text_wrap(rect(r.x + 16.0, r.y + 84.0, r.w - 32.0, 44.0), summary, 13.0, TEXT2, Weight::Regular);
-    let h0 = hl.unwrap_or(&empty);
     let mut rows: Vec<(String, String)> = Vec::new();
     if let Some(t) = h0.temp {
         rows.push(("Temperatura".into(), format!("{t} °C")));
@@ -612,35 +648,38 @@ fn draw_nets(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.begin_scroll("nets", list, app.nets.len() as f32 * (row_h + 10.0));
     for (i, n) in app.nets.iter().enumerate() {
         let r = rect(list.x, list.y + i as f32 * (row_h + 10.0), list.w, row_h);
-        if n.up {
+        if n.up || ui.is_hover(r) {
             ui.card_on(r);
         } else {
             ui.card(r);
+        }
+        if n.up {
+            ui.c.round(rect(r.x + 2.0, r.y + 14.0, 3.0, r.h - 28.0), 1.5, OK);
         }
         let tx = r.x + 16.0;
         let tw = r.w * 0.42;
         ui.c.text(rect(tx, r.y + 10.0, tw, 22.0), &n.name, 15.0, TEXT, Align::Left, Weight::Semibold);
         ui.c.text(rect(tx, r.y + 33.0, tw, 18.0), &n.desc, 13.0, MUTED, Align::Left, Weight::Regular);
-        let state = if n.up {
+        let bw = ui.badge(tx, r.y + 58.0, 22.0, if n.up { "Conectado" } else { "Desconectado" }, if n.up { OK } else { MUTED });
+        if n.up {
             let speed = if n.speed >= 1_000_000_000 {
                 format!("{} Gbps", n.speed / 1_000_000_000)
             } else {
                 format!("{} Mbps", n.speed / 1_000_000)
             };
-            if n.ip.is_empty() { format!("Conectado · {speed}") } else { format!("Conectado · {speed} · {}", n.ip) }
-        } else {
-            "Desconectado".to_string()
-        };
-        let color = if n.up { ACCENT } else { MUTED };
-        ui.c.text(rect(tx, r.y + 56.0, tw, 18.0), &state, 13.0, color, Align::Left, Weight::Regular);
+            let info = if n.ip.is_empty() { speed } else { format!("{speed} · {}", n.ip) };
+            ui.c.text_fit_raw(rect(tx + bw + 8.0, r.y + 58.0, (tw - bw - 8.0).max(0.0), 22.0), &info, 12.5, TEXT2, Align::Left, Weight::Regular);
+        }
         let sx = r.x + tw + 32.0;
         let sw = 190.0;
         ui.c.text(rect(sx, r.y + 12.0, sw, 20.0), &format!("Baixando {}", fmt_rate(n.down_rate)), 13.0, TEXT, Align::Left, Weight::Regular);
         ui.c.text(rect(sx, r.y + 34.0, sw, 20.0), &format!("Enviando {}", fmt_rate(n.up_rate)), 13.0, TEXT, Align::Left, Weight::Regular);
         let t = format!("Total: {} recebidos, {} enviados", fmt_mem(n.total_down), fmt_mem(n.total_up));
         ui.c.text(rect(sx, r.y + 58.0, r.right() - sx - 16.0, 18.0), &t, 12.0, MUTED, Align::Left, Weight::Regular);
-        let g = rect(sx + sw + 8.0, r.y + 12.0, r.right() - sx - sw - 24.0, 40.0);
-        ui.c.sparkline(g, &n.hist, ACCENT, 1.5);
+        let g = rect(sx + sw + 8.0, r.y + 12.0, r.right() - sx - sw - 24.0, 42.0);
+        ui.c.round(g, 5.0, BG);
+        ui.c.round_line(g, 5.0, BORDER, 1.0);
+        ui.c.sparkline(g.inset(2.0), &n.hist, if n.up { OK } else { MUTED }, 1.6);
     }
     ui.end_scroll();
 }

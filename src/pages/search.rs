@@ -571,14 +571,14 @@ fn intro(ui: &mut Ui, app: &mut App, x: f32, w: f32) {
     let hs: Vec<f32> = [body, admin, disks, key.as_str()].iter().map(|t| measure(t, 14.0, Weight::Regular, Some(tw)).1).collect();
     let h = 64.0 + hs.iter().sum::<f32>() + 12.0 * 3.0 + 72.0;
     let r = rect(x, 96.0, w, h);
-    ui.card(r);
+    ui.card_hero(r);
     ui.title(rect(r.x + 24.0, r.y + 20.0, tw, 26.0), "Ligar a pesquisa");
     let mut y = r.y + 58.0;
     for (t, th) in [body, admin, disks, key.as_str()].iter().zip(&hs) {
         ui.c.text_wrap(rect(r.x + 24.0, y, tw, th + 4.0), t, 14.0, TEXT2, Weight::Regular);
         y += th + 12.0;
     }
-    if ui.button_ex("find-on", rect(r.x + 24.0, r.bottom() - 60.0, 120.0, 40.0), "Ligar", true, true) {
+    if ui.button_prism("find-on", rect(r.x + 24.0, r.bottom() - 60.0, 140.0, 40.0), "Ligar", true) {
         app.set_search(true);
     }
 }
@@ -628,12 +628,22 @@ fn options(ui: &mut Ui, app: &mut App, r: Rect) {
     let mut toggle = None;
     for &l in &app.find_drives.clone() {
         let on = chosen.contains(&l);
+        let bad = suspect.contains(&l);
         let label = format!("{l}:");
-        let c = rect(cx, r.y + 38.0, 56.0, 34.0);
-        if ui.button_ex(&format!("find-d{l}"), c, &label, on, true) {
+        let c = rect(cx, r.y + 38.0, 56.0, 32.0);
+        let hover = ui.is_hover(c);
+        let (bg, rim, fg) = if on {
+            (ACCENT.alpha(if hover { 0.24 } else { 0.16 }), ACCENT.alpha(0.55), ACCENT)
+        } else {
+            (if hover { CARD2 } else { BG }, if bad { WARN.alpha(0.55) } else if hover { BORDER2 } else { BORDER }, if bad { WARN } else { MUTED })
+        };
+        ui.c.round(c, 16.0, bg);
+        ui.c.round_line(c, 16.0, rim, 1.0);
+        ui.c.text_raw(c, &label, 13.0, fg, Align::Center, if on { Weight::Semibold } else { Weight::Regular });
+        if ui.hit_as(&format!("find-d{l}"), c, &label, crate::ui::a11y::Role::Check, Some(on)) {
             toggle = Some(l);
         }
-        if suspect.contains(&l) {
+        if bad {
             ui.tip(c, "Disco com problema de saúde: ler ele inteiro força o disco");
         }
         cx += 64.0;
@@ -731,7 +741,18 @@ fn options(ui: &mut Ui, app: &mut App, r: Rect) {
         let places = chips(iw);
         for (i, p) in places.iter().enumerate() {
             let c = rect(x + p.x, y + p.y, p.w, p.h);
-            if ui.button_ex(&format!("find-e{i}"), c, ENGINES[i].name, on.contains(&i), true) {
+            let active = on.contains(&i);
+            let hover = ui.is_hover(c);
+            let col = if ENGINES[i].ai { VIOLET } else { ACCENT };
+            let (bg, rim, fg) = if active {
+                (col.alpha(if hover { 0.24 } else { 0.16 }), col.alpha(0.55), col)
+            } else {
+                (if hover { CARD2 } else { BG }, if hover { BORDER2 } else { BORDER }, TEXT2)
+            };
+            ui.c.round(c, 16.0, bg);
+            ui.c.round_line(c, 16.0, rim, 1.0);
+            ui.c.text_fit_raw(c.inset_xy(8.0, 0.0), ENGINES[i].name, 13.0, fg, Align::Center, if active { Weight::Semibold } else { Weight::Regular });
+            if ui.hit_as(&format!("find-e{i}"), c, ENGINES[i].name, crate::ui::a11y::Role::Check, Some(active)) {
                 flip = Some(i);
             }
             if quick::engine_app(i).is_some() {
@@ -881,7 +902,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.s.needs_redraw = true;
     }
     let mut q = std::mem::take(&mut app.find.q);
-    ui.search(SEARCH, rect(x, top, w, 40.0), &mut q, "Nome do arquivo ou da pasta");
+    let sb = rect(x, top, w, 40.0);
+    if ui.focused(SEARCH) {
+        ui.c.round(sb.inset(-2.0), 11.0, ACCENT.alpha(0.10));
+    }
+    ui.search(SEARCH, sb, &mut q, "Nome do arquivo ou da pasta");
     app.find.q = q;
     if ui.s.capturing == 0 && !ui.s.covered() {
         crate::ui::focus_on(ui.s, SEARCH);
@@ -897,9 +922,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let shown = if app.find.total > app.find.hits.len() { format!(", mostrando {}", group(app.find.hits.len() as u64)) } else { String::new() };
         format!("{} encontrados{shown} · {} ms", group(app.find.total as u64), app.find.ms)
     };
-    let cw = if count.is_empty() { 0.0 } else { measure(&count, 13.0, Weight::Regular, None).0 + 8.0 };
-    ui.c.text(rect(x + 2.0, y, w - cw - 12.0, 20.0), &status, 13.0, MUTED, Align::Left, Weight::Regular);
-    ui.c.text(rect(x + w - cw, y, cw, 20.0), &count, 13.0, MUTED, Align::Right, Weight::Regular);
+    let tr_count = crate::i18n::tr(&count);
+    let cw = if tr_count.is_empty() { 0.0 } else { (measure_raw(&tr_count, 11.5, Weight::Semibold) + 18.0).max(28.0) };
+    ui.c.text(rect(x + 2.0, y, (w - cw - 12.0).max(60.0), 20.0), &status, 13.0, MUTED, Align::Left, Weight::Regular);
+    if !tr_count.is_empty() {
+        ui.badge_raw(x + w - cw, y - 1.0, 22.0, &tr_count, ACCENT);
+    }
     y += 26.0;
     if app.find_opts {
         options(ui, app, rect(x, y, w, opts_h));
@@ -970,9 +998,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let r = rect(list.x, list.y + i as f32 * ROW, list.w, ROW - 2.0);
         let sel = i == app.find.sel;
         if sel {
-            ui.c.round(r, 6.0, CARD2);
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
         } else if ui.is_hover(r) {
-            ui.c.round(r, 6.0, CARD);
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.6), 1.0);
         }
         let Row::File(_) = row else {
             let Some(e) = app.find.extra(*row).cloned() else { continue };
@@ -980,7 +1010,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             draw_icon(ui, &v, rect(r.x + 10.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0));
             label(ui, rect(c0.x + 28.0, r.y, c0.w - 28.0, r.h), &v.title, v.title_raw, 14.0, TEXT, Align::Left, Weight::Semibold);
             label(ui, rect(c1.x, r.y, c1.w, r.h), &v.sub, v.sub_raw, 13.0, TEXT2, Align::Left, Weight::Regular);
-            ui.c.text(rect(c3.x, r.y, c3.w, r.h), &v.side, 13.0, MUTED, Align::Right, Weight::Regular);
+            if !v.side.is_empty() {
+                let sw = (measure(&v.side, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+                let sc = if matches!(e, Extra::Web(_)) { VIOLET } else { ACCENT };
+                ui.badge(c3.right() - sw, r.y + (r.h - 20.0) / 2.0, 20.0, &v.side, sc);
+            }
             let k = u64::MAX - i as u64;
             if ui.hit(&format!("find-r{i}"), r) {
                 if app.find.click.is_some_and(|(ck, t)| ck == k && t.elapsed() <= dbl) {
@@ -1048,8 +1082,13 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
         ui.s.needs_redraw = true;
     }
     ui.c.fill(t, BG);
+    ui.c.grad_h(rect(t.x, t.y, t.w, 2.0), &[(0.0, ACCENT), (0.52, VIOLET), (1.0, WARN)]);
     let mut q = std::mem::take(&mut app.pop.q);
-    ui.search(POP_SEARCH, rect(t.x + 14.0, t.y + 12.0, t.w - 28.0, 40.0), &mut q, "Pesquisar arquivos e pastas");
+    let psb = rect(t.x + 14.0, t.y + 12.0, t.w - 28.0, 40.0);
+    if ui.focused(POP_SEARCH) {
+        ui.c.round(psb.inset(-2.0), 11.0, ACCENT.alpha(0.10));
+    }
+    ui.search(POP_SEARCH, psb, &mut q, "Pesquisar arquivos e pastas");
     app.pop.q = q;
     if !ui.s.covered() {
         crate::ui::focus_on(ui.s, POP_SEARCH);
@@ -1092,9 +1131,10 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
         let r = rect(t.x + 8.0, t.y + POP_TOP + j as f32 * POP_ROW, t.w - 16.0, POP_ROW - 2.0);
         if i == app.pop.sel {
             ui.c.round(r, 8.0, CARD2);
-            ui.c.round(rect(r.x, r.y + 12.0, 3.0, r.h - 24.0), 1.5, ACCENT);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+            ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
         } else if ui.is_hover(r) {
-            ui.c.round(r, 8.0, CARD);
+            ui.c.round(r, 8.0, CARD2.alpha(0.65));
         }
         let Row::File(_) = row else {
             let Some(e) = app.pop.extra(*row).cloned() else { continue };
@@ -1102,7 +1142,11 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
             draw_icon(ui, &v, rect(r.x + 14.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0));
             label(ui, rect(r.x + 56.0, r.y + 5.0, r.w - 56.0 - side - 12.0, 22.0), &v.title, v.title_raw, 15.0, TEXT, Align::Left, Weight::Semibold);
             label(ui, rect(r.x + 56.0, r.y + 26.0, r.w - 56.0 - side - 12.0, 18.0), &v.sub, v.sub_raw, 12.0, MUTED, Align::Left, Weight::Regular);
-            ui.c.text(rect(r.right() - side - 12.0, r.y, side, r.h), &v.side, 12.0, TEXT2, Align::Right, Weight::Regular);
+            if !v.side.is_empty() {
+                let sw = (measure(&v.side, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+                let sc = if matches!(e, Extra::Web(_)) { VIOLET } else { ACCENT };
+                ui.badge(r.right() - sw - 12.0, r.y + (r.h - 22.0) / 2.0, 22.0, &v.side, sc);
+            }
             if ui.hit(&format!("pop-r{i}"), r) {
                 pick_extra = Some(i);
             }
@@ -1149,9 +1193,11 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     } else {
         String::new()
     };
-    let cw = if count.is_empty() { 0.0 } else { (measure(&crate::i18n::tr(&count), 12.0, Weight::Regular, None).0 + 8.0).min(foot.w * 0.4) };
+    let count_wt = if !app.pop.cmd && app.pop.total > 0 { Weight::Semibold } else { Weight::Regular };
+    let cw = if count.is_empty() { 0.0 } else { (measure(&crate::i18n::tr(&count), 12.0, count_wt, None).0 + 8.0).min(foot.w * 0.4) };
     ui.c.text(rect(foot.x, foot.y, foot.w - cw - 12.0, foot.h), hint, 12.0, MUTED, Align::Left, Weight::Regular);
-    ui.c.text(rect(foot.right() - cw, foot.y, cw, foot.h), &count, 12.0, MUTED, Align::Right, Weight::Regular);
+    let count_col = if !app.pop.cmd && app.pop.total > 0 { ACCENT } else { MUTED };
+    ui.c.text(rect(foot.right() - cw, foot.y, cw, foot.h), &count, 12.0, count_col, Align::Right, count_wt);
     menu(ui, app, true);
     if let Some(i) = pick_extra {
         app.pop.sel = i;

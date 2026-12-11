@@ -213,13 +213,13 @@ fn sev_color(s: Severity) -> Color {
         Severity::Alto => WARN,
         Severity::Medio => rgb(0xf0c96b),
         Severity::Dica => ACCENT,
-        Severity::Ok => rgb(0x6bd69b),
+        Severity::Ok => OK,
     }
 }
 
 fn tier_color(t: RiskTier) -> Color {
     match t {
-        RiskTier::S1 => rgb(0x6bd69b),
+        RiskTier::S1 => OK,
         RiskTier::S2 => WARN,
         RiskTier::S3 => REC,
     }
@@ -238,21 +238,11 @@ fn fmt_dur(ms: Option<u64>) -> String {
 }
 
 fn pill(ui: &Ui, x: f32, y: f32, label: &str, c: Color) -> f32 {
-    let w = (measure(label, 11.5, Weight::Semibold, None).0 + 16.0).max(46.0);
-    let r = rect(x, y, w, 22.0);
-    ui.c.round(r, 6.0, c.alpha(0.18));
-    ui.c.round_line(r, 6.0, c.alpha(0.55), 1.0);
-    ui.c.text(r, label, 11.5, c, Align::Center, Weight::Semibold);
-    w
+    ui.badge(x, y, 22.0, label, c)
 }
 
 fn pill_raw(ui: &Ui, x: f32, y: f32, label: &str, c: Color) -> f32 {
-    let w = (measure_raw_box(label, 11.5, Weight::Semibold, None).0 + 16.0).max(38.0);
-    let r = rect(x, y, w, 22.0);
-    ui.c.round(r, 6.0, c.alpha(0.18));
-    ui.c.round_line(r, 6.0, c.alpha(0.55), 1.0);
-    ui.c.text_raw(r, label, 11.5, c, Align::Center, Weight::Semibold);
-    w
+    ui.badge_raw(x, y, 22.0, label, c)
 }
 
 fn fix_what_full(f: &AutoFix) -> String {
@@ -349,7 +339,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut bx = x0;
     let scan_lbl = if app.diag.scanning { "Analisando…" } else { "Fazer diagnóstico" };
     let w_scan = (measure(scan_lbl, 13.5, Weight::Semibold, None).0 + 28.0).max(148.0);
-    if ui.button_ex("diag-scan", rect(bx, bar_y, w_scan, bh), scan_lbl, true, !app.diag.scanning && !app.diag.applying) {
+    let scan_enabled = !app.diag.scanning && !app.diag.applying;
+    let scan_clicked = if app.diag.report.is_some() {
+        ui.button_prism("diag-scan", rect(bx, bar_y, w_scan, bh), scan_lbl, scan_enabled)
+    } else {
+        ui.button_ex("diag-scan", rect(bx, bar_y, w_scan, bh), scan_lbl, false, scan_enabled)
+    };
+    if scan_clicked {
         start_scan(app, false);
     }
     bx += w_scan + 8.0;
@@ -401,7 +397,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let right_w = content_w - 12.0 - left_w;
     let left_card = rect(x0, sum_y, left_w, sum_h);
     let right_card = rect(x0 + left_w + 12.0, sum_y, right_w, sum_h);
-    ui.card(left_card);
+    ui.card_hero(left_card);
     ui.card(right_card);
 
     if let Some(rep) = &app.diag.report {
@@ -420,10 +416,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             (format!("{} {}", rep.counts.critico, crate::i18n::tr("Crítico")), if rep.counts.critico > 0 { REC } else { MUTED }),
             (format!("{} {}", rep.counts.alto, crate::i18n::tr("Alto")), if rep.counts.alto > 0 { WARN } else { MUTED }),
             (format!("{} {}", rep.counts.medio, crate::i18n::tr("Médio")), if rep.counts.medio > 0 { rgb(0xf0c96b) } else { MUTED }),
-            (format!("{} {}", rep.counts.ok, crate::i18n::tr("OK")), if rep.counts.critico == 0 && rep.counts.alto == 0 { rgb(0x6bd69b) } else { MUTED }),
+            (format!("{} {}", rep.counts.ok, crate::i18n::tr("OK")), if rep.counts.critico == 0 && rep.counts.alto == 0 { OK } else { MUTED }),
         ];
         for (txt, col) in pills {
-            if px + 60.0 < left_card.right() - 8.0 {
+            let pw = (measure_raw(&txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if px + pw <= left_card.right() - 10.0 {
                 px += pill_raw(ui, px, py, &txt, col) + 6.0;
             }
         }
@@ -438,18 +435,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         );
         ui.c.text_fit_raw(rect(right_card.x + 14.0, right_card.y + 10.0, right_card.w - 28.0, 18.0), &boot_line, 12.0, TEXT2, Align::Left, Weight::Regular);
 
-        let pcie_col = if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C3" | "HW_PCIE")) { REC } else { rgb(0x6bd69b) };
+        let pcie_col = if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C3" | "HW_PCIE")) { REC } else { OK };
         let disk_col = if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C1" | "DISK_FAIL")) {
             REC
         } else if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C5" | "DISK_WARN" | "DISK_STALL")) {
             WARN
         } else {
-            rgb(0x6bd69b)
+            OK
         };
         let pool_col = if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C4" | "MEM_POOL" | "MEM_PAGEFILE_OFF" | "MEM_VERIFIER")) {
             if rep.diagnoses.iter().any(|d| d.severity == Severity::Critico && d.domain == diag::Domain::Memoria) { REC } else { WARN }
         } else {
-            rgb(0x6bd69b)
+            OK
         };
         let c_free = rep
             .snapshot
@@ -468,7 +465,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         } else if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "DISK_SPACE" | "C4")) {
             WARN
         } else {
-            rgb(0x6bd69b)
+            OK
         };
 
         let pcie_lbl = match &rep.snapshot.video.nvml {
@@ -485,7 +482,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let mut qx = right_card.x + 14.0;
         let qy = right_card.y + 38.0;
         for (lbl, col) in quick {
-            if qx + 56.0 < right_card.right() - 8.0 {
+            let pw = (measure_raw(&lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if qx + pw <= right_card.right() - 10.0 {
                 qx += pill_raw(ui, qx, qy, &lbl, col) + 6.0;
             }
         }
@@ -548,8 +546,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     // 1) Banner pós-ação / Antes -> Depois
     if post_h > 0.0 {
         let r = rect(scroll_area.x, y, card_w, post_h);
-        ui.c.round(r, 10.0, CARD2);
-        ui.c.round_line(r, 10.0, ACCENT.alpha(0.6), 1.0);
+        ui.card_hero(r);
         let mut by = r.y + 12.0;
         let title_w = (r.w - 190.0).max(160.0);
         if app.diag.post_apply_banner {
@@ -574,7 +571,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         if let Some(batch) = &app.diag.last_batch {
             for msg in batch.applied.iter().take(4) {
                 let h = wrap_h_raw(msg, 12.0, Weight::Regular, r.w - 28.0);
-                ui.c.text_wrap_raw(rect(r.x + 14.0, by, r.w - 28.0, h), &format!("✓ {msg}"), 12.0, rgb(0x6bd69b), Weight::Regular);
+                ui.c.text_wrap_raw(rect(r.x + 14.0, by, r.w - 28.0, h), &format!("✓ {msg}"), 12.0, OK, Weight::Regular);
                 by += h + 2.0;
             }
             for err in batch.errors.iter().take(4) {
@@ -591,7 +588,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let lbl = crate::i18n::tr(&delta.label);
             let sep = if lbl.ends_with(':') { "" } else { ":" };
             let line = format!("{lbl}{sep} {} → {}", delta.before, delta.after);
-            let col = if delta.improved { rgb(0x6bd69b) } else { TEXT2 };
+            let col = if delta.improved { OK } else { TEXT2 };
             ui.c.text_raw(rect(r.x + 14.0, by, r.w - 28.0, 18.0), &line, 12.5, col, Align::Left, Weight::Semibold);
             by += 20.0;
         }
@@ -626,7 +623,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.c.text_fit_raw(rect(r.x + 14.0, ly, r.w - 28.0, 18.0), &meta, 12.0, MUTED, Align::Left, Weight::Regular);
             ly += 24.0;
             if diff.deviations.is_empty() {
-                ui.c.text(rect(r.x + 14.0, ly, r.w - 28.0, 20.0), "Nenhum desvio relevante em CPU, DPC, PCIe ou Kernel Pool durante os 3 segundos capturados.", 12.5, rgb(0x6bd69b), Align::Left, Weight::Regular);
+                ui.c.text(rect(r.x + 14.0, ly, r.w - 28.0, 20.0), "Nenhum desvio relevante em CPU, DPC, PCIe ou Kernel Pool durante os 3 segundos capturados.", 12.5, OK, Align::Left, Weight::Regular);
                 ly += 24.0;
             } else {
                 for dev in &diff.deviations {
@@ -690,12 +687,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let empty_desc = "Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.";
         let dh = wrap_h(empty_desc, 13.0, Weight::Regular, card_w - 40.0);
         let r = rect(scroll_area.x, y, card_w, measure_empty_card(card_w));
-        ui.card(r);
+        ui.card_hero(r);
         ui.c.text(rect(r.x + 20.0, r.y + 20.0, r.w - 40.0, 24.0), "Diagnóstico determinístico completo do PC", 16.0, TEXT, Align::Left, Weight::Semibold);
         ui.c.text_wrap(rect(r.x + 20.0, r.y + 48.0, r.w - 40.0, dh), empty_desc, 13.0, TEXT2, Weight::Regular);
         let btn_lbl = "Fazer diagnóstico agora";
         let bw = (measure(btn_lbl, 13.5, Weight::Semibold, None).0 + 32.0).max(200.0);
-        if ui.button("diag-empty-go", rect(r.x + 20.0, r.y + 58.0 + dh, bw, 36.0), btn_lbl, true) {
+        if ui.button_prism("diag-empty-go", rect(r.x + 20.0, r.y + 58.0 + dh, bw, 36.0), btn_lbl, true) {
             req_scan_revalidate = true;
         }
     } else {
@@ -779,10 +776,16 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                         let fr_h = wrap_h_raw(&warn_text, 11.5, Weight::Regular, iw - 64.0);
                         let row_h = ft_h + fw_h2 + fr_h + 36.0;
                         let fbox = rect(ix, cy, iw, row_h);
-                        ui.c.round(fbox, 8.0, if sel { CARD2 } else { SIDE });
-                        if sel {
-                            ui.c.round_line(fbox, 8.0, tier_color(f.tier).alpha(0.65), 1.0);
-                        }
+                        let fhover = ui.is_hover(fbox);
+                        ui.c.round(fbox, 8.0, if sel || fhover { CARD2 } else { BG });
+                        let frim = if sel {
+                            tier_color(f.tier).alpha(0.65)
+                        } else if fhover {
+                            BORDER2
+                        } else {
+                            BORDER
+                        };
+                        ui.c.round_line(fbox, 8.0, frim, 1.0);
 
                         if ui.check_box(&format!("fx-{}", f.id), rect(fbox.x + 8.0, fbox.y + 6.0, 26.0, 26.0), &f.title, &mut sel) {
                             if sel {
@@ -794,7 +797,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                         ui.c.text_wrap_raw(rect(fbox.x + 38.0, fbox.y + 8.0, f_title_w, ft_h), &f.title, 13.0, TEXT, Weight::Semibold);
                         let tc = tier_color(f.tier);
                         let t_lbl = f.tier.label();
-                        let t_w = (measure(t_lbl, 11.5, Weight::Semibold, None).0 + 16.0).max(70.0);
+                        let t_w = (measure(t_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
                         pill(ui, fbox.right() - t_w - 10.0, fbox.y + 8.0, t_lbl, tc);
 
                         ui.c.text_wrap_raw(rect(fbox.x + 38.0, fbox.y + 10.0 + ft_h, iw - 48.0, fw_h2), &what_full, 12.0, TEXT2, Weight::Regular);
@@ -898,7 +901,7 @@ fn draw_guide(
     }
 
     for (ok, msg) in &guide.prechecks {
-        let col = if *ok { rgb(0x6bd69b) } else { REC };
+        let col = if *ok { OK } else { REC };
         let prefix = if *ok { "✓" } else { "!" };
         let full = format!("{prefix} {msg}");
         let ph = wrap_h_raw(&full, 12.0, Weight::Regular, iw - 20.0);
@@ -925,7 +928,7 @@ fn draw_guide(
         if let Some(block) = &step.copy_block {
             let bh = wrap_h_raw(block, 11.5, Weight::Regular, iw - 122.0).min(120.0).max(24.0);
             let br = rect(ix + 30.0, *cy, iw - 30.0, bh + 14.0);
-            ui.c.round(br, 6.0, SIDE);
+            ui.c.round(br, 6.0, BG);
             ui.c.round_line(br, 6.0, BORDER, 1.0);
             ui.c.text_wrap_raw(rect(br.x + 10.0, br.y + 7.0, br.w - 96.0, bh), block, 11.5, TEXT2, Weight::Regular);
             if ui.button(&format!("cp-{skey}"), rect(br.right() - 78.0, br.y + 5.0, 72.0, 26.0), "Copiar", false) {
@@ -961,11 +964,15 @@ fn draw_journal_sheet(ui: &mut Ui, app: &mut App) {
     for (i, e) in entries.iter().enumerate() {
         let ry = list_r.y + i as f32 * 64.0;
         let row = rect(list_r.x, ry, list_r.w - 10.0, 58.0);
-        ui.c.round(row, 8.0, CARD2);
+        if ui.is_hover(row) {
+            ui.card_on(row);
+        } else {
+            ui.card(row);
+        }
         let pw = pill(ui, row.x + 10.0, row.y + 10.0, e.tier.label(), tier_color(e.tier));
         ui.c.text_fit_raw(rect(row.x + 18.0 + pw, row.y + 10.0, (row.w - pw - 122.0).max(80.0), 20.0), &e.title, 13.0, TEXT, Align::Left, Weight::Semibold);
-        let sub = if e.needs_reboot { "Reversível · pede reinício" } else { "Reversível na hora" };
-        ui.c.text(rect(row.x + 10.0, row.y + 35.0, row.w - 120.0, 16.0), sub, 11.5, MUTED, Align::Left, Weight::Regular);
+        let (sub, sub_col) = if e.needs_reboot { ("Reversível · pede reinício", WARN) } else { ("Reversível na hora", OK) };
+        ui.c.text(rect(row.x + 10.0, row.y + 35.0, row.w - 120.0, 16.0), sub, 11.5, sub_col, Align::Left, Weight::Regular);
         if ui.button_ex(&format!("ju-{i}"), rect(row.right() - 96.0, row.y + 13.0, 86.0, 32.0), "Desfazer", false, e.reversible && !app.diag.applying) {
             undo_req = Some(e.clone());
         }

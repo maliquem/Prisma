@@ -548,7 +548,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", if own_layout { 28.0 } else { 340.0 });
     let any = !s.folders.is_empty();
     if !own_layout {
-        if ui.button_ex("bk-run", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Fazer agora", true, any) {
+        if ui.button_prism("bk-run", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Fazer agora", any) {
             backup::run_now();
             app.bk.stale();
         }
@@ -605,8 +605,14 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
     ui.begin_scroll("bk-folders", list, s.folders.len() as f32 * 54.0);
     for (i, f) in s.folders.iter().enumerate() {
         let r = rect(list.x, list.y + i as f32 * 54.0, list.w, 52.0);
-        if app.bk.sel == f.id {
+        let sel = app.bk.sel == f.id;
+        if sel {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+            ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         if ui.hit(&format!("bk-f{}", f.id), r) {
             app.bk.sel = f.id;
@@ -622,7 +628,7 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
         } else if f.pending > 0 {
             (tr(&format!("Pendentes: {}", f.pending)).into_owned(), ACCENT)
         } else {
-            (tr("Nada pendente").into_owned(), MUTED)
+            (tr("Nada pendente").into_owned(), OK)
         };
         let sub = if f.is_file { format!("{} · {note}", tr("Arquivo")) } else { note };
         ui.c.text_raw(rect(r.x + 12.0, r.y + 27.0, r.w - 24.0, 18.0), &sub, 12.0, color, Align::Left, Weight::Regular);
@@ -697,14 +703,17 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
         top += 48.0;
     }
     let counts = [f.both + f.local_only + f.remote_only + f.pending, f.both, f.local_only, f.remote_only, f.pending];
+    let tile_cols = [TEXT, OK, VIOLET, WARN, ACCENT];
     let tw = ((w - 4.0 * 8.0) / 5.0).floor();
     for (i, (name, _)) in FILTERS.iter().enumerate() {
         let t = rect(x + i as f32 * (tw + 8.0), top, tw, 72.0);
         let on = app.bk.filter == i;
-        ui.c.round(t, 8.0, if on { CARD2 } else { SIDE });
-        ui.c.round_line(t, 8.0, if on { ACCENT } else { BORDER }, 1.0);
+        let hov = ui.is_hover(t);
+        let tc = tile_cols[i];
+        ui.c.round(t, 10.0, if on || hov { CARD2 } else { BG });
+        ui.c.round_line(t, 10.0, if on { tc.alpha(0.65) } else if hov { BORDER2 } else { BORDER }, 1.0);
         let n = if f.scanned { counts[i].to_string() } else { "–".into() };
-        ui.c.text_raw(rect(t.x, t.y + 8.0, t.w, 24.0), &n, 18.0, TEXT, Align::Center, Weight::Semibold);
+        ui.c.text_raw(rect(t.x, t.y + 8.0, t.w, 24.0), &n, 18.0, if f.scanned && counts[i] > 0 { tc } else { TEXT }, Align::Center, Weight::Semibold);
         ui.c.text_wrap_center(rect(t.x + 2.0, t.y + 33.0, t.w - 4.0, 36.0), name, 12.0, if on { TEXT } else { MUTED }, Weight::Regular);
         if ui.hit(&format!("bk-n{i}"), t) {
             app.bk.filter = i;
@@ -712,7 +721,8 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     }
     if f.scanned && !f.absent && f.skipped.total() > 0 {
         let sr = rect(x, top + 78.0, w, 20.0);
-        ui.c.text_raw(sr, &skipped_text(f.skipped), 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.circle(x + 5.0, top + 88.0, 3.5, WARN);
+        ui.c.text_raw(rect(x + 16.0, top + 78.0, (w - 16.0).max(60.0), 20.0), &skipped_text(f.skipped), 12.0, WARN, Align::Left, Weight::Regular);
         ui.tip(sr, &skipped_tip(f.skipped));
         top += 24.0;
     }
@@ -754,17 +764,19 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
         let row = rect(list.x, list.y + n as f32 * ROW, list.w, ROW - 2.0);
         if ui.is_hover(row) {
             ui.c.round(row, 6.0, CARD2);
+            ui.c.round_line(row, 6.0, BORDER2.alpha(0.55), 1.0);
         }
-        let name_w = row.w - 8.0 - 90.0 - 130.0 - 8.0;
-        ui.c.text_raw(rect(row.x + 8.0, row.y, name_w, row.h), &it.rel, 13.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(row.x + 8.0 + name_w, row.y, 90.0, row.h), &size_text(it.size), 12.0, TEXT2, Align::Right, Weight::Regular);
         let (label, color) = match it.status {
-            Status::Both => ("No PC e no Drive", MUTED),
-            Status::LocalOnly => ("Só no PC", TEXT2),
+            Status::Both => ("No PC e no Drive", OK),
+            Status::LocalOnly => ("Só no PC", VIOLET),
             Status::RemoteOnly => ("Só no Drive", WARN),
             Status::Pending => ("Pendente", ACCENT),
         };
-        ui.c.text_fit(rect(row.right() - 126.0, row.y, 120.0, row.h), label, 12.0, color, Align::Right, Weight::Regular);
+        let pw = (measure(label, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        let name_w = (row.w - 8.0 - 90.0 - pw - 18.0).max(80.0);
+        ui.c.text_raw(rect(row.x + 8.0, row.y, name_w, row.h), &it.rel, 13.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.text_raw(rect(row.x + 8.0 + name_w, row.y, 90.0, row.h), &size_text(it.size), 12.0, TEXT2, Align::Right, Weight::Regular);
+        ui.badge(row.right() - pw - 6.0, row.y + (row.h - 20.0) / 2.0, 20.0, label, color);
         ui.tip(row, &it.rel);
     }
     ui.end_scroll();
@@ -861,7 +873,8 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     ];
     let mut changed = false;
     for (key, label, on) in boxes {
-        changed |= ui.check(key, rect(x, y, w, 30.0), label, on);
+        let fits = measure(label, 13.5, Weight::Regular, None).0 + 50.0 <= w;
+        changed |= if fits { ui.switch(key, rect(x, y, w, 30.0), label, on) } else { ui.check(key, rect(x, y, w, 30.0), label, on) };
         y += 32.0;
     }
     if changed {
@@ -878,7 +891,13 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     ui.c.text(rect(x, y, w, 18.0), "O que é apagado vai para a lixeira do Drive ou do Windows.", 12.0, MUTED, Align::Left, Weight::Regular);
     y += 28.0;
     let mut on = app.bk.ask_limit;
-    if ui.check("bk-lim", rect(x, y, w, 30.0), "Perguntar antes de apagar muitos arquivos", &mut on) {
+    let lim_lbl = "Perguntar antes de apagar muitos arquivos";
+    let lim_hit = if measure(lim_lbl, 13.5, Weight::Regular, None).0 + 50.0 <= w {
+        ui.switch("bk-lim", rect(x, y, w, 30.0), lim_lbl, &mut on)
+    } else {
+        ui.check("bk-lim", rect(x, y, w, 30.0), lim_lbl, &mut on)
+    };
+    if lim_hit {
         backup::set_delete_ask(on);
         app.bk.stale();
         ui.s.needs_redraw = true;
@@ -971,7 +990,13 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         ui.c.text_raw(rect(x + 274.0, y, w - 274.0, 34.0), &backup_tree::count_text(&f.excl), 13.0, TEXT2, Align::Left, Weight::Regular);
         y += 42.0;
         let mut ign_build = f.ignore_build;
-        if ui.check("bk-ign-build", rect(x, y, w, 30.0), "Ignorar pastas de build, dependências e cache", &mut ign_build) {
+        let ign_lbl = "Ignorar pastas de build, dependências e cache";
+        let ign_hit = if measure(ign_lbl, 13.5, Weight::Regular, None).0 + 50.0 <= w {
+            ui.switch("bk-ign-build", rect(x, y, w, 30.0), ign_lbl, &mut ign_build)
+        } else {
+            ui.check("bk-ign-build", rect(x, y, w, 30.0), ign_lbl, &mut ign_build)
+        };
+        if ign_hit {
             backup::set_ignore_build(f.id, ign_build);
             app.bk.stale();
         }
@@ -1043,7 +1068,7 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     let compact = top_h < 222.0;
 
     let top = rect(b.x, b.y, left_w, top_h);
-    ui.card(top);
+    ui.card_hero(top);
     let x = top.x + 20.0;
     let w = top.w - 40.0;
     let link_lbl = "Abrir Google Cloud Console";
@@ -1066,7 +1091,11 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
         ("Desconectada. Entre para o Prisma poder enviar.", TEXT2)
     };
     let text_y = top.y + if compact { 34.0 } else { 38.0 };
-    ui.c.text_wrap(rect(x, text_y, w, 36.0), text, 13.5, color, Weight::Regular);
+    if s.logged_in && !s.login_busy && s.has_client {
+        ui.badge(x, text_y + 4.0, 22.0, "Conectado", OK);
+    } else {
+        ui.c.text_wrap(rect(x, text_y, w, 36.0), text, 13.5, color, Weight::Regular);
+    }
     if let Some(e) = &s.login_error {
         ui.c.text_fit(rect(x, text_y + 36.0, w, 18.0), e, 12.5, WARN, Align::Left, Weight::Regular);
     }
@@ -1172,18 +1201,21 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
             "Medindo a conexão…".into()
         };
         ui.c.text_fit(rect(rx, y, rw, 20.0), &info, 13.0, TEXT, Align::Left, Weight::Semibold);
-        let bar = rect(rx, y + 26.0, rw, 6.0);
-        ui.c.round(bar, 3.0, SIDE);
+        let bar = rect(rx, y + 26.0, rw, 8.0);
+        ui.c.round(bar, 4.0, BG);
+        ui.c.round_line(bar, 4.0, BORDER, 1.0);
         if st.total_steps > 0 {
             let k = (st.step as f32 / st.total_steps as f32).clamp(0.05, 1.0);
-            ui.c.round(rect(bar.x, bar.y, bar.w * k, bar.h), 3.0, ACCENT);
+            let fw = ((bar.w - 2.0) * k).max(0.0);
+            if fw > 1.0 {
+                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT), (0.55, VIOLET), (1.0, OK)]);
+            }
         }
-        y += 40.0;
+        y += 42.0;
     }
     if let Some(rec) = st.recommendation {
         let band = rect(rx, y, rw, 52.0);
-        ui.c.round(band, 8.0, SIDE);
-        ui.c.round_line(band, 8.0, ACCENT, 1.0);
+        ui.card_hero(band);
         let msg = format!("Recomendado: {} arquivos · {} MB ({})", rec.threads, rec.chunk_mb, fmt_rate(rec.bps as u64));
         ui.c.text_wrap(rect(band.x + 12.0, band.y + 8.0, band.w - 196.0, 38.0), &msg, 13.0, TEXT, Weight::Semibold);
         if ui.button("bk-speed-apply", rect(band.right() - 176.0, band.y + 9.0, 164.0, 34.0), "Aplicar recomendação", true) {
@@ -1209,7 +1241,7 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
             } else {
                 fmt_rate(r.bps as u64)
             };
-            let color = if r.errors > 0 { WARN } else if is_rec { ACCENT } else { TEXT2 };
+            let color = if r.errors > 0 { WARN } else if is_rec { OK } else { TEXT2 };
             ui.c.text_raw(rect(row.right() - 186.0, row.y, 180.0, row.h), &right_txt, 12.5, color, Align::Right, if is_rec { Weight::Semibold } else { Weight::Regular });
         }
         ui.end_scroll();
@@ -1219,13 +1251,25 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
 /// Rodapé: o que o motor está fazendo, a velocidade, os erros e o Pausar.
 fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     let p = &s.progress;
-    ui.card(r);
+    ui.card_hero(r);
     let x = r.x + 16.0;
     let w = r.w - 32.0 - 150.0;
     if ui.button("bk-pause", rect(r.right() - 146.0, r.y + 12.0, 130.0, 36.0), if p.paused { "Continuar" } else { "Pausar" }, p.paused) {
         backup::pause(!p.paused);
         app.bk.stale();
     }
+    let (st_lbl, st_col) = if p.paused {
+        ("Pausado", WARN)
+    } else if p.running {
+        ("Enviando", ACCENT)
+    } else if p.problem.is_some() || !p.errors.is_empty() {
+        ("Atenção", WARN)
+    } else if p.last.is_some() {
+        ("Sincronizado", OK)
+    } else {
+        ("Pronto", OK)
+    };
+    let bw = ui.badge(x, r.y + 9.0, 22.0, st_lbl, st_col);
     let head = if p.paused {
         tr("Pausado").into_owned()
     } else if p.running && p.files_total > 0 {
@@ -1238,7 +1282,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
             None => tr("Em espera.").into_owned(),
         }
     };
-    ui.c.text_raw(rect(x, r.y + 10.0, w, 20.0), &head, 14.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit_raw(rect(x + bw + 8.0, r.y + 10.0, (w - bw - 8.0).max(80.0), 20.0), &head, 14.0, TEXT, Align::Left, Weight::Semibold);
 
     let mut line = Vec::new();
     if p.running && p.bytes_total > 0 {
@@ -1278,11 +1322,20 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
         ui.tip(lr, &tip.join("\n"));
     }
 
-    let bar = rect(x, r.y + 78.0, r.w - 32.0, 6.0);
-    ui.c.round(bar, 3.0, SIDE);
+    let bar = rect(x, r.y + 76.0, r.w - 32.0, 8.0);
+    ui.c.round(bar, 4.0, BG);
+    ui.c.round_line(bar, 4.0, BORDER, 1.0);
     if p.running && p.bytes_total > 0 {
         let k = (p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0) as f32;
-        ui.c.round(rect(bar.x, bar.y, bar.w * k, bar.h), 3.0, if p.paused { MUTED } else { ACCENT });
+        let fw = ((bar.w - 2.0) * k).max(0.0);
+        if fw > 1.0 {
+            let rad = 3.0f32.min(fw / 2.0);
+            if p.paused {
+                ui.c.round(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, WARN);
+            } else {
+                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, &[(0.0, ACCENT), (0.55, VIOLET), (1.0, OK)]);
+            }
+        }
     }
 }
 
