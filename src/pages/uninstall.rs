@@ -62,6 +62,10 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         let r = rect(list.x, y, list.w, 44.0);
         if p.on {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         let mut on = p.on;
         if ui.check(&format!("u{i}"), rect(r.x + 8.0, y, r.w - 16.0, 44.0), "", &mut on) {
@@ -94,7 +98,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     let label = if n == 1 { "Desinstalar 1".to_string() } else { format!("Desinstalar {n}") };
     let ok = n > 0 && app.elevated;
-    if ui.button_ex("un-go", rect(f.right() - 216.0, f.y + 16.0, 200.0, 44.0), &label, true, ok) {
+    if ui.button_prism("un-go", rect(f.right() - 216.0, f.y + 16.0, 200.0, 44.0), &label, ok) {
         let names: Vec<&str> = app.programs.iter().filter(|p| p.on).map(|p| p.name.as_str()).collect();
         let mut body = names.iter().take(6).copied().collect::<Vec<_>>().join(", ");
         if names.len() > 6 {
@@ -171,16 +175,22 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
         let r = rect(list.x, y, list.w, 44.0);
         if it.on {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, WARN.alpha(0.38), 1.0);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         ui.check(&format!("l{i}"), rect(r.x + 8.0, y, 30.0, 44.0), "", &mut it.on);
-        let kind = match it.kind {
-            LeftKind::Folder => "Pasta",
-            LeftKind::File => "Arquivo",
-            LeftKind::Registry(..) => "Registro",
+        let (kind, kind_col) = match it.kind {
+            LeftKind::Folder => ("Pasta", ACCENT),
+            LeftKind::File => ("Arquivo", VIOLET),
+            LeftKind::Registry(..) => ("Registro", WARN),
         };
-        let sub = if it.size > 0 { format!("{kind} · {} · {}", fmt_mem(it.size), it.program) } else { format!("{kind} · {}", it.program) };
-        ui.c.text(rect(r.x + 44.0, y + 3.0, r.w - 56.0, 20.0), &it.label, 13.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text(rect(r.x + 44.0, y + 23.0, r.w - 56.0, 18.0), &sub, 12.0, MUTED, Align::Left, Weight::Regular);
+        let kw = (measure(kind, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        let sub = if it.size > 0 { format!("{} · {}", fmt_mem(it.size), it.program) } else { it.program.clone() };
+        ui.c.text(rect(r.x + 44.0, y + 3.0, (r.w - 64.0 - kw).max(80.0), 20.0), &it.label, 13.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.text(rect(r.x + 44.0, y + 23.0, (r.w - 64.0 - kw).max(80.0), 18.0), &sub, 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.badge(r.right() - kw - 10.0, y + 12.0, 20.0, kind, kind_col);
     }
     ui.end_scroll();
 
@@ -190,7 +200,7 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
     ui.c.text(rect(f.x + 16.0, f.y + 16.0, f.w - 460.0, 44.0), note, 13.0, TEXT2, Align::Left, Weight::Regular);
     let keep = if left.is_empty() { "Fechar" } else { "Manter tudo" };
     let close = ui.button("left-no", rect(f.right() - 400.0, f.y + 16.0, 160.0, 44.0), keep, false);
-    if ui.button_ex("left-go", rect(f.right() - 232.0, f.y + 16.0, 216.0, 44.0), &format!("Limpar {n} selecionados"), true, n > 0) {
+    if ui.button_prism("left-go", rect(f.right() - 232.0, f.y + 16.0, 216.0, 44.0), &format!("Limpar {n} selecionados"), n > 0) {
         ui.ask("left-go", "Limpar os restos selecionados?", "Pastas e arquivos vão para a Lixeira. As chaves do registro são apagadas depois de um backup.");
     }
     let clean = ui.answered("left-go");

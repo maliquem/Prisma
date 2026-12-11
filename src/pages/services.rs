@@ -73,8 +73,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let y = list.y + row as f32 * 34.0;
         let s = &app.services[i];
         let r = rect(list.x, y, list.w, 34.0);
-        if app.svc_sel.as_deref() == Some(s.name.as_str()) {
-            ui.c.round(r, 6.0, CARD2);
+        let sel = app.svc_sel.as_deref() == Some(s.name.as_str());
+        if sel {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         if ui.hit(&format!("s{i}"), r) {
             pick = Some(s.name.clone());
@@ -83,9 +88,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             pick = Some(s.name.clone());
             right = Some((s.name.clone(), s.display.clone(), s.running));
         }
-        ui.c.circle(r.x + 16.0, y + 17.0, 4.0, if s.running { ACCENT } else { BORDER2 });
-        ui.c.text(rect(r.x + 30.0, y, r.w - 130.0, 34.0), &s.display, 14.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text(rect(r.right() - 100.0, y, 92.0, 34.0), s.start_name(), 12.0, MUTED, Align::Right, Weight::Regular);
+        ui.c.circle(r.x + 16.0, y + 17.0, 4.0, if s.running { OK } else { MUTED.alpha(0.55) });
+        let start_lbl = s.start_name();
+        let start_col = if start_lbl.starts_with("Auto") { ACCENT } else { MUTED };
+        let pw = (measure(start_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        ui.c.text(rect(r.x + 30.0, y, (r.w - 46.0 - pw).max(60.0), 34.0), &s.display, 14.0, TEXT, Align::Left, Weight::Regular);
+        ui.badge(r.right() - pw - 8.0, y + 7.0, 20.0, start_lbl, start_col);
     }
     ui.end_scroll();
     if let Some(n) = pick {
@@ -128,11 +136,24 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     };
     let Some(s) = app.services.iter().find(|s| s.name == name).cloned() else { return };
     ui.c.text_wrap(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 44.0), &s.display, 15.0, TEXT, Weight::Semibold);
-    let state = if s.running { format!("Rodando · PID {}", s.pid) } else { "Parado".to_string() };
-    ui.c.text(rect(r.x + 16.0, r.y + 58.0, r.w - 32.0, 20.0), &format!("{state} · {}", s.start_name()), 13.0, ACCENT, Align::Left, Weight::Regular);
+    let mut bx = r.x + 16.0;
+    let by_pill = r.y + 58.0;
+    bx += ui.badge(bx, by_pill, 22.0, if s.running { "Rodando" } else { "Parado" }, if s.running { OK } else { MUTED }) + 6.0;
+    let st_name = s.start_name();
+    let sw = (measure(st_name, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    if bx + sw <= r.right() - 16.0 {
+        bx += ui.badge(bx, by_pill, 22.0, st_name, ACCENT) + 6.0;
+    }
+    if s.running {
+        let pid_s = format!("PID {}", s.pid);
+        let pw = (measure_raw(&pid_s, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx + pw <= r.right() - 16.0 {
+            ui.badge_raw(bx, by_pill, 22.0, &pid_s, VIOLET);
+        }
+    }
     let (desc, bin) = app.svc_info.clone();
     let text = if desc.is_empty() { "O serviço não traz descrição.".to_string() } else { desc };
-    ui.c.text_wrap(rect(r.x + 16.0, r.y + 86.0, r.w - 32.0, 190.0), &text, 13.0, TEXT2, Weight::Regular);
+    ui.c.text_wrap(rect(r.x + 16.0, r.y + 90.0, r.w - 32.0, 186.0), &text, 13.0, TEXT2, Weight::Regular);
     ui.label(rect(r.x + 16.0, r.y + 284.0, r.w - 32.0, 18.0), "Executável", MUTED);
     ui.c.text_wrap(rect(r.x + 16.0, r.y + 304.0, r.w - 32.0, 70.0), &bin, 12.0, TEXT2, Weight::Regular);
 

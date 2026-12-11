@@ -29,21 +29,27 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     for (i, it) in app.boot_items.iter().enumerate() {
         let y = list.y + i as f32 * 52.0;
         let r = rect(list.x, y, list.w, 50.0);
-        if app.boot_sel == Some(i) {
+        let sel = app.boot_sel == Some(i);
+        if sel {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
-        if ui.hit(&format!("bi{i}"), rect(r.x, y, r.w - 120.0, r.h)) {
+        if ui.hit(&format!("bi{i}"), rect(r.x, y, r.w - 144.0, r.h)) {
             pick = Some(i);
         }
         if y - ui.scroll_y() + 50.0 >= list.y && y - ui.scroll_y() <= list.bottom() {
             ui.file_icon(&it.path, &it.name, rect(r.x + 10.0, y + 13.0, 24.0, 24.0));
         }
-        let tw = r.w - 170.0;
+        let tw = (r.w - 196.0).max(60.0);
         ui.c.text(rect(r.x + 44.0, y + 6.0, tw, 20.0), &it.name, 14.0, TEXT, Align::Left, Weight::Regular);
         ui.c.text(rect(r.x + 44.0, y + 26.0, tw, 18.0), it.source.label(), 12.0, MUTED, Align::Left, Weight::Regular);
-        let b = rect(r.right() - 112.0, y + 9.0, 104.0, 32.0);
+        let sw = rect(r.right() - 140.0, y + 9.0, 132.0, 32.0);
         let label = if it.enabled { "Ativado" } else { "Desativado" };
-        if ui.button(&format!("bt{i}"), b, label, it.enabled) {
+        let mut on = it.enabled;
+        if ui.switch(&format!("bt{i}"), sw, label, &mut on) {
             toggle = Some(i);
         }
     }
@@ -70,13 +76,40 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     };
     let Some(it) = app.boot_items.get(i).cloned() else { return };
     ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), &it.name);
-    let mut y = r.y + 44.0;
+    let mut y = r.y + 42.0;
+    let st_lbl = if it.enabled { "Ativado" } else { "Desativado" };
+    let st_col = if it.enabled { OK } else { MUTED };
+    let bw = ui.badge(r.x + 16.0, y, 22.0, st_lbl, st_col);
+    let src = it.source.label();
+    let src_w = (measure(src, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    if r.x + 16.0 + bw + 6.0 + src_w <= r.right() - 16.0 {
+        ui.badge(r.x + 16.0 + bw + 6.0, y, 22.0, src, ACCENT);
+        y += 32.0;
+    } else {
+        y += 28.0;
+        if src_w <= r.w - 32.0 {
+            ui.badge(r.x + 16.0, y, 22.0, src, ACCENT);
+            y += 30.0;
+        } else {
+            ui.c.text_wrap(rect(r.x + 16.0, y, r.w - 32.0, 32.0), src, 12.0, ACCENT, Weight::Semibold);
+            y += 36.0;
+        }
+    }
     ui.label(rect(r.x + 16.0, y, r.w - 32.0, 18.0), "Assinatura", MUTED);
     let sig = app.boot_sig.clone().unwrap_or_default();
-    ui.c.text_wrap(rect(r.x + 16.0, y + 20.0, r.w - 32.0, 40.0), &sig, 13.0, TEXT, Weight::Regular);
+    let sig_col = if sig.starts_with("Assinado por") {
+        OK
+    } else if sig.contains("inválida") {
+        REC
+    } else if !sig.is_empty() {
+        WARN
+    } else {
+        TEXT
+    };
+    ui.c.text_wrap(rect(r.x + 16.0, y + 20.0, r.w - 32.0, 40.0), &sig, 13.0, sig_col, Weight::Regular);
     y += 66.0;
     ui.label(rect(r.x + 16.0, y, r.w - 32.0, 18.0), "Comando", MUTED);
-    ui.c.text_wrap(rect(r.x + 16.0, y + 20.0, r.w - 32.0, 120.0), &it.command, 12.0, TEXT2, Weight::Regular);
+    ui.c.text_wrap(rect(r.x + 16.0, y + 20.0, r.w - 32.0, (r.bottom() - 72.0 - (y + 20.0)).max(40.0)), &it.command, 12.0, TEXT2, Weight::Regular);
 
     let b = rect(r.x + 16.0, r.bottom() - 56.0, r.w - 32.0, 44.0);
     if ui.button("boot-rm", b, "Remover da inicialização", false) {

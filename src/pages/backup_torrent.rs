@@ -533,6 +533,11 @@ fn draw_torrent_list(ui: &mut Ui, d: &mut State, s: &Snapshot, l: Rect) {
         let r = rect(list.x, list.y + i as f32 * 56.0, list.w, 52.0);
         if d.sel_hash == row.hash {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+            ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         if ui.hit(&format!("bkt-t{}", i), r) {
             d.sel_hash = row.hash.clone();
@@ -612,10 +617,12 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
         ui.tip(rect(x, y, w, 18.0), &full_stat);
         y += 24.0;
     }
-    let bar = rect(x, y, w, 6.0);
-    ui.c.round(bar, 3.0, LINE);
+    let bar = rect(x, y, w, 8.0);
+    ui.c.round(bar, 4.0, BG);
+    ui.c.round_line(bar, 4.0, BORDER, 1.0);
     if pct > 0.0 {
-        ui.c.round(rect(bar.x, bar.y, (bar.w * pct).max(6.0), bar.h), 3.0, ACCENT);
+        let fw = ((bar.w - 2.0) * pct).max(4.0).min(bar.w - 2.0);
+        ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT), (0.55, VIOLET), (1.0, OK)]);
     }
     y += 16.0;
     if active {
@@ -659,7 +666,7 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
         }
     } else {
         let can_start = logged_in && !s.running && !fetching && qbt_info.is_some() && j.done_files < j.total_files;
-        if ui.button_ex("bkt-start", place(116.0), "Iniciar", true, can_start) {
+        if ui.button_prism("bkt-start", place(116.0), "Iniciar", can_start) {
             match torrent::start_job(&j.hash) {
                 Ok(()) => app.bk.torrent.stale(),
                 Err(e) => app.toast.info(&tr(&e)),
@@ -749,10 +756,10 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
         }
         let (st_txt, st_col) = match it.state {
             ItemState::Queued => ("Na fila", MUTED),
-            ItemState::Downloading => ("Baixando", TEXT),
+            ItemState::Downloading => ("Baixando", VIOLET),
             ItemState::Uploading => ("Enviando", ACCENT),
-            ItemState::Done => ("No Drive", ACCENT),
-            ItemState::Failed => ("Erro", WARN),
+            ItemState::Done => ("No Drive", OK),
+            ItemState::Failed => ("Erro", REC),
         };
         ui.c.text_raw(rect(row.x + 12.0, row.y, row.w - 196.0, row.h), &it.rel, 12.5, TEXT2, Align::Left, Weight::Regular);
         ui.c.text_raw(rect(row.right() - 180.0, row.y, 82.0, row.h), &size_text(it.size), 12.0, MUTED, Align::Right, Weight::Regular);

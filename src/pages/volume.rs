@@ -47,7 +47,16 @@ pub fn slide_pinned(app: &mut App, exe: &str, path: &str, v: f32) {
 
 fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inputs: &[audio::Device]) {
     flush_save(app);
-    ui.title(rect(t.x + 16.0, t.y + 12.0, 300.0, 22.0), "Programas");
+    let title_w = measure("Programas", 15.0, Weight::Semibold, None).0;
+    ui.title(rect(t.x + 16.0, t.y + 12.0, (title_w + 8.0).min(t.w - 160.0), 22.0), "Programas");
+    if !app.cfg.eq_devs.is_empty() || !app.cfg.eq_apps.is_empty() {
+        let eq_lbl = format!("EQ · {}", crate::i18n::tr("Ativo"));
+        let eq_w = (measure_raw(&eq_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        let eq_x = t.x + 16.0 + title_w + 10.0;
+        if eq_x + eq_w <= t.right() - 134.0 {
+            ui.badge_raw(eq_x, t.y + 12.0, 21.0, &eq_lbl, VIOLET);
+        }
+    }
     picker::add_button(ui, app, rect(t.right() - 124.0, t.y + 8.0, 108.0, 32.0), Target::Sound);
 
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -75,40 +84,79 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         ui.c.text(rect(t.x + 24.0, t.y + 48.0, t.w - 48.0, 24.0), "Nenhum programa com som agora.", 14.0, MUTED, Align::Left, Weight::Regular);
     }
     let list = rect(t.x + 8.0, t.y + 46.0, t.w - 16.0, t.h - 54.0);
-    let row_h = 98.0;
+    let row_h = 104.0;
     ui.begin_scroll("snd", list, rows.len() as f32 * row_h);
     let mut remove = None;
     let mut changed = None;
     let mut pin = None;
     for (i, r) in rows.iter().enumerate() {
         let y = list.y + i as f32 * row_h;
+        let row_r = rect(list.x, y, list.w, row_h - 6.0);
         let focused = r.exe.eq_ignore_ascii_case(&app.fg_exe);
+        let row_hover = ui.is_hover(row_r);
         if focused {
-            ui.c.round(rect(list.x, y, list.w, row_h - 4.0), 8.0, CARD2);
+            ui.card_on(row_r);
+        } else if row_hover {
+            ui.c.round(row_r, 10.0, CARD2);
+            ui.c.round_line(row_r, 10.0, BORDER2, 1.0);
+        } else {
+            ui.c.round(row_r, 10.0, BG.lerp(CARD, 0.55));
+            ui.c.round_line(row_r, 10.0, LINE, 1.0);
         }
-        ui.file_icon(&r.path, &r.name, rect(list.x + 12.0, y + 12.0, 26.0, 26.0));
+        ui.file_icon(&r.path, &r.name, rect(list.x + 12.0, y + 13.0, 26.0, 26.0));
         let running = !r.idx.is_empty();
         let muted = running && r.idx.iter().all(|i| app.sessions[*i].muted);
         let active = r.idx.iter().any(|i| app.sessions[*i].active);
-        let state = if !running {
-            "Sem som agora"
-        } else if focused {
-            "Em foco"
+        let (state, state_col) = if !running {
+            (if r.pinned { "Fixo, fechado" } else { "Sem som agora" }, MUTED)
         } else if muted {
-            "Silenciado"
+            ("Mudo", REC)
+        } else if focused {
+            ("Em foco", ACCENT)
         } else if active {
-            "Tocando"
+            ("Tocando", OK)
         } else {
-            "Parado"
+            ("Parado", MUTED)
         };
-        ui.c.text(rect(list.x + 48.0, y + 6.0, 184.0, 20.0), &r.name, 14.0, TEXT, Align::Left, Weight::Regular);
-        let state = if r.pinned && !running { "Fixo, fechado" } else { state };
-        ui.c.text(rect(list.x + 48.0, y + 27.0, 184.0, 18.0), state, 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(
+            rect(list.x + 48.0, y + 7.0, 184.0, 20.0),
+            &r.name,
+            14.0,
+            if running { TEXT } else { TEXT2 },
+            Align::Left,
+            if running || focused { Weight::Semibold } else { Weight::Regular },
+        );
+        let saved = app.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(&r.exe)).cloned().unwrap_or_default();
+        let has_eq = app.cfg.eq_apps.iter().any(|e| e.0.eq_ignore_ascii_case(&r.exe));
+        let badge_max = list.x + 232.0;
+        let mut bx = list.x + 48.0;
+        let sbw = (measure(state, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        if bx + sbw <= badge_max {
+            bx += ui.badge(bx, y + 29.0, 20.0, state, state_col) + 5.0;
+        } else {
+            ui.c.text_fit(rect(bx, y + 29.0, 184.0, 20.0), state, 12.0, state_col, Align::Left, Weight::Semibold);
+            bx = badge_max;
+        }
+        if has_eq {
+            let ew = (measure_raw("EQ", 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + ew <= badge_max {
+                bx += ui.badge_raw(bx, y + 29.0, 20.0, "EQ", VIOLET) + 5.0;
+            }
+        }
+        if running && saved.output.is_empty() && !focused && !muted {
+            let dw = (measure("Padrão", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            if bx + dw <= badge_max {
+                ui.badge(bx, y + 29.0, 20.0, "Padrão", ACCENT);
+            }
+        }
         // Fixar: fica na lista fechado e guarda volume, saída e entrada.
-        let pb = rect(list.x + 236.0, y + 12.0, 28.0, 28.0);
+        let pb = rect(list.x + 236.0, y + 13.0, 28.0, 28.0);
         let pin_hover = ui.is_hover(pb);
         if pin_hover || r.pinned {
-            ui.c.round(pb, 6.0, if r.pinned { CARD } else { BORDER });
+            ui.c.round(pb, 7.0, if r.pinned { ACCENT.alpha(0.16) } else { BORDER });
+            if r.pinned {
+                ui.c.round_line(pb, 7.0, ACCENT.alpha(0.45), 1.0);
+            }
         }
         ui.c.icon(pb.x + 4.0, pb.y + 4.0, 20.0, &PIN, if r.pinned { ACCENT } else { MUTED });
         if ui.hit(&format!("sp{}", r.exe), pb) {
@@ -119,7 +167,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         let kept = app.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(&r.exe)).map_or(-1, |a| a.volume);
         if running || (r.pinned && kept >= 0) {
             let mut v = if running { app.sessions[r.idx[0]].volume } else { kept as f32 / 100.0 };
-            if ui.slider(&format!("s{}", r.exe), rect(sx, y + 14.0, sw, 24.0), &mut v) {
+            if ui.slider(&format!("s{}", r.exe), rect(sx, y + 15.0, sw, 24.0), &mut v) {
                 for j in &r.idx {
                     app.sessions[*j].set_volume(v);
                     app.sessions[*j].volume = v;
@@ -129,14 +177,16 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
                 }
             }
             let t = format!("{:.0}%", v * 100.0);
-            ui.c.text(rect(sx + sw + 8.0, y, 48.0, 52.0), &t, 14.0, TEXT, Align::Right, Weight::Regular);
+            let pct_col = if muted { REC } else if focused || v >= 0.85 { ACCENT } else { TEXT };
+            ui.c.text_raw(rect(sx + sw + 8.0, y + 1.0, 48.0, 52.0), &t, 14.0, pct_col, Align::Right, Weight::Semibold);
         }
         if running {
-            let b = rect(list.right() - 58.0, y + 4.0, 44.0, 44.0);
-            ui.c.round(b, 8.0, if muted { WARN } else { CARD });
-            ui.c.round_line(b, 8.0, BORDER, 1.0);
-            let ic = if muted { rgb(0x1f1508) } else { TEXT };
-            ui.c.icon(b.x + 12.0, b.y + 12.0, 20.0, &[&[(4., 9.), (4., 15.), (8., 15.), (13., 19.), (13., 5.), (8., 9.), (4., 9.)], &[(17., 9.5), (21., 14.5)], &[(21., 9.5), (17., 14.5)]], ic);
+            let b = rect(list.right() - 58.0, y + 6.0, 44.0, 42.0);
+            let mhov = ui.is_hover(b);
+            ui.c.round(b, 9.0, if muted { REC.alpha(0.20) } else if mhov { CARD2 } else { CARD });
+            ui.c.round_line(b, 9.0, if muted { REC.alpha(0.65) } else if mhov { BORDER2 } else { BORDER }, 1.0);
+            let ic = if muted { REC } else { TEXT };
+            ui.c.icon(b.x + 12.0, b.y + 11.0, 20.0, &[&[(4., 9.), (4., 15.), (8., 15.), (13., 19.), (13., 5.), (8., 9.), (4., 9.)], &[(17., 9.5), (21., 14.5)], &[(21., 9.5), (17., 14.5)]], ic);
             if ui.hit(&format!("m{}", r.exe), b) {
                 for j in &r.idx {
                     app.sessions[*j].set_mute(!muted);
@@ -144,9 +194,8 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
                 }
             }
         }
-        let saved = app.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(&r.exe)).cloned().unwrap_or_default();
         let fw = (list.w - 200.0) / 2.0;
-        let fy = y + 54.0;
+        let fy = y + 56.0;
         ui.c.text(rect(list.x + 12.0, fy, 44.0, 34.0), "Saída", 12.0, MUTED, Align::Left, Weight::Regular);
         if let Some(id) = device_select(ui, &format!("o{}", r.exe), rect(list.x + 56.0, fy, fw, 34.0), outputs, &saved.output) {
             changed = Some((r.exe.clone(), r.path.clone(), false, id));
@@ -158,10 +207,11 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         }
         if r.saved {
             let b = rect(list.right() - 46.0, fy + 5.0, 24.0, 24.0);
-            if ui.is_hover(b) {
-                ui.c.round(b, 6.0, BORDER);
+            let xhov = ui.is_hover(b);
+            if xhov {
+                ui.c.round(b, 6.0, REC.alpha(0.18));
             }
-            ui.c.icon(b.x + 4.0, b.y + 4.0, 16.0, &[&[(6., 6.), (18., 18.)], &[(18., 6.), (6., 18.)]], MUTED);
+            ui.c.icon(b.x + 4.0, b.y + 4.0, 16.0, &[&[(6., 6.), (18., 18.)], &[(18., 6.), (6., 18.)]], if xhov { REC } else { MUTED });
             if ui.hit(&format!("sx{}", r.exe), b) {
                 remove = Some(r.exe.clone());
             }
@@ -232,7 +282,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let top = 132.0;
     let cw = (w - 24.0) / 3.0;
     let r0 = rect(x, top, cw, 132.0);
-    ui.card_on(r0);
+    ui.card_hero(r0);
     ui.label(rect(r0.x + 16.0, r0.y + 10.0, r0.w - 32.0, 18.0), "Modificador (pode combinar dois)", TEXT2);
     let keys = [("Ctrl", MOD_CTRL), ("Shift", MOD_SHIFT), ("Alt", MOD_ALT)];
     let bw = (r0.w - 48.0) / 3.0;
@@ -256,7 +306,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     let names: Vec<&str> = keys.iter().filter(|k| mods & k.1 != 0).map(|k| k.0).collect();
     let now = format!("Agora: {} + tecla de volume ou mudo", names.join(" + "));
-    ui.label(rect(r0.x + 16.0, r0.y + 90.0, r0.w - 32.0, 20.0), &now, TEXT2);
+    ui.c.text_fit(rect(r0.x + 16.0, r0.y + 90.0, r0.w - 32.0, 20.0), &now, 13.0, TEXT2, Align::Left, Weight::Regular);
     if let Some(e) = app.hk_errors.iter().find(|e| ["Aumentar volume: ", "Diminuir volume: ", "Mudo: "].iter().any(|p| e.starts_with(p))) {
         ui.c.text_fit(rect(r0.x + 16.0, r0.y + 110.0, r0.w - 32.0, 16.0), &crate::app::hk_in_use_msg(e), 11.5, WARN, Align::Left, Weight::Regular);
     }
@@ -265,14 +315,31 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.card(r1);
     ui.label(rect(r1.x + 16.0, r1.y + 10.0, r1.w - 32.0, 18.0), "Passo", TEXT2);
     let mut osd = app.cfg.vol_osd;
-    if ui.check("osd", rect(r1.x + 16.0, r1.y + 84.0, r1.w - 32.0, 40.0), "Mostrar aviso na tela", &mut osd) {
+    let osd_r = rect(r1.x + 14.0, r1.y + 84.0, r1.w - 28.0, 38.0);
+    let osd_fits = measure("Mostrar aviso na tela", 13.5, Weight::Regular, None).0 + 48.0 <= osd_r.w;
+    if if osd_fits { ui.switch("osd", osd_r, "Mostrar aviso na tela", &mut osd) } else { ui.check("osd", osd_r, "Mostrar aviso na tela", &mut osd) } {
         app.cfg.vol_osd = osd;
         app.cfg.save();
     }
 
     let r2 = rect(r1.right() + 12.0, top, cw, 132.0);
-    ui.card(r2);
-    ui.label(rect(r2.x + 16.0, r2.y + 10.0, r2.w - 32.0, 18.0), "Manter o som acordado", TEXT2);
+    if app.cfg.snd_keep != 0 {
+        ui.card_on(r2);
+    } else {
+        ui.card(r2);
+    }
+    let keep_bw = if app.cfg.snd_keep != 0 { (measure("Ativo", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0) } else { 0.0 };
+    ui.c.text_fit(
+        rect(r2.x + 16.0, r2.y + 10.0, r2.w - 32.0 - if keep_bw > 0.0 { keep_bw + 8.0 } else { 0.0 }, 18.0),
+        "Manter o som acordado",
+        13.0,
+        TEXT2,
+        Align::Left,
+        Weight::Regular,
+    );
+    if keep_bw > 0.0 {
+        ui.badge(r2.right() - 16.0 - keep_bw, r2.y + 8.0, 20.0, "Ativo", OK);
+    }
     let hint = "Evita o corte no começo do som em HDMI e Dolby. Para sozinho depois de 10 minutos sem uso.";
     ui.c.text_wrap(rect(r2.x + 16.0, r2.y + 78.0, r2.w - 32.0, 48.0), hint, 12.0, MUTED, Weight::Regular);
 
@@ -298,6 +365,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut selects = Vec::new();
     for i in 0..n {
         let ry = k.y + 46.0 + i as f32 * 88.0;
+        let row_r = rect(k.x + 12.0, ry - 3.0, k.w - 24.0, 85.0);
+        if ui.is_hover(row_r) {
+            ui.c.round(row_r, 9.0, CARD2);
+            ui.c.round_line(row_r, 9.0, BORDER2, 1.0);
+        } else {
+            ui.c.round(row_r, 9.0, BG.lerp(CARD, 0.55));
+            ui.c.round_line(row_r, 9.0, LINE, 1.0);
+        }
         let mut hk = app.cfg.snd_keys[i].key;
         if ui.hotkey(&format!("snd-k{i}"), rect(k.x + 16.0, ry, fw, 36.0), &mut hk) {
             app.cfg.snd_keys[i].key = hk;
@@ -307,13 +382,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.c.text(rect(ox, ry, 60.0, 36.0), "Saída", 12.0, MUTED, Align::Left, Weight::Regular);
         let ix = ox + 64.0 + dw + 12.0;
         ui.c.text(rect(ix, ry, 60.0, 36.0), "Entrada", 12.0, MUTED, Align::Left, Weight::Regular);
-        ui.c.text(rect(ox, ry + 44.0, 60.0, 36.0), "EQ", 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text(rect(ox, ry + 44.0, 60.0, 36.0), "EQ", 12.0, if app.cfg.snd_keys[i].eq.is_empty() { MUTED } else { VIOLET }, Align::Left, if app.cfg.snd_keys[i].eq.is_empty() { Weight::Regular } else { Weight::Semibold });
         selects.push((i, rect(ox + 64.0, ry, dw, 36.0), rect(ix + 64.0, ry, dw, 36.0), rect(ox + 64.0, ry + 44.0, dw, 36.0)));
         let b = rect(k.right() - 44.0, ry + 6.0, 24.0, 24.0);
-        if ui.is_hover(b) {
-            ui.c.round(b, 6.0, BORDER);
+        let xhov = ui.is_hover(b);
+        if xhov {
+            ui.c.round(b, 6.0, REC.alpha(0.18));
         }
-        ui.c.icon(b.x + 4.0, b.y + 4.0, 16.0, &[&[(6., 6.), (18., 18.)], &[(18., 6.), (6., 18.)]], MUTED);
+        ui.c.icon(b.x + 4.0, b.y + 4.0, 16.0, &[&[(6., 6.), (18., 18.)], &[(18., 6.), (6., 18.)]], if xhov { REC } else { MUTED });
         if ui.hit(&format!("snd-kx{i}"), b) {
             drop = Some(i);
         }

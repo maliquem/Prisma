@@ -31,17 +31,28 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     defaults_button(ui, app, a.right() - 124.0, Defaults::Settings, "Volta os atalhos de Otimizar, Fechar à força, Reiniciar o Explorer e Mostrar ou esconder o Prisma, o idioma, o tempo dos avisos e a busca de atualização ao padrão.");
     let top = 88.0;
     let r0 = rect(x, top, w, 150.0);
-    ui.card(r0);
-    let (mode, hint) = if app.installed {
-        ("Versão instalada", "Em Arquivos de Programas, com atalho e entrada para desinstalar.")
+    ui.card_hero(r0);
+    let (mode, hint, mode_badge, mode_col) = if app.installed {
+        ("Versão instalada", "Em Arquivos de Programas, com atalho e entrada para desinstalar.", "Instalado", OK)
     } else {
-        ("Versão portátil", "Roda de qualquer pasta. As configurações ficam ao lado do programa, em PrismaData.")
+        ("Versão portátil", "Roda de qualquer pasta. As configurações ficam ao lado do programa, em PrismaData.", "Portátil", ACCENT)
     };
-    ui.c.text(rect(r0.x + 16.0, r0.y + 8.0, r0.w - 32.0, 26.0), mode, 15.0, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text(rect(r0.x + 16.0, r0.y + 34.0, r0.w - 32.0, 20.0), hint, 13.0, MUTED, Align::Left, Weight::Regular);
+    let mbw = (measure(mode_badge, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    let abw = if app.elevated { (measure("Admin", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0) } else { 0.0 };
+    let badges_w = mbw + if abw > 0.0 { abw + 6.0 } else { 0.0 } + 12.0;
+    ui.c.text_fit(rect(r0.x + 16.0, r0.y + 8.0, (r0.w - 32.0 - badges_w).max(120.0), 26.0), mode, 15.0, TEXT, Align::Left, Weight::Semibold);
+    let mut brx = r0.right() - 16.0;
+    if app.elevated {
+        brx -= abw;
+        ui.badge(brx, r0.y + 10.0, 22.0, "Admin", OK);
+        brx -= 6.0;
+    }
+    brx -= mbw;
+    ui.badge(brx, r0.y + 10.0, 22.0, mode_badge, mode_col);
+    ui.c.text_fit(rect(r0.x + 16.0, r0.y + 34.0, r0.w - 32.0, 20.0), hint, 13.0, MUTED, Align::Left, Weight::Regular);
     if app.installed {
         let mut on = app.autostart;
-        if ui.check("auto", rect(r0.x + 16.0, r0.y + 58.0, 330.0, 44.0), "Iniciar com o Windows", &mut on) && crate::startup::set_enabled(on, app.cfg.always_admin) {
+        if ui.switch("auto", rect(r0.x + 16.0, r0.y + 58.0, 330.0, 44.0), "Iniciar com o Windows", &mut on) && crate::startup::set_enabled(on, app.cfg.always_admin) {
             app.autostart = on;
         }
         admin_check(ui, app, rect(r0.x + 356.0, r0.y + 58.0, r0.w - 372.0, 44.0));
@@ -52,14 +63,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let mut on = app.cfg.explorer_menu;
         let chk_r = rect(r0.x + mx, r0.y + 100.0, r0.w - mx - 16.0, 44.0);
         let label = "Menu do Prisma no botão direito do Explorer";
-        if ui.check("explorer-menu", chk_r, label, &mut on) {
+        if ui.switch("explorer-menu", chk_r, label, &mut on) {
             app.set_explorer_menu(on);
         }
         ui.tip(chk_r, "Adiciona Pesquisar, Espaço em disco, Compartilhar no Prisma e Subir para o Drive ao botão direito do Explorer.");
     } else {
         let t = "Instalar libera o início com o Windows e a troca do Gerenciador de Tarefas.";
-        ui.c.text(rect(r0.x + 16.0, r0.y + 62.0, r0.w - 32.0, 22.0), t, 13.0, TEXT2, Align::Left, Weight::Regular);
-        if ui.button("install", rect(r0.x + 16.0, r0.y + 94.0, 200.0, 44.0), "Instalar no PC", true) {
+        ui.c.text_fit(rect(r0.x + 16.0, r0.y + 62.0, r0.w - 32.0, 22.0), t, 13.0, TEXT2, Align::Left, Weight::Regular);
+        if ui.button_prism("install", rect(r0.x + 16.0, r0.y + 94.0, 200.0, 44.0), "Instalar no PC", true) {
             ui.ask("install", "Instalar no PC?", "O Prisma vai para Arquivos de Programas e reabre de lá. O Windows pede permissão de administrador.");
         }
         if ui.answered("install") {
@@ -68,13 +79,24 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         if !app.elevated && ui.button("elev", rect(r0.x + 224.0, r0.y + 94.0, 240.0, 44.0), "Reabrir como administrador", false) {
             crate::startup::relaunch_elevated("");
         }
-        admin_check(ui, app, rect(r0.x + 480.0, r0.y + 94.0, r0.w - 496.0, 44.0));
+        let ax = if app.elevated { 232.0 } else { 480.0 };
+        admin_check(ui, app, rect(r0.x + ax, r0.y + 94.0, r0.w - ax - 16.0, 44.0));
     }
 
     let rt = rect(x, top + 162.0, w, 76.0);
-    ui.card(rt);
-    ui.c.text(rect(rt.x + 16.0, rt.y + 10.0, rt.w - 260.0, 26.0), "Substituir o Gerenciador de Tarefas", 15.0, TEXT, Align::Left, Weight::Semibold);
     let tm_on = app.replaces_tm || app.cfg.tm_hook;
+    if tm_on {
+        ui.card_on(rt);
+    } else {
+        ui.card(rt);
+    }
+    let tm_tw = measure("Substituir o Gerenciador de Tarefas", 15.0, Weight::Semibold, None).0;
+    ui.c.text_fit(rect(rt.x + 16.0, rt.y + 10.0, (tm_tw + 8.0).min(rt.w - 260.0), 26.0), "Substituir o Gerenciador de Tarefas", 15.0, TEXT, Align::Left, Weight::Semibold);
+    let (tm_st, tm_col) = if tm_on { ("Ativo", OK) } else { ("Desligado", MUTED) };
+    let tm_bw = (measure(tm_st, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    if rt.x + 16.0 + tm_tw + 12.0 + tm_bw <= rt.right() - 246.0 {
+        ui.badge(rt.x + 16.0 + tm_tw + 12.0, rt.y + 12.0, 21.0, tm_st, tm_col);
+    }
     let state = if app.replaces_tm {
         "Ligado: Ctrl+Shift+Esc abre o Prisma."
     } else if app.cfg.tm_hook {
@@ -110,9 +132,19 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // Item do botão direito do Explorer: só HKCU, nada roda dentro do Explorer.
     let rp = rect(x, top + 250.0, w, 116.0);
-    ui.card(rp);
-    ui.c.text(rect(rp.x + 16.0, rp.y + 10.0, rp.w - 260.0, 26.0), "Colar com o Prisma", 15.0, TEXT, Align::Left, Weight::Semibold);
     let paste_on = crate::sys::copy::menu_on();
+    if paste_on {
+        ui.card_on(rp);
+    } else {
+        ui.card(rp);
+    }
+    let p_tw = measure("Colar com o Prisma", 15.0, Weight::Semibold, None).0;
+    ui.c.text_fit(rect(rp.x + 16.0, rp.y + 10.0, (p_tw + 8.0).min(rp.w - 260.0), 26.0), "Colar com o Prisma", 15.0, TEXT, Align::Left, Weight::Semibold);
+    let (p_st, p_col) = if paste_on { ("Ativo", OK) } else { ("Desligado", MUTED) };
+    let p_bw = (measure(p_st, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    if rp.x + 16.0 + p_tw + 12.0 + p_bw <= rp.right() - 246.0 {
+        ui.badge(rp.x + 16.0 + p_tw + 12.0, rp.y + 12.0, 21.0, p_st, p_col);
+    }
     let paste_state = if paste_on {
         "Ligado: botão direito numa pasta, em Mostrar mais opções."
     } else {
@@ -251,15 +283,19 @@ pub fn del_key_check(ui: &mut Ui, app: &mut App, r: Rect) {
 
 fn admin_check(ui: &mut Ui, app: &mut App, r: Rect) {
     let mut on = app.cfg.always_admin;
-    if ui.check("admin", r, "Sempre abrir como administrador", &mut on) {
+    if ui.switch("admin", r, "Sempre abrir como administrador", &mut on) {
         app.set_admin(on);
     }
 }
 
 fn draw_update(ui: &mut Ui, app: &mut App, r: Rect) {
     use crate::sys::update::{self, Phase};
-    ui.card(r);
     let s = app.upd.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if s.phase == Phase::Available {
+        ui.card_hero(r);
+    } else {
+        ui.card(r);
+    }
     ui.title(rect(r.x + 16.0, r.y + 10.0, 260.0, 22.0), "Atualizações");
     let version = format!("Versão {}", update::current());
     ui.label(rect(r.x + 16.0, r.y + 32.0, 260.0, 18.0), &version, MUTED);
@@ -297,7 +333,7 @@ fn draw_update(ui: &mut Ui, app: &mut App, r: Rect) {
     let b = rect(r.right() - 236.0, r.y + 12.0, 220.0, 40.0);
     let working = matches!(s.phase, Phase::Checking | Phase::Downloading(_) | Phase::Installing);
     if s.phase == Phase::Available {
-        if ui.button("upd-go", b, &format!("Instalar a versão {}", s.version), true) {
+        if ui.button_prism("upd-go", b, &format!("Instalar a versão {}", s.version), true) {
             ui.ask("upd-go", "Instalar a atualização?", &format!("O Prisma vai baixar a versão {}, reiniciar e continuar com as suas configurações.", s.version));
         }
         if ui.answered("upd-go") {
@@ -307,12 +343,12 @@ fn draw_update(ui: &mut Ui, app: &mut App, r: Rect) {
         update::check(app.upd.clone());
     }
     let mut auto = app.cfg.update_auto;
-    if ui.check("upd-auto", rect(r.x + 16.0, r.y + 60.0, 400.0, 44.0), "Procurar atualizações sozinho, uma vez por dia", &mut auto) {
+    if ui.switch("upd-auto", rect(r.x + 16.0, r.y + 60.0, 400.0, 44.0), "Procurar atualizações sozinho, uma vez por dia", &mut auto) {
         app.cfg.update_auto = auto;
         app.cfg.save();
     }
     let mut hello = app.cfg.welcome;
-    if ui.check("welcome", rect(r.x + 430.0, r.y + 60.0, r.w - 446.0, 44.0), "Mostrar as boas-vindas ao abrir", &mut hello) {
+    if ui.switch("welcome", rect(r.x + 430.0, r.y + 60.0, r.w - 446.0, 44.0), "Mostrar as boas-vindas ao abrir", &mut hello) {
         app.cfg.welcome = hello;
         app.cfg.save();
     }
@@ -333,8 +369,11 @@ fn draw_security_card(ui: &Ui, x: f32, y: f32, cw: f32) -> f32 {
     let h = 38.0 + bh + 12.0;
     let r = rect(x, y, cw, h);
     ui.card(r);
+    ui.c.round(r, 12.0, WARN.alpha(0.05));
     ui.c.round_line(r, 12.0, WARN.alpha(0.55), 1.0);
-    ui.c.text(rect(x + 16.0, y + 10.0, iw, 22.0), "Privacidade garantida", 14.0, WARN, Align::Left, Weight::Semibold);
+    let pbw = (measure("Privacidade", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    ui.c.text(rect(x + 16.0, y + 10.0, (iw - pbw - 10.0).max(80.0), 22.0), "Privacidade garantida", 14.0, WARN, Align::Left, Weight::Semibold);
+    ui.badge(r.right() - 16.0 - pbw, y + 10.0, 20.0, "Privacidade", WARN);
     ui.c.text_wrap_raw(rect(x + 16.0, y + 36.0, iw, bh + 2.0), &body, 12.5, TEXT2, Weight::Regular);
     h
 }
@@ -394,11 +433,17 @@ fn draw_export_main(ui: &mut Ui, app: &mut App, view: Rect, cw: f32) {
     ui.card(er);
     let ix = x + 16.0;
     let mut ey = y + 12.0;
-    ui.title(rect(ix, ey, (iw - 252.0).max(80.0), 26.0), "Exportar configurações");
+    let exp_tw = measure("Exportar configurações", 15.0, Weight::Semibold, None).0;
+    let exp_btns_left = x + cw - 16.0 - 112.0 - 8.0 - 124.0;
+    ui.title(rect(ix, ey, (exp_tw + 8.0).min((exp_btns_left - ix - 8.0).max(80.0)), 26.0), "Exportar configurações");
+    let zip_bw = (measure_raw(".prisma-cfg.zip", 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if ix + exp_tw + 12.0 + zip_bw <= exp_btns_left - 10.0 {
+        ui.badge_raw(ix + exp_tw + 12.0, ey + 2.0, 21.0, ".prisma-cfg.zip", ACCENT);
+    }
     if ui.button("exp-none", rect(x + cw - 16.0 - 112.0, ey - 2.0, 112.0, 30.0), "Desmarcar", false) {
         app.cfg_ui.set_all_export(false);
     }
-    if ui.button("exp-all", rect(x + cw - 16.0 - 112.0 - 8.0 - 124.0, ey - 2.0, 124.0, 30.0), "Marcar todas", false) {
+    if ui.button("exp-all", rect(exp_btns_left, ey - 2.0, 124.0, 30.0), "Marcar todas", false) {
         app.cfg_ui.set_all_export(true);
     }
     ey += 28.0;
@@ -419,7 +464,7 @@ fn draw_export_main(ui: &mut Ui, app: &mut App, view: Rect, cw: f32) {
         .replace("{n}", &count.to_string())
         .replace("{total}", &Feature::ALL.len().to_string());
     ui.c.text_fit_raw(rect(ix, ey + 9.0, (iw - 268.0).max(60.0), 20.0), &count_txt, 13.0, MUTED, Align::Left, Weight::Regular);
-    if ui.button_ex("exp-go", rect(x + cw - 16.0 - 252.0, ey, 252.0, 38.0), "Exportar (.prisma-cfg.zip)…", true, count > 0) {
+    if ui.button_prism("exp-go", rect(x + cw - 16.0 - 252.0, ey, 252.0, 38.0), "Exportar (.prisma-cfg.zip)…", count > 0) {
         post_hub(app, WM_CFG_EXPORT);
     }
 
@@ -429,7 +474,11 @@ fn draw_export_main(ui: &mut Ui, app: &mut App, view: Rect, cw: f32) {
     let ir = rect(x, y, cw, imp_h);
     ui.card(ir);
     let mut iy = y + 12.0;
-    ui.title(rect(ix, iy, iw, 24.0), "Importar configurações");
+    let imp_tw = measure("Importar configurações", 15.0, Weight::Semibold, None).0;
+    ui.title(rect(ix, iy, (imp_tw + 8.0).min(iw), 24.0), "Importar configurações");
+    if ix + imp_tw + 12.0 + zip_bw <= x + cw - 16.0 {
+        ui.badge_raw(ix + imp_tw + 12.0, iy + 1.0, 21.0, ".prisma-cfg.zip", VIOLET);
+    }
     iy += 26.0;
     ui.c.text_wrap_raw(rect(ix, iy, iw, imp_sub_h + 2.0), &imp_sub, 12.5, MUTED, Weight::Regular);
     iy += imp_sub_h + 12.0;
@@ -508,10 +557,17 @@ fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut prev
     y += draw_security_card(ui, x, y, cw) + 12.0;
 
     // Cartão de prévia do pacote
-    ui.card(rect(x, y, cw, pkg_h));
+    ui.card_hero(rect(x, y, cw, pkg_h));
     let mut py = y + 12.0;
-    ui.c.text_fit_raw(rect(ix, py, (iw - 120.0).max(80.0), 26.0), &preview.file_name, 15.0, TEXT, Align::Left, Weight::Semibold);
-    if ui.button("imp-cancel", rect(x + cw - 16.0 - 108.0, py - 2.0, 108.0, 30.0), "Cancelar", false) {
+    let cancel_x = x + cw - 16.0 - 108.0;
+    let zip_bw = (measure_raw(".prisma-cfg.zip", 11.5, Weight::Semibold) + 18.0).max(28.0);
+    let fn_max = (cancel_x - ix - zip_bw - 18.0).max(80.0);
+    let fn_w = measure_raw(&preview.file_name, 15.0, Weight::Semibold).min(fn_max);
+    ui.c.text_fit_raw(rect(ix, py, fn_max, 26.0), &preview.file_name, 15.0, TEXT, Align::Left, Weight::Semibold);
+    if ix + fn_w + 10.0 + zip_bw <= cancel_x - 8.0 {
+        ui.badge_raw(ix + fn_w + 10.0, py + 2.0, 21.0, ".prisma-cfg.zip", ACCENT);
+    }
+    if ui.button("imp-cancel", rect(cancel_x, py - 2.0, 108.0, 30.0), "Cancelar", false) {
         cancel = true;
     }
     py += 30.0;
@@ -534,18 +590,19 @@ fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut prev
     py += 36.0;
 
     let col_w = (iw - 12.0) / 2.0;
+    let off_bw = (measure("desligada", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
     for (i, &f) in avail.iter().enumerate() {
         let col = (i % 2) as f32;
         let row = (i / 2) as f32;
         let cx = ix + col * (col_w + 12.0);
         let cy = py + row * 30.0;
         let is_off = f.pages().iter().any(|&p| !super::is_on(&app.cfg, p));
-        let check_w = if is_off { (col_w - 92.0).max(120.0) } else { col_w };
+        let check_w = if is_off { (col_w - off_bw - 8.0).max(120.0) } else { col_w };
         if ui.check(&format!("imp-{}", f.id()), rect(cx, cy, check_w, 28.0), f.label(), &mut preview.selected[f.index()]) {
             changed = true;
         }
         if is_off {
-            ui.c.text_fit(rect(cx + check_w + 4.0, cy + 5.0, col_w - check_w - 4.0, 18.0), "desligada", 11.5, WARN, Align::Right, Weight::Semibold);
+            ui.badge(cx + col_w - off_bw, cy + 4.0, 20.0, "desligada", WARN);
         }
     }
     y += pkg_h + 12.0;
@@ -577,11 +634,11 @@ fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut prev
 
     let can_apply = preview.any_selected();
     if preview.off_features.is_empty() {
-        if ui.button_ex("imp-apply", rect(x, y, 220.0, 38.0), "Aplicar selecionadas", true, can_apply) {
+        if ui.button_prism("imp-apply", rect(x, y, 220.0, 38.0), "Aplicar selecionadas", can_apply) {
             apply_mode = Some(false);
         }
     } else {
-        if ui.button_ex("imp-apply-on", rect(x, y, 210.0, 38.0), "Religar e aplicar", true, can_apply) {
+        if ui.button_prism("imp-apply-on", rect(x, y, 210.0, 38.0), "Religar e aplicar", can_apply) {
             apply_mode = Some(true);
         }
         if ui.button_ex("imp-apply-keep", rect(x + 222.0, y, 256.0, 38.0), "Importar mantendo desligadas", false, can_apply) {

@@ -227,14 +227,25 @@ fn watch(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32, wt: &Watch, compan
         }
         return y - y0;
     };
-    let (label, col) = if v.recommend { ("Recomendado instalar", ACCENT) } else { ("Melhor esperar", WARN) };
-    ui.c.text(rect(x, y, w * 0.5, 26.0), label, 17.0, col, Align::Left, Weight::Semibold);
+    let has_high = v.bugs.iter().any(|b| b.sev == Sev::High);
+    let (label, col) = if v.recommend {
+        ("Recomendado instalar", OK)
+    } else if has_high {
+        ("Melhor esperar", REC)
+    } else {
+        ("Melhor esperar", WARN)
+    };
+    let vbox = rect(x, y, w, 48.0);
+    ui.card_hero(vbox);
+    let bw = ui.badge(vbox.x + 14.0, vbox.y + 13.0, 22.0, label, col);
     let pct = tr("{}% sem problemas (estimativa)").replace("{}", &v.ok_pct.to_string());
-    ui.c.text_raw(rect(x + w * 0.5, y, w * 0.5, 26.0), &pct, 14.0, TEXT, Align::Right, Weight::Regular);
-    y += 32.0;
+    ui.c.text_fit_raw(rect(vbox.x + 24.0 + bw, vbox.y + 11.0, (vbox.w - 38.0 - bw).max(80.0), 26.0), &pct, 14.0, col, Align::Right, Weight::Semibold);
+    y += 56.0;
     // Com as duas IAs: o que cada uma disse, antes da lista juntada.
     if v.views.len() > 1 {
         for vw in &v.views {
+            let vc = if !vw.error.is_empty() { REC } else if vw.recommend { OK } else { WARN };
+            ui.c.circle(x + 5.0, y + 9.0, 3.5, vc);
             let s = if !vw.error.is_empty() {
                 tr("{a}: falhou ({b})").replace("{b}", &why(vw.ai.name(), &vw.error))
             } else if vw.recommend {
@@ -242,12 +253,12 @@ fn watch(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32, wt: &Watch, compan
             } else {
                 tr("{a}: melhor esperar, {b}% sem problemas").replace("{b}", &vw.ok_pct.to_string())
             };
-            y += para(ui, x, y, w, &s.replace("{a}", vw.ai.name()), 13.0, TEXT2) + 4.0;
+            y += para(ui, x + 16.0, y, (w - 16.0).max(80.0), &s.replace("{a}", vw.ai.name()), 13.0, TEXT2) + 4.0;
         }
         y += 6.0;
     }
     if v.bugs.is_empty() {
-        y += para(ui, x, y, w, "Nenhum problema relatado.", 13.0, TEXT2) + 6.0;
+        y += para(ui, x, y, w, "Nenhum problema relatado.", 13.0, OK) + 6.0;
     }
     for b in &v.bugs {
         let (s, c) = match b.sev {
@@ -255,10 +266,8 @@ fn watch(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32, wt: &Watch, compan
             Sev::Medium => ("Médio", WARN),
             Sev::Low => ("Baixo", MUTED),
         };
-        let chip = rect(x, y, 64.0, 22.0);
-        ui.c.round(chip, 11.0, c.alpha(0.16));
-        ui.c.text_fit(chip.inset_xy(4.0, 0.0), s, 12.0, c, Align::Center, Weight::Semibold);
-        y += para(ui, x + 76.0, y + 2.0, w - 76.0, &b.text, 13.0, TEXT2).max(22.0) + 6.0;
+        let bw = ui.badge(x, y, 22.0, s, c);
+        y += para(ui, x + bw + 10.0, y + 2.0, (w - bw - 10.0).max(80.0), &b.text, 13.0, TEXT2).max(22.0) + 6.0;
     }
     if !v.sources.is_empty() {
         ui.c.text(rect(x, y, 70.0, 22.0), "Fontes:", 13.0, MUTED, Align::Left, Weight::Regular);
@@ -311,7 +320,7 @@ fn nvidia(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
     if st.nv_error {
         y += para(ui, x, y, w, "Não consegui consultar o site da NVIDIA. Tento de novo na próxima conferência.", 13.0, WARN) + 6.0;
     } else if st.nv.is_none() && st.driver.is_some() {
-        y += para(ui, x, y, w, "Você já está no driver mais novo.", 13.0, TEXT2) + 6.0;
+        y += para(ui, x, y, w, "Você já está no driver mais novo.", 13.0, OK) + 6.0;
     }
     let d = st.driver.clone().unwrap_or_default();
     let version = st.nv.as_ref().map_or(st.installed.clone(), |w| w.name.clone());
@@ -336,10 +345,18 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
         y += para(ui, x, y, w, &s, 13.0, WARN) + 6.0;
     } else if st.updates.is_empty() {
         let s = if st.checked == 0 { "Ainda não conferido." } else { "Nenhuma atualização pendente." };
-        y += para(ui, x, y, w, s, 13.0, TEXT2) + 6.0;
+        y += para(ui, x, y, w, s, 13.0, if st.checked == 0 { TEXT2 } else { OK }) + 6.0;
     }
     for (i, u) in st.updates.iter().enumerate() {
+        let row = rect(x - 6.0, y, w + 12.0, 44.0);
         let mut on = app.su.sel.contains(&u.id);
+        if on {
+            ui.c.round(row, 8.0, CARD2);
+            ui.c.round_line(row, 8.0, ACCENT.alpha(0.38), 1.0);
+        } else if ui.is_hover(row) {
+            ui.c.round(row, 8.0, CARD2);
+            ui.c.round_line(row, 8.0, BORDER2.alpha(0.6), 1.0);
+        }
         if ui.check(&format!("su-u{i}"), rect(x, y + 2.0, 24.0, 40.0), "", &mut on) {
             app.su.sel.retain(|s| s != &u.id);
             if on {
@@ -347,12 +364,15 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             }
         }
         let tx = x + 32.0;
-        ui.c.text_raw(rect(tx, y + 2.0, w - 32.0, 20.0), &clip(&u.title, 14.0, w - 32.0), 14.0, if u.hidden { MUTED } else { TEXT }, Align::Left, Weight::Regular);
-        let mut info: Vec<String> = [&u.kb, &u.category, &u.severity].into_iter().filter(|s| !s.is_empty()).cloned().collect();
+        let hide_w = if u.hidden { (measure("Bloqueada", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0) + 12.0 } else { 0.0 };
+        let tw = (w - 32.0 - hide_w).max(80.0);
+        ui.c.text_raw(rect(tx, y + 2.0, tw, 20.0), &clip(&u.title, 14.0, tw), 14.0, if u.hidden { MUTED } else { TEXT }, Align::Left, Weight::Regular);
         if u.hidden {
-            info.push(tr("Bloqueada").into_owned());
+            let bw = (measure("Bloqueada", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            ui.badge(x + w - bw, y + 11.0, 22.0, "Bloqueada", WARN);
         }
-        ui.c.text_raw(rect(tx, y + 22.0, w - 32.0, 18.0), &info.join(" · "), 12.0, MUTED, Align::Left, Weight::Regular);
+        let info: Vec<String> = [&u.kb, &u.category, &u.severity].into_iter().filter(|s| !s.is_empty()).cloned().collect();
+        ui.c.text_raw(rect(tx, y + 22.0, tw, 18.0), &info.join(" · "), 12.0, MUTED, Align::Left, Weight::Regular);
         y += 46.0;
     }
     y += 4.0;
@@ -470,7 +490,12 @@ fn options(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
     y += para(ui, x + lw, y, w - lw, &s, 12.0, MUTED) + 14.0;
     let mut on = app.su.policy;
     let label = "Avisar antes de baixar atualizações do Windows e não trocar o driver de vídeo pelo Windows Update";
-    if ui.check("su-policy", rect(x, y, w, 36.0), label, &mut on) && app.su.op.is_none() {
+    let pol_hit = if measure(label, 13.5, Weight::Regular, None).0 + 50.0 <= w {
+        ui.switch("su-policy", rect(x, y, w, 36.0), label, &mut on)
+    } else {
+        ui.check("su-policy", rect(x, y, w, 36.0), label, &mut on)
+    };
+    if pol_hit && app.su.op.is_none() {
         elevated(app, "policy", format!("policy:{}", on as u8));
     }
     y += 38.0;
@@ -483,7 +508,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     load(app);
     header_room(ui, a, "Atualizações seguras", "Avisa quando sai driver da NVIDIA ou atualização do Windows e diz se vale instalar, pelos relatos de quem já instalou.", 220.0);
     let label = if app.su.running { "Procurando..." } else { "Procurar agora" };
-    if ui.button_ex("su-check", rect(a.right() - 196.0, 24.0, 168.0, 44.0), label, true, !app.su.running) {
+    if ui.button_prism("su-check", rect(a.right() - 196.0, 24.0, 168.0, 44.0), label, !app.su.running) {
         start(app, false, true);
     }
     let x = a.x + 28.0;

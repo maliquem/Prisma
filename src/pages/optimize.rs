@@ -10,6 +10,10 @@ fn list_card(ui: &mut Ui, r: Rect, title: &str, sub: &str, key: &str, items: &mu
     let mut remove = None;
     for (i, v) in items.iter().enumerate() {
         let y = list.y + i as f32 * 32.0;
+        let row = rect(list.x, y, list.w, 30.0);
+        if ui.is_hover(row) {
+            ui.c.round(row, 6.0, CARD2);
+        }
         ui.c.line(list.x + 8.0, y, list.right() - 8.0, y, LINE, 1.0);
         ui.file_icon(paths.get(i).map_or("", String::as_str), v, rect(list.x + 8.0, y + 7.0, 18.0, 18.0));
         ui.c.text(rect(list.x + 34.0, y, list.w - 70.0, 32.0), app_name(v), 14.0, TEXT, Align::Left, Weight::Regular);
@@ -39,17 +43,34 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let rw = 300.0;
     let lw = w - rw - 12.0;
     let h = a.h - top - 20.0;
-    let l = rect(x, top, lw, h);
-    ui.card(l);
-    ui.title(rect(l.x + 16.0, l.y + 12.0, 200.0, 22.0), "Pode fechar");
     let sel: Vec<_> = app.cands.iter().filter(|c| c.on).collect();
     let n = sel.len();
     let ram: u64 = sel.iter().map(|c| c.ram).sum();
+    let total_cands = app.cands.len();
+    let max_ram = app.cands.iter().map(|c| c.ram).max().unwrap_or(1).max(1);
     let freed = format!("Libera {} de RAM", fmt_mem(ram));
-    ui.c.text(rect(l.x + 200.0, l.y + 12.0, l.w - 216.0, 22.0), &freed, 14.0, MUTED, Align::Right, Weight::Regular);
 
-    let footer = 120.0 + if app.stubborn.is_empty() { 0.0 } else { 56.0 };
-    let list = rect(l.x + 8.0, l.y + 42.0, l.w - 16.0, l.h - 42.0 - footer);
+    let hero = rect(x, top, lw, 92.0);
+    ui.card_hero(hero);
+    ui.c.text(rect(hero.x + 18.0, hero.y + 10.0, (hero.w - 220.0).max(120.0), 18.0), "Pode fechar", 12.5, MUTED, Align::Left, Weight::Semibold);
+    let ram_txt = fmt_mem(ram);
+    let ram_col = if ram > 0 { OK } else { ACCENT };
+    ui.c.text_raw(rect(hero.x + 18.0, hero.y + 28.0, (hero.w - 220.0).max(120.0), 34.0), &ram_txt, 28.0, ram_col, Align::Left, Weight::Semibold);
+    let ram_w = measure_raw(&ram_txt, 28.0, Weight::Semibold);
+    let cnt_txt = format!("{n} / {total_cands}");
+    let cnt_w = (measure_raw(&cnt_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if hero.x + 28.0 + ram_w + cnt_w <= hero.right() - 196.0 {
+        ui.badge_raw(hero.x + 28.0 + ram_w, hero.y + 34.0, 22.0, &cnt_txt, if n > 0 { OK } else { MUTED });
+    }
+    ui.c.text_fit(rect(hero.x + 18.0, hero.y + 64.0, (hero.w - 220.0).max(120.0), 18.0), &freed, 12.5, TEXT2, Align::Left, Weight::Regular);
+    if ui.button_prism("close", rect(hero.right() - 186.0, hero.y + 24.0, 170.0, 44.0), "Otimizar agora", n > 0) {
+        app.close_selected();
+    }
+
+    let l = rect(x, hero.bottom() + 12.0, lw, (h - hero.h - 12.0).max(140.0));
+    ui.card(l);
+    let footer = 56.0 + if app.stubborn.is_empty() { 0.0 } else { 56.0 };
+    let list = rect(l.x + 8.0, l.y + 10.0, l.w - 16.0, (l.h - 16.0 - footer).max(60.0));
     let targets: Vec<(String, u32)> = app.cands.iter().map(|c| (c.exe.clone(), c.pids.first().copied().unwrap_or(0))).collect();
     let mut paths = std::collections::HashMap::new();
     for (exe, pid) in targets {
@@ -57,17 +78,22 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             paths.insert(exe.to_ascii_lowercase(), p);
         }
     }
-    ui.begin_scroll("cands", list, app.cands.len() as f32 * 56.0);
+    const CAND_H: f32 = 62.0;
+    ui.begin_scroll("cands", list, app.cands.len() as f32 * CAND_H);
     let mut to_black = None;
     let mut to_white = None;
     for (i, c) in app.cands.iter_mut().enumerate() {
-        let y = list.y + i as f32 * 56.0;
-        let row = rect(list.x, y, list.w, 54.0);
+        let y = list.y + i as f32 * CAND_H;
+        let row = rect(list.x, y, list.w, CAND_H - 2.0);
         if c.on {
             ui.c.round(row, 8.0, CARD2);
+            ui.c.round_line(row, 8.0, ACCENT.alpha(0.38), 1.0);
+        } else if ui.is_hover(row) {
+            ui.c.round(row, 8.0, CARD2);
+            ui.c.round_line(row, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         let mut on = c.on;
-        let chk = rect(row.x + 8.0, y, 30.0, 54.0);
+        let chk = rect(row.x + 8.0, y, 30.0, row.h);
         if ui.check(&format!("c-{}", c.exe), chk, "", &mut on) {
             c.on = on;
             if on {
@@ -78,22 +104,36 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 app.unchecked.insert(c.exe.clone());
             }
         }
-        let tw = row.w - 332.0;
+        let tw = (row.w - 332.0).max(80.0);
         let path = paths.get(&c.exe.to_ascii_lowercase()).cloned().unwrap_or_default();
-        ui.file_icon(&path, &c.exe, rect(row.x + 42.0, y + 15.0, 24.0, 24.0));
-        ui.c.text(rect(row.x + 76.0, y + 7.0, tw, 20.0), app_name(&c.exe), 14.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text(rect(row.x + 76.0, y + 28.0, tw, 18.0), &c.why, 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.file_icon(&path, &c.exe, rect(row.x + 42.0, y + 18.0, 24.0, 24.0));
+        ui.c.text(rect(row.x + 76.0, y + 6.0, tw, 20.0), app_name(&c.exe), 14.0, TEXT, Align::Left, Weight::Semibold);
+        ui.c.text(rect(row.x + 76.0, y + 25.0, tw, 17.0), &c.why, 12.0, MUTED, Align::Left, Weight::Regular);
         let ramx = row.right() - 250.0;
         let mut more = fmt_pct(c.cpu) + " CPU";
         if c.vram > 0 {
             more = format!("{more} · {} VRAM", fmt_mem(c.vram));
         }
-        ui.c.text(rect(ramx - 90.0, y + 7.0, 170.0, 20.0), &fmt_mem(c.ram), 13.0, TEXT, Align::Right, Weight::Regular);
-        ui.c.text(rect(ramx - 90.0, y + 28.0, 170.0, 18.0), &more, 12.0, MUTED, Align::Right, Weight::Regular);
-        if ui.button(&format!("b-{}", c.exe), rect(row.right() - 160.0, y + 11.0, 76.0, 32.0), "Proteger", false) {
+        ui.c.text(rect(ramx - 90.0, y + 6.0, 170.0, 20.0), &fmt_mem(c.ram), 13.0, if c.on { OK } else { TEXT }, Align::Right, Weight::Semibold);
+        ui.c.text(rect(ramx - 90.0, y + 25.0, 170.0, 17.0), &more, 12.0, MUTED, Align::Right, Weight::Regular);
+        let bar = rect(row.x + 76.0, y + 47.0, (row.right() - 172.0 - (row.x + 76.0)).max(40.0), 5.0);
+        ui.c.round(bar, 2.5, BG);
+        let frac = (c.ram as f32 / max_ram as f32).clamp(0.0, 1.0);
+        let fw = bar.w * frac;
+        if fw > 1.0 {
+            let (c0, c1) = if !c.on {
+                (BORDER2, MUTED)
+            } else if c.ram >= 2u64 << 30 {
+                (WARN, REC)
+            } else {
+                (ACCENT, OK)
+            };
+            ui.c.round_grad_h(rect(bar.x, bar.y, fw, bar.h), 2.5f32.min(fw / 2.0), &[(0.0, c0), (1.0, c1)]);
+        }
+        if ui.button(&format!("b-{}", c.exe), rect(row.right() - 160.0, y + 14.0, 76.0, 32.0), "Proteger", false) {
             to_black = Some(c.exe.clone());
         }
-        if !c.white && ui.button(&format!("w-{}", c.exe), rect(row.right() - 80.0, y + 11.0, 72.0, 32.0), "Sempre", false) {
+        if !c.white && ui.button(&format!("w-{}", c.exe), rect(row.right() - 80.0, y + 14.0, 72.0, 32.0), "Sempre", false) {
             to_white = Some(c.exe.clone());
         }
     }
@@ -110,7 +150,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.refresh_candidates();
     }
 
-    let mut fy = l.bottom() - footer + 8.0;
+    let mut fy = l.bottom() - footer + 6.0;
     if !app.stubborn.is_empty() {
         let names: Vec<&str> = app.stubborn.iter().map(|s| app_name(&s.0)).collect();
         let msg = format!("Não fecharam: {}", names.join(", "));
@@ -120,12 +160,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         fy += 56.0;
     }
-    let label = if n == 1 { "Fechar 1 selecionado".to_string() } else { format!("Fechar {n} selecionados") };
-    if ui.button_ex("close", rect(l.x + 16.0, fy, 200.0, 44.0), &label, true, n > 0) {
-        app.close_selected();
-    }
     let note = "Pede para o programa fechar normalmente, então trabalho não salvo gera o aviso dele. Forçar é uma opção à parte.";
-    ui.c.text_wrap(rect(l.x + 16.0, fy + 52.0, l.w - 32.0, 40.0), note, 13.0, MUTED, Weight::Regular);
+    ui.c.text_wrap(rect(l.x + 16.0, fy + 4.0, l.w - 32.0, 40.0), note, 13.0, MUTED, Weight::Regular);
 
     let r = rect(l.right() + 12.0, top, rw, h);
     let detect_h = 132.0;

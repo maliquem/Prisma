@@ -250,7 +250,7 @@ fn new_list(app: &mut App) {
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header(ui, a, "Cópias", "O que foi copiado de onde para onde, e listas de cópia para rodar quando quiser ou na hora marcada.");
-    if ui.button("cp-new", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Nova cópia", true) {
+    if ui.button_prism("cp-new", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Nova cópia", true) {
         new_list(app);
     }
     let x = a.x + 28.0;
@@ -262,8 +262,42 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         _ => lists(ui, app, body),
     }
     let half = body.w / 2.0;
-    super::adjust::paste_key_check(ui, app, rect(x, body.bottom() + 8.0, half - 8.0, 32.0));
-    super::adjust::del_key_check(ui, app, rect(x + half, body.bottom() + 8.0, half, 32.0));
+    paste_key_toggle(ui, app, rect(x, body.bottom() + 8.0, half - 8.0, 32.0));
+    del_key_toggle(ui, app, rect(x + half, body.bottom() + 8.0, half, 32.0));
+}
+
+fn paste_key_toggle(ui: &mut Ui, app: &mut App, r: Rect) {
+    const LBL: &str = "Ctrl+V nas pastas do Explorer cola pelo Prisma";
+    let mut key_on = app.cfg.paste_key;
+    let fits = measure(LBL, 13.5, Weight::Regular, None).0 + 50.0 <= r.w;
+    let hit = if fits { ui.switch("paste-key", r, LBL, &mut key_on) } else { ui.check("paste-key", r, LBL, &mut key_on) };
+    if hit {
+        if key_on {
+            ui.ask("paste-key-on", "Substituir a cópia do Windows?", "Com o Prisma aberto, o Ctrl+V nas pastas do Explorer cola pela janela de cópia do Prisma. Arrastar com o mouse e o Colar do menu continuam com o Windows. Dá para desligar em Configurações ou em Cópias a qualquer hora.");
+        } else {
+            app.set_paste_key(false);
+        }
+    }
+    if ui.answered("paste-key-on") {
+        app.set_paste_key(true);
+    }
+}
+
+fn del_key_toggle(ui: &mut Ui, app: &mut App, r: Rect) {
+    const LBL: &str = "Shift+Del nas pastas do Explorer apaga pelo Prisma";
+    let mut key_on = app.cfg.del_key;
+    let fits = measure(LBL, 13.5, Weight::Regular, None).0 + 50.0 <= r.w;
+    let hit = if fits { ui.switch("del-key", r, LBL, &mut key_on) } else { ui.check("del-key", r, LBL, &mut key_on) };
+    if hit {
+        if key_on {
+            ui.ask("del-key-on", "Apagar para sempre com o Shift+Del?", "Com o Prisma aberto, o Shift+Del nas pastas do Explorer e na Área de Trabalho apaga pelo Prisma, mais rápido que o Windows. Não passa pela Lixeira e não tem como recuperar. Como administrador, passa por cima das permissões, até em pastas como WindowsApps. Cada Shift+Del pede confirmação antes. O Del comum continua mandando para a Lixeira. Dá para desligar em Configurações ou em Cópias a qualquer hora.");
+        } else {
+            app.set_del_key(false);
+        }
+    }
+    if ui.answered("del-key-on") {
+        app.set_del_key(true);
+    }
 }
 
 fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize) {
@@ -288,6 +322,7 @@ fn erased(ui: &mut Ui, app: &mut App, b: Rect) {
         let r = rect(list.x, y, list.w, ROW - 2.0);
         if ui.is_hover(r) {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.6), 1.0);
         }
         ui.c.text_raw(rect(r.x + 12.0, y + 8.0, 128.0, 20.0), &date(rec.at), 13.0, TEXT2, Align::Left, Weight::Regular);
         ui.c.text(rect(r.x + 12.0, y + 28.0, 128.0, 18.0), "Apagado para sempre", 12.0, MUTED, Align::Left, Weight::Regular);
@@ -308,11 +343,12 @@ fn erased(ui: &mut Ui, app: &mut App, b: Rect) {
         } else if rec.errors > 1 {
             (tr(&format!("{} erros", rec.errors)).into_owned(), WARN)
         } else {
-            (tr("Apagado").into_owned(), ACCENT)
+            (tr("Apagado").into_owned(), OK)
         };
         let cw = (measure(&label, 12.0, Weight::Semibold, None).0 + 20.0).min(140.0);
         let chip = rect(sx + 120.0 + (140.0 - cw) / 2.0, y + 15.0, cw, 24.0);
-        ui.c.round(chip, 12.0, col.alpha(0.16));
+        ui.c.round(chip, 12.0, col.alpha(0.14));
+        ui.c.round_line(chip, 12.0, col.alpha(0.36), 1.0);
         ui.c.text_fit(chip.inset_xy(6.0, 0.0), &label, 12.0, col, Align::Center, Weight::Semibold);
         // Na dica: o que foi escolhido, o que ficou para o reinício e se precisou do plano B.
         let mut tip: Vec<String> = rec.items.iter().take(8).cloned().collect();
@@ -333,12 +369,12 @@ fn erased(ui: &mut Ui, app: &mut App, b: Rect) {
 
 fn result_chip(r: &Record) -> (String, Color) {
     match r.result {
-        copylist::VERIFIED => (tr("Conferido").into_owned(), ACCENT),
+        copylist::VERIFIED => (tr("Conferido").into_owned(), OK),
         copylist::ERRORS if r.errors.len() == 1 => (tr("1 erro").into_owned(), WARN),
         copylist::ERRORS => (tr(&format!("{} erros", r.errors.len())).into_owned(), WARN),
         copylist::CANCELED => (tr("Cancelado").into_owned(), MUTED),
-        copylist::NO_SPACE => (tr("Sem espaço").into_owned(), WARN),
-        _ => (tr("Pronto").into_owned(), ACCENT),
+        copylist::NO_SPACE => (tr("Sem espaço").into_owned(), REC),
+        _ => (tr("Pronto").into_owned(), OK),
     }
 }
 
@@ -370,6 +406,7 @@ fn history(ui: &mut Ui, app: &mut App, b: Rect) {
         let r = rect(list.x, y, list.w, ROW - 2.0);
         if ui.is_hover(r) {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.6), 1.0);
         }
         ui.c.text_raw(rect(r.x + 12.0, y + 8.0, 128.0, 20.0), &date(rec.at), 13.0, TEXT2, Align::Left, Weight::Regular);
         ui.c.text(rect(r.x + 12.0, y + 28.0, 128.0, 18.0), if rec.mv { "Movido" } else { "Copiado" }, 12.0, MUTED, Align::Left, Weight::Regular);
@@ -389,7 +426,8 @@ fn history(ui: &mut Ui, app: &mut App, b: Rect) {
         let (label, col) = result_chip(rec);
         let cw = measure(&label, 12.0, Weight::Semibold, None).0 + 20.0;
         let chip = rect(sx + 120.0 + (110.0 - cw.min(110.0)) / 2.0, y + 15.0, cw.min(110.0), 24.0);
-        ui.c.round(chip, 12.0, col.alpha(0.16));
+        ui.c.round(chip, 12.0, col.alpha(0.14));
+        ui.c.round_line(chip, 12.0, col.alpha(0.36), 1.0);
         ui.c.text_fit(chip.inset_xy(6.0, 0.0), &label, 12.0, col, Align::Center, Weight::Semibold);
         if !rec.errors.is_empty() {
             let why: Vec<String> = rec.errors.iter().take(5).map(|(p, w)| format!("{} — {}", std::path::Path::new(p).file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned()), tr(w))).collect();
@@ -454,15 +492,31 @@ fn lists(ui: &mut Ui, app: &mut App, b: Rect) {
     for (i, j) in app.cp.jobs.iter().enumerate() {
         let y = list.y + i as f32 * 54.0;
         let r = rect(list.x, y, list.w, 52.0);
-        if app.cp.sel == Some(i) {
+        let sel = app.cp.sel == Some(i);
+        if sel {
             ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
+            ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 8.0, CARD2);
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
         if ui.hit(&format!("cp-j{i}"), r) {
             pick = Some(i);
         }
+        let scheduled = j.when != When::Manual && copylist::next_slot(j.when, copylist::now()).is_some();
+        let (st_lbl, st_col) = if j.when == When::Manual {
+            ("Manual", MUTED)
+        } else if scheduled {
+            ("Agendado", ACCENT)
+        } else {
+            ("Já rodou", OK)
+        };
+        let pw = (measure(st_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
         let name = if j.name.is_empty() { tr("Lista sem nome").into_owned() } else { j.name.clone() };
-        ui.c.text_raw(rect(r.x + 12.0, y + 7.0, r.w - 24.0, 20.0), &name, 14.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(r.x + 12.0, y + 27.0, r.w - 24.0, 18.0), &when_text(j), 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_raw(rect(r.x + 12.0, y + 7.0, (r.w - 28.0 - pw).max(60.0), 20.0), &name, 14.0, TEXT, Align::Left, Weight::Regular);
+        ui.badge(r.right() - pw - 8.0, y + 6.0, 20.0, st_lbl, st_col);
+        ui.c.text_raw(rect(r.x + 12.0, y + 29.0, r.w - 24.0, 18.0), &when_text(j), 12.0, if scheduled { ACCENT } else { MUTED }, Align::Left, Weight::Regular);
     }
     ui.end_scroll();
     if let Some(i) = pick {
@@ -532,7 +586,7 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
 
     ui.label(rect(x, y, w, 18.0), "Para onde", MUTED);
     let dr = rect(x, y + 22.0, w - 150.0, 36.0);
-    ui.c.round(dr, 8.0, SIDE);
+    ui.c.round(dr, 8.0, BG);
     ui.c.round_line(dr, 8.0, BORDER, 1.0);
     let dest = e.job.dest.display().to_string();
     if dest.is_empty() {
@@ -590,8 +644,8 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
         }
     }
     y += 48.0;
-    ui.check("cp-verify", rect(x, y, w, 30.0), "Conferir com hash (SHA-256)", &mut e.job.verify);
-    ui.check("cp-mv", rect(x, y + 32.0, w, 30.0), "Mover em vez de copiar", &mut e.job.mv);
+    ui.switch("cp-verify", rect(x, y, w, 30.0), "Conferir com hash (SHA-256)", &mut e.job.verify);
+    ui.switch("cp-mv", rect(x, y + 32.0, w, 30.0), "Mover em vez de copiar", &mut e.job.mv);
     y += 74.0;
     ui.c.text_wrap(rect(x, y, w, 40.0), "A cópia agendada roda com o Prisma aberto na bandeja. Se o PC estiver desligado na hora, ela roda assim que o Prisma abrir.", 13.0, MUTED, Weight::Regular);
     ui.end_scroll();

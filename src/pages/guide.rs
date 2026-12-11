@@ -105,9 +105,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     let top = 88.0;
     let h = a.h - top - 20.0;
-    let index = rect(a.x + 28.0, top, INDEX_W, h);
-    let body_x = index.right() + 24.0;
-    let body = rect(body_x, top, (a.right() - body_x - 24.0).min(MAX_W), h);
+    let idx_card = rect(a.x + 28.0, top, INDEX_W, h);
+    ui.card(idx_card);
+    let index = idx_card.inset_xy(8.0, 10.0);
+    let body_x = idx_card.right() + 14.0;
+    let body_w = (a.right() - body_x - 28.0).min(MAX_W + 40.0);
+    let hero = rect(body_x, top, body_w, 54.0);
+    let body_card = rect(body_x, hero.bottom() + 10.0, body_w, (h - hero.h - 10.0).max(120.0));
+    let body = body_card.inset_xy(20.0, 14.0);
 
     let en = crate::i18n::is_english();
     let g = match app.guide.take() {
@@ -115,6 +120,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         _ => build(en, body.w),
     };
 
+    let prev_seen = ui.scroll_y_of("guide");
+    let cur_sec = g.sections.iter().rposition(|s| s.1 <= prev_seen + 8.0).unwrap_or(0);
+    ui.card_hero(hero);
+    ui.c.prism_logo(hero.x + 14.0, hero.y + 13.0, 28.0);
+    let ver = format!("v{}", crate::sys::update::current());
+    let vw = (measure_raw(&ver, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    let sec_title = g.sections.get(cur_sec).map_or("", |s| s.0);
+    ui.c.text_fit_raw(rect(hero.x + 52.0, hero.y + 15.0, (hero.w - 76.0 - vw).max(80.0), 24.0), sec_title, 15.0, TEXT, Align::Left, Weight::Semibold);
+    ui.badge_raw(hero.right() - 14.0 - vw, hero.y + 16.0, 22.0, &ver, ACCENT);
+
+    ui.card(body_card);
     ui.begin_scroll("guide", body, g.height);
     let seen = ui.scroll_y();
     for b in g.blocks.iter().filter(|b| b.y + b.h >= seen && b.y <= seen + body.h) {
@@ -126,7 +142,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 ui.c.draw_layout(l, body.x, y, if bold { ACCENT } else { TEXT });
             }
             (Kind::Bullet, Some(l)) => {
-                ui.c.circle(body.x + 6.0, y + 10.0, 2.5, MUTED);
+                ui.c.circle(body.x + 6.0, y + 10.0, 2.5, ACCENT.alpha(0.85));
                 ui.c.draw_layout(l, body.x + 18.0, y, TEXT2);
             }
             (_, Some(l)) => ui.c.draw_layout(l, body.x, y, TEXT2),
@@ -140,10 +156,20 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     for (i, (title, y)) in g.sections.iter().enumerate() {
         let r = rect(index.x, index.y + i as f32 * INDEX_ROW, index.w, INDEX_ROW - 2.0);
         let on = i == current;
-        if on || ui.is_hover(r) {
-            ui.c.round(r, 6.0, if on { CARD2 } else { CARD });
+        if on {
+            ui.c.round(r, 7.0, CARD2);
+            ui.c.round_grad_v(rect(r.x + 3.0, r.y + 5.0, 3.0, r.h - 10.0), 1.5, ACCENT, VIOLET);
+        } else if ui.is_hover(r) {
+            ui.c.round(r, 7.0, CARD2.alpha(0.55));
         }
-        ui.c.text(r.inset_xy(10.0, 0.0), title, 13.0, if on { WHITE } else { TEXT2 }, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(
+            rect(r.x + 12.0, r.y, r.w - 18.0, r.h),
+            title,
+            13.0,
+            if on { TEXT } else { TEXT2 },
+            Align::Left,
+            if on { Weight::Semibold } else { Weight::Regular },
+        );
         if ui.hit(&format!("guide-ix{i}"), r) {
             ui.set_scroll("guide", *y);
         }

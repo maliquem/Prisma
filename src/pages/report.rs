@@ -18,13 +18,28 @@ pub fn area_of(page: Page) -> usize {
 }
 
 fn photo_card(ui: &mut Ui, app: &mut App, r: Rect) {
-    ui.card(r);
+    if app.report.photo.is_some() {
+        ui.card_on(r);
+    } else {
+        ui.card(r);
+    }
     let x = r.x + 14.0;
     let w = r.w - 28.0;
-    ui.c.text(rect(x, r.y + 12.0, w, 20.0), "Foto (opcional)", 14.0, TEXT, Align::Left, Weight::Semibold);
+    let size_badge = app.report.photo.as_ref().map(|p| {
+        let s = format!("{} × {}", p.w, p.h);
+        let bw = (measure_raw(&s, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        (s, bw)
+    });
+    let reserve = size_badge.as_ref().filter(|(_, bw)| *bw <= w * 0.5).map_or(0.0, |(_, bw)| bw + 8.0);
+    ui.c.text_fit(rect(x, r.y + 12.0, (w - reserve).max(60.0), 20.0), "Foto (opcional)", 14.0, TEXT, Align::Left, Weight::Semibold);
     let bw = (w - 8.0) / 2.0;
     let by = r.bottom() - 52.0;
     if let Some(p) = &app.report.photo {
+        if let Some((size, sbw)) = &size_badge {
+            if *sbw <= w * 0.5 {
+                ui.badge_raw(r.right() - 14.0 - sbw, r.y + 11.0, 20.0, size, OK);
+            }
+        }
         let area = rect(x, r.y + 42.0, w, (by - r.y - 54.0).max(20.0));
         let (tw, th, px) = &p.thumb;
         let fit = (area.w / *tw as f32).min(area.h / *th as f32);
@@ -32,8 +47,6 @@ fn photo_card(ui: &mut Ui, app: &mut App, r: Rect) {
         if let Some(b) = ui.c.bitmap(*tw, *th, px) {
             ui.c.draw_bitmap(&b, rect(area.x + (area.w - dw) / 2.0, area.y + (area.h - dh) / 2.0, dw, dh));
         }
-        let size = format!("{} x {}", p.w, p.h);
-        ui.c.text(rect(x, by - 20.0, w, 18.0), &size, 12.0, MUTED, Align::Center, Weight::Regular);
         if ui.button("bug-rm", rect(x, by, w, 38.0), "Tirar a foto", false) {
             app.report.photo = None;
             ui.s.needs_redraw = true;
@@ -59,20 +72,37 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
     let bottom = a.h - FOOT;
     let col = w - SIDE_COL - 12.0;
     let names: Vec<String> = areas().iter().map(|s| s.to_string()).collect();
-    ui.label(rect(x, 84.0, col, 18.0), "Função com problema", TEXT2);
+    let top_card = rect(x, 84.0, col, 106.0);
+    ui.card_hero(top_card);
+    let ix = top_card.x + 14.0;
+    let iw = top_card.w - 28.0;
+    let seg_w = Ui::segment_width(&LEVELS);
+    let area_w = (iw - seg_w - 16.0).clamp(160.0, 230.0);
+    let lx = ix + area_w + 16.0;
+    let rem_w = (top_card.right() - 14.0 - lx).max(80.0);
+    let sev_col = match app.report.level {
+        0 => ACCENT,
+        1 => WARN,
+        _ => REC,
+    };
+    ui.label(rect(ix, 94.0, area_w, 18.0), "Função com problema", TEXT2);
     let mut area = app.report.area;
-    if ui.select("bug-area", rect(x, 106.0, 230.0, 38.0), &names, &mut area) {
+    if ui.select("bug-area", rect(ix, 116.0, area_w, 36.0), &names, &mut area) {
         app.report.area = area;
     }
-    let lx = x + 242.0;
-    ui.label(rect(lx, 84.0, col - 242.0, 18.0), "Gravidade", TEXT2);
-    ui.segment("bug-l", lx, 106.0, 38.0, &LEVELS, &mut app.report.level);
-    ui.c.text(rect(lx, 148.0, col - 242.0, 18.0), MEANING[app.report.level], 12.0, MUTED, Align::Left, Weight::Regular);
+    let gw = measure("Gravidade", 13.0, Weight::Regular, None).0;
+    ui.label(rect(lx, 94.0, gw + 6.0, 18.0), "Gravidade", TEXT2);
+    let sbw = (measure(LEVELS[app.report.level], 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    if lx + gw + 10.0 + sbw <= top_card.right() - 14.0 {
+        ui.badge(lx + gw + 10.0, 93.0, 20.0, LEVELS[app.report.level], sev_col);
+    }
+    ui.segment("bug-l", lx, 116.0, 36.0, &LEVELS, &mut app.report.level);
+    ui.c.text_fit(rect(lx, 158.0, rem_w, 20.0), MEANING[app.report.level], 12.0, sev_col.lerp(TEXT2, 0.35), Align::Left, Weight::Regular);
 
-    ui.label(rect(x, 172.0, col, 18.0), "O que aconteceu? Conte o que fez, o que esperava e o que viu.", TEXT2);
-    let field = rect(x, 194.0, col, bottom - 194.0);
-    ui.c.round(field, 8.0, SIDE);
-    ui.c.round_line(field, 8.0, BORDER, 1.0);
+    ui.label(rect(x, 200.0, col, 18.0), "O que aconteceu? Conte o que fez, o que esperava e o que viu.", TEXT2);
+    let field = rect(x, 222.0, col, (bottom - 222.0).max(80.0));
+    ui.c.round(field, 10.0, BG);
+    ui.c.round_line(field, 10.0, BORDER, 1.0);
     let inner = field.inset_xy(10.0, 8.0);
     let (hwnd, scale) = app.paint_window;
     if app.report.text.is_none() {
@@ -103,10 +133,10 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let y = bottom + 12.0;
     let mut extras = app.report.extras;
-    if ui.check("bug-extras", rect(x, y, 280.0, 36.0), "Incluir dados do PC e registro", &mut extras) {
+    if ui.switch("bug-extras", rect(x, y, 284.0, 36.0), "Incluir dados do PC e registro", &mut extras) {
         app.report.extras = extras;
     }
-    if ui.button("bug-see", rect(x + 288.0, y, 170.0, 36.0), "Ver o que vai junto", false) {
+    if ui.button("bug-see", rect(x + 292.0, y, 170.0, 36.0), "Ver o que vai junto", false) {
         app.prepare_report();
         app.report.view = View::Preview;
         ui.reset_scroll("bug-prev");
@@ -115,7 +145,7 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.c.text_wrap(rect(x, y + 40.0, w - 400.0, 36.0), "A página do GitHub é pública. Nome de usuário, nome do PC e caminhos de arquivo não vão junto.", 12.0, MUTED, Weight::Regular);
     let ready = !app.report.draft.trim().is_empty();
     let sw = 200.0;
-    if ui.button_ex("bug-send", rect(x + w - sw, y, sw, 40.0), "Enviar pelo navegador", true, ready) {
+    if ui.button_prism("bug-send", rect(x + w - sw, y, sw, 40.0), "Enviar pelo navegador", ready) {
         app.prepare_report();
         app.send_report();
         ui.s.needs_redraw = true;
@@ -158,7 +188,7 @@ fn sent(ui: &mut Ui, app: &mut App, a: Rect) {
     let short = app.report.ready.as_ref().is_some_and(|r| r.short);
     let list = steps(short, app.report.photo.is_some());
     let card = rect(x, 84.0, w, 48.0 + list.len() as f32 * 40.0 + 72.0);
-    ui.card(card);
+    ui.card_hero(card);
     ui.c.text(rect(x + 20.0, 98.0, w - 40.0, 24.0), "Falta só confirmar no navegador", 16.0, TEXT, Align::Left, Weight::Semibold);
     for (i, s) in list.iter().enumerate() {
         let y = 134.0 + i as f32 * 40.0;
@@ -188,7 +218,7 @@ fn sent(ui: &mut Ui, app: &mut App, a: Rect) {
         app.report.view = View::Form;
         ui.s.needs_redraw = true;
     }
-    if ui.button("bug-new", rect(x + w - bw, card.bottom() + 12.0, bw, 38.0), "Novo relatório", true) {
+    if ui.button_prism("bug-new", rect(x + w - bw, card.bottom() + 12.0, bw, 38.0), "Novo relatório", true) {
         app.report.reset();
         ui.s.needs_redraw = true;
     }
@@ -198,8 +228,12 @@ fn direct(ui: &mut Ui, app: &mut App, a: Rect) {
     let x = a.x + 28.0;
     let w = a.w - 56.0;
     let card = rect(x, 84.0, w, 230.0);
-    ui.card(card);
     let state = app.report.direct.lock().unwrap().clone();
+    if matches!(state, Direct::Done | Direct::Code(_)) {
+        ui.card_hero(card);
+    } else {
+        ui.card(card);
+    }
     let t = rect(x + 20.0, 104.0, w - 40.0, 24.0);
     let body = rect(x + 20.0, 136.0, w - 40.0, 60.0);
     match state {
@@ -234,6 +268,11 @@ fn direct(ui: &mut Ui, app: &mut App, a: Rect) {
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header(ui, a, "Reportar bug", "Preencha aqui. O navegador abre o GitHub com tudo escrito.");
+    if app.report.view != View::Preview {
+        let ver = format!("v{}", crate::sys::update::current());
+        let vw = (measure_raw(&ver, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        ui.badge_raw(a.right() - 28.0 - vw, 34.0, 22.0, &ver, ACCENT);
+    }
     if app.report.view != View::Form {
         if let Some(t) = &mut app.report.text {
             t.hide();
