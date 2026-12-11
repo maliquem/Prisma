@@ -188,7 +188,9 @@ unsafe extern "system" fn on_present(this: Ptr, sync: u32, flags: u32) -> i32 {
     let (ctx, flags) = pace::before_dxgi_present(this, sync, flags);
     let old: Present = std::mem::transmute(OLD_PRESENT.load(Relaxed));
     let hr = hdr::passthrough(|| old(this, sync, flags));
-    hdr::wait_upgraded(this, flags);
+    if hr == 0 {
+        hdr::wait_upgraded(this, flags);
+    }
     pace::after_dxgi_present(ctx);
     hdr::rehook();
     hr
@@ -199,7 +201,9 @@ unsafe extern "system" fn on_present1(this: Ptr, sync: u32, flags: u32, params: 
     let (ctx, flags) = pace::before_dxgi_present(this, sync, flags);
     let old: Present1 = std::mem::transmute(OLD_PRESENT1.load(Relaxed));
     let hr = hdr::passthrough(|| old(this, sync, flags, params));
-    hdr::wait_upgraded(this, flags);
+    if hr == 0 {
+        hdr::wait_upgraded(this, flags);
+    }
     pace::after_dxgi_present(ctx);
     hdr::rehook();
     hr

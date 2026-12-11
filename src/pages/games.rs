@@ -1126,6 +1126,7 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
                     app.cfg.meter_games[i] = row_g.clone();
                 } else {
                     app.cfg.meter_games.push(row_g.clone());
+                    app.apply_pads();
                 }
                 let _ = crate::meter::write_limit(&row_g);
                 app.cfg.save();
@@ -1201,12 +1202,14 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
     // Rodapé: Copiar opção Steam + Voltar ao padrão (reversível pelo diário).
     let fy = r.bottom() - 48.0;
     let bw = (r.w - 48.0) / 2.0;
-    if ui.button("gm-eng-steam", rect(r.x + 16.0, fy, bw, 36.0), "Copiar opção Steam", false) {
-        let needs_wrapper = app.cfg.hdr_games.iter().any(|h| h.exe.eq_ignore_ascii_case(exe) && h.mode == autohdr::PRISMA)
-            || app.cfg.meter_games.iter().any(|g| g.exe.eq_ignore_ascii_case(exe) && g.swap_upgrade);
-        let opt = engine_opt::steam_launch_option(exe, needs_wrapper);
-        if crate::capture::copy_text(app.hub, &opt) {
-            app.toast.info("Opção copiada para a Steam.");
+    let needs_wrapper = app.cfg.hdr_games.iter().any(|h| h.exe.eq_ignore_ascii_case(exe) && h.mode == autohdr::PRISMA)
+        || app.cfg.meter_games.iter().any(|g| g.exe.eq_ignore_ascii_case(exe) && g.swap_upgrade);
+    let steam_opt = engine_opt::steam_launch_option(exe, needs_wrapper);
+    if ui.button_ex("gm-eng-steam", rect(r.x + 16.0, fy, bw, 36.0), "Copiar opção Steam", false, steam_opt.is_some()) {
+        if let Some(opt) = steam_opt {
+            if crate::capture::copy_text(app.hub, &opt) {
+                app.toast.info("Opção copiada para a Steam.");
+            }
         }
     }
     if ui.button_ex("gm-eng-reset", rect(r.right() - 16.0 - bw, fy, bw, 36.0), "Voltar ao padrão", false, adjusted) {
