@@ -4631,3 +4631,14 @@ Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padr
 Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	Requires reboot. Restores the official Windows default (invariant TSC); reversible in the Journal.
 Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	Kernel driver DPC spike causing hitches and stutter (if using a 4000/8000 Hz mouse, try lowering to 1000 Hz / check usbxhci.sys).
 Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	Hardware/driver interrupt storm (check 4K/8KHz mouse, USB, network, and audio).
+Cadência	Pacing
+Async (VRR)	Async (VRR)
+Async	Async
+Front-Edge	Front-Edge
+Latent Sync	Latent Sync
+Pelo driver	Via driver
+Upgrade de Swapchain	Swapchain upgrade
+Flip + Tearing	Flip + Tearing
+Swapchain	Swapchain
+FG detectado: cadência via Reflex.	FG detected: pacing via Reflex.
+FG detectado: injeção pausada (use Driver/Reflex).	FG detected: injection paused (use Driver/Reflex).

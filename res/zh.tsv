@@ -4518,3 +4518,14 @@ Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padr
 Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	需要重启。恢复 Windows 官方默认值（不变 TSC）；可在日志中撤销。
 Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	内核驱动 DPC 峰值导致卡顿（若使用 4000/8000 Hz 鼠标，请尝试降至 1000 Hz 或检查 usbxhci.sys）。
 Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	硬件/驱动中断风暴（请检查 4K/8KHz 鼠标、USB、网卡和声卡）。
+Cadência	帧步调
+Async (VRR)	Async（VRR）
+Async	Async
+Front-Edge	Front-Edge
+Latent Sync	Latent Sync
+Pelo driver	由驱动控制
+Upgrade de Swapchain	Swapchain 升级
+Flip + Tearing	Flip + Tearing
+Swapchain	Swapchain
+FG detectado: cadência via Reflex.	检测到帧生成：已切换为 Reflex 步调。
+FG detectado: injeção pausada (use Driver/Reflex).	检测到帧生成：已暂停注入（请使用驱动/Reflex）。

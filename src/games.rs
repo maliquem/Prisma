@@ -230,7 +230,7 @@ pub fn rows(cfg: &Config, extra: &Extra, on: u16) -> Vec<Row> {
     let mut rows: Vec<Row> = cfg.games.iter().map(|g| Row { name: g.name.clone(), exe: g.exe().to_string(), path: g.path.clone(), store: g.store.clone(), size: g.size, listed: true, funcs: 0 }).collect();
     let mut mark = |bit: u16, exe: &str, path: &str| mark_row(&mut rows, on, bit, exe, path, false);
     for g in &cfg.meter_games {
-        if g.limit_mode != 0 || g.hdr != 0 || g.preset != 0 || g.show != 0 {
+        if g.limit_mode != 0 || g.hdr != 0 || g.preset != 0 || g.show != 0 || g.pace_mode != 0 || g.swap_upgrade {
             mark(METER, &g.exe, &g.path);
         }
         if !g.power.is_empty() || g.cpu_sets != 0 {

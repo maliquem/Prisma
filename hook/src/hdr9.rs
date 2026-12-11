@@ -19,26 +19,30 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
 use crate::hdr::{self, INSIDE};
-use crate::{export, patch, Ptr};
+use crate::{export, export_loaded, pace, patch, wide, Ptr};
 
 const SLOT_CREATE_DEVICE: usize = 16;
 const SLOT_RESET: usize = 16;
 const SLOT_PRESENT: usize = 17;
 const SLOT_SWAP_PRESENT: usize = 3;
+const SLOT_PRESENT_EX: usize = 121;
 /// Listas em giro: a cópia de um quadro não espera a do anterior.
 const RING: usize = 3;
 
 type CreateDevice = unsafe extern "system" fn(Ptr, u32, D3DDEVTYPE, HWND, u32, *mut D3DPRESENT_PARAMETERS, *mut Ptr) -> HRESULT;
 type Reset = unsafe extern "system" fn(Ptr, *mut D3DPRESENT_PARAMETERS) -> HRESULT;
 type Present = unsafe extern "system" fn(Ptr, *const RECT, *const RECT, HWND, Ptr) -> HRESULT;
+type PresentEx = unsafe extern "system" fn(Ptr, *const RECT, *const RECT, HWND, Ptr, u32) -> HRESULT;
 type SwapPresent = unsafe extern "system" fn(Ptr, *const RECT, *const RECT, HWND, Ptr, u32) -> HRESULT;
 type Create9 = unsafe extern "system" fn(u32) -> Ptr;
+type Create9Ex = unsafe extern "system" fn(u32, *mut Ptr) -> HRESULT;
 type Create9On12 = unsafe extern "system" fn(u32, *mut D3D9ON12_ARGS, u32) -> Ptr;
 type CreateD3D12 = unsafe extern "system" fn(Ptr, D3D_FEATURE_LEVEL, *const GUID, *mut Ptr) -> HRESULT;
 
 static OLD_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
 static OLD_RESET: AtomicUsize = AtomicUsize::new(0);
 static OLD_PRESENT: AtomicUsize = AtomicUsize::new(0);
+static OLD_PRESENT_EX: AtomicUsize = AtomicUsize::new(0);
 static OLD_SWAP_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 
@@ -243,16 +247,30 @@ unsafe extern "system" fn on_present(this: Ptr, src: *const RECT, dst: *const RE
     if let Some(hr) = show(this, |d| d.device, src) {
         return hr;
     }
+    let state = if INSIDE.get() { None } else { pace::before_simple_present() };
     let old: Present = std::mem::transmute(OLD_PRESENT.load(Relaxed));
-    old(this, src, dst, hwnd, dirty)
+    let hr = old(this, src, dst, hwnd, dirty);
+    pace::after_simple_present(state);
+    hr
+}
+
+unsafe extern "system" fn on_present_ex(this: Ptr, src: *const RECT, dst: *const RECT, hwnd: HWND, dirty: Ptr, flags: u32) -> HRESULT {
+    let state = if INSIDE.get() { None } else { pace::before_simple_present() };
+    let old: PresentEx = std::mem::transmute(OLD_PRESENT_EX.load(Relaxed));
+    let hr = old(this, src, dst, hwnd, dirty, flags);
+    pace::after_simple_present(state);
+    hr
 }
 
 unsafe extern "system" fn on_swap_present(this: Ptr, src: *const RECT, dst: *const RECT, hwnd: HWND, dirty: Ptr, flags: u32) -> HRESULT {
     if let Some(hr) = show(this, |d| d.swap, src) {
         return hr;
     }
+    let state = if INSIDE.get() { None } else { pace::before_simple_present() };
     let old: SwapPresent = std::mem::transmute(OLD_SWAP_PRESENT.load(Relaxed));
-    old(this, src, dst, hwnd, dirty, flags)
+    let hr = old(this, src, dst, hwnd, dirty, flags);
+    pace::after_simple_present(state);
+    hr
 }
 
 /// O `Reset` troca janela, tamanho e intervalo: a cadeia nossa sai antes e volta no próximo quadro em janela.
@@ -354,6 +372,70 @@ pub unsafe fn install() -> bool {
     }
     let d9 = IDirect3D9::from_raw(d9);
     patch(*(d9.as_raw() as *const *mut usize), SLOT_CREATE_DEVICE, on_create_device as *const () as usize, &OLD_CREATE_DEVICE)
+}
+
+/// Pacing em jogos DirectX 9 já abertos (somente se `d3d9.dll` já estiver carregada no processo).
+pub unsafe fn install_pace_if_loaded() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE};
+    let create = export_loaded("d3d9.dll", b"Direct3DCreate9\0");
+    if create.is_null() {
+        return false;
+    }
+    let wclass = wide("STATIC");
+    let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(wclass.as_ptr()), PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 2, 2, None, None, None, None) else {
+        return false;
+    };
+    let mut pp = D3DPRESENT_PARAMETERS {
+        BackBufferWidth: 2,
+        BackBufferHeight: 2,
+        BackBufferFormat: D3DFMT_UNKNOWN,
+        BackBufferCount: 1,
+        SwapEffect: D3DSWAPEFFECT_DISCARD,
+        hDeviceWindow: hwnd,
+        Windowed: TRUE,
+        ..Default::default()
+    };
+    let mut done = false;
+    let create_ex = export_loaded("d3d9.dll", b"Direct3DCreate9Ex\0");
+    if !create_ex.is_null() {
+        let create_ex: Create9Ex = std::mem::transmute(create_ex);
+        let mut raw9 = std::ptr::null_mut();
+        if create_ex(D3D_SDK_VERSION, &mut raw9).is_ok() && !raw9.is_null() {
+            let d9ex = IDirect3D9Ex::from_raw(raw9);
+            let mut dev = None;
+            let flags = (D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_DISABLE_DRIVER_MANAGEMENT) as u32;
+            if d9ex.CreateDeviceEx(0, D3DDEVTYPE_HAL, hwnd, flags, &mut pp, std::ptr::null_mut(), &mut dev).is_ok() {
+                if let Some(dev) = dev {
+                    let tbl = *(dev.as_raw() as *const *mut usize);
+                    done |= patch(tbl, SLOT_PRESENT, on_present as *const () as usize, &OLD_PRESENT);
+                    done |= patch(tbl, SLOT_PRESENT_EX, on_present_ex as *const () as usize, &OLD_PRESENT_EX);
+                    if let Ok(sc) = dev.GetSwapChain(0) {
+                        done |= patch(*(sc.as_raw() as *const *mut usize), SLOT_SWAP_PRESENT, on_swap_present as *const () as usize, &OLD_SWAP_PRESENT);
+                    }
+                }
+            }
+        }
+    }
+    if !done {
+        let create: Create9 = std::mem::transmute(create);
+        let d9 = create(D3D_SDK_VERSION);
+        if !d9.is_null() {
+            let d9 = IDirect3D9::from_raw(d9);
+            let mut dev = None;
+            let flags = (D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_DISABLE_DRIVER_MANAGEMENT) as u32;
+            if d9.CreateDevice(0, D3DDEVTYPE_HAL, hwnd, flags, &mut pp, &mut dev).is_ok() {
+                if let Some(dev) = dev {
+                    let tbl = *(dev.as_raw() as *const *mut usize);
+                    done |= patch(tbl, SLOT_PRESENT, on_present as *const () as usize, &OLD_PRESENT);
+                    if let Ok(sc) = dev.GetSwapChain(0) {
+                        done |= patch(*(sc.as_raw() as *const *mut usize), SLOT_SWAP_PRESENT, on_swap_present as *const () as usize, &OLD_SWAP_PRESENT);
+                    }
+                }
+            }
+        }
+    }
+    let _ = DestroyWindow(hwnd);
+    done
 }
 
 #[cfg(test)]

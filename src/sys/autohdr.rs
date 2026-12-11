@@ -419,10 +419,22 @@ fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
     let name = super::procs::exe_name(exe);
     let cfg = crate::config::Config::load();
     let line = join(args);
+    let swap_up = cfg.meter_games.iter().any(|g| g.exe.eq_ignore_ascii_case(&name) && g.swap_upgrade);
     if let Some(hdr) = game_hdr(&cfg, &name) {
-        match allowed(&cfg, exe).and_then(|_| crate::sys::inject::Limiter::launch(exe, &line, &hdr, working_dir)) {
+        match allowed(&cfg, exe).and_then(|_| crate::sys::inject::Limiter::launch_ex(exe, &line, Some(&hdr), working_dir, swap_up)) {
             Ok(l) => return serve(&l, &name, hdr),
             Err(e) => crate::config::log(&format!("HDR do Prisma: {name} abre sem ele ({e})")),
+        }
+    } else if swap_up {
+        match allowed(&cfg, exe).and_then(|_| crate::sys::inject::Limiter::launch_ex(exe, &line, None, working_dir, true)) {
+            Ok(l) => {
+                crate::config::log(&format!("Swapchain Upgrade: {name} aberto com Flip + Tearing"));
+                while l.exit_code().is_none() {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                return;
+            }
+            Err(e) => crate::config::log(&format!("Swapchain Upgrade: {name} abre sem ele ({e})")),
         }
     }
     let mut cmd = std::process::Command::new(exe);

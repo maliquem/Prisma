@@ -4518,3 +4518,14 @@ Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padr
 Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	Требует перезагрузки. Восстанавливает стандарт Windows (инвариантный TSC); обратимо в журнале.
 Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	Пик DPC в драйвере ядра вызывает фризы (если мышь на 4000/8000 Гц, попробуйте снизить до 1000 Гц / проверить usbxhci.sys).
 Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	Шторм прерываний оборудования/драйвера (проверьте мышь 4K/8K Гц, USB, сеть и звук).
+Cadência	Ритм кадров
+Async (VRR)	Async (VRR)
+Async	Async
+Front-Edge	Front-Edge
+Latent Sync	Latent Sync
+Pelo driver	Через драйвер
+Upgrade de Swapchain	Обновление Swapchain
+Flip + Tearing	Flip + Tearing
+Swapchain	Swapchain
+FG detectado: cadência via Reflex.	Обнаружен FG: ритм через Reflex.
+FG detectado: injeção pausada (use Driver/Reflex).	Обнаружен FG: инъекция приостановлена (используйте драйвер/Reflex).

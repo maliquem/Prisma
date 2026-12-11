@@ -80,6 +80,90 @@ static OLD_DRAW_INDEXED: AtomicUsize = AtomicUsize::new(0);
 static OLD_DRAW_INSTANCED: AtomicUsize = AtomicUsize::new(0);
 static OLD_DRAW_INDEXED_INSTANCED: AtomicUsize = AtomicUsize::new(0);
 static PROXIES: Mutex<Vec<Proxy>> = Mutex::new(Vec::new());
+static UPGRADED: Mutex<Vec<UpgradedChain>> = Mutex::new(Vec::new());
+
+struct UpgradedChain {
+    chain: usize,
+    added_flags: u32,
+    wait_handle: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn WaitForSingleObject(h: Ptr, ms: u32) -> u32;
+}
+
+/// Verifica suporte real da fábrica a `DXGI_FEATURE_PRESENT_ALLOW_TEARING` e devolve flags seguras a acrescentar.
+unsafe fn swap_upgrade_flags(factory: Ptr, orig_flags: u32, windowed: bool, msaa: u32) -> u32 {
+    if !crate::swap_upgrade_wanted() || !windowed || msaa > 1 {
+        return 0;
+    }
+    let mut added = 0u32;
+    let allow_tearing = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+    let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+    if orig_flags & allow_tearing == 0 {
+        if let Some(unk) = IUnknown::from_raw_borrowed(&factory) {
+            if let Ok(f5) = unk.cast::<IDXGIFactory5>() {
+                let mut supported = FALSE;
+                if f5
+                    .CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        &mut supported as *mut _ as *mut c_void,
+                        std::mem::size_of::<BOOL>() as u32,
+                    )
+                    .is_ok()
+                    && supported.as_bool()
+                {
+                    added |= allow_tearing;
+                }
+            }
+        }
+    }
+    if orig_flags & waitable == 0 {
+        added |= waitable;
+    }
+    added
+}
+
+/// Registra uma cadeia que recebeu Upgrade de Swapchain, configura `SetMaximumFrameLatency(1)` e guarda o waitable handle.
+unsafe fn register_upgraded(chain: Ptr, added_flags: u32) {
+    if chain.is_null() {
+        return;
+    }
+    let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+    let mut wait_handle = 0usize;
+    if added_flags & waitable != 0 {
+        if let Some(sc) = IDXGISwapChain::from_raw_borrowed(&chain) {
+            if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
+                let _ = sc2.SetMaximumFrameLatency(1);
+                let h = sc2.GetFrameLatencyWaitableObject();
+                if !h.is_invalid() {
+                    wait_handle = h.0 as usize;
+                }
+            }
+        }
+    }
+    let mut list = UPGRADED.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|u| u.chain != chain as usize);
+    list.push(UpgradedChain { chain: chain as usize, added_flags, wait_handle });
+    if let Some(s) = shared() {
+        s.swap_upgraded.store(1, Relaxed);
+    }
+}
+
+/// Aguarda o `FrameLatencyWaitableObject` da cadeia atualizada (teto de 100 ms para nunca travar).
+pub(crate) unsafe fn wait_upgraded(chain: Ptr, flags: u32) {
+    if flags & crate::PRESENT_TEST != 0 || chain.is_null() {
+        return;
+    }
+    let h = {
+        let list = UPGRADED.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().find(|u| u.chain == chain as usize).map_or(0, |u| u.wait_handle)
+    };
+    if h != 0 {
+        WaitForSingleObject(h as Ptr, 100);
+    }
+}
 
 /// Como saiu o último quadro, em `Shared::hdr_split`.
 pub const SPLIT_NONE: u32 = 0; // nada desenhado depois de um passe de tela cheia: tudo junto, como antes
@@ -854,23 +938,40 @@ fn prune(keep: impl Fn(usize, usize) -> bool) {
     }
 }
 
+/// Decide se a swapchain original ainda precisa de upgrade (evita tocar em jogos já em Flip + Waitable + Tearing).
+fn needs_swap_upgrade(swap_effect: DXGI_SWAP_EFFECT, buffer_count: u32, added_flags: u32) -> bool {
+    let is_flip = swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD || swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    !is_flip || buffer_count < 2 || added_flags != 0
+}
+
+/// Preserva `FLIP_SEQUENTIAL` quando o jogo já o pediu; só promove modelos BitBlt antigos para `FLIP_DISCARD`.
+fn upgrade_swap_effect(swap_effect: DXGI_SWAP_EFFECT) -> DXGI_SWAP_EFFECT {
+    if swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD || swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
+        swap_effect
+    } else {
+        DXGI_SWAP_EFFECT_FLIP_DISCARD
+    }
+}
+
 /// Cria a cadeia FP16 e o proxy; se algo falhar, cria a cadeia que o jogo pediu, sem HDR.
-unsafe fn proxied(device: Ptr, hwnd: HWND, want: Want, out: *mut Ptr, real: impl Fn() -> HRESULT, plain: impl Fn() -> HRESULT) -> HRESULT {
+/// Devolve `(hr, used_real)` onde `used_real == true` apenas se `*out` veio de `real()` (e não do fallback `plain()`).
+unsafe fn proxied(device: Ptr, hwnd: HWND, want: Want, out: *mut Ptr, real: impl Fn() -> HRESULT, plain: impl Fn() -> HRESULT) -> (HRESULT, bool) {
     let fit = !INSIDE.get() && !out.is_null() && wanted() && screen_hdr(hwnd);
     // No D3D11 o jogo dá o dispositivo; no D3D12, a fila de comandos.
     let (dev, queue) = if fit { (d3d11(device), hdr12::queue(device)) } else { (None, None) };
     if dev.is_none() && queue.is_none() {
-        return created(plain(), out, hwnd);
+        return (created(plain(), out, hwnd), false);
     }
     INSIDE.set(true);
     let mut hr = real();
+    let mut used_real = false;
     // Outro mod no caminho (ERSS com ForceHDR) pode trocar o FP16 pedido: o proxy desenharia num formato
     // que não é o dele e o D3D12 derrubaria o dispositivo. Aí a cadeia fica como ele fez, sem o HDR do Prisma.
     let fp16 = || IDXGISwapChain::from_raw_borrowed(&*out).and_then(|c| c.GetDesc().ok()).is_some_and(|d| d.BufferDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
     if hr.is_ok() && !fp16() {
         note(HRESULT(crate::OTHER_FORMAT as i32));
         INSIDE.set(false);
-        return created(hr, out, hwnd);
+        return (created(hr, out, hwnd), true);
     }
     if hr.is_ok() {
         hook_chain(*out);
@@ -886,6 +987,7 @@ unsafe fn proxied(device: Ptr, hwnd: HWND, want: Want, out: *mut Ptr, real: impl
         };
         match made {
             Ok(()) => {
+                used_real = true;
                 if let Some(s) = shared() {
                     s.hdr_chains.fetch_add(1, Relaxed);
                 }
@@ -902,7 +1004,7 @@ unsafe fn proxied(device: Ptr, hwnd: HWND, want: Want, out: *mut Ptr, real: impl
         hr = created(plain(), out, hwnd);
     }
     INSIDE.set(false);
-    hr
+    (hr, used_real)
 }
 
 unsafe extern "system" fn on_create(this: Ptr, device: Ptr, desc: *const DXGI_SWAP_CHAIN_DESC, out: *mut Ptr) -> HRESULT {
@@ -911,8 +1013,25 @@ unsafe extern "system" fn on_create(this: Ptr, device: Ptr, desc: *const DXGI_SW
         return old(this, device, desc, out);
     }
     let d = *desc;
-    // shortcut: tela cheia exclusiva passa direto, sem HDR; fica para a próxima fase.
+    // shortcut: tela cheia exclusiva passa direto, sem HDR nem upgrade.
     if !d.Windowed.as_bool() {
+        return created(old(this, device, desc, out), out, d.OutputWindow);
+    }
+    let added = swap_upgrade_flags(this, d.Flags, true, d.SampleDesc.Count);
+    if !wanted() {
+        if crate::swap_upgrade_wanted() && d.SampleDesc.Count <= 1 && !INSIDE.get() && needs_swap_upgrade(d.SwapEffect, d.BufferCount, added) {
+            let mut up = d;
+            up.SwapEffect = upgrade_swap_effect(d.SwapEffect);
+            up.BufferCount = d.BufferCount.max(2);
+            up.Flags = (d.Flags & !GDI_COMPATIBLE) | added;
+            let hr = passthrough(|| old(this, device, &up, out));
+            if hr.is_ok() {
+                if !out.is_null() && !(*out).is_null() {
+                    register_upgraded(*out, added);
+                }
+                return created(hr, out, d.OutputWindow);
+            }
+        }
         return created(old(this, device, desc, out), out, d.OutputWindow);
     }
     let want = Want::new(d.BufferDesc.Width, d.BufferDesc.Height, d.BufferDesc.Format, d.SampleDesc.Count, d.BufferUsage.0);
@@ -922,8 +1041,12 @@ unsafe extern "system" fn on_create(this: Ptr, device: Ptr, desc: *const DXGI_SW
     real.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     real.BufferCount = d.BufferCount.max(2);
     real.SwapEffect = flip(d.SwapEffect);
-    real.Flags &= !GDI_COMPATIBLE;
-    proxied(device, d.OutputWindow, want, out, || old(this, device, &real, out), || old(this, device, desc, out))
+    real.Flags = (d.Flags & !GDI_COMPATIBLE) | added;
+    let (hr, used_real) = proxied(device, d.OutputWindow, want, out, || old(this, device, &real, out), || old(this, device, desc, out));
+    if used_real && hr.is_ok() && added != 0 && !out.is_null() && !(*out).is_null() {
+        register_upgraded(*out, added);
+    }
+    hr
 }
 
 unsafe extern "system" fn on_create_hwnd(this: Ptr, device: Ptr, hwnd: HWND, desc: *const DXGI_SWAP_CHAIN_DESC1, fs: *const DXGI_SWAP_CHAIN_FULLSCREEN_DESC, output: Ptr, out: *mut Ptr) -> HRESULT {
@@ -932,6 +1055,26 @@ unsafe extern "system" fn on_create_hwnd(this: Ptr, device: Ptr, hwnd: HWND, des
         return created(old(this, device, hwnd, desc, fs, output, out), out, hwnd);
     }
     let d = *desc;
+    let added = swap_upgrade_flags(this, d.Flags, true, d.SampleDesc.Count);
+    if !wanted() {
+        if crate::swap_upgrade_wanted() && d.SampleDesc.Count <= 1 && !INSIDE.get() && needs_swap_upgrade(d.SwapEffect, d.BufferCount, added) {
+            let mut up = d;
+            up.SwapEffect = upgrade_swap_effect(d.SwapEffect);
+            up.BufferCount = d.BufferCount.max(2);
+            up.Flags = (d.Flags & !GDI_COMPATIBLE) | added;
+            if up.Scaling == DXGI_SCALING_NONE && up.SwapEffect != d.SwapEffect {
+                up.Scaling = DXGI_SCALING_STRETCH;
+            }
+            let hr = passthrough(|| old(this, device, hwnd, &up, fs, output, out));
+            if hr.is_ok() {
+                if !out.is_null() && !(*out).is_null() {
+                    register_upgraded(*out, added);
+                }
+                return created(hr, out, hwnd);
+            }
+        }
+        return created(old(this, device, hwnd, desc, fs, output, out), out, hwnd);
+    }
     let want = Want::new(d.Width, d.Height, d.Format, d.SampleDesc.Count, d.BufferUsage.0);
     let mut real = d;
     real.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -939,11 +1082,15 @@ unsafe extern "system" fn on_create_hwnd(this: Ptr, device: Ptr, hwnd: HWND, des
     real.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     real.BufferCount = d.BufferCount.max(2);
     real.SwapEffect = flip(d.SwapEffect);
-    real.Flags &= !GDI_COMPATIBLE;
+    real.Flags = (d.Flags & !GDI_COMPATIBLE) | added;
     if real.Scaling == DXGI_SCALING_NONE && real.SwapEffect != d.SwapEffect {
         real.Scaling = DXGI_SCALING_STRETCH;
     }
-    proxied(device, hwnd, want, out, || old(this, device, hwnd, &real, fs, output, out), || old(this, device, hwnd, desc, fs, output, out))
+    let (hr, used_real) = proxied(device, hwnd, want, out, || old(this, device, hwnd, &real, fs, output, out), || old(this, device, hwnd, desc, fs, output, out));
+    if used_real && hr.is_ok() && added != 0 && !out.is_null() && !(*out).is_null() {
+        register_upgraded(*out, added);
+    }
+    hr
 }
 
 unsafe extern "system" fn on_get_buffer(this: Ptr, index: u32, riid: *const GUID, out: *mut Ptr) -> HRESULT {
@@ -1128,18 +1275,31 @@ unsafe extern "system" fn on_draw_indexed_instanced(this: Ptr, count: u32, insta
     drawn(this, count, instances);
 }
 
-/// `ResizeBuffers` e `ResizeBuffers1`: a cadeia de verdade segue FP16 e o buffer do jogo é refeito.
+/// `ResizeBuffers` e `ResizeBuffers1`: a cadeia de verdade segue FP16 e preserva flags de Upgrade de Swapchain.
 unsafe fn resize(this: Ptr, count: u32, format: DXGI_FORMAT, flags: u32, call: impl FnOnce(u32, DXGI_FORMAT, u32) -> HRESULT) -> HRESULT {
+    let extra_flags = UPGRADED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|u| u.chain == this as usize)
+        .map_or(0, |u| u.added_flags);
     let mut list = proxies();
     let Some(p) = list.iter_mut().find(|p| !INSIDE.get() && p.chain == this as usize) else {
         drop(list);
-        if INSIDE.get() || !hdr12::has(this) {
+        if INSIDE.get() {
             return call(count, format, flags);
         }
-        return hdr12::resize(this, count, format, flags & !GDI_COMPATIBLE, call);
+        if hdr12::has(this) {
+            return hdr12::resize(this, count, format, (flags & !GDI_COMPATIBLE) | extra_flags, call);
+        }
+        if extra_flags != 0 {
+            let c = if count == 0 { 0 } else { count.max(2) };
+            return call(c, format, (flags & !GDI_COMPATIBLE) | extra_flags);
+        }
+        return call(count, format, flags);
     };
     p.drop_buffers();
-    let hr = passthrough(|| call(if count == 0 { 0 } else { count.max(2) }, DXGI_FORMAT_R16G16B16A16_FLOAT, flags & !GDI_COMPATIBLE));
+    let hr = passthrough(|| call(if count == 0 { 0 } else { count.max(2) }, DXGI_FORMAT_R16G16B16A16_FLOAT, (flags & !GDI_COMPATIBLE) | extra_flags));
     if format != DXGI_FORMAT_UNKNOWN {
         p.want.format = format;
     }
@@ -1368,5 +1528,17 @@ mod tests {
         assert!(!f.untold());
         assert_eq!(f.mode(false), MODE_SCRGB);
         assert!(takes(f.format, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
+    }
+
+    #[test]
+    fn swap_upgrade_skips_native_flip_waitable() {
+        assert!(!needs_swap_upgrade(DXGI_SWAP_EFFECT_FLIP_DISCARD, 2, 0));
+        assert!(!needs_swap_upgrade(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 3, 0));
+        assert!(needs_swap_upgrade(DXGI_SWAP_EFFECT_DISCARD, 2, 0));
+        assert!(needs_swap_upgrade(DXGI_SWAP_EFFECT_FLIP_DISCARD, 1, 0));
+        assert!(needs_swap_upgrade(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32));
+        assert_eq!(upgrade_swap_effect(DXGI_SWAP_EFFECT_DISCARD), DXGI_SWAP_EFFECT_FLIP_DISCARD);
+        assert_eq!(upgrade_swap_effect(DXGI_SWAP_EFFECT_SEQUENTIAL), DXGI_SWAP_EFFECT_FLIP_DISCARD);
+        assert_eq!(upgrade_swap_effect(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL), DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
     }
 }

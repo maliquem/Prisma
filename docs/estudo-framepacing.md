@@ -1,8 +1,8 @@
 # Estudo e Plano: Framepacing no Prisma (Driver, Windows e Engines)
 
 Serve para: especificar a evolução do Prisma além do limitador Front-Edge atual — cobrindo telemetria real (`MsBetweenDisplayChange`, `PresentMode`, `GPUBusy`), Radar determinístico de engasgos, higiene de Driver/Windows 11, Limitador 2.0 multi-modo e otimização segura por engine (Unreal 4/5 e Unity).
-Estado (2026-12-11): decisões da usuária registradas; branch `feat/framepacing` (sobre `feat/diagnostico-sistema`); **Fase 1** (`4f71624`) e **Fase 2** concluídas (0 warnings, testes unitários + revisão Watcher + auditoria visual).
-Próximo passo: iniciar **Fase 3** (seção 5) — Limitador 2.0 & Swapchain Engine (`hook` + `meter.rs`).
+Estado (2026-12-11): decisões da usuária registradas; branch `feat/framepacing` (sobre `feat/diagnostico-sistema`); **Fase 1** (`4f71624`), **Fase 2** (`4768e8b`) e **Fase 3** concluídas (0 warnings, testes unitários + revisão Watcher + auditoria visual).
+Próximo passo: iniciar **Fase 4** (seção 6) — Engine Advisor & Optimizer (opções explícitas por jogo para UE4/5 e Unity).
 Estudo detalhado de referência (humano): artefato `estudo_framepacing_prisma.md` da sessão `c3c3d6fe-92ab-4cf6-aefd-3612329100db`.
 
 ---

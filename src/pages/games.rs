@@ -277,7 +277,7 @@ fn note(ui: &Ui, r: Rect, k: usize, s: &str, c: Color) {
 fn rows_of(bit: u16, app: &App, exe: &str, extra: &gm::Extra) -> usize {
     match bit {
         gm::PAD => 1 + (extra.pads.iter().filter(|(_, e)| e.eq_ignore_ascii_case(exe)).count() > 1) as usize,
-        gm::METER => 7,
+        gm::METER => 9,
         gm::HDR => 2,
         gm::SOUND => 3 + app.cfg.snd_apps.iter().any(|a| a.exe.eq_ignore_ascii_case(exe) && a.pinned) as usize,
         gm::SHADER | gm::FULL | gm::NVIDIA => 2,
@@ -589,7 +589,7 @@ fn reset(app: &mut App, bit: u16, exe: &str) {
             if let Some(g) = app.cfg.meter_games.iter_mut().find(|g| same(&g.exe)) {
                 // Só tira do driver o que havia: sem NVIDIA, um jogo só com o medidor ao abrir não avisa erro.
                 let (limit, preset) = (g.limit_mode != 0, g.preset != 0);
-                (g.limit_mode, g.hdr, g.preset, g.show) = (0, 0, 0, 0);
+                (g.limit_mode, g.hdr, g.preset, g.show, g.pace_mode, g.swap_upgrade) = (0, 0, 0, 0, 0, false);
                 let g = g.clone();
                 if !((!limit || crate::meter::write_limit(&g)) & (!preset || crate::meter::write_preset(&g))) {
                     app.toast.info("Não consegui gravar no driver NVIDIA.");
@@ -650,8 +650,8 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
     let mut g = at.map(|i| app.cfg.meter_games[i].clone()).unwrap_or_else(|| App::meter_row(exe, path));
     let (mut limit, mut preset, mut changed) = (false, false, false);
     let opts = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let mut m = g.limit_mode as usize;
-    if ui.select("gm-ml", row(ui, r, 0, "Limitador"), &opts(&["Desligado", "Automático", "Manual"]), &mut m) {
+    let mut m = g.limit_mode.min(3) as usize;
+    if ui.select("gm-ml", row(ui, r, 0, "Limitador"), &opts(&["Desligado", "Automático", "Manual", "Dinâmico"]), &mut m) {
         g.limit_mode = m as u8;
         if m == 1 || g.limit_fps == 0 {
             g.limit_fps = crate::meter::first_limit(app.refresh_hz());
@@ -663,11 +663,12 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
     }
     let fr = row(ui, r, 1, "FPS");
     match g.limit_mode {
-        2 => limit |= ui.stepper("gm-mf", fr, &mut g.limit_fps, (20, 1023), 1, ""),
+        2 | 3 => limit |= ui.stepper("gm-mf", fr, &mut g.limit_fps, (20, 1023), 1, ""),
         1 => ui.c.text(fr, &g.limit_fps.to_string(), 13.0, TEXT, Align::Left, Weight::Regular),
         _ => ui.c.text(fr, "—", 13.0, MUTED, Align::Left, Weight::Regular),
     }
-    let mut m = crate::meter::uses_injection(&g) as usize;
+    let use_inj = !protected && crate::meter::uses_injection(&g);
+    let mut m = use_inj as usize;
     if ui.select("gm-mm", row(ui, r, 2, "Método"), &opts(&["Driver", "Injeção"]), &mut m) {
         if m == 1 && protected {
             app.toast.info("Injeção bloqueada: anti-cheat detectado.");
@@ -677,17 +678,37 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
             limit = true;
         }
     }
+    let cr = row(ui, r, 3, "Cadência");
+    if use_inj {
+        let mut m = g.pace_mode.min(3) as usize;
+        if ui.select("gm-mc", cr, &opts(&crate::sys::inject::PACE_LABELS), &mut m) {
+            g.pace_mode = m as u8;
+            changed = true;
+        }
+    } else {
+        ui.c.text(cr, "Pelo driver", 12.0, MUTED, Align::Left, Weight::Regular);
+    }
+    let sr = row(ui, r, 4, "Upgrade de Swapchain");
+    if protected {
+        ui.c.text(sr, "Anti-cheat", 12.0, MUTED, Align::Left, Weight::Regular);
+    } else {
+        let mut sm = g.swap_upgrade as usize;
+        if ui.select("gm-msw", sr, &opts(&["Desligado", "Flip + Tearing"]), &mut sm) {
+            g.swap_upgrade = sm == 1;
+            changed = true;
+        }
+    }
     let mut m = g.limit_real as usize;
-    if ui.select("gm-mu", row(ui, r, 3, "Limitando"), &opts(&["Com geração", "FPS real"]), &mut m) {
+    if ui.select("gm-mu", row(ui, r, 5, "Limitando"), &opts(&["Com geração", "FPS real"]), &mut m) {
         g.limit_real = m == 1;
         limit = true;
     }
     let mut m = g.hdr as usize;
-    if ui.select("gm-mh", row(ui, r, 4, "HDR do Windows ao abrir"), &opts(&["Padrão", "Ligar", "Não ligar"]), &mut m) {
+    if ui.select("gm-mh", row(ui, r, 6, "HDR do Windows ao abrir"), &opts(&["Padrão", "Ligar", "Não ligar"]), &mut m) {
         g.hdr = m as u8;
         changed = true;
     }
-    let pr = row(ui, r, 5, "Perfil DLSS");
+    let pr = row(ui, r, 7, "Perfil DLSS");
     match crate::meter::has_dlss(&g.path) {
         Some(true) => {
             let mut m = g.preset as usize;
@@ -700,7 +721,7 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
         None => ui.c.text(pr, "…", 12.0, MUTED, Align::Left, Weight::Regular),
     }
     let mut m = g.show as usize;
-    if ui.select("gm-ms", row(ui, r, 6, "Medidor ao abrir"), &opts(&["Nenhum", "Compacto", "Completo"]), &mut m) {
+    if ui.select("gm-ms", row(ui, r, 8, "Medidor ao abrir"), &opts(&["Nenhum", "Compacto", "Completo"]), &mut m) {
         g.show = m as u8;
         changed = true;
     }
