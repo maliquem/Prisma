@@ -1305,21 +1305,28 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         if !snap.video.dx_user_global_settings.is_empty() {
             ev.push(format!("DirectXUserGlobalSettings: {}.", snap.video.dx_user_global_settings));
         }
+        let mpo_fully_off = snap.video.mpo_disabled && (snap.windows.build < 26100 || snap.video.mpo_min_fps_zero);
         ev.push(format!(
             "HAGS: {} · MPO: {}.",
             match snap.video.hags_on { Some(true) => "Ligado", Some(false) => "Desligado", None => "Padrão" },
-            if snap.video.mpo_disabled { "Desligado (OverlayTestMode=5)" } else { "Ligado (padrão)" }
+            if mpo_fully_off {
+                "Desligado (OverlayTestMode=5 + OverlayMinFPS=0)"
+            } else if snap.video.mpo_disabled {
+                "Parcial (OverlayTestMode=5 sem OverlayMinFPS=0)"
+            } else {
+                "Ligado (padrão)"
+            }
         ));
         let mut fixes = vec![AutoFix {
             id: "toggle-mpo".into(),
-            title: if snap.video.mpo_disabled { t("Religar MPO do DWM (padrão)") } else { t("Desligar MPO temporariamente para teste") },
-            what_changes: t("Alterna `HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\\OverlayTestMode` (5 = desligado, ausente = padrão)."),
+            title: if mpo_fully_off { t("Religar MPO do DWM (padrão)") } else { t("Desligar MPO temporariamente para teste") },
+            what_changes: t("Alterna `HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\\OverlayTestMode` (=5) e `OverlayMinFPS` (=0) juntos (necessário no Win 11 24H2/25H2)."),
             tier: RiskTier::S2,
             needs_admin: true,
             needs_reboot: true,
             reversible: true,
             risk_warning: t("Pede reinício. Desligar MPO pode eliminar engasgos/telas pretas em HDMI 2.1/VRR e pode ser revertido no Diário."),
-            op: FixOp::ToggleMpo { disable: !snap.video.mpo_disabled },
+            op: FixOp::ToggleMpo { disable: !mpo_fully_off },
         }];
         if let Some(hags_on) = snap.video.hags_on {
             fixes.push(AutoFix {
@@ -1474,6 +1481,206 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         });
     }
 
+    // Cache de shaders NVIDIA: desligado ou abaixo de 10 GB (causa evicção e stutter repetido em UE4/UE5/DX12)
+    if snap.video.nv_drs_read {
+        let sc_disabled = snap.video.nv_shader_cache_on == Some(0)
+            || (snap.video.nv_shader_cache_size_mine && snap.video.nv_shader_cache_size == Some(0));
+        let sc_small = !sc_disabled
+            && ((!snap.video.nv_shader_cache_size_mine
+                && snap.video.nv_shader_cache_size.unwrap_or(0x1000) < crate::sys::drs::SHADER_CACHE_10GB)
+                || (snap.video.nv_shader_cache_size_mine
+                    && snap.video.nv_shader_cache_size.is_some_and(|v| v < crate::sys::drs::SHADER_CACHE_10GB)));
+        if sc_disabled {
+            out.push(Diagnosis {
+                id: "vid-nv-shader-off".into(),
+                code: "VID_SHADER_CAP".into(),
+                domain: Domain::Video,
+                severity: Severity::Alto,
+                confidence: Confidence::Comprovado,
+                title: t("Cache de shaders da NVIDIA desligado"),
+                summary: t("Com o cache de shaders desligado, cada partida recompila shaders do zero, gerando engasgos pesados em jogos DX11/DX12/Vulkan."),
+                evidence: vec![format!(
+                    "DRS global: Cache de shaders (0x00198FFF) = {:?} · Tamanho (0x00AC8497) = {:?}.",
+                    snap.video.nv_shader_cache_on, snap.video.nv_shader_cache_size
+                )],
+                fixes: vec![AutoFix {
+                    id: "nv-shader-cache-10gb".into(),
+                    title: t("Ligar cache de shaders NVIDIA e definir para 10 GB"),
+                    what_changes: t("Ativa `0x00198FFF = 1` e define `0x00AC8497 = 10 GB` no perfil global NVIDIA."),
+                    tier: RiskTier::S1,
+                    needs_admin: false,
+                    needs_reboot: false,
+                    reversible: true,
+                    risk_warning: t("Usa até 10 GB em disco para guardar shaders compilados e eliminar recompilações repetidas; reversível no Diário."),
+                    op: FixOp::SetNvidiaShaderCache { enable: true, size: Some(crate::sys::drs::SHADER_CACHE_10GB) },
+                }],
+                guide: None,
+            });
+        } else if sc_small {
+            let cur_lbl = if !snap.video.nv_shader_cache_size_mine {
+                t("Padrão do driver (~4 GB)")
+            } else {
+                match snap.video.nv_shader_cache_size {
+                    Some(0x400) => "1 GB".into(),
+                    Some(0x1000) => "4 GB".into(),
+                    Some(0x2000) => "8 GB".into(),
+                    Some(v) => format!("0x{v:X}"),
+                    None => t("Padrão"),
+                }
+            };
+            out.push(Diagnosis {
+                id: "vid-nv-shader-small".into(),
+                code: "VID_SHADER_CAP".into(),
+                domain: Domain::Video,
+                severity: Severity::Dica,
+                confidence: Confidence::Forte,
+                title: t1("Cache de shaders NVIDIA pequeno ({})", &cur_lbl),
+                summary: t("O teto padrão de ~4 GB expulsa shaders antigos ao alternar entre poucos jogos modernos (UE4/UE5/DX12), fazendo o shader stutter voltar."),
+                evidence: vec![format!("DRS global 0x00AC8497: {cur_lbl} (recomendado: 10 GB ou Ilimitado).")],
+                fixes: vec![
+                    AutoFix {
+                        id: "nv-shader-cache-10gb".into(),
+                        title: t("Aumentar cache de shaders NVIDIA para 10 GB"),
+                        what_changes: t("Grava `Tamanho do cache de shaders = 10 GB` (0x2800) no perfil global NVIDIA."),
+                        tier: RiskTier::S1,
+                        needs_admin: false,
+                        needs_reboot: false,
+                        reversible: true,
+                        risk_warning: t("Reserva até 10 GB em C: conforme os jogos compilam shaders; reversível em 1 clique no Diário."),
+                        op: FixOp::SetNvidiaShaderCache { enable: false, size: Some(crate::sys::drs::SHADER_CACHE_10GB) },
+                    },
+                    AutoFix {
+                        id: "nv-shader-cache-unlimited".into(),
+                        title: t("Definir cache de shaders NVIDIA como Ilimitado"),
+                        what_changes: t("Grava `Tamanho do cache de shaders = Ilimitado` (0xFFFFFFFF) no perfil global NVIDIA."),
+                        tier: RiskTier::S1,
+                        needs_admin: false,
+                        needs_reboot: false,
+                        reversible: true,
+                        risk_warning: t("Evita expulsão de shaders entre vários jogos; monitore o espaço livre em C: se jogar muitos títulos grandes."),
+                        op: FixOp::SetNvidiaShaderCache { enable: false, size: Some(crate::sys::drs::SHADER_CACHE_UNLIMITED) },
+                    },
+                ],
+                guide: None,
+            });
+        }
+    }
+
+    // Saúde dos caches de shader em disco (NVIDIA DXCache/GLCache/NV_Cache, D3DSCache, Steam) + aviso pós-troca de driver
+    let c = &snap.storage.caches;
+    let gpu_sc_bytes = c.nv_dx_bytes + c.nv_gl_bytes + c.nv_legacy_bytes + c.d3ds_bytes;
+    let now_s = (snap.collected_at_ms / 1000).max(0) as u64;
+    let recent_driver = snap
+        .video
+        .nv_driver_date_epoch_s
+        .is_some_and(|drv_s| now_s > drv_s && now_s.saturating_sub(drv_s) <= 7 * 86_400);
+    if gpu_sc_bytes >= (2u64 << 30) || (recent_driver && (gpu_sc_bytes > 0 || snap.video.nvml.is_some())) {
+        let mut ev = Vec::new();
+        if c.nv_dx_bytes > 0 {
+            ev.push(format!("NVIDIA DXCache: {} ({} arquivos).", fmt_mb(c.nv_dx_bytes), c.nv_dx_files));
+        }
+        if c.nv_gl_bytes > 0 {
+            ev.push(format!("NVIDIA GLCache: {} ({} arquivos).", fmt_mb(c.nv_gl_bytes), c.nv_gl_files));
+        }
+        if c.nv_legacy_bytes > 0 {
+            ev.push(format!("NVIDIA NV_Cache (legado): {}.", fmt_mb(c.nv_legacy_bytes)));
+        }
+        if c.d3ds_bytes > 0 {
+            ev.push(format!("DirectX D3DSCache: {}.", fmt_mb(c.d3ds_bytes)));
+        }
+        if c.steam_shader_bytes > 0 {
+            ev.push(format!("Steam shadercache (somente leitura): {} ({} arquivos).", fmt_mb(c.steam_shader_bytes), c.steam_shader_files));
+        }
+        if recent_driver {
+            ev.push(t1("Driver NVIDIA recente ({}): recompilação de shaders nas primeiras partidas é esperada.", &snap.video.nv_driver_date));
+        }
+        let mut targets = Vec::new();
+        if c.nv_dx_bytes > 0 {
+            targets.push(SafeCacheTarget::NvidiaDxCache);
+        }
+        if c.nv_gl_bytes > 0 {
+            targets.push(SafeCacheTarget::NvidiaGlCache);
+        }
+        if c.nv_legacy_bytes > 0 {
+            targets.push(SafeCacheTarget::NvidiaLegacyCache);
+        }
+        if c.d3ds_bytes > 0 {
+            targets.push(SafeCacheTarget::D3dsCache);
+        }
+        let fixes = if !targets.is_empty() && gpu_sc_bytes >= (512 << 20) {
+            vec![AutoFix {
+                id: "clean-shader-caches".into(),
+                title: t1("Limpar caches de shader da GPU ({})", fmt_gb(gpu_sc_bytes)),
+                what_changes: t("Limpa apenas DXCache, GLCache, NV_Cache e D3DSCache (sem tocar em Steam nem NGX/DLSS)."),
+                tier: RiskTier::S1,
+                needs_admin: false,
+                needs_reboot: false,
+                reversible: false,
+                risk_warning: t("Use somente se estiver com travamentos por cache corrompido ou precisando liberar espaço: a próxima abertura de cada jogo vai recompilar shaders."),
+                op: FixOp::CleanSafeCaches { targets },
+            }]
+        } else {
+            Vec::new()
+        };
+        out.push(Diagnosis {
+            id: "vid-shader-health".into(),
+            code: "VID_SHADER_HEALTH".into(),
+            domain: Domain::Video,
+            severity: Severity::Dica,
+            confidence: Confidence::Comprovado,
+            title: if recent_driver {
+                t("Driver NVIDIA recém-atualizado: cache de shaders em reconstrução")
+            } else {
+                t1("Caches de shaders da GPU ocupando {}", fmt_gb(gpu_sc_bytes))
+            },
+            summary: if recent_driver {
+                t("Após atualizar o driver de vídeo, o cache de shaders é reconstruído sob demanda — engasgos nos primeiros minutos de cada jogo são normais até o cache encher.")
+            } else {
+                t("Caches de shader grandes são normais quando você joga vários títulos, mas limpar seletivamente ajuda se um jogo passou a engasgar após atualização.")
+            },
+            evidence: ev,
+            fixes,
+            guide: None,
+        });
+    }
+
+    // NVIDIA vrrFrameSplitBehavior (cintilação VRR/OLED perto de 60 FPS por LFC prematuro)
+    let has_high_hz = snap.video.displays.iter().any(|d| d.max_hz >= 120);
+    if has_high_hz
+        && !snap.video.nv_display_subkey.is_empty()
+        && !crate::sys::shadercache::vrr_split_is_lowest(snap.video.nv_vrr_frame_split)
+    {
+        out.push(Diagnosis {
+            id: "vid-nv-vrr-lfc".into(),
+            code: "VID_VRR_LFC".into(),
+            domain: Domain::Video,
+            severity: Severity::Dica,
+            confidence: Confidence::Indicativo,
+            title: t("Ajuste opcional para cintilação VRR/OLED perto de 60 FPS (LFC NVIDIA)"),
+            summary: t("Em monitores/TVs OLED ou VRR >= 120 Hz, o padrão da NVIDIA dobra quadros (LFC) cedo demais perto de 60 FPS. Trocar `vrrFrameSplitBehavior` para Menor multiplicador reduz a cintilação (também acessível em Driver NVIDIA)."),
+            evidence: vec![format!(
+                "Adaptador NVIDIA (classe {}) · vrrFrameSplitBehavior = {}.",
+                snap.video.nv_display_subkey,
+                snap.video.nv_vrr_frame_split.map_or("Padrão (0x80000055)".into(), |v| format!("0x{v:08X}"))
+            )],
+            fixes: vec![AutoFix {
+                id: "nv-vrr-lowest-lfc".into(),
+                title: t("Usar Menor multiplicador LFC (`vrrFrameSplitBehavior = 0x80010055`)"),
+                what_changes: t1("Grava `vrrFrameSplitBehavior = 0x80010055` na subchave NVIDIA `{}` (reversível no Diário).", &snap.video.nv_display_subkey),
+                tier: RiskTier::S2,
+                needs_admin: true,
+                needs_reboot: true,
+                reversible: true,
+                risk_warning: t("Pede reinício. Aplique apenas se notar cintilação (flicker) em jogos travados a 60 FPS com G-SYNC/VRR; reversível no Diário ou na aba Driver NVIDIA."),
+                op: FixOp::SetNvidiaVrrFrameSplit {
+                    reg_subkey: snap.video.nv_display_subkey.clone(),
+                    lowest_mult: true,
+                },
+            }],
+            guide: None,
+        });
+    }
+
     // =========================================================================
     // 3.6 Drivers, PnP, USB, DPC/Interrupt, NIC, Serviços em loop
     // =========================================================================
@@ -1608,7 +1815,7 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         });
     }
 
-    // Tempestade de DPC / Interrupções
+    // Tempestade de DPC / Interrupções (incluindo correlação com mouses 4K/8KHz + usbxhci.sys)
     if snap.cpu.dpc_pct > 5.0 || snap.cpu.interrupt_pct > 5.0 {
         out.push(Diagnosis {
             id: "drv-dpc-storm".into(),
@@ -1617,13 +1824,29 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             severity: Severity::Alto,
             confidence: Confidence::Comprovado,
             title: t2("Latência DPC/Interrupções elevada (DPC {}% · ISR {}%)", format!("{:.1}", snap.cpu.dpc_pct), format!("{:.1}", snap.cpu.interrupt_pct)),
-            summary: t("Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio e stutter global."),
+            summary: t("Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio, engasgos ao mexer a câmera (mouse 4000/8000 Hz) e stutter global."),
             evidence: vec![
                 format!("PDH % DPC Time: {:.1}% · % Interrupt Time: {:.1}%.", snap.cpu.dpc_pct, snap.cpu.interrupt_pct),
                 format!("Resolução atual do timer: {} ms.", snap.cpu.timer_resolution_100ns.map_or("n/d".into(), |v| format!("{:.2}", v as f64 / 10_000.0))),
             ],
             fixes: Vec::new(),
-            guide: None,
+            guide: Some(StepGuide {
+                title: t("Investigar picos de DPC e polling de mouse"),
+                risk_banner: t("Testes sem risco: ajudam a isolar se o pico vem de mouse 4K/8KHz (`usbxhci.sys`), rede, áudio ou GPU."),
+                prechecks: Vec::new(),
+                steps: vec![
+                    GuideStep {
+                        text: t("Se usa mouse com taxa de 4000 Hz ou 8000 Hz, teste reduzir temporariamente para 1000–2000 Hz e observe se o engasgo ao girar a câmera some."),
+                        copy_block: None,
+                        shortcut: None,
+                    },
+                    GuideStep {
+                        text: t("Conecte o receptor do mouse direto em uma porta USB traseira da placa-mãe (evite hubs ou painel frontal) e confira drivers de Chipset, Rede e Áudio."),
+                        copy_block: None,
+                        shortcut: Some((t("Abrir Gerenciador de Dispositivos"), Shortcut::DeviceManager)),
+                    },
+                ],
+            }),
         });
     }
 
@@ -1883,6 +2106,43 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         });
     }
 
+    // PCIe ASPM ativo especificamente no plano `Prisma Jogo` (mesmo quando outro plano está ativo na varredura)
+    if !snap.power.has_battery
+        && has_dedicated_gpu
+        && !snap.power.prisma_game_guid.is_empty()
+        && !snap.power.prisma_game_guid.eq_ignore_ascii_case(&snap.power.active_guid)
+        && snap.power.prisma_game_aspm_ac.is_some_and(|v| v != 0)
+    {
+        out.push(Diagnosis {
+            id: "pwr-pcie-aspm-prisma-game".into(),
+            code: "PWR_ASPM_GAME".into(),
+            domain: Domain::Energia,
+            severity: Severity::Medio,
+            confidence: Confidence::Comprovado,
+            title: t("Economia PCIe (ASPM) ligada no plano `Prisma Jogo`"),
+            summary: t("Ao abrir jogos com o plano Prisma Jogo, o ASPM ativo pode causar microstutter de link PCIe em desktops."),
+            evidence: vec![format!("Plano `Prisma Jogo`: PCIe ASPM AC = {} (recomendado: 0 / Desligado).", snap.power.prisma_game_aspm_ac.unwrap_or(0))],
+            fixes: vec![AutoFix {
+                id: "pcie-aspm-off-prisma-game".into(),
+                title: t("Desligar PCIe ASPM no plano `Prisma Jogo`"),
+                what_changes: t("Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0) no plano `Prisma Jogo`."),
+                tier: RiskTier::S1,
+                needs_admin: false,
+                needs_reboot: false,
+                reversible: true,
+                risk_warning: t("Sem risco: vale apenas durante jogos quando o plano Prisma Jogo estiver ativo; reversível no Diário."),
+                op: FixOp::PowerPlanAc {
+                    scheme: snap.power.prisma_game_guid.clone(),
+                    sub: guid_str(&collect::SUB_PCIE),
+                    setting: guid_str(&collect::SET_PCIE_ASPM),
+                    value: 0,
+                    label: "Prisma Jogo: PCIe ASPM = Desligado".into(),
+                },
+            }],
+            guide: None,
+        });
+    }
+
     let is_rest_plan = crate::i18n::every(crate::sys::power::NAME_REST)
         .any(|n| snap.power.active_name.eq_ignore_ascii_case(n))
         || {
@@ -2041,6 +2301,66 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             summary: t("Há atualizações aguardando reinício — reinicie antes de aplicar ajustes ou avaliar reparos."),
             evidence: vec![t("Chave RebootPending / RebootRequired ativa no registro.")],
             fixes: Vec::new(),
+            guide: None,
+        });
+    }
+
+    // Windows Dynamic Lighting (causa conhecida de stutter rítmico a cada ~1 s no Windows 11 24H2/25H2)
+    if snap.windows.dynamic_lighting_enabled == Some(1) {
+        let is_24h2_plus = snap.windows.build >= 26100;
+        out.push(Diagnosis {
+            id: "win-dynamic-lighting".into(),
+            code: "WIN_DYN_LIGHTING".into(),
+            domain: Domain::Energia,
+            severity: if is_24h2_plus { Severity::Medio } else { Severity::Dica },
+            confidence: Confidence::Forte,
+            title: t("Iluminação Dinâmica do Windows ativa"),
+            summary: t("No Windows 11 24H2/25H2, a Iluminação Dinâmica (RGB nativo) é causa conhecida de engasgos rítmicos a cada ~1 segundo em jogos, mesmo sem controle RGB configurado."),
+            evidence: vec![format!(
+                "HKCU\\Software\\Microsoft\\Lighting\\AmbientLightingEnabled = 1 (build {}).",
+                snap.windows.build
+            )],
+            fixes: vec![AutoFix {
+                id: "disable-dynamic-lighting".into(),
+                title: t("Desligar Iluminação Dinâmica do Windows"),
+                what_changes: t("Grava `HKCU\\Software\\Microsoft\\Lighting\\AmbientLightingEnabled = 0` (sem Admin, reversível no Diário)."),
+                tier: RiskTier::S1,
+                needs_admin: false,
+                needs_reboot: false,
+                reversible: true,
+                risk_warning: t("Desativa apenas o controle nativo de LEDs RGB pelo Windows; periféricos continuam funcionando normalmente."),
+                op: FixOp::SetDynamicLighting { enable: false },
+            }],
+            guide: None,
+        });
+    }
+
+    // HPET forçado via BCD (`useplatformclock true`) — degrada TSC e framepacing
+    if snap.windows.use_platform_clock {
+        let mut ev = vec!["SystemStartOptions contém `USEPLATFORMCLOCK` ativo.".to_string()];
+        if snap.windows.qpf_hz > 0 {
+            ev.push(format!("QueryPerformanceFrequency atual: {:.3} MHz (padrão TSC Win10/11: 10.000 MHz).", snap.windows.qpf_hz as f64 / 1_000_000.0));
+        }
+        out.push(Diagnosis {
+            id: "win-useplatformclock".into(),
+            code: "WIN_HPET".into(),
+            domain: Domain::Energia,
+            severity: Severity::Alto,
+            confidence: Confidence::Comprovado,
+            title: t("HPET forçado no boot (`useplatformclock`) — piora framepacing"),
+            summary: t("Forçar `useplatformclock` substitui o relógio TSC invariante por um temporizador bem mais lento, gerando overhead em cada leitura de tempo e piorando o ritmo de quadros."),
+            evidence: ev,
+            fixes: vec![AutoFix {
+                id: "remove-useplatformclock".into(),
+                title: t("Remover `useplatformclock` do boot (restaurar TSC padrão)"),
+                what_changes: t("Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padrão do Windows."),
+                tier: RiskTier::S2,
+                needs_admin: true,
+                needs_reboot: true,
+                reversible: true,
+                risk_warning: t("Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário."),
+                op: FixOp::RemoveUsePlatformClock,
+            }],
             guide: None,
         });
     }
@@ -2442,5 +2762,45 @@ mod tests {
         assert!(rep.diagnoses.iter().any(|d| d.code == "PWR_ASPM"));
         let vk = rep.diagnoses.iter().find(|d| d.code == "VID_VK_ORPHAN").expect("VID_VK_ORPHAN missing");
         assert!(vk.fixes.iter().any(|f| f.tier == RiskTier::S2 && f.needs_admin));
+    }
+
+    #[test]
+    fn phase2_rules_detect_shader_cache_vrr_lighting_hpet_and_game_aspm() {
+        let mut s = base_healthy_snap();
+        s.video.nv_drs_read = true;
+        s.video.nv_shader_cache_on = Some(1);
+        s.video.nv_shader_cache_size = Some(0x1000); // 4 GB default
+        s.video.nv_shader_cache_size_mine = false;
+        s.video.nv_display_subkey = "0000".into();
+        s.video.nv_vrr_frame_split = None;
+        s.video.displays.push(DisplayRefreshSnap { device: "\\\\.\\DISPLAY1".into(), width: 3840, height: 2160, current_hz: 120, max_hz: 120 });
+        s.storage.caches.nv_dx_bytes = 2_500 << 20;
+        s.storage.caches.nv_dx_files = 420;
+        s.windows.dynamic_lighting_enabled = Some(1);
+        s.windows.use_platform_clock = true;
+        s.windows.qpf_hz = 14_318_180;
+        s.power.active_guid = "aaaa".into();
+        s.power.prisma_game_guid = "bbbb".into();
+        s.power.prisma_game_aspm_ac = Some(2);
+        s.video.nvml = Some(NvmlDiag { name: "RTX 4070 SUPER".into(), curr_pcie_width: 16, max_pcie_width: 16, ..Default::default() });
+
+        let rep = evaluate_snapshot(s);
+        assert!(rep.diagnoses.iter().any(|d| d.code == "VID_SHADER_CAP" && d.severity == Severity::Dica));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "VID_SHADER_HEALTH"));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "VID_VRR_LFC"));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "WIN_DYN_LIGHTING" && d.severity == Severity::Medio));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "WIN_HPET" && d.severity == Severity::Alto));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "PWR_ASPM_GAME" && d.severity == Severity::Medio));
+
+        // Cache desligado sobe para Alto; vrrFrameSplitBehavior = 0x80010055 suprime VID_VRR_LFC.
+        let mut s2 = base_healthy_snap();
+        s2.video.nv_drs_read = true;
+        s2.video.nv_shader_cache_on = Some(0);
+        s2.video.nv_display_subkey = "0000".into();
+        s2.video.nv_vrr_frame_split = Some(crate::sys::shadercache::VRR_SPLIT_LOWEST_LFC);
+        s2.video.displays.push(DisplayRefreshSnap { device: "\\\\.\\DISPLAY1".into(), width: 2560, height: 1440, current_hz: 144, max_hz: 144 });
+        let rep2 = evaluate_snapshot(s2);
+        assert!(rep2.diagnoses.iter().any(|d| d.code == "VID_SHADER_CAP" && d.severity == Severity::Alto));
+        assert!(!rep2.diagnoses.iter().any(|d| d.code == "VID_VRR_LFC"));
     }
 }

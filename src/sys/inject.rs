@@ -29,6 +29,13 @@ const CRASH_MASK: u32 = 0xF000_0000;
 const CRASH_CODES: u32 = 0xC000_0000;
 const CTRL_C: u32 = 0xC000_013A;
 
+/// Modos de cadência do Limitador 2.0 (espelham `hook/src/pace.rs`).
+pub const PACE_ASYNC: u32 = 0;
+pub const PACE_FRONT: u32 = 1;
+pub const PACE_REFLEX: u32 = 2;
+pub const PACE_LATENT: u32 = 3;
+pub const PACE_LABELS: [&str; 4] = ["Async (VRR)", "Front-Edge", "Reflex", "Latent Sync"];
+
 /// Mesmo formato de `hook/src/lib.rs`.
 #[repr(C)]
 struct Shared {
@@ -72,9 +79,18 @@ struct Shared {
     scan_mode: AtomicU32,
     hdr_pq: AtomicU32,
     hdr_untold: AtomicU32,
+    // --- Fase 3: Limitador 2.0 & Swapchain Engine ---
+    pace_mode: AtomicU32,
+    latent_offset: AtomicU32,
+    swap_upgrade: AtomicU32,
+    pace_active_mode: AtomicU32,
+    swap_upgraded: AtomicU32,
+    reflex_active: AtomicU32,
+    wait_method: AtomicU32,
+    pace_reserved: AtomicU32,
 }
 
-const _: () = assert!(std::mem::size_of::<Shared>() == 176);
+const _: () = assert!(std::mem::size_of::<Shared>() == 208);
 
 /// `Shared::hdr_split` do gancho: um passe de tela cheia depois da interface juntou tudo de novo.
 pub const SPLIT_LATE: u32 = 2;
@@ -284,6 +300,11 @@ impl Limiter {
     /// já com o proxy. Se a DLL não carregar, o jogo abre normal, sem HDR. Quem chama confere o anti-cheat
     /// (`autohdr::allowed`).
     pub fn launch(exe: &str, args: &str, hdr: &Hdr, working_dir: Option<&str>) -> std::result::Result<Self, String> {
+        Self::launch_ex(exe, args, Some(hdr), working_dir, false)
+    }
+
+    /// Abre o jogo parado com HDR opcional e/ou Upgrade de Swapchain (`FLIP_DISCARD + ALLOW_TEARING + Waitable`).
+    pub fn launch_ex(exe: &str, args: &str, hdr: Option<&Hdr>, working_dir: Option<&str>, swap_upgrade: bool) -> std::result::Result<Self, String> {
         unsafe {
             let mut kind = 0;
             if GetBinaryTypeW(&HSTRING::from(exe), &mut kind).is_err() || kind != SCS_64BIT_BINARY {
@@ -299,19 +320,21 @@ impl Limiter {
             let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
             let mut line: Vec<u16> = format!("\"{exe}\" {args}").trim_end().encode_utf16().chain(Some(0)).collect();
-            // Aberto fora da Steam, o jogo pode se reabrir por ela, e a cópia nova viria sem a DLL. Com o
-            // número do jogo no ambiente (em ordem para CREATE_UNICODE_ENVIRONMENT), ele segue nesta cópia.
             let env: Vec<u16> = super::stores::steam_app_id(std::path::Path::new(exe))
                 .map(|id| steam_env_block(std::env::vars_os(), &id))
                 .unwrap_or_default();
             let block = (!env.is_empty()).then_some(env.as_ptr() as *const std::ffi::c_void);
             CreateProcessW(&HSTRING::from(exe), Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, block, cwd_ptr, &si, &mut pi).map_err(|e| e.message())?;
             let mut me = Self { pid: pi.dwProcessId, process: pi.hProcess, hook: None, map: HANDLE::default(), view: std::ptr::null(), since: Instant::now(), status: Status::Waiting };
-            // A memória nasce aqui, com o HDR já pedido: a DLL só abre a mesma.
             me.create();
             if let Some(s) = me.view.as_ref() {
-                s.hdr_proxy.store(1, SeqCst);
-                me.set_hdr(hdr);
+                if let Some(h) = hdr {
+                    s.hdr_proxy.store(1, SeqCst);
+                    me.set_hdr(h);
+                }
+                if swap_upgrade {
+                    s.swap_upgrade.store(1, SeqCst);
+                }
                 if load_remote(pi.hProcess, &path) {
                     let until = Instant::now() + std::time::Duration::from_secs(WAIT_SECS);
                     while !matches!(s.state.load(SeqCst), STATE_READY | STATE_FAILED) && Instant::now() < until {
@@ -347,6 +370,11 @@ impl Limiter {
 
     /// Chamado uma vez por segundo: dá sinal de vida, passa o limite e confere se pegou.
     pub fn update(&mut self, fps: u32) {
+        self.update_ex(fps, PACE_ASYNC, false);
+    }
+
+    /// Igual a `update`, informando também o modo de cadência (`PACE_*`) e o Upgrade de Swapchain opt-in.
+    pub fn update_ex(&mut self, fps: u32, pace_mode: u32, swap_upgrade: bool) {
         if self.view.is_null() {
             self.open();
         }
@@ -358,6 +386,10 @@ impl Limiter {
             return;
         };
         s.beat.store(unsafe { GetTickCount64() }, Relaxed);
+        s.pace_mode.store(pace_mode.min(PACE_LATENT), Relaxed);
+        if swap_upgrade {
+            s.swap_upgrade.store(1, Relaxed);
+        }
         s.fps_milli.store(fps * 1000, Relaxed);
         let (state, presents) = (s.state.load(SeqCst), s.presents.load(Relaxed));
         self.status = match self.status {
@@ -373,6 +405,24 @@ impl Limiter {
                 }
             }
         }
+    }
+
+    /// Modo de cadência efetivo relatado pela DLL (0 nenhum, 1 Async, 2 Front-Edge, 3 Reflex, 4 Latent Sync).
+    pub fn active_pace_mode(&self) -> u32 {
+        self.shared().map_or(0, |s| s.pace_active_mode.load(Relaxed))
+    }
+
+    pub fn swap_upgraded(&self) -> bool {
+        self.shared().is_some_and(|s| s.swap_upgraded.load(Relaxed) != 0)
+    }
+
+    pub fn reflex_active(&self) -> bool {
+        self.shared().is_some_and(|s| s.reflex_active.load(Relaxed) != 0)
+    }
+
+    /// Método de espera física da CPU no gancho (0 spin, 1 MWAITX, 2 TPAUSE).
+    pub fn wait_method(&self) -> u32 {
+        self.shared().map_or(0, |s| s.wait_method.load(Relaxed))
     }
 
     /// O limite em vigor no jogo, quando o limitador engatou.

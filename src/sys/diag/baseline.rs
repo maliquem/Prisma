@@ -218,7 +218,7 @@ pub fn diff_live(baseline: Option<&LiveBaseline>, now: LiveSample) -> LiveDiff {
             metric: tr("Latência DPC").into_owned(),
             before: format!("{base_dpc:.1}%"),
             now: format!("{:.1}%", now.cpu_dpc_pct),
-            note: tr("Pico de DPC em driver de kernel causando travamentos e engasgos.").into_owned(),
+            note: tr("Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).").into_owned(),
         });
     }
     let base_int = baseline.map_or(1.0, |b| b.cpu_int_pct);
@@ -228,7 +228,7 @@ pub fn diff_live(baseline: Option<&LiveBaseline>, now: LiveSample) -> LiveDiff {
             metric: tr("Interrupções (ISR)").into_owned(),
             before: format!("{base_int:.1}%"),
             now: format!("{:.1}%", now.cpu_int_pct),
-            note: tr("Tempestade de interrupções de hardware/driver.").into_owned(),
+            note: tr("Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).").into_owned(),
         });
     }
 

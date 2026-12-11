@@ -78,7 +78,8 @@ fn steam_root() -> Option<PathBuf> {
     p.is_dir().then_some(p)
 }
 
-fn steam(keep: &dyn Fn(&Path) -> bool) -> Vec<Entry> {
+/// Todas as pastas raiz de bibliotecas da Steam encontradas via registro + `libraryfolders.vdf`.
+pub fn steam_libraries() -> Vec<PathBuf> {
     let Some(root) = steam_root() else { return Vec::new() };
     let mut libs = vec![root.clone()];
     if let Ok(t) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
@@ -91,6 +92,14 @@ fn steam(keep: &dyn Fn(&Path) -> bool) -> Vec<Entry> {
                 }
             }
         }
+    }
+    libs
+}
+
+fn steam(keep: &dyn Fn(&Path) -> bool) -> Vec<Entry> {
+    let libs = steam_libraries();
+    if libs.is_empty() {
+        return Vec::new();
     }
     let mut out = Vec::new();
     for lib in libs.into_iter().filter(|l| keep(l)) {

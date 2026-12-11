@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -15,9 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{Config, MeterGame};
 use crate::i18n::comma;
 use crate::overlays::{focus_monitor, register};
-use crate::sys::frames::{self, Stats, Tracker};
+use crate::sys::frames::{self, PresentMode, Stats, Tracker};
 use crate::sys::gamelog::{self, Log};
 use crate::sys::inject::{self, Limiter, Status};
+use crate::sys::stutter;
 use crate::sys::{drs, fileinfo, hdr, monitor, power};
 use crate::ui::gfx::*;
 use crate::ui::layered::{create_overlay, Layered};
@@ -86,6 +88,12 @@ pub struct Session {
     pub pid: u32,
     pub started: Option<Instant>,
     pub anti_cheat: bool,
+    pub engine: crate::games::EngineKind,
+    pub engine_ver: [u16; 3],
+    /// Smooth Motion (geração de quadros do driver NVIDIA `0xB0D3_84C0`) ligado no perfil.
+    pub smooth_motion: bool,
+    /// Taxa de atualização atual da tela (Hz) lida ao entrar no jogo, para piso anti-flicker do modo Dinâmico.
+    pub refresh_hz: f32,
     /// Limite com que o jogo abriu: o driver só lê nessa hora.
     pub opened: Option<u32>,
     opened_preset: u8,
@@ -93,6 +101,103 @@ pub struct Session {
     /// Por que a injeção não está valendo neste jogo agora.
     inject_note: Option<&'static str>,
     pub measured: VecDeque<f32>,
+}
+
+/// Controlador adaptativo de teto de FPS por folga de GPU (com histerese anti-cintilação VRR/OLED).
+#[derive(Clone, Debug, Default)]
+pub struct DynamicCap {
+    cap: u32,
+    high_secs: u8,
+    low_secs: u8,
+    cooldown: u8,
+}
+
+impl DynamicCap {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn current(&self) -> u32 {
+        self.cap
+    }
+
+    /// Atualiza 1×/s mantendo uso da GPU na faixa ideal (~84%–95%) sem oscilar.
+    pub fn step(&mut self, gpu_util: f32, curr_fps: f32, ceiling: u32, floor: u32) -> u32 {
+        let floor = floor.max(20).min(ceiling.max(20));
+        let ceil = ceiling.max(floor);
+        if self.cap == 0 || self.cap > ceil {
+            self.cap = ceil;
+            self.high_secs = 0;
+            self.low_secs = 0;
+            self.cooldown = 0;
+        }
+        if self.cap < floor {
+            self.cap = floor;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return self.cap;
+        }
+        if gpu_util >= 95.0 && curr_fps > 10.0 {
+            self.high_secs = self.high_secs.saturating_add(1);
+            self.low_secs = 0;
+            if self.high_secs >= 3 && self.cap > floor {
+                let drop = (self.cap / 20).clamp(3, 8);
+                self.cap = self.cap.saturating_sub(drop).max(floor);
+                self.high_secs = 0;
+                self.cooldown = 6;
+            }
+        } else if gpu_util > 0.0 && gpu_util <= 84.0 && curr_fps >= self.cap as f32 * 0.94 {
+            self.low_secs = self.low_secs.saturating_add(1);
+            self.high_secs = 0;
+            if self.low_secs >= 5 && self.cap < ceil {
+                self.cap = (self.cap + 3).min(ceil);
+                self.low_secs = 0;
+                self.cooldown = 6;
+            }
+        } else {
+            self.high_secs = 0;
+            self.low_secs = 0;
+        }
+        self.cap
+    }
+}
+
+/// Piso anti-cintilação OLED/LFC do modo Dinâmico: em telas VRR >= 100 Hz, evita descer abaixo de 60 FPS.
+pub fn dynamic_floor(ceiling: u32, refresh_hz: f32) -> u32 {
+    let min_vrr = if refresh_hz >= 100.0 { 60 } else { 48 };
+    min_vrr.min(ceiling.max(20))
+}
+
+/// Guarda automática contra Frame Generation: impede limitar `Present` abaixo do interposer FG.
+/// Em GPU NVIDIA delega para Reflex (`PACE_REFLEX`) com o teto de quadros reais; sem NVIDIA pausa a injeção.
+pub fn resolve_fg_guard(
+    fg_active: bool,
+    want_fps: u32,
+    want_mode: u32,
+    limit_real: bool,
+    mult: u32,
+    has_nvidia: bool,
+) -> (u32, u32, Option<&'static str>) {
+    if !fg_active || want_fps == 0 {
+        return (want_fps, want_mode, None);
+    }
+    let m = mult.max(2);
+    let real_fps = if limit_real { want_fps } else { (want_fps / m).max(20) };
+    if has_nvidia {
+        (real_fps, inject::PACE_REFLEX, Some("FG detectado: cadência via Reflex."))
+    } else {
+        (0, want_mode, Some("FG detectado: injeção pausada (use Driver/Reflex)."))
+    }
+}
+
+fn current_refresh_hz() -> f32 {
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() } && dm.dmDisplayFrequency > 1 {
+        dm.dmDisplayFrequency as f32
+    } else {
+        60.0
+    }
 }
 
 pub struct Meter {
@@ -145,6 +250,14 @@ pub struct Meter {
     plans_open: bool,
     /// Plano que estava ativo antes do plano do jogo, para voltar quando ele fecha.
     power_before: Option<(String, String)>,
+    /// Amostras dos últimos 60 s para o Radar ao vivo no medidor completo (sem gravar em disco).
+    live_samples: VecDeque<stutter::SecondSample>,
+    /// Contador de quedas de iFlip já contabilizadas pelo `tick` de 1 Hz (independente do `paint` a 4 Hz).
+    last_iflip_drops: u32,
+    /// Controlador de limite dinâmico adaptativo (modo 3).
+    dyn_cap: DynamicCap,
+    /// Aviso da guarda automática de Frame Generation (quando ativa).
+    fg_guard_note: Option<&'static str>,
 }
 
 /// Opção do campo do plano de energia: abre e fecha a lista.
@@ -470,9 +583,9 @@ fn scan(pid: u32) -> Option<Found> {
         }
         if name == "nvngx_dlssg.dll" || name == "sl.dlss_g.dll" {
             out.frame_gen = "DLSS FG".to_string();
-        } else if name.starts_with("libxess_fg") && out.frame_gen.is_empty() {
+        } else if (name.starts_with("libxess_fg") || name.starts_with("libxefg")) && out.frame_gen.is_empty() {
             out.frame_gen = "XeSS FG".to_string();
-        } else if name.starts_with("ffx_frameinterpolation") && out.frame_gen.is_empty() {
+        } else if (name.starts_with("ffx_frameinterpolation") || name.starts_with("amd_fidelityfx_framegeneration")) && out.frame_gen.is_empty() {
             out.frame_gen = "FSR FG".to_string();
         }
         if name == "sl.reflex.dll" || name == "nvlowlatencyvk.dll" {
@@ -633,6 +746,10 @@ impl Meter {
             plans_at: None,
             plans_open: false,
             power_before: None,
+            live_samples: VecDeque::new(),
+            last_iflip_drops: 0,
+            dyn_cap: DynamicCap::default(),
+            fg_guard_note: None,
         }
     }
 
@@ -741,7 +858,9 @@ impl Meter {
         } else {
             String::new()
         };
-        let head = format!("{}\n{}\n{}\n{gpu}", self.session.exe, crate::sys::tools::now_stamp(), crate::report::machine(snap, 1.0));
+        let eng = crate::games::engine_label(self.session.engine, self.session.engine_ver, true);
+        let eng_line = if eng.is_empty() { String::new() } else { format!("Engine: {eng}\n") };
+        let head = format!("{}\n{}\n{eng_line}{}\n{gpu}", self.session.exe, crate::sys::tools::now_stamp(), crate::report::machine(snap, 1.0));
         let limit = (cfg.meter_log_min > 0).then(|| cfg.meter_log_min * 60);
         self.log = Log::start(&self.session.exe, head, !self.session.anti_cheat, limit);
         if self.log.is_none() {
@@ -765,19 +884,43 @@ impl Meter {
         let game = entry(cfg, &self.session.exe);
         // O limitador injetado vale antes do driver: é ele que segura o jogo quando está ligado.
         let injected = self.limiter.as_ref().and_then(|l| l.limit());
+        let pace_tag = self.limiter.as_ref().map(|l| match l.active_pace_mode() {
+            1 => "Async",
+            2 => "Front-Edge",
+            3 => "Reflex",
+            4 => "Latent Sync",
+            _ => "Injeção",
+        });
         let limit = match (injected, self.session.opened) {
-            (Some(v), _) => format!("{v} FPS ({})", crate::i18n::tr("Injeção")),
+            (Some(v), _) => format!("{v} FPS ({})", crate::i18n::tr(pace_tag.unwrap_or("Injeção"))),
             (None, Some(v)) => format!("{v} FPS (Driver)"),
             _ => "—".to_string(),
         };
         let or_dash = |v: String| if v.trim().is_empty() { "—".to_string() } else { v.trim().to_string() };
         let mut tail = format!("{}: {limit}\n", crate::i18n::tr("Limite ativo"));
+        if let Some(l) = self.limiter.as_ref().filter(|l| l.status == Status::Ready) {
+            let wait = match l.wait_method() {
+                1 => "MWAITX",
+                2 => "TPAUSE",
+                _ => "Spin",
+            };
+            tail += &format!(
+                "Limitador 2.0: espera={wait}, reflex={}, swapchain_upgrade={}\n",
+                l.reflex_active(),
+                l.swap_upgraded()
+            );
+        }
         tail += &format!("Upscaling: {}\n", or_dash(format!("{} {}", found.upscaler, found.version)));
         tail += &format!("{}: {}\n", crate::i18n::tr("Geração de quadros"), frame_gen_line(&found.frame_gen, &log));
         tail += &format!("Reflex: {}\n", found.reflex);
         tail += &format!("{}: {}\n", crate::i18n::tr("Perfil DLSS"), game.map_or(0, |g| g.preset));
         tail += &format!("Anti-cheat: {}\n", self.session.anti_cheat);
-        self.saved = Some(log.finish(tail));
+        let ctx = stutter::Context {
+            engine: self.session.engine,
+            has_reflex: found.reflex,
+            has_limit: injected.is_some() || self.session.opened.is_some(),
+        };
+        self.saved = Some(log.finish(tail, ctx));
         self.set_tag("Registro salvo".to_string());
     }
 
@@ -1003,9 +1146,12 @@ impl Meter {
         let Some(g) = cfg.meter_games.iter_mut().find(|g| g.exe.eq_ignore_ascii_case(&self.session.exe)) else { return };
         match row {
             Row::Mode => {
-                g.limit_mode = [1, 2, 0][option];
+                g.limit_mode = [1, 2, 3, 0][option.min(3)];
                 if g.limit_mode == 1 {
                     g.measured = false;
+                }
+                if g.limit_mode == 3 {
+                    self.dyn_cap.reset();
                 }
             }
             Row::Real => g.limit_real = option == 0,
@@ -1038,14 +1184,17 @@ impl Meter {
     pub fn change_limit(&mut self, cfg: &mut Config, change: i32) -> String {
         self.apply_limit(cfg, |g| {
             if change == 0 {
-                // Automático, Manual, Desligado, e de volta ao Automático.
+                // Automático, Manual, Dinâmico, Desligado, e de volta ao Automático.
                 g.limit_mode = match g.limit_mode {
                     1 => 2,
-                    2 => 0,
+                    2 => 3,
+                    3 => 0,
                     _ => 1,
                 };
             } else {
-                g.limit_mode = 2;
+                if g.limit_mode != 3 {
+                    g.limit_mode = 2;
+                }
                 g.limit_fps = (g.limit_fps as i32 + change).clamp(20, 1023) as u32;
             }
         })
@@ -1066,19 +1215,33 @@ impl Meter {
             0 => crate::i18n::tr("Sem limite").into_owned(),
             1 if !g.measured => crate::i18n::tr("Automático: medindo").into_owned(),
             1 => format!("{} {}", crate::i18n::tr("Automático"), g.limit_fps),
+            3 => format!("{} {}", crate::i18n::tr("Dinâmico"), g.limit_fps),
             _ => format!("{} {}", crate::i18n::tr("Manual"), g.limit_fps),
         };
+        if g.limit_mode == 3 {
+            self.dyn_cap.reset();
+        }
         self.limit_write = Some((g.exe.clone(), Instant::now()));
         self.set_tag(text.clone());
-        let value = if g.limit_mode == 0 { 0 } else { g.limit_fps };
+        let base_fps = if g.limit_mode == 0 { 0 } else { g.limit_fps };
+        let fg_active = !self.found.lock().unwrap().frame_gen.is_empty() || self.session.smooth_motion || self.multiplier().is_some();
+        let (eff_fps, eff_mode, _) = resolve_fg_guard(
+            fg_active,
+            base_fps,
+            g.pace_mode as u32,
+            g.limit_real,
+            self.multiplier().unwrap_or(2),
+            drs::driver_version().is_some(),
+        );
+        let swap_up = g.swap_upgrade;
         if let Some(l) = &mut self.limiter {
-            l.update(value);
+            l.update_ex(eff_fps, eff_mode, swap_up);
         }
         text
     }
 
     /// Carrega o limitador no jogo quando é seguro, passa o limite e vigia quedas.
-    fn keep_limiter(&mut self, cfg: &mut Config, focused: bool, live: bool) {
+    fn keep_limiter(&mut self, cfg: &mut Config, focused: bool, live: bool, gpu_util: f32) {
         let code = self.limiter.as_ref().and_then(|l| l.exit_code());
         if let Some(code) = code {
             self.limiter = None;
@@ -1087,19 +1250,41 @@ impl Meter {
                 self.fall_back(cfg, "O jogo caiu. Limite vale ao reabrir.", &format!("o jogo caiu com {code:#x}"));
             }
         }
-        let Some(g) = entry(cfg, &self.session.exe).cloned() else { return };
+        let Some(g) = entry(cfg, &self.session.exe).cloned() else {
+            self.fg_guard_note = None;
+            return;
+        };
         if !uses_injection(&g) {
             self.limiter = None;
+            self.fg_guard_note = None;
             return;
         }
-        // O gancho vê cada quadro que vai à tela, gerado ou não.
-        let screen = if g.limit_real { self.multiplier().unwrap_or(1) } else { 1 };
-        let value = if g.limit_mode == 0 { 0 } else { g.limit_fps * screen };
+        // Limite dinâmico (modo 3) ajusta o alvo com histerese pela folga de GPU.
+        let base_fps = if g.limit_mode == 0 {
+            0
+        } else if g.limit_mode == 3 {
+            let floor = dynamic_floor(g.limit_fps, self.session.refresh_hz);
+            self.dyn_cap.step(gpu_util, self.stats.fps, g.limit_fps.max(30), floor)
+        } else {
+            g.limit_fps
+        };
+        // Guarda automática contra Frame Generation (DLSS FG, FSR FG, XeSS FG, Smooth Motion ou multiplicador ativo).
+        let fg_dll = !self.found.lock().unwrap().frame_gen.is_empty();
+        let mult = self.multiplier();
+        let fg_active = fg_dll || self.session.smooth_motion || mult.is_some();
+        let has_nv = drs::driver_version().is_some();
+        let (value, pace_mode, fg_note) = if fg_active {
+            resolve_fg_guard(true, base_fps, g.pace_mode as u32, g.limit_real, mult.unwrap_or(2), has_nv)
+        } else {
+            let screen = if g.limit_real { mult.unwrap_or(1) } else { 1 };
+            (base_fps * screen, g.pace_mode as u32, None)
+        };
+        self.fg_guard_note = fg_note;
         if self.session.anti_cheat {
             self.fall_back(cfg, "Anti-cheat: limite vale ao reabrir.", "anti-cheat detectado");
             return;
         }
-        if self.limiter.is_none() && !self.session.inject_tried && focused && (live || self.tracker.is_none()) && self.session.started.is_some_and(|t| t.elapsed().as_secs() >= INJECT_AFTER) && value > 0 {
+        if self.limiter.is_none() && !self.session.inject_tried && focused && (live || self.tracker.is_none()) && self.session.started.is_some_and(|t| t.elapsed().as_secs() >= INJECT_AFTER) && (value > 0 || g.swap_upgrade) {
             self.session.inject_tried = true;
             // Sem rastreamento não há alvo medido: vale o processo do jogo.
             let pid = if self.target != 0 { self.target } else { self.session.pid };
@@ -1117,7 +1302,7 @@ impl Meter {
             }
         }
         if let Some(l) = &mut self.limiter {
-            l.update(value);
+            l.update_ex(value, pace_mode, g.swap_upgrade);
             if l.status == Status::Failed {
                 self.fall_back(cfg, "Injeção falhou. Limite vale ao reabrir.", "o limitador não engatou");
             } else if l.status == Status::Ready {
@@ -1179,15 +1364,42 @@ impl Meter {
         let (top, own) = self.tracker.as_ref().map_or((None, 0), |t| t.presenters(self.session.pid));
         self.keep_tracking(focused && top.is_none());
         let live = self.stats.frames > 0;
-        self.keep_limiter(cfg, focused, live);
+        self.keep_limiter(cfg, focused, live, snap.gpu.util as f32);
         let gen = self.multiplier().unwrap_or(0);
         let Some(t) = &mut self.tracker else { return };
         if self.view == VIEW_OFF {
             self.stats = t.stats();
         }
+        let iflip_dropped_1s = self.stats.iflip_drops > self.last_iflip_drops;
+        self.last_iflip_drops = self.stats.iflip_drops;
+        if self.stats.frames > 0 && !self.session.exe.is_empty() {
+            let group = snap.groups.iter().find(|g| g.pids.contains(&self.target));
+            let disk_mb = group.map_or(0.0, |g| g.disk as f32 / (1 << 20) as f32);
+            if self.live_samples.len() >= 60 {
+                self.live_samples.pop_front();
+            }
+            self.live_samples.push_back(stutter::SecondSample {
+                t_s: self.session.started.map_or(0.0, |st| st.elapsed().as_secs_f32()),
+                gpu_util: snap.gpu.util,
+                gpu_mhz: snap.gpu.mhz,
+                gpu_max_mhz: snap.gpu.max_mhz,
+                gpu_reasons: snap.gpu.reasons,
+                vram_used: snap.gpu.used,
+                vram_total: snap.gpu.total,
+                pcie_mb_s: snap.gpu.pcie_tx + snap.gpu.pcie_rx,
+                game_disk_mb_s: disk_mb,
+                present_mode: self.stats.present_mode,
+                iflip_dropped: iflip_dropped_1s,
+                threads: stutter::ThreadLoad::default(),
+                worst_ms: self.stats.worst,
+                median_ms: self.stats.ms,
+            });
+        }
         if let Some(log) = &mut self.log {
             t.set_recording(true);
-            log.second(gamelog::Second { stats: self.stats.clone(), snap: snap.clone(), frames: t.take_frames(), pid: self.target, gen });
+            let mut st = self.stats.clone();
+            st.iflip_dropped_now = iflip_dropped_1s;
+            log.second(gamelog::Second { stats: st, snap: snap.clone(), frames: t.take_frames(), pid: self.target, gen });
             log.gen_secs += (gen > 0) as u32;
             log.gen_max = log.gen_max.max(gen);
             // O Lossless Scaling gera quadros por fora do jogo: aberto durante a gravação, fica anotado.
@@ -1282,7 +1494,17 @@ impl Meter {
 
     fn enter(&mut self, cfg: &mut Config, exe: String, pid: u32, path: String, snap: &monitor::Snapshot) {
         self.stop_log(cfg);
-        self.session = Session { exe: exe.clone(), pid, anti_cheat: anti_cheat(&path), started: Some(Instant::now()), ..Default::default() };
+        self.live_samples.clear();
+        self.last_iflip_drops = 0;
+        self.dyn_cap.reset();
+        self.fg_guard_note = None;
+        let (engine, engine_ver) = if path.is_empty() { (crate::games::EngineKind::Unknown, [0; 3]) } else { crate::games::detect_engine(std::path::Path::new(&path)) };
+        const SMOOTH_MOTION_ID: u32 = 0xB0D3_84C0;
+        let smooth_motion = drs::snapshot(&drs::Profile::Game(exe.clone()), &[SMOOTH_MOTION_ID])
+            .and_then(|s| s.values.into_iter().next().flatten())
+            .is_some_and(|v| v.now != 0);
+        let refresh_hz = current_refresh_hz();
+        self.session = Session { exe: exe.clone(), pid, anti_cheat: anti_cheat(&path), engine, engine_ver, smooth_motion, refresh_hz, started: Some(Instant::now()), ..Default::default() };
         *self.found.lock().unwrap() = Found::default();
         self.scanned = None;
         self.hidden = false;
@@ -1296,6 +1518,9 @@ impl Meter {
         }
         if crate::pages::is_on(cfg, crate::pages::Page::Energy) {
             self.apply_game_plan(listed.as_ref());
+            if let Some(mode) = listed.as_ref().map(|g| g.cpu_sets).filter(|&m| m != 0) {
+                crate::sys::cpusets::apply(pid, mode);
+            }
         }
         self.session.opened = listed.as_ref().and_then(|g| driver_limit(g, 1));
         self.session.opened_preset = listed.as_ref().map_or(0, |g| g.preset);
@@ -1363,8 +1588,10 @@ impl Meter {
         self.plans_open = false;
         self.set_controls(false);
         self.stop_log(cfg);
-        self.keep_limiter(cfg, false, false);
+        self.keep_limiter(cfg, false, false, 0.0);
         self.limiter = None;
+        self.dyn_cap.reset();
+        self.fg_guard_note = None;
         if self.hdr_before.take() == Some(false) {
             if let Some((adapter, output, _)) = hdr::hdr_output() {
                 hdr::set_hdr(adapter, output, false);
@@ -1372,6 +1599,8 @@ impl Meter {
         }
         self.session = Session::default();
         self.stats = Stats::default();
+        self.live_samples.clear();
+        self.last_iflip_drops = 0;
         self.apply_view(VIEW_OFF);
         self.tracker = None;
         self.target = 0;
@@ -1431,6 +1660,10 @@ impl Meter {
             0 => (crate::i18n::tr("Sem limite").into_owned(), false),
             1 if !g.measured => (crate::i18n::tr("Auto: medindo").into_owned(), engaged),
             1 => (format!("{} {}", crate::i18n::tr("Auto"), g.limit_fps), engaged),
+            3 => {
+                let v = if self.dyn_cap.current() > 0 { self.dyn_cap.current() } else { g.limit_fps };
+                (format!("{} {v}", crate::i18n::tr("Dinâmico")), engaged)
+            }
             _ => (format!("{} {}", crate::i18n::tr("Manual"), g.limit_fps), engaged),
         });
         let lim_w = lim.as_ref().map_or(0.0, |l| measure(&l.0, 12.0, Weight::Semibold, None).0 + 30.0 + 12.0);
@@ -1610,16 +1843,29 @@ impl Meter {
         } else {
             Some("Nenhum anti-cheat detectado")
         };
-        let mode = if s.direct { "Flip direto" } else { "Composto pelo Windows" };
-        let mut tags = shield.unwrap_or_default().to_string();
+        let mode = if s.present_mode != PresentMode::Unknown {
+            s.present_mode.label()
+        } else if s.direct {
+            "Flip direto"
+        } else {
+            "Composto pelo Windows"
+        };
+        let mut tags = shield.map(|s| crate::i18n::tr(s).into_owned()).unwrap_or_default();
         if on(ITEM_MODE) {
             if !tags.is_empty() {
                 tags += " · ";
             }
-            tags += mode;
+            tags += &crate::i18n::tr(mode);
         }
         if !tags.is_empty() {
             out.push(Line::Note(tags, TEXT2));
+        }
+        if on(ITEM_MODE) && self.session.engine != crate::games::EngineKind::Unknown {
+            out.push(Line::Pair("Engine".into(), crate::games::engine_label(self.session.engine, self.session.engine_ver, true), TEXT));
+        }
+        if on(ITEM_MODE) && s.iflip_drops > 0 {
+            let msg = crate::i18n::tr("Quedas de Flip direto: {}").replace("{}", &s.iflip_drops.to_string());
+            out.push(Line::Note(msg, WARN));
         }
         if let Some(time) = self.rec_clock() {
             out.push(Line::Rec(time));
@@ -1636,6 +1882,25 @@ impl Meter {
         if on(ITEM_FRAME) {
             let text = if s.frames > 0 { format!("{} ms · variação {} ms", num(s.ms, 1), num(s.dev, 1)) } else { "Sem quadros agora".to_string() };
             out.push(Line::Pair("Frame time".into(), text, if s.spike { WARN } else { TEXT }));
+            if let Some(dms) = s.display_ms.filter(|&d| s.frames > 0 && ((d - s.ms).abs() > 1.0 || self.multiplier().is_some())) {
+                let ddev = s.display_dev.unwrap_or(0.0);
+                out.push(Line::Pair("Na tela".into(), format!("{} ms · ±{} ms", num(dms, 1), num(ddev, 1)), TEXT));
+            }
+            if s.frames > 0 && s.spikes_1m > 0 {
+                let st = format!("{}% ({})", num(s.stutter_pct, 1), s.spikes_1m);
+                out.push(Line::Pair("Engasgos".into(), st, if s.stutter_pct >= 2.0 { WARN } else { TEXT }));
+            }
+            if !self.live_samples.is_empty() && (s.spikes_1m > 0 || s.iflip_drops > 0) {
+                let ctx = stutter::Context {
+                    engine: self.session.engine,
+                    has_reflex: found.reflex,
+                    has_limit: self.limiter.as_ref().and_then(|l| l.limit()).is_some() || self.session.opened.is_some(),
+                };
+                let slice: Vec<stutter::SecondSample> = self.live_samples.iter().copied().collect();
+                if let Some((cause, _)) = stutter::live_cause(&slice, ctx) {
+                    out.push(Line::Pair("Radar".into(), crate::i18n::tr(cause.short_title()).into_owned(), WARN));
+                }
+            }
             out.push(Line::Strip);
         }
         if on(ITEM_LATENCY) {
@@ -1649,24 +1914,40 @@ impl Meter {
         if on(ITEM_LIMIT) || open || self.limit_write.is_some() {
             out.push(Line::Head("Limitador".into()));
             if playing {
-                out.push(Line::Choice("Modo".into(), Row::Mode, ["Automático", "Manual", "Desligado"].iter().map(|s| s.to_string()).collect(), [2, 0, 1][game.map_or(0, |g| g.limit_mode.min(2)) as usize]));
+                out.push(Line::Choice(
+                    "Modo".into(),
+                    Row::Mode,
+                    ["Automático", "Manual", "Dinâmico", "Desligado"].iter().map(|s| s.to_string()).collect(),
+                    [3, 0, 1, 2][game.map_or(0, |g| g.limit_mode.min(3)) as usize],
+                ));
                 out.push(Line::Stepper("Limite".into(), Row::Fps, game.map_or(0, |g| g.limit_fps), self.typing.clone()));
                 out.push(Line::Choice("Limitando".into(), Row::Real, vec!["FPS real".into(), "Com geração".into()], !game.map_or(true, |g| g.limit_real) as usize));
                 out.push(Line::Choice("Método".into(), Row::Method, vec!["Injeção".into(), "Driver".into()], !game.map_or(true, uses_injection) as usize));
                 if let Some(g) = game.filter(|g| g.limit_mode != 0) {
-                    let now = if self.limiter.as_ref().is_some_and(|l| l.status == Status::Ready) {
-                        format!("{} FPS · injeção", g.limit_fps)
+                    let now = if let Some(l) = self.limiter.as_ref().filter(|l| l.status == Status::Ready) {
+                        let fps_now = l.limit().unwrap_or(if g.limit_mode == 3 && self.dyn_cap.current() > 0 { self.dyn_cap.current() } else { g.limit_fps });
+                        let tag = match l.active_pace_mode().checked_sub(1) {
+                            Some(inject::PACE_ASYNC) => "Async",
+                            Some(inject::PACE_FRONT) => "Front-Edge",
+                            Some(inject::PACE_REFLEX) => "Reflex",
+                            Some(inject::PACE_LATENT) => "Latent Sync",
+                            _ => "injeção",
+                        };
+                        format!("{fps_now} FPS · {tag}")
                     } else if uses_injection(g) {
                         "Injeção, aguardando".to_string()
                     } else {
                         self.session.opened.map_or("Sem limite".to_string(), |v| format!("{v} FPS"))
                     };
                     out.push(Line::Pair("Ativo agora".into(), now, TEXT));
+                    if self.limiter.as_ref().is_some_and(|l| l.swap_upgraded()) {
+                        out.push(Line::Pair("Swapchain".into(), "Flip + Tearing".into(), ACCENT));
+                    }
                 }
             } else {
                 out.push(Line::Pair("Modo".into(), "Desligado".to_string(), TEXT));
             }
-            if let Some(note) = self.session.inject_note {
+            if let Some(note) = self.fg_guard_note.or(self.session.inject_note) {
                 out.push(Line::Note(note.to_string(), WARN));
             }
             if game.is_some_and(|g| g.limit_mode == 1 && !g.measured) {
@@ -1906,6 +2187,44 @@ enum Line {
     Buttons(Vec<String>, Row),
 }
 
+fn pack_choice_rows(widths: &[f32], max_w: f32) -> Vec<Vec<usize>> {
+    let n = widths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let gap = 4.0;
+    let row_w = |s: &[f32]| s.iter().sum::<f32>() + gap * (s.len().saturating_sub(1) as f32);
+    if row_w(widths) <= max_w {
+        return vec![(0..n).collect()];
+    }
+    let mid = n.div_ceil(2);
+    if row_w(&widths[..mid]) <= max_w && row_w(&widths[mid..]) <= max_w {
+        return vec![(0..mid).collect(), (mid..n).collect()];
+    }
+    let mut rows = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_w = 0.0;
+    for (i, &w) in widths.iter().enumerate() {
+        let need = if cur.is_empty() { w } else { gap + w };
+        if !cur.is_empty() && cur_w + need > max_w {
+            rows.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+        }
+        cur_w += if cur.is_empty() { w } else { gap + w };
+        cur.push(i);
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    rows
+}
+
+fn choice_layout(options: &[String], max_w: f32) -> (Vec<f32>, Vec<Vec<usize>>) {
+    let sizes: Vec<f32> = options.iter().map(|o| measure(o, 12.0, Weight::Semibold, None).0 + 16.0).collect();
+    let rows = pack_choice_rows(&sizes, max_w);
+    (sizes, rows)
+}
+
 impl Line {
     fn height(&self) -> f32 {
         match self {
@@ -1918,7 +2237,10 @@ impl Line {
             Line::Strip => 46.0,
             Line::Cores(_) => 44.0,
             Line::Bar(..) => 34.0,
-            Line::Choice(..) => 54.0,
+            Line::Choice(_, _, options, _) => {
+                let (_, rows) = choice_layout(options, FULL_W - 32.0);
+                24.0 + rows.len().max(1) as f32 * 30.0
+            }
             Line::Drop(_, _, _, list, _) => 54.0 + list.len() as f32 * 28.0,
             Line::Stepper(..) => 36.0,
             Line::Usage(..) => 48.0,
@@ -1962,13 +2284,19 @@ impl Line {
             }
             Line::Choice(name, row, options, selected) => {
                 c.text(rect(x, y, w, 20.0), name, 12.0, if focus == Some(*row) { ACCENT } else { TEXT2 }, Align::Left, Weight::Regular);
-                let sizes: Vec<f32> = options.iter().map(|o| measure(o, 12.0, Weight::Semibold, None).0 + 16.0).collect();
-                let extra = (w - sizes.iter().sum::<f32>() - 4.0 * (sizes.len() - 1) as f32).max(0.0) / sizes.len() as f32;
-                let mut cx = x;
-                for (i, o) in options.iter().enumerate() {
-                    let r = rect(cx, y + 21.0, sizes[i] + extra, 26.0);
-                    chip(c, r, o, i == *selected, *row, i, hits);
-                    cx = r.right() + 4.0;
+                let (sizes, rows) = choice_layout(options, w);
+                for (ri, idxs) in rows.iter().enumerate() {
+                    let sum: f32 = idxs.iter().map(|&i| sizes[i]).sum();
+                    let gaps = 4.0 * idxs.len().saturating_sub(1) as f32;
+                    let extra = (w - sum - gaps).max(0.0) / idxs.len().max(1) as f32;
+                    let mut cx = x;
+                    let ry = y + 21.0 + ri as f32 * 30.0;
+                    for &i in idxs {
+                        let cw = (sizes[i] + extra).min(w - (cx - x)).max(1.0);
+                        let r = rect(cx, ry, cw, 26.0);
+                        chip(c, r, &options[i], i == *selected, *row, i, hits);
+                        cx = r.right() + 4.0;
+                    }
                 }
             }
             Line::Drop(name, row, value, list, at) => {
@@ -2157,5 +2485,55 @@ mod tests {
         assert!(!super::should_enable_hdr(true, true, true));
         assert!(!super::should_enable_hdr(false, true, false));
         assert!(!super::should_enable_hdr(true, false, false));
+    }
+
+    #[test]
+    fn dynamic_cap_hysteresis_and_oled_floor() {
+        let mut dc = super::DynamicCap::default();
+        let floor = super::dynamic_floor(116, 120.0);
+        assert_eq!(floor, 60);
+        // 2 segundos de GPU cheia não oscilam ainda (histerese de 3 s).
+        assert_eq!(dc.step(98.0, 110.0, 116, floor), 116);
+        assert_eq!(dc.step(97.0, 110.0, 116, floor), 116);
+        // 3º segundo consecutivo desce 5% (~5 FPS) e entra em cooldown de 6 s.
+        let lowered = dc.step(96.0, 110.0, 116, floor);
+        assert!(lowered < 116 && lowered >= floor);
+        for _ in 0..6 {
+            assert_eq!(dc.step(99.0, 100.0, 116, floor), lowered);
+        }
+        // Zona morta 85%–94% mantém teto imóvel sem piscar OLED.
+        for _ in 0..10 {
+            assert_eq!(dc.step(90.0, lowered as f32, 116, floor), lowered);
+        }
+        // Folga sustentada <= 84% por 5 s sobe suavemente +3 FPS.
+        for _ in 0..4 {
+            assert_eq!(dc.step(75.0, lowered as f32, 116, floor), lowered);
+        }
+        assert_eq!(dc.step(75.0, lowered as f32, 116, floor), (lowered + 3).min(116));
+    }
+
+    #[test]
+    fn fg_guard_delegates_to_reflex_or_pauses() {
+        // Sem FG: preserva modo e alvo originais.
+        assert_eq!(super::resolve_fg_guard(false, 116, super::inject::PACE_ASYNC, false, 1, true), (116, super::inject::PACE_ASYNC, None));
+        // Com FG + NVIDIA: troca para Reflex com FPS real (116 / 2 = 58).
+        let (fps, mode, note) = super::resolve_fg_guard(true, 116, super::inject::PACE_FRONT, false, 2, true);
+        assert_eq!(fps, 58);
+        assert_eq!(mode, super::inject::PACE_REFLEX);
+        assert!(note.is_some());
+        // Com FG sem NVIDIA: pausa injeção (0) para não brigar com interposer.
+        let (fps2, _, note2) = super::resolve_fg_guard(true, 116, super::inject::PACE_ASYNC, false, 2, false);
+        assert_eq!(fps2, 0);
+        assert!(note2.is_some());
+    }
+
+    #[test]
+    fn choice_rows_wraps_long_modes_into_balanced_rows() {
+        // Cabe em 1 linha: mantém única linha.
+        assert_eq!(super::pack_choice_rows(&[70.0, 60.0, 65.0, 45.0], 308.0), vec![vec![0, 1, 2, 3]]);
+        // Estoura 308 px (ex.: RU/ES): quebra equilibradamente em 2x2 dentro da largura.
+        assert_eq!(super::pack_choice_rows(&[102.0, 74.0, 100.0, 62.0], 308.0), vec![vec![0, 1], vec![2, 3]]);
+        // Caso extremo (todas enormes): quebra linha a linha sem estourar.
+        assert_eq!(super::pack_choice_rows(&[180.0, 180.0, 180.0], 308.0), vec![vec![0], vec![1], vec![2]]);
     }
 }

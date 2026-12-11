@@ -1,12 +1,14 @@
-//! Limitador de FPS e HDR dentro do jogo. O limitador só espera antes de cada apresentação. O HDR
-//! (`hdr.rs`) só entra quando o Prisma abre o jogo com ele pedido. Sem o Prisma por perto, ou com o
-//! limite zerado, deixa tudo passar direto.
+//! Limitador de FPS 2.0 e HDR dentro do jogo. O motor de cadência (`pace.rs`) suporta Async (pós-Present),
+//! Front-Edge (pré-Present), NVIDIA Reflex (`NvAPI_D3D_Sleep`) e Latent Sync (`D3DKMTGetScanLine`),
+//! além de Upgrade de Swapchain opt-in e pacing em DX10/11/12, DX9, OpenGL e Vulkan.
+//! Sem o Prisma por perto, ou com o limite zerado, deixa tudo passar direto.
 
 mod hdr;
 mod hdr12;
 mod hdr9;
 mod hdrgl;
 mod hdrvk;
+mod pace;
 mod scan;
 
 use std::ffi::c_void;
@@ -23,7 +25,7 @@ const STATE_LOADED: u32 = 1;
 const STATE_READY: u32 = 2;
 const STATE_FAILED: u32 = 3;
 /// Sem sinal do Prisma por este tempo, o limite deixa de valer.
-const BEAT_MS: u64 = 5000;
+pub(crate) const BEAT_MS: u64 = 5000;
 pub(crate) const PRESENT_TEST: u32 = 1;
 const SLOT_PRESENT: usize = 8;
 const SLOT_PRESENT1: usize = 22;
@@ -44,13 +46,12 @@ pub(crate) struct Shared {
     magic: AtomicU32,
     state: AtomicU32,
     /// Milésimos de FPS. Zero desliga.
-    fps_milli: AtomicU32,
-    /// Contraste da curva HDR (bits de f32): 0 é a imagem de sempre. Ocupa o antigo enchimento antes de
-    /// `beat`, então a DLL e o Prisma de versões diferentes seguem com o mesmo formato (o velho lê 0).
+    pub fps_milli: AtomicU32,
+    /// Contraste da curva HDR (bits de f32): 0 é a imagem de sempre.
     pub hdr_contrast: AtomicU32,
-    beat: AtomicU64,
-    presents: AtomicU64,
-    waits: AtomicU64,
+    pub beat: AtomicU64,
+    pub presents: AtomicU64,
+    pub waits: AtomicU64,
     /// O Prisma pede o proxy antes de o jogo rodar; só cadeias criadas com isto ligado viram HDR.
     pub hdr_proxy: AtomicU32,
     /// Curva HDR ligada. Desligada, o proxy mostra o SDR como o Windows mostraria.
@@ -81,8 +82,7 @@ pub(crate) struct Shared {
     pub hdr_src_paper: AtomicU32,
     /// Analisar: número da medida pedida pelo Prisma; zero não mede.
     pub hdr_scan: AtomicU32,
-    /// Escritos pelo jogo durante o Analisar (`scan::Stats`): a medida a que pertencem, quadros aceitos,
-    /// nits (bits de f32) e a saída do jogo (`hdr::MODE_*`).
+    /// Escritos pelo jogo durante o Analisar (`scan::Stats`).
     pub scan_gen: AtomicU32,
     pub scan_frames: AtomicU32,
     pub scan_peak: AtomicU32,
@@ -93,13 +93,29 @@ pub(crate) struct Shared {
     pub scan_ui: AtomicU32,
     pub scan_white: AtomicU32,
     pub scan_mode: AtomicU32,
-    /// Escrito pelo Prisma: o jogo manda HDR10 no buffer de 10 bits sem dizer o espaço de cor (`hdr::Want::untold`).
+    /// Escrito pelo Prisma: o jogo manda HDR10 no buffer de 10 bits sem dizer o espaço de cor.
     pub hdr_pq: AtomicU32,
     /// Escrito pelo jogo: o último quadro veio desse buffer, que pode ser SDR ou HDR10.
     pub hdr_untold: AtomicU32,
+    // --- Fase 3: Limitador 2.0 & Swapchain Engine (append-only, retrocompatível) ---
+    /// Modo de cadência pedido: 0 Async, 1 Front-Edge, 2 Reflex, 3 Latent Sync.
+    pub pace_mode: AtomicU32,
+    /// Deslocamento de scanline do Latent Sync (i32 como u32).
+    pub latent_offset: AtomicU32,
+    /// Upgrade de Swapchain opt-in (1 = FLIP_DISCARD + ALLOW_TEARING + Waitable Object + MaxFrameLatency 1).
+    pub swap_upgrade: AtomicU32,
+    /// Escrito pelo jogo: modo de cadência em vigor (0 nenhum, 1 Async, 2 Front, 3 Reflex, 4 Latent).
+    pub pace_active_mode: AtomicU32,
+    /// Escrito pelo jogo: 1 se alguma cadeia recebeu upgrade Flip + Tearing + Waitable.
+    pub swap_upgraded: AtomicU32,
+    /// Escrito pelo jogo: 1 se `NvAPI_D3D_Sleep` está ativo.
+    pub reflex_active: AtomicU32,
+    /// Escrito pelo jogo: método de espera (0 spin, 1 MWAITX, 2 TPAUSE).
+    pub wait_method: AtomicU32,
+    pub pace_reserved: AtomicU32,
 }
 
-const _: () = assert!(std::mem::size_of::<Shared>() == 176);
+const _: () = assert!(std::mem::size_of::<Shared>() == 208);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -135,14 +151,11 @@ extern "system" {
     fn CreateThread(attrs: Ptr, stack: usize, start: unsafe extern "system" fn(Ptr) -> u32, arg: Ptr, flags: u32, id: *mut u32) -> Ptr;
     fn CloseHandle(h: Ptr) -> i32;
     fn CreateWaitableTimerExW(attrs: Ptr, name: *const u16, flags: u32, access: u32) -> Ptr;
-    fn SetWaitableTimer(h: Ptr, due: *const i64, period: i32, routine: Ptr, arg: Ptr, resume: i32) -> i32;
-    fn WaitForSingleObject(h: Ptr, ms: u32) -> u32;
-    fn QueryPerformanceCounter(v: *mut i64) -> i32;
     fn QueryPerformanceFrequency(v: *mut i64) -> i32;
-    fn GetTickCount64() -> u64;
     fn LoadLibraryW(name: *const u16) -> Ptr;
     fn GetProcAddress(module: Ptr, name: *const u8) -> Ptr;
     pub(crate) fn VirtualProtect(at: Ptr, size: usize, protect: u32, old: *mut u32) -> i32;
+    pub(crate) fn GetModuleHandleW(name: *const u16) -> Ptr;
     fn GetModuleHandleExW(flags: u32, name: *const c_void, module: *mut Ptr) -> i32;
     fn GetModuleFileNameW(module: Ptr, name: *mut u16, size: u32) -> u32;
 }
@@ -156,80 +169,38 @@ extern "system" {
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 pub(crate) static SHARED: AtomicUsize = AtomicUsize::new(0);
-static FREQ: AtomicI64 = AtomicI64::new(0);
-static NEXT: AtomicI64 = AtomicI64::new(0);
-static TIMER: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static FREQ: AtomicI64 = AtomicI64::new(0);
+pub(crate) static TIMER: AtomicUsize = AtomicUsize::new(0);
 static OLD_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static OLD_PRESENT1: AtomicUsize = AtomicUsize::new(0);
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn now() -> i64 {
-    let mut v = 0;
-    unsafe { QueryPerformanceCounter(&mut v) };
-    v
-}
-
-/// Dorme a maior parte e gira no último milissegundo: o relógio do Windows não acerta sozinho.
-unsafe fn wait_until(deadline: i64, freq: i64) {
-    let left = deadline - now();
-    let sleep = (left * 10_000_000 / freq) - 10_000;
-    let timer = TIMER.load(Relaxed) as Ptr;
-    if sleep > 0 && !timer.is_null() {
-        let due = -sleep;
-        if SetWaitableTimer(timer, &due, 0, std::ptr::null_mut(), std::ptr::null_mut(), 0) != 0 {
-            WaitForSingleObject(timer, 200);
-        }
-    }
-    while now() < deadline {
-        std::hint::spin_loop();
-    }
-}
-
-/// Grade fixa de horários: um quadro atrasado não empurra os seguintes.
-unsafe fn pace(flags: u32) {
+pub(crate) fn swap_upgrade_wanted() -> bool {
     let at = SHARED.load(Relaxed);
-    if flags & PRESENT_TEST != 0 || at == 0 {
-        return;
-    }
-    let s = &*(at as *const Shared);
-    s.presents.fetch_add(1, Relaxed);
-    let milli = s.fps_milli.load(Relaxed);
-    if milli == 0 || GetTickCount64() > s.beat.load(Relaxed) + BEAT_MS {
-        NEXT.store(0, Relaxed);
-        return;
-    }
-    let freq = FREQ.load(Relaxed);
-    let period = freq * 1000 / milli as i64;
-    let (time, last) = (now(), NEXT.load(Relaxed));
-    let next = last + period;
-    if last == 0 || next + period < time {
-        NEXT.store(time, Relaxed);
-        return;
-    }
-    if next > time {
-        s.waits.fetch_add(1, Relaxed);
-        wait_until(next, freq);
-    }
-    NEXT.store(next, Relaxed);
+    at != 0 && unsafe { (*(at as *const Shared)).swap_upgrade.load(Relaxed) != 0 }
 }
 
 unsafe extern "system" fn on_present(this: Ptr, sync: u32, flags: u32) -> i32 {
     hdr::present(this, flags);
-    pace(flags);
+    let (ctx, flags) = pace::before_dxgi_present(this, sync, flags);
     let old: Present = std::mem::transmute(OLD_PRESENT.load(Relaxed));
     let hr = hdr::passthrough(|| old(this, sync, flags));
+    hdr::wait_upgraded(this, flags);
+    pace::after_dxgi_present(ctx);
     hdr::rehook();
     hr
 }
 
 unsafe extern "system" fn on_present1(this: Ptr, sync: u32, flags: u32, params: *const c_void) -> i32 {
     hdr::present(this, flags);
-    pace(flags);
+    let (ctx, flags) = pace::before_dxgi_present(this, sync, flags);
     let old: Present1 = std::mem::transmute(OLD_PRESENT1.load(Relaxed));
     let hr = hdr::passthrough(|| old(this, sync, flags, params));
+    hdr::wait_upgraded(this, flags);
+    pace::after_dxgi_present(ctx);
     hdr::rehook();
     hr
 }
@@ -250,9 +221,15 @@ pub(crate) unsafe fn patch(table: *mut usize, slot: usize, new: usize, keep: &At
     true
 }
 
-/// Uma função de uma DLL do sistema, achada só quando o HDR pede: o gancho não importa nada a mais.
+/// Uma função de uma DLL do sistema, achada só quando pedida: o gancho não importa nada a mais.
 pub(crate) unsafe fn export(dll: &str, name: &[u8]) -> Ptr {
     let module = LoadLibraryW(wide(dll).as_ptr());
+    if module.is_null() { module } else { GetProcAddress(module, name.as_ptr()) }
+}
+
+/// Igual a `export`, mas só busca se a DLL já estiver carregada no jogo (não força carga de DX9/GL em jogo DX12).
+pub(crate) unsafe fn export_loaded(dll: &str, name: &[u8]) -> Ptr {
+    let module = GetModuleHandleW(wide(dll).as_ptr());
     if module.is_null() { module } else { GetProcAddress(module, name.as_ptr()) }
 }
 
@@ -304,7 +281,7 @@ unsafe fn install() -> bool {
     }
     if done {
         done = hook_present(chain);
-        if hdr::wanted() {
+        if hdr::wanted() || swap_upgrade_wanted() {
             done &= hdr::hook_chain(chain) & hdr::install();
         }
     }
@@ -318,7 +295,7 @@ unsafe fn install() -> bool {
 /// O overlay da Steam entra no jogo depois que ele começa a rodar e liga os ganchos dele pondo um salto
 /// no `CreateDXGIFactory1`. Espera até 10 s por isso; fora da Steam, só gasta a espera nesta linha.
 unsafe fn steam_overlay_hooked() -> bool {
-    let f = GetProcAddress(LoadLibraryW(wide("dxgi.dll").as_ptr()), b"CreateDXGIFactory1 ".as_ptr()) as *const u8;
+    let f = GetProcAddress(LoadLibraryW(wide("dxgi.dll").as_ptr()), b"CreateDXGIFactory1\0".as_ptr()) as *const u8;
     if f.is_null() {
         return false;
     }
@@ -344,8 +321,7 @@ pub(crate) unsafe fn unpatch(table: *mut usize, slot: usize, ours: usize, keep: 
     }
 }
 
-/// Cópia na pasta de DLLs de um carregador de mods (me3 do ERR), com o nome de `inject::NATIVE_DLL`: ninguém do
-/// Prisma abriu o jogo, e estar ali já é o pedido do HDR. Os ajustes chegam depois, ao vivo.
+/// Cópia na pasta de DLLs de um carregador de mods (me3 do ERR), com o nome de `inject::NATIVE_DLL`.
 unsafe fn native(module: Ptr) -> bool {
     let mut buf = [0u16; 1024];
     let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
@@ -357,14 +333,11 @@ unsafe extern "system" fn start(_: Ptr) -> u32 {
     // O Windows solta o módulo quando o gancho sai: preso aqui, ele fica até o jogo fechar.
     GetModuleHandleExW(PIN_FROM_ADDRESS, start as *const c_void, &mut module);
     let name = wide(&format!("Local\\PrismaLimiter-{}", GetCurrentProcessId()));
-    // O Prisma cria a memória antes de carregar o gancho. Sem ela, quem carregou foi o carregador do Vulkan num
-    // processo filho (herdou as variáveis da camada), que o Prisma não conferiu: nada liga e a camada só repassa.
     let mut map = OpenFileMappingW(FILE_MAP_ALL, 0, name.as_ptr());
     if map.is_null() && native(module) {
         map = CreateFileMappingW(-1, std::ptr::null_mut(), PAGE_READWRITE, 0, std::mem::size_of::<Shared>() as u32, name.as_ptr());
     }
     if map.is_null() {
-        // O medidor ainda pode pôr o gancho neste processo, já com a memória: `prisma_hook` começa de novo.
         STARTED.store(false, SeqCst);
         return 1;
     }
@@ -383,15 +356,19 @@ unsafe extern "system" fn start(_: Ptr) -> u32 {
     s.state.store(STATE_LOADED, SeqCst);
     s.magic.store(MAGIC, SeqCst);
     SHARED.store(view as usize, SeqCst);
-    // Tudo entra antes de o jogo seguir: o carregador do Vulkan lê as variáveis na primeira instância, e o DX9 e o
-    // OpenGL precisam do gancho antes do primeiro dispositivo.
-    if hdr::wanted() {
+    pace::init();
+    // Camada Vulkan (para jogos abertos suspensos com HDR ou Swapchain Upgrade) + DX9/OpenGL (HDR ou pacing se já carregados).
+    if hdr::wanted() || swap_upgrade_wanted() {
         hdrvk::setup(module);
         hdr9::install();
         hdrgl::install();
+    } else {
+        // Anexado em jogo já aberto: só instala ganchos de pacing em DX9/OpenGL se a API estiver carregada.
+        hdr9::install_pace_if_loaded();
+        hdrgl::install_pace_if_loaded();
     }
     s.state.store(if install() { STATE_READY } else { STATE_FAILED }, SeqCst);
-    if hdr::wanted() && steam_overlay_hooked() {
+    if (hdr::wanted() || swap_upgrade_wanted()) && steam_overlay_hooked() {
         hdr::let_steam_in();
     }
     0

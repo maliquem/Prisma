@@ -184,7 +184,8 @@ fn dev_of(handle: u64) -> Option<&'static Dev> {
     DEVICES.get(key(handle))
 }
 
-/// Nossa versão de cada função; as do HDR só quando o Prisma pediu HDR neste jogo.
+/// Nossa versão de cada função; `vkQueuePresentKHR` sempre entra para o Limitador 2.0,
+/// e as do HDR só quando o Prisma pediu HDR neste jogo.
 fn ours(name: &[u8]) -> Option<vk::PFN_vkVoidFunction> {
     let f = match name {
         b"vkGetInstanceProcAddr" => gipa as *const (),
@@ -193,12 +194,12 @@ fn ours(name: &[u8]) -> Option<vk::PFN_vkVoidFunction> {
         b"vkDestroyInstance" => destroy_instance as *const (),
         b"vkCreateDevice" => create_device as *const (),
         b"vkDestroyDevice" => destroy_device as *const (),
+        b"vkQueuePresentKHR" => present as *const (),
         _ if !hdr::wanted() => return None,
         b"vkCreateWin32SurfaceKHR" => create_surface as *const (),
         b"vkCreateSwapchainKHR" => create_swapchain as *const (),
         b"vkDestroySwapchainKHR" => destroy_swapchain as *const (),
         b"vkGetSwapchainImagesKHR" => get_images as *const (),
-        b"vkQueuePresentKHR" => present as *const (),
         b"vkCreateImageView" => create_view as *const (),
         b"vkCreateFramebuffer" => create_framebuffer as *const (),
         b"vkCreateRenderPass" => create_pass as *const (),
@@ -963,7 +964,10 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     let mut copy = *i;
     copy.wait_semaphore_count = waits.len() as u32;
     copy.p_wait_semaphores = waits.as_ptr();
-    hdr::passthrough(|| next(queue, &copy))
+    let state = if INSIDE.get() { None } else { crate::pace::before_simple_present() };
+    let res = hdr::passthrough(|| next(queue, &copy));
+    crate::pace::after_simple_present(state);
+    res
 }
 
 // --- Separar a interface: o passe de tela cheia no buffer do jogo guarda a cena. ---

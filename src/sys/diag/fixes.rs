@@ -14,7 +14,7 @@ use windows::Win32::System::Power::{PowerReadACValueIndex, PowerSetActiveScheme,
 use windows::Win32::System::Services::*;
 
 use super::{AutoFix, FixOp, RiskTier, SafeCacheTarget};
-use crate::sys::{disks, drs, power, reg::{self, Hive}};
+use crate::sys::{disks, drs, power, reg::{self, Hive}, shadercache};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 const MAX_BATCH_FILE: u64 = 256 * 1024;
@@ -41,9 +41,11 @@ pub fn is_protected_service(name: &str) -> bool {
 pub enum PrevState {
     PowerAc { scheme: String, sub: String, setting: String, prev_val: u32, applied_val: u32 },
     NvidiaGlobalPstate { prev_val: Option<u32> },
+    NvidiaGlobalDrs { entries: Vec<(u32, Option<u32>)> },
     RegValue { hive: String, key: String, name: String, prev_ty: Option<u32>, prev_bytes: Option<Vec<u8>>, applied_bytes: Option<Vec<u8>> },
     ServiceStart { service: String, prev_start: u32, applied_start: u32 },
     DiskOnline { disk_number: u32, model: String, serial: String },
+    BcdUsePlatformClock,
     None,
 }
 
@@ -337,6 +339,55 @@ fn execute_one(fix: &AutoFix) -> Result<(Vec<PrevState>, String), String> {
             }
             Ok((vec![PrevState::NvidiaGlobalPstate { prev_val: prev }], "Perfil global NVIDIA restaurado para Padrão.".into()))
         }
+        FixOp::SetNvidiaShaderCache { enable, size } => {
+            const ALLOWED_SIZES: &[u32] = &[drs::SHADER_CACHE_10GB, 0x4000, 0x8000, 0x1_9000, drs::SHADER_CACHE_UNLIMITED];
+            if let Some(sz) = size {
+                if !ALLOWED_SIZES.contains(sz) {
+                    return Err("Tamanho de cache de shaders fora da allowlist.".into());
+                }
+            }
+            let snap = drs::snapshot(&drs::Profile::Global, &[drs::SHADER_CACHE_ON, drs::SHADER_CACHE_SIZE]);
+            let prev_val = |idx: usize| snap.as_ref().and_then(|s| s.values.get(idx).copied().flatten()).and_then(|v| v.mine.then_some(v.now));
+            let mut prev_entries = Vec::new();
+            let mut writes = Vec::new();
+            if *enable {
+                prev_entries.push((drs::SHADER_CACHE_ON, prev_val(0)));
+                writes.push((drs::SHADER_CACHE_ON, Some(1)));
+            }
+            if let Some(sz) = *size {
+                prev_entries.push((drs::SHADER_CACHE_SIZE, prev_val(1)));
+                writes.push((drs::SHADER_CACHE_SIZE, Some(sz)));
+            }
+            if writes.is_empty() {
+                return Err("Nenhuma alteração de cache especificada.".into());
+            }
+            if !drs::write(&drs::Profile::Global, &writes) {
+                return Err("Falha ao gravar cache de shaders no driver NVIDIA (DRS).".into());
+            }
+            crate::pages::nvidia::stale();
+            let lbl = match size {
+                Some(drs::SHADER_CACHE_UNLIMITED) => "Ilimitado",
+                Some(drs::SHADER_CACHE_10GB) => "10 GB",
+                Some(_) => "ampliado",
+                None => "ativado",
+            };
+            Ok((
+                vec![PrevState::NvidiaGlobalDrs { entries: prev_entries }],
+                format!("Cache de shaders NVIDIA atualizado ({lbl})."),
+            ))
+        }
+        FixOp::SetDynamicLighting { enable } => {
+            let key = "Software\\Microsoft\\Lighting";
+            let val = u32::from(*enable);
+            let prev = capture_reg(Hive::User, key, "AmbientLightingEnabled", Some(val.to_le_bytes().to_vec()));
+            if !reg::write_dword(Hive::User, key, "AmbientLightingEnabled", val) {
+                return Err("Falha ao alterar Iluminação Dinâmica do Windows.".into());
+            }
+            Ok((
+                vec![prev],
+                if *enable { "Iluminação Dinâmica do Windows religada." } else { "Iluminação Dinâmica do Windows desativada." }.into(),
+            ))
+        }
         FixOp::CleanSafeCaches { targets } => {
             let local_app = crate::sys::known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData);
             let mut freed = 0u64;
@@ -345,7 +396,10 @@ fn execute_one(fix: &AutoFix) -> Result<(Vec<PrevState>, String), String> {
                     SafeCacheTarget::UserTempOrphans => freed += safe_remove_dir_contents(&std::env::temp_dir(), true),
                     SafeCacheTarget::PipCache => freed += safe_remove_dir_contents(&local_app.join("pip\\cache"), false),
                     SafeCacheTarget::NpmCache => freed += safe_remove_dir_contents(&local_app.join("npm-cache"), false),
-                    SafeCacheTarget::D3dsCache => freed += safe_remove_dir_contents(&local_app.join("D3DSCache"), false),
+                    SafeCacheTarget::D3dsCache => freed += safe_remove_dir_contents(&shadercache::d3ds_cache_dir(), false),
+                    SafeCacheTarget::NvidiaDxCache => freed += safe_remove_dir_contents(&shadercache::nv_dx_cache_dir(), false),
+                    SafeCacheTarget::NvidiaGlCache => freed += safe_remove_dir_contents(&shadercache::nv_gl_cache_dir(), false),
+                    SafeCacheTarget::NvidiaLegacyCache => freed += safe_remove_dir_contents(&shadercache::nv_legacy_cache_dir(), false),
                 }
             }
             Ok((Vec::new(), format!("Limpeza concluída: {:.1} MB liberados.", freed as f64 / (1024.0 * 1024.0))))
@@ -474,17 +528,25 @@ fn execute_one(fix: &AutoFix) -> Result<(Vec<PrevState>, String), String> {
         }
         FixOp::ToggleMpo { disable } => {
             let key = "SOFTWARE\\Microsoft\\Windows\\Dwm";
-            let applied = if *disable { Some(5u32.to_le_bytes().to_vec()) } else { None };
-            let prev = capture_reg(Hive::Machine, key, "OverlayTestMode", applied);
+            let applied_mode = if *disable { Some(5u32.to_le_bytes().to_vec()) } else { None };
+            let applied_min = if *disable { Some(0u32.to_le_bytes().to_vec()) } else { None };
+            let prev_mode = capture_reg(Hive::Machine, key, "OverlayTestMode", applied_mode);
+            let prev_min = capture_reg(Hive::Machine, key, "OverlayMinFPS", applied_min);
+            // Windows 11 24H2/25H2 exige OverlayTestMode=5 + OverlayMinFPS=0 juntos para desativar MPO de fato.
             let ok = if *disable {
                 reg::write_dword(Hive::Machine, key, "OverlayTestMode", 5)
+                    && reg::write_dword(Hive::Machine, key, "OverlayMinFPS", 0)
             } else {
                 reg::delete(Hive::Machine, key, "OverlayTestMode")
+                    && reg::delete(Hive::Machine, key, "OverlayMinFPS")
             };
             if !ok {
-                return Err("Falha ao alterar OverlayTestMode (MPO).".into());
+                return Err("Falha ao alterar OverlayTestMode/OverlayMinFPS (MPO).".into());
             }
-            Ok((vec![prev], if *disable { "MPO desativado para teste (pede reinício)." } else { "MPO restaurado para o padrão (pede reinício)." }.into()))
+            Ok((
+                vec![prev_mode, prev_min],
+                if *disable { "MPO desativado para teste (OverlayTestMode=5 + OverlayMinFPS=0; pede reinício)." } else { "MPO restaurado para o padrão (pede reinício)." }.into(),
+            ))
         }
         FixOp::ToggleHags { enable } => {
             let key = "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers";
@@ -494,6 +556,51 @@ fn execute_one(fix: &AutoFix) -> Result<(Vec<PrevState>, String), String> {
                 return Err("Falha ao alterar HwSchMode (HAGS).".into());
             }
             Ok((vec![prev], if *enable { "HAGS ativado (pede reinício)." } else { "HAGS desativado para teste (pede reinício)." }.into()))
+        }
+        FixOp::SetNvidiaVrrFrameSplit { reg_subkey, lowest_mult } => {
+            if !shadercache::is_nvidia_display_subkey(reg_subkey) {
+                return Err("Subchave de vídeo NVIDIA inválida ou fora da allowlist.".into());
+            }
+            let full = format!("{}\\{reg_subkey}", shadercache::DISPLAY_CLASS_KEY);
+            let applied = if *lowest_mult {
+                Some(shadercache::VRR_SPLIT_LOWEST_LFC.to_le_bytes().to_vec())
+            } else {
+                None
+            };
+            let prev = capture_reg(Hive::Machine, &full, shadercache::VRR_SPLIT_VALUE, applied);
+            let ok = if *lowest_mult {
+                reg::write_dword(Hive::Machine, &full, shadercache::VRR_SPLIT_VALUE, shadercache::VRR_SPLIT_LOWEST_LFC)
+            } else {
+                reg::delete(Hive::Machine, &full, shadercache::VRR_SPLIT_VALUE)
+            };
+            if !ok {
+                return Err("Falha ao gravar vrrFrameSplitBehavior no registro NVIDIA.".into());
+            }
+            Ok((
+                vec![prev],
+                if *lowest_mult {
+                    "Multiplicador LFC ajustado para Menor multiplicador (0x80010055; pede reinício)."
+                } else {
+                    "Multiplicador LFC restaurado para o padrão NVIDIA (pede reinício)."
+                }
+                .into(),
+            ))
+        }
+        FixOp::RemoveUsePlatformClock => {
+            let out = std::process::Command::new(crate::sys::system_tool("bcdedit"))
+                .args(["/deletevalue", "useplatformclock"])
+                .creation_flags(NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Falha ao executar bcdedit: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let msg = String::from_utf8_lossy(&out.stdout);
+                return Err(format!("bcdedit falhou: {} {}", err.trim(), msg.trim()).trim().to_string());
+            }
+            Ok((
+                vec![PrevState::BcdUsePlatformClock],
+                "`useplatformclock` removido do boot (TSC invariante restaurado; pede reinício).".into(),
+            ))
         }
         FixOp::OfflineFailingDisk { disk_number, expected_model, expected_serial, expected_size, expected_unique_id } => {
             // Pré-checagem rígida em tempo real: confere número, modelo, serial, tamanho, UniqueId e NÃO é disco do Windows!
@@ -586,6 +693,12 @@ fn undo_one_local(entry_id: &str) -> Result<String, String> {
                     return Err("Falha ao restaurar perfil global NVIDIA.".into());
                 }
             }
+            PrevState::NvidiaGlobalDrs { entries } => {
+                if !drs::write(&drs::Profile::Global, entries) {
+                    return Err("Falha ao restaurar ajustes globais NVIDIA (DRS).".into());
+                }
+                crate::pages::nvidia::stale();
+            }
             PrevState::RegValue { hive, key, name, prev_ty, prev_bytes, applied_bytes } => {
                 let h = Hive::try_parse(hive).ok_or("Hive inválida no diário.")?;
                 let live = reg::read(h, key, name).map(|(_, b)| b);
@@ -616,6 +729,16 @@ fn undo_one_local(entry_id: &str) -> Result<String, String> {
                     .is_ok_and(|s| s.success());
                 if !ok {
                     return Err(format!("Falha ao religar Disco {disk_number} (Online)."));
+                }
+            }
+            PrevState::BcdUsePlatformClock => {
+                let ok = std::process::Command::new(crate::sys::system_tool("bcdedit"))
+                    .args(["/set", "useplatformclock", "true"])
+                    .creation_flags(NO_WINDOW)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    return Err("Falha ao restaurar `useplatformclock` via bcdedit.".into());
                 }
             }
             PrevState::None => {}
@@ -1004,5 +1127,24 @@ mod tests {
         assert_eq!(Hive::try_parse("HKLM"), Some(Hive::Machine));
         assert_eq!(Hive::try_parse("HKCU"), Some(Hive::User));
         assert_eq!(Hive::try_parse("BOGUS"), None);
+
+        // Allowlists Phase 2: vrrFrameSplitBehavior rejeita subchave inválida; SetNvidiaShaderCache rejeita tamanho arbitrário.
+        let bad_vrr = AutoFix {
+            id: "vrr".into(),
+            title: "vrr".into(),
+            what_changes: String::new(),
+            tier: RiskTier::S2,
+            needs_admin: true,
+            needs_reboot: true,
+            reversible: true,
+            risk_warning: "x".into(),
+            op: FixOp::SetNvidiaVrrFrameSplit { reg_subkey: "..\\evil".into(), lowest_mult: true },
+        };
+        assert!(execute_one(&bad_vrr).is_err());
+        let bad_sc = AutoFix {
+            op: FixOp::SetNvidiaShaderCache { enable: true, size: Some(12345) },
+            ..bad_vrr
+        };
+        assert!(execute_one(&bad_sc).is_err());
     }
 }

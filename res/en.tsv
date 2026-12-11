@@ -4523,3 +4523,202 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	Lower minimum CPU stat
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	Sets PROCTHROTTLEMIN = 5% on the active AC plan.
 crítico	critical
 Desfazer ({})	Undo ({})
+Engine: medindo…	Engine: detecting…
+Engine: {}	Engine: {}
+Engine: não identificada	Engine: unknown
+Engine	Engine
+Flip direto (iFlip)	Direct flip (iFlip)
+Flip direto (MPO)	Direct flip (MPO)
+Flip exclusivo (FSE)	Exclusive flip (FSE)
+Composto (Flip DWM)	Composed (DWM Flip)
+Composto (Cópia DWM)	Composed (DWM Copy)
+Modo desconhecido	Unknown mode
+Quedas de Flip direto: {}	Direct flip drops: {}
+Quedas de Flip direto	Direct flip drops
+Na tela	On screen
+Radar	Radar
+Radar de engasgos	Stutter radar
+Pausas de carregamento (> 1,5 s)	Loading pauses (> 1.5 s)
+{} ({}% do tempo)	{} ({}% of time)
+{}x, pior {} ms, 1º em {} s	{}x, worst {} ms, first at {} s
+Compilação de shaders / PSO	Shader / PSO compilation
+Streaming de cenário / disco	World streaming / disk I/O
+Pausa de memória do Unity (GC)	Unity memory pause (GC)
+Estouro de VRAM (troca pela PCIe)	VRAM overflow (PCIe spill)
+Queda de Flip direto (DWM)	Direct flip drop (DWM)
+Fila da GPU saturada	GPU render queue saturated
+Oscilação de clock sob limite	Clock oscillation under cap
+Limite térmico ou de energia da GPU	GPU thermal or power throttling
+Thread da CPU no limite	Single CPU thread maxed out
+Engasgo sem causa isolada	Unclassified stutter
+Na Unreal, aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; os primeiros minutos após trocar o driver sempre recompilam.	In Unreal, raise the NVIDIA Driver shader cache (>= 10 GB) and enable precompilation; the first minutes after a driver update always recompile.
+Aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; após trocar o driver, o cache precisa aquecer de novo.	Raise the NVIDIA Driver shader cache (>= 10 GB) and enable precompilation; after a driver update the cache must warm up again.
+Picos de carregamento/travessia na Unreal: confira espaço livre e saúde do SSD em Diagnóstico e o orçamento de texturas/VRAM.	Unreal streaming/traversal spikes: check SSD free space and health in Diagnostics and your texture/VRAM budget.
+Picos ligados à leitura de disco/streaming: confira espaço livre e saúde do SSD em Diagnóstico.	Spikes linked to disk reads/streaming: check SSD free space and health in Diagnostics.
+Padrão rítmico típico de coleta de lixo (GC) do Unity em intervalos regulares na thread principal.	Rhythmic pattern typical of Unity garbage collection (GC) pauses at regular intervals on the main thread.
+A VRAM encostou no limite e transbordou pela PCIe: reduza texturas/RT e feche apps pesados em segundo plano.	VRAM hit its ceiling and spilled over PCIe: lower textures/RT and close heavy background apps.
+O jogo saiu de Flip direto para composto pelo Windows: feche sobreposições ou apps acelerados (navegador/Discord) por cima.	The game dropped from direct flip to Windows composition: close overlays or GPU-accelerated apps (browser/Discord) on top.
+GPU em 97%+ sem Reflex ou limite: ative Reflex no jogo ou limite o FPS logo abaixo da taxa sustentada.	GPU at 97%+ without Reflex or a cap: enable Reflex in-game or cap FPS just below sustained rate.
+O clock da GPU oscilou com o limite ligado: teste Desempenho máximo apenas no perfil deste jogo na aba Driver NVIDIA.	GPU clock oscillated under the cap: try Prefer maximum performance only on this game profile in the NVIDIA Driver tab.
+Temperatura ou limite de energia segurou o clock da GPU durante os engasgos.	Temperature or power limit held back GPU clocks during the stutters.
+Uma thread do jogo saturou um núcleo com a GPU sobrando: reduzir carga de CPU (distância, multidão, RT) ajuda mais que baixar resolução.	A game thread saturated one CPU core with GPU headroom left: lowering CPU load (draw distance, crowd, RT) helps more than lowering resolution.
+Veja segundos.csv e threads.csv nos instantes listados para conferir processos externos ou carga interna da engine.	Check segundos.csv and threads.csv at the listed timestamps for external processes or internal engine load.
+Shaders / PSO	Shaders / PSO
+Disco / streaming	Disk / streaming
+GC do Unity	Unity GC
+Estouro de VRAM	VRAM overflow
+Queda de Flip direto	Direct flip drop
+Fila da GPU cheia	GPU queue full
+Clock oscilando	Clock wobble
+Térmico / energia	Thermal / power
+Thread CPU cheia	CPU thread maxed
+Sem causa isolada	Unclassified
+P-cores (desempenho)	P-cores (performance)
+CCD 0 (3D V-Cache)	CCD 0 (3D V-Cache)
+CCD 1 (frequência)	CCD 1 (frequency)
+Núcleos da CPU	CPU cores
+Multiplicador LFC do G-SYNC (OLED/VRR)	G-SYNC LFC multiplier (OLED/VRR)
+Controla quando o LFC dobra quadros no G-SYNC (vrrFrameSplitBehavior). Menor multiplicador reduz cintilação em OLED perto de 60 FPS. Pede administrador e reinício; reversível no Diário do Diagnóstico.	Controls when LFC doubles frames under G-SYNC (vrrFrameSplitBehavior). Lowest multiplier reduces OLED flicker near 60 FPS. Requires admin and reboot; reversible in the Diagnosis Journal.
+Padrão (NVIDIA)	Default (NVIDIA)
+Menor multiplicador LFC (anti-cintilação)	Lowest LFC multiplier (anti-flicker)
+Aguardando permissão de administrador…	Waiting for administrator permission…
+Usar Menor multiplicador LFC (`vrrFrameSplitBehavior = 0x80010055`)	Use Lowest LFC multiplier (`vrrFrameSplitBehavior = 0x80010055`)
+Restaurar multiplicador LFC padrão da NVIDIA	Restore default NVIDIA LFC multiplier
+Altera `vrrFrameSplitBehavior` na chave de vídeo NVIDIA (reversível no Diário).	Changes `vrrFrameSplitBehavior` in the NVIDIA display key (reversible in the Journal).
+Pede administrador e reinício do PC; reversível em 1 clique no Diário do Diagnóstico.	Requires administrator permission and PC reboot; reversible in 1 click from the Diagnosis Journal.
+Multiplicador LFC ajustado para Menor multiplicador (0x80010055; pede reinício).	LFC multiplier set to Lowest multiplier (0x80010055; reboot required).
+Multiplicador LFC restaurado para o padrão NVIDIA (pede reinício).	LFC multiplier restored to NVIDIA default (reboot required).
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) e `OverlayMinFPS` (=0) juntos (necessário no Win 11 24H2/25H2).	Toggles `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) and `OverlayMinFPS` (=0) together (required on Win 11 24H2/25H2).
+Padrão do driver (~4 GB)	Driver default (~4 GB)
+Cache de shaders da NVIDIA desligado	NVIDIA shader cache disabled
+Com o cache de shaders desligado, cada partida recompila shaders do zero, gerando engasgos pesados em jogos DX11/DX12/Vulkan.	With shader cache disabled, every session recompiles shaders from scratch, causing severe stutter in DX11/DX12/Vulkan games.
+Ligar cache de shaders NVIDIA e definir para 10 GB	Enable NVIDIA shader cache and set to 10 GB
+Ativa `0x00198FFF = 1` e define `0x00AC8497 = 10 GB` no perfil global NVIDIA.	Enables `0x00198FFF = 1` and sets `0x00AC8497 = 10 GB` in the global NVIDIA profile.
+Usa até 10 GB em disco para guardar shaders compilados e eliminar recompilações repetidas; reversível no Diário.	Uses up to 10 GB of disk space to keep compiled shaders and avoid repeated recompilation; reversible in the Journal.
+Cache de shaders NVIDIA pequeno ({})	Small NVIDIA shader cache ({})
+O teto padrão de ~4 GB expulsa shaders antigos ao alternar entre poucos jogos modernos (UE4/UE5/DX12), fazendo o shader stutter voltar.	The ~4 GB default cap evicts older shaders after switching between a few modern games (UE4/UE5/DX12), bringing shader stutter back.
+Aumentar cache de shaders NVIDIA para 10 GB	Increase NVIDIA shader cache to 10 GB
+Grava `Tamanho do cache de shaders = 10 GB` (0x2800) no perfil global NVIDIA.	Writes `Shader Cache Size = 10 GB` (0x2800) to the global NVIDIA profile.
+Reserva até 10 GB em C: conforme os jogos compilam shaders; reversível em 1 clique no Diário.	Uses up to 10 GB on C: as games compile shaders; reversible in 1 click from the Journal.
+Definir cache de shaders NVIDIA como Ilimitado	Set NVIDIA shader cache to Unlimited
+Grava `Tamanho do cache de shaders = Ilimitado` (0xFFFFFFFF) no perfil global NVIDIA.	Writes `Shader Cache Size = Unlimited` (0xFFFFFFFF) to the global NVIDIA profile.
+Evita expulsão de shaders entre vários jogos; monitore o espaço livre em C: se jogar muitos títulos grandes.	Prevents shader eviction across many games; keep an eye on free space on C: if you play many large titles.
+Driver NVIDIA recente ({}): recompilação de shaders nas primeiras partidas é esperada.	Recent NVIDIA driver ({}): shader recompilation during the first sessions is expected.
+Limpar caches de shader da GPU ({})	Clean GPU shader caches ({})
+Limpa apenas DXCache, GLCache, NV_Cache e D3DSCache (sem tocar em Steam nem NGX/DLSS).	Cleans only DXCache, GLCache, NV_Cache and D3DSCache (leaves Steam and NGX/DLSS untouched).
+Use somente se estiver com travamentos por cache corrompido ou precisando liberar espaço: a próxima abertura de cada jogo vai recompilar shaders.	Use only if you have stutter from a corrupted cache or need disk space: the next launch of each game will recompile shaders.
+Driver NVIDIA recém-atualizado: cache de shaders em reconstrução	NVIDIA driver recently updated: shader cache rebuilding
+Caches de shaders da GPU ocupando {}	GPU shader caches using {}
+Após atualizar o driver de vídeo, o cache de shaders é reconstruído sob demanda — engasgos nos primeiros minutos de cada jogo são normais até o cache encher.	After a graphics driver update, the shader cache is rebuilt on demand — stutter during the first minutes of each game is normal until the cache fills up.
+Caches de shader grandes são normais quando você joga vários títulos, mas limpar seletivamente ajuda se um jogo passou a engasgar após atualização.	Large shader caches are normal when playing multiple titles, though selective cleanup helps if a game started stuttering after an update.
+Ajuste opcional para cintilação VRR/OLED perto de 60 FPS (LFC NVIDIA)	Optional fix for VRR/OLED flicker near 60 FPS (NVIDIA LFC)
+Em monitores/TVs OLED ou VRR >= 120 Hz, o padrão da NVIDIA dobra quadros (LFC) cedo demais perto de 60 FPS. Trocar `vrrFrameSplitBehavior` para Menor multiplicador reduz a cintilação (também acessível em Driver NVIDIA).	On OLED or >= 120 Hz VRR displays, NVIDIA's default doubles frames (LFC) too early near 60 FPS. Setting `vrrFrameSplitBehavior` to Lowest multiplier reduces flicker (also available under NVIDIA Driver).
+Grava `vrrFrameSplitBehavior = 0x80010055` na subchave NVIDIA `{}` (reversível no Diário).	Writes `vrrFrameSplitBehavior = 0x80010055` to NVIDIA subkey `{}` (reversible in the Journal).
+Pede reinício. Aplique apenas se notar cintilação (flicker) em jogos travados a 60 FPS com G-SYNC/VRR; reversível no Diário ou na aba Driver NVIDIA.	Requires reboot. Apply only if you notice flicker in 60 FPS games with G-SYNC/VRR; reversible in the Journal or NVIDIA Driver tab.
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio, engasgos ao mexer a câmera (mouse 4000/8000 Hz) e stutter global.	A kernel driver is spending excessive CPU time in interrupts — a common cause of audio crackles, camera-pan stutter (4000/8000 Hz mouse), and system-wide hitching.
+Investigar picos de DPC e polling de mouse	Investigate DPC spikes and mouse polling
+Testes sem risco: ajudam a isolar se o pico vem de mouse 4K/8KHz (`usbxhci.sys`), rede, áudio ou GPU.	Risk-free checks: help isolate whether spikes come from a 4K/8KHz mouse (`usbxhci.sys`), network, audio, or GPU.
+Se usa mouse com taxa de 4000 Hz ou 8000 Hz, teste reduzir temporariamente para 1000–2000 Hz e observe se o engasgo ao girar a câmera some.	If you use a 4000 Hz or 8000 Hz mouse, try lowering polling to 1000–2000 Hz temporarily and see if camera-pan stutter disappears.
+Conecte o receptor do mouse direto em uma porta USB traseira da placa-mãe (evite hubs ou painel frontal) e confira drivers de Chipset, Rede e Áudio.	Plug the mouse receiver directly into a rear motherboard USB port (avoid hubs or front panel) and check Chipset, Network, and Audio drivers.
+Economia PCIe (ASPM) ligada no plano `Prisma Jogo`	PCIe power saving (ASPM) enabled in `Prisma Game` plan
+Ao abrir jogos com o plano Prisma Jogo, o ASPM ativo pode causar microstutter de link PCIe em desktops.	When playing with the Prisma Game plan, active ASPM can induce PCIe link microstutter on desktops.
+Desligar PCIe ASPM no plano `Prisma Jogo`	Disable PCIe ASPM in `Prisma Game` plan
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0) no plano `Prisma Jogo`.	Sets PCI Express Link State Power Management = Off (0) in the `Prisma Game` plan.
+Sem risco: vale apenas durante jogos quando o plano Prisma Jogo estiver ativo; reversível no Diário.	No risk: applies only during games when the Prisma Game plan is active; reversible in the Journal.
+Iluminação Dinâmica do Windows ativa	Windows Dynamic Lighting enabled
+No Windows 11 24H2/25H2, a Iluminação Dinâmica (RGB nativo) é causa conhecida de engasgos rítmicos a cada ~1 segundo em jogos, mesmo sem controle RGB configurado.	On Windows 11 24H2/25H2, Dynamic Lighting (native RGB) is a known cause of rhythmic ~1-second stutter in games even without RGB devices configured.
+Desligar Iluminação Dinâmica do Windows	Disable Windows Dynamic Lighting
+Grava `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (sem Admin, reversível no Diário).	Writes `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (no Admin, reversible in the Journal).
+Desativa apenas o controle nativo de LEDs RGB pelo Windows; periféricos continuam funcionando normalmente.	Disables only Windows native RGB LED control; peripherals keep working normally.
+HPET forçado no boot (`useplatformclock`) — piora framepacing	HPET forced at boot (`useplatformclock`) — hurts framepacing
+Forçar `useplatformclock` substitui o relógio TSC invariante por um temporizador bem mais lento, gerando overhead em cada leitura de tempo e piorando o ritmo de quadros.	Forcing `useplatformclock` replaces the invariant TSC clock with a much slower timer, adding overhead to every timestamp query and hurting frame pacing.
+Remover `useplatformclock` do boot (restaurar TSC padrão)	Remove `useplatformclock` from boot (restore default TSC)
+Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padrão do Windows.	Runs `bcdedit /deletevalue useplatformclock` to return to the default Windows timer.
+Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	Requires reboot. Restores the official Windows default (invariant TSC); reversible in the Journal.
+Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	Kernel driver DPC spike causing hitches and stutter (if using a 4000/8000 Hz mouse, try lowering to 1000 Hz / check usbxhci.sys).
+Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	Hardware/driver interrupt storm (check 4K/8KHz mouse, USB, network, and audio).
+Cadência	Pacing
+Async (VRR)	Async (VRR)
+Async	Async
+Front-Edge	Front-Edge
+Latent Sync	Latent Sync
+Pelo driver	Via driver
+Upgrade de Swapchain	Swapchain upgrade
+Flip + Tearing	Flip + Tearing
+Swapchain	Swapchain
+FG detectado: cadência via Reflex.	FG detected: pacing via Reflex.
+FG detectado: injeção pausada (use Driver/Reflex).	FG detected: injection paused (use Driver/Reflex).
+Engine · Unreal 5	Engine · Unreal 5
+Engine · Unreal 4	Engine · Unreal 4
+Engine · Unity IL2CPP	Engine · Unity IL2CPP
+Engine · Unity Mono	Engine · Unity Mono
+Engine · Unity	Engine · Unity
+API de vídeo	Graphics API
+Padrão do jogo	Game default
+DirectX 11 (-dx11)	DirectX 11 (-dx11)
+DirectX 12 (-dx12)	DirectX 12 (-dx12)
+DirectX 12 (-force-d3d12)	DirectX 12 (-force-d3d12)
+DirectX 11 (-force-d3d11)	DirectX 11 (-force-d3d11)
+Vulkan (-force-vulkan)	Vulkan (-force-vulkan)
+DX11 BitBlt (-force-d3d11-bitblt-model)	DX11 BitBlt (-force-d3d11-bitblt-model)
+Pool de texturas	Texture pool
+Auto (VRAM)	Auto (VRAM)
+Tearing DX12 (VRR)	DX12 tearing (VRR)
+Ativar (AllowTearing)	Enable (AllowTearing)
+Opções avançadas	Advanced options
+Streaming suave (2 ms)	Smooth streaming (2 ms)
+GC espaçado (120 s)	Spaced GC (120 s)
+Ambos (com aviso)	Both (with warning)
+Aplicar ajuste avançado da Unreal?	Apply advanced Unreal tweak?
+Pode causar leve pop-in de texturas (streaming 2 ms) ou maior uso de RAM (GC 120 s). O original fica salvo no diário.	May cause slight texture pop-in (2 ms streaming) or higher RAM usage (120 s GC). The original is saved in the journal.
+GC incremental	Incremental GC
+Suave (3 ms)	Smooth (3 ms)
+Agressivo (2 ms)	Aggressive (2 ms)
+Folgado (5 ms)	Relaxed (5 ms)
+Render multi-thread	Multi-thread render
+Gfx Jobs	Gfx Jobs
+Native Gfx Jobs	Native Gfx Jobs
+Workers de CPU	CPU workers
+Auto (núcleos físicos)	Auto (physical cores)
+Física 50 Hz (VRR)	50 Hz physics (VRR)
+Ativo: {} FPS (múltiplo de 50)	Active: {} FPS (50 Hz multiple)
+Testar {} FPS	Test {} FPS
+Limite ajustado para {} FPS (múltiplo de 50 Hz).	Cap set to {} FPS (50 Hz multiple).
+DXVK (DX11)	DXVK (DX11)
+Remover DXVK	Remove DXVK
+DXVK removido da pasta do jogo.	DXVK removed from the game folder.
+Baixando DXVK…	Downloading DXVK…
+Instalar DXVK	Install DXVK
+DXVK instalado: {}	DXVK installed: {}
+Baixar DXVK-GPLAsync	Download DXVK-GPLAsync
+DXVK pronto: {}	DXVK ready: {}
+Placebos no Engine.ini: {}	Placebos in Engine.ini: {}
+Limpar placebos	Clean placebos
+Placebos removidos: {}	Placebos removed: {}
+Abra o jogo uma vez para gerar o Engine.ini.	Launch the game once to create Engine.ini.
+Engine.ini não encontrado.	Engine.ini not found.
+boot.config da Unity não encontrado.	Unity boot.config not found.
+Referência salva. Jogue e grave um registro no Medidor.	Baseline saved. Play and record a log in Meter.
+Mudanças gravadas no diário (reversível).	Changes saved to journal (reversible).
+Copiar opção Steam	Copy Steam option
+Opção copiada para a Steam.	Launch option copied for Steam.
+Ajustes de engine desfeitos.	Engine tweaks reverted.
+Antes → Depois: 1% low {} → {} FPS · Engasgos {}% → {}%	Before → After: 1% low {} → {} FPS · Stutter {}% → {}%
+O arquivo está somente leitura: {}	File is read-only: {}
+Arquivo alterado fora do Prisma; restauração cancelada para não perder suas edições.	File was edited outside Prisma; restore cancelled to keep your edits.
+Sem conexão para buscar o DXVK.	No connection to fetch DXVK.
+Resposta inválida ao buscar o DXVK.	Invalid response while fetching DXVK.
+Pacote .tar.gz do DXVK não encontrado.	DXVK .tar.gz package not found.
+Não consegui extrair o pacote do DXVK.	Could not extract the DXVK archive.
+DLLs válidas do DXVK não encontradas no pacote.	No valid DXVK DLLs found in archive.
+DXVK bloqueado: anti-cheat detectado.	DXVK blocked: anti-cheat detected.
+Pasta do jogo não encontrada.	Game folder not found.
+Não consegui ler a arquitetura do executável.	Could not read executable architecture.
+Baixe o DXVK-GPLAsync antes de instalar.	Download DXVK-GPLAsync before installing.
+Cache DXVK sem binários {}.	DXVK cache missing {} binaries.
+Já existe {} na pasta do jogo; instalação cancelada para não sobrescrever mods.	{} already exists in the game folder; install cancelled to protect mods.
+Removidos {} arquivos; {} foram alterados fora do Prisma e mantidos.	Removed {} files; {} were modified outside Prisma and kept.
+Alguns arquivos DXVK foram alterados fora do Prisma e mantidos.	Some DXVK files were modified outside Prisma and kept.
+Argumento de inicialização não permitido.	Launch argument not allowed.
+Erro HTTP {} ao baixar DXVK.	HTTP error {} while downloading DXVK.
+Não consegui calcular o hash do arquivo salvo.	Could not compute hash of saved file.

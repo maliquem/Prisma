@@ -4410,3 +4410,202 @@ Reduzir estado mínimo da CPU para 5% no plano de repouso	将休息计划中的�
 Define PROCTHROTTLEMIN = 5% no plano AC ativo.	在当前交流电源计划中将 PROCTHROTTLEMIN 设为 5%。
 crítico	严重
 Desfazer ({})	撤销 ({})
+Engine: medindo…	引擎：检测中…
+Engine: {}	引擎：{}
+Engine: não identificada	引擎：未识别
+Engine	引擎
+Flip direto (iFlip)	直接翻转 (iFlip)
+Flip direto (MPO)	直接翻转 (MPO)
+Flip exclusivo (FSE)	独占翻转 (FSE)
+Composto (Flip DWM)	合成 (DWM Flip)
+Composto (Cópia DWM)	合成 (DWM 复制)
+Modo desconhecido	未知模式
+Quedas de Flip direto: {}	直接翻转回退次数：{}
+Quedas de Flip direto	直接翻转回退
+Na tela	实际显示
+Radar	诊断
+Radar de engasgos	卡顿雷达
+Pausas de carregamento (> 1,5 s)	加载停顿 (> 1.5 秒)
+{} ({}% do tempo)	{}（占总时长 {}%）
+{}x, pior {} ms, 1º em {} s	{} 次，最差 {} ms，首次于 {} 秒
+Compilação de shaders / PSO	着色器 / PSO 编译
+Streaming de cenário / disco	场景流式加载 / 磁盘
+Pausa de memória do Unity (GC)	Unity 内存回收停顿 (GC)
+Estouro de VRAM (troca pela PCIe)	显存溢出（经 PCIe 交换）
+Queda de Flip direto (DWM)	直接翻转回退 (DWM)
+Fila da GPU saturada	GPU 渲染队列饱和
+Oscilação de clock sob limite	帧率限制下频率波动
+Limite térmico ou de energia da GPU	GPU 温度或功耗限频
+Thread da CPU no limite	单核 CPU 线程满载
+Engasgo sem causa isolada	未归类卡顿
+Na Unreal, aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; os primeiros minutos após trocar o driver sempre recompilam.	在 Unreal 游戏中，请在 NVIDIA 驱动中将着色器缓存调至 >= 10 GB 并开启预编译；更新驱动后的前几分钟仍会重新编译。
+Aumente o cache de shaders no Driver NVIDIA (>= 10 GB) e ative a pré-compilação; após trocar o driver, o cache precisa aquecer de novo.	请在 NVIDIA 驱动中将着色器缓存设为 >= 10 GB 并开启预编译；更新驱动后缓存需重新预热。
+Picos de carregamento/travessia na Unreal: confira espaço livre e saúde do SSD em Diagnóstico e o orçamento de texturas/VRAM.	Unreal 场景流式加载尖峰：请在诊断中检查 SSD 剩余空间和健康度，并留意纹理与显存预算。
+Picos ligados à leitura de disco/streaming: confira espaço livre e saúde do SSD em Diagnóstico.	卡顿与磁盘读取/流式加载相关：请在诊断中检查 SSD 空间与健康状态。
+Padrão rítmico típico de coleta de lixo (GC) do Unity em intervalos regulares na thread principal.	主线程上呈现规律间隔停顿，符合 Unity 垃圾回收 (GC) 的典型特征。
+A VRAM encostou no limite e transbordou pela PCIe: reduza texturas/RT e feche apps pesados em segundo plano.	显存触顶并经 PCIe 溢出至内存：请降低纹理或光追设置，并关闭高占用的后台应用。
+O jogo saiu de Flip direto para composto pelo Windows: feche sobreposições ou apps acelerados (navegador/Discord) por cima.	游戏从直接翻转回退到 Windows 合成：请关闭覆盖层或置顶的硬件加速窗口（如浏览器/Discord）。
+GPU em 97%+ sem Reflex ou limite: ative Reflex no jogo ou limite o FPS logo abaixo da taxa sustentada.	GPU 长期 97%+ 且无 Reflex 或限帧：请在游戏内开启 Reflex，或将帧率限制在稳定水平略下方。
+O clock da GPU oscilou com o limite ligado: teste Desempenho máximo apenas no perfil deste jogo na aba Driver NVIDIA.	限帧下 GPU 频率出现波动：建议仅在 NVIDIA 驱动页的该游戏配置中尝试「最高性能优先」。
+Temperatura ou limite de energia segurou o clock da GPU durante os engasgos.	卡顿期间温度墙或功耗墙限制了 GPU 频率。
+Uma thread do jogo saturou um núcleo com a GPU sobrando: reduzir carga de CPU (distância, multidão, RT) ajuda mais que baixar resolução.	单个游戏线程跑满一个核心而 GPU 仍有余量：降低 CPU 负载（视距、人群、光追）比降分辨率更有效。
+Veja segundos.csv e threads.csv nos instantes listados para conferir processos externos ou carga interna da engine.	请查看对应时间点的 segundos.csv 与 threads.csv，排查外部进程或引擎内部负载。
+Shaders / PSO	着色器 / PSO
+Disco / streaming	磁盘 / 流加载
+GC do Unity	Unity 内存回收
+Estouro de VRAM	显存溢出
+Queda de Flip direto	直接翻转回退
+Fila da GPU cheia	GPU 队列满
+Clock oscilando	频率波动
+Térmico / energia	温度 / 功耗墙
+Thread CPU cheia	CPU 单核满载
+Sem causa isolada	未归类
+P-cores (desempenho)	性能核（P-cores）
+CCD 0 (3D V-Cache)	CCD 0（3D V-Cache）
+CCD 1 (frequência)	CCD 1（高频）
+Núcleos da CPU	CPU 核心
+Multiplicador LFC do G-SYNC (OLED/VRR)	G-SYNC LFC 倍频器（OLED/VRR）
+Controla quando o LFC dobra quadros no G-SYNC (vrrFrameSplitBehavior). Menor multiplicador reduz cintilação em OLED perto de 60 FPS. Pede administrador e reinício; reversível no Diário do Diagnóstico.	控制 G-SYNC 下 LFC 何时倍帧（vrrFrameSplitBehavior）。最小倍频器可减少 OLED 在 60 FPS 附近的闪烁。需要管理员权限和重启；可在诊断日志中撤销。
+Padrão (NVIDIA)	默认（NVIDIA）
+Menor multiplicador LFC (anti-cintilação)	最小 LFC 倍频器（抗闪烁）
+Aguardando permissão de administrador…	正在等待管理员权限…
+Usar Menor multiplicador LFC (`vrrFrameSplitBehavior = 0x80010055`)	使用最小 LFC 倍频器（`vrrFrameSplitBehavior = 0x80010055`）
+Restaurar multiplicador LFC padrão da NVIDIA	恢复 NVIDIA 默认 LFC 倍频器
+Altera `vrrFrameSplitBehavior` na chave de vídeo NVIDIA (reversível no Diário).	修改 NVIDIA 显示注册表项中的 `vrrFrameSplitBehavior`（可在日志中撤销）。
+Pede administrador e reinício do PC; reversível em 1 clique no Diário do Diagnóstico.	需要管理员权限并重启电脑；可在诊断日志中一键撤销。
+Multiplicador LFC ajustado para Menor multiplicador (0x80010055; pede reinício).	LFC 倍频器已设为最小倍频器（0x80010055；需重启）。
+Multiplicador LFC restaurado para o padrão NVIDIA (pede reinício).	LFC 倍频器已恢复为 NVIDIA 默认值（需重启）。
+Alterna `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` (=5) e `OverlayMinFPS` (=0) juntos (necessário no Win 11 24H2/25H2).	同时切换 `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode`（=5）与 `OverlayMinFPS`（=0）（Win 11 24H2/25H2 必需）。
+Padrão do driver (~4 GB)	驱动默认（约 4 GB）
+Cache de shaders da NVIDIA desligado	NVIDIA 着色器缓存已关闭
+Com o cache de shaders desligado, cada partida recompila shaders do zero, gerando engasgos pesados em jogos DX11/DX12/Vulkan.	关闭着色器缓存后，每次启动都会从零重新编译着色器，在 DX11/DX12/Vulkan 游戏中造成严重卡顿。
+Ligar cache de shaders NVIDIA e definir para 10 GB	开启 NVIDIA 着色器缓存并设为 10 GB
+Ativa `0x00198FFF = 1` e define `0x00AC8497 = 10 GB` no perfil global NVIDIA.	在 NVIDIA 全局配置中开启 `0x00198FFF = 1` 并将 `0x00AC8497` 设为 10 GB。
+Usa até 10 GB em disco para guardar shaders compilados e eliminar recompilações repetidas; reversível no Diário.	最多占用 10 GB 磁盘空间保存已编译着色器以避免重复编译；可在日志中撤销。
+Cache de shaders NVIDIA pequeno ({})	NVIDIA 着色器缓存偏小（{}）
+O teto padrão de ~4 GB expulsa shaders antigos ao alternar entre poucos jogos modernos (UE4/UE5/DX12), fazendo o shader stutter voltar.	约 4 GB 的默认上限会在切换几款现代游戏（UE4/UE5/DX12）后淘汰旧着色器，导致着色器卡顿反复出现。
+Aumentar cache de shaders NVIDIA para 10 GB	将 NVIDIA 着色器缓存增至 10 GB
+Grava `Tamanho do cache de shaders = 10 GB` (0x2800) no perfil global NVIDIA.	在 NVIDIA 全局配置中写入“着色器缓存大小 = 10 GB”（0x2800）。
+Reserva até 10 GB em C: conforme os jogos compilam shaders; reversível em 1 clique no Diário.	随着游戏编译着色器，最多在 C 盘占用 10 GB；可在日志中一键撤销。
+Definir cache de shaders NVIDIA como Ilimitado	将 NVIDIA 着色器缓存设为无限制
+Grava `Tamanho do cache de shaders = Ilimitado` (0xFFFFFFFF) no perfil global NVIDIA.	在 NVIDIA 全局配置中写入“着色器缓存大小 = 无限制”（0xFFFFFFFF）。
+Evita expulsão de shaders entre vários jogos; monitore o espaço livre em C: se jogar muitos títulos grandes.	避免在多款游戏之间淘汰着色器；若游玩多款大型游戏，请留意 C 盘剩余空间。
+Driver NVIDIA recente ({}): recompilação de shaders nas primeiras partidas é esperada.	近期更新了 NVIDIA 驱动（{}）：前几次游玩时重新编译着色器属于正常现象。
+Limpar caches de shader da GPU ({})	清理 GPU 着色器缓存（{}）
+Limpa apenas DXCache, GLCache, NV_Cache e D3DSCache (sem tocar em Steam nem NGX/DLSS).	仅清理 DXCache、GLCache、NV_Cache 和 D3DSCache（不触及 Steam 或 NGX/DLSS）。
+Use somente se estiver com travamentos por cache corrompido ou precisando liberar espaço: a próxima abertura de cada jogo vai recompilar shaders.	仅在怀疑缓存损坏导致卡顿或需要释放空间时使用：每个游戏下次启动将重新编译着色器。
+Driver NVIDIA recém-atualizado: cache de shaders em reconstrução	NVIDIA 驱动刚更新：正在重建着色器缓存
+Caches de shaders da GPU ocupando {}	GPU 着色器缓存占用 {}
+Após atualizar o driver de vídeo, o cache de shaders é reconstruído sob demanda — engasgos nos primeiros minutos de cada jogo são normais até o cache encher.	更新显卡驱动后，着色器缓存会按需重建——每款游戏前几分钟出现卡顿属于正常现象。
+Caches de shader grandes são normais quando você joga vários títulos, mas limpar seletivamente ajuda se um jogo passou a engasgar após atualização.	游玩多款游戏时较大的着色器缓存很正常，但如果某款游戏更新后开始卡顿，选择性清理会有所帮助。
+Ajuste opcional para cintilação VRR/OLED perto de 60 FPS (LFC NVIDIA)	VRR/OLED 60 FPS 附近闪烁可选优化（NVIDIA LFC）
+Em monitores/TVs OLED ou VRR >= 120 Hz, o padrão da NVIDIA dobra quadros (LFC) cedo demais perto de 60 FPS. Trocar `vrrFrameSplitBehavior` para Menor multiplicador reduz a cintilação (também acessível em Driver NVIDIA).	在 OLED 或 >= 120 Hz VRR 显示器上，NVIDIA 默认会在 60 FPS 附近过早触发 LFC 倍帧。将 `vrrFrameSplitBehavior` 改为最小倍频器可减少闪烁（也可在 NVIDIA 驱动页面设置）。
+Grava `vrrFrameSplitBehavior = 0x80010055` na subchave NVIDIA `{}` (reversível no Diário).	向 NVIDIA 子键 `{}` 写入 `vrrFrameSplitBehavior = 0x80010055`（可在日志中撤销）。
+Pede reinício. Aplique apenas se notar cintilação (flicker) em jogos travados a 60 FPS com G-SYNC/VRR; reversível no Diário ou na aba Driver NVIDIA.	需要重启。仅在开启 G-SYNC/VRR 且 60 FPS 游戏中出现闪烁时启用；可在日志或 NVIDIA 驱动页撤销。
+Um driver de kernel está consumindo tempo excessivo de CPU em interrupções — causa típica de estalos no áudio, engasgos ao mexer a câmera (mouse 4000/8000 Hz) e stutter global.	内核驱动在中断上消耗了过多 CPU 时间——这是音频爆音、转动视角卡顿（4000/8000 Hz 鼠标）和全局卡顿的常见原因。
+Investigar picos de DPC e polling de mouse	排查 DPC 峰值与鼠标回报率
+Testes sem risco: ajudam a isolar se o pico vem de mouse 4K/8KHz (`usbxhci.sys`), rede, áudio ou GPU.	无风险排查：帮助定位峰值是否来自 4K/8KHz 鼠标（`usbxhci.sys`）、网卡、声卡或 GPU。
+Se usa mouse com taxa de 4000 Hz ou 8000 Hz, teste reduzir temporariamente para 1000–2000 Hz e observe se o engasgo ao girar a câmera some.	若使用 4000 Hz 或 8000 Hz 鼠标，请尝试暂时降至 1000–2000 Hz，观察转动视角时的卡顿是否消失。
+Conecte o receptor do mouse direto em uma porta USB traseira da placa-mãe (evite hubs ou painel frontal) e confira drivers de Chipset, Rede e Áudio.	将鼠标接收器直插主板后置 USB 口（避免集线器或机箱前置口），并检查芯片组、网卡和声卡驱动。
+Economia PCIe (ASPM) ligada no plano `Prisma Jogo`	`Prisma 游戏` 电源计划中开启了 PCIe 节能（ASPM）
+Ao abrir jogos com o plano Prisma Jogo, o ASPM ativo pode causar microstutter de link PCIe em desktops.	在台式机上使用 Prisma 游戏计划时，开启 ASPM 可能导致 PCIe 链路微卡顿。
+Desligar PCIe ASPM no plano `Prisma Jogo`	在 `Prisma 游戏` 计划中关闭 PCIe ASPM
+Define Gerenciamento de Energia do Estado de Link PCIe = Desligado (0) no plano `Prisma Jogo`.	在 `Prisma 游戏` 计划中将 PCI Express 链接状态电源管理设为关闭（0）。
+Sem risco: vale apenas durante jogos quando o plano Prisma Jogo estiver ativo; reversível no Diário.	无风险：仅在游戏期间启用 Prisma 游戏计划时生效；可在日志中撤销。
+Iluminação Dinâmica do Windows ativa	Windows 动态光效已开启
+No Windows 11 24H2/25H2, a Iluminação Dinâmica (RGB nativo) é causa conhecida de engasgos rítmicos a cada ~1 segundo em jogos, mesmo sem controle RGB configurado.	在 Windows 11 24H2/25H2 中，动态光效（原生 RGB）是导致游戏每隔约 1 秒出现规律性卡顿的已知原因，即使未配置 RGB 设备也是如此。
+Desligar Iluminação Dinâmica do Windows	关闭 Windows 动态光效
+Grava `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0` (sem Admin, reversível no Diário).	写入 `HKCU\Software\Microsoft\Lighting\AmbientLightingEnabled = 0`（无需管理员权限，可在日志中撤销）。
+Desativa apenas o controle nativo de LEDs RGB pelo Windows; periféricos continuam funcionando normalmente.	仅关闭 Windows 原生 RGB 灯光控制；外设仍正常工作。
+HPET forçado no boot (`useplatformclock`) — piora framepacing	启动项强制开启了 HPET（`useplatformclock`）— 影响帧步调
+Forçar `useplatformclock` substitui o relógio TSC invariante por um temporizador bem mais lento, gerando overhead em cada leitura de tempo e piorando o ritmo de quadros.	强制启用 `useplatformclock` 会用慢得多的计时器替代不变 TSC 时钟，增加每次计时查询的开销并破坏帧步调。
+Remover `useplatformclock` do boot (restaurar TSC padrão)	从启动项移除 `useplatformclock`（恢复默认 TSC）
+Executa `bcdedit /deletevalue useplatformclock` para voltar ao temporizador padrão do Windows.	运行 `bcdedit /deletevalue useplatformclock` 以恢复 Windows 默认计时器。
+Pede reinício. Restaura o padrão oficial do Windows (TSC invariante); reversível no Diário.	需要重启。恢复 Windows 官方默认值（不变 TSC）；可在日志中撤销。
+Pico de DPC em driver de kernel causando travamentos e engasgos (se usa mouse 4000/8000 Hz, teste reduzir para 1000 Hz / conferir usbxhci.sys).	内核驱动 DPC 峰值导致卡顿（若使用 4000/8000 Hz 鼠标，请尝试降至 1000 Hz 或检查 usbxhci.sys）。
+Tempestade de interrupções de hardware/driver (verifique mouse 4K/8KHz, USB, rede e áudio).	硬件/驱动中断风暴（请检查 4K/8KHz 鼠标、USB、网卡和声卡）。
+Cadência	帧步调
+Async (VRR)	Async（VRR）
+Async	Async
+Front-Edge	Front-Edge
+Latent Sync	Latent Sync
+Pelo driver	由驱动控制
+Upgrade de Swapchain	Swapchain 升级
+Flip + Tearing	Flip + Tearing
+Swapchain	Swapchain
+FG detectado: cadência via Reflex.	检测到帧生成：已切换为 Reflex 步调。
+FG detectado: injeção pausada (use Driver/Reflex).	检测到帧生成：已暂停注入（请使用驱动/Reflex）。
+Engine · Unreal 5	引擎 · Unreal 5
+Engine · Unreal 4	引擎 · Unreal 4
+Engine · Unity IL2CPP	引擎 · Unity IL2CPP
+Engine · Unity Mono	引擎 · Unity Mono
+Engine · Unity	引擎 · Unity
+API de vídeo	图形 API
+Padrão do jogo	游戏默认
+DirectX 11 (-dx11)	DirectX 11 (-dx11)
+DirectX 12 (-dx12)	DirectX 12 (-dx12)
+DirectX 12 (-force-d3d12)	DirectX 12 (-force-d3d12)
+DirectX 11 (-force-d3d11)	DirectX 11 (-force-d3d11)
+Vulkan (-force-vulkan)	Vulkan (-force-vulkan)
+DX11 BitBlt (-force-d3d11-bitblt-model)	DX11 BitBlt (-force-d3d11-bitblt-model)
+Pool de texturas	纹理池
+Auto (VRAM)	自动 (VRAM)
+Tearing DX12 (VRR)	DX12 撕裂 (VRR)
+Ativar (AllowTearing)	启用 (AllowTearing)
+Opções avançadas	高级选项
+Streaming suave (2 ms)	平滑流式加载 (2 ms)
+GC espaçado (120 s)	延长 GC 间隔 (120 s)
+Ambos (com aviso)	两者（含提示）
+Aplicar ajuste avançado da Unreal?	应用 Unreal 高级调整？
+Pode causar leve pop-in de texturas (streaming 2 ms) ou maior uso de RAM (GC 120 s). O original fica salvo no diário.	可能导致轻微纹理延迟加载（2 ms）或更高内存占用（GC 120 s）。原文件已保存在日志中。
+GC incremental	增量 GC
+Suave (3 ms)	平滑 (3 ms)
+Agressivo (2 ms)	激进 (2 ms)
+Folgado (5 ms)	宽松 (5 ms)
+Render multi-thread	多线程渲染
+Gfx Jobs	Gfx Jobs
+Native Gfx Jobs	Native Gfx Jobs
+Workers de CPU	CPU 工作线程
+Auto (núcleos físicos)	自动（物理核心）
+Física 50 Hz (VRR)	50 Hz 物理 (VRR)
+Ativo: {} FPS (múltiplo de 50)	已启用：{} FPS（50 的倍数）
+Testar {} FPS	测试 {} FPS
+Limite ajustado para {} FPS (múltiplo de 50 Hz).	帧率上限已设为 {} FPS（50 Hz 倍数）。
+DXVK (DX11)	DXVK (DX11)
+Remover DXVK	移除 DXVK
+DXVK removido da pasta do jogo.	已从游戏目录移除 DXVK。
+Baixando DXVK…	正在下载 DXVK…
+Instalar DXVK	安装 DXVK
+DXVK instalado: {}	DXVK 已安装：{}
+Baixar DXVK-GPLAsync	下载 DXVK-GPLAsync
+DXVK pronto: {}	DXVK 已就绪：{}
+Placebos no Engine.ini: {}	Engine.ini 中的无效参数：{}
+Limpar placebos	清理无效参数
+Placebos removidos: {}	已移除无效参数：{}
+Abra o jogo uma vez para gerar o Engine.ini.	请先启动一次游戏以生成 Engine.ini。
+Engine.ini não encontrado.	未找到 Engine.ini。
+boot.config da Unity não encontrado.	未找到 Unity 的 boot.config。
+Referência salva. Jogue e grave um registro no Medidor.	已保存基准。请在游玩时开启监测器记录。
+Mudanças gravadas no diário (reversível).	更改已写入日志（可撤销）。
+Copiar opção Steam	复制 Steam 启动项
+Opção copiada para a Steam.	已复制 Steam 启动选项。
+Ajustes de engine desfeitos.	已撤销引擎调整。
+Antes → Depois: 1% low {} → {} FPS · Engasgos {}% → {}%	优化前后：1% low {} → {} FPS · 卡顿 {}% → {}%
+O arquivo está somente leitura: {}	文件为只读：{}
+Arquivo alterado fora do Prisma; restauração cancelada para não perder suas edições.	文件已在 Prisma 之外被修改；已取消还原以免覆盖您的更改。
+Sem conexão para buscar o DXVK.	无网络连接，无法获取 DXVK。
+Resposta inválida ao buscar o DXVK.	获取 DXVK 时响应无效。
+Pacote .tar.gz do DXVK não encontrado.	未找到 DXVK 的 .tar.gz 安装包。
+Não consegui extrair o pacote do DXVK.	无法解压 DXVK 安装包。
+DLLs válidas do DXVK não encontradas no pacote.	安装包中未找到有效的 DXVK DLL。
+DXVK bloqueado: anti-cheat detectado.	DXVK 已阻止：检测到反作弊。
+Pasta do jogo não encontrada.	未找到游戏目录。
+Não consegui ler a arquitetura do executável.	无法读取可执行文件架构。
+Baixe o DXVK-GPLAsync antes de instalar.	请先下载 DXVK-GPLAsync 再安装。
+Cache DXVK sem binários {}.	DXVK 缓存缺少 {} 文件。
+Já existe {} na pasta do jogo; instalação cancelada para não sobrescrever mods.	游戏目录已存在 {}；为避免覆盖 Mod 已取消安装。
+Removidos {} arquivos; {} foram alterados fora do Prisma e mantidos.	已移除 {} 个文件；另有 {} 个在 Prisma 外被修改已保留。
+Alguns arquivos DXVK foram alterados fora do Prisma e mantidos.	部分 DXVK 文件在 Prisma 之外被修改，已保留。
+Argumento de inicialização não permitido.	不允许的启动参数。
+Erro HTTP {} ao baixar DXVK.	下载 DXVK 时出现 HTTP 错误 {}。
+Não consegui calcular o hash do arquivo salvo.	无法计算已保存文件的哈希值。

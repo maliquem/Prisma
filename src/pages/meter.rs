@@ -6,7 +6,7 @@ use crate::meter;
 const ROW: f32 = 56.0;
 const ROW_NARROW: f32 = 112.0;
 /// Largura dos controles de cada jogo e o mínimo que sobra para o nome ao lado deles.
-const CONTROLS_W: f32 = 840.0;
+const CONTROLS_W: f32 = 848.0;
 /// A escolha do plano de energia, à esquerda das outras (ou na linha do nome, sem espaço).
 const POWER_W: f32 = 200.0;
 const NAME_MIN: f32 = 250.0;
@@ -289,7 +289,7 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
     let idle = app.cfg.meter_games.len() - list.len();
     let all = SHOW_IDLE.load(std::sync::atomic::Ordering::Relaxed);
     let (power_x, view_x, limit_x, fps_x, how_x, unit_x, hdr_x, preset_x) =
-        (r.right() - CONTROLS_W - POWER_W - 12.0, r.right() - CONTROLS_W, r.right() - 722.0, r.right() - 602.0, r.right() - 494.0, r.right() - 392.0, r.right() - 274.0, r.right() - 156.0);
+        (r.right() - CONTROLS_W - POWER_W - 12.0, r.right() - CONTROLS_W, r.right() - 730.0, r.right() - 602.0, r.right() - 494.0, r.right() - 392.0, r.right() - 274.0, r.right() - 156.0);
     let mut y = r.y + 46.0;
     // Quantos saíram da lista, e o botão para ver todos.
     if idle > 0 || (all && app.cfg.meter_hide_days > 0) {
@@ -363,17 +363,19 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
             auto_hdr = Some((g.exe.clone(), g.path.clone(), modes[s].0));
         }
         let g = &mut app.cfg.meter_games[i];
-        let mut s = g.limit_mode as usize;
-        if ui.select(&format!("mt-l{i}"), row(limit_x, 114.0), &opts(&["Desligado", "Automático", "Manual"]), &mut s) {
+        let mut s = g.limit_mode.min(3) as usize;
+        if ui.select(&format!("mt-l{i}"), row(limit_x, 122.0), &opts(&["Desligado", "Automático", "Manual", "Dinâmico"]), &mut s) {
             g.limit_mode = s as u8;
-            if s == 1 {
+            if s == 1 || (s == 3 && g.limit_fps == 0) {
                 g.limit_fps = cap;
-                g.measured = false;
+                if s == 1 {
+                    g.measured = false;
+                }
             }
             limit = Some(i);
             changed = true;
         }
-        if g.limit_mode == 2 {
+        if g.limit_mode == 2 || g.limit_mode == 3 {
             if ui.stepper(&format!("mt-f{i}"), row(fps_x, 102.0), &mut g.limit_fps, (20, 1023), 1, "") {
                 limit = Some(i);
                 changed = true;
@@ -381,7 +383,7 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         } else if g.limit_mode == 1 {
             ui.c.text(row(fps_x, 102.0), &g.limit_fps.to_string(), 13.0, TEXT, Align::Left, Weight::Regular);
         }
-        let mut s = crate::meter::uses_injection(g) as usize;
+        let mut s = (!protected && crate::meter::uses_injection(g)) as usize;
         if ui.select(&format!("mt-m{i}"), row(how_x, 96.0), &opts(&["Driver", "Injeção"]), &mut s) {
             if s == 0 {
                 g.inject = false;

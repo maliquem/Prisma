@@ -7,15 +7,18 @@ pub mod autostart;
 pub mod avsync;
 pub mod catalog;
 pub mod cputemp;
+pub mod cpusets;
 pub mod diag;
 pub mod stores;
 pub mod disks;
 pub mod drs;
 pub mod nvset;
+pub mod shadercache;
 pub mod etw;
 pub mod events;
 pub mod fileinfo;
 pub mod frames;
+pub mod stutter;
 pub mod fullscreen;
 pub mod gamelog;
 pub mod inject;
@@ -65,6 +68,7 @@ pub mod vdd;
 pub mod xbridge;
 pub mod hidhide;
 pub mod nefarius;
+pub mod engine_opt;
 
 use std::path::PathBuf;
 
