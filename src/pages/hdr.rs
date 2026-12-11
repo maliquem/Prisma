@@ -39,7 +39,8 @@ fn screen_card(ui: &Ui, r: Rect, s: &Screen) {
         }
     }
     if let Some(p) = &s.profile {
-        let pt = format!("{} nits", nits(p.light.peak));
+        let raw = format!("{} nits", nits(p.light.peak));
+        let pt = crate::i18n::tr(&raw);
         let pw = (crate::ui::gfx::measure_raw(&pt, 11.5, Weight::Semibold) + 18.0).max(28.0);
         if bx - pw > r.x + 80.0 {
             bx -= pw;
@@ -47,7 +48,8 @@ fn screen_card(ui: &Ui, r: Rect, s: &Screen) {
             bx -= 6.0;
         }
     } else if s.mode == 2 && s.sdr_white > 0.0 {
-        let st = format!("{} nits", nits(s.sdr_white));
+        let raw = format!("{} nits", nits(s.sdr_white));
+        let st = crate::i18n::tr(&raw);
         let sw = (crate::ui::gfx::measure_raw(&st, 11.5, Weight::Semibold) + 18.0).max(28.0);
         if bx - sw > r.x + 80.0 {
             bx -= sw;
@@ -106,7 +108,8 @@ fn profile_card(ui: &Ui, r: Rect, s: &Screen) {
                 bx -= 6.0;
             }
         }
-        let pt = format!("{} nits", nits(p.light.peak));
+        let raw = format!("{} nits", nits(p.light.peak));
+        let pt = crate::i18n::tr(&raw);
         let pw = (crate::ui::gfx::measure_raw(&pt, 11.5, Weight::Semibold) + 18.0).max(28.0);
         if bx - pw > r.x + 150.0 {
             bx -= pw;
@@ -558,7 +561,8 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
             }
         }
         if let Some(sc) = g.scan.filter(|sc| sc.mode != 0) {
-            let st = format!("{} nits", nits(sc.peak));
+            let raw = format!("{} nits", nits(sc.peak));
+            let st = crate::i18n::tr(&raw);
             let sw = (crate::ui::gfx::measure_raw(&st, 11.5, Weight::Semibold) + 18.0).max(28.0);
             if bx - sw > r.x + 140.0 {
                 bx -= sw;

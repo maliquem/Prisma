@@ -204,7 +204,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     let ver = drs::driver_version().unwrap_or(0);
     let ver = format!("{}{}{:02}", ver / 100, crate::i18n::comma(), ver % 100);
     header_room(ui, a, "Driver NVIDIA", &format!("Driver {ver}. As mudanças valem na próxima vez que o jogo abrir."), 330.0);
-    let drv_badge = format!("Driver {ver}");
+    let drv_badge = format!("{} {ver}", crate::i18n::tr("Driver"));
     let drv_w = (crate::ui::gfx::measure_raw(&drv_badge, 11.5, Weight::Semibold) + 18.0).max(28.0);
     ui.badge_raw(a.right() - 28.0 - 160.0 - 10.0 - drv_w, 37.0, 22.0, &drv_badge, OK);
     if ui.button("nv-bk", rect(a.right() - 28.0 - 160.0, 30.0, 160.0, 36.0), "Backups", false) {

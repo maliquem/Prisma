@@ -847,11 +847,12 @@ fn game_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         }
         let active_passes = p.passes.iter().filter(|x| x.on).count();
         if active_passes > 0 {
-            let p_txt = if active_passes == 1 {
-                crate::i18n::tr("1 passe").into_owned()
+            let raw = if active_passes == 1 {
+                "1 passe".to_string()
             } else {
-                crate::i18n::tr("{} passes").replace("{}", &active_passes.to_string())
+                format!("{active_passes} passes")
             };
+            let p_txt = crate::i18n::tr(&raw);
             let bw2 = (crate::ui::gfx::measure_raw(&p_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
             if bx + bw2 <= max_bx {
                 ui.badge_raw(bx, r.y + 112.0, 22.0, &p_txt, VIOLET);
