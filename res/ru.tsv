@@ -2849,7 +2849,7 @@ Testar com imagem	Тест на картинке
 Cena 2D (320×240)	Сцена 2D (320×240)
 Barras de cor e grade	Цветные полосы и сетка
 Importar preset…	Импортировать preset…
-Abrir imagem ou captura…Открыть изображение или снимок…
+Abrir imagem ou captura…	Открыть изображение или снимок…
 Adicionar passe	Добавить проход
 Carregar preset	Загрузить preset
 nada	ничего
@@ -4661,3 +4661,772 @@ Sincronizado	Синхронизировано
 1 passe	1 проход
 {} passes	проходов: {}
 Aguardando	Ожидание
+{} · {}	{} · {}
+{} · {} · {}	{} · {} · {}
+▸ {}  {}	▸ {}  {}
+  ✓ {}	  ✓ {}
+  ✗ {}	  ✗ {}
+Compartilhar no Prisma	Поделиться в Prisma
+Ligar arquivos	Включить файлы
+Salvar em:	Сохранить в:
+Escolher...	Выбрать...
+Sessão de tela	Сеанс экрана
+Sessão de tela · {} PC(s)	Сеанс экрана · {} ПК
+Online · {} PC(s)	В сети · {} ПК
+Computadores	Компьютеры
+Permitir arquivos	Разрешить файлы
+Visitante	Зритель
+Sessão	Сеанс
+Compartilhando	Раздача
+Sem permissão de arquivos	Доступ к файлам выключен
+direto	напрямую
+relé	реле
+item	элемент
+itens	элементов
+Arquivos de	Файлы с
+Transferências	Передачи
+Falhou	Ошибка
+Falha na transferência	Ошибка передачи
+Nenhuma transferência em andamento.	Нет активных передач.
+Nenhum item compartilhado. Use Adicionar arquivo ou Adicionar pasta acima, ou Compartilhar no Prisma no Explorer.	Нет общих элементов. Нажмите «Добавить файл» или «Добавить папку» выше, либо «Поделиться в Prisma» в Проводнике.
+Este computador ainda não tem permissão para compartilhar arquivos.	У этого компьютера пока нет разрешения на обмен файлами.
+Este computador está offline no momento.	Этот компьютер сейчас не в сети.
+Nenhum arquivo ou pasta compartilhado por este computador.	Этот компьютер не делится файлами или папками.
+Permissão de arquivos liberada	Доступ к файлам разрешён
+Adicionado ao compartilhamento de arquivos	Добавлено в обмен файлами
+Este item já está compartilhado	Этот элемент уже расшарен
+compartilhar arquivos	обмен файлами
+arquivo	файл
+arquivos	файлов
+Fullscreen	Fullscreen
+Som/EQ	Звук/EQ
+Monitor/HDR	Экран/HDR
+NVIDIA	NVIDIA
+Backup (pastas/regras)	Бэкап (папки/правила)
+Compartilhar (opções)	Раздача (настройки)
+Exportar e importar por função.	Экспорт и импорт по функциям.
+Privacidade garantida	Защита приватности
+Por segurança, chaves de IA, token do Telegram, conta Google, segredos de compartilhamento e identidade do PC nunca entram no arquivo exportado.	Из соображений безопасности ключи ИИ, токен Telegram, аккаунт Google, ключи раздачи экрана и идентификатор ПК никогда не попадают в экспортированный файл.
+Exportar configurações	Экспорт настроек
+Desmarcar	Снять всё
+Marcar todas	Выбрать все
+Escolha quais funções incluir no arquivo .prisma-cfg.zip.	Выберите функции для включения в файл .prisma-cfg.zip.
+{n} de {total} funções selecionadas	Выбрано функций: {n} из {total}
+Exportar (.prisma-cfg.zip)…	Экспорт (.prisma-cfg.zip)…
+Importar configurações	Импорт настроек
+Abra um pacote .prisma-cfg.zip para revisar as funções, religar funções desligadas e adaptar caminhos antes de aplicar.	Откройте пакет .prisma-cfg.zip, чтобы проверить функции, снова включить отключённые и адаптировать пути перед применением.
+Importar (.prisma-cfg.zip)…	Импорт (.prisma-cfg.zip)…
+Última importação: {f} funções aplicadas · {r} religadas · {a} caminhos adaptados · {u} sem correspondência.	Последний импорт: функций {f} · включено {r} · путей адаптировано {a} · без совпадения {u}.
+Última importação: {f} funções aplicadas · {a} caminhos adaptados · {u} sem correspondência.	Последний импорт: функций {f} · путей адаптировано {a} · без совпадения {u}.
+Origem: {pc} · Versão {ver} · {n} funções disponíveis	Источник: {pc} · Версия {ver} · Доступно функций: {n}
+Funções do pacote	Функции в пакете
+desligada	отключена
+Funções desligadas neste PC	Отключённые на этом ПК функции
+Estas funções estão desligadas em Configurações → Funções e continuarão ocultas se você não as religar: {list}.	Эти функции отключены в Настройки → Функции и останутся скрытыми, если не включить их снова: {list}.
+Caminhos de jogos e programas	Пути к играм и программам
+{a} caminhos adaptados automaticamente para este PC · {u} sem correspondência.	Путей адаптировано для этого ПК: {a} · без совпадения: {u}.
+Sem correspondência	Нет совпадения
+Religar e aplicar	Включить и применить
+Importar mantendo desligadas	Импортировать без включения
+Pacotes do Prisma	Пакеты Prisma
+Configuração exportada ({n} funções)	Настройки экспортированы (функций: {n})
+Apagando	Удаление
+Escolha pelo menos uma função para exportar	Выберите хотя бы одну функцию для экспорта
+Arquivo .prisma-cfg.zip grande demais	Файл .prisma-cfg.zip слишком велик
+Nenhuma prévia aberta	Предпросмотр не открыт
+Nenhuma função selecionada para importar	Не выбрано функций для импорта
+Muitos arquivos no pacote	Слишком много файлов в пакете
+Nome inválido no pacote: {}	Недопустимое имя файла в пакете: {}
+Pacote grande demais	Пакет слишком велик
+Nome grande demais	Слишком длинное имя файла
+Entrada grande demais	Запись в пакете слишком велика
+Diretório grande demais	Каталог ZIP слишком велик
+Arquivo .zip inválido ou grande demais	Неверный или слишком большой файл .zip
+Cabeçalho do .zip não encontrado	Заголовок каталога .zip не найден
+Arquivo .zip em várias partes não suportado	Многотомные архивы .zip не поддерживаются
+Quantidade inválida de arquivos no .zip	Неверное число файлов в архиве .zip
+Índice do .zip inválido	Неверный каталог архива .zip
+Índice do .zip corrompido	Повреждённый каталог архива .zip
+Entrada corrompida no índice do .zip	Повреждённая запись в индексе .zip
+Arquivo .zip protegido por senha não é suportado	Архивы .zip с паролем не поддерживаются
+Arquivo interno passa do limite de segurança	Внутренний файл превышает лимит безопасности
+Nome cortado no índice do .zip	Обрезанное имя файла в индексе .zip
+Nome inválido em UTF-8 no .zip	Неверное имя UTF-8 в архиве .zip
+Caminho inválido ou proibido no .zip: {}	Недопустимый или запрещённый путь в .zip: {}
+Entrada duplicada no .zip: {}	Дублирующаяся запись в .zip: {}
+Cabeçalho local inválido para {}	Неверный локальный заголовок ZIP для {}
+Offset inválido no .zip	Неверное смещение в архиве .zip
+Tamanho inválido no .zip	Неверный размер записи в .zip
+Dados cortados para {}	Обрезанные данные для {}
+Conteúdo descompactado passa do limite de segurança	Распакованные данные превышают лимит безопасности
+Conteúdo inválido ou acima do limite de segurança (anti zip-bomb)	Неверные данные или превышен лимит безопасности (защита от zip-бомбы)
+Método de compressão não suportado em {}	Неподдерживаемый метод сжатия в {}
+Conferência CRC falhou em {}	Ошибка проверки CRC для {}
+Nenhuma função selecionada	Функции не выбраны
+O arquivo não tem manifest.json	В архиве отсутствует manifest.json
+manifest.json inválido	Неверный manifest.json
+Versão de pacote não suportada: {}	Неподдерживаемая версия пакета: {}
+O pacote não traz nenhuma função	Пакет не содержит функций
+Carregando…	Загрузка…
+Não consegui ler o pacote em segundo plano	Не удалось прочитать пакет в фоне
+Arquivo ou pasta protegida do sistema	Защищённый системный файл или папка
+Lixeira recusou	Корзина отклонила элемент
+Sempre ativa	Всегда активна
+Programas abertos, uso do PC e fechar o que travou.	Открытые программы, нагрузка ПК и закрытие зависших.
+Ligue ou desligue cada função do Prisma. Desligada, some da barra lateral e para de rodar.	Включайте и отключайте функции Prisma. Отключённая скрывается из боковой панели и не работает.
+Exportar e importar configurações por função (.prisma-cfg.zip).	Экспорт и импорт настроек по функциям (.prisma-cfg.zip).
+Início com o Windows, permissões, integrações, atalhos gerais e atualizações.	Автозапуск с Windows, права, интеграции, общие сочетания и обновления.
+Instalar libera o início com o Windows, o menu no botão direito do Explorer e a troca do Gerenciador de Tarefas.	Установка открывает автозапуск с Windows, меню Проводника и замену Диспетчера задач.
+O Windows bloqueou a troca no Registro; o Prisma está interceptando Ctrl+Shift+Esc enquanto estiver aberto.	Windows заблокировала замену в реестре; Prisma перехватывает Ctrl+Shift+Esc, пока открыт.
+Em Espanhol, Russo e Chinês simplificado, o Guia e as Novidades permanecem em inglês.	В испанском, русском и упрощённом китайском Руководство и «Что нового» остаются на английском.
+Sem Admin	Без админа
+Explorer: Pesquisar, Espaço em disco, Compartilhar e Subir para o Drive.	Проводник: Поиск, Место на диске, Раздача и Загрузить на Диск.
+Atalhos gerais	Общие сочетания
+Clique em uma combinação para gravar; botão do meio limpa.	Нажмите на сочетание для записи; средняя кнопка очищает.
+Encerra na hora o programa em foco, mesmo travado.	Сразу закрывает активную программу, даже если она зависла.
+Abre a lista de programas parados para liberar RAM.	Открывает список неактивных программ для освобождения ОЗУ.
+Pede dois toques em 4 s para evitar acionamento acidental.	Требует два нажатия за 4 с, чтобы избежать случайного срабатывания.
+Traz a janela para a frente, também minimizada ou na bandeja.	Выводит окно на передний план, даже из свёрнутого состояния или трея.
+Idioma, avisos e aparência	Язык, уведомления и вид
+Preferências gerais da janela e das notificações na tela.	Общие настройки окна и экранных уведомлений.
+Menu lateral compacto (só ícones)	Компактная боковая панель (только значки)
+Assinatura digital P-256 conferida antes de trocar o executável.	Цифровая подпись P-256 проверяется перед заменой исполняемого файла.
+opcionais ativas	доп. активно
+Filtrar função por nome ou descrição…	Фильтр функций по имени или описанию…
+Nenhuma função encontrada para essa busca.	Функции по этому запросу не найдены.
+adaptados	адаптировано
+sem correspondência	без совпадения
+Religar todas	Включить все
+O Prisma vai baixar a versão {}, conferir a assinatura digital, reiniciar e continuar com as suas configurações.	Prisma скачает версию {}, проверит цифровую подпись, перезапустится и сохранит ваши настройки.
+concluído	завершено
+Em discos NTFS com permissão, o Prisma lê a tabela MFT em poucos segundos.	На дисках NTFS с правами Prisma читает таблицу MFT за пару секунд.
+Pasta atual	Текущая папка
+Total analisado	Всего проверено
+Maior item aqui	Самый большой здесь
+Principal tipo	Основной тип
+Simulação	Проверка
+Google Drive conectado	Google Диск подключён
++ Adicionar pasta	+ Добавить папку
++ Adicionar arquivo	+ Добавить файл
+1 arquivo espera a sua resposta para ser apagado (limite da rodada).	1 файл ждёт вашего подтверждения на удаление (лимит цикла).
+{} arquivos esperam a sua resposta para serem apagados (limite da rodada).	{} файлов ждут вашего подтверждения на удаление (лимит цикла).
+Procurar arquivo…	Поиск файла…
+Nenhum arquivo neste filtro.	Нет файлов по этому фильтру.
+Proteção global contra exclusões acidentais em massa	Глобальная защита от случайного массового удаления
+Mais que (arquivos)	Более (файлов)
+Ou % da pasta	Или % папки
+A cada (horas)	Каждые (часов)
+{} h	{} ч
+{} s	{} с
+{} min	{} мин
+node_modules, target, build, dist, .venv, __pycache__, .gradle e artefatos	node_modules, target, build, dist, .venv, __pycache__, .gradle и артефакты сборки
+Nomes de arquivo ou pasta (* e ? valem qualquer coisa):	Имена файлов или папок (* и ? как шаблоны):
+Falta importar o cliente OAuth JSON	Нужно импортировать OAuth client JSON
+Desconectada	Отключено
+Aplicado no envio normal	Применяется к обычной отправке
+Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive. O limite de envio não se aplica durante o teste.	Отправляет нули из памяти для подбора лучшего числа потоков и размера блока без записи на диск и следов на Диске. Лимит скорости на время теста отключён.
+Nenhuma transferência ativa.	Нет активных передач.
+Limite atingido	Лимит достигнут
+Limite de envio (0 = ilimitado)	Лимит отправки (0 = без лимита)
+Pastas e arquivos	Папки и файлы
+Procurar arquivo ou subpasta…	Поиск файла или подпапки…
+1 arquivo pode ser restaurado pela Steam ao abrir o jogo.	1 файл может быть перезаписан Steam при запуске игры.
+{} arquivos podem ser restaurados pela Steam ao abrir o jogo.	{} файлов могут быть перезаписаны Steam при запуске игры.
+Conflito da nuvem da Steam	Конфликт Steam Cloud
+Jogo fora da Steam — sincronização gerenciada diretamente pelo Prisma no Google Drive.	Игра вне Steam — синхронизация ведётся напрямую Prisma через Google Диск.
+Salvar nome	Сохранить имя
+Geral (Saves no Drive)	Общие (сохранения на Диске)
+Cota diária do Drive (750 GB)	Суточная квота Диска (750 ГБ)
+Torrents	Торренты
+Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Testar conexão.	Торрентов пока нет. Добавьте торрент на паузе в qBittorrent и нажмите «Проверить связь».
+Uso da cota local ({}%)	Локальная квота ({}%)
+Filtrar arquivos do torrent…	Фильтр файлов торрента…
+Enviando agora	Отправляется сейчас
+Limite diário do Drive (750 GB) atingido — retomando automaticamente em {} min.	Достигнут суточный лимит Диска (750 ГБ) — автопродолжение через {} мин.
+1 arquivo desmarcado já está no Drive ({}). Mandar para a lixeira do Drive remove só da nuvem; o do PC fica intacto.	1 снятый файл уже есть на Диске ({}). Перенос в корзину Диска удалит только облачную копию; файл на ПК не пострадает.
+{} arquivos desmarcados já estão no Drive ({}). Mandar para a lixeira do Drive remove só da nuvem; os do PC ficam intactos.	{} снятых файлов уже есть на Диске ({}). Перенос в корзину Диска удалит только облачные копии; файлы на ПК не пострадают.
+Mandar para lixeira do Drive	В корзину Диска
+Manter no Drive	Оставить на Диске
+Replay pronto	Повтор готов
+O Windows está tomando a tecla Print Screen.	Windows перехватывает клавишу Print Screen.
+Área, tela inteira, monitor do mouse ou janela em foco ficam salvos direto na pasta ao lado.	Снимки области, экрана, монитора под курсором или окна сохраняются прямо в указанную папку.
+Replay	Повтор
+Vídeo e gravação	Видео и запись
+Gravando agora há	Идёт запись
+Codificação direta pela placa de vídeo, sem perder nitidez	Аппаратное кодирование видеокартой без потери чёткости
+Formato ao tirar foto com HDR ligado	Формат снимка при включённом HDR
+Trocar…	Сменить…
+Clique para trocar	Нажмите для смены
+Vídeo e Replay	Видео и повтор
+Perfis de jogos	Профили игр
+Programas que disputam o controle	Программы, перехватывающие геймпад
+Desvio	Дрейф
+Fora círculo	Отклонение
+Voltas	Охват
+Gire mais	Вращайте ещё
+Esq.	Лев.
+Dir.	Прав.
+16 lugares (2 círculos)	16 слотов (2 кольца)
+8 lugares	8 слотов
+Origem	Источник
+Destino	Назначение
+Janela de cópia aberta	Окно копирования открыто
+Não deu para abrir a janela de cópia	Не удалось открыть окно копирования
+Adicionado à fila ativa	Добавлено в активную очередь
+Histórico, listas agendadas, registro do Shift+Del e fila ativa com SHA-256.	История, списки по расписанию, журнал Shift+Del и активная очередь с SHA-256.
+1 cópia ativa	1 активное копирование
+1 cópia pausada	1 копирование на паузе
+Fila ativa	Активная очередь
+Arrastar com o mouse e Colar do menu continuam com o Windows	Перетаскивание мышью и «Вставить» из меню остаются за Windows
+{} de {} registros	{} из {} записей
+Procurar no histórico…	Поиск в истории…
+Nenhuma cópia encontrada para essa busca.	Копирования по этому запросу не найдены.
+De novo	Повторить
+1 item pendente para o próximo reinício: arquivos travados pelo sistema foram agendados para exclusão no boot (MoveFileEx).	1 элемент ждёт перезагрузки: занятые системой файлы запланированы к удалению при загрузке (MoveFileEx).
+{} itens pendentes para o próximo reinício: arquivos travados pelo sistema foram agendados para exclusão no boot (MoveFileEx).	{} элементов ждут перезагрузки: занятые системой файлы запланированы к удалению при загрузке (MoveFileEx).
+Listas salvas	Сохранённые списки
++ Nova lista	+ Новый список
+Editar lista de cópia	Редактировать список
+Nova lista de cópia	Новый список копирования
+Preenchido da área de transferência	Заполнено из буфера обмена
+Relê o destino e valida integridade	Перечитывает файлы и проверяет целостность
+Remove da origem só após confirmar	Удаляет исходник только после проверки
+Não deu para salvar a lista	Не удалось сохранить список
+Lista salva	Список сохранён
+Preparando	Подготовка
+Conferindo as cópias (SHA-256)…	Проверка копий (SHA-256)…
+Conferindo hash	Проверка хеша
+De:	Откуда:
+Para:	Куда:
+Velocidade em tempo real	Скорость в реальном времени
+Aguardando…	Ожидание…
+Fila concluída	Очередь завершена
+Limpar ao terminar	Очистить по завершении
+Retomar	Продолжить
+Conferindo…	Проверка…
+SHA-256 ligado	SHA-256 включён
+Copiar novamente	Копировать снова
+Em espera	Ожидание
+Última cópia	Последнее копирование
+Nenhuma cópia em andamento aqui. Como o Prisma está como administrador, cópias iniciadas abrem na janela dedicada com a permissão do usuário.	Здесь нет активного копирования. Так как Prisma запущен от администратора, копии открываются в отдельном окне с правами пользователя.
+Nenhuma cópia em andamento. Inicie uma lista em Listas de cópia ou repita uma cópia do Histórico para acompanhar progresso, velocidade e SHA-256 aqui.	Нет активного копирования. Запустите список в «Списки копирования» или повторите из «История», чтобы отслеживать прогресс, скорость и SHA-256.
+Copiar última novamente	Повторить последнее
+Próximas na fila	Далее в очереди
+Cópia avulsa	Разовое копирование
+Nenhuma outra cópia aguardando.	Других задач в очереди нет.
+Agendadas a seguir	По расписанию далее
+Cada cópia roda com o token do usuário (sem elevar permissões da fila).	Каждое копирование идёт с правами пользователя (без повышения прав).
++ Adicionar arquivos	+ Добавить файлы
+Com erros	С ошибками
+Mais rápido, sem Lixeira, pede confirmação antes · Del comum intacto	Быстрее, минуя Корзину, с подтверждением · обычный Del не тронут
+Plano B · takeown/icacls	План Б · takeown/icacls
+Tentar erros	Повторить ошибки
+Memória e Pool	Память и пул
+Drivers e Rede	Драйверы и сеть
+Energia e Win11	Питание и Win11
+Índice determinístico	Индекс состояния
+Máx.	Макс.
+Link estável	Стабильный линк
+Sem telemetria NVML	Нет телеметрии NVML
+alerta	тревога
+unidades	дисков
+unidades saudáveis	исправных дисков
+livre	свободно
+Volume do sistema	Системный том
+Sintoma ao Vivo	Живой симптом
+Capturando 3 s de PCIe, GPU, CPU, DPC, Pool e eventos…	Захват 3 с: PCIe, GPU, CPU, DPC, пул и события…
+Nenhum achado neste domínio.	В этой категории проблем нет.
+Ver todos	Показать все
+Mín	Мин
+Lojas	Магазины
+Nenhum gatilho marcado	Триггеры не выбраны
+Em uso agora	Активен сейчас
+Repouso & Leve	Покой и лёгкий
+Gatilho automático	Автотриггер
+Modo Jogo	Игровой режим
+Plano atual do Windows	Текущий план Windows
+Ao abrir jogo	При запуске игры
+Vale mesmo com o plano fixo	Работает даже с фиксированным планом
+Plano do Windows	Схема питания Windows
+Ocioso	Простой
+Reserva	Резерв
+Clique para selecionar · botão direito para exportar ou editar	Клик — выбрать · ПКМ — экспорт или правка
+perfil não encontrado: {}	профиль не найден: {}
+Conflito com Som Espacial	Конфликт с пространственным звуком
+Atualização do motor disponível	Доступно обновление движка
+bandas	полос
+Arraste as barras na curva ou ajuste o ganho por banda.	Перетаскивайте полосы на графике или меняйте усиление по полосам.
+Alto-falantes do Windows	Динамики Windows
+Aplica na janela em foco instantaneamente e desfaz ao pressionar de novo.	Мгновенно применяется к активному окну и отменяется повторным нажатием.
+Biblioteca pronta	Библиотека готова
+Não baixada	Не загружена
+Proporção e filtros abertos	Пропорции и открытые фильтры
+Automático: aplica tela cheia sem bordas sempre que este programa abrir.	Авто: включает полный экран без рамок при каждом запуске программы.
+Baixando shaders_slang…	Загрузка shaders_slang…
+Buscar jogo, .exe ou engine…	Поиск игры, .exe или движка…
+← Voltar	← Назад
+Sem anti-cheat	Без античита
+{} (visto rodando)	{} (замечено в работе)
+medindo…	анализ…
+{} (provável, pelos arquivos)	{} (вероятно, по файлам)
+não encontrada	не найден
+não identificada	не определён
+detectado	обнаружен
+não encontrado	не обнаружен
+API:	API:
+Engine:	Движок:
+Anti-cheat:	Античит:
+Todos os ajustes	Все настройки
+Engine & Desempenho	Движок и производительность
+Imagem & Tela	Изображение и экран
+Som & Controle	Звук и геймпад
+Otimizações da engine, limitador de FPS, energia e núcleos da CPU	Твики движка, лимитер FPS, питание и ядра ЦП
+HDR por jogo, perfil de shaders, Fullscreenizer e Driver NVIDIA	HDR для игры, профиль шейдеров, Fullscreenizer и драйвер NVIDIA
+Volume travado, saída de áudio, equalizador e perfil de controle	Фиксация громкости, выход звука, эквалайзер и профиль геймпада
+{} (auto)	{} (авто)
+Upgrade de Swapchain (Flip + Tearing)	Обновление Swapchain (Flip + Tearing)
+Padrão do Windows (CPU uniforme)	По умолчанию Windows (равномерно)
+Ao abrir	При запуске
+Usa SetProcessDefaultCpuSets (preferência suave do Windows, sem injeção e seguro com anti-cheat). Ao fechar o jogo, o plano volta automaticamente ao repouso.	Использует SetProcessDefaultCpuSets (мягкий приоритет Windows, без внедрения и безопасно для античитов). После закрытия игры питание вернётся в Покой.
+Ajustes da Engine	Настройки движка
+DXVK, Placebos & Diagnóstico	DXVK, плацебо и диагностика
+Medidor, Energia, HDR, Som, Controle, Shader e Fullscreenizer. Driver NVIDIA não é copiado.	Счётчик, Питание, HDR, Звук, Геймпад, Шейдер и Fullscreenizer. Драйвер NVIDIA не копируется.
+emulador	эмулятор
+Engine Advisor & Optimizer · 100% opt-in e reversível pelo diário	Engine Advisor & Optimizer · 100% по выбору и обратимо в журнале
+Os ajustes de cada jogo num lugar só: engine, medidor, HDR, energia, som, controle, shader e driver.	Все настройки каждой игры в одном месте: движок, счётчик, HDR, питание, звук, геймпад, шейдер и драйвер.
+Tearing DX12 (VRR · AllowTearing)	DX12 Tearing (VRR · AllowTearing)
+Buscar no guia…	Поиск по руководству…
+Filtro ativo	Активный фильтр
+Capítulos	Главы
+Filtrado	Отфильтровано
+Capítulo	Глава
+capítulo	глава
+capítulos	глав
+Nenhum capítulo corresponde à busca.	Главы по запросу не найдены.
+Fim	Конец
+Comparativo entre EDID da tela, perfil ICC/MHC2 e API do Windows	Сравнение EDID экрана, профиля ICC/MHC2 и API Windows
+Corte nítido (HGIG)	Жёсткий клиппинг (HGIG)
+Saturação do perfil MHC2	Насыщенность профиля MHC2
+Nenhuma calibração salva para esta tela ainda.	Для этого экрана ещё нет сохранённой калибровки.
+O Auto HDR está desligado nas configurações do Windows: ligue lá para ele valer.	Auto HDR выключен в параметрах Windows: включите его там, чтобы настройка работала.
+Auto HDR desligado	Auto HDR выкл.
+Nenhum jogo na lista ainda. Clique em Adicionar.	Игр в списке пока нет. Нажмите «Добавить».
+Cor ampla	Широкий цвет
+Status HDR	Статус HDR
+Informado aos jogos	Передаётся играм
+Sem perfil ativo	Нет активного профиля
+EDID override ativo	EDID override активен
+{} jogos configurados	Настроено игр: {}
+Auto HDR do Windows	Auto HDR Windows
+O que a tela, o perfil e o Windows estão informando, calibração MHC2 e HDR por jogo.	Данные экрана, профиля и Windows, калибровка MHC2 и HDR для игр.
+HDR por jogo	HDR по играм
+Calibração & Perfis	Калибровка и профили
+Revisão	Проверка
+Tela, EDID & Som	Экран, EDID и звук
+Padrões PQ 10 bits medidos a olho · Modo {}	10-бит PQ тест-паттерны на глаз · Режим {}
+Perfil ICC / MHC2	Профиль ICC / MHC2
+Nenhum jogo ajustado ainda — atalhos principais	Настроенных игр пока нет — быстрые разделы
+Top 3 jogos com perfis ativos	Топ-3 игры с активными профилями
+Silencioso e frio · alterna para modo jogo automaticamente	Тихо и прохладно · автопереход в игровой режим
+Quadros & Cadência	Кадры и ритм
+Imagem & Recursos	Экран и функции
+Hardware ao vivo	Железо в реальном времени
+Sessão & Sistema	Сеанс и система
+Liga o HDR do Windows quando o jogo abre e desliga quando ele fecha. Se o HDR já estava ligado, ele continua ligado. Em Todos, vale para todo jogo reconhecido pelo Energia.	Включает HDR Windows при запуске игры и выключает после выхода. Если HDR уже был включён, он остаётся активным. В «Все» работает для всех игр из Питания.
+Atalhos globais, posição, opacidade e regra do HDR automático	Общие сочетания, позиция, прозрачность и правило авто-HDR
+{} / {} ativos	{} / {} активны
+Padrão: o completo aceita o mouse com o cursor em cima dele, e o jogo segue com o controle.	По умолчанию: полный режим принимает мышь при наведении, а игра продолжает работать с геймпадом.
+A injeção muda o limite na hora. Se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.	Внедрение меняет лимит на лету. При сбое или античите переходит в драйвер после перезапуска.
+Cadência (Lim. 2.0)	Ритм (Лим. 2.0)
+HDR do Windows	HDR Windows
+Upgrade Swapchain	Обновление Swapchain
+Bloqueado automaticamente por anti-cheat	Автоматически заблокировано античитом
+CPU Sets (sem injeção)	CPU Sets (без внедрения)
+Inicia o registro de quadros, segundos e threads automaticamente ao entrar em jogo	Автоматически начинает запись кадров, времени и потоков при запуске игры
+Nenhum engasgo detectado nos últimos 60 segundos.	За последние 60 секунд статтеров не обнаружено.
+Abra um jogo para monitorar picos ao vivo. O Radar também gera o relatório completo no resumo do Registro de dados.	Запустите игру для наблюдения пиков в реальном времени. Радар также добавляет полный отчёт в сводку журнала данных.
+{} engasgos ({}%)	Статтеров: {} ({}%)
+Aguardando jogo	Ожидание игры
+Correlaciona picos (> 2× mediana e +12 ms) com threads nomeadas, VRAM/PCIe, disco, iFlip/DWM e GPU	Связывает пики (> 2× медианы и +12 мс) с потоками, VRAM/PCIe, диском, iFlip/DWM и GPU
+Pior pico	Худший пик
+Quedas iFlip	Сбросы iFlip
+Sem sessão ativa	Нет активного сеанса
+Abra um jogo com o medidor para ver a linha de frame time e o Radar ao vivo.	Запустите игру со счётчиком, чтобы видеть график времени кадра и Радар в реальном времени.
+Leitor de performance, Limitador 2.0, Reflex, Guarda FG e HDR automático por jogo.	Монитор производительности, Лимитер 2.0, Reflex, Защита FG и авто-HDR по играм.
+Geral & Sobreposição	Общие и оверлей
+Limitador 2.0 & Jogos	Лимитер 2.0 и игры
+Radar & Registros	Радар и журналы
+Frame time ao vivo (ms) · Limiar automático: > 2× mediana e +12 ms	Время кадра (мс) · Автопорог: > 2× медианы и +12 мс
+Frame time ao vivo (ms) · Limiar de engasgo: {} ms	Время кадра (мс) · Порог статтера: {} мс
+Guarda FG: delega para Reflex · Piso VRR/OLED Dinâmico: ≥ 60 FPS em 100+ Hz. A injeção muda o limite na hora; se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.	Защита FG: передаёт управление Reflex · Порог VRR/OLED: ≥ 60 FPS при 100+ Гц. Внедрение работает на лету; при сбое или античите применяется драйвером после перезапуска.
+Mediana {} ms	Медиана {} мс
+Radar determinístico de engasgos (últimos 60 s · zero IA)	Детерминированный радар статтеров (60 с · без ИИ)
+{}× · quedas iFlip	{}× · сбросы iFlip
+Segundo plano	Фоновые
+Mostrando	Показано
+{} processos	Процессов: {}
+Abrir local	Открыть папку
+{} threads · {} · {} · {} processos	{} потоков · {} · {} · {} процессов
+Filtrar notas de versão…	Фильтр списка изменений…
+versão	версия
+versões	версий
+mudança	изменение
+mudanças	изменений
+Nenhuma mudança encontrada para essa busca.	Изменения по запросу не найдены.
+Só global	Только глобально
+Restaurar padrão?	Сбросить настройки?
+Os ajustes personalizados deste perfil voltam ao padrão do driver.	Пользовательские настройки этого профиля вернутся к значениям драйвера.
+Ajustes personalizados deste perfil voltaram ao padrão do driver	Настройки этого профиля сброшены к значениям драйвера
++ Adicionar jogo	+ Добавить игру
+Só alterados	Только изменённые
+Filtrar nesta aba…	Фильтр на этой вкладке…
+Aguardando permissão de administrador (UAC) para gravar vrrFrameSplitBehavior no registro da NVIDIA…	Ожидание прав администратора (UAC) для записи vrrFrameSplitBehavior в реестр NVIDIA…
+Multiplicador LFC alterado (vrrFrameSplitBehavior). Reinicie o PC para aplicar; reversível em 1 clique no Diário do Diagnóstico.	Множитель LFC изменён (vrrFrameSplitBehavior). Перезагрузите ПК; отмена в 1 клик в журнале диагностики.
+Entendi	Понятно
+Nenhuma opção encontrada nesta aba com o filtro atual.	На этой вкладке нет опций по текущему фильтру.
+Admin + reinício	Админ + рестарт
+Backups dos perfis NVIDIA (.nvdrs)	Резервные копии профилей NVIDIA (.nvdrs)
+O Prisma guarda uma cópia automática antes da primeira mudança.	Prisma автоматически делает резервную копию перед первым изменением.
+Cópia	Копия
+Selecionada	Выбрана
+Restaurar cópia selecionada	Восстановить выбранную
+selecionados	выбрано
+Nenhum programa parado consumindo memória agora.	Нет неактивных программ, занимающих память.
+Local	Папка
+Driver opcional	Опциональный драйвер
+Filtro do HidHide inativo	Фильтр HidHide неактивен
+Atualização de driver disponível	Доступно обновление драйвера
+Há uma versão mais recente no GitHub oficial da Nefarius.	На официальном GitHub Nefarius доступна более новая версия.
+Drivers prontos	Драйверы готовы
+HidHide e ViGEmBus instalados e atualizados.	HidHide и ViGEmBus установлены и обновлены.
+Drivers oficiais da Nefarius	Официальные драйверы Nefarius
+Instalados apenas com sua permissão, direto do GitHub oficial.	Устанавливаются только с вашего согласия, напрямую с официального GitHub.
+Com jogo	С игрой
++ Novo perfil	+ Новый профиль
+Assistente Acessível	Мастер доступности
+Buscar perfil ou jogo (.exe)…	Поиск профиля или игры (.exe)…
+Nenhum perfil encontrado neste filtro.	Профили по фильтру не найдены.
+Limpar filtro	Сбросить фильтр
+Abre com	Запуск с
+Feito para	Создан для
+camadas	слоёв
+macros	макросов
+textos rápidos	быстрых текстов
+Editar ligações	Настроить кнопки
+Modelos prontos	Готовые шаблоны
+Camadas do perfil	Слои профиля
+Hápticos (botões / gatilhos / som)	Тактика (кнопки / курки / звук)
+Zona morta sticks / gatilhos	Мёртвая зона стиков / курков
+Aplicar modelo ao perfil…	Применить шаблон к профилю…
+Escolher .exe…	Выбрать .exe…
+Seletor de programa	Выбор программы
+Menu Iniciar, Microsoft Store, programas instalados, jogos Steam/Epic e abertos agora.	Меню «Пуск», Microsoft Store, установленные программы, игры Steam/Epic и открытые сейчас.
+Buscar programa ou jogo…	Поиск программы или игры…
+Abertos	Открытые
+Menu Iniciar	Меню Пуск
+Instalados	Установленные
+Lendo Menu Iniciar, aplicativos da Loja, Registro e bibliotecas Steam/Epic.	Сканирование меню «Пуск», Store, реестра и библиотек Steam/Epic.
+Aberto	Открыто
+Selecionado	Выбрано
+Nenhum executável selecionado.	Исполняемый файл не выбран.
+Montando lista…	Сборка списка…
+programas listados	программ в списке
+Selecionar	Выбрать
+← Voltar para Energia	← Назад в Питание
+AC + Bateria	Сеть + батарея
+Só tomada	Только сеть
+Alterações aplicadas direto no plano do Windows	Изменения сразу применяются к схеме питания Windows
+Buscar opção ou grupo (ex.: EPP, boost, NVMe, PCIe)…	Поиск параметра или группы (напр.: EPP, boost, NVMe, PCIe)…
+Alterar opções do plano exige o Prisma como administrador.	Для изменения параметров схемы питания запустите Prisma от имени администратора.
+Opção do Windows	Параметр Windows
+Oculta	Скрытая
+Drive + P2P ativos ({} PCs)	Диск + P2P активны ({} ПК)
+Drive ativo	Диск активен
+P2P ativo ({} PCs)	P2P активен ({} ПК)
+Lembrete concluído e registrado no histórico	Напоминание выполнено и записано в историю
+Soneca	Отложить
+Próximo lembrete	Следующее напоминание
+Fullscreen Exclusivo (FSE)	Эксклюзивный полный экран (FSE)
+Adiado por {} min	Отложено на {} мин
+Colar no GitHub (Ctrl+V)	Вставить на GitHub (Ctrl+V)
+Copiar texto	Копировать текст
+Sanitização aplicada automaticamente	Очистка данных выполнена автоматически
+Usuário → <user>	Пользователь → <user>
+PC → <pc>	ПК → <pc>
+Caminhos → <path>	Пути → <path>
+Perfis → <name>	Профили → <name>
+Texto longo (Ctrl+V)	Длинный текст (Ctrl+V)
+URL pronta	Ссылка готова
+Com foto	Со снимком
+A página de nova issue em github.com/maliquem/Prisma foi aberta com seu relato.	Страница новой задачи на github.com/maliquem/Prisma открыта с вашим отчётом.
+Solicitando código temporário de autorização (Device Flow).	Запрос временного кода авторизации (Device Flow).
+Código copiado	Код скопирован
+Criando a issue no repositório maliquem/Prisma.	Создание задачи в репозитории maliquem/Prisma.
+Janelinha	Быстрое окно
+Atalho global que abre a pesquisa flutuante por cima de qualquer programa.	Глобальное сочетание, открывающее плавающий поиск поверх любых окон.
+Sintaxe:	Синтаксис:
+Filtra por extensão, ex.: ext:pdf	Фильтр по расширению, напр.: ext:pdf
+Mostra apenas pastas	Только папки
+Busca com curinga no nome	Поиск по маске в имени
+Exclui uma palavra, ex.: !temp	Исключить слово, напр.: !temp
+Executa comando no PowerShell ou CMD	Выполнить команду в PowerShell или CMD
+Ações	Действия
+Essencial para reprodução e gravação de som no Windows.	Необходима для воспроизведения и записи звука в Windows.
+Serviço protegido de segurança do Windows (PPL) — o sistema pode recusar parada manual.	Защищённая служба безопасности Windows (PPL) — система может запретить её остановку.
+Serviço protegido do sistema responsável pela integridade e atualizações do Windows.	Защищённая системная служба, отвечающая за целостность и обновления Windows.
+Serviço essencial do núcleo do Windows. Parar pode causar instabilidade ou travar o sistema.	Критически важная служба ядра Windows. Остановка может вызвать сбой или зависание системы.
+Essencial para a conexão de rede e resolução de endereços no Windows.	Необходима для сетевого подключения и разрешения адресов в Windows.
+rodando	работают
+Sem administrador	Нет прав админа
+Buscar por nome ou serviço…	Поиск по имени или службе…
+Qualquer início	Любой запуск
+exibidos	показано
+Nenhum serviço encontrado para esta busca.	Службы по этому запросу не найдены.
+Botão direito ou ⋯ no serviço mostra iniciar, parar, reiniciar e propriedades.	ПКМ или ⋯ по службе: запуск, остановка, перезапуск и свойства.
+Serviço crítico do sistema	Критическая системная служба
+Precisa do Prisma como administrador para iniciar, parar, reiniciar ou abrir propriedades.	Нужны права администратора для запуска, остановки, перезапуска или открытия свойств.
+O que este serviço faz	Назначение службы
+Tipo de início	Тип запуска
+Botão direito ou ⋯ mostra iniciar, parar, reiniciar e propriedades.	ПКМ или ⋯ открывает запуск, остановку, перезапуск и свойства.
+Abrir propriedades no Windows	Открыть свойства в Windows
+{} rodando de {}. Consulte o que cada serviço faz antes de parar.	Запущено {} из {}. Проверьте назначение службы перед остановкой.
+Sem passes configurados	Проходы не настроены
+presets	пресетов
+Biblioteca ausente	Библиотека отсутствует
+Editor	Редактор
+Biblioteca & Atalhos	Библиотека и сочетания
+Buscar jogo, .exe ou preset (ex.: crt, chrono, vulkan)…	Поиск игры, .exe или пресета (напр.: crt, chrono, vulkan)…
+Ligados	Включены
+Nenhum jogo configurado ainda. Escolha o .exe para criar o primeiro perfil de shader.	Игры ещё не настроены. Выберите .exe, чтобы создать первый профиль шейдеров.
+Adicionar jogo	Добавить игру
+Limpar filtros	Сбросить фильтры
+Nenhum perfil encontrado com o filtro atual.	Профили по текущему фильтру не найдены.
+Editar perfil →	Изменить профиль →
+Ligar/desligar shader deste jogo	Вкл./выкл. шейдер для игры
+Nenhum jogo selecionado. Adicione ou escolha um perfil na aba Perfis de jogos.	Игра не выбрана. Добавьте или выберите профиль во вкладке «Профили игр».
+Ir para Perfis de jogos	Перейти к Профилям игр
+← Trocar jogo	← Сменить игру
+Repositório oficial libretro/slang-shaders	Официальный репозиторий libretro/slang-shaders
+Atualizar biblioteca	Обновить библиотеку
+Baixar biblioteca	Скачать библиотеку
+Explorar presets…	Обзор пресетов…
+Adicione um jogo primeiro para carregar um preset.	Сначала добавьте игру, чтобы загрузить пресет.
+Os arquivos do modo Injeção estão prontos para esta versão do Prisma. Jogos marcados como Injeção aplicam o shader direto no quadro.	Файлы режима Внедрение готовы для этой версии Prisma. Игры с Внедрением применяют шейдер напрямую к кадру.
+O modo Injeção não vem embutido no executável: jogos em Injeção usam Por cima até você baixar este pacote.	Режим Внедрение не встроен в программу: такие игры используют режим Поверх, пока вы не скачаете этот пакет.
+Não baixado	Не скачан
+Modo Injeção (módulo auxiliar)	Режим Внедрение (доп. модуль)
+Menor latência em DirectX 9–12, OpenGL e Vulkan	Меньше задержка в DirectX 9–12, OpenGL и Vulkan
+Atalhos dos shaders	Сочетания шейдеров
+O atalho Liga / desliga funciona globalmente pelo Prisma; os outros três (Menu no jogo, Próximo perfil e Comparar) são registrados pelo motor de shader ao abrir o jogo.	Сочетание «Вкл./выкл.» работает глобально через Prisma; остальные три (Меню в игре, Следующий профиль и Сравнение) регистрируются движком шейдеров при запуске игры.
+Testar com imagem ▾	Тест на картинке ▾
++ Passe	+ Проход
+Nenhum passe. Use + Passe ou Carregar preset (.slangp).	Нет проходов. Нажмите «+ Проход» или «Загрузить preset» (.slangp).
+Nenhum passe selecionado.	Проход не выбран.
+Nenhum parâmetro corresponde ao filtro.	Параметры по фильтру не найдены.
+Mínimo, máximo e passo vêm do próprio shader. A mudança aparece no jogo na hora; laranja é diferente do padrão. Clique em ↺ ou botão direito para voltar.	Минимум, максимум и шаг заданы самим шейдером. Изменения видны сразу; оранжевый — отличается от базового. Нажмите ↺ или ПКМ для сброса.
+A biblioteca está vazia. Baixe na aba Biblioteca & Atalhos ou importe um preset.	Библиотека пуста. Скачайте её во вкладке «Библиотека и сочетания» или импортируйте пресет.
+Nenhum preset encontrado.	Пресеты не найдены.
+Ajustes ao vivo · laranja = diferente do padrão	Правки на лету · оранжевый = изменено
+Cadeia de passes	Цепочка проходов
+Clique num atalho para trocar · valem dentro do jogo	Нажмите для смены · действуют в игре
+Editor · Cadeia & Parâmetros	Редактор · Цепочка и параметры
+Mostrando {} de {} perfis	Показано {} из {} профилей
+na sala	в комнате
+Revogado	Отозвано
+Vencido	Истекло
+Vence em {}	Истекает через {}
+Opções do Host para:	Настройки хоста для:
+GPU clock máximo	Макс. частота GPU
+Vídeo e codificação	Видео и кодирование
+Áudio, prioridade e GPU	Звук, приоритет и GPU
+Vídeo, cor e entrada	Видео, цвет и ввод
+Esquerda	Слева
+Meio	По центру
+Direita	Справа
+Latência, ritmo e cursor	Задержка, ритм и курсор
+Ficam só neste PC	Только на этом ПК
+Emergência	Экстренно
+Xbox virtual	Виртуальный Xbox
+HidHide · Aba Controles	HidHide · Вкладка Геймпады
+PyroWave · baixa latência	PyroWave · малая задержка
+VIIPER · Disponível	VIIPER · Доступен
+ViGEmBus · Pronto	ViGEmBus · Готов
+Páginas	Страницы
+Nenhum atalho de programa configurado.	Сочетания для программ не настроены.
++ Adicionar atalho	+ Добавить сочетание
+Clique na caixa de atalho para definir uma combinação de teclas	Нажмите на поле сочетания, чтобы задать комбинацию клавиш
+Buscar função ou atalho…	Поиск функции или сочетания…
+Todas	Все
+Nenhuma função encontrada neste filtro.	Функции по фильтру не найдены.
+Ativar ou pausar este atalho	Включить или приостановить сочетание
+Abrir como administrador	Запуск от администратора
+Assinatura válida	Подпись действительна
+Certificado digital verificado pelo Windows.	Цифровой сертификат проверен Windows.
+O arquivo foi alterado ou o certificado falhou na validação.	Файл изменён или сертификат не прошёл проверку.
+Lendo o certificado digital do arquivo…	Чтение цифрового сертификата файла…
+O executável ou atalho não traz assinatura digital própria.	У исполняемого файла или ярлыка нет цифровой подписи.
++ Adicionar	+ Добавить
+{} de {} abrem com o Windows. Sincronizado com o Gerenciador de Tarefas.	Запускаются с Windows: {} из {}. Синхронизировано с Диспетчером задач.
+ativados	включено
+exigem Prisma como admin	нужны права админа
+HKLM e pasta comum	HKLM и общая папка
+pausados no StartupApproved	приостановлено в StartupApproved
+Todos os usuários	Все пользователи
+Buscar programa, origem ou comando…	Поиск программы, источника или команды…
+Nenhum programa encontrado para este filtro.	Программы по этому фильтру не найдены.
+Ativar na inicialização	Включить в автозагрузке
+Desativar na inicialização	Отключить в автозагрузке
+Inspeção	Обзор
+Ligar ou desligar usa a mesma chave StartupApproved do Gerenciador de Tarefas.	Переключение использует тот же ключ StartupApproved, что и Диспетчер задач.
+Precisa do Prisma como administrador para alterar ou remover itens de todos os usuários.	Нужны права администратора для изменения или удаления общих элементов автозагрузки.
+Inicia automaticamente ao entrar	Запускается автоматически при входе
+Pausado no StartupApproved	Приостановлено в StartupApproved
+Assinatura digital	Цифровая подпись
+Abrir com o Windows	Запускать с Windows
+Verificando assinatura	Проверка подписи
+Verifique a saúde SMART	Проверьте состояние SMART
+em risco	под угрозой
+Confira os atributos SMART	Проверьте атрибуты SMART
+em atenção	внимание
+saudáveis	исправных
+Íntegro	Исправен
+Aguardando leitura SMART	Ожидание данных SMART
+Discos físicos	Физические диски
+Saúde SMART	Состояние SMART
+Espaço livre	Свободно
+Atividade ao vivo	Активность сейчас
+livres de	свободно из
+Sem partição montada	Нет смонтированного раздела
+Alerta crítico SMART	Критическая тревога SMART
+Atenção no disco	Внимание к диску
+Adaptadores	Адаптеры
+conectados	подключено
+soma ao vivo	сумма в реальном времени
+10–30 min	10–30 мин
+< 2 s	< 2 с
+~15 s	~15 с
+Variável	Зависит от диска
+1 min – horas	1 мин – часы
+< 1 s	< 1 с
+< 5 s	< 5 с
+~5 s	~5 с
+1–3 min	1–3 мин
+2–10 min	2–10 мин
+~10 s	~10 с
+2–5 min	2–5 мин
+~20 s	~20 с
+Reinicia o PC	Перезагрузка ПК
+Reinicia agora	Перезапуск сразу
+Imediato	Мгновенно
+Altera sistema	Меняет систему
+Só leitura	Только чтение
+Esta ferramenta precisa de permissão de Administrador (UAC). Abra o Prisma como Administrador para executar.	Этому инструменту нужны права администратора (UAC). Запустите Prisma от имени администратора.
+Modo /r bloqueado	Режим /r заблокирован
+Nenhum adaptador de rede ativo.	Нет активных сетевых адаптеров.
+Execução interrompida.	Выполнение прервано.
+Copiar saída	Копировать вывод
+Saída copiada para a área de transferência.	Вывод скопирован в буфер обмена.
+Executando…	Выполняется…
+suspeito	подозрительный
+Interrompido pelo usuário.	Прервано пользователем.
+Disco do sistema suspeito	Подозрительный системный диск
+Disco suspeito	Подозрительный диск
+Aplicar ajustes altera chaves do sistema e serviços: abra o Prisma como Administrador (UAC) para liberar o botão Aplicar.	Применение твиков меняет системные ключи и службы: откройте Prisma от имени администратора (UAC), чтобы разблокировать «Применить».
+Silencioso	Тихий
+{} programas instalados. Após remover, o Prisma procura sobras no disco e no registro.	Установлено программ: {}. После удаления Prisma ищет остатки на диске и в реестре.
+selecionado	выбран
+Precisa do Prisma como administrador para desinstalar programas com segurança.	Для безопасного удаления программ запустите Prisma от имени администратора.
+Selecionados	Выбранные
+Limpar seleção	Снять выбор
+Programa / Empresa	Программа / Издатель
+Varredura profunda	Глубокий поиск
+1. Ponto de restauração	1. Точка восстановления
+3. Procurando restos	3. Поиск остатков
+Agora	Сейчас
+Aguarda	Ожидает
+Registro passo a passo	Пошаговый журнал
+Espera também processos filhos do desinstalador	Также ждёт завершения дочерних процессов деинсталлятора
+marcados	отмечено
+Limpo	Чисто
+1 pasta em Documentos, My Games, Saved Games ou AppData\LocalLow vieram desmarcadas para não apagar saves de jogos.	1 папка в Документах, My Games, Saved Games или AppData\LocalLow оставлена неотмеченной ради защиты сохранений.
+{} {} em Documentos, My Games, Saved Games ou AppData\LocalLow vieram desmarcadas para não apagar saves de jogos.	{} {} в Документах, My Games, Saved Games или AppData\LocalLow оставлены неотмеченными ради защиты сохранений.
+pasta	папка
+pastas	папок
+Pastas em Documentos, My Games, Saved Games ou AppData\LocalLow nunca vêm marcadas automaticamente para proteger saves.	Папки в Документах, My Games, Saved Games и AppData\LocalLow никогда не отмечаются автоматически ради защиты сохранений.
+Proteção de saves	Защита сохранений
+Desinstalação incompleta	Неполное удаление
+Sem sobras detectadas	Остатков не найдено
+Nada sobrou no disco nem no registro.	На диске и в реестре ничего не осталось.
+Nenhum resto dos programas removidos foi encontrado.	Остатков удалённых программ не найдено.
+Você pode fechar esta etapa para voltar à lista atualizada de programas.	Можете закрыть этот этап и вернуться к обновлённому списку программ.
+O desinstalador de {} foi cancelado ou falhou, então o Prisma não tocou em nenhuma pasta dele.	Деинсталлятор {} был отменён или завершился с ошибкой, поэтому Prisma не трогал его папки.
+Marque apenas o que deseja remover	Отметьте только то, что хотите удалить
+Saves · confira	Сохранения · проверьте
+Veredito ainda não pesquisado com IA.	Вердикт ещё не проверен ИИ.
+Nenhum problema relatado nos fóruns.	Проблем на форумах не отмечено.
+Erro na consulta	Ошибка проверки
+Você já está no driver mais novo	У вас уже новейший драйвер
+Nova versão disponível	Доступна новая версия
+Atualizado	Актуально
+Mais novo	Новейшая
+Nenhuma atualização pendente	Нет ожидающих обновлений
+Nenhuma atualização pendente no Windows Update.	В Центре обновления Windows нет ожидающих обновлений.
+Aguardando a permissão de administrador (UAC)...	Ожидание прав администратора (UAC)...
+UAC / Administrador	UAC / Администратор
+Pegar chave grátis	Бесплатный ключ
+Pegar chave	Получить ключ
+Saldo da conta	Баланс аккаунта
+○ Sem chave	○ Нет ключа
+● Chave guardada	● Ключ сохранён
+Configurações & IAs	Настройки и ИИ
+Conferir automaticamente	Проверять автоматически
+Pesquisar relatos com IAs	Анализ отзывов через ИИ
+Usa a política do próprio Windows (pede administrador / UAC) e desfaz ao desmarcar. O serviço do Windows Update continua ligado.	Использует политику Windows (нужны права админа / UAC) и откатывается при снятии галочки. Служба Windows Update остаётся включённой.
+Tudo em dia	Всё актуально
+Aguardando relatos	Ожидание отзывов
+Veredito pronto	Вердикт готов
+Conferir agora	Проверить сейчас
+Baixando e instalando... o Windows pede a permissão de administrador (UAC).	Загрузка и установка... Windows запросит права администратора (UAC).
+Grátis · 500+/dia	Бесплатно · 500+/день
+Versão atual neste PC	Текущая на этом ПК
+Fixar na lista (guarda volume, saída e entrada)	Закрепить в списке (сохраняет громкость, выход и вход)
+Ativar som	Включить звук
+Silenciar programa	Заглушить программу
+Devolver ao padrão do Windows	Вернуть по умолчанию Windows
+Remover atalho	Удалить сочетание
+Passo 1 de 2	Шаг 1 из 2
+Modo portátil com administrador	Портативный режим с правами админа
+Sem instalar, o Windows pede confirmação (UAC) a cada abertura e a troca do Gerenciador de Tarefas fica travada por segurança.	Без установки Windows будет запрашивать UAC при каждом запуске, а замена Диспетчера задач заблокирована для безопасности.
+Modo instalado com administrador	Установленный режим с правами админа
+Abre sem perguntar (UAC) e libera Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS.	Открывается без запросов UAC и открывает Счётчик, сеть по программам, SMART дисков и быстрое чтение NTFS.
+Sem permissão de administrador	Без прав администратора
+O Prisma funciona normal, mas Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS ficam limitados.	Prisma работает нормально, но Счётчик, сеть по программам, SMART дисков и быстрое чтение NTFS ограничены.
+Passo 2 de 2	Шаг 2 из 2
+opcionais ligadas	доп. включено
+Filtrar funções…	Фильтр функций…
+Cada switch vale na hora; Continuar aplica o primeiro passo.	Каждый переключатель действует сразу; «Продолжить» применит первый шаг.
+Exibe o widget flutuante ou preso na barra de tarefas.	Показывает виджет поверх окон или в панели задач.
+Mostra CPU, RAM, GPU, plano de energia, HDR e VRR ao clicar no widget preso.	Показывает CPU, ОЗУ, GPU, план питания, HDR и VRR при клике по закреплённому виджету.
+Prévia ao vivo	Живой предпросмотр
+Flutuante por cima de tudo	Плавающий поверх окон
+Fechar painel detalhado	Скрыть подробности
+Ver painel detalhado	Показать подробности
+Widget desligado. Ative "Mostrar widget" ou use o atalho global para exibir.	Виджет выключен. Включите «Показать виджет» или нажмите глобальное сочетание.
+Widget ao lado da bandeja	Виджет рядом с треем
+Widget no canto esquerdo	Виджет в левом углу
+Ao menos um item fica ligado para o widget não ficar vazio.	Хотя бы один пункт остаётся включённым, чтобы виджет не был пустым.
+Barra de tarefas · Ao lado do relógio	Панель задач · У часов
+Barra de tarefas · Canto esquerdo	Панель задач · Левый угол
+Clique para gravar · Esc cancela	Клик — запись · Esc — отмена
+[⊞ Iniciar] · [Apps centralizados]	[⊞ Пуск] · [Приложения по центру]
+Velocidade: {} GHz	Частота: {} ГГц
+Velocidade: —	Частота: —
+Temp: {} °C	Темп.: {} °C
+Temp: —	Темп.: —
+Mín/méd/máx (1 min): {}% / {}% / {}%	Мин/ср/макс (1 мин): {}% / {}% / {}%
+Mín/méd/máx (1 min): —	Мин/ср/макс (1 мин): —
+Em uso: {} de {} · Livre: {}	Занято: {} из {} · Свободно: {}
+{} °C · Ventoinha {}%	{} °C · Вентилятор {}%
+Ventoinha {}%	Вентилятор {}%
+Leitura da GPU aguardando	Ожидание данных GPU
+Plano: {}	План: {}

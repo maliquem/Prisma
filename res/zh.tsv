@@ -2849,7 +2849,7 @@ Testar com imagem	用图像测试
 Cena 2D (320×240)	2D 场景 (320×240)
 Barras de cor e grade	色条和网格
 Importar preset…	导入 preset…
-Abrir imagem ou captura…打开图像或截图…
+Abrir imagem ou captura…	打开图像或截图…
 Adicionar passe	添加 pass
 Carregar preset	加载 preset
 nada	无
@@ -4661,3 +4661,772 @@ Sincronizado	已同步
 1 passe	1 个 pass
 {} passes	{} 个 pass
 Aguardando	等待中
+{} · {}	{} · {}
+{} · {} · {}	{} · {} · {}
+▸ {}  {}	▸ {}  {}
+  ✓ {}	  ✓ {}
+  ✗ {}	  ✗ {}
+Compartilhar no Prisma	在 Prisma 中共享
+Ligar arquivos	启用文件
+Salvar em:	保存到：
+Escolher...	选择...
+Sessão de tela	屏幕会话
+Sessão de tela · {} PC(s)	屏幕会话 · {} 台电脑
+Online · {} PC(s)	在线 · {} 台电脑
+Computadores	电脑
+Permitir arquivos	允许文件
+Visitante	观看者
+Sessão	会话
+Compartilhando	共享中
+Sem permissão de arquivos	文件权限已关闭
+direto	直连
+relé	中继
+item	项
+itens	项
+Arquivos de	来自以下电脑的文件
+Transferências	传输
+Falhou	失败
+Falha na transferência	传输失败
+Nenhuma transferência em andamento.	当前没有传输任务。
+Nenhum item compartilhado. Use Adicionar arquivo ou Adicionar pasta acima, ou Compartilhar no Prisma no Explorer.	尚未共享任何项目。请使用上方的“添加文件”或“添加文件夹”，或在资源管理器中使用“在 Prisma 中共享”。
+Este computador ainda não tem permissão para compartilhar arquivos.	此电脑尚未获得共享文件的权限。
+Este computador está offline no momento.	此电脑当前离线。
+Nenhum arquivo ou pasta compartilhado por este computador.	此电脑未共享任何文件或文件夹。
+Permissão de arquivos liberada	已允许文件共享
+Adicionado ao compartilhamento de arquivos	已添加到文件共享
+Este item já está compartilhado	此项目已在共享中
+compartilhar arquivos	文件共享
+arquivo	文件
+arquivos	文件
+Fullscreen	全屏
+Som/EQ	声音/EQ
+Monitor/HDR	显示器/HDR
+NVIDIA	NVIDIA
+Backup (pastas/regras)	备份（文件夹/规则）
+Compartilhar (opções)	屏幕共享（选项）
+Exportar e importar por função.	按功能导出和导入。
+Privacidade garantida	隐私保护
+Por segurança, chaves de IA, token do Telegram, conta Google, segredos de compartilhamento e identidade do PC nunca entram no arquivo exportado.	出于安全考虑，AI 密钥、Telegram 令牌、Google 账号、屏幕共享密钥和电脑身份标识绝不会包含在导出文件中。
+Exportar configurações	导出设置
+Desmarcar	取消全选
+Marcar todas	全选
+Escolha quais funções incluir no arquivo .prisma-cfg.zip.	选择要包含在 .prisma-cfg.zip 文件中的功能。
+{n} de {total} funções selecionadas	已选择 {n} / {total} 项功能
+Exportar (.prisma-cfg.zip)…	导出 (.prisma-cfg.zip)…
+Importar configurações	导入设置
+Abra um pacote .prisma-cfg.zip para revisar as funções, religar funções desligadas e adaptar caminhos antes de aplicar.	打开 .prisma-cfg.zip 配置包，在应用前检查功能、重新启用已关闭的功能并适配路径。
+Importar (.prisma-cfg.zip)…	导入 (.prisma-cfg.zip)…
+Última importação: {f} funções aplicadas · {r} religadas · {a} caminhos adaptados · {u} sem correspondência.	上次导入：已应用 {f} 项功能 · 重新启用 {r} 项 · 适配路径 {a} 条 · 未匹配 {u} 条。
+Última importação: {f} funções aplicadas · {a} caminhos adaptados · {u} sem correspondência.	上次导入：已应用 {f} 项功能 · 适配路径 {a} 条 · 未匹配 {u} 条。
+Origem: {pc} · Versão {ver} · {n} funções disponíveis	来源：{pc} · 版本 {ver} · 可用功能 {n} 项
+Funções do pacote	配置包中的功能
+desligada	已关闭
+Funções desligadas neste PC	此电脑上已关闭的功能
+Estas funções estão desligadas em Configurações → Funções e continuarão ocultas se você não as religar: {list}.	这些功能在“设置 → 功能”中处于关闭状态，若不重新启用将继续隐藏：{list}。
+Caminhos de jogos e programas	游戏和程序路径
+{a} caminhos adaptados automaticamente para este PC · {u} sem correspondência.	已为此电脑自动适配 {a} 条路径 · {u} 条未匹配。
+Sem correspondência	无匹配
+Religar e aplicar	重新启用并应用
+Importar mantendo desligadas	导入并保持关闭
+Pacotes do Prisma	Prisma 配置包
+Configuração exportada ({n} funções)	已导出设置（{n} 项功能）
+Apagando	正在删除
+Escolha pelo menos uma função para exportar	请至少选择一项功能以导出
+Arquivo .prisma-cfg.zip grande demais	.prisma-cfg.zip 文件过大
+Nenhuma prévia aberta	未打开预览
+Nenhuma função selecionada para importar	未选择要导入的功能
+Muitos arquivos no pacote	配置包内文件过多
+Nome inválido no pacote: {}	配置包中存在无效文件名：{}
+Pacote grande demais	配置包过大
+Nome grande demais	文件名过长
+Entrada grande demais	配置包条目过大
+Diretório grande demais	ZIP 目录过大
+Arquivo .zip inválido ou grande demais	.zip 压缩包无效或过大
+Cabeçalho do .zip não encontrado	未找到 .zip 中央目录头
+Arquivo .zip em várias partes não suportado	不支持分卷 .zip 压缩包
+Quantidade inválida de arquivos no .zip	.zip 压缩包中的文件数量无效
+Índice do .zip inválido	.zip 索引无效
+Índice do .zip corrompido	.zip 索引已损坏
+Entrada corrompida no índice do .zip	.zip 索引条目已损坏
+Arquivo .zip protegido por senha não é suportado	不支持受密码保护的 .zip 压缩包
+Arquivo interno passa do limite de segurança	内部文件超出安全大小限制
+Nome cortado no índice do .zip	.zip 索引中的文件名被截断
+Nome inválido em UTF-8 no .zip	.zip 压缩包中存在无效的 UTF-8 文件名
+Caminho inválido ou proibido no .zip: {}	.zip 中存在无效或禁止的路径：{}
+Entrada duplicada no .zip: {}	.zip 中存在重复条目：{}
+Cabeçalho local inválido para {}	{} 的本地 ZIP 头无效
+Offset inválido no .zip	.zip 偏移量无效
+Tamanho inválido no .zip	.zip 条目大小无效
+Dados cortados para {}	{} 的数据被截断
+Conteúdo descompactado passa do limite de segurança	解压后的内容超出安全限制
+Conteúdo inválido ou acima do limite de segurança (anti zip-bomb)	内容无效或超出安全限制（防压缩炸弹）
+Método de compressão não suportado em {}	{} 使用了不支持的压缩方式
+Conferência CRC falhou em {}	{} 的 CRC 校验失败
+Nenhuma função selecionada	未选择任何功能
+O arquivo não tem manifest.json	压缩包中缺少 manifest.json
+manifest.json inválido	manifest.json 无效
+Versão de pacote não suportada: {}	不支持的配置包版本：{}
+O pacote não traz nenhuma função	配置包中不包含任何功能
+Carregando…	正在加载…
+Não consegui ler o pacote em segundo plano	无法在后台读取配置包
+Arquivo ou pasta protegida do sistema	受保护的系统文件或文件夹
+Lixeira recusou	回收站拒绝了此项
+Sempre ativa	始终开启
+Programas abertos, uso do PC e fechar o que travou.	运行中的程序、电脑占用以及强制关闭未响应程序。
+Ligue ou desligue cada função do Prisma. Desligada, some da barra lateral e para de rodar.	开启或关闭 Prisma 的各项功能。关闭后将从侧边栏隐藏并停止运行。
+Exportar e importar configurações por função (.prisma-cfg.zip).	按功能导出和导入设置（.prisma-cfg.zip）。
+Início com o Windows, permissões, integrações, atalhos gerais e atualizações.	随 Windows 启动、权限、系统集成、全局快捷键和更新。
+Instalar libera o início com o Windows, o menu no botão direito do Explorer e a troca do Gerenciador de Tarefas.	安装后可解锁随 Windows 启动、资源管理器右键菜单以及替换任务管理器。
+O Windows bloqueou a troca no Registro; o Prisma está interceptando Ctrl+Shift+Esc enquanto estiver aberto.	Windows 阻止了注册表替换；Prisma 打开期间会直接拦截 Ctrl+Shift+Esc。
+Em Espanhol, Russo e Chinês simplificado, o Guia e as Novidades permanecem em inglês.	在西班牙语、俄语和简体中文下，指南和新功能说明保持英文。
+Sem Admin	非管理员
+Explorer: Pesquisar, Espaço em disco, Compartilhar e Subir para o Drive.	资源管理器：搜索、磁盘空间、共享和上传到云端硬盘。
+Atalhos gerais	全局快捷键
+Clique em uma combinação para gravar; botão do meio limpa.	点击快捷键框即可录制；鼠标中键清除。
+Encerra na hora o programa em foco, mesmo travado.	立即结束当前焦点程序，即使已无响应。
+Abre a lista de programas parados para liberar RAM.	打开闲置程序列表以释放内存。
+Pede dois toques em 4 s para evitar acionamento acidental.	需在 4 秒内连按两次以防止误触。
+Traz a janela para a frente, também minimizada ou na bandeja.	将窗口置前显示，最小化或位于托盘时同样有效。
+Idioma, avisos e aparência	语言、通知与外观
+Preferências gerais da janela e das notificações na tela.	窗口及屏幕通知的常规偏好设置。
+Menu lateral compacto (só ícones)	紧凑侧边栏（仅图标）
+Assinatura digital P-256 conferida antes de trocar o executável.	替换可执行文件前会校验 P-256 数字签名。
+opcionais ativas	项可选功能已开启
+Filtrar função por nome ou descrição…	按名称或说明筛选功能…
+Nenhuma função encontrada para essa busca.	未找到匹配该搜索的功能。
+adaptados	已适配
+sem correspondência	未匹配
+Religar todas	全部重新开启
+O Prisma vai baixar a versão {}, conferir a assinatura digital, reiniciar e continuar com as suas configurações.	Prisma 将下载版本 {}，校验数字签名后重启，并保留您的全部设置。
+concluído	已完成
+Em discos NTFS com permissão, o Prisma lê a tabela MFT em poucos segundos.	在有权限的 NTFS 磁盘上，Prisma 可在数秒内读取 MFT 表。
+Pasta atual	当前文件夹
+Total analisado	已分析总计
+Maior item aqui	此处最大项
+Principal tipo	主要文件类型
+Simulação	模拟运行
+Google Drive conectado	Google 云端硬盘已连接
++ Adicionar pasta	+ 添加文件夹
++ Adicionar arquivo	+ 添加文件
+1 arquivo espera a sua resposta para ser apagado (limite da rodada).	有 1 个文件正等待您的确认以删除（单轮删除上限）。
+{} arquivos esperam a sua resposta para serem apagados (limite da rodada).	有 {} 个文件正等待您的确认以删除（单轮删除上限）。
+Procurar arquivo…	搜索文件…
+Nenhum arquivo neste filtro.	此筛选条件下没有文件。
+Proteção global contra exclusões acidentais em massa	防止意外批量删除的全局保护
+Mais que (arquivos)	超过（文件数）
+Ou % da pasta	或占文件夹 %
+A cada (horas)	每隔（小时）
+{} h	{} 小时
+{} s	{} 秒
+{} min	{} 分钟
+node_modules, target, build, dist, .venv, __pycache__, .gradle e artefatos	node_modules、target、build、dist、.venv、__pycache__、.gradle 及构建产物
+Nomes de arquivo ou pasta (* e ? valem qualquer coisa):	文件或文件夹名称（* 和 ? 为通配符）：
+Falta importar o cliente OAuth JSON	尚未导入 OAuth 客户端 JSON
+Desconectada	未连接
+Aplicado no envio normal	应用于常规上传
+Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive. O limite de envio não se aplica durante o teste.	直接从内存发送零数据以测试最佳并发文件数和分块大小，不写入磁盘也不在云端硬盘留下文件。测试期间不应用上传限速。
+Nenhuma transferência ativa.	没有正在进行的传输。
+Limite atingido	已达上限
+Limite de envio (0 = ilimitado)	上传限速（0 = 不限）
+Pastas e arquivos	文件夹和文件
+Procurar arquivo ou subpasta…	搜索文件或子文件夹…
+1 arquivo pode ser restaurado pela Steam ao abrir o jogo.	启动游戏时 Steam 可能会覆盖 1 个文件。
+{} arquivos podem ser restaurados pela Steam ao abrir o jogo.	启动游戏时 Steam 可能会覆盖 {} 个文件。
+Conflito da nuvem da Steam	Steam 云同步冲突
+Jogo fora da Steam — sincronização gerenciada diretamente pelo Prisma no Google Drive.	非 Steam 游戏 — 由 Prisma 直接在 Google 云端硬盘管理同步。
+Salvar nome	保存名称
+Geral (Saves no Drive)	常规（云端硬盘存档）
+Cota diária do Drive (750 GB)	云端硬盘每日配额（750 GB）
+Torrents	种子
+Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Testar conexão.	尚无种子列表。请在 qBittorrent 中添加已暂停的种子，然后点击“测试连接”。
+Uso da cota local ({}%)	本地配额使用率（{}%）
+Filtrar arquivos do torrent…	筛选种子文件…
+Enviando agora	正在上传
+Limite diário do Drive (750 GB) atingido — retomando automaticamente em {} min.	已达 Google 云端硬盘每日上限（750 GB）— 将在 {} 分钟后自动恢复。
+1 arquivo desmarcado já está no Drive ({}). Mandar para a lixeira do Drive remove só da nuvem; o do PC fica intacto.	有 1 个取消勾选的文件已在云端硬盘中（{}）。移至云端硬盘回收站只会删除云端副本，电脑上的文件不受影响。
+{} arquivos desmarcados já estão no Drive ({}). Mandar para a lixeira do Drive remove só da nuvem; os do PC ficam intactos.	有 {} 个取消勾选的文件已在云端硬盘中（{}）。移至云端硬盘回收站只会删除云端副本，电脑上的文件不受影响。
+Mandar para lixeira do Drive	移至云端硬盘回收站
+Manter no Drive	保留在云端硬盘
+Replay pronto	回放就绪
+O Windows está tomando a tecla Print Screen.	Windows 正在占用 Print Screen 键。
+Área, tela inteira, monitor do mouse ou janela em foco ficam salvos direto na pasta ao lado.	区域、全屏、鼠标所在显示器或当前窗口的截图将直接保存到右侧文件夹。
+Replay	回放
+Vídeo e gravação	视频与录制
+Gravando agora há	已录制
+Codificação direta pela placa de vídeo, sem perder nitidez	显卡硬件直接编码，保持画面清晰
+Formato ao tirar foto com HDR ligado	开启 HDR 时的截图格式
+Trocar…	更改…
+Clique para trocar	点击更改
+Vídeo e Replay	视频与回放
+Perfis de jogos	游戏配置
+Programas que disputam o controle	争抢手柄控制权的程序
+Desvio	漂移
+Fora círculo	圆度误差
+Voltas	覆盖率
+Gire mais	继续旋转
+Esq.	左
+Dir.	右
+16 lugares (2 círculos)	16 个槽位（双环）
+8 lugares	8 个槽位
+Origem	源位置
+Destino	目标位置
+Janela de cópia aberta	复制窗口已打开
+Não deu para abrir a janela de cópia	无法打开复制窗口
+Adicionado à fila ativa	已添加到活动队列
+Histórico, listas agendadas, registro do Shift+Del e fila ativa com SHA-256.	历史记录、定时列表、Shift+Del 记录以及支持 SHA-256 的活动队列。
+1 cópia ativa	1 个活动复制任务
+1 cópia pausada	1 个已暂停的复制任务
+Fila ativa	活动队列
+Arrastar com o mouse e Colar do menu continuam com o Windows	鼠标拖放和右键菜单粘贴仍由 Windows 处理
+{} de {} registros	{} / {} 条记录
+Procurar no histórico…	搜索历史记录…
+Nenhuma cópia encontrada para essa busca.	未找到匹配的复制记录。
+De novo	重试
+1 item pendente para o próximo reinício: arquivos travados pelo sistema foram agendados para exclusão no boot (MoveFileEx).	1 个项目将在下次重启时删除：被系统锁定的文件已安排在启动时移除（MoveFileEx）。
+{} itens pendentes para o próximo reinício: arquivos travados pelo sistema foram agendados para exclusão no boot (MoveFileEx).	{} 个项目将在下次重启时删除：被系统锁定的文件已安排在启动时移除（MoveFileEx）。
+Listas salvas	已保存列表
++ Nova lista	+ 新建列表
+Editar lista de cópia	编辑复制列表
+Nova lista de cópia	新建复制列表
+Preenchido da área de transferência	已从剪贴板填入
+Relê o destino e valida integridade	重读目标文件以校验完整性
+Remove da origem só após confirmar	仅在校验通过后删除源文件
+Não deu para salvar a lista	无法保存列表
+Lista salva	列表已保存
+Preparando	准备中
+Conferindo as cópias (SHA-256)…	正在校验副本（SHA-256）…
+Conferindo hash	校验哈希
+De:	从：
+Para:	到：
+Velocidade em tempo real	实时速度
+Aguardando…	等待中…
+Fila concluída	队列已完成
+Limpar ao terminar	完成后清除
+Retomar	继续
+Conferindo…	正在校验…
+SHA-256 ligado	SHA-256 已开启
+Copiar novamente	再次复制
+Em espera	空闲
+Última cópia	上次复制
+Nenhuma cópia em andamento aqui. Como o Prisma está como administrador, cópias iniciadas abrem na janela dedicada com a permissão do usuário.	当前此处无进行中的复制任务。由于 Prisma 以管理员身份运行，启动的复制会在普通用户权限的专用窗口中打开。
+Nenhuma cópia em andamento. Inicie uma lista em Listas de cópia ou repita uma cópia do Histórico para acompanhar progresso, velocidade e SHA-256 aqui.	当前无正在进行的复制。请在“复制列表”中启动任务或从“历史”重试，即可在此查看进度、速度和 SHA-256。
+Copiar última novamente	重新复制上次任务
+Próximas na fila	队列后续任务
+Cópia avulsa	临时复制
+Nenhuma outra cópia aguardando.	没有其他等待中的复制任务。
+Agendadas a seguir	接下来定时任务
+Cada cópia roda com o token do usuário (sem elevar permissões da fila).	每个复制任务均以普通用户令牌运行（不提升队列权限）。
++ Adicionar arquivos	+ 添加文件
+Com erros	有错误
+Mais rápido, sem Lixeira, pede confirmação antes · Del comum intacto	更快、绕过回收站、操作前确认 · 普通 Delete 键保持不变
+Plano B · takeown/icacls	备用方案 · takeown/icacls
+Tentar erros	重试失败项
+Memória e Pool	内存与内核池
+Drivers e Rede	驱动与网络
+Energia e Win11	电源与 Win11
+Índice determinístico	确定性评分
+Máx.	最大
+Link estável	链路稳定
+Sem telemetria NVML	无 NVML 遥测
+alerta	警报
+unidades	个磁盘
+unidades saudáveis	个健康磁盘
+livre	可用
+Volume do sistema	系统卷
+Sintoma ao Vivo	实时症状捕获
+Capturando 3 s de PCIe, GPU, CPU, DPC, Pool e eventos…	正在捕获 3 秒 PCIe、GPU、CPU、DPC、内核池及事件…
+Nenhum achado neste domínio.	该分类下未发现问题。
+Ver todos	查看全部
+Mín	最低
+Lojas	游戏平台
+Nenhum gatilho marcado	未勾选触发条件
+Em uso agora	当前使用
+Repouso & Leve	空闲与轻负载
+Gatilho automático	自动触发
+Modo Jogo	游戏模式
+Plano atual do Windows	当前 Windows 电源计划
+Ao abrir jogo	启动游戏时
+Vale mesmo com o plano fixo	固定计划下同样生效
+Plano do Windows	Windows 电源计划
+Ocioso	闲置
+Reserva	备用
+Clique para selecionar · botão direito para exportar ou editar	左键选择 · 右键导出或编辑
+perfil não encontrado: {}	未找到配置文件：{}
+Conflito com Som Espacial	空间音效冲突
+Atualização do motor disponível	引擎有可用更新
+bandas	段
+Arraste as barras na curva ou ajuste o ganho por banda.	在曲线上拖动频段条，或逐段调整增益。
+Alto-falantes do Windows	Windows 扬声器
+Aplica na janela em foco instantaneamente e desfaz ao pressionar de novo.	立即作用于当前焦点窗口，再按一次即可还原。
+Biblioteca pronta	滤镜库就绪
+Não baixada	未下载
+Proporção e filtros abertos	宽高比与开源滤镜
+Automático: aplica tela cheia sem bordas sempre que este programa abrir.	自动：每次打开此程序时自动应用无边框全屏。
+Baixando shaders_slang…	正在下载 shaders_slang…
+Buscar jogo, .exe ou engine…	搜索游戏、.exe 或引擎…
+← Voltar	← 返回
+Sem anti-cheat	无反作弊
+{} (visto rodando)	{}（运行时检测到）
+medindo…	检测中…
+{} (provável, pelos arquivos)	{}（按文件推测）
+não encontrada	未找到
+não identificada	未识别
+detectado	已检测到
+não encontrado	未检测到
+API:	API：
+Engine:	引擎：
+Anti-cheat:	反作弊：
+Todos os ajustes	全部设置
+Engine & Desempenho	引擎与性能
+Imagem & Tela	画面与显示
+Som & Controle	声音与手柄
+Otimizações da engine, limitador de FPS, energia e núcleos da CPU	引擎优化、FPS 限帧、电源计划和 CPU 核心分配
+HDR por jogo, perfil de shaders, Fullscreenizer e Driver NVIDIA	逐游戏 HDR、着色器配置、Fullscreenizer 与 NVIDIA 驱动
+Volume travado, saída de áudio, equalizador e perfil de controle	音量锁定、音频输出、均衡器与手柄配置
+{} (auto)	{}（自动）
+Upgrade de Swapchain (Flip + Tearing)	Swapchain 升级（Flip + Tearing）
+Padrão do Windows (CPU uniforme)	Windows 默认（均衡 CPU）
+Ao abrir	启动时
+Usa SetProcessDefaultCpuSets (preferência suave do Windows, sem injeção e seguro com anti-cheat). Ao fechar o jogo, o plano volta automaticamente ao repouso.	使用 SetProcessDefaultCpuSets（Windows 软偏好，无需注入，兼容反作弊）。游戏关闭后电源计划自动切回空闲。
+Ajustes da Engine	引擎优化项
+DXVK, Placebos & Diagnóstico	DXVK、安慰剂项与诊断
+Medidor, Energia, HDR, Som, Controle, Shader e Fullscreenizer. Driver NVIDIA não é copiado.	性能监视、电源、HDR、声音、手柄、着色器和 Fullscreenizer。不复制 NVIDIA 驱动配置。
+emulador	模拟器
+Engine Advisor & Optimizer · 100% opt-in e reversível pelo diário	引擎顾问与优化器 · 100% 自愿启用且可在日志中撤销
+Os ajustes de cada jogo num lugar só: engine, medidor, HDR, energia, som, controle, shader e driver.	集中管理每个游戏的全部设置：引擎、性能监视、HDR、电源、声音、手柄、着色器和驱动。
+Tearing DX12 (VRR · AllowTearing)	DX12 撕裂模式（VRR · AllowTearing）
+Buscar no guia…	搜索指南…
+Filtro ativo	当前筛选
+Capítulos	章节
+Filtrado	已筛选
+Capítulo	章节
+capítulo	章
+capítulos	章
+Nenhum capítulo corresponde à busca.	没有匹配该搜索的章节。
+Fim	结尾
+Comparativo entre EDID da tela, perfil ICC/MHC2 e API do Windows	对比显示器 EDID、ICC/MHC2 配置文件与 Windows API 报告
+Corte nítido (HGIG)	硬裁剪（HGIG）
+Saturação do perfil MHC2	MHC2 配置文件饱和度
+Nenhuma calibração salva para esta tela ainda.	此显示器尚未保存任何校准。
+O Auto HDR está desligado nas configurações do Windows: ligue lá para ele valer.	Windows 设置中的自动 HDR 已关闭：请先在系统设置中开启才能生效。
+Auto HDR desligado	自动 HDR 已关
+Nenhum jogo na lista ainda. Clique em Adicionar.	列表中暂无游戏。点击“添加”开始配置。
+Cor ampla	广色域
+Status HDR	HDR 状态
+Informado aos jogos	向游戏报告
+Sem perfil ativo	无活动配置文件
+EDID override ativo	EDID 覆盖已启用
+{} jogos configurados	已配置 {} 款游戏
+Auto HDR do Windows	Windows 自动 HDR
+O que a tela, o perfil e o Windows estão informando, calibração MHC2 e HDR por jogo.	查看显示器、配置文件与 Windows 的 HDR 报告、MHC2 校准及逐游戏 HDR。
+HDR por jogo	逐游戏 HDR
+Calibração & Perfis	校准与配置文件
+Revisão	待检查
+Tela, EDID & Som	屏幕、EDID 与音频
+Padrões PQ 10 bits medidos a olho · Modo {}	10 位 PQ 目测校准图样 · {} 模式
+Perfil ICC / MHC2	ICC / MHC2 配置文件
+Nenhum jogo ajustado ainda — atalhos principais	尚未配置游戏 — 常用快捷入口
+Top 3 jogos com perfis ativos	前 3 款已配置的游戏
+Silencioso e frio · alterna para modo jogo automaticamente	安静清凉 · 自动切换至游戏模式
+Quadros & Cadência	帧率与帧步调
+Imagem & Recursos	画面与特性
+Hardware ao vivo	实时硬件
+Sessão & Sistema	会话与系统
+Liga o HDR do Windows quando o jogo abre e desliga quando ele fecha. Se o HDR já estava ligado, ele continua ligado. Em Todos, vale para todo jogo reconhecido pelo Energia.	游戏启动时自动开启 Windows HDR，退出后关闭。若此前已开启则保持开启。选择“全部”时适用于电源模块识别的所有游戏。
+Atalhos globais, posição, opacidade e regra do HDR automático	全局快捷键、位置、透明度及自动 HDR 规则
+{} / {} ativos	{} / {} 已启用
+Padrão: o completo aceita o mouse com o cursor em cima dele, e o jogo segue com o controle.	默认：完整模式悬停时可响应鼠标，游戏仍继续接收手柄输入。
+A injeção muda o limite na hora. Se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.	注入模式可实时更改帧率上限；若失败或有反作弊，则改用驱动限帧并在重启游戏后生效。
+Cadência (Lim. 2.0)	步调（限帧 2.0）
+HDR do Windows	Windows HDR
+Upgrade Swapchain	Swapchain 升级
+Bloqueado automaticamente por anti-cheat	因反作弊自动禁用
+CPU Sets (sem injeção)	CPU Sets（无注入）
+Inicia o registro de quadros, segundos e threads automaticamente ao entrar em jogo	进入游戏时自动开始记录帧时间、秒级数据与线程信息
+Nenhum engasgo detectado nos últimos 60 segundos.	过去 60 秒内未检测到卡顿。
+Abra um jogo para monitorar picos ao vivo. O Radar também gera o relatório completo no resumo do Registro de dados.	启动游戏以实时监控卡顿峰值。雷达也会在数据日志摘要中生成完整报告。
+{} engasgos ({}%)	{} 次卡顿（{}%）
+Aguardando jogo	等待游戏
+Correlaciona picos (> 2× mediana e +12 ms) com threads nomeadas, VRAM/PCIe, disco, iFlip/DWM e GPU	将峰值（> 2× 中位数且 +12 ms）与命名线程、VRAM/PCIe、磁盘、iFlip/DWM 和 GPU 关联分析
+Pior pico	最严重峰值
+Quedas iFlip	iFlip 回落
+Sem sessão ativa	无活动会话
+Abra um jogo com o medidor para ver a linha de frame time e o Radar ao vivo.	开启性能监视并启动游戏，即可查看实时帧时间曲线和卡顿雷达。
+Leitor de performance, Limitador 2.0, Reflex, Guarda FG e HDR automático por jogo.	性能监视器、限帧器 2.0、Reflex、帧生成保护与逐游戏自动 HDR。
+Geral & Sobreposição	常规与叠加层
+Limitador 2.0 & Jogos	限帧器 2.0 与游戏
+Radar & Registros	雷达与日志
+Frame time ao vivo (ms) · Limiar automático: > 2× mediana e +12 ms	实时帧时间（ms）· 自动阈值：> 2× 中位数且 +12 ms
+Frame time ao vivo (ms) · Limiar de engasgo: {} ms	实时帧时间（ms）· 卡顿阈值：{} ms
+Guarda FG: delega para Reflex · Piso VRR/OLED Dinâmico: ≥ 60 FPS em 100+ Hz. A injeção muda o limite na hora; se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.	帧生成保护：交由 Reflex 控制 · 动态 VRR/OLED 下限：100+ Hz 下 ≥ 60 FPS。注入可实时生效；若失败或有反作弊则改为驱动限帧，重启生效。
+Mediana {} ms	中位数 {} ms
+Radar determinístico de engasgos (últimos 60 s · zero IA)	确定性卡顿雷达（近 60 秒 · 零 AI）
+{}× · quedas iFlip	{}× · iFlip 回落
+Segundo plano	后台
+Mostrando	正在显示
+{} processos	{} 个进程
+Abrir local	打开位置
+{} threads · {} · {} · {} processos	{} 线程 · {} · {} · {} 个进程
+Filtrar notas de versão…	筛选更新说明…
+versão	个版本
+versões	个版本
+mudança	项变更
+mudanças	项变更
+Nenhuma mudança encontrada para essa busca.	未找到匹配的更新记录。
+Só global	仅全局
+Restaurar padrão?	恢复默认设置？
+Os ajustes personalizados deste perfil voltam ao padrão do driver.	此配置文件中的自定义设置将恢复为驱动默认值。
+Ajustes personalizados deste perfil voltaram ao padrão do driver	此配置的自定义项已恢复为驱动默认
++ Adicionar jogo	+ 添加游戏
+Só alterados	仅已修改
+Filtrar nesta aba…	筛选当前标签页…
+Aguardando permissão de administrador (UAC) para gravar vrrFrameSplitBehavior no registro da NVIDIA…	正在等待管理员权限（UAC）以写入 NVIDIA 注册表项 vrrFrameSplitBehavior…
+Multiplicador LFC alterado (vrrFrameSplitBehavior). Reinicie o PC para aplicar; reversível em 1 clique no Diário do Diagnóstico.	LFC 倍频器已更改（vrrFrameSplitBehavior）。重启电脑生效；可在诊断日志中一键撤销。
+Entendi	知道了
+Nenhuma opção encontrada nesta aba com o filtro atual.	当前标签页中没有匹配筛选条件的选项。
+Admin + reinício	管理员 + 重启
+Backups dos perfis NVIDIA (.nvdrs)	NVIDIA 配置文件备份（.nvdrs）
+O Prisma guarda uma cópia automática antes da primeira mudança.	Prisma 会在首次修改前自动保存一份备份。
+Cópia	备份
+Selecionada	已选中
+Restaurar cópia selecionada	还原选定备份
+selecionados	项已选中
+Nenhum programa parado consumindo memória agora.	当前没有闲置程序占用内存。
+Local	位置
+Driver opcional	可选驱动
+Filtro do HidHide inativo	HidHide 过滤器未启用
+Atualização de driver disponível	驱动有可用更新
+Há uma versão mais recente no GitHub oficial da Nefarius.	Nefarius 官方 GitHub 上已有更新版本。
+Drivers prontos	驱动已就绪
+HidHide e ViGEmBus instalados e atualizados.	HidHide 和 ViGEmBus 已安装且为最新版本。
+Drivers oficiais da Nefarius	Nefarius 官方驱动
+Instalados apenas com sua permissão, direto do GitHub oficial.	仅在获得您的允许后，直接从官方 GitHub 安装。
+Com jogo	关联游戏
++ Novo perfil	+ 新建配置
+Assistente Acessível	无障碍向导
+Buscar perfil ou jogo (.exe)…	搜索配置或游戏（.exe）…
+Nenhum perfil encontrado neste filtro.	此筛选条件下未找到配置。
+Limpar filtro	清除筛选
+Abre com	随以下游戏启用
+Feito para	适用于
+camadas	层
+macros	宏
+textos rápidos	快捷文本
+Editar ligações	编辑按键映射
+Modelos prontos	预设模板
+Camadas do perfil	配置图层
+Hápticos (botões / gatilhos / som)	触觉反馈（按键 / 扳机 / 声音）
+Zona morta sticks / gatilhos	摇杆 / 扳机死区
+Aplicar modelo ao perfil…	将模板应用到配置…
+Escolher .exe…	浏览 .exe…
+Seletor de programa	选择程序
+Menu Iniciar, Microsoft Store, programas instalados, jogos Steam/Epic e abertos agora.	开始菜单、Microsoft Store、已安装程序、Steam/Epic 游戏以及当前运行中的程序。
+Buscar programa ou jogo…	搜索程序或游戏…
+Abertos	运行中
+Menu Iniciar	开始菜单
+Instalados	已安装
+Lendo Menu Iniciar, aplicativos da Loja, Registro e bibliotecas Steam/Epic.	正在扫描开始菜单、应用商店、注册表及 Steam/Epic 游戏库。
+Aberto	运行中
+Selecionado	已选
+Nenhum executável selecionado.	未选择任何可执行文件。
+Montando lista…	正在生成列表…
+programas listados	个程序
+Selecionar	选择
+← Voltar para Energia	← 返回电源
+AC + Bateria	交流电 + 电池
+Só tomada	仅电源
+Alterações aplicadas direto no plano do Windows	更改将直接应用到 Windows 电源计划
+Buscar opção ou grupo (ex.: EPP, boost, NVMe, PCIe)…	搜索选项或分组（如 EPP、boost、NVMe、PCIe）…
+Alterar opções do plano exige o Prisma como administrador.	修改电源计划选项需要以管理员身份运行 Prisma。
+Opção do Windows	Windows 选项
+Oculta	隐藏
+Drive + P2P ativos ({} PCs)	云端硬盘 + P2P 已开启（{} 台电脑）
+Drive ativo	云端硬盘已开启
+P2P ativo ({} PCs)	P2P 已开启（{} 台电脑）
+Lembrete concluído e registrado no histórico	提醒已完成并记入历史
+Soneca	稍后提醒
+Próximo lembrete	下一个提醒
+Fullscreen Exclusivo (FSE)	独占全屏（FSE）
+Adiado por {} min	已推迟 {} 分钟
+Colar no GitHub (Ctrl+V)	粘贴到 GitHub（Ctrl+V）
+Copiar texto	复制文本
+Sanitização aplicada automaticamente	已自动应用隐私脱敏
+Usuário → <user>	用户名 → <user>
+PC → <pc>	电脑名 → <pc>
+Caminhos → <path>	路径 → <path>
+Perfis → <name>	配置名 → <name>
+Texto longo (Ctrl+V)	长文本（Ctrl+V）
+URL pronta	链接就绪
+Com foto	含截图
+A página de nova issue em github.com/maliquem/Prisma foi aberta com seu relato.	已带着您的报告打开 github.com/maliquem/Prisma 的新建 Issue 页面。
+Solicitando código temporário de autorização (Device Flow).	正在请求临时授权码（Device Flow）。
+Código copiado	授权码已复制
+Criando a issue no repositório maliquem/Prisma.	正在 maliquem/Prisma 仓库中创建 Issue。
+Janelinha	快捷浮窗
+Atalho global que abre a pesquisa flutuante por cima de qualquer programa.	在任意程序上方打开悬浮搜索框的全局快捷键。
+Sintaxe:	语法：
+Filtra por extensão, ex.: ext:pdf	按扩展名筛选，如 ext:pdf
+Mostra apenas pastas	仅显示文件夹
+Busca com curinga no nome	使用通配符搜索名称
+Exclui uma palavra, ex.: !temp	排除关键词，如 !temp
+Executa comando no PowerShell ou CMD	在 PowerShell 或 CMD 中执行命令
+Ações	操作
+Essencial para reprodução e gravação de som no Windows.	Windows 音频播放和录音所必需的服务。
+Serviço protegido de segurança do Windows (PPL) — o sistema pode recusar parada manual.	受保护的 Windows 安全服务（PPL）— 系统可能会拒绝手动停止。
+Serviço protegido do sistema responsável pela integridade e atualizações do Windows.	负责 Windows 系统完整性和更新的受保护系统服务。
+Serviço essencial do núcleo do Windows. Parar pode causar instabilidade ou travar o sistema.	Windows 核心必需服务。停止它可能导致系统不稳定或死机。
+Essencial para a conexão de rede e resolução de endereços no Windows.	Windows 网络连接与地址解析所必需的服务。
+rodando	运行中
+Sem administrador	无管理员权限
+Buscar por nome ou serviço…	按名称或服务名搜索…
+Qualquer início	任意启动类型
+exibidos	项已显示
+Nenhum serviço encontrado para esta busca.	未找到匹配的服务。
+Botão direito ou ⋯ no serviço mostra iniciar, parar, reiniciar e propriedades.	右键点击或点 ⋯ 可启动、停止、重启服务或查看属性。
+Serviço crítico do sistema	关键系统服务
+Precisa do Prisma como administrador para iniciar, parar, reiniciar ou abrir propriedades.	需要以管理员身份运行 Prisma 才能启动、停止、重启服务或打开属性。
+O que este serviço faz	此服务的作用
+Tipo de início	启动类型
+Botão direito ou ⋯ mostra iniciar, parar, reiniciar e propriedades.	右键点击或点 ⋯ 可显示启动、停止、重启和属性。
+Abrir propriedades no Windows	在 Windows 中打开属性
+{} rodando de {}. Consulte o que cada serviço faz antes de parar.	运行中 {} / {}。停止服务前请先查看其作用。
+Sem passes configurados	未配置任何 pass
+presets	个 preset
+Biblioteca ausente	缺少滤镜库
+Editor	编辑器
+Biblioteca & Atalhos	滤镜库与快捷键
+Buscar jogo, .exe ou preset (ex.: crt, chrono, vulkan)…	搜索游戏、.exe 或 preset（如 crt、chrono、vulkan）…
+Ligados	已开启
+Nenhum jogo configurado ainda. Escolha o .exe para criar o primeiro perfil de shader.	尚未配置任何游戏。选择 .exe 以创建第一个着色器配置。
+Adicionar jogo	添加游戏
+Limpar filtros	清除筛选
+Nenhum perfil encontrado com o filtro atual.	当前筛选条件下未找到配置。
+Editar perfil →	编辑配置 →
+Ligar/desligar shader deste jogo	开启/关闭此游戏的着色器
+Nenhum jogo selecionado. Adicione ou escolha um perfil na aba Perfis de jogos.	未选择游戏。请在“游戏配置”标签页中添加或选择一个配置。
+Ir para Perfis de jogos	前往游戏配置
+← Trocar jogo	← 切换游戏
+Repositório oficial libretro/slang-shaders	官方 libretro/slang-shaders 仓库
+Atualizar biblioteca	更新滤镜库
+Baixar biblioteca	下载滤镜库
+Explorar presets…	浏览 preset…
+Adicione um jogo primeiro para carregar um preset.	请先添加一款游戏再加载 preset。
+Os arquivos do modo Injeção estão prontos para esta versão do Prisma. Jogos marcados como Injeção aplicam o shader direto no quadro.	当前 Prisma 版本的注入模式文件已就绪。设为“注入”的游戏将直接把着色器应用于游戏画面。
+O modo Injeção não vem embutido no executável: jogos em Injeção usam Por cima até você baixar este pacote.	注入模式未内置于主程序中：下载此组件包之前，设为注入的游戏将暂用叠加模式。
+Não baixado	未下载
+Modo Injeção (módulo auxiliar)	注入模式（辅助模块）
+Menor latência em DirectX 9–12, OpenGL e Vulkan	在 DirectX 9–12、OpenGL 和 Vulkan 下拥有更低延迟
+Atalhos dos shaders	着色器快捷键
+O atalho Liga / desliga funciona globalmente pelo Prisma; os outros três (Menu no jogo, Próximo perfil e Comparar) são registrados pelo motor de shader ao abrir o jogo.	“开/关”快捷键由 Prisma 全局响应；其余三项（游戏内菜单、下一个配置、对比）在游戏启动时由着色器引擎注册。
+Testar com imagem ▾	用图片预览 ▾
++ Passe	+ 添加 pass
+Nenhum passe. Use + Passe ou Carregar preset (.slangp).	暂无 pass。请使用“+ 添加 pass”或“加载 preset”(.slangp)。
+Nenhum passe selecionado.	未选择任何 pass。
+Nenhum parâmetro corresponde ao filtro.	没有匹配筛选条件的参数。
+Mínimo, máximo e passo vêm do próprio shader. A mudança aparece no jogo na hora; laranja é diferente do padrão. Clique em ↺ ou botão direito para voltar.	最小值、最大值和步长均来自着色器本身。修改会在游戏中实时生效，橙色表示已偏离默认值。点击 ↺ 或右键可重置。
+A biblioteca está vazia. Baixe na aba Biblioteca & Atalhos ou importe um preset.	滤镜库为空。请在“滤镜库与快捷键”标签页下载，或直接导入 preset。
+Nenhum preset encontrado.	未找到 preset。
+Ajustes ao vivo · laranja = diferente do padrão	实时调节 · 橙色 = 非默认值
+Cadeia de passes	Pass 链
+Clique num atalho para trocar · valem dentro do jogo	点击快捷键即可更改 · 在游戏内生效
+Editor · Cadeia & Parâmetros	编辑器 · Pass 链与参数
+Mostrando {} de {} perfis	显示 {} / {} 个配置
+na sala	在房间内
+Revogado	已撤销
+Vencido	已过期
+Vence em {}	{} 后过期
+Opções do Host para:	主机选项适用对象：
+GPU clock máximo	GPU 最高频率
+Vídeo e codificação	视频与编码
+Áudio, prioridade e GPU	音频、优先级与 GPU
+Vídeo, cor e entrada	视频、色彩与输入
+Esquerda	左侧
+Meio	居中
+Direita	右侧
+Latência, ritmo e cursor	延迟、步调与光标
+Ficam só neste PC	仅保存在此电脑
+Emergência	紧急
+Xbox virtual	虚拟 Xbox
+HidHide · Aba Controles	HidHide · 手柄标签页
+PyroWave · baixa latência	PyroWave · 低延迟
+VIIPER · Disponível	VIIPER · 可用
+ViGEmBus · Pronto	ViGEmBus · 就绪
+Páginas	页面
+Nenhum atalho de programa configurado.	尚未配置任何程序快捷键。
++ Adicionar atalho	+ 添加快捷键
+Clique na caixa de atalho para definir uma combinação de teclas	点击快捷键框以设置按键组合
+Buscar função ou atalho…	搜索功能或快捷键…
+Todas	全部
+Nenhuma função encontrada neste filtro.	此筛选条件下未找到功能。
+Ativar ou pausar este atalho	启用或暂停此快捷键
+Abrir como administrador	以管理员身份运行
+Assinatura válida	签名有效
+Certificado digital verificado pelo Windows.	数字证书已通过 Windows 验证。
+O arquivo foi alterado ou o certificado falhou na validação.	文件已被篡改或证书验证失败。
+Lendo o certificado digital do arquivo…	正在读取文件数字证书…
+O executável ou atalho não traz assinatura digital própria.	该可执行文件或快捷方式没有数字签名。
++ Adicionar	+ 添加
+{} de {} abrem com o Windows. Sincronizado com o Gerenciador de Tarefas.	{} / {} 项随 Windows 启动。已与任务管理器同步。
+ativados	已启用
+exigem Prisma como admin	需要管理员权限
+HKLM e pasta comum	HKLM 与公共文件夹
+pausados no StartupApproved	在 StartupApproved 中已暂停
+Todos os usuários	所有用户
+Buscar programa, origem ou comando…	搜索程序、来源或命令…
+Nenhum programa encontrado para este filtro.	此筛选条件下未找到程序。
+Ativar na inicialização	启用开机启动
+Desativar na inicialização	禁用开机启动
+Inspeção	详情
+Ligar ou desligar usa a mesma chave StartupApproved do Gerenciador de Tarefas.	开关操作与任务管理器共用同一 StartupApproved 注册表键。
+Precisa do Prisma como administrador para alterar ou remover itens de todos os usuários.	需要以管理员身份运行 Prisma 才能修改或移除所有用户的启动项。
+Inicia automaticamente ao entrar	登录时自动启动
+Pausado no StartupApproved	已在 StartupApproved 中暂停
+Assinatura digital	数字签名
+Abrir com o Windows	随 Windows 启动
+Verificando assinatura	正在验证签名
+Verifique a saúde SMART	请检查 SMART 健康状态
+em risco	有风险
+Confira os atributos SMART	请查看 SMART 属性
+em atenção	需注意
+saudáveis	健康
+Íntegro	健康
+Aguardando leitura SMART	等待 SMART 数据
+Discos físicos	物理磁盘
+Saúde SMART	SMART 健康
+Espaço livre	可用空间
+Atividade ao vivo	实时活动
+livres de	可用，共
+Sem partição montada	无已挂载分区
+Alerta crítico SMART	SMART 严重警报
+Atenção no disco	磁盘警告
+Adaptadores	网络适配器
+conectados	已连接
+soma ao vivo	实时总计
+10–30 min	10–30 分钟
+< 2 s	< 2 秒
+~15 s	~15 秒
+Variável	不定
+1 min – horas	1 分钟至数小时
+< 1 s	< 1 秒
+< 5 s	< 5 秒
+~5 s	~5 秒
+1–3 min	1–3 分钟
+2–10 min	2–10 分钟
+~10 s	~10 秒
+2–5 min	2–5 分钟
+~20 s	~20 秒
+Reinicia o PC	需要重启电脑
+Reinicia agora	立即重启
+Imediato	即时
+Altera sistema	修改系统
+Só leitura	仅读取
+Esta ferramenta precisa de permissão de Administrador (UAC). Abra o Prisma como Administrador para executar.	此工具需要管理员权限（UAC）。请以管理员身份重新打开 Prisma 后执行。
+Modo /r bloqueado	/r 模式已阻止
+Nenhum adaptador de rede ativo.	没有活动的网络适配器。
+Execução interrompida.	执行已中止。
+Copiar saída	复制输出
+Saída copiada para a área de transferência.	输出已复制到剪贴板。
+Executando…	正在运行…
+suspeito	疑似异常
+Interrompido pelo usuário.	已被用户中止。
+Disco do sistema suspeito	系统盘疑似异常
+Disco suspeito	疑似异常磁盘
+Aplicar ajustes altera chaves do sistema e serviços: abra o Prisma como Administrador (UAC) para liberar o botão Aplicar.	应用优化会修改系统注册表与服务：请以管理员身份（UAC）重新打开 Prisma 以启用“应用”按钮。
+Silencioso	静默
+{} programas instalados. Após remover, o Prisma procura sobras no disco e no registro.	已安装 {} 个程序。卸载后 Prisma 会扫描磁盘与注册表残留。
+selecionado	项已选中
+Precisa do Prisma como administrador para desinstalar programas com segurança.	需要以管理员身份运行 Prisma 以安全卸载程序。
+Selecionados	已选
+Limpar seleção	清除选择
+Programa / Empresa	程序 / 发布者
+Varredura profunda	深度扫描
+1. Ponto de restauração	1. 系统还原点
+3. Procurando restos	3. 扫描残留
+Agora	进行中
+Aguarda	等待
+Registro passo a passo	分步日志
+Espera também processos filhos do desinstalador	同时等待卸载程序的子进程退出
+marcados	项已勾选
+Limpo	干净
+1 pasta em Documentos, My Games, Saved Games ou AppData\LocalLow vieram desmarcadas para não apagar saves de jogos.	文档、My Games、Saved Games 或 AppData\LocalLow 中的 1 个文件夹默认取消勾选，以防误删游戏存档。
+{} {} em Documentos, My Games, Saved Games ou AppData\LocalLow vieram desmarcadas para não apagar saves de jogos.	文档、My Games、Saved Games 或 AppData\LocalLow 中的 {} 个{}默认取消勾选，以防误删游戏存档。
+pasta	文件夹
+pastas	文件夹
+Pastas em Documentos, My Games, Saved Games ou AppData\LocalLow nunca vêm marcadas automaticamente para proteger saves.	文档、My Games、Saved Games 或 AppData\LocalLow 中的文件夹绝不会自动勾选，以保护游戏存档。
+Proteção de saves	存档保护
+Desinstalação incompleta	卸载未完成
+Sem sobras detectadas	未检测到残留
+Nada sobrou no disco nem no registro.	磁盘和注册表中均无残留。
+Nenhum resto dos programas removidos foi encontrado.	未发现已卸载程序的任何残留。
+Você pode fechar esta etapa para voltar à lista atualizada de programas.	您可以关闭此步骤以返回更新后的程序列表。
+O desinstalador de {} foi cancelado ou falhou, então o Prisma não tocou em nenhuma pasta dele.	{} 的卸载程序已取消或失败，因此 Prisma 未触动其任何文件夹。
+Marque apenas o que deseja remover	仅勾选您要删除的项目
+Saves · confira	存档 · 请确认
+Veredito ainda não pesquisado com IA.	尚未使用 AI 查询评价。
+Nenhum problema relatado nos fóruns.	论坛上未报告相关问题。
+Erro na consulta	查询出错
+Você já está no driver mais novo	您已安装最新驱动
+Nova versão disponível	有新版本可用
+Atualizado	已是最新
+Mais novo	最新版
+Nenhuma atualização pendente	暂无待安装更新
+Nenhuma atualização pendente no Windows Update.	Windows Update 暂无待安装更新。
+Aguardando a permissão de administrador (UAC)...	正在等待管理员权限（UAC）...
+UAC / Administrador	UAC / 管理员
+Pegar chave grátis	获取免费密钥
+Pegar chave	获取密钥
+Saldo da conta	账户余额
+○ Sem chave	○ 无密钥
+● Chave guardada	● 已保存密钥
+Configurações & IAs	设置与 AI
+Conferir automaticamente	自动检查
+Pesquisar relatos com IAs	使用 AI 检索反馈
+Usa a política do próprio Windows (pede administrador / UAC) e desfaz ao desmarcar. O serviço do Windows Update continua ligado.	使用 Windows 原生策略（需管理员 / UAC），取消勾选即还原。Windows Update 服务保持开启。
+Tudo em dia	全部最新
+Aguardando relatos	等待反馈期
+Veredito pronto	评价已就绪
+Conferir agora	立即检查
+Baixando e instalando... o Windows pede a permissão de administrador (UAC).	正在下载并安装... Windows 将请求管理员权限（UAC）。
+Grátis · 500+/dia	免费 · 500+/天
+Versão atual neste PC	此电脑当前版本
+Fixar na lista (guarda volume, saída e entrada)	固定到列表（记住音量、输出和输入设备）
+Ativar som	取消静音
+Silenciar programa	静音此程序
+Devolver ao padrão do Windows	恢复 Windows 默认
+Remover atalho	移除快捷键
+Passo 1 de 2	第 1 步，共 2 步
+Modo portátil com administrador	便携模式（管理员）
+Sem instalar, o Windows pede confirmação (UAC) a cada abertura e a troca do Gerenciador de Tarefas fica travada por segurança.	未安装时，每次启动 Windows 都会弹出 UAC 确认，且出于安全原因无法替换任务管理器。
+Modo instalado com administrador	安装模式（管理员）
+Abre sem perguntar (UAC) e libera Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS.	免 UAC 弹窗直接启动，解锁性能监视、分程序网络统计、磁盘健康与快速 NTFS 扫描。
+Sem permissão de administrador	无管理员权限
+O Prisma funciona normal, mas Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS ficam limitados.	Prisma 可正常运行，但性能监视、分程序网络、磁盘健康和快速 NTFS 扫描将受限。
+Passo 2 de 2	第 2 步，共 2 步
+opcionais ligadas	项可选功能已开启
+Filtrar funções…	筛选功能…
+Cada switch vale na hora; Continuar aplica o primeiro passo.	每个开关即时生效；点击“继续”将应用第一步设置。
+Exibe o widget flutuante ou preso na barra de tarefas.	以悬浮窗口或任务栏停靠方式显示小组件。
+Mostra CPU, RAM, GPU, plano de energia, HDR e VRR ao clicar no widget preso.	点击停靠的小组件时显示 CPU、内存、GPU、电源计划、HDR 和 VRR。
+Prévia ao vivo	实时预览
+Flutuante por cima de tudo	始终置顶悬浮
+Fechar painel detalhado	关闭详情面板
+Ver painel detalhado	查看详情面板
+Widget desligado. Ative "Mostrar widget" ou use o atalho global para exibir.	小组件已关闭。开启“显示小组件”或使用全局快捷键以显示。
+Widget ao lado da bandeja	小组件位于托盘旁
+Widget no canto esquerdo	小组件位于左下角
+Ao menos um item fica ligado para o widget não ficar vazio.	至少保留一项开启，以免小组件为空。
+Barra de tarefas · Ao lado do relógio	任务栏 · 时钟旁
+Barra de tarefas · Canto esquerdo	任务栏 · 左下角
+Clique para gravar · Esc cancela	点击录制 · Esc 取消
+[⊞ Iniciar] · [Apps centralizados]	[⊞ 开始] · [居中应用]
+Velocidade: {} GHz	频率：{} GHz
+Velocidade: —	频率：—
+Temp: {} °C	温度：{} °C
+Temp: —	温度：—
+Mín/méd/máx (1 min): {}% / {}% / {}%	最小/平均/最大（1 分钟）：{}% / {}% / {}%
+Mín/méd/máx (1 min): —	最小/平均/最大（1 分钟）：—
+Em uso: {} de {} · Livre: {}	已用：{} / {} · 可用：{}
+{} °C · Ventoinha {}%	{} °C · 风扇 {}%
+Ventoinha {}%	风扇 {}%
+Leitura da GPU aguardando	等待 GPU 读数
+Plano: {}	电源计划：{}

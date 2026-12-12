@@ -2849,7 +2849,7 @@ Testar com imagem	Probar con imagen
 Cena 2D (320×240)	Escena 2D (320×240)
 Barras de cor e grade	Barras de color y cuadrícula
 Importar preset…	Importar preset…
-Abrir imagem ou captura…Abrir imagen o captura…
+Abrir imagem ou captura…	Abrir imagen o captura…
 Adicionar passe	Añadir pase
 Carregar preset	Cargar preset
 nada	nada
@@ -4766,3 +4766,667 @@ Agendado	Programado
 Sincronizado	Sincronizado
 1 passe	1 pase
 {} passes	{} pases
+{} · {}	{} · {}
+{} · {} · {}	{} · {} · {}
+▸ {}  {}	▸ {}  {}
+  ✓ {}	  ✓ {}
+  ✗ {}	  ✗ {}
+Sempre ativa	Siempre activa
+Programas abertos, uso do PC e fechar o que travou.	Programas abiertos, uso del PC y cerrar lo que se trabó.
+Ligue ou desligue cada função do Prisma. Desligada, some da barra lateral e para de rodar.	Activa o desactiva cada función de Prisma. Si está apagada, desaparece de la barra lateral y deja de ejecutarse.
+Exportar e importar configurações por função (.prisma-cfg.zip).	Exportar e importar configuración por función (.prisma-cfg.zip).
+Início com o Windows, permissões, integrações, atalhos gerais e atualizações.	Inicio con Windows, permisos, integraciones, atajos generales y actualizaciones.
+Instalar libera o início com o Windows, o menu no botão direito do Explorer e a troca do Gerenciador de Tarefas.	Instalar habilita el inicio con Windows, el menú contextual del Explorador y reemplazar el Administrador de tareas.
+O Windows bloqueou a troca no Registro; o Prisma está interceptando Ctrl+Shift+Esc enquanto estiver aberto.	Windows bloqueó el cambio en el Registro; Prisma intercepta Ctrl+Shift+Esc mientras está abierto.
+Em Espanhol, Russo e Chinês simplificado, o Guia e as Novidades permanecem em inglês.	En español, ruso y chino simplificado, la Guía y Novedades permanecen en inglés.
+Sem Admin	Sin Admin
+Explorer: Pesquisar, Espaço em disco, Compartilhar e Subir para o Drive.	Explorador: Buscar, Espacio en disco, Compartir y Subir a Drive.
+Atalhos gerais	Atajos generales
+Clique em uma combinação para gravar; botão do meio limpa.	Haz clic en un atajo para grabar; clic central borra.
+Encerra na hora o programa em foco, mesmo travado.	Cierra al instante el programa en foco, aunque esté trabado.
+Abre a lista de programas parados para liberar RAM.	Abre la lista de programas inactivos para liberar RAM.
+Pede dois toques em 4 s para evitar acionamento acidental.	Pide dos pulsaciones en 4 s para evitar activaciones accidentales.
+Traz a janela para a frente, também minimizada ou na bandeja.	Trae la ventana al frente, incluso minimizada o en la bandeja.
+Idioma, avisos e aparência	Idioma, avisos y apariencia
+Preferências gerais da janela e das notificações na tela.	Preferencias generales de la ventana y notificaciones en pantalla.
+Menu lateral compacto (só ícones)	Menú lateral compacto (solo iconos)
+Assinatura digital P-256 conferida antes de trocar o executável.	Firma digital P-256 verificada antes de reemplazar el ejecutable.
+opcionais ativas	opcionales activas
+Filtrar função por nome ou descrição…	Filtrar función por nombre o descripción…
+Nenhuma função encontrada para essa busca.	No se encontró ninguna función para esa búsqueda.
+adaptados	adaptadas
+sem correspondência	sin coincidencia
+Religar todas	Reactivar todas
+O Prisma vai baixar a versão {}, conferir a assinatura digital, reiniciar e continuar com as suas configurações.	Prisma descargará la versión {}, comprobará la firma digital, se reiniciará y mantendrá tu configuración.
+concluído	completado
+Em discos NTFS com permissão, o Prisma lê a tabela MFT em poucos segundos.	En discos NTFS con permiso, Prisma lee la tabla MFT en pocos segundos.
+Pasta atual	Carpeta actual
+Total analisado	Total analizado
+Maior item aqui	Mayor elemento aquí
+Principal tipo	Tipo principal
+Simulação	Simulación
+Google Drive conectado	Google Drive conectado
++ Adicionar pasta	+ Añadir carpeta
++ Adicionar arquivo	+ Añadir archivo
+1 arquivo espera a sua resposta para ser apagado (limite da rodada).	1 archivo espera tu confirmación para eliminarse (límite de ronda).
+{} arquivos esperam a sua resposta para serem apagados (limite da rodada).	{} archivos esperan tu confirmación para eliminarse (límite de ronda).
+Procurar arquivo…	Buscar archivo…
+Nenhum arquivo neste filtro.	Ningún archivo en este filtro.
+Proteção global contra exclusões acidentais em massa	Protección global contra eliminaciones masivas accidentales
+Mais que (arquivos)	Más de (archivos)
+Ou % da pasta	O % de la carpeta
+A cada (horas)	Cada (horas)
+{} h	{} h
+{} s	{} s
+{} min	{} min
+node_modules, target, build, dist, .venv, __pycache__, .gradle e artefatos	node_modules, target, build, dist, .venv, __pycache__, .gradle y artefactos
+Nomes de arquivo ou pasta (* e ? valem qualquer coisa):	Nombres de archivo o carpeta (* y ? son comodines):
+Falta importar o cliente OAuth JSON	Falta importar el cliente OAuth JSON
+Desconectada	Desconectada
+Aplicado no envio normal	Aplicado al envío normal
+Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive. O limite de envio não se aplica durante o teste.	Envía ceros desde la memoria para hallar la mejor combinación de archivos y tamaño de bloque, sin escribir en disco ni dejar archivos en Drive. El límite de subida no se aplica durante la prueba.
+Nenhuma transferência ativa.	Ninguna transferencia activa.
+Limite atingido	Límite alcanzado
+Limite de envio (0 = ilimitado)	Límite de subida (0 = ilimitado)
+Pastas e arquivos	Carpetas y archivos
+Procurar arquivo ou subpasta…	Buscar archivo o subcarpeta…
+1 arquivo pode ser restaurado pela Steam ao abrir o jogo.	1 archivo podría ser restaurado por Steam al abrir el juego.
+{} arquivos podem ser restaurados pela Steam ao abrir o jogo.	{} archivos podrían ser restaurados por Steam al abrir el juego.
+Conflito da nuvem da Steam	Conflicto con Steam Cloud
+Jogo fora da Steam — sincronização gerenciada diretamente pelo Prisma no Google Drive.	Juego fuera de Steam — sincronización gestionada por Prisma en Google Drive.
+Salvar nome	Guardar nombre
+Geral (Saves no Drive)	General (Partidas en Drive)
+Cota diária do Drive (750 GB)	Cuota diaria de Drive (750 GB)
+Torrents	Torrents
+Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Testar conexão.	Aún no hay torrents. Añade un torrent en pausa en qBittorrent y haz clic en Probar conexión.
+Uso da cota local ({}%)	Uso de cuota local ({}%)
+Filtrar arquivos do torrent…	Filtrar archivos del torrent…
+Enviando agora	Subiendo ahora
+Limite diário do Drive (750 GB) atingido — retomando automaticamente em {} min.	Se alcanzó el límite diario de Drive (750 GB) — se reanuda automáticamente en {} min.
+1 arquivo desmarcado já está no Drive ({}). Mandar para a lixeira do Drive remove só da nuvem; o do PC fica intacto.	1 archivo desmarcado ya está en Drive ({}). Enviarlo a la papelera de Drive solo lo quita de la nube; el del PC queda intacto.
+{} arquivos desmarcados já estão no Drive ({}). Mandar para a lixeira do Drive remove só da nuvem; os do PC ficam intactos.	{} archivos desmarcados ya están en Drive ({}). Enviarlos a la papelera de Drive solo los quita de la nube; los del PC quedan intactos.
+Mandar para lixeira do Drive	Enviar a papelera de Drive
+Manter no Drive	Mantener en Drive
+Replay pronto	Repetición lista
+O Windows está tomando a tecla Print Screen.	Windows está capturando la tecla Impr Pant.
+Área, tela inteira, monitor do mouse ou janela em foco ficam salvos direto na pasta ao lado.	Área, pantalla completa, monitor del ratón o ventana en foco se guardan directo en la carpeta.
+Replay	Repetición
+Vídeo e gravação	Vídeo y grabación
+Gravando agora há	Grabando hace
+Codificação direta pela placa de vídeo, sem perder nitidez	Codificación directa por GPU sin perder nitidez
+Formato ao tirar foto com HDR ligado	Formato al capturar con HDR activo
+Trocar…	Cambiar…
+Clique para trocar	Clic para cambiar
+Vídeo e Replay	Vídeo y Repetición
+Perfis de jogos	Perfiles de juegos
+Programas que disputam o controle	Programas que disputan el mando
+Desvio	Desvío
+Fora círculo	Fuera círculo
+Voltas	Vueltas
+Gire mais	Gira más
+Esq.	Izq.
+Dir.	Der.
+16 lugares (2 círculos)	16 espacios (2 anillos)
+8 lugares	8 espacios
+Origem	Origen
+Destino	Destino
+Janela de cópia aberta	Ventana de copia abierta
+Não deu para abrir a janela de cópia	No se pudo abrir la ventana de copia
+Adicionado à fila ativa	Añadido a la cola activa
+Histórico, listas agendadas, registro do Shift+Del e fila ativa com SHA-256.	Historial, listas programadas, registro de Shift+Del y cola activa con SHA-256.
+1 cópia ativa	1 copia activa
+1 cópia pausada	1 copia en pausa
+Fila ativa	Cola activa
+Arrastar com o mouse e Colar do menu continuam com o Windows	Arrastrar con el ratón y Pegar del menú siguen con Windows
+{} de {} registros	{} de {} registros
+Procurar no histórico…	Buscar en el historial…
+Nenhuma cópia encontrada para essa busca.	No se encontró ninguna copia para esa búsqueda.
+De novo	De nuevo
+1 item pendente para o próximo reinício: arquivos travados pelo sistema foram agendados para exclusão no boot (MoveFileEx).	1 elemento pendiente para el próximo reinicio: archivos bloqueados por el sistema se programaron para borrarse al iniciar (MoveFileEx).
+{} itens pendentes para o próximo reinício: arquivos travados pelo sistema foram agendados para exclusão no boot (MoveFileEx).	{} elementos pendientes para el próximo reinicio: archivos bloqueados por el sistema se programaron para borrarse al iniciar (MoveFileEx).
+Listas salvas	Listas guardadas
++ Nova lista	+ Nueva lista
+Editar lista de cópia	Editar lista de copia
+Nova lista de cópia	Nueva lista de copia
+Preenchido da área de transferência	Rellenado del portapapeles
+Relê o destino e valida integridade	Relee el destino y valida integridad
+Remove da origem só após confirmar	Elimina del origen solo tras confirmar
+Não deu para salvar a lista	No se pudo guardar la lista
+Lista salva	Lista guardada
+Preparando	Preparando
+Conferindo as cópias (SHA-256)…	Verificando copias (SHA-256)…
+Conferindo hash	Verificando hash
+De:	De:
+Para:	Para:
+Velocidade em tempo real	Velocidad en tiempo real
+Aguardando…	Esperando…
+Fila concluída	Cola finalizada
+Limpar ao terminar	Limpiar al terminar
+Retomar	Reanudar
+Conferindo…	Verificando…
+SHA-256 ligado	SHA-256 activo
+Copiar novamente	Copiar de nuevo
+Em espera	En espera
+Última cópia	Última copia
+Nenhuma cópia em andamento aqui. Como o Prisma está como administrador, cópias iniciadas abrem na janela dedicada com a permissão do usuário.	No hay copias en curso aquí. Como Prisma corre como administrador, las copias iniciadas abren en la ventana dedicada con permisos de usuario.
+Nenhuma cópia em andamento. Inicie uma lista em Listas de cópia ou repita uma cópia do Histórico para acompanhar progresso, velocidade e SHA-256 aqui.	No hay copias en curso. Inicia una lista en Listas de copia o repite una del Historial para seguir el progreso, velocidad y SHA-256 aquí.
+Copiar última novamente	Copiar última de nuevo
+Próximas na fila	Siguientes en cola
+Cópia avulsa	Copia suelta
+Nenhuma outra cópia aguardando.	No hay más copias esperando.
+Agendadas a seguir	Programadas a continuación
+Cada cópia roda com o token do usuário (sem elevar permissões da fila).	Cada copia se ejecuta con el token de usuario (sin elevar permisos).
++ Adicionar arquivos	+ Añadir archivos
+Com erros	Con errores
+Mais rápido, sem Lixeira, pede confirmação antes · Del comum intacto	Más rápido, sin Papelera, pide confirmación · Supr normal intacto
+Plano B · takeown/icacls	Plan B · takeown/icacls
+Tentar erros	Reintentar errores
+Memória e Pool	Memoria y Pool
+Drivers e Rede	Drivers y Red
+Energia e Win11	Energía y Win11
+Índice determinístico	Índice determinista
+Máx.	Máx.
+Link estável	Enlace estable
+Sem telemetria NVML	Sin telemetría NVML
+alerta	alerta
+unidades	unidades
+unidades saudáveis	unidades sanas
+livre	libre
+Volume do sistema	Volumen del sistema
+Sintoma ao Vivo	Síntoma en vivo
+Capturando 3 s de PCIe, GPU, CPU, DPC, Pool e eventos…	Capturando 3 s de PCIe, GPU, CPU, DPC, Pool y eventos…
+Nenhum achado neste domínio.	Sin hallazgos en este dominio.
+Ver todos	Ver todos
+Mín	Mín
+Lojas	Tiendas
+Nenhum gatilho marcado	Ningún disparador activo
+Em uso agora	En uso ahora
+Repouso & Leve	Reposo y Ligero
+Gatilho automático	Disparador auto
+Modo Jogo	Modo Juego
+Plano atual do Windows	Plan actual de Windows
+Ao abrir jogo	Al abrir juego
+Vale mesmo com o plano fixo	Se aplica incluso con plan fijo
+Plano do Windows	Plan de Windows
+Ocioso	Inactivo
+Reserva	Reserva
+Clique para selecionar · botão direito para exportar ou editar	Clic para elegir · clic derecho para exportar o editar
+perfil não encontrado: {}	perfil no encontrado: {}
+Conflito com Som Espacial	Conflicto con Sonido espacial
+Atualização do motor disponível	Actualización del motor disponible
+bandas	bandas
+Arraste as barras na curva ou ajuste o ganho por banda.	Arrastra las barras en la curva o ajusta la ganancia por banda.
+Alto-falantes do Windows	Altavoces de Windows
+Aplica na janela em foco instantaneamente e desfaz ao pressionar de novo.	Se aplica al instante a la ventana en foco y se deshace al pulsar otra vez.
+Biblioteca pronta	Biblioteca lista
+Não baixada	No descargada
+Proporção e filtros abertos	Proporción y filtros abiertos
+Automático: aplica tela cheia sem bordas sempre que este programa abrir.	Automático: aplica pantalla completa sin bordes cada vez que abre este programa.
+Baixando shaders_slang…	Descargando shaders_slang…
+Buscar jogo, .exe ou engine…	Buscar juego, .exe o motor…
+← Voltar	← Volver
+Sem anti-cheat	Sin anti-cheat
+{} (visto rodando)	{} (visto en ejecución)
+medindo…	midiendo…
+{} (provável, pelos arquivos)	{} (probable, por archivos)
+não encontrada	no encontrada
+não identificada	no identificada
+detectado	detectado
+não encontrado	no encontrado
+API:	API:
+Engine:	Motor:
+Anti-cheat:	Anti-cheat:
+Todos os ajustes	Todos los ajustes
+Engine & Desempenho	Motor y Rendimiento
+Imagem & Tela	Imagen y Pantalla
+Som & Controle	Sonido y Mando
+Otimizações da engine, limitador de FPS, energia e núcleos da CPU	Optimizaciones del motor, limitador de FPS, energía y núcleos de CPU
+HDR por jogo, perfil de shaders, Fullscreenizer e Driver NVIDIA	HDR por juego, perfil de shaders, Fullscreenizer y Driver NVIDIA
+Volume travado, saída de áudio, equalizador e perfil de controle	Volumen fijo, salida de audio, ecualizador y perfil de mando
+{} (auto)	{} (auto)
+Upgrade de Swapchain (Flip + Tearing)	Mejora de Swapchain (Flip + Tearing)
+Padrão do Windows (CPU uniforme)	Predeterminado de Windows (CPU uniforme)
+Ao abrir	Al abrir
+Usa SetProcessDefaultCpuSets (preferência suave do Windows, sem injeção e seguro com anti-cheat). Ao fechar o jogo, o plano volta automaticamente ao repouso.	Usa SetProcessDefaultCpuSets (preferencia suave de Windows, sin inyección y seguro con anti-cheat). Al cerrar el juego, el plan vuelve automáticamente a Reposo.
+Ajustes da Engine	Ajustes del motor
+DXVK, Placebos & Diagnóstico	DXVK, Placebos y Diagnóstico
+Medidor, Energia, HDR, Som, Controle, Shader e Fullscreenizer. Driver NVIDIA não é copiado.	Medidor, Energía, HDR, Sonido, Mando, Shader y Fullscreenizer. El Driver NVIDIA no se copia.
+emulador	emulador
+Engine Advisor & Optimizer · 100% opt-in e reversível pelo diário	Engine Advisor & Optimizer · 100% opcional y reversible desde el Diario
+Os ajustes de cada jogo num lugar só: engine, medidor, HDR, energia, som, controle, shader e driver.	Todos los ajustes de cada juego en un solo lugar: motor, medidor, HDR, energía, sonido, mando, shader y driver.
+Tearing DX12 (VRR · AllowTearing)	Tearing DX12 (VRR · AllowTearing)
+Buscar no guia…	Buscar en la guía…
+Filtro ativo	Filtro activo
+Capítulos	Capítulos
+Filtrado	Filtrado
+Capítulo	Capítulo
+capítulo	capítulo
+capítulos	capítulos
+Nenhum capítulo corresponde à busca.	Ningún capítulo coincide con la búsqueda.
+Fim	Fin
+Comparativo entre EDID da tela, perfil ICC/MHC2 e API do Windows	Comparativa entre EDID de pantalla, perfil ICC/MHC2 y API de Windows
+Corte nítido (HGIG)	Corte nítido (HGIG)
+Saturação do perfil MHC2	Saturación del perfil MHC2
+Nenhuma calibração salva para esta tela ainda.	Aún no hay calibración guardada para esta pantalla.
+O Auto HDR está desligado nas configurações do Windows: ligue lá para ele valer.	Auto HDR está desactivado en Configuración de Windows: actívalo allí para que funcione.
+Auto HDR desligado	Auto HDR apagado
+Nenhum jogo na lista ainda. Clique em Adicionar.	Aún no hay juegos en la lista. Haz clic en Añadir.
+Cor ampla	Color amplio
+Status HDR	Estado HDR
+Informado aos jogos	Informado a juegos
+Sem perfil ativo	Sin perfil activo
+EDID override ativo	EDID override activo
+{} jogos configurados	{} juegos configurados
+Auto HDR do Windows	Auto HDR de Windows
+O que a tela, o perfil e o Windows estão informando, calibração MHC2 e HDR por jogo.	Lo que informan pantalla, perfil y Windows, calibración MHC2 y HDR por juego.
+HDR por jogo	HDR por juego
+Calibração & Perfis	Calibración y Perfiles
+Revisão	Revisión
+Tela, EDID & Som	Pantalla, EDID y Sonido
+Padrões PQ 10 bits medidos a olho · Modo {}	Patrones PQ de 10 bits a simple vista · Modo {}
+Perfil ICC / MHC2	Perfil ICC / MHC2
+Nenhum jogo ajustado ainda — atalhos principais	Aún no hay juegos ajustados — accesos principales
+Top 3 jogos com perfis ativos	Top 3 juegos con perfiles activos
+Silencioso e frio · alterna para modo jogo automaticamente	Silencioso y frío · cambia a modo juego automáticamente
+Quadros & Cadência	Cuadros y Ritmo
+Imagem & Recursos	Imagen y Funciones
+Hardware ao vivo	Hardware en vivo
+Sessão & Sistema	Sesión y Sistema
+Liga o HDR do Windows quando o jogo abre e desliga quando ele fecha. Se o HDR já estava ligado, ele continua ligado. Em Todos, vale para todo jogo reconhecido pelo Energia.	Activa el HDR de Windows al abrir el juego y lo apaga al cerrar. Si ya estaba activo, sigue encendido. En Todos, aplica a todo juego detectado por Energía.
+Atalhos globais, posição, opacidade e regra do HDR automático	Atajos globales, posición, opacidad y regla de HDR automático
+{} / {} ativos	{} / {} activos
+Padrão: o completo aceita o mouse com o cursor em cima dele, e o jogo segue com o controle.	Predeterminado: el completo acepta ratón al pasar encima, y el juego sigue con el mando.
+A injeção muda o limite na hora. Se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.	La inyección cambia el límite al instante. Si falla o hay anti-cheat, pasa al driver al reabrir.
+Cadência (Lim. 2.0)	Ritmo (Lim. 2.0)
+HDR do Windows	HDR de Windows
+Upgrade Swapchain	Mejora Swapchain
+Bloqueado automaticamente por anti-cheat	Bloqueado automáticamente por anti-cheat
+CPU Sets (sem injeção)	CPU Sets (sin inyección)
+Inicia o registro de quadros, segundos e threads automaticamente ao entrar em jogo	Inicia el registro de cuadros, segundos y hilos automáticamente al entrar en un juego
+Nenhum engasgo detectado nos últimos 60 segundos.	No se detectaron tirones en los últimos 60 segundos.
+Abra um jogo para monitorar picos ao vivo. O Radar também gera o relatório completo no resumo do Registro de dados.	Abre un juego para vigilar picos en vivo. El Radar también incluye el informe completo en el Registro de datos.
+{} engasgos ({}%)	{} tirones ({}%)
+Aguardando jogo	Esperando juego
+Correlaciona picos (> 2× mediana e +12 ms) com threads nomeadas, VRAM/PCIe, disco, iFlip/DWM e GPU	Correlaciona picos (> 2× mediana y +12 ms) con hilos, VRAM/PCIe, disco, iFlip/DWM y GPU
+Pior pico	Peor pico
+Quedas iFlip	Caídas iFlip
+Sem sessão ativa	Sin sesión activa
+Abra um jogo com o medidor para ver a linha de frame time e o Radar ao vivo.	Abre un juego con el medidor para ver la curva de frame time y el Radar en vivo.
+Leitor de performance, Limitador 2.0, Reflex, Guarda FG e HDR automático por jogo.	Monitor de rendimiento, Limitador 2.0, Reflex, Guarda FG y HDR automático por juego.
+Geral & Sobreposição	General y Superposición
+Limitador 2.0 & Jogos	Limitador 2.0 y Juegos
+Radar & Registros	Radar y Registros
+Frame time ao vivo (ms) · Limiar automático: > 2× mediana e +12 ms	Frame time en vivo (ms) · Umbral auto: > 2× mediana y +12 ms
+Frame time ao vivo (ms) · Limiar de engasgo: {} ms	Frame time en vivo (ms) · Umbral de tirón: {} ms
+Guarda FG: delega para Reflex · Piso VRR/OLED Dinâmico: ≥ 60 FPS em 100+ Hz. A injeção muda o limite na hora; se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.	Guarda FG: delega a Reflex · Piso VRR/OLED dinámico: ≥ 60 FPS en 100+ Hz. La inyección aplica al instante; si falla o hay anti-cheat, va al driver al reabrir.
+Mediana {} ms	Mediana {} ms
+Radar determinístico de engasgos (últimos 60 s · zero IA)	Radar determinista de tirones (últimos 60 s · sin IA)
+{}× · quedas iFlip	{}× · caídas iFlip
+Segundo plano	Segundo plano
+Mostrando	Mostrando
+{} processos	{} procesos
+Abrir local	Abrir ubicación
+{} threads · {} · {} · {} processos	{} hilos · {} · {} · {} procesos
+Filtrar notas de versão…	Filtrar notas de versión…
+versão	versión
+versões	versiones
+mudança	cambio
+mudanças	cambios
+Nenhuma mudança encontrada para essa busca.	No se encontraron cambios para esa búsqueda.
+Só global	Solo global
+Restaurar padrão?	¿Restaurar valores?
+Os ajustes personalizados deste perfil voltam ao padrão do driver.	Los ajustes personalizados de este perfil volverán al valor predeterminado del driver.
+Ajustes personalizados deste perfil voltaram ao padrão do driver	Ajustes personalizados restaurados al valor predeterminado del driver
++ Adicionar jogo	+ Añadir juego
+Só alterados	Solo cambiados
+Filtrar nesta aba…	Filtrar en esta pestaña…
+Aguardando permissão de administrador (UAC) para gravar vrrFrameSplitBehavior no registro da NVIDIA…	Esperando permiso de administrador (UAC) para grabar vrrFrameSplitBehavior en el registro de NVIDIA…
+Multiplicador LFC alterado (vrrFrameSplitBehavior). Reinicie o PC para aplicar; reversível em 1 clique no Diário do Diagnóstico.	Multiplicador LFC cambiado (vrrFrameSplitBehavior). Reinicia el PC para aplicar; reversible en 1 clic en el Diario.
+Entendi	Entendido
+Nenhuma opção encontrada nesta aba com o filtro atual.	No se encontró ninguna opción en esta pestaña con el filtro actual.
+Admin + reinício	Admin + reinicio
+Backups dos perfis NVIDIA (.nvdrs)	Copias de perfiles NVIDIA (.nvdrs)
+O Prisma guarda uma cópia automática antes da primeira mudança.	Prisma guarda una copia automática antes del primer cambio.
+Cópia	Copia
+Selecionada	Seleccionada
+Restaurar cópia selecionada	Restaurar copia elegida
+selecionados	seleccionados
+Nenhum programa parado consumindo memória agora.	Ningún programa inactivo consumiendo memoria ahora.
+Local	Ubicación
+Driver opcional	Driver opcional
+Filtro do HidHide inativo	Filtro de HidHide inactivo
+Atualização de driver disponível	Actualización de driver disponible
+Há uma versão mais recente no GitHub oficial da Nefarius.	Hay una versión más reciente en el GitHub oficial de Nefarius.
+Drivers prontos	Drivers listos
+HidHide e ViGEmBus instalados e atualizados.	HidHide y ViGEmBus instalados y actualizados.
+Drivers oficiais da Nefarius	Drivers oficiales de Nefarius
+Instalados apenas com sua permissão, direto do GitHub oficial.	Instalados solo con tu permiso, directo desde el GitHub oficial.
+Com jogo	Con juego
++ Novo perfil	+ Nuevo perfil
+Assistente Acessível	Asistente accesible
+Buscar perfil ou jogo (.exe)…	Buscar perfil o juego (.exe)…
+Nenhum perfil encontrado neste filtro.	Ningún perfil en este filtro.
+Limpar filtro	Limpiar filtro
+Abre com	Abre con
+Feito para	Hecho para
+camadas	capas
+macros	macros
+textos rápidos	textos rápidos
+Editar ligações	Editar asignaciones
+Modelos prontos	Plantillas listas
+Camadas do perfil	Capas del perfil
+Hápticos (botões / gatilhos / som)	Hápticos (botones / gatillos / sonido)
+Zona morta sticks / gatilhos	Zona muerta sticks / gatillos
+Aplicar modelo ao perfil…	Aplicar plantilla al perfil…
+Escolher .exe…	Elegir .exe…
+Seletor de programa	Selector de programa
+Menu Iniciar, Microsoft Store, programas instalados, jogos Steam/Epic e abertos agora.	Menú Inicio, Microsoft Store, programas instalados, juegos Steam/Epic y abiertos ahora.
+Buscar programa ou jogo…	Buscar programa o juego…
+Abertos	Abiertos
+Menu Iniciar	Menú Inicio
+Instalados	Instalados
+Lendo Menu Iniciar, aplicativos da Loja, Registro e bibliotecas Steam/Epic.	Leyendo Menú Inicio, apps de la Tienda, Registro y bibliotecas Steam/Epic.
+Aberto	Abierto
+Selecionado	Seleccionado
+Nenhum executável selecionado.	Ningún ejecutable seleccionado.
+Montando lista…	Armando lista…
+programas listados	programas listados
+Selecionar	Seleccionar
+← Voltar para Energia	← Volver a Energía
+AC + Bateria	CA + Batería
+Só tomada	Solo corriente
+Alterações aplicadas direto no plano do Windows	Cambios aplicados directo al plan de Windows
+Buscar opção ou grupo (ex.: EPP, boost, NVMe, PCIe)…	Buscar opción o grupo (ej.: EPP, boost, NVMe, PCIe)…
+Alterar opções do plano exige o Prisma como administrador.	Cambiar opciones del plan requiere ejecutar Prisma como administrador.
+Opção do Windows	Opción de Windows
+Oculta	Oculta
+Drive + P2P ativos ({} PCs)	Drive + P2P activos ({} PCs)
+Drive ativo	Drive activo
+P2P ativo ({} PCs)	P2P activo ({} PCs)
+Lembrete concluído e registrado no histórico	Recordatorio completado y guardado en el historial
+Soneca	Posponer
+Próximo lembrete	Próximo recordatorio
+Fullscreen Exclusivo (FSE)	Pantalla completa exclusiva (FSE)
+Adiado por {} min	Pospuesto {} min
+Colar no GitHub (Ctrl+V)	Pegar en GitHub (Ctrl+V)
+Copiar texto	Copiar texto
+Sanitização aplicada automaticamente	Limpieza aplicada automáticamente
+Usuário → <user>	Usuario → <user>
+PC → <pc>	PC → <pc>
+Caminhos → <path>	Rutas → <path>
+Perfis → <name>	Perfiles → <name>
+Texto longo (Ctrl+V)	Texto largo (Ctrl+V)
+URL pronta	URL lista
+Com foto	Con foto
+A página de nova issue em github.com/maliquem/Prisma foi aberta com seu relato.	Se abrió la página de nueva issue en github.com/maliquem/Prisma con tu reporte.
+Solicitando código temporário de autorização (Device Flow).	Solicitando código temporal de autorización (Device Flow).
+Código copiado	Código copiado
+Criando a issue no repositório maliquem/Prisma.	Creando la issue en el repositorio maliquem/Prisma.
+Janelinha	Ventanita
+Atalho global que abre a pesquisa flutuante por cima de qualquer programa.	Atajo global que abre la búsqueda flotante sobre cualquier programa.
+Sintaxe:	Sintaxis:
+Filtra por extensão, ex.: ext:pdf	Filtra por extensión, ej.: ext:pdf
+Mostra apenas pastas	Muestra solo carpetas
+Busca com curinga no nome	Busca con comodín en el nombre
+Exclui uma palavra, ex.: !temp	Excluye una palabra, ej.: !temp
+Executa comando no PowerShell ou CMD	Ejecuta comando en PowerShell o CMD
+Ações	Acciones
+Essencial para reprodução e gravação de som no Windows.	Esencial para reproducir y grabar sonido en Windows.
+Serviço protegido de segurança do Windows (PPL) — o sistema pode recusar parada manual.	Servicio protegido de seguridad de Windows (PPL) — el sistema puede rechazar detenerlo.
+Serviço protegido do sistema responsável pela integridade e atualizações do Windows.	Servicio protegido del sistema encargado de la integridad y actualizaciones de Windows.
+Serviço essencial do núcleo do Windows. Parar pode causar instabilidade ou travar o sistema.	Servicio esencial del núcleo de Windows. Detenerlo puede volver inestable o trabar el sistema.
+Essencial para a conexão de rede e resolução de endereços no Windows.	Esencial para la conexión de red y resolución de direcciones en Windows.
+rodando	en ejecución
+Sem administrador	Sin administrador
+Buscar por nome ou serviço…	Buscar por nombre o servicio…
+Qualquer início	Cualquier inicio
+exibidos	mostrados
+Nenhum serviço encontrado para esta busca.	No se encontró ningún servicio para esta búsqueda.
+Botão direito ou ⋯ no serviço mostra iniciar, parar, reiniciar e propriedades.	Clic derecho o ⋯ en el servicio muestra iniciar, detener, reiniciar y propiedades.
+Serviço crítico do sistema	Servicio crítico del sistema
+Precisa do Prisma como administrador para iniciar, parar, reiniciar ou abrir propriedades.	Necesita Prisma como administrador para iniciar, detener, reiniciar o abrir propiedades.
+O que este serviço faz	Qué hace este servicio
+Tipo de início	Tipo de inicio
+Botão direito ou ⋯ mostra iniciar, parar, reiniciar e propriedades.	Clic derecho o ⋯ muestra iniciar, detener, reiniciar y propiedades.
+Abrir propriedades no Windows	Abrir propiedades en Windows
+{} rodando de {}. Consulte o que cada serviço faz antes de parar.	{} de {} en ejecución. Consulta qué hace cada servicio antes de detenerlo.
+Sem passes configurados	Sin pases configurados
+presets	presets
+Biblioteca ausente	Biblioteca ausente
+Editor	Editor
+Biblioteca & Atalhos	Biblioteca y Atajos
+Buscar jogo, .exe ou preset (ex.: crt, chrono, vulkan)…	Buscar juego, .exe o preset (ej.: crt, chrono, vulkan)…
+Ligados	Activos
+Nenhum jogo configurado ainda. Escolha o .exe para criar o primeiro perfil de shader.	Aún no hay juegos configurados. Elige el .exe para crear tu primer perfil de shader.
+Adicionar jogo	Añadir juego
+Limpar filtros	Limpiar filtros
+Nenhum perfil encontrado com o filtro atual.	No se encontró ningún perfil con el filtro actual.
+Editar perfil →	Editar perfil →
+Ligar/desligar shader deste jogo	Activar/desactivar shader de este juego
+Nenhum jogo selecionado. Adicione ou escolha um perfil na aba Perfis de jogos.	Ningún juego seleccionado. Añade o elige un perfil en la pestaña Perfiles de juegos.
+Ir para Perfis de jogos	Ir a Perfiles de juegos
+← Trocar jogo	← Cambiar juego
+Repositório oficial libretro/slang-shaders	Repositorio oficial libretro/slang-shaders
+Atualizar biblioteca	Actualizar biblioteca
+Baixar biblioteca	Descargar biblioteca
+Explorar presets…	Explorar presets…
+Adicione um jogo primeiro para carregar um preset.	Añade un juego primero para cargar un preset.
+Os arquivos do modo Injeção estão prontos para esta versão do Prisma. Jogos marcados como Injeção aplicam o shader direto no quadro.	Los archivos de Inyección están listos para esta versión de Prisma. Los juegos en Inyección aplican el shader directo al fotograma.
+O modo Injeção não vem embutido no executável: jogos em Injeção usam Por cima até você baixar este pacote.	El modo Inyección no viene incluido en el ejecutable: los juegos en Inyección usan Superpuesto hasta descargar este paquete.
+Não baixado	No descargado
+Modo Injeção (módulo auxiliar)	Modo Inyección (módulo auxiliar)
+Menor latência em DirectX 9–12, OpenGL e Vulkan	Menor latencia en DirectX 9–12, OpenGL y Vulkan
+Atalhos dos shaders	Atajos de shaders
+O atalho Liga / desliga funciona globalmente pelo Prisma; os outros três (Menu no jogo, Próximo perfil e Comparar) são registrados pelo motor de shader ao abrir o jogo.	El atajo Activar/desactivar funciona globalmente desde Prisma; los otros tres (Menú en juego, Siguiente perfil y Comparar) los registra el motor al abrir el juego.
+Testar com imagem ▾	Probar con imagen ▾
++ Passe	+ Pase
+Nenhum passe. Use + Passe ou Carregar preset (.slangp).	Sin pases. Usa + Pase o Cargar preset (.slangp).
+Nenhum passe selecionado.	Ningún pase seleccionado.
+Nenhum parâmetro corresponde ao filtro.	Ningún parámetro coincide con el filtro.
+Mínimo, máximo e passo vêm do próprio shader. A mudança aparece no jogo na hora; laranja é diferente do padrão. Clique em ↺ ou botão direito para voltar.	Mínimo, máximo y paso vienen del propio shader. El cambio se ve al instante; naranja indica distinto del valor base. Clic en ↺ o clic derecho para restablecer.
+A biblioteca está vazia. Baixe na aba Biblioteca & Atalhos ou importe um preset.	La biblioteca está vacía. Descárgala en Biblioteca y Atajos o importa un preset.
+Nenhum preset encontrado.	Ningún preset encontrado.
+Ajustes ao vivo · laranja = diferente do padrão	Ajustes en vivo · naranja = distinto del valor base
+Cadeia de passes	Cadena de pases
+Clique num atalho para trocar · valem dentro do jogo	Clic en un atajo para cambiar · valen en el juego
+Editor · Cadeia & Parâmetros	Editor · Cadena y Parámetros
+Mostrando {} de {} perfis	Mostrando {} de {} perfiles
+na sala	en sala
+Revogado	Revocado
+Vencido	Vencido
+Vence em {}	Vence en {}
+Opções do Host para:	Opciones del host para:
+GPU clock máximo	GPU reloj máximo
+Vídeo e codificação	Vídeo y codificación
+Áudio, prioridade e GPU	Audio, prioridad y GPU
+Vídeo, cor e entrada	Vídeo, color y entrada
+Esquerda	Izquierda
+Meio	Centro
+Direita	Derecha
+Latência, ritmo e cursor	Latencia, ritmo y cursor
+Ficam só neste PC	Solo en este PC
+Emergência	Emergencia
+Xbox virtual	Xbox virtual
+HidHide · Aba Controles	HidHide · Pestaña Mandos
+PyroWave · baixa latência	PyroWave · baja latencia
+VIIPER · Disponível	VIIPER · Disponible
+ViGEmBus · Pronto	ViGEmBus · Listo
+Páginas	Páginas
+Nenhum atalho de programa configurado.	Ningún atajo de programa configurado.
++ Adicionar atalho	+ Añadir atajo
+Clique na caixa de atalho para definir uma combinação de teclas	Haz clic en el cuadro de atajo para definir una combinación de teclas
+Buscar função ou atalho…	Buscar función o atajo…
+Todas	Todas
+Nenhuma função encontrada neste filtro.	Ninguna función en este filtro.
+Ativar ou pausar este atalho	Activar o pausar este atajo
+Abrir como administrador	Ejecutar como administrador
+Assinatura válida	Firma válida
+Certificado digital verificado pelo Windows.	Certificado digital verificado por Windows.
+O arquivo foi alterado ou o certificado falhou na validação.	El archivo fue modificado o el certificado falló la validación.
+Lendo o certificado digital do arquivo…	Leyendo certificado digital del archivo…
+O executável ou atalho não traz assinatura digital própria.	El ejecutable o acceso directo no tiene firma digital propia.
++ Adicionar	+ Añadir
+{} de {} abrem com o Windows. Sincronizado com o Gerenciador de Tarefas.	{} de {} inician con Windows. Sincronizado con el Administrador de tareas.
+ativados	activados
+exigem Prisma como admin	requieren Prisma como admin
+HKLM e pasta comum	HKLM y carpeta común
+pausados no StartupApproved	pausados en StartupApproved
+Todos os usuários	Todos los usuarios
+Buscar programa, origem ou comando…	Buscar programa, origen o comando…
+Nenhum programa encontrado para este filtro.	No se encontró ningún programa para este filtro.
+Ativar na inicialização	Activar en el inicio
+Desativar na inicialização	Desactivar en el inicio
+Inspeção	Inspección
+Ligar ou desligar usa a mesma chave StartupApproved do Gerenciador de Tarefas.	Activar o desactivar usa la misma clave StartupApproved del Administrador de tareas.
+Precisa do Prisma como administrador para alterar ou remover itens de todos os usuários.	Necesita Prisma como administrador para cambiar o quitar elementos de todos los usuarios.
+Inicia automaticamente ao entrar	Inicia automáticamente al entrar
+Pausado no StartupApproved	Pausado en StartupApproved
+Assinatura digital	Firma digital
+Abrir com o Windows	Abrir con Windows
+Verificando assinatura	Verificando firma
+Verifique a saúde SMART	Revisa la salud SMART
+em risco	en riesgo
+Confira os atributos SMART	Revisa los atributos SMART
+em atenção	en atención
+saudáveis	sanos
+Íntegro	Sano
+Aguardando leitura SMART	Esperando lectura SMART
+Discos físicos	Discos físicos
+Saúde SMART	Salud SMART
+Espaço livre	Espacio libre
+Atividade ao vivo	Actividad en vivo
+livres de	libres de
+Sem partição montada	Sin partición montada
+Alerta crítico SMART	Alerta crítica SMART
+Atenção no disco	Atención en el disco
+Adaptadores	Adaptadores
+conectados	conectados
+soma ao vivo	total en vivo
+10–30 min	10–30 min
+< 2 s	< 2 s
+~15 s	~15 s
+Variável	Variable
+1 min – horas	1 min – horas
+< 1 s	< 1 s
+< 5 s	< 5 s
+~5 s	~5 s
+1–3 min	1–3 min
+2–10 min	2–10 min
+~10 s	~10 s
+2–5 min	2–5 min
+~20 s	~20 s
+Reinicia o PC	Reinicia el PC
+Reinicia agora	Reinicia ahora
+Imediato	Inmediato
+Altera sistema	Modifica sistema
+Só leitura	Solo lectura
+Esta ferramenta precisa de permissão de Administrador (UAC). Abra o Prisma como Administrador para executar.	Esta herramienta requiere permiso de Administrador (UAC). Abre Prisma como Administrador para ejecutarla.
+Modo /r bloqueado	Modo /r bloqueado
+Nenhum adaptador de rede ativo.	Ningún adaptador de red activo.
+Execução interrompida.	Ejecución interrumpida.
+Copiar saída	Copiar salida
+Saída copiada para a área de transferência.	Salida copiada al portapapeles.
+Executando…	Ejecutando…
+suspeito	sospechoso
+Interrompido pelo usuário.	Interrumpido por el usuario.
+Disco do sistema suspeito	Disco del sistema sospechoso
+Disco suspeito	Disco sospechoso
+Aplicar ajustes altera chaves do sistema e serviços: abra o Prisma como Administrador (UAC) para liberar o botão Aplicar.	Aplicar ajustes modifica claves y servicios del sistema: abre Prisma como Administrador (UAC) para habilitar Aplicar.
+Silencioso	Silencioso
+{} programas instalados. Após remover, o Prisma procura sobras no disco e no registro.	{} programas instalados. Tras quitar, Prisma busca restos en disco y registro.
+selecionado	seleccionado
+Precisa do Prisma como administrador para desinstalar programas com segurança.	Necesita Prisma como administrador para desinstalar programas con seguridad.
+Selecionados	Seleccionados
+Limpar seleção	Limpiar selección
+Programa / Empresa	Programa / Editor
+Varredura profunda	Escaneo profundo
+1. Ponto de restauração	1. Punto de restauración
+3. Procurando restos	3. Buscando restos
+Agora	Ahora
+Aguarda	En espera
+Registro passo a passo	Registro paso a paso
+Espera também processos filhos do desinstalador	También espera procesos hijos del desinstalador
+marcados	marcados
+Limpo	Limpio
+1 pasta em Documentos, My Games, Saved Games ou AppData\LocalLow vieram desmarcadas para não apagar saves de jogos.	1 carpeta en Documentos, My Games, Saved Games o AppData\LocalLow se dejó desmarcada para proteger partidas.
+{} {} em Documentos, My Games, Saved Games ou AppData\LocalLow vieram desmarcadas para não apagar saves de jogos.	{} {} en Documentos, My Games, Saved Games o AppData\LocalLow se dejaron desmarcadas para proteger partidas.
+pasta	carpeta
+pastas	carpetas
+Pastas em Documentos, My Games, Saved Games ou AppData\LocalLow nunca vêm marcadas automaticamente para proteger saves.	Las carpetas en Documentos, My Games, Saved Games o AppData\LocalLow nunca se marcan solas para proteger partidas.
+Proteção de saves	Protección de partidas
+Desinstalação incompleta	Desinstalación incompleta
+Sem sobras detectadas	Sin restos detectados
+Nada sobrou no disco nem no registro.	No quedó nada en disco ni en el registro.
+Nenhum resto dos programas removidos foi encontrado.	No se encontraron restos de los programas eliminados.
+Você pode fechar esta etapa para voltar à lista atualizada de programas.	Puedes cerrar este paso para volver a la lista actualizada de programas.
+O desinstalador de {} foi cancelado ou falhou, então o Prisma não tocou em nenhuma pasta dele.	El desinstalador de {} se canceló o falló, así que Prisma no tocó ninguna de sus carpetas.
+Marque apenas o que deseja remover	Marca solo lo que quieras quitar
+Saves · confira	Partidas · revisar
+Veredito ainda não pesquisado com IA.	Veredicto aún no consultado con IA.
+Nenhum problema relatado nos fóruns.	Ningún problema reportado en foros.
+Erro na consulta	Error en la consulta
+Você já está no driver mais novo	Ya tienes el driver más reciente
+Nova versão disponível	Nueva versión disponible
+Atualizado	Actualizado
+Mais novo	Más reciente
+Nenhuma atualização pendente	Sin actualizaciones pendientes
+Nenhuma atualização pendente no Windows Update.	No hay actualizaciones pendientes en Windows Update.
+Aguardando a permissão de administrador (UAC)...	Esperando permiso de administrador (UAC)...
+UAC / Administrador	UAC / Administrador
+Pegar chave grátis	Obtener clave gratis
+Pegar chave	Obtener clave
+Saldo da conta	Saldo de cuenta
+○ Sem chave	○ Sin clave
+● Chave guardada	● Clave guardada
+Configurações & IAs	Ajustes e IAs
+Conferir automaticamente	Comprobar automáticamente
+Pesquisar relatos com IAs	Investigar reportes con IAs
+Usa a política do próprio Windows (pede administrador / UAC) e desfaz ao desmarcar. O serviço do Windows Update continua ligado.	Usa la política nativa de Windows (pide administrador / UAC) y se revierte al desmarcar. El servicio Windows Update sigue activo.
+Tudo em dia	Todo al día
+Aguardando relatos	Esperando reportes
+Veredito pronto	Veredicto listo
+Conferir agora	Comprobar ahora
+Baixando e instalando... o Windows pede a permissão de administrador (UAC).	Descargando e instalando... Windows pedirá permiso de administrador (UAC).
+Grátis · 500+/dia	Gratis · 500+/día
+Versão atual neste PC	Versión actual en este PC
+Fixar na lista (guarda volume, saída e entrada)	Fijar en la lista (guarda volumen, salida y entrada)
+Ativar som	Activar sonido
+Silenciar programa	Silenciar programa
+Devolver ao padrão do Windows	Restaurar valor de Windows
+Remover atalho	Quitar atajo
+Passo 1 de 2	Paso 1 de 2
+Modo portátil com administrador	Modo portátil con administrador
+Sem instalar, o Windows pede confirmação (UAC) a cada abertura e a troca do Gerenciador de Tarefas fica travada por segurança.	Sin instalar, Windows pide confirmación (UAC) cada vez y reemplazar el Administrador de tareas queda bloqueado por seguridad.
+Modo instalado com administrador	Modo instalado con administrador
+Abre sem perguntar (UAC) e libera Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS.	Abre sin preguntar (UAC) y habilita Medidor, red por programa, salud de discos y lectura rápida NTFS.
+Sem permissão de administrador	Sin permiso de administrador
+O Prisma funciona normal, mas Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS ficam limitados.	Prisma funciona normal, pero Medidor, red por programa, salud de discos y lectura rápida NTFS quedan limitados.
+Passo 2 de 2	Paso 2 de 2
+opcionais ligadas	opcionales activas
+Filtrar funções…	Filtrar funciones…
+Cada switch vale na hora; Continuar aplica o primeiro passo.	Cada interruptor aplica al instante; Continuar ejecuta el primer paso.
+Exibe o widget flutuante ou preso na barra de tarefas.	Muestra el widget flotante o acoplado en la barra de tareas.
+Mostra CPU, RAM, GPU, plano de energia, HDR e VRR ao clicar no widget preso.	Muestra CPU, RAM, GPU, plan de energía, HDR y VRR al hacer clic en el widget acoplado.
+Prévia ao vivo	Vista previa en vivo
+Flutuante por cima de tudo	Flotante siempre visible
+Fechar painel detalhado	Cerrar panel detallado
+Ver painel detalhado	Ver panel detallado
+Widget desligado. Ative "Mostrar widget" ou use o atalho global para exibir.	Widget desactivado. Activa "Mostrar widget" o usa el atajo global para mostrarlo.
+Widget ao lado da bandeja	Widget junto a la bandeja
+Widget no canto esquerdo	Widget en esquina izquierda
+Ao menos um item fica ligado para o widget não ficar vazio.	Al menos un elemento queda activo para que el widget no quede vacío.
+Barra de tarefas · Ao lado do relógio	Barra de tareas · Junto al reloj
+Barra de tarefas · Canto esquerdo	Barra de tareas · Esquina izquierda
+Clique para gravar · Esc cancela	Clic para grabar · Esc cancela
+[⊞ Iniciar] · [Apps centralizados]	[⊞ Inicio] · [Apps centradas]
+Velocidade: {} GHz	Velocidad: {} GHz
+Velocidade: —	Velocidad: —
+Temp: {} °C	Temp.: {} °C
+Temp: —	Temp.: —
+Mín/méd/máx (1 min): {}% / {}% / {}%	Mín/prom/máx (1 min): {}% / {}% / {}%
+Mín/méd/máx (1 min): —	Mín/prom/máx (1 min): —
+Em uso: {} de {} · Livre: {}	En uso: {} de {} · Libre: {}
+{} °C · Ventoinha {}%	{} °C · Ventilador {}%
+Ventoinha {}%	Ventilador {}%
+Leitura da GPU aguardando	Esperando lectura de GPU
+Plano: {}	Plan: {}

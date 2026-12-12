@@ -4772,3 +4772,662 @@ Agendado	Scheduled
 Sincronizado	Synced
 1 passe	1 pass
 {} passes	{} passes
+Sempre ativa	Always on
+Programas abertos, uso do PC e fechar o que travou.	Open apps, PC usage, and closing frozen programs.
+Ligue ou desligue cada função do Prisma. Desligada, some da barra lateral e para de rodar.	Turn each Prisma feature on or off. When off, it hides from the sidebar and stops running.
+Exportar e importar configurações por função (.prisma-cfg.zip).	Export and import settings by feature (.prisma-cfg.zip).
+Início com o Windows, permissões, integrações, atalhos gerais e atualizações.	Windows startup, permissions, integrations, global shortcuts, and updates.
+Instalar libera o início com o Windows, o menu no botão direito do Explorer e a troca do Gerenciador de Tarefas.	Installing unlocks Windows startup, the Explorer context menu, and replacing Task Manager.
+O Windows bloqueou a troca no Registro; o Prisma está interceptando Ctrl+Shift+Esc enquanto estiver aberto.	Windows blocked the Registry swap; Prisma is intercepting Ctrl+Shift+Esc while open.
+Em Espanhol, Russo e Chinês simplificado, o Guia e as Novidades permanecem em inglês.	In Spanish, Russian, and Simplified Chinese, the Guide and What's new remain in English.
+Sem Admin	No Admin
+Explorer: Pesquisar, Espaço em disco, Compartilhar e Subir para o Drive.	Explorer: Search, Disk space, Share, and Upload to Drive.
+Atalhos gerais	Global shortcuts
+Clique em uma combinação para gravar; botão do meio limpa.	Click a shortcut to record; middle-click clears it.
+Encerra na hora o programa em foco, mesmo travado.	Closes the focused program immediately, even if frozen.
+Abre a lista de programas parados para liberar RAM.	Opens the list of idle programs to free RAM.
+Pede dois toques em 4 s para evitar acionamento acidental.	Requires two presses within 4 s to avoid accidental triggers.
+Traz a janela para a frente, também minimizada ou na bandeja.	Brings the window to the front, even when minimized or in the tray.
+Idioma, avisos e aparência	Language, alerts, and appearance
+Preferências gerais da janela e das notificações na tela.	General window and on-screen notification preferences.
+Menu lateral compacto (só ícones)	Compact sidebar (icons only)
+Assinatura digital P-256 conferida antes de trocar o executável.	P-256 digital signature verified before replacing the executable.
+opcionais ativas	optional active
+Filtrar função por nome ou descrição…	Filter feature by name or description…
+Nenhuma função encontrada para essa busca.	No feature found for that search.
+adaptados	adapted
+sem correspondência	unmatched
+Religar todas	Re-enable all
+O Prisma vai baixar a versão {}, conferir a assinatura digital, reiniciar e continuar com as suas configurações.	Prisma will download version {}, verify its digital signature, restart, and keep your settings.
+concluído	complete
+Em discos NTFS com permissão, o Prisma lê a tabela MFT em poucos segundos.	On NTFS drives with permission, Prisma reads the MFT table in seconds.
+Pasta atual	Current folder
+Total analisado	Total analyzed
+Maior item aqui	Largest item here
+Principal tipo	Top file type
+Simulação	Dry run
+Google Drive conectado	Google Drive connected
++ Adicionar pasta	+ Add folder
++ Adicionar arquivo	+ Add file
+1 arquivo espera a sua resposta para ser apagado (limite da rodada).	1 file is waiting for your approval to be deleted (round limit).
+{} arquivos esperam a sua resposta para serem apagados (limite da rodada).	{} files are waiting for your approval to be deleted (round limit).
+Procurar arquivo…	Search file…
+Nenhum arquivo neste filtro.	No files in this filter.
+Proteção global contra exclusões acidentais em massa	Global protection against accidental mass deletion
+Mais que (arquivos)	More than (files)
+Ou % da pasta	Or % of folder
+A cada (horas)	Every (hours)
+{} h	{} h
+{} s	{} s
+{} min	{} min
+node_modules, target, build, dist, .venv, __pycache__, .gradle e artefatos	node_modules, target, build, dist, .venv, __pycache__, .gradle, and build artifacts
+Nomes de arquivo ou pasta (* e ? valem qualquer coisa):	File or folder names (* and ? match wildcards):
+Falta importar o cliente OAuth JSON	OAuth client JSON not imported
+Desconectada	Disconnected
+Aplicado no envio normal	Applied to normal uploads
+Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive. O limite de envio não se aplica durante o teste.	Sends zeros from memory to find the best file count and chunk size without writing to disk or leaving files on Drive. Upload limit is bypassed during the test.
+Nenhuma transferência ativa.	No active transfers.
+Limite atingido	Limit reached
+Limite de envio (0 = ilimitado)	Upload limit (0 = unlimited)
+Pastas e arquivos	Folders and files
+Procurar arquivo ou subpasta…	Search file or subfolder…
+1 arquivo pode ser restaurado pela Steam ao abrir o jogo.	1 file may be overwritten by Steam when launching the game.
+{} arquivos podem ser restaurados pela Steam ao abrir o jogo.	{} files may be overwritten by Steam when launching the game.
+Conflito da nuvem da Steam	Steam Cloud conflict
+Jogo fora da Steam — sincronização gerenciada diretamente pelo Prisma no Google Drive.	Non-Steam game — sync managed directly by Prisma on Google Drive.
+Salvar nome	Save name
+Geral (Saves no Drive)	General (Saves on Drive)
+Cota diária do Drive (750 GB)	Drive daily quota (750 GB)
+Torrents	Torrents
+Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Testar conexão.	No torrents listed yet. Add a paused torrent in qBittorrent and click Test connection.
+Uso da cota local ({}%)	Local quota usage ({}%)
+Filtrar arquivos do torrent…	Filter torrent files…
+Enviando agora	Uploading now
+Limite diário do Drive (750 GB) atingido — retomando automaticamente em {} min.	Drive daily limit (750 GB) reached — resuming automatically in {} min.
+1 arquivo desmarcado já está no Drive ({}). Mandar para a lixeira do Drive remove só da nuvem; o do PC fica intacto.	1 unchecked file is already on Drive ({}). Moving it to Drive trash only removes the cloud copy; your PC file stays intact.
+{} arquivos desmarcados já estão no Drive ({}). Mandar para a lixeira do Drive remove só da nuvem; os do PC ficam intactos.	{} unchecked files are already on Drive ({}). Moving them to Drive trash only removes the cloud copies; your PC files stay intact.
+Mandar para lixeira do Drive	Move to Drive trash
+Manter no Drive	Keep on Drive
+Replay pronto	Replay ready
+O Windows está tomando a tecla Print Screen.	Windows is taking over the Print Screen key.
+Área, tela inteira, monitor do mouse ou janela em foco ficam salvos direto na pasta ao lado.	Area, full screen, cursor monitor, or focused window captures save straight to the folder next door.
+Replay	Replay
+Vídeo e gravação	Video & recording
+Gravando agora há	Recording for
+Codificação direta pela placa de vídeo, sem perder nitidez	Direct GPU hardware encoding with full sharpness
+Formato ao tirar foto com HDR ligado	Format when capturing with HDR on
+Trocar…	Change…
+Clique para trocar	Click to change
+Vídeo e Replay	Video & Replay
+Perfis de jogos	Game profiles
+Programas que disputam o controle	Programs competing for the controller
+Desvio	Drift
+Fora círculo	Circularity
+Voltas	Coverage
+Gire mais	Rotate more
+Esq.	Left
+Dir.	Right
+16 lugares (2 círculos)	16 slots (2 rings)
+8 lugares	8 slots
+Origem	Source
+Destino	Destination
+Janela de cópia aberta	Copy window opened
+Não deu para abrir a janela de cópia	Could not open copy window
+Adicionado à fila ativa	Added to active queue
+Histórico, listas agendadas, registro do Shift+Del e fila ativa com SHA-256.	History, scheduled lists, Shift+Del log, and active queue with SHA-256.
+1 cópia ativa	1 active copy
+1 cópia pausada	1 paused copy
+Fila ativa	Active queue
+Arrastar com o mouse e Colar do menu continuam com o Windows	Drag-and-drop and context-menu Paste stay with Windows
+{} de {} registros	{} of {} records
+Procurar no histórico…	Search history…
+Nenhuma cópia encontrada para essa busca.	No copy found for that search.
+De novo	Again
+1 item pendente para o próximo reinício: arquivos travados pelo sistema foram agendados para exclusão no boot (MoveFileEx).	1 item pending next reboot: system-locked files were scheduled for deletion at boot (MoveFileEx).
+{} itens pendentes para o próximo reinício: arquivos travados pelo sistema foram agendados para exclusão no boot (MoveFileEx).	{} items pending next reboot: system-locked files were scheduled for deletion at boot (MoveFileEx).
+Listas salvas	Saved lists
++ Nova lista	+ New list
+Editar lista de cópia	Edit copy list
+Nova lista de cópia	New copy list
+Preenchido da área de transferência	Filled from clipboard
+Relê o destino e valida integridade	Re-reads destination to verify integrity
+Remove da origem só após confirmar	Removes source only after verifying
+Não deu para salvar a lista	Could not save list
+Lista salva	List saved
+Preparando	Preparing
+Conferindo as cópias (SHA-256)…	Verifying copies (SHA-256)…
+Conferindo hash	Verifying hash
+De:	From:
+Para:	To:
+Velocidade em tempo real	Real-time speed
+Aguardando…	Waiting…
+Fila concluída	Queue finished
+Limpar ao terminar	Clear when done
+Retomar	Resume
+Conferindo…	Verifying…
+SHA-256 ligado	SHA-256 on
+Copiar novamente	Copy again
+Em espera	Idle
+Última cópia	Last copy
+Nenhuma cópia em andamento aqui. Como o Prisma está como administrador, cópias iniciadas abrem na janela dedicada com a permissão do usuário.	No copy running here. Because Prisma is elevated as admin, started copies open in the dedicated window with standard user permissions.
+Nenhuma cópia em andamento. Inicie uma lista em Listas de cópia ou repita uma cópia do Histórico para acompanhar progresso, velocidade e SHA-256 aqui.	No active copy. Start a list in Copy lists or repeat one from History to track progress, speed, and SHA-256 here.
+Copiar última novamente	Copy last again
+Próximas na fila	Up next
+Cópia avulsa	Ad-hoc copy
+Nenhuma outra cópia aguardando.	No other copies waiting.
+Agendadas a seguir	Scheduled next
+Cada cópia roda com o token do usuário (sem elevar permissões da fila).	Each copy runs under the standard user token (queue never elevates).
++ Adicionar arquivos	+ Add files
+Com erros	With errors
+Mais rápido, sem Lixeira, pede confirmação antes · Del comum intacto	Faster, bypasses Recycle Bin, asks first · regular Del untouched
+Plano B · takeown/icacls	Plan B · takeown/icacls
+Tentar erros	Retry errors
+Memória e Pool	Memory & Pool
+Drivers e Rede	Drivers & Network
+Energia e Win11	Power & Win11
+Índice determinístico	Deterministic score
+Máx.	Max
+Link estável	Stable link
+Sem telemetria NVML	No NVML telemetry
+alerta	alert
+unidades	drives
+unidades saudáveis	healthy drives
+livre	free
+Volume do sistema	System volume
+Sintoma ao Vivo	Live Symptom
+Capturando 3 s de PCIe, GPU, CPU, DPC, Pool e eventos…	Capturing 3 s of PCIe, GPU, CPU, DPC, Pool, and events…
+Nenhum achado neste domínio.	No findings in this domain.
+Ver todos	Show all
+Mín	Min
+Lojas	Stores
+Nenhum gatilho marcado	No trigger selected
+Em uso agora	Active now
+Repouso & Leve	Rest & Light
+Gatilho automático	Auto trigger
+Modo Jogo	Game Mode
+Plano atual do Windows	Current Windows plan
+Ao abrir jogo	On game launch
+Vale mesmo com o plano fixo	Applies even with a fixed plan
+Plano do Windows	Windows power plan
+Ocioso	Idle
+Reserva	Standby
+Clique para selecionar · botão direito para exportar ou editar	Click to select · right-click to export or edit
+perfil não encontrado: {}	profile not found: {}
+Conflito com Som Espacial	Spatial Sound conflict
+Atualização do motor disponível	Engine update available
+bandas	bands
+Arraste as barras na curva ou ajuste o ganho por banda.	Drag bars on the curve or tune gain per band.
+Alto-falantes do Windows	Windows speakers
+Aplica na janela em foco instantaneamente e desfaz ao pressionar de novo.	Applies to the focused window instantly and undoes when pressed again.
+Biblioteca pronta	Library ready
+Não baixada	Not downloaded
+Proporção e filtros abertos	Aspect ratio & open filters
+Automático: aplica tela cheia sem bordas sempre que este programa abrir.	Auto: applies borderless fullscreen whenever this program opens.
+Baixando shaders_slang…	Downloading shaders_slang…
+Buscar jogo, .exe ou engine…	Search game, .exe, or engine…
+← Voltar	← Back
+Sem anti-cheat	No anti-cheat
+{} (visto rodando)	{} (seen running)
+medindo…	probing…
+{} (provável, pelos arquivos)	{} (likely, from files)
+não encontrada	not found
+não identificada	unidentified
+detectado	detected
+não encontrado	not found
+API:	API:
+Engine:	Engine:
+Anti-cheat:	Anti-cheat:
+Todos os ajustes	All settings
+Engine & Desempenho	Engine & Performance
+Imagem & Tela	Image & Display
+Som & Controle	Sound & Controller
+Otimizações da engine, limitador de FPS, energia e núcleos da CPU	Engine tweaks, FPS limiter, power plan, and CPU cores
+HDR por jogo, perfil de shaders, Fullscreenizer e Driver NVIDIA	Per-game HDR, shader profile, Fullscreenizer, and NVIDIA driver
+Volume travado, saída de áudio, equalizador e perfil de controle	Locked volume, audio output, equalizer, and controller profile
+{} (auto)	{} (auto)
+Upgrade de Swapchain (Flip + Tearing)	Swapchain upgrade (Flip + Tearing)
+Padrão do Windows (CPU uniforme)	Windows default (uniform CPU)
+Ao abrir	On launch
+Usa SetProcessDefaultCpuSets (preferência suave do Windows, sem injeção e seguro com anti-cheat). Ao fechar o jogo, o plano volta automaticamente ao repouso.	Uses SetProcessDefaultCpuSets (soft Windows preference, no injection, anti-cheat safe). When the game closes, power automatically returns to Rest.
+Ajustes da Engine	Engine tweaks
+DXVK, Placebos & Diagnóstico	DXVK, Placebos & Diagnostics
+Medidor, Energia, HDR, Som, Controle, Shader e Fullscreenizer. Driver NVIDIA não é copiado.	Meter, Power, HDR, Sound, Controller, Shader, and Fullscreenizer. NVIDIA driver is not copied.
+emulador	emulator
+Engine Advisor & Optimizer · 100% opt-in e reversível pelo diário	Engine Advisor & Optimizer · 100% opt-in and reversible via Journal
+Os ajustes de cada jogo num lugar só: engine, medidor, HDR, energia, som, controle, shader e driver.	All per-game tweaks in one place: engine, meter, HDR, power, sound, controller, shader, and driver.
+Tearing DX12 (VRR · AllowTearing)	DX12 Tearing (VRR · AllowTearing)
+Buscar no guia…	Search guide…
+Filtro ativo	Filter active
+Capítulos	Chapters
+Filtrado	Filtered
+Capítulo	Chapter
+capítulo	chapter
+capítulos	chapters
+Nenhum capítulo corresponde à busca.	No chapter matches the search.
+Fim	End
+Comparativo entre EDID da tela, perfil ICC/MHC2 e API do Windows	Comparison between display EDID, ICC/MHC2 profile, and Windows API
+Corte nítido (HGIG)	Hard clip (HGIG)
+Saturação do perfil MHC2	MHC2 profile saturation
+Nenhuma calibração salva para esta tela ainda.	No saved calibration for this display yet.
+O Auto HDR está desligado nas configurações do Windows: ligue lá para ele valer.	Auto HDR is turned off in Windows Settings: enable it there for this to take effect.
+Auto HDR desligado	Auto HDR off
+Nenhum jogo na lista ainda. Clique em Adicionar.	No games in the list yet. Click Add.
+Cor ampla	Wide color
+Status HDR	HDR Status
+Informado aos jogos	Reported to games
+Sem perfil ativo	No active profile
+EDID override ativo	EDID override active
+{} jogos configurados	{} games configured
+Auto HDR do Windows	Windows Auto HDR
+O que a tela, o perfil e o Windows estão informando, calibração MHC2 e HDR por jogo.	What your display, profile, and Windows report, MHC2 calibration, and per-game HDR.
+HDR por jogo	Per-game HDR
+Calibração & Perfis	Calibration & Profiles
+Revisão	Review
+Tela, EDID & Som	Display, EDID & Audio
+Padrões PQ 10 bits medidos a olho · Modo {}	10-bit PQ visual test patterns · Mode {}
+Perfil ICC / MHC2	ICC / MHC2 Profile
+Nenhum jogo ajustado ainda — atalhos principais	No tuned games yet — key shortcuts
+Top 3 jogos com perfis ativos	Top 3 games with active profiles
+Silencioso e frio · alterna para modo jogo automaticamente	Quiet and cool · switches to game mode automatically
+Quadros & Cadência	Frames & Pacing
+Imagem & Recursos	Display & Features
+Hardware ao vivo	Live Hardware
+Sessão & Sistema	Session & System
+Liga o HDR do Windows quando o jogo abre e desliga quando ele fecha. Se o HDR já estava ligado, ele continua ligado. Em Todos, vale para todo jogo reconhecido pelo Energia.	Turns Windows HDR on when a game starts and off when it closes. If HDR was already on, it stays on. In All, applies to every game detected by Power.
+Atalhos globais, posição, opacidade e regra do HDR automático	Global shortcuts, position, opacity, and Auto HDR rule
+{} / {} ativos	{} / {} active
+Padrão: o completo aceita o mouse com o cursor em cima dele, e o jogo segue com o controle.	Default: the full overlay accepts mouse input on hover, while the game keeps controller input.
+A injeção muda o limite na hora. Se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.	Injection changes the cap live. If blocked or anti-cheat is present, falls back to the driver on next launch.
+Cadência (Lim. 2.0)	Pacing (Lim. 2.0)
+HDR do Windows	Windows HDR
+Upgrade Swapchain	Swapchain upgrade
+Bloqueado automaticamente por anti-cheat	Automatically blocked by anti-cheat
+CPU Sets (sem injeção)	CPU Sets (no injection)
+Inicia o registro de quadros, segundos e threads automaticamente ao entrar em jogo	Starts logging frames, timestamps, and threads automatically when entering a game
+Nenhum engasgo detectado nos últimos 60 segundos.	No stutters detected in the last 60 seconds.
+Abra um jogo para monitorar picos ao vivo. O Radar também gera o relatório completo no resumo do Registro de dados.	Launch a game to monitor spikes live. The Radar also adds a full report to the Data log summary.
+{} engasgos ({}%)	{} stutters ({}%)
+Aguardando jogo	Waiting for game
+Correlaciona picos (> 2× mediana e +12 ms) com threads nomeadas, VRAM/PCIe, disco, iFlip/DWM e GPU	Correlates spikes (> 2× median & +12 ms) with named threads, VRAM/PCIe, disk, iFlip/DWM, and GPU
+Pior pico	Worst spike
+Quedas iFlip	iFlip drops
+Sem sessão ativa	No active session
+Abra um jogo com o medidor para ver a linha de frame time e o Radar ao vivo.	Launch a game with the meter to see the live frame-time graph and Radar.
+Leitor de performance, Limitador 2.0, Reflex, Guarda FG e HDR automático por jogo.	Performance HUD, Limiter 2.0, Reflex, FG Guard, and per-game Auto HDR.
+Geral & Sobreposição	General & Overlay
+Limitador 2.0 & Jogos	Limiter 2.0 & Games
+Radar & Registros	Radar & Logs
+Frame time ao vivo (ms) · Limiar automático: > 2× mediana e +12 ms	Live frame time (ms) · Auto threshold: > 2× median & +12 ms
+Frame time ao vivo (ms) · Limiar de engasgo: {} ms	Live frame time (ms) · Stutter threshold: {} ms
+Guarda FG: delega para Reflex · Piso VRR/OLED Dinâmico: ≥ 60 FPS em 100+ Hz. A injeção muda o limite na hora; se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.	FG Guard: delegates to Reflex · Dynamic VRR/OLED floor: ≥ 60 FPS on 100+ Hz. Injection applies live; if blocked or anti-cheat is present, uses driver cap on next launch.
+Mediana {} ms	Median {} ms
+Radar determinístico de engasgos (últimos 60 s · zero IA)	Deterministic stutter radar (last 60 s · zero AI)
+{}× · quedas iFlip	{}× · iFlip drops
+Segundo plano	Background
+Mostrando	Showing
+{} processos	{} processes
+Abrir local	Open location
+{} threads · {} · {} · {} processos	{} threads · {} · {} · {} processes
+Filtrar notas de versão…	Filter release notes…
+versão	version
+versões	versions
+mudança	change
+mudanças	changes
+Nenhuma mudança encontrada para essa busca.	No changes found for that search.
+Só global	Global only
+Restaurar padrão?	Restore defaults?
+Os ajustes personalizados deste perfil voltam ao padrão do driver.	Custom settings in this profile will return to driver defaults.
+Ajustes personalizados deste perfil voltaram ao padrão do driver	Custom settings in this profile restored to driver defaults
++ Adicionar jogo	+ Add game
+Só alterados	Changed only
+Filtrar nesta aba…	Filter in this tab…
+Aguardando permissão de administrador (UAC) para gravar vrrFrameSplitBehavior no registro da NVIDIA…	Waiting for administrator permission (UAC) to write vrrFrameSplitBehavior to the NVIDIA registry…
+Multiplicador LFC alterado (vrrFrameSplitBehavior). Reinicie o PC para aplicar; reversível em 1 clique no Diário do Diagnóstico.	LFC multiplier updated (vrrFrameSplitBehavior). Reboot PC to apply; 1-click reversible in the Diagnostics Journal.
+Entendi	Got it
+Nenhuma opção encontrada nesta aba com o filtro atual.	No option found in this tab with the current filter.
+Admin + reinício	Admin + reboot
+Backups dos perfis NVIDIA (.nvdrs)	NVIDIA profile backups (.nvdrs)
+O Prisma guarda uma cópia automática antes da primeira mudança.	Prisma saves an automatic backup before the first change.
+Cópia	Backup
+Selecionada	Selected
+Restaurar cópia selecionada	Restore selected backup
+selecionados	selected
+Nenhum programa parado consumindo memória agora.	No idle programs using memory right now.
+Local	Location
+Driver opcional	Optional driver
+Filtro do HidHide inativo	HidHide filter inactive
+Atualização de driver disponível	Driver update available
+Há uma versão mais recente no GitHub oficial da Nefarius.	A newer version is available on the official Nefarius GitHub.
+Drivers prontos	Drivers ready
+HidHide e ViGEmBus instalados e atualizados.	HidHide and ViGEmBus are installed and up to date.
+Drivers oficiais da Nefarius	Official Nefarius drivers
+Instalados apenas com sua permissão, direto do GitHub oficial.	Installed only with your permission, straight from the official GitHub.
+Com jogo	Linked to game
++ Novo perfil	+ New profile
+Assistente Acessível	Accessibility Wizard
+Buscar perfil ou jogo (.exe)…	Search profile or game (.exe)…
+Nenhum perfil encontrado neste filtro.	No profile found in this filter.
+Limpar filtro	Clear filter
+Abre com	Launches with
+Feito para	Built for
+camadas	layers
+macros	macros
+textos rápidos	quick texts
+Editar ligações	Edit bindings
+Modelos prontos	Ready templates
+Camadas do perfil	Profile layers
+Hápticos (botões / gatilhos / som)	Haptics (buttons / triggers / sound)
+Zona morta sticks / gatilhos	Deadzone sticks / triggers
+Aplicar modelo ao perfil…	Apply template to profile…
+Escolher .exe…	Browse .exe…
+Seletor de programa	Program picker
+Menu Iniciar, Microsoft Store, programas instalados, jogos Steam/Epic e abertos agora.	Start Menu, Microsoft Store, installed apps, Steam/Epic games, and currently open apps.
+Buscar programa ou jogo…	Search program or game…
+Abertos	Open
+Menu Iniciar	Start Menu
+Instalados	Installed
+Lendo Menu Iniciar, aplicativos da Loja, Registro e bibliotecas Steam/Epic.	Scanning Start Menu, Store apps, Registry, and Steam/Epic libraries.
+Aberto	Open
+Selecionado	Selected
+Nenhum executável selecionado.	No executable selected.
+Montando lista…	Building list…
+programas listados	programs listed
+Selecionar	Select
+← Voltar para Energia	← Back to Power
+AC + Bateria	AC + Battery
+Só tomada	AC only
+Alterações aplicadas direto no plano do Windows	Changes apply directly to the Windows power plan
+Buscar opção ou grupo (ex.: EPP, boost, NVMe, PCIe)…	Search setting or group (e.g. EPP, boost, NVMe, PCIe)…
+Alterar opções do plano exige o Prisma como administrador.	Changing power plan settings requires running Prisma as administrator.
+Opção do Windows	Windows setting
+Oculta	Hidden
+Drive + P2P ativos ({} PCs)	Drive + P2P active ({} PCs)
+Drive ativo	Drive active
+P2P ativo ({} PCs)	P2P active ({} PCs)
+Lembrete concluído e registrado no histórico	Reminder completed and saved to history
+Soneca	Snooze
+Próximo lembrete	Next reminder
+Fullscreen Exclusivo (FSE)	Exclusive Fullscreen (FSE)
+Adiado por {} min	Snoozed for {} min
+Colar no GitHub (Ctrl+V)	Paste on GitHub (Ctrl+V)
+Copiar texto	Copy text
+Sanitização aplicada automaticamente	Sanitization applied automatically
+Usuário → <user>	User → <user>
+PC → <pc>	PC → <pc>
+Caminhos → <path>	Paths → <path>
+Perfis → <name>	Profiles → <name>
+Texto longo (Ctrl+V)	Long text (Ctrl+V)
+URL pronta	URL ready
+Com foto	With photo
+A página de nova issue em github.com/maliquem/Prisma foi aberta com seu relato.	The new issue page on github.com/maliquem/Prisma opened with your report.
+Solicitando código temporário de autorização (Device Flow).	Requesting temporary authorization code (Device Flow).
+Código copiado	Code copied
+Criando a issue no repositório maliquem/Prisma.	Creating the issue in the maliquem/Prisma repository.
+Janelinha	Quick bar
+Atalho global que abre a pesquisa flutuante por cima de qualquer programa.	Global shortcut that opens floating search over any app.
+Sintaxe:	Syntax:
+Filtra por extensão, ex.: ext:pdf	Filter by extension, e.g. ext:pdf
+Mostra apenas pastas	Show folders only
+Busca com curinga no nome	Wildcard name search
+Exclui uma palavra, ex.: !temp	Exclude a word, e.g. !temp
+Executa comando no PowerShell ou CMD	Run command in PowerShell or CMD
+Ações	Actions
+Essencial para reprodução e gravação de som no Windows.	Essential for audio playback and recording in Windows.
+Serviço protegido de segurança do Windows (PPL) — o sistema pode recusar parada manual.	Protected Windows security service (PPL) — the system may refuse manual stop.
+Serviço protegido do sistema responsável pela integridade e atualizações do Windows.	Protected system service responsible for Windows integrity and updates.
+Serviço essencial do núcleo do Windows. Parar pode causar instabilidade ou travar o sistema.	Core Windows service. Stopping it may cause instability or freeze the system.
+Essencial para a conexão de rede e resolução de endereços no Windows.	Essential for network connectivity and name resolution in Windows.
+rodando	running
+Sem administrador	No admin
+Buscar por nome ou serviço…	Search by name or service…
+Qualquer início	Any startup
+exibidos	shown
+Nenhum serviço encontrado para esta busca.	No service found for this search.
+Botão direito ou ⋯ no serviço mostra iniciar, parar, reiniciar e propriedades.	Right-click or ⋯ on a service to start, stop, restart, or view properties.
+Serviço crítico do sistema	Critical system service
+Precisa do Prisma como administrador para iniciar, parar, reiniciar ou abrir propriedades.	Requires running Prisma as administrator to start, stop, restart, or open properties.
+O que este serviço faz	What this service does
+Tipo de início	Startup type
+Botão direito ou ⋯ mostra iniciar, parar, reiniciar e propriedades.	Right-click or ⋯ shows start, stop, restart, and properties.
+Abrir propriedades no Windows	Open Windows properties
+{} rodando de {}. Consulte o que cada serviço faz antes de parar.	{} of {} running. Check what each service does before stopping it.
+Sem passes configurados	No passes configured
+presets	presets
+Biblioteca ausente	Library missing
+Editor	Editor
+Biblioteca & Atalhos	Library & Shortcuts
+Buscar jogo, .exe ou preset (ex.: crt, chrono, vulkan)…	Search game, .exe, or preset (e.g. crt, chrono, vulkan)…
+Ligados	Enabled
+Nenhum jogo configurado ainda. Escolha o .exe para criar o primeiro perfil de shader.	No games configured yet. Choose an .exe to create your first shader profile.
+Adicionar jogo	Add game
+Limpar filtros	Clear filters
+Nenhum perfil encontrado com o filtro atual.	No profile found with the current filter.
+Editar perfil →	Edit profile →
+Ligar/desligar shader deste jogo	Toggle shader for this game
+Nenhum jogo selecionado. Adicione ou escolha um perfil na aba Perfis de jogos.	No game selected. Add or choose a profile in the Game profiles tab.
+Ir para Perfis de jogos	Go to Game profiles
+← Trocar jogo	← Switch game
+Repositório oficial libretro/slang-shaders	Official libretro/slang-shaders repository
+Atualizar biblioteca	Update library
+Baixar biblioteca	Download library
+Explorar presets…	Browse presets…
+Adicione um jogo primeiro para carregar um preset.	Add a game first to load a preset.
+Os arquivos do modo Injeção estão prontos para esta versão do Prisma. Jogos marcados como Injeção aplicam o shader direto no quadro.	Injection mode files are ready for this Prisma version. Games set to Injection apply shaders directly to the frame.
+O modo Injeção não vem embutido no executável: jogos em Injeção usam Por cima até você baixar este pacote.	Injection mode is not bundled in the executable: games set to Injection use Overlay until you download this package.
+Não baixado	Not downloaded
+Modo Injeção (módulo auxiliar)	Injection mode (helper module)
+Menor latência em DirectX 9–12, OpenGL e Vulkan	Lower latency on DirectX 9–12, OpenGL, and Vulkan
+Atalhos dos shaders	Shader shortcuts
+O atalho Liga / desliga funciona globalmente pelo Prisma; os outros três (Menu no jogo, Próximo perfil e Comparar) são registrados pelo motor de shader ao abrir o jogo.	The Toggle shortcut works globally via Prisma; the other three (In-game menu, Next profile, and Compare) are registered by the shader engine when the game launches.
+Testar com imagem ▾	Test with image ▾
++ Passe	+ Pass
+Nenhum passe. Use + Passe ou Carregar preset (.slangp).	No passes. Use + Pass or Load preset (.slangp).
+Nenhum passe selecionado.	No pass selected.
+Nenhum parâmetro corresponde ao filtro.	No parameter matches the filter.
+Mínimo, máximo e passo vêm do próprio shader. A mudança aparece no jogo na hora; laranja é diferente do padrão. Clique em ↺ ou botão direito para voltar.	Min, max, and step come from the shader itself. Changes appear live in-game; orange marks non-default values. Click ↺ or right-click to reset.
+A biblioteca está vazia. Baixe na aba Biblioteca & Atalhos ou importe um preset.	The library is empty. Download it in the Library & Shortcuts tab or import a preset.
+Nenhum preset encontrado.	No preset found.
+Ajustes ao vivo · laranja = diferente do padrão	Live tweaks · orange = changed from default
+Cadeia de passes	Pass chain
+Clique num atalho para trocar · valem dentro do jogo	Click a shortcut to change · active in-game
+Editor · Cadeia & Parâmetros	Editor · Chain & Parameters
+Mostrando {} de {} perfis	Showing {} of {} profiles
+na sala	in room
+Revogado	Revoked
+Vencido	Expired
+Vence em {}	Expires in {}
+Opções do Host para:	Host options for:
+GPU clock máximo	Max GPU clock
+Vídeo e codificação	Video & encoding
+Áudio, prioridade e GPU	Audio, priority & GPU
+Vídeo, cor e entrada	Video, color & input
+Esquerda	Left
+Meio	Center
+Direita	Right
+Latência, ritmo e cursor	Latency, pacing & cursor
+Ficam só neste PC	Kept on this PC only
+Emergência	Emergency
+Xbox virtual	Virtual Xbox
+HidHide · Aba Controles	HidHide · Controllers tab
+PyroWave · baixa latência	PyroWave · low latency
+VIIPER · Disponível	VIIPER · Available
+ViGEmBus · Pronto	ViGEmBus · Ready
+Páginas	Pages
+Nenhum atalho de programa configurado.	No program shortcut configured.
++ Adicionar atalho	+ Add shortcut
+Clique na caixa de atalho para definir uma combinação de teclas	Click the shortcut box to assign a key combination
+Buscar função ou atalho…	Search feature or shortcut…
+Todas	All
+Nenhuma função encontrada neste filtro.	No feature found in this filter.
+Ativar ou pausar este atalho	Enable or pause this shortcut
+Abrir como administrador	Run as administrator
+Assinatura válida	Valid signature
+Certificado digital verificado pelo Windows.	Digital certificate verified by Windows.
+O arquivo foi alterado ou o certificado falhou na validação.	The file was modified or its certificate failed validation.
+Lendo o certificado digital do arquivo…	Reading file digital certificate…
+O executável ou atalho não traz assinatura digital própria.	The executable or shortcut has no digital signature.
++ Adicionar	+ Add
+{} de {} abrem com o Windows. Sincronizado com o Gerenciador de Tarefas.	{} of {} start with Windows. Synced with Task Manager.
+ativados	enabled
+exigem Prisma como admin	require Prisma as admin
+HKLM e pasta comum	HKLM & common folder
+pausados no StartupApproved	paused in StartupApproved
+Todos os usuários	All users
+Buscar programa, origem ou comando…	Search program, source, or command…
+Nenhum programa encontrado para este filtro.	No program found for this filter.
+Ativar na inicialização	Enable at startup
+Desativar na inicialização	Disable at startup
+Inspeção	Inspect
+Ligar ou desligar usa a mesma chave StartupApproved do Gerenciador de Tarefas.	Toggling uses the same StartupApproved key as Task Manager.
+Precisa do Prisma como administrador para alterar ou remover itens de todos os usuários.	Requires running Prisma as administrator to edit or remove all-users items.
+Inicia automaticamente ao entrar	Starts automatically at sign-in
+Pausado no StartupApproved	Paused in StartupApproved
+Assinatura digital	Digital signature
+Abrir com o Windows	Start with Windows
+Verificando assinatura	Verifying signature
+Verifique a saúde SMART	Check SMART health
+em risco	at risk
+Confira os atributos SMART	Check SMART attributes
+em atenção	warning
+saudáveis	healthy
+Íntegro	Healthy
+Aguardando leitura SMART	Waiting for SMART data
+Discos físicos	Physical drives
+Saúde SMART	SMART health
+Espaço livre	Free space
+Atividade ao vivo	Live activity
+livres de	free of
+Sem partição montada	No mounted partition
+Alerta crítico SMART	Critical SMART alert
+Atenção no disco	Drive warning
+Adaptadores	Adapters
+conectados	connected
+soma ao vivo	live total
+10–30 min	10–30 min
+< 2 s	< 2 s
+~15 s	~15 s
+Variável	Varies
+1 min – horas	1 min – hours
+< 1 s	< 1 s
+< 5 s	< 5 s
+~5 s	~5 s
+1–3 min	1–3 min
+2–10 min	2–10 min
+~10 s	~10 s
+2–5 min	2–5 min
+~20 s	~20 s
+Reinicia o PC	Reboots PC
+Reinicia agora	Reboots now
+Imediato	Instant
+Altera sistema	Modifies system
+Só leitura	Read-only
+Esta ferramenta precisa de permissão de Administrador (UAC). Abra o Prisma como Administrador para executar.	This tool requires Administrator permission (UAC). Reopen Prisma as Administrator to run it.
+Modo /r bloqueado	/r mode blocked
+Nenhum adaptador de rede ativo.	No active network adapter.
+Execução interrompida.	Execution stopped.
+Copiar saída	Copy output
+Saída copiada para a área de transferência.	Output copied to clipboard.
+Executando…	Running…
+suspeito	suspect
+Interrompido pelo usuário.	Stopped by user.
+Disco do sistema suspeito	Suspect system drive
+Disco suspeito	Suspect drive
+Aplicar ajustes altera chaves do sistema e serviços: abra o Prisma como Administrador (UAC) para liberar o botão Aplicar.	Applying tweaks modifies system keys and services: reopen Prisma as Administrator (UAC) to unlock Apply.
+Silencioso	Silent
+{} programas instalados. Após remover, o Prisma procura sobras no disco e no registro.	{} installed programs. After uninstalling, Prisma scans for disk and registry leftovers.
+selecionado	selected
+Precisa do Prisma como administrador para desinstalar programas com segurança.	Requires running Prisma as administrator to uninstall programs safely.
+Selecionados	Selected
+Limpar seleção	Clear selection
+Programa / Empresa	Program / Publisher
+Varredura profunda	Deep scan
+1. Ponto de restauração	1. Restore point
+3. Procurando restos	3. Scanning leftovers
+Agora	Now
+Aguarda	Pending
+Registro passo a passo	Step-by-step log
+Espera também processos filhos do desinstalador	Also waits for uninstaller child processes
+marcados	checked
+Limpo	Clean
+1 pasta em Documentos, My Games, Saved Games ou AppData\LocalLow vieram desmarcadas para não apagar saves de jogos.	1 folder in Documents, My Games, Saved Games, or AppData\LocalLow was left unchecked to protect game saves.
+{} {} em Documentos, My Games, Saved Games ou AppData\LocalLow vieram desmarcadas para não apagar saves de jogos.	{} {} in Documents, My Games, Saved Games, or AppData\LocalLow were left unchecked to protect game saves.
+pasta	folder
+pastas	folders
+Pastas em Documentos, My Games, Saved Games ou AppData\LocalLow nunca vêm marcadas automaticamente para proteger saves.	Folders in Documents, My Games, Saved Games, or AppData\LocalLow are never auto-checked to protect saves.
+Proteção de saves	Save protection
+Desinstalação incompleta	Incomplete uninstall
+Sem sobras detectadas	No leftovers found
+Nada sobrou no disco nem no registro.	Nothing left on disk or in the registry.
+Nenhum resto dos programas removidos foi encontrado.	No leftovers from the removed programs were found.
+Você pode fechar esta etapa para voltar à lista atualizada de programas.	You can close this step to return to the updated program list.
+O desinstalador de {} foi cancelado ou falhou, então o Prisma não tocou em nenhuma pasta dele.	The uninstaller for {} was canceled or failed, so Prisma left its folders untouched.
+Marque apenas o que deseja remover	Check only what you want to remove
+Saves · confira	Saves · check
+Veredito ainda não pesquisado com IA.	Verdict not checked with AI yet.
+Nenhum problema relatado nos fóruns.	No issues reported on forums.
+Erro na consulta	Check failed
+Você já está no driver mais novo	You already have the latest driver
+Nova versão disponível	New version available
+Atualizado	Up to date
+Mais novo	Latest
+Nenhuma atualização pendente	No pending updates
+Nenhuma atualização pendente no Windows Update.	No pending updates in Windows Update.
+Aguardando a permissão de administrador (UAC)...	Waiting for administrator permission (UAC)...
+UAC / Administrador	UAC / Administrator
+Pegar chave grátis	Get free key
+Pegar chave	Get key
+Saldo da conta	Account balance
+○ Sem chave	○ No key
+● Chave guardada	● Key saved
+Configurações & IAs	Settings & AIs
+Conferir automaticamente	Check automatically
+Pesquisar relatos com IAs	Research reports with AIs
+Usa a política do próprio Windows (pede administrador / UAC) e desfaz ao desmarcar. O serviço do Windows Update continua ligado.	Uses native Windows policy (requires admin / UAC) and reverts when unchecked. The Windows Update service stays running.
+Tudo em dia	All up to date
+Aguardando relatos	Waiting for reports
+Veredito pronto	Verdict ready
+Conferir agora	Check now
+Baixando e instalando... o Windows pede a permissão de administrador (UAC).	Downloading and installing... Windows will ask for administrator permission (UAC).
+Grátis · 500+/dia	Free · 500+/day
+Versão atual neste PC	Current on this PC
+Fixar na lista (guarda volume, saída e entrada)	Pin to list (remembers volume, output, and input)
+Ativar som	Unmute
+Silenciar programa	Mute program
+Devolver ao padrão do Windows	Reset to Windows default
+Remover atalho	Remove shortcut
+Passo 1 de 2	Step 1 of 2
+Modo portátil com administrador	Portable mode with admin
+Sem instalar, o Windows pede confirmação (UAC) a cada abertura e a troca do Gerenciador de Tarefas fica travada por segurança.	Without installing, Windows asks for UAC confirmation on every launch and replacing Task Manager stays locked for safety.
+Modo instalado com administrador	Installed mode with admin
+Abre sem perguntar (UAC) e libera Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS.	Opens without UAC prompts and unlocks Meter, per-app network, drive health, and fast NTFS reading.
+Sem permissão de administrador	Without administrator permission
+O Prisma funciona normal, mas Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS ficam limitados.	Prisma runs normally, but Meter, per-app network, drive health, and fast NTFS reading are limited.
+Passo 2 de 2	Step 2 of 2
+opcionais ligadas	optional enabled
+Filtrar funções…	Filter features…
+Cada switch vale na hora; Continuar aplica o primeiro passo.	Each switch takes effect right away; Continue applies step one.
+Exibe o widget flutuante ou preso na barra de tarefas.	Shows the widget floating or docked on the taskbar.
+Mostra CPU, RAM, GPU, plano de energia, HDR e VRR ao clicar no widget preso.	Shows CPU, RAM, GPU, power plan, HDR, and VRR when clicking the docked widget.
+Prévia ao vivo	Live preview
+Flutuante por cima de tudo	Floating always on top
+Fechar painel detalhado	Close details panel
+Ver painel detalhado	Open details panel
+Widget desligado. Ative "Mostrar widget" ou use o atalho global para exibir.	Widget is off. Enable "Show widget" or use the global shortcut to display it.
+Widget ao lado da bandeja	Widget next to tray
+Widget no canto esquerdo	Widget on left corner
+Ao menos um item fica ligado para o widget não ficar vazio.	At least one item stays enabled so the widget is never empty.
+Barra de tarefas · Ao lado do relógio	Taskbar · Next to clock
+Barra de tarefas · Canto esquerdo	Taskbar · Left corner
+Clique para gravar · Esc cancela	Click to record · Esc cancels
+[⊞ Iniciar] · [Apps centralizados]	[⊞ Start] · [Centered apps]
+Velocidade: {} GHz	Speed: {} GHz
+Velocidade: —	Speed: —
+Temp: {} °C	Temp: {} °C
+Temp: —	Temp: —
+Mín/méd/máx (1 min): {}% / {}% / {}%	Min/avg/max (1 min): {}% / {}% / {}%
+Mín/méd/máx (1 min): —	Min/avg/max (1 min): —
+Em uso: {} de {} · Livre: {}	In use: {} of {} · Free: {}
+{} °C · Ventoinha {}%	{} °C · Fan {}%
+Ventoinha {}%	Fan {}%
+Leitura da GPU aguardando	Waiting for GPU reading
+Plano: {}	Plan: {}
