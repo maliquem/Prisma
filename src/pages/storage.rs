@@ -159,10 +159,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if ST.with(|s| s.borrow().sheet.is_some()) {
         ui.block();
     }
-    header(ui, a, "Discos e redes", "Tudo que está ligado no PC, em tempo real.");
     const TABS: [&str; 2] = ["Discos", "Redes"];
+    let seg_w = Ui::segment_width(&TABS);
+    header_room(ui, a, "Discos e redes", "Tudo que está ligado no PC, em tempo real.", seg_w + 44.0);
     let mut tab = app.store_tab as usize;
-    if ui.segment("st-tab", a.right() - 28.0 - Ui::segment_width(&TABS), 30.0, 36.0, &TABS, &mut tab) {
+    if ui.segment("st-tab", a.right() - 28.0 - seg_w, 28.0, 34.0, &TABS, &mut tab) {
         app.store_tab = tab as u8;
     }
     // Só recolhe a leitura que o refresh disparou: sem disco nenhum, chamar sempre leria a cada quadro.
@@ -170,7 +171,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.load_disks_bg();
     }
     if app.disk_load.is_some() {
-        ui.c.text(rect(a.x + 28.0, 100.0, 400.0, 24.0), "Lendo os discos e as redes…", 14.0, MUTED, Align::Left, Weight::Regular);
+        let card = rect(a.x + 28.0, 86.0, a.w - 56.0, 120.0);
+        ui.card(card);
+        ui.c.text(card, "Lendo os discos e as redes…", 14.5, MUTED, Align::Center, Weight::Regular);
         return;
     }
     if app.store_tab == 0 {
@@ -182,14 +185,66 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
 fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
     let x = a.x + 28.0;
-    let top = 88.0;
-    let h = a.h - top - 20.0;
-    let rw = 320.0;
-    let lw = a.w - 56.0 - rw - 12.0;
+    let w = a.w - 56.0;
     let health = app.health.lock().unwrap().clone();
 
+    // Faixa superior de KPIs de armazenamento e saúde SMART
+    let kpi_y = 86.0;
+    let kpi_h = 76.0;
+    let ssd_n = app.disks.iter().filter(|d| d.ssd).count();
+    let hd_n = app.disks.len().saturating_sub(ssd_n);
+    let mut risk_n = 0usize;
+    let mut warn_n = 0usize;
+    let mut good_n = 0usize;
+    let mut total_cap = 0u64;
+    let mut total_free = 0u64;
+    let mut sum_read = 0u64;
+    let mut sum_write = 0u64;
+    let mut max_active = 0.0f32;
+    for d in &app.disks {
+        match health.get(&d.number).map_or(Level::Unknown, |h| h.level) {
+            Level::Risk => risk_n += 1,
+            Level::Warn => warn_n += 1,
+            Level::Good => good_n += 1,
+            Level::Unknown => {}
+        }
+        for v in &d.volumes {
+            total_cap += v.total;
+            total_free += v.free;
+        }
+        sum_read += d.read;
+        sum_write += d.write;
+        max_active = max_active.max(d.active);
+    }
+    let (smart_val, smart_sub, smart_col) = if risk_n > 0 {
+        (format!("{risk_n} {}", crate::i18n::tr("em risco")), crate::i18n::tr("Verifique a saúde SMART").into_owned(), REC)
+    } else if warn_n > 0 {
+        (format!("{warn_n} {}", crate::i18n::tr("em atenção")), crate::i18n::tr("Confira os atributos SMART").into_owned(), WARN)
+    } else if good_n > 0 {
+        (crate::i18n::tr("Íntegro").into_owned(), format!("{good_n} / {} {}", app.disks.len(), crate::i18n::tr("saudáveis")), OK)
+    } else {
+        (crate::i18n::tr("Sem dados").into_owned(), crate::i18n::tr("Aguardando leitura SMART").into_owned(), MUTED)
+    };
+    let used_ratio = if total_cap > 0 { 1.0 - total_free as f32 / total_cap as f32 } else { 0.0 };
+    let cap_col = if used_ratio > 0.92 { REC } else if used_ratio > 0.80 { WARN } else { ACCENT };
+    let kpi_w = (w - 36.0) / 4.0;
+    let kpi_items = [
+        ("Discos físicos", app.disks.len().to_string(), format!("{ssd_n} SSD · {hd_n} HD"), ACCENT),
+        ("Saúde SMART", smart_val, smart_sub, smart_col),
+        ("Espaço livre", fmt_size(total_free), format!("{} {}", crate::i18n::tr("de"), fmt_size(total_cap)), cap_col),
+        ("Atividade ao vivo", format!("{} {:.0}%", crate::i18n::tr("Ativo"), max_active), format!("Ler {} · Gravar {}", fmt_rate(sum_read), fmt_rate(sum_write)), ACCENT),
+    ];
+    for (i, (lbl, val, sub, col)) in kpi_items.iter().enumerate() {
+        ui.kpi_card(rect(x + i as f32 * (kpi_w + 12.0), kpi_y, kpi_w, kpi_h), lbl, val, sub, *col);
+    }
+
+    let top = kpi_y + kpi_h + 12.0;
+    let h = (a.h - top - 20.0).max(220.0);
+    let rw = if w < 900.0 { 304.0 } else { 334.0 };
+    let lw = (w - rw - 12.0).max(360.0);
+
     let list = rect(x, top, lw, h);
-    let row_h = 112.0;
+    let row_h = 114.0;
     ui.begin_scroll("disks", list, app.disks.len() as f32 * (row_h + 10.0));
     let mut pick = None;
     for (i, d) in app.disks.iter().enumerate() {
@@ -209,55 +264,50 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
         let hl = health.get(&d.number);
         let lvl = hl.map_or(Level::Unknown, |h| h.level);
         let tx = r.x + 16.0;
+        let side = if r.w < 460.0 { 184.0 } else { 208.0 };
+        let left_w = (r.w - side - 32.0).max(120.0);
         let name = if d.name.is_empty() { format!("Disco {}", d.number) } else { d.name.clone() };
-        let side = 212.0;
-        ui.c.text(rect(tx, r.y + 10.0, r.w - side - 32.0, 22.0), &name, 15.0, TEXT, Align::Left, Weight::Semibold);
-        let letters: Vec<String> = d.volumes.iter().map(|v| format!("{}:", v.letter)).collect();
-        let sub = format!("{} {} · {} · {}", d.kind(), d.bus_name(), fmt_size(d.size), letters.join(" "));
-        ui.c.text(rect(tx, r.y + 33.0, r.w - side - 32.0, 18.0), &sub, 13.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(tx, r.y + 10.0, left_w, 22.0), &name, 14.5, TEXT, Align::Left, Weight::Semibold);
+        let letters = if d.volumes.is_empty() {
+            crate::i18n::tr("Sem letra").into_owned()
+        } else {
+            d.volumes.iter().map(|v| format!("{}:", v.letter)).collect::<Vec<_>>().join(" ")
+        };
+        let sub = format!("{} {} · {} · {}", d.kind(), d.bus_name(), fmt_size(d.size), letters);
+        ui.c.text_fit_raw(rect(tx, r.y + 33.0, left_w, 18.0), &sub, 12.5, MUTED, Align::Left, Weight::Regular);
 
-        // Espaço usado somando os volumes do disco.
+        // Espaço usado somando os volumes do disco (`ui.progress_bar` tonal único).
         let (total, free) = d.volumes.iter().fold((0, 0), |s, v| (s.0 + v.total, s.1 + v.free));
         if total > 0 {
             let used = (1.0 - free as f32 / total as f32).clamp(0.0, 1.0);
-            let bar = rect(tx, r.y + 60.0, r.w - side - 32.0, 8.0);
-            ui.c.round(bar, 4.0, BG);
-            ui.c.round_line(bar, 4.0, BORDER, 1.0);
-            let fw = (bar.w - 2.0).max(0.0) * used;
-            if fw > 1.0 {
-                let (c0, c1) = if used > 0.92 {
-                    (REC.lerp(WHITE, 0.10), REC.lerp(BG, 0.18))
-                } else if used > 0.80 {
-                    (WARN.lerp(WHITE, 0.10), WARN.lerp(BG, 0.18))
-                } else {
-                    (ACCENT_LIGHT, ACCENT_DEEP)
-                };
-                let rad = 3.0f32.min(fw / 2.0);
-                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, &[(0.0, c0), (1.0, c1)]);
-            }
-            let t = format!("{} livres de {}", fmt_size(free), fmt_size(total));
-            ui.c.text(rect(tx, r.y + 74.0, bar.w, 18.0), &t, 12.0, MUTED, Align::Left, Weight::Regular);
+            let bar_col = if used > 0.92 { REC } else if used > 0.80 { WARN } else { ACCENT };
+            ui.progress_bar(rect(tx, r.y + 62.0, left_w, 7.0), used, bar_col);
+            let t = format!("{} {} {}", fmt_size(free), crate::i18n::tr("livres de"), fmt_size(total));
+            ui.c.text_fit_raw(rect(tx, r.y + 76.0, left_w, 18.0), &t, 12.0, MUTED, Align::Left, Weight::Regular);
+        } else {
+            ui.c.text_fit(rect(tx, r.y + 66.0, left_w, 18.0), "Sem partição montada", 12.0, MUTED, Align::Left, Weight::Regular);
         }
 
         let sx = r.right() - side;
+        let sw = side - 14.0;
         let color = level_color(lvl);
         let bw = ui.badge(sx, r.y + 10.0, 22.0, level_name(lvl), color);
         if let Some(t) = hl.and_then(|h| h.temp) {
             let tc = temp_color(t);
             let ts = format!("{t} °C");
             let tw = (measure_raw(&ts, 11.5, Weight::Semibold) + 18.0).max(28.0);
-            if sx + bw + 6.0 + tw <= r.right() - 16.0 {
-                ui.badge_raw(r.right() - 16.0 - tw, r.y + 10.0, 22.0, &ts, tc);
+            if sx + bw + 6.0 + tw <= r.right() - 14.0 {
+                ui.badge_raw(r.right() - 14.0 - tw, r.y + 10.0, 22.0, &ts, tc);
             } else {
-                ui.c.text_raw(rect(sx + bw + 4.0, r.y + 10.0, (r.right() - 16.0 - sx - bw - 4.0).max(0.0), 22.0), &ts, 12.5, tc, Align::Right, Weight::Semibold);
+                ui.c.text_fit_raw(rect(sx + bw + 4.0, r.y + 10.0, (r.right() - 14.0 - sx - bw - 4.0).max(0.0), 22.0), &ts, 12.0, tc, Align::Right, Weight::Semibold);
             }
         }
         let line = format!("Ler {} · Gravar {}", fmt_rate(d.read), fmt_rate(d.write));
-        ui.c.text(rect(sx, r.y + 36.0, side - 16.0, 18.0), &line, 12.0, TEXT2, Align::Left, Weight::Regular);
-        ui.c.text(rect(sx, r.y + 54.0, side - 16.0, 18.0), &format!("Ativo {:.0}%", d.active), 12.0, MUTED, Align::Left, Weight::Regular);
-        let sg = rect(sx, r.y + 74.0, side - 16.0, 26.0);
-        ui.c.round(sg, 4.0, BG);
-        ui.c.round_line(sg, 4.0, BORDER, 1.0);
+        ui.c.text_fit_raw(rect(sx, r.y + 36.0, sw, 18.0), &line, 11.5, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(sx, r.y + 54.0, sw, 16.0), &format!("{} {:.0}%", crate::i18n::tr("Ativo"), d.active), 11.5, MUTED, Align::Left, Weight::Regular);
+        let sg = rect(sx, r.y + 74.0, sw, 28.0);
+        ui.c.round(sg, 5.0, BG);
+        ui.c.round_line(sg, 5.0, BORDER, 1.0);
         ui.c.sparkline(sg.inset(1.5), &d.hist, ACCENT, 1.6);
     }
     ui.end_scroll();
@@ -274,7 +324,7 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         poll(app, &mut s);
         let mut view = s.view;
-        if ui.segment("st-view", r.x + 10.0, r.y + 8.0, 32.0, &["Saúde", "Ferramentas"], &mut view) {
+        if ui.segment("st-view", r.x + 12.0, r.y + 10.0, 32.0, &["Saúde", "Ferramentas"], &mut view) {
             s.view = view;
         }
         if s.view == 1 {
@@ -294,32 +344,49 @@ fn draw_health(ui: &mut Ui, app: &mut App, r: Rect, health: &std::collections::H
     let hl = health.get(&d.number);
     let lvl = hl.map_or(Level::Unknown, |h| h.level);
     let h0 = hl.unwrap_or(&empty);
-    let badge_w = ui.badge(r.x + 16.0, r.y + 50.0, 24.0, level_name(lvl), level_color(lvl));
+    let x = r.x + 16.0;
+    let w = r.w - 32.0;
+
+    let badge_w = ui.badge_dot(x, r.y + 52.0, 24.0, level_name(lvl), level_color(lvl));
     if let Some(t) = h0.temp {
-        ui.c.text_raw(rect(r.x + 24.0 + badge_w, r.y + 46.0, (r.w - 40.0 - badge_w).max(40.0), 30.0), &format!("{t} °C"), 22.0, temp_color(t), Align::Right, Weight::Semibold);
+        ui.c.text_fit_raw(rect(x + badge_w + 8.0, r.y + 48.0, (w - badge_w - 8.0).max(40.0), 30.0), &format!("{t} °C"), 21.0, temp_color(t), Align::Right, Weight::Semibold);
     }
+
     let summary = hl.map_or("Lendo o disco…", |h| h.summary.as_str());
-    ui.c.text_wrap(rect(r.x + 16.0, r.y + 84.0, r.w - 32.0, 44.0), summary, 13.0, TEXT2, Weight::Regular);
-    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut y = r.y + 84.0;
+    if matches!(lvl, Level::Warn | Level::Risk) {
+        let col = level_color(lvl);
+        let title = if lvl == Level::Risk { "Alerta crítico SMART" } else { "Atenção no disco" };
+        let bh = Ui::banner_h(w, title, summary);
+        ui.banner(rect(x, y, w, bh), title, summary, col);
+        y += bh + 10.0;
+    } else {
+        let sh = measure(summary, 12.5, Weight::Regular, Some(w)).1.ceil().max(20.0);
+        ui.c.text_wrap(rect(x, y, w, sh + 4.0), summary, 12.5, TEXT2, Weight::Regular);
+        y += sh + 10.0;
+    }
+
+    let mut rows: Vec<(String, String, Color)> = Vec::new();
     if let Some(t) = h0.temp {
-        rows.push(("Temperatura".into(), format!("{t} °C")));
+        rows.push(("Temperatura".into(), format!("{t} °C"), temp_color(t)));
     }
     if let Some(v) = h0.hours {
-        rows.push(("Tempo ligado".into(), fmt_hours(v)));
+        rows.push(("Tempo ligado".into(), fmt_hours(v), TEXT));
     }
-    rows.extend(h0.details.iter().cloned());
-    rows.push(("Número de série".into(), d.serial.clone()));
-    let mut y = r.y + 132.0;
-    for (k, v) in &rows {
-        ui.c.line(r.x + 16.0, y, r.right() - 16.0, y, LINE, 1.0);
-        ui.label(rect(r.x + 16.0, y + 5.0, 150.0, 20.0), k, MUTED);
-        ui.c.text(rect(r.x + 130.0, y + 5.0, r.w - 146.0, 20.0), v, 13.0, TEXT, Align::Right, Weight::Regular);
-        y += 30.0;
-        if y + 30.0 > r.bottom() - 52.0 {
-            break;
-        }
+    for (k, v) in &h0.details {
+        rows.push((k.clone(), v.clone(), TEXT));
     }
-    if ui.button("hl", rect(r.x + 16.0, r.bottom() - 52.0, r.w - 32.0, 40.0), "Ler saúde de novo", false) {
+    rows.push(("Número de série".into(), d.serial.clone(), TEXT2));
+
+    let kv_area = rect(x, y, w, (r.bottom() - 62.0 - y).max(40.0));
+    const KV_H: f32 = 28.0;
+    ui.begin_scroll("st-health-kv", kv_area, rows.len() as f32 * KV_H);
+    for (i, (k, v, vc)) in rows.iter().enumerate() {
+        ui.kv_row(rect(kv_area.x, kv_area.y + i as f32 * KV_H, kv_area.w, KV_H), k, v, *vc);
+    }
+    ui.end_scroll();
+
+    if ui.button("hl", rect(x, r.bottom() - 52.0, w, 38.0), "Ler saúde de novo", false) {
         app.health.lock().unwrap().clear();
         disks::spawn_health(&app.disks, app.health.clone());
     }
@@ -399,15 +466,34 @@ fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
     }
     let Some(d) = app.disks.get(app.disk_sel).cloned() else { return };
     let (win, sys) = system_letters(&app.disks);
-    let x = r.x + 16.0;
-    let w = r.w - 32.0;
+    let view = rect(r.x + 12.0, r.y + 52.0, r.w - 24.0, (r.h - 62.0).max(80.0));
+    let x = view.x + 4.0;
+    let w = (view.w - 8.0).max(120.0);
     let bw = (w - 8.0) / 2.0;
-    let mut y = r.y + 54.0;
+
+    let locked_msg = "Disco do Windows: formatar e apagar ficam bloqueados.";
+    let chk_note = "Analisar só lê o disco. Reparar mexe nele: leia os riscos antes.";
+    let locked_h = Ui::banner_h(w, "", locked_msg);
+    let chk_note_h = measure(chk_note, 11.5, Weight::Regular, Some(w)).1.ceil().max(26.0);
+    let has_vols = !d.volumes.is_empty();
+    let sel_idx = if has_vols { s.vol.min(d.volumes.len() - 1) } else { 0 };
+    let locked_now = has_vols && {
+        let l = d.volumes[sel_idx].letter;
+        l == win || sys.contains(&l)
+    };
+    let content_h = if has_vols {
+        34.0 + 12.0 + 22.0 + 34.0 + 6.0 + chk_note_h + 12.0 + 22.0 + 34.0 + 8.0 + 34.0 + 10.0 + if locked_now { locked_h + 12.0 } else { 0.0 } + 10.0 + 22.0 + 36.0 + 10.0
+    } else {
+        44.0 + 22.0 + 36.0 + 10.0
+    };
+
+    ui.begin_scroll("st-tools", view, content_h);
+    let mut y = view.y;
     let mut open = None;
     let mut vol = Volume::default();
     if d.volumes.is_empty() {
-        ui.c.text_wrap(rect(x, y, w, 40.0), "Este disco não tem volume com letra.", 13.0, MUTED, Weight::Regular);
-        y += 48.0;
+        ui.c.text_wrap(rect(x, y, w, 36.0), "Este disco não tem volume com letra.", 13.0, MUTED, Weight::Regular);
+        y += 44.0;
     } else {
         let names: Vec<String> = d.volumes.iter().map(vol_name).collect();
         s.vol = s.vol.min(names.len() - 1);
@@ -415,8 +501,8 @@ fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         y += 46.0;
         vol = d.volumes[s.vol].clone();
         let l = vol.letter;
-        ui.c.text(rect(x, y, w, 20.0), "Verificar e reparar (CHKDSK)", 13.0, TEXT2, Align::Left, Weight::Semibold);
-        y += 24.0;
+        ui.c.text_fit(rect(x, y, w, 20.0), "Verificar e reparar (CHKDSK)", 12.5, TEXT2, Align::Left, Weight::Semibold);
+        y += 22.0;
         if ui.button("st-scan", rect(x, y, bw, 34.0), "Analisar", false) {
             start(app, s, Job::Scan(l), format!("Analisar {}", vol_name(&vol)));
         }
@@ -424,10 +510,11 @@ fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
             open = Some(Kind::Repair);
         }
         y += 40.0;
-        ui.c.text_wrap(rect(x, y, w, 34.0), "Analisar só lê o disco. Reparar mexe nele: leia os riscos antes.", 12.0, MUTED, Weight::Regular);
-        y += 40.0;
-        ui.c.text(rect(x, y, w, 20.0), "Volume", 13.0, TEXT2, Align::Left, Weight::Semibold);
-        y += 24.0;
+        ui.c.text_wrap(rect(x, y, w, chk_note_h + 4.0), chk_note, 11.5, MUTED, Weight::Regular);
+        y += chk_note_h + 10.0;
+
+        ui.c.text_fit(rect(x, y, w, 20.0), "Volume", 12.5, TEXT2, Align::Left, Weight::Semibold);
+        y += 22.0;
         let locked = l == win || sys.contains(&l);
         if ui.button_ex("st-fmt", rect(x, y, bw, 34.0), "Formatar…", false, !locked) {
             open = Some(Kind::Format);
@@ -435,24 +522,28 @@ fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         if ui.button_ex("st-let", rect(x + bw + 8.0, y, bw, 34.0), "Trocar letra…", false, l != win) {
             open = Some(Kind::Letter);
         }
-        y += 40.0;
+        y += 42.0;
         if ui.button("st-size", rect(x, y, bw, 34.0), "Redimensionar…", false) {
             open = Some(Kind::Resize);
         }
-        if ui.button_ex("st-del", rect(x + bw + 8.0, y, bw, 34.0), "Apagar partição…", false, !locked) {
+        if ui.button_tone("st-del", rect(x + bw + 8.0, y, bw, 34.0), "Apagar partição…", REC, !locked) {
             open = Some(Kind::Delete);
         }
-        y += 40.0;
+        y += 44.0;
         if locked {
-            ui.c.text_wrap(rect(x, y, w, 34.0), "Disco do Windows: formatar e apagar ficam bloqueados.", 12.0, MUTED, Weight::Regular);
-            y += 40.0;
+            ui.banner(rect(x, y, w, locked_h), "", locked_msg, WARN);
+            y += locked_h + 12.0;
         }
     }
-    ui.c.text(rect(x, y, w, 20.0), "Disco", 13.0, TEXT2, Align::Left, Weight::Semibold);
-    y += 24.0;
+    ui.c.line(x, y, x + w, y, LINE, 1.0);
+    y += 10.0;
+    ui.c.text_fit(rect(x, y, w, 20.0), "Disco", 12.5, TEXT2, Align::Left, Weight::Semibold);
+    y += 22.0;
     if ui.button("st-new", rect(x, y, w, 34.0), "Criar partição…", false) {
         open = Some(Kind::Create);
     }
+    ui.end_scroll();
+
     if let Some(kind) = open {
         s.sheet = Some(new_sheet(kind, &vol, &d));
     }
@@ -464,12 +555,12 @@ fn outcome(job: &Job, code: i32, win: char) -> (&'static str, Color) {
     match (job, code) {
         (_, -1) => ("O Windows não conseguiu. O motivo está abaixo.", REC),
         (Job::Repair { letter, .. }, _) if *letter == win => ("No volume do Windows, o reparo roda na próxima reinicialização. Veja abaixo o que o CHKDSK disse.", WARN),
-        (Job::Scan(_) | Job::Repair { .. }, 0) => ("Nenhum problema encontrado.", ACCENT),
-        (Job::Repair { .. }, 1) => ("Erros encontrados e corrigidos.", ACCENT),
-        (Job::Repair { .. }, 2) => ("Limpeza feita, sem erros.", ACCENT),
+        (Job::Scan(_) | Job::Repair { .. }, 0) => ("Nenhum problema encontrado.", OK),
+        (Job::Repair { .. }, 1) => ("Erros encontrados e corrigidos.", OK),
+        (Job::Repair { .. }, 2) => ("Limpeza feita, sem erros.", OK),
         (Job::Scan(_), _) => ("O CHKDSK achou problemas ou não conseguiu ler o volume. Veja abaixo; Reparar corrige.", WARN),
         (Job::Repair { .. }, _) => ("O reparo não terminou agora. Veja abaixo o que o CHKDSK disse.", WARN),
-        _ => ("Pronto.", ACCENT),
+        _ => ("Pronto.", OK),
     }
 }
 
@@ -479,26 +570,32 @@ fn draw_run(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
     let x = r.x + 16.0;
     let w = r.w - 32.0;
     let mut y = r.y + 54.0;
-    ui.c.text_fit(rect(x, y, w, 22.0), &run.title, 15.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit_raw(rect(x, y, w, 22.0), &run.title, 15.0, TEXT, Align::Left, Weight::Semibold);
     y += 28.0;
     let (status, color) = match run.p.done {
         None => {
             let t = run.at.elapsed().as_secs();
-            (format!("Rodando há {}. Num HD grande pode levar horas; não desligue o PC no meio.", format!("{}:{:02}", t / 60, t % 60)), TEXT2)
+            (format!("Rodando há {}. Num HD grande pode levar horas; não desligue o PC no meio.", format!("{}:{:02}", t / 60, t % 60)), ACCENT)
         }
         Some(code) => {
             let (t, c) = outcome(&run.job, code, win);
             (t.to_string(), c)
         }
     };
-    ui.c.text_wrap(rect(x, y, w, 54.0), &status, 13.0, color, Weight::Regular);
-    y += 58.0;
+    let bh = Ui::banner_h(w, "", &status);
+    ui.banner(rect(x, y, w, bh), "", &status, color);
+    y += bh + 10.0;
     if let Some((lo, hi)) = run.p.range {
-        ui.c.text_wrap(rect(x, y, w, 36.0), &format!("O Windows aceita de {} a {}.", fmt_size(lo), fmt_size(hi)), 13.0, TEXT2, Weight::Regular);
-        y += 40.0;
+        let rg = format!("O Windows aceita de {} a {}.", fmt_size(lo), fmt_size(hi));
+        let rh = measure(&rg, 12.5, Weight::Regular, Some(w)).1.ceil().max(20.0);
+        ui.c.text_wrap(rect(x, y, w, rh + 4.0), &rg, 12.5, TEXT2, Weight::Regular);
+        y += rh + 8.0;
     }
-    // As últimas linhas do log que cabem, de baixo para cima.
-    let area = rect(x, y, w, r.bottom() - 60.0 - y);
+    // Caixa escura de log com as últimas linhas que cabem, de baixo para cima.
+    let box_r = rect(x, y, w, (r.bottom() - 62.0 - y).max(60.0));
+    ui.c.round(box_r, 8.0, BG);
+    ui.c.round_line(box_r, 8.0, BORDER, 1.0);
+    let area = box_r.inset(10.0);
     let mut shown = String::new();
     for l in run.p.lines.iter().rev() {
         let t = if shown.is_empty() { l.clone() } else { format!("{l}\n{shown}") };
@@ -507,9 +604,9 @@ fn draw_run(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         }
         shown = t;
     }
-    ui.c.text_wrap(area, &shown, 12.0, MUTED, Weight::Regular);
+    ui.c.text_wrap_raw(area, &shown, 12.0, MUTED, Weight::Regular);
     // Rodando, o volume está em uso: fechar liberaria Formatar e Apagar nele no meio do CHKDSK.
-    if ui.button_ex("st-close", rect(x, r.bottom() - 52.0, w, 40.0), "Fechar", false, run.p.done.is_some()) {
+    if ui.button_ex("st-close", rect(x, r.bottom() - 52.0, w, 38.0), "Fechar", false, run.p.done.is_some()) {
         if let Some(run) = s.run.take() {
             let _ = std::fs::remove_file(run.log);
         }
@@ -519,24 +616,11 @@ fn draw_run(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
 fn draw_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
     let (win, sys) = system_letters(&app.disks);
     let Some(sh) = s.sheet.as_mut() else { return };
-    let h = match sh.kind {
-        Kind::Repair => 420.0,
-        Kind::Format => 540.0,
-        Kind::Create => 440.0,
-        Kind::Delete => 380.0,
-        Kind::Letter | Kind::Resize => 360.0,
-    };
-    let r = ui.sheet(560.0, h);
-    let x = r.x + 24.0;
-    let w = r.w - 48.0;
-    let mut y = r.y + 20.0;
-    ui.c.text_fit(rect(x, y, w, 26.0), &sh.title(), 17.0, TEXT, Align::Left, Weight::Semibold);
-    y += 40.0;
-
     let l = sh.vol.letter;
     let used = sh.vol.total.saturating_sub(sh.vol.free);
     let destroy = matches!(sh.kind, Kind::Format | Kind::Delete);
-    let mut paras: Vec<(String, Color)> = match sh.kind {
+    let prisma_here = sh.kind != Kind::Create && prisma_on(l);
+    let paras: Vec<(String, Color)> = match sh.kind {
         Kind::Repair => vec![
             ("Riscos do reparo:".into(), WARN),
             ("• Arquivos em partes corrompidas do disco podem ser apagados ou ir para a pasta FOUND.000.".into(), TEXT2),
@@ -555,23 +639,58 @@ fn draw_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         )],
         Kind::Create => vec![("Usa o espaço livre do disco, sem mexer nas partições que já existem. Disco novo, sem partições, é preparado como GPT.".into(), TEXT2)],
     };
-    if sh.kind != Kind::Create && prisma_on(l) {
-        paras.push(("O Prisma está nesse volume: ele e as configurações dele podem parar de funcionar.".into(), REC));
+
+    let sheet_w = 560.0f32.min(ui.s.view_w - 48.0);
+    let inner_w = (sheet_w - 48.0).max(200.0);
+    let mut need_h = 64.0;
+    for (t, _) in &paras {
+        need_h += measure(t, 13.0, Weight::Regular, Some(inner_w)).1.ceil() + 7.0;
     }
+    let prisma_msg = "O Prisma está nesse volume: ele e as configurações dele podem parar de funcionar.";
+    let prisma_h = if prisma_here { Ui::banner_h(inner_w, "", prisma_msg) + 10.0 } else { 0.0 };
+    need_h += prisma_h + 10.0;
+    need_h += match sh.kind {
+        Kind::Repair => 44.0,
+        Kind::Format => 44.0 + 44.0 + 48.0 + 44.0,
+        Kind::Create => 44.0 * 3.0,
+        Kind::Letter | Kind::Resize => 44.0,
+        Kind::Delete => 44.0,
+    };
+    let job_preview = sh.job();
+    let err_preview = match &job_preview {
+        None => Some("Digite o tamanho em GB, só com números."),
+        Some(j) => disks::refuse(j, win, &sys).err(),
+    };
+    let err_h = err_preview.map_or(0.0, |e| Ui::banner_h(inner_w, "", e) + 10.0);
+    need_h += err_h + 72.0;
+
+    let h = need_h.clamp(320.0, (ui.s.view_h - 48.0).max(320.0));
+    let r = ui.sheet(560.0, h);
+    let x = r.x + 24.0;
+    let w = r.w - 48.0;
+    let mut y = r.y + 20.0;
+    ui.c.text_fit_raw(rect(x, y, w, 26.0), &sh.title(), 17.0, TEXT, Align::Left, Weight::Semibold);
+    y += 38.0;
+
     for (t, c) in &paras {
         let ph = crate::ui::gfx::measure(t, 13.0, Weight::Regular, Some(w)).1.ceil();
         ui.c.text_wrap(rect(x, y, w, ph + 2.0), t, 13.0, *c, Weight::Regular);
-        y += ph + 8.0;
+        y += ph + 7.0;
     }
-    y += 8.0;
+    if prisma_here {
+        let bh = Ui::banner_h(w, "", prisma_msg);
+        ui.banner(rect(x, y, w, bh), "", prisma_msg, REC);
+        y += bh + 10.0;
+    }
+    y += 6.0;
 
-    let lw = 180.0;
-    let fw = w - lw;
+    let lw = 176.0;
+    let fw = (w - lw).max(120.0);
     let fs_names: Vec<String> = FILE_SYSTEMS.iter().map(|f| f.to_string()).collect();
     match sh.kind {
         Kind::Repair => {
-            ui.check("st-sec", rect(x, y, w, 30.0), "Procurar setores ruins (/r): bem mais lento", &mut sh.sectors);
-            y += 40.0;
+            ui.switch("st-sec", rect(x, y, w, 32.0), "Procurar setores ruins (/r): bem mais lento", &mut sh.sectors);
+            y += 42.0;
         }
         Kind::Format | Kind::Create => {
             if sh.kind == Kind::Create {
@@ -586,8 +705,8 @@ fn draw_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
             ui.search("st-lbl", rect(x + lw, y, fw, 34.0), &mut sh.label, "Sem rótulo");
             y += 44.0;
             if sh.kind == Kind::Format {
-                ui.check("st-quick", rect(x, y, w, 30.0), "Formatação rápida (sem ela, o Windows lê o disco todo e demora)", &mut sh.quick);
-                y += 40.0;
+                ui.switch_wrap("st-quick", rect(x, y, w, 40.0), "Formatação rápida (sem ela, o Windows lê o disco todo e demora)", &mut sh.quick);
+                y += 46.0;
             }
         }
         Kind::Letter => {
@@ -616,9 +735,11 @@ fn draw_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         Some(j) => disks::refuse(j, win, &sys).err(),
     };
     if let Some(e) = err {
-        ui.c.text_wrap(rect(x, y, w, 36.0), e, 13.0, REC, Weight::Regular);
+        let bh = Ui::banner_h(w, "", e);
+        ui.banner(rect(x, y, w, bh), "", e, REC);
     }
     let typed = !destroy || sh.typed.trim().eq_ignore_ascii_case(&l.to_string());
+    let can_go = err.is_none() && typed;
     let action = match sh.kind {
         Kind::Repair => "Reparar",
         Kind::Format => "Formatar",
@@ -628,8 +749,13 @@ fn draw_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         Kind::Create => "Criar",
     };
     let by = r.bottom() - 56.0;
-    let go = ui.button_ex("st-go", rect(r.right() - 24.0 - 160.0, by, 160.0, 36.0), action, true, err.is_none() && typed);
-    let cancel = ui.button("st-cancel", rect(r.right() - 24.0 - 160.0 - 12.0 - 120.0, by, 120.0, 36.0), "Cancelar", false);
+    let go_r = rect(r.right() - 24.0 - 156.0, by, 156.0, 36.0);
+    let go = if destroy {
+        ui.button_tone("st-go", go_r, action, REC, can_go)
+    } else {
+        ui.button_prism("st-go", go_r, action, can_go)
+    };
+    let cancel = ui.button("st-cancel", rect(go_r.x - 10.0 - 114.0, by, 114.0, 36.0), "Cancelar", false);
     let title = sh.title();
     if cancel {
         s.sheet = None;
@@ -642,8 +768,24 @@ fn draw_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
 
 fn draw_nets(ui: &mut Ui, app: &mut App, a: Rect) {
     let x = a.x + 28.0;
-    let top = 88.0;
-    let list = rect(x, top, a.w - 56.0, a.h - top - 20.0);
+    let w = a.w - 56.0;
+    let kpi_y = 86.0;
+    let kpi_h = 74.0;
+    let up_n = app.nets.iter().filter(|n| n.up).count();
+    let down_sum: u64 = app.nets.iter().map(|n| n.down_rate).sum();
+    let up_sum: u64 = app.nets.iter().map(|n| n.up_rate).sum();
+    let kw = (w - 24.0) / 3.0;
+    let net_kpis = [
+        ("Adaptadores", format!("{up_n} {}", crate::i18n::tr("conectados")), format!("{} {}", crate::i18n::tr("de"), app.nets.len()), if up_n > 0 { OK } else { MUTED }),
+        ("Baixando", fmt_rate(down_sum), crate::i18n::tr("soma ao vivo").into_owned(), ACCENT),
+        ("Enviando", fmt_rate(up_sum), crate::i18n::tr("soma ao vivo").into_owned(), ACCENT),
+    ];
+    for (i, (lbl, val, sub, col)) in net_kpis.iter().enumerate() {
+        ui.kpi_card(rect(x + i as f32 * (kw + 12.0), kpi_y, kw, kpi_h), lbl, val, sub, *col);
+    }
+
+    let top = kpi_y + kpi_h + 12.0;
+    let list = rect(x, top, w, (a.h - top - 20.0).max(120.0));
     let row_h = 104.0;
     ui.begin_scroll("nets", list, app.nets.len() as f32 * (row_h + 10.0));
     for (i, n) in app.nets.iter().enumerate() {
@@ -657,10 +799,10 @@ fn draw_nets(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.c.round(rect(r.x + 2.0, r.y + 14.0, 3.0, r.h - 28.0), 1.5, OK);
         }
         let tx = r.x + 16.0;
-        let tw = r.w * 0.42;
-        ui.c.text(rect(tx, r.y + 10.0, tw, 22.0), &n.name, 15.0, TEXT, Align::Left, Weight::Semibold);
-        ui.c.text(rect(tx, r.y + 33.0, tw, 18.0), &n.desc, 13.0, MUTED, Align::Left, Weight::Regular);
-        let bw = ui.badge(tx, r.y + 58.0, 22.0, if n.up { "Conectado" } else { "Desconectado" }, if n.up { OK } else { MUTED });
+        let tw = (r.w * 0.40).max(180.0);
+        ui.c.text_fit_raw(rect(tx, r.y + 12.0, tw, 22.0), &n.name, 14.5, TEXT, Align::Left, Weight::Semibold);
+        ui.c.text_fit_raw(rect(tx, r.y + 35.0, tw, 18.0), &n.desc, 12.5, MUTED, Align::Left, Weight::Regular);
+        let bw = ui.badge_dot(tx, r.y + 62.0, 22.0, if n.up { "Conectado" } else { "Desconectado" }, if n.up { OK } else { MUTED });
         if n.up {
             let speed = if n.speed >= 1_000_000_000 {
                 format!("{} Gbps", n.speed / 1_000_000_000)
@@ -668,17 +810,20 @@ fn draw_nets(ui: &mut Ui, app: &mut App, a: Rect) {
                 format!("{} Mbps", n.speed / 1_000_000)
             };
             let info = if n.ip.is_empty() { speed } else { format!("{speed} · {}", n.ip) };
-            ui.c.text_fit_raw(rect(tx + bw + 8.0, r.y + 58.0, (tw - bw - 8.0).max(0.0), 22.0), &info, 12.5, TEXT2, Align::Left, Weight::Regular);
+            ui.c.text_fit_raw(rect(tx + bw + 8.0, r.y + 62.0, (tw - bw - 8.0).max(0.0), 22.0), &info, 12.5, TEXT2, Align::Left, Weight::Regular);
         }
-        let sx = r.x + tw + 32.0;
-        let sw = 190.0;
-        ui.c.text(rect(sx, r.y + 12.0, sw, 20.0), &format!("Baixando {}", fmt_rate(n.down_rate)), 13.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text(rect(sx, r.y + 34.0, sw, 20.0), &format!("Enviando {}", fmt_rate(n.up_rate)), 13.0, TEXT, Align::Left, Weight::Regular);
+
+        let sx = tx + tw + 20.0;
+        let spark_w = (r.w * 0.24).clamp(140.0, 220.0);
+        let sw = (r.right() - 16.0 - spark_w - 16.0 - sx).max(140.0);
+        ui.c.text_fit_raw(rect(sx, r.y + 16.0, sw, 20.0), &format!("{} {}", crate::i18n::tr("Baixando"), fmt_rate(n.down_rate)), 13.0, TEXT, Align::Left, Weight::Semibold);
+        ui.c.text_fit_raw(rect(sx, r.y + 38.0, sw, 20.0), &format!("{} {}", crate::i18n::tr("Enviando"), fmt_rate(n.up_rate)), 13.0, TEXT2, Align::Left, Weight::Regular);
         let t = format!("Total: {} recebidos, {} enviados", fmt_mem(n.total_down), fmt_mem(n.total_up));
-        ui.c.text(rect(sx, r.y + 58.0, r.right() - sx - 16.0, 18.0), &t, 12.0, MUTED, Align::Left, Weight::Regular);
-        let g = rect(sx + sw + 8.0, r.y + 12.0, r.right() - sx - sw - 24.0, 42.0);
-        ui.c.round(g, 5.0, BG);
-        ui.c.round_line(g, 5.0, BORDER, 1.0);
+        ui.c.text_fit_raw(rect(sx, r.y + 64.0, sw, 18.0), &t, 12.0, MUTED, Align::Left, Weight::Regular);
+
+        let g = rect(r.right() - 16.0 - spark_w, r.y + 22.0, spark_w, 56.0);
+        ui.c.round(g, 6.0, BG);
+        ui.c.round_line(g, 6.0, BORDER, 1.0);
         ui.c.sparkline(g.inset(2.0), &n.hist, if n.up { OK } else { MUTED }, 1.6);
     }
     ui.end_scroll();

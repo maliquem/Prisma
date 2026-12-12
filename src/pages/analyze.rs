@@ -185,7 +185,8 @@ fn show_fails(ui: &mut Ui, fails: &[String]) {
     ui.notice("Alguns arquivos não foram apagados", &body);
 }
 
-const PALETTE: [u32; 8] = [0x3a9bd9, 0x7c5fd9, 0x2ea67a, 0xd48b3c, 0xd45764, 0x4b7bd9, 0x45a8b8, 0xa864c9];
+/// Paleta tonal coesa obsidiana/azul para o mapa visual (ZERO arco-íris).
+const PALETTE: [u32; 8] = [0x2a527a, 0x214263, 0x336291, 0x1b3652, 0x26496d, 0x3b6d9e, 0x1e3c59, 0x2f5a84];
 
 fn tint(s: &str) -> Color {
     let h = s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
@@ -200,6 +201,25 @@ fn fmt_size(b: u64) -> String {
     } else {
         format!("{} KB", b >> 10)
     }
+}
+
+/// Caminho da raiz até `cur` como pares `(id, rótulo)` para o breadcrumb clicável.
+fn breadcrumb_chain(s: &Scan, mut cur: u32) -> Vec<(u32, String)> {
+    let mut parts = Vec::new();
+    for _ in 0..128 {
+        if cur == s.root {
+            break;
+        }
+        parts.push((cur, s.name(cur).to_string()));
+        let parent = s.nodes[cur as usize].parent;
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    parts.push((s.root, format!("{}:\\", s.drive)));
+    parts.reverse();
+    parts
 }
 
 /// Mapa em retângulos: fatias alternadas pelo lado maior, com proporção boa.
@@ -318,15 +338,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         None => "Mostra o que ocupa espaço em cada disco.".to_string(),
     };
-    header(ui, a, "Espaço em disco", &sub);
+    header_room(ui, a, "Espaço em disco", &sub, 304.0);
 
     let drives = mft::drives();
     let opts: Vec<String> = drives.iter().map(|d| format!("Disco {d}:")).collect();
-    let sel = rect(a.right() - 300.0, 28.0, 150.0, 40.0);
+    let sel = rect(a.right() - 294.0, 26.0, 144.0, 38.0);
     let running = app.scan_progress.running.load(Ordering::Relaxed);
     let deleting = app.scan_del.running.load(Ordering::Acquire);
     let label = if running { "Analisando…" } else { "Analisar" };
-    if ui.button_prism("scan", rect(a.right() - 142.0, 28.0, 114.0, 40.0), label, !running && !deleting) {
+    if ui.button_prism("scan", rect(a.right() - 140.0, 26.0, 112.0, 38.0), label, !running && !deleting) {
         if let Some(d) = drives.get(app.scan_drive) {
             *app.scan.lock().unwrap_or_else(|e| e.into_inner()) = None;
             app.scan_at = None;
@@ -336,8 +356,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     let x = a.x + 28.0;
-    let top = 88.0;
-    let h = a.h - top - 20.0;
+    let top = 86.0;
+    let h = (a.h - top - 20.0).max(200.0);
     let guard = app.scan.clone();
     let lock = guard.lock().unwrap_or_else(|e| e.into_inner());
     // A pasta pedida pelo menu do Explorer espera a análise terminar.
@@ -360,15 +380,28 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             } else {
                 "Escolha um disco e clique em Analisar.".to_string()
             };
-            ui.c.text(rect(r.x, r.y + r.h / 2.0 - 34.0, r.w, 24.0), &msg, 15.0, TEXT2, Align::Center, Weight::Regular);
+            ui.c.text(rect(r.x + 20.0, r.y + r.h / 2.0 - 38.0, r.w - 40.0, 24.0), &msg, 15.0, TEXT2, Align::Center, Weight::Semibold);
             if running && total > 0 {
-                let b = rect(r.x + r.w / 2.0 - 180.0, r.y + r.h / 2.0, 360.0, 8.0);
-                ui.c.round(b, 4.0, BG);
-                ui.c.round_line(b, 4.0, BORDER, 1.0);
-                let fw = ((b.w - 2.0) * (done as f32 / total as f32).clamp(0.0, 1.0)).max(0.0);
-                if fw > 1.0 {
-                    ui.c.round_grad_h(rect(b.x + 1.0, b.y + 1.0, fw, b.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
-                }
+                let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                let bw = 360.0f32.min(r.w - 64.0);
+                ui.progress_bar(rect(r.x + (r.w - bw) / 2.0, r.y + r.h / 2.0 - 4.0, bw, 8.0), frac, ACCENT);
+                ui.c.text_raw(
+                    rect(r.x + 20.0, r.y + r.h / 2.0 + 14.0, r.w - 40.0, 18.0),
+                    &format!("{:.0}% {}", frac * 100.0, crate::i18n::tr("concluído")),
+                    12.0,
+                    MUTED,
+                    Align::Center,
+                    Weight::Regular,
+                );
+            } else if !running {
+                ui.c.text(
+                    rect(r.x + 20.0, r.y + r.h / 2.0 - 8.0, r.w - 40.0, 20.0),
+                    "Em discos NTFS com permissão, o Prisma lê a tabela MFT em poucos segundos.",
+                    12.5,
+                    MUTED,
+                    Align::Center,
+                    Weight::Regular,
+                );
             }
         }
         Some(s) => draw_result(ui, app, s, rect(x, top, a.w - 56.0, h)),
@@ -429,8 +462,35 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         }
         cur = s.nodes[cur as usize].parent;
     }
-    let lw = (area.w * 0.46).floor();
-    let l = rect(area.x, area.y, lw, area.h);
+
+    // Faixa superior de KPIs de espaço em disco
+    let kpi_h = 72.0;
+    let kw = (area.w - 36.0) / 4.0;
+    let cur_size = s.nodes[cur as usize].size;
+    let root_size = s.nodes[s.root as usize].size.max(1);
+    let cur_label = if cur == s.root { format!("{}:\\", s.drive) } else { s.name(cur).to_string() };
+    let top_kid = s.children(cur).iter().copied().find(|k| s.exists(*k));
+    let (big_val, big_sub) = match top_kid {
+        Some(k) => (fmt_size(s.nodes[k as usize].size), s.name(k).to_string()),
+        None => ("—".into(), String::new()),
+    };
+    let (ty_val, ty_sub) = match s.types.first() {
+        Some(ty) => (type_name(&ty.ext), format!("{} · {}", fmt_size(ty.size), s.types.len())),
+        None => ("—".into(), String::new()),
+    };
+    let kpis = [
+        ("Pasta atual", fmt_size(cur_size), cur_label, ACCENT),
+        ("Total analisado", fmt_size(root_size), format!("{} {}", s.files, crate::i18n::tr("arquivos")), ACCENT),
+        ("Maior item aqui", big_val, big_sub, WARN),
+        ("Principal tipo", ty_val, ty_sub, OK),
+    ];
+    for (i, (lbl, val, sub, col)) in kpis.iter().enumerate() {
+        ui.kpi_card(rect(area.x + i as f32 * (kw + 12.0), area.y, kw, kpi_h), lbl, val, sub, *col);
+    }
+
+    let body = rect(area.x, area.y + kpi_h + 12.0, area.w, (area.h - kpi_h - 12.0).max(200.0));
+    let lw = (body.w * 0.47).floor();
+    let l = rect(body.x, body.y, lw, body.h);
     ui.card(l);
     let mut next = None;
     let path = s.path(cur);
@@ -447,35 +507,85 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
     tabs.extend(app.scan_type.as_ref().map(|t| type_name(&t.0)));
     let tabs: Vec<&str> = tabs.iter().map(|t| t.as_str()).collect();
     let mut tab = app.scan_tab as usize;
-    if ui.segment("scan-tab", l.x + 12.0, l.y + 10.0, 36.0, &tabs, &mut tab) {
+    if ui.segment("scan-tab", l.x + 12.0, l.y + 10.0, 32.0, &tabs, &mut tab) {
         app.scan_tab = tab as u8;
         ui.reset_scroll("tree");
     }
-    let foot = 104.0;
-    let list = rect(l.x + 8.0, l.y + 94.0, l.w - 16.0, l.h - 102.0 - foot);
+
+    let foot = 96.0;
+    let list = rect(l.x + 8.0, l.y + 88.0, l.w - 16.0, (l.h - 96.0 - foot).max(60.0));
     let mut sel = app.scan_sel.filter(|i| (*i as usize) < s.nodes.len() && s.exists(*i));
 
     if app.scan_tab == 0 {
-        if ui.button_ex("up", rect(l.x + 12.0, l.y + 52.0, 44.0, 34.0), "←", false, cur != s.root) {
+        let up_r = rect(l.x + 12.0, l.y + 50.0, 36.0, 30.0);
+        if ui.button_ex("up", up_r, "←", false, cur != s.root) {
             next = Some(s.nodes[cur as usize].parent);
         }
-        ui.c.text(rect(l.x + 64.0, l.y + 52.0, l.w - 196.0, 34.0), &path, 13.0, TEXT2, Align::Left, Weight::Regular);
         // Lê de novo só esta pasta: a diferença de tamanho sobe até a raiz.
         let busy = app.scan_progress.running.load(Ordering::Relaxed) || app.scan_del.running.load(Ordering::Acquire);
-        if ui.button_ex("scan-re", rect(l.right() - 124.0, l.y + 52.0, 112.0, 34.0), if busy { "Atualizando…" } else { "Atualizar" }, false, !busy) {
+        let re_w = 96.0;
+        if ui.button_ex("scan-re", rect(l.right() - 12.0 - re_w, l.y + 50.0, re_w, 30.0), if busy { "Atualizando…" } else { "Atualizar" }, false, !busy) {
             mft::refresh(path.clone(), cur, app.scan_progress.clone(), app.scan.clone());
         }
+        // Breadcrumb clicável da raiz até a pasta aberta
+        let chain = breadcrumb_chain(s, cur);
+        let bc_x0 = up_r.right() + 8.0;
+        let bc_max = l.right() - 12.0 - re_w - 8.0;
+        let mut bx = bc_x0;
+        let shown_chain: Vec<(Option<u32>, String)> = if chain.len() > 3 {
+            vec![
+                (Some(chain[0].0), chain[0].1.clone()),
+                (None, "…".into()),
+                (Some(chain[chain.len() - 2].0), chain[chain.len() - 2].1.clone()),
+                (Some(chain[chain.len() - 1].0), chain[chain.len() - 1].1.clone()),
+            ]
+        } else {
+            chain.into_iter().map(|(id, n)| (Some(id), n)).collect()
+        };
+        let last_idx = shown_chain.len().saturating_sub(1);
+        for (idx, (node_id, seg)) in shown_chain.iter().enumerate() {
+            if bx >= bc_max - 16.0 {
+                break;
+            }
+            if idx > 0 {
+                ui.c.text_raw(rect(bx, l.y + 50.0, 12.0, 30.0), "›", 12.5, MUTED, Align::Center, Weight::Regular);
+                bx += 12.0;
+            }
+            let avail = (bc_max - bx).max(0.0);
+            let is_last = idx == last_idx;
+            let need = (measure_raw(seg, 12.5, if is_last { Weight::Semibold } else { Weight::Regular }) + 10.0).min(avail);
+            let sr = rect(bx, l.y + 52.0, need, 26.0);
+            let hov = node_id.is_some() && !is_last && ui.is_hover(sr);
+            if hov {
+                ui.c.round(sr, 5.0, CARD2);
+            }
+            let col = if is_last { TEXT } else if hov { ACCENT } else { TEXT2 };
+            ui.c.text_fit_raw(sr.inset_xy(3.0, 0.0), seg, 12.5, col, Align::Left, if is_last { Weight::Semibold } else { Weight::Regular });
+            if let Some(id) = *node_id {
+                if !is_last && ui.hit(&format!("bc-{id}"), sr) {
+                    next = Some(id);
+                }
+            }
+            bx += need;
+        }
+    } else if app.scan_tab == 1 {
+        let t = format!("Os {} maiores arquivos do disco", s.largest.len());
+        ui.c.text_fit_raw(rect(l.x + 14.0, l.y + 50.0, l.w - 28.0, 30.0), &t, 12.5, TEXT2, Align::Left, Weight::Regular);
     } else {
-        let t = if app.scan_tab == 1 {
-            format!("Os {} maiores arquivos do disco", s.largest.len())
-        } else if app.scan_pick.is_empty() {
+        let has_pick = !app.scan_pick.is_empty();
+        let clr_w = if has_pick { 72.0 } else { 0.0 };
+        let t = if !has_pick {
             let n = app.scan_type.as_ref().map_or(0, |t| t.2.len());
             format!("{n} arquivos, do maior para o menor. Ctrl e Shift escolhem vários.")
         } else {
             let size: u64 = app.scan_pick.iter().map(|i| s.nodes[*i as usize].size).sum();
             format!("{} escolhidos, {}", app.scan_pick.len(), fmt_size(size))
         };
-        ui.c.text(rect(l.x + 16.0, l.y + 52.0, l.w - 32.0, 34.0), &t, 13.0, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(l.x + 14.0, l.y + 50.0, (l.w - 28.0 - clr_w).max(80.0), 30.0), &t, 12.5, TEXT2, Align::Left, Weight::Regular);
+        if has_pick && ui.button("an-clr-pick", rect(l.right() - 12.0 - 66.0, l.y + 52.0, 66.0, 26.0), "Limpar", false) {
+            app.scan_pick.clear();
+            app.scan_anchor = 0;
+        }
     }
 
     let total = s.nodes[cur as usize].size.max(1);
@@ -498,9 +608,11 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
             format!("{} {del_done}/{del_total}…", crate::i18n::tr("Apagando"))
         }
     });
+
     ui.begin_rows("tree", list, kids.len() as f32 * 40.0);
     let first = (ui.scroll_y() / 40.0) as usize;
     let last = first + (list.h / 40.0) as usize + 2;
+    let mut open_ctx = false;
     for (row, &k) in kids.iter().enumerate().take(last).skip(first) {
         let n = &s.nodes[k as usize];
         let y = list.y + row as f32 * 40.0;
@@ -513,54 +625,85 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
             ui.c.round(r, 8.0, CARD2);
             ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
         }
-        let go = rect(r.right() - 34.0, y + 4.0, 28.0, 28.0);
+
+        let go = rect(r.right() - 32.0, y + 5.0, 26.0, 26.0);
         let mut entered = false;
         if n.is_dir() {
-            ui.c.icon(go.x + 5.0, go.y + 5.0, 18.0, &[&[(9., 5.), (16., 12.), (9., 19.)]], if ui.is_hover(go) { ACCENT } else { MUTED });
+            if ui.is_hover(go) {
+                ui.c.round(go, 5.0, BORDER);
+            }
+            ui.c.icon(go.x + 4.0, go.y + 4.0, 18.0, &[&[(9., 5.), (16., 12.), (9., 19.)]], if ui.is_hover(go) { ACCENT } else { MUTED });
             if ui.hit(&format!("g{k}"), go) {
                 next = Some(k);
                 entered = true;
             }
+        } else if typed {
+            let hov = ui.is_hover(go);
+            if hov || is_sel {
+                ui.c.round(go, 5.0, if hov { BORDER } else { CARD });
+                ui.c.round_line(go, 5.0, if hov { BORDER2 } else { LINE }, 1.0);
+            }
+            ui.c.text_raw(go, "⋯", 13.0, if hov { TEXT } else { MUTED }, Align::Center, Weight::Semibold);
+            if ui.hit(&format!("ctx{k}"), go) {
+                if !app.scan_pick.contains(&k) {
+                    (app.scan_pick, app.scan_anchor) = (vec![k], row);
+                }
+                open_ctx = true;
+                entered = true;
+            }
         }
+
         if typed {
-            if ui.hit(&format!("n{k}"), r) {
+            // Checkbox de seleção em lote na aba por extensão
+            let bx = rect(r.x + 10.0, y + 11.0, 16.0, 16.0);
+            if is_sel {
+                ui.c.round(bx, 4.0, ACCENT);
+                ui.c.icon(bx.x, bx.y, 16.0, &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]], ON_ACCENT);
+            } else {
+                ui.c.round(bx, 4.0, BG);
+                ui.c.round_line(bx, 4.0, BORDER2, 1.1);
+            }
+            if !entered && ui.hit(&format!("n{k}"), rect(r.x, r.y, r.w - 36.0, r.h)) {
                 pick(app, &kids, row);
             }
             if ui.right_hit(r) {
                 if !app.scan_pick.contains(&k) {
                     (app.scan_pick, app.scan_anchor) = (vec![k], row);
                 }
-                ui.menu("scan-file", &[("Abrir no Explorador", true), ("Excluir para sempre", !deleting)]);
+                open_ctx = true;
             }
-        } else if !entered && ui.hit(&format!("n{k}"), rect(r.x, r.y, r.w - 40.0, r.h)) {
+        } else if !entered && ui.hit(&format!("n{k}"), rect(r.x, r.y, r.w - 36.0, r.h)) {
             sel = Some(k);
         }
+
         let name = s.name(k);
+        let item_path = s.path(k);
+        let is_prot = if typed { mft::system_file(&item_path) } else { mft::protected(&item_path) };
         let color = if n.is_dir() { ACCENT } else { TEXT };
-        ui.c.text(rect(r.x + 10.0, y + 2.0, r.w - 150.0, 22.0), name, 14.0, color, Align::Left, Weight::Regular);
-        ui.c.text(rect(r.right() - 138.0, y + 2.0, 96.0, 22.0), &fmt_size(n.size), 13.0, TEXT, Align::Right, Weight::Regular);
+        let tx = if typed { r.x + 34.0 } else { r.x + 10.0 };
+        let size_x = r.right() - 122.0;
+        let prot_w = if is_prot { (measure("Sistema", 11.5, Weight::Semibold, None).0 + 22.0).max(52.0) } else { 0.0 };
+        let name_max_w = (size_x - tx - prot_w - 6.0).max(40.0);
+        ui.c.text_fit_raw(rect(tx, y + 2.0, name_max_w, 20.0), name, 13.5, color, Align::Left, if is_sel { Weight::Semibold } else { Weight::Regular });
+        if is_prot {
+            let nw = measure_raw(name, 13.5, if is_sel { Weight::Semibold } else { Weight::Regular }).min(name_max_w);
+            ui.badge(tx + nw + 6.0, y + 3.0, 18.0, "Sistema", WARN);
+        }
+        ui.c.text_fit_raw(rect(size_x, y + 2.0, 84.0, 20.0), &fmt_size(n.size), 12.5, TEXT, Align::Right, Weight::Semibold);
         if typed {
-            ui.c.text(rect(r.x + 10.0, y + 22.0, r.w - 20.0, 16.0), &s.path(n.parent), 11.0, MUTED, Align::Left, Weight::Regular);
+            ui.c.text_fit_raw(rect(tx, y + 21.0, (r.right() - tx - 38.0).max(40.0), 15.0), &s.path(n.parent), 11.0, MUTED, Align::Left, Weight::Regular);
             continue;
         }
         let frac = (n.size as f32 / if app.scan_tab == 0 { total as f32 } else { big as f32 }).clamp(0.0, 1.0);
-        let bar = r.w - 60.0;
-        let br = rect(r.x + 10.0, y + 28.0, bar, 4.0);
-        ui.c.round(br, 2.0, BG);
-        let fw = bar * frac;
-        if fw > 1.0 {
-            let (c0, c1) = if frac >= 0.55 {
-                (REC.lerp(WHITE, 0.10), REC.lerp(BG, 0.18))
-            } else if frac >= 0.25 {
-                (WARN.lerp(WHITE, 0.10), WARN.lerp(BG, 0.18))
-            } else {
-                (ACCENT_LIGHT, ACCENT_DEEP)
-            };
-            ui.c.round_grad_h(rect(br.x, br.y, fw, br.h), 2.0f32.min(fw / 2.0), &[(0.0, c0), (1.0, c1)]);
-        }
+        let bar_col = if frac >= 0.55 { REC } else if frac >= 0.25 { WARN } else { ACCENT };
+        ui.progress_bar(rect(tx, y + 27.0, (r.right() - tx - 40.0).max(40.0), 4.0), frac, bar_col);
     }
     ui.end_scroll();
     app.scan_sel = sel;
+
+    if open_ctx {
+        ui.menu("scan-file", &[("Abrir no Explorador", true), ("Excluir para sempre", !deleting)]);
+    }
     match ui.menu_pick("scan-file") {
         Some(0) => {
             if let Some(f) = app.scan_pick.first() {
@@ -571,42 +714,51 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         None => {}
     }
 
-    // Ações sobre o item escolhido; sem escolha, valem para a pasta aberta.
-    let f = rect(l.x + 12.0, l.bottom() - foot, l.w - 24.0, foot - 10.0);
+    // Rodapé de ações reais: Abrir no Explorador, Copiar caminho e Apagar/Excluir para sempre
+    let f = rect(l.x + 12.0, l.bottom() - foot, l.w - 24.0, foot - 8.0);
     let draw_del_bar = |ui: &Ui| {
         if deleting && del_total > 0 {
-            let b = rect(f.x, f.y + 34.0, f.w, 5.0);
-            ui.c.round(b, 2.5, BG);
-            let fw = b.w * (del_done as f32 / del_total as f32).clamp(0.0, 1.0);
-            if fw > 1.0 {
-                ui.c.round_grad_h(rect(b.x, b.y, fw, b.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
-            }
+            ui.progress_bar(rect(f.x, f.y + 30.0, f.w, 5.0), del_done as f32 / del_total as f32, ACCENT);
         }
     };
+    ui.c.line(f.x, f.y, f.right(), f.y, LINE, 1.0);
+    let copy_w = 76.0;
+    let rem_w = (f.w - copy_w - 16.0).max(160.0);
+    let exp_w = (rem_w * 0.52).floor();
+    let del_w = rem_w - exp_w;
+    let btn_y = f.y + 40.0;
+    let btn_h = 38.0;
+
     if typed {
-        ui.c.line(f.x, f.y, f.right(), f.y, LINE, 1.0);
         let first = app.scan_pick.first().map(|i| s.path(*i));
         let tp = del_status.clone().or_else(|| first.clone()).unwrap_or_else(|| "Clique num arquivo para escolher; o botão direito abre o menu.".to_string());
-        ui.c.text(rect(f.x, f.y + 6.0, f.w, 28.0), &tp, 12.0, if deleting { ACCENT } else { TEXT2 }, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(f.x, f.y + 6.0, f.w, 22.0), &tp, 12.0, if deleting { ACCENT } else { TEXT2 }, Align::Left, Weight::Regular);
         draw_del_bar(ui);
-        let bw = (f.w - 8.0) / 2.0;
-        if ui.button_ex("exp-f", rect(f.x, f.y + 42.0, bw, 44.0), "Abrir no Explorador", false, first.is_some()) {
+        if ui.button_ex("exp-f", rect(f.x, btn_y, exp_w, btn_h), "Abrir no Explorador", false, first.is_some()) {
             open_in_explorer(first.as_deref().unwrap_or_default(), true);
         }
+        if ui.button_ex("cpy-f", rect(f.x + exp_w + 8.0, btn_y, copy_w, btn_h), "Copiar", false, first.is_some()) {
+            if let Some(p) = first.as_deref() {
+                if crate::capture::copy_text(app.hub, p) {
+                    app.toast.info("Caminho copiado");
+                }
+            }
+        }
         let del_label = if deleting { "Apagando…" } else { "Excluir para sempre" };
-        if ui.button_ex("del-f", rect(f.x + bw + 8.0, f.y + 42.0, bw, 44.0), del_label, false, first.is_some() && !deleting) {
+        if ui.button_tone("del-f", rect(f.x + exp_w + copy_w + 16.0, btn_y, del_w, btn_h), del_label, REC, first.is_some() && !deleting) {
             ask_purge(ui, app, s);
         }
     } else {
         let target = sel.unwrap_or(cur);
         let tp = s.path(target);
-        ui.c.line(f.x, f.y, f.right(), f.y, LINE, 1.0);
         let line_text = del_status.as_deref().unwrap_or(&tp);
-        ui.c.text(rect(f.x, f.y + 6.0, f.w, 28.0), line_text, 12.0, if deleting { ACCENT } else { TEXT2 }, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(f.x, f.y + 6.0, f.w, 22.0), line_text, 12.0, if deleting { ACCENT } else { TEXT2 }, Align::Left, Weight::Regular);
         draw_del_bar(ui);
-        let bw = (f.w - 8.0) / 2.0;
-        if ui.button("exp", rect(f.x, f.y + 42.0, bw, 44.0), "Abrir no Explorador", false) {
+        if ui.button("exp", rect(f.x, btn_y, exp_w, btn_h), "Abrir no Explorador", false) {
             open_in_explorer(&tp, target != s.root);
+        }
+        if ui.button("cpy", rect(f.x + exp_w + 8.0, btn_y, copy_w, btn_h), "Copiar", false) && crate::capture::copy_text(app.hub, &tp) {
+            app.toast.info("Caminho copiado");
         }
         let can = app.elevated && sel.is_some() && !mft::protected(&tp) && !deleting;
         let label = if deleting {
@@ -616,7 +768,7 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         } else {
             "Apagar pede admin"
         };
-        if ui.button_ex("del", rect(f.x + bw + 8.0, f.y + 42.0, bw, 44.0), label, false, can) {
+        if ui.button_tone("del", rect(f.x + exp_w + copy_w + 16.0, btn_y, del_w, btn_h), label, REC, can) {
             ui.ask("scan-del", "Enviar para a Lixeira?", &tp);
         }
     }
@@ -627,64 +779,71 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         app.scan_delete = sel;
     }
 
+    // Painel direito: Treemap tonal (obsidiana/azul, sem arco-íris) + Tipos de arquivo
     let rx = l.right() + 12.0;
-    let rw = area.right() - rx;
-    let mh = (area.h * 0.58).floor();
-    let m = rect(rx, area.y, rw, mh);
+    let rw = (body.right() - rx).max(200.0);
+    let mh = (body.h * 0.56).floor();
+    let m = rect(rx, body.y, rw, mh);
     ui.card(m);
+    let tm_box = m.inset(10.0);
+    ui.c.round(tm_box, 7.0, BG);
     let shown = s.children(cur);
     let items: Vec<(u32, f64)> = shown.iter().filter(|k| s.exists(**k)).take(200).map(|k| (*k, s.nodes[*k as usize].size as f64)).filter(|i| i.1 > 0.0).collect();
     let mut cells = Vec::with_capacity(items.len());
-    squarify(&items, m.inset(10.0), &mut cells);
+    squarify(&items, tm_box.inset(2.0), &mut cells);
     for (id, c) in &cells {
         let name = s.name(*id);
         let color = tint(name);
         let hover = ui.is_hover(*c);
-        let r = c.inset(1.0);
-        ui.c.round(r, 4.0, if hover { color } else { color.alpha(0.84) });
-        if hover {
-            ui.c.round_line(r, 4.0, WHITE.alpha(0.45), 1.0);
-        }
+        let is_dir = s.nodes[*id as usize].is_dir();
+        let r = c.inset(1.5);
+        ui.c.round(r, 5.0, if hover { color.lerp(ACCENT, 0.22) } else { color });
+        ui.c.round_line(r, 5.0, if hover { ACCENT.alpha(0.8) } else { WHITE.alpha(0.14) }, 1.0);
         if r.w > 54.0 && r.h > 22.0 {
-            ui.c.text(rect(r.x + 6.0, r.y + 3.0, r.w - 10.0, 18.0), name, 12.0, WHITE, Align::Left, Weight::Regular);
-            if r.h > 42.0 {
-                ui.c.text(rect(r.x + 6.0, r.y + 21.0, r.w - 10.0, 16.0), &fmt_size(s.nodes[*id as usize].size), 11.0, WHITE.alpha(0.85), Align::Left, Weight::Regular);
+            ui.c.text_fit_raw(rect(r.x + 6.0, r.y + 3.0, r.w - 10.0, 18.0), name, 12.0, TEXT, Align::Left, Weight::Semibold);
+            if r.h > 40.0 {
+                ui.c.text_fit_raw(rect(r.x + 6.0, r.y + 20.0, r.w - 10.0, 15.0), &fmt_size(s.nodes[*id as usize].size), 11.0, TEXT.alpha(0.82), Align::Left, Weight::Regular);
             }
         }
-        if s.nodes[*id as usize].is_dir() && ui.hit(&format!("c{id}"), *c) {
+        if is_dir && ui.hit(&format!("c{id}"), *c) {
             next = Some(*id);
         }
     }
 
-    let t = rect(rx, m.bottom() + 12.0, rw, area.h - mh - 12.0);
+    let t = rect(rx, m.bottom() + 12.0, rw, (body.h - mh - 12.0).max(100.0));
     ui.card(t);
-    ui.title(rect(t.x + 16.0, t.y + 10.0, 200.0, 22.0), "Tipos de arquivo");
-    let list = rect(t.x + 8.0, t.y + 38.0, t.w - 16.0, t.h - 44.0);
+    ui.title(rect(t.x + 14.0, t.y + 10.0, t.w - 28.0, 22.0), "Tipos de arquivo");
+    let list = rect(t.x + 8.0, t.y + 36.0, t.w - 16.0, (t.h - 44.0).max(40.0));
     let vol = s.nodes[s.root as usize].size.max(1);
     ui.begin_scroll("types", list, s.types.len() as f32 * 30.0);
     let mut open = None;
     for (i, ty) in s.types.iter().enumerate() {
         let y = list.y + i as f32 * 30.0;
-        let row = rect(list.x, y, list.w, 30.0);
+        let row = rect(list.x, y, list.w, 28.0);
         if typed && app.scan_type.as_ref().is_some_and(|t| t.0 == ty.ext) {
-            ui.c.round(row, 8.0, CARD2);
-            ui.c.round_line(row, 8.0, ACCENT.alpha(0.38), 1.0);
+            ui.c.round(row, 7.0, CARD2);
+            ui.c.round_line(row, 7.0, ACCENT.alpha(0.38), 1.0);
         } else if ui.is_hover(row) {
-            ui.c.round(row, 8.0, CARD2);
-            ui.c.round_line(row, 8.0, BORDER2.alpha(0.6), 1.0);
+            ui.c.round(row, 7.0, CARD2);
+            ui.c.round_line(row, 7.0, BORDER2.alpha(0.6), 1.0);
         }
         // Clique no tipo: lista os arquivos dele, do maior para o menor.
         if ui.hit(&format!("ty{i}"), row) {
             open = Some(ty.ext.clone());
         }
         let name = type_name(&ty.ext);
-        ui.c.round(rect(list.x + 8.0, y + 9.0, 12.0, 12.0), 3.0, tint(&ty.ext));
-        ui.c.text(rect(list.x + 28.0, y, 130.0, 30.0), &name, 13.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.round(rect(row.x + 8.0, row.y + 8.0, 11.0, 11.0), 3.0, tint(&ty.ext));
+        let ext_w = 104.0f32.min(row.w * 0.28);
+        let pct_w = 54.0;
+        let sz_w = 72.0;
+        ui.c.text_fit_raw(rect(row.x + 26.0, row.y, ext_w, row.h), &name, 13.0, TEXT, Align::Left, Weight::Semibold);
+        let info_x = row.x + 26.0 + ext_w + 6.0;
+        let info_w = (row.right() - pct_w - sz_w - 18.0 - info_x).max(20.0);
         let info = format!("{} arquivos", ty.files);
-        ui.c.text(rect(list.x + 150.0, y, list.w - 330.0, 30.0), &info, 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(info_x, row.y, info_w, row.h), &info, 12.0, MUTED, Align::Left, Weight::Regular);
         let pct = format!("{:.1}%", ty.size as f32 / vol as f32 * 100.0).replace('.', crate::i18n::comma());
-        ui.c.text(rect(list.right() - 176.0, y, 74.0, 30.0), &fmt_size(ty.size), 13.0, TEXT, Align::Right, Weight::Regular);
-        ui.c.text(rect(list.right() - 92.0, y, 84.0, 30.0), &pct, 12.0, MUTED, Align::Right, Weight::Regular);
+        ui.c.text_fit_raw(rect(row.right() - pct_w - sz_w - 12.0, row.y, sz_w, row.h), &fmt_size(ty.size), 12.5, TEXT, Align::Right, Weight::Semibold);
+        ui.c.text_fit_raw(rect(row.right() - pct_w - 6.0, row.y, pct_w, row.h), &pct, 12.0, MUTED, Align::Right, Weight::Regular);
     }
     ui.end_scroll();
     if let Some(e) = open {
@@ -768,6 +927,26 @@ mod tests {
         assert_eq!(sel, None);
         assert_eq!(pick, vec![id3]);
         assert_eq!(anchor, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breadcrumb_chain_walks_nested_folders_from_root() {
+        let dir = std::env::temp_dir().join(format!("prisma-analyze-bc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("Jogos").join("Recomp");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("dados.bin"), vec![0u8; 64]).unwrap();
+
+        let scan = mft::scan_dir_for_test(&dir);
+        let jogos = scan.children(scan.root).iter().copied().find(|&id| scan.name(id) == "Jogos").unwrap();
+        let recomp = scan.children(jogos).iter().copied().find(|&id| scan.name(id) == "Recomp").unwrap();
+        let chain = breadcrumb_chain(&scan, recomp);
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0].0, scan.root);
+        assert_eq!(chain[1], (jogos, "Jogos".to_string()));
+        assert_eq!(chain[2], (recomp, "Recomp".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
