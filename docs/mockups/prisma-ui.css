@@ -1130,3 +1130,202 @@ body {
   transition: opacity 0.16s;
 }
 .toast-pop.show { opacity: 1; }
+
+/* ==================== COMPONENTES ADICIONAIS (LOTES 2–5) ==================== */
+.batch-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  flex: none;
+}
+.batch-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text2);
+  font: 600 11.5px/1 var(--font);
+  padding: 5px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.batch-tab:hover { color: var(--text); background: var(--card); }
+.batch-tab.active { background: var(--card2); color: var(--accent); border-color: var(--accent-bd); }
+.batch-tab.done { color: var(--ok); }
+
+/* Abas internas da página (1:1 com ui.tabs / ui.segment — sublinhado azul tonal único) */
+.tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  flex: none;
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.tab-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text2);
+  font: 500 13px/1 var(--font);
+  padding: 7px 13px;
+  border-radius: 8px;
+  cursor: pointer;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tab-btn:hover { background: var(--card); color: var(--text); }
+.tab-btn.active {
+  background: var(--card2);
+  border-color: var(--border2);
+  color: var(--text);
+  font-weight: 600;
+}
+.tab-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--accent-light), var(--accent-deep));
+}
+
+/* Slider tonal azul único (1:1 com ui.slider) */
+.slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.slider-val { font-weight: 600; color: var(--accent); font-size: 12.5px; }
+input[type="range"].p-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--line);
+  outline: none;
+  cursor: pointer;
+}
+input[type="range"].p-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg);
+  cursor: pointer;
+}
+
+/* Campo de atalho (hotkey) */
+.hotkey-box {
+  height: 34px;
+  min-width: 140px;
+  padding: 0 11px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font: 600 12.5px/34px var(--font);
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+}
+.hotkey-box:hover { border-color: var(--accent-bd); }
+.hotkey-box.rec { border-color: var(--accent); color: var(--accent); }
+
+/* Layouts reutilizáveis 2 colunas / mestre-detalhe / linhas chave-valor */
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; align-items: start; }
+.master-detail { display: grid; grid-template-columns: 310px 1fr; gap: 14px; flex: 1; min-height: 0; }
+.pane-scroll { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.pane-body { flex: 1; min-height: 0; overflow-y: auto; padding-right: 4px; }
+.pane-body::-webkit-scrollbar { width: 6px; }
+.pane-body::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
+
+.list-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  margin-bottom: 4px;
+}
+.list-item:hover { background: var(--card2); border-color: var(--border); }
+.list-item.active {
+  background: linear-gradient(90deg, rgba(114, 198, 255, 0.13), rgba(78, 167, 236, 0.03));
+  border-color: var(--accent-bd);
+}
+
+.kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid rgba(37, 44, 59, 0.55);
+  font-size: 13px;
+}
+.kv-row:last-child { border-bottom: 0; }
+.kv-k { color: var(--text2); }
+.kv-v { color: var(--text); font-weight: 500; text-align: right; }
+
+.code-line {
+  font: 12px/1.4 Consolas, "Cascadia Code", monospace;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 11px;
+  color: var(--text2);
+  word-break: break-all;
+}
+
+.bar-track {
+  height: 7px;
+  border-radius: 99px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent-light), var(--accent-deep));
+}
+.bar-fill.ok { background: linear-gradient(90deg, #6ef0b2, #38b87a); }
+.bar-fill.warn { background: linear-gradient(90deg, #ffc485, #d98e43); }
+.bar-fill.rec { background: linear-gradient(90deg, #ff8282, #d44646); }
+
+@media (max-width: 1220px) {
+  .grid-2, .master-detail { grid-template-columns: 1fr; }
+  .grid-3 { grid-template-columns: 1fr 1fr; }
+}
+

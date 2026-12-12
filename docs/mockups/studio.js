@@ -84,14 +84,14 @@
     {
       name: 'Jogos e tela',
       items: [
-        { page: 'Games', label: 'Jogos', ico: 'lib', kw: 'framepacing engine unreal ue4 ue5 unity dxvk gplasync cpusets', sub: 'Os ajustes de cada jogo num lugar só: medidor, HDR, som, controle, shader e driver.' },
-        { page: 'Meter', label: 'Medidor', ico: 'meter', kw: 'framepacing fps stutter engasgo radar reflex swapchain limitador', sub: 'Leitor de performance, limitador de FPS e HDR automático por jogo.' },
-        { page: 'Fullscreen', label: 'Fullscreenizer', ico: 'win', sub: 'Deixa a janela em foco em tela cheia sem bordas.' },
-        { page: 'Hdr', label: 'HDR', ico: 'hdr', sub: 'O que a tela, o perfil e o Windows informam, e a calibração própria.' },
-        { page: 'Nvidia', label: 'Driver NVIDIA', ico: 'gpu', kw: 'vrr lfc oled flicker shader cache drs gsync', sub: 'Ajustes do driver da NVIDIA para cada jogo.' },
-        { page: 'Capture', label: 'Captura', ico: 'cap', sub: 'Fotos, gravação da tela e replay dos últimos segundos.' },
-        { page: 'Share', label: 'Compartilhar tela', ico: 'share', sub: 'Acesso remoto e co-op pela internet, sem conta.' },
-        { page: 'Shaders', label: 'Shaders', ico: 'shader', kw: 'crt scanline slangp retroarch filtro', sub: 'Filtros do RetroArch por cima de qualquer jogo.' },
+        { page: 'Games', label: 'Jogos', ico: 'lib', screenId: 'games', kw: 'framepacing engine unreal ue4 ue5 unity dxvk gplasync cpusets', sub: 'Os ajustes de cada jogo num lugar só: medidor, HDR, som, controle, shader e driver.' },
+        { page: 'Meter', label: 'Medidor', ico: 'meter', screenId: 'meter', kw: 'framepacing fps stutter engasgo radar reflex swapchain limitador', sub: 'Leitor de performance, limitador de FPS e HDR automático por jogo.' },
+        { page: 'Fullscreen', label: 'Fullscreenizer', ico: 'win', screenId: 'fullscreen', sub: 'Deixa a janela em foco em tela cheia sem bordas.' },
+        { page: 'Hdr', label: 'HDR', ico: 'hdr', screenId: 'hdr', sub: 'O que a tela, o perfil e o Windows informam, e a calibração própria.' },
+        { page: 'Nvidia', label: 'Driver NVIDIA', ico: 'gpu', screenId: 'nvidia', kw: 'vrr lfc oled flicker shader cache drs gsync', sub: 'Ajustes do driver da NVIDIA para cada jogo.' },
+        { page: 'Capture', label: 'Captura', ico: 'cap', screenId: 'capture', sub: 'Fotos, gravação da tela e replay dos últimos segundos.' },
+        { page: 'Share', label: 'Compartilhar tela', ico: 'share', screenId: 'share', sub: 'Acesso remoto e co-op pela internet, sem conta.' },
+        { page: 'Shaders', label: 'Shaders', ico: 'shader', screenId: 'shaders', kw: 'crt scanline slangp retroarch filtro', sub: 'Filtros do RetroArch por cima de qualquer jogo.' },
       ],
     },
     {
@@ -113,32 +113,57 @@
   ];
 
   const batch = window.PRISMA_BATCH1;
-  const screens = batch.screens;
+  const BATCHES = [
+    { id: 'b1', name: 'Lote 1', fullName: 'Lote 1 · Núcleo & Energia', preApproved: true, screens: batch.screens },
+  ];
+  const b2Screens = [
+    ...(window.PRISMA_BATCH2A?.screens || []),
+    ...(window.PRISMA_BATCH2B?.screens || []),
+  ];
+  if (b2Screens.length) {
+    BATCHES.push({ id: 'b2', name: 'Lote 2 · Jogos e tela', fullName: 'Lote 2 · Jogos e tela', screens: b2Screens });
+  }
+  const allScreens = BATCHES.flatMap((b) => b.screens);
+  const batchOfScreen = (id) => BATCHES.find((b) => b.screens.some((s) => s.id === id)) || BATCHES[BATCHES.length - 1];
 
   function loadApprovals() {
-    try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch { return {}; }
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch {}
+    // Marca o Lote 1 como já aprovado (decisão confirmada pela usuária) se ainda não editado localmente.
+    for (const s of batch.screens) {
+      if (!saved[s.id]) saved[s.id] = { status: 'ok', note: '' };
+    }
+    return saved;
   }
   function saveApprovals(obj) {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(obj)); } catch {}
   }
 
+  const defaultBatch = BATCHES[BATCHES.length - 1];
   const ctx = {
-    screenId: 'energy', // Começa em Energia (a tela da foto!)
+    batchId: defaultBatch.id,
+    screenId: defaultBatch.screens[0].id,
     stateIdx: 0,
     compact: false,
-    folded: [true, false, true, true, true], // Grupo Manutenção aberto por padrão (onde Energia/Otimizar estão)
+    folded: [true, true, false, true, true],
     paletteOpen: false,
     paletteQuery: '',
     paletteSel: 0,
     auditOpen: false,
     approvals: loadApprovals(),
     go(id) {
-      const target = screens.find((s) => s.id === id);
+      const target = allScreens.find((s) => s.id === id);
       if (!target) return;
+      ctx.batchId = batchOfScreen(id).id;
       ctx.screenId = id;
       ctx.stateIdx = 0;
       if (target.states[0]) target.states[0].apply(ctx);
       renderAll();
+    },
+    goBatch(bid) {
+      const b = BATCHES.find((x) => x.id === bid);
+      if (!b || !b.screens.length) return;
+      ctx.go(b.screens[0].id);
     },
     rerender() { renderAll(); },
     rerenderKeepFocus(sel) {
@@ -160,8 +185,12 @@
     },
   };
 
+  function currentBatch() {
+    return BATCHES.find((b) => b.id === ctx.batchId) || BATCHES[BATCHES.length - 1];
+  }
+
   function currentScreen() {
-    return screens.find((s) => s.id === ctx.screenId) || screens[0];
+    return allScreens.find((s) => s.id === ctx.screenId) || currentBatch().screens[0];
   }
 
   function foldText(s) {
@@ -199,9 +228,19 @@
   }
 
   function renderStudioBars() {
+    const curB = currentBatch();
     const scr = currentScreen();
+    const btabs = document.getElementById('batch-tabs');
+    btabs.innerHTML = BATCHES.map((b) => {
+      const done = b.screens.every((s) => ctx.approvals[s.id]?.status === 'ok');
+      return `<button class="batch-tab ${b.id === curB.id ? 'active' : ''} ${done ? 'done' : ''}" data-bid="${b.id}">
+        ${done ? '✓ ' : ''}${b.name}
+      </button>`;
+    }).join('');
+    btabs.querySelectorAll('[data-bid]').forEach((b) => b.addEventListener('click', () => ctx.goBatch(b.dataset.bid)));
+
     const pills = document.getElementById('screen-pills');
-    pills.innerHTML = screens.map((s) => {
+    pills.innerHTML = curB.screens.map((s) => {
       const ap = ctx.approvals[s.id];
       const stCls = ap?.status === 'ok' ? 'st-ok' : ap?.status === 'fix' ? 'st-fix' : '';
       return `<button class="screen-pill ${s.id === scr.id ? 'active' : ''} ${stCls}" data-scr="${s.id}">
@@ -210,8 +249,8 @@
     }).join('');
     pills.querySelectorAll('[data-scr]').forEach((b) => b.addEventListener('click', () => ctx.go(b.dataset.scr)));
 
-    const okCount = screens.filter((s) => ctx.approvals[s.id]?.status === 'ok').length;
-    document.getElementById('studio-progress').textContent = `${okCount} / ${screens.length} aprovadas`;
+    const okCount = curB.screens.filter((s) => ctx.approvals[s.id]?.status === 'ok').length;
+    document.getElementById('studio-progress').textContent = `${okCount} / ${curB.screens.length} aprovadas`;
 
     const chips = document.getElementById('state-chips');
     chips.innerHTML = `<span class="state-label">Estados reais:</span>` + scr.states.map((st, i) => `
@@ -317,12 +356,13 @@
             </div>
             ${folded ? '' : g.items.map((it) => {
               const cur = it.page === activePage;
-              const inBatch1 = Boolean(it.screenId);
+              const ready = Boolean(it.screenId && allScreens.some((s) => s.id === it.screenId));
+              const bTag = ready ? batchOfScreen(it.screenId).id.replace('b', 'L') : '';
               return `
-                <div class="nav-item ${cur ? 'active' : ''} ${inBatch1 ? '' : 'planned'}" data-nav="${it.screenId || ''}" data-nav-lbl="${it.label}" title="${it.label}">
+                <div class="nav-item ${cur ? 'active' : ''} ${ready ? '' : 'planned'}" data-nav="${ready ? it.screenId : ''}" data-nav-lbl="${it.label}" title="${it.label}">
                   ${svgIcon(it.ico, ctx.compact ? 20 : 16)}
                   <span class="lbl">${it.label}</span>
-                  ${inBatch1 ? '<span class="nav-pill ok">Lote 1</span>' : ''}
+                  ${ready ? `<span class="nav-pill ${bTag === 'L1' ? 'ok' : ''}">${bTag}</span>` : ''}
                 </div>
               `;
             }).join('')}
@@ -446,8 +486,9 @@
   });
 
   document.getElementById('btn-copy-report').addEventListener('click', async () => {
-    const lines = ['Resumo de aprovação — Lote 1 (Prisma 3.0):'];
-    for (const s of screens) {
+    const curB = currentBatch();
+    const lines = [`Resumo de aprovação — ${curB.fullName} (Prisma 3.0):`];
+    for (const s of curB.screens) {
       const a = ctx.approvals[s.id];
       const tag = a?.status === 'ok' ? '[APROVADA]' : a?.status === 'fix' ? '[AJUSTAR]' : '[PENDENTE]';
       lines.push(`- ${tag} ${s.label}${a?.note ? ` — ${a.note}` : ''}`);
@@ -485,8 +526,9 @@
   const params = new URLSearchParams(location.search);
   const qsScreen = params.get('screen');
   const qsState = params.get('state');
-  if (qsScreen && screens.some((s) => s.id === qsScreen)) {
+  if (qsScreen && allScreens.some((s) => s.id === qsScreen)) {
     ctx.screenId = qsScreen;
+    ctx.batchId = batchOfScreen(qsScreen).id;
   }
   const initScr = currentScreen();
   const sIdx = qsState !== null ? Math.min(Math.max(0, +qsState), initScr.states.length - 1) : 0;
