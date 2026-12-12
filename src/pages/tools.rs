@@ -1,9 +1,14 @@
 //! Ferramentas do Windows, com salvaguarda antes e veredito depois.
 
+use std::sync::Mutex;
+
 use super::*;
 use crate::sys::disks::Level;
 use crate::sys::tools::{self, cmd, native, neutral, simple, Enc, Step};
 use crate::sys::{events, reg};
+
+/// Executáveis da ferramenta em curso para o botão `Parar` encerrar apenas filhos diretos do Prisma.
+static ACTIVE_EXES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Id {
@@ -42,35 +47,37 @@ struct Item {
     desc: &'static str,
     /// Muda algo no sistema: pergunta antes de rodar.
     writes: bool,
+    /// Estimativa curta de duração exibida no cabeçalho.
+    time: &'static str,
 }
 
 const LIST: &[Item] = &[
-    Item { id: Id::Repair, group: "Reparar", title: "Reparar o Windows", desc: "Roda o DISM, que baixa o que estiver danificado, e depois o SFC, nessa ordem, como manda a Microsoft. Pode levar de 10 a 30 minutos e usa o disco do sistema.", writes: true },
-    Item { id: Id::Crashes, group: "Reparar", title: "Histórico de falhas", desc: "Reinícios inesperados, telas azuis e erros de hardware dos últimos 90 dias. Só leitura.", writes: false },
-    Item { id: Id::WuReset, group: "Reparar", title: "Consertar o Windows Update", desc: "Para os serviços, renomeia as pastas de cache sem apagá-las e religa tudo. Para quando as atualizações travam.", writes: true },
-    Item { id: Id::Copy, group: "Disco", title: "Copiar dados de um disco com defeito", desc: "Primeiro passo em disco suspeito. Lê uma vez, pula o que estiver ruim e registra o que falhou. Só escreve no destino.", writes: false },
-    Item { id: Id::Chkdsk, group: "Disco", title: "Verificar disco", desc: "O modo sem reparo só lê. Os modos que corrigem escrevem no disco e ficam bloqueados em disco suspeito.", writes: true },
-    Item { id: Id::Protect, group: "Disco", title: "Impedir verificação automática", desc: "Evita que o Windows rode a verificação sozinho ao ligar num disco suspeito, até você copiar os dados.", writes: true },
-    Item { id: Id::Unprotect, group: "Disco", title: "Voltar a verificação automática", desc: "Desfaz o item anterior, em todos os discos.", writes: true },
-    Item { id: Id::Retrim, group: "Disco", title: "Otimizar SSD (TRIM)", desc: "Avisa o SSD sobre o espaço livre. Só para SSD saudável.", writes: true },
-    Item { id: Id::Flush, group: "Rede", title: "Limpar cache de DNS", desc: "Primeiro degrau quando sites não abrem. Não tem efeito colateral.", writes: false },
-    Item { id: Id::NetReset, group: "Rede", title: "Refazer a pilha de rede", desc: "Segundo degrau: Winsock e TCP/IP. Salva o estado atual antes. Pede reinício.", writes: true },
-    Item { id: Id::Dns, group: "Rede", title: "Trocar DNS", desc: "Muda o servidor de nomes do adaptador. DNS criptografado se ativa em Configurações, Rede.", writes: true },
-    Item { id: Id::Clean, group: "Limpeza", title: "Limpar arquivos do sistema", desc: "Temporários, restos de atualização e relatórios. Não toca em Windows.old, Lixeira, Downloads nem shaders.", writes: true },
-    Item { id: Id::Winget, group: "Programas", title: "Ver programas desatualizados", desc: "Lista o que tem versão nova pelo winget.", writes: false },
-    Item { id: Id::WingetAll, group: "Programas", title: "Atualizar todos os programas", desc: "Atualiza pelo winget, um por um, sem janelas.", writes: true },
-    Item { id: Id::Store, group: "Avançado", title: "Analisar cache de atualizações", desc: "Mostra quanto a pasta WinSxS ocupa de verdade e se vale limpar.", writes: false },
-    Item { id: Id::StoreClean, group: "Avançado", title: "Limpar cache de atualizações", desc: "Roda a tarefa do próprio Windows, que preserva 30 dias de atualizações.", writes: true },
-    Item { id: Id::Wake, group: "Diagnóstico", title: "O que acorda o PC", desc: "Último despertar, estados de energia disponíveis e o que impede o sono.", writes: false },
-    Item { id: Id::Drivers, group: "Diagnóstico", title: "Drivers com problema", desc: "Lista dispositivos com erro. Só leitura.", writes: false },
-    Item { id: Id::Support, group: "Diagnóstico", title: "Gerar pacote de suporte", desc: "Salva relatório de vídeo, informações do sistema e histórico de falhas numa pasta.", writes: false },
-    Item { id: Id::Memory, group: "Diagnóstico", title: "Testar memória", desc: "Abre o Diagnóstico de Memória do Windows, que reinicia o PC e testa antes de ligar.", writes: true },
-    Item { id: Id::Memresult, group: "Diagnóstico", title: "Ver resultado do teste de memória", desc: "Lê o último resultado. Sem registro não quer dizer aprovado.", writes: false },
-    Item { id: Id::Hiber, group: "Sistema", title: "Ligar ou desligar hibernação", desc: "Desligar libera o hiberfil.sys, mas pode afetar a Inicialização Rápida.", writes: true },
-    Item { id: Id::Recovery, group: "Sistema", title: "Estado da recuperação", desc: "Mostra se o ambiente de recuperação do Windows está ativo.", writes: false },
-    Item { id: Id::Advanced, group: "Sistema", title: "Reiniciar em modo avançado", desc: "Abre as opções de recuperação, inclusive Modo de Segurança. Reinicia agora.", writes: true },
-    Item { id: Id::Firmware, group: "Sistema", title: "Reiniciar na BIOS", desc: "Reinicia direto na configuração da placa-mãe.", writes: true },
-    Item { id: Id::Panels, group: "Sistema", title: "Painéis do Windows", desc: "Atalhos para ferramentas escondidas.", writes: false },
+    Item { id: Id::Repair, group: "Reparar", title: "Reparar o Windows", desc: "Roda o DISM, que baixa o que estiver danificado, e depois o SFC, nessa ordem, como manda a Microsoft. Pode levar de 10 a 30 minutos e usa o disco do sistema.", writes: true, time: "10–30 min" },
+    Item { id: Id::Crashes, group: "Reparar", title: "Histórico de falhas", desc: "Reinícios inesperados, telas azuis e erros de hardware dos últimos 90 dias. Só leitura.", writes: false, time: "< 2 s" },
+    Item { id: Id::WuReset, group: "Reparar", title: "Consertar o Windows Update", desc: "Para os serviços, renomeia as pastas de cache sem apagá-las e religa tudo. Para quando as atualizações travam.", writes: true, time: "~15 s" },
+    Item { id: Id::Copy, group: "Disco", title: "Copiar dados de um disco com defeito", desc: "Primeiro passo em disco suspeito. Lê uma vez, pula o que estiver ruim e registra o que falhou. Só escreve no destino.", writes: false, time: "Variável" },
+    Item { id: Id::Chkdsk, group: "Disco", title: "Verificar disco", desc: "O modo sem reparo só lê. Os modos que corrigem escrevem no disco e ficam bloqueados em disco suspeito.", writes: true, time: "1 min – horas" },
+    Item { id: Id::Protect, group: "Disco", title: "Impedir verificação automática", desc: "Evita que o Windows rode a verificação sozinho ao ligar num disco suspeito, até você copiar os dados.", writes: true, time: "< 1 s" },
+    Item { id: Id::Unprotect, group: "Disco", title: "Voltar a verificação automática", desc: "Desfaz o item anterior, em todos os discos.", writes: true, time: "< 1 s" },
+    Item { id: Id::Retrim, group: "Disco", title: "Otimizar SSD (TRIM)", desc: "Avisa o SSD sobre o espaço livre. Só para SSD saudável.", writes: true, time: "< 5 s" },
+    Item { id: Id::Flush, group: "Rede", title: "Limpar cache de DNS", desc: "Primeiro degrau quando sites não abrem. Não tem efeito colateral.", writes: false, time: "< 1 s" },
+    Item { id: Id::NetReset, group: "Rede", title: "Refazer a pilha de rede", desc: "Segundo degrau: Winsock e TCP/IP. Salva o estado atual antes. Pede reinício.", writes: true, time: "~5 s" },
+    Item { id: Id::Dns, group: "Rede", title: "Trocar DNS", desc: "Muda o servidor de nomes do adaptador. DNS criptografado se ativa em Configurações, Rede.", writes: true, time: "< 2 s" },
+    Item { id: Id::Clean, group: "Limpeza", title: "Limpar arquivos do sistema", desc: "Temporários, restos de atualização e relatórios. Não toca em Windows.old, Lixeira, Downloads nem shaders.", writes: true, time: "1–3 min" },
+    Item { id: Id::Winget, group: "Programas", title: "Ver programas desatualizados", desc: "Lista o que tem versão nova pelo winget.", writes: false, time: "~5 s" },
+    Item { id: Id::WingetAll, group: "Programas", title: "Atualizar todos os programas", desc: "Atualiza pelo winget, um por um, sem janelas.", writes: true, time: "2–10 min" },
+    Item { id: Id::Store, group: "Avançado", title: "Analisar cache de atualizações", desc: "Mostra quanto a pasta WinSxS ocupa de verdade e se vale limpar.", writes: false, time: "~10 s" },
+    Item { id: Id::StoreClean, group: "Avançado", title: "Limpar cache de atualizações", desc: "Roda a tarefa do próprio Windows, que preserva 30 dias de atualizações.", writes: true, time: "2–5 min" },
+    Item { id: Id::Wake, group: "Diagnóstico", title: "O que acorda o PC", desc: "Último despertar, estados de energia disponíveis e o que impede o sono.", writes: false, time: "< 2 s" },
+    Item { id: Id::Drivers, group: "Diagnóstico", title: "Drivers com problema", desc: "Lista dispositivos com erro. Só leitura.", writes: false, time: "< 2 s" },
+    Item { id: Id::Support, group: "Diagnóstico", title: "Gerar pacote de suporte", desc: "Salva relatório de vídeo, informações do sistema e histórico de falhas numa pasta.", writes: false, time: "~20 s" },
+    Item { id: Id::Memory, group: "Diagnóstico", title: "Testar memória", desc: "Abre o Diagnóstico de Memória do Windows, que reinicia o PC e testa antes de ligar.", writes: true, time: "Reinicia o PC" },
+    Item { id: Id::Memresult, group: "Diagnóstico", title: "Ver resultado do teste de memória", desc: "Lê o último resultado. Sem registro não quer dizer aprovado.", writes: false, time: "< 1 s" },
+    Item { id: Id::Hiber, group: "Sistema", title: "Ligar ou desligar hibernação", desc: "Desligar libera o hiberfil.sys, mas pode afetar a Inicialização Rápida.", writes: true, time: "< 1 s" },
+    Item { id: Id::Recovery, group: "Sistema", title: "Estado da recuperação", desc: "Mostra se o ambiente de recuperação do Windows está ativo.", writes: false, time: "< 1 s" },
+    Item { id: Id::Advanced, group: "Sistema", title: "Reiniciar em modo avançado", desc: "Abre as opções de recuperação, inclusive Modo de Segurança. Reinicia agora.", writes: true, time: "Reinicia agora" },
+    Item { id: Id::Firmware, group: "Sistema", title: "Reiniciar na BIOS", desc: "Reinicia direto na configuração da placa-mãe.", writes: true, time: "Reinicia agora" },
+    Item { id: Id::Panels, group: "Sistema", title: "Painéis do Windows", desc: "Atalhos para ferramentas escondidas.", writes: false, time: "Imediato" },
 ];
 
 const PANELS: &[(&str, &str, &str)] = &[
@@ -97,6 +104,60 @@ pub fn index_of(id: Id) -> usize {
     LIST.iter().position(|it| it.id == id).unwrap_or(0)
 }
 
+fn launch_steps(steps: Vec<Step>, verdict: tools::Verdict, shared: tools::Shared) {
+    let exes: Vec<String> = steps
+        .iter()
+        .filter_map(|s| match &s.work {
+            tools::Work::Cmd { exe, .. } => {
+                let low = exe.to_ascii_lowercase();
+                Some(if low.ends_with(".exe") { low } else { format!("{low}.exe") })
+            }
+            tools::Work::Native(_) => None,
+        })
+        .collect();
+    *ACTIVE_EXES.lock().unwrap_or_else(|e| e.into_inner()) = exes;
+    tools::start(steps, verdict, shared);
+}
+
+/// Interrompe processos filhos diretos iniciados pela ferramenta atual.
+// shortcut: em fluxos com mais de uma etapa (ex.: DISM + SFC), encerra a etapa em curso até `sys/tools.rs` ganhar flag de cancelamento.
+fn stop_running_tool(shared: &tools::Shared) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let targets = ACTIVE_EXES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let me = std::process::id();
+    let parents = crate::sys::procs::parent_map();
+    let mut killed = false;
+    for (pid, parent) in parents {
+        if parent != me {
+            continue;
+        }
+        let Some(path) = crate::sys::procs::image_path(pid) else { continue };
+        let name = crate::sys::procs::exe_name(&path).to_ascii_lowercase();
+        if !targets.is_empty() && !targets.iter().any(|t| t == &name) {
+            continue;
+        }
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                if TerminateProcess(h, 1).is_ok() {
+                    killed = true;
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    let mut r = shared.lock().unwrap_or_else(|e| e.into_inner());
+    r.lines.push("  ✗ Interrompido pelo usuário.".to_string());
+    killed
+}
+
+fn same_drive(src: &str, dst: &str) -> bool {
+    let a = src.chars().next().map(|c| c.to_ascii_uppercase());
+    let b = dst.chars().next().map(|c| c.to_ascii_uppercase());
+    a.is_some() && a == b
+}
+
 /// Abre a ferramenta Reparar o Windows (DISM + SFC) e inicia direto quando já elevado e livre.
 pub fn start_repair(app: &mut App) {
     let idx = index_of(Id::Repair);
@@ -105,7 +166,7 @@ pub fn start_repair(app: &mut App) {
     if app.elevated && !app.tool_busy() {
         let shared = app.tool_log(idx);
         if let Some((steps, verdict)) = plan(Id::Repair, app, 'C') {
-            tools::start(steps, verdict, shared);
+            launch_steps(steps, verdict, shared);
         }
     } else if !app.elevated {
         app.toast.info(&crate::i18n::tr("Abra o Prisma como Administrador para iniciar DISM + SFC direto em Ferramentas."));
@@ -366,8 +427,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header(ui, a, "Ferramentas", "O que o Windows esconde em linha de comando, com resultado em português.");
     let x = a.x + 28.0;
     let top = 88.0;
-    let h = a.h - top - 20.0;
-    let lw = 290.0;
+    let h = (a.h - top - 18.0).max(240.0);
+    let lw = if a.w < 980.0 { 264.0 } else { 296.0 };
     let l = rect(x, top, lw, h);
     ui.card(l);
     let list = l.inset(8.0);
@@ -380,23 +441,39 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         rows.push((None, i));
     }
-    ui.begin_scroll("tl", list, rows.len() as f32 * 34.0);
+    const LIST_ROW_H: f32 = 34.0;
+    ui.begin_scroll("tl", list, rows.len() as f32 * LIST_ROW_H);
     for (row, (g, i)) in rows.iter().enumerate() {
-        let y = list.y + row as f32 * 34.0;
+        let ry = list.y + row as f32 * LIST_ROW_H;
         match g {
-            Some(g) => ui.c.text(rect(list.x + 10.0, y + 8.0, list.w - 20.0, 24.0), g, 12.0, ACCENT, Align::Left, Weight::Semibold),
+            Some(g) => {
+                ui.c.text(rect(list.x + 10.0, ry + 8.0, list.w - 20.0, 22.0), g, 11.5, ACCENT, Align::Left, Weight::Semibold);
+            }
             None => {
-                let r = rect(list.x, y, list.w, 32.0);
-                if app.tool_sel == *i {
-                    ui.c.round(r, 8.0, CARD2);
-                    ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
-                    ui.c.round(rect(r.x + 2.0, r.y + 6.0, 3.0, r.h - 12.0), 1.5, ACCENT);
-                } else if ui.is_hover(r) {
-                    ui.c.round(r, 8.0, CARD2);
-                    ui.c.round_line(r, 8.0, BORDER2.alpha(0.6), 1.0);
+                let rr = rect(list.x, ry, list.w, LIST_ROW_H - 2.0);
+                let active = app.tool_sel == *i;
+                if active {
+                    ui.c.round(rr, 8.0, CARD2);
+                    ui.c.round_line(rr, 8.0, ACCENT.alpha(0.38), 1.0);
+                    ui.c.round(rect(rr.x + 1.0, rr.y + 6.0, 3.0, rr.h - 12.0), 1.5, ACCENT);
+                } else if ui.is_hover(rr) {
+                    ui.c.round(rr, 8.0, CARD2.alpha(0.75));
+                    ui.c.round_line(rr, 8.0, BORDER2.alpha(0.55), 1.0);
                 }
-                ui.c.text_fit(r.inset_xy(12.0, 0.0), LIST[*i].title, 14.0, if app.tool_sel == *i { TEXT } else { TEXT2 }, Align::Left, if app.tool_sel == *i { Weight::Semibold } else { Weight::Regular });
-                if ui.hit(&format!("t{i}"), r) {
+                let need_adm = elevate_needed(LIST[*i].id);
+                let adm_room = if need_adm { 36.0 } else { 10.0 };
+                ui.c.text_fit(
+                    rect(rr.x + 12.0, rr.y, (rr.w - 12.0 - adm_room).max(80.0), rr.h),
+                    LIST[*i].title,
+                    13.0,
+                    if active { WHITE } else { TEXT2 },
+                    Align::Left,
+                    if active { Weight::Semibold } else { Weight::Regular },
+                );
+                if need_adm {
+                    ui.c.text_raw(rect(rr.right() - 34.0, rr.y, 26.0, rr.h), "ADM", 10.0, WARN, Align::Right, Weight::Semibold);
+                }
+                if ui.hit(&format!("t{i}"), rr) {
                     app.tool_sel = *i;
                     app.tool_ack = false;
                     app.tool_mode = 0;
@@ -406,98 +483,174 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     ui.end_scroll();
 
-    let it = &LIST[app.tool_sel.min(LIST.len() - 1)];
-    let r = rect(l.right() + 12.0, top, a.w - 56.0 - lw - 12.0, h);
+    let sel = app.tool_sel.min(LIST.len() - 1);
+    let it = &LIST[sel];
+    let r = rect(l.right() + 14.0, top, (a.w - 56.0 - lw - 14.0).max(300.0), h);
     ui.card(r);
-    let px = r.x + 16.0;
-    let pw = r.w - 32.0;
-    let mut rx_badge = r.right() - 16.0;
+    let px = r.x + 18.0;
+    let pw = (r.w - 36.0).max(200.0);
+
+    // Cabeçalho do detalhe: título + badges (grupo, tempo, escrita/leitura, Admin).
+    let mut head_badges: Vec<(&str, Color)> = vec![
+        (it.group, ACCENT),
+        (it.time, MUTED),
+        (if it.writes { "Altera sistema" } else { "Só leitura" }, if it.writes { WARN } else { OK }),
+    ];
     if elevate_needed(it.id) {
-        let aw = (measure("Admin", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-        rx_badge -= aw;
-        ui.badge(rx_badge, r.y + 12.0, 22.0, "Admin", WARN);
-        rx_badge -= 6.0;
+        head_badges.push(("Admin", WARN));
     }
-    let gw = (measure(it.group, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-    rx_badge -= gw;
-    ui.badge(rx_badge, r.y + 12.0, 22.0, it.group, ACCENT);
-    ui.c.text_fit(rect(px, r.y + 12.0, (rx_badge - px - 10.0).max(120.0), 22.0), it.title, 15.0, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text_wrap(rect(px, r.y + 38.0, pw, 42.0), it.desc, 13.0, TEXT2, Weight::Regular);
-    let mut y = r.y + 88.0;
+    let badges_total_w: f32 = head_badges
+        .iter()
+        .map(|(lbl, _)| (measure(lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0) + 6.0)
+        .sum::<f32>()
+        - 6.0;
+    let title_need = measure(it.title, 16.0, Weight::Semibold, None).0;
+    let mut y = r.y + 14.0;
+    if title_need + 18.0 + badges_total_w <= pw {
+        ui.c.text_fit(rect(px, y, (pw - badges_total_w - 14.0).max(120.0), 24.0), it.title, 16.0, TEXT, Align::Left, Weight::Semibold);
+        let mut bx = r.right() - 18.0 - badges_total_w;
+        for (lbl, col) in &head_badges {
+            bx += ui.badge(bx, y + 1.0, 22.0, lbl, *col) + 6.0;
+        }
+        y += 28.0;
+    } else {
+        ui.c.text_fit(rect(px, y, pw, 24.0), it.title, 16.0, TEXT, Align::Left, Weight::Semibold);
+        y += 26.0;
+        let mut bx = px;
+        for (lbl, col) in &head_badges {
+            let bw = (measure(lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            if bx > px && bx + bw > px + pw {
+                bx = px;
+                y += 26.0;
+            }
+            bx += ui.badge(bx, y, 22.0, lbl, *col) + 6.0;
+        }
+        y += 28.0;
+    }
+    let desc_h = measure(it.desc, 13.0, Weight::Regular, Some(pw)).1.ceil().max(20.0);
+    ui.c.text_wrap(rect(px, y, pw, desc_h + 4.0), it.desc, 13.0, TEXT2, Weight::Regular);
+    y += desc_h + 12.0;
+
+    let need_admin = elevate_needed(it.id) && !app.elevated;
+    if need_admin {
+        let adm_txt = "Esta ferramenta precisa de permissão de Administrador (UAC). Abra o Prisma como Administrador para executar.";
+        let bh = Ui::banner_h(pw, "", adm_txt);
+        ui.banner(rect(px, y, pw, bh), "", adm_txt, WARN);
+        y += bh + 10.0;
+    }
 
     let letters: Vec<char> = crate::sys::mft::drives();
     let needs_drive = matches!(it.id, Id::Chkdsk | Id::Protect | Id::Retrim);
     let mut blocked: Option<String> = None;
+    let mut blocked_in_banner = false;
     let mut select_at: Option<Rect> = None;
+    let suspect_all = app.suspect_letters();
     let letter = letters.get(app.tool_drive).copied().unwrap_or('C');
-    let suspect = app.suspect_letters().contains(&letter);
-    let c_suspect = app.suspect_letters().contains(&'C');
+    let suspect = suspect_all.contains(&letter);
+    let c_suspect = suspect_all.contains(&'C');
 
     if needs_drive {
-        select_at = Some(rect(px, y, 200.0, 44.0));
-        if it.id == Id::Chkdsk {
-            y += 0.0;
-        }
-        y += 54.0;
+        let drv_w = if it.id == Id::Chkdsk { 196.0f32.min(pw * 0.42) } else { 220.0f32.min(pw) };
+        select_at = Some(rect(px, y, drv_w, 40.0));
+        y += 50.0;
         if suspect {
-            ui.c.text_wrap(rect(px, y, pw, 40.0), "Este disco está suspeito: copie os dados antes de qualquer reparo. Modos que escrevem podem piorar a perda.", 13.0, WARN, Weight::Semibold);
-            y += 44.0;
+            let msg = "Este disco está suspeito: copie os dados antes de qualquer reparo. Modos que escrevem podem piorar a perda.";
+            let bh = Ui::banner_h(pw, "Disco suspeito", msg);
+            ui.banner(rect(px, y, pw, bh), "Disco suspeito", msg, WARN);
+            y += bh + 10.0;
         }
     }
     if it.id == Id::Repair && c_suspect {
-        ui.c.text(rect(px, y, pw, 22.0), "O disco do sistema está suspeito: resolva isso antes de reparar o Windows.", 13.0, WARN, Align::Left, Weight::Semibold);
-        y += 28.0;
+        let msg = "O disco do sistema está suspeito: resolva isso antes de reparar o Windows.";
+        let bh = Ui::banner_h(pw, "Disco do sistema suspeito", msg);
+        ui.banner(rect(px, y, pw, bh), "Disco do sistema suspeito", msg, WARN);
+        y += bh + 10.0;
     }
     if it.id == Id::Retrim && !app.disks.iter().any(|d| d.ssd && d.volumes.iter().any(|v| v.letter == letter)) {
-        blocked = Some("TRIM é só para SSD.".to_string());
-    }
-    if it.id == Id::Retrim && suspect {
-        blocked = Some("Bloqueado em disco suspeito.".to_string());
+        let msg = "TRIM é só para SSD.";
+        let bh = Ui::banner_h(pw, "", msg);
+        ui.banner(rect(px, y, pw, bh), "", msg, WARN);
+        y += bh + 10.0;
+        blocked = Some(msg.to_string());
+        blocked_in_banner = true;
+    } else if it.id == Id::Retrim && suspect {
+        let msg = "Bloqueado em disco suspeito.";
+        let bh = Ui::banner_h(pw, "", msg);
+        ui.banner(rect(px, y, pw, bh), "", msg, REC);
+        y += bh + 10.0;
+        blocked = Some(msg.to_string());
+        blocked_in_banner = true;
     }
     if it.id == Id::Chkdsk && suspect && app.tool_mode >= 1 {
-        let mut ack = app.tool_ack;
-        ui.check("ack", rect(px, y, pw, 40.0), "Já copiei os dados e aceito o risco", &mut ack);
-        app.tool_ack = ack;
-        y += 44.0;
         if app.tool_mode == 3 {
-            blocked = Some("O modo /r lê toda a superfície por muitas horas: bloqueado em disco suspeito.".to_string());
-        } else if !ack {
-            blocked = Some("Confirme acima para liberar.".to_string());
+            let msg = "O modo /r lê toda a superfície por muitas horas: bloqueado em disco suspeito.";
+            let bh = Ui::banner_h(pw, "Modo /r bloqueado", msg);
+            ui.banner(rect(px, y, pw, bh), "Modo /r bloqueado", msg, REC);
+            y += bh + 10.0;
+            blocked = Some(msg.to_string());
+            blocked_in_banner = true;
+        } else {
+            let mut ack = app.tool_ack;
+            let ack_r = rect(px, y, pw, 42.0);
+            ui.c.round(ack_r, 9.0, WARN.alpha(0.08));
+            ui.c.round_line(ack_r, 9.0, WARN.alpha(0.35), 1.0);
+            ui.check("ack", ack_r.inset_xy(12.0, 2.0), "Já copiei os dados e aceito o risco", &mut ack);
+            app.tool_ack = ack;
+            y += 50.0;
+            if !ack {
+                blocked = Some("Confirme acima para liberar.".to_string());
+            }
         }
     }
     if it.id == Id::Copy {
-        ui.label(rect(px, y, 300.0, 18.0), "De onde", TEXT2);
-        let s = rect(px, y + 20.0, pw, 40.0);
+        let side_by_side = pw >= 500.0;
+        let col_w = if side_by_side { (pw - 12.0) / 2.0 } else { pw };
+        ui.label(rect(px, y, col_w, 18.0), "De onde", MUTED);
+        let s = rect(px, y + 20.0, col_w, 38.0);
         ui.c.round(s, 8.0, BG);
         ui.c.round_line(s, 8.0, if ui.is_hover(s) { BORDER2 } else { BORDER }, 1.0);
-        let shown = if app.tool_src.is_empty() { "Escolher pasta" } else { app.tool_src.as_str() };
-        ui.c.text(s.inset_xy(10.0, 0.0), shown, 14.0, TEXT, Align::Left, Weight::Regular);
+        if app.tool_src.is_empty() {
+            ui.c.text_fit(s.inset_xy(10.0, 0.0), "Escolher pasta", 13.5, MUTED, Align::Left, Weight::Regular);
+        } else {
+            ui.c.text_fit_raw(s.inset_xy(10.0, 0.0), &app.tool_src, 13.5, TEXT, Align::Left, Weight::Regular);
+        }
         if ui.hit("csrc", s) {
             app.pick_tool_folder(2);
         }
-        y += 68.0;
-        ui.label(rect(px, y, 300.0, 18.0), "Para onde (outro disco)", TEXT2);
-        let d = rect(px, y + 20.0, pw, 40.0);
+
+        let (dx, dy) = if side_by_side { (px + col_w + 12.0, y) } else { (px, y + 66.0) };
+        ui.label(rect(dx, dy, col_w, 18.0), "Para onde (outro disco)", MUTED);
+        let d = rect(dx, dy + 20.0, col_w, 38.0);
         ui.c.round(d, 8.0, BG);
         ui.c.round_line(d, 8.0, if ui.is_hover(d) { BORDER2 } else { BORDER }, 1.0);
-        let shown = if app.tool_dst.is_empty() { "Escolher pasta" } else { app.tool_dst.as_str() };
-        ui.c.text(d.inset_xy(10.0, 0.0), shown, 14.0, TEXT, Align::Left, Weight::Regular);
+        if app.tool_dst.is_empty() {
+            ui.c.text_fit(d.inset_xy(10.0, 0.0), "Escolher pasta", 13.5, MUTED, Align::Left, Weight::Regular);
+        } else {
+            ui.c.text_fit_raw(d.inset_xy(10.0, 0.0), &app.tool_dst, 13.5, TEXT, Align::Left, Weight::Regular);
+        }
         if ui.hit("cdst", d) {
             app.pick_tool_folder(3);
         }
-        y += 72.0;
+        y = dy + 68.0;
+
         if app.tool_src.is_empty() || app.tool_dst.is_empty() {
             blocked = Some("Escolha origem e destino.".to_string());
-        } else if app.tool_src.chars().next().map(|c| c.to_ascii_uppercase()) == app.tool_dst.chars().next().map(|c| c.to_ascii_uppercase()) {
-            blocked = Some("O destino precisa estar em outro disco.".to_string());
+        } else if same_drive(&app.tool_src, &app.tool_dst) {
+            let msg = "O destino precisa estar em outro disco.";
+            let bh = Ui::banner_h(pw, "", msg);
+            ui.banner(rect(px, y, pw, bh), "", msg, REC);
+            y += bh + 10.0;
+            blocked = Some(msg.to_string());
+            blocked_in_banner = true;
         }
     }
     if it.id == Id::Panels {
-        let bw = 150.0;
+        let cols = if pw >= 480.0 { 3 } else { 2 };
+        let bw = ((pw - (cols - 1) as f32 * 10.0) / cols as f32).floor();
         for (i, (name, exe, arg)) in PANELS.iter().enumerate() {
-            let c = (i % 3) as f32;
-            let row = (i / 3) as f32;
-            if ui.button(name, rect(px + c * (bw + 8.0), y + row * 52.0, bw, 44.0), name, false) {
+            let c = (i % cols) as f32;
+            let row = (i / cols) as f32;
+            if ui.button(name, rect(px + c * (bw + 10.0), y + row * 52.0, bw, 44.0), name, false) {
                 // O console também vai com o caminho completo: um .msc falso na pasta roda comandos.
                 let tool = |n: &str| crate::sys::system_tool(n);
                 let mut cmd = std::process::Command::new(if exe.ends_with(".msc") { tool("mmc") } else { tool(exe) });
@@ -512,31 +665,40 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         return;
     }
+
+    let active_nets: Vec<String> = if it.id == Id::Dns {
+        app.nets.iter().filter(|n| n.up).map(|n| n.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
     let mut dns_at = None;
     if it.id == Id::Dns {
-        dns_at = Some(rect(px, y, 240.0, 44.0));
+        let sw = ((pw - 10.0) / 2.0).max(150.0);
+        dns_at = Some(rect(px, y, sw, 40.0));
+        y += 50.0;
+        if active_nets.is_empty() {
+            blocked = Some("Nenhum adaptador de rede ativo.".to_string());
+        }
     }
 
-    let sel = app.tool_sel.min(LIST.len() - 1);
     let shared = app.tool_log(sel);
     let run = shared.lock().unwrap().clone();
     let busy = app.tool_busy();
-    let need_admin = elevate_needed(it.id) && !app.elevated;
-    let bw = 210.0;
-    let by = y + if it.id == Id::Dns { 54.0 } else { 0.0 } + if it.id == Id::Chkdsk { 0.0 } else { 0.0 };
+    let bw = 180.0;
+    let by = y;
     let label = if run.running {
-        "Rodando…".to_string()
+        "Rodando…"
     } else if need_admin {
-        "Pede administrador".to_string()
+        "Pede administrador"
     } else {
-        "Executar".to_string()
+        "Executar"
     };
     if busy && !run.running && blocked.is_none() {
         blocked = Some("Outra ferramenta está rodando. Espere terminar.".to_string());
     }
     let ok = !busy && !need_admin && blocked.is_none();
     let mut go = false;
-    if ui.button_prism("go", rect(px, by, bw, 44.0), &label, ok) {
+    if ui.button_prism("go", rect(px, by, bw, 40.0), label, ok) {
         if it.writes {
             ui.ask("tool-go", "Executar esta ferramenta?", &format!("{}. {}", it.title, it.desc));
         } else {
@@ -546,15 +708,36 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     go |= ui.answered("tool-go");
     if go {
         if let Some((steps, verdict)) = plan(it.id, app, letter) {
-            tools::start(steps, verdict, shared.clone());
+            launch_steps(steps, verdict, shared.clone());
         }
     }
+
+    let mut ax = px + bw + 10.0;
+    if run.running {
+        let stop_w = (measure("Parar", 13.5, Weight::Semibold, None).0 + 28.0).max(88.0);
+        if ui.button_tone("tool-stop", rect(ax, by, stop_w, 40.0), "Parar", REC, true) {
+            stop_running_tool(&shared);
+            app.toast.info(&crate::i18n::tr("Execução interrompida."));
+        }
+        ax += stop_w + 8.0;
+    }
+    if !run.lines.is_empty() {
+        let copy_w = (measure("Copiar saída", 13.5, Weight::Regular, None).0 + 26.0).max(122.0);
+        if ax + copy_w <= px + pw && ui.button("tool-copy-out", rect(ax, by, copy_w, 40.0), "Copiar saída", false) {
+            let txt = run.lines.join("\n");
+            crate::capture::copy_text(app.hub, &txt);
+            app.toast.info(&crate::i18n::tr("Saída copiada para a área de transferência."));
+        }
+        ax += copy_w + 10.0;
+    }
     if let Some(b) = &blocked {
-        ui.c.text(rect(px + bw + 12.0, by, pw - bw - 12.0, 44.0), b, 13.0, WARN, Align::Left, Weight::Regular);
+        if !blocked_in_banner && px + pw - ax >= 120.0 {
+            ui.c.text_fit(rect(ax, by, px + pw - ax, 40.0), b, 12.5, WARN, Align::Left, Weight::Regular);
+        }
     }
 
-    let oy = by + 56.0;
-    let out = rect(px, oy, pw, r.bottom() - oy - 14.0);
+    let oy = by + 52.0;
+    let out = rect(px, oy, pw, (r.bottom() - oy - 14.0).max(100.0));
     ui.c.round(out, 10.0, BG);
     ui.c.round_line(out, 10.0, BORDER, 1.0);
     let mut body = out.inset(10.0);
@@ -564,16 +747,22 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             Level::Good => OK,
             Level::Warn => WARN,
             Level::Risk => REC,
-            Level::Unknown => TEXT2,
+            Level::Unknown => ACCENT,
         };
-        let vr = rect(body.x, body.bottom() - 44.0, body.w, 44.0);
-        ui.c.round(vr, 8.0, color.alpha(0.12));
-        ui.c.round_line(vr, 8.0, color.alpha(0.38), 1.0);
-        ui.c.text_wrap(vr.inset_xy(10.0, 5.0), msg, 13.5, color, Weight::Semibold);
-        body = rect(body.x, body.y, body.w, (body.h - 52.0).max(24.0));
+        let vh = Ui::banner_h(body.w, "", msg).min((body.h * 0.45).max(40.0));
+        let vr = rect(body.x, body.bottom() - vh, body.w, vh);
+        ui.banner(vr, "", msg, color);
+        body = rect(body.x, body.y, body.w, (body.h - vh - 8.0).max(24.0));
     } else if run.running {
-        ui.c.text(rect(body.x, body.bottom() - 22.0, body.w, 22.0), &run.step, 14.0, ACCENT, Align::Left, Weight::Semibold);
-        body = rect(body.x, body.y, body.w, body.h - 28.0);
+        let step_txt = if run.step.is_empty() {
+            crate::i18n::tr("Executando…").into_owned()
+        } else {
+            format!("{}: {}", crate::i18n::tr("Em andamento"), crate::i18n::tr(&run.step))
+        };
+        let vh = Ui::banner_h(body.w, "", &step_txt).max(38.0).min((body.h * 0.4).max(38.0));
+        let vr = rect(body.x, body.bottom() - vh, body.w, vh);
+        ui.banner(vr, "", &step_txt, ACCENT);
+        body = rect(body.x, body.y, body.w, (body.h - vh - 8.0).max(24.0));
     }
     if run.lines.is_empty() {
         ui.c.text(rect(body.x, body.y, body.w, 22.0), "O passo a passo aparece aqui.", 13.0, MUTED, Align::Left, Weight::Regular);
@@ -583,14 +772,16 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // Listas por último, para abrirem por cima do resto.
     if let Some(s) = dns_at {
-        let opts: Vec<String> = DNS.iter().map(|d| d.0.to_string()).collect();
+        let opts: Vec<String> = DNS
+            .iter()
+            .map(|(n, a, b)| if a.is_empty() { (*n).to_string() } else { format!("{n} ({a} / {b})") })
+            .collect();
         let mut v = app.tool_dns;
         if ui.select("dns", s, &opts, &mut v) {
             app.tool_dns = v;
         }
-        let nets: Vec<String> = app.nets.iter().filter(|n| n.up).map(|n| n.name.clone()).collect();
-        let mut v = app.tool_net.min(nets.len().saturating_sub(1));
-        if ui.select("dnet", rect(s.right() + 8.0, s.y, 240.0, 44.0), &nets, &mut v) {
+        let mut v = app.tool_net.min(active_nets.len().saturating_sub(1));
+        if !active_nets.is_empty() && ui.select("dnet", rect(s.right() + 10.0, s.y, s.w, 40.0), &active_nets, &mut v) {
             app.tool_net = v;
         }
     }
@@ -598,16 +789,48 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         if it.id == Id::Chkdsk {
             let opts: Vec<String> = CHK_MODES.iter().map(|m| m.to_string()).collect();
             let mut v = app.tool_mode;
-            if ui.select("mode", rect(s.right() + 8.0, s.y, 300.0, 44.0), &opts, &mut v) {
+            let mw = (pw - s.w - 10.0).max(180.0);
+            if ui.select("mode", rect(s.right() + 10.0, s.y, mw, 40.0), &opts, &mut v) {
                 app.tool_mode = v;
                 app.tool_ack = false;
             }
         }
-        let opts: Vec<String> = letters.iter().map(|d| format!("Disco {d}:")).collect();
+        let opts: Vec<String> = letters
+            .iter()
+            .map(|d| {
+                if suspect_all.contains(d) {
+                    format!("Disco {d}: ({})", crate::i18n::tr("suspeito"))
+                } else {
+                    format!("Disco {d}:")
+                }
+            })
+            .collect();
         let mut v = app.tool_drive;
         if ui.select("drv", s, &opts, &mut v) {
             app.tool_drive = v;
             app.tool_ack = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_catalog_keeps_all_26_items_and_8_groups() {
+        assert_eq!(LIST.len(), 26);
+        let mut groups = Vec::new();
+        for it in LIST {
+            if groups.last() != Some(&it.group) {
+                groups.push(it.group);
+            }
+        }
+        assert_eq!(groups, ["Reparar", "Disco", "Rede", "Limpeza", "Programas", "Avançado", "Diagnóstico", "Sistema"]);
+        assert_eq!(index_of(Id::Repair), 0);
+        assert_eq!(index_of(Id::Panels), 25);
+        assert!(same_drive("F:\\Arquivos", "f:\\Backup"));
+        assert!(!same_drive("F:\\Arquivos", "D:\\Backup"));
+        assert!(!same_drive("", "D:\\Backup"));
     }
 }

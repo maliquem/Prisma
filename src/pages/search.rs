@@ -536,26 +536,29 @@ fn fmt_date(t: u32, off: i64) -> String {
     }
 }
 
-/// Andamento do índice numa linha.
-fn status_line(app: &App) -> (String, bool) {
+/// Andamento do índice numa linha + fração de progresso (quando está lendo).
+fn status_info(app: &App) -> (String, Option<f32>, bool) {
     let st = index::status();
     if let Some(d) = st.iter().find(|d| d.state == index::State::Reading) {
-        let t = if d.total > 0 {
-            format!("Lendo o disco {}: {}%", d.letter, (d.done * 100 / d.total.max(1)).min(100))
+        let (t, frac) = if d.total > 0 {
+            let pct = (d.done * 100 / d.total.max(1)).min(100);
+            let f = (d.done as f32 / d.total.max(1) as f32).clamp(0.0, 1.0);
+            (format!("Lendo o disco {}: {}%", d.letter, pct), f)
         } else {
-            format!("Lendo o disco {}: {} itens", d.letter, group(d.done))
+            let f = ((d.done % 250_000) as f32 / 250_000.0).clamp(0.12, 0.92);
+            (format!("Lendo o disco {}: {} itens", d.letter, group(d.done)), f)
         };
-        return (t, false);
+        return (t, Some(frac), true);
     }
     let ready: Vec<&index::Drive> = st.iter().filter(|d| d.state == index::State::Ready).collect();
     if ready.is_empty() {
         let t = if st.is_empty() && app.cfg.search_drives.is_empty() { "Conferindo a saúde dos discos…" } else { "Preparando o índice…" };
-        return (t.to_string(), false);
+        return (t.to_string(), Some(0.15), true);
     }
     let files: u64 = ready.iter().map(|d| d.files as u64).sum();
     let letters: Vec<String> = ready.iter().map(|d| format!("{}:", d.letter)).collect();
     let live = if ready.iter().all(|d| d.live) { "atualiza na hora" } else { "atualiza a cada 15 minutos" };
-    (format!("{} itens em {} · {} de memória · {live}", group(files), letters.join(" "), fmt_mem(index::memory() as u64)), true)
+    (format!("{} itens em {} · {} de memória · {live}", group(files), letters.join(" "), fmt_mem(index::memory() as u64)), None, false)
 }
 
 fn intro(ui: &mut Ui, app: &mut App, x: f32, w: f32) {
@@ -567,52 +570,90 @@ fn intro(ui: &mut Ui, app: &mut App, x: f32, w: f32) {
     };
     let disks = "Discos com problema de saúde ficam de fora, para não forçar o disco. Dá para incluir em Opções.";
     let key = format!("Atalho: {} abre a pesquisa por cima de qualquer programa.", app.cfg.hk_find.label());
-    let tw = w - 48.0;
-    let hs: Vec<f32> = [body, admin, disks, key.as_str()].iter().map(|t| measure(t, 14.0, Weight::Regular, Some(tw)).1).collect();
-    let h = 64.0 + hs.iter().sum::<f32>() + 12.0 * 3.0 + 72.0;
-    let r = rect(x, 96.0, w, h);
+    let cw = w.min(860.0);
+    let tw = (cw - 48.0).max(160.0);
+    let paragraphs = [
+        (body, TEXT2, Weight::Regular),
+        (admin, TEXT2, Weight::Regular),
+        (disks, TEXT2, Weight::Regular),
+        (key.as_str(), TEXT, Weight::Semibold),
+    ];
+    let hs: Vec<f32> = paragraphs.iter().map(|(t, _, wt)| measure(t, 13.5, *wt, Some(tw)).1.ceil()).collect();
+    let h = 58.0 + hs.iter().sum::<f32>() + 10.0 * (paragraphs.len().saturating_sub(1) as f32) + 76.0;
+    let r = rect(x, 96.0, cw, h);
     ui.card_hero(r);
-    ui.title(rect(r.x + 24.0, r.y + 20.0, tw, 26.0), "Ligar a pesquisa");
-    let mut y = r.y + 58.0;
-    for (t, th) in [body, admin, disks, key.as_str()].iter().zip(&hs) {
-        ui.c.text_wrap(rect(r.x + 24.0, y, tw, th + 4.0), t, 14.0, TEXT2, Weight::Regular);
-        y += th + 12.0;
+    ui.c.text_fit(rect(r.x + 24.0, r.y + 20.0, tw, 26.0), "Ligar a pesquisa", 16.5, TEXT, Align::Left, Weight::Semibold);
+    let mut y = r.y + 56.0;
+    for ((t, col, wt), th) in paragraphs.iter().zip(&hs) {
+        ui.c.text_wrap(rect(r.x + 24.0, y, tw, th + 4.0), t, 13.5, *col, *wt);
+        y += th + 10.0;
     }
-    if ui.button_prism("find-on", rect(r.x + 24.0, r.bottom() - 60.0, 140.0, 40.0), "Ligar", true) {
+    if ui.button_prism("find-on", rect(r.x + 24.0, r.bottom() - 60.0, 148.0, 40.0), "Ligar", true) {
         app.set_search(true);
     }
 }
 
 const ENGINE_NOTE: &str = "Com o aplicativo instalado, a IA abre nele. Quando não dá para levar a pergunta pronta, ela vai copiada: cole com Ctrl+V.";
 
-/// Lugar de cada botão de buscador e IA, a partir do canto da área.
+/// Lugar de cada pílula de buscador e IA, a partir do canto da área.
 fn chips(w: f32) -> Vec<Rect> {
     let (mut x, mut y) = (0.0, 0.0);
     let mut out = Vec::new();
     for e in ENGINES {
-        let cw = (measure(e.name, 14.0, Weight::Regular, None).0 + 32.0).max(80.0);
+        let cw = Ui::pill_chip_raw_w(e.name).max(74.0);
         if x > 0.0 && x + cw > w {
             x = 0.0;
-            y += 40.0;
+            y += 35.0;
         }
-        out.push(rect(x, y, cw, 32.0));
-        x += cw + 8.0;
+        out.push(rect(x, y, cw, 28.0));
+        x += cw + 7.0;
     }
     out
 }
 
-/// Altura das opções para a largura da página.
+/// Lugar de cada pílula de disco dentro da coluna esquerda de Opções.
+fn drive_chips(drives: &[char], suspect: &[char], col_w: f32) -> (Vec<Rect>, f32) {
+    let (mut x, mut y) = (0.0, 0.0);
+    let mut out = Vec::new();
+    for &l in drives {
+        let bad = suspect.contains(&l);
+        let lbl = if bad { format!("{l}: ⚠") } else { format!("{l}:") };
+        let cw = (measure_raw(&lbl, 12.5, Weight::Semibold) + 24.0).max(54.0);
+        if x > 0.0 && x + cw > col_w {
+            x = 0.0;
+            y += 36.0;
+        }
+        out.push(rect(x, y, cw, 30.0));
+        x += cw + 8.0;
+    }
+    let h = out.last().map_or(30.0, |r| r.bottom());
+    (out, h)
+}
+
+/// Layout dos controles da coluna esquerda (atalho + reler + desligar) conforme a largura disponível.
+fn left_actions_h(col_w: f32) -> (f32, f32, f32, bool) {
+    let again_w = (measure("Ler os discos de novo", 12.5, Weight::Regular, None).0 + 24.0).max(146.0);
+    let off_w = (measure("Desligar", 12.5, Weight::Semibold, None).0 + 24.0).max(86.0);
+    let hk_w = 170.0;
+    let one_row = hk_w + 8.0 + again_w + 8.0 + off_w <= col_w;
+    (hk_w, again_w, off_w, one_row)
+}
+
+/// Altura exata do painel de opções para a largura `w`.
 fn options_h(app: &App, w: f32) -> f32 {
-    let mut h = 272.0;
-    if app.cfg.search_cmds {
-        h += 22.0;
-    }
+    let iw = (w - 32.0).max(240.0);
+    let col_w = ((iw - 18.0) / 2.0).max(160.0);
+    let suspect = app.suspect_letters();
+    let (_, drv_h) = drive_chips(&app.find_drives, &suspect, col_w);
+    let (_, _, _, one_row) = left_actions_h(col_w);
+    let left_h = 22.0 + drv_h + 14.0 + 22.0 + if one_row { 34.0 } else { 76.0 };
+    let right_h = 22.0 + 3.0 * 32.0 + if app.cfg.search_cmds { 30.0 + 20.0 } else { 0.0 };
+    let mut h = 16.0 + left_h.max(right_h) + 14.0;
     if app.cfg.search_web {
-        let iw = w - 40.0;
         let c = chips(iw);
-        h += 26.0 + c.last().map_or(0.0, |r| r.bottom()) + 12.0 + measure(ENGINE_NOTE, 13.0, Weight::Regular, Some(iw)).1 + 8.0;
+        h += 14.0 + 24.0 + c.last().map_or(0.0, |r| r.bottom()) + 10.0 + measure(ENGINE_NOTE, 12.0, Weight::Regular, Some(iw)).1.ceil() + 14.0;
     }
-    h + 12.0
+    h
 }
 
 fn options(ui: &mut Ui, app: &mut App, r: Rect) {
@@ -620,35 +661,41 @@ fn options(ui: &mut Ui, app: &mut App, r: Rect) {
     if app.find_drives.is_empty() {
         app.find_drives = crate::sys::mft::drives();
     }
-    let x = r.x + 20.0;
-    ui.c.text(rect(x, r.y + 14.0, 200.0, 20.0), "Discos", 13.0, MUTED, Align::Left, Weight::Regular);
+    let x = r.x + 16.0;
+    let iw = (r.w - 32.0).max(240.0);
+    let col_w = ((iw - 18.0) / 2.0).max(160.0);
+    let x2 = x + col_w + 18.0;
+    let top_y = r.y + 14.0;
+
+    // Coluna esquerda: Discos + Atalho + Reler / Desligar.
+    ui.c.text(rect(x, top_y, col_w, 18.0), "Discos", 12.0, MUTED, Align::Left, Weight::Semibold);
     let suspect = app.suspect_letters();
     let chosen = app.search_letters();
-    let mut cx = x;
+    let drives = app.find_drives.clone();
+    let (drv_rects, drv_h) = drive_chips(&drives, &suspect, col_w);
     let mut toggle = None;
-    for &l in &app.find_drives.clone() {
+    for (&l, dr) in drives.iter().zip(&drv_rects) {
         let on = chosen.contains(&l);
         let bad = suspect.contains(&l);
-        let label = format!("{l}:");
-        let c = rect(cx, r.y + 38.0, 56.0, 32.0);
+        let label = if bad { format!("{l}: ⚠") } else { format!("{l}:") };
+        let c = rect(x + dr.x, top_y + 22.0 + dr.y, dr.w, dr.h);
         let hover = ui.is_hover(c);
         let (bg, rim, fg) = if on {
-            (ACCENT.alpha(if hover { 0.24 } else { 0.16 }), ACCENT.alpha(0.55), ACCENT)
+            let tone = if bad { WARN } else { OK };
+            (tone.alpha(if hover { 0.24 } else { 0.16 }), tone.alpha(0.55), tone)
+        } else if bad {
+            (if hover { WARN.alpha(0.14) } else { BG }, WARN.alpha(0.55), WARN)
         } else {
-            (if hover { CARD2 } else { BG }, if bad { WARN.alpha(0.55) } else if hover { BORDER2 } else { BORDER }, if bad { WARN } else { MUTED })
+            (if hover { CARD2 } else { BG }, if hover { BORDER2 } else { BORDER }, TEXT2)
         };
-        ui.c.round(c, 16.0, bg);
-        ui.c.round_line(c, 16.0, rim, 1.0);
-        ui.c.text_raw(c, &label, 13.0, fg, Align::Center, if on { Weight::Semibold } else { Weight::Regular });
-        if ui.hit_as(&format!("find-d{l}"), c, &label, crate::ui::a11y::Role::Check, Some(on)) {
+        ui.c.round(c, c.h / 2.0, bg);
+        ui.c.round_line(c, c.h / 2.0, rim, 1.0);
+        ui.c.text_raw(c, &label, 12.5, fg, Align::Center, if on { Weight::Semibold } else { Weight::Regular });
+        if ui.hit_as(&format!("find-d{l}"), c, &format!("{l}:"), crate::ui::a11y::Role::Check, Some(on)) {
             toggle = Some(l);
         }
         if bad {
             ui.tip(c, "Disco com problema de saúde: ler ele inteiro força o disco");
-        }
-        cx += 64.0;
-        if cx + 56.0 > r.right() - 20.0 {
-            break;
         }
     }
     if let Some(l) = toggle {
@@ -666,47 +713,56 @@ fn options(ui: &mut Ui, app: &mut App, r: Rect) {
         }
         app.cfg.save();
     }
-    let ky = r.y + 86.0;
-    ui.c.text(rect(x, ky, 200.0, 20.0), "Atalho da janelinha", 13.0, MUTED, Align::Left, Weight::Regular);
-    if ui.hotkey("hk-find", rect(x, ky + 24.0, 230.0, 40.0), &mut app.cfg.hk_find) {
+
+    let ky = top_y + 22.0 + drv_h + 14.0;
+    ui.c.text(rect(x, ky, col_w, 18.0), "Atalho da janelinha", 12.0, MUTED, Align::Left, Weight::Semibold);
+    let (hk_w, again_w, off_w, one_row) = left_actions_h(col_w);
+    let row1_y = ky + 22.0;
+    let hk_rect = rect(x, row1_y, if one_row { hk_w } else { col_w.min(240.0) }, 34.0);
+    if ui.hotkey("hk-find", hk_rect, &mut app.cfg.hk_find) {
         app.cfg.save();
         app.register_hotkeys();
     }
-    let bx = r.right() - 20.0;
-    if ui.button("find-off", rect(bx - 120.0, ky + 24.0, 120.0, 40.0), "Desligar", false) {
-        ui.ask("find-off-ask", "Desligar a pesquisa?", "O índice sai da memória e do disco. Ao ligar de novo, os discos são lidos outra vez.");
-    }
-    if ui.answered("find-off-ask") {
-        app.set_search(false);
-    }
-    if ui.button("find-again", rect(bx - 120.0 - 12.0 - 170.0, ky + 24.0, 170.0, 40.0), "Ler os discos de novo", false) {
+    let (again_r, off_r) = if one_row {
+        (rect(hk_rect.right() + 8.0, row1_y, again_w, 34.0), rect(hk_rect.right() + 8.0 + again_w + 8.0, row1_y, off_w, 34.0))
+    } else {
+        let row2_y = row1_y + 42.0;
+        let aw = again_w.min((col_w - off_w - 8.0).max(110.0));
+        (rect(x, row2_y, aw, 34.0), rect(x + aw + 8.0, row2_y, off_w, 34.0))
+    };
+    if ui.button("find-again", again_r, "Ler os discos de novo", false) {
         index::refresh();
         if app.cfg.search_cmds {
             cmds::rebuild(app.hub.0 as isize);
         }
     }
+    if ui.button_tone("find-off", off_r, "Desligar", REC, true) {
+        ui.ask("find-off-ask", "Desligar a pesquisa?", "O índice sai da memória e do disco. Ao ligar de novo, os discos são lidos outra vez.");
+    }
+    if ui.answered("find-off-ask") {
+        app.set_search(false);
+    }
 
-    // O que mais aparece na pesquisa.
-    let iw = r.w - 40.0;
-    ui.c.fill(rect(x, r.y + 166.0, iw, 1.0), LINE);
-    ui.c.text(rect(x, r.y + 178.0, iw, 20.0), "Na pesquisa também", 13.0, MUTED, Align::Left, Weight::Regular);
-    let col = (iw - 20.0) / 2.0;
-    let x2 = x + col + 20.0;
-    let mut y = r.y + 204.0;
+    // Coluna direita: switches pílula ("Na pesquisa também").
+    ui.c.text(rect(x2, top_y, col_w, 18.0), "Na pesquisa também", 12.0, MUTED, Align::Left, Weight::Semibold);
+    let mut ry = top_y + 22.0;
     let mut changed = false;
-    let c1 = rect(x, y, col, 30.0);
-    if ui.check("find-apps", c1, "Programas instalados primeiro", &mut app.cfg.search_apps) {
+    let s1 = rect(x2, ry, col_w, 28.0);
+    if ui.switch("find-apps", s1, "Programas instalados primeiro", &mut app.cfg.search_apps) {
         changed = true;
     }
-    ui.tip(c1, "Programas do menu Iniciar que combinam com o texto aparecem no topo. Enter abre, Ctrl+Shift+Enter abre como administrador.");
-    let c2 = rect(x2, y, col, 30.0);
-    if ui.check("find-web", c2, "Pesquisar na internet e perguntar a IAs", &mut app.cfg.search_web) {
+    ui.tip(s1, "Programas do menu Iniciar que combinam com o texto aparecem no topo. Enter abre, Ctrl+Shift+Enter abre como administrador.");
+    ry += 32.0;
+
+    let s2 = rect(x2, ry, col_w, 28.0);
+    if ui.switch("find-web", s2, "Pesquisar na internet e perguntar a IAs", &mut app.cfg.search_web) {
         changed = true;
     }
-    ui.tip(c2, "O texto vira pesquisa no navegador padrão ou pergunta a uma IA. Perguntas vêm no topo; o resto, depois dos primeiros arquivos.");
-    y += 34.0;
-    let c3 = rect(x, y, col, 30.0);
-    if ui.check("find-cmds", c3, "Comandos com > (PowerShell e CMD)", &mut app.cfg.search_cmds) {
+    ui.tip(s2, "O texto vira pesquisa no navegador padrão ou pergunta a uma IA. Perguntas vêm no topo; o resto, depois dos primeiros arquivos.");
+    ry += 32.0;
+
+    let s3 = rect(x2, ry, col_w, 28.0);
+    if ui.switch("find-cmds", s3, "Comandos com > (PowerShell e CMD)", &mut app.cfg.search_cmds) {
         changed = true;
         if app.cfg.search_cmds {
             cmds::ensure(app.hub.0 as isize);
@@ -715,44 +771,41 @@ fn options(ui: &mut Ui, app: &mut App, r: Rect) {
             cmds::term_stop();
         }
     }
-    ui.tip(c3, "Comece com > para rodar um comando. Enter roda sem administrador, Ctrl+Shift+Enter como administrador, Tab completa.");
+    ui.tip(s3, "Comece com > para rodar um comando. Enter roda sem administrador, Ctrl+Shift+Enter como administrador, Tab completa.");
+    ry += 32.0;
+
     if app.cfg.search_cmds {
-        let c4 = rect(x2, y, col, 30.0);
-        if ui.check("find-term", c4, "Completar como o terminal", &mut app.cfg.search_term) {
+        let s4 = rect(x2 + 14.0, ry, (col_w - 14.0).max(100.0), 26.0);
+        if ui.switch("find-term", s4, "Completar como o terminal", &mut app.cfg.search_term) {
             changed = true;
             if !app.cfg.search_term {
                 cmds::term_stop();
             }
         }
-        ui.tip(c4, "Mantém um PowerShell escondido enquanto você digita um comando, para completar caminhos, parâmetros e o histórico como o terminal. Ele fecha sozinho depois de 2 minutos parado.");
+        ui.tip(s4, "Mantém um PowerShell escondido enquanto você digita um comando, para completar caminhos, parâmetros e o histórico como o terminal. Ele fecha sozinho depois de 2 minutos parado.");
         let st = match cmds::count() {
             Some(n) => format!("Lista de comandos: {}", group(n as u64)),
             None => "Lendo a lista de comandos…".to_string(),
         };
-        ui.c.text(rect(x + 28.0, y + 32.0, col - 28.0, 18.0), &st, 12.0, MUTED, Align::Left, Weight::Regular);
-        y += 22.0;
+        ui.c.text_fit(rect(x2 + 14.0, ry + 28.0, (col_w - 14.0).max(100.0), 18.0), &st, 11.5, MUTED, Align::Left, Weight::Regular);
+        ry += 50.0;
     }
-    y += 38.0;
+
     if app.cfg.search_web {
-        ui.c.text(rect(x, y, iw, 20.0), "Buscadores e IAs", 13.0, MUTED, Align::Left, Weight::Regular);
-        y += 26.0;
+        let left_bottom = if one_row { row1_y + 34.0 } else { row1_y + 76.0 };
+        let mut wy = left_bottom.max(ry) + 12.0;
+        ui.c.fill(rect(x, wy, iw, 1.0), LINE);
+        wy += 12.0;
+        ui.c.text(rect(x, wy, iw, 18.0), "Buscadores e IAs", 12.0, MUTED, Align::Left, Weight::Semibold);
+        wy += 24.0;
         let on = quick::chosen(&app.cfg.search_engines);
         let mut flip = None;
         let places = chips(iw);
         for (i, p) in places.iter().enumerate() {
-            let c = rect(x + p.x, y + p.y, p.w, p.h);
+            let c = rect(x + p.x, wy + p.y, p.w, p.h);
             let active = on.contains(&i);
-            let hover = ui.is_hover(c);
             let col = if ENGINES[i].ai { VIOLET } else { ACCENT };
-            let (bg, rim, fg) = if active {
-                (col.alpha(if hover { 0.24 } else { 0.16 }), col.alpha(0.55), col)
-            } else {
-                (if hover { CARD2 } else { BG }, if hover { BORDER2 } else { BORDER }, TEXT2)
-            };
-            ui.c.round(c, 16.0, bg);
-            ui.c.round_line(c, 16.0, rim, 1.0);
-            ui.c.text_fit_raw(c.inset_xy(8.0, 0.0), ENGINES[i].name, 13.0, fg, Align::Center, if active { Weight::Semibold } else { Weight::Regular });
-            if ui.hit_as(&format!("find-e{i}"), c, ENGINES[i].name, crate::ui::a11y::Role::Check, Some(active)) {
+            if ui.pill_chip_raw(&format!("find-e{i}"), c, ENGINES[i].name, active, col) {
                 flip = Some(i);
             }
             if quick::engine_app(i).is_some() {
@@ -771,9 +824,9 @@ fn options(ui: &mut Ui, app: &mut App, r: Rect) {
             app.cfg.search_engines = if keys.is_empty() { "-".into() } else { keys.join(",") };
             changed = true;
         }
-        y += places.last().map_or(0.0, |p| p.bottom()) + 12.0;
-        let nh = measure(ENGINE_NOTE, 13.0, Weight::Regular, Some(iw)).1;
-        ui.c.text_wrap(rect(x, y, iw, nh + 4.0), ENGINE_NOTE, 13.0, MUTED, Weight::Regular);
+        wy += places.last().map_or(0.0, |p| p.bottom()) + 10.0;
+        let nh = measure(ENGINE_NOTE, 12.0, Weight::Regular, Some(iw)).1.ceil();
+        ui.c.text_wrap(rect(x, wy, iw, nh + 4.0), ENGINE_NOTE, 12.0, MUTED, Weight::Regular);
     }
     if changed {
         app.cfg.save();
@@ -880,33 +933,112 @@ fn empty_hint(ui: &Ui, r: Rect, app: &App, st: &Find) {
     ui.c.text_wrap(r, t, 14.0, MUTED, Weight::Regular);
 }
 
+/// Insere ou alterna uma dica rápida de sintaxe no texto de busca.
+fn apply_syntax_chip(q: &mut String, token: &str) {
+    let trimmed = q.trim();
+    if token == ">" {
+        if trimmed.starts_with('>') {
+            q.clear();
+        } else {
+            *q = "> ".to_string();
+        }
+        return;
+    }
+    if trimmed.is_empty() {
+        *q = token.to_string();
+    } else if trimmed == token {
+        q.clear();
+    } else if !q.ends_with(' ') {
+        q.push(' ');
+        q.push_str(token);
+    } else {
+        q.push_str(token);
+    }
+}
+
+fn syntax_chip_active(q: &str, token: &str) -> bool {
+    let t = q.trim_start();
+    if token == ">" {
+        return t.starts_with('>');
+    }
+    q.split_whitespace().any(|w| {
+        let lw = w.to_ascii_lowercase();
+        if token == "!" {
+            lw.starts_with('!')
+        } else if token == "*.mp4" {
+            lw.contains('*')
+        } else {
+            lw.starts_with(token)
+        }
+    })
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    header_room(ui, a, "Pesquisar arquivos", "Acha arquivos e pastas pelo nome em todos os discos, enquanto você digita.", 160.0);
     let x = a.x + 28.0;
-    let w = a.w - 56.0;
+    let w = (a.w - 56.0).max(320.0);
     if !app.cfg.search_on {
+        header(ui, a, "Pesquisar arquivos", "Acha arquivos e pastas pelo nome em todos os discos, enquanto você digita.");
         intro(ui, app, x, w);
         return;
     }
-    if ui.button_ex("find-opts", rect(a.right() - 28.0 - 120.0, 30.0, 120.0, 36.0), "Opções", app.find_opts, true) {
+
+    let opts_w = (measure("Opções", 13.5, Weight::Semibold, None).0 + 30.0).max(108.0);
+    let opts_x = a.right() - 28.0 - opts_w;
+    let hk_lbl = app.cfg.hk_find.label();
+    let hk_chip = if hk_lbl.is_empty() { String::new() } else { format!("{}: {hk_lbl}", crate::i18n::tr("Janelinha")) };
+    let hk_w = if hk_chip.is_empty() { 0.0 } else { (measure_raw(&hk_chip, 12.0, Weight::Regular) + 22.0).max(110.0) };
+    let head_right = if hk_w > 0.0 && a.w >= 760.0 { opts_x - 8.0 - hk_w } else { opts_x };
+    let room = (a.right() - head_right + 16.0).max(160.0);
+    header_room(ui, a, "Pesquisar arquivos", "Acha arquivos e pastas pelo nome em todos os discos, enquanto você digita.", room);
+
+    if hk_w > 0.0 && a.w >= 760.0 {
+        let hr = rect(opts_x - 8.0 - hk_w, 33.0, hk_w, 30.0);
+        ui.c.round(hr, 15.0, CARD);
+        ui.c.round_line(hr, 15.0, BORDER, 1.0);
+        ui.c.text_fit_raw(hr.inset_xy(10.0, 0.0), &hk_chip, 12.0, TEXT2, Align::Center, Weight::Regular);
+        ui.tip(hr, "Atalho global que abre a pesquisa flutuante por cima de qualquer programa.");
+    }
+    let opts_r = rect(opts_x, 30.0, opts_w, 36.0);
+    let opts_hit = if app.find_opts {
+        ui.button_tone("find-opts", opts_r, "Opções", ACCENT, true)
+    } else {
+        ui.button_ex("find-opts", opts_r, "Opções", false, true)
+    };
+    if opts_hit {
         app.find_opts = !app.find_opts;
     }
+
     app.find.take();
-    let top = 96.0;
-    let mut y = top + 40.0 + 10.0;
+    if app.find_opts && app.find_drives.is_empty() {
+        app.find_drives = crate::sys::mft::drives();
+    }
+    let top = 92.0;
+    let mut y = top + 48.0;
     let opts_h = options_h(app, w);
-    let list_y = y + 26.0 + if app.find_opts { opts_h + 12.0 } else { 0.0 } + 32.0;
-    let list = rect(x, list_y, w, a.bottom() - 16.0 - list_y);
+    let table_y = y + 26.0 + 30.0 + if app.find_opts { opts_h + 12.0 } else { 0.0 };
+    let table_r = rect(x, table_y, w, (a.bottom() - 18.0 - table_y).max(140.0));
+    let list = rect(table_r.x + 8.0, table_r.y + 38.0, table_r.w - 16.0, (table_r.h - 46.0).max(64.0));
     let page = ((list.h / ROW) as usize).max(1);
     if keys(ui, app, false, page) {
         ui.s.needs_redraw = true;
     }
+
+    // Campo de busca instantânea + botão Limpar quando há texto.
     let mut q = std::mem::take(&mut app.find.q);
-    let sb = rect(x, top, w, 40.0);
+    let has_q = !q.is_empty();
+    let clear_w = if has_q { (measure("Limpar", 13.0, Weight::Regular, None).0 + 24.0).max(76.0) } else { 0.0 };
+    let sb_w = if has_q { (w - clear_w - 8.0).max(180.0) } else { w };
+    let sb = rect(x, top, sb_w, 40.0);
     if ui.focused(SEARCH) {
         ui.c.round(sb.inset(-2.0), 11.0, ACCENT.alpha(0.10));
     }
     ui.search(SEARCH, sb, &mut q, "Nome do arquivo ou da pasta");
+    if has_q && ui.button("find-clear", rect(sb.right() + 8.0, top, clear_w, 40.0), "Limpar", false) {
+        q.clear();
+        app.find.clear();
+        crate::ui::focus_on(ui.s, SEARCH);
+        ui.s.needs_redraw = true;
+    }
     app.find.q = q;
     if ui.s.capturing == 0 && !ui.s.covered() {
         crate::ui::focus_on(ui.s, SEARCH);
@@ -915,7 +1047,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     app.find.extras(&app.cfg, notify);
     app.find.send(notify, 0);
 
-    let (status, _) = status_line(app);
+    // Linha de status + barra de progresso tonal durante indexação + contador de resultados.
+    let (status, prog, is_indexing) = status_info(app);
     let count = if app.find.cmd || app.find.q.trim().is_empty() || app.find.hits_query != app.find.q {
         String::new()
     } else {
@@ -924,31 +1057,86 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     };
     let tr_count = crate::i18n::tr(&count);
     let cw = if tr_count.is_empty() { 0.0 } else { (measure_raw(&tr_count, 11.5, Weight::Semibold) + 18.0).max(28.0) };
-    ui.c.text(rect(x + 2.0, y, (w - cw - 12.0).max(60.0), 20.0), &status, 13.0, MUTED, Align::Left, Weight::Regular);
+    let status_max_w = (w - cw - if prog.is_some() { 164.0 } else { 12.0 }).max(100.0);
+    let status_tr = crate::i18n::tr(&status);
+    let status_tw = measure_raw(&status_tr, 12.5, Weight::Regular).min(status_max_w);
+    ui.c.text_fit_raw(
+        rect(x + 2.0, y, status_max_w, 22.0),
+        &status_tr,
+        12.5,
+        if is_indexing { ACCENT } else { MUTED },
+        Align::Left,
+        if is_indexing { Weight::Semibold } else { Weight::Regular },
+    );
+    if let Some(frac) = prog {
+        let bx = x + 2.0 + status_tw + 12.0;
+        let max_bw = (x + w - cw - 12.0 - bx).min(150.0);
+        if max_bw >= 60.0 {
+            ui.progress_bar(rect(bx, y + 8.0, max_bw, 6.0), frac, ACCENT);
+        }
+    }
     if !tr_count.is_empty() {
-        ui.badge_raw(x + w - cw, y - 1.0, 22.0, &tr_count, ACCENT);
+        ui.badge_raw(x + w - cw, y, 22.0, &tr_count, ACCENT);
     }
     y += 26.0;
+
+    // Pílulas rápidas de dicas de sintaxe (ext:, pasta:, *.mp4, !, >).
+    let mut sx = x;
+    let hint_lbl = crate::i18n::tr("Sintaxe:");
+    let hl_w = measure_raw(&hint_lbl, 11.5, Weight::Semibold) + 8.0;
+    ui.c.text_raw(rect(sx, y + 1.0, hl_w, 24.0), &hint_lbl, 11.5, MUTED, Align::Left, Weight::Semibold);
+    sx += hl_w;
+    let mut chips_spec: Vec<(&str, &str, &str)> = vec![
+        ("ext:", "ext:", "Filtra por extensão, ex.: ext:pdf"),
+        ("pasta:", "pasta:", "Mostra apenas pastas"),
+        ("*.mp4", "*.mp4", "Busca com curinga no nome"),
+        ("!", "!", "Exclui uma palavra, ex.: !temp"),
+    ];
+    if app.cfg.search_cmds {
+        chips_spec.push((">", ">", "Executa comando no PowerShell ou CMD"));
+    }
+    for (lbl, tok, tip) in chips_spec {
+        let pw = Ui::pill_chip_raw_w(lbl);
+        if sx + pw > x + w {
+            break;
+        }
+        let cr = rect(sx, y + 1.0, pw, 24.0);
+        let active = syntax_chip_active(&app.find.q, tok);
+        if ui.pill_chip_raw(&format!("find-syn-{tok}"), cr, lbl, active, ACCENT) {
+            apply_syntax_chip(&mut app.find.q, tok);
+            app.find.sel = 0;
+            crate::ui::focus_on(ui.s, SEARCH);
+            ui.s.needs_redraw = true;
+        }
+        ui.tip(cr, tip);
+        sx += pw + 6.0;
+    }
+    y += 30.0;
+
     if app.find_opts {
         options(ui, app, rect(x, y, w, opts_h));
-        y += opts_h + 12.0;
     }
 
-    // Cabeçalho das colunas: clicar ordena, de novo inverte, a terceira volta à relevância.
-    let size_w = 92.0;
-    let date_w = 136.0;
-    let name_w = ((w - size_w - date_w - 40.0) * 0.42).max(140.0);
+    // Cartão da tabela de resultados.
+    ui.card(table_r);
+    let hdr_y = table_r.y + 6.0;
+    let menu_col_w = 28.0;
+    let size_w = 88.0;
+    let date_w = 132.0;
+    let inner_w = (table_r.w - 16.0).max(240.0);
+    let name_w = ((inner_w - size_w - date_w - menu_col_w - 36.0) * 0.44).max(120.0);
+    let folder_w = (inner_w - name_w - size_w - date_w - menu_col_w - 36.0).max(100.0);
     let cols = [
-        (Sort::Name, "Nome", rect(x + 10.0, y, name_w, 28.0), false),
-        (Sort::Folder, "Pasta", rect(x + 18.0 + name_w, y, w - name_w - size_w - date_w - 40.0, 28.0), false),
-        (Sort::Size, "Tamanho", rect(x + w - date_w - size_w - 18.0, y, size_w, 28.0), true),
-        (Sort::Date, "Modificado", rect(x + w - date_w - 8.0, y, date_w, 28.0), true),
+        (Sort::Name, "Nome", rect(table_r.x + 16.0, hdr_y, name_w, 28.0), false),
+        (Sort::Folder, "Pasta", rect(table_r.x + 24.0 + name_w, hdr_y, folder_w, 28.0), false),
+        (Sort::Size, "Tamanho", rect(table_r.right() - menu_col_w - date_w - size_w - 22.0, hdr_y, size_w, 28.0), true),
+        (Sort::Date, "Modificado", rect(table_r.right() - menu_col_w - date_w - 12.0, hdr_y, date_w, 28.0), true),
     ];
     for (sort, label, r, right) in cols {
         let on = app.find.sort == sort;
         let text = if on { format!("{label} {}", if app.find.desc { "↓" } else { "↑" }) } else { label.to_string() };
         let hover = ui.is_hover(r);
-        ui.c.text(r, &text, 13.0, if on || hover { TEXT } else { MUTED }, if right { Align::Right } else { Align::Left }, Weight::Semibold);
+        ui.c.text_fit(r, &text, 12.5, if on { ACCENT } else if hover { TEXT } else { MUTED }, if right { Align::Right } else { Align::Left }, Weight::Semibold);
         if ui.hit(&format!("find-col-{label}"), r) {
             let first_desc = matches!(sort, Sort::Size | Sort::Date);
             if !on {
@@ -963,11 +1151,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.s.needs_redraw = true;
         }
     }
-    ui.c.fill(rect(x, list.y - 3.0, w, 1.0), LINE);
+    ui.c.fill(rect(table_r.x + 8.0, table_r.y + 35.0, table_r.w - 16.0, 1.0), LINE);
 
     let n = app.find.rows();
     if n == 0 {
-        empty_hint(ui, rect(x + 10.0, list.y + 12.0, w - 20.0, 60.0), app, &app.find);
+        empty_hint(ui, rect(list.x + 10.0, list.y + 10.0, (list.w - 20.0).max(120.0), (list.h - 20.0).max(40.0)), app, &app.find);
         menu(ui, app, false);
         return;
     }
@@ -992,28 +1180,33 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let off = local_offset();
     let dbl = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
     let tab = app.find.tab_row();
-    let [c0, c1, _, c3] = cols.map(|c| c.2);
+    let [c0, c1, c2, c3] = cols.map(|c| c.2);
     for (j, row) in rows.iter().enumerate() {
         let i = first + j;
         let r = rect(list.x, list.y + i as f32 * ROW, list.w, ROW - 2.0);
         let sel = i == app.find.sel;
+        let hov = ui.is_hover(r);
         if sel {
             ui.c.round(r, 8.0, CARD2);
             ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
-        } else if ui.is_hover(r) {
-            ui.c.round(r, 8.0, CARD2);
-            ui.c.round_line(r, 8.0, BORDER2.alpha(0.6), 1.0);
+            ui.c.round(rect(r.x + 1.0, r.y + 6.0, 3.0, r.h - 12.0), 1.5, ACCENT);
+        } else if hov {
+            ui.c.round(r, 8.0, CARD2.alpha(0.72));
+            ui.c.round_line(r, 8.0, BORDER2.alpha(0.55), 1.0);
         }
         let Row::File(_) = row else {
             let Some(e) = app.find.extra(*row).cloned() else { continue };
             let v = view(&e, &app.find.q, tab == Some(i));
             draw_icon(ui, &v, rect(r.x + 10.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0));
-            label(ui, rect(c0.x + 28.0, r.y, c0.w - 28.0, r.h), &v.title, v.title_raw, 14.0, TEXT, Align::Left, Weight::Semibold);
-            label(ui, rect(c1.x, r.y, c1.w, r.h), &v.sub, v.sub_raw, 13.0, TEXT2, Align::Left, Weight::Regular);
+            label(ui, rect(c0.x + 26.0, r.y, (c0.w - 26.0).max(40.0), r.h), &v.title, v.title_raw, 13.5, if sel { WHITE } else { TEXT }, Align::Left, Weight::Semibold);
+            label(ui, rect(c1.x, r.y, c1.w, r.h), &v.sub, v.sub_raw, 12.5, TEXT2, Align::Left, Weight::Regular);
             if !v.side.is_empty() {
                 let sw = (measure(&v.side, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-                let sc = if matches!(e, Extra::Web(_)) { VIOLET } else { ACCENT };
-                ui.badge(c3.right() - sw, r.y + (r.h - 20.0) / 2.0, 20.0, &v.side, sc);
+                let sc = match e {
+                    Extra::Web(k) if ENGINES[k].ai => VIOLET,
+                    _ => ACCENT,
+                };
+                ui.badge(r.right() - sw - 8.0, r.y + (r.h - 20.0) / 2.0, 20.0, &v.side, sc);
             }
             let k = u64::MAX - i as u64;
             if ui.hit(&format!("find-r{i}"), r) {
@@ -1036,14 +1229,30 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         };
         let path = it.path();
         ui.kind_icon(&path, &it.name, it.dir, rect(r.x + 10.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0));
-        let c2 = cols[2].2;
-        ui.c.text_raw(rect(c0.x + 28.0, r.y, c0.w - 28.0, r.h), &it.name, 14.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(c1.x, r.y, c1.w, r.h), &it.folder, 13.0, TEXT2, Align::Left, Weight::Regular);
-        if !it.dir {
-            ui.c.text_raw(rect(c2.x, r.y, c2.w, r.h), &fmt_size(it.size), 13.0, MUTED, Align::Right, Weight::Regular);
+        ui.c.text_raw(rect(c0.x + 26.0, r.y, (c0.w - 26.0).max(40.0), r.h), &it.name, 13.5, if sel { WHITE } else { TEXT }, Align::Left, if sel { Weight::Semibold } else { Weight::Regular });
+        ui.c.text_raw(rect(c1.x, r.y, c1.w, r.h), &it.folder, 12.5, TEXT2, Align::Left, Weight::Regular);
+        if it.dir {
+            ui.c.text(rect(c2.x, r.y, c2.w, r.h), "Pasta", 12.5, MUTED, Align::Right, Weight::Regular);
+        } else {
+            ui.c.text_raw(rect(c2.x, r.y, c2.w, r.h), &fmt_size(it.size), 12.5, MUTED, Align::Right, Weight::Regular);
         }
-        ui.c.text_raw(rect(c3.x, r.y, c3.w, r.h), &fmt_date(it.mtime, off), 13.0, MUTED, Align::Right, Weight::Regular);
-        if ui.hit(&format!("find-r{i}"), r) {
+        ui.c.text_raw(rect(c3.x, r.y, c3.w, r.h), &fmt_date(it.mtime, off), 12.5, MUTED, Align::Right, Weight::Regular);
+
+        let mbtn = rect(r.right() - 26.0, r.y + (r.h - 24.0) / 2.0, 22.0, 24.0);
+        let mhov = ui.is_hover(mbtn);
+        if sel || hov || mhov {
+            if mhov {
+                ui.c.round(mbtn, 6.0, BORDER);
+            }
+            ui.c.text_raw(mbtn, "⋮", 13.5, if mhov { TEXT } else { MUTED }, Align::Center, Weight::Semibold);
+        }
+        let mut opened_menu = false;
+        if ui.hit_as(&format!("find-m{i}"), mbtn, "Ações", crate::ui::a11y::Role::Button, None) {
+            open_menu(ui, &mut app.find, i, k);
+            opened_menu = true;
+        }
+        let row_hit_r = rect(r.x, r.y, (mbtn.x - r.x - 2.0).max(40.0), r.h);
+        if !opened_menu && ui.hit(&format!("find-r{i}"), row_hit_r) {
             let again = app.find.click.is_some_and(|(ck, t)| ck == k && t.elapsed() <= dbl);
             if again {
                 app.find.click = None;
@@ -1081,15 +1290,28 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     if keys(ui, app, true, POP_ROWS) {
         ui.s.needs_redraw = true;
     }
-    ui.c.fill(t, BG);
-    ui.c.grad_h(rect(t.x, t.y, t.w, 2.0), &[(0.0, ACCENT_DEEP.alpha(0.25)), (0.5, ACCENT.alpha(0.75)), (1.0, ACCENT_DEEP.alpha(0.25))]);
-    let mut q = std::mem::take(&mut app.pop.q);
-    let psb = rect(t.x + 14.0, t.y + 12.0, t.w - 28.0, 40.0);
+    // Estética obsidiana alinhada à paleta Ctrl+K (sem gradiente arco-íris).
+    ui.c.fill(t, rgb(0x141923));
+    ui.c.round_line(t, 10.0, BORDER2, 1.0);
+    ui.c.round_grad_h(
+        rect(t.x + 14.0, t.y + 1.0, (t.w - 28.0).max(40.0), 2.0),
+        1.0,
+        &[(0.0, ACCENT_DEEP.alpha(0.20)), (0.5, ACCENT.alpha(0.78)), (1.0, ACCENT_DEEP.alpha(0.20))],
+    );
+
+    let esc_w = 46.0;
+    let psb = rect(t.x + 14.0, t.y + 12.0, (t.w - 28.0 - esc_w - 8.0).max(160.0), 40.0);
     if ui.focused(POP_SEARCH) {
         ui.c.round(psb.inset(-2.0), 11.0, ACCENT.alpha(0.10));
     }
+    let mut q = std::mem::take(&mut app.pop.q);
     ui.search(POP_SEARCH, psb, &mut q, "Pesquisar arquivos e pastas");
     app.pop.q = q;
+    let esc_r = rect(psb.right() + 8.0, t.y + 16.0, esc_w, 32.0);
+    if ui.button("pop-esc", esc_r, "Esc", false) {
+        app.close_find();
+        return;
+    }
     if !ui.s.covered() {
         crate::ui::focus_on(ui.s, POP_SEARCH);
     }
@@ -1102,18 +1324,18 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     }
     let foot = rect(t.x + 16.0, t.bottom() - POP_FOOT, t.w - 32.0, POP_FOOT - 6.0);
     let n = app.pop.rows();
-    let busy = index::status().iter().find(|d| d.state != index::State::Ready).is_some() || index::status().is_empty();
+    let busy = index::status().iter().any(|d| d.state != index::State::Ready) || index::status().is_empty();
     if !app.pop.q.trim().is_empty() && n == 0 {
         let msg = if app.pop.cmd {
             if cmd_line(&app.pop.q).is_empty() { "Digite um comando do PowerShell ou do CMD.".to_string() } else { String::new() }
         } else if busy && index::status().iter().all(|d| d.state != index::State::Ready) {
-            status_line(app).0
+            status_info(app).0
         } else if app.pop.hits_query != app.pop.q {
             String::new()
         } else {
             "Nada encontrado.".to_string()
         };
-        ui.c.text(rect(t.x + 24.0, t.y + POP_TOP, t.w - 48.0, POP_ROW), &msg, 14.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(t.x + 24.0, t.y + POP_TOP, t.w - 48.0, POP_ROW), &msg, 13.5, MUTED, Align::Left, Weight::Regular);
     }
     // A janela mostra até oito linhas e rola junto com a seleção.
     let first = app.pop.sel.saturating_sub(POP_ROWS - 1).min(n.saturating_sub(POP_ROWS));
@@ -1128,24 +1350,35 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     let side = 150.0;
     for (j, row) in rows.iter().enumerate() {
         let i = first + j;
-        let r = rect(t.x + 8.0, t.y + POP_TOP + j as f32 * POP_ROW, t.w - 16.0, POP_ROW - 2.0);
-        if i == app.pop.sel {
-            ui.c.round(r, 8.0, CARD2);
-            ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
-            ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
+        let r = rect(t.x + 10.0, t.y + POP_TOP + j as f32 * POP_ROW, t.w - 20.0, POP_ROW - 4.0);
+        let active = i == app.pop.sel;
+        if active {
+            ui.c.round(r, 9.0, CARD);
+            ui.c.round_line(r, 9.0, ACCENT.alpha(0.45), 1.0);
+            ui.c.round(rect(r.x + 1.0, r.y + 9.0, 3.0, r.h - 18.0), 1.5, ACCENT);
         } else if ui.is_hover(r) {
-            ui.c.round(r, 8.0, CARD2.alpha(0.65));
+            ui.c.round(r, 9.0, CARD.alpha(0.75));
+            ui.c.round_line(r, 9.0, BORDER.alpha(0.6), 1.0);
         }
+        let ib = rect(r.x + 12.0, r.y + (r.h - 30.0) / 2.0, 30.0, 30.0);
+        ui.c.round(ib, 7.0, if active { ACCENT.alpha(0.14) } else { BG });
+        ui.c.round_line(ib, 7.0, if active { ACCENT.alpha(0.32) } else { BORDER }, 1.0);
+
         let Row::File(_) = row else {
             let Some(e) = app.pop.extra(*row).cloned() else { continue };
             let v = view(&e, &app.pop.q, tab == Some(i));
-            draw_icon(ui, &v, rect(r.x + 14.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0));
-            label(ui, rect(r.x + 56.0, r.y + 5.0, r.w - 56.0 - side - 12.0, 22.0), &v.title, v.title_raw, 15.0, TEXT, Align::Left, Weight::Semibold);
-            label(ui, rect(r.x + 56.0, r.y + 26.0, r.w - 56.0 - side - 12.0, 18.0), &v.sub, v.sub_raw, 12.0, MUTED, Align::Left, Weight::Regular);
+            draw_icon(ui, &v, rect(ib.x + 4.0, ib.y + 4.0, 22.0, 22.0));
+            let badge_w = if v.side.is_empty() { 0.0 } else { (measure(&v.side, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0) + 12.0 };
+            let tw = (r.w - 54.0 - badge_w - 14.0).max(80.0);
+            label(ui, rect(r.x + 52.0, r.y + 5.0, tw, 20.0), &v.title, v.title_raw, 14.5, if active { WHITE } else { TEXT }, Align::Left, Weight::Semibold);
+            label(ui, rect(r.x + 52.0, r.y + 25.0, tw, 17.0), &v.sub, v.sub_raw, 12.0, MUTED, Align::Left, Weight::Regular);
             if !v.side.is_empty() {
                 let sw = (measure(&v.side, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-                let sc = if matches!(e, Extra::Web(_)) { VIOLET } else { ACCENT };
-                ui.badge(r.right() - sw - 12.0, r.y + (r.h - 22.0) / 2.0, 22.0, &v.side, sc);
+                let sc = match e {
+                    Extra::Web(k) if ENGINES[k].ai => VIOLET,
+                    _ => ACCENT,
+                };
+                ui.badge(r.right() - sw - 10.0, r.y + (r.h - 22.0) / 2.0, 22.0, &v.side, sc);
             }
             if ui.hit(&format!("pop-r{i}"), r) {
                 pick_extra = Some(i);
@@ -1154,16 +1387,17 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
         };
         let Some((it, k)) = items.next() else { continue };
         let Some(it) = it else {
-            ui.c.text(rect(r.x + 56.0, r.y, r.w - 72.0, r.h), "Apagado ou movido", 13.0, MUTED, Align::Left, Weight::Regular);
+            ui.c.text(rect(r.x + 52.0, r.y, r.w - 68.0, r.h), "Apagado ou movido", 13.0, MUTED, Align::Left, Weight::Regular);
             continue;
         };
         let path = it.path();
-        ui.kind_icon(&path, &it.name, it.dir, rect(r.x + 14.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0));
-        ui.c.text_raw(rect(r.x + 56.0, r.y + 5.0, r.w - 56.0 - side - 12.0, 22.0), &it.name, 15.0, TEXT, Align::Left, Weight::Semibold);
-        ui.c.text_raw(rect(r.x + 56.0, r.y + 26.0, r.w - 56.0 - side - 12.0, 18.0), &it.folder, 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.kind_icon(&path, &it.name, it.dir, rect(ib.x + 4.0, ib.y + 4.0, 22.0, 22.0));
+        let tw = (r.w - 52.0 - side - 14.0).max(80.0);
+        ui.c.text_raw(rect(r.x + 52.0, r.y + 5.0, tw, 20.0), &it.name, 14.5, if active { WHITE } else { TEXT }, Align::Left, Weight::Semibold);
+        ui.c.text_raw(rect(r.x + 52.0, r.y + 25.0, tw, 17.0), &it.folder, 12.0, MUTED, Align::Left, Weight::Regular);
         let info = if it.dir { "Pasta".to_string() } else { fmt_size(it.size) };
-        ui.c.text(rect(r.right() - side - 12.0, r.y + 5.0, side, 22.0), &info, 12.0, TEXT2, Align::Right, Weight::Regular);
-        ui.c.text_raw(rect(r.right() - side - 12.0, r.y + 26.0, side, 18.0), &fmt_date(it.mtime, off), 12.0, MUTED, Align::Right, Weight::Regular);
+        ui.c.text(rect(r.right() - side - 12.0, r.y + 5.0, side, 20.0), &info, 12.0, TEXT2, Align::Right, Weight::Regular);
+        ui.c.text_raw(rect(r.right() - side - 12.0, r.y + 25.0, side, 17.0), &fmt_date(it.mtime, off), 11.5, MUTED, Align::Right, Weight::Regular);
         if ui.hit(&format!("pop-r{i}"), r) {
             pick = Some(path.clone());
         }
@@ -1171,7 +1405,7 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
             open_menu(ui, &mut app.pop, i, k);
         }
     }
-    ui.c.fill(rect(t.x, foot.y - 4.0, t.w, 1.0), LINE);
+    ui.c.fill(rect(t.x + 12.0, foot.y - 4.0, t.w - 24.0, 1.0), LINE);
     let sel_row = app.pop.row(app.pop.sel);
     let hint = match sel_row.and_then(|r| app.pop.extra(r)) {
         _ if n == 0 && app.cfg.search_cmds && !app.pop.cmd => "> roda um comando · ext:pdf só PDFs · pasta: só pastas · *.mp4 curinga",
@@ -1189,15 +1423,15 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     } else if app.pop.total > 0 {
         format!("{} arquivos", group(app.pop.total as u64))
     } else if busy {
-        status_line(app).0
+        status_info(app).0
     } else {
         String::new()
     };
     let count_wt = if !app.pop.cmd && app.pop.total > 0 { Weight::Semibold } else { Weight::Regular };
-    let cw = if count.is_empty() { 0.0 } else { (measure(&crate::i18n::tr(&count), 12.0, count_wt, None).0 + 8.0).min(foot.w * 0.4) };
-    ui.c.text(rect(foot.x, foot.y, foot.w - cw - 12.0, foot.h), hint, 12.0, MUTED, Align::Left, Weight::Regular);
+    let cw = if count.is_empty() { 0.0 } else { (measure(&crate::i18n::tr(&count), 12.0, count_wt, None).0 + 10.0).min(foot.w * 0.4) };
+    ui.c.text_fit(rect(foot.x, foot.y, (foot.w - cw - 12.0).max(80.0), foot.h), hint, 12.0, MUTED, Align::Left, Weight::Regular);
     let count_col = if !app.pop.cmd && app.pop.total > 0 { ACCENT } else { MUTED };
-    ui.c.text(rect(foot.right() - cw, foot.y, cw, foot.h), &count, 12.0, count_col, Align::Right, count_wt);
+    ui.c.text_fit(rect(foot.right() - cw, foot.y, cw, foot.h), &count, 12.0, count_col, Align::Right, count_wt);
     menu(ui, app, true);
     if let Some(i) = pick_extra {
         app.pop.sel = i;
@@ -1209,5 +1443,32 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     if let Some(p) = pick {
         open(&p);
         app.close_find();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syntax_chips_toggle_and_append_cleanly() {
+        let mut q = String::new();
+        apply_syntax_chip(&mut q, "ext:");
+        assert_eq!(q, "ext:");
+        assert!(syntax_chip_active(&q, "ext:"));
+
+        apply_syntax_chip(&mut q, "ext:");
+        assert!(q.is_empty());
+
+        q = "prisma".into();
+        apply_syntax_chip(&mut q, "!");
+        assert_eq!(q, "prisma !");
+        assert!(syntax_chip_active(&q, "!"));
+
+        apply_syntax_chip(&mut q, ">");
+        assert_eq!(q, "> ");
+        assert!(syntax_chip_active(&q, ">"));
+        apply_syntax_chip(&mut q, ">");
+        assert!(q.is_empty());
     }
 }
