@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prisma 3.0 — Estúdio de Mockups Fiéis (Lote 1)</title>
+  <link rel="stylesheet" href="prisma-ui.css">
+</head>
+<body>
+  <div class="studio-bar">
+    <div class="studio-left">
+      <span class="studio-badge">Lote 1 · Núcleo &amp; Energia</span>
+      <div class="screen-pills" id="screen-pills"></div>
+    </div>
+    <div class="studio-right">
+      <span class="studio-progress" id="studio-progress">0 / 5 aprovadas</span>
+      <button class="btn sm" id="btn-audit" title="Conferir 100% das funções reais mapeadas nesta tela">Funções mapeadas</button>
+      <button class="btn sm primary" id="btn-copy-report">Copiar aprovações</button>
+    </div>
+  </div>
+
+  <div class="review-bar">
+    <div class="state-group" id="state-chips"></div>
+    <div class="approve-group">
+      <input class="note-input" id="screen-note" type="text" placeholder="Observação ou ajuste para esta tela…">
+      <button class="btn sm ok" id="btn-approve">✓ Aprovar tela</button>
+      <button class="btn sm warn" id="btn-fix">✎ Pedir ajuste</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="app-shell" id="app-shell">
+      <div class="titlebar" id="titlebar"></div>
+      <div class="app-body">
+        <aside class="sidebar" id="sidebar"></aside>
+        <main class="main" id="main"></main>
+      </div>
+      <div class="modal-backdrop" id="palette-backdrop" style="display:none"></div>
+    </div>
+  </div>
+
+  <div class="audit-drawer" id="audit-drawer"></div>
+  <div class="toast-pop" id="toast"></div>
+
+  <script src="batch1.js"></script>
+  <script src="studio.js"></script>
+</body>
+</html>
