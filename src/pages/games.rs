@@ -32,6 +32,8 @@ struct St {
     query: String,
     sort: usize,
     tab: usize,
+    /// Sub-aba no detalhe do jogo: 0 Todos, 1 Engine & Desempenho, 2 Imagem & Tela, 3 Som & Controle.
+    detail_tab: usize,
     /// O jogo aberto (exe, caminho, nome); None é a lista.
     open: Option<(String, String, String)>,
     scan: Option<Vec<Found>>,
@@ -55,6 +57,7 @@ struct St {
 struct EngineView {
     ini_exists: bool,
     placebos: usize,
+    placebo_keys: Vec<&'static str>,
     dxvk_cache: Option<engine_opt::DxvkCache>,
     before_after: Option<(String, bool)>,
     has_baseline: bool,
@@ -67,6 +70,19 @@ thread_local! {
 /// As seções das funções ligadas, em bits de `games`.
 fn mask(app: &App) -> u16 {
     SECTIONS.iter().filter(|s| shown(&app.cfg, s.1)).fold(0, |m, s| m | s.0)
+}
+
+fn section_color(bit: u16) -> Color {
+    match bit {
+        gm::HDR | gm::SHADER => VIOLET,
+        gm::ENERGY => WARN,
+        gm::SOUND | gm::NVIDIA => OK,
+        _ => ACCENT,
+    }
+}
+
+fn sec_of(bit: u16) -> &'static (u16, Page, &'static str, &'static str) {
+    SECTIONS.iter().find(|s| s.0 == bit).unwrap_or(&SECTIONS[0])
 }
 
 /// A aba abriu: mede os exes de novo (podem ter sido instalados ou apagados).
@@ -133,19 +149,29 @@ fn hub(app: &App) -> isize {
 }
 
 fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
-    header_room(ui, a, "Jogos", "Os ajustes de cada jogo num lugar só.", 420.0);
     let x = a.x + 28.0;
     let w = a.w - 56.0;
     let post = |kind: usize| unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(app.hub), crate::app::WM_PICK_GAMES, windows::Win32::Foundation::WPARAM(kind), windows::Win32::Foundation::LPARAM(0));
     };
-    let add_w = 210.0;
-    if ui.button("gm-add", rect(a.right() - 28.0 - add_w, 30.0, add_w, 36.0), "Adicionar .exe ou .dll…", true) {
+    let add_w = 204.0;
+    let scan_w = 156.0;
+    ui.c.text_fit(rect(x, 20.0, (w - add_w - scan_w - 24.0).max(120.0), 32.0), "Jogos", 24.0, TEXT, Align::Left, Weight::Semibold);
+    if ui.button_prism("gm-add", rect(a.right() - 28.0 - add_w, 20.0, add_w, 34.0), "Adicionar .exe ou .dll…", true) {
         post(ADD);
     }
-    if ui.button_ex("gm-scan", rect(a.right() - 40.0 - add_w - 160.0, 30.0, 160.0, 36.0), "Escanear pasta…", false, !gm::scanning()) {
+    if ui.button_ex("gm-scan", rect(a.right() - 28.0 - add_w - 10.0 - scan_w, 20.0, scan_w, 34.0), "Escanear pasta…", false, !gm::scanning()) {
         post(SCAN);
     }
+    ui.c.text_fit(
+        rect(x, 56.0, w, 20.0),
+        "Os ajustes de cada jogo num lugar só: engine, medidor, HDR, energia, som, controle, shader e driver.",
+        13.5,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+
     let on = mask(app);
     let extra = gm::extra();
     let mut rows = gm::rows(&app.cfg, &extra, on);
@@ -154,47 +180,57 @@ fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
     let mut y = 88.0;
     ui.tabs("gm-tab", x, y, &names, &mut s.tab, true, None);
     let sorts: Vec<String> = ["Nome", "Loja", "Tamanho"].map(String::from).to_vec();
-    ui.select("gm-sort", rect(a.right() - 28.0 - 140.0, y, 140.0, 36.0), &sorts, &mut s.sort);
-    let sw = (w - 140.0 - 12.0 - 320.0).clamp(160.0, 280.0);
-    ui.search("gm-q", rect(a.right() - 28.0 - 140.0 - 12.0 - sw, y, sw, 36.0), &mut s.query, "Buscar jogo");
-    y += 48.0;
+    let sort_w = 136.0;
+    ui.select("gm-sort", rect(a.right() - 28.0 - sort_w, y, sort_w, 34.0), &sorts, &mut s.sort);
+    let tabs_w = names.iter().map(|n| measure_raw(n, 14.0, Weight::Semibold) + 32.0).sum::<f32>() + 12.0;
+    let sw = (w - sort_w - 10.0 - tabs_w).clamp(160.0, 280.0);
+    ui.search("gm-q", rect(a.right() - 28.0 - sort_w - 10.0 - sw, y, sw, 34.0), &mut s.query, "Buscar jogo, .exe ou engine…");
+    y += 46.0;
+
     // Sem o Prisma Launcher, as lojas não chegam: dizer de onde elas vêm.
     if !app.cfg.games.iter().any(|g| !g.store.is_empty()) {
-        let r = rect(x, y, w, 48.0);
-        ui.c.round(r, 10.0, CARD);
-        ui.c.text_wrap(rect(r.x + 16.0, r.y + 6.0, r.w - 32.0, 36.0), "Os jogos da Steam, Epic, GOG e Xbox aparecem aqui sozinhos com o Prisma Launcher aberto. Sem ele, ficam os postos à mão e os que já têm ajuste.", 12.0, TEXT2, Weight::Regular);
-        y += 58.0;
+        let msg = "Os jogos da Steam, Epic, GOG e Xbox aparecem aqui sozinhos com o Prisma Launcher aberto. Sem ele, ficam os postos à mão e os que já têm ajuste.";
+        let bh = Ui::banner_h(w, "", msg);
+        ui.banner(rect(x, y, w, bh), "", msg, ACCENT);
+        y += bh + 10.0;
     }
     let fresh = gm::FRESH.load(std::sync::atomic::Ordering::Relaxed);
     if fresh > 0 {
-        let r = rect(x, y, w, 44.0);
-        ui.c.round(r, 10.0, CARD2);
+        let r = rect(x, y, w, 46.0);
+        ui.banner(r, "", "", ACCENT);
+        let bw = ui.badge(r.x + 14.0, r.y + 12.0, 22.0, "Lojas", ACCENT);
         let t = crate::i18n::tr(if fresh == 1 { "1 jogo novo chegou das lojas." } else { "{} jogos novos chegaram das lojas." }).replace("{}", &fresh.to_string());
-        ui.c.text(rect(r.x + 16.0, r.y, r.w - 140.0, r.h), &t, 13.0, TEXT, Align::Left, Weight::Regular);
-        if ui.button("gm-fresh", rect(r.right() - 96.0, r.y + 6.0, 84.0, 32.0), "OK", false) {
+        ui.c.text_fit_raw(rect(r.x + 24.0 + bw, r.y, (r.w - bw - 134.0).max(80.0), r.h), &t, 13.0, TEXT, Align::Left, Weight::Regular);
+        if ui.button("gm-fresh", rect(r.right() - 92.0, r.y + 7.0, 80.0, 32.0), "OK", false) {
             gm::FRESH.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        y += 54.0;
+        y += 56.0;
     }
     if gm::scanning() {
-        ui.c.text(rect(x, y, w, 22.0), "Escaneando a pasta…", 13.0, MUTED, Align::Left, Weight::Regular);
-        y += 30.0;
+        let bh = Ui::banner_h(w, "", "Escaneando a pasta…");
+        ui.banner(rect(x, y, w, bh), "", "Escaneando a pasta…", ACCENT);
+        y += bh + 10.0;
     }
+
     let mut q = Vec::new();
     crate::sys::index::fold(&s.query, &mut q);
     rows.retain(|r| (r.funcs != 0) == (s.tab == 0) && gm::matches(r, &q));
     gm::sort(&mut rows, s.sort);
-    let view = rect(x, y, w, a.h - y - 20.0);
+
+    let panel = rect(x, y, w, (a.h - y - 20.0).max(80.0));
+    ui.card(panel);
+    let view = rect(panel.x + 10.0, panel.y + 10.0, panel.w - 20.0, (panel.h - 20.0).max(40.0));
     if rows.is_empty() {
         let t = match (s.query.is_empty(), s.tab) {
             (false, _) => "Nenhum jogo com esse nome.",
             (true, 0) => "Nenhum jogo com ajuste ainda. Abra um da aba Sem perfil para ajustar.",
             _ => "Nenhum jogo. Use Adicionar ou Escanear pasta.",
         };
-        ui.c.text_wrap(rect(x, y + 4.0, w, 40.0), t, 13.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(view.x + 8.0, view.y + 12.0, view.w - 16.0, 48.0), t, 13.5, MUTED, Weight::Regular);
         return;
     }
-    const ROW: f32 = 62.0;
+
+    const ROW: f32 = 66.0;
     ui.begin_scroll("gm-list", view, rows.len() as f32 * ROW);
     let mut open = None;
     for (i, r) in rows.iter().enumerate() {
@@ -203,64 +239,86 @@ fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
         if top + ROW < view.y + ui.scroll_y() || top > view.bottom() + ui.scroll_y() {
             continue;
         }
-        let rr = rect(view.x, top, view.w, ROW - 6.0);
+        let rr = rect(view.x, top, view.w, ROW - 7.0);
         if ui.is_hover(rr) {
             ui.card_on(rr);
         } else {
-            ui.card(rr);
+            ui.c.round(rr, 10.0, BG);
+            ui.c.round_line(rr, 10.0, LINE, 1.0);
         }
         // Pelo caminho: os jogos de RPG Maker, por exemplo, são todos Game.exe.
         if ui.hit_as(&format!("gm-r{}", if r.path.is_empty() { &r.exe } else { &r.path }), rr, &r.name, crate::ui::a11y::Role::Item, None) {
             open = Some(r.clone());
         }
-        ui.file_icon(&r.path, &r.exe, rect(rr.x + 12.0, top + 14.0, 28.0, 28.0));
+        ui.file_icon(&r.path, &r.exe, rect(rr.x + 12.0, top + 14.0, 30.0, 30.0));
+
         // Pílulas coloridas dos módulos ativos, alinhadas à direita.
-        let mut pill_w = 0.0f32;
-        let active_pills: Vec<(&str, Color)> = SECTIONS
-            .iter()
-            .filter(|s| r.funcs & s.0 != 0)
-            .map(|s| {
-                let c = match s.0 {
-                    gm::HDR | gm::SHADER => VIOLET,
-                    gm::ENERGY => WARN,
-                    gm::SOUND | gm::NVIDIA => OK,
-                    _ => ACCENT,
-                };
-                (s.3, c)
-            })
-            .collect();
+        let mut active_pills: Vec<(String, Color)> = Vec::new();
+        if engine_opt::get(&r.exe).is_adjusted() {
+            active_pills.push((crate::i18n::tr("Engine").into_owned(), VIOLET));
+        }
+        for sec in SECTIONS.iter().filter(|sec| r.funcs & sec.0 != 0) {
+            active_pills.push((crate::i18n::tr(sec.3).into_owned(), section_color(sec.0)));
+        }
         let max_pills = rr.w * 0.44;
+        let mut pill_w = 0.0f32;
         let mut fit_pills: Vec<(String, f32, Color)> = Vec::new();
-        for (lbl, c) in active_pills {
-            let t = crate::i18n::tr(lbl).into_owned();
-            let w = (measure_raw(&t, 11.5, Weight::Semibold) + 16.0).max(28.0);
-            if pill_w + w + 6.0 > max_pills {
+        let total_pills = active_pills.len();
+        for (idx, (t, c)) in active_pills.into_iter().enumerate() {
+            let pw = (measure_raw(&t, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            let remaining = total_pills.saturating_sub(idx + 1);
+            let reserve = if remaining > 0 { 42.0 } else { 0.0 };
+            if pill_w + pw + 6.0 + reserve > max_pills && !fit_pills.is_empty() {
+                let more = format!("+{}", total_pills - idx);
+                let mw = (measure_raw(&more, 11.5, Weight::Semibold) + 16.0).max(28.0);
+                pill_w += mw + 6.0;
+                fit_pills.push((more, mw, MUTED));
                 break;
             }
-            pill_w += w + 6.0;
-            fit_pills.push((t, w, c));
+            pill_w += pw + 6.0;
+            fit_pills.push((t, pw, c));
         }
         let fw = if fit_pills.is_empty() { 0.0 } else { pill_w + 14.0 };
-        ui.c.text_fit(rect(rr.x + 50.0, top + 7.0, rr.w - 62.0 - fw, 22.0), &r.name, 14.0, TEXT, Align::Left, Weight::Semibold);
+        let left_w = (rr.w - 64.0 - fw).max(120.0);
+
+        // Linha 1: nome + loja/tamanho.
+        let meta = match (!r.store.is_empty(), r.size > 0) {
+            (true, true) => format!("{} · {}", r.store, fmt_gb(r.size)),
+            (true, false) => r.store.clone(),
+            (false, true) => fmt_gb(r.size),
+            (false, false) => String::new(),
+        };
+        if meta.is_empty() {
+            ui.c.text_fit_raw(rect(rr.x + 52.0, top + 8.0, left_w, 22.0), &r.name, 14.0, TEXT, Align::Left, Weight::Semibold);
+        } else {
+            let nw = measure_raw(&r.name, 14.0, Weight::Semibold).min(left_w * 0.72);
+            ui.c.text_fit_raw(rect(rr.x + 52.0, top + 8.0, nw, 22.0), &r.name, 14.0, TEXT, Align::Left, Weight::Semibold);
+            let mw = (left_w - nw - 10.0).max(0.0);
+            if mw > 44.0 {
+                ui.c.text_fit_raw(rect(rr.x + 52.0 + nw + 10.0, top + 9.0, mw, 20.0), &meta, 11.5, MUTED, Align::Left, Weight::Regular);
+            }
+        }
+
+        // Linha 2: exe (+ aviso de ausente) + etiquetas API/Engine/Anti-cheat.
         let info = gm::info(&r.path, hub(app));
         let missing = info.is_some_and(|i| !i.exists) && !r.path.is_empty();
         let sub = if missing { format!("{} · {}", r.exe, crate::i18n::tr("exe não encontrado")) } else { r.exe.clone() };
-        let sw = rr.w - 62.0 - fw;
-        ui.c.text_fit(rect(rr.x + 50.0, top + 30.0, sw, 18.0), &sub, 12.0, if missing { WARN } else { MUTED }, Align::Left, Weight::Regular);
-        // A API, a engine e o anti-cheat, em etiquetas coloridas depois do exe, as que couberem.
-        let mut tx = rr.x + 50.0 + crate::ui::gfx::measure(&sub, 12.0, Weight::Regular, None).0 + 10.0;
+        let sub_w = measure_raw(&sub, 12.0, Weight::Regular).min(left_w);
+        ui.c.text_fit_raw(rect(rr.x + 52.0, top + 32.0, sub_w, 19.0), &sub, 12.0, if missing { WARN } else { MUTED }, Align::Left, Weight::Regular);
+        let mut tx = rr.x + 52.0 + sub_w + 10.0;
         for (t, tc) in tags(app, r, info) {
             let tw = (measure_raw(&t, 11.5, Weight::Semibold) + 18.0).max(28.0);
-            if tx + tw > rr.x + 50.0 + sw {
+            if tx + tw > rr.x + 52.0 + left_w {
                 break;
             }
-            ui.badge_raw(tx, top + 29.0, 19.0, &t, tc);
+            ui.badge_raw(tx, top + 31.0, 19.0, &t, tc);
             tx += tw + 6.0;
         }
+
         let mut px = rr.right() - 12.0;
-        for (t, w, c) in fit_pills.into_iter().rev() {
-            px -= w;
-            ui.badge_raw(px, top + (ROW - 6.0 - 22.0) / 2.0, 22.0, &t, c);
+        for (t, pw, c) in fit_pills.into_iter().rev() {
+            px -= pw;
+            ui.badge_raw(px, top + (rr.h - 22.0) / 2.0, 22.0, &t, c);
             px -= 6.0;
         }
     }
@@ -302,6 +360,7 @@ fn func_names(funcs: u16) -> String {
 
 fn open_game(app: &mut App, s: &mut St, r: &Row) {
     s.open = Some((r.exe.clone(), r.path.clone(), r.name.clone()));
+    s.detail_tab = 0;
     s.outputs = crate::sys::audio::devices(false);
     s.eq = crate::sys::eq::profiles(&crate::sys::eq::guid_of(&app.eq_device(&r.exe)));
     s.nv.remove(&r.exe.to_lowercase());
@@ -311,45 +370,88 @@ fn open_game(app: &mut App, s: &mut St, r: &Row) {
 
 /// Linha de um cartão: o nome à esquerda e a caixa do controle à direita, que volta.
 fn row(ui: &Ui, r: Rect, k: usize, label: &str) -> Rect {
-    let y = r.y + 48.0 + k as f32 * 44.0;
-    let cw = (r.w * 0.55).min(240.0);
-    ui.c.text_fit(rect(r.x + 16.0, y, r.w - cw - 40.0, 36.0), label, 13.0, TEXT2, Align::Left, Weight::Regular);
-    rect(r.right() - 16.0 - cw, y, cw, 36.0)
+    row_at(ui, r, r.y + 52.0 + k as f32 * 42.0, label)
+}
+
+fn row_at(ui: &Ui, r: Rect, y: f32, label: &str) -> Rect {
+    let cw = (r.w * 0.54).clamp(140.0, 224.0);
+    ui.c.text_fit(rect(r.x + 16.0, y, (r.w - cw - 38.0).max(60.0), 34.0), label, 13.0, TEXT2, Align::Left, Weight::Regular);
+    rect(r.right() - 16.0 - cw, y, cw, 34.0)
+}
+
+/// Linha dentro de sub-painel interno (Engine card com 2 colunas).
+fn sub_row(ui: &Ui, box_r: Rect, y: f32, label: &str) -> Rect {
+    let cw = (box_r.w * 0.54).clamp(130.0, 220.0);
+    ui.c.text_fit(rect(box_r.x + 12.0, y, (box_r.w - cw - 30.0).max(60.0), 32.0), label, 12.5, TEXT2, Align::Left, Weight::Regular);
+    rect(box_r.right() - 12.0 - cw, y, cw, 32.0)
 }
 
 /// Texto que ocupa a linha inteira do cartão.
 fn note(ui: &Ui, r: Rect, k: usize, s: &str, c: Color) {
-    ui.c.text_wrap(rect(r.x + 16.0, r.y + 48.0 + k as f32 * 44.0, r.w - 32.0, 40.0), s, 12.0, c, Weight::Regular);
+    ui.c.text_wrap(rect(r.x + 16.0, r.y + 52.0 + k as f32 * 42.0, r.w - 32.0, 44.0), s, 12.5, c, Weight::Regular);
 }
 
-/// Linhas de cada seção (sem o título e o rodapé).
-fn rows_of(bit: u16, app: &App, exe: &str, extra: &gm::Extra) -> usize {
-    match bit {
-        gm::PAD => 1 + (extra.pads.iter().filter(|(_, e)| e.eq_ignore_ascii_case(exe)).count() > 1) as usize,
+/// Cabeçalho de cada uma das 3 seções simétricas no detalhe do jogo.
+fn section_head(ui: &Ui, x: f32, y: f32, w: f32, title: &str, sub: &str) {
+    let tw = measure(title, 12.5, Weight::Semibold, None).0 + 14.0;
+    ui.c.text_fit(rect(x + 2.0, y, tw.min(w), 20.0), title, 12.5, ACCENT, Align::Left, Weight::Semibold);
+    let sw = (w - tw - 12.0).max(0.0);
+    if sw > 120.0 {
+        ui.c.text_fit(rect(x + tw + 10.0, y, sw, 20.0), sub, 12.0, MUTED, Align::Right, Weight::Regular);
+    }
+    ui.c.line(x, y + 24.0, x + w, y + 24.0, LINE, 1.0);
+}
+
+const SEC_HEAD_H: f32 = 34.0;
+
+/// Altura mínima necessária para cada cartão individual (sem igualar pares ainda).
+fn base_card_h(bit: u16, app: &App, exe: &str, extra: &gm::Extra) -> f32 {
+    let rows = match bit {
         gm::METER => 9,
+        gm::ENERGY => 2,
         gm::HDR => 2,
         gm::SOUND => 3 + app.cfg.snd_apps.iter().any(|a| a.exe.eq_ignore_ascii_case(exe) && a.pinned) as usize,
+        gm::PAD => 1 + (extra.pads.iter().filter(|(_, e)| e.eq_ignore_ascii_case(exe)).count() > 1) as usize,
         gm::SHADER | gm::FULL | gm::NVIDIA => 2,
-        gm::ENERGY => 1 + crate::sys::cpusets::topology().selectable() as usize,
         _ => 1,
-    }
+    };
+    let extra_h = if bit == gm::ENERGY { 104.0 } else { 0.0 };
+    52.0 + rows as f32 * 42.0 + extra_h + 54.0
 }
 
-fn card_h(rows: usize) -> f32 {
-    48.0 + rows as f32 * 44.0 + 52.0
+fn engine_card_h(w: f32, kind: gm::EngineKind, view: &EngineView) -> f32 {
+    let two = w >= 720.0;
+    let col_w = if two { (w - 48.0) / 2.0 } else { w - 32.0 };
+    let left_h: f32 = 34.0 + 4.0 * 40.0 + 10.0;
+    let right_rows = if kind.is_unity() { 2 } else { 1 };
+    let banner_text = if kind.is_unreal() && view.placebos > 0 {
+        if view.placebo_keys.is_empty() {
+            crate::i18n::tr("Placebos no Engine.ini: {}").replace("{}", &view.placebos.to_string())
+        } else {
+            format!("{} ({})", crate::i18n::tr("Placebos no Engine.ini: {}").replace("{}", &view.placebos.to_string()), view.placebo_keys.join(", "))
+        }
+    } else if let Some((delta, _)) = &view.before_after {
+        delta.clone()
+    } else if !view.ini_exists {
+        crate::i18n::tr(if kind.is_unreal() { "Abra o jogo uma vez para gerar o Engine.ini." } else { "boot.config da Unity não encontrado." }).into_owned()
+    } else if view.has_baseline {
+        crate::i18n::tr("Referência salva. Jogue e grave um registro no Medidor.").into_owned()
+    } else {
+        crate::i18n::tr("Mudanças gravadas no diário (reversível).").into_owned()
+    };
+    let mut status_h = Ui::banner_h(col_w - 24.0, "", &banner_text);
+    if kind.is_unreal() && view.placebos > 0 {
+        status_h += 38.0;
+    }
+    let right_h = 34.0 + right_rows as f32 * 40.0 + status_h + 18.0;
+    let body_h = if two { left_h.max(right_h) } else { left_h + 12.0 + right_h };
+    60.0 + body_h + 56.0
 }
 
 fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, String)) {
     let (exe, path, name) = (g.0.as_str(), g.1.as_str(), g.2.as_str());
-    header_room(ui, a, name, exe, 260.0);
-    if ui.button("gm-back", rect(a.right() - 28.0 - 110.0, 30.0, 110.0, 36.0), "Voltar", false) {
-        s.open = None;
-        return;
-    }
     let x = a.x + 28.0;
     let w = a.w - 56.0;
-    let top = 88.0;
-    let view = rect(x, top, w, a.h - top - 20.0);
     let on = mask(app);
     let extra = gm::extra();
     let all = gm::rows(&app.cfg, &extra, on);
@@ -358,102 +460,184 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     let manual = listed && app.cfg.games.iter().any(|g| g.store.is_empty() && g.path.eq_ignore_ascii_case(path));
     let info = gm::info(path, hub(app));
     let missing = info.is_some_and(|i| !i.exists) && !path.is_empty();
-    // De onde copiar: os outros jogos com algum ajuste.
+    let protected = info.is_some_and(|i| i.anti_cheat.is_some());
+    let folder = Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default();
+
+    // Cabeçalho do jogo com ícone, título, badges e botão Voltar.
+    let back_w = 114.0;
+    if ui.button("gm-back", rect(a.right() - 28.0 - back_w, 22.0, back_w, 34.0), "← Voltar", false) {
+        s.open = None;
+        return;
+    }
+    ui.file_icon(path, exe, rect(x, 20.0, 40.0, 40.0));
+    let head_right = a.right() - 28.0 - back_w - 14.0;
+    let title_x = x + 52.0;
+    let title_w = measure_raw(name, 22.0, Weight::Semibold).min((head_right - title_x).max(120.0));
+    ui.c.text_fit_raw(rect(title_x, 18.0, title_w, 30.0), name, 22.0, TEXT, Align::Left, Weight::Semibold);
+    let mut bx = title_x + title_w + 10.0;
+    let seen = seen_api(app, exe);
+    if let Some(api_lbl) = seen
+        .filter(|v| *v != 0)
+        .map(gm::api_names)
+        .or_else(|| info.filter(|i| i.api != 0).map(|i| gm::api_names(i.api)))
+    {
+        let bw = (measure_raw(&api_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx + bw <= head_right {
+            bx += ui.badge_raw(bx, 23.0, 21.0, &api_lbl, ACCENT) + 6.0;
+        }
+    }
+    if let Some(i) = info.filter(|i| i.engine != gm::EngineKind::Unknown) {
+        let el = gm::engine_label(i.engine, i.engine_ver, false);
+        let bw = (measure_raw(&el, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx + bw <= head_right {
+            bx += ui.badge_raw(bx, 23.0, 21.0, &el, VIOLET) + 6.0;
+        }
+    }
+    let (ac_badge, ac_col) = match info.and_then(|i| i.anti_cheat) {
+        Some("") => (crate::i18n::tr("Anti-cheat").into_owned(), WARN),
+        Some(n) => (n.to_string(), WARN),
+        None if info.is_some() => (crate::i18n::tr("Sem anti-cheat").into_owned(), OK),
+        None => (String::new(), MUTED),
+    };
+    if !ac_badge.is_empty() {
+        let bw = (measure_raw(&ac_badge, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx + bw <= head_right {
+            ui.badge_raw(bx, 23.0, 21.0, &ac_badge, ac_col);
+        }
+    }
+    let sub_line = if folder.is_empty() { exe.to_string() } else { format!("{exe} · {folder}") };
+    ui.c.text_fit_raw(rect(title_x, 50.0, (head_right - title_x).max(120.0), 18.0), &sub_line, 12.5, MUTED, Align::Left, Weight::Regular);
+
+    // Fontes para copiar e estado da IA.
     let sources: Vec<&Row> = all.iter().filter(|r| r.funcs != 0 && !r.exe.eq_ignore_ascii_case(exe)).collect();
     let ais = crate::sys::safeupd::keys_of(&app.cfg);
     let has_key = !ais.is_empty();
     let ai = gm::ai_state(exe);
-    // A coluna da direita do cartão: copiar, perguntar à IA e tirar ou apagar, um embaixo do outro.
-    let right = !sources.is_empty() as usize + has_key as usize + (manual || missing) as usize;
-    // A resposta da IA vai embaixo de tudo, na largura toda do cartão.
-    let ai_y = 124.0f32.max(12.0 + right as f32 * 44.0);
-    let info_h = if ai.is_some() { ai_y + 48.0 } else { ai_y + 8.0 };
-    // Duas colunas, cada cartão na mais curta, na ordem de `SECTIONS`.
-    let two = w >= 760.0;
-    let cw = if two { (w - 16.0) / 2.0 } else { w };
-    let mut col = [top + info_h + 16.0; 2];
-    let mut cards = Vec::new();
+
+    // Pré-cálculo das alturas do cartão hero e das 3 seções simétricas.
+    let ai_h = if ai.is_some() { 54.0 } else { 0.0 };
+    let hero_h = 104.0 + if ai_h > 0.0 { ai_h + 10.0 } else { 0.0 };
+
     let eng_kind = info.map(|i| i.engine).unwrap_or(gm::EngineKind::Unknown);
     let has_engine = eng_kind.is_unreal() || eng_kind.is_unity();
-    let eng_rows = if eng_kind.is_unity() { 7 } else { 6 };
-    let mut engine_rect = None;
-    for (idx, sec) in SECTIONS.iter().filter(|sec| on & sec.0 != 0).enumerate() {
-        let h = card_h(rows_of(sec.0, app, exe, &extra));
-        let c = if two && col[1] < col[0] { 1 } else { 0 };
-        cards.push((sec, rect(x + c as f32 * (cw + 16.0), col[c], cw, h)));
-        col[c] += h + 16.0;
-        if idx == 0 && has_engine {
-            let eh = card_h(eng_rows);
-            let ec = if two && col[1] < col[0] { 1 } else { 0 };
-            engine_rect = Some(rect(x + ec as f32 * (cw + 16.0), col[ec], cw, eh));
-            col[ec] += eh + 16.0;
+    let eng_view = if has_engine { Some(engine_view(exe, path, eng_kind, s)) } else { None };
+    let two = w >= 740.0;
+    let cw = if two { (w - 14.0) / 2.0 } else { w };
+
+    let show_perf = s.detail_tab == 0 || s.detail_tab == 1;
+    let show_visual = s.detail_tab == 0 || s.detail_tab == 2;
+    let show_io = s.detail_tab == 0 || s.detail_tab == 3;
+
+    let perf_bits: Vec<u16> = [gm::METER, gm::ENERGY].into_iter().filter(|b| on & b != 0).collect();
+    let visual_bits: Vec<u16> = [gm::HDR, gm::SHADER, gm::FULL, gm::NVIDIA].into_iter().filter(|b| on & b != 0).collect();
+    let io_bits: Vec<u16> = [gm::SOUND, gm::PAD].into_iter().filter(|b| on & b != 0).collect();
+
+    let pair_rows = |bits: &[u16]| -> Vec<(Option<u16>, Option<u16>, f32)> {
+        if !two {
+            return bits.iter().map(|&b| (Some(b), None, base_card_h(b, app, exe, &extra))).collect();
         }
-    }
-    if engine_rect.is_none() && has_engine {
-        let eh = card_h(eng_rows);
-        let ec = if two && col[1] < col[0] { 1 } else { 0 };
-        engine_rect = Some(rect(x + ec as f32 * (cw + 16.0), col[ec], cw, eh));
-        col[ec] += eh + 16.0;
-    }
-    let content = col[0].max(col[1]) - top;
-    ui.begin_scroll("gm-game", view, content);
-    // O que se sabe do exe.
-    let ir = rect(x, top, w, info_h);
-    ui.card(ir);
-    let folder = Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default();
-    let seen = seen_api(app, exe);
-    let api = match info {
-        _ if seen.is_some() => crate::i18n::tr("API: {} (visto rodando)").replace("{}", &gm::api_names(seen.unwrap_or(0))),
-        None if !path.is_empty() => crate::i18n::tr("API: medindo…").into_owned(),
-        Some(i) if i.api != 0 => {
-            let names = gm::api_names(i.api);
-            if i.guessed { crate::i18n::tr("API: {} (provável, pelos arquivos)").replace("{}", &names) } else { crate::i18n::tr("API: {}").replace("{}", &names) }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bits.len() {
+            let b0 = bits[i];
+            let b1 = bits.get(i + 1).copied();
+            let h0 = base_card_h(b0, app, exe, &extra);
+            let h1 = b1.map_or(0.0, |b| base_card_h(b, app, exe, &extra));
+            out.push((Some(b0), b1, h0.max(h1)));
+            i += 2;
         }
-        _ => crate::i18n::tr("API: não encontrada").into_owned(),
+        out
     };
-    let engine = match info {
-        None if !path.is_empty() => crate::i18n::tr("Engine: medindo…").into_owned(),
-        Some(i) if i.engine != gm::EngineKind::Unknown => crate::i18n::tr("Engine: {}").replace("{}", &gm::engine_label(i.engine, i.engine_ver, true)),
-        _ => crate::i18n::tr("Engine: não identificada").into_owned(),
-    };
-    let ac = match info.map(|i| i.anti_cheat) {
-        Some(Some("")) => crate::i18n::tr("Anti-cheat: detectado").into_owned(),
-        Some(Some(n)) => crate::i18n::tr("Anti-cheat: {}").replace("{}", n),
-        Some(None) => crate::i18n::tr("Anti-cheat: não encontrado").into_owned(),
-        None => crate::i18n::tr("Anti-cheat: …").into_owned(),
-    };
-    let bw = 190.0;
-    let lw = w - 32.0 - if right > 0 { bw + 16.0 } else { 0.0 };
-    let place = if path.is_empty() { crate::i18n::tr("Pasta: desconhecida (só o perfil conhece o jogo)").into_owned() } else { crate::i18n::tr("Pasta: {}").replace("{}", &folder) };
-    ui.c.text_fit(rect(ir.x + 16.0, ir.y + 12.0, lw, 22.0), &place, 13.0, TEXT2, Align::Left, Weight::Regular);
-    ui.c.text_fit(rect(ir.x + 16.0, ir.y + 40.0, lw, 22.0), &api, 13.0, TEXT2, Align::Left, Weight::Regular);
-    ui.c.text_fit(rect(ir.x + 16.0, ir.y + 68.0, lw, 22.0), &engine, 13.0, TEXT2, Align::Left, Weight::Regular);
-    ui.c.text_fit(rect(ir.x + 16.0, ir.y + 96.0, lw, 22.0), if missing { "O exe não foi encontrado nesse caminho." } else { &ac }, 13.0, if missing { WARN } else { TEXT2 }, Align::Left, Weight::Regular);
-    let mut ry = ir.y + 12.0;
-    let mut next = || {
-        let r = rect(ir.right() - 16.0 - bw, ry, bw, 36.0);
-        ry += 44.0;
-        r
-    };
-    if !sources.is_empty() && ui.button("gm-copy-open", next(), "Copiar ajustes de…", false) {
-        s.copying = Some(String::new());
-        crate::ui::focus_on(ui.s, "gm-cq");
-    }
-    if ui.answered("gm-copy") {
-        if let Some((from, name)) = s.copy.take() {
-            copy_from(app, &from, exe, path);
-            app.toast.info(&crate::i18n::tr("Ajustes de {} copiados.").replace("{}", &name));
+
+    let perf_pairs = pair_rows(&perf_bits);
+    let visual_pairs = pair_rows(&visual_bits);
+    let io_pairs = pair_rows(&io_bits);
+
+    let eng_h = eng_view.as_ref().map_or(0.0, |v| engine_card_h(w, eng_kind, v));
+
+    // Sub-abas fixas acima da área rolável? Melhor: dentro da rolagem logo abaixo do Hero, igual ao batch2a.js!
+    let top = 80.0;
+    let view = rect(x, top, w, (a.h - top - 20.0).max(80.0));
+
+    let mut content_h = hero_h + 14.0 + 34.0 + 16.0;
+    let mut add_sec_h = |has_items: bool, extra_first: f32, pairs: &[(Option<u16>, Option<u16>, f32)]| {
+        if !has_items {
+            return;
         }
+        content_h += SEC_HEAD_H + 10.0;
+        if extra_first > 0.0 {
+            content_h += extra_first + 14.0;
+        }
+        for (_, _, rh) in pairs {
+            content_h += rh + 14.0;
+        }
+        content_h += 6.0;
+    };
+    if show_perf {
+        add_sec_h(has_engine || !perf_pairs.is_empty(), eng_h, &perf_pairs);
     }
-    if has_key && ui.button_ex("gm-ai", next(), "Perguntar à IA", false, !matches!(ai, Some(gm::Ai::Asking(_)))) {
-        gm::ask_ai(ais, name, exe, hub(app));
+    if show_visual {
+        add_sec_h(!visual_pairs.is_empty(), 0.0, &visual_pairs);
     }
+    if show_io {
+        add_sec_h(!io_pairs.is_empty(), 0.0, &io_pairs);
+    }
+    content_h += 12.0;
+
+    ui.begin_scroll("gm-game", view, content_h);
+    let mut y = top;
+
+    // 1. Cartão Hero do jogo
+    let ir = rect(x, y, w, hero_h);
+    if missing || protected {
+        ui.c.round(ir, 14.0, CARD);
+        ui.c.round_grad_h(ir, 14.0, &[(0.0, WARN.alpha(0.09)), (1.0, CARD.alpha(0.0))]);
+        ui.c.round_line(ir, 14.0, WARN.alpha(0.36), 1.0);
+    } else {
+        ui.card_hero(ir);
+    }
+
+    // Ações à direita no Hero (em linha quando couber)
+    let mut act_x = ir.right() - 16.0;
+    let act_y = ir.y + 14.0;
     if missing {
-        if ui.button("gm-del", next(), "Apagar", false) {
+        let bw = 88.0;
+        act_x -= bw;
+        if ui.button_tone("gm-del", rect(act_x, act_y, bw, 32.0), "Apagar", REC, true) {
             ui.ask("gm-del", "Apagar o jogo?", "O exe não está mais no caminho. O jogo sai da lista e os ajustes dele em todas as abas são apagados.");
         }
-    } else if manual && ui.button("gm-drop", next(), "Tirar da lista", false) {
-        ui.ask("gm-drop", "Tirar da lista?", "Os ajustes do jogo nas outras abas continuam salvos.");
+        act_x -= 8.0;
+    } else if manual {
+        let bw = 114.0;
+        act_x -= bw;
+        if ui.button("gm-drop", rect(act_x, act_y, bw, 32.0), "Tirar da lista", false) {
+            ui.ask("gm-drop", "Tirar da lista?", "Os ajustes do jogo nas outras abas continuam salvos.");
+        }
+        act_x -= 8.0;
+    }
+    if has_key {
+        let bw = 128.0;
+        act_x -= bw;
+        if ui.button_ex("gm-ai", rect(act_x, act_y, bw, 32.0), "Perguntar à IA", false, !matches!(ai, Some(gm::Ai::Asking(_)))) {
+            gm::ask_ai(ais, name, exe, hub(app));
+        }
+        act_x -= 8.0;
+    }
+    if !sources.is_empty() {
+        let bw = 152.0;
+        act_x -= bw;
+        if ui.button("gm-copy-open", rect(act_x, act_y, bw, 32.0), "Copiar ajustes de…", false) {
+            s.copying = Some(String::new());
+            crate::ui::focus_on(ui.s, "gm-cq");
+        }
+        act_x -= 8.0;
+    }
+
+    if ui.answered("gm-copy") {
+        if let Some((from, from_name)) = s.copy.take() {
+            copy_from(app, &from, exe, path);
+            app.toast.info(&crate::i18n::tr("Ajustes de {} copiados.").replace("{}", &from_name));
+        }
     }
     if ui.answered("gm-drop") {
         app.cfg.games.retain(|g| !(g.store.is_empty() && g.path.eq_ignore_ascii_case(path)));
@@ -473,19 +657,86 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
         s.nv.remove(&exe.to_lowercase());
         s.eng_cache = None;
         s.open = None;
+        ui.end_scroll();
+        return;
     }
-    if let Some(a) = &ai {
-        if let Some(moved) = ai_line(ui, app, rect(ir.x + 16.0, ir.y + ai_y, w - 32.0, 36.0), a, exe, path, manual) {
+
+    // Fatos técnicos à esquerda do cartão Hero
+    let api_val = match info {
+        _ if seen.is_some() => crate::i18n::tr("{} (visto rodando)").replace("{}", &gm::api_names(seen.unwrap_or(0))),
+        None if !path.is_empty() => crate::i18n::tr("medindo…").into_owned(),
+        Some(i) if i.api != 0 => {
+            let names = gm::api_names(i.api);
+            if i.guessed { crate::i18n::tr("{} (provável, pelos arquivos)").replace("{}", &names) } else { names }
+        }
+        _ => crate::i18n::tr("não encontrada").into_owned(),
+    };
+    let eng_val = match info {
+        None if !path.is_empty() => crate::i18n::tr("medindo…").into_owned(),
+        Some(i) if i.engine != gm::EngineKind::Unknown => gm::engine_label(i.engine, i.engine_ver, true),
+        _ => crate::i18n::tr("não identificada").into_owned(),
+    };
+    let ac_val = match info.map(|i| i.anti_cheat) {
+        Some(Some("")) => crate::i18n::tr("detectado").into_owned(),
+        Some(Some(n)) => n.to_string(),
+        Some(None) => crate::i18n::tr("não encontrado").into_owned(),
+        None => "…".to_string(),
+    };
+    let facts_w = (act_x - (ir.x + 16.0) - 8.0).max(200.0);
+    let col_a = facts_w * 0.52;
+    let col_b = (facts_w - col_a - 14.0).max(100.0);
+
+    let draw_fact = |fx: f32, fy: f32, fw: f32, k: &str, v: &str, vc: Color| {
+        let kw = measure(k, 12.5, Weight::Regular, None).0 + 6.0;
+        ui.c.text_fit(rect(fx, fy, kw.min(fw * 0.45), 22.0), k, 12.5, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(fx + kw.min(fw * 0.45), fy, (fw - kw.min(fw * 0.45)).max(40.0), 22.0), v, 13.0, vc, Align::Left, Weight::Semibold);
+    };
+    draw_fact(ir.x + 16.0, ir.y + 16.0, col_a, "API:", &api_val, TEXT);
+    draw_fact(ir.x + 16.0 + col_a + 14.0, ir.y + 16.0, col_b, "Engine:", &eng_val, TEXT);
+    if missing {
+        ui.c.text_fit(rect(ir.x + 16.0, ir.y + 44.0, facts_w, 22.0), "O exe não foi encontrado nesse caminho.", 13.0, WARN, Align::Left, Weight::Semibold);
+    } else {
+        draw_fact(ir.x + 16.0, ir.y + 44.0, facts_w, "Anti-cheat:", &ac_val, if protected { WARN } else { TEXT });
+    }
+    let place = if path.is_empty() {
+        crate::i18n::tr("Pasta: desconhecida (só o perfil conhece o jogo)").into_owned()
+    } else {
+        crate::i18n::tr("Pasta: {}").replace("{}", &folder)
+    };
+    ui.c.text_fit_raw(rect(ir.x + 16.0, ir.y + 72.0, ir.w - 32.0, 20.0), &place, 12.0, MUTED, Align::Left, Weight::Regular);
+
+    if let Some(a_st) = &ai {
+        if let Some(moved) = ai_line(ui, app, rect(ir.x + 16.0, ir.y + 104.0, ir.w - 32.0, 46.0), a_st, exe, path, manual) {
             s.open = Some((moved.0, moved.1, name.to_string()));
         }
     }
-    let protected = info.is_some_and(|i| i.anti_cheat.is_some());
-    for (sec, r) in cards {
+    y += hero_h + 14.0;
+
+    // 2. Sub-abas de filtro das 3 seções
+    let dtabs = [
+        crate::i18n::tr("Todos os ajustes").into_owned(),
+        crate::i18n::tr("Engine & Desempenho").into_owned(),
+        crate::i18n::tr("Imagem & Tela").into_owned(),
+        crate::i18n::tr("Som & Controle").into_owned(),
+    ];
+    ui.tabs("gm-dtab", x, y, &dtabs, &mut s.detail_tab, true, None);
+    y += 50.0;
+
+    // Helper para desenhar um cartão padrão com cabeçalho, conteúdo e rodapé alinhado.
+    let draw_module_card = |ui: &mut Ui, app: &mut App, s: &mut St, bit: u16, r: Rect| {
+        let sec = sec_of(bit);
         let adjusted = funcs & sec.0 != 0;
-        ui.card(r);
-        ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 140.0, 24.0), sec.2);
+        let col = section_color(sec.0);
+        if adjusted {
+            ui.card_on(r);
+        } else {
+            ui.card(r);
+        }
         let pill = if adjusted { "ajustado" } else { "padrão" };
-        ui.c.text(rect(r.right() - 120.0, r.y + 12.0, 104.0, 24.0), pill, 12.0, if adjusted { ACCENT } else { MUTED }, Align::Right, Weight::Regular);
+        let pill_w = (measure(pill, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 38.0 - pill_w).max(80.0), 24.0), sec.2);
+        ui.badge(r.right() - 16.0 - pill_w, r.y + 13.0, 22.0, pill, if adjusted { col } else { MUTED });
+
         match sec.0 {
             gm::METER => meter(ui, app, r, exe, path, protected),
             gm::HDR => hdr(ui, app, r, exe, path),
@@ -496,14 +747,15 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
             gm::FULL => full(ui, app, r, exe, path),
             _ => nvidia(ui, app, r, exe, s),
         }
-        let fy = r.bottom() - 48.0;
+
+        let fy = r.bottom() - 46.0;
         let label = crate::i18n::tr("Abrir na aba {}").replace("{}", &crate::i18n::tr(sec.3));
-        let bw = (r.w - 48.0) / 2.0;
-        if ui.button(&format!("gm-go{}", sec.0), rect(r.x + 16.0, fy, bw, 36.0), &label, false) {
+        let bw = (r.w - 42.0) / 2.0;
+        if ui.button(&format!("gm-go{}", sec.0), rect(r.x + 16.0, fy, bw, 34.0), &label, false) {
             go_to(app, sec.1, exe, path);
         }
         let id = format!("gm-reset{}", sec.0);
-        if ui.button_ex(&id, rect(r.right() - 16.0 - bw, fy, bw, 36.0), "Voltar ao padrão", false, adjusted) {
+        if ui.button_ex(&id, rect(r.right() - 16.0 - bw, fy, bw, 34.0), "Voltar ao padrão", false, adjusted) {
             // O shader e o driver apagam o que não está no config.ini: perguntam antes.
             match sec.0 {
                 gm::SHADER => ui.ask(&id, "Apagar o perfil de shader?", "Os filtros e ajustes só deste jogo são apagados, e ele volta aos shaders gerais."),
@@ -515,10 +767,63 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
             reset(app, sec.0, exe);
             s.nv.remove(&exe.to_lowercase());
         }
+    };
+
+    // 3. SEÇÃO 1: Engine & Desempenho
+    if show_perf && (has_engine || !perf_pairs.is_empty()) {
+        section_head(ui, x, y, w, "Engine & Desempenho", "Otimizações da engine, limitador de FPS, energia e núcleos da CPU");
+        y += SEC_HEAD_H + 10.0;
+        if has_engine {
+            let er = rect(x, y, w, eng_h);
+            engine_card(ui, app, er, exe, path, eng_kind, protected, s);
+            y += eng_h + 14.0;
+        }
+        for &(left, right, rh) in &perf_pairs {
+            if let Some(b0) = left {
+                let r0 = if right.is_some() && two { rect(x, y, cw, rh) } else { rect(x, y, w, rh) };
+                draw_module_card(ui, app, s, b0, r0);
+            }
+            if let Some(b1) = right {
+                draw_module_card(ui, app, s, b1, rect(x + cw + 14.0, y, cw, rh));
+            }
+            y += rh + 14.0;
+        }
+        y += 6.0;
     }
-    if let Some(er) = engine_rect {
-        engine_card(ui, app, er, exe, path, eng_kind, protected, s);
+
+    // 4. SEÇÃO 2: Imagem & Tela
+    if show_visual && !visual_pairs.is_empty() {
+        section_head(ui, x, y, w, "Imagem & Tela", "HDR por jogo, perfil de shaders, Fullscreenizer e Driver NVIDIA");
+        y += SEC_HEAD_H + 10.0;
+        for &(left, right, rh) in &visual_pairs {
+            if let Some(b0) = left {
+                let r0 = if right.is_some() && two { rect(x, y, cw, rh) } else { rect(x, y, w, rh) };
+                draw_module_card(ui, app, s, b0, r0);
+            }
+            if let Some(b1) = right {
+                draw_module_card(ui, app, s, b1, rect(x + cw + 14.0, y, cw, rh));
+            }
+            y += rh + 14.0;
+        }
+        y += 6.0;
     }
+
+    // 5. SEÇÃO 3: Som & Controle
+    if show_io && !io_pairs.is_empty() {
+        section_head(ui, x, y, w, "Som & Controle", "Volume travado, saída de áudio, equalizador e perfil de controle");
+        y += SEC_HEAD_H + 10.0;
+        for &(left, right, rh) in &io_pairs {
+            if let Some(b0) = left {
+                let r0 = if right.is_some() && two { rect(x, y, cw, rh) } else { rect(x, y, w, rh) };
+                draw_module_card(ui, app, s, b0, r0);
+            }
+            if let Some(b1) = right {
+                draw_module_card(ui, app, s, b1, rect(x + cw + 14.0, y, cw, rh));
+            }
+            y += rh + 14.0;
+        }
+    }
+
     ui.end_scroll();
 }
 
@@ -532,11 +837,12 @@ fn ai_line(ui: &mut Ui, app: &mut App, r: Rect, a: &gm::Ai, exe: &str, path: &st
             } else {
                 format!("{} ({who})", crate::i18n::tr("IA: procurando na PCGamingWiki…"))
             };
-            ui.c.text_fit(r, &msg, 13.0, MUTED, Align::Left, Weight::Regular);
+            ui.banner(r, "", &msg, ACCENT);
             return None;
         }
         gm::Ai::Failed(who, e) => {
-            ui.c.text_fit(r, &crate::i18n::tr("IA: não deu certo ({}).").replace("{}", &super::updates::why(who, e)), 13.0, WARN, Align::Left, Weight::Regular);
+            let msg = crate::i18n::tr("IA: não deu certo ({}).").replace("{}", &super::updates::why(who, e));
+            ui.banner(r, "", &msg, WARN);
             return None;
         }
         gm::Ai::Done(i) => i,
@@ -565,10 +871,11 @@ fn ai_line(ui: &mut Ui, app: &mut App, r: Rect, a: &gm::Ai, exe: &str, path: &st
     let native = i.hdr.map(|h| if h { autohdr::NATIVE_YES } else { autohdr::NATIVE_NO });
     let now = app.cfg.hdr_games.iter().find(|h| h.exe.eq_ignore_ascii_case(exe)).map_or(autohdr::NATIVE_UNKNOWN, |h| h.native);
     let useful = new_exe.is_some() || native.is_some_and(|n| n != now);
-    let bw = 100.0;
-    let tw = r.w - if useful { 2.0 * bw + 16.0 } else { bw + 8.0 };
-    ui.c.text_wrap(rect(r.x, r.y, tw, r.h), &line, 13.0, TEXT2, Weight::Regular);
-    if useful && ui.button("gm-ai-ok", rect(r.right() - 2.0 * bw - 8.0, r.y, bw, r.h), "Aceitar", false) {
+    let bw = 96.0;
+    let tw = (r.w - 28.0 - if useful { 2.0 * bw + 16.0 } else { bw + 8.0 }).max(100.0);
+    ui.banner(r, "", "", ACCENT);
+    ui.c.text_fit_raw(rect(r.x + 14.0, r.y, tw, r.h), &line, 12.5, TEXT2, Align::Left, Weight::Regular);
+    if useful && ui.button_prism("gm-ai-ok", rect(r.right() - 10.0 - 2.0 * bw - 8.0, r.y + 7.0, bw, 32.0), "Aceitar", true) {
         if let Some(e) = new_exe {
             match gm::find_exe(Path::new(path).parent().unwrap_or(Path::new(path)), e) {
                 Some(p) => {
@@ -592,7 +899,7 @@ fn ai_line(ui: &mut Ui, app: &mut App, r: Rect, a: &gm::Ai, exe: &str, path: &st
         app.cfg.save();
         gm::forget_ai(exe);
     }
-    if ui.button("gm-ai-no", rect(r.right() - bw, r.y, bw, r.h), "Descartar", false) {
+    if ui.button("gm-ai-no", rect(r.right() - 10.0 - bw, r.y + 7.0, bw, 32.0), "Descartar", false) {
         gm::forget_ai(exe);
     }
     moved
@@ -734,8 +1041,11 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
     let fr = row(ui, r, 1, "FPS");
     match g.limit_mode {
         2 | 3 => limit |= ui.stepper("gm-mf", fr, &mut g.limit_fps, (20, 1023), 1, ""),
-        1 => ui.c.text(fr, &g.limit_fps.to_string(), 13.0, TEXT, Align::Left, Weight::Regular),
-        _ => ui.c.text(fr, "—", 13.0, MUTED, Align::Left, Weight::Regular),
+        1 => {
+            let txt = crate::i18n::tr("{} (auto)").replace("{}", &g.limit_fps.to_string());
+            ui.c.text_fit_raw(fr, &txt, 13.0, TEXT, Align::Left, Weight::Regular);
+        }
+        _ => ui.c.text_raw(fr, "—", 13.0, MUTED, Align::Left, Weight::Regular),
     }
     let use_inj = !protected && crate::meter::uses_injection(&g);
     let mut m = use_inj as usize;
@@ -756,15 +1066,15 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
             changed = true;
         }
     } else {
-        ui.c.text(cr, "Pelo driver", 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text(cr, "Pelo driver", 12.5, MUTED, Align::Left, Weight::Regular);
     }
-    let sr = row(ui, r, 4, "Upgrade de Swapchain");
+    let sw_y = r.y + 52.0 + 4.0 * 42.0;
     if protected {
-        ui.c.text(sr, "Anti-cheat", 12.0, MUTED, Align::Left, Weight::Regular);
+        let sr = row(ui, r, 4, "Upgrade de Swapchain");
+        ui.badge(sr.x, sr.y + 6.0, 22.0, "Anti-cheat", WARN);
     } else {
-        let mut sm = g.swap_upgrade as usize;
-        if ui.select("gm-msw", sr, &opts(&["Desligado", "Flip + Tearing"]), &mut sm) {
-            g.swap_upgrade = sm == 1;
+        let sw_r = rect(r.x + 16.0, sw_y, r.w - 32.0, 34.0);
+        if ui.switch_right("gm-msw", sw_r, "Upgrade de Swapchain (Flip + Tearing)", &mut g.swap_upgrade) {
             changed = true;
         }
     }
@@ -787,8 +1097,8 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
                 preset = true;
             }
         }
-        Some(false) => ui.c.text(pr, "Sem DLSS", 12.0, MUTED, Align::Left, Weight::Regular),
-        None => ui.c.text(pr, "…", 12.0, MUTED, Align::Left, Weight::Regular),
+        Some(false) => ui.c.text(pr, "Sem DLSS", 12.5, MUTED, Align::Left, Weight::Regular),
+        None => ui.c.text_raw(pr, "…", 12.5, MUTED, Align::Left, Weight::Regular),
     }
     let mut m = g.show as usize;
     if ui.select("gm-ms", row(ui, r, 8, "Medidor ao abrir"), &opts(&["Nenhum", "Compacto", "Completo"]), &mut m) {
@@ -842,21 +1152,33 @@ fn energy(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str) {
         app.cfg.save();
     }
     let topo = crate::sys::cpusets::topology();
+    let cpu_labels: Vec<String> = topo.mode_labels().into_iter().map(String::from).collect();
+    let cur_cpu = at.map_or(0, |i| app.cfg.meter_games[i].cpu_sets as usize);
+    let mut sel_cpu = cur_cpu.min(cpu_labels.len().saturating_sub(1));
     if topo.selectable() {
-        let labels: Vec<String> = topo.mode_labels().into_iter().map(String::from).collect();
-        let cur = at.map_or(0, |i| app.cfg.meter_games[i].cpu_sets as usize);
-        let mut sel = cur.min(labels.len().saturating_sub(1));
-        if ui.select("gm-cpu", row(ui, r, 1, "Núcleos da CPU"), &labels, &mut sel) && sel != cur {
+        if ui.select("gm-cpu", row(ui, r, 1, "Núcleos da CPU"), &cpu_labels, &mut sel_cpu) && sel_cpu != cur_cpu {
             match at {
-                Some(i) => app.cfg.meter_games[i].cpu_sets = sel as u8,
+                Some(i) => app.cfg.meter_games[i].cpu_sets = sel_cpu as u8,
                 None => {
-                    app.cfg.meter_games.push(MeterGame { cpu_sets: sel as u8, ..app.new_meter_game(exe, path) });
+                    app.cfg.meter_games.push(MeterGame { cpu_sets: sel_cpu as u8, ..app.new_meter_game(exe, path) });
                     app.apply_pads();
                 }
             }
             app.cfg.save();
         }
+    } else {
+        ui.c.text_fit(row(ui, r, 1, "Núcleos da CPU"), "Padrão do Windows (CPU uniforme)", 12.5, MUTED, Align::Left, Weight::Regular);
     }
+
+    // Cartão informativo de CPU Sets + retorno automático ao repouso (alinha simetricamente com Medidor).
+    let info_y = r.y + 52.0 + 2.0 * 42.0 + 8.0;
+    let info_h = (r.bottom() - 56.0 - info_y).max(72.0);
+    let box_r = rect(r.x + 16.0, info_y, r.w - 32.0, info_h);
+    let plan_name = &plans[k].1;
+    let cpu_name = crate::i18n::tr(cpu_labels.get(sel_cpu).map(String::as_str).unwrap_or("Padrão do Windows"));
+    let summary = format!("{}: {plan_name} · {}: {cpu_name}", crate::i18n::tr("Ao abrir"), crate::i18n::tr("Núcleos da CPU"));
+    let body = "Usa SetProcessDefaultCpuSets (preferência suave do Windows, sem injeção e seguro com anti-cheat). Ao fechar o jogo, o plano volta automaticamente ao repouso.";
+    ui.banner(box_r, &summary, body, ACCENT);
 }
 
 fn hdr(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str) {
@@ -898,14 +1220,14 @@ fn sound(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, outputs: &[
     // Sem volume guardado, vale o do jogo aberto (ou 100%): o controle nunca parte do zero.
     let running = app.sessions.iter().find(|s| s.exe.eq_ignore_ascii_case(exe)).map(|s| s.volume);
     let kept = if entry.volume >= 0 { entry.volume as f32 / 100.0 } else { running.unwrap_or(1.0) };
-    if ui.check("gm-sp", rect(r.x + 10.0, r.y + 44.0, r.w - 20.0, 44.0), "Guardar o volume deste jogo", &mut pinned) {
+    if ui.switch("gm-sp", rect(r.x + 16.0, r.y + 52.0, r.w - 32.0, 34.0), "Guardar o volume deste jogo", &mut pinned) {
         super::volume::set_pinned(app, exe, path, pinned, Some(kept));
     }
     k += 1;
     if entry.pinned {
         let mut v = kept;
         let line = row(ui, r, k, "Volume");
-        if ui.slider("gm-sv", rect(line.x, line.y, line.w - 56.0, line.h), &mut v) {
+        if ui.slider("gm-sv", rect(line.x, line.y, (line.w - 54.0).max(60.0), line.h), &mut v) {
             super::volume::slide_pinned(app, exe, path, v);
             // Já vale no jogo aberto, como na aba Som.
             for s in app.sessions.iter_mut().filter(|s| s.exe.eq_ignore_ascii_case(exe)) {
@@ -913,7 +1235,7 @@ fn sound(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, outputs: &[
                 s.volume = v;
             }
         }
-        ui.c.text(rect(line.right() - 48.0, line.y, 48.0, line.h), &format!("{:.0}%", v * 100.0), 14.0, TEXT, Align::Right, Weight::Regular);
+        ui.c.text_raw(rect(line.right() - 48.0, line.y, 48.0, line.h), &format!("{:.0}%", v * 100.0), 13.5, TEXT, Align::Right, Weight::Semibold);
         k += 1;
     }
     let names: Vec<String> = std::iter::once(crate::i18n::tr("Padrão do Windows").into_owned()).chain(outputs.iter().map(|d| d.name.clone())).collect();
@@ -960,14 +1282,21 @@ fn save_pads(app: &mut App, changed: Vec<crate::sys::remap::Profile>) {
 
 fn shader(ui: &mut Ui, r: Rect, path: &str, exe: &str) {
     let has = crate::shader_profile::path_for(Path::new(exe)).exists();
-    let t = if has { "Este jogo tem perfil de shader, com os filtros e ajustes só dele." } else if path.is_empty() { "Sem perfil de shader." } else { "Sem perfil de shader. Abrir na aba cria um para este jogo." };
-    note(ui, r, 0, t, TEXT2);
+    let t = if has {
+        "Este jogo tem perfil de shader, com os filtros e ajustes só dele."
+    } else if path.is_empty() {
+        "Sem perfil de shader."
+    } else {
+        "Sem perfil de shader. Abrir na aba cria um para este jogo."
+    };
+    let bh = Ui::banner_h(r.w - 32.0, "", t).min((r.bottom() - 56.0 - (r.y + 52.0)).max(44.0));
+    ui.banner(rect(r.x + 16.0, r.y + 52.0, r.w - 32.0, bh), "", t, if has { VIOLET } else { ACCENT });
 }
 
 fn full(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str) {
     let at = app.cfg.fs_apps.iter().position(|a| a.exe.eq_ignore_ascii_case(exe));
     let mut f = at.map(|i| app.cfg.fs_apps[i].clone()).unwrap_or_else(|| FsApp { exe: exe.to_string(), path: path.to_string(), ..Default::default() });
-    let mut changed = ui.check("gm-fa", rect(r.x + 10.0, r.y + 44.0, r.w - 20.0, 44.0), "Tela cheia sem bordas sozinho ao abrir", &mut f.auto);
+    let mut changed = ui.switch("gm-fa", rect(r.x + 16.0, r.y + 52.0, r.w - 32.0, 34.0), "Tela cheia sem bordas sozinho ao abrir", &mut f.auto);
     let kinds: Vec<String> = crate::shader_profile::KINDS.iter().map(|k| k.to_string()).collect();
     changed |= ui.select("gm-fk", row(ui, r, 1, "Tipo de jogo (filtro de upscale)"), &kinds, &mut f.kind);
     if !changed {
@@ -997,18 +1326,21 @@ fn engine_view(exe: &str, path: &str, kind: gm::EngineKind, s: &mut St) -> Engin
     } else {
         None
     };
-    let placebos = if kind.is_unreal() {
+    let placebo_keys: Vec<&'static str> = if kind.is_unreal() {
         ini.as_ref()
             .and_then(|f| std::fs::read_to_string(f).ok())
-            .map_or(0, |t| engine_opt::scan_ue_placebos(&t).len())
+            .map(|t| engine_opt::scan_ue_placebos(&t).into_iter().map(|h| h.key).collect())
+            .unwrap_or_default()
     } else {
-        0
+        Vec::new()
     };
+    let placebos = placebo_keys.len();
     let cur = engine_opt::get(exe);
     let ba = engine_opt::before_after(exe).map(|(b, a)| engine_opt::format_before_after(&b, &a));
     let v = EngineView {
         ini_exists: ini.is_some(),
         placebos,
+        placebo_keys,
         dxvk_cache: engine_opt::cached_dxvk(),
         before_after: ba,
         has_baseline: cur.baseline.is_some(),
@@ -1017,7 +1349,7 @@ fn engine_view(exe: &str, path: &str, kind: gm::EngineKind, s: &mut St) -> Engin
     v
 }
 
-/// Seção Engine (Fase 4 — Unreal 4/5 e Unity, 100% opt-in e reversível pelo diário).
+/// Seção Engine (Fase 4 — Unreal 4/5 e Unity, 100% opt-in e reversível pelo diário) em largura total com 2 sub-colunas.
 fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind: gm::EngineKind, protected: bool, s: &mut St) {
     match engine_opt::dxvk_dl_state() {
         engine_opt::DxvkDlState::Done(ver) => {
@@ -1043,24 +1375,40 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
     }
     let pill = if adjusted { "ajustado" } else { "padrão" };
     let pill_w = (measure(pill, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 36.0 - pill_w, 24.0), &title);
-    ui.badge(r.right() - 16.0 - pill_w, r.y + 13.0, 22.0, pill, if adjusted { VIOLET } else { MUTED });
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 38.0 - pill_w).max(100.0), 22.0), &title);
+    ui.c.text_fit(rect(r.x + 16.0, r.y + 34.0, (r.w - 38.0 - pill_w).max(120.0), 18.0), "Engine Advisor & Optimizer · 100% opt-in e reversível pelo diário", 12.0, MUTED, Align::Left, Weight::Regular);
+    ui.badge(r.right() - 16.0 - pill_w, r.y + 14.0, 22.0, pill, if adjusted { VIOLET } else { MUTED });
 
     let exe_p = Path::new(path);
     let vram = app.snap.gpu.total;
-    let status_row: usize;
+    let two = r.w >= 720.0;
+    let body_y = r.y + 58.0;
+    let body_bottom = r.bottom() - 56.0;
+    let col_w = if two { (r.w - 48.0) / 2.0 } else { r.w - 32.0 };
+    let left_h = if two { (body_bottom - body_y).max(170.0) } else { 204.0 };
+    let left_box = rect(r.x + 16.0, body_y, col_w, left_h);
+    let right_box = if two {
+        rect(left_box.right() + 16.0, body_y, col_w, left_h)
+    } else {
+        rect(r.x + 16.0, left_box.bottom() + 12.0, col_w, (body_bottom - (left_box.bottom() + 12.0)).max(110.0))
+    };
+
+    // Sub-painel esquerdo: Ajustes da Engine
+    ui.c.round(left_box, 10.0, BG);
+    ui.c.round_line(left_box, 10.0, LINE, 1.0);
+    ui.c.text_fit(rect(left_box.x + 12.0, left_box.y + 8.0, left_box.w - 24.0, 18.0), "Ajustes da Engine", 11.5, MUTED, Align::Left, Weight::Semibold);
 
     if kind.is_unreal() {
         let launch_labels: Vec<String> = engine_opt::UE_LAUNCH_OPTS.iter().map(|(_, l)| l.to_string()).collect();
         let mut lm = engine_opt::UE_LAUNCH_OPTS.iter().position(|(a, _)| a.eq_ignore_ascii_case(&cur.launch_arg)).unwrap_or(0);
-        if ui.select("gm-eng-api", row(ui, r, 0, "API de vídeo"), &launch_labels, &mut lm) {
+        if ui.select("gm-eng-api", sub_row(ui, left_box, left_box.y + 32.0, "API de vídeo"), &launch_labels, &mut lm) {
             match engine_opt::set_launch_arg(exe, engine_opt::UE_LAUNCH_OPTS[lm].0) {
                 Ok(()) => s.eng_cache = None,
                 Err(e) => app.toast.info(&e),
             }
         }
         let mut pm = engine_opt::UE_POOL_MB.iter().position(|&v| v == cur.ue.pool_mb).unwrap_or(0);
-        if ui.select("gm-eng-pool", row(ui, r, 1, "Pool de texturas"), &opts(&engine_opt::UE_POOL_LABELS), &mut pm) {
+        if ui.select("gm-eng-pool", sub_row(ui, left_box, left_box.y + 72.0, "Pool de texturas"), &opts(&engine_opt::UE_POOL_LABELS), &mut pm) {
             let mut next = cur.ue.clone();
             next.pool_mb = engine_opt::UE_POOL_MB[pm];
             match engine_opt::apply_ue_opts(exe, exe_p, next, vram) {
@@ -1068,10 +1416,10 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
                 Err(e) => app.toast.info(&e),
             }
         }
-        let mut tm = cur.ue.allow_tearing as usize;
-        if ui.select("gm-eng-tear", row(ui, r, 2, "Tearing DX12 (VRR)"), &opts(&["Padrão do jogo", "Ativar (AllowTearing)"]), &mut tm) {
+        let mut tear = cur.ue.allow_tearing;
+        if ui.switch_right("gm-eng-tear", rect(left_box.x + 12.0, left_box.y + 112.0, left_box.w - 24.0, 32.0), "Tearing DX12 (VRR · AllowTearing)", &mut tear) {
             let mut next = cur.ue.clone();
-            next.allow_tearing = tm == 1;
+            next.allow_tearing = tear;
             match engine_opt::apply_ue_opts(exe, exe_p, next, vram) {
                 Ok(()) => s.eng_cache = None,
                 Err(e) => app.toast.info(&e),
@@ -1080,7 +1428,7 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
         let mut am = cur.ue.adv_index();
         if ui.select(
             "gm-eng-adv",
-            row(ui, r, 3, "Opções avançadas"),
+            sub_row(ui, left_box, left_box.y + 152.0, "Opções avançadas"),
             &opts(&["Desligado", "Streaming suave (2 ms)", "GC espaçado (120 s)", "Ambos (com aviso)"]),
             &mut am,
         ) {
@@ -1110,18 +1458,17 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
                 }
             }
         }
-        status_row = 5;
     } else {
         let launch_labels: Vec<String> = engine_opt::UNITY_LAUNCH_OPTS.iter().map(|(_, l)| l.to_string()).collect();
         let mut lm = engine_opt::UNITY_LAUNCH_OPTS.iter().position(|(a, _)| a.eq_ignore_ascii_case(&cur.launch_arg)).unwrap_or(0);
-        if ui.select("gm-eng-api", row(ui, r, 0, "API de vídeo"), &launch_labels, &mut lm) {
+        if ui.select("gm-eng-api", sub_row(ui, left_box, left_box.y + 32.0, "API de vídeo"), &launch_labels, &mut lm) {
             match engine_opt::set_launch_arg(exe, engine_opt::UNITY_LAUNCH_OPTS[lm].0) {
                 Ok(()) => s.eng_cache = None,
                 Err(e) => app.toast.info(&e),
             }
         }
         let mut gm_idx = engine_opt::UNITY_GC_MS.iter().position(|&v| v == cur.unity.gc_slice_ms).unwrap_or(0);
-        if ui.select("gm-eng-gc", row(ui, r, 1, "GC incremental"), &opts(&engine_opt::UNITY_GC_LABELS), &mut gm_idx) {
+        if ui.select("gm-eng-gc", sub_row(ui, left_box, left_box.y + 72.0, "GC incremental"), &opts(&engine_opt::UNITY_GC_LABELS), &mut gm_idx) {
             let mut next = cur.unity.clone();
             next.gc_slice_ms = engine_opt::UNITY_GC_MS[gm_idx];
             match engine_opt::apply_unity_opts(exe, exe_p, next) {
@@ -1130,7 +1477,7 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
             }
         }
         let mut gx = (cur.unity.gfx_jobs as usize).min(2);
-        if ui.select("gm-eng-gfx", row(ui, r, 2, "Render multi-thread"), &opts(&["Padrão do jogo", "Gfx Jobs", "Native Gfx Jobs"]), &mut gx) {
+        if ui.select("gm-eng-gfx", sub_row(ui, left_box, left_box.y + 112.0, "Render multi-thread"), &opts(&["Padrão do jogo", "Gfx Jobs", "Native Gfx Jobs"]), &mut gx) {
             let mut next = cur.unity.clone();
             next.gfx_jobs = gx as u8;
             match engine_opt::apply_unity_opts(exe, exe_p, next) {
@@ -1139,7 +1486,7 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
             }
         }
         let mut wk = engine_opt::UNITY_WORKERS.iter().position(|&v| v == cur.unity.job_workers).unwrap_or(0);
-        if ui.select("gm-eng-wrk", row(ui, r, 3, "Workers de CPU"), &opts(&engine_opt::UNITY_WORKER_LABELS), &mut wk) {
+        if ui.select("gm-eng-wrk", sub_row(ui, left_box, left_box.y + 152.0, "Workers de CPU"), &opts(&engine_opt::UNITY_WORKER_LABELS), &mut wk) {
             let mut next = cur.unity.clone();
             next.job_workers = engine_opt::UNITY_WORKERS[wk];
             match engine_opt::apply_unity_opts(exe, exe_p, next) {
@@ -1147,40 +1494,19 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
                 Err(e) => app.toast.info(&e),
             }
         }
-        // Linha 5 da Unity: sugestão de teto múltiplo de 50 Hz para mitigar judder de FixedUpdate em VRR.
-        let hz_r = row(ui, r, 5, "Física 50 Hz (VRR)");
-        let mg = app.cfg.meter_games.iter().find(|g| g.exe.eq_ignore_ascii_case(exe));
-        let fixed_cap = mg.filter(|g| g.limit_mode == 2 && (g.limit_fps == 50 || g.limit_fps == 100)).map(|g| g.limit_fps);
-        if let Some(fps) = fixed_cap {
-            let txt = crate::i18n::tr("Ativo: {} FPS (múltiplo de 50)").replace("{}", &fps.to_string());
-            ui.c.text_fit(hz_r, &txt, 12.0, ACCENT, Align::Left, Weight::Regular);
-        } else {
-            let cap = engine_opt::unity_50hz_cap(app.refresh_hz());
-            let btn_lbl = crate::i18n::tr("Testar {} FPS").replace("{}", &cap.to_string());
-            if ui.button("gm-eng-50hz", hz_r, &btn_lbl, false) {
-                let mut row_g = mg.cloned().unwrap_or_else(|| App::meter_row(exe, path));
-                row_g.limit_mode = 2;
-                row_g.limit_fps = cap;
-                if let Some(i) = app.cfg.meter_games.iter().position(|g| g.exe.eq_ignore_ascii_case(exe)) {
-                    app.cfg.meter_games[i] = row_g.clone();
-                } else {
-                    app.cfg.meter_games.push(row_g.clone());
-                    app.apply_pads();
-                }
-                let _ = crate::meter::write_limit(&row_g);
-                app.cfg.save();
-                app.toast.info(&crate::i18n::tr("Limite ajustado para {} FPS (múltiplo de 50 Hz).").replace("{}", &cap.to_string()));
-            }
-        }
-        status_row = 6;
     }
 
-    // Linha 4 (comum a UE e Unity): DXVK / DXVK-GPLAsync gerenciado (bloqueado sob anti-cheat).
-    let dr = row(ui, r, 4, "DXVK (DX11)");
+    // Sub-painel direito: DXVK, Física 50 Hz (Unity), Placebos & Diagnóstico
+    ui.c.round(right_box, 10.0, BG);
+    ui.c.round_line(right_box, 10.0, LINE, 1.0);
+    ui.c.text_fit(rect(right_box.x + 12.0, right_box.y + 8.0, right_box.w - 24.0, 18.0), "DXVK, Placebos & Diagnóstico", 11.5, MUTED, Align::Left, Weight::Semibold);
+
+    let mut ry = right_box.y + 32.0;
+    let dr = sub_row(ui, right_box, ry, "DXVK (DX11)");
     if protected {
-        ui.c.text(dr, "Anti-cheat", 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.badge(dr.x, dr.y + 5.0, 22.0, "Anti-cheat", WARN);
     } else if cur.dxvk.is_some() {
-        if ui.button("gm-eng-dxvk-rm", dr, "Remover DXVK", false) {
+        if ui.button_tone("gm-eng-dxvk-rm", dr, "Remover DXVK", WARN, true) {
             match engine_opt::remove_dxvk(exe) {
                 Ok(_) => {
                     s.eng_cache = None;
@@ -1207,14 +1533,48 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
     } else if ui.button("gm-eng-dxvk-dl", dr, "Baixar DXVK-GPLAsync", false) {
         engine_opt::start_dxvk_download(hub(app));
     }
+    ry += 40.0;
 
-    // Linha de status: placebos no Engine.ini, delta Antes -> Depois, ou estado do diário.
+    if kind.is_unity() {
+        let hz_r = sub_row(ui, right_box, ry, "Física 50 Hz (VRR)");
+        let mg = app.cfg.meter_games.iter().find(|g| g.exe.eq_ignore_ascii_case(exe));
+        let fixed_cap = mg.filter(|g| g.limit_mode == 2 && (g.limit_fps == 50 || g.limit_fps == 100)).map(|g| g.limit_fps);
+        if let Some(fps) = fixed_cap {
+            let txt = crate::i18n::tr("Ativo: {} FPS (múltiplo de 50)").replace("{}", &fps.to_string());
+            ui.badge_raw(hz_r.x, hz_r.y + 5.0, 22.0, &txt, ACCENT);
+        } else {
+            let cap = engine_opt::unity_50hz_cap(app.refresh_hz());
+            let btn_lbl = crate::i18n::tr("Testar {} FPS").replace("{}", &cap.to_string());
+            if ui.button("gm-eng-50hz", hz_r, &btn_lbl, false) {
+                let mut row_g = mg.cloned().unwrap_or_else(|| App::meter_row(exe, path));
+                row_g.limit_mode = 2;
+                row_g.limit_fps = cap;
+                if let Some(i) = app.cfg.meter_games.iter().position(|g| g.exe.eq_ignore_ascii_case(exe)) {
+                    app.cfg.meter_games[i] = row_g.clone();
+                } else {
+                    app.cfg.meter_games.push(row_g.clone());
+                    app.apply_pads();
+                }
+                let _ = crate::meter::write_limit(&row_g);
+                app.cfg.save();
+                app.toast.info(&crate::i18n::tr("Limite ajustado para {} FPS (múltiplo de 50 Hz).").replace("{}", &cap.to_string()));
+            }
+        }
+        ry += 40.0;
+    }
+
+    // Banner tonal de diagnóstico: placebos, Antes -> Depois ou estado do diário.
+    let bw_in = right_box.w - 24.0;
+    let rem_h = (right_box.bottom() - 10.0 - ry).max(40.0);
     if kind.is_unreal() && view.placebos > 0 {
-        let pr = row(ui, r, status_row, "");
-        let y = r.y + 48.0 + status_row as f32 * 44.0;
-        let lbl = crate::i18n::tr("Placebos no Engine.ini: {}").replace("{}", &view.placebos.to_string());
-        ui.c.text_fit(rect(r.x + 16.0, y, pr.x - r.x - 24.0, 36.0), &lbl, 12.0, WARN, Align::Left, Weight::Regular);
-        if ui.button("gm-eng-clean", pr, "Limpar placebos", false) {
+        let lbl = if view.placebo_keys.is_empty() {
+            crate::i18n::tr("Placebos no Engine.ini: {}").replace("{}", &view.placebos.to_string())
+        } else {
+            format!("{} ({})", crate::i18n::tr("Placebos no Engine.ini: {}").replace("{}", &view.placebos.to_string()), view.placebo_keys.join(", "))
+        };
+        let bh = Ui::banner_h(bw_in, "", &lbl).min((rem_h - 38.0).max(38.0));
+        ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", &lbl, WARN);
+        if ui.button_tone("gm-eng-clean", rect(right_box.right() - 12.0 - 150.0, ry + bh + 6.0, 150.0, 30.0), "Limpar placebos", WARN, true) {
             match engine_opt::clean_ue_placebos(exe, exe_p, vram) {
                 Ok(n) => {
                     s.eng_cache = None;
@@ -1224,34 +1584,41 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
             }
         }
     } else if let Some((delta, improved)) = &view.before_after {
-        note(ui, r, status_row, delta, if *improved { OK } else { WARN });
+        let bh = Ui::banner_h(bw_in, "", delta).min(rem_h);
+        ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", delta, if *improved { OK } else { WARN });
     } else if !view.ini_exists {
         let miss = if kind.is_unreal() {
             "Abra o jogo uma vez para gerar o Engine.ini."
         } else {
             "boot.config da Unity não encontrado."
         };
-        note(ui, r, status_row, miss, MUTED);
+        let bh = Ui::banner_h(bw_in, "", miss).min(rem_h);
+        ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", miss, MUTED);
     } else if view.has_baseline {
-        note(ui, r, status_row, "Referência salva. Jogue e grave um registro no Medidor.", MUTED);
+        let msg = "Referência salva. Jogue e grave um registro no Medidor.";
+        let bh = Ui::banner_h(bw_in, "", msg).min(rem_h);
+        ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", msg, ACCENT);
     } else {
-        note(ui, r, status_row, "Mudanças gravadas no diário (reversível).", MUTED);
+        let msg = "Mudanças gravadas no diário (reversível).";
+        let bh = Ui::banner_h(bw_in, "", msg).min(rem_h);
+        ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", msg, MUTED);
     }
 
     // Rodapé: Copiar opção Steam + Voltar ao padrão (reversível pelo diário).
-    let fy = r.bottom() - 48.0;
-    let bw = (r.w - 48.0) / 2.0;
+    ui.c.line(r.x + 16.0, r.bottom() - 50.0, r.right() - 16.0, r.bottom() - 50.0, LINE, 1.0);
+    let fy = r.bottom() - 42.0;
+    let bw = 176.0f32.min((r.w - 44.0) / 2.0);
     let needs_wrapper = app.cfg.hdr_games.iter().any(|h| h.exe.eq_ignore_ascii_case(exe) && h.mode == autohdr::PRISMA)
         || app.cfg.meter_games.iter().any(|g| g.exe.eq_ignore_ascii_case(exe) && g.swap_upgrade);
     let steam_opt = engine_opt::steam_launch_option(exe, needs_wrapper);
-    if ui.button_ex("gm-eng-steam", rect(r.x + 16.0, fy, bw, 36.0), "Copiar opção Steam", false, steam_opt.is_some()) {
+    if ui.button_ex("gm-eng-steam", rect(r.right() - 16.0 - 2.0 * bw - 10.0, fy, bw, 32.0), "Copiar opção Steam", false, steam_opt.is_some()) {
         if let Some(opt) = steam_opt {
             if crate::capture::copy_text(app.hub, &opt) {
                 app.toast.info("Opção copiada para a Steam.");
             }
         }
     }
-    if ui.button_ex("gm-eng-reset", rect(r.right() - 16.0 - bw, fy, bw, 36.0), "Voltar ao padrão", false, adjusted) {
+    if ui.button_ex("gm-eng-reset", rect(r.right() - 16.0 - bw, fy, bw, 32.0), "Voltar ao padrão", false, adjusted) {
         match engine_opt::undo_game(exe) {
             Ok(()) => {
                 s.eng_cache = None;
@@ -1270,17 +1637,19 @@ fn nvidia(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, s: &mut St) {
     // Uma leitura do driver por jogo aberto: abrir a sessão do driver leva um tempo.
     let name = s.nv.entry(key.clone()).or_insert_with(|| crate::sys::drs::snapshot(&crate::sys::drs::Profile::Game(exe.to_string()), &[]).map(|p| p.name).unwrap_or_default()).clone();
     if !name.is_empty() {
-        note(ui, r, 0, &crate::i18n::tr("Usa o perfil \"{}\" do driver. Os ajustes ficam na aba Driver NVIDIA.").replace("{}", &name), TEXT2);
+        let msg = crate::i18n::tr("Usa o perfil \"{}\" do driver. Os ajustes ficam na aba Driver NVIDIA.").replace("{}", &name);
+        let bh = Ui::banner_h(r.w - 32.0, "", &msg).min((r.bottom() - 56.0 - (r.y + 52.0)).max(44.0));
+        ui.banner(rect(r.x + 16.0, r.y + 52.0, r.w - 32.0, bh), "", &msg, OK);
         return;
     }
     note(ui, r, 0, "Sem perfil no driver: o jogo segue o global.", TEXT2);
-    let y = r.y + 48.0 + 44.0;
-    let bw = (r.w - 48.0) / 2.0;
+    let y = r.y + 52.0 + 42.0;
+    let bw = (r.w - 42.0) / 2.0;
     let mut made = None;
-    if ui.button("gm-nv-new", rect(r.x + 16.0, y, bw, 36.0), "Criar perfil (segue o global)", false) {
+    if ui.button("gm-nv-new", rect(r.x + 16.0, y, bw, 34.0), "Criar perfil (segue o global)", false) {
         made = Some(crate::sys::drs::create(exe, &[]));
     }
-    if ui.button("gm-nv-copy", rect(r.right() - 16.0 - bw, y, bw, 36.0), "Criar com cópia do global", false) {
+    if ui.button("gm-nv-copy", rect(r.right() - 16.0 - bw, y, bw, 34.0), "Criar com cópia do global", false) {
         ui.ask("gm-nv-copy", "Criar com cópia do global?", "O perfil novo grava os valores de agora do global. Depois disso, mudar o global não muda mais este jogo.");
     }
     if ui.answered("gm-nv-copy") {
@@ -1306,18 +1675,19 @@ fn copy_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         return;
     };
     let mut q = s.copying.take().unwrap_or_default();
-    let r = ui.sheet(520.0, 480.0);
+    let r = ui.sheet(540.0, 500.0);
     let ix = r.x + 20.0;
     let iw = r.w - 40.0;
-    ui.c.text(rect(ix, r.y + 16.0, iw, 26.0), "Copiar ajustes de…", 17.0, TEXT, Align::Left, Weight::Semibold);
-    ui.search("gm-cq", rect(ix, r.y + 52.0, iw, 36.0), &mut q, "Buscar jogo");
+    ui.c.text(rect(ix, r.y + 16.0, iw, 24.0), "Copiar ajustes de…", 17.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(ix, r.y + 42.0, iw, 18.0), "Medidor, Energia, HDR, Som, Controle, Shader e Fullscreenizer. Driver NVIDIA não é copiado.", 12.0, MUTED, Align::Left, Weight::Regular);
+    ui.search("gm-cq", rect(ix, r.y + 68.0, iw, 36.0), &mut q, "Buscar jogo");
     let mut rows = gm::rows(&app.cfg, &gm::extra(), mask(app));
     let mut needle = Vec::new();
     crate::sys::index::fold(&q, &mut needle);
     rows.retain(|g| g.funcs != 0 && !g.exe.eq_ignore_ascii_case(&exe) && gm::matches(g, &needle));
     gm::sort(&mut rows, 0);
-    const H: f32 = 48.0;
-    let list = rect(ix - 4.0, r.y + 100.0, iw + 8.0, r.h - 100.0 - 64.0);
+    const H: f32 = 50.0;
+    let list = rect(ix - 4.0, r.y + 114.0, iw + 8.0, r.h - 114.0 - 64.0);
     if rows.is_empty() {
         ui.c.text_wrap(rect(ix, list.y + 4.0, iw, 40.0), "Nenhum jogo com esse nome.", 13.0, MUTED, Weight::Regular);
     }
@@ -1328,21 +1698,24 @@ fn copy_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         if y + H < list.y + ui.scroll_y() || y > list.bottom() + ui.scroll_y() {
             continue;
         }
-        let rr = rect(list.x, y, list.w, H - 4.0);
+        let rr = rect(list.x, y, list.w, H - 6.0);
         if ui.is_hover(rr) {
-            ui.c.round(rr, 8.0, CARD);
+            ui.card_on(rr);
+        } else {
+            ui.c.round(rr, 8.0, BG);
+            ui.c.round_line(rr, 8.0, LINE, 1.0);
         }
         if ui.hit_as(&format!("gm-cp{}", if g.path.is_empty() { &g.exe } else { &g.path }), rr, &g.name, crate::ui::a11y::Role::Item, None) {
             pick = Some(g.clone());
         }
         ui.file_icon(&g.path, &g.exe, rect(rr.x + 10.0, y + 9.0, 26.0, 26.0));
         let funcs = func_names(g.funcs);
-        let fw = if funcs.is_empty() { 0.0 } else { crate::ui::gfx::measure(&funcs, 12.0, Weight::Regular, None).0.min(rr.w * 0.4) + 16.0 };
-        ui.c.text_fit(rect(rr.x + 48.0, y, rr.w - 60.0 - fw, rr.h), &g.name, 14.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text_fit(rect(rr.right() - fw, y, fw - 12.0, rr.h), &funcs, 12.0, TEXT2, Align::Right, Weight::Regular);
+        let fw = if funcs.is_empty() { 0.0 } else { measure_raw(&funcs, 11.5, Weight::Regular).min(rr.w * 0.42) + 16.0 };
+        ui.c.text_fit_raw(rect(rr.x + 46.0, y, (rr.w - 58.0 - fw).max(80.0), rr.h), &g.name, 13.5, TEXT, Align::Left, Weight::Semibold);
+        ui.c.text_fit_raw(rect(rr.right() - fw, y, (fw - 12.0).max(0.0), rr.h), &funcs, 11.5, MUTED, Align::Right, Weight::Regular);
     }
     ui.end_scroll();
-    let close = ui.button("gm-cq-no", rect(r.right() - 20.0 - 120.0, r.bottom() - 52.0, 120.0, 36.0), "Cancelar", false);
+    let close = ui.button("gm-cq-no", rect(r.right() - 20.0 - 120.0, r.bottom() - 50.0, 120.0, 34.0), "Cancelar", false);
     match pick {
         Some(g) => {
             ui.ask("gm-copy", &crate::i18n::tr("Copiar os ajustes de {}?").replace("{}", &g.name), "Onde o outro jogo tem ajuste (Medidor, Energia, HDR, Som, Controle, Shader e Fullscreenizer), o deste jogo é trocado pelo dele. O driver NVIDIA não é copiado.");
@@ -1358,51 +1731,65 @@ fn scan_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
     let r = ui.sheet(760.0, 560.0);
     let ix = r.x + 20.0;
     let iw = r.w - 40.0;
-    ui.c.text(rect(ix, r.y + 16.0, iw, 26.0), "Jogos encontrados", 17.0, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text_wrap(rect(ix, r.y + 44.0, iw, 36.0), "Marque o que é jogo. O nome pode ser trocado, e o exe escolhido é o que os perfis usam.", 12.0, MUTED, Weight::Regular);
-    const H: f32 = 96.0;
-    let list = rect(ix - 4.0, r.y + 84.0, iw + 8.0, r.h - 84.0 - 64.0);
+    ui.c.text(rect(ix, r.y + 16.0, iw, 24.0), "Jogos encontrados", 17.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_wrap(rect(ix, r.y + 44.0, iw, 32.0), "Marque o que é jogo. O nome pode ser trocado, e o exe escolhido é o que os perfis usam.", 12.0, MUTED, Weight::Regular);
+    const H: f32 = 104.0;
+    let list = rect(ix - 4.0, r.y + 82.0, iw + 8.0, r.h - 82.0 - 62.0);
     ui.begin_scroll("gm-scan", list, found.len() as f32 * H);
     for (i, f) in found.iter_mut().enumerate() {
         let y = list.y + i as f32 * H;
         if y + H < list.y + ui.scroll_y() || y > list.bottom() + ui.scroll_y() {
             continue;
         }
-        ui.c.line(list.x + 4.0, y, list.right() - 4.0, y, LINE, 1.0);
-        ui.check(&format!("gm-sc{i}"), rect(list.x + 4.0, y + 6.0, 150.0, 40.0), "É jogo", &mut f.on);
-        ui.search(&format!("gm-sn{i}"), rect(list.x + 160.0, y + 8.0, list.w - 160.0 - 8.0, 36.0), &mut f.name, "Nome do jogo");
+        let card = rect(list.x + 2.0, y + 2.0, list.w - 4.0, H - 10.0);
+        ui.c.round(card, 10.0, BG);
+        ui.c.round_line(card, 10.0, if f.on { ACCENT.alpha(0.36) } else { LINE }, 1.0);
+        ui.switch(&format!("gm-sc{i}"), rect(card.x + 12.0, card.y + 10.0, 128.0, 34.0), "É jogo", &mut f.on);
+        ui.search(&format!("gm-sn{i}"), rect(card.x + 146.0, card.y + 10.0, card.w - 158.0, 34.0), &mut f.name, "Nome do jogo");
+        ui.c.text_fit(rect(card.x + 12.0, card.y + 52.0, 128.0, 32.0), "Executável", 12.0, MUTED, Align::Left, Weight::Regular);
         let exes: Vec<String> = f.cands.iter().map(|c| c.path.strip_prefix(&f.folder).unwrap_or(&c.path).display().to_string()).collect();
-        let ew = (list.w - 160.0) * 0.45;
-        ui.select(&format!("gm-se{i}"), rect(list.x + 160.0, y + 52.0, ew, 36.0), &exes, &mut f.pick);
+        let ew = (card.w - 158.0) * 0.46;
+        ui.select(&format!("gm-se{i}"), rect(card.x + 146.0, card.y + 52.0, ew, 32.0), &exes, &mut f.pick);
         let c = &f.cands[f.pick.min(f.cands.len() - 1)];
-        let mut facts = Vec::new();
-        if c.api != 0 {
-            facts.push(if c.guessed { crate::i18n::tr("{} (provável)").replace("{}", &gm::api_names(c.api)) } else { gm::api_names(c.api) });
+        let fx = card.x + 146.0 + ew + 10.0;
+        let fw = (card.right() - fx - 10.0).max(60.0);
+        let mut bx = fx;
+        let api_t = if c.api != 0 {
+            if c.guessed { crate::i18n::tr("{} (provável)").replace("{}", &gm::api_names(c.api)) } else { gm::api_names(c.api) }
         } else {
-            facts.push(crate::i18n::tr("sem API de imagem").into_owned());
+            crate::i18n::tr("sem API de imagem").into_owned()
+        };
+        let aw = (measure_raw(&api_t, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx + aw <= fx + fw {
+            bx += ui.badge_raw(bx, card.y + 50.0, 19.0, &api_t, if c.api != 0 { ACCENT } else { MUTED }) + 5.0;
         }
         if f.emulator {
-            facts.push(crate::i18n::tr("emulador").into_owned());
+            let et = crate::i18n::tr("emulador");
+            let tw = (measure_raw(&et, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + tw <= fx + fw {
+                bx += ui.badge_raw(bx, card.y + 50.0, 19.0, &et, VIOLET) + 5.0;
+            }
         }
-        match f.anti_cheat {
-            Some("") => facts.push(crate::i18n::tr("anti-cheat").into_owned()),
-            Some(n) => facts.push(n.to_string()),
-            None => {}
+        if let Some(ac) = f.anti_cheat {
+            let at = if ac.is_empty() { crate::i18n::tr("anti-cheat").into_owned() } else { ac.to_string() };
+            let tw = (measure_raw(&at, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + tw <= fx + fw {
+                ui.badge_raw(bx, card.y + 50.0, 19.0, &at, WARN);
+            }
         }
         let why = c.why.iter().map(|w| crate::i18n::tr(w).into_owned()).collect::<Vec<_>>().join(", ");
-        let fx = list.x + 160.0 + ew + 12.0;
-        ui.c.text_fit(rect(fx, y + 50.0, list.right() - fx - 8.0, 20.0), &facts.join(" · "), 12.0, TEXT2, Align::Left, Weight::Regular);
-        ui.c.text_fit(rect(fx, y + 70.0, list.right() - fx - 8.0, 18.0), &why, 11.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(fx, card.y + 71.0, fw, 16.0), &why, 11.0, MUTED, Align::Left, Weight::Regular);
     }
     ui.end_scroll();
     let n = found.iter().filter(|f| f.on).count();
-    let by = r.bottom() - 52.0;
-    if ui.button("gm-scan-no", rect(r.right() - 20.0 - 240.0 - 12.0, by, 120.0, 36.0), "Cancelar", false) {
+    let by = r.bottom() - 48.0;
+    let ok_w = 148.0;
+    if ui.button("gm-scan-no", rect(r.right() - 20.0 - ok_w - 10.0 - 116.0, by, 116.0, 34.0), "Cancelar", false) {
         s.scan = None;
         return;
     }
     let label = crate::i18n::tr("Pôr {} na lista").replace("{}", &n.to_string());
-    if ui.button_ex("gm-scan-ok", rect(r.right() - 20.0 - 120.0, by, 120.0, 36.0), &label, true, n > 0) {
+    if ui.button_prism("gm-scan-ok", rect(r.right() - 20.0 - ok_w, by, ok_w, 34.0), &label, n > 0) {
         let mut put = 0;
         for f in found.iter().filter(|f| f.on) {
             let c = &f.cands[f.pick.min(f.cands.len() - 1)];
