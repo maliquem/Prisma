@@ -15,10 +15,11 @@ use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::ui::a11y::Role;
 
-const ROW: f32 = 32.0;
+const ROW: f32 = 34.0;
 const STEP: f32 = 22.0;
 const ICON_OPEN: Icon = &[&[(5., 9.), (12., 16.), (19., 9.)]];
 const ICON_SHUT: Icon = &[&[(9., 5.), (16., 12.), (9., 19.)]];
+const ICON_DIR: Icon = &[&[(3., 6.), (9., 6.), (11., 8.), (21., 8.), (21., 19.), (3., 19.), (3., 6.)]];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mark {
@@ -59,7 +60,7 @@ pub struct Tree {
 /// Uma linha à vista: um item, ou o aviso de uma pasta (lendo, vazia, sem acesso).
 enum Row<'a> {
     Item(usize, String, &'a Entry),
-    Note(usize, &'static str),
+    Note(usize, &'static str, bool),
 }
 
 /// A entrada ancorada em minúsculas, sem a `\` da frente; None: é um padrão de nome.
@@ -194,7 +195,7 @@ impl Tree {
 
     fn rows<'a>(&'a self, dir: &str, depth: usize, out: &mut Vec<Row<'a>>) {
         match self.dirs.get(dir) {
-            Some(Kids::Ready(list)) if list.is_empty() => out.push(Row::Note(depth, "Pasta vazia")),
+            Some(Kids::Ready(list)) if list.is_empty() => out.push(Row::Note(depth, "Pasta vazia", false)),
             Some(Kids::Ready(list)) => {
                 for e in list {
                     let rel = join(dir, &e.name);
@@ -205,8 +206,8 @@ impl Tree {
                     }
                 }
             }
-            Some(Kids::Failed) => out.push(Row::Note(depth, "Não deu para abrir esta pasta")),
-            _ => out.push(Row::Note(depth, "Lendo a pasta…")),
+            Some(Kids::Failed) => out.push(Row::Note(depth, "Não deu para abrir esta pasta", true)),
+            _ => out.push(Row::Note(depth, "Lendo a pasta…", false)),
         }
     }
 
@@ -227,18 +228,23 @@ impl Tree {
     }
 }
 
-fn checkbox(ui: &Ui, r: Rect, m: Mark) {
+fn checkbox(ui: &Ui, r: Rect, m: Mark, hover: bool) {
     let b = rect(r.x + (r.w - 18.0) / 2.0, r.y + (r.h - 18.0) / 2.0, 18.0, 18.0);
     if m == Mark::Off {
-        ui.c.round_line(b, 4.0, BORDER2, 1.0);
+        ui.c.round(b, 5.0, BG);
+        ui.c.round_line(b, 5.0, if hover { ACCENT.alpha(0.75) } else { BORDER2 }, 1.2);
         return;
     }
-    ui.c.round(b, 4.0, ACCENT);
-    let line: Icon = if m == Mark::On { &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]] } else { &[&[(7.0, 12.0), (17.0, 12.0)]] };
+    ui.c.round(b, 5.0, ACCENT);
+    let line: Icon = if m == Mark::On {
+        &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]]
+    } else {
+        &[&[(7.0, 12.0), (17.0, 12.0)]]
+    };
     ui.c.icon(b.x, b.y, 18.0, line, ON_ACCENT);
 }
 
-/// Desenha a árvore em `a`. Some(true): confirmar; Some(false): cancelar.
+/// Desenha a árvore em `a` no estilo obsidian. Some(true): confirmar; Some(false): cancelar.
 pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
     if t.poll() {
         ui.s.needs_redraw = true;
@@ -246,14 +252,39 @@ pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
     if std::mem::take(&mut t.fresh) {
         ui.reset_scroll("bk-tree");
     }
+
     ui.card(a);
     let x = a.x + 20.0;
     let w = a.w - 40.0;
-    ui.title(rect(x, a.y + 14.0, w, 20.0), "O que entra no backup");
-    ui.c.text_raw(rect(x, a.y + 40.0, w, 20.0), &t.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
-    ui.c.text_wrap(rect(x, a.y + 64.0, w, 36.0), "Desmarque o que não deve ir. O que aparecer depois numa pasta marcada entra sozinho. Os nomes de “Não enviar” continuam de fora.", 12.0, MUTED, Weight::Regular);
+    let mut out = None;
 
-    let list = rect(a.x + 8.0, a.y + 108.0, a.w - 16.0, a.h - 108.0 - 68.0);
+    ui.title(rect(x, a.y + 14.0, (w - 40.0).max(120.0), 22.0), "O que entra no backup");
+    let close_r = rect(a.right() - 48.0, a.y + 12.0, 28.0, 28.0);
+    let close_hov = ui.is_hover(close_r);
+    ui.c.round(close_r, 7.0, if close_hov { CARD2 } else { BG });
+    ui.c.round_line(close_r, 7.0, if close_hov { BORDER2 } else { BORDER }, 1.0);
+    ui.c.icon(close_r.x + 6.0, close_r.y + 6.0, 16.0, ICON_X, if close_hov { TEXT } else { MUTED });
+    ui.tip(close_r, "Cancelar");
+    if ui.hit_as("bk-tree-x", close_r, "Cancelar", Role::Button, None) {
+        out = Some(false);
+    }
+
+    let root_s = t.root.display().to_string();
+    let root_r = rect(x, a.y + 40.0, w, 19.0);
+    ui.c.text_raw(root_r, &root_s, 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.tip(root_r, &root_s);
+
+    let sub = "Desmarque o que não deve ir. O que aparecer depois numa pasta marcada entra sozinho. Os nomes de “Não enviar” continuam de fora.";
+    let sub_h = measure(sub, 12.0, Weight::Regular, Some(w.max(120.0))).1.ceil().max(18.0);
+    ui.c.text_wrap(rect(x, a.y + 63.0, w, sub_h + 2.0), sub, 12.0, MUTED, Weight::Regular);
+
+    let box_y = a.y + 72.0 + sub_h;
+    let foot_h = 62.0;
+    let box_r = rect(x, box_y, w, (a.bottom() - box_y - foot_h - 8.0).max(100.0));
+    ui.c.round(box_r, 10.0, BG);
+    ui.c.round_line(box_r, 10.0, BORDER, 1.0);
+
+    let list = rect(box_r.x + 6.0, box_r.y + 6.0, box_r.w - 16.0, (box_r.h - 12.0).max(40.0));
     let (mut flip, mut grow) = (None, None);
     let mut rows = Vec::new();
     t.rows("", 0, &mut rows);
@@ -263,32 +294,34 @@ pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
     for (n, row) in rows.iter().enumerate().skip(first).take(shown) {
         let r = rect(list.x, list.y + n as f32 * ROW, list.w, ROW - 2.0);
         match row {
-            Row::Note(depth, why) => {
-                let nx = r.x + 60.0 + *depth as f32 * STEP;
-                ui.c.text_raw(rect(nx, r.y, r.right() - nx - 8.0, r.h), &tr(why), 13.0, MUTED, Align::Left, Weight::Regular);
+            Row::Note(depth, why, is_warn) => {
+                let nx = r.x + 60.0 + (*depth as f32 * STEP).min(r.w / 2.0);
+                ui.c.text_raw(rect(nx, r.y, (r.right() - nx - 8.0).max(40.0), r.h), &tr(why), 12.5, if *is_warn { WARN } else { MUTED }, Align::Left, Weight::Regular);
             }
             Row::Item(depth, rel, e) => {
-                if ui.is_hover(r) {
-                    ui.c.round(r, 6.0, CARD2);
+                let hov = ui.is_hover(r);
+                if hov {
+                    ui.c.round(r, 7.0, CARD2);
+                    ui.c.round_line(r, 7.0, BORDER.alpha(0.75), 1.0);
                 }
                 // Funduras além da metade da largura ficam alinhadas: o nome não some.
-                let cx = r.x + 4.0 + (*depth as f32 * STEP).min(r.w / 2.0);
+                let cx = r.x + 6.0 + (*depth as f32 * STEP).min(r.w / 2.0);
                 let m = mark(&t.excl, rel);
-                let arrow = rect(cx, r.y, 26.0, r.h);
+                let arrow = rect(cx, r.y, 24.0, r.h);
                 if e.dir {
                     let isopen = t.open.contains(rel);
-                    ui.c.icon(arrow.x + 5.0, arrow.y + 7.0, 16.0, if isopen { ICON_OPEN } else { ICON_SHUT }, if ui.is_hover(arrow) { ACCENT } else { MUTED });
+                    ui.c.icon(arrow.x + 4.0, arrow.y + 8.0, 16.0, if isopen { ICON_OPEN } else { ICON_SHUT }, if ui.is_hover(arrow) { ACCENT } else { MUTED });
                     if ui.hit_as(&format!("bk-to{rel}"), arrow, &e.name, Role::Button, Some(isopen)) {
                         grow = Some(rel.clone());
                     }
                 }
-                let bx = rect(cx + 26.0, r.y, 28.0, r.h);
-                checkbox(ui, bx, m);
+                let bx = rect(cx + 24.0, r.y, 28.0, r.h);
+                checkbox(ui, bx, m, ui.is_hover(bx) || hov);
                 if ui.hit_as(&format!("bk-tc{rel}"), bx, &e.name, Role::Check, Some(m == Mark::On)) {
                     flip = Some(rel.clone());
                 }
                 // O nome abre a pasta, ou marca o arquivo.
-                let name = rect(bx.right() + 4.0, r.y, r.right() - bx.right() - 4.0, r.h);
+                let name = rect(bx.right() + 4.0, r.y, (r.right() - bx.right() - 4.0).max(40.0), r.h);
                 if ui.hit(&format!("bk-tn{rel}"), name) {
                     if e.dir {
                         grow = Some(rel.clone());
@@ -296,11 +329,19 @@ pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
                         flip = Some(rel.clone());
                     }
                 }
+                let icon_pad = if e.dir {
+                    ui.c.icon(name.x + 2.0, r.y + (r.h - 16.0) / 2.0, 16.0, ICON_DIR, if m == Mark::Off { MUTED } else { ACCENT.alpha(0.85) });
+                    22.0
+                } else {
+                    0.0
+                };
                 let size_w = if e.dir { 0.0 } else { 96.0 };
                 let color = if m == Mark::Off { MUTED } else { TEXT };
-                ui.c.text_raw(rect(name.x, r.y, name.w - size_w - 8.0, r.h), &e.name, 13.0, color, Align::Left, Weight::Regular);
+                let tx = name.x + icon_pad;
+                let tw = (name.w - icon_pad - size_w - 10.0).max(40.0);
+                ui.c.text_raw(rect(tx, r.y, tw, r.h), &e.name, 13.0, color, Align::Left, if e.dir && m != Mark::Off { Weight::Semibold } else { Weight::Regular });
                 if !e.dir {
-                    ui.c.text_raw(rect(r.right() - 8.0 - size_w, r.y, size_w, r.h), &size_text(e.size), 12.0, TEXT2, Align::Right, Weight::Regular);
+                    ui.c.text_raw(rect(r.right() - 10.0 - size_w, r.y, size_w, r.h), &size_text(e.size), 12.0, TEXT2, Align::Right, Weight::Regular);
                 }
                 ui.tip(name, rel);
             }
@@ -317,15 +358,54 @@ pub fn draw(ui: &mut Ui, t: &mut Tree, a: Rect) -> Option<bool> {
         ui.s.needs_redraw = true;
     }
 
-    let by = a.bottom() - 54.0;
+    let fy = a.bottom() - 52.0;
+    ui.c.line(x, fy - 10.0, a.right() - 20.0, fy - 10.0, LINE, 1.0);
     let main = if t.id.is_some() { "Salvar" } else { "Adicionar ao backup" };
-    ui.c.text_raw(rect(x, by, w - 360.0, 40.0), &count_text(&t.excl), 13.0, TEXT2, Align::Left, Weight::Regular);
-    let mut out = None;
-    if ui.button("bk-tree-ok", rect(a.right() - 216.0, by, 200.0, 40.0), main, true) {
+    let cnt_txt = count_text(&t.excl);
+    let cnt_col = if unchecked(&t.excl) > 0 { ACCENT } else { TEXT2 };
+    ui.badge_raw(x, fy + 8.0, 22.0, &cnt_txt, cnt_col);
+
+    let ok_w = (measure(main, 13.5, Weight::Semibold, None).0 + 36.0).clamp(132.0, 210.0);
+    let no_w = 118.0;
+    if ui.button("bk-tree-no", rect(a.right() - 20.0 - ok_w - 8.0 - no_w, fy, no_w, 38.0), "Cancelar", false) {
+        out = Some(false);
+    }
+    if ui.button_prism("bk-tree-ok", rect(a.right() - 20.0 - ok_w, fy, ok_w, 38.0), main, true) {
         out = Some(true);
     }
-    if ui.button("bk-tree-no", rect(a.right() - 356.0, by, 130.0, 40.0), "Cancelar", false) {
+    out
+}
+
+/// Prompt obsidian ao desmarcar arquivos que já estão no Drive: `Some(true)` envia à lixeira do Drive,
+/// `Some(false)` mantém no Drive.
+pub fn draw_purge_modal(ui: &mut Ui, files: u64, bytes: u64) -> Option<bool> {
+    let size = size_text(bytes);
+    let body = if files == 1 {
+        tr(&format!("1 arquivo desmarcado já está no Drive ({size}). Mandar para a lixeira do Drive remove só da nuvem; o do PC fica intacto.")).into_owned()
+    } else {
+        tr(&format!("{files} arquivos desmarcados já estão no Drive ({size}). Mandar para a lixeira do Drive remove só da nuvem; os do PC ficam intactos.")).into_owned()
+    };
+    let mw = 520.0;
+    let bh = Ui::banner_h(mw - 40.0, "", &body);
+    let mh = 56.0 + bh + 66.0;
+    let b = ui.sheet(mw, mh);
+    let x = b.x + 20.0;
+    let w = b.w - 40.0;
+
+    let badge_w = (measure("Atenção", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    ui.badge(x, b.y + 18.0, 22.0, "Atenção", WARN);
+    ui.c.text_fit(rect(x + badge_w + 10.0, b.y + 16.0, (w - badge_w - 10.0).max(80.0), 26.0), "Quer apagar do Drive o que já está lá?", 15.5, TEXT, Align::Left, Weight::Semibold);
+    ui.banner(rect(x, b.y + 52.0, w, bh), "", &body, WARN);
+
+    let by = b.bottom() - 52.0;
+    let yes_w = (measure("Mandar para lixeira do Drive", 13.5, Weight::Semibold, None).0 + 28.0).clamp(190.0, 250.0);
+    let no_w = (measure("Manter no Drive", 13.5, Weight::Regular, None).0 + 28.0).clamp(132.0, 176.0);
+    let mut out = None;
+    if ui.button("bk-purge-no", rect(b.right() - 20.0 - yes_w - 8.0 - no_w, by, no_w, 36.0), "Manter no Drive", false) {
         out = Some(false);
+    }
+    if ui.button_tone("bk-purge-yes", rect(b.right() - 20.0 - yes_w, by, yes_w, 36.0), "Mandar para lixeira do Drive", WARN, true) {
+        out = Some(true);
     }
     out
 }

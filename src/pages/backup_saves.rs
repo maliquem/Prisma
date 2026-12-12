@@ -17,7 +17,7 @@ use crate::ui::gfx::measure;
 // shortcut: fechar o Prisma antes de o envio terminar perde a escolha (volta o N do Drive); se incomodar,
 // guardar o N pendente no config.json e reenviar ao abrir.
 const KEEP_WAIT: Duration = Duration::from_millis(700);
-const SLOT_H: f32 = 50.0;
+const SLOT_H: f32 = 54.0;
 const RESTORE: &str = "bk-sv-restore";
 const BACK: &str = "bk-sv-back";
 
@@ -347,9 +347,11 @@ pub fn ask(ui: &mut Ui, app: &mut App) {
 pub fn draw(ui: &mut Ui, app: &mut App, logged_in: bool, b: Rect) {
     if !logged_in {
         ui.card(b);
-        ui.title(rect(b.x + 20.0, b.y + 16.0, b.w - 40.0, 20.0), "Saves dos jogos");
-        ui.c.text_wrap(rect(b.x + 20.0, b.y + 46.0, b.w - 40.0, 40.0), "Entre na conta do Google para ver e guardar os saves.", 14.0, TEXT2, Weight::Regular);
-        if ui.button("bk-sv-account", rect(b.x + 20.0, b.y + 94.0, 200.0, 40.0), "Abrir a aba Conta", true) {
+        ui.title(rect(b.x + 20.0, b.y + 18.0, b.w - 40.0, 22.0), "Saves dos jogos");
+        let msg = "Entre na conta do Google para ver e guardar os saves.";
+        let bh = Ui::banner_h((b.w - 40.0).min(520.0), "", msg);
+        ui.banner(rect(b.x + 20.0, b.y + 50.0, (b.w - 40.0).min(520.0), bh), "", msg, WARN);
+        if ui.button_prism("bk-sv-account", rect(b.x + 20.0, b.y + 62.0 + bh, 196.0, 38.0), "Abrir a aba Conta", true) {
             app.bk.tab = TAB_ACCOUNT;
             ui.s.needs_redraw = true;
         }
@@ -367,7 +369,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, logged_in: bool, b: Rect) {
         let first = first.or_else(|| d.over.emus.first().map(|r| Sel::Emu(r.target.name().into())));
         d.sel = Some(first.unwrap_or(Sel::General));
     }
-    let lw = 260.0;
+    let lw = (b.w * 0.27).clamp(236.0, 274.0);
     list(ui, d, rect(b.x, b.y, lw, b.h));
     let r = rect(b.x + lw + 12.0, b.y, b.w - lw - 12.0, b.h);
     ui.card(r);
@@ -381,39 +383,46 @@ pub fn draw(ui: &mut Ui, app: &mut App, logged_in: bool, b: Rect) {
     }
 }
 
-/// A coluna da esquerda: o geral, os jogos de PC e os emuladores.
+/// A coluna da esquerda: Geral, Jogos de PC e Emuladores.
 fn list(ui: &mut Ui, d: &mut State, l: Rect) {
     ui.card(l);
     let a = rect(l.x + 8.0, l.y + 8.0, l.w - 16.0, l.h - 16.0);
     let none = d.over.games.is_empty() && d.over.emus.is_empty();
     let groups = [("Jogos de PC", &d.over.games, false), ("Emuladores", &d.over.emus, true)];
-    let h: f32 = 40.0 + groups.iter().filter(|g| !g.1.is_empty()).map(|g| 30.0 + g.1.len() as f32 * 48.0).sum::<f32>() + if none { 96.0 } else { 0.0 };
+    let h: f32 = 42.0
+        + groups.iter().filter(|g| !g.1.is_empty()).map(|g| 28.0 + g.1.len() as f32 * 50.0).sum::<f32>()
+        + if none { 96.0 } else { 0.0 };
     ui.begin_scroll("bk-sv-list", a, h);
     let mut pick_sel = None;
-    let general = rect(a.x, a.y, a.w, 36.0);
-    if d.sel == Some(Sel::General) {
-        ui.c.round(general, 8.0, CARD2);
-        ui.c.round_line(general, 8.0, ACCENT.alpha(0.38), 1.0);
-    } else if ui.is_hover(general) {
-        ui.c.round(general, 8.0, CARD2);
-        ui.c.round_line(general, 8.0, BORDER2.alpha(0.65), 1.0);
+
+    let general_r = rect(a.x, a.y, a.w, 36.0);
+    let gen_sel = d.sel == Some(Sel::General);
+    if gen_sel {
+        ui.c.round(general_r, 8.0, CARD2);
+        ui.c.round_line(general_r, 8.0, ACCENT.alpha(0.38), 1.0);
+        ui.c.round(rect(general_r.x + 2.0, general_r.y + 7.0, 3.0, general_r.h - 14.0), 1.5, ACCENT);
+    } else if ui.is_hover(general_r) {
+        ui.c.round(general_r, 8.0, CARD2);
+        ui.c.round_line(general_r, 8.0, BORDER2.alpha(0.65), 1.0);
     }
-    if ui.hit("bk-sv-general", general) {
+    if ui.hit("bk-sv-general", general_r) {
         pick_sel = Some(Sel::General);
     }
-    ui.c.text(rect(general.x + 12.0, general.y, general.w - 24.0, general.h), "Geral", 14.0, TEXT, Align::Left, Weight::Regular);
-    let mut y = a.y + 40.0;
+    ui.c.text_fit(rect(general_r.x + 12.0, general_r.y, general_r.w - 24.0, general_r.h), "Geral", 13.5, TEXT, Align::Left, Weight::Semibold);
+
+    let mut y = a.y + 42.0;
     for (head, rows, emu) in groups {
         if rows.is_empty() {
             continue;
         }
-        ui.c.text(rect(a.x + 12.0, y + 6.0, a.w - 24.0, 20.0), head, 12.0, MUTED, Align::Left, Weight::Semibold);
-        y += 30.0;
+        ui.c.text(rect(a.x + 10.0, y + 4.0, a.w - 20.0, 18.0), head, 11.5, MUTED, Align::Left, Weight::Semibold);
+        y += 26.0;
         for (i, row) in rows.iter().enumerate() {
             let name = row.target.name();
             let sel = if emu { Sel::Emu(name.into()) } else { Sel::Game(name.into()) };
             let r = rect(a.x, y, a.w, 46.0);
-            if d.sel.as_ref() == Some(&sel) {
+            let is_sel = d.sel.as_ref() == Some(&sel);
+            if is_sel {
                 ui.c.round(r, 8.0, CARD2);
                 ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
                 ui.c.round(rect(r.x + 2.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, ACCENT);
@@ -424,12 +433,12 @@ fn list(ui: &mut Ui, d: &mut State, l: Rect) {
             if ui.hit(&format!("bk-sv-{emu}{i}"), r) {
                 pick_sel = Some(sel);
             }
-            ui.c.text_raw(rect(r.x + 12.0, r.y + 5.0, r.w - 24.0, 20.0), name, 14.0, TEXT, Align::Left, Weight::Regular);
+            ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 5.0, r.w - 24.0, 19.0), name, 13.0, TEXT, Align::Left, if is_sel { Weight::Semibold } else { Weight::Regular });
             let last = if row.last == 0 { tr("sem backup").into_owned() } else { when(row.last) };
             let note = format!("{} · {last}", tr(if row.on { "Ligado" } else { "Desligado" }));
-            ui.c.text_raw(rect(r.x + 12.0, r.y + 24.0, r.w - 24.0, 18.0), &note, 12.0, if row.on { OK } else { MUTED }, Align::Left, Weight::Regular);
+            ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 24.0, r.w - 24.0, 17.0), &note, 11.5, if row.on { OK } else { MUTED }, Align::Left, Weight::Regular);
             ui.tip(r, name);
-            y += 48.0;
+            y += 50.0;
         }
     }
     if none {
@@ -447,27 +456,37 @@ fn list(ui: &mut Ui, d: &mut State, l: Rect) {
     }
 }
 
-/// Título, "Fazer backup agora", a caixa de ligar e a linha do último backup. Devolve o que foi clicado:
-/// (backup agora, novo ligado).
-fn head(ui: &mut Ui, r: Rect, row: &Row, busy: Option<Kind>, check: &str) -> (bool, Option<bool>) {
-    let x = r.x + 16.0;
-    let w = r.w - 32.0;
-    ui.c.text_raw(rect(x, r.y + 14.0, w - 196.0, 36.0), row.target.name(), 16.0, TEXT, Align::Left, Weight::Semibold);
-    ui.tip(rect(x, r.y + 14.0, w - 196.0, 36.0), row.target.name());
-    let now = ui.button_prism("bk-sv-now", rect(r.right() - 196.0, r.y + 14.0, 180.0, 36.0), "Fazer backup agora", busy.is_none());
-    let mut on = row.on;
-    let toggled = if measure(check, 13.5, Weight::Regular, None).0 + 50.0 <= w {
-        ui.switch("bk-sv-on", rect(x, r.y + 56.0, w, 28.0), check, &mut on)
-    } else {
-        ui.check("bk-sv-on", rect(x, r.y + 56.0, w, 28.0), check, &mut on)
-    };
+/// Linha de interruptor pílula em cartão obsidian.
+fn switch_card(ui: &mut Ui, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
+    let hov = ui.is_hover(r);
+    ui.c.round(r, 9.0, if hov { CARD2 } else { BG.alpha(0.65) });
+    ui.c.round_line(r, 9.0, if *val { ACCENT.alpha(0.32) } else if hov { BORDER2 } else { BORDER }, 1.0);
+    ui.switch_right(key, r.inset_xy(12.0, 0.0), label, val)
+}
+
+/// Título, subtítulo do último backup, "Fazer backup agora" (`button_prism`) e switch pílula de ligar.
+/// Devolve `(backup_agora, novo_ligado, next_y)`.
+fn head(ui: &mut Ui, r: Rect, row: &Row, busy: Option<Kind>, check: &str) -> (bool, Option<bool>, f32) {
+    let x = r.x + 18.0;
+    let w = r.w - 36.0;
+    let btn_w = (measure("Fazer backup agora", 13.5, Weight::Semibold, None).0 + 28.0).clamp(152.0, 186.0);
+    let title_w = (w - btn_w - 12.0).max(120.0);
+    let title_r = rect(x, r.y + 14.0, title_w, 22.0);
+    ui.c.text_fit_raw(title_r, row.target.name(), 15.5, TEXT, Align::Left, Weight::Semibold);
+    ui.tip(title_r, row.target.name());
+
     let (line, color) = match busy {
         Some(k) => (tr(busy_text(k)).into_owned(), ACCENT),
         None if row.last == 0 => (tr("Ainda sem backup neste PC").into_owned(), MUTED),
         None => (tr(&format!("Último backup neste PC: {}", when(row.last))).into_owned(), MUTED),
     };
-    ui.c.text_raw(rect(x, r.y + 88.0, w, 20.0), &line, 13.0, color, Align::Left, Weight::Regular);
-    (now, toggled.then_some(on))
+    ui.c.text_fit_raw(rect(x, r.y + 38.0, title_w, 18.0), &line, 12.0, color, Align::Left, Weight::Regular);
+
+    let now = ui.button_prism("bk-sv-now", rect(r.right() - 18.0 - btn_w, r.y + 16.0, btn_w, 36.0), "Fazer backup agora", busy.is_none());
+
+    let mut on = row.on;
+    let toggled = switch_card(ui, "bk-sv-on", rect(x, r.y + 64.0, w, 38.0), check, &mut on);
+    (now, toggled.then_some(on), r.y + 112.0)
 }
 
 fn game(ui: &mut Ui, app: &mut App, name: &str, r: Rect) -> Option<&'static str> {
@@ -477,7 +496,7 @@ fn game(ui: &mut Ui, app: &mut App, name: &str, r: Rect) -> Option<&'static str>
     let busy = d.busy(name);
     let target = SaveTarget::Game(stored.clone());
     let mut say = None;
-    let (now, toggled) = head(ui, r, &row, busy, "Fazer backup dos saves deste jogo");
+    let (now, toggled, mut y) = head(ui, r, &row, busy, "Fazer backup dos saves deste jogo");
     if now {
         say = say.or(d.send(name, Kind::Backup, Request::SaveBackup { target: target.clone() }));
         ui.s.needs_redraw = true;
@@ -487,53 +506,105 @@ fn game(ui: &mut Ui, app: &mut App, name: &str, r: Rect) -> Option<&'static str>
         ui.s.needs_redraw = true;
     }
 
-    let x = r.x + 16.0;
-    let w = r.w - 32.0;
-    let half = (w - 16.0) / 2.0;
-    let y = r.y + 116.0;
-    // N deste jogo; 0 é "usar o geral".
+    let x = r.x + 18.0;
+    let w = r.w - 36.0;
+
+    // Banner de conflito / estado pendente da nuvem da Steam.
+    let only = row.steam_mode.unwrap_or(d.over.steam_mode) == SteamMode::LauncherOnly;
+    let conflict_n = d
+        .back
+        .as_ref()
+        .filter(|b| b.game.as_ref().is_none_or(|g| g.name == name))
+        .map_or(0, |b| b.files.len());
+    if conflict_n > 0 {
+        let msg = if conflict_n == 1 {
+            tr("1 arquivo pode ser restaurado pela Steam ao abrir o jogo.").into_owned()
+        } else {
+            tr(&format!("{conflict_n} arquivos podem ser restaurados pela Steam ao abrir o jogo.")).into_owned()
+        };
+        let bh = Ui::banner_h(w, "Conflito da nuvem da Steam", &msg);
+        ui.banner(rect(x, y, w, bh), "Conflito da nuvem da Steam", &msg, WARN);
+        y += bh + 10.0;
+    } else if stored.steam_appid != 0 && ((row.steam_off && !(row.on && only)) || (row.on && !row.steam_off && only)) {
+        let msg = if row.steam_off {
+            "A nuvem da Steam deste jogo religa quando a Steam estiver fechada."
+        } else {
+            "A nuvem da Steam deste jogo desliga quando a Steam estiver fechada."
+        };
+        let bh = Ui::banner_h(w, "", msg);
+        ui.banner(rect(x, y, w, bh), "", msg, WARN);
+        y += bh + 10.0;
+    }
+
+    // Grade de 2 cartões: Slots no Drive + Nuvem da Steam.
     let own = d.keep_edit(Some(name)).unwrap_or(row.keep.unwrap_or(0));
     let default = d.keep_edit(None).filter(|&k| k > 0).unwrap_or(d.over.keep);
-    ui.label(rect(x, y, half, 18.0), "Slots no Drive", MUTED);
+    let side_by_side = w >= 480.0;
+    let card_h = 94.0;
+    let (left_r, right_r) = if side_by_side {
+        let hw = ((w - 10.0) / 2.0).floor();
+        (rect(x, y, hw, card_h), rect(x + hw + 10.0, y, w - hw - 10.0, card_h))
+    } else {
+        (rect(x, y, w, card_h), rect(x, y + card_h + 8.0, w, card_h))
+    };
+
+    // Cartão esquerdo: Slots no Drive (stepper + switch pílula "Usar o geral").
+    ui.c.round(left_r, 10.0, BG);
+    ui.c.round_line(left_r, 10.0, BORDER, 1.0);
+    ui.c.text_fit(rect(left_r.x + 12.0, left_r.y + 8.0, left_r.w - 24.0, 16.0), "Slots no Drive", 12.0, MUTED, Align::Left, Weight::Semibold);
     let mut n = if own == 0 { default } else { own };
-    if ui.stepper("bk-sv-keep", rect(x, y + 22.0, 120.0, 34.0), &mut n, (1, 1000), 1, "") {
+    if ui.stepper("bk-sv-keep", rect(left_r.x + 12.0, left_r.y + 28.0, 118.0, 32.0), &mut n, (1, 1000), 1, "") {
         d.set_keep(Some(stored.clone()), n);
         ui.s.needs_redraw = true;
     }
     let mut general = own == 0;
-    if ui.check("bk-sv-keep-general", rect(x, y + 60.0, half, 26.0), "Usar o geral", &mut general) {
+    let use_gen_lbl = format!("{} ({default})", tr("Usar o geral"));
+    let sw_r = if left_r.w >= 310.0 {
+        rect(left_r.x + 140.0, left_r.y + 28.0, left_r.w - 152.0, 32.0)
+    } else {
+        rect(left_r.x + 12.0, left_r.y + 64.0, left_r.w - 24.0, 24.0)
+    };
+    if ui.switch("bk-sv-keep-general", sw_r, &use_gen_lbl, &mut general) {
         d.set_keep(Some(stored.clone()), if general { 0 } else { default });
         ui.s.needs_redraw = true;
     }
 
+    // Cartão direito: Nuvem da Steam.
+    ui.c.round(right_r, 10.0, BG);
+    ui.c.round_line(right_r, 10.0, BORDER, 1.0);
     if stored.steam_appid != 0 {
-        let sx = x + half + 16.0;
-        ui.label(rect(sx, y, half, 18.0), "Nuvem da Steam", MUTED);
+        let cap = format!("{} (AppID {})", tr("Nuvem da Steam"), stored.steam_appid);
+        ui.c.text_fit_raw(rect(right_r.x + 12.0, right_r.y + 8.0, right_r.w - 24.0, 16.0), &cap, 12.0, MUTED, Align::Left, Weight::Semibold);
         let modes = [SteamMode::General, SteamMode::Together, SteamMode::LauncherOnly];
         let names: Vec<String> = ["Igual ao geral", "Junto com a nuvem da Steam", "Só o backup do Prisma"].iter().map(|s| tr(s).into_owned()).collect();
         let mut sel = modes.iter().position(|&m| Some(m) == row.steam_mode).unwrap_or(0);
-        if ui.select("bk-sv-steam", rect(sx, y + 22.0, half.min(280.0), 34.0), &names, &mut sel) {
+        if ui.select("bk-sv-steam", rect(right_r.x + 12.0, right_r.y + 28.0, (right_r.w - 24.0).min(280.0), 32.0), &names, &mut sel) {
             say = say.or(d.config(Some(target.clone()), None, Some(modes[sel])));
             ui.s.needs_redraw = true;
         }
-        let only = row.steam_mode.unwrap_or(d.over.steam_mode) == SteamMode::LauncherOnly;
-        let note = if row.steam_off && !(row.on && only) {
-            "A nuvem da Steam deste jogo religa quando a Steam estiver fechada."
-        } else if !only {
+        let note = if !only {
             "A Steam continua sincronizando. Para restaurar, feche a Steam."
-        } else if row.on && !row.steam_off {
-            "A nuvem da Steam deste jogo desliga quando a Steam estiver fechada."
         } else {
             "Com o backup ligado, a nuvem da Steam deste jogo fica desligada."
         };
-        ui.c.text_wrap(rect(sx, y + 60.0, half, 34.0), note, 12.0, MUTED, Weight::Regular);
+        ui.c.text_fit(rect(right_r.x + 12.0, right_r.y + 64.0, right_r.w - 24.0, 22.0), note, 11.5, MUTED, Align::Left, Weight::Regular);
+    } else {
+        ui.c.text_fit(rect(right_r.x + 12.0, right_r.y + 8.0, right_r.w - 24.0, 16.0), "Nuvem da Steam", 12.0, MUTED, Align::Left, Weight::Semibold);
+        ui.c.text_wrap(
+            rect(right_r.x + 12.0, right_r.y + 30.0, right_r.w - 24.0, right_r.h - 36.0),
+            "Jogo fora da Steam — sincronização gerenciada diretamente pelo Prisma no Google Drive.",
+            12.0,
+            MUTED,
+            Weight::Regular,
+        );
     }
 
-    slots(ui, app, &stored, &row, busy, r).or(say)
+    let slots_y = right_r.bottom() + 14.0;
+    slots(ui, app, &stored, &row, busy, r, slots_y).or(say)
 }
 
-/// A lista dos slots no Drive e os botões do slot marcado.
-fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Kind>, r: Rect) -> Option<&'static str> {
+/// A lista dos slots no Drive com badges semânticos e botões de ação.
+fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Kind>, r: Rect, y: f32) -> Option<&'static str> {
     let d = &mut app.bk.saves;
     let name = game.name.as_str();
     if d.slots.as_ref().is_none_or(|s| s.game != name) {
@@ -567,16 +638,21 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
     }
     let loading = s.rx.is_some();
 
-    let x = r.x + 16.0;
-    let w = r.w - 32.0;
-    let y = r.y + 212.0;
-    ui.title(rect(x, y, w - 160.0, 24.0), "Backups no Drive");
-    if ui.button_ex("bk-sv-reload", rect(r.right() - 156.0, y - 4.0, 140.0, 30.0), "Atualizar lista", false, !loading) {
+    let x = r.x + 18.0;
+    let w = r.w - 36.0;
+    let slots = s.list.clone().unwrap_or_default();
+    let heading = if s.list.is_some() {
+        format!("{} ({})", tr("Backups no Drive"), slots.len())
+    } else {
+        tr("Backups no Drive").into_owned()
+    };
+    ui.c.text_fit_raw(rect(x, y, (w - 146.0).max(100.0), 26.0), &heading, 14.0, TEXT, Align::Left, Weight::Semibold);
+    if ui.button_ex("bk-sv-reload", rect(r.right() - 18.0 - 132.0, y - 2.0, 132.0, 28.0), "Atualizar lista", false, !loading) {
         s.stale = true;
         ui.s.needs_redraw = true;
     }
-    let list = rect(r.x + 8.0, y + 32.0, r.w - 16.0, r.bottom() - y - 32.0 - 62.0);
-    let slots = s.list.clone().unwrap_or_default();
+
+    let list = rect(r.x + 10.0, y + 34.0, r.w - 20.0, (r.bottom() - y - 34.0 - 62.0).max(56.0));
     let note = if let Some(code) = &s.error {
         Some((why(Kind::Edit, code), WARN))
     } else if s.list.is_none() {
@@ -587,33 +663,68 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
         None
     };
     if let Some((text, color)) = note {
-        ui.c.text_wrap(rect(x, list.y + 6.0, w, 40.0), text, 14.0, color, Weight::Regular);
+        ui.c.text_wrap(rect(x, list.y + 8.0, w, 40.0), text, 13.5, color, Weight::Regular);
     } else {
         ui.begin_rows("bk-sv-slots", list, slots.len() as f32 * SLOT_H);
-        for (i, slot) in slots.iter().enumerate() {
-            let q = rect(list.x, list.y + i as f32 * SLOT_H, list.w, SLOT_H - 2.0);
-            if d.slot == slot.name {
+        let first = (ui.scroll_y() / SLOT_H).max(0.0) as usize;
+        let visible = (list.h / SLOT_H) as usize + 2;
+        for (i, slot) in slots.iter().enumerate().skip(first).take(visible) {
+            let q = rect(list.x, list.y + i as f32 * SLOT_H, list.w, SLOT_H - 4.0);
+            let sel = d.slot == slot.name;
+            if sel {
                 ui.c.round(q, 8.0, CARD2);
+                ui.c.round_line(q, 8.0, ACCENT.alpha(0.38), 1.0);
+                ui.c.round(rect(q.x + 2.0, q.y + 9.0, 3.0, q.h - 18.0), 1.5, ACCENT);
+            } else if ui.is_hover(q) {
+                ui.c.round(q, 8.0, CARD2);
+                ui.c.round_line(q, 8.0, BORDER2.alpha(0.6), 1.0);
+            } else {
+                ui.c.round(q, 8.0, BG.alpha(0.45));
+                ui.c.round_line(q, 8.0, BORDER.alpha(0.55), 1.0);
             }
             if ui.hit(&format!("bk-sv-s{i}"), q) && d.slot != slot.name {
                 d.slot = slot.name.clone();
                 d.naming = None;
                 ui.s.needs_redraw = true;
             }
-            let marks = [(slot.pinned, "Fixado"), (slot.before_restore, "Antes de restaurar"), (slot.same_as_local, "Igual a este PC")];
-            let marks = marks.iter().filter(|m| m.0).map(|m| tr(m.1).into_owned()).collect::<Vec<_>>().join(" · ");
-            let mw = if marks.is_empty() { 0.0 } else { measure(&marks, 12.0, Weight::Regular, None).0 + 12.0 };
+
+            // Badges individuais alinhados à direita.
+            let mut tags: Vec<(&str, Color, f32)> = Vec::new();
+            for (flag, lbl, col) in [
+                (slot.pinned, "Fixado", ACCENT),
+                (slot.before_restore, "Antes de restaurar", WARN),
+                (slot.same_as_local, "Igual a este PC", OK),
+            ] {
+                if flag {
+                    let bw = (measure(lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+                    tags.push((lbl, col, bw));
+                }
+            }
+            let tags_total: f32 = if tags.is_empty() {
+                0.0
+            } else {
+                tags.iter().map(|t| t.2).sum::<f32>() + (tags.len() as f32 - 1.0) * 6.0 + 10.0
+            };
+
             let taken = when(slot.taken_at);
             let title = slot.label.as_deref().unwrap_or(&taken);
-            ui.c.text_raw(rect(q.x + 12.0, q.y + 6.0, q.w - 24.0 - mw, 20.0), title, 14.0, TEXT, Align::Left, Weight::Regular);
-            if !marks.is_empty() {
-                ui.c.text_raw(rect(q.right() - 12.0 - mw, q.y + 6.0, mw, 20.0), &marks, 12.0, ACCENT, Align::Right, Weight::Regular);
+            let title_w = (q.w - 24.0 - tags_total).max(80.0);
+            ui.c.text_fit_raw(rect(q.x + 12.0, q.y + 6.0, title_w, 20.0), title, 13.5, TEXT, Align::Left, Weight::Semibold);
+
+            let mut bx = q.right() - 10.0;
+            for &(lbl, col, bw) in tags.iter().rev() {
+                bx -= bw;
+                if bx > q.x + 92.0 {
+                    ui.badge(bx, q.y + 15.0, 20.0, lbl, col);
+                }
+                bx -= 6.0;
             }
+
             let mut sub = format!("{} · {}", slot.pc, size_text(slot.size));
             if slot.label.is_some() {
                 sub = format!("{taken} · {sub}");
             }
-            ui.c.text_raw(rect(q.x + 12.0, q.y + 26.0, q.w - 24.0, 18.0), &sub, 12.0, MUTED, Align::Left, Weight::Regular);
+            ui.c.text_fit_raw(rect(q.x + 12.0, q.y + 27.0, title_w, 17.0), &sub, 11.5, MUTED, Align::Left, Weight::Regular);
             if slot.label.is_some() {
                 ui.tip(q, title);
             }
@@ -621,36 +732,41 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
         ui.end_scroll();
     }
 
-    let by = r.bottom() - 52.0;
+    let by = r.bottom() - 50.0;
+    ui.c.line(x, by - 9.0, r.right() - 18.0, by - 9.0, LINE, 1.0);
     let marked = slots.iter().find(|s| s.name == d.slot).cloned();
     let mut say = None;
     if let (Some(slot), Some(text)) = (&marked, &mut d.naming) {
-        let field = rect(x, by, w - 236.0, 40.0);
+        let ok_w = 118.0;
+        let no_w = 104.0;
+        let field = rect(x, by, (w - ok_w - no_w - 16.0).max(120.0), 36.0);
         ui.search("bk-sv-label", field, text, "Nome deste backup (vazio tira o nome)");
         if let Some((at, _)) = text.char_indices().nth(LABEL_MAX) {
             text.truncate(at);
         }
         let label = text.clone();
-        if ui.button_ex("bk-sv-label-ok", rect(r.right() - 244.0, by, 110.0, 40.0), "Salvar", true, busy.is_none()) {
+        if ui.button_tone("bk-sv-label-ok", rect(r.right() - 18.0 - no_w - 8.0 - ok_w, by, ok_w, 36.0), "Salvar nome", OK, busy.is_none()) {
             d.naming = None;
             say = d.send(name, Kind::Edit, Request::SaveSlotEdit { game: name.into(), slot: slot.name.clone(), label: Some(label), pinned: None });
             ui.s.needs_redraw = true;
         }
-        if ui.button("bk-sv-label-no", rect(r.right() - 126.0, by, 110.0, 40.0), "Cancelar", false) {
+        if ui.button("bk-sv-label-no", rect(r.right() - 18.0 - no_w, by, no_w, 36.0), "Cancelar", false) {
             d.naming = None;
             ui.s.needs_redraw = true;
         }
         return say;
     }
-    let bw = (w - 24.0) / 4.0;
-    let at = |i: usize| rect(x + i as f32 * (bw + 8.0), by, bw, 40.0);
+
+    let bw = ((w - 24.0) / 4.0).floor();
+    let at = |i: usize| rect(x + i as f32 * (bw + 8.0), by, bw, 36.0);
     let free = marked.is_some() && busy.is_none();
     let pinned = marked.as_ref().is_some_and(|s| s.pinned);
-    let restore = ui.button_ex("bk-sv-restore-go", at(0), "Restaurar", true, free);
+    let restore = ui.button_tone("bk-sv-restore-go", at(0), "Restaurar", OK, free);
     let download = ui.button_ex("bk-sv-download", at(1), "Baixar", false, free);
     let rename = ui.button_ex("bk-sv-rename", at(2), "Dar nome", false, free);
     let pin = ui.button_ex("bk-sv-pin", at(3), if pinned { "Desafixar" } else { "Fixar" }, false, free);
     ui.tip(at(3), "Backup fixo nunca é apagado e não conta no número de slots.");
+
     let slot = marked?;
     if restore {
         d.confirm = Some(Restore { game: game.clone(), slot: slot.clone(), asked: false });
@@ -677,7 +793,7 @@ fn emulator(ui: &mut Ui, d: &mut State, name: &str, r: Rect) -> Option<&'static 
     let SaveTarget::Emulator(emu) = &row.target else { return None };
     let SaveEmulator { saves: dir, states, .. } = emu;
     let mut say = None;
-    let (now, toggled) = head(ui, r, &row, d.busy(name), "Fazer backup dos saves deste emulador");
+    let (now, toggled, mut y) = head(ui, r, &row, d.busy(name), "Fazer backup dos saves deste emulador");
     if now {
         say = d.send(name, Kind::EmuBackup, Request::SaveBackup { target: row.target.clone() });
         ui.s.needs_redraw = true;
@@ -686,49 +802,66 @@ fn emulator(ui: &mut Ui, d: &mut State, name: &str, r: Rect) -> Option<&'static 
         say = say.or(d.config(Some(row.target.clone()), Some(on), None));
         ui.s.needs_redraw = true;
     }
-    let x = r.x + 16.0;
-    let w = r.w - 32.0;
-    let mut y = r.y + 120.0;
+
+    let x = r.x + 18.0;
+    let w = r.w - 36.0;
     for (label, path) in [("Pasta dos saves", dir), ("Pasta dos save states", states)] {
         if path.is_empty() {
             continue;
         }
         ui.label(rect(x, y, w, 18.0), label, MUTED);
-        ui.c.text_raw(rect(x, y + 20.0, w, 20.0), path, 13.0, TEXT2, Align::Left, Weight::Regular);
-        ui.tip(rect(x, y + 20.0, w, 20.0), path);
-        y += 52.0;
+        let pr = rect(x, y + 20.0, w, 34.0);
+        ui.c.round(pr, 8.0, BG);
+        ui.c.round_line(pr, 8.0, BORDER, 1.0);
+        ui.c.text_raw(pr.inset_xy(10.0, 0.0), path, 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.tip(pr, path);
+        y += 64.0;
     }
-    ui.c.text_wrap(rect(x, y + 4.0, w, 56.0), "Emuladores não têm slots: sobe o que é novo ou mais novo que o do Drive, e o arquivo de lá é substituído.", 13.0, MUTED, Weight::Regular);
+    ui.c.text_wrap(
+        rect(x, y + 4.0, w, 56.0),
+        "Emuladores não têm slots: sobe o que é novo ou mais novo que o do Drive, e o arquivo de lá é substituído.",
+        12.5,
+        MUTED,
+        Weight::Regular,
+    );
     say
 }
 
 fn general(ui: &mut Ui, d: &mut State, r: Rect) -> Option<&'static str> {
-    let x = r.x + 16.0;
-    let w = r.w - 32.0;
+    let x = r.x + 18.0;
+    let w = r.w - 36.0;
     let mut say = None;
-    ui.title(rect(x, r.y + 14.0, w, 24.0), "Geral");
-    ui.label(rect(x, r.y + 52.0, w, 18.0), "Slots por jogo no Drive", MUTED);
+    ui.title(rect(x, r.y + 16.0, w, 24.0), "Geral (Saves no Drive)");
+
+    let box1 = rect(x, r.y + 52.0, w, 96.0);
+    ui.c.round(box1, 10.0, BG);
+    ui.c.round_line(box1, 10.0, BORDER, 1.0);
+    ui.label(rect(box1.x + 14.0, box1.y + 10.0, box1.w - 28.0, 18.0), "Slots por jogo no Drive", MUTED);
     let mut n = d.keep_edit(None).unwrap_or(d.over.keep);
-    if ui.stepper("bk-sv-keep-all", rect(x, r.y + 74.0, 120.0, 34.0), &mut n, (1, 1000), 1, "") {
+    if ui.stepper("bk-sv-keep-all", rect(box1.x + 14.0, box1.y + 32.0, 128.0, 32.0), &mut n, (1, 1000), 1, "") {
         d.set_keep(None, n);
         ui.s.needs_redraw = true;
     }
-    ui.c.text_wrap(rect(x, r.y + 116.0, w, 36.0), "Vale em todos os PCs. Cada jogo pode ter o próprio número.", 12.0, MUTED, Weight::Regular);
+    ui.c.text_fit(rect(box1.x + 14.0, box1.y + 70.0, box1.w - 28.0, 18.0), "Vale em todos os PCs. Cada jogo pode ter o próprio número.", 12.0, MUTED, Align::Left, Weight::Regular);
 
-    ui.label(rect(x, r.y + 166.0, w, 18.0), "Nuvem da Steam", MUTED);
     let modes = [SteamMode::Together, SteamMode::LauncherOnly];
     let names: Vec<String> = ["Junto com a nuvem da Steam", "Só o backup do Prisma"].iter().map(|s| tr(s).into_owned()).collect();
     let mut sel = usize::from(d.over.steam_mode == SteamMode::LauncherOnly);
-    if ui.select("bk-sv-steam-all", rect(x, r.y + 188.0, 280.0, 34.0), &names, &mut sel) {
-        say = d.config(None, None, Some(modes[sel]));
-        ui.s.needs_redraw = true;
-    }
     let note = if sel == 0 {
         "A Steam sincroniza entre os PCs e o Prisma só guarda os backups. Restaurar desliga a nuvem do jogo até a Steam fechar."
     } else {
         "A nuvem da Steam dos jogos com backup fica desligada, e o Prisma sincroniza o save antes de o jogo abrir."
     };
-    ui.c.text_wrap(rect(x, r.y + 232.0, w, 54.0), note, 12.0, MUTED, Weight::Regular);
+    let nh = measure(note, 12.0, Weight::Regular, Some((w - 28.0).max(120.0))).1.ceil().max(24.0);
+    let box2 = rect(x, box1.bottom() + 12.0, w, 82.0 + nh);
+    ui.c.round(box2, 10.0, BG);
+    ui.c.round_line(box2, 10.0, BORDER, 1.0);
+    ui.label(rect(box2.x + 14.0, box2.y + 10.0, box2.w - 28.0, 18.0), "Nuvem da Steam", MUTED);
+    if ui.select("bk-sv-steam-all", rect(box2.x + 14.0, box2.y + 32.0, (box2.w - 28.0).min(300.0), 34.0), &names, &mut sel) {
+        say = d.config(None, None, Some(modes[sel]));
+        ui.s.needs_redraw = true;
+    }
+    ui.c.text_wrap(rect(box2.x + 14.0, box2.y + 72.0, box2.w - 28.0, nh + 4.0), note, 12.0, MUTED, Weight::Regular);
     say
 }
 

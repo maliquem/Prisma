@@ -13,19 +13,19 @@ use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::ui::a11y::Role;
 
-const ROW: f32 = 30.0;
-const TREE_ROW: f32 = 32.0;
+const ROW: f32 = 34.0;
+const TREE_ROW: f32 = 34.0;
 const STEP: f32 = 22.0;
 const ICON_OPEN: Icon = &[&[(5., 9.), (12., 16.), (19., 9.)]];
 const ICON_SHUT: Icon = &[&[(9., 5.), (16., 12.), (9., 19.)]];
 
-const FILTERS: [(&str, Option<ItemState>); 6] = [
-    ("Todos", None),
-    ("Na fila", Some(ItemState::Queued)),
-    ("Baixando", Some(ItemState::Downloading)),
-    ("Enviando", Some(ItemState::Uploading)),
-    ("No Drive", Some(ItemState::Done)),
-    ("Com erro", Some(ItemState::Failed)),
+const FILTERS: [(&str, Option<ItemState>, Color); 6] = [
+    ("Todos", None, ACCENT),
+    ("Na fila", Some(ItemState::Queued), MUTED),
+    ("Baixando", Some(ItemState::Downloading), VIOLET),
+    ("Enviando", Some(ItemState::Uploading), ACCENT),
+    ("No Drive", Some(ItemState::Done), OK),
+    ("Com erro", Some(ItemState::Failed), REC),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -365,25 +365,26 @@ pub fn draw(ui: &mut Ui, app: &mut App, logged_in: bool, a: Rect) {
 
     let Some(s) = app.bk.torrent.snap.clone() else { return };
 
-    // 1. Cartão superior: conexão com qBittorrent (host + porta + teste) + cota local + auto-resume.
+    // 1. Cartão superior: conexão WebUI do qBittorrent + cota local + switch auto-resume.
     let narrow = a.w < 920.0;
     let top_h = if narrow { 164.0 } else { 126.0 };
     draw_config_bar(ui, app, &s, rect(a.x, a.y, a.w, top_h), narrow);
 
     let mut body_y = a.y + top_h + 12.0;
     if !logged_in {
-        let bar = rect(a.x, body_y, a.w, 46.0);
-        ui.card(bar);
-        ui.c.text(rect(bar.x + 16.0, bar.y, bar.w - 190.0, bar.h), "Entre na conta do Google para arquivar torrents no Drive.", 13.0, WARN, Align::Left, Weight::Regular);
-        if ui.button("bkt-go-acc", rect(bar.right() - 160.0, bar.y + 6.0, 144.0, 34.0), "Ir para Conta", false) {
+        let msg = "Entre na conta do Google para arquivar torrents no Drive.";
+        let btn_w = 136.0;
+        let bh = Ui::banner_h((a.w - btn_w - 10.0).max(160.0), "", msg).max(44.0);
+        ui.banner(rect(a.x, body_y, (a.w - btn_w - 8.0).max(160.0), bh), "", msg, WARN);
+        if ui.button_tone("bkt-go-acc", rect(a.right() - btn_w, body_y + (bh - 34.0) / 2.0, btn_w, 34.0), "Ir para Conta", WARN, true) {
             app.bk.tab = TAB_ACCOUNT;
             ui.s.needs_redraw = true;
         }
-        body_y = bar.bottom() + 12.0;
+        body_y += bh + 12.0;
     }
 
     let body = rect(a.x, body_y, a.w, (a.bottom() - body_y).max(160.0));
-    let lw = 260.0;
+    let lw = (body.w * 0.27).clamp(236.0, 274.0);
     draw_torrent_list(ui, &mut app.bk.torrent, &s, rect(body.x, body.y, lw, body.h));
     let r = rect(body.x + lw + 12.0, body.y, body.w - lw - 12.0, body.h);
     ui.card(r);
@@ -399,6 +400,7 @@ fn draw_config_bar(ui: &mut Ui, app: &mut App, s: &Snapshot, a: Rect, narrow: bo
     let port_w = 84.0;
     let gap = 8.0;
     let label = if s.qbt_busy { "Testando…" } else { "Testar conexão" };
+    let conn_prism = s.qbt_version.is_none();
 
     if !narrow {
         let avail = a.w - 32.0 - btn_w - port_w - gap * 4.0;
@@ -411,7 +413,13 @@ fn draw_config_bar(ui: &mut Ui, app: &mut App, s: &Snapshot, a: Rect, narrow: bo
         ui.search("bkt-user", rect(x + host_w + port_w + gap * 2.0, y1, usr_w, 34.0), &mut d.user, "Usuário (opcional)");
         let pwd_ph = if s.has_pass { "Senha salva (trocar)" } else { "Senha (opcional)" };
         ui.search("bkt-pass", rect(x + host_w + port_w + usr_w + gap * 3.0, y1, pwd_w, 34.0), &mut d.pass, pwd_ph);
-        if ui.button_ex("bkt-conn", rect(a.right() - 16.0 - btn_w, y1, btn_w, 34.0), label, s.qbt_version.is_none(), !s.qbt_busy) {
+        let br = rect(a.right() - 16.0 - btn_w, y1, btn_w, 34.0);
+        let hit = if conn_prism {
+            ui.button_prism("bkt-conn", br, label, !s.qbt_busy)
+        } else {
+            ui.button_ex("bkt-conn", br, label, false, !s.qbt_busy)
+        };
+        if hit {
             d.save_cfg();
             torrent::refresh_qbt();
             ui.s.needs_redraw = true;
@@ -421,7 +429,13 @@ fn draw_config_bar(ui: &mut Ui, app: &mut App, s: &Snapshot, a: Rect, narrow: bo
         ui.search("bkt-host", rect(x, y1, host_w, 34.0), &mut d.host, "http://127.0.0.1");
         ui.search("bkt-port", rect(x + host_w + gap, y1, port_w, 34.0), &mut d.port, "8080");
         ui.tip(rect(x + host_w + gap, y1, port_w, 34.0), "Porta da Web UI do qBittorrent (ex.: 8080 ou 8081).");
-        if ui.button_ex("bkt-conn", rect(a.right() - 16.0 - btn_w, y1, btn_w, 34.0), label, s.qbt_version.is_none(), !s.qbt_busy) {
+        let br = rect(a.right() - 16.0 - btn_w, y1, btn_w, 34.0);
+        let hit = if conn_prism {
+            ui.button_prism("bkt-conn", br, label, !s.qbt_busy)
+        } else {
+            ui.button_ex("bkt-conn", br, label, false, !s.qbt_busy)
+        };
+        if hit {
             d.save_cfg();
             torrent::refresh_qbt();
             ui.s.needs_redraw = true;
@@ -433,22 +447,22 @@ fn draw_config_bar(ui: &mut Ui, app: &mut App, s: &Snapshot, a: Rect, narrow: bo
         ui.search("bkt-pass", rect(x + half + gap, y_mid, half, 32.0), &mut d.pass, pwd_ph);
     }
 
-    // Linha de cota + auto-resume.
-    let y2 = if narrow { y1 + 78.0 } else { y1 + 42.0 };
-    ui.c.text(rect(x, y2, 118.0, 32.0), "Cota no disco:", 13.0, TEXT2, Align::Left, Weight::Regular);
-    if ui.stepper("bkt-quota", rect(x + 116.0, y2, 148.0, 32.0), &mut d.quota_gb, (25, 2000), 25, " GB") {
+    // Linha de cota + switch pílula auto-resume.
+    let y2 = if narrow { y1 + 78.0 } else { y1 + 44.0 };
+    ui.c.text(rect(x, y2, 108.0, 32.0), "Cota no disco:", 12.5, TEXT2, Align::Left, Weight::Regular);
+    if ui.stepper("bkt-quota", rect(x + 110.0, y2, 146.0, 32.0), &mut d.quota_gb, (25, 2000), 25, " GB") {
         d.save_cfg();
     }
-    ui.tip(rect(x, y2, 268.0, 32.0), "Limite máximo ocupado no seu HD enquanto o Prisma baixa, envia pro Drive e apaga.");
+    ui.tip(rect(x, y2, 260.0, 32.0), "Limite máximo ocupado no seu HD enquanto o Prisma baixa, envia pro Drive e apaga.");
 
-    let ax = x + 280.0;
+    let ax = x + 272.0;
     let aw = (a.right() - 16.0 - ax).max(180.0);
-    if ui.check("bkt-autoresume", rect(ax, y2, aw, 32.0), "Retomar sozinho se o PC reiniciar", &mut d.auto_resume) {
+    if ui.switch("bkt-autoresume", rect(ax, y2, aw, 32.0), "Retomar sozinho se o PC reiniciar", &mut d.auto_resume) {
         d.save_cfg();
     }
 
-    // Linha de status da conexão / teste.
-    let y3 = a.bottom() - 30.0;
+    // Linha de status da conexão.
+    let y3 = a.bottom() - 28.0;
     let (status_txt, status_col) = if s.auto_resuming {
         (tr("Retomando automaticamente (aguardando o qBittorrent abrir)…").into_owned(), ACCENT)
     } else if let Some(err) = &s.qbt_error {
@@ -459,8 +473,8 @@ fn draw_config_bar(ui: &mut Ui, app: &mut App, s: &Snapshot, a: Rect, narrow: bo
     } else {
         (tr("Ative Opções → Web UI no qBittorrent, ajuste a porta se precisar e clique em Testar conexão.").into_owned(), MUTED)
     };
-    let sr = rect(x, y3, a.w - 32.0, 22.0);
-    ui.c.text_raw(sr, &status_txt, 12.5, status_col, Align::Left, Weight::Regular);
+    let sr = rect(x, y3, a.w - 32.0, 20.0);
+    ui.c.text_raw(sr, &status_txt, 12.0, status_col, Align::Left, Weight::Regular);
     ui.tip(sr, &status_txt);
 }
 
@@ -497,13 +511,13 @@ fn row_badge(s: &Snapshot, job: Option<&JobSummary>, total_size: u64) -> (String
     };
     let active = s.running && s.active_hash.as_deref() == Some(j.hash.as_str());
     if active && s.quota_wait_secs.is_some() {
-        return (tr("Cota diária do Drive").into_owned(), WARN);
+        return (tr("Cota diária do Drive (750 GB)").into_owned(), WARN);
     }
     if active {
         return (format!("{} ({}/{})", tr("Em andamento"), j.done_files, j.total_files), ACCENT);
     }
     if j.total_files > 0 && j.done_files == j.total_files {
-        return (format!("{} ({})", tr("Concluído"), size_text(j.done_bytes)), ACCENT);
+        return (format!("{} ({})", tr("Concluído"), size_text(j.done_bytes)), OK);
     }
     if j.failed > 0 {
         return (format!("{}/{} · {} {}", j.done_files, j.total_files, j.failed, tr("com erro")), WARN);
@@ -517,11 +531,14 @@ fn draw_torrent_list(ui: &mut Ui, d: &mut State, s: &Snapshot, l: Rect) {
     if !rows.iter().any(|r| r.hash == d.sel_hash) {
         d.sel_hash = rows.first().map_or_else(String::new, |r| r.hash.clone());
     }
-    let list = rect(l.x + 8.0, l.y + 8.0, l.w - 16.0, l.h - 16.0);
+    let head = format!("{} ({})", tr("Torrents"), rows.len());
+    ui.c.text_fit_raw(rect(l.x + 14.0, l.y + 10.0, l.w - 28.0, 20.0), &head, 12.0, MUTED, Align::Left, Weight::Semibold);
+
+    let list = rect(l.x + 8.0, l.y + 34.0, l.w - 16.0, (l.h - 42.0).max(40.0));
     if rows.is_empty() {
         ui.c.text_wrap(
-            rect(l.x + 16.0, l.y + 16.0, l.w - 32.0, 90.0),
-            "Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Conectar.",
+            rect(list.x + 8.0, list.y + 8.0, (list.w - 16.0).max(80.0), 90.0),
+            "Nenhum torrent listado ainda. Adicione o torrent pausado no qBittorrent e clique em Testar conexão.",
             13.0,
             MUTED,
             Weight::Regular,
@@ -531,7 +548,8 @@ fn draw_torrent_list(ui: &mut Ui, d: &mut State, s: &Snapshot, l: Rect) {
     ui.begin_scroll("bkt-list", list, rows.len() as f32 * 56.0);
     for (i, row) in rows.iter().enumerate() {
         let r = rect(list.x, list.y + i as f32 * 56.0, list.w, 52.0);
-        if d.sel_hash == row.hash {
+        let sel = d.sel_hash == row.hash;
+        if sel {
             ui.c.round(r, 8.0, CARD2);
             ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
             ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
@@ -544,22 +562,22 @@ fn draw_torrent_list(ui: &mut Ui, d: &mut State, s: &Snapshot, l: Rect) {
             d.search.clear();
             d.filter = 0;
         }
-        ui.c.text_raw(rect(r.x + 12.0, r.y + 7.0, r.w - 24.0, 20.0), &row.name, 13.5, TEXT, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(r.x + 12.0, r.y + 27.0, r.w - 24.0, 18.0), &row.note, 12.0, row.color, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 7.0, r.w - 24.0, 20.0), &row.name, 13.0, TEXT, Align::Left, if sel { Weight::Semibold } else { Weight::Regular });
+        ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 27.0, r.w - 24.0, 17.0), &row.note, 11.5, row.color, Align::Left, Weight::Regular);
         ui.tip(r, &format!("{} ({})", row.name, size_text(row.size)));
     }
     ui.end_scroll();
 }
 
 fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rect) {
-    let x = r.x + 20.0;
-    let w = r.w - 40.0;
+    let x = r.x + 18.0;
+    let w = r.w - 36.0;
     let sel_hash = app.bk.torrent.sel_hash.clone();
     if sel_hash.is_empty() {
         ui.c.text_wrap(
             rect(x, r.y + 20.0, w, 90.0),
             "Conecte ao qBittorrent para escolher um torrent. Você poderá selecionar apenas as pastas ou arquivos que quer arquivar no Google Drive.",
-            14.0,
+            13.5,
             MUTED,
             Weight::Regular,
         );
@@ -569,25 +587,28 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
     let qbt_info = s.torrents.iter().find(|t| t.hash == sel_hash).cloned();
     let job = s.jobs.iter().find(|j| j.hash == sel_hash).cloned();
     let title = qbt_info.as_ref().map(|t| t.name.as_str()).or_else(|| job.as_ref().map(|j| j.name.as_str())).unwrap_or("");
-    ui.title(rect(x, r.y + 16.0, w, 22.0), title);
+    ui.c.text_fit_raw(rect(x, r.y + 14.0, w, 22.0), title, 15.0, TEXT, Align::Left, Weight::Semibold);
     let drive_sub = format!("{} › {title}", s.settings.drive_root);
-    let sub_r = rect(x, r.y + 42.0, w, 18.0);
-    ui.c.text_raw(sub_r, &drive_sub, 12.5, MUTED, Align::Left, Weight::Regular);
+    let sub_r = rect(x, r.y + 38.0, w, 18.0);
+    ui.c.text_raw(sub_r, &drive_sub, 12.0, MUTED, Align::Left, Weight::Regular);
     ui.tip(sub_r, &drive_sub);
 
     let fetching = app.bk.torrent.fetching.is_some();
+    let connected = s.qbt_version.is_some();
 
     let Some(j) = job else {
-        ui.c.text_wrap(
-            rect(x, r.y + 76.0, w, 64.0),
-            "Este torrent ainda não tem arquivos selecionados. Escolha as pastas ou arquivos que deseja enviar — o Prisma baixa dentro da cota de disco, sobe cada arquivo pronto para o Drive e apaga do PC.",
-            13.5,
-            TEXT2,
-            Weight::Regular,
-        );
+        let msg = "Este torrent ainda não tem arquivos selecionados. Escolha as pastas ou arquivos que deseja enviar — o Prisma baixa dentro da cota de disco, sobe cada arquivo pronto para o Drive e apaga do PC.";
+        let mh = measure(msg, 13.5, Weight::Regular, Some(w.max(120.0))).1.ceil().max(40.0);
+        ui.c.text_wrap(rect(x, r.y + 68.0, w, mh + 4.0), msg, 13.5, TEXT2, Weight::Regular);
         let can_pick = qbt_info.is_some() && !fetching;
         let lbl = if fetching { "Carregando arquivos…" } else { "Selecionar arquivos…" };
-        if ui.button_ex("bkt-pick-new", rect(x, r.y + 150.0, 210.0, 40.0), lbl, true, can_pick) {
+        let br = rect(x, r.y + 82.0 + mh, 204.0, 38.0);
+        let hit = if connected {
+            ui.button_prism("bkt-pick-new", br, lbl, can_pick)
+        } else {
+            ui.button_ex("bkt-pick-new", br, lbl, false, can_pick)
+        };
+        if hit {
             if let Some(t) = qbt_info {
                 app.bk.torrent.fetching = Some((t.clone(), torrent::fetch_files(t.hash)));
                 ui.s.needs_redraw = true;
@@ -596,57 +617,68 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
         return;
     };
 
-    // Progresso geral e uso da cota local (quebra em 2 linhas em janelas estreitas para nunca cortar a velocidade).
+    // Progresso geral + uso da cota local.
     let active = s.running && s.active_hash.as_deref() == Some(j.hash.as_str());
     let pct = if j.total_bytes > 0 { (j.done_bytes as f32 / j.total_bytes as f32).clamp(0.0, 1.0) } else { 0.0 };
     let quota_bytes = (s.settings.quota_gb as u64) << 30;
+    let disk_frac = if quota_bytes > 0 { (j.in_disk_bytes as f32 / quota_bytes as f32).clamp(0.0, 1.0) } else { 0.0 };
+
     let part1 = format!("{}/{} {} · {} / {}", j.done_files, j.total_files, tr("no Drive"), size_text(j.done_bytes), size_text(j.total_bytes));
     let mut part2 = format!("{}: {} / {}", tr("Em disco"), size_text(j.in_disk_bytes), size_text(quota_bytes));
-    if active && s.upload_rate > 1024.0 {
-        part2.push_str(&format!(" · {}/s", size_text(s.upload_rate as u64)));
+    if active && s.upload_rate > 1024.0 && s.quota_wait_secs.is_none() {
+        part2.push_str(&format!(" · {}", fmt_rate(s.upload_rate as u64)));
     }
     let full_stat = format!("{part1} · {part2}");
-    let mut y = r.y + 68.0;
-    if w < 560.0 {
+    let mut y = r.y + 62.0;
+    if w >= 540.0 {
+        let p2w = (measure_raw(&part2, 12.0, Weight::Regular) + 12.0).min(w * 0.52);
+        ui.c.text_fit_raw(rect(x, y, (w - p2w - 10.0).max(120.0), 18.0), &part1, 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(x + w - p2w, y, p2w, 18.0), &part2, 12.0, TEXT2, Align::Right, Weight::Semibold);
+        ui.tip(rect(x, y, w, 18.0), &full_stat);
+        y += 22.0;
+    } else {
         ui.c.text_raw(rect(x, y, w, 18.0), &part1, 12.5, TEXT2, Align::Left, Weight::Regular);
         ui.c.text_raw(rect(x, y + 18.0, w, 18.0), &part2, 12.0, MUTED, Align::Left, Weight::Regular);
         ui.tip(rect(x, y, w, 36.0), &full_stat);
         y += 40.0;
-    } else {
-        ui.c.text_raw(rect(x, y, w, 18.0), &full_stat, 12.5, TEXT2, Align::Left, Weight::Regular);
-        ui.tip(rect(x, y, w, 18.0), &full_stat);
-        y += 24.0;
     }
-    let bar = rect(x, y, w, 8.0);
-    ui.c.round(bar, 4.0, BG);
-    ui.c.round_line(bar, 4.0, BORDER, 1.0);
-    if pct > 0.0 {
-        let fw = ((bar.w - 2.0) * pct).max(4.0).min(bar.w - 2.0);
-        ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
-    }
-    y += 16.0;
+
+    ui.progress_bar(rect(x, y, w, 8.0), pct, if j.done_files == j.total_files && j.total_files > 0 { OK } else { ACCENT });
+    y += 14.0;
+
+    // Barra da cota local.
+    let q_lbl = tr(&format!("Uso da cota local ({:.0}%)", disk_frac * 100.0)).into_owned();
+    let q_lw = (measure_raw(&q_lbl, 11.5, Weight::Regular) + 10.0).min(w * 0.55);
+    ui.c.text_fit_raw(rect(x, y, q_lw, 16.0), &q_lbl, 11.5, MUTED, Align::Left, Weight::Regular);
+    ui.progress_bar(rect(x + q_lw + 6.0, y + 5.0, (w - q_lw - 6.0).max(60.0), 5.0), disk_frac, if disk_frac > 0.85 { WARN } else { ACCENT });
+    y += 22.0;
+
+    // Banner de cota diária 750 GB / erro / upload ativo.
     if active {
         if let Some(secs) = s.quota_wait_secs {
             let mins = secs.div_ceil(60);
-            ui.c.text_raw(rect(x, y, w, 18.0), &format!("{} ({mins} min)", tr("Limite diário do Drive (750 GB) — retomando automaticamente")), 12.5, WARN, Align::Left, Weight::Regular);
-            y += 22.0;
+            let msg = tr(&format!("Limite diário do Drive (750 GB) atingido — retomando automaticamente em {mins} min.")).into_owned();
+            let bh = Ui::banner_h(w, "", &msg);
+            ui.banner(rect(x, y, w, bh), "", &msg, WARN);
+            y += bh + 8.0;
         } else if !s.active_uploads.is_empty() {
-            let cur = format!("{}: {}", tr("Enviando"), s.active_uploads.join(", "));
+            let cur = format!("{}: {}", tr("Enviando agora"), s.active_uploads.join(", "));
             ui.c.text_raw(rect(x, y, w, 18.0), &cur, 12.0, ACCENT, Align::Left, Weight::Regular);
-            y += 20.0;
+            ui.tip(rect(x, y, w, 18.0), &cur);
+            y += 22.0;
         }
     } else if let Some(err) = &s.last_error {
         if s.active_hash.as_deref() == Some(j.hash.as_str()) {
-            let msg = tr(err);
-            ui.c.text_raw(rect(x, y, w, 18.0), &msg, 12.0, WARN, Align::Left, Weight::Regular);
-            ui.tip(rect(x, y, w, 18.0), &msg);
-            y += 20.0;
+            let msg = tr(err).into_owned();
+            let bh = Ui::banner_h(w, "", &msg);
+            ui.banner(rect(x, y, w, bh), "", &msg, WARN);
+            y += bh + 8.0;
         }
     }
 
-    // Linha de ações com quebra responsiva (funciona bem em 840px e 1180px).
+    // Linha de ações com quebra responsiva.
     let gap = 8.0;
-    let bh = 34.0;
+    let bh = 32.0;
     let mut bx = x;
     let mut by = y + 2.0;
     let mut place = |bw: f32| -> Rect {
@@ -660,22 +692,35 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
     };
 
     if active {
-        if ui.button("bkt-pause", place(116.0), "Pausar", true) {
+        let br = place(108.0);
+        let hit = if connected {
+            ui.button_prism("bkt-pause", br, "Pausar", true)
+        } else {
+            ui.button("bkt-pause", br, "Pausar", false)
+        };
+        if hit {
             torrent::pause_job();
             app.bk.torrent.stale();
         }
     } else {
         let can_start = logged_in && !s.running && !fetching && qbt_info.is_some() && j.done_files < j.total_files;
-        if ui.button_prism("bkt-start", place(116.0), "Iniciar", can_start) {
+        let br = place(108.0);
+        let hit = if connected {
+            ui.button_prism("bkt-start", br, "Iniciar", can_start)
+        } else {
+            ui.button_ex("bkt-start", br, "Iniciar", false, can_start)
+        };
+        if hit {
             match torrent::start_job(&j.hash) {
                 Ok(()) => app.bk.torrent.stale(),
                 Err(e) => app.toast.info(&tr(&e)),
             }
         }
     }
+
     let can_pick = qbt_info.is_some() && !fetching && !active;
     let pick_lbl = if fetching { "Carregando…" } else { "Selecionar arquivos…" };
-    if ui.button_ex("bkt-pick", place(176.0), pick_lbl, false, can_pick) {
+    if ui.button_ex("bkt-pick", place(168.0), pick_lbl, false, can_pick) {
         if let Some(t) = qbt_info {
             app.bk.torrent.fetching = Some((t.clone(), torrent::fetch_files(t.hash)));
             ui.s.needs_redraw = true;
@@ -683,42 +728,39 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
     }
     if j.failed > 0 {
         let lbl = format!("{} ({})", tr("Tentar falhas"), j.failed);
-        if ui.button("bkt-retry", place(148.0), &lbl, false) {
+        let rw_btn = (measure_raw(&lbl, 13.5, Weight::Semibold) + 24.0).clamp(124.0, 168.0);
+        if ui.button_tone("bkt-retry", place(rw_btn), &lbl, WARN, true) {
             torrent::retry_failed(&j.hash);
             app.bk.torrent.stale();
         }
     }
-    if !active && ui.button("bkt-del", place(112.0), "Remover", false) {
+    if !active && ui.button_tone("bkt-del", place(102.0), "Remover", REC, true) {
         torrent::remove_job(&j.hash);
         app.bk.torrent.stale();
         ui.s.needs_redraw = true;
         return;
     }
 
-    // Filtros + busca + lista virtual de arquivos do job.
+    // 6 pílulas de filtro (`ui.pill_chip_raw`) + busca + lista virtual de arquivos.
     let ftop = by + bh + 12.0;
     let mut cx = x;
     let mut cy = ftop;
     let counts = [j.total_files, j.queued, j.downloading, j.uploading, j.done_files, j.failed];
-    for (i, (name, _)) in FILTERS.iter().enumerate() {
+    for (i, &(name, _, col)) in FILTERS.iter().enumerate() {
         let label = format!("{} ({})", tr(name), counts[i]);
-        let cw = (label.chars().count() as f32 * 7.2 + 24.0).max(76.0);
+        let cw = Ui::pill_chip_raw_w(&label);
         if cx > x && cx + cw > x + w {
             cx = x;
             cy += 34.0;
         }
-        let cr = rect(cx, cy, cw, 28.0);
-        let on = app.bk.torrent.filter == i;
-        ui.c.round(cr, 7.0, if on { CARD2 } else { SIDE });
-        ui.c.round_line(cr, 7.0, if on { ACCENT } else { BORDER }, 1.0);
-        ui.c.text_raw(cr, &label, 12.0, if on { TEXT } else { MUTED }, Align::Center, Weight::Regular);
-        if ui.hit(&format!("bkt-flt{i}"), cr) {
+        if ui.pill_chip_raw(&format!("bkt-flt{i}"), rect(cx, cy, cw.min(w), 28.0), &label, app.bk.torrent.filter == i, col) {
             app.bk.torrent.filter = i;
         }
         cx += cw + 6.0;
     }
+
     let sy = cy + 36.0;
-    ui.search("bkt-search", rect(x, sy, w, 32.0), &mut app.bk.torrent.search, "Procurar arquivo");
+    ui.search("bkt-search", rect(x, sy, w, 32.0), &mut app.bk.torrent.search, "Procurar arquivo…");
 
     // Atualiza cache de itens e índices filtrados apenas quando muda o job, geração, filtro ou busca.
     let key = (j.hash.clone(), s.gen);
@@ -744,7 +786,11 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
     }
 
     let list_y = sy + 40.0;
-    let list = rect(r.x + 8.0, list_y, r.w - 16.0, (r.bottom() - list_y - 8.0).max(60.0));
+    let list = rect(r.x + 10.0, list_y, r.w - 20.0, (r.bottom() - list_y - 8.0).max(56.0));
+    if app.bk.torrent.shown_idx.is_empty() {
+        ui.c.text_wrap(rect(x, list.y + 8.0, w, 36.0), "Nenhum arquivo neste filtro.", 13.0, MUTED, Weight::Regular);
+        return;
+    }
     ui.begin_rows("bkt-items", list, app.bk.torrent.shown_idx.len() as f32 * ROW);
     let first = (ui.scroll_y() / ROW).max(0.0) as usize;
     let visible = (list.h / ROW) as usize + 2;
@@ -752,7 +798,8 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
         let it = &app.bk.torrent.items[idx];
         let row = rect(list.x, list.y + n as f32 * ROW, list.w, ROW - 2.0);
         if ui.is_hover(row) {
-            ui.c.round(row, 6.0, CARD2);
+            ui.c.round(row, 7.0, CARD2);
+            ui.c.round_line(row, 7.0, BORDER2.alpha(0.55), 1.0);
         }
         let (st_txt, st_col) = match it.state {
             ItemState::Queued => ("Na fila", MUTED),
@@ -761,9 +808,11 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
             ItemState::Done => ("No Drive", OK),
             ItemState::Failed => ("Erro", REC),
         };
-        ui.c.text_raw(rect(row.x + 12.0, row.y, row.w - 196.0, row.h), &it.rel, 12.5, TEXT2, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(row.right() - 180.0, row.y, 82.0, row.h), &size_text(it.size), 12.0, MUTED, Align::Right, Weight::Regular);
-        ui.c.text(rect(row.right() - 92.0, row.y, 82.0, row.h), st_txt, 12.0, st_col, Align::Right, Weight::Semibold);
+        let pw = (measure(st_txt, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        let name_w = (row.w - 10.0 - 84.0 - pw - 22.0).max(80.0);
+        ui.c.text_raw(rect(row.x + 10.0, row.y, name_w, row.h), &it.rel, 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_raw(rect(row.x + 10.0 + name_w, row.y, 84.0, row.h), &size_text(it.size), 11.5, MUTED, Align::Right, Weight::Regular);
+        ui.badge(row.right() - pw - 8.0, row.y + (row.h - 20.0) / 2.0, 20.0, st_txt, st_col);
         if !it.error.is_empty() {
             ui.tip(row, &format!("{}\n{}", it.rel, it.error));
         } else {
@@ -773,7 +822,7 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
     ui.end_scroll();
 }
 
-/// Tela de seleção de pastas/arquivos de um torrent (virtualizada para dezenas de milhares de itens).
+/// Modal obsidian de seleção de pastas/arquivos de um torrent (virtualizada para dezenas de milhares de itens).
 fn draw_tree(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.card(a);
     let x = a.x + 20.0;
@@ -782,23 +831,27 @@ fn draw_tree(ui: &mut Ui, app: &mut App, a: Rect) {
 
     {
         let Some(t) = &mut app.bk.torrent.tree else { return };
-        ui.title(rect(x, a.y + 14.0, w, 22.0), &t.torrent.name);
+        ui.c.text_fit_raw(rect(x, a.y + 14.0, (w - 40.0).max(120.0), 22.0), &t.torrent.name, 15.0, TEXT, Align::Left, Weight::Semibold);
+        let close_r = rect(a.right() - 48.0, a.y + 12.0, 28.0, 28.0);
+        let close_hov = ui.is_hover(close_r);
+        ui.c.round(close_r, 7.0, if close_hov { CARD2 } else { BG });
+        ui.c.round_line(close_r, 7.0, if close_hov { BORDER2 } else { BORDER }, 1.0);
+        ui.c.icon(close_r.x + 6.0, close_r.y + 6.0, 16.0, ICON_X, if close_hov { TEXT } else { MUTED });
+        ui.tip(close_r, "Cancelar");
+        if ui.hit_as("bkt-tree-x", close_r, "Cancelar", Role::Button, None) {
+            action = Some(false);
+        }
+
         let (sel_n, sel_b) = t.selected_stats();
-        let sub = format!(
-            "{} / {} {} · {}",
-            sel_n,
-            t.files.len(),
-            tr("arquivos selecionados"),
-            size_text(sel_b),
-        );
-        ui.c.text_raw(rect(x, a.y + 40.0, w, 18.0), &sub, 12.5, ACCENT, Align::Left, Weight::Regular);
+        let sub = format!("{} / {} {} · {}", sel_n, t.files.len(), tr("arquivos selecionados"), size_text(sel_b));
+        ui.c.text_fit_raw(rect(x, a.y + 40.0, w, 18.0), &sub, 12.5, ACCENT, Align::Left, Weight::Semibold);
 
         let prev_q = t.search.clone();
-        ui.search("bkt-tree-q", rect(x, a.y + 66.0, (w - 260.0).max(160.0), 34.0), &mut t.search, "Filtrar arquivos do torrent");
+        ui.search("bkt-tree-q", rect(x, a.y + 66.0, (w - 248.0).max(150.0), 34.0), &mut t.search, "Filtrar arquivos do torrent…");
         if t.search != prev_q {
             t.dirty = true;
         }
-        if ui.button("bkt-tree-all", rect(a.right() - 252.0, a.y + 66.0, 112.0, 34.0), "Marcar tudo", false) {
+        if ui.button("bkt-tree-all", rect(a.right() - 256.0, a.y + 66.0, 114.0, 34.0), "Marcar tudo", false) {
             t.select_all();
         }
         if ui.button("bkt-tree-none", rect(a.right() - 134.0, a.y + 66.0, 114.0, 34.0), "Limpar tudo", false) {
@@ -808,7 +861,11 @@ fn draw_tree(ui: &mut Ui, app: &mut App, a: Rect) {
             t.rebuild_rows();
         }
 
-        let list = rect(a.x + 8.0, a.y + 110.0, a.w - 16.0, a.h - 110.0 - 66.0);
+        let box_r = rect(x, a.y + 110.0, w, (a.h - 110.0 - 66.0).max(80.0));
+        ui.c.round(box_r, 10.0, BG);
+        ui.c.round_line(box_r, 10.0, BORDER, 1.0);
+
+        let list = rect(box_r.x + 6.0, box_r.y + 6.0, box_r.w - 16.0, (box_r.h - 12.0).max(40.0));
         ui.begin_rows("bkt-tree-rows", list, t.rows.len() as f32 * TREE_ROW);
         let first = (ui.scroll_y() / TREE_ROW).max(0.0) as usize;
         let visible = (list.h / TREE_ROW) as usize + 2;
@@ -818,43 +875,45 @@ fn draw_tree(ui: &mut Ui, app: &mut App, a: Rect) {
 
         for (n, row_item) in t.rows.iter().enumerate().skip(first).take(visible) {
             let row = rect(list.x, list.y + n as f32 * TREE_ROW, list.w, TREE_ROW - 2.0);
-            if ui.is_hover(row) {
-                ui.c.round(row, 6.0, CARD2);
+            let hov = ui.is_hover(row);
+            if hov {
+                ui.c.round(row, 7.0, CARD2);
+                ui.c.round_line(row, 7.0, BORDER.alpha(0.7), 1.0);
             }
             match row_item {
                 TreeRow::Dir { depth, rel, name, count, bytes } => {
-                    let ix = row.x + 10.0 + (*depth as f32 * STEP).min(row.w / 2.0);
-                    let arrow = rect(ix, row.y + 4.0, 22.0, 22.0);
+                    let ix = row.x + 8.0 + (*depth as f32 * STEP).min(row.w / 2.0);
+                    let arrow = rect(ix, row.y + 5.0, 22.0, 22.0);
                     let opened = t.open.contains(rel);
                     ui.c.icon(arrow.x + 3.0, arrow.y + 3.0, 16.0, if opened { ICON_OPEN } else { ICON_SHUT }, if ui.is_hover(arrow) { ACCENT } else { MUTED });
                     if ui.hit_as(&format!("bkt-o{n}"), arrow, name, Role::Button, Some(opened)) {
                         toggle_open = Some(rel.clone());
                     }
-                    let cbox = rect(ix + 24.0, row.y + 6.0, 18.0, 18.0);
+                    let cbox = rect(ix + 24.0, row.y + 7.0, 18.0, 18.0);
                     let mk = t.dir_mark(rel);
-                    draw_mark(ui, cbox, mk);
-                    if ui.hit_as(&format!("bkt-d{n}"), rect(ix + 22.0, row.y, row.right() - (ix + 22.0), row.h), name, Role::Check, Some(mk == Mark::On)) {
+                    draw_mark(ui, cbox, mk, hov);
+                    if ui.hit_as(&format!("bkt-d{n}"), rect(ix + 22.0, row.y, (row.right() - (ix + 22.0)).max(24.0), row.h), name, Role::Check, Some(mk == Mark::On)) {
                         toggle_dir = Some(rel.clone());
                     }
-                    ui.c.text_raw(rect(ix + 50.0, row.y, row.right() - (ix + 50.0) - 160.0, row.h), name, 13.0, TEXT, Align::Left, Weight::Semibold);
+                    ui.c.text_raw(rect(ix + 50.0, row.y, (row.right() - (ix + 50.0) - 160.0).max(40.0), row.h), name, 13.0, TEXT, Align::Left, Weight::Semibold);
                     let info = format!("{count} · {}", size_text(*bytes));
                     ui.c.text_raw(rect(row.right() - 156.0, row.y, 146.0, row.h), &info, 12.0, MUTED, Align::Right, Weight::Regular);
                 }
                 TreeRow::File { depth, file_pos } => {
                     let f = &t.files[*file_pos];
-                    let ix = row.x + 10.0 + (*depth as f32 * STEP).min(row.w / 2.0) + 24.0;
-                    let cbox = rect(ix, row.y + 6.0, 18.0, 18.0);
+                    let ix = row.x + 8.0 + (*depth as f32 * STEP).min(row.w / 2.0) + 24.0;
+                    let cbox = rect(ix, row.y + 7.0, 18.0, 18.0);
                     let on = t.selected.contains(&f.index);
-                    draw_mark(ui, cbox, if on { Mark::On } else { Mark::Off });
+                    draw_mark(ui, cbox, if on { Mark::On } else { Mark::Off }, hov);
                     let label = if t.search.trim().is_empty() {
                         f.name.rsplit_once('\\').map_or(f.name.as_str(), |(_, n)| n)
                     } else {
                         f.name.as_str()
                     };
-                    if ui.hit_as(&format!("bkt-f{n}"), rect(ix - 2.0, row.y, row.right() - ix, row.h), label, Role::Check, Some(on)) {
+                    if ui.hit_as(&format!("bkt-f{n}"), rect(ix - 2.0, row.y, (row.right() - ix).max(24.0), row.h), label, Role::Check, Some(on)) {
                         toggle_file = Some(f.index);
                     }
-                    ui.c.text_raw(rect(ix + 26.0, row.y, row.right() - (ix + 26.0) - 96.0, row.h), label, 12.5, TEXT2, Align::Left, Weight::Regular);
+                    ui.c.text_raw(rect(ix + 26.0, row.y, (row.right() - (ix + 26.0) - 96.0).max(40.0), row.h), label, 12.5, if on { TEXT } else { TEXT2 }, Align::Left, Weight::Regular);
                     ui.c.text_raw(rect(row.right() - 92.0, row.y, 82.0, row.h), &size_text(f.size), 12.0, MUTED, Align::Right, Weight::Regular);
                 }
             }
@@ -878,12 +937,13 @@ fn draw_tree(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.s.needs_redraw = true;
         }
 
-        let by = a.bottom() - 52.0;
-        if ui.button_ex("bkt-tree-ok", rect(a.right() - 196.0, by, 180.0, 38.0), "Salvar seleção", true, sel_n > 0) {
-            action = Some(true);
-        }
-        if ui.button("bkt-tree-cancel", rect(a.right() - 326.0, by, 120.0, 38.0), "Cancelar", false) {
+        let by = a.bottom() - 50.0;
+        ui.c.line(x, by - 9.0, a.right() - 20.0, by - 9.0, LINE, 1.0);
+        if ui.button("bkt-tree-cancel", rect(a.right() - 322.0, by, 118.0, 36.0), "Cancelar", false) {
             action = Some(false);
+        }
+        if ui.button_prism("bkt-tree-ok", rect(a.right() - 196.0, by, 176.0, 36.0), "Salvar seleção", sel_n > 0) {
+            action = Some(true);
         }
     }
 
@@ -907,19 +967,19 @@ fn draw_tree(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 }
 
-fn draw_mark(ui: &mut Ui, r: Rect, m: Mark) {
+fn draw_mark(ui: &mut Ui, r: Rect, m: Mark, hover: bool) {
     match m {
         Mark::On => {
-            ui.c.round(r, 4.0, ACCENT);
-            ui.c.icon(r.x + 1.0, r.y + 1.0, r.w - 2.0, &[&[(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)]], BG);
+            ui.c.round(r, 5.0, ACCENT);
+            ui.c.icon(r.x, r.y, r.w, &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]], ON_ACCENT);
         }
         Mark::Part => {
-            ui.c.round(r, 4.0, ACCENT);
-            ui.c.round(rect(r.x + 4.0, r.y + r.h / 2.0 - 1.0, r.w - 8.0, 2.0), 1.0, BG);
+            ui.c.round(r, 5.0, ACCENT);
+            ui.c.icon(r.x, r.y, r.w, &[&[(7.0, 12.0), (17.0, 12.0)]], ON_ACCENT);
         }
         Mark::Off => {
-            ui.c.round(r, 4.0, BG);
-            ui.c.round_line(r, 4.0, MUTED, 1.5);
+            ui.c.round(r, 5.0, BG);
+            ui.c.round_line(r, 5.0, if hover { ACCENT.alpha(0.75) } else { BORDER2 }, 1.2);
         }
     }
 }

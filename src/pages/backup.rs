@@ -1,6 +1,7 @@
 //! Backup: envia as pastas escolhidas para o Google Drive. O motor é `crate::backup`, nas threads dele;
 //! a página só mostra o estado e pede mudanças.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -8,15 +9,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use super::backup_drivefs;
+use super::backup_saves;
+use super::backup_torrent;
+use super::backup_tree::{self, Tree};
 use super::*;
 use crate::backup::{self, Folder, FolderView, Item, Rules, Schedule, Sim, Skipped, Snapshot, SpeedTestSnapshot, Status, DEFAULT_EXCL};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::sys::copylist;
-use super::backup_drivefs;
-use super::backup_torrent;
-use super::backup_tree::{self, Tree};
-use super::backup_saves;
 
 /// O que a janela de escolher traz (WPARAM de `WM_PICK_BACKUP`).
 pub const PICK_FOLDER: usize = 0;
@@ -41,7 +42,12 @@ const FILTERS: [(&str, Option<Status>); 5] = [
     ("Pendente", Some(Status::Pending)),
 ];
 const CHUNKS: [u64; 7] = [4, 8, 16, 32, 64, 128, 256];
-const ROW: f32 = 30.0;
+const ROW: f32 = 34.0;
+
+thread_local! {
+    /// Altura medida da aba Regras e agenda no quadro anterior.
+    static RULES_H: Cell<f32> = const { Cell::new(720.0) };
+}
 
 /// Do que a lista guardada foi feita: mudou, pede outra ao motor.
 #[derive(PartialEq)]
@@ -69,7 +75,6 @@ struct Purge {
     rels: Vec<String>,
     files: u64,
     bytes: u64,
-    asked: bool,
 }
 
 /// O que a página guarda entre um quadro e outro.
@@ -291,32 +296,11 @@ fn confirm(app: &mut App) {
                 // A exclusão primeiro: a rodada que apaga já não envia de novo.
                 backup::set_excl(id, t.excl.clone());
                 let (files, bytes) = backup::remote_under(id, &rels);
-                app.bk.purge = (files > 0).then_some(Purge { id, rels, files, bytes, asked: false });
+                app.bk.purge = (files > 0).then_some(Purge { id, rels, files, bytes });
             }
         }
     }
     app.bk.tree = None;
-}
-
-/// "Quer apagar do Drive o que já está lá?": só o Sim apaga.
-fn ask_purge(ui: &mut Ui, d: &mut Data) {
-    let Some(p) = &mut d.purge else { return };
-    if !p.asked {
-        p.asked = true;
-        let size = size_text(p.bytes);
-        let body = if p.files == 1 {
-            format!("1 arquivo desmarcado já está no Drive ({size}). Sim manda para a lixeira do Drive. O do PC fica.")
-        } else {
-            format!("{} arquivos desmarcados já estão no Drive ({size}). Sim manda para a lixeira do Drive. Os do PC ficam.", p.files)
-        };
-        ui.ask("bk-purge", "Quer apagar do Drive o que já está lá?", &tr(&body));
-    } else if ui.answered("bk-purge") {
-        backup::trash_remote(p.id, &p.rels);
-        d.purge = None;
-        d.stale();
-    } else if !ui.asking() {
-        d.purge = None;
-    }
 }
 
 /// Ligar uma regra de apagar: primeiro a lista do que sairia, calculada fora da thread da tela.
@@ -357,21 +341,36 @@ fn removal(ui: &mut Ui, app: &mut App, a: Rect) {
     let x = a.x + 20.0;
     let w = a.w - 40.0;
     let asks = d.ask_limit && d.limit != (0, 0);
-    let (title, why) = if rules.is_some() {
+    let (title, badge_lbl, badge_col, why) = if rules.is_some() {
         let why = if asks {
             "Com a regra ligada, a próxima rodada manda isto para a lixeira. Acima do limite por rodada, o Prisma ainda pergunta antes."
         } else {
             "Com a regra ligada, a próxima rodada manda isto para a lixeira sem perguntar de novo: não há limite por rodada."
         };
-        ("Antes de ligar a regra", why)
+        ("Antes de ligar a regra", "Simulação", ACCENT, why)
     } else {
-        ("Apagar parou no limite da rodada", "Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.")
+        (
+            "Apagar parou no limite da rodada",
+            "Limite atingido",
+            WARN,
+            "Nada foi apagado. “Não apagar” deixa estes arquivos onde estão e não pergunta de novo sobre eles.",
+        )
     };
-    ui.title(rect(x, a.y + 14.0, w, 20.0), title);
-    ui.c.text_raw(rect(x, a.y + 40.0, w, 20.0), &folder.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
-    ui.c.text_wrap(rect(x, a.y + 64.0, w, 36.0), why, 12.0, MUTED, Weight::Regular);
 
-    let list = rect(a.x + 8.0, a.y + 108.0, a.w - 16.0, a.h - 108.0 - 68.0);
+    let tw = measure(title, 15.0, Weight::Semibold, None).0;
+    ui.title(rect(x, a.y + 14.0, (w - 140.0).max(120.0), 22.0), title);
+    ui.badge(x + tw.min(w - 150.0) + 10.0, a.y + 14.0, 22.0, badge_lbl, badge_col);
+    ui.c.text_raw(rect(x, a.y + 40.0, w, 19.0), &folder.root.display().to_string(), 12.5, TEXT2, Align::Left, Weight::Regular);
+
+    let bh = Ui::banner_h(w, "", why);
+    ui.banner(rect(x, a.y + 64.0, w, bh), "", why, badge_col);
+
+    let box_y = a.y + 74.0 + bh;
+    let box_r = rect(x, box_y, w, (a.bottom() - box_y - 68.0).max(90.0));
+    ui.c.round(box_r, 10.0, BG);
+    ui.c.round_line(box_r, 10.0, BORDER, 1.0);
+
+    let list = rect(box_r.x + 6.0, box_r.y + 6.0, box_r.w - 16.0, (box_r.h - 12.0).max(40.0));
     let empty: [Vec<String>; 2] = Default::default();
     let (drive, pc) = sim.map_or((&empty[0], &empty[1]), |s| (&s.trash_drive, &s.trash_pc));
     let note = if folder.absent {
@@ -390,46 +389,53 @@ fn removal(ui: &mut Ui, app: &mut App, a: Rect) {
         None
     };
     if let Some(note) = note {
-        ui.c.text_wrap(rect(x, list.y + 6.0, w, 60.0), note, 14.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(list.x + 10.0, list.y + 10.0, (list.w - 20.0).max(80.0), 60.0), note, 13.5, MUTED, Weight::Regular);
     }
-    let groups = [(format!("Para a lixeira do Drive: {}", drive.len()), drive), (format!("Para a Lixeira do Windows: {}", pc.len()), pc)];
+    let groups = [
+        (format!("Para a lixeira do Drive: {}", drive.len()), drive),
+        (format!("Para a Lixeira do Windows: {}", pc.len()), pc),
+    ];
     let total: usize = groups.iter().filter(|g| !g.1.is_empty()).map(|g| g.1.len() + 1).sum();
     ui.begin_rows("bk-removal", list, total as f32 * ROW);
     let first = (ui.scroll_y() / ROW).max(0.0) as usize;
     let shown = (list.h / ROW) as usize + 2;
-    let rows = groups.iter().filter(|g| !g.1.is_empty()).flat_map(|(head, files)| std::iter::once((true, head)).chain(files.iter().map(|f| (false, f))));
+    let rows = groups
+        .iter()
+        .filter(|g| !g.1.is_empty())
+        .flat_map(|(head, files)| std::iter::once((true, head)).chain(files.iter().map(|f| (false, f))));
     for (n, (head, text)) in rows.enumerate().skip(first).take(shown) {
         let row = rect(list.x, list.y + n as f32 * ROW, list.w, ROW - 2.0);
         if head {
-            ui.c.text(rect(row.x + 12.0, row.y, row.w - 20.0, row.h), text, 13.0, TEXT, Align::Left, Weight::Semibold);
+            ui.c.text(rect(row.x + 10.0, row.y, row.w - 20.0, row.h), text, 13.0, TEXT, Align::Left, Weight::Semibold);
         } else {
             if ui.is_hover(row) {
                 ui.c.round(row, 6.0, CARD2);
             }
-            ui.c.text_raw(rect(row.x + 28.0, row.y, row.w - 36.0, row.h), text, 13.0, TEXT2, Align::Left, Weight::Regular);
+            ui.c.text_raw(rect(row.x + 24.0, row.y, (row.w - 32.0).max(40.0), row.h), text, 12.5, TEXT2, Align::Left, Weight::Regular);
             ui.tip(row, text);
         }
     }
     ui.end_scroll();
 
-    let by = a.bottom() - 54.0;
+    let by = a.bottom() - 52.0;
+    ui.c.line(x, by - 10.0, a.right() - 20.0, by - 10.0, LINE, 1.0);
     let ready = sim.is_some() && !folder.absent;
     // Some(true): sim. Some(false): "Não apagar". `close` sai sem decidir.
     let (mut answer, mut close) = (None, false);
     if let Some(ru) = rules {
-        if ui.button_ex("bk-rm-ok", rect(a.right() - 216.0, by, 200.0, 40.0), "Ligar a regra", true, ready) {
+        if ui.button_tone("bk-rm-ok", rect(a.right() - 200.0, by, 180.0, 38.0), "Ligar a regra", WARN, ready) {
             backup::set_rules(id, ru);
             close = true;
         }
-        close |= ui.button("bk-rm-back", rect(a.right() - 356.0, by, 130.0, 40.0), "Cancelar", false);
+        close |= ui.button("bk-rm-back", rect(a.right() - 332.0, by, 124.0, 38.0), "Cancelar", false);
     } else {
-        if ui.button_ex("bk-rm-yes", rect(a.right() - 156.0, by, 140.0, 40.0), "Apagar", true, ready) {
+        if ui.button_tone("bk-rm-yes", rect(a.right() - 152.0, by, 132.0, 38.0), "Apagar", WARN, ready) {
             answer = Some(true);
         }
-        if ui.button_ex("bk-rm-no", rect(a.right() - 306.0, by, 140.0, 40.0), "Não apagar", false, ready) {
+        if ui.button_ex("bk-rm-no", rect(a.right() - 294.0, by, 134.0, 38.0), "Não apagar", false, ready) {
             answer = Some(false);
         }
-        close |= ui.button("bk-rm-back", rect(a.right() - 456.0, by, 140.0, 40.0), "Voltar", false);
+        close |= ui.button("bk-rm-back", rect(a.right() - 422.0, by, 120.0, 38.0), "Voltar", false);
     }
     if let Some(yes) = answer {
         backup::confirm_deletes(id, yes);
@@ -516,18 +522,40 @@ pub(super) fn skipped_tip(sk: Skipped) -> String {
     format!("{}\n{}", tr("Junções, links simbólicos, arquivos só online, regras de Não enviar e pastas sem acesso ficam de fora."), skipped_text(sk))
 }
 
+fn draw_header_badge(ui: &Ui, a: Rect, logged_in: bool, room: f32) {
+    let title_w = measure("Backup", 24.0, Weight::Semibold, None).0;
+    let bx = a.x + 28.0 + title_w + 12.0;
+    let (lbl, col) = if logged_in { ("Google Drive conectado", OK) } else { ("Desconectado", WARN) };
+    let bw = (measure(lbl, 11.5, Weight::Semibold, None).0 + 28.0).max(38.0);
+    if bx + bw <= a.right() - room {
+        ui.badge_dot(bx, 27.0, 22.0, lbl, col);
+    }
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     app.bk.refresh();
-    ask_purge(ui, &mut app.bk);
     backup_saves::tick(app);
     backup_saves::ask(ui, app);
+
+    let has_purge = app.bk.purge.is_some();
+    if has_purge {
+        ui.block();
+    }
+
     if app.bk.removal.is_some() {
         header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", 28.0);
+        if let Some(s) = &app.bk.snap {
+            draw_header_badge(ui, a, s.logged_in, 28.0);
+        }
         removal(ui, app, rect(a.x + 28.0, 88.0, a.w - 56.0, a.h - 108.0));
+        draw_purge_if_open(ui, app);
         return;
     }
     if let Some(t) = &mut app.bk.tree {
         header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", 28.0);
+        if let Some(s) = &app.bk.snap {
+            draw_header_badge(ui, a, s.logged_in, 28.0);
+        }
         if let Some(save) = backup_tree::draw(ui, t, rect(a.x + 28.0, 88.0, a.w - 56.0, a.h - 108.0)) {
             if save {
                 confirm(app);
@@ -537,79 +565,120 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             app.bk.stale();
             ui.s.needs_redraw = true;
         }
+        draw_purge_if_open(ui, app);
         return;
     }
+
     let Some(s) = app.bk.snap.clone() else { return };
     if !s.folders.iter().any(|f| f.id == app.bk.sel) {
         app.bk.sel = s.folders.first().map_or(0, |f| f.id);
     }
     // Saves, App do Drive e Torrent usam toda a altura, sem os botões nem o rodapé das pastas do Prisma.
     let own_layout = matches!(app.bk.tab, TAB_SAVES | TAB_DRIVEFS | TAB_TORRENT);
-    header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", if own_layout { 28.0 } else { 340.0 });
+    let room = if own_layout { 28.0 } else { 332.0 };
+    header_room(ui, a, "Backup", "Envia as pastas e arquivos que você escolher para o seu Google Drive.", room);
+    draw_header_badge(ui, a, s.logged_in, room);
+
     let any = !s.folders.is_empty();
     if !own_layout {
-        if ui.button_prism("bk-run", rect(a.right() - 168.0, 24.0, 140.0, 44.0), "Fazer agora", any) {
+        // No máximo 1 `button_prism` por visão: na aba Conta o CTA principal fica dentro da aba.
+        let run_r = rect(a.right() - 168.0, 24.0, 140.0, 44.0);
+        let run_hit = if app.bk.tab != TAB_ACCOUNT && !has_purge {
+            ui.button_prism("bk-run", run_r, "Fazer agora", any)
+        } else {
+            ui.button_ex("bk-run", run_r, "Fazer agora", false, any)
+        };
+        if run_hit {
             backup::run_now();
             app.bk.stale();
         }
-        if ui.button_ex("bk-check", rect(a.right() - 318.0, 24.0, 140.0, 44.0), "Conferir", false, any && s.logged_in) {
+        let chk_r = rect(a.right() - 318.0, 24.0, 140.0, 44.0);
+        if ui.button_ex("bk-check", chk_r, "Conferir", false, any && s.logged_in) {
             backup::check();
             app.bk.stale();
             app.toast.info("Conferindo pelo Drive");
         }
-        ui.tip(rect(a.right() - 318.0, 24.0, 140.0, 44.0), "Olha no Drive o que está lá de verdade e envia o que falta.");
+        ui.tip(chk_r, "Olha no Drive o que está lá de verdade e envia o que falta.");
     }
 
     let x = a.x + 28.0;
     ui.tabs("bk-tab", x, 88.0, &["Estado", "Regras e agenda", "Saves", "App do Drive", "Torrent", "Conta"].map(tr), &mut app.bk.tab, true, None);
     if app.bk.tab == TAB_SAVES {
         backup_saves::draw(ui, app, s.logged_in, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
-        // Clicar na aba muda de quadro: o cabeçalho e o rodapé acompanham no próximo.
         ui.s.needs_redraw |= !own_layout;
+        draw_purge_if_open(ui, app);
         return;
     }
     if app.bk.tab == TAB_DRIVEFS {
         backup_drivefs::draw(ui, app, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
         ui.s.needs_redraw |= !own_layout;
+        draw_purge_if_open(ui, app);
         return;
     }
     if app.bk.tab == TAB_TORRENT {
         backup_torrent::draw(ui, app, s.logged_in, rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0));
         ui.s.needs_redraw |= !own_layout;
+        draw_purge_if_open(ui, app);
         return;
     }
     ui.s.needs_redraw |= own_layout;
-    let body = rect(x, 136.0, a.w - 56.0, a.h - 136.0 - 20.0 - 106.0);
+
+    let foot_h = 92.0;
+    let body = rect(x, 136.0, a.w - 56.0, (a.h - 136.0 - 20.0 - foot_h - 12.0).max(200.0));
     if app.bk.tab == TAB_ACCOUNT {
         account(ui, app, &s, body);
     } else {
-        let lw = 260.0;
+        let lw = (body.w * 0.27).clamp(236.0, 274.0);
         folder_list(ui, app, &s, rect(body.x, body.y, lw, body.h));
         let r = rect(body.x + lw + 12.0, body.y, body.w - lw - 12.0, body.h);
         ui.card(r);
         match s.folders.iter().find(|f| f.id == app.bk.sel) {
             Some(v) if app.bk.tab == 0 => state(ui, app, v, r),
             Some(v) => rules(ui, app, v, r),
-            None => ui.c.text_wrap(rect(r.x + 20.0, r.y + 20.0, r.w - 40.0, 80.0), "Adicione uma pasta ou arquivo para começar. Eles vão para a pasta Prisma Backup do seu Drive.", 14.0, MUTED, Weight::Regular),
+            None => ui.c.text_wrap(
+                rect(r.x + 20.0, r.y + 20.0, r.w - 40.0, 80.0),
+                "Adicione uma pasta ou arquivo para começar. Eles vão para a pasta Prisma Backup do seu Drive.",
+                14.0,
+                MUTED,
+                Weight::Regular,
+            ),
         }
     }
-    progress(ui, app, &s, rect(x, body.bottom() + 12.0, body.w, 94.0));
+    progress(ui, app, &s, rect(x, body.bottom() + 12.0, body.w, foot_h));
+    draw_purge_if_open(ui, app);
+}
+
+fn draw_purge_if_open(ui: &mut Ui, app: &mut App) {
+    let Some((id, rels, files, bytes)) = app.bk.purge.as_ref().map(|p| (p.id, p.rels.clone(), p.files, p.bytes)) else {
+        return;
+    };
+    if let Some(yes) = backup_tree::draw_purge_modal(ui, files, bytes) {
+        if yes {
+            backup::trash_remote(id, &rels);
+            app.bk.stale();
+        }
+        app.bk.purge = None;
+        ui.s.needs_redraw = true;
+    }
 }
 
 fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
     ui.card(l);
-    let list = rect(l.x + 8.0, l.y + 8.0, l.w - 16.0, l.h - 104.0);
+    let head = format!("{} ({})", tr("Pastas e arquivos"), s.folders.len());
+    ui.c.text_fit_raw(rect(l.x + 14.0, l.y + 10.0, l.w - 28.0, 20.0), &head, 12.0, MUTED, Align::Left, Weight::Semibold);
+
+    let list = rect(l.x + 8.0, l.y + 34.0, l.w - 16.0, (l.h - 34.0 - 94.0).max(40.0));
     if s.folders.is_empty() {
-        ui.c.text_wrap(rect(l.x + 16.0, l.y + 16.0, l.w - 32.0, 60.0), "Nenhuma pasta ou arquivo no backup ainda.", 13.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(list.x + 8.0, list.y + 8.0, (list.w - 16.0).max(80.0), 60.0), "Nenhuma pasta ou arquivo no backup ainda.", 13.0, MUTED, Weight::Regular);
     }
     ui.begin_scroll("bk-folders", list, s.folders.len() as f32 * 54.0);
     for (i, f) in s.folders.iter().enumerate() {
-        let r = rect(list.x, list.y + i as f32 * 54.0, list.w, 52.0);
+        let r = rect(list.x, list.y + i as f32 * 54.0, list.w, 50.0);
         let sel = app.bk.sel == f.id;
         if sel {
             ui.c.round(r, 8.0, CARD2);
             ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
-            ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
+            ui.c.round(rect(r.x + 2.0, r.y + 9.0, 3.0, r.h - 18.0), 1.5, ACCENT);
         } else if ui.is_hover(r) {
             ui.c.round(r, 8.0, CARD2);
             ui.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
@@ -618,7 +687,7 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
             app.bk.sel = f.id;
             app.bk.pattern.clear();
         }
-        ui.c.text_raw(rect(r.x + 12.0, r.y + 7.0, r.w - 24.0, 20.0), &f.name, 14.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 6.0, r.w - 24.0, 19.0), &f.name, 13.5, TEXT, Align::Left, if sel { Weight::Semibold } else { Weight::Regular });
         let (note, color) = if f.absent {
             (tr(if f.is_file { "Arquivo ou disco ausente" } else { "Pasta ou disco ausente" }).into_owned(), WARN)
         } else if app.bk.held(f.id).is_some() {
@@ -631,105 +700,163 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
             (tr("Nada pendente").into_owned(), OK)
         };
         let sub = if f.is_file { format!("{} · {note}", tr("Arquivo")) } else { note };
-        ui.c.text_raw(rect(r.x + 12.0, r.y + 27.0, r.w - 24.0, 18.0), &sub, 12.0, color, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 26.0, r.w - 24.0, 17.0), &sub, 11.5, color, Align::Left, Weight::Regular);
         ui.tip(r, &f.root.display().to_string());
     }
     ui.end_scroll();
-    if ui.button("bk-add", rect(l.x + 12.0, l.bottom() - 90.0, l.w - 24.0, 36.0), "Adicionar pasta", false) {
+
+    ui.c.line(l.x + 12.0, l.bottom() - 88.0, l.right() - 12.0, l.bottom() - 88.0, LINE, 1.0);
+    if ui.button("bk-add", rect(l.x + 12.0, l.bottom() - 80.0, l.w - 24.0, 34.0), "+ Adicionar pasta", false) {
         pick(app, PICK_FOLDER);
     }
-    if ui.button("bk-add-file", rect(l.x + 12.0, l.bottom() - 48.0, l.w - 24.0, 36.0), "Adicionar arquivo", false) {
+    if ui.button("bk-add-file", rect(l.x + 12.0, l.bottom() - 42.0, l.w - 24.0, 34.0), "+ Adicionar arquivo", false) {
         pick(app, PICK_FILE);
     }
 }
 
-/// Contagens da pasta e a lista filtrada por elas.
+/// Contagens da pasta (5 pílulas de filtro), busca e lista virtualizada.
 fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     let x = r.x + 16.0;
     let w = r.w - 32.0;
-    ui.c.text_raw(rect(x, r.y + 12.0, w, 20.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
-    let mut by = r.y + 38.0;
-    let mut bx = x;
-    let mut place = |bw: f32| {
-        if bx > x && bx + bw > x + w {
-            bx = x;
-            by += 40.0;
-        }
-        let out = rect(bx, by, bw.min(w), 34.0);
-        bx += bw + 8.0;
-        out
-    };
+    let root_s = f.root.display().to_string();
     let busy = !app.bk.test && backup::rescanning(f.id);
     let scan_lbl = if busy { "Atualizando…" } else { "Atualizar lista" };
-    let scan_r = place(144.0);
-    if ui.button_ex("bk-rescan", scan_r, scan_lbl, false, !busy) {
-        backup::rescan_folder(f.id);
-        app.bk.stale();
-        ui.s.needs_redraw = true;
-    }
-    ui.tip(scan_r, "Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive");
-    if !f.is_file {
-        let files = place(152.0);
-        if ui.button_ex("bk-files", files, "Escolher arquivos", false, !f.absent) {
-            open_tree(app, f.id);
-        }
-        ui.tip(files, "Marcar ou desmarcar o que desta pasta vai para o Drive");
-    }
     let (run_lbl, run_tip) = if f.is_file {
         ("Só este arquivo", "Fazer agora, só este arquivo")
     } else {
         ("Só esta pasta", "Fazer agora, só nesta pasta")
     };
-    let run_r = place(148.0);
-    if ui.button_ex("bk-run1", run_r, run_lbl, false, !f.absent) {
-        backup::run_folder(f.id);
-        app.bk.stale();
-    }
-    ui.tip(run_r, run_tip);
 
-    // Parada no limite: a faixa empurra o resto para baixo.
-    let mut top = by + 44.0;
+    let b1_w = (measure(scan_lbl, 13.5, Weight::Regular, None).0 + 24.0).clamp(112.0, 144.0);
+    let b2_w = if f.is_file { 0.0 } else { (measure("Escolher arquivos", 13.5, Weight::Regular, None).0 + 24.0).clamp(124.0, 152.0) };
+    let b3_w = (measure(run_lbl, 13.5, Weight::Regular, None).0 + 24.0).clamp(112.0, 148.0);
+    let btns_total = b1_w + b3_w + 6.0 + if f.is_file { 0.0 } else { b2_w + 6.0 };
+
+    let mut top = r.y + 12.0;
+    if w >= btns_total + 180.0 {
+        let pr = rect(x, top, w - btns_total - 10.0, 32.0);
+        ui.c.text_raw(pr, &root_s, 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.tip(pr, &root_s);
+        let mut bx = x + w - btns_total;
+        let scan_r = rect(bx, top, b1_w, 32.0);
+        if ui.button_ex("bk-rescan", scan_r, scan_lbl, false, !busy) {
+            backup::rescan_folder(f.id);
+            app.bk.stale();
+            ui.s.needs_redraw = true;
+        }
+        ui.tip(scan_r, "Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive");
+        bx += b1_w + 6.0;
+        if !f.is_file {
+            let files_r = rect(bx, top, b2_w, 32.0);
+            if ui.button_ex("bk-files", files_r, "Escolher arquivos", false, !f.absent) {
+                open_tree(app, f.id);
+            }
+            ui.tip(files_r, "Marcar ou desmarcar o que desta pasta vai para o Drive");
+            bx += b2_w + 6.0;
+        }
+        let run_r = rect(bx, top, b3_w, 32.0);
+        if ui.button_ex("bk-run1", run_r, run_lbl, false, !f.absent) {
+            backup::run_folder(f.id);
+            app.bk.stale();
+        }
+        ui.tip(run_r, run_tip);
+        top += 42.0;
+    } else {
+        let pr = rect(x, top, w, 20.0);
+        ui.c.text_raw(pr, &root_s, 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.tip(pr, &root_s);
+        top += 24.0;
+        let mut bx = x;
+        let mut place = |bw: f32| {
+            if bx > x && bx + bw > x + w {
+                bx = x;
+                top += 38.0;
+            }
+            let out = rect(bx, top, bw.min(w), 32.0);
+            bx += bw + 6.0;
+            out
+        };
+        let scan_r = place(b1_w);
+        if ui.button_ex("bk-rescan", scan_r, scan_lbl, false, !busy) {
+            backup::rescan_folder(f.id);
+            app.bk.stale();
+            ui.s.needs_redraw = true;
+        }
+        ui.tip(scan_r, "Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive");
+        if !f.is_file {
+            let files_r = place(b2_w);
+            if ui.button_ex("bk-files", files_r, "Escolher arquivos", false, !f.absent) {
+                open_tree(app, f.id);
+            }
+            ui.tip(files_r, "Marcar ou desmarcar o que desta pasta vai para o Drive");
+        }
+        let run_r = place(b3_w);
+        if ui.button_ex("bk-run1", run_r, run_lbl, false, !f.absent) {
+            backup::run_folder(f.id);
+            app.bk.stale();
+        }
+        ui.tip(run_r, run_tip);
+        top += 42.0;
+    }
+
+    // Faixa `ui.banner` (`WARN`) de parada no limite de exclusão.
     if let Some(n) = app.bk.held(f.id) {
-        let band = rect(x, top, w, 40.0);
-        ui.c.round(band, 8.0, SIDE);
-        ui.c.round_line(band, 8.0, WARN, 1.0);
-        let text = if n == 1 { "1 arquivo espera a sua resposta para ser apagado".to_string() } else { format!("{n} arquivos esperam a sua resposta para serem apagados") };
-        ui.c.text_fit(rect(band.x + 12.0, band.y, band.w - 132.0, band.h), &tr(&text), 13.0, WARN, Align::Left, Weight::Semibold);
-        if ui.button("bk-held", rect(band.right() - 108.0, band.y + 4.0, 104.0, 32.0), "Ver", true) {
+        let text = if n == 1 {
+            tr("1 arquivo espera a sua resposta para ser apagado (limite da rodada).").into_owned()
+        } else {
+            tr(&format!("{n} arquivos esperam a sua resposta para serem apagados (limite da rodada).")).into_owned()
+        };
+        let ver_w = 78.0;
+        let bh = Ui::banner_h((w - ver_w - 10.0).max(120.0), "", &text).max(42.0);
+        ui.banner(rect(x, top, (w - ver_w - 8.0).max(120.0), bh), "", &text, WARN);
+        if ui.button_tone("bk-held", rect(x + w - ver_w, top + (bh - 32.0) / 2.0, ver_w, 32.0), "Ver", WARN, true) {
             ui.reset_scroll("bk-removal");
             app.bk.removal = Some(Removal { id: f.id, rules: None, rx: None, sim: None });
             ui.s.needs_redraw = true;
         }
-        top += 48.0;
+        top += bh + 10.0;
     }
+
+    // 5 pílulas de filtro (`ui.pill_chip_raw`) com contadores.
     let counts = [f.both + f.local_only + f.remote_only + f.pending, f.both, f.local_only, f.remote_only, f.pending];
-    let tile_cols = [TEXT, OK, VIOLET, WARN, ACCENT];
-    let tw = ((w - 4.0 * 8.0) / 5.0).floor();
+    let chip_cols = [ACCENT, OK, VIOLET, WARN, ACCENT];
+    let mut cx = x;
+    let mut cy = top;
     for (i, (name, _)) in FILTERS.iter().enumerate() {
-        let t = rect(x + i as f32 * (tw + 8.0), top, tw, 72.0);
-        let on = app.bk.filter == i;
-        let hov = ui.is_hover(t);
-        let tc = tile_cols[i];
-        ui.c.round(t, 10.0, if on || hov { CARD2 } else { BG });
-        ui.c.round_line(t, 10.0, if on { tc.alpha(0.65) } else if hov { BORDER2 } else { BORDER }, 1.0);
-        let n = if f.scanned { counts[i].to_string() } else { "–".into() };
-        ui.c.text_raw(rect(t.x, t.y + 8.0, t.w, 24.0), &n, 18.0, if f.scanned && counts[i] > 0 { tc } else { TEXT }, Align::Center, Weight::Semibold);
-        ui.c.text_wrap_center(rect(t.x + 2.0, t.y + 33.0, t.w - 4.0, 36.0), name, 12.0, if on { TEXT } else { MUTED }, Weight::Regular);
-        if ui.hit(&format!("bk-n{i}"), t) {
+        let cnt = if f.scanned { counts[i].to_string() } else { "—".into() };
+        let label = format!("{} ({cnt})", tr(name));
+        let cw = Ui::pill_chip_raw_w(&label);
+        if cx > x && cx + cw > x + w {
+            cx = x;
+            cy += 34.0;
+        }
+        if ui.pill_chip_raw(&format!("bk-n{i}"), rect(cx, cy, cw.min(w), 28.0), &label, app.bk.filter == i, chip_cols[i]) {
             app.bk.filter = i;
         }
+        cx += cw + 6.0;
     }
+    top = cy + 36.0;
+
     if f.scanned && !f.absent && f.skipped.total() > 0 {
-        let sr = rect(x, top + 78.0, w, 20.0);
-        ui.c.circle(x + 5.0, top + 88.0, 3.5, WARN);
-        ui.c.text_raw(rect(x + 16.0, top + 78.0, (w - 16.0).max(60.0), 20.0), &skipped_text(f.skipped), 12.0, WARN, Align::Left, Weight::Regular);
+        let sr = rect(x, top, w, 20.0);
+        ui.c.circle(x + 5.0, top + 10.0, 3.5, WARN);
+        ui.c.text_raw(rect(x + 15.0, top, (w - 15.0).max(60.0), 20.0), &skipped_text(f.skipped), 12.0, WARN, Align::Left, Weight::Regular);
         ui.tip(sr, &skipped_tip(f.skipped));
         top += 24.0;
     }
-    ui.search("bk-search", rect(x, top + 84.0, w, 34.0), &mut app.bk.search, "Procurar arquivo");
+
+    ui.search("bk-search", rect(x, top, w, 34.0), &mut app.bk.search, "Procurar arquivo…");
+    top += 42.0;
 
     let d = &mut app.bk;
-    let key = ListKey { id: f.id, filter: d.filter, search: d.search.clone(), counts: [f.both, f.local_only, f.remote_only, f.pending], view_gen: d.snap.as_ref().map_or(0, |s| s.view_gen), last: d.snap.as_ref().and_then(|s| s.progress.last) };
+    let key = ListKey {
+        id: f.id,
+        filter: d.filter,
+        search: d.search.clone(),
+        counts: [f.both, f.local_only, f.remote_only, f.pending],
+        view_gen: d.snap.as_ref().map_or(0, |s| s.view_gen),
+        last: d.snap.as_ref().and_then(|s| s.progress.last),
+    };
     if !d.test && d.key.as_ref() != Some(&key) {
         if d.key.as_ref().is_none_or(|k| (k.id, k.filter, &k.search) != (key.id, key.filter, &key.search)) {
             ui.reset_scroll("bk-items");
@@ -738,7 +865,7 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
         d.key = Some(key);
     }
 
-    let list = rect(r.x + 8.0, top + 128.0, r.w - 16.0, r.bottom() - top - 136.0);
+    let list = rect(r.x + 8.0, top, r.w - 16.0, (r.bottom() - top - 8.0).max(40.0));
     if d.items.is_empty() {
         let why = if f.absent {
             if f.is_file {
@@ -753,9 +880,9 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
                 "O estado aparece depois da primeira conferência da pasta."
             }
         } else {
-            "Nenhum arquivo aqui."
+            "Nenhum arquivo neste filtro."
         };
-        ui.c.text_wrap(rect(x, list.y + 6.0, w, 60.0), why, 14.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(x, list.y + 8.0, w, 60.0), why, 13.5, MUTED, Weight::Regular);
     }
     ui.begin_rows("bk-items", list, d.items.len() as f32 * ROW);
     let first = (ui.scroll_y() / ROW).max(0.0) as usize;
@@ -763,8 +890,8 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     for (n, it) in d.items.iter().enumerate().skip(first).take(shown) {
         let row = rect(list.x, list.y + n as f32 * ROW, list.w, ROW - 2.0);
         if ui.is_hover(row) {
-            ui.c.round(row, 6.0, CARD2);
-            ui.c.round_line(row, 6.0, BORDER2.alpha(0.55), 1.0);
+            ui.c.round(row, 7.0, CARD2);
+            ui.c.round_line(row, 7.0, BORDER2.alpha(0.55), 1.0);
         }
         let (label, color) = match it.status {
             Status::Both => ("No PC e no Drive", OK),
@@ -773,10 +900,10 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
             Status::Pending => ("Pendente", ACCENT),
         };
         let pw = (measure(label, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-        let name_w = (row.w - 8.0 - 90.0 - pw - 18.0).max(80.0);
-        ui.c.text_raw(rect(row.x + 8.0, row.y, name_w, row.h), &it.rel, 13.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(row.x + 8.0 + name_w, row.y, 90.0, row.h), &size_text(it.size), 12.0, TEXT2, Align::Right, Weight::Regular);
-        ui.badge(row.right() - pw - 6.0, row.y + (row.h - 20.0) / 2.0, 20.0, label, color);
+        let name_w = (row.w - 10.0 - 86.0 - pw - 22.0).max(80.0);
+        ui.c.text_raw(rect(row.x + 10.0, row.y, name_w, row.h), &it.rel, 13.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.text_raw(rect(row.x + 10.0 + name_w, row.y, 86.0, row.h), &size_text(it.size), 12.0, TEXT2, Align::Right, Weight::Regular);
+        ui.badge(row.right() - pw - 8.0, row.y + (row.h - 20.0) / 2.0, 20.0, label, color);
         ui.tip(row, &it.rel);
     }
     ui.end_scroll();
@@ -830,39 +957,32 @@ fn pattern(text: &str, have: &[String]) -> Result<String, &'static str> {
     }
 }
 
+/// Linha de regra em cartão obsidian com switch pílula à direita.
+fn rule_switch_row(ui: &mut Ui, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
+    let hov = ui.is_hover(r);
+    ui.c.round(r, 9.0, if hov { CARD2 } else { BG.alpha(0.65) });
+    ui.c.round_line(r, 9.0, if *val { ACCENT.alpha(0.32) } else if hov { BORDER2 } else { BORDER }, 1.0);
+    ui.switch_right(key, r.inset_xy(12.0, 0.0), label, val)
+}
+
 /// Regras, agenda e exclusões da pasta. Cada mudança vale na hora; ligar uma regra de apagar mostra antes a lista.
 fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     let Some(f) = app.bk.folders.iter().find(|f| f.id == v.id).cloned() else { return };
-    let x = r.x + 20.0;
-    let w = r.w - 40.0;
-    let area = rect(r.x, r.y + 8.0, r.w, r.h - 72.0);
-    // Chips da agenda em quantas linhas couberem.
-    let mut chips = Vec::new();
-    let (mut cx, mut cy) = (0.0, 0.0);
-    for t in KINDS {
-        let cw = measure(t, 14.0, Weight::Semibold, None).0 + 28.0;
-        if cx > 0.0 && cx + cw > w {
-            (cx, cy) = (0.0, cy + 42.0);
-        }
-        chips.push((cx, cy, cw));
-        cx += cw + 6.0;
-    }
-    let chips_h = cy + 46.0;
-    // A rolagem pede a altura antes de desenhar: é a soma dos `y +=` abaixo, e os campos dependem da agenda.
-    let fields = match f.sched {
-        Schedule::Weekly(..) => 110.0,
-        Schedule::OnChange | Schedule::Manual => 0.0,
-        _ => 66.0,
-    };
-    let limit_h = if app.bk.ask_limit { 146.0 } else { 88.0 };
-    let base_h = if f.is_file { 330.0 } else { 580.0 + (f.excl.len() - backup_tree::unchecked(&f.excl)) as f32 * 30.0 };
-    ui.begin_scroll("bk-rules", area, base_h + limit_h + chips_h + fields);
-    let mut y = area.y + 8.0;
-    ui.c.text_raw(rect(x, y, w, 20.0), &f.root.display().to_string(), 13.0, TEXT2, Align::Left, Weight::Regular);
-    y += 32.0;
+    let x = r.x + 18.0;
+    let w = r.w - 36.0;
+    let area = rect(r.x, r.y + 6.0, r.w, (r.h - 68.0).max(80.0));
+    let prev_h = RULES_H.with(Cell::get);
+    ui.begin_scroll("bk-rules", area, prev_h);
 
-    ui.title(rect(x, y, w, 20.0), "O que fazer");
-    y += 26.0;
+    let mut y = area.y + 10.0;
+    let root_s = f.root.display().to_string();
+    ui.c.text_raw(rect(x, y, w, 19.0), &root_s, 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.tip(rect(x, y, w, 19.0), &root_s);
+    y += 28.0;
+
+    // 1. O que fazer (5 switches pílula).
+    ui.title(rect(x, y, w, 22.0), "O que fazer");
+    y += 28.0;
     let mut ru: Rules = f.rules;
     let boxes = [
         ("bk-new", "Enviar o que é novo no PC", &mut ru.new),
@@ -873,9 +993,8 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     ];
     let mut changed = false;
     for (key, label, on) in boxes {
-        let fits = measure(label, 13.5, Weight::Regular, None).0 + 50.0 <= w;
-        changed |= if fits { ui.switch(key, rect(x, y, w, 30.0), label, on) } else { ui.check(key, rect(x, y, w, 30.0), label, on) };
-        y += 32.0;
+        changed |= rule_switch_row(ui, key, rect(x, y, w, 38.0), label, on);
+        y += 44.0;
     }
     if changed {
         if (ru.del_remote && !f.rules.del_remote) || (ru.del_local && !f.rules.del_local) {
@@ -887,87 +1006,124 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
             app.bk.stale();
         }
     }
-    y += 4.0;
-    ui.c.text(rect(x, y, w, 18.0), "O que é apagado vai para a lixeira do Drive ou do Windows.", 12.0, MUTED, Align::Left, Weight::Regular);
-    y += 28.0;
-    let mut on = app.bk.ask_limit;
-    let lim_lbl = "Perguntar antes de apagar muitos arquivos";
-    let lim_hit = if measure(lim_lbl, 13.5, Weight::Regular, None).0 + 50.0 <= w {
-        ui.switch("bk-lim", rect(x, y, w, 30.0), lim_lbl, &mut on)
-    } else {
-        ui.check("bk-lim", rect(x, y, w, 30.0), lim_lbl, &mut on)
-    };
-    if lim_hit {
-        backup::set_delete_ask(on);
+    ui.c.text_fit(rect(x, y, w, 18.0), "O que é apagado vai para a lixeira do Drive ou do Windows.", 12.0, MUTED, Align::Left, Weight::Regular);
+    y += 26.0;
+
+    // 2. Proteção contra exclusões em massa.
+    ui.c.line(x, y, x + w, y, LINE, 1.0);
+    y += 12.0;
+    let mut ask_on = app.bk.ask_limit;
+    if ui.switch_tile(
+        "bk-lim",
+        rect(x, y, w, 56.0),
+        "Perguntar antes de apagar muitos arquivos",
+        "Proteção global contra exclusões acidentais em massa",
+        &mut ask_on,
+    ) {
+        backup::set_delete_ask(ask_on);
         app.bk.stale();
         ui.s.needs_redraw = true;
     }
-    y += 32.0;
+    y += 66.0;
     if app.bk.ask_limit {
-        ui.label(rect(x, y, w, 18.0), "Quando uma rodada for apagar mais que:", TEXT2);
         let (mut files, mut pct) = (app.bk.limit.0, app.bk.limit.1 as u32);
-        ui.label(rect(x, y + 24.0, 160.0, 18.0), "Arquivos", MUTED);
-        let mut moved = ui.stepper("bk-lim-n", rect(x, y + 44.0, 140.0, 34.0), &mut files, (0, 10_000), 10, "");
-        ui.label(rect(x + 170.0, y + 24.0, 160.0, 18.0), "% da pasta", MUTED);
-        moved |= ui.stepper("bk-lim-p", rect(x + 170.0, y + 44.0, 140.0, 34.0), &mut pct, (0, 100), 5, "%");
+        ui.label(rect(x, y, 150.0, 18.0), "Mais que (arquivos)", MUTED);
+        let mut moved = ui.stepper("bk-lim-n", rect(x, y + 20.0, 136.0, 32.0), &mut files, (0, 10_000), 10, "");
+        ui.label(rect(x + 152.0, y, 140.0, 18.0), "Ou % da pasta", MUTED);
+        moved |= ui.stepper("bk-lim-p", rect(x + 152.0, y + 20.0, 136.0, 32.0), &mut pct, (0, 100), 5, "%");
         if moved {
             backup::set_delete_limit(files, pct as u8);
             app.bk.stale();
         }
-        ui.c.text(rect(x, y + 84.0, w, 18.0), "0 desliga essa parte. Vale para todas as pastas.", 12.0, MUTED, Align::Left, Weight::Regular);
-        y += 114.0;
+        let hint = "0 desliga essa parte. Vale para todas as pastas.";
+        if w >= 520.0 {
+            ui.c.text_fit(rect(x + 302.0, y + 20.0, w - 302.0, 32.0), hint, 12.0, MUTED, Align::Left, Weight::Regular);
+            y += 62.0;
+        } else {
+            ui.c.text_fit(rect(x, y + 58.0, w, 18.0), hint, 12.0, MUTED, Align::Left, Weight::Regular);
+            y += 84.0;
+        }
     } else {
-        ui.c.text_wrap(rect(x, y, w, 52.0), "Sem limite: a próxima rodada manda o apagado direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.", 12.0, MUTED, Weight::Regular);
-        y += 56.0;
+        let warn_msg = "Sem limite: a próxima rodada manda o apagado direto para a lixeira, também o que espera a sua resposta. Vale para todas as pastas.";
+        let bh = Ui::banner_h(w, "", warn_msg);
+        ui.banner(rect(x, y, w, bh), "", warn_msg, WARN);
+        y += bh + 12.0;
     }
 
-    ui.title(rect(x, y, w, 20.0), "Quando enviar");
+    // 3. Quando enviar.
+    ui.c.line(x, y, x + w, y, LINE, 1.0);
+    y += 12.0;
+    ui.title(rect(x, y, w, 22.0), "Quando enviar");
     y += 28.0;
+
     let mut sched = f.sched;
-    for (i, (t, (cx, cy, cw))) in KINDS.iter().zip(&chips).enumerate() {
-        if ui.button_ex(&format!("bk-k{i}"), rect(x + cx, y + cy, *cw, 36.0), t, kind(sched) == i, true) && kind(sched) != i {
+    let mut cx = x;
+    let mut cy = y;
+    for (i, t) in KINDS.iter().enumerate() {
+        let cw = Ui::pill_chip_w(t);
+        if cx > x && cx + cw > x + w {
+            cx = x;
+            cy += 34.0;
+        }
+        if ui.pill_chip(&format!("bk-k{i}"), rect(cx, cy, cw.min(w), 28.0), t, kind(sched) == i, ACCENT) && kind(sched) != i {
             sched = schedule(i, sched);
         }
+        cx += cw + 6.0;
     }
-    y += chips_h;
+    y = cy + 38.0;
+
     if let Schedule::Weekly(days, m) = sched {
+        let mut dx = x;
+        let mut dy = y;
         for (i, d) in DAYS.iter().enumerate() {
             let on = days & (1 << i) != 0;
+            let cw = Ui::pill_chip_w(d).max(48.0);
+            if dx > x && dx + cw > x + w {
+                dx = x;
+                dy += 34.0;
+            }
             // Sem nenhum dia a agenda não vale: o último não desmarca.
-            if ui.button_ex(&format!("bk-d{i}"), rect(x + i as f32 * 58.0, y, 52.0, 34.0), d, on, true) && days ^ (1 << i) != 0 {
+            if ui.pill_chip(&format!("bk-d{i}"), rect(dx, dy, cw, 28.0), d, on, ACCENT) && days ^ (1 << i) != 0 {
                 sched = Schedule::Weekly(days ^ (1 << i), m);
             }
+            dx += cw + 6.0;
         }
-        y += 44.0;
+        y = dy + 38.0;
     }
+
     let mut sx = x;
-    let mut field = |ui: &mut Ui, key: &str, label: &str, v: &mut u32, range: (u32, u32)| {
-        ui.label(rect(sx, y, 130.0, 18.0), label, MUTED);
-        let hit = ui.stepper(key, rect(sx, y + 20.0, 120.0, 34.0), v, range, 1, "");
+    let mut sy = y;
+    let mut field = |ui: &mut Ui, key: &str, label: &str, v: &mut u32, range: (u32, u32), unit: &str| {
+        if sx > x && sx + 120.0 > x + w {
+            sx = x;
+            sy += 60.0;
+        }
+        ui.label(rect(sx, sy, 120.0, 18.0), label, MUTED);
+        let hit = ui.stepper(key, rect(sx, sy + 20.0, 120.0, 32.0), v, range, 1, unit);
         sx += 130.0;
         hit
     };
     match &mut sched {
         Schedule::Hours(n) => {
-            field(ui, "bk-hours", "Horas", n, (1, 744));
+            field(ui, "bk-hours", "A cada (horas)", n, (1, 744), " h");
         }
         Schedule::Daily(m) | Schedule::Weekly(_, m) => {
             let (mut h, mut mi) = (*m / 60, *m % 60);
-            field(ui, "bk-hour", "Hora", &mut h, (0, 23));
-            field(ui, "bk-min", "Minuto", &mut mi, (0, 59));
+            field(ui, "bk-hour", "Hora", &mut h, (0, 23), "");
+            field(ui, "bk-min", "Minuto", &mut mi, (0, 59), "");
             *m = h * 60 + mi;
         }
         Schedule::Monthly(day, m) => {
             let (mut h, mut mi) = (*m / 60, *m % 60);
-            field(ui, "bk-mday", "Dia", day, (1, 31));
-            field(ui, "bk-hour", "Hora", &mut h, (0, 23));
-            field(ui, "bk-min", "Minuto", &mut mi, (0, 59));
+            field(ui, "bk-mday", "Dia", day, (1, 31), "");
+            field(ui, "bk-hour", "Hora", &mut h, (0, 23), "");
+            field(ui, "bk-min", "Minuto", &mut mi, (0, 59), "");
             *m = h * 60 + mi;
         }
         Schedule::OnChange | Schedule::Manual => {}
     }
     if !matches!(sched, Schedule::OnChange | Schedule::Manual) {
-        y += 66.0;
+        y = sy + 62.0;
     }
     if sched != f.sched {
         backup::set_schedule(f.id, sched);
@@ -977,77 +1133,113 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
         }
         app.bk.stale();
     }
-    ui.c.text_raw(rect(x, y, w, 20.0), &next_text(&f, v.next), 13.0, TEXT2, Align::Left, Weight::Regular);
-    y += 36.0;
+    ui.c.text_fit_raw(rect(x, y, w, 20.0), &next_text(&f, v.next), 12.5, TEXT2, Align::Left, Weight::Regular);
+    y += 30.0;
 
-    let mut drop = None;
+    // 4. Não enviar (somente pastas).
+    let mut drop_idx = None;
     if !f.is_file {
-        ui.title(rect(x, y, w, 20.0), "Não enviar");
+        ui.c.line(x, y, x + w, y, LINE, 1.0);
+        y += 12.0;
+        ui.title(rect(x, y, w, 22.0), "Não enviar");
         y += 28.0;
-        if ui.button_ex("bk-files2", rect(x, y, 260.0, 34.0), "Escolher arquivos e pastas", false, !v.absent) {
+
+        let pick_w = (measure("Escolher arquivos e pastas", 13.5, Weight::Regular, None).0 + 28.0).clamp(186.0, 240.0);
+        if ui.button_ex("bk-files2", rect(x, y, pick_w, 34.0), "Escolher arquivos e pastas", false, !v.absent) {
             open_tree(app, f.id);
         }
-        ui.c.text_raw(rect(x + 274.0, y, w - 274.0, 34.0), &backup_tree::count_text(&f.excl), 13.0, TEXT2, Align::Left, Weight::Regular);
-        y += 42.0;
+        let cnt_txt = backup_tree::count_text(&f.excl);
+        ui.badge_raw(x + pick_w + 10.0, y + 6.0, 22.0, &cnt_txt, if backup_tree::unchecked(&f.excl) > 0 { ACCENT } else { MUTED });
+        y += 44.0;
+
         let mut ign_build = f.ignore_build;
-        let ign_lbl = "Ignorar pastas de build, dependências e cache";
-        let ign_hit = if measure(ign_lbl, 13.5, Weight::Regular, None).0 + 50.0 <= w {
-            ui.switch("bk-ign-build", rect(x, y, w, 30.0), ign_lbl, &mut ign_build)
-        } else {
-            ui.check("bk-ign-build", rect(x, y, w, 30.0), ign_lbl, &mut ign_build)
-        };
-        if ign_hit {
+        if ui.switch_tile(
+            "bk-ign-build",
+            rect(x, y, w, 58.0),
+            "Ignorar pastas de build, dependências e cache",
+            "node_modules, target, build, dist, .venv, __pycache__, .gradle e artefatos",
+            &mut ign_build,
+        ) {
             backup::set_ignore_build(f.id, ign_build);
             app.bk.stale();
         }
-        y += 30.0;
-        ui.c.text_wrap(rect(x, y, w, 36.0), "node_modules, target, build, dist, .venv, __pycache__, .gradle, caches e artefatos de compilação.", 12.0, MUTED, Weight::Regular);
-        y += 40.0;
-        ui.c.text(rect(x, y, w, 18.0), "Nomes de arquivo ou pasta; * e ? valem qualquer coisa.", 12.0, MUTED, Align::Left, Weight::Regular);
-        y += 26.0;
-        // As entradas com `\` são o que a árvore desmarcou: aqui ficam só os nomes.
+        y += 68.0;
+
+        ui.c.text_fit(rect(x, y, w, 18.0), "Nomes de arquivo ou pasta (* e ? valem qualquer coisa):", 12.0, MUTED, Align::Left, Weight::Regular);
+        y += 24.0;
+
+        // Padrões glob como pílulas removíveis.
+        let mut px = x;
+        let mut py = y;
+        let mut any_pat = false;
         for (i, p) in f.excl.iter().enumerate().filter(|(_, p)| !p.starts_with('\\')) {
-            ui.c.text_raw(rect(x + 8.0, y, w.min(420.0) - 48.0, 28.0), p, 13.0, TEXT2, Align::Left, Weight::Regular);
-            let xr = rect(x + w.min(420.0) - 30.0, y + 2.0, 24.0, 24.0);
-            let hov = ui.is_hover(xr);
-            ui.c.icon(xr.x + 4.0, xr.y + 4.0, 16.0, ICON_X, if hov { WARN } else { MUTED });
+            any_pat = true;
+            let tw = measure_raw(p, 12.0, Weight::Regular);
+            let cw = (tw + 38.0).clamp(56.0, w);
+            if px > x && px + cw > x + w {
+                px = x;
+                py += 32.0;
+            }
+            let cr = rect(px, py, cw, 26.0);
+            ui.c.round(cr, 13.0, CARD2);
+            ui.c.round_line(cr, 13.0, BORDER, 1.0);
+            ui.c.text_raw(rect(cr.x + 10.0, cr.y, (cr.w - 32.0).max(16.0), cr.h), p, 12.0, TEXT2, Align::Left, Weight::Regular);
+            let xr = rect(cr.right() - 22.0, cr.y + 3.0, 20.0, 20.0);
+            ui.c.icon(xr.x + 3.0, xr.y + 3.0, 14.0, ICON_X, if ui.is_hover(xr) { WARN } else { MUTED });
             ui.tip(xr, "Tirar da lista");
             if ui.hit(&format!("bk-x{i}"), xr) {
-                drop = Some(i);
+                drop_idx = Some(i);
             }
-            y += 30.0;
+            px += cw + 6.0;
         }
-        ui.search("bk-pat", rect(x, y + 4.0, 280.0, 36.0), &mut app.bk.pattern, "Ex.: node_modules ou *.iso");
-        if ui.button("bk-pat-add", rect(x + 290.0, y + 4.0, 130.0, 36.0), "Adicionar", false) {
-            match pattern(&app.bk.pattern, &f.excl) {
-                Ok(p) => {
-                    let mut list = f.excl.clone();
-                    list.push(p);
-                    backup::set_excl(f.id, list);
-                    app.bk.pattern.clear();
-                    app.bk.stale();
-                }
-                Err(why) => app.toast.info(why),
+        if any_pat {
+            y = py + 34.0;
+        }
+
+        let add_w = 104.0;
+        let def_w = (measure("Voltar ao padrão", 13.5, Weight::Regular, None).0 + 24.0).clamp(132.0, 168.0);
+        if w >= 480.0 {
+            let in_w = (w - add_w - def_w - 16.0).clamp(160.0, 280.0);
+            ui.search("bk-pat", rect(x, y, in_w, 34.0), &mut app.bk.pattern, "Ex.: node_modules ou *.iso");
+            if ui.button("bk-pat-add", rect(x + in_w + 8.0, y, add_w, 34.0), "Adicionar", false) {
+                add_pattern(app, &f);
             }
-        }
-        y += 48.0;
-        if ui.button("bk-defaults", rect(x, y, 200.0, 34.0), "Voltar ao padrão", false) {
-            // O padrão volta só nos nomes: o que a árvore desmarcou fica.
-            let ticks = f.excl.iter().filter(|e| e.starts_with('\\')).cloned();
-            backup::set_excl(f.id, DEFAULT_EXCL.iter().map(|s| s.to_string()).chain(ticks).collect());
-            app.bk.stale();
+            if ui.button("bk-defaults", rect(x + in_w + add_w + 16.0, y, def_w, 34.0), "Voltar ao padrão", false) {
+                reset_patterns(app, &f);
+            }
+            y += 46.0;
+        } else {
+            let in_w = (w - add_w - 8.0).max(120.0);
+            ui.search("bk-pat", rect(x, y, in_w, 34.0), &mut app.bk.pattern, "Ex.: node_modules ou *.iso");
+            if ui.button("bk-pat-add", rect(x + in_w + 8.0, y, add_w, 34.0), "Adicionar", false) {
+                add_pattern(app, &f);
+            }
+            y += 42.0;
+            if ui.button("bk-defaults", rect(x, y, def_w, 34.0), "Voltar ao padrão", false) {
+                reset_patterns(app, &f);
+            }
+            y += 44.0;
         }
     }
+
+    let used = (y - area.y + 8.0).max(120.0);
+    if (used - prev_h).abs() > 1.0 {
+        RULES_H.with(|h| h.set(used));
+        ui.s.needs_redraw = true;
+    }
     ui.end_scroll();
-    if let Some(i) = drop {
+
+    if let Some(i) = drop_idx {
         let mut list = f.excl.clone();
         list.remove(i);
         backup::set_excl(f.id, list);
         app.bk.stale();
     }
 
+    let by = r.bottom() - 52.0;
+    ui.c.line(x, by - 10.0, r.right() - 18.0, by - 10.0, LINE, 1.0);
     let ask = format!("bk-del{}", f.id);
-    if ui.button("bk-del", rect(x, r.bottom() - 52.0, 200.0, 40.0), "Tirar do backup", false) {
+    if ui.button_tone("bk-del", rect(x, by, 168.0, 38.0), "Tirar do backup", REC, true) {
         let (ask_t, ask_b) = if f.is_file {
             ("Tirar este arquivo do backup?", "O Prisma para de enviar o arquivo. O que já está no Drive fica lá, e nada muda no PC.")
         } else {
@@ -1061,73 +1253,122 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     }
 }
 
+fn add_pattern(app: &mut App, f: &Folder) {
+    match pattern(&app.bk.pattern, &f.excl) {
+        Ok(p) => {
+            let mut list = f.excl.clone();
+            list.push(p);
+            backup::set_excl(f.id, list);
+            app.bk.pattern.clear();
+            app.bk.stale();
+        }
+        Err(why) => app.toast.info(why),
+    }
+}
+
+fn reset_patterns(app: &mut App, f: &Folder) {
+    // O padrão volta só nos nomes: o que a árvore desmarcou fica.
+    let ticks = f.excl.iter().filter(|e| e.starts_with('\\')).cloned();
+    backup::set_excl(f.id, DEFAULT_EXCL.iter().map(|s| s.to_string()).chain(ticks).collect());
+    app.bk.stale();
+}
+
 fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     let st = app.bk.speedtest.clone().unwrap_or_default();
-    let left_w = ((b.w - 12.0) * 0.48).round().max(396.0);
-    let top_h = (b.h - 190.0).clamp(192.0, 232.0);
-    let compact = top_h < 222.0;
+    let left_w = ((b.w - 12.0) * 0.48).round().clamp(384.0, (b.w - 340.0).max(384.0));
+    let top_h = (b.h - 196.0).clamp(192.0, 236.0);
+    let compact = top_h < 218.0;
 
+    // Cartão 1: Conta do Google.
     let top = rect(b.x, b.y, left_w, top_h);
-    ui.card_hero(top);
-    let x = top.x + 20.0;
-    let w = top.w - 40.0;
+    if s.logged_in {
+        ui.card_on(top);
+    } else {
+        ui.card(top);
+    }
+    let x = top.x + 18.0;
+    let w = top.w - 36.0;
     let link_lbl = "Abrir Google Cloud Console";
-    let link_w = (measure(link_lbl, 12.5, Weight::Semibold, None).0 + 8.0).min(w * 0.62);
-    ui.title(rect(x, top.y + 12.0, w - link_w - 8.0, 20.0), "Conta do Google");
-    let link_r = rect(top.right() - 20.0 - link_w, top.y + 11.0, link_w, 22.0);
-    let link_hover = ui.is_hover(link_r);
-    ui.c.text_fit(link_r, link_lbl, 12.5, if link_hover { TEXT } else { ACCENT }, Align::Right, Weight::Semibold);
+    let link_w = (measure(link_lbl, 12.0, Weight::Semibold, None).0 + 22.0).min(w * 0.58);
+    ui.title(rect(x, top.y + 13.0, (w - link_w - 8.0).max(100.0), 22.0), "Conta do Google");
+    let link_r = rect(top.right() - 18.0 - link_w, top.y + 11.0, link_w, 26.0);
+    let link_hov = ui.is_hover(link_r);
+    ui.c.round(link_r, 7.0, if link_hov { CARD2 } else { BG });
+    ui.c.round_line(link_r, 7.0, if link_hov { ACCENT.alpha(0.55) } else { BORDER }, 1.0);
+    ui.c.text_fit(link_r.inset_xy(8.0, 0.0), link_lbl, 12.0, if link_hov { TEXT } else { ACCENT }, Align::Center, Weight::Semibold);
     ui.tip(link_r, "Crie um projeto → ative a Google Drive API → Tela de consentimento (Em produção + escopo drive.file) → ID do cliente OAuth (App para computador) → baixe o JSON.");
     if ui.hit_as("bk-console-link", link_r, link_lbl, crate::ui::a11y::Role::Button, None) {
         crate::report::open_url("https://console.cloud.google.com/apis/credentials");
     }
-    let (text, color) = if !s.has_client {
-        ("Falta importar o cliente do Google: o arquivo JSON do app para computador.", WARN)
+
+    let mut cy = top.y + if compact { 42.0 } else { 46.0 };
+    if !s.has_client {
+        ui.badge(x, cy, 22.0, "Falta importar o cliente OAuth JSON", WARN);
     } else if s.login_busy {
-        ("Esperando o login no navegador…", ACCENT)
+        ui.badge_dot(x, cy, 22.0, "Esperando o login no navegador…", ACCENT);
     } else if s.logged_in {
-        ("Conectada.", ACCENT)
+        ui.badge_dot(x, cy, 22.0, "Conectado", OK);
     } else {
-        ("Desconectada. Entre para o Prisma poder enviar.", TEXT2)
-    };
-    let text_y = top.y + if compact { 34.0 } else { 38.0 };
-    if s.logged_in && !s.login_busy && s.has_client {
-        ui.badge(x, text_y + 4.0, 22.0, "Conectado", OK);
-    } else {
-        ui.c.text_wrap(rect(x, text_y, w, 36.0), text, 13.5, color, Weight::Regular);
+        ui.badge(x, cy, 22.0, "Desconectada", MUTED);
     }
+    cy += 30.0;
+
     if let Some(e) = &s.login_error {
-        ui.c.text_fit(rect(x, text_y + 36.0, w, 18.0), e, 12.5, WARN, Align::Left, Weight::Regular);
+        let eh = Ui::banner_h(w, "", e).min(46.0);
+        ui.banner(rect(x, cy, w, eh), "", e, WARN);
+        cy += eh + 8.0;
     }
-    let by = text_y + if s.login_error.is_some() { 56.0 } else { 40.0 };
-    let b1 = (w * 0.41).floor().clamp(140.0, 190.0);
-    let b2 = (w * 0.25).floor().clamp(88.0, 140.0);
-    let b3 = (w - b1 - b2 - 16.0).min(140.0);
-    if ui.button("bk-client", rect(x, by, b1, 36.0), "Importar cliente", !s.has_client) {
+
+    let b1 = (w * 0.40).floor().clamp(128.0, 174.0);
+    let b2 = (w * 0.24).floor().clamp(84.0, 124.0);
+    let b3 = (w - b1 - b2 - 16.0).clamp(108.0, 146.0);
+    let imp_r = rect(x, cy, b1, 34.0);
+    let imp_hit = if !s.has_client {
+        ui.button_prism("bk-client", imp_r, "Importar cliente", true)
+    } else {
+        ui.button("bk-client", imp_r, "Importar cliente", false)
+    };
+    if imp_hit {
         pick(app, PICK_CLIENT);
     }
-    if ui.button_ex("bk-login", rect(x + b1 + 8.0, by, b2, 36.0), "Entrar", s.has_client && !s.logged_in, s.has_client && !s.logged_in && !s.login_busy) {
+    let login_r = rect(x + b1 + 8.0, cy, b2, 34.0);
+    let login_on = s.has_client && !s.logged_in && !s.login_busy;
+    let login_hit = if s.has_client && !s.logged_in {
+        ui.button_prism("bk-login", login_r, "Entrar", login_on)
+    } else {
+        ui.button_ex("bk-login", login_r, "Entrar", false, login_on)
+    };
+    if login_hit {
         backup::login();
         app.bk.stale();
     }
-    if ui.button_ex("bk-logout", rect(x + b1 + b2 + 16.0, by, b3, 36.0), "Sair da conta", false, s.logged_in) {
+    if ui.button_tone("bk-logout", rect(x + b1 + b2 + 16.0, cy, b3, 34.0), "Sair da conta", REC, s.logged_in) {
         ui.ask("bk-logout-ask", "Sair da conta do Google?", "O backup para até você entrar de novo. O que está no Drive fica lá.");
     }
     if ui.answered("bk-logout-ask") {
         backup::logout();
         app.bk.stale();
     }
-    let foot_y = by + 40.0;
-    ui.c.text_wrap(rect(x, foot_y, w, (top.bottom() - foot_y - 6.0).max(24.0)), "O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup. Cada app precisa de um cliente OAuth próprio para abrir o login no navegador.", 11.5, MUTED, Weight::Regular);
+    let foot_y = cy + 42.0;
+    if top.bottom() - foot_y >= 20.0 {
+        ui.c.text_wrap(
+            rect(x, foot_y, w, (top.bottom() - foot_y - 6.0).max(20.0)),
+            "O Prisma só enxerga no Drive os arquivos que ele mesmo enviou, na pasta Prisma Backup. Cada app precisa de um cliente OAuth próprio para abrir o login no navegador.",
+            11.5,
+            MUTED,
+            Weight::Regular,
+        );
+    }
 
-    let adv = rect(b.x, top.bottom() + 12.0, left_w, (b.bottom() - top.bottom() - 12.0).max(146.0));
+    // Cartão 2: Avançado.
+    let adv = rect(b.x, top.bottom() + 12.0, left_w, (b.bottom() - top.bottom() - 12.0).max(148.0));
     ui.card(adv);
     let tight = adv.h < 176.0;
-    ui.title(rect(x, adv.y + if tight { 10.0 } else { 12.0 }, w, 20.0), "Avançado");
-    let col2 = (w * 0.52).round().max(184.0);
-    let row1_ly = adv.y + if tight { 32.0 } else { 38.0 };
-    let row1_cy = adv.y + if tight { 50.0 } else { 58.0 };
-    let ctrl_h = if tight { 30.0 } else { 34.0 };
+    ui.title(rect(x, adv.y + if tight { 10.0 } else { 14.0 }, w, 20.0), "Avançado");
+    let col2 = (w * 0.52).round().max(176.0);
+    let row1_ly = adv.y + if tight { 34.0 } else { 40.0 };
+    let row1_cy = adv.y + if tight { 52.0 } else { 60.0 };
+    let ctrl_h = if tight { 30.0 } else { 32.0 };
     ui.label(rect(x, row1_ly, col2 - 8.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
     let mut threads = s.threads as u32;
     if ui.stepper("bk-threads", rect(x, row1_cy, 120.0, ctrl_h), &mut threads, (1, 16), 1, "") {
@@ -1144,25 +1385,26 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     }
     ui.tip(chunk_r, "Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.");
 
-    let row2_ly = adv.y + if tight { 88.0 } else { 102.0 };
-    let row2_cy = adv.y + if tight { 108.0 } else { 122.0 };
-    ui.label(rect(x, row2_ly, w, 18.0), "Limite de envio", MUTED);
+    let row2_ly = adv.y + if tight { 88.0 } else { 104.0 };
+    let row2_cy = adv.y + if tight { 108.0 } else { 124.0 };
+    ui.label(rect(x, row2_ly, w, 18.0), "Limite de envio (0 = ilimitado)", MUTED);
     let mut rate = s.rate_limit_mb;
     let rate_max = rate.max(500);
-    let rate_r = rect(x, row2_cy, 150.0, ctrl_h);
+    let rate_r = rect(x, row2_cy, 148.0, ctrl_h);
     if ui.stepper("bk-rate", rate_r, &mut rate, (0, rate_max), 1, " MB/s") {
         backup::set_rate_limit_mb(rate);
         app.bk.stale();
     }
     ui.tip(rate_r, "Limita a taxa total de upload do backup em MB/s (0 = ilimitado).");
-    ui.c.text_fit(rect(x + 162.0, row2_cy, w - 162.0, ctrl_h), "0 = ilimitado", 12.0, MUTED, Align::Left, Weight::Regular);
+    let rate_note = if s.rate_limit_mb == 0 { "Ilimitado" } else { "Aplicado no envio normal" };
+    ui.c.text_fit(rect(x + 158.0, row2_cy, (w - 158.0).max(40.0), ctrl_h), rate_note, 12.0, MUTED, Align::Left, Weight::Regular);
 
+    // Cartão 3 (coluna direita): Teste de velocidade de upload.
     let sp = rect(b.x + left_w + 12.0, b.y, b.w - left_w - 12.0, b.h);
     ui.card(sp);
-    let rx = sp.x + 20.0;
-    let rw = sp.w - 40.0;
-    let mut y = sp.y + 16.0;
-    ui.c.text_fit(rect(rx, y, rw - 178.0, 28.0), "Teste de velocidade de upload", 15.0, TEXT, Align::Left, Weight::Semibold);
+    let rx = sp.x + 18.0;
+    let rw = sp.w - 36.0;
+    let mut y = sp.y + 14.0;
     let btn_label = if st.cancelling {
         "Cancelando…"
     } else if st.running {
@@ -1170,8 +1412,17 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     } else {
         "Testar velocidade"
     };
-    let btn_r = rect(sp.right() - 190.0, sp.y + 12.0, 170.0, 36.0);
-    if ui.button_ex("bk-speed-go", btn_r, btn_label, !st.running, s.logged_in && !st.cancelling) {
+    let btn_w = (measure(btn_label, 13.5, Weight::Semibold, None).0 + 28.0).clamp(142.0, 178.0);
+    ui.c.text_fit(rect(rx, y, (rw - btn_w - 10.0).max(100.0), 30.0), "Teste de velocidade de upload", 15.0, TEXT, Align::Left, Weight::Semibold);
+    let btn_r = rect(sp.right() - 18.0 - btn_w, sp.y + 12.0, btn_w, 34.0);
+    let speed_hit = if st.running {
+        ui.button_tone("bk-speed-go", btn_r, btn_label, WARN, s.logged_in && !st.cancelling)
+    } else if s.logged_in {
+        ui.button_prism("bk-speed-go", btn_r, btn_label, !st.cancelling)
+    } else {
+        ui.button_ex("bk-speed-go", btn_r, btn_label, false, false)
+    };
+    if speed_hit {
         if st.running {
             backup::cancel_speed_test();
         } else {
@@ -1183,57 +1434,60 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
         ui.tip(btn_r, "Entre na conta do Google antes de testar.");
     }
     y += 40.0;
-    let sub_h = if rw < 460.0 { 48.0 } else { 36.0 };
-    ui.c.text_wrap(rect(rx, y, rw, sub_h), "Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive.", 12.5, MUTED, Weight::Regular);
-    y += sub_h + 4.0;
-    if s.rate_limit_mb > 0 {
-        ui.c.text_fit(rect(rx, y, rw, 18.0), "O limite de envio não se aplica durante o teste.", 12.0, MUTED, Align::Left, Weight::Regular);
-        y += 22.0;
-    }
+
+    let sub = if s.rate_limit_mb > 0 {
+        "Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive. O limite de envio não se aplica durante o teste."
+    } else {
+        "Envia zeros em memória para achar a melhor combinação de arquivos e tamanho de pedaço, sem gravar no disco nem deixar arquivos no Drive."
+    };
+    let sub_h = measure(sub, 12.5, Weight::Regular, Some(rw.max(120.0))).1.ceil().max(24.0);
+    ui.c.text_wrap(rect(rx, y, rw, sub_h + 2.0), sub, 12.5, MUTED, Weight::Regular);
+    y += sub_h + 10.0;
+
     if let Some(err) = &st.error {
-        ui.c.text_fit(rect(rx, y, rw, 20.0), err, 13.0, WARN, Align::Left, Weight::Regular);
-        y += 24.0;
+        let eh = Ui::banner_h(rw, "", err);
+        ui.banner(rect(rx, y, rw, eh), "", err, WARN);
+        y += eh + 10.0;
     }
+
     if st.running {
         let info = if st.total_steps > 0 && st.step > 0 {
             format!("Testando {} de {}: {} arquivos · {} MB · {}", st.step, st.total_steps, st.current_threads, st.current_chunk_mb, fmt_rate(st.live_bps as u64))
         } else {
-            "Medindo a conexão…".into()
+            tr("Medindo a conexão…").into_owned()
         };
-        ui.c.text_fit(rect(rx, y, rw, 20.0), &info, 13.0, TEXT, Align::Left, Weight::Semibold);
-        let bar = rect(rx, y + 26.0, rw, 8.0);
-        ui.c.round(bar, 4.0, BG);
-        ui.c.round_line(bar, 4.0, BORDER, 1.0);
-        if st.total_steps > 0 {
-            let k = (st.step as f32 / st.total_steps as f32).clamp(0.05, 1.0);
-            let fw = ((bar.w - 2.0) * k).max(0.0);
-            if fw > 1.0 {
-                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
-            }
-        }
+        ui.c.text_fit_raw(rect(rx, y, rw, 20.0), &info, 13.0, TEXT, Align::Left, Weight::Semibold);
+        let frac = if st.total_steps > 0 {
+            (st.step as f32 / st.total_steps as f32).clamp(0.05, 1.0)
+        } else {
+            0.08
+        };
+        ui.progress_bar(rect(rx, y + 25.0, rw, 8.0), frac, ACCENT);
         y += 42.0;
     }
+
     if let Some(rec) = st.recommendation {
-        let band = rect(rx, y, rw, 52.0);
+        let band = rect(rx, y, rw, 54.0);
         ui.card_hero(band);
-        let msg = format!("Recomendado: {} arquivos · {} MB ({})", rec.threads, rec.chunk_mb, fmt_rate(rec.bps as u64));
-        ui.c.text_wrap(rect(band.x + 12.0, band.y + 8.0, band.w - 196.0, 38.0), &msg, 13.0, TEXT, Weight::Semibold);
-        if ui.button("bk-speed-apply", rect(band.right() - 176.0, band.y + 9.0, 164.0, 34.0), "Aplicar recomendação", true) {
+        let apply_w = (measure("Aplicar recomendação", 13.5, Weight::Semibold, None).0 + 26.0).clamp(158.0, 196.0);
+        let msg = tr(&format!("Recomendado: {} arquivos · {} MB ({})", rec.threads, rec.chunk_mb, fmt_rate(rec.bps as u64))).into_owned();
+        ui.c.text_wrap_raw(rect(band.x + 14.0, band.y + 8.0, (band.w - apply_w - 28.0).max(80.0), 38.0), &msg, 12.5, TEXT, Weight::Semibold);
+        if ui.button_tone("bk-speed-apply", rect(band.right() - apply_w - 10.0, band.y + 10.0, apply_w, 34.0), "Aplicar recomendação", OK, true) {
             backup::set_threads(rec.threads);
             backup::set_chunk_mb(rec.chunk_mb);
             app.bk.stale();
             app.toast.info("Configuração recomendada aplicada");
         }
-        y += 62.0;
+        y += 64.0;
     }
+
     if !st.results.is_empty() {
         let list = rect(sp.x + 12.0, y, sp.w - 24.0, (sp.bottom() - y - 10.0).max(0.0));
-        ui.begin_rows("bk-speed-rows", list, st.results.len() as f32 * 28.0);
+        ui.begin_rows("bk-speed-rows", list, st.results.len() as f32 * 30.0);
         for (i, r) in st.results.iter().enumerate() {
-            let row = rect(list.x, list.y + i as f32 * 28.0, list.w, 26.0);
+            let row = rect(list.x + 6.0, list.y + i as f32 * 30.0, (list.w - 12.0).max(80.0), 28.0);
             let is_rec = st.recommendation.is_some_and(|rec| rec.threads == r.threads && rec.chunk_mb == r.chunk_mb);
             let left_txt = tr(&format!("{} arquivos · {} MB", r.threads, r.chunk_mb)).into_owned();
-            ui.c.text_raw(rect(row.x + 6.0, row.y, list.w - 196.0, row.h), &left_txt, 12.5, if is_rec { TEXT } else { TEXT2 }, Align::Left, if is_rec { Weight::Semibold } else { Weight::Regular });
             let right_txt = if r.errors > 0 {
                 format!("{} · {}", fmt_rate(r.bps as u64), tr(&format!("{} erros", r.errors)))
             } else if is_rec {
@@ -1242,24 +1496,42 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
                 fmt_rate(r.bps as u64)
             };
             let color = if r.errors > 0 { WARN } else if is_rec { OK } else { TEXT2 };
-            ui.c.text_raw(rect(row.right() - 186.0, row.y, 180.0, row.h), &right_txt, 12.5, color, Align::Right, if is_rec { Weight::Semibold } else { Weight::Regular });
+            ui.kv_row(row, &left_txt, &right_txt, color);
         }
         ui.end_scroll();
     }
 }
 
-/// Rodapé: o que o motor está fazendo, a velocidade, os erros e o Pausar.
+/// Rodapé: o que o motor está fazendo, a velocidade, os erros, barra tonal e o Pausar.
 fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     let p = &s.progress;
-    ui.card_hero(r);
+    if p.paused {
+        ui.card(r);
+        ui.c.round_line(r, 12.0, WARN.alpha(0.45), 1.0);
+    } else if p.running {
+        ui.card_on(r);
+    } else {
+        ui.card(r);
+    }
+
     let x = r.x + 16.0;
-    let w = r.w - 32.0 - 150.0;
-    if ui.button("bk-pause", rect(r.right() - 146.0, r.y + 12.0, 130.0, 36.0), if p.paused { "Continuar" } else { "Pausar" }, p.paused) {
+    let w = r.w - 32.0;
+    let pause_w = 118.0;
+    let pause_r = rect(r.right() - 16.0 - pause_w, r.y + 10.0, pause_w, 32.0);
+    let pause_hit = if p.paused {
+        ui.button_tone("bk-pause", pause_r, "Continuar", OK, true)
+    } else {
+        ui.button("bk-pause", pause_r, "Pausar", false)
+    };
+    if pause_hit {
         backup::pause(!p.paused);
         app.bk.stale();
     }
+
     let (st_lbl, st_col) = if p.paused {
         ("Pausado", WARN)
+    } else if p.running && p.files_total == 0 {
+        ("Conferindo", ACCENT)
     } else if p.running {
         ("Enviando", ACCENT)
     } else if p.problem.is_some() || !p.errors.is_empty() {
@@ -1269,7 +1541,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     } else {
         ("Pronto", OK)
     };
-    let bw = ui.badge(x, r.y + 9.0, 22.0, st_lbl, st_col);
+    let bw = ui.badge_dot(x, r.y + 14.0, 22.0, st_lbl, st_col);
     let head = if p.paused {
         tr("Pausado").into_owned()
     } else if p.running && p.files_total > 0 {
@@ -1282,7 +1554,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
             None => tr("Em espera.").into_owned(),
         }
     };
-    ui.c.text_fit_raw(rect(x + bw + 8.0, r.y + 10.0, (w - bw - 8.0).max(80.0), 20.0), &head, 14.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit_raw(rect(x + bw + 10.0, r.y + 14.0, (w - pause_w - bw - 20.0).max(80.0), 22.0), &head, 13.5, TEXT, Align::Left, Weight::Semibold);
 
     let mut line = Vec::new();
     if p.running && p.bytes_total > 0 {
@@ -1297,46 +1569,43 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     if s.rate_limit_mb > 0 {
         line.push(tr(&format!("Limite: {} MB/s", s.rate_limit_mb)).into_owned());
     }
-    let errors = match p.errors.len() {
-        0 => None,
-        1 => Some(tr("1 erro").into_owned()),
-        n => Some(tr(&format!("{n} erros")).into_owned()),
-    };
-    // O que impediu a rodada vem antes dos números; os erros de arquivo vão no fim, com a lista na dica.
-    let (text, color) = if let Some(why) = &p.problem {
-        (tr(why).into_owned(), WARN)
-    } else if let (Some(n), Some((path, why))) = (&errors, p.errors.first()) {
-        line.push(format!("{n}: {path} — {}", tr(why)));
-        (line.join(" · "), WARN)
+    let detail_s = if line.is_empty() {
+        tr("Nenhuma transferência ativa.").into_owned()
     } else {
-        (line.join(" · "), TEXT2)
+        line.join(" · ")
     };
-    // Abaixo do botão, na largura toda: a frase de erro não cabe ao lado dele.
-    let lr = rect(x, r.y + 52.0, r.w - 32.0, 20.0);
-    ui.c.text_raw(lr, &text, 13.0, color, Align::Left, Weight::Regular);
-    if !p.errors.is_empty() {
-        let mut tip: Vec<String> = p.errors.iter().take(12).map(|(path, why)| format!("{path} — {}", tr(why))).collect();
-        if p.errors.len() > 12 {
-            tip.push(tr(&format!("e mais {}", p.errors.len() - 12)).into_owned());
+    let err_s = if let Some(why) = &p.problem {
+        Some(tr(why).into_owned())
+    } else if let Some((path, why)) = p.errors.first() {
+        let cnt = if p.errors.len() == 1 { tr("1 erro").into_owned() } else { tr(&format!("{} erros", p.errors.len())).into_owned() };
+        Some(format!("{cnt}: {path} — {}", tr(why)))
+    } else {
+        None
+    };
+
+    let lr = rect(x, r.y + 46.0, w, 19.0);
+    if let Some(err) = err_s {
+        let ew = (measure_raw(&err, 12.0, Weight::Regular) + 8.0).min(w * 0.55);
+        ui.c.text_raw(rect(lr.x, lr.y, (w - ew - 12.0).max(80.0), lr.h), &detail_s, 12.0, TEXT2, Align::Left, Weight::Regular);
+        let er = rect(lr.right() - ew, lr.y, ew, lr.h);
+        ui.c.text_raw(er, &err, 12.0, WARN, Align::Right, Weight::Regular);
+        if !p.errors.is_empty() {
+            let mut tip: Vec<String> = p.errors.iter().take(12).map(|(path, why)| format!("{path} — {}", tr(why))).collect();
+            if p.errors.len() > 12 {
+                tip.push(tr(&format!("e mais {}", p.errors.len() - 12)).into_owned());
+            }
+            ui.tip(er, &tip.join("\n"));
         }
-        ui.tip(lr, &tip.join("\n"));
+    } else {
+        ui.c.text_raw(lr, &detail_s, 12.0, TEXT2, Align::Left, Weight::Regular);
     }
 
-    let bar = rect(x, r.y + 76.0, r.w - 32.0, 8.0);
-    ui.c.round(bar, 4.0, BG);
-    ui.c.round_line(bar, 4.0, BORDER, 1.0);
-    if p.running && p.bytes_total > 0 {
-        let k = (p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0) as f32;
-        let fw = ((bar.w - 2.0) * k).max(0.0);
-        if fw > 1.0 {
-            let rad = 3.0f32.min(fw / 2.0);
-            if p.paused {
-                ui.c.round(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, WARN);
-            } else {
-                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
-            }
-        }
-    }
+    let frac = if p.running && p.bytes_total > 0 {
+        (p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    ui.progress_bar(rect(x, r.y + 72.0, w, 8.0), frac, if p.paused { WARN } else { ACCENT });
 }
 
 /// Foto de teste (`--test-page=backup`, `backup-rules`, `backup-account`, `backup-speedtest`,
@@ -1463,7 +1732,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
         "backup-sim-empty" => Some(Removal { id: 1, rules: Some(Rules { del_local: true, ..Rules::default() }), rx: None, sim: Some(Sim::default()) }),
         _ => None,
     };
-    d.purge = (page == "backup-purge").then(|| Purge { id: 1, rels: Vec::new(), files: 1_284, bytes: 3_400_000_000, asked: false });
+    d.purge = (page == "backup-purge").then(|| Purge { id: 1, rels: Vec::new(), files: 1_284, bytes: 3_400_000_000 });
     d.test = true;
 }
 

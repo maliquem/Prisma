@@ -10,9 +10,9 @@ use crate::backup::drivefs::{self, DfsFolder, DfsReport, DfsStatus};
 use crate::i18n::tr;
 use crate::paste::size_text;
 
-const ROW: f32 = 30.0;
-const ROW_SUB: f32 = 46.0;
-const FOLD_H: f32 = 62.0;
+const ROW: f32 = 34.0;
+const ROW_SUB: f32 = 52.0;
+const FOLD_H: f32 = 66.0;
 
 const FILTERS: [&str; 4] = ["Todos", "Na nuvem", "Pendente / Só no PC", "Só na nuvem"];
 
@@ -94,9 +94,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         } else {
             ("Nenhuma pasta de Computadores -> Meu computador configurada no app do Google Drive.", MUTED)
         };
-        ui.c.text_wrap(rect(x, a.y + 48.0, w, 56.0), msg, 14.0, color, Weight::Regular);
+        let bh = Ui::banner_h(w.min(640.0), "", msg);
+        ui.banner(rect(x, a.y + 50.0, w.min(640.0), bh), "", msg, if color == WARN { WARN } else { ACCENT });
         let busy = d.rx.is_some();
-        if ui.button_ex("bk-dfs-reload0", rect(x, a.y + 114.0, 160.0, 38.0), if busy { "Atualizando…" } else { "Atualizar" }, false, !busy) {
+        if ui.button_ex("bk-dfs-reload0", rect(x, a.y + 62.0 + bh, 152.0, 36.0), if busy { "Atualizando…" } else { "Atualizar" }, false, !busy) {
             d.refresh();
             ui.s.needs_redraw = true;
         }
@@ -107,7 +108,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         d.sel = rep.folders.first().map_or(0, |f| f.id);
     }
 
-    let lw = 260.0;
+    let lw = (a.w * 0.27).clamp(236.0, 274.0);
     folder_list(ui, d, &rep.folders, rect(a.x, a.y, lw, a.h));
     let r = rect(a.x + lw + 12.0, a.y, a.w - lw - 12.0, a.h);
     ui.card(r);
@@ -118,11 +119,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
 fn folder_list(ui: &mut Ui, d: &mut State, folders: &[DfsFolder], l: Rect) {
     ui.card(l);
-    let list = rect(l.x + 8.0, l.y + 8.0, l.w - 16.0, l.h - 68.0);
+    ui.c.text_fit(rect(l.x + 14.0, l.y + 10.0, l.w - 28.0, 20.0), "Google Drive para computador", 12.0, MUTED, Align::Left, Weight::Semibold);
+
+    let list = rect(l.x + 8.0, l.y + 34.0, l.w - 16.0, (l.h - 34.0 - 58.0).max(40.0));
     ui.begin_scroll("bk-dfs-folders", list, folders.len() as f32 * FOLD_H);
     for (i, f) in folders.iter().enumerate() {
         let r = rect(list.x, list.y + i as f32 * FOLD_H, list.w, FOLD_H - 4.0);
-        if d.sel == f.id {
+        let sel = d.sel == f.id;
+        if sel {
             ui.c.round(r, 8.0, CARD2);
             ui.c.round_line(r, 8.0, ACCENT.alpha(0.38), 1.0);
             ui.c.round(rect(r.x + 2.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
@@ -136,113 +140,125 @@ fn folder_list(ui: &mut Ui, d: &mut State, folders: &[DfsFolder], l: Rect) {
             ui.reset_scroll("bk-dfs-subs");
             ui.reset_scroll("bk-dfs-items");
         }
-        ui.c.text_raw(rect(r.x + 12.0, r.y + 6.0, r.w - 24.0, 20.0), &f.name, 14.0, TEXT, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 6.0, r.w - 24.0, 20.0), &f.name, 13.5, TEXT, Align::Left, if sel { Weight::Semibold } else { Weight::Regular });
         let pct = fmt_pct(f.pct());
         let (note, color) = if f.absent {
             (tr("Pasta ou disco ausente").into_owned(), WARN)
         } else if f.pending_files > 0 {
             (format!("{pct} · {}", tr(&format!("Pendentes: {}", f.pending_files))), ACCENT)
         } else {
-            (format!("{pct} · {}", tr("Na nuvem")), TEXT2)
+            (format!("{pct} · {}", tr("Na nuvem")), OK)
         };
-        ui.c.text_raw(rect(r.x + 12.0, r.y + 26.0, r.w - 24.0, 18.0), &note, 12.0, color, Align::Left, Weight::Regular);
-        let bar = rect(r.x + 12.0, r.y + 47.0, r.w - 24.0, 5.0);
-        ui.c.round(bar, 2.5, BG);
-        if !f.absent {
-            let k = (f.pct() / 100.0).clamp(0.0, 1.0);
-            if k > 0.0 {
-                let fw = (bar.w * k).max(4.0).min(bar.w);
-                ui.c.round_grad_h(rect(bar.x, bar.y, fw, bar.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
-            }
-        }
+        ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 27.0, r.w - 24.0, 17.0), &note, 11.5, color, Align::Left, Weight::Regular);
+        let frac = if f.absent { 0.0 } else { (f.pct() / 100.0).clamp(0.0, 1.0) };
+        let bar_col = if f.absent { WARN } else if f.pending_files == 0 && frac >= 0.999 { OK } else { ACCENT };
+        ui.progress_bar(rect(r.x + 12.0, r.y + 49.0, r.w - 24.0, 5.0), frac, bar_col);
         ui.tip(r, &f.root.display().to_string());
     }
     ui.end_scroll();
+
+    ui.c.line(l.x + 12.0, l.bottom() - 52.0, l.right() - 12.0, l.bottom() - 52.0, LINE, 1.0);
     let busy = d.rx.is_some();
-    if ui.button_ex("bk-dfs-reload", rect(l.x + 12.0, l.bottom() - 52.0, l.w - 24.0, 40.0), if busy { "Atualizando…" } else { "Atualizar" }, false, !busy) {
+    if ui.button_ex("bk-dfs-reload", rect(l.x + 12.0, l.bottom() - 44.0, l.w - 24.0, 34.0), if busy { "Atualizando…" } else { "Atualizar" }, false, !busy) {
         d.refresh();
         ui.s.needs_redraw = true;
     }
 }
 
 fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
-    let x = r.x + 16.0;
-    let w = r.w - 32.0;
-    let path_r = rect(x, r.y + 14.0, w - 180.0, 22.0);
-    let path_s = f.root.display().to_string();
-    ui.c.text_raw(path_r, &path_s, 13.0, TEXT2, Align::Left, Weight::Regular);
-    ui.tip(path_r, &path_s);
+    let x = r.x + 18.0;
+    let w = r.w - 36.0;
 
-    let (badge, bcolor) = if f.absent {
-        ("Pasta ou disco ausente".to_string(), WARN)
+    let (badge_txt, badge_col) = if f.absent {
+        (tr("Pasta ou disco ausente").into_owned(), WARN)
     } else {
-        (format!("{} na nuvem", fmt_pct(f.pct())), ACCENT)
+        let col = if f.pending_files == 0 && f.pct() >= 99.9 { OK } else { ACCENT };
+        (tr(&format!("{} na nuvem", fmt_pct(f.pct()))).into_owned(), col)
     };
-    ui.c.text_fit(rect(r.right() - 186.0, r.y + 14.0, 170.0, 22.0), &badge, 14.0, bcolor, Align::Right, Weight::Semibold);
+    let bw = (measure_raw(&badge_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    let path_r = rect(x, r.y + 14.0, (w - bw - 12.0).max(100.0), 22.0);
+    let path_s = f.root.display().to_string();
+    ui.c.text_raw(path_r, &path_s, 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.tip(path_r, &path_s);
+    ui.badge_raw(x + w - bw, r.y + 14.0, 22.0, &badge_txt, badge_col);
 
     let summary = if f.absent {
-        format!("{} arquivos só na nuvem ({})", f.cloud_only_files, size_text(f.cloud_only_bytes))
+        tr(&format!("{} arquivos só na nuvem ({})", f.cloud_only_files, size_text(f.cloud_only_bytes))).into_owned()
     } else {
-        format!(
+        tr(&format!(
             "{} de {} arquivos · {} de {}",
             f.synced_files,
             f.total_local_files(),
             size_text(f.synced_bytes),
             size_text(f.total_local_bytes())
-        )
+        ))
+        .into_owned()
     };
-    ui.c.text_fit(rect(x, r.y + 38.0, w, 18.0), &summary, 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_fit_raw(rect(x, r.y + 40.0, w, 18.0), &summary, 12.5, TEXT2, Align::Left, Weight::Regular);
 
-    let bar = rect(x, r.y + 60.0, w, 8.0);
-    ui.c.round(bar, 4.0, BG);
-    ui.c.round_line(bar, 4.0, BORDER, 1.0);
-    if !f.absent {
-        let k = (f.pct() / 100.0).clamp(0.0, 1.0);
-        if k > 0.0 {
-            let fw = ((bar.w - 2.0) * k).max(4.0).min(bar.w - 2.0);
-            ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
-        }
-    }
+    let frac = if f.absent { 0.0 } else { (f.pct() / 100.0).clamp(0.0, 1.0) };
+    ui.progress_bar(rect(x, r.y + 62.0, w, 8.0), frac, badge_col);
 
-    let mut top = r.y + 74.0;
+    let mut top = r.y + 78.0;
     if !f.absent && f.skipped.total() > 0 {
-        let sr = rect(x, top, w, 20.0);
+        let sr = rect(x, top, w, 19.0);
         ui.c.text_raw(sr, &skipped_text(f.skipped), 12.0, MUTED, Align::Left, Weight::Regular);
         ui.tip(sr, &skipped_tip(f.skipped));
         top += 24.0;
     }
 
+    // 4 pílulas de filtro (`ui.pill_chip_raw`), com tamanho em bytes quando couber e sempre na dica.
     let total_files = f.total_local_files() + f.cloud_only_files;
     let total_bytes = f.total_local_bytes() + f.cloud_only_bytes;
-    let cards = [
-        (total_files, total_bytes),
-        (f.synced_files, f.synced_bytes),
-        (f.pending_files, f.pending_bytes),
-        (f.cloud_only_files, f.cloud_only_bytes),
+    let stats = [
+        (total_files, total_bytes, ACCENT),
+        (f.synced_files, f.synced_bytes, OK),
+        (f.pending_files, f.pending_bytes, ACCENT),
+        (f.cloud_only_files, f.cloud_only_bytes, VIOLET),
     ];
-    let tw = ((w - 3.0 * 8.0) / 4.0).floor();
-    for (i, (label, (count, bytes))) in FILTERS.iter().zip(cards).enumerate() {
-        let t = rect(x + i as f32 * (tw + 8.0), top, tw, 76.0);
-        let on = d.filter == i;
-        let hov = ui.is_hover(t);
-        let tc = [TEXT, OK, ACCENT, VIOLET][i];
-        ui.c.round(t, 10.0, if on || hov { CARD2 } else { BG });
-        ui.c.round_line(t, 10.0, if on { tc.alpha(0.65) } else if hov { BORDER2 } else { BORDER }, 1.0);
-        ui.c.text_raw(rect(t.x, t.y + 6.0, t.w, 22.0), &count.to_string(), 17.0, if count > 0 { tc } else { TEXT }, Align::Center, Weight::Semibold);
-        ui.c.text_wrap_center(rect(t.x + 4.0, t.y + 28.0, t.w - 8.0, 28.0), label, 11.5, if on { TEXT } else { MUTED }, Weight::Regular);
-        ui.c.text_raw(rect(t.x + 4.0, t.y + 56.0, t.w - 8.0, 16.0), &size_text(bytes), 11.0, MUTED, Align::Center, Weight::Regular);
-        if ui.hit(&format!("bk-dfsc{i}"), t) {
+    let wide_labels: Vec<String> = FILTERS
+        .iter()
+        .zip(stats)
+        .map(|(lbl, (cnt, sz, _))| format!("{} ({cnt} · {})", tr(lbl), size_text(sz)))
+        .collect();
+    let wide_total: f32 = wide_labels.iter().map(|l| Ui::pill_chip_raw_w(l) + 6.0).sum::<f32>() - 6.0;
+    let show_bytes = wide_total <= w;
+
+    let mut cx = x;
+    let mut cy = top;
+    for (i, ((lbl, (cnt, _, col)), wide_lbl)) in FILTERS.iter().zip(stats).zip(&wide_labels).enumerate() {
+        let text = if show_bytes {
+            wide_lbl.clone()
+        } else {
+            format!("{} ({cnt})", tr(lbl))
+        };
+        let cw = Ui::pill_chip_raw_w(&text);
+        if cx > x && cx + cw > x + w {
+            cx = x;
+            cy += 34.0;
+        }
+        let cr = rect(cx, cy, cw.min(w), 28.0);
+        if ui.pill_chip_raw(&format!("bk-dfsc{i}"), cr, &text, d.filter == i, col) {
             d.filter = i;
             ui.reset_scroll("bk-dfs-subs");
             ui.reset_scroll("bk-dfs-items");
         }
+        ui.tip(cr, wide_lbl);
+        cx += cw + 6.0;
     }
+    top = cy + 38.0;
 
+    // Alternância Subpastas <-> Arquivos + busca.
     let seg_w = Ui::segment_width(&["Subpastas", "Arquivos"]);
-    ui.segment("bk-dfs-view", x, top + 86.0, 34.0, &["Subpastas", "Arquivos"], &mut d.view);
-    ui.search("bk-dfs-search", rect(x + seg_w + 12.0, top + 86.0, (w - seg_w - 12.0).max(120.0), 34.0), &mut d.search, "Procurar arquivo ou subpasta");
+    ui.segment("bk-dfs-view", x + 3.0, top + 2.0, 32.0, &["Subpastas", "Arquivos"], &mut d.view);
+    ui.search(
+        "bk-dfs-search",
+        rect(x + seg_w + 16.0, top, (w - seg_w - 16.0).max(120.0), 34.0),
+        &mut d.search,
+        "Procurar arquivo ou subpasta…",
+    );
 
-    let list = rect(r.x + 8.0, top + 130.0, r.w - 16.0, r.bottom() - top - 138.0);
+    let list = rect(r.x + 10.0, top + 44.0, r.w - 20.0, (r.bottom() - top - 52.0).max(40.0));
     let root_label = tr("(Arquivos na raiz)");
     if d.cache_key.0 != d.gen || d.cache_key.1 != d.sel || d.cache_key.2 != d.filter || d.cache_key.3 != d.view || d.cache_key.4 != d.search {
         let q = d.search.to_lowercase();
@@ -284,7 +300,7 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
 
     if d.view == 0 {
         if d.idx.is_empty() {
-            ui.c.text_wrap(rect(x, list.y + 6.0, w, 40.0), "Nenhuma subpasta neste filtro.", 14.0, MUTED, Weight::Regular);
+            ui.c.text_wrap(rect(x, list.y + 8.0, w, 40.0), "Nenhuma subpasta neste filtro.", 13.5, MUTED, Weight::Regular);
             return;
         }
         ui.begin_rows("bk-dfs-subs", list, d.idx.len() as f32 * ROW_SUB);
@@ -294,12 +310,14 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
         for (n, &idx) in d.idx.iter().enumerate().skip(first).take(shown) {
             let s = &f.subfolders[idx];
             let row = rect(list.x, list.y + n as f32 * ROW_SUB, list.w, ROW_SUB - 4.0);
-            if ui.is_hover(row) {
-                ui.c.round(row, 6.0, CARD2);
-            }
+            let hov = ui.is_hover(row);
+            ui.c.round(row, 8.0, if hov { CARD2 } else { BG.alpha(0.45) });
+            ui.c.round_line(row, 8.0, if hov { BORDER2 } else { BORDER.alpha(0.55) }, 1.0);
+
             let title = if s.name.is_empty() { root_label.as_ref() } else { s.name.as_str() };
-            let name_w = (row.w - 224.0).max(80.0);
-            ui.c.text_raw(rect(row.x + 10.0, row.y + 4.0, name_w, 20.0), title, 13.0, TEXT, Align::Left, Weight::Regular);
+            let meter_w = 186.0;
+            let name_w = (row.w - meter_w - 32.0).max(80.0);
+            ui.c.text_fit_raw(rect(row.x + 12.0, row.y + 6.0, name_w, 19.0), title, 13.0, TEXT, Align::Left, Weight::Semibold);
             let files_txt = tr(&format!("{} de {} arquivos", s.synced_files, s.total_local_files())).into_owned();
             let pend_txt = if s.pending_files == 1 {
                 tr("1 pendente").into_owned()
@@ -312,16 +330,14 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
                 tr(&format!("{} só na nuvem", s.cloud_only_files)).into_owned()
             };
             let sub_info = format!("{files_txt} · {pend_txt} · {cloud_txt}");
-            ui.c.text_raw(rect(row.x + 10.0, row.y + 23.0, name_w, 16.0), &sub_info, 11.5, MUTED, Align::Left, Weight::Regular);
-            ui.c.text_raw(rect(row.right() - 210.0, row.y + 4.0, 96.0, 20.0), &size_text(s.total_local_bytes()), 12.0, TEXT2, Align::Right, Weight::Regular);
+            ui.c.text_raw(rect(row.x + 12.0, row.y + 26.0, name_w, 16.0), &sub_info, 11.5, MUTED, Align::Left, Weight::Regular);
+
+            let mx = row.right() - meter_w - 12.0;
+            ui.c.text_fit_raw(rect(mx, row.y + 6.0, 108.0, 18.0), &size_text(s.total_local_bytes()), 11.5, TEXT2, Align::Left, Weight::Regular);
             let p = s.pct();
-            ui.c.text_raw(rect(row.right() - 106.0, row.y + 4.0, 96.0, 20.0), &fmt_pct(p), 12.5, if s.pending_files == 0 { OK } else { TEXT }, Align::Right, Weight::Semibold);
-            let sbar = rect(row.right() - 196.0, row.y + 29.0, 186.0, 5.0);
-            ui.c.round(sbar, 2.5, BG);
-            if p > 0.0 {
-                let fw = (sbar.w * (p / 100.0)).max(4.0).min(sbar.w);
-                ui.c.round_grad_h(rect(sbar.x, sbar.y, fw, sbar.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
-            }
+            ui.c.text_fit_raw(rect(mx + 110.0, row.y + 6.0, meter_w - 110.0, 18.0), &fmt_pct(p), 12.0, if s.pending_files == 0 { OK } else { TEXT }, Align::Right, Weight::Semibold);
+            ui.progress_bar(rect(mx, row.y + 31.0, meter_w, 5.0), (p / 100.0).clamp(0.0, 1.0), if s.pending_files == 0 { OK } else { ACCENT });
+
             if ui.hit(&format!("bk-dfs-sub{n}"), row) {
                 clicked_sub = Some(if s.name.is_empty() { String::new() } else { format!("{}\\", s.name) });
             }
@@ -336,7 +352,7 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
         }
     } else {
         if d.idx.is_empty() {
-            ui.c.text_wrap(rect(x, list.y + 6.0, w, 40.0), "Nenhum arquivo aqui.", 14.0, MUTED, Weight::Regular);
+            ui.c.text_wrap(rect(x, list.y + 8.0, w, 40.0), "Nenhum arquivo aqui.", 13.5, MUTED, Weight::Regular);
             return;
         }
         ui.begin_rows("bk-dfs-items", list, d.idx.len() as f32 * ROW);
@@ -346,17 +362,19 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
             let it = &f.items[idx];
             let row = rect(list.x, list.y + n as f32 * ROW, list.w, ROW - 2.0);
             if ui.is_hover(row) {
-                ui.c.round(row, 6.0, CARD2);
+                ui.c.round(row, 7.0, CARD2);
+                ui.c.round_line(row, 7.0, BORDER2.alpha(0.55), 1.0);
             }
-            let name_w = row.w - 8.0 - 90.0 - 130.0 - 8.0;
-            ui.c.text_raw(rect(row.x + 8.0, row.y, name_w, row.h), &it.rel, 13.0, TEXT, Align::Left, Weight::Regular);
-            ui.c.text_raw(rect(row.x + 8.0 + name_w, row.y, 90.0, row.h), &size_text(it.size), 12.0, TEXT2, Align::Right, Weight::Regular);
             let (label, color) = match it.status {
-                DfsStatus::Synced => ("Na nuvem", MUTED),
+                DfsStatus::Synced => ("Na nuvem", OK),
                 DfsStatus::Pending => ("Pendente", ACCENT),
                 DfsStatus::CloudOnly => ("Só na nuvem", WARN),
             };
-            ui.c.text_fit(rect(row.right() - 126.0, row.y, 120.0, row.h), label, 12.0, color, Align::Right, Weight::Regular);
+            let pw = (measure(label, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            let name_w = (row.w - 10.0 - 86.0 - pw - 22.0).max(80.0);
+            ui.c.text_raw(rect(row.x + 10.0, row.y, name_w, row.h), &it.rel, 13.0, TEXT, Align::Left, Weight::Regular);
+            ui.c.text_raw(rect(row.x + 10.0 + name_w, row.y, 86.0, row.h), &size_text(it.size), 12.0, TEXT2, Align::Right, Weight::Regular);
+            ui.badge(row.right() - pw - 8.0, row.y + (row.h - 20.0) / 2.0, 20.0, label, color);
             ui.tip(row, &it.rel);
         }
         ui.end_scroll();
