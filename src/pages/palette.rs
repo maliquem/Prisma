@@ -49,7 +49,7 @@ fn page_keywords(p: Page) -> &'static str {
         Page::Games => "framepacing engine unreal ue4 ue5 unity dxvk gplasync boot.config engine.ini placebo cpusets perfil",
         Page::Nvidia => "vrr lfc oled flicker vrrFrameSplitBehavior shader cache drs gsync",
         Page::Diag => "stutter dpc mpo hpet useplatformclock dynamic lighting aspm shader cache",
-        Page::Energy => "prisma jogo prisma repouso epp boost core parking",
+        Page::Energy => "prisma jogo prisma repouso epp boost core parking x3d s0ix",
         Page::Volume => "equalizador eq apo 7.1 canal audio",
         Page::Shaders => "crt scanline slangp retroarch filtro",
         _ => "",
@@ -235,6 +235,14 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
                 app.palette.sel = (app.palette.sel + 1) % list.len();
                 ui.s.needs_redraw = true;
             }
+            0x24 if !list.is_empty() => {
+                app.palette.sel = 0;
+                ui.s.needs_redraw = true;
+            }
+            0x23 if !list.is_empty() => {
+                app.palette.sel = list.len() - 1;
+                ui.s.needs_redraw = true;
+            }
             0x0D => {
                 if let Some(e) = list.get(app.palette.sel) {
                     chosen = Some(e.target.clone());
@@ -245,22 +253,25 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
         }
     }
 
-    const ROW_H: f32 = 46.0;
+    const ROW_H: f32 = 48.0;
     let w = 600.0f32.min(ui.s.view_w - 48.0);
     let max_rows = (((ui.s.view_h - 48.0 - 102.0) / ROW_H).floor() as usize).clamp(3, 7);
     let list_h = max_rows as f32 * ROW_H;
     let h = 14.0 + 40.0 + 10.0 + list_h + 38.0;
     let b = ui.sheet(w, h);
+    // Superfície obsidiana limpa do modal.
+    ui.c.round(b.inset(1.0), 13.0, rgb(0x141923));
+
     // Fecha ao clicar fora do modal.
     if ui.s.released && !just && !b.contains(ui.s.mx, ui.s.my) {
         close = true;
     }
 
-    // Faixa tonal sutil no topo do modal.
+    // Faixa tonal azul sutil no topo do modal (sem arco-íris).
     ui.c.round_grad_h(
-        rect(b.x + 14.0, b.y + 1.0, b.w - 28.0, 2.0),
+        rect(b.x + 16.0, b.y + 1.0, b.w - 32.0, 2.0),
         1.0,
-        &[(0.0, ACCENT_DEEP.alpha(0.25)), (0.5, ACCENT.alpha(0.75)), (1.0, ACCENT_DEEP.alpha(0.25))],
+        &[(0.0, ACCENT_DEEP.alpha(0.20)), (0.5, ACCENT.alpha(0.78)), (1.0, ACCENT_DEEP.alpha(0.20))],
     );
 
     let sr = rect(b.x + 14.0, b.y + 14.0, b.w - 28.0, 40.0);
@@ -271,16 +282,20 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
     }
     app.palette.query = q;
 
+    // Rodapé: dicas de teclado à esquerda + contagem de itens à direita.
     let hint_y = b.bottom() - 28.0;
     ui.c.line(b.x + 12.0, hint_y - 6.0, b.right() - 12.0, hint_y - 6.0, LINE, 1.0);
-    ui.c.text(
-        rect(b.x + 16.0, hint_y, b.w - 32.0, 22.0),
+    let count_lbl = format!("{} {}", list.len(), crate::i18n::tr(if list.len() == 1 { "item" } else { "itens" }));
+    let count_w = measure_raw(&count_lbl, 12.0, Weight::Regular).max(46.0);
+    ui.c.text_fit(
+        rect(b.x + 16.0, hint_y, (b.w - 36.0 - count_w).max(120.0), 22.0),
         "↑↓ navegar · Enter abrir · Esc fechar",
         12.0,
         MUTED,
         Align::Left,
         Weight::Regular,
     );
+    ui.c.text_raw(rect(b.right() - 16.0 - count_w, hint_y, count_w + 2.0, 22.0), &count_lbl, 12.0, MUTED, Align::Right, Weight::Regular);
 
     let view = rect(b.x + 10.0, sr.bottom() + 10.0, b.w - 24.0, list_h);
     if list.is_empty() {
@@ -303,15 +318,24 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
             if active {
                 ui.c.round(r, 9.0, CARD);
                 ui.c.round_line(r, 9.0, ACCENT.alpha(0.45), 1.0);
+                ui.c.round(rect(r.x + 1.0, r.y + 8.0, 2.5, r.h - 16.0), 1.25, ACCENT);
             } else if hover {
                 ui.c.round(r, 9.0, CARD.alpha(0.75));
+                ui.c.round_line(r, 9.0, BORDER.alpha(0.6), 1.0);
             }
-            ui.c.icon(r.x + 12.0, r.y + (r.h - 18.0) / 2.0, 18.0, e.icon, if active { ACCENT } else { TEXT2 });
+
+            let ib = rect(r.x + 11.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0);
+            ui.c.round(ib, 7.0, if active { ACCENT.alpha(0.14) } else { BG });
+            ui.c.round_line(ib, 7.0, if active { ACCENT.alpha(0.32) } else { BORDER }, 1.0);
+            ui.c.icon(ib.x + 6.0, ib.y + 6.0, 16.0, e.icon, if active { ACCENT } else { TEXT2 });
+
             let tag_t = crate::i18n::tr(e.tag);
             let tag_w = (measure_raw(&tag_t, 11.5, Weight::Semibold) + 18.0).max(28.0);
-            let tw = (r.w - 42.0 - tag_w - 18.0).max(40.0);
-            ui.c.text_fit(rect(r.x + 40.0, r.y + 4.0, tw, 19.0), e.title, 13.5, if active { WHITE } else { TEXT }, Align::Left, Weight::Semibold);
-            ui.c.text_fit(rect(r.x + 40.0, r.y + 22.0, tw, 16.0), e.sub, 11.5, MUTED, Align::Left, Weight::Regular);
+            let tx = ib.right() + 10.0;
+            let tw = (r.right() - tag_w - 18.0 - tx).max(40.0);
+            ui.c.text_fit(rect(tx, r.y + 4.0, tw, 19.0), e.title, 13.5, if active { WHITE } else { TEXT }, Align::Left, Weight::Semibold);
+            ui.c.text_fit(rect(tx, r.y + 23.0, tw, 16.0), e.sub, 11.5, MUTED, Align::Left, Weight::Regular);
+
             let tag_color = match e.tag {
                 "Hub" => ACCENT,
                 "Ação" => OK,
@@ -356,6 +380,7 @@ mod tests {
         let folded = filter_entries(all.clone(), "otimiz");
         assert!(folded.iter().any(|e| matches!(e.target, Target::Optimize)));
         assert!(filter_entries(all.clone(), "dxvk").iter().any(|e| matches!(e.target, Target::Page(Page::Games))));
+        assert!(filter_entries(all.clone(), "x3d").iter().any(|e| matches!(e.target, Target::Page(Page::Energy))));
         assert!(filter_entries(all, "stutter").iter().any(|e| matches!(e.target, Target::Page(Page::Meter))));
     }
 }
