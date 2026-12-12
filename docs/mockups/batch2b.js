@@ -2848,6 +2848,7 @@ window.PRISMA_BATCH2B = (() => {
     return [
       {
         id: 'cv',
+        ico: 'CV',
         name: "Castlevania Belmont's Curse",
         exe: "Castlevania Belmont's Curse.exe",
         api: 'DX11',
@@ -2867,6 +2868,7 @@ window.PRISMA_BATCH2B = (() => {
       },
       {
         id: 'ct',
+        ico: 'CT',
         name: 'Chrono Trigger',
         exe: 'Chrono Trigger.exe',
         api: 'DX9',
@@ -2885,7 +2887,141 @@ window.PRISMA_BATCH2B = (() => {
         params: { glow: 0.25 },
       },
       {
+        id: 'bof4',
+        ico: 'B4',
+        name: 'Breath of Fire IV',
+        exe: 'bof4_recomp.exe',
+        api: 'Vulkan',
+        on: true,
+        running: false,
+        antiCheat: false,
+        inject: true,
+        input: '240',
+        record: true,
+        fsAuto: true,
+        fallback: '',
+        passes: [
+          { name: 'crt-royale', rel: 'crt\\crt-royale.slangp', file: 'crt-royale.slangp', on: true },
+          { name: 'ntsc-adaptive', rel: 'ntsc\\ntsc-adaptive.slangp', file: 'ntsc-adaptive.slangp', on: true },
+        ],
+        params: {},
+      },
+      {
+        id: 'hk',
+        ico: 'HK',
+        name: 'Hollow Knight: Silksong',
+        exe: 'Silksong.exe',
+        api: 'DX11',
+        on: true,
+        running: false,
+        antiCheat: false,
+        inject: true,
+        input: 'full',
+        record: true,
+        fsAuto: true,
+        fallback: '',
+        passes: [
+          { name: 'adaptive-sharpen', rel: 'sharpen\\adaptive-sharpen.slang', file: 'adaptive-sharpen.slang', on: true },
+        ],
+        params: { CURVE_HEIGHT: 1.25 },
+      },
+      {
+        id: 'ff6',
+        ico: 'FF',
+        name: 'Final Fantasy VI Pixel Remaster',
+        exe: 'FINAL FANTASY VI.exe',
+        api: 'DX11',
+        on: true,
+        running: false,
+        antiCheat: false,
+        inject: true,
+        input: '240',
+        record: true,
+        fsAuto: true,
+        fallback: '',
+        passes: [
+          { name: 'crt-easymode', rel: 'crt\\crt-easymode.slangp', file: 'crt-easymode.slangp', on: true },
+        ],
+        params: {},
+      },
+      {
+        id: 'sos',
+        ico: 'SS',
+        name: 'Sea of Stars',
+        exe: 'SeaOfStars.exe',
+        api: 'DX11',
+        on: true,
+        running: false,
+        antiCheat: false,
+        inject: false,
+        input: '480',
+        record: false,
+        fsAuto: true,
+        fallback: '',
+        passes: [
+          { name: 'crt-geom', rel: 'crt\\crt-geom.slangp', file: 'crt-geom.slangp', on: true },
+        ],
+        params: {},
+      },
+      {
+        id: 're2',
+        ico: 'R2',
+        name: 'Resident Evil 2 (1998)',
+        exe: 'bio2.exe',
+        api: 'DX9',
+        on: true,
+        running: false,
+        antiCheat: false,
+        inject: false,
+        input: '240',
+        record: true,
+        fsAuto: true,
+        fallback: '',
+        passes: [
+          { name: 'crt-lottes', rel: 'crt\\crt-lottes.slangp', file: 'crt-lottes.slangp', on: true },
+          { name: 'vhs', rel: 'vhs\\vhs.slangp', file: 'vhs.slangp', on: true },
+        ],
+        params: {},
+      },
+      {
+        id: 'sh',
+        ico: 'SH',
+        name: 'Shadow Hearts',
+        exe: 'shadowhearts_recomp.exe',
+        api: 'DX12',
+        on: false,
+        running: false,
+        antiCheat: false,
+        inject: true,
+        input: '480',
+        record: true,
+        fsAuto: true,
+        fallback: '',
+        passes: [
+          { name: 'crt-guest-advanced', rel: 'crt\\crt-guest-advanced.slangp', file: 'crt-guest-advanced.slangp', on: true },
+        ],
+        params: {},
+      },
+      {
+        id: 'sh2',
+        ico: 'S2',
+        name: 'Silent Hill 2',
+        exe: 'SHProto-Win64-Shipping.exe',
+        api: 'DX12',
+        on: false,
+        running: false,
+        antiCheat: false,
+        inject: false,
+        input: 'auto',
+        record: true,
+        fsAuto: true,
+        fallback: '',
+        passes: [],
+        params: {},
+      },
+      {
         id: 'val',
+        ico: 'VL',
         name: 'VALORANT',
         exe: 'VALORANT-Win64-Shipping.exe',
         api: 'DX11',
@@ -2902,26 +3038,13 @@ window.PRISMA_BATCH2B = (() => {
         ],
         params: {},
       },
-      {
-        id: 'sh2',
-        name: 'Silent Hill 2',
-        exe: 'SHProto-Win64-Shipping.exe',
-        api: 'DX12',
-        on: false,
-        running: false,
-        antiCheat: false,
-        inject: false,
-        input: 'auto',
-        record: true,
-        fsAuto: true,
-        fallback: '',
-        passes: [],
-        params: {},
-      },
     ];
   }
 
   const shdState = {
+    tab: 0, // 0 = Perfis de jogos, 1 = Editor, 2 = Biblioteca & Atalhos
+    gameQuery: '',
+    gameFilter: 'all', // 'all' | 'on' | 'inject' | 'overlay' | 'ac'
     emptyMode: false,
     profiles: shdInitialProfiles(),
     sel: 0,
@@ -2959,9 +3082,26 @@ window.PRISMA_BATCH2B = (() => {
     rustFile: 'src/pages/shaders.rs',
     states: [
       {
-        id: 'live-inject',
-        label: 'Aplicando agora · Injeção',
+        id: 'profiles-list',
+        label: 'Perfis de jogos (com busca)',
         apply: () => {
+          shdState.tab = 0;
+          shdState.emptyMode = false;
+          shdState.gameQuery = '';
+          shdState.gameFilter = 'all';
+          shdState.sel = 0;
+          shdState.libInstalled = true;
+          shdState.libDownloading = false;
+          shdState.injReady = true;
+          shdState.browseOpen = false;
+          shdState.testMenuOpen = false;
+        },
+      },
+      {
+        id: 'editor-live',
+        label: 'Editor · Cadeia & Parâmetros',
+        apply: () => {
+          shdState.tab = 1;
           shdState.emptyMode = false;
           shdState.sel = 0;
           shdState.passIdx = 0;
@@ -2976,9 +3116,10 @@ window.PRISMA_BATCH2B = (() => {
         },
       },
       {
-        id: 'overlay-warns',
-        label: 'Por cima · Avisos HDR/Tela cheia',
+        id: 'editor-warns',
+        label: 'Editor · Avisos HDR/Tela cheia',
         apply: () => {
+          shdState.tab = 1;
           shdState.emptyMode = false;
           shdState.sel = 1;
           shdState.passIdx = 0;
@@ -2992,11 +3133,12 @@ window.PRISMA_BATCH2B = (() => {
         },
       },
       {
-        id: 'anticheat',
-        label: 'Anti-cheat bloqueado',
+        id: 'editor-anticheat',
+        label: 'Editor · Jogo com anti-cheat',
         apply: () => {
+          shdState.tab = 1;
           shdState.emptyMode = false;
-          shdState.sel = 2;
+          shdState.sel = 9;
           shdState.passIdx = 0;
           shdState.hdrMonitor = false;
           shdState.browseOpen = false;
@@ -3005,11 +3147,29 @@ window.PRISMA_BATCH2B = (() => {
         },
       },
       {
-        id: 'browse',
-        label: 'Navegador de presets (.slangp)',
+        id: 'lib-keys',
+        label: 'Biblioteca & Atalhos',
         apply: () => {
+          shdState.tab = 2;
+          shdState.emptyMode = false;
+          shdState.libInstalled = false;
+          shdState.libDownloading = true;
+          shdState.libProgress = 65;
+          shdState.injReady = false;
+          shdState.injDownloading = false;
+          shdState.hkConflict = false;
+          shdState.browseOpen = false;
+        },
+      },
+      {
+        id: 'browse',
+        label: 'Modal · Navegador de presets',
+        apply: () => {
+          shdState.tab = 1;
           shdState.emptyMode = false;
           shdState.sel = 0;
+          shdState.libInstalled = true;
+          shdState.libDownloading = false;
           shdState.browseOpen = true;
           shdState.browseReplace = true;
           shdState.browseDir = 'crt';
@@ -3017,48 +3177,25 @@ window.PRISMA_BATCH2B = (() => {
           shdState.browseQuery = '';
         },
       },
-      {
-        id: 'downloading',
-        label: 'Baixando biblioteca + Injeção',
-        apply: () => {
-          shdState.emptyMode = false;
-          shdState.sel = 0;
-          shdState.libInstalled = false;
-          shdState.libDownloading = true;
-          shdState.libProgress = 65;
-          shdState.injReady = false;
-          shdState.injDownloading = false;
-          shdState.browseOpen = false;
-          shdState.hdrMonitor = false;
-        },
-      },
-      {
-        id: 'empty',
-        label: 'Sem jogos configurados',
-        apply: () => {
-          shdState.emptyMode = true;
-          shdState.browseOpen = false;
-          shdState.libInstalled = false;
-          shdState.libDownloading = false;
-        },
-      },
     ],
     audit: [
-      'Biblioteca de shaders: estado (<code>Instalada: N presets</code> / <code>Baixando…</code> com barra de progresso / <code>Não baixada</code>), botão <code>Baixar</code> / <code>Atualizar</code>, caminho <code>shaders\\lib</code> e botão <code>Abrir pasta</code>',
-      'Lista de jogos / perfis: botão <code>Adicionar</code>, switch <code>Ligado</code> por jogo, <code>.exe · N passes</code>, badges de estado (<code>Aplicando agora</code> verde / <code>Ligado</code> azul / <code>Anti-cheat</code> âmbar / <code>Desligado</code>), modo (<code>Injeção</code> violeta vs <code>Por cima</code>) e contagem <code>N passes</code>',
-      'Cadeia de passes: diagrama ao vivo <code>Imagem do jogo → passe 1 → passe 2 → Tela</code>, botão <code>Testar com imagem</code> (menu com <code>Cena 2D (320×240)</code>, <code>Barras de cor e grade</code> e <code>Abrir imagem ou captura…</code>), <code>Adicionar passe</code>, <code>Carregar preset</code> (.slangp) e cada passe com número <code>1..N</code>, badge <code>Ativo</code>/<code>Desligado</code>, <code>▲</code>/<code>▼</code> reordenar, checkbox ligar/desligar passe e <code>✕</code> remover',
-      'Seção <code>Como aplicar</code>: seletor segmentado <code>Por cima</code> vs <code>Injeção</code> (bloqueado em anti-cheat, com faixa de download <code>Baixar o modo Injeção</code> quando faltam arquivos), <code>Resolução de entrada</code> (<code>Automática</code>, <code>Original</code>, <code>240/480/720 linhas</code>, <code>÷2/÷3/÷4</code>), switch <code>Gravar e transmitir com o shader</code> e avisos reais (Anti-cheat, Tela cheia exclusiva + botão <code>Ligar Fullscreenizer</code>, fallback da Injeção, Monitor em HDR)',
-      'Rodapé de salvamento: <code>Descartar</code>, <code>Salvar como preset</code> (campo inline <code>Nome do preset</code> + <code>Cancelar</code> + <code>Salvar</code>) e <code>Salvar perfil</code> (botão primário azul)',
-      'Cartão <code>Parâmetros</code>: sliders ao vivo com destaque âmbar nos alterados, mínimo/padrão/máximo, reset individual (botão ↺ / botão direito), busca <code>Buscar parâmetro</code>, filtro <code>Só os alterados</code> e <code>Restaurar padrão</code>',
-      'Cartão <code>Atalhos</code>: os 4 atalhos reais (<code>Liga / desliga</code>, <code>Menu no jogo</code>, <code>Próximo perfil</code>, <code>Comparar (segurar)</code>) + navegador modal de presets com pastas, busca e <code>Importar preset…</code>',
+      'Estrutura em 3 abas internas limpas (<code>Perfis de jogos (N)</code>, <code>Editor · &lt;Jogo&gt;</code>, <code>Biblioteca &amp; Atalhos</code>) para escalar facilmente com dezenas de jogos sem poluir o editor',
+      'Aba <code>Perfis de jogos</code>: busca em tempo real por nome, <code>.exe</code> ou preset, filtros rápidos (<code>Todos</code>, <code>Ligados</code>, <code>Injeção</code>, <code>Por cima</code>, <code>Anti-cheat</code>), botão <code>+ Adicionar jogo</code>, lista rolável com ícone, <code>.exe</code>, badges de estado (<code>Aplicando agora</code> verde / <code>Ligado</code> azul / <code>Anti-cheat</code> âmbar / <code>Desligado</code>), modo (<code>Injeção</code> violeta vs <code>Por cima</code>), contagem <code>N passes</code>, switch <code>Ligado</code> inline e botão <code>Editar perfil →</code>',
+      'Aba <code>Editor</code>: faixa superior do jogo selecionado com switch <code>Ligado</code>, badges ao vivo e botão <code>← Trocar jogo</code> para voltar à busca de perfis',
+      'Cadeia de passes: diagrama ao vivo <code>Imagem do jogo → passe 1 → passe 2 → Tela</code>, botão <code>Testar com imagem</code> (menu com <code>Cena 2D (320×240)</code>, <code>Barras de cor e grade</code> e <code>Abrir imagem ou captura…</code>), <code>+ Passe</code>, <code>Carregar preset</code> (.slangp) e cada passe com número <code>1..N</code>, badge <code>Ativo</code>/<code>Desligado</code>, <code>▲</code>/<code>▼</code> reordenar, checkbox ligar/desligar passe e <code>✕</code> remover',
+      'Seção <code>Como aplicar</code>: seletor segmentado <code>Por cima</code> vs <code>Injeção</code> (bloqueado em anti-cheat, com faixa <code>Baixar o modo Injeção</code> quando ausente), <code>Resolução de entrada</code> (<code>Automática</code>, <code>Original</code>, <code>240/480/720 linhas</code>, <code>÷2/÷3/÷4</code>), switch <code>Gravar e transmitir com o shader</code>, avisos reais (Anti-cheat, Tela cheia exclusiva + botão <code>Ligar Fullscreenizer</code>, Monitor em HDR) e rodapé (<code>Descartar</code>, <code>Salvar como preset</code> inline, <code>Salvar perfil</code>)',
+      'Cartão <code>Parâmetros</code>: sliders ao vivo com destaque âmbar nos alterados, mínimo/padrão/máximo, reset individual (<code>↺</code>), busca <code>Buscar parâmetro</code>, filtro <code>Só os alterados</code> e <code>Restaurar padrão</code>',
+      'Aba <code>Biblioteca &amp; Atalhos</code>: estado da biblioteca (<code>Instalada</code> / <code>Baixando…</code> com barra de progresso / <code>Não baixada</code>), <code>Baixar</code>/<code>Atualizar</code>, <code>Abrir pasta</code>, módulo <code>Modo Injeção</code>, os 4 atalhos reais (<code>Liga / desliga</code>, <code>Menu no jogo</code>, <code>Próximo perfil</code>, <code>Comparar (segurar)</code>) e modal completo do navegador de presets com pastas, busca e <code>Importar preset…</code>',
     ],
     render() {
       const profiles = shdState.emptyMode ? [] : shdState.profiles;
+      if (shdState.sel >= profiles.length) shdState.sel = Math.max(0, profiles.length - 1);
       const cur = profiles[shdState.sel] || null;
       if (cur && shdState.passIdx >= cur.passes.length) {
         shdState.passIdx = Math.max(0, cur.passes.length - 1);
       }
 
+      const runningGame = profiles.find((p) => p.running && !p.antiCheat);
       const libStatus = shdState.libDownloading
         ? `Baixando de github.com/libretro/slang-shaders: 34 MB (${shdState.libProgress}%)`
         : shdState.libInstalled
@@ -3126,311 +3263,468 @@ window.PRISMA_BATCH2B = (() => {
           })()
         : '';
 
-      const gamesStripHtml = `
-        <div class="card" style="padding:13px 16px;display:flex;flex-direction:column;gap:10px;">
-          <div class="card-head" style="margin-bottom:0;">
-            <div>
-              <h2 class="card-title">Perfis de jogos</h2>
-              <div class="card-sub">Selecione um jogo para editar passes, modo e parâmetros em tempo real</div>
+      let bodyHtml = '';
+
+      // --- ABA 0: PERFIS DE JOGOS (ESCALÁVEL COM PESQUISA + FILTROS) ---
+      if (shdState.tab === 0) {
+        const gq = shdState.gameQuery.trim().toLowerCase();
+        const cntOn = profiles.filter((p) => p.on && !p.antiCheat).length;
+        const cntInj = profiles.filter((p) => !p.antiCheat && p.inject).length;
+        const cntOvl = profiles.filter((p) => !p.antiCheat && !p.inject).length;
+        const cntAc = profiles.filter((p) => p.antiCheat).length;
+
+        const filtered = profiles
+          .map((p, idx) => ({ p, idx }))
+          .filter(({ p }) => {
+            if (shdState.gameFilter === 'on' && !(p.on && !p.antiCheat)) return false;
+            if (shdState.gameFilter === 'inject' && (p.antiCheat || !p.inject)) return false;
+            if (shdState.gameFilter === 'overlay' && (p.antiCheat || p.inject)) return false;
+            if (shdState.gameFilter === 'ac' && !p.antiCheat) return false;
+            if (gq) {
+              const hay = `${p.name} ${p.exe} ${p.api} ${p.passes.map((x) => x.name).join(' ')}`.toLowerCase();
+              if (!hay.includes(gq)) return false;
+            }
+            return true;
+          });
+
+        const filters = [
+          ['all', `Todos (${profiles.length})`],
+          ['on', `Ligados (${cntOn})`],
+          ['inject', `Injeção (${cntInj})`],
+          ['overlay', `Por cima (${cntOvl})`],
+          ['ac', `Anti-cheat (${cntAc})`],
+        ];
+
+        bodyHtml = `
+          <div class="card pane-scroll" style="flex:1;min-height:360px;display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div class="search-box" style="flex:1;min-width:240px;">
+                <span style="color:var(--muted);">⌕</span>
+                <input id="shd-game-q" type="text" value="${esc(shdState.gameQuery)}" placeholder="Buscar jogo, .exe ou preset (ex.: crt, chrono, vulkan)…">
+              </div>
             </div>
-            <button class="btn sm primary" id="shd-add-game">+ Adicionar jogo</button>
-          </div>
-          ${profiles.length === 0
-            ? '<div style="font-size:13px;color:var(--muted);padding:6px 2px;">Nenhum jogo ainda. Use Adicionar e escolha o .exe; depois baixe a biblioteca e adicione um passe.</div>'
-            : `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:10px;">
-                ${profiles.map((p, idx) => {
-                  const sel = idx === shdState.sel;
-                  const activePasses = p.passes.filter((x) => x.on).length;
-                  const stTag = p.antiCheat
-                    ? ['Anti-cheat', 'warn']
-                    : p.running
-                    ? ['Aplicando agora', 'ok']
-                    : p.on
-                    ? ['Ligado', 'cyan']
-                    : ['Desligado', ''];
-                  const modeTag = !p.antiCheat
-                    ? (p.inject ? ['Injeção', 'violet'] : ['Por cima', ''])
-                    : null;
-                  return `
-                    <div data-shd-game="${idx}" style="cursor:pointer;padding:11px 12px;border-radius:10px;background:${sel ? 'linear-gradient(135deg, rgba(114, 198, 255, 0.12), rgba(23, 27, 35, 0.96))' : 'var(--bg)'};border:1px solid ${sel ? 'var(--accent-bd)' : 'var(--border)'};display:flex;flex-direction:column;gap:8px;">
-                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                        <div style="min-width:0;">
-                          <div style="font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(p.name)}</div>
-                          <div style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(p.exe)}</div>
-                        </div>
-                        <span class="switch ${p.on && !p.antiCheat ? 'on' : ''}" data-shd-on="${idx}" title="Ligar/desligar shader deste jogo"></span>
-                      </div>
-                      <div style="display:flex;gap:5px;flex-wrap:wrap;">
-                        <span class="badge ${stTag[1]}" style="height:20px;font-size:11px;">${stTag[1] === 'ok' ? '<span class="dot"></span>' : ''}${stTag[0]}</span>
-                        ${modeTag ? `<span class="badge ${modeTag[1]}" style="height:20px;font-size:11px;">${modeTag[0]}</span>` : ''}
-                        ${!p.antiCheat ? `<span class="badge violet" style="height:20px;font-size:11px;">${activePasses} ${activePasses === 1 ? 'passe' : 'passes'}</span>` : ''}
-                      </div>
-                    </div>
-                  `;
-                }).join('')}
-              </div>`}
-        </div>
-      `;
 
-      let workspaceHtml = '';
-      if (cur) {
-        const activeNames = cur.passes.filter((x) => x.on).map((x) => x.name);
-        const flowText = `Imagem do jogo → ${activeNames.length ? activeNames.join(' → ') : 'nada'} → Tela`;
-        const canInject = !cur.antiCheat;
-        const curPass = cur.passes[shdState.passIdx] || null;
-        const allPassParams = curPass ? shdParamsFor(curPass.file) : [];
-        const pq = shdState.paramQuery.trim().toLowerCase();
-        const shownParams = allPassParams.filter((m) => {
-          if (shdState.onlyChanged && cur.params[m.name] === undefined) return false;
-          if (pq && !m.name.toLowerCase().includes(pq) && !m.desc.toLowerCase().includes(pq)) return false;
-          return true;
-        });
-
-        workspaceHtml = `
-          <div class="grid-2" style="align-items:stretch;">
-            <div class="card" style="display:flex;flex-direction:column;gap:12px;">
-              <div class="card-head" style="margin-bottom:0;flex-wrap:wrap;">
-                <div>
-                  <h2 class="card-title">Cadeia de passes · ${esc(cur.name)}</h2>
-                  <div class="card-sub" style="margin-top:2px;">${esc(flowText)}</div>
-                </div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;position:relative;">
-                  <button class="btn sm" id="shd-test-btn">Testar com imagem ▾</button>
-                  <button class="btn sm" id="shd-add-pass">+ Passe</button>
-                  <button class="btn sm" id="shd-load-preset">Carregar preset</button>
-                  ${shdState.testMenuOpen ? `
-                    <div style="position:absolute;top:34px;left:0;z-index:20;width:210px;background:var(--card2);border:1px solid var(--border2);border-radius:9px;padding:5px;box-shadow:0 12px 28px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:2px;">
-                      <button class="btn sm" data-shd-prev="Cena 2D (320×240)" style="justify-content:flex-start;border:0;background:transparent;">Cena 2D (320×240)</button>
-                      <button class="btn sm" data-shd-prev="Barras de cor e grade" style="justify-content:flex-start;border:0;background:transparent;">Barras de cor e grade</button>
-                      <button class="btn sm" data-shd-prev="Abrir imagem ou captura…" style="justify-content:flex-start;border:0;background:transparent;">Abrir imagem ou captura…</button>
-                    </div>
-                  ` : ''}
-                </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--line);">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                ${filters.map(([k, lbl]) => `
+                  <button class="state-chip ${shdState.gameFilter === k ? 'active' : ''}" data-shd-gflt="${k}">${esc(lbl)}</button>
+                `).join('')}
               </div>
+              <span style="font-size:12px;color:var(--muted);">Mostrando ${filtered.length} de ${profiles.length} perfis</span>
+            </div>
 
-              <div style="display:flex;flex-direction:column;gap:6px;">
-                ${cur.passes.length === 0
-                  ? '<div style="padding:14px 12px;border-radius:9px;background:var(--bg);border:1px dashed var(--border);font-size:12.5px;color:var(--muted);">Nenhum passe. Use + Passe ou Carregar preset (.slangp).</div>'
-                  : cur.passes.map((ps, idx) => {
-                      const sel = idx === shdState.passIdx;
-                      const pCount = shdParamsFor(ps.file).length;
-                      return `
-                        <div data-shd-pass="${idx}" style="cursor:pointer;display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:9px;background:${sel ? 'var(--card2)' : 'var(--bg)'};border:1px solid ${sel ? (ps.on ? 'var(--violet-bd)' : 'var(--accent-bd)') : 'var(--border)'};">
-                          <span style="width:24px;height:24px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex:none;background:${ps.on ? 'var(--violet-bg)' : 'var(--line)'};color:${ps.on ? 'var(--violet)' : 'var(--muted)'};border:1px solid ${ps.on ? 'var(--violet-bd)' : 'var(--border)'};">${idx + 1}</span>
-                          <div style="flex:1;min-width:0;">
-                            <div style="display:flex;align-items:center;gap:6px;">
-                              <span style="font-size:13.5px;font-weight:600;color:${ps.on ? 'var(--text)' : 'var(--muted)'};">${esc(ps.name)}</span>
-                              ${!ps.on ? '<span class="badge" style="height:18px;font-size:10px;">Desligado</span>' : sel ? '<span class="badge violet" style="height:18px;font-size:10px;">Ativo</span>' : ''}
+            <div class="pane-body" style="display:flex;flex-direction:column;gap:6px;">
+              ${profiles.length === 0
+                ? `<div style="padding:28px 14px;text-align:center;color:var(--muted);display:flex;flex-direction:column;align-items:center;gap:10px;">
+                     <div style="font-size:13.5px;">Nenhum jogo configurado ainda. Escolha o .exe para criar o primeiro perfil de shader.</div>
+                     <button class="btn sm primary" id="shd-add-empty">+ Adicionar jogo</button>
+                   </div>`
+                : filtered.length === 0
+                ? `<div style="padding:24px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--muted);">
+                     <span>Nenhum perfil encontrado para «${esc(shdState.gameQuery || shdState.gameFilter)}».</span>
+                     <button class="btn sm" id="shd-clear-gflt">Limpar filtros</button>
+                   </div>`
+                : filtered.map(({ p, idx }) => {
+                    const sel = idx === shdState.sel;
+                    const activePasses = p.passes.filter((x) => x.on).length;
+                    const passSummary = p.passes.length
+                      ? p.passes.map((x) => x.name).join(' → ')
+                      : 'Sem passes configurados';
+                    const stTag = p.antiCheat
+                      ? ['Anti-cheat', 'warn']
+                      : p.running
+                      ? ['Aplicando agora', 'ok']
+                      : p.on
+                      ? ['Ligado', 'cyan']
+                      : ['Desligado', ''];
+                    const modeTag = !p.antiCheat
+                      ? (p.inject ? ['Injeção', 'violet'] : ['Por cima', ''])
+                      : null;
+
+                    return `
+                      <div data-shd-grow="${idx}" style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 13px;border-radius:10px;background:${sel ? 'linear-gradient(90deg, rgba(114, 198, 255, 0.11), rgba(23, 27, 35, 0.96))' : 'var(--bg)'};border:1px solid ${sel ? 'var(--accent-bd)' : 'var(--border)'};flex-wrap:wrap;">
+                        <div style="display:flex;align-items:center;gap:11px;min-width:220px;flex:1;">
+                          <span class="app-ico" style="${p.running ? 'color:var(--ok);background:var(--ok-bg);border-color:var(--ok-bd);' : p.antiCheat ? 'color:var(--warn);background:var(--warn-bg);border-color:var(--warn-bd);' : ''}">${esc(p.ico || 'JG')}</span>
+                          <div style="min-width:0;">
+                            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                              <span style="font-size:13.5px;font-weight:600;color:var(--text);">${esc(p.name)}</span>
+                              <span class="badge" style="height:18px;font-size:10px;padding:0 6px;">${esc(p.api)}</span>
                             </div>
-                            <div style="font-size:11px;color:var(--muted);">${esc(ps.rel)} · ${pCount} parâmetros</div>
-                          </div>
-                          <div style="display:flex;align-items:center;gap:4px;flex:none;">
-                            <button class="btn sm" data-shd-mv="${idx},-1" style="width:26px;height:26px;padding:0;" ${idx === 0 ? 'disabled' : ''}>▲</button>
-                            <button class="btn sm" data-shd-mv="${idx},1" style="width:26px;height:26px;padding:0;" ${idx === cur.passes.length - 1 ? 'disabled' : ''}>▼</button>
-                            <span class="chk ${ps.on ? 'on' : ''}" data-shd-ptog="${idx}" style="margin:0 3px;" title="Ligar ou desligar só este passe">${ps.on ? '✓' : ''}</span>
-                            <button class="btn sm" data-shd-prm="${idx}" style="width:26px;height:26px;padding:0;">✕</button>
+                            <div style="font-size:11.5px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                              ${esc(p.exe)} · ${esc(passSummary)}
+                            </div>
                           </div>
                         </div>
-                      `;
-                    }).join('')}
-              </div>
 
-              <div style="padding-top:10px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:10px;">
-                <div style="font-size:14px;font-weight:600;">Como aplicar</div>
-                <div class="kv-row" style="padding:2px 0;">
-                  <span class="kv-k">Modo</span>
-                  <div class="tabs" style="padding:2px;">
-                    <button class="tab-btn ${!cur.inject || !canInject ? 'active' : ''}" data-shd-mode="0" style="padding:5px 12px;font-size:12.5px;">Por cima</button>
-                    <button class="tab-btn ${cur.inject && canInject ? 'active' : ''}" data-shd-mode="1" style="padding:5px 12px;font-size:12.5px;${!canInject ? 'opacity:0.45;cursor:not-allowed;' : ''}" ${!canInject ? 'disabled title="Bloqueado: este jogo tem anti-cheat"' : ''}>Injeção</button>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                          <span class="badge ${stTag[1]}">${stTag[1] === 'ok' ? '<span class="dot"></span>' : ''}${stTag[0]}</span>
+                          ${modeTag ? `<span class="badge ${modeTag[1]}">${modeTag[0]}</span>` : ''}
+                          ${!p.antiCheat ? `<span class="badge violet">${activePasses} ${activePasses === 1 ? 'passe' : 'passes'}</span>` : ''}
+                          <span class="switch ${p.on && !p.antiCheat ? 'on' : ''}" data-shd-on="${idx}" title="Ligar/desligar shader deste jogo" style="margin:0 4px;"></span>
+                          <button class="btn sm ${sel ? 'primary' : ''}" data-shd-edit="${idx}">Editar perfil →</button>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+            </div>
+          </div>
+        `;
+      }
+
+      // --- ABA 1: EDITOR · CADEIA & PARÂMETROS ---
+      else if (shdState.tab === 1) {
+        if (!cur) {
+          bodyHtml = `
+            <div class="card" style="padding:28px 20px;text-align:center;color:var(--muted);display:flex;flex-direction:column;align-items:center;gap:12px;">
+              <div>Nenhum jogo selecionado. Adicione ou escolha um perfil na aba Perfis de jogos.</div>
+              <button class="btn primary" id="shd-back-games">Ir para Perfis de jogos</button>
+            </div>
+          `;
+        } else {
+          const activePasses = cur.passes.filter((x) => x.on).length;
+          const activeNames = cur.passes.filter((x) => x.on).map((x) => x.name);
+          const flowText = `Imagem do jogo → ${activeNames.length ? activeNames.join(' → ') : 'nada'} → Tela`;
+          const canInject = !cur.antiCheat;
+          const curPass = cur.passes[shdState.passIdx] || null;
+          const allPassParams = curPass ? shdParamsFor(curPass.file) : [];
+          const pq = shdState.paramQuery.trim().toLowerCase();
+          const shownParams = allPassParams.filter((m) => {
+            if (shdState.onlyChanged && cur.params[m.name] === undefined) return false;
+            if (pq && !m.name.toLowerCase().includes(pq) && !m.desc.toLowerCase().includes(pq)) return false;
+            return true;
+          });
+          const heroCls = cur.antiCheat ? 'active-warn' : cur.running ? 'active-ok' : cur.on ? 'active-cyan' : '';
+          const stTag = cur.antiCheat
+            ? ['Anti-cheat', 'warn']
+            : cur.running
+            ? ['Aplicando agora', 'ok']
+            : cur.on
+            ? ['Ligado', 'cyan']
+            : ['Desligado', ''];
+
+          bodyHtml = `
+            <div class="card ${heroCls}" style="flex:none;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+                <span class="app-ico">${esc(cur.ico || 'JG')}</span>
+                <div style="min-width:0;">
+                  <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                    <strong style="font-size:15px;color:var(--text);">${esc(cur.name)}</strong>
+                    <span class="badge ${stTag[1]}">${stTag[1] === 'ok' ? '<span class="dot"></span>' : ''}${stTag[0]}</span>
+                    ${!cur.antiCheat ? `<span class="badge ${cur.inject ? 'violet' : ''}">${cur.inject ? 'Injeção' : 'Por cima'}</span>` : ''}
+                    ${!cur.antiCheat ? `<span class="badge violet">${activePasses} ${activePasses === 1 ? 'passe' : 'passes'}</span>` : ''}
+                  </div>
+                  <div style="font-size:12px;color:var(--muted);margin-top:2px;">
+                    ${esc(cur.exe)} · ${esc(cur.api)} · ${cur.antiCheat ? 'Anti-cheat: o shader não entra neste jogo' : cur.running ? 'Aplicando agora' : cur.on ? 'Ligado: entra quando o jogo abrir' : 'Desligado'}
                   </div>
                 </div>
-                <div style="font-size:11.5px;color:var(--muted);line-height:1.4;">
-                  ${cur.inject && canInject
-                    ? 'Dentro do jogo, ao mostrar o quadro: atraso menor. Não pega em todo jogo (só DX9 a 12, OpenGL e Vulkan) nem com anti-cheat; HDR fica sem efeito.'
-                    : 'Janela por cima do jogo, capturando a imagem: pega em qualquer janela. A Injeção tem atraso menor, mas não pega com anti-cheat.'}
+              </div>
+              <div style="display:flex;align-items:center;gap:10px;flex:none;">
+                <label class="switch-wrap" data-shd-on="${shdState.sel}">
+                  <span class="switch ${cur.on && !cur.antiCheat ? 'on' : ''}"></span>
+                  <span>Ligado</span>
+                </label>
+                <button class="btn sm" id="shd-back-games" style="height:34px;">← Trocar jogo</button>
+              </div>
+            </div>
+
+            <div class="grid-2" style="align-items:stretch;flex:1;min-height:0;">
+              <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                <div class="card-head" style="margin-bottom:0;flex-wrap:wrap;">
+                  <div>
+                    <h2 class="card-title">Cadeia de passes</h2>
+                    <div class="card-sub" style="margin-top:2px;">${esc(flowText)}</div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;position:relative;">
+                    <button class="btn sm" id="shd-test-btn">Testar com imagem ▾</button>
+                    <button class="btn sm" id="shd-add-pass">+ Passe</button>
+                    <button class="btn sm" id="shd-load-preset">Carregar preset</button>
+                    ${shdState.testMenuOpen ? `
+                      <div style="position:absolute;top:34px;left:0;z-index:20;width:210px;background:var(--card2);border:1px solid var(--border2);border-radius:9px;padding:5px;box-shadow:0 12px 28px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:2px;">
+                        <button class="btn sm" data-shd-prev="Cena 2D (320×240)" style="justify-content:flex-start;border:0;background:transparent;">Cena 2D (320×240)</button>
+                        <button class="btn sm" data-shd-prev="Barras de cor e grade" style="justify-content:flex-start;border:0;background:transparent;">Barras de cor e grade</button>
+                        <button class="btn sm" data-shd-prev="Abrir imagem ou captura…" style="justify-content:flex-start;border:0;background:transparent;">Abrir imagem ou captura…</button>
+                      </div>
+                    ` : ''}
+                  </div>
                 </div>
 
-                ${canInject && cur.inject && !shdState.injReady ? `
-                  <div class="warn-banner" style="margin-top:0;justify-content:space-between;gap:10px;">
-                    <span>${shdState.injDownloading ? 'Baixando o modo Injeção: 6,4 MB…' : 'O modo Injeção não está baixado: este jogo usa Por cima até baixar.'}</span>
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  ${cur.passes.length === 0
+                    ? '<div style="padding:14px 12px;border-radius:9px;background:var(--bg);border:1px dashed var(--border);font-size:12.5px;color:var(--muted);">Nenhum passe. Use + Passe ou Carregar preset (.slangp).</div>'
+                    : cur.passes.map((ps, idx) => {
+                        const sel = idx === shdState.passIdx;
+                        const pCount = shdParamsFor(ps.file).length;
+                        return `
+                          <div data-shd-pass="${idx}" style="cursor:pointer;display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:9px;background:${sel ? 'var(--card2)' : 'var(--bg)'};border:1px solid ${sel ? (ps.on ? 'var(--violet-bd)' : 'var(--accent-bd)') : 'var(--border)'};">
+                            <span style="width:24px;height:24px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex:none;background:${ps.on ? 'var(--violet-bg)' : 'var(--line)'};color:${ps.on ? 'var(--violet)' : 'var(--muted)'};border:1px solid ${ps.on ? 'var(--violet-bd)' : 'var(--border)'};">${idx + 1}</span>
+                            <div style="flex:1;min-width:0;">
+                              <div style="display:flex;align-items:center;gap:6px;">
+                                <span style="font-size:13.5px;font-weight:600;color:${ps.on ? 'var(--text)' : 'var(--muted)'};">${esc(ps.name)}</span>
+                                ${!ps.on ? '<span class="badge" style="height:18px;font-size:10px;">Desligado</span>' : sel ? '<span class="badge violet" style="height:18px;font-size:10px;">Ativo</span>' : ''}
+                              </div>
+                              <div style="font-size:11px;color:var(--muted);">${esc(ps.rel)} · ${pCount} parâmetros</div>
+                            </div>
+                            <div style="display:flex;align-items:center;gap:4px;flex:none;">
+                              <button class="btn sm" data-shd-mv="${idx},-1" style="width:26px;height:26px;padding:0;" ${idx === 0 ? 'disabled' : ''}>▲</button>
+                              <button class="btn sm" data-shd-mv="${idx},1" style="width:26px;height:26px;padding:0;" ${idx === cur.passes.length - 1 ? 'disabled' : ''}>▼</button>
+                              <span class="chk ${ps.on ? 'on' : ''}" data-shd-ptog="${idx}" style="margin:0 3px;" title="Ligar ou desligar só este passe">${ps.on ? '✓' : ''}</span>
+                              <button class="btn sm" data-shd-prm="${idx}" style="width:26px;height:26px;padding:0;">✕</button>
+                            </div>
+                          </div>
+                        `;
+                      }).join('')}
+                </div>
+
+                <div style="padding-top:10px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:10px;">
+                  <div style="font-size:14px;font-weight:600;">Como aplicar</div>
+                  <div class="kv-row" style="padding:2px 0;">
+                    <span class="kv-k">Modo</span>
+                    <div class="tabs" style="padding:2px;">
+                      <button class="tab-btn ${!cur.inject || !canInject ? 'active' : ''}" data-shd-mode="0" style="padding:5px 12px;font-size:12.5px;">Por cima</button>
+                      <button class="tab-btn ${cur.inject && canInject ? 'active' : ''}" data-shd-mode="1" style="padding:5px 12px;font-size:12.5px;${!canInject ? 'opacity:0.45;cursor:not-allowed;' : ''}" ${!canInject ? 'disabled title="Bloqueado: este jogo tem anti-cheat"' : ''}>Injeção</button>
+                    </div>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--muted);line-height:1.4;">
+                    ${cur.inject && canInject
+                      ? 'Dentro do jogo, ao mostrar o quadro: atraso menor. Não pega em todo jogo (só DX9 a 12, OpenGL e Vulkan) nem com anti-cheat; HDR fica sem efeito.'
+                      : 'Janela por cima do jogo, capturando a imagem: pega em qualquer janela. A Injeção tem atraso menor, mas não pega com anti-cheat.'}
+                  </div>
+
+                  ${canInject && cur.inject && !shdState.injReady ? `
+                    <div class="warn-banner" style="margin-top:0;justify-content:space-between;gap:10px;">
+                      <span>${shdState.injDownloading ? 'Baixando o modo Injeção: 6,4 MB…' : 'O modo Injeção não está baixado: este jogo usa Por cima até baixar.'}</span>
+                      <button class="btn sm primary" id="shd-dl-inj" ${shdState.injDownloading ? 'disabled' : ''}>Baixar o modo Injeção</button>
+                    </div>
+                  ` : ''}
+
+                  <div class="kv-row" style="padding:2px 0;">
+                    <span class="kv-k">Resolução de entrada</span>
+                    <select class="select" id="shd-input" style="width:190px;height:32px;font-size:12.5px;">
+                      ${SHD_INPUTS.map(([v, l]) => `<option value="${v}" ${cur.input === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+                    </select>
+                  </div>
+
+                  <label class="switch-wrap" id="shd-rec-sw" style="font-size:12.5px;">
+                    <span class="switch ${cur.record ? 'on' : ''}"></span>
+                    <span>Gravar e transmitir com o shader (Captura e Compartilhar tela usam a imagem filtrada)</span>
+                  </label>
+
+                  ${cur.antiCheat ? '<div class="warn-banner" style="margin-top:0;"><span>⚠</span><span>Anti-cheat detectado: o Prisma não aplica shader neste jogo, nem por cima.</span></div>' : ''}
+                  ${!cur.fsAuto && !cur.antiCheat ? `
+                    <div class="warn-banner" style="margin-top:0;justify-content:space-between;gap:10px;">
+                      <span>⚠ Em tela cheia exclusiva o filtro some. Use janela sem borda ou ligue o Fullscreenizer.</span>
+                      <button class="btn sm warn" id="shd-fs-on">Ligar Fullscreenizer</button>
+                    </div>
+                  ` : ''}
+                  ${shdState.hdrMonitor ? '<div class="warn-banner" style="margin-top:0;"><span>⚠</span><span>Monitor em HDR: a imagem é convertida para SDR antes do filtro (brilho acima do branco é cortado).</span></div>' : ''}
+                </div>
+
+                <div style="margin-top:auto;padding-top:10px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+                  ${shdState.namingPreset
+                    ? `
+                      <div class="search-box" style="flex:1;height:34px;">
+                        <input id="shd-pname" type="text" value="${esc(shdState.presetNameVal)}" placeholder="Nome do preset">
+                      </div>
+                      <button class="btn sm" id="shd-pname-cancel" style="height:34px;">Cancelar</button>
+                      <button class="btn sm primary" id="shd-pname-save" style="height:34px;">Salvar</button>
+                    `
+                    : `
+                      <button class="btn sm" id="shd-discard" style="height:34px;" ${!shdState.dirty ? 'disabled' : ''}>Descartar</button>
+                      <button class="btn sm" id="shd-export" style="height:34px;">Salvar como preset</button>
+                      <button class="btn sm primary" id="shd-save" style="height:34px;">Salvar perfil</button>
+                    `}
+                </div>
+              </div>
+
+              <div class="card pane-scroll" style="display:flex;flex-direction:column;gap:10px;min-height:420px;">
+                <div class="card-head" style="margin-bottom:0;">
+                  <div>
+                    <h2 class="card-title">${curPass ? esc(curPass.name) : 'Parâmetros'}</h2>
+                    <div class="card-sub">Ajustes ao vivo · laranja = diferente do padrão</div>
+                  </div>
+                  <button class="btn sm" id="shd-reset-params" ${allPassParams.length === 0 ? 'disabled' : ''}>Restaurar padrão</button>
+                </div>
+
+                <div style="display:flex;align-items:center;gap:10px;">
+                  <div class="search-box" style="flex:1;height:32px;">
+                    <span style="color:var(--muted);">⌕</span>
+                    <input id="shd-pq" type="text" value="${esc(shdState.paramQuery)}" placeholder="Buscar parâmetro (ex.: mask, scan, gamma)">
+                  </div>
+                  <div class="check-row" id="shd-only-chg" style="font-size:12px;flex:none;">
+                    <span class="chk ${shdState.onlyChanged ? 'on' : ''}">${shdState.onlyChanged ? '✓' : ''}</span>
+                    <span>Só os alterados</span>
+                  </div>
+                </div>
+
+                <div class="pane-body" style="display:flex;flex-direction:column;gap:10px;">
+                  ${!curPass
+                    ? '<div style="font-size:13px;color:var(--muted);padding:12px 2px;">Nenhum passe selecionado.</div>'
+                    : shownParams.length === 0
+                    ? '<div style="font-size:13px;color:var(--muted);padding:12px 2px;">Nenhum parâmetro corresponde ao filtro.</div>'
+                    : shownParams.map((m) => {
+                        const val = cur.params[m.name] !== undefined ? cur.params[m.name] : m.def;
+                        const chg = cur.params[m.name] !== undefined;
+                        const dec = String(m.step).includes('.') ? String(m.step).split('.')[1].length : 0;
+                        return `
+                          <div class="slider-row" style="padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid ${chg ? 'var(--warn-bd)' : 'var(--line)'};">
+                            <div class="slider-head">
+                              <span style="color:var(--text);font-weight:500;">${esc(m.desc)}</span>
+                              <div style="display:flex;align-items:center;gap:6px;">
+                                <span class="slider-val" style="color:${chg ? 'var(--warn)' : 'var(--text2)'};">${fmtDec(val, dec)}</span>
+                                ${chg ? `<button class="btn sm" data-shd-preset-one="${esc(m.name)}" title="Voltar ao padrão" style="height:20px;padding:0 6px;font-size:11px;">↺</button>` : ''}
+                              </div>
+                            </div>
+                            <input type="range" class="p-slider" data-shd-slider="${esc(m.name)}" min="${m.min}" max="${m.max}" step="${m.step}" value="${val}">
+                            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);">
+                              <span>${fmtDec(m.min, dec)}</span>
+                              <span><code>${esc(m.name)}</code> · padrão ${fmtDec(m.def, dec)}</span>
+                              <span>${fmtDec(m.max, dec)}</span>
+                            </div>
+                          </div>
+                        `;
+                      }).join('')}
+                </div>
+
+                <div style="font-size:11px;color:var(--muted);line-height:1.4;padding-top:6px;border-top:1px solid var(--line);">
+                  Mínimo, máximo e passo vêm do próprio shader. A mudança aparece no jogo na hora; laranja é diferente do padrão. Clique em ↺ para voltar um valor.
+                </div>
+              </div>
+            </div>
+          `;
+        }
+      }
+
+      // --- ABA 2: BIBLIOTECA & ATALHOS ---
+      else if (shdState.tab === 2) {
+        bodyHtml = `
+          <div class="grid-2" style="align-items:start;">
+            <div style="display:flex;flex-direction:column;gap:14px;">
+              <div class="card ${shdState.libInstalled ? 'active-ok' : ''}" style="display:flex;flex-direction:column;gap:11px;">
+                <div class="card-head" style="margin-bottom:0;">
+                  <div>
+                    <h2 class="card-title">Biblioteca de shaders</h2>
+                    <div class="card-sub">Repositório oficial libretro/slang-shaders</div>
+                  </div>
+                  <span class="badge ${shdState.libDownloading ? 'cyan' : shdState.libInstalled ? 'ok' : 'warn'}">${shdState.libDownloading ? 'Baixando…' : shdState.libInstalled ? 'Instalada' : 'Não baixada'}</span>
+                </div>
+                <div style="font-size:13px;color:var(--text2);">${esc(libStatus)}</div>
+                ${shdState.libDownloading ? `
+                  <div class="bar-track">
+                    <div class="bar-fill" style="width:${shdState.libProgress}%;"></div>
+                  </div>
+                ` : ''}
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn sm ${shdState.libInstalled ? '' : 'primary'}" id="shd-lib-dl" ${shdState.libDownloading ? 'disabled' : ''}>${shdState.libInstalled ? 'Atualizar biblioteca' : 'Baixar biblioteca'}</button>
+                  <button class="btn sm" id="shd-lib-open">Abrir pasta</button>
+                  <button class="btn sm" id="shd-lib-browse" ${!shdState.libInstalled ? 'disabled' : ''}>Explorar presets…</button>
+                </div>
+                <div class="code-line" style="font-size:12px;">${esc(shdState.libPath)}</div>
+              </div>
+
+              <div class="card ${shdState.injReady ? '' : 'active-warn'}" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="card-head" style="margin-bottom:0;">
+                  <div>
+                    <h2 class="card-title" style="font-size:14.5px;">Modo Injeção (módulo auxiliar)</h2>
+                    <div class="card-sub">Menor latência em DirectX 9–12, OpenGL e Vulkan</div>
+                  </div>
+                  <span class="badge ${shdState.injReady ? 'ok' : 'warn'}">${shdState.injReady ? 'Pronto' : 'Não baixado'}</span>
+                </div>
+                <div style="font-size:12.5px;color:var(--text2);line-height:1.45;">
+                  ${shdState.injReady
+                    ? 'Os arquivos do modo Injeção estão prontos para esta versão do Prisma. Jogos marcados como Injeção aplicam o shader direto no quadro.'
+                    : 'O modo Injeção não vem embutido no executável: jogos em Injeção usam Por cima até você baixar este pacote.'}
+                </div>
+                ${!shdState.injReady ? `
+                  <div>
                     <button class="btn sm primary" id="shd-dl-inj" ${shdState.injDownloading ? 'disabled' : ''}>Baixar o modo Injeção</button>
                   </div>
                 ` : ''}
-
-                <div class="kv-row" style="padding:2px 0;">
-                  <span class="kv-k">Resolução de entrada</span>
-                  <select class="select" id="shd-input" style="width:190px;height:32px;font-size:12.5px;">
-                    ${SHD_INPUTS.map(([v, l]) => `<option value="${v}" ${cur.input === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
-                  </select>
-                </div>
-
-                <label class="switch-wrap" id="shd-rec-sw" style="font-size:12.5px;">
-                  <span class="switch ${cur.record ? 'on' : ''}"></span>
-                  <span>Gravar e transmitir com o shader (Captura e Compartilhar tela usam a imagem filtrada)</span>
-                </label>
-
-                ${cur.antiCheat ? '<div class="warn-banner" style="margin-top:0;"><span>⚠</span><span>Anti-cheat detectado: o Prisma não aplica shader neste jogo, nem por cima.</span></div>' : ''}
-                ${!cur.fsAuto && !cur.antiCheat ? `
-                  <div class="warn-banner" style="margin-top:0;justify-content:space-between;gap:10px;">
-                    <span>⚠ Em tela cheia exclusiva o filtro some. Use janela sem borda ou ligue o Fullscreenizer.</span>
-                    <button class="btn sm warn" id="shd-fs-on">Ligar Fullscreenizer</button>
-                  </div>
-                ` : ''}
-                ${shdState.hdrMonitor ? '<div class="warn-banner" style="margin-top:0;"><span>⚠</span><span>Monitor em HDR: a imagem é convertida para SDR antes do filtro (brilho acima do branco é cortado).</span></div>' : ''}
-              </div>
-
-              <div style="margin-top:auto;padding-top:10px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
-                ${shdState.namingPreset
-                  ? `
-                    <div class="search-box" style="flex:1;height:34px;">
-                      <input id="shd-pname" type="text" value="${esc(shdState.presetNameVal)}" placeholder="Nome do preset">
-                    </div>
-                    <button class="btn sm" id="shd-pname-cancel" style="height:34px;">Cancelar</button>
-                    <button class="btn sm primary" id="shd-pname-save" style="height:34px;">Salvar</button>
-                  `
-                  : `
-                    <button class="btn sm" id="shd-discard" style="height:34px;" ${!shdState.dirty ? 'disabled' : ''}>Descartar</button>
-                    <button class="btn sm" id="shd-export" style="height:34px;">Salvar como preset</button>
-                    <button class="btn sm primary" id="shd-save" style="height:34px;">Salvar perfil</button>
-                  `}
               </div>
             </div>
 
-            <div class="card pane-scroll" style="display:flex;flex-direction:column;gap:10px;min-height:400px;">
-              <div class="card-head" style="margin-bottom:0;">
+            <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+              <div class="card-head" style="margin-bottom:2px;">
                 <div>
-                  <h2 class="card-title">${curPass ? esc(curPass.name) : 'Parâmetros'}</h2>
-                  <div class="card-sub">Ajustes ao vivo · laranja = diferente do padrão</div>
-                </div>
-                <button class="btn sm" id="shd-reset-params" ${allPassParams.length === 0 ? 'disabled' : ''}>Restaurar padrão</button>
-              </div>
-
-              <div style="display:flex;align-items:center;gap:10px;">
-                <div class="search-box" style="flex:1;height:32px;">
-                  <span style="color:var(--muted);">⌕</span>
-                  <input id="shd-pq" type="text" value="${esc(shdState.paramQuery)}" placeholder="Buscar parâmetro (ex.: mask, scan, gamma)">
-                </div>
-                <div class="check-row" id="shd-only-chg" style="font-size:12px;flex:none;">
-                  <span class="chk ${shdState.onlyChanged ? 'on' : ''}">${shdState.onlyChanged ? '✓' : ''}</span>
-                  <span>Só os alterados</span>
+                  <h2 class="card-title">Atalhos dos shaders</h2>
+                  <div class="card-sub">Clique num atalho para trocar · valem dentro do jogo</div>
                 </div>
               </div>
-
-              <div class="pane-body" style="display:flex;flex-direction:column;gap:10px;">
-                ${!curPass
-                  ? '<div style="font-size:13px;color:var(--muted);padding:12px 2px;">Nenhum passe selecionado.</div>'
-                  : shownParams.length === 0
-                  ? '<div style="font-size:13px;color:var(--muted);padding:12px 2px;">Nenhum parâmetro corresponde ao filtro.</div>'
-                  : shownParams.map((m) => {
-                      const val = cur.params[m.name] !== undefined ? cur.params[m.name] : m.def;
-                      const chg = cur.params[m.name] !== undefined;
-                      const dec = String(m.step).includes('.') ? String(m.step).split('.')[1].length : 0;
-                      return `
-                        <div class="slider-row" style="padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid ${chg ? 'var(--warn-bd)' : 'var(--line)'};">
-                          <div class="slider-head">
-                            <span style="color:var(--text);font-weight:500;">${esc(m.desc)}</span>
-                            <div style="display:flex;align-items:center;gap:6px;">
-                              <span class="slider-val" style="color:${chg ? 'var(--warn)' : 'var(--text2)'};">${fmtDec(val, dec)}</span>
-                              ${chg ? `<button class="btn sm" data-shd-preset-one="${esc(m.name)}" title="Voltar ao padrão" style="height:20px;padding:0 6px;font-size:11px;">↺</button>` : ''}
-                            </div>
-                          </div>
-                          <input type="range" class="p-slider" data-shd-slider="${esc(m.name)}" min="${m.min}" max="${m.max}" step="${m.step}" value="${val}">
-                          <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);">
-                            <span>${fmtDec(m.min, dec)}</span>
-                            <span><code>${esc(m.name)}</code> · padrão ${fmtDec(m.def, dec)}</span>
-                            <span>${fmtDec(m.max, dec)}</span>
-                          </div>
-                        </div>
-                      `;
-                    }).join('')}
-              </div>
-
-              <div style="font-size:11px;color:var(--muted);line-height:1.4;padding-top:6px;border-top:1px solid var(--line);">
-                Mínimo, máximo e passo vêm do próprio shader. A mudança aparece no jogo na hora; laranja é diferente do padrão. Clique em ↺ para voltar um valor.
+              ${SHD_KEY_NAMES.map((lbl, i) => {
+                const rec = shdState.recordingHk === i;
+                return `
+                  <div class="kv-row" style="padding:7px 0;">
+                    <span class="kv-k" style="color:var(--text);">${esc(lbl)}</span>
+                    <button class="hotkey-box ${rec ? 'rec' : ''}" data-shd-hk="${i}" style="min-width:168px;height:32px;line-height:32px;">
+                      <span>${rec ? 'Aperte a tecla…' : esc(shdState.hotkeys[i])}</span>
+                    </button>
+                  </div>
+                `;
+              }).join('')}
+              ${shdState.hkConflict ? '<div class="warn-banner" style="margin-top:4px;"><span>⚠</span><span>O atalho Liga / desliga já está em uso por outro programa.</span></div>' : ''}
+              <div style="font-size:12px;color:var(--muted);line-height:1.45;padding-top:4px;">
+                O atalho <strong>Liga / desliga</strong> funciona globalmente pelo Prisma; os outros três (<strong>Menu no jogo</strong>, <strong>Próximo perfil</strong> e <strong>Comparar</strong>) são registrados pelo motor de shader ao abrir o jogo.
               </div>
             </div>
           </div>
         `;
       }
 
+      const editorTabLabel = cur
+        ? `Editor · ${cur.name.length > 24 ? `${cur.name.slice(0, 23)}…` : cur.name}`
+        : 'Editor · Cadeia & Parâmetros';
+
       return `
         <div class="page-head">
           <div>
-            <h1 class="page-title">Shaders</h1>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h1 class="page-title">Shaders</h1>
+              ${runningGame ? `<span class="badge ok"><span class="dot"></span>Aplicando agora · ${esc(runningGame.name)}</span>` : ''}
+            </div>
             <p class="page-sub">Filtros do RetroArch (.slang) por cima de qualquer jogo: CRT, scanlines, NTSC, nitidez. Um perfil por jogo.</p>
           </div>
           <div class="head-actions">
             <span class="badge ${shdState.libInstalled ? 'ok' : 'warn'}">${shdState.libInstalled ? `${shdState.libCount.toLocaleString('pt-BR')} presets` : 'Biblioteca ausente'}</span>
-            <button class="btn ${shdState.libInstalled ? '' : 'primary'}" id="shd-lib-dl" ${shdState.libDownloading ? 'disabled' : ''}>${shdState.libInstalled ? 'Atualizar biblioteca' : 'Baixar biblioteca'}</button>
-            <button class="btn" id="shd-lib-open">Abrir pasta</button>
+            <button class="btn primary" id="shd-head-add">+ Adicionar jogo</button>
           </div>
         </div>
 
-        ${gamesStripHtml}
-        ${workspaceHtml}
-
-        <div class="grid-2">
-          <div class="card" style="display:flex;flex-direction:column;gap:9px;">
-            <div class="card-head" style="margin-bottom:0;">
-              <h2 class="card-title" style="font-size:14.5px;">Biblioteca de shaders</h2>
-              <span class="badge ${shdState.libDownloading ? 'cyan' : shdState.libInstalled ? 'ok' : 'warn'}">${shdState.libDownloading ? 'Baixando…' : shdState.libInstalled ? 'Instalada' : 'Não baixada'}</span>
-            </div>
-            <div style="font-size:12.5px;color:var(--text2);">${esc(libStatus)}</div>
-            ${shdState.libDownloading ? `
-              <div class="bar-track">
-                <div class="bar-fill" style="width:${shdState.libProgress}%;"></div>
-              </div>
-            ` : ''}
-            <div style="display:flex;align-items:center;gap:8px;">
-              <div class="code-line" style="flex:1;padding:6px 9px;font-size:11.5px;">${esc(shdState.libPath)}</div>
-              <button class="btn sm" id="shd-lib-open2">Abrir</button>
-            </div>
-          </div>
-
-          <div class="card" style="display:flex;flex-direction:column;gap:8px;">
-            <div class="card-head" style="margin-bottom:0;">
-              <h2 class="card-title" style="font-size:14.5px;">Atalhos dos shaders</h2>
-              <span class="card-sub">Valem dentro do jogo</span>
-            </div>
-            <div class="grid-2" style="gap:8px;">
-              ${SHD_KEY_NAMES.map((lbl, i) => {
-                const rec = shdState.recordingHk === i;
-                return `
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--line);">
-                    <span style="font-size:12px;color:var(--text2);">${esc(lbl)}</span>
-                    <button class="hotkey-box ${rec ? 'rec' : ''}" data-shd-hk="${i}" style="min-width:104px;height:26px;line-height:26px;font-size:11.5px;padding:0 8px;">
-                      <span>${rec ? 'Tecla…' : esc(shdState.hotkeys[i])}</span>
-                    </button>
-                  </div>
-                `;
-              }).join('')}
-            </div>
-          </div>
+        <div class="tabs" style="width:100%;">
+          <button class="tab-btn ${shdState.tab === 0 ? 'active' : ''}" data-shd-tab="0">
+            Perfis de jogos
+            <span class="badge ${shdState.tab === 0 ? 'cyan' : ''}" style="height:18px;padding:0 6px;font-size:10.5px;">${profiles.length}</span>
+          </button>
+          <button class="tab-btn ${shdState.tab === 1 ? 'active' : ''}" data-shd-tab="1">
+            ${esc(editorTabLabel)}
+          </button>
+          <button class="tab-btn ${shdState.tab === 2 ? 'active' : ''}" data-shd-tab="2">
+            Biblioteca &amp; Atalhos
+            ${shdState.libDownloading || !shdState.libInstalled ? '<span class="badge warn" style="height:18px;padding:0 6px;font-size:10px;">!</span>' : ''}
+          </button>
         </div>
 
+        ${bodyHtml}
         ${browseModal}
       `;
     },
     bind(el, ctx) {
       const cur = !shdState.emptyMode ? shdState.profiles[shdState.sel] : null;
 
-      el.querySelector('#shd-lib-dl')?.addEventListener('click', () => {
-        shdState.libDownloading = false;
-        shdState.libInstalled = true;
-        ctx.toast('Biblioteca slang-shaders atualizada (1.428 presets)');
-        ctx.rerender();
-      });
-      const openLib = () => ctx.toast('Abre ' + shdState.libPath);
-      el.querySelector('#shd-lib-open')?.addEventListener('click', openLib);
-      el.querySelector('#shd-lib-open2')?.addEventListener('click', openLib);
+      el.querySelectorAll('[data-shd-tab]').forEach((b) =>
+        b.addEventListener('click', () => {
+          shdState.tab = +b.dataset.shdTab;
+          shdState.testMenuOpen = false;
+          ctx.rerender();
+        })
+      );
 
-      el.querySelector('#shd-add-game')?.addEventListener('click', () => {
+      const addGame = () => {
         if (shdState.emptyMode) {
           shdState.emptyMode = false;
           shdState.sel = 0;
         } else {
-          shdState.profiles.push({
+          shdState.profiles.unshift({
             id: 'hades-' + Date.now(),
+            ico: 'H2',
             name: 'Hades II',
             exe: 'Hades2.exe',
             api: 'DX11',
@@ -3445,18 +3739,53 @@ window.PRISMA_BATCH2B = (() => {
             passes: [{ name: 'crt-lottes', rel: 'crt\\crt-lottes.slangp', file: 'crt-lottes.slangp', on: true }],
             params: {},
           });
-          shdState.sel = shdState.profiles.length - 1;
+          shdState.sel = 0;
         }
         shdState.passIdx = 0;
-        ctx.toast('Perfil de jogo criado');
+        shdState.tab = 1;
+        ctx.toast('Perfil de jogo criado e aberto no Editor');
+        ctx.rerender();
+      };
+      el.querySelector('#shd-head-add')?.addEventListener('click', addGame);
+      el.querySelector('#shd-add-game')?.addEventListener('click', addGame);
+      el.querySelector('#shd-add-empty')?.addEventListener('click', addGame);
+
+      // Aba 0: busca, filtros e seleção de jogos
+      el.querySelector('#shd-game-q')?.addEventListener('input', (e) => {
+        shdState.gameQuery = e.target.value;
+        ctx.rerenderKeepFocus('#shd-game-q');
+      });
+      el.querySelectorAll('[data-shd-gflt]').forEach((b) =>
+        b.addEventListener('click', () => {
+          shdState.gameFilter = b.dataset.shdGflt;
+          ctx.rerender();
+        })
+      );
+      el.querySelector('#shd-clear-gflt')?.addEventListener('click', () => {
+        shdState.gameQuery = '';
+        shdState.gameFilter = 'all';
         ctx.rerender();
       });
-
-      el.querySelectorAll('[data-shd-game]').forEach((card) =>
-        card.addEventListener('click', (e) => {
-          if (e.target.closest('[data-shd-on]')) return;
-          shdState.sel = +card.dataset.shdGame;
+      el.querySelectorAll('[data-shd-grow]').forEach((row) => {
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('[data-shd-on]') || e.target.closest('[data-shd-edit]')) return;
+          shdState.sel = +row.dataset.shdGrow;
           shdState.passIdx = 0;
+          ctx.rerender();
+        });
+        row.addEventListener('dblclick', (e) => {
+          if (e.target.closest('[data-shd-on]')) return;
+          shdState.sel = +row.dataset.shdGrow;
+          shdState.passIdx = 0;
+          shdState.tab = 1;
+          ctx.rerender();
+        });
+      });
+      el.querySelectorAll('[data-shd-edit]').forEach((b) =>
+        b.addEventListener('click', () => {
+          shdState.sel = +b.dataset.shdEdit;
+          shdState.passIdx = 0;
+          shdState.tab = 1;
           shdState.testMenuOpen = false;
           shdState.namingPreset = false;
           ctx.rerender();
@@ -3471,8 +3800,34 @@ window.PRISMA_BATCH2B = (() => {
           ctx.rerender();
         })
       );
+      el.querySelector('#shd-back-games')?.addEventListener('click', () => {
+        shdState.tab = 0;
+        shdState.testMenuOpen = false;
+        ctx.rerender();
+      });
 
-      if (cur) {
+      // Aba 2: Biblioteca & Atalhos
+      el.querySelector('#shd-lib-dl')?.addEventListener('click', () => {
+        shdState.libDownloading = false;
+        shdState.libInstalled = true;
+        ctx.toast('Biblioteca slang-shaders atualizada (1.428 presets)');
+        ctx.rerender();
+      });
+      el.querySelector('#shd-lib-open')?.addEventListener('click', () => ctx.toast('Abre ' + shdState.libPath));
+      el.querySelector('#shd-lib-browse')?.addEventListener('click', () => {
+        shdState.browseOpen = true;
+        shdState.browseReplace = true;
+        ctx.rerender();
+      });
+      el.querySelector('#shd-dl-inj')?.addEventListener('click', () => {
+        shdState.injReady = true;
+        shdState.injDownloading = false;
+        ctx.toast('Modo Injeção baixado e pronto');
+        ctx.rerender();
+      });
+
+      // Aba 1: Editor
+      if (cur && shdState.tab === 1) {
         el.querySelector('#shd-test-btn')?.addEventListener('click', () => {
           shdState.testMenuOpen = !shdState.testMenuOpen;
           ctx.rerender();
@@ -3537,12 +3892,6 @@ window.PRISMA_BATCH2B = (() => {
             ctx.rerender();
           })
         );
-        el.querySelector('#shd-dl-inj')?.addEventListener('click', () => {
-          shdState.injReady = true;
-          shdState.injDownloading = false;
-          ctx.toast('Modo Injeção baixado e pronto');
-          ctx.rerender();
-        });
         el.querySelector('#shd-input')?.addEventListener('change', (e) => {
           cur.input = e.target.value;
           shdState.dirty = true;
@@ -3679,6 +4028,7 @@ window.PRISMA_BATCH2B = (() => {
           }
           shdState.passIdx = cur.passes.length - 1;
           shdState.dirty = true;
+          shdState.tab = 1;
           ctx.toast(shdState.browseReplace ? `Preset ${stem} carregado` : `Passe ${stem} adicionado ao fim`);
         }
         shdState.browseOpen = false;

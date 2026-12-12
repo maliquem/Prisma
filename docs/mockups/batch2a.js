@@ -436,9 +436,9 @@ window.PRISMA_BATCH2A = (() => {
     audit: [
       'Lista: cabeçalho <code>Jogos</code> + botões <code>Escanear pasta…</code> e <code>Adicionar .exe ou .dll…</code>, abas <code>Com perfil (N)</code> / <code>Sem perfil (M)</code>, busca em tempo real e ordenação (<code>Nome</code>, <code>Loja</code>, <code>Tamanho</code>)',
       'Avisos da lista: nota do <code>Prisma Launcher</code> quando sem jogos de loja, banner de jogos novos das lojas com botão <code>OK</code>, estado <code>Escaneando a pasta…</code> e etiquetas por linha (<code>API</code>, <code>Engine</code>, <code>Anti-cheat</code>, <code>exe não encontrado</code>, pílulas de módulos ativos)',
-      'Detalhe do jogo: cartão hero com Pasta, API (visto/provável), Engine, Anti-cheat (ou exe faltando), botões <code>Copiar ajustes de…</code> (modal com busca), <code>Perguntar à IA</code> (PCGamingWiki com <code>Aceitar</code> / <code>Descartar</code>) e <code>Tirar da lista</code> / <code>Apagar</code>',
-      'Cartão <code>Engine Advisor &amp; Optimizer</code>: UE4/5 (API <code>-dx11</code>/<code>-dx12</code>, Pool de texturas, Tearing DX12 VRR, Opções avançadas com confirmação, detector e botão <code>Limpar placebos</code>) e Unity (API, GC incremental, Render multi-thread, Workers de CPU, <code>Física 50 Hz (VRR)</code> com <code>Testar 100 FPS</code>), além de <code>DXVK-GPLAsync</code> 1 clique (bloqueado em anti-cheat), delta <code>Antes → Depois</code>, <code>Copiar opção Steam</code> e <code>Voltar ao padrão</code> (diário reversível)',
-      'Os 8 cartões reais por jogo: <code>Medidor e limitador de FPS</code> (9 linhas: Limitador, FPS, Método, Cadência, Swapchain, Limitando, HDR ao abrir, DLSS, Medidor ao abrir), <code>Energia</code> (Plano + <code>Núcleos da CPU</code> / CPU Sets), <code>HDR</code> (Modo dinâmico + HDR próprio), <code>Som</code> (Guardar volume + slider + Saída + Equalizador), <code>Controle</code>, <code>Shader</code>, <code>Fullscreenizer</code> e <code>Driver NVIDIA</code> (criar perfil / cópia do global)',
+      'Detalhe do jogo: cartão hero com Pasta, API (visto/provável), Engine, Anti-cheat (ou exe faltando), botões <code>Copiar ajustes de…</code> (modal com busca), <code>Perguntar à IA</code> (PCGamingWiki com <code>Aceitar</code> / <code>Descartar</code>) e <code>Tirar da lista</code> / <code>Apagar</code>, organizado em 3 seções simétricas (<code>Engine &amp; Desempenho</code>, <code>Imagem &amp; Tela</code> e <code>Som &amp; Controle</code>)',
+      'Cartão <code>Engine Advisor &amp; Optimizer</code> em largura total (2 colunas internas): UE4/5 (API <code>-dx11</code>/<code>-dx12</code>, Pool de texturas, Tearing DX12 VRR, Opções avançadas com confirmação, detector e botão <code>Limpar placebos</code>) e Unity (API, GC incremental, Render multi-thread, Workers de CPU, <code>Física 50 Hz (VRR)</code> com <code>Testar 100 FPS</code>), além de <code>DXVK-GPLAsync</code> 1 clique (bloqueado em anti-cheat), delta <code>Antes → Depois</code>, <code>Copiar opção Steam</code> e <code>Voltar ao padrão</code> (diário reversível)',
+      'Os 8 cartões reais por jogo agrupados por seção: <code>Medidor e limitador de FPS</code> (9 linhas) + <code>Energia</code> (Plano + <code>CPU Sets</code>) em <code>Engine &amp; Desempenho</code>; grade 2×2 <code>HDR</code>, <code>Shader</code>, <code>Fullscreenizer</code> e <code>Driver NVIDIA</code> em <code>Imagem &amp; Tela</code>; <code>Som</code> (volume + saída + EQ) e <code>Controle</code> em <code>Som &amp; Controle</code>',
       'Modal <code>Jogos encontrados</code> (<code>scan_sheet</code>): checkbox <code>É jogo</code>, nome editável, dropdown de executável candidato, API/emulador/anti-cheat, justificativa e botão <code>Pôr N na lista</code>',
     ],
     render() {
@@ -613,23 +613,52 @@ window.PRISMA_BATCH2A = (() => {
 
       <div class="tabs">
         <button class="tab-btn ${st.gamesDetailTab === 'all' ? 'active' : ''}" data-gm-dtab="all">Todos os ajustes</button>
-        <button class="tab-btn ${st.gamesDetailTab === 'perf' ? 'active' : ''}" data-gm-dtab="perf">Engine, Medidor &amp; Energia</button>
-        <button class="tab-btn ${st.gamesDetailTab === 'visual' ? 'active' : ''}" data-gm-dtab="visual">HDR, Shaders &amp; Tela</button>
-        <button class="tab-btn ${st.gamesDetailTab === 'io' ? 'active' : ''}" data-gm-dtab="io">Som, Controle &amp; NVIDIA</button>
+        <button class="tab-btn ${st.gamesDetailTab === 'perf' ? 'active' : ''}" data-gm-dtab="perf">Engine &amp; Desempenho</button>
+        <button class="tab-btn ${st.gamesDetailTab === 'visual' ? 'active' : ''}" data-gm-dtab="visual">Imagem &amp; Tela</button>
+        <button class="tab-btn ${st.gamesDetailTab === 'io' ? 'active' : ''}" data-gm-dtab="io">Som &amp; Controle</button>
       </div>
 
-      <div class="grid-2">
-        ${showPerf && hasEngine ? renderEngineCard(g, prot) : ''}
-        ${showPerf ? renderGameMeterCard(g, prot) : ''}
-        ${showPerf ? renderGameEnergyCard(g) : ''}
-        ${showVisual ? renderGameHdrCard(g) : ''}
-        ${showVisual ? renderGameFullCard(g) : ''}
-        ${showVisual ? renderGameShaderCard(g) : ''}
-        ${showIo ? renderGameSoundCard(g) : ''}
-        ${showIo ? renderGamePadCard(g) : ''}
-        ${showIo ? renderGameNvidiaCard(g) : ''}
-      </div>
+      ${showPerf ? `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          ${gameSectionHead('Engine & Desempenho', 'Otimizações da engine, limitador de FPS, energia e núcleos da CPU')}
+          ${hasEngine ? renderEngineCard(g, prot) : ''}
+          <div class="grid-2" style="align-items:stretch;">
+            ${renderGameMeterCard(g, prot)}
+            ${renderGameEnergyCard(g)}
+          </div>
+        </div>
+      ` : ''}
+
+      ${showVisual ? `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          ${gameSectionHead('Imagem & Tela', 'HDR por jogo, perfil de shaders, Fullscreenizer e Driver NVIDIA')}
+          <div class="grid-2" style="align-items:stretch;">
+            ${renderGameHdrCard(g)}
+            ${renderGameShaderCard(g)}
+            ${renderGameFullCard(g)}
+            ${renderGameNvidiaCard(g)}
+          </div>
+        </div>
+      ` : ''}
+
+      ${showIo ? `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          ${gameSectionHead('Som & Controle', 'Volume travado, saída de áudio, equalizador e perfil de controle')}
+          <div class="grid-2" style="align-items:stretch;">
+            ${renderGameSoundCard(g)}
+            ${renderGamePadCard(g)}
+          </div>
+        </div>
+      ` : ''}
     `;
+  }
+
+  function gameSectionHead(title, sub) {
+    return `
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:4px 2px 6px;border-bottom:1px solid var(--line);flex-wrap:wrap;">
+        <span style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--accent);">${esc(title)}</span>
+        <span style="font-size:12px;color:var(--muted);">${esc(sub)}</span>
+      </div>`;
   }
 
   function renderAiBar(g) {
@@ -702,45 +731,51 @@ window.PRISMA_BATCH2A = (() => {
     const unity50 = !isUe && g.meter.limitMode === 2 && (g.meter.fps === 50 || g.meter.fps === 100);
 
     return `
-      <div class="card ${adj ? 'active-cyan' : ''}" style="display:flex;flex-direction:column;">
-        <div class="card-head">
+      <div class="card ${adj ? 'active-cyan' : ''}" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="card-head" style="margin-bottom:0;">
           <div>
             <h2 class="card-title">${esc(title)}</h2>
-            <div class="card-sub">Engine Advisor &amp; Optimizer · 100% opt-in e reversível</div>
+            <div class="card-sub">Engine Advisor &amp; Optimizer · 100% opt-in e reversível pelo diário</div>
           </div>
           <span class="badge ${adj ? 'violet' : ''}">${adj ? 'ajustado' : 'padrão'}</span>
         </div>
 
-        ${isUe ? `
-          ${kvCtrl('API de vídeo', `<select class="select" id="gm-eng-api" style="height:32px;font-size:12.5px;">${UE_LAUNCH_OPTS.map(([a, l]) => `<option value="${esc(a)}" ${e.launchArg === a ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
-          ${kvCtrl('Pool de texturas', `<select class="select" id="gm-eng-pool" style="height:32px;font-size:12.5px;">${UE_POOL_LABELS.map((l, i) => `<option value="${i}" ${e.poolIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
-          ${kvCtrl('Tearing DX12 (VRR)', `<select class="select" id="gm-eng-tear" style="height:32px;font-size:12.5px;"><option value="0" ${!e.allowTearing ? 'selected' : ''}>Padrão do jogo</option><option value="1" ${e.allowTearing ? 'selected' : ''}>Ativar (AllowTearing)</option></select>`)}
-          ${kvCtrl('Opções avançadas', `<select class="select" id="gm-eng-adv" style="height:32px;font-size:12.5px;">${UE_ADV_LABELS.map((l, i) => `<option value="${i}" ${e.advIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
-          ${kvCtrl('DXVK (DX11)', dxvkCtrl)}
-        ` : `
-          ${kvCtrl('API de vídeo', `<select class="select" id="gm-eng-api" style="height:32px;font-size:12.5px;">${UNITY_LAUNCH_OPTS.map(([a, l]) => `<option value="${esc(a)}" ${e.launchArg === a ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
-          ${kvCtrl('GC incremental', `<select class="select" id="gm-eng-gc" style="height:32px;font-size:12.5px;">${UNITY_GC_LABELS.map((l, i) => `<option value="${i}" ${e.gcIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
-          ${kvCtrl('Render multi-thread', `<select class="select" id="gm-eng-gfx" style="height:32px;font-size:12.5px;">${UNITY_GFX_LABELS.map((l, i) => `<option value="${i}" ${e.gfxIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
-          ${kvCtrl('Workers de CPU', `<select class="select" id="gm-eng-wrk" style="height:32px;font-size:12.5px;">${UNITY_WORKER_LABELS.map((l, i) => `<option value="${i}" ${e.workersIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
-          ${kvCtrl('DXVK (DX11)', dxvkCtrl)}
-          ${kvCtrl('Física 50 Hz (VRR)', unity50
-            ? `<span class="badge cyan">Ativo: ${g.meter.fps} FPS (múltiplo de 50)</span>`
-            : `<button class="btn sm" id="gm-eng-50hz" style="width:100%;">Testar 100 FPS</button>`)}
-        `}
-
-        ${statusHtml}
-
-        ${st.gamesConfirmAdv ? `
-          <div class="warn-banner" style="flex-direction:column;align-items:stretch;gap:8px;margin-top:8px;">
-            <div><strong>Aplicar ajuste avançado da Unreal?</strong> Pode causar leve pop-in de texturas (streaming 2 ms) ou maior uso de RAM (GC 120 s). O original fica salvo no diário.</div>
-            <div style="display:flex;gap:8px;justify-content:flex-end;">
-              <button class="btn sm" id="gm-adv-no">Cancelar</button>
-              <button class="btn sm primary" id="gm-adv-yes">Confirmar</button>
-            </div>
+        <div class="grid-2" style="gap:16px;align-items:start;">
+          <div style="padding:10px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--line);">
+            <div style="font-size:11.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;margin-bottom:4px;">Ajustes da Engine</div>
+            ${isUe ? `
+              ${kvCtrl('API de vídeo', `<select class="select" id="gm-eng-api" style="height:32px;font-size:12.5px;">${UE_LAUNCH_OPTS.map(([a, l]) => `<option value="${esc(a)}" ${e.launchArg === a ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+              ${kvCtrl('Pool de texturas', `<select class="select" id="gm-eng-pool" style="height:32px;font-size:12.5px;">${UE_POOL_LABELS.map((l, i) => `<option value="${i}" ${e.poolIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+              ${kvCtrl('Tearing DX12 (VRR)', `<select class="select" id="gm-eng-tear" style="height:32px;font-size:12.5px;"><option value="0" ${!e.allowTearing ? 'selected' : ''}>Padrão do jogo</option><option value="1" ${e.allowTearing ? 'selected' : ''}>Ativar (AllowTearing)</option></select>`)}
+              ${kvCtrl('Opções avançadas', `<select class="select" id="gm-eng-adv" style="height:32px;font-size:12.5px;">${UE_ADV_LABELS.map((l, i) => `<option value="${i}" ${e.advIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+            ` : `
+              ${kvCtrl('API de vídeo', `<select class="select" id="gm-eng-api" style="height:32px;font-size:12.5px;">${UNITY_LAUNCH_OPTS.map(([a, l]) => `<option value="${esc(a)}" ${e.launchArg === a ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+              ${kvCtrl('GC incremental', `<select class="select" id="gm-eng-gc" style="height:32px;font-size:12.5px;">${UNITY_GC_LABELS.map((l, i) => `<option value="${i}" ${e.gcIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+              ${kvCtrl('Render multi-thread', `<select class="select" id="gm-eng-gfx" style="height:32px;font-size:12.5px;">${UNITY_GFX_LABELS.map((l, i) => `<option value="${i}" ${e.gfxIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+              ${kvCtrl('Workers de CPU', `<select class="select" id="gm-eng-wrk" style="height:32px;font-size:12.5px;">${UNITY_WORKER_LABELS.map((l, i) => `<option value="${i}" ${e.workersIdx === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+            `}
           </div>
-        ` : ''}
 
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:auto;padding-top:12px;">
+          <div style="padding:10px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:8px;">
+            <div style="font-size:11.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;">DXVK, Placebos &amp; Diagnóstico</div>
+            ${kvCtrl('DXVK (DX11)', dxvkCtrl)}
+            ${!isUe ? kvCtrl('Física 50 Hz (VRR)', unity50
+              ? `<span class="badge cyan">Ativo: ${g.meter.fps} FPS (múltiplo de 50)</span>`
+              : `<button class="btn sm" id="gm-eng-50hz" style="width:100%;">Testar 100 FPS</button>`) : ''}
+            ${statusHtml}
+            ${st.gamesConfirmAdv ? `
+              <div class="warn-banner" style="flex-direction:column;align-items:stretch;gap:8px;margin-top:4px;">
+                <div><strong>Aplicar ajuste avançado da Unreal?</strong> Pode causar leve pop-in de texturas (streaming 2 ms) ou maior uso de RAM (GC 120 s). O original fica salvo no diário.</div>
+                <div style="display:flex;gap:8px;justify-content:flex-end;">
+                  <button class="btn sm" id="gm-adv-no">Cancelar</button>
+                  <button class="btn sm primary" id="gm-adv-yes">Confirmar</button>
+                </div>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:10px;padding-top:8px;border-top:1px solid var(--line);flex-wrap:wrap;">
           <button class="btn sm" ${hasSteamOpt ? '' : 'disabled'} data-toast="Opção de inicialização copiada para a Steam">Copiar opção Steam</button>
           <button class="btn sm" id="gm-eng-reset" ${adj ? '' : 'disabled'}>Voltar ao padrão</button>
         </div>
@@ -785,6 +820,8 @@ window.PRISMA_BATCH2A = (() => {
 
   function renderGameEnergyCard(g) {
     const adj = Boolean(g.energy.power || g.energy.cpuSets !== 0);
+    const planName = POWER_PLANS.find((p) => p.id === g.energy.power)?.name || 'Não mudar';
+    const cpuName = CPU_SET_LABELS[g.energy.cpuSets] || CPU_SET_LABELS[0];
     return `
       <div class="card" style="display:flex;flex-direction:column;">
         <div class="card-head">
@@ -796,6 +833,10 @@ window.PRISMA_BATCH2A = (() => {
         </div>
         ${kvCtrl('Plano ao abrir o jogo', `<select class="select" id="gm-e-pow" style="height:32px;font-size:12.5px;">${POWER_PLANS.map((p) => `<option value="${esc(p.id)}" ${g.energy.power === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>`)}
         ${kvCtrl('Núcleos da CPU', `<select class="select" id="gm-e-cpu" style="height:32px;font-size:12.5px;">${CPU_SET_LABELS.map((l, i) => `<option value="${i}" ${g.energy.cpuSets === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+        <div style="margin-top:12px;padding:11px 13px;border-radius:9px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--text2);line-height:1.45;">
+          <div><strong style="color:var(--text);">Ao abrir:</strong> ${esc(planName)} · <strong style="color:var(--text);">Preferência de núcleos:</strong> ${esc(cpuName)}</div>
+          <div style="color:var(--muted);">Usa <code>SetProcessDefaultCpuSets</code> (preferência suave do Windows, sem injeção e seguro com anti-cheat). Ao fechar o jogo, o plano volta automaticamente ao repouso.</div>
+        </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:auto;padding-top:12px;">
           <button class="btn sm" data-go="energy">Abrir na aba Energia</button>
           <button class="btn sm" id="gm-rst-energy" ${adj ? '' : 'disabled'}>Voltar ao padrão</button>
@@ -1146,10 +1187,10 @@ window.PRISMA_BATCH2A = (() => {
     audit: [
       'Cabeçalho: <code>Medidor</code> + status ao vivo (jogo em execução, <code>HDR automático</code>, <code>PawnIO: Instalado/Não instalado</code>) + botão <code>Restaurar padrão</code> (preserva lista de jogos)',
       'Aba <code>Geral &amp; Sobreposição</code>: <code>HDR automático</code> (<code>Desligado</code> / <code>Só na lista</code> / <code>Todos</code>) com nota explicativa, 3 atalhos globais (<code>Mostrar compacto</code>, <code>Mostrar completo</code>, <code>Esconder tudo</code>), opacidades <code>20%–100%</code> (passo 4%), posições (<code>Superior esquerdo/centro/direito</code> e <code>Lado direito/esquerdo</code>) e prévia fiel da barra compacta',
-      '16 checkboxes de <code>O que aparece no completo</code> + 4 checkboxes de <code>A mais na barra compacta</code> (<code>RAM</code>, <code>Temperatura da CPU</code>, <code>Temperatura da GPU</code>, <code>Plano de energia</code>) + faixa de status/instalação do <code>PawnIO</code>',
+      '16 switches pílula de <code>O que aparece no completo</code> (agrupados em 4 blocos temáticos) + 4 switches de <code>A mais na barra compacta</code> (<code>RAM</code>, <code>Temperatura da CPU</code>, <code>Temperatura da GPU</code>, <code>Plano de energia</code>) + faixa de status/instalação do <code>PawnIO</code>',
       'Aba <code>Limitador 2.0 &amp; Jogos</code>: cartão <code>Limitador durante o jogo</code> com badges (<code>Anti-cheat</code>, <code>Injeção</code>, <code>Dinâmico</code>, <code>Ativo</code>), 4 atalhos ao vivo, switch <code>Mexer no medidor completo só depois do atalho</code>, explicação de <code>Guarda FG → Reflex</code> e piso anti-flicker VRR/OLED',
-      'Lista de jogos por perfil: seletor <code>Tirar da lista sem abrir há</code> (<code>Nunca tirar</code> a <code>90 dias</code>), faixa de parados (<code>Mostrar todos</code> / <code>Esconder parados</code>), botão <code>Adicionar</code>, e todos os controles por jogo (<code>Energia</code>, <code>Auto HDR</code>, <code>Limitador</code> Desligado/Auto/Manual/Dinâmico, stepper <code>FPS</code>, <code>Método</code> Driver/Injeção com bloqueio anti-cheat, <code>Cadência</code> Async/Front-Edge/Reflex/Latent Sync, <code>Swapchain</code> Flip+Tearing, <code>CPU Sets</code>, <code>Limitando</code> Com geração/FPS real, <code>HDR</code>, <code>Perfil DLSS</code> e remoção <code>×</code>)',
-      'Aba <code>Radar &amp; Registros</code>: gravação de dados (minutos <code>0</code> = sem limite, atalho <code>Ligar e desligar</code>, <code>Iniciar/Parar</code>, <code>Abrir pasta</code>, checkbox <code>Começar sozinho quando um jogo abrir</code>) + <code>Radar determinístico de engasgos</code> (últimos 60 s, linha de frame time, quedas iFlip, causas correlacionadas de <code>stutter.rs</code>)',
+      'Lista de jogos por perfil: seletor <code>Tirar da lista sem abrir há</code> (<code>Nunca tirar</code> a <code>90 dias</code>), faixa de parados (<code>Mostrar todos</code> / <code>Esconder parados</code>), botão <code>Adicionar</code>, e todos os controles por jogo (<code>Energia</code>, <code>Auto HDR</code>, <code>Limitador</code> Desligado/Auto/Manual/Dinâmico, stepper <code>FPS</code>, <code>Método</code> Driver/Injeção com bloqueio anti-cheat, <code>Cadência</code> Async/Front-Edge/Reflex/Latent Sync, <code>Limitando</code> Com geração/FPS real, <code>HDR</code>, <code>Perfil DLSS</code>, switches de <code>Upgrade Swapchain</code> Flip+Tearing e <code>CPU Sets</code> com seleção CCD 0 / CCD 1 e remoção <code>×</code>)',
+      'Aba <code>Radar &amp; Registros</code>: gravação de dados (minutos <code>0</code> = sem limite, atalho <code>Ligar e desligar</code>, <code>Iniciar/Parar</code>, <code>Abrir pasta</code>, switch <code>Começar sozinho quando um jogo abrir</code>) + <code>Radar determinístico de engasgos</code> (últimos 60 s, linha de frame time, quedas iFlip, causas correlacionadas de <code>stutter.rs</code>)',
     ],
     render() {
       const visibleGames = st.meterGamesEmpty ? [] : st.meterGames.filter((g) => st.meterShowIdle || !g.idle);
@@ -1283,22 +1324,32 @@ window.PRISMA_BATCH2A = (() => {
           <span class="badge">${st.meterItems.filter(Boolean).length} / ${METER_ITEMS.length} ativos</span>
         </div>
 
-        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px 12px;">
-          ${METER_ITEMS.map((name, i) => `
-            <div class="check-row" data-mt-item="${i}" style="padding:5px 7px;border-radius:7px;background:var(--bg);border:1px solid ${st.meterItems[i] ? 'var(--border2)' : 'var(--line)'};font-size:12.5px;">
-              <span class="chk ${st.meterItems[i] ? 'on' : ''}">${st.meterItems[i] ? '✓' : ''}</span>
-              <span>${esc(name)}</span>
+        <div class="grid-2" style="gap:10px 14px;">
+          ${[
+            ['Quadros & Cadência', [0, 1, 2, 3]],
+            ['Imagem & Recursos', [4, 5, 6, 7]],
+            ['Hardware ao vivo', [8, 9, 10, 11]],
+            ['Sessão & Sistema', [12, 13, 14, 15]],
+          ].map(([grp, idxs]) => `
+            <div style="padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px;">
+              <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);padding:0 2px 3px;border-bottom:1px solid var(--line);">${esc(grp)}</div>
+              ${idxs.map((i) => `
+                <div class="switch-tile ${st.meterItems[i] ? 'on' : ''}" data-mt-item="${i}" style="padding:7px 10px;border-radius:8px;background:var(--card);">
+                  <span style="font-size:13px;font-weight:500;color:${st.meterItems[i] ? 'var(--text)' : 'var(--text2)'};">${esc(METER_ITEMS[i])}</span>
+                  <span class="switch ${st.meterItems[i] ? 'on' : ''}"></span>
+                </div>
+              `).join('')}
             </div>
           `).join('')}
         </div>
 
         <div style="padding-top:10px;border-top:1px solid var(--line);">
           <div style="font-size:12.5px;font-weight:600;color:var(--text2);margin-bottom:8px;">A mais na barra compacta</div>
-          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px 12px;">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:8px 10px;">
             ${METER_COMPACT_ITEMS.map((name, i) => `
-              <div class="check-row" data-mt-citem="${i}" style="padding:5px 7px;border-radius:7px;background:var(--bg);border:1px solid ${st.meterCompactItems[i] ? 'var(--accent-bd)' : 'var(--line)'};font-size:12.5px;">
-                <span class="chk ${st.meterCompactItems[i] ? 'on' : ''}">${st.meterCompactItems[i] ? '✓' : ''}</span>
-                <span>${esc(name)}</span>
+              <div class="switch-tile ${st.meterCompactItems[i] ? 'on' : ''}" data-mt-citem="${i}" style="padding:9px 12px;border-radius:9px;background:var(--bg);">
+                <span style="font-size:12.5px;font-weight:500;color:${st.meterCompactItems[i] ? 'var(--text)' : 'var(--text2)'};">${esc(name)}</span>
+                <span class="switch ${st.meterCompactItems[i] ? 'on' : ''}"></span>
               </div>
             `).join('')}
           </div>
@@ -1352,11 +1403,11 @@ window.PRISMA_BATCH2A = (() => {
           `).join('')}
         </div>
 
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--line);">
-          <label class="switch-wrap" id="mt-needkey">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--line);">
+          <div class="switch-tile ${st.meterNeedKey ? 'on' : ''}" id="mt-needkey" style="padding:8px 12px;border-radius:9px;background:var(--bg);flex:1;min-width:280px;">
+            <span style="font-size:13px;font-weight:500;">Mexer no medidor completo só depois do atalho Controles no medidor</span>
             <span class="switch ${st.meterNeedKey ? 'on' : ''}"></span>
-            <span style="font-size:13px;">Mexer no medidor completo só depois do atalho Controles no medidor</span>
-          </label>
+          </div>
           <span style="font-size:12px;color:var(--muted);">Guarda FG: delega para Reflex · Piso VRR/OLED Dinâmico: ≥ 60 FPS em 100+ Hz</span>
         </div>
       </div>
@@ -1410,7 +1461,7 @@ window.PRISMA_BATCH2A = (() => {
                 <button class="btn sm" style="width:28px;height:28px;padding:0;" data-mt-rm="${idx}" title="Remover da lista">×</button>
               </div>
 
-              <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:8px 10px;">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px 10px;">
                 <div>
                   <div style="font-size:11px;color:var(--muted);margin-bottom:3px;">Energia</div>
                   <select class="select" data-mt-g="${idx},power" style="height:31px;font-size:12px;">
@@ -1467,17 +1518,39 @@ window.PRISMA_BATCH2A = (() => {
                     ? `<select class="select" data-mt-g="${idx},dlss" style="height:31px;font-size:12px;">${DLSS_PRESETS.map((l, i) => `<option value="${i}" ${g.dlss === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`
                     : '<div style="height:31px;line-height:31px;padding:0 10px;border-radius:7px;background:var(--card);border:1px solid var(--line);font-size:12px;color:var(--muted);">Sem DLSS</div>'}
                 </div>
-                <div>
-                  <div style="font-size:11px;color:var(--muted);margin-bottom:3px;">Upgrade Swapchain</div>
-                  ${g.ac
-                    ? '<div style="height:31px;line-height:31px;padding:0 10px;border-radius:7px;background:var(--card);border:1px solid var(--line);font-size:12px;color:var(--warn);">Anti-cheat</div>'
-                    : `<select class="select" data-mt-g="${idx},swapUpgrade" style="height:31px;font-size:12px;"><option value="0" ${!g.swapUpgrade ? 'selected' : ''}>Desligado</option><option value="1" ${g.swapUpgrade ? 'selected' : ''}>Flip + Tearing</option></select>`}
-                </div>
-                <div style="grid-column:span 2;">
-                  <div style="font-size:11px;color:var(--muted);margin-bottom:3px;">Núcleos da CPU (CPU Sets · sem injeção)</div>
-                  <select class="select" data-mt-g="${idx},cpuSets" style="height:31px;font-size:12px;">
-                    ${CPU_SET_LABELS.map((l, i) => `<option value="${i}" ${g.cpuSets === i ? 'selected' : ''}>${esc(l)}</option>`).join('')}
-                  </select>
+              </div>
+
+              <div class="grid-2" style="gap:8px 10px;padding-top:4px;border-top:1px solid var(--line);">
+                ${g.ac ? `
+                  <div class="switch-tile" style="padding:8px 11px;border-radius:9px;background:var(--card);cursor:default;opacity:0.75;">
+                    <div>
+                      <div class="st-title" style="font-size:12.5px;">Upgrade Swapchain (Flip + Tearing)</div>
+                      <div class="st-sub">Bloqueado automaticamente por anti-cheat</div>
+                    </div>
+                    <span class="badge warn">Anti-cheat</span>
+                  </div>
+                ` : `
+                  <div class="switch-tile ${g.swapUpgrade ? 'on' : ''}" data-mt-swap-sw="${idx}" style="padding:8px 11px;border-radius:9px;background:var(--card);">
+                    <div>
+                      <div class="st-title" style="font-size:12.5px;">Upgrade Swapchain</div>
+                      <div class="st-sub">FLIP_DISCARD + ALLOW_TEARING + Waitable Object</div>
+                    </div>
+                    <span class="switch ${g.swapUpgrade ? 'on' : ''}"></span>
+                  </div>
+                `}
+
+                <div class="switch-tile ${g.cpuSets !== 0 ? 'on' : ''}" data-mt-cpu-sw="${idx}" style="padding:8px 11px;border-radius:9px;background:var(--card);">
+                  <div style="min-width:0;flex:1;">
+                    <div class="st-title" style="font-size:12.5px;">CPU Sets (sem injeção)</div>
+                    <div class="st-sub">${g.cpuSets === 0 ? 'Padrão do Windows' : esc(CPU_SET_LABELS[g.cpuSets])}</div>
+                  </div>
+                  ${g.cpuSets !== 0 ? `
+                    <select class="select" data-mt-g="${idx},cpuSets" data-stop-prop="1" style="width:155px;height:28px;font-size:11.5px;">
+                      <option value="1" ${g.cpuSets === 1 ? 'selected' : ''}>CCD 0 (3D V-Cache)</option>
+                      <option value="2" ${g.cpuSets === 2 ? 'selected' : ''}>CCD 1 (frequência)</option>
+                    </select>
+                  ` : ''}
+                  <span class="switch ${g.cpuSets !== 0 ? 'on' : ''}"></span>
                 </div>
               </div>
             </div>
@@ -1523,9 +1596,12 @@ window.PRISMA_BATCH2A = (() => {
           </div>
         </div>
 
-        <div class="check-row" id="mt-log-auto">
-          <span class="chk ${st.meterLogAuto ? 'on' : ''}">${st.meterLogAuto ? '✓' : ''}</span>
-          <span>Começar sozinho quando um jogo abrir</span>
+        <div class="switch-tile ${st.meterLogAuto ? 'on' : ''}" id="mt-log-auto" style="padding:9px 13px;border-radius:9px;background:var(--bg);">
+          <div>
+            <div class="st-title" style="font-size:13px;">Começar sozinho quando um jogo abrir</div>
+            <div class="st-sub">Inicia o registro de quadros, segundos e threads automaticamente ao entrar em jogo</div>
+          </div>
+          <span class="switch ${st.meterLogAuto ? 'on' : ''}"></span>
         </div>
       </div>
 
@@ -1595,6 +1671,16 @@ window.PRISMA_BATCH2A = (() => {
     el.querySelectorAll('[data-mt-fps]').forEach((b) => b.addEventListener('click', () => {
       const [i, d] = b.dataset.mtFps.split(',');
       st.meterGames[+i].fps = Math.max(20, Math.min(1023, st.meterGames[+i].fps + Number(d)));
+      ctx.rerender();
+    }));
+    el.querySelectorAll('[data-mt-swap-sw]').forEach((n) => n.addEventListener('click', () => {
+      const g = st.meterGames[+n.dataset.mtSwapSw];
+      if (!g.ac) { g.swapUpgrade = !g.swapUpgrade; ctx.rerender(); }
+    }));
+    el.querySelectorAll('[data-mt-cpu-sw]').forEach((n) => n.addEventListener('click', (e) => {
+      if (e.target.closest('[data-stop-prop]')) return;
+      const g = st.meterGames[+n.dataset.mtCpuSw];
+      g.cpuSets = g.cpuSets === 0 ? 1 : 0;
       ctx.rerender();
     }));
     el.querySelectorAll('[data-mt-g]').forEach((sel) => sel.addEventListener('change', (e) => {

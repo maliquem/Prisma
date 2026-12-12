@@ -129,9 +129,9 @@
   function loadApprovals() {
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch {}
-    // Marca o Lote 1 como já aprovado (decisão confirmada pela usuária) se ainda não editado localmente.
-    for (const s of batch.screens) {
-      if (!saved[s.id]) saved[s.id] = { status: 'ok', note: '' };
+    // Marca telas já aprovadas pela usuária se ainda não houver alteração local.
+    for (const id of [...batch.screens.map((s) => s.id), 'fullscreen', 'hdr', 'nvidia', 'capture', 'share']) {
+      if (!saved[id]) saved[id] = { status: 'ok', note: '' };
     }
     return saved;
   }
