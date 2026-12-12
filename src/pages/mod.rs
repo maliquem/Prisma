@@ -558,9 +558,9 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
     let home_cur = app.page == Page::Home;
     let home_hov = ui.is_hover(home_r);
     if home_cur {
-        ui.c.round_grad_h(home_r, 9.0, &[(0.0, ACCENT.alpha(0.18)), (1.0, VIOLET.alpha(0.06))]);
-        ui.c.round_line(home_r, 9.0, ACCENT.alpha(0.32), 1.0);
-        ui.c.round_grad_v(rect(home_r.x, home_r.y + 7.0, 3.0, home_r.h - 14.0), 1.5, ACCENT, VIOLET);
+        ui.c.round_grad_h(home_r, 9.0, &[(0.0, ACCENT.alpha(0.16)), (1.0, ACCENT_DEEP.alpha(0.04))]);
+        ui.c.round_line(home_r, 9.0, ACCENT.alpha(0.30), 1.0);
+        ui.c.round_grad_v(rect(home_r.x, home_r.y + 7.0, 3.0, home_r.h - 14.0), 1.5, ACCENT_LIGHT, ACCENT_DEEP);
     } else if home_hov {
         ui.c.round(home_r, 9.0, CARD);
     }
@@ -653,9 +653,9 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         let current = app.page == *page;
         let hover = ui.is_hover(r);
         if current {
-            ui.c.round_grad_h(r, 9.0, &[(0.0, ACCENT.alpha(0.18)), (1.0, VIOLET.alpha(0.06))]);
-            ui.c.round_line(r, 9.0, ACCENT.alpha(0.32), 1.0);
-            ui.c.round_grad_v(rect(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, ACCENT, VIOLET);
+            ui.c.round_grad_h(r, 9.0, &[(0.0, ACCENT.alpha(0.16)), (1.0, ACCENT_DEEP.alpha(0.04))]);
+            ui.c.round_line(r, 9.0, ACCENT.alpha(0.30), 1.0);
+            ui.c.round_grad_v(rect(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, ACCENT_LIGHT, ACCENT_DEEP);
         } else if hover {
             ui.c.round(r, 9.0, CARD);
         }
@@ -732,14 +732,13 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
 fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
     let y = -TITLE_H;
     ui.c.fill(rect(0.0, y, w, TITLE_H), SIDE);
-    // Linha prismática sutil no topo da janela e divisória limpa embaixo.
+    // Linha tonal sutil no topo da janela e divisória limpa embaixo.
     ui.c.grad_h(
         rect(0.0, y, w, 1.5),
         &[
             (0.0, SIDE),
-            (0.26, ACCENT.alpha(0.65)),
-            (0.55, VIOLET.alpha(0.55)),
-            (0.82, WARN.alpha(0.50)),
+            (0.35, ACCENT.alpha(0.45)),
+            (0.72, ACCENT_DEEP.alpha(0.30)),
             (1.0, SIDE),
         ],
     );

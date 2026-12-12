@@ -226,11 +226,11 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
             let fw = (bar.w - 2.0).max(0.0) * used;
             if fw > 1.0 {
                 let (c0, c1) = if used > 0.92 {
-                    (WARN, REC)
+                    (REC.lerp(WHITE, 0.10), REC.lerp(BG, 0.18))
                 } else if used > 0.80 {
-                    (ACCENT, WARN)
+                    (WARN.lerp(WHITE, 0.10), WARN.lerp(BG, 0.18))
                 } else {
-                    (ACCENT, VIOLET)
+                    (ACCENT_LIGHT, ACCENT_DEEP)
                 };
                 let rad = 3.0f32.min(fw / 2.0);
                 ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, &[(0.0, c0), (1.0, c1)]);

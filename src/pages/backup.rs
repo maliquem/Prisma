@@ -1208,7 +1208,7 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
             let k = (st.step as f32 / st.total_steps as f32).clamp(0.05, 1.0);
             let fw = ((bar.w - 2.0) * k).max(0.0);
             if fw > 1.0 {
-                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT), (0.55, VIOLET), (1.0, OK)]);
+                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
             }
         }
         y += 42.0;
@@ -1333,7 +1333,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
             if p.paused {
                 ui.c.round(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, WARN);
             } else {
-                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, &[(0.0, ACCENT), (0.55, VIOLET), (1.0, OK)]);
+                ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), rad, &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
             }
         }
     }

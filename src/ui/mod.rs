@@ -215,6 +215,11 @@ impl UiState {
         self.popup.is_some() || self.ask.is_some() || self.modal
     }
 
+    /// Libera o cache de ícones e imagens (ex.: ao minimizar ou recriar o alvo de desenho).
+    pub fn clear_icons(&mut self) {
+        self.icons.clear();
+    }
+
     /// Fecha a pergunta aberta como se a resposta fosse não.
     pub fn close_ask(&mut self) -> bool {
         self.ask.take().is_some()
@@ -721,21 +726,20 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// Cartão de destaque com gradiente prismático suave.
+    /// Cartão de destaque com gradiente tonal sutil da cor de acento.
     pub fn card_hero(&self, r: Rect) {
         self.c.round(r, 14.0, CARD);
         self.c.round_grad_h(
             r,
             14.0,
             &[
-                (0.0, ACCENT.alpha(0.14)),
-                (0.5, VIOLET.alpha(0.09)),
-                (1.0, WARN.alpha(0.08)),
+                (0.0, ACCENT.alpha(0.10)),
+                (1.0, ACCENT_DEEP.alpha(0.02)),
             ],
         );
-        self.c.round_line(r, 14.0, ACCENT.alpha(0.32), 1.0);
+        self.c.round_line(r, 14.0, ACCENT.alpha(0.30), 1.0);
         if r.w > 32.0 {
-            self.c.line(r.x + 14.0, r.y + 1.0, r.right() - 14.0, r.y + 1.0, WHITE.alpha(0.14), 1.0);
+            self.c.line(r.x + 14.0, r.y + 1.0, r.right() - 14.0, r.y + 1.0, WHITE.alpha(0.12), 1.0);
         }
     }
 
@@ -827,7 +831,7 @@ impl<'a> Ui<'a> {
         self.button_ex(key, r, label, primary, true)
     }
 
-    /// Botão principal em gradiente prismático (para a ação de destaque da tela).
+    /// Botão principal com transição tonal sutil na mesma cor (ação de destaque da tela).
     pub fn button_prism(&mut self, key: &str, r: Rect, label: &str, on: bool) -> bool {
         let id = hash_id(key);
         let hover = on && self.hover(r);
@@ -835,16 +839,11 @@ impl<'a> Ui<'a> {
         let clicked = on && self.clickable(id, r);
         self.named(n, label, a11y::Role::Button, None);
         if on {
-            let boost = if hover { 0.14 } else { 0.0 };
-            self.c.round_grad_h(
-                r,
-                9.0,
-                &[
-                    (0.0, ACCENT.lerp(WHITE, boost)),
-                    (0.52, VIOLET.lerp(WHITE, boost)),
-                    (1.0, WARN.lerp(WHITE, boost)),
-                ],
-            );
+            let boost = if hover { 0.12 } else { 0.0 };
+            self.c.round_grad_v(r, 9.0, ACCENT_LIGHT.lerp(WHITE, boost), ACCENT_DEEP.lerp(WHITE, boost));
+            if r.w > 20.0 {
+                self.c.line(r.x + 9.0, r.y + 1.0, r.right() - 9.0, r.y + 1.0, WHITE.alpha(0.24), 1.0);
+            }
             self.c.text_fit(rect(r.x + 8.0, r.y, r.w - 16.0, r.h), label, 13.5, ON_ACCENT, Align::Center, Weight::Semibold);
         } else {
             self.c.round(r, 9.0, LINE);
@@ -920,7 +919,7 @@ impl<'a> Ui<'a> {
             if on {
                 self.c.round(r, 8.0, CARD2);
                 self.c.round_line(r, 8.0, BORDER2.alpha(0.65), 1.0);
-                self.c.round_grad_h(rect(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 2.0), 1.0, &[(0.0, ACCENT), (1.0, VIOLET)]);
+                self.c.round_grad_h(rect(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 2.0), 1.0, &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
             } else if hover {
                 self.c.round(r, 8.0, LINE.alpha(0.65));
             }
@@ -947,7 +946,7 @@ impl<'a> Ui<'a> {
             if cur {
                 self.c.round(r, 9.0, CARD2);
                 self.c.round_line(r, 9.0, BORDER2.alpha(0.7), 1.0);
-                self.c.round_grad_h(rect(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 2.0), 1.0, &[(0.0, ACCENT), (1.0, VIOLET)]);
+                self.c.round_grad_h(rect(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 2.0), 1.0, &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
             } else if hover {
                 self.c.round(r, 9.0, CARD);
             }
@@ -1284,7 +1283,7 @@ impl<'a> Ui<'a> {
         let fill_w = (r.w * *val).max(0.0);
         self.c.round(rect(r.x, cy - 3.0, r.w, 6.0), 3.0, LINE);
         if fill_w > 1.0 {
-            self.c.round_grad_h(rect(r.x, cy - 3.0, fill_w, 6.0), 3.0, &[(0.0, ACCENT), (1.0, VIOLET)]);
+            self.c.round_grad_h(rect(r.x, cy - 3.0, fill_w, 6.0), 3.0, &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
         }
         let kx = r.x + fill_w;
         if hover || self.s.active == id {

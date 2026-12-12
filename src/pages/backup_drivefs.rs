@@ -152,7 +152,7 @@ fn folder_list(ui: &mut Ui, d: &mut State, folders: &[DfsFolder], l: Rect) {
             let k = (f.pct() / 100.0).clamp(0.0, 1.0);
             if k > 0.0 {
                 let fw = (bar.w * k).max(4.0).min(bar.w);
-                ui.c.round_grad_h(rect(bar.x, bar.y, fw, bar.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT), (1.0, OK)]);
+                ui.c.round_grad_h(rect(bar.x, bar.y, fw, bar.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
             }
         }
         ui.tip(r, &f.root.display().to_string());
@@ -200,7 +200,7 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
         let k = (f.pct() / 100.0).clamp(0.0, 1.0);
         if k > 0.0 {
             let fw = ((bar.w - 2.0) * k).max(4.0).min(bar.w - 2.0);
-            ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT), (0.55, VIOLET), (1.0, OK)]);
+            ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
         }
     }
 
@@ -320,7 +320,7 @@ fn detail(ui: &mut Ui, d: &mut State, f: &DfsFolder, r: Rect) {
             ui.c.round(sbar, 2.5, BG);
             if p > 0.0 {
                 let fw = (sbar.w * (p / 100.0)).max(4.0).min(sbar.w);
-                ui.c.round_grad_h(rect(sbar.x, sbar.y, fw, sbar.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT), (1.0, OK)]);
+                ui.c.round_grad_h(rect(sbar.x, sbar.y, fw, sbar.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
             }
             if ui.hit(&format!("bk-dfs-sub{n}"), row) {
                 clicked_sub = Some(if s.name.is_empty() { String::new() } else { format!("{}\\", s.name) });

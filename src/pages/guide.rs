@@ -158,7 +158,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let on = i == current;
         if on {
             ui.c.round(r, 7.0, CARD2);
-            ui.c.round_grad_v(rect(r.x + 3.0, r.y + 5.0, 3.0, r.h - 10.0), 1.5, ACCENT, VIOLET);
+            ui.c.round_grad_v(rect(r.x + 3.0, r.y + 5.0, 3.0, r.h - 10.0), 1.5, ACCENT_LIGHT, ACCENT_DEEP);
         } else if ui.is_hover(r) {
             ui.c.round(r, 7.0, CARD2.alpha(0.55));
         }

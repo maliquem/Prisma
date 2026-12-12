@@ -458,7 +458,7 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     ui.c.round_grad_h(
         plot,
         10.0,
-        &[(0.0, ACCENT.alpha(0.06)), (0.5, VIOLET.alpha(0.05)), (1.0, WARN.alpha(0.04))],
+        &[(0.0, ACCENT.alpha(0.05)), (1.0, ACCENT_DEEP.alpha(0.02))],
     );
     ui.c.round_line(plot, 10.0, BORDER, 1.0);
     for f in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
@@ -479,10 +479,8 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     let prism_at = |t: f32| {
         if st.compare {
             MUTED
-        } else if t < 0.5 {
-            ACCENT.lerp(VIOLET, t * 2.0)
         } else {
-            VIOLET.lerp(WARN, (t - 0.5) * 2.0)
+            ACCENT_LIGHT.lerp(ACCENT_DEEP, t)
         }
     };
     let mut last = None;

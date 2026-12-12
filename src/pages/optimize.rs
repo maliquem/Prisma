@@ -124,9 +124,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let (c0, c1) = if !c.on {
                 (BORDER2, MUTED)
             } else if c.ram >= 2u64 << 30 {
-                (WARN, REC)
+                (WARN.lerp(WHITE, 0.10), WARN.lerp(BG, 0.18))
             } else {
-                (ACCENT, OK)
+                (ACCENT_LIGHT, ACCENT_DEEP)
             };
             ui.c.round_grad_h(rect(bar.x, bar.y, fw, bar.h), 2.5f32.min(fw / 2.0), &[(0.0, c0), (1.0, c1)]);
         }

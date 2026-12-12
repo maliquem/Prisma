@@ -8,6 +8,8 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -86,6 +88,8 @@ pub const TEXT: Color = rgb(0xeef1f7);
 pub const TEXT2: Color = rgb(0xb9c1cf);
 pub const MUTED: Color = rgb(0x8892a6);
 pub const ACCENT: Color = rgb(0x72c6ff);
+pub const ACCENT_LIGHT: Color = rgb(0x8cd3ff);
+pub const ACCENT_DEEP: Color = rgb(0x4ea7ec);
 pub const ON_ACCENT: Color = rgb(0x091520);
 pub const WARN: Color = rgb(0xffb469);
 pub const REC: Color = rgb(0xff6464);
@@ -816,21 +820,187 @@ impl Canvas {
     }
 }
 
-/// Render target de janela normal, com escala pelo DPI.
-pub fn hwnd_target(hwnd: HWND, w: u32, h: u32, dpi: f32) -> Result<ID2D1HwndRenderTarget> {
-    unsafe {
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            dpiX: dpi,
-            dpiY: dpi,
-            ..Default::default()
-        };
-        let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd,
-            pixelSize: D2D_SIZE_U { width: w, height: h },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-        };
-        // Fábrica própria: ao fechar a janela, o driver de vídeo sai da memória junto.
-        let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        f.CreateHwndRenderTarget(&props, &hp)
+/// Superfície de janela em CPU (`D2D1_RENDER_TARGET_TYPE_SOFTWARE` + `CreateDIBSection` + `BitBlt`).
+/// Mantém 0,0 MB de VRAM dedicada e devolve o buffer de pixels na hora ao redimensionar ou minimizar.
+pub struct WindowSurface {
+    rt: Option<ID2D1DCRenderTarget>,
+    mem: HDC,
+    dib: HBITMAP,
+    old: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl WindowSurface {
+    pub fn new(w: u32, h: u32, dpi: f32) -> Result<(Self, ID2D1RenderTarget)> {
+        unsafe {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            };
+            let rt = factory().CreateDCRenderTarget(&props)?;
+            let base: ID2D1RenderTarget = rt.cast()?;
+            let mem = CreateCompatibleDC(None);
+            if mem.is_invalid() {
+                return Err(Error::from_thread());
+            }
+            let mut s = Self {
+                rt: Some(rt),
+                mem,
+                dib: HBITMAP::default(),
+                old: HGDIOBJ::default(),
+                w: 0,
+                h: 0,
+            };
+            if w > 0 && h > 0 {
+                s.resize(w, h)?;
+            }
+            Ok((s, base))
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.rt.is_some() && !self.dib.is_invalid() && self.w > 0 && self.h > 0
+    }
+
+    /// Solta o DIB da janela (ex.: ao minimizar), devolvendo os MB de pixels imediatamente.
+    pub fn release_buffer(&mut self) {
+        unsafe {
+            if !self.dib.is_invalid() {
+                SelectObject(self.mem, self.old);
+                let _ = DeleteObject(self.dib.into());
+                self.dib = HBITMAP::default();
+                self.old = HGDIOBJ::default();
+            }
+        }
+        self.w = 0;
+        self.h = 0;
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) -> Result<()> {
+        if w == 0 || h == 0 {
+            self.release_buffer();
+            return Ok(());
+        }
+        let (iw, ih) = (w.min(16384) as i32, h.min(16384) as i32);
+        if self.w == iw && self.h == ih && !self.dib.is_invalid() {
+            return Ok(());
+        }
+        self.release_buffer();
+        unsafe {
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: iw,
+                    biHeight: -ih,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let dib = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            self.old = SelectObject(self.mem, dib.into());
+            self.dib = dib;
+            self.w = iw;
+            self.h = ih;
+            if let Some(rt) = &self.rt {
+                let bounds = RECT { left: 0, top: 0, right: iw, bottom: ih };
+                rt.BindDC(self.mem, &bounds)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_dpi(&self, dpi: f32) {
+        if let Some(rt) = &self.rt {
+            unsafe { rt.SetDpi(dpi, dpi) };
+        }
+    }
+
+    pub fn begin(&self) {
+        if let Some(rt) = &self.rt {
+            unsafe { rt.BeginDraw() };
+        }
+    }
+
+    pub fn end(&self) -> Result<()> {
+        match &self.rt {
+            Some(rt) => unsafe { rt.EndDraw(None, None) },
+            None => Ok(()),
+        }
+    }
+
+    pub fn present(&self, dst: HDC, rc: RECT) {
+        if !self.ready() || dst.is_invalid() {
+            return;
+        }
+        let x0 = rc.left.clamp(0, self.w);
+        let y0 = rc.top.clamp(0, self.h);
+        let x1 = rc.right.clamp(x0, self.w);
+        let y1 = rc.bottom.clamp(y0, self.h);
+        let (bw, bh) = (x1 - x0, y1 - y0);
+        if bw > 0 && bh > 0 {
+            unsafe {
+                let _ = BitBlt(dst, x0, y0, bw, bh, Some(self.mem), x0, y0, SRCCOPY);
+            }
+        }
+    }
+}
+
+impl Drop for WindowSurface {
+    fn drop(&mut self) {
+        // Solta o alvo Direct2D antes do DC/DIB para não deixar ponteiro pendente no BindDC.
+        self.rt = None;
+        self.release_buffer();
+        if !self.mem.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.mem);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    #[test]
+    fn window_surface_resizes_releases_and_preserves_bitmaps() {
+        let (mut surf, base) = WindowSurface::new(320, 200, 96.0).expect("surface");
+        assert!(surf.ready());
+        let c = Canvas::new(base);
+        let px = [255u8, 128, 64, 255].repeat(4 * 4);
+        let bmp = c.bitmap(4, 4, &px).expect("bitmap");
+
+        surf.begin();
+        c.clear(BG);
+        c.draw_bitmap(&bmp, rect(10.0, 10.0, 16.0, 16.0));
+        surf.end().expect("draw 1");
+
+        surf.resize(1280, 720).expect("resize up");
+        assert!(surf.ready());
+        surf.begin();
+        c.clear(BG);
+        c.draw_bitmap(&bmp, rect(20.0, 20.0, 16.0, 16.0));
+        surf.end().expect("draw after resize");
+
+        surf.release_buffer();
+        assert!(!surf.ready());
+
+        surf.resize(640, 480).expect("rebind after release");
+        assert!(surf.ready());
+        surf.begin();
+        c.clear(BG);
+        c.draw_bitmap(&bmp, rect(4.0, 4.0, 16.0, 16.0));
+        surf.end().expect("draw after rebind");
     }
 }

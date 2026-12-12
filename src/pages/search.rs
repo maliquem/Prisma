@@ -1082,7 +1082,7 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
         ui.s.needs_redraw = true;
     }
     ui.c.fill(t, BG);
-    ui.c.grad_h(rect(t.x, t.y, t.w, 2.0), &[(0.0, ACCENT), (0.52, VIOLET), (1.0, WARN)]);
+    ui.c.grad_h(rect(t.x, t.y, t.w, 2.0), &[(0.0, ACCENT_DEEP.alpha(0.25)), (0.5, ACCENT.alpha(0.75)), (1.0, ACCENT_DEEP.alpha(0.25))]);
     let mut q = std::mem::take(&mut app.pop.q);
     let psb = rect(t.x + 14.0, t.y + 12.0, t.w - 28.0, 40.0);
     if ui.focused(POP_SEARCH) {

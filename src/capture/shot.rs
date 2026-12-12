@@ -83,9 +83,10 @@ enum Drag {
 struct Overlay {
     hwnd: HWND,
     frame: Frame,
-    rt: ID2D1HwndRenderTarget,
-    canvas: Canvas,
+    // Ordem de drop importa: bmp e canvas soltam o alvo Direct2D antes de WindowSurface apagar o DC/DIB.
     bmp: ID2D1Bitmap,
+    canvas: Canvas,
+    rt: WindowSurface,
     scale: f32,
     w: f32,
     h: f32,
@@ -214,10 +215,10 @@ fn draw_mark(c: &Canvas, m: &Mark, f: &Frame, s: f32) {
 }
 
 impl Overlay {
-    fn paint(&mut self) {
+    fn paint(&mut self, hdc: HDC, rc: RECT) {
         let c = &self.canvas;
+        self.rt.begin();
         unsafe {
-            self.rt.BeginDraw();
             let full = D2D_RECT_F { left: 0.0, top: 0.0, right: self.w, bottom: self.h };
             c.rt.DrawBitmap(&self.bmp, Some(&full), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         }
@@ -264,8 +265,8 @@ impl Overlay {
                 }
             }
         }
-        unsafe {
-            let _ = self.rt.EndDraw(None, None);
+        if self.rt.end().is_ok() {
+            self.rt.present(hdc, rc);
         }
     }
 
@@ -627,8 +628,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
     match m {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            BeginPaint(h, &mut ps);
-            with(|o| o.paint());
+            let hdc = BeginPaint(h, &mut ps);
+            with(|o| o.paint(hdc, ps.rcPaint));
             let _ = EndPaint(h, &ps);
             return LRESULT(0);
         }
@@ -752,8 +753,7 @@ pub fn open(frame: Frame, mon: HMONITOR, dir: String, hdr_file: bool, area: Opti
             return;
         };
         let dpi = GetDpiForWindow(h) as f32;
-        let Ok(rt) = hwnd_target(h, pw as u32, ph as u32, dpi) else { return };
-        let base: ID2D1RenderTarget = rt.cast().unwrap();
+        let Ok((rt, base)) = WindowSurface::new(pw as u32, ph as u32, dpi) else { return };
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
             dpiX: dpi,

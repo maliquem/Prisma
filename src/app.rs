@@ -10,7 +10,6 @@ use windows::core::*;
 use crate::config::Defaults;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -287,9 +286,10 @@ const TRAY_EXIT: u32 = 9;
 
 pub struct MainWin {
     pub hwnd: HWND,
-    pub rt: ID2D1HwndRenderTarget,
-    pub canvas: Canvas,
+    // Ordem de drop importa: ícones e Canvas soltam o alvo Direct2D antes de WindowSurface apagar o DC/DIB.
     pub ui: UiState,
+    pub canvas: Canvas,
+    pub rt: WindowSurface,
     pub scale: f32,
     pub w: f32,
     pub h: f32,
@@ -2892,11 +2892,7 @@ impl App {
             let _ = SetWindowPos(h, None, x, y, w, h_px, SWP_NOZORDER);
             let mut c = RECT::default();
             let _ = GetClientRect(h, &mut c);
-            let Ok(rt) = hwnd_target(h, c.right as u32, c.bottom as u32, dpi as f32) else {
-                let _ = DestroyWindow(h);
-                return;
-            };
-            let Ok(base) = rt.cast::<ID2D1RenderTarget>() else {
+            let Ok((rt, base)) = WindowSurface::new(c.right as u32, c.bottom as u32, dpi as f32) else {
                 let _ = DestroyWindow(h);
                 return;
             };
@@ -2917,26 +2913,28 @@ impl App {
         }
     }
 
-    fn paint_picker(&mut self) {
+    fn paint_picker(&mut self, hdc: HDC, rc: RECT) {
         let Some(mut m) = self.pick_win.take() else { return };
+        if !m.rt.ready() {
+            let _ = m.rt.resize((m.w * m.scale).round().max(1.0) as u32, (m.h * m.scale).round().max(1.0) as u32);
+        }
         let (w, h) = (m.w, m.h);
-        let lost = unsafe {
-            m.rt.BeginDraw();
-            m.ui.view_h = h;
-            m.ui.view_w = w;
-            let mut ui = crate::ui::Ui::begin(&m.canvas, &mut m.ui);
-            m.canvas.clear(BG);
-            pages::picker::draw(&mut ui, self, rect(0.0, 0.0, w, h));
-            ui.end();
-            m.rt.EndDraw(None, None).is_err()
-        };
-        if lost {
-            let px = (m.w * m.scale, m.h * m.scale);
-            if let Ok(rt) = hwnd_target(m.hwnd, px.0 as u32, px.1 as u32, 96.0 * m.scale) {
-                if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
-                    m.canvas = Canvas::new(base);
-                    m.rt = rt;
-                }
+        m.rt.begin();
+        m.ui.view_h = h;
+        m.ui.view_w = w;
+        let mut ui = crate::ui::Ui::begin(&m.canvas, &mut m.ui);
+        m.canvas.clear(BG);
+        pages::picker::draw(&mut ui, self, rect(0.0, 0.0, w, h));
+        ui.end();
+        let lost = m.rt.end().is_err();
+        if !lost {
+            m.rt.present(hdc, rc);
+        } else {
+            let px = ((m.w * m.scale).round().max(1.0) as u32, (m.h * m.scale).round().max(1.0) as u32);
+            if let Ok((rt, base)) = WindowSurface::new(px.0, px.1, 96.0 * m.scale) {
+                m.ui.clear_icons();
+                m.canvas = Canvas::new(base);
+                m.rt = rt;
             }
         }
         let hwnd = m.hwnd;
@@ -3441,15 +3439,11 @@ impl App {
             let mut c = RECT::default();
             let _ = GetClientRect(hw, &mut c);
             let dpi = GetDpiForWindow(hw);
-            let Ok(rt) = hwnd_target(hw, c.right as u32, c.bottom as u32, dpi as f32) else {
+            let Ok((rt, base)) = WindowSurface::new(c.right as u32, c.bottom as u32, dpi as f32) else {
                 let _ = DestroyWindow(hw);
                 return;
             };
             let s = dpi as f32 / 96.0;
-            let Ok(base) = rt.cast::<ID2D1RenderTarget>() else {
-                let _ = DestroyWindow(hw);
-                return;
-            };
             let mut ui = UiState::default();
             crate::ui::focus_on(&mut ui, POP_SEARCH);
             self.find_win = Some(MainWin { hwnd: hw, rt, canvas: Canvas::new(base), ui, scale: s, w: c.right as f32 / s, h: c.bottom as f32 / s });
@@ -3485,7 +3479,7 @@ impl App {
                 let _ = SetWindowPos(f.hwnd, None, 0, 0, r.right - r.left, px, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 let mut c = RECT::default();
                 let _ = GetClientRect(f.hwnd, &mut c);
-                let _ = f.rt.Resize(&D2D_SIZE_U { width: c.right as u32, height: c.bottom as u32 });
+                let _ = f.rt.resize(c.right as u32, c.bottom as u32);
                 f.w = c.right as f32 / f.scale;
                 f.h = c.bottom as f32 / f.scale;
             }
@@ -3493,26 +3487,28 @@ impl App {
         }
     }
 
-    fn paint_find(&mut self) {
+    fn paint_find(&mut self, hdc: HDC, rc: RECT) {
         let Some(mut m) = self.find_win.take() else { return };
+        if !m.rt.ready() {
+            let _ = m.rt.resize((m.w * m.scale).round().max(1.0) as u32, (m.h * m.scale).round().max(1.0) as u32);
+        }
         let (w, h) = (m.w, m.h);
-        let lost = unsafe {
-            m.rt.BeginDraw();
-            m.ui.view_h = h;
-            m.ui.view_w = w;
-            let mut ui = crate::ui::Ui::begin(&m.canvas, &mut m.ui);
-            m.canvas.clear(BG);
-            pages::search::draw_popup(&mut ui, self, rect(0.0, 0.0, w, h));
-            ui.end();
-            m.rt.EndDraw(None, None).is_err()
-        };
-        if lost {
-            let px = (m.w * m.scale, m.h * m.scale);
-            if let Ok(rt) = hwnd_target(m.hwnd, px.0 as u32, px.1 as u32, 96.0 * m.scale) {
-                if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
-                    m.canvas = Canvas::new(base);
-                    m.rt = rt;
-                }
+        m.rt.begin();
+        m.ui.view_h = h;
+        m.ui.view_w = w;
+        let mut ui = crate::ui::Ui::begin(&m.canvas, &mut m.ui);
+        m.canvas.clear(BG);
+        pages::search::draw_popup(&mut ui, self, rect(0.0, 0.0, w, h));
+        ui.end();
+        let lost = m.rt.end().is_err();
+        if !lost {
+            m.rt.present(hdc, rc);
+        } else {
+            let px = ((m.w * m.scale).round().max(1.0) as u32, (m.h * m.scale).round().max(1.0) as u32);
+            if let Ok((rt, base)) = WindowSurface::new(px.0, px.1, 96.0 * m.scale) {
+                m.ui.clear_icons();
+                m.canvas = Canvas::new(base);
+                m.rt = rt;
             }
         }
         let hwnd = m.hwnd;
@@ -4873,11 +4869,7 @@ impl App {
             let _ = SetWindowPos(h, None, x, y, ww, wh, SWP_NOZORDER | SWP_FRAMECHANGED);
             let mut c = RECT::default();
             let _ = GetClientRect(h, &mut c);
-            let Ok(rt) = hwnd_target(h, c.right as u32, c.bottom as u32, dpi as f32) else {
-                let _ = DestroyWindow(h);
-                return;
-            };
-            let Ok(base) = rt.cast::<ID2D1RenderTarget>() else {
+            let Ok((rt, base)) = WindowSurface::new(c.right as u32, c.bottom as u32, dpi as f32) else {
                 let _ = DestroyWindow(h);
                 return;
             };
@@ -4911,33 +4903,33 @@ impl App {
         }
     }
 
-    fn paint(&mut self) {
+    fn paint(&mut self, hdc: HDC, rc: RECT) {
         let Some(mut m) = self.main.take() else { return };
+        if !m.rt.ready() {
+            let _ = m.rt.resize((m.w * m.scale).round().max(1.0) as u32, (m.h * m.scale).round().max(1.0) as u32);
+        }
         let (w, h) = (m.w, m.h);
         self.paint_window = (m.hwnd, m.scale);
-        let mut lost = false;
-        unsafe {
-            m.rt.BeginDraw();
-            m.ui.view_w = w;
-            let ui = crate::ui::Ui::begin(&m.canvas, &mut m.ui);
-            // A página fica abaixo da barra de título, e a faixa de dicas do controle embaixo, fora dela.
-            let h = h - ui.s.top;
-            let h = if ui.s.pad { h - crate::ui::PAD_BAR } else { h };
-            ui.s.view_h = h;
-            m.canvas.clear(BG);
-            pages::draw(ui, self, rect(0.0, 0.0, w, h));
-            if m.rt.EndDraw(None, None).is_err() {
-                lost = true;
-            }
-        }
-        if lost {
+        m.rt.begin();
+        m.ui.view_w = w;
+        let ui = crate::ui::Ui::begin(&m.canvas, &mut m.ui);
+        // A página fica abaixo da barra de título, e a faixa de dicas do controle embaixo, fora dela.
+        let h = h - ui.s.top;
+        let h = if ui.s.pad { h - crate::ui::PAD_BAR } else { h };
+        ui.s.view_h = h;
+        m.canvas.clear(BG);
+        pages::draw(ui, self, rect(0.0, 0.0, w, h));
+        let lost = m.rt.end().is_err();
+        if !lost {
+            m.rt.present(hdc, rc);
+        } else {
             let dpi = 96.0 * m.scale;
-            let px = D2D_SIZE_U { width: (m.w * m.scale) as u32, height: (m.h * m.scale) as u32 };
-            if let Ok(rt) = hwnd_target(m.hwnd, px.width, px.height, dpi) {
-                if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
-                    m.canvas = Canvas::new(base);
-                    m.rt = rt;
-                }
+            let pw = (m.w * m.scale).round().max(1.0) as u32;
+            let ph = (m.h * m.scale).round().max(1.0) as u32;
+            if let Ok((rt, base)) = WindowSurface::new(pw, ph, dpi) {
+                m.ui.clear_icons();
+                m.canvas = Canvas::new(base);
+                m.rt = rt;
             }
         }
         let mut again = std::mem::take(&mut m.ui.needs_redraw);
@@ -5329,8 +5321,8 @@ unsafe extern "system" fn find_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         match m {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                BeginPaint(h, &mut ps);
-                a.paint_find();
+                let hdc = BeginPaint(h, &mut ps);
+                a.paint_find(hdc, ps.rcPaint);
                 let _ = EndPaint(h, &ps);
                 Some(0)
             }
@@ -5412,8 +5404,8 @@ unsafe extern "system" fn picker_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         match m {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                BeginPaint(h, &mut ps);
-                a.paint_picker();
+                let hdc = BeginPaint(h, &mut ps);
+                a.paint_picker(hdc, ps.rcPaint);
                 let _ = EndPaint(h, &ps);
                 Some(0)
             }
@@ -5421,8 +5413,11 @@ unsafe extern "system" fn picker_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             WM_SIZE => {
                 if let Some(p) = &mut a.pick_win {
                     let (pw, ph) = ((l.0 & 0xffff) as u32, ((l.0 >> 16) & 0xffff) as u32);
-                    if pw > 0 && ph > 0 {
-                        let _ = p.rt.Resize(&D2D_SIZE_U { width: pw, height: ph });
+                    if w.0 == SIZE_MINIMIZED as usize || pw == 0 || ph == 0 {
+                        p.rt.release_buffer();
+                        p.ui.clear_icons();
+                    } else {
+                        let _ = p.rt.resize(pw, ph);
                         p.w = pw as f32 / p.scale;
                         p.h = ph as f32 / p.scale;
                     }
@@ -5434,7 +5429,7 @@ unsafe extern "system" fn picker_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 let rc = &*(l.0 as *const RECT);
                 if let Some(p) = &mut a.pick_win {
                     p.scale = dpi as f32 / 96.0;
-                    p.rt.SetDpi(dpi as f32, dpi as f32);
+                    p.rt.set_dpi(dpi as f32);
                 }
                 let _ = SetWindowPos(h, None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 Some(0)
@@ -5535,8 +5530,8 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         match m {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                BeginPaint(h, &mut ps);
-                a.paint();
+                let hdc = BeginPaint(h, &mut ps);
+                a.paint(hdc, ps.rcPaint);
                 let _ = EndPaint(h, &ps);
                 Some(0)
             }
@@ -5618,8 +5613,13 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             WM_SIZE => {
                 if let Some(mw) = &mut a.main {
                     let (pw, ph) = ((l.0 & 0xffff) as u32, ((l.0 >> 16) & 0xffff) as u32);
-                    if pw > 0 && ph > 0 {
-                        let _ = mw.rt.Resize(&D2D_SIZE_U { width: pw, height: ph });
+                    if w.0 == SIZE_MINIMIZED as usize || pw == 0 || ph == 0 {
+                        mw.rt.release_buffer();
+                        mw.ui.clear_icons();
+                        let me = windows::Win32::System::Threading::GetCurrentProcess();
+                        let _ = windows::Win32::System::Memory::SetProcessWorkingSetSizeEx(me, usize::MAX, usize::MAX, Default::default());
+                    } else {
+                        let _ = mw.rt.resize(pw, ph);
                         mw.w = pw as f32 / mw.scale;
                         mw.h = ph as f32 / mw.scale;
                     }
@@ -5631,7 +5631,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 let rc = &*(l.0 as *const RECT);
                 if let Some(mw) = &mut a.main {
                     mw.scale = dpi as f32 / 96.0;
-                    mw.rt.SetDpi(dpi as f32, dpi as f32);
+                    mw.rt.set_dpi(dpi as f32);
                 }
                 let _ = SetWindowPos(
                     h,

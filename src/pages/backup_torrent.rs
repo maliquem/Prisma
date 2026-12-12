@@ -622,7 +622,7 @@ fn draw_detail(ui: &mut Ui, app: &mut App, s: &Snapshot, logged_in: bool, r: Rec
     ui.c.round_line(bar, 4.0, BORDER, 1.0);
     if pct > 0.0 {
         let fw = ((bar.w - 2.0) * pct).max(4.0).min(bar.w - 2.0);
-        ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT), (0.55, VIOLET), (1.0, OK)]);
+        ui.c.round_grad_h(rect(bar.x + 1.0, bar.y + 1.0, fw, bar.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
     }
     y += 16.0;
     if active {

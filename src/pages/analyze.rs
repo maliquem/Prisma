@@ -367,7 +367,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 ui.c.round_line(b, 4.0, BORDER, 1.0);
                 let fw = ((b.w - 2.0) * (done as f32 / total as f32).clamp(0.0, 1.0)).max(0.0);
                 if fw > 1.0 {
-                    ui.c.round_grad_h(rect(b.x + 1.0, b.y + 1.0, fw, b.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT), (0.55, VIOLET), (1.0, WARN)]);
+                    ui.c.round_grad_h(rect(b.x + 1.0, b.y + 1.0, fw, b.h - 2.0), 3.0f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
                 }
             }
         }
@@ -550,13 +550,11 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         let fw = bar * frac;
         if fw > 1.0 {
             let (c0, c1) = if frac >= 0.55 {
-                (WARN, REC)
+                (REC.lerp(WHITE, 0.10), REC.lerp(BG, 0.18))
             } else if frac >= 0.25 {
-                (ACCENT, VIOLET)
-            } else if n.is_dir() {
-                (ACCENT, OK)
+                (WARN.lerp(WHITE, 0.10), WARN.lerp(BG, 0.18))
             } else {
-                (VIOLET, ACCENT)
+                (ACCENT_LIGHT, ACCENT_DEEP)
             };
             ui.c.round_grad_h(rect(br.x, br.y, fw, br.h), 2.0f32.min(fw / 2.0), &[(0.0, c0), (1.0, c1)]);
         }
@@ -581,7 +579,7 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
             ui.c.round(b, 2.5, BG);
             let fw = b.w * (del_done as f32 / del_total as f32).clamp(0.0, 1.0);
             if fw > 1.0 {
-                ui.c.round_grad_h(rect(b.x, b.y, fw, b.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT), (0.6, VIOLET), (1.0, WARN)]);
+                ui.c.round_grad_h(rect(b.x, b.y, fw, b.h), 2.5f32.min(fw / 2.0), &[(0.0, ACCENT_LIGHT), (1.0, ACCENT_DEEP)]);
             }
         }
     };

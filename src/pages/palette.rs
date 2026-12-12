@@ -256,11 +256,11 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
         close = true;
     }
 
-    // Faixa prismática no topo do modal.
+    // Faixa tonal sutil no topo do modal.
     ui.c.round_grad_h(
         rect(b.x + 14.0, b.y + 1.0, b.w - 28.0, 2.0),
         1.0,
-        &[(0.0, ACCENT), (0.5, VIOLET), (1.0, WARN)],
+        &[(0.0, ACCENT_DEEP.alpha(0.25)), (0.5, ACCENT.alpha(0.75)), (1.0, ACCENT_DEEP.alpha(0.25))],
     );
 
     let sr = rect(b.x + 14.0, b.y + 14.0, b.w - 28.0, 40.0);
