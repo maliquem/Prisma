@@ -759,6 +759,42 @@ impl<'a> Ui<'a> {
         w
     }
 
+    /// Etiqueta pílula com ponto de estado à esquerda (traduzida). Devolve a largura ocupada.
+    #[allow(dead_code)]
+    pub fn badge_dot(&self, x: f32, y: f32, h: f32, text: &str, color: Color) -> f32 {
+        let t = crate::i18n::tr(text);
+        self.badge_dot_raw(x, y, h, &t, color)
+    }
+
+    /// Etiqueta pílula com ponto de estado à esquerda (texto cru). Devolve a largura ocupada.
+    #[allow(dead_code)]
+    pub fn badge_dot_raw(&self, x: f32, y: f32, h: f32, text: &str, color: Color) -> f32 {
+        let tw = measure_raw(text, 11.5, Weight::Semibold);
+        let w = (tw + 28.0).max(38.0);
+        let r = rect(x, y, w, h);
+        self.c.round(r, h / 2.0, color.alpha(0.14));
+        self.c.round_line(r, h / 2.0, color.alpha(0.34), 1.0);
+        self.c.circle(r.x + 11.0, r.y + h / 2.0, 3.0, color);
+        self.c.text_raw(rect(r.x + 18.0, r.y, w - 24.0, h), text, 11.5, color, Align::Left, Weight::Semibold);
+        w
+    }
+
+    fn draw_switch_pill(&self, pill: Rect, t: f32, hover: bool, enabled: bool) {
+        let track = if enabled { rgb(0x252c3b).lerp(ACCENT.alpha(0.30), t) } else { SIDE };
+        let rim = if !enabled { BORDER } else if hover { BORDER2 } else { BORDER }.lerp(if enabled { ACCENT } else { BORDER }, t);
+        let rad = pill.h / 2.0;
+        self.c.round(pill, rad, track);
+        self.c.round_line(pill, rad, rim, 1.0);
+        let travel = (pill.w - pill.h).max(0.0);
+        let cx = pill.x + rad + travel * t;
+        let cy = pill.y + rad;
+        if enabled && t > 0.2 {
+            self.c.circle(cx, cy, rad * 0.85, ACCENT.alpha(0.22 * t));
+        }
+        let knob = if enabled { TEXT2.lerp(ACCENT, t) } else { MUTED.alpha(0.6) };
+        self.c.circle(cx, cy, (rad - 3.5).max(5.0), knob);
+    }
+
     /// Interruptor pílula moderno à esquerda + rótulo à direita.
     pub fn switch(&mut self, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
         let id = hash_id(key);
@@ -771,52 +807,222 @@ impl<'a> Ui<'a> {
         let hover = self.hover(r);
         let t = self.anim(id ^ 0x55, if *val { 1.0 } else { 0.0 }, 18.0);
         let pill = rect(r.x, r.y + (r.h - 20.0) / 2.0, 36.0, 20.0);
-        let track = rgb(0x252c3b).lerp(ACCENT.alpha(0.30), t);
-        let rim = if hover { BORDER2 } else { BORDER }.lerp(ACCENT, t);
-        self.c.round(pill, 10.0, track);
-        self.c.round_line(pill, 10.0, rim, 1.0);
-        let cx = pill.x + 10.0 + 16.0 * t;
-        let cy = pill.y + 10.0;
-        if t > 0.2 {
-            self.c.circle(cx, cy, 8.5, ACCENT.alpha(0.22 * t));
-        }
-        self.c.circle(cx, cy, 6.5, TEXT2.lerp(ACCENT, t));
-        self.c.text(rect(r.x + 44.0, r.y, (r.w - 44.0).max(0.0), r.h), label, 13.5, TEXT, Align::Left, Weight::Regular);
+        self.draw_switch_pill(pill, t, hover, true);
+        self.c.text_fit(rect(r.x + 44.0, r.y, (r.w - 44.0).max(0.0), r.h), label, 13.5, TEXT, Align::Left, Weight::Regular);
         clicked
     }
 
-    /// Cartão interativo com título, subtítulo e interruptor pílula à direita.
-    pub fn switch_tile(&mut self, key: &str, r: Rect, title: &str, sub: &str, val: &mut bool) -> bool {
+    /// Interruptor pílula à esquerda + rótulo com quebra de linha à direita.
+    #[allow(dead_code)]
+    pub fn switch_wrap(&mut self, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
         let id = hash_id(key);
-        let hover = self.hover(r);
         let n = self.s.targets.len();
         let clicked = self.clickable(id, r);
         if clicked {
             *val = !*val;
         }
+        self.named(n, label, a11y::Role::Check, Some(*val));
+        let hover = self.hover(r);
+        let t = self.anim(id ^ 0x56, if *val { 1.0 } else { 0.0 }, 18.0);
+        let pill = rect(r.x, r.y + 3.0, 36.0, 20.0);
+        self.draw_switch_pill(pill, t, hover, true);
+        self.c.text_wrap(rect(r.x + 44.0, r.y + 2.0, (r.w - 44.0).max(0.0), (r.h - 2.0).max(0.0)), label, 13.5, TEXT, Weight::Regular);
+        clicked
+    }
+
+    /// Rótulo à esquerda + interruptor pílula alinhado à direita.
+    #[allow(dead_code)]
+    pub fn switch_right(&mut self, key: &str, r: Rect, label: &str, val: &mut bool) -> bool {
+        let id = hash_id(key);
+        let n = self.s.targets.len();
+        let clicked = self.clickable(id, r);
+        if clicked {
+            *val = !*val;
+        }
+        self.named(n, label, a11y::Role::Check, Some(*val));
+        let hover = self.hover(r);
+        let t = self.anim(id ^ 0x58, if *val { 1.0 } else { 0.0 }, 18.0);
+        self.c.text_fit(rect(r.x, r.y, (r.w - 46.0).max(0.0), r.h), label, 13.5, TEXT, Align::Left, Weight::Regular);
+        let pill = rect(r.right() - 38.0, r.y + (r.h - 20.0) / 2.0, 36.0, 20.0);
+        self.draw_switch_pill(pill, t, hover, true);
+        clicked
+    }
+
+    /// Cartão interativo com título, subtítulo e interruptor pílula à direita.
+    pub fn switch_tile(&mut self, key: &str, r: Rect, title: &str, sub: &str, val: &mut bool) -> bool {
+        self.switch_tile_ex(key, r, title, sub, val, true, None)
+    }
+
+    /// Cartão interativo com opção de trava (`enabled`) e etiqueta opcional junto ao título.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_tile_ex(
+        &mut self,
+        key: &str,
+        r: Rect,
+        title: &str,
+        sub: &str,
+        val: &mut bool,
+        enabled: bool,
+        tag: Option<(&str, Color)>,
+    ) -> bool {
+        let id = hash_id(key);
+        let hover = enabled && self.hover(r);
+        let n = self.s.targets.len();
+        let clicked = enabled && self.clickable(id, r);
+        if clicked {
+            *val = !*val;
+        }
         self.named(n, title, a11y::Role::Check, Some(*val));
         let t = self.anim(id ^ 0x57, if *val { 1.0 } else { 0.0 }, 18.0);
-        let bg = if hover { CARD2 } else { CARD };
+        let bg = if !enabled { SIDE } else if hover { CARD2 } else { CARD };
         self.c.round(r, 12.0, bg);
-        let rim = if *val { ACCENT.alpha(0.30) } else if hover { BORDER2 } else { BORDER };
+        let rim = if !enabled { BORDER } else if *val { ACCENT.alpha(0.32) } else if hover { BORDER2 } else { BORDER };
         self.c.round_line(r, 12.0, rim, 1.0);
         if r.w > 28.0 {
             self.c.line(r.x + 12.0, r.y + 1.0, r.right() - 12.0, r.y + 1.0, SHEEN, 1.0);
         }
         let tw = (r.w - 68.0).max(20.0);
-        self.c.text_fit(rect(r.x + 14.0, r.y + 10.0, tw, 20.0), title, 13.5, TEXT, Align::Left, Weight::Semibold);
-        self.c.text_fit(rect(r.x + 14.0, r.y + 31.0, tw, 18.0), sub, 11.5, MUTED, Align::Left, Weight::Regular);
-        let pill = rect(r.right() - 52.0, r.y + (r.h - 22.0) / 2.0, 38.0, 22.0);
-        let track = rgb(0x252c3b).lerp(ACCENT.alpha(0.30), t);
-        self.c.round(pill, 11.0, track);
-        self.c.round_line(pill, 11.0, BORDER.lerp(ACCENT, t), 1.0);
-        let cx = pill.x + 11.0 + 16.0 * t;
-        let cy = pill.y + 11.0;
-        if t > 0.2 {
-            self.c.circle(cx, cy, 9.0, ACCENT.alpha(0.24 * t));
+        let mut title_w = tw;
+        if let Some((bt, bc)) = tag {
+            let bw = (measure(bt, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            if tw > bw + 56.0 {
+                let title_need = measure(title, 13.5, Weight::Semibold, None).0.min(tw - bw - 8.0);
+                self.badge(r.x + 14.0 + title_need + 8.0, r.y + 10.0, 20.0, bt, bc);
+                title_w = title_need;
+            }
         }
-        self.c.circle(cx, cy, 7.0, TEXT2.lerp(ACCENT, t));
+        let fg = if enabled { TEXT } else { TEXT2 };
+        self.c.text_fit(rect(r.x + 14.0, r.y + 10.0, title_w, 20.0), title, 13.5, fg, Align::Left, Weight::Semibold);
+        if r.h >= 66.0 {
+            self.c.text_wrap(rect(r.x + 14.0, r.y + 32.0, tw, (r.h - 38.0).max(16.0)), sub, 11.5, MUTED, Weight::Regular);
+        } else {
+            self.c.text_fit(rect(r.x + 14.0, r.y + 31.0, tw, 18.0), sub, 11.5, MUTED, Align::Left, Weight::Regular);
+        }
+        let pill = rect(r.right() - 52.0, r.y + (r.h - 22.0) / 2.0, 38.0, 22.0);
+        self.draw_switch_pill(pill, t, hover, enabled);
         clicked
+    }
+
+    /// Cartão de indicador numérico (KPI): rótulo superior, valor em destaque e detalhe inferior.
+    #[allow(dead_code)]
+    pub fn kpi_card(&self, r: Rect, label: &str, value: &str, sub: &str, accent: Color) {
+        self.card(r);
+        if r.w > 28.0 {
+            self.c.round(rect(r.x + 14.0, r.y + 1.0, (r.w - 28.0).min(42.0), 2.5), 1.25, accent.alpha(0.75));
+        }
+        self.c.text_fit(rect(r.x + 14.0, r.y + 10.0, (r.w - 28.0).max(0.0), 16.0), label, 11.5, MUTED, Align::Left, Weight::Semibold);
+        self.c.text_fit_raw(rect(r.x + 14.0, r.y + 28.0, (r.w - 28.0).max(0.0), 26.0), value, 20.0, TEXT, Align::Left, Weight::Semibold);
+        if !sub.is_empty() && r.h >= 72.0 {
+            self.c.text_fit_raw(rect(r.x + 14.0, r.bottom() - 22.0, (r.w - 28.0).max(0.0), 16.0), sub, 11.5, MUTED, Align::Left, Weight::Regular);
+        }
+    }
+
+    /// Altura exata necessária para `banner` numa largura `w`, evitando qualquer corte de texto.
+    #[allow(dead_code)]
+    pub fn banner_h(w: f32, title: &str, body: &str) -> f32 {
+        let tw = (w - 34.0).max(80.0);
+        let th = if title.is_empty() { 0.0 } else { 20.0 };
+        let bh = if body.is_empty() { 0.0 } else { measure(body, 12.5, Weight::Regular, Some(tw)).1.ceil() };
+        (20.0 + th + if !title.is_empty() && !body.is_empty() { 4.0 } else { 0.0 } + bh).max(40.0)
+    }
+
+    /// Faixa tonal de aviso/informação com barra lateral colorida (sem gradiente arco-íris).
+    #[allow(dead_code)]
+    pub fn banner(&self, r: Rect, title: &str, body: &str, color: Color) {
+        self.c.round(r, 10.0, color.alpha(0.08));
+        self.c.round_line(r, 10.0, color.alpha(0.30), 1.0);
+        self.c.round(rect(r.x + 1.0, r.y + 7.0, 3.0, (r.h - 14.0).max(6.0)), 1.5, color);
+        let tx = r.x + 14.0;
+        let tw = (r.w - 26.0).max(0.0);
+        let mut y = r.y + 9.0;
+        if !title.is_empty() {
+            self.c.text_fit(rect(tx, y, tw, 18.0), title, 13.0, color, Align::Left, Weight::Semibold);
+            y += 22.0;
+        }
+        if !body.is_empty() {
+            self.c.text_wrap(rect(tx, y, tw, (r.bottom() - y - 6.0).max(16.0)), body, 12.5, TEXT2, Weight::Regular);
+        }
+    }
+
+    /// Barra de progresso arredondada com transição tonal sutil de uma única cor.
+    #[allow(dead_code)]
+    pub fn progress_bar(&self, r: Rect, frac: f32, color: Color) {
+        let rad = r.h / 2.0;
+        self.c.round(r, rad, LINE);
+        let f = frac.clamp(0.0, 1.0);
+        let fw = (r.w * f).max(if f > 0.0 { r.h.min(r.w) } else { 0.0 });
+        if fw > 0.5 {
+            self.c.round_grad_h(rect(r.x, r.y, fw, r.h), rad, &[(0.0, color.lerp(WHITE, 0.14)), (1.0, color.lerp(BG, 0.14))]);
+        }
+    }
+
+    /// Largura de uma pílula de filtro (`pill_chip`) já traduzida.
+    #[allow(dead_code)]
+    pub fn pill_chip_w(label: &str) -> f32 {
+        (measure(label, 12.0, Weight::Semibold, None).0 + 22.0).max(40.0)
+    }
+
+    /// Largura de uma pílula de filtro com texto cru (ex.: com contadores dinâmicos).
+    #[allow(dead_code)]
+    pub fn pill_chip_raw_w(label: &str) -> f32 {
+        (measure_raw(label, 12.0, Weight::Semibold) + 22.0).max(40.0)
+    }
+
+    /// Pílula selecionável para filtros rápidos.
+    #[allow(dead_code)]
+    pub fn pill_chip(&mut self, key: &str, r: Rect, label: &str, active: bool, color: Color) -> bool {
+        let t = crate::i18n::tr(label);
+        self.pill_chip_raw(key, r, &t, active, color)
+    }
+
+    /// Pílula selecionável para filtros rápidos com texto cru.
+    #[allow(dead_code)]
+    pub fn pill_chip_raw(&mut self, key: &str, r: Rect, label: &str, active: bool, color: Color) -> bool {
+        let id = hash_id(key);
+        let hover = self.hover(r);
+        let n = self.s.targets.len();
+        let clicked = self.clickable(id, r);
+        self.named(n, label, a11y::Role::Tab, Some(active));
+        let rad = r.h / 2.0;
+        if active {
+            self.c.round(r, rad, color.alpha(0.16));
+            self.c.round_line(r, rad, color.alpha(0.48), 1.0);
+            self.c.text_fit_raw(r.inset_xy(6.0, 0.0), label, 12.0, color, Align::Center, Weight::Semibold);
+        } else {
+            self.c.round(r, rad, if hover { CARD2 } else { CARD });
+            self.c.round_line(r, rad, if hover { BORDER2 } else { BORDER }, 1.0);
+            self.c.text_fit_raw(r.inset_xy(6.0, 0.0), label, 12.0, if hover { TEXT } else { TEXT2 }, Align::Center, Weight::Regular);
+        }
+        clicked
+    }
+
+    /// Botão secundário com tom semântico (`OK`, `WARN`, `REC`, `ACCENT`), sem competir com `button_prism`.
+    #[allow(dead_code)]
+    pub fn button_tone(&mut self, key: &str, r: Rect, label: &str, tone: Color, on: bool) -> bool {
+        let id = hash_id(key);
+        let hover = on && self.hover(r);
+        let n = self.s.targets.len();
+        let clicked = on && self.clickable(id, r);
+        self.named(n, label, a11y::Role::Button, None);
+        if on {
+            self.c.round(r, 9.0, tone.alpha(if hover { 0.22 } else { 0.13 }));
+            self.c.round_line(r, 9.0, tone.alpha(if hover { 0.56 } else { 0.36 }), 1.0);
+            self.c.text_fit(rect(r.x + 6.0, r.y, r.w - 12.0, r.h), label, 13.5, tone, Align::Center, Weight::Semibold);
+        } else {
+            self.c.round(r, 9.0, SIDE);
+            self.c.round_line(r, 9.0, BORDER, 1.0);
+            self.c.text_fit(rect(r.x + 6.0, r.y, r.w - 12.0, r.h), label, 13.5, MUTED, Align::Center, Weight::Regular);
+        }
+        clicked
+    }
+
+    /// Linha chave-valor alinhada com divisória inferior sutil.
+    #[allow(dead_code)]
+    pub fn kv_row(&self, r: Rect, key: &str, val: &str, val_color: Color) {
+        let kw = (r.w * 0.46).max(60.0);
+        self.c.text_fit(rect(r.x, r.y, kw, r.h), key, 12.5, MUTED, Align::Left, Weight::Regular);
+        self.c.text_fit_raw(rect(r.x + kw + 6.0, r.y, (r.w - kw - 6.0).max(0.0), r.h), val, 12.5, val_color, Align::Right, Weight::Semibold);
+        self.c.line(r.x, r.bottom() - 0.5, r.right(), r.bottom() - 0.5, LINE.alpha(0.55), 1.0);
     }
 
     pub fn title(&self, r: Rect, s: &str) {
@@ -1769,5 +1975,14 @@ mod tests {
         assert_eq!(s.tab_move(true), Some((60.0, 25.0)));
         (s.mx, s.my) = (60.0, 415.0);
         assert_eq!(s.tab_move(true), Some((60.0, 125.0)));
+    }
+
+    #[test]
+    fn banner_and_chip_metrics_are_bounded() {
+        let h_short = Ui::banner_h(420.0, "Aviso", "Texto curto.");
+        let h_long = Ui::banner_h(180.0, "Aviso", "Texto bem mais longo que precisa quebrar em várias linhas dentro de um painel estreito.");
+        assert!(h_short >= 40.0);
+        assert!(h_long > h_short);
+        assert!(Ui::pill_chip_raw_w("Todos (12)") >= 40.0);
     }
 }

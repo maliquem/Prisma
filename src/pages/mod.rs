@@ -897,48 +897,62 @@ fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
     }
 }
 
-/// Liga e desliga as funções, em Configurações e nas boas-vindas: nome, o que faz e a caixa, em
-/// duas colunas por grupo. Sai de `NAV`: página nova entra sozinha.
+/// Liga e desliga as funções, em Configurações e nas boas-vindas: cartões com interruptor pílula
+/// em duas colunas por grupo. Sai de `NAV`: página nova entra sozinha.
 pub fn funcs_list(ui: &mut Ui, app: &mut App, r: Rect) {
-    const ROW: f32 = 84.0;
+    funcs_list_filtered(ui, app, r, "", false);
+}
+
+/// Variante de `funcs_list` com filtro por texto e opção de exibir itens protegidos (`Sempre ativa`).
+pub fn funcs_list_filtered(ui: &mut Ui, app: &mut App, r: Rect, query: &str, show_always: bool) {
+    const ROW: f32 = 82.0;
     const CAP: f32 = 30.0;
-    let col = ((r.w - 28.0) / 2.0).floor();
+    let q = query.trim().to_lowercase();
+    let cols = if r.w < 540.0 { 1 } else { 2 };
+    let col = if cols == 1 { r.w - 14.0 } else { ((r.w - 28.0) / 2.0).floor() };
     // Primeiro onde fica cada coisa (a rolagem pede a altura toda), depois o desenho.
     let mut cells: Vec<(Option<usize>, usize, Rect)> = Vec::new();
     let (mut y, mut group, mut k) = (0.0, usize::MAX, 0);
-    for (i, _) in NAV.iter().enumerate().filter(|(_, n)| exists(n.0) && !ALWAYS.contains(&n.0)) {
+    for (i, n) in NAV.iter().enumerate().filter(|(_, n)| exists(n.0) && (show_always || !ALWAYS.contains(&n.0))) {
+        if !q.is_empty() {
+            let lbl = crate::i18n::tr(n.1).to_lowercase();
+            let what = crate::i18n::tr(n.3).to_lowercase();
+            if !lbl.contains(&q) && !what.contains(&q) {
+                continue;
+            }
+        }
         if group_of(i) != group {
             group = group_of(i);
-            if k % 2 == 1 {
+            if k % cols != 0 {
                 y += ROW;
             }
             k = 0;
             cells.push((Some(group), i, rect(r.x, r.y + y, r.w, CAP)));
             y += CAP;
         }
-        let x = if k % 2 == 0 { r.x } else { r.x + col + 12.0 };
+        let x = if cols == 1 || k % 2 == 0 { r.x } else { r.x + col + 12.0 };
         cells.push((None, i, rect(x, r.y + y, col, ROW - 8.0)));
         k += 1;
-        if k % 2 == 0 {
+        if k % cols == 0 {
             y += ROW;
         }
     }
-    if k % 2 == 1 {
+    if k % cols != 0 {
         y += ROW;
     }
-    ui.begin_scroll("funcs", r, y);
+    ui.begin_scroll("funcs", r, y.max(1.0));
     for (cap, i, c) in cells {
         if let Some(g) = cap {
-            ui.c.text(rect(c.x, c.y + 6.0, c.w, c.h - 6.0), GROUPS[g].0, 13.0, MUTED, Align::Left, Weight::Semibold);
+            ui.c.text(rect(c.x, c.y + 6.0, c.w, c.h - 6.0), GROUPS[g].0, 12.5, MUTED, Align::Left, Weight::Semibold);
             continue;
         }
         let (page, label, _, what) = NAV[i];
-        ui.card(c);
-        let mut on = is_on(&app.cfg, page);
-        if ui.check(&format!("func-{label}"), rect(c.x + 14.0, c.y + 6.0, c.w - 28.0, 28.0), label, &mut on) {
+        let locked = ALWAYS.contains(&page);
+        let mut on = if locked { true } else { is_on(&app.cfg, page) };
+        let tag = locked.then_some(("Sempre ativa", OK));
+        if ui.switch_tile_ex(&format!("func-{label}"), c, label, what, &mut on, !locked, tag) {
             app.set_func(page, on);
         }
-        ui.c.text_wrap(rect(c.x + 42.0, c.y + 34.0, c.w - 56.0, c.h - 38.0), what, 12.0, MUTED, Weight::Regular);
     }
     ui.end_scroll();
 }
