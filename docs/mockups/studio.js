@@ -70,13 +70,13 @@
     {
       name: 'Manutenção',
       items: [
-        { page: 'Search', label: 'Pesquisar', ico: 'find', sub: 'Acha arquivos e pastas pelo nome em todos os discos.' },
-        { page: 'Diag', label: 'Diagnóstico', ico: 'diag', kw: 'stutter dpc mpo hpet shader cache', sub: 'Varredura determinística de hardware, discos, boot, memória, GPU e energia.' },
-        { page: 'Tweaks', label: 'Ajustes do Windows', ico: 'tw', sub: 'Só o que tem efeito comprovado. Tudo pode ser desfeito.' },
-        { page: 'Tools', label: 'Ferramentas', ico: 'tool', sub: 'O que o Windows esconde em linha de comando, em português.' },
-        { page: 'Copies', label: 'Cópias', ico: 'copy', sub: 'Cópias com pausa e conferência, e listas agendadas.' },
-        { page: 'Backup', label: 'Backup', ico: 'cloud', sub: 'Envia as pastas e arquivos escolhidos para o seu Google Drive.' },
-        { page: 'Updates', label: 'Atualizações', ico: 'upd', sub: 'Avisa quando sai driver da NVIDIA ou atualização do Windows.' },
+        { page: 'Search', label: 'Pesquisar', ico: 'find', screenId: 'search', sub: 'Acha arquivos e pastas pelo nome em todos os discos.' },
+        { page: 'Diag', label: 'Diagnóstico', ico: 'diag', screenId: 'diag', kw: 'stutter dpc mpo hpet shader cache', sub: 'Varredura determinística de hardware, discos, boot, memória, GPU e energia.' },
+        { page: 'Tweaks', label: 'Ajustes do Windows', ico: 'tw', screenId: 'tweaks', sub: 'Só o que tem efeito comprovado. Tudo pode ser desfeito.' },
+        { page: 'Tools', label: 'Ferramentas', ico: 'tool', screenId: 'tools', sub: 'O que o Windows esconde em linha de comando, em português.' },
+        { page: 'Copies', label: 'Cópias', ico: 'copy', screenId: 'copies', sub: 'Cópias com pausa e conferência, e listas agendadas.' },
+        { page: 'Backup', label: 'Backup', ico: 'cloud', screenId: 'backup', sub: 'Envia as pastas e arquivos escolhidos para o seu Google Drive.' },
+        { page: 'Updates', label: 'Atualizações', ico: 'upd', screenId: 'updates', sub: 'Avisa quando sai driver da NVIDIA ou atualização do Windows.' },
         { page: 'Optimize', label: 'Otimizar', ico: 'opt', screenId: 'optimize', kw: 'ram memoria limpar', sub: 'Fecha programas parados antes de jogar. Nada fecha sem confirmar.' },
         { page: 'Energy', label: 'Energia', ico: 'pow', screenId: 'energy', kw: 'prisma jogo repouso epp boost x3d s0ix', sub: 'Troca o plano de energia sozinho entre repouso, carga alta e jogo.' },
       ],
@@ -128,7 +128,14 @@
     ...(window.PRISMA_BATCH3B?.screens || []),
   ];
   if (b3Screens.length) {
-    BATCHES.push({ id: 'b3', name: 'Lote 3 · Sistema', fullName: 'Lote 3 · Sistema', screens: b3Screens });
+    BATCHES.push({ id: 'b3', name: 'Lote 3', fullName: 'Lote 3 · Sistema', preApproved: true, screens: b3Screens });
+  }
+  const b4Screens = [
+    ...(window.PRISMA_BATCH4A?.screens || []),
+    ...(window.PRISMA_BATCH4B?.screens || []),
+  ];
+  if (b4Screens.length) {
+    BATCHES.push({ id: 'b4', name: 'Lote 4 · Manutenção', fullName: 'Lote 4 · Manutenção', screens: b4Screens });
   }
   const allScreens = BATCHES.flatMap((b) => b.screens);
   const batchOfScreen = (id) => BATCHES.find((b) => b.screens.some((s) => s.id === id)) || BATCHES[BATCHES.length - 1];
@@ -136,8 +143,8 @@
   function loadApprovals() {
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch {}
-    // Marca Lote 1 e Lote 2 como aprovados (decisão confirmada pela usuária) se ainda não editados localmente.
-    for (const id of [...batch.screens.map((s) => s.id), ...b2Screens.map((s) => s.id)]) {
+    // Marca Lotes 1, 2 e 3 como aprovados (decisão confirmada pela usuária) se ainda não editados localmente.
+    for (const id of [...batch.screens.map((s) => s.id), ...b2Screens.map((s) => s.id), ...b3Screens.map((s) => s.id)]) {
       if (!saved[id]) saved[id] = { status: 'ok', note: '' };
     }
     return saved;
@@ -152,7 +159,7 @@
     screenId: defaultBatch.screens[0].id,
     stateIdx: 0,
     compact: false,
-    folded: [false, true, true, true, true],
+    folded: [true, false, true, true, true],
     paletteOpen: false,
     paletteQuery: '',
     paletteSel: 0,
