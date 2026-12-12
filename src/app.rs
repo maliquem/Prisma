@@ -4966,7 +4966,8 @@ impl App {
                 self.palette.close();
                 m.ui.modal = false;
                 m.ui.focus = 0;
-            } else {
+            } else if !m.ui.asking() {
+                m.ui.close_popup();
                 self.palette.open();
                 m.ui.modal = true;
                 crate::ui::focus_on(&mut m.ui, "pal-q");
@@ -4983,7 +4984,10 @@ impl App {
         }
         if self.palette.open && m.ui.capturing == 0 {
             crate::ui::focus_on(&mut m.ui, "pal-q");
-            if nav_key(&mut m.ui, vk) {
+            if matches!(vk, 0x23 | 0x24) {
+                m.ui.nav.push((vk, 0));
+                self.invalidate();
+            } else if nav_key(&mut m.ui, vk) {
                 self.invalidate();
             }
             return;

@@ -1165,7 +1165,7 @@ fn draw_journal_sheet(ui: &mut Ui, app: &mut App) {
         1.0,
         &[(0.0, ACCENT_DEEP.alpha(0.20)), (0.5, ACCENT.alpha(0.78)), (1.0, ACCENT_DEEP.alpha(0.20))],
     );
-    if !just && ui.s.released && !sh.contains(ui.s.mx, ui.s.my) {
+    if !just && !ui.s.modal && !ui.asking() && ui.s.released && !sh.contains(ui.s.mx, ui.s.my) {
         app.diag.show_journal = false;
         ui.s.needs_redraw = true;
     }

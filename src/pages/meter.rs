@@ -639,7 +639,7 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         let mut ls = g.limit_mode.min(3) as usize;
         if ui.select(&format!("mt-l{i}"), field_rect(ui, 2, "Limitador"), &opts(&["Desligado", "Automático", "Manual", "Dinâmico"]), &mut ls) {
             g.limit_mode = ls as u8;
-            if ls == 1 || (ls == 3 && g.limit_fps == 0) {
+            if ls == 1 || g.limit_fps == 0 {
                 g.limit_fps = cap;
                 if ls == 1 {
                     g.measured = false;

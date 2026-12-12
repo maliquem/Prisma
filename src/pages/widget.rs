@@ -52,8 +52,16 @@ fn draw_detail_panel_preview(ui: &Ui, app: &App, r: Rect) {
     y += 22.0;
     ui.progress_bar(rect(ix, y, iw, 4.0), s.cpu / 100.0, cpu_col);
     y += 9.0;
-    let ghz = if s.ghz > 0.01 { format!("Velocidade: {:.2} GHz", s.ghz).replace('.', crate::i18n::comma()) } else { "Velocidade: —".to_string() };
-    let ctemp = s.cpu_temp.map_or_else(|| "Temp: —".to_string(), |t| format!("Temp: {t:.0} °C"));
+    let ghz = if s.ghz > 0.01 {
+        let v = format!("{:.2}", s.ghz).replace('.', crate::i18n::comma());
+        crate::i18n::tr("Velocidade: {} GHz").replace("{}", &v)
+    } else {
+        crate::i18n::tr("Velocidade: —").into_owned()
+    };
+    let ctemp = s.cpu_temp.map_or_else(
+        || crate::i18n::tr("Temp: —").into_owned(),
+        |t| crate::i18n::tr("Temp: {} °C").replace("{}", &format!("{t:.0}")),
+    );
     ui.c.text_fit_raw(rect(ix, y, iw * 0.58, 16.0), &ghz, 11.5, MUTED, Align::Left, Weight::Regular);
     ui.c.text_fit_raw(rect(ix + iw * 0.58, y, iw * 0.42, 16.0), &ctemp, 11.5, MUTED, Align::Right, Weight::Regular);
     y += 17.0;
@@ -67,9 +75,12 @@ fn draw_detail_panel_preview(ui: &Ui, app: &App, r: Rect) {
             sum += v;
         }
         let avg = sum / s.hist_cpu.len() as f32;
-        format!("Mín/méd/máx (1 min): {mn:.0}% / {avg:.0}% / {mx:.0}%")
+        crate::i18n::tr("Mín/méd/máx (1 min): {}% / {}% / {}%")
+            .replacen("{}", &format!("{mn:.0}"), 1)
+            .replacen("{}", &format!("{avg:.0}"), 1)
+            .replacen("{}", &format!("{mx:.0}"), 1)
     } else {
-        "Mín/méd/máx (1 min): —".to_string()
+        crate::i18n::tr("Mín/méd/máx (1 min): —").into_owned()
     };
     ui.c.text_fit_raw(rect(ix, y, iw, 16.0), &hist_txt, 11.5, MUTED, Align::Left, Weight::Regular);
     y += 22.0;
@@ -85,7 +96,10 @@ fn draw_detail_panel_preview(ui: &Ui, app: &App, r: Rect) {
     ui.progress_bar(rect(ix, y, iw, 4.0), ram_pct / 100.0, ram_col);
     y += 9.0;
     let avail = s.ram_total.saturating_sub(s.ram_used);
-    let ram_sub = format!("Em uso: {} de {} · Livre: {}", fmt_gb(s.ram_used), fmt_gb(s.ram_total), fmt_gb(avail));
+    let ram_sub = crate::i18n::tr("Em uso: {} de {} · Livre: {}")
+        .replacen("{}", &fmt_gb(s.ram_used), 1)
+        .replacen("{}", &fmt_gb(s.ram_total), 1)
+        .replacen("{}", &fmt_gb(avail), 1);
     ui.c.text_fit_raw(rect(ix, y, iw, 16.0), &ram_sub, 11.5, MUTED, Align::Left, Weight::Regular);
     y += 22.0;
 
@@ -99,10 +113,12 @@ fn draw_detail_panel_preview(ui: &Ui, app: &App, r: Rect) {
     ui.progress_bar(rect(ix, y, iw, 4.0), s.gpu.util / 100.0, gpu_col);
     y += 9.0;
     let g_left = match (s.gpu.temp > 0, s.gpu.fan > 0) {
-        (true, true) => format!("{} °C · Ventoinha {}%", s.gpu.temp, s.gpu.fan),
+        (true, true) => crate::i18n::tr("{} °C · Ventoinha {}%")
+            .replacen("{}", &s.gpu.temp.to_string(), 1)
+            .replacen("{}", &s.gpu.fan.to_string(), 1),
         (true, false) => format!("{} °C", s.gpu.temp),
-        (false, true) => format!("Ventoinha {}%", s.gpu.fan),
-        (false, false) => "Leitura da GPU aguardando".to_string(),
+        (false, true) => crate::i18n::tr("Ventoinha {}%").replace("{}", &s.gpu.fan.to_string()),
+        (false, false) => crate::i18n::tr("Leitura da GPU aguardando").into_owned(),
     };
     let g_right = if s.gpu.watts > 0.5 && s.gpu.power_limit > 0.5 {
         format!("{:.0} W / {:.0} W", s.gpu.watts, s.gpu.power_limit)
@@ -121,7 +137,7 @@ fn draw_detail_panel_preview(ui: &Ui, app: &App, r: Rect) {
     ui.c.line(ix, y, ix + iw, y, LINE.alpha(0.7), 1.0);
     y += 8.0;
     let plan = if app.widget.status.plan.is_empty() { "—" } else { app.widget.status.plan.as_str() };
-    let st_left = format!("Plano: {plan}");
+    let st_left = crate::i18n::tr("Plano: {}").replace("{}", plan);
     let st_right = format!("HDR: {} · VRR: {}", on_off_lbl(app.widget.status.hdr), on_off_lbl(app.widget.status.vrr));
     ui.c.text_fit_raw(rect(ix, y, iw * 0.52, 16.0), &st_left, 11.5, TEXT2, Align::Left, Weight::Regular);
     ui.c.text_fit_raw(rect(ix + iw * 0.52, y, iw * 0.48, 16.0), &st_right, 11.5, TEXT2, Align::Right, Weight::Regular);

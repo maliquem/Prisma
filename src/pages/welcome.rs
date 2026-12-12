@@ -300,14 +300,15 @@ fn draw_funcs(ui: &mut Ui, app: &mut App, full: Rect, c: Choices) {
     }
 
     // Rodapé do Passo 2
-    ui.c.round(rect(x, div_y + 1.0, w, (full.h - div_y - 1.0).max(56.0)), 0.0, BG);
     ui.c.line(x, div_y, x + w, div_y, LINE, 1.0);
     let go = rect(x + w - 150.0, bottom, 150.0, 40.0);
     let back = rect(go.x - 138.0, bottom, 128.0, 40.0);
     let hint_w = (back.x - x - 14.0).max(0.0);
     if hint_w >= 140.0 {
+        let hint_r = rect(x, bottom, hint_w, 40.0);
+        ui.c.round(hint_r, 0.0, BG);
         ui.c.text_fit(
-            rect(x, bottom, hint_w, 40.0),
+            hint_r,
             "Cada switch vale na hora; Continuar aplica o primeiro passo.",
             12.0,
             MUTED,

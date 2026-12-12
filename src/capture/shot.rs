@@ -753,7 +753,10 @@ pub fn open(frame: Frame, mon: HMONITOR, dir: String, hdr_file: bool, area: Opti
             return;
         };
         let dpi = GetDpiForWindow(h) as f32;
-        let Ok((rt, base)) = WindowSurface::new(pw as u32, ph as u32, dpi) else { return };
+        let Ok((rt, base)) = WindowSurface::new(pw as u32, ph as u32, dpi) else {
+            let _ = DestroyWindow(h);
+            return;
+        };
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
             dpiX: dpi,
@@ -765,6 +768,7 @@ pub fn open(frame: Frame, mon: HMONITOR, dir: String, hdr_file: bool, area: Opti
             frame.w * 4,
             &props,
         ) else {
+            let _ = DestroyWindow(h);
             return;
         };
         let scale = dpi / 96.0;

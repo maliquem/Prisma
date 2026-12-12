@@ -464,7 +464,7 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
         ];
         for (fid, flbl, fcol) in &chips {
             let pw = Ui::pill_chip_raw_w(flbl);
-            if cx + pw <= l.right() - 140.0 {
+            if cx + pw <= l.right() - 12.0 {
                 if ui.pill_chip_raw(&format!("un-lf-{fid}"), rect(cx, l.y + 12.0, pw, 26.0), flbl, lf == *fid, *fcol) {
                     lf = *fid;
                     ST.with(|s| s.borrow_mut().left_filter = lf);
@@ -473,7 +473,10 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
                 cx += pw + 6.0;
             }
         }
-        ui.c.text_fit(rect(l.right() - 220.0, l.y + 12.0, 208.0, 26.0), "Marque apenas o que deseja remover", 11.5, MUTED, Align::Right, Weight::Regular);
+        let hint_w = (l.right() - 12.0 - cx - 8.0).min(208.0);
+        if hint_w >= 110.0 {
+            ui.c.text_fit(rect(l.right() - 12.0 - hint_w, l.y + 12.0, hint_w, 26.0), "Marque apenas o que deseja remover", 11.5, MUTED, Align::Right, Weight::Regular);
+        }
         ui.c.line(l.x + 12.0, l.y + 45.0, l.right() - 12.0, l.y + 45.0, LINE, 1.0);
 
         let vis_idx: Vec<usize> = left

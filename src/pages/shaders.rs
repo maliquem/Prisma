@@ -1363,7 +1363,12 @@ fn lib_keys_tab(
     };
     let lib_iw = (lw - 32.0).max(160.0);
     let lib_st_h = crate::ui::gfx::measure(&lib_status, 13.0, Weight::Regular, Some(lib_iw)).1.ceil();
-    let lib_card_h = 56.0 + lib_st_h + if dl_on { 18.0 } else { 0.0 } + 12.0 + 34.0 + 12.0 + 34.0 + 16.0;
+    let dl_lbl = if have_lib { "Atualizar biblioteca" } else { "Baixar biblioteca" };
+    let dl_bw = (crate::ui::gfx::measure(dl_lbl, 13.5, Weight::Semibold, None).0 + 26.0).clamp(138.0, 190.0);
+    let open_bw = (crate::ui::gfx::measure("Abrir pasta", 13.5, Weight::Regular, None).0 + 24.0).clamp(96.0, 136.0);
+    let br_bw = (crate::ui::gfx::measure("Explorar presets…", 13.5, Weight::Regular, None).0 + 24.0).clamp(130.0, 176.0);
+    let br_wrap = dl_bw + 8.0 + open_bw + 8.0 + br_bw > lib_iw;
+    let lib_card_h = 56.0 + lib_st_h + if dl_on { 18.0 } else { 0.0 } + 12.0 + 34.0 + if br_wrap { 40.0 } else { 0.0 } + 12.0 + 34.0 + 16.0;
     let c_lib = rect(r.x, r.y, lw, lib_card_h);
     ui.card(c_lib);
     if have_lib && !dl_on {
@@ -1395,10 +1400,6 @@ fn lib_keys_tab(
         ui.progress_bar(rect(lx, y, lib_iw, 6.0), f, ACCENT);
         y += 16.0;
     }
-    let dl_lbl = if have_lib { "Atualizar biblioteca" } else { "Baixar biblioteca" };
-    let dl_bw = (crate::ui::gfx::measure(dl_lbl, 13.5, Weight::Semibold, None).0 + 26.0).clamp(138.0, 190.0);
-    let open_bw = (crate::ui::gfx::measure("Abrir pasta", 13.5, Weight::Regular, None).0 + 24.0).clamp(96.0, 136.0);
-    let br_bw = (crate::ui::gfx::measure("Explorar presets…", 13.5, Weight::Regular, None).0 + 24.0).clamp(130.0, 176.0);
     let dl_hit = if !have_lib {
         ui.button_prism("shd-dl", rect(lx, y, dl_bw, 34.0), dl_lbl, !dl_on)
     } else {
@@ -1411,8 +1412,12 @@ fn lib_keys_tab(
         let _ = std::fs::create_dir_all(lib);
         let _ = std::process::Command::new("explorer").arg(lib).spawn();
     }
-    let br_x = lx + dl_bw + 8.0 + open_bw + 8.0;
-    if br_x + br_bw <= lx + lib_iw && ui.button_ex("shd-lib-browse", rect(br_x, y, br_bw, 34.0), "Explorar presets…", false, have_lib) {
+    let (br_x, br_y) = if br_wrap {
+        (lx, y + 40.0)
+    } else {
+        (lx + dl_bw + 8.0 + open_bw + 8.0, y)
+    };
+    if ui.button_ex("shd-lib-browse", rect(br_x, br_y, br_bw.min(lib_iw), 34.0), "Explorar presets…", false, have_lib) {
         if s.profiles.is_empty() {
             app.toast.info("Adicione um jogo primeiro para carregar um preset.");
         } else {
@@ -1420,7 +1425,7 @@ fn lib_keys_tab(
             s.lib = None;
         }
     }
-    y += 44.0;
+    y = br_y + 44.0;
     let path_r = rect(lx, y, lib_iw, 34.0);
     ui.c.round(path_r, 8.0, BG);
     ui.c.round_line(path_r, 8.0, BORDER, 1.0);

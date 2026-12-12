@@ -215,6 +215,17 @@ impl UiState {
         self.popup.is_some() || self.ask.is_some() || self.modal
     }
 
+    /// Há uma pergunta modal (`ask`/`notice`) aberta agora.
+    pub fn asking(&self) -> bool {
+        self.ask.is_some()
+    }
+
+    /// Fecha qualquer lista suspensa ou menu de contexto aberto.
+    pub fn close_popup(&mut self) {
+        self.popup = None;
+        self.popup_new = false;
+    }
+
     /// Libera o cache de ícones e imagens (ex.: ao minimizar ou recriar o alvo de desenho).
     pub fn clear_icons(&mut self) {
         self.icons.clear();
@@ -1337,7 +1348,7 @@ impl<'a> Ui<'a> {
         let b = rect(((vw - w) / 2.0).floor(), ((vh - h) / 2.0).floor(), w, h);
         self.c.round(b, 14.0, CARD2);
         self.c.round_line(b, 14.0, BORDER2, 1.0);
-        self.blocked = self.s.popup.is_some() || self.s.ask.is_some();
+        self.blocked = self.s.popup.is_some() || self.s.ask.is_some() || self.s.modal;
         b
     }
 

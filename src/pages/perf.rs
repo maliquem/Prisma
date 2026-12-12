@@ -226,18 +226,35 @@ fn detail(ui: &mut Ui, app: &mut App, r: Rect, s: &Snapshot) {
         lines.push((format!("GPU {n}"), fmt_pct(g.eng[i].min(100.0)), load_color(g.eng[i])));
     }
 
-    let kv_area = rect(r.x + 12.0, r.y + 56.0, (r.w - 24.0).max(60.0), (r.h - 154.0).max(40.0));
-    const KV_H: f32 = 25.0;
-    ui.begin_scroll("perf-det", kv_area, lines.len() as f32 * KV_H);
-    for (i, (k, v, vc)) in lines.iter().enumerate() {
-        ui.kv_row(rect(kv_area.x + 2.0, kv_area.y + i as f32 * KV_H, (kv_area.w - 4.0).max(40.0), KV_H), k, v, *vc);
+    let compact_footer = r.h < 210.0;
+    let footer_h = if compact_footer { 52.0 } else { 94.0 };
+    let kv_h = (r.bottom() - footer_h - 6.0 - (r.y + 56.0)).max(0.0);
+    if kv_h >= 20.0 {
+        let kv_area = rect(r.x + 12.0, r.y + 56.0, (r.w - 24.0).max(60.0), kv_h);
+        const KV_H: f32 = 25.0;
+        ui.begin_scroll("perf-det", kv_area, lines.len() as f32 * KV_H);
+        for (i, (k, v, vc)) in lines.iter().enumerate() {
+            ui.kv_row(rect(kv_area.x + 2.0, kv_area.y + i as f32 * KV_H, (kv_area.w - 4.0).max(40.0), KV_H), k, v, *vc);
+        }
+        ui.end_scroll();
     }
-    ui.end_scroll();
 
     let exe = g.exe.clone();
     let pids = g.pids.clone();
-    ui.c.line(r.x + 14.0, r.bottom() - 94.0, r.right() - 14.0, r.bottom() - 94.0, LINE, 1.0);
-    if ui.button_prism("perf-meter", rect(r.x + 14.0, r.bottom() - 86.0, r.w - 28.0, 34.0), "Abrir no Medidor", path.is_some()) {
+    ui.c.line(r.x + 14.0, r.bottom() - footer_h, r.right() - 14.0, r.bottom() - footer_h, LINE, 1.0);
+    let (r_meter, r_end) = if compact_footer {
+        let bw = ((r.w - 36.0) / 2.0).max(40.0);
+        (
+            rect(r.x + 14.0, r.bottom() - 44.0, bw, 34.0),
+            rect(r.x + 14.0 + bw + 8.0, r.bottom() - 44.0, bw, 34.0),
+        )
+    } else {
+        (
+            rect(r.x + 14.0, r.bottom() - 86.0, r.w - 28.0, 34.0),
+            rect(r.x + 14.0, r.bottom() - 44.0, r.w - 28.0, 34.0),
+        )
+    };
+    if ui.button_prism("perf-meter", r_meter, "Abrir no Medidor", path.is_some()) {
         if let Some(p) = &path {
             app.add_meter_game(&exe, p);
             app.page = Page::Meter;
@@ -247,7 +264,7 @@ fn detail(ui: &mut Ui, app: &mut App, r: Rect, s: &Snapshot) {
     }
     if ui.button_tone(
         "perf-end",
-        rect(r.x + 14.0, r.bottom() - 44.0, r.w - 28.0, 34.0),
+        r_end,
         "Finalizar tarefa",
         REC,
         !crate::optimizer::is_system(&exe),

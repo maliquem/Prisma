@@ -836,6 +836,9 @@ fn options(ui: &mut Ui, app: &mut App, r: Rect) {
 
 /// Teclas da lista. Devolve true se alguma mudou algo.
 fn keys(ui: &mut Ui, app: &mut App, pop: bool, page: usize) -> bool {
+    if !pop && (ui.s.modal || ui.asking()) {
+        return false;
+    }
     let nav = std::mem::take(&mut ui.s.nav);
     let mut any = false;
     for (vk, mods) in nav {
