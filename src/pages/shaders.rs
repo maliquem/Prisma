@@ -7,7 +7,7 @@ use std::process::Child;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use super::picker::{self, Target};
+use super::picker::Target;
 use super::*;
 use crate::shader_profile::{self as sp, params, Keys, Param, Pass, Profile};
 
@@ -29,7 +29,14 @@ struct Browse {
 
 #[derive(Default)]
 struct St {
+    /// 0 = Perfis de jogos, 1 = Editor, 2 = Biblioteca & Atalhos.
+    tab: usize,
+    /// Busca e filtro rápido da aba Perfis de jogos (0 Todos, 1 Ligados, 2 Injeção, 3 Por cima, 4 Anti-cheat).
+    game_q: String,
+    game_filter: usize,
     profiles: Vec<(PathBuf, Profile)>,
+    /// Cache de `meter::anti_cheat` paralelo a `profiles` (evita I/O de disco a cada quadro).
+    anti_cheats: Vec<bool>,
     sel: usize,
     /// Como estava ao abrir ou no último Salvar perfil: Descartar volta a ele.
     saved: Option<Profile>,
@@ -116,7 +123,11 @@ impl St {
             Some((path, p)) => (path.clone(), p.clone()),
             None => return,
         };
-        self.anti_cheat = crate::meter::anti_cheat(&p.exe.to_string_lossy());
+        self.anti_cheat = self
+            .anti_cheats
+            .get(self.sel)
+            .copied()
+            .unwrap_or_else(|| crate::meter::anti_cheat(&p.exe.to_string_lossy()));
         self.mtime = mtime(&path);
         self.pass = p.passes.len().saturating_sub(1);
         self.missing.clear();
@@ -145,6 +156,11 @@ fn reload(st: &mut St, pick: Option<&Path>) {
     st.flush();
     let keep = pick.map(Path::to_path_buf).or_else(|| st.profiles.get(st.sel).map(|p| p.0.clone()));
     st.profiles = load_all();
+    st.anti_cheats = st
+        .profiles
+        .iter()
+        .map(|(_, p)| crate::meter::anti_cheat(&p.exe.to_string_lossy()))
+        .collect();
     let i = keep.and_then(|k| st.profiles.iter().position(|p| p.0 == k)).unwrap_or(0);
     st.select(i);
 }
@@ -185,6 +201,7 @@ pub fn add_game(app: &mut App, path: &str) {
     let mut g = st();
     let s = g.get_or_insert_with(St::default);
     reload(s, Some(&file));
+    s.tab = 1;
 }
 
 /// Atalho liga/desliga: alterna o perfil do jogo em foco.
@@ -484,6 +501,7 @@ pub fn open_profile(app: &mut App, path: &Path) {
         s.hdr = monitor_hdr();
     }
     reload(s, Some(path));
+    s.tab = 1;
     app.page = Page::Shaders;
 }
 
@@ -745,11 +763,64 @@ fn fmt(v: f32, step: f32) -> String {
     format!("{v:.*}", decimals(step)).replace('.', crate::i18n::comma())
 }
 
+fn test_tab() -> usize {
+    if !cfg!(debug_assertions) {
+        return 0;
+    }
+    std::env::args()
+        .find_map(|a| a.strip_prefix("--test-tab=").and_then(|n| n.parse().ok()))
+        .unwrap_or(0)
+        .min(2)
+}
+
+fn pass_summary(p: &Profile) -> String {
+    if p.passes.is_empty() {
+        return crate::i18n::tr("Sem passes configurados").into_owned();
+    }
+    p.passes
+        .iter()
+        .map(|x| x.path.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+fn profile_matches(p: &Profile, anti_cheat: bool, filter: usize, q: &str) -> bool {
+    let can_inject = !anti_cheat && (p.api.is_empty() || prisma_shader::link::api_supported(&p.api));
+    let is_inject = can_inject && p.inject;
+    match filter {
+        1 if !(p.on && !anti_cheat) => return false,
+        2 if !is_inject => return false,
+        3 if anti_cheat || is_inject => return false,
+        4 if !anti_cheat => return false,
+        _ => {}
+    }
+    if q.is_empty() {
+        return true;
+    }
+    let exe = p.exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    p.name.to_lowercase().contains(q)
+        || exe.contains(q)
+        || p.api.to_lowercase().contains(q)
+        || p.passes.iter().any(|x| x.path.to_string_lossy().to_lowercase().contains(q))
+}
+
+fn open_add_game_menu(ui: &mut Ui, app: &mut App, clicked: bool) {
+    if clicked {
+        ui.menu("add-shader-menu", &[("Da lista de programas", true), ("Escolher arquivo .exe", true)]);
+    }
+    match ui.menu_pick("add-shader-menu") {
+        Some(0) => app.open_picker(Target::ShaderGame),
+        Some(_) => app.pick_exe_for(Target::ShaderGame),
+        None => {}
+    }
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut g = st();
     let s = g.get_or_insert_with(St::default);
     if !s.loaded {
         s.loaded = true;
+        s.tab = test_tab();
         s.hdr = monitor_hdr();
         reload(s, None);
     }
@@ -759,173 +830,676 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if s.browse.is_some() {
         ui.block();
     }
-    header(ui, a, "Shaders", "Filtros do RetroArch (.slang) por cima de qualquer jogo: CRT, scanlines, NTSC, nitidez. Um perfil por jogo.");
+
+    let lib = sp::lib_dir();
+    let have_lib = lib.join("crt").is_dir();
+    let (dl_on, dl_got, dl_total, dl_ext, dl_err) = {
+        let d = DL.lock().unwrap_or_else(|e| e.into_inner());
+        (d.on, d.got, d.total, d.extracting, d.err)
+    };
+    let lib_count = if have_lib {
+        s.lib.get_or_insert_with(|| scan(&lib)).len()
+    } else {
+        0
+    };
+    let inj_ready = crate::shader::files::ready();
+
+    // ---------- Cabeçalho ----------
+    let lib_badge = if dl_on {
+        crate::i18n::tr("Baixando…").into_owned()
+    } else if have_lib {
+        format!("{lib_count} {}", crate::i18n::tr("presets"))
+    } else {
+        crate::i18n::tr("Biblioteca ausente").into_owned()
+    };
+    let lib_badge_col = if dl_on { ACCENT } else if have_lib { OK } else { WARN };
+    let lib_bw = (crate::ui::gfx::measure_raw(&lib_badge, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    let add_w = (crate::ui::gfx::measure("+ Adicionar jogo", 13.5, Weight::Semibold, None).0 + 28.0).clamp(136.0, 186.0);
+    let right_room = add_w + 10.0 + lib_bw + 36.0;
+    header_room(
+        ui,
+        a,
+        "Shaders",
+        "Filtros do RetroArch (.slang) por cima de qualquer jogo: CRT, scanlines, NTSC, nitidez. Um perfil por jogo.",
+        right_room,
+    );
+
+    // Badge ao vivo quando algum jogo está recebendo shader agora.
+    let running_name = s
+        .profiles
+        .iter()
+        .enumerate()
+        .find(|(i, (path, _))| !s.anti_cheats.get(*i).copied().unwrap_or(false) && running(path))
+        .map(|(_, (_, p))| p.name.clone());
+    let right_start = a.right() - 28.0 - add_w - 10.0 - lib_bw;
+    if let Some(rname) = running_name {
+        let title_w = crate::ui::gfx::measure("Shaders", 24.0, Weight::Semibold, None).0;
+        let run_lbl = format!("{} · {rname}", crate::i18n::tr("Aplicando agora"));
+        let rbw = (crate::ui::gfx::measure_raw(&run_lbl, 11.5, Weight::Semibold) + 28.0).max(38.0);
+        if a.x + 28.0 + title_w + 12.0 + rbw <= right_start - 10.0 {
+            ui.badge_dot_raw(a.x + 28.0 + title_w + 12.0, 28.0, 22.0, &run_lbl, OK);
+        }
+    }
+
+    // Badge da biblioteca + botão "+ Adicionar jogo" (1 único `button_prism` por aba).
+    ui.badge_raw(a.right() - 28.0 - add_w - 10.0 - lib_bw, 35.0, 22.0, &lib_badge, lib_badge_col);
+    let add_r = rect(a.right() - 28.0 - add_w, 28.0, add_w, 36.0);
+    let add_is_prism = s.tab == 0 || (s.tab == 2 && have_lib && inj_ready);
+    let add_clicked = if add_is_prism {
+        ui.button_prism("add-shader", add_r, "+ Adicionar jogo", true)
+    } else {
+        ui.button("add-shader", add_r, "+ Adicionar jogo", false)
+    };
+    open_add_game_menu(ui, app, add_clicked);
+
+    // ---------- Abas internas limpas ----------
     let x = a.x + 28.0;
     let w = a.w - 56.0;
-    let top = 88.0;
-    let cw = ((w - 24.0) / 3.0).floor();
-    game_card(ui, app, s, rect(x, top, cw, 176.0));
-    lib_card(ui, s, rect(x + cw + 12.0, top, cw, 176.0));
-    keys_card(ui, app, rect(x + 2.0 * (cw + 12.0), top, w - 2.0 * (cw + 12.0), 176.0));
-
-    let y0 = top + 188.0;
-    let h = a.h - 20.0 - y0;
-    let lw = (w * 0.55).floor();
-    if s.profiles.is_empty() {
-        let r = rect(x, y0, w, h);
-        ui.card(r);
-        ui.c.text_wrap(rect(r.x + 16.0, r.y + 16.0, r.w - 32.0, 60.0), "Nenhum jogo ainda. Use Adicionar no cartão Jogo e escolha o .exe; depois baixe a biblioteca e adicione um passe.", 14.0, MUTED, Weight::Regular);
-    } else {
-        // Os parâmetros dependem dos passes: lê de novo só quando eles mudam.
-        let passes = s.cur().map(|p| p.passes.clone()).unwrap_or_default();
-        if passes != s.params_of {
-            s.params = s.cur().map(|p| params(p)).unwrap_or_default();
-            s.params_of = passes;
+    let cur_name = s.profiles.get(s.sel).map(|(_, p)| p.name.as_str());
+    let editor_lbl = match cur_name {
+        Some(n) => {
+            let short = if n.chars().count() > 24 {
+                format!("{}…", n.chars().take(23).collect::<String>())
+            } else {
+                n.to_string()
+            };
+            format!("{} · {short}", crate::i18n::tr("Editor"))
         }
-        left_card(ui, app, s, rect(x, y0, lw, h));
-        params_card(ui, s, rect(x + lw + 12.0, y0, w - lw - 12.0, h));
+        None => crate::i18n::tr("Editor · Cadeia & Parâmetros").into_owned(),
+    };
+    let lib_tab_lbl = format!(
+        "{}{}",
+        crate::i18n::tr("Biblioteca & Atalhos"),
+        if dl_on || !have_lib { " (!)" } else { "" }
+    );
+    let tab_names = [
+        format!("{} ({})", crate::i18n::tr("Perfis de jogos"), s.profiles.len()),
+        editor_lbl,
+        lib_tab_lbl,
+    ];
+    let warn_tab = if dl_on || !have_lib { Some(2) } else { None };
+    ui.tabs("shd-tab", x, 84.0, &tab_names, &mut s.tab, true, warn_tab);
+
+    let top = 128.0;
+    let h = (a.h - top - 20.0).max(220.0);
+
+    match s.tab {
+        0 => profiles_tab(ui, app, s, rect(x, top, w, h)),
+        1 => editor_tab(ui, app, s, rect(x, top, w, h)),
+        _ => lib_keys_tab(ui, app, s, rect(x, top, w, h), &lib, have_lib, lib_count, (dl_on, dl_got, dl_total, dl_ext, dl_err), inj_ready),
     }
+
     if s.browse.is_some() {
         browse_sheet(ui, app, s);
     }
 }
 
-fn game_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
-    let (cur_on, cur_running) = s.profiles.get(s.sel).map_or((false, false), |(path, p)| (p.on, !s.anti_cheat && running(path)));
-    if cur_running || (cur_on && !s.anti_cheat) {
-        ui.card_hero(r);
-    } else if s.profiles.get(s.sel).is_some() {
-        ui.card_on(r);
-    } else {
-        ui.card(r);
-    }
-    let sw_w = (crate::ui::gfx::measure("Ligado", 13.5, Weight::Regular, None).0 + 52.0).clamp(96.0, 140.0);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - sw_w - 32.0).max(80.0), 22.0), "Perfil do jogo");
+/// Aba 0: Perfis de jogos escalável com busca ao vivo e pílulas de filtro rápido.
+fn profiles_tab(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
+    ui.card(r);
     let ix = r.x + 16.0;
     let iw = r.w - 32.0;
-    if let Some(p) = s.cur() {
-        let mut on = p.on;
-        if ui.switch("shd-on", rect(r.right() - 14.0 - sw_w, r.y + 10.0, sw_w, 26.0), "Ligado", &mut on) {
-            p.on = on;
-            s.changed();
-        }
-    }
-    let names: Vec<String> = s.profiles.iter().map(|p| p.1.name.clone()).collect();
-    let mut sel = s.sel;
-    if names.is_empty() {
-        ui.c.text(rect(ix, r.y + 44.0, iw - 116.0, 36.0), "Nenhum jogo", 14.0, MUTED, Align::Left, Weight::Regular);
-    } else if ui.select("shd-game", rect(ix, r.y + 44.0, iw - 116.0, 36.0), &names, &mut sel) {
-        s.select(sel);
-    }
-    picker::add_button(ui, app, rect(r.right() - 124.0, r.y + 46.0, 108.0, 32.0), Target::ShaderGame);
-    let Some((path, p)) = s.profiles.get(s.sel) else { return };
-    let exe = p.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let n = p.passes.len();
-    let meta = crate::i18n::tr(if n == 1 { "{} · 1 passe" } else { "{} · {} passes" }).replacen("{}", &exe, 1).replacen("{}", &n.to_string(), 1);
-    ui.c.text_fit(rect(ix, r.y + 88.0, iw, 20.0), &meta, 12.0, MUTED, Align::Left, Weight::Regular);
-    let mut bx = ix;
-    let max_bx = ix + iw;
-    let (badge_lbl, badge_col) = if s.anti_cheat {
-        ("Anti-cheat", WARN)
-    } else if running(path) {
-        ("Aplicando agora", OK)
-    } else if p.on {
-        ("Ligado", ACCENT)
-    } else {
-        ("Desligado", MUTED)
-    };
-    let bw0 = (crate::ui::gfx::measure_raw(&crate::i18n::tr(badge_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
-    if bx + bw0 <= max_bx {
-        bx += ui.badge(bx, r.y + 112.0, 22.0, badge_lbl, badge_col) + 6.0;
-    }
-    if !s.anti_cheat {
-        let can = p.api.is_empty() || prisma_shader::link::api_supported(&p.api);
-        let (mode_lbl, mode_col) = if can && p.inject { ("Injeção", VIOLET) } else { ("Por cima", TEXT2) };
-        let bw1 = (crate::ui::gfx::measure_raw(&crate::i18n::tr(mode_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
-        if bx + bw1 <= max_bx {
-            bx += ui.badge(bx, r.y + 112.0, 22.0, mode_lbl, mode_col) + 6.0;
-        }
-        let active_passes = p.passes.iter().filter(|x| x.on).count();
-        if active_passes > 0 {
-            let raw = if active_passes == 1 {
-                "1 passe".to_string()
+    let mut y = r.y + 14.0;
+
+    // Campo de busca ao vivo.
+    ui.search("shd-game-q", rect(ix, y, iw, 36.0), &mut s.game_q, "Buscar jogo, .exe ou preset (ex.: crt, chrono, vulkan)…");
+    y += 46.0;
+
+    // Contadores para as pílulas de filtro rápido.
+    let total = s.profiles.len();
+    let mut cnt_on = 0usize;
+    let mut cnt_inj = 0usize;
+    let mut cnt_ovl = 0usize;
+    let mut cnt_ac = 0usize;
+    for (i, (_, p)) in s.profiles.iter().enumerate() {
+        let ac = s.anti_cheats.get(i).copied().unwrap_or(false);
+        if ac {
+            cnt_ac += 1;
+        } else {
+            if p.on {
+                cnt_on += 1;
+            }
+            let can = p.api.is_empty() || prisma_shader::link::api_supported(&p.api);
+            if can && p.inject {
+                cnt_inj += 1;
             } else {
-                format!("{active_passes} passes")
-            };
-            let p_txt = crate::i18n::tr(&raw);
-            let bw2 = (crate::ui::gfx::measure_raw(&p_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
-            if bx + bw2 <= max_bx {
-                ui.badge_raw(bx, r.y + 112.0, 22.0, &p_txt, VIOLET);
+                cnt_ovl += 1;
             }
         }
     }
-    let (state, color) = if s.anti_cheat {
-        ("Anti-cheat: o shader não entra neste jogo", WARN)
-    } else if running(path) {
-        ("Aplicando agora", OK)
-    } else if p.on {
-        ("Ligado: entra quando o jogo abrir", TEXT2)
+
+    let q = s.game_q.trim().to_lowercase();
+    let filtered: Vec<usize> = s
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, p))| profile_matches(p, s.anti_cheats.get(*i).copied().unwrap_or(false), s.game_filter, &q))
+        .map(|(i, _)| i)
+        .collect();
+
+    let filters: [(usize, String, Color); 5] = [
+        (0, format!("{} ({total})", crate::i18n::tr("Todos")), ACCENT),
+        (1, format!("{} ({cnt_on})", crate::i18n::tr("Ligados")), OK),
+        (2, format!("{} ({cnt_inj})", crate::i18n::tr("Injeção")), VIOLET),
+        (3, format!("{} ({cnt_ovl})", crate::i18n::tr("Por cima")), ACCENT),
+        (4, format!("{} ({cnt_ac})", crate::i18n::tr("Anti-cheat")), WARN),
+    ];
+
+    let count_txt = crate::i18n::tr("Mostrando {} de {} perfis")
+        .replacen("{}", &filtered.len().to_string(), 1)
+        .replacen("{}", &total.to_string(), 1);
+    let count_w = crate::ui::gfx::measure_raw(&count_txt, 12.0, Weight::Regular) + 8.0;
+
+    let mut cx = ix;
+    let chip_h = 28.0;
+    for (fid, lbl, col) in &filters {
+        let cw = Ui::pill_chip_raw_w(lbl);
+        if cx + cw > ix + iw && cx > ix {
+            cx = ix;
+            y += chip_h + 6.0;
+        }
+        if ui.pill_chip_raw(&format!("shd-gflt-{fid}"), rect(cx, y, cw, chip_h), lbl, s.game_filter == *fid, *col) {
+            s.game_filter = *fid;
+        }
+        cx += cw + 6.0;
+    }
+    if cx + count_w <= ix + iw {
+        ui.c.text_fit_raw(rect(ix + iw - count_w, y, count_w, chip_h), &count_txt, 12.0, MUTED, Align::Right, Weight::Regular);
     } else {
-        ("Desligado", MUTED)
-    };
-    ui.c.text_fit(rect(ix, r.y + 142.0, iw, 20.0), state, 13.0, color, Align::Left, Weight::Regular);
+        y += chip_h + 6.0;
+        ui.c.text_fit_raw(rect(ix, y, iw, 18.0), &count_txt, 12.0, MUTED, Align::Left, Weight::Regular);
+    }
+    y += chip_h + 10.0;
+    ui.c.line(ix, y, ix + iw, y, LINE, 1.0);
+    y += 10.0;
+
+    let list_r = rect(ix, y, iw - crate::ui::BAR_W - 2.0, (r.bottom() - y - 12.0).max(80.0));
+    if s.profiles.is_empty() {
+        ui.c.text_wrap_center(
+            rect(ix + 24.0, y + 36.0, (iw - 48.0).max(120.0), 42.0),
+            "Nenhum jogo configurado ainda. Escolha o .exe para criar o primeiro perfil de shader.",
+            13.5,
+            MUTED,
+            Weight::Regular,
+        );
+        let bw = (crate::ui::gfx::measure("Adicionar jogo", 13.5, Weight::Regular, None).0 + 28.0).clamp(132.0, 180.0);
+        if ui.button("shd-add-empty", rect(ix + (iw - bw) / 2.0, y + 88.0, bw, 36.0), "Adicionar jogo", false) {
+            ui.menu("add-shader-menu", &[("Da lista de programas", true), ("Escolher arquivo .exe", true)]);
+        }
+        return;
+    }
+
+    if filtered.is_empty() {
+        let clear_w = (crate::ui::gfx::measure("Limpar filtros", 13.5, Weight::Regular, None).0 + 24.0).clamp(112.0, 160.0);
+        ui.c.text_fit(
+            rect(ix, y + 16.0, (iw - clear_w - 16.0).max(100.0), 32.0),
+            "Nenhum perfil encontrado com o filtro atual.",
+            13.5,
+            MUTED,
+            Align::Left,
+            Weight::Regular,
+        );
+        if ui.button("shd-clear-gflt", rect(ix + iw - clear_w, y + 16.0, clear_w, 32.0), "Limpar filtros", false) {
+            s.game_q.clear();
+            s.game_filter = 0;
+        }
+        return;
+    }
+
+    const ROW: f32 = 68.0;
+    let edit_w = (crate::ui::gfx::measure("Editar perfil →", 13.0, Weight::Semibold, None).0 + 24.0).clamp(116.0, 164.0);
+    let mut toggle_idx: Option<(usize, bool)> = None;
+    let mut select_idx: Option<(usize, bool)> = None;
+
+    ui.begin_rows("shd-games", list_r, (filtered.len() as f32 * ROW).max(1.0));
+    let first = (ui.scroll_y() / ROW) as usize;
+    let last = (first + (list_r.h / ROW) as usize + 2).min(filtered.len());
+    for (vis_i, &idx) in filtered.iter().enumerate().take(last).skip(first) {
+        let (path, p) = &s.profiles[idx];
+        let ac = s.anti_cheats.get(idx).copied().unwrap_or(false);
+        let is_run = !ac && running(path);
+        let sel = idx == s.sel;
+        let row = rect(list_r.x, list_r.y + vis_i as f32 * ROW, list_r.w, ROW - 6.0);
+        if sel {
+            ui.card_on(row);
+            ui.c.round_line(row, 10.0, ACCENT.alpha(0.45), 1.0);
+        } else if ui.is_hover(row) {
+            ui.c.round(row, 10.0, CARD2);
+            ui.c.round_line(row, 10.0, BORDER2, 1.0);
+        } else {
+            ui.c.round(row, 10.0, BG);
+            ui.c.round_line(row, 10.0, BORDER, 1.0);
+        }
+
+        // Ícone do jogo.
+        let ico_r = rect(row.x + 12.0, row.y + (row.h - 36.0) / 2.0, 36.0, 36.0);
+        ui.file_icon(&p.exe.to_string_lossy(), &p.name, ico_r);
+
+        // Controles alinhados à direita (Editar perfil → + switch inline + badges).
+        let edit_r = rect(row.right() - 12.0 - edit_w, row.y + (row.h - 32.0) / 2.0, edit_w, 32.0);
+        let sw_r = rect(edit_r.x - 12.0 - 38.0, row.y + (row.h - 24.0) / 2.0, 38.0, 24.0);
+        let mut bx = sw_r.x - 10.0;
+        let left_x = ico_r.right() + 12.0;
+        let min_bx = left_x + 190.0;
+
+        if !ac {
+            let active_passes = p.passes.iter().filter(|x| x.on).count();
+            let p_txt = if active_passes == 1 {
+                crate::i18n::tr("1 passe").into_owned()
+            } else {
+                crate::i18n::tr("{} passes").replace("{}", &active_passes.to_string())
+            };
+            let pbw = (crate::ui::gfx::measure_raw(&p_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx - pbw >= min_bx {
+                bx -= pbw;
+                ui.badge_raw(bx, row.y + (row.h - 22.0) / 2.0, 22.0, &p_txt, VIOLET);
+                bx -= 6.0;
+            }
+            let can = p.api.is_empty() || prisma_shader::link::api_supported(&p.api);
+            let (mlbl, mcol) = if can && p.inject { ("Injeção", VIOLET) } else { ("Por cima", MUTED) };
+            let mbw = (crate::ui::gfx::measure(mlbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            if bx - mbw >= min_bx {
+                bx -= mbw;
+                ui.badge(bx, row.y + (row.h - 22.0) / 2.0, 22.0, mlbl, mcol);
+                bx -= 6.0;
+            }
+        }
+        let (slbl, scol, sdot) = if ac {
+            ("Anti-cheat", WARN, false)
+        } else if is_run {
+            ("Aplicando agora", OK, true)
+        } else if p.on {
+            ("Ligado", ACCENT, false)
+        } else {
+            ("Desligado", MUTED, false)
+        };
+        let sbw = (crate::ui::gfx::measure(slbl, 11.5, Weight::Semibold, None).0 + if sdot { 28.0 } else { 18.0 }).max(28.0);
+        if bx - sbw >= min_bx {
+            bx -= sbw;
+            if sdot {
+                ui.badge_dot(bx, row.y + (row.h - 22.0) / 2.0, 22.0, slbl, scol);
+            } else {
+                ui.badge(bx, row.y + (row.h - 22.0) / 2.0, 22.0, slbl, scol);
+            }
+            bx -= 8.0;
+        }
+
+        // Nome do jogo + badge opcional da API + sublinha (.exe · cadeia de passes).
+        let text_w = (bx - left_x).max(90.0);
+        let api_w = if p.api.is_empty() {
+            0.0
+        } else {
+            (crate::ui::gfx::measure_raw(&p.api, 11.0, Weight::Semibold) + 14.0).max(28.0)
+        };
+        let show_api = !p.api.is_empty() && text_w > api_w + 90.0;
+        let name_need = crate::ui::gfx::measure_raw(&p.name, 13.5, Weight::Semibold);
+        let name_w = name_need.min(if show_api { text_w - api_w - 8.0 } else { text_w });
+        ui.c.text_fit_raw(rect(left_x, row.y + 10.0, name_w, 20.0), &p.name, 13.5, TEXT, Align::Left, Weight::Semibold);
+        if show_api {
+            ui.badge_raw(left_x + name_w + 8.0, row.y + 10.0, 19.0, &p.api, MUTED);
+        }
+        let exe = p.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let sub = format!("{exe} · {}", pass_summary(p));
+        ui.c.text_fit_raw(rect(left_x, row.y + 33.0, text_w, 18.0), &sub, 11.5, MUTED, Align::Left, Weight::Regular);
+
+        // Clique na linha antes dos controles interativos: seleciona (ou abre Editor se já selecionado).
+        let row_hit_r = rect(row.x, row.y, (sw_r.x - row.x - 4.0).max(40.0), row.h);
+        if ui.hit(&format!("shd-grow-{idx}"), row_hit_r) {
+            select_idx = Some((idx, sel));
+        }
+
+        let mut on = p.on && !ac;
+        if ui.switch(&format!("shd-ron-{idx}"), sw_r, "", &mut on) {
+            toggle_idx = Some((idx, on));
+        }
+        ui.tip(sw_r, "Ligar/desligar shader deste jogo");
+
+        let edit_hit = if sel {
+            ui.button_tone(&format!("shd-edit-{idx}"), edit_r, "Editar perfil →", ACCENT, true)
+        } else {
+            ui.button(&format!("shd-edit-{idx}"), edit_r, "Editar perfil →", false)
+        };
+        if edit_hit {
+            select_idx = Some((idx, true));
+        }
+    }
+    ui.end_scroll();
+
+    if let Some((idx, open_editor)) = select_idx {
+        s.select(idx);
+        if open_editor {
+            s.tab = 1;
+        }
+        ui.s.needs_redraw = true;
+    }
+    if let Some((idx, new_on)) = toggle_idx {
+        let ac = s.anti_cheats.get(idx).copied().unwrap_or(false);
+        if ac {
+            app.toast.info("Anti-cheat: o shader não entra neste jogo");
+        } else if let Some((path, p)) = s.profiles.get_mut(idx) {
+            p.on = new_on;
+            let path_c = path.clone();
+            let exe = exe_of(p);
+            if sp::save_game(p, &path_c).is_ok() {
+                if idx == s.sel {
+                    s.mtime = mtime(&path_c);
+                    if let Some(sv) = s.saved.as_mut() {
+                        sv.on = new_on;
+                    }
+                }
+                crate::link::options_changed(&exe);
+            }
+        }
+    }
 }
 
-fn lib_card(ui: &mut Ui, s: &mut St, r: Rect) {
-    ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Biblioteca de shaders");
-    let ix = r.x + 16.0;
-    let iw = r.w - 32.0;
-    let lib = sp::lib_dir();
-    let (on, got, total, extracting, err) = {
-        let d = DL.lock().unwrap_or_else(|e| e.into_inner());
-        (d.on, d.got, d.total, d.extracting, d.err)
-    };
-    let have = lib.join("crt").is_dir();
-    let status = if on && extracting {
+/// Aba 1: Editor do jogo escolhido (faixa do jogo + Cadeia de passes & Como aplicar + Parâmetros).
+fn editor_tab(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
+    if s.profiles.is_empty() {
+        ui.card(r);
+        ui.c.text_wrap_center(
+            rect(r.x + 28.0, r.y + 44.0, (r.w - 56.0).max(120.0), 42.0),
+            "Nenhum jogo selecionado. Adicione ou escolha um perfil na aba Perfis de jogos.",
+            13.5,
+            MUTED,
+            Weight::Regular,
+        );
+        let bw = (crate::ui::gfx::measure("Ir para Perfis de jogos", 13.5, Weight::Semibold, None).0 + 28.0).clamp(160.0, 220.0);
+        if ui.button_prism("shd-back-games", rect(r.x + (r.w - bw) / 2.0, r.y + 98.0, bw, 36.0), "Ir para Perfis de jogos", true) {
+            s.tab = 0;
+        }
+        return;
+    }
+
+    // ---------- Faixa superior do jogo selecionado ----------
+    let strip = rect(r.x, r.y, r.w, 70.0);
+    let (cur_on, cur_run) = s
+        .profiles
+        .get(s.sel)
+        .map_or((false, false), |(path, p)| (p.on, !s.anti_cheat && running(path)));
+    if cur_run || (cur_on && !s.anti_cheat) {
+        ui.card_hero(strip);
+        if cur_run {
+            ui.c.round_line(strip, 14.0, OK.alpha(0.38), 1.0);
+        }
+    } else {
+        ui.card(strip);
+        if s.anti_cheat {
+            ui.c.round_line(strip, 12.0, WARN.alpha(0.45), 1.0);
+        }
+    }
+
+    let back_w = (crate::ui::gfx::measure("← Trocar jogo", 13.0, Weight::Regular, None).0 + 24.0).clamp(112.0, 156.0);
+    let sw_w = (crate::ui::gfx::measure("Ligado", 13.5, Weight::Regular, None).0 + 50.0).clamp(96.0, 134.0);
+    let back_r = rect(strip.right() - 16.0 - back_w, strip.y + 18.0, back_w, 34.0);
+    let sw_r = rect(back_r.x - 12.0 - sw_w, strip.y + 21.0, sw_w, 28.0);
+    if ui.button("shd-back-games", back_r, "← Trocar jogo", false) {
+        s.tab = 0;
+    }
+    let mut on_toggled = None;
+    if let Some((_, p)) = s.profiles.get(s.sel) {
+        let mut on = p.on && !s.anti_cheat;
+        if ui.switch("shd-on", sw_r, "Ligado", &mut on) {
+            on_toggled = Some(on);
+        }
+    }
+    if let Some(new_on) = on_toggled {
+        if s.anti_cheat {
+            app.toast.info("Anti-cheat: o shader não entra neste jogo");
+        } else if let Some(p) = s.cur() {
+            p.on = new_on;
+            s.changed();
+        }
+    }
+
+    if let Some((path, p)) = s.profiles.get(s.sel) {
+        let ico_r = rect(strip.x + 16.0, strip.y + 17.0, 36.0, 36.0);
+        ui.file_icon(&p.exe.to_string_lossy(), &p.name, ico_r);
+        let lx = ico_r.right() + 12.0;
+        let max_lx = sw_r.x - 14.0;
+        let avail_w = (max_lx - lx).max(100.0);
+
+        let name_need = crate::ui::gfx::measure_raw(&p.name, 15.0, Weight::Semibold);
+        let name_w = name_need.min((avail_w * 0.65).max(120.0).min(avail_w));
+        ui.c.text_fit_raw(rect(lx, strip.y + 11.0, name_w, 22.0), &p.name, 15.0, TEXT, Align::Left, Weight::Semibold);
+
+        let mut bx = lx + name_w + 8.0;
+        let (slbl, scol, sdot) = if s.anti_cheat {
+            ("Anti-cheat", WARN, false)
+        } else if running(path) {
+            ("Aplicando agora", OK, true)
+        } else if p.on {
+            ("Ligado", ACCENT, false)
+        } else {
+            ("Desligado", MUTED, false)
+        };
+        let sbw = (crate::ui::gfx::measure(slbl, 11.5, Weight::Semibold, None).0 + if sdot { 28.0 } else { 18.0 }).max(28.0);
+        if bx + sbw <= max_lx {
+            bx += if sdot {
+                ui.badge_dot(bx, strip.y + 12.0, 21.0, slbl, scol)
+            } else {
+                ui.badge(bx, strip.y + 12.0, 21.0, slbl, scol)
+            } + 6.0;
+        }
+        if !s.anti_cheat {
+            let can = p.api.is_empty() || prisma_shader::link::api_supported(&p.api);
+            let (mlbl, mcol) = if can && p.inject { ("Injeção", VIOLET) } else { ("Por cima", MUTED) };
+            let mbw = (crate::ui::gfx::measure(mlbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            if bx + mbw <= max_lx {
+                bx += ui.badge(bx, strip.y + 12.0, 21.0, mlbl, mcol) + 6.0;
+            }
+            let active_passes = p.passes.iter().filter(|x| x.on).count();
+            let p_txt = if active_passes == 1 {
+                crate::i18n::tr("1 passe").into_owned()
+            } else {
+                crate::i18n::tr("{} passes").replace("{}", &active_passes.to_string())
+            };
+            let pbw = (crate::ui::gfx::measure_raw(&p_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + pbw <= max_lx {
+                ui.badge_raw(bx, strip.y + 12.0, 21.0, &p_txt, VIOLET);
+            }
+        }
+
+        let exe = p.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let state_txt = if s.anti_cheat {
+            crate::i18n::tr("Anti-cheat: o shader não entra neste jogo").into_owned()
+        } else if running(path) {
+            crate::i18n::tr("Aplicando agora").into_owned()
+        } else if p.on {
+            crate::i18n::tr("Ligado: entra quando o jogo abrir").into_owned()
+        } else {
+            crate::i18n::tr("Desligado").into_owned()
+        };
+        let meta = if p.api.is_empty() {
+            format!("{exe} · {state_txt}")
+        } else {
+            format!("{exe} · {} · {state_txt}", p.api)
+        };
+        ui.c.text_fit_raw(rect(lx, strip.y + 38.0, avail_w, 18.0), &meta, 12.0, MUTED, Align::Left, Weight::Regular);
+    }
+
+    // Os parâmetros dependem dos passes: lê de novo só quando eles mudam.
+    let passes = s.cur().map(|p| p.passes.clone()).unwrap_or_default();
+    if passes != s.params_of {
+        s.params = s.cur().map(|p| params(p)).unwrap_or_default();
+        s.params_of = passes;
+    }
+
+    let body_y = strip.bottom() + 12.0;
+    let body_h = (r.bottom() - body_y).max(200.0);
+    let lw = ((r.w - 12.0) * 0.54).floor();
+    left_card(ui, app, s, rect(r.x, body_y, lw, body_h));
+    params_card(ui, s, rect(r.x + lw + 12.0, body_y, r.w - lw - 12.0, body_h));
+}
+
+/// Aba 2: Biblioteca oficial libretro/slang-shaders, Modo Injeção e os 4 atalhos reais.
+#[allow(clippy::too_many_arguments)]
+fn lib_keys_tab(
+    ui: &mut Ui,
+    app: &mut App,
+    s: &mut St,
+    r: Rect,
+    lib: &Path,
+    have_lib: bool,
+    lib_count: usize,
+    dl: (bool, usize, usize, bool, bool),
+    inj_ready: bool,
+) {
+    let (dl_on, dl_got, dl_total, dl_ext, dl_err) = dl;
+    let lw = ((r.w - 12.0) / 2.0).floor();
+    let rw = r.w - lw - 12.0;
+
+    // ---------- Coluna esquerda: Biblioteca + Modo Injeção ----------
+    let lib_status = if dl_on && dl_ext {
         crate::i18n::tr("Extraindo… pode levar alguns minutos.").into_owned()
-    } else if on {
-        crate::i18n::tr("Baixando de github.com/libretro/slang-shaders: {} MB").replace("{}", &(got >> 20).to_string())
-    } else if err {
+    } else if dl_on {
+        crate::i18n::tr("Baixando de github.com/libretro/slang-shaders: {} MB").replace("{}", &(dl_got >> 20).to_string())
+    } else if dl_err {
         crate::i18n::tr("O download falhou. Tente de novo.").into_owned()
-    } else if have {
-        let n = s.lib.get_or_insert_with(|| scan(&lib)).len();
-        crate::i18n::tr("Instalada: {} presets.").replace("{}", &n.to_string())
+    } else if have_lib {
+        crate::i18n::tr("Instalada: {} presets.").replace("{}", &lib_count.to_string())
     } else {
         crate::i18n::tr("Não baixada. Não vem com o Prisma por causa das licenças.").into_owned()
     };
-    let bw = 108.0;
-    ui.c.text_wrap(rect(ix, r.y + 40.0, iw - bw - 12.0, 40.0), &status, 12.0, if err { WARN } else { MUTED }, Weight::Regular);
-    if ui.button_ex("shd-dl", rect(r.right() - 16.0 - bw, r.y + 44.0, bw, 32.0), if have { "Atualizar" } else { "Baixar" }, !have, !on) {
-        download(lib.clone());
+    let lib_iw = (lw - 32.0).max(160.0);
+    let lib_st_h = crate::ui::gfx::measure(&lib_status, 13.0, Weight::Regular, Some(lib_iw)).1.ceil();
+    let lib_card_h = 56.0 + lib_st_h + if dl_on { 18.0 } else { 0.0 } + 12.0 + 34.0 + 12.0 + 34.0 + 16.0;
+    let c_lib = rect(r.x, r.y, lw, lib_card_h);
+    ui.card(c_lib);
+    if have_lib && !dl_on {
+        ui.c.round_line(c_lib, 12.0, OK.alpha(0.36), 1.0);
     }
-    if on {
-        let bar = rect(ix, r.y + 86.0, iw, 4.0);
-        ui.c.round(bar, 2.0, BORDER);
-        let f = if extracting { 1.0 } else if total > 0 { got as f32 / total as f32 } else { 0.5 };
-        ui.c.round(rect(bar.x, bar.y, bar.w * f.min(1.0), 4.0), 2.0, ACCENT);
+    let lx = c_lib.x + 16.0;
+    let (lb_lbl, lb_col) = if dl_on {
+        ("Baixando…", ACCENT)
+    } else if have_lib {
+        ("Instalada", OK)
+    } else {
+        ("Não baixada", WARN)
+    };
+    let lbw = (crate::ui::gfx::measure(lb_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    ui.badge(c_lib.right() - 16.0 - lbw, c_lib.y + 13.0, 22.0, lb_lbl, lb_col);
+    ui.title(rect(lx, c_lib.y + 12.0, (lib_iw - lbw - 8.0).max(100.0), 22.0), "Biblioteca de shaders");
+    ui.c.text_fit(rect(lx, c_lib.y + 34.0, lib_iw, 18.0), "Repositório oficial libretro/slang-shaders", 12.0, MUTED, Align::Left, Weight::Regular);
+    let mut y = c_lib.y + 56.0;
+    ui.c.text_wrap_raw(rect(lx, y, lib_iw, lib_st_h + 4.0), &lib_status, 13.0, if dl_err { WARN } else { TEXT2 }, Weight::Regular);
+    y += lib_st_h + 10.0;
+    if dl_on {
+        let f = if dl_ext {
+            1.0
+        } else if dl_total > 0 {
+            dl_got as f32 / dl_total as f32
+        } else {
+            0.35
+        };
+        ui.progress_bar(rect(lx, y, lib_iw, 6.0), f, ACCENT);
+        y += 16.0;
     }
-    let y = r.y + 108.0;
-    ui.c.text_fit(rect(ix, y, iw - 100.0, 32.0), &lib.to_string_lossy(), 12.0, TEXT2, Align::Left, Weight::Regular);
-    if ui.button("shd-lib-open", rect(r.right() - 96.0, y, 80.0, 32.0), "Abrir", false) {
-        let _ = std::fs::create_dir_all(&lib);
-        let _ = std::process::Command::new("explorer").arg(&lib).spawn();
+    let dl_lbl = if have_lib { "Atualizar biblioteca" } else { "Baixar biblioteca" };
+    let dl_bw = (crate::ui::gfx::measure(dl_lbl, 13.5, Weight::Semibold, None).0 + 26.0).clamp(138.0, 190.0);
+    let open_bw = (crate::ui::gfx::measure("Abrir pasta", 13.5, Weight::Regular, None).0 + 24.0).clamp(96.0, 136.0);
+    let br_bw = (crate::ui::gfx::measure("Explorar presets…", 13.5, Weight::Regular, None).0 + 24.0).clamp(130.0, 176.0);
+    let dl_hit = if !have_lib {
+        ui.button_prism("shd-dl", rect(lx, y, dl_bw, 34.0), dl_lbl, !dl_on)
+    } else {
+        ui.button_ex("shd-dl", rect(lx, y, dl_bw, 34.0), dl_lbl, false, !dl_on)
+    };
+    if dl_hit {
+        download(lib.to_path_buf());
     }
-}
+    if ui.button("shd-lib-open", rect(lx + dl_bw + 8.0, y, open_bw, 34.0), "Abrir pasta", false) {
+        let _ = std::fs::create_dir_all(lib);
+        let _ = std::process::Command::new("explorer").arg(lib).spawn();
+    }
+    let br_x = lx + dl_bw + 8.0 + open_bw + 8.0;
+    if br_x + br_bw <= lx + lib_iw && ui.button_ex("shd-lib-browse", rect(br_x, y, br_bw, 34.0), "Explorar presets…", false, have_lib) {
+        if s.profiles.is_empty() {
+            app.toast.info("Adicione um jogo primeiro para carregar um preset.");
+        } else {
+            s.browse = Some(Browse { replace: true, dir: 0, file: None, q: String::new() });
+            s.lib = None;
+        }
+    }
+    y += 44.0;
+    let path_r = rect(lx, y, lib_iw, 34.0);
+    ui.c.round(path_r, 8.0, BG);
+    ui.c.round_line(path_r, 8.0, BORDER, 1.0);
+    let lib_s = lib.to_string_lossy();
+    ui.c.text_fit_raw(path_r.inset_xy(10.0, 0.0), &lib_s, 12.0, TEXT2, Align::Left, Weight::Regular);
+    ui.tip(path_r, &lib_s);
 
-fn keys_card(ui: &mut Ui, app: &mut App, r: Rect) {
-    ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Atalhos");
-    let fw = (r.w * 0.5).min(190.0);
+    // Cartão Modo Injeção
+    let (inj_on, inj_got, inj_total, inj_err, inj_why) = {
+        let d = INJ.lock().unwrap_or_else(|e| e.into_inner());
+        (d.on, d.got, d.total, d.err, d.why)
+    };
+    let inj_desc = if inj_on {
+        crate::i18n::tr("Baixando o modo Injeção: {} MB").replace("{}", &format!("{:.1}", inj_got as f32 / 1_048_576.0))
+    } else if inj_err {
+        crate::i18n::tr(inj_why).into_owned()
+    } else if inj_ready {
+        crate::i18n::tr("Os arquivos do modo Injeção estão prontos para esta versão do Prisma. Jogos marcados como Injeção aplicam o shader direto no quadro.").into_owned()
+    } else {
+        crate::i18n::tr("O modo Injeção não vem embutido no executável: jogos em Injeção usam Por cima até você baixar este pacote.").into_owned()
+    };
+    let inj_dh = crate::ui::gfx::measure(&inj_desc, 12.5, Weight::Regular, Some(lib_iw)).1.ceil();
+    let inj_h = 56.0 + inj_dh + if inj_on { 18.0 } else { 0.0 } + if !inj_ready { 46.0 } else { 14.0 };
+    let c_inj = rect(r.x, c_lib.bottom() + 12.0, lw, inj_h);
+    ui.card(c_inj);
+    if !inj_ready {
+        ui.c.round_line(c_inj, 12.0, WARN.alpha(0.38), 1.0);
+    }
+    let (ib_lbl, ib_col) = if inj_on {
+        ("Baixando…", ACCENT)
+    } else if inj_ready {
+        ("Pronto", OK)
+    } else {
+        ("Não baixado", WARN)
+    };
+    let ibw = (crate::ui::gfx::measure(ib_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    ui.badge(c_inj.right() - 16.0 - ibw, c_inj.y + 13.0, 22.0, ib_lbl, ib_col);
+    ui.title(rect(lx, c_inj.y + 12.0, (lib_iw - ibw - 8.0).max(100.0), 22.0), "Modo Injeção (módulo auxiliar)");
+    ui.c.text_fit(rect(lx, c_inj.y + 34.0, lib_iw, 18.0), "Menor latência em DirectX 9–12, OpenGL e Vulkan", 12.0, MUTED, Align::Left, Weight::Regular);
+    let mut iy = c_inj.y + 56.0;
+    ui.c.text_wrap_raw(rect(lx, iy, lib_iw, inj_dh + 4.0), &inj_desc, 12.5, if inj_err { WARN } else { TEXT2 }, Weight::Regular);
+    iy += inj_dh + 10.0;
+    if inj_on {
+        let f = if inj_total > 0 { inj_got as f32 / inj_total as f32 } else { 0.4 };
+        ui.progress_bar(rect(lx, iy, lib_iw, 6.0), f, ACCENT);
+        iy += 16.0;
+    }
+    if !inj_ready {
+        let ib_btn_w = (crate::ui::gfx::measure("Baixar o modo Injeção", 13.5, Weight::Semibold, None).0 + 28.0).clamp(168.0, 220.0);
+        let hit = if have_lib {
+            ui.button_prism("shd-inj-dl", rect(lx, iy, ib_btn_w, 34.0), "Baixar o modo Injeção", !inj_on)
+        } else {
+            ui.button_tone("shd-inj-dl", rect(lx, iy, ib_btn_w, 34.0), "Baixar o modo Injeção", ACCENT, !inj_on)
+        };
+        if hit {
+            download_inject();
+        }
+    }
+
+    // ---------- Coluna direita: Atalhos dos shaders ----------
+    let c_keys = rect(r.x + lw + 12.0, r.y, rw, (c_inj.bottom() - r.y).max(310.0));
+    ui.card(c_keys);
+    let kx = c_keys.x + 16.0;
+    let kw = c_keys.w - 32.0;
+    ui.title(rect(kx, c_keys.y + 12.0, kw, 22.0), "Atalhos dos shaders");
+    ui.c.text_fit(rect(kx, c_keys.y + 34.0, kw, 18.0), "Clique num atalho para trocar · valem dentro do jogo", 12.0, MUTED, Align::Left, Weight::Regular);
+
+    let fw = (kw * 0.48).clamp(144.0, 196.0);
     let mut changed = false;
+    let mut ky = c_keys.y + 62.0;
     for (i, name) in KEY_NAMES.iter().enumerate() {
-        let y = r.y + 40.0 + i as f32 * 28.0;
-        ui.c.text_fit(rect(r.x + 16.0, y, r.w - fw - 40.0, 26.0), name, 13.0, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(kx, ky, (kw - fw - 12.0).max(80.0), 34.0), name, 13.5, TEXT, Align::Left, Weight::Regular);
         let mut hk = app.cfg.hk_shader[i];
-        if ui.hotkey(&format!("shd-k{i}"), rect(r.right() - 16.0 - fw, y, fw, 26.0), &mut hk) {
+        if ui.hotkey(&format!("shd-k{i}"), rect(kx + kw - fw, ky, fw, 34.0), &mut hk) {
             app.cfg.hk_shader[i] = hk;
             changed = true;
         }
+        ui.c.line(kx, ky + 38.0, kx + kw, ky + 38.0, LINE.alpha(0.55), 1.0);
+        ky += 44.0;
     }
     if changed {
         app.cfg.save();
@@ -933,27 +1507,45 @@ fn keys_card(ui: &mut Ui, app: &mut App, r: Rect) {
         app.register_hotkeys();
         restart();
     }
-    // O liga/desliga é do app; os outros três o motor registra quando abre.
     if let Some(e) = app.hk_errors.iter().find(|e| e.starts_with("Shader liga / desliga")) {
-        ui.c.text_fit(rect(r.x + 16.0, r.bottom() - 26.0, r.w - 32.0, 20.0), &crate::app::hk_in_use_msg(e), 12.0, WARN, Align::Left, Weight::Regular);
+        let msg = crate::app::hk_in_use_msg(e);
+        let bh = Ui::banner_h(kw, "", &msg);
+        ui.banner(rect(kx, ky + 4.0, kw, bh), "", &msg, WARN);
+        ky += bh + 12.0;
     }
+    let foot = "O atalho Liga / desliga funciona globalmente pelo Prisma; os outros três (Menu no jogo, Próximo perfil e Comparar) são registrados pelo motor de shader ao abrir o jogo.";
+    ui.c.text_wrap(rect(kx, ky + 4.0, kw, (c_keys.bottom() - ky - 14.0).max(36.0)), foot, 12.0, MUTED, Weight::Regular);
 }
 
 fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
     ui.card(r);
     let ix = r.x + 16.0;
-    let iw = r.w - 32.0;
-    let inner = rect(r.x, r.y + 4.0, r.w, r.h - 8.0);
+    let iw = r.w - 32.0 - crate::ui::BAR_W;
+    let inner = rect(r.x, r.y + 4.0, r.w - crate::ui::BAR_W - 2.0, r.h - 8.0);
     if s.naming.is_some() {
         // A caixa de nome fica no fim do cartão: rolado até o fim, o aviso embaixo dela fica à vista.
         ui.stick_bottom("shd-left");
     }
-    ui.begin_scroll("shd-left", inner, s.left_h);
+    ui.begin_scroll("shd-left", inner, s.left_h.max(1.0));
     let mut y = inner.y + 8.0;
-    ui.title(rect(ix, y, iw, 22.0), "Passes");
-    y += 30.0;
+    ui.title(rect(ix, y, iw, 22.0), "Cadeia de passes");
+    y += 24.0;
+    let Some(p) = s.profiles.get(s.sel).map(|p| p.1.clone()) else {
+        ui.end_scroll();
+        return;
+    };
+    let names: Vec<String> = p.passes.iter().filter(|x| x.on).map(|x| x.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    let flow = format!(
+        "{} → {} → {}",
+        crate::i18n::tr("Imagem do jogo"),
+        if names.is_empty() { crate::i18n::tr("nada").into_owned() } else { names.join(" → ") },
+        crate::i18n::tr("Tela")
+    );
+    ui.c.text_fit_raw(rect(ix, y, iw, 18.0), &flow, 12.0, MUTED, Align::Left, Weight::Regular);
+    y += 24.0;
+
     let bw = ((iw - 16.0) / 3.0).floor();
-    if ui.button("shd-test", rect(ix, y, bw, 32.0), "Testar com imagem", false) {
+    if ui.button("shd-test", rect(ix, y, bw, 32.0), "Testar com imagem ▾", false) {
         ui.menu("shd-test-m", &[("Cena 2D (320×240)", true), ("Barras de cor e grade", true), ("Abrir imagem ou captura…", true)]);
     }
     match ui.menu_pick("shd-test-m") {
@@ -962,54 +1554,50 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         Some(_) => pick(app, PICK_IMAGE),
         None => {}
     }
-    for (i, (key, label, replace)) in [("shd-add", "Adicionar passe", false), ("shd-load", "Carregar preset", true)].into_iter().enumerate() {
+    for (i, (key, label, replace)) in [("shd-add", "+ Passe", false), ("shd-load", "Carregar preset", true)].into_iter().enumerate() {
         if ui.button(key, rect(ix + (bw + 8.0) * (i + 1) as f32, y, bw, 32.0), label, false) {
             s.browse = Some(Browse { replace, dir: 0, file: None, q: String::new() });
             s.lib = None;
         }
     }
     y += 42.0;
-    let Some(p) = s.profiles.get(s.sel).map(|p| p.1.clone()) else {
-        ui.end_scroll();
-        return;
-    };
-    let names: Vec<String> = p.passes.iter().filter(|x| x.on).map(|x| x.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()).collect();
-    let flow = format!("{} → {} → {}", crate::i18n::tr("Imagem do jogo"), if names.is_empty() { crate::i18n::tr("nada").into_owned() } else { names.join(" → ") }, crate::i18n::tr("Tela"));
-    ui.c.text_raw(rect(ix, y, iw, 20.0), &flow, 13.0, TEXT2, Align::Left, Weight::Regular);
-    y += 26.0;
+
     if p.passes.is_empty() {
-        ui.c.text(rect(ix, y, iw, 24.0), "Nenhum passe. Adicione um preset.", 13.0, MUTED, Align::Left, Weight::Regular);
-        y += 32.0;
+        let emp = rect(ix, y, iw, 44.0);
+        ui.c.round(emp, 9.0, BG);
+        ui.c.round_line(emp, 9.0, BORDER, 1.0);
+        ui.c.text_fit(emp.inset_xy(12.0, 0.0), "Nenhum passe. Use + Passe ou Carregar preset (.slangp).", 12.5, MUTED, Align::Left, Weight::Regular);
+        y += 52.0;
     }
     let (root, lib) = (sp::root(), sp::lib_dir());
     let mut act: Option<(usize, i8)> = None;
     let n = p.passes.len();
     for (i, pass) in p.passes.iter().enumerate() {
-        let row = rect(ix - 4.0, y, iw + 8.0, 46.0);
+        let row = rect(ix, y, iw, 48.0);
         if i == s.pass {
             ui.card_on(row);
+            ui.c.round_line(row, 9.0, if pass.on { VIOLET.alpha(0.45) } else { ACCENT.alpha(0.42) }, 1.0);
             ui.c.round(rect(row.x + 2.0, row.y + 7.0, 3.0, row.h - 14.0), 1.5, if pass.on { VIOLET } else { ACCENT });
         } else if ui.is_hover(row) {
-            ui.c.round(row, 10.0, CARD2);
-            ui.c.round_line(row, 10.0, BORDER2, 1.0);
+            ui.c.round(row, 9.0, CARD2);
+            ui.c.round_line(row, 9.0, BORDER2, 1.0);
         } else {
-            ui.c.round(row, 10.0, SIDE);
-            ui.c.round_line(row, 10.0, BORDER, 1.0);
+            ui.c.round(row, 9.0, BG);
+            ui.c.round_line(row, 9.0, BORDER, 1.0);
         }
-        // A linha antes dos botões: o clique fica com o último controle registrado sob o mouse.
-        if ui.hit(&format!("shd-row{i}"), row) {
+        let bx = row.right() - 142.0;
+        if ui.hit(&format!("shd-row{i}"), rect(row.x, row.y, (bx - row.x - 4.0).max(40.0), row.h)) {
             s.pass = i;
         }
         let color = if pass.on { TEXT } else { MUTED };
-        let num_r = rect(ix + 4.0, y + 11.0, 24.0, 24.0);
-        ui.c.round(num_r, 6.0, if pass.on { VIOLET.alpha(0.22) } else { LINE });
-        ui.c.round_line(num_r, 6.0, if pass.on { VIOLET.alpha(0.6) } else { BORDER }, 1.0);
-        ui.c.text_raw(num_r, &format!("{}", i + 1), 12.5, if pass.on { VIOLET } else { MUTED }, Align::Center, Weight::Semibold);
+        let num_r = rect(row.x + 10.0, y + 12.0, 24.0, 24.0);
+        ui.c.round(num_r, 6.0, if pass.on { VIOLET.alpha(0.18) } else { LINE });
+        ui.c.round_line(num_r, 6.0, if pass.on { VIOLET.alpha(0.55) } else { BORDER }, 1.0);
+        ui.c.text_raw(num_r, &format!("{}", i + 1), 12.0, if pass.on { VIOLET } else { MUTED }, Align::Center, Weight::Semibold);
         let name = pass.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let rel = pass.path.strip_prefix(&lib).or_else(|_| pass.path.strip_prefix(&root)).unwrap_or(&pass.path).to_string_lossy().into_owned();
         let np = s.params.iter().filter(|x| x.pass == i).count();
-        let bx = ix + iw - 146.0;
-        let mut tw = iw - 34.0 - 150.0;
+        let mut tw = (bx - (num_r.right() + 10.0) - 8.0).max(60.0);
         let (plbl, pcol) = if !pass.on {
             (Some("Desligado"), MUTED)
         } else if i == s.pass {
@@ -1019,30 +1607,30 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         };
         if let Some(lbl) = plbl {
             let pbw = (crate::ui::gfx::measure_raw(&crate::i18n::tr(lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
-            if tw - pbw - 8.0 >= 100.0 {
-                ui.badge(bx - 6.0 - pbw, y + 13.0, 20.0, lbl, pcol);
+            if tw - pbw - 8.0 >= 80.0 {
+                ui.badge(bx - 6.0 - pbw, y + 14.0, 20.0, lbl, pcol);
                 tw -= pbw + 10.0;
             }
         }
-        ui.c.text_fit(rect(ix + 34.0, y + 4.0, tw, 20.0), &name, 14.0, color, Align::Left, Weight::Semibold);
+        ui.c.text_fit_raw(rect(num_r.right() + 10.0, y + 5.0, tw, 20.0), &name, 13.5, color, Align::Left, Weight::Semibold);
         let sub = crate::i18n::tr("{} · {} parâmetros").replacen("{}", &rel, 1).replacen("{}", &np.to_string(), 1);
-        ui.c.text_fit(rect(ix + 34.0, y + 24.0, tw, 18.0), &sub, 11.0, MUTED, Align::Left, Weight::Regular);
-        if ui.button_ex(&format!("shd-up{i}"), rect(bx, y + 8.0, 30.0, 30.0), "▲", false, i > 0) {
+        ui.c.text_fit_raw(rect(num_r.right() + 10.0, y + 25.0, tw, 17.0), &sub, 11.0, MUTED, Align::Left, Weight::Regular);
+        if ui.button_ex(&format!("shd-up{i}"), rect(bx, y + 10.0, 28.0, 28.0), "▲", false, i > 0) {
             act = Some((i, -1));
         }
-        if ui.button_ex(&format!("shd-dn{i}"), rect(bx + 34.0, y + 8.0, 30.0, 30.0), "▼", false, i + 1 < n) {
+        if ui.button_ex(&format!("shd-dn{i}"), rect(bx + 32.0, y + 10.0, 28.0, 28.0), "▼", false, i + 1 < n) {
             act = Some((i, 1));
         }
         let mut on = pass.on;
-        let cb = rect(bx + 76.0, y + 8.0, 30.0, 30.0);
-        if ui.check(&format!("shd-po{i}"), cb, "", &mut on) {
+        let sw_r = rect(bx + 66.0, y + 12.0, 38.0, 24.0);
+        if ui.switch(&format!("shd-po{i}"), sw_r, "", &mut on) {
             act = Some((i, 2));
         }
-        ui.tip(cb, "Ligar ou desligar só este passe");
-        if ui.button(&format!("shd-x{i}"), rect(bx + 112.0, y + 8.0, 30.0, 30.0), "✕", false) {
+        ui.tip(sw_r, "Ligar ou desligar só este passe");
+        if ui.button(&format!("shd-x{i}"), rect(bx + 108.0, y + 10.0, 28.0, 28.0), "✕", false) {
             act = Some((i, 3));
         }
-        y += 52.0;
+        y += 54.0;
     }
     let mut pass = s.pass;
     if let (Some((i, op)), Some(cur)) = (act, s.cur()) {
@@ -1061,18 +1649,22 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         s.pass = pass;
         s.changed();
     }
-    ui.c.text_wrap(rect(ix, y, iw, 36.0), "O nº 1 roda primeiro, sobre a imagem do jogo; o último fica por cima. Cada linha pode ser um preset inteiro (.slangp) ou um .slang avulso.", 12.0, MUTED, Weight::Regular);
-    y += 46.0;
+    let chain_hint = "O nº 1 roda primeiro, sobre a imagem do jogo; o último fica por cima. Cada linha pode ser um preset inteiro (.slangp) ou um .slang avulso.";
+    let ch_h = crate::ui::gfx::measure(chain_hint, 11.5, Weight::Regular, Some(iw)).1.ceil();
+    ui.c.text_wrap(rect(ix, y, iw, ch_h + 2.0), chain_hint, 11.5, MUTED, Weight::Regular);
+    y += ch_h + 12.0;
 
+    ui.c.line(ix, y, ix + iw, y, LINE, 1.0);
+    y += 12.0;
     ui.title(rect(ix, y, iw, 22.0), "Como aplicar");
-    y += 32.0;
-    let lw = 170.0;
-    ui.c.text(rect(ix, y, lw, 32.0), "Modo", 14.0, TEXT, Align::Left, Weight::Regular);
+    y += 30.0;
+    let lw = 160.0f32.min(iw * 0.36);
+    ui.c.text_fit(rect(ix, y, lw, 32.0), "Modo", 13.5, TEXT2, Align::Left, Weight::Regular);
     // `api=` vem do motor (módulos do jogo e primeiro Present): vazio é jogo ainda não aberto, ainda pode.
     let can = !s.anti_cheat && (p.api.is_empty() || prisma_shader::link::api_supported(&p.api));
-    let names: &[&str] = if can { &["Por cima", "Injeção"] } else { &["Por cima"] };
+    let mode_names: &[&str] = if can { &["Por cima", "Injeção"] } else { &["Por cima"] };
     let mut m = usize::from(can && p.inject);
-    if ui.segment("shd-mode", ix + lw, y, 32.0, names, &mut m) {
+    if ui.segment("shd-mode", ix + lw, y, 32.0, mode_names, &mut m) {
         if let Some(c) = s.cur() {
             c.inject = m == 1;
             c.fallback.clear();
@@ -1083,69 +1675,83 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         restart();
     }
     if !can {
-        let inj = rect(ix + lw + Ui::segment_width(names) + 8.0, y, 120.0, 32.0);
+        let inj = rect(ix + lw + Ui::segment_width(mode_names) + 8.0, y, 108.0, 32.0);
         ui.button_ex("shd-inj", inj, "Injeção", false, false);
-        ui.tip(inj, if s.anti_cheat { "Bloqueado: este jogo tem anti-cheat" } else { "Não suportado neste jogo: a injeção cobre DX9 a 12, OpenGL e Vulkan" });
+        ui.tip(
+            inj,
+            if s.anti_cheat {
+                "Bloqueado: este jogo tem anti-cheat"
+            } else {
+                "Não suportado neste jogo: a injeção cobre DX9 a 12, OpenGL e Vulkan"
+            },
+        );
     }
-    y += 36.0;
+    y += 38.0;
     let how = if can && p.inject {
         "Dentro do jogo, ao mostrar o quadro: atraso menor. Não pega em todo jogo (só DX9 a 12, OpenGL e Vulkan) nem com anti-cheat; HDR fica sem efeito."
     } else {
         "Janela por cima do jogo, capturando a imagem: pega em qualquer janela. A Injeção tem atraso menor, mas não pega em todo jogo nem com anti-cheat."
     };
-    // Três linhas: o texto da Injeção quebra em três, e mais ainda traduzido.
-    ui.c.text_wrap(rect(ix + lw, y, iw - lw, 50.0), how, 12.0, MUTED, Weight::Regular);
-    y += 56.0;
+    let how_h = crate::ui::gfx::measure(how, 11.5, Weight::Regular, Some(iw)).1.ceil();
+    ui.c.text_wrap(rect(ix, y, iw, how_h + 2.0), how, 11.5, MUTED, Weight::Regular);
+    y += how_h + 10.0;
+
     // A Injeção não vem no exe: sem os arquivos desta versão o motor fica Por cima, e aqui se baixa.
     if can && p.inject && !crate::shader::files::ready() {
         let (on, got, total, err, why) = {
             let d = INJ.lock().unwrap_or_else(|e| e.into_inner());
             (d.on, d.got, d.total, d.err, d.why)
         };
-        let bw = 200.0;
+        let dl_bw = 186.0;
         let text = if on {
-            crate::i18n::tr("Baixando o modo Injeção: {} MB").replace("{}", &format!("{:.1}", got as f32 / 1048576.0))
+            crate::i18n::tr("Baixando o modo Injeção: {} MB").replace("{}", &format!("{:.1}", got as f32 / 1_048_576.0))
         } else if err {
             crate::i18n::tr(why).into_owned()
         } else {
             crate::i18n::tr("O modo Injeção não está baixado: este jogo usa Por cima até baixar.").into_owned()
         };
-        ui.c.text_wrap(rect(ix, y, iw - bw - 12.0, 36.0), &text, 12.0, if on { MUTED } else { WARN }, Weight::Regular);
-        if ui.button_ex("shd-inj-dl", rect(ix + iw - bw, y, bw, 32.0), "Baixar o modo Injeção", true, !on) {
+        let bh = Ui::banner_h((iw - dl_bw - 12.0).max(120.0), "", &text) + if on { 12.0 } else { 0.0 };
+        let br = rect(ix, y, iw, bh);
+        ui.banner(br, "", "", WARN);
+        ui.c.text_wrap_raw(rect(br.x + 14.0, br.y + 9.0, (br.w - dl_bw - 32.0).max(90.0), bh - 16.0), &text, 12.0, TEXT2, Weight::Regular);
+        if ui.button_tone("shd-inj-dl", rect(br.right() - 10.0 - dl_bw, br.y + 8.0, dl_bw, 30.0), "Baixar o modo Injeção", WARN, !on) {
             download_inject();
         }
         if on {
-            let bar = rect(ix, y + 38.0, iw, 4.0);
-            ui.c.round(bar, 2.0, BORDER);
-            let f = if total > 0 { got as f32 / total as f32 } else { 0.5 };
-            ui.c.round(rect(bar.x, bar.y, bar.w * f.min(1.0), 4.0), 2.0, ACCENT);
+            let f = if total > 0 { got as f32 / total as f32 } else { 0.4 };
+            ui.progress_bar(rect(br.x + 14.0, br.bottom() - 12.0, br.w - 28.0, 5.0), f, ACCENT);
         }
-        y += 48.0;
+        y = br.bottom() + 10.0;
     }
 
-    ui.c.text(rect(ix, y, lw, 36.0), "Resolução de entrada", 14.0, TEXT, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(ix, y, lw, 34.0), "Resolução de entrada", 13.5, TEXT2, Align::Left, Weight::Regular);
     let mut opts: Vec<String> = INPUTS.iter().map(|o| crate::i18n::tr(o.1).into_owned()).collect();
     // Tamanho exato (`LxA`, do Fullscreenizer) aparece como mais uma opção, a última.
     if !INPUTS.iter().any(|o| o.0 == p.input) {
         opts.push(p.input.replace('x', " × "));
     }
     let mut i = INPUTS.iter().position(|o| o.0 == p.input).unwrap_or(INPUTS.len());
-    if ui.select("shd-input", rect(ix + lw, y, 200.0, 36.0), &opts, &mut i) && i < INPUTS.len() {
+    let inp_w = 196.0f32.min(iw - lw);
+    if ui.select("shd-input", rect(ix + iw - inp_w, y, inp_w, 34.0), &opts, &mut i) && i < INPUTS.len() {
         if let Some(c) = s.cur() {
             c.input = INPUTS[i].0.to_string();
         }
         s.changed();
     }
-    y += 40.0;
-    ui.c.text_wrap(rect(ix + lw, y, iw - lw, 34.0), "Automática acha o tamanho do pixel do jogo e entrega ao filtro a resolução original.", 12.0, MUTED, Weight::Regular);
-    y += 40.0;
+    y += 38.0;
+    let inp_hint = "Automática acha o tamanho do pixel do jogo e entrega ao filtro a resolução original.";
+    let ih_h = crate::ui::gfx::measure(inp_hint, 11.5, Weight::Regular, Some(iw)).1.ceil();
+    ui.c.text_wrap(rect(ix, y, iw, ih_h + 2.0), inp_hint, 11.5, MUTED, Weight::Regular);
+    y += ih_h + 10.0;
 
     let mut rec = p.record;
     let rec_lbl = "Gravar e transmitir com o shader";
-    let rec_toggled = if crate::ui::gfx::measure(rec_lbl, 13.5, Weight::Regular, None).0 + 52.0 <= iw {
-        ui.switch("shd-rec", rect(ix, y, iw, 28.0), rec_lbl, &mut rec)
+    let rec_th = crate::ui::gfx::measure(rec_lbl, 13.5, Weight::Regular, Some((iw - 44.0).max(80.0))).1.ceil();
+    let rec_h = if rec_th > 22.0 { (rec_th + 8.0).max(30.0) } else { 28.0 };
+    let rec_toggled = if rec_th > 22.0 {
+        ui.switch_wrap("shd-rec", rect(ix, y, iw, rec_h), rec_lbl, &mut rec)
     } else {
-        ui.check("shd-rec", rect(ix, y, iw, 28.0), rec_lbl, &mut rec)
+        ui.switch("shd-rec", rect(ix, y, iw, rec_h), rec_lbl, &mut rec)
     };
     if rec_toggled {
         if let Some(c) = s.cur() {
@@ -1153,24 +1759,30 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         }
         s.changed();
     }
-    y += 28.0;
-    ui.c.text(rect(ix + 28.0, y, iw - 28.0, 18.0), "Captura e Compartilhar tela usam a imagem já filtrada", 12.0, MUTED, Align::Left, Weight::Regular);
-    y += 28.0;
+    y += rec_h + 2.0;
+    ui.c.text_fit(rect(ix + 44.0, y, (iw - 44.0).max(80.0), 18.0), "Captura e Compartilhar tela usam a imagem já filtrada", 11.5, MUTED, Align::Left, Weight::Regular);
+    y += 24.0;
 
-    // Avisos.
+    // Avisos em faixas tonais (`ui.banner` + `Ui::banner_h`).
     let exe = p.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let warn = |ui: &mut Ui, y: &mut f32, text: &str, button: Option<&str>| -> bool {
-        let tw = if button.is_some() { iw - 182.0 } else { iw };
-        // Até três linhas: em inglês o aviso de tela cheia ao lado do botão quebra em três.
-        ui.c.text_wrap(rect(ix, *y, tw, 50.0), text, 12.0, WARN, Weight::Regular);
-        let hit = button.is_some_and(|b| ui.button("shd-fs", rect(ix + iw - 170.0, *y + 9.0, 170.0, 32.0), b, false));
-        *y += 56.0;
+    let warn_banner = |ui: &mut Ui, y: &mut f32, text: &str, button: Option<&str>| -> bool {
+        let btn_w = if button.is_some() { 164.0 } else { 0.0 };
+        let bh = Ui::banner_h((iw - if btn_w > 0.0 { btn_w + 14.0 } else { 0.0 }).max(120.0), "", text);
+        let br = rect(ix, *y, iw, bh);
+        ui.banner(br, "", "", WARN);
+        let tw = br.w - 28.0 - if btn_w > 0.0 { btn_w + 10.0 } else { 0.0 };
+        ui.c.text_wrap(rect(br.x + 14.0, br.y + 9.0, tw.max(90.0), (br.h - 14.0).max(16.0)), text, 12.0, TEXT2, Weight::Regular);
+        let hit = button.is_some_and(|b| ui.button_tone("shd-fs", rect(br.right() - 10.0 - btn_w, br.y + (br.h - 30.0) / 2.0, btn_w, 30.0), b, WARN, true));
+        *y += bh + 8.0;
         hit
     };
     if s.anti_cheat {
-        warn(ui, &mut y, "Anti-cheat detectado: o Prisma não aplica shader neste jogo, nem por cima.", None);
+        warn_banner(ui, &mut y, "Anti-cheat detectado: o Prisma não aplica shader neste jogo, nem por cima.", None);
     }
-    if !exe.is_empty() && !app.cfg.fs_auto(&exe) && warn(ui, &mut y, "Em tela cheia exclusiva o filtro some. Use janela sem borda ou ligue o Fullscreenizer para este jogo.", Some("Ligar Fullscreenizer")) {
+    if !exe.is_empty()
+        && !app.cfg.fs_auto(&exe)
+        && warn_banner(ui, &mut y, "Em tela cheia exclusiva o filtro some. Use janela sem borda ou ligue o Fullscreenizer para este jogo.", Some("Ligar Fullscreenizer"))
+    {
         app.cfg.fs_note(&exe, &p.exe.to_string_lossy());
         if let Some(f) = app.cfg.fs_apps.iter_mut().find(|f| f.exe.eq_ignore_ascii_case(&exe)) {
             f.auto = true;
@@ -1178,9 +1790,9 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         app.cfg.save();
     }
     if !s.missing.is_empty() {
-        warn(ui, &mut y, &crate::i18n::tr("Faltam arquivos do preset importado (baixe a biblioteca ou copie para ela): {}").replace("{}", &s.missing.join(", ")), None);
+        let mtxt = crate::i18n::tr("Faltam arquivos do preset importado (baixe a biblioteca ou copie para ela): {}").replace("{}", &s.missing.join(", "));
+        warn_banner(ui, &mut y, &mtxt, None);
     }
-    // O motor tirou a Injeção deste jogo: o motivo, até o jogador escolher o modo de novo.
     let why = match p.fallback.as_str() {
         "api" => Some(crate::i18n::tr("A Injeção não cobre a API deste jogo ({}); voltou para Por cima.").replace("{}", &p.api)),
         "dll" => Some(crate::i18n::tr("A DLL da Injeção não entrou no jogo; voltou para Por cima.").into_owned()),
@@ -1189,28 +1801,29 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         _ => None,
     };
     if let Some(w) = why.filter(|_| !p.inject) {
-        warn(ui, &mut y, &w, None);
+        warn_banner(ui, &mut y, &w, None);
     }
     if s.hdr {
-        warn(ui, &mut y, "Monitor em HDR: a imagem é convertida para SDR antes do filtro (brilho acima do branco é cortado).", None);
+        warn_banner(ui, &mut y, "Monitor em HDR: a imagem é convertida para SDR antes do filtro (brilho acima do branco é cortado).", None);
     }
 
     y += 4.0;
-    let bw = 150.0;
-    // Antes do "Salvar perfil": o "Salvar" do nome ocupa o mesmo lugar, e o perfil não pode ficar escondido embaixo.
+    ui.c.line(ix, y, ix + iw, y, LINE, 1.0);
+    y += 12.0;
+
+    let fbw = ((iw - 16.0) / 3.0).floor().min(150.0);
     if let Some(mut text) = s.naming.take() {
-        ui.search("shd-pname", rect(ix, y, iw - 2.0 * bw - 16.0, 36.0), &mut text, "Nome do preset");
+        ui.search("shd-pname", rect(ix, y, (iw - 2.0 * fbw - 16.0).max(100.0), 34.0), &mut text, "Nome do preset");
         let name = preset_name(&text);
         let taken = sp::root().join(format!("{name}.slangp")).exists();
         if taken {
-            ui.c.text_fit(rect(ix, y + 40.0, iw - 2.0 * bw - 16.0, 18.0), "Esse nome já existe", 12.0, WARN, Align::Left, Weight::Regular);
+            ui.c.text_fit(rect(ix, y + 38.0, (iw - 2.0 * fbw - 16.0).max(100.0), 18.0), "Esse nome já existe", 12.0, WARN, Align::Left, Weight::Regular);
         }
         let ok = !name.is_empty() && !taken;
-        // Com o campo em foco, Enter e Esc chegam em `nav` em vez de virar texto.
         let key = |vk| ui.focused("shd-pname") && ui.s.nav.iter().any(|&(k, _)| k == vk);
         let (enter, esc) = (key(0x0D), key(0x1B));
-        let mut done = ui.button("shd-pname-no", rect(ix + iw - 2.0 * bw - 8.0, y, bw, 36.0), "Cancelar", false) || esc;
-        if ui.button_ex("shd-pname-ok", rect(ix + iw - bw, y, bw, 36.0), "Salvar", true, ok) || (enter && ok) {
+        let mut done = ui.button("shd-pname-no", rect(ix + iw - 2.0 * fbw - 8.0, y, fbw, 34.0), "Cancelar", false) || esc;
+        if ui.button_prism("shd-pname-ok", rect(ix + iw - fbw, y, fbw, 34.0), "Salvar", ok) || (enter && ok) {
             s.flush();
             export(app, s, &name);
             done = true;
@@ -1218,24 +1831,23 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         if !done {
             s.naming = Some(text);
         }
-        y += 66.0;
-        // O cartão cresce a linha do aviso: mais um desenho para a rolagem acompanhar.
+        y += 64.0;
         ui.s.needs_redraw |= s.left_h != y - inner.y;
         s.left_h = y - inner.y;
         ui.end_scroll();
         return;
     }
-    if ui.button_prism("shd-save", rect(ix + iw - bw, y, bw, 36.0), "Salvar perfil", true) {
+    if ui.button_prism("shd-save", rect(ix + iw - fbw, y, fbw, 34.0), "Salvar perfil", true) {
         s.flush();
         s.saved = s.cur().cloned();
         app.toast.info("Perfil salvo para este jogo");
     }
-    if ui.button("shd-export", rect(ix + iw - 2.0 * bw - 8.0, y, bw, 36.0), "Salvar como preset", false) {
+    if ui.button("shd-export", rect(ix + iw - 2.0 * fbw - 8.0, y, fbw, 34.0), "Salvar como preset", false) {
         s.naming = s.profiles.get(s.sel).map(|p| suggest(&p.1));
         crate::ui::focus_on(ui.s, "shd-pname");
     }
     let dirty = s.saved.as_ref() != s.profiles.get(s.sel).map(|p| &p.1);
-    if ui.button_ex("shd-undo", rect(ix + iw - 3.0 * bw - 16.0, y, bw, 36.0), "Descartar", false, dirty) {
+    if ui.button_ex("shd-undo", rect(ix + iw - 3.0 * fbw - 16.0, y, fbw, 34.0), "Descartar", false, dirty) {
         if let (Some(old), Some(cur)) = (s.saved.clone(), s.cur()) {
             *cur = old;
             s.changed();
@@ -1243,7 +1855,7 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
             app.toast.info("Voltou ao último salvo");
         }
     }
-    y += 48.0;
+    y += 46.0;
     s.left_h = y - inner.y;
     ui.end_scroll();
 }
@@ -1253,13 +1865,19 @@ fn params_card(ui: &mut Ui, s: &mut St, r: Rect) {
     let ix = r.x + 16.0;
     let iw = r.w - 32.0;
     let pass = s.pass;
-    let title = s.profiles.get(s.sel).and_then(|p| p.1.passes.get(pass)).map(|x| x.path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let title = s
+        .profiles
+        .get(s.sel)
+        .and_then(|p| p.1.passes.get(pass))
+        .map(|x| x.path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let reset_w = (crate::ui::gfx::measure("Restaurar padrão", 13.0, Weight::Regular, None).0 + 24.0).clamp(132.0, 174.0);
     match &title {
-        Some(t) => ui.c.text_raw(rect(ix, r.y + 12.0, iw - 170.0, 22.0), t, 15.0, TEXT, Align::Left, Weight::Semibold),
-        None => ui.title(rect(ix, r.y + 12.0, iw - 170.0, 22.0), "Parâmetros"),
+        Some(t) => ui.c.text_fit_raw(rect(ix, r.y + 11.0, (iw - reset_w - 10.0).max(80.0), 22.0), t, 15.0, TEXT, Align::Left, Weight::Semibold),
+        None => ui.title(rect(ix, r.y + 11.0, (iw - reset_w - 10.0).max(80.0), 22.0), "Parâmetros"),
     }
+    ui.c.text_fit(rect(ix, r.y + 33.0, (iw - reset_w - 10.0).max(80.0), 17.0), "Ajustes ao vivo · laranja = diferente do padrão", 11.5, MUTED, Align::Left, Weight::Regular);
     let mine: Vec<Param> = s.params.iter().filter(|x| x.pass == pass).cloned().collect();
-    if ui.button_ex("shd-reset", rect(r.right() - 16.0 - 160.0, r.y + 8.0, 160.0, 32.0), "Restaurar padrão", false, !mine.is_empty()) {
+    if ui.button_ex("shd-reset", rect(r.right() - 16.0 - reset_w, r.y + 12.0, reset_w, 32.0), "Restaurar padrão", false, !mine.is_empty()) {
         if let Some(c) = s.cur() {
             for m in &mine {
                 c.set_param(&m.name, None);
@@ -1267,11 +1885,25 @@ fn params_card(ui: &mut Ui, s: &mut St, r: Rect) {
         }
         s.changed();
     }
-    ui.search("shd-q", rect(ix, r.y + 48.0, iw, 34.0), &mut s.q, "Buscar parâmetro (ex.: mask, scan, gamma)");
+
+    let sw_w = (crate::ui::gfx::measure("Só os alterados", 13.5, Weight::Regular, None).0 + 50.0).clamp(132.0, 186.0);
+    let mut y = r.y + 56.0;
     let mut only = s.only_changed;
-    if ui.check("shd-only", rect(ix, r.y + 88.0, iw, 24.0), "Só os alterados", &mut only) {
-        s.only_changed = only;
+    if iw >= sw_w + 170.0 {
+        ui.search("shd-q", rect(ix, y, iw - sw_w - 10.0, 32.0), &mut s.q, "Buscar parâmetro (ex.: mask, scan, gamma)");
+        if ui.switch("shd-only", rect(ix + iw - sw_w, y + 2.0, sw_w, 28.0), "Só os alterados", &mut only) {
+            s.only_changed = only;
+        }
+        y += 42.0;
+    } else {
+        ui.search("shd-q", rect(ix, y, iw, 32.0), &mut s.q, "Buscar parâmetro (ex.: mask, scan, gamma)");
+        y += 38.0;
+        if ui.switch("shd-only", rect(ix, y, iw, 26.0), "Só os alterados", &mut only) {
+            s.only_changed = only;
+        }
+        y += 32.0;
     }
+
     let Some(cur) = s.profiles.get(s.sel).map(|p| p.1.clone()) else { return };
     let q = s.q.to_lowercase();
     let rows: Vec<&Param> = mine
@@ -1279,16 +1911,17 @@ fn params_card(ui: &mut Ui, s: &mut St, r: Rect) {
         .filter(|m| q.is_empty() || m.name.to_lowercase().contains(&q) || m.desc.to_lowercase().contains(&q))
         .filter(|m| !s.only_changed || cur.param(&m.name).is_some())
         .collect();
-    let list = rect(ix - 4.0, r.y + 120.0, iw + 8.0, r.h - 120.0 - 44.0);
+    let foot_h = 42.0;
+    let list = rect(ix, y, iw - crate::ui::BAR_W - 2.0, (r.bottom() - y - foot_h - 6.0).max(60.0));
     if rows.is_empty() {
         let msg = if title.is_none() {
-            "Nenhum passe."
+            "Nenhum passe selecionado."
         } else if mine.is_empty() {
             "Este passe não tem parâmetros."
         } else {
-            "Nada encontrado."
+            "Nenhum parâmetro corresponde ao filtro."
         };
-        ui.c.text(rect(ix, list.y, iw, 24.0), msg, 13.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text(rect(ix, list.y + 6.0, iw, 24.0), msg, 13.0, MUTED, Align::Left, Weight::Regular);
     }
     let set = param_list(ui, "shd", list, &rows, &cur);
     if let Some((name, v)) = set {
@@ -1297,36 +1930,58 @@ fn params_card(ui: &mut Ui, s: &mut St, r: Rect) {
         }
         s.changed();
     }
-    ui.c.text_wrap(rect(ix, r.bottom() - 40.0, iw, 34.0), "Mínimo, máximo e passo vêm do próprio shader. A mudança aparece no jogo na hora; laranja é diferente do padrão. Botão direito volta o valor.", 11.0, MUTED, Weight::Regular);
+    ui.c.line(ix, r.bottom() - foot_h - 2.0, ix + iw, r.bottom() - foot_h - 2.0, LINE, 1.0);
+    ui.c.text_wrap(
+        rect(ix, r.bottom() - foot_h + 4.0, iw, foot_h - 6.0),
+        "Mínimo, máximo e passo vêm do próprio shader. A mudança aparece no jogo na hora; laranja é diferente do padrão. Clique em ↺ ou botão direito para voltar.",
+        11.0,
+        MUTED,
+        Weight::Regular,
+    );
 }
 
 /// Lista de parâmetros com deslizantes (página Shaders e ajustes do Fullscreenizer): devolve o que mudou neste
 /// quadro, `None` no valor quando ele volta ao padrão.
 pub fn param_list(ui: &mut Ui, id: &str, list: Rect, rows: &[&Param], cur: &Profile) -> Option<(String, Option<f32>)> {
-    const ROW: f32 = 64.0;
-    ui.begin_scroll(&format!("{id}-params"), list, rows.len() as f32 * ROW);
+    const ROW: f32 = 74.0;
+    ui.begin_scroll(&format!("{id}-params"), list, (rows.len() as f32 * ROW).max(1.0));
     let first = (ui.scroll_y() / ROW) as usize;
     let last = first + (list.h / ROW) as usize + 2;
     let mut set: Option<(String, Option<f32>)> = None;
     for (i, m) in rows.iter().enumerate().take(last).skip(first) {
         let y = list.y + i as f32 * ROW;
-        let row = rect(list.x, y, list.w, ROW - 4.0);
+        let card = rect(list.x, y, list.w, ROW - 6.0);
         let v = cur.param(&m.name).unwrap_or(m.default);
         let changed = cur.param(&m.name).is_some();
-        let x = list.x + 4.0;
-        let w = list.w - 8.0;
-        ui.c.text_fit(rect(x, y + 2.0, w - 80.0, 20.0), &m.desc, 13.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(x + w - 80.0, y + 2.0, 80.0, 20.0), &fmt(v, m.step), 13.0, if changed { WARN } else { TEXT2 }, Align::Right, Weight::Semibold);
+        ui.c.round(card, 8.0, BG);
+        ui.c.round_line(card, 8.0, if changed { WARN.alpha(0.45) } else { LINE }, 1.0);
+        let x = card.x + 10.0;
+        let w = (card.w - 20.0).max(60.0);
+        let rst_w = if changed { 24.0 } else { 0.0 };
+        let val_w = 68.0;
+        let desc_w = (w - val_w - rst_w - if changed { 10.0 } else { 6.0 }).max(60.0);
+        ui.c.text_fit(rect(x, card.y + 6.0, desc_w, 20.0), &m.desc, 12.5, TEXT, Align::Left, Weight::Regular);
+        let val_x = card.right() - 10.0 - rst_w - if changed { 6.0 } else { 0.0 } - val_w;
+        ui.c.text_raw(rect(val_x, card.y + 6.0, val_w, 20.0), &fmt(v, m.step), 12.5, if changed { WARN } else { TEXT2 }, Align::Right, Weight::Semibold);
+        if changed {
+            let rr = rect(card.right() - 10.0 - rst_w, card.y + 6.0, rst_w, 20.0);
+            if ui.button(&format!("{id}-pr-{}", m.name), rr, "↺", false) {
+                set = Some((m.name.clone(), None));
+            }
+            ui.tip(rr, "Voltar ao padrão");
+        }
         let span = m.max - m.min;
         let mut t = if span > 0.0 { (v - m.min) / span } else { 0.0 };
-        if ui.slider(&format!("{id}-p-{}", m.name), rect(x + 6.0, y + 22.0, w - 12.0, 20.0), &mut t) {
+        if ui.slider(&format!("{id}-p-{}", m.name), rect(x + 4.0, card.y + 27.0, w - 8.0, 20.0), &mut t) {
             let nv = snap(m, m.min + t * span);
             set = Some((m.name.clone(), ((nv - m.default).abs() > m.step.abs() * 0.01 + f32::EPSILON).then_some(nv)));
         }
-        let range = format!("{}   {} · {} {}   {}", fmt(m.min, m.step), m.name, crate::i18n::tr("padrão"), fmt(m.default, m.step), fmt(m.max, m.step));
-        ui.c.text_raw(rect(x, y + 42.0, w, 16.0), &range, 11.0, MUTED, Align::Center, Weight::Regular);
+        ui.c.text_raw(rect(x, card.y + 47.0, 56.0, 16.0), &fmt(m.min, m.step), 10.5, MUTED, Align::Left, Weight::Regular);
+        let mid = format!("{} · {} {}", m.name, crate::i18n::tr("padrão"), fmt(m.default, m.step));
+        ui.c.text_fit_raw(rect(x + 56.0, card.y + 47.0, (w - 112.0).max(40.0), 16.0), &mid, 10.5, MUTED, Align::Center, Weight::Regular);
+        ui.c.text_raw(rect(x + w - 56.0, card.y + 47.0, 56.0, 16.0), &fmt(m.max, m.step), 10.5, MUTED, Align::Right, Weight::Regular);
         // Botão direito volta o valor ao padrão.
-        if ui.right_hit(row) && changed {
+        if ui.right_hit(card) && changed {
             set = Some((m.name.clone(), None));
         }
     }
@@ -1344,8 +1999,8 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
     let ix = r.x + 20.0;
     let iw = r.w - 40.0;
     let title = if b.replace { "Carregar preset (substitui os passes)" } else { "Adicionar passe" };
-    ui.c.text(rect(ix, r.y + 16.0, iw - 40.0, 26.0), title, 17.0, TEXT, Align::Left, Weight::Semibold);
-    let mut close = false;
+    ui.c.text_fit(rect(ix, r.y + 16.0, iw - 42.0, 26.0), title, 16.5, TEXT, Align::Left, Weight::Semibold);
+    let mut close = ui.button("shd-bx", rect(r.right() - 20.0 - 30.0, r.y + 14.0, 30.0, 30.0), "✕", false);
     let hint = crate::i18n::tr("Buscar em {} presets (ex.: lottes, ntsc, vhs)").replace("{}", &all.len().to_string());
     ui.search("shd-bq", rect(ix, r.y + 52.0, iw, 34.0), &mut b.q, &hint);
     let mut dirs: Vec<(String, usize)> = Vec::new();
@@ -1364,18 +2019,24 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         }
         same
     });
-    let body = rect(ix, r.y + 96.0, iw, r.h - 96.0 - 64.0);
-    if all.is_empty() {
-        ui.c.text_wrap(rect(body.x, body.y, body.w, 40.0), "A biblioteca está vazia. Baixe no cartão Biblioteca ou importe um preset.", 13.0, MUTED, Weight::Regular);
-    }
+    let body = rect(ix, r.y + 96.0, iw, r.h - 96.0 - 66.0);
     let dw = 200.0;
-    let dl = rect(body.x, body.y, dw, body.h);
+    let dl_box = rect(body.x, body.y, dw, body.h);
+    ui.c.round(dl_box, 9.0, BG);
+    ui.c.round_line(dl_box, 9.0, BORDER, 1.0);
+    let fl_box = rect(body.x + dw + 12.0, body.y, body.w - dw - 12.0, body.h);
+    ui.c.round(fl_box, 9.0, BG);
+    ui.c.round_line(fl_box, 9.0, BORDER, 1.0);
+
+    let dl = rect(dl_box.x + 6.0, dl_box.y + 6.0, dl_box.w - 12.0 - crate::ui::BAR_W, dl_box.h - 12.0);
     let searching = !b.q.trim().is_empty();
-    ui.begin_scroll("shd-bdirs", dl, dirs.len() as f32 * 30.0);
+    ui.begin_scroll("shd-bdirs", dl, (dirs.len() as f32 * 30.0).max(1.0));
     for (i, (d, n)) in dirs.iter().enumerate() {
         let row = rect(dl.x, dl.y + i as f32 * 30.0, dl.w, 28.0);
         let on = i == b.dir && !searching;
         if on {
+            ui.card_on(row);
+        } else if ui.is_hover(row) {
             ui.c.round(row, 6.0, CARD);
         }
         let label = match d.as_str() {
@@ -1383,19 +2044,25 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
             ".." => "Meus presets",
             d => d,
         };
-        ui.c.text_fit(rect(row.x + 10.0, row.y, row.w - 50.0, 28.0), label, 13.0, if on { TEXT } else { TEXT2 }, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(row.right() - 44.0, row.y, 36.0, 28.0), &n.to_string(), 12.0, MUTED, Align::Right, Weight::Regular);
+        ui.c.text_fit(rect(row.x + 10.0, row.y, row.w - 48.0, 28.0), label, 13.0, if on { TEXT } else { TEXT2 }, Align::Left, if on { Weight::Semibold } else { Weight::Regular });
+        ui.c.text_raw(rect(row.right() - 42.0, row.y, 34.0, 28.0), &n.to_string(), 11.5, MUTED, Align::Right, Weight::Regular);
         if ui.hit(&format!("shd-bd{i}"), row) {
             b.dir = i;
             b.q.clear();
         }
     }
     ui.end_scroll();
+
     let q = b.q.to_lowercase();
     let cur = dirs.get(b.dir).map(|d| d.0.clone()).unwrap_or_default();
     let files: Vec<&String> = all.iter().filter(|f| if searching { f.to_lowercase().contains(q.trim()) } else { top_dir(f) == cur }).collect();
-    let fl = rect(body.x + dw + 12.0, body.y, body.w - dw - 12.0, body.h);
-    ui.begin_rows("shd-bfiles", fl, files.len() as f32 * 30.0);
+    let fl = rect(fl_box.x + 6.0, fl_box.y + 6.0, fl_box.w - 12.0 - crate::ui::BAR_W, fl_box.h - 12.0);
+    if all.is_empty() {
+        ui.c.text_wrap(rect(fl.x + 8.0, fl.y + 8.0, fl.w - 16.0, 40.0), "A biblioteca está vazia. Baixe na aba Biblioteca & Atalhos ou importe um preset.", 13.0, MUTED, Weight::Regular);
+    } else if files.is_empty() {
+        ui.c.text(rect(fl.x + 8.0, fl.y + 8.0, fl.w - 16.0, 24.0), "Nenhum preset encontrado.", 13.0, MUTED, Align::Left, Weight::Regular);
+    }
+    ui.begin_rows("shd-bfiles", fl, (files.len() as f32 * 30.0).max(1.0));
     let first = (ui.scroll_y() / 30.0) as usize;
     let last = first + (fl.h / 30.0) as usize + 2;
     let mut add = None;
@@ -1403,13 +2070,15 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         let row = rect(fl.x, fl.y + i as f32 * 30.0, fl.w, 28.0);
         let on = b.file.as_deref() == Some(f.as_str());
         if on {
-            ui.c.round(row, 6.0, CARD);
+            ui.card_on(row);
         } else if ui.is_hover(row) {
-            ui.c.round(row, 6.0, LINE);
+            ui.c.round(row, 6.0, CARD);
         }
-        // Na pasta, só o resto do caminho; na busca, o caminho todo.
+        let ext = if f.to_lowercase().ends_with(".slangp") { ".slangp" } else { ".slang" };
+        let ebw = (crate::ui::gfx::measure_raw(ext, 10.5, Weight::Semibold) + 14.0).max(46.0);
+        ui.badge_raw(row.right() - 6.0 - ebw, row.y + 4.0, 20.0, ext, if ext == ".slangp" { ACCENT } else { MUTED });
         let shown = if searching { f.as_str() } else { f.split_once('\\').map_or(f.as_str(), |x| x.1) };
-        ui.c.text_fit(rect(row.x + 10.0, row.y, row.w - 20.0, 28.0), shown, 13.0, if on { TEXT } else { TEXT2 }, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(row.x + 10.0, row.y, (row.w - ebw - 24.0).max(60.0), 28.0), shown, 13.0, if on { TEXT } else { TEXT2 }, Align::Left, Weight::Regular);
         // Segundo clique no escolhido adiciona, como um clique duplo.
         if ui.hit(&format!("shd-bf{i}"), row) {
             if on {
@@ -1419,21 +2088,23 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         }
     }
     ui.end_scroll();
-    let fy = r.bottom() - 52.0;
+
+    let fy = r.bottom() - 50.0;
+    ui.c.line(ix, fy - 10.0, ix + iw, fy - 10.0, LINE, 1.0);
     if b.replace {
         // Um .slangp de qualquer lugar, do RetroArch inclusive: vai para Meus presets com os caminhos na biblioteca.
-        if ui.button("shd-bimport", rect(ix, fy, 170.0, 36.0), "Importar preset…", false) {
+        if ui.button("shd-bimport", rect(ix, fy, 166.0, 34.0), "Importar preset…", false) {
             pick(app, PICK_IMPORT);
             close = true;
         }
     } else {
-        ui.c.text_wrap(rect(ix, fy, iw - 330.0, 36.0), "Preset (.slangp) entra como um passe com todas as passadas dele; .slang entra como uma passada só.", 11.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(ix, fy, iw - 320.0, 34.0), "Preset (.slangp) entra como um passe com todas as passadas dele; .slang entra como uma passada só.", 11.0, MUTED, Weight::Regular);
     }
-    if ui.button("shd-bcancel", rect(r.right() - 320.0, fy, 130.0, 36.0), "Cancelar", false) {
+    if ui.button("shd-bcancel", rect(r.right() - 310.0, fy, 122.0, 34.0), "Cancelar", false) {
         close = true;
     }
     let label = if b.replace { "Carregar" } else { "Adicionar ao fim" };
-    if ui.button_ex("shd-bok", rect(r.right() - 180.0, fy, 160.0, 36.0), label, true, b.file.is_some()) {
+    if ui.button_prism("shd-bok", rect(r.right() - 180.0, fy, 160.0, 34.0), label, b.file.is_some()) {
         add = b.file.clone();
     }
     let replace = b.replace;
@@ -1446,6 +2117,7 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
             sp::add_pass(c, f.strip_prefix("..\\").map_or_else(|| lib.join(&f), |m| sp::root().join(m)));
             let n = c.passes.len();
             s.pass = n - 1;
+            s.tab = 1;
             s.changed();
             s.flush();
         }
@@ -1518,6 +2190,28 @@ mod tests {
         assert!(!starts(&sp::profiles_dir().join("game-crt.txt"), &p, &open));
         assert!(!starts(&sp::path_for(&p.exe), &Profile { on: false, ..p.clone() }, &open));
         assert!(!starts(&sp::path_for(&p.exe), &p, &Default::default()));
+    }
+
+    #[test]
+    fn filtro_de_perfis_de_jogos() {
+        let mk = |name: &str, exe: &str, on: bool, inject: bool, pass: &str| Profile {
+            name: name.into(),
+            exe: PathBuf::from(exe),
+            on,
+            inject,
+            passes: if pass.is_empty() { Vec::new() } else { vec![Pass { on: true, path: PathBuf::from(pass) }] },
+            ..Profile::default()
+        };
+        let cv = mk("Castlevania", r"C:\Games\cv.exe", true, true, r"crt\crt-lottes.slangp");
+        let sh = mk("Shadow Hearts", r"C:\Games\sh.exe", false, false, "");
+        assert!(profile_matches(&cv, false, 0, ""));
+        assert!(profile_matches(&cv, false, 1, "lottes"));
+        assert!(profile_matches(&cv, false, 2, "cv"));
+        assert!(!profile_matches(&cv, false, 3, ""));
+        assert!(!profile_matches(&cv, true, 1, ""));
+        assert!(profile_matches(&cv, true, 4, "castle"));
+        assert!(profile_matches(&sh, false, 3, "shadow"));
+        assert!(!profile_matches(&sh, false, 1, ""));
     }
 
     /// Download de verdade (uns 50 MB): `PRISMA_SHD_LIB=<pasta> cargo test baixa -- --ignored`.
