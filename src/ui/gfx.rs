@@ -502,19 +502,13 @@ impl Canvas {
         }
     }
 
-    /// Emblema prismático oficial (feixe branco entrando e refratando em ciano, âmbar e coral).
+    /// Ícone oficial do Prisma 2.5.9 (`res/logo-icon.svg`): prisma azul em 3 facetas (grade 64×64).
     pub fn prism_logo(&self, x: f32, y: f32, size: f32) {
         let k = size / 64.0;
         let pt = |px: f32, py: f32| (x + px * k, y + py * k);
-        self.line(x + 5.0 * k, y + 34.0 * k, x + 19.0 * k, y + 30.0 * k, TEXT, (4.5 * k).max(1.2));
-        self.poly_fill(&[pt(38.0, 30.0), pt(60.0, 16.0), pt(60.0, 27.0)], ACCENT);
-        self.poly_fill(&[pt(38.0, 30.0), pt(60.0, 27.0), pt(60.0, 38.0)], WARN);
-        self.poly_fill(&[pt(38.0, 30.0), pt(60.0, 38.0), pt(60.0, 49.0)], REC);
-        let tri = [pt(29.0, 10.0), pt(49.0, 50.0), pt(9.0, 50.0)];
-        let sw = (5.0 * k).max(1.5);
-        self.line(tri[0].0, tri[0].1, tri[1].0, tri[1].1, ACCENT, sw);
-        self.line(tri[1].0, tri[1].1, tri[2].0, tri[2].1, ACCENT, sw);
-        self.line(tri[2].0, tri[2].1, tri[0].0, tri[0].1, ACCENT, sw);
+        self.poly_fill(&[pt(32.0, 6.0), pt(32.0, 40.0), pt(6.0, 56.0)], rgb(0xa9d9ff));
+        self.poly_fill(&[pt(32.0, 6.0), pt(58.0, 56.0), pt(32.0, 40.0)], rgb(0x7cc4ff));
+        self.poly_fill(&[pt(6.0, 56.0), pt(32.0, 40.0), pt(58.0, 56.0)], rgb(0x3f86c4));
     }
 
     pub fn round_line(&self, r: Rect, radius: f32, c: Color, w: f32) {

@@ -510,6 +510,7 @@ const KOFI_ICON: &[u8] = include_bytes!("../../res/kofi.bgra");
 pub const TITLE_H: f32 = 44.0;
 /// Largura de cada botão da janela (minimizar, maximizar, fechar) na barra de título.
 const CAP_W: f32 = 46.0;
+const LOGO: Icon = &[&[(12., 3.), (3., 20.), (21., 20.), (12., 3.)], &[(12., 3.), (12., 14.5)], &[(3., 20.), (12., 14.5)], &[(21., 20.), (12., 14.5)]];
 const CLOSE_HOT: Color = rgb(0xc42b1c);
 
 /// Botão da janela sob `x`, `y` (em coordenadas da página: a barra de título fica entre `-TITLE_H`
@@ -744,8 +745,8 @@ fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
     );
     ui.c.line(0.0, -0.5, w, -0.5, BORDER, 1.0);
 
-    ui.c.prism_logo(14.0, y + 10.0, 24.0);
-    ui.c.text(rect(44.0, y, 80.0, TITLE_H), "Prisma", 14.5, TEXT, Align::Left, Weight::Semibold);
+    ui.c.icon(14.0, y + 12.0, 20.0, LOGO, ACCENT);
+    ui.c.text(rect(42.0, y, 80.0, TITLE_H), "Prisma", 14.5, TEXT, Align::Left, Weight::Semibold);
     app.title_hot.clear();
     let by = y + 8.0;
     let bg = |ui: &Ui, r: Rect, on: bool| {
@@ -753,7 +754,7 @@ fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
             ui.c.round(r, 7.0, if on { ACCENT } else { CARD2 });
         }
     };
-    let mut x = 44.0 + crate::ui::gfx::measure("Prisma", 14.5, Weight::Semibold, None).0 + 12.0;
+    let mut x = 42.0 + crate::ui::gfx::measure("Prisma", 14.5, Weight::Semibold, None).0 + 12.0;
     let coffee = rect(x, by, 32.0, 28.0);
     bg(ui, coffee, false);
     ui.image("kofi", 64, KOFI_ICON, rect(coffee.x + 7.0, coffee.y + 5.0, 18.0, 18.0));
