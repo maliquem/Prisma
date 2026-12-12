@@ -157,7 +157,7 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     } else {
         12.0 + Ui::banner_h(half - 32.0, "Atalhos que não funcionaram", &hk_err_body)
     };
-    let hk_card_h = 62.0 + 4.0 * 56.0 + hk_err_h + 14.0;
+    let hk_card_h = 62.0 + 4.0 * 68.0 + hk_err_h + 14.0;
 
     let pref_iw = right_w - 32.0;
     let lang_note = "Em Espanhol, Russo e Chinês simplificado, o Guia e as Novidades permanecem em inglês.";
@@ -393,14 +393,14 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
 
     let box_w = (hkw * 0.40).clamp(132.0, 184.0);
     let mut hy = r_hk.y + 60.0;
-    let hk_row_h = 56.0;
+    let hk_row_h = 68.0;
 
     // 1) Fechar à força
     let tw1 = (hkw - box_w - 12.0).max(80.0);
-    ui.c.text_fit(rect(hkx, hy + 4.0, tw1, 20.0), "Fechar à força", 13.5, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text_fit(rect(hkx, hy + 24.0, tw1, 18.0), "Encerra na hora o programa em foco, mesmo travado.", 11.5, MUTED, Align::Left, Weight::Regular);
-    ui.tip(rect(hkx, hy, tw1, 44.0), "Encerra na hora o programa em foco, mesmo travado. O que não foi salvo é perdido.");
-    if ui.hotkey("hk-force", rect(r_hk.right() - 16.0 - box_w, hy + 5.0, box_w, 36.0), &mut app.cfg.hk_force) {
+    ui.c.text_fit(rect(hkx, hy + 2.0, tw1, 20.0), "Fechar à força", 13.5, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_wrap(rect(hkx, hy + 22.0, tw1, 36.0), "Encerra na hora o programa em foco, mesmo travado.", 11.5, MUTED, Weight::Regular);
+    ui.tip(rect(hkx, hy, tw1, 56.0), "Encerra na hora o programa em foco, mesmo travado. O que não foi salvo é perdido.");
+    if ui.hotkey("hk-force", rect(r_hk.right() - 16.0 - box_w, hy + 10.0, box_w, 36.0), &mut app.cfg.hk_force) {
         app.cfg.save();
         app.register_hotkeys();
     }
@@ -408,9 +408,9 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     hy += hk_row_h;
 
     // 2) Atalho de Otimizar
-    ui.c.text_fit(rect(hkx, hy + 4.0, tw1, 20.0), "Atalho de Otimizar", 13.5, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text_fit(rect(hkx, hy + 24.0, tw1, 18.0), "Abre a lista de programas parados para liberar RAM.", 11.5, MUTED, Align::Left, Weight::Regular);
-    if ui.hotkey("hk-opt", rect(r_hk.right() - 16.0 - box_w, hy + 5.0, box_w, 36.0), &mut app.cfg.hk_optimize) {
+    ui.c.text_fit(rect(hkx, hy + 2.0, tw1, 20.0), "Atalho de Otimizar", 13.5, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_wrap(rect(hkx, hy + 22.0, tw1, 36.0), "Abre a lista de programas parados para liberar RAM.", 11.5, MUTED, Weight::Regular);
+    if ui.hotkey("hk-opt", rect(r_hk.right() - 16.0 - box_w, hy + 10.0, box_w, 36.0), &mut app.cfg.hk_optimize) {
         app.cfg.save();
         app.register_hotkeys();
     }
@@ -420,9 +420,9 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     // 3) Reiniciar o Explorer (+ botão imediato)
     let now_w = 34.0;
     let tw3 = (hkw - box_w - now_w - 18.0).max(80.0);
-    ui.c.text_fit(rect(hkx, hy + 4.0, tw3, 20.0), "Reiniciar o Explorer", 13.5, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text_fit(rect(hkx, hy + 24.0, tw3, 18.0), "Pede dois toques em 4 s para evitar acionamento acidental.", 11.5, MUTED, Align::Left, Weight::Regular);
-    let go = rect(r_hk.right() - 16.0 - box_w - 6.0 - now_w, hy + 5.0, now_w, 36.0);
+    ui.c.text_fit(rect(hkx, hy + 2.0, tw3, 20.0), "Reiniciar o Explorer", 13.5, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_wrap(rect(hkx, hy + 22.0, tw3, 36.0), "Pede dois toques em 4 s para evitar acionamento acidental.", 11.5, MUTED, Weight::Regular);
+    let go = rect(r_hk.right() - 16.0 - box_w - 6.0 - now_w, hy + 10.0, now_w, 36.0);
     ui.c.round(go, 8.0, if ui.is_hover(go) { CARD2 } else { BG });
     ui.c.round_line(go, 8.0, if ui.is_hover(go) { BORDER2 } else { BORDER }, 1.0);
     ui.c.icon(
@@ -442,7 +442,7 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     if ui.answered("explorer") {
         app.restart_explorer();
     }
-    if ui.hotkey("hk-explorer", rect(r_hk.right() - 16.0 - box_w, hy + 5.0, box_w, 36.0), &mut app.cfg.hk_explorer) {
+    if ui.hotkey("hk-explorer", rect(r_hk.right() - 16.0 - box_w, hy + 10.0, box_w, 36.0), &mut app.cfg.hk_explorer) {
         app.cfg.save();
         app.register_hotkeys();
     }
@@ -450,9 +450,9 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     hy += hk_row_h;
 
     // 4) Mostrar ou esconder o Prisma
-    ui.c.text_fit(rect(hkx, hy + 4.0, tw1, 20.0), "Mostrar ou esconder o Prisma", 13.5, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text_fit(rect(hkx, hy + 24.0, tw1, 18.0), "Traz a janela para a frente, também minimizada ou na bandeja.", 11.5, MUTED, Align::Left, Weight::Regular);
-    if ui.hotkey("hk-show", rect(r_hk.right() - 16.0 - box_w, hy + 5.0, box_w, 36.0), &mut app.cfg.hk_show) {
+    ui.c.text_fit(rect(hkx, hy + 2.0, tw1, 20.0), "Mostrar ou esconder o Prisma", 13.5, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_wrap(rect(hkx, hy + 22.0, tw1, 36.0), "Traz a janela para a frente, também minimizada ou na bandeja.", 11.5, MUTED, Weight::Regular);
+    if ui.hotkey("hk-show", rect(r_hk.right() - 16.0 - box_w, hy + 10.0, box_w, 36.0), &mut app.cfg.hk_show) {
         app.cfg.save();
         app.register_hotkeys();
     }

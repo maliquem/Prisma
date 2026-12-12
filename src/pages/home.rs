@@ -111,7 +111,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut hrx = hero.right() - 16.0;
     if games_on {
         hrx -= 110.0;
-        if ui.button_tone("home-games", rect(hrx, hero.y + 28.0, 110.0, 38.0), "Jogos", ACCENT, true) {
+        if ui.button("home-games", rect(hrx, hero.y + 28.0, 110.0, 38.0), "Jogos", false) {
             app.page = Page::Games;
             app.refresh_page();
             ui.s.needs_redraw = true;

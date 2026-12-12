@@ -848,7 +848,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     y += 28.0;
 
     for part in 0..3 {
-        let h = app.su.cards[part];
+        let h = app.su.cards[part].max(160.0);
         let card = rect(x, y, w, h + 36.0);
         ui.card(card);
         let inner = card.inset_xy(18.0, 18.0);
@@ -857,7 +857,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             1 => windows(ui, app, inner.x, inner.y, inner.w),
             _ => options(ui, app, inner.x, inner.y, inner.w),
         };
-        if (used - h).abs() > 0.5 {
+        if (used - app.su.cards[part]).abs() > 0.5 {
             app.su.cards[part] = used;
             app.invalidate();
         }

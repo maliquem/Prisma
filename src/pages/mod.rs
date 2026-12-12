@@ -1020,8 +1020,9 @@ pub fn header(ui: &Ui, a: Rect, title: &str, sub: &str) {
 /// Cabeçalho que deixa `room` livre à direita, para os botões da página.
 pub fn header_room(ui: &Ui, a: Rect, title: &str, sub: &str, room: f32) {
     let x = a.x + 28.0;
-    ui.c.text(rect(x, 22.0, a.w - room - 28.0, 32.0), title, 24.0, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text(rect(x, 54.0, a.w - room - 28.0, 20.0), sub, 14.0, MUTED, Align::Left, Weight::Regular);
+    let w = (a.w - room - 28.0).max(80.0);
+    ui.c.text_fit(rect(x, 22.0, w, 32.0), title, 24.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(x, 54.0, w, 20.0), sub, 14.0, MUTED, Align::Left, Weight::Regular);
 }
 
 pub fn fmt_gb(b: u64) -> String {

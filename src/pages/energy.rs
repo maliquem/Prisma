@@ -144,7 +144,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let names: Vec<String> = app.plans.iter().map(|p| p.name.clone()).collect();
     let ids: Vec<String> = app.plans.iter().map(|p| p.id.clone()).collect();
     let top = 84.0;
-    let flow_h = 114.0;
+    let flow_h = 122.0;
     let auto = app.cfg.power_auto;
 
     let (sel_rest_r, sel_ongame_r, sel_game_r, sel_fixed_r) = if auto {
@@ -188,10 +188,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let m1x = r1.x + 14.0 + bw1 + 8.0;
         let m1w = r1.right() - 14.0 - m1x;
         if m1w >= 56.0 {
-            ui.c.text_fit(rect(m1x, r1.y + 12.0, m1w, 20.0), "Ao entrar em modo jogo", 11.5, MUTED, Align::Right, Weight::Regular);
+            let lbl = if m1w >= 134.0 { "Ao entrar em modo jogo" } else { "Ao abrir jogo" };
+            ui.c.text_fit(rect(m1x, r1.y + 12.0, m1w, 20.0), lbl, 11.5, MUTED, Align::Right, Weight::Regular);
         }
         let trig = trigger_summary(&app.cfg);
-        ui.c.text_fit_raw(rect(r1.x + 14.0, r1.y + 86.0, r1.w - 28.0, 18.0), &trig, 11.5, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_wrap_raw(rect(r1.x + 14.0, r1.y + 84.0, r1.w - 28.0, 32.0), &trig, 11.0, TEXT2, Weight::Regular);
 
         flow_arrow(ui, r1.right() + arrow_w / 2.0, top + flow_h / 2.0);
 
@@ -426,7 +427,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let warn = app.plan_values.iter().enumerate().any(|(i, v)| bad_plan(i, v.min));
     let warn_msg = "Sua Economia de energia mantém a CPU em 100% mínimo, então quase não economiza.";
     let banner_h = if warn { Ui::banner_h(t.w - 28.0, "", warn_msg) } else { 0.0 };
-    let warn_reserve = if warn { banner_h + 18.0 } else { 10.0 };
+    let warn_reserve = if warn { banner_h + 22.0 } else { 10.0 };
 
     const PLAN_ROW: f32 = 38.0;
     let list = rect(t.x + 8.0, hy + 26.0, t.w - 16.0, (t.bottom() - hy - 26.0 - warn_reserve).max(44.0));
