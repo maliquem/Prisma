@@ -1,11 +1,13 @@
 //! Reportar bug: a pessoa preenche aqui e o navegador abre a página do GitHub já escrita.
 
 use super::*;
-use crate::report::{Direct, Photo, View, CLIENT_ID, LEVELS};
+use crate::report::{Direct, Photo, View, CLIENT_ID, LEVELS, TEXT_MAX};
 
-const FOOT: f32 = 104.0;
-const SIDE_COL: f32 = 280.0;
-const MEANING: [&str; 3] = ["Incomoda, mas dá para usar.", "Atrapalha o uso, mas tem como contornar.", "Trava, fecha, perde dados ou impede o uso."];
+const MEANING: [&str; 3] = [
+    "Incomoda, mas dá para usar.",
+    "Atrapalha o uso, mas tem como contornar.",
+    "Trava, fecha, perde dados ou impede o uso.",
+];
 
 /// Nomes das funções, na ordem da barra lateral. Termina em Outra coisa.
 pub fn areas() -> Vec<&'static str> {
@@ -17,9 +19,26 @@ pub fn area_of(page: Page) -> usize {
     NAV.iter().position(|n| n.0 == page).unwrap_or(0)
 }
 
+fn tinted_card(ui: &Ui, r: Rect, tone: Color) {
+    ui.c.round(r, 12.0, CARD);
+    ui.c.round_grad_h(r, 12.0, &[(0.0, tone.alpha(0.11)), (0.72, tone.alpha(0.02)), (1.0, CARD.alpha(0.0))]);
+    ui.c.round_line(r, 12.0, tone.alpha(0.35), 1.0);
+    if r.w > 28.0 {
+        ui.c.line(r.x + 12.0, r.y + 1.0, r.right() - 12.0, r.y + 1.0, WHITE.alpha(0.10), 1.0);
+    }
+}
+
+fn badge_w(label: &str) -> f32 {
+    (measure(label, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0)
+}
+
+fn badge_raw_w(label: &str) -> f32 {
+    (measure_raw(label, 11.5, Weight::Semibold) + 18.0).max(28.0)
+}
+
 fn photo_card(ui: &mut Ui, app: &mut App, r: Rect) {
     if app.report.photo.is_some() {
-        ui.card_on(r);
+        tinted_card(ui, r, OK);
     } else {
         ui.card(r);
     }
@@ -27,36 +46,60 @@ fn photo_card(ui: &mut Ui, app: &mut App, r: Rect) {
     let w = r.w - 28.0;
     let size_badge = app.report.photo.as_ref().map(|p| {
         let s = format!("{} × {}", p.w, p.h);
-        let bw = (measure_raw(&s, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        let bw = badge_raw_w(&s);
         (s, bw)
     });
     let reserve = size_badge.as_ref().filter(|(_, bw)| *bw <= w * 0.5).map_or(0.0, |(_, bw)| bw + 8.0);
-    ui.c.text_fit(rect(x, r.y + 12.0, (w - reserve).max(60.0), 20.0), "Foto (opcional)", 14.0, TEXT, Align::Left, Weight::Semibold);
-    let bw = (w - 8.0) / 2.0;
-    let by = r.bottom() - 52.0;
+    ui.c.text_fit(rect(x, r.y + 12.0, (w - reserve).max(60.0), 22.0), "Foto (opcional)", 14.5, TEXT, Align::Left, Weight::Semibold);
+    let bw = ((w - 8.0) / 2.0).floor();
+    let by = r.bottom() - 50.0;
+
     if let Some(p) = &app.report.photo {
         if let Some((size, sbw)) = &size_badge {
             if *sbw <= w * 0.5 {
-                ui.badge_raw(r.right() - 14.0 - sbw, r.y + 11.0, 20.0, size, OK);
+                ui.badge_raw(r.right() - 14.0 - sbw, r.y + 12.0, 21.0, size, OK);
             }
         }
-        let area = rect(x, r.y + 42.0, w, (by - r.y - 54.0).max(20.0));
+        let frame = rect(x, r.y + 42.0, w, (by - r.y - 54.0).max(48.0));
+        ui.c.round(frame, 10.0, BG);
+        ui.c.round_line(frame, 10.0, BORDER, 1.0);
+        let show_cap = frame.h >= 96.0;
+        let area = rect(frame.x + 8.0, frame.y + 8.0, (frame.w - 16.0).max(16.0), (frame.h - if show_cap { 32.0 } else { 16.0 }).max(16.0));
         let (tw, th, px) = &p.thumb;
-        let fit = (area.w / *tw as f32).min(area.h / *th as f32);
-        let (dw, dh) = (*tw as f32 * fit, *th as f32 * fit);
-        if let Some(b) = ui.c.bitmap(*tw, *th, px) {
-            ui.c.draw_bitmap(&b, rect(area.x + (area.w - dw) / 2.0, area.y + (area.h - dh) / 2.0, dw, dh));
+        if *tw > 0 && *th > 0 {
+            let fit = (area.w / *tw as f32).min(area.h / *th as f32);
+            let (dw, dh) = (*tw as f32 * fit, *th as f32 * fit);
+            if let Some(b) = ui.c.bitmap(*tw, *th, px) {
+                ui.c.draw_bitmap(&b, rect(area.x + (area.w - dw) / 2.0, area.y + (area.h - dh) / 2.0, dw, dh));
+            }
         }
-        if ui.button("bug-rm", rect(x, by, w, 38.0), "Tirar a foto", false) {
+        if show_cap {
+            ui.c.text_fit(
+                rect(frame.x + 8.0, frame.bottom() - 22.0, frame.w - 16.0, 16.0),
+                "Colar no GitHub (Ctrl+V)",
+                11.0,
+                MUTED,
+                Align::Center,
+                Weight::Regular,
+            );
+        }
+        if ui.button("bug-rm", rect(x, by, w, 36.0), "Tirar a foto", false) {
             app.report.photo = None;
             ui.s.needs_redraw = true;
         }
     } else {
-        ui.c.text_wrap(rect(x, r.y + 42.0, w, (by - r.y - 54.0).max(20.0)), "Ajuda em bugs visuais. Use o atalho de foto do Prisma, copie e clique em Colar.", 13.0, MUTED, Weight::Regular);
-        if ui.button("bug-pick", rect(x, by, bw, 38.0), "Escolher", false) {
+        let hint_r = rect(x, r.y + 44.0, w, (by - r.y - 56.0).max(40.0));
+        ui.c.text_wrap(
+            hint_r,
+            "Ajuda em bugs visuais. Use o atalho de foto do Prisma, copie e clique em Colar.",
+            13.0,
+            MUTED,
+            Weight::Regular,
+        );
+        if ui.button("bug-pick", rect(x, by, bw, 36.0), "Escolher", false) {
             app.pick_report_photo();
         }
-        if ui.button("bug-paste", rect(x + bw + 8.0, by, bw, 38.0), "Colar", false) {
+        if ui.button("bug-paste", rect(x + bw + 8.0, by, w - bw - 8.0, 36.0), "Colar", false) {
             match crate::capture::clipboard_image() {
                 Some((w, h, px)) => app.report.photo = Some(Photo::new(w, h, px)),
                 None => app.toast.info("Não há imagem copiada"),
@@ -69,38 +112,78 @@ fn photo_card(ui: &mut Ui, app: &mut App, r: Rect) {
 fn form(ui: &mut Ui, app: &mut App, a: Rect) {
     let x = a.x + 28.0;
     let w = a.w - 56.0;
-    let bottom = a.h - FOOT;
-    let col = w - SIDE_COL - 12.0;
+    let foot_h = 84.0;
+    let foot_y = a.h - 18.0 - foot_h;
+    let main_bottom = foot_y - 12.0;
+
+    let side_w = (w * 0.30).clamp(248.0, 304.0);
+    let col = (w - side_w - 14.0).max(320.0);
     let names: Vec<String> = areas().iter().map(|s| s.to_string()).collect();
-    let top_card = rect(x, 84.0, col, 106.0);
+
+    // ===================== CARTÃO HERO: FUNÇÃO E GRAVIDADE =====================
+    let top_card = rect(x, 86.0, col, 112.0);
     ui.card_hero(top_card);
     let ix = top_card.x + 14.0;
     let iw = top_card.w - 28.0;
     let seg_w = Ui::segment_width(&LEVELS);
-    let area_w = (iw - seg_w - 16.0).clamp(160.0, 230.0);
-    let lx = ix + area_w + 16.0;
+    let area_w = (iw - seg_w - 18.0).clamp(150.0, 260.0);
+    let lx = ix + area_w + 18.0;
     let rem_w = (top_card.right() - 14.0 - lx).max(80.0);
     let sev_col = match app.report.level {
         0 => ACCENT,
         1 => WARN,
         _ => REC,
     };
-    ui.label(rect(ix, 94.0, area_w, 18.0), "Função com problema", TEXT2);
+
+    ui.label(rect(ix, top_card.y + 12.0, area_w, 18.0), "Função com problema", TEXT2);
     let mut area = app.report.area;
-    if ui.select("bug-area", rect(ix, 116.0, area_w, 36.0), &names, &mut area) {
+    // IMPORTANTE: ui.select precisa rodar ANTES de consultar ui.s.covered() para esconder o campo Win32 na hora.
+    if ui.select("bug-area", rect(ix, top_card.y + 34.0, area_w, 36.0), &names, &mut area) {
         app.report.area = area;
     }
-    let gw = measure("Gravidade", 13.0, Weight::Regular, None).0;
-    ui.label(rect(lx, 94.0, gw + 6.0, 18.0), "Gravidade", TEXT2);
-    let sbw = (measure(LEVELS[app.report.level], 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-    if lx + gw + 10.0 + sbw <= top_card.right() - 14.0 {
-        ui.badge(lx + gw + 10.0, 93.0, 20.0, LEVELS[app.report.level], sev_col);
-    }
-    ui.segment("bug-l", lx, 116.0, 36.0, &LEVELS, &mut app.report.level);
-    ui.c.text_fit(rect(lx, 158.0, rem_w, 20.0), MEANING[app.report.level], 12.0, sev_col.lerp(TEXT2, 0.35), Align::Left, Weight::Regular);
 
-    ui.label(rect(x, 200.0, col, 18.0), "O que aconteceu? Conte o que fez, o que esperava e o que viu.", TEXT2);
-    let field = rect(x, 222.0, col, (bottom - 222.0).max(80.0));
+    let gw = measure("Gravidade", 13.0, Weight::Regular, None).0;
+    ui.label(rect(lx, top_card.y + 12.0, gw + 6.0, 18.0), "Gravidade", TEXT2);
+    let sbw = badge_w(LEVELS[app.report.level]);
+    if lx + gw + 10.0 + sbw <= top_card.right() - 14.0 {
+        ui.badge(top_card.right() - 14.0 - sbw, top_card.y + 11.0, 20.0, LEVELS[app.report.level], sev_col);
+    }
+    ui.segment("bug-l", lx, top_card.y + 34.0, 36.0, &LEVELS, &mut app.report.level);
+    ui.c.text_fit(
+        rect(lx, top_card.y + 78.0, rem_w, 20.0),
+        MEANING[app.report.level],
+        12.0,
+        sev_col.lerp(TEXT2, 0.25),
+        Align::Left,
+        Weight::Regular,
+    );
+
+    // ===================== CARTÃO DE DESCRIÇÃO + CAMPO NATIVO WIN32 =====================
+    let desc_card = rect(x, top_card.bottom() + 12.0, col, (main_bottom - (top_card.bottom() + 12.0)).max(120.0));
+    ui.card(desc_card);
+    let dx = desc_card.x + 14.0;
+    let dw = desc_card.w - 28.0;
+    let count = app.report.draft.chars().count();
+    let count_txt = format!("{count} / {TEXT_MAX}");
+    let count_w = measure_raw(&count_txt, 11.5, Weight::Semibold) + 8.0;
+    ui.c.text_fit(
+        rect(dx, desc_card.y + 10.0, (dw - count_w - 8.0).max(80.0), 20.0),
+        "O que aconteceu? Conte o que fez, o que esperava e o que viu.",
+        13.0,
+        TEXT2,
+        Align::Left,
+        Weight::Semibold,
+    );
+    ui.c.text_raw(
+        rect(desc_card.right() - 14.0 - count_w, desc_card.y + 10.0, count_w, 20.0),
+        &count_txt,
+        11.5,
+        if count >= TEXT_MAX - 200 { WARN } else { MUTED },
+        Align::Right,
+        Weight::Semibold,
+    );
+
+    let field = rect(dx, desc_card.y + 36.0, dw, (desc_card.bottom() - 14.0 - (desc_card.y + 36.0)).max(72.0));
     ui.c.round(field, 10.0, BG);
     ui.c.round_line(field, 10.0, BORDER, 1.0);
     let inner = field.inset_xy(10.0, 8.0);
@@ -122,51 +205,189 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
     if covered {
-        ui.c.text_wrap(inner, &app.report.draft, 14.0, TEXT, Weight::Regular);
+        ui.c.text_wrap_raw(inner, &app.report.draft, 14.0, TEXT, Weight::Regular);
     } else if ui.hit("bug-text", field) {
         if let Some(t) = &app.report.text {
             t.focus();
         }
     }
 
-    photo_card(ui, app, rect(x + col + 12.0, 84.0, SIDE_COL, bottom - 84.0));
+    // ===================== CARTÃO FOTO (OPCIONAL) =====================
+    photo_card(ui, app, rect(x + col + 14.0, 86.0, side_w, (main_bottom - 86.0).max(160.0)));
 
-    let y = bottom + 12.0;
+    // ===================== RODAPÉ: PRIVACIDADE + ENVIO =====================
+    let foot = rect(x, foot_y, w, foot_h);
+    ui.card(foot);
+    let fx = foot.x + 14.0;
+    let fy = foot.y + 12.0;
+    let fw = foot.w - 28.0;
+
+    let ready = !app.report.draft.trim().is_empty();
+    let has_direct = !CLIENT_ID.is_empty();
+    let send_w = (measure("Enviar pelo navegador", 13.5, Weight::Semibold, None).0 + 28.0).clamp(172.0, 212.0);
+    let direct_w = if has_direct {
+        (measure("Enviar direto", 13.5, Weight::Regular, None).0 + 26.0).clamp(124.0, 168.0)
+    } else {
+        0.0
+    };
+    let send_block_w = send_w + if has_direct { direct_w + 8.0 } else { 0.0 };
+    let see_w = (measure("Ver o que vai junto", 13.0, Weight::Regular, None).0 + 24.0).clamp(146.0, 178.0);
+    let sw_w = (fw - send_block_w - see_w - 22.0).clamp(170.0, 290.0);
+
     let mut extras = app.report.extras;
-    if ui.switch("bug-extras", rect(x, y, 284.0, 36.0), "Incluir dados do PC e registro", &mut extras) {
+    if ui.switch("bug-extras", rect(fx, fy, sw_w, 36.0), "Incluir dados do PC e registro", &mut extras) {
         app.report.extras = extras;
     }
-    if ui.button("bug-see", rect(x + 292.0, y, 170.0, 36.0), "Ver o que vai junto", false) {
+    if ui.button("bug-see", rect(fx + sw_w + 10.0, fy + 1.0, see_w, 34.0), "Ver o que vai junto", false) {
+        if let Some(t) = &mut app.report.text {
+            t.hide();
+        }
         app.prepare_report();
         app.report.view = View::Preview;
         ui.reset_scroll("bug-prev");
         ui.s.needs_redraw = true;
     }
-    ui.c.text_wrap(rect(x, y + 40.0, w - 400.0, 36.0), "A página do GitHub é pública. Nome de usuário, nome do PC e caminhos de arquivo não vão junto.", 12.0, MUTED, Weight::Regular);
-    let ready = !app.report.draft.trim().is_empty();
-    let sw = 200.0;
-    if ui.button_prism("bug-send", rect(x + w - sw, y, sw, 40.0), "Enviar pelo navegador", ready) {
-        app.prepare_report();
-        app.send_report();
-        ui.s.needs_redraw = true;
-    }
-    if !CLIENT_ID.is_empty() && ui.button_ex("bug-direct", rect(x + w - sw * 2.0 - 8.0, y, sw, 40.0), "Enviar direto", false, ready) {
+
+    if has_direct
+        && ui.button_ex(
+            "bug-direct",
+            rect(foot.right() - 14.0 - send_w - 8.0 - direct_w, fy, direct_w, 36.0),
+            "Enviar direto",
+            false,
+            ready,
+        )
+    {
+        if let Some(t) = &mut app.report.text {
+            t.hide();
+        }
         app.prepare_report();
         app.send_report_direct();
         ui.s.needs_redraw = true;
     }
+    if ui.button_prism("bug-send", rect(foot.right() - 14.0 - send_w, fy, send_w, 36.0), "Enviar pelo navegador", ready) {
+        if let Some(t) = &mut app.report.text {
+            t.hide();
+        }
+        app.prepare_report();
+        app.send_report();
+        ui.s.needs_redraw = true;
+    }
+
+    ui.c.text_fit(
+        rect(fx, foot.y + 54.0, fw, 20.0),
+        "A página do GitHub é pública. Nome de usuário, nome do PC e caminhos de arquivo não vão junto.",
+        12.0,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+}
+
+fn wrap_raw_line(line: &str, cols: usize) -> Vec<String> {
+    let mut c: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    while c.len() > cols {
+        let cut = c[cols / 2..cols]
+            .iter()
+            .rposition(|x| *x == ' ' || *x == '\\' || *x == '/')
+            .map_or(cols, |i| cols / 2 + i + 1);
+        out.push(c[..cut].iter().collect());
+        let mut rest = vec![' '; 2];
+        rest.extend_from_slice(&c[cut..]);
+        c = rest;
+    }
+    out.push(c.into_iter().collect());
+    out
 }
 
 fn preview(ui: &mut Ui, app: &mut App, a: Rect) {
-    if ui.button("bug-back", rect(a.right() - 124.0, 30.0, 96.0, 36.0), "Voltar", false) {
+    if ui.button("bug-back", rect(a.right() - 124.0, 30.0, 96.0, 34.0), "Voltar", false) {
         app.report.view = View::Form;
         ui.s.needs_redraw = true;
         return;
     }
-    let r = rect(a.x + 28.0, 84.0, a.w - 56.0, a.h - 108.0);
-    ui.card(r);
-    let lines: Vec<String> = app.report.ready.as_ref().map(|d| std::iter::once(d.title.clone()).chain(std::iter::once(String::new())).chain(d.full.lines().map(str::to_string)).collect()).unwrap_or_default();
-    log_view(ui, "bug-prev", r.inset(12.0), &lines);
+    let x = a.x + 28.0;
+    let w = a.w - 56.0;
+
+    // Cartão superior: selos de sanitização + ações rápidas
+    let bar = rect(x, 86.0, w, 54.0);
+    ui.card(bar);
+
+    let ready = !app.report.draft.trim().is_empty();
+    let send_w = (measure("Enviar pelo navegador", 13.5, Weight::Semibold, None).0 + 26.0).clamp(168.0, 206.0);
+    let copy_w = (measure("Copiar texto", 13.0, Weight::Regular, None).0 + 24.0).clamp(108.0, 140.0);
+    let send_r = rect(bar.right() - 14.0 - send_w, bar.y + 10.0, send_w, 34.0);
+    let copy_r = rect(send_r.x - 8.0 - copy_w, bar.y + 10.0, copy_w, 34.0);
+
+    let left_limit = copy_r.x - 12.0;
+    let mut cx = bar.x + 14.0;
+    let lbl = "Sanitização aplicada automaticamente";
+    let lw = measure(lbl, 13.0, Weight::Semibold, None).0;
+    let use_lw = lw.min((left_limit - cx).max(80.0));
+    ui.c.text_fit(rect(cx, bar.y + 16.0, use_lw, 22.0), lbl, 13.0, TEXT, Align::Left, Weight::Semibold);
+    cx += use_lw + 10.0;
+
+    for tag in ["Usuário → <user>", "PC → <pc>", "Caminhos → <path>", "Perfis → <name>"] {
+        let tw = badge_w(tag);
+        if cx + tw <= left_limit {
+            ui.badge(cx, bar.y + 16.0, 22.0, tag, OK);
+            cx += tw + 6.0;
+        }
+    }
+
+    if ui.button("bug-pv-copy", copy_r, "Copiar texto", false) {
+        app.copy_report_text();
+    }
+    if ui.button_prism("bug-pv-send", send_r, "Enviar pelo navegador", ready) {
+        app.prepare_report();
+        app.send_report();
+        ui.s.needs_redraw = true;
+    }
+
+    // Caixa escura legível com o relatório sanitizado
+    let outer = rect(x, bar.bottom() + 12.0, w, (a.h - bar.bottom() - 30.0).max(160.0));
+    ui.card(outer);
+    let code_box = outer.inset(14.0);
+    ui.c.round(code_box, 10.0, BG);
+    ui.c.round_line(code_box, 10.0, BORDER, 1.0);
+
+    let scroll_r = rect(code_box.x + 12.0, code_box.y + 10.0, (code_box.w - 30.0).max(120.0), (code_box.h - 20.0).max(60.0));
+    let lines: Vec<String> = app
+        .report
+        .ready
+        .as_ref()
+        .map(|d| std::iter::once(d.title.clone()).chain(std::iter::once(String::new())).chain(d.full.lines().map(str::to_string)).collect())
+        .unwrap_or_default();
+
+    const ROW_H: f32 = 20.0;
+    let cols = ((scroll_r.w / 7.2) as usize).max(28);
+    let rows: Vec<(String, Color, Weight)> = lines
+        .iter()
+        .enumerate()
+        .flat_map(|(idx, l)| {
+            let t = l.trim_start();
+            let (color, weight) = if idx == 0 {
+                (TEXT, Weight::Semibold)
+            } else if t.starts_with("### ") {
+                (ACCENT, Weight::Semibold)
+            } else if t.starts_with('|') {
+                (TEXT, Weight::Regular)
+            } else if t.starts_with("```") || t.starts_with("<details") || t.starts_with("</details") || t.starts_with("<summary") {
+                (MUTED, Weight::Regular)
+            } else {
+                (TEXT2, Weight::Regular)
+            };
+            wrap_raw_line(l, cols).into_iter().map(move |s| (s, color, weight))
+        })
+        .collect();
+
+    ui.begin_scroll("bug-prev", scroll_r, (rows.len() as f32 * ROW_H).max(1.0));
+    let first = (ui.scroll_y() / ROW_H) as usize;
+    let last = first + (scroll_r.h / ROW_H) as usize + 2;
+    for (i, (s, color, weight)) in rows.iter().enumerate().take(last).skip(first) {
+        ui.c.text_raw(rect(scroll_r.x, scroll_r.y + i as f32 * ROW_H, scroll_r.w, ROW_H), s, 12.5, *color, Align::Left, *weight);
+    }
+    ui.end_scroll();
 }
 
 /// Passos que dependem do que coube no endereço e da foto.
@@ -176,7 +397,11 @@ fn steps(short: bool, photo: bool) -> Vec<&'static str> {
         s.push("O texto era grande demais para o endereço: clique na descrição, selecione tudo e aperte Ctrl+V.");
     }
     if photo {
-        s.push(if short { "Clique em Copiar a foto, depois clique no fim da descrição e aperte Ctrl+V." } else { "Clique no fim da descrição e aperte Ctrl+V: a foto já está copiada." });
+        s.push(if short {
+            "Clique em Copiar a foto, depois clique no fim da descrição e aperte Ctrl+V."
+        } else {
+            "Clique no fim da descrição e aperte Ctrl+V: a foto já está copiada."
+        });
     }
     s.push("Confira o texto e clique em Create no GitHub.");
     s
@@ -186,39 +411,89 @@ fn sent(ui: &mut Ui, app: &mut App, a: Rect) {
     let x = a.x + 28.0;
     let w = a.w - 56.0;
     let short = app.report.ready.as_ref().is_some_and(|r| r.short);
-    let list = steps(short, app.report.photo.is_some());
-    let card = rect(x, 84.0, w, 48.0 + list.len() as f32 * 40.0 + 72.0);
+    let has_photo = app.report.photo.is_some();
+    let list = steps(short, has_photo);
+
+    let step_tw = (w - 84.0).max(160.0);
+    let step_hs: Vec<f32> = list
+        .iter()
+        .map(|s| measure(s, 13.5, Weight::Regular, Some(step_tw)).1.ceil().max(26.0) + 12.0)
+        .collect();
+    let steps_total_h: f32 = step_hs.iter().sum();
+    let card_h = 72.0 + steps_total_h + 14.0 + 1.0 + 14.0 + 38.0 + 16.0;
+    let card = rect(x, 86.0, w, card_h);
     ui.card_hero(card);
-    ui.c.text(rect(x + 20.0, 98.0, w - 40.0, 24.0), "Falta só confirmar no navegador", 16.0, TEXT, Align::Left, Weight::Semibold);
-    for (i, s) in list.iter().enumerate() {
-        let y = 134.0 + i as f32 * 40.0;
-        ui.c.circle(x + 34.0, y + 15.0, 12.0, CARD2);
-        ui.c.text(rect(x + 22.0, y + 3.0, 24.0, 24.0), &(i + 1).to_string(), 13.0, ACCENT, Align::Center, Weight::Semibold);
-        ui.c.text(rect(x + 56.0, y, w - 76.0, 30.0), s, 14.0, TEXT2, Align::Left, Weight::Regular);
+
+    let st_lbl = if short { "Texto longo (Ctrl+V)" } else { "URL pronta" };
+    let st_col = if short { WARN } else { OK };
+    let st_bw = badge_w(st_lbl);
+    let ph_bw = if has_photo { badge_w("Com foto") } else { 0.0 };
+    let badges_w = st_bw + if ph_bw > 0.0 { ph_bw + 6.0 } else { 0.0 } + 16.0;
+
+    ui.c.text_fit(
+        rect(card.x + 20.0, card.y + 14.0, (card.w - 40.0 - badges_w).max(120.0), 24.0),
+        "Falta só confirmar no navegador",
+        16.0,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    ui.c.text_fit(
+        rect(card.x + 20.0, card.y + 40.0, (card.w - 40.0 - badges_w).max(120.0), 18.0),
+        "A página de nova issue em github.com/maliquem/Prisma foi aberta com seu relato.",
+        12.5,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+    let mut brx = card.right() - 20.0;
+    if has_photo {
+        brx -= ph_bw;
+        ui.badge(brx, card.y + 16.0, 22.0, "Com foto", ACCENT);
+        brx -= 6.0;
     }
-    let by = card.bottom() - 56.0;
-    let bw = 170.0;
-    let mut bx = x + 20.0;
-    if app.report.photo.is_some() {
-        if ui.button("bug-cp", rect(bx, by, bw, 38.0), "Copiar a foto", false) {
+    brx -= st_bw;
+    ui.badge(brx, card.y + 16.0, 22.0, st_lbl, st_col);
+
+    let mut sy = card.y + 72.0;
+    for (i, (s, sh)) in list.iter().zip(&step_hs).enumerate() {
+        let cy = sy + 13.0;
+        ui.c.circle(card.x + 33.0, cy, 12.5, CARD2);
+        ui.c.circle_line(card.x + 33.0, cy, 12.5, ACCENT.alpha(0.45), 1.0);
+        ui.c.text_raw(rect(card.x + 20.0, sy + 1.0, 26.0, 24.0), &(i + 1).to_string(), 12.5, ACCENT, Align::Center, Weight::Semibold);
+        ui.c.text_wrap(rect(card.x + 58.0, sy + 3.0, step_tw, *sh), s, 13.5, TEXT2, Weight::Regular);
+        sy += *sh;
+    }
+
+    let div_y = sy + 10.0;
+    ui.c.line(card.x + 20.0, div_y, card.right() - 20.0, div_y, LINE, 1.0);
+
+    let by = div_y + 14.0;
+    let bw = 166.0;
+    let mut bx = card.x + 20.0;
+    if has_photo {
+        if ui.button("bug-cp", rect(bx, by, bw, 36.0), "Copiar a foto", false) {
             app.copy_report_photo();
         }
         bx += bw + 8.0;
     }
-    if ui.button("bug-ct", rect(bx, by, bw, 38.0), "Copiar o relatório", false) {
+    if ui.button("bug-ct", rect(bx, by, bw, 36.0), "Copiar o relatório", false) {
         app.copy_report_text();
     }
     bx += bw + 8.0;
-    if ui.button("bug-again", rect(bx, by, bw, 38.0), "Abrir de novo", false) {
+    if ui.button("bug-again", rect(bx, by, bw, 36.0), "Abrir de novo", false) {
         if let Some(r) = &app.report.ready {
             crate::report::open_url(&r.url);
         }
     }
-    if ui.button("bug-edit", rect(x + w - 2.0 * bw - 8.0, card.bottom() + 12.0, bw, 38.0), "Voltar ao formulário", false) {
+
+    let fy = card.bottom() + 14.0;
+    let fbw = 176.0;
+    if ui.button("bug-edit", rect(x + w - 2.0 * fbw - 10.0, fy, fbw, 38.0), "Voltar ao formulário", false) {
         app.report.view = View::Form;
         ui.s.needs_redraw = true;
     }
-    if ui.button_prism("bug-new", rect(x + w - bw, card.bottom() + 12.0, bw, 38.0), "Novo relatório", true) {
+    if ui.button_prism("bug-new", rect(x + w - fbw, fy, fbw, 38.0), "Novo relatório", true) {
         app.report.reset();
         ui.s.needs_redraw = true;
     }
@@ -227,40 +502,87 @@ fn sent(ui: &mut Ui, app: &mut App, a: Rect) {
 fn direct(ui: &mut Ui, app: &mut App, a: Rect) {
     let x = a.x + 28.0;
     let w = a.w - 56.0;
-    let card = rect(x, 84.0, w, 230.0);
-    let state = app.report.direct.lock().unwrap().clone();
+    let state = app.report.direct.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let iw = w - 40.0;
+
+    let card_h = match &state {
+        Direct::Code(_) => 256.0,
+        Direct::Sending => 204.0,
+        Direct::Failed(e) => {
+            let bh = Ui::banner_h(iw, "", e);
+            140.0 + bh
+        }
+        _ => 210.0,
+    };
+    let card = rect(x, 86.0, w, card_h);
     if matches!(state, Direct::Done | Direct::Code(_)) {
         ui.card_hero(card);
     } else {
         ui.card(card);
     }
-    let t = rect(x + 20.0, 104.0, w - 40.0, 24.0);
-    let body = rect(x + 20.0, 136.0, w - 40.0, 60.0);
-    match state {
-        Direct::Idle | Direct::Asking => ui.c.text(t, "Falando com o GitHub...", 16.0, TEXT, Align::Left, Weight::Semibold),
-        Direct::Code(code) => {
-            ui.c.text(t, "Digite este código na página que abriu", 16.0, TEXT, Align::Left, Weight::Semibold);
-            ui.c.text(rect(x + 20.0, 138.0, w - 40.0, 48.0), &code, 32.0, ACCENT, Align::Left, Weight::Semibold);
-            ui.c.text_wrap(rect(x + 20.0, 196.0, w - 40.0, 40.0), "Depois de autorizar, o Prisma cria a página sozinho. A autorização vale só para este envio e não fica guardada.", 13.0, TEXT2, Weight::Regular);
+    let ix = card.x + 20.0;
+    let t = rect(ix, card.y + 18.0, iw, 26.0);
+    let body = rect(ix, card.y + 52.0, iw, 68.0);
+
+    match &state {
+        Direct::Idle | Direct::Asking => {
+            ui.c.text_fit(t, "Falando com o GitHub...", 16.5, TEXT, Align::Left, Weight::Semibold);
+            ui.c.text_wrap(body, "Solicitando código temporário de autorização (Device Flow).", 13.5, TEXT2, Weight::Regular);
         }
-        Direct::Sending => ui.c.text(t, "Enviando...", 16.0, TEXT, Align::Left, Weight::Semibold),
+        Direct::Code(code) => {
+            ui.c.text_fit(t, "Digite este código na página que abriu", 16.5, TEXT, Align::Left, Weight::Semibold);
+            let code_w = (measure_raw(code, 30.0, Weight::Semibold) + 42.0).clamp(180.0, iw - 156.0);
+            let code_r = rect(ix, card.y + 54.0, code_w, 58.0);
+            ui.c.round(code_r, 10.0, BG);
+            ui.c.round_line(code_r, 10.0, ACCENT.alpha(0.55), 1.2);
+            ui.c.text_raw(code_r, code, 30.0, ACCENT, Align::Center, Weight::Semibold);
+            if ui.button("bug-copy-code", rect(code_r.right() + 12.0, code_r.y + 10.0, 140.0, 38.0), "Copiar código", false) {
+                let ok = crate::capture::copy_text(app.paint_window.0, code);
+                app.toast.info(if ok { "Código copiado" } else { "Não consegui copiar" });
+            }
+            ui.c.text_wrap(
+                rect(ix, card.y + 124.0, iw, 52.0),
+                "Depois de autorizar, o Prisma cria a página sozinho. A autorização vale só para este envio e não fica guardada.",
+                13.0,
+                TEXT2,
+                Weight::Regular,
+            );
+        }
+        Direct::Sending => {
+            ui.c.text_fit(t, "Enviando...", 16.5, TEXT, Align::Left, Weight::Semibold);
+            ui.c.text_fit(rect(ix, card.y + 50.0, iw, 22.0), "Criando a issue no repositório maliquem/Prisma.", 13.5, TEXT2, Align::Left, Weight::Regular);
+            ui.progress_bar(rect(ix, card.y + 84.0, iw.min(360.0), 7.0), 0.72, ACCENT);
+        }
         Direct::Done => {
-            ui.c.text(t, "Relatório enviado. Obrigado!", 16.0, TEXT, Align::Left, Weight::Semibold);
-            let text = if app.report.photo.is_some() { "A página abriu no navegador. A foto está copiada: clique no campo de comentário, aperte Ctrl+V e clique em Comment." } else { "A página abriu no navegador." };
+            ui.c.text_fit(t, "Relatório enviado. Obrigado!", 16.5, OK, Align::Left, Weight::Semibold);
+            let text = if app.report.photo.is_some() {
+                "A página abriu no navegador. A foto está copiada: clique no campo de comentário, aperte Ctrl+V e clique em Comment."
+            } else {
+                "A página abriu no navegador."
+            };
             ui.c.text_wrap(body, text, 14.0, TEXT2, Weight::Regular);
         }
         Direct::Failed(e) => {
-            ui.c.text(t, "Não deu para enviar direto", 16.0, WARN, Align::Left, Weight::Semibold);
-            ui.c.text_wrap(body, &e, 14.0, TEXT2, Weight::Regular);
+            ui.c.text_fit(t, "Não deu para enviar direto", 16.5, WARN, Align::Left, Weight::Semibold);
+            let bh = Ui::banner_h(iw, "", e);
+            ui.banner(rect(ix, card.y + 52.0, iw, bh), "", e, WARN);
         }
     }
-    let working = matches!(*app.report.direct.lock().unwrap(), Direct::Asking | Direct::Code(_) | Direct::Sending);
-    if ui.button("bug-dback", rect(x + 20.0, card.bottom() - 54.0, 170.0, 38.0), if working { "Cancelar" } else { "Voltar ao formulário" }, false) {
+
+    let div_y = card.bottom() - 66.0;
+    ui.c.line(ix, div_y, card.right() - 20.0, div_y, LINE, 1.0);
+    let working = matches!(state, Direct::Asking | Direct::Code(_) | Direct::Sending);
+    if ui.button(
+        "bug-dback",
+        rect(ix, card.bottom() - 52.0, 176.0, 36.0),
+        if working { "Cancelar" } else { "Voltar ao formulário" },
+        false,
+    ) {
         app.report.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         app.report.view = View::Form;
         ui.s.needs_redraw = true;
     }
-    if matches!(*app.report.direct.lock().unwrap(), Direct::Done) && ui.button("bug-dnew", rect(x + 198.0, card.bottom() - 54.0, 170.0, 38.0), "Novo relatório", true) {
+    if matches!(state, Direct::Done) && ui.button_prism("bug-dnew", rect(ix + 186.0, card.bottom() - 52.0, 176.0, 36.0), "Novo relatório", true) {
         app.report.reset();
         ui.s.needs_redraw = true;
     }
@@ -270,7 +592,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header(ui, a, "Reportar bug", "Preencha aqui. O navegador abre o GitHub com tudo escrito.");
     if app.report.view != View::Preview {
         let ver = format!("v{}", crate::sys::update::current());
-        let vw = (measure_raw(&ver, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        let vw = badge_raw_w(&ver);
         ui.badge_raw(a.right() - 28.0 - vw, 34.0, 22.0, &ver, ACCENT);
     }
     if app.report.view != View::Form {
@@ -283,5 +605,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         View::Preview => preview(ui, app, a),
         View::Sent => sent(ui, app, a),
         View::Direct => direct(ui, app, a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_raw_line_splits_long_lines_cleanly() {
+        let lines = wrap_raw_line("C:\\Users\\demo\\Documents\\Prisma\\logs\\report_output_file.txt", 24);
+        assert!(lines.len() >= 2);
+        assert!(lines.iter().all(|l| l.chars().count() <= 26));
     }
 }

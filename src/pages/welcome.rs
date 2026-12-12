@@ -1,11 +1,15 @@
 //! Boas-vindas: três escolhas marcadas por padrão e as da cópia e do Shift+Del desmarcadas, aplicadas de uma vez só;
 //! depois, a lista de funções (todas ligadas), que vale na hora.
 
+use std::cell::RefCell;
+
 use super::*;
+use crate::i18n::tr;
 use crate::startup::Plan;
 
-const W: f32 = 640.0;
-const ROW: f32 = 84.0;
+thread_local! {
+    static FUNCS_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+}
 
 #[derive(Clone, Copy)]
 pub struct Choices {
@@ -28,26 +32,33 @@ impl Choices {
     }
 }
 
-/// Uma escolha já feita não se desfaz aqui: fica marcada e o caminho é Configurações.
-/// Travada é a que depende de outra: aparece apagada e não marca.
-fn row(ui: &mut Ui, key: &str, r: Rect, title: &str, body: &str, val: &mut bool, done: bool, locked: bool) {
-    ui.card(r);
-    let line = rect(r.x + 16.0, r.y + 10.0, r.w - 32.0, 26.0);
+fn badge_w(label: &str) -> f32 {
+    (measure(label, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0)
+}
+
+fn badge_raw_w(label: &str) -> f32 {
+    (measure_raw(label, 11.5, Weight::Semibold) + 18.0).max(28.0)
+}
+
+fn tile_h(w: f32, body: &str) -> f32 {
+    let tw = (w - 68.0).max(120.0);
+    let bh = measure(body, 11.5, Weight::Regular, Some(tw)).1.ceil();
+    (34.0 + bh + 14.0).max(70.0)
+}
+
+/// Uma escolha já feita não se desfaz aqui: fica marcada com badge "Já feito" e o caminho é Configurações.
+/// Travada é a que depende de outra: aparece apagada com badge "Precisa instalar".
+#[allow(clippy::too_many_arguments)]
+fn choice_tile(ui: &mut Ui, key: &str, r: Rect, title: &str, body: &str, val: &mut bool, done: bool, locked: bool) {
     if done {
-        let bx = rect(line.x, line.y + 4.0, 18.0, 18.0);
-        ui.c.round(bx, 4.0, BORDER2);
-        ui.c.icon(bx.x, bx.y, 18.0, &[&[(6.0, 12.5), (10.0, 16.5), (18.0, 7.5)]], TEXT);
-        ui.c.text(rect(line.x + 28.0, line.y, line.w - 128.0, line.h), title, 14.0, TEXT, Align::Left, Weight::Regular);
-        ui.c.text(rect(line.right() - 100.0, line.y, 100.0, line.h), "Já feito", 13.0, ACCENT, Align::Right, Weight::Regular);
+        let mut on = true;
+        ui.switch_tile_ex(key, r, title, body, &mut on, false, Some(("Já feito", ACCENT)));
     } else if locked {
-        let bx = rect(line.x, line.y + 4.0, 18.0, 18.0);
-        ui.c.round_line(bx, 4.0, BORDER, 1.0);
-        ui.c.text(rect(line.x + 28.0, line.y, line.w - 168.0, line.h), title, 14.0, MUTED, Align::Left, Weight::Regular);
-        ui.c.text(rect(line.right() - 140.0, line.y, 140.0, line.h), "Precisa instalar", 13.0, MUTED, Align::Right, Weight::Regular);
+        let mut off = false;
+        ui.switch_tile_ex(key, r, title, body, &mut off, false, Some(("Precisa instalar", WARN)));
     } else {
-        ui.check(key, line, title, val);
+        ui.switch_tile_ex(key, r, title, body, val, true, None);
     }
-    ui.c.text_wrap(rect(r.x + 44.0, r.y + 38.0, r.w - 60.0, 40.0), body, 13.0, MUTED, Weight::Regular);
 }
 
 /// Daqui só liga: desmarcar nunca desliga o que já estava ligado (isso é em Configurações ou Cópias).
@@ -83,64 +94,139 @@ pub fn draw(ui: &mut Ui, app: &mut App, full: Rect) {
     if c.funcs {
         return draw_funcs(ui, app, full, c);
     }
-    let w = W.min(full.w - 48.0);
-    let x = (full.w - w) / 2.0;
-    let total = 668.0;
-    let mut y = ((full.h - total) / 2.0).max(16.0);
 
-    ui.c.prism_logo(x, y + 3.0, 32.0);
-    ui.c.text(rect(x + 42.0, y, w - 242.0, 38.0), "Boas-vindas ao Prisma", 24.0, TEXT, Align::Left, Weight::Semibold);
+    let w = 840.0f32.min(full.w - 48.0).max(360.0);
+    let x = ((full.w - w) / 2.0).floor();
+    let top = 24.0;
+
+    // ===================== CABEÇALHO =====================
+    ui.c.prism_logo(x, top + 3.0, 32.0);
+    let lang_w = 190.0;
     let langs: Vec<String> = crate::i18n::NAMES.iter().map(|n| n.to_string()).collect();
     let mut lang = app.cfg.lang as usize;
-    if ui.select("w-lang", rect(x + w - 190.0, y, 190.0, 38.0), &langs, &mut lang) {
+    if ui.select("w-lang", rect(x + w - lang_w, top, lang_w, 36.0), &langs, &mut lang) {
         app.cfg.lang = lang as u8;
         app.cfg.save();
         crate::i18n::set_lang(app.cfg.lang);
         ui.s.needs_redraw = true;
     }
-    y += 44.0;
-    ui.c.text(rect(x, y, w, 22.0), "Escolha como ele vai ficar neste PC. Tudo isso muda depois em Configurações.", 14.0, MUTED, Align::Left, Weight::Regular);
-    y += 34.0;
 
+    let step_bw = badge_w("Passo 1 de 2");
+    let title_tw = measure("Boas-vindas ao Prisma", 24.0, Weight::Semibold, None).0;
+    let title_room = (w - lang_w - 56.0).max(120.0);
+    if title_tw + 12.0 + step_bw <= title_room {
+        ui.c.text_fit(rect(x + 42.0, top, title_tw + 6.0, 36.0), "Boas-vindas ao Prisma", 24.0, TEXT, Align::Left, Weight::Semibold);
+        ui.badge(x + 42.0 + title_tw + 12.0, top + 8.0, 22.0, "Passo 1 de 2", ACCENT);
+    } else {
+        ui.c.text_fit(rect(x + 42.0, top, title_room, 36.0), "Boas-vindas ao Prisma", 24.0, TEXT, Align::Left, Weight::Semibold);
+    }
+    ui.c.text_fit(
+        rect(x + 42.0, top + 38.0, w - 42.0, 20.0),
+        "Escolha como ele vai ficar neste PC. Tudo isso muda depois em Configurações.",
+        13.5,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+
+    // ===================== 5 ESCOLHAS + NOTA DINÂMICA DE ADMIN =====================
     let install = c.install && !app.installed;
+    let tm_locked = !install && !app.installed;
+    let will_admin = c.admin || app.cfg.always_admin;
+
+    let install_body = "Vai para Arquivos de Programas, ganha atalho no menu Iniciar e abre com o Windows. Sem isso, roda daqui mesmo, como portátil.";
     let admin_note = if install || app.installed {
         "Libera o Medidor, a rede por programa, a saúde dos discos e a leitura rápida do NTFS. Abre sem perguntar."
     } else {
         "Libera o Medidor, a rede por programa, a saúde dos discos e a leitura rápida do NTFS. Sem instalar, o Windows pede permissão a cada abertura."
     };
-    let tm_locked = !install && !app.installed;
     let tm_note = if tm_locked {
         "Só na versão instalada. Em outra pasta, qualquer programa pode trocar o arquivo que o atalho abre."
     } else {
         "Ctrl+Shift+Esc passa a abrir o Prisma. O Gerenciador do Windows volta quando você quiser."
     };
-    let step = ROW + 10.0;
-    row(ui, "w-install", rect(x, y, w, ROW), "Instalar no PC", "Vai para Arquivos de Programas, ganha atalho no menu Iniciar e abre com o Windows. Sem isso, roda daqui mesmo, como portátil.", &mut c.install, app.installed, false);
-    row(ui, "w-admin", rect(x, y + step, w, ROW), "Dar permissão de administrador", admin_note, &mut c.admin, app.cfg.always_admin, false);
-    row(ui, "w-tm", rect(x, y + step * 2.0, w, ROW), "Substituir o Gerenciador de Tarefas", tm_note, &mut c.taskmgr, app.replaces_tm, tm_locked);
-    row(ui, "w-paste", rect(x, y + step * 3.0, w, ROW), "Substituir a cópia do Windows", "Com o Prisma aberto, o Ctrl+V nas pastas do Explorer cola pela janela de cópia do Prisma. Arrastar com o mouse continua com o Windows.", &mut c.paste, app.cfg.paste_key, false);
+    let paste_body = "Com o Prisma aberto, o Ctrl+V nas pastas do Explorer cola pela janela de cópia do Prisma. Arrastar com o mouse continua com o Windows.";
+    let del_body = "Com o Prisma aberto, o Shift+Del nas pastas do Explorer apaga para sempre, mais rápido que o Windows e sem a Lixeira. Cada vez pede confirmação.";
+
+    let (banner_title, banner_body, banner_col) = if will_admin && tm_locked {
+        (
+            "Modo portátil com administrador",
+            "Sem instalar, o Windows pede confirmação (UAC) a cada abertura e a troca do Gerenciador de Tarefas fica travada por segurança.",
+            WARN,
+        )
+    } else if will_admin {
+        (
+            "Modo instalado com administrador",
+            "Abre sem perguntar (UAC) e libera Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS.",
+            ACCENT,
+        )
+    } else {
+        (
+            "Sem permissão de administrador",
+            "O Prisma funciona normal, mas Medidor, rede por programa, saúde dos discos e leitura rápida do NTFS ficam limitados.",
+            MUTED,
+        )
+    };
+
+    let footer_h = 56.0;
+    let list_top = top + 72.0;
+    let list_bottom = (full.h - 20.0 - footer_h).max(list_top + 140.0);
+    let list_r = rect(x, list_top, w, list_bottom - list_top);
+    let cw = list_r.w - 12.0;
+
+    let h1 = tile_h(cw, install_body);
+    let h2 = tile_h(cw, admin_note);
+    let h3 = tile_h(cw, tm_note);
+    let h4 = tile_h(cw, paste_body);
+    let h5 = tile_h(cw, del_body);
+    let bh = Ui::banner_h(cw, banner_title, banner_body);
+    let content_h = h1 + h2 + h3 + h4 + h5 + bh + 5.0 * 10.0 + 4.0;
+
+    ui.begin_scroll("w-step1", list_r, content_h);
+    let mut y = list_r.y;
+    choice_tile(ui, "w-install", rect(list_r.x, y, cw, h1), "Instalar no PC", install_body, &mut c.install, app.installed, false);
+    y += h1 + 10.0;
+    choice_tile(ui, "w-admin", rect(list_r.x, y, cw, h2), "Dar permissão de administrador", admin_note, &mut c.admin, app.cfg.always_admin, false);
+    y += h2 + 10.0;
+    choice_tile(ui, "w-tm", rect(list_r.x, y, cw, h3), "Substituir o Gerenciador de Tarefas", tm_note, &mut c.taskmgr, app.replaces_tm, tm_locked);
+    y += h3 + 10.0;
+    choice_tile(ui, "w-paste", rect(list_r.x, y, cw, h4), "Substituir a cópia do Windows", paste_body, &mut c.paste, app.cfg.paste_key, false);
+    y += h4 + 10.0;
+
     // Marcar pergunta antes, com o aviso de que não tem volta.
     let mut del = c.del;
-    row(ui, "w-del", rect(x, y + step * 4.0, w, ROW), "Shift+Del do Prisma", "Com o Prisma aberto, o Shift+Del nas pastas do Explorer apaga para sempre, mais rápido que o Windows e sem a Lixeira. Cada vez pede confirmação.", &mut del, app.cfg.del_key, false);
+    choice_tile(ui, "w-del", rect(list_r.x, y, cw, h5), "Shift+Del do Prisma", del_body, &mut del, app.cfg.del_key, false);
     if del && !c.del {
-        ui.ask("w-del-on", "Apagar para sempre com o Shift+Del?", "Não passa pela Lixeira e não tem como recuperar. Como administrador, passa por cima das permissões. O Del comum continua mandando para a Lixeira.");
+        ui.ask(
+            "w-del-on",
+            "Apagar para sempre com o Shift+Del?",
+            "Não passa pela Lixeira e não tem como recuperar. Como administrador, passa por cima das permissões. O Del comum continua mandando para a Lixeira.",
+        );
     } else {
         c.del = del;
     }
     if ui.answered("w-del-on") {
         c.del = true;
     }
-    y += step * 5.0 + 4.0;
+    y += h5 + 10.0;
 
-    ui.check("w-hide", rect(x, y, 220.0, 44.0), "Não mostrar novamente", &mut c.hide);
-    let go = rect(x + w - 150.0, y, 150.0, 44.0);
-    let guide = rect(go.x - 158.0, y, 150.0, 44.0);
+    ui.banner(rect(list_r.x, y, cw, bh), banner_title, banner_body, banner_col);
+    ui.end_scroll();
+
+    // ===================== RODAPÉ DO PASSO 1 =====================
+    let foot_y = list_bottom + 8.0;
+    ui.c.line(x, foot_y, x + w, foot_y, LINE, 1.0);
+    let row_y = foot_y + 10.0;
+    let go = rect(x + w - 150.0, row_y, 150.0, 40.0);
+    let guide = rect(go.x - 158.0, row_y, 148.0, 40.0);
+    let hide_w = (guide.x - x - 14.0).clamp(160.0, 280.0);
+    ui.switch("w-hide", rect(x, row_y, hide_w, 40.0), "Não mostrar novamente", &mut c.hide);
     app.welcome = Some(c);
     if ui.button("w-guide", guide, "Abrir o guia", false) {
         app.page = Page::Guide;
         ui.s.needs_redraw = true;
     }
-    if ui.button("w-next", go, "Continuar", true) {
+    if ui.button_prism("w-next", go, "Continuar", true) {
         app.welcome = Some(Choices { funcs: true, ..c });
         ui.s.needs_redraw = true;
     }
@@ -148,22 +234,97 @@ pub fn draw(ui: &mut Ui, app: &mut App, full: Rect) {
 
 /// Segundo passo: o que fica ligado. Cada marca vale na hora; Continuar aplica o primeiro passo.
 fn draw_funcs(ui: &mut Ui, app: &mut App, full: Rect, c: Choices) {
-    let w = 900f32.min(full.w - 48.0);
-    let x = (full.w - w) / 2.0;
+    let mut query = FUNCS_QUERY.with(|q| q.borrow().clone());
+
+    let w = 940.0f32.min(full.w - 48.0).max(400.0);
+    let x = ((full.w - w) / 2.0).floor();
     let top = 24.0;
-    ui.c.text(rect(x, top, w, 38.0), "Funções do Prisma", 24.0, TEXT, Align::Left, Weight::Semibold);
+
+    let step_bw = badge_w("Passo 2 de 2");
+    let tw = measure("Funções do Prisma", 24.0, Weight::Semibold, None).0;
+    if tw + 12.0 + step_bw <= w {
+        ui.c.text_fit(rect(x, top, tw + 6.0, 36.0), "Funções do Prisma", 24.0, TEXT, Align::Left, Weight::Semibold);
+        ui.badge(x + tw + 12.0, top + 8.0, 22.0, "Passo 2 de 2", ACCENT);
+    } else {
+        ui.c.text_fit(rect(x, top, w, 36.0), "Funções do Prisma", 24.0, TEXT, Align::Left, Weight::Semibold);
+    }
     let sub = "Desmarque o que você não vai usar: some da barra lateral e para de rodar. Isso muda depois em Configurações.";
-    ui.c.text_wrap(rect(x, top + 44.0, w, 40.0), sub, 14.0, MUTED, Weight::Regular);
-    let bottom = full.h - 24.0 - 44.0;
-    super::funcs_list(ui, app, rect(x, top + 88.0, w, bottom - 12.0 - (top + 88.0)));
-    let go = rect(x + w - 150.0, bottom, 150.0, 44.0);
-    if ui.button("w-back", rect(go.x - 158.0, bottom, 150.0, 44.0), "Voltar", false) {
+    ui.c.text_fit(rect(x, top + 38.0, w, 20.0), sub, 13.5, MUTED, Align::Left, Weight::Regular);
+
+    // Barra de busca e resumo
+    let bar = rect(x, top + 68.0, w, 54.0);
+    ui.card(bar);
+
+    let total_opt = NAV.iter().filter(|n| exists(n.0) && !ALWAYS.contains(&n.0)).count();
+    let active_opt = NAV.iter().filter(|n| exists(n.0) && !ALWAYS.contains(&n.0) && is_on(&app.cfg, n.0)).count();
+    let cnt_txt = format!("{active_opt} / {total_opt} {}", tr("opcionais ligadas"));
+    let cbw = badge_raw_w(&cnt_txt);
+    ui.badge_raw(bar.right() - 14.0 - cbw, bar.y + 16.0, 22.0, &cnt_txt, if active_opt == total_opt { OK } else { ACCENT });
+
+    let q_prev = query.clone();
+    let clear_w = if query.is_empty() { 0.0 } else { 28.0 };
+    let search_w = (bar.w - 42.0 - cbw - clear_w - if clear_w > 0.0 { 6.0 } else { 0.0 }).clamp(180.0, 360.0);
+    ui.search("w-func-q", rect(bar.x + 14.0, bar.y + 10.0, search_w, 34.0), &mut query, "Filtrar funções…");
+    if !query.is_empty() && ui.button("w-func-clr", rect(bar.x + 14.0 + search_w + 6.0, bar.y + 10.0, clear_w, 34.0), "✕", false) {
+        query.clear();
+    }
+    if query != q_prev {
+        ui.reset_scroll("funcs");
+    }
+
+    let bottom = full.h - 20.0 - 44.0;
+    let div_y = bottom - 12.0;
+    let list_r = rect(x, bar.bottom() + 10.0, w, (div_y - bar.bottom() - 18.0).max(120.0));
+    let ql = query.trim().to_lowercase();
+    let any_match = ql.is_empty()
+        || NAV.iter().any(|n| {
+            exists(n.0)
+                && !ALWAYS.contains(&n.0)
+                && (tr(n.1).to_lowercase().contains(&ql) || tr(n.3).to_lowercase().contains(&ql))
+        });
+    if query.trim().is_empty() {
+        super::funcs_list(ui, app, list_r);
+    } else if any_match {
+        super::funcs_list_filtered(ui, app, list_r, &query, false);
+    } else {
+        let empty = rect(list_r.x, list_r.y, list_r.w, 60.0);
+        ui.card(empty);
+        ui.c.text_fit(
+            rect(empty.x + 16.0, empty.y, empty.w - 32.0, empty.h),
+            "Nenhuma função encontrada para essa busca.",
+            13.5,
+            MUTED,
+            Align::Left,
+            Weight::Regular,
+        );
+    }
+
+    // Rodapé do Passo 2
+    ui.c.line(x, div_y, x + w, div_y, LINE, 1.0);
+    let go = rect(x + w - 150.0, bottom, 150.0, 40.0);
+    let back = rect(go.x - 138.0, bottom, 128.0, 40.0);
+    let hint_w = (back.x - x - 14.0).max(0.0);
+    if hint_w >= 140.0 {
+        ui.c.text_fit(
+            rect(x, bottom, hint_w, 40.0),
+            "Cada switch vale na hora; Continuar aplica o primeiro passo.",
+            12.0,
+            MUTED,
+            Align::Left,
+            Weight::Regular,
+        );
+    }
+    if ui.button("w-back", back, "Voltar", false) {
         app.welcome = Some(Choices { funcs: false, ..c });
         ui.s.needs_redraw = true;
     }
-    if ui.button("w-go", go, "Continuar", true) {
+    if ui.button_prism("w-go", go, "Continuar", true) {
+        FUNCS_QUERY.with(|q| q.borrow_mut().clear());
         finish(ui, app, c);
+        return;
     }
+
+    FUNCS_QUERY.with(|q| *q.borrow_mut() = query);
 }
 
 #[cfg(test)]
