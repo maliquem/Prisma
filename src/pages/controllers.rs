@@ -1,5 +1,5 @@
-//! Aba Controles (Fase 1, só leitura): cada controle ao vivo, bateria, taxa de relatório,
-//! assistente de medida dos sticks e gatilhos, avisos e conflitos com outros programas.
+//! Aba Controles: cada controle ao vivo, bateria, taxa de relatório, perfis de jogos,
+//! assistente de medida dos sticks e gatilhos, menu radial, avisos e conflitos com outros programas.
 
 use super::*;
 use crate::sys::pads::{self, Battery, Family, Link, Pad};
@@ -23,7 +23,7 @@ pub struct State {
     conflicts: Vec<&'static str>,
     /// Editor de perfis: abre na primeira vez que a página é desenhada.
     pub(super) edit: Option<super::pad_profiles::Editor>,
-    /// Aba aberta: 0 Mapeamento, 1 Macros, 2 Ajustes.
+    /// Aba aberta: 0 Mapeamento, 1 Perfis de jogos, 2 Macros, 3 Menu radial, 4 Ajustes.
     pub(super) tab: usize,
     /// Altura da coluna da esquerda de Ajustes no quadro anterior, para a rolagem.
     left_h: f32,
@@ -306,20 +306,21 @@ fn draw_page(ui: &mut Ui, app: &mut App, a: Rect) {
     let fw = a.w - 56.0;
     let family = list.get(app.pads.sel).map_or(Family::Xbox, |p| p.family);
     let key = list.get(app.pads.sel).map(|p| p.key.clone());
-    let y = pad_card(ui, app, &list, rect(x, 88.0, fw, 0.0));
+    let y = pad_card(ui, app, &list, rect(x, 86.0, fw, 0.0));
+    let prof_count = remap::profiles().len();
     // Gravando uma macro, a aba não troca: o botão Parar fica na aba Macros.
-    tabs(ui, x, y, &mut app.pads.tab, !crate::sys::macros::recording());
-    let mut top = y + 46.0;
-    // A linha Perfis escolhe o que Mapeamento e Macros editam: fica dentro dessas duas abas.
-    if app.pads.tab < 2 {
+    tabs(ui, x, y, &mut app.pads.tab, prof_count, !crate::sys::macros::recording());
+    let mut top = y + 44.0;
+    // A barra de perfil rápido fica nas abas Mapeamento (0) e Macros (2).
+    if app.pads.tab == 0 || app.pads.tab == 2 {
         let row = rect(x, top, fw, 34.0);
         super::pad_profiles::top(ui, app, row, family, key.as_deref());
         if !super::pad_profiles::naming(app) {
             super::pad_profiles::opens_with(ui, app, super::pad_profiles::slot(row, 3));
         }
-        top += 46.0;
+        top += 44.0;
     }
-    let h = a.h - top - 12.0;
+    let h = (a.h - top - 12.0).max(160.0);
     // Fora do editor, nenhuma luz de mostra: as abas que o desenham põem a dele de volta, e a
     // mostra só muda no fim do quadro (`preview_commit`).
     remap::preview_light(None);
@@ -330,34 +331,35 @@ fn draw_page(ui: &mut Ui, app: &mut App, a: Rect) {
             let mut lw = 0.0;
             if let Some(p) = list.get(app.pads.sel) {
                 // Coluna esquerda: desenho, teste e o que a camada muda. Rola: passa da janela.
-                let col: f32 = 380.0;
+                let col: f32 = (fw * 0.36).clamp(320.0, 380.0);
                 ui.begin_scroll("pads-art", rect(x, top, col, h), app.pads.art_h);
                 let art_h = art_head(app) + ((col - 24.0) * 470.0 / 640.0).floor() + 12.0;
-                let mut y = top + art_h + 12.0;
+                let mut cy = top + art_h + 12.0;
                 if !draw_art(ui, app, p, rect(x, top, col, art_h)) {
                     let live = rect(x, top, col, live_h(p, col));
                     ui.card(live);
                     draw_live(ui, p, live);
-                    y = live.bottom() + 12.0;
+                    cy = live.bottom() + 12.0;
                 } else {
-                    y = draw_test(ui, app, p, rect(x, y, col, 0.0));
+                    cy = draw_test(ui, app, p, rect(x, cy, col, 0.0));
                 }
-                y = draw_motion(ui, p, rect(x, y, col, 0.0));
-                y = draw_changes(ui, app, p.family, rect(x, y, col, 0.0));
+                cy = draw_motion(ui, p, rect(x, cy, col, 0.0));
+                cy = draw_changes(ui, app, p.family, rect(x, cy, col, 0.0));
                 ui.end_scroll();
-                if (y - top - app.pads.art_h).abs() > 0.5 {
-                    app.pads.art_h = y - top;
+                if (cy - top - app.pads.art_h).abs() > 0.5 {
+                    app.pads.art_h = cy - top;
                     ui.s.needs_redraw = true;
                 }
-                lw = col + 12.0;
+                lw = col + 14.0;
             }
             super::pad_profiles::draw(ui, app, rect(x + lw, top, fw - lw, h), family, 0);
         }
-        1 => super::pad_profiles::draw(ui, app, rect(x, top, fw, h), family, 1),
+        1 => super::pad_profiles::draw_profiles_tab(ui, app, rect(x, top, fw, h), family, key.as_deref()),
+        2 => super::pad_profiles::draw(ui, app, rect(x, top, fw, h), family, 1),
         // O radial tem muitas opções: uma aba só dele, na largura toda.
-        2 => {
-            ui.begin_scroll("pads-radial", rect(x, top, fw, h), app.pads.radial_h);
-            let used = radial(ui, app, rect(x, top, fw.min(900.0), 0.0)) - top;
+        3 => {
+            ui.begin_scroll("pads-radial", rect(x, top, fw - 10.0, h), app.pads.radial_h);
+            let used = radial(ui, app, rect(x, top, (fw - 12.0).min(960.0), 0.0)) - top;
             ui.end_scroll();
             if (used - app.pads.radial_h).abs() > 0.5 {
                 app.pads.radial_h = used;
@@ -371,10 +373,10 @@ fn draw_page(ui: &mut Ui, app: &mut App, a: Rect) {
 /// Cartão do controle: um chip por controle ligado e como o jogo vê o controle.
 fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     let tr = |s: &str| crate::i18n::tr(s).into_owned();
-    let r = rect(at.x, at.y, at.w, if list.is_empty() { 140.0 } else { 204.0 });
+    let r = rect(at.x, at.y, at.w, if list.is_empty() { 134.0 } else { 200.0 });
     if list.is_empty() {
         ui.card(r);
-        ui.c.text_wrap(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 48.0), "Nenhum controle ligado. Ligue um controle por USB ou Bluetooth e ele aparece aqui.", 13.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(r.x + 16.0, r.y + 14.0, r.w - 32.0, 42.0), "Nenhum controle ligado. Ligue um controle por USB ou Bluetooth e ele aparece aqui.", 13.0, MUTED, Weight::Regular);
     } else {
         ui.card_hero(r);
     }
@@ -389,11 +391,11 @@ fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
         let bw_p = (measure_raw(&batt, 11.5, Weight::Semibold) + 18.0).max(28.0);
         let rw_p = measure_raw(&rate, 11.5, Weight::Regular);
         let pills_need = lw_p + 6.0 + bw_p + 8.0 + rw_p;
-        let cw = (measure(&pname, 15.0, Weight::Semibold, None).0.max(pills_need) + 28.0).min(380.0);
+        let cw = (measure(&pname, 14.5, Weight::Semibold, None).0.max(pills_need) + 28.0).min(380.0);
         if cx + cw > r.right() - 12.0 {
             break;
         }
-        let c = rect(cx, r.y + 12.0, cw, 64.0);
+        let c = rect(cx, r.y + 12.0, cw, 62.0);
         let on = i == app.pads.sel;
         let hov = ui.is_hover(c);
         if on {
@@ -406,9 +408,9 @@ fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
             ui.c.round(c, 12.0, CARD);
             ui.c.round_line(c, 12.0, BORDER, 1.0);
         }
-        ui.c.text_fit_raw(rect(c.x + 14.0, c.y + 8.0, c.w - 28.0, 22.0), &pname, 15.0, TEXT, Align::Left, Weight::Semibold);
+        ui.c.text_fit_raw(rect(c.x + 14.0, c.y + 7.0, c.w - 28.0, 22.0), &pname, 14.5, TEXT, Align::Left, Weight::Semibold);
         let mut px = c.x + 14.0;
-        let py = c.y + 34.0;
+        let py = c.y + 33.0;
         let pmax = c.right() - 14.0;
         if px + lw_p <= pmax {
             px += ui.badge_raw(px, py, 20.0, &link, ACCENT) + 6.0;
@@ -430,48 +432,53 @@ fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
         let mut rx = r.right() - 14.0;
         let hh_on = crate::sys::hidhide::installed() && !crate::sys::hidhide::ledger().devs.is_empty();
         if hh_on {
-            let hw = (measure_raw("HidHide", 11.5, Weight::Semibold) + 18.0).max(28.0);
+            let hw = (measure_raw("HidHide", 11.5, Weight::Semibold) + 28.0).max(38.0);
             if rx - hw >= cx + 8.0 {
                 rx -= hw;
-                ui.badge_raw(rx, r.y + 14.0, 21.0, "HidHide", OK);
+                ui.badge_dot_raw(rx, r.y + 14.0, 22.0, "HidHide", OK);
                 rx -= 6.0;
             }
         }
         if app.cfg.pad_xbox {
-            let xw = (measure("Ponte Xbox", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            let xw = (measure("Ponte Xbox", 11.5, Weight::Semibold, None).0 + 28.0).max(38.0);
             if rx - xw >= cx + 8.0 {
                 rx -= xw;
-                ui.badge(rx, r.y + 14.0, 21.0, "Ponte Xbox", VIOLET);
+                ui.badge_dot(rx, r.y + 14.0, 22.0, "Ponte Xbox", VIOLET);
             }
         }
     }
     // Como o jogo vê o controle: como ele é, ou teclado e mouse. Virar Xbox vem com o controle virtual.
-    let ry = if list.is_empty() { r.y + 72.0 } else { r.y + 86.0 };
+    let ry = if list.is_empty() { r.y + 66.0 } else { r.y + 84.0 };
     let label = tr("Como o jogo vê este controle");
-    let lw = measure(&label, 13.0, Weight::Regular, None).0 + 16.0;
-    ui.c.text_raw(rect(r.x + 16.0, ry, lw, 34.0), &label, 13.0, TEXT2, Align::Left, Weight::Regular);
+    let lw = measure(&label, 13.0, Weight::Regular, None).0.min(200.0) + 14.0;
+    ui.c.text_fit_raw(rect(r.x + 16.0, ry, lw - 6.0, 34.0), &label, 13.0, TEXT2, Align::Left, Weight::Regular);
     let bw = ((r.w - 32.0 - lw - 16.0) / 3.0).min(220.0).floor();
     let name = list.get(app.pads.sel).map_or_else(|| tr("Controle"), |p| tr(&p.name));
     let b = |i: f32| rect(r.x + 16.0 + lw + i * (bw + 8.0), ry, bw, 34.0);
     let map = app.cfg.pad_map;
-    // Nome que o Windows dá ao controle pode ser longo: sem caber nem a 11 px, fica só "Nativo"
-    // (o nome já aparece na lista de controles).
+    // Nome que o Windows dá ao controle pode ser longo: sem caber nem a 11 px, fica só "Nativo".
     let mut native = tr("Nativo: {}").replace("{}", &name);
-    if measure_raw(&native, 11.0, Weight::Semibold) > bw - 12.0 {
+    if measure_raw(&native, 11.0, Weight::Semibold) > bw - 14.0 {
         native = tr("Nativo: {}").replace("{}", "").trim_end().trim_end_matches([':', '：']).to_string();
     }
     // Os três modos se excluem: (teclado e mouse, Xbox).
     let xbox = app.cfg.pad_xbox;
     let mut mode = (map && !xbox, xbox);
-    if ui.button_ex("pad-native", b(0.0), &native, !map && !xbox, true) {
+    let native_on = !map && !xbox;
+    let kbm_on = map && !xbox;
+    if if native_on { ui.button_tone("pad-native", b(0.0), &native, ACCENT, true) } else { ui.button("pad-native", b(0.0), &native, false) } {
         mode = (false, false);
     }
-    if ui.button_ex("pad-kbm", b(1.0), "Teclado e mouse", map && !xbox, true) {
+    if if kbm_on { ui.button_tone("pad-kbm", b(1.0), "Teclado e mouse", ACCENT, true) } else { ui.button("pad-kbm", b(1.0), "Teclado e mouse", false) } {
         mode = (true, false);
     }
     ui.tip(b(1.0), "Fora dos jogos vale o perfil Desktop: o stick esquerdo mexe o mouse, A e B clicam. Nos jogos (os do Medidor e qualquer programa em tela cheia) vale o perfil do jogo, ou o Base, que não muda nada: sem driver, o jogo continua vendo o controle.");
     let stage = xbridge::stage();
-    if ui.button_ex("pad-xbox", b(2.0), "Virar controle Xbox", xbox, !stage.busy()) {
+    if if xbox {
+        ui.button_tone("pad-xbox", b(2.0), "Virar controle Xbox", VIOLET, !stage.busy())
+    } else {
+        ui.button_ex("pad-xbox", b(2.0), "Virar controle Xbox", false, !stage.busy())
+    } {
         if matches!(stage, xbridge::Stage::Ready | xbridge::Stage::Reboot) {
             mode = (false, true);
         } else {
@@ -507,10 +514,10 @@ fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     } else {
         "O jogo vê o controle como ele é, e o perfil vale junto. Fora dos jogos, o Desktop."
     };
-    ui.c.text_fit(rect(r.x + 16.0, ry + 40.0, r.w - 32.0, 20.0), &tr(note), 12.0, MUTED, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(r.x + 16.0, ry + 39.0, r.w - 32.0, 20.0), &tr(note), 12.0, MUTED, Align::Left, Weight::Regular);
     // O perfil deste controle e o botão de desconectar.
     if let Some(p) = list.get(app.pads.sel) {
-        let py = ry + 72.0;
+        let py = ry + 68.0;
         ui.c.text_fit(rect(r.x + 16.0, py, lw - 8.0, 34.0), &tr("Perfil deste controle"), 13.0, TEXT2, Align::Left, Weight::Regular);
         let profiles = remap::profiles();
         let mut opts = vec![tr("Perfil do programa")];
@@ -534,23 +541,31 @@ fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
         }
         ui.tip(rect(dr.x, py, dr.w, 34.0), "Desliga o controle do Bluetooth. Pelo cabo, não faz nada.");
     }
-    r.bottom() + 12.0
+    r.bottom() + 10.0
 }
 
 /// Abas da página; `on` falso deixa trocar de aba desligado (gravando macro).
-fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize, on: bool) {
-    ui.tabs("pad-tab", x, y, &["Mapeamento", "Macros", "Menu radial", "Ajustes"].map(crate::i18n::tr), sel, on, None);
+fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize, prof_count: usize, on: bool) {
+    let tr = |s: &str| crate::i18n::tr(s).into_owned();
+    let names = [
+        tr("Mapeamento"),
+        format!("{} ({prof_count})", tr("Perfis de jogos")),
+        tr("Macros"),
+        tr("Menu radial"),
+        tr("Ajustes"),
+    ];
+    ui.tabs("pad-tab", x, y, &names, sel, on, None);
 }
 
 /// Aba Ajustes: até três colunas (avisos; diagnóstico, medir sticks e teclado; mods, ponte e drivers).
 fn settings(ui: &mut Ui, app: &mut App, list: &[Pad], a: Rect) {
     let (x, top) = (a.x, a.y);
-    // Colunas que rolam juntas, com alturas parecidas: avisos | medir e teclado | mods, ponte e
-    // drivers. Janela mais estreita junta em duas (a terceira vai para baixo da primeira) ou uma.
-    let cols = if a.w >= 1000.0 { 3 } else if a.w >= 652.0 { 2 } else { 1 };
-    let cw = ((a.w - 12.0 * (cols - 1) as f32) / cols as f32).floor();
+    let view = rect(x, top, a.w - 10.0, a.h);
+    let vw = view.w - 2.0;
+    let cols = if vw >= 980.0 { 3 } else if vw >= 640.0 { 2 } else { 1 };
+    let cw = ((vw - 12.0 * (cols - 1) as f32) / cols as f32).floor();
     let col = |i: usize| x + i as f32 * (cw + 12.0);
-    ui.begin_scroll("pads-set", a, app.pads.left_h);
+    ui.begin_scroll("pads-set", view, app.pads.left_h);
     let a_end = alerts(ui, app, list, rect(x, top, cw, 0.0));
     let (bx, by) = if cols > 1 { (col(1), top) } else { (x, a_end) };
     let b_end = tools(ui, app, list, rect(bx, by, cw, 0.0));
@@ -573,29 +588,28 @@ fn alerts(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     let (x, lw) = (at.x, at.w);
     let mut y = at.y;
     for name in pads::without_hid() {
-        let r = rect(x, y, lw, 122.0);
-        ui.card(r);
-        ui.c.text_fit(rect(r.x + 16.0, r.y + 10.0, r.w - 32.0, 20.0), &name, 14.0, WARN, Align::Left, Weight::Semibold);
-        ui.c.text_wrap(rect(r.x + 16.0, r.y + 34.0, r.w - 32.0, 80.0), "Pareado sem a parte de controle: nenhum programa consegue ler. Remova o controle e pareie de novo pelo assistente clássico (Win + R, devicepairingwizard).", 12.0, TEXT2, Weight::Regular);
-        y += r.h + 8.0;
+        let body = "Pareado sem a parte de controle: nenhum programa consegue ler. Remova o controle e pareie de novo pelo assistente clássico (Win + R, devicepairingwizard).";
+        let bh = Ui::banner_h(lw, &name, body);
+        ui.banner(rect(x, y, lw, bh), &name, body, WARN);
+        y += bh + 10.0;
     }
-    let r = rect(x, y, lw, 262.0);
+    let r = rect(x, y, lw, 264.0);
     ui.card(r);
     ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Avisos");
-    let mut changed = ui.switch("pad-notify", rect(r.x + 10.0, r.y + 38.0, r.w - 20.0, 36.0), "Ao conectar e desconectar", &mut app.cfg.pad_notify);
-    ui.label(rect(r.x + 16.0, r.y + 80.0, r.w - 156.0, 36.0), "Bateria baixa", TEXT2);
+    let mut changed = ui.switch_right("pad-notify", rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, 34.0), "Ao conectar e desconectar", &mut app.cfg.pad_notify);
+    ui.c.text_fit(rect(r.x + 16.0, r.y + 82.0, (r.w - 156.0).max(80.0), 34.0), "Bateria baixa", 13.0, TEXT2, Align::Left, Weight::Regular);
     let mut low = app.cfg.pad_low as u32;
-    if ui.stepper("pad-low", rect(r.right() - 140.0, r.y + 80.0, 124.0, 36.0), &mut low, (0, 50), 5, "%") {
+    if ui.stepper("pad-low", rect(r.right() - 140.0, r.y + 82.0, 124.0, 34.0), &mut low, (0, 50), 5, "%") {
         app.cfg.pad_low = low as u8;
         changed = true;
     }
-    ui.label(rect(r.x + 16.0, r.y + 124.0, r.w - 156.0, 36.0), "Variação acima de", TEXT2);
-    changed |= ui.stepper("pad-jitter", rect(r.right() - 140.0, r.y + 124.0, 124.0, 36.0), &mut app.cfg.pad_jitter_ms, (0, 100), 1, "ms");
-    ui.tip(rect(r.x + 16.0, r.y + 124.0, r.w - 156.0, 36.0), "Avisa quando o intervalo entre relatórios do controle passa desse valor (p99). 0 desliga.");
-    changed |= ui.switch("pad-speaker", rect(r.x + 10.0, r.y + 168.0, r.w - 20.0, 36.0), "Som no alto-falante do controle", &mut app.cfg.pad_speaker);
-    ui.tip(rect(r.x + 10.0, r.y + 168.0, r.w - 20.0, 36.0), "Um som curto no alto-falante do DualSense e do DualShock 4 ligados pelo cabo, ao conectar, desconectar, trocar de perfil, com bateria baixa e com variação alta.");
+    ui.c.text_fit(rect(r.x + 16.0, r.y + 124.0, (r.w - 156.0).max(80.0), 34.0), "Variação acima de", 13.0, TEXT2, Align::Left, Weight::Regular);
+    changed |= ui.stepper("pad-jitter", rect(r.right() - 140.0, r.y + 124.0, 124.0, 34.0), &mut app.cfg.pad_jitter_ms, (0, 100), 1, "ms");
+    ui.tip(rect(r.x + 16.0, r.y + 124.0, (r.w - 156.0).max(80.0), 34.0), "Avisa quando o intervalo entre relatórios do controle passa desse valor (p99). 0 desliga.");
+    changed |= ui.switch_right("pad-speaker", rect(r.x + 16.0, r.y + 168.0, r.w - 32.0, 34.0), "Som no alto-falante do controle", &mut app.cfg.pad_speaker);
+    ui.tip(rect(r.x + 16.0, r.y + 168.0, r.w - 32.0, 34.0), "Um som curto no alto-falante do DualSense e do DualShock 4 ligados pelo cabo, ao conectar, desconectar, trocar de perfil, com bateria baixa e com variação alta.");
     // Toca mesmo com a caixa desligada: serve para ver se o alto-falante funciona.
-    if ui.button("pad-speaker-test", rect(r.x + 16.0, r.y + 212.0, r.w - 32.0, 34.0), "Testar alto-falante", false) {
+    if ui.button("pad-speaker-test", rect(r.x + 16.0, r.y + 214.0, r.w - 32.0, 34.0), "Testar alto-falante", false) {
         let sony = |p: &&pads::Pad| matches!(p.family, pads::Family::DualSense | pads::Family::Ds4);
         if list.iter().filter(sony).any(|p| p.link == pads::Link::Usb) {
             crate::sys::pad_sound::play(crate::sys::pad_sound::Chime::Test);
@@ -611,11 +625,19 @@ fn alerts(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     }
     y += r.h + 12.0;
     y = mapping(ui, app, rect(x, y, lw, 0.0));
-    for t in &app.pads.conflicts {
-        let r = rect(x, y, lw, 64.0);
-        ui.card(r);
-        ui.c.text_wrap(rect(r.x + 16.0, r.y + 10.0, r.w - 32.0, r.h - 16.0), t, 12.0, TEXT2, Weight::Regular);
-        y += r.h + 8.0;
+    if !app.pads.conflicts.is_empty() {
+        let mut ch = 44.0;
+        let bhs: Vec<f32> = app.pads.conflicts.iter().map(|t| Ui::banner_h(lw - 32.0, "", t)).collect();
+        ch += bhs.iter().map(|h| h + 8.0).sum::<f32>() + 8.0;
+        let cr = rect(x, y, lw, ch);
+        ui.card(cr);
+        ui.title(rect(cr.x + 16.0, cr.y + 12.0, cr.w - 32.0, 22.0), "Programas que disputam o controle");
+        let mut cy = cr.y + 42.0;
+        for (t, bh) in app.pads.conflicts.iter().zip(bhs) {
+            ui.banner(rect(cr.x + 16.0, cy, cr.w - 32.0, bh), "", t, WARN);
+            cy += bh + 8.0;
+        }
+        y = cr.bottom() + 12.0;
     }
     y
 }
@@ -639,16 +661,17 @@ fn tools(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     let mut y = at.y + 48.0;
     if let Some(p) = list.get(app.pads.sel) {
         // O cartão só fica alto enquanto está medindo ou mostrando o resultado.
-        let mh = if app.pads.wiz.is_some() || app.pads.result.is_some() { 220.0 } else { 150.0 };
+        let mh = if app.pads.wiz.is_some() || app.pads.result.is_some() { 226.0 } else { 154.0 };
         let m = rect(rx, y, rw, mh);
         ui.card(m);
-        ui.title(rect(m.x + 16.0, m.y + 12.0, m.w - 220.0, 22.0), "Medir sticks e gatilhos");
+        let btn_w = 132.0f32.min((rw * 0.42).max(104.0));
+        ui.title(rect(m.x + 16.0, m.y + 12.0, (m.w - 36.0 - btn_w).max(80.0), 22.0), "Medir sticks e gatilhos");
         let running = app.pads.wiz.is_some();
-        if ui.button_ex("pad-measure", rect(m.right() - 196.0, m.y + 8.0, 180.0, 34.0), if running { "Medindo…" } else { "Começar" }, true, !running) {
+        if ui.button_prism("pad-measure", rect(m.right() - 16.0 - btn_w, m.y + 8.0, btn_w, 34.0), if running { "Medindo…" } else { "Começar" }, !running) {
             app.pads.result = None;
             app.pads.wiz = Some(Wizard { key: p.key.clone(), started: Instant::now(), rest: Default::default(), turn: Default::default(), trig_rest: Default::default(), trig: Default::default() });
         }
-        let body = rect(m.x + 16.0, m.y + 48.0, m.w - 32.0, m.h - 60.0);
+        let body = rect(m.x + 16.0, m.y + 50.0, m.w - 32.0, m.h - 62.0);
         if let Some(w) = &app.pads.wiz {
             let t = w.started.elapsed().as_secs_f32();
             let (step, text) = if t < STEPS[0] {
@@ -658,15 +681,14 @@ fn tools(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
             } else {
                 (2, "Aperte os dois gatilhos até o fim algumas vezes.")
             };
-            ui.c.text_wrap(rect(body.x, body.y, body.w, 40.0), text, 14.0, TEXT, Weight::Regular);
+            ui.c.text_wrap(rect(body.x, body.y, body.w, 42.0), text, 13.5, TEXT, Weight::Regular);
             let done = (t / STEPS.iter().sum::<f32>()).min(1.0);
-            ui.c.round(rect(body.x, body.y + 50.0, body.w, 6.0), 3.0, BORDER);
-            ui.c.round(rect(body.x, body.y + 50.0, body.w * done, 6.0), 3.0, ACCENT);
-            ui.label(rect(body.x, body.y + 62.0, body.w, 20.0), &format!("{} {} / 3", crate::i18n::tr("Etapa"), step + 1), MUTED);
+            ui.progress_bar(rect(body.x, body.y + 52.0, body.w, 8.0), done, ACCENT);
+            ui.label(rect(body.x, body.y + 68.0, body.w, 20.0), &format!("{} {} / 3", crate::i18n::tr("Etapa"), step + 1), MUTED);
         } else if let Some((_, r)) = app.pads.result.as_ref().filter(|(k, _)| *k == p.key) {
             draw_results(ui, r, body);
         } else {
-            ui.c.text_wrap(rect(body.x, body.y, body.w, 60.0), "Mede o desvio dos sticks parados, a tremida, o alcance, o quanto o contorno foge de um círculo e o curso dos gatilhos. Leva 13 segundos.", 13.0, MUTED, Weight::Regular);
+            ui.c.text_wrap(rect(body.x, body.y, body.w, 72.0), "Mede o desvio dos sticks parados, a tremida, o alcance, o quanto o contorno foge de um círculo e o curso dos gatilhos. Leva 13 segundos.", 12.5, MUTED, Weight::Regular);
         }
         y = m.bottom() + 12.0;
     }
@@ -748,8 +770,6 @@ fn art(f: Family) -> Option<(&'static str, &'static [u8], &'static [Hit])> {
     }
 }
 
-/// Cartão do desenho: o botão apertado acende, o escolhido no editor fica contornado, e clicar
-/// num botão escolhe ele. Devolve false sem desenho para a família (o genérico usa `draw_live`).
 /// Altura acima do desenho: a linha do estado e, com mais de uma camada no perfil, as fichas delas.
 fn art_head(app: &App) -> f32 {
     if super::pad_profiles::layers(app).is_some() { 74.0 } else { 40.0 }
@@ -777,14 +797,11 @@ fn draw_art(ui: &mut Ui, app: &mut App, p: &Pad, r: Rect) -> bool {
     if let Some((names, cur)) = super::pad_profiles::layers(app) {
         let mut cx = r.x + 16.0;
         for (i, n) in names.iter().enumerate() {
-            let cw = (measure(n, 13.0, Weight::Regular, None).0 + 24.0).min(140.0);
+            let cw = Ui::pill_chip_raw_w(n).min(140.0);
             if cx + cw > r.right() - 16.0 {
                 break; // shortcut: as que não cabem ficam só na lista do editor.
             }
-            let c = rect(cx, r.y + 38.0, cw, 26.0);
-            ui.c.round(c, 13.0, if i == cur { ACCENT.alpha(0.25) } else { CARD2 });
-            ui.c.text_fit(rect(c.x + 10.0, c.y, c.w - 20.0, c.h), n, 13.0, if i == cur { TEXT } else { TEXT2 }, Align::Center, Weight::Regular);
-            if ui.hit(&format!("pad-layer{i}"), c) {
+            if ui.pill_chip_raw(&format!("pad-layer{i}"), rect(cx, r.y + 38.0, cw, 26.0), n, i == cur, ACCENT) {
                 super::pad_profiles::set_layer(app, i);
             }
             cx += cw + 6.0;
@@ -792,6 +809,8 @@ fn draw_art(ui: &mut Ui, app: &mut App, p: &Pad, r: Rect) -> bool {
     }
     let w = r.w - 24.0;
     let img = rect(r.x + 12.0, r.y + art_head(app), w, (w * 470.0 / 640.0).floor());
+    ui.c.round(img.inset(-2.0), 10.0, BG);
+    ui.c.round_line(img.inset(-2.0), 10.0, LINE, 1.0);
     ui.png(key, png, img);
     let i = p.input;
     let chosen = super::pad_profiles::chosen(app);
@@ -835,12 +854,19 @@ fn draw_test(ui: &mut Ui, app: &mut App, p: &Pad, at: Rect) -> f32 {
     let x = at.x + 16.0;
     let w = at.w - 32.0;
     let rows = t.hist.len();
-    let r = rect(at.x, at.y, at.w, 140.0 + if rows > 0 { 26.0 + rows as f32 * 22.0 } else { 0.0 });
+    let r = rect(at.x, at.y, at.w, 142.0 + if rows > 0 { 26.0 + rows as f32 * 22.0 } else { 0.0 });
     ui.card(r);
     let on = app.pads.testing;
-    ui.title(rect(x, r.y + 12.0, w - 216.0, 22.0), "Teste dos botões");
-    let start = ui.button_ex("pad-test-on", rect(r.right() - 224.0, r.y + 8.0, 100.0, 32.0), if on { "Parar" } else { "Testar" }, on, true);
-    let clear = ui.button_ex("pad-test-clear", rect(r.right() - 116.0, r.y + 8.0, 100.0, 32.0), "Limpar", false, t.seen != 0);
+    let btn_w = 88.0f32.min((w * 0.28).max(70.0));
+    ui.title(rect(x, r.y + 12.0, (w - 2.0 * btn_w - 14.0).max(80.0), 22.0), "Teste dos botões");
+    let start_r = rect(r.right() - 16.0 - 2.0 * btn_w - 6.0, r.y + 8.0, btn_w, 30.0);
+    let clear_r = rect(r.right() - 16.0 - btn_w, r.y + 8.0, btn_w, 30.0);
+    let start = if on {
+        ui.button_tone("pad-test-on", start_r, "Parar", WARN, true)
+    } else {
+        ui.button("pad-test-on", start_r, "Testar", false)
+    };
+    let clear = ui.button_ex("pad-test-clear", clear_r, "Limpar", false, t.seen != 0);
     let last = match (on, t.down.last(), t.hist.first()) {
         // Sem o teste ligado, os botões navegam pelo Prisma e não dá para apertá-los à vontade.
         (false, ..) => tr("Clique em Testar: o controle para de navegar pelo Prisma."),
@@ -848,24 +874,24 @@ fn draw_test(ui: &mut Ui, app: &mut App, p: &Pad, at: Rect) -> f32 {
         (_, None, Some(&(bit, ms, _))) => tr("Último botão: {} ({} ms)").replacen("{}", &name(bit), 1).replacen("{}", &ms.to_string(), 1),
         _ => tr("Aperte um botão no controle."),
     };
-    ui.c.text_fit(rect(x, r.y + 44.0, w, 20.0), &last, 13.0, TEXT, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(x, r.y + 44.0, w, 20.0), &last, 12.5, TEXT, Align::Left, Weight::Regular);
     let all: Vec<pads::Buttons> = hits.iter().map(|h| h.0).collect();
     let ok = all.iter().filter(|b| t.seen & **b != 0).count();
     let count = tr("Responderam {} de {}").replacen("{}", &ok.to_string(), 1).replacen("{}", &all.len().to_string(), 1);
-    ui.c.text_fit(rect(x, r.y + 68.0, w, 20.0), &count, 13.0, TEXT2, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(x, r.y + 68.0, w, 20.0), &count, 12.5, TEXT2, Align::Left, Weight::Semibold);
     let missing: Vec<String> = all.iter().filter(|b| t.seen & **b == 0).map(|b| name(*b)).collect();
     let rest = if missing.is_empty() { tr("Todos responderam.") } else { tr("Faltam: {}").replace("{}", &missing.join(", ")) };
     ui.c.text_wrap(rect(x, r.y + 92.0, w, 40.0), &rest, 12.0, MUTED, Weight::Regular);
     let mut y = r.y + 140.0;
     if rows > 0 {
-        ui.c.text_fit(rect(x, y, w, 20.0), &tr("Histórico"), 13.0, TEXT2, Align::Left, Weight::Semibold);
-        y += 26.0;
+        ui.c.text_fit(rect(x, y, w, 20.0), &tr("Histórico"), 12.5, TEXT2, Align::Left, Weight::Semibold);
+        y += 24.0;
         for &(bit, ms, double) in &t.hist {
-            ui.c.text_fit(rect(x, y, w * 0.4, 20.0), &name(bit), 12.0, TEXT, Align::Left, Weight::Regular);
+            ui.c.text_fit(rect(x, y, w * 0.42, 20.0), &name(bit), 12.0, TEXT, Align::Left, Weight::Regular);
             if double {
-                ui.c.text_fit(rect(x + w * 0.4, y, w * 0.4, 20.0), &tr("aperto duplo"), 12.0, WARN, Align::Left, Weight::Regular);
+                ui.c.text_fit(rect(x + w * 0.42, y, w * 0.38, 20.0), &tr("aperto duplo"), 12.0, WARN, Align::Left, Weight::Regular);
             }
-            ui.c.text_raw(rect(x + w * 0.8, y, w * 0.2, 20.0), &format!("{ms} ms"), 12.0, MUTED, Align::Right, Weight::Regular);
+            ui.c.text_raw(rect(x + w * 0.80, y, w * 0.20, 20.0), &format!("{ms} ms"), 12.0, MUTED, Align::Right, Weight::Regular);
             y += 22.0;
         }
     }
@@ -892,18 +918,18 @@ fn draw_motion(ui: &mut Ui, p: &Pad, at: Rect) -> f32 {
     let i = p.input;
     if !i.motion {
         // Modo simples do Bluetooth: o relatório não traz gyro nem touchpad.
-        let r = rect(at.x, at.y, at.w, 92.0);
+        let r = rect(at.x, at.y, at.w, 96.0);
         ui.card(r);
         ui.title(rect(x, r.y + 12.0, w, 22.0), "Gyro e touchpad");
-        ui.c.text_wrap(rect(x, r.y + 42.0, w, 40.0), &tr("Pelo Bluetooth, o gyro e o touchpad chegam quando o controle passa ao modo completo, que o Prisma pede ao conectar. Se não aparecerem, desligue e ligue o controle."), 12.0, MUTED, Weight::Regular);
+        ui.c.text_wrap(rect(x, r.y + 42.0, w, 46.0), &tr("Pelo Bluetooth, o gyro e o touchpad chegam quando o controle passa ao modo completo, que o Prisma pede ao conectar. Se não aparecerem, desligue e ligue o controle."), 12.0, MUTED, Weight::Regular);
         return r.bottom() + 12.0;
     }
-    let pad_h = if has_touch { (w * 0.45).floor() } else { 0.0 };
+    let pad_h = if has_touch { (w * 0.42).floor().max(72.0) } else { 0.0 };
     let r = rect(at.x, at.y, at.w, 72.0 + 3.0 * 26.0 + if has_touch { 12.0 + pad_h + 16.0 } else { 12.0 });
     ui.card(r);
-    ui.title(rect(x, r.y + 12.0, w - 124.0, 22.0), if has_touch { "Gyro e touchpad" } else { "Gyro" });
+    ui.title(rect(x, r.y + 12.0, (w - 116.0).max(80.0), 22.0), if has_touch { "Gyro e touchpad" } else { "Gyro" });
     let c = p.gyro_cal;
-    if ui.button_ex("pad-gyro-cal", rect(r.right() - 132.0, r.y + 8.0, 116.0, 32.0), "Calibrar", false, !c.ask) {
+    if ui.button_ex("pad-gyro-cal", rect(r.right() - 122.0, r.y + 8.0, 106.0, 30.0), "Calibrar", false, !c.ask) {
         pads::calibrate_gyro();
     }
     let state = if c.ask {
@@ -916,22 +942,23 @@ fn draw_motion(ui: &mut Ui, p: &Pad, at: Rect) -> f32 {
     ui.c.text_fit(rect(x, r.y + 44.0, w, 20.0), &state, 12.0, if c.ask { WARN } else { MUTED }, Align::Left, Weight::Regular);
     // Barras de -360 a 360 °/s, com o zero no meio.
     let mut y = r.y + 72.0;
-    let lw = (w * 0.3).floor();
+    let lw = (w * 0.28).floor();
     for (k, name) in ["Inclinar", "Virar", "Girar"].iter().enumerate() {
         let v = i.gyro[k];
         ui.c.text_fit(rect(x, y, lw, 20.0), &tr(name), 12.0, TEXT2, Align::Left, Weight::Regular);
-        let bar = rect(x + lw + 8.0, y + 6.0, w - lw - 8.0 - 76.0, 8.0);
-        ui.c.round(bar, 4.0, CARD2);
+        let bar = rect(x + lw + 8.0, y + 6.0, (w - lw - 8.0 - 72.0).max(40.0), 8.0);
+        ui.c.round(bar, 4.0, LINE);
         let mid = bar.x + bar.w / 2.0;
         let len = (v / 360.0).clamp(-1.0, 1.0) * bar.w / 2.0;
         ui.c.round(rect(mid.min(mid + len), bar.y, len.abs().max(2.0), bar.h), 4.0, ACCENT);
-        ui.c.text_raw(rect(bar.right() + 8.0, y, 68.0, 20.0), &format!("{v:.0} °/s"), 12.0, MUTED, Align::Right, Weight::Regular);
+        ui.c.text_raw(rect(bar.right() + 6.0, y, 64.0, 20.0), &format!("{v:.0} °/s"), 12.0, MUTED, Align::Right, Weight::Regular);
         y += 26.0;
     }
-    // Touchpad: o retângulo com um ponto por dedo.
+    // Touchpad: o retângulo obsidian com um ponto por dedo.
     if has_touch {
         let tp = rect(x, y + 12.0, w, pad_h);
-        ui.c.round_line(tp, 8.0, BORDER2, 1.5);
+        ui.c.round(tp, 8.0, BG);
+        ui.c.round_line(tp, 8.0, BORDER2, 1.2);
         for (f, t) in i.touch.iter().enumerate() {
             if let Some((tx, ty)) = t {
                 ui.c.circle(tp.x + tx * tp.w, tp.y + ty * tp.h, if f == 0 { 7.0 } else { 6.0 }, ACCENT);
@@ -986,18 +1013,19 @@ fn draw_live(ui: &mut Ui, p: &Pad, r: Rect) {
         ui.c.text_fit(rect(r.x + 16.0, r.y + 32.0, r.w - 32.0, 18.0), &detail, 12.0, MUTED, Align::Left, Weight::Regular);
     }
     // Sticks e gatilhos.
-    let rad = 46.0;
+    let rad = 44.0;
     let cy = r.y + 62.0 + rad;
+    let gap = ((r.w - 60.0 - 4.0 * rad) / 2.0).clamp(40.0, 72.0);
     for (k, (sx, sy)) in [(i.lx, i.ly), (i.rx, i.ry)].into_iter().enumerate() {
-        let cx = r.x + 30.0 + rad + k as f32 * (2.0 * rad + 70.0);
+        let cx = r.x + 24.0 + rad + k as f32 * (2.0 * rad + gap);
         ui.c.circle(cx, cy, rad, CARD2);
         ui.c.circle_line(cx, cy, rad, BORDER, 1.5);
         ui.c.line(cx - rad, cy, cx + rad, cy, BORDER, 1.0);
         ui.c.line(cx, cy - rad, cx, cy + rad, BORDER, 1.0);
         ui.c.circle(cx + sx.clamp(-1.0, 1.0) * rad, cy - sy.clamp(-1.0, 1.0) * rad, 6.0, ACCENT);
         let tv = if k == 0 { i.lt } else { i.rt };
-        let bar = rect(cx + rad + 12.0, cy - rad, 12.0, 2.0 * rad);
-        ui.c.round(bar, 4.0, CARD2);
+        let bar = rect(cx + rad + 10.0, cy - rad, 10.0, 2.0 * rad);
+        ui.c.round(bar, 4.0, LINE);
         ui.c.round(rect(bar.x, bar.bottom() - bar.h * tv, bar.w, bar.h * tv), 4.0, ACCENT);
         let name = match (p.family, k) {
             (Family::DualSense | Family::Ds4, 0) => "L2",
@@ -1007,7 +1035,7 @@ fn draw_live(ui: &mut Ui, p: &Pad, r: Rect) {
             (_, 0) => "LT",
             _ => "RT",
         };
-        ui.c.text_raw(rect(bar.x - 10.0, bar.bottom() + 4.0, 32.0, 16.0), name, 11.0, MUTED, Align::Center, Weight::Regular);
+        ui.c.text_raw(rect(bar.x - 10.0, bar.bottom() + 4.0, 30.0, 16.0), name, 11.0, MUTED, Align::Center, Weight::Regular);
     }
     let style = crate::ui::glyph::Style::of(p.family, p.vid);
     let mut bottom = cy + rad + 32.0;
@@ -1025,9 +1053,7 @@ fn draw_live(ui: &mut Ui, p: &Pad, r: Rect) {
         let y = bottom + 12.0 + k as f32 * AXIS_ROW;
         let lw = 110.0;
         ui.c.text_fit(rect(r.x + 16.0, y, lw, 18.0), &axis_name(page, usage), 12.0, MUTED, Align::Left, Weight::Regular);
-        let bar = rect(r.x + 24.0 + lw, y + 5.0, r.w - lw - 40.0, 8.0);
-        ui.c.round(bar, 4.0, CARD2);
-        ui.c.round(rect(bar.x, bar.y, bar.w * i.axes[k].clamp(0.0, 1.0), bar.h), 4.0, ACCENT);
+        ui.progress_bar(rect(r.x + 24.0 + lw, y + 5.0, (r.w - lw - 40.0).max(40.0), 8.0), i.axes[k], ACCENT);
     }
 }
 
@@ -1046,7 +1072,6 @@ fn live_chips(p: &Pad, r: Rect) -> Vec<(Rect, pads::Buttons, bool, String)> {
     let (mut bx, mut by) = (r.x + 16.0, r.y + LIVE_CHIPS);
     let mut out = vec![];
     for (bit, on, label) in chips {
-        // O genérico tem largura fixa: 32 botões com número de dois dígitos cabem em linhas iguais.
         let w = if p.family == Family::Generic { 36.0 } else { crate::ui::glyph::width(bit, 16.0) + 16.0 };
         if bx + w > r.right() - 16.0 {
             bx = r.x + 16.0;
@@ -1059,7 +1084,7 @@ fn live_chips(p: &Pad, r: Rect) -> Vec<(Rect, pads::Buttons, bool, String)> {
 }
 
 /// Onde os botões começam: abaixo da linha de estado e dos sticks.
-const LIVE_CHIPS: f32 = 62.0 + 2.0 * 46.0 + 32.0;
+const LIVE_CHIPS: f32 = 62.0 + 2.0 * 44.0 + 32.0;
 
 /// Altura do cartão do teste ao vivo com largura `w`: cresce com os botões e eixos do controle.
 fn live_h(p: &Pad, w: f32) -> f32 {
@@ -1095,29 +1120,29 @@ fn draw_results(ui: &mut Ui, r: &Results, b: Rect) {
     let col = (b.w - 12.0) / 3.0;
     for k in 0..2 {
         let x = b.x + k as f32 * (col + 6.0);
-        ui.label(rect(x, b.y, col, 20.0), if k == 0 { "Stick esquerdo" } else { "Stick direito" }, TEXT);
+        ui.c.text_fit(rect(x, b.y, col, 20.0), if k == 0 { "Stick esquerdo" } else { "Stick direito" }, 12.5, TEXT, Align::Left, Weight::Semibold);
         let mut rows: Vec<(&str, String, bool)> = vec![];
         match r.rest[k] {
             Some((drift, noise)) => {
-                rows.push(("Desvio parado", pct(drift), drift > 0.08));
+                rows.push(("Desvio", pct(drift), drift > 0.08));
                 rows.push(("Tremida", pct(noise), noise > 0.02));
             }
-            None => rows.push(("Em repouso", "—".into(), false)),
+            None => rows.push(("Repouso", "—".into(), false)),
         }
         match r.outer[k] {
             Some((cover, reach, round)) => {
                 rows.push(("Alcance", pct(reach), reach < 0.9));
-                rows.push(("Fora do círculo", pct(round), false));
-                rows.push(("Voltas cobertas", pct(cover), cover < 0.9));
+                rows.push(("Fora círculo", pct(round), false));
+                rows.push(("Voltas", pct(cover), cover < 0.9));
             }
-            None => rows.push(("Gire mais para medir", String::new(), true)),
+            None => rows.push(("Gire mais", String::new(), true)),
         }
         rows_draw(ui, x, b.y + 24.0, col, &rows);
     }
     let x = b.x + 2.0 * (col + 6.0);
-    ui.label(rect(x, b.y, col, 20.0), "Gatilhos", TEXT);
+    ui.c.text_fit(rect(x, b.y, col, 20.0), "Gatilhos", 12.5, TEXT, Align::Left, Weight::Semibold);
     let mut rows = vec![];
-    for (k, name) in ["Esquerdo", "Direito"].into_iter().enumerate() {
+    for (k, name) in ["Esq.", "Dir."].into_iter().enumerate() {
         match r.trig[k] {
             Some((start, end, noise)) => {
                 rows.push((name, format!("{} → {}", pct(start), pct(end)), start > 0.05 || end < 0.95));
@@ -1132,16 +1157,15 @@ fn draw_results(ui: &mut Ui, r: &Results, b: Rect) {
 fn rows_draw(ui: &mut Ui, x: f32, y: f32, w: f32, rows: &[(&str, String, bool)]) {
     for (n, (label, value, warn)) in rows.iter().enumerate() {
         let ry = y + n as f32 * 22.0;
-        let vw = 110.0f32.min(w * 0.5);
-        ui.c.text_fit(rect(x, ry, w - vw - 4.0, 20.0), label, 12.0, if *warn && value.is_empty() { WARN } else { MUTED }, Align::Left, Weight::Regular);
-        ui.c.text_raw(rect(x + w - vw, ry, vw, 20.0), value, 12.0, if *warn { WARN } else { TEXT }, Align::Right, Weight::Semibold);
+        let vw = 88.0f32.min(w * 0.52);
+        ui.c.text_fit(rect(x, ry, (w - vw - 4.0).max(20.0), 20.0), label, 11.5, if *warn && value.is_empty() { WARN } else { MUTED }, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(x + w - vw, ry, vw, 20.0), value, 11.5, if *warn { WARN } else { TEXT }, Align::Right, Weight::Semibold);
     }
 }
 
-/// Texto para colar num relatório: controles, conexão, taxa, bateria, conflitos.
 /// Mapeamento: liga e desliga, perfil ativo, parada de emergência e o tempo interno.
 fn mapping(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
-    let r = rect(at.x, at.y, at.w, 228.0);
+    let r = rect(at.x, at.y, at.w, 224.0);
     let active = app.cfg.pad_map || app.cfg.pad_xbox;
     if active && !remap::stopped() {
         ui.card_on(r);
@@ -1164,13 +1188,13 @@ fn mapping(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     };
     ui.c.text_fit(rect(r.x + 16.0, r.y + 42.0, r.w - 32.0, 20.0), &state.0, 13.0, state.1, Align::Left, Weight::Semibold);
     let ny = 68.0;
-    ui.c.text_wrap(rect(r.x + 16.0, r.y + ny, r.w - 32.0, 72.0), "Para parar tudo sem teclado, segure Guia (ou PS) + Select + Start por 2 segundos. A mesma combinação liga de novo.", 12.0, TEXT2, Weight::Regular);
+    ui.c.text_wrap(rect(r.x + 16.0, r.y + ny, r.w - 32.0, 68.0), "Para parar tudo sem teclado, segure Guia (ou PS) + Select + Start por 2 segundos. A mesma combinação liga de novo.", 12.0, TEXT2, Weight::Regular);
     if let Some((med, p99)) = remap::latency() {
         let t = crate::i18n::tr("Tempo interno: {} µs na mediana, {} µs no p99").replacen("{}", &med.to_string(), 1).replacen("{}", &p99.to_string(), 1);
-        ui.c.text_fit(rect(r.x + 16.0, r.y + ny + 80.0, r.w - 32.0, 20.0), &t, 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(r.x + 16.0, r.y + ny + 76.0, r.w - 32.0, 20.0), &t, 12.0, MUTED, Align::Left, Weight::Regular);
     }
-    let check = rect(r.x + 10.0, r.y + ny + 108.0, r.w - 20.0, 36.0);
-    if ui.switch("pad-desktop", check, "Modo Desktop fora dos jogos", &mut app.cfg.pad_desktop) {
+    let check = rect(r.x + 16.0, r.y + ny + 106.0, r.w - 32.0, 34.0);
+    if ui.switch_right("pad-desktop", check, "Modo Desktop fora dos jogos", &mut app.cfg.pad_desktop) {
         app.cfg.save();
         app.apply_pads();
     }
@@ -1182,7 +1206,7 @@ fn mapping(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
 fn dsx(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     let note = crate::i18n::tr("Mods de jogos feitos para o DSX mudam a luz e os gatilhos do DualSense. Só aceita mensagens deste PC. O que o mod pedir fica até ele soltar, até desligar aqui ou até fechar o Prisma.");
     let nh = crate::ui::gfx::measure(&note, 12.0, Weight::Regular, Some(at.w - 32.0)).1.ceil();
-    let r = rect(at.x, at.y, at.w, 90.0 + nh);
+    let r = rect(at.x, at.y, at.w, 92.0 + nh);
     if app.cfg.dsx_udp {
         ui.card_on(r);
     } else {
@@ -1192,11 +1216,11 @@ fn dsx(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     let dbw = (measure(db_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
     ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 40.0 - dbw).max(60.0), 22.0), "Mods do DSX");
     ui.badge(r.right() - 16.0 - dbw, r.y + 11.0, 21.0, db_lbl, db_col);
-    if ui.switch("pad-dsx", rect(r.x + 10.0, r.y + 38.0, r.w - 20.0, 36.0), "Aceitar mods pela porta UDP 6969", &mut app.cfg.dsx_udp) {
+    if ui.switch_right("pad-dsx", rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, 34.0), "Aceitar mods pela porta UDP 6969", &mut app.cfg.dsx_udp) {
         app.cfg.save();
         app.apply_pads();
     }
-    ui.c.text_wrap(rect(r.x + 16.0, r.y + 78.0, r.w - 32.0, nh), &note, 12.0, TEXT2, Weight::Regular);
+    ui.c.text_wrap(rect(r.x + 16.0, r.y + 80.0, r.w - 32.0, nh), &note, 12.0, TEXT2, Weight::Regular);
     r.bottom() + 12.0
 }
 
@@ -1236,7 +1260,7 @@ fn bridge(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
         note = format!("{note} ({})", crate::i18n::tr(e));
     }
     let nh = crate::ui::gfx::measure(&note, 12.0, Weight::Regular, Some(at.w - 32.0)).1.ceil();
-    let r = rect(at.x, at.y, at.w, 182.0 + nh);
+    let r = rect(at.x, at.y, at.w, 184.0 + nh);
     let xb_on = app.cfg.pad_xbox && stage == xbridge::Stage::Ready;
     if xb_on {
         ui.card_on(r);
@@ -1256,17 +1280,17 @@ fn bridge(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     }
     ui.c.text_wrap(rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, nh), &note, 12.0, TEXT2, Weight::Regular);
     let y = r.y + 46.0 + nh;
-    if ui.switch("pad-xbox-merge", rect(r.x + 10.0, y, r.w - 20.0, 36.0), "Juntar todos os controles num Xbox só", &mut app.cfg.pad_xbox_merge) {
+    if ui.switch_right("pad-xbox-merge", rect(r.x + 16.0, y, r.w - 32.0, 34.0), "Juntar todos os controles num Xbox só", &mut app.cfg.pad_xbox_merge) {
         app.cfg.save();
         app.apply_pads();
     }
-    ui.tip(rect(r.x + 10.0, y, r.w - 20.0, 36.0), "Os botões de todos valem juntos; em cada stick e gatilho vale o mais apertado. A vibração do jogo vai a todos.");
+    ui.tip(rect(r.x + 16.0, y, r.w - 32.0, 34.0), "Os botões de todos valem juntos; em cada stick e gatilho vale o mais apertado. A vibração do jogo vai a todos.");
     let my = y + 42.0;
-    let lw = (r.w - 32.0 - 216.0).clamp(80.0, 136.0);
+    let lw = (r.w - 32.0 - 200.0).clamp(80.0, 132.0);
     ui.c.text_fit(rect(r.x + 16.0, my, lw, 34.0), &crate::i18n::tr("Controle virtual"), 12.0, TEXT2, Align::Left, Weight::Regular);
     let mut mode = usize::from(app.cfg.pad_xbox_game_only);
     let mopts = [crate::i18n::tr("Sempre conectado").into_owned(), crate::i18n::tr("Só quando houver um jogo").into_owned()];
-    if ui.select("pad-xbox-mode", rect(r.x + 24.0 + lw, my, r.w - 40.0 - lw, 34.0), &mopts, &mut mode) {
+    if ui.select("pad-xbox-mode", rect(r.x + 24.0 + lw, my, (r.w - 40.0 - lw).max(96.0), 34.0), &mopts, &mut mode) {
         app.cfg.pad_xbox_game_only = mode == 1;
         app.cfg.save();
         app.apply_pads();
@@ -1278,13 +1302,13 @@ fn bridge(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     let busy = stage.busy();
     let installed = !matches!(stage, xbridge::Stage::Absent);
     if !installed {
-        if ui.button("xb-install", b1, "Instalar a ponte", true) && !busy {
+        if ui.button_tone("xb-install", b1, "Instalar a ponte", ACCENT, !busy) {
             ui.ask("xb-install", "Instalar a ponte do controle Xbox?", CONSENT);
         }
-    } else if ui.button("xb-check", b1, "Verificar de novo", false) && !busy {
+    } else if ui.button_ex("xb-check", b1, "Verificar de novo", false, !busy) {
         xbridge::recheck();
     }
-    if installed && ui.button("xb-remove", b2, "Remover a ponte", false) && !busy {
+    if installed && ui.button_tone("xb-remove", b2, "Remover a ponte", REC, !busy) {
         ui.ask("xb-remove", "Remover a ponte?", "Sai o VIIPER, o início automático dele e, se veio com ele, o driver usbip-win2. O Windows pede permissão de administrador.");
     }
     if ui.answered("xb-install") {
@@ -1303,49 +1327,62 @@ fn bridge(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     r.bottom() + 12.0
 }
 
-/// Radial do Prisma: as 8 ações, de cima no sentido do relógio.
+/// Radial do Prisma: as 8 ou 16 ações, de cima no sentido do relógio.
 fn radial(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     use crate::sys::radial::{sub, EMPTY, GROUP, PROFILES};
     const DIRS: [&str; 8] = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"];
     let two = app.cfg.pad_radial_two;
-    // Cada lugar de 4 opções ganha 4 linhas, uma por direção do direcional.
     let n = if two { 16 } else { 8 };
     let groups = app.cfg.pad_radial[..n].iter().filter(|&&a| a == GROUP).count();
-    let r = rect(at.x, at.y, at.w, if two { 512.0 } else { 504.0 } + (n + 4 * groups) as f32 * 42.0);
+    let two_cols = at.w >= 720.0;
+    let head_opts_h = if two_cols { 244.0 } else { 430.0 };
+    let slot_extra = if two { 56.0 } else { 32.0 };
+    let r = rect(at.x, at.y, at.w, 68.0 + head_opts_h + slot_extra + (n as f32 * 50.0) + (groups as f32 * 4.0 * 40.0) + 16.0);
     ui.card(r);
-    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Radial do Prisma");
-    ui.c.text_wrap(rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, 36.0), "O stick direito aponta. O radial fica aberto até Confirmar disparar ou Voltar fechar.", 12.0, TEXT2, Weight::Regular);
     let tr = |s: &str| crate::i18n::tr(s).into_owned();
+    let badge_lbl = if two { tr("16 lugares (2 círculos)") } else { tr("8 lugares") };
+    let badge_w = (measure_raw(&badge_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 40.0 - badge_w).max(120.0), 22.0), "Radial do Prisma");
+    ui.badge_raw(r.right() - 16.0 - badge_w, r.y + 11.0, 21.0, &badge_lbl, ACCENT);
+    ui.c.text_fit(rect(r.x + 16.0, r.y + 38.0, r.w - 32.0, 20.0), &tr("O stick direito aponta. O radial fica aberto até Confirmar disparar ou Voltar fechar."), 12.5, MUTED, Align::Left, Weight::Regular);
+
     let mut changed = false;
-    let row = |i: usize| (rect(r.x + 16.0, r.y + 80.0 + i as f32 * 42.0, 108.0, 34.0), rect(r.x + 128.0, r.y + 80.0 + i as f32 * 42.0, r.w - 144.0, 34.0));
-    let (l, c) = row(0);
-    ui.c.text_fit(l, &tr("Botão"), 12.0, TEXT2, Align::Left, Weight::Regular);
+    let opt_y = r.y + 68.0;
+    let col_w = if two_cols { (r.w - 48.0) / 2.0 } else { r.w - 32.0 };
+    let left_x = r.x + 16.0;
+    let (right_x, right_y) = if two_cols { (r.x + 32.0 + col_w, opt_y) } else { (left_x, opt_y + 218.0) };
+
+    let lrow = |i: usize| (rect(left_x, opt_y + i as f32 * 42.0, 108.0, 34.0), rect(left_x + 114.0, opt_y + i as f32 * 42.0, (col_w - 114.0).max(110.0), 34.0));
+    let (l, c) = lrow(0);
+    ui.c.text_fit(l, &tr("Botão"), 12.5, TEXT2, Align::Left, Weight::Regular);
     let mut b = app.cfg.pad_radial_btn.min(2) as usize;
     if ui.select("pad-radial-btn", c, &[tr("Nenhum"), "Select".into(), tr("Guia")], &mut b) {
         app.cfg.pad_radial_btn = b as u8;
         changed = true;
     }
-    ui.tip(rect(l.x, l.y, r.w - 32.0, 34.0), "Vale com o controle como teclado e mouse ligado. Nos jogos (perfil Base) o Select fica só com o jogo; o Guia abre em qualquer perfil. Também dá para ligar qualquer botão de um perfil a Radial do Prisma.");
-    let (l, c) = row(1);
-    ui.c.text_fit(l, &tr("Abrir com"), 12.0, TEXT2, Align::Left, Weight::Regular);
+    ui.tip(rect(l.x, l.y, col_w, 34.0), "Vale com o controle como teclado e mouse ligado. Nos jogos (perfil Base) o Select fica só com o jogo; o Guia abre em qualquer perfil. Também dá para ligar qualquer botão de um perfil a Radial do Prisma.");
+
+    let (l, c) = lrow(1);
+    ui.c.text_fit(l, &tr("Abrir com"), 12.5, TEXT2, Align::Left, Weight::Regular);
     let mut t = app.cfg.pad_radial_tap as usize;
     if ui.select("pad-radial-tap", c, &[tr("Segurar"), tr("Toque")], &mut t) {
         app.cfg.pad_radial_tap = t == 1;
         changed = true;
     }
-    ui.tip(rect(l.x, l.y, r.w - 32.0, 34.0), "O outro jeito faz a função normal do botão.");
-    let (l, _) = row(2);
-    ui.c.text_fit(rect(l.x, l.y, r.w - 172.0, 34.0), &tr("Segurar por"), 12.0, TEXT2, Align::Left, Weight::Regular);
-    if ui.stepper("pad-radial-ms", rect(r.right() - 140.0, l.y, 124.0, 34.0), &mut app.cfg.pad_radial_ms, (200, 2000), 50, "ms") {
+    ui.tip(rect(l.x, l.y, col_w, 34.0), "O outro jeito faz a função normal do botão.");
+
+    let (l, _) = lrow(2);
+    ui.c.text_fit(rect(l.x, l.y, (col_w - 132.0).max(80.0), 34.0), &tr("Segurar por"), 12.5, TEXT2, Align::Left, Weight::Regular);
+    if ui.stepper("pad-radial-ms", rect(left_x + col_w - 124.0, l.y, 124.0, 34.0), &mut app.cfg.pad_radial_ms, (200, 2000), 50, "ms") {
         changed = true;
     }
-    // Confirmar e Voltar: escolher no outro o botão de um troca os dois.
+
     let f = pads::list().get(app.pads.sel).map_or(Family::Xbox, |p| p.family);
     let gstyle = pads::list().get(app.pads.sel).map_or(crate::ui::glyph::Style::Xbox, |p| crate::ui::glyph::Style::of(p.family, p.vid));
     let btns: Vec<String> = crate::sys::radial::PICK_BUTTONS.iter().map(|&b| super::pad_profiles::button_label(f, b)).collect();
     for (i, key, label) in [(3, "pad-radial-ok", "Confirmar"), (4, "pad-radial-back", "Voltar")] {
-        let (l, c) = row(i);
-        ui.c.text_fit(l, &tr(label), 12.0, TEXT2, Align::Left, Weight::Regular);
+        let (l, c) = lrow(i);
+        ui.c.text_fit(l, &tr(label), 12.5, TEXT2, Align::Left, Weight::Regular);
         let (mine, other) = if i == 3 { (app.cfg.pad_radial_ok, app.cfg.pad_radial_back) } else { (app.cfg.pad_radial_back, app.cfg.pad_radial_ok) };
         let mut v = mine.min(5) as usize;
         if ui.select_pad(key, c, &btns, &crate::sys::radial::PICK_BUTTONS, gstyle, &mut v) && v as u8 != mine {
@@ -1354,15 +1391,17 @@ fn radial(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
             changed = true;
         }
     }
-    ui.tip(rect(r.x + 16.0, r.y + 206.0, r.w - 32.0, 76.0), "O radial fica aberto até Confirmar disparar o lugar escolhido ou Voltar fechar sem escolher.");
-    let check = rect(r.x + 10.0, r.y + 290.0, r.w - 20.0, 36.0);
-    if ui.switch("pad-radial-keep", check, "A escolha fica com o stick no centro", &mut app.cfg.pad_radial_keep) {
+
+    // Coluna direita das opções: switches pílula + escolha do stick.
+    let check = rect(right_x, right_y, col_w, 34.0);
+    if ui.switch_right("pad-radial-keep", check, "A escolha fica com o stick no centro", &mut app.cfg.pad_radial_keep) {
         changed = true;
     }
     ui.tip(check, "Soltar o stick não desfaz a escolha: o último lugar apontado continua marcado até apontar outro.");
-    let check = rect(r.x + 10.0, r.y + 330.0, r.w - 20.0, 36.0);
+
+    let check = rect(right_x, right_y + 40.0, col_w, 34.0);
     let mut guide = app.cfg.pad_guide;
-    if ui.switch("pad-guide", check, "O Prisma cuida do botão Guia", &mut guide) {
+    if ui.switch_right("pad-guide", check, "O Prisma cuida do botão Guia", &mut guide) {
         if guide {
             app.cfg.pad_gamebar_prev = crate::sys::radial::gamebar_take();
         } else {
@@ -1373,77 +1412,79 @@ fn radial(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
         changed = true;
     }
     ui.tip(check, "A Xbox Game Bar deixa de abrir pelo botão Guia do controle, e o Prisma faz a função normal dele (Win + G). Desligar devolve a opção da Game Bar como estava.");
-    ui.c.text_wrap(rect(r.x + 16.0, r.y + 368.0, r.w - 32.0, 46.0), "Com o Steam aberto, desligue nele a opção do botão Guia.", 12.0, MUTED, Weight::Regular);
-    let check = rect(r.x + 10.0, r.y + 414.0, r.w - 20.0, 36.0);
-    if ui.switch("pad-radial-two", check, "Dois círculos (16 lugares)", &mut app.cfg.pad_radial_two) {
+
+    let check = rect(right_x, right_y + 80.0, col_w, 34.0);
+    if ui.switch_right("pad-radial-two", check, "Dois círculos (16 lugares)", &mut app.cfg.pad_radial_two) {
         app.cfg.pad_radial_keep |= app.cfg.pad_radial_two && app.cfg.pad_radial[8..16].iter().any(|&a| a == GROUP || a == PROFILES);
         changed = true;
     }
     ui.tip(check, "Um círculo em cada stick, com 8 lugares cada. O stick que apontar por último escolhe.");
-    // Nada, e todas as ações menos o próprio radial, com as combinações de som.
-    let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX) as u8;
-    let mut ids: Vec<u8> = std::iter::once(EMPTY).chain(remap::prisma_actions().filter(|&a| a != remap::RADIAL)).chain((0..sounds).map(|n| remap::SOUND + n)).collect();
-    super::pad_profiles::sort_actions(&mut ids[1..]);
-    let names: Vec<String> = ids.iter().map(|&a| if a == EMPTY { crate::i18n::tr("Nada").into_owned() } else { super::pad_profiles::action_choice(a) }).collect();
-    // Nos lugares (não nas 4 opções), também a troca de perfil.
-    // Logo depois de "Nada", para não sumir no fim da lista das ações.
-    let top_ids: Vec<u8> = [EMPTY, PROFILES].into_iter().chain(ids[1..].iter().copied()).collect();
-    let top_names: Vec<String> = [names[0].clone(), tr("Trocar perfil")].into_iter().chain(names[1..].iter().cloned()).collect();
-    // Lugares 0 a 7 no stick direito; com dois círculos, 8 a 15 no esquerdo.
-    // Um círculo: escolher o stick que aponta; dois: um título para cada stick.
+
     if !two {
-        let (l, c) = row(9);
-        ui.c.text_fit(l, &tr("Stick"), 12.0, TEXT2, Align::Left, Weight::Regular);
+        let sy = right_y + 124.0;
+        ui.c.text_fit(rect(right_x, sy, 92.0, 34.0), &tr("Stick"), 12.5, TEXT2, Align::Left, Weight::Regular);
         let mut s = app.cfg.pad_radial_left as usize;
-        if ui.select("pad-radial-left", c, &[tr("Direito"), tr("Esquerdo")], &mut s) {
+        if ui.select("pad-radial-left", rect(right_x + 98.0, sy, (col_w - 98.0).max(110.0), 34.0), &[tr("Direito"), tr("Esquerdo")], &mut s) {
             app.cfg.pad_radial_left = s == 1;
-            // Lugares de 4 opções passam para o stick esquerdo: a escolha fica com ele solto.
             app.cfg.pad_radial_keep |= s == 1 && app.cfg.pad_radial[..8].iter().any(|&a| a == GROUP || a == PROFILES);
             changed = true;
         }
     }
-    let mut y = r.y + if two { 456.0 } else { 478.0 };
+    ui.c.text_wrap(rect(right_x, right_y + 168.0, col_w, 38.0), "Com o Steam aberto, desligue nele a opção do botão Guia.", 11.5, MUTED, Weight::Regular);
+
+    // Ações disponíveis.
+    let sounds = app.cfg.snd_keys.len().min(crate::app::SND_KEYS_MAX) as u8;
+    let mut ids: Vec<u8> = std::iter::once(EMPTY).chain(remap::prisma_actions().filter(|&a| a != remap::RADIAL)).chain((0..sounds).map(|n| remap::SOUND + n)).collect();
+    super::pad_profiles::sort_actions(&mut ids[1..]);
+    let names: Vec<String> = ids.iter().map(|&a| if a == EMPTY { crate::i18n::tr("Nada").into_owned() } else { super::pad_profiles::action_choice(a) }).collect();
+    let top_ids: Vec<u8> = [EMPTY, PROFILES].into_iter().chain(ids[1..].iter().copied()).collect();
+    let top_names: Vec<String> = [names[0].clone(), tr("Trocar perfil")].into_iter().chain(names[1..].iter().cloned()).collect();
+
+    let mut y = opt_y + head_opts_h;
+    ui.c.line(r.x + 16.0, y, r.right() - 16.0, y, LINE, 1.0);
+    y += 12.0;
     for i in 0..n {
         if two && i % 8 == 0 {
-            ui.c.text_fit(rect(r.x + 16.0, y, r.w - 32.0, 20.0), &tr(if i == 0 { "Stick direito" } else { "Stick esquerdo" }), 12.0, MUTED, Align::Left, Weight::Semibold);
-            y += 22.0;
-        } else if i == 0 {
-            y += 22.0;
+            ui.c.text_fit(rect(r.x + 16.0, y, r.w - 32.0, 20.0), &tr(if i == 0 { "Stick direito" } else { "Stick esquerdo" }), 12.5, ACCENT, Align::Left, Weight::Semibold);
+            y += 24.0;
         }
-        // Uma escolha por linha: em duas colunas os nomes das ações não cabiam.
-        let cx = r.x + 16.0;
-        ui.c.text_raw(rect(cx, y, 22.0, 34.0), DIRS[i % 8], 16.0, MUTED, Align::Left, Weight::Semibold);
         let was = app.cfg.pad_radial[i];
-        // Caixa que liga as 4 opções do direcional neste lugar.
-        let gw = 136.0_f32.min((r.w - 80.0) * 0.4);
-        let sw = r.w - 56.0 - gw - 8.0;
-        changed |= slot_select(ui, app, &top_ids, &top_names, i, rect(cx + 24.0, y, sw, 34.0));
-        let gr = rect(cx + 24.0 + sw + 8.0, y, gw, 34.0);
+        let is_group = was == GROUP;
+        let slot_h = if is_group { 44.0 + 4.0 * 40.0 + 4.0 } else { 44.0 };
+        let sub_r = rect(r.x + 14.0, y, r.w - 28.0, slot_h);
+        ui.c.round(sub_r, 9.0, BG.lerp(CARD, 0.55));
+        ui.c.round_line(sub_r, 9.0, if is_group { ACCENT.alpha(0.32) } else { LINE }, 1.0);
+        let cx = sub_r.x + 10.0;
+        let ry = sub_r.y + 5.0;
+        ui.c.text_raw(rect(cx, ry, 24.0, 34.0), DIRS[i % 8], 16.0, ACCENT, Align::Center, Weight::Semibold);
+        let gw = 138.0_f32.min((sub_r.w - 90.0) * 0.34);
+        let sw = (sub_r.w - 54.0 - gw - 10.0).max(120.0);
+        changed |= slot_select(ui, app, &top_ids, &top_names, i, rect(cx + 28.0, ry, sw, 34.0));
+        let gr = rect(cx + 28.0 + sw + 10.0, ry, gw, 34.0);
         let mut g = was == GROUP;
-        if ui.check(&format!("pad-radial-g{i}"), gr, "4 opções", &mut g) {
+        if ui.switch(&format!("pad-radial-g{i}"), gr, "4 opções", &mut g) {
             app.cfg.pad_radial[i] = if g { GROUP } else { EMPTY };
             changed = true;
         }
         ui.tip(gr, "O direcional escolhe uma de quatro ações dentro deste lugar. Ligado, o lugar deixa de ter ação própria.");
-        // Ficou de 4 opções num lugar do stick esquerdo: a escolha precisa ficar com o stick solto,
-        // senão o polegar não chega ao direcional.
         if was != app.cfg.pad_radial[i] && matches!(app.cfg.pad_radial[i], GROUP | PROFILES) && (i >= 8 || app.cfg.pad_radial_left) {
             app.cfg.pad_radial_keep = true;
         }
-        y += 42.0;
         if app.cfg.pad_radial[i] == GROUP {
+            let mut sy = ry + 40.0;
             for (d, arrow) in ["↑", "→", "↓", "←"].into_iter().enumerate() {
-                ui.c.text_raw(rect(cx + 24.0, y, 22.0, 34.0), arrow, 14.0, MUTED, Align::Left, Weight::Semibold);
-                changed |= slot_select(ui, app, &ids, &names, sub(i, d), rect(cx + 48.0, y, r.w - 80.0, 34.0));
-                y += 42.0;
+                ui.c.text_raw(rect(cx + 28.0, sy, 22.0, 34.0), arrow, 14.0, MUTED, Align::Center, Weight::Semibold);
+                changed |= slot_select(ui, app, &ids, &names, sub(i, d), rect(cx + 52.0, sy, (sub_r.w - 72.0).max(120.0), 34.0));
+                sy += 40.0;
             }
         }
+        y = sub_r.bottom() + 6.0;
     }
     if changed {
         app.cfg.save();
         app.apply_pads();
     }
-    r.bottom() + 12.0
+    y + 12.0
 }
 
 /// Cartão do teclado do Prisma: um stick só ou os dois, e em qual deles ficam as letras.
@@ -1453,24 +1494,24 @@ fn keyboard(ui: &mut Ui, app: &mut App, at: Rect) -> f32 {
     let r = rect(at.x, at.y, at.w, 166.0 + if repeat { 42.0 } else { 0.0 } + if two { 42.0 } else { 0.0 });
     ui.card(r);
     ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Teclado do Prisma");
-    let check = rect(r.x + 10.0, r.y + 44.0, r.w - 20.0, 36.0);
-    let mut changed = ui.switch("pad-osk-two", check, "Usar os dois sticks", &mut app.cfg.pad_osk_two);
+    let check = rect(r.x + 16.0, r.y + 42.0, r.w - 32.0, 34.0);
+    let mut changed = ui.switch_right("pad-osk-two", check, "Usar os dois sticks", &mut app.cfg.pad_osk_two);
     ui.tip(check, "Um círculo para as letras e outro para os números e símbolos. No stick esquerdo, A, B, X e Y digitam; no direito, o direcional digita, e com ele solto o direcional são as setas.");
-    let dodge = rect(r.x + 10.0, r.y + 80.0, r.w - 20.0, 36.0);
-    changed |= ui.switch("pad-osk-dodge", dodge, "Fugir do cursor", &mut app.cfg.pad_osk_dodge);
+    let dodge = rect(r.x + 16.0, r.y + 78.0, r.w - 32.0, 34.0);
+    changed |= ui.switch_right("pad-osk-dodge", dodge, "Fugir do cursor", &mut app.cfg.pad_osk_dodge);
     ui.tip(dodge, "Quando o cursor de texto fica atrás do teclado, ele sobe para o alto da tela, e desce de novo quando o cursor sai dali.");
-    let rep = rect(r.x + 10.0, r.y + 116.0, r.w - 20.0, 36.0);
-    changed |= ui.switch("pad-osk-repeat", rep, "Repetir ao segurar", &mut app.cfg.pad_osk_repeat);
+    let rep = rect(r.x + 16.0, r.y + 114.0, r.w - 32.0, 34.0);
+    changed |= ui.switch_right("pad-osk-repeat", rep, "Repetir ao segurar", &mut app.cfg.pad_osk_repeat);
     ui.tip(rep, "Segurar qualquer botão repete a tecla, como num teclado, depois da espera. Desligado, só apagar e as setas repetem.");
-    let mut y = r.y + 160.0;
+    let mut y = r.y + 158.0;
     if repeat {
-        let l = rect(r.x + 16.0, y, r.w - 172.0, 34.0);
+        let l = rect(r.x + 16.0, y, (r.w - 172.0).max(80.0), 34.0);
         ui.c.text_fit(l, &crate::i18n::tr("Espera para repetir"), 12.0, TEXT2, Align::Left, Weight::Regular);
         changed |= ui.stepper("pad-osk-repeat-ms", rect(r.right() - 140.0, y, 124.0, 34.0), &mut app.cfg.pad_osk_repeat_ms, (200, 2000), 50, "ms");
         y += 42.0;
     }
     if two {
-        let (l, c) = (rect(r.x + 16.0, y, 108.0, 34.0), rect(r.x + 128.0, y, r.w - 144.0, 34.0));
+        let (l, c) = (rect(r.x + 16.0, y, 108.0, 34.0), rect(r.x + 128.0, y, (r.w - 144.0).max(96.0), 34.0));
         ui.c.text_fit(l, &crate::i18n::tr("Letras no stick"), 12.0, TEXT2, Align::Left, Weight::Regular);
         let mut s = app.cfg.pad_osk_letters_right as usize;
         if ui.select("pad-osk-letters", c, &[crate::i18n::tr("Esquerdo").into_owned(), crate::i18n::tr("Direito").into_owned()], &mut s) {
@@ -1496,7 +1537,7 @@ fn slot_select(ui: &mut Ui, app: &mut App, ids: &[u8], names: &[String], i: usiz
     if cur == GROUP {
         ui.c.round(at, 8.0, CARD2);
         ui.c.round_line(at, 8.0, BORDER, 1.0);
-        ui.c.text_fit(rect(at.x + 10.0, at.y, at.w - 20.0, at.h), &tr("4 opções no direcional"), 14.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(at.x + 10.0, at.y, at.w - 20.0, at.h), &tr("4 opções no direcional"), 13.5, MUTED, Align::Left, Weight::Regular);
         return false;
     }
     let mut opts = names.to_vec();

@@ -14,8 +14,13 @@ use crate::sys::{audio, eq, eqapo};
 const MAX_BANDS: usize = 10;
 /// Altura do desenho: ±15 dB.
 const DB: f64 = 15.0;
-const KINDS: [(Kind, &str); 5] =
-    [(Kind::Peak, "Pico"), (Kind::LowShelf, "Grave (prateleira)"), (Kind::HighShelf, "Agudo (prateleira)"), (Kind::LowPass, "Passa-baixa"), (Kind::HighPass, "Passa-alta")];
+const KINDS: [(Kind, &str); 5] = [
+    (Kind::Peak, "Pico"),
+    (Kind::LowShelf, "Grave (prateleira)"),
+    (Kind::HighShelf, "Agudo (prateleira)"),
+    (Kind::LowPass, "Passa-baixa"),
+    (Kind::HighPass, "Passa-alta"),
+];
 const GRAPHIC: [usize; 3] = [10, 15, 31];
 
 #[derive(Default)]
@@ -68,7 +73,11 @@ pub fn imported(app: &mut App, file: &str, p: Profile, skipped: usize) {
 pub fn job_done(app: &mut App, ok: bool) {
     app.eq.busy = false;
     app.eq.apo = None;
-    app.toast.info(if ok { "Pronto: o som do Windows reiniciou com o equalizador" } else { "O equalizador não mudou (permissão recusada ou erro; veja eq\\instalar.log)" });
+    app.toast.info(if ok {
+        "Pronto: o som do Windows reiniciou com o equalizador"
+    } else {
+        "O equalizador não mudou (permissão recusada ou erro; veja eq\\instalar.log)"
+    });
 }
 
 /// Liga o perfil `name` no aparelho `g`, como escolher na página (para os atalhos de aparelho).
@@ -80,7 +89,7 @@ pub fn set_profile(app: &mut App, g: &str, name: &str) -> Result<(), String> {
     }
     app.eq = st;
     let p = eq::load(g, name).ok_or_else(|| format!("perfil não encontrado: {name}"))?;
-    app.cfg.eq_devs.retain(|(d, _)| d != g);
+    app.cfg.eq_devs.retain(|(d, _)| *d != g);
     app.cfg.eq_devs.push((g.to_string(), name.to_string()));
     app.cfg.save();
     app.eq.loaded = None; // a página lê de novo
@@ -184,6 +193,11 @@ fn group_of<'a>(p: &'a mut Profile, ch: &str) -> &'a mut Group {
     &mut p.groups[i]
 }
 
+fn fmt_db(v: f64) -> String {
+    let s = format!("{v:+.1} dB");
+    s.replace('.', crate::i18n::comma())
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut st = std::mem::take(&mut app.eq);
     draw_in(ui, app, &mut st, a);
@@ -193,8 +207,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     let outputs = audio::devices(false);
     if outputs.is_empty() {
-        ui.card(rect(a.x, a.y, a.w, 80.0));
-        ui.label(rect(a.x + 16.0, a.y + 30.0, a.w - 32.0, 20.0), "Nenhum aparelho de saída ligado.", MUTED);
+        ui.card(rect(a.x, a.y, a.w, 84.0));
+        ui.label(rect(a.x + 16.0, a.y + 32.0, a.w - 32.0, 20.0), "Nenhum aparelho de saída ligado.", MUTED);
         return;
     }
     if !outputs.iter().any(|d| d.id == st.dev) {
@@ -221,17 +235,27 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     let (_, registered, active, needs_refresh) = st.apo.unwrap_or((now, false, false, false));
     let rate = if out.rate > 0 { out.rate as f64 } else { 48_000.0 };
     let names: Vec<&'static str> = prisma_eq::channel_names(out.mask, out.channels.max(2) as usize).into_iter().filter(|n| !n.is_empty()).collect();
+    let spatial = !out.spatial.is_empty();
+    let warn_state = spatial || (registered && needs_refresh);
+    let editable = !st.name.is_empty();
 
     let prev_scroll = ui.scroll_y_of("eq-scroll");
     let mut wheel_used = false;
-    ui.begin_scroll("eq-scroll", a, st.body_h);
+    let scroll_r = rect(a.x, a.y, a.w - 10.0, a.h);
+    ui.begin_scroll("eq-scroll", scroll_r, st.body_h);
+    let rw = scroll_r.w - 2.0;
     let mut y = a.y;
 
-    // Aparelho e perfil.
-    let c = rect(a.x, y, a.w, 102.0);
+    // 1) Aparelho de saída + formato + perfil.
+    let half = (rw - 48.0) / 2.0;
+    let prof_btns: [&str; 5] = ["Duplicar", "Renomear", "Importar…", "Exportar…", "Apagar"];
+    let prof_btn_ws: Vec<f32> = prof_btns.iter().map(|s| (measure(s, 13.0, Weight::Regular, None).0 + 18.0).max(60.0)).collect();
+    let inline_btns = prof_btn_ws.iter().sum::<f32>() + 4.0 * 6.0 <= half;
+    let top_card_h = if inline_btns && st.naming.is_none() { 112.0 } else { 104.0 };
+    let c = rect(a.x, y, rw, top_card_h);
     ui.card(c);
-    let half = (c.w - 48.0) / 2.0;
-    ui.label(rect(c.x + 16.0, c.y + 10.0, half, 18.0), "Aparelho de saída", TEXT2);
+
+    ui.c.text_fit(rect(c.x + 16.0, c.y + 10.0, half, 18.0), "Aparelho de saída", 12.5, TEXT2, Align::Left, Weight::Regular);
     let dev_names: Vec<String> = outputs.iter().map(|d| d.name.clone()).collect();
     let mut di = outputs.iter().position(|d| d.id == st.dev).unwrap_or(0);
     let dev_r = rect(c.x + 16.0, c.y + 32.0, half, 36.0);
@@ -243,24 +267,28 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         n => tr("{} canais").replace("{}", &n.to_string()),
     };
     let eq_st_lbl = if active { format!("EQ · {}", tr("Ativo")) } else { format!("EQ · {}", tr("Desligado")) };
-    let eq_st_w = ui.badge_raw(c.x + 16.0, c.y + 73.0, 21.0, &eq_st_lbl, if active { OK } else { MUTED });
-    let fmt = format!("{} kHz · {ch}", out.rate / 1000);
-    ui.c.text_fit_raw(rect(c.x + 24.0 + eq_st_w, c.y + 74.0, (half - eq_st_w - 8.0).max(40.0), 19.0), &fmt, 12.0, TEXT2, Align::Left, Weight::Regular);
+    let eq_st_w = ui.badge_dot_raw(c.x + 16.0, c.y + 75.0, 22.0, &eq_st_lbl, if active { OK } else { MUTED });
+    let fmt = format!("{} kHz · {ch}", (out.rate / 1000).max(1));
+    let fmt_w = (measure_raw(&fmt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if c.x + 16.0 + eq_st_w + 8.0 + fmt_w <= c.x + 16.0 + half {
+        ui.badge_raw(c.x + 16.0 + eq_st_w + 8.0, c.y + 75.0, 22.0, &fmt, ACCENT);
+    } else {
+        ui.c.text_fit_raw(rect(c.x + 24.0 + eq_st_w, c.y + 76.0, (half - eq_st_w - 8.0).max(40.0), 20.0), &fmt, 12.0, TEXT2, Align::Left, Weight::Regular);
+    }
 
     let px = c.x + 32.0 + half;
-    ui.label(rect(px, c.y + 10.0, half, 18.0), "Perfil do aparelho", TEXT2);
-    let more_r = rect(c.right() - 16.0 - 96.0, c.y + 32.0, 96.0, 36.0);
-    let prof_r = rect(px, c.y + 32.0, more_r.x - px - 8.0, 36.0);
+    ui.c.text_fit(rect(px, c.y + 10.0, half, 18.0), "Perfil do aparelho", 12.5, TEXT2, Align::Left, Weight::Regular);
     let mut new_naming = None;
     if let Some((mode, mut text)) = st.naming.take() {
-        ui.search("eq-name", rect(px, c.y + 32.0, half - 200.0, 36.0), &mut text, "Nome do perfil");
+        let btn_w = 92.0f32.min((half * 0.25).max(74.0));
+        ui.search("eq-name", rect(px, c.y + 32.0, (half - 2.0 * btn_w - 12.0).max(90.0), 36.0), &mut text, "Nome do perfil");
         let name = eq::clean_name(&text);
         let taken = st.list.iter().any(|n| n.eq_ignore_ascii_case(&name) && !(mode == 0 && *n == st.name));
         if taken {
-            ui.c.text_fit(rect(px, c.y + 72.0, half, 18.0), &tr("Esse nome já existe"), 12.0, WARN, Align::Left, Weight::Regular);
+            ui.c.text_fit(rect(px, c.y + 74.0, half, 18.0), &tr("Esse nome já existe"), 12.0, WARN, Align::Left, Weight::Regular);
         }
-        let ok_r = rect(c.right() - 16.0 - 196.0, c.y + 32.0, 96.0, 36.0);
-        let mut done = ui.button("eq-name-no", rect(c.right() - 16.0 - 96.0, c.y + 32.0, 96.0, 36.0), "Cancelar", false);
+        let ok_r = rect(c.right() - 16.0 - 2.0 * btn_w - 6.0, c.y + 32.0, btn_w, 36.0);
+        let mut done = ui.button("eq-name-no", rect(c.right() - 16.0 - btn_w, c.y + 32.0, btn_w, 36.0), "Cancelar", false);
         if ui.button_ex("eq-name-ok", ok_r, if mode == 0 { "Renomear" } else { "Criar" }, true, !name.is_empty() && !taken) {
             let r = match mode {
                 0 => eq::rename(&g, &st.name, &name).map(|_| {
@@ -295,6 +323,11 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         opts.push(tr("Plano (desligado)").into_owned());
         opts.push(tr("+ Novo perfil…").into_owned());
         let mut pi = st.list.iter().position(|n| *n == st.name).unwrap_or(st.list.len());
+        let prof_r = if inline_btns {
+            rect(px, c.y + 32.0, half, 36.0)
+        } else {
+            rect(px, c.y + 32.0, (half - 104.0).max(110.0), 36.0)
+        };
         if ui.select("eq-prof", prof_r, &opts, &mut pi) {
             if st.save_at.is_some() {
                 flush(st, app);
@@ -307,22 +340,48 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
             }
         }
         let has = !st.name.is_empty();
-        if ui.button("eq-more", more_r, "Mais ▾", false) {
-            let t: Vec<String> = ["Renomear", "Duplicar", "Importar…", "Exportar…", "Apagar"].iter().map(|s| tr(s).into_owned()).collect();
-            let on = [has, has, true, has, has];
-            let items: Vec<(&str, bool)> = t.iter().map(String::as_str).zip(on).collect();
-            ui.menu("eq-more-menu", &items);
-        }
-        match ui.menu_pick("eq-more-menu") {
-            Some(0) => new_naming = Some((0, st.name.clone())),
-            Some(1) => new_naming = Some((2, format!("{} 2", st.name))),
-            Some(2) => app.eq_file(false),
-            Some(3) => {
+        if inline_btns {
+            let mut bx = px;
+            let by = c.y + 74.0;
+            if ui.button_ex("eq-btn-dup", rect(bx, by, prof_btn_ws[0], 28.0), prof_btns[0], false, has) {
+                new_naming = Some((2, format!("{} 2", st.name)));
+            }
+            bx += prof_btn_ws[0] + 6.0;
+            if ui.button_ex("eq-btn-ren", rect(bx, by, prof_btn_ws[1], 28.0), prof_btns[1], false, has) {
+                new_naming = Some((0, st.name.clone()));
+            }
+            bx += prof_btn_ws[1] + 6.0;
+            if ui.button("eq-btn-imp", rect(bx, by, prof_btn_ws[2], 28.0), prof_btns[2], false) {
+                app.eq_file(false);
+            }
+            bx += prof_btn_ws[2] + 6.0;
+            if ui.button_ex("eq-btn-exp", rect(bx, by, prof_btn_ws[3], 28.0), prof_btns[3], false, has) {
                 flush(st, app);
                 app.eq_file(true);
             }
-            Some(4) => ui.ask("eq-del", &tr("Apagar o perfil {}?").replace("{}", &st.name), &tr("O aparelho volta ao plano. O arquivo do perfil sai do disco.")),
-            _ => {}
+            bx += prof_btn_ws[3] + 6.0;
+            if ui.button_tone("eq-btn-del", rect(bx, by, prof_btn_ws[4], 28.0), prof_btns[4], REC, has) {
+                ui.ask("eq-del", &tr("Apagar o perfil {}?").replace("{}", &st.name), &tr("O aparelho volta ao plano. O arquivo do perfil sai do disco."));
+            }
+        } else {
+            let more_r = rect(c.right() - 16.0 - 96.0, c.y + 32.0, 96.0, 36.0);
+            if ui.button("eq-more", more_r, "Mais ▾", false) {
+                let t: Vec<String> = ["Renomear", "Duplicar", "Importar…", "Exportar…", "Apagar"].iter().map(|s| tr(s).into_owned()).collect();
+                let on = [has, has, true, has, has];
+                let items: Vec<(&str, bool)> = t.iter().map(String::as_str).zip(on).collect();
+                ui.menu("eq-more-menu", &items);
+            }
+            match ui.menu_pick("eq-more-menu") {
+                Some(0) => new_naming = Some((0, st.name.clone())),
+                Some(1) => new_naming = Some((2, format!("{} 2", st.name))),
+                Some(2) => app.eq_file(false),
+                Some(3) => {
+                    flush(st, app);
+                    app.eq_file(true);
+                }
+                Some(4) => ui.ask("eq-del", &tr("Apagar o perfil {}?").replace("{}", &st.name), &tr("O aparelho volta ao plano. O arquivo do perfil sai do disco.")),
+                _ => {}
+            }
         }
         if ui.answered("eq-del") {
             let _ = eq::remove(&g, &st.name);
@@ -335,7 +394,7 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         }
     }
     st.naming = new_naming;
-    // Por último, para a lista abrir por cima do resto.
+    // Por último no cartão, para a lista abrir por cima do resto.
     if ui.select("eq-dev", dev_r, &dev_names, &mut di) {
         if st.save_at.is_some() {
             flush(st, app);
@@ -344,23 +403,11 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     }
     y = c.bottom() + 12.0;
 
-    // Motor.
-    let m = rect(a.x, y, a.w, 86.0);
-    let spatial = !out.spatial.is_empty();
-    let warn_state = spatial || (registered && needs_refresh);
-    if active && !warn_state {
-        ui.card_hero(m);
-    } else {
-        ui.card(m);
-        if warn_state {
-            ui.c.round_line(m, 12.0, WARN.alpha(0.5), 1.0);
-        }
-    }
-    let bw = 180.0;
-    let b1 = rect(m.right() - 16.0 - bw, m.y + 25.0, bw, 36.0);
-    let b0 = rect(b1.x - 8.0 - bw, b1.y, bw, 36.0);
-    let m_tw = measure("Motor do equalizador", 15.0, Weight::Semibold, None).0;
-    ui.title(rect(m.x + 16.0, m.y + 11.0, (m_tw + 6.0).min((b0.x - m.x - 24.0).max(80.0)), 22.0), "Motor do equalizador");
+    // 2) Motor do equalizador (APO) + banner de conflito de Som Espacial / atualização.
+    let btn_w = 172.0f32.min((rw * 0.22).max(138.0));
+    let has_b0 = registered;
+    let btns_total = btn_w + if has_b0 { btn_w + 8.0 } else { 0.0 };
+    let motor_text_w = (rw - 48.0 - btns_total).max(200.0);
     let (badge_txt, badge_col) = if st.busy {
         (tr("Atualizar").into_owned(), ACCENT)
     } else if spatial {
@@ -374,31 +421,74 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     } else {
         (tr("Não instalado").into_owned(), MUTED)
     };
+    let status_body = if st.busy {
+        tr("Esperando o Windows…").into_owned()
+    } else if active {
+        tr("Ligado neste aparelho. O som de todos os programas passa pelo perfil do aparelho.").into_owned()
+    } else if registered {
+        tr("Instalado, mas desligado neste aparelho.").into_owned()
+    } else {
+        tr("Não instalado. Os perfis podem ser montados agora; o som só muda com o motor ligado.").into_owned()
+    };
+    let banner_info = if spatial {
+        Some((
+            tr("Conflito com Som Espacial").into_owned(),
+            tr("Com {} ligado, o Windows não passa o som deste aparelho pelo equalizador. Desligue o som espacial dele para usar.").replace("{}", &out.spatial),
+        ))
+    } else if registered && needs_refresh {
+        Some((
+            tr("Atualização do motor disponível").into_owned(),
+            tr("O motor do equalizador foi atualizado nesta versão do Prisma e precisa atualizar no Windows.").into_owned(),
+        ))
+    } else {
+        None
+    };
+    let banner_h = banner_info.as_ref().map_or(0.0, |(t, b)| Ui::banner_h(rw - 32.0, t, b));
+    let body_th = if banner_info.is_none() {
+        measure(&status_body, 12.0, Weight::Regular, Some(motor_text_w)).1.ceil().max(18.0)
+    } else {
+        0.0
+    };
+    let mh = if banner_info.is_some() {
+        56.0 + banner_h + 14.0
+    } else {
+        (42.0 + body_th + 14.0).max(76.0)
+    };
+    let m = rect(a.x, y, rw, mh);
+    if active && !warn_state {
+        ui.card_hero(m);
+    } else {
+        ui.card(m);
+        if warn_state {
+            ui.c.round_line(m, 12.0, WARN.alpha(0.45), 1.0);
+        }
+    }
+    let b1 = rect(m.right() - 16.0 - btn_w, m.y + 12.0, btn_w, 34.0);
+    let b0 = rect(b1.x - 8.0 - btn_w, b1.y, btn_w, 34.0);
+    let m_tw = measure("Motor do equalizador", 15.0, Weight::Semibold, None).0;
+    let title_limit = (if has_b0 { b0.x } else { b1.x } - m.x - 24.0).max(100.0);
+    ui.title(rect(m.x + 16.0, m.y + 14.0, (m_tw + 6.0).min(title_limit), 22.0), "Motor do equalizador");
     let mbw = (measure_raw(&badge_txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
     let mbx = m.x + 16.0 + m_tw + 10.0;
-    if mbx + mbw <= b0.x - 10.0 {
-        ui.badge_raw(mbx, m.y + 11.0, 21.0, &badge_txt, badge_col);
+    if mbx + mbw <= (if has_b0 { b0.x } else { b1.x }) - 10.0 {
+        ui.badge_raw(mbx, m.y + 14.0, 21.0, &badge_txt, badge_col);
     }
-    let (text, color) = if st.busy {
-        (tr("Esperando o Windows…").into_owned(), MUTED)
-    } else if spatial {
-        (tr("Com {} ligado, o Windows não passa o som deste aparelho pelo equalizador. Desligue o som espacial dele para usar.").replace("{}", &out.spatial), WARN)
-    } else if registered && needs_refresh {
-        (tr("O motor do equalizador foi atualizado nesta versão do Prisma e precisa atualizar no Windows.").into_owned(), WARN)
-    } else if active {
-        (tr("Ligado neste aparelho. O som de todos os programas passa pelo perfil do aparelho.").into_owned(), TEXT2)
-    } else if registered {
-        (tr("Instalado, mas desligado neste aparelho.").into_owned(), TEXT2)
+    if let Some((bt, bb)) = &banner_info {
+        ui.banner(rect(m.x + 16.0, m.y + 52.0, m.w - 32.0, banner_h), bt, bb, WARN);
     } else {
-        (tr("Não instalado. Os perfis podem ser montados agora; o som só muda com o motor ligado.").into_owned(), TEXT2)
-    };
-    ui.c.text_wrap(rect(m.x + 16.0, m.y + 39.0, m.w - 48.0 - 2.0 * (bw + 8.0), 40.0), &text, 12.0, color, Weight::Regular);
+        ui.c.text_wrap(rect(m.x + 16.0, m.y + 42.0, motor_text_w, body_th + 4.0), &status_body, 12.0, if st.busy { MUTED } else { TEXT2 }, Weight::Regular);
+    }
+    let motor_uses_prism = (!active && !spatial) || (registered && needs_refresh);
     if active {
         if ui.button_ex("eq-apo-off", b1, "Desligar aqui", false, !st.busy) {
             st.pending = format!("remove:{g}");
-            ui.ask("eq-apo", &tr("Desligar o equalizador neste aparelho?"), &tr("O Windows vai pedir administrador. A configuração original do aparelho volta e o som do Windows reinicia (alguns segundos de silêncio)."));
+            ui.ask(
+                "eq-apo",
+                &tr("Desligar o equalizador neste aparelho?"),
+                &tr("O Windows vai pedir administrador. A configuração original do aparelho volta e o som do Windows reinicia (alguns segundos de silêncio)."),
+            );
         }
-    } else if ui.button_ex("eq-apo-on", b1, if registered { "Ligar aqui" } else { "Ligar o equalizador…" }, true, !st.busy && !spatial) {
+    } else if ui.button_prism("eq-apo-on", b1, if registered { "Ligar aqui" } else { "Ligar o equalizador…" }, !st.busy && !spatial) {
         st.pending = format!("install:{g}");
         ui.ask(
             "eq-apo",
@@ -407,13 +497,26 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         );
     }
     if registered && needs_refresh {
-        if ui.button_ex("eq-apo-upd", b0, "Atualizar motor…", true, !st.busy) {
+        let upd_hit = if !active && !spatial {
+            ui.button_tone("eq-apo-upd", b0, "Atualizar motor…", WARN, !st.busy)
+        } else {
+            ui.button_prism("eq-apo-upd", b0, "Atualizar motor…", !st.busy)
+        };
+        if upd_hit {
             st.pending = "refresh".into();
-            ui.ask("eq-apo", &tr("Atualizar o motor do equalizador?"), &tr("O Windows vai pedir administrador. O motor será atualizado e o som do Windows reinicia (alguns segundos de silêncio)."));
+            ui.ask(
+                "eq-apo",
+                &tr("Atualizar o motor do equalizador?"),
+                &tr("O Windows vai pedir administrador. O motor será atualizado e o som do Windows reinicia (alguns segundos de silêncio)."),
+            );
         }
     } else if registered && ui.button_ex("eq-apo-rm", b0, "Remover de todos", false, !st.busy) {
         st.pending = "remove".into();
-        ui.ask("eq-apo", &tr("Remover o equalizador de todos os aparelhos?"), &tr("O Windows vai pedir administrador. Cada aparelho volta à configuração original, o motor sai do Windows e o som reinicia. Os perfis ficam guardados."));
+        ui.ask(
+            "eq-apo",
+            &tr("Remover o equalizador de todos os aparelhos?"),
+            &tr("O Windows vai pedir administrador. Cada aparelho volta à configuração original, o motor sai do Windows e o som reinicia. Os perfis ficam guardados."),
+        );
     }
     if ui.answered("eq-apo") {
         st.busy = true;
@@ -426,57 +529,80 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     }
     y = m.bottom() + 12.0;
 
-    // Curva.
-    let editable = !st.name.is_empty();
-    let table_h = if st.graphic { 52.0 } else { 40.0 + 40.0 * st.prof.filters.len() as f32 + 48.0 };
-    let k = rect(a.x, y, a.w, 48.0 + 260.0 + 12.0 + 96.0 + table_h);
+    // 3) Curva Direct2D 20 Hz–20 kHz + controles + bandas.
+    let seg_w = Ui::segment_width(&["Paramétrico", "Gráfico"]);
+    let eq_tw = measure("Equalizador", 15.0, Weight::Semibold, None).0;
+    let cmp_w = (measure("Comparar sem EQ", 13.5, Weight::Semibold, None).0 + 24.0).max(144.0);
+    let ch_w = 148.0;
+    let header_two_rows = (16.0 + eq_tw + 14.0 + seg_w + 16.0 + ch_w + 8.0 + cmp_w + 16.0) > rw;
+    let curve_head_h = if header_two_rows { 86.0 } else { 52.0 };
+
+    let channel = if st.channel == 0 || st.channel > names.len() { "" } else { names[st.channel - 1] };
+    let peak = (0..=60).map(|i| st.prof.response_db(channel, 20.0 * 1000f64.powf(i as f64 / 60.0), rate)).fold(f64::MIN, f64::max);
+    let peak_warn_msg = if editable && peak > 0.5 {
+        Some(if st.prof.limiter {
+            (tr("Acima de 0 dB: o limitador segura os picos no volume cheio.").into_owned(), ACCENT)
+        } else {
+            (tr("Pode distorcer: baixe a pré-amplificação ou ligue o limitador.").into_owned(), WARN)
+        })
+    } else {
+        None
+    };
+    let peak_bh = peak_warn_msg.as_ref().map_or(0.0, |(msg, _)| Ui::banner_h(rw - 32.0, "", msg) + 10.0);
+
+    let pre_block_h = 84.0 + peak_bh;
+    let table_h = if st.graphic { 60.0 } else { 36.0 + 42.0 * st.prof.filters.len() as f32 + 52.0 };
+    let k = rect(a.x, y, rw, curve_head_h + 246.0 + 26.0 + pre_block_h + 14.0 + table_h);
     ui.card(k);
-    ui.title(rect(k.x + 16.0, k.y + 12.0, 140.0, 22.0), "Equalizador");
+    ui.title(rect(k.x + 16.0, k.y + 12.0, eq_tw + 8.0, 22.0), "Equalizador");
+
     let mut changed = false;
     let mut mode_idx = usize::from(st.graphic);
-    if ui.segment("eq-mode", k.x + 140.0, k.y + 8.0, 32.0, &["Paramétrico", "Gráfico"], &mut mode_idx) {
+    if ui.segment("eq-mode", k.x + 16.0 + eq_tw + 14.0, k.y + 8.0, 32.0, &["Paramétrico", "Gráfico"], &mut mode_idx) {
         st.graphic = mode_idx == 1;
         if st.graphic && editable && st.prof.graphic.is_empty() {
             st.prof.graphic = vec![0.0; 10];
             changed = true;
         }
     }
-    let cmp_r = rect(k.right() - 16.0 - 150.0, k.y + 8.0, 150.0, 32.0);
-    if ui.button_ex("eq-cmp", cmp_r, "Comparar sem EQ", st.compare, editable) {
+    let ctrl_y = if header_two_rows { k.y + 48.0 } else { k.y + 8.0 };
+    let cmp_r = rect(k.right() - 16.0 - cmp_w, ctrl_y, cmp_w, 32.0);
+    let cmp_hit = if st.compare {
+        ui.button_tone("eq-cmp", cmp_r, "Comparar sem EQ", WARN, editable)
+    } else {
+        ui.button_ex("eq-cmp", cmp_r, "Comparar sem EQ", false, editable)
+    };
+    if cmp_hit {
         st.compare = !st.compare;
         let _ = eq::set_device(&g, (!st.compare).then_some(&st.prof));
     }
     let mut ch_opts = vec![tr("Canal: todos").into_owned()];
     ch_opts.extend(names.iter().map(|n| tr("Canal: {}").replace("{}", n)));
     st.channel = st.channel.min(ch_opts.len() - 1);
-    let ch_r = rect(cmp_r.x - 8.0 - 150.0, k.y + 8.0, 150.0, 32.0);
+    let ch_r = rect(cmp_r.x - 8.0 - ch_w, ctrl_y, ch_w, 32.0);
     let channel = if st.channel == 0 { "" } else { names[st.channel - 1] };
 
-    let gr = rect(k.x + 56.0, k.y + 56.0, k.w - 80.0, 240.0);
-    let plot = rect(gr.x - 8.0, gr.y - 8.0, gr.w + 16.0, gr.h + 16.0);
+    // Gráfico 20 Hz–20 kHz (±15 dB) estritamente tonal (sem arco-íris).
+    let gr = rect(k.x + 56.0, k.y + curve_head_h + 6.0, k.w - 80.0, 222.0);
+    let plot = rect(gr.x - 8.0, gr.y - 8.0, gr.w + 16.0, gr.h + 26.0);
     ui.c.round(plot, 10.0, BG);
-    ui.c.round_grad_h(
-        plot,
-        10.0,
-        &[(0.0, ACCENT.alpha(0.05)), (1.0, ACCENT_DEEP.alpha(0.02))],
-    );
+    ui.c.round_grad_h(plot, 10.0, &[(0.0, ACCENT.alpha(0.05)), (1.0, ACCENT_DEEP.alpha(0.02))]);
     ui.c.round_line(plot, 10.0, BORDER, 1.0);
     for f in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
         let x = fx(gr, f);
-        ui.c.line(x, gr.y, x, gr.bottom(), LINE.alpha(0.8), 1.0);
+        ui.c.line(x, gr.y, x, gr.bottom(), LINE.alpha(0.75), 1.0);
         let t = if f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") };
         ui.c.text_raw(rect(x - 20.0, gr.bottom() + 4.0, 40.0, 14.0), &t, 11.0, MUTED, Align::Center, Weight::Regular);
     }
     for d in [-12.0, -6.0, 0.0, 6.0, 12.0] {
         let yy = dy(gr, d);
-        ui.c.line(gr.x, yy, gr.right(), yy, if d == 0.0 { BORDER2 } else { LINE.alpha(0.8) }, if d == 0.0 { 1.2 } else { 1.0 });
+        ui.c.line(gr.x, yy, gr.right(), yy, if d == 0.0 { BORDER2 } else { LINE.alpha(0.75) }, if d == 0.0 { 1.2 } else { 1.0 });
         ui.c.text_raw(rect(gr.x - 48.0, yy - 7.0, 36.0, 14.0), &format!("{d:+}"), 11.0, MUTED, Align::Right, Weight::Regular);
     }
-    // Curva do canal escolhido (com a pré-amplificação e o ganho do canal) e realce prismático.
     let steps = 160;
     let y0_db = dy(gr, 0.0);
     let step_w = gr.w / steps as f32 + 0.6;
-    let prism_at = |t: f32| {
+    let curve_col = |t: f32| {
         if st.compare {
             MUTED
         } else {
@@ -489,7 +615,7 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         let x = gr.x + gr.w * t;
         let d = st.prof.response_db(channel, freq_at(gr, x), rate).clamp(-DB, DB);
         let p = (x, dy(gr, d));
-        let col = prism_at(t);
+        let col = curve_col(t);
         if (p.1 - y0_db).abs() > 1.0 {
             ui.c.line(p.0, y0_db, p.0, p.1, col.alpha(0.11), step_w);
         }
@@ -499,10 +625,10 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         last = Some(p);
     }
     if !editable {
-        ui.c.text_wrap_center(rect(gr.x, gr.y + gr.h / 2.0 - 30.0, gr.w, 24.0), &tr("Plano: escolha ou crie um perfil para editar a curva."), 13.0, TEXT2, Weight::Regular);
+        ui.c.text_wrap_center(rect(gr.x, gr.y + gr.h / 2.0 - 26.0, gr.w, 28.0), &tr("Plano: escolha ou crie um perfil para editar a curva."), 13.0, TEXT2, Weight::Regular);
     }
 
-    // Pontos: arrastar muda frequência e ganho, a roda muda o Q, clique duplo cria uma banda.
+    // Pontos interativos.
     let mut on_point = false;
     if editable && st.graphic {
         if let Some((freqs, _)) = prisma_eq::graphic_freqs(st.prof.graphic.len()) {
@@ -516,13 +642,13 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
                     st.prof.graphic[i] = (db_at(gr, ui.s.my) * 2.0).round() / 2.0;
                     changed = true;
                 }
-                let bcol = prism_at(i as f32 / denom);
+                let bcol = curve_col(i as f32 / denom);
                 ui.c.line(x, y0_db, x, yy, bcol, if hover { 4.0 } else { 3.0 });
                 if hover {
                     ui.c.circle(x, yy, 9.0, bcol.alpha(0.24));
                 }
-                ui.c.circle(x, yy, 5.5, WHITE);
-                ui.c.circle_line(x, yy, 5.5, BG, 1.5);
+                ui.c.circle(x, yy, 5.2, WHITE);
+                ui.c.circle_line(x, yy, 5.2, BG, 1.5);
             }
         }
     } else if editable {
@@ -551,7 +677,7 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
                 changed = true;
             }
             let f = &st.prof.filters[i];
-            let pcol = if !f.on { MUTED } else { prism_at(((x - gr.x) / gr.w).clamp(0.0, 1.0)) };
+            let pcol = if !f.on { MUTED } else { curve_col(((x - gr.x) / gr.w).clamp(0.0, 1.0)) };
             if i == st.sel || hover {
                 ui.c.circle(x, yy, 11.0, pcol.alpha(0.24));
             }
@@ -564,7 +690,13 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
             let double = st.last_press.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400));
             st.last_press = Some(now);
             if double && st.prof.filters.len() < MAX_BANDS {
-                st.prof.filters.push(Filter { on: true, kind: Kind::Peak, freq: freq_at(gr, ui.s.mx).round(), gain_db: (db_at(gr, ui.s.my) * 10.0).round() / 10.0, q: 1.0 });
+                st.prof.filters.push(Filter {
+                    on: true,
+                    kind: Kind::Peak,
+                    freq: freq_at(gr, ui.s.mx).round(),
+                    gain_db: (db_at(gr, ui.s.my) * 10.0).round() / 10.0,
+                    q: 1.0,
+                });
                 st.sel = st.prof.filters.len() - 1;
                 st.last_press = None;
                 changed = true;
@@ -572,46 +704,82 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
         }
     }
 
-    // Ganho geral, proteção e limitador.
-    let gy = gr.bottom() + 28.0;
-    ui.label(rect(k.x + 16.0, gy, 160.0, 20.0), "Pré-amplificação (dB)", TEXT2);
-    if editable && num(ui, &mut st.bufs, "eq-pre", rect(k.x + 176.0, gy - 8.0, 80.0, 34.0), &mut st.prof.preamp_db, -DB, DB, 1) {
-        changed = true;
-    }
-    let mut v = ((st.prof.preamp_db + DB) / (2.0 * DB)) as f32;
-    if editable && ui.slider("eq-pre-s", rect(k.x + 272.0, gy - 6.0, 220.0, 30.0), &mut v) {
-        st.prof.preamp_db = ((v as f64 * 2.0 - 1.0) * DB * 2.0).round() / 2.0;
-        changed = true;
-    }
-    let mut lim = st.prof.limiter;
-    if editable && ui.switch("eq-lim", rect(k.x + 512.0, gy - 8.0, 220.0, 34.0), "Limitador", &mut lim) {
-        st.prof.limiter = lim;
-        changed = true;
-    }
-    let mut prot = st.prof.protect;
-    if editable && ui.switch("eq-prot", rect(k.x + 16.0, gy + 34.0, 488.0, 34.0), "Proteção: corta abaixo de 20 Hz e acima de 20 kHz", &mut prot) {
-        st.prof.protect = prot;
-        changed = true;
-    }
-    // Ganho acima de 0 dB sem o limitador estoura no volume cheio.
-    let peak = (0..=60).map(|i| st.prof.response_db(channel, 20.0 * 1000f64.powf(i as f64 / 60.0), rate)).fold(f64::MIN, f64::max);
-    if editable && peak > 0.5 {
-        let warn = if st.prof.limiter { tr("Acima de 0 dB: o limitador segura os picos no volume cheio.") } else { tr("Pode distorcer: baixe a pré-amplificação ou ligue o limitador.") };
-        ui.c.text_fit(rect(k.x + 512.0, gy + 34.0, k.w - 528.0, 34.0), &warn, 12.0, if st.prof.limiter { MUTED } else { WARN }, Align::Left, Weight::Regular);
+    // Pré-amplificação + switches pílula (Limitador e Proteção).
+    let mut gy = plot.bottom() + 14.0;
+    let col_w = (k.w - 48.0) / 2.0;
+    // Esquerda: pré-amp.
+    ui.c.text_fit(rect(k.x + 16.0, gy, col_w - 86.0, 20.0), "Pré-amplificação (dB)", 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_fit_raw(
+        rect(k.x + 16.0 + col_w - 82.0, gy, 82.0, 20.0),
+        &fmt_db(if editable { st.prof.preamp_db } else { 0.0 }),
+        13.0,
+        if editable { ACCENT } else { MUTED },
+        Align::Right,
+        Weight::Semibold,
+    );
+    let pre_num_r = rect(k.x + 16.0, gy + 28.0, 74.0, 32.0);
+    let pre_sld_r = rect(k.x + 100.0, gy + 30.0, (col_w - 84.0).max(80.0), 28.0);
+    if editable {
+        if num(ui, &mut st.bufs, "eq-pre", pre_num_r, &mut st.prof.preamp_db, -DB, DB, 1) {
+            changed = true;
+        }
+        let mut v = ((st.prof.preamp_db + DB) / (2.0 * DB)) as f32;
+        if ui.slider("eq-pre-s", pre_sld_r, &mut v) {
+            st.prof.preamp_db = ((v as f64 * 2.0 - 1.0) * DB * 2.0).round() / 2.0;
+            changed = true;
+        }
+    } else {
+        ui.c.round(pre_num_r, 8.0, SIDE);
+        ui.c.round_line(pre_num_r, 8.0, BORDER, 1.0);
+        ui.c.text_raw(pre_num_r, "0.0", 13.0, MUTED, Align::Center, Weight::Regular);
+        ui.c.round(rect(pre_sld_r.x, pre_sld_r.y + 11.0, pre_sld_r.w, 6.0), 3.0, LINE);
     }
 
-    // Bandas.
-    let ty = gy + 84.0;
+    // Direita: Limitador + Proteção (switches pílula).
+    let sx = k.x + 32.0 + col_w;
+    let mut lim = st.prof.limiter;
+    let mut prot = st.prof.protect;
+    if editable {
+        if ui.switch_right("eq-lim", rect(sx, gy + 2.0, col_w, 30.0), "Limitador", &mut lim) {
+            st.prof.limiter = lim;
+            changed = true;
+        }
+        if ui.switch_right("eq-prot", rect(sx, gy + 38.0, col_w, 30.0), "Proteção: corta abaixo de 20 Hz e acima de 20 kHz", &mut prot) {
+            st.prof.protect = prot;
+            changed = true;
+        }
+    } else {
+        ui.c.text_fit(rect(sx, gy + 2.0, col_w, 30.0), "Limitador", 13.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(sx, gy + 38.0, col_w, 30.0), "Proteção: corta abaixo de 20 Hz e acima de 20 kHz", 13.0, MUTED, Align::Left, Weight::Regular);
+    }
+    gy += 78.0;
+
+    if let Some((msg, col)) = &peak_warn_msg {
+        let bh = Ui::banner_h(k.w - 32.0, "", msg);
+        ui.banner(rect(k.x + 16.0, gy, k.w - 32.0, bh), "", msg, *col);
+        gy += bh + 10.0;
+    }
+
+    // Divisória e seção de bandas.
+    ui.c.line(k.x + 16.0, gy, k.right() - 16.0, gy, LINE, 1.0);
+    let ty = gy + 12.0;
     if st.graphic {
-        ui.label(rect(k.x + 16.0, ty + 8.0, 70.0, 20.0), "Bandas", TEXT2);
+        ui.c.text_fit(rect(k.x + 16.0, ty + 6.0, 64.0, 22.0), "Bandas", 13.0, TEXT2, Align::Left, Weight::Regular);
         let mut bi = GRAPHIC.iter().position(|n| *n == st.prof.graphic.len()).unwrap_or(0);
-        let opts: Vec<String> = GRAPHIC.iter().map(|n| n.to_string()).collect();
-        if ui.button_ex("eq-g-zero", rect(k.x + 196.0, ty, 96.0, 36.0), "Zerar", false, editable) {
+        let opts: Vec<String> = GRAPHIC.iter().map(|n| format!("{n} {}", tr("bandas"))).collect();
+        if ui.button_ex("eq-g-zero", rect(k.x + 218.0, ty, 92.0, 34.0), "Zerar", false, editable) {
             st.prof.graphic.iter_mut().for_each(|v| *v = 0.0);
             changed = true;
         }
-        if editable && ui.select("eq-g-n", rect(k.x + 88.0, ty, 96.0, 36.0), &opts, &mut bi) {
-            // Cada banda nova pega o ganho da antiga mais perto.
+        ui.c.text_fit(
+            rect(k.x + 322.0, ty, (k.w - 338.0).max(80.0), 34.0),
+            &tr("Arraste as barras na curva ou ajuste o ganho por banda."),
+            12.0,
+            MUTED,
+            Align::Left,
+            Weight::Regular,
+        );
+        if editable && ui.select("eq-g-n", rect(k.x + 84.0, ty, 124.0, 34.0), &opts, &mut bi) {
             let old = prisma_eq::graphic_freqs(st.prof.graphic.len()).map(|(f, _)| f.to_vec()).unwrap_or_default();
             let (new, _) = prisma_eq::graphic_freqs(GRAPHIC[bi]).unwrap_or((&[], 1.0));
             st.prof.graphic = new
@@ -621,56 +789,84 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
             changed = true;
         }
     } else {
-        let cols = [("Liga", 56.0), ("Tipo", 200.0), ("Frequência (Hz)", 140.0), ("Ganho (dB)", 120.0), ("Q", 100.0)];
+        // Colunas responsivas para 1100px..1600px.
+        let inner_w = k.w - 32.0;
+        let w_on = 50.0;
+        let w_del = 32.0;
+        let rem_w = (inner_w - w_on - w_del - 5.0 * 8.0).max(260.0);
+        let w_kind = (rem_w * 0.34).clamp(130.0, 210.0);
+        let w_freq = (rem_w * 0.24).clamp(90.0, 148.0);
+        let w_gain = (rem_w * 0.22).clamp(80.0, 128.0);
+        let w_q = (rem_w - w_kind - w_freq - w_gain).clamp(72.0, 112.0);
+        let cols = [("Liga", w_on), ("Tipo", w_kind), ("Frequência (Hz)", w_freq), ("Ganho (dB)", w_gain), ("Q", w_q)];
         let mut cx = k.x + 16.0;
-        for (t, w) in cols {
-            ui.label(rect(cx, ty, w, 18.0), t, MUTED);
-            cx += w + 8.0;
+        for (t, cw) in cols {
+            ui.c.text_fit(rect(cx, ty, cw, 18.0), t, 12.0, MUTED, Align::Left, Weight::Semibold);
+            cx += cw + 8.0;
         }
         let mut drop = None;
         let mut kind_sel = Vec::new();
         for i in 0..st.prof.filters.len() {
-            let ry = ty + 24.0 + i as f32 * 40.0;
-            let row_r = rect(k.x + 8.0, ry - 2.0, k.w - 16.0, 40.0);
+            let ry = ty + 24.0 + i as f32 * 42.0;
+            let row_r = rect(k.x + 12.0, ry - 2.0, k.w - 24.0, 40.0);
             if i == st.sel {
                 ui.c.round(row_r, 8.0, CARD2);
-                ui.c.round_line(row_r, 8.0, ACCENT.alpha(0.35), 1.0);
+                ui.c.round_line(row_r, 8.0, ACCENT.alpha(0.38), 1.0);
             } else if ui.is_hover(row_r) {
                 ui.c.round(row_r, 8.0, CARD2.alpha(0.65));
             }
+            if ui.s.pressed && ui.is_hover(row_r) {
+                st.sel = i;
+            }
             let f = &mut st.prof.filters[i];
-            let mut x = k.x + 16.0;
-            if ui.check(&format!("eq-on{i}"), rect(x, ry, 48.0, 36.0), "", &mut f.on) {
+            let mut rx = k.x + 16.0;
+            if ui.switch(&format!("eq-on{i}"), rect(rx, ry, w_on, 36.0), "", &mut f.on) {
                 changed = true;
             }
-            x += 64.0;
-            kind_sel.push((i, rect(x, ry, 200.0, 36.0)));
-            x += 208.0;
-            changed |= num(ui, &mut st.bufs, &format!("eq-f{i}"), rect(x, ry, 140.0, 36.0), &mut f.freq, 20.0, 20_000.0, 0);
-            x += 148.0;
+            rx += w_on + 8.0;
+            kind_sel.push((i, rect(rx, ry + 2.0, w_kind, 32.0)));
+            rx += w_kind + 8.0;
+            changed |= num(ui, &mut st.bufs, &format!("eq-f{i}"), rect(rx, ry + 2.0, w_freq, 32.0), &mut f.freq, 20.0, 20_000.0, 0);
+            rx += w_freq + 8.0;
             if has_gain(f.kind) {
-                changed |= num(ui, &mut st.bufs, &format!("eq-gn{i}"), rect(x, ry, 120.0, 36.0), &mut f.gain_db, -DB, DB, 1);
+                changed |= num(ui, &mut st.bufs, &format!("eq-gn{i}"), rect(rx, ry + 2.0, w_gain, 32.0), &mut f.gain_db, -DB, DB, 1);
+            } else {
+                ui.c.text_raw(rect(rx, ry + 2.0, w_gain, 32.0), "—", 13.0, MUTED, Align::Center, Weight::Regular);
             }
-            x += 128.0;
-            changed |= num(ui, &mut st.bufs, &format!("eq-q{i}"), rect(x, ry, 100.0, 36.0), &mut f.q, 0.1, 20.0, 2);
-            let b = rect(k.right() - 44.0, ry + 6.0, 24.0, 24.0);
-            if ui.is_hover(b) {
-                ui.c.round(b, 6.0, BORDER);
+            rx += w_gain + 8.0;
+            changed |= num(ui, &mut st.bufs, &format!("eq-q{i}"), rect(rx, ry + 2.0, w_q, 32.0), &mut f.q, 0.1, 20.0, 2);
+            let b = rect(row_r.right() - 30.0, ry + 6.0, 24.0, 24.0);
+            let xhov = ui.is_hover(b);
+            if xhov {
+                ui.c.round(b, 6.0, REC.alpha(0.18));
             }
-            ui.c.icon(b.x + 4.0, b.y + 4.0, 16.0, &[&[(6., 6.), (18., 18.)], &[(18., 6.), (6., 18.)]], MUTED);
+            ui.c.icon(b.x + 4.0, b.y + 4.0, 16.0, &[&[(6., 6.), (18., 18.)], &[(18., 6.), (6., 18.)]], if xhov { REC } else { MUTED });
             if ui.hit(&format!("eq-x{i}"), b) {
                 drop = Some(i);
             }
         }
-        let ay = ty + 24.0 + st.prof.filters.len() as f32 * 40.0 + 6.0;
+        let ay = ty + 24.0 + st.prof.filters.len() as f32 * 42.0 + 8.0;
         let can_add = editable && st.prof.filters.len() < MAX_BANDS;
-        if ui.button_ex("eq-add", rect(k.x + 16.0, ay, 150.0, 34.0), "Adicionar banda", false, can_add) {
+        let add_bw = (measure("Adicionar banda", 13.5, Weight::Semibold, None).0 + 26.0).max(146.0);
+        let add_hit = if !motor_uses_prism && can_add {
+            ui.button_prism("eq-add", rect(k.x + 16.0, ay, add_bw, 34.0), "Adicionar banda", true)
+        } else {
+            ui.button_ex("eq-add", rect(k.x + 16.0, ay, add_bw, 34.0), "Adicionar banda", false, can_add)
+        };
+        if add_hit {
             let f = st.prof.filters.last().map_or(1000.0, |f| (f.freq * 2.0).min(16_000.0));
             st.prof.filters.push(Filter { on: true, kind: Kind::Peak, freq: f, gain_db: 0.0, q: 1.0 });
             st.sel = st.prof.filters.len() - 1;
             changed = true;
         }
-        ui.c.text_fit(rect(k.x + 180.0, ay, k.w - 200.0, 34.0), &tr("Até 10 bandas. Clique duplo na curva também cria uma; a roda do mouse num ponto muda o Q."), 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(
+            rect(k.x + 28.0 + add_bw, ay, (k.w - 44.0 - add_bw).max(100.0), 34.0),
+            &tr("Até 10 bandas. Clique duplo na curva também cria uma; a roda do mouse num ponto muda o Q."),
+            12.0,
+            MUTED,
+            Align::Left,
+            Weight::Regular,
+        );
         let kinds: Vec<String> = KINDS.iter().map(|(_, n)| tr(n).into_owned()).collect();
         for (i, r) in kind_sel {
             let mut ki = KINDS.iter().position(|(kk, _)| *kk == st.prof.filters[i].kind).unwrap_or(0);
@@ -689,34 +885,57 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
     let _ = ui.select("eq-ch", ch_r, &ch_opts, &mut st.channel);
     y = k.bottom() + 12.0;
 
-    // Canais: ganho e atraso de cada caixa, quando o aparelho tem mais de duas.
+    // 4) Canais: ganho e atraso de cada caixa, quando o aparelho tem mais de duas (5.1 / 7.1).
     if names.len() > 2 {
         let rows = names.len().div_ceil(2);
-        let n = rect(a.x, y, a.w, 56.0 + rows as f32 * 44.0 + 44.0);
+        let n = rect(a.x, y, rw, 72.0 + rows as f32 * 48.0 + 12.0);
         ui.card(n);
         let ch_tw = measure("Canais", 15.0, Weight::Semibold, None).0;
+        let spk_lbl = "Alto-falantes do Windows";
+        let spk_w = (measure(spk_lbl, 13.0, Weight::Regular, None).0 + 24.0).max(180.0);
+        let spk_r = rect(n.right() - 16.0 - spk_w, n.y + 10.0, spk_w, 32.0);
         ui.title(rect(n.x + 16.0, n.y + 12.0, ch_tw + 8.0, 22.0), "Canais");
         let ch_tag = match names.len() {
             6 => "5.1".to_string(),
             8 => "7.1".to_string(),
             v => format!("{v} ch"),
         };
-        let cbw = ui.badge_raw(n.x + 16.0 + ch_tw + 10.0, n.y + 12.0, 21.0, &ch_tag, ACCENT);
-        let note_x = n.x + 16.0 + ch_tw + 10.0 + cbw + 10.0;
-        ui.c.text_fit(rect(note_x, n.y + 12.0, (n.right() - 16.0 - note_x).max(60.0), 22.0), &tr("Ganho em dB e atraso em ms (1 ms ≈ 34 cm), para alinhar as caixas da sala."), 12.0, MUTED, Align::Left, Weight::Regular);
-        let cw = (n.w - 48.0) / 2.0;
+        let _ = ui.badge_raw(n.x + 16.0 + ch_tw + 10.0, n.y + 12.0, 21.0, &ch_tag, ACCENT);
+        if ui.button("eq-spk", spk_r, spk_lbl, false) {
+            let _ = std::process::Command::new(crate::sys::system_tool("control")).arg("mmsys.cpl").spawn();
+        }
+        ui.c.text_fit(
+            rect(n.x + 16.0, n.y + 40.0, n.w - 32.0, 18.0),
+            &tr("Ganho em dB e atraso em ms (1 ms ≈ 34 cm), para alinhar as caixas da sala."),
+            12.0,
+            MUTED,
+            Align::Left,
+            Weight::Regular,
+        );
+        let cw = (n.w - 44.0) / 2.0;
         for (i, ch) in names.iter().enumerate() {
-            let cx = n.x + 16.0 + (i % 2) as f32 * (cw + 16.0);
-            let ry = n.y + 48.0 + (i / 2) as f32 * 44.0;
-            ui.c.text_raw(rect(cx, ry, 60.0, 36.0), ch, 14.0, TEXT, Align::Left, Weight::Semibold);
-            let (mut gain, mut delay) = st.prof.groups.iter().find(|gr| gr.channels.len() == 1 && gr.channels[0] == *ch).map_or((0.0, 0.0), |gr| (gr.gain_db, gr.delay_ms));
+            let cx = n.x + 16.0 + (i % 2) as f32 * (cw + 12.0);
+            let ry = n.y + 68.0 + (i / 2) as f32 * 48.0;
+            let cell = rect(cx, ry, cw, 40.0);
+            ui.c.round(cell, 8.0, BG.lerp(CARD, 0.55));
+            ui.c.round_line(cell, 8.0, LINE, 1.0);
+            ui.c.text_raw(rect(cell.x + 10.0, cell.y, 44.0, 40.0), ch, 13.5, TEXT, Align::Left, Weight::Semibold);
+            let (mut gain, mut delay) = st
+                .prof
+                .groups
+                .iter()
+                .find(|gr| gr.channels.len() == 1 && gr.channels[0] == *ch)
+                .map_or((0.0, 0.0), |gr| (gr.gain_db, gr.delay_ms));
             let gk = format!("eq-cg{ch}");
             let dk = format!("eq-cd{ch}");
+            let num_w = ((cw - 166.0) / 2.0).clamp(58.0, 86.0);
+            let gx = cell.x + 56.0;
+            ui.c.text_fit(rect(gx, cell.y, 44.0, 40.0), "Ganho", 12.0, MUTED, Align::Left, Weight::Regular);
+            let dx = gx + 46.0 + num_w + 10.0;
+            ui.c.text_fit(rect(dx, cell.y, 44.0, 40.0), "Atraso", 12.0, MUTED, Align::Left, Weight::Regular);
             if editable {
-                ui.c.text(rect(cx + 64.0, ry, 50.0, 36.0), "Ganho", 12.0, MUTED, Align::Left, Weight::Regular);
-                let g1 = num(ui, &mut st.bufs, &gk, rect(cx + 116.0, ry, 90.0, 36.0), &mut gain, -DB, DB, 1);
-                ui.c.text(rect(cx + 220.0, ry, 50.0, 36.0), "Atraso", 12.0, MUTED, Align::Left, Weight::Regular);
-                let d1 = num(ui, &mut st.bufs, &dk, rect(cx + 272.0, ry, 90.0, 36.0), &mut delay, 0.0, prisma_eq::MAX_DELAY_MS, 1);
+                let g1 = num(ui, &mut st.bufs, &gk, rect(gx + 46.0, cell.y + 5.0, num_w, 30.0), &mut gain, -DB, DB, 1);
+                let d1 = num(ui, &mut st.bufs, &dk, rect(dx + 46.0, cell.y + 5.0, num_w, 30.0), &mut delay, 0.0, prisma_eq::MAX_DELAY_MS, 1);
                 if g1 || d1 {
                     let gp = group_of(&mut st.prof, ch);
                     gp.gain_db = gain;
@@ -725,10 +944,10 @@ fn draw_in(ui: &mut Ui, app: &mut App, st: &mut State, a: Rect) {
                     st.prof.groups.retain(|gr| gr.gain_db != 0.0 || gr.delay_ms != 0.0 || !gr.filters.is_empty());
                     changed = true;
                 }
+            } else {
+                ui.c.text_raw(rect(gx + 46.0, cell.y, num_w, 40.0), &format!("{gain:.1}"), 12.5, MUTED, Align::Center, Weight::Regular);
+                ui.c.text_raw(rect(dx + 46.0, cell.y, num_w, 40.0), &format!("{delay:.1}"), 12.5, MUTED, Align::Center, Weight::Regular);
             }
-        }
-        if ui.button("eq-spk", rect(n.x + 16.0, n.bottom() - 48.0, 320.0, 34.0), "Abrir configuração de alto-falantes do Windows", false) {
-            let _ = std::process::Command::new(crate::sys::system_tool("control")).arg("mmsys.cpl").spawn();
         }
         y = n.bottom() + 12.0;
     }

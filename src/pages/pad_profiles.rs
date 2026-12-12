@@ -1,11 +1,19 @@
 //! Editor dos perfis do mapeamento (Fase 2b). Ocupa a coluna da direita da aba Controles.
 //! Cada mudança grava o arquivo do perfil na hora e o motor passa a usar a versão nova.
 
+use std::cell::RefCell;
+
 use super::*;
 use crate::config::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 use crate::sys::pads::{self, Family};
 use crate::sys::macros;
 use crate::sys::remap::{self, Batt, Bind, Light, Motion, Layer, Macro, Mode, Out, Profile, Step, Stick, Trig, When, Zone};
+
+thread_local! {
+    static PROF_SEARCH: RefCell<String> = const { RefCell::new(String::new()) };
+    static PROF_FILTER: RefCell<usize> = const { RefCell::new(0) };
+    static PROF_DETAIL_H: RefCell<f32> = const { RefCell::new(420.0) };
+}
 
 #[derive(Default)]
 pub struct Editor {
@@ -102,10 +110,11 @@ pub fn test_target(app: &mut App, what: &str) {
             }
             "macro" => {
                 ed.kind = 10;
-                app.pads.tab = 1;
+                app.pads.tab = 2;
             }
-            "settings" => app.pads.tab = 3,
-            "radial" => app.pads.tab = 2,
+            "profiles" => app.pads.tab = 1,
+            "settings" => app.pads.tab = 4,
+            "radial" => app.pads.tab = 3,
             // As duas janelas da barra de luz, para a foto de teste.
             "color" => ed.pick = Some((0, [210.0, 1.0, 1.0])),
             "battery" => ed.batt = true,
@@ -134,7 +143,7 @@ pub fn test_target(app: &mut App, what: &str) {
             "naming" => ed.naming = Some((1, "Corrida".into())),
             "shared" => ed.prof = 2,
             "text" => {
-                app.pads.tab = 1;
+                app.pads.tab = 2;
                 ed.kind = 11;
                 ed.tabbr = "vlw".into();
                 ed.ttext = "Valeu, até a próxima!".into();
@@ -931,14 +940,14 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
         }
         ed.tpl = 0;
     }
-    // O assistente do Acessível fica na aba Mapeamento.
-    if ed.tpl == acc_i {
+    // O assistente do Acessível fica na aba Mapeamento ou Perfis de jogos.
+    if ed.tpl == acc_i && app.pads.tab != 1 {
         app.pads.tab = 0;
     }
     // O programa do perfil aberto tem outros perfis: qual é o padrão dele e com qual ele abre.
     if p.games.iter().any(|g| list.iter().any(|o| o.name != p.name && o.games.contains(g))) {
         let mut main = p.main;
-        if ui.check("pp-main", at(4), "Padrão do programa", &mut main) {
+        if ui.switch("pp-main", at(4), "Padrão do programa", &mut main) {
             set_main(app, &p.name, main);
         }
         ui.tip(at(4), "O programa tem mais de um perfil: o padrão é o que abre com ele.");
@@ -1179,8 +1188,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     ui.c.line(x, y - 4.0, x + w, y - 4.0, LINE, 1.0);
     ui.title(rect(x, y + 4.0, w, 22.0), "Ligações");
     y += 32.0;
-    let srcs = [tr("Botões do controle"), tr("Teclado e mouse")];
-    ui.select("pp-src", rect(x, y, third, 34.0), &srcs, &mut ed.src);
+    let _ = ui.segment("pp-src", x, y, 32.0, &["Botões do controle", "Teclado e mouse"], &mut ed.src);
     y += 44.0;
     if keys_mode {
         let kinds: Vec<String> = KEY_SOURCES.iter().map(|s| tr(s.1)).collect();
@@ -1364,7 +1372,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     if keys_mode && !key_ok && used.len() > remap::KEY_SLOTS {
         ui.c.text_fit(rect(x, y + 40.0, w, 20.0), &tr("Um perfil usa até 17 teclas diferentes."), 12.0, WARN, Align::Left, Weight::Regular);
     }
-    if ui.button_ex("pp-add", rect(x + 2.0 * (third + 8.0), y, third, 34.0), "Adicionar", true, out.is_some() && (!keys_mode || key_ok)) {
+    if ui.button_prism("pp-add", rect(x + 2.0 * (third + 8.0), y, third, 34.0), "Adicionar", out.is_some() && (!keys_mode || key_ok)) {
         let out = match out {
             Some(Out::Profile(_)) => remap::intern(&mut p.strings, &others_p[ed.val]).map(Out::Profile),
             Some(Out::Run(_)) => remap::intern(&mut p.strings, if ed.kind == 12 { &ed.url } else { &ed.run }).map(Out::Run),
@@ -1476,9 +1484,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
         }
         y += 44.0;
         let cw = ((w - 16.0) / 3.0).floor();
-        changed |= ui.check("pp-gyro-ix", rect(x, y, cw, 34.0), "Inverter horizontal", &mut o.inv_x);
-        changed |= ui.check("pp-gyro-iy", rect(x + cw + 8.0, y, cw, 34.0), "Inverter vertical", &mut o.inv_y);
-        changed |= ui.check("pp-gyro-sm", rect(x + 2.0 * (cw + 8.0), y, cw, 34.0), "Suavizar tremor", &mut o.smooth);
+        changed |= ui.switch("pp-gyro-ix", rect(x, y, cw, 34.0), "Inverter horizontal", &mut o.inv_x);
+        changed |= ui.switch("pp-gyro-iy", rect(x + cw + 8.0, y, cw, 34.0), "Inverter vertical", &mut o.inv_y);
+        changed |= ui.switch("pp-gyro-sm", rect(x + 2.0 * (cw + 8.0), y, cw, 34.0), "Suavizar tremor", &mut o.smooth);
         y += 44.0;
     }
     // Touchpad desta camada: um dedo move o mouse, dois rolam.
@@ -1613,7 +1621,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
         ed.mac = p.macros.len() - 1;
         changed = true;
     }
-    if ui.button_ex("pp-mac-del", rect(x + 2.0 * (third + 8.0), y, third, 34.0), "Apagar macro", false, !ed.rec && !p.macros.is_empty()) {
+    if ui.button_tone("pp-mac-del", rect(x + 2.0 * (third + 8.0), y, third, 34.0), "Apagar macro", REC, !ed.rec && !p.macros.is_empty()) {
         remove_macro(&mut p, ed.mac);
         ed.mac = 0;
         changed = true;
@@ -1634,7 +1642,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
         ui.c.text_fit(rect(x, y, 2.0 * third + 8.0, 34.0), &tr("Gravar cria uma macro nova."), 12.0, MUTED, Align::Left, Weight::Regular);
     }
     // Sem macro escolhida, grava numa nova; Parar guarda onde a gravação começou.
-    if ui.button_ex("pp-mac-rec", rect(x + 2.0 * (third + 8.0), y, third, 34.0), if ed.rec { "Parar" } else { "Gravar" }, ed.rec, true) {
+    let rec_r = rect(x + 2.0 * (third + 8.0), y, third, 34.0);
+    let rec_hit = if ed.rec {
+        ui.button_tone("pp-mac-rec", rec_r, "Parar", REC, true)
+    } else {
+        ui.button_prism("pp-mac-rec", rec_r, "Gravar", true)
+    };
+    if rec_hit {
         rec_note = Some(if has && !ed.rec { Some((p.name.clone(), ed.mac)) } else { None });
     }
     y += 44.0;
@@ -1729,8 +1743,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
         ui.c.round(row_r, 8.0, if hov { CARD2 } else { BG.lerp(CARD, 0.55) });
         ui.c.round_line(row_r, 8.0, if hov { BORDER2 } else { LINE }, 1.0);
         let a = if t.abbr.is_empty() { tr("Sem abreviação") } else { t.abbr.clone() };
-        ui.c.text_fit(rect(x + 8.0, y, third - 8.0, 34.0), &a, 13.0, if t.abbr.is_empty() { MUTED } else { ACCENT }, Align::Left, if t.abbr.is_empty() { Weight::Regular } else { Weight::Semibold });
-        ui.c.text_fit(rect(x + third + 8.0, y, third, 34.0), &t.text, 13.0, TEXT, Align::Left, Weight::Regular);
+        let abw = (measure_raw(&a, 11.5, Weight::Semibold) + 18.0).min(third - 12.0).max(40.0);
+        let ab_col = if t.abbr.is_empty() { MUTED } else { ACCENT };
+        let ab_r = rect(x + 8.0, y + 6.0, abw, 22.0);
+        ui.c.round(ab_r, 11.0, ab_col.alpha(0.14));
+        ui.c.round_line(ab_r, 11.0, ab_col.alpha(0.36), 1.0);
+        ui.c.text_fit_raw(ab_r.inset_xy(6.0, 0.0), &a, 11.5, ab_col, Align::Center, Weight::Semibold);
+        let tx = x + 16.0 + abw;
+        let tw = (x + 2.0 * (third + 8.0) - tx - 10.0).max(60.0);
+        ui.c.text_fit(rect(tx, y, tw, 34.0), &t.text, 13.0, TEXT, Align::Left, Weight::Regular);
         if ui.button_ex(&format!("pp-trm{i}"), rect(x + 2.0 * (third + 8.0), y + 1.0, third - 4.0, 32.0), "Remover", false, true) {
             gone = Some(i);
         }
@@ -1887,6 +1908,641 @@ fn light_sheets(ui: &mut Ui, app: &mut App, p: &mut Profile) -> bool {
         ed.batt = false;
     }
     changed
+}
+
+fn fold_ascii(s: &str) -> String {
+    let mut v = Vec::new();
+    crate::sys::index::fold(s, &mut v);
+    String::from_utf8_lossy(&v).into_owned()
+}
+
+fn stick_summary(s: Option<Stick>) -> String {
+    match s {
+        None => tr("Igual à camada mãe"),
+        Some(Stick::Buttons) => tr("Direções como botões"),
+        Some(Stick::Mouse(v)) => format!("{} ({:.0} px/s)", tr("Mouse"), v),
+        Some(Stick::Scroll(v)) => format!("{} ({:.0} /s)", tr("Rolar"), v),
+        Some(Stick::Flick(v)) => format!("{} ({:.0} px)", tr("Flick stick"), v),
+    }
+}
+
+fn motion_summary(m: Option<Motion>, touch: bool) -> String {
+    match m {
+        None => tr("Igual à camada mãe"),
+        Some(Motion::Off) => tr("Passa ao jogo"),
+        Some(Motion::Mouse(v)) => format!("{} ({:.0} {})", tr("Mouse"), v, if touch { "px" } else { "px/°" }),
+        Some(Motion::Stick(0)) => tr("Stick esquerdo"),
+        Some(Motion::Stick(_)) => tr("Stick direito"),
+    }
+}
+
+fn light_summary(l: Option<Light>) -> String {
+    match l {
+        None => tr("Não mexer"),
+        Some(Light::Off) => tr("Desligada"),
+        Some(Light::Battery(_)) => tr("Pela bateria"),
+        Some(Light::Color(c)) => format!("{} (#{:02X}{:02X}{:02X})", tr("Cor"), c[0], c[1], c[2]),
+        Some(Light::Blink(c)) => format!("{} (#{:02X}{:02X}{:02X})", tr("Piscar"), c[0], c[1], c[2]),
+        Some(Light::Rainbow) => tr("Arco-íris"),
+    }
+}
+
+fn is_builtin(p: &Profile) -> bool {
+    p.name == remap::DESKTOP || p.name == remap::BASE
+}
+
+fn profile_matches(p: &Profile, filter: usize, q_folded: &str) -> bool {
+    match filter {
+        1 if is_builtin(p) || p.games.is_empty() => return false,
+        2 if !is_builtin(p) => return false,
+        3 if p.made_for != Family::DualSense => return false,
+        4 if p.made_for != Family::Xbox => return false,
+        _ => {}
+    }
+    if q_folded.is_empty() {
+        return true;
+    }
+    let hay = format!("{} {} {}", p.name, p.games.join(" "), remap::made_for_name(p.made_for));
+    fold_ascii(&hay).contains(q_folded)
+}
+
+/// Aba dedicada "Perfis de jogos": busca instantânea, filtros por pílula, assistente Acessível,
+/// lista mestre de perfis e painel de detalhes/associação com jogos e modelos.
+pub fn draw_profiles_tab(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str>) {
+    let list = remap::profiles();
+    if list.is_empty() {
+        return;
+    }
+    let Some(ed) = app.pads.edit.as_mut() else { return };
+    // Fila de importação: mesma segurança de confirmação por programa.
+    if let Some((imp, queue, refused, open)) = ed.import.as_mut() {
+        if *open && !ui.asking() {
+            let i = queue.remove(0);
+            if !ui.answered("pp-imp") {
+                refused.push(i);
+            }
+            *open = false;
+        }
+        if !*open {
+            if let Some(&i) = queue.first() {
+                let path = imp.strings.get(i as usize).cloned().unwrap_or_default();
+                let q = if remap::link_ok(&path) { "O perfil {} quer abrir um link. Permitir?" } else { "O perfil {} quer abrir um programa. Permitir?" };
+                ui.ask("pp-imp", &tr(q).replace("{}", &imp.name), &path);
+                *open = true;
+            } else {
+                let (mut p, _, refused, _) = ed.import.take().unwrap();
+                for l in &mut p.layers {
+                    l.binds.retain(|b| !matches!(b.out, Out::Run(i) if refused.contains(&i)));
+                    l.keys.retain(|b| !matches!(b.out, Out::Run(i) if refused.contains(&i)));
+                }
+                if remap::save(&p) {
+                    ed.prof = remap::profiles().iter().position(|x| x.name == p.name).unwrap_or(0);
+                    ed.layer = 0;
+                    app.toast.info(&format!("Perfil {} importado", p.name));
+                } else {
+                    app.toast.info("Não deu para salvar o perfil.");
+                }
+                return;
+            }
+        }
+    }
+    let Some(ed) = app.pads.edit.as_mut() else { return };
+    let used = remap::profile_for(pad);
+    if used != ed.follow {
+        if let Some(i) = used.as_ref().and_then(|n| list.iter().position(|x| x.name == *n)) {
+            if i != ed.prof {
+                (ed.prof, ed.layer) = (i, 0);
+            }
+        }
+        ed.follow = used;
+    }
+    ed.prof = ed.prof.min(list.len() - 1);
+    let acc_i = remap::TEMPLATES.len() + 1;
+    let wizard = ed.tpl == acc_i;
+    let is_naming = ed.naming.is_some();
+
+    let mut search = PROF_SEARCH.with(|s| s.borrow().clone());
+    let mut filter = PROF_FILTER.with(|f| *f.borrow());
+
+    // Calcula layout das pílulas de filtro com contadores ao vivo.
+    let filter_defs = [
+        (0usize, "Todos", list.len()),
+        (1, "Com jogo", list.iter().filter(|p| !is_builtin(p) && !p.games.is_empty()).count()),
+        (2, "Sistema", list.iter().filter(|p| is_builtin(p)).count()),
+        (3, "DualSense", list.iter().filter(|p| p.made_for == Family::DualSense).count()),
+        (4, "Xbox", list.iter().filter(|p| p.made_for == Family::Xbox).count()),
+    ];
+    let chips_w = (r.w - 32.0).max(200.0);
+    let mut chip_pos: Vec<(usize, String, Rect)> = Vec::with_capacity(filter_defs.len());
+    let (mut cx, mut cy) = (0.0f32, 0.0f32);
+    for (idx, lbl, cnt) in filter_defs {
+        let text = format!("{} ({cnt})", tr(lbl));
+        let pw = Ui::pill_chip_raw_w(&text);
+        if cx > 0.0 && cx + pw > chips_w {
+            cx = 0.0;
+            cy += 34.0;
+        }
+        chip_pos.push((idx, text, rect(cx, cy, pw, 28.0)));
+        cx += pw + 6.0;
+    }
+    let chips_h = chip_pos.last().map_or(28.0, |(_, _, cr)| cr.bottom());
+    let naming_h = if is_naming { 50.0 } else { 0.0 };
+    let wiz_h = if wizard { 126.0 } else { 0.0 };
+    let bar_h = 56.0 + chips_h + 14.0 + naming_h + wiz_h;
+
+    let bar = rect(r.x, r.y, r.w, bar_h);
+    ui.card(bar);
+
+    let new_lbl = "+ Novo perfil";
+    let acc_lbl = "Assistente Acessível";
+    let new_w = (measure(new_lbl, 13.5, Weight::Semibold, None).0 + 26.0).max(126.0);
+    let acc_w = (measure(acc_lbl, 13.5, Weight::Regular, None).0 + 24.0).max(154.0);
+    let search_w = (bar.w - 32.0 - new_w - acc_w - 16.0).max(160.0);
+    ui.search("pp-p-search", rect(bar.x + 16.0, bar.y + 12.0, search_w, 34.0), &mut search, "Buscar perfil ou jogo (.exe)…");
+    let new_r = rect(bar.x + 16.0 + search_w + 8.0, bar.y + 12.0, new_w, 34.0);
+    let acc_r = rect(new_r.right() + 8.0, bar.y + 12.0, acc_w, 34.0);
+    if ui.button_prism("pp-p-new", new_r, new_lbl, true) {
+        ed.naming = Some((1, String::new()));
+    }
+    let acc_hit = if wizard {
+        ui.button_tone("pp-p-acc", acc_r, acc_lbl, ACCENT, true)
+    } else {
+        ui.button("pp-p-acc", acc_r, acc_lbl, false)
+    };
+    if acc_hit {
+        ed.tpl = if wizard { 0 } else { acc_i };
+    }
+
+    let mut y = bar.y + 56.0;
+    for (idx, text, cr) in &chip_pos {
+        if ui.pill_chip_raw(&format!("pp-pf-{idx}"), rect(bar.x + 16.0 + cr.x, y + cr.y, cr.w, cr.h), text, filter == *idx, ACCENT) {
+            filter = *idx;
+        }
+    }
+    y += chips_h + 10.0;
+
+    // Barra inline de nomear/criar perfil dentro da aba Perfis de jogos.
+    let mut p_cur = list[ed.prof].clone();
+    if let Some((mut mode, mut text)) = ed.naming.take() {
+        let rename = mode == 0;
+        let iw = bar.w - 32.0;
+        let ok_w = 104.0;
+        let no_w = 96.0;
+        let from_w = if rename { 0.0 } else { 190.0f32.min(iw * 0.30) };
+        let gap_from = if rename { 0.0 } else { 8.0 };
+        let in_w = (iw - from_w - gap_from - ok_w - no_w - 16.0).max(120.0);
+        ui.search("pp-p-name", rect(bar.x + 16.0, y, in_w, 34.0), &mut text, "Nome do perfil");
+        if !rename {
+            let mut from = (mode - 1) as usize;
+            if ui.select("pp-p-from", rect(bar.x + 16.0 + in_w + 8.0, y, from_w, 34.0), &[tr("Cópia de {}").replace("{}", &p_cur.name), tr("De fábrica")], &mut from) {
+                mode = from as u8 + 1;
+            }
+        }
+        let name: String = text.trim().chars().filter(|c| !c.is_control() && *c != '|').take(60).collect();
+        let taken = list.iter().any(|x| remap::same_file(&x.name, &name) && !(rename && x.name == p_cur.name));
+        let ok_r = rect(bar.right() - 16.0 - ok_w - no_w - 8.0, y, ok_w, 34.0);
+        let no_r = rect(bar.right() - 16.0 - no_w, y, no_w, 34.0);
+        let mut done = ui.button("pp-p-name-no", no_r, "Cancelar", false);
+        if ui.button_ex("pp-p-name-ok", ok_r, if rename { "Renomear" } else { "Criar" }, true, !name.is_empty() && !taken) {
+            if mode == 2 {
+                p_cur = Profile::base();
+            }
+            let old = std::mem::replace(&mut p_cur.name, name.clone());
+            p_cur.main &= rename;
+            if !rename {
+                p_cur.made_for = if matches!(family, Family::Generic | Family::EightBitDo | Family::Switch | Family::Steam) { Family::Xbox } else { family };
+            }
+            let mut ok = remap::save(&p_cur);
+            if ok && rename {
+                for mut o in remap::profiles() {
+                    if let Some(x) = o.strings.iter_mut().find(|x| **x == old) {
+                        *x = name.clone();
+                        ok &= remap::save(&o);
+                    }
+                }
+                if !remap::same_file(&old, &name) {
+                    remap::remove(&old);
+                }
+                for e in app.cfg.pad_fixed.iter_mut().filter(|e| e.1 == old) {
+                    e.1 = name.clone();
+                }
+                app.cfg.save();
+                app.apply_pads();
+            }
+            if !ok {
+                app.toast.info("Não deu para salvar o perfil.");
+            }
+            if let Some(ed) = app.pads.edit.as_mut() {
+                ed.prof = remap::profiles().iter().position(|x| x.name == name).unwrap_or(0);
+                ed.layer = 0;
+            }
+            done = true;
+        }
+        if taken {
+            ui.c.text_fit(rect(bar.x + 16.0, y + 36.0, iw, 14.0), &tr("Esse nome já existe"), 11.5, WARN, Align::Left, Weight::Regular);
+        }
+        if !done {
+            if let Some(ed) = app.pads.edit.as_mut() {
+                ed.naming = Some((mode, text));
+            }
+        }
+        y += 50.0;
+    }
+
+    // Assistente Acessível inline dentro do topo quando aberto.
+    if let Some(ed) = app.pads.edit.as_mut() {
+        if ed.tpl == acc_i {
+            let wiz_r = rect(bar.x + 16.0, y, bar.w - 32.0, 114.0);
+            ui.c.round(wiz_r, 10.0, BG);
+            ui.c.round_line(wiz_r, 10.0, ACCENT.alpha(0.40), 1.0);
+            ui.c.text_fit(rect(wiz_r.x + 12.0, wiz_r.y + 8.0, wiz_r.w - 24.0, 22.0), &tr("Acessível: escolha o lado, o clique e a velocidade"), 13.5, TEXT, Align::Left, Weight::Semibold);
+            let tw = ((wiz_r.w - 40.0) / 3.0).floor();
+            let sides: Vec<String> = SIDES.iter().map(|s| tr(s)).collect();
+            let clicks: Vec<String> = CLICKS.iter().map(|s| tr(s)).collect();
+            let speeds: Vec<String> = SPEEDS.iter().map(|s| tr(s.0)).collect();
+            ui.select("pp-p-acc0", rect(wiz_r.x + 12.0, wiz_r.y + 34.0, tw, 32.0), &sides, &mut ed.acc[0]);
+            ui.select("pp-p-acc1", rect(wiz_r.x + 20.0 + tw, wiz_r.y + 34.0, tw, 32.0), &clicks, &mut ed.acc[1]);
+            ui.select("pp-p-acc2", rect(wiz_r.x + 28.0 + 2.0 * tw, wiz_r.y + 34.0, tw, 32.0), &speeds, &mut ed.acc[2]);
+            if ui.button("pp-p-acc-no", rect(wiz_r.right() - 236.0, wiz_r.y + 74.0, 104.0, 30.0), "Cancelar", false) {
+                ed.tpl = 0;
+            }
+            if ui.button_tone("pp-p-acc-go", rect(wiz_r.right() - 124.0, wiz_r.y + 74.0, 112.0, 30.0), "Aplicar modelo", OK, true) {
+                ask_template(ui, &tr("Acessível"), &p_cur.name);
+            }
+            if ui.answered("pp-tpl-ok") {
+                let a = ed.acc;
+                apply(&mut p_cur, Profile::accessible(a[0] as u8, a[1] == 1, SPEEDS[a[2].min(2)].1));
+                if !remap::save(&p_cur) {
+                    app.toast.info("Não deu para salvar o perfil.");
+                }
+                ed.tpl = 0;
+                ed.layer = 0;
+            }
+        }
+    }
+
+    PROF_SEARCH.with(|s| *s.borrow_mut() = search.clone());
+    PROF_FILTER.with(|f| *f.borrow_mut() = filter);
+
+    let q_folded = fold_ascii(search.trim());
+    let filtered: Vec<(usize, &Profile)> = list.iter().enumerate().filter(|(_, p)| profile_matches(p, filter, &q_folded)).collect();
+
+    let body_y = bar.bottom() + 12.0;
+    let body_h = (r.bottom() - body_y).max(160.0);
+    let left_w = (r.w * 0.36).clamp(268.0, 360.0);
+    let left_r = rect(r.x, body_y, left_w, body_h);
+    let right_r = rect(left_r.right() + 12.0, body_y, (r.w - left_w - 12.0).max(280.0), body_h);
+
+    // Painel esquerdo: lista de perfis filtrados + Importar/Exportar.
+    ui.card(left_r);
+    let imp_w = (measure("Importar", 12.5, Weight::Regular, None).0 + 18.0).max(74.0);
+    let exp_w = (measure("Exportar", 12.5, Weight::Regular, None).0 + 18.0).max(74.0);
+    let left_title = format!("{} ({})", tr("Perfis"), filtered.len());
+    ui.c.text_fit_raw(
+        rect(left_r.x + 14.0, left_r.y + 12.0, (left_r.w - imp_w - exp_w - 36.0).max(70.0), 22.0),
+        &left_title,
+        15.0,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    if ui.button("pp-p-imp", rect(left_r.right() - 12.0 - exp_w - 6.0 - imp_w, left_r.y + 8.0, imp_w, 28.0), "Importar", false) {
+        return app.pad_profile_file(false);
+    }
+    if ui.button("pp-p-exp", rect(left_r.right() - 12.0 - exp_w, left_r.y + 8.0, exp_w, 28.0), "Exportar", false) {
+        return app.pad_profile_file(true);
+    }
+
+    let list_view = rect(left_r.x + 8.0, left_r.y + 44.0, left_r.w - 20.0, (left_r.h - 52.0).max(60.0));
+    if filtered.is_empty() {
+        ui.c.text_wrap(rect(list_view.x + 8.0, list_view.y + 8.0, list_view.w - 16.0, 44.0), &tr("Nenhum perfil encontrado neste filtro."), 13.0, MUTED, Weight::Regular);
+        if ui.button("pp-pf-clr", rect(list_view.x + 8.0, list_view.y + 56.0, 128.0, 32.0), "Limpar filtro", false) {
+            PROF_SEARCH.with(|s| s.borrow_mut().clear());
+            PROF_FILTER.with(|f| *f.borrow_mut() = 0);
+        }
+    } else {
+        const ITEM_H: f32 = 64.0;
+        let cur_prof = app.pads.edit.as_ref().map_or(0, |e| e.prof);
+        ui.begin_scroll("pp-p-list", list_view, filtered.len() as f32 * ITEM_H);
+        let mut pick_idx = None;
+        for (row_i, (real_idx, p)) in filtered.iter().enumerate() {
+            let iy = list_view.y + row_i as f32 * ITEM_H;
+            let item_r = rect(list_view.x, iy, list_view.w, ITEM_H - 6.0);
+            let active = *real_idx == cur_prof;
+            let hov = ui.is_hover(item_r);
+            if active {
+                ui.card_on(item_r);
+                ui.c.round_line(item_r, 12.0, ACCENT.alpha(0.65), 1.2);
+            } else if hov {
+                ui.c.round(item_r, 10.0, CARD2);
+                ui.c.round_line(item_r, 10.0, BORDER2, 1.0);
+            } else {
+                ui.c.round(item_r, 10.0, BG.lerp(CARD, 0.55));
+                ui.c.round_line(item_r, 10.0, LINE, 1.0);
+            }
+            let (tag, tag_col) = if is_builtin(p) {
+                (tr("Sistema"), MUTED)
+            } else {
+                (remap::made_for_name(p.made_for).to_string(), ACCENT)
+            };
+            let tbw = (measure_raw(&tag, 11.0, Weight::Semibold) + 16.0).max(28.0);
+            ui.c.text_fit_raw(rect(item_r.x + 12.0, item_r.y + 8.0, (item_r.w - 30.0 - tbw).max(60.0), 20.0), &p.name, 13.5, TEXT, Align::Left, Weight::Semibold);
+            let br = rect(item_r.right() - 10.0 - tbw, item_r.y + 8.0, tbw, 19.0);
+            ui.c.round(br, 9.5, tag_col.alpha(0.14));
+            ui.c.round_line(br, 9.5, tag_col.alpha(0.36), 1.0);
+            ui.c.text_fit_raw(br.inset_xy(4.0, 0.0), &tag, 11.0, tag_col, Align::Center, Weight::Semibold);
+
+            let mut sub = if !p.games.is_empty() {
+                format!("{}: {}", tr("Abre com"), p.games.join(", "))
+            } else if p.name == remap::DESKTOP {
+                tr("Fora dos jogos")
+            } else {
+                tr("Jogos sem perfil próprio")
+            };
+            if p.main {
+                sub.push_str(&format!(" · {}", tr("Padrão")));
+            }
+            ui.c.text_fit_raw(rect(item_r.x + 12.0, item_r.y + 32.0, item_r.w - 24.0, 18.0), &sub, 11.5, MUTED, Align::Left, Weight::Regular);
+            if ui.hit(&format!("pp-psel-{real_idx}"), item_r) {
+                pick_idx = Some(*real_idx);
+            }
+        }
+        ui.end_scroll();
+        if let Some(idx) = pick_idx {
+            if let Some(ed) = app.pads.edit.as_mut() {
+                ed.prof = idx;
+                ed.layer = 0;
+            }
+        }
+    }
+
+    // Painel direito: detalhes, associação a jogo, modelos prontos e resumo do perfil escolhido.
+    ui.card(right_r);
+    let cur_idx = app.pads.edit.as_ref().map_or(0, |e| e.prof).min(list.len() - 1);
+    let mut sel_p = list[cur_idx].clone();
+    let builtin = is_builtin(&sel_p);
+    let detail_view = rect(right_r.x + 12.0, right_r.y + 12.0, right_r.w - 26.0, (right_r.h - 24.0).max(80.0));
+    let saved_dh = PROF_DETAIL_H.with(|h| *h.borrow());
+    ui.begin_scroll("pp-p-detail", detail_view, saved_dh);
+    let dx = detail_view.x + 4.0;
+    let dw = (detail_view.w - 8.0).max(200.0);
+    let mut dy = detail_view.y;
+
+    // Cabeçalho do perfil + botões de ação.
+    ui.c.text_fit_raw(rect(dx, dy, dw, 24.0), &sel_p.name, 16.0, TEXT, Align::Left, Weight::Semibold);
+    dy += 24.0;
+    let meta = format!(
+        "{} {} · {} {} · {} {} · {} {}",
+        tr("Feito para"),
+        remap::made_for_name(sel_p.made_for),
+        sel_p.layers.len(),
+        tr("camadas"),
+        sel_p.macros.len(),
+        tr("macros"),
+        sel_p.texts.len(),
+        tr("textos rápidos")
+    );
+    ui.c.text_fit_raw(rect(dx, dy, dw, 18.0), &meta, 12.0, MUTED, Align::Left, Weight::Regular);
+    dy += 26.0;
+
+    let act_specs = [
+        ("Editar ligações", true, false),
+        ("Renomear", !builtin, false),
+        ("Voltar ao de fábrica", !builtin || remap::has_file(&sel_p.name), false),
+        ("Apagar", !builtin, true),
+    ];
+    let mut ax = dx;
+    let mut ay = dy;
+    let mut do_edit = false;
+    let mut do_rename = false;
+    let mut do_reset = false;
+    let mut do_delete = false;
+    for (i, (lbl, enabled, danger)) in act_specs.into_iter().enumerate() {
+        let bw = (measure(lbl, 13.0, Weight::Regular, None).0 + 22.0).max(74.0);
+        if ax > dx && ax + bw > dx + dw {
+            ax = dx;
+            ay += 36.0;
+        }
+        let br = rect(ax, ay, bw, 30.0);
+        let hit = if danger {
+            ui.button_tone(&format!("pp-pd-act{i}"), br, lbl, REC, enabled)
+        } else if i == 0 {
+            ui.button_tone(&format!("pp-pd-act{i}"), br, lbl, ACCENT, enabled)
+        } else {
+            ui.button_ex(&format!("pp-pd-act{i}"), br, lbl, false, enabled)
+        };
+        if hit {
+            match i {
+                0 => do_edit = true,
+                1 => do_rename = true,
+                2 => do_reset = true,
+                _ => do_delete = true,
+            }
+        }
+        ax += bw + 6.0;
+    }
+    dy = ay + 42.0;
+
+    // 2 colunas: Abre sozinho com + Modelos prontos.
+    let col_w = (dw - 12.0) / 2.0;
+    ui.c.text_fit(rect(dx, dy, col_w, 18.0), "Abre sozinho com", 12.0, MUTED, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(dx + col_w + 12.0, dy, col_w, 18.0), "Modelos prontos", 12.0, MUTED, Align::Left, Weight::Regular);
+    dy += 22.0;
+    let opens_r = rect(dx, dy, col_w, 34.0);
+    if builtin {
+        let shown = if sel_p.name == remap::DESKTOP { tr("Fora dos jogos") } else { tr("Jogos sem perfil próprio") };
+        ui.c.round(opens_r, 8.0, SIDE);
+        ui.c.round_line(opens_r, 8.0, BORDER, 1.0);
+        ui.c.text_fit_raw(opens_r.inset_xy(10.0, 0.0), &shown, 13.0, MUTED, Align::Left, Weight::Regular);
+    } else {
+        let cur = sel_p.games.first().cloned();
+        let mut exes: Vec<String> = cur.iter().cloned().collect();
+        for g in &app.cfg.meter_games {
+            let e = g.exe.to_lowercase();
+            if !exes.contains(&e) {
+                exes.push(e);
+            }
+        }
+        let mut opts = vec![tr("Nenhum programa")];
+        opts.extend(exes.iter().cloned());
+        opts.push(tr("Escolher programa"));
+        opts.push(tr("Outros programas…"));
+        let mut sel = usize::from(cur.is_some());
+        if ui.select("pp-p-opens", opens_r, &opts, &mut sel) {
+            if sel == opts.len() - 2 {
+                app.open_picker(super::picker::Target::PadGame);
+            } else if sel == opts.len() - 1 {
+                app.pick_exe_for(super::picker::Target::PadGame);
+            } else {
+                sel_p.games = if sel == 0 { vec![] } else { vec![exes[sel - 1].clone()] };
+                if !remap::save(&sel_p) {
+                    app.toast.info("Não deu para salvar o perfil.");
+                }
+            }
+        }
+    }
+
+    let mut tpl_opts = vec![tr("Aplicar modelo ao perfil…")];
+    tpl_opts.extend(remap::TEMPLATES.iter().map(|t| tr("Modelo: {}").replace("{}", &tr(t))));
+    let mut tpl_sel = 0usize;
+    if ui.select("pp-p-tpl", rect(dx + col_w + 12.0, dy, col_w, 34.0), &tpl_opts, &mut tpl_sel) && tpl_sel > 0 {
+        if let Some(ed) = app.pads.edit.as_mut() {
+            ed.tpl = tpl_sel;
+        }
+        ask_template(ui, &tr(remap::TEMPLATES[tpl_sel - 1]), &sel_p.name);
+    }
+    dy += 44.0;
+
+    // Controle para o qual o perfil foi feito.
+    const KINDS_FOR: [Family; 3] = [Family::DualSense, Family::Ds4, Family::Xbox];
+    ui.c.text_fit(rect(dx, dy, col_w, 18.0), "Feito para", 12.0, MUTED, Align::Left, Weight::Regular);
+    dy += 22.0;
+    let for_opts: Vec<String> = KINDS_FOR.iter().map(|&f| remap::made_for_name(f).to_string()).collect();
+    let mut fi = KINDS_FOR.iter().position(|&f| f == sel_p.made_for).unwrap_or(2);
+    if builtin {
+        let fr = rect(dx, dy, col_w, 34.0);
+        ui.c.round(fr, 8.0, SIDE);
+        ui.c.round_line(fr, 8.0, BORDER, 1.0);
+        ui.c.text_fit_raw(fr.inset_xy(10.0, 0.0), &for_opts[fi], 13.0, MUTED, Align::Left, Weight::Regular);
+    } else if ui.select("pp-p-for", rect(dx, dy, col_w, 34.0), &for_opts, &mut fi) {
+        sel_p.made_for = KINDS_FOR[fi];
+        if !remap::save(&sel_p) {
+            app.toast.info("Não deu para salvar o perfil.");
+        }
+    }
+    dy += 46.0;
+
+    // Se o jogo deste perfil tem vários perfis: switch pílula "Padrão do programa" + regra de abertura.
+    let multi_game = sel_p.games.iter().any(|g| list.iter().any(|o| o.name != sel_p.name && o.games.contains(g)));
+    if multi_game {
+        let mg_r = rect(dx, dy, dw, 52.0);
+        ui.c.round(mg_r, 9.0, BG.lerp(CARD, 0.55));
+        ui.c.round_line(mg_r, 9.0, BORDER, 1.0);
+        let mut main = sel_p.main;
+        let sw_w = (mg_r.w - 224.0).max(120.0);
+        if ui.switch("pp-p-main", rect(mg_r.x + 12.0, mg_r.y + 9.0, sw_w, 34.0), "Padrão do programa", &mut main) {
+            set_main(app, &sel_p.name, main);
+        }
+        let mut reopen = app.cfg.pad_reopen_last as usize;
+        if ui.select("pp-p-reopen", rect(mg_r.right() - 208.0, mg_r.y + 9.0, 196.0, 34.0), &[tr("Abre com o padrão"), tr("Abre com o último usado")], &mut reopen) {
+            app.cfg.pad_reopen_last = reopen == 1;
+            app.cfg.save();
+            app.apply_pads();
+        }
+        dy = mg_r.bottom() + 12.0;
+    }
+
+    // Camadas clicáveis do perfil.
+    ui.c.line(dx, dy, dx + dw, dy, LINE, 1.0);
+    dy += 10.0;
+    ui.c.text_fit(rect(dx, dy, dw, 20.0), "Camadas do perfil", 13.0, TEXT, Align::Left, Weight::Semibold);
+    dy += 26.0;
+    let mut lx = dx;
+    let cur_layer = app.pads.edit.as_ref().map_or(0, |e| e.layer);
+    for (li, l) in sel_p.layers.iter().enumerate() {
+        let lbl = format!("{} ({})", l.name, l.binds.len() + l.keys.len());
+        let lw = Ui::pill_chip_raw_w(&lbl);
+        if lx > dx && lx + lw > dx + dw {
+            lx = dx;
+            dy += 34.0;
+        }
+        if ui.pill_chip_raw(&format!("pp-pl-{li}"), rect(lx, dy, lw, 26.0), &lbl, li == cur_layer, ACCENT) {
+            if let Some(ed) = app.pads.edit.as_mut() {
+                ed.layer = li;
+            }
+            app.pads.tab = 0;
+        }
+        lx += lw + 6.0;
+    }
+    dy += 38.0;
+
+    // Resumo rápido do perfil em kv_row.
+    let layer0 = &sel_p.layers[cur_layer.min(sel_p.layers.len() - 1)];
+    let summary_rows = [
+        ("Stick esquerdo", stick_summary(layer0.ls)),
+        ("Stick direito", stick_summary(layer0.rs)),
+        ("Gyro", motion_summary(layer0.gyro, false)),
+        ("Touchpad", motion_summary(layer0.touch, true)),
+        ("Barra de luz", light_summary(sel_p.light)),
+        ("Hápticos (botões / gatilhos / som)", format!("{} / {} / {}", sel_p.haptic.buttons, sel_p.haptic.triggers, sel_p.haptic.audio)),
+        (
+            "Zona morta sticks / gatilhos",
+            format!(
+                "{:.0}%–{:.0}% · {:.0}%–{:.0}%",
+                sel_p.zones[0].start * 100.0,
+                sel_p.zones[0].end * 100.0,
+                sel_p.zones[2].start * 100.0,
+                sel_p.zones[2].end * 100.0
+            ),
+        ),
+    ];
+    for (k, v) in summary_rows {
+        ui.kv_row(rect(dx, dy, dw, 30.0), k, &v, TEXT);
+        dy += 30.0;
+    }
+
+    let dh = dy + 12.0 - detail_view.y;
+    PROF_DETAIL_H.with(|h| {
+        if (dh - *h.borrow()).abs() > 0.5 {
+            *h.borrow_mut() = dh;
+            ui.s.needs_redraw = true;
+        }
+    });
+    ui.end_scroll();
+
+    // Aplica ações dos botões do painel direito.
+    if do_edit {
+        app.pads.tab = 0;
+    }
+    if do_rename {
+        if let Some(ed) = app.pads.edit.as_mut() {
+            ed.naming = Some((0, sel_p.name.clone()));
+        }
+    }
+    if do_reset {
+        if let Some(ed) = app.pads.edit.as_mut() {
+            ed.reset = true;
+        }
+        ui.ask(
+            "pp-reset-ok",
+            &tr("Voltar o perfil {} ao de fábrica?").replace("{}", &sel_p.name),
+            &tr("Camadas, ligações, macros e ajustes voltam ao de fábrica. Os programas ligados a ele continuam."),
+        );
+    }
+    if do_delete && !builtin {
+        remap::remove(&sel_p.name);
+        if let Some(ed) = app.pads.edit.as_mut() {
+            ed.prof = 0;
+            ed.layer = 0;
+        }
+    }
+    // Respostas de confirmação de reset ou modelo pronto.
+    if let Some(ed) = app.pads.edit.as_mut() {
+        if ed.reset && !ui.asking() {
+            if ui.answered("pp-reset-ok") {
+                if builtin {
+                    remap::remove(&sel_p.name);
+                } else {
+                    let mut f = Profile::base();
+                    (f.name, f.games, f.main) = (sel_p.name.clone(), sel_p.games.clone(), sel_p.main);
+                    if !remap::save(&f) {
+                        app.toast.info("Não deu para salvar o perfil.");
+                    }
+                }
+            }
+            (ed.reset, ed.layer) = (false, 0);
+        }
+        if ed.tpl > 0 && ed.tpl < acc_i && !ui.asking() {
+            if ui.answered("pp-tpl-ok") {
+                apply(&mut sel_p, Profile::template(ed.tpl - 1));
+                if !remap::save(&sel_p) {
+                    app.toast.info("Não deu para salvar o perfil.");
+                }
+                ed.layer = 0;
+            }
+            ed.tpl = 0;
+        }
+    }
 }
 
 #[cfg(test)]

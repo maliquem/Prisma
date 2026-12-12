@@ -259,8 +259,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let new_r = rect(a.right() - 28.0 - new_w, 26.0, new_w, 38.0);
 
     let (sync_text, sync_col) = sync_summary(&app.rm);
-    let sync_w = (pill_width(&sync_text) + 10.0).min((a.w - 420.0).max(120.0));
-    let sync_r = rect(new_r.x - 10.0 - sync_w, 33.0, sync_w, 24.0);
+    let sync_active = app.rm.snap.drive_sync || (app.rm.snap.p2p_sync && app.rm.p2p.available);
+    let sync_w = ((measure_raw(&sync_text, 11.5, Weight::Semibold) + if sync_active { 28.0 } else { 18.0 }).max(38.0)).min((a.w - 420.0).max(120.0));
+    let sync_r = rect(new_r.x - 10.0 - sync_w, 34.0, sync_w, 22.0);
     let room = (a.right() - sync_r.x + 16.0).max(260.0);
 
     header_room(
@@ -270,9 +271,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         "Alertas com som, gatilhos, Telegram e sincronização.",
         room,
     );
-    ui.c.round(sync_r, 12.0, sync_col.alpha(0.14));
-    ui.c.round_line(sync_r, 12.0, sync_col.alpha(0.45), 1.0);
-    ui.c.text_fit_raw(sync_r.inset_xy(8.0, 0.0), &sync_text, 12.0, sync_col, Align::Center, Weight::Semibold);
+    if sync_active {
+        ui.badge_dot_raw(sync_r.x, sync_r.y, sync_r.h, &sync_text, sync_col);
+    } else {
+        ui.badge_raw(sync_r.x, sync_r.y, sync_r.h, &sync_text, sync_col);
+    }
     if ui.button_prism("rem-new-btn", new_r, "+ Novo lembrete", true) {
         let types = reminder_types(&app.rm.snap.doc.reminders);
         app.rm.edit = Some(Editor::new(None, &types, &app.rm.snap));
@@ -328,11 +331,143 @@ fn sync_summary(d: &Data) -> (String, Color) {
     let p2p_on = d.snap.p2p_sync && d.p2p.available;
     let n = d.p2p.peers.len() + 1;
     match (drive, p2p_on) {
-        (true, true) => (tr("● Drive + P2P ativos ({} PCs)").replace("{}", &n.to_string()), OK),
-        (true, false) => (tr("● Drive ativo").into_owned(), OK),
-        (false, true) => (tr("● P2P ativo ({} PCs)").replace("{}", &n.to_string()), OK),
+        (true, true) => (tr("Drive + P2P ativos ({} PCs)").replace("{}", &n.to_string()), OK),
+        (true, false) => (tr("Drive ativo").into_owned(), OK),
+        (false, true) => (tr("P2P ativo ({} PCs)").replace("{}", &n.to_string()), OK),
         (false, false) => (tr("Sincronização desligada").into_owned(), MUTED),
     }
+}
+
+fn snooze_item(app: &mut App, r: &Reminder) {
+    let mins = app.rm.snap.snooze_mins.max(1);
+    let now_s = reminders::utc_now_secs();
+    let now_ms = reminders::utc_now_ms();
+    let target = now_s + mins as i64 * 60;
+    let note = format!("Adiado {mins} min");
+    if !app.rm.test {
+        let id = r.id.clone();
+        let eff = r.effective_due();
+        let pc = reminders::my_pc_name();
+        reminders::mutate(|s| {
+            let dev = s.device_id.clone();
+            let lim = s.history_limit.clamp(HIST_MIN, HIST_MAX) as usize;
+            if let Some(it) = s.doc.reminders.iter_mut().find(|x| x.id == id) {
+                it.enabled = true;
+                it.snoozed_until_utc = Some(target);
+                if !it.repeat.is_recurring() {
+                    it.due_utc = target;
+                }
+                it.updated_at = now_ms;
+                it.updated_by = dev;
+                s.doc.history.insert(
+                    0,
+                    HistoryEntry {
+                        id: new_id(),
+                        reminder_id: it.id.clone(),
+                        fired_at_utc: eff,
+                        ts_ms: now_ms,
+                        title: it.title.clone(),
+                        kind: it.kind.clone(),
+                        importance: it.importance,
+                        action: note.clone(),
+                        pc,
+                    },
+                );
+                s.doc.history.truncate(lim);
+            }
+        });
+        notify::close_for(&r.id);
+        app.rm.stale();
+    } else {
+        if let Some(it) = app.rm.snap.doc.reminders.iter_mut().find(|x| x.id == r.id) {
+            it.enabled = true;
+            it.snoozed_until_utc = Some(target);
+            if !it.repeat.is_recurring() {
+                it.due_utc = target;
+            }
+        }
+        app.rm.snap.doc.history.insert(
+            0,
+            HistoryEntry {
+                id: new_id(),
+                reminder_id: r.id.clone(),
+                fired_at_utc: r.effective_due(),
+                ts_ms: now_ms,
+                title: r.title.clone(),
+                kind: r.kind.clone(),
+                importance: r.importance,
+                action: note,
+                pc: reminders::my_pc_name(),
+            },
+        );
+    }
+    app.toast.info(&tr("Adiado por {} min").replace("{}", &mins.to_string()));
+}
+
+fn complete_item(app: &mut App, r: &Reminder) {
+    let now_s = reminders::utc_now_secs();
+    let now_ms = reminders::utc_now_ms();
+    let eff = r.effective_due();
+    if !app.rm.test {
+        let id = r.id.clone();
+        let pc = reminders::my_pc_name();
+        reminders::mutate(|s| {
+            let dev = s.device_id.clone();
+            let lim = s.history_limit.clamp(HIST_MIN, HIST_MAX) as usize;
+            if let Some(it) = s.doc.reminders.iter_mut().find(|x| x.id == id) {
+                if !it.repeat.is_recurring() {
+                    it.enabled = false;
+                } else if let Some(next) = it.repeat.next_after(now_s, it.due_utc) {
+                    it.due_utc = next;
+                }
+                it.snoozed_until_utc = None;
+                it.last_ack_slot = Some(eff.max(it.last_ack_slot.unwrap_or(i64::MIN)));
+                it.updated_at = now_ms;
+                it.updated_by = dev;
+                s.doc.history.insert(
+                    0,
+                    HistoryEntry {
+                        id: new_id(),
+                        reminder_id: it.id.clone(),
+                        fired_at_utc: eff,
+                        ts_ms: now_ms,
+                        title: it.title.clone(),
+                        kind: it.kind.clone(),
+                        importance: it.importance,
+                        action: "Concluído".into(),
+                        pc,
+                    },
+                );
+                s.doc.history.truncate(lim);
+            }
+        });
+        notify::close_for(&r.id);
+        app.rm.stale();
+    } else {
+        if let Some(it) = app.rm.snap.doc.reminders.iter_mut().find(|x| x.id == r.id) {
+            if !it.repeat.is_recurring() {
+                it.enabled = false;
+            } else if let Some(next) = it.repeat.next_after(now_s, it.due_utc) {
+                it.due_utc = next;
+            }
+            it.snoozed_until_utc = None;
+        }
+        app.rm.snap.doc.history.insert(
+            0,
+            HistoryEntry {
+                id: new_id(),
+                reminder_id: r.id.clone(),
+                fired_at_utc: eff,
+                ts_ms: now_ms,
+                title: r.title.clone(),
+                kind: r.kind.clone(),
+                importance: r.importance,
+                action: "Concluído".into(),
+                pc: reminders::my_pc_name(),
+            },
+        );
+    }
+    app.toast.info("Lembrete concluído e registrado no histórico");
 }
 
 // ---------- Aba 1: Lembretes ----------
@@ -347,23 +482,44 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let sort_opts: Vec<String> = SortBy::ALL.iter().map(|s| tr(s.label()).into_owned()).collect();
 
-    // Barra de busca + filtro por tipo + ordenação.
+    // Linha 1: busca + ordenação.
     let sort_lbl = tr("Ordenar por");
-    let type_lbl = tr("Tipo");
     let sort_lw = measure_raw(&sort_lbl, 12.5, Weight::Regular) + 8.0;
-    let type_lw = measure_raw(&type_lbl, 12.5, Weight::Regular) + 8.0;
-    let sort_w = 152.0f32.min((a.w * 0.2).max(126.0));
-    let type_w = 152.0f32.min((a.w * 0.2).max(126.0));
-    let right_block = sort_lw + sort_w + 12.0 + type_lw + type_w + 12.0;
-    let search_w = (a.w - right_block).max(160.0);
+    let sort_w = 160.0f32.min((a.w * 0.22).max(130.0));
+    let search_w = (a.w - sort_lw - sort_w - 14.0).max(180.0);
 
     ui.search("rem-search", rect(a.x, a.y, search_w, 36.0), &mut app.rm.search, "Buscar por título, tipo ou detalhes...");
-    let tx = a.x + search_w + 12.0;
-    ui.c.text_raw(rect(tx, a.y, type_lw, 36.0), &type_lbl, 12.5, MUTED, Align::Left, Weight::Regular);
-    ui.select("rem-filter-type", rect(tx + type_lw, a.y, type_w, 36.0), &filter_opts, &mut app.rm.filter_type);
-    let sx = tx + type_lw + type_w + 12.0;
+    let sx = a.x + search_w + 14.0;
     ui.c.text_raw(rect(sx, a.y, sort_lw, 36.0), &sort_lbl, 12.5, MUTED, Align::Left, Weight::Regular);
     ui.select("rem-sort", rect(sx + sort_lw, a.y, sort_w, 36.0), &sort_opts, &mut app.rm.sort_by);
+
+    // Linha 2: pílulas de filtro por tipo (`ui.pill_chip_raw`) com contadores ao vivo.
+    let all_rem = &app.rm.snap.doc.reminders;
+    let mut chip_pos: Vec<(usize, String, Rect)> = Vec::with_capacity(filter_opts.len());
+    let (mut cx, mut cy) = (0.0f32, 0.0f32);
+    for (idx, lbl) in filter_opts.iter().enumerate() {
+        let cnt = if idx == 0 {
+            all_rem.len()
+        } else {
+            let raw_t = &types[idx - 1];
+            all_rem.iter().filter(|r| r.kind.eq_ignore_ascii_case(raw_t)).count()
+        };
+        let text = format!("{lbl} ({cnt})");
+        let pw = Ui::pill_chip_raw_w(&text);
+        if cx > 0.0 && cx + pw > a.w {
+            cx = 0.0;
+            cy += 32.0;
+        }
+        chip_pos.push((idx, text, rect(cx, cy, pw, 26.0)));
+        cx += pw + 6.0;
+    }
+    let chips_y = a.y + 44.0;
+    for (idx, text, cr) in &chip_pos {
+        if ui.pill_chip_raw(&format!("rem-ft-{idx}"), rect(a.x + cr.x, chips_y + cr.y, cr.w, cr.h), text, app.rm.filter_type == *idx, ACCENT) {
+            app.rm.filter_type = *idx;
+        }
+    }
+    let chips_bottom = chips_y + chip_pos.last().map_or(26.0, |(_, _, cr)| cr.bottom()) + 10.0;
 
     let filter_str = (app.rm.filter_type > 0).then(|| types[app.rm.filter_type - 1].as_str());
     let sort = SortBy::ALL.get(app.rm.sort_by).copied().unwrap_or(SortBy::Date);
@@ -371,41 +527,49 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     let has_tg = app.rm.tg_hint.is_some() && !app.rm.snap.telegram_chat_id.trim().is_empty();
 
     if items.is_empty() {
-        let list_area = rect(a.x, a.y + 48.0, a.w - 14.0, (a.h - 48.0).max(80.0));
-        ui.card_hero(rect(list_area.x, list_area.y, list_area.w, 132.0));
+        let list_area = rect(a.x, chips_bottom, a.w - 14.0, (a.bottom() - chips_bottom).max(120.0));
+        ui.card_hero(rect(list_area.x, list_area.y, list_area.w, 134.0));
         let msg = if app.rm.snap.doc.reminders.is_empty() {
             "Nenhum lembrete agendado ainda."
         } else {
             "Nenhum lembrete encontrado neste filtro."
         };
-        ui.c.text(rect(list_area.x + 20.0, list_area.y + 22.0, list_area.w - 40.0, 24.0), msg, 15.0, TEXT, Align::Left, Weight::Semibold);
-        ui.c.text(
-            rect(list_area.x + 20.0, list_area.y + 48.0, list_area.w - 40.0, 20.0),
+        ui.c.text_fit(rect(list_area.x + 20.0, list_area.y + 20.0, list_area.w - 40.0, 24.0), msg, 15.0, TEXT, Align::Left, Weight::Semibold);
+        ui.c.text_wrap(
+            rect(list_area.x + 20.0, list_area.y + 46.0, list_area.w - 40.0, 30.0),
             "Crie um lembrete com alerta na tela, som WASAPI, gatilho de link/programa, Telegram e sincronização.",
-            13.0,
+            12.5,
             MUTED,
-            Align::Left,
             Weight::Regular,
         );
-        if ui.button_prism("rem-empty-new", rect(list_area.x + 20.0, list_area.y + 80.0, 176.0, 36.0), "+ Novo lembrete", true) {
+        if ui.button("rem-empty-new", rect(list_area.x + 20.0, list_area.y + 84.0, 176.0, 34.0), "+ Novo lembrete", false) {
             app.rm.edit = Some(Editor::new(None, &types, &app.rm.snap));
+        }
+        if !app.rm.snap.doc.reminders.is_empty() && ui.button("rem-empty-clr", rect(list_area.x + 206.0, list_area.y + 84.0, 132.0, 34.0), "Limpar filtro", false) {
+            app.rm.search.clear();
+            app.rm.filter_type = 0;
         }
         return;
     }
 
+    let snz_lbl = tr("Soneca");
+    let done_lbl = tr("Concluir");
     let test_lbl = tr("Testar aviso");
     let edit_lbl = tr("Editar");
-    let test_w = (measure_raw(&test_lbl, 13.0, Weight::Regular) + 22.0).max(102.0);
-    let edit_w = (measure_raw(&edit_lbl, 13.0, Weight::Regular) + 22.0).max(74.0);
-    let btns_w = test_w + 8.0 + edit_w;
+    let snz_w = (measure_raw(&snz_lbl, 12.5, Weight::Regular) + 20.0).max(74.0);
+    let done_w = (measure_raw(&done_lbl, 12.5, Weight::Regular) + 20.0).max(80.0);
+    let test_w = (measure_raw(&test_lbl, 12.5, Weight::Regular) + 20.0).max(98.0);
+    let edit_w = (measure_raw(&edit_lbl, 12.5, Weight::Regular) + 20.0).max(70.0);
+    let btns_w = snz_w + done_w + test_w + edit_w + 18.0;
 
-    // Cartão de destaque com o próximo lembrete ativo e canais conectados.
+    // Cartão Hero "Próximo lembrete" com canais conectados.
     let next_up = app.rm.snap.doc.reminders.iter().filter(|r| r.enabled).min_by_key(|r| r.effective_due()).cloned();
     let list_top = if let Some(nxt) = &next_up {
-        let hero = rect(a.x, a.y + 46.0, a.w - 14.0, 68.0);
+        let hero = rect(a.x, chips_bottom, a.w - 14.0, 82.0);
         ui.card_hero(hero);
         let hx = hero.x + 16.0;
         let hw = (hero.w - 32.0 - test_w - 14.0).max(160.0);
+        let ey_w = ui.badge(hx, hero.y + 10.0, 20.0, "Próximo lembrete", ACCENT);
         let mut hpills: Vec<(String, Color)> = vec![(tr(nxt.importance.label()).into_owned(), imp_color(nxt.importance))];
         if nxt.repeat != Repeat::Once {
             hpills.push((nxt.repeat.label(), VIOLET));
@@ -419,40 +583,39 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         if app.rm.snap.p2p_sync && app.rm.p2p.available {
             hpills.push(("P2P".into(), OK));
         }
-        let hp_w: f32 = hpills.iter().map(|(t, _)| pill_width(t) + 6.0).sum();
-        let htitle_w = (measure_raw(&nxt.title, 15.0, Weight::Semibold) + 4.0).min((hw - hp_w - 8.0).max(96.0));
-        let hshown = clip_text_wt(&nxt.title, 15.0, Weight::Semibold, htitle_w);
-        ui.c.text_raw(rect(hx, hero.y + 11.0, htitle_w, 22.0), &hshown, 15.0, TEXT, Align::Left, Weight::Semibold);
-        let mut px = hx + htitle_w + 8.0;
+        let mut px = hx + ey_w + 6.0;
         for (pt, pcol) in &hpills {
             let pw = pill_width(pt);
             if px + pw > hx + hw {
                 break;
             }
-            draw_pill(ui.c, px, hero.y + 11.0, pt, *pcol, 0.14);
+            draw_pill(ui.c, px, hero.y + 10.0, pt, *pcol, 0.14);
             px += pw + 6.0;
         }
+        let hshown = clip_text_wt(&nxt.title, 15.0, Weight::Semibold, hw);
+        ui.c.text_raw(rect(hx, hero.y + 34.0, hw, 22.0), &hshown, 15.0, TEXT, Align::Left, Weight::Semibold);
         let hmeta = format!("⏱ {} · ↻ {} · {}", fmt_datetime(nxt.effective_due()), nxt.repeat.label(), tr(&nxt.kind));
-        let hmeta_shown = clip_text(&hmeta, 12.5, hw);
-        ui.c.text_raw(rect(hx, hero.y + 39.0, hw, 19.0), &hmeta_shown, 12.5, TEXT2, Align::Left, Weight::Regular);
-        if ui.button("rem-hero-test", rect(hero.right() - 16.0 - test_w, hero.y + 17.0, test_w, 34.0), "Testar aviso", false) {
+        let hmeta_shown = clip_text(&hmeta, 12.0, hw);
+        ui.c.text_raw(rect(hx, hero.y + 58.0, hw, 18.0), &hmeta_shown, 12.0, TEXT2, Align::Left, Weight::Regular);
+        if ui.button("rem-hero-test", rect(hero.right() - 16.0 - test_w, hero.y + 24.0, test_w, 34.0), "Testar aviso", false) {
             let rule = app.rm.snap.rule_for(nxt);
             reminders::fire_preview(nxt, &rule, app.rm.snap.snooze_mins);
         }
         hero.bottom() + 10.0
     } else {
-        a.y + 48.0
+        chips_bottom
     };
 
     let list_area = rect(a.x, list_top, a.w - 14.0, (a.bottom() - list_top).max(80.0));
-    const ROW_H: f32 = 104.0;
+    let inline_actions = list_area.w >= 980.0;
+    let row_h = if inline_actions { 104.0 } else { 134.0 };
     const GAP: f32 = 10.0;
-    let total_h = items.len() as f32 * (ROW_H + GAP);
+    let total_h = items.len() as f32 * (row_h + GAP);
     ui.begin_scroll("rem-list", list_area, total_h);
 
     for (idx, r) in items.iter().enumerate() {
-        let ry = list_area.y + idx as f32 * (ROW_H + GAP);
-        let card = rect(list_area.x, ry, list_area.w, ROW_H);
+        let ry = list_area.y + idx as f32 * (row_h + GAP);
+        let card = rect(list_area.x, ry, list_area.w, row_h);
         if !r.enabled {
             ui.c.round(card, 12.0, CARD.alpha(0.55));
             ui.c.round_line(card, 12.0, BORDER, 1.0);
@@ -461,12 +624,13 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         } else {
             ui.card(card);
             if r.importance == Importance::Max {
-                ui.c.round_line(card, 12.0, REC.alpha(0.38), 1.0);
+                ui.c.round_line(card, 12.0, REC.alpha(0.40), 1.0);
             }
         }
 
+        // Switch pílula para ligar/desligar o lembrete.
         let mut on = r.enabled;
-        if ui.check_box(&format!("rem-tog-{idx}"), rect(card.x + 12.0, card.y + (ROW_H - 28.0) / 2.0, 28.0, 28.0), "Ativar/desativar", &mut on) {
+        if ui.switch(&format!("rem-tog-{idx}"), rect(card.x + 14.0, card.y + if inline_actions { (row_h - 28.0) / 2.0 } else { 22.0 }, 40.0, 28.0), "", &mut on) {
             if !app.rm.test {
                 reminders::toggle_reminder(&r.id);
                 app.rm.stale();
@@ -475,8 +639,12 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
             }
         }
 
-        let cx = card.x + 50.0;
-        let cw = (card.right() - 16.0 - btns_w - 14.0 - cx).max(140.0);
+        let cx = card.x + 62.0;
+        let cw = if inline_actions {
+            (card.right() - 16.0 - btns_w - 14.0 - cx).max(160.0)
+        } else {
+            (card.right() - 16.0 - cx).max(160.0)
+        };
 
         // Linha 1: título + pílulas.
         let mut pills: Vec<(String, Color)> = vec![
@@ -496,7 +664,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
             pills.push((tr("Adiado").into_owned(), WARN));
         }
         let pills_w: f32 = pills.iter().map(|(t, _)| pill_width(t) + 6.0).sum();
-        let max_title = (measure_raw(&r.title, 15.0, Weight::Semibold) + 4.0).min((cw - pills_w - 8.0).max(76.0));
+        let max_title = (measure_raw(&r.title, 15.0, Weight::Semibold) + 4.0).min((cw - pills_w - 8.0).max(88.0));
         let title_col = if r.enabled { TEXT } else { MUTED };
         let tr_r = rect(cx, card.y + 12.0, max_title, 24.0);
         let t_shown = clip_text_wt(&r.title, 15.0, Weight::Semibold, max_title);
@@ -516,7 +684,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
 
         // Linha 2: detalhes/corpo.
         let body_txt = if r.body.trim().is_empty() { tr("Sem detalhes adicionais.").into_owned() } else { r.body.trim().to_string() };
-        let body_r = rect(cx, card.y + 42.0, cw, 20.0);
+        let body_r = rect(cx, card.y + 40.0, cw, 20.0);
         let body_shown = clip_text(&body_txt, 13.0, cw);
         ui.c.text_raw(body_r, &body_shown, 13.0, if r.body.trim().is_empty() { MUTED } else { TEXT2 }, Align::Left, Weight::Regular);
         if body_shown != body_txt {
@@ -529,20 +697,30 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
             let m = if r.trigger.mode == TriggerMode::Auto { tr("automático") } else { tr("botão") };
             meta.push_str(&format!(" · {} ({m}): {}", tr("Gatilho"), r.trigger.value.trim()));
         }
-        let meta_r = rect(cx, card.y + 70.0, cw, 20.0);
+        let meta_r = rect(cx, card.y + 66.0, cw, 20.0);
         let meta_shown = clip_text(&meta, 12.0, cw);
         ui.c.text_raw(meta_r, &meta_shown, 12.0, MUTED, Align::Left, Weight::Regular);
         if meta_shown != meta {
             ui.tip(meta_r, &meta);
         }
 
-        let by = card.y + (ROW_H - 34.0) / 2.0;
-        let bx_test = card.right() - 16.0 - btns_w;
-        if ui.button(&format!("rem-test-{idx}"), rect(bx_test, by, test_w, 34.0), "Testar aviso", false) {
+        // Ações: Soneca, Concluir, Testar aviso, Editar.
+        let by = if inline_actions { card.y + (row_h - 32.0) / 2.0 } else { card.bottom() - 40.0 };
+        let mut bx = card.right() - 16.0 - btns_w;
+        if ui.button(&format!("rem-snz-{idx}"), rect(bx, by, snz_w, 32.0), "Soneca", false) {
+            snooze_item(app, r);
+        }
+        bx += snz_w + 6.0;
+        if ui.button_tone(&format!("rem-done-{idx}"), rect(bx, by, done_w, 32.0), "Concluir", OK, r.enabled) {
+            complete_item(app, r);
+        }
+        bx += done_w + 6.0;
+        if ui.button(&format!("rem-test-{idx}"), rect(bx, by, test_w, 32.0), "Testar aviso", false) {
             let rule = app.rm.snap.rule_for(r);
             reminders::fire_preview(r, &rule, app.rm.snap.snooze_mins);
         }
-        if ui.button(&format!("rem-edit-{idx}"), rect(bx_test + test_w + 8.0, by, edit_w, 34.0), "Editar", false) {
+        bx += test_w + 6.0;
+        if ui.button(&format!("rem-edit-{idx}"), rect(bx, by, edit_w, 32.0), "Editar", false) {
             app.rm.edit = Some(Editor::new(Some(r), &types, &app.rm.snap));
         }
     }
@@ -585,7 +763,7 @@ fn draw_history(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
     let has_hist = !app.rm.snap.doc.history.is_empty();
-    if ui.button_ex("rem-hist-clear", clear_r, "Limpar histórico", false, has_hist) {
+    if ui.button_tone("rem-hist-clear", clear_r, "Limpar histórico", REC, has_hist) {
         ui.ask("rem-hist-clear-ask", "Limpar histórico?", "Os registros anteriores somem também nos PCs sincronizados.");
     }
 
@@ -655,20 +833,15 @@ fn draw_notifs(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut y = view.y;
 
     let info_w = (w - 248.0).max(280.0);
-    let info = rect(view.x, y, info_w, 56.0);
-    ui.card_hero(info);
-    ui.c.text_wrap(
-        info.inset_xy(12.0, 8.0),
-        "Cada nível de importância (ou regra própria por Tipo) escolhe o estilo visual, posição, som WASAPI e se pode tentar sobrepor jogos em Fullscreen Exclusivo (FSE).",
-        12.5,
-        TEXT2,
-        Weight::Regular,
-    );
-    let sn_card = rect(info.right() + 10.0, y, w - info_w - 10.0, 56.0);
+    let info_body = "Cada nível de importância (ou regra própria por Tipo) escolhe o estilo visual, posição, som WASAPI e se pode tentar sobrepor jogos em Fullscreen Exclusivo (FSE).";
+    let info_h = Ui::banner_h(info_w, "", info_body).max(58.0);
+    let info = rect(view.x, y, info_w, info_h);
+    ui.banner(info, "", info_body, ACCENT);
+    let sn_card = rect(info.right() + 10.0, y, w - info_w - 10.0, info_h);
     ui.card(sn_card);
-    ui.c.text_fit(rect(sn_card.x + 12.0, sn_card.y + 12.0, sn_card.w - 126.0, 32.0), "Soneca padrão", 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(sn_card.x + 12.0, sn_card.y + (info_h - 30.0) / 2.0, sn_card.w - 126.0, 30.0), "Soneca padrão", 12.5, TEXT2, Align::Left, Weight::Regular);
     let mut sn_mins = app.rm.snap.snooze_mins.max(1);
-    if ui.stepper("rem-snooze-def", rect(sn_card.right() - 108.0, sn_card.y + 13.0, 96.0, 30.0), &mut sn_mins, (1, 120), 5, " min") {
+    if ui.stepper("rem-snooze-def", rect(sn_card.right() - 108.0, sn_card.y + (info_h - 30.0) / 2.0, 96.0, 30.0), &mut sn_mins, (1, 120), 5, " min") {
         if !app.rm.test {
             reminders::mutate(|s| s.snooze_mins = sn_mins);
             app.rm.stale();
@@ -676,7 +849,7 @@ fn draw_notifs(ui: &mut Ui, app: &mut App, a: Rect) {
             app.rm.snap.snooze_mins = sn_mins;
         }
     }
-    y += 68.0;
+    y += info_h + 12.0;
 
     let cols = if w >= 820.0 { 2 } else { 1 };
     let col_w = if cols == 2 { (w - 14.0) / 2.0 } else { w };
@@ -786,17 +959,10 @@ fn draw_notifs(ui: &mut Ui, app: &mut App, a: Rect) {
         y += app.rm.snap.type_rules.len().div_ceil(cols) as f32 * (CARD_H + 14.0);
     }
 
-    let warn_r = rect(view.x, y, w, 62.0);
-    ui.c.round(warn_r, 8.0, rgb(0x2d261f));
-    ui.c.round_line(warn_r, 8.0, rgb(0x6e5233), 1.0);
-    ui.c.text_wrap(
-        warn_r.inset_xy(12.0, 8.0),
-        "Obs. sobre Fullscreen Exclusivo (FSE): a opção Prioridade máxima é opcional e desligada por padrão nos níveis Baixa/Normal/Alta. Quando ativa, tenta exibir a janela acima de borderless/DWM e, se o driver bloquear em FSE verdadeiro, pode alternar foco brevemente para garantir que o alerta apareça.",
-        12.0,
-        rgb(0xf2d3b0),
-        Weight::Regular,
-    );
-    y += 74.0;
+    let warn_body = "Obs. sobre Fullscreen Exclusivo (FSE): a opção Prioridade máxima é opcional e desligada por padrão nos níveis Baixa/Normal/Alta. Quando ativa, tenta exibir a janela acima de borderless/DWM e, se o driver bloquear em FSE verdadeiro, pode alternar foco brevemente para garantir que o alerta apareça.";
+    let warn_h = Ui::banner_h(w, "Fullscreen Exclusivo (FSE)", warn_body);
+    ui.banner(rect(view.x, y, w, warn_h), "Fullscreen Exclusivo (FSE)", warn_body, WARN);
+    y += warn_h + 12.0;
 
     let total = y - view.y;
     if (total - app.rm.notifs_h).abs() > 1.0 {
@@ -838,7 +1004,7 @@ fn draw_rule_card(
 
     let mut bx = card.right() - 16.0 - rm_w;
     if let Some(rm) = remove.as_deref_mut() {
-        if ui.button(&format!("rem-rule-rm-{key}"), rect(bx, card.y + 10.0, rm_w, 28.0), "✕", false) {
+        if ui.button_tone(&format!("rem-rule-rm-{key}"), rect(bx, card.y + 10.0, rm_w, 28.0), "✕", REC, true) {
             *rm = true;
         }
         bx -= rm_gap;
@@ -930,7 +1096,7 @@ fn draw_rule_card(
     ];
     for (tk, label, val) in toggles {
         ui.c.line(x, y, x + w, y, LINE, 1.0);
-        if ui.switch(&format!("rem-tg-{key}-{tk}"), rect(x, y + 4.0, w, 30.0), label, val) {
+        if ui.switch_right(&format!("rem-tg-{key}-{tk}"), rect(x, y + 4.0, w, 30.0), label, val) {
             changed = true;
         }
         y += 38.0;
@@ -1030,7 +1196,7 @@ fn draw_telegram_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
         app.rm.token_modal = Some(String::new());
     }
     bx += tw_b + 6.0;
-    if ui.button_ex("rem-tg-del", rect(bx, y, dw_b, 32.0), "Remover", false, has_tok) && !app.rm.test {
+    if ui.button_tone("rem-tg-del", rect(bx, y, dw_b, 32.0), "Remover", REC, has_tok) && !app.rm.test {
         telegram::delete_token();
         app.rm.stale();
         app.toast.info("Token removido do Cofre");
@@ -1073,7 +1239,7 @@ fn draw_telegram_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     // Botão Testar envio + status
     let send_lbl = tr("Testar envio");
     let send_w = (measure_raw(&send_lbl, 14.0, Weight::Semibold) + 28.0).max(132.0);
-    if ui.button_ex("rem-tg-test", rect(x, y, send_w, 36.0), "Testar envio", true, has_tok && has_chat) {
+    if ui.button_tone("rem-tg-test", rect(x, y, send_w, 36.0), "Testar envio", ACCENT, has_tok && has_chat) {
         if app.rm.test {
             app.rm.tg_status = Some((true, tr("Mensagem de teste enviada ✓").into_owned()));
         } else {
@@ -1127,7 +1293,7 @@ fn draw_prisma_sync_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     ui.c.line(x, y, x + w, y, LINE, 1.0);
     y += 10.0;
     let mut d_on = app.rm.snap.drive_sync;
-    if ui.switch("rem-drive-tog", rect(x, y - 2.0, w, 26.0), "Google Drive assíncrono (reminders.json)", &mut d_on) {
+    if ui.switch_right("rem-drive-tog", rect(x, y - 2.0, w, 28.0), "Google Drive assíncrono (reminders.json)", &mut d_on) {
         if !app.rm.test {
             reminders::mutate(|s| s.drive_sync = d_on);
             app.rm.stale();
@@ -1168,7 +1334,7 @@ fn draw_prisma_sync_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     ui.c.line(x, y, x + w, y, LINE, 1.0);
     y += 10.0;
     let mut p_on = app.rm.snap.p2p_sync && app.rm.p2p.available;
-    if ui.switch("rem-p2p-tog", rect(x, y - 2.0, w, 26.0), "P2P em tempo real (via iroh)", &mut p_on) {
+    if ui.switch_right("rem-p2p-tog", rect(x, y - 2.0, w, 28.0), "P2P em tempo real (via iroh)", &mut p_on) {
         if app.rm.p2p.available {
             if !app.rm.test {
                 reminders::mutate(|s| s.p2p_sync = p_on);
@@ -1212,7 +1378,7 @@ fn draw_prisma_sync_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     }
     ui.search("rem-p2p-code", rect(x + gen_w + 8.0, y, code_in_w, 32.0), &mut app.rm.pair_input, "Código (ex.: K7M2-QX9P)");
     let can_pair = p_on && !app.rm.p2p.pair_busy && !app.rm.pair_input.trim().is_empty();
-    if ui.button_ex("rem-p2p-pair", rect(x + gen_w + 8.0 + code_in_w + 8.0, y, pair_w, 32.0), "Parear", true, can_pair) && !app.rm.test {
+    if ui.button_tone("rem-p2p-pair", rect(x + gen_w + 8.0 + code_in_w + 8.0, y, pair_w, 32.0), "Parear", ACCENT, can_pair) && !app.rm.test {
         let code = app.rm.pair_input.clone();
         p2p::pair_with_code(&code);
         app.rm.pair_input.clear();
@@ -1252,14 +1418,14 @@ fn draw_prisma_sync_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
             ui.c.line(x, y, x + w, y, LINE, 1.0);
             let st_t = if p.online { tr("Online") } else { tr("Offline") };
             let st_c = if p.online { OK } else { MUTED };
-            let sw = pill_width(&st_t);
+            let sw = (measure_raw(&st_t, 11.5, Weight::Semibold) + 28.0).max(38.0);
             let rm_lbl = tr("Remover");
-            let rw = measure_raw(&rm_lbl, 12.0, Weight::Regular) + 16.0;
+            let rw = measure_raw(&rm_lbl, 12.0, Weight::Regular) + 18.0;
             let p_avail = (w - sw - rw - 20.0).max(80.0);
             let pn = clip_text(&p.name, 13.0, p_avail);
             ui.c.text_raw(rect(x, y + 6.0, p_avail, 24.0), &pn, 13.0, TEXT, Align::Left, Weight::Regular);
-            draw_pill(ui.c, x + w - rw - 8.0 - sw, y + 7.0, &st_t, st_c, 0.14);
-            if ui.button(&format!("rem-peer-rm-{i}"), rect(x + w - rw, y + 5.0, rw, 26.0), "Remover", false) && !app.rm.test {
+            ui.badge_dot_raw(x + w - rw - 8.0 - sw, y + 7.0, 21.0, &st_t, st_c);
+            if ui.button_tone(&format!("rem-peer-rm-{i}"), rect(x + w - rw, y + 5.0, rw, 26.0), "Remover", REC, true) && !app.rm.test {
                 p2p::remove_peer(&p.id);
                 app.rm.stale();
             }
@@ -1307,6 +1473,7 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
     let mw = 640.0f32.min(vw - 40.0);
     let mh = 670.0f32.min(vh - 20.0);
     let b = ui.sheet(mw, mh);
+    ui.c.line(b.x + 14.0, b.y + 1.0, b.right() - 14.0, b.y + 1.0, WHITE.alpha(0.12), 1.0);
     let x = b.x + 22.0;
     let w = b.w - 44.0;
 
@@ -1318,6 +1485,7 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
         app.rm.edit = None;
         return;
     }
+    ui.c.line(b.x + 16.0, b.y + 47.0, b.right() - 16.0, b.y + 47.0, LINE, 1.0);
 
     let foot_res = if ed.err.is_some() { 92.0 } else { 66.0 };
     let body_r = rect(x, b.y + 50.0, w - 12.0, mh - 50.0 - foot_res);
@@ -1403,14 +1571,7 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
         for (di, dname) in DAYS_SHORT.iter().enumerate() {
             let on = ed.repeat_days & (1 << di) != 0;
             let dr = rect(x + di as f32 * (dw + 6.0), y, dw, 28.0);
-            if on {
-                ui.c.round(dr, 6.0, ACCENT.alpha(0.22));
-                ui.c.round_line(dr, 6.0, ACCENT, 1.0);
-            } else {
-                ui.c.round_line(dr, 6.0, BORDER, 1.0);
-            }
-            ui.c.text(dr, dname, 12.0, if on { ACCENT } else { TEXT2 }, Align::Center, Weight::Regular);
-            if ui.hit(&format!("rem-ed-wd-{di}"), dr) {
+            if ui.pill_chip(&format!("rem-ed-wd-{di}"), dr, dname, on, ACCENT) {
                 ed.repeat_days ^= 1 << di;
             }
         }
@@ -1458,15 +1619,15 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
         y += 22.0;
     }
 
-    // Interruptores Telegram + FSE
-    let card_r = rect(x, y, fw, 88.0);
-    ui.c.round(card_r, 8.0, SIDE);
-    ui.c.round_line(card_r, 8.0, BORDER, 1.0);
-    ui.switch("rem-ed-tg", rect(x + 12.0, y + 6.0, fw - 24.0, 26.0), "Enviar também no Telegram", &mut ed.telegram);
-    ui.c.line(x + 12.0, y + 36.0, x + fw - 12.0, y + 36.0, LINE, 1.0);
-    ui.check("rem-ed-fse", rect(x + 12.0, y + 40.0, fw - 24.0, 24.0), "Prioridade máxima até em jogo Fullscreen Exclusivo (FSE)", &mut ed.fse);
-    ui.c.text_fit(rect(x + 40.0, y + 64.0, fw - 52.0, 18.0), "Pode alternar foco se o driver bloquear sobreposição em FSE verdadeiro.", 11.5, MUTED, Align::Left, Weight::Regular);
-    y += 92.0;
+    // Interruptores pílula Telegram + FSE em cartão obsidian.
+    let card_r = rect(x, y, fw, 96.0);
+    ui.c.round(card_r, 10.0, BG);
+    ui.c.round_line(card_r, 10.0, BORDER, 1.0);
+    ui.switch_right("rem-ed-tg", rect(x + 12.0, y + 6.0, fw - 24.0, 28.0), "Enviar também no Telegram", &mut ed.telegram);
+    ui.c.line(x + 12.0, y + 38.0, x + fw - 12.0, y + 38.0, LINE, 1.0);
+    ui.switch_right("rem-ed-fse", rect(x + 12.0, y + 42.0, fw - 24.0, 28.0), "Prioridade máxima até em jogo Fullscreen Exclusivo (FSE)", &mut ed.fse);
+    ui.c.text_fit(rect(x + 12.0, y + 72.0, fw - 24.0, 18.0), "Pode alternar foco se o driver bloquear sobreposição em FSE verdadeiro.", 11.5, MUTED, Align::Left, Weight::Regular);
+    y += 102.0;
 
     let total_ed_h = y - body_r.y;
     if (total_ed_h - ed.scroll_h).abs() > 1.0 {
@@ -1479,9 +1640,10 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
         ui.c.text_fit(rect(x, b.bottom() - 82.0, w, 20.0), err, 12.5, REC, Align::Left, Weight::Semibold);
     }
 
+    ui.c.line(b.x + 16.0, b.bottom() - 62.0, b.right() - 16.0, b.bottom() - 62.0, LINE, 1.0);
     let by = b.bottom() - 52.0;
     if let Some(id) = ed.editing_id.clone() {
-        if ui.button("rem-ed-del", rect(x, by, 108.0, 36.0), "Excluir", false) {
+        if ui.button_tone("rem-ed-del", rect(x, by, 108.0, 36.0), "Excluir", REC, true) {
             if !app.rm.test {
                 reminders::delete_reminder(&id);
                 app.rm.stale();
