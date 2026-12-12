@@ -512,7 +512,8 @@ body {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 12px 16px;
   flex: none;
 }
 .page-title {
@@ -531,6 +532,7 @@ body {
 .head-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   flex: none;
 }
@@ -663,6 +665,9 @@ body {
   color: var(--text);
 }
 .switch {
+  display: inline-block;
+  vertical-align: middle;
+  cursor: pointer;
   width: 38px;
   height: 22px;
   border-radius: 999px;

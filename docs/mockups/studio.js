@@ -6,7 +6,7 @@
   const STORAGE_KEY = 'prisma_mockups_approvals_v1';
 
   window.PRISMA_LOGO_SVG = (size = 22) => `
-    <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" style="flex:none;" aria-hidden="true">
       <line x1="2" y1="13" x2="7.5" y2="11.5" stroke="#eef1f7" stroke-width="1.6" stroke-linecap="round"/>
       <polygon points="12,3.5 19.2,18.2 4.8,18.2" fill="rgba(114,198,255,0.12)" stroke="#8cd3ff" stroke-width="1.5" stroke-linejoin="round"/>
       <line x1="15.8" y1="10.2" x2="22" y2="8.2" stroke="#72c6ff" stroke-width="1.5" stroke-linecap="round"/>
@@ -97,17 +97,17 @@
     {
       name: 'Entrada e som',
       items: [
-        { page: 'Volume', label: 'Som', ico: 'vol', kw: 'equalizador eq apo 7.1 canal audio', sub: 'Volume, aparelhos e equalizador de cada saída e programa.' },
-        { page: 'Controllers', label: 'Controles', ico: 'pad', sub: 'Botões, macros, menu radial e teclado na tela para controles.' },
-        { page: 'Shortcuts', label: 'Atalhos', ico: 'keys', sub: 'Atalhos globais para abrir programas e funções do Prisma.' },
+        { page: 'Volume', label: 'Som', ico: 'vol', screenId: 'volume', kw: 'equalizador eq apo 7.1 canal audio', sub: 'Volume, aparelhos e equalizador de cada saída e programa.' },
+        { page: 'Controllers', label: 'Controles', ico: 'pad', screenId: 'controllers', kw: 'gamepad controle macro radial hidhide', sub: 'Botões, macros, menu radial e teclado na tela para controles.' },
+        { page: 'Shortcuts', label: 'Atalhos', ico: 'keys', screenId: 'shortcuts', kw: 'tecla global abrir programa', sub: 'Atalhos globais para abrir programas e funções do Prisma.' },
       ],
     },
     {
       name: 'Prisma',
       items: [
-        { page: 'Reminders', label: 'Lembretes', ico: 'bell', sub: 'Alertas agendados com som, prioridade, gatilhos e Telegram.' },
-        { page: 'Widget', label: 'Widget', ico: 'wid', sub: 'Uso, temperatura, plano de energia, HDR e VRR por cima de tudo.' },
-        { page: 'Adjust', label: 'Configurações', ico: 'adj', sub: 'Início com o Windows, permissões, idioma e funções.' },
+        { page: 'Reminders', label: 'Lembretes', ico: 'bell', screenId: 'reminders', kw: 'alerta agenda telegram soneca', sub: 'Alertas agendados com som, prioridade, gatilhos e Telegram.' },
+        { page: 'Widget', label: 'Widget', ico: 'wid', screenId: 'widget', kw: 'barra overlay telemetria fps vrr hdr', sub: 'Uso, temperatura, plano de energia, HDR e VRR por cima de tudo.' },
+        { page: 'Adjust', label: 'Configurações', ico: 'adj', screenId: 'adjust', kw: 'idioma admin inicio tema tarefa', sub: 'Início com o Windows, permissões, idioma e funções.' },
       ],
     },
   ];
@@ -135,7 +135,14 @@
     ...(window.PRISMA_BATCH4B?.screens || []),
   ];
   if (b4Screens.length) {
-    BATCHES.push({ id: 'b4', name: 'Lote 4 · Manutenção', fullName: 'Lote 4 · Manutenção', screens: b4Screens });
+    BATCHES.push({ id: 'b4', name: 'Lote 4', fullName: 'Lote 4 · Manutenção', preApproved: true, screens: b4Screens });
+  }
+  const b5Screens = [
+    ...(window.PRISMA_BATCH5A?.screens || []),
+    ...(window.PRISMA_BATCH5B?.screens || []),
+  ];
+  if (b5Screens.length) {
+    BATCHES.push({ id: 'b5', name: 'Lote 5 · Entrada, Som & Prisma', fullName: 'Lote 5 · Entrada, Som & Prisma', screens: b5Screens });
   }
   const allScreens = BATCHES.flatMap((b) => b.screens);
   const batchOfScreen = (id) => BATCHES.find((b) => b.screens.some((s) => s.id === id)) || BATCHES[BATCHES.length - 1];
@@ -143,8 +150,8 @@
   function loadApprovals() {
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch {}
-    // Marca Lotes 1, 2 e 3 como aprovados (decisão confirmada pela usuária) se ainda não editados localmente.
-    for (const id of [...batch.screens.map((s) => s.id), ...b2Screens.map((s) => s.id), ...b3Screens.map((s) => s.id)]) {
+    // Marca Lotes 1, 2, 3 e 4 como aprovados (decisão confirmada pela usuária) se ainda não editados localmente.
+    for (const id of [...batch.screens.map((s) => s.id), ...b2Screens.map((s) => s.id), ...b3Screens.map((s) => s.id), ...b4Screens.map((s) => s.id)]) {
       if (!saved[id]) saved[id] = { status: 'ok', note: '' };
     }
     return saved;
@@ -159,7 +166,7 @@
     screenId: defaultBatch.screens[0].id,
     stateIdx: 0,
     compact: false,
-    folded: [true, false, true, true, true],
+    folded: [true, true, true, false, false],
     paletteOpen: false,
     paletteQuery: '',
     paletteSel: 0,
@@ -229,8 +236,10 @@
       }
     }
     out.push(
-      { title: 'Guia e tutorial', sub: 'Manual completo de todas as funções do Prisma.', tag: 'Ajuda', tagCls: '', ico: 'help', kw: 'ajuda manual', action: () => ctx.toast('Guia entra no Lote 5') },
-      { title: 'Reportar bug', sub: 'Enviar relatório de problema com detalhes técnicos.', tag: 'Ajuda', tagCls: '', ico: 'bug', kw: 'erro issue', action: () => ctx.toast('Reportar bug entra no Lote 5') },
+      { title: 'Guia e tutorial', sub: 'Manual completo de todas as funções do Prisma.', tag: 'Ajuda', tagCls: '', ico: 'help', kw: 'ajuda manual', action: () => ctx.go('guide') },
+      { title: 'Reportar bug', sub: 'Enviar relatório de problema com detalhes técnicos.', tag: 'Ajuda', tagCls: '', ico: 'bug', kw: 'erro issue', action: () => ctx.go('report') },
+      { title: 'Novidades', sub: 'Histórico de versões e melhorias do Prisma.', tag: 'Prisma', tagCls: '', ico: 'upd', kw: 'changelog release versao', action: () => ctx.go('news') },
+      { title: 'Boas-vindas e seletor', sub: 'Configuração inicial do Prisma e seletor de programas.', tag: 'Prisma', tagCls: '', ico: 'home', kw: 'welcome onboarding picker', action: () => ctx.go('welcome') },
       { title: 'Otimizar agora', sub: 'Abrir lista de programas parados para liberar memória.', tag: 'Ação', tagCls: 'ok', ico: 'opt', kw: 'ram memoria limpar', action: () => ctx.go('optimize') },
       { title: 'Alternar troca automática de energia', sub: 'Liga ou desliga a troca entre repouso e modo jogo.', tag: 'Ação', tagCls: 'ok', ico: 'pow', kw: 'energia plano repouso jogo', action: () => { batch.state.powerAuto = !batch.state.powerAuto; ctx.toast('Troca automática alternada'); } },
       { title: 'Mostrar ou esconder o Widget', sub: 'Alterna a barra de telemetria por cima das telas.', tag: 'Ação', tagCls: 'ok', ico: 'wid', kw: 'barra overlay widget', action: () => { batch.state.homeToggles.widget = !batch.state.homeToggles.widget; ctx.toast('Widget alternado'); } },
@@ -281,13 +290,18 @@
 
     const drawer = document.getElementById('audit-drawer');
     drawer.classList.toggle('open', ctx.auditOpen);
+    const auditHtml = (scr.audit || []).map((a) => {
+      if (typeof a === 'string') return `<li>${a}</li>`;
+      const items = (a.items || []).map((it) => `<li>${it}</li>`).join('');
+      return `<li><strong>${a.area || ''}</strong>${items ? `<ul>${items}</ul>` : ''}</li>`;
+    }).join('');
     drawer.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
         <h4>100% das funções mapeadas · ${scr.label}</h4>
         <button class="btn sm" id="close-audit" style="height:24px;padding:0 8px;">×</button>
       </div>
-      <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">Origem real: <code>${scr.rustFile}</code></div>
-      <ul>${scr.audit.map((a) => `<li>${a}</li>`).join('')}</ul>
+      <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">Origem real: <code>${scr.rustFile || scr.source || ''}</code></div>
+      <ul>${auditHtml}</ul>
     `;
     drawer.querySelector('#close-audit')?.addEventListener('click', () => { ctx.auditOpen = false; renderStudioBars(); });
   }
@@ -304,8 +318,8 @@
       <div class="tb-left">
         <span class="brand">${window.PRISMA_LOGO_SVG(22)}<span>Prisma</span></span>
         <button class="tb-icon-btn kofi" title="Apoiar o Prisma no Ko-fi" data-toast="Abre link do Ko-fi">♥</button>
-        <button class="tb-icon-btn" title="Guia e tutorial" data-toast="Guia entra no Lote 5">${svgIcon('help', 16)}</button>
-        <button class="tb-icon-btn" title="Reportar bug" data-toast="Reportar bug entra no Lote 5">${svgIcon('bug', 16)}</button>
+        <button class="tb-icon-btn" id="tb-guide" title="Guia e tutorial">${svgIcon('help', 16)}</button>
+        <button class="tb-icon-btn" id="tb-report" title="Reportar bug">${svgIcon('bug', 16)}</button>
         <div class="tb-search" id="tb-open-pal" title="Abrir busca rápida de funções e ações (Ctrl+K)">
           ${svgIcon('find', 14)}
           <span>Buscar função…</span>
@@ -329,6 +343,8 @@
         <button class="win-btn close" title="Fechar para a bandeja">✕</button>
       </div>
     `;
+    tb.querySelector('#tb-guide')?.addEventListener('click', () => ctx.go('guide'));
+    tb.querySelector('#tb-report')?.addEventListener('click', () => ctx.go('report'));
     tb.querySelector('#tb-open-pal').addEventListener('click', () => {
       ctx.paletteOpen = true;
       ctx.paletteSel = 0;
@@ -376,7 +392,7 @@
                 <div class="nav-item ${cur ? 'active' : ''} ${ready ? '' : 'planned'}" data-nav="${ready ? it.screenId : ''}" data-nav-lbl="${it.label}" title="${it.label}">
                   ${svgIcon(it.ico, ctx.compact ? 20 : 16)}
                   <span class="lbl">${it.label}</span>
-                  ${ready ? `<span class="nav-pill ${bTag === 'L1' ? 'ok' : ''}">${bTag}</span>` : ''}
+                  ${ready ? `<span class="nav-pill ${ctx.approvals[it.screenId]?.status === 'ok' ? 'ok' : ''}">${bTag}</span>` : ''}
                 </div>
               `;
             }).join('')}
