@@ -58,13 +58,13 @@
     {
       name: 'Sistema',
       items: [
-        { page: 'Monitor', label: 'Monitor', ico: 'mon', sub: 'Programas abertos, uso do PC e fechar o que travou.' },
-        { page: 'Performance', label: 'Desempenho', ico: 'perf', sub: 'Gráficos de processador, placa de vídeo, memória, discos e rede.' },
-        { page: 'Storage', label: 'Discos e redes', ico: 'disk', sub: 'Tudo que está ligado no PC, em tempo real.' },
-        { page: 'Analyze', label: 'Espaço em disco', ico: 'map', sub: 'O que ocupa espaço em cada disco, pasta por pasta.' },
-        { page: 'Startup', label: 'Inicialização', ico: 'boot', sub: 'Programas que abrem com o Windows, para ligar ou desligar.' },
-        { page: 'Services', label: 'Serviços', ico: 'svc', sub: 'Serviços do Windows, com o que cada um faz.' },
-        { page: 'Uninstall', label: 'Desinstalar', ico: 'del', sub: 'Remove programas e as sobras que eles deixam.' },
+        { page: 'Monitor', label: 'Monitor', ico: 'mon', screenId: 'monitor', sub: 'Programas abertos, uso do PC e fechar o que travou.' },
+        { page: 'Performance', label: 'Desempenho', ico: 'perf', screenId: 'perf', sub: 'Gráficos de processador, placa de vídeo, memória, discos e rede.' },
+        { page: 'Storage', label: 'Discos e redes', ico: 'disk', screenId: 'storage', sub: 'Tudo que está ligado no PC, em tempo real.' },
+        { page: 'Analyze', label: 'Espaço em disco', ico: 'map', screenId: 'analyze', sub: 'O que ocupa espaço em cada disco, pasta por pasta.' },
+        { page: 'Startup', label: 'Inicialização', ico: 'boot', screenId: 'startup', sub: 'Programas que abrem com o Windows, para ligar ou desligar.' },
+        { page: 'Services', label: 'Serviços', ico: 'svc', screenId: 'services', sub: 'Serviços do Windows, com o que cada um faz.' },
+        { page: 'Uninstall', label: 'Desinstalar', ico: 'del', screenId: 'uninstall', sub: 'Remove programas e as sobras que eles deixam.' },
       ],
     },
     {
@@ -121,7 +121,14 @@
     ...(window.PRISMA_BATCH2B?.screens || []),
   ];
   if (b2Screens.length) {
-    BATCHES.push({ id: 'b2', name: 'Lote 2 · Jogos e tela', fullName: 'Lote 2 · Jogos e tela', screens: b2Screens });
+    BATCHES.push({ id: 'b2', name: 'Lote 2', fullName: 'Lote 2 · Jogos e tela', preApproved: true, screens: b2Screens });
+  }
+  const b3Screens = [
+    ...(window.PRISMA_BATCH3A?.screens || []),
+    ...(window.PRISMA_BATCH3B?.screens || []),
+  ];
+  if (b3Screens.length) {
+    BATCHES.push({ id: 'b3', name: 'Lote 3 · Sistema', fullName: 'Lote 3 · Sistema', screens: b3Screens });
   }
   const allScreens = BATCHES.flatMap((b) => b.screens);
   const batchOfScreen = (id) => BATCHES.find((b) => b.screens.some((s) => s.id === id)) || BATCHES[BATCHES.length - 1];
@@ -129,8 +136,8 @@
   function loadApprovals() {
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch {}
-    // Marca telas já aprovadas pela usuária se ainda não houver alteração local.
-    for (const id of [...batch.screens.map((s) => s.id), 'fullscreen', 'hdr', 'nvidia', 'capture', 'share']) {
+    // Marca Lote 1 e Lote 2 como aprovados (decisão confirmada pela usuária) se ainda não editados localmente.
+    for (const id of [...batch.screens.map((s) => s.id), ...b2Screens.map((s) => s.id)]) {
       if (!saved[id]) saved[id] = { status: 'ok', note: '' };
     }
     return saved;
@@ -145,7 +152,7 @@
     screenId: defaultBatch.screens[0].id,
     stateIdx: 0,
     compact: false,
-    folded: [true, true, false, true, true],
+    folded: [false, true, true, true, true],
     paletteOpen: false,
     paletteQuery: '',
     paletteSel: 0,
