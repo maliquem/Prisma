@@ -106,6 +106,8 @@ struct Writer {
     vram_total: u64,
     /// Amostras por segundo para o Radar determinístico de engasgos no fim da sessão.
     samples: Vec<SecondSample>,
+    /// Nome da thread mais ocupada em cada amostra de `samples` (mesmo `t_s`), para `engasgos.csv`.
+    sample_top_threads: Vec<(f32, String)>,
 }
 
 fn opt(v: Option<f32>) -> String {
@@ -259,7 +261,7 @@ impl Writer {
         for (sum, v) in self.cores.iter_mut().zip(&sn.threads) {
             *sum += v;
         }
-        let threads = if self.read_threads { self.sample_threads(s.pid, t) } else { ThreadLoad::default() };
+        let (threads, top_name) = if self.read_threads { self.sample_threads(s.pid, t) } else { (ThreadLoad::default(), String::new()) };
         // Ancora `SecondSample.t_s` na mesma origem QPC (`self.first`) usada em `frame_at`,
         // evitando deslocamento se o jogo levar segundos de splash antes do 1º quadro.
         if let Some(first) = self.first {
@@ -287,6 +289,7 @@ impl Writer {
                 worst_ms: st.worst,
                 median_ms: st.ms,
             });
+            self.sample_top_threads.push((t_rel, top_name));
         }
         let _ = self.seconds.flush();
         let _ = self.frames.flush();
@@ -294,26 +297,27 @@ impl Writer {
     }
 
     /// Uso de cada thread do jogo desde a última leitura, em % de um núcleo.
-    fn sample_threads(&mut self, pid: u32, t: f32) -> ThreadLoad {
+    fn sample_threads(&mut self, pid: u32, t: f32) -> (ThreadLoad, String) {
         let mut load = ThreadLoad::default();
+        let mut top = (0.0f32, String::new());
         let span = self.sampled.map(|s| s.elapsed().as_secs_f32() * 1e7);
         self.sampled = Some(Instant::now());
         unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return load };
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return (load, top.1) };
             let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
             let mut more = Thread32First(snap, &mut e).is_ok();
             while more {
                 if e.th32OwnerProcessID == pid {
-                    self.read_thread(e.th32ThreadID, span, t, &mut load);
+                    self.read_thread(e.th32ThreadID, span, t, &mut load, &mut top);
                 }
                 more = Thread32Next(snap, &mut e).is_ok();
             }
             let _ = CloseHandle(snap);
         }
-        load
+        (load, top.1)
     }
 
-    unsafe fn read_thread(&mut self, tid: u32, span: Option<f32>, t: f32, load: &mut ThreadLoad) {
+    unsafe fn read_thread(&mut self, tid: u32, span: Option<f32>, t: f32, load: &mut ThreadLoad, top: &mut (f32, String)) {
         let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else { return };
         let (mut a, mut b, mut kernel, mut user) = Default::default();
         if GetThreadTimes(h, &mut a, &mut b, &mut kernel, &mut user).is_ok() {
@@ -328,6 +332,10 @@ impl Writer {
                 total.max = total.max.max(pct);
                 total.seen += 1;
                 stutter::classify_thread(&total.name, pct, load);
+                if pct > top.0 {
+                    top.0 = pct;
+                    top.1 = if total.name.is_empty() { format!("tid:{tid}") } else { total.name.clone() };
+                }
                 if pct >= THREAD_MIN {
                     let _ = writeln!(self.threads, "{t:.2},{tid},{},{pct:.1},{:.1}", total.name, (k - ok) as f32 / span * 100.0);
                 }
@@ -367,8 +375,9 @@ impl Writer {
             line(&mut out, "Pior quadro", format!("{:.2} ms", sorted[sorted.len() - 1]));
         }
         let rep = stutter::analyze(&self.frame_ms, &self.frame_at, &self.samples, ctx);
-        if fps_avg > 0.0 {
-            if let Some(dir) = self.summary.parent() {
+        if let Some(dir) = self.summary.parent() {
+            write_stutters_csv(dir, &rep.spikes, &self.sample_top_threads);
+            if fps_avg > 0.0 {
                 let m = super::engine_opt::SessionMetric {
                     ts_unix: super::engine_opt::now_unix(),
                     fps_avg,
@@ -506,6 +515,7 @@ impl Log {
             reasons: [0; super::nvml::REASONS.len()],
             vram_total: 0,
             samples: Vec::new(),
+            sample_top_threads: Vec::new(),
         };
         let (tx, rx) = channel();
         let thread = std::thread::Builder::new()
@@ -534,5 +544,76 @@ impl Log {
             let _ = t.join();
         }
         self.dir
+    }
+}
+
+/// Grava `engasgos.csv` com cada pico de frame time correlacionado à causa, thread, disco, PCIe e modo de apresentação.
+fn write_stutters_csv(dir: &std::path::Path, spikes: &[stutter::SpikeDetail], top_threads: &[(f32, String)]) {
+    let Ok(f) = File::create(dir.join("engasgos.csv")) else { return };
+    let mut w = BufWriter::new(f);
+    let _ = writeln!(
+        w,
+        "t_s,frametime_ms,cause,present_mode,iflip_dropped,gpu_pct,gpu_mhz,vram_pct,pcie_mb_s,game_disk_mb_s,top_thread_name,top_thread_pct,shader_thread_pct,stream_thread_pct,main_thread_pct"
+    );
+    for sp in spikes {
+        let tname = top_threads
+            .iter()
+            .filter(|(ts, _)| (*ts - sp.at_s).abs() <= 1.5)
+            .min_by(|a, b| (a.0 - sp.at_s).abs().total_cmp(&(b.0 - sp.at_s).abs()))
+            .map_or("", |(_, n)| n.as_str());
+        let _ = writeln!(
+            w,
+            "{:.3},{:.3},{},{},{},{:.1},{},{:.1},{:.1},{:.1},{},{:.1},{:.1},{:.1},{:.1}",
+            sp.at_s,
+            sp.frametime_ms,
+            sp.cause.csv_name(),
+            sp.present_mode.csv_name(),
+            sp.iflip_dropped as u8,
+            sp.gpu_util,
+            sp.gpu_mhz,
+            sp.vram_pct,
+            sp.pcie_mb_s,
+            sp.disk_mb_s,
+            tname,
+            sp.top_thread_pct,
+            sp.shader_thread_pct,
+            sp.stream_thread_pct,
+            sp.main_thread_pct,
+        );
+    }
+    let _ = w.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stutters_csv_records_correlated_causes_and_top_thread() {
+        let dir = std::env::temp_dir().join(format!("prisma-gamelog-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let spikes = [stutter::SpikeDetail {
+            at_s: 12.4,
+            frametime_ms: 48.2,
+            cause: stutter::Cause::ShaderPso,
+            present_mode: super::super::frames::PresentMode::HardwareIndependentFlip,
+            iflip_dropped: false,
+            gpu_util: 68.5,
+            gpu_mhz: 2520,
+            vram_pct: 61.3,
+            pcie_mb_s: 185.0,
+            disk_mb_s: 4.2,
+            top_thread_pct: 84.0,
+            shader_thread_pct: 72.5,
+            stream_thread_pct: 3.1,
+            main_thread_pct: 41.0,
+        }];
+        write_stutters_csv(&dir, &spikes, &[(12.0, "RHIThread".to_string()), (15.0, "GameThread".to_string())]);
+        let csv = std::fs::read_to_string(dir.join("engasgos.csv")).expect("engasgos.csv");
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("t_s,frametime_ms,cause,present_mode,"));
+        assert!(lines[1].contains("12.400,48.200,shader_pso,hardware_iflip,0,68.5,2520,61.3,185.0,4.2,RHIThread,84.0,72.5,3.1,41.0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

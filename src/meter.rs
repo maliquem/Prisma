@@ -619,6 +619,58 @@ fn frame_gen_line(name: &str, log: &gamelog::Log) -> String {
     }
 }
 
+/// Linha do resumo: ajustes de Engine Optimizer (Unreal/Unity/launch/DXVK) ativos na sessão.
+fn engine_opt_summary(opt: &crate::sys::engine_opt::GameOpt) -> String {
+    let mut parts = Vec::new();
+    if opt.ue.is_active() {
+        let mut ue = Vec::new();
+        if opt.ue.pool_mb == 1 {
+            ue.push("pool=auto".to_string());
+        } else if opt.ue.pool_mb > 1 {
+            ue.push(format!("pool={}MB", opt.ue.pool_mb));
+        }
+        if opt.ue.allow_tearing {
+            ue.push("tearing=1".to_string());
+        }
+        if opt.ue.async_limit {
+            ue.push("async=2ms".to_string());
+        }
+        if opt.ue.gc_interval {
+            ue.push("gc=120s".to_string());
+        }
+        if opt.ue.placebos_cleaned {
+            ue.push("placebos=clean".to_string());
+        }
+        parts.push(format!("Engine.ini({})", ue.join(", ")));
+    }
+    if opt.unity.is_active() {
+        let mut u = Vec::new();
+        if opt.unity.gc_slice_ms > 0 {
+            u.push(format!("gc={}ms", opt.unity.gc_slice_ms));
+        }
+        if opt.unity.gfx_jobs > 0 {
+            u.push(format!("gfx_jobs={}", opt.unity.gfx_jobs));
+        }
+        if opt.unity.job_workers == 1 {
+            u.push("workers=auto".to_string());
+        } else if opt.unity.job_workers > 1 {
+            u.push(format!("workers={}", opt.unity.job_workers));
+        }
+        parts.push(format!("boot.config({})", u.join(", ")));
+    }
+    if !opt.launch_arg.is_empty() {
+        parts.push(format!("launch={}", opt.launch_arg));
+    }
+    if let Some(dx) = &opt.dxvk {
+        parts.push(format!("DXVK({} {} {})", dx.variant, dx.version, dx.arch));
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 /// `pid` foi aberto por `parent`? Só um filho do jogo pode responder pelos quadros dele:
 /// qualquer outro programa desenhando na tela daria um número que parece certo.
 fn child_of(pid: u32, parent: u32) -> bool {
@@ -917,6 +969,21 @@ impl Meter {
         tail += &format!("{}: {}\n", crate::i18n::tr("Geração de quadros"), frame_gen_line(&found.frame_gen, &log));
         tail += &format!("Reflex: {}\n", found.reflex);
         tail += &format!("{}: {}\n", crate::i18n::tr("Perfil DLSS"), game.map_or(0, |g| g.preset));
+        let cpu_mode = game.map_or(0, |g| g.cpu_sets) as usize;
+        let cpu_labels = crate::sys::cpusets::topology().mode_labels();
+        let cpu_lbl = if cpu_mode == 0 {
+            crate::i18n::tr("Padrão do Windows").into_owned()
+        } else {
+            crate::i18n::tr(cpu_labels.get(cpu_mode).copied().unwrap_or("Padrão do Windows")).into_owned()
+        };
+        tail += &format!("CPU Sets: {cpu_lbl}\n");
+        tail += &format!("Guarda FG: {}\n", self.fg_guard_note.map_or_else(|| "—".to_string(), |n| crate::i18n::tr(n).into_owned()));
+        if let Some(g) = game.filter(|g| g.limit_mode == 3) {
+            let floor = dynamic_floor(g.limit_fps, self.session.refresh_hz);
+            tail += &format!("Piso VRR/OLED: {floor} FPS ({:.0} Hz)\n", self.session.refresh_hz);
+        }
+        let eng_opt = crate::sys::engine_opt::get(&self.session.exe);
+        tail += &format!("Engine Optimizer: {}\n", engine_opt_summary(&eng_opt));
         tail += &format!("Anti-cheat: {}\n", self.session.anti_cheat);
         let ctx = stutter::Context {
             engine: self.session.engine,
@@ -2550,5 +2617,23 @@ mod tests {
         assert_eq!(super::pack_choice_rows(&[102.0, 74.0, 100.0, 62.0], 308.0), vec![vec![0, 1], vec![2, 3]]);
         // Caso extremo (todas enormes): quebra linha a linha sem estourar.
         assert_eq!(super::pack_choice_rows(&[180.0, 180.0, 180.0], 308.0), vec![vec![0], vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn engine_opt_summary_formats_active_tweaks_and_dxvk() {
+        use crate::sys::engine_opt::{DxvkInstall, GameOpt, UeOpts, UnityOpts};
+        assert_eq!(super::engine_opt_summary(&GameOpt::default()), "—");
+        let opt = GameOpt {
+            launch_arg: "-dx12".into(),
+            ue: UeOpts { pool_mb: 4096, allow_tearing: true, placebos_cleaned: true, ..Default::default() },
+            unity: UnityOpts { gc_slice_ms: 3, gfx_jobs: 2, job_workers: 1 },
+            dxvk: Some(DxvkInstall { variant: "gplasync".into(), version: "2.4".into(), dir: String::new(), arch: "x64".into(), files: vec![] }),
+            ..Default::default()
+        };
+        let s = super::engine_opt_summary(&opt);
+        assert!(s.contains("Engine.ini(pool=4096MB, tearing=1, placebos=clean)"));
+        assert!(s.contains("boot.config(gc=3ms, gfx_jobs=2, workers=auto)"));
+        assert!(s.contains("launch=-dx12"));
+        assert!(s.contains("DXVK(gplasync 2.4 x64)"));
     }
 }

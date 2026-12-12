@@ -52,6 +52,22 @@ impl Cause {
         }
     }
 
+    /// Identificador estável em inglês/ASCII para planilhas e scripts (`engasgos.csv`).
+    pub fn csv_name(self) -> &'static str {
+        match self {
+            Self::ShaderPso => "shader_pso",
+            Self::StreamingTraversal => "streaming_traversal",
+            Self::UnityGc => "unity_gc",
+            Self::VramSpill => "vram_spill",
+            Self::DwmFallback => "dwm_fallback",
+            Self::GpuQueueSat => "gpu_queue_sat",
+            Self::ClockOscillation => "clock_oscillation",
+            Self::ThermalPowerThrottle => "thermal_power_throttle",
+            Self::CpuSingleThread => "cpu_single_thread",
+            Self::Unknown => "unknown",
+        }
+    }
+
     pub fn hint(self, engine: EngineKind) -> &'static str {
         match self {
             Self::ShaderPso if engine.is_unreal() => {
@@ -136,6 +152,24 @@ pub struct Finding {
     pub first_at_s: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpikeDetail {
+    pub at_s: f32,
+    pub frametime_ms: f32,
+    pub cause: Cause,
+    pub present_mode: PresentMode,
+    pub iflip_dropped: bool,
+    pub gpu_util: f32,
+    pub gpu_mhz: u32,
+    pub vram_pct: f32,
+    pub pcie_mb_s: f32,
+    pub disk_mb_s: f32,
+    pub top_thread_pct: f32,
+    pub shader_thread_pct: f32,
+    pub stream_thread_pct: f32,
+    pub main_thread_pct: f32,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Report {
     pub threshold_ms: f32,
@@ -145,6 +179,7 @@ pub struct Report {
     pub iflip_drops: u32,
     pub dominant_mode: PresentMode,
     pub findings: Vec<Finding>,
+    pub spikes: Vec<SpikeDetail>,
 }
 
 /// Limiar padrão de engasgo (CapFrameX/PresentMon): > 2x mediana e pelo menos +12 ms acima da mediana.
@@ -266,11 +301,13 @@ pub fn analyze(frame_ms: &[f32], frame_at_ms: &[f32], samples: &[SecondSample], 
 
     let gc_mask = unity_gc_mask(&spikes, samples, ctx.engine);
     let mut counts: std::collections::HashMap<Cause, (u32, f32, f32)> = std::collections::HashMap::new();
+    let mut details = Vec::with_capacity(spikes.len());
     for (idx, &(at_s, ms)) in spikes.iter().enumerate() {
+        let sec = nearest(samples, at_s);
         let cause = if gc_mask[idx] {
             Cause::UnityGc
-        } else if let Some(sec) = nearest(samples, at_s) {
-            classify_sample(sec, ctx)
+        } else if let Some(s) = sec {
+            classify_sample(s, ctx)
         } else {
             Cause::Unknown
         };
@@ -278,6 +315,23 @@ pub fn analyze(frame_ms: &[f32], frame_at_ms: &[f32], samples: &[SecondSample], 
         entry.0 += 1;
         entry.1 = entry.1.max(ms);
         entry.2 = entry.2.min(at_s);
+        let vram_pct = sec.filter(|s| s.vram_total > 0).map_or(0.0, |s| (s.vram_used as f64 / s.vram_total as f64 * 100.0) as f32);
+        details.push(SpikeDetail {
+            at_s,
+            frametime_ms: ms,
+            cause,
+            present_mode: sec.map_or(PresentMode::Unknown, |s| s.present_mode),
+            iflip_dropped: sec.is_some_and(|s| s.iflip_dropped),
+            gpu_util: sec.map_or(0.0, |s| s.gpu_util),
+            gpu_mhz: sec.map_or(0, |s| s.gpu_mhz),
+            vram_pct,
+            pcie_mb_s: sec.map_or(0.0, |s| s.pcie_mb_s),
+            disk_mb_s: sec.map_or(0.0, |s| s.game_disk_mb_s),
+            top_thread_pct: sec.map_or(0.0, |s| s.threads.top_pct),
+            shader_thread_pct: sec.map_or(0.0, |s| s.threads.shader_pct),
+            stream_thread_pct: sec.map_or(0.0, |s| s.threads.stream_pct),
+            main_thread_pct: sec.map_or(0.0, |s| s.threads.main_pct),
+        });
     }
     let mut findings: Vec<Finding> = counts
         .into_iter()
@@ -285,6 +339,7 @@ pub fn analyze(frame_ms: &[f32], frame_at_ms: &[f32], samples: &[SecondSample], 
         .collect();
     findings.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.worst_ms.total_cmp(&a.worst_ms)));
     out.findings = findings;
+    out.spikes = details;
     out
 }
 
@@ -376,6 +431,10 @@ mod tests {
         assert_eq!(rep.gameplay_spikes, 4);
         assert_eq!(rep.findings[0].cause, Cause::UnityGc);
         assert_eq!(rep.findings[0].count, 4);
+        assert_eq!(rep.spikes.len(), 4);
+        assert_eq!(rep.spikes[0].cause, Cause::UnityGc);
+        assert_eq!(rep.spikes[0].cause.csv_name(), "unity_gc");
+        assert!((rep.spikes[0].vram_pct - 50.0).abs() < 0.5);
     }
 
     #[test]
