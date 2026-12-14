@@ -549,7 +549,7 @@ mod tests {
     use super::*;
 
     const HASH: &str = "360cfbae370949f89925285793bd26beec8e113d3200fc33136e05a5ce08eacf";
-    const SIG: &str = "ed191d9aa7a18fa89809eaabdf41739d5d5d95d8618dd301699f819c4b37fdab6ab830320d59d662afa632cf91a8319bd08e505c39aa89737558003ddc4e6123";
+    const SIG: &str = "5a9a0cd1ede0d59d95d82c8c024536b32f6f4568bafe08df14ee593013a21e236aaaa3aa3e31b136da229cf948853261f09140696c756ee5bd87573c37d4c5a6";
 
     fn sig() -> Vec<u8> {
         (0..SIG.len()).step_by(2).map(|i| u8::from_str_radix(&SIG[i..i + 2], 16).unwrap()).collect()
