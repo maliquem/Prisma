@@ -615,7 +615,7 @@ fn collect_storage(elevated: bool) -> StorageSnap {
         }
         let matched: Vec<u32> = raw_disks
             .iter()
-            .filter(|d| event_matches_disk(ev_model, ev_serial, &d.model, &d.serial))
+            .filter(|d| event_matches_disk(ev_model, ev_serial, &d.name, &d.serial))
             .map(|d| d.number)
             .collect();
         if matched.len() == 1 {
@@ -681,7 +681,7 @@ fn collect_storage(elevated: bool) -> StorageSnap {
         let mut classpnp_retries = 0u32;
         let mut classpnp_media = 0u32;
         for &(n, kind, model, serial) in &classpnp_parsed {
-            if n == d.number && event_matches_disk(model, serial, &d.model, &d.serial) {
+            if n == d.number && event_matches_disk(model, serial, &d.name, &d.serial) {
                 match kind {
                     ClassPnpKind::Ignore => {}
                     ClassPnpKind::TransientRetry => classpnp_retries += 1,

@@ -2112,7 +2112,7 @@ fn draw_ai_mode(ui: &mut Ui, app: &mut App, a: Rect) {
                     let cb_r = rect(ix, ay, 22.0, 22.0);
                     ui.c.round(cb_r, 5.0, REC.alpha(0.14));
                     ui.c.round_line(cb_r, 5.0, REC.alpha(0.45), 1.0);
-                    ui.c.text_raw(cb_r, "×", 13.0, REC, Align::Center, Weight::Bold);
+                    ui.c.text_raw(cb_r, "×", 13.0, REC, Align::Center, Weight::Semibold);
                 } else if ui.check_box(&format!("ai-act-cb-{idx}"), rect(ix, ay, 22.0, 22.0), &act.title, &mut checked) {
                     if checked {
                         app.diag.ai_selected_actions.insert(act.id.clone());
