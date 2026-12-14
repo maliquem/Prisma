@@ -5493,3 +5493,28 @@ IA respondeu em texto livre; veja os detalhes no painel.	ИИ ответил о�
 IA Admin: {} comando(s) OK, {} bloqueado(s)/falha(s).	ИИ Админ: {} выполнено, {} заблокировано/ошибка.
 {} CLI(s) de IA detectado(s) no sistema.	Обнаружено ИИ CLI в системе: {}.
 Informe o comando do CLI customizado antes de iniciar.	Укажите команду для своего CLI перед запуском.
+O Windows demorou no flush de encerramento neste volume, mas o SMART do disco está saudável e sem erros de hardware; investigue antivírus/filtros de sistema de arquivos, drivers de storage ou processos travados.	Windows долго сбрасывал кэш при завершении работы на этом томе, но SMART диска в норме и без аппаратных ошибок; проверьте антивирус/фильтры ФС, драйверы накопителей или зависшие процессы.
+SMART não foi lido neste modo; rode Como Admin para confirmar o estado físico do disco.	SMART не прочитан в этом режиме; запустите от имени администратора для проверки физического состояния диска.
+Storage-ClassPnP (erro de mídia/dados): {} eventos em 30 dias.	Storage-ClassPnP (ошибка носителя/данных): {} событий за 30 дней.
+O contador de desgaste estimado (TBW) do SSD atingiu a faixa final de garantia, sem erros físicos de mídia registrados. Planeje backup e substituição preventiva.	Расчётный износ SSD (TBW) достиг конца гарантийного ресурса без физических ошибок носителя. Запланируйте резервную копию и профилактическую замену.
+Reset de controladora (Event ID 129): {} evento(s) em 30 dias.	Сброс контроллера (Event ID 129): {} событий за 30 дней.
+Múltiplos discos NVMe detectados e o log `stornvme` não informa o número da unidade; atribuição indicativa.	Обнаружено несколько дисков NVMe, а журнал `stornvme` не указывает номер накопителя; привязка ориентировочная.
+Resets de barramento/controladora em {} ({})	Сбросы шины/контроллера на {} ({})
+O SMART do disco está saudável ({}% restantes, 0 erros de mídia). Resets Event ID 129 costumam vir de economia de energia PCIe/APST, driver da controladora, encaixe M.2/cabo SATA ou picos de gravação — não indicam defeito físico automático.	SMART диска в норме (остаток {}%, 0 ошибок носителя). Сбросы Event ID 129 обычно вызваны энергосбережением PCIe/APST, драйвером контроллера, контактом M.2/SATA или пиками записи и сами по себе не означают поломку.
+A controladora reiniciou a comunicação com o disco (Event ID 129). Confira driver da controladora, economia de energia PCIe/ASPM e encaixe/cabo; rode Como Admin para ler o SMART.	Контроллер перезапустил связь с диском (Event ID 129). Проверьте драйвер контроллера, энергосбережение PCIe/ASPM и кабель/разъём; запустите от имени администратора для чтения SMART.
+`disk` ID 7: {} eventos em 30 dias.	`disk` ID 7: {} событий за 30 дней.
+Divergência entre Windows e SMART em {} ({})	Расхождение между Windows и SMART на {} ({})
+O Windows registrou erros de leitura/gravação, mas o SMART reporta disco saudável ({}% e 0 erros de mídia). Antes de condenar o SSD/HD, verifique cabo SATA/encaixe M.2, driver da controladora e se houve troca recente de unidade.	Windows зафиксировала ошибки чтения/записи, но SMART сообщает о здоровом диске ({}% и 0 ошибок носителя). Прежде чем списывать SSD/HDD, проверьте кабель SATA/слот M.2, драйвер контроллера и не менялся ли диск.
+Storage-ClassPnP (500/502/505 filtrados): {} ocorrências em 30 dias.	Storage-ClassPnP (отфильтрованные 500/502/505): {} событий за 30 дней.
+Retentativas transitórias de E/S em {} ({})	Временные повторы ввода-вывода на {} ({})
+O driver de armazenamento registrou retentativas sem erro físico de mídia (comum em suspensão, USB/adaptador ou pico de fila de E/S).	Драйвер хранения зафиксировал повторы без физической ошибки носителя (обычно при сне, USB-адаптере или всплеске очереди I/O).
+NTFS ID 55 (estrutura do volume): {} eventos em 30 dias.	NTFS ID 55 (структура тома): {} событий за 30 дней.
+Desligamentos incorretos registrados no SMART: {}.	Некорректных отключений питания по SMART: {}.
+Inconsistência lógica NTFS em {} ({})	Логическая ошибка NTFS на {} ({})
+O Windows registrou erro de estrutura do sistema de arquivos NTFS (Event ID 55). Com SMART saudável, isso aponta para falha lógica (ex.: queda de energia/desligamento forçado), não defeito físico no SSD/HD.	Windows зафиксировала ошибку структуры ФС NTFS (Event ID 55). При здоровом SMART это указывает на логический сбой (напр., отключение питания), а не на физический дефект SSD/HDD.
+Verificar sistema de arquivos de {}	Проверить файловую систему {}
+Faça backup dos arquivos importantes antes de qualquer reparo de sistema de arquivos.	Сделайте резервную копию важных файлов перед любым восстановлением файловой системы.
+SMART confirma hardware saudável (seguro verificar NTFS).	SMART подтверждает исправность диска (проверка NTFS безопасна).
+Leia o SMART como Admin antes de rodar reparos intensivos.	Прочитайте SMART от имени администратора перед интенсивным восстановлением.
+1. Abra Discos e redes > Ferramentas no Prisma e clique em Analisar (somente leitura) para {}.	1. Откройте Диски и сети > Инструменты в Prisma и нажмите Анализировать (только чтение) для {}.
+Abrir Discos e redes	Открыть Диски и сети

@@ -5493,3 +5493,28 @@ IA respondeu em texto livre; veja os detalhes no painel.	AI 返回了纯文本�
 IA Admin: {} comando(s) OK, {} bloqueado(s)/falha(s).	AI 管理员操作：{} 成功，{} 被拦截或失败。
 {} CLI(s) de IA detectado(s) no sistema.	系统上检测到 {} 个 AI CLI。
 Informe o comando do CLI customizado antes de iniciar.	启动前请填写自定义 CLI 命令。
+O Windows demorou no flush de encerramento neste volume, mas o SMART do disco está saudável e sem erros de hardware; investigue antivírus/filtros de sistema de arquivos, drivers de storage ou processos travados.	Windows 在该卷关机刷盘时耗时过长，但磁盘 SMART 健康且无硬件错误；请排查杀毒/文件系统过滤驱动、存储驱动或卡住的进程。
+SMART não foi lido neste modo; rode Como Admin para confirmar o estado físico do disco.	当前模式下未读取 SMART；请以管理员身份运行以确认磁盘物理状态。
+Storage-ClassPnP (erro de mídia/dados): {} eventos em 30 dias.	Storage-ClassPnP（介质/数据错误）：30 天内 {} 次事件。
+O contador de desgaste estimado (TBW) do SSD atingiu a faixa final de garantia, sem erros físicos de mídia registrados. Planeje backup e substituição preventiva.	SSD 的预计损耗计数（TBW）已接近保修末期，但未记录物理介质错误。请提前备份并计划预防性更换。
+Reset de controladora (Event ID 129): {} evento(s) em 30 dias.	控制器重置（Event ID 129）：30 天内 {} 次事件。
+Múltiplos discos NVMe detectados e o log `stornvme` não informa o número da unidade; atribuição indicativa.	检测到多块 NVMe 硬盘且 `stornvme` 日志未提供盘号；归属仅供参考。
+Resets de barramento/controladora em {} ({})	{} ({}) 的总线/控制器重置
+O SMART do disco está saudável ({}% restantes, 0 erros de mídia). Resets Event ID 129 costumam vir de economia de energia PCIe/APST, driver da controladora, encaixe M.2/cabo SATA ou picos de gravação — não indicam defeito físico automático.	磁盘 SMART 健康（剩余 {}%，0 介质错误）。Event ID 129 重置通常源于 PCIe/APST 省电、控制器驱动、M.2/SATA 接触或写入峰值——并不自动代表硬件故障。
+A controladora reiniciou a comunicação com o disco (Event ID 129). Confira driver da controladora, economia de energia PCIe/ASPM e encaixe/cabo; rode Como Admin para ler o SMART.	控制器重置了与磁盘的通信（Event ID 129）。请检查控制器驱动、PCIe/ASPM 省电与接口/线缆；以管理员身份运行以读取 SMART。
+`disk` ID 7: {} eventos em 30 dias.	`disk` ID 7：30 天内 {} 次事件。
+Divergência entre Windows e SMART em {} ({})	{} ({}) 的 Windows 与 SMART 报告不一致
+O Windows registrou erros de leitura/gravação, mas o SMART reporta disco saudável ({}% e 0 erros de mídia). Antes de condenar o SSD/HD, verifique cabo SATA/encaixe M.2, driver da controladora e se houve troca recente de unidade.	Windows 记录了读写错误，但 SMART 显示磁盘健康（{}% 且 0 介质错误）。判定 SSD/HDD 损坏前，请检查 SATA 线/M.2 插槽、控制器驱动及近期是否更换过硬盘。
+Storage-ClassPnP (500/502/505 filtrados): {} ocorrências em 30 dias.	Storage-ClassPnP（已过滤 500/502/505）：30 天内 {} 次。
+Retentativas transitórias de E/S em {} ({})	{} ({}) 上的瞬时 I/O 重试
+O driver de armazenamento registrou retentativas sem erro físico de mídia (comum em suspensão, USB/adaptador ou pico de fila de E/S).	存储驱动记录了无物理介质错误的重试（常见于休眠唤醒、USB/转接器或 I/O 队列峰值）。
+NTFS ID 55 (estrutura do volume): {} eventos em 30 dias.	NTFS ID 55（卷结构）：30 天内 {} 次事件。
+Desligamentos incorretos registrados no SMART: {}.	SMART 记录的非正常关机次数：{}。
+Inconsistência lógica NTFS em {} ({})	{} ({}) 上的 NTFS 逻辑不一致
+O Windows registrou erro de estrutura do sistema de arquivos NTFS (Event ID 55). Com SMART saudável, isso aponta para falha lógica (ex.: queda de energia/desligamento forçado), não defeito físico no SSD/HD.	Windows 记录了 NTFS 文件系统结构错误（Event ID 55）。在 SMART 健康的情况下，这指向逻辑故障（如断电或强制关机），而非 SSD/HDD 物理损坏。
+Verificar sistema de arquivos de {}	检查 {} 的文件系统
+Faça backup dos arquivos importantes antes de qualquer reparo de sistema de arquivos.	运行任何文件系统修复前，请先备份重要文件。
+SMART confirma hardware saudável (seguro verificar NTFS).	SMART 确认硬件健康（可安全检查 NTFS）。
+Leia o SMART como Admin antes de rodar reparos intensivos.	运行深度修复前请先以管理员身份读取 SMART。
+1. Abra Discos e redes > Ferramentas no Prisma e clique em Analisar (somente leitura) para {}.	1. 在 Prisma 中打开 磁盘和网络 > 工具，对 {} 点击 分析（只读）。
+Abrir Discos e redes	打开 磁盘和网络

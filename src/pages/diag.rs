@@ -836,15 +836,22 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             _ => ("PCIe —".to_string(), crate::i18n::tr("Sem telemetria NVML").into_owned()),
         };
 
-        let disk_col = if rep.diagnoses.iter().any(|d| d.code == "DISK_FAIL" || (d.code == "C1" && d.severity == Severity::Critico)) {
-            REC
-        } else if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C1" | "C5" | "DISK_WARN" | "DISK_BUS_RESET" | "DISK_IO_CONFLICT" | "DISK_IO_RETRY" | "DISK_FS_ERR" | "DISK_STALL")) {
-            WARN
-        } else {
-            OK
-        };
-        let crit_disks = rep.snapshot.storage.disks.iter().filter(|d| d.smart_failing || d.smart_media_errors > 0 || d.smart_reallocated > 0 || d.smart_uncorrectable > 0).count();
-        let warn_disks = rep.snapshot.storage.disks.iter().filter(|d| d.smart_warn || d.smart_pending > 0 || d.disk_err_7_30d > 0 || d.controller_reset_129_30d > 0 || d.ntfs_55_30d > 0 || d.classpnp_media_errors_30d > 0).count();
+        let mut crit_keys = std::collections::HashSet::new();
+        let mut warn_keys = std::collections::HashSet::new();
+        for d in &rep.diagnoses {
+            let key = d.id.rsplit('-').next().filter(|s| s.chars().all(|c| c.is_ascii_digit())).unwrap_or(d.id.as_str());
+            if d.code == "DISK_FAIL" || (d.code == "C1" && d.severity == Severity::Critico) {
+                crit_keys.insert(key);
+            } else if matches!(d.code.as_str(), "C1" | "C5" | "DISK_WARN" | "DISK_BUS_RESET" | "DISK_IO_CONFLICT" | "DISK_IO_RETRY" | "DISK_FS_ERR" | "DISK_STALL") {
+                warn_keys.insert(key);
+            }
+        }
+        for k in &crit_keys {
+            warn_keys.remove(k);
+        }
+        let crit_disks = crit_keys.len();
+        let warn_disks = warn_keys.len();
+        let disk_col = if crit_disks > 0 { REC } else if warn_disks > 0 { WARN } else { OK };
         let sys_life = rep.snapshot.storage.disks.iter().find(|d| d.is_windows_disk).and_then(|d| d.smart_life_pct);
         let disk_total = rep.snapshot.storage.disks.len();
         let disk_val = if crit_disks > 0 {
@@ -1538,7 +1545,7 @@ fn measure_ai_mode(app: &App, cw: f32) -> AiLayoutH {
     let hint = cli_status_hint(&app.diag, &app.cfg.diag_ai_cmd);
     let hint_h = wrap_h_raw(&hint, 11.5, Weight::Regular, iw).max(16.0);
     let two_cols = cw >= 720.0;
-    let ack_h = wrap_h(AI_ACK_LABEL, 12.5, Weight::Semibold, (iw - 52.0).max(80.0)).max(24.0) + 18.0;
+    let ack_h = wrap_h(AI_ACK_LABEL, 14.0, Weight::Regular, (iw - 48.0).max(80.0)).max(24.0) + 20.0;
 
     let mut setup_h = 12.0 + 28.0; // header
     setup_h += 42.0; // select CLI
@@ -1648,7 +1655,7 @@ fn measure_ai_mode(app: &App, cw: f32) -> AiLayoutH {
                 h += wrap_h_raw(&a.rationale, 12.0, Weight::Regular, text_w) + 6.0;
             }
             let cmd_txt = format!("[{}] {}", a.shell, a.command);
-            let cmd_box_h = wrap_h_raw(&cmd_txt, 11.5, Weight::Regular, (text_w - 86.0).max(80.0)).max(22.0) + 14.0;
+            let cmd_box_h = wrap_h_raw(&cmd_txt, 11.5, Weight::Regular, (text_w - 92.0).max(80.0)).max(22.0) + 14.0;
             h += cmd_box_h + 6.0;
             if !a.rollback_command.trim().is_empty() {
                 let rb_txt = format!("{}: {}", crate::i18n::tr("Reversão"), a.rollback_command);
@@ -1888,7 +1895,7 @@ fn draw_ai_mode(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     iy += 36.0;
 
-    let ack_h = wrap_h(AI_ACK_LABEL, 12.5, Weight::Semibold, (iw - 52.0).max(80.0)).max(24.0) + 18.0;
+    let ack_h = wrap_h(AI_ACK_LABEL, 14.0, Weight::Regular, (iw - 48.0).max(80.0)).max(24.0) + 20.0;
     let ack_r = rect(ix, iy, iw, ack_h);
     let ack_bg = if app.diag.ai_risk_ack { WARN.alpha(0.09) } else { REC.alpha(0.09) };
     let ack_rim = if app.diag.ai_risk_ack { WARN.alpha(0.42) } else { REC.alpha(0.55) };
@@ -2145,7 +2152,7 @@ fn draw_ai_mode(ui: &mut Ui, app: &mut App, a: Rect) {
                 }
 
                 let cmd_txt = format!("[{}] {}", act.shell, act.command);
-                let cmd_box_h = wrap_h_raw(&cmd_txt, 11.5, Weight::Regular, (text_w - 86.0).max(80.0)).max(22.0) + 14.0;
+                let cmd_box_h = wrap_h_raw(&cmd_txt, 11.5, Weight::Regular, (text_w - 92.0).max(80.0)).max(22.0) + 14.0;
                 let cmd_r = rect(tx, ay, text_w, cmd_box_h);
                 ui.c.round(cmd_r, 6.0, rgb(0x0d121a));
                 ui.c.round_line(cmd_r, 6.0, BORDER, 1.0);

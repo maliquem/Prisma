@@ -501,6 +501,8 @@ fn reg_key_is_blocked(raw_key: &str) -> bool {
         .trim_end_matches('\\')
         .to_ascii_lowercase();
     let k = k.strip_prefix("registry::").unwrap_or(&k);
+    let k = k.replace(":\\", "\\");
+    let k = k.trim_end_matches(':');
     let rest = if let Some(r) = k.strip_prefix("hklm\\").or_else(|| k.strip_prefix("hkey_local_machine\\")) {
         Some(("hklm", r))
     } else if let Some(r) = k.strip_prefix("hkcu\\").or_else(|| k.strip_prefix("hkey_current_user\\")) {
@@ -614,12 +616,14 @@ pub fn check_command_safety(cmd: &str) -> CommandSafety {
     }
 
     // Execução codificada / ofuscada em PowerShell (impossibilita revisão humana legível)
-    let is_ps = has_tok("powershell") || has_tok("powershell.exe") || has_tok("pwsh") || has_tok("pwsh.exe");
+    fn tok_base(t: &str) -> &str {
+        t.trim_matches(|c| c == '"' || c == '\'').rsplit(['\\', '/']).next().unwrap_or(t)
+    }
+    let is_ps = tokens.iter().any(|t| matches!(tok_base(t), "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"));
     let has_ps_enc_flag = tokens.iter().any(|t| {
-        *t == "-ec"
-            || *t == "-enc"
-            || *t == "-encodedcommand"
-            || ((*t).starts_with("-enc") && !(*t).starts_with("-encoding") && "-encodedcommand".starts_with(*t))
+        *t == "-e"
+            || *t == "-ec"
+            || ((*t).starts_with("-en") && !(*t).starts_with("-encoding") && "-encodedcommand".starts_with(*t))
     });
     if is_ps && has_ps_enc_flag {
         return CommandSafety::Blocked("Comando PowerShell ofuscado (`-enc` / `-EncodedCommand`) bloqueado para revisão legível.".into());
@@ -658,17 +662,29 @@ pub fn check_command_safety(cmd: &str) -> CommandSafety {
 
     // Exclusão rasa de hives do Registro
     for (idx, tok) in tokens.iter().enumerate() {
-        if matches!(*tok, "reg" | "reg.exe") && tokens.get(idx + 1) == Some(&"delete") {
-            if let Some(key_tok) = tokens.get(idx + 2) {
-                if reg_key_is_blocked(key_tok) {
+        if matches!(tok_base(tok), "reg" | "reg.exe") && tokens.get(idx + 1) == Some(&"delete") {
+            for arg in tokens.iter().skip(idx + 2) {
+                if matches!(*arg, "|" | "&" | "&&" | ";" | "||") {
+                    break;
+                }
+                if arg.starts_with('/') || arg.starts_with('-') {
+                    continue;
+                }
+                if reg_key_is_blocked(arg) {
                     return CommandSafety::Blocked("Exclusão de hive ou raiz do Registro bloqueada por segurança.".into());
                 }
             }
         }
         if *tok == "remove-item" {
             for arg in tokens.iter().skip(idx + 1) {
-                let low = arg.to_ascii_lowercase();
-                if (low.contains("hklm:") || low.contains("hkcu:") || low.contains("hkcr:") || low.contains("hku:")) && reg_key_is_blocked(&low.replace(':', "")) {
+                if matches!(*arg, "|" | "&" | "&&" | ";" | "||") {
+                    break;
+                }
+                let val = arg.split_once('=').map_or(*arg, |(_, v)| v);
+                if val.starts_with('-') {
+                    continue;
+                }
+                if reg_key_is_blocked(val) {
                     return CommandSafety::Blocked("Exclusão rasa de chave do Registro via PowerShell bloqueada.".into());
                 }
             }
@@ -974,6 +990,21 @@ fn spawn_stream_reader<R: Read + Send + 'static>(mut reader: R, live_log: Arc<Mu
     })
 }
 
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
 pub fn run_investigation(
     kind: CliKind,
     custom_cmd: &str,
@@ -1066,12 +1097,12 @@ pub fn run_investigation(
     let mut timed_out = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
+            kill_process_tree(&mut child);
             cancelled = true;
             break;
         }
         if started.elapsed() >= INVESTIGATION_TIMEOUT {
-            let _ = child.kill();
+            kill_process_tree(&mut child);
             timed_out = true;
             break;
         }
@@ -1621,6 +1652,17 @@ pub fn run_arg() -> Option<i32> {
 
 // ---------- Abertura interativa em terminal com Admin ----------
 
+fn ps_call_line(exe: &Path, args_ps: &str) -> String {
+    // PowerShell executa `.cmd`/`.bat` diretamente com `&` sem passar por `cmd.exe /C`,
+    // evitando que o parser do cmd remova aspas de caminhos com espaço.
+    let exe_q = ps_quote(&exe.display().to_string());
+    if args_ps.is_empty() {
+        format!("& {exe_q}")
+    } else {
+        format!("& {exe_q} {args_ps}")
+    }
+}
+
 pub fn launch_interactive_cli(
     kind: CliKind,
     custom_cmd: &str,
@@ -1649,18 +1691,7 @@ pub fn launch_interactive_cli(
     };
 
     let dir_q = ps_quote(&session_dir.display().to_string());
-    let exe_q = ps_quote(&exe.display().to_string());
-    let call_line = if is_cmd_shim(&exe) {
-        if args_ps.is_empty() {
-            format!("& cmd.exe /C {exe_q}")
-        } else {
-            format!("& cmd.exe /C {exe_q} {args_ps}")
-        }
-    } else if args_ps.is_empty() {
-        format!("& {exe_q}")
-    } else {
-        format!("& {exe_q} {args_ps}")
-    };
+    let call_line = ps_call_line(&exe, &args_ps);
 
     let ps_cmd = format!(
         "{banner}Set-Location -LiteralPath {dir_q}; \
@@ -1719,7 +1750,19 @@ mod tests {
         assert!(matches!(check_command_safety("powershell -ec ZQBjAGgAbwA="), CommandSafety::Blocked(_)));
         assert!(matches!(check_command_safety("net user hacker P@ss /add"), CommandSafety::Blocked(_)));
         assert!(matches!(check_command_safety("reg delete HKLM\\SYSTEM /f"), CommandSafety::Blocked(_)));
+        assert!(matches!(check_command_safety("reg delete /f HKLM\\SYSTEM"), CommandSafety::Blocked(_)));
         assert!(matches!(check_command_safety("reg delete HKLM\\SAM\\Foo /f"), CommandSafety::Blocked(_)));
+        assert!(matches!(check_command_safety("Remove-Item Registry::HKEY_LOCAL_MACHINE\\SYSTEM -Recurse"), CommandSafety::Blocked(_)));
+        assert!(matches!(check_command_safety("Remove-Item HKLM:\\SOFTWARE -Recurse"), CommandSafety::Blocked(_)));
+        assert!(matches!(
+            check_command_safety("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -enc SQBFAFgA"),
+            CommandSafety::Blocked(_)
+        ));
+        assert!(matches!(check_command_safety("powershell -e SQBFAFgA"), CommandSafety::Blocked(_)));
+        assert_eq!(
+            ps_call_line(Path::new("C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\gemini.cmd"), "'--model' 'pro'"),
+            "& 'C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\gemini.cmd' '--model' 'pro'"
+        );
 
         assert_eq!(check_command_safety("chkdsk C: /scan"), CommandSafety::Safe);
         assert_eq!(check_command_safety("sfc /scannow"), CommandSafety::Safe);

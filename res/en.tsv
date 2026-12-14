@@ -5494,3 +5494,28 @@ IA respondeu em texto livre; veja os detalhes no painel.	AI replied in plain tex
 IA Admin: {} comando(s) OK, {} bloqueado(s)/falha(s).	AI Admin: {} command(s) OK, {} blocked/failed.
 {} CLI(s) de IA detectado(s) no sistema.	{} AI CLI(s) detected on the system.
 Informe o comando do CLI customizado antes de iniciar.	Enter the custom CLI command before starting.
+O Windows demorou no flush de encerramento neste volume, mas o SMART do disco está saudável e sem erros de hardware; investigue antivírus/filtros de sistema de arquivos, drivers de storage ou processos travados.	Windows stalled on shutdown flush for this volume, but the disk's SMART reports healthy with no hardware errors; investigate antivirus/filesystem filters, storage drivers, or stuck processes.
+SMART não foi lido neste modo; rode Como Admin para confirmar o estado físico do disco.	SMART was not read in this mode; run As Admin to confirm the disk's physical health.
+Storage-ClassPnP (erro de mídia/dados): {} eventos em 30 dias.	Storage-ClassPnP (media/data error): {} event(s) in 30 days.
+O contador de desgaste estimado (TBW) do SSD atingiu a faixa final de garantia, sem erros físicos de mídia registrados. Planeje backup e substituição preventiva.	The SSD's estimated wear counter (TBW) has reached the end of its warranty range, with no physical media errors recorded. Plan a backup and preventive replacement.
+Reset de controladora (Event ID 129): {} evento(s) em 30 dias.	Controller reset (Event ID 129): {} event(s) in 30 days.
+Múltiplos discos NVMe detectados e o log `stornvme` não informa o número da unidade; atribuição indicativa.	Multiple NVMe drives detected and the `stornvme` log does not report a unit number; attribution is indicative.
+Resets de barramento/controladora em {} ({})	Bus/controller resets on {} ({})
+O SMART do disco está saudável ({}% restantes, 0 erros de mídia). Resets Event ID 129 costumam vir de economia de energia PCIe/APST, driver da controladora, encaixe M.2/cabo SATA ou picos de gravação — não indicam defeito físico automático.	Disk SMART is healthy ({}% remaining, 0 media errors). Event ID 129 resets usually come from PCIe/APST power saving, controller drivers, M.2/SATA seating, or write bursts — they do not automatically indicate hardware failure.
+A controladora reiniciou a comunicação com o disco (Event ID 129). Confira driver da controladora, economia de energia PCIe/ASPM e encaixe/cabo; rode Como Admin para ler o SMART.	The controller reset communication with the disk (Event ID 129). Check the controller driver, PCIe/ASPM power saving, and M.2/SATA seating; run As Admin to read SMART.
+`disk` ID 7: {} eventos em 30 dias.	`disk` ID 7: {} event(s) in 30 days.
+Divergência entre Windows e SMART em {} ({})	Mismatch between Windows and SMART on {} ({})
+O Windows registrou erros de leitura/gravação, mas o SMART reporta disco saudável ({}% e 0 erros de mídia). Antes de condenar o SSD/HD, verifique cabo SATA/encaixe M.2, driver da controladora e se houve troca recente de unidade.	Windows logged read/write errors, but SMART reports a healthy drive ({}% and 0 media errors). Before condemning the SSD/HDD, check the SATA cable/M.2 slot, controller driver, and whether a drive was recently swapped.
+Storage-ClassPnP (500/502/505 filtrados): {} ocorrências em 30 dias.	Storage-ClassPnP (filtered 500/502/505): {} occurrence(s) in 30 days.
+Retentativas transitórias de E/S em {} ({})	Transient I/O retries on {} ({})
+O driver de armazenamento registrou retentativas sem erro físico de mídia (comum em suspensão, USB/adaptador ou pico de fila de E/S).	The storage driver logged retries with no physical media error (common during sleep, USB/adapters, or I/O queue spikes).
+NTFS ID 55 (estrutura do volume): {} eventos em 30 dias.	NTFS ID 55 (volume structure): {} event(s) in 30 days.
+Desligamentos incorretos registrados no SMART: {}.	Unsafe shutdowns recorded in SMART: {}.
+Inconsistência lógica NTFS em {} ({})	NTFS logical inconsistency on {} ({})
+O Windows registrou erro de estrutura do sistema de arquivos NTFS (Event ID 55). Com SMART saudável, isso aponta para falha lógica (ex.: queda de energia/desligamento forçado), não defeito físico no SSD/HD.	Windows logged an NTFS filesystem structure error (Event ID 55). With healthy SMART, this points to a logical issue (e.g., power loss or forced shutdown) rather than physical SSD/HDD failure.
+Verificar sistema de arquivos de {}	Check filesystem on {}
+Faça backup dos arquivos importantes antes de qualquer reparo de sistema de arquivos.	Back up important files before running any filesystem repair.
+SMART confirma hardware saudável (seguro verificar NTFS).	SMART confirms healthy hardware (safe to check NTFS).
+Leia o SMART como Admin antes de rodar reparos intensivos.	Read SMART as Admin before running intensive repairs.
+1. Abra Discos e redes > Ferramentas no Prisma e clique em Analisar (somente leitura) para {}.	1. Open Disks and networks > Tools in Prisma and click Analyze (read-only) for {}.
+Abrir Discos e redes	Open Disks and networks

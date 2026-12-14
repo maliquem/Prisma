@@ -898,7 +898,7 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             || (d.smart_pending > 0 && (d.disk_err_7_30d > 0 || d.disk_err_11_51_153_157 > 0))
             || (d.disk_err_7_30d >= 5 && !smart_healthy)
             || (d.classpnp_media_errors_30d >= 3 && !smart_healthy)
-            || (d.controller_reset_129_30d >= 3 && d.disk_err_7_30d > 0);
+            || (d.controller_reset_129_30d >= 3 && d.disk_err_7_30d > 0 && !smart_healthy);
         let preventive_disk = !critical_disk
             && (d.smart_pending > 0
                 || d.smart_reallocated > 0
@@ -3067,6 +3067,26 @@ mod tests {
         let rep = evaluate_snapshot(s);
         assert!(!rep.diagnoses.iter().any(|d| d.code == "DISK_FAIL"), "healthy SMART without media/CRC proof should emit DISK_IO_CONFLICT");
         assert!(rep.diagnoses.iter().any(|d| d.code == "DISK_IO_CONFLICT"));
+    }
+
+    #[test]
+    fn healthy_nvme_with_disk7_and_bus_resets_does_not_trigger_disk_fail() {
+        let mut s = base_healthy_snap();
+        s.storage.disks[0].model = "SM2P41D8Q-512GC1".into();
+        s.storage.disks[0].smart_read = true;
+        s.storage.disks[0].smart_life_pct = Some(98);
+        s.storage.disks[0].smart_spare_pct = Some(100);
+        s.storage.disks[0].smart_spare_min_pct = Some(10);
+        s.storage.disks[0].smart_critical_warning = 0;
+        s.storage.disks[0].smart_media_errors = 0;
+        s.storage.disks[0].smart_error_log_entries = 0;
+        s.storage.disks[0].disk_err_7_30d = 1;
+        s.storage.disks[0].controller_reset_129_30d = 3;
+
+        let rep = evaluate_snapshot(s);
+        assert!(!rep.diagnoses.iter().any(|d| d.code == "DISK_FAIL"));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "DISK_IO_CONFLICT"));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "DISK_BUS_RESET"));
     }
 
     #[test]

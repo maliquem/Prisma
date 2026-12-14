@@ -526,15 +526,20 @@ fn norm_disk_id(s: &str) -> String {
 }
 
 pub(crate) fn event_matches_disk(ev_model: Option<&str>, ev_serial: Option<&str>, d_model: &str, d_serial: &str) -> bool {
-    if let Some(m) = ev_model.map(norm_disk_id).filter(|s| !s.is_empty()) {
+    let has_model = ev_model.map(norm_disk_id).filter(|s| !s.is_empty());
+    if let Some(m) = has_model.as_deref() {
         let dm = norm_disk_id(d_model);
-        if !dm.is_empty() && !(dm.contains(&m) || m.contains(&dm)) {
+        if !dm.is_empty() && !(dm.contains(m) || m.contains(&dm)) {
             return false;
         }
     }
     if let Some(sr) = ev_serial.map(norm_disk_id).filter(|s| s.len() >= 4) {
         let ds = norm_disk_id(d_serial);
-        if ds.len() >= 4 && !(ds.contains(&sr) || sr.contains(&ds)) {
+        if ds.len() < 4 {
+            if has_model.is_none() {
+                return false;
+            }
+        } else if !(ds.contains(&sr) || sr.contains(&ds)) {
             return false;
         }
     }
@@ -1760,6 +1765,7 @@ mod tests {
         assert!(event_matches_disk(Some("SM2P41D8Q-512GC1"), Some("KP40291N1SNE"), "SM2P41D8Q-512GC1", "KP40291N1SNE"));
         assert!(!event_matches_disk(Some("SanDisk Ultra USB"), Some("4C53000123"), "SM2P41D8Q-512GC1", "KP40291N1SNE"));
         assert!(!event_matches_disk(None, Some("OTHER_SERIAL_999"), "SM2P41D8Q-512GC1", "KP40291N1SNE"));
+        assert!(!event_matches_disk(None, Some("OTHER_SERIAL_999"), "SM2P41D8Q-512GC1", ""));
         assert!(event_matches_disk(None, None, "SM2P41D8Q-512GC1", "KP40291N1SNE"));
     }
 }

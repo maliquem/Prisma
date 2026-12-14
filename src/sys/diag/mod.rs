@@ -673,11 +673,17 @@ pub fn sanitize_pii(text: &str) -> String {
     let mut out = text.to_string();
     if let Ok(profile) = std::env::var("USERPROFILE") {
         if !profile.is_empty() {
+            let escaped = profile.replace('\\', "\\\\");
+            if escaped != profile {
+                out = replace_ci(&out, &escaped, "%USERPROFILE%");
+            }
             out = replace_ci(&out, &profile, "%USERPROFILE%");
         }
     }
     if let Ok(user) = std::env::var("USERNAME") {
         if user.len() >= 3 {
+            let pat_esc = format!("\\\\Users\\\\{user}");
+            out = replace_ci(&out, &pat_esc, "\\\\Users\\\\<usuario>");
             let pat = format!("\\Users\\{user}");
             out = replace_ci(&out, &pat, "\\Users\\<usuario>");
         }
@@ -789,5 +795,17 @@ mod tests {
     fn sanitize_replaces_case_insensitively() {
         let out = replace_ci("C:\\Users\\Maria\\AppData\\Local\\Temp", "c:\\users\\maria", "%USERPROFILE%");
         assert_eq!(out, "%USERPROFILE%\\AppData\\Local\\Temp");
+    }
+
+    #[test]
+    fn sanitize_redacts_json_escaped_user_paths_preserving_valid_json() {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        if user.len() >= 3 {
+            let sample = serde_json::json!({ "path": format!("D:\\Users\\{user}\\.cargo") }).to_string();
+            let red = sanitize_pii(&sample);
+            assert!(!red.to_ascii_lowercase().contains(&format!("users\\\\{}", user.to_ascii_lowercase())));
+            let parsed: serde_json::Value = serde_json::from_str(&red).expect("sanitized JSON must stay valid");
+            assert!(parsed["path"].as_str().unwrap().contains("<usuario>") || parsed["path"].as_str().unwrap().contains("%USERPROFILE%"));
+        }
     }
 }
