@@ -24,7 +24,7 @@ const BUS_RAID: u32 = 8;
 const BUS_SAS: u32 = 10;
 const BUS_SATA: u32 = 11;
 const BUS_FILE: u32 = 15;
-const BUS_NVME: u32 = 17;
+pub(crate) const BUS_NVME: u32 = 17;
 
 fn open(path: &str, access: u32) -> Option<HANDLE> {
     unsafe {
@@ -288,74 +288,179 @@ pub struct Health {
     pub reallocated: u64,
     pub media_errors: u64,
     pub life_pct: Option<u32>,
+    pub predictive_fail: bool,
+    pub critical_warning: u8,
+    pub spare_pct: Option<u32>,
+    pub spare_min_pct: Option<u32>,
+    pub unsafe_shutdowns: u64,
+    pub error_log_entries: u64,
+    pub temp_warn_min: u32,
+    pub temp_crit_min: u32,
+    pub is_nvme: bool,
 }
 
-fn nvme(h: HANDLE) -> Option<Health> {
-    let mut buf = vec![0u8; 8 + 40 + 512];
-    buf[..4].copy_from_slice(&50u32.to_le_bytes());
-    let spec: [u32; 6] = [3, 2, 2, 0, 40, 512];
-    for (i, v) in spec.iter().enumerate() {
-        buf[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
+pub(crate) fn parse_nvme_log(d: &[u8]) -> Option<Health> {
+    if d.len() < 176 || !d.iter().any(|&b| b != 0) {
+        return None;
     }
-    let input = buf.clone();
-    ioctl(h, QUERY_PROPERTY, &input, &mut buf)?;
-    let off = 8 + u32_at(&buf, 8 + 16) as usize;
-    let d = buf.get(off..off + 512)?;
-    let warn = d[0];
-    let temp = u16::from_le_bytes([d[1], d[2]]) as i32 - 273;
+    let warn = d[0] & 0x3F;
+    let temp_k = u16::from_le_bytes([d[1], d[2]]);
+    let temp = (200..=450).contains(&temp_k).then(|| temp_k as i32 - 273);
     let spare = d[3] as u32;
     let spare_min = d[4] as u32;
+    let spare_valid = spare <= 100 && spare_min <= 100 && (spare > 0 || spare_min > 0);
     let used = d[5] as u32;
-    let written = u64_at(d, 48) * 512_000;
-    let read = u64_at(d, 32) * 512_000;
+    let life = 100u32.saturating_sub(used);
+    let read = u64_at(d, 32).saturating_mul(512_000);
+    let written = u64_at(d, 48).saturating_mul(512_000);
     let cycles = u64_at(d, 112);
     let hours = u64_at(d, 128);
     let unsafe_off = u64_at(d, 144);
-    let errors = u64_at(d, 160);
-    let life = 100u32.saturating_sub(used);
+    let errors = if u64_at(d, 168) > 0 { u64::MAX } else { u64_at(d, 160) };
+    let err_log = if d.len() >= 184 { u64_at(d, 176) } else { 0 };
+    let temp_warn_min = if d.len() >= 196 { u32_at(d, 192) } else { 0 };
+    let temp_crit_min = if d.len() >= 200 { u32_at(d, 196) } else { 0 };
 
+    let predictive_fail = (warn & 0x1D) != 0 || (spare_valid && spare_min > 0 && spare < spare_min);
     let mut notes = Vec::new();
     let mut level = Level::Good;
-    if warn != 0 {
-        level = Level::Risk;
-        notes.push("O próprio disco reportou alerta crítico".to_string());
-    }
-    if errors > 0 {
-        level = Level::Risk;
-        notes.push(format!("{errors} erros de mídia"));
-    }
-    if spare < spare_min {
+
+    if (warn & 0x01) != 0 || (spare_valid && spare_min > 0 && spare < spare_min) {
         level = Level::Risk;
         notes.push("Reserva de blocos abaixo do mínimo".to_string());
     }
-    if level == Level::Good && (life <= 10 || spare < spare_min + 10 || temp >= 70) {
-        level = Level::Warn;
-        notes.push(if life <= 10 { "Pouca vida útil restante".to_string() } else { "Temperatura ou reserva pedem atenção".to_string() });
+    if (warn & 0x04) != 0 {
+        level = Level::Risk;
+        notes.push("Confiabilidade do SSD degradada pelo firmware".to_string());
     }
-    let gb = |v: u64| format!("{:.1} TB", v as f64 / 1e12).replace('.', crate::i18n::comma());
+    if (warn & 0x08) != 0 {
+        level = Level::Risk;
+        notes.push("SSD em modo somente leitura".to_string());
+    }
+    if (warn & 0x10) != 0 {
+        level = Level::Risk;
+        notes.push("Falha na proteção de cache/energia do SSD".to_string());
+    }
+    if (warn & 0x02) != 0 {
+        level = Level::Risk;
+        notes.push("Temperatura crítica reportada pelo firmware".to_string());
+    }
+    if errors > 0 {
+        level = Level::Risk;
+        let msg = if errors == u64::MAX {
+            "Múltiplos erros de mídia/integridade".to_string()
+        } else {
+            format!("{errors} erros de mídia/integridade")
+        };
+        notes.push(msg);
+    }
+    if level == Level::Good {
+        if life <= 10 {
+            level = Level::Warn;
+            notes.push(format!("Pouca vida útil restante ({life}%)"));
+        } else if spare_valid && spare_min > 0 && spare <= spare_min + 5 {
+            level = Level::Warn;
+            notes.push(format!("Reserva de blocos próxima do mínimo ({spare}%)"));
+        } else if let Some(t) = temp.filter(|&c| c >= 75) {
+            level = Level::Warn;
+            notes.push(format!("Temperatura elevada ({t} °C)"));
+        } else if temp_crit_min > 0 {
+            level = Level::Warn;
+            notes.push(format!("Histórico em temperatura crítica ({temp_crit_min} min)"));
+        }
+    }
+
+    let fmt_io = |v: u64| {
+        let gib = v as f64 / (1u64 << 30) as f64;
+        if gib < 1000.0 {
+            format!("{gib:.0} GB")
+        } else {
+            format!("{:.1} TB", v as f64 / 1e12).replace('.', crate::i18n::comma())
+        }
+    };
+    let mut details = vec![("Vida útil restante".into(), format!("{life}%"))];
+    if spare_valid {
+        details.push(("Reserva disponível".into(), format!("{spare}% (mínimo {spare_min}%)")));
+    }
+    details.extend([
+        ("Total escrito".into(), fmt_io(written)),
+        ("Total lido".into(), fmt_io(read)),
+        ("Vezes ligado".into(), cycles.to_string()),
+        ("Desligamentos incorretos".into(), unsafe_off.to_string()),
+        ("Erros de mídia".into(), errors.to_string()),
+    ]);
+    if err_log > 0 {
+        details.push(("Erros no log NVMe".into(), err_log.to_string()));
+    }
+    if temp_crit_min > 0 {
+        details.push(("Tempo em temp. crítica".into(), format!("{temp_crit_min} min")));
+    }
+
     Some(Health {
         level,
-        summary: if notes.is_empty() { "Sem sinais de problema".to_string() } else { notes.join(" · ") },
-        temp: Some(temp),
+        summary: if notes.is_empty() { format!("Saudável ({life}%)") } else { notes.join(" · ") },
+        temp,
         hours: Some(hours),
-        details: vec![
-            ("Vida útil restante".into(), format!("{life}%")),
-            ("Reserva disponível".into(), format!("{spare}% (mínimo {spare_min}%)")),
-            ("Total escrito".into(), gb(written)),
-            ("Total lido".into(), gb(read)),
-            ("Vezes ligado".into(), cycles.to_string()),
-            ("Desligamentos incorretos".into(), unsafe_off.to_string()),
-            ("Erros de mídia".into(), errors.to_string()),
-        ],
+        details,
         media_errors: errors,
         life_pct: Some(life),
+        predictive_fail,
+        critical_warning: warn,
+        spare_pct: spare_valid.then_some(spare),
+        spare_min_pct: spare_valid.then_some(spare_min),
+        unsafe_shutdowns: unsafe_off,
+        error_log_entries: err_log,
+        temp_warn_min,
+        temp_crit_min,
+        is_nvme: true,
         ..Default::default()
     })
 }
 
+fn nvme(h: HANDLE) -> Option<Health> {
+    // Tenta StorageAdapterProtocolSpecificProperty (49) e StorageDeviceProtocolSpecificProperty (50),
+    // com SubValue 0 e NVME_NAMESPACE_ALL (0xFFFFFFFF), validando cabeçalho e offset antes de ler.
+    for (prop_id, sub_val) in [(49u32, 0u32), (49, 0xFFFF_FFFF), (50, 0), (50, 0xFFFF_FFFF)] {
+        let mut input = vec![0u8; 8 + 40 + 512];
+        input[..4].copy_from_slice(&prop_id.to_le_bytes());
+        let spec: [u32; 6] = [3, 2, 2, sub_val, 40, 512];
+        for (i, v) in spec.iter().enumerate() {
+            input[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut out = vec![0u8; 8 + 40 + 512];
+        let Some(got) = ioctl(h, QUERY_PROPERTY, &input, &mut out) else {
+            continue;
+        };
+        if got < 8 + 40 + 176 {
+            continue;
+        }
+        if u32_at(&out, 8) != 3 || u32_at(&out, 12) != 2 {
+            continue;
+        }
+        let data_off = u32_at(&out, 24) as usize;
+        let data_len = u32_at(&out, 28) as usize;
+        if data_off < 40 || data_len < 176 {
+            continue;
+        }
+        let Some(off) = 8usize.checked_add(data_off) else {
+            continue;
+        };
+        if off + 176 > got {
+            continue;
+        }
+        let end = off.saturating_add(data_len.min(512)).min(got);
+        if let Some(health) = parse_nvme_log(&out[off..end]) {
+            return Some(health);
+        }
+    }
+    None
+}
+
 struct Attr {
     id: u8,
+    flags: u16,
     cur: u8,
+    worst: u8,
     raw: u64,
     threshold: u8,
 }
@@ -368,6 +473,7 @@ fn parse_attrs(data: &[u8], thresholds: Option<&[u8]>) -> Vec<Attr> {
         if id == 0 {
             continue;
         }
+        let flags = u16::from_le_bytes([data[o + 1], data[o + 2]]);
         let mut raw = 0u64;
         for b in (0..6).rev() {
             raw = raw << 8 | data[o + 5 + b] as u64;
@@ -375,7 +481,7 @@ fn parse_attrs(data: &[u8], thresholds: Option<&[u8]>) -> Vec<Attr> {
         let threshold = thresholds
             .and_then(|t| (0..30).map(|j| &t[2 + j * 12..14 + j * 12]).find(|e| e[0] == id).map(|e| e[1]))
             .unwrap_or(0);
-        out.push(Attr { id, cur: data[o + 3], raw, threshold });
+        out.push(Attr { id, flags, cur: data[o + 3], worst: data[o + 4], raw, threshold });
     }
     out
 }
@@ -426,48 +532,98 @@ fn sat_task(h: HANDLE, feature: u8) -> Option<[u8; 512]> {
     out.iter().any(|v| *v != 0).then_some(out)
 }
 
+/// Alguns controladores empacotam flags/subcontadores nos bytes altos (48 bits) de atributos de setor.
+fn sector_count(raw: u64) -> u64 {
+    if raw > 0xFFFF_FFFF { raw & 0xFFFF } else { raw }
+}
+
 fn judge_smart(attrs: &[Attr], failing: bool, ssd: bool) -> Health {
     let get = |id: u8| attrs.iter().find(|a| a.id == id);
     let raw = |id: u8| get(id).map_or(0, |a| a.raw);
-    let realloc = raw(5);
-    let pending = raw(197);
-    let uncorrect = raw(198);
-    let reported = raw(187).max(raw(188));
+    let realloc = sector_count(raw(5));
+    let pending = sector_count(raw(197));
+    let uncorrect = sector_count(raw(198));
+    let reported_uncorr = sector_count(raw(187));
+    let spin_retry = sector_count(raw(10));
+    let cmd_timeout = raw(188);
     let mut notes = Vec::new();
     let mut level = Level::Good;
+    let mut predictive_fail = false;
+
     if failing {
         level = Level::Risk;
+        predictive_fail = true;
         notes.push("O próprio disco prevê falha".to_string());
     }
-    if let Some(a) = attrs.iter().find(|a| a.threshold != 0 && a.cur != 0 && a.cur <= a.threshold) {
-        level = Level::Risk;
-        notes.push(format!("Atributo {} abaixo do limite do fabricante", a.id));
+    for a in attrs {
+        if a.threshold == 0 || a.threshold == 255 || a.cur == 0 || a.cur == 255 || a.cur > a.threshold {
+            continue;
+        }
+        let is_temp = matches!(a.id, 190 | 194);
+        let is_prefail = (a.flags & 1) != 0 && !is_temp;
+        if is_prefail {
+            level = Level::Risk;
+            predictive_fail = true;
+            notes.push(format!("Atributo crítico {} ({}/{}; pior {}) abaixo do limite {}", a.id, a.cur, a.threshold, a.worst, a.threshold));
+        } else {
+            if level != Level::Risk {
+                level = Level::Warn;
+            }
+            notes.push(format!("Atributo informativo {} ({}) atingiu o limite {}", a.id, a.cur, a.threshold));
+        }
     }
-    if pending > 0 || uncorrect > 0 {
+    if uncorrect > 0 {
         level = Level::Risk;
-        notes.push(format!("{} setores instáveis", pending.max(uncorrect)));
+        notes.push(format!("{uncorrect} setores incorrigíveis"));
     }
-    if realloc > 0 || reported > 0 || raw(10) > 0 {
-        if level != Level::Risk {
+    if pending > 0 {
+        if pending >= 8 {
+            level = Level::Risk;
+        } else if level != Level::Risk {
+            level = Level::Warn;
+        }
+        notes.push(format!("{pending} setor(es) pendente(s)"));
+    }
+    if realloc > 0 {
+        if !ssd && realloc >= 100 {
+            level = Level::Risk;
+        } else if level != Level::Risk {
             level = Level::Warn;
         }
         notes.push(format!("{realloc} setores realocados"));
     }
-    let temp = get(194).or(get(190)).map(|a| (a.raw & 0xff) as i32);
-    if temp.is_some_and(|t| t >= 55) && level == Level::Good {
+    if !ssd && reported_uncorr > 0 {
+        if level != Level::Risk {
+            level = Level::Warn;
+        }
+        notes.push(format!("{reported_uncorr} erros incorrigíveis reportados (187)"));
+    }
+    if !ssd && spin_retry > 0 {
+        if level != Level::Risk {
+            level = Level::Warn;
+        }
+        notes.push(format!("{spin_retry} retentativas de partida do motor"));
+    }
+
+    let temp = get(194).or(get(190)).map(|a| (a.raw & 0xff) as i32).filter(|t| (1..=110).contains(t));
+    let temp_warn = if ssd { 70 } else { 55 };
+    if temp.is_some_and(|t| t >= temp_warn) && level == Level::Good {
         level = Level::Warn;
         notes.push("Temperatura alta".to_string());
     }
     let hours = get(9).map(|a| a.raw & 0xffff_ffff);
     let life = if ssd {
-        [231u8, 202, 233, 177, 169].iter().find_map(|id| get(*id)).map(|a| a.cur as u32).filter(|v| (1..=100).contains(v))
+        [231u8, 233, 177, 169, 202].iter().find_map(|id| get(*id)).map(|a| a.cur as u32).filter(|v| (0..=100).contains(v))
     } else {
         None
     };
-    if life.is_some_and(|l| l <= 10) && level == Level::Good {
-        level = Level::Warn;
-        notes.push("Pouca vida útil restante".to_string());
+    if level == Level::Good {
+        if let Some(l) = life.filter(|&l| l <= 10) {
+            level = Level::Warn;
+            notes.push(format!("Pouca vida útil restante ({l}%)"));
+        }
     }
+
     let mut details = Vec::new();
     if let Some(l) = life {
         details.push(("Vida útil restante".to_string(), format!("{l}%")));
@@ -477,6 +633,12 @@ fn judge_smart(attrs: &[Attr], failing: bool, ssd: bool) -> Health {
         ("Setores pendentes".to_string(), pending.to_string()),
         ("Setores incorrigíveis".to_string(), uncorrect.to_string()),
     ]);
+    if !ssd && reported_uncorr > 0 {
+        details.push(("Erros incorrigíveis (187)".to_string(), reported_uncorr.to_string()));
+    }
+    if cmd_timeout > 0 {
+        details.push(("Timeouts de comando (188)".to_string(), cmd_timeout.to_string()));
+    }
     if let Some(a) = get(12) {
         details.push(("Vezes ligado".to_string(), a.raw.to_string()));
     }
@@ -488,7 +650,14 @@ fn judge_smart(attrs: &[Attr], failing: bool, ssd: bool) -> Health {
     }
     Health {
         level,
-        summary: if notes.is_empty() { "Sem sinais de problema".to_string() } else { notes.join(" · ") },
+        summary: if notes.is_empty() {
+            match life {
+                Some(l) => format!("Saudável ({l}%)"),
+                None => "Sem sinais de problema".to_string(),
+            }
+        } else {
+            notes.join(" · ")
+        },
         temp,
         hours,
         details,
@@ -497,13 +666,17 @@ fn judge_smart(attrs: &[Attr], failing: bool, ssd: bool) -> Health {
         reallocated: realloc,
         media_errors: 0,
         life_pct: life,
+        predictive_fail,
+        ..Default::default()
     }
 }
 
 pub(crate) fn read_health(number: u32, bus: u32, ssd: bool) -> Health {
     let none = |s: &str| Health { summary: s.to_string(), ..Default::default() };
     let access = (GENERIC_READ.0 | GENERIC_WRITE.0) as u32;
-    let Some(h) = open(&format!("\\\\.\\PhysicalDrive{number}"), access) else {
+    let path = format!("\\\\.\\PhysicalDrive{number}");
+    // NVMe aceita IOCTL_STORAGE_QUERY_PROPERTY sem direito de gravação (sem Admin no driver stornvme).
+    let Some(h) = open(&path, access).or_else(|| (bus == BUS_NVME).then(|| open(&path, 0)).flatten()) else {
         return none("Precisa do Prisma como administrador");
     };
     let out = if bus == BUS_NVME {
@@ -544,18 +717,26 @@ pub fn spawn_health(list: &[Disk], map: HealthMap) {
         let bad = crate::sys::events::bad_blocks(30);
         for (n, bus, ssd) in items {
             let mut h = read_health(n, bus, ssd);
-            // O Windows pode dizer Íntegro enquanto registra blocos ruins: o evento pesa na nota.
             if let Some((_, count, when)) = bad.iter().find(|b| b.0 == n) {
-                let note = format!("{count} blocos com erro em 30 dias");
-                h.summary = if h.level == Level::Good || h.level == Level::Unknown {
-                    format!("{note}, o último em {}", when.replace('T', " "))
+                let when_fmt = when.replace('T', " ");
+                h.details.push(("Eventos disk ID 7 (30 dias)".to_string(), format!("{count} (último em {when_fmt})")));
+                if h.level == Level::Good {
+                    // SMART saudável: só eleva para Atenção se recorrente (>= 3), sem culpar o SMART.
+                    if *count >= 3 {
+                        h.level = Level::Warn;
+                        h.summary = format!("SMART saudável · Windows registrou {count} evento(s) disk ID 7 em 30 dias (último em {when_fmt}) — verifique cabo/controladora");
+                    }
                 } else {
-                    format!("{} · {note}", h.summary)
-                };
-                if h.level != Level::Risk {
-                    h.level = Level::Warn;
+                    let note = format!("{count} blocos com erro em 30 dias");
+                    h.summary = if h.level == Level::Unknown {
+                        format!("{note}, o último em {when_fmt}")
+                    } else {
+                        format!("{} · {note}", h.summary)
+                    };
+                    if h.level != Level::Risk {
+                        h.level = Level::Warn;
+                    }
                 }
-                h.details.push(("Blocos com erro (30 dias)".to_string(), count.to_string()));
             }
             map.lock().unwrap().insert(n, h);
         }
@@ -828,5 +1009,87 @@ mod tests {
         assert_eq!(p.range, Some((100, 2000)));
         assert_eq!(parse_log("a").done, None);
         assert_eq!(parse_log("@@fim x").done, Some(-1));
+    }
+
+    #[test]
+    fn nvme_parse_matches_crystaldiskinfo_screenshot_and_flags_errors() {
+        // Buffer zerado deve ser rejeitado.
+        assert!(parse_nvme_log(&[0u8; 512]).is_none());
+
+        // Payload exato do SM2P41D8Q-512GC1 da captura (98%, 46°C, 100% spare, 10% min, 9 unsafe shutdowns, 0 media errors).
+        let mut d = [0u8; 512];
+        d[0] = 0; // Critical Warning
+        d[1..3].copy_from_slice(&0x013Fu16.to_le_bytes()); // 319 K = 46°C
+        d[3] = 0x64; // 100% spare
+        d[4] = 0x0A; // 10% threshold
+        d[5] = 0x02; // 2% used -> 98% life
+        d[32..40].copy_from_slice(&0x015A_98D2u64.to_le_bytes()); // Data Units Read
+        d[48..56].copy_from_slice(&0x00CC_28DBu64.to_le_bytes()); // Data Units Written
+        d[112..120].copy_from_slice(&0xE5u64.to_le_bytes()); // 229 power cycles
+        d[128..136].copy_from_slice(&0x7B3u64.to_le_bytes()); // 1971 hours
+        d[144..152].copy_from_slice(&9u64.to_le_bytes()); // 9 unsafe shutdowns
+
+        let h = parse_nvme_log(&d).expect("nvme log must parse");
+        assert_eq!(h.level, Level::Good);
+        assert_eq!(h.life_pct, Some(98));
+        assert_eq!(h.temp, Some(46));
+        assert_eq!(h.hours, Some(1971));
+        assert_eq!(h.spare_pct, Some(100));
+        assert_eq!(h.spare_min_pct, Some(10));
+        assert_eq!(h.unsafe_shutdowns, 9);
+        assert_eq!(h.media_errors, 0);
+        assert!(!h.predictive_fail);
+        assert!(h.is_nvme);
+
+        // Critical Warning bit 2 (reliability degraded) -> Risk + predictive_fail.
+        let mut d_crit = d;
+        d_crit[0] = 0x04;
+        let hc = parse_nvme_log(&d_crit).unwrap();
+        assert_eq!(hc.level, Level::Risk);
+        assert!(hc.predictive_fail);
+
+        // Percentage Used = 92 -> 8% life -> Warn.
+        let mut d_worn = d;
+        d_worn[5] = 92;
+        let hw = parse_nvme_log(&d_worn).unwrap();
+        assert_eq!(hw.level, Level::Warn);
+        assert_eq!(hw.life_pct, Some(8));
+        assert!(!hw.predictive_fail);
+    }
+
+    #[test]
+    fn sata_judge_smart_distinguishes_prefail_oldage_and_masks_raw() {
+        let attr = |id, flags, cur, worst, raw, threshold| Attr { id, flags, cur, worst, raw, threshold };
+
+        // 188 (Command Timeout) > 0 e 190 (Old-age temp) abaixo do threshold: NÃO é Risk e NÃO imprime "0 setores realocados".
+        let attrs = vec![
+            attr(5, 0x0033, 100, 100, 0x0001_0000_0000, 10), // bytes altos vendor-specific, low 16 bits == 0!
+            attr(188, 0x0032, 100, 99, 42, 0),
+            attr(190, 0x0022, 40, 35, 60, 45), // old-age (flags & 1 == 0) + temp 60 >= 55
+            attr(194, 0x0022, 60, 40, 40, 0),  // temp 40°C OK
+        ];
+        let h = judge_smart(&attrs, false, false);
+        assert_eq!(h.reallocated, 0);
+        assert_eq!(h.level, Level::Warn);
+        assert!(!h.predictive_fail);
+        assert!(!h.summary.contains("0 setores realocados"), "summary={}", h.summary);
+
+        // Atributo Pre-fail (bit 0 = 1) abaixo do threshold -> Risk + predictive_fail.
+        let prefail_attrs = vec![attr(5, 0x0033, 5, 5, 150, 10)];
+        let hp = judge_smart(&prefail_attrs, false, false);
+        assert_eq!(hp.level, Level::Risk);
+        assert!(hp.predictive_fail);
+
+        // Pending = 4 -> Warn sem predictive_fail.
+        let pend_attrs = vec![attr(197, 0x0012, 100, 100, 4, 0)];
+        let h_pend = judge_smart(&pend_attrs, false, false);
+        assert_eq!(h_pend.level, Level::Warn);
+        assert!(!h_pend.predictive_fail);
+
+        // SSD com 0% de vida útil restante (id 231) preserva Some(0) e dá Warn.
+        let worn_ssd = vec![attr(231, 0x0013, 0, 0, 0, 10)];
+        let h_ssd = judge_smart(&worn_ssd, false, true);
+        assert_eq!(h_ssd.life_pct, Some(0));
+        assert_eq!(h_ssd.level, Level::Warn);
     }
 }

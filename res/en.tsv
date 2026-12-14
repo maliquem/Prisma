@@ -5431,3 +5431,66 @@ Em uso: {} de {} · Livre: {}	In use: {} of {} · Free: {}
 Ventoinha {}%	Fan {}%
 Leitura da GPU aguardando	Waiting for GPU reading
 Plano: {}	Plan: {}
+SMART crítico	Critical SMART
+revisar eventos/SMART	review events/SMART
+Determinístico	Deterministic
+IA (CLI)	AI (CLI)
+Modo separado: conecta um CLI de IA local para aprofundar achados e aplicar correções como Admin.	Separate mode: connects a local AI CLI to dig deeper into findings and apply fixes as Admin.
+AVISO DE RISCO — Modo IA (CLI) com privilégio de Administrador	RISK WARNING — AI (CLI) mode with Administrator privileges
+A IA pode cometer erros, alucinar parâmetros ou interpretar eventos do Windows de forma incompleta. Executar comandos sugeridos pela IA como Administrador altera Registro, drivers, serviços e boot com risco real de instabilidade ou perda de dados. Mantenha backup, preserve o Ponto de Restauração ativo e revise cada comando antes de confirmar.	AI can make mistakes, hallucinate parameters, or misread Windows events. Running AI-suggested commands as Administrator modifies the Registry, drivers, services, and boot configuration with a real risk of instability or data loss. Keep backups, keep System Restore enabled, and review every command before confirming.
+Entendo os riscos: a IA pode errar e comandos como Administrador podem alterar ou danificar o sistema. Vou revisar cada comando antes de executar.	I understand the risks: AI can make mistakes and Administrator commands can modify or damage the system. I will review every command before running it.
+Aprofundar com IA	Investigate with AI
+Abrir CLI em Terminal Admin	Open CLI in Admin Terminal
+Detectar CLIs	Detect CLIs
+Histórico IA	AI History
+Instale um CLI de IA suportado ou selecione CLI Customizado abaixo.	Install a supported AI CLI or select Custom CLI below.
+Executa o CLI selecionado em modo somente leitura usando os dados do Diagnóstico.	Runs the selected CLI in read-only mode using the Diagnostics context.
+Instale um CLI de IA suportado ou configure o caminho em Customizado.	Install a supported AI CLI or set its path under Custom CLI.
+Bloqueado até você marcar a confirmação de riscos logo abaixo.	Locked until you check the risk acknowledgement box below.
+Abre uma janela PowerShell como Administrador na pasta da sessão com o contexto do Prisma.	Opens an Administrator PowerShell window in the session folder with Prisma's diagnostics context.
+Conectar CLI local e definir escopo	Connect local CLI & scope
+instalado	installed
+CLI Customizado	Custom CLI
+Executável resolvido	Resolved executable
+Detectado em	Detected at
+Executável ou caminho completo do CLI (ex.: my-ai.exe)	CLI executable or full path (e.g. my-ai.exe)
+Flags extras opcionais (ex.: --model sonnet)	Optional extra flags (e.g. --model sonnet)
+Foco opcional (ex.: Verificar se C: é falso positivo)	Optional focus (e.g. Check whether C: is a false positive)
+Ocultar nome de usuário e PC antes de enviar contexto à IA	Redact username and PC name before sending context to AI
+Criar Ponto de Restauração do Windows antes de aplicar ações como Admin	Create a Windows Restore Point before applying actions as Admin
+Executando CLI em modo somente leitura	Running CLI in read-only mode
+Aguardando saída do CLI…	Waiting for CLI output…
+Texto livre	Plain text
+Ver saída bruta do CLI	Show raw CLI output
+Ocultar saída bruta	Hide raw output
+Abrir pasta da sessão	Open session folder
+Revisão de falsos positivos	False-positive review
+Execução Admin concluída	Admin execution finished
+Revalidar diagnóstico	Revalidate diagnostics
+Reinicie o Windows para concluir as alterações.	Restart Windows to finish applying the changes.
+Achados e revisões da IA	AI findings & reviews
+NOVO	NEW
+REVISÃO	REVIEW
+Correções propostas pela IA (requer revisão e Admin)	AI-proposed fixes (requires review & Admin)
+BAIXO	LOW
+MÉDIO	MEDIUM
+ALTO	HIGH
+CRÍTICO	CRITICAL
+Reversão	Rollback
+BLOQUEADO POR SEGURANÇA	BLOCKED FOR SAFETY
+Aplicar selecionadas como Admin	Apply selected as Admin
+Marque a confirmação de riscos acima para liberar a execução como Admin.	Tick the risk acknowledgement box above to unlock Admin execution.
+Verificações manuais recomendadas	Recommended manual checks
+Terminal Admin aberto com o contexto do Diagnóstico.	Admin Terminal opened with the Diagnostics context.
+Histórico de comandos da IA (Admin)	AI Command History (Admin)
+Registro das ações executadas via IA CLI com código de retorno e reversão quando disponível.	Log of actions run via AI CLI with exit codes and rollback when available.
+Nenhum comando da IA foi executado ainda.	No AI commands have been executed yet.
+Reverter	Rollback
+Marque a confirmação de riscos no modo IA (CLI) antes de reverter.	Tick the risk acknowledgement in AI (CLI) mode before rolling back.
+Marque a confirmação de riscos no modo IA (CLI) antes de reverter como Admin.	Tick the risk acknowledgement in AI (CLI) mode before rolling back as Admin.
+Investigação IA cancelada.	AI investigation cancelled.
+Investigação IA concluída ({} sugestão(ões) de ação).	AI investigation complete ({} suggested action(s)).
+IA respondeu em texto livre; veja os detalhes no painel.	AI replied in plain text; see details in the panel.
+IA Admin: {} comando(s) OK, {} bloqueado(s)/falha(s).	AI Admin: {} command(s) OK, {} blocked/failed.
+{} CLI(s) de IA detectado(s) no sistema.	{} AI CLI(s) detected on the system.
+Informe o comando do CLI customizado antes de iniciar.	Enter the custom CLI command before starting.

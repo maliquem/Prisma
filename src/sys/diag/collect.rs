@@ -457,6 +457,90 @@ fn collect_caches(deadline: Instant) -> CacheSnap {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClassPnpKind {
+    Ignore,
+    TransientRetry,
+    MediaError,
+}
+
+fn parse_hex_or_dec_u32(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if t.len() == 8 || t.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F')) {
+        u32::from_str_radix(t, 16).ok()
+    } else {
+        t.parse::<u32>().ok().or_else(|| u32::from_str_radix(t, 16).ok())
+    }
+}
+
+fn parse_hex_or_dec_u8(s: &str) -> Option<u8> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u8::from_str_radix(hex, 16).ok();
+    }
+    if t.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F')) {
+        u8::from_str_radix(t, 16).ok()
+    } else {
+        t.parse::<u8>().ok().or_else(|| u8::from_str_radix(t, 16).ok())
+    }
+}
+
+pub(crate) fn classify_classpnp_event(ev: &events::Event) -> ClassPnpKind {
+    let status = ev
+        .field("Status")
+        .or_else(|| ev.field("IrpStatus"))
+        .or_else(|| ev.field("NtStatus"))
+        .or_else(|| ev.field("LastError"))
+        .and_then(parse_hex_or_dec_u32);
+    if matches!(
+        status,
+        Some(0xC000_009D | 0xC000_000E | 0xC000_0013 | 0x8000_0016 | 0xC000_0010 | 0xC000_00BB | 0xC000_0120)
+    ) {
+        return ClassPnpKind::Ignore;
+    }
+    let sense = ev.field("SenseKey").and_then(parse_hex_or_dec_u8);
+    if matches!(sense, Some(0x00 | 0x01 | 0x05 | 0x06)) {
+        return ClassPnpKind::Ignore;
+    }
+    if sense == Some(0x03) || matches!(status, Some(0xC000_009C | 0xC000_0185)) {
+        return ClassPnpKind::MediaError;
+    }
+    ClassPnpKind::TransientRetry
+}
+
+fn norm_disk_id(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+pub(crate) fn event_matches_disk(ev_model: Option<&str>, ev_serial: Option<&str>, d_model: &str, d_serial: &str) -> bool {
+    if let Some(m) = ev_model.map(norm_disk_id).filter(|s| !s.is_empty()) {
+        let dm = norm_disk_id(d_model);
+        if !dm.is_empty() && !(dm.contains(&m) || m.contains(&dm)) {
+            return false;
+        }
+    }
+    if let Some(sr) = ev_serial.map(norm_disk_id).filter(|s| s.len() >= 4) {
+        let ds = norm_disk_id(d_serial);
+        if ds.len() >= 4 && !(ds.contains(&sr) || sr.contains(&ds)) {
+            return false;
+        }
+    }
+    true
+}
+
 fn collect_storage(elevated: bool) -> StorageSnap {
     let t30 = 30 * DAY_MS;
     let raw_disks = disks::list();
@@ -481,6 +565,10 @@ fn collect_storage(elevated: bool) -> StorageSnap {
         "*[System[(EventID=500 or EventID=502 or EventID=505) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
     );
     let classpnp_evs = events::query_channel("Microsoft-Windows-Storage-ClassPnP/Operational", &classpnp_x, 200);
+    let storport_x = format!(
+        "*[System[(EventID=500 or EventID=501 or EventID=550) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
+    );
+    let storport_evs = events::query_channel("Microsoft-Windows-Storage-Storport/Operational", &storport_x, 100);
 
     let mut err7: HashMap<u32, u32> = HashMap::new();
     let mut err_other: HashMap<u32, u32> = HashMap::new();
@@ -517,30 +605,53 @@ fn collect_storage(elevated: bool) -> StorageSnap {
         }
     }
 
-    let mut classpnp_by_disk: HashMap<u32, u32> = HashMap::new();
-    for e in &classpnp_evs {
-        if let Some(n) = e.field("DeviceNumber").and_then(|s| s.parse().ok()).or_else(|| extract_disk_num(&e.data)) {
-            *classpnp_by_disk.entry(n).or_default() += 1;
+    let mut storport_by_disk: HashMap<u32, u32> = HashMap::new();
+    let mut storport_ambiguous_nvme = 0u32;
+    for e in &storport_evs {
+        let ev_model = e.field("ProductId").or_else(|| e.field("Model")).map(str::trim).filter(|s| !s.is_empty());
+        let ev_serial = e.field("SerialNumber").map(str::trim).filter(|s| !s.is_empty());
+        if ev_model.is_none() && ev_serial.is_none() {
+            continue;
+        }
+        let matched: Vec<u32> = raw_disks
+            .iter()
+            .filter(|d| event_matches_disk(ev_model, ev_serial, &d.model, &d.serial))
+            .map(|d| d.number)
+            .collect();
+        if matched.len() == 1 {
+            *storport_by_disk.entry(matched[0]).or_default() += 1;
+        } else if matched.len() > 1 && e.field("MiniportName").is_some_and(|m| m.to_ascii_lowercase().contains("nvme")) {
+            storport_ambiguous_nvme += 1;
         }
     }
 
-    // Dispara SMART individual por disco em threads próprias com timeout de 2,5 s cada,
-    // para que um único HD travado nunca descarte C: nem os discos saudáveis.
-    let smart_rxs: Vec<(u32, mpsc::Receiver<disks::Health>)> = if elevated {
-        raw_disks
-            .iter()
-            .map(|d| {
-                let (n, bus, ssd) = (d.number, d.bus, d.ssd);
-                let (tx, rx) = mpsc::channel();
-                let _ = std::thread::Builder::new().name(format!("diag-smart-{n}")).spawn(move || {
-                    let _ = tx.send(disks::read_health(n, bus, ssd));
-                });
-                (n, rx)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut classpnp_parsed: Vec<(u32, ClassPnpKind, Option<&str>, Option<&str>)> = Vec::new();
+    for e in &classpnp_evs {
+        let kind = classify_classpnp_event(e);
+        if kind == ClassPnpKind::Ignore {
+            continue;
+        }
+        if let Some(n) = e.field("DeviceNumber").and_then(|s| s.parse().ok()).or_else(|| extract_disk_num(&e.data)) {
+            let model = e.field("Model").or_else(|| e.field("ProductId"));
+            let serial = e.field("SerialNumber");
+            classpnp_parsed.push((n, kind, model, serial));
+        }
+    }
+
+    // Dispara SMART individual em threads próprias com timeout de 2,5 s cada.
+    // Discos NVMe também são lidos sem Admin via IOCTL_STORAGE_QUERY_PROPERTY (acesso 0).
+    let smart_rxs: Vec<(u32, mpsc::Receiver<disks::Health>)> = raw_disks
+        .iter()
+        .filter(|d| elevated || d.bus == disks::BUS_NVME)
+        .map(|d| {
+            let (n, bus, ssd) = (d.number, d.bus, d.ssd);
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new().name(format!("diag-smart-{n}")).spawn(move || {
+                let _ = tx.send(disks::read_health(n, bus, ssd));
+            });
+            (n, rx)
+        })
+        .collect();
     let smart_deadline = Instant::now() + Duration::from_millis(2_500);
     let mut smart_map: HashMap<u32, disks::Health> = HashMap::new();
     for (n, rx) in smart_rxs {
@@ -550,6 +661,7 @@ fn collect_storage(elevated: bool) -> StorageSnap {
         }
     }
 
+    let nvme_count = raw_disks.iter().filter(|d| d.bus == disks::BUS_NVME).count();
     let mut out_disks = Vec::with_capacity(raw_disks.len());
     for d in &raw_disks {
         let is_win = d.volumes.iter().any(|v| v.letter.eq_ignore_ascii_case(&win_letter));
@@ -566,6 +678,17 @@ fn collect_storage(elevated: bool) -> StorageSnap {
                 dirty: None,
             });
         }
+        let mut classpnp_retries = 0u32;
+        let mut classpnp_media = 0u32;
+        for &(n, kind, model, serial) in &classpnp_parsed {
+            if n == d.number && event_matches_disk(model, serial, &d.model, &d.serial) {
+                match kind {
+                    ClassPnpKind::Ignore => {}
+                    ClassPnpKind::TransientRetry => classpnp_retries += 1,
+                    ClassPnpKind::MediaError => classpnp_media += 1,
+                }
+            }
+        }
         let mut ds = DiskSnap {
             number: d.number,
             model: d.name.clone(),
@@ -580,19 +703,37 @@ fn collect_storage(elevated: bool) -> StorageSnap {
             disk_err_11_51_153_157: err_other.get(&d.number).copied().unwrap_or(0),
             controller_reset_129_30d: err129.get(&d.number).copied().unwrap_or(0),
             ntfs_55_30d: ntfs_55,
-            classpnp_errors_30d: classpnp_by_disk.get(&d.number).copied().unwrap_or(0),
+            classpnp_errors_30d: classpnp_retries + classpnp_media,
+            classpnp_media_errors_30d: classpnp_media,
             ..Default::default()
         };
         if ds.controller_reset_129_30d == 0 && global_129_sata > 0 && ds.disk_err_7_30d > 0 && ds.bus == "SATA" {
             ds.controller_reset_129_30d = global_129_sata;
         }
-        if ds.controller_reset_129_30d == 0 && global_129_nvme > 0 && ds.bus == "NVMe" {
-            ds.controller_reset_129_30d = global_129_nvme;
+        if ds.controller_reset_129_30d == 0 && ds.bus == "NVMe" {
+            if let Some(&sp) = storport_by_disk.get(&d.number).filter(|&&v| v > 0) {
+                ds.controller_reset_129_30d = sp;
+                ds.bus_reset_ambiguous = false;
+            } else if storport_by_disk.is_empty() && global_129_nvme > 0 {
+                ds.controller_reset_129_30d = global_129_nvme;
+                ds.bus_reset_ambiguous = nvme_count > 1;
+            } else if storport_by_disk.is_empty() && storport_ambiguous_nvme > 0 {
+                ds.controller_reset_129_30d = storport_ambiguous_nvme;
+                ds.bus_reset_ambiguous = true;
+            }
         }
         if let Some(h) = smart_map.remove(&d.number) {
             if h.level != disks::Level::Unknown {
                 ds.smart_read = true;
                 ds.smart_failing = h.level == disks::Level::Risk;
+                ds.smart_predictive_fail = h.predictive_fail;
+                ds.smart_warn = h.level == disks::Level::Warn;
+                ds.smart_critical_warning = h.critical_warning;
+                ds.smart_spare_pct = h.spare_pct;
+                ds.smart_spare_min_pct = h.spare_min_pct;
+                ds.smart_unsafe_shutdowns = h.unsafe_shutdowns;
+                ds.smart_error_log_entries = h.error_log_entries;
+                ds.smart_hours = h.hours;
                 ds.smart_summary = h.summary;
                 ds.smart_temp = h.temp;
                 ds.smart_pending = h.pending;
@@ -1590,5 +1731,35 @@ mod tests {
         assert!(has_useplatformclock("/useplatformclock=yes"));
         assert!(!has_useplatformclock("NOEXECUTE=OPTIN USEPLATFORMCLOCK=NO"));
         assert!(!has_useplatformclock("FLIGHTSIGNING NOEXECUTE=OPTIN HYPERVISORLAUNCHTYPE=AUTO"));
+    }
+
+    #[test]
+    fn classpnp_classifier_and_disk_identity_work() {
+        let mk = |id: u32, fields: Vec<(&str, &str)>| events::Event {
+            id,
+            provider: "Microsoft-Windows-StorDiag".into(),
+            time: String::new(),
+            time_ms: 0,
+            data: String::new(),
+            fields: fields.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        };
+
+        // Benigno: mídia ausente (0xC0000013) e SenseKey 0x05 (Illegal Request) devem ser ignorados.
+        assert_eq!(classify_classpnp_event(&mk(500, vec![("Status", "0xC0000013")])), ClassPnpKind::Ignore);
+        assert_eq!(classify_classpnp_event(&mk(505, vec![("SenseKey", "0x05")])), ClassPnpKind::Ignore);
+        assert_eq!(classify_classpnp_event(&mk(505, vec![("SenseKey", "0x06")])), ClassPnpKind::Ignore);
+
+        // Erro real de mídia: SenseKey 0x03 ou STATUS_DEVICE_DATA_ERROR (0xC000009C).
+        assert_eq!(classify_classpnp_event(&mk(505, vec![("SenseKey", "0x03")])), ClassPnpKind::MediaError);
+        assert_eq!(classify_classpnp_event(&mk(502, vec![("Status", "0xC000009C")])), ClassPnpKind::MediaError);
+
+        // Retentativa transitória (timeout / aborted sem erro de mídia).
+        assert_eq!(classify_classpnp_event(&mk(500, vec![("Status", "0xC00000B5"), ("SenseKey", "0x0B")])), ClassPnpKind::TransientRetry);
+
+        // Identidade do disco: mesmo modelo/serial bate; outro modelo/serial rejeita; campos vazios aceitam.
+        assert!(event_matches_disk(Some("SM2P41D8Q-512GC1"), Some("KP40291N1SNE"), "SM2P41D8Q-512GC1", "KP40291N1SNE"));
+        assert!(!event_matches_disk(Some("SanDisk Ultra USB"), Some("4C53000123"), "SM2P41D8Q-512GC1", "KP40291N1SNE"));
+        assert!(!event_matches_disk(None, Some("OTHER_SERIAL_999"), "SM2P41D8Q-512GC1", "KP40291N1SNE"));
+        assert!(event_matches_disk(None, None, "SM2P41D8Q-512GC1", "KP40291N1SNE"));
     }
 }

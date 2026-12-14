@@ -120,10 +120,11 @@ fn level_color(l: Level) -> Color {
     }
 }
 
-fn temp_color(t: i32) -> Color {
-    if t >= 60 {
+fn temp_color(t: i32, nvme: bool) -> Color {
+    let (warn, crit) = if nvme { (65, 75) } else { (50, 60) };
+    if t >= crit {
         REC
-    } else if t >= 50 {
+    } else if t >= warn {
         WARN
     } else {
         ACCENT
@@ -291,9 +292,19 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
         let sx = r.right() - side;
         let sw = side - 14.0;
         let color = level_color(lvl);
-        let bw = ui.badge(sx, r.y + 10.0, 22.0, level_name(lvl), color);
+        let nvme = d.bus == crate::sys::disks::BUS_NVME;
+        let lbl = if lvl == Level::Good {
+            if let Some(life) = hl.and_then(|h| h.life_pct) {
+                format!("{} · {life}%", crate::i18n::tr(level_name(lvl)))
+            } else {
+                crate::i18n::tr(level_name(lvl)).into_owned()
+            }
+        } else {
+            crate::i18n::tr(level_name(lvl)).into_owned()
+        };
+        let bw = ui.badge_raw(sx, r.y + 10.0, 22.0, &lbl, color);
         if let Some(t) = hl.and_then(|h| h.temp) {
-            let tc = temp_color(t);
+            let tc = temp_color(t, nvme);
             let ts = format!("{t} °C");
             let tw = (measure_raw(&ts, 11.5, Weight::Semibold) + 18.0).max(28.0);
             if sx + bw + 6.0 + tw <= r.right() - 14.0 {
@@ -347,9 +358,19 @@ fn draw_health(ui: &mut Ui, app: &mut App, r: Rect, health: &std::collections::H
     let x = r.x + 16.0;
     let w = r.w - 32.0;
 
-    let badge_w = ui.badge_dot(x, r.y + 52.0, 24.0, level_name(lvl), level_color(lvl));
+    let nvme = d.bus == crate::sys::disks::BUS_NVME;
+    let lbl = if lvl == Level::Good {
+        if let Some(life) = h0.life_pct {
+            format!("{} · {life}%", crate::i18n::tr(level_name(lvl)))
+        } else {
+            crate::i18n::tr(level_name(lvl)).into_owned()
+        }
+    } else {
+        crate::i18n::tr(level_name(lvl)).into_owned()
+    };
+    let badge_w = ui.badge_dot_raw(x, r.y + 52.0, 24.0, &lbl, level_color(lvl));
     if let Some(t) = h0.temp {
-        ui.c.text_fit_raw(rect(x + badge_w + 8.0, r.y + 48.0, (w - badge_w - 8.0).max(40.0), 30.0), &format!("{t} °C"), 21.0, temp_color(t), Align::Right, Weight::Semibold);
+        ui.c.text_fit_raw(rect(x + badge_w + 8.0, r.y + 48.0, (w - badge_w - 8.0).max(40.0), 30.0), &format!("{t} °C"), 21.0, temp_color(t, nvme), Align::Right, Weight::Semibold);
     }
 
     let summary = hl.map_or("Lendo o disco…", |h| h.summary.as_str());
@@ -368,7 +389,7 @@ fn draw_health(ui: &mut Ui, app: &mut App, r: Rect, health: &std::collections::H
 
     let mut rows: Vec<(String, String, Color)> = Vec::new();
     if let Some(t) = h0.temp {
-        rows.push(("Temperatura".into(), format!("{t} °C"), temp_color(t)));
+        rows.push(("Temperatura".into(), format!("{t} °C"), temp_color(t, nvme)));
     }
     if let Some(v) = h0.hours {
         rows.push(("Tempo ligado".into(), fmt_hours(v), TEXT));

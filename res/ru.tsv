@@ -5430,3 +5430,66 @@ Em uso: {} de {} · Livre: {}	Занято: {} из {} · Свободно: {}
 Ventoinha {}%	Вентилятор {}%
 Leitura da GPU aguardando	Ожидание данных GPU
 Plano: {}	План: {}
+SMART crítico	Критический SMART
+revisar eventos/SMART	проверить события/SMART
+Determinístico	Детерминист.
+IA (CLI)	ИИ (CLI)
+Modo separado: conecta um CLI de IA local para aprofundar achados e aplicar correções como Admin.	Отдельный режим: подключает локальный ИИ CLI для глубокого анализа и исправлений от имени администратора.
+AVISO DE RISCO — Modo IA (CLI) com privilégio de Administrador	ПРЕДУПРЕЖДЕНИЕ О РИСКЕ — Режим ИИ (CLI) с правами администратора
+A IA pode cometer erros, alucinar parâmetros ou interpretar eventos do Windows de forma incompleta. Executar comandos sugeridos pela IA como Administrador altera Registro, drivers, serviços e boot com risco real de instabilidade ou perda de dados. Mantenha backup, preserve o Ponto de Restauração ativo e revise cada comando antes de confirmar.	ИИ может ошибаться, выдумывать параметры или неверно трактовать события Windows. Выполнение команд от имени администратора меняет реестр, драйверы, службы и загрузку с реальным риском сбоя или потери данных. Держите резервную копию, сохраняйте точку восстановления и проверяйте каждую команду перед запуском.
+Entendo os riscos: a IA pode errar e comandos como Administrador podem alterar ou danificar o sistema. Vou revisar cada comando antes de executar.	Я понимаю риски: ИИ может ошибаться, а команды с правами администратора могут изменить или повредить систему. Я проверю каждую команду перед запуском.
+Aprofundar com IA	Анализ с ИИ
+Abrir CLI em Terminal Admin	Открыть CLI (Админ)
+Detectar CLIs	Найти CLI
+Histórico IA	История ИИ
+Instale um CLI de IA suportado ou selecione CLI Customizado abaixo.	Установите поддерживаемый ИИ CLI или выберите свой CLI ниже.
+Executa o CLI selecionado em modo somente leitura usando os dados do Diagnóstico.	Запускает выбранный CLI в режиме только чтения с контекстом диагностики.
+Instale um CLI de IA suportado ou configure o caminho em Customizado.	Установите поддерживаемый ИИ CLI или укажите путь в разделе Свой CLI.
+Bloqueado até você marcar a confirmação de riscos logo abaixo.	Заблокировано, пока вы не отметите согласие с рисками ниже.
+Abre uma janela PowerShell como Administrador na pasta da sessão com o contexto do Prisma.	Открывает окно PowerShell с правами администратора в папке сессии и контекстом Prisma.
+Conectar CLI local e definir escopo	Подключить локальный CLI
+instalado	установлен
+CLI Customizado	Свой CLI
+Executável resolvido	Найденный файл
+Detectado em	Обнаружен в
+Executável ou caminho completo do CLI (ex.: my-ai.exe)	Имя файла или полный путь к CLI (напр. my-ai.exe)
+Flags extras opcionais (ex.: --model sonnet)	Дополнительные флаги (напр. --model sonnet)
+Foco opcional (ex.: Verificar se C: é falso positivo)	Уточнить фокус (напр. Проверить C: на ложное срабатывание)
+Ocultar nome de usuário e PC antes de enviar contexto à IA	Скрывать имя пользователя и ПК перед отправкой контекста ИИ
+Criar Ponto de Restauração do Windows antes de aplicar ações como Admin	Создавать точку восстановления Windows перед выполнением действий от Админа
+Executando CLI em modo somente leitura	Запуск CLI в режиме чтения
+Aguardando saída do CLI…	Ожидание вывода CLI…
+Texto livre	Свободный текст
+Ver saída bruta do CLI	Показать сырой вывод CLI
+Ocultar saída bruta	Скрыть сырой вывод
+Abrir pasta da sessão	Открыть папку сессии
+Revisão de falsos positivos	Проверка ложных срабатываний
+Execução Admin concluída	Выполнение от Админа завершено
+Revalidar diagnóstico	Повторить диагностику
+Reinicie o Windows para concluir as alterações.	Перезагрузите Windows для завершения изменений.
+Achados e revisões da IA	Находки и проверки ИИ
+NOVO	НОВОЕ
+REVISÃO	ПРОВЕРКА
+Correções propostas pela IA (requer revisão e Admin)	Предлагаемые ИИ исправления (требуется проверка и Админ)
+BAIXO	НИЗКИЙ
+MÉDIO	СРЕДНИЙ
+ALTO	ВЫСОКИЙ
+CRÍTICO	КРИТИЧ.
+Reversão	Откат
+BLOQUEADO POR SEGURANÇA	ЗАБЛОКИРОВАНО
+Aplicar selecionadas como Admin	Применить выбранные от Админа
+Marque a confirmação de riscos acima para liberar a execução como Admin.	Отметьте согласие с рисками выше, чтобы разблокировать запуск от Админа.
+Verificações manuais recomendadas	Рекомендуемые ручные проверки
+Terminal Admin aberto com o contexto do Diagnóstico.	Терминал администратора открыт с контекстом диагностики.
+Histórico de comandos da IA (Admin)	История команд ИИ (Админ)
+Registro das ações executadas via IA CLI com código de retorno e reversão quando disponível.	Журнал команд ИИ CLI с кодами возврата и откатом при наличии.
+Nenhum comando da IA foi executado ainda.	Команды ИИ ещё не запускались.
+Reverter	Откатить
+Marque a confirmação de riscos no modo IA (CLI) antes de reverter.	Отметьте согласие с рисками в режиме ИИ (CLI) перед откатом.
+Marque a confirmação de riscos no modo IA (CLI) antes de reverter como Admin.	Отметьте согласие с рисками в режиме ИИ (CLI) перед откатом от имени администратора.
+Investigação IA cancelada.	Анализ ИИ отменён.
+Investigação IA concluída ({} sugestão(ões) de ação).	Анализ ИИ завершён (предложено действий: {}).
+IA respondeu em texto livre; veja os detalhes no painel.	ИИ ответил обычным текстом; подробности в панели.
+IA Admin: {} comando(s) OK, {} bloqueado(s)/falha(s).	ИИ Админ: {} выполнено, {} заблокировано/ошибка.
+{} CLI(s) de IA detectado(s) no sistema.	Обнаружено ИИ CLI в системе: {}.
+Informe o comando do CLI customizado antes de iniciar.	Укажите команду для своего CLI перед запуском.

@@ -5430,3 +5430,66 @@ Em uso: {} de {} · Livre: {}	已用：{} / {} · 可用：{}
 Ventoinha {}%	风扇 {}%
 Leitura da GPU aguardando	等待 GPU 读数
 Plano: {}	电源计划：{}
+SMART crítico	严重 SMART 警告
+revisar eventos/SMART	检查事件/SMART
+Determinístico	确定性引擎
+IA (CLI)	AI (CLI)
+Modo separado: conecta um CLI de IA local para aprofundar achados e aplicar correções como Admin.	独立模式：连接本地 AI CLI 深入排查诊断结果，并以管理员权限应用修复。
+AVISO DE RISCO — Modo IA (CLI) com privilégio de Administrador	风险警告 — 具备管理员权限的 AI (CLI) 模式
+A IA pode cometer erros, alucinar parâmetros ou interpretar eventos do Windows de forma incompleta. Executar comandos sugeridos pela IA como Administrador altera Registro, drivers, serviços e boot com risco real de instabilidade ou perda de dados. Mantenha backup, preserve o Ponto de Restauração ativo e revise cada comando antes de confirmar.	AI 可能会出错、编造参数或误读 Windows 事件。以管理员身份运行命令会修改注册表、驱动、服务和引导配置，存在导致系统不稳定或数据丢失的实际风险。请提前备份、开启系统还原点，并在确认前仔细核对每条命令。
+Entendo os riscos: a IA pode errar e comandos como Administrador podem alterar ou danificar o sistema. Vou revisar cada comando antes de executar.	我了解相关风险：AI 可能会出错，管理员命令可能会修改或损坏系统。我会在执行前审查每一条命令。
+Aprofundar com IA	用 AI 深入排查
+Abrir CLI em Terminal Admin	在管理员终端中打开 CLI
+Detectar CLIs	检测 CLI
+Histórico IA	AI 历史
+Instale um CLI de IA suportado ou selecione CLI Customizado abaixo.	请安装受支持的 AI CLI，或在下方选择自定义 CLI。
+Executa o CLI selecionado em modo somente leitura usando os dados do Diagnóstico.	使用诊断数据以只读模式运行所选 CLI。
+Instale um CLI de IA suportado ou configure o caminho em Customizado.	请安装受支持的 AI CLI 或在自定义 CLI 中配置路径。
+Bloqueado até você marcar a confirmação de riscos logo abaixo.	需先勾选下方的风险确认复选框方可解锁。
+Abre uma janela PowerShell como Administrador na pasta da sessão com o contexto do Prisma.	在会话目录中以管理员身份打开 PowerShell 并加载 Prisma 诊断上下文。
+Conectar CLI local e definir escopo	连接本地 CLI 与排查范围
+instalado	已安装
+CLI Customizado	自定义 CLI
+Executável resolvido	已解析可执行文件
+Detectado em	检测路径
+Executável ou caminho completo do CLI (ex.: my-ai.exe)	CLI 可执行文件或完整路径（例如 my-ai.exe）
+Flags extras opcionais (ex.: --model sonnet)	可选附加参数（例如 --model sonnet）
+Foco opcional (ex.: Verificar se C: é falso positivo)	可选排查焦点（例如：确认 C 盘是否为误报）
+Ocultar nome de usuário e PC antes de enviar contexto à IA	向 AI 发送上下文前隐藏用户名和计算机名
+Criar Ponto de Restauração do Windows antes de aplicar ações como Admin	以管理员身份应用操作前创建 Windows 还原点
+Executando CLI em modo somente leitura	正在以只读模式运行 CLI
+Aguardando saída do CLI…	等待 CLI 输出…
+Texto livre	纯文本
+Ver saída bruta do CLI	查看 CLI 原始输出
+Ocultar saída bruta	隐藏原始输出
+Abrir pasta da sessão	打开会话文件夹
+Revisão de falsos positivos	误报核查
+Execução Admin concluída	管理员执行已完成
+Revalidar diagnóstico	重新运行诊断
+Reinicie o Windows para concluir as alterações.	请重启 Windows 以完成更改。
+Achados e revisões da IA	AI 发现与复核
+NOVO	新发现
+REVISÃO	复核
+Correções propostas pela IA (requer revisão e Admin)	AI 建议的修复（需人工审查并需要管理员权限）
+BAIXO	低风险
+MÉDIO	中风险
+ALTO	高风险
+CRÍTICO	极高风险
+Reversão	回滚命令
+BLOQUEADO POR SEGURANÇA	安全拦截
+Aplicar selecionadas como Admin	以管理员身份应用所选操作
+Marque a confirmação de riscos acima para liberar a execução como Admin.	请先勾选上方的风险确认框以启用管理员执行。
+Verificações manuais recomendadas	建议的手动检查
+Terminal Admin aberto com o contexto do Diagnóstico.	已打开带诊断上下文的管理员终端。
+Histórico de comandos da IA (Admin)	AI 命令历史（管理员）
+Registro das ações executadas via IA CLI com código de retorno e reversão quando disponível.	通过 AI CLI 执行的操作记录，含退出码和可用回滚命令。
+Nenhum comando da IA foi executado ainda.	尚未执行任何 AI 命令。
+Reverter	回滚
+Marque a confirmação de riscos no modo IA (CLI) antes de reverter.	回滚前请先在 AI (CLI) 模式中勾选风险确认。
+Marque a confirmação de riscos no modo IA (CLI) antes de reverter como Admin.	以管理员权限回滚前，请先在 AI (CLI) 模式中勾选风险确认。
+Investigação IA cancelada.	AI 排查已取消。
+Investigação IA concluída ({} sugestão(ões) de ação).	AI 排查完成（共有 {} 项建议操作）。
+IA respondeu em texto livre; veja os detalhes no painel.	AI 返回了纯文本回复；请在面板中查看详情。
+IA Admin: {} comando(s) OK, {} bloqueado(s)/falha(s).	AI 管理员操作：{} 成功，{} 被拦截或失败。
+{} CLI(s) de IA detectado(s) no sistema.	系统上检测到 {} 个 AI CLI。
+Informe o comando do CLI customizado antes de iniciar.	启动前请填写自定义 CLI 命令。

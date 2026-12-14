@@ -5430,3 +5430,66 @@ Em uso: {} de {} · Livre: {}	En uso: {} de {} · Libre: {}
 Ventoinha {}%	Ventilador {}%
 Leitura da GPU aguardando	Esperando lectura de GPU
 Plano: {}	Plan: {}
+SMART crítico	SMART crítico
+revisar eventos/SMART	revisar eventos/SMART
+Determinístico	Determinístico
+IA (CLI)	IA (CLI)
+Modo separado: conecta um CLI de IA local para aprofundar achados e aplicar correções como Admin.	Modo separado: conecta una CLI de IA local para profundizar hallazgos y aplicar correcciones como Admin.
+AVISO DE RISCO — Modo IA (CLI) com privilégio de Administrador	AVISO DE RIESGO — Modo IA (CLI) con privilegios de Administrador
+A IA pode cometer erros, alucinar parâmetros ou interpretar eventos do Windows de forma incompleta. Executar comandos sugeridos pela IA como Administrador altera Registro, drivers, serviços e boot com risco real de instabilidade ou perda de dados. Mantenha backup, preserve o Ponto de Restauração ativo e revise cada comando antes de confirmar.	La IA puede cometer errores, alucinar parámetros o interpretar eventos de Windows de forma incompleta. Ejecutar comandos sugeridos como Administrador modifica el Registro, controladores, servicios y arranque con riesgo real de inestabilidad o pérdida de datos. Mantén copias de seguridad, conserva el Punto de Restauración y revisa cada comando antes de confirmar.
+Entendo os riscos: a IA pode errar e comandos como Administrador podem alterar ou danificar o sistema. Vou revisar cada comando antes de executar.	Entiendo los riesgos: la IA puede equivocarse y los comandos como Administrador pueden alterar o dañar el sistema. Revisaré cada comando antes de ejecutarlo.
+Aprofundar com IA	Investigar con IA
+Abrir CLI em Terminal Admin	Abrir CLI en Terminal Admin
+Detectar CLIs	Detectar CLIs
+Histórico IA	Historial IA
+Instale um CLI de IA suportado ou selecione CLI Customizado abaixo.	Instala una CLI de IA compatible o selecciona CLI personalizada abajo.
+Executa o CLI selecionado em modo somente leitura usando os dados do Diagnóstico.	Ejecuta la CLI seleccionada en modo de solo lectura usando los datos del Diagnóstico.
+Instale um CLI de IA suportado ou configure o caminho em Customizado.	Instala una CLI de IA compatible o configura la ruta en Personalizada.
+Bloqueado até você marcar a confirmação de riscos logo abaixo.	Bloqueado hasta que marques la confirmación de riesgos abajo.
+Abre uma janela PowerShell como Administrador na pasta da sessão com o contexto do Prisma.	Abre una ventana de PowerShell como Administrador en la carpeta de sesión con el contexto de Prisma.
+Conectar CLI local e definir escopo	Conectar CLI local y alcance
+instalado	instalado
+CLI Customizado	CLI personalizada
+Executável resolvido	Ejecutable detectado
+Detectado em	Detectado en
+Executável ou caminho completo do CLI (ex.: my-ai.exe)	Ejecutable o ruta completa de la CLI (ej.: my-ai.exe)
+Flags extras opcionais (ex.: --model sonnet)	Flags extra opcionales (ej.: --model sonnet)
+Foco opcional (ex.: Verificar se C: é falso positivo)	Enfoque opcional (ej.: Verificar si C: es falso positivo)
+Ocultar nome de usuário e PC antes de enviar contexto à IA	Ocultar usuario y nombre del PC antes de enviar contexto a la IA
+Criar Ponto de Restauração do Windows antes de aplicar ações como Admin	Crear Punto de Restauración de Windows antes de aplicar acciones como Admin
+Executando CLI em modo somente leitura	Ejecutando CLI en modo solo lectura
+Aguardando saída do CLI…	Esperando salida de la CLI…
+Texto livre	Texto libre
+Ver saída bruta do CLI	Ver salida bruta de la CLI
+Ocultar saída bruta	Ocultar salida bruta
+Abrir pasta da sessão	Abrir carpeta de sesión
+Revisão de falsos positivos	Revisión de falsos positivos
+Execução Admin concluída	Ejecución Admin completada
+Revalidar diagnóstico	Revalidar diagnóstico
+Reinicie o Windows para concluir as alterações.	Reinicia Windows para completar los cambios.
+Achados e revisões da IA	Hallazgos y revisiones de la IA
+NOVO	NUEVO
+REVISÃO	REVISIÓN
+Correções propostas pela IA (requer revisão e Admin)	Correcciones propuestas por la IA (requiere revisión y Admin)
+BAIXO	BAJO
+MÉDIO	MEDIO
+ALTO	ALTO
+CRÍTICO	CRÍTICO
+Reversão	Reversión
+BLOQUEADO POR SEGURANÇA	BLOQUEADO POR SEGURIDAD
+Aplicar selecionadas como Admin	Aplicar seleccionadas como Admin
+Marque a confirmação de riscos acima para liberar a execução como Admin.	Marca la confirmación de riesgos arriba para habilitar la ejecución como Admin.
+Verificações manuais recomendadas	Comprobaciones manuales recomendadas
+Terminal Admin aberto com o contexto do Diagnóstico.	Terminal Admin abierta con el contexto del Diagnóstico.
+Histórico de comandos da IA (Admin)	Historial de comandos de IA (Admin)
+Registro das ações executadas via IA CLI com código de retorno e reversão quando disponível.	Registro de acciones ejecutadas mediante IA CLI con código de retorno y reversión cuando está disponible.
+Nenhum comando da IA foi executado ainda.	Aún no se ha ejecutado ningún comando de IA.
+Reverter	Revertir
+Marque a confirmação de riscos no modo IA (CLI) antes de reverter.	Marca la confirmación de riesgos en el modo IA (CLI) antes de revertir.
+Marque a confirmação de riscos no modo IA (CLI) antes de reverter como Admin.	Marca la confirmación de riesgos en el modo IA (CLI) antes de revertir como Admin.
+Investigação IA cancelada.	Investigación IA cancelada.
+Investigação IA concluída ({} sugestão(ões) de ação).	Investigación IA completada ({} acción(es) sugerida(s)).
+IA respondeu em texto livre; veja os detalhes no painel.	La IA respondió en texto libre; consulta los detalles en el panel.
+IA Admin: {} comando(s) OK, {} bloqueado(s)/falha(s).	IA Admin: {} comando(s) OK, {} bloqueado(s)/con error.
+{} CLI(s) de IA detectado(s) no sistema.	{} CLI(s) de IA detectada(s) en el sistema.
+Informe o comando do CLI customizado antes de iniciar.	Indica el comando de la CLI personalizada antes de iniciar.

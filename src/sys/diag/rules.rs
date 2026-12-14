@@ -206,6 +206,28 @@ fn pagefile_move_fix(target: char) -> AutoFix {
     }
 }
 
+fn smart_confirms_healthy(d: &DiskSnap) -> bool {
+    d.smart_read
+        && !d.smart_failing
+        && !d.smart_predictive_fail
+        && !d.smart_warn
+        && d.smart_media_errors == 0
+        && d.smart_uncorrectable == 0
+        && d.smart_pending == 0
+        && d.smart_reallocated == 0
+        && d.smart_life_pct.is_none_or(|l| l > 10)
+}
+
+fn disk_has_hardware_evidence(d: &DiskSnap) -> bool {
+    d.smart_predictive_fail
+        || d.smart_failing
+        || d.smart_media_errors > 0
+        || d.smart_uncorrectable > 0
+        || d.smart_pending > 0
+        || d.disk_err_7_30d > 0
+        || d.classpnp_media_errors_30d > 0
+}
+
 /// Avalia todo o snapshot e devolve os diagnósticos ordenados por severidade e confiança.
 pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     let mut out: Vec<Diagnosis> = Vec::new();
@@ -242,34 +264,48 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         );
         let mut fixes = Vec::new();
         let mut guide = None;
+        let mut severity = Severity::Critico;
+        let mut confidence = Confidence::Comprovado;
+        let mut summary = t("A lentidão no desligamento e os erros de disco têm a mesma causa raiz: o Windows fica preso esperando o flush final de uma unidade com setores/barramento falhando.");
         if let Some(d) = matched_disk {
             covered_disks.insert(d.number);
+            let hw_evidence = disk_has_hardware_evidence(d) || (!smart_confirms_healthy(d) && d.controller_reset_129_30d > 0);
             if d.disk_err_7_30d > 0 {
                 ev.push(t2("Driver `disk` ID 7 (blocos defeituosos): {} eventos em 30 dias no Disco {}.", d.disk_err_7_30d, d.number));
             }
             if d.controller_reset_129_30d > 0 {
                 ev.push(t1("Controladora (`storahci`/`stornvme`) ID 129 (reset de barramento): {} vezes em 30 dias.", d.controller_reset_129_30d));
             }
-            if d.smart_read && (d.smart_pending > 0 || d.smart_uncorrectable > 0 || d.smart_failing) {
+            if d.smart_read && (d.smart_pending > 0 || d.smart_uncorrectable > 0 || d.smart_failing || d.smart_predictive_fail || d.smart_media_errors > 0) {
                 ev.push(t3("SMART: pendentes {}, incorrigíveis {}, realocados {}.", d.smart_pending, d.smart_uncorrectable, d.smart_reallocated));
             }
-            if let Some(f) = disk_offline_fix(d) {
-                fixes.push(f);
+            if hw_evidence || !d.smart_read {
+                if let Some(f) = disk_offline_fix(d) {
+                    fixes.push(f);
+                }
+                guide = Some(guides::failing_disk_guide(d));
+            } else {
+                severity = Severity::Alto;
+                confidence = Confidence::Forte;
+                ev.push(format!(
+                    "SMART de {} está saudável ({}): 0 erros de mídia, 0 setores pendentes/incorrigíveis.",
+                    d.model, d.smart_summary
+                ));
+                summary = t("O Windows demorou no flush de encerramento neste volume, mas o SMART do disco está saudável e sem erros de hardware; investigue antivírus/filtros de sistema de arquivos, drivers de storage ou processos travados.");
             }
-            guide = Some(guides::failing_disk_guide(d));
         }
         covered_slow_shutdown = true;
         out.push(Diagnosis {
             id: "corr-c1-shutdown-disk".into(),
             code: "C1".into(),
             domain: Domain::Discos,
-            severity: Severity::Critico,
-            confidence: Confidence::Comprovado,
+            severity,
+            confidence,
             title: t1(
                 "Desligamento/reinício lento causado por disco travando ({})",
                 if stall.volume.is_empty() { &stall.device_model } else { &stall.volume },
             ),
-            summary: t("A lentidão no desligamento e os erros de disco têm a mesma causa raiz: o Windows fica preso esperando o flush final de uma unidade com setores/barramento falhando."),
+            summary,
             evidence: ev,
             fixes,
             guide,
@@ -854,34 +890,41 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         if covered_disks.contains(&d.number) {
             continue;
         }
-        let critical_disk = d.smart_failing
-            || d.smart_uncorrectable > 0
-            || d.disk_err_7_30d >= 5
-            || d.controller_reset_129_30d >= 3
+        let smart_healthy = smart_confirms_healthy(d);
+        let critical_disk = d.smart_predictive_fail
+            || d.smart_failing
             || d.smart_media_errors > 0
-            || (d.smart_pending > 0 && (d.disk_err_7_30d > 0 || d.disk_err_11_51_153_157 > 0));
+            || d.smart_uncorrectable > 0
+            || (d.smart_pending > 0 && (d.disk_err_7_30d > 0 || d.disk_err_11_51_153_157 > 0))
+            || (d.disk_err_7_30d >= 5 && !smart_healthy)
+            || (d.classpnp_media_errors_30d >= 3 && !smart_healthy)
+            || (d.controller_reset_129_30d >= 3 && d.disk_err_7_30d > 0);
         let preventive_disk = !critical_disk
             && (d.smart_pending > 0
                 || d.smart_reallocated > 0
                 || d.smart_life_pct.is_some_and(|l| l <= 10)
-                || d.disk_err_7_30d > 0
-                || d.ntfs_55_30d > 0
-                || d.classpnp_errors_30d >= 3);
+                || d.smart_warn
+                || (d.disk_err_7_30d > 0 && !smart_healthy)
+                || (d.classpnp_media_errors_30d > 0 && !smart_healthy));
+
+        let vols: Vec<String> = d.volumes.iter().map(|v| format!("{}:", v.letter)).collect();
+        let vtag = if vols.is_empty() { format!("Disco {}", d.number) } else { vols.join(", ") };
 
         if critical_disk || preventive_disk {
-            let vols: Vec<String> = d.volumes.iter().map(|v| format!("{}:", v.letter)).collect();
-            let vtag = if vols.is_empty() { format!("Disco {}", d.number) } else { vols.join(", ") };
             let mut ev = Vec::new();
             if d.smart_read {
                 ev.push(format!(
                     "SMART ({}): pendentes {}, incorrigíveis {}, realocados {}, erros de mídia {}.",
                     d.smart_summary, d.smart_pending, d.smart_uncorrectable, d.smart_reallocated, d.smart_media_errors
                 ));
+            } else {
+                ev.push(t("SMART não foi lido neste modo; rode Como Admin para confirmar o estado físico do disco."));
             }
             if let Some(life) = d.smart_life_pct {
                 ev.push(t1("Vida útil restante estimada do SSD (SMART): {}%.", life));
             }
-            if let Some(temp) = d.smart_temp.filter(|&c| c >= 55) {
+            let temp_limit = if d.bus == "NVMe" { 70 } else { 55 };
+            if let Some(temp) = d.smart_temp.filter(|&c| c >= temp_limit) {
                 ev.push(t1("Temperatura lida do disco (SMART): {} °C.", temp));
             }
             let dirty_vols: Vec<String> = d.volumes.iter().filter(|v| v.dirty == Some(true)).map(|v| format!("{}:", v.letter)).collect();
@@ -897,9 +940,29 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             if d.ntfs_55_30d > 0 {
                 ev.push(t1("NTFS ID 55 (estrutura corrompida): {} eventos em 30 dias.", d.ntfs_55_30d));
             }
-            if d.classpnp_errors_30d > 0 {
+            if d.classpnp_media_errors_30d > 0 {
+                ev.push(t1("Storage-ClassPnP (erro de mídia/dados): {} eventos em 30 dias.", d.classpnp_media_errors_30d));
+            } else if d.classpnp_errors_30d > 0 {
                 ev.push(t1("Storage-ClassPnP (500/502/505): {} retentativas/falhas em 30 dias.", d.classpnp_errors_30d));
             }
+
+            let wear_only = !critical_disk
+                && d.smart_life_pct.is_some_and(|l| l <= 10)
+                && d.smart_pending == 0
+                && d.smart_uncorrectable == 0
+                && d.smart_reallocated == 0
+                && d.smart_media_errors == 0
+                && d.disk_err_7_30d == 0
+                && d.classpnp_media_errors_30d == 0
+                && !d.smart_failing;
+            let smart_confirmed = d.smart_predictive_fail
+                || d.smart_failing
+                || d.smart_media_errors > 0
+                || d.smart_uncorrectable > 0
+                || d.smart_pending > 0
+                || d.smart_reallocated > 0
+                || d.smart_warn
+                || d.smart_life_pct.is_some_and(|l| l <= 10);
 
             let mut fixes = Vec::new();
             if critical_disk {
@@ -912,7 +975,7 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 code: if critical_disk { "DISK_FAIL" } else { "DISK_WARN" }.into(),
                 domain: Domain::Discos,
                 severity: if critical_disk { Severity::Critico } else { Severity::Alto },
-                confidence: Confidence::Comprovado,
+                confidence: if smart_confirmed { Confidence::Comprovado } else { Confidence::Forte },
                 title: if critical_disk {
                     t2("Disco {} ({}) em estado crítico — copie seus dados primeiro", &vtag, &d.model)
                 } else {
@@ -920,6 +983,8 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 },
                 summary: if critical_disk {
                     t("O disco apresenta falha física ativa. Nunca rode `chkdsk /r` nele: faça backup resiliente primeiro e depois coloque em Offline / substitua.")
+                } else if wear_only {
+                    t("O contador de desgaste estimado (TBW) do SSD atingiu a faixa final de garantia, sem erros físicos de mídia registrados. Planeje backup e substituição preventiva.")
                 } else {
                     t("Há setores instáveis, desgaste avançado ou erros de E/S registrados. Faça backup preventivo antes que o quadro piore.")
                 },
@@ -927,6 +992,138 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 fixes,
                 guide: Some(guides::failing_disk_guide(d)),
             });
+        } else {
+            // SMART saudável (ou sem indícios físicos graves): separa resets de barramento, conflitos, retentativas e NTFS lógico.
+            if d.controller_reset_129_30d >= 3 {
+                let mut ev = vec![t1("Reset de controladora (Event ID 129): {} evento(s) em 30 dias.", d.controller_reset_129_30d)];
+                if d.bus_reset_ambiguous {
+                    ev.push(t("Múltiplos discos NVMe detectados e o log `stornvme` não informa o número da unidade; atribuição indicativa."));
+                }
+                if d.smart_read {
+                    ev.push(format!(
+                        "SMART ({}): erros de mídia {}, pendentes {}, incorrigíveis {}.",
+                        d.smart_summary, d.smart_media_errors, d.smart_pending, d.smart_uncorrectable
+                    ));
+                }
+                let mut fixes = Vec::new();
+                let aspm_fix_exists = out.iter().any(|x| x.fixes.iter().any(|f| f.id == "pcie-aspm-off"));
+                if !aspm_fix_exists && d.bus == "NVMe" && !snap.power.has_battery && snap.power.pcie_aspm_ac.is_some_and(|v| v != 0) {
+                    if let Some(f) = power_fix(
+                        snap,
+                        "pcie-aspm-off",
+                        "Desligar economia PCIe (ASPM) no plano AC",
+                        "Define Gerenciamento de Energia do Estado de Link PCI Express = Desligado (0) no plano ativo.",
+                        collect::SUB_PCIE,
+                        collect::SET_PCIE_ASPM,
+                        0,
+                        "PCIe ASPM = Desligado",
+                    ) {
+                        fixes.push(f);
+                    }
+                }
+                out.push(Diagnosis {
+                    id: format!("disk-bus-reset-{}", d.number),
+                    code: "DISK_BUS_RESET".into(),
+                    domain: Domain::Discos,
+                    severity: if d.controller_reset_129_30d >= 10 { Severity::Alto } else { Severity::Medio },
+                    confidence: if d.bus_reset_ambiguous { Confidence::Indicativo } else { Confidence::Forte },
+                    title: t2("Resets de barramento/controladora em {} ({})", &vtag, &d.model),
+                    summary: if smart_healthy {
+                        t1(
+                            "O SMART do disco está saudável ({}% restantes, 0 erros de mídia). Resets Event ID 129 costumam vir de economia de energia PCIe/APST, driver da controladora, encaixe M.2/cabo SATA ou picos de gravação — não indicam defeito físico automático.",
+                            d.smart_life_pct.unwrap_or(100),
+                        )
+                    } else {
+                        t("A controladora reiniciou a comunicação com o disco (Event ID 129). Confira driver da controladora, economia de energia PCIe/ASPM e encaixe/cabo; rode Como Admin para ler o SMART.")
+                    },
+                    evidence: ev,
+                    fixes,
+                    guide: None,
+                });
+            }
+
+            if smart_healthy && (d.disk_err_7_30d > 0 || d.classpnp_media_errors_30d > 0) {
+                let mut ev = vec![format!(
+                    "SMART ({}): 0 erros de mídia, 0 incorrigíveis, 0 pendentes, 0 realocados.",
+                    d.smart_summary
+                )];
+                if d.disk_err_7_30d > 0 {
+                    ev.push(t1("`disk` ID 7: {} eventos em 30 dias.", d.disk_err_7_30d));
+                }
+                if d.classpnp_media_errors_30d > 0 {
+                    ev.push(t1("Storage-ClassPnP (erro de mídia/dados): {} eventos em 30 dias.", d.classpnp_media_errors_30d));
+                }
+                out.push(Diagnosis {
+                    id: format!("disk-io-conflict-{}", d.number),
+                    code: "DISK_IO_CONFLICT".into(),
+                    domain: Domain::Discos,
+                    severity: if d.disk_err_7_30d >= 5 { Severity::Alto } else { Severity::Medio },
+                    confidence: Confidence::Indicativo,
+                    title: t2("Divergência entre Windows e SMART em {} ({})", &vtag, &d.model),
+                    summary: t1(
+                        "O Windows registrou erros de leitura/gravação, mas o SMART reporta disco saudável ({}% e 0 erros de mídia). Antes de condenar o SSD/HD, verifique cabo SATA/encaixe M.2, driver da controladora e se houve troca recente de unidade.",
+                        d.smart_life_pct.unwrap_or(100),
+                    ),
+                    evidence: ev,
+                    fixes: Vec::new(),
+                    guide: None,
+                });
+            } else if d.classpnp_errors_30d >= 5 && d.classpnp_media_errors_30d == 0 {
+                let mut ev = vec![t1("Storage-ClassPnP (500/502/505 filtrados): {} ocorrências em 30 dias.", d.classpnp_errors_30d)];
+                if d.smart_read {
+                    ev.push(format!("SMART ({}): sem falhas físicas reportadas.", d.smart_summary));
+                }
+                out.push(Diagnosis {
+                    id: format!("disk-io-retry-{}", d.number),
+                    code: "DISK_IO_RETRY".into(),
+                    domain: Domain::Discos,
+                    severity: if d.classpnp_errors_30d >= 15 { Severity::Medio } else { Severity::Dica },
+                    confidence: Confidence::Indicativo,
+                    title: t2("Retentativas transitórias de E/S em {} ({})", &vtag, &d.model),
+                    summary: t("O driver de armazenamento registrou retentativas sem erro físico de mídia (comum em suspensão, USB/adaptador ou pico de fila de E/S)."),
+                    evidence: ev,
+                    fixes: Vec::new(),
+                    guide: None,
+                });
+            }
+
+            if d.ntfs_55_30d > 0 {
+                let mut ev = vec![t1("NTFS ID 55 (estrutura do volume): {} eventos em 30 dias.", d.ntfs_55_30d)];
+                if d.smart_read {
+                    ev.push(format!("SMART ({}): 0 erros de mídia.", d.smart_summary));
+                }
+                if d.smart_unsafe_shutdowns > 0 {
+                    ev.push(t1("Desligamentos incorretos registrados no SMART: {}.", d.smart_unsafe_shutdowns));
+                }
+                out.push(Diagnosis {
+                    id: format!("disk-fs-err-{}", d.number),
+                    code: "DISK_FS_ERR".into(),
+                    domain: Domain::Discos,
+                    severity: Severity::Medio,
+                    confidence: Confidence::Forte,
+                    title: t2("Inconsistência lógica NTFS em {} ({})", &vtag, &d.model),
+                    summary: t("O Windows registrou erro de estrutura do sistema de arquivos NTFS (Event ID 55). Com SMART saudável, isso aponta para falha lógica (ex.: queda de energia/desligamento forçado), não defeito físico no SSD/HD."),
+                    evidence: ev,
+                    fixes: Vec::new(),
+                    guide: Some(StepGuide {
+                        title: t1("Verificar sistema de arquivos de {}", &vtag),
+                        risk_banner: t("Faça backup dos arquivos importantes antes de qualquer reparo de sistema de arquivos."),
+                        prechecks: vec![(
+                            !d.smart_read || smart_healthy,
+                            if smart_healthy {
+                                t("SMART confirma hardware saudável (seguro verificar NTFS).")
+                            } else {
+                                t("Leia o SMART como Admin antes de rodar reparos intensivos.")
+                            },
+                        )],
+                        steps: vec![GuideStep {
+                            text: t1("1. Abra Discos e redes > Ferramentas no Prisma e clique em Analisar (somente leitura) para {}.", &vtag),
+                            copy_block: None,
+                            shortcut: Some((t("Abrir Discos e redes"), Shortcut::Disks)),
+                        }],
+                    }),
+                });
+            }
         }
     }
 
@@ -2802,5 +2999,125 @@ mod tests {
         let rep2 = evaluate_snapshot(s2);
         assert!(rep2.diagnoses.iter().any(|d| d.code == "VID_SHADER_CAP" && d.severity == Severity::Alto));
         assert!(!rep2.diagnoses.iter().any(|d| d.code == "VID_VRR_LFC"));
+    }
+
+    #[test]
+    fn healthy_nvme_with_event129_ntfs55_and_classpnp_is_not_condemned_as_disk_fail() {
+        let mut s = base_healthy_snap();
+        s.storage.disks[0] = DiskSnap {
+            number: 0,
+            model: "SM2P41D8Q-512GC1".into(),
+            serial: "KP40291N1SNE".into(),
+            bus: "NVMe".into(),
+            ssd: true,
+            size_bytes: 512 << 30,
+            is_windows_disk: true,
+            volumes: vec![DiskVolumeSnap {
+                letter: 'C',
+                label: "Windows".into(),
+                fs: "NTFS".into(),
+                total_bytes: 476 << 30,
+                free_bytes: 180 << 30,
+                dirty: Some(false),
+            }],
+            smart_read: true,
+            smart_failing: false,
+            smart_warn: false,
+            smart_predictive_fail: false,
+            smart_critical_warning: 0,
+            smart_life_pct: Some(98),
+            smart_spare_pct: Some(100),
+            smart_spare_min_pct: Some(10),
+            smart_temp: Some(46),
+            smart_hours: Some(1971),
+            smart_unsafe_shutdowns: 9,
+            smart_error_log_entries: 0,
+            smart_media_errors: 0,
+            controller_reset_129_30d: 4,
+            ntfs_55_30d: 2,
+            classpnp_errors_30d: 6,
+            classpnp_media_errors_30d: 0,
+            ..Default::default()
+        };
+
+        let rep = evaluate_snapshot(s);
+        assert!(!rep.diagnoses.iter().any(|d| d.code == "DISK_FAIL"), "healthy 98% NVMe must not emit DISK_FAIL: {:?}", rep.diagnoses.iter().map(|d| &d.code).collect::<Vec<_>>());
+        assert!(!rep.diagnoses.iter().any(|d| d.code == "DISK_WARN"), "healthy 98% NVMe must not emit DISK_WARN");
+        assert!(
+            !rep.diagnoses.iter().any(|d| d.guide.as_ref().is_some_and(|g| g.steps.iter().any(|st| st.text.contains("NÃO rode")))),
+            "healthy 98% NVMe must not attach failing_disk_guide"
+        );
+        assert!(rep.diagnoses.iter().any(|d| d.code == "DISK_BUS_RESET" && d.severity == Severity::Medio));
+        assert!(rep.diagnoses.iter().any(|d| d.code == "DISK_FS_ERR" && d.severity == Severity::Medio));
+    }
+
+    #[test]
+    fn healthy_nvme_with_disk7_reports_io_conflict_not_confirmed_fail() {
+        let mut s = base_healthy_snap();
+        s.storage.disks[0].model = "SM2P41D8Q-512GC1".into();
+        s.storage.disks[0].smart_read = true;
+        s.storage.disks[0].smart_life_pct = Some(98);
+        s.storage.disks[0].smart_spare_pct = Some(100);
+        s.storage.disks[0].smart_spare_min_pct = Some(10);
+        s.storage.disks[0].smart_critical_warning = 0;
+        s.storage.disks[0].smart_media_errors = 0;
+        s.storage.disks[0].smart_error_log_entries = 0;
+        s.storage.disks[0].disk_err_7_30d = 3;
+
+        let rep = evaluate_snapshot(s);
+        assert!(!rep.diagnoses.iter().any(|d| d.code == "DISK_FAIL"), "healthy SMART without media/CRC proof should emit DISK_IO_CONFLICT");
+        assert!(rep.diagnoses.iter().any(|d| d.code == "DISK_IO_CONFLICT"));
+    }
+
+    #[test]
+    fn c1_flush_stall_on_healthy_nvme_does_not_recommend_disk_replacement() {
+        let mut s = base_healthy_snap();
+        s.storage.disks[0] = DiskSnap {
+            number: 0,
+            model: "SM2P41D8Q-512GC1".into(),
+            serial: "KP40291N1SNE".into(),
+            bus: "NVMe".into(),
+            ssd: true,
+            size_bytes: 512 << 30,
+            is_windows_disk: true,
+            volumes: vec![DiskVolumeSnap {
+                letter: 'C',
+                label: "Windows".into(),
+                fs: "NTFS".into(),
+                total_bytes: 476 << 30,
+                free_bytes: 180 << 30,
+                dirty: Some(false),
+            }],
+            smart_read: true,
+            smart_life_pct: Some(98),
+            smart_spare_pct: Some(100),
+            smart_spare_min_pct: Some(10),
+            smart_critical_warning: 0,
+            smart_media_errors: 0,
+            smart_error_log_entries: 0,
+            smart_temp: Some(46),
+            controller_reset_129_30d: 4,
+            ..Default::default()
+        };
+        s.timeline.cycles.push(timeline::CycleTimeline {
+            started_at: "2026-12-10T22:00:00".into(),
+            phase2_kernel_ms: Some(180_000),
+            total_shutdown_ms: Some(181_000),
+            flush_culprit: Some(timeline::NtfsStall {
+                volume: "C:".into(),
+                device_model: "SM2P41D8Q-512GC1".into(),
+                io_type: "Volume flush".into(),
+                latency_ms: 180_000,
+                ..Default::default()
+            }),
+            attribution: "Flush demorado em C:".into(),
+            ..Default::default()
+        });
+
+        let rep = evaluate_snapshot(s);
+        let c1 = rep.diagnoses.iter().find(|d| d.code == "C1").expect("C1 should still fire for volume flush stall");
+        assert_eq!(c1.severity, Severity::Alto);
+        assert!(c1.guide.is_none());
+        assert!(!c1.fixes.iter().any(|f| matches!(f.op, FixOp::OfflineFailingDisk { .. })));
     }
 }

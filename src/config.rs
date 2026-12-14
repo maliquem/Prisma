@@ -603,6 +603,14 @@ pub struct Config {
     pub files_dest: String,
     /// Mostra pergunta na tela quando alguém compartilha um arquivo na sessão de tela.
     pub files_notify: bool,
+    /// CLI de IA preferido no Diagnóstico (`""` = autodetectar, `claude`, `codex`, `gemini`, `antigravity`, `copilot`, `opencode`, `custom`).
+    pub diag_ai_cli: String,
+    /// Comando/executável customizado quando `diag_ai_cli == "custom"`.
+    pub diag_ai_cmd: String,
+    /// Argumentos extras opcionais para o CLI de IA no Diagnóstico.
+    pub diag_ai_args: String,
+    /// Cria ponto de restauração do Windows antes de aplicar ações sugeridas pela IA como Admin.
+    pub diag_ai_restore_point: bool,
 }
 
 impl Default for Config {
@@ -772,6 +780,10 @@ impl Default for Config {
             del_key: false,
             files_dest: default_files_dest(),
             files_notify: true,
+            diag_ai_cli: String::new(),
+            diag_ai_cmd: String::new(),
+            diag_ai_args: String::new(),
+            diag_ai_restore_point: true,
         }
     }
 }
@@ -1239,6 +1251,19 @@ impl Config {
                     }
                 }
                 "files_notify" => c.files_notify = b,
+                "diag_ai_cli" => {
+                    let s: String = v.trim().chars().filter(|ch| !ch.is_control()).collect();
+                    c.diag_ai_cli = s;
+                }
+                "diag_ai_cmd" => {
+                    let s: String = v.trim().chars().filter(|ch| !ch.is_control()).collect();
+                    c.diag_ai_cmd = s;
+                }
+                "diag_ai_args" => {
+                    let s: String = v.trim().chars().filter(|ch| !ch.is_control()).collect();
+                    c.diag_ai_args = s;
+                }
+                "diag_ai_restore_point" => c.diag_ai_restore_point = b,
                 _ => {}
             }
         }
@@ -1459,6 +1484,11 @@ impl Config {
         let _ = writeln!(s, "tm_hook={}", b(self.tm_hook));
         let _ = writeln!(s, "paste_key={}", b(self.paste_key));
         let _ = writeln!(s, "del_key={}", b(self.del_key));
+        let clean = |raw: &str| raw.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>();
+        let _ = writeln!(s, "diag_ai_cli={}", clean(self.diag_ai_cli.trim()));
+        let _ = writeln!(s, "diag_ai_cmd={}", clean(self.diag_ai_cmd.trim()));
+        let _ = writeln!(s, "diag_ai_args={}", clean(self.diag_ai_args.trim()));
+        let _ = writeln!(s, "diag_ai_restore_point={}", b(self.diag_ai_restore_point));
         s
     }
 

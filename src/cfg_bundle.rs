@@ -175,7 +175,11 @@ pub fn feature_of_ini_key(k: &str) -> Option<Feature> {
         | "hk_show"
         | "hk_find"
         | "hk_widget"
-        | "funcs_off" => Feature::General,
+        | "funcs_off"
+        | "diag_ai_cli"
+        | "diag_ai_cmd"
+        | "diag_ai_args"
+        | "diag_ai_restore_point" => Feature::General,
         "run_key" | "act_key" | "run_key_uac" => Feature::Shortcuts,
         "hk_fullscreen" | "fs_remember" | "fs_fit" | "fs_filter_3d" | "fs_filter_mix" | "fs_filter_2d" | "fs_app" => Feature::Fullscreen,
         "vol_mods" | "vol_step" | "vol_osd" | "snd_keep" | "snd_app" | "eq_app" | "eq_dev" | "snd_key" => Feature::SoundEq,

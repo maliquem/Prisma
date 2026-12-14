@@ -6,6 +6,7 @@
 //! 3. `guides` / `fixes`: guias passo a passo com pré-checagens reais + propostas tipadas S1/S2/S3
 //! 4. `fixes` / `baseline`: execução segura (`--diag-apply` com allowlist), diário reversível e Sintoma ao Vivo
 
+pub mod ai;
 pub mod baseline;
 pub mod collect;
 pub mod fixes;
@@ -335,6 +336,22 @@ pub struct DiskSnap {
     pub volumes: Vec<DiskVolumeSnap>,
     pub smart_read: bool,
     pub smart_failing: bool,
+    #[serde(default)]
+    pub smart_predictive_fail: bool,
+    #[serde(default)]
+    pub smart_warn: bool,
+    #[serde(default)]
+    pub smart_critical_warning: u8,
+    #[serde(default)]
+    pub smart_spare_pct: Option<u32>,
+    #[serde(default)]
+    pub smart_spare_min_pct: Option<u32>,
+    #[serde(default)]
+    pub smart_unsafe_shutdowns: u64,
+    #[serde(default)]
+    pub smart_error_log_entries: u64,
+    #[serde(default)]
+    pub smart_hours: Option<u64>,
     pub smart_summary: String,
     pub smart_temp: Option<i32>,
     pub smart_pending: u64,
@@ -347,6 +364,10 @@ pub struct DiskSnap {
     pub controller_reset_129_30d: u32,
     pub ntfs_55_30d: u32,
     pub classpnp_errors_30d: u32,
+    #[serde(default)]
+    pub classpnp_media_errors_30d: u32,
+    #[serde(default)]
+    pub bus_reset_ambiguous: bool,
     /// Identificador da controladora pai (para correlação C5).
     pub controller_id: String,
     pub controller_name: String,
@@ -639,8 +660,11 @@ pub fn scan() -> DiagReport {
     report
 }
 
-/// Processa argumentos elevados (`--diag-apply=<json>`). Devolve `Some(exit_code)` se consumiu.
+/// Processa argumentos elevados (`--diag-apply=<json>`, `--diag-ai-apply=<json>` ou `--diag-scan`). Devolve `Some(exit_code)` se consumiu.
 pub fn run_arg() -> Option<i32> {
+    if let Some(c) = ai::run_arg() {
+        return Some(c);
+    }
     fixes::run_arg()
 }
 

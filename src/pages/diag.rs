@@ -3,11 +3,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::sys::diag::{
     self,
+    ai::{
+        self, AiAction, AiBatchResult, AiHistoryEntry, AiInvestigationResult, AiRiskLevel,
+        CliKind, CommandSafety, DetectedCli,
+    },
     baseline::{self, LiveDiff, ReportDelta},
     fixes::{self, BatchResult, JournalEntry},
     AutoFix, DiagReport, Diagnosis, Domain, RiskTier, Severity, Shortcut, StepGuide,
@@ -18,6 +23,8 @@ thread_local! {
     static DOMAIN_FILTER: RefCell<usize> = const { RefCell::new(0) };
     /// Evita que o clique que abriu a folha do Diário a feche no mesmo quadro.
     static JOURNAL_JUST_OPENED: RefCell<bool> = const { RefCell::new(false) };
+    /// Evita que o clique que abriu o histórico da IA o feche no mesmo quadro.
+    static AI_HIST_JUST_OPENED: RefCell<bool> = const { RefCell::new(false) };
 }
 
 const DOMAIN_TABS: [(Option<Domain>, &str); 8] = [
@@ -68,7 +75,6 @@ fn layout_domain_chips(diagnoses: &[Diagnosis], w: f32) -> (Vec<(usize, String, 
     (out, h)
 }
 
-#[derive(Default)]
 pub struct State {
     pub report: Option<DiagReport>,
     pub prev_report: Option<DiagReport>,
@@ -90,6 +96,73 @@ pub struct State {
     scan_slot: Arc<Mutex<Option<Result<DiagReport, String>>>>,
     live_slot: Arc<Mutex<Option<LiveDiff>>>,
     apply_slot: Arc<Mutex<Option<BatchResult>>>,
+
+    // --- Modo separado IA (CLI) ---
+    pub mode: usize,
+    pub ai_detected: Vec<DetectedCli>,
+    pub ai_cli_idx: usize,
+    pub ai_focus: String,
+    pub ai_redact_pii: bool,
+    pub ai_risk_ack: bool,
+    pub ai_running: bool,
+    pub ai_started_ms: i64,
+    pub ai_cancel: Arc<AtomicBool>,
+    pub ai_live_log: Arc<Mutex<String>>,
+    pub ai_result: Option<AiInvestigationResult>,
+    pub ai_show_raw: bool,
+    pub ai_selected_actions: HashSet<String>,
+    pub ai_applying: bool,
+    pub ai_last_batch: Option<AiBatchResult>,
+    pub ai_show_history: bool,
+    pub ai_history: Vec<AiHistoryEntry>,
+    ai_run_slot: Arc<Mutex<Option<(AiInvestigationResult, Option<DiagReport>)>>>,
+    ai_apply_slot: Arc<Mutex<Option<AiBatchResult>>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            report: None,
+            prev_report: None,
+            deltas: Vec::new(),
+            scanning: false,
+            live_running: false,
+            live_diff: None,
+            applying: false,
+            last_batch: None,
+            post_apply_banner: false,
+            expanded: HashSet::new(),
+            selected_fixes: HashSet::new(),
+            s3_ack: HashSet::new(),
+            done_steps: HashSet::new(),
+            show_journal: false,
+            journal: Vec::new(),
+            status_msg: None,
+            applying_ids: Vec::new(),
+            scan_slot: Arc::new(Mutex::new(None)),
+            live_slot: Arc::new(Mutex::new(None)),
+            apply_slot: Arc::new(Mutex::new(None)),
+            mode: 0,
+            ai_detected: Vec::new(),
+            ai_cli_idx: 0,
+            ai_focus: String::new(),
+            ai_redact_pii: true,
+            ai_risk_ack: false,
+            ai_running: false,
+            ai_started_ms: 0,
+            ai_cancel: Arc::new(AtomicBool::new(false)),
+            ai_live_log: Arc::new(Mutex::new(String::new())),
+            ai_result: None,
+            ai_show_raw: false,
+            ai_selected_actions: HashSet::new(),
+            ai_applying: false,
+            ai_last_batch: None,
+            ai_show_history: false,
+            ai_history: Vec::new(),
+            ai_run_slot: Arc::new(Mutex::new(None)),
+            ai_apply_slot: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl State {
@@ -100,6 +173,10 @@ impl State {
 
 pub fn enter(app: &mut App) {
     app.diag.load_journal();
+    app.diag.ai_history = ai::load_history();
+    if app.diag.ai_detected.is_empty() {
+        refresh_ai_clis(app, false);
+    }
     if app.diag.report.is_none() && !app.diag.scanning && !app.diag.live_running {
         start_scan(app, false);
     }
@@ -259,9 +336,163 @@ pub fn tick(app: &mut App) {
         }
     }
 
+    if app.diag.ai_running {
+        dirty = true;
+    }
+
+    if let Some((res, fresh_rep)) = app.diag.ai_run_slot.lock().ok().and_then(|mut g| g.take()) {
+        app.diag.ai_running = false;
+        if let Some(fresh) = fresh_rep {
+            if app.diag.report.is_none() {
+                app.diag.report = Some(fresh);
+            }
+        }
+        let cancelled = res.cancelled;
+        let has_parsed = res.parsed.is_some();
+        let act_n = res.parsed.as_ref().map(|p| p.proposed_actions.len()).unwrap_or(0);
+        app.diag.ai_show_raw = res.parsed.is_none();
+        app.diag.ai_result = Some(res);
+        if cancelled {
+            app.toast.info(&crate::i18n::tr("Investigação IA cancelada."));
+        } else if has_parsed {
+            let msg = crate::i18n::tr("Investigação IA concluída ({} sugestão(ões) de ação).")
+                .replacen("{}", &act_n.to_string(), 1);
+            app.toast.info(&msg);
+        } else {
+            app.toast.info(&crate::i18n::tr("IA respondeu em texto livre; veja os detalhes no painel."));
+        }
+        dirty = true;
+    }
+
+    if let Some(res) = app.diag.ai_apply_slot.lock().ok().and_then(|mut g| g.take()) {
+        app.diag.ai_applying = false;
+        app.diag.ai_history = ai::load_history();
+        let ok_n = res.outcomes.iter().filter(|o| o.ok).count();
+        let fail_n = res.outcomes.iter().filter(|o| !o.ok).count();
+        let summary = if let Some(err) = &res.error {
+            err.clone()
+        } else {
+            crate::i18n::tr("IA Admin: {} comando(s) OK, {} bloqueado(s)/falha(s).")
+                .replacen("{}", &ok_n.to_string(), 1)
+                .replacen("{}", &fail_n.to_string(), 1)
+        };
+        app.diag.ai_last_batch = Some(res);
+        app.toast.info(&summary);
+        dirty = true;
+    }
+
     if dirty && app.page == Page::Diag {
         app.invalidate();
     }
+}
+
+fn refresh_ai_clis(app: &mut App, notify: bool) {
+    let detected = ai::detect_installed();
+    let avail_count = detected.iter().filter(|d| d.available).count();
+    let cfg_pref = CliKind::from_id(&app.cfg.diag_ai_cli);
+    let idx = if let Some(pref) = cfg_pref {
+        ai::ALL_CLI_KINDS.iter().position(|&k| k == pref).unwrap_or(0)
+    } else {
+        detected.iter().position(|d| d.available).unwrap_or(0)
+    };
+    app.diag.ai_detected = detected;
+    app.diag.ai_cli_idx = idx;
+    if notify {
+        let msg = crate::i18n::tr("{} CLI(s) de IA detectado(s) no sistema.")
+            .replacen("{}", &avail_count.to_string(), 1);
+        app.toast.info(&msg);
+    }
+}
+
+fn selected_ai_cli(st: &State) -> CliKind {
+    ai::ALL_CLI_KINDS.get(st.ai_cli_idx).copied().unwrap_or(CliKind::Claude)
+}
+
+fn selected_ai_available(st: &State, custom_cmd: &str) -> bool {
+    let kind = selected_ai_cli(st);
+    if kind == CliKind::Custom {
+        ai::resolve_cli(CliKind::Custom, custom_cmd).is_some()
+    } else {
+        st.ai_detected
+            .get(st.ai_cli_idx)
+            .map(|d| d.available)
+            .unwrap_or_else(|| ai::resolve_cli(kind, custom_cmd).is_some())
+    }
+}
+
+fn start_ai_investigation(app: &mut App) {
+    if app.diag.ai_running || app.diag.ai_applying {
+        return;
+    }
+    let kind = selected_ai_cli(&app.diag);
+    if kind == CliKind::Custom && app.cfg.diag_ai_cmd.trim().is_empty() {
+        app.toast.info(&crate::i18n::tr("Informe o comando do CLI customizado antes de iniciar."));
+        return;
+    }
+    let custom_cmd = app.cfg.diag_ai_cmd.clone();
+    let extra_args = app.cfg.diag_ai_args.clone();
+    let focus = app.diag.ai_focus.clone();
+    let redact_pii = app.diag.ai_redact_pii;
+    let existing_rep = app.diag.report.clone();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let live_log = Arc::new(Mutex::new(String::new()));
+    app.diag.ai_cancel = cancel.clone();
+    app.diag.ai_live_log = live_log.clone();
+    app.diag.ai_running = true;
+    app.diag.ai_started_ms = diag::collect::now_epoch_ms();
+    app.diag.ai_result = None;
+    app.diag.ai_last_batch = None;
+    app.diag.ai_selected_actions.clear();
+    app.diag.ai_show_raw = false;
+    let slot = app.diag.ai_run_slot.clone();
+
+    let _ = std::thread::Builder::new().name("diag-ai-run".into()).spawn(move || {
+        let (rep_ref, fresh_rep) = match existing_rep {
+            Some(r) => (r, None),
+            None => {
+                if let Ok(mut g) = live_log.lock() {
+                    g.push_str("[Prisma] Coletando telemetria determinística do sistema antes de chamar o CLI...\n");
+                }
+                let r = diag::scan();
+                (r.clone(), Some(r))
+            }
+        };
+        let res = ai::run_investigation(kind, &custom_cmd, &extra_args, &rep_ref, &focus, redact_pii, cancel, live_log);
+        if let Ok(mut g) = slot.lock() {
+            *g = Some((res, fresh_rep));
+        }
+    });
+}
+
+fn start_ai_apply(app: &mut App, actions: Vec<AiAction>, cli_name: String) {
+    if !app.diag.ai_risk_ack || app.diag.ai_applying || actions.is_empty() {
+        return;
+    }
+    app.diag.ai_applying = true;
+    let create_rp = app.cfg.diag_ai_restore_point;
+    let slot = app.diag.ai_apply_slot.clone();
+    let _ = std::thread::Builder::new().name("diag-ai-apply".into()).spawn(move || {
+        let res = ai::apply_ai_actions(&actions, &cli_name, create_rp);
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(res);
+        }
+    });
+}
+
+fn start_ai_rollback(app: &mut App, entry: AiHistoryEntry) {
+    if !app.diag.ai_risk_ack || app.diag.ai_applying {
+        app.toast.info(&crate::i18n::tr("Marque a confirmação de riscos no modo IA (CLI) antes de reverter como Admin."));
+        return;
+    }
+    app.diag.ai_applying = true;
+    let slot = app.diag.ai_apply_slot.clone();
+    let _ = std::thread::Builder::new().name("diag-ai-undo".into()).spawn(move || {
+        let res = ai::rollback_history_entry(&entry);
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(res);
+        }
+    });
 }
 
 fn sev_color(s: Severity) -> Color {
@@ -377,15 +608,32 @@ fn open_shortcut(app: &mut App, sc: &Shortcut) {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    if app.diag.show_journal {
+    if app.diag.show_journal || app.diag.ai_show_history {
         ui.block();
     }
-    header(
-        ui,
-        a,
-        "Diagnóstico",
-        "Varredura determinística de hardware, discos, boot, memória, GPU e energia (zero IA).",
-    );
+    let seg_names = ["Determinístico", "IA (CLI)"];
+    let seg_w = Ui::segment_width(&seg_names);
+    let sub = if app.diag.mode == 1 {
+        "Modo separado: conecta um CLI de IA local para aprofundar achados e aplicar correções como Admin."
+    } else {
+        "Varredura determinística de hardware, discos, boot, memória, GPU e energia (zero IA)."
+    };
+    header_room(ui, a, "Diagnóstico", sub, seg_w + 16.0);
+    let mut mode = app.diag.mode;
+    if ui.segment("diag-mode", a.right() - 28.0 - seg_w, 22.0, 32.0, &seg_names, &mut mode) {
+        app.diag.mode = mode;
+        if mode == 1 {
+            refresh_ai_clis(app, false);
+        }
+    }
+
+    if app.diag.mode == 1 {
+        draw_ai_mode(ui, app, a);
+        if app.diag.ai_show_history {
+            draw_ai_history_sheet(ui, app);
+        }
+        return;
+    }
 
     let x0 = a.x + 28.0;
     let content_w = (a.w - 56.0).max(320.0);
@@ -588,24 +836,32 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             _ => ("PCIe —".to_string(), crate::i18n::tr("Sem telemetria NVML").into_owned()),
         };
 
-        let disk_col = if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C1" | "DISK_FAIL")) {
+        let disk_col = if rep.diagnoses.iter().any(|d| d.code == "DISK_FAIL" || (d.code == "C1" && d.severity == Severity::Critico)) {
             REC
-        } else if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C5" | "DISK_WARN" | "DISK_STALL")) {
+        } else if rep.diagnoses.iter().any(|d| matches!(d.code.as_str(), "C1" | "C5" | "DISK_WARN" | "DISK_BUS_RESET" | "DISK_IO_CONFLICT" | "DISK_IO_RETRY" | "DISK_FS_ERR" | "DISK_STALL")) {
             WARN
         } else {
             OK
         };
-        let failing_disks = rep.snapshot.storage.disks.iter().filter(|d| d.smart_failing || d.disk_err_7_30d > 0).count();
+        let crit_disks = rep.snapshot.storage.disks.iter().filter(|d| d.smart_failing || d.smart_media_errors > 0 || d.smart_reallocated > 0 || d.smart_uncorrectable > 0).count();
+        let warn_disks = rep.snapshot.storage.disks.iter().filter(|d| d.smart_warn || d.smart_pending > 0 || d.disk_err_7_30d > 0 || d.controller_reset_129_30d > 0 || d.ntfs_55_30d > 0 || d.classpnp_media_errors_30d > 0).count();
+        let sys_life = rep.snapshot.storage.disks.iter().find(|d| d.is_windows_disk).and_then(|d| d.smart_life_pct);
         let disk_total = rep.snapshot.storage.disks.len();
-        let disk_val = if failing_disks > 0 {
-            format!("{failing_disks} {}", crate::i18n::tr("alerta"))
+        let disk_val = if crit_disks > 0 {
+            format!("{crit_disks} {}", crate::i18n::tr("crítico"))
+        } else if warn_disks > 0 {
+            format!("{warn_disks} {}", crate::i18n::tr("alerta"))
         } else if disk_total > 0 {
             format!("{disk_total} OK")
         } else {
             "—".to_string()
         };
-        let disk_sub = if failing_disks > 0 {
-            format!("{disk_total} {} · SMART/eventos", crate::i18n::tr("unidades"))
+        let disk_sub = if crit_disks > 0 {
+            format!("{disk_total} {} · {}", crate::i18n::tr("unidades"), crate::i18n::tr("SMART crítico"))
+        } else if warn_disks > 0 {
+            format!("{disk_total} {} · {}", crate::i18n::tr("unidades"), crate::i18n::tr("revisar eventos/SMART"))
+        } else if let Some(life) = sys_life {
+            format!("C: {life}% · {disk_total} {}", crate::i18n::tr("unidades saudáveis"))
         } else {
             format!("{disk_total} {}", crate::i18n::tr("unidades saudáveis"))
         };
@@ -1205,6 +1461,854 @@ fn draw_journal_sheet(ui: &mut Ui, app: &mut App) {
     }
 }
 
+// ---------- Modo separado IA (CLI) ----------
+
+const AI_RISK_TITLE: &str = "AVISO DE RISCO — Modo IA (CLI) com privilégio de Administrador";
+const AI_RISK_BODY: &str = "A IA pode cometer erros, alucinar parâmetros ou interpretar eventos do Windows de forma incompleta. Executar comandos sugeridos pela IA como Administrador altera Registro, drivers, serviços e boot com risco real de instabilidade ou perda de dados. Mantenha backup, preserve o Ponto de Restauração ativo e revise cada comando antes de confirmar.";
+const AI_ACK_LABEL: &str = "Entendo os riscos: a IA pode errar e comandos como Administrador podem alterar ou danificar o sistema. Vou revisar cada comando antes de executar.";
+
+struct AiLayoutH {
+    risk_h: f32,
+    setup_h: f32,
+    run_h: f32,
+    batch_h: f32,
+    findings_h: Vec<f32>,
+    actions_h: Vec<f32>,
+    apply_bar_h: f32,
+    manual_h: f32,
+    total_h: f32,
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let cnt = s.chars().count();
+    if cnt <= max_chars {
+        return s.to_string();
+    }
+    let skip = cnt - max_chars;
+    let tail: String = s.chars().skip(skip).collect();
+    format!("…\n{tail}")
+}
+
+fn risk_color(level: AiRiskLevel) -> Color {
+    match level {
+        AiRiskLevel::Low => OK,
+        AiRiskLevel::Medium => WARN,
+        AiRiskLevel::High | AiRiskLevel::Critical => REC,
+    }
+}
+
+fn ai_finding_sev_color(sev: &str) -> Color {
+    let low = sev.trim().to_ascii_lowercase();
+    if low.contains("crit") || low.contains("crít") {
+        REC
+    } else if low.contains("alt") || low.contains("high") {
+        WARN
+    } else if low.contains("ok") || low.contains("refut") {
+        OK
+    } else if low.contains("dica") || low.contains("info") {
+        ACCENT
+    } else {
+        rgb(0xf0c96b)
+    }
+}
+
+fn cli_status_hint(st: &State, custom_cmd: &str) -> String {
+    let kind = selected_ai_cli(st);
+    if kind == CliKind::Custom {
+        match ai::resolve_cli(CliKind::Custom, custom_cmd) {
+            Some(p) => format!("{}: {}", crate::i18n::tr("Executável resolvido"), p.display()),
+            None => crate::i18n::tr(kind.install_hint()).into_owned(),
+        }
+    } else if let Some(det) = st.ai_detected.get(st.ai_cli_idx) {
+        if let Some(p) = &det.path {
+            format!("{}: {}", crate::i18n::tr("Detectado em"), p.display())
+        } else {
+            crate::i18n::tr(kind.install_hint()).into_owned()
+        }
+    } else {
+        crate::i18n::tr(kind.install_hint()).into_owned()
+    }
+}
+
+fn measure_ai_mode(app: &App, cw: f32) -> AiLayoutH {
+    let iw = (cw - 28.0).max(160.0);
+    let risk_h = Ui::banner_h(cw, AI_RISK_TITLE, AI_RISK_BODY);
+
+    let kind = selected_ai_cli(&app.diag);
+    let hint = cli_status_hint(&app.diag, &app.cfg.diag_ai_cmd);
+    let hint_h = wrap_h_raw(&hint, 11.5, Weight::Regular, iw).max(16.0);
+    let two_cols = cw >= 720.0;
+    let ack_h = wrap_h(AI_ACK_LABEL, 12.5, Weight::Semibold, (iw - 52.0).max(80.0)).max(24.0) + 18.0;
+
+    let mut setup_h = 12.0 + 28.0; // header
+    setup_h += 42.0; // select CLI
+    setup_h += hint_h + 10.0; // hint
+    if kind == CliKind::Custom {
+        setup_h += 42.0; // custom cmd input
+    }
+    setup_h += if two_cols { 42.0 } else { 84.0 }; // args + focus inputs
+    setup_h += 32.0 + 36.0; // switches PII + RP
+    setup_h += ack_h + 12.0;
+
+    let mut run_h = 0.0f32;
+    if app.diag.ai_running {
+        run_h = 12.0 + 34.0 + 148.0 + 12.0;
+    } else if let Some(res) = &app.diag.ai_result {
+        let mut h = 12.0 + 30.0 + 38.0; // header + buttons
+        if let Some(err) = &res.parse_error {
+            h += Ui::banner_h(iw, "", err) + 8.0;
+        }
+        if let Some(p) = &res.parsed {
+            if !p.summary.trim().is_empty() {
+                h += wrap_h_raw(p.summary.trim(), 13.0, Weight::Regular, iw) + 10.0;
+            }
+            if !p.false_positives_reviewed.is_empty() {
+                h += 22.0;
+                for fp in &p.false_positives_reviewed {
+                    h += wrap_h_raw(&format!("✓ {fp}"), 12.0, Weight::Regular, iw - 12.0) + 6.0;
+                }
+                h += 6.0;
+            }
+        }
+        if app.diag.ai_show_raw || res.parsed.is_none() {
+            let preview = if res.raw_output.trim().is_empty() {
+                "(Sem saída)".to_string()
+            } else {
+                tail_chars(&res.raw_output, 1800)
+            };
+            h += wrap_h_raw(&preview, 11.5, Weight::Regular, (iw - 20.0).max(80.0)).max(36.0) + 24.0;
+        }
+        run_h = h + 10.0;
+    }
+
+    let mut batch_h = 0.0f32;
+    if let Some(b) = &app.diag.ai_last_batch {
+        let mut h = 12.0 + 34.0; // title + revalidate button
+        if let Some(err) = &b.error {
+            h += wrap_h_raw(&format!("! {err}"), 12.5, Weight::Semibold, iw) + 8.0;
+        }
+        if b.restore_point_attempted {
+            h += wrap_h_raw(&b.restore_point_msg, 12.0, Weight::Regular, iw) + 6.0;
+        }
+        for o in &b.outcomes {
+            let line = if let Some(r) = &o.blocked_reason {
+                format!("BLOQUEADO — {}: {}", o.title, r)
+            } else if o.ok {
+                format!("OK — {} (código {:?})", o.title, o.exit_code.unwrap_or(0))
+            } else {
+                format!("ERRO — {} (código {:?})", o.title, o.exit_code.unwrap_or(-1))
+            };
+            h += wrap_h_raw(&line, 12.0, Weight::Semibold, iw) + 4.0;
+            let detail = if !o.stderr.trim().is_empty() {
+                tail_chars(&o.stderr, 280)
+            } else if !o.stdout.trim().is_empty() {
+                tail_chars(&o.stdout, 280)
+            } else {
+                String::new()
+            };
+            if !detail.is_empty() {
+                h += wrap_h_raw(&detail, 11.5, Weight::Regular, iw - 14.0) + 6.0;
+            }
+        }
+        if b.needs_reboot {
+            h += 22.0;
+        }
+        batch_h = h + 10.0;
+    }
+
+    let mut findings_h = Vec::new();
+    let mut actions_h = Vec::new();
+    let mut apply_bar_h = 0.0f32;
+    let mut manual_h = 0.0f32;
+
+    if let Some(parsed) = app.diag.ai_result.as_ref().and_then(|r| r.parsed.as_ref()) {
+        for f in &parsed.findings {
+            let mut h = 12.0 + 26.0; // badges + title
+            if !f.confirms_or_refutes.trim().is_empty() {
+                h += wrap_h_raw(&f.confirms_or_refutes, 12.0, Weight::Semibold, iw) + 6.0;
+            }
+            if !f.explanation.trim().is_empty() {
+                h += wrap_h_raw(&f.explanation, 12.5, Weight::Regular, iw) + 8.0;
+            }
+            for ev in f.evidence.iter().take(5) {
+                h += wrap_h_raw(&format!("• {ev}"), 11.5, Weight::Regular, iw - 12.0) + 4.0;
+            }
+            findings_h.push(h + 10.0);
+        }
+
+        let mut sel_n = 0usize;
+        for a in &parsed.proposed_actions {
+            let text_w = (iw - 34.0).max(120.0);
+            let safety = ai::check_command_safety(&a.command);
+            if matches!(safety, CommandSafety::Safe) && app.diag.ai_selected_actions.contains(&a.id) {
+                sel_n += 1;
+            }
+            let mut h = 12.0 + 28.0; // checkbox + title + pills
+            if !a.rationale.trim().is_empty() {
+                h += wrap_h_raw(&a.rationale, 12.0, Weight::Regular, text_w) + 6.0;
+            }
+            let cmd_txt = format!("[{}] {}", a.shell, a.command);
+            let cmd_box_h = wrap_h_raw(&cmd_txt, 11.5, Weight::Regular, (text_w - 86.0).max(80.0)).max(22.0) + 14.0;
+            h += cmd_box_h + 6.0;
+            if !a.rollback_command.trim().is_empty() {
+                let rb_txt = format!("{}: {}", crate::i18n::tr("Reversão"), a.rollback_command);
+                h += wrap_h_raw(&rb_txt, 11.5, Weight::Regular, text_w) + 6.0;
+            }
+            let warn_txt = match &safety {
+                CommandSafety::Blocked(reason) => format!("{}: {reason}", crate::i18n::tr("BLOQUEADO POR SEGURANÇA")),
+                CommandSafety::Safe => format!("{} {}", crate::i18n::tr("Aviso de risco:"), a.risk_warning),
+            };
+            h += wrap_h_raw(&warn_txt, 11.5, Weight::Semibold, (text_w - 20.0).max(80.0)) + 18.0;
+            actions_h.push(h + 8.0);
+        }
+
+        if !parsed.proposed_actions.is_empty() {
+            apply_bar_h = if sel_n > 0 && !app.diag.ai_risk_ack { 66.0 } else { 44.0 };
+        }
+
+        if !parsed.manual_checks.is_empty() {
+            let mut mh = 12.0 + 26.0;
+            for mc in &parsed.manual_checks {
+                mh += wrap_h_raw(&format!("• {mc}"), 12.0, Weight::Regular, iw - 10.0) + 6.0;
+            }
+            manual_h = mh + 10.0;
+        }
+    }
+
+    let mut total_h = 8.0 + risk_h + 12.0 + setup_h + 12.0;
+    if run_h > 0.0 {
+        total_h += run_h + 12.0;
+    }
+    if batch_h > 0.0 {
+        total_h += batch_h + 12.0;
+    }
+    if !findings_h.is_empty() {
+        total_h += 28.0 + findings_h.iter().sum::<f32>() + findings_h.len() as f32 * 8.0 + 8.0;
+    }
+    if !actions_h.is_empty() {
+        total_h += 28.0 + actions_h.iter().sum::<f32>() + actions_h.len() as f32 * 8.0 + apply_bar_h + 12.0;
+    }
+    if manual_h > 0.0 {
+        total_h += manual_h + 12.0;
+    }
+
+    AiLayoutH {
+        risk_h,
+        setup_h,
+        run_h,
+        batch_h,
+        findings_h,
+        actions_h,
+        apply_bar_h,
+        manual_h,
+        total_h: total_h + 16.0,
+    }
+}
+
+fn draw_ai_mode(ui: &mut Ui, app: &mut App, a: Rect) {
+    let x0 = a.x + 28.0;
+    let content_w = (a.w - 56.0).max(320.0);
+    let bh = 36.0;
+    let mut bar_y = 84.0;
+    let mut bx = x0;
+
+    let kind = selected_ai_cli(&app.diag);
+    let cli_avail = selected_ai_available(&app.diag, &app.cfg.diag_ai_cmd);
+
+    let mut req_start_ai = false;
+    let mut req_term_ai = false;
+    let mut req_detect = false;
+    let mut req_copy: Option<String> = None;
+    let mut req_open_dir: Option<std::path::PathBuf> = None;
+    let mut req_apply: Option<(Vec<AiAction>, String)> = None;
+    let mut req_rescan = false;
+
+    // ---------- Barra de ações do modo IA (CLI) ----------
+    if app.diag.ai_running {
+        let lbl = "Cancelar";
+        let w_btn = (measure(lbl, 13.5, Weight::Semibold, None).0 + 28.0).max(118.0);
+        if ui.button_tone("diag-ai-cancel", rect(bx, bar_y, w_btn, bh), lbl, REC, true) {
+            app.diag.ai_cancel.store(true, Ordering::Relaxed);
+        }
+        bx += w_btn + 8.0;
+    } else {
+        let lbl = "Aprofundar com IA";
+        let w_btn = (measure(lbl, 13.5, Weight::Semibold, None).0 + 28.0).max(156.0);
+        let r_btn = rect(bx, bar_y, w_btn, bh);
+        let enabled = cli_avail && !app.diag.ai_applying;
+        if ui.button_prism("diag-ai-run", r_btn, lbl, enabled) {
+            req_start_ai = true;
+        }
+        if !cli_avail {
+            ui.tip(r_btn, "Instale um CLI de IA suportado ou selecione CLI Customizado abaixo.");
+        } else {
+            ui.tip(r_btn, "Executa o CLI selecionado em modo somente leitura usando os dados do Diagnóstico.");
+        }
+        bx += w_btn + 8.0;
+    }
+
+    let term_lbl = "Abrir CLI em Terminal Admin";
+    let w_term = (measure(term_lbl, 13.5, Weight::Semibold, None).0 + 26.0).max(198.0);
+    if bx > x0 && bx + w_term > x0 + content_w {
+        bx = x0;
+        bar_y += bh + 8.0;
+    }
+    let term_r = rect(bx, bar_y, w_term, bh);
+    let term_on = cli_avail && app.diag.ai_risk_ack && !app.diag.ai_running;
+    if ui.button_tone("diag-ai-term", term_r, term_lbl, WARN, term_on) {
+        req_term_ai = true;
+    }
+    if !cli_avail {
+        ui.tip(term_r, "Instale um CLI de IA suportado ou configure o caminho em Customizado.");
+    } else if !app.diag.ai_risk_ack {
+        ui.tip(term_r, "Bloqueado até você marcar a confirmação de riscos logo abaixo.");
+    } else {
+        ui.tip(term_r, "Abre uma janela PowerShell como Administrador na pasta da sessão com o contexto do Prisma.");
+    }
+    bx += w_term + 8.0;
+
+    let det_lbl = "Detectar CLIs";
+    let w_det = (measure(det_lbl, 13.5, Weight::Regular, None).0 + 24.0).max(114.0);
+    if bx > x0 && bx + w_det > x0 + content_w {
+        bx = x0;
+        bar_y += bh + 8.0;
+    }
+    if ui.button_ex("diag-ai-detect", rect(bx, bar_y, w_det, bh), det_lbl, false, !app.diag.ai_running) {
+        req_detect = true;
+    }
+    bx += w_det + 8.0;
+
+    let hn = app.diag.ai_history.len();
+    let hist_lbl = if hn > 0 {
+        format!("{} ({hn})", crate::i18n::tr("Histórico IA"))
+    } else {
+        crate::i18n::tr("Histórico IA").into_owned()
+    };
+    let w_hist = (measure(&hist_lbl, 13.5, Weight::Regular, None).0 + 24.0).max(116.0);
+    if bx > x0 && bx + w_hist > x0 + content_w {
+        bx = x0;
+        bar_y += bh + 8.0;
+    }
+    let hist_hit = if app.diag.ai_show_history {
+        ui.button_tone("diag-ai-hist", rect(bx, bar_y, w_hist, bh), &hist_lbl, ACCENT, true)
+    } else {
+        ui.button_ex("diag-ai-hist", rect(bx, bar_y, w_hist, bh), &hist_lbl, false, true)
+    };
+    if hist_hit {
+        app.diag.ai_history = ai::load_history();
+        app.diag.ai_show_history = !app.diag.ai_show_history;
+        if app.diag.ai_show_history {
+            AI_HIST_JUST_OPENED.with(|j| *j.borrow_mut() = true);
+        }
+    }
+
+    // ---------- Área rolável do modo IA (CLI) ----------
+    let scroll_area = rect(x0, bar_y + bh + 12.0, content_w, (a.h - (bar_y + bh + 12.0) - 18.0).max(160.0));
+    let cw = (content_w - 14.0).max(280.0);
+    let lay = measure_ai_mode(app, cw);
+
+    ui.begin_scroll("diag-ai-scroll", scroll_area, lay.total_h);
+    let mut y = scroll_area.y + 4.0;
+
+    // 1. Banner permanente de risco
+    ui.banner(rect(x0, y, cw, lay.risk_h), AI_RISK_TITLE, AI_RISK_BODY, REC);
+    y += lay.risk_h + 12.0;
+
+    // 2. Cartão de conexão e configuração do CLI
+    let setup_r = rect(x0, y, cw, lay.setup_h);
+    ui.card(setup_r);
+    let ix = setup_r.x + 14.0;
+    let iw = (setup_r.w - 28.0).max(160.0);
+    let mut iy = setup_r.y + 12.0;
+
+    ui.c.text_fit(rect(ix, iy, iw - 120.0, 22.0), "Conectar CLI local e definir escopo", 14.5, TEXT, Align::Left, Weight::Semibold);
+    let status_lbl = if cli_avail { "Conectado" } else { "Não encontrado" };
+    let status_col = if cli_avail { OK } else { WARN };
+    let sw_badge = measure(status_lbl, 11.5, Weight::Semibold, None).0 + 22.0;
+    ui.badge(setup_r.right() - 14.0 - sw_badge, iy, 22.0, status_lbl, status_col);
+    iy += 28.0;
+
+    let cli_opts: Vec<String> = ai::ALL_CLI_KINDS
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let base = crate::i18n::tr(k.display_name());
+            if *k == CliKind::Custom {
+                base.into_owned()
+            } else {
+                let avail = app.diag.ai_detected.get(i).map(|d| d.available).unwrap_or(false);
+                let tag = if avail { crate::i18n::tr("instalado") } else { crate::i18n::tr("não encontrado") };
+                format!("{base} — {tag}")
+            }
+        })
+        .collect();
+    let mut sel_idx = app.diag.ai_cli_idx.min(cli_opts.len().saturating_sub(1));
+    if ui.select("diag-ai-cli", rect(ix, iy, iw, 34.0), &cli_opts, &mut sel_idx) {
+        app.diag.ai_cli_idx = sel_idx;
+        if let Some(k) = ai::ALL_CLI_KINDS.get(sel_idx) {
+            app.cfg.diag_ai_cli = k.id().to_string();
+            app.cfg.save();
+        }
+    }
+    iy += 42.0;
+
+    let hint = cli_status_hint(&app.diag, &app.cfg.diag_ai_cmd);
+    let hint_h = wrap_h_raw(&hint, 11.5, Weight::Regular, iw).max(16.0);
+    ui.c.text_wrap_raw(rect(ix, iy, iw, hint_h + 2.0), &hint, 11.5, if cli_avail { TEXT2 } else { WARN }, Weight::Regular);
+    iy += hint_h + 10.0;
+
+    let active_kind = selected_ai_cli(&app.diag);
+    if active_kind == CliKind::Custom {
+        if ui.search("diag-ai-cmd", rect(ix, iy, iw, 34.0), &mut app.cfg.diag_ai_cmd, "Executável ou caminho completo do CLI (ex.: my-ai.exe)") {
+            app.cfg.save();
+        }
+        iy += 42.0;
+    }
+
+    if cw >= 720.0 {
+        let half_w = (iw - 10.0) / 2.0;
+        if ui.search("diag-ai-args", rect(ix, iy, half_w, 34.0), &mut app.cfg.diag_ai_args, "Flags extras opcionais (ex.: --model sonnet)") {
+            app.cfg.save();
+        }
+        ui.search("diag-ai-focus", rect(ix + half_w + 10.0, iy, half_w, 34.0), &mut app.diag.ai_focus, "Foco opcional (ex.: Verificar se C: é falso positivo)");
+        iy += 42.0;
+    } else {
+        if ui.search("diag-ai-args", rect(ix, iy, iw, 34.0), &mut app.cfg.diag_ai_args, "Flags extras opcionais (ex.: --model sonnet)") {
+            app.cfg.save();
+        }
+        iy += 42.0;
+        ui.search("diag-ai-focus", rect(ix, iy, iw, 34.0), &mut app.diag.ai_focus, "Foco opcional (ex.: Verificar se C: é falso positivo)");
+        iy += 42.0;
+    }
+
+    ui.switch("diag-ai-pii", rect(ix, iy, iw, 28.0), "Ocultar nome de usuário e PC antes de enviar contexto à IA", &mut app.diag.ai_redact_pii);
+    iy += 32.0;
+    if ui.switch("diag-ai-rp", rect(ix, iy, iw, 28.0), "Criar Ponto de Restauração do Windows antes de aplicar ações como Admin", &mut app.cfg.diag_ai_restore_point) {
+        app.cfg.save();
+    }
+    iy += 36.0;
+
+    let ack_h = wrap_h(AI_ACK_LABEL, 12.5, Weight::Semibold, (iw - 52.0).max(80.0)).max(24.0) + 18.0;
+    let ack_r = rect(ix, iy, iw, ack_h);
+    let ack_bg = if app.diag.ai_risk_ack { WARN.alpha(0.09) } else { REC.alpha(0.09) };
+    let ack_rim = if app.diag.ai_risk_ack { WARN.alpha(0.42) } else { REC.alpha(0.55) };
+    ui.c.round(ack_r, 8.0, ack_bg);
+    ui.c.round_line(ack_r, 8.0, ack_rim, 1.0);
+    ui.check_wrap("diag-ai-ack", rect(ack_r.x + 10.0, ack_r.y + 8.0, ack_r.w - 20.0, ack_r.h - 16.0), AI_ACK_LABEL, &mut app.diag.ai_risk_ack);
+
+    y += lay.setup_h + 12.0;
+
+    // 3. Progresso ao vivo / Resultado da investigação IA
+    if lay.run_h > 0.0 {
+        let rr = rect(x0, y, cw, lay.run_h);
+        ui.card(rr);
+        let mut ry = rr.y + 12.0;
+        if app.diag.ai_running {
+            let secs = ((diag::collect::now_epoch_ms() - app.diag.ai_started_ms).max(0) / 1000) as u64;
+            let hdr = format!("{} ({} — {secs} s)…", crate::i18n::tr("Executando CLI em modo somente leitura"), active_kind.display_name());
+            ui.c.text_fit_raw(rect(ix, ry, iw, 22.0), &hdr, 13.5, ACCENT, Align::Left, Weight::Semibold);
+            ry += 34.0;
+            let live_txt = app.diag.ai_live_log.lock().map(|g| tail_chars(&g, 1100)).unwrap_or_default();
+            let show_txt = if live_txt.trim().is_empty() {
+                crate::i18n::tr("Aguardando saída do CLI…").into_owned()
+            } else {
+                live_txt
+            };
+            let box_r = rect(ix, ry, iw, 140.0);
+            ui.c.round(box_r, 8.0, rgb(0x0d121a));
+            ui.c.round_line(box_r, 8.0, BORDER, 1.0);
+            ui.c.text_wrap_raw(rect(box_r.x + 10.0, box_r.y + 8.0, box_r.w - 20.0, box_r.h - 16.0), &show_txt, 11.5, TEXT2, Weight::Regular);
+        } else if let Some(res) = app.diag.ai_result.as_ref() {
+            let (st_lbl, st_col) = if res.cancelled {
+                ("Cancelado", REC)
+            } else if res.parsed.is_some() {
+                ("Concluído", OK)
+            } else {
+                ("Texto livre", WARN)
+            };
+            let pw = pill(ui, ix, ry, st_lbl, st_col);
+            let meta = format!("{} · {} · código {:?}", res.cli_name, fmt_dur(Some(res.duration_ms)), res.exit_code.unwrap_or(0));
+            ui.c.text_fit_raw(rect(ix + pw + 10.0, ry, (iw - pw - 10.0).max(80.0), 22.0), &meta, 12.5, TEXT2, Align::Left, Weight::Semibold);
+            ry += 30.0;
+
+            let raw_lbl = if app.diag.ai_show_raw { "Ocultar saída bruta" } else { "Ver saída bruta do CLI" };
+            let w_raw = (measure(raw_lbl, 12.5, Weight::Regular, None).0 + 22.0).max(140.0);
+            if ui.button("diag-ai-raw", rect(ix, ry, w_raw, 30.0), raw_lbl, false) {
+                app.diag.ai_show_raw = !app.diag.ai_show_raw;
+            }
+            let dir_lbl = "Abrir pasta da sessão";
+            let w_dir = (measure(dir_lbl, 12.5, Weight::Regular, None).0 + 22.0).max(150.0);
+            if ui.button("diag-ai-dir", rect(ix + w_raw + 8.0, ry, w_dir, 30.0), dir_lbl, false) {
+                req_open_dir = Some(res.session_dir.clone());
+            }
+            let cp_lbl = "Copiar saída";
+            let w_cp = (measure(cp_lbl, 12.5, Weight::Regular, None).0 + 22.0).max(110.0);
+            if ui.button("diag-ai-copy-raw", rect(ix + w_raw + w_dir + 16.0, ry, w_cp, 30.0), cp_lbl, false) {
+                req_copy = Some(res.raw_output.clone());
+            }
+            ry += 38.0;
+
+            if let Some(err) = &res.parse_error {
+                let bh_e = Ui::banner_h(iw, "", err);
+                ui.banner(rect(ix, ry, iw, bh_e), "", err, WARN);
+                ry += bh_e + 8.0;
+            }
+            if let Some(p) = &res.parsed {
+                if !p.summary.trim().is_empty() {
+                    let sh = wrap_h_raw(p.summary.trim(), 13.0, Weight::Regular, iw);
+                    ui.c.text_wrap_raw(rect(ix, ry, iw, sh + 4.0), p.summary.trim(), 13.0, TEXT, Weight::Regular);
+                    ry += sh + 10.0;
+                }
+                if !p.false_positives_reviewed.is_empty() {
+                    ui.c.text(rect(ix, ry, iw, 18.0), "Revisão de falsos positivos", 12.5, ACCENT, Align::Left, Weight::Semibold);
+                    ry += 22.0;
+                    for fp in &p.false_positives_reviewed {
+                        let line = format!("✓ {fp}");
+                        let fh = wrap_h_raw(&line, 12.0, Weight::Regular, iw - 12.0);
+                        ui.c.text_wrap_raw(rect(ix + 8.0, ry, iw - 12.0, fh + 2.0), &line, 12.0, OK, Weight::Regular);
+                        ry += fh + 6.0;
+                    }
+                    ry += 6.0;
+                }
+            }
+            if app.diag.ai_show_raw || res.parsed.is_none() {
+                let preview = if res.raw_output.trim().is_empty() {
+                    "(Sem saída)".to_string()
+                } else {
+                    tail_chars(&res.raw_output, 1800)
+                };
+                let rh = wrap_h_raw(&preview, 11.5, Weight::Regular, (iw - 20.0).max(80.0)).max(36.0) + 18.0;
+                let box_r = rect(ix, ry, iw, rh);
+                ui.c.round(box_r, 8.0, rgb(0x0d121a));
+                ui.c.round_line(box_r, 8.0, BORDER, 1.0);
+                ui.c.text_wrap_raw(rect(box_r.x + 10.0, box_r.y + 8.0, box_r.w - 20.0, box_r.h - 14.0), &preview, 11.5, TEXT2, Weight::Regular);
+            }
+        }
+        y += lay.run_h + 12.0;
+    }
+
+    // 4. Resultado do último lote aplicado como Admin pela IA
+    if lay.batch_h > 0.0 {
+        if let Some(b) = app.diag.ai_last_batch.as_ref() {
+            let br = rect(x0, y, cw, lay.batch_h);
+            ui.card_on(br);
+            let mut by = br.y + 12.0;
+            ui.c.text_fit(rect(ix, by, iw - 190.0, 22.0), "Execução Admin concluída", 14.0, ACCENT, Align::Left, Weight::Semibold);
+            let rev_lbl = "Revalidar diagnóstico";
+            let rev_w = (measure(rev_lbl, 12.5, Weight::Semibold, None).0 + 22.0).max(150.0);
+            if ui.button_prism("diag-ai-rescan", rect(br.right() - 14.0 - rev_w, by - 2.0, rev_w, 28.0), rev_lbl, !app.diag.scanning) {
+                req_rescan = true;
+            }
+            by += 34.0;
+
+            if let Some(err) = &b.error {
+                let line = format!("! {err}");
+                let eh = wrap_h_raw(&line, 12.5, Weight::Semibold, iw);
+                ui.c.text_wrap_raw(rect(ix, by, iw, eh + 2.0), &line, 12.5, REC, Weight::Semibold);
+                by += eh + 8.0;
+            }
+            if b.restore_point_attempted {
+                let rph = wrap_h_raw(&b.restore_point_msg, 12.0, Weight::Regular, iw);
+                let col = if b.restore_point_ok { OK } else { WARN };
+                ui.c.text_wrap_raw(rect(ix, by, iw, rph + 2.0), &b.restore_point_msg, 12.0, col, Weight::Regular);
+                by += rph + 6.0;
+            }
+            for o in &b.outcomes {
+                let (line, col) = if let Some(r) = &o.blocked_reason {
+                    (format!("BLOQUEADO — {}: {}", o.title, r), REC)
+                } else if o.ok {
+                    (format!("OK — {} (código {:?})", o.title, o.exit_code.unwrap_or(0)), OK)
+                } else {
+                    (format!("ERRO — {} (código {:?})", o.title, o.exit_code.unwrap_or(-1)), REC)
+                };
+                let lh = wrap_h_raw(&line, 12.0, Weight::Semibold, iw);
+                ui.c.text_wrap_raw(rect(ix, by, iw, lh + 2.0), &line, 12.0, col, Weight::Semibold);
+                by += lh + 4.0;
+                let detail = if !o.stderr.trim().is_empty() {
+                    tail_chars(&o.stderr, 280)
+                } else if !o.stdout.trim().is_empty() {
+                    tail_chars(&o.stdout, 280)
+                } else {
+                    String::new()
+                };
+                if !detail.is_empty() {
+                    let dh = wrap_h_raw(&detail, 11.5, Weight::Regular, iw - 14.0);
+                    ui.c.text_wrap_raw(rect(ix + 10.0, by, iw - 14.0, dh + 2.0), &detail, 11.5, TEXT2, Weight::Regular);
+                    by += dh + 6.0;
+                }
+            }
+            if b.needs_reboot {
+                ui.c.text(rect(ix, by, iw, 18.0), "Reinicie o Windows para concluir as alterações.", 12.5, WARN, Align::Left, Weight::Semibold);
+            }
+        }
+        y += lay.batch_h + 12.0;
+    }
+
+    // 5 e 6. Achados da IA + Ações propostas com guarda-corpo e revisão humana
+    let parsed_opt = app.diag.ai_result.as_ref().and_then(|r| r.parsed.clone());
+    let cli_label = app.diag.ai_result.as_ref().map(|r| r.cli_name.clone()).unwrap_or_else(|| active_kind.display_name().to_string());
+    if let Some(parsed) = parsed_opt {
+        if !parsed.findings.is_empty() {
+            ui.c.text(rect(x0, y, cw, 22.0), "Achados e revisões da IA", 14.5, TEXT, Align::Left, Weight::Semibold);
+            y += 28.0;
+            for (idx, f) in parsed.findings.iter().enumerate() {
+                let fh = lay.findings_h.get(idx).copied().unwrap_or(96.0);
+                let fr = rect(x0, y, cw, fh);
+                ui.card(fr);
+                let mut fy = fr.y + 12.0;
+                let mut fx = ix;
+                let tag_lbl = if f.is_new { "NOVO" } else { "REVISÃO" };
+                let tag_col = if f.is_new { ACCENT } else { OK };
+                fx += pill(ui, fx, fy, tag_lbl, tag_col) + 6.0;
+                fx += pill_raw(ui, fx, fy, &f.severity, ai_finding_sev_color(&f.severity)) + 6.0;
+                fx += pill_raw(ui, fx, fy, &f.domain, TEXT2) + 8.0;
+                ui.c.text_fit_raw(rect(fx, fy, (fr.right() - 14.0 - fx).max(80.0), 22.0), &f.title, 13.5, TEXT, Align::Left, Weight::Semibold);
+                fy += 26.0;
+                if !f.confirms_or_refutes.trim().is_empty() {
+                    let ch = wrap_h_raw(&f.confirms_or_refutes, 12.0, Weight::Semibold, iw);
+                    ui.c.text_wrap_raw(rect(ix, fy, iw, ch + 2.0), &f.confirms_or_refutes, 12.0, ACCENT, Weight::Semibold);
+                    fy += ch + 6.0;
+                }
+                if !f.explanation.trim().is_empty() {
+                    let eh = wrap_h_raw(&f.explanation, 12.5, Weight::Regular, iw);
+                    ui.c.text_wrap_raw(rect(ix, fy, iw, eh + 2.0), &f.explanation, 12.5, TEXT2, Weight::Regular);
+                    fy += eh + 8.0;
+                }
+                for ev in f.evidence.iter().take(5) {
+                    let line = format!("• {ev}");
+                    let evh = wrap_h_raw(&line, 11.5, Weight::Regular, iw - 12.0);
+                    ui.c.text_wrap_raw(rect(ix + 8.0, fy, iw - 12.0, evh + 2.0), &line, 11.5, MUTED, Weight::Regular);
+                    fy += evh + 4.0;
+                }
+                y += fh + 8.0;
+            }
+            y += 8.0;
+        }
+
+        if !parsed.proposed_actions.is_empty() {
+            ui.c.text(rect(x0, y, cw, 22.0), "Correções propostas pela IA (requer revisão e Admin)", 14.5, TEXT, Align::Left, Weight::Semibold);
+            y += 28.0;
+            let mut chosen_actions: Vec<AiAction> = Vec::new();
+            let mut high_selected = false;
+
+            for (idx, act) in parsed.proposed_actions.iter().enumerate() {
+                let ah = lay.actions_h.get(idx).copied().unwrap_or(140.0);
+                let ar = rect(x0, y, cw, ah);
+                let safety = ai::check_command_safety(&act.command);
+                let blocked = matches!(safety, CommandSafety::Blocked(_));
+                let mut checked = !blocked && app.diag.ai_selected_actions.contains(&act.id);
+
+                if checked {
+                    ui.card_on(ar);
+                } else {
+                    ui.card(ar);
+                }
+
+                let mut ay = ar.y + 12.0;
+                let tx = ix + 30.0;
+                let text_w = (iw - 34.0).max(120.0);
+                if blocked {
+                    app.diag.ai_selected_actions.remove(&act.id);
+                    let cb_r = rect(ix, ay, 22.0, 22.0);
+                    ui.c.round(cb_r, 5.0, REC.alpha(0.14));
+                    ui.c.round_line(cb_r, 5.0, REC.alpha(0.45), 1.0);
+                    ui.c.text_raw(cb_r, "×", 13.0, REC, Align::Center, Weight::Bold);
+                } else if ui.check_box(&format!("ai-act-cb-{idx}"), rect(ix, ay, 22.0, 22.0), &act.title, &mut checked) {
+                    if checked {
+                        app.diag.ai_selected_actions.insert(act.id.clone());
+                    } else {
+                        app.diag.ai_selected_actions.remove(&act.id);
+                    }
+                }
+                if checked && !blocked {
+                    if act.risk_level.is_high_or_crit() {
+                        high_selected = true;
+                    }
+                    chosen_actions.push(act.clone());
+                }
+
+                let mut px = tx;
+                px += pill(ui, px, ay, act.risk_level.label(), risk_color(act.risk_level)) + 6.0;
+                if act.requires_admin {
+                    px += pill(ui, px, ay, "Admin", WARN) + 6.0;
+                }
+                if act.requires_reboot {
+                    px += pill(ui, px, ay, "Pede reinício", ACCENT) + 6.0;
+                }
+                ui.c.text_fit_raw(rect(px, ay, (ar.right() - 14.0 - px).max(80.0), 22.0), &act.title, 13.5, TEXT, Align::Left, Weight::Semibold);
+                ay += 28.0;
+
+                if !act.rationale.trim().is_empty() {
+                    let rth = wrap_h_raw(&act.rationale, 12.0, Weight::Regular, text_w);
+                    ui.c.text_wrap_raw(rect(tx, ay, text_w, rth + 2.0), &act.rationale, 12.0, TEXT2, Weight::Regular);
+                    ay += rth + 6.0;
+                }
+
+                let cmd_txt = format!("[{}] {}", act.shell, act.command);
+                let cmd_box_h = wrap_h_raw(&cmd_txt, 11.5, Weight::Regular, (text_w - 86.0).max(80.0)).max(22.0) + 14.0;
+                let cmd_r = rect(tx, ay, text_w, cmd_box_h);
+                ui.c.round(cmd_r, 6.0, rgb(0x0d121a));
+                ui.c.round_line(cmd_r, 6.0, BORDER, 1.0);
+                ui.c.text_wrap_raw(rect(cmd_r.x + 10.0, cmd_r.y + 7.0, cmd_r.w - 92.0, cmd_r.h - 10.0), &cmd_txt, 11.5, ACCENT, Weight::Regular);
+                if ui.button(&format!("ai-act-cp-{idx}"), rect(cmd_r.right() - 78.0, cmd_r.y + 4.0, 72.0, 26.0), "Copiar", false) {
+                    req_copy = Some(act.command.clone());
+                }
+                ay += cmd_box_h + 6.0;
+
+                if !act.rollback_command.trim().is_empty() {
+                    let rb_txt = format!("{}: {}", crate::i18n::tr("Reversão"), act.rollback_command);
+                    let rbh = wrap_h_raw(&rb_txt, 11.5, Weight::Regular, text_w);
+                    ui.c.text_wrap_raw(rect(tx, ay, text_w, rbh + 2.0), &rb_txt, 11.5, MUTED, Weight::Regular);
+                    ay += rbh + 6.0;
+                }
+
+                let (warn_txt, warn_col) = match &safety {
+                    CommandSafety::Blocked(reason) => (format!("{}: {reason}", crate::i18n::tr("BLOQUEADO POR SEGURANÇA")), REC),
+                    CommandSafety::Safe => (
+                        format!("{} {}", crate::i18n::tr("Aviso de risco:"), act.risk_warning),
+                        if act.risk_level.is_high_or_crit() { REC } else { WARN },
+                    ),
+                };
+                let wh = wrap_h_raw(&warn_txt, 11.5, Weight::Semibold, (text_w - 20.0).max(80.0)) + 14.0;
+                let wr = rect(tx, ay, text_w, wh);
+                ui.c.round(wr, 6.0, warn_col.alpha(0.08));
+                ui.c.round_line(wr, 6.0, warn_col.alpha(0.35), 1.0);
+                ui.c.text_wrap_raw(rect(wr.x + 10.0, wr.y + 6.0, wr.w - 20.0, wr.h - 10.0), &warn_txt, 11.5, warn_col, Weight::Semibold);
+
+                y += ah + 8.0;
+            }
+
+            let sel_n = chosen_actions.len();
+            let apply_lbl = format!("{} ({sel_n})", crate::i18n::tr("Aplicar selecionadas como Admin"));
+            let w_apply = (measure(&apply_lbl, 13.5, Weight::Semibold, None).0 + 30.0).max(240.0);
+            let tone = if high_selected { REC } else { WARN };
+            let can_apply = sel_n > 0 && app.diag.ai_risk_ack && !app.diag.ai_applying;
+            let apply_r = rect(x0, y + 4.0, w_apply.min(cw), 36.0);
+            if ui.button_tone("diag-ai-apply", apply_r, &apply_lbl, tone, can_apply) {
+                req_apply = Some((chosen_actions, cli_label));
+            }
+            if sel_n > 0 && !app.diag.ai_risk_ack {
+                ui.c.text(rect(x0, apply_r.bottom() + 4.0, cw, 18.0), "Marque a confirmação de riscos acima para liberar a execução como Admin.", 12.0, REC, Align::Left, Weight::Semibold);
+            }
+            y += lay.apply_bar_h + 12.0;
+        }
+
+        if lay.manual_h > 0.0 && !parsed.manual_checks.is_empty() {
+            let mr = rect(x0, y, cw, lay.manual_h);
+            ui.card(mr);
+            let mut my = mr.y + 12.0;
+            ui.c.text(rect(ix, my, iw, 20.0), "Verificações manuais recomendadas", 13.5, TEXT, Align::Left, Weight::Semibold);
+            my += 26.0;
+            for mc in &parsed.manual_checks {
+                let line = format!("• {mc}");
+                let mh = wrap_h_raw(&line, 12.0, Weight::Regular, iw - 10.0);
+                ui.c.text_wrap_raw(rect(ix + 4.0, my, iw - 10.0, mh + 2.0), &line, 12.0, TEXT2, Weight::Regular);
+                my += mh + 6.0;
+            }
+        }
+    }
+
+    ui.end_scroll();
+
+    if req_start_ai {
+        start_ai_investigation(app);
+    }
+    if req_detect {
+        refresh_ai_clis(app, true);
+    }
+    if req_term_ai {
+        let sess_dir = if let Some(res) = &app.diag.ai_result {
+            res.session_dir.clone()
+        } else if let Some(rep) = &app.diag.report {
+            ai::write_session_bundle(rep, &app.diag.ai_focus, app.diag.ai_redact_pii).unwrap_or_else(|_| crate::config::data_dir())
+        } else {
+            crate::config::data_dir()
+        };
+        match ai::launch_interactive_cli(active_kind, &app.cfg.diag_ai_cmd, &app.cfg.diag_ai_args, &sess_dir, true, app.elevated) {
+            Ok(()) => app.toast.info(&crate::i18n::tr("Terminal Admin aberto com o contexto do Diagnóstico.")),
+            Err(e) => app.toast.info(&e),
+        }
+    }
+    if let Some(dir) = req_open_dir {
+        let _ = std::process::Command::new(crate::sys::system_tool("explorer")).arg(&dir).spawn();
+    }
+    if let Some(txt) = req_copy {
+        let _ = crate::capture::copy_text(app.hub, &txt);
+        app.toast.info(&crate::i18n::tr("Copiado para a área de transferência."));
+    }
+    if let Some((acts, cname)) = req_apply {
+        start_ai_apply(app, acts, cname);
+    }
+    if req_rescan {
+        start_scan(app, false);
+    }
+}
+
+fn draw_ai_history_sheet(ui: &mut Ui, app: &mut App) {
+    let just = AI_HIST_JUST_OPENED.with(|j| std::mem::replace(&mut *j.borrow_mut(), false));
+    let sh = ui.sheet(680.0, 480.0);
+    ui.c.round(sh.inset(1.0), 13.0, rgb(0x141923));
+    ui.c.round_grad_h(
+        rect(sh.x + 16.0, sh.y + 1.0, (sh.w - 32.0).max(40.0), 2.0),
+        1.0,
+        &[(0.0, ACCENT_DEEP.alpha(0.20)), (0.5, ACCENT.alpha(0.78)), (1.0, ACCENT_DEEP.alpha(0.20))],
+    );
+    if !just && !ui.s.modal && !ui.asking() && ui.s.released && !sh.contains(ui.s.mx, ui.s.my) {
+        app.diag.ai_show_history = false;
+        ui.s.needs_redraw = true;
+    }
+    ui.title(rect(sh.x + 18.0, sh.y + 14.0, sh.w - 120.0, 24.0), "Histórico de comandos da IA (Admin)");
+    ui.label(rect(sh.x + 18.0, sh.y + 38.0, sh.w - 120.0, 18.0), "Registro das ações executadas via IA CLI com código de retorno e reversão quando disponível.", MUTED);
+    if ui.button("ai-h-close", rect(sh.right() - 92.0, sh.y + 14.0, 74.0, 32.0), "Fechar", false) {
+        app.diag.ai_show_history = false;
+    }
+    ui.c.line(sh.x + 14.0, sh.y + 62.0, sh.right() - 14.0, sh.y + 62.0, LINE, 1.0);
+
+    let list_r = rect(sh.x + 14.0, sh.y + 70.0, sh.w - 28.0, sh.h - 84.0);
+    let entries = app.diag.ai_history.clone();
+    if entries.is_empty() {
+        ui.c.text(list_r, "Nenhum comando da IA foi executado ainda.", 13.5, MUTED, Align::Center, Weight::Regular);
+        return;
+    }
+    let mut rb_req: Option<AiHistoryEntry> = None;
+    let mut cp_req: Option<String> = None;
+    ui.begin_scroll("diag-ai-hlist", list_r, entries.len() as f32 * 82.0 + 8.0);
+    for (i, e) in entries.iter().enumerate() {
+        let ry = list_r.y + i as f32 * 82.0;
+        let row = rect(list_r.x, ry, list_r.w - 10.0, 76.0);
+        ui.card(row);
+        let pw = pill(ui, row.x + 10.0, row.y + 10.0, e.risk_level.label(), risk_color(e.risk_level));
+        ui.c.text_fit_raw(rect(row.x + 18.0 + pw, row.y + 10.0, (row.w - pw - 210.0).max(80.0), 20.0), &e.title, 13.0, TEXT, Align::Left, Weight::Semibold);
+        let status_s = if e.ok {
+            format!("{} · OK (código {})", e.cli_name, e.exit_code.unwrap_or(0))
+        } else {
+            format!("{} · ERRO (código {})", e.cli_name, e.exit_code.unwrap_or(-1))
+        };
+        ui.c.text_fit_raw(rect(row.x + 10.0, row.y + 34.0, row.w - 200.0, 16.0), &status_s, 11.5, if e.ok { OK } else { REC }, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(row.x + 10.0, row.y + 52.0, row.w - 200.0, 16.0), &e.command, 11.0, MUTED, Align::Left, Weight::Regular);
+        if ui.button(&format!("ai-h-cp-{i}"), rect(row.right() - 184.0, row.y + 22.0, 78.0, 32.0), "Copiar", false) {
+            cp_req = Some(e.command.clone());
+        }
+        let can_rb = !e.rollback_command.trim().is_empty() && app.diag.ai_risk_ack && !app.diag.ai_applying;
+        let rb_r = rect(row.right() - 98.0, row.y + 22.0, 88.0, 32.0);
+        if ui.button_ex(&format!("ai-h-rb-{i}"), rb_r, "Reverter", false, can_rb) {
+            rb_req = Some(e.clone());
+        }
+        if !app.diag.ai_risk_ack && !e.rollback_command.trim().is_empty() {
+            ui.tip(rb_r, "Marque a confirmação de riscos no modo IA (CLI) antes de reverter.");
+        }
+    }
+    ui.end_scroll();
+
+    if let Some(txt) = cp_req {
+        let _ = crate::capture::copy_text(app.hub, &txt);
+        app.toast.info(&crate::i18n::tr("Copiado para a área de transferência."));
+    }
+    if let Some(entry) = rb_req {
+        start_ai_rollback(app, entry);
+    }
+}
+
 // ---------- Cálculo determinístico das alturas dos blocos ----------
 
 fn measure_empty_card(w: f32) -> f32 {
@@ -1351,6 +2455,16 @@ pub fn test_fill(st: &mut State, mode: &str) {
     st.expanded.clear();
     st.selected_fixes.clear();
     st.s3_ack.clear();
+    st.mode = 0;
+    st.ai_running = false;
+    st.ai_applying = false;
+    st.ai_show_history = false;
+    st.ai_show_raw = false;
+    st.ai_risk_ack = false;
+    st.ai_redact_pii = true;
+    st.ai_result = None;
+    st.ai_last_batch = None;
+    st.ai_selected_actions.clear();
     DOMAIN_FILTER.with(|f| *f.borrow_mut() = 0);
 
     if mode == "diag" {
@@ -1558,6 +2672,84 @@ pub fn test_fill(st: &mut State, mode: &str) {
                 states: Vec::new(),
             },
         ];
+    }
+    if mode == "diag-ai" {
+        st.mode = 1;
+        st.ai_detected = vec![
+            DetectedCli { kind: CliKind::Claude, display_name: CliKind::Claude.display_name().into(), path: Some("C:\\Users\\demo\\.local\\bin\\claude.exe".into()), available: true },
+            DetectedCli { kind: CliKind::Codex, display_name: CliKind::Codex.display_name().into(), path: None, available: false },
+            DetectedCli { kind: CliKind::Gemini, display_name: CliKind::Gemini.display_name().into(), path: Some("C:\\Users\\demo\\AppData\\Roaming\\npm\\gemini.cmd".into()), available: true },
+            DetectedCli { kind: CliKind::Antigravity, display_name: CliKind::Antigravity.display_name().into(), path: None, available: false },
+            DetectedCli { kind: CliKind::Copilot, display_name: CliKind::Copilot.display_name().into(), path: None, available: false },
+            DetectedCli { kind: CliKind::OpenCode, display_name: CliKind::OpenCode.display_name().into(), path: None, available: false },
+            DetectedCli { kind: CliKind::Custom, display_name: CliKind::Custom.display_name().into(), path: None, available: false },
+        ];
+        st.ai_cli_idx = 0;
+        st.ai_focus = "Confirmar se o SSD C: está saudável (98% no CrystalDiskInfo)".into();
+        st.ai_result = Some(AiInvestigationResult {
+            cli_name: "Claude Code".into(),
+            session_dir: std::path::PathBuf::from("C:\\Users\\demo\\AppData\\Roaming\\Prisma\\diag_ai_sessions\\session_demo"),
+            duration_ms: 14_200,
+            exit_code: Some(0),
+            raw_output: "{\"summary\":\"C: saudável\"}".into(),
+            parsed: Some(ai::AiAnalysisOutput {
+                summary: "O NVMe SM2P41D8Q-512GC1 (C:) apresenta 98% de vida útil restante, 100% de reserva (Spare) e zero erros de mídia; o alerta anterior decorria de resets de barramento e desligamentos forçados.".into(),
+                false_positives_reviewed: vec![
+                    "Event 129 isolado + NTFS 55 em C: não indicam falha física de NAND neste NVMe (CriticalWarning=0, MediaErrors=0).".into(),
+                ],
+                findings: vec![
+                    ai::AiFinding {
+                        id: "ai-find-1".into(),
+                        title: "Desligamentos inesperados anteriores acumulados (9) + NTFS 55".into(),
+                        severity: "Médio".into(),
+                        domain: "Discos".into(),
+                        is_new: false,
+                        confirms_or_refutes: "Refuta suspeita de disco condenado — problema lógico/energia".into(),
+                        explanation: "9 desligamentos abruptos registrados no log NVMe geram inconsistência lógica de NTFS sem desgaste de hardware.".into(),
+                        evidence: vec!["Available Spare: 100% (mínimo 10%)".into(), "Media Errors: 0 · Temp: 46°C".into()],
+                    },
+                    ai::AiFinding {
+                        id: "ai-find-2".into(),
+                        title: "Gerenciamento de energia PCIe ASPM pode causar resets stornvme Event 129".into(),
+                        severity: "Médio".into(),
+                        domain: "Energia".into(),
+                        is_new: true,
+                        confirms_or_refutes: "Novo achado identificado via auditoria de energia PCIe".into(),
+                        explanation: "Em planos balanceados, a economia máxima de link ASPM no root port NVMe provoca timeouts pontuais ao sair de idle.".into(),
+                        evidence: vec!["PCIe ASPM ativo no plano atual".into()],
+                    },
+                ],
+                proposed_actions: vec![
+                    AiAction {
+                        id: "ai-act-1".into(),
+                        title: "Verificar integridade lógica online do volume C: (/scan)".into(),
+                        shell: "powershell".into(),
+                        command: "chkdsk C: /scan".into(),
+                        rollback_command: String::new(),
+                        risk_level: AiRiskLevel::Low,
+                        risk_warning: "Somente leitura/reparo online leve; consome I/O temporariamente em C:.".into(),
+                        requires_admin: true,
+                        requires_reboot: false,
+                        rationale: "Valida metadados NTFS em C: sem agendar reboot nem formatar.".into(),
+                    },
+                    AiAction {
+                        id: "ai-act-2".into(),
+                        title: "Exemplo bloqueado pelo guarda-corpo de segurança".into(),
+                        shell: "powershell".into(),
+                        command: "Clear-Disk -Number 0 -RemoveData".into(),
+                        rollback_command: String::new(),
+                        risk_level: AiRiskLevel::Critical,
+                        risk_warning: "Apagaria todos os dados do disco!".into(),
+                        requires_admin: true,
+                        requires_reboot: true,
+                        rationale: "Demonstra o bloqueio automático de comandos destrutivos.".into(),
+                    },
+                ],
+                manual_checks: vec!["Verificar se o BIOS e o firmware do chipset B550 estão atualizados.".into()],
+            }),
+            parse_error: None,
+            cancelled: false,
+        });
     }
     st.report = Some(rep);
 }
