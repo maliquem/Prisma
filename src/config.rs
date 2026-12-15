@@ -9,7 +9,7 @@ pub const MOD_SHIFT: u32 = 4;
 pub const MOD_WIN: u32 = 8;
 
 /// Jogo da lista do Medidor.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct MeterGame {
     pub exe: String,
     pub path: String,
@@ -37,10 +37,34 @@ pub struct MeterGame {
     pub show: u8,
     /// Preferência suave de núcleos (`SetProcessDefaultCpuSets`): 0 padrão, 1 P-cores/CCD0, 2 CCD1.
     pub cpu_sets: u8,
-    /// Modo de cadência na injeção: 0 Async (VRR), 1 Front-Edge, 2 Reflex, 3 Latent Sync.
+    /// Modo de cadência na injeção: 0 Async (VRR), 1 Front-Edge (padrão sem VRR), 2 Reflex, 3 Latent Sync.
     pub pace_mode: u8,
     /// Upgrade de Swapchain opt-in (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).
     pub swap_upgrade: bool,
+}
+
+impl Default for MeterGame {
+    fn default() -> Self {
+        Self {
+            exe: String::new(),
+            view: 0,
+            limit_mode: 0,
+            limit_fps: 0,
+            limit_real: false,
+            measured: false,
+            hdr: 0,
+            preset: 0,
+            path: String::new(),
+            inject: false,
+            inject_off: false,
+            power: String::new(),
+            last: 0,
+            show: 0,
+            cpu_sets: 0,
+            pace_mode: crate::sys::inject::PACE_DEFAULT,
+            swap_upgrade: false,
+        }
+    }
 }
 
 /// Hoje, em dias desde 1970.
@@ -73,7 +97,7 @@ impl MeterGame {
             self.last,
             self.show,
         );
-        if self.pace_mode != 0 || self.swap_upgrade {
+        if self.pace_mode != crate::sys::inject::PACE_DEFAULT || self.swap_upgrade {
             let _ = write!(s, "|{}|{}|{}", self.cpu_sets, self.pace_mode, b(self.swap_upgrade));
         } else if self.cpu_sets != 0 {
             let _ = write!(s, "|{}", self.cpu_sets);
@@ -1145,7 +1169,7 @@ impl Config {
                     if p.len() >= 9 {
                         let n = |s: &str| s.parse().unwrap_or(0);
                         let flag = |i: usize| p.get(i).is_some_and(|v| *v == "1");
-                        c.meter_games.push(MeterGame { exe: p[0].into(), view: n(p[1]), limit_mode: n(p[2]), limit_fps: p[3].parse().unwrap_or(0), limit_real: p[4] == "1", measured: p[5] == "1", hdr: n(p[6]), preset: n(p[7]), path: p[8].into(), inject: p.get(9).map_or(true, |v| *v == "1"), inject_off: flag(10), power: p.get(11).map_or(String::new(), |v| v.to_string()), last: p.get(12).and_then(|v| v.parse().ok()).filter(|d| *d > 0).unwrap_or_else(today), show: p.get(13).map_or(0, |v| n(v)), cpu_sets: p.get(14).map_or(0, |v| n(v)), pace_mode: p.get(15).map_or(0, |v| n(v).min(3)), swap_upgrade: flag(16) });
+                        c.meter_games.push(MeterGame { exe: p[0].into(), view: n(p[1]), limit_mode: n(p[2]), limit_fps: p[3].parse().unwrap_or(0), limit_real: p[4] == "1", measured: p[5] == "1", hdr: n(p[6]), preset: n(p[7]), path: p[8].into(), inject: p.get(9).map_or(true, |v| *v == "1"), inject_off: flag(10), power: p.get(11).map_or(String::new(), |v| v.to_string()), last: p.get(12).and_then(|v| v.parse().ok()).filter(|d| *d > 0).unwrap_or_else(today), show: p.get(13).map_or(0, |v| n(v)), cpu_sets: p.get(14).map_or(0, |v| n(v)), pace_mode: p.get(15).map_or(crate::sys::inject::PACE_DEFAULT, |v| n(v).min(3)), swap_upgrade: flag(16) });
                     }
                 }
                 "hdr_game" => c.hdr_games.extend(HdrGame::parse(v)),
@@ -1718,15 +1742,18 @@ mod tests {
     #[test]
     fn meter_game_cpu_sets_and_pace_roundtrip_compatibly() {
         let mut c = Config::default();
-        c.parse_lines("meter_game=old.exe|0|0|0|0|0|0|0|C:\\old.exe|1|0||100|0\nmeter_game=x3d.exe|0|0|0|0|0|0|0|C:\\x3d.exe|1|0||100|0|1\nmeter_game=p3.exe|0|3|116|0|0|0|0|C:\\p3.exe|1|0||100|0|0|2|1\n");
-        assert_eq!(c.meter_games.len(), 3);
-        assert_eq!((c.meter_games[0].cpu_sets, c.meter_games[0].pace_mode, c.meter_games[0].swap_upgrade), (0, 0, false));
-        assert_eq!((c.meter_games[1].cpu_sets, c.meter_games[1].pace_mode, c.meter_games[1].swap_upgrade), (1, 0, false));
+        c.parse_lines("meter_game=old.exe|0|0|0|0|0|0|0|C:\\old.exe|1|0||100|0\nmeter_game=x3d.exe|0|0|0|0|0|0|0|C:\\x3d.exe|1|0||100|0|1\nmeter_game=p3.exe|0|3|116|0|0|0|0|C:\\p3.exe|1|0||100|0|0|2|1\nmeter_game=vrr.exe|0|2|120|1|0|0|0|C:\\vrr.exe|1|0||100|0|0|0|0\n");
+        assert_eq!(c.meter_games.len(), 4);
+        assert_eq!((c.meter_games[0].cpu_sets, c.meter_games[0].pace_mode, c.meter_games[0].swap_upgrade), (0, 1, false));
+        assert_eq!((c.meter_games[1].cpu_sets, c.meter_games[1].pace_mode, c.meter_games[1].swap_upgrade), (1, 1, false));
         assert_eq!((c.meter_games[2].limit_mode, c.meter_games[2].pace_mode, c.meter_games[2].swap_upgrade), (3, 2, true));
+        assert_eq!((c.meter_games[3].limit_mode, c.meter_games[3].pace_mode, c.meter_games[3].swap_upgrade), (2, 0, false));
         assert_eq!(c.meter_games[0].line().split('|').count(), 14);
         assert_eq!(c.meter_games[1].line().split('|').count(), 15);
         assert_eq!(c.meter_games[2].line().split('|').count(), 17);
+        assert_eq!(c.meter_games[3].line().split('|').count(), 17);
         assert!(c.meter_games[2].line().ends_with("|0|2|1"));
+        assert!(c.meter_games[3].line().ends_with("|0|0|0"));
     }
 
     #[test]

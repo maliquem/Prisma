@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,8 @@ use crate::sys::{known_folder, system_tool};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const INVESTIGATION_TIMEOUT: Duration = Duration::from_secs(300);
+const INVESTIGATION_ACTIVE_GRACE: Duration = Duration::from_secs(90);
+const STREAM_ACTIVE_WINDOW: Duration = Duration::from_secs(20);
 const MAX_LIVE_LOG_BYTES: usize = 512 * 1024;
 const MAX_SESSIONS_KEEP: usize = 10;
 const MAX_HISTORY_KEEP: usize = 80;
@@ -769,18 +771,18 @@ pub fn write_session_bundle(rep: &DiagReport, focus: &str, redact_pii: bool) -> 
     };
 
     let prompt_md = format!(
-        "# Tarefa de Investigação Profunda (Somente Leitura)\n\n\
+        "# Tarefa de Investigação Diagnóstica (Somente Leitura)\n\n\
         Você está conectado ao módulo **Diagnóstico · IA (CLI)** do Prisma no Windows.\n\n\
         ## Arquivos desta sessão (pasta atual)\n\
         - `DIAGNOSTICO_CONTEXTO.md`: resumo rápido de discos, SMART e diagnósticos locais\n\
         - `diag_report.md`: relatório completo exportado pelo Prisma\n\
-        - `diag_snapshot.json`: telemetria técnica estruturada em JSON\n\n\
+        - `diag_snapshot.json`: telemetria técnica detalhada (consulte apenas se precisar de um campo extra não resumido nos `.md`)\n\n\
         ## Foco solicitado pelo usuário\n\
         {focus_block}\n\n\
         ## Regras obrigatórias desta fase\n\
-        1. **Leia** `DIAGNOSTICO_CONTEXTO.md`, `diag_report.md` e `diag_snapshot.json` antes de concluir.\n\
+        1. **Comece lendo apenas** `DIAGNOSTICO_CONTEXTO.md` e `diag_report.md` (eles já contêm o resumo de SMART e achados). Só abra `diag_snapshot.json` se algum dado específico faltar.\n\
         2. **Verifique possíveis falsos positivos**: em discos NVMe/SATA, confirme sempre SMART (`smart_life_pct`, `smart_critical_warning`, `smart_spare_pct`, `smart_media_err`, `smart_error_log_entries`, setores realocados/pendentes) separando de eventos de barramento (`Event 129`), `ClassPnP` ou `Ntfs 55` causados por desligamento forçado.\n\
-        3. Se útil, execute apenas comandos Windows **SOMENTE LEITURA** (`Get-PhysicalDisk`, `Get-StorageReliabilityCounter`, `wevtutil qe`, `pnputil /enum-drivers`, `powercfg /q`, `bcdedit /enum`) para aprofundar e encontrar novos problemas que o motor determinístico não cobriu.\n\
+        3. **Seja rápido e objetivo (ideal < 2 min)**: só execute comandos PowerShell **SOMENTE LEITURA** se um achado exigir confirmação pontual (no máximo 1–2 consultas curtas agrupadas; evite varreduras longas em Event Log/drivers).\n\
         4. **NUNCA modifique** Registro, serviços, discos, boot ou arquivos do sistema durante esta investigação.\n\
         5. Ao terminar, inclua exatamente um bloco cercado com ```` ```prisma-ai-json ```` seguindo este esquema JSON:\n\n\
         ```json\n\
@@ -820,9 +822,9 @@ pub fn write_session_bundle(rep: &DiagReport, focus: &str, redact_pii: bool) -> 
     write_safe(&session_dir.join("PROMPT_INVESTIGAR.md"), prompt_md.as_bytes()).map_err(|e| format!("Erro ao gravar PROMPT_INVESTIGAR.md: {e}"))?;
 
     let agent_shim = "# Prisma Diagnóstico — Contexto Automático\n\n\
-        Leia `PROMPT_INVESTIGAR.md`, `DIAGNOSTICO_CONTEXTO.md`, `diag_report.md` e `diag_snapshot.json` nesta pasta.\n\
-        Execute apenas comandos somente leitura durante a investigação.\n\
-        Finalize a resposta com um bloco ```` ```prisma-ai-json ```` válido conforme `PROMPT_INVESTIGAR.md`.\n";
+        Leia `PROMPT_INVESTIGAR.md`, `DIAGNOSTICO_CONTEXTO.md` e `diag_report.md` nesta pasta.\n\
+        Use `diag_snapshot.json` ou comandos somente leitura apenas se faltar algum dado pontual.\n\
+        Responda de forma enxuta e finalize com um bloco ```` ```prisma-ai-json ```` válido conforme `PROMPT_INVESTIGAR.md`.\n";
     for file_name in ["CLAUDE.md", "AGENTS.md", "GEMINI.md"] {
         let _ = write_safe(&session_dir.join(file_name), agent_shim.as_bytes());
     }
@@ -882,6 +884,11 @@ fn shell_split(s: &str) -> Vec<String> {
     out
 }
 
+fn has_cli_flag(extras: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    extras.iter().any(|a| a == flag || a.starts_with(&prefix))
+}
+
 pub fn build_cli_args(kind: CliKind, prompt: &str, extra_args: &str) -> Vec<String> {
     let extras = shell_split(extra_args);
     match kind {
@@ -907,8 +914,22 @@ pub fn build_cli_args(kind: CliKind, prompt: &str, extra_args: &str) -> Vec<Stri
             v
         }
         CliKind::Antigravity => {
-            let mut v = vec!["-p".to_string(), prompt.to_string()];
+            // Flags antes de `-p <prompt>` para evitar o parser do agy consumir uma flag como texto do prompt.
+            let mut v = Vec::new();
+            if !has_cli_flag(&extras, "--output-format") {
+                v.push("--output-format".to_string());
+                v.push("stream-json".to_string());
+            }
+            if !has_cli_flag(&extras, "--disable-slash-commands") {
+                v.push("--disable-slash-commands".to_string());
+            }
+            if !has_cli_flag(&extras, "--effort") {
+                v.push("--effort".to_string());
+                v.push("medium".to_string());
+            }
             v.extend(extras);
+            v.push("-p".to_string());
+            v.push(prompt.to_string());
             v
         }
         CliKind::Copilot => {
@@ -954,35 +975,102 @@ fn sanitize_single_line_prompt(focus: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     if focus_clean.is_empty() {
-        "Leia PROMPT_INVESTIGAR.md, DIAGNOSTICO_CONTEXTO.md, diag_report.md e diag_snapshot.json na pasta atual. Investigue possíveis falsos positivos de disco/hardware, descubra novos problemas em modo somente leitura e finalize com um bloco prisma-ai-json.".into()
+        "Leia PROMPT_INVESTIGAR.md, DIAGNOSTICO_CONTEXTO.md e diag_report.md na pasta atual (consulte diag_snapshot.json ou rode no máximo 1-2 comandos somente leitura apenas se realmente necessário). Investigue falsos positivos, aponte achados/correções seguras e finalize rapidamente com um bloco prisma-ai-json.".into()
     } else {
         format!(
-            "Leia PROMPT_INVESTIGAR.md, DIAGNOSTICO_CONTEXTO.md, diag_report.md e diag_snapshot.json na pasta atual. Foco: {focus_clean}. Investigue possíveis falsos positivos, descubra novos problemas em modo somente leitura e finalize com um bloco prisma-ai-json."
+            "Leia PROMPT_INVESTIGAR.md, DIAGNOSTICO_CONTEXTO.md e diag_report.md na pasta atual (consulte diag_snapshot.json ou rode no máximo 1-2 comandos somente leitura apenas se realmente necessário). Foco: {focus_clean}. Investigue falsos positivos, aponte achados/correções seguras e finalize rapidamente com um bloco prisma-ai-json."
         )
     }
 }
 
-fn spawn_stream_reader<R: Read + Send + 'static>(mut reader: R, live_log: Arc<Mutex<String>>, full: Arc<Mutex<String>>) -> std::thread::JoinHandle<()> {
+fn append_live_log(live_log: &Arc<Mutex<String>>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Ok(mut l) = live_log.lock() {
+        l.push_str(text);
+        if l.len() > MAX_LIVE_LOG_BYTES {
+            let excess = l.len() - MAX_LIVE_LOG_BYTES;
+            let mut cut = excess;
+            while cut < l.len() && !l.is_char_boundary(cut) {
+                cut += 1;
+            }
+            l.drain(..cut);
+        }
+    }
+}
+
+/// Converte uma linha NDJSON (`stream-json`) do CLI em progresso legível para o log ao vivo.
+/// Retorna `None` quando a linha não for NDJSON reconhecido (mantendo exibição literal).
+fn format_stream_json_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let ev = val.get("event").and_then(|v| v.as_str())?;
+    match ev {
+        "init" => Some("[CLI] Sessão iniciada...\n".to_string()),
+        "step_update" => {
+            let su = val.get("step_update")?;
+            let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+            let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            match step_type {
+                "tool" if state == "ACTIVE" => {
+                    let tool = su.get("tool_name").and_then(|v| v.as_str()).unwrap_or("ferramenta");
+                    Some(format!("\n[IA] Executando {tool}...\n"))
+                }
+                "agent_response" => {
+                    let delta = su.get("text_delta").and_then(|v| v.as_str()).unwrap_or("");
+                    Some(delta.to_string())
+                }
+                _ => Some(String::new()),
+            }
+        }
+        "result" => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn spawn_stream_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    live_log: Arc<Mutex<String>>,
+    full: Arc<Mutex<String>>,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut pending = String::new();
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    if !pending.is_empty() {
+                        let out = format_stream_json_line(&pending).unwrap_or_else(|| std::mem::take(&mut pending));
+                        append_live_log(&live_log, &out);
+                    }
+                    break;
+                }
+                Err(_) => break,
                 Ok(n) => {
+                    last_activity_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                     let chunk = String::from_utf8_lossy(&buf[..n]);
                     if let Ok(mut f) = full.lock() {
                         f.push_str(&chunk);
                     }
-                    if let Ok(mut l) = live_log.lock() {
-                        l.push_str(&chunk);
-                        if l.len() > MAX_LIVE_LOG_BYTES {
-                            let excess = l.len() - MAX_LIVE_LOG_BYTES;
-                            let mut cut = excess;
-                            while cut < l.len() && !l.is_char_boundary(cut) {
-                                cut += 1;
-                            }
-                            l.drain(..cut);
+                    pending.push_str(&chunk);
+                    while let Some(nl) = pending.find('\n') {
+                        let line: String = pending.drain(..=nl).collect();
+                        if let Some(formatted) = format_stream_json_line(&line) {
+                            append_live_log(&live_log, &formatted);
+                        } else {
+                            append_live_log(&live_log, &line);
                         }
+                    }
+                    // CLIs em modo texto sem quebra de linha ainda aparecem ao vivo; linhas JSON aguardam `\n`.
+                    if !pending.is_empty() && !pending.trim_start().starts_with('{') {
+                        let flush = std::mem::take(&mut pending);
+                        append_live_log(&live_log, &flush);
                     }
                 }
             }
@@ -1089,22 +1177,34 @@ pub fn run_investigation(
 
     let full_out = Arc::new(Mutex::new(String::new()));
     let full_err = Arc::new(Mutex::new(String::new()));
-    let t_out = child.stdout.take().map(|s| spawn_stream_reader(s, live_log.clone(), full_out.clone()));
-    let t_err = child.stderr.take().map(|s| spawn_stream_reader(s, live_log, full_err.clone()));
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let t_out = child
+        .stdout
+        .take()
+        .map(|s| spawn_stream_reader(s, live_log.clone(), full_out.clone(), started, last_activity_ms.clone()));
+    let t_err = child
+        .stderr
+        .take()
+        .map(|s| spawn_stream_reader(s, live_log, full_err.clone(), started, last_activity_ms.clone()));
 
     let mut exit_code = None;
     let mut cancelled = false;
     let mut timed_out = false;
+    let hard_cap = INVESTIGATION_TIMEOUT + INVESTIGATION_ACTIVE_GRACE;
     loop {
         if cancel.load(Ordering::Relaxed) {
             kill_process_tree(&mut child);
             cancelled = true;
             break;
         }
-        if started.elapsed() >= INVESTIGATION_TIMEOUT {
-            kill_process_tree(&mut child);
-            timed_out = true;
-            break;
+        let elapsed = started.elapsed();
+        if elapsed >= INVESTIGATION_TIMEOUT {
+            let idle = elapsed.saturating_sub(Duration::from_millis(last_activity_ms.load(Ordering::Relaxed)));
+            if idle >= STREAM_ACTIVE_WINDOW || elapsed >= hard_cap {
+                kill_process_tree(&mut child);
+                timed_out = true;
+                break;
+            }
         }
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -1123,7 +1223,8 @@ pub fn run_investigation(
         let _ = h.join();
     }
 
-    let stdout_s = full_out.lock().map(|g| g.clone()).unwrap_or_default();
+    let stdout_raw = full_out.lock().map(|g| g.clone()).unwrap_or_default();
+    let stdout_s = unwrap_cli_json_envelope(&strip_ansi(&stdout_raw));
     let stderr_s = full_err.lock().map(|g| g.clone()).unwrap_or_default();
     let combined = if stderr_s.trim().is_empty() {
         stdout_s.clone()
@@ -1145,7 +1246,22 @@ pub fn run_investigation(
             cancelled: true,
         };
     }
+
+    let parse_res = parse_ai_output(&stdout_s).or_else(|_| parse_ai_output(&combined));
     if timed_out {
+        // Se o CLI já havia emitido o bloco JSON completo antes do corte do tempo, aproveita o resultado.
+        if let Ok(out) = parse_res {
+            return AiInvestigationResult {
+                cli_name,
+                session_dir,
+                duration_ms: started.elapsed().as_millis() as u64,
+                exit_code,
+                raw_output: combined,
+                parsed: Some(out),
+                parse_error: None,
+                cancelled: false,
+            };
+        }
         return AiInvestigationResult {
             cli_name,
             session_dir,
@@ -1158,7 +1274,7 @@ pub fn run_investigation(
         };
     }
 
-    let (parsed, parse_error) = match parse_ai_output(&stdout_s).or_else(|_| parse_ai_output(&combined)) {
+    let (parsed, parse_error) = match parse_res {
         Ok(out) => (Some(out), None),
         Err(e) => (None, Some(e)),
     };
@@ -1213,6 +1329,44 @@ fn unwrap_cli_json_envelope(text: &str) -> String {
             if let Some(inner) = val.get("response").and_then(|v| v.as_str()) {
                 return inner.to_string();
             }
+        }
+    }
+    // Suporte a NDJSON (`--output-format stream-json`): prefere `result.response` e faz fallback para deltas acumulados.
+    let mut final_result: Option<String> = None;
+    let mut deltas = String::new();
+    let mut saw_stream_ev = false;
+    for line in trimmed.lines() {
+        let lt = line.trim();
+        if !lt.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(lt) else {
+            continue;
+        };
+        let Some(ev) = val.get("event").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        saw_stream_ev = true;
+        if ev == "result" {
+            if let Some(resp) = val.pointer("/result/response").and_then(|v| v.as_str()) {
+                if !resp.trim().is_empty() {
+                    final_result = Some(resp.to_string());
+                }
+            }
+        } else if ev == "step_update" {
+            if val.pointer("/step_update/step_type").and_then(|v| v.as_str()) == Some("agent_response") {
+                if let Some(delta) = val.pointer("/step_update/text_delta").and_then(|v| v.as_str()) {
+                    deltas.push_str(delta);
+                }
+            }
+        }
+    }
+    if saw_stream_ev {
+        if let Some(res) = final_result {
+            return res;
+        }
+        if !deltas.trim().is_empty() {
+            return deltas;
         }
     }
     text.to_string()
@@ -1779,12 +1933,40 @@ mod tests {
             vec!["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "o3", "oi"]
         );
         assert_eq!(build_cli_args(CliKind::Gemini, "oi", "-m pro"), vec!["-p", "oi", "-m", "pro"]);
-        assert_eq!(build_cli_args(CliKind::Antigravity, "oi", ""), vec!["-p", "oi"]);
+        assert_eq!(
+            build_cli_args(CliKind::Antigravity, "oi", ""),
+            vec!["--output-format", "stream-json", "--disable-slash-commands", "--effort", "medium", "-p", "oi"]
+        );
+        assert_eq!(
+            build_cli_args(CliKind::Antigravity, "oi", "--effort high --output-format text"),
+            vec!["--disable-slash-commands", "--effort", "high", "--output-format", "text", "-p", "oi"]
+        );
         assert_eq!(build_cli_args(CliKind::Copilot, "oi", ""), vec!["-p", "oi"]);
         assert_eq!(build_cli_args(CliKind::OpenCode, "oi", ""), vec!["run", "oi"]);
         assert_eq!(
             build_cli_args(CliKind::Custom, "investigue", "--ask {prompt} --fast"),
             vec!["--ask", "investigue", "--fast"]
         );
+    }
+
+    #[test]
+    fn stream_json_ndjson_unwraps_and_formats_live_progress() {
+        let lines = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"1\"}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Analisado.\\n\\n```prisma-ai-json\\n\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"{\\\"summary\\\":\\\"Stream OK\\\",\\\"findings\\\":[],\\\"proposed_actions\\\":[],\\\"manual_checks\\\":[]}\\n```\"}}\n",
+        );
+        let first = format_stream_json_line(lines.lines().nth(1).unwrap()).unwrap();
+        assert!(first.contains("read_file"));
+        // Mesmo se encerrado antes do evento `result`, os deltas montam o JSON completo:
+        let out = parse_ai_output(lines).expect("partial stream-json deltas must parse");
+        assert_eq!(out.summary, "Stream OK");
+
+        let with_result = format!(
+            "{lines}{{\"event\":\"result\",\"result\":{{\"response\":\"Final\\n```prisma-ai-json\\n{{\\\"summary\\\":\\\"Result OK\\\",\\\"findings\\\":[],\\\"proposed_actions\\\":[],\\\"manual_checks\\\":[]}}\\n```\"}}}}\n"
+        );
+        let out2 = parse_ai_output(&with_result).expect("stream-json result must take precedence");
+        assert_eq!(out2.summary, "Result OK");
     }
 }

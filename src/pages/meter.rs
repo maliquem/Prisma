@@ -14,6 +14,27 @@ static LOG_FIELD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None)
 thread_local! {
     /// Sub-aba da página Medidor: 0 Geral & Sobreposição, 1 Limitador 2.0 & Jogos, 2 Radar & Registros.
     static TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Executável selecionado na lista de jogos da aba Limitador 2.0 & Jogos (mantém só 1 aberto por vez).
+    static SELECTED_GAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Escolhe o jogo aberto na aba Limitador 2.0: preserva a seleção do usuário, senão o jogo em sessão ou o 1º da lista.
+fn selected_game_idx(app: &App, list: &[usize]) -> Option<usize> {
+    if list.is_empty() {
+        return None;
+    }
+    let chosen = SELECTED_GAME.with(|s| s.borrow().clone());
+    if !chosen.is_empty() {
+        if let Some(&idx) = list.iter().find(|&&i| app.cfg.meter_games[i].exe.eq_ignore_ascii_case(&chosen)) {
+            return Some(idx);
+        }
+    }
+    if !app.meter.session.exe.is_empty() {
+        if let Some(&idx) = list.iter().find(|&&i| app.cfg.meter_games[i].exe.eq_ignore_ascii_case(&app.meter.session.exe)) {
+            return Some(idx);
+        }
+    }
+    Some(list[0])
 }
 
 /// Os jogos que aparecem na lista, pela posição na configuração.
@@ -426,11 +447,14 @@ fn limiter(ui: &mut Ui, app: &mut App, r: Rect) {
     }
 }
 
+const GAME_LIST_ROW_H: f32 = 38.0;
+const GAME_LIST_GAP: f32 = 4.0;
+
 fn game_card_h(w: f32) -> f32 {
     let wide = w >= 780.0;
     let ctrl_rows = if wide { 2 } else { 3 };
     let sw_rows = if w >= 680.0 { 1 } else { 2 };
-    // Header (40) + ctrl rows (52 each) + divider (10) + switch tiles (58 each) + padding (22)
+    // Header (40) + ctrl rows (52 each) + divider (10) + switch tiles (58 each) + padding (20)
     40.0 + ctrl_rows as f32 * 52.0 + 10.0 + sw_rows as f32 * 58.0 + 20.0
 }
 
@@ -442,9 +466,24 @@ fn games_h(app: &App, w: f32) -> f32 {
     let body_h = if list.is_empty() {
         48.0
     } else {
-        list.len() as f32 * (game_card_h(w - 32.0) + 10.0)
+        let list_h = list.len() as f32 * (GAME_LIST_ROW_H + GAME_LIST_GAP) + 6.0;
+        list_h + game_card_h(w - 32.0)
     };
-    64.0 + idle_h + body_h + 14.0
+    74.0 + idle_h + body_h + 14.0
+}
+
+fn game_status_badge(g: &crate::config::MeterGame, protected: bool, uses_inj: bool) -> (&'static str, Color) {
+    if protected {
+        ("Anti-cheat", WARN)
+    } else if g.inject_off {
+        ("Driver", WARN)
+    } else if uses_inj && g.limit_mode != 0 {
+        ("Injeção", ACCENT)
+    } else if g.limit_mode != 0 {
+        ("Ativo", OK)
+    } else {
+        ("Desligado", MUTED)
+    }
 }
 
 fn games(ui: &mut Ui, app: &mut App, r: Rect) {
@@ -459,7 +498,7 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
     let title_right = if wide_head { hide_r.x - label_w - 8.0 } else { hide_r.x - 10.0 };
     ui.title(rect(r.x + 16.0, r.y + 10.0, (title_right - (r.x + 16.0)).max(80.0), 22.0), "Jogos");
     ui.c.text_fit(
-        rect(r.x + 16.0, r.y + 33.0, (title_right - (r.x + 16.0)).max(120.0), 18.0),
+        rect(r.x + 16.0, r.y + 46.0, r.w - 32.0, 18.0),
         "A injeção muda o limite na hora. Se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.",
         12.0,
         MUTED,
@@ -482,7 +521,7 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
     let list = shown(app);
     let idle = app.cfg.meter_games.len() - list.len();
     let all = SHOW_IDLE.load(std::sync::atomic::Ordering::Relaxed);
-    let mut y = r.y + 60.0;
+    let mut y = r.y + 72.0;
 
     if idle > 0 || (all && app.cfg.meter_hide_days > 0) {
         let bar = rect(r.x + 16.0, y, r.w - 32.0, 38.0);
@@ -518,8 +557,91 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
     let card_h = game_card_h(card_w);
     let wide = card_w >= 780.0;
     let sw_two = card_w >= 680.0;
+    let sel_i = selected_game_idx(app, &list).unwrap_or(list[0]);
 
+    // Lista compacta dos jogos: clique seleciona qual jogo fica aberto logo abaixo.
     for &i in &list {
+        let g = &app.cfg.meter_games[i];
+        let is_sel = i == sel_i;
+        let protected = crate::meter::anti_cheat(&g.path);
+        let uses_inj = !protected && crate::meter::uses_injection(g);
+        let rr = rect(r.x + 16.0, y, card_w, GAME_LIST_ROW_H);
+        let hover = ui.is_hover(rr);
+        let bg = if is_sel {
+            ACCENT.alpha(0.11)
+        } else if hover {
+            CARD2
+        } else {
+            BG
+        };
+        let rim = if is_sel {
+            ACCENT.alpha(0.58)
+        } else if hover {
+            BORDER2
+        } else {
+            LINE
+        };
+        ui.c.round(rr, 9.0, bg);
+        ui.c.round_line(rr, 9.0, rim, if is_sel { 1.3 } else { 1.0 });
+
+        let name = app_name(&g.exe);
+        if ui.hit_as(&format!("mt-sel{i}"), rr, name, crate::ui::a11y::Role::Item, Some(is_sel)) {
+            let chosen = g.exe.to_ascii_lowercase();
+            SELECTED_GAME.with(|s| *s.borrow_mut() = chosen);
+        }
+
+        ui.file_icon(&g.path, &g.exe, rect(rr.x + 10.0, rr.y + 9.0, 20.0, 20.0));
+        let (st_lbl, st_col) = game_status_badge(g, protected, uses_inj);
+        let st_w = (measure_raw(&crate::i18n::tr(st_lbl), 11.0, Weight::Semibold) + 16.0).max(26.0);
+
+        let mut summary_parts = Vec::new();
+        if g.limit_mode != 0 {
+            let cap_s = if g.limit_fps > 0 { format!("{} FPS", g.limit_fps) } else { crate::i18n::tr("Automático").into_owned() };
+            summary_parts.push(cap_s);
+        }
+        if uses_inj {
+            let pace_lbl = crate::sys::inject::PACE_LABELS.get(g.pace_mode as usize).copied().unwrap_or("Front-Edge");
+            summary_parts.push(crate::i18n::tr(pace_lbl).into_owned());
+        }
+        if g.swap_upgrade && !protected {
+            summary_parts.push("Flip + Tearing".into());
+        }
+        if g.cpu_sets != 0 {
+            summary_parts.push(crate::i18n::tr("CPU Sets").into_owned());
+        }
+        let meta = summary_parts.join(" · ");
+        let meta_w = if meta.is_empty() { 0.0 } else { measure_raw(&meta, 11.5, Weight::Regular).min(card_w * 0.40) + 10.0 };
+
+        let right_reserve = st_w + meta_w + 18.0;
+        let name_w = (rr.w - 38.0 - right_reserve).max(90.0);
+        ui.c.text_fit_raw(
+            rect(rr.x + 36.0, rr.y, name_w, rr.h),
+            name,
+            13.0,
+            if is_sel { TEXT } else { TEXT2 },
+            Align::Left,
+            if is_sel { Weight::Semibold } else { Weight::Regular },
+        );
+        let mut rx = rr.right() - 10.0;
+        rx -= st_w;
+        ui.badge(rx, rr.y + (rr.h - 20.0) / 2.0, 20.0, st_lbl, st_col);
+        if !meta.is_empty() && meta_w > 12.0 {
+            ui.c.text_fit_raw(
+                rect(rx - meta_w, rr.y, meta_w - 8.0, rr.h),
+                &meta,
+                11.5,
+                MUTED,
+                Align::Right,
+                Weight::Regular,
+            );
+        }
+        y += GAME_LIST_ROW_H + GAME_LIST_GAP;
+    }
+    y += 6.0;
+
+    // Apenas o jogo selecionado fica expandido com seus ajustes.
+    {
+        let i = sel_i;
         let gr = rect(r.x + 16.0, y, card_w, card_h);
         let protected = crate::meter::anti_cheat(&app.cfg.meter_games[i].path);
         let uses_inj = !protected && crate::meter::uses_injection(&app.cfg.meter_games[i]);
@@ -536,7 +658,6 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         // Cabeçalho do cartão do jogo
         let g_path = app.cfg.meter_games[i].path.clone();
         let g_exe = app.cfg.meter_games[i].exe.clone();
-        let g_inject_off = app.cfg.meter_games[i].inject_off;
         let g_limit_mode = app.cfg.meter_games[i].limit_mode;
         let g_swap = app.cfg.meter_games[i].swap_upgrade;
 
@@ -555,17 +676,8 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         let nw = measure_raw(name, 14.0, Weight::Semibold).min((max_hx - (gr.x + 44.0)) * 0.50);
         ui.c.text_fit_raw(rect(gr.x + 44.0, gr.y + 10.0, nw, 24.0), name, 14.0, TEXT, Align::Left, Weight::Semibold);
         let mut bx = gr.x + 44.0 + nw + 10.0;
-        let (b_lbl, b_col) = if protected {
-            ("Anti-cheat", WARN)
-        } else if g_inject_off {
-            ("Driver", WARN)
-        } else if uses_inj && g_limit_mode != 0 {
-            ("Injeção", ACCENT)
-        } else if g_limit_mode != 0 {
-            ("Ativo", OK)
-        } else {
-            ("Desligado", MUTED)
-        };
+        let (b_lbl, b_col) = game_status_badge(&app.cfg.meter_games[i], protected, uses_inj);
+        let g_inject_off = app.cfg.meter_games[i].inject_off;
         let bw0 = (measure_raw(&crate::i18n::tr(b_lbl), 11.5, Weight::Semibold) + 18.0).max(28.0);
         if bx + bw0 <= max_hx {
             bx += ui.badge(bx, gr.y + 12.0, 20.0, b_lbl, b_col) + 6.0;
@@ -811,8 +923,6 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
                 None,
             );
         }
-
-        y += card_h + 10.0;
     }
 
     if blocked {
@@ -847,11 +957,147 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
     }
     if let Some(i) = remove {
         let g = app.cfg.meter_games.remove(i);
+        SELECTED_GAME.with(|s| s.borrow_mut().clear());
         crate::sys::drs::forget(&g.exe);
         changed = true;
     }
     if changed {
         app.cfg.save();
+    }
+}
+
+struct GuideTopic {
+    title: &'static str,
+    tag: &'static str,
+    col: Color,
+    lines: &'static [&'static str],
+}
+
+const GUIDE_TOPICS: [GuideTopic; 4] = [
+    GuideTopic {
+        title: "Cadência (Lim. 2.0)",
+        tag: "Padrão: Front-Edge",
+        col: ACCENT,
+        lines: &[
+            "• Front-Edge (padrão sem VRR): sincroniza antes do Present() na grade da tela — melhor ritmo em TVs/monitores sem VRR.",
+            "• Async (VRR): espera após o Present() para menor latência; indicado apenas com G-Sync/FreeSync ligado.",
+            "• Reflex: delega o ritmo ao NVIDIA Reflex (GPU NVIDIA e automático no Guarda FG).",
+            "• Latent Sync: empurra o tearing para fora da tela; exige janela sem borda e Upgrade Swapchain.",
+        ],
+    },
+    GuideTopic {
+        title: "Limitador & Limitando",
+        tag: "Injeção / Driver",
+        col: VIOLET,
+        lines: &[
+            "• Automático mira logo abaixo dos Hz da tela; Dinâmico ajusta o teto conforme a GPU (piso ≥ 60 FPS em 100+ Hz).",
+            "• Injeção muda o limite na hora; se houver anti-cheat ou falha, grava no driver para a próxima abertura.",
+            "• Limitando · FPS real: com Frame Generation ativo, limita os quadros reais antes da geração.",
+        ],
+    },
+    GuideTopic {
+        title: "Upgrade Swapchain",
+        tag: "FLIP_DISCARD",
+        col: OK,
+        lines: &[
+            "• Converte a fila de quadros para Flip Model moderno (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).",
+            "• Reduz latência de fila, evita quedas de iFlip em janela/sem bordas e habilita o Latent Sync.",
+            "• Bloqueado automaticamente em jogos com anti-cheat.",
+        ],
+    },
+    GuideTopic {
+        title: "CPU Sets (sem injeção)",
+        tag: "Anti-cheat OK",
+        col: WARN,
+        lines: &[
+            "• Aplica preferência suave do Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) ou CCD 0 / V-Cache (Ryzen).",
+            "• Não trava afinidade rígida nem injeta DLL — 100% seguro com anti-cheat.",
+            "• Em processadores com núcleos uniformes, permanece no padrão do Windows.",
+        ],
+    },
+];
+
+const GUIDE_OTHER_TITLE: &str = "Demais opções da barra";
+const GUIDE_OTHER_BODY: &str = "Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR do Windows controlam o HDR ao abrir. Perfil DLSS escolhe o preset do driver NVIDIA (K/L/M) em jogos com nvngx_dlss.dll.";
+
+fn guide_card_heights(w: f32) -> (bool, f32, Vec<f32>, f32) {
+    let two = w >= 720.0;
+    let inner_w = w - 32.0;
+    let box_w = if two { (inner_w - 12.0) / 2.0 } else { inner_w };
+    let text_w = (box_w - 24.0).max(80.0);
+    let hs: Vec<f32> = GUIDE_TOPICS
+        .iter()
+        .map(|t| {
+            let mut h = 38.0;
+            for line in t.lines {
+                h += measure(line, 12.0, Weight::Regular, Some(text_w)).1.ceil() + 4.0;
+            }
+            h + 8.0
+        })
+        .collect();
+    let foot_h = Ui::banner_h(inner_w, GUIDE_OTHER_TITLE, GUIDE_OTHER_BODY);
+    (two, box_w, hs, foot_h)
+}
+
+fn guide_h(w: f32) -> f32 {
+    let (two, _, hs, foot_h) = guide_card_heights(w);
+    let grid_h = if two {
+        hs[0].max(hs[1]) + 10.0 + hs[2].max(hs[3])
+    } else {
+        hs.iter().sum::<f32>() + 30.0
+    };
+    62.0 + grid_h + 10.0 + foot_h + 16.0
+}
+
+fn guide(ui: &mut Ui, r: Rect) {
+    ui.card(r);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Guia das opções");
+    ui.c.text_fit(
+        rect(r.x + 16.0, r.y + 34.0, r.w - 32.0, 18.0),
+        "Como cada ajuste do Limitador 2.0 funciona na prática e quando usar cada modo.",
+        12.0,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+
+    let (two, box_w, hs, foot_h) = guide_card_heights(r.w);
+    let mut y = r.y + 62.0;
+    if two {
+        let row_h = [hs[0].max(hs[1]), hs[2].max(hs[3])];
+        for (idx, t) in GUIDE_TOPICS.iter().enumerate() {
+            let col = idx % 2;
+            let row = idx / 2;
+            let bx = r.x + 16.0 + col as f32 * (box_w + 12.0);
+            let by = y + if row == 0 { 0.0 } else { row_h[0] + 10.0 };
+            let cr = rect(bx, by, box_w, row_h[row]);
+            draw_guide_box(ui, cr, t);
+        }
+        y += row_h[0] + 10.0 + row_h[1];
+    } else {
+        for (idx, t) in GUIDE_TOPICS.iter().enumerate() {
+            let cr = rect(r.x + 16.0, y, box_w, hs[idx]);
+            draw_guide_box(ui, cr, t);
+            y += hs[idx] + 10.0;
+        }
+        y -= 10.0;
+    }
+
+    ui.banner(rect(r.x + 16.0, y + 10.0, r.w - 32.0, foot_h), GUIDE_OTHER_TITLE, GUIDE_OTHER_BODY, ACCENT);
+}
+
+fn draw_guide_box(ui: &mut Ui, cr: Rect, t: &GuideTopic) {
+    ui.c.round(cr, 10.0, BG);
+    ui.c.round_line(cr, 10.0, t.col.alpha(0.28), 1.0);
+    let tw = (measure_raw(&crate::i18n::tr(t.tag), 11.0, Weight::Semibold) + 16.0).max(26.0);
+    ui.c.text_fit(rect(cr.x + 12.0, cr.y + 10.0, (cr.w - 32.0 - tw).max(80.0), 20.0), t.title, 13.0, TEXT, Align::Left, Weight::Semibold);
+    ui.badge(cr.right() - 12.0 - tw, cr.y + 10.0, 20.0, t.tag, t.col);
+    let text_w = (cr.w - 24.0).max(80.0);
+    let mut ly = cr.y + 38.0;
+    for line in t.lines {
+        let lh = measure(line, 12.0, Weight::Regular, Some(text_w)).1.ceil();
+        ui.c.text_wrap(rect(cr.x + 12.0, ly, text_w, lh + 2.0), line, 12.0, TEXT2, Weight::Regular);
+        ly += lh + 4.0;
     }
 }
 
@@ -1157,6 +1403,55 @@ pub fn set_auto_hdr(app: &mut App, exe: &str, path: &str, mode: u8) -> bool {
     true
 }
 
+#[cfg(debug_assertions)]
+pub fn test_fill(app: &mut App, mode: &str) {
+    use crate::config::MeterGame;
+    TAB.set(1);
+    match mode {
+        "meter-empty" => {
+            app.cfg.meter_games.clear();
+            SELECTED_GAME.with(|s| s.borrow_mut().clear());
+        }
+        "meter-list" => {
+            app.cfg.meter_games = vec![
+                MeterGame {
+                    exe: "QueensDomain-Win64-Shipping.exe".into(),
+                    limit_mode: 3,
+                    limit_fps: 59,
+                    limit_real: true,
+                    inject: true,
+                    swap_upgrade: true,
+                    pace_mode: crate::sys::inject::PACE_DEFAULT,
+                    last: crate::config::today(),
+                    ..Default::default()
+                },
+                MeterGame {
+                    exe: "DreadDelusion.exe".into(),
+                    limit_mode: 0,
+                    limit_real: true,
+                    inject: true,
+                    pace_mode: crate::sys::inject::PACE_DEFAULT,
+                    last: crate::config::today(),
+                    ..Default::default()
+                },
+                MeterGame {
+                    exe: "LongTitleActionRPGExample-Win64-Shipping.exe".into(),
+                    limit_mode: 2,
+                    limit_fps: 116,
+                    limit_real: true,
+                    inject: true,
+                    cpu_sets: 1,
+                    pace_mode: crate::sys::inject::PACE_ASYNC as u8,
+                    last: crate::config::today(),
+                    ..Default::default()
+                },
+            ];
+            SELECTED_GAME.with(|s| *s.borrow_mut() = "queensdomain-win64-shipping.exe".into());
+        }
+        _ => {}
+    }
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let x = a.x + 28.0;
     let w = a.w - 56.0;
@@ -1207,11 +1502,22 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         },
     ];
     let mut tab = TAB.get().min(2);
-    // Teste: a foto mostra o fim da página, onde fica a lista de jogos.
     #[cfg(debug_assertions)]
-    let test_bottom = std::env::var("PRISMA_TEST_BOTTOM").is_ok_and(|v| v == "1");
-    #[cfg(not(debug_assertions))]
-    let test_bottom = false;
+    {
+        if tab != 1 && matches!(std::env::args().find_map(|s| s.strip_prefix("--test-page=").map(str::to_string)).as_deref(), Some("meter-list" | "meter-empty")) {
+            tab = 1;
+        }
+    }
+    let test_bottom = {
+        #[cfg(debug_assertions)]
+        {
+            std::env::var("PRISMA_TEST_BOTTOM").is_ok_and(|v| v == "1")
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
+    };
     if test_bottom {
         tab = 1;
     }
@@ -1241,7 +1547,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         1 => {
             let hl = limiter_h(w);
             let hg = games_h(app, w);
-            ui.begin_scroll(scroll_key, view, hl + 14.0 + hg + 12.0);
+            let he = guide_h(w);
+            ui.begin_scroll(scroll_key, view, hl + 14.0 + hg + 14.0 + he + 12.0);
+            guide(ui, rect(x, top + hl + 14.0 + hg + 14.0, w, he));
             games(ui, app, rect(x, top + hl + 14.0, w, hg));
             limiter(ui, app, rect(x, top, w, hl));
             ui.end_scroll();

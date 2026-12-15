@@ -34,6 +34,8 @@ pub const PACE_ASYNC: u32 = 0;
 pub const PACE_FRONT: u32 = 1;
 pub const PACE_REFLEX: u32 = 2;
 pub const PACE_LATENT: u32 = 3;
+/// Padrão recomendado para telas sem VRR: sincroniza antes do `Present()` na grade da tela.
+pub const PACE_DEFAULT: u8 = PACE_FRONT as u8;
 pub const PACE_LABELS: [&str; 4] = ["Async (VRR)", "Front-Edge", "Reflex", "Latent Sync"];
 
 /// Mesmo formato de `hook/src/lib.rs`.
@@ -370,7 +372,7 @@ impl Limiter {
 
     /// Chamado uma vez por segundo: dá sinal de vida, passa o limite e confere se pegou.
     pub fn update(&mut self, fps: u32) {
-        self.update_ex(fps, PACE_ASYNC, false);
+        self.update_ex(fps, PACE_DEFAULT as u32, false);
     }
 
     /// Igual a `update`, informando também o modo de cadência (`PACE_*`) e o Upgrade de Swapchain opt-in.

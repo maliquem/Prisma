@@ -5518,3 +5518,27 @@ SMART confirma hardware saudável (seguro verificar NTFS).	SMART подтвер�
 Leia o SMART como Admin antes de rodar reparos intensivos.	Прочитайте SMART от имени администратора перед интенсивным восстановлением.
 1. Abra Discos e redes > Ferramentas no Prisma e clique em Analisar (somente leitura) para {}.	1. Откройте Диски и сети > Инструменты в Prisma и нажмите Анализировать (только чтение) для {}.
 Abrir Discos e redes	Открыть Диски и сети
+
+CPU Sets	CPU Sets
+Guia das opções	Руководство по параметрам
+Como cada ajuste do Limitador 2.0 funciona na prática e quando usar cada modo.	Как работает каждый параметр Ограничителя 2.0 на практике и когда какой режим использовать.
+Padrão: Front-Edge	По умолчанию: Front-Edge
+Injeção / Driver	Инжекция / Драйвер
+Anti-cheat OK	Совместимо с античитом
+FLIP_DISCARD	FLIP_DISCARD
+Limitador & Limitando	Ограничитель и режим FPS
+Demais opções da barra	Остальные параметры панели
+Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR do Windows controlam o HDR ao abrir. Perfil DLSS escolhe o preset do driver NVIDIA (K/L/M) em jogos com nvngx_dlss.dll.	Питание меняет схему на время игры (и возвращает при выходе). Auto HDR и HDR Windows управляют HDR при запуске. Профиль DLSS выбирает пресет драйвера NVIDIA (K/L/M) для игр с nvngx_dlss.dll.
+• Front-Edge (padrão sem VRR): sincroniza antes do Present() na grade da tela — melhor ritmo em TVs/monitores sem VRR.	• Front-Edge (по умолч. без VRR): синхронизирует до Present() по сетке экрана — лучший фреймпейсинг на ТВ/мониторах без VRR.
+• Async (VRR): espera após o Present() para menor latência; indicado apenas com G-Sync/FreeSync ligado.	• Async (VRR): ждёт после Present() для минимальной задержки; подходит только при включённом G-Sync/FreeSync.
+• Reflex: delega o ritmo ao NVIDIA Reflex (GPU NVIDIA e automático no Guarda FG).	• Reflex: передаёт управление ритмом NVIDIA Reflex (карты NVIDIA и автоматически с FG Guard).
+• Latent Sync: empurra o tearing para fora da tela; exige janela sem borda e Upgrade Swapchain.	• Latent Sync: сдвигает тиринг за пределы экрана; требует окно без рамок и Swapchain upgrade.
+• Automático mira logo abaixo dos Hz da tela; Dinâmico ajusta o teto conforme a GPU (piso ≥ 60 FPS em 100+ Hz).	• Авто целится чуть ниже Гц экрана; Динамический подстраивает лимит под GPU (минимум ≥ 60 FPS на 100+ Гц).
+• Injeção muda o limite na hora; se houver anti-cheat ou falha, grava no driver para a próxima abertura.	• Инжекция меняет лимит сразу; при античите или сбое сохраняет в драйвер до следующего запуска.
+• Limitando · FPS real: com Frame Generation ativo, limita os quadros reais antes da geração.	• Ограничение · Реальные FPS: при Frame Generation ограничивает базовые кадры до генерации.
+• Converte a fila de quadros para Flip Model moderno (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).	• Переводит цепочку вывода на современный Flip Model (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).
+• Reduz latência de fila, evita quedas de iFlip em janela/sem bordas e habilita o Latent Sync.	• Снижает задержку очереди, убирает сбои iFlip в окне/без рамок и включает Latent Sync.
+• Bloqueado automaticamente em jogos com anti-cheat.	• Автоматически блокируется в играх с античитом.
+• Aplica preferência suave do Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) ou CCD 0 / V-Cache (Ryzen).	• Мягко задаёт предпочтение ядер Windows (SetProcessDefaultCpuSets) для P-ядер (Intel) или CCD 0 / V-Cache (Ryzen).
+• Não trava afinidade rígida nem injeta DLL — 100% seguro com anti-cheat.	• Не ставит жёсткую привязку и не внедряет DLL — полностью безопасно для античита.
+• Em processadores com núcleos uniformes, permanece no padrão do Windows.	• На процессорах с одинаковыми ядрами используется стандарт Windows.

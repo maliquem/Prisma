@@ -5518,3 +5518,27 @@ SMART confirma hardware saudável (seguro verificar NTFS).	SMART confirma hardwa
 Leia o SMART como Admin antes de rodar reparos intensivos.	Lee SMART como Admin antes de ejecutar reparaciones intensivas.
 1. Abra Discos e redes > Ferramentas no Prisma e clique em Analisar (somente leitura) para {}.	1. Abre Discos y redes > Herramientas en Prisma y haz clic en Analizar (solo lectura) para {}.
 Abrir Discos e redes	Abrir Discos y redes
+
+CPU Sets	CPU Sets
+Guia das opções	Guía de opciones
+Como cada ajuste do Limitador 2.0 funciona na prática e quando usar cada modo.	Cómo funciona cada ajuste de Limitador 2.0 en la práctica y cuándo usar cada modo.
+Padrão: Front-Edge	Predeterminado: Front-Edge
+Injeção / Driver	Inyección / Controlador
+Anti-cheat OK	Compatible con anti-cheat
+FLIP_DISCARD	FLIP_DISCARD
+Limitador & Limitando	Limitador y Limitando
+Demais opções da barra	Otras opciones de la barra
+Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR do Windows controlam o HDR ao abrir. Perfil DLSS escolhe o preset do driver NVIDIA (K/L/M) em jogos com nvngx_dlss.dll.	Energía cambia el plan mientras el juego corre (y lo restaura al salir). Auto HDR y HDR de Windows controlan el HDR al abrir. Perfil DLSS elige el preset del driver NVIDIA (K/L/M) si el juego usa nvngx_dlss.dll.
+• Front-Edge (padrão sem VRR): sincroniza antes do Present() na grade da tela — melhor ritmo em TVs/monitores sem VRR.	• Front-Edge (predet. sin VRR): sincroniza antes de Present() en la grilla de pantalla — mejor ritmo en TV/monitores sin VRR.
+• Async (VRR): espera após o Present() para menor latência; indicado apenas com G-Sync/FreeSync ligado.	• Async (VRR): espera tras Present() para menor latencia; solo indicado con G-Sync/FreeSync activo.
+• Reflex: delega o ritmo ao NVIDIA Reflex (GPU NVIDIA e automático no Guarda FG).	• Reflex: delega el ritmo a NVIDIA Reflex (GPU NVIDIA y automático con Guardia FG).
+• Latent Sync: empurra o tearing para fora da tela; exige janela sem borda e Upgrade Swapchain.	• Latent Sync: oculta el tearing fuera de pantalla; requiere ventana sin bordes y Upgrade Swapchain.
+• Automático mira logo abaixo dos Hz da tela; Dinâmico ajusta o teto conforme a GPU (piso ≥ 60 FPS em 100+ Hz).	• Automático apunta justo debajo de los Hz; Dinámico ajusta el límite según la GPU (piso ≥ 60 FPS en 100+ Hz).
+• Injeção muda o limite na hora; se houver anti-cheat ou falha, grava no driver para a próxima abertura.	• Inyección cambia el límite al instante; si hay anti-cheat o fallo, guarda en el driver para el próximo inicio.
+• Limitando · FPS real: com Frame Generation ativo, limita os quadros reais antes da geração.	• Limitando · FPS reales: con Frame Generation activo, limita los cuadros reales antes de generar.
+• Converte a fila de quadros para Flip Model moderno (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).	• Convierte la cola de cuadros a Flip Model moderno (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).
+• Reduz latência de fila, evita quedas de iFlip em janela/sem bordas e habilita o Latent Sync.	• Reduce latencia de cola, evita caídas de iFlip en ventana/sin bordes y habilita Latent Sync.
+• Bloqueado automaticamente em jogos com anti-cheat.	• Bloqueado automáticamente en juegos con anti-cheat.
+• Aplica preferência suave do Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) ou CCD 0 / V-Cache (Ryzen).	• Aplica preferencia suave de Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) o CCD 0 / V-Cache (Ryzen).
+• Não trava afinidade rígida nem injeta DLL — 100% seguro com anti-cheat.	• No bloquea afinidad rígida ni inyecta DLL — 100% seguro con anti-cheat.
+• Em processadores com núcleos uniformes, permanece no padrão do Windows.	• En procesadores con núcleos uniformes, permanece en el valor predeterminado de Windows.

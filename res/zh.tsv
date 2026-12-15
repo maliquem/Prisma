@@ -5518,3 +5518,27 @@ SMART confirma hardware saudável (seguro verificar NTFS).	SMART 确认硬件健
 Leia o SMART como Admin antes de rodar reparos intensivos.	运行深度修复前请先以管理员身份读取 SMART。
 1. Abra Discos e redes > Ferramentas no Prisma e clique em Analisar (somente leitura) para {}.	1. 在 Prisma 中打开 磁盘和网络 > 工具，对 {} 点击 分析（只读）。
 Abrir Discos e redes	打开 磁盘和网络
+
+CPU Sets	CPU Sets
+Guia das opções	选项说明
+Como cada ajuste do Limitador 2.0 funciona na prática e quando usar cada modo.	限制器 2.0 各项设置的作用及适用场景。
+Padrão: Front-Edge	默认：Front-Edge
+Injeção / Driver	注入 / 驱动
+Anti-cheat OK	兼容反作弊
+FLIP_DISCARD	FLIP_DISCARD
+Limitador & Limitando	限制器与限制目标
+Demais opções da barra	其余设置说明
+Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR do Windows controlam o HDR ao abrir. Perfil DLSS escolhe o preset do driver NVIDIA (K/L/M) em jogos com nvngx_dlss.dll.	电源计划在游戏运行时切换（退出自动恢复）；Auto HDR 与 Windows HDR 在启动时自动开关 HDR；DLSS 配置文件可为含 nvngx_dlss.dll 的游戏指定驱动预设 (K/L/M)。
+• Front-Edge (padrão sem VRR): sincroniza antes do Present() na grade da tela — melhor ritmo em TVs/monitores sem VRR.	• Front-Edge（无 VRR 默认）：在 Present() 前按屏幕刷新网格同步 — 最适合未开启 VRR 的电视/显示器。
+• Async (VRR): espera após o Present() para menor latência; indicado apenas com G-Sync/FreeSync ligado.	• Async (VRR)：在 Present() 后等待以降低延迟；仅建议开启 G-Sync/FreeSync 时使用。
+• Reflex: delega o ritmo ao NVIDIA Reflex (GPU NVIDIA e automático no Guarda FG).	• Reflex：将帧节奏交由 NVIDIA Reflex 控制（N 卡及 FG 保护时自动启用）。
+• Latent Sync: empurra o tearing para fora da tela; exige janela sem borda e Upgrade Swapchain.	• Latent Sync：将撕裂线推到画面外；需无边框窗口并开启 Swapchain 升级。
+• Automático mira logo abaixo dos Hz da tela; Dinâmico ajusta o teto conforme a GPU (piso ≥ 60 FPS em 100+ Hz).	• 自动模式目标略低于屏幕刷新率；动态模式随 GPU 负载调节上限（100+ Hz 屏幕下限 ≥ 60 FPS）。
+• Injeção muda o limite na hora; se houver anti-cheat ou falha, grava no driver para a próxima abertura.	• 注入可实时修改上限；若检测到反作弊或失败，则写入驱动并在下次启动生效。
+• Limitando · FPS real: com Frame Generation ativo, limita os quadros reais antes da geração.	• 限制目标 · 真实 FPS：开启帧生成时，在插帧前限制真实渲染帧数。
+• Converte a fila de quadros para Flip Model moderno (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).	• 将交换链升级为现代 Flip 模型（FLIP_DISCARD + ALLOW_TEARING + Waitable Object）。
+• Reduz latência de fila, evita quedas de iFlip em janela/sem bordas e habilita o Latent Sync.	• 降低队列延迟、减少窗口/无边框下的 iFlip 掉帧，并解锁 Latent Sync。
+• Bloqueado automaticamente em jogos com anti-cheat.	• 检测到反作弊的游戏会自动禁用此项。
+• Aplica preferência suave do Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) ou CCD 0 / V-Cache (Ryzen).	• 通过 Windows 软核偏好（SetProcessDefaultCpuSets）优先分配 P 核（Intel 混合架构）或 CCD 0 / V-Cache（Ryzen）。
+• Não trava afinidade rígida nem injeta DLL — 100% seguro com anti-cheat.	• 不强制绑定亲和性也不注入 DLL — 对反作弊 100% 安全。
+• Em processadores com núcleos uniformes, permanece no padrão do Windows.	• 在核心架构一致的处理器上保持 Windows 默认分配。

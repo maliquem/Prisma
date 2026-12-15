@@ -966,7 +966,7 @@ fn reset(app: &mut App, bit: u16, exe: &str) {
             if let Some(g) = app.cfg.meter_games.iter_mut().find(|g| same(&g.exe)) {
                 // Só tira do driver o que havia: sem NVIDIA, um jogo só com o medidor ao abrir não avisa erro.
                 let (limit, preset) = (g.limit_mode != 0, g.preset != 0);
-                (g.limit_mode, g.hdr, g.preset, g.show, g.pace_mode, g.swap_upgrade) = (0, 0, 0, 0, 0, false);
+                (g.limit_mode, g.hdr, g.preset, g.show, g.pace_mode, g.swap_upgrade) = (0, 0, 0, 0, crate::sys::inject::PACE_DEFAULT, false);
                 let g = g.clone();
                 if !((!limit || crate::meter::write_limit(&g)) & (!preset || crate::meter::write_preset(&g))) {
                     app.toast.info("Não consegui gravar no driver NVIDIA.");
