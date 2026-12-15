@@ -56,14 +56,17 @@ header {
   gap: 6px;
 }
 
-input[type="password"], input[type="text"] {
-  flex: 1;
+input[type="password"], input[type="text"], select {
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 7px;
   padding: 6px 8px;
   font-size: 12px;
+}
+
+input[type="password"], input[type="text"], .grow {
+  flex: 1;
 }
 
 .toggle {

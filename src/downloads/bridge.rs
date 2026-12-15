@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::downloads::http_engine::sanitize_filename;
+use crate::downloads::VideoQuality;
 
 pub const DEFAULT_PORT: u16 = 17890;
 const MAX_REQ_BYTES: usize = 64 << 10;
@@ -28,6 +29,8 @@ struct EnqueueBody {
     user_agent: Option<String>,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    quality: Option<String>,
 }
 
 pub struct Bridge {
@@ -188,6 +191,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
                 "version": env!("CARGO_PKG_VERSION"),
                 "ytdlp": super::media::find_tool("yt-dlp.exe").is_some(),
                 "ffmpeg": super::media::find_tool("ffmpeg.exe").is_some(),
+                "quality": mgr.video_quality().code(),
                 "default_dir": mgr.default_dir().to_string_lossy(),
             });
             write_json(&mut stream, "200 OK", &resp.to_string());
@@ -239,7 +243,8 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
             }
             let filename = req.filename.map(|f| sanitize_filename(&f, "download.bin"));
             let force_ytdlp = req.kind.as_deref() == Some("page");
-            match super::manager().enqueue_ex(req.url, mirrors, hdrs, filename, None, force_ytdlp) {
+            let quality = req.quality.as_deref().and_then(VideoQuality::from_code);
+            match super::manager().enqueue_ex(req.url, mirrors, hdrs, filename, None, force_ytdlp, quality) {
                 Ok(id) => {
                     write_json(&mut stream, "202 Accepted", &serde_json::json!({ "ok": true, "id": id }).to_string());
                 }

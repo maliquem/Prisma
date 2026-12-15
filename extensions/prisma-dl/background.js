@@ -20,6 +20,7 @@ async function getConfig() {
     token: "",
     autoCapture: true,
     minSizeKb: 256,
+    videoQuality: "default",
   });
   return res;
 }
@@ -40,6 +41,7 @@ async function sendToPrisma(payload) {
     throw new Error("Configure o token do Prisma na extensão.");
   }
   const cookie = payload.cookie || (await getCookiesHeader(payload.url));
+  const quality = payload.quality || (cfg.videoQuality && cfg.videoQuality !== "default" ? cfg.videoQuality : undefined);
   const body = {
     url: payload.url,
     mirrors: payload.mirrors || [],
@@ -48,6 +50,7 @@ async function sendToPrisma(payload) {
     cookie: cookie || undefined,
     user_agent: navigator.userAgent,
     kind: payload.kind || undefined,
+    quality,
   };
   const resp = await fetch(`http://127.0.0.1:${cfg.port}/enqueue`, {
     method: "POST",

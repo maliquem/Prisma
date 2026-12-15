@@ -8,7 +8,7 @@ pub mod notify;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +26,7 @@ use http_engine::{
     sanitize_filename, BenchResult, DownloadHooks, Session, MAX_CONNS,
 };
 use media::{download_hls, find_tool, is_hls_url, looks_like_video_page, run_ytdlp_tool, tools_dir, unique_path};
+pub use media::VideoQuality;
 
 pub const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 
@@ -102,6 +103,8 @@ pub struct Job {
     pub block_size: u64,
     #[serde(default)]
     pub done_blocks: Vec<u64>,
+    #[serde(default)]
+    pub video_quality: VideoQuality,
     pub error: Option<String>,
     pub created_at: u64,
 }
@@ -130,6 +133,8 @@ struct PersistedStore {
     default_conns: Option<u32>,
     #[serde(default)]
     limit_mb_s: Option<u32>,
+    #[serde(default)]
+    default_quality: Option<VideoQuality>,
 }
 
 struct LiveControl {
@@ -149,6 +154,7 @@ pub struct Manager {
     tool_install: Mutex<ToolInstallSnapshot>,
     default_dir: Mutex<PathBuf>,
     default_conns: AtomicU32,
+    default_quality: AtomicU8,
     limiter: Arc<RateLimiter>,
     token: String,
     rev: AtomicU64,
@@ -247,6 +253,7 @@ impl Manager {
 
         let default_dir = store.default_dir.filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(system_downloads_dir);
         let default_conns = store.default_conns.unwrap_or(8).clamp(1, MAX_CONNS);
+        let default_quality = store.default_quality.unwrap_or_default();
         let limiter = Arc::new(RateLimiter::new((store.limit_mb_s.unwrap_or(0) as u64) << 20));
         let token = load_or_create_token_at(&root);
 
@@ -260,6 +267,7 @@ impl Manager {
             tool_install: Mutex::new(ToolInstallSnapshot::default()),
             default_dir: Mutex::new(default_dir),
             default_conns: AtomicU32::new(default_conns),
+            default_quality: AtomicU8::new(quality_to_u8(default_quality)),
             limiter,
             token,
             rev: AtomicU64::new(1),
@@ -287,6 +295,7 @@ impl Manager {
             default_dir: Some(self.default_dir.lock().unwrap().clone()),
             default_conns: Some(self.default_conns.load(Relaxed)),
             limit_mb_s: Some(self.limiter.mb_s()),
+            default_quality: Some(self.video_quality()),
         };
         let _ = std::fs::create_dir_all(&self.root);
         if let Ok(json) = serde_json::to_string_pretty(&store) {
@@ -349,6 +358,16 @@ impl Manager {
         self.bump();
     }
 
+    pub fn video_quality(&self) -> VideoQuality {
+        u8_to_quality(self.default_quality.load(Relaxed))
+    }
+
+    pub fn set_video_quality(&self, q: VideoQuality) {
+        self.default_quality.store(quality_to_u8(q), Relaxed);
+        self.save();
+        self.bump();
+    }
+
     pub fn bridge_token(&self) -> &str {
         &self.token
     }
@@ -380,9 +399,10 @@ impl Manager {
     }
 
     pub fn enqueue(self: &Arc<Self>, url: String, mirrors: Vec<String>, dir: Option<PathBuf>) -> Result<String, String> {
-        self.enqueue_ex(url, mirrors, Vec::new(), None, dir, false)
+        self.enqueue_ex(url, mirrors, Vec::new(), None, dir, false, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_ex(
         self: &Arc<Self>,
         url: String,
@@ -391,6 +411,7 @@ impl Manager {
         filename: Option<String>,
         dir: Option<PathBuf>,
         force_ytdlp: bool,
+        quality: Option<VideoQuality>,
     ) -> Result<String, String> {
         let url = url.trim().to_string();
         if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -436,6 +457,7 @@ impl Manager {
             range_ok: false,
             block_size: 1 << 20,
             done_blocks: Vec::new(),
+            video_quality: quality.unwrap_or_else(|| self.video_quality()),
             error: None,
             created_at: now_secs(),
         };
@@ -468,6 +490,9 @@ impl Manager {
             let mut jobs = self.jobs.lock().unwrap();
             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                 if matches!(j.state, JobState::Paused | JobState::Failed) {
+                    if j.state == JobState::Failed {
+                        j.video_quality = self.video_quality();
+                    }
                     j.state = JobState::Queued;
                     j.error = None;
                     j.connections = self.default_conns();
@@ -614,7 +639,10 @@ impl Manager {
                         if let Some(name) = final_path.file_name().and_then(|s| s.to_str()) {
                             j.filename = name.to_string();
                         }
-                        if j.total_bytes > 0 {
+                        if let Ok(meta) = std::fs::metadata(final_path) {
+                            j.total_bytes = meta.len();
+                            j.done_bytes = meta.len();
+                        } else if j.total_bytes > 0 {
                             j.done_bytes = j.total_bytes;
                         } else {
                             j.done_bytes = done_bytes.load(Relaxed);
@@ -677,6 +705,7 @@ impl Manager {
                 &init.headers,
                 &init.dest_dir,
                 init.connections,
+                init.video_quality,
                 cancel,
                 done_bytes,
                 total_bytes,
@@ -698,6 +727,7 @@ impl Manager {
                 &init.dest_dir,
                 Some(&init.filename),
                 init.connections,
+                init.video_quality,
                 cancel,
                 active_conns,
                 done_bytes,
@@ -741,6 +771,7 @@ impl Manager {
                 &init.headers,
                 &init.dest_dir,
                 init.connections,
+                init.video_quality,
                 cancel,
                 done_bytes,
                 total_bytes,
@@ -765,6 +796,7 @@ impl Manager {
                 &init.dest_dir,
                 Some(&init.filename),
                 init.connections,
+                init.video_quality,
                 cancel,
                 active_conns,
                 done_bytes,
@@ -843,6 +875,14 @@ impl Manager {
                     *ls = Instant::now();
                     drop(ls);
                     self.save();
+                }
+            },
+            on_reset: &|| {
+                let mut jobs = self.jobs.lock().unwrap();
+                if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                    j.done_blocks.clear();
+                    j.done_bytes = 0;
+                    j.range_ok = false;
                 }
             },
         };
@@ -932,6 +972,7 @@ impl Manager {
                     done_bytes: &done,
                     limiter: &RateLimiter::new(0),
                     on_block: &|_, _| {},
+                    on_reset: &|| {},
                 };
                 download_to_part(
                     &session,
@@ -959,6 +1000,14 @@ impl Manager {
             mgr.bump();
         });
     }
+}
+
+fn quality_to_u8(q: VideoQuality) -> u8 {
+    VideoQuality::ALL.iter().position(|&v| v == q).unwrap_or(0) as u8
+}
+
+fn u8_to_quality(idx: u8) -> VideoQuality {
+    VideoQuality::ALL.get(idx as usize).copied().unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -137,9 +137,10 @@ function renderMedia(items, tabUrl) {
 }
 
 async function init() {
-  const cfg = await chrome.storage.local.get({ token: "", autoCapture: true });
+  const cfg = await chrome.storage.local.get({ token: "", autoCapture: true, videoQuality: "default" });
   $("token").value = cfg.token;
   $("auto-capture").checked = cfg.autoCapture;
+  $("video-quality").value = cfg.videoQuality;
 
   $("save-token").onclick = async () => {
     await chrome.storage.local.set({ token: $("token").value.trim() });
@@ -151,11 +152,24 @@ async function init() {
     await chrome.storage.local.set({ autoCapture: e.target.checked });
   };
 
+  $("video-quality").onchange = async (e) => {
+    await chrome.storage.local.set({ videoQuality: e.target.value });
+  };
+
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   $("dl-page").onclick = () => {
     if (!tab?.url) return;
+    const q = $("video-quality").value;
     chrome.runtime.sendMessage(
-      { type: "enqueue", payload: { url: tab.url, kind: "page", referer: tab.url } },
+      {
+        type: "enqueue",
+        payload: {
+          url: tab.url,
+          kind: "page",
+          referer: tab.url,
+          quality: q && q !== "default" ? q : undefined,
+        },
+      },
       (res) => {
         if (res?.ok) {
           setMsg("Página enviada para yt-dlp no Prisma!");

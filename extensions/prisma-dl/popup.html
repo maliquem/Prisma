@@ -23,7 +23,20 @@
   </section>
 
   <section class="actions">
-    <button id="dl-page" class="btn primary full">Baixar vídeo desta página (yt-dlp)</button>
+    <div class="row">
+      <select id="video-quality" title="Resolução do vídeo">
+        <option value="default">Padrão Prisma</option>
+        <option value="best">Melhor</option>
+        <option value="2160">4K (2160p)</option>
+        <option value="1440">1440p</option>
+        <option value="1080">1080p</option>
+        <option value="720">720p</option>
+        <option value="480">480p</option>
+        <option value="360">360p</option>
+        <option value="audio">Só áudio</option>
+      </select>
+      <button id="dl-page" class="btn primary grow">Baixar vídeo (yt-dlp)</button>
+    </div>
   </section>
 
   <section class="section">

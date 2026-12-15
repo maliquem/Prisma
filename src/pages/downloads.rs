@@ -12,7 +12,7 @@ use crate::downloads::{
     self,
     http_engine::BenchResult,
     media::{find_tool, tools_dir},
-    BenchSnapshot, Job, JobKind, JobState, ToolInstallSnapshot,
+    BenchSnapshot, Job, JobKind, JobState, ToolInstallSnapshot, VideoQuality,
 };
 use crate::paste::size_text;
 
@@ -34,6 +34,7 @@ pub struct Data {
     pub default_dir: PathBuf,
     pub conns: u32,
     pub limit_mb: u32,
+    pub quality: VideoQuality,
     pub bridge_on: bool,
     pub notice: Option<(bool, String)>,
     pub test: bool,
@@ -58,6 +59,7 @@ impl Data {
         self.default_dir = mgr.default_dir();
         self.conns = mgr.default_conns();
         self.limit_mb = mgr.limit_mb_s();
+        self.quality = mgr.video_quality();
         self.bridge_on = mgr.bridge_running();
     }
 }
@@ -165,9 +167,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     r1_y += 42.0;
-    let conn_w = 132.0;
-    let lim_w = 148.0;
-    let mir_w = (iw - conn_w - lim_w - 16.0).max(120.0);
+    let conn_w = 122.0;
+    let lim_w = 126.0;
+    let qual_w = 132.0;
+    let mir_w = (iw - conn_w - lim_w - qual_w - 24.0).max(100.0);
     ui.search("dl-mirrors", rect(ix, r1_y, mir_w, 32.0), &mut app.dl.mirrors, "Mirrors opcionais (URLs extras separadas por espaço)");
 
     let conn_opts: Vec<String> = CONNS.iter().map(|c| crate::i18n::tr(&format!("{c} conexões")).into_owned()).collect();
@@ -190,6 +193,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut lim_sel = LIMITS_MB.iter().position(|&m| m == app.dl.limit_mb).unwrap_or(0);
     if ui.select("dl-limit", rect(ix + mir_w + conn_w + 16.0, r1_y, lim_w, 32.0), &lim_opts, &mut lim_sel) && !app.dl.test {
         downloads::manager().set_limit_mb_s(LIMITS_MB[lim_sel]);
+        app.dl.refresh(true);
+    }
+
+    let qual_opts: Vec<String> = VideoQuality::ALL.iter().map(|q| crate::i18n::tr(q.label()).into_owned()).collect();
+    let mut qual_sel = VideoQuality::ALL.iter().position(|&q| q == app.dl.quality).unwrap_or(0);
+    if ui.select("dl-quality", rect(ix + mir_w + conn_w + lim_w + 24.0, r1_y, qual_w, 32.0), &qual_opts, &mut qual_sel) && !app.dl.test {
+        downloads::manager().set_video_quality(VideoQuality::ALL[qual_sel]);
         app.dl.refresh(true);
     }
 
@@ -383,6 +393,8 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
         format!("{} ×{}", job.kind.label(), job.active_conns)
     } else if job.kind == JobKind::Http && job.range_ok {
         format!("{} ×{}", job.kind.label(), job.connections)
+    } else if job.video_quality != VideoQuality::Best && matches!(job.kind, JobKind::YtDlp | JobKind::Hls) {
+        format!("{} · {}", job.kind.label(), crate::i18n::tr(job.video_quality.label()))
     } else {
         job.kind.label().to_string()
     };
@@ -536,6 +548,7 @@ pub fn test_fill(d: &mut Data, target: &str) {
     d.default_dir = PathBuf::from(r"C:\Users\raissa\Downloads");
     d.conns = 8;
     d.limit_mb = 0;
+    d.quality = VideoQuality::P1080;
     d.bridge_on = true;
     if target == "downloads" || d.test_notif {
         d.snap.clear();
@@ -578,6 +591,7 @@ pub fn test_fill(d: &mut Data, target: &str) {
             range_ok: true,
             block_size: 4 << 20,
             done_blocks: vec![],
+            video_quality: VideoQuality::Best,
             error: None,
             created_at: 1,
         },
@@ -601,6 +615,7 @@ pub fn test_fill(d: &mut Data, target: &str) {
             range_ok: false,
             block_size: 1 << 20,
             done_blocks: vec![],
+            video_quality: VideoQuality::P1080,
             error: None,
             created_at: 2,
         },
@@ -624,6 +639,7 @@ pub fn test_fill(d: &mut Data, target: &str) {
             range_ok: false,
             block_size: 1 << 20,
             done_blocks: vec![],
+            video_quality: VideoQuality::P720,
             error: None,
             created_at: 3,
         },

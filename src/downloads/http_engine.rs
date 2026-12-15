@@ -248,7 +248,13 @@ impl RespHeaders {
     }
 }
 
-fn format_headers(extra: &[(String, String)], range: Option<(u64, u64)>) -> String {
+#[derive(Clone, Copy)]
+enum RangeSpec {
+    Exact(u64, u64),
+    From(u64),
+}
+
+fn format_headers(extra: &[(String, String)], range: Option<RangeSpec>) -> String {
     let mut out = String::new();
     for (k, v) in extra {
         let k_clean = k.replace(['\r', '\n'], "");
@@ -260,8 +266,10 @@ fn format_headers(extra: &[(String, String)], range: Option<(u64, u64)>) -> Stri
             out.push_str("\r\n");
         }
     }
-    if let Some((from, to)) = range {
-        out.push_str(&format!("Range: bytes={from}-{to}\r\n"));
+    match range {
+        Some(RangeSpec::Exact(from, to)) => out.push_str(&format!("Range: bytes={from}-{to}\r\n")),
+        Some(RangeSpec::From(from)) => out.push_str(&format!("Range: bytes={from}-\r\n")),
+        None => {}
     }
     out
 }
@@ -351,7 +359,7 @@ fn send_follow(
     verb: &str,
     url: &str,
     extra: &[(String, String)],
-    range: Option<(u64, u64)>,
+    range: Option<RangeSpec>,
 ) -> Result<(String, Handle, Handle, RespHeaders), String> {
     let origin_host = parse_url(url).map(|p| p.host.to_ascii_lowercase()).unwrap_or_default();
     let mut cur = url.to_string();
@@ -393,6 +401,15 @@ fn parse_content_range_total(val: &str) -> Option<u64> {
     t.parse::<u64>().ok()
 }
 
+fn probe_info_from_headers(final_url: String, hdrs: &RespHeaders, total_bytes: u64, range_ok: bool) -> ProbeInfo {
+    let ct = hdrs.get("content-type").unwrap_or("").to_string();
+    let filename = hdrs
+        .get("content-disposition")
+        .and_then(filename_from_disposition)
+        .unwrap_or_else(|| filename_from_url(&final_url));
+    ProbeInfo { final_url, total_bytes, range_ok, content_type: ct, filename }
+}
+
 /// Descobre tamanho, suporte a `Range`, URL final (pós-redirect), MIME e nome sugerido.
 pub fn probe(session: &Session, url: &str, headers: &[(String, String)]) -> Result<ProbeInfo, String> {
     // 1) Tenta HEAD primeiro para não trafegar corpo.
@@ -400,58 +417,33 @@ pub fn probe(session: &Session, url: &str, headers: &[(String, String)]) -> Resu
         if (200..300).contains(&hdrs.status) {
             let total = hdrs.get("content-length").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let accept_ranges = hdrs.get("accept-ranges").is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
-            let ct = hdrs.get("content-type").unwrap_or("").to_string();
-            let filename = hdrs
-                .get("content-disposition")
-                .and_then(filename_from_disposition)
-                .unwrap_or_else(|| filename_from_url(&final_url));
             if total > 0 && accept_ranges {
-                return Ok(ProbeInfo {
-                    final_url,
-                    total_bytes: total,
-                    range_ok: true,
-                    content_type: ct,
-                    filename,
-                });
+                return Ok(probe_info_from_headers(final_url, &hdrs, total, true));
             }
         }
     }
 
     // 2) Fallback: `GET Range: bytes=0-0` resolve servidores que bloqueiam HEAD ou omitem Accept-Ranges.
-    let (final_url, _req, _conn, hdrs) = send_follow(session, "GET", url, headers, Some((0, 0)))?;
+    let (final_url, _req, _conn, hdrs) = send_follow(session, "GET", url, headers, Some(RangeSpec::Exact(0, 0)))?;
     if hdrs.status == 206 {
         let total = hdrs
             .get("content-range")
             .and_then(parse_content_range_total)
             .or_else(|| hdrs.get("content-length").and_then(|s| s.parse::<u64>().ok()))
             .unwrap_or(0);
-        let ct = hdrs.get("content-type").unwrap_or("").to_string();
-        let filename = hdrs
-            .get("content-disposition")
-            .and_then(filename_from_disposition)
-            .unwrap_or_else(|| filename_from_url(&final_url));
-        return Ok(ProbeInfo {
-            final_url,
-            total_bytes: total,
-            range_ok: total > 0,
-            content_type: ct,
-            filename,
-        });
+        return Ok(probe_info_from_headers(final_url, &hdrs, total, total > 0));
     }
     if (200..300).contains(&hdrs.status) {
         let total = hdrs.get("content-length").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let ct = hdrs.get("content-type").unwrap_or("").to_string();
-        let filename = hdrs
-            .get("content-disposition")
-            .and_then(filename_from_disposition)
-            .unwrap_or_else(|| filename_from_url(&final_url));
-        return Ok(ProbeInfo {
-            final_url,
-            total_bytes: total,
-            range_ok: false,
-            content_type: ct,
-            filename,
-        });
+        return Ok(probe_info_from_headers(final_url, &hdrs, total, false));
+    }
+    if hdrs.status == 416 {
+        if let Ok((fu, _r, _c, h2)) = send_follow(session, "GET", url, headers, None) {
+            if (200..300).contains(&h2.status) {
+                let total = h2.get("content-length").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                return Ok(probe_info_from_headers(fu, &h2, total, false));
+            }
+        }
     }
     Err(format!("HTTP {}", hdrs.status))
 }
@@ -529,6 +521,7 @@ pub struct DownloadHooks<'a> {
     pub done_bytes: &'a AtomicU64,
     pub limiter: &'a RateLimiter,
     pub on_block: &'a (dyn Fn(usize, u64) + Sync),
+    pub on_reset: &'a (dyn Fn() + Sync),
 }
 
 struct BlockErr {
@@ -542,6 +535,12 @@ impl BlockErr {
         matches!(self.status, 429 | 502 | 503 | 504)
     }
 
+    /// Erros de faixa HTTP (`416`/`200`) indicam que o servidor rejeitou Range ou redirecionou;
+    /// insistir em paralelo só piora — melhor migrar direto para fluxo único sequencial.
+    fn should_switch_single(&self) -> bool {
+        matches!(self.status, 416 | 200)
+    }
+
     fn text(msg: impl Into<String>) -> Self {
         Self { status: 0, retry_after_ms: 0, msg: msg.into() }
     }
@@ -550,11 +549,13 @@ impl BlockErr {
 struct WorkQueue {
     pending: VecDeque<usize>,
     retries: Vec<u8>,
+    completed_mask: Vec<u64>,
     allowed_workers: usize,
     active_workers: usize,
     in_flight: usize,
     completed: usize,
     rate_limited: bool,
+    fallback_single: bool,
     fatal: Option<String>,
 }
 
@@ -594,23 +595,25 @@ pub fn download_to_part(
     }
 
     if !range_ok || total_bytes == 0 {
-        return download_single_stream(session, &urls[0], headers, part_path, hooks);
+        return download_single_stream(session, &urls[0], headers, part_path, total_bytes, 0, hooks);
     }
 
     let total_blocks = (total_bytes.div_ceil(block_size)) as usize;
+    let mut completed_mask = initial_mask.to_vec();
+    completed_mask.resize(bitmask_words(total_blocks), 0);
     let mut pending = VecDeque::new();
     let mut already = 0u64;
     for idx in 0..total_blocks {
         let start = idx as u64 * block_size;
         let end = ((idx as u64 + 1) * block_size).min(total_bytes) - 1;
         let len = end - start + 1;
-        if is_block_done(initial_mask, idx) {
+        if is_block_done(&completed_mask, idx) {
             already += len;
         } else {
             pending.push_back(idx);
         }
     }
-    let initial_done = count_done_blocks(initial_mask);
+    let initial_done = count_done_blocks(&completed_mask);
     hooks.done_bytes.store(already, Relaxed);
 
     {
@@ -634,11 +637,13 @@ pub fn download_to_part(
     let queue = Mutex::new(WorkQueue {
         pending,
         retries: vec![0; total_blocks],
+        completed_mask,
         allowed_workers: workers,
         active_workers: workers,
         in_flight: 0,
         completed: initial_done,
         rate_limited: false,
+        fallback_single: false,
         fatal: None,
     });
 
@@ -709,6 +714,7 @@ pub fn download_to_part(
                             {
                                 let mut q = queue.lock().unwrap();
                                 q.in_flight = q.in_flight.saturating_sub(1);
+                                mark_block_done(&mut q.completed_mask, idx);
                                 q.completed += 1;
                             }
                             (hooks.on_block)(idx, hooks.done_bytes.load(Relaxed));
@@ -727,9 +733,17 @@ pub fn download_to_part(
                                 q.retries[idx] = q.retries[idx].saturating_add(1);
                                 if err.is_throttle() {
                                     q.rate_limited = true;
+                                    q.fallback_single = true;
                                     q.allowed_workers = (q.allowed_workers / 2).max(1);
                                 }
-                                if r + 1 < RETRY_PER_BLOCK {
+                                if err.should_switch_single() {
+                                    q.fallback_single = true;
+                                    if q.fatal.is_none() {
+                                        q.fatal = Some(err.msg);
+                                    }
+                                    q.active_workers = q.active_workers.saturating_sub(1);
+                                    0
+                                } else if r + 1 < RETRY_PER_BLOCK {
                                     q.pending.push_front(idx);
                                     if err.is_throttle() {
                                         err.retry_after_ms.max(800 * (r as u64 + 1)).min(8_000)
@@ -768,8 +782,13 @@ pub fn download_to_part(
     }
     let q = queue.into_inner().unwrap();
     if let Some(err) = q.fatal {
-        if q.completed == 0 && q.rate_limited && initial_done == 0 {
-            return download_single_stream(session, &urls[0], headers, part_path, hooks);
+        if q.fallback_single {
+            if !sleep_cancel(1200, hooks.cancel) {
+                return Err("pausado".into());
+            }
+            let contiguous = (0..total_blocks).take_while(|&i| is_block_done(&q.completed_mask, i)).count();
+            let resume_from = (contiguous as u64 * block_size).min(total_bytes);
+            return download_single_stream(session, &urls[0], headers, part_path, total_bytes, resume_from, hooks);
         }
         return Err(err);
     }
@@ -791,7 +810,7 @@ fn fetch_block_into_file(
     buf: &mut [u8],
     hooks: &DownloadHooks<'_>,
 ) -> Result<(), BlockErr> {
-    let (_final, req, _conn, hdrs) = send_follow(session, "GET", url, headers, Some((start, end)))
+    let (_final, req, _conn, hdrs) = send_follow(session, "GET", url, headers, Some(RangeSpec::Exact(start, end)))
         .map_err(BlockErr::text)?;
     if hdrs.status != 206 {
         let retry_after_ms = hdrs
@@ -838,40 +857,106 @@ fn fetch_block_into_file(
     res
 }
 
+fn is_unexpected_html(part_path: &Path, hdrs: &RespHeaders) -> bool {
+    let ct = hdrs.get("content-type").unwrap_or("").to_ascii_lowercase();
+    if !ct.contains("text/html") && !ct.contains("application/xhtml") {
+        return false;
+    }
+    let name = part_path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let stem = name.strip_suffix(".prisma-part").unwrap_or(&name);
+    !stem.ends_with(".html") && !stem.ends_with(".htm")
+}
+
+fn stream_handle_to_file(
+    req: &Handle,
+    hdrs: &RespHeaders,
+    part_path: &Path,
+    seek_start: u64,
+    truncate_first: bool,
+    expected_total: u64,
+    hooks: &DownloadHooks<'_>,
+) -> Result<(), String> {
+    if is_unexpected_html(part_path, hdrs) {
+        return Err("servidor retornou página HTML em vez do arquivo (link expirado ou proteção do site)".into());
+    }
+    if truncate_first {
+        (hooks.on_reset)();
+        hooks.done_bytes.store(0, Relaxed);
+    } else {
+        hooks.done_bytes.store(seek_start, Relaxed);
+    }
+    let file = if truncate_first {
+        File::create(part_path).map_err(|e| format!("criar arquivo: {e}"))?
+    } else {
+        let mut f = OpenOptions::new().write(true).open(part_path).map_err(|e| format!("abrir arquivo: {e}"))?;
+        f.seek(SeekFrom::Start(seek_start)).map_err(|e| format!("seek: {e}"))?;
+        f
+    };
+    let mut writer = BufWriter::with_capacity(WRITE_BUF_CAP, file);
+    let mut buf = vec![0u8; READ_CHUNK];
+    let mut streamed = 0u64;
+    loop {
+        if hooks.cancel.load(Relaxed) {
+            return Err("pausado".into());
+        }
+        let mut got = 0u32;
+        unsafe { WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut got) }
+            .map_err(|_| win_err("read"))?;
+        if got == 0 {
+            break;
+        }
+        if !hooks.limiter.acquire(got as u64, Some(hooks.cancel)) {
+            return Err("pausado".into());
+        }
+        writer.write_all(&buf[..got as usize]).map_err(|e| format!("gravar: {e}"))?;
+        streamed += got as u64;
+        hooks.done_bytes.fetch_add(got as u64, Relaxed);
+    }
+    writer.flush().map_err(|e| format!("flush: {e}"))?;
+
+    let expected_cl = hdrs.get("content-length").and_then(|s| s.parse::<u64>().ok());
+    if let Some(cl) = expected_cl {
+        if streamed != cl {
+            return Err(format!("transferência incompleta ({streamed}/{cl} bytes)"));
+        }
+    } else if !truncate_first && expected_total > seek_start && seek_start + streamed < expected_total {
+        return Err(format!("transferência incompleta ({}/{expected_total} bytes)", seek_start + streamed));
+    }
+
+    if !truncate_first && seek_start + streamed < expected_total {
+        if let Ok(f) = writer.into_inner() {
+            let _ = f.set_len(seek_start + streamed);
+        }
+    }
+    Ok(())
+}
+
 fn download_single_stream(
     session: &Session,
     url: &str,
     headers: &[(String, String)],
     part_path: &Path,
+    expected_total: u64,
+    resume_from: u64,
     hooks: &DownloadHooks<'_>,
 ) -> Result<(), String> {
     hooks.active_conns.store(1, Relaxed);
-    hooks.done_bytes.store(0, Relaxed);
     let res = (|| -> Result<(), String> {
+        if resume_from > 0 && resume_from < expected_total {
+            if let Ok((_f, req, _c, hdrs)) = send_follow(session, "GET", url, headers, Some(RangeSpec::From(resume_from))) {
+                if hdrs.status == 206 {
+                    return stream_handle_to_file(&req, &hdrs, part_path, resume_from, false, expected_total, hooks);
+                }
+                if (200..300).contains(&hdrs.status) {
+                    return stream_handle_to_file(&req, &hdrs, part_path, 0, true, expected_total, hooks);
+                }
+            }
+        }
         let (_final, req, _conn, hdrs) = send_follow(session, "GET", url, headers, None)?;
         if !(200..300).contains(&hdrs.status) {
             return Err(format!("HTTP {}", hdrs.status));
         }
-        let mut file = File::create(part_path).map_err(|e| format!("criar arquivo: {e}"))?;
-        let mut buf = vec![0u8; READ_CHUNK];
-        loop {
-            if hooks.cancel.load(Relaxed) {
-                return Err("pausado".into());
-            }
-            let mut got = 0u32;
-            unsafe { WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut got) }
-                .map_err(|_| win_err("read"))?;
-            if got == 0 {
-                break;
-            }
-            if !hooks.limiter.acquire(got as u64, Some(hooks.cancel)) {
-                return Err("pausado".into());
-            }
-            file.write_all(&buf[..got as usize]).map_err(|e| format!("gravar: {e}"))?;
-            hooks.done_bytes.fetch_add(got as u64, Relaxed);
-        }
-        file.flush().map_err(|e| format!("flush: {e}"))?;
-        Ok(())
+        stream_handle_to_file(&req, &hdrs, part_path, 0, true, expected_total, hooks)
     })();
     hooks.active_conns.store(0, Relaxed);
     res
@@ -907,11 +992,13 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
         let queue = Mutex::new(WorkQueue {
             pending,
             retries: Vec::new(),
+            completed_mask: Vec::new(),
             allowed_workers: n as usize,
             active_workers: n as usize,
             in_flight: 0,
             completed: 0,
             rate_limited: false,
+            fallback_single: false,
             fatal: None,
         });
         let got_total = AtomicU64::new(0);
@@ -939,7 +1026,7 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
                         let start = idx as u64 * block_size;
                         let end = ((idx as u64 + 1) * block_size).min(bytes) - 1;
                         let expected = end - start + 1;
-                        match send_follow(&session, "GET", final_url, &[], Some((start, end))) {
+                        match send_follow(&session, "GET", final_url, &[], Some(RangeSpec::Exact(start, end))) {
                             Ok((_, req, _, hdrs)) if hdrs.status == 206 => {
                                 let mut read_n = 0u64;
                                 while read_n < expected {
@@ -1151,6 +1238,7 @@ mod tests {
                     cancel.store(true, Relaxed);
                 }
             },
+            on_reset: &|| {},
         };
         let r1 = download_to_part(
             &session,
@@ -1178,6 +1266,7 @@ mod tests {
             on_block: &|idx, _| {
                 mark_block_done(&mut mask.lock().unwrap(), idx);
             },
+            on_reset: &|| {},
         };
         download_to_part(
             &session,
@@ -1293,6 +1382,7 @@ mod tests {
             done_bytes: &done,
             limiter: &limiter,
             on_block: &|_, _| {},
+            on_reset: &|| {},
         };
 
         download_to_part(
@@ -1310,6 +1400,158 @@ mod tests {
         .expect("download com 503 deve reduzir concorrência e concluir");
 
         assert_eq!(std::fs::read(&part).unwrap(), *payload);
+        stop.store(true, Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_recupera_de_http_416_sem_perder_arquivo() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..512 * 1024).map(|i| ((i * 11 + 5) & 0xff) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let p2 = Arc::clone(&payload);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let data = Arc::clone(&p2);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut r = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if r.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let mut range = None;
+                            loop {
+                                let mut h = String::new();
+                                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = h.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        range = Some(v.trim().to_string());
+                                    }
+                                }
+                            }
+                            let total = data.len();
+                            if let Some(rg) = range.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                                if let Some((a, b)) = rg.split_once('-') {
+                                    let s: usize = a.parse().unwrap_or(0);
+                                    if s > 0 {
+                                        // Simula servidor que responde 416 após o primeiro trecho parcial.
+                                        let _ = stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                        return;
+                                    }
+                                    let e: usize = b.parse().unwrap_or(total - 1).min(total - 1);
+                                    let sl = &data[s..=e];
+                                    let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nConnection: close\r\n\r\n", sl.len()).as_bytes());
+                                    let _ = stream.write_all(sl);
+                                    return;
+                                }
+                            }
+                            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-7z-compressed\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n").as_bytes());
+                            let _ = stream.write_all(&data);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("prisma-416-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("game.7z.prisma-part");
+        let session = Arc::new(Session::new().unwrap());
+        let cancel = AtomicBool::new(false);
+        let active = AtomicU32::new(0);
+        let done = AtomicU64::new(0);
+        let reset_hits = AtomicU32::new(0);
+        let limiter = RateLimiter::new(0);
+        let hooks = DownloadHooks {
+            cancel: &cancel,
+            active_conns: &active,
+            done_bytes: &done,
+            limiter: &limiter,
+            on_block: &|_, _| {},
+            on_reset: &|| {
+                reset_hits.fetch_add(1, Relaxed);
+            },
+        };
+
+        download_to_part(
+            &session,
+            &[format!("http://127.0.0.1:{port}/game.7z")],
+            &[],
+            &part,
+            payload.len() as u64,
+            true,
+            128 << 10,
+            4,
+            &vec![0u64; bitmask_words(4)],
+            &hooks,
+        )
+        .expect("download com HTTP 416 deve recuperar em fluxo único");
+
+        assert!(reset_hits.load(Relaxed) >= 1);
+        assert_eq!(std::fs::read(&part).unwrap(), *payload);
+        stop.store(true, Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_rejeita_pagina_html_inesperada() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        std::thread::spawn(move || {
+                            let body = b"<html><body>Expired link</body></html>";
+                            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                            let _ = stream.write_all(body);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("prisma-html-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("game.7z.prisma-part");
+        let session = Arc::new(Session::new().unwrap());
+        let cancel = AtomicBool::new(false);
+        let active = AtomicU32::new(0);
+        let done = AtomicU64::new(0);
+        let limiter = RateLimiter::new(0);
+        let hooks = DownloadHooks {
+            cancel: &cancel,
+            active_conns: &active,
+            done_bytes: &done,
+            limiter: &limiter,
+            on_block: &|_, _| {},
+            on_reset: &|| {},
+        };
+
+        let err = download_to_part(&session, &[format!("http://127.0.0.1:{port}/game.7z")], &[], &part, 0, false, 128 << 10, 1, &[], &hooks)
+            .expect_err("HTML no lugar de .7z precisa ser recusado");
+        assert!(err.contains("HTML"));
         stop.store(true, Relaxed);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);

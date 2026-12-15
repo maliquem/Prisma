@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::backup::http::RateLimiter;
 use crate::downloads::http_engine::{
     fetch_bytes, parse_url, resolve_url, sanitize_filename, Session, MAX_CONNS,
@@ -19,14 +21,115 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_PLAYLIST_BYTES: usize = 4 << 20;
 const MAX_SEG_BYTES: usize = 64 << 20;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoQuality {
+    #[default]
+    Best,
+    P2160,
+    P1440,
+    P1080,
+    P720,
+    P480,
+    P360,
+    AudioOnly,
+}
+
+impl VideoQuality {
+    pub const ALL: [Self; 8] = [
+        Self::Best,
+        Self::P2160,
+        Self::P1440,
+        Self::P1080,
+        Self::P720,
+        Self::P480,
+        Self::P360,
+        Self::AudioOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Best => "Melhor vídeo",
+            Self::P2160 => "2160p (4K)",
+            Self::P1440 => "1440p",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+            Self::P480 => "480p",
+            Self::P360 => "360p",
+            Self::AudioOnly => "Só áudio",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::P2160 => "2160",
+            Self::P1440 => "1440",
+            Self::P1080 => "1080",
+            Self::P720 => "720",
+            Self::P480 => "480",
+            Self::P360 => "360",
+            Self::AudioOnly => "audio",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "best" | "max" | "0" => Some(Self::Best),
+            "2160" | "2160p" | "4k" => Some(Self::P2160),
+            "1440" | "1440p" | "2k" => Some(Self::P1440),
+            "1080" | "1080p" | "fhd" => Some(Self::P1080),
+            "720" | "720p" | "hd" => Some(Self::P720),
+            "480" | "480p" => Some(Self::P480),
+            "360" | "360p" => Some(Self::P360),
+            "audio" | "mp3" | "m4a" => Some(Self::AudioOnly),
+            _ => None,
+        }
+    }
+
+    pub fn max_height(self) -> Option<u32> {
+        match self {
+            Self::P2160 => Some(2160),
+            Self::P1440 => Some(1440),
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+            Self::P480 => Some(480),
+            Self::P360 => Some(360),
+            Self::Best | Self::AudioOnly => None,
+        }
+    }
+
+    pub fn ytdlp_format(self, has_ffmpeg: bool) -> String {
+        if self == Self::AudioOnly {
+            return if has_ffmpeg { "ba/b".into() } else { "ba[ext=m4a]/ba/b".into() };
+        }
+        if let Some(h) = self.max_height() {
+            if has_ffmpeg {
+                return format!("bv*[height<={h}]+ba/b[height<={h}]/b");
+            }
+            return format!("b[height<={h}][ext=mp4]/b[height<={h}]/b[ext=mp4]/b");
+        }
+        if has_ffmpeg {
+            "bv*+ba/b".into()
+        } else {
+            "b[ext=mp4]/b".into()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HlsPlan {
     Master { best_url: String, has_separate_audio: bool },
     Media { init_url: Option<String>, segments: Vec<String>, encrypted: bool, is_fmp4: bool },
 }
 
-/// Faz parse de uma playlist `.m3u8` (Master ou Media).
+/// Faz parse de uma playlist `.m3u8` (Master ou Media) usando a melhor variante.
+#[cfg(test)]
 pub fn parse_m3u8(base_url: &str, text: &str) -> Result<HlsPlan, String> {
+    parse_m3u8_with_quality(base_url, text, None)
+}
+
+/// Faz parse de uma playlist `.m3u8` respeitando um limite máximo de altura (`max_height`), se informado.
+pub fn parse_m3u8_with_quality(base_url: &str, text: &str, max_height: Option<u32>) -> Result<HlsPlan, String> {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if !lines.first().is_some_and(|l| l.starts_with("#EXTM3U")) {
         return Err("manifesto M3U8 inválido".into());
@@ -36,28 +139,36 @@ pub fn parse_m3u8(base_url: &str, text: &str) -> Result<HlsPlan, String> {
         let has_separate_audio = lines
             .iter()
             .any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
-        let mut best: Option<(u64, String)> = None;
+        let mut variants: Vec<(u64, Option<u32>, String)> = Vec::new();
         let mut i = 0;
         while i < lines.len() {
             if let Some(attrs) = lines[i].strip_prefix("#EXT-X-STREAM-INF:") {
                 let bw = parse_attr_u64(attrs, "BANDWIDTH").unwrap_or(0);
+                let height = parse_attr_height(attrs);
                 let mut j = i + 1;
                 while j < lines.len() && lines[j].starts_with('#') {
                     j += 1;
                 }
                 if j < lines.len() {
                     if let Ok(resolved) = resolve_url(base_url, lines[j]) {
-                        if best.as_ref().is_none_or(|(b, _)| bw >= *b) {
-                            best = Some((bw, resolved));
-                        }
+                        variants.push((bw, height, resolved));
                     }
                 }
                 i = j;
             }
             i += 1;
         }
-        return match best {
-            Some((_, best_url)) => Ok(HlsPlan::Master { best_url, has_separate_audio }),
+        let chosen = if let Some(cap) = max_height {
+            variants
+                .iter()
+                .filter(|(_, h, _)| h.is_some_and(|v| v <= cap))
+                .max_by_key(|(bw, h, _)| (h.unwrap_or(0), *bw))
+                .or_else(|| variants.iter().min_by_key(|(bw, h, _)| (h.unwrap_or(u32::MAX), *bw)))
+        } else {
+            variants.iter().max_by_key(|(bw, _, _)| *bw)
+        };
+        return match chosen {
+            Some((_, _, best_url)) => Ok(HlsPlan::Master { best_url: best_url.clone(), has_separate_audio }),
             None => Err("playlist master sem variantes válidas".into()),
         };
     }
@@ -102,6 +213,17 @@ fn parse_attr_u64(attrs: &str, key: &str) -> Option<u64> {
         let p = part.trim();
         if let Some(v) = p.strip_prefix(&prefix) {
             return v.trim_matches('"').parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn parse_attr_height(attrs: &str) -> Option<u32> {
+    for part in attrs.split(',') {
+        let p = part.trim();
+        if let Some(v) = p.strip_prefix("RESOLUTION=") {
+            let (_, h) = v.trim_matches('"').split_once('x')?;
+            return h.parse::<u32>().ok();
         }
     }
     None
@@ -201,6 +323,7 @@ pub fn download_hls(
     dest_dir: &Path,
     suggested_name: Option<&str>,
     conns: u32,
+    quality: VideoQuality,
     cancel: &AtomicBool,
     active_conns: &AtomicU32,
     done_bytes: &AtomicU64,
@@ -212,12 +335,12 @@ pub fn download_hls(
     total_bytes.store(0, Relaxed);
     let (mut cur_url, _, raw) = fetch_bytes(session, url, headers, MAX_PLAYLIST_BYTES)?;
     let mut text = String::from_utf8_lossy(&raw).into_owned();
-    let mut plan = parse_m3u8(&cur_url, &text)?;
+    let mut plan = parse_m3u8_with_quality(&cur_url, &text, quality.max_height())?;
 
     if let HlsPlan::Master { best_url, has_separate_audio } = plan {
         if has_separate_audio {
             if let Some(yt) = find_tool("yt-dlp.exe") {
-                return run_ytdlp_tool(&yt, url, headers, dest_dir, conns, cancel, done_bytes, total_bytes, on_progress);
+                return run_ytdlp_tool(&yt, url, headers, dest_dir, conns, quality, cancel, done_bytes, total_bytes, on_progress);
             }
             if let Some(ff) = find_tool("ffmpeg.exe") {
                 let out = unique_path(dest_dir, &hls_output_name(suggested_name.unwrap_or(url), true));
@@ -227,7 +350,7 @@ pub fn download_hls(
         let (u2, _, r2) = fetch_bytes(session, &best_url, headers, MAX_PLAYLIST_BYTES)?;
         cur_url = u2;
         text = String::from_utf8_lossy(&r2).into_owned();
-        plan = parse_m3u8(&cur_url, &text)?;
+        plan = parse_m3u8_with_quality(&cur_url, &text, quality.max_height())?;
     }
 
     let HlsPlan::Media { init_url, segments, encrypted, is_fmp4 } = plan else {
@@ -236,7 +359,7 @@ pub fn download_hls(
 
     if encrypted {
         if let Some(yt) = find_tool("yt-dlp.exe") {
-            return run_ytdlp_tool(&yt, url, headers, dest_dir, conns, cancel, done_bytes, total_bytes, on_progress);
+            return run_ytdlp_tool(&yt, url, headers, dest_dir, conns, quality, cancel, done_bytes, total_bytes, on_progress);
         }
         if let Some(ff) = find_tool("ffmpeg.exe") {
             let out = unique_path(dest_dir, &hls_output_name(suggested_name.unwrap_or(url), true));
@@ -461,6 +584,7 @@ pub fn run_ytdlp_tool(
     headers: &[(String, String)],
     dest_dir: &Path,
     conns: u32,
+    quality: VideoQuality,
     cancel: &AtomicBool,
     done_bytes: &AtomicU64,
     total_bytes: &AtomicU64,
@@ -473,14 +597,14 @@ pub fn run_ytdlp_tool(
     cmd.creation_flags(CREATE_NO_WINDOW);
     let conns_s = conns.clamp(1, MAX_CONNS).to_string();
     let ff = find_tool("ffmpeg.exe");
-    let fmt = if ff.is_some() { "bv*+ba/b" } else { "b[ext=mp4]/b" };
+    let fmt = quality.ytdlp_format(ff.is_some());
 
     cmd.args([
         "--no-playlist",
         "--newline",
         "--progress",
         "-f",
-        fmt,
+        &fmt,
         "--concurrent-fragments",
         &conns_s,
         "-P",
@@ -489,7 +613,11 @@ pub fn run_ytdlp_tool(
     .args(["-o", "%(title).120s [%(id)s].%(ext)s"]);
 
     if let Some(ref ff_path) = ff {
-        cmd.args(["--merge-output-format", "mp4"]);
+        if quality == VideoQuality::AudioOnly {
+            cmd.args(["-x", "--audio-format", "mp3"]);
+        } else {
+            cmd.args(["--merge-output-format", "mp4"]);
+        }
         if let Some(dir) = ff_path.parent() {
             cmd.arg("--ffmpeg-location").arg(dir);
         }
@@ -745,6 +873,7 @@ mod tests {
             &dir,
             Some("teste_hls"),
             4,
+            VideoQuality::Best,
             &cancel,
             &active,
             &done,
@@ -760,5 +889,19 @@ mod tests {
         stop.store(true, Relaxed);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qualidade_video_seleciona_m3u8_e_ytdlp() {
+        assert_eq!(VideoQuality::from_code("720p"), Some(VideoQuality::P720));
+        assert_eq!(VideoQuality::from_code("audio"), Some(VideoQuality::AudioOnly));
+        assert_eq!(VideoQuality::P1080.ytdlp_format(true), "bv*[height<=1080]+ba/b[height<=1080]/b");
+        assert_eq!(VideoQuality::AudioOnly.ytdlp_format(true), "ba/b");
+
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n360p/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n720p/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080\n1080p/index.m3u8\n";
+        assert_eq!(
+            parse_m3u8_with_quality("https://cdn.ex/master.m3u8", master, Some(720)).unwrap(),
+            HlsPlan::Master { best_url: "https://cdn.ex/720p/index.m3u8".into(), has_separate_audio: false }
+        );
     }
 }
