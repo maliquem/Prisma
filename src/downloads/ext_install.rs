@@ -211,7 +211,7 @@ pub fn install_chromium(hwnd: HWND, port: u16, token: &str) -> Result<String, St
     ];
     for (exe, name, ext_url) in CANDIDATES {
         if let Some(bin) = find_browser_exe(exe) {
-            if Command::new(&bin).creation_flags(CREATE_NO_WINDOW).arg(ext_url).spawn().is_ok() {
+            if launch_browser_url(&bin, ext_url) {
                 return Ok(format!(
                     "{name} aberto em {ext_url} (token automático). Ative 'Modo do desenvolvedor' → 'Carregar sem compactação' → Ctrl+V no caminho copiado."
                 ));
@@ -238,12 +238,7 @@ pub fn install_firefox(hwnd: HWND, port: u16, token: &str) -> Result<String, Str
     ];
     for (exe, name) in CANDIDATES {
         if let Some(bin) = find_browser_exe(exe) {
-            if Command::new(&bin)
-                .creation_flags(CREATE_NO_WINDOW)
-                .arg("about:debugging#/runtime/this-firefox")
-                .spawn()
-                .is_ok()
-            {
+            if launch_browser_url(&bin, "about:debugging#/runtime/this-firefox") {
                 return Ok(format!(
                     "{name} aberto em about:debugging (token automático). Clique em 'Carregar extensão temporária…' → Ctrl+V (manifest.json) ou arraste prisma-dl-firefox.xpi em Dev/Nightly/forks."
                 ));
@@ -255,6 +250,20 @@ pub fn install_firefox(hwnd: HWND, port: u16, token: &str) -> Result<String, Str
         "Pacote Firefox pronto em {} (token automático). Carregue manifest.json em about:debugging#/runtime/this-firefox.",
         ff_dir.display()
     ))
+}
+
+fn launch_browser_url(bin: &Path, url: &str) -> bool {
+    if crate::startup::is_elevated() {
+        let exe = bin.to_string_lossy();
+        let dir = bin.parent().map(|p| p.to_string_lossy()).unwrap_or_default();
+        return crate::sys::quick::run_as_user(
+            &exe,
+            url,
+            &dir,
+            windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(0),
+        );
+    }
+    Command::new(bin).creation_flags(CREATE_NO_WINDOW).arg(url).spawn().is_ok()
 }
 
 fn wide(s: &str) -> Vec<u16> {

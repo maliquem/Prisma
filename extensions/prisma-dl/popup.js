@@ -56,7 +56,9 @@ async function pingAndJobs() {
     $("advanced-box").open = true;
     return;
   }
-  $("token").value = cfg.token;
+  if (document.activeElement !== $("token")) {
+    $("token").value = cfg.token;
+  }
   try {
     let r = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
       headers: { "X-Prisma-Token": cfg.token },

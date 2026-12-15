@@ -33,9 +33,14 @@
     ].some((d) => h === d || h.endsWith("." + d));
   }
 
+  function getOverlayParent() {
+    const fsEl = document.fullscreenElement;
+    return fsEl && fsEl.tagName !== "VIDEO" ? fsEl : document.documentElement;
+  }
+
   function ensureHost() {
     if (host && host.isConnected) return;
-    const parent = document.fullscreenElement || document.documentElement;
+    const parent = getOverlayParent();
     if (!parent) return;
 
     host = document.createElement("div");
@@ -147,7 +152,7 @@
         : `<span>${q.label}</span>`;
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        enqueueCurrentVideo(q.code, null);
+        enqueueCurrentVideo(q.code);
       });
       qgrid.appendChild(btn);
     }
@@ -217,11 +222,7 @@
     );
   }
 
-  function enqueueCurrentVideo(quality, explicitStream) {
-    if (explicitStream) {
-      enqueueUrl(explicitStream.url, undefined, explicitStream.filename, quality);
-      return;
-    }
+  function enqueueCurrentVideo(quality) {
     if (isVideoPageHost()) {
       enqueueUrl(location.href, "page", undefined, quality);
       return;
@@ -269,7 +270,8 @@
       }
       return;
     }
-    if (document.fullscreenElement && host && host.parentElement !== document.fullscreenElement) {
+    const targetParent = getOverlayParent();
+    if (host && host.parentElement !== targetParent) {
       host.remove();
       host = null;
     }

@@ -591,6 +591,27 @@ pub fn convert_ts_to_mp4(ff: &Path, ts_path: &Path, cancel: &AtomicBool) -> Resu
     Err(last_err)
 }
 
+/// Extrai faixa de áudio de um vídeo direto para `.mp3` e remove o arquivo de origem em caso de sucesso.
+pub fn extract_audio_mp3(ff: &Path, input: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    let dest_dir = input.parent().unwrap_or_else(|| Path::new("."));
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+    let mp3_path = unique_path(dest_dir, &format!("{stem}.mp3"));
+
+    let mut cmd = Command::new(ff);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(["-y", "-i"])
+        .arg(input)
+        .args(["-vn", "-c:a", "libmp3lame", "-b:a", "192k"])
+        .arg(&mp3_path);
+    wait_ffmpeg_cancelable(cmd, &mp3_path, cancel)?;
+    if std::fs::metadata(&mp3_path).is_ok_and(|m| m.len() > 0) {
+        let _ = std::fs::remove_file(input);
+        return Ok(mp3_path);
+    }
+    let _ = std::fs::remove_file(&mp3_path);
+    Err("ffmpeg não gerou áudio MP3".into())
+}
+
 fn remux_url_with_ffmpeg(
     ff: &Path,
     url: &str,
@@ -982,6 +1003,11 @@ mod tests {
         assert!(mp4.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")));
         assert!(std::fs::metadata(&mp4).unwrap().len() > 0);
         assert!(!ts.exists());
+
+        let mp3 = extract_audio_mp3(&ff, &mp4, &cancel).expect("extract_audio_mp3");
+        assert!(mp3.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3")));
+        assert!(std::fs::metadata(&mp3).unwrap().len() > 0);
+        assert!(!mp4.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

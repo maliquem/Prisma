@@ -894,7 +894,7 @@ impl Manager {
                 return Err("yt-dlp.exe não encontrado (clique em 'Instalar yt-dlp' na aba Downloads)".into());
             };
             self.set_state(id, JobState::Downloading);
-            return run_ytdlp_tool(
+            let out = run_ytdlp_tool(
                 &yt,
                 &init.url,
                 &init.headers,
@@ -908,7 +908,8 @@ impl Manager {
                     done_bytes.store(got, Relaxed);
                     total_bytes.store(tot, Relaxed);
                 },
-            );
+            )?;
+            return self.postprocess_output(id, out, init.video_quality, cancel);
         }
 
         let session = Arc::new(Session::new()?);
@@ -970,7 +971,7 @@ impl Manager {
                 }
                 out_dir
             };
-            return run_ytdlp_tool(
+            let out = run_ytdlp_tool(
                 &yt,
                 &info.final_url,
                 &init.headers,
@@ -984,7 +985,8 @@ impl Manager {
                     done_bytes.store(got, Relaxed);
                     total_bytes.store(tot, Relaxed);
                 },
-            );
+            )?;
+            return self.postprocess_output(id, out, init.video_quality, cancel);
         }
         if ct_low.contains("mpegurl") || is_hls_url(&info.final_url) {
             let dest_dir = {
@@ -1129,14 +1131,41 @@ impl Manager {
         self.set_state(id, JobState::Merging);
         let final_dest = unique_path(&dest_dir, &final_name);
         std::fs::rename(&part_path, &final_dest).map_err(|e| format!("renomear arquivo: {e}"))?;
-        if self.convert_ts_to_mp4() && final_dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("ts")) {
+        self.postprocess_output(id, final_dest, init.video_quality, cancel)
+    }
+
+    fn postprocess_output(
+        &self,
+        id: &str,
+        out: PathBuf,
+        quality: VideoQuality,
+        cancel: &AtomicBool,
+    ) -> Result<PathBuf, String> {
+        let ext = out
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_video = matches!(
+            ext.as_str(),
+            "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "ts" | "m2ts" | "mts" | "m4v"
+        );
+        if quality == VideoQuality::AudioOnly && is_video {
+            let Some(ff) = find_tool("ffmpeg.exe") else {
+                return Err("extrair MP3 de vídeo direto exige ffmpeg.exe no PATH ou na pasta tools".into());
+            };
+            self.set_state(id, JobState::Merging);
+            return media::extract_audio_mp3(&ff, &out, cancel);
+        }
+        if self.convert_ts_to_mp4() && ext == "ts" {
             if let Some(ff) = find_tool("ffmpeg.exe") {
-                if let Ok(mp4) = media::convert_ts_to_mp4(&ff, &final_dest, cancel) {
+                self.set_state(id, JobState::Merging);
+                if let Ok(mp4) = media::convert_ts_to_mp4(&ff, &out, cancel) {
                     return Ok(mp4);
                 }
             }
         }
-        Ok(final_dest)
+        Ok(out)
     }
 
     pub fn bench_snapshot(&self) -> BenchSnapshot {
