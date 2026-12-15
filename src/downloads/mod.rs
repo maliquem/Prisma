@@ -878,12 +878,15 @@ impl Manager {
                 }
             },
             on_reset: &|| {
-                let mut jobs = self.jobs.lock().unwrap();
-                if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
-                    j.done_blocks.clear();
-                    j.done_bytes = 0;
-                    j.range_ok = false;
+                {
+                    let mut jobs = self.jobs.lock().unwrap();
+                    if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                        j.done_blocks.clear();
+                        j.done_bytes = 0;
+                        j.range_ok = false;
+                    }
                 }
+                self.save();
             },
         };
 

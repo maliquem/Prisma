@@ -733,7 +733,6 @@ pub fn download_to_part(
                                 q.retries[idx] = q.retries[idx].saturating_add(1);
                                 if err.is_throttle() {
                                     q.rate_limited = true;
-                                    q.fallback_single = true;
                                     q.allowed_workers = (q.allowed_workers / 2).max(1);
                                 }
                                 if err.should_switch_single() {
@@ -751,6 +750,9 @@ pub fn download_to_part(
                                         200 * (r as u64 + 1)
                                     }
                                 } else {
+                                    if err.is_throttle() {
+                                        q.fallback_single = true;
+                                    }
                                     if q.fatal.is_none() {
                                         q.fatal = Some(err.msg);
                                     }
@@ -919,14 +921,9 @@ fn stream_handle_to_file(
         if streamed != cl {
             return Err(format!("transferência incompleta ({streamed}/{cl} bytes)"));
         }
-    } else if !truncate_first && expected_total > seek_start && seek_start + streamed < expected_total {
-        return Err(format!("transferência incompleta ({}/{expected_total} bytes)", seek_start + streamed));
     }
-
-    if !truncate_first && seek_start + streamed < expected_total {
-        if let Ok(f) = writer.into_inner() {
-            let _ = f.set_len(seek_start + streamed);
-        }
+    if !truncate_first && expected_total > seek_start && seek_start + streamed < expected_total {
+        return Err(format!("transferência incompleta ({}/{expected_total} bytes)", seek_start + streamed));
     }
     Ok(())
 }
@@ -1552,6 +1549,109 @@ mod tests {
         let err = download_to_part(&session, &[format!("http://127.0.0.1:{port}/game.7z")], &[], &part, 0, false, 128 << 10, 1, &[], &hooks)
             .expect_err("HTML no lugar de .7z precisa ser recusado");
         assert!(err.contains("HTML"));
+        stop.store(true, Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retomada_206_limitada_nao_trunca_arquivo_silenciosamente() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..512 * 1024).map(|i| ((i * 5 + 1) & 0xff) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let p2 = Arc::clone(&payload);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let data = Arc::clone(&p2);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut r = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if r.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let mut range = None;
+                            loop {
+                                let mut h = String::new();
+                                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = h.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        range = Some(v.trim().to_string());
+                                    }
+                                }
+                            }
+                            let total = data.len();
+                            if let Some(rg) = range.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                                if let Some((a, b)) = rg.split_once('-') {
+                                    let s: usize = a.parse().unwrap_or(0);
+                                    if b.is_empty() {
+                                        // Retomada 206 com fatia menor que o restante até EOF não deve concluir truncado.
+                                        let end = (s + 64 * 1024 - 1).min(total - 1);
+                                        let sl = &data[s..=end];
+                                        let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{end}/{total}\r\nConnection: close\r\n\r\n", sl.len()).as_bytes());
+                                        let _ = stream.write_all(sl);
+                                        return;
+                                    }
+                                    if s > 0 {
+                                        let _ = stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                        return;
+                                    }
+                                    let e: usize = b.parse().unwrap_or(total - 1).min(total - 1);
+                                    let sl = &data[s..=e];
+                                    let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nConnection: close\r\n\r\n", sl.len()).as_bytes());
+                                    let _ = stream.write_all(sl);
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("prisma-cap206-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("game.7z.prisma-part");
+        let session = Arc::new(Session::new().unwrap());
+        let cancel = AtomicBool::new(false);
+        let active = AtomicU32::new(0);
+        let done = AtomicU64::new(0);
+        let limiter = RateLimiter::new(0);
+        let hooks = DownloadHooks {
+            cancel: &cancel,
+            active_conns: &active,
+            done_bytes: &done,
+            limiter: &limiter,
+            on_block: &|_, _| {},
+            on_reset: &|| {},
+        };
+
+        let err = download_to_part(
+            &session,
+            &[format!("http://127.0.0.1:{port}/game.7z")],
+            &[],
+            &part,
+            payload.len() as u64,
+            true,
+            128 << 10,
+            2,
+            &vec![0u64; bitmask_words(4)],
+            &hooks,
+        )
+        .expect_err("206 menor que o restante esperado não pode concluir truncado");
+        assert!(err.contains("incompleta"));
+
         stop.store(true, Relaxed);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);

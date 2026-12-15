@@ -333,6 +333,12 @@ pub fn download_hls(
 ) -> Result<PathBuf, String> {
     done_bytes.store(0, Relaxed);
     total_bytes.store(0, Relaxed);
+    if quality == VideoQuality::AudioOnly {
+        if let Some(yt) = find_tool("yt-dlp.exe") {
+            return run_ytdlp_tool(&yt, url, headers, dest_dir, conns, quality, cancel, done_bytes, total_bytes, on_progress);
+        }
+        return Err("áudio separado de HLS exige yt-dlp.exe instalado na aba Downloads".into());
+    }
     let (mut cur_url, _, raw) = fetch_bytes(session, url, headers, MAX_PLAYLIST_BYTES)?;
     let mut text = String::from_utf8_lossy(&raw).into_owned();
     let mut plan = parse_m3u8_with_quality(&cur_url, &text, quality.max_height())?;
