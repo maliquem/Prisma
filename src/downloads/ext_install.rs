@@ -350,8 +350,8 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Empacota entradas sem compressão (Stored) em formato ZIP padrão (`.xpi`).
-fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) -> std::io::Result<()> {
+/// Empacota entradas sem compressão (Stored) em formato ZIP padrão (`.xpi` / plugin).
+pub(crate) fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) -> std::io::Result<()> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for &(name, data) in entries {

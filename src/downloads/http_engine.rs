@@ -231,7 +231,14 @@ impl Session {
 }
 
 fn win_err(ctx: &str) -> String {
-    format!("rede ({ctx}): {}", unsafe { GetLastError().0 })
+    let code = unsafe { GetLastError().0 };
+    match code {
+        12044 => format!("rede ({ctx}): servidor exigiu certificado de cliente ({code})"),
+        12037 | 12038 | 12045 | 12175 => {
+            format!("rede ({ctx}): falha na verificação do certificado SSL/proxy ({code})")
+        }
+        _ => format!("rede ({ctx}): {code}"),
+    }
 }
 
 pub struct RespHeaders {

@@ -1,7 +1,7 @@
 //! Suporte a vídeo e streaming: parser/downloader paralelo de HLS (`.m3u8`) em Rust
 //! e runner oculto sob demanda para `yt-dlp` / `ffmpeg` (YouTube e players protegidos).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use windows::core::w;
+use windows::Win32::Security::Cryptography::{
+    CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW, CERT_CONTEXT,
+};
 
 use crate::backup::http::RateLimiter;
 use crate::downloads::http_engine::{
@@ -696,6 +700,7 @@ pub fn run_ytdlp_tool(
     } else if let Some(deno) = find_tool("deno.exe") {
         cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
     }
+    configure_ytdlp_windows_ca(&mut cmd);
     // No YouTube, repassar User-Agent/Cookie do navegador quebra os clientes internos do yt-dlp.
     if !is_youtube_url(url) {
         for (k, v) in headers {
@@ -1010,4 +1015,123 @@ mod tests {
         assert!(!mp4.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn exporta_certificados_windows_e_plugin_ytdlp() {
+        let dir = std::env::temp_dir().join(format!("prisma-ca-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (pem, plug_dir) = ensure_windows_ca_bundle_at(&dir).expect("exporta CA store");
+        let pem_txt = std::fs::read_to_string(&pem).unwrap();
+        assert!(pem_txt.contains("-----BEGIN CERTIFICATE-----"));
+        assert!(pem_txt.contains("-----END CERTIFICATE-----"));
+        assert!(plug_dir.join("prisma-winca.zip").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+const YTDLP_WINCA_PLUGIN_PY: &str = r#"import os
+import ssl
+
+_pem_path = os.environ.get("PRISMA_CA_BUNDLE")
+if _pem_path and os.path.isfile(_pem_path):
+    _orig_load = ssl.SSLContext.load_verify_locations
+    _orig_default = ssl.SSLContext.load_default_certs
+
+    def _prisma_load(self, cafile=None, capath=None, cadata=None):
+        res = _orig_load(self, cafile=cafile, capath=capath, cadata=cadata)
+        if cafile and os.path.abspath(cafile) != os.path.abspath(_pem_path):
+            try:
+                _orig_load(self, cafile=_pem_path)
+            except Exception:
+                pass
+        return res
+
+    def _prisma_default(self, purpose=ssl.Purpose.SERVER_AUTH):
+        res = _orig_default(self, purpose=purpose)
+        try:
+            _orig_load(self, cafile=_pem_path)
+        except Exception:
+            pass
+        return res
+
+    ssl.SSLContext.load_verify_locations = _prisma_load
+    ssl.SSLContext.load_default_certs = _prisma_default
+
+    try:
+        import urllib3.util.ssl_ as _u3ssl
+        _orig_ctx = _u3ssl.create_urllib3_context
+
+        def _prisma_u3_ctx(*args, **kwargs):
+            ctx = _orig_ctx(*args, **kwargs)
+            ctx.load_verify_locations(cafile=_pem_path)
+            return ctx
+
+        _u3ssl.create_urllib3_context = _prisma_u3_ctx
+    except Exception:
+        pass
+"#;
+
+fn configure_ytdlp_windows_ca(cmd: &mut Command) {
+    if let Some((pem, plug_dir)) = ensure_windows_ca_bundle_at(&tools_dir()) {
+        cmd.args(["--plugin-dirs", "default", "--plugin-dirs"])
+            .arg(&plug_dir)
+            .env("PRISMA_CA_BUNDLE", &pem)
+            .env("NODE_EXTRA_CA_CERTS", &pem);
+    }
+}
+
+/// Exporta CAs confiáveis do Windows (`ROOT` e `CA`) para PEM e empacota o plugin do `yt-dlp`.
+pub fn ensure_windows_ca_bundle_at(base_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut pem = String::new();
+    for store_name in [w!("ROOT"), w!("CA")] {
+        let Ok(store) = (unsafe { CertOpenSystemStoreW(None, store_name) }) else {
+            continue;
+        };
+        let mut ctx: *mut CERT_CONTEXT = std::ptr::null_mut();
+        loop {
+            ctx = unsafe {
+                CertEnumCertificatesInStore(store, if ctx.is_null() { None } else { Some(ctx as *const _) })
+            };
+            if ctx.is_null() {
+                break;
+            }
+            let der = unsafe {
+                let c = &*ctx;
+                if c.pbCertEncoded.is_null() || c.cbCertEncoded == 0 {
+                    continue;
+                }
+                std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize)
+            };
+            if seen.insert(der.to_vec()) {
+                let encoded = crate::sys::quick::b64(der);
+                pem.push_str("-----BEGIN CERTIFICATE-----\n");
+                for chunk in encoded.as_bytes().chunks(64) {
+                    if let Ok(line) = std::str::from_utf8(chunk) {
+                        pem.push_str(line);
+                        pem.push('\n');
+                    }
+                }
+                pem.push_str("-----END CERTIFICATE-----\n");
+            }
+        }
+        unsafe {
+            let _ = CertCloseStore(Some(store), 0);
+        }
+    }
+    if pem.is_empty() {
+        return None;
+    }
+
+    let pem_path = base_dir.join("windows-ca-bundle.pem");
+    let plug_dir = base_dir.join("ytdlp-plugins");
+    std::fs::create_dir_all(&plug_dir).ok()?;
+    std::fs::write(&pem_path, pem).ok()?;
+    let zip_path = plug_dir.join("prisma-winca.zip");
+    crate::downloads::ext_install::write_stored_zip(
+        &zip_path,
+        &[("yt_dlp_plugins/extractor/prisma_winca.py", YTDLP_WINCA_PLUGIN_PY.as_bytes())],
+    )
+    .ok()?;
+    Some((pem_path, plug_dir))
 }
