@@ -340,6 +340,7 @@ fn open_request(
 }
 
 /// Faz uma requisição seguindo redirecionamentos manualmente para registrar a URL final.
+/// Remove `Cookie` e `Authorization` se o redirecionamento cruzar para outro host.
 fn send_follow(
     session: &Session,
     verb: &str,
@@ -347,9 +348,24 @@ fn send_follow(
     extra: &[(String, String)],
     range: Option<(u64, u64)>,
 ) -> Result<(String, Handle, Handle, RespHeaders), String> {
+    let origin_host = parse_url(url).map(|p| p.host.to_ascii_lowercase()).unwrap_or_default();
     let mut cur = url.to_string();
-    let hdrs_str = format_headers(extra, range);
     for _ in 0..=MAX_REDIRECTS {
+        let same_host = parse_url(&cur)
+            .map(|p| p.host.eq_ignore_ascii_case(&origin_host))
+            .unwrap_or(false);
+        let filtered: Vec<(String, String)>;
+        let hdrs_slice = if same_host {
+            extra
+        } else {
+            filtered = extra
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("authorization"))
+                .cloned()
+                .collect();
+            &filtered
+        };
+        let hdrs_str = format_headers(hdrs_slice, range);
         let (req, conn, _dummy, hdrs) = open_request(session, verb, &cur, &hdrs_str, false)?;
         if matches!(hdrs.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = hdrs.get("location") {
@@ -698,29 +714,34 @@ fn fetch_block_into_file(
     }
     file.seek(SeekFrom::Start(start)).map_err(|e| format!("seek: {e}"))?;
     let mut written = 0u64;
-    while written < expected {
-        if hooks.cancel.load(Relaxed) {
-            return Err("pausado".into());
+    let res = (|| -> Result<(), String> {
+        while written < expected {
+            if hooks.cancel.load(Relaxed) {
+                return Err("pausado".into());
+            }
+            let want = (expected - written).min(buf.len() as u64) as usize;
+            let mut got = 0u32;
+            unsafe { WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, want as u32, &mut got) }
+                .map_err(|_| win_err("read"))?;
+            if got == 0 {
+                break;
+            }
+            if !hooks.limiter.acquire(got as u64, Some(hooks.cancel)) {
+                return Err("pausado".into());
+            }
+            file.write_all(&buf[..got as usize]).map_err(|e| format!("gravar: {e}"))?;
+            written += got as u64;
+            hooks.done_bytes.fetch_add(got as u64, Relaxed);
         }
-        let want = (expected - written).min(buf.len() as u64) as usize;
-        let mut got = 0u32;
-        unsafe { WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, want as u32, &mut got) }
-            .map_err(|_| win_err("read"))?;
-        if got == 0 {
-            break;
+        if written != expected {
+            return Err(format!("bloco incompleto ({written}/{expected})"));
         }
-        if !hooks.limiter.acquire(got as u64, Some(hooks.cancel)) {
-            return Err("pausado".into());
-        }
-        file.write_all(&buf[..got as usize]).map_err(|e| format!("gravar: {e}"))?;
-        written += got as u64;
-        hooks.done_bytes.fetch_add(got as u64, Relaxed);
-    }
-    if written != expected {
+        Ok(())
+    })();
+    if res.is_err() && written > 0 {
         hooks.done_bytes.fetch_sub(written, Relaxed);
-        return Err(format!("bloco incompleto ({written}/{expected})"));
     }
-    Ok(())
+    res
 }
 
 fn download_single_stream(

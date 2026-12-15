@@ -1,8 +1,18 @@
 const DEFAULT_PORT = 17890;
 const MAX_MEDIA_PER_TAB = 25;
 
-// Mapa em memória por aba (também persistido em session storage quando disponível).
-const mediaByTab = new Map();
+// Armazenado em `chrome.storage.session` (sobrevive à suspensão do service worker MV3).
+async function getTabMedia(tabId) {
+  const key = `tabMedia:${tabId}`;
+  const res = await chrome.storage.session.get({ [key]: [] });
+  return res[key] || [];
+}
+
+async function setTabMedia(tabId, list) {
+  const key = `tabMedia:${tabId}`;
+  await chrome.storage.session.set({ [key]: list });
+  updateBadge(tabId, list.length);
+}
 
 async function getConfig() {
   const res = await chrome.storage.local.get({
@@ -85,20 +95,23 @@ function classifyMedia(url, headers) {
   if (!kind) return null;
 
   const rawName = lowerUrl.split("/").pop() || "midia";
+  let decodedName = rawName;
+  try {
+    decodedName = decodeURIComponent(rawName);
+  } catch {}
   return {
     url,
     kind,
     contentType,
     size: contentLength,
-    filename: decodeURIComponent(rawName.slice(0, 90)),
+    filename: decodedName.slice(0, 90),
     ts: Date.now(),
   };
 }
 
-function updateBadge(tabId) {
+function updateBadge(tabId, count) {
   if (tabId < 0) return;
-  const list = mediaByTab.get(tabId) || [];
-  const text = list.length > 0 ? String(list.length) : "";
+  const text = count > 0 ? String(count) : "";
   chrome.action.setBadgeText({ tabId, text }).catch(() => {});
   if (text) {
     chrome.action.setBadgeBackgroundColor({ tabId, color: "#2b7de9" }).catch(() => {});
@@ -106,18 +119,17 @@ function updateBadge(tabId) {
 }
 
 chrome.webRequest.onHeadersReceived.addListener(
-  (details) => {
+  async (details) => {
     if (details.tabId < 0 || !details.url.startsWith("http")) return;
     const item = classifyMedia(details.url, details.responseHeaders);
     if (!item) return;
 
     item.referer = details.initiator || "";
-    const list = mediaByTab.get(details.tabId) || [];
+    const list = await getTabMedia(details.tabId);
     if (!list.some((x) => x.url === item.url)) {
       list.unshift(item);
       if (list.length > MAX_MEDIA_PER_TAB) list.pop();
-      mediaByTab.set(details.tabId, list);
-      updateBadge(details.tabId);
+      await setTabMedia(details.tabId, list);
     }
   },
   { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other"] },
@@ -125,13 +137,13 @@ chrome.webRequest.onHeadersReceived.addListener(
 );
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  mediaByTab.delete(tabId);
+  chrome.storage.session.remove(`tabMedia:${tabId}`).catch(() => {});
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
-    mediaByTab.delete(tabId);
-    updateBadge(tabId);
+    chrome.storage.session.remove(`tabMedia:${tabId}`).catch(() => {});
+    updateBadge(tabId, 0);
   }
 });
 
@@ -189,8 +201,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "get_tab_media") {
-    sendResponse({ items: mediaByTab.get(msg.tabId) || [] });
-    return false;
+    getTabMedia(msg.tabId)
+      .then((items) => sendResponse({ items }))
+      .catch(() => sendResponse({ items: [] }));
+    return true;
   }
   if (msg.type === "enqueue") {
     sendToPrisma(msg.payload)

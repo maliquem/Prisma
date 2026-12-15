@@ -5564,3 +5564,30 @@ Pasta	Folder
 Pausar	Pause
 Retomar	Resume
 Tentar	Retry
+
+CPU Sets	CPU Sets
+Guia das opções	Options guide
+Como cada ajuste do Limitador 2.0 funciona na prática e quando usar cada modo.	How each Limiter 2.0 setting works in practice and when to use each mode.
+Padrão: Front-Edge	Default: Front-Edge
+Injeção / Driver	Injection / Driver
+Anti-cheat OK	Anti-cheat safe
+FLIP_DISCARD	FLIP_DISCARD
+Limitador & Limitando	Limiter & Limiting
+Demais opções da barra	Other bar options
+Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR do Windows controlam o HDR ao abrir. Perfil DLSS escolhe o preset do driver NVIDIA (K/L/M) em jogos com nvngx_dlss.dll.	Power switches the plan while the game runs (and restores on exit). Auto HDR and Windows HDR control HDR at launch. DLSS Profile picks the NVIDIA driver preset (K/L/M) for games with nvngx_dlss.dll.
+• Front-Edge (padrão sem VRR): sincroniza antes do Present() na grade da tela — melhor ritmo em TVs/monitores sem VRR.	• Front-Edge (default without VRR): syncs before Present() on the display grid — best pacing on non-VRR TVs/monitors.
+• Async (VRR): espera após o Present() para menor latência; indicado apenas com G-Sync/FreeSync ligado.	• Async (VRR): waits after Present() for lower latency; only recommended with G-Sync/FreeSync enabled.
+• Reflex: delega o ritmo ao NVIDIA Reflex (GPU NVIDIA e automático no Guarda FG).	• Reflex: delegates pacing to NVIDIA Reflex (NVIDIA GPUs and automatic with FG Guard).
+• Latent Sync: empurra o tearing para fora da tela; exige janela sem borda e Upgrade Swapchain.	• Latent Sync: pushes tearing off-screen; requires borderless window and Swapchain upgrade.
+• Automático mira logo abaixo dos Hz da tela; Dinâmico ajusta o teto conforme a GPU (piso ≥ 60 FPS em 100+ Hz).	• Auto targets just below display Hz; Dynamic adjusts the cap with GPU load (≥ 60 FPS floor on 100+ Hz).
+• Injeção muda o limite na hora; se houver anti-cheat ou falha, grava no driver para a próxima abertura.	• Injection changes the cap live; if blocked or anti-cheat is present, saves to driver for next launch.
+• Limitando · FPS real: com Frame Generation ativo, limita os quadros reais antes da geração.	• Limiting · Real FPS: with Frame Generation active, caps real rendered frames before generation.
+• Converte a fila de quadros para Flip Model moderno (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).	• Upgrades the swapchain to modern Flip Model (FLIP_DISCARD + ALLOW_TEARING + Waitable Object).
+• Reduz latência de fila, evita quedas de iFlip em janela/sem bordas e habilita o Latent Sync.	• Reduces queue latency, avoids iFlip drops in windowed/borderless mode, and enables Latent Sync.
+• Bloqueado automaticamente em jogos com anti-cheat.	• Automatically blocked in games with anti-cheat.
+• Aplica preferência suave do Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) ou CCD 0 / V-Cache (Ryzen).	• Applies a soft Windows preference (SetProcessDefaultCpuSets) for P-cores (hybrid Intel) or CCD 0 / V-Cache (Ryzen).
+• Não trava afinidade rígida nem injeta DLL — 100% seguro com anti-cheat.	• Does not lock hard affinity or inject a DLL — 100% safe with anti-cheat.
+• Em processadores com núcleos uniformes, permanece no padrão do Windows.	• On CPUs with uniform cores, stays on Windows default.
+Carregue em chrome://extensions (Modo desenvolvedor): {}	Load at chrome://extensions (Developer mode): {}
+Pasta não encontrada: {}	Folder not found: {}
+Token da extensão copiado para a área de transferência.	Extension token copied to clipboard.

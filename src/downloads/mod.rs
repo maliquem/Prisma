@@ -6,7 +6,7 @@ pub mod http_engine;
 pub mod media;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -139,8 +139,10 @@ struct LiveControl {
 }
 
 pub struct Manager {
+    root: PathBuf,
     jobs: Mutex<Vec<Job>>,
     live: Mutex<HashMap<String, LiveControl>>,
+    save_lock: Mutex<()>,
     bridge: Mutex<Option<Bridge>>,
     bench: Mutex<BenchSnapshot>,
     tool_install: Mutex<ToolInstallSnapshot>,
@@ -174,12 +176,18 @@ fn dir_root() -> PathBuf {
     crate::config::data_dir().join("downloads")
 }
 
-fn store_path() -> PathBuf {
-    dir_root().join("jobs.json")
-}
-
-fn token_path() -> PathBuf {
-    dir_root().join("token.txt")
+fn load_or_create_token_at(root: &Path) -> String {
+    let p = root.join("token.txt");
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        let t = raw.trim();
+        if t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return t.to_string();
+        }
+    }
+    let tok = gen_token();
+    let _ = std::fs::create_dir_all(root);
+    let _ = std::fs::write(&p, &tok);
+    tok
 }
 
 fn system_downloads_dir() -> PathBuf {
@@ -212,27 +220,17 @@ fn gen_token() -> String {
     s
 }
 
-fn load_or_create_token() -> String {
-    let p = token_path();
-    if let Ok(raw) = std::fs::read_to_string(&p) {
-        let t = raw.trim();
-        if t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return t.to_string();
-        }
-    }
-    let tok = gen_token();
-    let _ = std::fs::create_dir_all(dir_root());
-    let _ = std::fs::write(&p, &tok);
-    tok
-}
-
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 impl Manager {
     fn load() -> Self {
-        let mut store: PersistedStore = std::fs::read_to_string(store_path())
+        Self::load_at(dir_root())
+    }
+
+    fn load_at(root: PathBuf) -> Self {
+        let mut store: PersistedStore = std::fs::read_to_string(root.join("jobs.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
@@ -249,11 +247,13 @@ impl Manager {
         let default_dir = store.default_dir.filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(system_downloads_dir);
         let default_conns = store.default_conns.unwrap_or(8).clamp(1, MAX_CONNS);
         let limiter = Arc::new(RateLimiter::new((store.limit_mb_s.unwrap_or(0) as u64) << 20));
-        let token = load_or_create_token();
+        let token = load_or_create_token_at(&root);
 
         Self {
+            root,
             jobs: Mutex::new(store.jobs),
             live: Mutex::new(HashMap::new()),
+            save_lock: Mutex::new(()),
             bridge: Mutex::new(None),
             bench: Mutex::new(BenchSnapshot::default()),
             tool_install: Mutex::new(ToolInstallSnapshot::default()),
@@ -280,16 +280,17 @@ impl Manager {
     }
 
     fn save(&self) {
+        let _guard = self.save_lock.lock().unwrap();
         let store = PersistedStore {
             jobs: self.jobs.lock().unwrap().clone(),
             default_dir: Some(self.default_dir.lock().unwrap().clone()),
             default_conns: Some(self.default_conns.load(Relaxed)),
             limit_mb_s: Some(self.limiter.mb_s()),
         };
-        let _ = std::fs::create_dir_all(dir_root());
+        let _ = std::fs::create_dir_all(&self.root);
         if let Ok(json) = serde_json::to_string_pretty(&store) {
-            let p = store_path();
-            let tmp = dir_root().join("jobs.json.tmp");
+            let p = self.root.join("jobs.json");
+            let tmp = self.root.join("jobs.json.tmp");
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(&tmp, &p);
             }
@@ -377,12 +378,12 @@ impl Manager {
         self.bump();
     }
 
-    pub fn enqueue(&self, url: String, mirrors: Vec<String>, dir: Option<PathBuf>) -> Result<String, String> {
+    pub fn enqueue(self: &Arc<Self>, url: String, mirrors: Vec<String>, dir: Option<PathBuf>) -> Result<String, String> {
         self.enqueue_ex(url, mirrors, Vec::new(), None, dir, false)
     }
 
     pub fn enqueue_ex(
-        &self,
+        self: &Arc<Self>,
         url: String,
         mirrors: Vec<String>,
         headers: Vec<(String, String)>,
@@ -461,7 +462,7 @@ impl Manager {
         }
     }
 
-    pub fn resume(&self, id: &str) {
+    pub fn resume(self: &Arc<Self>, id: &str) {
         let should = {
             let mut jobs = self.jobs.lock().unwrap();
             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
@@ -485,20 +486,26 @@ impl Manager {
     }
 
     pub fn remove(&self, id: &str, delete_files: bool) {
-        self.pause(id);
+        let was_live = if let Some(ctl) = self.live.lock().unwrap().get(id) {
+            ctl.cancel.store(true, Relaxed);
+            true
+        } else {
+            false
+        };
         let removed = {
             let mut jobs = self.jobs.lock().unwrap();
             let pos = jobs.iter().position(|j| j.id == id);
             pos.map(|i| jobs.remove(i))
         };
         if let Some(j) = removed {
-            if delete_files {
-                let _ = std::fs::remove_file(&j.part_path);
-                if j.state == JobState::Done {
+            // Se ainda há workers rodando, `run_job` remove `part_path` após fechar os handles.
+            if !was_live {
+                if delete_files || j.state != JobState::Done {
+                    let _ = std::fs::remove_file(&j.part_path);
+                }
+                if delete_files && j.state == JobState::Done {
                     let _ = std::fs::remove_file(&j.final_path);
                 }
-            } else if j.state != JobState::Done {
-                let _ = std::fs::remove_file(&j.part_path);
             }
             self.save();
             self.bump();
@@ -511,9 +518,9 @@ impl Manager {
         self.bump();
     }
 
-    fn spawn_worker(&self, id: &str) {
+    fn spawn_worker(self: &Arc<Self>, id: &str) {
         let id = id.to_string();
-        let mgr = Arc::clone(manager());
+        let mgr = Arc::clone(self);
         std::thread::spawn(move || mgr.run_job(&id));
     }
 
@@ -585,13 +592,16 @@ impl Manager {
         let _ = monitor.join();
         self.live.lock().unwrap().remove(id);
 
+        let mut still_present = false;
+        let mut part_to_clean = None;
         {
             let mut jobs = self.jobs.lock().unwrap();
             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                still_present = true;
                 j.active_conns = 0;
                 j.speed_bps = 0.0;
                 j.eta_secs = None;
-                match result {
+                match &result {
                     Ok(final_path) => {
                         j.state = JobState::Done;
                         j.final_path = final_path.clone();
@@ -613,9 +623,19 @@ impl Manager {
                     }
                     Err(e) => {
                         j.state = JobState::Failed;
-                        j.error = Some(e);
+                        j.error = Some(e.clone());
                     }
                 }
+            } else {
+                part_to_clean = Some(job_init.part_path.clone());
+            }
+        }
+        if !still_present {
+            if let Some(p) = part_to_clean {
+                let _ = std::fs::remove_file(p);
+            }
+            if let Ok(final_path) = result {
+                let _ = std::fs::remove_file(final_path);
             }
         }
         self.save();
@@ -683,12 +703,45 @@ impl Manager {
         }
 
         // HTTP: se ainda não consultou (ou ainda não tem tamanho), faz probe.
+        if cancel.load(Relaxed) {
+            return Err("pausado".into());
+        }
         self.set_state(id, JobState::Probing);
         let mut urls = Vec::with_capacity(1 + init.mirrors.len());
         let info = probe(&session, &init.url, &init.headers)?;
+        if cancel.load(Relaxed) {
+            return Err("pausado".into());
+        }
 
-        // Se o MIME indicar playlist HLS disfarçada, desvia para o motor HLS.
+        // Se o MIME indicar playlist HLS ou DASH disfarçada, desvia para o motor correspondente.
         let ct_low = info.content_type.to_ascii_lowercase();
+        let path_low = info.final_url.split('?').next().unwrap_or("").to_ascii_lowercase();
+        if ct_low.contains("dash+xml") || path_low.ends_with(".mpd") {
+            let Some(yt) = find_tool("yt-dlp.exe") else {
+                return Err("stream DASH (.mpd): instale yt-dlp.exe na aba Downloads".into());
+            };
+            {
+                let mut jobs = self.jobs.lock().unwrap();
+                if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                    j.kind = JobKind::YtDlp;
+                    j.state = JobState::Downloading;
+                }
+            }
+            return run_ytdlp_tool(
+                &yt,
+                &info.final_url,
+                &init.headers,
+                &init.dest_dir,
+                init.connections,
+                cancel,
+                done_bytes,
+                total_bytes,
+                &|got, tot| {
+                    done_bytes.store(got, Relaxed);
+                    total_bytes.store(tot, Relaxed);
+                },
+            );
+        }
         if ct_low.contains("mpegurl") || is_hls_url(&info.final_url) {
             {
                 let mut jobs = self.jobs.lock().unwrap();
@@ -718,6 +771,9 @@ impl Manager {
 
         urls.push(info.final_url.clone());
         for m in &init.mirrors {
+            if cancel.load(Relaxed) {
+                return Err("pausado".into());
+            }
             if let Ok(mi) = probe(&session, m, &init.headers) {
                 if mi.total_bytes == info.total_bytes && mi.range_ok {
                     urls.push(mi.final_url);
@@ -885,15 +941,130 @@ impl Manager {
                 std::fs::rename(&part, &dst).map_err(|e| format!("instalar yt-dlp.exe: {e}"))?;
                 Ok(())
             })();
-            {
-                let mut t = mgr.tool_install.lock().unwrap();
-                t.running = false;
-                match res {
-                    Ok(()) => t.done = true,
-                    Err(e) => t.error = Some(e),
-                }
+            let mut t = mgr.tool_install.lock().unwrap();
+            t.running = false;
+            match res {
+                Ok(()) => t.done = true,
+                Err(e) => t.error = Some(e),
             }
+            drop(t);
             mgr.bump();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn manager_ciclo_pausa_retoma_remove_e_persiste() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..512 * 1024).map(|i| (i & 0xff) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let p2 = Arc::clone(&payload);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let data = Arc::clone(&p2);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut r = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if r.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let method = line.split_whitespace().next().unwrap_or("GET").to_string();
+                            let mut range = None;
+                            loop {
+                                let mut h = String::new();
+                                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = h.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        range = Some(v.trim().to_string());
+                                    }
+                                }
+                            }
+                            let total = data.len();
+                            if method == "HEAD" {
+                                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").as_bytes());
+                                return;
+                            }
+                            if let Some(rg) = range.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                                if let Some((a, b)) = rg.split_once('-') {
+                                    let s: usize = a.parse().unwrap_or(0);
+                                    let e: usize = b.parse().unwrap_or(total - 1).min(total - 1);
+                                    let sl = &data[s..=e];
+                                    let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nConnection: close\r\n\r\n", sl.len()).as_bytes());
+                                    for ch in sl.chunks(16 << 10) {
+                                        std::thread::sleep(Duration::from_millis(6));
+                                        if stream.write_all(ch).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n").as_bytes());
+                            let _ = stream.write_all(&data);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("prisma-mgr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("out");
+        let mgr = Arc::new(Manager::load_at(root.join("state")));
+        mgr.set_default_conns(4);
+
+        // 1) Enfileira, pausa e remove verificando limpeza de `.prisma-part` sem erro de handle aberto.
+        let id1 = mgr.enqueue(format!("http://127.0.0.1:{port}/a.bin"), vec![], Some(dest.clone())).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        mgr.remove(&id1, true);
+        let t_clean = Instant::now();
+        while t_clean.elapsed() < Duration::from_secs(3) {
+            let has_part = std::fs::read_dir(&dest)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".prisma-part"));
+            if !has_part && mgr.snapshot().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(mgr.snapshot().is_empty());
+
+        // 2) Enfileira outro, aguarda conclusão e confere persistência em `jobs.json`.
+        let id2 = mgr.enqueue(format!("http://127.0.0.1:{port}/b.bin"), vec![], Some(dest.clone())).unwrap();
+        let t_done = Instant::now();
+        while t_done.elapsed() < Duration::from_secs(5) {
+            if mgr.snapshot().iter().any(|j| j.id == id2 && j.state == JobState::Done) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let reloaded = Manager::load_at(root.join("state"));
+        let j2 = reloaded.snapshot().into_iter().find(|j| j.id == id2).expect("job persistido");
+        assert_eq!(j2.state, JobState::Done);
+        assert_eq!(std::fs::read(&j2.final_path).unwrap(), *payload);
+
+        stop.store(true, Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -285,9 +285,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let bh = Ui::banner_h(w, "Benchmark indisponível", err);
         ui.banner(rect(x, y, w, bh), "Benchmark indisponível", err, WARN);
         y += bh + 8.0;
-    } else if let Some((ok, ref msg)) = app.dl.notice {
-        let bh = Ui::banner_h(w, "", msg);
-        ui.banner(rect(x, y, w, bh), "", msg, if ok { ACCENT } else { WARN });
+    }
+    if let Some((ok, ref msg)) = app.dl.notice {
+        let msg_tr = crate::i18n::tr(msg).into_owned();
+        let bh = Ui::banner_h(w, "", &msg_tr);
+        ui.banner(rect(x, y, w, bh), "", &msg_tr, if ok { ACCENT } else { WARN });
         y += bh + 8.0;
     } else if let Some(ref err) = app.dl.tool_install.error {
         let bh = Ui::banner_h(w, "Falha ao instalar yt-dlp", err);
@@ -388,11 +390,12 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
         JobState::Downloading | JobState::Merging => ACCENT,
         _ => TEXT2,
     };
-    let sw = (measure_raw(job.state.label(), 11.5, Weight::Semibold) + 18.0).max(66.0);
+    let st_tr = crate::i18n::tr(job.state.label());
+    let sw = (measure_raw(&st_tr, 11.5, Weight::Semibold) + 18.0).max(66.0);
     let name_x = ix + kw + 8.0;
     let name_w = (info_w - kw - sw - 16.0).max(60.0);
     ui.c.text_fit_raw(rect(name_x, r.y + 10.0, name_w, 20.0), &job.filename, 13.5, TEXT, Align::Left, Weight::Semibold);
-    ui.badge(name_x + name_w + 8.0, r.y + 10.0, 20.0, job.state.label(), state_col);
+    ui.badge_raw(name_x + name_w + 8.0, r.y + 10.0, 20.0, &st_tr, state_col);
 
     // Linha inferior: barra de progresso + métricas ou erro.
     let frac = if job.state == JobState::Done {
@@ -443,13 +446,8 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
         downloads::manager().remove(&job.id, false);
         app.dl.refresh(true);
     }
-    let open_target = if job.state == JobState::Done && job.final_path.exists() {
-        &job.final_path
-    } else {
-        &job.dest_dir
-    };
     if ui.button_ex(&format!("dl-open-{}", job.id), rect(rx - del_w - folder_w - 6.0, by, folder_w, 30.0), "Pasta", false, !app.dl.test) {
-        let _ = crate::sys::quick::open_as_user(&open_target.to_string_lossy());
+        let _ = crate::sys::quick::open_as_user(&job.dest_dir.to_string_lossy());
     }
     if job.state.is_active() {
         if ui.button_ex(&format!("dl-pause-{}", job.id), rect(rx - del_w - folder_w - act_w - 12.0, by, act_w, 30.0), "Pausar", false, !app.dl.test) {

@@ -110,7 +110,15 @@ function renderMedia(items, tabUrl) {
     btn.onclick = async () => {
       btn.disabled = true;
       chrome.runtime.sendMessage(
-        { type: "enqueue", payload: { url: it.url, filename: it.filename, referer: it.referer || tabUrl } },
+        {
+          type: "enqueue",
+          payload: {
+            url: it.url,
+            filename: it.filename,
+            referer: it.referer || tabUrl,
+            kind: it.kind === "DASH" ? "page" : undefined,
+          },
+        },
         (res) => {
           btn.disabled = false;
           if (res?.ok) {

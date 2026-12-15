@@ -208,6 +208,8 @@ pub fn download_hls(
     limiter: &RateLimiter,
     on_progress: &(dyn Fn(u64, u64) + Sync),
 ) -> Result<PathBuf, String> {
+    done_bytes.store(0, Relaxed);
+    total_bytes.store(0, Relaxed);
     let (mut cur_url, _, raw) = fetch_bytes(session, url, headers, MAX_PLAYLIST_BYTES)?;
     let mut text = String::from_utf8_lossy(&raw).into_owned();
     let mut plan = parse_m3u8(&cur_url, &text)?;
@@ -391,6 +393,15 @@ pub fn download_hls(
     Ok(final_path)
 }
 
+fn kill_process_tree(pid: u32) {
+    let _ = Command::new("taskkill")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn remux_url_with_ffmpeg(
     ff: &Path,
     url: &str,
@@ -403,14 +414,22 @@ fn remux_url_with_ffmpeg(
     if !headers.is_empty() {
         let mut h = String::new();
         for (k, v) in headers {
-            h.push_str(&format!("{k}: {v}\r\n"));
+            let kc = k.replace(['\r', '\n'], "");
+            let vc = v.replace(['\r', '\n'], "");
+            if !kc.is_empty() && !vc.is_empty() {
+                h.push_str(&format!("{kc}: {vc}\r\n"));
+            }
         }
-        cmd.args(["-headers", &h]);
+        if !h.is_empty() {
+            cmd.args(["-headers", &h]);
+        }
     }
     cmd.args(["-i", url, "-c", "copy", "-movflags", "+faststart"]).arg(out);
     let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+    let pid = child.id();
     loop {
         if cancel.load(Relaxed) {
+            kill_process_tree(pid);
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(out);
@@ -441,6 +460,8 @@ pub fn run_ytdlp_tool(
     total_bytes: &AtomicU64,
     on_progress: &(dyn Fn(u64, u64) + Sync),
 ) -> Result<PathBuf, String> {
+    done_bytes.store(0, Relaxed);
+    total_bytes.store(0, Relaxed);
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("criar pasta: {e}"))?;
     let mut cmd = Command::new(yt);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -462,16 +483,34 @@ pub fn run_ytdlp_tool(
         }
     }
     for (k, v) in headers {
-        if !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("content-length") {
-            cmd.arg("--add-header").arg(format!("{k}:{v}"));
+        let kc = k.replace(['\r', '\n'], "");
+        let vc = v.replace(['\r', '\n'], "");
+        if !kc.is_empty() && !vc.is_empty() && !kc.eq_ignore_ascii_case("host") && !kc.eq_ignore_ascii_case("content-length") {
+            cmd.arg("--add-header").arg(format!("{kc}:{vc}"));
         }
     }
     cmd.args(["--print", "after_move:PRISMA_OUT:%(filepath)s", url]);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("iniciar yt-dlp: {e}"))?;
+    let pid = child.id();
     let stdout = child.stdout.take().ok_or("stdout indisponível")?;
     let stderr = child.stderr.take();
+
+    let watch_done = Arc::new(AtomicBool::new(false));
+    let watch_done2 = Arc::clone(&watch_done);
+    // Monitora `cancel` em paralelo para encerrar yt-dlp + ffmpeg mesmo se stdout estiver bloqueado.
+    let cancel_ptr = cancel as *const AtomicBool as usize;
+    let watch = std::thread::spawn(move || {
+        let cancel_ref = unsafe { &*(cancel_ptr as *const AtomicBool) };
+        while !watch_done2.load(Relaxed) {
+            if cancel_ref.load(Relaxed) {
+                kill_process_tree(pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
 
     let err_tail = Arc::new(Mutex::new(String::new()));
     let err_tail2 = Arc::clone(&err_tail);
@@ -490,9 +529,9 @@ pub fn run_ytdlp_tool(
     let reader = BufReader::new(stdout);
     for line in reader.lines().map_while(Result::ok) {
         if cancel.load(Relaxed) {
+            kill_process_tree(pid);
             let _ = child.kill();
-            let _ = child.wait();
-            return Err("pausado".into());
+            break;
         }
         if let Some(p) = line.strip_prefix("PRISMA_OUT:") {
             let p = p.trim();
@@ -511,7 +550,10 @@ pub fn run_ytdlp_tool(
         }
     }
 
-    let status = child.wait().map_err(|e| format!("yt-dlp: {e}"))?;
+    let wait_res = child.wait();
+    watch_done.store(true, Relaxed);
+    let _ = watch.join();
+    let status = wait_res.map_err(|e| format!("yt-dlp: {e}"))?;
     if let Some(t) = err_thr {
         let _ = t.join();
     }
@@ -612,5 +654,91 @@ mod tests {
         assert_eq!(tot, 100 * 1024 * 1024);
         assert!(looks_like_video_page("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
         assert!(!looks_like_video_page("https://cdn.ex/video.m3u8"));
+    }
+
+    #[test]
+    fn download_hls_monta_segmentos_em_ordem_e_zera_contador_na_retomada() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let segs: Vec<Vec<u8>> = (0..4).map(|i| vec![0x47u8 + i; 32 * 1024]).collect();
+        let expected: Vec<u8> = segs.iter().flatten().copied().collect();
+        let segs_arc = Arc::new(segs);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let segs = Arc::clone(&segs_arc);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut r = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if r.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let path = line.split_whitespace().nth(1).unwrap_or("/");
+                            let body: Vec<u8> = if path == "/master.m3u8" {
+                                b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nmedia.m3u8\n".to_vec()
+                            } else if path == "/media.m3u8" {
+                                b"#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXTINF:2.0,\nseg2.ts\n#EXTINF:2.0,\nseg3.ts\n".to_vec()
+                            } else if let Some(idx) = path.strip_prefix("/seg").and_then(|s| s.strip_suffix(".ts")).and_then(|n| n.parse::<usize>().ok()) {
+                                if idx == 0 {
+                                    // Atrasa o segmento 0 para testar ordenação quando workers terminam fora de ordem.
+                                    std::thread::sleep(Duration::from_millis(60));
+                                }
+                                segs.get(idx).cloned().unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&body);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("prisma-hls-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = Arc::new(Session::new().unwrap());
+        let cancel = AtomicBool::new(false);
+        let active = AtomicU32::new(0);
+        // Simula valor residual de uma pausa anterior: `download_hls` precisa zerar antes de somar.
+        let done = AtomicU64::new(999_999);
+        let total = AtomicU64::new(999_999);
+        let limiter = RateLimiter::new(0);
+
+        let out = download_hls(
+            &session,
+            &format!("http://127.0.0.1:{port}/master.m3u8"),
+            &[],
+            &dir,
+            Some("teste_hls"),
+            4,
+            &cancel,
+            &active,
+            &done,
+            &total,
+            &limiter,
+            &|_, _| {},
+        )
+        .expect("download_hls");
+
+        assert_eq!(done.load(Relaxed), expected.len() as u64);
+        assert_eq!(std::fs::read(&out).unwrap(), expected);
+
+        stop.store(true, Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
