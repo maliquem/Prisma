@@ -322,6 +322,12 @@ pub fn set_wake(hwnd: HWND, msg: u32) {
     m.wake_msg.store(msg, Relaxed);
 }
 
+pub fn shutdown() {
+    if let Some(m) = MANAGER.get() {
+        m.shutdown();
+    }
+}
+
 fn dir_root() -> PathBuf {
     crate::config::data_dir().join("downloads")
 }
@@ -465,10 +471,7 @@ impl Manager {
         let _ = std::fs::create_dir_all(&self.root);
         if let Ok(json) = serde_json::to_string_pretty(&store) {
             let p = self.root.join("jobs.json");
-            let tmp = self.root.join("jobs.json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
+            let _ = crate::config::write_safe(&p, json.as_bytes());
         }
     }
 
@@ -551,6 +554,28 @@ impl Manager {
 
     pub fn bridge_port(&self) -> u16 {
         self.bridge.lock().unwrap().as_ref().map_or(bridge::DEFAULT_PORT, |b| b.port())
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn shutdown(&self) {
+        {
+            let live = self.live.lock().unwrap();
+            for ctl in live.values() {
+                ctl.cancel.store(true, Relaxed);
+            }
+        }
+        // Aguarda brevemente as threads encerrarem subprocessos yt-dlp/ffmpeg antes do TerminateProcess.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(600) {
+            if self.live.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.stop_bridge();
     }
 
     pub fn bridge_running(&self) -> bool {
@@ -1166,8 +1191,10 @@ impl Manager {
         if self.convert_ts_to_mp4() && ext == "ts" {
             if let Some(ff) = find_tool("ffmpeg.exe") {
                 self.set_state(id, JobState::Merging);
-                if let Ok(mp4) = media::convert_ts_to_mp4(&ff, &out, cancel) {
-                    return Ok(mp4);
+                match media::convert_ts_to_mp4(&ff, &out, cancel) {
+                    Ok(mp4) => return Ok(mp4),
+                    Err(e) if cancel.load(Relaxed) || e == "pausado" => return Err("pausado".into()),
+                    Err(_) => {}
                 }
             }
         }

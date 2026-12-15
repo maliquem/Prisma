@@ -5542,3 +5542,76 @@ Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR
 • Aplica preferência suave do Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) ou CCD 0 / V-Cache (Ryzen).	• Aplica preferencia suave de Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) o CCD 0 / V-Cache (Ryzen).
 • Não trava afinidade rígida nem injeta DLL — 100% seguro com anti-cheat.	• No bloquea afinidad rígida ni inyecta DLL — 100% seguro con anti-cheat.
 • Em processadores com núcleos uniformes, permanece no padrão do Windows.	• En procesadores con núcleos uniformes, permanece en el valor predeterminado de Windows.
+
+Downloads	Descargas
+Gerenciador multi-conexão/multi-mirror, vídeos HLS/yt-dlp e extensão.	Gestor multiconexión/multimirror, vídeos HLS/yt-dlp y extensión.
+Motor multi-conexão/multi-mirror, vídeos HLS/yt-dlp e captura pelo navegador.	Motor multiconexión/multimirror, vídeos HLS/yt-dlp y captura desde el navegador.
+Página Downloads	Página Descargas
+Testar velocidade	Probar velocidad
+Medindo…	Midiendo…
+Limpar concluídos	Limpiar finalizados
+Cole a URL do arquivo, .m3u8 ou vídeo (YouTube, etc.)…	Pega la URL del archivo, .m3u8 o vídeo (YouTube, etc.)…
+Colar	Pegar
+Baixar	Descargar
+Mirrors opcionais (URLs extras separadas por espaço)	Mirrors opcionales (URLs extra separadas por espacio)
+{} conexões	{} conexiones
+Sem limite	Sin límite
+Salvar em: {}	Guardar en: {}
+Trocar pasta…	Cambiar carpeta…
+Extensão: 127.0.0.1:{}	Extensión: 127.0.0.1:{}
+Extensão: parada	Extensión: detenida
+Copiar token	Copiar token
+Pasta extensão	Carpeta extensión
+yt-dlp pronto	yt-dlp listo
+Instalar yt-dlp	Instalar yt-dlp
+Baixando…	Descargando…
+Resultado do benchmark de velocidade	Resultado de la prueba de velocidad
+Benchmark indisponível	Prueba de velocidad no disponible
+Falha ao instalar yt-dlp	Error al instalar yt-dlp
+1 conexão: {} MB/s ({} ms)  |  {} conexões: {} MB/s ({} ms)  →  {}× mais rápido ({})	1 conexión: {} MB/s ({} ms)  |  {} conexiones: {} MB/s ({} ms)  →  {}× más rápido ({})
+Todos	Todos
+Ativos	Activos
+Concluídos	Finalizados
+Velocidade total: {}	Velocidad total: {}
+Nenhum download aqui ainda.	Aún no hay descargas aquí.
+Cole uma URL acima ou instale a extensão do navegador em chrome://extensions.	Pega una URL arriba o instala la extensión del navegador en chrome://extensions.
+Na fila	En cola
+Consultando	Consultando
+Baixando	Descargando
+Pausado	Pausado
+Finalizando	Finalizando
+Concluído	Completado
+Erro	Error
+{} · concluído	{} · completado
+Pasta	Carpeta
+Pausar	Pausar
+Retomar	Reanudar
+Tentar	Reintentar
+Melhor vídeo	Mejor vídeo
+Só áudio	Solo audio
+Carregue em chrome://extensions (Modo desenvolvedor): {}	Cárgalo en chrome://extensions (Modo desarrollador): {}
+Pasta não encontrada: {}	Carpeta no encontrada: {}
+Token da extensão copiado para a área de transferência.	Token de la extensión copiado al portapapeles.
+Download iniciado	Descarga iniciada
+Download concluído	Descarga completada
+Erro no download	Error en la descarga
+Abrir arquivo	Abrir archivo
+Abrir pasta	Abrir carpeta
+Abrir	Abrir
+Todos os tipos	Todos los tipos
+Documentos	Documentos
+Vídeos	Vídeos
+Compactados	Comprimidos
+Áudio	Audio
+Imagens	Imágenes
+Outros	Otros
+Converter .ts → .mp4 (áudio sincronizado)	Convertir .ts → .mp4 (audio sincronizado)
+Instalar Chrome/Edge	Instalar Chrome/Edge
+Instalar Firefox	Instalar Firefox
+yt-dlp + ffmpeg	yt-dlp + ffmpeg
+Pasta da extensão aberta: {}	Carpeta de la extensión abierta: {}
+{} aberto em {} (token automático). Ative 'Modo do desenvolvedor' → 'Carregar sem compactação' → Ctrl+V no caminho copiado.	{} abierto en {} (token automático). Activa 'Modo de desarrollador' → 'Cargar descomprimida' → Ctrl+V en la ruta copiada.
+{} aberto em about:debugging (token automático). Clique em 'Carregar extensão temporária…' → Ctrl+V (manifest.json) ou arraste prisma-dl-firefox.xpi em Dev/Nightly/forks.	{} abierto en about:debugging (token automático). Haz clic en 'Cargar complemento temporal…' → Ctrl+V (manifest.json) o arrastra prisma-dl-firefox.xpi en Dev/Nightly/forks.
+Pacote Firefox pronto em {} (token automático). Carregue manifest.json em about:debugging#/runtime/this-firefox.	Paquete Firefox listo en {} (token automático). Carga manifest.json en about:debugging#/runtime/this-firefox.
+Pasta copiada e aberta ({}). Carregue em chrome://extensions (Modo desenvolvedor); o token já vai automático.	Carpeta copiada y abierta ({}). Cárgalo en chrome://extensions (Modo desarrollador); el token ya va automático.
+Fechar	Cerrar

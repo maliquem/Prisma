@@ -507,8 +507,10 @@ pub fn download_hls(
     // Se for .ts, a opção estiver ligada e ffmpeg estiver disponível, converte para .mp4 sincronizando áudio.
     if !is_fmp4 && convert_ts_mp4 {
         if let Some(ff) = find_tool("ffmpeg.exe") {
-            if let Ok(mp4_path) = convert_ts_to_mp4(&ff, &final_path, cancel) {
-                return Ok(mp4_path);
+            match convert_ts_to_mp4(&ff, &final_path, cancel) {
+                Ok(mp4_path) => return Ok(mp4_path),
+                Err(e) if cancel.load(Relaxed) || e == "pausado" => return Err("pausado".into()),
+                Err(_) => {}
             }
         }
     }

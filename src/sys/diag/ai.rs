@@ -1032,6 +1032,36 @@ fn format_stream_json_line(line: &str) -> Option<String> {
     }
 }
 
+fn decode_utf8_streaming(tail: &mut Vec<u8>, bytes: &[u8]) -> String {
+    tail.extend_from_slice(bytes);
+    let mut out = String::new();
+    while !tail.is_empty() {
+        match std::str::from_utf8(tail) {
+            Ok(s) => {
+                out.push_str(s);
+                tail.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    if let Ok(s) = std::str::from_utf8(&tail[..valid]) {
+                        out.push_str(s);
+                    }
+                }
+                if let Some(bad_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    tail.drain(..valid + bad_len);
+                } else {
+                    tail.drain(..valid);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn spawn_stream_reader<R: Read + Send + 'static>(
     mut reader: R,
     live_log: Arc<Mutex<String>>,
@@ -1042,9 +1072,23 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut pending = String::new();
+        let mut utf8_tail: Vec<u8> = Vec::with_capacity(4);
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {
+                    if !utf8_tail.is_empty() {
+                        let rest = String::from_utf8_lossy(&utf8_tail).into_owned();
+                        if let Ok(mut f) = full.lock() {
+                            f.push_str(&rest);
+                        }
+                        pending.push_str(&rest);
+                        utf8_tail.clear();
+                    }
+                    while let Some(nl) = pending.find('\n') {
+                        let line: String = pending.drain(..=nl).collect();
+                        let out = format_stream_json_line(&line).unwrap_or(line);
+                        append_live_log(&live_log, &out);
+                    }
                     if !pending.is_empty() {
                         let out = format_stream_json_line(&pending).unwrap_or_else(|| std::mem::take(&mut pending));
                         append_live_log(&live_log, &out);
@@ -1054,7 +1098,10 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
                 Err(_) => break,
                 Ok(n) => {
                     last_activity_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    let chunk = decode_utf8_streaming(&mut utf8_tail, &buf[..n]);
+                    if chunk.is_empty() {
+                        continue;
+                    }
                     if let Ok(mut f) = full.lock() {
                         f.push_str(&chunk);
                     }
@@ -1968,5 +2015,19 @@ mod tests {
         );
         let out2 = parse_ai_output(&with_result).expect("stream-json result must take precedence");
         assert_eq!(out2.summary, "Result OK");
+    }
+
+    #[test]
+    fn decode_utf8_streaming_preserves_multibyte_across_chunks() {
+        let text = "Ação rápida: concluído 100% — €";
+        let bytes = text.as_bytes();
+        let mut tail = Vec::new();
+        let mut rebuilt = String::new();
+        // Divide bem no meio de `ç` (bytes 2..4) e `ã` / `í`.
+        for chunk in bytes.chunks(3) {
+            rebuilt.push_str(&decode_utf8_streaming(&mut tail, chunk));
+        }
+        assert!(tail.is_empty());
+        assert_eq!(rebuilt, text);
     }
 }

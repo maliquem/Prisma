@@ -532,6 +532,12 @@ fn extension_folder() -> PathBuf {
     if runtime.exists() {
         return runtime;
     }
+    let m = downloads::manager();
+    if downloads::ext_install::prepare_packages_at(&runtime, downloads::bridge::DEFAULT_PORT, m.token(), false).is_ok()
+        && runtime.exists()
+    {
+        return runtime;
+    }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
             let cand = anc.join("extensions").join("prisma-dl");

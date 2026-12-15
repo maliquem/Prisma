@@ -1262,6 +1262,7 @@ pub fn shutdown() {
     crate::sys::remap::flush_last();
     crate::sys::pads::release_pads();
     crate::pages::share::shutdown();
+    crate::downloads::shutdown();
     crate::reminders::stop();
     with(|a| a.meter.leave(&mut a.cfg));
     with(|a| {

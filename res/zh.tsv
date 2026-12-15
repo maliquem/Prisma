@@ -5542,3 +5542,76 @@ Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR
 • Aplica preferência suave do Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) ou CCD 0 / V-Cache (Ryzen).	• 通过 Windows 软核偏好（SetProcessDefaultCpuSets）优先分配 P 核（Intel 混合架构）或 CCD 0 / V-Cache（Ryzen）。
 • Não trava afinidade rígida nem injeta DLL — 100% seguro com anti-cheat.	• 不强制绑定亲和性也不注入 DLL — 对反作弊 100% 安全。
 • Em processadores com núcleos uniformes, permanece no padrão do Windows.	• 在核心架构一致的处理器上保持 Windows 默认分配。
+
+Downloads	下载
+Gerenciador multi-conexão/multi-mirror, vídeos HLS/yt-dlp e extensão.	多线程/多镜像下载器、HLS/yt-dlp 视频及浏览器扩展。
+Motor multi-conexão/multi-mirror, vídeos HLS/yt-dlp e captura pelo navegador.	多线程/多镜像引擎、HLS/yt-dlp 视频及浏览器嗅探捕获。
+Página Downloads	下载页面
+Testar velocidade	测速
+Medindo…	测速中…
+Limpar concluídos	清除已完成
+Cole a URL do arquivo, .m3u8 ou vídeo (YouTube, etc.)…	粘贴文件、.m3u8 或视频链接（YouTube 等）…
+Colar	粘贴
+Baixar	下载
+Mirrors opcionais (URLs extras separadas por espaço)	可选镜像地址（多个链接用空格分隔）
+{} conexões	{} 线程
+Sem limite	无限制
+Salvar em: {}	保存到：{}
+Trocar pasta…	更改文件夹…
+Extensão: 127.0.0.1:{}	扩展：127.0.0.1:{}
+Extensão: parada	扩展：已停止
+Copiar token	复制令牌
+Pasta extensão	扩展文件夹
+yt-dlp pronto	yt-dlp 就绪
+Instalar yt-dlp	安装 yt-dlp
+Baixando…	正在下载…
+Resultado do benchmark de velocidade	测速结果
+Benchmark indisponível	测速不可用
+Falha ao instalar yt-dlp	安装 yt-dlp 失败
+1 conexão: {} MB/s ({} ms)  |  {} conexões: {} MB/s ({} ms)  →  {}× mais rápido ({})	单线程：{} MB/s ({} ms)  |  {} 线程：{} MB/s ({} ms)  →  提速 {}× ({})
+Todos	全部
+Ativos	进行中
+Concluídos	已完成
+Velocidade total: {}	总速度：{}
+Nenhum download aqui ainda.	暂无下载任务。
+Cole uma URL acima ou instale a extensão do navegador em chrome://extensions.	在上方粘贴链接，或在 chrome://extensions 安装浏览器扩展。
+Na fila	排队中
+Consultando	解析中
+Baixando	下载中
+Pausado	已暂停
+Finalizando	收尾中
+Concluído	已完成
+Erro	错误
+{} · concluído	{} · 已完成
+Pasta	文件夹
+Pausar	暂停
+Retomar	继续
+Tentar	重试
+Melhor vídeo	最佳画质
+Só áudio	仅音频
+Carregue em chrome://extensions (Modo desenvolvedor): {}	请在 chrome://extensions（开发者模式）加载：{}
+Pasta não encontrada: {}	未找到文件夹：{}
+Token da extensão copiado para a área de transferência.	扩展令牌已复制到剪贴板。
+Download iniciado	开始下载
+Download concluído	下载完成
+Erro no download	下载出错
+Abrir arquivo	打开文件
+Abrir pasta	打开文件夹
+Abrir	打开
+Todos os tipos	全部类型
+Documentos	文档
+Vídeos	视频
+Compactados	压缩包
+Áudio	音频
+Imagens	图片
+Outros	其他
+Converter .ts → .mp4 (áudio sincronizado)	转换 .ts → .mp4（音画同步）
+Instalar Chrome/Edge	安装 Chrome/Edge
+Instalar Firefox	安装 Firefox
+yt-dlp + ffmpeg	yt-dlp + ffmpeg
+Pasta da extensão aberta: {}	已打开扩展文件夹：{}
+{} aberto em {} (token automático). Ative 'Modo do desenvolvedor' → 'Carregar sem compactação' → Ctrl+V no caminho copiado.	已在 {} 打开 {}（自动配对）。开启“开发者模式”→“加载已解压的扩展程序”→ Ctrl+V 粘贴路径。
+{} aberto em about:debugging (token automático). Clique em 'Carregar extensão temporária…' → Ctrl+V (manifest.json) ou arraste prisma-dl-firefox.xpi em Dev/Nightly/forks.	已打开 {} 的 about:debugging（自动配对）。点击“临时载入附加组件…”→ Ctrl+V (manifest.json)，或在 Dev/Nightly 中拖入 prisma-dl-firefox.xpi。
+Pacote Firefox pronto em {} (token automático). Carregue manifest.json em about:debugging#/runtime/this-firefox.	Firefox 扩展包已就绪于 {}（自动配对）。请在 about:debugging#/runtime/this-firefox 加载 manifest.json。
+Pasta copiada e aberta ({}). Carregue em chrome://extensions (Modo desenvolvedor); o token já vai automático.	已复制并打开文件夹（{}）。请在 chrome://extensions（开发者模式）加载，令牌将自动配对。
+Fechar	关闭

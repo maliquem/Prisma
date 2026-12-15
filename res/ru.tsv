@@ -5542,3 +5542,76 @@ Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR
 • Aplica preferência suave do Windows (SetProcessDefaultCpuSets) para P-cores (Intel híbrido) ou CCD 0 / V-Cache (Ryzen).	• Мягко задаёт предпочтение ядер Windows (SetProcessDefaultCpuSets) для P-ядер (Intel) или CCD 0 / V-Cache (Ryzen).
 • Não trava afinidade rígida nem injeta DLL — 100% seguro com anti-cheat.	• Не ставит жёсткую привязку и не внедряет DLL — полностью безопасно для античита.
 • Em processadores com núcleos uniformes, permanece no padrão do Windows.	• На процессорах с одинаковыми ядрами используется стандарт Windows.
+
+Downloads	Загрузки
+Gerenciador multi-conexão/multi-mirror, vídeos HLS/yt-dlp e extensão.	Менеджер многопоточных/зеркальных загрузок, видео HLS/yt-dlp и расширение.
+Motor multi-conexão/multi-mirror, vídeos HLS/yt-dlp e captura pelo navegador.	Многопоточный/зеркальный движок, видео HLS/yt-dlp и перехват из браузера.
+Página Downloads	Страница Загрузки
+Testar velocidade	Тест скорости
+Medindo…	Измерение…
+Limpar concluídos	Очистить завершённые
+Cole a URL do arquivo, .m3u8 ou vídeo (YouTube, etc.)…	Вставьте URL файла, .m3u8 или видео (YouTube и др.)…
+Colar	Вставить
+Baixar	Скачать
+Mirrors opcionais (URLs extras separadas por espaço)	Дополнительные зеркала (URL через пробел)
+{} conexões	{} потоков
+Sem limite	Без лимита
+Salvar em: {}	Сохранять в: {}
+Trocar pasta…	Сменить папку…
+Extensão: 127.0.0.1:{}	Расширение: 127.0.0.1:{}
+Extensão: parada	Расширение: остановлено
+Copiar token	Копировать токен
+Pasta extensão	Папка расширения
+yt-dlp pronto	yt-dlp готов
+Instalar yt-dlp	Установить yt-dlp
+Baixando…	Загрузка…
+Resultado do benchmark de velocidade	Результат теста скорости
+Benchmark indisponível	Тест скорости недоступен
+Falha ao instalar yt-dlp	Не удалось установить yt-dlp
+1 conexão: {} MB/s ({} ms)  |  {} conexões: {} MB/s ({} ms)  →  {}× mais rápido ({})	1 поток: {} МБ/с ({} мс)  |  {} потоков: {} МБ/с ({} мс)  →  в {}× быстрее ({})
+Todos	Все
+Ativos	Активные
+Concluídos	Завершённые
+Velocidade total: {}	Общая скорость: {}
+Nenhum download aqui ainda.	Пока нет загрузок.
+Cole uma URL acima ou instale a extensão do navegador em chrome://extensions.	Вставьте URL выше или установите расширение в chrome://extensions.
+Na fila	В очереди
+Consultando	Проверка
+Baixando	Загрузка
+Pausado	Пауза
+Finalizando	Завершение
+Concluído	Готово
+Erro	Ошибка
+{} · concluído	{} · готово
+Pasta	Папка
+Pausar	Пауза
+Retomar	Продолжить
+Tentar	Повторить
+Melhor vídeo	Лучшее видео
+Só áudio	Только аудио
+Carregue em chrome://extensions (Modo desenvolvedor): {}	Загрузите в chrome://extensions (Режим разработчика): {}
+Pasta não encontrada: {}	Папка не найдена: {}
+Token da extensão copiado para a área de transferência.	Токен расширения скопирован в буфер обмена.
+Download iniciado	Загрузка началась
+Download concluído	Загрузка завершена
+Erro no download	Ошибка загрузки
+Abrir arquivo	Открыть файл
+Abrir pasta	Открыть папку
+Abrir	Открыть
+Todos os tipos	Все типы
+Documentos	Документы
+Vídeos	Видео
+Compactados	Архивы
+Áudio	Аудио
+Imagens	Изображения
+Outros	Прочее
+Converter .ts → .mp4 (áudio sincronizado)	Конвертировать .ts → .mp4 (синхр. звук)
+Instalar Chrome/Edge	Установить Chrome/Edge
+Instalar Firefox	Установить Firefox
+yt-dlp + ffmpeg	yt-dlp + ffmpeg
+Pasta da extensão aberta: {}	Папка расширения открыта: {}
+{} aberto em {} (token automático). Ative 'Modo do desenvolvedor' → 'Carregar sem compactação' → Ctrl+V no caminho copiado.	{} открыт на {} (токен авто). Включите «Режим разработчика» → «Загрузить распакованное» → Ctrl+V скопированный путь.
+{} aberto em about:debugging (token automático). Clique em 'Carregar extensão temporária…' → Ctrl+V (manifest.json) ou arraste prisma-dl-firefox.xpi em Dev/Nightly/forks.	{} открыт на about:debugging (токен авто). Нажмите «Загрузить временное дополнение…» → Ctrl+V (manifest.json) или перетащите prisma-dl-firefox.xpi в Dev/Nightly.
+Pacote Firefox pronto em {} (token automático). Carregue manifest.json em about:debugging#/runtime/this-firefox.	Пакет Firefox готов в {} (токен авто). Загрузите manifest.json на about:debugging#/runtime/this-firefox.
+Pasta copiada e aberta ({}). Carregue em chrome://extensions (Modo desenvolvedor); o token já vai automático.	Папка скопирована и открыта ({}). Загрузите в chrome://extensions (Режим разработчика); токен подставится сам.
+Fechar	Закрыть
