@@ -3,12 +3,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use windows::core::w;
@@ -666,14 +667,19 @@ pub fn run_ytdlp_tool(
     done_bytes.store(0, Relaxed);
     total_bytes.store(0, Relaxed);
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("criar pasta: {e}"))?;
+    let started_at = SystemTime::now().checked_sub(Duration::from_secs(2)).unwrap_or(SystemTime::UNIX_EPOCH);
     let mut cmd = Command::new(yt);
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
     let conns_s = conns.clamp(1, MAX_CONNS).to_string();
     let ff = find_tool("ffmpeg.exe");
     let fmt = quality.ytdlp_format(ff.is_some());
 
     cmd.args([
         "--no-playlist",
+        "--encoding",
+        "utf-8",
         "--newline",
         "--progress",
         "-f",
@@ -738,31 +744,39 @@ pub fn run_ytdlp_tool(
     let err_tail2 = Arc::clone(&err_tail);
     let err_thr = stderr.map(|se| {
         std::thread::spawn(move || {
-            let r = BufReader::new(se);
-            for l in r.lines().map_while(Result::ok) {
-                if !l.trim().is_empty() {
-                    *err_tail2.lock().unwrap() = l;
+            read_lossy_lines(se, |l| {
+                let t = l.trim();
+                if !t.is_empty() {
+                    *err_tail2.lock().unwrap() = t.to_string();
                 }
-            }
+                true
+            });
         })
     });
 
     let mut final_file: Option<PathBuf> = None;
-    let reader = BufReader::new(stdout);
-    for line in reader.lines().map_while(Result::ok) {
+    read_lossy_lines(stdout, |line| {
         if cancel.load(Relaxed) {
             kill_process_tree(pid);
             let _ = child.kill();
-            break;
+            return false;
         }
-        if let Some(p) = line.strip_prefix("PRISMA_OUT:") {
+        let trimmed = line.trim();
+        if let Some(p) = trimmed.strip_prefix("PRISMA_OUT:") {
             let p = p.trim();
             if !p.is_empty() {
                 final_file = Some(PathBuf::from(p));
             }
-            continue;
+            return true;
         }
-        if let Some((pct, tot)) = parse_ytdlp_progress(&line) {
+        if let Some(p) = trimmed.strip_prefix("[download] ").and_then(|s| s.strip_suffix(" has already been downloaded")) {
+            let p = p.trim();
+            if !p.is_empty() {
+                final_file = Some(PathBuf::from(p));
+            }
+            return true;
+        }
+        if let Some((pct, tot)) = parse_ytdlp_progress(trimmed) {
             if tot > 0 {
                 let got = ((pct / 100.0) * tot as f64) as u64;
                 done_bytes.store(got, Relaxed);
@@ -770,7 +784,8 @@ pub fn run_ytdlp_tool(
                 on_progress(got, tot);
             }
         }
-    }
+        true
+    });
 
     let wait_res = child.wait();
     watch_done.store(true, Relaxed);
@@ -786,7 +801,47 @@ pub fn run_ytdlp_tool(
         let detail = err_tail.lock().unwrap().clone();
         return Err(if detail.is_empty() { format!("yt-dlp falhou ({status})") } else { detail });
     }
-    Ok(final_file.unwrap_or_else(|| dest_dir.to_path_buf()))
+    final_file
+        .filter(|p| p.is_file())
+        .or_else(|| find_recent_output_file(dest_dir, started_at))
+        .ok_or_else(|| "arquivo final do yt-dlp não encontrado na pasta de destino".into())
+}
+
+fn read_lossy_lines<R: Read>(r: R, mut on_line: impl FnMut(&str) -> bool) {
+    let mut reader = BufReader::new(r);
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                if !on_line(text.trim_end_matches(['\r', '\n'])) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn find_recent_output_file(dir: &Path, since: SystemTime) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".prisma-part") || name.ends_with(".tmp") {
+            continue;
+        }
+        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        if mtime >= since && best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
+            best = Some((mtime, p));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// Analisa linhas como `[download]  42.3% of   120.50MiB at    8.10MiB/s ETA 00:08`.
@@ -1054,6 +1109,38 @@ assert ctx is not None
                 .unwrap();
             assert!(st.success(), "validação Python do ZIP/plugin falhou");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn le_stdout_ytdlp_com_bytes_nao_utf8_e_resolve_arquivo_recente() {
+        // Simula saída cp1252 (`Vídeos` com 0xED) antes da linha `PRISMA_OUT:` — não pode parar o leitor.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"[download] Destination: C:\\Users\\teste\\V\xeddeos\\clipe.mp4\n");
+        raw.extend_from_slice(b"[download] 100.0% of 21.17MiB at 12.00MiB/s ETA 00:00\n");
+        raw.extend_from_slice(b"PRISMA_OUT:C:\\Users\\teste\\Videos\\clipe.mp4\n");
+
+        let mut out_path = None;
+        let mut seen_pct = false;
+        read_lossy_lines(raw.as_slice(), |l| {
+            if let Some(p) = l.strip_prefix("PRISMA_OUT:") {
+                out_path = Some(p.trim().to_string());
+            } else if parse_ytdlp_progress(l).is_some() {
+                seen_pct = true;
+            }
+            true
+        });
+        assert!(seen_pct);
+        assert_eq!(out_path.as_deref(), Some(r"C:\Users\teste\Videos\clipe.mp4"));
+
+        let dir = std::env::temp_dir().join(format!("prisma-recent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let since = SystemTime::now().checked_sub(Duration::from_secs(2)).unwrap();
+        std::fs::write(dir.join("temp.mp4.part"), b"partial").unwrap();
+        let real = dir.join("Video Final [id123].mp4");
+        std::fs::write(&real, vec![1u8; 8192]).unwrap();
+        assert_eq!(find_recent_output_file(&dir, since), Some(real));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
