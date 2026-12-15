@@ -447,6 +447,12 @@ fn remux_url_with_ffmpeg(
     }
 }
 
+pub fn is_youtube_url(url: &str) -> bool {
+    let Ok(p) = parse_url(url) else { return false };
+    let h = p.host.to_ascii_lowercase();
+    h == "youtube.com" || h.ends_with(".youtube.com") || h == "youtu.be"
+}
+
 /// Executa `yt-dlp.exe` em janela oculta com `--concurrent-fragments` e leitura de progresso.
 #[allow(clippy::too_many_arguments)]
 pub fn run_ytdlp_tool(
@@ -466,10 +472,15 @@ pub fn run_ytdlp_tool(
     let mut cmd = Command::new(yt);
     cmd.creation_flags(CREATE_NO_WINDOW);
     let conns_s = conns.clamp(1, MAX_CONNS).to_string();
+    let ff = find_tool("ffmpeg.exe");
+    let fmt = if ff.is_some() { "bv*+ba/b" } else { "b[ext=mp4]/b" };
+
     cmd.args([
         "--no-playlist",
         "--newline",
         "--progress",
+        "-f",
+        fmt,
         "--concurrent-fragments",
         &conns_s,
         "-P",
@@ -477,16 +488,25 @@ pub fn run_ytdlp_tool(
     .arg(dest_dir)
     .args(["-o", "%(title).120s [%(id)s].%(ext)s"]);
 
-    if let Some(ff) = find_tool("ffmpeg.exe") {
-        if let Some(dir) = ff.parent() {
+    if let Some(ref ff_path) = ff {
+        cmd.args(["--merge-output-format", "mp4"]);
+        if let Some(dir) = ff_path.parent() {
             cmd.arg("--ffmpeg-location").arg(dir);
         }
     }
-    for (k, v) in headers {
-        let kc = k.replace(['\r', '\n'], "");
-        let vc = v.replace(['\r', '\n'], "");
-        if !kc.is_empty() && !vc.is_empty() && !kc.eq_ignore_ascii_case("host") && !kc.eq_ignore_ascii_case("content-length") {
-            cmd.arg("--add-header").arg(format!("{kc}:{vc}"));
+    if let Some(node) = find_tool("node.exe") {
+        cmd.arg("--js-runtimes").arg(format!("node:{}", node.display()));
+    } else if let Some(deno) = find_tool("deno.exe") {
+        cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
+    }
+    // No YouTube, repassar User-Agent/Cookie do navegador quebra os clientes internos do yt-dlp.
+    if !is_youtube_url(url) {
+        for (k, v) in headers {
+            let kc = k.replace(['\r', '\n'], "");
+            let vc = v.replace(['\r', '\n'], "");
+            if !kc.is_empty() && !vc.is_empty() && !kc.eq_ignore_ascii_case("host") && !kc.eq_ignore_ascii_case("content-length") {
+                cmd.arg("--add-header").arg(format!("{kc}:{vc}"));
+            }
         }
     }
     cmd.args(["--print", "after_move:PRISMA_OUT:%(filepath)s", url]);

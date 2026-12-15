@@ -37,6 +37,7 @@ pub struct Data {
     pub bridge_on: bool,
     pub notice: Option<(bool, String)>,
     pub test: bool,
+    pub test_notif: bool,
 }
 
 impl Data {
@@ -91,6 +92,10 @@ pub fn folder_picked(app: &mut App, path: PathBuf) {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
+    if app.dl.test_notif {
+        draw_notif_showcase(ui, a);
+        return;
+    }
     app.dl.refresh(false);
     let x = a.x + 28.0;
     let w = (a.w - 56.0).max(200.0);
@@ -485,13 +490,54 @@ fn extension_folder() -> PathBuf {
 }
 
 #[cfg(debug_assertions)]
+fn draw_notif_showcase(ui: &mut Ui, a: Rect) {
+    use crate::downloads::notify::{card_size, draw_card, Kind, Payload};
+
+    header(ui, a, "Downloads", "Prévia das notificações flutuantes (início, conclusão e erro).");
+    let dir = PathBuf::from(r"C:\Users\raissa\Downloads");
+    let samples = [
+        Payload {
+            id: "n1".into(),
+            kind: Kind::Started,
+            filename: "Ubuntu-24.04-desktop-amd64.iso".into(),
+            detail: "HTTP".into(),
+            dest_dir: dir.clone(),
+            final_path: PathBuf::new(),
+        },
+        Payload {
+            id: "n2".into(),
+            kind: Kind::Done,
+            filename: "Apresentacao-Engine-Rust.mp4".into(),
+            detail: "141 MB".into(),
+            dest_dir: dir.clone(),
+            final_path: dir.join("Apresentacao-Engine-Rust.mp4"),
+        },
+        Payload {
+            id: "n3".into(),
+            kind: Kind::Failed,
+            filename: "Kings Field - Additional I.7z".into(),
+            detail: "servidor respondeu HTTP 503 (esperado 206)".into(),
+            dest_dir: dir,
+            final_path: PathBuf::new(),
+        },
+    ];
+    let mut y = 96.0;
+    for p in &samples {
+        let (cw, ch) = card_size(p);
+        let _ = draw_card(ui.c, None, rect(a.x + 28.0, y, cw, ch), p);
+        y += ch + 14.0;
+    }
+}
+
+#[cfg(debug_assertions)]
 pub fn test_fill(d: &mut Data, target: &str) {
     d.test = true;
+    d.test_notif = target == "downloads-notif";
     d.default_dir = PathBuf::from(r"C:\Users\raissa\Downloads");
     d.conns = 8;
     d.limit_mb = 0;
     d.bridge_on = true;
-    if target == "downloads" {
+    if target == "downloads" || d.test_notif {
         d.snap.clear();
         d.bench = BenchSnapshot::default();
         return;

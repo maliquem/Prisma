@@ -4,8 +4,9 @@
 pub mod bridge;
 pub mod http_engine;
 pub mod media;
+pub mod notify;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -544,7 +545,10 @@ impl Manager {
             },
         );
 
-        // Thread leve de telemetria (velocidade EMA + ETA + refresh UI a cada 250 ms).
+        notify::started(id, &job_init.filename, job_init.kind.label(), job_init.dest_dir.clone());
+        self.bump();
+
+        // Thread leve de telemetria (janela deslizante de 1,5 s para taxa suave + ETA).
         let mon_stop = Arc::new(AtomicBool::new(false));
         let mon_stop2 = Arc::clone(&mon_stop);
         let mon_mgr = Arc::clone(&self);
@@ -553,23 +557,25 @@ impl Manager {
         let mon_tot = Arc::clone(&total_bytes);
         let mon_conns = Arc::clone(&active_conns);
         let monitor = std::thread::spawn(move || {
-            let mut last_bytes = mon_done.load(Relaxed);
-            let mut last_t = Instant::now();
-            let mut ema = 0.0f64;
+            let mut win: VecDeque<(Instant, u64)> = VecDeque::with_capacity(8);
+            win.push_back((Instant::now(), mon_done.load(Relaxed)));
             while !mon_stop2.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(250));
                 if mon_stop2.load(Relaxed) {
                     break;
                 }
+                let now_t = Instant::now();
                 let now_b = mon_done.load(Relaxed);
-                let dt = last_t.elapsed().as_secs_f64().max(0.05);
-                let inst = now_b.saturating_sub(last_bytes) as f64 / dt;
-                ema = if ema == 0.0 { inst } else { ema * 0.6 + inst * 0.4 };
-                last_bytes = now_b;
-                last_t = Instant::now();
+                win.push_back((now_t, now_b));
+                while win.len() > 2 && now_t.duration_since(win.front().unwrap().0) > Duration::from_millis(1500) {
+                    win.pop_front();
+                }
+                let (t0, b0) = win.front().copied().unwrap_or((now_t, now_b));
+                let dt = now_t.duration_since(t0).as_secs_f64().max(0.2);
+                let speed = now_b.saturating_sub(b0) as f64 / dt;
                 let tot = mon_tot.load(Relaxed);
-                let eta = if tot > now_b && ema > 1.0 {
-                    Some(((tot - now_b) as f64 / ema) as u64)
+                let eta = if tot > now_b && speed > 1.0 {
+                    Some(((tot - now_b) as f64 / speed) as u64)
                 } else {
                     None
                 };
@@ -578,7 +584,7 @@ impl Manager {
                     if tot > 0 {
                         j.total_bytes = tot;
                     }
-                    j.speed_bps = ema;
+                    j.speed_bps = speed;
                     j.eta_secs = eta;
                     j.active_conns = mon_conns.load(Relaxed);
                 }
@@ -616,6 +622,7 @@ impl Manager {
                         }
                         j.headers.clear();
                         j.error = None;
+                        notify::done(id, &j.filename, j.total_bytes, j.dest_dir.clone(), final_path.clone());
                     }
                     Err(e) if e == "pausado" => {
                         j.state = JobState::Paused;
@@ -624,6 +631,7 @@ impl Manager {
                     Err(e) => {
                         j.state = JobState::Failed;
                         j.error = Some(e.clone());
+                        notify::failed(id, &j.filename, e, j.dest_dir.clone());
                     }
                 }
             } else {

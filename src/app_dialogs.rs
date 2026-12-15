@@ -240,6 +240,7 @@ pub(crate) unsafe fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRE
         }
         WM_DOWNLOADS_WAKE => {
             with(|a| {
+                crate::downloads::notify::drain_pending();
                 if a.page == Page::Downloads {
                     a.invalidate();
                 }

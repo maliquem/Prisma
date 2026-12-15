@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -19,8 +19,11 @@ use crate::backup::http::{dec, RateLimiter};
 
 pub const MAX_CONNS: u32 = 16;
 const MAX_REDIRECTS: usize = 8;
-const RETRY_PER_BLOCK: usize = 3;
-const READ_CHUNK: usize = 64 << 10;
+const RETRY_PER_BLOCK: usize = 5;
+const READ_CHUNK: usize = 256 << 10;
+const WRITE_BUF_CAP: usize = 1 << 20;
+const WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL: u32 = 134;
+const WINHTTP_PROTOCOL_FLAG_HTTP2: u32 = 0x1;
 
 struct Handle(*mut c_void);
 
@@ -220,6 +223,8 @@ impl Session {
                 return Err(win_err("WinHttpOpen"));
             }
             let _ = WinHttpSetTimeouts(h.0, 15_000, 15_000, 30_000, 60_000);
+            let proto = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            let _ = WinHttpSetOption(Some(h.0), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&proto.to_ne_bytes()));
             Ok(Self { h })
         }
     }
@@ -479,23 +484,20 @@ pub fn fetch_bytes(
     Ok((final_url, hdrs, out))
 }
 
-/// Escolhe o tamanho de bloco ideal para equilibrar paralelismo (work-stealing) e overhead HTTP.
+/// Escolhe o tamanho de bloco ideal: fatias contínuas grandes (até 32 MiB) em arquivos
+/// grandes evitam centenas de round-trips HTTP e sustentam links gigabit sem oscilar.
 pub fn choose_block_size(total: u64, conns: u32) -> u64 {
     let conns = conns.clamp(1, MAX_CONNS) as u64;
     if total == 0 {
         return 1 << 20;
     }
-    let min_for_parallel = (total / (conns * 4)).max(128 << 10);
-    let base = if total < 8 << 20 {
-        256 << 10
-    } else if total < 64 << 20 {
-        1 << 20
-    } else if total < 512 << 20 {
-        2 << 20
-    } else {
-        4 << 20
-    };
-    base.min(min_for_parallel.max(256 << 10)).max(64 << 10)
+    if total < 8 << 20 {
+        return (total / (conns * 2).max(1)).clamp(64 << 10, 512 << 10);
+    }
+    if total < 64 << 20 {
+        return (total / (conns * 3).max(1)).clamp(512 << 10, 4 << 20);
+    }
+    (total / (conns * 3).max(1)).clamp(4 << 20, 32 << 20)
 }
 
 /// Quantos `u64` são necessários no bitmask de blocos concluídos.
@@ -529,13 +531,47 @@ pub struct DownloadHooks<'a> {
     pub on_block: &'a (dyn Fn(usize, u64) + Sync),
 }
 
+struct BlockErr {
+    status: u32,
+    retry_after_ms: u64,
+    msg: String,
+}
+
+impl BlockErr {
+    fn is_throttle(&self) -> bool {
+        matches!(self.status, 429 | 502 | 503 | 504)
+    }
+
+    fn text(msg: impl Into<String>) -> Self {
+        Self { status: 0, retry_after_ms: 0, msg: msg.into() }
+    }
+}
+
 struct WorkQueue {
     pending: VecDeque<usize>,
+    retries: Vec<u8>,
+    allowed_workers: usize,
+    completed: usize,
+    rate_limited: bool,
     fatal: Option<String>,
+}
+
+fn sleep_cancel(ms: u64, cancel: &AtomicBool) -> bool {
+    let mut left = ms;
+    while left > 0 {
+        if cancel.load(Relaxed) {
+            return false;
+        }
+        let step = left.min(100);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
+    }
+    !cancel.load(Relaxed)
 }
 
 /// Executa o download multi-conexão + multi-mirror em `part_path`.
 /// Se `range_ok == false` ou `total_bytes == 0`, cai automaticamente para 1 conexão sequencial.
+/// Se o host limitar concorrência (HTTP 503/429), reduz workers automaticamente com backoff.
 pub fn download_to_part(
     session: &Arc<Session>,
     urls: &[String],
@@ -572,6 +608,7 @@ pub fn download_to_part(
             pending.push_back(idx);
         }
     }
+    let initial_done = count_done_blocks(initial_mask);
     hooks.done_bytes.store(already, Relaxed);
 
     {
@@ -592,7 +629,14 @@ pub fn download_to_part(
     }
 
     let workers = (conns.clamp(1, MAX_CONNS) as usize).min(pending.len());
-    let queue = Mutex::new(WorkQueue { pending, fatal: None });
+    let queue = Mutex::new(WorkQueue {
+        pending,
+        retries: vec![0; total_blocks],
+        allowed_workers: workers,
+        completed: initial_done,
+        rate_limited: false,
+        fatal: None,
+    });
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -603,7 +647,7 @@ pub fn download_to_part(
             let headers = headers;
             handles.push(scope.spawn(move || {
                 hooks.active_conns.fetch_add(1, Relaxed);
-                let mut file = match OpenOptions::new().write(true).open(part_path) {
+                let file = match OpenOptions::new().write(true).open(part_path) {
                     Ok(f) => f,
                     Err(e) => {
                         let mut q = queue.lock().unwrap();
@@ -614,71 +658,68 @@ pub fn download_to_part(
                         return;
                     }
                 };
+                let mut writer = BufWriter::with_capacity(WRITE_BUF_CAP, file);
                 let mut buf = vec![0u8; READ_CHUNK];
                 loop {
                     if hooks.cancel.load(Relaxed) {
                         break;
                     }
-                    let idx = {
+                    let (idx, attempt_n) = {
                         let mut q = queue.lock().unwrap();
-                        if q.fatal.is_some() {
+                        if q.fatal.is_some() || w_idx >= q.allowed_workers {
                             break;
                         }
                         match q.pending.pop_front() {
-                            Some(i) => i,
+                            Some(i) => (i, q.retries[i] as usize),
                             None => break,
                         }
                     };
                     let start = idx as u64 * block_size;
                     let end = ((idx as u64 + 1) * block_size).min(total_bytes) - 1;
                     let expected = end - start + 1;
+                    let url = &urls[(w_idx + attempt_n) % urls.len()];
 
-                    let mut ok = false;
-                    let mut last_err = String::new();
-                    for attempt in 0..RETRY_PER_BLOCK {
-                        if hooks.cancel.load(Relaxed) {
-                            break;
+                    match fetch_block_into_file(&session, url, headers, &mut writer, start, end, expected, &mut buf, hooks) {
+                        Ok(()) => {
+                            {
+                                let mut q = queue.lock().unwrap();
+                                q.completed += 1;
+                            }
+                            (hooks.on_block)(idx, hooks.done_bytes.load(Relaxed));
                         }
-                        let url = &urls[(w_idx + attempt) % urls.len()];
-                        match fetch_block_into_file(
-                            &session,
-                            url,
-                            headers,
-                            &mut file,
-                            start,
-                            end,
-                            expected,
-                            &mut buf,
-                            hooks,
-                        ) {
-                            Ok(()) => {
-                                ok = true;
+                        Err(err) => {
+                            if hooks.cancel.load(Relaxed) || err.msg == "pausado" {
                                 break;
                             }
-                            Err(e) => {
-                                last_err = e;
-                                if hooks.cancel.load(Relaxed) {
-                                    break;
+                            let wait_ms = {
+                                let mut q = queue.lock().unwrap();
+                                let r = q.retries[idx] as usize;
+                                q.retries[idx] = q.retries[idx].saturating_add(1);
+                                if err.is_throttle() {
+                                    q.rate_limited = true;
+                                    q.allowed_workers = (q.allowed_workers / 2).max(1);
                                 }
-                                std::thread::sleep(Duration::from_millis(120 * (attempt as u64 + 1)));
+                                if r + 1 < RETRY_PER_BLOCK {
+                                    q.pending.push_front(idx);
+                                    if err.is_throttle() {
+                                        err.retry_after_ms.max(800 * (r as u64 + 1)).min(8_000)
+                                    } else {
+                                        200 * (r as u64 + 1)
+                                    }
+                                } else {
+                                    if q.fatal.is_none() {
+                                        q.fatal = Some(err.msg);
+                                    }
+                                    0
+                                }
+                            };
+                            if wait_ms == 0 || !sleep_cancel(wait_ms, hooks.cancel) {
+                                break;
                             }
                         }
                     }
-
-                    if hooks.cancel.load(Relaxed) {
-                        break;
-                    }
-                    if ok {
-                        (hooks.on_block)(idx, hooks.done_bytes.load(Relaxed));
-                    } else {
-                        let mut q = queue.lock().unwrap();
-                        if q.fatal.is_none() {
-                            q.fatal = Some(last_err);
-                        }
-                        break;
-                    }
                 }
-                let _ = file.flush();
+                let _ = writer.flush();
                 hooks.active_conns.fetch_sub(1, Relaxed);
             }));
         }
@@ -690,7 +731,11 @@ pub fn download_to_part(
     if hooks.cancel.load(Relaxed) {
         return Err("pausado".into());
     }
-    if let Some(err) = queue.into_inner().unwrap().fatal {
+    let q = queue.into_inner().unwrap();
+    if let Some(err) = q.fatal {
+        if q.completed == 0 && q.rate_limited && initial_done == 0 {
+            return download_single_stream(session, &urls[0], headers, part_path, hooks);
+        }
         return Err(err);
     }
     Ok(())
@@ -701,40 +746,51 @@ fn fetch_block_into_file(
     session: &Session,
     url: &str,
     headers: &[(String, String)],
-    file: &mut File,
+    writer: &mut BufWriter<File>,
     start: u64,
     end: u64,
     expected: u64,
     buf: &mut [u8],
     hooks: &DownloadHooks<'_>,
-) -> Result<(), String> {
-    let (_final, req, _conn, hdrs) = send_follow(session, "GET", url, headers, Some((start, end)))?;
+) -> Result<(), BlockErr> {
+    let (_final, req, _conn, hdrs) = send_follow(session, "GET", url, headers, Some((start, end)))
+        .map_err(BlockErr::text)?;
     if hdrs.status != 206 {
-        return Err(format!("servidor respondeu HTTP {} (esperado 206)", hdrs.status));
+        let retry_after_ms = hdrs
+            .get("retry-after")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|s| s.saturating_mul(1000))
+            .unwrap_or(0);
+        return Err(BlockErr {
+            status: hdrs.status,
+            retry_after_ms,
+            msg: format!("servidor respondeu HTTP {} (esperado 206)", hdrs.status),
+        });
     }
-    file.seek(SeekFrom::Start(start)).map_err(|e| format!("seek: {e}"))?;
+    writer.seek(SeekFrom::Start(start)).map_err(|e| BlockErr::text(format!("seek: {e}")))?;
     let mut written = 0u64;
-    let res = (|| -> Result<(), String> {
+    let res = (|| -> Result<(), BlockErr> {
         while written < expected {
             if hooks.cancel.load(Relaxed) {
-                return Err("pausado".into());
+                return Err(BlockErr::text("pausado"));
             }
             let want = (expected - written).min(buf.len() as u64) as usize;
             let mut got = 0u32;
             unsafe { WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, want as u32, &mut got) }
-                .map_err(|_| win_err("read"))?;
+                .map_err(|_| BlockErr::text(win_err("read")))?;
             if got == 0 {
                 break;
             }
             if !hooks.limiter.acquire(got as u64, Some(hooks.cancel)) {
-                return Err("pausado".into());
+                return Err(BlockErr::text("pausado"));
             }
-            file.write_all(&buf[..got as usize]).map_err(|e| format!("gravar: {e}"))?;
+            writer.write_all(&buf[..got as usize]).map_err(|e| BlockErr::text(format!("gravar: {e}")))?;
             written += got as u64;
             hooks.done_bytes.fetch_add(got as u64, Relaxed);
         }
+        writer.flush().map_err(|e| BlockErr::text(format!("flush: {e}")))?;
         if written != expected {
-            return Err(format!("bloco incompleto ({written}/{expected})"));
+            return Err(BlockErr::text(format!("bloco incompleto ({written}/{expected})")));
         }
         Ok(())
     })();
@@ -810,7 +866,14 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
         let block_size = choose_block_size(bytes, n).max(128 << 10);
         let total_blocks = bytes.div_ceil(block_size) as usize;
         let pending: VecDeque<usize> = (0..total_blocks).collect();
-        let queue = Mutex::new(WorkQueue { pending, fatal: None });
+        let queue = Mutex::new(WorkQueue {
+            pending,
+            retries: Vec::new(),
+            allowed_workers: n as usize,
+            completed: 0,
+            rate_limited: false,
+            fatal: None,
+        });
         let got_total = AtomicU64::new(0);
         let t0 = Instant::now();
         std::thread::scope(|s| {
@@ -1098,6 +1161,117 @@ mod tests {
         stop2.store(true, Relaxed);
         let _ = h1.join();
         let _ = h2.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_reduz_conexoes_quando_servidor_responde_503() {
+        use std::sync::atomic::AtomicUsize;
+
+        let payload: Arc<Vec<u8>> = Arc::new((0..512 * 1024).map(|i| ((i * 7 + 3) & 0xff) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let p2 = Arc::clone(&payload);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let data = Arc::clone(&p2);
+                        let inflight = Arc::clone(&in_flight);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut r = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if r.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let method = line.split_whitespace().next().unwrap_or("GET").to_string();
+                            let mut range = None;
+                            loop {
+                                let mut h = String::new();
+                                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = h.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        range = Some(v.trim().to_string());
+                                    }
+                                }
+                            }
+                            let total = data.len();
+                            if method == "HEAD" {
+                                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").as_bytes());
+                                return;
+                            }
+                            // Simula servidor que só aceita 1 conexão simultânea e rejeita >1 com HTTP 503.
+                            let cur = inflight.fetch_add(1, Relaxed) + 1;
+                            if cur > 1 {
+                                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                inflight.fetch_sub(1, Relaxed);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(35));
+                            if let Some(rg) = range.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                                if let Some((a, b)) = rg.split_once('-') {
+                                    let s: usize = a.parse().unwrap_or(0);
+                                    let e: usize = b.parse().unwrap_or(total - 1).min(total - 1);
+                                    let sl = &data[s..=e];
+                                    let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nConnection: close\r\n\r\n", sl.len()).as_bytes());
+                                    let _ = stream.write_all(sl);
+                                    inflight.fetch_sub(1, Relaxed);
+                                    return;
+                                }
+                            }
+                            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n").as_bytes());
+                            let _ = stream.write_all(&data);
+                            inflight.fetch_sub(1, Relaxed);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("prisma-503-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("strict.bin.prisma-part");
+        let session = Arc::new(Session::new().unwrap());
+        let cancel = AtomicBool::new(false);
+        let active = AtomicU32::new(0);
+        let done = AtomicU64::new(0);
+        let limiter = RateLimiter::new(0);
+        let hooks = DownloadHooks {
+            cancel: &cancel,
+            active_conns: &active,
+            done_bytes: &done,
+            limiter: &limiter,
+            on_block: &|_, _| {},
+        };
+
+        download_to_part(
+            &session,
+            &[format!("http://127.0.0.1:{port}/strict.bin")],
+            &[],
+            &part,
+            payload.len() as u64,
+            true,
+            128 << 10,
+            8,
+            &vec![0u64; bitmask_words(4)],
+            &hooks,
+        )
+        .expect("download com 503 deve reduzir concorrência e concluir");
+
+        assert_eq!(std::fs::read(&part).unwrap(), *payload);
+        stop.store(true, Relaxed);
+        let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5591,3 +5591,9 @@ Energia troca o plano enquanto o jogo roda (e devolve ao fechar). Auto HDR e HDR
 Carregue em chrome://extensions (Modo desenvolvedor): {}	Load at chrome://extensions (Developer mode): {}
 Pasta não encontrada: {}	Folder not found: {}
 Token da extensão copiado para a área de transferência.	Extension token copied to clipboard.
+Download iniciado	Download started
+Download concluído	Download completed
+Erro no download	Download error
+Abrir arquivo	Open file
+Abrir pasta	Open folder
+Fechar	Close

@@ -2252,6 +2252,7 @@ impl App {
                     let _ = crate::downloads::manager().start_bridge();
                 } else {
                     crate::downloads::manager().stop_bridge();
+                    crate::downloads::notify::hide_all();
                 }
             }
             _ => {}
@@ -3661,6 +3662,12 @@ impl App {
                     crate::sys::radial::show_for_test(it.next().flatten().unwrap_or(1), it.next().flatten());
                     self.radial.update(&self.cfg);
                 }
+                #[cfg(debug_assertions)]
+                Some(p) if p == "meter" || p.starts_with("meter-") => {
+                    self.page = Page::Meter;
+                    crate::pages::meter::test_fill(self, p);
+                }
+                #[cfg(not(debug_assertions))]
                 Some("meter") => self.page = Page::Meter,
                 Some("shaders") => self.page = Page::Shaders,
                 Some("sound") => self.page = Page::Volume,
