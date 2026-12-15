@@ -98,6 +98,9 @@ pub const WM_ANALYZE_DONE: u32 = WM_APP + 115;
 /// Configurações → Exportar: escolher destino do pacote `.prisma-cfg.zip` ou abrir pacote para prévia.
 pub const WM_CFG_EXPORT: u32 = WM_APP + 116;
 pub const WM_CFG_IMPORT: u32 = WM_APP + 117;
+/// Página Downloads: escolher pasta padrão de saída e acordar a janela ao atualizar filas.
+pub const WM_PICK_DOWNLOADS: u32 = WM_APP + 118;
+pub const WM_DOWNLOADS_WAKE: u32 = WM_APP + 119;
 /// Escolher o .exe de um atalho da página Atalhos; WPARAM é o atalho.
 pub(crate) const WM_PICK_RUN: u32 = WM_APP + 100;
 /// Janelas da página Shaders; o WPARAM diz qual (`pages::shaders::PICK_*`).
@@ -480,6 +483,7 @@ pub struct App {
     pub bk: crate::pages::backup::Data,
     pub su: crate::pages::updates::Data,
     pub rm: crate::pages::reminders::Data,
+    pub dl: crate::pages::downloads::Data,
     pub boot_sig: Option<String>,
     pub services: Vec<services::Service>,
     pub svc_filter: u8,
@@ -733,6 +737,7 @@ pub fn start(background: bool) {
             bk: Default::default(),
             su: Default::default(),
             rm: Default::default(),
+            dl: Default::default(),
             boot_sig: None,
             services: Vec::new(),
             svc_filter: 0,
@@ -991,6 +996,19 @@ pub fn start(background: bool) {
                 let _ = std::fs::write(path, crate::sys::update::speed_test());
                 std::process::exit(0);
             }
+            if let Some(v) = a.strip_prefix("--test-dl-bench=") {
+                let (url, out_path) = v.split_once('|').unwrap_or((crate::downloads::YTDLP_RELEASE_URL, v));
+                let target = if url.is_empty() { crate::downloads::YTDLP_RELEASE_URL } else { url };
+                let text = match crate::downloads::http_engine::benchmark_url(target, 8, 16 << 20) {
+                    Ok(r) => format!(
+                        "url={}\nbytes={}\n1x={:.2} MB/s ({} ms)\n{}x={:.2} MB/s ({} ms)\nspeedup={:.2}x\n",
+                        r.url, r.bytes, r.single_mbps, r.single_ms, r.conns, r.multi_mbps, r.multi_ms, r.speedup
+                    ),
+                    Err(e) => format!("erro={e}\n"),
+                };
+                let _ = std::fs::write(out_path, text);
+                std::process::exit(0);
+            }
             // Arquivo assinado por tools/update-key.ps1, a versão usada e onde gravar o resultado.
             if let Some(arg) = a.strip_prefix("--test-sign=") {
                 let p: Vec<&str> = arg.split('|').collect();
@@ -1126,6 +1144,7 @@ pub fn start(background: bool) {
                 "--page=tweaks" => Page::Tweaks,
                 "--page=tools" => Page::Tools,
                 "--page=copies" => Page::Copies,
+                "--page=downloads" => Page::Downloads,
                 "--taskmgr" => Page::Monitor,
                 "--page=home" => Page::Home,
                 "--page=backup" => Page::Backup,
@@ -1181,6 +1200,10 @@ pub fn start(background: bool) {
             }
             if app.on(Page::Reminders) {
                 crate::reminders::start(hub);
+            }
+            if app.on(Page::Downloads) {
+                crate::downloads::set_wake(hub, WM_DOWNLOADS_WAKE);
+                let _ = crate::downloads::manager().start_bridge();
             }
             let need_eq_refresh = !app.elevated && crate::sys::eqapo::needs_refresh();
             if open && need_eq_refresh {
@@ -2222,6 +2245,13 @@ impl App {
                     crate::reminders::start(self.hub);
                 } else {
                     crate::reminders::stop();
+                }
+            }
+            Page::Downloads => {
+                if on {
+                    let _ = crate::downloads::manager().start_bridge();
+                } else {
+                    crate::downloads::manager().stop_bridge();
                 }
             }
             _ => {}
@@ -3654,6 +3684,11 @@ impl App {
                 Some("tools") => self.page = Page::Tools,
                 Some("copies") => self.page = Page::Copies,
                 #[cfg(debug_assertions)]
+                Some(p) if p == "downloads" || p.starts_with("downloads-") => {
+                    self.page = Page::Downloads;
+                    crate::pages::downloads::test_fill(&mut self.dl, p);
+                }
+                #[cfg(debug_assertions)]
                 Some("copies-erased") => {
                     self.page = Page::Copies;
                     crate::pages::copies::test_erased(&mut self.cp);
@@ -4679,6 +4714,7 @@ impl App {
                 self.load_disks();
             }
             Page::Copies => crate::pages::copies::enter(self),
+            Page::Downloads => crate::pages::downloads::enter(self),
             Page::Backup => crate::pages::backup::enter(self),
             Page::Updates => crate::pages::updates::enter(self),
             Page::Reminders => crate::pages::reminders::enter(self),
@@ -5194,6 +5230,10 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     }
                     if a.on(Page::Nvidia) {
                         crate::pages::nvidia::tick(a);
+                    }
+                    crate::pages::downloads::tick(a);
+                    if a.page == Page::Downloads && a.dl.rev != crate::downloads::revision() {
+                        a.invalidate();
                     }
                 } else if w.0 == TIMER_PADS {
                     if a.page == Page::Controllers && a.main.is_some() {

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Prisma Downloads</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <div class="title">Prisma Downloads</div>
+    <span id="status-pill" class="pill warn">Desconectado</span>
+  </header>
+
+  <section class="card">
+    <div class="row">
+      <input id="token" type="password" placeholder="Cole o token do Prisma (aba Downloads)" />
+      <button id="save-token" class="btn">Salvar</button>
+    </div>
+    <label class="toggle">
+      <input id="auto-capture" type="checkbox" checked />
+      <span>Capturar downloads do navegador automaticamente</span>
+    </label>
+  </section>
+
+  <section class="actions">
+    <button id="dl-page" class="btn primary full">Baixar vídeo desta página (yt-dlp)</button>
+  </section>
+
+  <section class="section">
+    <div class="section-title">Mídia detectada nesta aba</div>
+    <div id="media-list" class="list empty">Nenhum player/stream detectado ainda. Dê play no vídeo se necessário.</div>
+  </section>
+
+  <section class="section">
+    <div class="section-title">Fila no Prisma</div>
+    <div id="jobs-list" class="list empty">Sem tarefas ativas.</div>
+  </section>
+
+  <div id="msg" class="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

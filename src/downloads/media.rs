@@ -1,0 +1,616 @@
+//! Suporte a vídeo e streaming: parser/downloader paralelo de HLS (`.m3u8`) em Rust
+//! e runner oculto sob demanda para `yt-dlp` / `ffmpeg` (YouTube e players protegidos).
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+use crate::backup::http::RateLimiter;
+use crate::downloads::http_engine::{
+    fetch_bytes, parse_url, resolve_url, sanitize_filename, Session, MAX_CONNS,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_PLAYLIST_BYTES: usize = 4 << 20;
+const MAX_SEG_BYTES: usize = 64 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HlsPlan {
+    Master { best_url: String, has_separate_audio: bool },
+    Media { init_url: Option<String>, segments: Vec<String>, encrypted: bool, is_fmp4: bool },
+}
+
+/// Faz parse de uma playlist `.m3u8` (Master ou Media).
+pub fn parse_m3u8(base_url: &str, text: &str) -> Result<HlsPlan, String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if !lines.first().is_some_and(|l| l.starts_with("#EXTM3U")) {
+        return Err("manifesto M3U8 inválido".into());
+    }
+
+    if lines.iter().any(|l| l.starts_with("#EXT-X-STREAM-INF:")) {
+        let has_separate_audio = lines
+            .iter()
+            .any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
+        let mut best: Option<(u64, String)> = None;
+        let mut i = 0;
+        while i < lines.len() {
+            if let Some(attrs) = lines[i].strip_prefix("#EXT-X-STREAM-INF:") {
+                let bw = parse_attr_u64(attrs, "BANDWIDTH").unwrap_or(0);
+                let mut j = i + 1;
+                while j < lines.len() && lines[j].starts_with('#') {
+                    j += 1;
+                }
+                if j < lines.len() {
+                    if let Ok(resolved) = resolve_url(base_url, lines[j]) {
+                        if best.as_ref().is_none_or(|(b, _)| bw >= *b) {
+                            best = Some((bw, resolved));
+                        }
+                    }
+                }
+                i = j;
+            }
+            i += 1;
+        }
+        return match best {
+            Some((_, best_url)) => Ok(HlsPlan::Master { best_url, has_separate_audio }),
+            None => Err("playlist master sem variantes válidas".into()),
+        };
+    }
+
+    let mut init_url = None;
+    let mut segments = Vec::new();
+    let mut encrypted = false;
+    let mut is_fmp4 = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            if !rest.contains("METHOD=NONE") {
+                encrypted = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(uri) = parse_attr_str(rest, "URI") {
+                init_url = Some(resolve_url(base_url, &uri)?);
+                is_fmp4 = true;
+            }
+        } else if !line.starts_with('#') {
+            let prev_extinf = idx > 0 && lines[idx - 1].starts_with("#EXTINF:");
+            let prev_tag = idx > 0 && lines[idx - 1].starts_with('#');
+            if prev_extinf || prev_tag {
+                let u = resolve_url(base_url, line)?;
+                if u.split('?').next().unwrap_or("").ends_with(".m4s") {
+                    is_fmp4 = true;
+                }
+                segments.push(u);
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        return Err("playlist M3U8 sem segmentos".into());
+    }
+    Ok(HlsPlan::Media { init_url, segments, encrypted, is_fmp4 })
+}
+
+fn parse_attr_u64(attrs: &str, key: &str) -> Option<u64> {
+    let prefix = format!("{key}=");
+    for part in attrs.split(',') {
+        let p = part.trim();
+        if let Some(v) = p.strip_prefix(&prefix) {
+            return v.trim_matches('"').parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn parse_attr_str(attrs: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let pos = attrs.find(&needle)?;
+    let rest = &attrs[pos + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+pub fn is_hls_url(url: &str) -> bool {
+    let path = parse_url(url).map(|p| p.path).unwrap_or_default();
+    let clean = path.split('?').next().unwrap_or("").to_ascii_lowercase();
+    clean.ends_with(".m3u8")
+}
+
+pub fn looks_like_video_page(url: &str) -> bool {
+    let Ok(p) = parse_url(url) else { return false };
+    let h = p.host.to_ascii_lowercase();
+    let path = p.path.split('?').next().unwrap_or("").to_ascii_lowercase();
+    if path.ends_with(".m3u8") {
+        return false;
+    }
+    if path.ends_with(".mpd") {
+        return true;
+    }
+    const HOSTS: [&str; 14] = [
+        "youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "vimeo.com",
+        "dailymotion.com",
+        "tiktok.com",
+        "instagram.com",
+        "facebook.com",
+        "fb.watch",
+        "x.com",
+        "twitter.com",
+        "reddit.com",
+        "kick.com",
+        "bilibili.com",
+    ];
+    HOSTS.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+/// Procura `name` (`yt-dlp.exe` / `ffmpeg.exe`) na pasta `tools` do Prisma e depois no `PATH`.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    let local = crate::config::data_dir().join("tools").join(name);
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn tools_dir() -> PathBuf {
+    crate::config::data_dir().join("tools")
+}
+
+pub fn hls_output_name(url: &str, is_fmp4: bool) -> String {
+    let p = parse_url(url).map(|x| x.path).unwrap_or_default();
+    let stem = p
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("video")
+        .trim_end_matches(".m3u8")
+        .trim_end_matches(".M3U8");
+    let ext = if is_fmp4 { "mp4" } else { "ts" };
+    let clean = sanitize_filename(if stem.is_empty() { "video" } else { stem }, "video");
+    if clean.ends_with(&format!(".{ext}")) {
+        clean
+    } else {
+        format!("{clean}.{ext}")
+    }
+}
+
+/// Baixa um stream HLS `.m3u8` em paralelo (até `conns` conexões), mantendo a ordem exata no arquivo final.
+/// Se houver faixa de áudio separada ou criptografia, delega automaticamente para `yt-dlp`/`ffmpeg` se instalados.
+#[allow(clippy::too_many_arguments)]
+pub fn download_hls(
+    session: &Arc<Session>,
+    url: &str,
+    headers: &[(String, String)],
+    dest_dir: &Path,
+    suggested_name: Option<&str>,
+    conns: u32,
+    cancel: &AtomicBool,
+    active_conns: &AtomicU32,
+    done_bytes: &AtomicU64,
+    total_bytes: &AtomicU64,
+    limiter: &RateLimiter,
+    on_progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<PathBuf, String> {
+    let (mut cur_url, _, raw) = fetch_bytes(session, url, headers, MAX_PLAYLIST_BYTES)?;
+    let mut text = String::from_utf8_lossy(&raw).into_owned();
+    let mut plan = parse_m3u8(&cur_url, &text)?;
+
+    if let HlsPlan::Master { best_url, has_separate_audio } = plan {
+        if has_separate_audio {
+            if let Some(yt) = find_tool("yt-dlp.exe") {
+                return run_ytdlp_tool(&yt, url, headers, dest_dir, conns, cancel, done_bytes, total_bytes, on_progress);
+            }
+            if let Some(ff) = find_tool("ffmpeg.exe") {
+                let out = unique_path(dest_dir, &hls_output_name(suggested_name.unwrap_or(url), true));
+                return remux_url_with_ffmpeg(&ff, url, headers, &out, cancel);
+            }
+        }
+        let (u2, _, r2) = fetch_bytes(session, &best_url, headers, MAX_PLAYLIST_BYTES)?;
+        cur_url = u2;
+        text = String::from_utf8_lossy(&r2).into_owned();
+        plan = parse_m3u8(&cur_url, &text)?;
+    }
+
+    let HlsPlan::Media { init_url, segments, encrypted, is_fmp4 } = plan else {
+        return Err("playlist aninhada inesperada".into());
+    };
+
+    if encrypted {
+        if let Some(yt) = find_tool("yt-dlp.exe") {
+            return run_ytdlp_tool(&yt, url, headers, dest_dir, conns, cancel, done_bytes, total_bytes, on_progress);
+        }
+        if let Some(ff) = find_tool("ffmpeg.exe") {
+            let out = unique_path(dest_dir, &hls_output_name(suggested_name.unwrap_or(url), true));
+            return remux_url_with_ffmpeg(&ff, url, headers, &out, cancel);
+        }
+        return Err("stream HLS criptografado: instale yt-dlp.exe ou ffmpeg.exe na pasta de ferramentas".into());
+    }
+
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("criar pasta: {e}"))?;
+    let base_name = suggested_name
+        .map(|s| sanitize_filename(s, "video"))
+        .unwrap_or_else(|| hls_output_name(&cur_url, is_fmp4));
+    let final_name = ensure_ext(&base_name, if is_fmp4 { "mp4" } else { "ts" });
+    let part_path = unique_path(dest_dir, &format!("{final_name}.prisma-part"));
+
+    let mut all_urls = Vec::with_capacity(segments.len() + 1);
+    if let Some(init) = init_url {
+        all_urls.push(init);
+    }
+    all_urls.extend(segments);
+
+    let seg_count = all_urls.len() as u64;
+    let next_idx = AtomicU64::new(0);
+    let ready: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    let fatal: Mutex<Option<String>> = Mutex::new(None);
+    let writer_err: Mutex<Option<String>> = Mutex::new(None);
+    let workers = (conns.clamp(1, MAX_CONNS) as usize).min(all_urls.len());
+
+    let mut out_file = File::create(&part_path).map_err(|e| format!("criar arquivo: {e}"))?;
+    let mut write_cursor = 0u64;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let session = Arc::clone(session);
+            let all_urls = &all_urls;
+            let next_idx = &next_idx;
+            let ready = &ready;
+            let fatal = &fatal;
+            handles.push(s.spawn(move || {
+                active_conns.fetch_add(1, Relaxed);
+                loop {
+                    if cancel.load(Relaxed) || fatal.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Relaxed);
+                    if idx >= seg_count {
+                        break;
+                    }
+                    // Evita acumular muitos segmentos em RAM se um worker inicial atrasar.
+                    while ready.lock().unwrap().len() >= (workers * 3).max(8) {
+                        if cancel.load(Relaxed) || fatal.lock().unwrap().is_some() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let mut ok = None;
+                    let mut last_e = String::new();
+                    for attempt in 0..3 {
+                        if cancel.load(Relaxed) {
+                            break;
+                        }
+                        match fetch_bytes(&session, &all_urls[idx as usize], headers, MAX_SEG_BYTES) {
+                            Ok((_, _, data)) => {
+                                if !limiter.acquire(data.len() as u64, Some(cancel)) {
+                                    last_e = "pausado".into();
+                                    break;
+                                }
+                                ok = Some(data);
+                                break;
+                            }
+                            Err(e) => {
+                                last_e = e;
+                                std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                            }
+                        }
+                    }
+                    if let Some(data) = ok {
+                        let got = done_bytes.fetch_add(data.len() as u64, Relaxed) + data.len() as u64;
+                        let est_total = (got / (idx + 1).max(1)) * seg_count;
+                        total_bytes.store(est_total.max(got), Relaxed);
+                        on_progress(got, est_total.max(got));
+                        ready.lock().unwrap().insert(idx, data);
+                    } else {
+                        let mut f = fatal.lock().unwrap();
+                        if f.is_none() {
+                            *f = Some(if last_e.is_empty() { "pausado".into() } else { last_e });
+                        }
+                        break;
+                    }
+                }
+                active_conns.fetch_sub(1, Relaxed);
+            }));
+        }
+
+        // Thread principal drena segmentos em ordem para o disco assim que ficam prontos.
+        while write_cursor < seg_count {
+            if cancel.load(Relaxed) || fatal.lock().unwrap().is_some() {
+                break;
+            }
+            let chunk = ready.lock().unwrap().remove(&write_cursor);
+            if let Some(bytes) = chunk {
+                if let Err(e) = out_file.write_all(&bytes) {
+                    *writer_err.lock().unwrap() = Some(format!("gravar: {e}"));
+                    cancel.store(true, Relaxed);
+                    break;
+                }
+                write_cursor += 1;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+
+    drop(out_file);
+    if cancel.load(Relaxed) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("pausado".into());
+    }
+    if let Some(e) = writer_err.into_inner().unwrap().or_else(|| fatal.into_inner().unwrap()) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    let final_path = unique_path(dest_dir, &final_name);
+    std::fs::rename(&part_path, &final_path).map_err(|e| format!("finalizar arquivo: {e}"))?;
+
+    // Se for .ts e ffmpeg estiver disponível, tenta remux sem recodificar para .mp4.
+    if !is_fmp4 {
+        if let Some(ff) = find_tool("ffmpeg.exe") {
+            let mp4_name = format!("{}.mp4", final_name.trim_end_matches(".ts"));
+            let mp4_path = unique_path(dest_dir, &mp4_name);
+            let status = Command::new(&ff)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-y", "-i"])
+                .arg(&final_path)
+                .args(["-c", "copy", "-movflags", "+faststart"])
+                .arg(&mp4_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                let _ = std::fs::remove_file(&final_path);
+                return Ok(mp4_path);
+            }
+            let _ = std::fs::remove_file(&mp4_path);
+        }
+    }
+
+    Ok(final_path)
+}
+
+fn remux_url_with_ffmpeg(
+    ff: &Path,
+    url: &str,
+    headers: &[(String, String)],
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    let mut cmd = Command::new(ff);
+    cmd.creation_flags(CREATE_NO_WINDOW).arg("-y");
+    if !headers.is_empty() {
+        let mut h = String::new();
+        for (k, v) in headers {
+            h.push_str(&format!("{k}: {v}\r\n"));
+        }
+        cmd.args(["-headers", &h]);
+    }
+    cmd.args(["-i", url, "-c", "copy", "-movflags", "+faststart"]).arg(out);
+    let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+    loop {
+        if cancel.load(Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(out);
+            return Err("pausado".into());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(out.to_path_buf()),
+            Ok(Some(st)) => {
+                let _ = std::fs::remove_file(out);
+                return Err(format!("ffmpeg falhou ({st})"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(120)),
+            Err(e) => return Err(format!("ffmpeg: {e}")),
+        }
+    }
+}
+
+/// Executa `yt-dlp.exe` em janela oculta com `--concurrent-fragments` e leitura de progresso.
+#[allow(clippy::too_many_arguments)]
+pub fn run_ytdlp_tool(
+    yt: &Path,
+    url: &str,
+    headers: &[(String, String)],
+    dest_dir: &Path,
+    conns: u32,
+    cancel: &AtomicBool,
+    done_bytes: &AtomicU64,
+    total_bytes: &AtomicU64,
+    on_progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("criar pasta: {e}"))?;
+    let mut cmd = Command::new(yt);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let conns_s = conns.clamp(1, MAX_CONNS).to_string();
+    cmd.args([
+        "--no-playlist",
+        "--newline",
+        "--progress",
+        "--concurrent-fragments",
+        &conns_s,
+        "-P",
+    ])
+    .arg(dest_dir)
+    .args(["-o", "%(title).120s [%(id)s].%(ext)s"]);
+
+    if let Some(ff) = find_tool("ffmpeg.exe") {
+        if let Some(dir) = ff.parent() {
+            cmd.arg("--ffmpeg-location").arg(dir);
+        }
+    }
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("content-length") {
+            cmd.arg("--add-header").arg(format!("{k}:{v}"));
+        }
+    }
+    cmd.args(["--print", "after_move:PRISMA_OUT:%(filepath)s", url]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("iniciar yt-dlp: {e}"))?;
+    let stdout = child.stdout.take().ok_or("stdout indisponível")?;
+    let stderr = child.stderr.take();
+
+    let err_tail = Arc::new(Mutex::new(String::new()));
+    let err_tail2 = Arc::clone(&err_tail);
+    let err_thr = stderr.map(|se| {
+        std::thread::spawn(move || {
+            let r = BufReader::new(se);
+            for l in r.lines().map_while(Result::ok) {
+                if !l.trim().is_empty() {
+                    *err_tail2.lock().unwrap() = l;
+                }
+            }
+        })
+    });
+
+    let mut final_file: Option<PathBuf> = None;
+    let reader = BufReader::new(stdout);
+    for line in reader.lines().map_while(Result::ok) {
+        if cancel.load(Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("pausado".into());
+        }
+        if let Some(p) = line.strip_prefix("PRISMA_OUT:") {
+            let p = p.trim();
+            if !p.is_empty() {
+                final_file = Some(PathBuf::from(p));
+            }
+            continue;
+        }
+        if let Some((pct, tot)) = parse_ytdlp_progress(&line) {
+            if tot > 0 {
+                let got = ((pct / 100.0) * tot as f64) as u64;
+                done_bytes.store(got, Relaxed);
+                total_bytes.store(tot, Relaxed);
+                on_progress(got, tot);
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| format!("yt-dlp: {e}"))?;
+    if let Some(t) = err_thr {
+        let _ = t.join();
+    }
+    if cancel.load(Relaxed) {
+        return Err("pausado".into());
+    }
+    if !status.success() {
+        let detail = err_tail.lock().unwrap().clone();
+        return Err(if detail.is_empty() { format!("yt-dlp falhou ({status})") } else { detail });
+    }
+    Ok(final_file.unwrap_or_else(|| dest_dir.to_path_buf()))
+}
+
+/// Analisa linhas como `[download]  42.3% of   120.50MiB at    8.10MiB/s ETA 00:08`.
+pub fn parse_ytdlp_progress(line: &str) -> Option<(f64, u64)> {
+    let rest = line.trim().strip_prefix("[download]")?.trim();
+    let pct_pos = rest.find('%')?;
+    let pct: f64 = rest[..pct_pos].trim().parse().ok()?;
+    let after_of = rest.split(" of ").nth(1)?.trim().trim_start_matches('~').trim();
+    let size_tok = after_of.split_whitespace().next()?.trim_start_matches('~');
+    let tot = parse_human_bytes(size_tok)?;
+    Some((pct.clamp(0.0, 100.0), tot))
+}
+
+fn parse_human_bytes(s: &str) -> Option<u64> {
+    let idx = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    let num: f64 = s[..idx].parse().ok()?;
+    let unit = s[idx..].trim();
+    let mult = match unit {
+        "B" | "" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "KB" | "kB" => 1000.0,
+        "MB" => 1_000_000.0,
+        "GB" => 1_000_000_000.0,
+        _ => return None,
+    };
+    Some((num * mult) as u64)
+}
+
+pub fn ensure_ext(name: &str, ext: &str) -> String {
+    if name.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+        name.to_string()
+    } else {
+        format!("{name}.{ext}")
+    }
+}
+
+pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let p = dir.join(filename);
+    if !p.exists() {
+        return p;
+    }
+    let stem = Path::new(filename).file_stem().and_then(|s| s.to_str()).unwrap_or("arquivo");
+    let ext = Path::new(filename).extension().and_then(|s| s.to_str());
+    for i in 1..1000 {
+        let cand = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let cp = dir.join(cand);
+        if !cp.exists() {
+            return cp;
+        }
+    }
+    dir.join(format!("{stem}_{}.bin", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_master_e_media_m3u8() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\nhd/index.m3u8\n";
+        assert_eq!(
+            parse_m3u8("https://cdn.ex/v/master.m3u8", master).unwrap(),
+            HlsPlan::Master { best_url: "https://cdn.ex/v/hd/index.m3u8".into(), has_separate_audio: false }
+        );
+
+        let media = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg0.m4s\n#EXTINF:4.0,\nseg1.m4s\n";
+        assert_eq!(
+            parse_m3u8("https://cdn.ex/v/hd/index.m3u8", media).unwrap(),
+            HlsPlan::Media {
+                init_url: Some("https://cdn.ex/v/hd/init.mp4".into()),
+                segments: vec!["https://cdn.ex/v/hd/seg0.m4s".into(), "https://cdn.ex/v/hd/seg1.m4s".into()],
+                encrypted: false,
+                is_fmp4: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_progresso_ytdlp() {
+        let (pct, tot) = parse_ytdlp_progress("[download]  42.5% of ~  100.00MiB at    8.10MiB/s ETA 00:08").unwrap();
+        assert!((pct - 42.5).abs() < 0.01);
+        assert_eq!(tot, 100 * 1024 * 1024);
+        assert!(looks_like_video_page("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!looks_like_video_page("https://cdn.ex/video.m3u8"));
+    }
+}

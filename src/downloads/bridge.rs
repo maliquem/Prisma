@@ -1,0 +1,289 @@
+//! Ponte HTTP local (`127.0.0.1:17890`) autenticada por token para a extensão de navegador.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::downloads::http_engine::sanitize_filename;
+
+pub const DEFAULT_PORT: u16 = 17890;
+const MAX_REQ_BYTES: usize = 64 << 10;
+
+#[derive(Deserialize)]
+struct EnqueueBody {
+    url: String,
+    #[serde(default)]
+    mirrors: Vec<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    referer: Option<String>,
+    #[serde(default)]
+    cookie: Option<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+pub struct Bridge {
+    stop: Arc<AtomicBool>,
+    port: u16,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Bridge {
+    pub fn start(port: u16, token: String) -> Result<Self, String> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("porta {port}: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+
+        let handle = std::thread::Builder::new()
+            .name("prisma-dl-bridge".into())
+            .spawn(move || {
+                while !stop2.load(Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let tok = token.clone();
+                            std::thread::spawn(move || handle_client(stream, &tok));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("thread bridge: {e}"))?;
+
+        Ok(Self { stop, port, handle: Some(handle) })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<(String, String)>, Vec<u8>)> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let mut hdr_end = None;
+    while buf.len() < MAX_REQ_BYTES {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            hdr_end = Some(pos + 4);
+            break;
+        }
+    }
+    let hdr_end = hdr_end?;
+    let head_str = std::str::from_utf8(&buf[..hdr_end]).ok()?;
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut headers = Vec::new();
+    let mut content_len = 0usize;
+    for l in lines {
+        if l.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("content-length") {
+                content_len = vt.parse::<usize>().unwrap_or(0).min(MAX_REQ_BYTES);
+            }
+            headers.push((kt.to_string(), vt.to_string()));
+        }
+    }
+
+    let mut body = buf[hdr_end..].to_vec();
+    while body.len() < content_len {
+        let need = (content_len - body.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..need]).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    Some((method, path, headers, body))
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, json: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n\
+        Content-Type: application/json; charset=utf-8\r\n\
+        Content-Length: {}\r\n\
+        Access-Control-Allow-Origin: *\r\n\
+        Access-Control-Allow-Headers: Content-Type, X-Prisma-Token\r\n\
+        Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+        Connection: close\r\n\r\n{json}",
+        json.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn handle_client(mut stream: TcpStream, expected_token: &str) {
+    let Some((method, path, headers, body)) = read_http_request(&mut stream) else {
+        return;
+    };
+    if method == "OPTIONS" {
+        write_json(&mut stream, "204 No Content", "");
+        return;
+    }
+
+    let token = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-prisma-token"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    if !ct_eq(token, expected_token) {
+        write_json(&mut stream, "401 Unauthorized", r#"{"ok":false,"error":"token inválido"}"#);
+        return;
+    }
+
+    match (method.as_str(), path.split('?').next().unwrap_or("/")) {
+        ("GET", "/ping") => {
+            let mgr = super::manager();
+            let resp = serde_json::json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "ytdlp": super::media::find_tool("yt-dlp.exe").is_some(),
+                "ffmpeg": super::media::find_tool("ffmpeg.exe").is_some(),
+                "default_dir": mgr.default_dir().to_string_lossy(),
+            });
+            write_json(&mut stream, "200 OK", &resp.to_string());
+        }
+        ("GET", "/jobs") => {
+            let snap = super::manager().snapshot();
+            let list: Vec<_> = snap
+                .iter()
+                .take(20)
+                .map(|j| {
+                    serde_json::json!({
+                        "id": j.id,
+                        "filename": j.filename,
+                        "kind": j.kind.label(),
+                        "state": j.state.label(),
+                        "done": j.done_bytes,
+                        "total": j.total_bytes,
+                        "speed_bps": j.speed_bps,
+                        "conns": j.active_conns,
+                        "error": j.error,
+                    })
+                })
+                .collect();
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "jobs": list }).to_string());
+        }
+        ("POST", "/enqueue") => {
+            let Ok(req) = serde_json::from_slice::<EnqueueBody>(&body) else {
+                write_json(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"JSON inválido"}"#);
+                return;
+            };
+            if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+                write_json(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"URL deve usar http:// ou https://"}"#);
+                return;
+            }
+            let mirrors: Vec<String> = req
+                .mirrors
+                .into_iter()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .collect();
+            let mut hdrs = Vec::new();
+            if let Some(r) = req.referer.filter(|s| !s.trim().is_empty()) {
+                hdrs.push(("Referer".into(), r));
+            }
+            if let Some(c) = req.cookie.filter(|s| !s.trim().is_empty()) {
+                hdrs.push(("Cookie".into(), c));
+            }
+            if let Some(ua) = req.user_agent.filter(|s| !s.trim().is_empty()) {
+                hdrs.push(("User-Agent".into(), ua));
+            }
+            let filename = req.filename.map(|f| sanitize_filename(&f, "download.bin"));
+            let force_ytdlp = req.kind.as_deref() == Some("page");
+            match super::manager().enqueue_ex(req.url, mirrors, hdrs, filename, None, force_ytdlp) {
+                Ok(id) => {
+                    write_json(&mut stream, "202 Accepted", &serde_json::json!({ "ok": true, "id": id }).to_string());
+                }
+                Err(e) => {
+                    write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": e }).to_string());
+                }
+            }
+        }
+        _ => write_json(&mut stream, "404 Not Found", r#"{"ok":false,"error":"rota desconhecida"}"#),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_autentica_e_valida_enqueue() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let b = Bridge::start(port, "segredo_12345678".into()).unwrap();
+        let send = |raw: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        let unauth = send("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+
+        let ok = send("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Prisma-Token: segredo_12345678\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200"));
+        assert!(ok.contains("\"ok\":true"));
+
+        let bad_body = r#"{"url":"file:///C:/Windows/System32/cmd.exe"}"#;
+        let bad = send(&format!(
+            "POST /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Prisma-Token: segredo_12345678\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        ));
+        assert!(bad.starts_with("HTTP/1.1 400"));
+        drop(b);
+    }
+}

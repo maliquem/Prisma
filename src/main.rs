@@ -8,6 +8,7 @@ mod cfg_bundle;
 mod config;
 mod games;
 mod crash;
+mod downloads;
 mod erase;
 mod hdr_menu;
 mod i18n;

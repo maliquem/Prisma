@@ -1,0 +1,899 @@
+//! Gerenciador de downloads do Prisma: fila persistente, motor multi-conexão/multi-mirror,
+//! suporte a HLS (`.m3u8`) + `yt-dlp`, limitador de taxa e ponte HTTP para extensão de navegador.
+
+pub mod bridge;
+pub mod http_engine;
+pub mod media;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::backup::http::RateLimiter;
+use bridge::Bridge;
+use http_engine::{
+    bitmask_words, choose_block_size, download_to_part, filename_from_url, mark_block_done, probe,
+    sanitize_filename, BenchResult, DownloadHooks, Session, MAX_CONNS,
+};
+use media::{download_hls, find_tool, is_hls_url, looks_like_video_page, run_ytdlp_tool, tools_dir, unique_path};
+
+pub const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobKind {
+    Http,
+    Hls,
+    YtDlp,
+}
+
+impl JobKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP",
+            Self::Hls => "HLS",
+            Self::YtDlp => "yt-dlp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobState {
+    Queued,
+    Probing,
+    Downloading,
+    Paused,
+    Merging,
+    Done,
+    Failed,
+}
+
+impl JobState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Na fila",
+            Self::Probing => "Consultando",
+            Self::Downloading => "Baixando",
+            Self::Paused => "Pausado",
+            Self::Merging => "Finalizando",
+            Self::Done => "Concluído",
+            Self::Failed => "Erro",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Probing | Self::Downloading | Self::Merging)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default, skip_serializing)]
+    pub headers: Vec<(String, String)>,
+    pub filename: String,
+    pub dest_dir: PathBuf,
+    pub part_path: PathBuf,
+    pub final_path: PathBuf,
+    pub kind: JobKind,
+    pub state: JobState,
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+    #[serde(skip)]
+    pub speed_bps: f64,
+    #[serde(skip)]
+    pub eta_secs: Option<u64>,
+    pub connections: u32,
+    #[serde(skip)]
+    pub active_conns: u32,
+    pub range_ok: bool,
+    pub block_size: u64,
+    #[serde(default)]
+    pub done_blocks: Vec<u64>,
+    pub error: Option<String>,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BenchSnapshot {
+    pub running: bool,
+    pub result: Option<BenchResult>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolInstallSnapshot {
+    pub running: bool,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PersistedStore {
+    #[serde(default)]
+    jobs: Vec<Job>,
+    #[serde(default)]
+    default_dir: Option<PathBuf>,
+    #[serde(default)]
+    default_conns: Option<u32>,
+    #[serde(default)]
+    limit_mb_s: Option<u32>,
+}
+
+struct LiveControl {
+    cancel: Arc<AtomicBool>,
+    active_conns: Arc<AtomicU32>,
+    done_bytes: Arc<AtomicU64>,
+    total_bytes: Arc<AtomicU64>,
+}
+
+pub struct Manager {
+    jobs: Mutex<Vec<Job>>,
+    live: Mutex<HashMap<String, LiveControl>>,
+    bridge: Mutex<Option<Bridge>>,
+    bench: Mutex<BenchSnapshot>,
+    tool_install: Mutex<ToolInstallSnapshot>,
+    default_dir: Mutex<PathBuf>,
+    default_conns: AtomicU32,
+    limiter: Arc<RateLimiter>,
+    token: String,
+    rev: AtomicU64,
+    seq: AtomicU64,
+    wake_hwnd: AtomicIsize,
+    wake_msg: AtomicU32,
+}
+
+static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
+
+pub fn manager() -> &'static Arc<Manager> {
+    MANAGER.get_or_init(|| Arc::new(Manager::load()))
+}
+
+pub fn revision() -> u64 {
+    manager().rev.load(Relaxed)
+}
+
+pub fn set_wake(hwnd: HWND, msg: u32) {
+    let m = manager();
+    m.wake_hwnd.store(hwnd.0 as isize, Relaxed);
+    m.wake_msg.store(msg, Relaxed);
+}
+
+fn dir_root() -> PathBuf {
+    crate::config::data_dir().join("downloads")
+}
+
+fn store_path() -> PathBuf {
+    dir_root().join("jobs.json")
+}
+
+fn token_path() -> PathBuf {
+    dir_root().join("token.txt")
+}
+
+fn system_downloads_dir() -> PathBuf {
+    unsafe {
+        if let Ok(pw) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
+            let s = pw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pw.0 as *const _));
+            if !s.is_empty() {
+                return PathBuf::from(s);
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Downloads"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn gen_token() -> String {
+    let mut bytes = [0u8; 16];
+    let ok = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok();
+    if !ok {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let mix = now ^ ((std::process::id() as u128) << 64);
+        bytes.copy_from_slice(&mix.to_le_bytes());
+    }
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn load_or_create_token() -> String {
+    let p = token_path();
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        let t = raw.trim();
+        if t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return t.to_string();
+        }
+    }
+    let tok = gen_token();
+    let _ = std::fs::create_dir_all(dir_root());
+    let _ = std::fs::write(&p, &tok);
+    tok
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Manager {
+    fn load() -> Self {
+        let mut store: PersistedStore = std::fs::read_to_string(store_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        for j in &mut store.jobs {
+            if j.state.is_active() {
+                j.state = JobState::Paused;
+            }
+            j.active_conns = 0;
+            j.speed_bps = 0.0;
+            j.eta_secs = None;
+        }
+
+        let default_dir = store.default_dir.filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(system_downloads_dir);
+        let default_conns = store.default_conns.unwrap_or(8).clamp(1, MAX_CONNS);
+        let limiter = Arc::new(RateLimiter::new((store.limit_mb_s.unwrap_or(0) as u64) << 20));
+        let token = load_or_create_token();
+
+        Self {
+            jobs: Mutex::new(store.jobs),
+            live: Mutex::new(HashMap::new()),
+            bridge: Mutex::new(None),
+            bench: Mutex::new(BenchSnapshot::default()),
+            tool_install: Mutex::new(ToolInstallSnapshot::default()),
+            default_dir: Mutex::new(default_dir),
+            default_conns: AtomicU32::new(default_conns),
+            limiter,
+            token,
+            rev: AtomicU64::new(1),
+            seq: AtomicU64::new(1),
+            wake_hwnd: AtomicIsize::new(0),
+            wake_msg: AtomicU32::new(0),
+        }
+    }
+
+    fn bump(&self) {
+        self.rev.fetch_add(1, Relaxed);
+        let h = self.wake_hwnd.load(Relaxed);
+        let msg = self.wake_msg.load(Relaxed);
+        if h != 0 && msg != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn save(&self) {
+        let store = PersistedStore {
+            jobs: self.jobs.lock().unwrap().clone(),
+            default_dir: Some(self.default_dir.lock().unwrap().clone()),
+            default_conns: Some(self.default_conns.load(Relaxed)),
+            limit_mb_s: Some(self.limiter.mb_s()),
+        };
+        let _ = std::fs::create_dir_all(dir_root());
+        if let Ok(json) = serde_json::to_string_pretty(&store) {
+            let p = store_path();
+            let tmp = dir_root().join("jobs.json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<Job> {
+        let mut jobs = self.jobs.lock().unwrap().clone();
+        let live = self.live.lock().unwrap();
+        for j in &mut jobs {
+            if let Some(ctl) = live.get(&j.id) {
+                j.active_conns = ctl.active_conns.load(Relaxed);
+                let done = ctl.done_bytes.load(Relaxed);
+                if done > j.done_bytes || j.kind != JobKind::Http {
+                    j.done_bytes = done;
+                }
+                let tot = ctl.total_bytes.load(Relaxed);
+                if tot > 0 {
+                    j.total_bytes = tot;
+                }
+            }
+        }
+        jobs
+    }
+
+    pub fn default_dir(&self) -> PathBuf {
+        self.default_dir.lock().unwrap().clone()
+    }
+
+    pub fn set_default_dir(&self, dir: PathBuf) {
+        if !dir.as_os_str().is_empty() {
+            *self.default_dir.lock().unwrap() = dir;
+            self.save();
+            self.bump();
+        }
+    }
+
+    pub fn default_conns(&self) -> u32 {
+        self.default_conns.load(Relaxed)
+    }
+
+    pub fn set_default_conns(&self, n: u32) {
+        self.default_conns.store(n.clamp(1, MAX_CONNS), Relaxed);
+        self.save();
+        self.bump();
+    }
+
+    pub fn limit_mb_s(&self) -> u32 {
+        self.limiter.mb_s()
+    }
+
+    pub fn set_limit_mb_s(&self, mb: u32) {
+        self.limiter.set_mb_s(mb);
+        self.save();
+        self.bump();
+    }
+
+    pub fn bridge_token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn bridge_port(&self) -> u16 {
+        self.bridge.lock().unwrap().as_ref().map_or(bridge::DEFAULT_PORT, |b| b.port())
+    }
+
+    pub fn bridge_running(&self) -> bool {
+        self.bridge.lock().unwrap().is_some()
+    }
+
+    pub fn start_bridge(&self) -> Result<(), String> {
+        let mut guard = self.bridge.lock().unwrap();
+        if guard.is_some() {
+            return Ok(());
+        }
+        let b = Bridge::start(bridge::DEFAULT_PORT, self.token.clone())?;
+        *guard = Some(b);
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn stop_bridge(&self) {
+        let old = self.bridge.lock().unwrap().take();
+        drop(old);
+        self.bump();
+    }
+
+    pub fn enqueue(&self, url: String, mirrors: Vec<String>, dir: Option<PathBuf>) -> Result<String, String> {
+        self.enqueue_ex(url, mirrors, Vec::new(), None, dir, false)
+    }
+
+    pub fn enqueue_ex(
+        &self,
+        url: String,
+        mirrors: Vec<String>,
+        headers: Vec<(String, String)>,
+        filename: Option<String>,
+        dir: Option<PathBuf>,
+        force_ytdlp: bool,
+    ) -> Result<String, String> {
+        let url = url.trim().to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err("URL precisa começar com http:// ou https://".into());
+        }
+        let dest_dir = dir.unwrap_or_else(|| self.default_dir());
+        let kind = if force_ytdlp || looks_like_video_page(&url) {
+            JobKind::YtDlp
+        } else if is_hls_url(&url) {
+            JobKind::Hls
+        } else {
+            JobKind::Http
+        };
+
+        let id = format!("dl_{}_{}", now_secs(), self.seq.fetch_add(1, Relaxed));
+        let fname = filename
+            .map(|f| sanitize_filename(&f, "download.bin"))
+            .unwrap_or_else(|| {
+                if kind == JobKind::YtDlp {
+                    "video".into()
+                } else {
+                    filename_from_url(&url)
+                }
+            });
+        let conns = self.default_conns();
+        let job = Job {
+            id: id.clone(),
+            url,
+            mirrors,
+            headers,
+            filename: fname.clone(),
+            dest_dir: dest_dir.clone(),
+            part_path: dest_dir.join(format!("{fname}.prisma-part")),
+            final_path: dest_dir.join(&fname),
+            kind,
+            state: JobState::Queued,
+            total_bytes: 0,
+            done_bytes: 0,
+            speed_bps: 0.0,
+            eta_secs: None,
+            connections: conns,
+            active_conns: 0,
+            range_ok: false,
+            block_size: 1 << 20,
+            done_blocks: Vec::new(),
+            error: None,
+            created_at: now_secs(),
+        };
+
+        self.jobs.lock().unwrap().insert(0, job);
+        self.save();
+        self.bump();
+        self.spawn_worker(&id);
+        Ok(id)
+    }
+
+    pub fn pause(&self, id: &str) {
+        if let Some(ctl) = self.live.lock().unwrap().get(id) {
+            ctl.cancel.store(true, Relaxed);
+        } else {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(j) = jobs.iter_mut().find(|j| j.id == id && j.state.is_active()) {
+                j.state = JobState::Paused;
+                j.speed_bps = 0.0;
+                j.eta_secs = None;
+            }
+            drop(jobs);
+            self.save();
+            self.bump();
+        }
+    }
+
+    pub fn resume(&self, id: &str) {
+        let should = {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                if matches!(j.state, JobState::Paused | JobState::Failed) {
+                    j.state = JobState::Queued;
+                    j.error = None;
+                    j.connections = self.default_conns();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should {
+            self.save();
+            self.bump();
+            self.spawn_worker(id);
+        }
+    }
+
+    pub fn remove(&self, id: &str, delete_files: bool) {
+        self.pause(id);
+        let removed = {
+            let mut jobs = self.jobs.lock().unwrap();
+            let pos = jobs.iter().position(|j| j.id == id);
+            pos.map(|i| jobs.remove(i))
+        };
+        if let Some(j) = removed {
+            if delete_files {
+                let _ = std::fs::remove_file(&j.part_path);
+                if j.state == JobState::Done {
+                    let _ = std::fs::remove_file(&j.final_path);
+                }
+            } else if j.state != JobState::Done {
+                let _ = std::fs::remove_file(&j.part_path);
+            }
+            self.save();
+            self.bump();
+        }
+    }
+
+    pub fn clear_finished(&self) {
+        self.jobs.lock().unwrap().retain(|j| j.state != JobState::Done);
+        self.save();
+        self.bump();
+    }
+
+    fn spawn_worker(&self, id: &str) {
+        let id = id.to_string();
+        let mgr = Arc::clone(manager());
+        std::thread::spawn(move || mgr.run_job(&id));
+    }
+
+    fn run_job(self: Arc<Self>, id: &str) {
+        let Some(job_init) = self.jobs.lock().unwrap().iter().find(|j| j.id == id).cloned() else {
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicU32::new(0));
+        let done_bytes = Arc::new(AtomicU64::new(job_init.done_bytes));
+        let total_bytes = Arc::new(AtomicU64::new(job_init.total_bytes));
+
+        self.live.lock().unwrap().insert(
+            id.to_string(),
+            LiveControl {
+                cancel: Arc::clone(&cancel),
+                active_conns: Arc::clone(&active_conns),
+                done_bytes: Arc::clone(&done_bytes),
+                total_bytes: Arc::clone(&total_bytes),
+            },
+        );
+
+        // Thread leve de telemetria (velocidade EMA + ETA + refresh UI a cada 250 ms).
+        let mon_stop = Arc::new(AtomicBool::new(false));
+        let mon_stop2 = Arc::clone(&mon_stop);
+        let mon_mgr = Arc::clone(&self);
+        let mon_id = id.to_string();
+        let mon_done = Arc::clone(&done_bytes);
+        let mon_tot = Arc::clone(&total_bytes);
+        let mon_conns = Arc::clone(&active_conns);
+        let monitor = std::thread::spawn(move || {
+            let mut last_bytes = mon_done.load(Relaxed);
+            let mut last_t = Instant::now();
+            let mut ema = 0.0f64;
+            while !mon_stop2.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                if mon_stop2.load(Relaxed) {
+                    break;
+                }
+                let now_b = mon_done.load(Relaxed);
+                let dt = last_t.elapsed().as_secs_f64().max(0.05);
+                let inst = now_b.saturating_sub(last_bytes) as f64 / dt;
+                ema = if ema == 0.0 { inst } else { ema * 0.6 + inst * 0.4 };
+                last_bytes = now_b;
+                last_t = Instant::now();
+                let tot = mon_tot.load(Relaxed);
+                let eta = if tot > now_b && ema > 1.0 {
+                    Some(((tot - now_b) as f64 / ema) as u64)
+                } else {
+                    None
+                };
+                if let Some(j) = mon_mgr.jobs.lock().unwrap().iter_mut().find(|j| j.id == mon_id) {
+                    j.done_bytes = now_b;
+                    if tot > 0 {
+                        j.total_bytes = tot;
+                    }
+                    j.speed_bps = ema;
+                    j.eta_secs = eta;
+                    j.active_conns = mon_conns.load(Relaxed);
+                }
+                mon_mgr.bump();
+            }
+        });
+
+        let result = self.execute_job(id, &job_init, &cancel, &active_conns, &done_bytes, &total_bytes);
+
+        mon_stop.store(true, Relaxed);
+        let _ = monitor.join();
+        self.live.lock().unwrap().remove(id);
+
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                j.active_conns = 0;
+                j.speed_bps = 0.0;
+                j.eta_secs = None;
+                match result {
+                    Ok(final_path) => {
+                        j.state = JobState::Done;
+                        j.final_path = final_path.clone();
+                        if let Some(name) = final_path.file_name().and_then(|s| s.to_str()) {
+                            j.filename = name.to_string();
+                        }
+                        if j.total_bytes > 0 {
+                            j.done_bytes = j.total_bytes;
+                        } else {
+                            j.done_bytes = done_bytes.load(Relaxed);
+                            j.total_bytes = j.done_bytes;
+                        }
+                        j.headers.clear();
+                        j.error = None;
+                    }
+                    Err(e) if e == "pausado" => {
+                        j.state = JobState::Paused;
+                        j.error = None;
+                    }
+                    Err(e) => {
+                        j.state = JobState::Failed;
+                        j.error = Some(e);
+                    }
+                }
+            }
+        }
+        self.save();
+        self.bump();
+    }
+
+    fn set_state(&self, id: &str, state: JobState) {
+        if let Some(j) = self.jobs.lock().unwrap().iter_mut().find(|j| j.id == id) {
+            j.state = state;
+        }
+        self.bump();
+    }
+
+    fn execute_job(
+        &self,
+        id: &str,
+        init: &Job,
+        cancel: &AtomicBool,
+        active_conns: &AtomicU32,
+        done_bytes: &AtomicU64,
+        total_bytes: &AtomicU64,
+    ) -> Result<PathBuf, String> {
+        if init.kind == JobKind::YtDlp {
+            let Some(yt) = find_tool("yt-dlp.exe") else {
+                return Err("yt-dlp.exe não encontrado (clique em 'Instalar yt-dlp' na aba Downloads)".into());
+            };
+            self.set_state(id, JobState::Downloading);
+            return run_ytdlp_tool(
+                &yt,
+                &init.url,
+                &init.headers,
+                &init.dest_dir,
+                init.connections,
+                cancel,
+                done_bytes,
+                total_bytes,
+                &|got, tot| {
+                    done_bytes.store(got, Relaxed);
+                    total_bytes.store(tot, Relaxed);
+                },
+            );
+        }
+
+        let session = Arc::new(Session::new()?);
+
+        if init.kind == JobKind::Hls {
+            self.set_state(id, JobState::Downloading);
+            return download_hls(
+                &session,
+                &init.url,
+                &init.headers,
+                &init.dest_dir,
+                Some(&init.filename),
+                init.connections,
+                cancel,
+                active_conns,
+                done_bytes,
+                total_bytes,
+                &self.limiter,
+                &|got, tot| {
+                    done_bytes.store(got, Relaxed);
+                    total_bytes.store(tot, Relaxed);
+                },
+            );
+        }
+
+        // HTTP: se ainda não consultou (ou ainda não tem tamanho), faz probe.
+        self.set_state(id, JobState::Probing);
+        let mut urls = Vec::with_capacity(1 + init.mirrors.len());
+        let info = probe(&session, &init.url, &init.headers)?;
+
+        // Se o MIME indicar playlist HLS disfarçada, desvia para o motor HLS.
+        let ct_low = info.content_type.to_ascii_lowercase();
+        if ct_low.contains("mpegurl") || is_hls_url(&info.final_url) {
+            {
+                let mut jobs = self.jobs.lock().unwrap();
+                if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                    j.kind = JobKind::Hls;
+                    j.state = JobState::Downloading;
+                }
+            }
+            return download_hls(
+                &session,
+                &info.final_url,
+                &init.headers,
+                &init.dest_dir,
+                Some(&init.filename),
+                init.connections,
+                cancel,
+                active_conns,
+                done_bytes,
+                total_bytes,
+                &self.limiter,
+                &|got, tot| {
+                    done_bytes.store(got, Relaxed);
+                    total_bytes.store(tot, Relaxed);
+                },
+            );
+        }
+
+        urls.push(info.final_url.clone());
+        for m in &init.mirrors {
+            if let Ok(mi) = probe(&session, m, &init.headers) {
+                if mi.total_bytes == info.total_bytes && mi.range_ok {
+                    urls.push(mi.final_url);
+                }
+            }
+        }
+
+        let (part_path, final_name, block_size, mask, conns) = {
+            let mut jobs = self.jobs.lock().unwrap();
+            let j = jobs.iter_mut().find(|j| j.id == id).ok_or("tarefa removida")?;
+            let resuming = j.total_bytes == info.total_bytes && j.total_bytes > 0 && j.part_path.exists() && !j.done_blocks.is_empty();
+            if !resuming {
+                let chosen_name = if j.filename == "download.bin" || j.filename == filename_from_url(&init.url) {
+                    info.filename.clone()
+                } else {
+                    j.filename.clone()
+                };
+                j.filename = sanitize_filename(&chosen_name, "download.bin");
+                j.final_path = unique_path(&j.dest_dir, &j.filename);
+                let part_name = format!(
+                    "{}.prisma-part",
+                    j.final_path.file_name().and_then(|s| s.to_str()).unwrap_or(&j.filename)
+                );
+                j.part_path = j.dest_dir.join(part_name);
+                j.total_bytes = info.total_bytes;
+                j.range_ok = info.range_ok;
+                j.block_size = choose_block_size(info.total_bytes, j.connections);
+                let total_blocks = if info.total_bytes > 0 && info.range_ok {
+                    info.total_bytes.div_ceil(j.block_size) as usize
+                } else {
+                    0
+                };
+                j.done_blocks = vec![0u64; bitmask_words(total_blocks)];
+                j.done_bytes = 0;
+            }
+            j.state = JobState::Downloading;
+            total_bytes.store(j.total_bytes, Relaxed);
+            (j.part_path.clone(), j.filename.clone(), j.block_size, j.done_blocks.clone(), j.connections)
+        };
+        self.save();
+        self.bump();
+
+        let last_save = Mutex::new(Instant::now());
+        let hooks = DownloadHooks {
+            cancel,
+            active_conns,
+            done_bytes,
+            limiter: &self.limiter,
+            on_block: &|idx, done_b| {
+                {
+                    let mut jobs = self.jobs.lock().unwrap();
+                    if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                        mark_block_done(&mut j.done_blocks, idx);
+                        j.done_bytes = done_b;
+                    }
+                }
+                let mut ls = last_save.lock().unwrap();
+                if ls.elapsed() >= Duration::from_secs(2) {
+                    *ls = Instant::now();
+                    drop(ls);
+                    self.save();
+                }
+            },
+        };
+
+        download_to_part(
+            &session,
+            &urls,
+            &init.headers,
+            &part_path,
+            info.total_bytes,
+            info.range_ok,
+            block_size,
+            conns,
+            &mask,
+            &hooks,
+        )?;
+
+        self.set_state(id, JobState::Merging);
+        let final_dest = unique_path(&init.dest_dir, &final_name);
+        std::fs::rename(&part_path, &final_dest).map_err(|e| format!("renomear arquivo: {e}"))?;
+        Ok(final_dest)
+    }
+
+    pub fn bench_snapshot(&self) -> BenchSnapshot {
+        self.bench.lock().unwrap().clone()
+    }
+
+    pub fn start_bench(&self, url: String, conns: u32) {
+        {
+            let mut b = self.bench.lock().unwrap();
+            if b.running {
+                return;
+            }
+            *b = BenchSnapshot { running: true, result: None, error: None };
+        }
+        self.bump();
+        let mgr = Arc::clone(manager());
+        std::thread::spawn(move || {
+            let res = http_engine::benchmark_url(&url, conns, 16 << 20);
+            {
+                let mut b = mgr.bench.lock().unwrap();
+                b.running = false;
+                match res {
+                    Ok(r) => b.result = Some(r),
+                    Err(e) => b.error = Some(e),
+                }
+            }
+            mgr.bump();
+        });
+    }
+
+    pub fn tool_install_snapshot(&self) -> ToolInstallSnapshot {
+        self.tool_install.lock().unwrap().clone()
+    }
+
+    pub fn install_ytdlp(&self) {
+        {
+            let mut t = self.tool_install.lock().unwrap();
+            if t.running {
+                return;
+            }
+            *t = ToolInstallSnapshot { running: true, done: false, error: None };
+        }
+        self.bump();
+        let mgr = Arc::clone(manager());
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(), String> {
+                let dir = tools_dir();
+                std::fs::create_dir_all(&dir).map_err(|e| format!("criar pasta tools: {e}"))?;
+                let session = Arc::new(Session::new()?);
+                let info = probe(&session, YTDLP_RELEASE_URL, &[])?;
+                let part = dir.join("yt-dlp.exe.prisma-part");
+                let dst = dir.join("yt-dlp.exe");
+                let cancel = AtomicBool::new(false);
+                let active = AtomicU32::new(0);
+                let done = AtomicU64::new(0);
+                let bs = choose_block_size(info.total_bytes, 8);
+                let tb = if info.total_bytes > 0 && info.range_ok {
+                    info.total_bytes.div_ceil(bs) as usize
+                } else {
+                    0
+                };
+                let mask = vec![0u64; bitmask_words(tb)];
+                let hooks = DownloadHooks {
+                    cancel: &cancel,
+                    active_conns: &active,
+                    done_bytes: &done,
+                    limiter: &RateLimiter::new(0),
+                    on_block: &|_, _| {},
+                };
+                download_to_part(
+                    &session,
+                    &[info.final_url],
+                    &[],
+                    &part,
+                    info.total_bytes,
+                    info.range_ok,
+                    bs,
+                    8,
+                    &mask,
+                    &hooks,
+                )?;
+                let _ = std::fs::remove_file(&dst);
+                std::fs::rename(&part, &dst).map_err(|e| format!("instalar yt-dlp.exe: {e}"))?;
+                Ok(())
+            })();
+            {
+                let mut t = mgr.tool_install.lock().unwrap();
+                t.running = false;
+                match res {
+                    Ok(()) => t.done = true,
+                    Err(e) => t.error = Some(e),
+                }
+            }
+            mgr.bump();
+        });
+    }
+}

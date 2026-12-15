@@ -5519,3 +5519,48 @@ SMART confirma hardware saudável (seguro verificar NTFS).	SMART confirms health
 Leia o SMART como Admin antes de rodar reparos intensivos.	Read SMART as Admin before running intensive repairs.
 1. Abra Discos e redes > Ferramentas no Prisma e clique em Analisar (somente leitura) para {}.	1. Open Disks and networks > Tools in Prisma and click Analyze (read-only) for {}.
 Abrir Discos e redes	Open Disks and networks
+
+Downloads	Downloads
+Gerenciador multi-conexão/multi-mirror, vídeos HLS/yt-dlp e extensão.	Multi-connection/multi-mirror manager, HLS/yt-dlp videos and browser extension.
+Motor multi-conexão/multi-mirror, vídeos HLS/yt-dlp e captura pelo navegador.	Multi-connection/multi-mirror engine, HLS/yt-dlp videos and browser capture.
+Página Downloads	Downloads page
+Testar velocidade	Speed test
+Medindo…	Testing…
+Limpar concluídos	Clear finished
+Cole a URL do arquivo, .m3u8 ou vídeo (YouTube, etc.)…	Paste file, .m3u8 or video URL (YouTube, etc.)…
+Colar	Paste
+Baixar	Download
+Mirrors opcionais (URLs extras separadas por espaço)	Optional mirrors (extra URLs separated by spaces)
+{} conexões	{} connections
+Sem limite	Unlimited
+Salvar em: {}	Save to: {}
+Trocar pasta…	Change folder…
+Extensão: 127.0.0.1:{}	Extension: 127.0.0.1:{}
+Extensão: parada	Extension: stopped
+Copiar token	Copy token
+Pasta extensão	Extension folder
+yt-dlp pronto	yt-dlp ready
+Instalar yt-dlp	Install yt-dlp
+Baixando…	Downloading…
+Resultado do benchmark de velocidade	Speed benchmark result
+Benchmark indisponível	Benchmark unavailable
+Falha ao instalar yt-dlp	Failed to install yt-dlp
+1 conexão: {} MB/s ({} ms)  |  {} conexões: {} MB/s ({} ms)  →  {}× mais rápido ({})	1 connection: {} MB/s ({} ms)  |  {} connections: {} MB/s ({} ms)  →  {}× faster ({})
+Todos	All
+Ativos	Active
+Concluídos	Done
+Velocidade total: {}	Total speed: {}
+Nenhum download aqui ainda.	No downloads here yet.
+Cole uma URL acima ou instale a extensão do navegador em chrome://extensions.	Paste a URL above or install the browser extension at chrome://extensions.
+Na fila	Queued
+Consultando	Probing
+Baixando	Downloading
+Pausado	Paused
+Finalizando	Finalizing
+Concluído	Done
+Erro	Error
+{} · concluído	{} · done
+Pasta	Folder
+Pausar	Pause
+Retomar	Resume
+Tentar	Retry
