@@ -97,6 +97,7 @@ pub fn folder_picked(app: &mut App, path: PathBuf) {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
+    #[cfg(debug_assertions)]
     if app.dl.test_notif {
         draw_notif_showcase(ui, a);
         return;
