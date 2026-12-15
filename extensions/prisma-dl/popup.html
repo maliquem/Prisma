@@ -7,35 +7,42 @@
 </head>
 <body>
   <header>
-    <div class="title">Prisma Downloads</div>
-    <span id="status-pill" class="pill warn">Desconectado</span>
+    <div class="brand">
+      <img src="icons/icon32.png" alt="Prisma" class="logo" />
+      <div class="title">Prisma Downloads</div>
+    </div>
+    <span id="status-pill" class="pill warn">Conectando…</span>
   </header>
 
   <section class="card">
-    <div class="row">
-      <input id="token" type="password" placeholder="Cole o token do Prisma (aba Downloads)" />
-      <button id="save-token" class="btn">Salvar</button>
-    </div>
-    <label class="toggle">
+    <label class="toggle first">
       <input id="auto-capture" type="checkbox" checked />
       <span>Capturar downloads do navegador automaticamente</span>
     </label>
+    <label class="toggle">
+      <input id="video-overlay" type="checkbox" checked />
+      <span>Mostrar ícone do Prisma sobre vídeos na página</span>
+    </label>
+    <details id="advanced-box" class="advanced">
+      <summary>Configuração avançada (token manual)</summary>
+      <div class="row adv-row">
+        <input id="token" type="password" placeholder="Token preenchido automaticamente pelo Prisma" />
+        <button id="save-token" class="btn">Salvar</button>
+      </div>
+    </details>
   </section>
 
-  <section class="actions">
-    <div class="row">
-      <select id="video-quality" title="Resolução do vídeo">
-        <option value="default">Padrão Prisma</option>
-        <option value="best">Melhor</option>
-        <option value="2160">4K (2160p)</option>
-        <option value="1440">1440p</option>
-        <option value="1080">1080p</option>
-        <option value="720">720p</option>
-        <option value="480">480p</option>
-        <option value="360">360p</option>
-        <option value="audio">Só áudio</option>
-      </select>
-      <button id="dl-page" class="btn primary grow">Baixar vídeo (yt-dlp)</button>
+  <section class="card actions">
+    <div class="section-title">Baixar vídeo desta página (todas as opções)</div>
+    <div id="quality-grid" class="qgrid">
+      <button class="qopt" data-q="best">Melhor vídeo</button>
+      <button class="qopt" data-q="2160">4K (2160p)</button>
+      <button class="qopt" data-q="1440">1440p</button>
+      <button class="qopt" data-q="1080">1080p</button>
+      <button class="qopt" data-q="720">720p</button>
+      <button class="qopt" data-q="480">480p</button>
+      <button class="qopt" data-q="360">360p</button>
+      <button class="qopt audio" data-q="audio">Só áudio (MP3)</button>
     </div>
   </section>
 

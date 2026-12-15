@@ -12,7 +12,7 @@ use crate::downloads::{
     self,
     http_engine::BenchResult,
     media::{find_tool, tools_dir},
-    BenchSnapshot, Job, JobKind, JobState, ToolInstallSnapshot, VideoQuality,
+    BenchSnapshot, FileCategory, Job, JobKind, JobState, ToolInstallSnapshot, VideoQuality,
 };
 use crate::paste::size_text;
 
@@ -26,6 +26,7 @@ pub struct Data {
     pub url: String,
     pub mirrors: String,
     pub filter: usize,
+    pub cat_filter: Option<FileCategory>,
     pub rev: u64,
     read_at: Option<Instant>,
     pub snap: Vec<Job>,
@@ -35,6 +36,7 @@ pub struct Data {
     pub conns: u32,
     pub limit_mb: u32,
     pub quality: VideoQuality,
+    pub convert_ts_mp4: bool,
     pub bridge_on: bool,
     pub notice: Option<(bool, String)>,
     pub test: bool,
@@ -60,6 +62,7 @@ impl Data {
         self.conns = mgr.default_conns();
         self.limit_mb = mgr.limit_mb_s();
         self.quality = mgr.video_quality();
+        self.convert_ts_mp4 = mgr.convert_ts_to_mp4();
         self.bridge_on = mgr.bridge_running();
     }
 }
@@ -215,12 +218,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     y += add_h + 10.0;
 
-    // Cartão 2: Ponte da extensão + ferramentas de vídeo (yt-dlp / ffmpeg).
-    let bar_h = 46.0;
+    // Cartão 2: Ponte da extensão, instalação em 1 clique, ferramentas de vídeo e opção .ts → .mp4.
+    let bar_h = 84.0;
     ui.card(rect(x, y, w, bar_h));
-    let by = y + 8.0;
-    let tok_w = 116.0;
-    let ext_w = 132.0;
+    let by = y + 10.0;
+    let ext_w = 128.0;
     let (yt_ok, ff_ok) = if app.dl.test {
         (true, true)
     } else {
@@ -252,11 +254,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     rx -= yt_btn_w;
     if yt_ok {
         ui.badge_raw(rx, by + 4.0, 22.0, &yt_lbl_tr, OK);
-    } else {
-        if ui.button_ex("dl-ytdlp", rect(rx, by, yt_btn_w, 30.0), yt_lbl, false, !app.dl.tool_install.running && !app.dl.test) {
-            downloads::manager().install_ytdlp();
-            app.dl.refresh(true);
-        }
+    } else if ui.button_ex("dl-ytdlp", rect(rx, by, yt_btn_w, 30.0), yt_lbl, false, !app.dl.tool_install.running && !app.dl.test) {
+        downloads::manager().install_ytdlp();
+        app.dl.refresh(true);
     }
 
     rx -= ext_w + 8.0;
@@ -264,17 +264,34 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let ext_dir = extension_folder();
         if ext_dir.exists() {
             let _ = crate::sys::quick::open_as_user(&ext_dir.to_string_lossy());
-            app.dl.notice = Some((true, format!("Carregue em chrome://extensions (Modo desenvolvedor): {}", ext_dir.display())));
+            app.dl.notice = Some((true, format!("Pasta da extensão aberta: {}", ext_dir.display())));
         } else {
             app.dl.notice = Some((false, format!("Pasta não encontrada: {}", ext_dir.display())));
         }
     }
 
-    rx -= tok_w + 8.0;
-    if ui.button("dl-copy-tok", rect(rx, by, tok_w, 30.0), "Copiar token", false) && !app.dl.test {
-        let tok = downloads::manager().bridge_token().to_string();
-        if crate::capture::copy_text(app.hub, &tok) {
-            app.dl.notice = Some((true, "Token da extensão copiado para a área de transferência.".into()));
+    let by2 = y + 46.0;
+    let chr_w = 166.0;
+    let ff_w = 132.0;
+    let sw_w = (iw - chr_w - ff_w - 22.0).max(160.0);
+    let mut ts_mp4 = app.dl.convert_ts_mp4;
+    if ui.switch("dl-ts-mp4", rect(ix, by2, sw_w, 28.0), "Converter .ts → .mp4 (áudio sincronizado)", &mut ts_mp4) && !app.dl.test {
+        downloads::manager().set_convert_ts_to_mp4(ts_mp4);
+        app.dl.refresh(true);
+    }
+
+    if ui.button_ex("dl-inst-ff", rect(ix + iw - chr_w - ff_w - 8.0, by2 - 1.0, ff_w, 30.0), "Instalar Firefox", false, !app.dl.test) {
+        let mgr = downloads::manager();
+        match downloads::ext_install::install_firefox(app.hub, mgr.bridge_port(), mgr.bridge_token()) {
+            Ok(m) => app.dl.notice = Some((true, m)),
+            Err(e) => app.dl.notice = Some((false, e)),
+        }
+    }
+    if ui.button_ex("dl-inst-chr", rect(ix + iw - chr_w, by2 - 1.0, chr_w, 30.0), "Instalar Chrome/Edge", true, !app.dl.test) {
+        let mgr = downloads::manager();
+        match downloads::ext_install::install_chromium(app.hub, mgr.bridge_port(), mgr.bridge_token()) {
+            Ok(m) => app.dl.notice = Some((true, m)),
+            Err(e) => app.dl.notice = Some((false, e)),
         }
     }
 
@@ -312,7 +329,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         y += bh + 8.0;
     }
 
-    // Pílulas de filtro + velocidade agregada.
+    // Pílulas de estado + velocidade agregada.
     let mut px = x;
     for (idx, lbl) in FILTERS.iter().enumerate() {
         let count = match idx {
@@ -333,7 +350,31 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.c.text_fit_raw(rect(px + 8.0, y, (x + w - px - 8.0).max(80.0), 28.0), &spd_s, 13.0, ACCENT, Align::Right, Weight::Semibold);
     }
 
-    y += 38.0;
+    y += 34.0;
+
+    // Pílulas de categoria de arquivo (com quebra automática se a janela estiver estreita).
+    let mut cx = x;
+    let all_cat_txt = format!("{} ({})", crate::i18n::tr("Todos os tipos"), app.dl.snap.len());
+    let all_w = Ui::pill_chip_raw_w(&all_cat_txt);
+    if ui.pill_chip_raw("dl-cat-all", rect(cx, y, all_w, 26.0), &all_cat_txt, app.dl.cat_filter.is_none(), OK) {
+        app.dl.cat_filter = None;
+    }
+    cx += all_w + 6.0;
+    for (ci, cat) in FileCategory::ALL.iter().enumerate() {
+        let count = app.dl.snap.iter().filter(|j| j.effective_category() == *cat).count();
+        let chip_txt = format!("{} ({count})", crate::i18n::tr(cat.label()));
+        let cw = Ui::pill_chip_raw_w(&chip_txt);
+        if cx > x && cx + cw > x + w {
+            cx = x;
+            y += 32.0;
+        }
+        if ui.pill_chip_raw(&format!("dl-cat-{ci}"), rect(cx, y, cw, 26.0), &chip_txt, app.dl.cat_filter == Some(*cat), OK) {
+            app.dl.cat_filter = Some(*cat);
+        }
+        cx += cw + 6.0;
+    }
+
+    y += 34.0;
 
     let visible: Vec<Job> = app
         .dl
@@ -344,6 +385,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             2 => j.state == JobState::Done,
             _ => true,
         })
+        .filter(|j| app.dl.cat_filter.is_none_or(|c| j.effective_category() == c))
         .cloned()
         .collect();
 
@@ -471,6 +513,11 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
             downloads::manager().pause(&job.id);
             app.dl.refresh(true);
         }
+    } else if job.state == JobState::Done {
+        let has_file = app.dl.test || job.final_path.is_file();
+        if ui.button_ex(&format!("dl-file-{}", job.id), rect(rx - del_w - folder_w - act_w - 12.0, by, act_w, 30.0), "Abrir", true, has_file && !app.dl.test) {
+            let _ = crate::sys::quick::open_as_user(&job.final_path.to_string_lossy());
+        }
     } else if matches!(job.state, JobState::Paused | JobState::Failed) {
         let lbl = if job.state == JobState::Failed { "Tentar" } else { "Retomar" };
         if ui.button_ex(&format!("dl-res-{}", job.id), rect(rx - del_w - folder_w - act_w - 12.0, by, act_w, 30.0), lbl, true, !app.dl.test) {
@@ -480,16 +527,11 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
     }
 }
 
-fn effective_bench_url(input: &str) -> String {
-    let t = input.trim();
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
-    } else {
-        downloads::YTDLP_RELEASE_URL.to_string()
-    }
-}
-
 fn extension_folder() -> PathBuf {
+    let runtime = downloads::ext_install::extension_root();
+    if runtime.exists() {
+        return runtime;
+    }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
             let cand = anc.join("extensions").join("prisma-dl");
@@ -499,6 +541,15 @@ fn extension_folder() -> PathBuf {
         }
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions").join("prisma-dl")
+}
+
+fn effective_bench_url(input: &str) -> String {
+    let t = input.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else {
+        downloads::YTDLP_RELEASE_URL.to_string()
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -545,10 +596,11 @@ fn draw_notif_showcase(ui: &mut Ui, a: Rect) {
 pub fn test_fill(d: &mut Data, target: &str) {
     d.test = true;
     d.test_notif = target == "downloads-notif";
-    d.default_dir = PathBuf::from(r"C:\Users\raissa\Downloads");
+    d.default_dir = PathBuf::from(r"C:\Users\raissa\Downloads\Prisma Downloads");
     d.conns = 8;
     d.limit_mb = 0;
     d.quality = VideoQuality::P1080;
+    d.convert_ts_mp4 = true;
     d.bridge_on = true;
     if target == "downloads" || d.test_notif {
         d.snap.clear();
@@ -592,6 +644,8 @@ pub fn test_fill(d: &mut Data, target: &str) {
             block_size: 4 << 20,
             done_blocks: vec![],
             video_quality: VideoQuality::Best,
+            category: Some(FileCategory::Other),
+            use_category_dir: true,
             error: None,
             created_at: 1,
         },
@@ -601,9 +655,9 @@ pub fn test_fill(d: &mut Data, target: &str) {
             mirrors: vec![],
             headers: vec![],
             filename: "aula-captura-hdr-1080p.mp4".into(),
-            dest_dir: d.default_dir.clone(),
-            part_path: d.default_dir.join("aula.part"),
-            final_path: d.default_dir.join("aula-captura-hdr-1080p.mp4"),
+            dest_dir: d.default_dir.join("Vídeos"),
+            part_path: d.default_dir.join("Vídeos").join("aula.part"),
+            final_path: d.default_dir.join("Vídeos").join("aula-captura-hdr-1080p.mp4"),
             kind: JobKind::Hls,
             state: JobState::Paused,
             total_bytes: 420_000_000,
@@ -616,6 +670,8 @@ pub fn test_fill(d: &mut Data, target: &str) {
             block_size: 1 << 20,
             done_blocks: vec![],
             video_quality: VideoQuality::P1080,
+            category: Some(FileCategory::Videos),
+            use_category_dir: true,
             error: None,
             created_at: 2,
         },
@@ -625,9 +681,9 @@ pub fn test_fill(d: &mut Data, target: &str) {
             mirrors: vec![],
             headers: vec![],
             filename: "Apresentacao-Engine-Rust [dQw4w9WgXcQ].mp4".into(),
-            dest_dir: d.default_dir.clone(),
-            part_path: d.default_dir.join("yt.part"),
-            final_path: d.default_dir.join("Apresentacao-Engine-Rust [dQw4w9WgXcQ].mp4"),
+            dest_dir: d.default_dir.join("Vídeos"),
+            part_path: d.default_dir.join("Vídeos").join("yt.part"),
+            final_path: d.default_dir.join("Vídeos").join("Apresentacao-Engine-Rust [dQw4w9WgXcQ].mp4"),
             kind: JobKind::YtDlp,
             state: JobState::Done,
             total_bytes: 148_500_000,
@@ -640,8 +696,36 @@ pub fn test_fill(d: &mut Data, target: &str) {
             block_size: 1 << 20,
             done_blocks: vec![],
             video_quality: VideoQuality::P720,
+            category: Some(FileCategory::Videos),
+            use_category_dir: true,
             error: None,
             created_at: 3,
+        },
+        Job {
+            id: "t4".into(),
+            url: "https://cdn.exemplo/docs/Guia-Prisma.pdf".into(),
+            mirrors: vec![],
+            headers: vec![],
+            filename: "Guia-Prisma.pdf".into(),
+            dest_dir: d.default_dir.join("Documentos"),
+            part_path: d.default_dir.join("Documentos").join("Guia-Prisma.pdf.part"),
+            final_path: d.default_dir.join("Documentos").join("Guia-Prisma.pdf"),
+            kind: JobKind::Http,
+            state: JobState::Done,
+            total_bytes: 12_400_000,
+            done_bytes: 12_400_000,
+            speed_bps: 0.0,
+            eta_secs: None,
+            connections: 4,
+            active_conns: 0,
+            range_ok: true,
+            block_size: 1 << 20,
+            done_blocks: vec![],
+            video_quality: VideoQuality::Best,
+            category: Some(FileCategory::Documents),
+            use_category_dir: true,
+            error: None,
+            created_at: 4,
         },
     ];
     let _ = tools_dir();

@@ -19,18 +19,54 @@ function setMsg(text, isErr = false) {
   el.style.color = isErr ? "#f5b952" : "#64b5f6";
 }
 
+function getSelectedQuality() {
+  const active = document.querySelector(".qopt.active");
+  return active ? active.dataset.q : "best";
+}
+
+function setSelectedQuality(q) {
+  for (const b of document.querySelectorAll(".qopt")) {
+    b.classList.toggle("active", b.dataset.q === q);
+  }
+}
+
+async function resolveConfig(forcePair = false) {
+  const resp = await new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type: "get_config", forcePair }, resolve);
+  });
+  if (resp?.ok) return resp;
+  return chrome.storage.local.get({
+    port: 17890,
+    token: "",
+    autoCapture: true,
+    showVideoOverlay: true,
+    videoQuality: "best",
+  });
+}
+
 async function pingAndJobs() {
-  const cfg = await chrome.storage.local.get({ port: 17890, token: "", autoCapture: true });
+  let cfg = await resolveConfig(false);
   const pill = $("status-pill");
   if (!cfg.token) {
-    pill.textContent = "Sem token";
+    cfg = await resolveConfig(true);
+  }
+  if (!cfg.token) {
+    pill.textContent = "Sem pareamento";
     pill.className = "pill warn";
+    $("advanced-box").open = true;
     return;
   }
+  $("token").value = cfg.token;
   try {
-    const r = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
+    let r = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
       headers: { "X-Prisma-Token": cfg.token },
     });
+    if (r.status === 401) {
+      cfg = await resolveConfig(true);
+      r = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
+        headers: { "X-Prisma-Token": cfg.token },
+      });
+    }
     const d = await r.json();
     if (r.ok && d.ok) {
       pill.textContent = d.ytdlp ? "Prisma OK · yt-dlp" : "Prisma OK";
@@ -38,6 +74,7 @@ async function pingAndJobs() {
     } else {
       pill.textContent = "Token inválido";
       pill.className = "pill warn";
+      $("advanced-box").open = true;
       return;
     }
 
@@ -77,6 +114,18 @@ function renderJobs(jobs) {
   }
 }
 
+function enqueue(payload, onDone) {
+  chrome.runtime.sendMessage({ type: "enqueue", payload }, (res) => {
+    if (res?.ok) {
+      setMsg("Enviado para o Prisma!");
+      pingAndJobs();
+    } else {
+      setMsg(res?.error || "Falha ao enviar.", true);
+    }
+    onDone?.();
+  });
+}
+
 function renderMedia(items, tabUrl) {
   const box = $("media-list");
   if (!items.length) {
@@ -107,40 +156,52 @@ function renderMedia(items, tabUrl) {
     const btn = document.createElement("button");
     btn.className = "btn primary";
     btn.textContent = "Baixar";
-    btn.onclick = async () => {
+    btn.onclick = () => {
       btn.disabled = true;
-      chrome.runtime.sendMessage(
+      const q = getSelectedQuality();
+      enqueue(
         {
-          type: "enqueue",
-          payload: {
-            url: it.url,
-            filename: it.filename,
-            referer: it.referer || tabUrl,
-            kind: it.kind === "DASH" ? "page" : undefined,
-          },
+          url: it.url,
+          filename: it.filename,
+          referer: it.referer || tabUrl,
+          kind: it.kind === "DASH" ? "page" : undefined,
+          quality: q && q !== "default" ? q : undefined,
         },
-        (res) => {
-          btn.disabled = false;
-          if (res?.ok) {
-            setMsg("Enviado para o Prisma!");
-            pingAndJobs();
-          } else {
-            setMsg(res?.error || "Falha ao enviar.", true);
-          }
-        }
+        () => (btn.disabled = false)
       );
     };
+
+    const audioBtn = document.createElement("button");
+    audioBtn.className = "btn";
+    audioBtn.textContent = "Áudio";
+    audioBtn.title = "Baixar só áudio (MP3)";
+    audioBtn.onclick = () => {
+      audioBtn.disabled = true;
+      enqueue(
+        {
+          url: it.url,
+          filename: it.filename,
+          referer: it.referer || tabUrl,
+          kind: it.kind === "DASH" ? "page" : undefined,
+          quality: "audio",
+        },
+        () => (audioBtn.disabled = false)
+      );
+    };
+
     row.appendChild(info);
+    row.appendChild(audioBtn);
     row.appendChild(btn);
     box.appendChild(row);
   }
 }
 
 async function init() {
-  const cfg = await chrome.storage.local.get({ token: "", autoCapture: true, videoQuality: "default" });
-  $("token").value = cfg.token;
-  $("auto-capture").checked = cfg.autoCapture;
-  $("video-quality").value = cfg.videoQuality;
+  const cfg = await resolveConfig(true);
+  $("token").value = cfg.token || "";
+  $("auto-capture").checked = cfg.autoCapture !== false;
+  $("video-overlay").checked = cfg.showVideoOverlay !== false;
+  setSelectedQuality(cfg.videoQuality && cfg.videoQuality !== "default" ? cfg.videoQuality : "best");
 
   $("save-token").onclick = async () => {
     await chrome.storage.local.set({ token: $("token").value.trim() });
@@ -152,34 +213,25 @@ async function init() {
     await chrome.storage.local.set({ autoCapture: e.target.checked });
   };
 
-  $("video-quality").onchange = async (e) => {
-    await chrome.storage.local.set({ videoQuality: e.target.value });
+  $("video-overlay").onchange = async (e) => {
+    await chrome.storage.local.set({ showVideoOverlay: e.target.checked });
   };
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  $("dl-page").onclick = () => {
-    if (!tab?.url) return;
-    const q = $("video-quality").value;
-    chrome.runtime.sendMessage(
-      {
-        type: "enqueue",
-        payload: {
-          url: tab.url,
-          kind: "page",
-          referer: tab.url,
-          quality: q && q !== "default" ? q : undefined,
-        },
-      },
-      (res) => {
-        if (res?.ok) {
-          setMsg("Página enviada para yt-dlp no Prisma!");
-          pingAndJobs();
-        } else {
-          setMsg(res?.error || "Falha ao enviar.", true);
-        }
-      }
-    );
-  };
+  for (const btn of document.querySelectorAll(".qopt")) {
+    btn.onclick = async () => {
+      const q = btn.dataset.q;
+      setSelectedQuality(q);
+      await chrome.storage.local.set({ videoQuality: q });
+      if (!tab?.url) return;
+      enqueue({
+        url: tab.url,
+        kind: "page",
+        referer: tab.url,
+        quality: q,
+      });
+    };
+  }
 
   if (tab?.id != null) {
     chrome.runtime.sendMessage({ type: "get_tab_media", tabId: tab.id }, (res) => {

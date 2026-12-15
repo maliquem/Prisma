@@ -1,15 +1,23 @@
 {
   "manifest_version": 3,
   "name": "Prisma Downloads",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Captura downloads e streams de vídeo (MP4, HLS/M3U8, DASH/YouTube) para o Prisma Downloads.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqWFbBNP/zJTLudPe2esD9DP8tinUGMgIzgUD5V+isEYLrSA0pjS+g0lAiYA9jlQ5+Q+DHa3opRYvzUu8Ff7S5sM6k821IUthOAE/fqhZo7HTtFlp3BQlohmixW7KpM4QGRU/SuUnS9X7tK8N1dUwjLIKiqeUMxC/0hNicwD9/AOMsmOjz31zPZnaL6DWmmk81xctKU92MDMtxluoB/SKTO9d2bDa2HEekGpdlDEcJQon9+Bk909w02LVFFYbv1kKgGfOTd+xtptQ65nvMrxhSPuk1aXxt1KVReDYaw1ooIne5LPb3+s6uVU1SKD7F50MUx7i1WB3JYDn6/skzSkSPQIDAQAB",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "downloads",
     "webRequest",
     "tabs",
     "storage",
     "cookies",
-    "contextMenus"
+    "contextMenus",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -17,7 +25,20 @@
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
   "action": {
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    },
     "default_popup": "popup.html",
     "default_title": "Prisma Downloads"
   }

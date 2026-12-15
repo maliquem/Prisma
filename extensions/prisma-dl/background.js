@@ -1,8 +1,17 @@
 const DEFAULT_PORT = 17890;
 const MAX_MEDIA_PER_TAB = 25;
+const NATIVE_HOST = "com.prisma.downloads";
+
+const ICON_PATHS = {
+  16: "icons/icon16.png",
+  32: "icons/icon32.png",
+  48: "icons/icon48.png",
+  128: "icons/icon128.png",
+};
 
 // Armazenado em `chrome.storage.session` (sobrevive à suspensão do service worker MV3).
 async function getTabMedia(tabId) {
+  if (tabId == null || tabId < 0) return [];
   const key = `tabMedia:${tabId}`;
   const res = await chrome.storage.session.get({ [key]: [] });
   return res[key] || [];
@@ -14,14 +23,46 @@ async function setTabMedia(tabId, list) {
   updateBadge(tabId, list.length);
 }
 
-async function getConfig() {
+async function readBundledConfig() {
+  try {
+    const r = await fetch(chrome.runtime.getURL("prisma-config.json"));
+    if (!r.ok) return null;
+    const d = await r.json();
+    if (d && typeof d.token === "string" && d.token.length >= 16) {
+      return { port: d.port || DEFAULT_PORT, token: d.token };
+    }
+  } catch {}
+  return null;
+}
+
+async function readNativeConfig() {
+  try {
+    if (!chrome.runtime?.sendNativeMessage) return null;
+    const resp = await chrome.runtime.sendNativeMessage(NATIVE_HOST, { cmd: "config" });
+    if (resp && resp.ok && typeof resp.token === "string" && resp.token.length >= 16) {
+      return { port: resp.port || DEFAULT_PORT, token: resp.token };
+    }
+  } catch {}
+  return null;
+}
+
+async function getConfig(forcePair = false) {
   const res = await chrome.storage.local.get({
     port: DEFAULT_PORT,
     token: "",
     autoCapture: true,
+    showVideoOverlay: true,
     minSizeKb: 256,
     videoQuality: "default",
   });
+  if (!res.token || forcePair) {
+    const paired = (await readNativeConfig()) || (await readBundledConfig());
+    if (paired) {
+      res.port = paired.port;
+      res.token = paired.token;
+      await chrome.storage.local.set({ port: paired.port, token: paired.token });
+    }
+  }
   return res;
 }
 
@@ -35,13 +76,27 @@ async function getCookiesHeader(url) {
   }
 }
 
+async function postEnqueue(cfg, body) {
+  const resp = await fetch(`http://127.0.0.1:${cfg.port}/enqueue`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Prisma-Token": cfg.token,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  return { resp, data };
+}
+
 async function sendToPrisma(payload) {
-  const cfg = await getConfig();
+  let cfg = await getConfig(false);
   if (!cfg.token) {
-    throw new Error("Configure o token do Prisma na extensão.");
+    throw new Error("Abra o Prisma e clique em 'Instalar extensão' (ou informe o token).");
   }
   const cookie = payload.cookie || (await getCookiesHeader(payload.url));
-  const quality = payload.quality || (cfg.videoQuality && cfg.videoQuality !== "default" ? cfg.videoQuality : undefined);
+  const quality =
+    payload.quality || (cfg.videoQuality && cfg.videoQuality !== "default" ? cfg.videoQuality : undefined);
   const body = {
     url: payload.url,
     mirrors: payload.mirrors || [],
@@ -52,15 +107,14 @@ async function sendToPrisma(payload) {
     kind: payload.kind || undefined,
     quality,
   };
-  const resp = await fetch(`http://127.0.0.1:${cfg.port}/enqueue`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Prisma-Token": cfg.token,
-    },
-    body: JSON.stringify(body),
-  });
-  const data = await resp.json().catch(() => ({}));
+
+  let { resp, data } = await postEnqueue(cfg, body);
+  if (resp.status === 401) {
+    cfg = await getConfig(true);
+    if (cfg.token) {
+      ({ resp, data } = await postEnqueue(cfg, body));
+    }
+  }
   if (!resp.ok || !data.ok) {
     throw new Error(data.error || `HTTP ${resp.status}`);
   }
@@ -155,7 +209,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
   const url = item.finalUrl || item.url || "";
   if (!url.startsWith("http://") && !url.startsWith("https://")) return;
 
-  const cfg = await getConfig();
+  const cfg = await getConfig(false);
   if (!cfg.autoCapture || !cfg.token) return;
   if (item.fileSize > 0 && item.fileSize < cfg.minSizeKb * 1024) return;
 
@@ -173,6 +227,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
+  getConfig(true).catch(() => {});
+  chrome.action.setIcon({ path: ICON_PATHS }).catch(() => {});
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: "prisma-dl-link",
@@ -185,6 +241,10 @@ chrome.runtime.onInstalled.addListener(() => {
       contexts: ["page"],
     });
   });
+});
+
+chrome.runtime.onStartup?.addListener(() => {
+  getConfig(true).catch(() => {});
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -202,11 +262,25 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "get_tab_media") {
-    getTabMedia(msg.tabId)
+    const tabId = msg.tabId ?? sender.tab?.id;
+    getTabMedia(tabId)
       .then((items) => sendResponse({ items }))
       .catch(() => sendResponse({ items: [] }));
+    return true;
+  }
+  if (msg.type === "get_config") {
+    getConfig(Boolean(msg.forcePair))
+      .then((cfg) => sendResponse({ ok: true, port: cfg.port, token: cfg.token, autoCapture: cfg.autoCapture, showVideoOverlay: cfg.showVideoOverlay, videoQuality: cfg.videoQuality }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (msg.type === "set_overlay_enabled") {
+    chrome.storage.local
+      .set({ showVideoOverlay: Boolean(msg.enabled) })
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
   if (msg.type === "enqueue") {

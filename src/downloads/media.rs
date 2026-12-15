@@ -324,6 +324,7 @@ pub fn download_hls(
     suggested_name: Option<&str>,
     conns: u32,
     quality: VideoQuality,
+    convert_ts_mp4: bool,
     cancel: &AtomicBool,
     active_conns: &AtomicU32,
     done_bytes: &AtomicU64,
@@ -497,25 +498,12 @@ pub fn download_hls(
     let final_path = unique_path(dest_dir, &final_name);
     std::fs::rename(&part_path, &final_path).map_err(|e| format!("finalizar arquivo: {e}"))?;
 
-    // Se for .ts e ffmpeg estiver disponível, tenta remux sem recodificar para .mp4.
-    if !is_fmp4 {
+    // Se for .ts, a opção estiver ligada e ffmpeg estiver disponível, converte para .mp4 sincronizando áudio.
+    if !is_fmp4 && convert_ts_mp4 {
         if let Some(ff) = find_tool("ffmpeg.exe") {
-            let mp4_name = format!("{}.mp4", final_name.trim_end_matches(".ts"));
-            let mp4_path = unique_path(dest_dir, &mp4_name);
-            let status = Command::new(&ff)
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["-y", "-i"])
-                .arg(&final_path)
-                .args(["-c", "copy", "-movflags", "+faststart"])
-                .arg(&mp4_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if status.is_ok_and(|s| s.success()) {
-                let _ = std::fs::remove_file(&final_path);
+            if let Ok(mp4_path) = convert_ts_to_mp4(&ff, &final_path, cancel) {
                 return Ok(mp4_path);
             }
-            let _ = std::fs::remove_file(&mp4_path);
         }
     }
 
@@ -529,6 +517,78 @@ fn kill_process_tree(pid: u32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+fn wait_ffmpeg_cancelable(mut cmd: Command, out: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+    let pid = child.id();
+    loop {
+        if cancel.load(Relaxed) {
+            kill_process_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(out);
+            return Err("pausado".into());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(()),
+            Ok(Some(st)) => {
+                let _ = std::fs::remove_file(out);
+                return Err(format!("ffmpeg falhou ({st})"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(120)),
+            Err(e) => {
+                let _ = std::fs::remove_file(out);
+                return Err(format!("ffmpeg: {e}"));
+            }
+        }
+    }
+}
+
+/// Converte um arquivo `.ts` (MPEG-TS) para `.mp4` mantendo vídeo original e reamostrando áudio para sincronização (PTS 0).
+pub fn convert_ts_to_mp4(ff: &Path, ts_path: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    let dest_dir = ts_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = ts_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+    let mp4_path = unique_path(dest_dir, &format!("{stem}.mp4"));
+
+    // Tentativa 1: copia vídeo sem recodificar e reamostra áudio corrigindo desvio de timestamp/PCR do `.ts`.
+    let attempts: [&[&str]; 3] = [
+        &[
+            "-map", "0:v:0?", "-map", "0:a:0?",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k", "-af", "aresample=async=1:first_pts=0",
+            "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-max_muxing_queue_size", "1024",
+        ],
+        // Tentativa 2: streams sem áudio ou codec AAC compatível direto em container MP4.
+        &["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"],
+        // Tentativa 3: recodifica vídeo se o codec original do `.ts` (ex.: MPEG-2) não couber em MP4.
+        &[
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+            "-c:a", "aac", "-b:a", "192k", "-af", "aresample=async=1:first_pts=0",
+            "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
+        ],
+    ];
+
+    let mut last_err = String::from("ffmpeg falhou");
+    for extra in attempts {
+        if cancel.load(Relaxed) {
+            return Err("pausado".into());
+        }
+        let mut cmd = Command::new(ff);
+        cmd.creation_flags(CREATE_NO_WINDOW).args(["-y", "-fflags", "+genpts", "-i"]).arg(ts_path).args(extra).arg(&mp4_path);
+        match wait_ffmpeg_cancelable(cmd, &mp4_path, cancel) {
+            Ok(()) if std::fs::metadata(&mp4_path).is_ok_and(|m| m.len() > 0) => {
+                let _ = std::fs::remove_file(ts_path);
+                return Ok(mp4_path);
+            }
+            Ok(()) => {
+                let _ = std::fs::remove_file(&mp4_path);
+            }
+            Err(e) if e == "pausado" => return Err(e),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 fn remux_url_with_ffmpeg(
@@ -554,26 +614,8 @@ fn remux_url_with_ffmpeg(
         }
     }
     cmd.args(["-i", url, "-c", "copy", "-movflags", "+faststart"]).arg(out);
-    let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
-    let pid = child.id();
-    loop {
-        if cancel.load(Relaxed) {
-            kill_process_tree(pid);
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(out);
-            return Err("pausado".into());
-        }
-        match child.try_wait() {
-            Ok(Some(st)) if st.success() => return Ok(out.to_path_buf()),
-            Ok(Some(st)) => {
-                let _ = std::fs::remove_file(out);
-                return Err(format!("ffmpeg falhou ({st})"));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(120)),
-            Err(e) => return Err(format!("ffmpeg: {e}")),
-        }
-    }
+    wait_ffmpeg_cancelable(cmd, out, cancel)?;
+    Ok(out.to_path_buf())
 }
 
 pub fn is_youtube_url(url: &str) -> bool {
@@ -880,6 +922,7 @@ mod tests {
             Some("teste_hls"),
             4,
             VideoQuality::Best,
+            false,
             &cancel,
             &active,
             &done,
@@ -909,5 +952,36 @@ mod tests {
             parse_m3u8_with_quality("https://cdn.ex/master.m3u8", master, Some(720)).unwrap(),
             HlsPlan::Master { best_url: "https://cdn.ex/720p/index.m3u8".into(), has_separate_audio: false }
         );
+    }
+
+    #[test]
+    fn converte_ts_para_mp4_e_remove_origem() {
+        let Some(ff) = find_tool("ffmpeg.exe") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("prisma-ts-mp4-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = dir.join("clipe.ts");
+        let gen = Command::new(&ff)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.3",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                "-t", "0.3", "-f", "mpegts",
+            ])
+            .arg(&ts)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(gen.success() && ts.is_file());
+
+        let cancel = AtomicBool::new(false);
+        let mp4 = convert_ts_to_mp4(&ff, &ts, &cancel).expect("convert_ts_to_mp4");
+        assert!(mp4.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")));
+        assert!(std::fs::metadata(&mp4).unwrap().len() > 0);
+        assert!(!ts.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

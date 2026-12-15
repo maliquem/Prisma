@@ -43,6 +43,9 @@ fn main() {
         use windows::Win32::System::LibraryLoader::*;
         let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
+    if downloads::ext_install::handle_native_messaging_if_invoked() {
+        return;
+    }
     // Um link prisma:// com outros argumentos é um link com aspas para acrescentar opções: nada abre.
     #[cfg(feature = "stream")]
     if !stream::weblink::link_alone(&std::env::args().collect::<Vec<_>>()) {

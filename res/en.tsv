@@ -5598,4 +5598,21 @@ Download concluído	Download completed
 Erro no download	Download error
 Abrir arquivo	Open file
 Abrir pasta	Open folder
+Abrir	Open
+Todos os tipos	All types
+Documentos	Documents
+Vídeos	Videos
+Compactados	Archives
+Áudio	Audio
+Imagens	Images
+Outros	Other
+Converter .ts → .mp4 (áudio sincronizado)	Convert .ts → .mp4 (synced audio)
+Instalar Chrome/Edge	Install Chrome/Edge
+Instalar Firefox	Install Firefox
+yt-dlp + ffmpeg	yt-dlp + ffmpeg
+Pasta da extensão aberta: {}	Extension folder opened: {}
+{} aberto em {} (token automático). Ative 'Modo do desenvolvedor' → 'Carregar sem compactação' → Ctrl+V no caminho copiado.	{} opened at {} (automatic token). Enable 'Developer mode' → 'Load unpacked' → Ctrl+V the copied path.
+{} aberto em about:debugging (token automático). Clique em 'Carregar extensão temporária…' → Ctrl+V (manifest.json) ou arraste prisma-dl-firefox.xpi em Dev/Nightly/forks.	{} opened at about:debugging (automatic token). Click 'Load Temporary Add-on…' → Ctrl+V (manifest.json) or drag prisma-dl-firefox.xpi in Dev/Nightly/forks.
+Pacote Firefox pronto em {} (token automático). Carregue manifest.json em about:debugging#/runtime/this-firefox.	Firefox package ready in {} (automatic token). Load manifest.json at about:debugging#/runtime/this-firefox.
+Pasta copiada e aberta ({}). Carregue em chrome://extensions (Modo desenvolvedor); o token já vai automático.	Folder copied and opened ({}). Load at chrome://extensions (Developer mode); token pairing is automatic.
 Fechar	Close

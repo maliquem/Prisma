@@ -2,6 +2,7 @@
 //! suporte a HLS (`.m3u8`) + `yt-dlp`, limitador de taxa e ponte HTTP para extensão de navegador.
 
 pub mod bridge;
+pub mod ext_install;
 pub mod http_engine;
 pub mod media;
 pub mod notify;
@@ -76,6 +77,127 @@ impl JobState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileCategory {
+    Documents,
+    Videos,
+    Archives,
+    Audio,
+    Images,
+    #[default]
+    Other,
+}
+
+impl FileCategory {
+    pub const PRIMARY: [Self; 5] = [
+        Self::Documents,
+        Self::Videos,
+        Self::Archives,
+        Self::Audio,
+        Self::Images,
+    ];
+
+    pub const ALL: [Self; 6] = [
+        Self::Documents,
+        Self::Videos,
+        Self::Archives,
+        Self::Audio,
+        Self::Images,
+        Self::Other,
+    ];
+
+    pub fn folder_name(self) -> &'static str {
+        match self {
+            Self::Documents => "Documentos",
+            Self::Videos => "Vídeos",
+            Self::Archives => "Compactados",
+            Self::Audio => "Áudio",
+            Self::Images => "Imagens",
+            Self::Other => "Outros",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.folder_name()
+    }
+}
+
+pub fn classify_file(filename: &str, content_type: &str, kind: JobKind, quality: VideoQuality) -> FileCategory {
+    if quality == VideoQuality::AudioOnly {
+        return FileCategory::Audio;
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" | "doc" | "docx" | "docm" | "xls" | "xlsx" | "xlsm" | "ppt" | "pptx" | "pptm"
+        | "txt" | "rtf" | "odt" | "ods" | "odp" | "csv" | "tsv" | "md" | "epub" | "djvu" | "mobi" => {
+            return FileCategory::Documents;
+        }
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "ts" | "m2ts" | "mts"
+        | "m4v" | "3gp" | "ogv" | "mpg" | "mpeg" | "vob" => {
+            return FileCategory::Videos;
+        }
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst"
+        | "lz4" | "lzma" | "cab" => {
+            return FileCategory::Archives;
+        }
+        "mp3" | "m4a" | "aac" | "flac" | "wav" | "ogg" | "opus" | "wma" | "alac" | "aiff"
+        | "mid" | "midi" => {
+            return FileCategory::Audio;
+        }
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico" | "tif" | "tiff"
+        | "avif" | "heic" | "heif" | "psd" => {
+            return FileCategory::Images;
+        }
+        _ => {}
+    }
+    if matches!(kind, JobKind::Hls | JobKind::YtDlp) {
+        return FileCategory::Videos;
+    }
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if ct.starts_with("video/") {
+        FileCategory::Videos
+    } else if ct.starts_with("audio/") {
+        FileCategory::Audio
+    } else if ct.starts_with("image/") {
+        FileCategory::Images
+    } else if ct == "application/pdf"
+        || ct == "text/plain"
+        || ct == "text/csv"
+        || ct.contains("msword")
+        || ct.contains("officedocument")
+        || ct.contains("epub")
+    {
+        FileCategory::Documents
+    } else if ct.contains("zip")
+        || ct.contains("7z")
+        || ct.contains("rar")
+        || ct.contains("x-tar")
+        || ct.contains("gzip")
+        || ct.contains("bzip2")
+        || ct.contains("xz")
+        || ct.contains("zstd")
+    {
+        FileCategory::Archives
+    } else {
+        FileCategory::Other
+    }
+}
+
+pub fn category_dir(base: &Path, cat: FileCategory) -> PathBuf {
+    base.join(cat.folder_name())
+}
+
+pub fn ensure_category_dirs(base: &Path) {
+    let _ = std::fs::create_dir_all(base);
+    for cat in FileCategory::PRIMARY {
+        let _ = std::fs::create_dir_all(category_dir(base, cat));
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
@@ -105,8 +227,23 @@ pub struct Job {
     pub done_blocks: Vec<u64>,
     #[serde(default)]
     pub video_quality: VideoQuality,
+    #[serde(default)]
+    pub category: Option<FileCategory>,
+    #[serde(default)]
+    pub use_category_dir: bool,
     pub error: Option<String>,
     pub created_at: u64,
+}
+
+impl Job {
+    pub fn effective_category(&self) -> FileCategory {
+        self.category
+            .unwrap_or_else(|| classify_file(&self.filename, "", self.kind, self.video_quality))
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default)]
@@ -130,11 +267,15 @@ struct PersistedStore {
     #[serde(default)]
     default_dir: Option<PathBuf>,
     #[serde(default)]
+    custom_dir: bool,
+    #[serde(default)]
     default_conns: Option<u32>,
     #[serde(default)]
     limit_mb_s: Option<u32>,
     #[serde(default)]
     default_quality: Option<VideoQuality>,
+    #[serde(default = "default_true")]
+    convert_ts_mp4: bool,
 }
 
 struct LiveControl {
@@ -153,8 +294,10 @@ pub struct Manager {
     bench: Mutex<BenchSnapshot>,
     tool_install: Mutex<ToolInstallSnapshot>,
     default_dir: Mutex<PathBuf>,
+    custom_dir: AtomicBool,
     default_conns: AtomicU32,
     default_quality: AtomicU8,
+    convert_ts_mp4: AtomicBool,
     limiter: Arc<RateLimiter>,
     token: String,
     rev: AtomicU64,
@@ -181,6 +324,15 @@ pub fn set_wake(hwnd: HWND, msg: u32) {
 
 fn dir_root() -> PathBuf {
     crate::config::data_dir().join("downloads")
+}
+
+pub fn token_for_native_host() -> (u16, String) {
+    let tok = load_or_create_token_at(&dir_root());
+    (bridge::DEFAULT_PORT, tok)
+}
+
+fn default_prisma_downloads_dir() -> PathBuf {
+    system_downloads_dir().join("Prisma Downloads")
 }
 
 fn load_or_create_token_at(root: &Path) -> String {
@@ -240,7 +392,7 @@ impl Manager {
         let mut store: PersistedStore = std::fs::read_to_string(root.join("jobs.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+            .unwrap_or_else(|| PersistedStore { convert_ts_mp4: true, ..Default::default() });
 
         for j in &mut store.jobs {
             if j.state.is_active() {
@@ -251,9 +403,18 @@ impl Manager {
             j.eta_secs = None;
         }
 
-        let default_dir = store.default_dir.filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(system_downloads_dir);
+        let sys_dl = system_downloads_dir();
+        let custom_dir = store.custom_dir;
+        let default_dir = match store.default_dir.filter(|p| !p.as_os_str().is_empty()) {
+            Some(d) if custom_dir || d != sys_dl => d,
+            _ => default_prisma_downloads_dir(),
+        };
+        if !custom_dir || !default_dir.exists() {
+            ensure_category_dirs(&default_dir);
+        }
         let default_conns = store.default_conns.unwrap_or(8).clamp(1, MAX_CONNS);
         let default_quality = store.default_quality.unwrap_or_default();
+        let convert_ts_mp4 = store.convert_ts_mp4;
         let limiter = Arc::new(RateLimiter::new((store.limit_mb_s.unwrap_or(0) as u64) << 20));
         let token = load_or_create_token_at(&root);
 
@@ -266,8 +427,10 @@ impl Manager {
             bench: Mutex::new(BenchSnapshot::default()),
             tool_install: Mutex::new(ToolInstallSnapshot::default()),
             default_dir: Mutex::new(default_dir),
+            custom_dir: AtomicBool::new(custom_dir),
             default_conns: AtomicU32::new(default_conns),
             default_quality: AtomicU8::new(quality_to_u8(default_quality)),
+            convert_ts_mp4: AtomicBool::new(convert_ts_mp4),
             limiter,
             token,
             rev: AtomicU64::new(1),
@@ -293,9 +456,11 @@ impl Manager {
         let store = PersistedStore {
             jobs: self.jobs.lock().unwrap().clone(),
             default_dir: Some(self.default_dir.lock().unwrap().clone()),
+            custom_dir: self.custom_dir.load(Relaxed),
             default_conns: Some(self.default_conns.load(Relaxed)),
             limit_mb_s: Some(self.limiter.mb_s()),
             default_quality: Some(self.video_quality()),
+            convert_ts_mp4: self.convert_ts_mp4.load(Relaxed),
         };
         let _ = std::fs::create_dir_all(&self.root);
         if let Ok(json) = serde_json::to_string_pretty(&store) {
@@ -332,10 +497,22 @@ impl Manager {
 
     pub fn set_default_dir(&self, dir: PathBuf) {
         if !dir.as_os_str().is_empty() {
+            ensure_category_dirs(&dir);
             *self.default_dir.lock().unwrap() = dir;
+            self.custom_dir.store(true, Relaxed);
             self.save();
             self.bump();
         }
+    }
+
+    pub fn convert_ts_to_mp4(&self) -> bool {
+        self.convert_ts_mp4.load(Relaxed)
+    }
+
+    pub fn set_convert_ts_to_mp4(&self, on: bool) {
+        self.convert_ts_mp4.store(on, Relaxed);
+        self.save();
+        self.bump();
     }
 
     pub fn default_conns(&self) -> u32 {
@@ -417,7 +594,7 @@ impl Manager {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err("URL precisa começar com http:// ou https://".into());
         }
-        let dest_dir = dir.unwrap_or_else(|| self.default_dir());
+        let use_category_dir = dir.is_none();
         let kind = if force_ytdlp || looks_like_video_page(&url) {
             JobKind::YtDlp
         } else if is_hls_url(&url) {
@@ -436,6 +613,18 @@ impl Manager {
                     filename_from_url(&url)
                 }
             });
+        let eff_quality = quality.unwrap_or_else(|| self.video_quality());
+        let cat = classify_file(&fname, "", kind, eff_quality);
+        let dest_dir = match dir {
+            Some(d) => d,
+            None => {
+                let base = self.default_dir();
+                ensure_category_dirs(&base);
+                let sub = category_dir(&base, cat);
+                let _ = std::fs::create_dir_all(&sub);
+                sub
+            }
+        };
         let conns = self.default_conns();
         let job = Job {
             id: id.clone(),
@@ -457,7 +646,9 @@ impl Manager {
             range_ok: false,
             block_size: 1 << 20,
             done_blocks: Vec::new(),
-            video_quality: quality.unwrap_or_else(|| self.video_quality()),
+            video_quality: eff_quality,
+            category: Some(cat),
+            use_category_dir,
             error: None,
             created_at: now_secs(),
         };
@@ -636,9 +827,13 @@ impl Manager {
                     Ok(final_path) => {
                         j.state = JobState::Done;
                         j.final_path = final_path.clone();
+                        if let Some(dir) = final_path.parent() {
+                            j.dest_dir = dir.to_path_buf();
+                        }
                         if let Some(name) = final_path.file_name().and_then(|s| s.to_str()) {
                             j.filename = name.to_string();
                         }
+                        j.category = Some(classify_file(&j.filename, "", j.kind, j.video_quality));
                         if let Ok(meta) = std::fs::metadata(final_path) {
                             j.total_bytes = meta.len();
                             j.done_bytes = meta.len();
@@ -728,6 +923,7 @@ impl Manager {
                 Some(&init.filename),
                 init.connections,
                 init.video_quality,
+                self.convert_ts_to_mp4(),
                 cancel,
                 active_conns,
                 done_bytes,
@@ -758,18 +954,27 @@ impl Manager {
             let Some(yt) = find_tool("yt-dlp.exe") else {
                 return Err("stream DASH (.mpd): instale yt-dlp.exe na aba Downloads".into());
             };
-            {
+            let dest_dir = {
                 let mut jobs = self.jobs.lock().unwrap();
+                let mut out_dir = init.dest_dir.clone();
                 if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                     j.kind = JobKind::YtDlp;
                     j.state = JobState::Downloading;
+                    if j.use_category_dir {
+                        let cat = classify_file(&j.filename, &info.content_type, JobKind::YtDlp, j.video_quality);
+                        j.category = Some(cat);
+                        j.dest_dir = category_dir(&self.default_dir(), cat);
+                        let _ = std::fs::create_dir_all(&j.dest_dir);
+                    }
+                    out_dir = j.dest_dir.clone();
                 }
-            }
+                out_dir
+            };
             return run_ytdlp_tool(
                 &yt,
                 &info.final_url,
                 &init.headers,
-                &init.dest_dir,
+                &dest_dir,
                 init.connections,
                 init.video_quality,
                 cancel,
@@ -782,21 +987,31 @@ impl Manager {
             );
         }
         if ct_low.contains("mpegurl") || is_hls_url(&info.final_url) {
-            {
+            let dest_dir = {
                 let mut jobs = self.jobs.lock().unwrap();
+                let mut out_dir = init.dest_dir.clone();
                 if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                     j.kind = JobKind::Hls;
                     j.state = JobState::Downloading;
+                    if j.use_category_dir {
+                        let cat = classify_file(&j.filename, &info.content_type, JobKind::Hls, j.video_quality);
+                        j.category = Some(cat);
+                        j.dest_dir = category_dir(&self.default_dir(), cat);
+                        let _ = std::fs::create_dir_all(&j.dest_dir);
+                    }
+                    out_dir = j.dest_dir.clone();
                 }
-            }
+                out_dir
+            };
             return download_hls(
                 &session,
                 &info.final_url,
                 &init.headers,
-                &init.dest_dir,
+                &dest_dir,
                 Some(&init.filename),
                 init.connections,
                 init.video_quality,
+                self.convert_ts_to_mp4(),
                 cancel,
                 active_conns,
                 done_bytes,
@@ -821,7 +1036,7 @@ impl Manager {
             }
         }
 
-        let (part_path, final_name, block_size, mask, conns) = {
+        let (dest_dir, part_path, final_name, block_size, mask, conns) = {
             let mut jobs = self.jobs.lock().unwrap();
             let j = jobs.iter_mut().find(|j| j.id == id).ok_or("tarefa removida")?;
             let resuming = j.total_bytes == info.total_bytes && j.total_bytes > 0 && j.part_path.exists() && !j.done_blocks.is_empty();
@@ -832,6 +1047,14 @@ impl Manager {
                     j.filename.clone()
                 };
                 j.filename = sanitize_filename(&chosen_name, "download.bin");
+                let cat = classify_file(&j.filename, &info.content_type, j.kind, j.video_quality);
+                j.category = Some(cat);
+                if j.use_category_dir {
+                    let base = self.default_dir();
+                    ensure_category_dirs(&base);
+                    j.dest_dir = category_dir(&base, cat);
+                    let _ = std::fs::create_dir_all(&j.dest_dir);
+                }
                 j.final_path = unique_path(&j.dest_dir, &j.filename);
                 let part_name = format!(
                     "{}.prisma-part",
@@ -851,7 +1074,7 @@ impl Manager {
             }
             j.state = JobState::Downloading;
             total_bytes.store(j.total_bytes, Relaxed);
-            (j.part_path.clone(), j.filename.clone(), j.block_size, j.done_blocks.clone(), j.connections)
+            (j.dest_dir.clone(), j.part_path.clone(), j.filename.clone(), j.block_size, j.done_blocks.clone(), j.connections)
         };
         self.save();
         self.bump();
@@ -904,8 +1127,15 @@ impl Manager {
         )?;
 
         self.set_state(id, JobState::Merging);
-        let final_dest = unique_path(&init.dest_dir, &final_name);
+        let final_dest = unique_path(&dest_dir, &final_name);
         std::fs::rename(&part_path, &final_dest).map_err(|e| format!("renomear arquivo: {e}"))?;
+        if self.convert_ts_to_mp4() && final_dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("ts")) {
+            if let Some(ff) = find_tool("ffmpeg.exe") {
+                if let Ok(mp4) = media::convert_ts_to_mp4(&ff, &final_dest, cancel) {
+                    return Ok(mp4);
+                }
+            }
+        }
         Ok(final_dest)
     }
 
@@ -1126,5 +1356,25 @@ mod tests {
         stop.store(true, Relaxed);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifica_arquivos_e_cria_subpastas_por_categoria() {
+        assert_eq!(classify_file("manual.PDF", "", JobKind::Http, VideoQuality::Best), FileCategory::Documents);
+        assert_eq!(classify_file("clipe.mp4", "", JobKind::Http, VideoQuality::Best), FileCategory::Videos);
+        assert_eq!(classify_file("jogo.7z", "", JobKind::Http, VideoQuality::Best), FileCategory::Archives);
+        assert_eq!(classify_file("trilha.flac", "", JobKind::Http, VideoQuality::Best), FileCategory::Audio);
+        assert_eq!(classify_file("capa.webp", "", JobKind::Http, VideoQuality::Best), FileCategory::Images);
+        assert_eq!(classify_file("instalador.exe", "", JobKind::Http, VideoQuality::Best), FileCategory::Other);
+        assert_eq!(classify_file("video.mp4", "", JobKind::YtDlp, VideoQuality::AudioOnly), FileCategory::Audio);
+        assert_eq!(classify_file("sem_ext", "application/zip", JobKind::Http, VideoQuality::Best), FileCategory::Archives);
+
+        let base = std::env::temp_dir().join(format!("prisma-cats-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        ensure_category_dirs(&base);
+        for cat in FileCategory::PRIMARY {
+            assert!(category_dir(&base, cat).is_dir());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
