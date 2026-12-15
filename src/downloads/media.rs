@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use windows::core::w;
 use windows::Win32::Security::Cryptography::{
-    CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW, CERT_CONTEXT,
+    CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW, CERT_CONTEXT, X509_ASN_ENCODING,
 };
 
 use crate::backup::http::RateLimiter;
@@ -1024,38 +1024,122 @@ mod tests {
         let pem_txt = std::fs::read_to_string(&pem).unwrap();
         assert!(pem_txt.contains("-----BEGIN CERTIFICATE-----"));
         assert!(pem_txt.contains("-----END CERTIFICATE-----"));
-        assert!(plug_dir.join("prisma-winca.zip").is_file());
+        let zip_path = plug_dir.join("prisma-winca.zip");
+        assert!(zip_path.is_file());
+        // Segunda chamada deve ser idempotente (não falhar nem corromper arquivo).
+        let (pem2, plug_dir2) = ensure_windows_ca_bundle_at(&dir).expect("reexecução idempotente");
+        assert_eq!(pem, pem2);
+        assert_eq!(plug_dir, plug_dir2);
+
+        if let Some(py) = find_tool("python.exe") {
+            let script = r#"
+import os, ssl, sys, zipfile
+zip_p, pem_p = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_p, 'r') as zf:
+    assert zf.testzip() is None
+    src = zf.read('yt_dlp_plugins/extractor/prisma_winca.py').decode('utf-8')
+code = compile(src, 'prisma_winca.py', 'exec')
+os.environ['PRISMA_CA_BUNDLE'] = pem_p
+ns = {}
+exec(code, ns)
+ctx = ssl.create_default_context()
+assert ctx is not None
+"#;
+            let st = Command::new(py)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-c", script])
+                .arg(&zip_path)
+                .arg(&pem)
+                .status()
+                .unwrap();
+            assert!(st.success(), "validação Python do ZIP/plugin falhou");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
+static CA_BUNDLE_LOCK: Mutex<()> = Mutex::new(());
+
 const YTDLP_WINCA_PLUGIN_PY: &str = r#"import os
 import ssl
+import sys
 
 _pem_path = os.environ.get("PRISMA_CA_BUNDLE")
+_warned = False
+
+
+def _warn_once(msg):
+    global _warned
+    if not _warned:
+        _warned = True
+        try:
+            sys.stderr.write(f"[prisma-winca] {msg}\n")
+        except Exception:
+            pass
+
+
+def _build_combined_bundle(pem_path):
+    combined_path = os.path.join(os.path.dirname(pem_path), "windows-combined-ca.pem")
+    chunks = []
+    try:
+        import certifi
+        c_path = certifi.where()
+        if c_path and os.path.isfile(c_path) and os.path.abspath(c_path) != os.path.abspath(combined_path):
+            with open(c_path, "rb") as f:
+                chunks.append(f.read())
+    except Exception as e:
+        _warn_once(f"aviso certifi: {e}")
+    try:
+        with open(pem_path, "rb") as f:
+            chunks.append(b"\n" + f.read())
+        data = b"".join(chunks)
+        cur = None
+        if os.path.isfile(combined_path):
+            with open(combined_path, "rb") as f:
+                cur = f.read()
+        if cur != data:
+            tmp = combined_path + f".tmp.{os.getpid()}"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, combined_path)
+        return combined_path
+    except Exception as e:
+        _warn_once(f"falha ao montar bundle combinado: {e}")
+        return pem_path
+
+
 if _pem_path and os.path.isfile(_pem_path):
+    _bundle_path = _build_combined_bundle(_pem_path)
     _orig_load = ssl.SSLContext.load_verify_locations
     _orig_default = ssl.SSLContext.load_default_certs
 
+    def _load_extra_ca(ctx):
+        try:
+            _orig_load(ctx, cafile=_pem_path)
+        except Exception as e:
+            _warn_once(f"aviso ao carregar CA do Windows ({_pem_path}): {e}")
+
     def _prisma_load(self, cafile=None, capath=None, cadata=None):
         res = _orig_load(self, cafile=cafile, capath=capath, cadata=cadata)
-        if cafile and os.path.abspath(cafile) != os.path.abspath(_pem_path):
-            try:
-                _orig_load(self, cafile=_pem_path)
-            except Exception:
-                pass
+        if cafile and os.path.abspath(cafile) not in (os.path.abspath(_pem_path), os.path.abspath(_bundle_path)):
+            _load_extra_ca(self)
         return res
 
     def _prisma_default(self, purpose=ssl.Purpose.SERVER_AUTH):
         res = _orig_default(self, purpose=purpose)
-        try:
-            _orig_load(self, cafile=_pem_path)
-        except Exception:
-            pass
+        _load_extra_ca(self)
         return res
 
     ssl.SSLContext.load_verify_locations = _prisma_load
     ssl.SSLContext.load_default_certs = _prisma_default
+
+    os.environ["CURL_CA_BUNDLE"] = _bundle_path
+    os.environ["REQUESTS_CA_BUNDLE"] = _bundle_path
+    try:
+        import certifi
+        certifi.where = lambda: _bundle_path
+    except Exception:
+        pass
 
     try:
         import urllib3.util.ssl_ as _u3ssl
@@ -1063,7 +1147,7 @@ if _pem_path and os.path.isfile(_pem_path):
 
         def _prisma_u3_ctx(*args, **kwargs):
             ctx = _orig_ctx(*args, **kwargs)
-            ctx.load_verify_locations(cafile=_pem_path)
+            _load_extra_ca(ctx)
             return ctx
 
         _u3ssl.create_urllib3_context = _prisma_u3_ctx
@@ -1076,12 +1160,27 @@ fn configure_ytdlp_windows_ca(cmd: &mut Command) {
         cmd.args(["--plugin-dirs", "default", "--plugin-dirs"])
             .arg(&plug_dir)
             .env("PRISMA_CA_BUNDLE", &pem)
-            .env("NODE_EXTRA_CA_CERTS", &pem);
+            .env("NODE_EXTRA_CA_CERTS", &pem)
+            .env("DENO_CERT", &pem);
     }
 }
 
-/// Exporta CAs confiáveis do Windows (`ROOT` e `CA`) para PEM e empacota o plugin do `yt-dlp`.
+fn write_if_changed_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|cur| cur == data) {
+        return Ok(());
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, data)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Exporta CAs confiáveis do Windows (`ROOT` e `CA`) para PEM e empacota o plugin do `yt-dlp` de forma atômica.
 pub fn ensure_windows_ca_bundle_at(base_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let _guard = CA_BUNDLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut pem = String::new();
     for store_name in [w!("ROOT"), w!("CA")] {
@@ -1098,7 +1197,7 @@ pub fn ensure_windows_ca_bundle_at(base_dir: &Path) -> Option<(PathBuf, PathBuf)
             }
             let der = unsafe {
                 let c = &*ctx;
-                if c.pbCertEncoded.is_null() || c.cbCertEncoded == 0 {
+                if (c.dwCertEncodingType.0 & X509_ASN_ENCODING.0) == 0 || c.pbCertEncoded.is_null() || c.cbCertEncoded == 0 {
                     continue;
                 }
                 std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize)
@@ -1126,12 +1225,13 @@ pub fn ensure_windows_ca_bundle_at(base_dir: &Path) -> Option<(PathBuf, PathBuf)
     let pem_path = base_dir.join("windows-ca-bundle.pem");
     let plug_dir = base_dir.join("ytdlp-plugins");
     std::fs::create_dir_all(&plug_dir).ok()?;
-    std::fs::write(&pem_path, pem).ok()?;
+    write_if_changed_atomic(&pem_path, pem.as_bytes()).ok()?;
+
     let zip_path = plug_dir.join("prisma-winca.zip");
-    crate::downloads::ext_install::write_stored_zip(
-        &zip_path,
-        &[("yt_dlp_plugins/extractor/prisma_winca.py", YTDLP_WINCA_PLUGIN_PY.as_bytes())],
-    )
-    .ok()?;
+    let zip_bytes = crate::downloads::ext_install::build_stored_zip(&[(
+        "yt_dlp_plugins/extractor/prisma_winca.py",
+        YTDLP_WINCA_PLUGIN_PY.as_bytes(),
+    )]);
+    write_if_changed_atomic(&zip_path, &zip_bytes).ok()?;
     Some((pem_path, plug_dir))
 }
