@@ -128,7 +128,16 @@ function enqueue(payload, onDone) {
   });
 }
 
-function renderMedia(items, tabUrl) {
+function preferredStreamName(it, tabTitle) {
+  const n = it.filename || "";
+  if (tabTitle && /^(master|index|playlist)(\.m3u8)?$|^videoplayback(\.\w+)?$|^midia$/i.test(n)) {
+    const clean = tabTitle.replace(/[\\/:*?"<>|]/g, " ").trim().slice(0, 80);
+    if (clean) return `${clean}${it.kind === "AUDIO" ? ".mp3" : ".mp4"}`;
+  }
+  return n || undefined;
+}
+
+function renderMedia(items, tabUrl, tabTitle) {
   const box = $("media-list");
   if (!items.length) {
     box.className = "list empty";
@@ -164,7 +173,7 @@ function renderMedia(items, tabUrl) {
       enqueue(
         {
           url: it.url,
-          filename: it.filename,
+          filename: preferredStreamName(it, tabTitle),
           referer: it.referer || tabUrl,
           kind: it.kind === "DASH" ? "page" : undefined,
           quality: q && q !== "default" ? q : undefined,
@@ -182,7 +191,7 @@ function renderMedia(items, tabUrl) {
       enqueue(
         {
           url: it.url,
-          filename: it.filename,
+          filename: preferredStreamName(it, tabTitle),
           referer: it.referer || tabUrl,
           kind: it.kind === "DASH" ? "page" : undefined,
           quality: "audio",
@@ -237,7 +246,7 @@ async function init() {
 
   if (tab?.id != null) {
     chrome.runtime.sendMessage({ type: "get_tab_media", tabId: tab.id }, (res) => {
-      renderMedia(res?.items || [], tab.url);
+      renderMedia(res?.items || [], tab.url, tab.title);
     });
   }
 

@@ -236,7 +236,11 @@
       const items = res?.items || [];
       if (items.length > 0) {
         const best = items.find((x) => x.kind === "HLS" || x.kind === "VIDEO") || items[0];
-        enqueueUrl(best.url, best.kind === "DASH" ? "page" : undefined, best.filename, quality);
+        let name = best.filename;
+        if (document.title && /^(master|index|playlist)(\.m3u8)?$|^videoplayback(\.\w+)?$|^midia$/i.test(name || "")) {
+          name = `${document.title.replace(/[\\/:*?"<>|]/g, " ").trim().slice(0, 80)}.mp4`;
+        }
+        enqueueUrl(best.url, best.kind === "DASH" ? "page" : undefined, name, quality);
       } else {
         enqueueUrl(location.href, "page", undefined, quality);
       }

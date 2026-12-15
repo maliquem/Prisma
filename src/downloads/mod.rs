@@ -825,27 +825,34 @@ impl Manager {
                 j.eta_secs = None;
                 match &result {
                     Ok(final_path) => {
-                        j.state = JobState::Done;
-                        j.final_path = final_path.clone();
-                        if let Some(dir) = final_path.parent() {
-                            j.dest_dir = dir.to_path_buf();
-                        }
-                        if let Some(name) = final_path.file_name().and_then(|s| s.to_str()) {
-                            j.filename = name.to_string();
-                        }
-                        j.category = Some(classify_file(&j.filename, "", j.kind, j.video_quality));
-                        if let Ok(meta) = std::fs::metadata(final_path) {
-                            j.total_bytes = meta.len();
-                            j.done_bytes = meta.len();
-                        } else if j.total_bytes > 0 {
-                            j.done_bytes = j.total_bytes;
+                        if !final_path.is_file() {
+                            j.state = JobState::Failed;
+                            j.error = Some("arquivo final inválido".into());
+                            j.final_path = PathBuf::new();
+                            notify::failed(id, &j.filename, "arquivo final inválido", j.dest_dir.clone());
                         } else {
-                            j.done_bytes = done_bytes.load(Relaxed);
-                            j.total_bytes = j.done_bytes;
+                            j.state = JobState::Done;
+                            j.final_path = final_path.clone();
+                            if let Some(dir) = final_path.parent() {
+                                j.dest_dir = dir.to_path_buf();
+                            }
+                            if let Some(name) = final_path.file_name().and_then(|s| s.to_str()) {
+                                j.filename = name.to_string();
+                            }
+                            j.category = Some(classify_file(&j.filename, "", j.kind, j.video_quality));
+                            if let Some(meta) = std::fs::metadata(final_path).ok().filter(|m| m.is_file()) {
+                                j.total_bytes = meta.len();
+                                j.done_bytes = meta.len();
+                            } else if j.total_bytes > 0 {
+                                j.done_bytes = j.total_bytes;
+                            } else {
+                                j.done_bytes = done_bytes.load(Relaxed);
+                                j.total_bytes = j.done_bytes;
+                            }
+                            j.headers.clear();
+                            j.error = None;
+                            notify::done(id, &j.filename, j.total_bytes, j.dest_dir.clone(), final_path.clone());
                         }
-                        j.headers.clear();
-                        j.error = None;
-                        notify::done(id, &j.filename, j.total_bytes, j.dest_dir.clone(), final_path.clone());
                     }
                     Err(e) if e == "pausado" => {
                         j.state = JobState::Paused;
@@ -889,6 +896,15 @@ impl Manager {
         done_bytes: &AtomicU64,
         total_bytes: &AtomicU64,
     ) -> Result<PathBuf, String> {
+        let update_title = |title: &str| {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                j.filename = title.to_string();
+            }
+            drop(jobs);
+            self.bump();
+        };
+
         if init.kind == JobKind::YtDlp {
             let Some(yt) = find_tool("yt-dlp.exe") else {
                 return Err("yt-dlp.exe não encontrado (clique em 'Instalar yt-dlp' na aba Downloads)".into());
@@ -899,15 +915,13 @@ impl Manager {
                 &init.url,
                 &init.headers,
                 &init.dest_dir,
+                Some(&init.filename),
                 init.connections,
                 init.video_quality,
                 cancel,
                 done_bytes,
                 total_bytes,
-                &|got, tot| {
-                    done_bytes.store(got, Relaxed);
-                    total_bytes.store(tot, Relaxed);
-                },
+                &update_title,
             )?;
             return self.postprocess_output(id, out, init.video_quality, cancel);
         }
@@ -930,10 +944,7 @@ impl Manager {
                 done_bytes,
                 total_bytes,
                 &self.limiter,
-                &|got, tot| {
-                    done_bytes.store(got, Relaxed);
-                    total_bytes.store(tot, Relaxed);
-                },
+                &update_title,
             );
         }
 
@@ -976,15 +987,13 @@ impl Manager {
                 &info.final_url,
                 &init.headers,
                 &dest_dir,
+                Some(&init.filename),
                 init.connections,
                 init.video_quality,
                 cancel,
                 done_bytes,
                 total_bytes,
-                &|got, tot| {
-                    done_bytes.store(got, Relaxed);
-                    total_bytes.store(tot, Relaxed);
-                },
+                &update_title,
             )?;
             return self.postprocess_output(id, out, init.video_quality, cancel);
         }
@@ -1019,10 +1028,7 @@ impl Manager {
                 done_bytes,
                 total_bytes,
                 &self.limiter,
-                &|got, tot| {
-                    done_bytes.store(got, Relaxed);
-                    total_bytes.store(tot, Relaxed);
-                },
+                &update_title,
             );
         }
 
