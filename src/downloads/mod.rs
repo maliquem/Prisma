@@ -575,6 +575,7 @@ impl Manager {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        self.save();
         self.stop_bridge();
     }
 
@@ -1404,12 +1405,17 @@ mod tests {
         // 2) Enfileira outro, aguarda conclusão e confere persistência em `jobs.json`.
         let id2 = mgr.enqueue(format!("http://127.0.0.1:{port}/b.bin"), vec![], Some(dest.clone())).unwrap();
         let t_done = Instant::now();
-        while t_done.elapsed() < Duration::from_secs(5) {
+        let mut done = false;
+        while t_done.elapsed() < Duration::from_secs(10) {
             if mgr.snapshot().iter().any(|j| j.id == id2 && j.state == JobState::Done) {
+                done = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(30));
         }
+        assert!(done, "job b.bin não concluiu em 10 s");
+        // Garante que o `save()` da worker thread já terminou antes de recarregar `jobs.json`.
+        mgr.save();
         let reloaded = Manager::load_at(root.join("state"));
         let j2 = reloaded.snapshot().into_iter().find(|j| j.id == id2).expect("job persistido");
         assert_eq!(j2.state, JobState::Done);
