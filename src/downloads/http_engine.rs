@@ -551,6 +551,8 @@ struct WorkQueue {
     pending: VecDeque<usize>,
     retries: Vec<u8>,
     allowed_workers: usize,
+    active_workers: usize,
+    in_flight: usize,
     completed: usize,
     rate_limited: bool,
     fatal: Option<String>,
@@ -633,6 +635,8 @@ pub fn download_to_part(
         pending,
         retries: vec![0; total_blocks],
         allowed_workers: workers,
+        active_workers: workers,
+        in_flight: 0,
         completed: initial_done,
         rate_limited: false,
         fatal: None,
@@ -654,6 +658,7 @@ pub fn download_to_part(
                         if q.fatal.is_none() {
                             q.fatal = Some(format!("abrir escrita: {e}"));
                         }
+                        q.active_workers = q.active_workers.saturating_sub(1);
                         hooks.active_conns.fetch_sub(1, Relaxed);
                         return;
                     }
@@ -662,17 +667,37 @@ pub fn download_to_part(
                 let mut buf = vec![0u8; READ_CHUNK];
                 loop {
                     if hooks.cancel.load(Relaxed) {
+                        let mut q = queue.lock().unwrap();
+                        q.active_workers = q.active_workers.saturating_sub(1);
                         break;
                     }
-                    let (idx, attempt_n) = {
+                    enum Next {
+                        Work(usize, usize),
+                        Wait,
+                        Exit,
+                    }
+                    let next = {
                         let mut q = queue.lock().unwrap();
-                        if q.fatal.is_some() || w_idx >= q.allowed_workers {
-                            break;
+                        if q.fatal.is_some() || (q.active_workers > q.allowed_workers && q.active_workers > 1) {
+                            q.active_workers = q.active_workers.saturating_sub(1);
+                            Next::Exit
+                        } else if let Some(i) = q.pending.pop_front() {
+                            q.in_flight += 1;
+                            Next::Work(i, q.retries[i] as usize)
+                        } else if q.in_flight > 0 {
+                            Next::Wait
+                        } else {
+                            q.active_workers = q.active_workers.saturating_sub(1);
+                            Next::Exit
                         }
-                        match q.pending.pop_front() {
-                            Some(i) => (i, q.retries[i] as usize),
-                            None => break,
+                    };
+                    let (idx, attempt_n) = match next {
+                        Next::Work(i, a) => (i, a),
+                        Next::Wait => {
+                            std::thread::sleep(Duration::from_millis(25));
+                            continue;
                         }
+                        Next::Exit => break,
                     };
                     let start = idx as u64 * block_size;
                     let end = ((idx as u64 + 1) * block_size).min(total_bytes) - 1;
@@ -683,16 +708,21 @@ pub fn download_to_part(
                         Ok(()) => {
                             {
                                 let mut q = queue.lock().unwrap();
+                                q.in_flight = q.in_flight.saturating_sub(1);
                                 q.completed += 1;
                             }
                             (hooks.on_block)(idx, hooks.done_bytes.load(Relaxed));
                         }
                         Err(err) => {
                             if hooks.cancel.load(Relaxed) || err.msg == "pausado" {
+                                let mut q = queue.lock().unwrap();
+                                q.in_flight = q.in_flight.saturating_sub(1);
+                                q.active_workers = q.active_workers.saturating_sub(1);
                                 break;
                             }
                             let wait_ms = {
                                 let mut q = queue.lock().unwrap();
+                                q.in_flight = q.in_flight.saturating_sub(1);
                                 let r = q.retries[idx] as usize;
                                 q.retries[idx] = q.retries[idx].saturating_add(1);
                                 if err.is_throttle() {
@@ -710,10 +740,15 @@ pub fn download_to_part(
                                     if q.fatal.is_none() {
                                         q.fatal = Some(err.msg);
                                     }
+                                    q.active_workers = q.active_workers.saturating_sub(1);
                                     0
                                 }
                             };
                             if wait_ms == 0 || !sleep_cancel(wait_ms, hooks.cancel) {
+                                if wait_ms != 0 {
+                                    let mut q = queue.lock().unwrap();
+                                    q.active_workers = q.active_workers.saturating_sub(1);
+                                }
                                 break;
                             }
                         }
@@ -737,6 +772,9 @@ pub fn download_to_part(
             return download_single_stream(session, &urls[0], headers, part_path, hooks);
         }
         return Err(err);
+    }
+    if !q.pending.is_empty() {
+        return Err("blocos pendentes após término dos workers".into());
     }
     Ok(())
 }
@@ -870,6 +908,8 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
             pending,
             retries: Vec::new(),
             allowed_workers: n as usize,
+            active_workers: n as usize,
+            in_flight: 0,
             completed: 0,
             rate_limited: false,
             fatal: None,

@@ -1201,8 +1201,8 @@ pub fn start(background: bool) {
             if app.on(Page::Reminders) {
                 crate::reminders::start(hub);
             }
+            crate::downloads::set_wake(hub, WM_DOWNLOADS_WAKE);
             if app.on(Page::Downloads) {
-                crate::downloads::set_wake(hub, WM_DOWNLOADS_WAKE);
                 let _ = crate::downloads::manager().start_bridge();
             }
             let need_eq_refresh = !app.elevated && crate::sys::eqapo::needs_refresh();

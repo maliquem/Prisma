@@ -141,7 +141,7 @@ pub fn hide_all() {
 pub fn card_size(p: &Payload) -> (f32, f32) {
     let inner_w = CARD_W - 32.0;
     let body_text = format_body(p);
-    let bh = measure_raw_box(&body_text, 12.5, Weight::Regular, Some(inner_w)).1.clamp(18.0, 56.0);
+    let bh = measure_raw_box(&body_text, 12.5, Weight::Regular, Some(inner_w)).1.clamp(18.0, 140.0);
     let h = (14.0 + 22.0 + 6.0 + bh + 12.0 + 30.0 + 12.0).max(106.0);
     (CARD_W, h)
 }
@@ -171,7 +171,10 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &Payload) -> 
 
     let body = format_body(p);
     let body_h = (r.h - 90.0).max(18.0);
-    c.text_wrap_raw(rect(r.x + pad_l, r.y + 38.0, inner_w, body_h), &body, 12.5, TEXT2, Weight::Regular);
+    let body_r = rect(r.x + pad_l, r.y + 38.0, inner_w, body_h);
+    c.push_clip(body_r);
+    c.text_wrap_raw(body_r, &body, 12.5, TEXT2, Weight::Regular);
+    c.pop_clip();
 
     let mut act = None;
     let close_x = rect(r.right() - 30.0, r.y + 10.0, 20.0, 20.0);
@@ -341,6 +344,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let x = (l.0 & 0xffff) as i16 as f32 / scale;
             let y = ((l.0 >> 16) & 0xffff) as i16 as f32 / scale;
             let mut outcome: Option<(Payload, Action)> = None;
+            let mut clicked_out: Option<(Payload, Action)> = None;
             POPUPS.with(|cell| {
                 let mut list = cell.borrow_mut();
                 if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
@@ -379,20 +383,50 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         let _ = DestroyWindow(old.surface.hwnd);
                         layout_popups(&mut list);
                     }
-                    match act {
-                        Action::OpenFile => {
-                            let _ = crate::sys::quick::open_as_user(&payload.final_path.to_string_lossy());
-                        }
-                        Action::OpenFolder => {
-                            let _ = crate::sys::quick::open_as_user(&payload.dest_dir.to_string_lossy());
-                        }
-                        Action::Close => {}
-                    }
+                    clicked_out = Some((payload, act));
                 }
             });
+            // Executa fora do empréstimo de `POPUPS` para evitar reentrância em ShellExecuteW.
+            if let Some((payload, act)) = clicked_out {
+                match act {
+                    Action::OpenFile => {
+                        let _ = crate::sys::quick::open_as_user(&payload.final_path.to_string_lossy());
+                    }
+                    Action::OpenFolder => {
+                        let _ = crate::sys::quick::open_as_user(&payload.dest_dir.to_string_lossy());
+                    }
+                    Action::Close => {}
+                }
+            }
             return LRESULT(0);
         }
         _ => {}
     }
     DefWindowProcW(h, m, w, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_expande_para_erro_longo() {
+        let short = Payload {
+            id: "1".into(),
+            kind: Kind::Started,
+            filename: "arquivo.bin".into(),
+            detail: "HTTP".into(),
+            dest_dir: PathBuf::from(r"C:\Downloads"),
+            final_path: PathBuf::new(),
+        };
+        let long = Payload {
+            id: "2".into(),
+            kind: Kind::Failed,
+            filename: "Video-Muito-Comprido-Com-Nome-Extenso.mp4".into(),
+            detail: "ERROR: [youtube] TSVpDNmnvRg: Requested format is not available. Use --list-formats for a list of available formats".into(),
+            dest_dir: PathBuf::from(r"C:\Downloads"),
+            final_path: PathBuf::new(),
+        };
+        assert!(card_size(&long).1 > card_size(&short).1);
+    }
 }
