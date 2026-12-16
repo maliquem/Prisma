@@ -1,9 +1,9 @@
 [package]
 name = "prisma"
-version = "3.1.0"
+version = "3.1.1"
 edition = "2021"
 license-file = "LICENSE"
-description = "Utilitário leve para Windows: fullscreen, volume por programa, monitor, energia e captura"
+description = "Utilitário leve para Windows 11 em Rust puro: monitor, framepacing e Limitador 2.0, HDR, shaders, som e equalizador, controles, compartilhamento P2P, backup no Drive, lembretes, diagnóstico e downloads"
 
 [dependencies]
 windows-numerics = "0.3"
