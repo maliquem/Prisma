@@ -1,4 +1,4 @@
-﻿# Fecha uma versão depois que o GitHub Actions cria o rascunho: compila aqui, assina com a chave desta
+# Fecha uma versão depois que o GitHub Actions cria o rascunho: compila aqui, assina com a chave desta
 # conta e só então publica. A cópia do GitHub serve só para conferir que compila; a que vai para as
 # pessoas sai deste PC, do mesmo commit da etiqueta.
 #
@@ -58,8 +58,8 @@ foreach ($manifest in @(
     'hook/Cargo.toml',
     'shader-hook/Cargo.toml'
 )) {
-    $lockedFlag = if (Test-Path ((Split-Path $manifest) + '\Cargo.lock')) { @('--locked') } else { @() }
-    cargo test @lockedFlag --manifest-path $manifest
+    $isLocked = Test-Path ((Split-Path $manifest) + '\Cargo.lock')
+    if ($isLocked) { cargo test --locked --manifest-path $manifest } else { cargo test --manifest-path $manifest }
     if ($LASTEXITCODE) { throw "Os testes de $manifest falharam." }
 }
 cargo build --release --locked
