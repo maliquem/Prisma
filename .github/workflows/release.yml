@@ -21,9 +21,17 @@ jobs:
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml has $v, tag is $env:GITHUB_REF_NAME" }
 
-      - name: Build
+      - name: Test & Build
+        shell: pwsh
         run: |
           rustup target add i686-pc-windows-msvc
+          cargo test --locked
+          cargo test --manifest-path crates/prisma-eq/Cargo.toml
+          cargo test --manifest-path crates/prisma-link/Cargo.toml
+          cargo test --manifest-path crates/prisma-shader/Cargo.toml
+          cargo test --locked --manifest-path crates/prisma-apo/Cargo.toml
+          cargo test --locked --manifest-path hook/Cargo.toml
+          cargo test --locked --manifest-path shader-hook/Cargo.toml
           cargo build --release --locked
 
       - name: Package

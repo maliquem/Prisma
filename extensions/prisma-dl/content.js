@@ -15,6 +15,8 @@
 
   let overlayEnabled = true;
   let activeVideo = null;
+  let observedVideo = null;
+  let isShown = false;
   let menuOpen = false;
   let host = null;
   let shadow = null;
@@ -23,6 +25,11 @@
   let statusEl = null;
   let streamsBox = null;
   let rafId = 0;
+  // Coleção viva O(1): permite sair na hora em páginas/iframes sem <video> sem forçar reflow.
+  const liveVideos = document.getElementsByTagName("video");
+  const videoResizeObs = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => scheduleUpdate())
+    : null;
 
   function isVideoPageHost() {
     const h = location.hostname.toLowerCase();
@@ -247,45 +254,59 @@
     });
   }
 
+  function hideOverlay() {
+    if (observedVideo && videoResizeObs) {
+      videoResizeObs.unobserve(observedVideo);
+      observedVideo = null;
+    }
+    activeVideo = null;
+    if (isShown && shadow) {
+      const wrap = shadow.querySelector(".wrap");
+      if (wrap) wrap.classList.remove("show");
+    }
+    isShown = false;
+  }
+
   function pickBestVideo() {
-    const videos = Array.from(document.querySelectorAll("video"));
+    const count = liveVideos.length;
+    if (count === 0) return null;
     let best = null;
     let bestArea = 0;
-    for (const v of videos) {
+    for (let i = 0; i < count; i++) {
+      const v = liveVideos[i];
       const r = v.getBoundingClientRect();
       if (r.width < 180 || r.height < 120) continue;
       if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
+      const area = r.width * r.height;
+      if (area <= bestArea) continue;
       const cs = getComputedStyle(v);
       if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
-      const area = r.width * r.height;
-      if (area > bestArea) {
-        bestArea = area;
-        best = v;
-      }
+      bestArea = area;
+      best = v;
     }
     return best;
   }
 
   function updatePosition() {
-    if (!overlayEnabled) {
-      if (shadow) {
-        const wrap = shadow.querySelector(".wrap");
-        if (wrap) wrap.classList.remove("show");
-      }
+    if (!overlayEnabled || document.hidden || liveVideos.length === 0) {
+      hideOverlay();
       return;
     }
     const targetParent = getOverlayParent();
     if (host && host.parentElement !== targetParent) {
       host.remove();
       host = null;
+      isShown = false;
     }
     activeVideo = pickBestVideo();
     if (!activeVideo) {
-      if (shadow) {
-        const wrap = shadow.querySelector(".wrap");
-        if (wrap) wrap.classList.remove("show");
-      }
+      hideOverlay();
       return;
+    }
+    if (videoResizeObs && observedVideo !== activeVideo) {
+      if (observedVideo) videoResizeObs.unobserve(observedVideo);
+      videoResizeObs.observe(activeVideo);
+      observedVideo = activeVideo;
     }
     ensureHost();
     if (!shadow) return;
@@ -297,11 +318,15 @@
     const topPos = Math.max(8, Math.min(window.innerHeight - 44, r.top + 10));
     wrap.style.top = `${Math.round(topPos)}px`;
     wrap.style.right = `${Math.round(rightMargin)}px`;
-    wrap.classList.add("show");
+    if (!isShown) {
+      wrap.classList.add("show");
+      isShown = true;
+    }
   }
 
   function scheduleUpdate() {
-    if (rafId) return;
+    if (rafId || !overlayEnabled || document.hidden) return;
+    if (liveVideos.length === 0 && !isShown) return;
     rafId = requestAnimationFrame(() => {
       rafId = 0;
       updatePosition();
@@ -310,27 +335,46 @@
 
   chrome.storage.local.get({ showVideoOverlay: true }, (cfg) => {
     overlayEnabled = cfg.showVideoOverlay !== false;
-    updatePosition();
+    if (overlayEnabled && !document.hidden && liveVideos.length > 0) {
+      updatePosition();
+    }
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === "local" && changes.showVideoOverlay) {
       overlayEnabled = changes.showVideoOverlay.newValue !== false;
-      if (!overlayEnabled) closeMenu();
-      scheduleUpdate();
+      if (!overlayEnabled) {
+        closeMenu();
+        hideOverlay();
+      } else {
+        scheduleUpdate();
+      }
     }
   });
 
   document.addEventListener("click", (e) => {
     if (menuOpen && host && e.target !== host) closeMenu();
   });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    } else if (overlayEnabled && liveVideos.length > 0) {
+      scheduleUpdate();
+    }
+  });
   window.addEventListener("scroll", scheduleUpdate, { passive: true, capture: true });
   window.addEventListener("resize", scheduleUpdate, { passive: true });
   document.addEventListener("fullscreenchange", scheduleUpdate);
 
-  const obs = new MutationObserver(scheduleUpdate);
+  const obs = new MutationObserver(() => {
+    if (overlayEnabled && !document.hidden && (liveVideos.length > 0 || isShown)) {
+      scheduleUpdate();
+    }
+  });
   if (document.documentElement) {
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
-  setInterval(updatePosition, 1200);
 })();

@@ -23,13 +23,46 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::backup::http::RateLimiter;
 use bridge::Bridge;
 use http_engine::{
-    bitmask_words, choose_block_size, download_to_part, filename_from_url, mark_block_done, probe,
-    sanitize_filename, BenchResult, DownloadHooks, Session, MAX_CONNS,
+    bitmask_words, choose_block_size, download_to_part, fetch_bytes, filename_from_url, mark_block_done,
+    probe, sanitize_filename, BenchResult, DownloadHooks, Session, MAX_CONNS,
 };
 use media::{download_hls, find_tool, is_hls_url, looks_like_video_page, run_ytdlp_tool, tools_dir, unique_path};
 pub use media::VideoQuality;
 
 pub const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+pub const YTDLP_SHA256_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+
+fn parse_sha256sums_for(text: &str, file_name: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.trim().split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if parts.next().is_none()
+            && name.eq_ignore_ascii_case(file_name)
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("abrir arquivo baixado: {e}"))?;
+    let sha = crate::sys::Sha::new().map_err(|e| format!("iniciar SHA-256: {e}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("ler arquivo baixado: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        sha.add(&buf[..n]).map_err(|e| format!("calcular SHA-256: {e}"))?;
+    }
+    let digest = sha.finish().map_err(|e| format!("finalizar SHA-256: {e}"))?;
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobKind {
@@ -1249,6 +1282,10 @@ impl Manager {
                 let dir = tools_dir();
                 std::fs::create_dir_all(&dir).map_err(|e| format!("criar pasta tools: {e}"))?;
                 let session = Arc::new(Session::new()?);
+                let (_, _, sums_raw) = fetch_bytes(&session, YTDLP_SHA256_URL, &[], 512 * 1024)
+                    .map_err(|e| format!("baixar SHA2-256SUMS oficial do yt-dlp: {e}"))?;
+                let expected_sha = parse_sha256sums_for(&String::from_utf8_lossy(&sums_raw), "yt-dlp.exe")
+                    .ok_or_else(|| "hash oficial de yt-dlp.exe ausente em SHA2-256SUMS".to_string())?;
                 let info = probe(&session, YTDLP_RELEASE_URL, &[])?;
                 let part = dir.join("yt-dlp.exe.prisma-part");
                 let dst = dir.join("yt-dlp.exe");
@@ -1282,6 +1319,17 @@ impl Manager {
                     &mask,
                     &hooks,
                 )?;
+                let actual_sha = sha256_file_hex(&part).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&part);
+                })?;
+                if actual_sha != expected_sha {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(format!(
+                        "verificação SHA-256 do yt-dlp.exe falhou (esperado {}, obtido {})",
+                        &expected_sha[..12],
+                        &actual_sha[..12]
+                    ));
+                }
                 let _ = std::fs::remove_file(&dst);
                 std::fs::rename(&part, &dst).map_err(|e| format!("instalar yt-dlp.exe: {e}"))?;
                 Ok(())
@@ -1444,5 +1492,19 @@ mod tests {
             assert!(category_dir(&base, cat).is_dir());
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extrai_hash_oficial_ytdlp_do_sha256sums() {
+        let sample = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  yt-dlp\n4ECF269CF8D492DF9A1E5C8B52658A2B531BB18CB7739045229707FA3D8C76B6  yt-dlp.exe\nfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *yt-dlp_min.exe\n";
+        assert_eq!(
+            parse_sha256sums_for(sample, "yt-dlp.exe").as_deref(),
+            Some("4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6")
+        );
+        assert_eq!(
+            parse_sha256sums_for(sample, "yt-dlp_min.exe").as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert!(parse_sha256sums_for("hash_curto  yt-dlp.exe\n", "yt-dlp.exe").is_none());
     }
 }

@@ -379,21 +379,32 @@ impl IAudioProcessingObjectRT_Impl for Agg {
             let (i, o) = unsafe { (&**ins, &mut **outs) };
             let frames = i.u32ValidFrameCount;
             let silent = i.u32BufferFlags == BUFFER_SILENT;
-            if !silent && i.pBuffer != o.pBuffer && i.pBuffer != 0 && o.pBuffer != 0 {
-                let n = frames as usize * self.frame_bytes.load(Relaxed) as usize;
-                unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, n) };
-                self.copied.fetch_add(1, Relaxed);
-            }
-            // Equalizador no buffer de saída (já com a cópia).
-            if !silent && o.pBuffer != 0 {
+            let mut out_flags = i.u32BufferFlags;
+            let mut count_silent = silent;
+            if !silent {
+                if i.pBuffer != o.pBuffer && i.pBuffer != 0 && o.pBuffer != 0 {
+                    let n = frames as usize * self.frame_bytes.load(Relaxed) as usize;
+                    unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, n) };
+                    self.copied.fetch_add(1, Relaxed);
+                }
+                // Equalizador no buffer de saída (já com a cópia).
+                if o.pBuffer != 0 {
+                    let n = frames as usize * self.channels.load(Relaxed) as usize;
+                    self.eq.process(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) });
+                }
+            } else if o.pBuffer != 0 && frames > 0 {
+                // Esvazia amostras pendentes de atraso (5.1/7.1) ou cauda IIR antes de silenciar a saída.
                 let n = frames as usize * self.channels.load(Relaxed) as usize;
-                self.eq.process(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) });
+                if self.eq.process_silent(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) }) {
+                    out_flags = BUFFER_VALID;
+                    count_silent = false;
+                }
             }
             o.u32ValidFrameCount = frames;
-            o.u32BufferFlags = i.u32BufferFlags;
+            o.u32BufferFlags = out_flags;
             self.calls.fetch_add(1, Relaxed);
             self.frames.fetch_add(frames as u64, Relaxed);
-            if silent {
+            if count_silent {
                 self.silent.fetch_add(1, Relaxed);
             }
         })

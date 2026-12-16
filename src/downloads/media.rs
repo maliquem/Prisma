@@ -620,6 +620,61 @@ pub fn extract_audio_mp3(ff: &Path, input: &Path, cancel: &AtomicBool) -> Result
     Err("ffmpeg não gerou áudio MP3".into())
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Verifica uma única vez por caminho se o `ffmpeg` é versão 7+ (suporta `-/headers <arquivo>`,
+/// mantendo `Cookie` e `Authorization` fora da linha de comando do processo).
+fn ffmpeg_supports_opt_file(ff: &Path) -> bool {
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(&ok) = map.lock().unwrap_or_else(|e| e.into_inner()).get(ff) {
+        return ok;
+    }
+    let ok = Command::new(ff)
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("-version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| {
+            let first = String::from_utf8_lossy(&o.stdout).lines().next()?.to_string();
+            let ver = first.strip_prefix("ffmpeg version ")?.trim_start_matches(['n', 'N', 'v']);
+            let major_str: String = ver.chars().take_while(|c| c.is_ascii_digit()).collect();
+            major_str.parse::<u32>().ok().map(|m| m >= 7)
+        })
+        .unwrap_or(false);
+    map.lock().unwrap_or_else(|e| e.into_inner()).insert(ff.to_path_buf(), ok);
+    ok
+}
+
+/// Formata cabeçalhos HTTP para arquivo `--config-locations` do `yt-dlp` (sem expor Cookies em `argv`).
+fn format_ytdlp_config_headers(headers: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (k, v) in headers {
+        let kc: String = k.chars().filter(|&c| c != '\r' && c != '\n' && c != ':').collect();
+        let vc: String = v.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let kt = kc.trim();
+        let vt = vc.trim();
+        if !kt.is_empty()
+            && !vt.is_empty()
+            && !kt.eq_ignore_ascii_case("host")
+            && !kt.eq_ignore_ascii_case("content-length")
+        {
+            let ek = kt.replace('\\', "\\\\").replace('"', "\\\"");
+            let ev = vt.replace('\\', "\\\\").replace('"', "\\\"");
+            out.push_str(&format!("--add-header \"{ek}: {ev}\"\n"));
+        }
+    }
+    out
+}
+
 fn remux_url_with_ffmpeg(
     ff: &Path,
     url: &str,
@@ -627,19 +682,35 @@ fn remux_url_with_ffmpeg(
     out: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("URL inválida para ffmpeg (esperado http:// ou https://)".into());
+    }
     let mut cmd = Command::new(ff);
-    cmd.creation_flags(CREATE_NO_WINDOW).arg("-y");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(["-y", "-protocol_whitelist", "http,https,tcp,tls,crypto"]);
+    let mut _hdr_guard: Option<TempFileGuard> = None;
     if !headers.is_empty() {
         let mut h = String::new();
         for (k, v) in headers {
-            let kc = k.replace(['\r', '\n'], "");
-            let vc = v.replace(['\r', '\n'], "");
-            if !kc.is_empty() && !vc.is_empty() {
-                h.push_str(&format!("{kc}: {vc}\r\n"));
+            let kc: String = k.chars().filter(|&c| c != '\r' && c != '\n' && c != ':').collect();
+            let vc: String = v.chars().filter(|&c| c != '\r' && c != '\n').collect();
+            if !kc.trim().is_empty() && !vc.trim().is_empty() {
+                h.push_str(&format!("{}: {}\r\n", kc.trim(), vc.trim()));
             }
         }
         if !h.is_empty() {
-            cmd.args(["-headers", &h]);
+            let parent = out.parent().unwrap_or_else(|| Path::new("."));
+            let hdr_path = parent.join(format!(
+                ".prisma-ffhdr-{}-{}.tmp",
+                std::process::id(),
+                YTDLP_WORK_SEQ.fetch_add(1, Relaxed)
+            ));
+            if ffmpeg_supports_opt_file(ff) && std::fs::write(&hdr_path, h.as_bytes()).is_ok() {
+                cmd.arg("-/headers").arg(&hdr_path);
+                _hdr_guard = Some(TempFileGuard(hdr_path));
+            } else {
+                cmd.args(["-headers", &h]);
+            }
         }
     }
     cmd.args(["-i", url, "-c", "copy", "-movflags", "+faststart"]).arg(out);
@@ -772,20 +843,29 @@ pub fn run_ytdlp_tool(
     }
     configure_ytdlp_windows_ca(&mut cmd);
     // No YouTube, repassar User-Agent/Cookie do navegador quebra os clientes internos do yt-dlp.
+    // Fora dele, grava os cabeçalhos em arquivo temporário dentro de `work_dir` para não expor
+    // `Cookie` na linha de comando do processo (`GetCommandLineW` / Gerenciador de Tarefas).
+    let mut hdr_cfg_guard: Option<TempFileGuard> = None;
     if !is_youtube_url(url) {
-        for (k, v) in headers {
-            let kc = k.replace(['\r', '\n'], "");
-            let vc = v.replace(['\r', '\n'], "");
-            if !kc.is_empty() && !vc.is_empty() && !kc.eq_ignore_ascii_case("host") && !kc.eq_ignore_ascii_case("content-length") {
-                cmd.arg("--add-header").arg(format!("{kc}:{vc}"));
-            }
+        let cfg_text = format_ytdlp_config_headers(headers);
+        if !cfg_text.is_empty() {
+            let cfg_path = work_dir.join(".prisma-headers.tmp");
+            std::fs::write(&cfg_path, cfg_text.as_bytes())
+                .map_err(|e| format!("gravar cabeçalhos temporários: {e}"))?;
+            cmd.arg("--ignore-config").arg("--config-locations").arg(&cfg_path);
+            hdr_cfg_guard = Some(TempFileGuard(cfg_path));
+        } else {
+            cmd.arg("--ignore-config");
         }
+    } else {
+        cmd.arg("--ignore-config");
     }
     cmd.args([
         "--print",
         "before_dl:PRISMA_TITLE:%(title).120s",
         "--print",
         "after_move:PRISMA_OUT:%(filepath)s",
+        "--",
         url,
     ]);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -848,6 +928,7 @@ pub fn run_ytdlp_tool(
         watch_done.store(true, Relaxed);
         wait_res.map_err(|e| format!("yt-dlp: {e}"))
     })?;
+    drop(hdr_cfg_guard);
 
     if cancel.load(Relaxed) {
         return Err("pausado".into());
@@ -858,13 +939,12 @@ pub fn run_ytdlp_tool(
     }
 
     let src = final_file
-        .filter(|p| p.is_file())
+        .filter(|p| !p.to_string_lossy().contains('\u{FFFD}') && p.is_file())
         .or_else(|| find_single_output_file(&work_dir))
         .ok_or_else(|| "arquivo final do yt-dlp não encontrado".to_string())?;
     let fname = src
         .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| sanitize_filename(s, "video.mp4"))
+        .map(|s| sanitize_filename(&s.to_string_lossy(), "video.mp4"))
         .unwrap_or_else(|| "video.mp4".into());
     let dst = unique_path(dest_dir, &fname);
     std::fs::rename(&src, &dst).map_err(|e| format!("mover vídeo concluído: {e}"))?;
@@ -895,9 +975,13 @@ fn find_single_output_file(dir: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
-                && p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| !n.ends_with(".part") && !n.ends_with(".ytdl") && !n.ends_with(".tmp"))
+                && p.file_name().is_some_and(|s| {
+                    let n = s.to_string_lossy();
+                    !n.starts_with(".prisma-")
+                        && !n.ends_with(".part")
+                        && !n.ends_with(".ytdl")
+                        && !n.ends_with(".tmp")
+                })
         })
         .collect();
     files.sort_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
@@ -1079,6 +1163,20 @@ mod tests {
         stop.store(true, Relaxed);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gera_config_headers_ytdlp_sem_expor_cookies_em_argv() {
+        let hdrs = vec![
+            ("Cookie".to_string(), "sid=abc\"123; theme=dark\r\nInjected: bad".to_string()),
+            ("Host".to_string(), "ignorado.ex".to_string()),
+            ("Referer".to_string(), "https://video.ex/watch/1".to_string()),
+        ];
+        let cfg = format_ytdlp_config_headers(&hdrs);
+        assert!(!cfg.contains("ignorado.ex"));
+        assert!(!cfg.contains('\r'));
+        assert!(cfg.contains(r#"--add-header "Cookie: sid=abc\"123; theme=darkInjected: bad""#));
+        assert!(cfg.contains(r#"--add-header "Referer: https://video.ex/watch/1""#));
     }
 
     #[test]
@@ -1311,8 +1409,24 @@ if _pem_path and os.path.isfile(_pem_path):
         pass
 "#;
 
+fn cached_default_windows_ca_bundle() -> Option<(PathBuf, PathBuf)> {
+    static CACHED: std::sync::OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = std::sync::OnceLock::new();
+    let slot = CACHED.get_or_init(|| Mutex::new(None));
+    {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((pem, plug_dir)) = guard.as_ref() {
+            if pem.is_file() && plug_dir.join("prisma-winca.zip").is_file() {
+                return Some((pem.clone(), plug_dir.clone()));
+            }
+        }
+    }
+    let fresh = ensure_windows_ca_bundle_at(&tools_dir())?;
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+    Some(fresh)
+}
+
 fn configure_ytdlp_windows_ca(cmd: &mut Command) {
-    if let Some((pem, plug_dir)) = ensure_windows_ca_bundle_at(&tools_dir()) {
+    if let Some((pem, plug_dir)) = cached_default_windows_ca_bundle() {
         cmd.args(["--plugin-dirs", "default", "--plugin-dirs"])
             .arg(&plug_dir)
             .env("PRISMA_CA_BUNDLE", &pem)

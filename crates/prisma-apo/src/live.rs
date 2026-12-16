@@ -201,6 +201,61 @@ impl Live {
             s.chain = old.take();
         }
     }
+
+    /// Tempo real (`BUFFER_SILENT`): drena linhas de atraso/filtros sem alocar nem travar.
+    /// Devolve `true` se escreveu cauda válida em `data`; `false` se o buffer pode seguir `BUFFER_SILENT`.
+    pub fn process_silent(&self, data: &mut [f32]) -> bool {
+        let Ok(mut guard) = self.rt.try_lock() else { return false };
+        let Rt { cur, old, fading, fade, fade_len, ch, scratch } = &mut *guard;
+        if *ch == 0 {
+            return false;
+        }
+        if !*fading
+            && let Ok(mut s) = self.slot.try_lock()
+            && s.fresh
+        {
+            let new = s.chain.take();
+            s.chain = old.take();
+            s.fresh = false;
+            *old = std::mem::replace(cur, new);
+            (*fading, *fade) = (old.as_ref().is_some_and(|o| o.has_tail()), 0);
+        }
+        let active = if *fading && data.len() <= scratch.len() {
+            data.fill(0.0);
+            let dry = &mut scratch[..data.len()];
+            dry.fill(0.0);
+            let mut any = false;
+            if let Some(o) = old.as_mut() {
+                any |= o.process_silent(dry);
+            }
+            if let Some(c) = cur.as_mut() {
+                any |= c.process_silent(data);
+            }
+            if any {
+                for (i, (frame, prev)) in data.chunks_exact_mut(*ch).zip(dry.chunks_exact(*ch)).enumerate() {
+                    let t = ((*fade + i) as f32 / *fade_len as f32).min(1.0);
+                    for (v, p) in frame.iter_mut().zip(prev) {
+                        *v = p + (*v - p) * t;
+                    }
+                }
+            }
+            *fade += data.len() / *ch;
+            *fading = any && *fade < *fade_len;
+            any
+        } else {
+            *fading = false;
+            cur.as_mut().is_some_and(|c| c.process_silent(data))
+        };
+        if !*fading
+            && old.is_some()
+            && let Ok(mut s) = self.slot.try_lock()
+            && !s.fresh
+            && s.chain.is_none()
+        {
+            s.chain = old.take();
+        }
+        active
+    }
 }
 
 impl Drop for Live {

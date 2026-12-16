@@ -1719,7 +1719,7 @@ fn draw_ai_mode(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut bar_y = 84.0;
     let mut bx = x0;
 
-    let kind = selected_ai_cli(&app.diag);
+    let _kind = selected_ai_cli(&app.diag);
     let cli_avail = selected_ai_available(&app.diag, &app.cfg.diag_ai_cmd);
 
     let mut req_start_ai = false;

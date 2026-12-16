@@ -150,15 +150,39 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<(Str
     Some((method, path, headers, body))
 }
 
-fn write_json(stream: &mut TcpStream, status: &str, json: &str) {
+/// Aceita apenas chamadas sem `Origin` (worker/CLI local) ou vindas da própria extensão do Prisma,
+/// impedindo que páginas web arbitrárias sondem `127.0.0.1:17890` via CORS no navegador.
+fn allowed_cors_origin(origin: Option<&str>) -> Result<Option<&str>, ()> {
+    let Some(o) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let chr = format!("chrome-extension://{}", super::ext_install::CHROMIUM_EXT_ID);
+    let is_moz = o.strip_prefix("moz-extension://").is_some_and(|rest| {
+        let host = rest.trim_end_matches('/');
+        !host.is_empty() && !host.contains('/') && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if o.eq_ignore_ascii_case(&chr) || is_moz {
+        Ok(Some(o))
+    } else {
+        Err(())
+    }
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, cors_origin: Option<&str>, json: &str) {
+    let cors = match cors_origin {
+        Some(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+            Vary: Origin\r\n\
+            Access-Control-Allow-Headers: Content-Type, X-Prisma-Token\r\n\
+            Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        ),
+        None => String::new(),
+    };
     let resp = format!(
         "HTTP/1.1 {status}\r\n\
         Content-Type: application/json; charset=utf-8\r\n\
         Content-Length: {}\r\n\
-        Access-Control-Allow-Origin: *\r\n\
-        Access-Control-Allow-Headers: Content-Type, X-Prisma-Token\r\n\
-        Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-        Connection: close\r\n\r\n{json}",
+        {cors}Connection: close\r\n\r\n{json}",
         json.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -168,8 +192,16 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
     let Some((method, path, headers, body)) = read_http_request(&mut stream) else {
         return;
     };
+    let raw_origin = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.as_str());
+    let Ok(cors_origin) = allowed_cors_origin(raw_origin) else {
+        write_json(&mut stream, "403 Forbidden", None, r#"{"ok":false,"error":"origem não autorizada"}"#);
+        return;
+    };
     if method == "OPTIONS" {
-        write_json(&mut stream, "204 No Content", "");
+        write_json(&mut stream, "204 No Content", cors_origin, "");
         return;
     }
 
@@ -179,7 +211,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
     if !ct_eq(token, expected_token) {
-        write_json(&mut stream, "401 Unauthorized", r#"{"ok":false,"error":"token inválido"}"#);
+        write_json(&mut stream, "401 Unauthorized", cors_origin, r#"{"ok":false,"error":"token inválido"}"#);
         return;
     }
 
@@ -194,7 +226,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
                 "quality": mgr.video_quality().code(),
                 "default_dir": mgr.default_dir().to_string_lossy(),
             });
-            write_json(&mut stream, "200 OK", &resp.to_string());
+            write_json(&mut stream, "200 OK", cors_origin, &resp.to_string());
         }
         ("GET", "/jobs") => {
             let snap = super::manager().snapshot();
@@ -215,15 +247,15 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
                     })
                 })
                 .collect();
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "jobs": list }).to_string());
+            write_json(&mut stream, "200 OK", cors_origin, &serde_json::json!({ "ok": true, "jobs": list }).to_string());
         }
         ("POST", "/enqueue") => {
             let Ok(req) = serde_json::from_slice::<EnqueueBody>(&body) else {
-                write_json(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"JSON inválido"}"#);
+                write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"JSON inválido"}"#);
                 return;
             };
             if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
-                write_json(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"URL deve usar http:// ou https://"}"#);
+                write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"URL deve usar http:// ou https://"}"#);
                 return;
             }
             let mirrors: Vec<String> = req
@@ -246,14 +278,14 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
             let quality = req.quality.as_deref().and_then(VideoQuality::from_code);
             match super::manager().enqueue_ex(req.url, mirrors, hdrs, filename, None, force_ytdlp, quality) {
                 Ok(id) => {
-                    write_json(&mut stream, "202 Accepted", &serde_json::json!({ "ok": true, "id": id }).to_string());
+                    write_json(&mut stream, "202 Accepted", cors_origin, &serde_json::json!({ "ok": true, "id": id }).to_string());
                 }
                 Err(e) => {
-                    write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": e }).to_string());
+                    write_json(&mut stream, "400 Bad Request", cors_origin, &serde_json::json!({ "ok": false, "error": e }).to_string());
                 }
             }
         }
-        _ => write_json(&mut stream, "404 Not Found", r#"{"ok":false,"error":"rota desconhecida"}"#),
+        _ => write_json(&mut stream, "404 Not Found", cors_origin, r#"{"ok":false,"error":"rota desconhecida"}"#),
     }
 }
 
@@ -289,6 +321,17 @@ mod tests {
             bad_body.len()
         ));
         assert!(bad.starts_with("HTTP/1.1 400"));
+
+        let web_origin = send("OPTIONS /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://site-qualquer.exemplo\r\n\r\n");
+        assert!(web_origin.starts_with("HTTP/1.1 403"));
+        assert!(!web_origin.contains("Access-Control-Allow-Origin"));
+
+        let ext_origin = send(&format!(
+            "OPTIONS /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://{}\r\n\r\n",
+            super::super::ext_install::CHROMIUM_EXT_ID
+        ));
+        assert!(ext_origin.starts_with("HTTP/1.1 204"));
+        assert!(ext_origin.contains("Access-Control-Allow-Origin: chrome-extension://"));
         drop(b);
     }
 }

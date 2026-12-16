@@ -5073,36 +5073,24 @@ impl App {
         self.invalidate();
     }
 
-    fn tray_menu(&mut self) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let item = |s: &str| HSTRING::from(crate::i18n::tr(s).as_ref());
-            let _ = AppendMenuW(menu, MF_STRING, TRAY_OPEN as usize, &item("Abrir o Prisma"));
-            if self.on(Page::Widget) {
-                let flag = if self.widget.visible { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(menu, MF_STRING | flag, TRAY_WIDGET as usize, w!("Widget"));
-            }
-            if self.on(Page::Optimize) {
-                let _ = AppendMenuW(menu, MF_STRING, TRAY_OPT as usize, &item("Otimizar agora"));
-            }
-            if self.on(Page::Capture) {
-                let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOT as usize, &item("Tirar foto da área"));
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, TRAY_EXIT as usize, &item("Sair"));
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            let _ = SetForegroundWindow(self.hub);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, None, self.hub, None);
-            let _ = DestroyMenu(menu);
-            match cmd.0 as u32 {
-                TRAY_OPEN => self.show_main(),
-                TRAY_WIDGET => self.toggle_widget(),
-                TRAY_OPT => self.optimize_prompt(true),
-                TRAY_SHOT => self.on_hotkey(HK_SHOT),
-                TRAY_EXIT => PostQuitMessage(0),
-                _ => {}
-            }
+    fn tray_spec(&self) -> (HWND, bool, bool, bool, bool) {
+        (
+            self.hub,
+            self.on(Page::Widget),
+            self.widget.visible,
+            self.on(Page::Optimize),
+            self.on(Page::Capture),
+        )
+    }
+
+    fn run_tray_cmd(&mut self, cmd: u32) {
+        match cmd {
+            TRAY_OPEN => self.show_main(),
+            TRAY_WIDGET => self.toggle_widget(),
+            TRAY_OPT => self.optimize_prompt(true),
+            TRAY_SHOT => self.on_hotkey(HK_SHOT),
+            TRAY_EXIT => unsafe { PostQuitMessage(0) },
+            _ => {}
         }
     }
 }
@@ -5273,7 +5261,34 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     with(|a| a.show_main());
                 }
                 WM_RBUTTONUP => {
-                    with(|a| a.tray_menu());
+                    // Solta o `RefMut` de `APP` antes de `TrackPopupMenu`, para `WM_TICK`, `prisma-link`,
+                    // `WM_HOTKEY` e `WM_PAINT` continuarem rodando enquanto o menu está aberto.
+                    if let Some((hub, widget_on, widget_vis, opt_on, cap_on)) = with(|a| a.tray_spec()) {
+                        if let Ok(menu) = CreatePopupMenu() {
+                            let item = |s: &str| HSTRING::from(crate::i18n::tr(s).as_ref());
+                            let _ = AppendMenuW(menu, MF_STRING, TRAY_OPEN as usize, &item("Abrir o Prisma"));
+                            if widget_on {
+                                let flag = if widget_vis { MF_CHECKED } else { MF_UNCHECKED };
+                                let _ = AppendMenuW(menu, MF_STRING | flag, TRAY_WIDGET as usize, w!("Widget"));
+                            }
+                            if opt_on {
+                                let _ = AppendMenuW(menu, MF_STRING, TRAY_OPT as usize, &item("Otimizar agora"));
+                            }
+                            if cap_on {
+                                let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOT as usize, &item("Tirar foto da área"));
+                            }
+                            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                            let _ = AppendMenuW(menu, MF_STRING, TRAY_EXIT as usize, &item("Sair"));
+                            let mut p = POINT::default();
+                            let _ = GetCursorPos(&mut p);
+                            let _ = SetForegroundWindow(hub);
+                            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, None, hub, None);
+                            let _ = DestroyMenu(menu);
+                            if cmd.0 != 0 {
+                                with(|a| a.run_tray_cmd(cmd.0 as u32));
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }

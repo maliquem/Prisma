@@ -28,10 +28,19 @@ struct Pattern {
 struct Table {
     exact: HashMap<&'static str, &'static str>,
     patterns: Vec<Pattern>,
+    /// Índices em `patterns` agrupados pelo 1º byte do prefixo fixo (preservando ordem de especificidade).
+    by_first: HashMap<u8, Vec<usize>>,
+    /// Índices de padrões que começam direto com `{}` (prefixo vazio).
+    leading_hole: Vec<usize>,
 }
 
 fn build(src: &'static str) -> Table {
-    let mut t = Table { exact: HashMap::new(), patterns: Vec::new() };
+    let mut t = Table {
+        exact: HashMap::new(),
+        patterns: Vec::new(),
+        by_first: HashMap::new(),
+        leading_hole: Vec::new(),
+    };
     for line in src.lines() {
         let Some((pt, to)) = line.split_once('\t') else { continue };
         if pt.contains("{}") {
@@ -42,6 +51,13 @@ fn build(src: &'static str) -> Table {
     }
     // O padrão com mais texto fixo é o mais específico.
     t.patterns.sort_by_key(|p| std::cmp::Reverse(p.parts.iter().map(|s| s.len()).sum::<usize>()));
+    for (idx, p) in t.patterns.iter().enumerate() {
+        if let Some(&b0) = p.parts.first().and_then(|first| first.as_bytes().first()) {
+            t.by_first.entry(b0).or_default().push(idx);
+        } else {
+            t.leading_hole.push(idx);
+        }
+    }
     t
 }
 
@@ -75,8 +91,13 @@ pub fn system_lang() -> u8 {
 }
 
 pub fn set_lang(lang: u8) {
-    LANG.store(if (lang as usize) < NAMES.len() { lang } else { EN }, Ordering::Relaxed);
-    CACHE.with(|c| c.borrow_mut().clear());
+    let next = if (lang as usize) < NAMES.len() { lang } else { EN };
+    LANG.store(next, Ordering::Relaxed);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 = next;
+        c.1.clear();
+    });
 }
 
 pub fn lang() -> u8 {
@@ -148,13 +169,46 @@ fn tables() -> impl Iterator<Item = &'static Table> {
     std::iter::once(table(l)).chain((l != EN).then(|| table(EN)))
 }
 
+fn match_in_table<'a>(t: &Table, s: &'a str) -> Option<(&'static str, Vec<&'a str>)> {
+    let Some(&b0) = s.as_bytes().first() else {
+        return None;
+    };
+    let pref = t.by_first.get(&b0).map(Vec::as_slice).unwrap_or(&[]);
+    let hole = t.leading_hole.as_slice();
+    let (mut i, mut j) = (0, 0);
+    while i < pref.len() || j < hole.len() {
+        let idx = match (pref.get(i), hole.get(j)) {
+            (Some(&a), Some(&b)) if a <= b => {
+                i += 1;
+                a
+            }
+            (Some(_), Some(&b)) => {
+                j += 1;
+                b
+            }
+            (Some(&a), None) => {
+                i += 1;
+                a
+            }
+            (None, Some(&b)) => {
+                j += 1;
+                b
+            }
+            (None, None) => break,
+        };
+        let p = &t.patterns[idx];
+        if let Some(caps) = captures(p, s) {
+            return Some((p.to, caps));
+        }
+    }
+    None
+}
+
 fn dynamic(s: &str, depth: u8) -> Option<String> {
     for t in tables() {
-        for p in &t.patterns {
-            if let Some(caps) = captures(p, s) {
-                let caps: Vec<String> = caps.iter().map(|c| translate(c, depth + 1).unwrap_or_else(|| c.to_string())).collect();
-                return Some(fill(p.to, &caps));
-            }
+        if let Some((to, caps)) = match_in_table(t, s) {
+            let caps: Vec<String> = caps.iter().map(|c| translate(c, depth + 1).unwrap_or_else(|| c.to_string())).collect();
+            return Some(fill(to, &caps));
         }
     }
     None
@@ -176,12 +230,14 @@ fn translate(s: &str, depth: u8) -> Option<String> {
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
+    /// `(idioma_do_cache, mapa)`: se outra thread chamar `set_lang`, esta invalida o próprio mapa na hora.
+    static CACHE: RefCell<(u8, HashMap<String, Option<String>>)> = RefCell::new((PT, HashMap::new()));
 }
 
 /// Texto no idioma atual. Sem tradução, devolve o original: nomes de programas, por exemplo.
 pub fn tr(s: &str) -> Cow<'_, str> {
-    if lang() == PT {
+    let cur_lang = lang();
+    if cur_lang == PT {
         return Cow::Borrowed(s);
     }
     if let Some(to) = exact(s) {
@@ -189,19 +245,23 @@ pub fn tr(s: &str) -> Cow<'_, str> {
     }
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(v) = c.get(s) {
+        if c.0 != cur_lang {
+            c.0 = cur_lang;
+            c.1.clear();
+        }
+        if let Some(v) = c.1.get(s) {
             return v.as_ref().map_or(Cow::Borrowed(s), |e| Cow::Owned(e.clone()));
         }
         // Números mudam a cada segundo: o cache não pode crescer para sempre.
-        if c.len() > 4096 {
-            c.clear();
+        if c.1.len() > 4096 {
+            c.1.clear();
         }
         let v = dynamic(s, 0);
         #[cfg(debug_assertions)]
         if v.is_none() {
             note_missing(s);
         }
-        c.insert(s.to_string(), v.clone());
+        c.1.insert(s.to_string(), v.clone());
         v.map_or(Cow::Borrowed(s), Cow::Owned)
     })
 }
@@ -238,6 +298,17 @@ mod tests {
                 let holes = |s: &str| s.matches('{').count();
                 assert_eq!(holes(pt), holes(to), "{name}: {line}");
             }
+        }
+    }
+
+    #[test]
+    fn indice_de_padroes_equivale_a_varredura_linear_em_especificidade() {
+        let sample = "a {}\tA {1}\na {} longo\tAL {1}\n{} sufixo\tS {1}\n{} sufixo maior\tSM {1}\n";
+        let t = super::build(sample);
+        for probe in ["a teste longo", "a curto", "item sufixo maior", "item sufixo", "sem match"] {
+            let linear = t.patterns.iter().find_map(|p| super::captures(p, probe).map(|c| (p.to, c)));
+            let indexed = super::match_in_table(&t, probe);
+            assert_eq!(indexed, linear, "divergência para {probe:?}");
         }
     }
 }

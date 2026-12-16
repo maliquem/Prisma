@@ -38,11 +38,30 @@ if (-not $env:PRISMA_GDRIVE_CLIENT_ID -or -not $env:PRISMA_GDRIVE_CLIENT_SECRET)
 if (-not $env:PRISMA_GDRIVE_CLIENT_ID -or -not $env:PRISMA_GDRIVE_CLIENT_SECRET) {
     throw 'Faltam PRISMA_GDRIVE_CLIENT_ID e PRISMA_GDRIVE_CLIENT_SECRET (ou backup\client.json em %APPDATA%\Prisma) para embutir o cliente do Google Drive na release.'
 }
-$env:RUSTUP_HOME = 'K:\rust\rustup'; $env:CARGO_HOME = 'K:\rust\cargo'; $env:PATH = "K:\rust\cargo\bin;$env:PATH"
+if (Test-Path 'K:\rust\cargo\bin') {
+    $env:RUSTUP_HOME = 'K:\rust\rustup'
+    $env:CARGO_HOME = 'K:\rust\cargo'
+    $env:PATH = "K:\rust\cargo\bin;$env:PATH"
+}
+foreach ($lf in 'Cargo.lock', 'hook\Cargo.lock', 'shader-hook\Cargo.lock', 'crates\prisma-apo\Cargo.lock') {
+    if (-not (Test-Path (Join-Path $root $lf))) { throw "Falta $lf versionado para build reproduzível." }
+}
 # A DLL de shaders sai também em 32 bits, para os jogos de 32 bits.
 rustup target add i686-pc-windows-msvc
 cargo test --locked
-if ($LASTEXITCODE) { throw 'Os testes falharam.' }
+if ($LASTEXITCODE) { throw 'Os testes do binário principal falharam.' }
+foreach ($manifest in @(
+    'crates/prisma-eq/Cargo.toml',
+    'crates/prisma-link/Cargo.toml',
+    'crates/prisma-shader/Cargo.toml',
+    'crates/prisma-apo/Cargo.toml',
+    'hook/Cargo.toml',
+    'shader-hook/Cargo.toml'
+)) {
+    $lockedFlag = if (Test-Path ((Split-Path $manifest) + '\Cargo.lock')) { @('--locked') } else { @() }
+    cargo test @lockedFlag --manifest-path $manifest
+    if ($LASTEXITCODE) { throw "Os testes de $manifest falharam." }
+}
 cargo build --release --locked
 if ($LASTEXITCODE) { throw 'A compilação falhou.' }
 $out = Join-Path ([IO.Path]::GetTempPath()) "prisma-$tag"

@@ -909,6 +909,167 @@ type GameLines = std::collections::HashMap<String, String>;
 static SAVED: std::sync::Mutex<Option<GameLines>> = std::sync::Mutex::new(None);
 /// Último bloco de `GLOBAL_KEYS` gravado em `save`, para emitir `options_changed("")`.
 static SAVED_GLOBAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Últimas chaves de IA gravadas no Cofre/DPAPI, evitando regravar em todo `Config::save()`.
+static SAVED_AI_KEYS: std::sync::Mutex<Option<[String; 4]>> = std::sync::Mutex::new(None);
+
+const AI_CRED_TARGETS: [&str; 4] = [
+    "Prisma/safeupd/gemini",
+    "Prisma/safeupd/deepseek",
+    "Prisma/safeupd/claude",
+    "Prisma/safeupd/chatgpt",
+];
+const AI_DPAPI_ENTROPY: &[u8] = b"Prisma atualizacoes seguras";
+
+fn ai_keys_path() -> PathBuf {
+    data_dir().join("chaves_ia.bin")
+}
+
+fn clean_ai_secret(s: &str) -> String {
+    s.trim().chars().filter(|c| !c.is_control()).collect()
+}
+
+fn pack_ai_keys(keys: &[String; 4]) -> Vec<u8> {
+    let mut out = String::new();
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&clean_ai_secret(k));
+    }
+    out.into_bytes()
+}
+
+fn unpack_ai_keys(bytes: &[u8]) -> [String; 4] {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out: [String; 4] = Default::default();
+    for (slot, line) in out.iter_mut().zip(text.split('\n')) {
+        *slot = clean_ai_secret(line);
+    }
+    out
+}
+
+unsafe fn dpapi_ai(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let inp = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let ent = CRYPT_INTEGER_BLOB { cbData: AI_DPAPI_ENTROPY.len() as u32, pbData: AI_DPAPI_ENTROPY.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    let res = if protect {
+        CryptProtectData(&inp, w!("Prisma"), Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+    } else {
+        CryptUnprotectData(&inp, None, Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+    };
+    res.ok()?;
+    if out.pbData.is_null() {
+        return None;
+    }
+    let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+    let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
+    Some(v)
+}
+
+fn cred_read_one(target: &str) -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
+    unsafe {
+        let mut p: *mut CREDENTIALW = std::ptr::null_mut();
+        CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, None, &mut p).ok()?;
+        let c = &*p;
+        let blob = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
+        };
+        let s = String::from_utf8(blob.to_vec()).ok();
+        CredFree(p as *const _);
+        s.map(|v| clean_ai_secret(&v)).filter(|v| !v.is_empty())
+    }
+}
+
+fn cred_write_or_delete(target: &str, secret: &str) -> bool {
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Security::Credentials::{
+        CredDeleteW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    };
+    let clean = clean_ai_secret(secret);
+    if clean.is_empty() {
+        let _ = unsafe { CredDeleteW(&HSTRING::from(target), CRED_TYPE_GENERIC, None) };
+        return true;
+    }
+    let mut t_wide: Vec<u16> = target.encode_utf16().chain([0]).collect();
+    let mut u_wide: Vec<u16> = "Prisma".encode_utf16().chain([0]).collect();
+    let mut blob = clean.into_bytes();
+    let cred = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: PWSTR(t_wide.as_mut_ptr()),
+        UserName: PWSTR(u_wide.as_mut_ptr()),
+        CredentialBlobSize: blob.len() as u32,
+        CredentialBlob: blob.as_mut_ptr(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        ..Default::default()
+    };
+    unsafe { CredWriteW(&cred, 0).is_ok() }
+}
+
+fn read_dpapi_ai_file() -> Option<[String; 4]> {
+    let raw = std::fs::read(ai_keys_path()).ok()?;
+    let dec = unsafe { dpapi_ai(&raw, false) }?;
+    Some(unpack_ai_keys(&dec))
+}
+
+fn write_dpapi_ai_file(keys: &[String; 4]) {
+    let path = ai_keys_path();
+    if keys.iter().all(|k| k.trim().is_empty()) {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(enc) = unsafe { dpapi_ai(&pack_ai_keys(keys), true) } {
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, &enc).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn load_secure_ai_keys() -> [String; 4] {
+    if crate::startup::is_installed() {
+        let from_cred: [String; 4] = std::array::from_fn(|i| cred_read_one(AI_CRED_TARGETS[i]).unwrap_or_default());
+        if from_cred.iter().any(|k| !k.is_empty()) {
+            return from_cred;
+        }
+    }
+    read_dpapi_ai_file().unwrap_or_default()
+}
+
+fn save_secure_ai_keys(keys: &[String; 4]) {
+    let clean: [String; 4] = std::array::from_fn(|i| clean_ai_secret(&keys[i]));
+    {
+        let mut guard = SAVED_AI_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref() == Some(&clean) {
+            return;
+        }
+        *guard = Some(clean.clone());
+    }
+    if crate::startup::is_installed() {
+        let mut all_ok = true;
+        for (target, val) in AI_CRED_TARGETS.iter().zip(&clean) {
+            if !cred_write_or_delete(target, val) {
+                all_ok = false;
+            }
+        }
+        if all_ok {
+            let _ = std::fs::remove_file(ai_keys_path());
+            return;
+        }
+    }
+    write_dpapi_ai_file(&clean);
+}
 
 fn global_lines(text: &str) -> String {
     let mut out = String::new();
@@ -1008,6 +1169,11 @@ impl Config {
         let text = match read_text(&config_path()) {
             Ok(Some(t)) => t,
             Ok(None) => {
+                if !cfg!(test) && std::env::var_os("PRISMA_CONFIG").is_none() {
+                    let stored = load_secure_ai_keys();
+                    [c.safe_key, c.safe_ds_key, c.safe_claude_key, c.safe_gpt_key] = stored.clone();
+                    *SAVED_AI_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored);
+                }
                 init_baseline(&c);
                 return c;
             }
@@ -1031,6 +1197,34 @@ impl Config {
             p.borderless = false;
             if !c.fs_apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&p.exe)) {
                 c.fs_apps.push(FsApp { exe: p.exe.clone(), path: String::new(), auto: true, kind: 0 });
+            }
+        }
+        if !cfg!(test) && std::env::var_os("PRISMA_CONFIG").is_none() {
+            let legacy_lines_in_ini = text.lines().any(|l| {
+                matches!(
+                    l.split_once('=').map(|(k, _)| k),
+                    Some("safe_key" | "safe_ds_key" | "safe_claude_key" | "safe_gpt_key")
+                )
+            });
+            let had_legacy_values = [&c.safe_key, &c.safe_ds_key, &c.safe_claude_key, &c.safe_gpt_key]
+                .iter()
+                .any(|k| !k.trim().is_empty());
+            let stored = load_secure_ai_keys();
+            let mut merged = stored.clone();
+            for (slot, legacy) in merged.iter_mut().zip([&c.safe_key, &c.safe_ds_key, &c.safe_claude_key, &c.safe_gpt_key]) {
+                let clean = clean_ai_secret(legacy);
+                if !clean.is_empty() {
+                    *slot = clean;
+                }
+            }
+            [c.safe_key, c.safe_ds_key, c.safe_claude_key, c.safe_gpt_key] = merged.clone();
+            if had_legacy_values {
+                save_secure_ai_keys(&merged);
+            } else {
+                *SAVED_AI_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(merged);
+            }
+            if legacy_lines_in_ini {
+                let _ = write_safe(&config_path(), &c.text());
             }
         }
         init_baseline(&c);
@@ -1419,10 +1613,6 @@ impl Config {
         let _ = writeln!(s, "upd_found={}", self.upd_found);
         let _ = writeln!(s, "safe_every={}", self.safe_every);
         let _ = writeln!(s, "safe_wait={}", self.safe_wait);
-        let _ = writeln!(s, "safe_key={}", self.safe_key);
-        let _ = writeln!(s, "safe_ds_key={}", self.safe_ds_key);
-        let _ = writeln!(s, "safe_claude_key={}", self.safe_claude_key);
-        let _ = writeln!(s, "safe_gpt_key={}", self.safe_gpt_key);
         let _ = writeln!(s, "safe_ais={}", self.safe_ais);
         let _ = writeln!(s, "seen_version={}", self.seen_version);
         let _ = writeln!(s, "welcome={}", b(self.welcome));
@@ -1544,6 +1734,12 @@ impl Config {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if !cfg!(test) && std::env::var_os("PRISMA_CONFIG").is_none() {
+            save_secure_ai_keys(&[
+                self.safe_key.clone(),
+                self.safe_ds_key.clone(),
+                self.safe_claude_key.clone(),
+                self.safe_gpt_key.clone(),
+            ]);
             let games: Vec<String> = self.meter_games.iter().map(|g| g.exe.clone()).collect();
             crate::stream::Opts::save_games(&games);
         }
@@ -1933,6 +2129,31 @@ mod tests {
         let orig = guard.files_dest.clone();
         guard.parse_lines("files_dest=\nfiles_dest=C:\\bad\x07\n");
         assert_eq!(guard.files_dest, orig);
+    }
+
+    #[test]
+    fn ai_keys_never_written_to_ini_text_and_legacy_lines_still_parse() {
+        let mut c = Config::default();
+        c.safe_key = "AIzaSyTestGemini".into();
+        c.safe_ds_key = "sk-ds-test".into();
+        c.safe_claude_key = "sk-ant-test".into();
+        c.safe_gpt_key = "sk-gpt-test".into();
+        let ini = c.text();
+        for forbidden in ["safe_key=", "safe_ds_key=", "safe_claude_key=", "safe_gpt_key=", "AIzaSyTestGemini", "sk-ds-test", "sk-ant-test", "sk-gpt-test"] {
+            assert!(!ini.contains(forbidden), "chave vazou em config.ini: {forbidden}");
+        }
+        let packed = pack_ai_keys(&[c.safe_key.clone(), c.safe_ds_key.clone(), c.safe_claude_key.clone(), c.safe_gpt_key.clone()]);
+        let unpacked = unpack_ai_keys(&packed);
+        assert_eq!(unpacked, ["AIzaSyTestGemini", "sk-ds-test", "sk-ant-test", "sk-gpt-test"]);
+        if let Some(enc) = unsafe { dpapi_ai(&packed, true) } {
+            assert_ne!(enc, packed);
+            let dec = unsafe { dpapi_ai(&enc, false) }.expect("DPAPI unprotect");
+            assert_eq!(unpack_ai_keys(&dec), unpacked);
+        }
+        let mut legacy = Config::default();
+        legacy.parse_lines("safe_key=AIzaLegacy\nsafe_gpt_key=sk-legacy\n");
+        assert_eq!(legacy.safe_key, "AIzaLegacy");
+        assert_eq!(legacy.safe_gpt_key, "sk-legacy");
     }
 
     #[test]

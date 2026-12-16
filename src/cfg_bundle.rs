@@ -333,7 +333,7 @@ fn crc32(data: &[u8]) -> u32 {
 fn is_forbidden_bundle_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     let file = low.rsplit('/').next().unwrap_or(&low);
-    matches!(file, "identidade.bin" | "aparelhos.tsv" | "client.json" | "servico.tsv")
+    matches!(file, "identidade.bin" | "chaves_ia.bin" | "aparelhos.tsv" | "client.json" | "servico.tsv")
         || file.ends_with(".key")
         || file.ends_with(".pem")
         || file.ends_with(".bin")
@@ -1298,6 +1298,10 @@ pub fn apply_preview_in(
     next.upd_found = cfg.upd_found.clone();
     next.seen_version = cfg.seen_version.clone();
     next.plans_rev = cfg.plans_rev;
+    next.safe_key = cfg.safe_key.clone();
+    next.safe_ds_key = cfg.safe_ds_key.clone();
+    next.safe_claude_key = cfg.safe_claude_key.clone();
+    next.safe_gpt_key = cfg.safe_gpt_key.clone();
     next.parse_lines(&merged);
     if !selected.contains(&Feature::General) {
         next.funcs_off = cfg.funcs_off.clone();
@@ -1713,6 +1717,7 @@ mod tests {
         assert!(safe_zip_name("C:/windows/x.txt").is_none());
         assert!(safe_zip_name("files/CON.txt").is_none());
         assert!(safe_zip_name("files/share/identidade.bin").is_none());
+        assert!(safe_zip_name("files/chaves_ia.bin").is_none());
         assert!(safe_zip_name("files/aparelhos.tsv").is_none());
 
         // Forja um zip onde o header mente dizendo tamanho pequeno, mas o stream deflate expande acima do teto.

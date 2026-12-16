@@ -98,7 +98,7 @@ pub const VIOLET: Color = rgb(0xa98bff);
 pub const SHEEN: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 pub const WHITE: Color = rgb(0xffffff);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Align {
     Left,
     Center,
@@ -111,11 +111,67 @@ pub enum Weight {
     Semibold,
 }
 
+const TEXT_CACHE_GEN_CAP: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WidthKey {
+    text: Box<str>,
+    size_tenths: u32,
+    weight: Weight,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    text: Box<str>,
+    size_tenths: u32,
+    weight: Weight,
+    align: Align,
+    wrap: bool,
+    w_q: u32,
+    h_q: u32,
+}
+
+struct GenCache<K, V> {
+    cur: HashMap<K, V>,
+    prev: HashMap<K, V>,
+}
+
+impl<K: Eq + std::hash::Hash, V: Clone> GenCache<K, V> {
+    fn new() -> Self {
+        Self { cur: HashMap::new(), prev: HashMap::new() }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        if let Some(v) = self.cur.get(key) {
+            return Some(v.clone());
+        }
+        if let Some((k, v)) = self.prev.remove_entry(key) {
+            let out = v.clone();
+            if self.cur.len() >= TEXT_CACHE_GEN_CAP {
+                self.prev = std::mem::take(&mut self.cur);
+            }
+            self.cur.insert(k, v);
+            return Some(out);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if self.cur.len() >= TEXT_CACHE_GEN_CAP {
+            self.prev = std::mem::take(&mut self.cur);
+        }
+        self.cur.insert(key, val);
+    }
+}
+
 struct Shared {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
-    fmts: HashMap<(u32, Weight, bool), IDWriteTextFormat>,
+    fmts: HashMap<(u32, Weight, bool, Align), IDWriteTextFormat>,
     ellipsis: Option<IDWriteInlineObject>,
+    wide_buf: Vec<u16>,
+    widths: GenCache<WidthKey, f32>,
+    layouts: GenCache<LayoutKey, IDWriteTextLayout>,
 }
 
 thread_local! {
@@ -131,7 +187,15 @@ fn shared<T>(f: impl FnOnce(&mut Shared) -> T) -> T {
                     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("Direct2D");
                 let dw: IDWriteFactory =
                     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DirectWrite");
-                *s = Some(Shared { d2d, dw, fmts: HashMap::new(), ellipsis: None });
+                *s = Some(Shared {
+                    d2d,
+                    dw,
+                    fmts: HashMap::new(),
+                    ellipsis: None,
+                    wide_buf: Vec::with_capacity(128),
+                    widths: GenCache::new(),
+                    layouts: GenCache::new(),
+                });
             }
         }
         f(s.as_mut().unwrap())
@@ -177,51 +241,64 @@ pub fn factory() -> ID2D1Factory {
     shared(|s| s.d2d.clone())
 }
 
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-fn format(size: f32, weight: Weight, wrap: bool) -> IDWriteTextFormat {
-    shared(|s| {
-        let key = ((size * 10.0) as u32, weight, wrap);
-        if let Some(f) = s.fmts.get(&key) {
-            return f.clone();
-        }
-        unsafe {
-            let w = match weight {
-                Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
-                Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            };
-            let f = s
-                .dw
-                .CreateTextFormat(
-                    w!("Segoe UI Variable Text"),
-                    None,
-                    w,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("pt-BR"),
-                )
-                .expect("formato de texto");
-            if wrap {
-                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            } else {
-                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                if s.ellipsis.is_none() {
-                    s.ellipsis = s.dw.CreateEllipsisTrimmingSign(&f).ok();
-                }
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                let _ = f.SetTrimming(&trim, s.ellipsis.as_ref());
+fn create_or_get_format(s: &mut Shared, size: f32, weight: Weight, wrap: bool, align: Align) -> IDWriteTextFormat {
+    let key = ((size * 10.0).round() as u32, weight, wrap, align);
+    if let Some(f) = s.fmts.get(&key) {
+        return f.clone();
+    }
+    unsafe {
+        let w = match weight {
+            Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+            Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
+        let f = s
+            .dw
+            .CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                w,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("pt-BR"),
+            )
+            .expect("formato de texto");
+        let _ = f.SetTextAlignment(match align {
+            Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        });
+        let _ = f.SetParagraphAlignment(if wrap {
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+        } else {
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        });
+        if wrap {
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        } else {
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if s.ellipsis.is_none() {
+                s.ellipsis = s.dw.CreateEllipsisTrimmingSign(&f).ok();
             }
-            s.fmts.insert(key, f.clone());
-            f
+            let trim = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = f.SetTrimming(&trim, s.ellipsis.as_ref());
         }
-    })
+        s.fmts.insert(key, f.clone());
+        f
+    }
+}
+
+fn format(size: f32, weight: Weight, wrap: bool) -> IDWriteTextFormat {
+    shared(|s| create_or_get_format(s, size, weight, wrap, Align::Left))
 }
 
 /// Teste (`PRISMA_OVERFLOW`): o arquivo onde vão os textos que não cabem.
@@ -326,27 +403,62 @@ fn note_overflow(f: &IDWriteTextFormat, t: &[u16], s: &str, r: Rect, a: Align, w
     }
 }
 
-/// Largura de uma linha já traduzida.
+/// Largura de uma linha já traduzida (com cache em 2 gerações para botões e `text_fit_raw`).
 pub fn measure_raw(text: &str, size: f32, weight: Weight) -> f32 {
-    let f = format(size, weight, false);
-    let t = wide(text);
-    shared(|s| unsafe {
-        let Ok(layout) = s.dw.CreateTextLayout(&t, &f, 100000.0, 100000.0) else { return 0.0 };
-        let mut m = DWRITE_TEXT_METRICS::default();
-        let _ = layout.GetMetrics(&mut m);
-        m.width
+    if text.is_empty() {
+        return 0.0;
+    }
+    let size_tenths = (size * 10.0).round() as u32;
+    shared(|s| {
+        let key = WidthKey { text: text.into(), size_tenths, weight };
+        if let Some(w) = s.widths.get(&key) {
+            return w;
+        }
+        let f = create_or_get_format(s, size, weight, false, Align::Left);
+        s.wide_buf.clear();
+        s.wide_buf.extend(text.encode_utf16());
+        let w = unsafe {
+            match s.dw.CreateTextLayout(&s.wide_buf, &f, 100000.0, 100000.0) {
+                Ok(layout) => {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let _ = layout.GetMetrics(&mut m);
+                    m.width
+                }
+                Err(_) => 0.0,
+            }
+        };
+        s.widths.insert(key, w);
+        w
     })
 }
 
 /// Mede o texto em DIPs (sem traduzir). `max_w` limita a largura quando há quebra de linha.
 pub fn measure_raw_box(text: &str, size: f32, weight: Weight, max_w: Option<f32>) -> (f32, f32) {
-    let f = format(size, weight, max_w.is_some());
-    let t = wide(text);
+    let wrap = max_w.is_some();
+    let mw = max_w.unwrap_or(100000.0).max(0.0);
+    let key = LayoutKey {
+        text: text.into(),
+        size_tenths: (size * 10.0).round() as u32,
+        weight,
+        align: Align::Left,
+        wrap,
+        w_q: if wrap { (mw * 4.0).round() as u32 } else { 0 },
+        h_q: 0,
+    };
     shared(|s| unsafe {
-        let layout = s
-            .dw
-            .CreateTextLayout(&t, &f, max_w.unwrap_or(100000.0), 100000.0)
-            .expect("layout de texto");
+        let layout = if let Some(l) = s.layouts.get(&key) {
+            l
+        } else {
+            let f = create_or_get_format(s, size, weight, wrap, Align::Left);
+            s.wide_buf.clear();
+            s.wide_buf.extend(text.encode_utf16());
+            let l = s
+                .dw
+                .CreateTextLayout(&s.wide_buf, &f, mw, 100000.0)
+                .expect("layout de texto");
+            s.layouts.insert(key, l.clone());
+            l
+        };
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = layout.GetMetrics(&mut m);
         (m.widthIncludingTrailingWhitespace, m.height)
@@ -718,29 +830,44 @@ impl Canvas {
     }
 
     fn text_ex(&self, r: Rect, s: &str, size: f32, c: Color, a: Align, wt: Weight, wrap: bool) {
-        let f = format(size, wt, wrap);
-        let t = wide(s);
+        if s.is_empty() || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
         #[cfg(debug_assertions)]
-        note_overflow(&f, &t, s, r, a, wrap);
-        unsafe {
-            let _ = f.SetTextAlignment(match a {
-                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            });
-            let _ = f.SetParagraphAlignment(if wrap {
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-            } else {
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            });
-            self.rt.DrawText(
-                &t,
-                &f,
-                &r.d2d(),
-                self.b(c),
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+        if overflow_path().is_some() {
+            let f = shared(|sh| create_or_get_format(sh, size, wt, wrap, a));
+            let t = wide(s);
+            note_overflow(&f, &t, s, r, a, wrap);
+        }
+        let key = LayoutKey {
+            text: s.into(),
+            size_tenths: (size * 10.0).round() as u32,
+            weight: wt,
+            align: a,
+            wrap,
+            w_q: (r.w * 4.0).round() as u32,
+            h_q: (r.h * 4.0).round() as u32,
+        };
+        let layout = shared(|sh| {
+            if let Some(l) = sh.layouts.get(&key) {
+                return Some(l);
+            }
+            let f = create_or_get_format(sh, size, wt, wrap, a);
+            sh.wide_buf.clear();
+            sh.wide_buf.extend(s.encode_utf16());
+            let l = unsafe { sh.dw.CreateTextLayout(&sh.wide_buf, &f, r.w, r.h).ok()? };
+            sh.layouts.insert(key, l.clone());
+            Some(l)
+        });
+        if let Some(l) = layout {
+            unsafe {
+                self.rt.DrawTextLayout(
+                    windows_numerics::Vector2 { X: r.x, Y: r.y },
+                    &l,
+                    self.b(c),
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
         }
     }
 

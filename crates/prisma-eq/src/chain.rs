@@ -61,14 +61,19 @@ impl Limiter {
     }
 }
 
+/// Cauda extra para decaimento de filtros IIR após o último quadro ativo (~15 ms).
+const FILTER_RING_MS: f64 = 15.0;
+
 pub struct Chain {
     channels: Vec<Channel>,
     limiter: Option<Limiter>,
+    tail_cap: usize,
+    tail_left: usize,
 }
 
 impl Chain {
     pub fn new(profile: &Profile, mask: u32, count: usize, rate: f64) -> Chain {
-        let channels = channel_names(mask, count)
+        let channels: Vec<Channel> = channel_names(mask, count)
             .into_iter()
             .map(|name| {
                 let filters = profile.filters_for(name).iter().map(|f| Biquad::new(f.kind, f.freq, f.gain_db, f.q, rate)).collect();
@@ -77,7 +82,15 @@ impl Chain {
                 Channel { filters, gain: 10f64.powf(gain_db / 20.0), delay: vec![0.0; samples], pos: 0 }
             })
             .collect();
-        Chain { channels, limiter: profile.limiter.then(|| Limiter::new(rate)) }
+        let max_delay = channels.iter().map(|c| c.delay.len()).max().unwrap_or(0);
+        let has_filters = channels.iter().any(|c| !c.filters.is_empty());
+        let ring = if has_filters { (FILTER_RING_MS * rate / 1000.0).round() as usize } else { 0 };
+        Chain {
+            channels,
+            limiter: profile.limiter.then(|| Limiter::new(rate)),
+            tail_cap: max_delay + ring,
+            tail_left: 0,
+        }
     }
 
     /// Nada a fazer (perfil vazio): o APO pode só copiar. O limitador não conta: sem ganho, o som do
@@ -86,8 +99,12 @@ impl Chain {
         self.channels.iter().all(|c| c.filters.is_empty() && c.gain == 1.0 && c.delay.is_empty())
     }
 
-    /// Processa quadros intercalados (L R L R ...) no lugar.
-    pub fn process(&mut self, data: &mut [f32]) {
+    /// Há amostras pendentes na linha de atraso ou cauda IIR para drenar durante `BUFFER_SILENT`.
+    pub fn has_tail(&self) -> bool {
+        self.tail_left > 0
+    }
+
+    fn process_frames(&mut self, data: &mut [f32]) {
         let n = self.channels.len();
         if n == 0 {
             return;
@@ -112,6 +129,41 @@ impl Chain {
         for f in self.channels.iter_mut().flat_map(|c| &mut c.filters) {
             f.flush();
         }
+    }
+
+    /// Processa quadros intercalados (L R L R ...) no lugar.
+    pub fn process(&mut self, data: &mut [f32]) {
+        let n = self.channels.len();
+        if n == 0 || data.len() < n {
+            return;
+        }
+        self.process_frames(data);
+        if self.tail_cap > 0 {
+            self.tail_left = self.tail_cap;
+        }
+    }
+
+    /// Drena a cauda de atraso/filtros quando o Windows envia `BUFFER_SILENT`.
+    /// Devolve `true` se gravou áudio válido em `out`; `false` quando já esvaziou (não toca em `out`).
+    pub fn process_silent(&mut self, out: &mut [f32]) -> bool {
+        let n = self.channels.len();
+        if self.tail_left == 0 || n == 0 || out.len() < n {
+            return false;
+        }
+        out.fill(0.0);
+        self.process_frames(out);
+        let frames = out.len() / n;
+        self.tail_left = self.tail_left.saturating_sub(frames);
+        if self.tail_left == 0 {
+            for ch in &mut self.channels {
+                ch.delay.fill(0.0);
+                ch.pos = 0;
+            }
+            if let Some(l) = &mut self.limiter {
+                l.env = l.ceiling;
+            }
+        }
+        true
     }
 }
 
@@ -184,5 +236,35 @@ mod tests {
             c.process(chunk);
         }
         assert_eq!(whole, parts);
+    }
+
+    #[test]
+    fn drena_cauda_de_atraso_no_silencio_sem_estalo_no_proximo_som() {
+        // 2 ms a 48 kHz = 96 quadros de atraso no canal R.
+        let p = Profile::parse("[R] atraso=2").unwrap();
+        let mut c = Chain::new(&p, 0x3, 2, 48_000.0);
+
+        // Sem áudio prévio, silêncio não mexe no buffer de saída.
+        let mut untouched = vec![9.0f32; 96 * 2];
+        assert!(!c.process_silent(&mut untouched));
+        assert!(untouched.iter().all(|&v| v == 9.0));
+
+        // Envia um pulso nos últimos quadros de um bloco ativo (fica preso na linha de atraso do R).
+        let mut active = vec![0.0f32; 96 * 2];
+        active[95 * 2 + 1] = 0.75; // último quadro no canal R
+        c.process(&mut active);
+        assert_eq!(active[95 * 2 + 1], 0.0, "pulso ainda está na linha de atraso");
+        assert!(c.has_tail());
+
+        // No bloco seguinte o motor manda BUFFER_SILENT com lixo no buffer: a cauda precisa sair limpa.
+        let mut tail_out = vec![9.0f32; 96 * 2];
+        assert!(c.process_silent(&mut tail_out));
+        assert!((tail_out[95 * 2 + 1] - 0.75).abs() < 1e-6, "pulso atrasado saiu na cauda");
+        assert!(!c.has_tail());
+
+        // Depois de esvaziar, novos blocos silenciosos voltam a passar direto sem tocar no buffer.
+        let mut after = vec![7.0f32; 96 * 2];
+        assert!(!c.process_silent(&mut after));
+        assert!(after.iter().all(|&v| v == 7.0));
     }
 }
