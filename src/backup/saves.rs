@@ -928,6 +928,37 @@ impl Saves {
         Ok(Some(link_slot(&s, Some(&cur))))
     }
 
+    /// Envia um pacote `.zip` já pronto sem recompactar e sem limite de 4 GB (`backup.pack`).
+    pub fn backup_pack(&self, pv: &dyn Provider, slug: &str, kind: &str, pack_path: &str, digest_blake3: &str) -> Res<Option<SaveSlot>> {
+        let path = Path::new(pack_path);
+        if slug.trim().is_empty() || kind.trim().is_empty() || digest_blake3.trim().is_empty() || !path.is_file() {
+            return Err((fail::INVALID, format!("pacote inválido: {pack_path}")));
+        }
+        let size = std::fs::metadata(path).map_err(disk_err)?.len();
+        if size == 0 {
+            return Err((fail::INVALID, format!("pacote vazio: {pack_path}")));
+        }
+        let ft = now_ft();
+        let game_name = format!("GameTranslation - {slug} ({kind})");
+        // Não grava `paths` no saves/config.json: evita re-hash e re-zip (>4 GB) do próprio `.zip` pela aba Saves.
+        self.remember(&SaveGame { name: game_name.clone(), paths: Vec::new(), install_dir: String::new(), steam_appid: 0 });
+        let folder = self.folder(pv, &[PC_DIR, &game_name], true)?.unwrap_or_default();
+        let mut slots = self.slots(pv, &folder)?;
+        if slots.iter().find(|s| !s.before).is_some_and(|s| s.digest == digest_blake3) {
+            self.backed(&game_name, digest_blake3.into());
+            return Ok(None);
+        }
+        let pc = self.pc();
+        let name = slot_name(&local_stamp(), &pc, false);
+        let up = Up { path, name: &name, parent: &folder, id: None, size, mtime: ft, digest: Some(digest_blake3) };
+        let (r, _) = pv.upload(&up, &Ctl { sent: &|_| {}, hold: &|| {} }).map_err(drive_err)?;
+        let s = Slot { id: r.id, name, pc, before: false, at: rfc3339(ft), size, digest: digest_blake3.into(), ..Default::default() };
+        self.backed(&game_name, digest_blake3.into());
+        slots.insert(0, s.clone());
+        self.trim(pv, &slots, self.keep_now(pv, &game_name));
+        Ok(Some(link_slot(&s, Some(digest_blake3))))
+    }
+
     pub fn list_slots(&self, pv: &dyn Provider, name: &str) -> Res<Vec<SaveSlot>> {
         let Some(folder) = self.folder(pv, &[PC_DIR, name], false)? else { return Ok(Vec::new()) };
         // A tela do jogo abre com o N que outro PC possa ter mudado (o `SaveConfig` responde com o lido).
@@ -1610,6 +1641,7 @@ fn set_cloud_file(p: &Path, appid: u32, on: bool) -> Res<()> {
 
 enum Job {
     Backup(SaveTarget),
+    BackupPack { slug: String, kind: String, pack_path: String, digest_blake3: String },
     Sync(SaveTarget),
     Restore(SaveGame, String),
     Enable(SaveGame),
@@ -1634,7 +1666,7 @@ impl Job {
             Job::Backup(_) => Some("backup"),
             Job::Sync(_) => Some("sync"),
             Job::Enable(_) => Some("enable"),
-            Job::Restore(..) | Job::Align(_) | Job::Edit(..) | Job::Keep(..) | Job::Download(..) | Job::Slots(_) | Job::Games => None,
+            Job::BackupPack { .. } | Job::Restore(..) | Job::Align(_) | Job::Edit(..) | Job::Keep(..) | Job::Download(..) | Job::Slots(_) | Job::Games => None,
         }
     }
 }
@@ -1740,6 +1772,7 @@ pub fn pc_name() -> String {
 fn run(s: &Saves, pv: &dyn Provider, job: Job) -> SaveState {
     let r = match job {
         Job::Backup(SaveTarget::Game(g)) => s.backup_game(pv, &g).map(done_state),
+        Job::BackupPack { slug, kind, pack_path, digest_blake3 } => s.backup_pack(pv, &slug, &kind, &pack_path, &digest_blake3).map(done_state),
         Job::Sync(SaveTarget::Game(g)) => s.sync_game(pv, &g),
         Job::Backup(SaveTarget::Emulator(e)) | Job::Sync(SaveTarget::Emulator(e)) if e.name.is_empty() => Err((fail::INVALID, "emulador sem nome".into())),
         Job::Backup(SaveTarget::Emulator(e)) => s.emu_sync(pv, &e, true).map(|(files, states, state_from)| SaveState::Done { slot: None, files, states, path: None, state_from, steam_back: Vec::new(), slots: None, games: None, emulators: None }),
@@ -1860,6 +1893,16 @@ fn answer_async(
     };
     Some(match req {
         Request::SaveBackup { target } => need(target).unwrap_or_else(|| queued(target.name(), Job::Backup(target.clone()))),
+        Request::BackupUploadPack { slug, kind, pack_path, digest_blake3 } => {
+            if slug.trim().is_empty() || kind.trim().is_empty() || pack_path.trim().is_empty() || digest_blake3.trim().is_empty() {
+                return Some(refused(fail::INVALID, "pacote inválido"));
+            }
+            let game_name = format!("GameTranslation - {slug} ({kind})");
+            need_name(&game_name).unwrap_or_else(|| {
+                let id = submit_fn(&game_name, Job::BackupPack { slug: slug.clone(), kind: kind.clone(), pack_path: pack_path.clone(), digest_blake3: digest_blake3.clone() });
+                Reply::BackupJob { job: id, state: status_fn(id) }
+            })
+        }
         Request::SaveSync { target } => need(target).unwrap_or_else(|| queued(target.name(), Job::Sync(target.clone()))),
         Request::SaveRestore { game, slot } => {
             let t = SaveTarget::Game(game.clone());
@@ -2648,5 +2691,85 @@ mod tests {
             answer(&Request::SaveSlots { game: "  ".into() }),
             Some(Reply::Failed { ref code, .. }) if code == fail::INVALID
         ));
+    }
+
+    #[test]
+    fn backup_pack_uploads_directly_and_deduplicates() {
+        struct FakePack {
+            slots: std::sync::Mutex<Vec<Remote>>,
+            uploads: std::sync::Mutex<Vec<(PathBuf, u64, Option<String>)>>,
+        }
+        impl Provider for FakePack {
+            fn root(&self) -> &str { "root" }
+            fn mkdir(&self, _: &str, name: &str) -> Result<String, String> { Ok(format!("dir:{name}")) }
+            fn list(&self, _: &str) -> Result<Vec<Remote>, String> { Ok(self.slots.lock().unwrap().clone()) }
+            fn upload(&self, up: &Up, _: &Ctl) -> Result<(Remote, [u8; 32]), String> {
+                self.uploads.lock().unwrap().push((up.path.to_path_buf(), up.size, up.digest.map(str::to_string)));
+                let r = Remote {
+                    id: "slot-1".into(),
+                    name: up.name.into(),
+                    size: up.size,
+                    digest: up.digest.unwrap_or_default().into(),
+                    modified: "2026-12-17T12:00:00.000Z".into(),
+                    ..Default::default()
+                };
+                self.slots.lock().unwrap().push(r.clone());
+                Ok((r, [0u8; 32]))
+            }
+            fn trash(&self, _: &str) -> Result<(), String> { Ok(()) }
+        }
+
+        let base = std::env::temp_dir().join(format!("prisma-saves-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let pack = base.join("vp_texturas.zip");
+        std::fs::write(&pack, b"PK\x05\x06fake-pack-bytes").unwrap();
+
+        let s = Saves::new(state_dir, &["Prisma Backup Teste", "Game Saves"], "PC1");
+        let fake = FakePack { slots: Default::default(), uploads: Default::default() };
+
+        let slot = s.backup_pack(&fake, "vp", "texturas", pack.to_str().unwrap(), "digest-1").unwrap();
+        assert!(slot.is_some());
+        assert_eq!(slot.as_ref().unwrap().size, 19);
+        assert_eq!(fake.uploads.lock().unwrap().as_slice(), [(pack.clone(), 19, Some("digest-1".into()))]);
+
+        // Mesma digest não sobe duplicado no Drive.
+        let dup = s.backup_pack(&fake, "vp", "texturas", pack.to_str().unwrap(), "digest-1").unwrap();
+        assert!(dup.is_none());
+        assert_eq!(fake.uploads.lock().unwrap().len(), 1);
+
+        // Entradas inválidas e via `answer_async` + `run`.
+        assert!(matches!(s.backup_pack(&fake, "", "texturas", pack.to_str().unwrap(), "d"), Err((fail::INVALID, _))));
+        assert!(matches!(s.backup_pack(&fake, "vp", "texturas", base.join("missing.zip").to_str().unwrap(), "d"), Err((fail::INVALID, _))));
+
+        let empty_pack = base.join("empty.zip");
+        std::fs::write(&empty_pack, b"").unwrap();
+        assert!(matches!(s.backup_pack(&fake, "vp", "texturas", empty_pack.to_str().unwrap(), "d"), Err((fail::INVALID, _))));
+
+        let jobs = Mutex::new(Jobs::default());
+        let mut submit_fn = |k: &str, job: Job| jobs.lock().unwrap().enqueue(k, job).0;
+        let mut status_fn = |id: u64| jobs.lock().unwrap().status(id);
+        let req_bad = Request::BackupUploadPack { slug: " ".into(), kind: "t".into(), pack_path: "x".into(), digest_blake3: "d".into() };
+        assert!(matches!(answer_async(&req_bad, true, &mut submit_fn, &mut status_fn), Some(Reply::Failed { ref code, .. }) if code == fail::INVALID));
+
+        let req_ok1 = Request::BackupUploadPack { slug: "vp".into(), kind: "texturas".into(), pack_path: pack.to_string_lossy().into_owned(), digest_blake3: "digest-2".into() };
+        let req_ok2 = Request::BackupUploadPack { slug: "vp".into(), kind: "texturas".into(), pack_path: pack.to_string_lossy().into_owned(), digest_blake3: "digest-3".into() };
+        let j1 = match answer_async(&req_ok1, true, &mut submit_fn, &mut status_fn) {
+            Some(Reply::BackupJob { job, state: SaveState::Busy }) => job,
+            other => panic!("{other:?}"),
+        };
+        let j2 = match answer_async(&req_ok2, true, &mut submit_fn, &mut status_fn) {
+            Some(Reply::BackupJob { job, state: SaveState::Busy }) => job,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(j1, j2, "dois BackupUploadPack na fila não podem colidir nem descartar o segundo");
+
+        // Ao terminar `run` com BackupPack, `paths` no config permanece vazio para evitar re-zip na aba Saves.
+        let st = run(&s, &fake, Job::BackupPack { slug: "vp".into(), kind: "texturas".into(), pack_path: pack.to_string_lossy().into_owned(), digest_blake3: "digest-2".into() });
+        assert!(matches!(st, SaveState::Done { slot: Some(_), .. }));
+        assert!(s.cfg.lock().unwrap().games["GameTranslation - vp (texturas)"].game.paths.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

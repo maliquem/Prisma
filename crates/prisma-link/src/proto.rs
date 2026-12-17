@@ -201,6 +201,13 @@ pub enum Request {
     SaveBackup {
         target: SaveTarget,
     },
+    /// Envia pacote `.zip` já pronto sem recompactar e sem limite de 4 GB (`backup.pack`). Responde `BackupJob`.
+    BackupUploadPack {
+        slug: String,
+        kind: String,
+        pack_path: String,
+        digest_blake3: String,
+    },
     /// Antes de abrir o jogo (`saves`): traz o save mais novo de outro PC. Responde `SaveJob`; no fim, `done`
     /// (pode abrir), `ask` (progresso nos dois lados: pergunte e mande `SaveBackup` para ficar com o local ou
     /// `SaveRestore` com o slot para ficar com o do Drive) ou `failed` (pode abrir, com aviso).
@@ -925,6 +932,12 @@ pub enum Reply {
         #[serde(flatten)]
         state: SaveState,
     },
+    /// Resposta a `BackupUploadPack` (`backup.pack`).
+    BackupJob {
+        job: u64,
+        #[serde(flatten)]
+        state: SaveState,
+    },
     SaveSlots {
         slots: Vec<SaveSlot>,
     },
@@ -1540,6 +1553,15 @@ mod tests {
             (Request::SaveGames, r#"{"type":"save_games"}"#),
             (Request::SaveSlotsJob { game: "Jogo".into() }, r#"{"type":"save_slots_job","game":"Jogo"}"#),
             (Request::SaveGamesJob, r#"{"type":"save_games_job"}"#),
+            (
+                Request::BackupUploadPack {
+                    slug: "vp".into(),
+                    kind: "texturas".into(),
+                    pack_path: "C:\\vp.zip".into(),
+                    digest_blake3: "abc".into(),
+                },
+                r#"{"type":"backup_upload_pack","slug":"vp","kind":"texturas","pack_path":"C:\\vp.zip","digest_blake3":"abc"}"#,
+            ),
         ];
         for (req, json) in cases {
             assert_eq!(serde_json::to_string(&req).unwrap(), json);
@@ -1580,6 +1602,13 @@ mod tests {
             match serde_json::from_str::<Reply>(json).unwrap() {
                 Reply::SaveJob { job: 7, state } => assert_eq!(state, st),
                 _ => panic!("{json}"),
+            }
+            let b = Reply::BackupJob { job: 7, state: st.clone() };
+            let b_json = json.replacen(r#""type":"save_job""#, r#""type":"backup_job""#, 1);
+            assert_eq!(serde_json::to_string(&b).unwrap(), b_json);
+            match serde_json::from_str::<Reply>(&b_json).unwrap() {
+                Reply::BackupJob { job: 7, state } => assert_eq!(state, st),
+                _ => panic!("{b_json}"),
             }
         }
         // Retrocompatibilidade: Done antigo sem `slots`/`games`/`emulators` lê como None, e par antigo

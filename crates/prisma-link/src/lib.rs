@@ -121,6 +121,8 @@ pub mod cap {
     /// Backup de saves no Google Drive: `SaveBackup`, `SaveSync`, `SaveSlots`, `SaveRestore`, `SaveSlotEdit`, `SaveConfig`,
     /// `SaveStatus` (contrato em `docs/PLANO_BACKUP.md` 5.5.5 do Prisma).
     pub const SAVES: &str = "saves";
+    /// Backup direto de pacote `.zip` pronto do GameTranslation sem recompactar e sem limite de 4 GB (`BackupUploadPack`).
+    pub const BACKUP_PACK: &str = "backup.pack";
     /// `Request::SaveDownload` (baixar o .zip de um slot para uma pasta).
     pub const SAVES_DOWNLOAD: &str = "saves.download";
     /// `Request::SaveGames` -> `Reply::SaveGames` (descobrir jogos e emuladores no Drive).

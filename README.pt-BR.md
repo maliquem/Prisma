@@ -164,10 +164,10 @@ Ferramentas externas opcionais não vêm embutidas no Prisma e só são baixadas
 ## Publicar uma versão
 
 1. Atualize `version` no `Cargo.toml` (e o `Cargo.lock`), acrescente a seção bilíngue no `CHANGELOG.md` e atualize os 5 `README*.md`, o `docs/MAPA.md` e os dois guias em `docs/guide`. O programa usa o `CHANGELOG.md` e os guias diretamente.
-2. Faça o commit e envie uma etiqueta como `v3.1.1`.
+2. Faça o commit e envie uma etiqueta como `v3.1.2`.
 
 O GitHub compila o `Prisma.exe` e cria a versão em rascunho.
 
-3. No PC que guarda a chave de atualização, faça checkout da etiqueta e rode `tools/publish.ps1 -Version 3.1.1`. Ele roda os testes de todas as crates, recompila com o cliente OAuth do Drive embutido, assina o `Prisma.exe` e o `Prisma-injecao.zip` com a chave de `tools/update-key.ps1`, troca os arquivos do rascunho e publica. Aí todas as cópias do Prisma oferecem a atualização.
+3. No PC que guarda a chave de atualização, faça checkout da etiqueta e rode `tools/publish.ps1 -Version 3.1.2`. Ele roda os testes de todas as crates, recompila com o cliente OAuth do Drive embutido, assina o `Prisma.exe` e o `Prisma-injecao.zip` com a chave de `tools/update-key.ps1`, troca os arquivos do rascunho e publica. Aí todas as cópias do Prisma oferecem a atualização.
 
 O Prisma recusa atualização sem essa assinatura, então o acesso à conta do GitHub sozinho não publica uma versão. A chave secreta nunca vai para o git nem para o GitHub: fica em `%LOCALAPPDATA%\PrismaRelease`, cifrada pelo Windows para aquela conta. Guarde uma cópia feita com `tools/update-key.ps1 -Backup`; sem a chave, as cópias instaladas não conseguem mais se atualizar sozinhas.

@@ -164,10 +164,10 @@ Optional external tools are not bundled with Prisma and are downloaded from thei
 ## Publishing a version
 
 1. Update `version` in `Cargo.toml` (and `Cargo.lock`), add the bilingual section to `CHANGELOG.md`, and update all 5 `README*.md` files, `docs/MAPA.md`, and both guides in `docs/guide`. The program uses `CHANGELOG.md` and the guides directly.
-2. Commit and push a tag such as `v3.1.1`.
+2. Commit and push a tag such as `v3.1.2`.
 
 GitHub then builds `Prisma.exe` and creates the release as a draft.
 
-3. On the PC that holds the update key, check out the tag and run `tools/publish.ps1 -Version 3.1.1`. It runs all crate tests, builds again with the embedded Google Drive OAuth client, signs `Prisma.exe` and `Prisma-injecao.zip` with the key from `tools/update-key.ps1`, replaces the draft files and publishes. Every copy of Prisma then offers the update.
+3. On the PC that holds the update key, check out the tag and run `tools/publish.ps1 -Version 3.1.2`. It runs all crate tests, builds again with the embedded Google Drive OAuth client, signs `Prisma.exe` and `Prisma-injecao.zip` with the key from `tools/update-key.ps1`, replaces the draft files and publishes. Every copy of Prisma then offers the update.
 
 Prisma refuses an update without that signature, so access to the GitHub account alone cannot ship a version. The private key never goes to git or GitHub: it lives in `%LOCALAPPDATA%\PrismaRelease`, encrypted by Windows for that account. Keep a backup made with `tools/update-key.ps1 -Backup`; without the key, installed copies can no longer update on their own.

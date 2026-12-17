@@ -293,6 +293,7 @@ fn is_save_request(req: &Request) -> bool {
     matches!(
         req,
         Request::SaveBackup { .. }
+            | Request::BackupUploadPack { .. }
             | Request::SaveSync { .. }
             | Request::SaveRestore { .. }
             | Request::SaveSlotEdit { .. }
@@ -500,7 +501,7 @@ fn caps_with(nvidia: bool, on: impl Fn(Page) -> bool) -> Vec<String> {
         caps.extend([cap::PAGE_SHADERS, cap::SHADERS, cap::SHADERS_PRESET]);
     }
     if on(Page::Backup) {
-        caps.extend([cap::PAGE_BACKUP, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC]);
+        caps.extend([cap::PAGE_BACKUP, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC, cap::BACKUP_PACK]);
     }
     if nvidia && on(Page::Nvidia) {
         caps.extend([cap::NVIDIA, cap::PAGE_NVIDIA]);
@@ -1045,6 +1046,7 @@ impl App {
             | Request::Watch
             | Request::LauncherGuide { .. }
             | Request::SaveBackup { .. }
+            | Request::BackupUploadPack { .. }
             | Request::SaveSync { .. }
             | Request::SaveSlots { .. }
             | Request::SaveRestore { .. }
@@ -1662,7 +1664,7 @@ mod tests {
                 cap::HDR_AUTO, cap::SOUND_DEVICES, cap::REPLAY_OPTIONS, cap::FULLSCREENIZER, cap::OPTIMIZE,
                 cap::METER_ON_LAUNCH, cap::HDR_ON_LAUNCH, cap::SOUND_GAME_VOLUME, cap::SOUND_EQ,
                 cap::LAUNCH_HDR, cap::LAUNCH_HDR_WORKDIR, cap::GAMES, cap::HDR_MODE, cap::HDR_NATIVE, cap::SHADERS, cap::SHADERS_PRESET,
-                cap::WATCH, cap::CONTROLLERS_GUIDE, cap::CAPTURE_GAME_DIRS, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC,
+                cap::WATCH, cap::CONTROLLERS_GUIDE, cap::CAPTURE_GAME_DIRS, cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC, cap::BACKUP_PACK,
             ] {
                 assert!(has(c), "{c}");
             }
@@ -1679,7 +1681,7 @@ mod tests {
         let off = caps_with(true, |p| !matches!(p, Page::Backup | Page::Games | Page::Shaders | Page::Nvidia | Page::Share));
         let has_off = |c: &str| off.iter().any(|x| x == c);
         for absent in [
-            cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC, cap::PAGE_BACKUP,
+            cap::SAVES, cap::SAVES_DOWNLOAD, cap::SAVES_GAMES, cap::SAVES_ASYNC, cap::BACKUP_PACK, cap::PAGE_BACKUP,
             cap::GAMES, cap::PAGE_GAME_PROFILE,
             cap::SHADERS, cap::SHADERS_PRESET, cap::PAGE_SHADERS,
             cap::NVIDIA, cap::PAGE_NVIDIA,
@@ -1994,7 +1996,13 @@ mod tests {
 
     #[test]
     fn backup_off_blocks_save_requests_and_maps_pages() {
-        for req in [Request::SaveStatus { job: 1 }, Request::SaveGames, Request::SaveSlotsJob { game: "Jogo".into() }, Request::SaveGamesJob] {
+        for req in [
+            Request::SaveStatus { job: 1 },
+            Request::SaveGames,
+            Request::SaveSlotsJob { game: "Jogo".into() },
+            Request::SaveGamesJob,
+            Request::BackupUploadPack { slug: "vp".into(), kind: "texturas".into(), pack_path: "x".into(), digest_blake3: "d".into() },
+        ] {
             assert!(save_if_off(&req).is_none());
             set_backup_on(false);
             let blocked = save_if_off(&req);
@@ -2044,6 +2052,7 @@ mod tests {
             }
         };
         assert!(client.capabilities().has(cap::SAVES_ASYNC));
+        assert!(client.capabilities().has(cap::BACKUP_PACK));
         client.send(&Request::Watch).unwrap();
         assert_eq!(client.recv_timeout(Duration::from_secs(2)).unwrap(), Reply::Done);
         options_changed("");
