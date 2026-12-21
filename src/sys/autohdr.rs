@@ -1,11 +1,17 @@
 //! HDR do jogo: uma escolha por programa, com um só HDR ligado de cada vez. Auto HDR é uma chave no
 //! registro do usuário, RTX HDR fica no perfil do driver NVIDIA e o HDR do Prisma vai pelo `--hdr`.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use super::reg::{self, Hive};
 use crate::config::HdrGame;
 use crate::pages::hdr::{knob, KNOBS};
 use crate::sys::drs;
-use crate::sys::inject::{Hdr, HdrLive};
+use crate::sys::inject::{
+    Hdr, HdrLive, Scan, ScanExtra, HDR_FLAG_ANTI_ABL, HDR_FLAG_AUTO_KNEE, HDR_FLAG_DEBAND,
+    HDR_FLAG_FSE_PROMOTE,
+};
 
 const ROOT: &str = "Software\\Microsoft\\Direct3D";
 const PREFIX: &str = "Prisma ";
@@ -53,30 +59,278 @@ pub fn guess_pq(frames: u32, peak: f32) -> Option<bool> {
     (frames >= GUESS_FRAMES).then(|| GUESS_PEAK.contains(&peak))
 }
 
-/// Uma passada num jogo aberto com o HDR do Prisma: o buffer de 10 bits sem espaço de cor do jogo com HDR
-/// próprio é lido como HDR10. Sem saber ainda, o Analisar mede em ciclos de 600 quadros até ver HDR10: o
-/// ELDEN RING sai SDR no menu e só manda HDR10 em jogo. O estado novo do HDR próprio, se mudou.
-/// shortcut: num jogo SDR de 10 bits a medida não para; custa ~0 de GPU (medido no DQ7R).
+/// Veredito do classificador multi-sinal `guess_pq` 2.0 (distingue HDR10 PQ real de cenas escuras SDR 10-bit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqVerdict {
+    Measuring,
+    Hdr10Pq,
+    StableSdr,
+    Inconclusive,
+}
+
+/// Classificador multi-sinal `guess_pq` 2.0:
+/// combina janela de pico + mediana de luminância + concentração nos meios-tons PQ (6..50 nits falsos)
+/// + entropia de Shannon do histograma + agrupamento de branco de papel da interface (UI),
+/// eliminando falsos positivos em cavernas/menus escuros SDR de 10 bits.
+pub fn guess_pq_v2(scan: &Scan, extra: &ScanExtra) -> PqVerdict {
+    if scan.frames < GUESS_FRAMES {
+        return PqVerdict::Measuring;
+    }
+    // Branco SDR comum ou HUD SDR branco (>55-68 nits falsos) veta HDR10 imediatamente.
+    if scan.peak >= 68.0 || scan.ui >= 55.0 {
+        return PqVerdict::StableSdr;
+    }
+    // Tela quase toda preta (carregamento / fade): não decide ainda.
+    if scan.peak < 10.0 {
+        return PqVerdict::Inconclusive;
+    }
+    // UI em HDR10 PQ (100..350 nits reais) cai agrupada em 18..44 nits quando lida como gama 2.2.
+    let pq_ui = scan.ui >= 18.0 && scan.ui <= 44.0;
+    let peak_ok = (12.0..65.0).contains(&scan.peak);
+    let med_ok = if pq_ui { scan.med >= 2.5 } else { scan.med >= 4.0 };
+    let mid_ok = if pq_ui { extra.mid_ratio >= 0.25 } else { extra.mid_ratio >= 0.35 };
+    let ent_ok = extra.entropy >= 1.5 && extra.entropy <= 4.85;
+    if peak_ok && med_ok && mid_ok && ent_ok {
+        return PqVerdict::Hdr10Pq;
+    }
+    // Caverna/noite/menu escuro SDR de 10 bits: mediana baixa (<3.5 nits) e pouca energia na banda média PQ.
+    if (!pq_ui && scan.med < 3.5 && extra.mid_ratio < 0.28)
+        || (scan.peak >= 45.0 && extra.mid_ratio < 0.25)
+        || extra.entropy > 5.0
+    {
+        return PqVerdict::StableSdr;
+    }
+    PqVerdict::Inconclusive
+}
+
+/// Decide, sobre uma amostra nova de heartbeat (1-em-120 quadros), se o quadro realmente parece HDR10 PQ
+/// e merece acordar a validação completa de 600 quadros. Aplica os mesmos vetos de SDR (`ui >= 55`,
+/// mediana baixa e distribuição fora da banda PQ) para evitar despertar em loop em menus/cavernas SDR escuros.
+pub fn heartbeat_should_wake(scan: &Scan, extra: &ScanExtra) -> bool {
+    if scan.frames == 0 || scan.peak >= 58.0 || scan.peak < 12.0 || scan.ui >= 55.0 {
+        return false;
+    }
+    let pq_ui = scan.ui >= 18.0 && scan.ui <= 44.0;
+    let med_ok = if pq_ui { scan.med >= 2.5 } else { scan.med >= 4.0 };
+    let mid_ok = if pq_ui { extra.mid_ratio >= 0.25 } else { extra.mid_ratio >= 0.35 };
+    let ent_ok = extra.entropy >= 1.5 && extra.entropy <= 4.85;
+    med_ok && mid_ok && ent_ok
+}
+
+/// Uma passada num jogo aberto com o HDR do Prisma:
+/// - Usa `guess_pq_v2` multi-sinal para classificar buffers 10-bit sem espaço de cor;
+/// - Quando confirma SDR 10-bit estável, reduz o `cs` para heartbeat 1-em-120 quadros (`<0,8%` GPU);
+/// - Se um batimento da NOVA geração detectar possível entrada em HDR10 (ex.: menu SDR -> gameplay HDR10), acorda e revalida.
 pub fn watch(live: &HdrLive, native: u8) -> Option<u8> {
     live.set_pq(has_native(native));
     let (mode, frames) = live.native();
     let mut seen = detect(native, mode, frames);
     if live.untold() && native != NATIVE_NO && !has_native(native) {
         match live.scanning() {
-            0 => live.scan_set(GUESS_SCAN),
+            0 => {
+                live.set_scan_heartbeat(false);
+                live.scan_set(GUESS_SCAN);
+            }
             g if GUESS_SCANS.contains(&g) => {
-                if let Some(pq) = live.scan(g).and_then(|s| guess_pq(s.frames, s.peak)) {
-                    // O outro número recomeça a medida do zero; achado o HDR10, para.
-                    live.scan_set(if pq { 0 } else { g ^ 1 });
-                    if pq {
-                        seen = Some(NATIVE_SEEN);
+                if live.scan_heartbeat() {
+                    // Em heartbeat 1-em-120: aguarda uma amostra nova desta geração `g` antes de decidir acordar.
+                    if let Some(sc) = live.scan(g).filter(|sc| sc.frames >= 1) {
+                        let ex = live.scan_extra(g).unwrap_or_default();
+                        if heartbeat_should_wake(&sc, &ex) {
+                            live.set_scan_heartbeat(false);
+                        }
+                        // Sempre gira a geração para o próximo heartbeat medir quadros frescos (sem diluir em amostras antigas).
+                        live.scan_set(g ^ 1);
+                    }
+                    return seen;
+                }
+                if let Some(sc) = live.scan(g) {
+                    let ex = live.scan_extra(g).unwrap_or_default();
+                    let verdict = if ex.entropy > 0.0 || ex.mid_ratio > 0.0 {
+                        guess_pq_v2(&sc, &ex)
+                    } else {
+                        match guess_pq(sc.frames, sc.peak) {
+                            None => PqVerdict::Measuring,
+                            Some(true) => PqVerdict::Hdr10Pq,
+                            Some(false) => PqVerdict::StableSdr,
+                        }
+                    };
+                    match verdict {
+                        PqVerdict::Measuring => {}
+                        PqVerdict::Hdr10Pq => {
+                            live.set_scan_heartbeat(false);
+                            live.scan_set(0);
+                            seen = Some(NATIVE_SEEN);
+                        }
+                        PqVerdict::StableSdr => {
+                            // Confirmação SDR estável: cai para heartbeat 1-em-120 quadros sem desperdiçar GPU.
+                            live.set_scan_heartbeat(true);
+                            live.scan_set(g ^ 1);
+                        }
+                        PqVerdict::Inconclusive => {
+                            live.scan_set(g ^ 1);
+                        }
                     }
                 }
             }
             _ => {}
         }
+    } else if GUESS_SCANS.contains(&live.scanning()) {
+        live.set_scan_heartbeat(false);
+        live.scan_set(0);
     }
     seen
+}
+
+// --- Persistência estendida em `hdr_extra.ini` (sem tocar em `src/config.rs`) ---
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GameExtra {
+    pub deband: bool,
+    pub auto_knee: bool,
+    pub anti_abl: bool,
+    pub black_toe: f32,
+    pub abl_limit: f32,
+    pub fse_promote: bool,
+}
+
+impl Default for GameExtra {
+    fn default() -> Self {
+        Self {
+            deband: true,
+            auto_knee: false,
+            anti_abl: false,
+            black_toe: 0.0,
+            abl_limit: 200.0,
+            fse_promote: false,
+        }
+    }
+}
+
+impl GameExtra {
+    pub fn flags(&self, global_fse: bool) -> u32 {
+        let mut f = 0u32;
+        if self.deband {
+            f |= HDR_FLAG_DEBAND;
+        }
+        if self.auto_knee {
+            f |= HDR_FLAG_AUTO_KNEE;
+        }
+        if self.anti_abl {
+            f |= HDR_FLAG_ANTI_ABL;
+        }
+        if self.fse_promote || global_fse {
+            f |= HDR_FLAG_FSE_PROMOTE;
+        }
+        f
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExtraConfig {
+    pub fse_promote: bool,
+    pub dual_enabled: bool,
+    pub dual_screen: String,
+    pub dual_sdr_profile: String,
+    pub dual_hdr_profile: String,
+    pub games: HashMap<String, GameExtra>,
+}
+
+impl ExtraConfig {
+    pub fn game(&self, exe: &str) -> GameExtra {
+        self.games.get(&exe.to_ascii_lowercase()).copied().unwrap_or_default()
+    }
+
+    pub fn set_game(&mut self, exe: &str, g: GameExtra) {
+        self.games.insert(exe.to_ascii_lowercase(), g);
+    }
+}
+
+pub fn extra_path() -> PathBuf {
+    crate::config::data_dir().join("hdr_extra.ini")
+}
+
+pub fn parse_extra(text: &str) -> ExtraConfig {
+    let mut cfg = ExtraConfig::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "fse_promote" => cfg.fse_promote = v == "1" || v.eq_ignore_ascii_case("true"),
+            "dual_enabled" => cfg.dual_enabled = v == "1" || v.eq_ignore_ascii_case("true"),
+            "dual_screen" => cfg.dual_screen = v.to_string(),
+            "dual_sdr_profile" => cfg.dual_sdr_profile = v.to_string(),
+            "dual_hdr_profile" => cfg.dual_hdr_profile = v.to_string(),
+            "game" => {
+                let p: Vec<&str> = v.split('|').collect();
+                if p.len() >= 6 && !p[0].is_empty() {
+                    let g = GameExtra {
+                        deband: p[1] != "0",
+                        auto_knee: p[2] == "1",
+                        anti_abl: p[3] == "1",
+                        black_toe: p[4].parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 5.0),
+                        abl_limit: p[5].parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(200.0).clamp(80.0, 600.0),
+                        fse_promote: p.get(6).is_some_and(|x| *x == "1"),
+                    };
+                    cfg.games.insert(p[0].to_ascii_lowercase(), g);
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+pub fn format_extra(cfg: &ExtraConfig) -> String {
+    let b = |v: bool| u8::from(v);
+    let mut out = format!(
+        "fse_promote={}\ndual_enabled={}\ndual_screen={}\ndual_sdr_profile={}\ndual_hdr_profile={}\n",
+        b(cfg.fse_promote),
+        b(cfg.dual_enabled),
+        cfg.dual_screen,
+        cfg.dual_sdr_profile,
+        cfg.dual_hdr_profile
+    );
+    let mut keys: Vec<&String> = cfg.games.keys().collect();
+    keys.sort();
+    for k in keys {
+        let g = cfg.games[k];
+        out.push_str(&format!(
+            "game={}|{}|{}|{}|{:.3}|{:.1}|{}\n",
+            k,
+            b(g.deband),
+            b(g.auto_knee),
+            b(g.anti_abl),
+            g.black_toe,
+            g.abl_limit,
+            b(g.fse_promote),
+        ));
+    }
+    out
+}
+
+pub fn load_extra() -> ExtraConfig {
+    std::fs::read_to_string(extra_path()).map(|s| parse_extra(&s)).unwrap_or_default()
+}
+
+pub fn save_extra(cfg: &ExtraConfig) {
+    let path = extra_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = crate::config::write_safe(&path, &format_extra(cfg));
+}
+
+/// Sobrepõe as configurações estendidas (`hdr_extra.ini`) num `Hdr` pronto para envio ao gancho.
+pub fn apply_extra(h: &mut Hdr, exe: &str, extra: &ExtraConfig) {
+    let g = extra.game(exe);
+    h.flags = g.flags(extra.fse_promote);
+    h.black_toe = if g.black_toe.is_finite() { g.black_toe.clamp(0.0, 5.0) } else { 0.0 };
+    h.abl_limit = if g.abl_limit.is_finite() { g.abl_limit.clamp(80.0, 600.0) } else { 200.0 };
 }
 
 pub fn has_native(n: u8) -> bool {
@@ -295,7 +549,10 @@ pub fn resolve(cal: Hdr, g: &HdrGame) -> Hdr {
 
 fn game_hdr(cfg: &crate::config::Config, name: &str) -> Option<Hdr> {
     let g = cfg.hdr_games.iter().find(|g| g.exe.eq_ignore_ascii_case(name) && g.mode == PRISMA)?;
-    Some(resolve(calibrated(cfg, &primary_gdi()), g))
+    let mut h = resolve(calibrated(cfg, &primary_gdi()), g);
+    let extra = load_extra();
+    apply_extra(&mut h, name, &extra);
+    Some(h)
 }
 
 /// Processos de anti-cheat que só rodam com um jogo protegido aberto.
@@ -374,11 +631,31 @@ pub fn test_adopt(out: &str, name: &str) {
     }
 }
 
-/// Passa os ajustes ao vivo até o jogo fechar.
+/// Troca para "Jogo HDR Calibrado" se o Perfil Duplo automático estiver ligado; devolve `(gdi, estava_hdr)`.
+fn dual_enter_game(extra: &ExtraConfig) -> Option<(String, bool)> {
+    if !extra.dual_enabled || (extra.dual_hdr_profile.is_empty() && extra.dual_sdr_profile.is_empty()) {
+        return None;
+    }
+    let gdi = super::hdr::gdi_for_screen_name(&extra.dual_screen).unwrap_or_else(primary_gdi);
+    let was_hdr = super::hdr::hdr_on(&gdi).unwrap_or(false);
+    let _ = super::hdrcal::apply_dual_mode(&gdi, true, &extra.dual_sdr_profile, &extra.dual_hdr_profile);
+    Some((gdi, was_hdr))
+}
+
+/// Restaura "Trabalho SDR Preciso" ao sair do jogo quando o Perfil Duplo automático foi acionado.
+fn dual_leave_game(extra: &ExtraConfig, token: Option<(String, bool)>) {
+    let Some((gdi, was_hdr)) = token else { return };
+    if !was_hdr || !extra.dual_sdr_profile.is_empty() {
+        let _ = super::hdrcal::apply_dual_mode(&gdi, false, &extra.dual_sdr_profile, &extra.dual_hdr_profile);
+    }
+}
+
+/// Passa os ajustes ao vivo até o jogo fechar (observa `config.ini` e `hdr_extra.ini`).
 fn serve(l: &crate::sys::inject::Limiter, name: &str, mut hdr: Hdr) {
     let path = crate::config::config_path();
+    let epath = extra_path();
     let mut seen = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    // Com a aba fechada ninguém roda `watch`: o HDR10 sem espaço de cor sai do que o config guarda.
+    let mut eseen = std::fs::metadata(&epath).and_then(|m| m.modified()).ok();
     let live = crate::sys::inject::HdrLive::connect(l.pid);
     let pq = |cfg: &crate::config::Config| cfg.hdr_games.iter().any(|g| g.exe.eq_ignore_ascii_case(name) && has_native(g.native));
     if let Some(live) = &live {
@@ -387,20 +664,26 @@ fn serve(l: &crate::sys::inject::Limiter, name: &str, mut hdr: Hdr) {
     while l.exit_code().is_none() {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let now = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if now != seen {
+        let enow = std::fs::metadata(&epath).and_then(|m| m.modified()).ok();
+        if now != seen || enow != eseen {
             seen = now;
-            // Config lido no meio da gravação: fica com o último que valeu.
+            eseen = enow;
             let cfg = crate::config::Config::load();
             if let Some(live) = &live {
                 live.set_pq(pq(&cfg));
             }
-            if let Some(h) = game_hdr(&cfg, name).filter(|h| *h != hdr) {
-                hdr = h;
-                l.set_hdr(&hdr);
+            if let Some(mut h) = game_hdr(&cfg, name) {
+                // Preserva modo do Inspetor ativo no menu dentro do jogo ao recarregar ajustes do disco.
+                if let Some(live) = &live {
+                    h.inspector = live.telemetry().inspector;
+                }
+                if h != hdr {
+                    hdr = h;
+                    l.set_hdr(&hdr);
+                }
             }
         }
     }
-    // A interface não saiu separada nenhuma vez: ficou junto com a cena, como antes.
     if let Some((_, how, 0)) = l.hdr_split().filter(|_| hdr.ui >= 1.0) {
         let why = if how == crate::sys::inject::SPLIT_LATE { "passe de tela cheia depois da interface" } else { "nada desenhado no buffer depois da cena" };
         crate::config::log(&format!("HDR do Prisma: {name} sem brilho da interface separado ({why})"));
@@ -421,9 +704,15 @@ fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
     let merged = super::engine_opt::merge_launch_args(args, &super::engine_opt::launch_args_for(&name));
     let line = join(&merged);
     let swap_up = cfg.meter_games.iter().any(|g| g.exe.eq_ignore_ascii_case(&name) && g.swap_upgrade);
+    let extra = load_extra();
+    let dual_token = dual_enter_game(&extra);
     if let Some(hdr) = game_hdr(&cfg, &name) {
         match allowed(&cfg, exe).and_then(|_| crate::sys::inject::Limiter::launch_ex(exe, &line, Some(&hdr), working_dir, swap_up)) {
-            Ok(l) => return serve(&l, &name, hdr),
+            Ok(l) => {
+                serve(&l, &name, hdr);
+                dual_leave_game(&load_extra(), dual_token);
+                return;
+            }
             Err(e) => crate::config::log(&format!("HDR do Prisma: {name} abre sem ele ({e})")),
         }
     } else if swap_up {
@@ -433,6 +722,7 @@ fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
                 while l.exit_code().is_none() {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
+                dual_leave_game(&load_extra(), dual_token);
                 return;
             }
             Err(e) => crate::config::log(&format!("Swapchain Upgrade: {name} abre sem ele ({e})")),
@@ -444,6 +734,7 @@ fn run(exe: &str, args: &[String], working_dir: Option<&str>) {
         cmd.current_dir(dir);
     }
     let _ = cmd.status();
+    dual_leave_game(&load_extra(), dual_token);
 }
 
 /// "Abrir com HDR" de um jogo fora da Steam, ou o jogo que o Prisma Launcher pediu: o Prisma abre outra
@@ -550,5 +841,88 @@ mod tests {
         // Manual vale como foi salvo, ainda com o que o jogo entrega.
         g.prisma = Some(Hdr { peak: 700.0, ..cal });
         assert_eq!((resolve(cal, &g).peak, resolve(cal, &g).src_peak), (700.0, 900.0));
+    }
+
+    #[test]
+    fn guess_pq_v2_discriminates_dark_sdr_vs_true_hdr10_pq() {
+        // 1. ELDEN RING HDR10 PQ real: pico ~42 nits falsos, mediana ~15 nits, alta concentração na banda PQ (6..50), entropia moderada.
+        let pq_scene = Scan { frames: GUESS_FRAMES, peak: 42.0, med: 14.5, ui: 28.0, ..Default::default() };
+        let pq_extra = ScanExtra { fall: 18.0, entropy: 3.1, mid_ratio: 0.72 };
+        assert_eq!(guess_pq_v2(&pq_scene, &pq_extra), PqVerdict::Hdr10Pq);
+
+        // 2. Cena escura HDR10 PQ de terror com HUD PQ em paper white (~30 nits falsos): ainda reconhecida como PQ.
+        let dark_pq = Scan { frames: GUESS_FRAMES, peak: 34.0, med: 3.0, ui: 30.0, ..Default::default() };
+        let dark_pq_ex = ScanExtra { fall: 5.0, entropy: 2.9, mid_ratio: 0.30 };
+        assert_eq!(guess_pq_v2(&dark_pq, &dark_pq_ex), PqVerdict::Hdr10Pq);
+
+        // 3. Caverna escura SDR de 10 bits: pico ~50 nits (cairia na armadilha do v1!), mas mediana baixa e sombras espalhadas!
+        let dark_sdr_cave = Scan { frames: GUESS_FRAMES, peak: 50.0, med: 1.8, ui: 0.0, ..Default::default() };
+        let dark_sdr_ex = ScanExtra { fall: 3.2, entropy: 5.4, mid_ratio: 0.14 };
+        assert_eq!(guess_pq_v2(&dark_sdr_cave, &dark_sdr_ex), PqVerdict::StableSdr);
+
+        // 4. Menu escuro SDR de 10 bits com texto branco SDR (UI >= 60 nits): classificado como SDR estável.
+        let dark_sdr_menu = Scan { frames: GUESS_FRAMES, peak: 52.0, med: 8.0, ui: 85.0, ..Default::default() };
+        let menu_ex = ScanExtra { fall: 9.0, entropy: 2.5, mid_ratio: 0.45 };
+        assert_eq!(guess_pq_v2(&dark_sdr_menu, &menu_ex), PqVerdict::StableSdr);
+
+        // 5. Cena SDR normal de 10 bits (DQ7R ~100 nits): SDR estável.
+        let bright_sdr = Scan { frames: GUESS_FRAMES, peak: 102.0, med: 32.0, ui: 95.0, ..Default::default() };
+        assert_eq!(guess_pq_v2(&bright_sdr, &ScanExtra { fall: 40.0, entropy: 4.1, mid_ratio: 0.50 }), PqVerdict::StableSdr);
+
+        // 6. Menos de GUESS_FRAMES: ainda medindo.
+        let early = Scan { frames: 200, ..pq_scene };
+        assert_eq!(guess_pq_v2(&early, &pq_extra), PqVerdict::Measuring);
+    }
+
+    #[test]
+    fn hdr_extra_ini_round_trip() {
+        let mut cfg = ExtraConfig {
+            fse_promote: true,
+            dual_enabled: true,
+            dual_screen: "LG OLED C3".into(),
+            dual_sdr_profile: "sRGB_Work.icc".into(),
+            dual_hdr_profile: "Prisma HDR Jogo.icc".into(),
+            games: HashMap::new(),
+        };
+        cfg.set_game(
+            "Starfield.exe",
+            GameExtra { deband: true, auto_knee: true, anti_abl: true, black_toe: 1.25, abl_limit: 185.0, fse_promote: true },
+        );
+        let serialized = format_extra(&cfg);
+        let back = parse_extra(&serialized);
+        assert_eq!(back, cfg);
+        let mut h = Hdr::from_profile(None);
+        apply_extra(&mut h, "STARFIELD.EXE", &back);
+        assert_eq!(h.flags, HDR_FLAG_DEBAND | HDR_FLAG_AUTO_KNEE | HDR_FLAG_ANTI_ABL | HDR_FLAG_FSE_PROMOTE);
+        assert!((h.black_toe - 1.25).abs() < 1e-4);
+        assert!((h.abl_limit - 185.0).abs() < 1e-3);
+
+        // Valores NaN/Inf corrompidos no INI caem em padrões finitos seguros.
+        let bad = parse_extra("game=corrupt.exe|1|0|1|NaN|inf|0\n");
+        let g = bad.game("corrupt.exe");
+        assert_eq!(g.black_toe, 0.0);
+        assert_eq!(g.abl_limit, 200.0);
+    }
+
+    #[test]
+    fn heartbeat_wakeup_stays_asleep_on_dark_sdr_and_wakes_on_pq() {
+        // Menu escuro SDR (peak=52, ui=85): NÃO acorda o heartbeat.
+        let dark_sdr_menu = Scan { frames: 1, peak: 52.0, med: 8.0, ui: 85.0, ..Default::default() };
+        let menu_ex = ScanExtra { fall: 9.0, entropy: 2.5, mid_ratio: 0.45 };
+        assert!(!heartbeat_should_wake(&dark_sdr_menu, &menu_ex));
+
+        // Caverna escura SDR: NÃO acorda o heartbeat.
+        let dark_sdr_cave = Scan { frames: 1, peak: 50.0, med: 1.8, ui: 0.0, ..Default::default() };
+        let cave_ex = ScanExtra { fall: 3.2, entropy: 5.4, mid_ratio: 0.14 };
+        assert!(!heartbeat_should_wake(&dark_sdr_cave, &cave_ex));
+
+        // Sem quadros na geração nova: NÃO acorda.
+        let empty = Scan { frames: 0, peak: 42.0, med: 14.5, ui: 28.0, ..Default::default() };
+        let pq_ex = ScanExtra { fall: 18.0, entropy: 3.1, mid_ratio: 0.72 };
+        assert!(!heartbeat_should_wake(&empty, &pq_ex));
+
+        // Entrada em gameplay HDR10 PQ real: acorda imediatamente para validação completa.
+        let pq_live = Scan { frames: 1, ..empty };
+        assert!(heartbeat_should_wake(&pq_live, &pq_ex));
     }
 }

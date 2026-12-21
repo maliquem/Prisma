@@ -1,18 +1,79 @@
 use super::*;
 use super::picker::{self, Target as Pick};
 use crate::config::HdrProfile;
-use crate::sys::autohdr;
-use crate::sys::hdr::{Edid, Info, Light, Profile, Screen};
+use crate::sys::autohdr::{self, ExtraConfig};
+use crate::sys::hdr::{self as syshdr, Edid, Info, Light, Profile, Screen};
 use crate::sys::hdrcal::{self, Phase, Spec, Start, Target};
 use crate::sys::inject::{Hdr, Scan};
 use crate::sys::patterns::{Measured, WINDOWS};
 
 const ROW: f32 = 28.0;
 
+static DUAL_NOTICE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
 thread_local! {
     /// Sub-aba da página HDR: 0 HDR por jogo, 1 Calibração & Perfis, 2 Tela, EDID & Som.
     static TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PICK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static EXTRA_CACHE: std::cell::RefCell<Option<(ExtraConfig, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+    static EXTRA_PENDING: std::cell::RefCell<(Option<std::time::Instant>, Option<ExtraConfig>)> = const { std::cell::RefCell::new((None, None)) };
+    static ICC_CACHE: std::cell::RefCell<Option<(Vec<String>, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn cached_extra() -> ExtraConfig {
+    if let Some(pending) = EXTRA_PENDING.with(|p| p.borrow().1.clone()) {
+        return pending;
+    }
+    EXTRA_CACHE.with(|c| {
+        let mut r = c.borrow_mut();
+        if let Some((cfg, _)) = r.as_ref().filter(|(_, t)| t.elapsed().as_secs() < 2) {
+            return cfg.clone();
+        }
+        let fresh = autohdr::load_extra();
+        *r = Some((fresh.clone(), std::time::Instant::now()));
+        fresh
+    })
+}
+
+fn store_extra(cfg: ExtraConfig) {
+    EXTRA_PENDING.with(|p| {
+        let mut st = p.borrow_mut();
+        st.1 = None;
+        st.0 = Some(std::time::Instant::now());
+    });
+    autohdr::save_extra(&cfg);
+    EXTRA_CACHE.with(|c| *c.borrow_mut() = Some((cfg, std::time::Instant::now())));
+}
+
+fn queue_extra_save(cfg: ExtraConfig) {
+    EXTRA_CACHE.with(|c| *c.borrow_mut() = Some((cfg.clone(), std::time::Instant::now())));
+    EXTRA_PENDING.with(|p| p.borrow_mut().1 = Some(cfg));
+}
+
+fn flush_extra_save(dragging: bool) {
+    EXTRA_PENDING.with(|p| {
+        let mut st = p.borrow_mut();
+        let ready = st.0.is_none_or(|t| t.elapsed().as_millis() >= 250 || !dragging);
+        if ready {
+            if let Some(cfg) = st.1.take() {
+                autohdr::save_extra(&cfg);
+                st.0 = Some(std::time::Instant::now());
+                EXTRA_CACHE.with(|c| *c.borrow_mut() = Some((cfg, std::time::Instant::now())));
+            }
+        }
+    });
+}
+
+fn cached_icc_profiles() -> Vec<String> {
+    ICC_CACHE.with(|c| {
+        let mut r = c.borrow_mut();
+        if let Some((list, _)) = r.as_ref().filter(|(_, t)| t.elapsed().as_secs() < 10) {
+            return list.clone();
+        }
+        let fresh = syshdr::list_color_profiles();
+        *r = Some((fresh.clone(), std::time::Instant::now()));
+        fresh
+    })
 }
 
 fn nits(v: f32) -> String {
@@ -64,9 +125,17 @@ fn screen_card(ui: &Ui, r: Rect, s: &Screen) {
             bx -= 6.0;
         }
     }
+    if s.acm_active {
+        let aw = (measure_raw("ACM", 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - aw > r.x + 80.0 {
+            bx -= aw;
+            ui.badge_raw(bx, r.y + 11.0, 22.0, "ACM", ACCENT);
+            bx -= 6.0;
+        }
+    }
     let (hdr_lbl, hdr_col) = match s.mode {
         2 => ("HDR ligado", OK),
-        1 => ("HDR desligado", MUTED),
+        1 => ("ACM / Cor ampla", ACCENT),
         _ if s.hdr_support => ("HDR desligado", MUTED),
         _ => ("Sem suporte a HDR", WARN),
     };
@@ -80,7 +149,7 @@ fn screen_card(ui: &Ui, r: Rect, s: &Screen) {
     let y = r.y + 44.0;
     let (mode, color) = match s.mode {
         2 => ("HDR ligado", OK),
-        1 => ("HDR desligado, cor ampla", TEXT),
+        1 => ("ACM ativo (WCG / SDR gerenciado)", ACCENT),
         _ if s.hdr_support => ("HDR desligado", TEXT),
         _ => ("Sem suporte a HDR", MUTED),
     };
@@ -90,9 +159,17 @@ fn screen_card(ui: &Ui, r: Rect, s: &Screen) {
     kv(ui, r, y + ROW * 2.0, "Imagem", &format!("{} × {} · {hz} Hz", s.size.0, s.size.1), TEXT);
     let bits_v = crate::i18n::tr("{} bits").replace("{}", &s.bits.to_string());
     kv(ui, r, y + ROW * 3.0, "Profundidade", &bits_v, TEXT);
+    let (acm_txt, acm_col) = if s.acm_active {
+        ("Ativo (Win11 24H2+ WCG)", ACCENT)
+    } else if s.acm_supported {
+        ("Disponível (desligado)", TEXT2)
+    } else {
+        ("Indisponível", MUTED)
+    };
+    kv_tr(ui, r, y + ROW * 4.0, "ACM (Win11)", acm_txt, acm_col);
     if s.mode == 2 {
         let sdr_v = crate::i18n::tr("{} nits").replace("{}", &nits(s.sdr_white));
-        kv(ui, r, y + ROW * 4.0, "Brilho do SDR", &sdr_v, TEXT);
+        kv(ui, r, y + ROW * 5.0, "Brilho do SDR", &sdr_v, TEXT);
     }
 }
 
@@ -168,7 +245,15 @@ fn light_row(ui: &Ui, r: Rect, y: f32, label: &str, l: Option<Light>, note: &str
 fn light_card(ui: &Ui, r: Rect, s: &Screen) {
     ui.card(r);
     ui.title(rect(r.x + 16.0, r.y + 12.0, r.w - 32.0, 22.0), "Brilho declarado, em nits");
-    ui.c.text_fit(rect(r.x + 16.0, r.y + 34.0, r.w - 32.0, 18.0), "Comparativo entre EDID da tela, perfil ICC/MHC2 e API do Windows", 12.0, MUTED, Align::Left, Weight::Regular);
+    let edid_meta = s.hardware.as_ref().or(s.active.as_ref());
+    let eotf_note = match edid_meta.map(|e| (e.pq_eotf, e.hlg_eotf)) {
+        Some((true, true)) => " · CTA-861.3: PQ (HDR10) + HLG",
+        Some((true, false)) => " · CTA-861.3: PQ (HDR10)",
+        Some((false, true)) => " · CTA-861.3: HLG",
+        _ => "",
+    };
+    let sub = format!("Comparativo entre EDID físico (NVIDIA/AMD/Intel), perfil ICC/MHC2 e API do Windows{eotf_note}");
+    ui.c.text_fit_raw(rect(r.x + 16.0, r.y + 34.0, r.w - 32.0, 18.0), &sub, 12.0, MUTED, Align::Left, Weight::Regular);
     let (x, w) = (r.x + 16.0, r.w - 32.0);
     let head_y = r.y + 56.0;
     ui.c.text_fit(rect(x, head_y, w * 0.43, 20.0), "Origem", 11.5, MUTED, Align::Left, Weight::Semibold);
@@ -178,7 +263,8 @@ fn light_card(ui: &Ui, r: Rect, s: &Screen) {
     }
     ui.c.line(x, head_y + 21.0, x + w, head_y + 21.0, BORDER, 1.0);
     let y = head_y + 24.0;
-    light_row(ui, r, y, "Ficha enviada pela tela", s.hardware.as_ref().and_then(|e| e.light), "Sem leitura direta nesta placa", false);
+    let hw_lbl = if s.edid_source.is_empty() { "Ficha física enviada pela tela" } else { s.edid_source };
+    light_row(ui, r, y, hw_lbl, s.hardware.as_ref().and_then(|e| e.light), "Bloco HDR não declarado no EDID", false);
     let name = if s.overridden { "Override de EDID em uso" } else { "Ficha em uso no Windows" };
     light_row(ui, r, y + ROW, name, s.active.as_ref().and_then(|e| e.light), "Não informado", false);
     light_row(ui, r, y + ROW * 2.0, "Perfil de calibração", s.profile.as_ref().map(|p| p.light), "Sem perfil", false);
@@ -273,6 +359,12 @@ fn profile_alerts(out: &mut Vec<String>, p: &Profile, e: Option<&Edid>) {
 fn alerts(info: &Info, s: &Screen) -> Vec<String> {
     let mut out = Vec::new();
     let edid = s.hardware.as_ref().or(s.active.as_ref());
+    if s.acm_active {
+        out.push("Gerenciamento Automático de Cores (ACM / WCG) do Windows 11 24H2+ está ativo em modo SDR. Ele garante precisão sRGB na área de trabalho, mas pode conflitar com perfis ICC externos ou limitar gama ampla; para calibrar ou jogar com pico HDR real, ative o HDR do Windows.".to_string());
+    }
+    if s.limited_by_policy {
+        out.push("As configurações de HDR / Cor Avançada desta tela estão limitadas por política do Windows.".to_string());
+    }
     if s.hdr_support && s.mode != 2 {
         out.push("O HDR está desligado. O perfil e o valor informado aos jogos mudam quando ele liga, então confira de novo com o HDR ligado.".to_string());
     }
@@ -455,6 +547,122 @@ fn saved_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen, list: &[HdrProfil
     }
 }
 
+/// Cartão de Perfil Duplo ("Trabalho SDR Preciso <-> Jogo HDR Calibrado") persistido em `hdr_extra.ini`.
+fn dual_profile_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
+    ui.card(r);
+    let mut extra = cached_extra();
+    let mut dirty = false;
+    let bw_lbl = if extra.dual_enabled { ("Automático", OK) } else { ("Manual", MUTED) };
+    let bw = (measure_raw(&crate::i18n::tr(bw_lbl.0), 11.5, Weight::Semibold) + 18.0).max(28.0);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 40.0 - bw).max(120.0), 22.0), "Perfil Duplo (Trabalho SDR ↔ Jogo HDR)");
+    ui.badge(r.right() - 16.0 - bw, r.y + 12.0, 22.0, bw_lbl.0, bw_lbl.1);
+    ui.c.text_fit(
+        rect(r.x + 16.0, r.y + 34.0, r.w - 32.0, 18.0),
+        "Vincula um perfil SDR sRGB/P3 preciso para trabalho e um perfil HDR MHC2 calibrado para jogos.",
+        12.0,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+
+    let mut y = r.y + 58.0;
+    let mut en = extra.dual_enabled;
+    if ui.switch("hdr-dual-on", rect(r.x + 16.0, y, r.w - 32.0, 28.0), "Trocar automaticamente ao abrir e fechar jogos pelo Prisma", &mut en) {
+        extra.dual_enabled = en;
+        extra.dual_screen = s.name.clone();
+        dirty = true;
+    }
+    y += 36.0;
+
+    let mut profiles = vec!["(Manter atual)".to_string()];
+    for p in &app.cfg.hdr_profiles {
+        if !profiles.iter().any(|x| x.eq_ignore_ascii_case(&p.file)) {
+            profiles.push(p.file.clone());
+        }
+    }
+    for f in cached_icc_profiles() {
+        if !profiles.iter().any(|x| x.eq_ignore_ascii_case(&f)) {
+            profiles.push(f);
+        }
+    }
+    if !extra.dual_sdr_profile.is_empty() && !profiles.iter().any(|x| x.eq_ignore_ascii_case(&extra.dual_sdr_profile)) {
+        profiles.push(extra.dual_sdr_profile.clone());
+    }
+    if !extra.dual_hdr_profile.is_empty() && !profiles.iter().any(|x| x.eq_ignore_ascii_case(&extra.dual_hdr_profile)) {
+        profiles.push(extra.dual_hdr_profile.clone());
+    }
+
+    let cw = (r.w - 44.0) / 2.0;
+    ui.c.text_fit(rect(r.x + 16.0, y, cw, 18.0), "Trabalho SDR (.icc sRGB/P3)", 12.0, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(r.x + 28.0 + cw, y, cw, 18.0), "Jogo HDR (MHC2 .icc calibrado)", 12.0, TEXT2, Align::Left, Weight::Regular);
+    y += 20.0;
+
+    let mut sdr_sel = if extra.dual_sdr_profile.is_empty() {
+        0
+    } else {
+        profiles.iter().position(|p| p.eq_ignore_ascii_case(&extra.dual_sdr_profile)).unwrap_or(0)
+    };
+    if ui.select("hdr-dual-sdr", rect(r.x + 16.0, y, cw, 34.0), &profiles, &mut sdr_sel) {
+        extra.dual_sdr_profile = if sdr_sel == 0 { String::new() } else { profiles[sdr_sel].clone() };
+        extra.dual_screen = s.name.clone();
+        dirty = true;
+    }
+
+    let mut hdr_sel = if extra.dual_hdr_profile.is_empty() {
+        0
+    } else {
+        profiles.iter().position(|p| p.eq_ignore_ascii_case(&extra.dual_hdr_profile)).unwrap_or(0)
+    };
+    if ui.select("hdr-dual-hdr", rect(r.x + 28.0 + cw, y, cw, 34.0), &profiles, &mut hdr_sel) {
+        extra.dual_hdr_profile = if hdr_sel == 0 { String::new() } else { profiles[hdr_sel].clone() };
+        extra.dual_screen = s.name.clone();
+        dirty = true;
+    }
+    y += 44.0;
+
+    let sdr_active = s.sdr_profile.as_deref().unwrap_or("padrão do Windows");
+    ui.c.text_fit_raw(
+        rect(r.x + 16.0, y + 6.0, (r.w - 392.0).max(100.0), 22.0),
+        &format!("Perfil SDR atual: {sdr_active}"),
+        12.0,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+    let mut trigger: Option<bool> = None;
+    if ui.button("hdr-dual-go-sdr", rect(r.right() - 364.0, y, 168.0, 34.0), "Ativar Trabalho SDR", false) {
+        trigger = Some(false);
+    }
+    if ui.button_prism("hdr-dual-go-hdr", rect(r.right() - 186.0, y, 170.0, 34.0), "Ativar Jogo HDR", true) {
+        trigger = Some(true);
+    }
+    if dirty {
+        store_extra(extra.clone());
+    }
+    if let Some(want_hdr) = trigger {
+        let gdi = s.gdi.clone();
+        let sdr_p = extra.dual_sdr_profile.clone();
+        let hdr_p = extra.dual_hdr_profile.clone();
+        let shared = app.hdr.clone();
+        let hwnd = app.main.as_ref().map_or(0, |m| m.hwnd.0 as isize);
+        app.toast.info(if want_hdr { "Ativando Jogo HDR Calibrado…" } else { "Ativando Trabalho SDR Preciso…" });
+        std::thread::spawn(move || {
+            let ok = hdrcal::apply_dual_mode(&gdi, want_hdr, &sdr_p, &hdr_p);
+            if !ok {
+                *DUAL_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(if want_hdr {
+                    "Não foi possível ativar o Jogo HDR / perfil escolhido nesta tela."
+                } else {
+                    "Não foi possível ativar o Trabalho SDR / perfil escolhido nesta tela."
+                });
+            }
+            syshdr::load(shared, hwnd);
+        });
+    }
+    if let Some(msg) = DUAL_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        app.toast.info(msg);
+    }
+}
+
 /// Ajustes ao vivo: nome, mínimo e máximo. A posição é o número do ajuste fino gravado (`HdrGame::tune`):
 /// ajuste novo entra no fim.
 pub const KNOBS: [(&str, f32, f32); 8] = [("Pico", 200.0, 4000.0), ("Paper white", 80.0, 400.0), ("Gama", 1.8, 2.6), ("Saturação", 0.5, 1.5), ("Realce dos claros", 0.0, 2.0), ("Preto", 0.0, 1.0), ("Brilho da interface", 0.0, 400.0), ("Contraste", -0.5, 0.5)];
@@ -608,6 +816,8 @@ fn prisma_panel_h(app: &App, i: usize, panel_w: f32) -> f32 {
     h += 42.0 + 12.0;
     // 8 sliders (4 linhas × 48 px)
     h += 192.0 + 14.0;
+    // Motor HDR 10x (título 22 + 2 linhas de switches 64 + 1 linha de 2 sliders 52 + folga 14)
+    h += 152.0;
     // Rodapé (Voltar ao automático + Menu dentro do jogo)
     h += 44.0 + 10.0;
     h
@@ -864,6 +1074,56 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
                 let moved = knobs(ui, &format!("hdr-k{i}"), rect(px, py, pw, 192.0), 2, &mut h, auto.then_some(base));
                 py += 200.0;
 
+                // Motor HDR 10x: Deband+IGN, Auto-Knee Dinâmico, OLED Anti-ABL, Promoção FSE->Flip e Black Floor Toe (`hdr_extra.ini`).
+                ui.c.line(px, py - 4.0, panel.right() - 16.0, py - 4.0, LINE, 1.0);
+                py += 4.0;
+                ui.c.text_fit(rect(px, py, pw, 20.0), "Motor HDR 10x · Oklab / BT.2020 · Recursos avançados", 12.5, ACCENT, Align::Left, Weight::Semibold);
+                py += 24.0;
+                let mut extra = cached_extra();
+                let mut ge = extra.game(&g.exe);
+                let mut extra_dirty = false;
+                let col_w = (pw - 24.0) / 2.0;
+                if ui.switch(&format!("hdr-x-deb{i}"), rect(px, py, col_w, 28.0), "Debanding 4-tap + IGN (SDR 8-bit)", &mut ge.deband) {
+                    extra_dirty = true;
+                }
+                if ui.switch(&format!("hdr-x-ak{i}"), rect(px + col_w + 24.0, py, col_w, 28.0), "Auto-Knee Dinâmico (HDR Nativo)", &mut ge.auto_knee) {
+                    extra_dirty = true;
+                }
+                py += 32.0;
+                if ui.switch(&format!("hdr-x-abl{i}"), rect(px, py, col_w, 28.0), "OLED Anti-ABL (Estabilizador MaxFALL)", &mut ge.anti_abl) {
+                    extra_dirty = true;
+                }
+                if ui.switch(&format!("hdr-x-fse{i}"), rect(px + col_w + 24.0, py, col_w, 28.0), "Promover Tela Cheia Exclusiva (FSE → Flip)", &mut ge.fse_promote) {
+                    extra_dirty = true;
+                }
+                py += 34.0;
+
+                // Sliders extras: Black Floor Toe (0..5 nits) e Limite Anti-ABL (80..600 nits)
+                let lbl_w = 136.0f32.min(col_w * 0.40);
+                let val_w = 78.0;
+                ui.c.text_fit(rect(px, py, lbl_w, 30.0), "Piso de preto (Toe)", 13.0, TEXT2, Align::Left, Weight::Regular);
+                let mut t_toe = (ge.black_toe / 5.0).clamp(0.0, 1.0);
+                if ui.slider(&format!("hdr-x-toe{i}"), rect(px + lbl_w + 6.0, py + 3.0, (col_w - lbl_w - val_w - 12.0).max(40.0), 24.0), &mut t_toe) {
+                    ge.black_toe = (t_toe * 5.0 * 20.0).round() / 20.0;
+                    extra_dirty = true;
+                }
+                let toe_txt = if ge.black_toe < 0.01 { "Off".to_string() } else { format!("{:.2} nits", ge.black_toe) };
+                ui.c.text_fit_raw(rect(px + col_w - val_w, py, val_w, 30.0), &toe_txt, 13.0, TEXT, Align::Right, Weight::Semibold);
+
+                let rx = px + col_w + 24.0;
+                ui.c.text_fit(rect(rx, py, lbl_w, 30.0), "Teto Anti-ABL", 13.0, TEXT2, Align::Left, Weight::Regular);
+                let mut t_abl = ((ge.abl_limit - 80.0) / 520.0).clamp(0.0, 1.0);
+                if ui.slider(&format!("hdr-x-abllim{i}"), rect(rx + lbl_w + 6.0, py + 3.0, (col_w - lbl_w - val_w - 12.0).max(40.0), 24.0), &mut t_abl) {
+                    ge.abl_limit = (80.0 + t_abl * 520.0).round();
+                    extra_dirty = true;
+                }
+                ui.c.text_fit_raw(rect(rx + col_w - val_w, py, val_w, 30.0), &format!("{:.0} nits", ge.abl_limit), 13.0, TEXT, Align::Right, Weight::Semibold);
+                if extra_dirty {
+                    extra.set_game(&g.exe, ge);
+                    queue_extra_save(extra);
+                }
+                py += 46.0;
+
                 // Rodapé: Voltar ao automático + atalho do menu dentro do jogo
                 ui.c.line(px, py - 4.0, panel.right() - 16.0, py - 4.0, LINE, 1.0);
                 let fy = py + 4.0;
@@ -902,6 +1162,7 @@ fn games_card(ui: &mut Ui, app: &mut App, r: Rect, s: &Screen) {
     } else if tuned {
         SAVED.set((last, true));
     }
+    flush_extra_save(ui.s.down);
     if let Some((i, to_auto, h)) = way {
         // Manual começa do que o Automático dava.
         app.cfg.hdr_games[i].prisma = (!to_auto).then_some(h);
@@ -1077,6 +1338,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             bx += ui.badge_raw(bx, 25.0, 22.0, &pt, ACCENT) + 6.0;
         }
     }
+    if s.acm_active {
+        let aw = (measure_raw("ACM ativo", 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx + aw <= head_right {
+            bx += ui.badge_raw(bx, 25.0, 22.0, "ACM ativo", ACCENT) + 6.0;
+        }
+    }
     if s.overridden {
         let ew = (measure_raw("EDID override", 11.5, Weight::Semibold) + 18.0).max(28.0);
         if bx + ew <= head_right {
@@ -1172,7 +1439,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             } else {
                 54.0 + saved.len() as f32 * 48.0 + if has_prev { 48.0 } else { 0.0 } + 10.0
             };
-            ui.begin_scroll(scroll_key, view, alert_h + cal_h + 14.0 + saved_h + 14.0);
+            let dual_h = 206.0;
+            ui.begin_scroll(scroll_key, view, alert_h + cal_h + 14.0 + saved_h + 14.0 + dual_h + 16.0);
             let mut y = top;
             if !notes.is_empty() {
                 let bh = alert_h - 12.0;
@@ -1197,6 +1465,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             }
             y += cal_h + 14.0;
             saved_card(ui, app, rect(x, y, w, saved_h), s, &saved, &previous);
+            y += saved_h + 14.0;
+            dual_profile_card(ui, app, rect(x, y, w, dual_h), s);
             ui.end_scroll();
         }
         _ => {
@@ -1205,7 +1475,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 let st = app.sync.lock().unwrap();
                 (st.results.len(), st.failed)
             };
-            let h1 = 198.0;
+            let h1 = 226.0;
             let h2 = 232.0;
             let h3 = 200.0 + if failed { 22.0 } else { 0.0 } + tests as f32 * ROW;
             ui.begin_scroll(scroll_key, view, alert_h + h1 + 12.0 + h2 + 12.0 + h3 + 16.0);

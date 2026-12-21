@@ -274,16 +274,37 @@ unsafe extern "system" fn on_swap_present(this: Ptr, src: *const RECT, dst: *con
 }
 
 /// O `Reset` troca janela, tamanho e intervalo: a cadeia nossa sai antes e volta no próximo quadro em janela.
+/// Solta a trava de `DEVICES` antes de chamar `promote_borderless_window` e `old` para evitar deadlock de WndProc,
+/// e copia `*pp` localmente sem mutar o struct do jogo.
 unsafe extern "system" fn on_reset(this: Ptr, pp: *mut D3DPRESENT_PARAMETERS) -> HRESULT {
-    if let Some(d) = devices().iter_mut().find(|d| d.device == this as usize) {
-        d.close();
-        if let Some(p) = pp.as_ref() {
-            d.sync = interval(p.PresentationInterval);
-            d.off = !p.Windowed.as_bool() || p.MultiSampleType != D3DMULTISAMPLE_NONE;
+    let mut promoted = None;
+    let mut promote_hwnd = None;
+    {
+        if let Some(d) = devices().iter_mut().find(|d| d.device == this as usize) {
+            d.close();
+            if let Some(p) = pp.as_ref() {
+                let promote_fse = !p.Windowed.as_bool() && hdr::fse_promote_wanted();
+                let mut local = *p;
+                if promote_fse {
+                    local.Windowed = TRUE;
+                    local.FullScreen_RefreshRateInHz = 0;
+                    promote_hwnd = Some(if local.hDeviceWindow.is_invalid() { d.hwnd } else { local.hDeviceWindow });
+                    promoted = Some(local);
+                }
+                d.sync = interval(local.PresentationInterval);
+                d.off = !local.Windowed.as_bool() || local.MultiSampleType != D3DMULTISAMPLE_NONE;
+            }
         }
     }
+    if let Some(hwnd) = promote_hwnd {
+        hdr::promote_borderless_window(hwnd);
+    }
+    let pp_use = match promoted.as_mut() {
+        Some(p) => p as *mut D3DPRESENT_PARAMETERS,
+        None => pp,
+    };
     let old: Reset = std::mem::transmute(OLD_RESET.load(Relaxed));
-    old(this, pp)
+    old(this, pp_use)
 }
 
 /// O dispositivo do jogo, pelo 9On12 sobre um D3D12 e uma fila nossos.
@@ -339,12 +360,28 @@ unsafe extern "system" fn on_create_device(this: Ptr, adapter: u32, kind: D3DDEV
     let hwnd = if p.hDeviceWindow.is_invalid() { focus } else { p.hDeviceWindow };
     // O D3D9Ex do jogo pede o dispositivo Ex depois: o do 9On12 comum quebraria ele.
     let ex = IUnknown::from_raw_borrowed(&this).is_some_and(|u| u.cast::<IDirect3D9Ex>().is_ok());
-    let fit = p.Windowed.as_bool() && p.MultiSampleType == D3DMULTISAMPLE_NONE && kind == D3DDEVTYPE_HAL && !ex && hdr::screen_hdr(hwnd);
+    let promote_fse = !p.Windowed.as_bool() && hdr::fse_promote_wanted();
+    let fit = (p.Windowed.as_bool() || promote_fse)
+        && p.MultiSampleType == D3DMULTISAMPLE_NONE
+        && kind == D3DDEVTYPE_HAL
+        && !ex
+        && hdr::screen_supports_hdr(hwnd);
     if !fit {
         return old(this, adapter, kind, focus, flags, pp, out);
     }
-    match hdr::passthrough(|| make(adapter, kind, focus, flags, pp, hwnd)) {
+    let mut promoted = *p;
+    let pp_use = if promote_fse {
+        promoted.Windowed = TRUE;
+        promoted.FullScreen_RefreshRateInHz = 0;
+        &mut promoted as *mut D3DPRESENT_PARAMETERS
+    } else {
+        pp
+    };
+    match hdr::passthrough(|| make(adapter, kind, focus, flags, pp_use, hwnd)) {
         Ok((device, d)) => {
+            if promote_fse {
+                hdr::promote_borderless_window(hwnd);
+            }
             let mut list = devices();
             // Dispositivo velho no mesmo endereço ou na mesma janela: a cadeia dele prenderia a janela.
             list.retain(|o| o.device != d.device && o.hwnd != hwnd);

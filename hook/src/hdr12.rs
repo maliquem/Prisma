@@ -99,6 +99,8 @@ pub(crate) struct Proxy {
     timer: Option<Timer>,
     /// Sem ele o Analisar não mede neste jogo.
     scan: Option<Scan>,
+    /// Estado ao vivo de HDR do Windows (`Win+Alt+B`).
+    live_hdr: hdr::LiveHdr,
 }
 
 /// O histograma do Analisar: o `cs`, o buffer que ele soma e uma vaga de leitura por índice da cadeia,
@@ -130,10 +132,9 @@ unsafe fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, flags:
 
 impl Scan {
     unsafe fn new(device: &ID3D12Device, root: &ID3D12RootSignature) -> Result<Self> {
-        let cs = hdr::compile(s!("cs_5_0"), s!("cs"))?;
         let pd = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(root),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.GetBufferPointer(), BytecodeLength: cs.GetBufferSize() },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: hdr::CS_DXBC.as_ptr() as *const c_void, BytecodeLength: hdr::CS_DXBC.len() },
             ..Default::default()
         };
         let pso = device.CreateComputePipelineState(&pd)?;
@@ -142,7 +143,7 @@ impl Scan {
         Ok(Self { pso, buf, read, ring: scan::Ring::new(BUFFERS) })
     }
 
-    /// A soma que o índice `i` copiou da última vez, se é desta medida.
+    /// A soma que o índice `i` copiou da última vez, se é desta medida (zero alocações no heap).
     unsafe fn take(&mut self, s: &Shared, i: usize, mode: u32) {
         if !self.ring.ready(i) {
             return;
@@ -151,8 +152,10 @@ impl Scan {
         let range = D3D12_RANGE { Begin: at, End: at + scan::BYTES as usize };
         let mut ptr = std::ptr::null_mut();
         if self.read.Map(0, Some(&range), Some(&mut ptr)).is_ok() {
-            let cur = std::slice::from_raw_parts((ptr as *const u8).add(at) as *const u32, scan::WORDS).to_vec();
+            let mut cur = [0u32; scan::WORDS];
+            std::ptr::copy_nonoverlapping((ptr as *const u8).add(at) as *const u32, cur.as_mut_ptr(), scan::WORDS);
             self.read.Unmap(0, Some(&D3D12_RANGE::default()));
+            self.ring.consume(i);
             self.ring.feed(s, mode, &cur);
         }
     }
@@ -222,9 +225,8 @@ impl Proxy {
         let mut device: Option<ID3D12Device> = None;
         queue.GetDevice(&mut device)?;
         let device = device.ok_or(Error::from(E_FAIL))?;
-        // A cadeia só aceita fila direta: o passe desenha nela.
-        let (vs, ps, rs) = (hdr::compile(s!("vs_5_0"), s!("vs"))?, hdr::compile(s!("ps_5_0"), s!("ps"))?, hdr::compile(s!("rootsig_1_0"), s!("RS"))?);
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, hdr::bytes(&rs))?;
+        // A cadeia só aceita fila direta: blobs DXBC pré-compilados em build time (zero d3dcompiler em runtime).
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, hdr::RS_DXBC)?;
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
             SrcBlend: D3D12_BLEND_ONE,
@@ -238,13 +240,13 @@ impl Proxy {
             ..Default::default()
         };
         let face = D3D12_DEPTH_STENCILOP_DESC { StencilFailOp: D3D12_STENCIL_OP_KEEP, StencilDepthFailOp: D3D12_STENCIL_OP_KEEP, StencilPassOp: D3D12_STENCIL_OP_KEEP, StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS };
-        let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() };
+        let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr() as *const c_void, BytecodeLength: b.len() };
         let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
         formats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
         let pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
-            VS: code(&vs),
-            PS: code(&ps),
+            VS: code(hdr::VS_DXBC),
+            PS: code(hdr::PS_DXBC),
             BlendState: blend,
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
@@ -258,7 +260,8 @@ impl Proxy {
         let pso = device.CreateGraphicsPipelineState(&pd)?;
         let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let scan = Scan::new(&device, &root).ok();
-        let mut me = Self { chain: chain as usize, hwnd: hwnd.0 as usize, want, queue, device, root, pso, fence, value: 0, frames: Vec::new(), srv: None, rtv: None, scene: None, timer: None, scan };
+        let live_hdr = hdr::LiveHdr::new(hwnd);
+        let mut me = Self { chain: chain as usize, hwnd: hwnd.0 as usize, want, queue, device, root, pso, fence, value: 0, frames: Vec::new(), srv: None, rtv: None, scene: None, timer: None, scan, live_hdr };
         me.rebuild(chain)?;
         me.timer = me.timer().ok();
         hook_device(me.device.as_raw());
@@ -327,19 +330,24 @@ impl Proxy {
         }
         let rd = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
         let mut frames = Vec::with_capacity(n);
+        let view_fmt = hdr::unorm_view(w.format);
         for i in 0..n {
             let real_i: ID3D12Resource = real.GetBuffer(i as u32)?;
             // O jogo recebe o buffer no estado de apresentação, como o da cadeia.
             let game = texture(&self.device, w, flags, D3D12_RESOURCE_STATE_PRESENT)?;
             self.device.CreateRenderTargetView(&real_i, Some(&rd), at(r0, i, rs));
-            self.device.CreateShaderResourceView(&game, Some(&srv_desc(w.format)), at(s0, 2 * i, ss));
-            self.device.CreateShaderResourceView(&scene, Some(&srv_desc(w.format)), at(s0, 2 * i + 1, ss));
+            self.device.CreateShaderResourceView(&game, Some(&srv_desc(view_fmt)), at(s0, 2 * i, ss));
+            self.device.CreateShaderResourceView(&scene, Some(&srv_desc(view_fmt)), at(s0, 2 * i + 1, ss));
             let alloc: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
             list.Close()?;
             frames.push(Frame { game, real: real_i, alloc, list, done: 0 });
         }
-        real.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)?;
+        let hdr_now = self.live_hdr.refresh(HWND(self.hwnd as *mut c_void));
+        let cs_res = real.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+        if hdr_now {
+            cs_res?;
+        }
         // Esta passa a ser a cadeia que separa a interface.
         GAME.iter().chain(HANDLES.iter()).for_each(|g| g.store(0, Relaxed));
         PHASES.iter().for_each(|p| p.store(hdr::PHASE_NONE, Relaxed));
@@ -378,10 +386,15 @@ impl Proxy {
                 t.read.Unmap(0, Some(&D3D12_RANGE::default()));
             }
         }
-        let mut scan = self.scan.as_mut().and_then(|sc| sc.ring.start(s).then_some(sc));
-        if let Some(sc) = scan.as_mut() {
+        // Lê qualquer vaga pronta desta geração antes de decidir se despacha neste quadro (suporta heartbeat 1-em-120).
+        let dispatch_scan = if let Some(sc) = self.scan.as_mut() {
+            let run = sc.ring.start(s);
             sc.take(s, i, self.want.mode(hdr::pq(s)));
-        }
+            run
+        } else {
+            false
+        };
+        let scan = self.scan.as_mut().filter(|_| dispatch_scan);
         f.alloc.Reset()?;
         let l = &f.list;
         l.Reset(&f.alloc, &self.pso)?;
@@ -455,6 +468,12 @@ pub(crate) unsafe fn present(s: &Shared, chain: Ptr) -> bool {
     let mut list = proxies();
     let Some(p) = list.iter_mut().find(|p| p.chain == chain as usize) else { return false };
     let Some(real) = IDXGISwapChain::from_raw_borrowed(&chain).and_then(|c| c.cast::<IDXGISwapChain3>().ok()) else { return true };
+    if let Some(hdr_now) = hdr::passthrough(|| p.live_hdr.poll(HWND(p.hwnd as *mut c_void))) {
+        if hdr_now {
+            let _ = hdr::passthrough(|| real.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
+        }
+    }
+    let win_hdr = p.live_hdr.on;
     let i = real.GetCurrentBackBufferIndex() as usize;
     let phase = match PHASES.get(i) {
         Some(ph) if p.splits() => ph.swap(hdr::PHASE_NONE, Relaxed),
@@ -462,9 +481,10 @@ pub(crate) unsafe fn present(s: &Shared, chain: Ptr) -> bool {
     };
     let split = hdr::split_of(s, phase);
     let mode = p.want.mode(hdr::pq(s));
-    let pr = hdr::params(s, hdr::is_srgb(p.want.format), mode, split == hdr::SPLIT_ON);
+    let deband_ok = mode == hdr::MODE_SDR && hdr::is_8bit_format(p.want.format);
+    let pr = hdr::params(s, false, deband_ok, mode, split == hdr::SPLIT_ON, win_hdr);
     match hdr::passthrough(|| p.draw(i, pr, s)) {
-        Ok(ms) => hdr::report(s, ms, split, mode, p.want.untold()),
+        Ok(ms) => hdr::report(s, ms, split, mode, p.want.untold(), win_hdr),
         Err(e) => hdr::note(e.code()),
     }
     true
@@ -559,18 +579,22 @@ unsafe extern "system" fn on_set_viewports(this: Ptr, count: u32, vps: *const D3
     VP.set((this as usize, h > 0.0 && v.TopLeftX <= 0.5 && v.TopLeftY <= 0.5 && v.Width >= w - 1.0 && v.Height >= h - 1.0));
 }
 
-/// Depois de cada desenho num buffer do jogo: o passe de tela cheia guarda a cena (uma cópia gravada na
-/// própria lista do jogo), o resto é interface.
+/// Lazy Scene Copy no D3D12 — chamado ANTES de cada draw num buffer do jogo:
+/// passes de tela cheia consecutivos não copiam nada; a cópia única ocorre imediatamente antes do 1º draw de UI.
 /// shortcut: tela cheia é um triângulo ou um quadrado na área toda, sem olhar as imagens lidas (o D3D12 não
 /// deixa ler a tabela de descritores); `BeginRenderPass`, pacotes e desenhos indiretos não contam.
-unsafe fn drawn(list: Ptr, count: u32, instances: u32) {
+unsafe fn before_draw(list: Ptr, count: u32, instances: u32) {
     let (l, idx) = BB.get();
     if l != list as usize || idx == 0 || INSIDE.get() {
         return;
     }
     let i = idx - 1;
+    let phase = PHASES[i].load(Relaxed);
+    if phase == hdr::PHASE_LATE {
+        return;
+    }
     let full = count <= 6 && instances <= 1 && VP.get() == (list as usize, true);
-    let (next, snap) = hdr::step(PHASES[i].load(Relaxed), full);
+    let (next, snap) = hdr::step(phase, full);
     if snap {
         let (game, scene) = (GAME[i].load(Relaxed), SCENE.load(Relaxed));
         if let (Some(l), Some(g), Some(s)) = (ID3D12GraphicsCommandList::from_raw_borrowed(&list), ID3D12Resource::from_raw_borrowed(&(game as Ptr)), ID3D12Resource::from_raw_borrowed(&(scene as Ptr))) {
@@ -583,15 +607,15 @@ unsafe fn drawn(list: Ptr, count: u32, instances: u32) {
 }
 
 unsafe extern "system" fn on_draw_instanced(this: Ptr, count: u32, instances: u32, start: u32, first: u32) {
+    before_draw(this, count, instances);
     let old: DrawInstanced = std::mem::transmute(OLD_DRAW_INSTANCED.load(Relaxed));
     old(this, count, instances, start, first);
-    drawn(this, count, instances);
 }
 
 unsafe extern "system" fn on_draw_indexed_instanced(this: Ptr, count: u32, instances: u32, start: u32, base: i32, first: u32) {
+    before_draw(this, count, instances);
     let old: DrawIndexedInstanced = std::mem::transmute(OLD_DRAW_INDEXED_INSTANCED.load(Relaxed));
     old(this, count, instances, start, base, first);
-    drawn(this, count, instances);
 }
 
 fn table(obj: Ptr) -> *mut usize {
@@ -620,7 +644,7 @@ mod tests {
 
     #[test]
     fn root_signature_compiles() {
-        unsafe { hdr::compile(s!("rootsig_1_0"), s!("RS")).unwrap() };
+        assert!(hdr::RS_DXBC.len() >= 32 && &hdr::RS_DXBC[..4] == b"DXBC");
     }
 
     #[test]

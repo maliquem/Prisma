@@ -27,6 +27,11 @@ const STATE_FAILED: u32 = 3;
 /// Sem sinal do Prisma por este tempo, o limite deixa de valer.
 pub(crate) const BEAT_MS: u64 = 5000;
 pub(crate) const PRESENT_TEST: u32 = 1;
+/// Flags de recursos avançados de HDR (`Shared::hdr_flags`).
+pub(crate) const HDR_FLAG_DEBAND: u32 = 1 << 0;
+pub(crate) const HDR_FLAG_AUTO_KNEE: u32 = 1 << 1;
+pub(crate) const HDR_FLAG_ANTI_ABL: u32 = 1 << 2;
+pub(crate) const HDR_FLAG_FSE_PROMOTE: u32 = 1 << 3;
 const SLOT_PRESENT: usize = 8;
 const SLOT_PRESENT1: usize = 22;
 const R8G8B8A8_UNORM: u32 = 28;
@@ -113,9 +118,40 @@ pub(crate) struct Shared {
     /// Escrito pelo jogo: método de espera (0 spin, 1 MWAITX, 2 TPAUSE).
     pub wait_method: AtomicU32,
     pub pace_reserved: AtomicU32,
+    // --- Fase 4: HDR 10x (append-only, retrocompatível com pace_*) ---
+    /// Máscara `HDR_FLAG_*`: bit0 deband+IGN, bit1 Auto-Knee, bit2 Anti-ABL, bit3 FSE->Flip.
+    pub hdr_flags: AtomicU32,
+    /// Inspetor ao vivo no jogo: 0 desligado, 1 Mapa de Nits + Clipping, 2 Gamut BT.2020, 3 Dividido.
+    pub hdr_inspector: AtomicU32,
+    /// Perceptual Black Floor Fix (nits em bits de f32, 0..=5).
+    pub hdr_black_toe: AtomicU32,
+    /// Limite alvo de MaxFALL do OLED Anti-ABL (nits em bits de f32, 0 = desligado).
+    pub hdr_abl_limit: AtomicU32,
+    /// Escrito pelo jogo no Analisar: luminância média do quadro (FALL, nits em bits de f32).
+    pub scan_fall: AtomicU32,
+    /// Escrito pelo jogo no Analisar: entropia de Shannon dos meios-tons (bits de f32, para `guess_pq` 2.0).
+    pub scan_entropy: AtomicU32,
+    /// Escrito pelo jogo no Analisar: fração na faixa média de compressão PQ (bits de f32, para `guess_pq` 2.0).
+    pub scan_mid_ratio: AtomicU32,
+    /// Escrito pelo jogo ao vivo: MaxCLL (p99.99) do quadro atual (bits de f32).
+    pub scan_live_peak: AtomicU32,
+    /// Escrito pelo jogo ao vivo: FALL do quadro atual (bits de f32).
+    pub scan_live_fall: AtomicU32,
+    /// Escrito pelo jogo ao vivo: pico efetivo suavizado do Auto-Knee dinâmico (bits de f32).
+    pub hdr_dyn_peak: AtomicU32,
+    /// Escrito pelo jogo ao vivo: ganho suavizado do OLED Anti-ABL (bits de f32, <= 1.0).
+    pub hdr_abl_gain: AtomicU32,
+    /// Escrito pelo jogo ao vivo: 1 se o HDR do Windows está ativo na tela do jogo (Win+Alt+B dinâmico).
+    pub hdr_win_active: AtomicU32,
+    /// Escrito pelo jogo (Vulkan): latência de apresentação medida via `VK_EXT_present_timing` em µs.
+    pub vk_present_us: AtomicU32,
+    /// Escrito pelo Prisma: 1 = SDR de 10 bits estável confirmado -> reduzir `GUESS_SCAN` para 1-em-120 quadros.
+    pub scan_heartbeat: AtomicU32,
+    pub hdr_extra_reserved0: AtomicU32,
+    pub hdr_extra_reserved1: AtomicU32,
 }
 
-const _: () = assert!(std::mem::size_of::<Shared>() == 208);
+const _: () = assert!(std::mem::size_of::<Shared>() == 272);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -248,11 +284,11 @@ pub(crate) unsafe fn release(obj: Ptr) {
 /// Liga `Present` e `Present1` na tabela da cadeia.
 pub(crate) unsafe fn hook_present(chain: Ptr) -> bool {
     let table = *(chain as *const *mut usize);
-    let mut done = patch(table, SLOT_PRESENT, on_present as usize, &OLD_PRESENT);
+    let mut done = patch(table, SLOT_PRESENT, on_present as *const () as usize, &OLD_PRESENT);
     let mut newer = std::ptr::null_mut();
     let ask: unsafe extern "system" fn(Ptr, *const Guid, *mut Ptr) -> i32 = std::mem::transmute(*table);
     if ask(chain, &IID_SWAPCHAIN1, &mut newer) >= 0 {
-        done &= patch(*(newer as *const *mut usize), SLOT_PRESENT1, on_present1 as usize, &OLD_PRESENT1);
+        done &= patch(*(newer as *const *mut usize), SLOT_PRESENT1, on_present1 as *const () as usize, &OLD_PRESENT1);
         release(newer);
     }
     done
