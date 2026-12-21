@@ -343,7 +343,11 @@ fn read_mirror(db: &sqlite::SnapDb) -> Result<MirrorState, String> {
         col_sql(&mcols, "is_root", "0"),
     );
 
-    let mut nodes: HashMap<i64, MirrorNode> = HashMap::new();
+    let mut est_rows = 0usize;
+    let _ = db.query("SELECT count(*) FROM mirror_item", |row| {
+        est_rows = row.int(0).max(0) as usize;
+    });
+    let mut nodes: HashMap<i64, MirrorNode> = HashMap::with_capacity(est_rows);
     let mut root_names = Vec::new();
     let has_local_type = mcols.contains("local_type");
     let has_cloud_type = mcols.contains("cloud_type");
@@ -391,7 +395,7 @@ fn read_mirror(db: &sqlite::SnapDb) -> Result<MirrorState, String> {
         resolve_node(id, &nodes, &mut resolved);
     }
 
-    let mut by_root: HashMap<i64, HashMap<String, MirrorEntry>> = HashMap::new();
+    let mut by_root: HashMap<i64, HashMap<String, MirrorEntry>> = HashMap::with_capacity(root_map.len().max(root_names.len()).max(4));
     for (id, node) in &nodes {
         if node.is_root || node.is_dir {
             continue;
@@ -460,7 +464,7 @@ fn build_folder(pref: &RootPref, mirror: Option<&MirrorState>) -> DfsFolder {
         local_root.and_then(|lid| m.by_root.get(&lid))
     });
 
-    let disk = scan::scan_ex(&pref.local_path, &|_| false);
+    let disk = scan::scan_parallel(&pref.local_path, false, &|_| false);
     let Some(mut scan_res) = disk else {
         let mut items = Vec::new();
         let (mut cloud_only_files, mut cloud_only_bytes) = (0usize, 0u64);
@@ -490,11 +494,12 @@ fn build_folder(pref: &RootPref, mirror: Option<&MirrorState>) -> DfsFolder {
         };
     };
 
-    let mut matched = HashSet::new();
-    let mut items = Vec::with_capacity(scan_res.files.len());
+    let mut matched = HashSet::with_capacity(scan_res.files.len());
+    let mut items = Vec::with_capacity(scan_res.files.len() + entries.map_or(0, HashMap::len) / 4);
     let (mut synced_files, mut pending_files, mut cloud_only_files) = (0usize, 0usize, 0usize);
     let (mut synced_bytes, mut pending_bytes, mut cloud_only_bytes) = (0u64, 0u64, 0u64);
     let excl: Vec<String> = DEFAULT_EXCL.iter().map(|s| (*s).to_string()).collect();
+    let matcher = plan::ExclusionMatcher::new(&excl);
 
     for f in &scan_res.files {
         let low = f.rel.to_lowercase();
@@ -511,7 +516,7 @@ fn build_folder(pref: &RootPref, mirror: Option<&MirrorState>) -> DfsFolder {
                 DfsStatus::Pending
             };
             items.push(DfsItem { rel: f.rel.clone(), size: f.size, status });
-        } else if plan::excluded(&f.rel, &excl) {
+        } else if matcher.is_excluded(&f.rel) {
             scan_res.skipped.excluded += 1;
         } else {
             pending_files += 1;
@@ -717,16 +722,37 @@ mod sqlite {
     }
 
     impl SnapDb {
-        /// Abre o banco do DriveFS sem bloquear o app: copia um snapshot para `%TEMP%` com `share_mode(7)`
-        /// (incluindo `-wal`/`-shm` quando existirem) e, em último caso, usa URI `mode=ro&immutable=1`.
+        /// Abre o banco do DriveFS sem bloquear o app: tenta leitura direta somente-leitura via URI
+        /// (zero cópia em disco quando desbloqueado) e só cai para cópia de snapshot compartilhado
+        /// em `%TEMP%` (`share_mode(7)`) se o banco estiver travado (`SQLITE_BUSY`/`SQLITE_LOCKED`).
         pub(super) fn open(src: &Path) -> Result<Self, String> {
+            let wal_src = sidecar(src, "-wal");
+            let shm_src = sidecar(src, "-shm");
+
+            // 0) Caminho rápido sem cópia: URI somente-leitura direta (immutable=1 se sem WAL, ou mode=ro com busy_timeout).
+            if !wal_src.is_file() {
+                let uri = file_uri(src, "mode=ro&immutable=1");
+                if let Ok(s) = Self::try_uri(&uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, None) {
+                    if s.probe_ok() {
+                        return Ok(s);
+                    }
+                }
+            } else {
+                let uri = file_uri(src, "mode=ro");
+                if let Ok(s) = Self::try_uri(&uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, None) {
+                    let _ = s.exec("PRAGMA busy_timeout = 200");
+                    let _ = s.exec("PRAGMA query_only = ON");
+                    if s.probe_ok() {
+                        return Ok(s);
+                    }
+                }
+            }
+
             static SEQ: AtomicU32 = AtomicU32::new(0);
             let tmp_dir = std::env::temp_dir().join(format!("prisma-dfs-{}-{}", std::process::id(), SEQ.fetch_add(1, Relaxed)));
             if std::fs::create_dir_all(&tmp_dir).is_ok() {
                 let dst = tmp_dir.join("snap.db");
                 if copy_shared(src, &dst).is_ok() {
-                    let wal_src = sidecar(src, "-wal");
-                    let shm_src = sidecar(src, "-shm");
                     let wal_dst = sidecar(&dst, "-wal");
                     let shm_dst = sidecar(&dst, "-shm");
                     let has_wal = wal_src.is_file() && copy_shared(&wal_src, &wal_dst).is_ok();

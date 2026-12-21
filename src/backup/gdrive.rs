@@ -2,22 +2,115 @@
 //! Arquivo até 5 MB vai num pedido só (multipart); maior vai resumível, em pedaços múltiplos de 256 KiB, e
 //! retoma pelo `Range` da resposta 308. Cota e falha do servidor: espera exponencial com sorteio.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::Arc;
-use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use super::http::{enc, Http, RateLimiter, Reply};
 use super::oauth;
-use super::provider::{Change, Ctl, Provider, Remote, Source, Up, CHANGED};
+use super::provider::{Change, Ctl, Provider, Remote, Revision, Source, Up, CHANGED};
 
 const API: &str = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
+const BATCH: &str = "https://www.googleapis.com/batch/drive/v3";
 const FIELDS: &str = "id,name,mimeType,size,sha256Checksum,md5Checksum,modifiedTime,appProperties,description";
 const FOLDER: &str = "application/vnd.google-apps.folder";
 /// Até aqui, multipart. A documentação recomenda resumível acima de 5 MB.
 pub const SMALL: u64 = 5 << 20;
 const TRIES: u32 = 7;
+/// Máximo de sub-pedidos por lote HTTP `multipart/mixed` do Google Drive v3.
+const BATCH_MAX: usize = 50;
+/// Validade máxima aproximada de uma URL de sessão resumível do Drive (7 dias).
+const SESSION_TTL_SECS: u64 = 7 * 86_400;
+const RESUME_QUANTUM: u64 = 256 << 10;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SessionEntry {
+    url: String,
+    created_unix: u64,
+}
+
+/// Diário persistente de sessões resumíveis (`<dados>\backup\resumable_sessions.json`), permitindo
+/// retomar envios multi-GB após reinício do Prisma/PC ou pausa de cota de 750 GB/dia.
+pub struct ResumableJournal {
+    path: PathBuf,
+    entries: Mutex<HashMap<String, SessionEntry>>,
+}
+
+impl ResumableJournal {
+    pub fn open(path: PathBuf) -> Self {
+        let now = unix_now();
+        let mut map: HashMap<String, SessionEntry> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        map.retain(|_, v| !v.url.is_empty() && now.saturating_sub(v.created_unix) < SESSION_TTL_SECS);
+        Self { path, entries: Mutex::new(map) }
+    }
+
+    pub fn key(parent: &str, name: &str, size: u64, mtime: u64) -> String {
+        format!("{parent}|{name}|{size}|{mtime}")
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        let now = unix_now();
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = g.get(key).cloned();
+        match hit {
+            Some(e) if now.saturating_sub(e.created_unix) < SESSION_TTL_SECS => Some(e.url),
+            Some(_) => {
+                g.remove(key);
+                self.save_locked(&g);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub fn put(&self, key: String, url: String) {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(key, SessionEntry { url, created_unix: unix_now() });
+        self.save_locked(&g);
+    }
+
+    pub fn remove(&self, key: &str) {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if g.remove(key).is_some() {
+            self.save_locked(&g);
+        }
+    }
+
+    fn save_locked(&self, map: &HashMap<String, SessionEntry>) {
+        if let Some(p) = self.path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(map) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                use windows::core::HSTRING;
+                use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+                let ok = unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(self.path.as_os_str()), MOVEFILE_REPLACE_EXISTING) };
+                if ok.is_err() {
+                    let _ = std::fs::remove_file(&self.path);
+                    let _ = std::fs::rename(&tmp, &self.path);
+                }
+            }
+        }
+    }
+}
+
+fn shared_journal() -> &'static Arc<ResumableJournal> {
+    static J: OnceLock<Arc<ResumableJournal>> = OnceLock::new();
+    J.get_or_init(|| Arc::new(ResumableJournal::open(crate::config::data_dir().join("backup").join("resumable_sessions.json"))))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
 
 pub struct Drive {
     http: Http,
@@ -25,6 +118,8 @@ pub struct Drive {
     pub chunk: AtomicU64,
     /// Threads simultâneas do motor (para limitar o pedaço e não bater nos 300 s do WinHTTP).
     pub threads: AtomicUsize,
+    journal: Arc<ResumableJournal>,
+    resumed_bytes: AtomicU64,
 }
 
 /// Pedaço seguro para caber com folga abaixo do timeout de 300 s do WinHTTP quando há limite de taxa.
@@ -85,6 +180,53 @@ pub fn rfc3339(ft: u64) -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
 }
 
+/// Converte RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) em Windows FILETIME (100 ns desde 1601).
+pub fn parse_rfc3339_to_ft(s: &str) -> Option<u64> {
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    let h: i64 = s.get(11..13)?.parse().ok()?;
+    let mi: i64 = s.get(14..16)?.parse().ok()?;
+    let se: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=60).contains(&se) {
+        return None;
+    }
+    let mut ms = 0u64;
+    if let Some(rest) = s.get(19..).and_then(|r| r.strip_prefix('.')) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
+        if !digits.is_empty() {
+            let v: u64 = digits.parse().unwrap_or(0);
+            ms = match digits.len() {
+                1 => v * 100,
+                2 => v * 10,
+                _ => v,
+            };
+        }
+    }
+    let days = crate::sys::copylist::days_from_civil(y, mo, d);
+    let unix = days * 86_400 + h * 3600 + mi * 60 + se;
+    if unix < 0 {
+        return None;
+    }
+    Some((unix as u64 + 11_644_473_600) * 10_000_000 + ms * 10_000)
+}
+
+/// Aplica um Windows FILETIME (`ft`) como `LastWriteTime` em `path` com precisão de 100 ns.
+pub fn set_file_mtime(path: &Path, ft: u64) -> bool {
+    if ft == 0 {
+        return false;
+    }
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::Storage::FileSystem::SetFileTime;
+    let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) else { return false };
+    let wft = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+    unsafe { SetFileTime(HANDLE(f.as_raw_handle()), None, None, Some(&wft)).is_ok() }
+}
+
 /// Texto dentro de aspas simples numa consulta `q` do Drive.
 fn quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
@@ -92,11 +234,23 @@ fn quote(s: &str) -> String {
 
 impl Drive {
     pub fn new(chunk: u64) -> Option<Drive> {
-        Some(Drive { http: Http::new()?, chunk: AtomicU64::new(chunk), threads: AtomicUsize::new(super::run::DEFAULT_THREADS) })
+        Some(Drive {
+            http: Http::new()?,
+            chunk: AtomicU64::new(chunk),
+            threads: AtomicUsize::new(super::run::DEFAULT_THREADS),
+            journal: shared_journal().clone(),
+            resumed_bytes: AtomicU64::new(0),
+        })
     }
 
     pub fn with_limiter(chunk: u64, threads: usize, limiter: Arc<RateLimiter>) -> Option<Drive> {
-        Some(Drive { http: Http::with_limiter(limiter)?, chunk: AtomicU64::new(chunk), threads: AtomicUsize::new(threads.max(1)) })
+        Some(Drive {
+            http: Http::with_limiter(limiter)?,
+            chunk: AtomicU64::new(chunk),
+            threads: AtomicUsize::new(threads.max(1)),
+            journal: shared_journal().clone(),
+            resumed_bytes: AtomicU64::new(0),
+        })
     }
 
     pub fn http(&self) -> &Http {
@@ -306,14 +460,63 @@ impl Drive {
         Err(last)
     }
 
-    /// Envio resumível. Depois de uma falha, pergunta ao Drive até onde chegou (`bytes */total`) e segue dali.
+    /// Envio resumível com diário persistente: se houver sessão anterior salva para `(parent, name, size, mtime)`,
+    /// consulta `Content-Range: bytes */total` (`308 Range`) e retoma exatamente da fronteira de 256 KiB.
     fn resumable(&self, up: &Up, ctl: &Ctl) -> Result<(Remote, [u8; 32]), String> {
         let mut src = Source::open(up.path, up.size).map_err(|e| e.to_string())?;
-        let mut url = self.session(up)?;
-        let (mut pos, mut fails, mut restarts) = (0u64, 0u32, 0u32);
-        let mut net = String::new();
-        // Quanto deste envio já foi contado no progresso.
+        let jkey = ResumableJournal::key(up.parent, up.name, up.size, up.mtime);
+        let (mut url, mut pos) = (String::new(), 0u64);
         let mut counted = 0u64;
+
+        if let Some(saved_url) = self.journal.get(&jkey) {
+            for attempt in 0..2 {
+                let h = format!("{}Content-Range: bytes */{}\r\n", self.auth()?, up.size);
+                match self.http.call("PUT", &saved_url, &h, &[]) {
+                    Ok(r) if r.status == 200 || r.status == 201 => {
+                        src.advance_hash(up.size).map_err(|e| e.to_string())?;
+                        let sha = src.finish().ok_or(CHANGED)?;
+                        self.journal.remove(&jkey);
+                        self.resumed_bytes.fetch_add(up.size, Relaxed);
+                        (ctl.sent)(up.size as i64);
+                        return Ok((remote(&r.json()), sha));
+                    }
+                    Ok(r) if r.status == 308 => {
+                        let server_pos = range_end(&r);
+                        let aligned = (server_pos / RESUME_QUANTUM) * RESUME_QUANTUM;
+                        if aligned > 0 && aligned < up.size {
+                            src.advance_hash(aligned).map_err(|e| e.to_string())?;
+                            self.resumed_bytes.fetch_add(aligned, Relaxed);
+                            (ctl.sent)(aligned as i64);
+                            counted = aligned;
+                            pos = aligned;
+                        }
+                        url = saved_url;
+                        break;
+                    }
+                    Ok(r) if r.status == 401 && attempt == 0 => {
+                        oauth::forget();
+                        continue;
+                    }
+                    Ok(r) if r.status == 404 || r.status == 410 => {
+                        self.journal.remove(&jkey);
+                        break;
+                    }
+                    Ok(r) if again(&r) => break,
+                    Ok(_) => {
+                        self.journal.remove(&jkey);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if url.is_empty() {
+            url = self.session(up)?;
+            self.journal.put(jkey.clone(), url.clone());
+        }
+
+        let (mut fails, mut restarts) = (0u32, 0u32);
+        let mut net = String::new();
         loop {
             // O que o Drive não guardou sai do progresso e vai de novo.
             if counted > pos {
@@ -341,6 +544,7 @@ impl Drive {
             let r = match res {
                 Ok(r) if r.status == 200 || r.status == 201 => {
                     let sha = src.finish().ok_or(CHANGED)?;
+                    self.journal.remove(&jkey);
                     return Ok((remote(&r.json()), sha));
                 }
                 Ok(r) if r.status == 308 => {
@@ -349,12 +553,14 @@ impl Drive {
                     continue;
                 }
                 Ok(r) if r.status == 404 || r.status == 410 => {
-                    // Sessão vencida: começa de novo.
+                    // Sessão vencida: limpa e começa de novo.
+                    self.journal.remove(&jkey);
                     restarts += 1;
                     if restarts > 3 {
                         return Err(reason(&r));
                     }
                     url = self.session(up)?;
+                    self.journal.put(jkey.clone(), url.clone());
                     pos = 0;
                     continue;
                 }
@@ -363,7 +569,14 @@ impl Drive {
                     Some(r)
                 }
                 Ok(r) if again(&r) => Some(r),
-                Ok(r) => return Err(reason(&r)),
+                Ok(r) => {
+                    // Em limite diário (750 GB), mantém a sessão no diário para retomar depois!
+                    let why = reason(&r);
+                    if !why.contains("750 GB") {
+                        self.journal.remove(&jkey);
+                    }
+                    return Err(why);
+                }
                 Err(e) if e.starts_with("leitura") => return Err(e),
                 Err(e) => {
                     net = e;
@@ -380,12 +593,104 @@ impl Drive {
             match self.http.call("PUT", &url, &h, &[]) {
                 Ok(r) if r.status == 200 || r.status == 201 => {
                     let sha = src.finish().ok_or(CHANGED)?;
+                    self.journal.remove(&jkey);
                     return Ok((remote(&r.json()), sha));
                 }
                 Ok(r) if r.status == 308 => pos = range_end(&r),
                 _ => {}
             }
         }
+    }
+
+    /// Baixa um intervalo de bytes (`start..=end_inclusive`) via HTTP `Range` (usado pelo streaming `cfapi`).
+    pub fn download_range(&self, id: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>, String> {
+        let url = format!("{API}/{id}?alt=media");
+        let mut last = String::new();
+        for n in 0..TRIES {
+            let h = format!("{}Range: bytes={start}-{end_inclusive}\r\n", self.auth()?);
+            match self.http.call("GET", &url, &h, &[]) {
+                Ok(r) if r.status == 206 || r.status == 200 => return Ok(r.body),
+                Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
+                Ok(r) if again(&r) => {
+                    last = reason(&r);
+                    backoff(n);
+                }
+                Ok(r) => return Err(reason(&r)),
+                Err(e) => {
+                    last = e;
+                    backoff(n);
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Envia até 50 pedidos `PATCH /drive/v3/files/{id}` (`trashed: true`) em um único HTTP `multipart/mixed`.
+    fn batch_trash_chunk(&self, ids: &[String]) -> Vec<Result<(), String>> {
+        if ids.len() <= 1 {
+            return ids.iter().map(|id| self.trash(id)).collect();
+        }
+        let b = format!("prisma_batch_{}", super::index::hex(&oauth::random::<10>()));
+        let mut payload = Vec::with_capacity(ids.len() * 192);
+        for (i, id) in ids.iter().enumerate() {
+            let part = format!(
+                "--{b}\r\nContent-Type: application/http\r\nContent-ID: <item-{i}>\r\n\r\nPATCH /drive/v3/files/{id}?fields=id HTTP/1.1\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{{\"trashed\":true}}\r\n"
+            );
+            payload.extend_from_slice(part.as_bytes());
+        }
+        payload.extend_from_slice(format!("--{b}--\r\n").as_bytes());
+        let ctype = format!("multipart/mixed; boundary={b}");
+        let reply = match self.call("POST", BATCH, &ctype, &payload) {
+            Ok(r) if r.status / 100 == 2 => r,
+            _ => return ids.iter().map(|id| self.trash(id)).collect(),
+        };
+        let Some(resp_boundary) = extract_boundary(reply.header("Content-Type").unwrap_or_default()) else {
+            return ids.iter().map(|id| self.trash(id)).collect();
+        };
+        let parsed = parse_batch_response(&reply.body, &resp_boundary, ids.len());
+        let mut results = Vec::with_capacity(ids.len());
+        for (idx, status_opt) in parsed.into_iter().enumerate() {
+            match status_opt {
+                Some(st) if (200..300).contains(&st) || st == 404 => results.push(Ok(())),
+                // Sub-item ausente, 429 ou 5xx: fallback automático individual para este item.
+                _ => results.push(self.trash(&ids[idx])),
+            }
+        }
+        results
+    }
+
+    /// Baixa uma URL `alt=media` para `<dest>.part` e troca no fim.
+    fn download_url(&self, url: &str, dest: &Path) -> Result<(), String> {
+        let part = dest.with_extension("part");
+        let mut last = String::new();
+        for n in 0..TRIES {
+            let mut f = std::fs::File::create(&part).map_err(|e| format!("gravação: {e}"))?;
+            match self.http.fetch(url, &self.auth()?, &mut f) {
+                Ok(r) if r.status == 200 => {
+                    drop(f);
+                    return std::fs::rename(&part, dest).map_err(|e| format!("gravação: {e}"));
+                }
+                Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
+                Ok(r) if again(&r) => {
+                    last = reason(&r);
+                    backoff(n);
+                }
+                Ok(r) => {
+                    last = reason(&r);
+                    break;
+                }
+                Err(e) if e.starts_with("gravação") => {
+                    last = e;
+                    break;
+                }
+                Err(e) => {
+                    last = e;
+                    backoff(n);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&part);
+        Err(last)
     }
 
     /// Acha uma pasta pelo nome dentro de `parent`, sem criar.
@@ -399,6 +704,54 @@ impl Drive {
 /// Próximo byte a enviar, pelo `Range: bytes=0-N` da resposta 308 (sem `Range`: nada chegou).
 fn range_end(r: &Reply) -> u64 {
     r.header("Range").and_then(|v| v.rsplit('-').next()?.parse::<u64>().ok()).map_or(0, |n| n + 1)
+}
+
+fn extract_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let p = part.trim();
+        if p.len() > 9 && p[..9].eq_ignore_ascii_case("boundary=") {
+            let b = p[9..].trim().trim_matches('"');
+            if !b.is_empty() {
+                return Some(b.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extrai o código HTTP de cada sub-resposta `multipart/mixed` pelo `Content-ID: <response-item-N>`.
+fn parse_batch_response(body: &[u8], boundary: &str, count: usize) -> Vec<Option<u32>> {
+    let mut out = vec![None; count];
+    let text = String::from_utf8_lossy(body);
+    let delim = format!("--{boundary}");
+    for section in text.split(&delim).skip(1) {
+        if section.starts_with("--") {
+            break;
+        }
+        let mut idx: Option<usize> = None;
+        let mut status: Option<u32> = None;
+        for line in section.lines() {
+            let l = line.trim();
+            if idx.is_none() {
+                if let Some((k, v)) = l.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-id") {
+                        if let Some(num) = v.trim().trim_matches(|c| c == '<' || c == '>').rsplit("item-").next() {
+                            idx = num.parse::<usize>().ok();
+                        }
+                    }
+                }
+            }
+            if status.is_none() && l.starts_with("HTTP/") {
+                status = l.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
+            }
+        }
+        if let (Some(i), Some(st)) = (idx, status) {
+            if i < count {
+                out[i] = Some(st);
+            }
+        }
+    }
+    out
 }
 
 impl Provider for Drive {
@@ -454,7 +807,7 @@ impl Provider for Drive {
 
     /// Com `drive.file` só vêm os itens que o Prisma criou.
     fn changes(&self, cursor: &str) -> Result<(Vec<Change>, String), String> {
-        let fields = enc("nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,parents,trashed,mimeType,size,sha256Checksum))");
+        let fields = enc("nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,parents,trashed,mimeType,size,sha256Checksum,modifiedTime))");
         let (mut out, mut page) = (Vec::new(), cursor.to_string());
         loop {
             let v = self.get(&format!("https://www.googleapis.com/drive/v3/changes?pageToken={}&fields={fields}&pageSize=1000&spaces=drive&includeRemoved=true", enc(&page)))?;
@@ -491,36 +844,50 @@ impl Provider for Drive {
 
     /// Baixa para `<dest>.part` e troca no fim: falha no meio não deixa arquivo pela metade em `dest`.
     fn download(&self, id: &str, dest: &Path) -> Result<(), String> {
-        let part = dest.with_extension("part");
-        let mut last = String::new();
-        for n in 0..TRIES {
-            let mut f = std::fs::File::create(&part).map_err(|e| format!("gravação: {e}"))?;
-            match self.http.fetch(&format!("{API}/{id}?alt=media"), &self.auth()?, &mut f) {
-                Ok(r) if r.status == 200 => {
-                    drop(f);
-                    return std::fs::rename(&part, dest).map_err(|e| format!("gravação: {e}"));
+        self.download_url(&format!("{API}/{id}?alt=media"), dest)
+    }
+
+    fn batch_trash(&self, ids: &[String]) -> Vec<Result<(), String>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(BATCH_MAX) {
+            out.extend(self.batch_trash_chunk(chunk));
+        }
+        out
+    }
+
+    fn list_revisions(&self, id: &str) -> Result<Vec<Revision>, String> {
+        let fields = enc("nextPageToken,revisions(id,modifiedTime,size,sha256Checksum,keepForever)");
+        let mut out = Vec::new();
+        let mut page = String::new();
+        loop {
+            let v = self.get(&format!("{API}/{id}/revisions?fields={fields}&pageSize=1000{page}"))?;
+            for r in v.get("revisions").and_then(|a| a.as_array()).into_iter().flatten() {
+                let s = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                let rid = s("id");
+                if rid.is_empty() {
+                    continue;
                 }
-                Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
-                Ok(r) if again(&r) => {
-                    last = reason(&r);
-                    backoff(n);
-                }
-                Ok(r) => {
-                    last = reason(&r);
-                    break;
-                }
-                Err(e) if e.starts_with("gravação") => {
-                    last = e;
-                    break;
-                }
-                Err(e) => {
-                    last = e;
-                    backoff(n);
-                }
+                out.push(Revision {
+                    id: rid,
+                    modified: s("modifiedTime"),
+                    size: s("size").parse().unwrap_or(0),
+                    sha256: s("sha256Checksum").to_ascii_lowercase(),
+                    keep_forever: r.get("keepForever").and_then(|b| b.as_bool()).unwrap_or(false),
+                });
+            }
+            match v.get("nextPageToken").and_then(|t| t.as_str()) {
+                Some(t) => page = format!("&pageToken={}", enc(t)),
+                None => return Ok(out),
             }
         }
-        let _ = std::fs::remove_file(&part);
-        Err(last)
+    }
+
+    fn download_revision(&self, id: &str, rev_id: &str, dest: &Path) -> Result<(), String> {
+        self.download_url(&format!("{API}/{id}/revisions/{rev_id}?alt=media"), dest)
+    }
+
+    fn take_resumed_bytes(&self) -> u64 {
+        self.resumed_bytes.swap(0, Relaxed)
     }
 }
 
@@ -552,5 +919,35 @@ mod tests {
         assert_eq!(effective_chunk_for(32 << 20, 100, 16), 256 << 10);
         // Com banda sobrando (50 MiB/s), mantém 64 MiB.
         assert_eq!(effective_chunk_for(64 << 20, 50 << 20, 6), 64 << 20);
+    }
+
+    #[test]
+    fn rfc3339_roundtrip_e_resumable_journal_e_batch_parse() {
+        let unix = 1_704_164_645u64;
+        let ft = (unix + 11_644_473_600) * 10_000_000 + 6_780_000;
+        let s = rfc3339(ft);
+        assert_eq!(parse_rfc3339_to_ft(&s), Some(ft));
+        assert_eq!(parse_rfc3339_to_ft("invalido"), None);
+
+        // Persistência e limpeza do diário resumível.
+        let dir = std::env::temp_dir().join(format!("prisma-gdrive-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let jpath = dir.join("resumable_sessions.json");
+        let j1 = ResumableJournal::open(jpath.clone());
+        let k = ResumableJournal::key("parent1", "grande.mkv", 10_000_000_000, 999);
+        j1.put(k.clone(), "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc".into());
+        let j2 = ResumableJournal::open(jpath.clone());
+        assert_eq!(j2.get(&k).as_deref(), Some("https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"));
+        j2.remove(&k);
+        let j3 = ResumableJournal::open(jpath);
+        assert_eq!(j3.get(&k), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Parse da resposta `multipart/mixed` de lote.
+        let ct = "multipart/mixed; boundary=batch_xyz123";
+        let b = extract_boundary(ct).unwrap();
+        assert_eq!(b, "batch_xyz123");
+        let body = b"--batch_xyz123\r\nContent-Type: application/http\r\nContent-ID: <response-item-0>\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{\"id\":\"1\"}\r\n--batch_xyz123\r\nContent-Type: application/http\r\nContent-ID: <response-item-1>\r\n\r\nHTTP/1.1 404 Not Found\r\n\r\n{}\r\n--batch_xyz123\r\nContent-Type: application/http\r\nContent-ID: <response-item-2>\r\n\r\nHTTP/1.1 503 Service Unavailable\r\n\r\n{}\r\n--batch_xyz123--\r\n";
+        assert_eq!(parse_batch_response(body, &b, 3), vec![Some(200), Some(404), Some(503)]);
     }
 }

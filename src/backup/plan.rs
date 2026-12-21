@@ -91,13 +91,14 @@ pub struct Move {
     pub from: Vec<String>,
 }
 
-/// Um download: `sha` é o que o Drive tem (confere no fim).
+/// Um download: `sha` é o que o Drive tem (confere no fim); `rmtime` é o FILETIME do Drive (0 = desconhecido).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Get {
     pub rel: String,
     pub size: u64,
     pub id: String,
     pub sha: String,
+    pub rmtime: u64,
 }
 
 #[derive(Debug, Default)]
@@ -149,15 +150,22 @@ pub fn over_limit(n: usize, total: usize, files: u32, pct: u8) -> bool {
     n > 0 && ((files > 0 && n > files as usize) || (pct > 0 && n * 100 > total * pct as usize))
 }
 
-/// `*` e `?`, sem diferença de maiúsculas.
+/// `*` e `?`, sem diferença de maiúsculas, com zero alocações no heap (caminho rápido ASCII + fallback UTF-8).
 pub fn glob(p: &str, s: &str) -> bool {
-    let (p, s): (Vec<char>, Vec<char>) = (p.to_lowercase().chars().collect(), s.to_lowercase().chars().collect());
-    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    if p.is_ascii() && s.is_ascii() {
+        return glob_ascii(p.as_bytes(), s.as_bytes());
+    }
+    glob_utf8(p, s)
+}
+
+#[inline]
+fn glob_ascii(p: &[u8], s: &[u8]) -> bool {
+    let (mut i, mut j, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
     while j < s.len() {
-        if i < p.len() && (p[i] == '?' || p[i] == s[j]) {
+        if i < p.len() && (p[i] == b'?' || p[i].to_ascii_lowercase() == s[j].to_ascii_lowercase()) {
             i += 1;
             j += 1;
-        } else if i < p.len() && p[i] == '*' {
+        } else if i < p.len() && p[i] == b'*' {
             star = Some(i);
             mark = j;
             i += 1;
@@ -169,13 +177,60 @@ pub fn glob(p: &str, s: &str) -> bool {
             return false;
         }
     }
-    p[i..].iter().all(|&c| c == '*')
+    p[i..].iter().all(|&b| b == b'*')
 }
 
-/// `rel` é `dir` ou fica dentro dele (caminhos relativos com `\`, sem diferença de maiúsculas).
+#[inline]
+fn char_eq_fold(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+fn glob_utf8(p: &str, s: &str) -> bool {
+    let (mut pi, mut si, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
+    while si < s.len() {
+        let sc = s[si..].chars().next().unwrap();
+        let pc_opt = p[pi..].chars().next();
+        if let Some(pc) = pc_opt {
+            if pc == '?' || (pc != '*' && char_eq_fold(pc, sc)) {
+                pi += pc.len_utf8();
+                si += sc.len_utf8();
+                continue;
+            }
+            if pc == '*' {
+                star = Some(pi);
+                mark = si;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some(st) = star {
+            pi = st + 1;
+            let mc = s[mark..].chars().next().unwrap();
+            mark += mc.len_utf8();
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].bytes().all(|b| b == b'*')
+}
+
+/// `rel` é `dir` ou fica dentro dele (caminhos relativos com `\`, sem diferença de maiúsculas, zero alocações).
 pub fn inside(rel: &str, dir: &str) -> bool {
-    let (rel, dir) = (rel.to_lowercase(), dir.to_lowercase());
-    rel == dir || rel.starts_with(&format!("{dir}\\"))
+    if rel.is_ascii() && dir.is_ascii() {
+        let (rb, db) = (rel.as_bytes(), dir.as_bytes());
+        return rb.len() >= db.len()
+            && rb[..db.len()].eq_ignore_ascii_case(db)
+            && (rb.len() == db.len() || rb[db.len()] == b'\\');
+    }
+    let mut rc = rel.chars();
+    for dc in dir.chars() {
+        match rc.next() {
+            Some(c) if char_eq_fold(c, dc) => {}
+            _ => return false,
+        }
+    }
+    matches!(rc.next(), None | Some('\\'))
 }
 
 /// `dir\name` (só `name` na raiz).
@@ -183,13 +238,76 @@ pub fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.into() } else { format!("{dir}\\{name}") }
 }
 
+/// Filtro pré-compilado de exclusões separando prefixos ancorados (`\Sub\Pasta`), nomes exatos e curingas.
+#[derive(Clone, Debug, Default)]
+pub struct ExclusionMatcher {
+    anchored: Vec<String>,
+    exact_ascii: Vec<String>,
+    globs: Vec<String>,
+}
+
+impl ExclusionMatcher {
+    pub fn new(excl: &[String]) -> Self {
+        let mut anchored = Vec::new();
+        let mut exact_ascii = Vec::new();
+        let mut globs = Vec::new();
+        for p in excl {
+            if let Some(a) = p.strip_prefix('\\').map(|a| a.trim_end_matches('\\')) {
+                if !a.is_empty() {
+                    anchored.push(a.to_string());
+                }
+            } else if p.is_ascii() && !p.contains(['*', '?']) {
+                exact_ascii.push(p.clone());
+            } else {
+                globs.push(p.clone());
+            }
+        }
+        Self { anchored, exact_ascii, globs }
+    }
+
+    pub fn is_excluded(&self, rel: &str) -> bool {
+        if self.anchored.iter().any(|a| inside(rel, a)) {
+            return true;
+        }
+        if self.exact_ascii.is_empty() && self.globs.is_empty() {
+            return false;
+        }
+        for part in rel.split('\\') {
+            if self.exact_ascii.iter().any(|e| part.eq_ignore_ascii_case(e)) {
+                return true;
+            }
+            if self.globs.iter().any(|g| glob(g, part)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Entrada que começa com `\`: caminho ancorado na raiz da pasta (a árvore de seleção), tira o item e tudo
 /// abaixo. As outras são padrão de nome para qualquer parte do caminho: `node_modules` tira a pasta inteira.
 pub fn excluded(rel: &str, excl: &[String]) -> bool {
-    excl.iter().any(|p| match p.strip_prefix('\\').map(|a| a.trim_end_matches('\\')) {
-        Some(a) => !a.is_empty() && inside(rel, a),
-        None => rel.split('\\').any(|part| glob(p, part)),
-    })
+    let mut has_segment_rule = false;
+    for p in excl {
+        if let Some(a) = p.strip_prefix('\\').map(|a| a.trim_end_matches('\\')) {
+            if !a.is_empty() && inside(rel, a) {
+                return true;
+            }
+        } else {
+            has_segment_rule = true;
+        }
+    }
+    if !has_segment_rule {
+        return false;
+    }
+    for part in rel.split('\\') {
+        for p in excl {
+            if !p.starts_with('\\') && glob(p, part) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Marcadores de projeto encontrados numa pasta para decidir se pastas ambíguas (`target`, `build`, `dist`,
@@ -325,9 +443,10 @@ pub fn plan(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]) -
 
 pub fn plan_ex(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String], extra_skip: &dyn Fn(&str) -> bool) -> Plan {
     let mut p = Plan::default();
-    let known: Vec<(&String, &super::index::Entry)> = ix.files.iter().filter(|(r, _)| !excluded(r, excl) && !extra_skip(r)).collect();
+    let matcher = ExclusionMatcher::new(excl);
+    let known: Vec<(&String, &super::index::Entry)> = ix.files.iter().filter(|(r, _)| !matcher.is_excluded(r) && !extra_skip(r)).collect();
     let missing = disk.is_none();
-    let disk: Vec<&Local> = disk.map(|d| d.iter().filter(|l| !excluded(&l.rel, excl) && !extra_skip(&l.rel)).collect()).unwrap_or_default();
+    let disk: Vec<&Local> = disk.map(|d| d.iter().filter(|l| !matcher.is_excluded(&l.rel) && !extra_skip(&l.rel)).collect()).unwrap_or_default();
     let count = known.len();
     p.absent = missing || disk.is_empty() && count >= MANY;
     if p.absent {
@@ -367,7 +486,7 @@ pub fn plan_ex(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]
                     }
                 } else if !e.rsha.is_empty() {
                     if same && rules.download {
-                        p.gets.push(Get { rel: l.rel.clone(), size: e.rsize, id: e.id.clone(), sha: e.rsha.clone() });
+                        p.gets.push(Get { rel: l.rel.clone(), size: e.rsize, id: e.id.clone(), sha: e.rsha.clone(), rmtime: e.rmtime });
                     } else if !same && rules.changed && rules.new {
                         // O do PC sobe como novo depois do conflito: sem `new` ficaria só a cópia.
                         p.conflicts.push(l.rel.clone());
@@ -395,7 +514,7 @@ pub fn plan_ex(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]
         } else if rules.download {
             // Mudou no Drive, veio de outro PC, ou apagou no PC sem `del_remote`: volta do Drive.
             let (size, sha) = if e.rsha.is_empty() { (e.size, &e.sha) } else { (e.rsize, &e.rsha) };
-            p.gets.push(Get { rel: r.clone(), size, id: e.id.clone(), sha: sha.clone() });
+            p.gets.push(Get { rel: r.clone(), size, id: e.id.clone(), sha: sha.clone(), rmtime: e.rmtime });
         } else {
             status = Status::RemoteOnly;
         }
@@ -636,5 +755,37 @@ mod tests {
         assert_eq!(Rules::default().text(), "11000");
         assert_eq!(Rules::parse("10101"), Rules { new: true, changed: false, del_remote: true, del_local: false, download: true });
         assert_eq!(Rules::parse("1"), Rules { new: true, ..NONE });
+    }
+
+    #[test]
+    fn zero_alloc_glob_inside_e_matcher_unicode() {
+        // Unicode com acentos e letras maiúsculas/minúsculas.
+        assert!(glob("relat?rio_*.pdf", "RELATÓRIO_2026.PDF"));
+        assert!(glob("*ação*", "CORAÇÃO.txt"));
+        assert!(!glob("ção", "cação"));
+        assert!(glob("***", ""));
+        assert!(glob("a*b*c", "axxxbyyyc"));
+        assert!(!glob("a*b*c", "axxxbyyy"));
+        assert!(inside("Ação\\Sub\\x.txt", "ação"));
+        assert!(inside("Ação", "ação"));
+        assert!(!inside("Ações\\x.txt", "ação"));
+
+        let excl = vec!["Thumbs.db".into(), "*.tmp".into(), "\\Vídeos\\Rascunho".into(), "*ção*".into()];
+        let m = ExclusionMatcher::new(&excl);
+        for path in [
+            "Thumbs.db",
+            "sub\\THUMBS.DB",
+            "x\\a.TMP",
+            "vídeos\\rascunho\\clip.mp4",
+            "Vídeos\\Final\\clip.mp4",
+            "docs\\apresentação.pptx",
+            "docs\\ok.txt",
+        ] {
+            assert_eq!(m.is_excluded(path), excluded(path, &excl), "divergência em {path}");
+        }
+        assert!(m.is_excluded("vídeos\\rascunho\\clip.mp4"));
+        assert!(!m.is_excluded("Vídeos\\Final\\clip.mp4"));
+        assert!(m.is_excluded("docs\\apresentação.pptx"));
+        assert!(!m.is_excluded("docs\\ok.txt"));
     }
 }

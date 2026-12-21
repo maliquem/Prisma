@@ -1,6 +1,8 @@
 //! Varredura da pasta (tamanho e data, sem abrir arquivo) e vigia de mudanças, sem administrador.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 
 use windows::core::HSTRING;
 use windows::Win32::Foundation::*;
@@ -148,6 +150,127 @@ pub fn scan_ex_opts(root: &Path, ignore_build: bool, skip: &dyn Fn(&str) -> bool
         }
     }
     Some(Scan { files: out, skipped })
+}
+
+/// Varredura paralela limitada a 4 workers (fila compartilhada entre subárvores), mantendo
+/// saída determinística (ordenada por `rel`) e contagens de `Skipped` idênticas a `scan_ex_opts`.
+pub fn scan_parallel(root: &Path, ignore_build: bool, skip: &(dyn Fn(&str) -> bool + Sync)) -> Option<Scan> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut root_skipped = Skipped::default();
+    let (entries, markers) = read_dir_entries(root, "", ignore_build, &mut root_skipped)?;
+    let mut root_files = Vec::new();
+    let mut subdirs = VecDeque::new();
+    for e in entries {
+        let rel = e.name.clone();
+        let build = ignore_build
+            && if e.is_dir {
+                super::plan::is_build_dir_name(&e.name) || super::plan::is_context_build_dir(&e.name, markers)
+            } else {
+                super::plan::is_build_file_name(&e.name)
+            };
+        if build || skip(&rel) {
+            root_skipped.excluded += 1;
+        } else if e.is_dir {
+            subdirs.push_back(rel);
+        } else {
+            root_files.push(Local { rel, size: e.size, mtime: e.mtime });
+        }
+    }
+    if subdirs.len() <= 1 {
+        let mut stack: Vec<String> = subdirs.into_iter().collect();
+        while let Some(dir) = stack.pop() {
+            let Some((entries, markers)) = read_dir_entries(root, &dir, ignore_build, &mut root_skipped) else {
+                root_skipped.inaccessible += 1;
+                continue;
+            };
+            for e in entries {
+                let rel = format!("{dir}\\{}", e.name);
+                let build = ignore_build
+                    && if e.is_dir {
+                        super::plan::is_build_dir_name(&e.name) || super::plan::is_context_build_dir(&e.name, markers)
+                    } else {
+                        super::plan::is_build_file_name(&e.name)
+                    };
+                if build || skip(&rel) {
+                    root_skipped.excluded += 1;
+                } else if e.is_dir {
+                    stack.push(rel);
+                } else {
+                    root_files.push(Local { rel, size: e.size, mtime: e.mtime });
+                }
+            }
+        }
+        root_files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        return Some(Scan { files: root_files, skipped: root_skipped });
+    }
+
+    let workers = subdirs.len().min(4);
+    let state = (Mutex::new((subdirs, 0usize)), Condvar::new());
+    let merged: Mutex<(Vec<Local>, Skipped)> = Mutex::new((root_files, root_skipped));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut local_files = Vec::new();
+                let mut local_skipped = Skipped::default();
+                loop {
+                    let dir = {
+                        let mut g = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(d) = g.0.pop_front() {
+                                g.1 += 1;
+                                break Some(d);
+                            }
+                            if g.1 == 0 {
+                                break None;
+                            }
+                            g = state.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(dir) = dir else { break };
+                    let mut discovered = Vec::new();
+                    match read_dir_entries(root, &dir, ignore_build, &mut local_skipped) {
+                        None => local_skipped.inaccessible += 1,
+                        Some((entries, markers)) => {
+                            for e in entries {
+                                let rel = format!("{dir}\\{}", e.name);
+                                let build = ignore_build
+                                    && if e.is_dir {
+                                        super::plan::is_build_dir_name(&e.name) || super::plan::is_context_build_dir(&e.name, markers)
+                                    } else {
+                                        super::plan::is_build_file_name(&e.name)
+                                    };
+                                if build || skip(&rel) {
+                                    local_skipped.excluded += 1;
+                                } else if e.is_dir {
+                                    discovered.push(rel);
+                                } else {
+                                    local_files.push(Local { rel, size: e.size, mtime: e.mtime });
+                                }
+                            }
+                        }
+                    }
+                    let mut g = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    g.1 = g.1.saturating_sub(1);
+                    let pushed = !discovered.is_empty();
+                    g.0.extend(discovered);
+                    if pushed || (g.0.is_empty() && g.1 == 0) {
+                        state.1.notify_all();
+                    }
+                }
+                let mut m = merged.lock().unwrap_or_else(|e| e.into_inner());
+                m.0.extend(local_files);
+                m.1.links += local_skipped.links;
+                m.1.online += local_skipped.online;
+                m.1.excluded += local_skipped.excluded;
+                m.1.inaccessible += local_skipped.inaccessible;
+            });
+        }
+    });
+    let (mut files, skipped) = merged.into_inner().unwrap_or_else(|e| e.into_inner());
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Some(Scan { files, skipped })
 }
 
 /// Cache de marcadores de projeto por diretório durante uma operação (`simulate`, `replan`, vigia),
@@ -491,5 +614,30 @@ mod tests {
         assert_eq!(scan_file(&file, "doc.txt"), Some(Scan::default()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(scan_file(&file, "doc.txt").is_none());
+    }
+
+    #[test]
+    fn varredura_paralela_identica_a_sequencial() {
+        let root = std::env::temp_dir().join(format!("prisma-backup-scan-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["a\\x", "b\\y", "c\\z", "d\\node_modules\\pkg", "e\\target"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("e\\Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.join("e\\target\\bin.exe"), "bin").unwrap();
+        std::fs::write(root.join("d\\node_modules\\pkg\\dep.js"), "dep").unwrap();
+        std::fs::write(root.join("a\\x\\1.txt"), "1").unwrap();
+        std::fs::write(root.join("a\\x\\skip.tmp"), "s").unwrap();
+        std::fs::write(root.join("b\\y\\2.txt"), "22").unwrap();
+        std::fs::write(root.join("c\\z\\3.txt"), "333").unwrap();
+        std::fs::write(root.join("root.txt"), "r").unwrap();
+
+        let skip = |rel: &str| rel.ends_with(".tmp");
+        let mut seq = scan_ex_opts(&root, true, &skip).unwrap();
+        seq.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        let par = scan_parallel(&root, true, &skip).unwrap();
+        assert_eq!(par.files, seq.files);
+        assert_eq!(par.skipped, seq.skipped);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -8,22 +8,28 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::gdrive::{Drive, SMALL};
+use super::crypto;
+use super::gdrive::{self, Drive, SMALL};
 use super::http::RateLimiter;
-use super::index::{hex, Entry, Index};
+use super::index::{hex, shared_hash_cache, Entry, Index, WalOp};
 use super::oauth;
-use super::plan::{self, inside, join, Get, Item, Move, Plan, Send, Sim};
+use super::plan::{self, inside, join, ExclusionMatcher, Get, Item, Move, Plan, Send, Sim};
 use super::provider::{Change, Ctl, Provider, Remote, Source, Up, CHANGED};
 use super::scan::{self, Local, Skipped};
 use super::schedule::Schedule;
+use super::snapshots;
 use super::Folder;
 use crate::sys::copylist;
 
 pub const DEFAULT_THREADS: usize = 6;
 pub const DEFAULT_CHUNK: u64 = 32 << 20;
 const QUANTUM: u64 = 256 << 10;
+/// Limiar da fila de faixa rápida (Dual-Lane): arquivos `< 1 MiB` não esperam envios gigantes.
+const FAST_LANE_MAX: u64 = 1 << 20;
+/// Tamanho máximo de lote para `batch_trash` no Drive v3.
+const TRASH_BATCH: usize = 50;
 /// Espera depois da última mudança acusada pela vigia.
 const SETTLE: Duration = Duration::from_secs(10);
 /// Vezes que um arquivo que muda durante o envio volta para a fila.
@@ -87,8 +93,22 @@ pub struct Summary {
     pub trashed_drive: u64,
     pub trashed_pc: u64,
     pub held: u64,
+    /// Bytes reaproveitados de sessões resumíveis persistentes (sem reenviar do byte 0).
+    pub resumed_bytes: u64,
     pub errors: Vec<(String, String)>,
     pub problem: Option<String>,
+}
+
+/// Resultado da auditoria de integridade no Drive sem baixar o conteúdo dos arquivos.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditReport {
+    pub folder_id: u32,
+    pub total_indexed: usize,
+    pub verified: usize,
+    pub missing: Vec<String>,
+    pub mismatched: Vec<String>,
+    pub unhashed_remote: usize,
+    pub error: Option<String>,
 }
 
 #[derive(Default)]
@@ -125,12 +145,14 @@ fn split(rel: &str) -> (&str, &str) {
 }
 
 /// Renomeados de verdade entre os candidatos do plano: o hash do novo bate com o de um que sumiu do PC.
+/// Usa o cache persistente `(caminho, tamanho, mtime) -> sha256` para não re-hashear arquivos grandes inalterados.
 /// (renomeado, de onde veio, sha256).
 fn matched(ix: &Index, f: &Folder, moves: &[Move]) -> Vec<(Move, String, String)> {
     let mut used = HashSet::new();
     let mut out = Vec::new();
+    let cache = shared_hash_cache();
     for m in moves {
-        let Ok(h) = Source::hash(&f.local_path(&m.rel), m.size) else { continue };
+        let Ok(h) = cache.hash_cached(&f.local_path(&m.rel), m.size, m.mtime) else { continue };
         let h = hex(&h);
         if let Some(from) = m.from.iter().find(|f| !used.contains(*f) && ix.files.get(*f).is_some_and(|e| e.sha == h)) {
             used.insert(from.clone());
@@ -190,6 +212,7 @@ pub struct Engine {
     last: Mutex<Option<SystemTime>>,
     samples: Mutex<VecDeque<(Instant, i64)>>,
     stats: Mutex<Summary>,
+    last_summary: Mutex<Option<Summary>>,
     wake: Mutex<Wake>,
     pub cv: Condvar,
     watched: Mutex<HashSet<u32>>,
@@ -219,9 +242,10 @@ struct Work {
     ix: Mutex<Index>,
     disk: Option<Vec<Local>>,
     skipped: Skipped,
-    /// Uma pasta criada no Drive por vez: duas threads não criam a mesma.
-    mk: Mutex<()>,
-    saved: Mutex<Instant>,
+    /// Deduplicação em voo por caminho de subpasta: threads em caminhos diferentes criam pastas em paralelo.
+    dir_flight: (Mutex<HashSet<String>>, Condvar),
+    /// Serializa appends no `.idx.wal` e compactação no `.idx` desta pasta.
+    wal_lock: Mutex<()>,
 }
 
 impl Engine {
@@ -252,6 +276,7 @@ impl Engine {
             last: Mutex::default(),
             samples: Mutex::default(),
             stats: Mutex::default(),
+            last_summary: Mutex::default(),
             wake: Mutex::default(),
             cv: Condvar::new(),
             watched: Mutex::default(),
@@ -266,6 +291,95 @@ impl Engine {
             view_gen: AtomicU64::new(0),
             round_gen: AtomicU64::new(0),
         }
+    }
+
+    pub fn last_summary(&self) -> Option<Summary> {
+        self.last_summary.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Auditoria zero-download: pagina metadados + `sha256Checksum` no Drive e cruza com o índice local.
+    pub fn audit_integrity_with(&self, pv: &dyn Provider, id: u32) -> AuditReport {
+        let Some(f) = self.folders.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.id == id).cloned() else {
+            return AuditReport { folder_id: id, error: Some("pasta não encontrada".into()), ..Default::default() };
+        };
+        let ix = Index::load(&self.idx_path(id));
+        let root_id = if let Some(rid) = ix.dirs.get("").cloned() {
+            rid
+        } else {
+            let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+            let base = match pv.mkdir(pv.root(), &self.top).and_then(|t| pv.mkdir(&t, &pc)) {
+                Ok(b) => b,
+                Err(e) => return AuditReport { folder_id: id, error: Some(e), ..Default::default() },
+            };
+            if f.is_file {
+                base
+            } else {
+                match pv.list(&base) {
+                    Ok(kids) => match kids.into_iter().find(|r| r.dir && r.name == f.name) {
+                        Some(r) => r.id,
+                        None => return AuditReport { folder_id: id, error: Some("pasta ainda não existe no Drive".into()), ..Default::default() },
+                    },
+                    Err(e) => return AuditReport { folder_id: id, error: Some(e), ..Default::default() },
+                }
+            }
+        };
+
+        let mut remote_by_id: HashMap<String, Remote> = HashMap::new();
+        if f.is_file {
+            match pv.list(&root_id) {
+                Ok(kids) => {
+                    for r in kids {
+                        if !r.dir {
+                            remote_by_id.insert(r.id.clone(), r);
+                        }
+                    }
+                }
+                Err(e) => return AuditReport { folder_id: id, error: Some(e), ..Default::default() },
+            }
+        } else {
+            let mut stack = vec![root_id];
+            while let Some(did) = stack.pop() {
+                match pv.list(&did) {
+                    Ok(kids) => {
+                        for r in kids {
+                            if r.dir {
+                                stack.push(r.id);
+                            } else {
+                                remote_by_id.insert(r.id.clone(), r);
+                            }
+                        }
+                    }
+                    Err(e) => return AuditReport { folder_id: id, error: Some(e), ..Default::default() },
+                }
+            }
+        }
+
+        let mut rep = AuditReport { folder_id: id, ..Default::default() };
+        for (rel, e) in &ix.files {
+            if e.gone || e.id.is_empty() {
+                continue;
+            }
+            rep.total_indexed += 1;
+            let Some(r) = remote_by_id.get(&e.id) else {
+                rep.missing.push(rel.clone());
+                continue;
+            };
+            if !r.sha256.is_empty() && !e.sha.is_empty() {
+                if r.sha256.eq_ignore_ascii_case(&e.sha) {
+                    rep.verified += 1;
+                } else {
+                    rep.mismatched.push(rel.clone());
+                }
+            } else {
+                rep.unhashed_remote += 1;
+                if !f.encrypted && r.size != e.size {
+                    rep.mismatched.push(rel.clone());
+                } else {
+                    rep.verified += 1;
+                }
+            }
+        }
+        rep
     }
 
     /// O que espera confirmação nesta pasta (rodada parada no limite).
@@ -298,7 +412,8 @@ impl Engine {
         let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
         let build_on = !f.is_file && f.ignore_build;
         let cache = scan::BuildCache::default();
-        let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| inside(rel, o));
+        let matcher = ExclusionMatcher::new(&f.excl);
+        let skip = |rel: &str| matcher.is_excluded(rel) || own.as_deref().is_some_and(|o| inside(rel, o));
         let build_skip = |rel: &str| build_on && cache.is_build_file(&f.root, rel);
         let disk = if f.is_file {
             scan::scan_file(&f.root, &f.name).map(|s| s.files)
@@ -368,10 +483,11 @@ impl Engine {
         }
         let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
         let cache = scan::BuildCache::default();
+        let matcher = ExclusionMatcher::new(&f.excl);
         let mut views = self.views.lock().unwrap();
         if let Some(v) = views.get_mut(&id) {
             v.items.retain(|it| {
-                !plan::excluded(&it.rel, &f.excl)
+                !matcher.is_excluded(&it.rel)
                     && !own.as_deref().is_some_and(|o| inside(&it.rel, o))
                     && !(f.ignore_build && cache.is_build_file(&f.root, &it.rel))
             });
@@ -542,6 +658,7 @@ impl Engine {
                         last: last.parse().unwrap_or(0),
                         is_file,
                         ignore_build: !is_file && rest.first() != Some(&"0"),
+                        encrypted: rest.get(1) == Some(&"1"),
                     });
                 }
                 _ => {}
@@ -559,7 +676,8 @@ impl Engine {
         for f in self.folders.lock().unwrap().iter() {
             let kind = if f.is_file { "file" } else { "folder" };
             let ign = u8::from(f.ignore_build);
-            out += &format!("{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ign}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
+            let enc = u8::from(f.encrypted);
+            out += &format!("{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ign}\t{enc}\n", f.id, f.root.display(), f.name, f.rules.text(), f.sched.text(), f.last, f.excl.join("|"));
         }
         let _ = std::fs::create_dir_all(&self.dir);
         let path = self.dir.join("folders.tsv");
@@ -701,16 +819,34 @@ impl Engine {
             None if !works.is_empty() => *self.problem.lock().unwrap() = Some(if oauth::has_client() { oauth::NEED_LOGIN } else { "falta importar o cliente do Google" }.into()),
             None => {}
         }
+        let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let any_activity = {
+            let st = self.stats.lock().unwrap();
+            st.files > 0 || st.downloaded > 0 || st.moved > 0 || st.trashed_drive > 0 || st.trashed_pc > 0
+        };
         for w in &works {
             self.save(w);
             self.show(w, &self.replan(w));
+            // Grava snapshot temporal leve se houve atividade ou se a pasta ainda não tem nenhum snapshot.
+            if pv.is_some() && !self.stop.load(Relaxed) {
+                let ix = w.ix.lock().unwrap();
+                let has_files = ix.files.values().any(|e| !e.gone && !e.id.is_empty());
+                if has_files && (any_activity || snapshots::list_snapshots(&self.dir, w.f.id).is_empty()) {
+                    let _ = snapshots::save_snapshot(&self.dir, w.f.id, &w.f.name, &ix, now_unix);
+                }
+            }
         }
+        shared_hash_cache().flush();
         self.running.store(false, Relaxed);
         *self.last.lock().unwrap() = Some(SystemTime::now());
         let mut s = self.stats.lock().unwrap().clone();
+        if let Some(pv) = pv {
+            s.resumed_bytes = s.resumed_bytes.saturating_add(pv.take_resumed_bytes());
+        }
         s.secs = start.elapsed().as_secs_f64();
         s.errors = self.errors.lock().unwrap().clone();
         s.problem = self.problem.lock().unwrap().clone();
+        *self.last_summary.lock().unwrap() = Some(s.clone());
         s
     }
 
@@ -724,13 +860,14 @@ impl Engine {
         } else {
             // A pasta de dados do Prisma dentro de uma pasta do backup: o índice mudaria a cada rodada.
             let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
-            let skip = |rel: &str| plan::excluded(rel, &f.excl) || own.as_deref().is_some_and(|o| inside(rel, o));
-            match scan::scan_ex_opts(&f.root, f.ignore_build, &skip) {
+            let matcher = ExclusionMatcher::new(&f.excl);
+            let skip = |rel: &str| matcher.is_excluded(rel) || own.as_deref().is_some_and(|o| inside(rel, o));
+            match scan::scan_parallel(&f.root, f.ignore_build, &skip) {
                 Some(s) => (Some(s.files), s.skipped),
                 None => (None, Skipped::default()),
             }
         };
-        Work { f, ix: Mutex::new(ix), disk, skipped, mk: Mutex::new(()), saved: Mutex::new(Instant::now()) }
+        Work { f, ix: Mutex::new(ix), disk, skipped, dir_flight: (Mutex::default(), Condvar::new()), wal_lock: Mutex::new(()) }
     }
 
     fn replan(&self, w: &Work) -> Plan {
@@ -748,21 +885,30 @@ impl Engine {
         }
     }
 
+    fn append_wal(&self, w: &Work, op: &WalOp) {
+        if !self.folders.lock().unwrap().iter().any(|f| f.id == w.f.id) {
+            return;
+        }
+        let _g = w.wal_lock.lock().unwrap();
+        let _ = Index::append_wal(&self.idx_path(w.f.id), op);
+    }
+
     fn save(&self, w: &Work) {
         if !self.folders.lock().unwrap().iter().any(|f| f.id == w.f.id) {
             return;
         }
-        // Segura `saved` até o fim: duas threads no mesmo `.idx.new` fazem a troca falhar.
-        let mut saved = w.saved.lock().unwrap();
-        let text = w.ix.lock().unwrap().text();
-        self.write_idx(w.f.id, text);
-        *saved = Instant::now();
+        // Compacta atomicamente para `<id>.idx` e remove `<id>.idx.wal`.
+        let _g = w.wal_lock.lock().unwrap();
+        let path = self.idx_path(w.f.id);
+        let ix = w.ix.lock().unwrap();
+        if ix.compact(&path).is_err() {
+            self.error(&path.display().to_string(), "não consegui gravar o índice");
+        }
     }
 
-    fn write_idx(&self, id: u32, text: String) {
+    fn write_idx(&self, id: u32, ix: &Index) {
         let path = self.idx_path(id);
-        let tmp = path.with_extension("idx.new");
-        if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+        if ix.compact(&path).is_err() {
             self.error(&path.display().to_string(), "não consegui gravar o índice");
         }
     }
@@ -789,8 +935,11 @@ impl Engine {
             Ok(c) => c,
             Err(e) => return self.fail(&e),
         };
-        let mut queue = VecDeque::new();
+        let mut fast_queue = VecDeque::new();
+        let mut bulk_queue = VecDeque::new();
+        let mut trash_jobs: Vec<(usize, String, bool)> = Vec::new();
         let mut purged = Vec::new();
+        let mut needed_dirs: Vec<(usize, HashSet<String>)> = Vec::new();
         for (i, w) in works.iter().enumerate() {
             let fresh = !w.ix.lock().unwrap().dirs.contains_key("");
             // Sem cursor (primeira rodada da fase 2, ou cursor recusado): refaz pelo Drive o que não se sabe; as
@@ -804,7 +953,7 @@ impl Engine {
             if let Some(rels) = self.purge.lock().unwrap().get(&w.f.id).cloned() {
                 let ix = w.ix.lock().unwrap();
                 let under = |r: &str| rels.iter().any(|d| d.is_empty() || inside(r, d));
-                queue.extend(ix.files.iter().filter(|(r, e)| !e.gone && under(r)).map(|(r, _)| (i, Job::Trash { rel: r.clone(), purge: true }, 0u8)));
+                trash_jobs.extend(ix.files.iter().filter(|(r, e)| !e.gone && under(r)).map(|(r, _)| (i, r.clone(), true)));
                 drop(ix);
                 purged.push((i, rels));
             }
@@ -818,9 +967,31 @@ impl Engine {
             }
             let p = self.prepare(pv, w, p);
             self.show(w, &p);
-            queue.extend(p.sends.into_iter().map(|s| (i, Job::Up(s), 0u8)));
-            queue.extend(p.gets.into_iter().map(|g| (i, Job::Get(g), 0u8)));
-            queue.extend(p.trash_drive.into_iter().map(|rel| (i, Job::Trash { rel, purge: false }, 0u8)));
+            let mut dirs_for_w = HashSet::new();
+            for s in p.sends {
+                if !w.f.is_file {
+                    let (dir, _) = split(&s.rel);
+                    if !dir.is_empty() {
+                        dirs_for_w.insert(dir.to_string());
+                    }
+                }
+                if s.size < FAST_LANE_MAX {
+                    fast_queue.push_back((i, Job::Up(s), 0u8));
+                } else {
+                    bulk_queue.push_back((i, Job::Up(s), 0u8));
+                }
+            }
+            if !dirs_for_w.is_empty() {
+                needed_dirs.push((i, dirs_for_w));
+            }
+            for g in p.gets {
+                if g.size < FAST_LANE_MAX {
+                    fast_queue.push_back((i, Job::Get(g), 0u8));
+                } else {
+                    bulk_queue.push_back((i, Job::Get(g), 0u8));
+                }
+            }
+            trash_jobs.extend(p.trash_drive.into_iter().map(|rel| (i, rel, false)));
         }
         if self.stop.load(Relaxed) {
             return;
@@ -830,19 +1001,52 @@ impl Engine {
         if std::fs::write(self.dir.join(CURSOR), &cursor).is_err() {
             self.error(CURSOR, "não consegui gravar o cursor de mudanças");
         }
-        self.files.store(queue.len() as u64, Relaxed);
-        self.total.store(queue.iter().map(|q| q.1.size()).sum(), Relaxed);
-        let queue = Mutex::new(queue);
         let n = self.threads.load(Relaxed).clamp(1, 16);
+        // Criação paralela de subpastas por nível (sem gargalo serial por pasta).
+        for (i, dirs) in needed_dirs {
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            self.ensure_dirs_level_parallel(pv, &works[i], &dirs, n);
+        }
+
+        let total_jobs = fast_queue.len() + bulk_queue.len() + trash_jobs.len();
+        let total_bytes: u64 = fast_queue.iter().chain(&bulk_queue).map(|q| q.1.size()).sum();
+        self.files.store(total_jobs as u64, Relaxed);
+        self.total.store(total_bytes, Relaxed);
+
+        // Executa remoções no Drive em lotes `multipart/mixed` de até 50 itens.
+        if !trash_jobs.is_empty() && !self.stop.load(Relaxed) {
+            self.trash_batch(pv, works, &trash_jobs);
+        }
+
+        // Agendador Dual-Lane: reserva threads dedicadas à faixa rápida (< 1 MiB) enquanto grandes
+        // streams resumíveis saturam a banda em paralelo, com roubo de trabalho quando uma faixa esvazia.
+        struct DualQueue {
+            fast: VecDeque<(usize, Job, u8)>,
+            bulk: VecDeque<(usize, Job, u8)>,
+        }
+        let queues = Mutex::new(DualQueue { fast: fast_queue, bulk: bulk_queue });
+        let fast_workers = if n >= 2 { (n / 3).clamp(1, 4) } else { 0 };
         let works = &*works;
         std::thread::scope(|s| {
-            for _ in 0..n {
-                s.spawn(|| loop {
+            for wid in 0..n {
+                let prefer_fast = wid < fast_workers;
+                let queues = &queues;
+                s.spawn(move || loop {
                     self.hold();
                     if self.stop.load(Relaxed) {
                         return;
                     }
-                    let Some((i, job, tries)) = queue.lock().unwrap().pop_front() else { return };
+                    let next = {
+                        let mut q = queues.lock().unwrap();
+                        if prefer_fast {
+                            q.fast.pop_front().or_else(|| q.bulk.pop_front())
+                        } else {
+                            q.bulk.pop_front().or_else(|| q.fast.pop_front())
+                        }
+                    };
+                    let Some((i, job, tries)) = next else { return };
                     let again = match job {
                         Job::Up(s) => self.one(pv, &works[i], s, tries).map(Job::Up),
                         Job::Get(g) => {
@@ -855,10 +1059,12 @@ impl Engine {
                         }
                     };
                     if let Some(again) = again {
-                        queue.lock().unwrap().push_back((i, again, tries + 1));
-                    }
-                    if works[i].saved.lock().unwrap().elapsed() > Duration::from_secs(30) {
-                        self.save(&works[i]);
+                        let mut q = queues.lock().unwrap();
+                        if again.size() < FAST_LANE_MAX {
+                            q.fast.push_back((i, again, tries + 1));
+                        } else {
+                            q.bulk.push_back((i, again, tries + 1));
+                        }
                     }
                 });
             }
@@ -886,7 +1092,7 @@ impl Engine {
 
     /// Mudanças do Drive desde o cursor, em todos os índices (os de fora da rodada são gravados aqui).
     /// Devolve o cursor novo e se não havia cursor (aí nada é aplicado e as pastas da rodada refazem pelo Drive).
-    fn pull(&self, pv: &dyn Provider, works: &[Work]) -> Result<(String, bool), String> {
+    fn pull(&self, pv: &dyn Provider, works: &mut [Work]) -> Result<(String, bool), String> {
         let saved = std::fs::read_to_string(self.dir.join(CURSOR)).unwrap_or_default().trim().to_string();
         let got = match saved.is_empty() {
             true => None,
@@ -912,7 +1118,7 @@ impl Engine {
             for (id, _) in &rest {
                 let mut ix = Index::load(&self.idx_path(*id));
                 if ix.dirs.remove("").is_some() {
-                    self.write_idx(*id, ix.text());
+                    self.write_idx(*id, &ix);
                 }
             }
             return Ok((cursor, true));
@@ -925,22 +1131,75 @@ impl Engine {
         // conta: lê de novo pelo id.
         for c in ch.iter_mut().filter(|c| !c.gone && !c.item.dir && c.item.sha256.is_empty()) {
             if let Ok(Some(r)) = pv.current(&c.id) {
-                (c.item.sha256, c.item.size) = (r.sha256, r.size);
+                (c.item.sha256, c.item.size, c.item.modified) = (r.sha256, r.size, r.modified);
             }
         }
-        for w in works {
+        for w in works.iter_mut() {
             let mut ix = w.ix.lock().unwrap();
             let all = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
             ix.apply_for(&all, w.f.is_file.then_some(w.f.name.as_str()));
+            // Propaga renomeações feitas no Drive com segurança (sem conflito e sem sobrescrever nada).
+            if !w.f.is_file && w.f.rules.download && w.f.parent_present() {
+                self.propagate_remote_renames(&mut ix, &mut w.disk, &w.f, &all);
+            }
         }
         for (id, only) in &rest {
             let mut ix = Index::load(&self.idx_path(*id));
             let all = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
             if ix.apply_for(&all, only.as_deref()) {
-                self.write_idx(*id, ix.text());
+                self.write_idx(*id, &ix);
             }
         }
         Ok((next, false))
+    }
+
+    /// Propaga renomeações/movimentações feitas no Google Drive quando o `id` bate com um arquivo já rastreado,
+    /// o destino não existe no índice nem no disco, não é uma cópia de conflito e o arquivo local está inalterado.
+    fn propagate_remote_renames(&self, ix: &mut Index, disk: &mut Option<Vec<Local>>, f: &Folder, ch: &[Change]) {
+        let dir_of: HashMap<String, String> = ix.dirs.iter().map(|(r, id)| (id.clone(), r.clone())).collect();
+        let by_id = ix.by_id();
+        for c in ch.iter().filter(|c| !c.gone && !c.item.dir) {
+            if c.item.name.contains(" (conflito") {
+                continue;
+            }
+            let Some(old_rel) = by_id.get(&c.id) else { continue };
+            let Some(parent_rel) = c.parents.iter().find_map(|p| dir_of.get(p)) else { continue };
+            let new_rel = join(parent_rel, &plan::fix_name(&c.item.name));
+            if new_rel.eq_ignore_ascii_case(old_rel) || ix.files.contains_key(&new_rel) {
+                continue;
+            }
+            // Se outro item na mesma leva ocupou `old_rel`, trata-se de conflito já resolvido pelo `apply_for`.
+            if ch.iter().any(|o| o.id != c.id && !o.gone && !o.item.dir && o.parents.iter().find_map(|p| dir_of.get(p)).is_some_and(|p| join(p, &plan::fix_name(&o.item.name)).eq_ignore_ascii_case(old_rel))) {
+                continue;
+            }
+            let Some(e) = ix.files.get(old_rel).cloned() else { continue };
+            if e.gone || !e.rsha.is_empty() || e.mtime == 0 {
+                continue;
+            }
+            let old_path = f.local_path(old_rel);
+            let new_path = f.local_path(&new_rel);
+            if new_path.exists() || scan::stat(&old_path) != Some((e.size, e.mtime)) {
+                continue;
+            }
+            if let Some(p) = new_path.parent() {
+                if std::fs::create_dir_all(p).is_err() {
+                    continue;
+                }
+            }
+            if std::fs::rename(&old_path, &new_path).is_ok() {
+                ix.files.remove(old_rel);
+                ix.files.insert(new_rel.clone(), e);
+                if let Some(list) = disk.as_mut() {
+                    for l in list.iter_mut() {
+                        if l.rel.eq_ignore_ascii_case(old_rel) {
+                            l.rel = new_rel.clone();
+                            break;
+                        }
+                    }
+                }
+                self.stats.lock().unwrap().moved += 1;
+            }
+        }
     }
 
     /// Antes da fila: renomeia no Drive o que foi renomeado no PC, separa os conflitos, tira do índice o que
@@ -1076,21 +1335,23 @@ impl Engine {
             };
             st.checked += 1;
             e.gone = false;
-            let differs = if r.sha256.is_empty() { r.size != e.size } else { r.sha256 != e.sha };
+            let rmtime = gdrive::parse_rfc3339_to_ft(&r.modified).unwrap_or(0);
+            let differs = if r.sha256.is_empty() { !w.f.encrypted && r.size != e.size } else { r.sha256 != e.sha };
             if !differs {
-                (e.rsha, e.rsize) = (String::new(), 0);
+                (e.rsha, e.rsize, e.rmtime) = (String::new(), 0, rmtime);
             } else if e.sha.is_empty() || e.mtime == 0 || r.sha256.is_empty() {
                 st.check_bad += 1;
-                *e = Entry { size: r.size, sha: r.sha256, id: r.id, ..Default::default() };
+                *e = Entry { size: r.size, sha: r.sha256, id: r.id, rmtime, ..Default::default() };
             } else {
                 st.check_bad += 1;
-                (e.rsha, e.rsize) = (r.sha256, r.size);
+                (e.rsha, e.rsize, e.rmtime) = (r.sha256, r.size, rmtime);
             }
         }
         for (id, (path, r)) in remote {
             st.checked += 1;
             if ix.files.get(&path).is_none_or(|e| e.gone) {
-                ix.files.insert(path, Entry { size: r.size, sha: r.sha256, id, ..Default::default() });
+                let rmtime = gdrive::parse_rfc3339_to_ft(&r.modified).unwrap_or(0);
+                ix.files.insert(path, Entry { size: r.size, sha: r.sha256, id, rmtime, ..Default::default() });
             }
         }
         Ok(())
@@ -1116,38 +1377,93 @@ impl Engine {
         }
         let Some(dir) = path.parent() else { return finish(0) };
         let tmp = dir.join(temp_name());
+        let dec_tmp = dir.join(temp_name());
         let res = std::fs::create_dir_all(dir).map_err(|e| format!("gravação: {e}")).and_then(|_| pv.download(&g.id, &tmp)).and_then(|_| {
-            let size = std::fs::metadata(&tmp).map_err(|e| format!("gravação: {e}"))?.len();
-            let sha = hex(&Source::hash(&tmp, size).map_err(|e| format!("leitura: {e}"))?);
-            if !g.sha.is_empty() && sha != g.sha {
+            let dl_size = std::fs::metadata(&tmp).map_err(|e| format!("gravação: {e}"))?.len();
+            let dl_sha = hex(&Source::hash(&tmp, dl_size).map_err(|e| format!("leitura: {e}"))?);
+            if !g.sha.is_empty() && dl_sha != g.sha {
                 return Err("o arquivo baixado não confere com o hash do Drive".into());
             }
-            // shortcut: entre esta conferência e a troca o arquivo do PC ainda pode mudar (milissegundos);
-            // trocar por ReplaceFileW com cópia de segurança se aparecer caso real.
-            if !as_seen() {
-                return Err(String::new());
+            let (ready_src, final_size) = if crypto::is_encrypted_file(&tmp) {
+                let key = crypto::read_vault_key().ok_or_else(|| "arquivo cifrado: chave do cofre ausente".to_string())?;
+                let plain_len = crypto::decrypt_file(&tmp, &dec_tmp, &key)?;
+                let _ = std::fs::remove_file(&tmp);
+                (dec_tmp.as_path(), plain_len)
+            } else {
+                (tmp.as_path(), dl_size)
+            };
+            // Aplica a data `modifiedTime` do Drive antes da troca atômica.
+            let target_ft = if g.rmtime != 0 {
+                g.rmtime
+            } else {
+                pv.current(&g.id).ok().flatten().and_then(|r| gdrive::parse_rfc3339_to_ft(&r.modified)).unwrap_or(0)
+            };
+            if target_ft != 0 {
+                gdrive::set_file_mtime(ready_src, target_ft);
             }
-            std::fs::rename(&tmp, &path).map_err(|e| format!("gravação: {e}"))?;
-            Ok((size, sha))
+            atomic_replace_checked(ready_src, &path, was)?;
+            Ok((final_size, dl_sha))
         });
         match res {
             Ok((size, sha)) => {
                 if w.f.is_file && !g.rel.eq_ignore_ascii_case(&w.f.name) {
                     // Cópia de conflito já salva na pasta-mãe: não entra como rastreada por `scan_file`.
                     w.ix.lock().unwrap().files.remove(&g.rel);
+                    self.append_wal(w, &WalOp::RemoveFile(g.rel.clone()));
                 } else {
                     let mtime = scan::stat(&path).map_or(0, |s| s.1);
-                    w.ix.lock().unwrap().files.insert(g.rel.clone(), Entry { size, mtime, sha, id: g.id.clone(), ..Default::default() });
+                    let entry = Entry { size, mtime, sha, id: g.id.clone(), ..Default::default() };
+                    w.ix.lock().unwrap().files.insert(g.rel.clone(), entry.clone());
+                    self.append_wal(w, &WalOp::UpsertFile(g.rel.clone(), entry));
                 }
                 self.stats.lock().unwrap().downloaded += 1;
                 finish(size);
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(&dec_tmp);
                 if !e.is_empty() {
                     self.trouble(w, &shown, &e);
                 }
                 finish(0);
+            }
+        }
+    }
+
+    /// Manda arquivos para a lixeira do Drive em lotes (`batch_trash` de até 50 por pedido HTTP).
+    fn trash_batch(&self, pv: &dyn Provider, works: &[Work], jobs: &[(usize, String, bool)]) {
+        let mut eligible: Vec<(usize, String, String)> = Vec::new();
+        for &(i, ref rel, purge) in jobs {
+            let w = &works[i];
+            let path = w.f.local_path(rel);
+            let Some(id) = w.ix.lock().unwrap().files.get(rel).map(|e| e.id.clone()) else {
+                self.done.fetch_add(1, Relaxed);
+                continue;
+            };
+            if !purge && (!w.f.parent_present() || path.exists()) {
+                self.done.fetch_add(1, Relaxed);
+                continue;
+            }
+            eligible.push((i, rel.clone(), id));
+        }
+        for chunk in eligible.chunks(TRASH_BATCH) {
+            self.hold();
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            let ids: Vec<String> = chunk.iter().map(|(_, _, id)| id.clone()).collect();
+            let results = pv.batch_trash(&ids);
+            for ((i, rel, _), res) in chunk.iter().zip(results) {
+                self.done.fetch_add(1, Relaxed);
+                let w = &works[*i];
+                match res {
+                    Err(e) if !e.starts_with("Drive 404") => self.trouble(w, &w.f.shown(rel), &e),
+                    _ => {
+                        w.ix.lock().unwrap().files.remove(rel);
+                        self.append_wal(w, &WalOp::RemoveFile(rel.clone()));
+                        self.stats.lock().unwrap().trashed_drive += 1;
+                    }
+                }
             }
         }
     }
@@ -1165,30 +1481,93 @@ impl Engine {
             Err(e) if !e.starts_with("Drive 404") => self.trouble(w, &w.f.shown(rel), &e),
             _ => {
                 w.ix.lock().unwrap().files.remove(rel);
+                self.append_wal(w, &WalOp::RemoveFile(rel.to_string()));
                 self.stats.lock().unwrap().trashed_drive += 1;
             }
         }
     }
 
-    /// Id da pasta `rel` no Drive, criando o que faltar.
+    /// Cria todas as subpastas ausentes em `dirs` ordenadas por profundidade, criando pastas irmãs
+    /// no mesmo nível em paralelo entre até `n` threads (sem mutex global serial).
+    fn ensure_dirs_level_parallel(&self, pv: &dyn Provider, w: &Work, dirs: &HashSet<String>, n: usize) {
+        let mut by_depth: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        let existing: HashSet<String> = w.ix.lock().unwrap().dirs.keys().cloned().collect();
+        let mut seen = HashSet::new();
+        for d in dirs {
+            let mut acc = String::new();
+            for (depth, seg) in d.split('\\').filter(|s| !s.is_empty()).enumerate() {
+                if !acc.is_empty() {
+                    acc.push('\\');
+                }
+                acc.push_str(seg);
+                if !existing.contains(&acc) && seen.insert(acc.clone()) {
+                    by_depth.entry(depth).or_default().push(acc.clone());
+                }
+            }
+        }
+        for (_, level) in by_depth {
+            if self.stop.load(Relaxed) || level.is_empty() {
+                break;
+            }
+            let q = Mutex::new(VecDeque::from(level));
+            let workers = n.min(8).max(1);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        if self.stop.load(Relaxed) {
+                            return;
+                        }
+                        let Some(rel) = q.lock().unwrap().pop_front() else { return };
+                        let (parent_rel, seg) = split(&rel);
+                        let parent_id = w.ix.lock().unwrap().dirs.get(parent_rel).cloned();
+                        if let Some(pid) = parent_id {
+                            if let Ok(new_id) = pv.mkdir(&pid, seg) {
+                                w.ix.lock().unwrap().dirs.insert(rel.clone(), new_id.clone());
+                                self.append_wal(w, &WalOp::UpsertDir(rel, new_id));
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// Id da pasta `rel` no Drive, criando o que faltar com deduplicação em voo por caminho
+    /// (caminhos distintos não se bloqueiam mutuamente).
     fn ensure_dir(&self, pv: &dyn Provider, w: &Work, rel: &str) -> Result<String, String> {
         if let Some(id) = w.ix.lock().unwrap().dirs.get(rel) {
             return Ok(id.clone());
         }
-        let _one = w.mk.lock().unwrap();
         let mut id = w.ix.lock().unwrap().dirs.get("").cloned().ok_or("pasta da raiz sem id")?;
         let mut cur = String::new();
-        for seg in rel.split('\\') {
+        for seg in rel.split('\\').filter(|s| !s.is_empty()) {
             cur = if cur.is_empty() { seg.into() } else { format!("{cur}\\{seg}") };
-            let known = w.ix.lock().unwrap().dirs.get(&cur).cloned();
-            id = match known {
-                Some(k) => k,
-                None => {
-                    let k = pv.mkdir(&id, seg)?;
-                    w.ix.lock().unwrap().dirs.insert(cur.clone(), k.clone());
-                    k
+            loop {
+                if let Some(k) = w.ix.lock().unwrap().dirs.get(&cur).cloned() {
+                    id = k;
+                    break;
                 }
-            };
+                let mut inflight = w.dir_flight.0.lock().unwrap();
+                if inflight.contains(&cur) {
+                    let _ = w.dir_flight.1.wait(inflight).unwrap();
+                    continue;
+                }
+                if let Some(k) = w.ix.lock().unwrap().dirs.get(&cur).cloned() {
+                    id = k;
+                    break;
+                }
+                inflight.insert(cur.clone());
+                drop(inflight);
+                let created = pv.mkdir(&id, seg);
+                if let Ok(ref k) = created {
+                    w.ix.lock().unwrap().dirs.insert(cur.clone(), k.clone());
+                    self.append_wal(w, &WalOp::UpsertDir(cur.clone(), k.clone()));
+                }
+                w.dir_flight.0.lock().unwrap().remove(&cur);
+                w.dir_flight.1.notify_all();
+                id = created?;
+                break;
+            }
         }
         Ok(id)
     }
@@ -1210,12 +1589,14 @@ impl Engine {
             finish(0);
             return None;
         };
-        if s.check {
+        if s.check && !w.f.encrypted {
             let old = w.ix.lock().unwrap().files.get(&s.rel).map(|e| e.sha.clone());
-            if let Ok(h) = Source::hash(&path, size) {
+            if let Ok(h) = shared_hash_cache().hash_cached(&path, size, mtime) {
                 if old.as_deref() == Some(hex(&h).as_str()) {
                     // Só a data mudou: nada a enviar.
-                    w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size, mtime, sha: hex(&h), id: s.id.clone().unwrap_or_default(), ..Default::default() });
+                    let entry = Entry { size, mtime, sha: hex(&h), id: s.id.clone().unwrap_or_default(), ..Default::default() };
+                    w.ix.lock().unwrap().files.insert(s.rel.clone(), entry.clone());
+                    self.append_wal(w, &WalOp::UpsertFile(s.rel.clone(), entry));
                     finish(0);
                     return None;
                 }
@@ -1228,8 +1609,8 @@ impl Engine {
             let known = w.ix.lock().unwrap().files.get(&s.rel).map(|e| (e.sha.clone(), e.size)).unwrap_or_default();
             match pv.current(old) {
                 Ok(None) => id = None,
-                // shortcut: sem o SHA-256 lá (o Drive ainda calculando), só o tamanho diz; mesmo tamanho envia.
-                Ok(Some(r)) if !known.0.is_empty() && (if r.sha256.is_empty() { r.size != known.1 } else { r.sha256 != known.0 }) => {
+                // shortcut: sem o SHA-256 lá (o Drive ainda calculando), só o tamanho diz (fora E2EE); mesmo tamanho envia.
+                Ok(Some(r)) if !known.0.is_empty() && (if r.sha256.is_empty() { !w.f.encrypted && r.size != known.1 } else { r.sha256 != known.0 }) => {
                     if let Some(e) = w.ix.lock().unwrap().files.get_mut(&s.rel).filter(|_| !r.sha256.is_empty()) {
                         (e.rsha, e.rsize) = (r.sha256, r.size);
                     }
@@ -1255,8 +1636,39 @@ impl Engine {
             self.sent.fetch_add(n, Relaxed);
         };
         let hold = || self.hold();
-        let up = Up { path: &path, name, parent: &parent, id: id.as_deref(), size, mtime, digest: None };
+        let mut enc_tmp: Option<PathBuf> = None;
+        let (up_path, up_size) = if w.f.encrypted {
+            let key = match crypto::read_vault_key() {
+                Some(k) => k,
+                None => {
+                    self.trouble(w, &shown, "pasta cifrada sem chave no Cofre do Windows");
+                    finish(0);
+                    return None;
+                }
+            };
+            let tmp_dir = self.dir.join("tmp");
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let tmp = tmp_dir.join(format!("enc-{}", temp_name()));
+            match crypto::encrypt_file(&path, &tmp, &key) {
+                Ok(n) => {
+                    enc_tmp = Some(tmp.clone());
+                    (tmp, n)
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    self.trouble(w, &shown, &e);
+                    finish(0);
+                    return None;
+                }
+            }
+        } else {
+            (path.clone(), size)
+        };
+        let up = Up { path: &up_path, name, parent: &parent, id: id.as_deref(), size: up_size, mtime, digest: None };
         let res = pv.upload(&up, &Ctl { sent: &sent, hold: &hold });
+        if let Some(tmp) = enc_tmp {
+            let _ = std::fs::remove_file(tmp);
+        }
         let undo = || {
             self.sent.fetch_sub(mine.load(Relaxed), Relaxed);
         };
@@ -1265,8 +1677,8 @@ impl Engine {
                 {
                     let mut st = self.stats.lock().unwrap();
                     st.files += 1;
-                    st.bytes += size;
-                    st.small += (size <= SMALL) as u64;
+                    st.bytes += up_size;
+                    st.small += (up_size <= SMALL) as u64;
                     if r.sha256.is_empty() {
                         st.hash_missing += 1;
                     } else {
@@ -1277,13 +1689,17 @@ impl Engine {
                 if now != Some((size, mtime)) && tries < RETRIES {
                     // Mudou durante o envio: o Drive tem uma versão misturada. O id fica no índice (o próximo
                     // envio troca o conteúdo, sem duplicar) e a data 0 garante que ele vai de novo.
-                    w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size: 0, mtime: 0, sha: String::new(), id: r.id.clone(), ..Default::default() });
+                    let entry = Entry { size: 0, mtime: 0, sha: String::new(), id: r.id.clone(), ..Default::default() };
+                    w.ix.lock().unwrap().files.insert(s.rel.clone(), entry.clone());
+                    self.append_wal(w, &WalOp::UpsertFile(s.rel.clone(), entry));
                     undo();
                     let (size, mtime) = now.unwrap_or((s.size, s.mtime));
                     return Some(Send { rel: s.rel, size, mtime, id: Some(r.id), check: false });
                 }
-                w.ix.lock().unwrap().files.insert(s.rel.clone(), Entry { size, mtime, sha: hex(&sha), id: r.id, ..Default::default() });
-                finish(size);
+                let entry = Entry { size, mtime, sha: hex(&sha), id: r.id, ..Default::default() };
+                w.ix.lock().unwrap().files.insert(s.rel.clone(), entry.clone());
+                self.append_wal(w, &WalOp::UpsertFile(s.rel.clone(), entry));
+                finish(up_size);
                 None
             }
             Err(e) if e == CHANGED && tries < RETRIES => {
@@ -1310,6 +1726,80 @@ impl Engine {
             self.fail(e);
         } else {
             self.error(shown, e);
+        }
+    }
+}
+
+/// Fecha a janela TOCTOU antes de substituir `dst` por `tmp`:
+/// - Se `dst` existe: abre com `FILE_SHARE_READ` (sem escrita concorrente), reconfere `(size, mtime)`
+///   pelo handle aberto (`GetFileInformationByHandle`), e troca via `ReplaceFileW` com backup temporário.
+/// - Se `dst` não existia: move via `MoveFileExW` sem `REPLACE_EXISTING` (falha se o usuário criou um arquivo no intervalo).
+fn atomic_replace_checked(tmp: &Path, dst: &Path, expected: Option<(u64, u64)>) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, MoveFileExW, ReplaceFileW, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING,
+        OPEN_EXISTING, REPLACEFILE_IGNORE_MERGE_ERRORS,
+    };
+    if dst.exists() {
+        let Some((exp_size, exp_mtime)) = expected.filter(|b| b.1 != 0) else {
+            return Err(String::new());
+        };
+        let h = unsafe {
+            CreateFileW(
+                &HSTRING::from(dst.as_os_str()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(|_| String::new())?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = unsafe { GetFileInformationByHandle(h, &mut info) }.is_ok();
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if !ok {
+            return Err(String::new());
+        }
+        let cur_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+        let cur_mtime = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32) | (info.ftLastWriteTime.dwLowDateTime as u64);
+        if cur_size != exp_size || cur_mtime != exp_mtime {
+            return Err(String::new());
+        }
+        let bak = dst.with_extension("prisma-bak");
+        let rep = unsafe {
+            ReplaceFileW(
+                &HSTRING::from(dst.as_os_str()),
+                &HSTRING::from(tmp.as_os_str()),
+                &HSTRING::from(bak.as_os_str()),
+                REPLACEFILE_IGNORE_MERGE_ERRORS,
+                None,
+                None,
+            )
+        };
+        if rep.is_ok() {
+            let _ = std::fs::remove_file(&bak);
+            return Ok(());
+        }
+        let mv = unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(dst.as_os_str()), MOVEFILE_REPLACE_EXISTING) };
+        if mv.is_ok() {
+            return Ok(());
+        }
+        std::fs::rename(tmp, dst).map_err(|e| format!("gravação: {e}"))
+    } else {
+        // Sem `REPLACE_EXISTING`: se um arquivo local surgiu no meio tempo, não sobrescreve.
+        let mv = unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(dst.as_os_str()), MOVE_FILE_FLAGS(0)) };
+        if mv.is_ok() {
+            Ok(())
+        } else if dst.exists() {
+            Err(String::new())
+        } else {
+            std::fs::rename(tmp, dst).map_err(|e| format!("gravação: {e}"))
         }
     }
 }
@@ -1459,14 +1949,14 @@ mod tests {
         let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
         e.threads.store(4, Relaxed);
         let excl = DEFAULT_EXCL.iter().map(|s| s.to_string()).collect();
-        e.folders.lock().unwrap().push(Folder { id: 1, root: root.clone(), name: "Pasta".into(), rules: Rules::default(), excl, sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true });
+        e.folders.lock().unwrap().push(Folder { id: 1, root: root.clone(), name: "Pasta".into(), rules: Rules::default(), excl, sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true, encrypted: false });
         (base, e)
     }
 
     #[test]
     fn quem_roda() {
         let e = Engine::new(std::env::temp_dir().join("prisma-backup-due"), "T");
-        let f = |id, sched, last| Folder { id, root: PathBuf::new(), name: String::new(), rules: Rules::default(), excl: vec![], sched, last, is_file: false, ignore_build: true };
+        let f = |id, sched, last| Folder { id, root: PathBuf::new(), name: String::new(), rules: Rules::default(), excl: vec![], sched, last, is_file: false, ignore_build: true, encrypted: false };
         let (now, old) = (1 + 10 * 1440, Instant::now().checked_sub(SETTLE + Duration::from_secs(1)).unwrap());
         *e.folders.lock().unwrap() = vec![f(1, Schedule::OnChange, 0), f(2, Schedule::Manual, 0), f(3, Schedule::Daily(0), 1), f(4, Schedule::OnChange, 0)];
         let sorted = |s: HashSet<u32>| {
@@ -1741,9 +2231,9 @@ mod tests {
 
         let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
         *e.folders.lock().unwrap() = vec![
-            Folder { id: 1, root: pasta, name: "Pasta".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true },
-            Folder { id: 2, root: f1.clone(), name: "unico.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false },
-            Folder { id: 3, root: f2.clone(), name: "irmao.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false },
+            Folder { id: 1, root: pasta, name: "Pasta".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: false, ignore_build: true, encrypted: false },
+            Folder { id: 2, root: f1.clone(), name: "unico.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false, encrypted: false },
+            Folder { id: 3, root: f2.clone(), name: "irmao.txt".into(), rules: Rules::default(), excl: vec![], sched: Schedule::OnChange, last: 0, is_file: true, ignore_build: false, encrypted: false },
         ];
         e.save_folders();
         let e2 = Engine::new(base.join("dados"), "Prisma Backup Teste");
@@ -1833,6 +2323,7 @@ mod tests {
             last: 0,
             is_file: false,
             ignore_build: false,
+            encrypted: false,
         }];
         e.save_folders();
         let e2 = Engine::new(base.join("dados"), "Prisma Backup Teste");
@@ -1874,6 +2365,65 @@ mod tests {
         e.folders.lock().unwrap()[0].excl.push("*.txt".into());
         e.prune_view(1);
         assert!(e.view(1).unwrap().items.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_rename_audit_integrity_e_mtime_fidelity() {
+        let (base, e) = setup("meta10x");
+        let root = base.join("Pasta");
+        e.folders.lock().unwrap()[0].rules = Rules { new: true, changed: true, del_remote: true, del_local: true, download: true };
+        let fake = Fake::default();
+        let s = e.round(Some(&fake), false, None);
+        assert!(s.errors.is_empty() && s.files == 21, "{s:?}");
+
+        // 1) Auditoria zero-download no Drive: 100% verificado inicialmente.
+        let rep1 = e.audit_integrity_with(&fake, 1);
+        assert!(rep1.error.is_none());
+        assert_eq!(rep1.total_indexed, 21);
+        assert_eq!(rep1.verified, 21);
+        assert!(rep1.missing.is_empty() && rep1.mismatched.is_empty());
+
+        // 2) Renomeação feita no Drive (sem conflito) propaga no PC sem baixar de novo.
+        let id2 = fake.find("2.txt").id;
+        let sub_id = fake.find("sub").id;
+        fake.rename(&id2, &sub_id, &sub_id, "dois_renomeado.txt").unwrap();
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!(s.moved, 1, "{s:?}");
+        assert_eq!(s.downloaded, 0, "{s:?}");
+        assert!(!root.join("sub\\2.txt").exists());
+        assert!(root.join("sub\\dois_renomeado.txt").exists());
+
+        // 3) Arquivo corrompido ou ausente no Drive é detectado pela auditoria sem baixar o corpo.
+        fake.edit("6.txt", b"corrompido no drive");
+        fake.trash(&fake.find("7.txt").id).unwrap();
+        let rep2 = e.audit_integrity_with(&fake, 1);
+        assert_eq!(rep2.missing, vec!["sub\\7.txt"]);
+        assert_eq!(rep2.mismatched, vec!["sub\\6.txt"]);
+        assert_eq!(rep2.verified, 19);
+
+        // 4) Download aplica `modifiedTime` do Drive no arquivo local.
+        let target_ft = 133_500_000_000_000_000u64;
+        {
+            let mut it = fake.items.lock().unwrap();
+            let sub = it.iter().find(|i| i.1.name == "sub").unwrap().1.id.clone();
+            let r = Remote {
+                id: "f_mtime".into(),
+                name: "datado.txt".into(),
+                size: 5,
+                sha256: hex(&crate::sys::Sha::digest(b"hello").unwrap()),
+                modified: gdrive::rfc3339(target_ft),
+                ..Default::default()
+            };
+            it.push((sub.clone(), r.clone(), b"hello".to_vec()));
+            drop(it);
+            fake.note(&sub, &r, false);
+        }
+        let s = e.round(Some(&fake), false, None);
+        assert!(s.downloaded >= 1);
+        let (_, got_mtime) = scan::stat(&root.join("sub\\datado.txt")).unwrap();
+        assert_eq!(got_mtime, target_ft);
 
         let _ = std::fs::remove_dir_all(&base);
     }

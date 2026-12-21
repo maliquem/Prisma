@@ -82,6 +82,32 @@ pub trait Provider: Send + Sync {
     fn current(&self, _id: &str) -> Result<Option<Remote>, String> {
         Err("este provedor ainda não lê um item".into())
     }
+    /// Manda vários itens para a lixeira em lote (padrão: um por um; Drive usa `multipart/mixed`).
+    fn batch_trash(&self, ids: &[String]) -> Vec<Result<(), String>> {
+        ids.iter().map(|id| self.trash(id)).collect()
+    }
+    /// Revisões históricas de um arquivo (Drive v3 `/files/{id}/revisions`).
+    fn list_revisions(&self, _id: &str) -> Result<Vec<Revision>, String> {
+        Err("este provedor ainda não lista revisões".into())
+    }
+    /// Baixa uma revisão específica para `dest`.
+    fn download_revision(&self, _id: &str, _rev_id: &str, _dest: &Path) -> Result<(), String> {
+        Err("este provedor ainda não baixa revisões".into())
+    }
+    /// Bytes reaproveitados de sessões resumíveis persistentes desde a última consulta.
+    fn take_resumed_bytes(&self) -> u64 {
+        0
+    }
+}
+
+/// Uma revisão histórica de arquivo na nuvem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Revision {
+    pub id: String,
+    pub modified: String,
+    pub size: u64,
+    pub sha256: String,
+    pub keep_forever: bool,
 }
 
 /// Uma mudança na nuvem. `gone`: foi para a lixeira ou apagado de vez (aí `item` e `parents` vêm vazios).
@@ -126,6 +152,21 @@ impl Source {
             self.hashed = pos + n as u64;
         }
         Ok(n)
+    }
+
+    /// Avança o SHA-256 até `to_pos` (usado ao retomar um upload persistente a partir do byte `pos`).
+    pub fn advance_hash(&mut self, to_pos: u64) -> std::io::Result<()> {
+        let target = to_pos.min(self.size);
+        let mut buf = vec![0u8; 1 << 20];
+        while self.hashed < target {
+            let want = buf.len().min((target - self.hashed) as usize);
+            let pos = self.hashed;
+            let n = self.read_at(pos, &mut buf[..want])?;
+            if n == 0 {
+                return Err(std::io::Error::other(CHANGED));
+            }
+        }
+        Ok(())
     }
 
     /// O hash, se o arquivo inteiro passou pela leitura.

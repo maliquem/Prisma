@@ -2,7 +2,7 @@
 //! a página só mostra o estado e pede mudanças.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +14,9 @@ use super::backup_saves;
 use super::backup_torrent;
 use super::backup_tree::{self, Tree};
 use super::*;
-use crate::backup::{self, Folder, FolderView, Item, Rules, Schedule, Sim, Skipped, Snapshot, SpeedTestSnapshot, Status, DEFAULT_EXCL};
+use crate::backup::snapshots::{RestoreSummary, SnapshotMeta};
+use crate::backup::stream::StreamStatus;
+use crate::backup::{self, AuditReport, Folder, FolderView, Item, Rules, Schedule, Sim, Skipped, Snapshot, SpeedTestSnapshot, Status, DEFAULT_EXCL};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::sys::copylist;
@@ -25,6 +27,12 @@ pub const PICK_CLIENT: usize = 1;
 /// A pasta para onde baixar um slot de save.
 pub const PICK_SAVE_DEST: usize = 2;
 pub const PICK_FILE: usize = 3;
+/// Pasta local para montar o Prisma Drive (cfapi streaming sob demanda).
+pub const PICK_STREAM_DIR: usize = 4;
+/// Pasta de destino para restaurar um snapshot temporal (sem sobrescrever o vivo).
+pub const PICK_SNAPSHOT_DEST: usize = 5;
+/// Pasta onde exportar a chave de recuperação do cofre E2EE.
+pub const PICK_RECOVERY_DIR: usize = 6;
 
 const TAB_SAVES: usize = 2;
 const TAB_DRIVEFS: usize = 3;
@@ -46,7 +54,9 @@ const ROW: f32 = 34.0;
 
 thread_local! {
     /// Altura medida da aba Regras e agenda no quadro anterior.
-    static RULES_H: Cell<f32> = const { Cell::new(720.0) };
+    static RULES_H: Cell<f32> = const { Cell::new(780.0) };
+    /// Altura medida da coluna esquerda da aba Conta no quadro anterior.
+    static ACC_LEFT_H: Cell<f32> = const { Cell::new(640.0) };
 }
 
 /// Do que a lista guardada foi feita: mudou, pede outra ao motor.
@@ -106,6 +116,19 @@ pub struct Data {
     test: bool,
     /// Resultado do teste de velocidade de upload.
     speedtest: Option<SpeedTestSnapshot>,
+    /// Auditoria zero-download no Drive (por pasta selecionada).
+    audit_rx: Option<Receiver<AuditReport>>,
+    audit_report: Option<AuditReport>,
+    /// Painel de snapshots temporais da pasta selecionada.
+    show_snapshots: bool,
+    snapshots_cache: Vec<SnapshotMeta>,
+    snapshots_folder: u32,
+    pending_snapshot_restore: Option<PathBuf>,
+    snapshot_restore_rx: Option<Receiver<Result<RestoreSummary, String>>>,
+    /// Estado do Prisma Drive (cfapi streaming) e chave do cofre E2EE.
+    stream_status: StreamStatus,
+    stream_op_rx: Option<Receiver<Result<String, String>>>,
+    vault_has_key: bool,
     /// A aba Saves.
     pub(super) saves: backup_saves::State,
     /// A aba App do Drive (`DriveFS`).
@@ -127,6 +150,8 @@ impl Data {
         self.ask_limit = backup::delete_ask();
         self.waiting = self.folders.iter().filter_map(|f| Some((f.id, backup::waiting(f.id)?))).collect();
         self.speedtest = Some(backup::speed_test_snapshot());
+        self.stream_status = backup::stream::status();
+        self.vault_has_key = backup::crypto::has_vault_key();
         self.saves.refresh();
     }
 
@@ -158,6 +183,39 @@ pub fn enter(app: &mut App) {
 pub fn picked(app: &mut App, kind: usize, path: &str) {
     if kind == PICK_SAVE_DEST {
         backup_saves::picked(app, path);
+        return;
+    }
+    if kind == PICK_STREAM_DIR {
+        let dir = PathBuf::from(path);
+        let (tx, rx) = channel();
+        let _ = std::thread::Builder::new().name("prisma-drive-en".into()).spawn(move || {
+            let msg = backup::stream::enable(dir).map(|()| "Prisma Drive ativado e pronto no Explorador.".to_string());
+            let _ = tx.send(msg);
+        });
+        app.bk.stream_op_rx = Some(rx);
+        app.toast.info("Ativando Prisma Drive…");
+        app.bk.stale();
+        return;
+    }
+    if kind == PICK_SNAPSHOT_DEST {
+        if let Some(snap_path) = app.bk.pending_snapshot_restore.take() {
+            let dest = PathBuf::from(path);
+            let (tx, rx) = channel();
+            let _ = std::thread::Builder::new().name("backup-snap-restore".into()).spawn(move || {
+                let _ = tx.send(backup::restore_snapshot(snap_path, dest));
+            });
+            app.bk.snapshot_restore_rx = Some(rx);
+            app.toast.info("Restaurando versão na pasta escolhida…");
+        }
+        app.bk.stale();
+        return;
+    }
+    if kind == PICK_RECOVERY_DIR {
+        match backup::crypto::export_recovery_key(Path::new(path)) {
+            Ok(p) => app.toast.info(&format!("Chave salva em {}", p.display())),
+            Err(e) => app.toast.info(&e),
+        }
+        app.bk.stale();
         return;
     }
     let path = Path::new(path);
@@ -537,6 +595,58 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     backup_saves::tick(app);
     backup_saves::ask(ui, app);
 
+    // Drena resultados assíncronos da auditoria no Drive, restauração de snapshot e Prisma Drive.
+    if let Some(rx) = &app.bk.audit_rx {
+        match rx.try_recv() {
+            Ok(rep) => {
+                app.bk.audit_report = Some(rep);
+                app.bk.audit_rx = None;
+                ui.s.needs_redraw = true;
+            }
+            Err(TryRecvError::Disconnected) => app.bk.audit_rx = None,
+            Err(TryRecvError::Empty) => ui.s.needs_redraw = true,
+        }
+    }
+    if let Some(rx) = &app.bk.snapshot_restore_rx {
+        match rx.try_recv() {
+            Ok(Ok(sum)) => {
+                app.bk.snapshot_restore_rx = None;
+                let msg = if sum.errors.is_empty() {
+                    format!("Versão restaurada: {} arquivos ({})", sum.restored, size_text(sum.bytes))
+                } else {
+                    format!("Restaurados {} arquivos com {} erro(s)", sum.restored, sum.errors.len())
+                };
+                app.toast.info(&msg);
+                ui.s.needs_redraw = true;
+            }
+            Ok(Err(e)) => {
+                app.bk.snapshot_restore_rx = None;
+                app.toast.info(&e);
+                ui.s.needs_redraw = true;
+            }
+            Err(TryRecvError::Disconnected) => app.bk.snapshot_restore_rx = None,
+            Err(TryRecvError::Empty) => ui.s.needs_redraw = true,
+        }
+    }
+    if let Some(rx) = &app.bk.stream_op_rx {
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                app.bk.stream_op_rx = None;
+                app.bk.stale();
+                app.toast.info(&msg);
+                ui.s.needs_redraw = true;
+            }
+            Ok(Err(e)) => {
+                app.bk.stream_op_rx = None;
+                app.bk.stale();
+                app.toast.info(&e);
+                ui.s.needs_redraw = true;
+            }
+            Err(TryRecvError::Disconnected) => app.bk.stream_op_rx = None,
+            Err(TryRecvError::Empty) => ui.s.needs_redraw = true,
+        }
+    }
+
     let has_purge = app.bk.purge.is_some();
     if has_purge {
         ui.block();
@@ -686,8 +796,10 @@ fn folder_list(ui: &mut Ui, app: &mut App, s: &Snapshot, l: Rect) {
         if ui.hit(&format!("bk-f{}", f.id), r) {
             app.bk.sel = f.id;
             app.bk.pattern.clear();
+            app.bk.show_snapshots = false;
         }
-        ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 6.0, r.w - 24.0, 19.0), &f.name, 13.5, TEXT, Align::Left, if sel { Weight::Semibold } else { Weight::Regular });
+        let name_txt = if f.encrypted { format!("{} · E2EE", f.name) } else { f.name.clone() };
+        ui.c.text_fit_raw(rect(r.x + 12.0, r.y + 6.0, r.w - 24.0, 19.0), &name_txt, 13.5, TEXT, Align::Left, if sel { Weight::Semibold } else { Weight::Regular });
         let (note, color) = if f.absent {
             (tr(if f.is_file { "Arquivo ou disco ausente" } else { "Pasta ou disco ausente" }).into_owned(), WARN)
         } else if app.bk.held(f.id).is_some() {
@@ -720,83 +832,155 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     let w = r.w - 32.0;
     let root_s = f.root.display().to_string();
     let busy = !app.bk.test && backup::rescanning(f.id);
+    let audit_busy = app.bk.audit_rx.is_some();
+    let logged_in = app.bk.snap.as_ref().is_some_and(|s| s.logged_in);
     let scan_lbl = if busy { "Atualizando…" } else { "Atualizar lista" };
+    let audit_lbl = if audit_busy { "Auditando…" } else { "Auditar Drive" };
+    let snaps_lbl = if app.bk.show_snapshots { "Ver arquivos" } else { "Versões" };
     let (run_lbl, run_tip) = if f.is_file {
         ("Só este arquivo", "Fazer agora, só este arquivo")
     } else {
         ("Só esta pasta", "Fazer agora, só nesta pasta")
     };
 
-    let b1_w = (measure(scan_lbl, 13.5, Weight::Regular, None).0 + 24.0).clamp(112.0, 144.0);
-    let b2_w = if f.is_file { 0.0 } else { (measure("Escolher arquivos", 13.5, Weight::Regular, None).0 + 24.0).clamp(124.0, 152.0) };
-    let b3_w = (measure(run_lbl, 13.5, Weight::Regular, None).0 + 24.0).clamp(112.0, 148.0);
-    let btns_total = b1_w + b3_w + 6.0 + if f.is_file { 0.0 } else { b2_w + 6.0 };
+    let b1_w = (measure(scan_lbl, 13.5, Weight::Regular, None).0 + 20.0).clamp(104.0, 136.0);
+    let b2_w = if f.is_file { 0.0 } else { (measure("Escolher arquivos", 13.5, Weight::Regular, None).0 + 20.0).clamp(118.0, 148.0) };
+    let b_aud_w = (measure(audit_lbl, 13.5, Weight::Regular, None).0 + 20.0).clamp(104.0, 132.0);
+    let b_snp_w = (measure(snaps_lbl, 13.5, Weight::Regular, None).0 + 20.0).clamp(80.0, 118.0);
+    let b3_w = (measure(run_lbl, 13.5, Weight::Regular, None).0 + 20.0).clamp(108.0, 144.0);
 
     let mut top = r.y + 12.0;
-    if w >= btns_total + 180.0 {
-        let pr = rect(x, top, w - btns_total - 10.0, 32.0);
-        ui.c.text_raw(pr, &root_s, 12.5, TEXT2, Align::Left, Weight::Regular);
-        ui.tip(pr, &root_s);
-        let mut bx = x + w - btns_total;
-        let scan_r = rect(bx, top, b1_w, 32.0);
-        if ui.button_ex("bk-rescan", scan_r, scan_lbl, false, !busy) {
-            backup::rescan_folder(f.id);
-            app.bk.stale();
-            ui.s.needs_redraw = true;
+    let pr = rect(x, top, w, 20.0);
+    ui.c.text_raw(pr, &root_s, 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.tip(pr, &root_s);
+    top += 24.0;
+    let mut bx = x;
+    let mut place = |bw: f32| {
+        if bx > x && bx + bw > x + w {
+            bx = x;
+            top += 38.0;
         }
-        ui.tip(scan_r, "Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive");
-        bx += b1_w + 6.0;
-        if !f.is_file {
-            let files_r = rect(bx, top, b2_w, 32.0);
-            if ui.button_ex("bk-files", files_r, "Escolher arquivos", false, !f.absent) {
-                open_tree(app, f.id);
-            }
-            ui.tip(files_r, "Marcar ou desmarcar o que desta pasta vai para o Drive");
-            bx += b2_w + 6.0;
+        let out = rect(bx, top, bw.min(w), 32.0);
+        bx += bw + 6.0;
+        out
+    };
+    let scan_r = place(b1_w);
+    if ui.button_ex("bk-rescan", scan_r, scan_lbl, false, !busy) {
+        backup::rescan_folder(f.id);
+        app.bk.stale();
+        ui.s.needs_redraw = true;
+    }
+    ui.tip(scan_r, "Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive");
+    if !f.is_file {
+        let files_r = place(b2_w);
+        if ui.button_ex("bk-files", files_r, "Escolher arquivos", false, !f.absent) {
+            open_tree(app, f.id);
         }
-        let run_r = rect(bx, top, b3_w, 32.0);
-        if ui.button_ex("bk-run1", run_r, run_lbl, false, !f.absent) {
-            backup::run_folder(f.id);
-            app.bk.stale();
+        ui.tip(files_r, "Marcar ou desmarcar o que desta pasta vai para o Drive");
+    }
+    let aud_r = place(b_aud_w);
+    if ui.button_ex("bk-audit", aud_r, audit_lbl, false, logged_in && !audit_busy) {
+        let fid = f.id;
+        let (tx, rx) = channel();
+        let _ = std::thread::Builder::new().name("backup-audit".into()).spawn(move || {
+            let _ = tx.send(backup::audit_integrity(fid));
+        });
+        app.bk.audit_rx = Some(rx);
+        app.bk.audit_report = None;
+        ui.s.needs_redraw = true;
+    }
+    ui.tip(aud_r, "Confere os SHA-256 de todos os arquivos desta pasta no Google Drive sem baixar nenhum byte.");
+    let snp_r = place(b_snp_w);
+    if ui.button_ex("bk-snaps", snp_r, snaps_lbl, app.bk.show_snapshots, true) {
+        app.bk.show_snapshots = !app.bk.show_snapshots;
+        if app.bk.show_snapshots && !app.bk.test {
+            app.bk.snapshots_cache = backup::list_snapshots(f.id);
+            app.bk.snapshots_folder = f.id;
         }
-        ui.tip(run_r, run_tip);
-        top += 42.0;
-    } else {
-        let pr = rect(x, top, w, 20.0);
-        ui.c.text_raw(pr, &root_s, 12.5, TEXT2, Align::Left, Weight::Regular);
-        ui.tip(pr, &root_s);
-        top += 24.0;
-        let mut bx = x;
-        let mut place = |bw: f32| {
-            if bx > x && bx + bw > x + w {
-                bx = x;
-                top += 38.0;
-            }
-            let out = rect(bx, top, bw.min(w), 32.0);
-            bx += bw + 6.0;
-            out
+        ui.s.needs_redraw = true;
+    }
+    ui.tip(snp_r, "Ver snapshots temporais salvos e restaurar versões anteriores em outra pasta.");
+    let run_r = place(b3_w);
+    if ui.button_ex("bk-run1", run_r, run_lbl, false, !f.absent) {
+        backup::run_folder(f.id);
+        app.bk.stale();
+    }
+    ui.tip(run_r, run_tip);
+    top += 40.0;
+
+    // Resultado da auditoria zero-download desta pasta.
+    if let Some(rep) = app.bk.audit_report.as_ref().filter(|rep| rep.folder_id == f.id) {
+        let (msg, col) = if let Some(err) = &rep.error {
+            (format!("Auditoria no Drive falhou: {err}"), WARN)
+        } else if rep.missing.is_empty() && rep.mismatched.is_empty() {
+            (format!("Auditoria no Drive: {}/{} arquivos 100% verificados sem download.", rep.verified, rep.total_indexed), OK)
+        } else {
+            (
+                format!(
+                    "Auditoria no Drive: {}/{} íntegros · {} ausente(s) · {} divergente(s).",
+                    rep.verified,
+                    rep.total_indexed,
+                    rep.missing.len(),
+                    rep.mismatched.len()
+                ),
+                WARN,
+            )
         };
-        let scan_r = place(b1_w);
-        if ui.button_ex("bk-rescan", scan_r, scan_lbl, false, !busy) {
-            backup::rescan_folder(f.id);
-            app.bk.stale();
-            ui.s.needs_redraw = true;
-        }
-        ui.tip(scan_r, "Revarre a pasta no PC e atualiza a lista e as contagens, sem enviar nada para o Drive");
-        if !f.is_file {
-            let files_r = place(b2_w);
-            if ui.button_ex("bk-files", files_r, "Escolher arquivos", false, !f.absent) {
-                open_tree(app, f.id);
+        let bh = Ui::banner_h(w, "", &msg);
+        let br = rect(x, top, w, bh);
+        ui.banner(br, "", &msg, col);
+        if !rep.missing.is_empty() || !rep.mismatched.is_empty() {
+            let mut tip = Vec::new();
+            for m in rep.missing.iter().take(8) {
+                tip.push(format!("Ausente: {m}"));
             }
-            ui.tip(files_r, "Marcar ou desmarcar o que desta pasta vai para o Drive");
+            for mm in rep.mismatched.iter().take(8) {
+                tip.push(format!("Hash diferente: {mm}"));
+            }
+            ui.tip(br, &tip.join("\n"));
         }
-        let run_r = place(b3_w);
-        if ui.button_ex("bk-run1", run_r, run_lbl, false, !f.absent) {
-            backup::run_folder(f.id);
-            app.bk.stale();
+        top += bh + 8.0;
+    }
+
+    // Painel de snapshots temporais (restauração de versão anterior para pasta separada).
+    if app.bk.show_snapshots {
+        if !app.bk.test && app.bk.snapshots_folder != f.id {
+            app.bk.snapshots_cache = backup::list_snapshots(f.id);
+            app.bk.snapshots_folder = f.id;
         }
-        ui.tip(run_r, run_tip);
-        top += 42.0;
+        let info = "Cada rodada grava um ponto no tempo. Restaurar extrai para uma pasta de recuperação escolhida, sem sobrescrever seus arquivos atuais.";
+        let ih = Ui::banner_h(w, "Snapshots temporais", info);
+        ui.banner(rect(x, top, w, ih), "Snapshots temporais", info, ACCENT);
+        top += ih + 10.0;
+        let list = rect(r.x + 8.0, top, r.w - 16.0, (r.bottom() - top - 8.0).max(60.0));
+        if app.bk.snapshots_cache.is_empty() {
+            ui.c.text_wrap(rect(x, list.y + 8.0, w, 50.0), "Nenhum snapshot gravado ainda para esta pasta. Rode o backup ao menos uma vez.", 13.0, MUTED, Weight::Regular);
+            return;
+        }
+        let snaps = app.bk.snapshots_cache.clone();
+        let row_h = 48.0;
+        ui.begin_rows("bk-snaps-list", list, snaps.len() as f32 * row_h);
+        let restoring = app.bk.snapshot_restore_rx.is_some();
+        for (i, sm) in snaps.iter().enumerate() {
+            let row = rect(list.x, list.y + i as f32 * row_h, list.w, row_h - 4.0);
+            ui.c.round(row, 8.0, if ui.is_hover(row) { CARD2 } else { BG.alpha(0.5) });
+            ui.c.round_line(row, 8.0, BORDER, 1.0);
+            let when_s = if sm.unix_secs > 0 {
+                date(local(UNIX_EPOCH + Duration::from_secs(sm.unix_secs)))
+            } else {
+                sm.stamp.clone()
+            };
+            let sub = format!("{} arquivos · {}", sm.file_count, size_text(sm.total_bytes));
+            let btn_w = 168.0;
+            ui.c.text_fit_raw(rect(row.x + 12.0, row.y + 5.0, (row.w - btn_w - 28.0).max(80.0), 19.0), &when_s, 13.0, TEXT, Align::Left, Weight::Semibold);
+            ui.c.text_fit_raw(rect(row.x + 12.0, row.y + 24.0, (row.w - btn_w - 28.0).max(80.0), 16.0), &sub, 11.5, MUTED, Align::Left, Weight::Regular);
+            if ui.button_ex(&format!("bk-snp-go{i}"), rect(row.right() - btn_w - 8.0, row.y + 7.0, btn_w, 30.0), "Restaurar em pasta…", false, logged_in && !restoring) {
+                app.bk.pending_snapshot_restore = Some(sm.path.clone());
+                pick(app, PICK_SNAPSHOT_DEST);
+            }
+        }
+        ui.end_scroll();
+        return;
     }
 
     // Faixa `ui.banner` (`WARN`) de parada no limite de exclusão.
@@ -1008,6 +1192,25 @@ fn rules(ui: &mut Ui, app: &mut App, v: &FolderView, r: Rect) {
     }
     ui.c.text_fit(rect(x, y, w, 18.0), "O que é apagado vai para a lixeira do Drive ou do Windows.", 12.0, MUTED, Align::Left, Weight::Regular);
     y += 26.0;
+
+    // 1b. Criptografia ponta a ponta (E2EE AES-256-GCM opcional por pasta).
+    let mut enc = f.encrypted;
+    if ui.switch_tile(
+        "bk-e2ee",
+        rect(x, y, w, 58.0),
+        "Criptografia ponta a ponta (AES-256-GCM)",
+        "Cifra cada arquivo localmente antes de enviar; a chave fica só no Cofre do Windows",
+        &mut enc,
+    ) {
+        match backup::set_encrypted(f.id, enc) {
+            Ok(()) => {
+                app.bk.stale();
+                app.toast.info(if enc { "Criptografia E2EE ativada nesta pasta" } else { "Criptografia E2EE desligada nesta pasta" });
+            }
+            Err(e) => app.toast.info(&e),
+        }
+    }
+    y += 68.0;
 
     // 2. Proteção contra exclusões em massa.
     ui.c.line(x, y, x + w, y, LINE, 1.0);
@@ -1276,11 +1479,16 @@ fn reset_patterns(app: &mut App, f: &Folder) {
 fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     let st = app.bk.speedtest.clone().unwrap_or_default();
     let left_w = ((b.w - 12.0) * 0.48).round().clamp(384.0, (b.w - 340.0).max(384.0));
-    let top_h = (b.h - 196.0).clamp(192.0, 236.0);
-    let compact = top_h < 218.0;
+    let left_area = rect(b.x, b.y, left_w, b.h);
+    let prev_lh = ACC_LEFT_H.with(Cell::get);
+    ui.begin_scroll("bk-acc-left", left_area, prev_lh);
+
+    let cw = left_w - 8.0;
+    let mut ly = left_area.y;
 
     // Cartão 1: Conta do Google.
-    let top = rect(b.x, b.y, left_w, top_h);
+    let top_h = 206.0;
+    let top = rect(left_area.x, ly, cw, top_h);
     if s.logged_in {
         ui.card_on(top);
     } else {
@@ -1301,7 +1509,7 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
         crate::report::open_url("https://console.cloud.google.com/apis/credentials");
     }
 
-    let mut cy = top.y + if compact { 42.0 } else { 46.0 };
+    let mut cy = top.y + 44.0;
     if !s.has_client {
         ui.badge(x, cy, 22.0, "Falta importar o cliente OAuth JSON", WARN);
     } else if s.login_busy {
@@ -1359,45 +1567,151 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
             Weight::Regular,
         );
     }
+    ly = top.bottom() + 12.0;
 
     // Cartão 2: Avançado.
-    let adv = rect(b.x, top.bottom() + 12.0, left_w, (b.bottom() - top.bottom() - 12.0).max(148.0));
+    let adv_h = 166.0;
+    let adv = rect(left_area.x, ly, cw, adv_h);
     ui.card(adv);
-    let tight = adv.h < 176.0;
-    ui.title(rect(x, adv.y + if tight { 10.0 } else { 14.0 }, w, 20.0), "Avançado");
+    ui.title(rect(x, adv.y + 12.0, w, 20.0), "Avançado");
     let col2 = (w * 0.52).round().max(176.0);
-    let row1_ly = adv.y + if tight { 34.0 } else { 40.0 };
-    let row1_cy = adv.y + if tight { 52.0 } else { 60.0 };
-    let ctrl_h = if tight { 30.0 } else { 32.0 };
-    ui.label(rect(x, row1_ly, col2 - 8.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
+    ui.label(rect(x, adv.y + 38.0, col2 - 8.0, 18.0), "Arquivos ao mesmo tempo", MUTED);
     let mut threads = s.threads as u32;
-    if ui.stepper("bk-threads", rect(x, row1_cy, 120.0, ctrl_h), &mut threads, (1, 16), 1, "") {
+    if ui.stepper("bk-threads", rect(x, adv.y + 58.0, 120.0, 30.0), &mut threads, (1, 16), 1, "") {
         backup::set_threads(threads as usize);
         app.bk.stale();
     }
-    ui.label(rect(x + col2, row1_ly, w - col2, 18.0), "Tamanho do pedaço", MUTED);
+    ui.label(rect(x + col2, adv.y + 38.0, w - col2, 18.0), "Tamanho do pedaço", MUTED);
     let names: Vec<String> = CHUNKS.iter().map(|c| format!("{c} {}", tr("MB"))).collect();
     let mut chunk = CHUNKS.iter().position(|&c| c >= s.chunk_mb).unwrap_or(CHUNKS.len() - 1);
-    let chunk_r = rect(x + col2, row1_cy, (w - col2).min(170.0), ctrl_h);
+    let chunk_r = rect(x + col2, adv.y + 58.0, (w - col2).min(170.0), 30.0);
     if ui.select("bk-chunk", chunk_r, &names, &mut chunk) {
         backup::set_chunk_mb(CHUNKS[chunk]);
         app.bk.stale();
     }
     ui.tip(chunk_r, "Arquivos grandes sobem em pedaços. Maior é mais rápido numa rede boa e gasta mais memória.");
 
-    let row2_ly = adv.y + if tight { 88.0 } else { 104.0 };
-    let row2_cy = adv.y + if tight { 108.0 } else { 124.0 };
-    ui.label(rect(x, row2_ly, w, 18.0), "Limite de envio (0 = ilimitado)", MUTED);
+    ui.label(rect(x, adv.y + 98.0, w, 18.0), "Limite de envio (0 = ilimitado)", MUTED);
     let mut rate = s.rate_limit_mb;
     let rate_max = rate.max(500);
-    let rate_r = rect(x, row2_cy, 148.0, ctrl_h);
+    let rate_r = rect(x, adv.y + 118.0, 148.0, 30.0);
     if ui.stepper("bk-rate", rate_r, &mut rate, (0, rate_max), 1, " MB/s") {
         backup::set_rate_limit_mb(rate);
         app.bk.stale();
     }
     ui.tip(rate_r, "Limita a taxa total de upload do backup em MB/s (0 = ilimitado).");
     let rate_note = if s.rate_limit_mb == 0 { "Ilimitado" } else { "Aplicado no envio normal" };
-    ui.c.text_fit(rect(x + 158.0, row2_cy, (w - 158.0).max(40.0), ctrl_h), rate_note, 12.0, MUTED, Align::Left, Weight::Regular);
+    ui.c.text_fit(rect(x + 158.0, adv.y + 118.0, (w - 158.0).max(40.0), 30.0), rate_note, 12.0, MUTED, Align::Left, Weight::Regular);
+    ly = adv.bottom() + 12.0;
+
+    // Cartão 3: Prisma Drive (Streaming sob demanda via Windows Cloud Files API).
+    let ss = app.bk.stream_status.clone();
+    let stream_busy = ss.busy || app.bk.stream_op_rx.is_some();
+    let stream_note = "Arquivos só na nuvem abrem sob demanda enquanto o Prisma estiver aberto na bandeja. Não escolha uma pasta dentro do OneDrive.";
+    let sn_h = Ui::banner_h(w, "", stream_note);
+    let stream_h = 136.0 + sn_h + if ss.error.is_some() { 26.0 } else { 0.0 };
+    let sc = rect(left_area.x, ly, cw, stream_h);
+    if ss.connected {
+        ui.card_on(sc);
+    } else {
+        ui.card(sc);
+    }
+    ui.title(rect(x, sc.y + 12.0, w - 110.0, 22.0), "Prisma Drive (Streaming)");
+    let (slbl, scol) = if stream_busy {
+        ("Aguarde…", ACCENT)
+    } else if ss.connected {
+        ("Conectado", OK)
+    } else if ss.enabled {
+        ("Reconectando", WARN)
+    } else {
+        ("Desligado", MUTED)
+    };
+    let sbw = (measure(slbl, 11.5, Weight::Semibold, None).0 + 26.0).max(60.0);
+    ui.badge_dot(sc.right() - 18.0 - sbw, sc.y + 12.0, 22.0, slbl, scol);
+
+    let mut sy = sc.y + 40.0;
+    ui.banner(rect(x, sy, w, sn_h), "", stream_note, if ss.connected { OK } else { ACCENT });
+    sy += sn_h + 8.0;
+
+    let path_info = if !ss.root.as_os_str().is_empty() {
+        format!("{} · {} atalhos", ss.root.display(), ss.placeholders)
+    } else {
+        "Nenhuma pasta montada ainda.".into()
+    };
+    ui.c.text_fit_raw(rect(x, sy, w, 18.0), &path_info, 12.0, TEXT2, Align::Left, Weight::Regular);
+    sy += 22.0;
+
+    if let Some(err) = &ss.error {
+        ui.c.text_fit_raw(rect(x, sy, w, 18.0), err, 11.5, WARN, Align::Left, Weight::Regular);
+        sy += 24.0;
+    }
+
+    let sb1 = (w * 0.38).floor().clamp(116.0, 152.0);
+    let sb2 = (w * 0.30).floor().clamp(94.0, 124.0);
+    let sb3 = (w - sb1 - sb2 - 12.0).max(88.0);
+    if ss.enabled || ss.connected {
+        if ui.button_tone("bk-str-off", rect(x, sy, sb1, 32.0), "Desligar", WARN, !stream_busy) {
+            ui.ask("bk-str-off-ask", "Desligar o Prisma Drive?", "Arquivos já baixados ficam como arquivos comuns no PC. Placeholders só na nuvem somem desta pasta (mas continuam seguros no Google Drive).");
+        }
+        if ui.answered("bk-str-off-ask") {
+            let (tx, rx) = channel();
+            let _ = std::thread::Builder::new().name("prisma-drive-off".into()).spawn(move || {
+                let _ = tx.send(backup::stream::disable().map(|()| "Prisma Drive desligado.".to_string()));
+            });
+            app.bk.stream_op_rx = Some(rx);
+            app.bk.stale();
+        }
+        if ui.button_ex("bk-str-sync", rect(x + sb1 + 6.0, sy, sb2, 32.0), "Sincronizar", false, ss.connected && !stream_busy) {
+            let (tx, rx) = channel();
+            let _ = std::thread::Builder::new().name("prisma-drive-sync".into()).spawn(move || {
+                let _ = tx.send(backup::stream::sync_placeholders().map(|n| format!("Prisma Drive atualizado ({n} itens).")));
+            });
+            app.bk.stream_op_rx = Some(rx);
+        }
+        if ui.button_ex("bk-str-free", rect(x + sb1 + sb2 + 12.0, sy, sb3, 32.0), "Liberar espaço", false, ss.connected && !stream_busy) {
+            let (tx, rx) = channel();
+            let _ = std::thread::Builder::new().name("prisma-drive-free".into()).spawn(move || {
+                let _ = tx.send(backup::stream::dehydrate_all().map(|n| format!("Espaço liberado em {n} arquivo(s).")));
+            });
+            app.bk.stream_op_rx = Some(rx);
+        }
+    } else {
+        if ui.button_ex("bk-str-on", rect(x, sy, (w * 0.56).clamp(168.0, 224.0), 32.0), "Escolher pasta e ativar…", false, s.logged_in && !stream_busy) {
+            pick(app, PICK_STREAM_DIR);
+        }
+    }
+    ly = sc.bottom() + 12.0;
+
+    // Cartão 4: Cofre de Criptografia E2EE (AES-256-GCM).
+    let vc_h = 104.0;
+    let vc = rect(left_area.x, ly, cw, vc_h);
+    ui.card(vc);
+    ui.title(rect(x, vc.y + 12.0, w - 110.0, 20.0), "Cofre E2EE (AES-256-GCM)");
+    let (vlbl, vcol) = if app.bk.vault_has_key { ("Chave ativa", OK) } else { ("Sem chave", MUTED) };
+    let vbw = (measure(vlbl, 11.5, Weight::Semibold, None).0 + 24.0).max(58.0);
+    ui.badge_dot(vc.right() - 18.0 - vbw, vc.y + 12.0, 22.0, vlbl, vcol);
+    ui.c.text_fit(rect(x, vc.y + 38.0, w, 18.0), "Guarde uma cópia de recuperação: sem a chave ninguém abre pastas cifradas.", 11.5, MUTED, Align::Left, Weight::Regular);
+    let vb1 = ((w - 8.0) / 2.0).floor();
+    if ui.button_ex("bk-vault-gen", rect(x, vc.y + 62.0, vb1, 30.0), if app.bk.vault_has_key { "Chave pronta" } else { "Gerar chave no Cofre" }, false, !app.bk.vault_has_key) {
+        match backup::crypto::ensure_vault_key() {
+            Ok(_) => {
+                app.bk.vault_has_key = true;
+                app.toast.info("Chave AES-256 gerada no Cofre do Windows");
+            }
+            Err(e) => app.toast.info(&e),
+        }
+    }
+    if ui.button_ex("bk-vault-exp", rect(x + vb1 + 8.0, vc.y + 62.0, w - vb1 - 8.0, 30.0), "Exportar recuperação…", false, app.bk.vault_has_key) {
+        pick(app, PICK_RECOVERY_DIR);
+    }
+    ly = vc.bottom() + 8.0;
+
+    let used_lh = (ly - left_area.y).max(200.0);
+    if (used_lh - prev_lh).abs() > 1.0 {
+        ACC_LEFT_H.with(|h| h.set(used_lh));
+        ui.s.needs_redraw = true;
+    }
+    ui.end_scroll();
 
     // Cartão 3 (coluna direita): Teste de velocidade de upload.
     let sp = rect(b.x + left_w + 12.0, b.y, b.w - left_w - 12.0, b.h);
@@ -1565,6 +1879,28 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
                 line.push(tr(&left(eta)).into_owned());
             }
         }
+    } else if !p.running {
+        if let Some(sum) = &s.last_summary {
+            if sum.files > 0 {
+                line.push(format!("↑ {} enviados", sum.files));
+            }
+            if sum.downloaded > 0 {
+                line.push(format!("↓ {} baixados", sum.downloaded));
+            }
+            if sum.moved > 0 {
+                line.push(format!("⇄ {} movidos", sum.moved));
+            }
+            if sum.conflicts > 0 {
+                line.push(format!("{} conflitos", sum.conflicts));
+            }
+            let trashed = sum.trashed_drive + sum.trashed_pc;
+            if trashed > 0 {
+                line.push(format!("{} lixeira", trashed));
+            }
+            if sum.resumed_bytes > 0 {
+                line.push(format!("{} retomados", size_text(sum.resumed_bytes)));
+            }
+        }
     }
     if s.rate_limit_mb > 0 {
         line.push(tr(&format!("Limite: {} MB/s", s.rate_limit_mb)).into_owned());
@@ -1616,7 +1952,7 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
 pub fn test_fill(d: &mut Data, page: &str) {
     use crate::backup::{ComboResult, Recommendation};
 
-    let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now(), is_file: false, ignore_build: true };
+    let folder = |id, name: &str, root: &str, sched| Folder { id, root: root.into(), name: name.into(), rules: Rules::default(), excl: DEFAULT_EXCL.iter().map(|s| s.to_string()).collect(), sched, last: copylist::now(), is_file: false, ignore_build: true, encrypted: false };
     d.folders = if page == "backup-empty" {
         Vec::new()
     } else {
@@ -1624,14 +1960,14 @@ pub fn test_fill(d: &mut Data, page: &str) {
             folder(1, "Documentos", r"C:\Users\a\Documents", Schedule::Weekly(0b0111110, 20 * 60 + 30)),
             folder(2, "Fotos da viagem com um nome bem comprido", r"D:\Fotos\Fotos da viagem com um nome bem comprido", Schedule::OnChange),
             folder(3, "Projetos", r"E:\Projetos", Schedule::Manual),
-            Folder { id: 4, root: r"C:\Users\a\Desktop\contrato-2026.pdf".into(), name: "contrato-2026.pdf".into(), rules: Rules::default(), excl: Vec::new(), sched: Schedule::OnChange, last: copylist::now(), is_file: true, ignore_build: false },
+            Folder { id: 4, root: r"C:\Users\a\Desktop\contrato-2026.pdf".into(), name: "contrato-2026.pdf".into(), rules: Rules::default(), excl: Vec::new(), sched: Schedule::OnChange, last: copylist::now(), is_file: true, ignore_build: false, encrypted: false },
         ]
     };
     let tree = backup_tree::test_tree(page == "backup-tree-add", d.folders.first().map(|f| f.excl.clone()).unwrap_or_default());
     if tree.id.is_some() && !d.folders.is_empty() {
         d.folders[0].excl = tree.excl.clone();
     }
-    let view = |f: &Folder, absent, n: [usize; 4], skipped| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), is_file: f.is_file, absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], skipped, scanned: true, sched: f.sched, next: f.sched.next(f.last) };
+    let view = |f: &Folder, absent, n: [usize; 4], skipped| FolderView { id: f.id, name: f.name.clone(), root: f.root.clone(), is_file: f.is_file, absent, both: n[0], local_only: n[1], remote_only: n[2], pending: n[3], skipped, scanned: true, sched: f.sched, next: f.sched.next(f.last), encrypted: f.encrypted };
     let views = if d.folders.is_empty() {
         Vec::new()
     } else {
@@ -1668,7 +2004,7 @@ pub fn test_fill(d: &mut Data, page: &str) {
         ..Default::default()
     };
     let rate_limit_mb = if matches!(page, "backup-account" | "backup-speedtest" | "backup") { 15 } else { 0 };
-    d.snap = Some(Snapshot { folders: views, progress, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32, rate_limit_mb, view_gen: 0 });
+    d.snap = Some(Snapshot { folders: views, progress, last_summary: None, has_client: true, logged_in: true, login_busy: false, login_error: None, threads: 6, chunk_mb: 32, rate_limit_mb, view_gen: 0 });
     d.sel = if matches!(page, "backup-file" | "backup-file-rules") { 4 } else { 1 };
     d.tab = match page {
         "backup-file-rules" => 1,
@@ -1764,6 +2100,7 @@ mod tests {
             last: 0,
             is_file,
             ignore_build: !is_file,
+            encrypted: false,
         };
         let list = vec![
             f(1, r"C:\Users\Ana\Docs\Sub", false),

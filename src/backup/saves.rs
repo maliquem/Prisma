@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::gdrive::rfc3339;
 use crate::sys::{u16_at, u32_at};
-use super::index::hex;
+use super::index::{hex, shared_hash_cache};
 use super::provider::{Ctl, Provider, Remote, Source, Up};
 
 pub const DEFAULT_KEEP: u32 = 10;
@@ -27,6 +27,8 @@ const PC_DIR: &str = "Jogos de PC";
 const EMU_DIR: &str = "Emuladores";
 const BEFORE: &str = " (antes de restaurar)";
 const MANIFEST: &str = "prisma-slot.json";
+/// Entrada opcional dentro do .zip contendo chaves `HKCU\Software\...` salvas pelo jogo.
+const REG_ENTRY: &str = "_prisma_registry.json";
 /// N de slots, um só para todos os PCs (decisão dela): `Game Saves/prisma-saves.json`.
 const SHARED: &str = "prisma-saves.json";
 /// `Emuladores/<nome>/prisma-emu.json` (fora de `saves` e `states`): `StateFrom` dos últimos save states.
@@ -88,6 +90,9 @@ struct GameCfg {
     on: bool,
     #[serde(default)]
     keep: Option<u32>,
+    /// Escolha de N pendente de envio ao Drive (persiste se o Prisma fechar antes do debounce de 700 ms).
+    #[serde(default)]
+    pending_keep: Option<u32>,
     /// A nuvem da Steam deste jogo está desligada pelo Prisma.
     #[serde(default)]
     steam_off: bool,
@@ -124,6 +129,9 @@ struct Config {
     pc: String,
     #[serde(default = "keep10")]
     keep: u32,
+    /// Escolha de N geral pendente de envio ao Drive.
+    #[serde(default)]
+    pending_keep: Option<u32>,
     #[serde(default)]
     steam_mode: SteamMode,
     #[serde(default)]
@@ -164,24 +172,31 @@ impl Shared {
         }
     }
 
-    /// Põe na config deste PC.
+    /// Põe na config deste PC, preservando escolhas `pending_keep` locais ainda não enviadas ao Drive.
     fn apply(&self, c: &mut Config) {
-        if let Some(k) = self.keep.filter(|&k| k > 0) {
-            c.keep = k.min(1000);
+        if c.pending_keep.is_none() {
+            if let Some(k) = self.keep.filter(|&k| k > 0) {
+                c.keep = k.min(1000);
+            }
         }
         for (n, e) in c.games.iter_mut() {
-            e.keep = self.games.get(n).copied();
+            if e.pending_keep.is_none() {
+                e.keep = self.games.get(n).copied();
+            }
         }
         // Jogo que este PC ainda não viu também leva o N (a resposta do `SaveConfig` já mostra o certo).
         for (n, &k) in &self.games {
-            c.games.entry(n.clone()).or_default().keep = Some(k);
+            let entry = c.games.entry(n.clone()).or_default();
+            if entry.pending_keep.is_none() {
+                entry.keep = Some(k);
+            }
         }
     }
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { pc: String::new(), keep: DEFAULT_KEEP, steam_mode: SteamMode::default(), games: BTreeMap::new(), emus: BTreeMap::new() }
+        Config { pc: String::new(), keep: DEFAULT_KEEP, pending_keep: None, steam_mode: SteamMode::default(), games: BTreeMap::new(), emus: BTreeMap::new() }
     }
 }
 
@@ -275,13 +290,215 @@ fn spot(portable: &str, g: &SaveGame) -> Option<Spot> {
     })
 }
 
-/// Arquivos do save neste PC, com o SHA-256 de cada um. Caminho que não existe aqui não conta.
+// ---------- Registro Windows (HKCU\Software\...) ----------
+
+/// Bloqueia chaves críticas do Windows, inicialização automática, políticas e classes.
+const HKCU_DENY_PREFIXES: &[&str] = &[
+    "software\\microsoft\\windows\\currentversion\\run",
+    "software\\microsoft\\windows\\currentversion\\policies",
+    "software\\microsoft\\windows\\currentversion\\explorer",
+    "software\\microsoft\\windows nt",
+    "software\\microsoft\\command processor",
+    "software\\policies",
+    "software\\classes",
+    "software\\wow6432node\\microsoft\\windows\\currentversion\\run",
+    "software\\wow6432node\\microsoft\\windows\\currentversion\\policies",
+];
+
+/// Valida se um caminho portável é uma chave de registro segura sob `HKCU\Software\<subchave>`.
+/// Devolve a subchave normalizada (sem o prefixo `HKCU\`) ou `None` se não for registro ou se for proibida.
+pub fn allowed_hkcu_path(portable: &str) -> Option<String> {
+    let norm = portable.trim().replace('/', "\\");
+    let low = norm.to_ascii_lowercase();
+    let sub = if let Some(rest) = low.strip_prefix("hkcu\\") {
+        &norm[norm.len() - rest.len()..]
+    } else if let Some(rest) = low.strip_prefix("hkey_current_user\\") {
+        &norm[norm.len() - rest.len()..]
+    } else {
+        return None;
+    };
+    let sub = sub.trim_matches('\\');
+    if sub.is_empty() || sub.chars().any(|c| c.is_control()) || sub.split('\\').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    let sub_low = sub.to_ascii_lowercase();
+    if !sub_low.starts_with("software\\") || sub_low == "software" {
+        return None;
+    }
+    // Exige ao menos `Software\<Fabricante>` (não permite varrer `Software` inteiro).
+    if sub_low.matches('\\').count() < 1 {
+        return None;
+    }
+    for deny in HKCU_DENY_PREFIXES {
+        if sub_low == *deny || sub_low.starts_with(&format!("{deny}\\")) {
+            return None;
+        }
+    }
+    Some(sub.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegValue {
+    pub name: String,
+    pub reg_type: u32,
+    pub data_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegKeyDump {
+    pub path: String,
+    #[serde(default)]
+    pub values: Vec<RegValue>,
+    #[serde(default)]
+    pub subkeys: Vec<RegKeyDump>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegSnapshot {
+    #[serde(default)]
+    pub roots: Vec<RegKeyDump>,
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn read_hkcu_tree(subkey: &str, depth: usize) -> Option<RegKeyDump> {
+    if depth > 8 {
+        return None;
+    }
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::*;
+    let wsub = crate::sys::wide(subkey);
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wsub.as_ptr()), None, KEY_READ, &mut hkey) }.is_err() {
+        return None;
+    }
+    let mut values = Vec::new();
+    let mut i = 0u32;
+    let mut name_buf = vec![0u16; 16_384];
+    let mut data_buf = vec![0u8; 8192];
+    loop {
+        let mut nlen = name_buf.len() as u32;
+        let mut dlen = data_buf.len() as u32;
+        let mut ty = 0u32;
+        let r = unsafe {
+            RegEnumValueW(
+                hkey,
+                i,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut nlen,
+                None,
+                Some(&mut ty),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut dlen),
+            )
+        };
+        if r == ERROR_MORE_DATA && (dlen as usize) > data_buf.len() {
+            data_buf.resize(dlen as usize, 0);
+            continue;
+        }
+        if r != ERROR_SUCCESS {
+            break;
+        }
+        let name = String::from_utf16_lossy(&name_buf[..nlen as usize]);
+        let data_b64 = crate::sys::quick::b64(&data_buf[..dlen as usize]);
+        values.push(RegValue { name, reg_type: ty, data_b64 });
+        i += 1;
+    }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    values.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let mut subkeys = Vec::new();
+    let mut names = crate::sys::reg::subkeys(crate::sys::reg::Hive::User, subkey);
+    names.sort_by_key(|n| n.to_lowercase());
+    for child in names {
+        let child_path = format!("{subkey}\\{child}");
+        if let Some(d) = read_hkcu_tree(&child_path, depth + 1) {
+            subkeys.push(d);
+        }
+    }
+    Some(RegKeyDump { path: subkey.to_string(), values, subkeys })
+}
+
+fn gather_registry(g: &SaveGame) -> RegSnapshot {
+    let mut roots = Vec::new();
+    for p in &g.paths {
+        if let Some(sub) = allowed_hkcu_path(p) {
+            if let Some(dump) = read_hkcu_tree(&sub, 0) {
+                roots.push(dump);
+            }
+        }
+    }
+    RegSnapshot { roots }
+}
+
+fn write_reg_dump(dump: &RegKeyDump) -> Res<()> {
+    let safe_sub = allowed_hkcu_path(&format!("HKCU\\{}", dump.path))
+        .ok_or((fail::INVALID, format!("chave de registro fora da allowlist: {}", dump.path)))?;
+    for v in &dump.values {
+        let bytes = b64_decode(&v.data_b64).ok_or((fail::FAILED, format!("valor base64 inválido no registro: {}", v.name)))?;
+        if !crate::sys::reg::write(crate::sys::reg::Hive::User, &safe_sub, &v.name, v.reg_type, &bytes) {
+            return Err((fail::FAILED, format!("não consegui gravar valor {} em HKCU\\{safe_sub}", v.name)));
+        }
+    }
+    for sub in &dump.subkeys {
+        write_reg_dump(sub)?;
+    }
+    Ok(())
+}
+
+fn restore_registry(snap: &RegSnapshot) -> Res<()> {
+    for root in &snap.roots {
+        let safe_sub = allowed_hkcu_path(&format!("HKCU\\{}", root.path))
+            .ok_or((fail::INVALID, format!("chave de registro bloqueada: {}", root.path)))?;
+        let _ = crate::sys::reg::delete_tree(crate::sys::reg::Hive::User, &safe_sub);
+        write_reg_dump(root)?;
+    }
+    Ok(())
+}
+
+/// Arquivos do save neste PC, com o SHA-256 de cada um (acelerado pelo cache persistente). Caminho que não existe aqui não conta.
 fn gather(g: &SaveGame) -> Res<Vec<LocalFile>> {
     let mut out = Vec::new();
+    let cache = shared_hash_cache();
     for (i, portable) in g.paths.iter().enumerate() {
+        if allowed_hkcu_path(portable).is_some() {
+            continue;
+        }
         let Some(s) = spot(portable, g) else { continue };
         let list: Vec<(String, PathBuf)> = match &s {
-            Spot::Dir(d) => super::scan::scan(d, &|_| false).unwrap_or_default().into_iter().map(|l| (l.rel.clone(), d.join(&l.rel))).collect(),
+            Spot::Dir(d) => super::scan::scan_parallel(d, false, &|_| false).unwrap_or_default().files.into_iter().map(|l| (l.rel.clone(), d.join(&l.rel))).collect(),
             Spot::File(d, n) => vec![(n.clone(), d.join(n))],
             Spot::Pattern(d, pat) => std::fs::read_dir(d)
                 .into_iter()
@@ -295,10 +512,11 @@ fn gather(g: &SaveGame) -> Res<Vec<LocalFile>> {
         };
         for (rel, abs) in list {
             let Some((size, mtime)) = super::scan::stat(&abs) else { continue };
-            let sha = Source::hash(&abs, size).map_err(disk_err)?;
+            let sha = cache.hash_cached(&abs, size, mtime).map_err(disk_err)?;
             out.push(LocalFile { root: i, rel, abs, size, mtime, sha: hex(&sha) });
         }
     }
+    cache.flush();
     out.sort_by(|a, b| (a.root, a.rel.to_lowercase()).cmp(&(b.root, b.rel.to_lowercase())));
     Ok(out)
 }
@@ -306,11 +524,106 @@ fn gather(g: &SaveGame) -> Res<Vec<LocalFile>> {
 /// Hash do conteúdo do save: caminho, tamanho e hash de cada arquivo (a data não entra: mesmo conteúdo,
 /// mesmo slot). Vazio: sem arquivos.
 fn digest(files: &[LocalFile]) -> Option<String> {
-    if files.is_empty() {
+    digest_with_reg(files, &RegSnapshot::default())
+}
+
+fn digest_with_reg(files: &[LocalFile], reg: &RegSnapshot) -> Option<String> {
+    if files.is_empty() && reg.roots.is_empty() {
         return None;
     }
-    let text: String = files.iter().map(|f| format!("{}\t{}\t{}\t{}\n", f.root, f.rel.to_lowercase(), f.size, f.sha)).collect();
+    let mut text: String = files.iter().map(|f| format!("{}\t{}\t{}\t{}\n", f.root, f.rel.to_lowercase(), f.size, f.sha)).collect();
+    if !reg.roots.is_empty() {
+        if let Ok(rj) = serde_json::to_string(reg) {
+            text.push_str("REG\t");
+            text.push_str(&rj);
+            text.push('\n');
+        }
+    }
     crate::sys::Sha::digest(text.as_bytes()).map(|d| hex(&d))
+}
+
+/// Resumo de diferenças entre um slot no Drive e o save local atual (prévia antes de restaurar).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotDiff {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged: usize,
+    pub registry_keys: usize,
+}
+
+fn diff_manifest_vs_local(m: &Manifest, local: &[LocalFile], reg_keys: usize) -> SlotDiff {
+    let mut local_map: HashMap<(usize, String), &LocalFile> = HashMap::with_capacity(local.len());
+    for f in local {
+        local_map.insert((f.root, f.rel.to_lowercase()), f);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(m.files.len());
+    let mut diff = SlotDiff { registry_keys: reg_keys, ..Default::default() };
+    for mf in &m.files {
+        let key = (mf.root, mf.rel.to_lowercase());
+        seen.insert(key.clone());
+        match local_map.get(&key) {
+            None => diff.added.push(mf.rel.clone()),
+            Some(lf) if lf.size == mf.size && (mf.sha256.is_empty() || lf.sha.eq_ignore_ascii_case(&mf.sha256)) => {
+                diff.unchanged += 1;
+            }
+            Some(_) => diff.modified.push(mf.rel.clone()),
+        }
+    }
+    for lf in local {
+        let key = (lf.root, lf.rel.to_lowercase());
+        if !seen.contains(&key) {
+            diff.removed.push(lf.rel.clone());
+        }
+    }
+    diff.added.sort();
+    diff.modified.sort();
+    diff.removed.sort();
+    diff
+}
+
+/// Compara o conteúdo de um `.zip` de slot com os arquivos atuais do save do jogo neste PC.
+pub fn diff_slot_summary(zip: &Path, g: &SaveGame) -> Result<SlotDiff, String> {
+    let mut f = std::fs::File::open(zip).map_err(|e| e.to_string())?;
+    let entries = zip_entries(&mut f).map_err(|e| e.to_string())?;
+    let man = entries.iter().find(|e| e.name == MANIFEST).ok_or("o slot não tem prisma-slot.json")?;
+    let mut mb = Vec::new();
+    zip_read(&mut f, man, &mut mb).map_err(|e| e.to_string())?;
+    let m: Manifest = serde_json::from_slice(&mb).map_err(|e| e.to_string())?;
+    let reg_keys = if let Some(re) = entries.iter().find(|e| e.name == REG_ENTRY) {
+        let mut rb = Vec::new();
+        if zip_read(&mut f, re, &mut rb).is_ok() {
+            serde_json::from_slice::<RegSnapshot>(&rb).map(|r| r.roots.len()).unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let local = gather(g).map_err(|(_, e)| e)?;
+    Ok(diff_manifest_vs_local(&m, &local, reg_keys))
+}
+
+/// Baixa o slot em uma thread de fundo para calcular `SlotDiff` sem travar a tela.
+pub fn preview_slot_diff(game: SaveGame, slot: String) -> std::sync::mpsc::Receiver<Result<SlotDiff, String>> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new().name("saves-diff".into()).spawn(move || {
+        let res = (|| -> Result<SlotDiff, String> {
+            let d = super::engine().drive().ok_or("rede: WinHTTP não abriu")?;
+            let s = saves();
+            let folder = s.folder(&*d, &[PC_DIR, &game.name], false).map_err(|(_, e)| e)?.ok_or("jogo sem slots no Drive")?;
+            let target = s.slots(&*d, &folder).map_err(|(_, e)| e)?.into_iter().find(|x| x.name == slot).ok_or("slot não encontrado")?;
+            let tmp_dir = s.dir.join("tmp");
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let tmp = tmp_dir.join(format!("diff-{}.zip", std::process::id()));
+            d.download(&target.id, &tmp)?;
+            let diff = diff_slot_summary(&tmp, &game);
+            let _ = std::fs::remove_file(&tmp);
+            diff
+        })();
+        let _ = tx.send(res);
+    });
+    rx
 }
 
 // ---------- tempo ----------
@@ -688,6 +1001,66 @@ fn zip_read(f: &mut std::fs::File, e: &ZipEntry, out: &mut dyn Write) -> std::io
     Ok(())
 }
 
+/// Sink de verificação que calcula SHA-256 e contagem de bytes em fluxo (sem guardar arquivo inteiro em RAM).
+struct VerifySink {
+    sha: crate::sys::Sha,
+    bytes: u64,
+}
+
+impl Write for VerifySink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sha.add(buf)?;
+        self.bytes += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Verifica diretório central, manifesto, CRC-32 e SHA-256 de todas as entradas do `.zip` em memória/stream
+/// ANTES de encostar na pasta real de saves do jogo.
+fn verify_zip_integrity(zip: &Path) -> Res<(Manifest, Option<RegSnapshot>)> {
+    let mut f = std::fs::File::open(zip).map_err(disk_err)?;
+    let entries = zip_entries(&mut f).map_err(disk_err)?;
+    let by_name: HashMap<&str, &ZipEntry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
+    let man_entry = by_name.get(MANIFEST).ok_or((fail::FAILED, "o slot não tem prisma-slot.json".to_string()))?;
+    let mut mb = Vec::new();
+    zip_read(&mut f, man_entry, &mut mb).map_err(disk_err)?;
+    let m: Manifest = serde_json::from_slice(&mb).map_err(disk_err)?;
+
+    for mf in &m.files {
+        let ze = by_name.get(mf.entry.as_str()).ok_or((fail::FAILED, format!("falta {} no zip", mf.entry)))?;
+        let mut sink = VerifySink { sha: crate::sys::Sha::new().map_err(disk_err)?, bytes: 0 };
+        zip_read(&mut f, ze, &mut sink).map_err(disk_err)?;
+        if sink.bytes != mf.size {
+            return Err((fail::FAILED, format!("tamanho divergente em {} no zip", mf.entry)));
+        }
+        if !mf.sha256.is_empty() {
+            let got = hex(&sink.sha.finish().map_err(disk_err)?);
+            if !got.eq_ignore_ascii_case(&mf.sha256) {
+                return Err((fail::FAILED, format!("SHA-256 inválido em {} no zip", mf.entry)));
+            }
+        }
+    }
+
+    let reg = if let Some(re) = by_name.get(REG_ENTRY) {
+        let mut rb = Vec::new();
+        zip_read(&mut f, re, &mut rb).map_err(disk_err)?;
+        let snap: RegSnapshot = serde_json::from_slice(&rb).map_err(disk_err)?;
+        for r in &snap.roots {
+            if allowed_hkcu_path(&format!("HKCU\\{}", r.path)).is_none() {
+                return Err((fail::INVALID, format!("chave de registro não permitida no slot: {}", r.path)));
+            }
+        }
+        Some(snap)
+    } else {
+        None
+    };
+
+    Ok((m, reg))
+}
+
 // ---------- Saves ----------
 
 impl Saves {
@@ -817,8 +1190,8 @@ impl Saves {
         Ok(v)
     }
 
-    /// Escreve o zip do save num arquivo temporário e envia como slot.
-    fn make_slot(&self, pv: &dyn Provider, folder: &str, g: &SaveGame, files: &[LocalFile], digest: &str, before: bool) -> Res<Slot> {
+    /// Escreve o zip do save num arquivo temporário e envia como slot (incluindo `_prisma_registry.json` se houver chaves HKCU).
+    fn make_slot(&self, pv: &dyn Provider, folder: &str, g: &SaveGame, files: &[LocalFile], reg: &RegSnapshot, digest: &str, before: bool) -> Res<Slot> {
         let pc = self.pc();
         let ft = now_ft();
         let name = slot_name(&local_stamp(), &pc, before);
@@ -839,6 +1212,9 @@ impl Saves {
         let write = || -> std::io::Result<u64> {
             let mut z = ZipOut::create(&tmp)?;
             z.add(MANIFEST, &mut serde_json::to_vec_pretty(&m).unwrap_or_default().as_slice())?;
+            if !reg.roots.is_empty() {
+                z.add(REG_ENTRY, &mut serde_json::to_vec_pretty(reg).unwrap_or_default().as_slice())?;
+            }
             for (f, mf) in files.iter().zip(&m.files) {
                 let mut src = std::fs::OpenOptions::new().read(true).share_mode(7).open(&f.abs)?;
                 z.add(&mf.entry, &mut src)?;
@@ -897,9 +1273,56 @@ impl Saves {
         let res = pv.upload(&up, &Ctl { sent: &|_| {}, hold: &|| {} });
         let _ = std::fs::remove_file(&tmp);
         res.map_err(drive_err)?;
-        sh.apply(&mut self.cfg.lock().unwrap());
+        {
+            let mut c = self.cfg.lock().unwrap();
+            match game {
+                None => c.pending_keep = None,
+                Some(n) => {
+                    if let Some(g) = c.games.get_mut(n) {
+                        g.pending_keep = None;
+                    }
+                }
+            }
+            sh.apply(&mut c);
+        }
         self.save_cfg();
         Ok(())
+    }
+
+    /// Persiste imediatamente a escolha local de `keep` antes mesmo do debounce de 700 ms da UI.
+    fn record_pending_keep(&self, game: Option<&str>, value: u32) {
+        {
+            let mut c = self.cfg.lock().unwrap();
+            match game {
+                None => {
+                    let k = value.clamp(1, 1000);
+                    c.keep = k;
+                    c.pending_keep = Some(k);
+                }
+                Some(n) => {
+                    let e = c.games.entry(n.to_string()).or_default();
+                    let k = (value > 0).then_some(value.min(1000));
+                    e.keep = k;
+                    e.pending_keep = Some(value.min(1000));
+                }
+            }
+        }
+        self.save_cfg();
+    }
+
+    /// Lista todos os `pending_keep` ainda não enviados ao Drive (geral + por jogo).
+    fn pending_keeps(&self) -> Vec<(Option<String>, u32)> {
+        let c = self.cfg.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(k) = c.pending_keep.filter(|&k| k > 0) {
+            out.push((None, k));
+        }
+        for (name, g) in &c.games {
+            if let Some(k) = g.pending_keep {
+                out.push((Some(name.clone()), k));
+            }
+        }
+        out
     }
 
     /// N do jogo lido do Drive antes de aparar; sem Drive, vale o último lido.
@@ -914,14 +1337,15 @@ impl Saves {
     pub fn backup_game(&self, pv: &dyn Provider, g: &SaveGame) -> Res<Option<SaveSlot>> {
         self.remember(g);
         let files = gather(g)?;
-        let cur = digest(&files).ok_or((fail::NOT_FOUND, "nenhum arquivo de save achado neste PC".to_string()))?;
+        let reg = gather_registry(g);
+        let cur = digest_with_reg(&files, &reg).ok_or((fail::NOT_FOUND, "nenhum arquivo de save achado neste PC".to_string()))?;
         let folder = self.folder(pv, &[PC_DIR, &g.name], true)?.unwrap_or_default();
         let mut slots = self.slots(pv, &folder)?;
         if slots.iter().find(|s| !s.before).is_some_and(|s| s.digest == cur) {
             self.backed(&g.name, cur);
             return Ok(None);
         }
-        let s = self.make_slot(pv, &folder, g, &files, &cur, false)?;
+        let s = self.make_slot(pv, &folder, g, &files, &reg, &cur, false)?;
         self.backed(&g.name, cur.clone());
         slots.insert(0, s.clone());
         self.trim(pv, &slots, self.keep_now(pv, &g.name));
@@ -964,7 +1388,11 @@ impl Saves {
         // A tela do jogo abre com o N que outro PC possa ter mudado (o `SaveConfig` responde com o lido).
         let _ = self.keep_now(pv, name);
         let g = self.cfg.lock().unwrap().games.get(name).map(|c| c.game.clone());
-        let cur = g.and_then(|g| gather(&g).ok()).and_then(|f| digest(&f));
+        let cur = g.and_then(|g| {
+            let f = gather(&g).ok()?;
+            let r = gather_registry(&g);
+            digest_with_reg(&f, &r)
+        });
         Ok(self.slots(pv, &folder)?.iter().map(|s| link_slot(s, cur.as_deref())).collect())
     }
 
@@ -998,7 +1426,11 @@ impl Saves {
         }
         pv.mark(&s.id, &s.at, &s.label, s.pinned).map_err(drive_err)?;
         let g = self.cfg.lock().unwrap().games.get(name).map(|c| c.game.clone());
-        let cur = g.and_then(|g| gather(&g).ok()).and_then(|f| digest(&f));
+        let cur = g.and_then(|g| {
+            let f = gather(&g).ok()?;
+            let r = gather_registry(&g);
+            digest_with_reg(&f, &r)
+        });
         Ok(link_slot(&s, cur.as_deref()))
     }
 
@@ -1038,7 +1470,8 @@ impl Saves {
     /// Devolve o slot "antes de restaurar" e os arquivos daqui que o slot não tem (foram para a Lixeira).
     fn restore_from(&self, pv: &dyn Provider, folder: &str, g: &SaveGame, target: &Slot, slots: &mut Vec<Slot>) -> Res<(Option<SaveSlot>, Vec<LocalFile>)> {
         let files = gather(g)?;
-        let cur = digest(&files);
+        let reg = gather_registry(g);
+        let cur = digest_with_reg(&files, &reg);
         if cur.as_deref() == Some(target.digest.as_str()) {
             self.set_base(&g.name, cur);
             return Ok((None, Vec::new()));
@@ -1046,7 +1479,7 @@ impl Saves {
         let mut before = None;
         if let Some(c) = &cur {
             if !slots.iter().any(|s| &s.digest == c) {
-                let s = self.make_slot(pv, folder, g, &files, c, true)?;
+                let s = self.make_slot(pv, folder, g, &files, &reg, c, true)?;
                 slots.insert(0, s.clone());
                 before = Some(link_slot(&s, None));
             }
@@ -1066,20 +1499,17 @@ impl Saves {
         Ok((before, gone))
     }
 
-    /// Extrai o zip ao lado de cada pasta (`.prisma-novo`) e só então troca; a pasta antiga vai para a
-    /// Lixeira do Windows. Devolve o hash do conteúdo restaurado e os arquivos de `old` que o slot não tem.
+    /// Verifica 100% da integridade (diretório central + CRC32 + SHA-256) ANTES de tocar na pasta real,
+    /// extrai o zip ao lado de cada pasta (`.prisma-novo`), troca atomicamente e restaura eventuais chaves HKCU.
     fn apply(&self, zip: &Path, g: &SaveGame, old: &[LocalFile]) -> Res<(String, Vec<LocalFile>)> {
+        let (m, reg_snap) = verify_zip_integrity(zip)?;
         let mut f = std::fs::File::open(zip).map_err(disk_err)?;
         let entries = zip_entries(&mut f).map_err(disk_err)?;
-        let man = entries.iter().find(|e| e.name == MANIFEST).ok_or((fail::FAILED, "o slot não tem prisma-slot.json".to_string()))?;
-        let mut mb = Vec::new();
-        zip_read(&mut f, man, &mut mb).map_err(disk_err)?;
-        let m: Manifest = serde_json::from_slice(&mb).map_err(disk_err)?;
         // O caminho vem do slot; o jogo atual resolve neste PC (`<path-to-game>` daqui).
         let here = SaveGame { paths: m.paths.clone(), ..g.clone() };
         let mut spots = Vec::new();
         for (i, p) in m.paths.iter().enumerate() {
-            if !m.files.iter().any(|x| x.root == i) {
+            if allowed_hkcu_path(p).is_some() || !m.files.iter().any(|x| x.root == i) {
                 continue;
             }
             let s = spot(p, &here).ok_or((fail::NOT_FOUND, format!("o caminho {p} não existe neste PC (abra o jogo uma vez)")))?;
@@ -1151,6 +1581,9 @@ impl Saves {
                 }
             }
         }
+        if let Some(snap) = reg_snap {
+            restore_registry(&snap)?;
+        }
         Ok((m.digest, gone))
     }
 
@@ -1165,7 +1598,8 @@ impl Saves {
         let Some(folder) = self.folder(pv, &[PC_DIR, &g.name], false)? else { return Ok(done(None)) };
         let mut slots = self.slots(pv, &folder)?;
         let files = gather(g)?;
-        let cur = digest(&files);
+        let reg = gather_registry(g);
+        let cur = digest_with_reg(&files, &reg);
         let base = self.base(&g.name);
         let pc = self.pc();
         match decide(cur.as_deref(), base.as_ref(), &slots, &pc) {
@@ -1763,6 +2197,22 @@ pub struct Overview {
 
 pub fn overview() -> Overview {
     saves().overview()
+}
+
+/// Persiste imediatamente no disco a escolha pendente de `keep` (evita perda se fechar antes de 700 ms).
+pub fn set_pending_keep(game: Option<&str>, keep: u32) {
+    saves().record_pending_keep(game, keep);
+}
+
+/// Reenvia ao Drive quaisquer escolhas `pending_keep` salvas localmente numa sessão anterior.
+pub fn flush_pending_keeps() {
+    if !super::oauth::logged_in() {
+        return;
+    }
+    for (game, keep) in saves().pending_keeps() {
+        let key = game.clone().unwrap_or_default();
+        let _ = submit(&key, Job::Keep(game, Some(keep)));
+    }
 }
 
 pub fn pc_name() -> String {
@@ -2769,6 +3219,96 @@ mod tests {
         let st = run(&s, &fake, Job::BackupPack { slug: "vp".into(), kind: "texturas".into(), pack_path: pack.to_string_lossy().into_owned(), digest_blake3: "digest-2".into() });
         assert!(matches!(st, SaveState::Done { slot: Some(_), .. }));
         assert!(s.cfg.lock().unwrap().games["GameTranslation - vp (texturas)"].game.paths.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn saves_10x_pending_keep_zip_verify_diff_e_registry_allowlist() {
+        // 1) Allowlist estrita de HKCU\Software\... bloqueia Run, Policies, Classes e traversal.
+        assert_eq!(allowed_hkcu_path(r"HKCU\Software\MeuEstudio\Jogo1").as_deref(), Some(r"Software\MeuEstudio\Jogo1"));
+        assert_eq!(allowed_hkcu_path(r"HKEY_CURRENT_USER/Software/Indie/Save").as_deref(), Some(r"Software\Indie\Save"));
+        assert_eq!(allowed_hkcu_path(r"HKCU\Software"), None);
+        assert_eq!(allowed_hkcu_path(r"HKLM\Software\Jogo"), None);
+        assert_eq!(allowed_hkcu_path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"), None);
+        assert_eq!(allowed_hkcu_path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\System"), None);
+        assert_eq!(allowed_hkcu_path(r"HKCU\Software\Classes\.exe"), None);
+        assert_eq!(allowed_hkcu_path(r"HKCU\Software\Jogo\..\Policies"), None);
+        assert_eq!(allowed_hkcu_path(r"%APPDATA%\Jogo"), None);
+
+        // 2) Round-trip de serialização de RegSnapshot e Base64.
+        let snap = RegSnapshot {
+            roots: vec![RegKeyDump {
+                path: r"Software\PrismaTeste\Save".into(),
+                values: vec![RegValue { name: "Level".into(), reg_type: 4, data_b64: crate::sys::quick::b64(&[1, 0, 0, 0]) }],
+                subkeys: vec![],
+            }],
+        };
+        let json = serde_json::to_string(&snap).unwrap();
+        let parsed: RegSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, snap);
+        assert_eq!(b64_decode(&parsed.roots[0].values[0].data_b64), Some(vec![1, 0, 0, 0]));
+
+        // 3) Persistência imediata de `pending_keep` sobrevive a reinício antes do Drive.
+        let base = std::env::temp_dir().join(format!("prisma-saves-10x-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let s1 = Saves::new(base.join("state"), &["Game Saves"], "PC");
+        s1.record_pending_keep(None, 25);
+        s1.record_pending_keep(Some("Hollow Knight"), 40);
+        let s2 = Saves::new(base.join("state"), &["Game Saves"], "PC");
+        assert_eq!(s2.keep(""), 25);
+        assert_eq!(s2.keep("Hollow Knight"), 40);
+        assert_eq!(s2.pending_keeps().len(), 2);
+
+        // 4) `verify_zip_integrity` rejeita SHA-256 adulterado ANTES de tocar na pasta live, e `diff_slot_summary` lista diffs.
+        let save_dir = base.join("jogo").join("save");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::write(save_dir.join("a.sav"), b"local-igual").unwrap();
+        std::fs::write(save_dir.join("b.sav"), b"local-mudou").unwrap();
+        std::fs::write(save_dir.join("extra.sav"), b"so-local").unwrap();
+
+        let g = SaveGame { name: "J".into(), paths: vec!["<path-to-game>\\save".into()], install_dir: base.join("jogo").display().to_string(), steam_appid: 0 };
+        let h_a = hex(&crate::sys::Sha::digest(b"local-igual").unwrap());
+        let h_b_slot = hex(&crate::sys::Sha::digest(b"slot-antigo").unwrap());
+        let h_c = hex(&crate::sys::Sha::digest(b"so-slot").unwrap());
+        let m = Manifest {
+            game: "J".into(),
+            pc: "PC".into(),
+            taken_at: 1,
+            digest: "d1".into(),
+            paths: g.paths.clone(),
+            files: vec![
+                MFile { root: 0, rel: "a.sav".into(), entry: "s/a.sav".into(), size: 11, sha256: h_a.clone(), mtime: 0 },
+                MFile { root: 0, rel: "b.sav".into(), entry: "s/b.sav".into(), size: 11, sha256: h_b_slot, mtime: 0 },
+                MFile { root: 0, rel: "c.sav".into(), entry: "s/c.sav".into(), size: 7, sha256: h_c, mtime: 0 },
+            ],
+        };
+        let good_zip = base.join("good.zip");
+        let mut z = ZipOut::create(&good_zip).unwrap();
+        z.add(MANIFEST, &mut serde_json::to_vec(&m).unwrap().as_slice()).unwrap();
+        z.add("s/a.sav", &mut &b"local-igual"[..]).unwrap();
+        z.add("s/b.sav", &mut &b"slot-antigo"[..]).unwrap();
+        z.add("s/c.sav", &mut &b"so-slot"[..]).unwrap();
+        z.finish().unwrap();
+
+        assert!(verify_zip_integrity(&good_zip).is_ok());
+        let diff = diff_slot_summary(&good_zip, &g).unwrap();
+        assert_eq!(diff.unchanged, 1);
+        assert_eq!(diff.added, vec!["c.sav"]);
+        assert_eq!(diff.modified, vec!["b.sav"]);
+        assert_eq!(diff.removed, vec!["extra.sav"]);
+
+        // ZIP com hash divergente do manifesto é rejeitado antes de tocar no save ao vivo.
+        let bad_zip = base.join("bad.zip");
+        let mut z2 = ZipOut::create(&bad_zip).unwrap();
+        z2.add(MANIFEST, &mut serde_json::to_vec(&m).unwrap().as_slice()).unwrap();
+        z2.add("s/a.sav", &mut &b"ADULTERADO!"[..]).unwrap();
+        z2.add("s/b.sav", &mut &b"slot-antigo"[..]).unwrap();
+        z2.add("s/c.sav", &mut &b"so-slot"[..]).unwrap();
+        z2.finish().unwrap();
+        assert!(verify_zip_integrity(&bad_zip).is_err());
+        assert!(s2.apply(&bad_zip, &g, &gather(&g).unwrap()).is_err());
+        assert_eq!(std::fs::read(save_dir.join("a.sav")).unwrap(), b"local-igual");
 
         let _ = std::fs::remove_dir_all(&base);
     }
