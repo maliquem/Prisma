@@ -35,6 +35,7 @@
 // A página usa snapshot(); has_client, logged_in, next_run e COUNTING ficam na API sem chamador.
 #![allow(dead_code)]
 
+pub mod crypto;
 pub mod drivefs;
 pub(crate) mod gdrive;
 pub(crate) mod http;
@@ -47,7 +48,9 @@ mod run;
 pub mod saves;
 mod scan;
 mod schedule;
+pub mod snapshots;
 mod speedtest;
+pub mod stream;
 pub mod torrent;
 
 use std::path::{Path, PathBuf};
@@ -55,7 +58,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use plan::{inside, join, Item, Rules, Sim, Status, DEFAULT_EXCL};
-pub use run::Progress;
+pub use provider::Revision;
+pub use run::{AuditReport, Progress, Summary};
 pub use scan::Skipped;
 pub use schedule::Schedule;
 pub use speedtest::{ComboResult, Recommendation, SpeedTestSnapshot};
@@ -77,6 +81,8 @@ pub struct Folder {
     pub is_file: bool,
     /// Pula automaticamente pastas de build, dependências e cache (ex.: `node_modules`, `target`, `.venv`).
     pub ignore_build: bool,
+    /// Criptografia ponta a ponta (AES-256-GCM) antes de enviar ao Google Drive.
+    pub encrypted: bool,
 }
 
 impl Folder {
@@ -123,12 +129,14 @@ pub struct FolderView {
     pub scanned: bool,
     pub sched: Schedule,
     pub next: Option<i64>,
+    pub encrypted: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub folders: Vec<FolderView>,
     pub progress: Progress,
+    pub last_summary: Option<Summary>,
     pub has_client: bool,
     pub logged_in: bool,
     pub login_busy: bool,
@@ -165,6 +173,8 @@ pub fn start() {
     let e = engine().clone();
     let _ = std::thread::Builder::new().name("backup".into()).spawn(move || e.serve());
     torrent::start();
+    stream::start_if_enabled();
+    saves::flush_pending_keeps();
 }
 
 pub fn folders() -> Vec<Folder> {
@@ -236,11 +246,13 @@ fn add_inner(root: &Path, excl: Vec<String>, sched: Schedule, start_now: bool) -
         let name = unique_name(&list, root, false);
         let id = e.next_id.fetch_add(1, Relaxed);
         let excl = clean(excl);
-        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched, last: 0, is_file: false, ignore_build: true });
+        list.push(Folder { id, root: root.to_path_buf(), name, rules: Rules::default(), excl, sched, last: 0, is_file: false, ignore_build: true, encrypted: false });
         id
     };
     e.save_folders();
-    let _ = std::fs::remove_file(e.idx_path(id));
+    let idx = e.idx_path(id);
+    let _ = std::fs::remove_file(&idx);
+    let _ = std::fs::remove_file(index::wal_path(&idx));
     if start_now {
         e.kick_one(id);
     } else {
@@ -262,11 +274,13 @@ pub fn add_file(path: &Path) -> Result<u32, &'static str> {
         }
         let name = unique_name(&list, path, true);
         let id = e.next_id.fetch_add(1, Relaxed);
-        list.push(Folder { id, root: path.to_path_buf(), name, rules: Rules::default(), excl: Vec::new(), sched: Schedule::default(), last: 0, is_file: true, ignore_build: false });
+        list.push(Folder { id, root: path.to_path_buf(), name, rules: Rules::default(), excl: Vec::new(), sched: Schedule::default(), last: 0, is_file: true, ignore_build: false, encrypted: false });
         id
     };
     e.save_folders();
-    let _ = std::fs::remove_file(e.idx_path(id));
+    let idx = e.idx_path(id);
+    let _ = std::fs::remove_file(&idx);
+    let _ = std::fs::remove_file(index::wal_path(&idx));
     e.kick_one(id);
     Ok(id)
 }
@@ -277,7 +291,9 @@ pub fn remove(id: u32) {
     e.folders.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.id != id);
     e.save_folders();
     e.forget_view(id);
-    let _ = std::fs::remove_file(e.idx_path(id));
+    let idx = e.idx_path(id);
+    let _ = std::fs::remove_file(&idx);
+    let _ = std::fs::remove_file(index::wal_path(&idx));
 }
 
 fn change(id: u32, f: impl FnOnce(&mut Folder)) {
@@ -317,6 +333,55 @@ pub fn set_excl(id: u32, excl: Vec<String>) {
 
 pub fn set_ignore_build(id: u32, on: bool) {
     change_excl(id, |f| f.ignore_build = on);
+}
+
+/// Liga ou desliga criptografia ponta a ponta (AES-256-GCM) para esta pasta; ao ligar, garante a chave no Cofre do Windows.
+pub fn set_encrypted(id: u32, on: bool) -> Result<(), String> {
+    if on {
+        crypto::ensure_vault_key()?;
+    }
+    change(id, |f| f.encrypted = on);
+    Ok(())
+}
+
+/// Audita a integridade no Drive sem baixar o corpo dos arquivos (compara metadados + `sha256Checksum`).
+pub fn audit_integrity(folder_id: u32) -> AuditReport {
+    if !oauth::logged_in() {
+        return AuditReport { folder_id, error: Some(oauth::NEED_LOGIN.into()), ..Default::default() };
+    }
+    let e = engine();
+    let Some(drive) = e.drive() else {
+        return AuditReport { folder_id, error: Some("rede: WinHTTP não abriu".into()), ..Default::default() };
+    };
+    e.audit_integrity_with(&*drive, folder_id)
+}
+
+/// Snapshots temporais gravados localmente para uma pasta (mais recente primeiro).
+pub fn list_snapshots(folder_id: u32) -> Vec<snapshots::SnapshotMeta> {
+    snapshots::list_snapshots(&engine().dir, folder_id)
+}
+
+/// Restaura um snapshot temporal para uma pasta de recuperação escolhida pela usuária (sem sobrescrever o vivo).
+pub fn restore_snapshot(snapshot_path: PathBuf, dest_dir: PathBuf) -> Result<snapshots::RestoreSummary, String> {
+    if !oauth::logged_in() {
+        return Err(oauth::NEED_LOGIN.into());
+    }
+    let drive = engine().drive().ok_or("rede: WinHTTP não abriu")?;
+    let key = crypto::read_vault_key();
+    snapshots::restore_snapshot_to(&*drive, &snapshot_path, &dest_dir, key.as_ref())
+}
+
+/// Lista as revisões no Drive de um arquivo específico rastreado pelo índice da pasta.
+pub fn list_file_revisions(folder_id: u32, rel: &str) -> Result<Vec<Revision>, String> {
+    if !oauth::logged_in() {
+        return Err(oauth::NEED_LOGIN.into());
+    }
+    let e = engine();
+    let ix = index::Index::load(&e.idx_path(folder_id));
+    let entry = ix.files.get(rel).filter(|x| !x.id.is_empty()).ok_or("arquivo não encontrado no índice")?;
+    let drive = e.drive().ok_or("rede: WinHTTP não abriu")?;
+    use provider::Provider;
+    drive.list_revisions(&entry.id)
 }
 
 fn change_excl(id: u32, f: impl FnOnce(&mut Folder)) {
@@ -387,6 +452,7 @@ pub fn snapshot() -> Snapshot {
                 scanned: v.is_some(),
                 next: f.sched.next(f.last),
                 sched: f.sched,
+                encrypted: f.encrypted,
                 name: f.name,
                 root: f.root,
             }
@@ -395,6 +461,7 @@ pub fn snapshot() -> Snapshot {
     Snapshot {
         folders,
         progress: e.progress(),
+        last_summary: e.last_summary(),
         has_client: oauth::has_client(),
         logged_in: oauth::logged_in(),
         login_busy: LOGIN_BUSY.load(Relaxed),
@@ -642,7 +709,7 @@ mod test {
             e.lim_files.store(f, Relaxed);
             e.lim_pct.store(p, Relaxed);
         }
-        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0, is_file: false, ignore_build: true }];
+        *e.folders.lock().unwrap() = vec![Folder { id: 1, root: root.into(), name, rules, excl, sched: Schedule::Manual, last: 0, is_file: false, ignore_build: true, encrypted: false }];
         let Some(drive) = e.drive() else { return 2 };
         let check = std::env::args().any(|a| a == "--backup-check");
         let s = e.round(Some(&*drive as &dyn Provider), check, None);
@@ -730,6 +797,7 @@ mod tests {
             last: 0,
             is_file,
             ignore_build: !is_file,
+            encrypted: false,
         };
         let list = vec![
             f(1, r"C:\A\relatorio.pdf", "relatorio.pdf", true),

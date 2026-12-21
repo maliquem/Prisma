@@ -33,6 +33,7 @@ const DEFAULT_UPLOAD_THREADS: u32 = 2;
 /// Espera após bater o limite diário de 750 GB do Google Drive antes de tentar retomar.
 const QUOTA_RETRY_SECS: u64 = 30 * 60;
 const POLL_SECS: u64 = 3;
+const ACTIVE_POLL_MS: u64 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -791,14 +792,15 @@ fn run_job_inner(m: &Arc<Manager>, hash: &str) -> Result<(), String> {
             }
         }
 
-        // 1. Drena resultados dos uploads concluídos.
+        // 1. Drena resultados dos uploads concluídos, libera o disco na hora após SHA-256 e já sobrepõe o lote N+1.
+        let mut freed_any = false;
         while let Ok(ev) = done_rx.try_recv() {
             in_flight_uploads = in_flight_uploads.saturating_sub(1);
             {
                 let mut s = m.st.lock().unwrap_or_else(|e| e.into_inner());
                 s.active_uploads.retain(|r| r != &ev.rel);
             }
-            let has_other_downloading = job.items.iter().any(|i| i.index != ev.index && i.state == ItemState::Downloading);
+            let has_more_dl = job.items.iter().any(|i| i.index != ev.index && matches!(i.state, ItemState::Downloading | ItemState::Queued));
             if let Some(it) = job.items.iter_mut().find(|i| i.index == ev.index) {
                 match ev.res {
                     Ok(drive_id) => {
@@ -807,16 +809,22 @@ fn run_job_inner(m: &Arc<Manager>, hash: &str) -> Result<(), String> {
                         // Desmarca no qBittorrent e apaga do HD local; se não conseguir apagar, mantém como `Failed`
                         // para continuar contando na cota de disco (e já guarda `drive_id` para não reenviar).
                         let _ = qbt.set_file_prio(hash, &[it.index], 0);
-                        let resume_after = !m.stop.load(Relaxed) && has_other_downloading;
+                        let resume_after = !m.stop.load(Relaxed) && has_more_dl;
                         match safe_local_path(&save_root, &it.rel) {
                             Some(local) => match remove_local_file(&qbt, hash, &save_root, &local, resume_after) {
-                                Ok(()) => it.state = ItemState::Done,
+                                Ok(()) => {
+                                    it.state = ItemState::Done;
+                                    freed_any = true;
+                                }
                                 Err(e) => {
                                     it.state = ItemState::Failed;
                                     it.error = format!("Enviado ao Drive, mas não consegui apagar do PC: {e}");
                                 }
                             },
-                            None => it.state = ItemState::Done,
+                            None => {
+                                it.state = ItemState::Done;
+                                freed_any = true;
+                            }
                         }
                     }
                     Err(err) if is_daily_quota_error(&err) => {
@@ -877,6 +885,32 @@ fn run_job_inner(m: &Arc<Manager>, hash: &str) -> Result<(), String> {
         };
 
         if !quota_waiting {
+            // 1b. Pipelining imediato: assim que qualquer arquivo do lote N termina o upload e libera disco,
+            // ativa imediatamente o lote N+1 no qBittorrent sem esperar os demais uploads ou o próximo poll.
+            if freed_any && !m.stop.load(Relaxed) {
+                let quota_gb = m.st.lock().unwrap_or_else(|e| e.into_inner()).settings.quota_gb;
+                let quota_bytes = (quota_gb as u64) << 30;
+                let (to_enable, oversized) = plan_window(&job.items, quota_bytes);
+                if !oversized.is_empty() {
+                    for pos in oversized {
+                        job.items[pos].state = ItemState::Failed;
+                        job.items[pos].error = format!("Arquivo maior que a cota local ({quota_gb} GB).");
+                    }
+                    sync_job(m, &job);
+                }
+                if !to_enable.is_empty() {
+                    let ids: Vec<u32> = to_enable.iter().map(|&p| job.items[p].index).collect();
+                    if qbt.set_file_prio(hash, &ids, 1).is_ok() {
+                        for pos in to_enable {
+                            job.items[pos].state = ItemState::Downloading;
+                        }
+                        sync_job(m, &job);
+                        let _ = qbt.start(hash);
+                        qbt_started = true;
+                    }
+                }
+            }
+
             // 3b. Itens já enviados ao Drive que só faltaram apagar do PC (após retry de falha de remoção).
             let mut cleaned_any = false;
             let has_dl = job.items.iter().any(|i| i.state == ItemState::Downloading);
@@ -1010,7 +1044,10 @@ fn run_job_inner(m: &Arc<Manager>, hash: &str) -> Result<(), String> {
             return Ok(());
         }
 
-        m.wait(Duration::from_secs(POLL_SECS));
+        // Poll mais rápido (1 s) enquanto há downloads ativos e slots de upload livres para sobrepor lotes.
+        let fast_poll = job.items.iter().any(|i| i.state == ItemState::Downloading) && in_flight_uploads < upload_threads;
+        let wait_dur = if fast_poll { Duration::from_millis(ACTIVE_POLL_MS) } else { Duration::from_secs(POLL_SECS) };
+        m.wait(wait_dur);
     }
 }
 
@@ -1277,5 +1314,33 @@ mod tests {
         assert_eq!(split_url_port("http://127.0.0.1"), ("http://127.0.0.1".into(), "8080".into()));
         assert_eq!(join_url_port("127.0.0.1", "8081"), "http://127.0.0.1:8081");
         assert_eq!(join_url_port("http://127.0.0.1:8080", "8081"), "http://127.0.0.1:8081");
+    }
+
+    #[test]
+    fn pipeline_sobrepoe_lote_n_plus_1_enquanto_lote_n_sobe() {
+        let quota = 100 << 30;
+        let mut items = vec![
+            item(0, 45, ItemState::Uploading),
+            item(1, 45, ItemState::Uploading),
+            item(2, 40, ItemState::Queued),
+            item(3, 30, ItemState::Queued),
+        ];
+        // 90 GB em upload: item 2 (40 GB) ainda não cabe na cota de 100 GB.
+        let (en0, over0) = plan_window(&items, quota);
+        assert!(en0.is_empty() && over0.is_empty());
+
+        // Item 0 termina upload + SHA-256 e é apagado do HD (Done) -> cai para 45 GB em disco
+        // enquanto item 1 (45 GB) AINDA está subindo -> item 2 (40 GB) entra imediatamente no download!
+        items[0].state = ItemState::Done;
+        let (en1, over1) = plan_window(&items, quota);
+        assert_eq!(en1, vec![2]);
+        assert!(over1.is_empty());
+        items[2].state = ItemState::Downloading;
+
+        // Item 1 termina e libera mais 45 GB -> item 3 (30 GB) entra no download junto com item 2 (40 GB).
+        items[1].state = ItemState::Done;
+        let (en2, over2) = plan_window(&items, quota);
+        assert_eq!(en2, vec![3]);
+        assert!(over2.is_empty());
     }
 }

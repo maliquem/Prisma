@@ -6,10 +6,16 @@
 //! Windows entra trocado (`plan::fix_name`) e o id liga os dois.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use super::plan;
-use super::provider::Change;
+use super::provider::{Change, Source};
+
+/// Máximo de entradas guardadas no cache local persistente `(caminho, tamanho, mtime) -> sha256`.
+const HASH_CACHE_MAX: usize = 50_000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
@@ -23,6 +29,21 @@ pub struct Entry {
     /// Mudou no Drive desde o envio: o SHA-256 e o tamanho novos de lá (vazio = não mudou).
     pub rsha: String,
     pub rsize: u64,
+    /// FILETIME vindo do `modifiedTime` do Drive (usado ao baixar; 0 = não informado).
+    pub rmtime: u64,
+}
+
+/// Operação incremental gravada no WAL (`<id>.idx.wal`) durante a rodada, em O(1) bytes no disco.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WalOp {
+    UpsertFile(String, Entry),
+    RemoveFile(String),
+    UpsertDir(String, String),
+    RemoveDir(String),
+}
+
+pub fn wal_path(idx: &Path) -> PathBuf {
+    idx.with_extension("idx.wal")
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,26 +61,99 @@ pub fn hex(b: &[u8]) -> String {
 impl Index {
     pub fn parse(text: &str) -> Index {
         let mut ix = Index::default();
-        for line in text.lines() {
+        ix.apply_lines(text, false);
+        ix
+    }
+
+    fn apply_lines(&mut self, text: &str, require_newline: bool) {
+        for raw in text.split_inclusive('\n') {
+            if require_newline && !raw.ends_with('\n') {
+                // Linha final truncada por queda de energia durante append no WAL: descarta com segurança.
+                continue;
+            }
+            let line = raw.trim_end_matches(['\r', '\n']);
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
                 ["f", rel, size, mtime, sha, id, rest @ ..] => {
                     let st = rest.first().copied().unwrap_or_default();
                     let (rsha, rsize) = st.split_once('/').map_or(("", 0), |(s, n)| (s, n.parse().unwrap_or(0)));
-                    let e = Entry { size: size.parse().unwrap_or(0), mtime: mtime.parse().unwrap_or(0), sha: sha.to_string(), id: id.to_string(), gone: st == "-", rsha: rsha.into(), rsize };
-                    ix.files.insert(rel.to_string(), e);
+                    let e = Entry {
+                        size: size.parse().unwrap_or(0),
+                        mtime: mtime.parse().unwrap_or(0),
+                        sha: sha.to_string(),
+                        id: id.to_string(),
+                        gone: st == "-",
+                        rsha: rsha.into(),
+                        rsize,
+                        rmtime: 0,
+                    };
+                    self.files.insert((*rel).to_string(), e);
                 }
                 ["d", rel, id] => {
-                    ix.dirs.insert(rel.to_string(), id.to_string());
+                    self.dirs.insert((*rel).to_string(), (*id).to_string());
+                }
+                ["x", rel] => {
+                    self.files.remove(*rel);
+                }
+                ["r", rel] => {
+                    self.dirs.remove(*rel);
                 }
                 _ => {}
             }
         }
-        ix
+    }
+
+    /// Reaplica um log incremental `.idx.wal` por cima do índice em memória (ignora última linha truncada).
+    pub fn replay_wal(&mut self, wal_text: &str) {
+        self.apply_lines(wal_text, true);
     }
 
     pub fn load(path: &Path) -> Index {
-        std::fs::read_to_string(path).map(|t| Index::parse(&t)).unwrap_or_default()
+        let mut ix = std::fs::read_to_string(path).map(|t| Index::parse(&t)).unwrap_or_default();
+        let wal = wal_path(path);
+        if let Ok(wt) = std::fs::read_to_string(&wal) {
+            ix.replay_wal(&wt);
+        }
+        ix
+    }
+
+    fn format_file_line(rel: &str, e: &Entry) -> String {
+        // Sem estado do Drive, 6 colunas: a build da fase 1 lê igual.
+        let st = if e.gone {
+            "\t-".into()
+        } else if e.rsha.is_empty() {
+            String::new()
+        } else {
+            format!("\t{}/{}", e.rsha, e.rsize)
+        };
+        format!("f\t{rel}\t{}\t{}\t{}\t{}{st}\n", e.size, e.mtime, e.sha, e.id)
+    }
+
+    /// Grava uma única operação no arquivo incremental `<id>.idx.wal` (O(1) bytes).
+    pub fn append_wal(idx_path: &Path, op: &WalOp) -> std::io::Result<()> {
+        let line = match op {
+            WalOp::UpsertFile(rel, e) => Self::format_file_line(rel, e),
+            WalOp::RemoveFile(rel) => format!("x\t{rel}\n"),
+            WalOp::UpsertDir(rel, id) => format!("d\t{rel}\t{id}\n"),
+            WalOp::RemoveDir(rel) => format!("r\t{rel}\n"),
+        };
+        if let Some(p) = idx_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(wal_path(idx_path))?;
+        f.write_all(line.as_bytes())
+    }
+
+    /// Compacta atomicamente o índice completo para `<id>.idx` e remove `<id>.idx.wal`.
+    pub fn compact(&self, idx_path: &Path) -> std::io::Result<()> {
+        if let Some(p) = idx_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let tmp = idx_path.with_extension("idx.new");
+        std::fs::write(&tmp, self.text())?;
+        atomic_replace(&tmp, idx_path)?;
+        let _ = std::fs::remove_file(wal_path(idx_path));
+        Ok(())
     }
 
     /// Id remoto → caminho, dos arquivos.
@@ -130,8 +224,9 @@ impl Index {
                     e.gone = true;
                 } else if !c.item.sha256.is_empty() && !e.sha.is_empty() {
                     let (rsha, rsize) = if c.item.sha256 == e.sha { (String::new(), 0) } else { (c.item.sha256.clone(), c.item.size) };
-                    if e.gone || e.rsha != rsha {
-                        (e.gone, e.rsha, e.rsize) = (false, rsha, rsize);
+                    let rmtime = super::gdrive::parse_rfc3339_to_ft(&c.item.modified).unwrap_or(0);
+                    if e.gone || e.rsha != rsha || (rmtime != 0 && e.rmtime != rmtime) {
+                        (e.gone, e.rsha, e.rsize, e.rmtime) = (false, rsha, rsize, rmtime);
                         hit = true;
                     }
                 }
@@ -159,16 +254,19 @@ impl Index {
                                 continue;
                             }
                             let sha = if x.item.sha256.is_empty() { e.sha.clone() } else { x.item.sha256.clone() };
-                            let copy = Entry { size: x.item.size, sha, id: e.id.clone(), ..Default::default() };
+                            let xrmtime = super::gdrive::parse_rfc3339_to_ft(&x.item.modified).unwrap_or(0);
+                            let copy = Entry { size: x.item.size, sha, id: e.id.clone(), rmtime: xrmtime, ..Default::default() };
                             self.files.insert(xrel, copy);
                             let e = self.files.get_mut(&rel).unwrap();
-                            (e.id, e.gone, e.rsha, e.rsize) = (c.id.clone(), false, c.item.sha256.clone(), c.item.size);
+                            let crmtime = super::gdrive::parse_rfc3339_to_ft(&c.item.modified).unwrap_or(0);
+                            (e.id, e.gone, e.rsha, e.rsize, e.rmtime) = (c.id.clone(), false, c.item.sha256.clone(), c.item.size, crmtime);
                             hit = true;
                             continue;
                         }
                         Some(_) => continue,
                     }
-                    self.files.insert(rel, Entry { size: c.item.size, sha: c.item.sha256.clone(), id: c.id.clone(), ..Default::default() });
+                    let rmtime = super::gdrive::parse_rfc3339_to_ft(&c.item.modified).unwrap_or(0);
+                    self.files.insert(rel, Entry { size: c.item.size, sha: c.item.sha256.clone(), id: c.id.clone(), rmtime, ..Default::default() });
                     hit = true;
                 }
             }
@@ -177,17 +275,117 @@ impl Index {
     }
 
     pub fn text(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity((self.dirs.len() + self.files.len()) * 96);
         for (rel, id) in &self.dirs {
             out += &format!("d\t{rel}\t{id}\n");
         }
         for (rel, e) in &self.files {
-            // Sem estado do Drive, 6 colunas: a build da fase 1 lê igual.
-            let st = if e.gone { "\t-".into() } else if e.rsha.is_empty() { String::new() } else { format!("\t{}/{}", e.rsha, e.rsize) };
-            out += &format!("f\t{rel}\t{}\t{}\t{}\t{}{st}\n", e.size, e.mtime, e.sha, e.id);
+            out += &Self::format_file_line(rel, e);
         }
         out
     }
+}
+
+fn atomic_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+    let ok = unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(dst.as_os_str()), MOVEFILE_REPLACE_EXISTING) };
+    if ok.is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(dst);
+    std::fs::rename(tmp, dst)
+}
+
+/// Cache persistente leve de `(caminho_minúsculo) -> (tamanho, mtime, sha256)` para evitar
+/// re-hashing de arquivos grandes inalterados na detecção de renomeados e nos saves de jogos.
+pub struct HashCache {
+    path: PathBuf,
+    map: Mutex<HashMap<String, (u64, u64, [u8; 32])>>,
+    dirty: AtomicBool,
+}
+
+impl HashCache {
+    pub fn open(path: PathBuf) -> Self {
+        let mut map = HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                let mut cols = line.split('\t');
+                let (Some(k), Some(sz), Some(mt), Some(h)) = (cols.next(), cols.next(), cols.next(), cols.next()) else { continue };
+                if let (Ok(sz), Ok(mt), Some(sha)) = (sz.parse::<u64>(), mt.parse::<u64>(), parse_hex32(h)) {
+                    map.insert(k.to_string(), (sz, mt, sha));
+                    if map.len() >= HASH_CACHE_MAX {
+                        break;
+                    }
+                }
+            }
+        }
+        Self { path, map: Mutex::new(map), dirty: AtomicBool::new(false) }
+    }
+
+    pub fn hash_cached(&self, path: &Path, size: u64, mtime: u64) -> std::io::Result<[u8; 32]> {
+        let key = path.display().to_string().to_lowercase();
+        if mtime != 0 {
+            if let Some(&(csz, cmt, sha)) = self.map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                if csz == size && cmt == mtime {
+                    return Ok(sha);
+                }
+            }
+        }
+        let sha = Source::hash(path, size)?;
+        if mtime != 0 {
+            let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() >= HASH_CACHE_MAX && !g.contains_key(&key) {
+                // Evicção simples de 10% quando atinge o teto.
+                let drop_keys: Vec<String> = g.keys().take(HASH_CACHE_MAX / 10).cloned().collect();
+                for dk in drop_keys {
+                    g.remove(&dk);
+                }
+            }
+            g.insert(key, (size, mtime, sha));
+            self.dirty.store(true, Relaxed);
+        }
+        Ok(sha)
+    }
+
+    pub fn flush(&self) {
+        if !self.dirty.swap(false, Relaxed) {
+            return;
+        }
+        let snapshot: Vec<(String, u64, u64, [u8; 32])> = {
+            let g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter().map(|(k, &(s, m, h))| (k.clone(), s, m, h)).collect()
+        };
+        let mut out = String::with_capacity(snapshot.len() * 112);
+        for (k, s, m, h) in snapshot {
+            if !k.contains(['\t', '\n', '\r']) {
+                out += &format!("{k}\t{s}\t{m}\t{}\n", hex(&h));
+            }
+        }
+        if let Some(p) = self.path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let tmp = self.path.with_extension("tsv.tmp");
+        if std::fs::write(&tmp, out).and_then(|_| atomic_replace(&tmp, &self.path)).is_err() {
+            self.dirty.store(true, Relaxed);
+        }
+    }
+}
+
+pub fn shared_hash_cache() -> &'static HashCache {
+    static CACHE: OnceLock<HashCache> = OnceLock::new();
+    CACHE.get_or_init(|| HashCache::open(crate::config::data_dir().join("backup").join("hash_cache.tsv")))
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -260,5 +458,55 @@ mod tests {
         fresh.dirs.insert(String::new(), "pc".into());
         assert!(fresh.apply_for(&[file("C2", "pc", "CONTRATO.PDF", "cc")], Some("contrato.pdf")));
         assert!(fresh.files.contains_key("contrato.pdf") && !fresh.files.contains_key("CONTRATO.PDF"));
+    }
+
+    #[test]
+    fn wal_append_crash_replay_e_compactacao() {
+        let dir = std::env::temp_dir().join(format!("prisma-idx-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("1.idx");
+
+        let mut base = Index::default();
+        base.dirs.insert(String::new(), "r0".into());
+        base.files.insert("a.txt".into(), Entry { size: 10, mtime: 100, sha: "11".repeat(32), id: "f1".into(), ..Default::default() });
+        base.compact(&idx).unwrap();
+        assert!(!wal_path(&idx).exists());
+
+        // Appends incrementais O(1) sem reescrever `1.idx`.
+        Index::append_wal(&idx, &WalOp::UpsertDir("sub".into(), "d1".into())).unwrap();
+        let e2 = Entry { size: 20, mtime: 200, sha: "22".repeat(32), id: "f2".into(), ..Default::default() };
+        Index::append_wal(&idx, &WalOp::UpsertFile("sub\\b.txt".into(), e2.clone())).unwrap();
+        Index::append_wal(&idx, &WalOp::RemoveFile("a.txt".into())).unwrap();
+
+        // Simula queda de energia no meio de uma escrita truncada no fim do WAL (sem '\n').
+        let mut f = std::fs::OpenOptions::new().append(true).open(wal_path(&idx)).unwrap();
+        f.write_all(b"f\tquebrado.txt\t99\t12").unwrap();
+        drop(f);
+
+        let loaded = Index::load(&idx);
+        assert!(!loaded.files.contains_key("a.txt"));
+        assert_eq!(loaded.files.get("sub\\b.txt"), Some(&e2));
+        assert_eq!(loaded.dirs.get("sub").map(String::as_str), Some("d1"));
+        assert!(!loaded.files.contains_key("quebrado.txt"));
+
+        // Compactação grava `<id>.idx` e apaga `.idx.wal`.
+        loaded.compact(&idx).unwrap();
+        assert!(!wal_path(&idx).exists());
+        assert_eq!(Index::load(&idx), loaded);
+
+        // Cache local de SHA-256 evita re-hash quando `(size, mtime)` não muda.
+        let p = dir.join("dados.bin");
+        std::fs::write(&p, b"conteudo inicial").unwrap();
+        let (sz, mt) = super::super::scan::stat(&p).unwrap();
+        let cache = HashCache::open(dir.join("hash_cache.tsv"));
+        let h1 = cache.hash_cached(&p, sz, mt).unwrap();
+        assert_eq!(h1, crate::sys::Sha::digest(b"conteudo inicial").unwrap());
+        cache.flush();
+        let cache2 = HashCache::open(dir.join("hash_cache.tsv"));
+        let h2 = cache2.hash_cached(&p, sz, mt).unwrap();
+        assert_eq!(h1, h2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

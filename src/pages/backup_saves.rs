@@ -8,14 +8,12 @@ use prisma_link::{fail, Reply, Request, SaveEmulator, SaveGame, SaveSlot, SaveSt
 
 use super::backup::{date, local, pick, PICK_SAVE_DEST, TAB_ACCOUNT};
 use super::*;
-use crate::backup::saves::{self, Overview, Row, LABEL_MAX};
+use crate::backup::saves::{self, Overview, Row, SlotDiff, LABEL_MAX};
 use crate::i18n::tr;
 use crate::paste::size_text;
 use crate::ui::gfx::measure;
 
-/// Espera depois do último clique no número antes de mandar o N ao Drive.
-// shortcut: fechar o Prisma antes de o envio terminar perde a escolha (volta o N do Drive); se incomodar,
-// guardar o N pendente no config.json e reenviar ao abrir.
+/// Espera depois do último clique no número antes de mandar o N ao Drive (já gravado localmente na hora).
 const KEEP_WAIT: Duration = Duration::from_millis(700);
 const SLOT_H: f32 = 54.0;
 const RESTORE: &str = "bk-sv-restore";
@@ -97,6 +95,10 @@ pub struct State {
     /// Jogo e slot esperando a pasta de destino.
     download: Option<(String, String)>,
     back: Option<Back>,
+    /// Prévia de diferenças entre um slot e o save local atual.
+    diff_slot: String,
+    diff_rx: Option<Receiver<Result<SlotDiff, String>>>,
+    diff_res: Option<Result<SlotDiff, String>>,
     /// Foto de teste: estado inventado, sem tocar no motor.
     test: bool,
 }
@@ -205,6 +207,11 @@ impl State {
     }
 
     fn set_keep(&mut self, game: Option<SaveGame>, value: u32) {
+        // Persiste imediatamente no disco local para nunca perder a escolha se o Prisma fechar antes de 700 ms.
+        if !self.test {
+            saves::set_pending_keep(game.as_ref().map(|g| g.name.as_str()), value);
+            self.over = saves::overview();
+        }
         // Trocou de alvo antes de o anterior sair: ele sai agora.
         if self.keep.as_ref().is_some_and(|k| k.job.is_none() && k.game != game) {
             self.flush_keep();
@@ -450,6 +457,9 @@ fn list(ui: &mut Ui, d: &mut State, l: Rect) {
             d.sel = Some(s);
             d.slot.clear();
             d.naming = None;
+            d.diff_slot.clear();
+            d.diff_rx = None;
+            d.diff_res = None;
             ui.reset_scroll("bk-sv-slots");
             ui.s.needs_redraw = true;
         }
@@ -640,6 +650,23 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
 
     let x = r.x + 18.0;
     let w = r.w - 36.0;
+    if let Some(rx) = &d.diff_rx {
+        match rx.try_recv() {
+            Ok(res) => {
+                d.diff_res = Some(res);
+                d.diff_rx = None;
+                ui.s.needs_redraw = true;
+            }
+            Err(TryRecvError::Disconnected) => {
+                d.diff_rx = None;
+            }
+            Err(TryRecvError::Empty) => {
+                ui.s.needs_redraw = true;
+            }
+        }
+    }
+    let show_diff = !d.slot.is_empty() && d.diff_slot == d.slot && (d.diff_rx.is_some() || d.diff_res.is_some());
+    let diff_h = if show_diff { 46.0 } else { 0.0 };
     let slots = s.list.clone().unwrap_or_default();
     let heading = if s.list.is_some() {
         format!("{} ({})", tr("Backups no Drive"), slots.len())
@@ -652,7 +679,7 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
         ui.s.needs_redraw = true;
     }
 
-    let list = rect(r.x + 10.0, y + 34.0, r.w - 20.0, (r.bottom() - y - 34.0 - 62.0).max(56.0));
+    let list = rect(r.x + 10.0, y + 34.0, r.w - 20.0, (r.bottom() - y - 34.0 - 62.0 - diff_h).max(56.0));
     let note = if let Some(code) = &s.error {
         Some((why(Kind::Edit, code), WARN))
     } else if s.list.is_none() {
@@ -732,6 +759,47 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
         ui.end_scroll();
     }
 
+    if show_diff {
+        let dy = r.bottom() - 50.0 - 9.0 - diff_h + 2.0;
+        let dr = rect(x, dy, w, 38.0);
+        if d.diff_rx.is_some() {
+            ui.banner(dr, "", "Comparando slot com o save local…", ACCENT);
+        } else if let Some(res) = &d.diff_res {
+            match res {
+                Ok(df) => {
+                    let mut txt = format!(
+                        "+{} novos · ~{} modificados · -{} removidos · {} iguais",
+                        df.added.len(),
+                        df.modified.len(),
+                        df.removed.len(),
+                        df.unchanged
+                    );
+                    if df.registry_keys > 0 {
+                        txt.push_str(&format!(" · {} chave(s) HKCU", df.registry_keys));
+                    }
+                    let col = if df.added.is_empty() && df.modified.is_empty() && df.removed.is_empty() { OK } else { ACCENT };
+                    ui.banner(dr, "", &txt, col);
+                    let mut tip_lines = Vec::new();
+                    for a in df.added.iter().take(6) {
+                        tip_lines.push(format!("+ {a}"));
+                    }
+                    for m in df.modified.iter().take(6) {
+                        tip_lines.push(format!("~ {m}"));
+                    }
+                    for rm in df.removed.iter().take(6) {
+                        tip_lines.push(format!("- {rm}"));
+                    }
+                    if !tip_lines.is_empty() {
+                        ui.tip(dr, &tip_lines.join("\n"));
+                    }
+                }
+                Err(e) => {
+                    ui.banner(dr, "", e, WARN);
+                }
+            }
+        }
+    }
+
     let by = r.bottom() - 50.0;
     ui.c.line(x, by - 9.0, r.right() - 18.0, by - 9.0, LINE, 1.0);
     let marked = slots.iter().find(|s| s.name == d.slot).cloned();
@@ -757,19 +825,27 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
         return say;
     }
 
-    let bw = ((w - 24.0) / 4.0).floor();
+    let bw = ((w - 32.0) / 5.0).floor();
     let at = |i: usize| rect(x + i as f32 * (bw + 8.0), by, bw, 36.0);
     let free = marked.is_some() && busy.is_none();
     let pinned = marked.as_ref().is_some_and(|s| s.pinned);
     let restore = ui.button_tone("bk-sv-restore-go", at(0), "Restaurar", OK, free);
-    let download = ui.button_ex("bk-sv-download", at(1), "Baixar", false, free);
-    let rename = ui.button_ex("bk-sv-rename", at(2), "Dar nome", false, free);
-    let pin = ui.button_ex("bk-sv-pin", at(3), if pinned { "Desafixar" } else { "Fixar" }, false, free);
-    ui.tip(at(3), "Backup fixo nunca é apagado e não conta no número de slots.");
+    let compare = ui.button_ex("bk-sv-diff", at(1), "Comparar", false, free && d.diff_rx.is_none());
+    ui.tip(at(1), "Mostra arquivos novos, modificados e removidos em relação ao save local atual.");
+    let download = ui.button_ex("bk-sv-download", at(2), "Baixar", false, free);
+    let rename = ui.button_ex("bk-sv-rename", at(3), "Dar nome", false, free);
+    let pin = ui.button_ex("bk-sv-pin", at(4), if pinned { "Desafixar" } else { "Fixar" }, false, free);
+    ui.tip(at(4), "Backup fixo nunca é apagado e não conta no número de slots.");
 
     let slot = marked?;
     if restore {
         d.confirm = Some(Restore { game: game.clone(), slot: slot.clone(), asked: false });
+        ui.s.needs_redraw = true;
+    }
+    if compare && !d.test {
+        d.diff_slot = slot.name.clone();
+        d.diff_res = None;
+        d.diff_rx = Some(saves::preview_slot_diff(game.clone(), slot.name.clone()));
         ui.s.needs_redraw = true;
     }
     if rename {
