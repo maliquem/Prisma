@@ -1,8 +1,9 @@
 //! Limitador 2.0: grade fracionária exata em 128 bits ancorada em `DwmGetCompositionTimingInfo.qpcVBlank`,
 //! espera de baixa energia (`MWAITX` em AMD Zen / `TPAUSE` em Intel com sonda VEH segura),
-//! margem adaptativa via `NtQueryTimerResolution`, `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`,
-//! MMCSS `"Games"`, `ID3D11DeviceContext::Flush()` pré-sleep, NVIDIA Reflex (`NvAPI_D3D_Sleep` + marcadores)
-//! e Latent Sync (`D3DKMTGetScanLine` + `ALLOW_TEARING`).
+//! margem autocalibrada via `WakeTelemetry` + `NtQueryTimerResolution`, `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`,
+//! MMCSS `"Games"`, cache zero-COM `ChainFastCache` com isolamento de swapchain primária,
+//! NVIDIA Reflex / AMD Anti-Lag 2 / Intel XeLL, Latent Sync híbrido (`MWAITX`/`TPAUSE` + poll fino 80 µs),
+//! modo Preditivo Zero-Fila (`PACE_PREDICTIVE`) e Economia automática em 2º plano.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, A
 use std::sync::Mutex;
 
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::{IDXGISwapChain, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING};
 use windows::Win32::Graphics::Gdi::{
@@ -24,6 +26,13 @@ pub const PACE_ASYNC: u32 = 0;
 pub const PACE_FRONT: u32 = 1;
 pub const PACE_REFLEX: u32 = 2;
 pub const PACE_LATENT: u32 = 3;
+pub const PACE_PREDICTIVE: u32 = 4;
+
+/// Estado de foco da janela para Economia em 2º plano.
+pub const BG_FOCUSED: u8 = 0;
+pub const BG_UNFOCUSED: u8 = 1;
+pub const BG_ICONIC: u8 = 2;
+const GA_ROOT: u32 = 2;
 
 pub const DXGI_PRESENT_ALLOW_TEARING_FLAG: u32 = 0x200;
 
@@ -53,6 +62,7 @@ struct PowerThrottlingState {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> Ptr;
+    fn GetCurrentProcessId() -> u32;
     fn QueryPerformanceCounter(v: *mut i64) -> i32;
     fn QueryPerformanceFrequency(v: *mut i64) -> i32;
     fn GetTickCount64() -> u64;
@@ -60,6 +70,15 @@ extern "system" {
     fn WaitForSingleObject(h: Ptr, ms: u32) -> u32;
     fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32) -> Ptr;
     fn RemoveVectoredExceptionHandler(handle: Ptr) -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> Ptr;
+    fn IsIconic(hwnd: Ptr) -> i32;
+    fn IsWindow(hwnd: Ptr) -> i32;
+    fn GetAncestor(hwnd: Ptr, flags: u32) -> Ptr;
+    fn GetWindowThreadProcessId(hwnd: Ptr, pid: *mut u32) -> u32;
 }
 
 // =========================================================================
@@ -74,11 +93,15 @@ type AvSetMmFn = unsafe extern "system" fn(*const u16, *mut u32) -> Ptr;
 static NT_QUERY_TIMER: AtomicUsize = AtomicUsize::new(0);
 static DWM_TIMING: AtomicUsize = AtomicUsize::new(0);
 static AV_SET_MM: AtomicUsize = AtomicUsize::new(0);
-static MARGIN_100NS: AtomicI64 = AtomicI64::new(10_000);
+static CUR_TIMER_100NS: AtomicU32 = AtomicU32::new(5_000);
+static MARGIN_100NS: AtomicI64 = AtomicI64::new(7_500);
 static MARGIN_COUNT: AtomicU32 = AtomicU32::new(0);
+static CACHED_REFRESH_QPC: AtomicI64 = AtomicI64::new(0);
 static WAIT_HW: AtomicU8 = AtomicU8::new(0);
 static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
 static INITED: AtomicBool = AtomicBool::new(false);
+static GRID_ACTIVE: AtomicBool = AtomicBool::new(false);
+static JITTER_PUBLISH_COUNT: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static MMCSS_DONE: Cell<bool> = const { Cell::new(false) };
@@ -216,6 +239,95 @@ unsafe fn ensure_mmcss() {
     }
 }
 
+/// Telemetria online zero-alloc (anel de 64 amostras) de overshoot do agendador e jitter final de deadline.
+pub struct WakeTelemetry {
+    overshoot_100ns: [i64; 64],
+    overshoot_len: usize,
+    overshoot_idx: usize,
+    jitter_us: [u32; 64],
+    jitter_len: usize,
+    jitter_idx: usize,
+}
+
+impl WakeTelemetry {
+    pub const fn new() -> Self {
+        Self {
+            overshoot_100ns: [0; 64],
+            overshoot_len: 0,
+            overshoot_idx: 0,
+            jitter_us: [0; 64],
+            jitter_len: 0,
+            jitter_idx: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.overshoot_len = 0;
+        self.overshoot_idx = 0;
+        self.jitter_len = 0;
+        self.jitter_idx = 0;
+    }
+
+    /// Registra o overshoot real de `WaitForSingleObject` (`actual_wake - expected_wake`) em unidades de 100 ns.
+    pub fn record_wake_overshoot(&mut self, overshoot_100ns: i64) {
+        self.overshoot_100ns[self.overshoot_idx] = overshoot_100ns.clamp(0, 50_000);
+        self.overshoot_idx = (self.overshoot_idx + 1) & 63;
+        if self.overshoot_len < 64 {
+            self.overshoot_len += 1;
+        }
+    }
+
+    /// Registra o erro final absoluto do deadline (`actual_done_qpc - deadline_qpc`) convertido em µs.
+    pub fn record_deadline_err(&mut self, deadline_err_ticks: i64, freq: i64) {
+        let us = if freq > 0 {
+            ((deadline_err_ticks.unsigned_abs() as u128 * 1_000_000) / freq as u128).min(u32::MAX as u128) as u32
+        } else {
+            0
+        };
+        self.jitter_us[self.jitter_idx] = us;
+        self.jitter_idx = (self.jitter_idx + 1) & 63;
+        if self.jitter_len < 64 {
+            self.jitter_len += 1;
+        }
+    }
+
+    /// Percentil p99 de overshoot do agendador (em 100 ns) usando ordenação em pilha (zero heap).
+    pub fn p99_overshoot_100ns(&self) -> i64 {
+        if self.overshoot_len == 0 {
+            return 0;
+        }
+        let mut buf = [0i64; 64];
+        buf[..self.overshoot_len].copy_from_slice(&self.overshoot_100ns[..self.overshoot_len]);
+        buf[..self.overshoot_len].sort_unstable();
+        let idx = ((self.overshoot_len - 1) * 99) / 100;
+        buf[idx]
+    }
+
+    /// Percentil p99 do jitter final de deadline (em µs) para telemetria ao vivo em `Shared::hdr_extra_reserved0`.
+    pub fn p99_jitter_us(&self) -> u32 {
+        if self.jitter_len == 0 {
+            return 0;
+        }
+        let mut buf = [0u32; 64];
+        buf[..self.jitter_len].copy_from_slice(&self.jitter_us[..self.jitter_len]);
+        buf[..self.jitter_len].sort_unstable();
+        let idx = ((self.jitter_len - 1) * 99) / 100;
+        buf[idx]
+    }
+
+    /// Margem dinâmica autocalibrada: `max(compute_margin_100ns(cur_r) / 2, p99_overshoot + 1_500)` em `[2_500, 25_000]`.
+    pub fn dynamic_margin_100ns(&self, cur_timer_100ns: u32) -> i64 {
+        if self.overshoot_len == 0 {
+            return compute_margin_100ns(cur_timer_100ns).clamp(2_500, 25_000);
+        }
+        let half = compute_margin_100ns(cur_timer_100ns) / 2;
+        let p99 = self.p99_overshoot_100ns();
+        half.max(p99.saturating_add(1_500)).clamp(2_500, 25_000)
+    }
+}
+
+static WAKE_TELEMETRY: Mutex<WakeTelemetry> = Mutex::new(WakeTelemetry::new());
+
 /// Calcula a margem adaptativa de busy-wait (em unidades de 100 ns) a partir da resolução real do timer.
 pub fn compute_margin_100ns(cur_timer_100ns: u32) -> i64 {
     // Quando o timer está em 0,5 ms (5000), dormimos até ~0,75 ms antes do alvo;
@@ -231,7 +343,9 @@ unsafe fn refresh_timer_margin() {
     let f: NtQueryTimerResFn = std::mem::transmute(p);
     let (mut min_r, mut max_r, mut cur_r) = (0u32, 0u32, 0u32);
     if f(&mut min_r, &mut max_r, &mut cur_r) == 0 && cur_r > 0 {
-        MARGIN_100NS.store(compute_margin_100ns(cur_r), Relaxed);
+        CUR_TIMER_100NS.store(cur_r, Relaxed);
+        let wt = WAKE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner());
+        MARGIN_100NS.store(wt.dynamic_margin_100ns(cur_r), Relaxed);
     }
 }
 
@@ -250,7 +364,12 @@ unsafe fn dwm_vblank() -> Option<(i64, i64)> {
     }
     let period = u64::from_le_bytes(buf[12..20].try_into().ok()?) as i64;
     let vblank = u64::from_le_bytes(buf[28..36].try_into().ok()?) as i64;
-    (period > 0 && vblank > 0).then_some((vblank, period))
+    if period > 0 && vblank > 0 {
+        CACHED_REFRESH_QPC.store(period, Relaxed);
+        Some((vblank, period))
+    } else {
+        None
+    }
 }
 
 // =========================================================================
@@ -444,19 +563,25 @@ pub fn probe_wait_hw() -> u8 {
     WAIT_SPIN as u8
 }
 
-/// Espera de alta precisão: `CreateWaitableTimerExW` com margem adaptativa + `MWAITX`/`TPAUSE` + spin fino final.
-unsafe fn wait_until(deadline: i64, freq: i64) {
-    let left = deadline - now();
+/// Espera de alta precisão: `CreateWaitableTimerExW` com margem autocalibrada + `MWAITX`/`TPAUSE` + spin fino final.
+unsafe fn wait_until(deadline: i64, freq: i64, record_deadline: bool) {
+    let t0 = now();
+    let left = deadline - t0;
     if left <= 0 {
         return;
     }
     let margin = MARGIN_100NS.load(Relaxed);
     let sleep = ((left as i128 * 10_000_000) / freq as i128) as i64 - margin;
     let timer = TIMER.load(Relaxed) as Ptr;
+    let mut wake_overshoot_100ns: Option<i64> = None;
     if sleep > 0 && !timer.is_null() {
+        let expected_wake = t0.saturating_add(((sleep as i128 * freq as i128) / 10_000_000) as i64);
         let due = -sleep;
         if SetWaitableTimer(timer, &due, 0, std::ptr::null_mut(), std::ptr::null_mut(), 0) != 0 {
             WaitForSingleObject(timer, 200);
+            let actual_wake = now();
+            let over = (((actual_wake - expected_wake).max(0) as i128 * 10_000_000) / freq as i128) as i64;
+            wake_overshoot_100ns = Some(over);
         }
     }
     let hw = WAIT_HW.load(Relaxed);
@@ -467,10 +592,11 @@ unsafe fn wait_until(deadline: i64, freq: i64) {
     }
     // ~50 µs em ticks QPC: abaixo disso entra em spin fino para precisão sub-microssegundo.
     let fine_ticks = (freq / 20_000).max(1);
-    loop {
-        let rem = deadline - now();
+    let done_qpc = loop {
+        let cur = now();
+        let rem = deadline - cur;
         if rem <= 0 {
-            break;
+            break cur;
         }
         #[cfg(target_arch = "x86_64")]
         if rem > fine_ticks {
@@ -489,6 +615,25 @@ unsafe fn wait_until(deadline: i64, freq: i64) {
             }
         }
         std::hint::spin_loop();
+    };
+    if wake_overshoot_100ns.is_some() || record_deadline {
+        let mut wt = WAKE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(over) = wake_overshoot_100ns {
+            wt.record_wake_overshoot(over);
+        }
+        if record_deadline {
+            wt.record_deadline_err(done_qpc - deadline, freq);
+        }
+        let n = JITTER_PUBLISH_COUNT.fetch_add(1, Relaxed);
+        if n < 16 || n % 8 == 0 {
+            let cur_r = CUR_TIMER_100NS.load(Relaxed);
+            MARGIN_100NS.store(wt.dynamic_margin_100ns(cur_r), Relaxed);
+            if record_deadline {
+                if let Some(s) = shared() {
+                    s.hdr_extra_reserved0.store(wt.p99_jitter_us(), Relaxed);
+                }
+            }
+        }
     }
 }
 
@@ -625,6 +770,123 @@ fn anchor_origin(now_qpc: i64, period: i64, vblank: Option<(i64, i64)>) -> i64 {
 }
 
 static GRID: Mutex<Grid> = Mutex::new(Grid { origin_qpc: 0, frame_idx: 0, last_milli: 0 });
+
+// =========================================================================
+// 3b. Preditivo Zero-Fila (`PACE_PREDICTIVE = 4`): agendamento just-in-time
+// =========================================================================
+
+/// Estimador zero-alloc de duração de trabalho do quadro (ataque rápido / decaimento lento ~p85 + 1.5x MAD).
+/// Atrasa o início da simulação do quadro N+1 após o `Present` até `next_deadline - est_work - headroom`,
+/// minimizando latência de entrada sem perder o travamento exato de grade no `before_present`.
+pub struct PredictivePacer {
+    est_work_ticks: i64,
+    mad_ticks: i64,
+    frame_start_qpc: i64,
+    pending_deadline: i64,
+    last_milli: u32,
+    initialized: bool,
+}
+
+impl PredictivePacer {
+    pub const fn new() -> Self {
+        Self {
+            est_work_ticks: 0,
+            mad_ticks: 0,
+            frame_start_qpc: 0,
+            pending_deadline: 0,
+            last_milli: 0,
+            initialized: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.est_work_ticks = 0;
+        self.mad_ticks = 0;
+        self.frame_start_qpc = 0;
+        self.pending_deadline = 0;
+        self.last_milli = 0;
+        self.initialized = false;
+    }
+
+    pub fn est_work_ticks(&self) -> i64 {
+        self.est_work_ticks
+    }
+
+    /// Folga de segurança contra variância: `max(0.45 ms, 1.5 * MAD)`.
+    pub fn headroom_ticks(&self, freq: i64) -> i64 {
+        let min_ticks = (freq.saturating_mul(450) / 1_000_000).max(1);
+        let var_ticks = self.mad_ticks.saturating_mul(3) / 2;
+        min_ticks.max(var_ticks)
+    }
+
+    /// Chamado imediatamente antes do `Present`: mede o trabalho real do quadro, adapta o estimador
+    /// instantaneamente em picos e devolve `Some(deadline)` apenas se o quadro terminou antes do prazo.
+    pub fn on_before_present(&mut self, now_qpc: i64, period: i64, freq: i64) -> Option<i64> {
+        if self.frame_start_qpc > 0 && now_qpc > self.frame_start_qpc && period > 0 {
+            let raw_work = now_qpc - self.frame_start_qpc;
+            // Ignora travamentos longos de loading/Alt+Tab (> 4 períodos) para não travar a estimativa.
+            if raw_work <= period.saturating_mul(4) {
+                let work = raw_work.min(period);
+                if !self.initialized {
+                    self.est_work_ticks = work;
+                    self.mad_ticks = (freq / 4_000).max(1); // 0,25 ms inicial
+                    self.initialized = true;
+                } else {
+                    let err = work - self.est_work_ticks;
+                    let abs_err = err.abs();
+                    if err > 0 {
+                        // Ataque rápido: sobe imediatamente sob carga ou pico de GPU/CPU.
+                        let step = if work >= period || err > self.est_work_ticks / 2 {
+                            (err + 1) / 2
+                        } else {
+                            (err * 3 + 4) / 8
+                        };
+                        self.est_work_ticks = self.est_work_ticks.saturating_add(step).min(period);
+                    } else if err < 0 {
+                        // Decaimento lento (~p85): desce suavemente quando a carga alivia.
+                        self.est_work_ticks = self.est_work_ticks.saturating_add(err / 16).max(0);
+                    }
+                    if abs_err > self.mad_ticks {
+                        self.mad_ticks = (self.mad_ticks.saturating_mul(3).saturating_add(abs_err)) / 4;
+                    } else {
+                        self.mad_ticks = (self.mad_ticks.saturating_mul(7).saturating_add(abs_err)) / 8;
+                    }
+                }
+            }
+        }
+        let dl = self.pending_deadline;
+        self.pending_deadline = 0;
+        (dl > now_qpc).then_some(dl)
+    }
+
+    /// Chamado logo após `Present`: planeja o instante ideal para liberar o jogo iniciar o quadro N+1.
+    pub fn plan_sim_start(
+        &mut self,
+        now_qpc: i64,
+        next_deadline: i64,
+        period: i64,
+        freq: i64,
+        milli: u32,
+    ) -> Option<i64> {
+        if self.last_milli != milli {
+            self.last_milli = milli;
+            if self.initialized && period > 0 {
+                self.est_work_ticks = self.est_work_ticks.min(period);
+            }
+        }
+        self.pending_deadline = next_deadline;
+        let est = if self.initialized { self.est_work_ticks } else { period / 2 };
+        let headroom = self.headroom_ticks(freq);
+        let sim_start = next_deadline.saturating_sub(est).saturating_sub(headroom);
+        (sim_start > now_qpc).then_some(sim_start)
+    }
+
+    pub fn mark_sim_started(&mut self, start_qpc: i64) {
+        self.frame_start_qpc = start_qpc;
+    }
+}
+
+static PREDICTIVE: Mutex<PredictivePacer> = Mutex::new(PredictivePacer::new());
 
 // =========================================================================
 // 4. NVIDIA Reflex (`NvAPI_D3D_SetSleepMode`, `NvAPI_D3D_Sleep`, marcadores)
@@ -1149,22 +1411,488 @@ unsafe fn disable_all_vendor_ll(dev: Ptr, is_d3d11: bool) {
     }
 }
 
-/// Extrai ponteiro `IUnknown*` do dispositivo D3D11 ou D3D12 (com referência solta ao fim da chamada).
-unsafe fn swapchain_device(chain: Ptr) -> Option<(Ptr, bool)> {
-    let sc = IDXGISwapChain::from_raw_borrowed(&chain)?;
-    if let Ok(d11) = sc.GetDevice::<ID3D11Device>() {
-        return Some((d11.into_raw(), true));
+/// Resolve o limite efetivo (mFPS) aplicando a Economia em 2º plano (foco / minimizado).
+pub fn resolve_effective_milli(fps_milli: u32, bg_fps_milli: u32, bg_state: u8) -> u32 {
+    if fps_milli == 0 || bg_fps_milli == 0 {
+        return fps_milli;
     }
-    if let Ok(d12) = sc.GetDevice::<ID3D12Device>() {
-        return Some((d12.into_raw(), false));
+    match bg_state {
+        BG_ICONIC => fps_milli.min(bg_fps_milli).min(15_000),
+        BG_UNFOCUSED => fps_milli.min(bg_fps_milli),
+        _ => fps_milli,
     }
-    None
 }
 
-/// Dá `ID3D11DeviceContext::Flush()` antes do sleep para a GPU começar o quadro enquanto a CPU dorme.
-unsafe fn flush_d3d11_device(dev_raw: Ptr) {
-    if let Some(d11) = ID3D11Device::from_raw_borrowed(&dev_raw) {
-        if let Ok(ctx) = d11.GetImmediateContext() {
+/// Rastreamento de swapchain primária: impede que janelas secundárias (launcher/vídeo/preview)
+/// no mesmo processo corrompam a fase da `Grid` principal.
+pub struct PrimaryTracker {
+    chain: usize,
+    pixels: u64,
+    last_qpc: i64,
+}
+
+impl PrimaryTracker {
+    pub const fn new() -> Self {
+        Self { chain: 0, pixels: 0, last_qpc: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.chain = 0;
+        self.pixels = 0;
+        self.last_qpc = 0;
+    }
+
+    pub fn invalidate(&mut self, chain: usize) {
+        if self.chain == chain {
+            self.chain = 0;
+            self.pixels = 0;
+            self.last_qpc = 0;
+        }
+    }
+
+    /// Devolve `(eh_primaria, trocou_primaria)`.
+    pub fn evaluate(&mut self, chain: usize, pixels: u64, now_qpc: i64, stale_ticks: i64) -> (bool, bool) {
+        if chain == 0 {
+            return (true, false);
+        }
+        if self.chain == 0 {
+            self.chain = chain;
+            self.pixels = pixels;
+            self.last_qpc = now_qpc;
+            return (true, false);
+        }
+        if self.chain == chain {
+            if pixels > 0 {
+                self.pixels = pixels;
+            }
+            self.last_qpc = now_qpc;
+            return (true, false);
+        }
+        let stale = now_qpc.saturating_sub(self.last_qpc) > stale_ticks;
+        let larger = pixels > self.pixels;
+        if larger || stale {
+            self.chain = chain;
+            self.pixels = pixels;
+            self.last_qpc = now_qpc;
+            (true, true)
+        } else {
+            (false, false)
+        }
+    }
+}
+
+static PRIMARY: Mutex<PrimaryTracker> = Mutex::new(PrimaryTracker::new());
+
+/// Cache zero-COM em estado estacionário (4 vagas fixas, sem alocação): elimina `GetDevice`,
+/// `GetImmediateContext` e `GetDesc` por quadro, além de armazenar estado de tearing (1/64) e foco (1/16).
+#[derive(Clone, Copy)]
+struct ChainEntry {
+    chain: usize,
+    dev: Ptr,
+    d3d11_ctx: Ptr,
+    is_d3d11: bool,
+    hwnd: usize,
+    width: u32,
+    height: u32,
+    windowed_tearing_ok: bool,
+    tearing_tick: u32,
+    bg_tick: u32,
+    bg_state: u8,
+}
+
+unsafe impl Send for ChainEntry {}
+
+impl ChainEntry {
+    const fn empty() -> Self {
+        Self {
+            chain: 0,
+            dev: std::ptr::null_mut(),
+            d3d11_ctx: std::ptr::null_mut(),
+            is_d3d11: false,
+            hwnd: 0,
+            width: 0,
+            height: 0,
+            windowed_tearing_ok: false,
+            tearing_tick: 0,
+            bg_tick: 0,
+            bg_state: BG_FOCUSED,
+        }
+    }
+
+    fn take_com(&mut self) -> (Ptr, Ptr) {
+        let pair = (self.dev, self.d3d11_ctx);
+        *self = Self::empty();
+        pair
+    }
+}
+
+unsafe fn release_com_pair((dev, ctx): (Ptr, Ptr)) {
+    if !ctx.is_null() {
+        crate::release(ctx);
+    }
+    if !dev.is_null() {
+        crate::release(dev);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChainSnapshot {
+    dev: Ptr,
+    d3d11_ctx: Ptr,
+    is_d3d11: bool,
+    hwnd: usize,
+    pixels: u64,
+    windowed_tearing_ok: bool,
+    bg_state: u8,
+    focus_returned: bool,
+}
+
+struct ChainFastCache {
+    slots: [ChainEntry; 4],
+    next_evict: usize,
+}
+
+unsafe impl Send for ChainFastCache {}
+
+impl ChainFastCache {
+    const fn new() -> Self {
+        Self {
+            slots: [ChainEntry::empty(); 4],
+            next_evict: 0,
+        }
+    }
+
+    unsafe fn populate_device(chain: Ptr) -> (Ptr, Ptr, bool) {
+        let Some(sc) = IDXGISwapChain::from_raw_borrowed(&chain) else {
+            return (std::ptr::null_mut(), std::ptr::null_mut(), false);
+        };
+        if let Ok(d11) = sc.GetDevice::<ID3D11Device>() {
+            let ctx_ptr = d11.GetImmediateContext().map_or(std::ptr::null_mut(), |c| c.into_raw());
+            return (d11.into_raw(), ctx_ptr, true);
+        }
+        if let Ok(d12) = sc.GetDevice::<ID3D12Device>() {
+            return (d12.into_raw(), std::ptr::null_mut(), false);
+        }
+        (std::ptr::null_mut(), std::ptr::null_mut(), false)
+    }
+
+    unsafe fn populate_desc(chain: Ptr) -> (usize, u32, u32, bool) {
+        let Some(sc) = IDXGISwapChain::from_raw_borrowed(&chain) else {
+            return (0, 0, 0, false);
+        };
+        match sc.GetDesc() {
+            Ok(d) => {
+                let hwnd = d.OutputWindow.0 as usize;
+                let tearing = d.Windowed.as_bool() && (d.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32) != 0;
+                (hwnd, d.BufferDesc.Width, d.BufferDesc.Height, tearing)
+            }
+            Err(_) => (0, 0, 0, false),
+        }
+    }
+
+    fn take_invalidated(&mut self, chain: usize) -> [(Ptr, Ptr); 4] {
+        let mut out = [(std::ptr::null_mut(), std::ptr::null_mut()); 4];
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.chain == chain {
+                out[i] = slot.take_com();
+            }
+        }
+        out
+    }
+
+    fn take_all(&mut self) -> [(Ptr, Ptr); 4] {
+        let mut out = [(std::ptr::null_mut(), std::ptr::null_mut()); 4];
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.chain != 0 {
+                out[i] = slot.take_com();
+            }
+        }
+        out
+    }
+
+    fn dev_for(&self, chain: usize) -> Option<(Ptr, bool)> {
+        self.slots
+            .iter()
+            .find(|s| s.chain == chain && !s.dev.is_null())
+            .map(|s| (s.dev, s.is_d3d11))
+    }
+}
+
+static CHAIN_CACHE: Mutex<ChainFastCache> = Mutex::new(ChainFastCache::new());
+
+/// Consulta ou preenche `ChainFastCache` executando TODAS as chamadas COM/Win32 fora do Mutex
+/// (zero risco de deadlock AB-BA com `hdr::on_get_desc` ou teardown reentrante no `Release`).
+unsafe fn query_chain_snapshot(
+    chain: Ptr,
+    want_dev: bool,
+    refresh_tearing: bool,
+    check_bg: bool,
+    pinned_primary: usize,
+) -> ChainSnapshot {
+    let cid = chain as usize;
+    // Passo 1 (sob trava, puramente em memória): tenta hit rápido estacionário.
+    let (mut hit, mut need_desc, mut need_dev, mut check_hwnd_alive, mut need_bg_poll, mut cached_hwnd) =
+        (false, false, false, false, false, 0usize);
+    {
+        let mut cache = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = cache.slots.iter_mut().find(|s| s.chain == cid) {
+            hit = true;
+            cached_hwnd = e.hwnd;
+            let tick = e.tearing_tick;
+            e.tearing_tick = tick.wrapping_add(1);
+            // Checa validade do HWND a cada 64 quadros (evita ABA se uma swapchain antiga foi recriada no mesmo endereço).
+            check_hwnd_alive = e.hwnd != 0 && (tick & 63) == 0;
+            need_desc = refresh_tearing && (tick & 63) == 0;
+            need_dev = want_dev && e.dev.is_null();
+            if check_bg && e.hwnd != 0 {
+                let bt = e.bg_tick;
+                e.bg_tick = bt.wrapping_add(1);
+                need_bg_poll = (bt & 15) == 0;
+            } else if !check_bg {
+                let prev_bg = e.bg_state;
+                e.bg_state = BG_FOCUSED;
+                e.bg_tick = 0;
+                if !check_hwnd_alive && !need_desc && !need_dev {
+                    return ChainSnapshot {
+                        dev: e.dev,
+                        d3d11_ctx: e.d3d11_ctx,
+                        is_d3d11: e.is_d3d11,
+                        hwnd: e.hwnd,
+                        pixels: e.width as u64 * e.height as u64,
+                        windowed_tearing_ok: e.windowed_tearing_ok,
+                        bg_state: e.bg_state,
+                        focus_returned: prev_bg != BG_FOCUSED,
+                    };
+                }
+            }
+            if !check_hwnd_alive && !need_desc && !need_dev && !need_bg_poll {
+                return ChainSnapshot {
+                    dev: e.dev,
+                    d3d11_ctx: e.d3d11_ctx,
+                    is_d3d11: e.is_d3d11,
+                    hwnd: e.hwnd,
+                    pixels: e.width as u64 * e.height as u64,
+                    windowed_tearing_ok: e.windowed_tearing_ok,
+                    bg_state: e.bg_state,
+                    focus_returned: false,
+                };
+            }
+        }
+    }
+
+    // Passo 2 (fora da trava): sondagem COM/Win32 sem manter nenhum Mutex.
+    let mut hwnd_dead = false;
+    if hit && check_hwnd_alive && IsWindow(cached_hwnd as Ptr) == 0 {
+        hwnd_dead = true;
+        need_desc = true;
+        need_dev = want_dev;
+    }
+    let desc_val = if !hit || need_desc {
+        Some(ChainFastCache::populate_desc(chain))
+    } else {
+        None
+    };
+    let dev_val = if (!hit && want_dev) || need_dev {
+        Some(ChainFastCache::populate_device(chain))
+    } else {
+        None
+    };
+    let eff_hwnd = desc_val.map_or(cached_hwnd, |d| if d.0 != 0 { d.0 } else { cached_hwnd });
+    let polled_bg = if check_bg && eff_hwnd != 0 && (!hit || hwnd_dead || need_bg_poll) {
+        Some(query_hwnd_bg_state(eff_hwnd))
+    } else {
+        None
+    };
+
+    // Passo 3 (sob trava): atualiza entrada e coleta COMs antigos/redundantes para soltar fora da trava.
+    let mut to_release = [(std::ptr::null_mut(), std::ptr::null_mut()); 2];
+    let mut rel_n = 0usize;
+    let snap = {
+        let mut cache = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = cache.slots.iter().position(|s| s.chain == cid);
+        let idx = match existing {
+            Some(i) if !hwnd_dead => i,
+            Some(i) => {
+                to_release[rel_n] = cache.slots[i].take_com();
+                rel_n += 1;
+                i
+            }
+            None => {
+                let free = cache.slots.iter().position(|s| s.chain == 0);
+                let target = match free {
+                    Some(i) => i,
+                    None => {
+                        let mut cand = cache.next_evict & 3;
+                        if pinned_primary != 0 && cache.slots[cand].chain == pinned_primary {
+                            cand = (cand + 1) & 3;
+                        }
+                        cache.next_evict = (cand + 1) & 3;
+                        cand
+                    }
+                };
+                if cache.slots[target].chain != 0 {
+                    to_release[rel_n] = cache.slots[target].take_com();
+                    rel_n += 1;
+                }
+                target
+            }
+        };
+
+        let e = &mut cache.slots[idx];
+        let fresh = e.chain != cid;
+        if fresh {
+            let (hwnd, width, height, tearing) = desc_val.unwrap_or((0, 0, 0, false));
+            let (dev, d3d11_ctx, is_d3d11) = dev_val.unwrap_or((std::ptr::null_mut(), std::ptr::null_mut(), false));
+            *e = ChainEntry {
+                chain: cid,
+                dev,
+                d3d11_ctx,
+                is_d3d11,
+                hwnd,
+                width,
+                height,
+                windowed_tearing_ok: tearing,
+                tearing_tick: 1,
+                bg_tick: if check_bg { 1 } else { 0 },
+                bg_state: polled_bg.unwrap_or(BG_FOCUSED),
+            };
+            ChainSnapshot {
+                dev: e.dev,
+                d3d11_ctx: e.d3d11_ctx,
+                is_d3d11: e.is_d3d11,
+                hwnd: e.hwnd,
+                pixels: e.width as u64 * e.height as u64,
+                windowed_tearing_ok: e.windowed_tearing_ok,
+                bg_state: e.bg_state,
+                focus_returned: false,
+            }
+        } else {
+            if let Some((hwnd, width, height, tearing)) = desc_val {
+                if hwnd != 0 {
+                    e.hwnd = hwnd;
+                }
+                if width > 0 && height > 0 {
+                    e.width = width;
+                    e.height = height;
+                }
+                e.windowed_tearing_ok = tearing;
+            }
+            if let Some((dev, d3d11_ctx, is_d3d11)) = dev_val {
+                if e.dev.is_null() {
+                    e.dev = dev;
+                    e.d3d11_ctx = d3d11_ctx;
+                    e.is_d3d11 = is_d3d11;
+                } else {
+                    to_release[rel_n] = (dev, d3d11_ctx);
+                    rel_n += 1;
+                }
+            }
+            let prev_bg = e.bg_state;
+            if let Some(bg) = polled_bg {
+                e.bg_state = bg;
+            } else if !check_bg {
+                e.bg_state = BG_FOCUSED;
+                e.bg_tick = 0;
+            }
+            ChainSnapshot {
+                dev: e.dev,
+                d3d11_ctx: e.d3d11_ctx,
+                is_d3d11: e.is_d3d11,
+                hwnd: e.hwnd,
+                pixels: e.width as u64 * e.height as u64,
+                windowed_tearing_ok: e.windowed_tearing_ok,
+                bg_state: e.bg_state,
+                focus_returned: prev_bg != BG_FOCUSED && e.bg_state == BG_FOCUSED,
+            }
+        }
+    };
+
+    // Passo 4 (fora da trava): solta COMs removidos sem risco de deadlock reentrante.
+    for pair in &to_release[..rel_n] {
+        release_com_pair(*pair);
+    }
+    snap
+}
+
+/// Invalida entradas em cache de uma swapchain (chamado por `hdr.rs` em `ResizeBuffers`, `created` e `forget`/`prune`).
+pub(crate) unsafe fn invalidate_chain(chain: Ptr) {
+    if chain.is_null() {
+        return;
+    }
+    let cid = chain as usize;
+    let released = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take_invalidated(cid);
+    PRIMARY.lock().unwrap_or_else(|e| e.into_inner()).invalidate(cid);
+    for pair in released {
+        release_com_pair(pair);
+    }
+}
+
+unsafe fn clear_chain_cache() {
+    let released = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+    for pair in released {
+        release_com_pair(pair);
+    }
+}
+
+unsafe fn query_hwnd_bg_state(hwnd_id: usize) -> u8 {
+    let hwnd = hwnd_id as Ptr;
+    if hwnd.is_null() {
+        return BG_FOCUSED;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    let check = if root.is_null() { hwnd } else { root };
+    if IsIconic(check) != 0 {
+        return BG_ICONIC;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_null() || fg == check || fg == hwnd {
+        return BG_FOCUSED;
+    }
+    let mut fg_pid = 0u32;
+    let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+    if fg_pid == GetCurrentProcessId() {
+        BG_FOCUSED
+    } else {
+        BG_UNFOCUSED
+    }
+}
+
+/// Estado de foco leve (1/16 quadros) para caminhos sem `IDXGISwapChain` (DX9, OpenGL, Vulkan).
+static SIMPLE_BG_TICK: AtomicU32 = AtomicU32::new(0);
+static SIMPLE_BG_STATE: AtomicU8 = AtomicU8::new(BG_FOCUSED);
+
+unsafe fn poll_simple_bg_state(check_bg: bool) -> (u8, bool) {
+    if !check_bg {
+        let prev = SIMPLE_BG_STATE.swap(BG_FOCUSED, Relaxed);
+        SIMPLE_BG_TICK.store(0, Relaxed);
+        return (BG_FOCUSED, prev != BG_FOCUSED);
+    }
+    let tick = SIMPLE_BG_TICK.fetch_add(1, Relaxed);
+    let prev = SIMPLE_BG_STATE.load(Relaxed);
+    if tick & 15 == 0 {
+        let fg = GetForegroundWindow();
+        let next = if fg.is_null() {
+            BG_FOCUSED
+        } else {
+            let mut fg_pid = 0u32;
+            let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid == GetCurrentProcessId() {
+                BG_FOCUSED
+            } else {
+                BG_UNFOCUSED
+            }
+        };
+        SIMPLE_BG_STATE.store(next, Relaxed);
+        (next, prev != BG_FOCUSED && next == BG_FOCUSED)
+    } else {
+        (prev, false)
+    }
+}
+
+/// Dá `ID3D11DeviceContext::Flush()` usando o contexto já em cache (zero COM `GetImmediateContext`).
+unsafe fn flush_d3d11_ctx(ctx_raw: Ptr) {
+    if !ctx_raw.is_null() {
+        if let Some(ctx) = ID3D11DeviceContext::from_raw_borrowed(&ctx_raw) {
             ctx.Flush();
         }
     }
@@ -1225,7 +1953,10 @@ impl LatentState {
         }
     }
 
-    unsafe fn ensure_for_chain(&mut self, chain: Ptr) -> Option<(KmtScanlineFn, u32, u32, u32)> {
+    unsafe fn ensure_for_hwnd(&mut self, hwnd_id: usize) -> Option<(KmtScanlineFn, u32, u32, u32)> {
+        if hwnd_id == 0 {
+            return None;
+        }
         if !self.probed {
             self.probed = true;
             let o = export("gdi32.dll", b"D3DKMTOpenAdapterFromHdc\0");
@@ -1238,13 +1969,6 @@ impl LatentState {
             }
         }
         let get_scan = self.get_scan?;
-        let sc = IDXGISwapChain::from_raw_borrowed(&chain)?;
-        let desc = sc.GetDesc().ok()?;
-        let hwnd = desc.OutputWindow;
-        let hwnd_id = hwnd.0 as usize;
-        if hwnd_id == 0 {
-            return None;
-        }
         if self.hwnd == hwnd_id && self.adapter != 0 && self.height > 0 {
             return Some((get_scan, self.adapter, self.vidpn, self.height));
         }
@@ -1254,6 +1978,7 @@ impl LatentState {
             }
             self.adapter = 0;
         }
+        let hwnd = HWND(hwnd_id as *mut c_void);
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -1299,11 +2024,42 @@ pub fn scanline_in_target_zone(scanline: u32, in_vblank: bool, height: u32, offs
     dist <= band
 }
 
-unsafe fn wait_latent_scanline(chain: Ptr, freq: i64, offset: i32) {
-    let info = LATENT.lock().unwrap_or_else(|e| e.into_inner()).ensure_for_chain(chain);
+/// Estima o tempo restante em ticks QPC até a faixa alvo do Latent Sync a partir da scanline atual.
+/// Usa fator conservador (95%) para compensar o VBlank incluso em `refresh_qpc` sem ultrapassar o alvo.
+pub fn estimate_scanline_rem_qpc(scanline: u32, height: u32, offset: i32, refresh_qpc: i64) -> Option<i64> {
+    if height == 0 || refresh_qpc <= 0 {
+        return None;
+    }
+    let h = height as i32;
+    let center = (h - 24 + offset).rem_euclid(h);
+    let band = (h / 16).clamp(24, 96);
+    let dist = (scanline as i32 - center).rem_euclid(h);
+    if dist <= band {
+        return Some(0);
+    }
+    let rem_lines = (center - scanline as i32).rem_euclid(h) as i128;
+    let rem_qpc = (rem_lines * refresh_qpc as i128 * 95) / (height as i128 * 100);
+    Some(rem_qpc.max(0) as i64)
+}
+
+/// Espera híbrida de baixa energia para Latent Sync: dorme via `MWAITX`/`TPAUSE` até ~80 µs antes da
+/// zona de scanline alvo e executa poll fino de `D3DKMTGetScanLine` apenas na janela final de ~80 µs.
+unsafe fn wait_latent_scanline(hwnd_id: usize, freq: i64, offset: i32) {
+    let info = LATENT.lock().unwrap_or_else(|e| e.into_inner()).ensure_for_hwnd(hwnd_id);
     let Some((get_scan, adapter, vidpn, height)) = info else { return };
+    let mut refresh_qpc = CACHED_REFRESH_QPC.load(Relaxed);
+    if refresh_qpc <= 0 {
+        refresh_qpc = dwm_vblank().map_or((freq / 60).max(1), |(_, p)| p);
+    }
     // Teto rígido de 4 ms para nunca travar caso o driver não reporte scanlines (ex.: captura remota).
     let max_deadline = now() + (freq * 4 / 1000).max(1);
+    let fine_80us = (freq.saturating_mul(80) / 1_000_000).max(1);
+    let hw = WAIT_HW.load(Relaxed);
+    let mut tsc_khz = TSC_KHZ.load(Relaxed);
+    if tsc_khz == 0 && hw != WAIT_SPIN as u8 {
+        tsc_khz = calibrate_tsc_khz();
+        TSC_KHZ.store(tsc_khz, Relaxed);
+    }
     let mut query = D3dkmtGetScanline {
         adapter,
         vidpn_source_id: vidpn,
@@ -1317,17 +2073,42 @@ unsafe fn wait_latent_scanline(chain: Ptr, freq: i64, offset: i32) {
         if scanline_in_target_zone(query.scan_line, query.in_vertical_blank != 0, height, offset) {
             break;
         }
-        std::hint::spin_loop();
+        let cur = now();
+        let budget = max_deadline - cur;
+        if budget <= 0 {
+            break;
+        }
+        let est = estimate_scanline_rem_qpc(query.scan_line, height, offset, refresh_qpc).unwrap_or(0);
+        let rem = est.min(budget);
+        if rem > fine_80us {
+            #[cfg(target_arch = "x86_64")]
+            if hw == WAIT_MWAITX as u8 {
+                let cycles = compute_wait_cycles(rem, fine_80us, freq, tsc_khz, true);
+                if cycles > 0 {
+                    cpu_wait_mwaitx(cycles);
+                    continue;
+                }
+            } else if hw == WAIT_TPAUSE as u8 {
+                let cycles = compute_wait_cycles(rem, fine_80us, freq, tsc_khz, false);
+                if cycles > 0 {
+                    cpu_wait_tpause(cycles);
+                    continue;
+                }
+            }
+            // Fallback spin sem spam de syscall D3DKMT (~15 µs entre amostras longe da zona alvo).
+            let pause_end = (cur + (freq.saturating_mul(15) / 1_000_000).max(1)).min(max_deadline);
+            while now() < pause_end {
+                std::hint::spin_loop();
+            }
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
-/// Verifica se a cadeia foi criada com `ALLOW_TEARING` e está em janela com `sync == 0`.
-unsafe fn chain_allows_tearing(chain: Ptr, sync: u32, flags: u32) -> bool {
-    if sync != 0 || (flags & PRESENT_TEST) != 0 || (flags & DXGI_PRESENT_ALLOW_TEARING_FLAG) != 0 {
-        return false;
-    }
-    let Some(sc) = IDXGISwapChain::from_raw_borrowed(&chain) else { return false };
-    sc.GetDesc().is_ok_and(|d| d.Windowed.as_bool() && (d.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32) != 0)
+/// Verifica se a cadeia em cache permite `ALLOW_TEARING` com `sync == 0`.
+fn allows_tearing_flag(windowed_tearing_ok: bool, sync: u32, flags: u32) -> bool {
+    windowed_tearing_ok && sync == 0 && (flags & PRESENT_TEST) == 0 && (flags & DXGI_PRESENT_ALLOW_TEARING_FLAG) == 0
 }
 
 // =========================================================================
@@ -1339,114 +2120,201 @@ fn shared() -> Option<&'static Shared> {
     (at != 0).then(|| unsafe { &*(at as *const Shared) })
 }
 
-/// Contexto carregado do pré-`Present` até o pós-`Present` na mesma chamada.
+/// Contexto carregado do pré-`Present` até o pós-`Present` na mesma chamada (zero COM AddRef/Release).
 pub(crate) struct FrameCtx {
     active: bool,
     mode: u32,
     milli: u32,
-    dev: Ptr,
-    is_d3d11: bool,
+    chain: usize,
     /// Fornecedor de baixa latência ativo neste quadro (`VENDOR_*`).
     vendor_ll: u32,
 }
 
-impl Drop for FrameCtx {
-    fn drop(&mut self) {
-        if !self.dev.is_null() {
-            unsafe { crate::release(self.dev) };
-        }
-    }
+fn reset_active_state(s: &Shared) {
+    GRID.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    PREDICTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    WAKE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    PRIMARY.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    unsafe { clear_chain_cache() };
+    s.pace_active_mode.store(0, Relaxed);
+    s.reflex_active.store(VENDOR_NONE, Relaxed);
+    s.pace_reserved.store(VENDOR_NONE, Relaxed);
+    s.hdr_extra_reserved0.store(0, Relaxed);
 }
 
 fn check_active(s: &Shared) -> Option<(u32, u32)> {
     s.presents.fetch_add(1, Relaxed);
     let milli = s.fps_milli.load(Relaxed);
     if milli == 0 || unsafe { GetTickCount64() } > s.beat.load(Relaxed) + BEAT_MS {
-        GRID.lock().unwrap_or_else(|e| e.into_inner()).reset();
-        s.pace_active_mode.store(0, Relaxed);
-        s.reflex_active.store(VENDOR_NONE, Relaxed);
-        s.pace_reserved.store(VENDOR_NONE, Relaxed);
+        // Caminho rápido sem trava após o primeiro reset na transição ativo -> inativo.
+        if GRID_ACTIVE.swap(false, AcqRel) {
+            reset_active_state(s);
+        }
         return None;
     }
+    GRID_ACTIVE.store(true, Release);
     let mode = s.pace_mode.load(Relaxed);
     Some((milli, mode))
 }
 
-unsafe fn pace_grid_wait(s: &Shared, milli: u32, flush_dev: Option<Ptr>) {
+unsafe fn next_grid_deadline(milli: u32, freq: i64) -> Option<i64> {
+    let mut g = GRID.lock().unwrap_or_else(|e| e.into_inner());
+    let need_vb = g.origin_qpc == 0
+        || g.last_milli != milli
+        || (g.frame_idx > 0 && (g.frame_idx + 1) % PLL_SYNC_INTERVAL == 0);
+    let vb = if need_vb { dwm_vblank() } else { None };
+    g.next_deadline(now(), freq, milli, vb)
+}
+
+unsafe fn pace_grid_wait(s: &Shared, milli: u32, flush_ctx: Ptr) {
     ensure_mmcss();
     if MARGIN_COUNT.fetch_add(1, Relaxed) % 64 == 0 {
         refresh_timer_margin();
     }
     let freq = FREQ.load(Relaxed);
-    let target = {
-        let mut g = GRID.lock().unwrap_or_else(|e| e.into_inner());
-        let need_vb = g.origin_qpc == 0
-            || g.last_milli != milli
-            || (g.frame_idx > 0 && (g.frame_idx + 1) % PLL_SYNC_INTERVAL == 0);
-        let vb = if need_vb { dwm_vblank() } else { None };
-        g.next_deadline(now(), freq, milli, vb)
-    };
+    let target = next_grid_deadline(milli, freq);
     if let Some(deadline) = target {
-        if let Some(dev) = flush_dev {
-            flush_d3d11_device(dev);
+        if !flush_ctx.is_null() {
+            flush_d3d11_ctx(flush_ctx);
         }
         s.waits.fetch_add(1, Relaxed);
-        wait_until(deadline, freq);
+        wait_until(deadline, freq, true);
     }
+}
+
+unsafe fn pace_predictive_before(s: &Shared, milli: u32, flush_ctx: Ptr) {
+    ensure_mmcss();
+    if MARGIN_COUNT.fetch_add(1, Relaxed) % 64 == 0 {
+        refresh_timer_margin();
+    }
+    let freq = FREQ.load(Relaxed);
+    if freq <= 0 || milli == 0 {
+        return;
+    }
+    let period = ((freq as i128 * 1000) / milli as i128).max(1) as i64;
+    let deadline = PREDICTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_before_present(now(), period, freq);
+    if let Some(dl) = deadline {
+        if !flush_ctx.is_null() {
+            flush_d3d11_ctx(flush_ctx);
+        }
+        s.waits.fetch_add(1, Relaxed);
+        wait_until(dl, freq, true);
+    }
+}
+
+unsafe fn pace_predictive_after(s: &Shared, milli: u32) {
+    let freq = FREQ.load(Relaxed);
+    if freq <= 0 || milli == 0 {
+        return;
+    }
+    let period = ((freq as i128 * 1000) / milli as i128).max(1) as i64;
+    let Some(next_dl) = next_grid_deadline(milli, freq) else {
+        PREDICTIVE.lock().unwrap_or_else(|e| e.into_inner()).mark_sim_started(now());
+        return;
+    };
+    let sim_start = PREDICTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .plan_sim_start(now(), next_dl, period, freq, milli);
+    if let Some(wake_at) = sim_start {
+        s.waits.fetch_add(1, Relaxed);
+        wait_until(wake_at, freq, false);
+    }
+    PREDICTIVE.lock().unwrap_or_else(|e| e.into_inner()).mark_sim_started(now());
 }
 
 /// Chamado em `IDXGISwapChain::Present` / `Present1` ANTES do `old(...)`.
 /// Devolve `(FrameCtx, flags_ajustadas)` — em `Latent Sync` pode adicionar `DXGI_PRESENT_ALLOW_TEARING`.
 pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (FrameCtx, u32) {
-    let mut ctx = FrameCtx { active: false, mode: 0, milli: 0, dev: std::ptr::null_mut(), is_d3d11: false, vendor_ll: VENDOR_NONE };
+    let mut ctx = FrameCtx { active: false, mode: 0, milli: 0, chain: chain as usize, vendor_ll: VENDOR_NONE };
     if flags & PRESENT_TEST != 0 {
         return (ctx, flags);
     }
     let Some(s) = shared() else { return (ctx, flags) };
-    let Some((milli, mode)) = check_active(s) else {
-        // Desliga baixa latência multi-vendor apenas se realmente estava ativa (zero mutex no caminho inativo).
+    let Some((raw_milli, mode)) = check_active(s) else {
+        // Desliga baixa latência multi-vendor apenas se realmente estava ativa (zero mutex/COM no caminho inativo).
         if VENDOR_LL_ACTIVE.load(Relaxed) {
-            if let Some((dev, is_d3d11)) = swapchain_device(chain) {
+            let (dev, is_d3d11, owned) = match CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).dev_for(chain as usize) {
+                Some((d, is11)) => (d, is11, false),
+                None => {
+                    let (d, ctx_tmp, is11) = ChainFastCache::populate_device(chain);
+                    if !ctx_tmp.is_null() {
+                        crate::release(ctx_tmp);
+                    }
+                    (d, is11, true)
+                }
+            };
+            if !dev.is_null() {
                 disable_all_vendor_ll(dev, is_d3d11);
-                crate::release(dev);
+                if owned {
+                    crate::release(dev);
+                }
             } else {
                 VENDOR_LL_ACTIVE.store(false, Release);
             }
         }
         return (ctx, flags);
     };
+
+    let bg_fps_milli = s.hdr_extra_reserved1.load(Relaxed);
+    let need_dev = mode != PACE_ASYNC || VENDOR_LL_ACTIVE.load(Relaxed);
+    let pinned = PRIMARY.lock().unwrap_or_else(|e| e.into_inner()).chain;
+    let snap = query_chain_snapshot(chain, need_dev, mode == PACE_LATENT, bg_fps_milli > 0, pinned);
+
+    // Isolamento de swapchain primária: janelas secundárias (vídeo/launcher/preview) nunca alteram a Grid.
+    let freq = FREQ.load(Relaxed);
+    let stale_ticks = (freq / 2).max(1);
+    let (is_primary, switched) = PRIMARY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evaluate(chain as usize, snap.pixels, now(), stale_ticks);
+    if !is_primary {
+        return (ctx, flags);
+    }
+    if switched || snap.focus_returned {
+        GRID.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        PREDICTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+
+    let milli = resolve_effective_milli(raw_milli, bg_fps_milli, snap.bg_state);
+    if milli == 0 {
+        return (ctx, flags);
+    }
+
     ctx.active = true;
     ctx.mode = mode;
     ctx.milli = milli;
-    let need_dev = mode != PACE_ASYNC || VENDOR_LL_ACTIVE.load(Relaxed);
-    if need_dev {
-        if let Some((dev, is_d3d11)) = swapchain_device(chain) {
-            ctx.dev = dev;
-            ctx.is_d3d11 = is_d3d11;
-        }
-    }
 
     let mut out_flags = flags;
-    if mode != PACE_REFLEX && !ctx.dev.is_null() && VENDOR_LL_ACTIVE.load(Relaxed) {
-        disable_all_vendor_ll(ctx.dev, ctx.is_d3d11);
+    if mode != PACE_REFLEX && !snap.dev.is_null() && VENDOR_LL_ACTIVE.load(Relaxed) {
+        disable_all_vendor_ll(snap.dev, snap.is_d3d11);
     }
     match mode {
         PACE_FRONT => {
             s.pace_active_mode.store(2, Relaxed);
             s.reflex_active.store(VENDOR_NONE, Relaxed);
             s.pace_reserved.store(VENDOR_NONE, Relaxed);
-            pace_grid_wait(s, milli, ctx.is_d3d11.then_some(ctx.dev));
+            pace_grid_wait(s, milli, snap.d3d11_ctx);
         }
         PACE_LATENT => {
             s.pace_active_mode.store(4, Relaxed);
             s.reflex_active.store(VENDOR_NONE, Relaxed);
             s.pace_reserved.store(VENDOR_NONE, Relaxed);
-            pace_grid_wait(s, milli, ctx.is_d3d11.then_some(ctx.dev));
+            pace_grid_wait(s, milli, snap.d3d11_ctx);
             let offset = s.latent_offset.load(Relaxed) as i32;
-            wait_latent_scanline(chain, FREQ.load(Relaxed), offset);
-            if chain_allows_tearing(chain, sync, out_flags) {
+            wait_latent_scanline(snap.hwnd, freq, offset);
+            if allows_tearing_flag(snap.windowed_tearing_ok, sync, out_flags) {
                 out_flags |= DXGI_PRESENT_ALLOW_TEARING_FLAG;
             }
+        }
+        PACE_PREDICTIVE => {
+            s.pace_active_mode.store(5, Relaxed);
+            s.reflex_active.store(VENDOR_NONE, Relaxed);
+            s.pace_reserved.store(VENDOR_NONE, Relaxed);
+            pace_predictive_before(s, milli, snap.d3d11_ctx);
         }
         PACE_REFLEX => {
             let interval_us = (1_000_000_000u64 / milli as u64).max(1) as u32;
@@ -1454,8 +2322,8 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
             // 1) NVIDIA Reflex
             let nv_ok = {
                 let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-                if r.configure(ctx.dev, true, interval_us) {
-                    r.mark(ctx.dev, MARKER_PRESENT_START);
+                if r.configure(snap.dev, true, interval_us) {
+                    r.mark(snap.dev, MARKER_PRESENT_START);
                     true
                 } else {
                     false
@@ -1467,7 +2335,7 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
                 // 2) Intel XeLL (D3D12)
                 let intel_ok = {
                     let mut x = INTEL_XELL.lock().unwrap_or_else(|e| e.into_inner());
-                    if x.configure(ctx.dev, ctx.is_d3d11, true, interval_us) {
+                    if x.configure(snap.dev, snap.is_d3d11, true, interval_us) {
                         x.mark(XELL_MARKER_PRESENT_START);
                         true
                     } else {
@@ -1480,7 +2348,7 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
                     // 3) AMD Anti-Lag 2 (DX11/DX12 COM oficial — configure + mark_end_of_frame antes de Present; sleep depois)
                     let amd_ok = {
                         let mut a = AMD_ANTILAG2.lock().unwrap_or_else(|e| e.into_inner());
-                        if a.configure(ctx.dev, ctx.is_d3d11, true, max_fps) {
+                        if a.configure(snap.dev, snap.is_d3d11, true, max_fps) {
                             a.mark_end_of_frame();
                             true
                         } else {
@@ -1497,6 +2365,7 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
                 s.pace_active_mode.store(3, Relaxed);
                 s.reflex_active.store(ctx.vendor_ll, Relaxed);
                 s.pace_reserved.store(ctx.vendor_ll, Relaxed);
+                s.hdr_extra_reserved0.store(0, Relaxed);
             } else {
                 s.reflex_active.store(VENDOR_NONE, Relaxed);
                 s.pace_reserved.store(VENDOR_NONE, Relaxed);
@@ -1519,12 +2388,21 @@ pub(crate) unsafe fn after_dxgi_present(mut ctx: FrameCtx) {
         return;
     }
     let Some(s) = shared() else { return };
+    if ctx.mode == PACE_PREDICTIVE {
+        pace_predictive_after(s, ctx.milli);
+        return;
+    }
     if ctx.mode == PACE_REFLEX && ctx.vendor_ll != VENDOR_NONE {
         let slept = match ctx.vendor_ll {
             VENDOR_NVIDIA_REFLEX => {
-                let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-                r.mark(ctx.dev, MARKER_PRESENT_END);
-                r.do_sleep(ctx.dev)
+                let dev = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).dev_for(ctx.chain).map(|d| d.0);
+                if let Some(dev) = dev {
+                    let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
+                    r.mark(dev, MARKER_PRESENT_END);
+                    r.do_sleep(dev)
+                } else {
+                    false
+                }
             }
             VENDOR_INTEL_XELL => {
                 let mut x = INTEL_XELL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1547,19 +2425,57 @@ pub(crate) unsafe fn after_dxgi_present(mut ctx: FrameCtx) {
         s.pace_reserved.store(VENDOR_NONE, Relaxed);
     }
     if ctx.mode == PACE_ASYNC || (ctx.mode == PACE_REFLEX && ctx.vendor_ll == VENDOR_NONE) {
-        pace_grid_wait(s, ctx.milli, None);
+        pace_grid_wait(s, ctx.milli, std::ptr::null_mut());
     }
 }
 
-/// Pacing genérico para APIs sem IDXGISwapChain direto (DX9, OpenGL, Vulkan): suporta Front-Edge e Async.
+/// Auxiliar para `hdrvk.rs`: verifica se o modo atual é `PACE_REFLEX` ativo (sem duplicar contagem de `presents`).
+/// Quando retorna `Some((eff_milli, s))`, `hdrvk.rs` já assumiu o quadro via `VK_NV_low_latency2`.
+pub(crate) unsafe fn vulkan_begin_reflex() -> Option<(u32, &'static Shared)> {
+    let s = shared()?;
+    let raw_milli = s.fps_milli.load(Relaxed);
+    if raw_milli == 0 || GetTickCount64() > s.beat.load(Relaxed) + BEAT_MS {
+        return None;
+    }
+    if s.pace_mode.load(Relaxed) != PACE_REFLEX {
+        return None;
+    }
+    let bg_fps_milli = s.hdr_extra_reserved1.load(Relaxed);
+    let (bg_state, _) = poll_simple_bg_state(bg_fps_milli > 0);
+    let eff = resolve_effective_milli(raw_milli, bg_fps_milli, bg_state);
+    if eff == 0 {
+        return None;
+    }
+    s.presents.fetch_add(1, Relaxed);
+    GRID_ACTIVE.store(true, Release);
+    Some((eff, s))
+}
+
+/// Pacing genérico para APIs sem IDXGISwapChain direto (DX9, OpenGL, Vulkan): suporta Front-Edge, Async e Preditivo.
 pub(crate) unsafe fn before_simple_present() -> Option<(u32, u32)> {
     let s = shared()?;
-    let (milli, mode) = check_active(s)?;
-    if mode == PACE_FRONT || mode == PACE_LATENT {
+    let (raw_milli, mode) = check_active(s)?;
+    let bg_fps_milli = s.hdr_extra_reserved1.load(Relaxed);
+    let (bg_state, focus_returned) = poll_simple_bg_state(bg_fps_milli > 0);
+    if focus_returned {
+        GRID.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        PREDICTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+    let milli = resolve_effective_milli(raw_milli, bg_fps_milli, bg_state);
+    if milli == 0 {
+        return None;
+    }
+    if mode == PACE_PREDICTIVE {
+        s.pace_active_mode.store(5, Relaxed);
+        s.reflex_active.store(VENDOR_NONE, Relaxed);
+        s.pace_reserved.store(VENDOR_NONE, Relaxed);
+        pace_predictive_before(s, milli, std::ptr::null_mut());
+        Some((milli, PACE_PREDICTIVE))
+    } else if mode == PACE_FRONT || mode == PACE_LATENT {
         s.pace_active_mode.store(2, Relaxed);
         s.reflex_active.store(VENDOR_NONE, Relaxed);
         s.pace_reserved.store(VENDOR_NONE, Relaxed);
-        pace_grid_wait(s, milli, None);
+        pace_grid_wait(s, milli, std::ptr::null_mut());
         Some((milli, PACE_FRONT))
     } else {
         s.pace_active_mode.store(1, Relaxed);
@@ -1571,9 +2487,11 @@ pub(crate) unsafe fn before_simple_present() -> Option<(u32, u32)> {
 
 pub(crate) unsafe fn after_simple_present(state: Option<(u32, u32)>) {
     let Some((milli, mode)) = state else { return };
-    if mode == PACE_ASYNC {
-        if let Some(s) = shared() {
-            pace_grid_wait(s, milli, None);
+    if let Some(s) = shared() {
+        if mode == PACE_PREDICTIVE {
+            pace_predictive_after(s, milli);
+        } else if mode == PACE_ASYNC {
+            pace_grid_wait(s, milli, std::ptr::null_mut());
         }
     }
 }
@@ -1680,5 +2598,111 @@ mod tests {
         let vb_odd = drifted_target - refresh_120;
         let nudge_odd = g.apply_vblank_pll(drifted_target, freq, 60_000, (vb_odd, refresh_120));
         assert_eq!(nudge_odd, 0, "60 FPS on 120 Hz odd VBlank must have 0 phase error");
+    }
+
+    #[test]
+    fn wake_telemetry_self_calibrates_margin_and_tracks_p99_jitter() {
+        let freq = 10_000_000i64; // 10 ticks = 1 µs
+        let mut wt = WakeTelemetry::new();
+        // Sem amostras ainda: usa margem padrão do timer (0.5 ms -> 0.75 ms).
+        assert_eq!(wt.dynamic_margin_100ns(5_000), 7_500);
+        // Sistema limpo: 64 amostras de overshoot de 80 µs (800 * 100ns) e jitter de 15 µs.
+        for _ in 0..64 {
+            wt.record_wake_overshoot(800);
+            wt.record_deadline_err(150, freq); // 15 µs
+        }
+        assert_eq!(wt.p99_overshoot_100ns(), 800);
+        assert_eq!(wt.p99_jitter_us(), 15);
+        // max(7500/2 = 3750, 800 + 1500 = 2300) = 3750 (0.375 ms -> metade do spin original!).
+        assert_eq!(wt.dynamic_margin_100ns(5_000), 3_750);
+
+        // CPU ruidosa: overshoots de 1.2 ms (12_000 * 100ns) expandem margem para 1.35 ms (13_500).
+        let mut noisy = WakeTelemetry::new();
+        for i in 0..64 {
+            noisy.record_wake_overshoot(if i < 60 { 3_000 } else { 12_000 });
+            noisy.record_deadline_err(if i < 62 { 250 } else { 900 }, freq);
+        }
+        assert_eq!(noisy.p99_overshoot_100ns(), 12_000);
+        assert_eq!(noisy.dynamic_margin_100ns(5_000), 13_500);
+        assert_eq!(noisy.p99_jitter_us(), 90);
+
+        // Teto rígido em 2.5 ms (25_000) mesmo sob preempção severa.
+        let mut extreme = WakeTelemetry::new();
+        for _ in 0..64 {
+            extreme.record_wake_overshoot(45_000);
+        }
+        assert_eq!(extreme.dynamic_margin_100ns(5_000), 25_000);
+    }
+
+    #[test]
+    fn predictive_pacer_converges_on_light_load_and_recovers_from_gpu_spike() {
+        let freq = 10_000_000i64; // 1 ms = 10_000 ticks
+        let milli = 116_129u32; // VRR sweet-spot fracionário em 120 Hz (~8.611 ms)
+        let period = ((freq as i128 * 1000) / milli as i128) as i64; // 86_111 ticks
+        let mut p = PredictivePacer::new();
+        let mut t = 1_000_000_000i64;
+
+        // Carga leve estável: 3.0 ms de trabalho por quadro dentro de 8.611 ms.
+        for _ in 0..20 {
+            let next_dl = t + period;
+            if let Some(wake_at) = p.plan_sim_start(t, next_dl, period, freq, milli) {
+                assert!(wake_at > t && wake_at < next_dl);
+                t = wake_at;
+            }
+            p.mark_sim_started(t);
+            t += 30_000; // 3.0 ms de CPU+GPU submit
+            let lock_dl = p.on_before_present(t, period, freq);
+            assert_eq!(lock_dl, Some(next_dl), "steady frame must finish early and lock exact grid deadline");
+            t = next_dl;
+        }
+        // Estimativa convergiu próxima de 3.0 ms (~30_000 ticks) e atrasa início de simulação em ~5.1 ms!
+        assert!((p.est_work_ticks() - 30_000).abs() < 4_000, "est={}", p.est_work_ticks());
+
+        // Pico súbito de GPU/CPU de 10 ms (> período de 8.611 ms): pula sleep imediatamente com zero latência extra!
+        let next_dl = t + period;
+        let wake_at = p.plan_sim_start(t, next_dl, period, freq, milli).unwrap();
+        t = wake_at;
+        p.mark_sim_started(t);
+        t += 100_000; // 10 ms spike!
+        assert!(t > next_dl);
+        let spike_dl = p.on_before_present(t, period, freq);
+        assert_eq!(spike_dl, None, "spike exceeding budget must skip sleep with zero added latency");
+        // Ataque rápido subiu est_work_ticks imediatamente para dar folga ao próximo quadro!
+        assert!(p.est_work_ticks() > 50_000, "fast-attack must raise est_work_ticks immediately: {}", p.est_work_ticks());
+    }
+
+    #[test]
+    fn primary_swapchain_tracker_isolates_secondary_windows_and_promotes_larger_or_stale() {
+        let mut tr = PrimaryTracker::new();
+        let stale = 5_000_000i64; // 0.5 s em 10 MHz
+        // 1) Swapchain principal 1920x1080 entra como primária.
+        assert_eq!(tr.evaluate(0x1000, 1920 * 1080, 10_000_000, stale), (true, false));
+        // 2) Preview/vídeo secundário 640x360 ativo ao mesmo tempo é isolado (não corrompe Grid).
+        assert_eq!(tr.evaluate(0x2000, 640 * 360, 10_100_000, stale), (false, false));
+        // 3) Swapchain maior 2560x1440 promove e sinaliza troca de primária.
+        assert_eq!(tr.evaluate(0x3000, 2560 * 1440, 10_200_000, stale), (true, true));
+        // 4) Após 0.6 s de silêncio da primária (stale), outra swapchain assume cleanly.
+        assert_eq!(tr.evaluate(0x4000, 1280 * 720, 16_500_000, stale), (true, true));
+        // 5) Invalidação limpa permite reeleição imediata.
+        tr.invalidate(0x4000);
+        assert_eq!(tr.evaluate(0x5000, 800 * 600, 16_600_000, stale), (true, false));
+    }
+
+    #[test]
+    fn background_eco_cap_and_hybrid_scanline_estimator() {
+        // Eco-Cap: focado mantém alvo; sem foco aplica min(fps, bg); minimizado limita a <= 15 FPS.
+        assert_eq!(resolve_effective_milli(116_129, 30_000, BG_FOCUSED), 116_129);
+        assert_eq!(resolve_effective_milli(116_129, 30_000, BG_UNFOCUSED), 30_000);
+        assert_eq!(resolve_effective_milli(24_000, 30_000, BG_UNFOCUSED), 24_000);
+        assert_eq!(resolve_effective_milli(116_129, 30_000, BG_ICONIC), 15_000);
+        assert_eq!(resolve_effective_milli(116_129, 0, BG_ICONIC), 116_129);
+        assert_eq!(resolve_effective_milli(0, 30_000, BG_UNFOCUSED), 0);
+
+        // Latent Sync híbrido: 1440p @ 60 Hz (refresh = 166_666 ticks em 10 MHz).
+        // Na linha 720 (~metade da tela), restam ~696 linhas -> ~7.65 ms (muito acima de 80 µs -> dorme em MWAITX/TPAUSE!).
+        let rem_mid = estimate_scanline_rem_qpc(720, 1440, 0, 166_666).unwrap();
+        assert!(rem_mid > 70_000 && rem_mid < 85_000, "rem_mid={rem_mid}");
+        // Já dentro da zona alvo (linha 1430): 0 ticks restantes.
+        assert_eq!(estimate_scanline_rem_qpc(1430, 1440, 0, 166_666), Some(0));
     }
 }

@@ -1,6 +1,7 @@
 //! Limitador de FPS 2.0 e HDR dentro do jogo. O motor de cadência (`pace.rs`) suporta Async (pós-Present),
-//! Front-Edge (pré-Present), NVIDIA Reflex (`NvAPI_D3D_Sleep`) e Latent Sync (`D3DKMTGetScanLine`),
-//! além de Upgrade de Swapchain opt-in e pacing em DX10/11/12, DX9, OpenGL e Vulkan.
+//! Front-Edge (pré-Present), NVIDIA Reflex (`NvAPI_D3D_Sleep` / `VK_NV_low_latency2`), Latent Sync
+//! (`D3DKMTGetScanLine` híbrido) e Preditivo Zero-Fila, além de Upgrade de Swapchain opt-in e pacing
+//! em DX10/11/12, DX9, OpenGL e Vulkan.
 //! Sem o Prisma por perto, ou com o limite zerado, deixa tudo passar direto.
 
 mod hdr;
@@ -103,13 +104,13 @@ pub(crate) struct Shared {
     /// Escrito pelo jogo: o último quadro veio desse buffer, que pode ser SDR ou HDR10.
     pub hdr_untold: AtomicU32,
     // --- Fase 3: Limitador 2.0 & Swapchain Engine (append-only, retrocompatível) ---
-    /// Modo de cadência pedido: 0 Async, 1 Front-Edge, 2 Reflex, 3 Latent Sync.
+    /// Modo de cadência pedido: 0 Async, 1 Front-Edge, 2 Reflex, 3 Latent Sync, 4 Preditivo (Zero-Fila).
     pub pace_mode: AtomicU32,
     /// Deslocamento de scanline do Latent Sync (i32 como u32).
     pub latent_offset: AtomicU32,
     /// Upgrade de Swapchain opt-in (1 = FLIP_DISCARD + ALLOW_TEARING + Waitable Object + MaxFrameLatency 1).
     pub swap_upgrade: AtomicU32,
-    /// Escrito pelo jogo: modo de cadência em vigor (0 nenhum, 1 Async, 2 Front, 3 Reflex, 4 Latent).
+    /// Escrito pelo jogo: modo de cadência em vigor (0 nenhum, 1 Async, 2 Front, 3 Reflex, 4 Latent, 5 Preditivo).
     pub pace_active_mode: AtomicU32,
     /// Escrito pelo jogo: 1 se alguma cadeia recebeu upgrade Flip + Tearing + Waitable.
     pub swap_upgraded: AtomicU32,
@@ -147,7 +148,9 @@ pub(crate) struct Shared {
     pub vk_present_us: AtomicU32,
     /// Escrito pelo Prisma: 1 = SDR de 10 bits estável confirmado -> reduzir `GUESS_SCAN` para 1-em-120 quadros.
     pub scan_heartbeat: AtomicU32,
+    /// Escrito pelo jogo ao vivo: jitter p99 da cadência em µs (`pace_jitter_us`).
     pub hdr_extra_reserved0: AtomicU32,
+    /// Escrito pelo Prisma: limite em 2º plano em milésimos de FPS (`bg_fps_milli`, 0 = desligado).
     pub hdr_extra_reserved1: AtomicU32,
 }
 
@@ -333,22 +336,42 @@ unsafe fn install() -> bool {
 }
 
 /// O overlay da Steam entra no jogo depois que ele começa a rodar e liga os ganchos dele pondo um salto
-/// no `CreateDXGIFactory1`. Espera até 10 s por isso; fora da Steam, só gasta a espera nesta linha.
+/// no `CreateDXGIFactory1`. Em jogos fora da Steam (sem variáveis nem DLLs da Steam após 200 ms), sai imediatamente.
 unsafe fn steam_overlay_hooked() -> bool {
-    let f = GetProcAddress(LoadLibraryW(wide("dxgi.dll").as_ptr()), b"CreateDXGIFactory1\0".as_ptr()) as *const u8;
+    let dxgi = LoadLibraryW(wide("dxgi.dll").as_ptr());
+    if dxgi.is_null() {
+        return false;
+    }
+    let f = GetProcAddress(dxgi, b"CreateDXGIFactory1\0".as_ptr()) as *const u8;
     if f.is_null() {
         return false;
     }
-    let name = wide("gameoverlayrenderer64.dll");
-    for _ in 0..10_000 {
-        let mut overlay = std::ptr::null_mut();
+    let overlay_w = wide("gameoverlayrenderer64.dll");
+    let steam_api_w = wide("steam_api64.dll");
+    let steam_client_w = wide("steamclient64.dll");
+    let has_steam_env = std::env::var_os("SteamAppId").is_some() || std::env::var_os("SteamGameId").is_some();
+    let started = std::time::Instant::now();
+    let probe_limit = std::time::Duration::from_millis(200);
+    let max_wait = std::time::Duration::from_secs(10);
+    loop {
+        let overlay_loaded = !GetModuleHandleW(overlay_w.as_ptr()).is_null();
         let jump = *f == 0xE9 || (*f == 0xFF && *f.add(1) == 0x25);
-        if jump && GetModuleHandleExW(0, name.as_ptr() as *const c_void, &mut overlay) != 0 {
+        if jump && overlay_loaded {
             return true;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= max_wait {
+            return false;
+        }
+        if elapsed >= probe_limit && !has_steam_env && !overlay_loaded {
+            let steam_loaded = !GetModuleHandleW(steam_api_w.as_ptr()).is_null()
+                || !GetModuleHandleW(steam_client_w.as_ptr()).is_null();
+            if !steam_loaded {
+                return false;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    false
 }
 
 /// Devolve a entrada original, se ela ainda for a nossa.

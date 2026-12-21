@@ -34,9 +34,10 @@ pub const PACE_ASYNC: u32 = 0;
 pub const PACE_FRONT: u32 = 1;
 pub const PACE_REFLEX: u32 = 2;
 pub const PACE_LATENT: u32 = 3;
+pub const PACE_PREDICTIVE: u32 = 4;
 /// Padrão recomendado para telas sem VRR: sincroniza antes do `Present()` na grade da tela.
 pub const PACE_DEFAULT: u8 = PACE_FRONT as u8;
-pub const PACE_LABELS: [&str; 4] = ["Async (VRR)", "Front-Edge", "Reflex", "Latent Sync"];
+pub const PACE_LABELS: [&str; 5] = ["Async (VRR)", "Front-Edge", "Reflex", "Latent Sync", "Preditivo (Zero-Fila)"];
 
 /// Flags de recursos avançados do HDR 10x (espelham `hook/src/lib.rs`).
 pub const HDR_FLAG_DEBAND: u32 = 1 << 0;
@@ -116,7 +117,9 @@ struct Shared {
     hdr_win_active: AtomicU32,
     vk_present_us: AtomicU32,
     scan_heartbeat: AtomicU32,
+    /// Escrito pelo jogo ao vivo: jitter p99 da cadência em µs (`pace_jitter_us`).
     hdr_extra_reserved0: AtomicU32,
+    /// Escrito pelo Prisma: limite em 2º plano em milésimos de FPS (`bg_fps_milli`, 0 = desligado).
     hdr_extra_reserved1: AtomicU32,
 }
 
@@ -445,6 +448,12 @@ impl Limiter {
 
     /// Igual a `update`, informando também o modo de cadência (`PACE_*`) e o Upgrade de Swapchain opt-in.
     pub fn update_ex(&mut self, fps: u32, pace_mode: u32, swap_upgrade: bool) {
+        self.update_ex_milli(fps.saturating_mul(1000), pace_mode, swap_upgrade, 0);
+    }
+
+    /// Precisão fracionária de ponta a ponta (0,001 FPS) + modo de cadência (`PACE_*`), Upgrade de Swapchain
+    /// e limite automático de economia em 2º plano (`bg_fps_milli`, 0 = desligado).
+    pub fn update_ex_milli(&mut self, fps_milli: u32, pace_mode: u32, swap_upgrade: bool, bg_fps_milli: u32) {
         if self.view.is_null() {
             self.open();
         }
@@ -456,11 +465,12 @@ impl Limiter {
             return;
         };
         s.beat.store(unsafe { GetTickCount64() }, Relaxed);
-        s.pace_mode.store(pace_mode.min(PACE_LATENT), Relaxed);
+        s.pace_mode.store(pace_mode.min(PACE_PREDICTIVE), Relaxed);
         if swap_upgrade {
             s.swap_upgrade.store(1, Relaxed);
         }
-        s.fps_milli.store(fps * 1000, Relaxed);
+        s.hdr_extra_reserved1.store(bg_fps_milli, Relaxed);
+        s.fps_milli.store(fps_milli, Relaxed);
         let (state, presents) = (s.state.load(SeqCst), s.presents.load(Relaxed));
         self.status = match self.status {
             Status::Waiting if state == STATE_FAILED => Status::Failed,
@@ -477,9 +487,14 @@ impl Limiter {
         }
     }
 
-    /// Modo de cadência efetivo relatado pela DLL (0 nenhum, 1 Async, 2 Front-Edge, 3 Reflex, 4 Latent Sync).
+    /// Modo de cadência efetivo relatado pela DLL (0 nenhum, 1 Async, 2 Front-Edge, 3 Reflex, 4 Latent Sync, 5 Preditivo).
     pub fn active_pace_mode(&self) -> u32 {
         self.shared().map_or(0, |s| s.pace_active_mode.load(Relaxed))
+    }
+
+    /// Jitter p99 ao vivo da cadência (em microssegundos) medido no gancho via `WakeTelemetry`.
+    pub fn pace_jitter_us(&self) -> u32 {
+        self.shared().filter(|_| self.status == Status::Ready).map_or(0, |s| s.hdr_extra_reserved0.load(Relaxed))
     }
 
     pub fn swap_upgraded(&self) -> bool {
@@ -495,10 +510,15 @@ impl Limiter {
         self.shared().map_or(0, |s| s.wait_method.load(Relaxed))
     }
 
+    /// O limite exato em milésimos de FPS em vigor no jogo, quando o limitador engatou.
+    pub fn limit_milli(&self) -> Option<u32> {
+        let s = self.shared().filter(|_| self.status == Status::Ready)?;
+        Some(s.fps_milli.load(Relaxed)).filter(|v| *v > 0)
+    }
+
     /// O limite em vigor no jogo, quando o limitador engatou.
     pub fn limit(&self) -> Option<u32> {
-        let s = self.shared().filter(|_| self.status == Status::Ready)?;
-        Some(s.fps_milli.load(Relaxed) / 1000).filter(|v| *v > 0)
+        self.limit_milli().map(|m| (m + 500) / 1000).filter(|v| *v > 0)
     }
 
     /// Código de saída, se o jogo já fechou.
@@ -850,6 +870,19 @@ mod tests {
         let decoded = String::from_utf16(&block[..block.len() - 2]).unwrap();
         let entries: Vec<&str> = decoded.split('\0').collect();
         assert_eq!(entries, vec!["ALPHA=1", "Path=C:\\Bin", "SteamAppId=595520", "SteamGameId=595520", "WINDIR=C:\\Windows"]);
+    }
+
+    #[test]
+    fn shared_layout_272_bytes_and_predictive_pace_constants() {
+        assert_eq!(std::mem::size_of::<Shared>(), 272);
+        assert_eq!(PACE_PREDICTIVE, 4);
+        assert_eq!(PACE_LABELS.len(), 5);
+        assert_eq!(PACE_LABELS[PACE_PREDICTIVE as usize], "Preditivo (Zero-Fila)");
+        let s: Shared = unsafe { std::mem::zeroed() };
+        s.hdr_extra_reserved0.store(142, Relaxed);
+        s.hdr_extra_reserved1.store(30_000, Relaxed);
+        assert_eq!(s.hdr_extra_reserved0.load(Relaxed), 142);
+        assert_eq!(s.hdr_extra_reserved1.load(Relaxed), 30_000);
     }
 }
 

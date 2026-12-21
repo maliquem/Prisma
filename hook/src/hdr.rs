@@ -1539,8 +1539,10 @@ pub(crate) unsafe fn screen_supports_hdr(hwnd: HWND) -> bool {
 /// Uma cadeia nova pode nascer no endereço de uma já solta, e janela fechada não volta.
 unsafe fn created(hr: HRESULT, out: *mut Ptr, hwnd: HWND) -> HRESULT {
     if hr.is_ok() && !out.is_null() {
-        let chain = *out as usize;
+        let raw = *out;
+        let chain = raw as usize;
         prune(|c, h| c != chain && h != hwnd.0 as usize && unsafe { IsWindow(Some(HWND(h as *mut c_void))) }.as_bool());
+        crate::pace::invalidate_chain(raw);
     }
     hr
 }
@@ -1551,15 +1553,34 @@ pub(crate) fn ours(chain: Ptr) -> bool {
 
 pub(crate) fn forget(chain: Ptr) {
     prune(|c, _| c != chain as usize);
+    unsafe { crate::pace::invalidate_chain(chain) };
 }
 
 fn prune(keep: impl Fn(usize, usize) -> bool) {
-    let mut list = proxies();
-    list.retain(|p| keep(p.chain, p.hwnd));
-    let mut list12 = hdr12::proxies();
-    list12.retain(|p| keep(p.chain, p.hwnd));
-    if let Some(s) = shared().filter(|_| list.is_empty() && list12.is_empty()) {
-        s.hdr_gpu_us.store(0, Relaxed);
+    let mut dropped = Vec::new();
+    {
+        let mut list = proxies();
+        list.retain(|p| {
+            let ok = keep(p.chain, p.hwnd);
+            if !ok {
+                dropped.push(p.chain);
+            }
+            ok
+        });
+        let mut list12 = hdr12::proxies();
+        list12.retain(|p| {
+            let ok = keep(p.chain, p.hwnd);
+            if !ok {
+                dropped.push(p.chain);
+            }
+            ok
+        });
+        if let Some(s) = shared().filter(|_| list.is_empty() && list12.is_empty()) {
+            s.hdr_gpu_us.store(0, Relaxed);
+        }
+    }
+    for chain in dropped {
+        unsafe { crate::pace::invalidate_chain(chain as Ptr) };
     }
 }
 
@@ -2095,6 +2116,7 @@ unsafe extern "system" fn on_draw_indexed_instanced(this: Ptr, count: u32, insta
 
 /// `ResizeBuffers` e `ResizeBuffers1`: a cadeia de verdade segue FP16 e preserva flags de Upgrade de Swapchain.
 unsafe fn resize(this: Ptr, count: u32, format: DXGI_FORMAT, flags: u32, call: impl FnOnce(u32, DXGI_FORMAT, u32) -> HRESULT) -> HRESULT {
+    crate::pace::invalidate_chain(this);
     let extra_flags = UPGRADED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

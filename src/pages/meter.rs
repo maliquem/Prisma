@@ -407,6 +407,16 @@ fn limiter(ui: &mut Ui, app: &mut App, r: Rect) {
             bx -= 6.0;
         }
     }
+    if let Some(us) = app.meter.active_pace_jitter_us() {
+        let j_lbl = format!("±{us} µs");
+        let j_col = if us <= 150 { OK } else if us <= 500 { ACCENT } else { WARN };
+        let jw = (measure_raw(&j_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        if bx - jw > r.x + 220.0 {
+            bx -= jw;
+            ui.badge_raw(bx, r.y + 12.0, 22.0, &j_lbl, j_col);
+            bx -= 6.0;
+        }
+    }
     ui.title(rect(r.x + 16.0, r.y + 12.0, (bx - (r.x + 16.0) - 8.0).max(120.0), 22.0), "Limitador durante o jogo");
     ui.c.text_fit(rect(r.x + 16.0, r.y + 34.0, r.w - 32.0, 18.0), "Com o jogo aberto, estes atalhos mudam o limite dele, e o medidor completo mostra o resultado.", 12.0, MUTED, Align::Left, Weight::Regular);
 
@@ -453,9 +463,9 @@ const GAME_LIST_GAP: f32 = 4.0;
 fn game_card_h(w: f32) -> f32 {
     let wide = w >= 780.0;
     let ctrl_rows = if wide { 2 } else { 3 };
-    let sw_rows = if w >= 680.0 { 2 } else { 3 };
-    // Header (40) + ctrl rows (52 each) + divider (10) + switch tiles (58 each) + padding (20)
-    40.0 + ctrl_rows as f32 * 52.0 + 10.0 + sw_rows as f32 * 58.0 + 20.0
+    let sw_rows = if w >= 680.0 { 2 } else { 4 };
+    // Header (40) + ctrl rows (52 each) + preset strip (40) + divider (10) + switch tiles (58 each) + padding (20)
+    40.0 + ctrl_rows as f32 * 52.0 + 40.0 + 10.0 + sw_rows as f32 * 58.0 + 20.0
 }
 
 fn games_h(app: &App, w: f32) -> f32 {
@@ -545,7 +555,8 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         return;
     }
 
-    let cap = crate::meter::first_limit(app.refresh_hz());
+    let hz = app.refresh_hz();
+    let cap = crate::meter::first_limit(hz);
     let (mut remove, mut limit, mut preset, mut changed, mut blocked, mut auto_hdr) = (None, None, None, false, false, None);
     let plans: Vec<(String, String)> = std::iter::once((String::new(), crate::i18n::tr("Não mudar").into_owned())).chain(app.plans.iter().map(|p| (p.id.clone(), p.name.clone()))).collect();
     let plan_names: Vec<String> = plans.iter().map(|p| p.1.clone()).collect();
@@ -596,7 +607,12 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
 
         let mut summary_parts = Vec::new();
         if g.limit_mode != 0 {
-            let cap_s = if g.limit_fps > 0 { format!("{} FPS", g.limit_fps) } else { crate::i18n::tr("Automático").into_owned() };
+            let cap_s = if g.limit_fps > 0 {
+                let eff_m = crate::meter::effective_fps_milli(&g.exe, g.limit_mode, g.limit_fps);
+                format!("{} FPS", crate::meter::format_fps_milli(eff_m))
+            } else {
+                crate::i18n::tr("Automático").into_owned()
+            };
             summary_parts.push(cap_s);
         }
         if uses_inj {
@@ -700,6 +716,20 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
                 bx += ui.badge_raw(bx, gr.y + 12.0, 20.0, "Flip + Tearing", ACCENT) + 6.0;
             }
         }
+        if crate::meter::bg_eco_fps(&g_exe) > 0 {
+            let bwe = (measure_raw(&crate::i18n::tr("Eco 2º plano"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + bwe <= max_hx {
+                bx += ui.badge(bx, gr.y + 12.0, 20.0, "Eco 2º plano", OK) + 6.0;
+            }
+        }
+        if let Some(us) = app.meter.pace_jitter_us(&g_exe) {
+            let j_lbl = format!("±{us} µs");
+            let j_col = if us <= 150 { OK } else if us <= 500 { ACCENT } else { WARN };
+            let jw = (measure_raw(&j_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + jw <= max_hx {
+                bx += ui.badge_raw(bx, gr.y + 12.0, 20.0, &j_lbl, j_col) + 6.0;
+            }
+        }
         let note_rem = (max_hx - bx).max(0.0);
         if note_rem > 90.0 {
             let note = if protected {
@@ -763,6 +793,9 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
                     g.measured = false;
                 }
             }
+            if ls != 2 {
+                crate::meter::set_fractional_milli(&g.exe, None);
+            }
             limit = Some(i);
             changed = true;
         }
@@ -771,6 +804,7 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         let fr = field_rect(ui, 3, "FPS");
         if g.limit_mode == 2 || g.limit_mode == 3 {
             if ui.stepper(&format!("mt-f{i}"), fr, &mut g.limit_fps, (20, 1023), 1, "") {
+                crate::meter::set_fractional_milli(&g.exe, None);
                 limit = Some(i);
                 changed = true;
             }
@@ -803,7 +837,7 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         let pr = field_rect(ui, 5, "Cadência (Lim. 2.0)");
         let cur_inj = !protected && crate::meter::uses_injection(g);
         if cur_inj {
-            let mut pace = g.pace_mode.min(3) as usize;
+            let mut pace = g.pace_mode.min(4) as usize;
             if ui.select(&format!("mt-pace{i}"), pr, &opts(&crate::sys::inject::PACE_LABELS), &mut pace) {
                 g.pace_mode = pace as u8;
                 changed = true;
@@ -852,8 +886,41 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
             }
         }
 
-        // Rodapé do cartão do jogo: 2 switch tiles (Upgrade Swapchain + CPU Sets)
-        let sw_y = gr.y + 42.0 + if wide { 2.0 } else { 3.0 } * 52.0 + 4.0;
+        // Barra rápida de presets fracionários (0,001 FPS) baseados na taxa real da tela (`refresh_hz`).
+        let preset_y = gr.y + 42.0 + if wide { 2.0 } else { 3.0 } * 52.0 + 4.0;
+        let vrr_m = crate::meter::vrr_ideal_milli(hz);
+        let d2_m = crate::meter::subharmonic_milli(hz, 2);
+        let d3_m = crate::meter::subharmonic_milli(hz, 3);
+        let d4_m = crate::meter::subharmonic_milli(hz, 4);
+        let cur_milli = (g.limit_mode == 2).then(|| crate::meter::effective_fps_milli(&g.exe, g.limit_mode, g.limit_fps));
+        let mut px = inner_x;
+        if wide {
+            let plbl = format!("Presets ({:.0} Hz):", hz);
+            let plw = measure_raw(&plbl, 11.5, Weight::Regular) + 10.0;
+            ui.c.text_fit_raw(rect(px, preset_y, plw, 30.0), &plbl, 11.5, MUTED, Align::Left, Weight::Regular);
+            px += plw;
+        }
+        let chip_specs = [
+            (format!("mt-pvrr{i}"), format!("VRR Ideal ({})", crate::meter::format_fps_milli(vrr_m)), vrr_m),
+            (format!("mt-pd2{i}"), format!("÷2 Exato ({})", crate::meter::format_fps_milli(d2_m)), d2_m),
+            (format!("mt-pd3{i}"), format!("÷3 Exato ({})", crate::meter::format_fps_milli(d3_m)), d3_m),
+            (format!("mt-pd4{i}"), format!("÷4 Exato ({})", crate::meter::format_fps_milli(d4_m)), d4_m),
+        ];
+        let chip_avail = (inner_x + inner_w - px).max(160.0);
+        let chip_w = ((chip_avail - 3.0 * 6.0) / 4.0).max(56.0);
+        for (idx, (key, lbl, m_val)) in chip_specs.iter().enumerate() {
+            let cr_chip = rect(px + idx as f32 * (chip_w + 6.0), preset_y + 1.0, chip_w, 28.0);
+            if ui.pill_chip_raw(key, cr_chip, lbl, cur_milli == Some(*m_val), ACCENT) {
+                g.limit_mode = 2;
+                g.limit_fps = (*m_val + 500) / 1000;
+                crate::meter::set_fractional_milli(&g.exe, Some(*m_val));
+                limit = Some(i);
+                changed = true;
+            }
+        }
+
+        // Rodapé do cartão do jogo: 4 switch tiles (Upgrade Swapchain + CPU Sets + Silêncio W/FPS + Economia 2º plano)
+        let sw_y = preset_y + 40.0;
         ui.c.line(inner_x, sw_y - 4.0, gr.right() - 12.0, sw_y - 4.0, LINE, 1.0);
         let sw_w = if sw_two { (inner_w - 10.0) / 2.0 } else { inner_w };
         let swap_r = rect(inner_x, sw_y + 4.0, sw_w, 52.0);
@@ -930,14 +997,19 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
             );
         }
 
-        // 3º switch tile: Modo Silêncio / Eficiência W/FPS (persistido em medidor_extra.ini)
+        // 3º e 4º switch tiles: Modo Silêncio W/FPS + Economia em 2º plano (persistidos em medidor_extra.ini)
         let quiet_y = if sw_two { sw_y + 62.0 } else { sw_y + 120.0 };
-        let quiet_r = rect(inner_x, quiet_y, inner_w, 52.0);
+        let quiet_r = rect(inner_x, quiet_y, sw_w, 52.0);
+        let eco_r = if sw_two {
+            rect(inner_x + sw_w + 10.0, quiet_y, sw_w, 52.0)
+        } else {
+            rect(inner_x, sw_y + 178.0, sw_w, 52.0)
+        };
         let mut quiet_on = crate::meter::is_quiet_game(&g_exe);
         let quiet_sub = if g.limit_mode == 3 {
-            "Ajusta o DynamicCap 2.0 ao joelho da curva FPS/Watt: reduz ruído e calor mantendo P1 estável acima do piso VRR."
+            "Ajusta o DynamicCap 2.0 ao joelho da curva FPS/Watt mantendo P1 acima do piso VRR."
         } else {
-            "Ative o Limitador no modo Dinâmico para o controle automático de eficiência FPS/Watt atuar durante o jogo."
+            "Ative o Limitador no modo Dinâmico para o controle automático W/FPS atuar no jogo."
         };
         if ui.switch_tile(
             &format!("mt-quiet{i}"),
@@ -947,6 +1019,21 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
             &mut quiet_on,
         ) {
             crate::meter::set_quiet_game(&g_exe, quiet_on);
+        }
+        let mut bg_on = crate::meter::bg_eco_fps(&g_exe) > 0;
+        let bg_sub = if cur_inj {
+            "Reduz para 30 FPS sem foco e 15 FPS minimizado; recupera a fase instantaneamente ao voltar."
+        } else {
+            "Disponível com Injeção ativa: economiza GPU/energia ao dar Alt+Tab ou minimizar o jogo."
+        };
+        if ui.switch_tile(
+            &format!("mt-eco{i}"),
+            eco_r,
+            "Economia em 2º plano (30 FPS)",
+            bg_sub,
+            &mut bg_on,
+        ) {
+            crate::meter::set_bg_eco_fps(&g_exe, if bg_on { 30 } else { 0 });
         }
     }
 
@@ -984,6 +1071,8 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         let g = app.cfg.meter_games.remove(i);
         SELECTED_GAME.with(|s| s.borrow_mut().clear());
         crate::sys::drs::forget(&g.exe);
+        crate::meter::set_fractional_milli(&g.exe, None);
+        crate::meter::set_bg_eco_fps(&g.exe, 0);
         changed = true;
     }
     if changed {
@@ -1006,8 +1095,9 @@ const GUIDE_TOPICS: [GuideTopic; 4] = [
         lines: &[
             "• Front-Edge (padrão sem VRR): sincroniza antes do Present() com PLL suave contra VBlank — melhor ritmo em telas sem VRR.",
             "• Async (VRR): espera após o Present() com calibração de TSC (MWAITX/TPAUSE dinâmico) — menor latência em G-Sync/FreeSync.",
-            "• Reflex / Anti-Lag 2 / XeLL: paridade multi-vendor de baixa latência (NVIDIA, AMD e Intel) e automático no Guarda FG.",
-            "• Latent Sync: empurra o tearing para fora da tela; exige janela sem borda e Upgrade Swapchain.",
+            "• Reflex / Anti-Lag 2 / XeLL: paridade multi-vendor de baixa latência (NVIDIA DX/Vulkan, AMD e Intel) e automático no Guarda FG.",
+            "• Latent Sync: empurra o tearing para fora da tela com espera híbrida MWAITX/TPAUSE; exige janela sem borda e Upgrade Swapchain.",
+            "• Preditivo (Zero-Fila): mede a duração real do quadro e atrasa o início da simulação para latência mínima + telemetria de jitter (±µs).",
         ],
     },
     GuideTopic {

@@ -125,6 +125,8 @@ pub struct Session {
 #[derive(Default)]
 struct ExtraStore {
     quiet_games: HashSet<String>,
+    fractional_milli: HashMap<String, u32>,
+    bg_eco_fps: HashMap<String, u32>,
     ab_a: Option<AbRun>,
     ab_b: Option<AbRun>,
 }
@@ -133,38 +135,67 @@ fn extra_path() -> std::path::PathBuf {
     crate::config::data_dir().join("medidor_extra.ini")
 }
 
-fn extra_store() -> &'static Mutex<ExtraStore> {
-    static STORE: OnceLock<Mutex<ExtraStore>> = OnceLock::new();
-    STORE.get_or_init(|| {
-        let mut s = ExtraStore::default();
-        if let Ok(text) = std::fs::read_to_string(extra_path()) {
-            for line in text.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    match k.trim() {
-                        "quiet_games" => {
-                            for item in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
-                                s.quiet_games.insert(item.to_ascii_lowercase());
-                            }
-                        }
-                        "ab_run_a" => {
-                            s.ab_a = serde_json::from_str(v.trim()).ok();
-                        }
-                        "ab_run_b" => {
-                            s.ab_b = serde_json::from_str(v.trim()).ok();
-                        }
-                        _ => {}
+fn parse_extra_ini(text: &str) -> ExtraStore {
+    let mut s = ExtraStore::default();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "quiet_games" => {
+                    for item in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                        s.quiet_games.insert(item.to_ascii_lowercase());
                     }
                 }
+                "fractional_milli" => {
+                    for item in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                        if let Some((exe, val)) = item.rsplit_once(':') {
+                            if let Ok(m) = val.trim().parse::<u32>() {
+                                if (20_000..=1_023_000).contains(&m) && !exe.trim().is_empty() {
+                                    s.fractional_milli.insert(exe.trim().to_ascii_lowercase(), m);
+                                }
+                            }
+                        }
+                    }
+                }
+                "bg_eco_fps" => {
+                    for item in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                        if let Some((exe, val)) = item.rsplit_once(':') {
+                            if let Ok(fps) = val.trim().parse::<u32>() {
+                                if (5..=240).contains(&fps) && !exe.trim().is_empty() {
+                                    s.bg_eco_fps.insert(exe.trim().to_ascii_lowercase(), fps);
+                                }
+                            }
+                        }
+                    }
+                }
+                "ab_run_a" => {
+                    s.ab_a = serde_json::from_str(v.trim()).ok();
+                }
+                "ab_run_b" => {
+                    s.ab_b = serde_json::from_str(v.trim()).ok();
+                }
+                _ => {}
             }
         }
-        Mutex::new(s)
-    })
+    }
+    s
 }
 
-fn flush_extra(s: &ExtraStore) {
+fn format_extra_ini(s: &ExtraStore) -> String {
     let mut games: Vec<&str> = s.quiet_games.iter().map(String::as_str).collect();
     games.sort_unstable();
     let mut out = format!("quiet_games={}\n", games.join(","));
+    if !s.fractional_milli.is_empty() {
+        let mut frac: Vec<(&str, u32)> = s.fractional_milli.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        frac.sort_unstable_by_key(|(k, _)| *k);
+        let joined: Vec<String> = frac.into_iter().map(|(k, v)| format!("{k}:{v}")).collect();
+        out += &format!("fractional_milli={}\n", joined.join(","));
+    }
+    if !s.bg_eco_fps.is_empty() {
+        let mut eco: Vec<(&str, u32)> = s.bg_eco_fps.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        eco.sort_unstable_by_key(|(k, _)| *k);
+        let joined: Vec<String> = eco.into_iter().map(|(k, v)| format!("{k}:{v}")).collect();
+        out += &format!("bg_eco_fps={}\n", joined.join(","));
+    }
     if let Some(a) = &s.ab_a {
         if let Ok(j) = serde_json::to_string(a) {
             out += &format!("ab_run_a={j}\n");
@@ -175,6 +206,19 @@ fn flush_extra(s: &ExtraStore) {
             out += &format!("ab_run_b={j}\n");
         }
     }
+    out
+}
+
+fn extra_store() -> &'static Mutex<ExtraStore> {
+    static STORE: OnceLock<Mutex<ExtraStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let s = std::fs::read_to_string(extra_path()).map_or_else(|_| ExtraStore::default(), |t| parse_extra_ini(&t));
+        Mutex::new(s)
+    })
+}
+
+fn flush_extra(s: &ExtraStore) {
+    let out = format_extra_ini(s);
     let path = extra_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -211,6 +255,99 @@ pub fn set_quiet_game(exe: &str, on: bool) {
         g.quiet_games.remove(&key);
     }
     flush_extra(&g);
+}
+
+/// Limite fracionário exato em milésimos de FPS (`59_940`, `119_880`, VRR ideal, etc.) salvo para este jogo.
+pub fn fractional_milli(exe: &str) -> Option<u32> {
+    if exe.is_empty() {
+        return None;
+    }
+    extra_store().lock().unwrap().fractional_milli.get(&exe.to_ascii_lowercase()).copied()
+}
+
+/// Define ou remove o limite fracionário exato em milésimos de FPS e persiste em `medidor_extra.ini`.
+pub fn set_fractional_milli(exe: &str, milli: Option<u32>) {
+    if exe.is_empty() {
+        return;
+    }
+    let mut g = extra_store().lock().unwrap();
+    let key = exe.to_ascii_lowercase();
+    let changed = match milli.filter(|m| (20_000..=1_023_000).contains(m)) {
+        Some(m) => g.fractional_milli.insert(key, m) != Some(m),
+        None => g.fractional_milli.remove(&key).is_some(),
+    };
+    if changed {
+        flush_extra(&g);
+    }
+}
+
+/// Limite automático de Economia em 2º plano (em FPS, 0 = desligado) salvo para este jogo.
+pub fn bg_eco_fps(exe: &str) -> u32 {
+    if exe.is_empty() {
+        return 0;
+    }
+    extra_store().lock().unwrap().bg_eco_fps.get(&exe.to_ascii_lowercase()).copied().unwrap_or(0)
+}
+
+/// Liga (`fps > 0`, ex.: 30) ou desliga (`0`) a Economia em 2º plano para este jogo e persiste em `medidor_extra.ini`.
+pub fn set_bg_eco_fps(exe: &str, fps: u32) {
+    if exe.is_empty() {
+        return;
+    }
+    let mut g = extra_store().lock().unwrap();
+    let key = exe.to_ascii_lowercase();
+    let changed = if (5..=240).contains(&fps) {
+        g.bg_eco_fps.insert(key, fps) != Some(fps)
+    } else {
+        g.bg_eco_fps.remove(&key).is_some()
+    };
+    if changed {
+        flush_extra(&g);
+    }
+}
+
+/// Preset 1-clique `VRR Ideal` (fórmula Blurbusters/Reflex com precisão fracionária de 0,001 FPS).
+pub fn vrr_ideal_milli(refresh_hz: f32) -> u32 {
+    let hz = if refresh_hz.is_finite() && refresh_hz >= 30.0 { refresh_hz as f64 } else { 60.0 };
+    let ideal = hz * 3600.0 / (hz + 3600.0);
+    (ideal * 1000.0).round().clamp(20_000.0, 1_023_000.0) as u32
+}
+
+/// Preset 1-clique sub-harmônico exato (`refresh_hz / div` em milésimos de FPS, ex.: 119,88 Hz ÷ 2 = 59_940).
+pub fn subharmonic_milli(refresh_hz: f32, div: u32) -> u32 {
+    let hz = if refresh_hz.is_finite() && refresh_hz >= 30.0 { refresh_hz as f64 } else { 60.0 };
+    ((hz * 1000.0) / div.max(1) as f64).round().clamp(20_000.0, 1_023_000.0) as u32
+}
+
+/// Resolve o valor final em milésimos de FPS usando o override fracionário quando compatível com `base_fps`.
+pub fn resolve_limit_milli(limit_mode: u8, base_fps: u32, fractional_override: Option<u32>) -> u32 {
+    if limit_mode == 0 || base_fps == 0 {
+        return 0;
+    }
+    if limit_mode == 2 {
+        if let Some(m) = fractional_override.filter(|m| (20_000..=1_023_000).contains(m)) {
+            if (m + 500) / 1000 == base_fps {
+                return m;
+            }
+        }
+    }
+    base_fps.saturating_mul(1000)
+}
+
+/// Limite efetivo em milésimos de FPS para o jogo `exe` (lendo `fractional_milli` de `medidor_extra.ini`).
+pub fn effective_fps_milli(exe: &str, limit_mode: u8, base_fps: u32) -> u32 {
+    resolve_limit_milli(limit_mode, base_fps, fractional_milli(exe))
+}
+
+/// Formata milésimos de FPS de forma limpa (`60_000` -> `"60"`, `59_940` -> `"59,94"`, `138_462` -> `"138,46"`).
+pub fn format_fps_milli(milli: u32) -> String {
+    if milli % 1000 == 0 {
+        (milli / 1000).to_string()
+    } else {
+        let s = format!("{:.2}", milli as f64 / 1000.0);
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        trimmed.replace('.', comma())
+    }
 }
 
 pub fn saved_ab_runs() -> (Option<AbRun>, Option<AbRun>) {
@@ -1665,6 +1802,22 @@ impl Meter {
         save_ab_runs(self.ab_a.as_ref(), self.ab_b.as_ref());
     }
 
+    /// Jitter p99 ao vivo da cadência (em µs) se o gancho estiver pronto e ativo neste jogo.
+    pub fn pace_jitter_us(&self, exe: &str) -> Option<u32> {
+        if exe.is_empty() || !self.session.exe.eq_ignore_ascii_case(exe) {
+            return None;
+        }
+        self.active_pace_jitter_us()
+    }
+
+    /// Jitter p99 ao vivo da cadência (em µs) da sessão atual quando o gancho está ativo.
+    pub fn active_pace_jitter_us(&self) -> Option<u32> {
+        let l = self.limiter.as_ref().filter(|l| l.status == Status::Ready)?;
+        l.limit_milli()?;
+        let us = l.pace_jitter_us();
+        (us > 0).then_some(us)
+    }
+
     pub fn ab_clear(&mut self) {
         self.ab_rec = None;
         self.ab_a = None;
@@ -1844,16 +1997,18 @@ impl Meter {
         let found = self.found.lock().unwrap().clone();
         let game = entry(cfg, &self.session.exe);
         // O limitador injetado vale antes do driver: é ele que segura o jogo quando está ligado.
-        let injected = self.limiter.as_ref().and_then(|l| l.limit());
+        let injected_milli = self.limiter.as_ref().and_then(|l| l.limit_milli());
+        let injected = injected_milli.map(|m| (m + 500) / 1000);
         let pace_tag = self.limiter.as_ref().map(|l| match l.active_pace_mode() {
             1 => "Async",
             2 => "Front-Edge",
             3 => "Reflex",
             4 => "Latent Sync",
+            5 => "Preditivo",
             _ => "Injeção",
         });
-        let limit = match (injected, self.session.opened) {
-            (Some(v), _) => format!("{v} FPS ({})", crate::i18n::tr(pace_tag.unwrap_or("Injeção"))),
+        let limit = match (injected_milli, self.session.opened) {
+            (Some(m), _) => format!("{} FPS ({})", format_fps_milli(m), crate::i18n::tr(pace_tag.unwrap_or("Injeção"))),
             (None, Some(v)) => format!("{v} FPS (Driver)"),
             _ => "—".to_string(),
         };
@@ -1866,9 +2021,10 @@ impl Meter {
                 _ => "Spin",
             };
             tail += &format!(
-                "Limitador 2.0: espera={wait}, reflex={}, swapchain_upgrade={}\n",
+                "Limitador 2.0: espera={wait}, reflex={}, swapchain_upgrade={}, jitter_p99={}us\n",
                 l.reflex_active(),
-                l.swap_upgraded()
+                l.swap_upgraded(),
+                l.pace_jitter_us()
             );
         }
         tail += &format!("Upscaling: {}\n", or_dash(format!("{} {}", found.upscaler, found.version)));
@@ -2229,8 +2385,19 @@ impl Meter {
             drs::driver_version().is_some(),
         );
         let swap_up = g.swap_upgrade;
+        let limit_mode = g.limit_mode;
+        let g_fps = g.limit_fps;
+        if limit_mode != 2 || fractional_milli(&self.session.exe).is_some_and(|m| (m + 500) / 1000 != g_fps) {
+            set_fractional_milli(&self.session.exe, None);
+        }
+        let eff_milli = if fg_active {
+            eff_fps.saturating_mul(1000)
+        } else {
+            effective_fps_milli(&self.session.exe, limit_mode, eff_fps)
+        };
+        let bg_milli = bg_eco_fps(&self.session.exe).saturating_mul(1000);
         if let Some(l) = &mut self.limiter {
-            l.update_ex(eff_fps, eff_mode, swap_up);
+            l.update_ex_milli(eff_milli, eff_mode, swap_up, bg_milli);
         }
         text
     }
@@ -2309,7 +2476,13 @@ impl Meter {
             }
         }
         if let Some(l) = &mut self.limiter {
-            l.update_ex(value, pace_mode, g.swap_upgrade);
+            let eff_milli = if fg_active {
+                value.saturating_mul(1000)
+            } else {
+                effective_fps_milli(&self.session.exe, g.limit_mode, value)
+            };
+            let bg_milli = bg_eco_fps(&self.session.exe).saturating_mul(1000);
+            l.update_ex_milli(eff_milli, pace_mode, g.swap_upgrade, bg_milli);
             if l.status == Status::Failed {
                 self.fall_back(cfg, "Injeção falhou. Limite vale ao reabrir.", "o limitador não engatou");
             } else if l.status == Status::Ready {
@@ -3097,15 +3270,27 @@ impl Meter {
                 out.push(Line::Choice("Método".into(), Row::Method, vec!["Injeção".into(), "Driver".into()], !game.map_or(true, uses_injection) as usize));
                 if let Some(g) = game.filter(|g| g.limit_mode != 0) {
                     let now = if let Some(l) = self.limiter.as_ref().filter(|l| l.status == Status::Ready) {
-                        let fps_now = l.limit().unwrap_or(if g.limit_mode == 3 && self.dyn_cap.current() > 0 { self.dyn_cap.current() } else { g.limit_fps });
+                        let fps_s = match l.limit_milli() {
+                            Some(m) => format_fps_milli(m),
+                            None => {
+                                let v = if g.limit_mode == 3 && self.dyn_cap.current() > 0 { self.dyn_cap.current() } else { g.limit_fps };
+                                v.to_string()
+                            }
+                        };
                         let tag = match l.active_pace_mode().checked_sub(1) {
                             Some(inject::PACE_ASYNC) => "Async",
                             Some(inject::PACE_FRONT) => "Front-Edge",
                             Some(inject::PACE_REFLEX) => "Reflex",
                             Some(inject::PACE_LATENT) => "Latent Sync",
+                            Some(inject::PACE_PREDICTIVE) => "Preditivo",
                             _ => "injeção",
                         };
-                        format!("{fps_now} FPS · {tag}")
+                        let jitter = l.pace_jitter_us();
+                        if jitter > 0 {
+                            format!("{fps_s} FPS · {tag} · ±{jitter} µs")
+                        } else {
+                            format!("{fps_s} FPS · {tag}")
+                        }
                     } else if uses_injection(g) {
                         "Injeção, aguardando".to_string()
                     } else {
@@ -4044,5 +4229,37 @@ mod tests {
         assert!((run.p1_fps - 82.0).abs() < 0.01, "must use final window low1=82, got {}", run.p1_fps);
         assert!((run.p01_fps - 68.0).abs() < 0.01, "must use final window low01=68, got {}", run.p01_fps);
         assert_eq!(run.stutters, 2);
+    }
+
+    #[test]
+    fn medidor_extra_ini_roundtrips_fractional_mfps_and_bg_eco_and_presets() {
+        let mut s = super::ExtraStore::default();
+        s.quiet_games.insert("eldenring.exe".into());
+        s.fractional_milli.insert("cyberpunk2077.exe".into(), 119_880);
+        s.fractional_milli.insert("eldenring.exe".into(), 59_940);
+        s.bg_eco_fps.insert("cyberpunk2077.exe".into(), 30);
+        let text = super::format_extra_ini(&s);
+        assert!(text.contains("fractional_milli=cyberpunk2077.exe:119880,eldenring.exe:59940"));
+        assert!(text.contains("bg_eco_fps=cyberpunk2077.exe:30"));
+        let back = super::parse_extra_ini(&text);
+        assert!(back.quiet_games.contains("eldenring.exe"));
+        assert_eq!(back.fractional_milli.get("eldenring.exe"), Some(&59_940));
+        assert_eq!(back.fractional_milli.get("cyberpunk2077.exe"), Some(&119_880));
+        assert_eq!(back.bg_eco_fps.get("cyberpunk2077.exe"), Some(&30));
+
+        // Presets fracionários exatos: VRR sweet-spot e divisores sub-harmônicos.
+        assert_eq!(super::vrr_ideal_milli(144.0), 138_462);
+        assert_eq!(super::vrr_ideal_milli(120.0), 116_129);
+        assert_eq!(super::subharmonic_milli(119.88, 2), 59_940);
+        assert_eq!(super::subharmonic_milli(119.88, 3), 39_960);
+        assert_eq!(super::subharmonic_milli(144.0, 4), 36_000);
+
+        // Resolução de limite fracionário: só aplica em Manual quando compatível com base_fps.
+        assert_eq!(super::resolve_limit_milli(2, 60, Some(59_940)), 59_940);
+        assert_eq!(super::resolve_limit_milli(2, 90, Some(59_940)), 90_000);
+        assert_eq!(super::resolve_limit_milli(3, 60, Some(59_940)), 60_000);
+        assert_eq!(super::resolve_limit_milli(0, 60, Some(59_940)), 0);
+        assert_eq!(super::format_fps_milli(60_000), "60");
+        assert!(super::format_fps_milli(59_940).ends_with("94"));
     }
 }

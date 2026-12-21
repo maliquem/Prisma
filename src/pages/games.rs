@@ -407,7 +407,7 @@ const SEC_HEAD_H: f32 = 34.0;
 /// Altura mínima necessária para cada cartão individual (sem igualar pares ainda).
 fn base_card_h(bit: u16, app: &App, exe: &str, extra: &gm::Extra) -> f32 {
     let rows = match bit {
-        gm::METER => 9,
+        gm::METER => 11,
         gm::ENERGY => 2,
         gm::HDR => 2,
         gm::SOUND => 3 + app.cfg.snd_apps.iter().any(|a| a.exe.eq_ignore_ascii_case(exe) && a.pinned) as usize,
@@ -963,6 +963,8 @@ fn reset(app: &mut App, bit: u16, exe: &str) {
     let same = |e: &str| e.eq_ignore_ascii_case(exe);
     match bit {
         gm::METER => {
+            crate::meter::set_fractional_milli(exe, None);
+            crate::meter::set_bg_eco_fps(exe, 0);
             if let Some(g) = app.cfg.meter_games.iter_mut().find(|g| same(&g.exe)) {
                 // Só tira do driver o que havia: sem NVIDIA, um jogo só com o medidor ao abrir não avisa erro.
                 let (limit, preset) = (g.limit_mode != 0, g.preset != 0);
@@ -1026,30 +1028,60 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
     // O teto fica 0 até gravar: lê a taxa da tela (EnumDisplaySettingsW), caro demais a cada quadro.
     let mut g = at.map(|i| app.cfg.meter_games[i].clone()).unwrap_or_else(|| App::meter_row(exe, path));
     let (mut limit, mut preset, mut changed) = (false, false, false);
+    let hz = app.refresh_hz();
     let opts = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut m = g.limit_mode.min(3) as usize;
     if ui.select("gm-ml", row(ui, r, 0, "Limitador"), &opts(&["Desligado", "Automático", "Manual", "Dinâmico"]), &mut m) {
         g.limit_mode = m as u8;
         if m == 1 || g.limit_fps == 0 {
-            g.limit_fps = crate::meter::first_limit(app.refresh_hz());
+            g.limit_fps = crate::meter::first_limit(hz);
         }
         if m == 1 {
             g.measured = false;
+        }
+        if m != 2 {
+            crate::meter::set_fractional_milli(exe, None);
         }
         limit = true;
     }
     let fr = row(ui, r, 1, "FPS");
     match g.limit_mode {
-        2 | 3 => limit |= ui.stepper("gm-mf", fr, &mut g.limit_fps, (20, 1023), 1, ""),
+        2 | 3 => {
+            if ui.stepper("gm-mf", fr, &mut g.limit_fps, (20, 1023), 1, "") {
+                crate::meter::set_fractional_milli(exe, None);
+                limit = true;
+            }
+        }
         1 => {
             let txt = crate::i18n::tr("{} (auto)").replace("{}", &g.limit_fps.to_string());
             ui.c.text_fit_raw(fr, &txt, 13.0, TEXT, Align::Left, Weight::Regular);
         }
         _ => ui.c.text_raw(fr, "—", 13.0, MUTED, Align::Left, Weight::Regular),
     }
+    // Linha 2: Presets fracionários 1-clique baseados na taxa real da tela (`refresh_hz`).
+    let vrr_m = crate::meter::vrr_ideal_milli(hz);
+    let d2_m = crate::meter::subharmonic_milli(hz, 2);
+    let d3_m = crate::meter::subharmonic_milli(hz, 3);
+    let cur_milli = (g.limit_mode == 2).then(|| crate::meter::effective_fps_milli(exe, g.limit_mode, g.limit_fps));
+    let pre_y = r.y + 52.0 + 2.0 * 42.0 + 3.0;
+    let pre_w = (r.w - 32.0 - 12.0) / 3.0;
+    let presets = [
+        ("gm-mp-vrr", format!("VRR {}", crate::meter::format_fps_milli(vrr_m)), vrr_m),
+        ("gm-mp-d2", format!("÷2 {}", crate::meter::format_fps_milli(d2_m)), d2_m),
+        ("gm-mp-d3", format!("÷3 {}", crate::meter::format_fps_milli(d3_m)), d3_m),
+    ];
+    for (idx, (key, lbl, m_val)) in presets.iter().enumerate() {
+        let pr_chip = rect(r.x + 16.0 + idx as f32 * (pre_w + 6.0), pre_y, pre_w, 28.0);
+        if ui.pill_chip_raw(key, pr_chip, lbl, cur_milli == Some(*m_val), ACCENT) {
+            g.limit_mode = 2;
+            g.limit_fps = (*m_val + 500) / 1000;
+            crate::meter::set_fractional_milli(exe, Some(*m_val));
+            limit = true;
+        }
+    }
     let use_inj = !protected && crate::meter::uses_injection(&g);
     let mut m = use_inj as usize;
-    if ui.select("gm-mm", row(ui, r, 2, "Método"), &opts(&["Driver", "Injeção"]), &mut m) {
+    if ui.select("gm-mm", row(ui, r, 3, "Método"), &opts(&["Driver", "Injeção"]), &mut m) {
         if m == 1 && protected {
             app.toast.info("Injeção bloqueada: anti-cheat detectado.");
         } else {
@@ -1058,9 +1090,18 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
             limit = true;
         }
     }
-    let cr = row(ui, r, 3, "Cadência");
+    let cr = row(ui, r, 4, "Cadência");
     if use_inj {
-        let mut m = g.pace_mode.min(3) as usize;
+        if let Some(us) = app.meter.pace_jitter_us(exe) {
+            let j_lbl = format!("±{us} µs");
+            let j_col = if us <= 150 { OK } else if us <= 500 { ACCENT } else { WARN };
+            let jw = (measure_raw(&j_lbl, 11.0, Weight::Semibold) + 14.0).max(26.0);
+            let jx = cr.x - jw - 8.0;
+            if jx > r.x + 88.0 {
+                ui.badge_raw(jx, cr.y + 7.0, 20.0, &j_lbl, j_col);
+            }
+        }
+        let mut m = g.pace_mode.min(4) as usize;
         if ui.select("gm-mc", cr, &opts(&crate::sys::inject::PACE_LABELS), &mut m) {
             g.pace_mode = m as u8;
             changed = true;
@@ -1068,9 +1109,9 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
     } else {
         ui.c.text(cr, "Pelo driver", 12.5, MUTED, Align::Left, Weight::Regular);
     }
-    let sw_y = r.y + 52.0 + 4.0 * 42.0;
+    let sw_y = r.y + 52.0 + 5.0 * 42.0;
     if protected {
-        let sr = row(ui, r, 4, "Upgrade de Swapchain");
+        let sr = row(ui, r, 5, "Upgrade de Swapchain");
         ui.badge(sr.x, sr.y + 6.0, 22.0, "Anti-cheat", WARN);
     } else {
         let sw_r = rect(r.x + 16.0, sw_y, r.w - 32.0, 34.0);
@@ -1078,17 +1119,24 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
             changed = true;
         }
     }
+    let bg_y = r.y + 52.0 + 6.0 * 42.0;
+    let bg_r = rect(r.x + 16.0, bg_y, r.w - 32.0, 34.0);
+    let mut bg_on = crate::meter::bg_eco_fps(exe) > 0;
+    if ui.switch_right("gm-mbg", bg_r, "Economia em 2º plano (30 FPS)", &mut bg_on) {
+        crate::meter::set_bg_eco_fps(exe, if bg_on { 30 } else { 0 });
+        changed = true;
+    }
     let mut m = g.limit_real as usize;
-    if ui.select("gm-mu", row(ui, r, 5, "Limitando"), &opts(&["Com geração", "FPS real"]), &mut m) {
+    if ui.select("gm-mu", row(ui, r, 7, "Limitando"), &opts(&["Com geração", "FPS real"]), &mut m) {
         g.limit_real = m == 1;
         limit = true;
     }
     let mut m = g.hdr as usize;
-    if ui.select("gm-mh", row(ui, r, 6, "HDR do Windows ao abrir"), &opts(&["Padrão", "Ligar", "Não ligar"]), &mut m) {
+    if ui.select("gm-mh", row(ui, r, 8, "HDR do Windows ao abrir"), &opts(&["Padrão", "Ligar", "Não ligar"]), &mut m) {
         g.hdr = m as u8;
         changed = true;
     }
-    let pr = row(ui, r, 7, "Perfil DLSS");
+    let pr = row(ui, r, 9, "Perfil DLSS");
     match crate::meter::has_dlss(&g.path) {
         Some(true) => {
             let mut m = g.preset as usize;
@@ -1101,7 +1149,7 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
         None => ui.c.text_raw(pr, "…", 12.5, MUTED, Align::Left, Weight::Regular),
     }
     let mut m = g.show as usize;
-    if ui.select("gm-ms", row(ui, r, 8, "Medidor ao abrir"), &opts(&["Nenhum", "Compacto", "Completo"]), &mut m) {
+    if ui.select("gm-ms", row(ui, r, 10, "Medidor ao abrir"), &opts(&["Nenhum", "Compacto", "Completo"]), &mut m) {
         g.show = m as u8;
         changed = true;
     }
@@ -1112,7 +1160,7 @@ fn meter(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, protected: 
         Some(i) => app.cfg.meter_games[i] = g.clone(),
         None => {
             if g.limit_fps == 0 {
-                g.limit_fps = crate::meter::first_limit(app.refresh_hz());
+                g.limit_fps = crate::meter::first_limit(hz);
             }
             app.cfg.meter_games.push(g.clone());
             // A lista de jogos do Medidor (perfil base, mapeamento do controle) vê a linha nova.

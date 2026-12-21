@@ -143,6 +143,211 @@ struct PresentTimingFns {
     get_time_domains: GetSwapchainTimeDomainPropertiesExt,
 }
 
+// --- VK_NV_low_latency2 (extensão 506, Reflex nativo no Vulkan via vkGetDeviceProcAddr) ---
+const NV_LOW_LATENCY2_NAME: &CStr = c"VK_NV_low_latency2";
+const STYPE_LATENCY_SLEEP_MODE_INFO_NV: i32 = 1_000_505_000;
+const STYPE_LATENCY_SLEEP_INFO_NV: i32 = 1_000_505_001;
+const STYPE_SET_LATENCY_MARKER_INFO_NV: i32 = 1_000_505_002;
+const STYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV: i32 = 1_000_505_007;
+const STYPE_SEMAPHORE_TYPE_CREATE_INFO: i32 = 1_000_207_002;
+const STYPE_SEMAPHORE_WAIT_INFO: i32 = 1_000_207_004;
+const VK_SEMAPHORE_TYPE_TIMELINE_RAW: u32 = 1;
+const NV_LATENCY_MARKER_SIMULATION_START: u32 = 0;
+const NV_LATENCY_MARKER_PRESENT_START: u32 = 4;
+const NV_LATENCY_MARKER_PRESENT_END: u32 = 5;
+
+#[repr(C)]
+struct LatencySleepModeInfoNv {
+    s_type: i32,
+    p_next: *const c_void,
+    low_latency_mode: vk::Bool32,
+    low_latency_boost: vk::Bool32,
+    minimum_interval_us: u32,
+}
+const _: () = assert!(std::mem::size_of::<LatencySleepModeInfoNv>() == 32);
+
+#[repr(C)]
+struct LatencySleepInfoNv {
+    s_type: i32,
+    p_next: *const c_void,
+    signal_semaphore: vk::Semaphore,
+    value: u64,
+}
+const _: () = assert!(std::mem::size_of::<LatencySleepInfoNv>() == 32);
+
+#[repr(C)]
+struct SetLatencyMarkerInfoNv {
+    s_type: i32,
+    p_next: *const c_void,
+    present_id: u64,
+    marker: u32,
+}
+const _: () = assert!(std::mem::size_of::<SetLatencyMarkerInfoNv>() == 32);
+
+#[repr(C)]
+struct SwapchainLatencyCreateInfoNv {
+    s_type: i32,
+    p_next: *const c_void,
+    latency_mode_enable: vk::Bool32,
+}
+const _: () = assert!(std::mem::size_of::<SwapchainLatencyCreateInfoNv>() == 24);
+
+#[repr(C)]
+struct SemaphoreTypeCreateInfoRaw {
+    s_type: i32,
+    p_next: *const c_void,
+    semaphore_type: u32,
+    initial_value: u64,
+}
+const _: () = assert!(std::mem::size_of::<SemaphoreTypeCreateInfoRaw>() == 32);
+
+#[repr(C)]
+struct SemaphoreWaitInfoRaw {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    semaphore_count: u32,
+    p_semaphores: *const vk::Semaphore,
+    p_values: *const u64,
+}
+const _: () = assert!(std::mem::size_of::<SemaphoreWaitInfoRaw>() == 40);
+
+type SetLatencySleepModeNvFn = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const LatencySleepModeInfoNv) -> vk::Result;
+type LatencySleepNvFn = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const LatencySleepInfoNv) -> vk::Result;
+type SetLatencyMarkerNvFn = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const SetLatencyMarkerInfoNv);
+type WaitSemaphoresFn = unsafe extern "system" fn(vk::Device, *const SemaphoreWaitInfoRaw, u64) -> vk::Result;
+
+#[derive(Clone, Copy)]
+struct LowLatency2Fns {
+    set_sleep_mode: SetLatencySleepModeNvFn,
+    sleep: LatencySleepNvFn,
+    set_marker: Option<SetLatencyMarkerNvFn>,
+    wait_semaphores: WaitSemaphoresFn,
+}
+
+struct LowLatency2State {
+    sem: vk::Semaphore,
+    sem_failed: bool,
+    last_sc: vk::SwapchainKHR,
+    last_us: u32,
+    enabled: bool,
+    present_id: u64,
+    sleep_val: u64,
+}
+
+impl LowLatency2State {
+    const fn new() -> Self {
+        Self {
+            sem: vk::Semaphore::null(),
+            sem_failed: false,
+            last_sc: vk::SwapchainKHR::null(),
+            last_us: 0,
+            enabled: false,
+            present_id: 1,
+            sleep_val: 0,
+        }
+    }
+
+    unsafe fn ensure_semaphore(&mut self, dev: &Dev) -> Option<vk::Semaphore> {
+        if self.sem != vk::Semaphore::null() {
+            return Some(self.sem);
+        }
+        if self.sem_failed {
+            return None;
+        }
+        let st = SemaphoreTypeCreateInfoRaw {
+            s_type: STYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            semaphore_type: VK_SEMAPHORE_TYPE_TIMELINE_RAW,
+            initial_value: 0,
+        };
+        let mut ci = vk::SemaphoreCreateInfo::default();
+        ci.p_next = &st as *const _ as *const c_void;
+        match dev.fns.create_semaphore(&ci, None) {
+            Ok(sem) => {
+                self.sem = sem;
+                Some(sem)
+            }
+            Err(_) => {
+                self.sem_failed = true;
+                None
+            }
+        }
+    }
+
+    unsafe fn configure(&mut self, dev: &Dev, fns: LowLatency2Fns, sc: vk::SwapchainKHR, enable: bool, interval_us: u32) -> bool {
+        if sc == vk::SwapchainKHR::null() {
+            return false;
+        }
+        if self.last_sc == sc && self.enabled == enable && self.last_us == interval_us {
+            return enable;
+        }
+        let info = LatencySleepModeInfoNv {
+            s_type: STYPE_LATENCY_SLEEP_MODE_INFO_NV,
+            p_next: std::ptr::null(),
+            low_latency_mode: if enable { vk::TRUE } else { vk::FALSE },
+            low_latency_boost: if enable { vk::TRUE } else { vk::FALSE },
+            minimum_interval_us: if enable { interval_us } else { 0 },
+        };
+        if (fns.set_sleep_mode)(dev.fns.handle(), sc, &info) == vk::Result::SUCCESS {
+            self.last_sc = sc;
+            self.enabled = enable;
+            self.last_us = interval_us;
+            enable
+        } else {
+            if !enable {
+                self.enabled = false;
+                self.last_us = 0;
+            }
+            false
+        }
+    }
+
+    unsafe fn mark(&self, dev: &Dev, fns: LowLatency2Fns, sc: vk::SwapchainKHR, marker: u32) {
+        if let Some(m) = fns.set_marker {
+            if sc != vk::SwapchainKHR::null() {
+                let info = SetLatencyMarkerInfoNv {
+                    s_type: STYPE_SET_LATENCY_MARKER_INFO_NV,
+                    p_next: std::ptr::null(),
+                    present_id: self.present_id,
+                    marker,
+                };
+                m(dev.fns.handle(), sc, &info);
+            }
+        }
+    }
+
+    unsafe fn do_sleep(&mut self, dev: &Dev, fns: LowLatency2Fns, sc: vk::SwapchainKHR) -> bool {
+        let Some(sem) = self.ensure_semaphore(dev) else { return false };
+        let val = self.sleep_val.wrapping_add(1).max(1);
+        let info = LatencySleepInfoNv {
+            s_type: STYPE_LATENCY_SLEEP_INFO_NV,
+            p_next: std::ptr::null(),
+            signal_semaphore: sem,
+            value: val,
+        };
+        if (fns.sleep)(dev.fns.handle(), sc, &info) != vk::Result::SUCCESS {
+            return false;
+        }
+        self.sleep_val = val;
+        let wait_info = SemaphoreWaitInfoRaw {
+            s_type: STYPE_SEMAPHORE_WAIT_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            semaphore_count: 1,
+            p_semaphores: &sem,
+            p_values: &val,
+        };
+        let wr = (fns.wait_semaphores)(dev.fns.handle(), &wait_info, 50_000_000);
+        if !matches!(wr, vk::Result::SUCCESS | vk::Result::TIMEOUT) {
+            return false;
+        }
+        self.present_id = self.present_id.wrapping_add(1);
+        self.mark(dev, fns, sc, NV_LATENCY_MARKER_SIMULATION_START);
+        true
+    }
+}
+
 /// Escolhe o par de estágios suportado pela superfície (`QUEUE_OPERATIONS_END` + primeiro pixel de scanout/visível).
 fn pick_present_stage_queries(supported: u32) -> Option<u32> {
     if supported & PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT == 0 {
@@ -324,6 +529,8 @@ struct Dev {
     mem: vk::PhysicalDeviceMemoryProperties,
     period: f32,
     present_timing: Option<PresentTimingFns>,
+    low_latency2: Option<LowLatency2Fns>,
+    ll2_state: Mutex<LowLatency2State>,
 }
 
 static INSTANCES: Table<Inst> = Table::new();
@@ -349,11 +556,11 @@ fn ours(name: &[u8]) -> Option<vk::PFN_vkVoidFunction> {
         b"vkDestroyInstance" => destroy_instance as *const (),
         b"vkCreateDevice" => create_device as *const (),
         b"vkDestroyDevice" => destroy_device as *const (),
+        b"vkCreateSwapchainKHR" => create_swapchain as *const (),
+        b"vkDestroySwapchainKHR" => destroy_swapchain as *const (),
         b"vkQueuePresentKHR" => present as *const (),
         _ if !hdr::wanted() => return None,
         b"vkCreateWin32SurfaceKHR" => create_surface as *const (),
-        b"vkCreateSwapchainKHR" => create_swapchain as *const (),
-        b"vkDestroySwapchainKHR" => destroy_swapchain as *const (),
         b"vkGetSwapchainImagesKHR" => get_images as *const (),
         b"vkCreateImageView" => create_view as *const (),
         b"vkCreateFramebuffer" => create_framebuffer as *const (),
@@ -459,22 +666,31 @@ unsafe extern "system" fn create_device(phys: vk::PhysicalDevice, info: *const v
     let Some(create) = gipa_next(vk::Instance::null(), c"vkCreateDevice".as_ptr()) else { return fail };
     let create: vk::PFN_vkCreateDevice = std::mem::transmute(create);
 
-    // Sonda dinamicamente `VK_EXT_present_timing` somente quando o jogo NÃO a habilitou (evita roubar a fila do jogo).
+    // Sonda dinamicamente `VK_EXT_present_timing` e `VK_NV_low_latency2` somente quando o jogo NÃO as habilitou.
     let i = &*info;
     let dev_exts = slice(i.pp_enabled_extension_names, i.enabled_extension_count);
+    let ext_props = inst.fns.enumerate_device_extension_properties(phys).ok();
+    let has_driver_ext = |name: &CStr| {
+        ext_props
+            .as_ref()
+            .is_some_and(|props| props.iter().any(|p| CStr::from_ptr(p.extension_name.as_ptr()) == name))
+    };
     let app_has_pt = dev_exts.iter().any(|p| CStr::from_ptr(*p) == EXT_PRESENT_TIMING_NAME);
-    let driver_has_pt = !app_has_pt
-        && hdr::wanted()
-        && inst
-            .fns
-            .enumerate_device_extension_properties(phys)
-            .is_ok_and(|props| props.iter().any(|p| CStr::from_ptr(p.extension_name.as_ptr()) == EXT_PRESENT_TIMING_NAME));
+    let driver_has_pt = !app_has_pt && hdr::wanted() && has_driver_ext(EXT_PRESENT_TIMING_NAME);
+    let app_has_ll2 = dev_exts.iter().any(|p| CStr::from_ptr(*p) == NV_LOW_LATENCY2_NAME);
+    let driver_has_ll2 = !app_has_ll2 && has_driver_ext(NV_LOW_LATENCY2_NAME);
 
     let mut pt_enabled = false;
+    let mut ll2_enabled = app_has_ll2;
     let mut r = vk::Result::ERROR_EXTENSION_NOT_PRESENT;
-    if driver_has_pt {
+    if driver_has_pt || driver_has_ll2 {
         let mut more: Vec<*const c_char> = dev_exts.to_vec();
-        more.push(EXT_PRESENT_TIMING_NAME.as_ptr());
+        if driver_has_pt {
+            more.push(EXT_PRESENT_TIMING_NAME.as_ptr());
+        }
+        if driver_has_ll2 {
+            more.push(NV_LOW_LATENCY2_NAME.as_ptr());
+        }
         let mut feat = PhysicalDevicePresentTimingFeaturesExt {
             s_type: STYPE_PHYS_PRESENT_TIMING_FEATURES,
             p_next: i.p_next as *mut c_void,
@@ -485,12 +701,16 @@ unsafe extern "system" fn create_device(phys: vk::PhysicalDevice, info: *const v
         let mut with = *i;
         with.enabled_extension_count = more.len() as u32;
         with.pp_enabled_extension_names = more.as_ptr();
-        if find::<PhysicalDevicePresentTimingFeaturesExt>(i.p_next, vk::StructureType::from_raw(STYPE_PHYS_PRESENT_TIMING_FEATURES)).is_none() {
+        if driver_has_pt
+            && find::<PhysicalDevicePresentTimingFeaturesExt>(i.p_next, vk::StructureType::from_raw(STYPE_PHYS_PRESENT_TIMING_FEATURES)).is_none()
+        {
             with.p_next = &mut feat as *mut _ as *const c_void;
         }
         r = create(phys, &with, alloc, out);
-        pt_enabled = r == vk::Result::SUCCESS;
-        if !pt_enabled {
+        if r == vk::Result::SUCCESS {
+            pt_enabled = driver_has_pt;
+            ll2_enabled = app_has_ll2 || driver_has_ll2;
+        } else {
             link.u = below as *mut c_void;
         }
     }
@@ -512,6 +732,27 @@ unsafe extern "system" fn create_device(phys: vk::PhysicalDevice, info: *const v
                 get_past: std::mem::transmute(get_p),
                 get_time_domains: std::mem::transmute(get_td),
             }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let low_latency2 = if ll2_enabled {
+        match (
+            gdpa_next(device, c"vkSetLatencySleepModeNV".as_ptr()),
+            gdpa_next(device, c"vkLatencySleepNV".as_ptr()),
+            gdpa_next(device, c"vkWaitSemaphores".as_ptr()).or_else(|| gdpa_next(device, c"vkWaitSemaphoresKHR".as_ptr())),
+        ) {
+            (Some(set_mode), Some(sleep), Some(wait_sem)) => {
+                let set_marker: Option<SetLatencyMarkerNvFn> = gdpa_next(device, c"vkSetLatencyMarkerNV".as_ptr())
+                    .map(|f| std::mem::transmute::<unsafe extern "system" fn(), SetLatencyMarkerNvFn>(f));
+                Some(LowLatency2Fns {
+                    set_sleep_mode: std::mem::transmute(set_mode),
+                    sleep: std::mem::transmute(sleep),
+                    set_marker,
+                    wait_semaphores: std::mem::transmute(wait_sem),
+                })
+            }
             _ => None,
         }
     } else {
@@ -550,6 +791,8 @@ unsafe extern "system" fn create_device(phys: vk::PhysicalDevice, info: *const v
             mem: inst.fns.get_physical_device_memory_properties(phys),
             period: inst.fns.get_physical_device_properties(phys).limits.timestamp_period,
             present_timing,
+            low_latency2,
+            ll2_state: Mutex::new(LowLatency2State::new()),
         },
     );
     r
@@ -566,6 +809,15 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: *const vk::A
         gone
     };
     drop(gone);
+    {
+        let mut st = lock(&dev.ll2_state);
+        if st.sem != vk::Semaphore::null() {
+            dev.fns.destroy_semaphore(st.sem, None);
+            st.sem = vk::Semaphore::null();
+        }
+        st.last_sc = vk::SwapchainKHR::null();
+        st.enabled = false;
+    }
     DEVICES.remove(k);
     (dev.fns.fp_v1_0().destroy_device)(device, alloc);
 }
@@ -1137,7 +1389,25 @@ unsafe extern "system" fn create_swapchain(device: vk::Device, info: *const vk::
     // O próprio driver pode apresentar pelo DXGI: os ganchos de lá deixam passar.
     let call = |i: &vk::SwapchainCreateInfoKHR| hdr::passthrough(|| next(device, i, alloc, out));
     let g = &*info;
-    if !takes(dev, g) {
+    if !hdr::wanted() || !takes(dev, g) {
+        if dev.low_latency2.is_some()
+            && find::<SwapchainLatencyCreateInfoNv>(g.p_next, vk::StructureType::from_raw(STYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV)).is_none()
+        {
+            let ll2_ci = SwapchainLatencyCreateInfoNv {
+                s_type: STYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
+                p_next: g.p_next,
+                latency_mode_enable: vk::TRUE,
+            };
+            let mut with_ll2 = *g;
+            with_ll2.p_next = &ll2_ci as *const _ as *const c_void;
+            let res = call(&with_ll2);
+            if res == vk::Result::SUCCESS {
+                return res;
+            }
+            // A cadeia antiga já pode ter sido aposentada na tentativa acima: reenvia com old_swapchain nulo.
+            let plain = vk::SwapchainCreateInfoKHR { old_swapchain: vk::SwapchainKHR::null(), ..*g };
+            return call(&plain);
+        }
         return call(g);
     }
     let hwnd = lock(&SURFACES).as_ref().and_then(|m| m.get(&g.surface.as_raw()).copied()).unwrap_or(0);
@@ -1147,6 +1417,16 @@ unsafe extern "system" fn create_swapchain(device: vk::Device, info: *const vk::
     real.image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
     real.flags = vk::SwapchainCreateFlagsKHR::empty();
     let back = cut(&mut real.p_next, vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO);
+    let ll2_ci = SwapchainLatencyCreateInfoNv {
+        s_type: STYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
+        p_next: real.p_next,
+        latency_mode_enable: vk::TRUE,
+    };
+    let ll2_chained = dev.low_latency2.is_some()
+        && find::<SwapchainLatencyCreateInfoNv>(real.p_next, vk::StructureType::from_raw(STYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV)).is_none();
+    if ll2_chained {
+        real.p_next = &ll2_ci as *const _ as *const c_void;
+    }
     let queried_stages = dev.present_timing.and_then(|_| query_present_timing_stages(dev, g.surface));
     let mut pt_active = false;
     let r = if queried_stages.is_some() {
@@ -1239,6 +1519,13 @@ unsafe extern "system" fn create_swapchain(device: vk::Device, info: *const vk::
 
 unsafe extern "system" fn destroy_swapchain(device: vk::Device, chain: vk::SwapchainKHR, alloc: *const vk::AllocationCallbacks) {
     let Some(dev) = dev_of(device.as_raw()) else { return };
+    {
+        let mut st = lock(&dev.ll2_state);
+        if st.last_sc == chain {
+            st.last_sc = vk::SwapchainKHR::null();
+            st.enabled = false;
+        }
+    }
     let gone = {
         let mut list = lock(&CHAINS);
         list.iter().position(|c| c.real == chain).map(|i| list.swap_remove(i))
@@ -1404,7 +1691,52 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     if pt_attached {
         copy.p_next = &pt_chain as *const _ as *const c_void;
     }
-    let state = if INSIDE.get() { None } else { crate::pace::before_simple_present() };
+    let primary_sc = slice(i.p_swapchains, i.swapchain_count).first().copied().unwrap_or(vk::SwapchainKHR::null());
+    let mut vk_reflex: Option<(LowLatency2Fns, vk::SwapchainKHR, u32, &'static Shared)> = None;
+    let state = if INSIDE.get() {
+        None
+    } else if let Some(ll2) = dev.low_latency2 {
+        if primary_sc != vk::SwapchainKHR::null() {
+            if let Some((eff_milli, s)) = crate::pace::vulkan_begin_reflex() {
+                let interval_us = (1_000_000_000u64 / eff_milli as u64).max(1) as u32;
+                let configured = {
+                    let mut st = lock(&dev.ll2_state);
+                    if st.configure(dev, ll2, primary_sc, true, interval_us) {
+                        st.mark(dev, ll2, primary_sc, NV_LATENCY_MARKER_PRESENT_START);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if configured {
+                    s.pace_active_mode.store(3, Relaxed);
+                    s.reflex_active.store(crate::pace::VENDOR_NVIDIA_REFLEX, Relaxed);
+                    s.pace_reserved.store(crate::pace::VENDOR_NVIDIA_REFLEX, Relaxed);
+                    s.hdr_extra_reserved0.store(0, Relaxed);
+                    vk_reflex = Some((ll2, primary_sc, eff_milli, s));
+                    None
+                } else {
+                    s.pace_active_mode.store(1, Relaxed);
+                    s.reflex_active.store(crate::pace::VENDOR_NONE, Relaxed);
+                    s.pace_reserved.store(crate::pace::VENDOR_NONE, Relaxed);
+                    Some((eff_milli, crate::pace::PACE_ASYNC))
+                }
+            } else {
+                // Saiu do modo Reflex ou limitador inativo: desliga lowLatencyMode uma única vez.
+                let mut st = lock(&dev.ll2_state);
+                if st.enabled {
+                    let sc_off = if st.last_sc != vk::SwapchainKHR::null() { st.last_sc } else { primary_sc };
+                    let _ = st.configure(dev, ll2, sc_off, false, 0);
+                }
+                drop(st);
+                crate::pace::before_simple_present()
+            }
+        } else {
+            crate::pace::before_simple_present()
+        }
+    } else {
+        crate::pace::before_simple_present()
+    };
     let mut res = hdr::passthrough(|| next(queue, &copy));
     // Se a fila de timing lotar (`VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT`) ou o driver rejeitar o pNext, desliga e reenvia limpo.
     if pt_attached && is_present_timing_fallback_error(res) {
@@ -1420,7 +1752,23 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
         copy.p_next = orig_p_next;
         res = hdr::passthrough(|| next(queue, &copy));
     }
-    crate::pace::after_simple_present(state);
+    if let Some((ll2, sc, eff_milli, s)) = vk_reflex {
+        let slept = {
+            let mut st = lock(&dev.ll2_state);
+            st.mark(dev, ll2, sc, NV_LATENCY_MARKER_PRESENT_END);
+            st.do_sleep(dev, ll2, sc)
+        };
+        if slept {
+            s.waits.fetch_add(1, Relaxed);
+        } else {
+            s.reflex_active.store(crate::pace::VENDOR_NONE, Relaxed);
+            s.pace_reserved.store(crate::pace::VENDOR_NONE, Relaxed);
+            s.pace_active_mode.store(1, Relaxed);
+            crate::pace::after_simple_present(Some((eff_milli, crate::pace::PACE_ASYNC)));
+        }
+    } else {
+        crate::pace::after_simple_present(state);
+    }
     res
 }
 
@@ -1790,5 +2138,19 @@ mod tests {
         assert!(is_present_timing_fallback_error(vk::Result::from_raw(VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT)));
         assert!(!is_present_timing_fallback_error(vk::Result::ERROR_OUT_OF_DATE_KHR));
         assert!(!is_present_timing_fallback_error(vk::Result::ERROR_DEVICE_LOST));
+    }
+
+    #[test]
+    fn nv_low_latency2_abi_layouts_and_stypes_match_vulkan_spec() {
+        assert_eq!(STYPE_LATENCY_SLEEP_MODE_INFO_NV, 1_000_505_000);
+        assert_eq!(STYPE_LATENCY_SLEEP_INFO_NV, 1_000_505_001);
+        assert_eq!(STYPE_SET_LATENCY_MARKER_INFO_NV, 1_000_505_002);
+        assert_eq!(STYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV, 1_000_505_007);
+        assert_eq!(std::mem::size_of::<LatencySleepModeInfoNv>(), 32);
+        assert_eq!(std::mem::size_of::<LatencySleepInfoNv>(), 32);
+        assert_eq!(std::mem::size_of::<SetLatencyMarkerInfoNv>(), 32);
+        assert_eq!(std::mem::size_of::<SwapchainLatencyCreateInfoNv>(), 24);
+        assert_eq!(std::mem::size_of::<SemaphoreTypeCreateInfoRaw>(), 32);
+        assert_eq!(std::mem::size_of::<SemaphoreWaitInfoRaw>(), 40);
     }
 }

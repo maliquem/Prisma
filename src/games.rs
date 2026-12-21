@@ -204,7 +204,12 @@ pub fn copy_settings(cfg: &mut Config, profiles: Vec<Profile>, from: &str, to: &
     // anti-cheat e o HDR próprio. O automático mede de novo no outro jogo.
     let (last, inject_off) = cfg.meter_games.iter().find(|g| g.exe.eq_ignore_ascii_case(to)).map_or((0, false), |g| (g.last, g.inject_off));
     let native = cfg.hdr_games.iter().find(|g| g.exe.eq_ignore_ascii_case(to)).map_or(autohdr::NATIVE_UNKNOWN, |g| g.native);
+    let has_meter_from = cfg.meter_games.iter().any(|g| g.exe.eq_ignore_ascii_case(from));
     take(&mut cfg.meter_games, |g| &g.exe, from, to, |g| (g.exe, g.path, g.measured, g.last, g.inject_off) = (exe.clone(), path.clone(), false, last, inject_off));
+    if has_meter_from {
+        crate::meter::set_fractional_milli(to, crate::meter::fractional_milli(from));
+        crate::meter::set_bg_eco_fps(to, crate::meter::bg_eco_fps(from));
+    }
     take(&mut cfg.hdr_games, |g| &g.exe, from, to, |g| (g.exe, g.path, g.scan, g.mods, g.ac_off, g.native) = (exe.clone(), path.clone(), None, String::new(), false, native));
     take(&mut cfg.snd_apps, |a| &a.exe, from, to, |a| (a.exe, a.path) = (exe.clone(), path.clone()));
     take(&mut cfg.eq_apps, |a| &a.0, from, to, |a| a.0 = exe.clone());
@@ -230,7 +235,7 @@ pub fn rows(cfg: &Config, extra: &Extra, on: u16) -> Vec<Row> {
     let mut rows: Vec<Row> = cfg.games.iter().map(|g| Row { name: g.name.clone(), exe: g.exe().to_string(), path: g.path.clone(), store: g.store.clone(), size: g.size, listed: true, funcs: 0 }).collect();
     let mut mark = |bit: u16, exe: &str, path: &str| mark_row(&mut rows, on, bit, exe, path, false);
     for g in &cfg.meter_games {
-        if g.limit_mode != 0 || g.hdr != 0 || g.preset != 0 || g.show != 0 || g.pace_mode != crate::sys::inject::PACE_DEFAULT || g.swap_upgrade {
+        if g.limit_mode != 0 || g.hdr != 0 || g.preset != 0 || g.show != 0 || g.pace_mode != crate::sys::inject::PACE_DEFAULT || g.swap_upgrade || crate::meter::bg_eco_fps(&g.exe) > 0 || crate::meter::fractional_milli(&g.exe).is_some() {
             mark(METER, &g.exe, &g.path);
         }
         if !g.power.is_empty() || g.cpu_sets != 0 {
