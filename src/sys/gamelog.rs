@@ -1,16 +1,21 @@
 //! Registro detalhado de uma sessão de jogo, em Documentos. É opcional: sem ligar, nada disto roda.
+//! Amostragem direta por processo via `NtQuerySystemInformation(SystemProcessInformation)` com
+//! cache de handles de thread e atribuição forense de processos externos (CPU thief).
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use windows::core::{s, w};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
@@ -27,6 +32,170 @@ const WORST_SHOWN: usize = 10;
 /// Daqui para cima, a leitura final aponta o gargalo.
 const BUSY: f32 = 90.0;
 
+const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
+
+type NtQuerySystemInfoFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+fn nt_query_system_info() -> Option<NtQuerySystemInfoFn> {
+    static FN: OnceLock<Option<NtQuerySystemInfoFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let h = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let p = GetProcAddress(h, s!("NtQuerySystemInformation"))?;
+        Some(std::mem::transmute(p))
+    })
+}
+
+/// Processo em segundo plano que mais consumiu CPU fora do jogo no último segundo.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct BgOffender {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_pct: f32,
+}
+
+/// Leitura direta de threads do processo alvo + processo externo mais pesado em uma única chamada
+/// `NtQuerySystemInformation(SystemProcessInformation)` (sem `CreateToolhelp32Snapshot` global).
+struct NtProcessQuery {
+    buf: Vec<u8>,
+    prev_proc_time: HashMap<u32, u64>,
+    own_pid: u32,
+}
+
+impl Default for NtProcessQuery {
+    fn default() -> Self {
+        Self {
+            buf: vec![0u8; 256 * 1024],
+            prev_proc_time: HashMap::with_capacity(128),
+            own_pid: std::process::id(),
+        }
+    }
+}
+
+impl NtProcessQuery {
+    fn clear(&mut self) {
+        self.prev_proc_time.clear();
+    }
+
+    /// Retorna `(threads_do_alvo: Vec<(tid, kernel_100ns, user_100ns)>, top_bg_offender)`.
+    fn sample(&mut self, target_pid: u32, span_100ns: Option<f32>) -> (Vec<(u32, u64, u64)>, Option<BgOffender>) {
+        let mut target_threads = Vec::new();
+        let Some(query) = nt_query_system_info() else {
+            return (target_threads, None);
+        };
+        unsafe {
+            const MAX_RETRIES: usize = 8;
+            const MAX_BUF: usize = 32 * 1024 * 1024;
+            let mut ok = false;
+            for _ in 0..MAX_RETRIES {
+                let mut ret = 0u32;
+                let st = query(
+                    SYSTEM_PROCESS_INFORMATION,
+                    self.buf.as_mut_ptr() as *mut c_void,
+                    self.buf.len() as u32,
+                    &mut ret,
+                );
+                if st as u32 == STATUS_INFO_LENGTH_MISMATCH {
+                    let next = (ret as usize)
+                        .saturating_add(65_536)
+                        .max(self.buf.len().saturating_mul(2))
+                        .min(MAX_BUF);
+                    if next <= self.buf.len() {
+                        return (target_threads, None);
+                    }
+                    self.buf.resize(next, 0);
+                    continue;
+                }
+                if st != 0 {
+                    return (target_threads, None);
+                }
+                ok = true;
+                break;
+            }
+            if !ok {
+                return (target_threads, None);
+            }
+            let buf_start = self.buf.as_ptr() as usize;
+            let buf_len = self.buf.len();
+            let buf_end = buf_start.saturating_add(buf_len);
+            let mut off = 0usize;
+            let mut next_times = HashMap::with_capacity(self.prev_proc_time.len().max(64));
+            let mut best_bg: Option<BgOffender> = None;
+
+            while off + 256 <= buf_len {
+                let p = self.buf.as_ptr().add(off);
+                let next = (p as *const u32).read_unaligned() as usize;
+                let nthreads = (p.add(4) as *const u32).read_unaligned() as usize;
+                let user = (p.add(40) as *const i64).read_unaligned().max(0) as u64;
+                let kernel = (p.add(48) as *const i64).read_unaligned().max(0) as u64;
+                let name_len = (p.add(56) as *const u16).read_unaligned() as usize / 2;
+                let name_ptr = (p.add(64) as *const *const u16).read_unaligned();
+                let pid = (p.add(80) as *const usize).read_unaligned() as u32;
+                let total = kernel.saturating_add(user);
+
+                if pid == target_pid && pid != 0 {
+                    let entry_end = if next == 0 { buf_len } else { off.saturating_add(next).min(buf_len) };
+                    target_threads.reserve(nthreads.min(4096));
+                    for i in 0..nthreads {
+                        let t_off = off + 256 + i * 80;
+                        if t_off + 80 > entry_end {
+                            break;
+                        }
+                        let t = self.buf.as_ptr().add(t_off);
+                        let tk = (t as *const i64).read_unaligned().max(0) as u64;
+                        let tu = (t.add(8) as *const i64).read_unaligned().max(0) as u64;
+                        let tid = (t.add(48) as *const usize).read_unaligned() as u32;
+                        if tid != 0 {
+                            target_threads.push((tid, tk, tu));
+                        }
+                    }
+                } else if pid != 0 && pid != 4 && pid != self.own_pid {
+                    if let (Some(span), Some(&prev)) = (span_100ns, self.prev_proc_time.get(&pid)) {
+                        if span > 0.0 && total > prev {
+                            let pct = total.saturating_sub(prev) as f32 / span * 100.0;
+                            if pct >= 10.0 && best_bg.as_ref().is_none_or(|b| pct > b.cpu_pct) {
+                                let ptr_addr = name_ptr as usize;
+                                let byte_len = name_len.saturating_mul(2);
+                                let valid_name = !name_ptr.is_null()
+                                    && name_len > 0
+                                    && name_len <= 260
+                                    && ptr_addr % std::mem::align_of::<u16>() == 0
+                                    && ptr_addr >= buf_start
+                                    && ptr_addr.checked_add(byte_len).is_some_and(|e| e <= buf_end);
+                                let name = if !valid_name {
+                                    format!("pid:{pid}")
+                                } else {
+                                    String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_len))
+                                };
+                                best_bg = Some(BgOffender { pid, name, cpu_pct: pct });
+                            }
+                        }
+                    }
+                    next_times.insert(pid, total);
+                }
+
+                if next == 0 {
+                    break;
+                }
+                let Some(next_off) = off.checked_add(next) else { break };
+                if next_off <= off {
+                    break;
+                }
+                off = next_off;
+            }
+            self.prev_proc_time = next_times;
+            (target_threads, best_bg)
+        }
+    }
+}
+
+/// Nome cacheado de uma thread viva do processo monitorado (evicção automática de TIDs mortas;
+/// zero handles mantidos abertos porque `NtQuerySystemInformation` já entrega `KernelTime`/`UserTime`).
+struct CachedThreadName {
+    name: String,
+    epoch: u64,
+}
+
 /// Um segundo de jogo, montado pelo medidor e gravado fora da linha principal.
 pub struct Second {
     pub stats: Stats,
@@ -35,6 +204,8 @@ pub struct Second {
     pub pid: u32,
     /// Quantas vezes a geração de quadros multiplica o FPS neste segundo (0: desligada ou sem como saber).
     pub gen: u32,
+    /// Piso VRR real (Hz) do monitor onde o jogo roda (0 se fixo/desconhecido), para detectar cruzamentos LFC.
+    pub vrr_min_hz: f32,
 }
 
 enum Msg {
@@ -95,18 +266,13 @@ struct Writer {
     cores: Vec<f32>,
     vram: u64,
     ram: u64,
-    times: HashMap<u32, (u64, u64)>,
-    sampled: Option<Instant>,
+    sampler: ThreadSampler,
     totals: HashMap<u32, ThreadTotal>,
-    /// Somas da GPU para o resumo: controlador de memória, energia em % do limite e
-    /// segundos com o clock segurado por cada motivo.
     mem_util: f32,
     power_pct: f32,
     reasons: [u32; super::nvml::REASONS.len()],
     vram_total: u64,
-    /// Amostras por segundo para o Radar determinístico de engasgos no fim da sessão.
     samples: Vec<SecondSample>,
-    /// Nome da thread mais ocupada em cada amostra de `samples` (mesmo `t_s`), para `engasgos.csv`.
     sample_top_threads: Vec<(f32, String)>,
 }
 
@@ -122,11 +288,7 @@ fn mb(b: u64) -> f32 {
     b as f32 / (1u64 << 20) as f32
 }
 
-fn filetime(t: FILETIME) -> u64 {
-    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
-}
-
-/// Remove `.exe` sem diferenciar maiúsculas/minúsculas (evita pastas `Game.EXE ...` quebrarem o pareamento).
+/// Remove `.exe` sem diferenciar maiúsculas/minúsculas.
 pub(crate) fn exe_stem(exe: &str) -> &str {
     if exe.len() >= 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe") {
         &exe[..exe.len() - 4]
@@ -135,55 +297,84 @@ pub(crate) fn exe_stem(exe: &str) -> &str {
     }
 }
 
-/// Amostrador leve de carga de threads de um PID para o Radar ao vivo do Medidor (somente sem anti-cheat).
+/// Amostrador direto de threads do PID monitorado + detecção de processo externo CPU-thief
+/// via `NtQuerySystemInformation(SystemProcessInformation)` (usa tempos diretos do kernel, zero `GetThreadTimes`/s).
 #[derive(Default)]
 pub(crate) struct ThreadSampler {
     times: HashMap<u32, (u64, u64)>,
-    names: HashMap<u32, String>,
+    cached: HashMap<u32, CachedThreadName>,
+    epoch: u64,
+    nt_query: NtProcessQuery,
     sampled: Option<Instant>,
 }
 
 impl ThreadSampler {
     pub(crate) fn clear(&mut self) {
         self.times.clear();
-        self.names.clear();
+        self.cached.clear();
+        self.nt_query.clear();
         self.sampled = None;
     }
 
-    pub(crate) fn sample(&mut self, pid: u32) -> ThreadLoad {
+    pub(crate) fn sample_with_bg(&mut self, pid: u32) -> (ThreadLoad, Option<BgOffender>) {
+        self.sample_each(pid, |_, _, _, _| {})
+    }
+
+    fn sample_bg_only(&mut self, pid: u32) -> Option<BgOffender> {
+        let span = self.sampled.map(|s| s.elapsed().as_secs_f32() * 1e7);
+        self.sampled = Some(Instant::now());
+        let (_, bg) = self.nt_query.sample(pid, span);
+        bg
+    }
+
+    /// Núcleo compartilhado entre Radar ao vivo e `Writer` de log: consulta o snapshot único do kernel,
+    /// resolve o nome de cada TID nova uma única vez (abrindo e fechando imediatamente) e invoca `on_thread`.
+    fn sample_each<F>(&mut self, pid: u32, mut on_thread: F) -> (ThreadLoad, Option<BgOffender>)
+    where
+        F: FnMut(u32, &str, f32, f32),
+    {
         let mut load = ThreadLoad::default();
         if pid == 0 {
-            return load;
+            return (load, None);
         }
         let span = self.sampled.map(|s| s.elapsed().as_secs_f32() * 1e7);
         self.sampled = Some(Instant::now());
-        unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return load };
-            let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-            let mut more = Thread32First(snap, &mut e).is_ok();
-            while more {
-                if e.th32OwnerProcessID == pid {
-                    if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
-                        let (mut a, mut b, mut kernel, mut user) = Default::default();
-                        if GetThreadTimes(h, &mut a, &mut b, &mut kernel, &mut user).is_ok() {
-                            let (k, u) = (filetime(kernel), filetime(user));
-                            let name = self.names.entry(e.th32ThreadID).or_insert_with(|| thread_name(h));
-                            if let (Some(span), Some((ok, ou))) = (span, self.times.get(&e.th32ThreadID).copied()) {
-                                if span > 0.0 {
-                                    let pct = (k + u).saturating_sub(ok + ou) as f32 / span * 100.0;
-                                    stutter::classify_thread(name, pct, &mut load);
-                                }
-                            }
-                            self.times.insert(e.th32ThreadID, (k, u));
-                        }
+        self.epoch = self.epoch.wrapping_add(1);
+        let cur_epoch = self.epoch;
+
+        let (threads, bg) = self.nt_query.sample(pid, span);
+        for (tid, k, u) in threads {
+            let entry = self.cached.entry(tid).or_insert_with(|| {
+                let name = unsafe {
+                    if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) {
+                        let n = thread_name(h);
                         let _ = CloseHandle(h);
+                        n
+                    } else {
+                        String::new()
                     }
+                };
+                CachedThreadName { name, epoch: cur_epoch }
+            });
+            entry.epoch = cur_epoch;
+            if let (Some(span), Some((ok, ou))) = (span, self.times.get(&tid).copied()) {
+                if span > 0.0 {
+                    let pct = k.saturating_add(u).saturating_sub(ok.saturating_add(ou)) as f32 / span * 100.0;
+                    let kpct = k.saturating_sub(ok) as f32 / span * 100.0;
+                    stutter::classify_thread(&entry.name, pct, &mut load);
+                    on_thread(tid, &entry.name, pct, kpct);
                 }
-                more = Thread32Next(snap, &mut e).is_ok();
             }
-            let _ = CloseHandle(snap);
+            self.times.insert(tid, (k, u));
         }
-        load
+        self.cached.retain(|tid, ct| {
+            let alive = ct.epoch == cur_epoch;
+            if !alive {
+                self.times.remove(tid);
+            }
+            alive
+        });
+        (load, bg)
     }
 }
 
@@ -200,19 +391,27 @@ impl Writer {
         let t = self.begin.elapsed().as_secs_f32();
         if self.rows == 0 {
             let cores: String = (0..s.snap.threads.len()).map(|i| format!(",core{i}_pct")).collect();
-            let _ = writeln!(self.seconds, "t_s,fps,frametime_ms,worst_ms,dev_ms,avg_fps,low1_fps,low01_fps,real_fps,latency_ms,frame_gen_x,direct_flip,counted_by_flip,spike,frames_kept,cpu_pct,cpu_ghz,gpu_pct,gpu_mhz,gpu_mem_mhz,gpu_c,gpu_w,fan_pct,vram_gb,ram_gb,game_cpu_pct,game_ram_gb,game_gpu_pct,game_vram_gb,game_disk_mb_s,game_net_mb_s,gpu_mem_ctrl_pct,gpu_power_limit_w,gpu_power_pct,gpu_clock_limited_by,gpu_max_mhz,pcie_tx_mb_s,pcie_rx_mb_s,vram_total_gb,cpu_c,display_ms,display_dev_ms,stutter_pct,present_mode,iflip_drops{cores}");
+            let _ = writeln!(self.seconds, "t_s,fps,frametime_ms,worst_ms,dev_ms,avg_fps,low1_fps,low01_fps,real_fps,latency_ms,frame_gen_x,direct_flip,counted_by_flip,spike,frames_kept,cpu_pct,cpu_ghz,gpu_pct,gpu_mhz,gpu_mem_mhz,gpu_c,gpu_w,fan_pct,vram_gb,ram_gb,game_cpu_pct,game_ram_gb,game_gpu_pct,game_vram_gb,game_disk_mb_s,game_net_mb_s,gpu_mem_ctrl_pct,gpu_power_limit_w,gpu_power_pct,gpu_clock_limited_by,gpu_max_mhz,pcie_tx_mb_s,pcie_rx_mb_s,vram_total_gb,cpu_c,display_ms,display_dev_ms,stutter_pct,present_mode,iflip_drops,cpu_busy_ms,gpu_busy_ms,display_latency_ms,anim_error_ms,bottleneck,fg_sim_fps,bg_cpu_thief,bg_cpu_pct{cores}");
             let _ = writeln!(self.frames, "t_ms,frametime_ms");
             let _ = writeln!(self.threads, "t_s,tid,name,cpu_pct_of_core,kernel_pct_of_core");
         }
         let (st, sn) = (&s.stats, &s.snap);
         let group = sn.groups.iter().find(|g| g.pids.contains(&s.pid));
         let g = group.cloned().unwrap_or_default();
+        let (threads, top_name, bg) = if self.read_threads {
+            self.sample_threads(s.pid, t)
+        } else {
+            let bg = self.sampler.sample_bg_only(s.pid);
+            (ThreadLoad::default(), String::new(), bg)
+        };
+        let bg_name = bg.as_ref().map_or("", |b| b.name.as_str()).replace([',', '\n', '\r'], " ");
+        let bg_pct = bg.as_ref().map_or(0.0, |b| b.cpu_pct);
         let cores: String = sn.threads.iter().map(|v| format!(",{v:.1}")).collect();
         let gp = &sn.gpu;
         let power_pct = if gp.power_limit > 0.0 { gp.watts / gp.power_limit * 100.0 } else { 0.0 };
         let limited: Vec<&str> = super::nvml::REASONS.iter().filter(|r| gp.reasons & r.0 != 0).map(|r| r.1).collect();
         let extra = format!(
-            ",{},{:.1},{:.1},{},{},{:.1},{:.1},{:.2},{},{},{},{:.2},{},{}",
+            ",{},{:.1},{:.1},{},{},{:.1},{:.1},{:.2},{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{:.1}",
             gp.mem_util,
             gp.power_limit,
             power_pct,
@@ -226,7 +425,15 @@ impl Writer {
             opt(st.display_dev),
             st.stutter_pct,
             st.present_mode.csv_name(),
-            st.iflip_drops
+            st.iflip_drops,
+            opt(st.cpu_busy_ms),
+            opt(st.gpu_busy_ms),
+            opt(st.display_latency_ms),
+            opt(st.anim_error_ms),
+            st.bottleneck.csv_name(),
+            opt(st.fg_sim_fps),
+            bg_name,
+            bg_pct,
         );
         for (i, r) in super::nvml::REASONS.iter().enumerate() {
             self.reasons[i] += (gp.reasons & r.0 != 0) as u32;
@@ -261,9 +468,6 @@ impl Writer {
         for (sum, v) in self.cores.iter_mut().zip(&sn.threads) {
             *sum += v;
         }
-        let (threads, top_name) = if self.read_threads { self.sample_threads(s.pid, t) } else { (ThreadLoad::default(), String::new()) };
-        // Ancora `SecondSample.t_s` na mesma origem QPC (`self.first`) usada em `frame_at`,
-        // evitando deslocamento se o jogo levar segundos de splash antes do 1º quadro.
         if let Some(first) = self.first {
             let qpc = s.frames.last().copied().unwrap_or_else(|| {
                 let mut now = 0i64;
@@ -273,7 +477,7 @@ impl Writer {
                 now
             });
             let t_rel = ((qpc - first) as f64 * self.ms_per_tick / 1000.0).max(0.0) as f32;
-            self.samples.push(SecondSample {
+            let mut sample = SecondSample {
                 t_s: t_rel,
                 gpu_util: sn.gpu.util,
                 gpu_mhz: sn.gpu.mhz,
@@ -287,8 +491,17 @@ impl Writer {
                 iflip_dropped: st.iflip_dropped_now,
                 threads,
                 worst_ms: st.worst,
-                median_ms: st.ms,
-            });
+                median_ms: if st.median_ms > 0.0 { st.median_ms } else { st.ms },
+                bg_cpu_pct: bg_pct,
+                bg_cpu_pid: bg.as_ref().map_or(0, |b| b.pid),
+                vram_shared_mb: mb(g.shared),
+                vrr_min_hz: s.vrr_min_hz,
+                ..Default::default()
+            };
+            if !bg_name.is_empty() {
+                sample.set_bg_name(&bg_name);
+            }
+            self.samples.push(sample);
             self.sample_top_threads.push((t_rel, top_name));
         }
         let _ = self.seconds.flush();
@@ -296,53 +509,28 @@ impl Writer {
         let _ = self.threads.flush();
     }
 
-    /// Uso de cada thread do jogo desde a última leitura, em % de um núcleo.
-    fn sample_threads(&mut self, pid: u32, t: f32) -> (ThreadLoad, String) {
-        let mut load = ThreadLoad::default();
+    /// Uso direto de cada thread do jogo via `ThreadSampler` compartilhado.
+    fn sample_threads(&mut self, pid: u32, t: f32) -> (ThreadLoad, String, Option<BgOffender>) {
         let mut top = (0.0f32, String::new());
-        let span = self.sampled.map(|s| s.elapsed().as_secs_f32() * 1e7);
-        self.sampled = Some(Instant::now());
-        unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return (load, top.1) };
-            let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-            let mut more = Thread32First(snap, &mut e).is_ok();
-            while more {
-                if e.th32OwnerProcessID == pid {
-                    self.read_thread(e.th32ThreadID, span, t, &mut load, &mut top);
-                }
-                more = Thread32Next(snap, &mut e).is_ok();
+        let totals = &mut self.totals;
+        let threads_file = &mut self.threads;
+        let (load, bg) = self.sampler.sample_each(pid, |tid, name, pct, kpct| {
+            let total = totals.entry(tid).or_insert_with(|| ThreadTotal { name: name.to_string(), ..Default::default() });
+            if total.name.is_empty() && !name.is_empty() {
+                total.name = name.to_string();
             }
-            let _ = CloseHandle(snap);
-        }
-        (load, top.1)
-    }
-
-    unsafe fn read_thread(&mut self, tid: u32, span: Option<f32>, t: f32, load: &mut ThreadLoad, top: &mut (f32, String)) {
-        let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else { return };
-        let (mut a, mut b, mut kernel, mut user) = Default::default();
-        if GetThreadTimes(h, &mut a, &mut b, &mut kernel, &mut user).is_ok() {
-            let (k, u) = (filetime(kernel), filetime(user));
-            if !self.totals.contains_key(&tid) {
-                self.totals.insert(tid, ThreadTotal { name: thread_name(h), ..Default::default() });
+            total.sum += pct;
+            total.max = total.max.max(pct);
+            total.seen += 1;
+            if pct > top.0 {
+                top.0 = pct;
+                top.1 = if total.name.is_empty() { format!("tid:{tid}") } else { total.name.clone() };
             }
-            if let (Some(span), Some((ok, ou))) = (span, self.times.get(&tid).copied()) {
-                let pct = (k + u - ok - ou) as f32 / span * 100.0;
-                let total = self.totals.entry(tid).or_default();
-                total.sum += pct;
-                total.max = total.max.max(pct);
-                total.seen += 1;
-                stutter::classify_thread(&total.name, pct, load);
-                if pct > top.0 {
-                    top.0 = pct;
-                    top.1 = if total.name.is_empty() { format!("tid:{tid}") } else { total.name.clone() };
-                }
-                if pct >= THREAD_MIN {
-                    let _ = writeln!(self.threads, "{t:.2},{tid},{},{pct:.1},{:.1}", total.name, (k - ok) as f32 / span * 100.0);
-                }
+            if pct >= THREAD_MIN {
+                let _ = writeln!(threads_file, "{t:.2},{tid},{},{pct:.1},{kpct:.1}", total.name);
             }
-            self.times.insert(tid, (k, u));
-        }
-        let _ = CloseHandle(h);
+        });
+        (load, top.1, bg)
     }
 
     fn finish(&mut self, tail: &str, ctx: StutterCtx) {
@@ -416,7 +604,11 @@ impl Writer {
                     .replacen("{}", &f.count.to_string(), 1)
                     .replacen("{}", &format!("{:.1}", f.worst_ms), 1)
                     .replacen("{}", &format!("{:.1}", f.first_at_s), 1);
-                let _ = writeln!(out, "  - {} ({detail})", tr(f.cause.title()));
+                if !f.offender.is_empty() {
+                    let _ = writeln!(out, "  - {} [{}] ({detail})", tr(f.cause.title()), f.offender);
+                } else {
+                    let _ = writeln!(out, "  - {} ({detail})", tr(f.cause.title()));
+                }
                 let _ = writeln!(out, "    {}", tr(f.cause.hint(ctx.engine)));
             }
         }
@@ -507,8 +699,7 @@ impl Log {
             cores: Vec::new(),
             vram: 0,
             ram: 0,
-            times: HashMap::new(),
-            sampled: None,
+            sampler: ThreadSampler::default(),
             totals: HashMap::new(),
             mem_util: 0.0,
             power_pct: 0.0,
@@ -547,13 +738,13 @@ impl Log {
     }
 }
 
-/// Grava `engasgos.csv` com cada pico de frame time correlacionado à causa, thread, disco, PCIe e modo de apresentação.
+/// Grava `engasgos.csv` com cada pico de frame time correlacionado à causa, thread, disco, PCIe, modo e processo externo.
 fn write_stutters_csv(dir: &std::path::Path, spikes: &[stutter::SpikeDetail], top_threads: &[(f32, String)]) {
     let Ok(f) = File::create(dir.join("engasgos.csv")) else { return };
     let mut w = BufWriter::new(f);
     let _ = writeln!(
         w,
-        "t_s,frametime_ms,cause,present_mode,iflip_dropped,gpu_pct,gpu_mhz,vram_pct,pcie_mb_s,game_disk_mb_s,top_thread_name,top_thread_pct,shader_thread_pct,stream_thread_pct,main_thread_pct"
+        "t_s,frametime_ms,cause,present_mode,iflip_dropped,gpu_pct,gpu_mhz,vram_pct,pcie_mb_s,game_disk_mb_s,top_thread_name,top_thread_pct,shader_thread_pct,stream_thread_pct,main_thread_pct,bg_cpu_thief,bg_cpu_pct"
     );
     for sp in spikes {
         let tname = top_threads
@@ -563,7 +754,7 @@ fn write_stutters_csv(dir: &std::path::Path, spikes: &[stutter::SpikeDetail], to
             .map_or("", |(_, n)| n.as_str());
         let _ = writeln!(
             w,
-            "{:.3},{:.3},{},{},{},{:.1},{},{:.1},{:.1},{:.1},{},{:.1},{:.1},{:.1},{:.1}",
+            "{:.3},{:.3},{},{},{},{:.1},{},{:.1},{:.1},{:.1},{},{:.1},{:.1},{:.1},{:.1},{},{:.1}",
             sp.at_s,
             sp.frametime_ms,
             sp.cause.csv_name(),
@@ -579,6 +770,8 @@ fn write_stutters_csv(dir: &std::path::Path, spikes: &[stutter::SpikeDetail], to
             sp.shader_thread_pct,
             sp.stream_thread_pct,
             sp.main_thread_pct,
+            sp.offender_name(),
+            sp.bg_cpu_pct,
         );
     }
     let _ = w.flush();
@@ -607,6 +800,8 @@ mod tests {
             shader_thread_pct: 72.5,
             stream_thread_pct: 3.1,
             main_thread_pct: 41.0,
+            bg_cpu_pct: 0.0,
+            bg_cpu_name: [0; 32],
         }];
         write_stutters_csv(&dir, &spikes, &[(12.0, "RHIThread".to_string()), (15.0, "GameThread".to_string())]);
         let csv = std::fs::read_to_string(dir.join("engasgos.csv")).expect("engasgos.csv");
@@ -615,5 +810,17 @@ mod tests {
         assert!(lines[0].starts_with("t_s,frametime_ms,cause,present_mode,"));
         assert!(lines[1].contains("12.400,48.200,shader_pso,hardware_iflip,0,68.5,2520,61.3,185.0,4.2,RHIThread,84.0,72.5,3.1,41.0"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nt_query_thread_sampler_reads_current_process_without_toolhelp() {
+        let mut sampler = ThreadSampler::default();
+        let pid = std::process::id();
+        let _ = sampler.sample_with_bg(pid);
+        assert!(!sampler.cached.is_empty(), "expected at least one cached thread handle for own pid");
+        let (load, _) = sampler.sample_with_bg(pid);
+        assert!(load.top_pct >= 0.0);
+        sampler.clear();
+        assert!(sampler.cached.is_empty());
     }
 }

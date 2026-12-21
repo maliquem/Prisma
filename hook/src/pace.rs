@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
 use windows::core::Interface;
@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateDCW, DeleteDC, GetMonitorInfoW, MonitorFromWindow, HDC, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 
-use crate::{export, wide, Ptr, Shared, BEAT_MS, FREQ, PRESENT_TEST, SHARED, TIMER};
+use crate::{export, export_loaded, wide, Ptr, Shared, BEAT_MS, FREQ, PRESENT_TEST, SHARED, TIMER};
 
 /// Modos de cadência compartilhados com `src/sys/inject.rs`.
 pub const PACE_ASYNC: u32 = 0;
@@ -31,6 +31,13 @@ pub const DXGI_PRESENT_ALLOW_TEARING_FLAG: u32 = 0x200;
 pub const WAIT_SPIN: u32 = 0;
 pub const WAIT_MWAITX: u32 = 1;
 pub const WAIT_TPAUSE: u32 = 2;
+
+/// Fornecedor de baixa latência ativo (relatado em `Shared::reflex_active` e `Shared::pace_reserved`).
+/// Valores `!= 0` mantêm 100% de compatibilidade com `Limiter::reflex_active()`.
+pub const VENDOR_NONE: u32 = 0;
+pub const VENDOR_NVIDIA_REFLEX: u32 = 1;
+pub const VENDOR_AMD_ANTILAG2: u32 = 2;
+pub const VENDOR_INTEL_XELL: u32 = 3;
 
 const PROCESS_POWER_THROTTLING: u32 = 4;
 const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
@@ -47,6 +54,7 @@ struct PowerThrottlingState {
 extern "system" {
     fn GetCurrentProcess() -> Ptr;
     fn QueryPerformanceCounter(v: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(v: *mut i64) -> i32;
     fn GetTickCount64() -> u64;
     fn SetWaitableTimer(h: Ptr, due: *const i64, period: i32, routine: Ptr, arg: Ptr, resume: i32) -> i32;
     fn WaitForSingleObject(h: Ptr, ms: u32) -> u32;
@@ -69,6 +77,7 @@ static AV_SET_MM: AtomicUsize = AtomicUsize::new(0);
 static MARGIN_100NS: AtomicI64 = AtomicI64::new(10_000);
 static MARGIN_COUNT: AtomicU32 = AtomicU32::new(0);
 static WAIT_HW: AtomicU8 = AtomicU8::new(0);
+static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
 static INITED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -79,6 +88,84 @@ pub(crate) fn now() -> i64 {
     let mut v = 0;
     unsafe { QueryPerformanceCounter(&mut v) };
     v
+}
+
+/// Calibra a frequência real do TSC (em kHz) via CPUID `0x15`/`0x16` com fallback QPC+`__rdtsc`.
+pub fn calibrate_tsc_khz() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let max_std = std::arch::x86_64::__cpuid(0).eax;
+        if max_std >= 0x15 {
+            let c15 = std::arch::x86_64::__cpuid(0x15);
+            if c15.eax != 0 && c15.ebx != 0 && c15.ecx != 0 {
+                let khz = ((c15.ecx as u128 * c15.ebx as u128) / c15.eax as u128 / 1_000) as u64;
+                if (500_000..=10_000_000).contains(&khz) {
+                    return khz;
+                }
+            }
+        }
+        if max_std >= 0x16 {
+            let c16 = std::arch::x86_64::__cpuid(0x16);
+            let base_mhz = (c16.eax & 0xFFFF) as u64;
+            if (500..=10_000).contains(&base_mhz) {
+                return base_mhz * 1_000;
+            }
+        }
+        // Fallback: mediana de 3 amostras curtas (~1,5 ms cada) de QPC + __rdtsc para blindar contra preempção.
+        let mut qpc_freq = FREQ.load(Relaxed);
+        if qpc_freq <= 0 {
+            let _ = QueryPerformanceFrequency(&mut qpc_freq);
+        }
+        if qpc_freq > 0 {
+            let span_ticks = (qpc_freq / 667).max(100); // ~1,5 ms
+            let mut samples = [0u64; 3];
+            let mut n = 0usize;
+            for _ in 0..3 {
+                let q0 = now();
+                let t0 = std::arch::x86_64::_rdtsc();
+                let end = q0 + span_ticks;
+                while now() < end {
+                    std::hint::spin_loop();
+                }
+                let q1 = now();
+                let t1 = std::arch::x86_64::_rdtsc();
+                let dq = q1 - q0;
+                let dt = t1.wrapping_sub(t0);
+                if dq > 0 && dt > 0 {
+                    let khz = ((dt as u128 * qpc_freq as u128) / (dq as u128 * 1_000)) as u64;
+                    if (500_000..=10_000_000).contains(&khz) {
+                        samples[n] = khz;
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                samples[..n].sort_unstable();
+                return samples[n / 2];
+            }
+        }
+    }
+    // Último recurso seguro (3 GHz) caso QPC não esteja disponível.
+    3_000_000
+}
+
+/// Escala dinamicamente ciclos de TSC para `MWAITX`/`TPAUSE` conforme o tempo restante acima de `fine_ticks`
+/// e a frequência calibrada do TSC, evitando ultrapassar o alvo em laptops de clock baixo.
+pub fn compute_wait_cycles(rem_qpc: i64, fine_ticks: i64, qpc_freq: i64, tsc_khz: u64, is_mwaitx: bool) -> u32 {
+    let avail = rem_qpc.saturating_sub(fine_ticks);
+    if avail <= 0 || qpc_freq <= 0 || tsc_khz == 0 {
+        return 0;
+    }
+    let avail_us = (avail as u128 * 1_000_000) / qpc_freq as u128;
+    // Abaixo de 12 µs de folga real, entra direto em spin_loop para nunca estourar fine_ticks no wakeup.
+    if avail_us < 12 {
+        return 0;
+    }
+    // Usa 60% da folga restante (limitado a 240 µs em MWAITX e 180 µs em TPAUSE) para convergência suave.
+    let max_us: u128 = if is_mwaitx { 240 } else { 180 };
+    let target_us = ((avail_us * 6) / 10).clamp(10, max_us);
+    let cycles = (target_us * tsc_khz as u128) / 1_000;
+    cycles.clamp(1_000, u32::MAX as u128) as u32
 }
 
 /// Inicialização única do motor de pacing (chamada em `lib.rs::start`).
@@ -106,6 +193,7 @@ pub(crate) unsafe fn init() {
     DWM_TIMING.store(export("dwmapi.dll", b"DwmGetCompositionTimingInfo\0") as usize, Relaxed);
     AV_SET_MM.store(export("avrt.dll", b"AvSetMmThreadCharacteristicsW\0") as usize, Relaxed);
     refresh_timer_margin();
+    TSC_KHZ.store(calibrate_tsc_khz(), Relaxed);
     let hw = probe_wait_hw();
     WAIT_HW.store(hw, Relaxed);
     if let Some(s) = shared() {
@@ -372,6 +460,11 @@ unsafe fn wait_until(deadline: i64, freq: i64) {
         }
     }
     let hw = WAIT_HW.load(Relaxed);
+    let mut tsc_khz = TSC_KHZ.load(Relaxed);
+    if tsc_khz == 0 && hw != WAIT_SPIN as u8 {
+        tsc_khz = calibrate_tsc_khz();
+        TSC_KHZ.store(tsc_khz, Relaxed);
+    }
     // ~50 µs em ticks QPC: abaixo disso entra em spin fino para precisão sub-microssegundo.
     let fine_ticks = (freq / 20_000).max(1);
     loop {
@@ -382,11 +475,17 @@ unsafe fn wait_until(deadline: i64, freq: i64) {
         #[cfg(target_arch = "x86_64")]
         if rem > fine_ticks {
             if hw == WAIT_MWAITX as u8 {
-                cpu_wait_mwaitx(40_000);
-                continue;
+                let cycles = compute_wait_cycles(rem, fine_ticks, freq, tsc_khz, true);
+                if cycles > 0 {
+                    cpu_wait_mwaitx(cycles);
+                    continue;
+                }
             } else if hw == WAIT_TPAUSE as u8 {
-                cpu_wait_tpause(30_000);
-                continue;
+                let cycles = compute_wait_cycles(rem, fine_ticks, freq, tsc_khz, false);
+                if cycles > 0 {
+                    cpu_wait_tpause(cycles);
+                    continue;
+                }
             }
         }
         std::hint::spin_loop();
@@ -396,6 +495,11 @@ unsafe fn wait_until(deadline: i64, freq: i64) {
 // =========================================================================
 // 3. Grade Fracionária Exata em 128 bits ancorada em DWM VBlank
 // =========================================================================
+
+/// Intervalo de quadros entre ajustes suaves do Phase-Locked Loop (PLL) contra `dwm_vblank`.
+pub const PLL_SYNC_INTERVAL: u64 = 30;
+/// Teto rígido de correção de fase por ajuste do PLL (25 µs), evitando qualquer degrau perceptível.
+pub const PLL_MAX_NUDGE_US: i64 = 25;
 
 #[derive(Default)]
 pub struct Grid {
@@ -411,8 +515,47 @@ impl Grid {
         self.last_milli = 0;
     }
 
+    /// Phase-Locked Loop suave contra `DwmGetCompositionTimingInfo`: corrige deriva acumulada entre QPC
+    /// e scanout real em sessões longas com ganho exponencial (1/8) limitado a `<= 25 µs` por ajuste.
+    /// Só atua quando o período da grade é harmônico (±2%) com a taxa de atualização real da tela.
+    pub fn apply_vblank_pll(&mut self, target_qpc: i64, freq: i64, milli: u32, vblank: (i64, i64)) -> i64 {
+        let (vb, refresh) = vblank;
+        if freq <= 0 || milli == 0 || refresh <= 0 || vb <= 0 {
+            return 0;
+        }
+        if (target_qpc - vb).abs() > refresh.saturating_mul(120) {
+            return 0;
+        }
+        let period = ((freq as i128 * 1000) / milli as i128).max(1) as i64;
+        // Só trava fase quando o alvo é múltiplo ou divisor quase exato do refresh da tela (evita brigar com VRR não-harmônico).
+        let ratio = if period >= refresh {
+            period as f64 / refresh as f64
+        } else {
+            refresh as f64 / period as f64
+        };
+        let nearest = ratio.round().max(1.0);
+        if (ratio - nearest).abs() > 0.005 * nearest {
+            return 0;
+        }
+        // Erro de fase assinado módulo min(period, refresh): em sub-harmônicos (ex.: 60 FPS em 120 Hz),
+        // qualquer VBlank (par ou ímpar) é fase válida — evita puxar uma grade já travada em VBlank ímpar.
+        let phase_mod = period.min(refresh).max(1);
+        let mut err = (target_qpc - vb).rem_euclid(phase_mod);
+        if err > phase_mod / 2 {
+            err -= phase_mod;
+        }
+        if err == 0 {
+            return 0;
+        }
+        let max_nudge = (freq.saturating_mul(PLL_MAX_NUDGE_US) / 1_000_000).max(1);
+        let raw = -err / 8;
+        let nudge = if raw == 0 { -err.signum() } else { raw }.clamp(-max_nudge, max_nudge);
+        self.origin_qpc = self.origin_qpc.saturating_add(nudge);
+        nudge
+    }
+
     /// Calcula o alvo exato (em ticks QPC) do próximo quadro sem erro acumulado de truncamento inteiro.
-    /// Ancora em `dwm_vblank` ao iniciar/re-ancorar quando próximo do instante atual.
+    /// Ancora em `dwm_vblank` ao iniciar/re-ancorar e aplica PLL suave quando `vblank` é fornecido em marcos periódicos.
     pub fn next_deadline(
         &mut self,
         now_qpc: i64,
@@ -434,13 +577,22 @@ impl Grid {
             return (target > now_qpc).then_some(target);
         }
         self.frame_idx += 1;
-        let target = self.deadline_at(freq, milli);
+        let mut target = self.deadline_at(freq, milli);
         // Se o jogo travou mais de 1 período inteiro, re-ancora sem gerar rajada de recuperação.
         if target + period < now_qpc {
             self.origin_qpc = anchor_origin(now_qpc, period, vblank);
             self.frame_idx = 1;
             let re = self.deadline_at(freq, milli);
             return (re > now_qpc).then_some(re);
+        }
+        // Ajuste PLL suave a cada ~120 quadros (ou quando vblank é entregue explicitamente na grade ativa).
+        if let Some(vb) = vblank {
+            if self.frame_idx % PLL_SYNC_INTERVAL == 0 {
+                let nudge = self.apply_vblank_pll(target, freq, milli, vb);
+                if nudge != 0 {
+                    target = self.deadline_at(freq, milli);
+                }
+            }
         }
         // Evita overflow de `frame_idx` em sessões muito longas (re-ancora sem perda de fase a cada ~100k quadros).
         if self.frame_idx >= 100_000 {
@@ -629,6 +781,373 @@ impl ReflexState {
 }
 
 static REFLEX: Mutex<ReflexState> = Mutex::new(ReflexState::new());
+
+// =========================================================================
+// 4b. Paridade Multi-Vendor de Baixa Latência: AMD Anti-Lag 2 (COM oficial) e Intel XeLL (ABI exata)
+// =========================================================================
+// Usa apenas DLLs já carregadas pelo driver/jogo (`GetModuleHandleW`, zero `LoadLibraryW` na thread de Present).
+// Layouts verificados em tempo de compilação contra `ffx_antilag2_dx11.h`, `ffx_antilag2_dx12.h` (MIT) e `xell.h`.
+
+/// `AMD::AntiLag2DX12::APIData_v1` / `AMD::AntiLag2DX11::APIData_v1` (exatamente 32 bytes em x64).
+#[repr(C)]
+struct AmdAl2DataV1 {
+    ui_size: u32,
+    ui_version: u32,
+    e_mode: u32, // 1 = enabled, 2 = disabled
+    _pad: u32,
+    s_control_str: *const u8,
+    ui_control_str_len: u32,
+    max_fps: u32,
+}
+const _: () = assert!(std::mem::size_of::<AmdAl2DataV1>() == 32);
+
+/// `AMD::AntiLag2DX12::APIData_v2` (exatamente 176 bytes em x64).
+#[repr(C)]
+struct AmdAl2DataV2 {
+    ui_size: u32,
+    ui_version: u32,
+    flags: u32, // bit 5 (0x20) = signalEndOfFrameIdx
+    _pad: u32,
+    frame_idx: u64,
+    reserved: [u64; 19],
+}
+const _: () = assert!(std::mem::size_of::<AmdAl2DataV2>() == 176);
+
+const AMD_AL2_FLAG_END_OF_FRAME: u32 = 1 << 5;
+const AMD_DX11_CONTROL_STR: &[u8] = b"delag_next_osd_supported_in_dxxp = 1\0";
+/// `MIDL_INTERFACE("44085fbe-e839-40c5-bf38-0ebc5ab4d0a6")` — `IAmdExtAntiLagApi` (DX12).
+const IID_AMD_EXT_ANTILAG_API: windows::core::GUID =
+    windows::core::GUID::from_u128(0x44085fbe_e839_40c5_bf38_0ebc5ab4d0a6);
+/// Magic request identifier em `ffx_antilag2_dx11.h` (`AmdDxExtCreate11`).
+const AMD_DX11_ANTILAG_REQ_ID: usize = 0xbf38_0ebc_5ab4_d0a6;
+
+type AmdExtCreate12Fn = unsafe extern "C" fn(Ptr, *const windows::core::GUID, *mut Ptr) -> i32;
+type AmdDxExtCreate11Fn = unsafe extern "C" fn(Ptr, *mut Ptr) -> i32;
+type AmdAl2UpdateFn = unsafe extern "system" fn(Ptr, Ptr) -> i32;
+type AmdReleaseFn = unsafe extern "system" fn(Ptr) -> u32;
+
+struct AmdAntiLag2State {
+    probed: bool,
+    create_dx12: Option<AmdExtCreate12Fn>,
+    create_dx11: Option<AmdDxExtCreate11Fn>,
+    api: Ptr,
+    inited_dev: usize,
+    is_dx11: bool,
+    enabled: bool,
+    last_fps: u32,
+}
+
+unsafe impl Send for AmdAntiLag2State {}
+
+impl AmdAntiLag2State {
+    const fn new() -> Self {
+        Self {
+            probed: false,
+            create_dx12: None,
+            create_dx11: None,
+            api: std::ptr::null_mut(),
+            inited_dev: 0,
+            is_dx11: false,
+            enabled: false,
+            last_fps: 0,
+        }
+    }
+
+    unsafe fn probe(&mut self) -> bool {
+        if self.probed {
+            return self.create_dx12.is_some() || self.create_dx11.is_some();
+        }
+        self.probed = true;
+        let c12 = export_loaded("amdxc64.dll", b"AmdExtD3DCreateInterface\0");
+        if !c12.is_null() {
+            self.create_dx12 = Some(std::mem::transmute(c12));
+        }
+        let c11 = export_loaded("amdxx64.dll", b"AmdDxExtCreate11\0");
+        if !c11.is_null() {
+            self.create_dx11 = Some(std::mem::transmute(c11));
+        }
+        self.create_dx12.is_some() || self.create_dx11.is_some()
+    }
+
+    unsafe fn vtable_update(&self, data: Ptr) -> i32 {
+        if self.api.is_null() {
+            return -1;
+        }
+        // Em ambos `IAmdExtAntiLagApi` (IUnknown: QI=0, AddRef=1, Release=2, Update=3)
+        // e `IAmdDxExtAntiLagApi` (IAmdDxExtInterface: AddRef=0, Release=1, ~dtor=2, Update=3),
+        // o método virtual `UpdateAntiLagState[Dx11]` ocupa exatamente o slot 3 da vtable.
+        let vt = *(self.api as *const *const usize);
+        let f: AmdAl2UpdateFn = std::mem::transmute(*vt.add(3));
+        f(self.api, data)
+    }
+
+    unsafe fn deinit(&mut self) {
+        if !self.api.is_null() {
+            let vt = *(self.api as *const *const usize);
+            // DX12 `IUnknown::Release` = slot 2; DX11 `IAmdDxExtInterface::Release` = slot 1.
+            let rel_slot = if self.is_dx11 { 1 } else { 2 };
+            let rel: AmdReleaseFn = std::mem::transmute(*vt.add(rel_slot));
+            let _ = rel(self.api);
+            self.api = std::ptr::null_mut();
+        }
+        self.inited_dev = 0;
+        self.enabled = false;
+        self.last_fps = 0;
+    }
+
+    unsafe fn ensure_api(&mut self, dev: Ptr, is_d3d11: bool) -> bool {
+        let dev_id = dev as usize;
+        if !self.api.is_null() && self.inited_dev == dev_id && self.is_dx11 == is_d3d11 {
+            return true;
+        }
+        self.deinit();
+        let mut api: Ptr = std::ptr::null_mut();
+        let hr = if is_d3d11 {
+            let Some(create11) = self.create_dx11 else { return false };
+            api = AMD_DX11_ANTILAG_REQ_ID as Ptr;
+            create11(std::ptr::null_mut(), &mut api)
+        } else {
+            let Some(create12) = self.create_dx12 else { return false };
+            create12(dev, &IID_AMD_EXT_ANTILAG_API, &mut api)
+        };
+        if hr != 0 || api.is_null() {
+            return false;
+        }
+        self.api = api;
+        self.is_dx11 = is_d3d11;
+        // Inicializa em modo desligado (`eMode = 2`), conforme `ffx_antilag2_dx11.h`/`dx12.h`.
+        let mut init_data = AmdAl2DataV1 {
+            ui_size: std::mem::size_of::<AmdAl2DataV1>() as u32,
+            ui_version: 1,
+            e_mode: 2,
+            _pad: 0,
+            s_control_str: std::ptr::null(),
+            ui_control_str_len: 0,
+            max_fps: 0,
+        };
+        if self.vtable_update(&mut init_data as *mut _ as Ptr) != 0 {
+            self.deinit();
+            return false;
+        }
+        self.inited_dev = dev_id;
+        true
+    }
+
+    unsafe fn configure(&mut self, dev: Ptr, is_d3d11: bool, enable: bool, max_fps: u32) -> bool {
+        if dev.is_null() || !self.probe() {
+            return false;
+        }
+        if !self.ensure_api(dev, is_d3d11) {
+            return false;
+        }
+        let target_fps = if enable { max_fps } else { 0 };
+        if self.enabled != enable || self.last_fps != target_fps {
+            let mut data = AmdAl2DataV1 {
+                ui_size: std::mem::size_of::<AmdAl2DataV1>() as u32,
+                ui_version: 1,
+                e_mode: if enable { 1 } else { 2 },
+                _pad: 0,
+                s_control_str: if is_d3d11 { AMD_DX11_CONTROL_STR.as_ptr() } else { std::ptr::null() },
+                ui_control_str_len: if is_d3d11 { (AMD_DX11_CONTROL_STR.len() - 1) as u32 } else { 0 },
+                max_fps: target_fps,
+            };
+            let hr = self.vtable_update(&mut data as *mut _ as Ptr);
+            if hr != 0 && hr != 1 {
+                return false;
+            }
+            self.enabled = enable;
+            self.last_fps = target_fps;
+        }
+        enable
+    }
+
+    unsafe fn mark_end_of_frame(&mut self) {
+        if !self.enabled || self.api.is_null() || self.is_dx11 {
+            return;
+        }
+        let mut data = AmdAl2DataV2 {
+            ui_size: std::mem::size_of::<AmdAl2DataV2>() as u32,
+            ui_version: 2,
+            flags: AMD_AL2_FLAG_END_OF_FRAME,
+            _pad: 0,
+            frame_idx: 0,
+            reserved: [0; 19],
+        };
+        let _ = self.vtable_update(&mut data as *mut _ as Ptr);
+    }
+
+    /// Insere o atraso de redução de latência (`UpdateAntiLagState(nullptr)`) logo após o `Present`.
+    unsafe fn do_sleep(&mut self) -> bool {
+        if !self.enabled || self.api.is_null() {
+            return false;
+        }
+        let hr = self.vtable_update(std::ptr::null_mut());
+        hr == 0 || hr == 1 // S_OK ou S_FALSE
+    }
+}
+
+/// `xell_sleep_params_t` de `intel/xess/inc/xell/xell.h` (exatamente 8 bytes: `minimumIntervalUs` + bitfield `flags`).
+#[repr(C)]
+struct XellSleepParams {
+    minimum_interval_us: u32,
+    /// bit 0 = `bLowLatencyMode`, bit 1 = `bLowLatencyBoost`, bits 2..31 = `reserved`.
+    flags: u32,
+}
+const _: () = assert!(std::mem::size_of::<XellSleepParams>() == 8);
+
+type XellCreateD3d12Fn = unsafe extern "C" fn(Ptr, *mut Ptr) -> i32;
+type XellSetSleepModeFn = unsafe extern "C" fn(Ptr, *const XellSleepParams) -> i32;
+type XellSleepFn = unsafe extern "C" fn(Ptr, u32) -> i32;
+type XellMarkerFn = unsafe extern "C" fn(Ptr, u32, u32) -> i32;
+type XellDestroyFn = unsafe extern "C" fn(Ptr) -> i32;
+
+const XELL_MARKER_SIM_START: u32 = 0;
+const XELL_MARKER_PRESENT_START: u32 = 4;
+const XELL_MARKER_PRESENT_END: u32 = 5;
+
+struct IntelXellState {
+    probed: bool,
+    create_d3d12: Option<XellCreateD3d12Fn>,
+    set_sleep_mode: Option<XellSetSleepModeFn>,
+    sleep: Option<XellSleepFn>,
+    add_marker: Option<XellMarkerFn>,
+    destroy: Option<XellDestroyFn>,
+    ctx: Ptr,
+    last_dev: usize,
+    last_us: u32,
+    enabled: bool,
+    frame_id: u32,
+}
+
+unsafe impl Send for IntelXellState {}
+
+impl IntelXellState {
+    const fn new() -> Self {
+        Self {
+            probed: false,
+            create_d3d12: None,
+            set_sleep_mode: None,
+            sleep: None,
+            add_marker: None,
+            destroy: None,
+            ctx: std::ptr::null_mut(),
+            last_dev: 0,
+            last_us: 0,
+            enabled: false,
+            frame_id: 1,
+        }
+    }
+
+    unsafe fn probe(&mut self) -> bool {
+        if self.probed {
+            return self.create_d3d12.is_some() && self.set_sleep_mode.is_some() && self.sleep.is_some();
+        }
+        self.probed = true;
+        // Sonda apenas `libxell.dll` já carregada no processo (nunca chama `LoadLibraryW` na thread de Present).
+        let c12 = export_loaded("libxell.dll", b"xellD3D12CreateContext\0");
+        let set = export_loaded("libxell.dll", b"xellSetSleepMode\0");
+        let slp = export_loaded("libxell.dll", b"xellSleep\0");
+        let mrk = export_loaded("libxell.dll", b"xellAddMarkerData\0");
+        let dst = export_loaded("libxell.dll", b"xellDestroyContext\0");
+        if !c12.is_null() && !set.is_null() && !slp.is_null() {
+            self.create_d3d12 = Some(std::mem::transmute(c12));
+            self.set_sleep_mode = Some(std::mem::transmute(set));
+            self.sleep = Some(std::mem::transmute(slp));
+            if !mrk.is_null() {
+                self.add_marker = Some(std::mem::transmute(mrk));
+            }
+            if !dst.is_null() {
+                self.destroy = Some(std::mem::transmute(dst));
+            }
+            return true;
+        }
+        false
+    }
+
+    unsafe fn configure(&mut self, dev: Ptr, is_d3d11: bool, enable: bool, interval_us: u32) -> bool {
+        if is_d3d11 || dev.is_null() || !self.probe() {
+            return false;
+        }
+        let dev_id = dev as usize;
+        if self.last_dev != dev_id || self.ctx.is_null() {
+            if !self.ctx.is_null() {
+                if let Some(d) = self.destroy {
+                    let _ = d(self.ctx);
+                }
+                self.ctx = std::ptr::null_mut();
+            }
+            let mut ctx: Ptr = std::ptr::null_mut();
+            if (self.create_d3d12.unwrap())(dev, &mut ctx) != 0 || ctx.is_null() {
+                return false;
+            }
+            self.ctx = ctx;
+            self.last_dev = dev_id;
+            self.enabled = false;
+            self.last_us = 0;
+        }
+        if self.enabled == enable && self.last_us == interval_us {
+            return enable;
+        }
+        let params = XellSleepParams {
+            minimum_interval_us: if enable { interval_us } else { 0 },
+            flags: if enable { 0b01 } else { 0 }, // bLowLatencyMode=1 (Boost reservado pela Intel)
+        };
+        let ok = (self.set_sleep_mode.unwrap())(self.ctx, &params) == 0;
+        if ok {
+            self.enabled = enable;
+            self.last_us = interval_us;
+        }
+        ok && enable
+    }
+
+    unsafe fn mark(&self, kind: u32) {
+        if let Some(m) = self.add_marker {
+            if !self.ctx.is_null() {
+                let _ = m(self.ctx, self.frame_id, kind);
+            }
+        }
+    }
+
+    unsafe fn do_sleep(&mut self) -> bool {
+        if let Some(s) = self.sleep {
+            if !self.ctx.is_null() {
+                // XeLL exige incrementar `frame_id` ANTES de `xellSleep` para casar com o próximo `XELL_SIMULATION_START`.
+                let next_id = self.frame_id.wrapping_add(1);
+                if s(self.ctx, next_id) == 0 {
+                    self.frame_id = next_id;
+                    self.mark(XELL_MARKER_SIM_START);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+static AMD_ANTILAG2: Mutex<AmdAntiLag2State> = Mutex::new(AmdAntiLag2State::new());
+static INTEL_XELL: Mutex<IntelXellState> = Mutex::new(IntelXellState::new());
+/// Flag atômica rápida: evita travar 3 Mutexes e chamar COM `GetDevice` no hot-path quando baixa latência está desligada.
+static VENDOR_LL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+unsafe fn disable_all_vendor_ll(dev: Ptr, is_d3d11: bool) {
+    if !VENDOR_LL_ACTIVE.swap(false, AcqRel) {
+        return;
+    }
+    let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
+    if r.enabled {
+        let _ = r.configure(dev, false, 0);
+    }
+    drop(r);
+    let mut a = AMD_ANTILAG2.lock().unwrap_or_else(|e| e.into_inner());
+    if a.enabled {
+        let _ = a.configure(dev, is_d3d11, false, 0);
+    }
+    drop(a);
+    let mut x = INTEL_XELL.lock().unwrap_or_else(|e| e.into_inner());
+    if x.enabled {
+        let _ = x.configure(dev, is_d3d11, false, 0);
+    }
+}
 
 /// Extrai ponteiro `IUnknown*` do dispositivo D3D11 ou D3D12 (com referência solta ao fim da chamada).
 unsafe fn swapchain_device(chain: Ptr) -> Option<(Ptr, bool)> {
@@ -827,7 +1346,8 @@ pub(crate) struct FrameCtx {
     milli: u32,
     dev: Ptr,
     is_d3d11: bool,
-    reflex_ok: bool,
+    /// Fornecedor de baixa latência ativo neste quadro (`VENDOR_*`).
+    vendor_ll: u32,
 }
 
 impl Drop for FrameCtx {
@@ -844,7 +1364,8 @@ fn check_active(s: &Shared) -> Option<(u32, u32)> {
     if milli == 0 || unsafe { GetTickCount64() } > s.beat.load(Relaxed) + BEAT_MS {
         GRID.lock().unwrap_or_else(|e| e.into_inner()).reset();
         s.pace_active_mode.store(0, Relaxed);
-        s.reflex_active.store(0, Relaxed);
+        s.reflex_active.store(VENDOR_NONE, Relaxed);
+        s.pace_reserved.store(VENDOR_NONE, Relaxed);
         return None;
     }
     let mode = s.pace_mode.load(Relaxed);
@@ -859,7 +1380,9 @@ unsafe fn pace_grid_wait(s: &Shared, milli: u32, flush_dev: Option<Ptr>) {
     let freq = FREQ.load(Relaxed);
     let target = {
         let mut g = GRID.lock().unwrap_or_else(|e| e.into_inner());
-        let need_vb = g.origin_qpc == 0 || g.last_milli != milli;
+        let need_vb = g.origin_qpc == 0
+            || g.last_milli != milli
+            || (g.frame_idx > 0 && (g.frame_idx + 1) % PLL_SYNC_INTERVAL == 0);
         let vb = if need_vb { dwm_vblank() } else { None };
         g.next_deadline(now(), freq, milli, vb)
     };
@@ -875,18 +1398,19 @@ unsafe fn pace_grid_wait(s: &Shared, milli: u32, flush_dev: Option<Ptr>) {
 /// Chamado em `IDXGISwapChain::Present` / `Present1` ANTES do `old(...)`.
 /// Devolve `(FrameCtx, flags_ajustadas)` — em `Latent Sync` pode adicionar `DXGI_PRESENT_ALLOW_TEARING`.
 pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (FrameCtx, u32) {
-    let mut ctx = FrameCtx { active: false, mode: 0, milli: 0, dev: std::ptr::null_mut(), is_d3d11: false, reflex_ok: false };
+    let mut ctx = FrameCtx { active: false, mode: 0, milli: 0, dev: std::ptr::null_mut(), is_d3d11: false, vendor_ll: VENDOR_NONE };
     if flags & PRESENT_TEST != 0 {
         return (ctx, flags);
     }
     let Some(s) = shared() else { return (ctx, flags) };
     let Some((milli, mode)) = check_active(s) else {
-        // Desliga Reflex se estava ativo antes.
-        let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-        if r.enabled {
-            if let Some((dev, _)) = swapchain_device(chain) {
-                let _ = r.configure(dev, false, 0);
+        // Desliga baixa latência multi-vendor apenas se realmente estava ativa (zero mutex no caminho inativo).
+        if VENDOR_LL_ACTIVE.load(Relaxed) {
+            if let Some((dev, is_d3d11)) = swapchain_device(chain) {
+                disable_all_vendor_ll(dev, is_d3d11);
                 crate::release(dev);
+            } else {
+                VENDOR_LL_ACTIVE.store(false, Release);
             }
         }
         return (ctx, flags);
@@ -894,27 +1418,29 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
     ctx.active = true;
     ctx.mode = mode;
     ctx.milli = milli;
-    if let Some((dev, is_d3d11)) = swapchain_device(chain) {
-        ctx.dev = dev;
-        ctx.is_d3d11 = is_d3d11;
+    let need_dev = mode != PACE_ASYNC || VENDOR_LL_ACTIVE.load(Relaxed);
+    if need_dev {
+        if let Some((dev, is_d3d11)) = swapchain_device(chain) {
+            ctx.dev = dev;
+            ctx.is_d3d11 = is_d3d11;
+        }
     }
 
     let mut out_flags = flags;
-    if mode != PACE_REFLEX && !ctx.dev.is_null() {
-        let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-        if r.enabled {
-            let _ = r.configure(ctx.dev, false, 0);
-        }
+    if mode != PACE_REFLEX && !ctx.dev.is_null() && VENDOR_LL_ACTIVE.load(Relaxed) {
+        disable_all_vendor_ll(ctx.dev, ctx.is_d3d11);
     }
     match mode {
         PACE_FRONT => {
             s.pace_active_mode.store(2, Relaxed);
-            s.reflex_active.store(0, Relaxed);
+            s.reflex_active.store(VENDOR_NONE, Relaxed);
+            s.pace_reserved.store(VENDOR_NONE, Relaxed);
             pace_grid_wait(s, milli, ctx.is_d3d11.then_some(ctx.dev));
         }
         PACE_LATENT => {
             s.pace_active_mode.store(4, Relaxed);
-            s.reflex_active.store(0, Relaxed);
+            s.reflex_active.store(VENDOR_NONE, Relaxed);
+            s.pace_reserved.store(VENDOR_NONE, Relaxed);
             pace_grid_wait(s, milli, ctx.is_d3d11.then_some(ctx.dev));
             let offset = s.latent_offset.load(Relaxed) as i32;
             wait_latent_scanline(chain, FREQ.load(Relaxed), offset);
@@ -924,43 +1450,103 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
         }
         PACE_REFLEX => {
             let interval_us = (1_000_000_000u64 / milli as u64).max(1) as u32;
-            let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-            if r.configure(ctx.dev, true, interval_us) {
-                r.mark(ctx.dev, MARKER_PRESENT_START);
-                ctx.reflex_ok = true;
-                s.pace_active_mode.store(3, Relaxed);
-                s.reflex_active.store(1, Relaxed);
+            let max_fps = (milli / 1000).max(1);
+            // 1) NVIDIA Reflex
+            let nv_ok = {
+                let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
+                if r.configure(ctx.dev, true, interval_us) {
+                    r.mark(ctx.dev, MARKER_PRESENT_START);
+                    true
+                } else {
+                    false
+                }
+            };
+            if nv_ok {
+                ctx.vendor_ll = VENDOR_NVIDIA_REFLEX;
             } else {
-                s.reflex_active.store(0, Relaxed);
+                // 2) Intel XeLL (D3D12)
+                let intel_ok = {
+                    let mut x = INTEL_XELL.lock().unwrap_or_else(|e| e.into_inner());
+                    if x.configure(ctx.dev, ctx.is_d3d11, true, interval_us) {
+                        x.mark(XELL_MARKER_PRESENT_START);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if intel_ok {
+                    ctx.vendor_ll = VENDOR_INTEL_XELL;
+                } else {
+                    // 3) AMD Anti-Lag 2 (DX11/DX12 COM oficial — configure + mark_end_of_frame antes de Present; sleep depois)
+                    let amd_ok = {
+                        let mut a = AMD_ANTILAG2.lock().unwrap_or_else(|e| e.into_inner());
+                        if a.configure(ctx.dev, ctx.is_d3d11, true, max_fps) {
+                            a.mark_end_of_frame();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if amd_ok {
+                        ctx.vendor_ll = VENDOR_AMD_ANTILAG2;
+                    }
+                }
+            }
+            if ctx.vendor_ll != VENDOR_NONE {
+                VENDOR_LL_ACTIVE.store(true, Release);
+                s.pace_active_mode.store(3, Relaxed);
+                s.reflex_active.store(ctx.vendor_ll, Relaxed);
+                s.pace_reserved.store(ctx.vendor_ll, Relaxed);
+            } else {
+                s.reflex_active.store(VENDOR_NONE, Relaxed);
+                s.pace_reserved.store(VENDOR_NONE, Relaxed);
                 s.pace_active_mode.store(1, Relaxed);
             }
         }
         _ => {
             // PACE_ASYNC (padrão VRR): espera acontece DEPOIS do Present.
             s.pace_active_mode.store(1, Relaxed);
-            s.reflex_active.store(0, Relaxed);
+            s.reflex_active.store(VENDOR_NONE, Relaxed);
+            s.pace_reserved.store(VENDOR_NONE, Relaxed);
         }
     }
     (ctx, out_flags)
 }
 
 /// Chamado em `IDXGISwapChain::Present` / `Present1` LOGO APÓS o `old(...)`.
-pub(crate) unsafe fn after_dxgi_present(ctx: FrameCtx) {
+pub(crate) unsafe fn after_dxgi_present(mut ctx: FrameCtx) {
     if !ctx.active {
         return;
     }
     let Some(s) = shared() else { return };
-    if ctx.mode == PACE_REFLEX && ctx.reflex_ok {
-        let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-        r.mark(ctx.dev, MARKER_PRESENT_END);
-        if r.do_sleep(ctx.dev) {
+    if ctx.mode == PACE_REFLEX && ctx.vendor_ll != VENDOR_NONE {
+        let slept = match ctx.vendor_ll {
+            VENDOR_NVIDIA_REFLEX => {
+                let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
+                r.mark(ctx.dev, MARKER_PRESENT_END);
+                r.do_sleep(ctx.dev)
+            }
+            VENDOR_INTEL_XELL => {
+                let mut x = INTEL_XELL.lock().unwrap_or_else(|e| e.into_inner());
+                x.mark(XELL_MARKER_PRESENT_END);
+                x.do_sleep()
+            }
+            VENDOR_AMD_ANTILAG2 => {
+                let mut a = AMD_ANTILAG2.lock().unwrap_or_else(|e| e.into_inner());
+                a.do_sleep()
+            }
+            _ => false,
+        };
+        if slept {
             s.waits.fetch_add(1, Relaxed);
             return;
         }
-        // Se Sleep falhou em runtime, cai para Async neste quadro.
-        s.reflex_active.store(0, Relaxed);
+        // Se Sleep falhou em runtime, limpa vendor_ll para cair para Async pacing neste quadro (nunca destravar).
+        ctx.vendor_ll = VENDOR_NONE;
+        s.reflex_active.store(VENDOR_NONE, Relaxed);
+        s.pace_reserved.store(VENDOR_NONE, Relaxed);
     }
-    if ctx.mode == PACE_ASYNC || (ctx.mode == PACE_REFLEX && !ctx.reflex_ok) {
+    if ctx.mode == PACE_ASYNC || (ctx.mode == PACE_REFLEX && ctx.vendor_ll == VENDOR_NONE) {
         pace_grid_wait(s, ctx.milli, None);
     }
 }
@@ -971,12 +1557,14 @@ pub(crate) unsafe fn before_simple_present() -> Option<(u32, u32)> {
     let (milli, mode) = check_active(s)?;
     if mode == PACE_FRONT || mode == PACE_LATENT {
         s.pace_active_mode.store(2, Relaxed);
-        s.reflex_active.store(0, Relaxed);
+        s.reflex_active.store(VENDOR_NONE, Relaxed);
+        s.pace_reserved.store(VENDOR_NONE, Relaxed);
         pace_grid_wait(s, milli, None);
         Some((milli, PACE_FRONT))
     } else {
         s.pace_active_mode.store(1, Relaxed);
-        s.reflex_active.store(0, Relaxed);
+        s.reflex_active.store(VENDOR_NONE, Relaxed);
+        s.pace_reserved.store(VENDOR_NONE, Relaxed);
         Some((milli, PACE_ASYNC))
     }
 }
@@ -1045,5 +1633,52 @@ mod tests {
     fn hardware_wait_probe_runs_safely_on_this_cpu() {
         let hw = probe_wait_hw();
         assert!(matches!(hw as u32, WAIT_SPIN | WAIT_MWAITX | WAIT_TPAUSE));
+    }
+
+    #[test]
+    fn tsc_calibration_and_cycle_scaling_prevent_overshoot() {
+        let khz = calibrate_tsc_khz();
+        assert!((500_000..=10_000_000).contains(&khz), "tsc_khz={khz}");
+        let freq = 10_000_000i64;
+        let fine = freq / 20_000; // 50 µs = 500 ticks
+        // Laptop 1.0 GHz (1_000_000 kHz), 200 µs restante -> folga 150 µs -> 60% = 90 µs = 90_000 ciclos (< 150_000 ciclos da folga!).
+        let c_low = compute_wait_cycles(2_000, fine, freq, 1_000_000, true);
+        assert_eq!(c_low, 90_000);
+        // Desktop 5.0 GHz (5_000_000 kHz), mesma folga -> 450_000 ciclos (exatamente os mesmos 90 µs!).
+        let c_hi = compute_wait_cycles(2_000, fine, freq, 5_000_000, true);
+        assert_eq!(c_hi, 450_000);
+        // Folga muito pequena (< 12 µs acima de fine_ticks): devolve 0 para entrar em spin fino sem estourar.
+        assert_eq!(compute_wait_cycles(fine + 100, fine, freq, 3_000_000, true), 0);
+        // Folga grande (5 ms): teto 240 µs em MWAITX e 180 µs em TPAUSE.
+        assert_eq!(compute_wait_cycles(50_000, fine, freq, 2_000_000, true), 480_000);
+        assert_eq!(compute_wait_cycles(50_000, fine, freq, 2_000_000, false), 360_000);
+    }
+
+    #[test]
+    fn vblank_pll_nudges_smoothly_and_clamps_to_25us() {
+        let freq = 10_000_000i64; // 1 tick = 0.1 µs -> 25 µs = 250 ticks
+        let period = 166_666i64; // 60 FPS em 60 Hz
+        let mut g = Grid::default();
+        let origin = 1_000_000_000i64;
+        let _ = g.next_deadline(origin, freq, 60_000, None);
+        // Simula deriva de +400 µs (4000 ticks) após 120 quadros:
+        // erro = 4000 -> -err/8 = -500 ticks, mas clamped em -250 ticks (25 µs)!
+        let drifted_target = origin + 120 * period;
+        let vb = drifted_target - 4_000;
+        let nudge = g.apply_vblank_pll(drifted_target, freq, 60_000, (vb, period));
+        assert_eq!(nudge, -250);
+        // Erro pequeno de 80 ticks (8 µs): ajuste suave de -10 ticks (1 µs).
+        let nudge_small = g.apply_vblank_pll(drifted_target, freq, 60_000, (drifted_target - 80, period));
+        assert_eq!(nudge_small, -10);
+        // Taxa não-harmônica (90 FPS em tela 144 Hz): não distorce a cadência VRR.
+        let refresh_144 = 69_444i64;
+        let nudge_vrr = g.apply_vblank_pll(drifted_target, freq, 90_000, (drifted_target - 1_000, refresh_144));
+        assert_eq!(nudge_vrr, 0);
+        // Sub-harmônico 60 FPS em tela 120 Hz alinhado em VBlank ÍMPAR (`vb + refresh`):
+        // fase já travada em VBlank válido -> erro == 0 e nudge == 0 (sem oscilação!).
+        let refresh_120 = 83_333i64;
+        let vb_odd = drifted_target - refresh_120;
+        let nudge_odd = g.apply_vblank_pll(drifted_target, freq, 60_000, (vb_odd, refresh_120));
+        assert_eq!(nudge_odd, 0, "60 FPS on 120 Hz odd VBlank must have 0 phase error");
     }
 }

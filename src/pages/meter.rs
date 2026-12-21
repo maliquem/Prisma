@@ -364,7 +364,7 @@ fn pawnio_row_inner(ui: &mut Ui, r: Rect, use_prism: bool) {
 }
 
 fn limiter_h(w: f32) -> f32 {
-    let tip = "Guarda FG: delega para Reflex · Piso VRR/OLED Dinâmico: ≥ 60 FPS em 100+ Hz. A injeção muda o limite na hora; se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.";
+    let tip = "Guarda FG: delega para Reflex · DynamicCap 2.0 multi-sinal (GPU/CPU/VRAM + VRR/LFC EDID + Modo Silêncio W/FPS) · Auto estatístico 30–45 s · Paridade Reflex / Anti-Lag 2 / XeLL.";
     let bh = Ui::banner_h(w - 32.0, "", tip);
     60.0 + 62.0 + 10.0 + 58.0 + 10.0 + bh + 18.0
 }
@@ -437,7 +437,7 @@ fn limiter(ui: &mut Ui, app: &mut App, r: Rect) {
         app.cfg.save();
     }
 
-    let tip = "Guarda FG: delega para Reflex · Piso VRR/OLED Dinâmico: ≥ 60 FPS em 100+ Hz. A injeção muda o limite na hora; se falhar ou houver anti-cheat, vai para o driver e vale ao reabrir.";
+    let tip = "Guarda FG: delega para Reflex · DynamicCap 2.0 multi-sinal (GPU/CPU/VRAM + VRR/LFC EDID + Modo Silêncio W/FPS) · Auto estatístico 30–45 s · Paridade Reflex / Anti-Lag 2 / XeLL.";
     let bh = Ui::banner_h(r.w - 32.0, "", tip);
     ui.banner(rect(r.x + 16.0, sw_r.bottom() + 10.0, r.w - 32.0, bh), "", tip, ACCENT);
 
@@ -453,7 +453,7 @@ const GAME_LIST_GAP: f32 = 4.0;
 fn game_card_h(w: f32) -> f32 {
     let wide = w >= 780.0;
     let ctrl_rows = if wide { 2 } else { 3 };
-    let sw_rows = if w >= 680.0 { 1 } else { 2 };
+    let sw_rows = if w >= 680.0 { 2 } else { 3 };
     // Header (40) + ctrl rows (52 each) + divider (10) + switch tiles (58 each) + padding (20)
     40.0 + ctrl_rows as f32 * 52.0 + 10.0 + sw_rows as f32 * 58.0 + 20.0
 }
@@ -686,6 +686,12 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
             let bw1 = (measure_raw(&crate::i18n::tr("Dinâmico"), 11.5, Weight::Semibold) + 18.0).max(28.0);
             if bx + bw1 <= max_hx {
                 bx += ui.badge(bx, gr.y + 12.0, 20.0, "Dinâmico", VIOLET) + 6.0;
+            }
+        }
+        if crate::meter::is_quiet_game(&g_exe) {
+            let bwq = (measure_raw(&crate::i18n::tr("Silêncio W/FPS"), 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if bx + bwq <= max_hx {
+                bx += ui.badge(bx, gr.y + 12.0, 20.0, "Silêncio W/FPS", OK) + 6.0;
             }
         }
         if g_swap && !protected {
@@ -923,6 +929,25 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
                 None,
             );
         }
+
+        // 3º switch tile: Modo Silêncio / Eficiência W/FPS (persistido em medidor_extra.ini)
+        let quiet_y = if sw_two { sw_y + 62.0 } else { sw_y + 120.0 };
+        let quiet_r = rect(inner_x, quiet_y, inner_w, 52.0);
+        let mut quiet_on = crate::meter::is_quiet_game(&g_exe);
+        let quiet_sub = if g.limit_mode == 3 {
+            "Ajusta o DynamicCap 2.0 ao joelho da curva FPS/Watt: reduz ruído e calor mantendo P1 estável acima do piso VRR."
+        } else {
+            "Ative o Limitador no modo Dinâmico para o controle automático de eficiência FPS/Watt atuar durante o jogo."
+        };
+        if ui.switch_tile(
+            &format!("mt-quiet{i}"),
+            quiet_r,
+            "Modo Silêncio / Eficiência (W/FPS)",
+            quiet_sub,
+            &mut quiet_on,
+        ) {
+            crate::meter::set_quiet_game(&g_exe, quiet_on);
+        }
     }
 
     if blocked {
@@ -979,19 +1004,19 @@ const GUIDE_TOPICS: [GuideTopic; 4] = [
         tag: "Padrão: Front-Edge",
         col: ACCENT,
         lines: &[
-            "• Front-Edge (padrão sem VRR): sincroniza antes do Present() na grade da tela — melhor ritmo em TVs/monitores sem VRR.",
-            "• Async (VRR): espera após o Present() para menor latência; indicado apenas com G-Sync/FreeSync ligado.",
-            "• Reflex: delega o ritmo ao NVIDIA Reflex (GPU NVIDIA e automático no Guarda FG).",
+            "• Front-Edge (padrão sem VRR): sincroniza antes do Present() com PLL suave contra VBlank — melhor ritmo em telas sem VRR.",
+            "• Async (VRR): espera após o Present() com calibração de TSC (MWAITX/TPAUSE dinâmico) — menor latência em G-Sync/FreeSync.",
+            "• Reflex / Anti-Lag 2 / XeLL: paridade multi-vendor de baixa latência (NVIDIA, AMD e Intel) e automático no Guarda FG.",
             "• Latent Sync: empurra o tearing para fora da tela; exige janela sem borda e Upgrade Swapchain.",
         ],
     },
     GuideTopic {
-        title: "Limitador & Limitando",
-        tag: "Injeção / Driver",
+        title: "Limitador & Silêncio",
+        tag: "Auto 30–45 s / W/FPS",
         col: VIOLET,
         lines: &[
-            "• Automático mira logo abaixo dos Hz da tela; Dinâmico ajusta o teto conforme a GPU (piso ≥ 60 FPS em 100+ Hz).",
-            "• Injeção muda o limite na hora; se houver anti-cheat ou falha, grava no driver para a próxima abertura.",
+            "• Automático converge em 30–45 s (Blurbusters safe_cap em VRR ou divisor inteiro exato em tela fixa).",
+            "• Dinâmico 2.0 combina GPU Busy, thread CPU, VRAM e piso VRR/LFC real do EDID (+ Modo Silêncio W/FPS).",
             "• Limitando · FPS real: com Frame Generation ativo, limita os quadros reais antes da geração.",
         ],
     },
@@ -1192,11 +1217,214 @@ fn log(ui: &mut Ui, app: &mut App, r: Rect) {
     }
 }
 
+fn ab_comparator_h(app: &App, _w: f32) -> f32 {
+    let (a, b, rec) = app.meter.ab_state();
+    let rec_h = if rec.is_some() { 26.0 } else { 0.0 };
+    let table_h = if a.is_some() || b.is_some() { 28.0 + 7.0 * 26.0 + 12.0 } else { 44.0 };
+    // Header (56) + buttons (42) + rec_h + table_h + padding (18)
+    56.0 + 42.0 + rec_h + table_h + 18.0
+}
+
+fn ab_comparator(ui: &mut Ui, app: &mut App, r: Rect) {
+    let (a_opt, b_opt, rec) = app.meter.ab_state();
+    let a = a_opt.cloned();
+    let b = b_opt.cloned();
+    let cmp = match (&a, &b) {
+        (Some(ra), Some(rb)) => Some(crate::meter::compare_ab(ra, rb)),
+        _ => None,
+    };
+    if rec.is_some() {
+        ui.c.round(r, 12.0, CARD);
+        ui.c.round_line(r, 12.0, ACCENT.alpha(0.50), 1.0);
+    } else {
+        ui.card(r);
+    }
+
+    let (badge_txt, badge_col, dot) = if let Some((slot, sec)) = rec {
+        let tag = if slot == 0 { "A" } else { "B" };
+        (format!("{} {tag} · {sec}/{} s", crate::i18n::tr("Gravando"), crate::meter::AB_TARGET_SECS), REC, true)
+    } else if let Some(c) = &cmp {
+        let col = match c.confidence {
+            crate::meter::AbConfidence::HighGain | crate::meter::AbConfidence::SignificantGain => OK,
+            crate::meter::AbConfidence::HighRegression | crate::meter::AbConfidence::SignificantRegression => WARN,
+            crate::meter::AbConfidence::Inconclusive => MUTED,
+        };
+        let p_s = format!("{:.3}", c.p_value).replace('.', crate::i18n::comma());
+        let d_s = format!("{:+.2}", c.cliffs_delta).replace('.', crate::i18n::comma());
+        (format!("{} · p={p_s} · d={d_s}", crate::i18n::tr(c.confidence.label())), col, false)
+    } else {
+        (crate::i18n::tr("Pronto").into_owned(), MUTED, false)
+    };
+    let bw_badge = (measure_raw(&badge_txt, 11.5, Weight::Semibold) + if dot { 28.0 } else { 18.0 }).max(32.0);
+    ui.c.text_fit(
+        rect(r.x + 16.0, r.y + 12.0, (r.w - 40.0 - bw_badge).max(160.0), 22.0),
+        "Comparador A/B (60 s — Antes vs Depois)",
+        15.0,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+    ui.c.text_fit(
+        rect(r.x + 16.0, r.y + 34.0, (r.w - 40.0 - bw_badge).max(120.0), 18.0),
+        "Compara duas capturas de 60 s em FPS, 1%/0,1% low, erro de animação, latência, engasgos e FPS/Watt (Mann-Whitney U).",
+        12.0,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+    if dot {
+        ui.badge_dot_raw(r.right() - 16.0 - bw_badge, r.y + 14.0, 22.0, &badge_txt, badge_col);
+    } else {
+        ui.badge_raw(r.right() - 16.0 - bw_badge, r.y + 14.0, 22.0, &badge_txt, badge_col);
+    }
+
+    let inner_x = r.x + 16.0;
+    let inner_w = r.w - 32.0;
+    let mut y = r.y + 58.0;
+    let btn_w = (inner_w - 24.0) / 4.0;
+    let playing = !app.meter.session.exe.is_empty();
+    let rec_a = rec.is_some_and(|(s, _)| s == 0);
+    let rec_b = rec.is_some_and(|(s, _)| s == 1);
+
+    let act_a = if rec_a {
+        ui.button_tone("mt-ab-a", rect(inner_x, y, btn_w, 34.0), "Parar A", REC, true)
+    } else {
+        ui.button_prism("mt-ab-a", rect(inner_x, y, btn_w, 34.0), "Gravar A (60s)", playing && !rec_b)
+    };
+    if act_a {
+        if rec_a { app.meter.ab_stop(); } else { app.meter.ab_start(0); }
+    }
+    let act_b = if rec_b {
+        ui.button_tone("mt-ab-b", rect(inner_x + btn_w + 8.0, y, btn_w, 34.0), "Parar B", REC, true)
+    } else {
+        ui.button_prism("mt-ab-b", rect(inner_x + btn_w + 8.0, y, btn_w, 34.0), "Gravar B (60s)", playing && !rec_a)
+    };
+    if act_b {
+        if rec_b { app.meter.ab_stop(); } else { app.meter.ab_start(1); }
+    }
+    let has_any = a.is_some() || b.is_some();
+    if ui.button("mt-ab-swap", rect(inner_x + (btn_w + 8.0) * 2.0, y, btn_w, 34.0), "Trocar A↔B", false) && has_any {
+        app.meter.ab_swap();
+    }
+    if ui.button("mt-ab-clr", rect(inner_x + (btn_w + 8.0) * 3.0, y, btn_w, 34.0), "Limpar", false) && (has_any || rec.is_some()) {
+        app.meter.ab_clear();
+    }
+    y += 42.0;
+
+    if let Some((_, sec)) = rec {
+        let bar = rect(inner_x, y + 6.0, inner_w, 10.0);
+        ui.c.round(bar, 5.0, BG);
+        let frac = (sec as f32 / crate::meter::AB_TARGET_SECS as f32).clamp(0.02, 1.0);
+        ui.c.round(rect(bar.x, bar.y, bar.w * frac, bar.h), 5.0, ACCENT);
+        y += 26.0;
+    }
+
+    if a.is_none() && b.is_none() {
+        let box_r = rect(inner_x, y, inner_w, 38.0);
+        ui.c.round(box_r, 8.0, BG);
+        ui.c.round_line(box_r, 8.0, LINE, 1.0);
+        ui.c.text_fit(box_r.inset_xy(12.0, 0.0), "Abra um jogo, grave A (Antes), troque um ajuste e grave B (Depois) para ver o ganho real.", 12.0, MUTED, Align::Left, Weight::Regular);
+        return;
+    }
+
+    let tbl = rect(inner_x, y, inner_w, 28.0 + 7.0 * 26.0);
+    ui.c.round(tbl, 9.0, BG);
+    ui.c.round_line(tbl, 9.0, LINE, 1.0);
+    let col0 = tbl.w * 0.34;
+    let col1 = tbl.w * 0.22;
+    let col2 = tbl.w * 0.22;
+    let col3 = tbl.w - col0 - col1 - col2;
+    let hdr_y = tbl.y + 4.0;
+    let a_hdr = a.as_ref().map_or_else(|| crate::i18n::tr("Antes (A)").into_owned(), |ra| format!("A · {} ({}s)", ra.game, ra.duration_s));
+    let b_hdr = b.as_ref().map_or_else(|| crate::i18n::tr("Depois (B)").into_owned(), |rb| format!("B · {} ({}s)", rb.game, rb.duration_s));
+    ui.c.text_fit(rect(tbl.x + 12.0, hdr_y, col0 - 14.0, 20.0), "Métrica", 11.5, MUTED, Align::Left, Weight::Semibold);
+    ui.c.text_fit_raw(rect(tbl.x + col0, hdr_y, col1 - 8.0, 20.0), &a_hdr, 11.5, TEXT2, Align::Right, Weight::Semibold);
+    ui.c.text_fit_raw(rect(tbl.x + col0 + col1, hdr_y, col2 - 8.0, 20.0), &b_hdr, 11.5, TEXT2, Align::Right, Weight::Semibold);
+    ui.c.text_fit(rect(tbl.x + col0 + col1 + col2, hdr_y, col3 - 12.0, 20.0), "Delta", 11.5, ACCENT, Align::Right, Weight::Semibold);
+    ui.c.line(tbl.x + 10.0, tbl.y + 27.0, tbl.right() - 10.0, tbl.y + 27.0, LINE, 1.0);
+
+    let fmt_opt = |v: Option<String>| v.unwrap_or_else(|| "—".to_string());
+    let delta_col = |good: bool, zero: bool| if zero { MUTED } else if good { OK } else { WARN };
+    let rows: [(&str, String, String, String, Color); 7] = [
+        (
+            "FPS médio",
+            fmt_opt(a.as_ref().map(|x| fmt_dec1(x.avg_fps))),
+            fmt_opt(b.as_ref().map(|x| fmt_dec1(x.avg_fps))),
+            cmp.as_ref().map_or("—".into(), |c| format!("{:+.1} ({:+.1}%)", c.avg_fps_delta, c.avg_fps_pct)),
+            cmp.as_ref().map_or(MUTED, |c| delta_col(c.avg_fps_delta > 0.0, c.avg_fps_delta.abs() < 0.2)),
+        ),
+        (
+            "1% Low (FPS)",
+            fmt_opt(a.as_ref().map(|x| fmt_dec1(x.p1_fps))),
+            fmt_opt(b.as_ref().map(|x| fmt_dec1(x.p1_fps))),
+            cmp.as_ref().map_or("—".into(), |c| format!("{:+.1} ({:+.1}%)", c.p1_delta, c.p1_pct)),
+            cmp.as_ref().map_or(MUTED, |c| delta_col(c.p1_delta > 0.0, c.p1_delta.abs() < 0.2)),
+        ),
+        (
+            "0,1% Low (FPS)",
+            fmt_opt(a.as_ref().map(|x| fmt_dec1(x.p01_fps))),
+            fmt_opt(b.as_ref().map(|x| fmt_dec1(x.p01_fps))),
+            cmp.as_ref().map_or("—".into(), |c| format!("{:+.1} ({:+.1}%)", c.p01_delta, c.p01_pct)),
+            cmp.as_ref().map_or(MUTED, |c| delta_col(c.p01_delta > 0.0, c.p01_delta.abs() < 0.2)),
+        ),
+        (
+            "Erro de animação (ms)",
+            fmt_opt(a.as_ref().map(|x| format!("{:.2}", x.anim_error_ms))),
+            fmt_opt(b.as_ref().map(|x| format!("{:.2}", x.anim_error_ms))),
+            cmp.as_ref().map_or("—".into(), |c| format!("{:+.2} ms", c.anim_err_delta)),
+            cmp.as_ref().map_or(MUTED, |c| delta_col(c.anim_err_delta < 0.0, c.anim_err_delta.abs() < 0.05)),
+        ),
+        (
+            "Display Latency (ms)",
+            fmt_opt(a.as_ref().map(|x| fmt_dec1(x.display_latency_ms))),
+            fmt_opt(b.as_ref().map(|x| fmt_dec1(x.display_latency_ms))),
+            cmp.as_ref().map_or("—".into(), |c| format!("{:+.1} ms", c.display_lat_delta)),
+            cmp.as_ref().map_or(MUTED, |c| delta_col(c.display_lat_delta < 0.0, c.display_lat_delta.abs() < 0.2)),
+        ),
+        (
+            "Engasgos",
+            fmt_opt(a.as_ref().map(|x| x.stutters.to_string())),
+            fmt_opt(b.as_ref().map(|x| x.stutters.to_string())),
+            cmp.as_ref().map_or("—".into(), |c| format!("{:+}", c.stutters_delta)),
+            cmp.as_ref().map_or(MUTED, |c| delta_col(c.stutters_delta < 0, c.stutters_delta == 0)),
+        ),
+        (
+            "Eficiência (FPS/W)",
+            fmt_opt(a.as_ref().map(|x| format!("{:.2}", x.fps_per_watt))),
+            fmt_opt(b.as_ref().map(|x| format!("{:.2}", x.fps_per_watt))),
+            cmp.as_ref().map_or("—".into(), |c| format!("{:+.2} ({:+.1}%)", c.fps_per_watt_delta, c.fps_per_watt_pct)),
+            cmp.as_ref().map_or(MUTED, |c| delta_col(c.fps_per_watt_delta > 0.0, c.fps_per_watt_delta.abs() < 0.01)),
+        ),
+    ];
+    for (idx, (name, va, vb, vd, dcol)) in rows.iter().enumerate() {
+        let ry = tbl.y + 29.0 + idx as f32 * 26.0;
+        if idx % 2 == 1 {
+            ui.c.fill(rect(tbl.x + 2.0, ry, tbl.w - 4.0, 26.0), CARD.alpha(0.45));
+        }
+        ui.c.text_fit(rect(tbl.x + 12.0, ry, col0 - 14.0, 26.0), name, 12.0, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit_raw(rect(tbl.x + col0, ry, col1 - 8.0, 26.0), va, 12.0, TEXT, Align::Right, Weight::Regular);
+        ui.c.text_fit_raw(rect(tbl.x + col0 + col1, ry, col2 - 8.0, 26.0), vb, 12.0, TEXT, Align::Right, Weight::Regular);
+        ui.c.text_fit_raw(rect(tbl.x + col0 + col1 + col2, ry, col3 - 12.0, 26.0), vd, 12.0, *dcol, Align::Right, Weight::Semibold);
+    }
+}
+
 fn radar_causes(app: &App) -> Vec<(Cause, String, Color)> {
     let stats = &app.meter.stats;
     let has_live = !stats.strip.is_empty();
     let mut out = Vec::new();
     if !has_live {
+        return out;
+    }
+    let live = app.meter.live_findings(&app.cfg);
+    if !live.is_empty() {
+        for (cause, count, worst_ms, offender) in live.into_iter().take(4) {
+            let lbl = if !offender.is_empty() {
+                format!("{count}× · {offender}")
+            } else {
+                format!("{count}× · {} ms", fmt_dec1(worst_ms))
+            };
+            out.push((cause, lbl, WARN));
+        }
         return out;
     }
     if stats.iflip_drops > 0 || (!stats.present_mode.is_direct() && stats.present_mode != crate::sys::frames::PresentMode::Unknown) {
@@ -1225,6 +1453,7 @@ fn radar_h(app: &App, w: f32) -> f32 {
     let has_live = !app.meter.stats.strip.is_empty();
     let causes = radar_causes(app);
     let inner_w = w - 32.0;
+    let pm2_h = if has_live { 36.0 } else { 0.0 };
     let cards_h = if has_live && causes.is_empty() {
         Ui::banner_h(inner_w, "", "Nenhum engasgo detectado nos últimos 60 segundos.") + 12.0
     } else if has_live {
@@ -1234,22 +1463,22 @@ fn radar_h(app: &App, w: f32) -> f32 {
         }).sum()
     } else {
         let intro = Ui::banner_h(inner_w, "", "Abra um jogo para monitorar picos ao vivo. O Radar também gera o relatório completo no resumo do Registro de dados.");
-        let refs = [Cause::ShaderPso, Cause::DwmFallback, Cause::StreamingTraversal];
+        let refs = [Cause::BackgroundCpuThief, Cause::ShaderPso, Cause::VrrLfcBoundary];
         let rh: f32 = refs.iter().map(|c| {
             let h = measure(c.hint(crate::games::EngineKind::Unknown), 12.0, Weight::Regular, Some(inner_w - 24.0)).1.ceil();
             40.0 + h + 8.0
         }).sum();
         intro + 12.0 + rh
     };
-    // Header (62) + chart box (122) + gap (12) + cards_h + bottom padding (16)
-    62.0 + 122.0 + 12.0 + cards_h + 16.0
+    // Header (62) + pm2_h + chart box (122) + gap (12) + cards_h + bottom padding (16)
+    62.0 + pm2_h + 122.0 + 12.0 + cards_h + 16.0
 }
 
 fn radar(ui: &mut Ui, app: &App, r: Rect) {
     ui.card_hero(r);
     let stats = &app.meter.stats;
     let has_live = !stats.strip.is_empty();
-    let median_ms = if stats.ms > 0.0 { stats.ms } else { 0.0 };
+    let median_ms = if stats.median_ms > 0.0 { stats.median_ms } else if stats.ms > 0.0 { stats.ms } else { 0.0 };
     let thr = stutter::spike_threshold(median_ms);
 
     let mut bx = r.right() - 16.0;
@@ -1297,8 +1526,47 @@ fn radar(ui: &mut Ui, app: &App, r: Rect) {
         Weight::Regular,
     );
 
+    // Faixa PresentMon v2 ao vivo (CPUBusy, GPUBusy, DisplayLatency, AnimationError, FG)
+    let mut chart_top = r.y + 62.0;
+    if has_live {
+        let mut px = r.x + 16.0;
+        let max_px = r.right() - 16.0;
+        let mut pills: Vec<(String, Color)> = Vec::new();
+        if let Some(c) = stats.cpu_busy_ms {
+            pills.push((format!("CPU Busy {} ms", fmt_dec1(c)), TEXT2));
+        }
+        if let Some(g) = stats.gpu_busy_ms {
+            pills.push((format!("GPU Busy {} ms", fmt_dec1(g)), TEXT2));
+        }
+        if stats.bottleneck != crate::sys::frames::Bottleneck::Unknown {
+            let col = match stats.bottleneck {
+                crate::sys::frames::Bottleneck::CpuBound | crate::sys::frames::Bottleneck::GpuBound => WARN,
+                crate::sys::frames::Bottleneck::Limited => ACCENT,
+                _ => OK,
+            };
+            pills.push((crate::i18n::tr(stats.bottleneck.label()).into_owned(), col));
+        }
+        if let Some(dl) = stats.display_latency_ms {
+            pills.push((format!("Display Lat {} ms", fmt_dec1(dl)), ACCENT));
+        }
+        if let Some(ae) = stats.anim_error_ms {
+            pills.push((format!("Anim Error {:.2} ms", ae), if ae >= 3.0 { WARN } else { OK }));
+        }
+        if let Some(m) = stats.fg_mult {
+            let sim = stats.fg_sim_fps.unwrap_or(stats.fps / m.max(1) as f32);
+            pills.push((format!("FG {m}x · {sim:.0}→{:.0} FPS", stats.fps), VIOLET));
+        }
+        for (txt, col) in pills {
+            let pw = (measure_raw(&txt, 11.5, Weight::Semibold) + 18.0).max(28.0);
+            if px + pw <= max_px {
+                px += ui.badge_raw(px, chart_top, 24.0, &txt, col) + 6.0;
+            }
+        }
+        chart_top += 36.0;
+    }
+
     // Gráfico de frame time ao vivo
-    let chart_box = rect(r.x + 16.0, r.y + 62.0, r.w - 32.0, 122.0);
+    let chart_box = rect(r.x + 16.0, chart_top, r.w - 32.0, 122.0);
     ui.c.round(chart_box, 10.0, BG);
     ui.c.round_line(chart_box, 10.0, BORDER, 1.0);
     let left_meta = if has_live {
@@ -1373,9 +1641,9 @@ fn radar(ui: &mut Ui, app: &App, r: Rect) {
         ui.banner(rect(r.x + 16.0, y, inner_w, bh), "", intro, ACCENT);
         y += bh + 12.0;
         for (cause, tag, col) in [
+            (Cause::BackgroundCpuThief, "CPU 2º plano", WARN),
             (Cause::ShaderPso, "Shaders / PSO", WARN),
-            (Cause::DwmFallback, "iFlip / DWM", WARN),
-            (Cause::StreamingTraversal, "Disco / VRAM", ACCENT),
+            (Cause::VrrLfcBoundary, "Borda VRR / LFC", ACCENT),
         ] {
             let hint = cause.hint(crate::games::EngineKind::Unknown);
             let hh = measure(hint, 12.0, Weight::Regular, Some(inner_w - 24.0)).1.ceil();
@@ -1556,10 +1824,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         _ => {
             let hl = log_h();
+            let hab = ab_comparator_h(app, w);
             let hr = radar_h(app, w);
-            ui.begin_scroll(scroll_key, view, hl + 14.0 + hr + 12.0);
+            ui.begin_scroll(scroll_key, view, hl + 14.0 + hab + 14.0 + hr + 12.0);
             log(ui, app, rect(x, top, w, hl));
-            radar(ui, app, rect(x, top + hl + 14.0, w, hr));
+            ab_comparator(ui, app, rect(x, top + hl + 14.0, w, hab));
+            radar(ui, app, rect(x, top + hl + 14.0 + hab + 14.0, w, hr));
             ui.end_scroll();
         }
     }
