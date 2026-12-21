@@ -388,9 +388,49 @@
   if (document.documentElement) {
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
+  function collectPageLinks() {
+    const seen = new Set();
+    const out = [];
+    const extRe = /\.(zip|rar|7z|tar|gz|xz|iso|img|exe|msi|apk|pdf|epub|mp4|mkv|webm|mov|mp3|flac|m4a|wav|ogg|torrent|m3u8)(\?|#|$)/i;
+    for (const a of document.querySelectorAll("a[href]")) {
+      const href = (a.href || "").trim();
+      if (!href || seen.has(href)) continue;
+      const isMagnet = /^magnet:\?/i.test(href);
+      const isHttp = /^https?:\/\//i.test(href);
+      if (!isMagnet && (!isHttp || !extRe.test(href))) continue;
+      seen.add(href);
+      let label = (a.textContent || "").trim().replace(/\s+/g, " ");
+      if (!label) {
+        if (isMagnet) {
+          const m = /[?&]dn=([^&]+)/i.exec(href);
+          try {
+            label = m ? decodeURIComponent(m[1].replace(/\+/g, " ")) : "Magnet torrent";
+          } catch {
+            label = "Magnet torrent";
+          }
+        } else {
+          try {
+            label = decodeURIComponent(href.split("?")[0].split("/").pop() || href);
+          } catch {
+            label = href;
+          }
+        }
+      }
+      out.push({
+        url: href,
+        label: label.slice(0, 90),
+        kind: isMagnet ? "MAGNET" : href.toLowerCase().includes(".torrent") ? "TORRENT" : "LINK",
+      });
+      if (out.length >= 100) break;
+    }
+    return out;
+  }
+
   chrome.runtime?.onMessage?.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === "get_page_video_url") {
       sendResponse({ url: resolvePageVideoUrl() });
+    } else if (msg?.type === "collect_page_links") {
+      sendResponse({ links: collectPageLinks() });
     }
   });
 })();

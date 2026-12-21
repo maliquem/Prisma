@@ -9,10 +9,11 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::downloads::http_engine::sanitize_filename;
+use crate::downloads::torrent_meta::is_magnet_uri;
 use crate::downloads::VideoQuality;
 
 pub const DEFAULT_PORT: u16 = 17890;
-const MAX_REQ_BYTES: usize = 64 << 10;
+const MAX_REQ_BYTES: usize = 2 << 20;
 
 #[derive(Deserialize)]
 struct EnqueueBody {
@@ -31,6 +32,12 @@ struct EnqueueBody {
     kind: Option<String>,
     #[serde(default)]
     quality: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EnqueueBatchBody {
+    #[serde(default)]
+    items: Vec<EnqueueBody>,
 }
 
 pub struct Bridge {
@@ -131,7 +138,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<(Str
             let kt = k.trim();
             let vt = v.trim();
             if kt.eq_ignore_ascii_case("content-length") {
-                content_len = vt.parse::<usize>().unwrap_or(0).min(MAX_REQ_BYTES);
+                let parsed = vt.parse::<usize>().ok()?;
+                if parsed > MAX_REQ_BYTES {
+                    return None;
+                }
+                content_len = parsed;
             }
             headers.push((kt.to_string(), vt.to_string()));
         }
@@ -224,6 +235,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
                 "ytdlp": super::media::find_tool("yt-dlp.exe").is_some(),
                 "ffmpeg": super::media::find_tool("ffmpeg.exe").is_some(),
                 "quality": mgr.video_quality().code(),
+                "max_concurrent": mgr.max_concurrent(),
                 "default_dir": mgr.default_dir().to_string_lossy(),
             });
             write_json(&mut stream, "200 OK", cors_origin, &resp.to_string());
@@ -254,29 +266,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
                 write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"JSON inválido"}"#);
                 return;
             };
-            if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
-                write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"URL deve usar http:// ou https://"}"#);
-                return;
-            }
-            let mirrors: Vec<String> = req
-                .mirrors
-                .into_iter()
-                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                .collect();
-            let mut hdrs = Vec::new();
-            if let Some(r) = req.referer.filter(|s| !s.trim().is_empty()) {
-                hdrs.push(("Referer".into(), r));
-            }
-            if let Some(c) = req.cookie.filter(|s| !s.trim().is_empty()) {
-                hdrs.push(("Cookie".into(), c));
-            }
-            if let Some(ua) = req.user_agent.filter(|s| !s.trim().is_empty()) {
-                hdrs.push(("User-Agent".into(), ua));
-            }
-            let filename = req.filename.map(|f| sanitize_filename(&f, "download.bin"));
-            let force_ytdlp = req.kind.as_deref() == Some("page");
-            let quality = req.quality.as_deref().and_then(VideoQuality::from_code);
-            match super::manager().enqueue_ex(req.url, mirrors, hdrs, filename, None, force_ytdlp, quality) {
+            match enqueue_single_req(req) {
                 Ok(id) => {
                     write_json(&mut stream, "202 Accepted", cors_origin, &serde_json::json!({ "ok": true, "id": id }).to_string());
                 }
@@ -285,8 +275,68 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
                 }
             }
         }
+        ("POST", "/enqueue_batch") => {
+            let Ok(batch) = serde_json::from_slice::<EnqueueBatchBody>(&body) else {
+                write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"JSON de lote inválido"}"#);
+                return;
+            };
+            if batch.items.is_empty() {
+                write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"lote vazio"}"#);
+                return;
+            }
+            let mut ids = Vec::new();
+            let mut errors = Vec::new();
+            for item in batch.items.into_iter().take(super::MAX_BATCH_URLS) {
+                match enqueue_single_req(item) {
+                    Ok(id) => ids.push(id),
+                    Err(e) => errors.push(e),
+                }
+            }
+            if ids.is_empty() {
+                let err = errors.first().cloned().unwrap_or_else(|| "nenhuma URL válida no lote".into());
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    cors_origin,
+                    &serde_json::json!({ "ok": false, "error": err, "errors": errors }).to_string(),
+                );
+            } else {
+                write_json(
+                    &mut stream,
+                    "202 Accepted",
+                    cors_origin,
+                    &serde_json::json!({ "ok": true, "count": ids.len(), "ids": ids, "errors": errors }).to_string(),
+                );
+            }
+        }
         _ => write_json(&mut stream, "404 Not Found", cors_origin, r#"{"ok":false,"error":"rota desconhecida"}"#),
     }
+}
+
+fn enqueue_single_req(req: EnqueueBody) -> Result<String, String> {
+    let u = req.url.trim();
+    if !u.starts_with("http://") && !u.starts_with("https://") && !is_magnet_uri(u) {
+        return Err("URL deve usar http://, https:// ou magnet:?".into());
+    }
+    let mirrors: Vec<String> = req
+        .mirrors
+        .into_iter()
+        .filter(|m| m.starts_with("http://") || m.starts_with("https://"))
+        .collect();
+    let mut hdrs = Vec::new();
+    if let Some(r) = req.referer.filter(|s| !s.trim().is_empty()) {
+        hdrs.push(("Referer".into(), r));
+    }
+    if let Some(c) = req.cookie.filter(|s| !s.trim().is_empty()) {
+        hdrs.push(("Cookie".into(), c));
+    }
+    if let Some(ua) = req.user_agent.filter(|s| !s.trim().is_empty()) {
+        hdrs.push(("User-Agent".into(), ua));
+    }
+    let filename = req.filename.map(|f| sanitize_filename(&f, "download.bin"));
+    let force_ytdlp = req.kind.as_deref() == Some("page");
+    let quality = req.quality.as_deref().and_then(VideoQuality::from_code);
+    super::manager().enqueue_ex(u.to_string(), mirrors, hdrs, filename, None, force_ytdlp, quality)
 }
 
 #[cfg(test)]
@@ -332,6 +382,14 @@ mod tests {
         ));
         assert!(ext_origin.starts_with("HTTP/1.1 204"));
         assert!(ext_origin.contains("Access-Control-Allow-Origin: chrome-extension://"));
+
+        // Lote vazio ou só com esquema inválido deve retornar 400.
+        let bad_batch = r#"{"items":[{"url":"file:///C:/a.bin"}]}"#;
+        let resp_bad_batch = send(&format!(
+            "POST /enqueue_batch HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Prisma-Token: segredo_12345678\r\nContent-Length: {}\r\n\r\n{bad_batch}",
+            bad_batch.len()
+        ));
+        assert!(resp_bad_batch.starts_with("HTTP/1.1 400"));
         drop(b);
     }
 }

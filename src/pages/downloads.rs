@@ -12,12 +12,14 @@ use crate::downloads::{
     self,
     http_engine::BenchResult,
     media::{find_tool, tools_dir},
-    BenchSnapshot, FileCategory, Job, JobKind, JobState, ToolInstallSnapshot, VideoQuality,
+    BenchSnapshot, FileCategory, Job, JobKind, JobState, PostQueueAction, ToolInstallSnapshot,
+    VideoQuality,
 };
 use crate::paste::size_text;
 
 const CONNS: [u32; 5] = [1, 4, 8, 12, 16];
 const LIMITS_MB: [u32; 5] = [0, 5, 10, 25, 50];
+const CONCURRENCY: [u32; 5] = [1, 2, 4, 8, 0];
 const FILTERS: [&str; 3] = ["Todos", "Ativos", "Concluídos"];
 const ROW_H: f32 = 82.0;
 
@@ -35,6 +37,9 @@ pub struct Data {
     pub default_dir: PathBuf,
     pub conns: u32,
     pub limit_mb: u32,
+    pub max_concurrent: u32,
+    pub post_action: PostQueueAction,
+    pub speed_hist: Vec<f32>,
     pub quality: VideoQuality,
     pub convert_ts_mp4: bool,
     pub bridge_on: bool,
@@ -61,6 +66,9 @@ impl Data {
         self.default_dir = mgr.default_dir();
         self.conns = mgr.default_conns();
         self.limit_mb = mgr.limit_mb_s();
+        self.max_concurrent = mgr.max_concurrent();
+        self.post_action = mgr.post_queue_action();
+        self.speed_hist = mgr.speed_history();
         self.quality = mgr.video_quality();
         self.convert_ts_mp4 = mgr.convert_ts_to_mp4();
         self.bridge_on = mgr.bridge_running();
@@ -143,13 +151,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let paste_w = 78.0;
     let go_w = 104.0;
     let url_w = (iw - paste_w - go_w - 16.0).max(120.0);
-    ui.search("dl-url", rect(ix, r1_y, url_w, 34.0), &mut app.dl.url, "Cole a URL do arquivo, .m3u8 ou vídeo (YouTube, etc.)…");
+    ui.search("dl-url", rect(ix, r1_y, url_w, 34.0), &mut app.dl.url, "URL, lote [01-12], magnet:? ou caminho .torrent…");
     if ui.button("dl-paste", rect(ix + url_w + 8.0, r1_y, paste_w, 34.0), "Colar", false) {
         if let Some(txt) = crate::capture::clipboard_text(app.hub) {
             app.dl.url = txt.trim().to_string();
         }
     }
-    let can_go = app.dl.url.trim().starts_with("http://") || app.dl.url.trim().starts_with("https://");
+    let can_go = downloads::has_enqueueable_input(&app.dl.url);
     if ui.button_prism("dl-go", rect(ix + url_w + paste_w + 16.0, r1_y, go_w, 34.0), "Baixar", can_go && !app.dl.test) {
         let mirrors: Vec<String> = app
             .dl
@@ -159,11 +167,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
             .map(str::to_string)
             .collect();
-        match downloads::manager().enqueue(app.dl.url.trim().to_string(), mirrors, None) {
-            Ok(_) => {
+        match downloads::manager().enqueue_batch(&app.dl.url, mirrors, None) {
+            Ok(ids) => {
                 app.dl.url.clear();
                 app.dl.mirrors.clear();
-                app.dl.notice = None;
+                app.dl.notice = if ids.len() > 1 {
+                    Some((true, format!("{} downloads adicionados à fila.", ids.len())))
+                } else {
+                    None
+                };
                 app.dl.refresh(true);
             }
             Err(e) => app.dl.notice = Some((false, e)),
@@ -171,11 +183,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     r1_y += 42.0;
-    let conn_w = 122.0;
-    let lim_w = 126.0;
-    let qual_w = 132.0;
-    let mir_w = (iw - conn_w - lim_w - qual_w - 24.0).max(100.0);
-    ui.search("dl-mirrors", rect(ix, r1_y, mir_w, 32.0), &mut app.dl.mirrors, "Mirrors opcionais (URLs extras separadas por espaço)");
+    let conn_w = 108.0;
+    let lim_w = 106.0;
+    let qual_w = 118.0;
+    let conc_w = 108.0;
+    let mir_w = (iw - conn_w - lim_w - qual_w - conc_w - 32.0).max(90.0);
+    ui.search("dl-mirrors", rect(ix, r1_y, mir_w, 32.0), &mut app.dl.mirrors, "Mirrors extras (opcional)");
 
     let conn_opts: Vec<String> = CONNS.iter().map(|c| crate::i18n::tr(&format!("{c} conexões")).into_owned()).collect();
     let mut conn_sel = CONNS.iter().position(|&c| c == app.dl.conns).unwrap_or(2);
@@ -207,10 +220,36 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.dl.refresh(true);
     }
 
+    let conc_opts: Vec<String> = CONCURRENCY
+        .iter()
+        .map(|&n| {
+            if n == 0 {
+                crate::i18n::tr("Ilimitado").into_owned()
+            } else {
+                format!("Fila: {n}")
+            }
+        })
+        .collect();
+    let mut conc_sel = CONCURRENCY.iter().position(|&n| n == app.dl.max_concurrent).unwrap_or(2);
+    if ui.select("dl-conc", rect(ix + mir_w + conn_w + lim_w + qual_w + 32.0, r1_y, conc_w, 32.0), &conc_opts, &mut conc_sel) && !app.dl.test {
+        downloads::manager().set_max_concurrent(CONCURRENCY[conc_sel]);
+        app.dl.refresh(true);
+    }
+
     r1_y += 40.0;
-    let pick_w = 122.0;
+    let pick_w = 118.0;
+    let post_w = 166.0;
     let dir_txt = crate::i18n::tr(&format!("Salvar em: {}", app.dl.default_dir.display())).into_owned();
-    ui.c.text_fit_raw(rect(ix, r1_y, (iw - pick_w - 10.0).max(80.0), 28.0), &dir_txt, 12.5, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_fit_raw(rect(ix, r1_y, (iw - pick_w - post_w - 18.0).max(80.0), 28.0), &dir_txt, 12.5, TEXT2, Align::Left, Weight::Regular);
+    let post_opts: Vec<String> = PostQueueAction::ALL
+        .iter()
+        .map(|a| format!("Ao concluir fila: {}", crate::i18n::tr(a.label())))
+        .collect();
+    let mut post_sel = PostQueueAction::ALL.iter().position(|&a| a == app.dl.post_action).unwrap_or(0);
+    if ui.select("dl-post-act", rect(ix + iw - pick_w - post_w - 8.0, r1_y, post_w, 28.0), &post_opts, &mut post_sel) && !app.dl.test {
+        downloads::manager().set_post_queue_action(PostQueueAction::ALL[post_sel]);
+        app.dl.refresh(true);
+    }
     if ui.button("dl-dir", rect(ix + iw - pick_w, r1_y, pick_w, 28.0), "Trocar pasta…", false) && !app.dl.test {
         unsafe {
             let _ = PostMessageW(Some(app.hub), crate::app::WM_PICK_DOWNLOADS, WPARAM(0), LPARAM(0));
@@ -346,9 +385,21 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         px += cw + 8.0;
     }
     let total_bps: u64 = app.dl.snap.iter().filter(|j| j.state == JobState::Downloading).map(|j| j.speed_bps as u64).sum();
+    let has_spark = app.dl.speed_hist.len() >= 2 && app.dl.speed_hist.iter().any(|&v| v > 0.0);
+    let spark_w = if has_spark { 116.0 } else { 0.0 };
+    if has_spark && (x + w - px) >= spark_w + 16.0 {
+        let sr = rect(x + w - spark_w, y + 1.0, spark_w, 26.0);
+        ui.c.round(sr, 6.0, CARD2);
+        ui.c.round_line(sr, 6.0, BORDER, 1.0);
+        let peak = app.dl.speed_hist.iter().copied().fold(1.0f32, f32::max);
+        let norm: Vec<f32> = app.dl.speed_hist.iter().map(|&v| (v / peak * 100.0).clamp(0.0, 100.0)).collect();
+        ui.c.sparkline(rect(sr.x + 4.0, sr.y + 3.0, sr.w - 8.0, sr.h - 6.0), &norm, ACCENT, 1.8);
+    }
     if total_bps > 0 {
         let spd_s = crate::i18n::tr(&format!("Velocidade total: {}", fmt_rate(total_bps))).into_owned();
-        ui.c.text_fit_raw(rect(px + 8.0, y, (x + w - px - 8.0).max(80.0), 28.0), &spd_s, 13.0, ACCENT, Align::Right, Weight::Semibold);
+        let right_reserve = if has_spark { spark_w + 10.0 } else { 0.0 };
+        let avail_w = (x + w - right_reserve - px - 8.0).max(80.0);
+        ui.c.text_fit_raw(rect(px + 8.0, y, avail_w, 28.0), &spd_s, 13.0, ACCENT, Align::Right, Weight::Semibold);
     }
 
     y += 34.0;
@@ -436,13 +487,16 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
         format!("{} ×{}", job.kind.label(), job.active_conns)
     } else if job.kind == JobKind::Http && job.range_ok {
         format!("{} ×{}", job.kind.label(), job.connections)
+    } else if job.kind == JobKind::Torrent && (job.seeds > 0 || job.peers > 0) {
+        format!("{} · S:{} P:{}", job.kind.label(), job.seeds, job.peers)
     } else if job.video_quality != VideoQuality::Best && matches!(job.kind, JobKind::YtDlp | JobKind::Hls) {
         format!("{} · {}", job.kind.label(), crate::i18n::tr(job.video_quality.label()))
     } else {
         job.kind.label().to_string()
     };
     let kw = (measure_raw(&kind_txt, 11.5, Weight::Semibold) + 18.0).max(46.0);
-    ui.badge(ix, r.y + 10.0, 20.0, &kind_txt, ACCENT);
+    let kind_col = if job.kind == JobKind::Torrent { OK } else { ACCENT };
+    ui.badge(ix, r.y + 10.0, 20.0, &kind_txt, kind_col);
 
     let state_col = match job.state {
         JobState::Done => OK,
@@ -471,7 +525,11 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
     let meta = if let Some(ref e) = job.error {
         e.clone()
     } else if job.state == JobState::Done {
-        crate::i18n::tr(&format!("{} · concluído", size_text(job.total_bytes.max(job.done_bytes)))).into_owned()
+        let mut s = crate::i18n::tr(&format!("{} · concluído", size_text(job.total_bytes.max(job.done_bytes)))).into_owned();
+        if job.sha256_verified {
+            s.push_str(" · SHA-256 ✓");
+        }
+        s
     } else {
         let mut s = if job.total_bytes > 0 {
             format!("{} / {} ({:.0}%)", size_text(job.done_bytes), size_text(job.total_bytes), frac * 100.0)
@@ -480,6 +538,9 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
         };
         if job.speed_bps >= 1.0 {
             s.push_str(&format!(" · {}", fmt_rate(job.speed_bps as u64)));
+        }
+        if job.kind == JobKind::Torrent && job.upspeed_bps >= 1.0 {
+            s.push_str(&format!(" · ↑{}", fmt_rate(job.upspeed_bps as u64)));
         }
         if let Some(eta) = job.eta_secs {
             s.push_str(&format!(" · {}s", eta));
@@ -515,7 +576,9 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
             app.dl.refresh(true);
         }
     } else if job.state == JobState::Done {
-        let has_file = app.dl.test || job.final_path.is_file();
+        let has_file = app.dl.test
+            || job.final_path.is_file()
+            || (job.kind == JobKind::Torrent && job.final_path.exists());
         if ui.button_ex(&format!("dl-file-{}", job.id), rect(rx - del_w - folder_w - act_w - 12.0, by, act_w, 30.0), "Abrir", true, has_file && !app.dl.test) {
             let _ = crate::sys::quick::open_as_user(&job.final_path.to_string_lossy());
         }
@@ -606,11 +669,18 @@ pub fn test_fill(d: &mut Data, target: &str) {
     d.default_dir = PathBuf::from(r"C:\Users\raissa\Downloads\Prisma Downloads");
     d.conns = 8;
     d.limit_mb = 0;
+    d.max_concurrent = 4;
+    d.post_action = PostQueueAction::Notify;
+    d.speed_hist = vec![
+        12_000_000.0, 18_500_000.0, 26_000_000.0, 31_200_000.0, 38_400_000.0, 41_100_000.0,
+        36_800_000.0, 42_500_000.0, 45_000_000.0, 43_200_000.0,
+    ];
     d.quality = VideoQuality::P1080;
     d.convert_ts_mp4 = true;
     d.bridge_on = true;
     if target == "downloads" || d.test_notif {
         d.snap.clear();
+        d.speed_hist.clear();
         d.bench = BenchSnapshot::default();
         return;
     }
@@ -653,8 +723,48 @@ pub fn test_fill(d: &mut Data, target: &str) {
             video_quality: VideoQuality::Best,
             category: Some(FileCategory::Other),
             use_category_dir: true,
+            expected_sha256: None,
+            sha256_verified: false,
+            torrent_hash: None,
+            torrent_files: vec![],
+            upspeed_bps: 0.0,
+            seeds: 0,
+            peers: 0,
             error: None,
             created_at: 1,
+        },
+        Job {
+            id: "t_tor".into(),
+            url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=ArchLinux.iso".into(),
+            mirrors: vec![],
+            headers: vec![],
+            filename: "archlinux-2026.12-x86_64.iso".into(),
+            dest_dir: d.default_dir.clone(),
+            part_path: PathBuf::new(),
+            final_path: d.default_dir.join("archlinux-2026.12-x86_64.iso"),
+            kind: JobKind::Torrent,
+            state: JobState::Downloading,
+            total_bytes: 1_100_000_000,
+            done_bytes: 640_000_000,
+            speed_bps: 6_800_000.0,
+            eta_secs: Some(67),
+            connections: 8,
+            active_conns: 0,
+            range_ok: false,
+            block_size: 1 << 20,
+            done_blocks: vec![],
+            video_quality: VideoQuality::Best,
+            category: Some(FileCategory::Other),
+            use_category_dir: true,
+            expected_sha256: None,
+            sha256_verified: false,
+            torrent_hash: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            torrent_files: vec![],
+            upspeed_bps: 420_000.0,
+            seeds: 84,
+            peers: 12,
+            error: None,
+            created_at: 2,
         },
         Job {
             id: "t2".into(),
@@ -679,8 +789,15 @@ pub fn test_fill(d: &mut Data, target: &str) {
             video_quality: VideoQuality::P1080,
             category: Some(FileCategory::Videos),
             use_category_dir: true,
+            expected_sha256: None,
+            sha256_verified: false,
+            torrent_hash: None,
+            torrent_files: vec![],
+            upspeed_bps: 0.0,
+            seeds: 0,
+            peers: 0,
             error: None,
-            created_at: 2,
+            created_at: 3,
         },
         Job {
             id: "t3".into(),
@@ -705,8 +822,15 @@ pub fn test_fill(d: &mut Data, target: &str) {
             video_quality: VideoQuality::P720,
             category: Some(FileCategory::Videos),
             use_category_dir: true,
+            expected_sha256: None,
+            sha256_verified: false,
+            torrent_hash: None,
+            torrent_files: vec![],
+            upspeed_bps: 0.0,
+            seeds: 0,
+            peers: 0,
             error: None,
-            created_at: 3,
+            created_at: 4,
         },
         Job {
             id: "t4".into(),
@@ -731,8 +855,15 @@ pub fn test_fill(d: &mut Data, target: &str) {
             video_quality: VideoQuality::Best,
             category: Some(FileCategory::Documents),
             use_category_dir: true,
+            expected_sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()),
+            sha256_verified: true,
+            torrent_hash: None,
+            torrent_files: vec![],
+            upspeed_bps: 0.0,
+            seeds: 0,
+            peers: 0,
             error: None,
-            created_at: 4,
+            created_at: 5,
         },
     ];
     let _ = tools_dir();

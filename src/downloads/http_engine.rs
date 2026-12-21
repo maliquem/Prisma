@@ -2,18 +2,24 @@
 //! Faz probe (`HEAD` + fallback `Range: bytes=0-0`), fila work-stealing de blocos,
 //! retomada por bitmask e benchmark comparando 1× vs N× conexões.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::GetLastError;
+use windows::Win32::Foundation::{GetLastError, HANDLE};
 use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::Storage::FileSystem::WriteFile;
+use windows::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 
 use crate::backup::http::{dec, RateLimiter};
 
@@ -22,8 +28,9 @@ const MAX_REDIRECTS: usize = 8;
 const RETRY_PER_BLOCK: usize = 5;
 const READ_CHUNK: usize = 256 << 10;
 const WRITE_BUF_CAP: usize = 1 << 20;
-const WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL: u32 = 134;
-const WINHTTP_PROTOCOL_FLAG_HTTP2: u32 = 0x1;
+const STAGE_BUF_CAP: usize = 512 << 10;
+const MIN_SPLIT_REMAINING: u64 = 2 << 20;
+const SPLIT_ALIGN: u64 = 64 << 10;
 
 struct Handle(*mut c_void);
 
@@ -202,6 +209,7 @@ pub struct ProbeInfo {
     pub range_ok: bool,
     pub content_type: String,
     pub filename: String,
+    pub expected_sha256: Option<String>,
 }
 
 pub struct Session {
@@ -313,22 +321,47 @@ fn query_headers(req: *mut c_void) -> Result<RespHeaders, String> {
     }
 }
 
-fn open_request(
-    session: &Session,
-    verb: &str,
-    url: &str,
-    headers: &str,
-    follow_redirects: bool,
-) -> Result<(Handle, Handle, Handle, RespHeaders), String> {
-    let p = parse_url(url)?;
-    unsafe {
-        let conn = Handle(WinHttpConnect(session.h.0, &HSTRING::from(p.host.as_str()), p.port, 0));
+/// Pool de conexões `WinHttpConnect` por thread worker, indexado por `(host_lower, port)`.
+/// Mantém TLS 1.3 / HTTP/2 quentes entre blocos consecutivos sem reabrir `WinHttpConnect`.
+#[derive(Default)]
+struct ConnPool {
+    map: HashMap<(String, u16), Handle>,
+}
+
+impl ConnPool {
+    fn get_or_connect(&mut self, session: &Session, host: &str, port: u16) -> Result<*mut c_void, String> {
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some(h) = self.map.get(&key) {
+            return Ok(h.0);
+        }
+        if self.map.len() >= 16 {
+            self.map.clear();
+        }
+        let conn = unsafe { Handle(WinHttpConnect(session.h.0, &HSTRING::from(host), port, 0)) };
         if conn.0.is_null() {
             return Err(win_err("connect"));
         }
+        let raw = conn.0;
+        self.map.insert(key, conn);
+        Ok(raw)
+    }
+
+    fn evict(&mut self, host: &str, port: u16) {
+        self.map.remove(&(host.to_ascii_lowercase(), port));
+    }
+}
+
+fn open_request_with_conn(
+    conn: *mut c_void,
+    verb: &str,
+    p: &ParsedUrl,
+    headers: &str,
+    follow_redirects: bool,
+) -> Result<(Handle, RespHeaders), String> {
+    unsafe {
         let flags = if p.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let req = Handle(WinHttpOpenRequest(
-            conn.0,
+            conn,
             &HSTRING::from(verb),
             &HSTRING::from(p.path.as_str()),
             PCWSTR::null(),
@@ -355,8 +388,70 @@ fn open_request(
         WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(|_| win_err("send"))?;
         WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(|_| win_err("receive"))?;
         let hdrs = query_headers(req.0)?;
-        Ok((req, conn, Handle(std::ptr::null_mut()), hdrs))
+        Ok((req, hdrs))
     }
+}
+
+fn open_request(
+    session: &Session,
+    verb: &str,
+    url: &str,
+    headers: &str,
+    follow_redirects: bool,
+) -> Result<(Handle, Handle, Handle, RespHeaders), String> {
+    let p = parse_url(url)?;
+    let conn = unsafe { Handle(WinHttpConnect(session.h.0, &HSTRING::from(p.host.as_str()), p.port, 0)) };
+    if conn.0.is_null() {
+        return Err(win_err("connect"));
+    }
+    let (req, hdrs) = open_request_with_conn(conn.0, verb, &p, headers, follow_redirects)?;
+    Ok((req, conn, Handle(std::ptr::null_mut()), hdrs))
+}
+
+fn send_follow_pooled(
+    session: &Session,
+    pool: &mut ConnPool,
+    verb: &str,
+    url: &str,
+    extra: &[(String, String)],
+    range: Option<RangeSpec>,
+) -> Result<(String, Handle, RespHeaders), String> {
+    let origin_host = parse_url(url).map(|p| p.host.to_ascii_lowercase()).unwrap_or_default();
+    let mut cur = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let p = parse_url(&cur)?;
+        let same_host = p.host.eq_ignore_ascii_case(&origin_host);
+        let filtered: Vec<(String, String)>;
+        let hdrs_slice = if same_host {
+            extra
+        } else {
+            filtered = extra
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("authorization"))
+                .cloned()
+                .collect();
+            &filtered
+        };
+        let hdrs_str = format_headers(hdrs_slice, range);
+        let conn = pool.get_or_connect(session, &p.host, p.port)?;
+        let (req, hdrs) = match open_request_with_conn(conn, verb, &p, &hdrs_str, false) {
+            Ok(v) => v,
+            Err(e) => {
+                // Evita reutilizar conexão stale após erro de transporte.
+                pool.evict(&p.host, p.port);
+                return Err(e);
+            }
+        };
+        if matches!(hdrs.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = hdrs.get("location") {
+                drop(req);
+                cur = resolve_url(&cur, loc)?;
+                continue;
+            }
+        }
+        return Ok((cur, req, hdrs));
+    }
+    Err("muitos redirecionamentos".into())
 }
 
 /// Faz uma requisição seguindo redirecionamentos manualmente para registrar a URL final.
@@ -408,13 +503,111 @@ fn parse_content_range_total(val: &str) -> Option<u64> {
     t.parse::<u64>().ok()
 }
 
+fn decode_base64_32(input: &str) -> Option<[u8; 32]> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(36);
+    for chunk in clean.chunks_exact(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else if pad > 0 {
+                return None;
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' | b'-' => 62,
+                    b'/' | b'_' => 63,
+                    _ => return None,
+                };
+            }
+        }
+        if pad > 2 {
+            return None;
+        }
+        let n = ((vals[0] as u32) << 18)
+            | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6)
+            | (vals[3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if pad == 0 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    if out.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&out);
+        Some(arr)
+    } else {
+        None
+    }
+}
+
+fn hex_64_lower(s: &str) -> Option<String> {
+    let t = s.trim().trim_matches('"');
+    if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(t.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Extrai SHA-256 esperado de cabeçalhos RFC 3230 (`Digest: sha-256=...`), RFC 9530 (`Repr-Digest`)
+/// ou `X-Checksum-Sha256` / `X-Sha256`.
+pub fn extract_sha256_from_headers(hdrs: &RespHeaders) -> Option<String> {
+    for name in ["x-checksum-sha256", "x-sha256"] {
+        if let Some(v) = hdrs.get(name) {
+            if let Some(h) = hex_64_lower(v) {
+                return Some(h);
+            }
+        }
+    }
+    for hdr_name in ["digest", "repr-digest"] {
+        if let Some(raw) = hdrs.get(hdr_name) {
+            for item in raw.split(',') {
+                if let Some((alg, val)) = item.trim().split_once('=') {
+                    let alg_l = alg.trim().to_ascii_lowercase();
+                    if alg_l == "sha-256" || alg_l == "sha256" {
+                        let v = val.trim().trim_matches(':').trim_matches('"');
+                        if let Some(h) = hex_64_lower(v) {
+                            return Some(h);
+                        }
+                        if let Some(bytes) = decode_base64_32(v) {
+                            let mut hex = String::with_capacity(64);
+                            for b in bytes {
+                                hex.push_str(&format!("{b:02x}"));
+                            }
+                            return Some(hex);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn probe_info_from_headers(final_url: String, hdrs: &RespHeaders, total_bytes: u64, range_ok: bool) -> ProbeInfo {
     let ct = hdrs.get("content-type").unwrap_or("").to_string();
     let filename = hdrs
         .get("content-disposition")
         .and_then(filename_from_disposition)
         .unwrap_or_else(|| filename_from_url(&final_url));
-    ProbeInfo { final_url, total_bytes, range_ok, content_type: ct, filename }
+    let expected_sha256 = extract_sha256_from_headers(hdrs);
+    ProbeInfo { final_url, total_bytes, range_ok, content_type: ct, filename, expected_sha256 }
 }
 
 /// Descobre tamanho, suporte a `Range`, URL final (pós-redirect), MIME e nome sugerido.
@@ -553,10 +746,303 @@ impl BlockErr {
     }
 }
 
+/// Grava `data` exatamente no deslocamento `offset` de `file` via `WriteFile` posicional (`OVERLAPPED`)
+/// sem alterar nem disputar o cursor compartilhado (`Seek`) do handle do sistema operacional.
+pub fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+    let h = HANDLE(file.as_raw_handle());
+    while !data.is_empty() {
+        let chunk_len = data.len().min(u32::MAX as usize);
+        let mut ov = OVERLAPPED {
+            Anonymous: OVERLAPPED_0 {
+                Anonymous: OVERLAPPED_0_0 {
+                    Offset: (offset & 0xFFFF_FFFF) as u32,
+                    OffsetHigh: (offset >> 32) as u32,
+                },
+            },
+            ..Default::default()
+        };
+        let mut wrote = 0u32;
+        unsafe { WriteFile(h, Some(&data[..chunk_len]), Some(&mut wrote), Some(&mut ov)) }
+            .map_err(|e| std::io::Error::other(format!("WriteFile @{offset}: {e}")))?;
+        if wrote == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "WriteFile gravou 0 bytes",
+            ));
+        }
+        let n = wrote as usize;
+        offset += n as u64;
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+/// Buffer local por worker (512 KiB) que descarrega sobre um único `File` compartilhado usando `write_all_at`.
+struct StagedWriter<'a> {
+    file: &'a File,
+    buf: Vec<u8>,
+    base_offset: u64,
+    cap: usize,
+}
+
+impl<'a> StagedWriter<'a> {
+    fn new(file: &'a File, cap: usize) -> Self {
+        Self {
+            file,
+            buf: Vec::with_capacity(cap),
+            base_offset: 0,
+            cap,
+        }
+    }
+
+    fn reset(&mut self, offset: u64) {
+        self.buf.clear();
+        self.base_offset = offset;
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.buf.len() + data.len() > self.cap && !self.buf.is_empty() {
+            self.flush()?;
+        }
+        if data.len() >= self.cap && self.buf.is_empty() {
+            write_all_at(self.file, self.base_offset, data)?;
+            self.base_offset += data.len() as u64;
+            return Ok(());
+        }
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= self.cap {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        write_all_at(self.file, self.base_offset, &self.buf)?;
+        self.base_offset += self.buf.len() as u64;
+        self.buf.clear();
+        Ok(())
+    }
+}
+
+/// Pontuação EWMA por mirror com quarentena automática para mirrors lentos/quebrados.
+#[derive(Clone, Debug)]
+struct MirrorEntry {
+    ewma_bps: f64,
+    consec_fails: u32,
+    quarantine_until: Option<Instant>,
+    in_flight: u32,
+}
+
+pub(crate) struct MirrorSelector {
+    entries: Vec<MirrorEntry>,
+}
+
+impl MirrorSelector {
+    pub(crate) fn new(count: usize) -> Self {
+        let entries = (0..count.max(1))
+            .map(|_| MirrorEntry {
+                ewma_bps: 0.0,
+                consec_fails: 0,
+                quarantine_until: None,
+                in_flight: 0,
+            })
+            .collect();
+        Self { entries }
+    }
+
+    pub(crate) fn pick(&mut self, worker_idx: usize, attempt: usize) -> usize {
+        let n = self.entries.len();
+        if n <= 1 {
+            self.entries[0].in_flight += 1;
+            return 0;
+        }
+        let now = Instant::now();
+        let healthy: Vec<usize> = (0..n)
+            .filter(|&i| self.entries[i].quarantine_until.is_none_or(|t| now >= t))
+            .collect();
+        let chosen = if healthy.is_empty() {
+            // Todos em quarentena: escolhe o que expira mais cedo.
+            (0..n)
+                .min_by_key(|&i| self.entries[i].quarantine_until.unwrap_or(now))
+                .unwrap_or(0)
+        } else if let Some(&unmeasured) = healthy
+            .iter()
+            .cycle()
+            .skip((worker_idx + attempt) % healthy.len())
+            .take(healthy.len())
+            .find(|&&i| self.entries[i].ewma_bps <= 0.0 && self.entries[i].in_flight == 0)
+        {
+            unmeasured
+        } else {
+            // Prioriza maior vazão marginal estimada: ewma_bps / (1 + in_flight).
+            let mut best_i = healthy[(worker_idx + attempt) % healthy.len()];
+            let mut best_score = -1.0f64;
+            for offset in 0..healthy.len() {
+                let i = healthy[(worker_idx + attempt + offset) % healthy.len()];
+                let e = &self.entries[i];
+                let base_bps = if e.ewma_bps > 0.0 { e.ewma_bps } else { 1_000_000.0 };
+                let score = base_bps / (1.0 + e.in_flight as f64);
+                if score > best_score {
+                    best_score = score;
+                    best_i = i;
+                }
+            }
+            best_i
+        };
+        self.entries[chosen].in_flight += 1;
+        chosen
+    }
+
+    pub(crate) fn record_success(&mut self, idx: usize, bytes: u64, elapsed: Duration) {
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.in_flight = e.in_flight.saturating_sub(1);
+            e.consec_fails = 0;
+            e.quarantine_until = None;
+            if bytes > 0 {
+                let bps = bytes as f64 / elapsed.as_secs_f64().max(0.005);
+                e.ewma_bps = if e.ewma_bps <= 0.0 {
+                    bps
+                } else {
+                    0.35 * bps + 0.65 * e.ewma_bps
+                };
+            }
+        }
+    }
+
+    pub(crate) fn record_failure(&mut self, idx: usize, is_throttle: bool) {
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.in_flight = e.in_flight.saturating_sub(1);
+            e.consec_fails = e.consec_fails.saturating_add(1);
+            e.ewma_bps *= 0.5;
+            if is_throttle || e.consec_fails >= 2 {
+                let shift = e.consec_fails.saturating_sub(2).min(4);
+                let secs = (2u64 << shift).min(30);
+                e.quarantine_until = Some(Instant::now() + Duration::from_secs(secs));
+            }
+        }
+    }
+
+    pub(crate) fn release_cancelled(&mut self, idx: usize) {
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.in_flight = e.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpanWork {
+    block_idx: usize,
+    start: u64,
+    end: u64,
+    attempt: u8,
+}
+
+/// Estado por worker ativo para Dynamic In-Flight Block Splitting (Tail Work-Stealing).
+/// Hierarquia estrita de locks: `WorkQueue` sempre antes de `ActiveSlot::split_mu`.
+struct ActiveSlot {
+    split_mu: Mutex<()>,
+    active: AtomicBool,
+    block_idx: AtomicUsize,
+    mirror_idx: AtomicUsize,
+    cur_pos: AtomicU64,
+    limit_end: AtomicU64,
+}
+
+impl ActiveSlot {
+    fn new() -> Self {
+        Self {
+            split_mu: Mutex::new(()),
+            active: AtomicBool::new(false),
+            block_idx: AtomicUsize::new(0),
+            mirror_idx: AtomicUsize::new(0),
+            cur_pos: AtomicU64::new(0),
+            limit_end: AtomicU64::new(0),
+        }
+    }
+
+    fn activate(&self, span: SpanWork, mirror_idx: usize) {
+        let _g = self.split_mu.lock().unwrap();
+        self.block_idx.store(span.block_idx, Relaxed);
+        self.mirror_idx.store(mirror_idx, Relaxed);
+        self.cur_pos.store(span.start, Relaxed);
+        self.limit_end.store(span.end, Release);
+        self.active.store(true, Release);
+    }
+
+    fn deactivate(&self) -> u64 {
+        let _g = self.split_mu.lock().unwrap();
+        self.active.store(false, Release);
+        self.limit_end.load(Acquire)
+    }
+}
+
+fn try_steal_span(slots: &[ActiveSlot], my_idx: usize) -> Option<(SpanWork, usize)> {
+    let mut best_slot: Option<(usize, u64)> = None;
+    for (i, slot) in slots.iter().enumerate() {
+        if i == my_idx || !slot.active.load(Acquire) {
+            continue;
+        }
+        let cur = slot.cur_pos.load(Acquire);
+        let end = slot.limit_end.load(Acquire);
+        if end >= cur {
+            let rem = end - cur + 1;
+            if rem >= MIN_SPLIT_REMAINING {
+                if best_slot.is_none_or(|(_, best_rem)| rem > best_rem) {
+                    best_slot = Some((i, rem));
+                }
+            }
+        }
+    }
+    let (target_idx, _) = best_slot?;
+    let slot = &slots[target_idx];
+    let _g = slot.split_mu.lock().unwrap();
+    if !slot.active.load(Acquire) {
+        return None;
+    }
+    let cur = slot.cur_pos.load(Acquire);
+    let end = slot.limit_end.load(Acquire);
+    if end < cur || end - cur + 1 < MIN_SPLIT_REMAINING {
+        return None;
+    }
+    let mut mid = ((cur + end + 1) / 2) & !(SPLIT_ALIGN - 1);
+    if mid <= cur {
+        mid = (cur + 1 + (SPLIT_ALIGN - 1)) & !(SPLIT_ALIGN - 1);
+    }
+    if mid <= cur || mid > end {
+        return None;
+    }
+    if slot
+        .limit_end
+        .compare_exchange(end, mid - 1, AcqRel, Acquire)
+        .is_ok()
+    {
+        let block_idx = slot.block_idx.load(Relaxed);
+        let victim_mirror = slot.mirror_idx.load(Relaxed);
+        Some((
+            SpanWork {
+                block_idx,
+                start: mid,
+                end,
+                attempt: 0,
+            },
+            victim_mirror,
+        ))
+    } else {
+        None
+    }
+}
+
 struct WorkQueue {
-    pending: VecDeque<usize>,
-    retries: Vec<u8>,
+    pending: VecDeque<SpanWork>,
+    block_remaining: Vec<u64>,
     completed_mask: Vec<u64>,
+    mirrors: MirrorSelector,
     allowed_workers: usize,
     active_workers: usize,
     in_flight: usize,
@@ -579,9 +1065,9 @@ fn sleep_cancel(ms: u64, cancel: &AtomicBool) -> bool {
     !cancel.load(Relaxed)
 }
 
-/// Executa o download multi-conexão + multi-mirror em `part_path`.
-/// Se `range_ok == false` ou `total_bytes == 0`, cai automaticamente para 1 conexão sequencial.
-/// Se o host limitar concorrência (HTTP 503/429), reduz workers automaticamente com backoff.
+/// Executa o download multi-conexão + multi-mirror em `part_path` com pool `WinHttpConnect` por worker,
+/// escrita posicional `OVERLAPPED` sobre um único handle compartilhado, pontuação EWMA de mirrors
+/// e Dynamic In-Flight Block Splitting (Tail Work-Stealing).
 pub fn download_to_part(
     session: &Arc<Session>,
     urls: &[String],
@@ -609,6 +1095,7 @@ pub fn download_to_part(
     let mut completed_mask = initial_mask.to_vec();
     completed_mask.resize(bitmask_words(total_blocks), 0);
     let mut pending = VecDeque::new();
+    let mut block_remaining = vec![0u64; total_blocks];
     let mut already = 0u64;
     for idx in 0..total_blocks {
         let start = idx as u64 * block_size;
@@ -617,34 +1104,46 @@ pub fn download_to_part(
         if is_block_done(&completed_mask, idx) {
             already += len;
         } else {
-            pending.push_back(idx);
+            block_remaining[idx] = len;
+            pending.push_back(SpanWork {
+                block_idx: idx,
+                start,
+                end,
+                attempt: 0,
+            });
         }
     }
     let initial_done = count_done_blocks(&completed_mask);
     hooks.done_bytes.store(already, Relaxed);
 
-    {
-        let f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(part_path)
-            .map_err(|e| format!("abrir arquivo temporário: {e}"))?;
-        let cur_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if cur_len != total_bytes {
-            f.set_len(total_bytes).map_err(|e| format!("reservar espaço: {e}"))?;
-        }
+    // Único handle de arquivo compartilhado para todos os workers (gravações posicionais OVERLAPPED).
+    let shared_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(part_path)
+        .map_err(|e| format!("abrir arquivo temporário: {e}"))?;
+    let cur_len = shared_file.metadata().map(|m| m.len()).unwrap_or(0);
+    if cur_len != total_bytes {
+        shared_file
+            .set_len(total_bytes)
+            .map_err(|e| format!("reservar espaço: {e}"))?;
     }
 
     if pending.is_empty() {
         return Ok(());
     }
 
-    let workers = (conns.clamp(1, MAX_CONNS) as usize).min(pending.len());
+    // Permite manter workers ociosos disponíveis para roubo dinâmico de cauda se o arquivo tiver >= 2 MiB.
+    let splittable_cap = (total_bytes / MIN_SPLIT_REMAINING).max(1) as usize;
+    let max_useful_workers = pending.len().max(splittable_cap);
+    let workers = (conns.clamp(1, MAX_CONNS) as usize).min(max_useful_workers);
+    let slots: Vec<ActiveSlot> = (0..workers).map(|_| ActiveSlot::new()).collect();
     let queue = Mutex::new(WorkQueue {
         pending,
-        retries: vec![0; total_blocks],
+        block_remaining,
         completed_mask,
+        mirrors: MirrorSelector::new(urls.len()),
         allowed_workers: workers,
         active_workers: workers,
         in_flight: 0,
@@ -659,23 +1158,14 @@ pub fn download_to_part(
         for w_idx in 0..workers {
             let session = Arc::clone(session);
             let queue = &queue;
+            let slots = &slots;
+            let shared_file = &shared_file;
             let urls = urls;
             let headers = headers;
             handles.push(scope.spawn(move || {
                 hooks.active_conns.fetch_add(1, Relaxed);
-                let file = match OpenOptions::new().write(true).open(part_path) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let mut q = queue.lock().unwrap();
-                        if q.fatal.is_none() {
-                            q.fatal = Some(format!("abrir escrita: {e}"));
-                        }
-                        q.active_workers = q.active_workers.saturating_sub(1);
-                        hooks.active_conns.fetch_sub(1, Relaxed);
-                        return;
-                    }
-                };
-                let mut writer = BufWriter::with_capacity(WRITE_BUF_CAP, file);
+                let mut pool = ConnPool::default();
+                let mut writer = StagedWriter::new(shared_file, STAGE_BUF_CAP);
                 let mut buf = vec![0u8; READ_CHUNK];
                 loop {
                     if hooks.cancel.load(Relaxed) {
@@ -684,7 +1174,7 @@ pub fn download_to_part(
                         break;
                     }
                     enum Next {
-                        Work(usize, usize),
+                        Work(SpanWork, usize),
                         Wait,
                         Exit,
                     }
@@ -693,51 +1183,88 @@ pub fn download_to_part(
                         if q.fatal.is_some() || (q.active_workers > q.allowed_workers && q.active_workers > 1) {
                             q.active_workers = q.active_workers.saturating_sub(1);
                             Next::Exit
-                        } else if let Some(i) = q.pending.pop_front() {
+                        } else if let Some(span) = q.pending.pop_front() {
+                            let m_idx = q.mirrors.pick(w_idx, span.attempt as usize);
+                            slots[w_idx].activate(span, m_idx);
                             q.in_flight += 1;
-                            Next::Work(i, q.retries[i] as usize)
+                            Next::Work(span, m_idx)
                         } else if q.in_flight > 0 {
-                            Next::Wait
+                            if !q.rate_limited {
+                                if let Some((stolen, victim_mirror)) = try_steal_span(slots, w_idx) {
+                                    // Desloca o índice inicial em +1 do mirror lento para favorecer outro mirror saudável.
+                                    let m_idx = q.mirrors.pick(victim_mirror.wrapping_add(1), 0);
+                                    slots[w_idx].activate(stolen, m_idx);
+                                    q.in_flight += 1;
+                                    Next::Work(stolen, m_idx)
+                                } else {
+                                    Next::Wait
+                                }
+                            } else {
+                                Next::Wait
+                            }
                         } else {
                             q.active_workers = q.active_workers.saturating_sub(1);
                             Next::Exit
                         }
                     };
-                    let (idx, attempt_n) = match next {
-                        Next::Work(i, a) => (i, a),
+                    let (span, mirror_idx) = match next {
+                        Next::Work(s, m) => (s, m),
                         Next::Wait => {
-                            std::thread::sleep(Duration::from_millis(25));
+                            std::thread::sleep(Duration::from_millis(20));
                             continue;
                         }
                         Next::Exit => break,
                     };
-                    let start = idx as u64 * block_size;
-                    let end = ((idx as u64 + 1) * block_size).min(total_bytes) - 1;
-                    let expected = end - start + 1;
-                    let url = &urls[(w_idx + attempt_n) % urls.len()];
+                    let url = &urls[mirror_idx];
+                    let t0 = Instant::now();
+                    let fetch_res = fetch_span_into_file(
+                        &session,
+                        &mut pool,
+                        url,
+                        headers,
+                        &mut writer,
+                        span,
+                        &slots[w_idx],
+                        &mut buf,
+                        hooks,
+                    );
+                    let final_end = slots[w_idx].deactivate();
+                    let span_bytes = final_end.saturating_sub(span.start) + 1;
 
-                    match fetch_block_into_file(&session, url, headers, &mut writer, start, end, expected, &mut buf, hooks) {
-                        Ok(()) => {
+                    match fetch_res {
+                        Ok(written) => {
+                            let mut finished_block = false;
                             {
                                 let mut q = queue.lock().unwrap();
                                 q.in_flight = q.in_flight.saturating_sub(1);
-                                mark_block_done(&mut q.completed_mask, idx);
-                                q.completed += 1;
+                                q.mirrors.record_success(mirror_idx, written, t0.elapsed());
+                                q.block_remaining[span.block_idx] =
+                                    q.block_remaining[span.block_idx].saturating_sub(span_bytes);
+                                if q.block_remaining[span.block_idx] == 0
+                                    && !is_block_done(&q.completed_mask, span.block_idx)
+                                {
+                                    mark_block_done(&mut q.completed_mask, span.block_idx);
+                                    q.completed += 1;
+                                    finished_block = true;
+                                }
                             }
-                            (hooks.on_block)(idx, hooks.done_bytes.load(Relaxed));
+                            if finished_block {
+                                (hooks.on_block)(span.block_idx, hooks.done_bytes.load(Relaxed));
+                            }
                         }
                         Err(err) => {
                             if hooks.cancel.load(Relaxed) || err.msg == "pausado" {
                                 let mut q = queue.lock().unwrap();
                                 q.in_flight = q.in_flight.saturating_sub(1);
+                                q.mirrors.release_cancelled(mirror_idx);
                                 q.active_workers = q.active_workers.saturating_sub(1);
                                 break;
                             }
                             let wait_ms = {
                                 let mut q = queue.lock().unwrap();
                                 q.in_flight = q.in_flight.saturating_sub(1);
-                                let r = q.retries[idx] as usize;
-                                q.retries[idx] = q.retries[idx].saturating_add(1);
+                                q.mirrors.record_failure(mirror_idx, err.is_throttle());
+                                let r = span.attempt as usize;
                                 if err.is_throttle() {
                                     q.rate_limited = true;
                                     q.allowed_workers = (q.allowed_workers / 2).max(1);
@@ -750,7 +1277,12 @@ pub fn download_to_part(
                                     q.active_workers = q.active_workers.saturating_sub(1);
                                     0
                                 } else if r + 1 < RETRY_PER_BLOCK {
-                                    q.pending.push_front(idx);
+                                    q.pending.push_front(SpanWork {
+                                        block_idx: span.block_idx,
+                                        start: span.start,
+                                        end: final_end,
+                                        attempt: span.attempt.saturating_add(1),
+                                    });
                                     if err.is_throttle() {
                                         err.retry_after_ms.max(800 * (r as u64 + 1)).min(8_000)
                                     } else {
@@ -777,7 +1309,6 @@ pub fn download_to_part(
                         }
                     }
                 }
-                let _ = writer.flush();
                 hooks.active_conns.fetch_sub(1, Relaxed);
             }));
         }
@@ -786,6 +1317,7 @@ pub fn download_to_part(
         }
     });
 
+    drop(shared_file);
     if hooks.cancel.load(Relaxed) {
         return Err("pausado".into());
     }
@@ -808,19 +1340,20 @@ pub fn download_to_part(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch_block_into_file(
+fn fetch_span_into_file(
     session: &Session,
+    pool: &mut ConnPool,
     url: &str,
     headers: &[(String, String)],
-    writer: &mut BufWriter<File>,
-    start: u64,
-    end: u64,
-    expected: u64,
+    writer: &mut StagedWriter<'_>,
+    span: SpanWork,
+    slot: &ActiveSlot,
     buf: &mut [u8],
     hooks: &DownloadHooks<'_>,
-) -> Result<(), BlockErr> {
-    let (_final, req, _conn, hdrs) = send_follow(session, "GET", url, headers, Some(RangeSpec::Exact(start, end)))
-        .map_err(BlockErr::text)?;
+) -> Result<u64, BlockErr> {
+    let (_final, req, hdrs) =
+        send_follow_pooled(session, pool, "GET", url, headers, Some(RangeSpec::Exact(span.start, span.end)))
+            .map_err(BlockErr::text)?;
     if hdrs.status != 206 {
         let retry_after_ms = hdrs
             .get("retry-after")
@@ -833,14 +1366,20 @@ fn fetch_block_into_file(
             msg: format!("servidor respondeu HTTP {} (esperado 206)", hdrs.status),
         });
     }
-    writer.seek(SeekFrom::Start(start)).map_err(|e| BlockErr::text(format!("seek: {e}")))?;
+
+    writer.reset(span.start);
     let mut written = 0u64;
-    let res = (|| -> Result<(), BlockErr> {
-        while written < expected {
+    let res = (|| -> Result<u64, BlockErr> {
+        loop {
             if hooks.cancel.load(Relaxed) {
                 return Err(BlockErr::text("pausado"));
             }
-            let want = (expected - written).min(buf.len() as u64) as usize;
+            let cur = span.start + written;
+            let lim = slot.limit_end.load(Acquire);
+            if cur > lim {
+                break;
+            }
+            let want = (lim - cur + 1).min(buf.len() as u64) as usize;
             let mut got = 0u32;
             unsafe { WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, want as u32, &mut got) }
                 .map_err(|_| BlockErr::text(win_err("read")))?;
@@ -850,15 +1389,36 @@ fn fetch_block_into_file(
             if !hooks.limiter.acquire(got as u64, Some(hooks.cancel)) {
                 return Err(BlockErr::text("pausado"));
             }
-            writer.write_all(&buf[..got as usize]).map_err(|e| BlockErr::text(format!("gravar: {e}")))?;
-            written += got as u64;
-            hooks.done_bytes.fetch_add(got as u64, Relaxed);
+            let keep = {
+                let _g = slot.split_mu.lock().unwrap();
+                let lim_now = slot.limit_end.load(Acquire);
+                let k = if cur > lim_now {
+                    0
+                } else {
+                    (got as u64).min(lim_now - cur + 1) as usize
+                };
+                slot.cur_pos.store(cur + k as u64, Release);
+                k
+            };
+            if keep > 0 {
+                writer
+                    .write_bytes(&buf[..keep])
+                    .map_err(|e| BlockErr::text(format!("gravar: {e}")))?;
+                written += keep as u64;
+                hooks.done_bytes.fetch_add(keep as u64, Relaxed);
+            }
+            if keep < got as usize {
+                // O limite foi reduzido por um stealer; encerra esta fatia exatamente na fronteira.
+                break;
+            }
         }
         writer.flush().map_err(|e| BlockErr::text(format!("flush: {e}")))?;
+        let final_lim = slot.limit_end.load(Acquire);
+        let expected = final_lim.saturating_sub(span.start) + 1;
         if written != expected {
             return Err(BlockErr::text(format!("bloco incompleto ({written}/{expected})")));
         }
-        Ok(())
+        Ok(written)
     })();
     if res.is_err() && written > 0 {
         hooks.done_bytes.fetch_sub(written, Relaxed);
@@ -993,18 +1553,7 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
         let block_size = choose_block_size(bytes, n).max(128 << 10);
         let total_blocks = bytes.div_ceil(block_size) as usize;
         let pending: VecDeque<usize> = (0..total_blocks).collect();
-        let queue = Mutex::new(WorkQueue {
-            pending,
-            retries: Vec::new(),
-            completed_mask: Vec::new(),
-            allowed_workers: n as usize,
-            active_workers: n as usize,
-            in_flight: 0,
-            completed: 0,
-            rate_limited: false,
-            fallback_single: false,
-            fatal: None,
-        });
+        let queue = Mutex::new((pending, Option::<String>::None));
         let got_total = AtomicU64::new(0);
         let t0 = Instant::now();
         std::thread::scope(|s| {
@@ -1015,14 +1564,15 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
                 let got_total = &got_total;
                 let final_url = &info.final_url;
                 hs.push(s.spawn(move || {
+                    let mut pool = ConnPool::default();
                     let mut buf = vec![0u8; READ_CHUNK];
                     loop {
                         let idx = {
                             let mut q = queue.lock().unwrap();
-                            if q.fatal.is_some() {
+                            if q.1.is_some() {
                                 break;
                             }
-                            match q.pending.pop_front() {
+                            match q.0.pop_front() {
                                 Some(i) => i,
                                 None => break,
                             }
@@ -1030,8 +1580,8 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
                         let start = idx as u64 * block_size;
                         let end = ((idx as u64 + 1) * block_size).min(bytes) - 1;
                         let expected = end - start + 1;
-                        match send_follow(&session, "GET", final_url, &[], Some(RangeSpec::Exact(start, end))) {
-                            Ok((_, req, _, hdrs)) if hdrs.status == 206 => {
+                        match send_follow_pooled(&session, &mut pool, "GET", final_url, &[], Some(RangeSpec::Exact(start, end))) {
+                            Ok((_, req, hdrs)) if hdrs.status == 206 => {
                                 let mut read_n = 0u64;
                                 while read_n < expected {
                                     let want = (expected - read_n).min(buf.len() as u64) as usize;
@@ -1044,23 +1594,23 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
                                 }
                                 if read_n != expected {
                                     let mut q = queue.lock().unwrap();
-                                    if q.fatal.is_none() {
-                                        q.fatal = Some("bloco incompleto no benchmark".into());
+                                    if q.1.is_none() {
+                                        q.1 = Some("bloco incompleto no benchmark".into());
                                     }
                                     break;
                                 }
                             }
-                            Ok((_, _, _, hdrs)) => {
+                            Ok((_, _, hdrs)) => {
                                 let mut q = queue.lock().unwrap();
-                                if q.fatal.is_none() {
-                                    q.fatal = Some(format!("HTTP {}", hdrs.status));
+                                if q.1.is_none() {
+                                    q.1 = Some(format!("HTTP {}", hdrs.status));
                                 }
                                 break;
                             }
                             Err(e) => {
                                 let mut q = queue.lock().unwrap();
-                                if q.fatal.is_none() {
-                                    q.fatal = Some(e);
+                                if q.1.is_none() {
+                                    q.1 = Some(e);
                                 }
                                 break;
                             }
@@ -1072,7 +1622,7 @@ pub fn benchmark_url(url: &str, conns: u32, sample_bytes: u64) -> Result<BenchRe
                 let _ = h.join();
             }
         });
-        if let Some(e) = queue.into_inner().unwrap().fatal {
+        if let Some(e) = queue.into_inner().unwrap().1 {
             return Err(e);
         }
         let ms = t0.elapsed().as_millis().max(1) as u64;
@@ -1658,6 +2208,196 @@ mod tests {
         )
         .expect_err("206 menor que o restante esperado não pode concluir truncado");
         assert!(err.contains("incompleta"));
+
+        stop.store(true, Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn positional_overlapped_write_e_sha256_headers() {
+        let dir = std::env::temp_dir().join(format!("prisma-ov-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("pos.bin");
+        let total = 256 * 1024usize;
+        let f = OpenOptions::new().create(true).read(true).write(true).open(&p).unwrap();
+        f.set_len(total as u64).unwrap();
+
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let f_ref = &f;
+                s.spawn(move || {
+                    let off = (t * 64 * 1024) as u64;
+                    let chunk = vec![(0xA0 + t) as u8; 64 * 1024];
+                    write_all_at(f_ref, off, &chunk).unwrap();
+                });
+            }
+        });
+        drop(f);
+        let got = std::fs::read(&p).unwrap();
+        assert_eq!(got.len(), total);
+        for t in 0..4usize {
+            let slice = &got[t * 64 * 1024..(t + 1) * 64 * 1024];
+            assert!(slice.iter().all(|&b| b == (0xA0 + t) as u8));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        // Base64 = ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=
+        let h1 = RespHeaders {
+            status: 200,
+            raw: "HTTP/1.1 200 OK\r\nDigest: sha-256=ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=\r\n".into(),
+        };
+        assert_eq!(
+            extract_sha256_from_headers(&h1).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        let h2 = RespHeaders {
+            status: 200,
+            raw: "HTTP/1.1 200 OK\r\nX-Checksum-Sha256: BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\r\n".into(),
+        };
+        assert_eq!(
+            extract_sha256_from_headers(&h2).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+    }
+
+    #[test]
+    fn mirror_selector_pontua_ewma_e_quarentena() {
+        let mut sel = MirrorSelector::new(3);
+        let m0 = sel.pick(0, 0);
+        sel.record_success(m0, 50 << 20, Duration::from_secs(1)); // 50 MB/s
+        let m1 = sel.pick(1, 0);
+        sel.record_success(m1, 2 << 20, Duration::from_secs(1)); // 2 MB/s
+        let m2 = sel.pick(2, 0);
+        sel.record_failure(m2, true); // throttled -> quarentena
+
+        // Mirror rápido (m0) deve ser escolhido primeiro quando livre.
+        let chosen = sel.pick(0, 0);
+        assert_eq!(chosen, m0);
+        sel.release_cancelled(chosen);
+        // Mirror m2 em quarentena não deve ser escolhido mesmo com m0 ocupado.
+        let c_a = sel.pick(0, 0);
+        let c_b = sel.pick(1, 0);
+        assert_ne!(c_a, m2);
+        assert_ne!(c_b, m2);
+    }
+
+    #[test]
+    fn dynamic_inflight_block_splitting_rouba_bloco_lento() {
+        let len = 4 * 1024 * 1024usize;
+        let payload: Arc<Vec<u8>> = Arc::new((0..len).map(|i| ((i * 29 + 7) & 0xff) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let p2 = Arc::clone(&payload);
+        let req_count = Arc::new(AtomicU32::new(0));
+        let req_count2 = Arc::clone(&req_count);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let data = Arc::clone(&p2);
+                        let stop_c = Arc::clone(&stop2);
+                        let req_n = req_count2.fetch_add(1, Relaxed);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut r = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if r.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let mut range = None;
+                            loop {
+                                let mut h = String::new();
+                                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = h.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        range = Some(v.trim().to_string());
+                                    }
+                                }
+                            }
+                            let total = data.len();
+                            if let Some(rg) = range.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                                if let Some((a, b)) = rg.split_once('-') {
+                                    let s: usize = a.parse().unwrap_or(0);
+                                    let e: usize = b.parse().unwrap_or(total - 1).min(total - 1);
+                                    let sl = &data[s..=e];
+                                    let _ = stream.write_all(
+                                        format!(
+                                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nConnection: close\r\n\r\n",
+                                            sl.len()
+                                        )
+                                        .as_bytes(),
+                                    );
+                                    for ch in sl.chunks(32 << 10) {
+                                        if stop_c.load(Relaxed) {
+                                            break;
+                                        }
+                                        // Primeira conexão é lenta para forçar o roubo dinâmico de cauda.
+                                        if req_n == 0 {
+                                            std::thread::sleep(Duration::from_millis(8));
+                                        }
+                                        if stream.write_all(ch).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("prisma-split-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("tail.bin.prisma-part");
+        let session = Arc::new(Session::new().unwrap());
+        let cancel = AtomicBool::new(false);
+        let active = AtomicU32::new(0);
+        let done = AtomicU64::new(0);
+        let limiter = RateLimiter::new(0);
+        let blocks_done = AtomicU32::new(0);
+        let hooks = DownloadHooks {
+            cancel: &cancel,
+            active_conns: &active,
+            done_bytes: &done,
+            limiter: &limiter,
+            on_block: &|_, _| {
+                blocks_done.fetch_add(1, Relaxed);
+            },
+            on_reset: &|| {},
+        };
+
+        // 1 único bloco de 4 MiB com 4 workers -> workers ociosos devem dividir o bloco em voo!
+        download_to_part(
+            &session,
+            &[format!("http://127.0.0.1:{port}/tail.bin")],
+            &[],
+            &part,
+            len as u64,
+            true,
+            len as u64,
+            4,
+            &vec![0u64; bitmask_words(1)],
+            &hooks,
+        )
+        .expect("download com tail splitting");
+
+        assert!(req_count.load(Relaxed) >= 2, "esperava split em voo (>= 2 requisições), houve {}", req_count.load(Relaxed));
+        assert_eq!(blocks_done.load(Relaxed), 1);
+        assert_eq!(done.load(Relaxed), len as u64);
+        assert_eq!(std::fs::read(&part).unwrap(), *payload);
 
         stop.store(true, Relaxed);
         let _ = srv.join();

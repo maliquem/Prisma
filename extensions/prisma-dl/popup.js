@@ -207,6 +207,89 @@ function renderMedia(items, tabUrl, tabTitle) {
   }
 }
 
+function renderBatchLinks(links, tabUrl) {
+  const box = $("batch-list");
+  const sendBtn = $("batch-send");
+  const toggleBtn = $("batch-toggle-all");
+  if (!links.length) {
+    box.className = "list empty";
+    box.textContent = "Nenhum link de arquivo ou magnet encontrado nesta página.";
+    sendBtn.disabled = true;
+    sendBtn.textContent = "Baixar lote (0)";
+    return;
+  }
+  box.className = "list";
+  box.innerHTML = "";
+  const checks = [];
+
+  function syncBtn() {
+    const count = checks.filter((c) => c.checked).length;
+    sendBtn.textContent = `Baixar lote (${count})`;
+    sendBtn.disabled = count === 0;
+  }
+
+  for (const lk of links) {
+    const row = document.createElement("div");
+    row.className = "item";
+    const lbl = document.createElement("label");
+    lbl.className = "batch-check";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.dataset.url = lk.url;
+    cb.dataset.kind = lk.kind;
+    cb.onchange = syncBtn;
+    checks.push(cb);
+
+    const info = document.createElement("div");
+    info.className = "item-info";
+    const nameEl = document.createElement("div");
+    nameEl.className = "item-name";
+    nameEl.textContent = lk.label || lk.url;
+    const subEl = document.createElement("div");
+    subEl.className = "item-sub";
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = lk.kind || "LINK";
+    subEl.appendChild(tag);
+    subEl.appendChild(document.createTextNode(lk.url.slice(0, 64)));
+    info.appendChild(nameEl);
+    info.appendChild(subEl);
+
+    lbl.appendChild(cb);
+    lbl.appendChild(info);
+    row.appendChild(lbl);
+    box.appendChild(row);
+  }
+
+  toggleBtn.onclick = () => {
+    const allChecked = checks.every((c) => c.checked);
+    for (const c of checks) c.checked = !allChecked;
+    syncBtn();
+  };
+
+  sendBtn.onclick = () => {
+    const selected = checks
+      .filter((c) => c.checked)
+      .map((c) => ({
+        url: c.dataset.url,
+        referer: tabUrl,
+      }));
+    if (!selected.length) return;
+    sendBtn.disabled = true;
+    chrome.runtime.sendMessage({ type: "enqueue_batch", items: selected }, (res) => {
+      if (res?.ok) {
+        setMsg(`${res.res?.count ?? selected.length} downloads enviados em lote!`);
+        for (const c of checks) c.checked = false;
+        pingAndJobs();
+      } else {
+        setMsg(res?.error || "Falha ao enviar lote.", true);
+      }
+      syncBtn();
+    });
+  };
+  syncBtn();
+}
+
 async function init() {
   const cfg = await resolveConfig(true);
   $("token").value = cfg.token || "";
@@ -254,6 +337,10 @@ async function init() {
   if (tab?.id != null) {
     chrome.runtime.sendMessage({ type: "get_tab_media", tabId: tab.id }, (res) => {
       renderMedia(res?.items || [], tab.url, tab.title);
+    });
+    chrome.tabs.sendMessage(tab.id, { type: "collect_page_links" }, (res) => {
+      void chrome.runtime.lastError;
+      renderBatchLinks(res?.links || [], tab.url);
     });
   }
 

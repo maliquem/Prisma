@@ -145,6 +145,18 @@ input[type="password"], input[type="text"], .grow {
 
 .actions { margin-bottom: 10px; }
 .section { margin-bottom: 10px; }
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.section-head .section-title { margin-bottom: 0; }
+.batch-controls { display: flex; gap: 5px; align-items: center; }
+.btn.tiny { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
+.btn:disabled { opacity: 0.45; cursor: default; }
+.batch-check { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; cursor: pointer; }
 .section-title {
   font-size: 11.5px;
   font-weight: 600;

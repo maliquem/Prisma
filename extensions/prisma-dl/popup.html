@@ -47,8 +47,21 @@
   </section>
 
   <section class="section">
-    <div class="section-title">Mídia detectada nesta aba</div>
+    <div class="section-head">
+      <div class="section-title">Mídia detectada nesta aba</div>
+    </div>
     <div id="media-list" class="list empty">Nenhum player/stream detectado ainda. Dê play no vídeo se necessário.</div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div class="section-title">Lote de links da página</div>
+      <div class="batch-controls">
+        <button id="batch-toggle-all" class="btn tiny" type="button">Todos</button>
+        <button id="batch-send" class="btn primary tiny" type="button" disabled>Baixar lote (0)</button>
+      </div>
+    </div>
+    <div id="batch-list" class="list empty">Nenhum link de arquivo ou magnet encontrado nesta página.</div>
   </section>
 
   <section class="section">

@@ -1,19 +1,23 @@
 //! Suporte a vídeo e streaming: parser/downloader paralelo de HLS (`.m3u8`) em Rust
 //! e runner oculto sob demanda para `yt-dlp` / `ffmpeg` (YouTube e players protegidos).
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Security::Cryptography::{
-    CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW, CERT_CONTEXT, X509_ASN_ENCODING,
+    BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey, BCryptGenerateSymmetricKey,
+    BCryptOpenAlgorithmProvider, BCryptSetProperty, CertCloseStore, CertEnumCertificatesInStore,
+    CertOpenSystemStoreW, BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_CHAINING_MODE,
+    BCRYPT_FLAGS, BCRYPT_HANDLE, BCRYPT_KEY_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
+    CERT_CONTEXT, X509_ASN_ENCODING,
 };
 
 use crate::backup::http::RateLimiter;
@@ -24,6 +28,7 @@ use crate::downloads::http_engine::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_PLAYLIST_BYTES: usize = 4 << 20;
 const MAX_SEG_BYTES: usize = 64 << 20;
+const HLS_MAX_READY_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoQuality {
@@ -121,9 +126,212 @@ impl VideoQuality {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HlsKeyMethod {
+    None,
+    Aes128 { uri: String, iv: Option<[u8; 16]> },
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HlsSegment {
+    pub url: String,
+    pub seq: u64,
+    pub key: HlsKeyMethod,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HlsPlan {
     Master { best_url: String, has_separate_audio: bool },
-    Media { init_url: Option<String>, segments: Vec<String>, encrypted: bool, is_fmp4: bool },
+    Media {
+        init_url: Option<String>,
+        segments: Vec<HlsSegment>,
+        unsupported_crypto: bool,
+        is_fmp4: bool,
+    },
+}
+
+struct CngAlgGuard(BCRYPT_ALG_HANDLE);
+
+impl Drop for CngAlgGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = BCryptCloseAlgorithmProvider(self.0, 0);
+            }
+        }
+    }
+}
+
+struct CngKeyGuard(BCRYPT_KEY_HANDLE);
+
+impl Drop for CngKeyGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = BCryptDestroyKey(self.0);
+            }
+        }
+    }
+}
+
+fn open_aes_cbc_alg() -> Result<CngAlgGuard, String> {
+    let mut alg = BCRYPT_ALG_HANDLE::default();
+    unsafe {
+        BCryptOpenAlgorithmProvider(
+            &mut alg,
+            BCRYPT_AES_ALGORITHM,
+            PCWSTR::null(),
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        )
+        .ok()
+        .map_err(|e| format!("CNG AES: {e}"))?;
+    }
+    let guard = CngAlgGuard(alg);
+    let mode_w: Vec<u16> = "ChainingModeCBC\0".encode_utf16().collect();
+    let mode_bytes =
+        unsafe { std::slice::from_raw_parts(mode_w.as_ptr() as *const u8, mode_w.len() * 2) };
+    unsafe {
+        BCryptSetProperty(BCRYPT_HANDLE(guard.0 .0), BCRYPT_CHAINING_MODE, mode_bytes, 0)
+            .ok()
+            .map_err(|e| format!("CNG CBC: {e}"))?;
+    }
+    Ok(guard)
+}
+
+/// Decripta um segmento HLS `AES-128-CBC` nativamente via Windows CNG com validação estrita de PKCS#7.
+pub fn decrypt_aes128_cbc(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        return Err(format!(
+            "segmento AES-128-CBC com tamanho inválido ({} bytes)",
+            ciphertext.len()
+        ));
+    }
+    let alg = open_aes_cbc_alg()?;
+    let mut key_h = BCRYPT_KEY_HANDLE::default();
+    unsafe {
+        BCryptGenerateSymmetricKey(alg.0, &mut key_h, None, key, 0)
+            .ok()
+            .map_err(|e| format!("CNG chave AES-128: {e}"))?;
+    }
+    let key_guard = CngKeyGuard(key_h);
+
+    let mut iv_buf = *iv;
+    let mut plain = vec![0u8; ciphertext.len()];
+    let mut wrote = 0u32;
+    unsafe {
+        BCryptDecrypt(
+            key_guard.0,
+            Some(ciphertext),
+            None,
+            Some(&mut iv_buf),
+            Some(&mut plain),
+            &mut wrote,
+            BCRYPT_FLAGS(0),
+        )
+        .ok()
+        .map_err(|e| format!("CNG decrypt AES-128-CBC: {e}"))?;
+    }
+    if wrote as usize != ciphertext.len() {
+        return Err("CNG decrypt AES-128-CBC retornou tamanho inesperado".into());
+    }
+    // Validação estrita do padding PKCS#7 (RFC 5652).
+    let pad = *plain.last().ok_or("bloco decifrado vazio")? as usize;
+    if pad == 0 || pad > 16 || pad > plain.len() {
+        return Err("padding PKCS#7 inválido no segmento HLS AES-128".into());
+    }
+    let pad_start = plain.len() - pad;
+    let mut bad = 0u8;
+    for &b in &plain[pad_start..] {
+        bad |= b ^ (pad as u8);
+    }
+    if bad != 0 {
+        return Err("padding PKCS#7 corrompido no segmento HLS AES-128".into());
+    }
+    plain.truncate(pad_start);
+    Ok(plain)
+}
+
+fn parse_hls_iv(raw: &str) -> Option<[u8; 16]> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))?;
+    if hex.is_empty() || hex.len() > 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let padded = format!("{hex:0>32}");
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn parse_attr_unquoted(attrs: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    for part in attrs.split(',') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix(&needle) {
+            return Some(rest.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn parse_ext_x_key(base_url: &str, attrs: &str) -> Result<HlsKeyMethod, String> {
+    let method = parse_attr_unquoted(attrs, "METHOD").unwrap_or_default().to_ascii_uppercase();
+    match method.as_str() {
+        "" | "NONE" => Ok(HlsKeyMethod::None),
+        "AES-128" => {
+            let raw_uri = parse_attr_str(attrs, "URI")
+                .ok_or_else(|| "EXT-X-KEY AES-128 sem atributo URI".to_string())?;
+            let uri = resolve_url(base_url, &raw_uri)?;
+            let iv = match parse_attr_unquoted(attrs, "IV") {
+                Some(raw_iv) => Some(
+                    parse_hls_iv(&raw_iv)
+                        .ok_or_else(|| format!("IV inválido em EXT-X-KEY: {raw_iv}"))?,
+                ),
+                None => None,
+            };
+            Ok(HlsKeyMethod::Aes128 { uri, iv })
+        }
+        other => Ok(HlsKeyMethod::Unsupported(other.to_string())),
+    }
+}
+
+fn segment_iv(explicit: Option<[u8; 16]>, seq: u64) -> [u8; 16] {
+    if let Some(iv) = explicit {
+        return iv;
+    }
+    let mut out = [0u8; 16];
+    out[8..16].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HlsSidecar {
+    playlist_url: String,
+    is_fmp4: bool,
+    written_segments: u64,
+    written_bytes: u64,
+}
+
+/// Caminho do arquivo sidecar `.hls` que guarda o cursor de retomada de um stream HLS.
+pub fn hls_sidecar_path(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".hls");
+    PathBuf::from(os)
+}
+
+fn save_hls_sidecar(path: &Path, state: &HlsSidecar) {
+    if let Ok(json) = serde_json::to_vec(state) {
+        let _ = crate::config::write_safe(path, &json);
+    }
+}
+
+fn load_hls_sidecar(path: &Path) -> Option<HlsSidecar> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// Faz parse de uma playlist `.m3u8` (Master ou Media) usando a melhor variante.
@@ -179,14 +387,22 @@ pub fn parse_m3u8_with_quality(base_url: &str, text: &str, max_height: Option<u3
 
     let mut init_url = None;
     let mut segments = Vec::new();
-    let mut encrypted = false;
+    let mut unsupported_crypto = false;
     let mut is_fmp4 = false;
+    let mut media_seq = 0u64;
+    let mut cur_key = HlsKeyMethod::None;
 
     for (idx, line) in lines.iter().enumerate() {
-        if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
-            if !rest.contains("METHOD=NONE") {
-                encrypted = true;
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                media_seq = n;
             }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            let parsed = parse_ext_x_key(base_url, rest)?;
+            if matches!(parsed, HlsKeyMethod::Unsupported(_)) {
+                unsupported_crypto = true;
+            }
+            cur_key = parsed;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             if let Some(uri) = parse_attr_str(rest, "URI") {
                 init_url = Some(resolve_url(base_url, &uri)?);
@@ -200,7 +416,12 @@ pub fn parse_m3u8_with_quality(base_url: &str, text: &str, max_height: Option<u3
                 if u.split('?').next().unwrap_or("").ends_with(".m4s") {
                     is_fmp4 = true;
                 }
-                segments.push(u);
+                let seq = media_seq + segments.len() as u64;
+                segments.push(HlsSegment {
+                    url: u,
+                    seq,
+                    key: cur_key.clone(),
+                });
             }
         }
     }
@@ -208,7 +429,12 @@ pub fn parse_m3u8_with_quality(base_url: &str, text: &str, max_height: Option<u3
     if segments.is_empty() {
         return Err("playlist M3U8 sem segmentos".into());
     }
-    Ok(HlsPlan::Media { init_url, segments, encrypted, is_fmp4 })
+    Ok(HlsPlan::Media {
+        init_url,
+        segments,
+        unsupported_crypto,
+        is_fmp4,
+    })
 }
 
 fn parse_attr_u64(attrs: &str, key: &str) -> Option<u64> {
@@ -329,14 +555,52 @@ pub fn hls_output_name(url: &str, is_fmp4: bool) -> String {
     ensure_ext(&clean, ext)
 }
 
-/// Baixa um stream HLS `.m3u8` em paralelo (até `conns` conexões), mantendo a ordem exata no arquivo final.
-/// Se houver faixa de áudio separada ou criptografia, delega automaticamente para `yt-dlp`/`ffmpeg` se instalados.
-#[allow(clippy::too_many_arguments)]
+/// Baixa um stream HLS `.m3u8` em paralelo (até `conns` conexões), com decriptação nativa
+/// `AES-128-CBC` via Windows CNG, orçamento limitado de 64 MiB em RAM e retomada via sidecar `.hls`.
+/// Delega a `yt-dlp`/`ffmpeg` apenas quando há faixa de áudio separada ou DRM (`SAMPLE-AES`).
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn download_hls(
     session: &Arc<Session>,
     url: &str,
     headers: &[(String, String)],
     dest_dir: &Path,
+    suggested_name: Option<&str>,
+    conns: u32,
+    quality: VideoQuality,
+    convert_ts_mp4: bool,
+    cancel: &AtomicBool,
+    active_conns: &AtomicU32,
+    done_bytes: &AtomicU64,
+    total_bytes: &AtomicU64,
+    limiter: &RateLimiter,
+    on_title: &(dyn Fn(&str) + Sync),
+) -> Result<PathBuf, String> {
+    download_hls_with_part(
+        session,
+        url,
+        headers,
+        dest_dir,
+        None,
+        suggested_name,
+        conns,
+        quality,
+        convert_ts_mp4,
+        cancel,
+        active_conns,
+        done_bytes,
+        total_bytes,
+        limiter,
+        on_title,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn download_hls_with_part(
+    session: &Arc<Session>,
+    url: &str,
+    headers: &[(String, String)],
+    dest_dir: &Path,
+    resume_part: Option<&Path>,
     suggested_name: Option<&str>,
     conns: u32,
     quality: VideoQuality,
@@ -376,11 +640,17 @@ pub fn download_hls(
         plan = parse_m3u8_with_quality(&cur_url, &text, quality.max_height())?;
     }
 
-    let HlsPlan::Media { init_url, segments, encrypted, is_fmp4 } = plan else {
+    let HlsPlan::Media {
+        init_url,
+        segments,
+        unsupported_crypto,
+        is_fmp4,
+    } = plan
+    else {
         return Err("playlist aninhada inesperada".into());
     };
 
-    if encrypted {
+    if unsupported_crypto {
         if let Some(yt) = find_tool("yt-dlp.exe") {
             return run_ytdlp_tool(&yt, url, headers, dest_dir, suggested_name, conns, quality, cancel, done_bytes, total_bytes, on_title);
         }
@@ -388,7 +658,7 @@ pub fn download_hls(
             let out = unique_path(dest_dir, &hls_output_name(suggested_name.unwrap_or(url), true));
             return remux_url_with_ffmpeg(&ff, url, headers, &out, cancel);
         }
-        return Err("stream HLS criptografado: instale yt-dlp.exe ou ffmpeg.exe na pasta de ferramentas".into());
+        return Err("stream HLS com DRM/SAMPLE-AES: instale yt-dlp.exe ou ffmpeg.exe na pasta de ferramentas".into());
     }
 
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("criar pasta: {e}"))?;
@@ -399,120 +669,294 @@ pub fn download_hls(
         })
         .unwrap_or_else(|| hls_output_name(&cur_url, is_fmp4));
     let final_name = ensure_ext(&base_name, if is_fmp4 { "mp4" } else { "ts" });
-    let part_path = unique_path(dest_dir, &format!("{final_name}.prisma-part"));
+    let part_path = match resume_part {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => unique_path(dest_dir, &format!("{final_name}.prisma-part")),
+    };
+    let sidecar_path = hls_sidecar_path(&part_path);
 
-    let mut all_urls = Vec::with_capacity(segments.len() + 1);
+    let mut all_segs: Vec<HlsSegment> = Vec::with_capacity(segments.len() + 1);
     if let Some(init) = init_url {
-        all_urls.push(init);
+        all_segs.push(HlsSegment {
+            url: init,
+            seq: 0,
+            key: HlsKeyMethod::None,
+        });
     }
-    all_urls.extend(segments);
+    all_segs.extend(segments);
 
-    let seg_count = all_urls.len() as u64;
-    let next_idx = AtomicU64::new(0);
+    let seg_count = all_segs.len() as u64;
+
+    // Retomada via sidecar `.hls` se o arquivo parcial e a playlist forem compatíveis.
+    let mut write_cursor = 0u64;
+    let mut written_bytes = 0u64;
+    let mut resumed = false;
+    if let Some(sc) = load_hls_sidecar(&sidecar_path) {
+        if sc.playlist_url == cur_url
+            && sc.is_fmp4 == is_fmp4
+            && sc.written_segments <= seg_count
+            && part_path.is_file()
+        {
+            if let Ok(meta) = std::fs::metadata(&part_path) {
+                if meta.len() >= sc.written_bytes {
+                    write_cursor = sc.written_segments;
+                    written_bytes = sc.written_bytes;
+                    resumed = true;
+                }
+            }
+        }
+    }
+
+    let mut out_file = if resumed {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| format!("reabrir arquivo HLS parcial: {e}"))?;
+        f.set_len(written_bytes)
+            .map_err(|e| format!("ajustar tamanho HLS parcial: {e}"))?;
+        f.seek(SeekFrom::Start(written_bytes))
+            .map_err(|e| format!("posicionar HLS parcial: {e}"))?;
+        done_bytes.store(written_bytes, Relaxed);
+        if write_cursor > 0 {
+            let est = (written_bytes / write_cursor) * seg_count;
+            total_bytes.store(est.max(written_bytes), Relaxed);
+        }
+        f
+    } else {
+        let _ = std::fs::remove_file(&sidecar_path);
+        File::create(&part_path).map_err(|e| format!("criar arquivo: {e}"))?
+    };
+
+    let next_idx = AtomicU64::new(write_cursor);
+    let write_cursor_atomic = AtomicU64::new(write_cursor);
     let ready: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    let ready_bytes = AtomicUsize::new(0);
+    let key_cache: Mutex<HashMap<String, [u8; 16]>> = Mutex::new(HashMap::new());
     let fatal: Mutex<Option<String>> = Mutex::new(None);
     let writer_err: Mutex<Option<String>> = Mutex::new(None);
-    let workers = (conns.clamp(1, MAX_CONNS) as usize).min(all_urls.len());
+    let stop_workers = AtomicBool::new(false);
+    let remaining_segs = (seg_count - write_cursor) as usize;
+    let workers = (conns.clamp(1, MAX_CONNS) as usize).min(remaining_segs.max(1));
 
-    let mut out_file = File::create(&part_path).map_err(|e| format!("criar arquivo: {e}"))?;
-    let mut write_cursor = 0u64;
-
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let session = Arc::clone(session);
-            let all_urls = &all_urls;
-            let next_idx = &next_idx;
-            let ready = &ready;
-            let fatal = &fatal;
-            handles.push(s.spawn(move || {
-                active_conns.fetch_add(1, Relaxed);
-                loop {
-                    if cancel.load(Relaxed) || fatal.lock().unwrap().is_some() {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, Relaxed);
-                    if idx >= seg_count {
-                        break;
-                    }
-                    // Evita acumular muitos segmentos em RAM se um worker inicial atrasar.
-                    while ready.lock().unwrap().len() >= (workers * 3).max(8) {
-                        if cancel.load(Relaxed) || fatal.lock().unwrap().is_some() {
+    if write_cursor < seg_count {
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let session = Arc::clone(session);
+                let all_segs = &all_segs;
+                let next_idx = &next_idx;
+                let write_cursor_atomic = &write_cursor_atomic;
+                let ready = &ready;
+                let ready_bytes = &ready_bytes;
+                let key_cache = &key_cache;
+                let fatal = &fatal;
+                let stop_workers = &stop_workers;
+                handles.push(s.spawn(move || {
+                    active_conns.fetch_add(1, Relaxed);
+                    loop {
+                        if cancel.load(Relaxed) || stop_workers.load(Relaxed) || fatal.lock().unwrap().is_some() {
                             break;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    let mut ok = None;
-                    let mut last_e = String::new();
-                    for attempt in 0..3 {
-                        if cancel.load(Relaxed) {
+                        let idx = next_idx.fetch_add(1, Relaxed);
+                        if idx >= seg_count {
                             break;
                         }
-                        match fetch_bytes(&session, &all_urls[idx as usize], headers, MAX_SEG_BYTES) {
-                            Ok((_, _, data)) => {
-                                if !limiter.acquire(data.len() as u64, Some(cancel)) {
-                                    last_e = "pausado".into();
-                                    break;
-                                }
-                                ok = Some(data);
+                        // Limita o buffer em RAM a <= 64 MiB sem jamais travar o segmento esperado pelo cursor.
+                        while ready_bytes.load(Relaxed) >= HLS_MAX_READY_BYTES
+                            && idx > write_cursor_atomic.load(Relaxed)
+                        {
+                            if cancel.load(Relaxed) || stop_workers.load(Relaxed) || fatal.lock().unwrap().is_some() {
                                 break;
                             }
-                            Err(e) => {
-                                last_e = e;
-                                std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                        if cancel.load(Relaxed) || stop_workers.load(Relaxed) || fatal.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let seg = &all_segs[idx as usize];
+                        let mut ok = None;
+                        let mut last_e = String::new();
+                        for attempt in 0..3 {
+                            if cancel.load(Relaxed) || stop_workers.load(Relaxed) {
+                                break;
+                            }
+                            match fetch_bytes(&session, &seg.url, headers, MAX_SEG_BYTES) {
+                                Ok((_, _, raw_data)) => {
+                                    if !limiter.acquire(raw_data.len() as u64, Some(cancel)) {
+                                        last_e = "pausado".into();
+                                        break;
+                                    }
+                                    let decrypted = match &seg.key {
+                                        HlsKeyMethod::None => Ok(raw_data),
+                                        HlsKeyMethod::Aes128 { uri, iv } => {
+                                            let key_res = {
+                                                let cached = key_cache.lock().unwrap().get(uri).copied();
+                                                match cached {
+                                                    Some(k) => Ok(k),
+                                                    None => fetch_bytes(&session, uri, headers, 1024).and_then(|(_, _, kb)| {
+                                                        if kb.len() != 16 {
+                                                            return Err(format!(
+                                                                "chave HLS AES-128 inválida ({} bytes)",
+                                                                kb.len()
+                                                            ));
+                                                        }
+                                                        let mut arr = [0u8; 16];
+                                                        arr.copy_from_slice(&kb);
+                                                        key_cache.lock().unwrap().insert(uri.clone(), arr);
+                                                        Ok(arr)
+                                                    }),
+                                                }
+                                            };
+                                            match key_res {
+                                                Ok(k) => {
+                                                    let eff_iv = segment_iv(*iv, seg.seq);
+                                                    decrypt_aes128_cbc(&k, &eff_iv, &raw_data)
+                                                }
+                                                Err(e) => Err(e),
+                                            }
+                                        }
+                                        HlsKeyMethod::Unsupported(m) => {
+                                            Err(format!("criptografia HLS não suportada: {m}"))
+                                        }
+                                    };
+                                    match decrypted {
+                                        Ok(data) => {
+                                            ok = Some(data);
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            let retryable = e.starts_with("rede (") || e.starts_with("HTTP 5") || e == "HTTP 429";
+                                            last_e = e;
+                                            if retryable {
+                                                std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                                                continue;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    last_e = e;
+                                    std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                                }
                             }
                         }
-                    }
-                    if let Some(data) = ok {
-                        let got = done_bytes.fetch_add(data.len() as u64, Relaxed) + data.len() as u64;
-                        let est_total = (got / (idx + 1).max(1)) * seg_count;
-                        total_bytes.store(est_total.max(got), Relaxed);
-                        ready.lock().unwrap().insert(idx, data);
-                    } else {
-                        let mut f = fatal.lock().unwrap();
-                        if f.is_none() {
-                            *f = Some(if last_e.is_empty() { "pausado".into() } else { last_e });
+                        if let Some(data) = ok {
+                            let len = data.len();
+                            let got = done_bytes.fetch_add(len as u64, Relaxed) + len as u64;
+                            let est_total = (got / (idx + 1).max(1)) * seg_count;
+                            total_bytes.store(est_total.max(got), Relaxed);
+                            ready_bytes.fetch_add(len, Relaxed);
+                            ready.lock().unwrap().insert(idx, data);
+                        } else {
+                            let mut f = fatal.lock().unwrap();
+                            if f.is_none() {
+                                *f = Some(if last_e.is_empty() { "pausado".into() } else { last_e });
+                            }
+                            break;
                         }
-                        break;
                     }
-                }
-                active_conns.fetch_sub(1, Relaxed);
-            }));
-        }
-
-        // Thread principal drena segmentos em ordem para o disco assim que ficam prontos.
-        while write_cursor < seg_count {
-            if cancel.load(Relaxed) || fatal.lock().unwrap().is_some() {
-                break;
+                    active_conns.fetch_sub(1, Relaxed);
+                }));
             }
-            let chunk = ready.lock().unwrap().remove(&write_cursor);
-            if let Some(bytes) = chunk {
-                if let Err(e) = out_file.write_all(&bytes) {
-                    *writer_err.lock().unwrap() = Some(format!("gravar: {e}"));
-                    cancel.store(true, Relaxed);
+
+            // Thread principal drena segmentos contíguos em ordem e persiste o sidecar `.hls`.
+            let mut last_sc_save = std::time::Instant::now();
+            while write_cursor < seg_count {
+                if cancel.load(Relaxed) || fatal.lock().unwrap().is_some() {
                     break;
                 }
-                write_cursor += 1;
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                let chunk = ready.lock().unwrap().remove(&write_cursor);
+                if let Some(bytes) = chunk {
+                    ready_bytes.fetch_sub(bytes.len(), Relaxed);
+                    if let Err(e) = out_file.write_all(&bytes) {
+                        *writer_err.lock().unwrap() = Some(format!("gravar: {e}"));
+                        stop_workers.store(true, Relaxed);
+                        break;
+                    }
+                    written_bytes += bytes.len() as u64;
+                    write_cursor += 1;
+                    write_cursor_atomic.store(write_cursor, Relaxed);
+                    if last_sc_save.elapsed() >= std::time::Duration::from_millis(250) {
+                        let _ = out_file.flush();
+                        save_hls_sidecar(
+                            &sidecar_path,
+                            &HlsSidecar {
+                                playlist_url: cur_url.clone(),
+                                is_fmp4,
+                                written_segments: write_cursor,
+                                written_bytes,
+                            },
+                        );
+                        last_sc_save = std::time::Instant::now();
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
             }
-        }
 
-        for h in handles {
-            let _ = h.join();
-        }
-    });
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+    }
 
+    let _ = out_file.flush();
     drop(out_file);
+    let w_err = writer_err.into_inner().unwrap();
+    if let Some(e) = w_err {
+        if write_cursor > 0 {
+            save_hls_sidecar(
+                &sidecar_path,
+                &HlsSidecar {
+                    playlist_url: cur_url,
+                    is_fmp4,
+                    written_segments: write_cursor,
+                    written_bytes,
+                },
+            );
+            done_bytes.store(written_bytes, Relaxed);
+        } else {
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&sidecar_path);
+        }
+        return Err(e);
+    }
     if cancel.load(Relaxed) {
-        let _ = std::fs::remove_file(&part_path);
+        // Mantém `.prisma-part` e `.hls` intactos para retomada a partir de `write_cursor`!
+        save_hls_sidecar(
+            &sidecar_path,
+            &HlsSidecar {
+                playlist_url: cur_url,
+                is_fmp4,
+                written_segments: write_cursor,
+                written_bytes,
+            },
+        );
+        done_bytes.store(written_bytes, Relaxed);
         return Err("pausado".into());
     }
-    if let Some(e) = writer_err.into_inner().unwrap().or_else(|| fatal.into_inner().unwrap()) {
-        let _ = std::fs::remove_file(&part_path);
+    if let Some(e) = fatal.into_inner().unwrap() {
+        if write_cursor > 0 {
+            save_hls_sidecar(
+                &sidecar_path,
+                &HlsSidecar {
+                    playlist_url: cur_url,
+                    is_fmp4,
+                    written_segments: write_cursor,
+                    written_bytes,
+                },
+            );
+            done_bytes.store(written_bytes, Relaxed);
+        } else {
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&sidecar_path);
+        }
         return Err(e);
     }
 
+    let _ = std::fs::remove_file(&sidecar_path);
     let final_path = unique_path(dest_dir, &final_name);
     std::fs::rename(&part_path, &final_path).map_err(|e| format!("finalizar arquivo: {e}"))?;
 
@@ -1234,8 +1678,11 @@ mod tests {
             parse_m3u8("https://cdn.ex/v/hd/index.m3u8", media).unwrap(),
             HlsPlan::Media {
                 init_url: Some("https://cdn.ex/v/hd/init.mp4".into()),
-                segments: vec!["https://cdn.ex/v/hd/seg0.m4s".into(), "https://cdn.ex/v/hd/seg1.m4s".into()],
-                encrypted: false,
+                segments: vec![
+                    HlsSegment { url: "https://cdn.ex/v/hd/seg0.m4s".into(), seq: 0, key: HlsKeyMethod::None },
+                    HlsSegment { url: "https://cdn.ex/v/hd/seg1.m4s".into(), seq: 1, key: HlsKeyMethod::None },
+                ],
+                unsupported_crypto: false,
                 is_fmp4: true,
             }
         );
@@ -1532,6 +1979,244 @@ assert ctx is not None
         assert!(!can_retry_without_cookies(ig_url, true, "HTTP Error 429: Too Many Requests"));
         assert!(format_ytdlp_error(ig_url, "HTTP Error 401: Unauthorized".into()).contains("Instagram recusou acesso"));
         assert_eq!(format_ytdlp_error(ig_url, "HTTP Error 429: Too Many Requests".into()), "HTTP Error 429: Too Many Requests");
+    }
+
+    fn test_encrypt_aes128_cbc(key: &[u8; 16], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+        use windows::Win32::Security::Cryptography::BCryptEncrypt;
+        let pad = 16 - (plain.len() % 16);
+        let mut padded = Vec::with_capacity(plain.len() + pad);
+        padded.extend_from_slice(plain);
+        padded.resize(plain.len() + pad, pad as u8);
+
+        let alg = open_aes_cbc_alg().unwrap();
+        let mut key_h = BCRYPT_KEY_HANDLE::default();
+        unsafe {
+            BCryptGenerateSymmetricKey(alg.0, &mut key_h, None, key, 0).ok().unwrap();
+        }
+        let key_guard = CngKeyGuard(key_h);
+        let mut iv_buf = *iv;
+        let mut out = vec![0u8; padded.len()];
+        let mut wrote = 0u32;
+        unsafe {
+            BCryptEncrypt(
+                key_guard.0,
+                Some(&padded),
+                None,
+                Some(&mut iv_buf),
+                Some(&mut out),
+                &mut wrote,
+                BCRYPT_FLAGS(0),
+            )
+            .ok()
+            .unwrap();
+        }
+        assert_eq!(wrote as usize, padded.len());
+        out
+    }
+
+    #[test]
+    fn cng_aes128_cbc_decripta_e_rejeita_padding_invalido() {
+        let key = [0x11u8; 16];
+        let iv = [0x22u8; 16];
+        for sz in [0usize, 1, 15, 16, 17, 4096] {
+            let plain: Vec<u8> = (0..sz).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+            let ct = test_encrypt_aes128_cbc(&key, &iv, &plain);
+            let dec = decrypt_aes128_cbc(&key, &iv, &ct).expect("decrypt");
+            assert_eq!(dec, plain);
+        }
+        // Rejeita tamanho não múltiplo de 16 e chave errada (padding corrompido).
+        assert!(decrypt_aes128_cbc(&key, &iv, &[1u8; 15]).is_err());
+        let ct = test_encrypt_aes128_cbc(&key, &iv, b"dados secretos de teste hls");
+        assert!(decrypt_aes128_cbc(&[0x99u8; 16], &iv, &ct).is_err());
+    }
+
+    #[test]
+    fn parse_hls_aes128_rotacao_chaves_e_iv_implicito() {
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-KEY:METHOD=AES-128,URI=\"k1.key\"
+#EXTINF:4.0,
+seg10.ts
+#EXT-X-KEY:METHOD=AES-128,URI=\"k2.key\",IV=0x000000000000000000000000000000FF
+#EXTINF:4.0,
+seg11.ts
+#EXT-X-KEY:METHOD=NONE
+#EXTINF:4.0,
+seg12.ts
+";
+        let plan = parse_m3u8("https://cdn.ex/v/media.m3u8", m3u8).unwrap();
+        let HlsPlan::Media { segments, unsupported_crypto, .. } = plan else {
+            panic!("esperava Media");
+        };
+        assert!(!unsupported_crypto);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].seq, 10);
+        assert_eq!(
+            segments[0].key,
+            HlsKeyMethod::Aes128 { uri: "https://cdn.ex/v/k1.key".into(), iv: None }
+        );
+        let mut expected_iv = [0u8; 16];
+        expected_iv[15] = 0xFF;
+        assert_eq!(segments[1].seq, 11);
+        assert_eq!(
+            segments[1].key,
+            HlsKeyMethod::Aes128 { uri: "https://cdn.ex/v/k2.key".into(), iv: Some(expected_iv) }
+        );
+        assert_eq!(segments[2].seq, 12);
+        assert_eq!(segments[2].key, HlsKeyMethod::None);
+    }
+
+    #[test]
+    fn download_hls_aes128_e_retomada_sidecar() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let k1 = [0x33u8; 16];
+        let k2 = [0x77u8; 16];
+        let explicit_iv = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0xAA];
+        let plain_segs: Vec<Vec<u8>> = (0..6).map(|i| vec![0x47u8 + i; 8192 + i as usize * 17]).collect();
+        let expected: Vec<u8> = plain_segs.iter().flatten().copied().collect();
+        let enc_segs: Vec<Vec<u8>> = plain_segs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let seq = 100 + i as u64;
+                if i < 3 {
+                    test_encrypt_aes128_cbc(&k1, &segment_iv(None, seq), p)
+                } else {
+                    test_encrypt_aes128_cbc(&k2, &explicit_iv, p)
+                }
+            })
+            .collect();
+        let enc_arc = Arc::new(enc_segs);
+        let seg_hits = Arc::new(Mutex::new(vec![0u32; 6]));
+        let seg_hits2 = Arc::clone(&seg_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let enc_segs = Arc::clone(&enc_arc);
+                        let hits = Arc::clone(&seg_hits2);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut r = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if r.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let path = line.split_whitespace().nth(1).unwrap_or("/");
+                            let body: Vec<u8> = if path == "/media.m3u8" {
+                                b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-KEY:METHOD=AES-128,URI=\"k1.key\"\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXTINF:2.0,\nseg2.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"k2.key\",IV=0x010203040506070800000000000000AA\n#EXTINF:2.0,\nseg3.ts\n#EXTINF:2.0,\nseg4.ts\n#EXTINF:2.0,\nseg5.ts\n".to_vec()
+                            } else if path == "/k1.key" {
+                                k1.to_vec()
+                            } else if path == "/k2.key" {
+                                k2.to_vec()
+                            } else if let Some(idx) = path.strip_prefix("/seg").and_then(|s| s.strip_suffix(".ts")).and_then(|n| n.parse::<usize>().ok()) {
+                                hits.lock().unwrap()[idx] += 1;
+                                if idx == 3 {
+                                    std::thread::sleep(Duration::from_millis(80));
+                                }
+                                enc_segs.get(idx).cloned().unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&body);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("prisma-hls-aes-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("enc_video.ts.prisma-part");
+        let sidecar = hls_sidecar_path(&part);
+        let session = Arc::new(Session::new().unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = AtomicU32::new(0);
+        let done = AtomicU64::new(0);
+        let total = AtomicU64::new(0);
+        let limiter = RateLimiter::new(0);
+
+        // Passada 1: pausa após drenar os primeiros segmentos.
+        let c2 = Arc::clone(&cancel);
+        let p_check = part.clone();
+        let pauser = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < Duration::from_secs(3) {
+                if std::fs::metadata(&p_check).is_ok_and(|m| m.len() >= 8192) {
+                    c2.store(true, Relaxed);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let r1 = download_hls_with_part(
+            &session,
+            &format!("http://127.0.0.1:{port}/media.m3u8"),
+            &[],
+            &dir,
+            Some(&part),
+            Some("enc_video"),
+            1,
+            VideoQuality::Best,
+            false,
+            &cancel,
+            &active,
+            &done,
+            &total,
+            &limiter,
+            &|_| {},
+        );
+        let _ = pauser.join();
+        assert_eq!(r1.err().as_deref(), Some("pausado"));
+        assert!(part.is_file(), ".prisma-part deve ser mantido na pausa HLS");
+        assert!(sidecar.is_file(), "sidecar .hls deve existir na pausa");
+        let sc = load_hls_sidecar(&sidecar).expect("sidecar válido");
+        assert!(sc.written_segments >= 1);
+        let hits_before_resume = seg_hits.lock().unwrap()[0];
+
+        // Passada 2: retoma do sidecar e valida conteúdo decifrado byte-a-byte.
+        cancel.store(false, Relaxed);
+        let out = download_hls_with_part(
+            &session,
+            &format!("http://127.0.0.1:{port}/media.m3u8"),
+            &[],
+            &dir,
+            Some(&part),
+            Some("enc_video"),
+            4,
+            VideoQuality::Best,
+            false,
+            &cancel,
+            &active,
+            &done,
+            &total,
+            &limiter,
+            &|_| {},
+        )
+        .expect("retomada HLS AES-128");
+
+        assert_eq!(seg_hits.lock().unwrap()[0], hits_before_resume, "segmento 0 já gravado não deve ser rebaixado");
+        assert!(!sidecar.exists(), "sidecar .hls deve ser removido ao concluir");
+        assert_eq!(std::fs::read(&out).unwrap(), expected);
+
+        stop.store(true, Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
