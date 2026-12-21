@@ -455,6 +455,7 @@ pub struct Chunks {
 impl Chunks {
     /// Um bloco qualquer cortado em pedaços de até `space` bytes, sem continuação (o do NVENC: o
     /// quadro só vale inteiro).
+    #[cfg(test)]
     pub fn plain(data: &[u8], space: usize) -> Self {
         let mut parts: Vec<Vec<u8>> = data.chunks(space).map(<[u8]>::to_vec).collect();
         if parts.is_empty() {
@@ -496,15 +497,40 @@ pub fn join(parts: Vec<Option<Vec<u8>>>, more: &[bool]) -> Vec<Vec<u8>> {
 
 // ---------- Host ----------
 
+/// Calcula o orçamento por quadro (bytes) e o fator de quantização/deadzone efetivo para o PyroWave.
+///
+/// Como o PyroWave é intra wavelet em taxa controlada por orçamento de bytes por quadro, reduzir
+/// a taxa aumenta o fator de quantização efetivo `Q ~ 1/sqrt(R/R0)` (lei R-D de wavelets), além
+/// de reservar folga nas bandas de baixa frequência quando a rede aperta.
+pub fn compute_budget_and_scale(bits: u64, base_bits: u64, fps: u32, vf: VideoFmt) -> (usize, f32) {
+    let fps = fps.max(1) as u64;
+    let min_bytes: usize = if vf.yuv444 { 16 * 1024 } else { 8 * 1024 };
+    let max_bytes: usize = ((MAX_BITS as u64) / 8 / fps).max(min_bytes as u64) as usize;
+    let ratio = (bits as f64 / base_bits.max(1) as f64).clamp(0.15, 2.0);
+    let quant_scale = (1.0 / ratio.sqrt()) as f32;
+    // Em congestão forte (quant_scale > 1.0), reserva uma pequena margem no orçamento de alta
+    // frequência para proteger as bandas críticas (sub-bandas base) contra estouro de pacotes.
+    let headroom = 1.0 - ((quant_scale - 1.0) * 0.08).clamp(0.0, 0.12) as f64;
+    let raw = ((bits as f64 / 8.0 / fps as f64) * headroom).round() as usize;
+    (raw.clamp(min_bytes, max_bytes), quant_scale)
+}
+
 /// Codificador do host. A captura escreve em [`WaveEncoder::input`] (BGRA, ou R10G10B10A2 em PQ e
 /// BT.2020 no HDR10, no tamanho da tela) e cada quadro sai em pacotes do PyroWave, cada um cabendo
-/// num datagrama.
+/// num datagrama. Suporta adaptação dinâmica de bitrate e quantização em tempo real sem reiniciar.
 pub struct WaveEncoder {
     pub vf: VideoFmt,
     input: ID3D11Texture2D,
     img: Img,
     view: ImageView,
     enc: Enc,
+    fps: u32,
+    base_bits: u64,
+    cur_bits: u64,
+    /// Fator efetivo de quantização/deadzone (1.0 na taxa nominal, >1.0 sob congestão).
+    quant_scale: f32,
+    /// Número de bandas wavelet marcadas como críticas (2 normalmente, 1 sob congestão extrema).
+    critical_bands: i32,
     /// Teto de bytes por quadro.
     budget: usize,
     packets: Vec<Packet>,
@@ -530,8 +556,26 @@ impl WaveEncoder {
             }
             let mut query = None;
             d.dev.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut query))?;
-            let budget = (bits / 8 / fps.max(1) as u64).max(4096) as usize;
-            Ok(Self { vf, input, img, view, enc, budget, packets: Vec::new(), bits: Vec::new(), query: query.unwrap(), gpu })
+            let fps = fps.max(1);
+            let base_bits = bits.max(4_000_000);
+            let (budget, quant_scale) = compute_budget_and_scale(base_bits, base_bits, fps, vf);
+            Ok(Self {
+                vf,
+                input,
+                img,
+                view,
+                enc,
+                fps,
+                base_bits,
+                cur_bits: base_bits,
+                quant_scale,
+                critical_bands: CRITICAL_BANDS,
+                budget,
+                packets: Vec::new(),
+                bits: Vec::new(),
+                query: query.unwrap(),
+                gpu,
+            })
         }
     }
 
@@ -543,9 +587,106 @@ impl WaveEncoder {
         format!("PyroWave {} por Vulkan, teto de {} KB por quadro", fmt_name(self.vf), self.budget / 1024)
     }
 
-    /// Codifica o que o D3D11 escreveu em `input` e devolve o quadro em pedaços de até `space` bytes.
-    pub fn encode(&mut self, ctx: &ID3D11DeviceContext, space: usize) -> Result<Chunks> {
-        self.encode_with(ctx, space, true)
+    /// Ajusta dinamicamente o bitrate e a escala de quantização/deadzone do PyroWave sem reiniciar
+    /// o codificador Vulkan. Cortes de congestão entram imediatamente; subidas têm rampa suave (<=15%).
+    pub fn set_bitrate(&mut self, target_bits: u64) -> bool {
+        let clamped = target_bits.clamp(4_000_000, MAX_BITS as u64);
+        let next_bits = if clamped < self.cur_bits {
+            clamped
+        } else {
+            let max_step_up = (self.cur_bits as u128 * 115 / 100) as u64;
+            clamped.min(max_step_up.max(self.cur_bits + 500_000))
+        };
+        let (budget, quant_scale) = compute_budget_and_scale(next_bits, self.base_bits, self.fps, self.vf);
+        let changed = budget != self.budget || next_bits != self.cur_bits;
+        self.cur_bits = next_bits;
+        self.budget = budget;
+        self.quant_scale = quant_scale;
+        self.critical_bands = if next_bits * 100 < self.base_bits * 35 { 1 } else { CRITICAL_BANDS };
+        changed || next_bits == clamped
+    }
+
+    /// Caminho sem alocações por pacote: codifica `input` e escreve os pacotes diretamente no `PacketSlab`
+    /// (com sinalização `more`, `critical` e contagem exata de pacotes base para isolamento Dual-Tier).
+    pub fn encode_into_slab(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        space: usize,
+        frame: u32,
+        pts: i64,
+        slab: &mut super::fec::PacketSlab,
+    ) -> Result<usize> {
+        unsafe {
+            let api = self.gpu.api;
+            let r = ExtRef { image: self.img, queue_family_index: VK_QUEUE_FAMILY_EXTERNAL };
+            let (cs, planes, mid) = if self.vf.hdr10 {
+                (VK_COLOR_SPACE_HDR10_ST2084, VK_FORMAT_R16_UNORM, 0.5)
+            } else {
+                (VK_COLOR_SPACE_SRGB_NONLINEAR, VK_FORMAT_R8_UNORM, 128.0 / 255.0)
+            };
+            let info = ScaledInfo {
+                view: self.view,
+                input_color_space: cs,
+                output_color_space: cs,
+                intermediate_plane_format: planes,
+                ycbcr_chroma_midpoint: mid,
+                force_linear_filtering: false,
+                skip_dither: false,
+                crop_rect: std::ptr::null(),
+                ycbcr_range: 0,
+                ycbcr_range_bit_depth: 0,
+            };
+            let before = self.gpu.d3d_done(ctx)?;
+            let acquire = SyncOp { images: &r, num_images: 1, semaphore: self.gpu.sem, value: before };
+            self.gpu.t += 1;
+            let release = SyncOp { images: &r, num_images: 1, semaphore: self.gpu.sem, value: self.gpu.t };
+            check((api.encoder_encode_gpu_scaled)(self.enc, &acquire, &release, &info, &self.budget), "codificar")?;
+            self.gpu.ctx4.Wait(&self.gpu.fence, self.gpu.t)?;
+
+            let (mut n, mut crit) = (0, 0);
+            check((api.encoder_compute_num_packets)(self.enc, space, &mut n), "contar os pacotes")?;
+            check((api.encoder_compute_num_critical_packets)(self.enc, self.critical_bands, space, 0, &mut crit), "contar os pacotes críticos")?;
+            self.packets.resize(n, Packet::default());
+            let (mut bs, mut bs_size, mut meta, mut meta_size) = (std::ptr::null(), 0usize, std::ptr::null(), 0usize);
+            check((api.encoder_get_mapped_raw_bitstream)(self.enc, &mut bs, &mut bs_size, &mut meta, &mut meta_size), "ler o quadro")?;
+            self.bits.resize(bs_size + 4096, 0);
+            let mut got = 0;
+            check((api.encoder_packetize)(self.enc, self.packets.as_mut_ptr(), space, &mut got, self.bits.as_mut_ptr() as *mut c_void, self.bits.len()), "empacotar")?;
+
+            let count_pkts = got.min(n);
+            let total_chunks: usize = self.packets[..count_pkts].iter().map(|p| p.size.div_ceil(space).max(1)).sum();
+            let total_u16 = total_chunks.min(u16::MAX as usize) as u16;
+            slab.clear();
+            let mut idx = 0u16;
+            let mut critical_chunks = 0usize;
+            let mut dup_done = false;
+            for (i, p) in self.packets[..count_pkts].iter().enumerate() {
+                let slice = &self.bits[p.offset..p.offset + p.size];
+                let pieces = slice.len().div_ceil(space).max(1);
+                for (j, ch) in slice.chunks(space).enumerate() {
+                    if idx >= total_u16 {
+                        break;
+                    }
+                    let more = j + 1 < pieces;
+                    let hdr = super::video_head(frame, idx, total_u16, more, pts);
+                    slab.push_header_payload(&hdr, ch);
+                    idx = idx.saturating_add(1);
+                }
+                if i < crit {
+                    critical_chunks = idx as usize;
+                }
+                // Coloca as duplicatas das bandas críticas logo após os pacotes críticos (antes do
+                // detalhe fino) para que convidados Secondary com cap de sub-bandas mantenham a proteção.
+                if !dup_done && i + 1 == crit.min(count_pkts) {
+                    dup_done = true;
+                    let crit_len = critical_chunks.min(slab.len());
+                    for c_i in 0..crit_len {
+                        slab.dup_packet(c_i);
+                    }
+                }
+            }
+            Ok(critical_chunks.saturating_mul(2))
+        }
     }
 
     /// `fenced` falso é só para medir: a CPU espera o D3D11 terminar antes de pedir ao Vulkan.
@@ -589,7 +730,7 @@ impl WaveEncoder {
             // Daqui em diante a CPU espera a GPU terminar o quadro.
             let (mut n, mut crit) = (0, 0);
             check((api.encoder_compute_num_packets)(self.enc, space, &mut n), "contar os pacotes")?;
-            check((api.encoder_compute_num_critical_packets)(self.enc, CRITICAL_BANDS, space, 0, &mut crit), "contar os pacotes críticos")?;
+            check((api.encoder_compute_num_critical_packets)(self.enc, self.critical_bands, space, 0, &mut crit), "contar os pacotes críticos")?;
             self.packets.resize(n, Packet::default());
             let (mut bs, mut bs_size, mut meta, mut meta_size) = (std::ptr::null(), 0usize, std::ptr::null(), 0usize);
             check((api.encoder_get_mapped_raw_bitstream)(self.enc, &mut bs, &mut bs_size, &mut meta, &mut meta_size), "ler o quadro")?;
@@ -663,6 +804,8 @@ pub struct WaveDecoder {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     smp: ID3D11SamplerState,
+    /// Cache de RTV por ponteiro de backbuffer para evitar `CreateRenderTargetView` por quadro.
+    rtv_cache: Option<(usize, ID3D11RenderTargetView)>,
     gpu: Gpu,
 }
 
@@ -722,7 +865,7 @@ impl WaveDecoder {
                     return Err(e);
                 }
             };
-            Ok(Self { w, h, vf, imgs, views, srvs, _planes: planes, dec, vs, ps, smp, gpu })
+            Ok(Self { w, h, vf, imgs, views, srvs, _planes: planes, dec, vs, ps, smp, rtv_cache: None, gpu })
         }
     }
 
@@ -757,12 +900,25 @@ impl WaveDecoder {
         }
     }
 
+    /// Solta o RTV em cache (obrigatório antes de `IDXGISwapChain::ResizeBuffers`).
+    pub fn clear_rtv_cache(&mut self) {
+        self.rtv_cache = None;
+    }
+
     /// Desenha o último quadro em `target`, no retângulo `r`, com preto em volta.
     pub fn draw(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, target: &ID3D11Texture2D, r: RECT) -> Result<()> {
         unsafe {
-            let mut rtv = None;
-            dev.CreateRenderTargetView(target, None, Some(&mut rtv))?;
-            let rtv = rtv.unwrap();
+            let key = target.as_raw() as usize;
+            let rtv = match &self.rtv_cache {
+                Some((k, v)) if *k == key => v.clone(),
+                _ => {
+                    let mut v = None;
+                    dev.CreateRenderTargetView(target, None, Some(&mut v))?;
+                    let v = v.unwrap();
+                    self.rtv_cache = Some((key, v.clone()));
+                    v
+                }
+            };
             ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             let vp = D3D11_VIEWPORT {
                 TopLeftX: r.left as f32,
@@ -1135,5 +1291,20 @@ mod tests {
         let three = vec![Some(vec![1]), None, Some(vec![3])];
         assert_eq!(join(three, &[true, true, false]), Vec::<Vec<u8>>::new());
         assert_eq!(Chunks::plain(&[], 4).parts, vec![Vec::<u8>::new()]);
+    }
+
+    #[test]
+    fn pyrowave_live_bitrate_and_quantizer_scaling() {
+        let base = auto_bits(1920, 1080, 60, VideoFmt::default());
+        let (b_full, q_full) = compute_budget_and_scale(base, base, 60, VideoFmt::default());
+        let (b_half, q_half) = compute_budget_and_scale(base / 2, base, 60, VideoFmt::default());
+        let (b_low, q_low) = compute_budget_and_scale(base / 4, base, 60, VideoFmt::default());
+        assert!((q_full - 1.0).abs() < 1e-4);
+        assert!(q_half > 1.3 && q_half < 1.5, "esperado sqrt(2) ~= 1.414, obtido {q_half}");
+        assert!(q_low > 1.9 && q_low < 2.1, "esperado sqrt(4) ~= 2.0, obtido {q_low}");
+        assert!(b_low < b_half && b_half < b_full);
+        // 4:4:4 respeita piso mínimo maior mesmo em bitrates extremos.
+        let (b_min, _) = compute_budget_and_scale(500_000, base, 60, VideoFmt { yuv444: true, ..Default::default() });
+        assert_eq!(b_min, 16 * 1024);
     }
 }

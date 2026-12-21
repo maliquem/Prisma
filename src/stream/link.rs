@@ -4,9 +4,54 @@
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::SetEvent;
+
 use super::MTU;
+
+/// Refcounted Win32 Event wrapper so detached async tasks can never call `SetEvent`
+/// concurrently with or after `CloseHandle` (prevents use-after-close / recycled HANDLE races).
+pub struct WakeHandle {
+    raw: Mutex<Option<isize>>,
+}
+
+impl WakeHandle {
+    pub fn new(ev: HANDLE) -> Arc<Self> {
+        Arc::new(Self { raw: Mutex::new(Some(ev.0 as isize)) })
+    }
+
+    pub fn handle(&self) -> Option<HANDLE> {
+        self.raw.lock().unwrap().map(|h| HANDLE(h as *mut _))
+    }
+
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    pub fn pulse(&self) {
+        let g = self.raw.lock().unwrap();
+        if let Some(h) = *g {
+            unsafe {
+                let _ = SetEvent(HANDLE(h as *mut _));
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        let mut g = self.raw.lock().unwrap();
+        if let Some(h) = g.take() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(h as *mut _));
+            }
+        }
+    }
+}
+
+impl Drop for WakeHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 
 pub enum Poll {
     /// Pacote do outro lado, com este tamanho.
@@ -39,6 +84,18 @@ pub trait Link: Send + Sync {
     /// sai o PyroWave, que gasta centenas de Mbit/s.
     fn near(&self) -> bool {
         false
+    }
+    /// Registra um evento Win32 sincronizado ([`WakeHandle`]) para acordar `WaitForMultipleObjects`
+    /// no instante em que chegar um datagrama, eliminando polling de 1 ms sem risco de use-after-close.
+    fn attach_wakeup(&self, _event: Option<Arc<WakeHandle>>) {}
+    /// Verdadeiro durante uma reconexão rápida de sessão (mantém a janela e os controles abertos).
+    fn is_reconnecting(&self) -> bool {
+        false
+    }
+    /// Verdadeiro quando o tráfego está passando por relé (usado no planejador Dual-Tier Co-op).
+    fn is_relayed(&self) -> bool {
+        let r = self.route();
+        r.contains("relé") || r.contains("relay")
     }
 }
 

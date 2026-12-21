@@ -12,6 +12,17 @@ use super::mux::{Codec, Pkt};
 #[cfg(feature = "stream")]
 use super::nvenc::Nvenc;
 
+/// Região de interesse (ROI) para dar prioridade de QP ao cursor, mira e faixas de HUD.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoiFocus {
+    /// Posição X normalizada em `[0.0, 1.0]`.
+    pub x: f32,
+    /// Posição Y normalizada em `[0.0, 1.0]`.
+    pub y: f32,
+    /// Dá prioridade extra ao centro (mira) e faixas superior/inferior de HUD.
+    pub hud_boost: bool,
+}
+
 /// Formato do vídeo além do comum (4:2:0, 8 bits, SDR). Os dois só existem no NVENC direto.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct VideoFmt {
@@ -160,6 +171,26 @@ impl LiveEncoder {
             LiveEncoder::Mf(_) | LiveEncoder::Amf(_) => false,
             #[cfg(feature = "stream")]
             LiveEncoder::Nv(n) => unsafe { n.invalidate(pts) },
+        }
+    }
+
+    /// Atualiza a região de interesse (ROI) em torno do cursor/HUD no NVENC ou AMF.
+    pub fn set_roi(&mut self, focus: Option<RoiFocus>) {
+        match self {
+            LiveEncoder::Mf(_) => {}
+            LiveEncoder::Amf(a) => a.set_roi(focus),
+            #[cfg(feature = "stream")]
+            LiveEncoder::Nv(n) => unsafe { n.set_roi(focus) },
+        }
+    }
+
+    /// Devolve o buffer de bitstream já empacotado para reuso sem realocação por quadro.
+    pub fn recycle_buf(&mut self, buf: Vec<u8>) {
+        match self {
+            LiveEncoder::Mf(_) => {}
+            LiveEncoder::Amf(a) => a.recycle_buf(buf),
+            #[cfg(feature = "stream")]
+            LiveEncoder::Nv(n) => n.recycle_buf(buf),
         }
     }
 }

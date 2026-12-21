@@ -467,6 +467,31 @@ unsafe fn build(s: &Shape) -> Option<HCURSOR> {
     c.ok().map(|i| HCURSOR(i.0))
 }
 
+/// Acumula deslocamentos relativos de alta taxa (1000 Hz `WM_INPUT`) sem saturar `i16` e sem
+/// inundar pacotes UDP quando múltiplos eventos chegam no mesmo intervalo.
+#[cfg(any(feature = "stream", test))]
+pub(super) fn coalesce_rel(events: &mut Vec<Input>, mut dx: i32, mut dy: i32) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    if let Some(Input::Rel { dx: lx, dy: ly }) = events.last_mut() {
+        let nx = *lx as i32 + dx;
+        let ny = *ly as i32 + dy;
+        if (i16::MIN as i32..=i16::MAX as i32).contains(&nx) && (i16::MIN as i32..=i16::MAX as i32).contains(&ny) {
+            *lx = nx as i16;
+            *ly = ny as i16;
+            return;
+        }
+    }
+    while dx != 0 || dy != 0 {
+        let sx = dx.clamp(i16::MIN as i32, i16::MAX as i32);
+        let sy = dy.clamp(i16::MIN as i32, i16::MAX as i32);
+        events.push(Input::Rel { dx: sx as i16, dy: sy as i16 });
+        dx -= sx;
+        dy -= sy;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,5 +666,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn coalesce_rel_preserves_high_rate_deltas_without_overflow() {
+        let mut evs = Vec::new();
+        coalesce_rel(&mut evs, 10, -5);
+        coalesce_rel(&mut evs, 20, -10);
+        assert_eq!(evs, vec![Input::Rel { dx: 30, dy: -15 }]);
+        // Saturação acima de i16::MAX divide em múltiplos eventos sem perder nenhum pixel.
+        coalesce_rel(&mut evs, 40_000, 0);
+        let sum_x: i32 = evs.iter().map(|e| match *e { Input::Rel { dx, .. } => dx as i32, _ => 0 }).sum();
+        assert_eq!(sum_x, 40_030);
     }
 }

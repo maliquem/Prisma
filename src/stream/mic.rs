@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::eCapture;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
+use super::audio_dsp::MicDenoiser;
 use super::view::{play_until, Speaker};
 use super::*;
 use crate::capture::sound;
@@ -73,9 +74,14 @@ fn mic_step<S>(
     false
 }
 
-/// Quem assiste: capta a entrada padrão e manda ao host enquanto ele der a permissão, até `quit`.
-// shortcut: PCM de 16 bits (~770 kbit/s falando); passar para o Opus quando ele chegar ao compartilhamento.
+/// Quem assiste: capta a entrada padrão, aplica filtro espectral/anti-clique leve e manda ao host
+/// enquanto ele der a permissão, até `quit`.
 pub(super) fn send_until(link: Arc<dyn Link>, perms: &AtomicU8, quit: &AtomicBool) {
+    let denoise = ClientOpts::load().mic_denoise;
+    send_until_with_denoise(link, perms, quit, denoise);
+}
+
+pub(super) fn send_until_with_denoise(link: Arc<dyn Link>, perms: &AtomicU8, quit: &AtomicBool, denoise: bool) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -86,6 +92,7 @@ pub(super) fn send_until(link: Arc<dyn Link>, perms: &AtomicU8, quit: &AtomicBoo
     let mut block: Vec<i16> = Vec::with_capacity(MIC_BLOCK);
     let mut bytes = Vec::with_capacity(MIC_BLOCK * 2);
     let mut out = Vec::with_capacity(MTU);
+    let mut denoiser = MicDenoiser::new(AUDIO_RATE as f32);
     while !quit.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
         let ok = mic_step(
@@ -108,7 +115,12 @@ pub(super) fn send_until(link: Arc<dyn Link>, perms: &AtomicU8, quit: &AtomicBoo
         for lr in raw.chunks_exact(2) {
             block.push(mono(lr));
             if block.len() == MIC_BLOCK {
-                if block.iter().any(|v| v.unsigned_abs() >= GATE as u16) {
+                let active = if denoise {
+                    denoiser.process_i16(&mut block)
+                } else {
+                    block.iter().any(|v| v.unsigned_abs() >= GATE as u16)
+                };
+                if active {
                     bytes.clear();
                     bytes.extend(block.iter().flat_map(|v| v.to_le_bytes()));
                     write(&mut out, &Msg::Mic(&bytes));
@@ -126,24 +138,40 @@ pub(super) fn send_until(link: Arc<dyn Link>, perms: &AtomicU8, quit: &AtomicBoo
     }
 }
 
-/// O host: toca no CABLE Input o microfone de uma pessoa por vez.
+/// O host: toca o microfone de um convidado por vez — no VB-CABLE quando instalado, ou direto na
+/// saída padrão do Windows quando a captura por processo exclui o próprio Prisma (zero VB-CABLE!).
 pub(super) struct Cable {
     spk: Arc<Speaker>,
     quit: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// Quem fala agora (a chave do aparelho) e quando chegou o último bloco.
     owner: Option<(String, Instant)>,
+    /// Verdadeiro quando está tocando direto na saída padrão (sem VB-CABLE).
+    direct: bool,
 }
 
 impl Cable {
-    /// Começa a tocar no CABLE Input; sem o VB-CABLE, `None`.
-    pub(super) fn open() -> Option<Cable> {
-        let id = crate::sys::vbcable::input_id()?;
+    /// Tenta o VB-CABLE primeiro; se não estiver instalado e `allow_direct` for verdadeiro, toca
+    /// diretamente na saída padrão do host (o host ativa exclusão por processo para zero eco).
+    pub(super) fn open_with_fallback(allow_direct: bool) -> Option<Cable> {
+        let (id, direct) = match crate::sys::vbcable::input_id() {
+            Some(id) => (id, false),
+            None if allow_direct => (String::new(), true),
+            None => return None,
+        };
         let spk = Arc::new(Speaker::new(false));
         let quit = Arc::new(AtomicBool::new(false));
         let (s2, q2) = (spk.clone(), quit.clone());
         let thread = std::thread::Builder::new().name("compartilhar-microfone".into()).spawn(move || play_until(&s2, &q2, &id)).ok();
-        Some(Cable { spk, quit, thread, owner: None })
+        if direct {
+            eprintln!("microfone: reproduzindo voz do convidado direto na saída padrão (sem VB-CABLE, com exclusão de eco)");
+        }
+        Some(Cable { spk, quit, thread, owner: None, direct })
+    }
+
+    /// Verdadeiro quando a voz do convidado está saindo diretamente na saída padrão do host.
+    pub(super) fn is_direct(&self) -> bool {
+        self.direct
     }
 
     /// Um bloco de `who`. Outro falando há menos de [`HOLD`]: o bloco cai.
@@ -193,7 +221,7 @@ mod tests {
 
     #[test]
     fn uma_voz_por_vez() {
-        let mut c = Cable { spk: Arc::new(Speaker::new(false)), quit: Arc::new(AtomicBool::new(false)), thread: None, owner: None };
+        let mut c = Cable { spk: Arc::new(Speaker::new(false)), quit: Arc::new(AtomicBool::new(false)), thread: None, owner: None, direct: false };
         c.push("a", &[1, 0, 2, 0]);
         c.push("b", &[3, 0]);
         // Os dois blocos de "a" em estéreo; "b" esperou a vez.

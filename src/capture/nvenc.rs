@@ -20,8 +20,58 @@ use windows::core::{Error, Interface, Result};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D11::*;
 
-use super::live_enc::VideoFmt;
+use super::live_enc::{RoiFocus, VideoFmt};
 use super::mux::{Codec, Pkt};
+
+/// Preenche o mapa de delta QP por macrobloco/CTU do NVENC (zero alocações após o primeiro quadro).
+///
+/// - Zona focal ao redor do cursor (raio normalizado `0.08`): `-6` QP (texto e ponteiro muito nítidos).
+/// - Halo intermediário (`0.16`): `-3` QP.
+/// - Com `hud_boost`: centro/mira (`±0.04`) recebe até `-5` QP e faixas HUD (10% topo/rodapé) até `-2` QP.
+/// - Periferia distante: `+1` QP para conservar orçamento CBR VBV a favor do foco e da HUD.
+pub fn build_qp_delta_map(w: u32, h: u32, block_size: u32, focus: RoiFocus, out: &mut Vec<i8>) {
+    let blk = block_size.max(16);
+    let cols = w.div_ceil(blk) as usize;
+    let rows = h.div_ceil(blk) as usize;
+    let total = cols * rows;
+    out.clear();
+    out.resize(total, 1);
+    if total == 0 {
+        return;
+    }
+    let fx = focus.x.clamp(0.0, 1.0);
+    let fy = focus.y.clamp(0.0, 1.0);
+    let inv_cols = 1.0 / cols as f32;
+    let inv_rows = 1.0 / rows as f32;
+
+    for r in 0..rows {
+        let cy = (r as f32 + 0.5) * inv_rows;
+        let dy = cy - fy;
+        let dy2 = dy * dy;
+        let hud_strip = focus.hud_boost && (cy <= 0.10 || cy >= 0.90);
+        let center_y = focus.hud_boost && (cy - 0.5).abs() <= 0.045;
+        let row_off = r * cols;
+        for c in 0..cols {
+            let cx = (c as f32 + 0.5) * inv_cols;
+            let dx = cx - fx;
+            let d2 = dx * dx + dy2;
+            let mut delta: i8 = if d2 <= 0.08 * 0.08 {
+                -6
+            } else if d2 <= 0.16 * 0.16 {
+                -3
+            } else {
+                1
+            };
+            if hud_strip {
+                delta = delta.min(-2);
+            }
+            if center_y && (cx - 0.5).abs() <= 0.045 {
+                delta = delta.min(-5);
+            }
+            out[row_off + c] = delta;
+        }
+    }
+}
 
 /// Liga a descrição de cor no fluxo (H.264 e HEVC).
 fn vui(v: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS, prim: i32, transfer: i32, matrix: i32) {
@@ -60,6 +110,16 @@ pub struct Nvenc {
     codec: Codec,
     min_qp: bool,
     high_frames: u8,
+    /// Suporte do driver a mapa de delta QP (ROI).
+    can_qp_map: bool,
+    /// `qpMapMode = DELTA` ativo na sessão atual.
+    roi_active: bool,
+    /// Foco ROI atual (cursor + HUD).
+    roi: Option<RoiFocus>,
+    /// Buffer reutilizado do mapa de delta QP (sem alocação por quadro).
+    qp_map: Vec<i8>,
+    /// Pool de buffers de bitstream reciclados pelo host para evitar alocação por quadro.
+    pkt_pool: Vec<Vec<u8>>,
 }
 
 fn fail(what: &str, st: NVENCSTATUS) -> Error {
@@ -118,6 +178,11 @@ impl Nvenc {
             codec,
             min_qp: false,
             high_frames: 0,
+            can_qp_map: false,
+            roi_active: false,
+            roi: None,
+            qp_map: Vec::new(),
+            pkt_pool: Vec::with_capacity(4),
         };
         // Daqui em diante, um erro fecha a sessão pelo Drop.
         me.init(codec, fps, bitrate)?;
@@ -157,6 +222,9 @@ impl Nvenc {
         }
         self.intra_refresh = self.cap(guid, NV_ENC_CAPS::SUPPORT_INTRA_REFRESH) != 0;
         self.can_invalidate = self.cap(guid, NV_ENC_CAPS::SUPPORT_REF_PIC_INVALIDATION) != 0;
+        // `SUPPORT_EMPHASIS_LEVEL_MAP` é específico de H.264 na API NVENC e devolve 0 em HEVC/AV1,
+        // mas `NV_ENC_QP_MAP_MODE::DELTA` funciona em H.264/HEVC/AV1; sondamos no 1º `set_roi`.
+        self.can_qp_map = true;
 
         let tuning = NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY;
         let mut pc: NV_ENC_PRESET_CONFIG = std::mem::zeroed();
@@ -307,10 +375,14 @@ impl Nvenc {
         cfg
     }
 
-    /// Formato da textura que entra: NV12, P010 (HDR10 ou 10 bits SDR) ou AYUV (4:4:4).
+    /// Formato da textura que entra: NV12, P010 (HDR10 ou 10 bits SDR), AYUV (4:4:4 8 bits) ou YUV444_10BIT.
     fn buffer_format(&self) -> NV_ENC_BUFFER_FORMAT {
         if self.fmt.yuv444 {
-            NV_ENC_BUFFER_FORMAT::AYUV
+            if self.fmt.hdr10 || self.fmt.deep {
+                NV_ENC_BUFFER_FORMAT::YUV444_10BIT
+            } else {
+                NV_ENC_BUFFER_FORMAT::AYUV
+            }
         } else if self.fmt.hdr10 || self.fmt.deep {
             NV_ENC_BUFFER_FORMAT::YUV420_10BIT
         } else {
@@ -368,6 +440,20 @@ impl Nvenc {
         p.outputBitstream = self.out;
         p.bufferFmt = fmt;
         p.pictureStruct = NV_ENC_PIC_STRUCT::FRAME;
+        if self.roi_active {
+            if let Some(focus) = self.roi {
+                let blk = match self.codec {
+                    Codec::H264 => 16,
+                    Codec::Hevc => 32,
+                    Codec::Av1 => 64,
+                };
+                build_qp_delta_map(self.w, self.h, blk, focus, &mut self.qp_map);
+                if !self.qp_map.is_empty() {
+                    p.qpDeltaMap = self.qp_map.as_mut_ptr();
+                    p.qpDeltaMapSize = self.qp_map.len() as u32;
+                }
+            }
+        }
         let st = (self.api.nvEncEncodePicture)(self.enc, &mut p);
         if st == NVENCSTATUS::ERR_NEED_MORE_INPUT {
             return Ok(None);
@@ -379,11 +465,11 @@ impl Nvenc {
         l.outputBitstream = self.out;
         l.set_getRCStats(1);
         ok("ler o pacote", (self.api.nvEncLockBitstream)(self.enc, &mut l))?;
-        let data = if l.bitstreamBufferPtr.is_null() || l.bitstreamSizeInBytes == 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(l.bitstreamBufferPtr as *const u8, l.bitstreamSizeInBytes as usize).to_vec()
-        };
+        let mut data = self.pkt_pool.pop().unwrap_or_default();
+        data.clear();
+        if !l.bitstreamBufferPtr.is_null() && l.bitstreamSizeInBytes > 0 {
+            data.extend_from_slice(std::slice::from_raw_parts(l.bitstreamBufferPtr as *const u8, l.bitstreamSizeInBytes as usize));
+        }
         let len = data.len();
         let avg_qp = l.frameAvgQP;
         let key = l.pictureType == NV_ENC_PIC_TYPE::IDR || l.pictureType == NV_ENC_PIC_TYPE::I;
@@ -476,6 +562,34 @@ impl Nvenc {
     /// uma só referência (`maxNumRefFrames`), então invalidar não deixa nenhuma e sai quadro I.
     pub unsafe fn invalidate(&self, pts: i64) -> bool {
         self.can_invalidate && (self.api.nvEncInvalidateRefFrames)(self.enc, pts as u64) == NVENCSTATUS::SUCCESS
+    }
+
+    /// Liga/atualiza ou desliga a região de interesse (delta QP por bloco ao redor do cursor/HUD).
+    pub unsafe fn set_roi(&mut self, focus: Option<RoiFocus>) {
+        self.roi = focus;
+        if focus.is_some() && !self.roi_active && self.can_qp_map {
+            if self.reconfigure(|rc| {
+                rc.qpMapMode = NV_ENC_QP_MAP_MODE::DELTA;
+            }) {
+                self.roi_active = true;
+            } else {
+                self.can_qp_map = false;
+            }
+        } else if focus.is_none() && self.roi_active {
+            if self.reconfigure(|rc| {
+                rc.qpMapMode = NV_ENC_QP_MAP_MODE::DISABLED;
+            }) {
+                self.roi_active = false;
+            }
+        }
+    }
+
+    /// Recicla o buffer de bitstream de `Pkt::data` para evitar alocações de heap por quadro.
+    pub fn recycle_buf(&mut self, mut buf: Vec<u8>) {
+        if self.pkt_pool.len() < 4 && buf.capacity() <= 2 * 1024 * 1024 {
+            buf.clear();
+            self.pkt_pool.push(buf);
+        }
     }
 }
 
@@ -778,5 +892,29 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             assert!(tested > 0);
             assert!(fails.is_empty(), "{}", fails.join("\n"));
         }
+    }
+
+    #[test]
+    fn roi_qp_delta_map_boosts_cursor_crosshair_and_hud() {
+        let mut map = Vec::new();
+        // 1920x1080 HEVC (CTU 32x32 => 60x34 = 2040 blocos).
+        build_qp_delta_map(1920, 1080, 32, RoiFocus { x: 0.25, y: 0.5, hud_boost: true }, &mut map);
+        assert_eq!(map.len(), 60 * 34);
+        let at = |m: &[i8], c: usize, r: usize| m[r * 60 + c];
+        // Cursor em (0.25, 0.5) => col ~15, row ~17 deve ter boost máximo (-6).
+        assert_eq!(at(&map, 15, 17), -6);
+        // Centro / mira (0.5, 0.5) => col 30, row ~17 deve ter boost de mira (-5).
+        assert_eq!(at(&map, 30, 17), -5);
+        // Faixa HUD superior (row 0) deve ter boost de HUD (-2).
+        assert_eq!(at(&map, 55, 0), -2);
+        // Periferia distante (canto direito médio) cede +1 QP para manter o CBR.
+        assert_eq!(at(&map, 58, 17), 1);
+
+        // Rechamada reutiliza a mesma capacidade sem realocar.
+        let ptr_before = map.as_ptr();
+        build_qp_delta_map(1920, 1080, 32, RoiFocus { x: 0.75, y: 0.5, hud_boost: false }, &mut map);
+        assert_eq!(map.as_ptr(), ptr_before);
+        assert_eq!(at(&map, 45, 17), -6);
+        assert_eq!(at(&map, 55, 0), 1);
     }
 }

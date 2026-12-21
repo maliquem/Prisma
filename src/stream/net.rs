@@ -15,6 +15,7 @@
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -468,6 +469,9 @@ pub const EXPIRES_LINE: &str = "vence em: ";
 
 /// Revoga o convite que ainda não foi usado: o host passa a recusar o código na hora.
 pub fn revoke_invite() -> std::io::Result<()> {
+    if let Some(shm) = super::ipc::global() {
+        shm.write_invite("", None, None, 0);
+    }
     let text = std::fs::read_to_string(invite_path())?;
     let mut f: Vec<String> = text.trim().split('\t').map(str::to_string).collect();
     if f.len() < 3 {
@@ -505,6 +509,10 @@ pub fn make_invite_ex(perms: u8, minutes: u32, temporary: bool) {
     eprintln!("A pergunta de confirmação aparece na tela deste PC.");
     let n = rt().block_on(code::publish(&root, &addr, until));
     published(n);
+    if let Some(shm) = super::ipc::global() {
+        let long_txt = invite_text(&addr, &secret);
+        shm.write_invite(&shown, Some(&long_txt), Some(n > 0), until);
+    }
 }
 
 /// Onde o host deixa o relé e os IPs dele, para o convite curto levar junto.
@@ -577,6 +585,9 @@ async fn watch_net(ep: Endpoint) {
         text += &format!("porta={port}\nupnp={}\n", u8::from(opened));
         if text != last {
             eprintln!("{} rede: {}", now_text(), text.trim_end().replace('\n', ", "));
+            if let Some(shm) = super::ipc::global() {
+                shm.write_net(&text);
+            }
             let _ = crate::config::write_safe(&net_path(), &text);
             last = text;
         }
@@ -747,23 +758,35 @@ pub(super) async fn endpoint(sk: SecretKey, alpns: Vec<Vec<u8>>, host: bool, pic
 }
 
 /// Datagramas do iroh, com a leitura num canal comum para o resto do código não precisar de async.
+/// Suporta evento Win32 sincronizado ([`super::link::WakeHandle`]) para `WaitForMultipleObjects` sem polling de 1 ms.
 struct Net {
     conn: Connection,
     rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    wake: Arc<Mutex<Option<Arc<super::link::WakeHandle>>>>,
 }
 
 impl Net {
     fn new(conn: Connection) -> Arc<Self> {
         let (tx, rx) = mpsc::channel();
+        let wake: Arc<Mutex<Option<Arc<super::link::WakeHandle>>>> = Arc::new(Mutex::new(None));
+        let w2 = wake.clone();
         let c = conn.clone();
         rt().spawn(async move {
+            let pulse = |w: &Mutex<Option<Arc<super::link::WakeHandle>>>| {
+                let wh = w.lock().unwrap().clone();
+                if let Some(wh) = wh {
+                    wh.pulse();
+                }
+            };
             while let Ok(d) = c.read_datagram().await {
                 if tx.send(d.to_vec()).is_err() {
                     break;
                 }
+                pulse(&w2);
             }
+            pulse(&w2);
         });
-        Arc::new(Net { conn, rx: Mutex::new(rx) })
+        Arc::new(Net { conn, rx: Mutex::new(rx), wake })
     }
 }
 
@@ -809,6 +832,149 @@ impl Link for Net {
     /// Só o caminho escolhido agora conta: o iroh pode trocar do relé para o direto (e voltar).
     fn near(&self) -> bool {
         super::route::near_of(&self.conn)
+    }
+
+    fn attach_wakeup(&self, event: Option<Arc<super::link::WakeHandle>>) {
+        *self.wake.lock().unwrap() = event;
+    }
+}
+
+/// Envoltório de reconexão rápida (<300 ms em quedas curtas de Wi-Fi): mantém o endpoint iroh vivo
+/// e refaz a conexão QUIC automaticamente com `Msg::Resume { token }` + último `Hello` sem fechar
+/// a janela de visualização nem desplugar controles virtuais ViGEm.
+struct ReconnectableLink {
+    ep: Endpoint,
+    host_id: EndpointId,
+    deny: Vec<String>,
+    name: String,
+    token: [u8; 16],
+    inner: std::sync::RwLock<Arc<Net>>,
+    reconnecting: std::sync::atomic::AtomicBool,
+    explicit_bye: std::sync::atomic::AtomicBool,
+    wake: Mutex<Option<Arc<super::link::WakeHandle>>>,
+    last_hello: Mutex<Vec<u8>>,
+}
+
+impl ReconnectableLink {
+    fn new(ep: Endpoint, host_id: EndpointId, deny: Vec<String>, name: String, first: Arc<Net>) -> Arc<Self> {
+        let mut token = [0u8; 16];
+        let seed = (super::now() as u64) ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+        token[..8].copy_from_slice(&seed.to_le_bytes());
+        token[8..].copy_from_slice(&seed.wrapping_mul(0xBF58_476D_1CE4_E5B9).to_le_bytes());
+        Arc::new(Self {
+            ep,
+            host_id,
+            deny,
+            name,
+            token,
+            inner: std::sync::RwLock::new(first),
+            reconnecting: std::sync::atomic::AtomicBool::new(false),
+            explicit_bye: std::sync::atomic::AtomicBool::new(false),
+            wake: Mutex::new(None),
+            last_hello: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn try_rebind(&self) -> bool {
+        if self.explicit_bye.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let cur = self.inner.read().unwrap();
+            if host_refused(&cur.conn) {
+                return false;
+            }
+        }
+        self.reconnecting.store(true, Ordering::Release);
+        let mut ok = false;
+        for attempt in 0..3u32 {
+            if self.explicit_bye.load(Ordering::Acquire) {
+                break;
+            }
+            let conn = rt().block_on(async {
+                tokio::time::timeout(Duration::from_millis(2_500), self.ep.connect(self.host_id, ALPN_STREAM)).await
+            });
+            if let Ok(Ok(conn)) = conn {
+                if rt().block_on(super::route::gate(&conn, &self.deny, Duration::from_secs(3))).is_err() {
+                    conn.close(super::route::CLOSE_NET.into(), b"rede fora");
+                    continue;
+                }
+                let fixed = self.deny.clone();
+                rt().spawn(super::route::guard(conn.clone(), move || fixed.clone(), self.name.clone()));
+                let next = Net::new(conn);
+                let ev = self.wake.lock().unwrap().clone();
+                if ev.is_some() {
+                    next.attach_wakeup(ev);
+                }
+                // Envia Resume + último Hello para retomar controles e vídeo imediatamente.
+                let mut pkt = Vec::with_capacity(32);
+                write(&mut pkt, &Msg::Resume { token: self.token });
+                next.send(&pkt);
+                next.send(&pkt);
+                let hello = self.last_hello.lock().unwrap().clone();
+                if !hello.is_empty() {
+                    next.send(&hello);
+                    next.send(&hello);
+                }
+                *self.inner.write().unwrap() = next;
+                eprintln!("reconexão rápida: caminho restabelecido com «{}» na tentativa {}", self.name, attempt + 1);
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120 * (attempt as u64 + 1)));
+        }
+        self.reconnecting.store(false, Ordering::Release);
+        ok
+    }
+}
+
+impl Link for ReconnectableLink {
+    fn send(&self, b: &[u8]) {
+        if b.len() >= 4 && b[..2] == *b"PR" {
+            if b[2] == Kind::Hello as u8 {
+                let mut h = self.last_hello.lock().unwrap();
+                h.clear();
+                h.extend_from_slice(b);
+            } else if b[2] == Kind::Bye as u8 {
+                self.explicit_bye.store(true, Ordering::Release);
+            }
+        }
+        self.inner.read().unwrap().send(b);
+    }
+
+    fn recv(&self, buf: &mut [u8], wait: Duration) -> Poll {
+        let cur = self.inner.read().unwrap().clone();
+        match cur.recv(buf, wait) {
+            Poll::Closed => {
+                if self.try_rebind() {
+                    Poll::Empty
+                } else {
+                    Poll::Closed
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn mtu(&self) -> usize {
+        self.inner.read().unwrap().mtu()
+    }
+
+    fn route(&self) -> String {
+        self.inner.read().unwrap().route()
+    }
+
+    fn near(&self) -> bool {
+        self.inner.read().unwrap().near()
+    }
+
+    fn attach_wakeup(&self, event: Option<Arc<super::link::WakeHandle>>) {
+        *self.wake.lock().unwrap() = event.clone();
+        self.inner.read().unwrap().attach_wakeup(event);
+    }
+
+    fn is_reconnecting(&self) -> bool {
+        self.reconnecting.load(Ordering::Acquire)
     }
 }
 
@@ -949,6 +1115,9 @@ async fn pair_host(conn: Connection, me: EndpointId, invite: Arc<Mutex<Invite>>)
                 invite.lock().unwrap().used = true;
                 // O convite do serviço vale uma vez.
                 let _ = std::fs::remove_file(invite_path());
+                if let Some(shm) = super::ipc::global() {
+                    shm.write_invite("", None, None, 0);
+                }
                 match remember(dev) {
                     Ok(()) => eprintln!("pareado com «{name}»"),
                     Err(e) => eprintln!("pareou, mas não deu para guardar: {e}"),
@@ -1218,6 +1387,9 @@ fn host_with(invite_perms: Option<u8>, service: bool) {
         Some(perms) => {
             // O convite da partida é o mais novo: um da página que sobrou no arquivo não o troca.
             let _ = std::fs::remove_file(invite_path());
+            if let Some(shm) = super::ipc::global() {
+                shm.write_invite("", None, None, 0);
+            }
             eprintln!("Prisma compartilhando pela internet. Quem parear agora: {}. Este PC: «{}», id {}", perms_text(perms), my_name(), ep.id().fmt_short());
             eprintln!("Convite para parear outro PC (vale 10 minutos e uma vez).");
             eprintln!("{CODE_LINE}{shown}");
@@ -1463,8 +1635,13 @@ fn with_host_impl(target: &str, mark_view: bool, work: impl FnOnce(Arc<dyn Link>
             let fixed = deny.clone();
             rt().spawn(super::route::guard(conn.clone(), move || fixed.clone(), dev.name.clone()));
             let watched = conn.clone();
-            let link = Net::new(conn);
-            let route = link.route();
+            let raw_link = Net::new(conn);
+            let route = raw_link.route();
+            let link: Arc<dyn Link> = if mark_view && ClientOpts::load().fast_reconnect {
+                ReconnectableLink::new(ep.clone(), dev.id, deny.clone(), dev.name.clone(), raw_link)
+            } else {
+                raw_link
+            };
             eprintln!("conectado: {route}");
             let _view_mark = mark_view.then(|| super::files::mark_viewing_host(&dev.id, &dev.name, &route));
             work(link, &dev.name);

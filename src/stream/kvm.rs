@@ -12,10 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT};
+use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::*;
@@ -29,6 +32,7 @@ const SILENCE: Duration = Duration::from_secs(5);
 pub const SLOTS: usize = 3;
 
 /// Lê uma posição: `esquerda`, `meio`, `direita` ou o número (0, 1, 2).
+#[cfg(test)]
 fn slot_parse(s: &str) -> Option<u8> {
     Some(match s.trim() {
         "esquerda" | "left" => 0,
@@ -38,12 +42,77 @@ fn slot_parse(s: &str) -> Option<u8> {
     })
 }
 
-fn slot_name(s: u8) -> &'static str {
-    match s {
-        0 => "esquerda",
-        1 => "meio",
-        _ => "direita",
+/// Borda de transição 2D entre telas.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    fn step(self) -> (i32, i32) {
+        match self {
+            Edge::Left => (-1, 0),
+            Edge::Right => (1, 0),
+            Edge::Top => (0, -1),
+            Edge::Bottom => (0, 1),
+        }
     }
+
+    fn is_horizontal(self) -> bool {
+        matches!(self, Edge::Left | Edge::Right)
+    }
+}
+
+/// Posição 2D em grade livre para topologia KVM (esquerda, direita, cima, baixo ou `x:y`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct Pos2D {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Pos2D {
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+
+    pub const fn from_slot(slot: u8) -> Self {
+        Self { x: slot as i32, y: 0 }
+    }
+
+    pub fn label(self) -> String {
+        match (self.x, self.y) {
+            (0, 0) => "esquerda".into(),
+            (1, 0) => "meio".into(),
+            (2, 0) => "direita".into(),
+            (_, y) if y < 0 && self.x == 1 => "cima".into(),
+            (_, y) if y > 0 && self.x == 1 => "baixo".into(),
+            _ => format!("{}:{}", self.x, self.y),
+        }
+    }
+}
+
+/// Lê uma posição 2D: `esquerda`, `meio`, `direita`, `cima`/`top`, `baixo`/`bottom`, `0..2`, ou `x:y`.
+pub fn pos_parse(s: &str, anchor: Pos2D) -> Option<Pos2D> {
+    let t = s.trim();
+    if let Some((xs, ys)) = t.split_once(':') {
+        let x: i32 = xs.trim().parse().ok()?;
+        let y: i32 = ys.trim().parse().ok()?;
+        return Some(Pos2D::new(x.clamp(-8, 8), y.clamp(-8, 8)));
+    }
+    Some(match t {
+        "esquerda" | "left" => Pos2D::new(0, 0),
+        "meio" | "middle" | "centro" | "center" => Pos2D::new(1, 0),
+        "direita" | "right" => Pos2D::new(2, 0),
+        "cima" | "acima" | "top" | "up" => Pos2D::new(anchor.x, anchor.y - 1),
+        "baixo" | "abaixo" | "bottom" | "down" => Pos2D::new(anchor.x, anchor.y + 1),
+        n => {
+            let slot = n.parse::<u8>().ok().filter(|n| (*n as usize) < SLOTS)?;
+            Pos2D::from_slot(slot)
+        }
+    })
 }
 
 /// Em qual tela o mouse está.
@@ -56,7 +125,7 @@ enum Screen {
 
 /// Um PC pareado no arranjo.
 struct Remote {
-    slot: u8,
+    pos: Pos2D,
     /// Tamanho do monitor de lá, em pixels, depois que a conexão abre.
     size: Option<(i32, i32)>,
     perms: u8,
@@ -67,7 +136,7 @@ struct Remote {
 
 /// O que os ganchos e as conexões dividem.
 struct State {
-    local_slot: u8,
+    local_pos: Pos2D,
     remotes: Vec<Remote>,
     at: Screen,
     /// O atalho travou o mouse na tela em que ele está.
@@ -81,6 +150,11 @@ struct State {
     /// Posição do mouse na tela de fora.
     rx: i32,
     ry: i32,
+    /// Instante do último delta cru `WM_INPUT` (1000 Hz, sem aceleração): só suprime `WM_MOUSEMOVE`
+    /// enquanto houver eventos crus recentes (<100 ms), permitindo touchpad/caneta/RDP absolutos.
+    last_raw: Option<Instant>,
+    /// Encaminha `Input::Rel` em paralelo quando em modo relativo de alta taxa.
+    forward_rel: bool,
     /// Eventos para mandar, com o índice do PC.
     pending: Vec<(usize, Input)>,
     /// Teclas apertadas aqui antes de o mouse sair: soltam aqui.
@@ -129,10 +203,16 @@ fn frac(v: i32, a: i32, b: i32) -> f64 {
 }
 
 impl State {
+    #[cfg(test)]
     fn new(local_slot: u8, slots: &[u8], lock_key: Keys) -> Self {
+        let positions: Vec<Pos2D> = slots.iter().map(|&s| Pos2D::from_slot(s)).collect();
+        Self::new_2d(Pos2D::from_slot(local_slot), &positions, lock_key, false)
+    }
+
+    fn new_2d(local_pos: Pos2D, positions: &[Pos2D], lock_key: Keys, forward_rel: bool) -> Self {
         Self {
-            local_slot,
-            remotes: slots.iter().map(|&slot| Remote { slot, size: None, perms: 0, keys: HashSet::new(), buttons: 0 }).collect(),
+            local_pos,
+            remotes: positions.iter().map(|&pos| Remote { pos, size: None, perms: 0, keys: HashSet::new(), buttons: 0 }).collect(),
             at: Screen::Local,
             locked: false,
             lock_key,
@@ -141,34 +221,43 @@ impl State {
             mon: RECT::default(),
             rx: 0,
             ry: 0,
+            last_raw: None,
+            forward_rel,
             pending: Vec::new(),
             local_keys: HashSet::new(),
         }
     }
 
-    fn slot(&self, s: Screen) -> u8 {
+    fn pos(&self, s: Screen) -> Pos2D {
         match s {
-            Screen::Local => self.local_slot,
-            Screen::Remote(i) => self.remotes[i].slot,
+            Screen::Local => self.local_pos,
+            Screen::Remote(i) => self.remotes[i].pos,
         }
     }
 
-    /// A tela vizinha de `from` para a direita (ou a esquerda), pulando posições vazias e PCs
-    /// ainda sem conexão.
-    fn next(&self, from: Screen, right: bool) -> Option<Screen> {
-        let s = self.slot(from) as i32;
-        let step = if right { 1 } else { -1 };
-        let mut k = s + step;
-        while (0..SLOTS as i32).contains(&k) {
-            if self.local_slot as i32 == k {
+    /// A tela vizinha de `from` na direção `edge` (esquerda, direita, cima ou baixo), pulando
+    /// células vazias e PCs ainda desconectados.
+    fn next_2d(&self, from: Screen, edge: Edge) -> Option<Screen> {
+        let p = self.pos(from);
+        let (dx, dy) = edge.step();
+        let (mut cx, mut cy) = (p.x + dx, p.y + dy);
+        for _ in 0..16 {
+            if self.local_pos == Pos2D::new(cx, cy) {
                 return Some(Screen::Local);
             }
-            if let Some(i) = self.remotes.iter().position(|r| r.slot as i32 == k && r.size.is_some()) {
+            if let Some(i) = self.remotes.iter().position(|r| r.pos == Pos2D::new(cx, cy) && r.size.is_some()) {
                 return Some(Screen::Remote(i));
             }
-            k += step;
+            cx += dx;
+            cy += dy;
         }
         None
+    }
+
+    /// Compatibilidade 1D (direita/esquerda).
+    #[cfg(test)]
+    fn next(&self, from: Screen, right: bool) -> Option<Screen> {
+        self.next_2d(from, if right { Edge::Right } else { Edge::Left })
     }
 
     fn size(&self, i: usize) -> (i32, i32) {
@@ -199,11 +288,11 @@ impl State {
         }
     }
 
-    /// O mouse vai para a tela `to`, entrando pela borda do lado de onde veio (andando para a
-    /// direita, entra pela esquerda), na altura relativa `fy`.
-    fn enter(&mut self, to: Screen, right: bool, fy: f64) {
+    /// O mouse entra na tela `to` pela borda oposta à direção `edge`, na fração normalizada `along`
+    /// (`[0.0, 1.0]` ao longo do eixo paralelo à borda — mapeia resoluções diferentes com precisão).
+    fn enter_2d(&mut self, to: Screen, edge: Edge, along: f64) {
+        let along = along.clamp(0.0, 1.0);
         self.release_here();
-        // O PC de onde o mouse sai esconde o cursor de lá.
         if let Screen::Remote(i) = self.at {
             if to != self.at {
                 self.pending.push((i, Input::Away));
@@ -214,40 +303,145 @@ impl State {
             Screen::Local => {
                 super::cursor::show();
                 let v = virtual_screen();
-                let x = if right { v.left + 2 } else { v.right - 3 };
-                let m = monitor_at(POINT { x, y: self.park.y });
-                let y = m.top + (fy * (m.bottom - m.top - 1) as f64) as i32;
+                let (x, y) = match edge {
+                    Edge::Right => {
+                        let x = v.left + 2;
+                        let m = monitor_at(POINT { x, y: self.park.y });
+                        (x, m.top + (along * (m.bottom - m.top - 1) as f64) as i32)
+                    }
+                    Edge::Left => {
+                        let x = v.right - 3;
+                        let m = monitor_at(POINT { x, y: self.park.y });
+                        (x, m.top + (along * (m.bottom - m.top - 1) as f64) as i32)
+                    }
+                    Edge::Bottom => {
+                        let y = v.top + 2;
+                        let m = monitor_at(POINT { x: self.park.x, y });
+                        (m.left + (along * (m.right - m.left - 1) as f64) as i32, y)
+                    }
+                    Edge::Top => {
+                        let y = v.bottom - 3;
+                        let m = monitor_at(POINT { x: self.park.x, y });
+                        (m.left + (along * (m.right - m.left - 1) as f64) as i32, y)
+                    }
+                };
                 set_cursor(x, y);
             }
             Screen::Remote(i) => {
-                // O cursor daqui fica parado perto da borda: some enquanto o mouse está lá.
                 super::cursor::hide();
                 let (w, h) = self.size(i);
-                self.rx = if right { 0 } else { w - 1 };
-                self.ry = (fy * (h - 1) as f64) as i32;
+                match edge {
+                    Edge::Right => {
+                        self.rx = 0;
+                        self.ry = (along * (h - 1) as f64) as i32;
+                    }
+                    Edge::Left => {
+                        self.rx = w - 1;
+                        self.ry = (along * (h - 1) as f64) as i32;
+                    }
+                    Edge::Bottom => {
+                        self.rx = (along * (w - 1) as f64) as i32;
+                        self.ry = 0;
+                    }
+                    Edge::Top => {
+                        self.rx = (along * (w - 1) as f64) as i32;
+                        self.ry = h - 1;
+                    }
+                }
                 self.send_move();
             }
         }
     }
 
-    /// O mouse sai desta tela pelo ponto `p`, rumo à tela `to`.
-    fn leave(&mut self, p: POINT, to: Screen, right: bool) {
+    /// Compatibilidade 1D (direita/esquerda).
+    #[cfg(test)]
+    fn enter(&mut self, to: Screen, right: bool, fy: f64) {
+        self.enter_2d(to, if right { Edge::Right } else { Edge::Left }, fy);
+    }
+
+    /// O mouse sai desta tela pelo ponto `p`, cruzando a borda `edge` rumo à tela `to`.
+    fn leave_2d(&mut self, p: POINT, to: Screen, edge: Edge) {
         let m = monitor_at(p);
-        let fy = frac(p.y, m.top, m.bottom - 1);
-        let x = if right { p.x - PARK_IN } else { p.x + PARK_IN };
-        self.park = POINT { x: x.clamp(m.left + 1, m.right - 2), y: p.y.clamp(m.top + 1, m.bottom - 2) };
+        let along = if edge.is_horizontal() {
+            frac(p.y, m.top, m.bottom - 1)
+        } else {
+            frac(p.x, m.left, m.right - 1)
+        };
+        let (px, py) = match edge {
+            Edge::Right => (p.x - PARK_IN, p.y),
+            Edge::Left => (p.x + PARK_IN, p.y),
+            Edge::Bottom => (p.x, p.y - PARK_IN),
+            Edge::Top => (p.x, p.y + PARK_IN),
+        };
+        self.park = POINT { x: px.clamp(m.left + 1, m.right - 2), y: py.clamp(m.top + 1, m.bottom - 2) };
         self.mon = m;
         set_cursor(self.park.x, self.park.y);
-        self.enter(to, right, fy);
+        self.enter_2d(to, edge, along);
     }
 
     /// Volta o mouse para cá (a conexão caiu ou acabou), pela borda do lado daquele PC.
     fn come_back(&mut self) {
         if let Screen::Remote(i) = self.at {
-            let (_, h) = self.size(i);
-            let fy = frac(self.ry, 0, h - 1);
-            let right = self.remotes[i].slot < self.local_slot;
-            self.enter(Screen::Local, right, fy);
+            let (w, h) = self.size(i);
+            let rp = self.remotes[i].pos;
+            let (edge, along) = if (rp.x - self.local_pos.x).abs() >= (rp.y - self.local_pos.y).abs() {
+                let e = if rp.x < self.local_pos.x { Edge::Right } else { Edge::Left };
+                (e, frac(self.ry, 0, h - 1))
+            } else {
+                let e = if rp.y < self.local_pos.y { Edge::Bottom } else { Edge::Top };
+                (e, frac(self.rx, 0, w - 1))
+            };
+            self.enter_2d(Screen::Local, edge, along);
+        }
+    }
+
+    /// Aplica deslocamento relativo `(dx, dy)` (1000 Hz `WM_INPUT` sem aceleração ou delta de hook)
+    /// na tela remota ativa, respeitando transições 2D em todas as 4 bordas.
+    fn apply_remote_delta(&mut self, dx: i32, dy: i32, is_raw: bool) -> bool {
+        let Screen::Remote(i) = self.at else { return false };
+        if dx == 0 && dy == 0 {
+            return true;
+        }
+        let (w, h) = self.size(i);
+        self.rx += dx;
+        self.ry += dy;
+        if !self.locked {
+            if self.rx < 0 || self.rx > w - 1 {
+                let edge = if self.rx > w - 1 { Edge::Right } else { Edge::Left };
+                if let Some(to) = self.next_2d(self.at, edge) {
+                    let fy = frac(self.ry.clamp(0, h - 1), 0, h - 1);
+                    self.enter_2d(to, edge, fy);
+                    return true;
+                }
+            }
+            if self.ry < 0 || self.ry > h - 1 {
+                let edge = if self.ry > h - 1 { Edge::Bottom } else { Edge::Top };
+                if let Some(to) = self.next_2d(self.at, edge) {
+                    let fx = frac(self.rx.clamp(0, w - 1), 0, w - 1);
+                    self.enter_2d(to, edge, fx);
+                    return true;
+                }
+            }
+        }
+        self.rx = self.rx.clamp(0, w - 1);
+        self.ry = self.ry.clamp(0, h - 1);
+        if is_raw && self.forward_rel {
+            let mut rel = Vec::with_capacity(2);
+            super::pointer::coalesce_rel(&mut rel, dx, dy);
+            for ev in rel {
+                self.pending.push((i, ev));
+            }
+        } else {
+            self.send_move();
+        }
+        true
+    }
+
+    /// Entrada bruta de 1000 Hz (`WM_INPUT`, zero aceleração do Windows).
+    fn raw_delta(&mut self, dx: i32, dy: i32) {
+        self.last_raw = Some(Instant::now());
+        if matches!(self.at, Screen::Remote(_)) {
+            self.apply_remote_delta(dx, dy, true);
         }
     }
 
@@ -274,45 +468,38 @@ impl State {
     }
 
     fn moved(&mut self, p: POINT) -> bool {
-        let Screen::Remote(i) = self.at else {
+        let Screen::Remote(_) = self.at else {
             // Travado, ou arrastando algo: o mouse não passa.
             if self.locked || [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|v| down(v.0)) {
                 return false;
             }
             let v = virtual_screen();
-            let right = if p.x >= v.right - 1 {
-                true
+            let edge = if p.x >= v.right - 1 {
+                Edge::Right
             } else if p.x <= v.left {
-                false
+                Edge::Left
+            } else if p.y <= v.top {
+                Edge::Top
+            } else if p.y >= v.bottom - 1 {
+                Edge::Bottom
             } else {
                 return false;
             };
-            return match self.next(Screen::Local, right) {
+            return match self.next_2d(Screen::Local, edge) {
                 Some(to) => {
-                    self.leave(p, to, right);
+                    self.leave_2d(p, to, edge);
                     true
                 }
                 None => false,
             };
         };
-        let (dx, dy) = (p.x - self.park.x, p.y - self.park.y);
-        if dx == 0 && dy == 0 {
+        // Quando `WM_INPUT` entregou delta cru há <100 ms, o hook só bloqueia o cursor local;
+        // após 100 ms sem raw delta, ponteiros absolutos (touchpad/caneta/RDP) continuam funcionando.
+        if self.last_raw.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
             return true;
         }
-        let (w, h) = self.size(i);
-        self.rx += dx;
-        self.ry = (self.ry + dy).clamp(0, h - 1);
-        if !self.locked && (self.rx < 0 || self.rx > w - 1) {
-            let right = self.rx > w - 1;
-            if let Some(to) = self.next(self.at, right) {
-                let fy = frac(self.ry, 0, h - 1);
-                self.enter(to, right, fy);
-                return true;
-            }
-        }
-        self.rx = self.rx.clamp(0, w - 1);
-        self.send_move();
-        true
+        let (dx, dy) = (p.x - self.park.x, p.y - self.park.y);
+        self.apply_remote_delta(dx, dy, false)
     }
 
     fn button(&mut self, b: u8, pressed: bool) -> bool {
@@ -411,6 +598,27 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     CallNextHookEx(None, code, w, l)
 }
 
+/// Janela oculta `HWND_MESSAGE` para receber `WM_INPUT` de mouse a 1000 Hz sem aceleração.
+unsafe extern "system" fn raw_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_INPUT {
+        let mut raw = RAWINPUT::default();
+        let mut sz = std::mem::size_of::<RAWINPUT>() as u32;
+        let got = GetRawInputData(HRAWINPUT(l.0 as *mut _), RID_INPUT, Some(&mut raw as *mut _ as *mut _), &mut sz, std::mem::size_of::<RAWINPUTHEADER>() as u32);
+        if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
+            let m = raw.data.mouse;
+            if (m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) == 0 && (m.lLastX != 0 || m.lLastY != 0) {
+                if let Ok(mut g) = STATE.lock() {
+                    if let Some(s) = g.as_mut() {
+                        s.raw_delta(m.lLastX, m.lLastY);
+                    }
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, w, l)
+}
+
 /// Os ganchos precisam de uma thread com fila de mensagens; WM_QUIT encerra.
 fn hooks() {
     unsafe {
@@ -418,17 +626,59 @@ fn hooks() {
         // Cria a fila antes de dizer quem é, para o WM_QUIT não se perder.
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+
+        // Registra janela somente-mensagens para Raw Input de mouse (1000 Hz zero aceleração).
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let cls = w!("PrismaKvmRawInput");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(raw_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let raw_hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            cls,
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .ok();
+        if let Some(hwnd) = raw_hwnd {
+            let dev = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            };
+            let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+
         let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0);
         let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), None, 0);
         if m.is_err() || k.is_err() {
             eprintln!("não deu para vigiar o mouse e o teclado deste PC");
         }
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
         if let Ok(h) = m {
             let _ = UnhookWindowsHookEx(h);
         }
         if let Ok(h) = k {
             let _ = UnhookWindowsHookEx(h);
+        }
+        if let Some(hwnd) = raw_hwnd {
+            let _ = DestroyWindow(hwnd);
         }
     }
 }
@@ -437,6 +687,7 @@ fn hooks() {
 
 /// Lê o arranjo: `eu|meio,nome|direita,nome|esquerda`. Sem `eu`, este PC fica na posição
 /// das opções do Cliente; um PC sem posição vai para a primeira livre ao lado deste.
+#[cfg(test)]
 fn layout(arg: &str, default_me: u8) -> (u8, Vec<(String, u8)>) {
     let mut me = None;
     let mut list: Vec<(String, Option<u8>)> = Vec::new();
@@ -481,18 +732,69 @@ fn layout(arg: &str, default_me: u8) -> (u8, Vec<(String, u8)>) {
     (me, out)
 }
 
+/// Lê um arranjo 2D livre: `eu|1:0,pcA|cima,pcB|baixo,pcC|direita,pcD|-1:1`.
+/// Suporta também os nomes 1D legados (`esquerda`, `meio`, `direita`) e coordenadas `x:y`.
+pub fn layout_2d(arg: &str, default_me: Pos2D) -> (Pos2D, Vec<(String, Pos2D)>) {
+    let mut me = None;
+    let mut raw: Vec<(String, Option<String>)> = Vec::new();
+    for item in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, pos_s) = match item.rsplit_once('|') {
+            Some((n, s)) => (n.trim(), Some(s.trim().to_string())),
+            None => (item, None),
+        };
+        if name == "eu" {
+            me = pos_s.as_deref().and_then(|s| pos_parse(s, default_me));
+        } else {
+            raw.push((name.to_string(), pos_s));
+        }
+    }
+    let me = me.unwrap_or(default_me);
+    let mut taken = vec![me];
+    let mut out = Vec::new();
+    let mut pending = Vec::new();
+    for (name, pos_s) in raw {
+        match pos_s.as_deref().and_then(|s| pos_parse(s, me)) {
+            Some(p) if !taken.contains(&p) => {
+                taken.push(p);
+                out.push((name, p));
+            }
+            Some(_) => eprintln!("«{name}» ficou fora: a posição dele já tem outra tela"),
+            None => pending.push(name),
+        }
+    }
+    let fallback = [
+        Pos2D::new(me.x + 1, me.y),
+        Pos2D::new(me.x - 1, me.y),
+        Pos2D::new(me.x, me.y - 1),
+        Pos2D::new(me.x, me.y + 1),
+        Pos2D::new(me.x + 2, me.y),
+        Pos2D::new(me.x - 2, me.y),
+    ];
+    for name in pending {
+        if let Some(p) = fallback.into_iter().find(|p| !taken.contains(p)) {
+            taken.push(p);
+            out.push((name, p));
+        } else {
+            eprintln!("«{name}» ficou fora: sem posição livre ao redor");
+        }
+    }
+    (me, out)
+}
+
 /// `--stream-mouse=eu|meio,nome|direita,...`: usa o mouse e o teclado daqui nos PCs pareados,
-/// cada um na sua posição.
+/// cada um na sua posição (1D ou 2D livre: esquerda, direita, cima, baixo ou `x:y`).
 pub fn control(arg: &str) {
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let co = ClientOpts::load();
-    let (me, targets) = layout(arg, co.screens.iter().position(|s| s == "eu").unwrap_or(1) as u8);
+    let effective = if arg.is_empty() && !co.screens_2d.is_empty() { co.screens_2d.as_str() } else { arg };
+    let default_me = Pos2D::from_slot(co.screens.iter().position(|s| s == "eu").unwrap_or(1) as u8);
+    let (me, targets) = layout_2d(effective, default_me);
     if targets.is_empty() {
         return eprintln!("nenhum PC para usar o mouse e o teclado daqui");
     }
-    run(me, targets, co.key_lock);
+    run_2d(me, targets, co.key_lock, co.relative_mouse);
 }
 
 /// Uma conexão aberta com um PC do arranjo.
@@ -576,9 +878,9 @@ fn handshake(link: &Arc<dyn Link>, name: &str) -> Option<(u32, u32, u8)> {
     }
 }
 
-fn run(me: u8, targets: Vec<(String, u8)>, lock_key: Keys) {
-    let slots: Vec<u8> = targets.iter().map(|t| t.1).collect();
-    *STATE.lock().unwrap() = Some(State::new(me, &slots, lock_key));
+fn run_2d(me: Pos2D, targets: Vec<(String, Pos2D)>, lock_key: Keys, forward_rel: bool) {
+    let positions: Vec<Pos2D> = targets.iter().map(|t| t.1).collect();
+    *STATE.lock().unwrap() = Some(State::new_2d(me, &positions, lock_key, forward_rel));
     // Cada PC conecta na sua linha; a conexão fica aberta até esta avisar.
     let (tx, rx) = mpsc::channel::<Event>();
     for (i, (target, _)) in targets.iter().enumerate() {
@@ -597,7 +899,7 @@ fn run(me: u8, targets: Vec<(String, u8)>, lock_key: Keys) {
     }
     drop(tx);
     let hook_thread = std::thread::Builder::new().name("mouse-teclado-ganchos".into()).spawn(hooks).ok();
-    eprintln!("este PC fica na posição {}; {} trava o mouse na tela em que ele está", slot_name(me), crate::config::Hotkey::new(lock_key.0, lock_key.1).label());
+    eprintln!("este PC fica na posição {}; {} trava o mouse na tela em que ele está", me.label(), crate::config::Hotkey::new(lock_key.0, lock_key.1).label());
 
     let mut peers: Vec<Option<Peer>> = (0..targets.len()).map(|_| None).collect();
     let mut lines = targets.len();
@@ -651,7 +953,7 @@ fn run(me: u8, targets: Vec<(String, u8)>, lock_key: Keys) {
                         r.size = Some((w.max(2) as i32, h.max(2) as i32));
                         r.perms = perms;
                     }
-                    eprintln!("pronto: «{name}» ({w}×{h}) fica na posição {}", slot_name(slots[i]));
+                    eprintln!("pronto: «{name}» ({w}×{h}) fica na posição {}", positions[i].label());
                     if perms & KEYBOARD == 0 {
                         eprintln!("«{name}» não deu a permissão de teclado: lá só vai o mouse");
                     }
@@ -975,5 +1277,72 @@ mod tests {
         // Posição repetida: o segundo fica fora.
         assert_eq!(layout("a|meio,b|meio", 0), (0, vec![("a".into(), 1)]));
         assert_eq!(layout("a,b,c", 1).1.len(), 2);
+    }
+
+    #[test]
+    fn topology_2d_all_four_edges_and_mixed_resolutions() {
+        // Arranjo em cruz 2D: eu em (1, 0), cima em (1, -1) 4K, baixo em (1, 1) 1080p, esquerda em (0, 0), direita em (2, 0).
+        let (me, list) = layout_2d("eu|1:0,top|cima,bot|baixo,left|esquerda,right|direita", Pos2D::new(1, 0));
+        assert_eq!(me, Pos2D::new(1, 0));
+        let positions: Vec<Pos2D> = list.iter().map(|x| x.1).collect();
+        let mut s = State::new_2d(me, &positions, (0, 0x91), false);
+        s.remotes[0].size = Some((3840, 2160)); // top 4K
+        s.remotes[1].size = Some((1920, 1080)); // bot 1080p
+        s.remotes[2].size = Some((2560, 1440)); // left 1440p
+        s.remotes[3].size = Some((1920, 1080)); // right 1080p
+
+        assert_eq!(s.next_2d(Screen::Local, Edge::Top), Some(Screen::Remote(0)));
+        assert_eq!(s.next_2d(Screen::Local, Edge::Bottom), Some(Screen::Remote(1)));
+        assert_eq!(s.next_2d(Screen::Local, Edge::Left), Some(Screen::Remote(2)));
+        assert_eq!(s.next_2d(Screen::Local, Edge::Right), Some(Screen::Remote(3)));
+
+        // Entra em top (4K) pelo meio da borda inferior (along = 0.5 => x ~ 1919, y = 2159).
+        s.enter_2d(Screen::Remote(0), Edge::Top, 0.5);
+        assert_eq!(s.at, Screen::Remote(0));
+        assert_eq!(s.ry, 2159);
+        assert!((s.rx - 1919).abs() <= 1);
+
+        // Move para baixo além da borda inferior de top => volta para Local.
+        s.park = POINT { x: 100, y: 100 };
+        s.moved(POINT { x: 100, y: 110 });
+        assert_eq!(s.at, Screen::Local);
+
+        // Entra em bot (1080p) pela borda superior com 25% da largura => x ~ 480, y = 0.
+        s.enter_2d(Screen::Remote(1), Edge::Bottom, 0.25);
+        assert_eq!(s.at, Screen::Remote(1));
+        assert_eq!(s.ry, 0);
+        assert!((s.rx - 479).abs() <= 1);
+    }
+
+    #[test]
+    fn raw_delta_1000hz_zero_accel_and_edge_crossing() {
+        let mut s = State::new_2d(Pos2D::new(0, 0), &[Pos2D::new(1, 0)], (0, 0x91), true);
+        s.remotes[0].size = Some((1920, 1080));
+        s.enter_2d(Screen::Remote(0), Edge::Right, 0.5);
+        s.pending.clear();
+
+        // Deltas crus 1000 Hz encaminham Input::Rel sem aceleração.
+        s.raw_delta(12, -4);
+        s.raw_delta(8, 2);
+        assert!(s.last_raw.is_some());
+        assert_eq!(s.rx, 20);
+        assert_eq!(s.ry, 537);
+        assert!(s.pending.contains(&(0, Input::Rel { dx: 12, dy: -4 })));
+        assert!(s.pending.contains(&(0, Input::Rel { dx: 8, dy: 2 })));
+
+        // Enquanto `last_raw` está recente (<100 ms), WM_MOUSEMOVE do hook é suprimido sem duplicar delta.
+        let before = s.rx;
+        assert!(s.moved(POINT { x: 500, y: 500 }));
+        assert_eq!(s.rx, before);
+
+        // Após >100 ms sem raw delta (ex.: usuário mudou para touchpad/caneta), `moved` volta a funcionar.
+        s.last_raw = Some(Instant::now() - Duration::from_millis(150));
+        s.park = POINT { x: 500, y: 500 };
+        assert!(s.moved(POINT { x: 515, y: 505 }));
+        assert_eq!(s.rx, before + 15);
+
+        // Cruzar de volta pela borda esquerda via delta cru retorna para Local.
+        s.raw_delta(-50, 0);
+        assert_eq!(s.at, Screen::Local);
     }
 }

@@ -8,6 +8,7 @@
 //! A Desktop Duplication não desenha o cursor: ele vem à parte, com posição e formato, e é
 //! desenhado aqui por cima da imagem.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use windows::core::*;
@@ -60,19 +61,91 @@ pub(super) struct Dda {
     pub draw_cursor: bool,
 }
 
-/// Saída de vídeo do monitor.
-/// A tela é de uma placa e o vídeo sai de outra (notebook com duas placas): a imagem pronta passa
-/// pela memória do PC. Custa uns milissegundos por quadro, por isso só quando as placas diferem.
+/// Cópia entre placas diferentes (notebook híbrido iGPU + dGPU):
+/// 1) tenta compartilhamento direto DXGI cross-adapter via NT handle + keyed mutex (zero CPU copy);
+/// 2) se o driver não aceitar cross-adapter direto, usa staging de buffer duplo alternado para
+///    sobrepor o upload da GPU de destino sem nunca reter o último quadro em telas estáticas.
+enum CrossMode {
+    Shared {
+        src_tex: ID3D11Texture2D,
+        dst_tex: ID3D11Texture2D,
+        src_km: IDXGIKeyedMutex,
+        dst_km: IDXGIKeyedMutex,
+    },
+    Staging {
+        read: [ID3D11Texture2D; 2],
+        write: [ID3D11Texture2D; 2],
+        slot: Cell<usize>,
+        rows: u32,
+        row_bytes: usize,
+    },
+}
+
 pub struct CrossCopy {
-    read: ID3D11Texture2D,
-    write: ID3D11Texture2D,
-    rows: u32,
-    row_bytes: usize,
+    mode: CrossMode,
 }
 
 impl CrossCopy {
+    /// `IDXGIKeyedMutex::AcquireSync` devolve `WAIT_TIMEOUT` (0x102) ou `WAIT_ABANDONED` (0x80) com
+    /// bit de sinal 0 (`SUCCEEDED == true`), então `.ok()` do crate `windows` trataria timeout como
+    /// sucesso. Exigimos estritamente `S_OK` para garantir posse exclusiva da textura compartilhada.
+    unsafe fn acquire_sync(km: &IDXGIKeyedMutex, key: u64, ms: u32) -> Result<()> {
+        let hr = (Interface::vtable(km).AcquireSync)(km.as_raw(), key, ms);
+        if hr == S_OK {
+            Ok(())
+        } else {
+            Err(Error::from(E_FAIL))
+        }
+    }
+
+    unsafe fn try_shared(from: &D3d, to: &D3d, fmt: DXGI_FORMAT, w: u32, h: u32) -> Option<CrossMode> {
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32,
+        };
+        let mut src_tex = None;
+        from.dev.CreateTexture2D(&d, None, Some(&mut src_tex)).ok()?;
+        let src_tex = src_tex?;
+        let res1: IDXGIResource1 = src_tex.cast().ok()?;
+        let handle = res1.CreateSharedHandle(None, (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0, PCWSTR::null()).ok()?;
+        let dev1: ID3D11Device1 = match to.dev.cast() {
+            Ok(x) => x,
+            Err(_) => {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+        };
+        let dst_res: Result<ID3D11Texture2D> = dev1.OpenSharedResource1(handle);
+        let _ = CloseHandle(handle);
+        let dst_tex = dst_res.ok()?;
+        let src_km: IDXGIKeyedMutex = src_tex.cast().ok()?;
+        let dst_km: IDXGIKeyedMutex = dst_tex.cast().ok()?;
+        // Valida sincronização cruzada antes de aceitar o caminho rápido.
+        Self::acquire_sync(&src_km, 0, 50).ok()?;
+        src_km.ReleaseSync(1).ok()?;
+        if Self::acquire_sync(&dst_km, 1, 50).is_err() {
+            let _ = Self::acquire_sync(&src_km, 1, 50).and_then(|_| src_km.ReleaseSync(0));
+            return None;
+        }
+        dst_km.ReleaseSync(0).ok()?;
+        Some(CrossMode::Shared { src_tex, dst_tex, src_km, dst_km })
+    }
+
     /// Para texturas de 4 bytes por ponto (BGRA ou 10 bits), do tamanho dado.
     pub unsafe fn new(from: &D3d, to: &D3d, fmt: DXGI_FORMAT, w: u32, h: u32) -> Result<Self> {
+        if std::env::var("PRISMA_CROSS_STAGING").as_deref() != Ok("1") {
+            if let Some(shared) = Self::try_shared(from, to, fmt, w, h) {
+                return Ok(Self { mode: shared });
+            }
+        }
         let desc = |cpu: D3D11_CPU_ACCESS_FLAG| D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -84,29 +157,78 @@ impl CrossCopy {
             CPUAccessFlags: cpu.0 as u32,
             ..Default::default()
         };
-        let (mut r, mut wr) = (None, None);
-        from.dev.CreateTexture2D(&desc(D3D11_CPU_ACCESS_READ), None, Some(&mut r))?;
-        to.dev.CreateTexture2D(&desc(D3D11_CPU_ACCESS_WRITE), None, Some(&mut wr))?;
-        Ok(Self { read: r.unwrap(), write: wr.unwrap(), rows: h, row_bytes: w as usize * 4 })
+        let make = |dev: &ID3D11Device, cpu: D3D11_CPU_ACCESS_FLAG| -> Result<ID3D11Texture2D> {
+            let mut t = None;
+            dev.CreateTexture2D(&desc(cpu), None, Some(&mut t))?;
+            Ok(t.unwrap())
+        };
+        let read = [make(&from.dev, D3D11_CPU_ACCESS_READ)?, make(&from.dev, D3D11_CPU_ACCESS_READ)?];
+        let write = [make(&to.dev, D3D11_CPU_ACCESS_WRITE)?, make(&to.dev, D3D11_CPU_ACCESS_WRITE)?];
+        Ok(Self {
+            mode: CrossMode::Staging {
+                read,
+                write,
+                slot: Cell::new(0),
+                rows: h,
+                row_bytes: w as usize * 4,
+            },
+        })
+    }
+
+    /// Verdadeiro quando o compartilhamento DXGI cross-adapter zero-copy está ativo.
+    pub fn is_zero_copy(&self) -> bool {
+        matches!(self.mode, CrossMode::Shared { .. })
     }
 
     /// Copia `src` (na placa da tela) para `dst` (na placa que codifica).
     pub unsafe fn copy(&self, from: &D3d, src: &ID3D11Texture2D, to: &D3d, dst: &ID3D11Texture2D) -> Result<()> {
-        from.ctx.CopyResource(&self.read, src);
-        let mut a = D3D11_MAPPED_SUBRESOURCE::default();
-        from.ctx.Map(&self.read, 0, D3D11_MAP_READ, 0, Some(&mut a))?;
-        let mut b = D3D11_MAPPED_SUBRESOURCE::default();
-        if let Err(e) = to.ctx.Map(&self.write, 0, D3D11_MAP_WRITE, 0, Some(&mut b)) {
-            from.ctx.Unmap(&self.read, 0);
-            return Err(e);
+        match &self.mode {
+            CrossMode::Shared { src_tex, dst_tex, src_km, dst_km } => {
+                Self::acquire_sync(src_km, 0, 16)?;
+                from.ctx.CopyResource(src_tex, src);
+                from.ctx.Flush();
+                src_km.ReleaseSync(1)?;
+                if let Err(e) = Self::acquire_sync(dst_km, 1, 16) {
+                    // Devolve a chave 0 para evitar deadlock permanente no quadro seguinte.
+                    let _ = Self::acquire_sync(src_km, 1, 50).and_then(|_| src_km.ReleaseSync(0));
+                    return Err(e);
+                }
+                to.ctx.CopyResource(dst, dst_tex);
+                to.ctx.Flush();
+                dst_km.ReleaseSync(0)?;
+                Ok(())
+            }
+            CrossMode::Staging { read, write, slot, rows, row_bytes } => {
+                let cur = slot.get();
+                slot.set(cur ^ 1);
+                // Copia o quadro atual para `read[cur]` e lê imediatamente (0 quadros de atraso e
+                // nunca retém o último quadro em telas estáticas); alternar `write[cur]` evita stall
+                // no DMA do quadro anterior em `to.ctx`.
+                from.ctx.CopyResource(&read[cur], src);
+                let mut a = D3D11_MAPPED_SUBRESOURCE::default();
+                from.ctx.Map(&read[cur], 0, D3D11_MAP_READ, 0, Some(&mut a))?;
+                let mut b = D3D11_MAPPED_SUBRESOURCE::default();
+                if let Err(e) = to.ctx.Map(&write[cur], 0, D3D11_MAP_WRITE, 0, Some(&mut b)) {
+                    from.ctx.Unmap(&read[cur], 0);
+                    return Err(e);
+                }
+                if a.RowPitch == b.RowPitch && a.RowPitch as usize == *row_bytes {
+                    std::ptr::copy_nonoverlapping(a.pData as *const u8, b.pData as *mut u8, *row_bytes * *rows as usize);
+                } else {
+                    for y in 0..*rows as usize {
+                        std::ptr::copy_nonoverlapping(
+                            (a.pData as *const u8).add(y * a.RowPitch as usize),
+                            (b.pData as *mut u8).add(y * b.RowPitch as usize),
+                            *row_bytes,
+                        );
+                    }
+                }
+                to.ctx.Unmap(&write[cur], 0);
+                from.ctx.Unmap(&read[cur], 0);
+                to.ctx.CopyResource(dst, &write[cur]);
+                Ok(())
+            }
         }
-        for y in 0..self.rows as usize {
-            std::ptr::copy_nonoverlapping((a.pData as *const u8).add(y * a.RowPitch as usize), (b.pData as *mut u8).add(y * b.RowPitch as usize), self.row_bytes);
-        }
-        to.ctx.Unmap(&self.write, 0);
-        from.ctx.Unmap(&self.read, 0);
-        to.ctx.CopyResource(dst, &self.write);
-        Ok(())
     }
 }
 

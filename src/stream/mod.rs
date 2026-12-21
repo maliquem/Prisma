@@ -6,11 +6,13 @@
 //!
 //! Internet, com pareamento e criptografia (compilado com `--features stream`): veja `net.rs`.
 
+pub mod audio_dsp;
 mod clip;
 #[cfg(feature = "stream")]
 pub mod cursor;
 pub mod files;
 mod hud;
+pub mod ipc;
 #[cfg(feature = "stream")]
 pub mod code;
 pub mod host;
@@ -28,7 +30,7 @@ mod pace;
 mod pointer;
 mod fec;
 mod opus;
-pub use opus::Decoder as OpusDecoder;
+pub use opus::{Decoder as OpusDecoder, SurroundDecoder};
 pub use fec::Rx as FecRx;
 #[cfg(feature = "stream")]
 pub use net::{device_rows, forget_device, me, net_path, presence_keep, presence_of, revoke_invite, set_device, wake_device, wake_note, DeviceRow, Presence, CODE_FAIL, CODE_LINE, CODE_OK, EXPIRES_LINE, INVITE_MINUTES};
@@ -77,6 +79,16 @@ pub fn notice(key: &str, arg: &str) {
     use std::io::Write;
     let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let ck = clean(key);
+    let ca = clean(arg);
+    // Caminho zero-disco: anel atômico em memória compartilhada.
+    if let Some(shm) = ipc::global() {
+        shm.push_notice(&ck, &ca);
+        // Só grava em disco se for serviço SYSTEM (cruzamento de sessão).
+        if !SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+    }
     let d = dir();
     let _ = std::fs::create_dir_all(&d);
     let p = d.join("avisos.txt");
@@ -85,23 +97,39 @@ pub fn notice(key: &str, arg: &str) {
         let _ = std::fs::write(&p, "");
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = writeln!(f, "{ms}\t{}\t{}", clean(key), clean(arg));
+        let _ = writeln!(f, "{ms}\t{ck}\t{ca}");
     }
 }
 
-/// Os avisos novos desde `since` (ms desde 1970), dos dois lugares onde podem estar (a pasta
-/// deste usuário e a do serviço), já traduzidos. Atualiza `since`; arquivos grandes recomeçam.
+/// Os avisos novos desde `since` (ms desde 1970), priorizando a memória compartilhada e caindo
+/// para `avisos.txt` (serviço cross-session), já traduzidos.
 pub fn take_notices(since: &mut u128) -> Vec<String> {
     let mut out: Vec<(u128, String)> = Vec::new();
     let mut newest = *since;
-    for d in [user_dir(), service_dir()] {
+    if let Some(shm) = ipc::global() {
+        let mut shm_since = *since;
+        for (ms, key, arg) in shm.pop_notices(&mut shm_since) {
+            out.push((ms, crate::i18n::tr(&key).replace("{}", &arg)));
+            newest = newest.max(ms);
+        }
+    }
+    let dirs = if ipc::global().is_some() {
+        // Com SHM ativo na sessão do usuário, só precisa checar o diretório do serviço cross-session.
+        vec![service_dir()]
+    } else {
+        vec![user_dir(), service_dir()]
+    };
+    for d in dirs {
         let p = d.join("avisos.txt");
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         for line in text.lines() {
             let mut f = line.splitn(3, '\t');
             let (Some(Ok(ms)), Some(key), arg) = (f.next().map(str::parse::<u128>), f.next(), f.next().unwrap_or("")) else { continue };
             if ms > *since {
-                out.push((ms, crate::i18n::tr(key).replace("{}", arg)));
+                let msg = crate::i18n::tr(key).replace("{}", arg);
+                if !out.iter().any(|(t, m)| *t == ms && m == &msg) {
+                    out.push((ms, msg));
+                }
                 newest = newest.max(ms);
             }
         }
@@ -222,6 +250,10 @@ pub enum Kind {
     Cursor = 28,
     /// O jogo do host prendeu o cursor: quem pediu o mouse relativo passa a mandar deslocamentos.
     Mouse = 29,
+    /// Bloco de som surround 5.1 / 7.1 em Opus multistream. Versões antigas ignoram.
+    OpusMulti = 30,
+    /// Retomada rápida de sessão após queda breve de Wi-Fi (<300 ms), mantendo controles virtuais.
+    Resume = 31,
 }
 
 // ---------- Permissões de quem assiste ----------
@@ -447,6 +479,10 @@ pub const LOCAL_CURSOR: u16 = 512;
 /// avisa que o jogo escondeu e prendeu o cursor ([`Msg::Mouse`]). Mudar só ele não recomeça o
 /// vídeo. Host antigo ignora.
 pub const RELATIVE_MOUSE: u16 = 1024;
+/// `Hello.flags` (segundo byte): quem assiste suporta áudio surround 5.1/7.1 em Opus multistream (`Msg::OpusMulti`).
+pub const SURROUND_OK: u16 = 2048;
+/// `Hello.flags` (segundo byte): quem assiste suporta retomada rápida de sessão (`Msg::Resume`).
+pub const FAST_RECONNECT: u16 = 4096;
 
 /// O que um pacote diz.
 #[derive(Debug, PartialEq)]
@@ -518,6 +554,10 @@ pub enum Msg<'a> {
     Cursor { shape: u16, visible: bool, std: u8, part: u8, parts: u8, data: &'a [u8] },
     /// Para quem pediu [`RELATIVE_MOUSE`]: o mouse vai relativo (o jogo prendeu o cursor) ou não.
     Mouse { relative: bool },
+    /// Bloco de som surround 5.1 / 7.1 (6 ou 8 canais) em Opus multistream.
+    OpusMulti { seq: u32, pts: i64, channels: u8, data: &'a [u8] },
+    /// Token de retomada rápida de sessão para reconectar sem fechar a janela nem desplugar ViGEm.
+    Resume { token: [u8; 16] },
 }
 
 /// O codec do vídeo na rede: um dos de sempre (NVENC e Media Foundation) ou o PyroWave, que só
@@ -573,6 +613,26 @@ fn head(out: &mut Vec<u8>, k: Kind) {
     out.extend_from_slice(&MAGIC);
     out.push(k as u8);
     out.push(VERSION);
+}
+
+/// Monta o cabeçalho fixo de 24 bytes de um pacote `Msg::Video` diretamente em array de pilha (zero heap).
+pub(crate) fn video_head_ex(key: bool, more: bool, idx: u16, count: u16, frame: u32, pts: i64) -> [u8; VIDEO_HEAD] {
+    let mut h = [0u8; VIDEO_HEAD];
+    h[0] = MAGIC[0];
+    h[1] = MAGIC[1];
+    h[2] = Kind::Video as u8;
+    h[3] = VERSION;
+    h[4] = key as u8;
+    h[5] = more as u8;
+    h[6..8].copy_from_slice(&idx.to_le_bytes());
+    h[8..10].copy_from_slice(&count.to_le_bytes());
+    h[12..16].copy_from_slice(&frame.to_le_bytes());
+    h[16..24].copy_from_slice(&pts.to_le_bytes());
+    h
+}
+
+pub(crate) fn video_head(frame: u32, idx: u16, count: u16, more: bool, pts: i64) -> [u8; VIDEO_HEAD] {
+    video_head_ex(false, more, idx, count, frame, pts)
 }
 
 pub fn write(out: &mut Vec<u8>, m: &Msg) {
@@ -729,6 +789,17 @@ pub fn write(out: &mut Vec<u8>, m: &Msg) {
             head(out, Kind::Mouse);
             out.push(relative as u8);
         }
+        Msg::OpusMulti { seq, pts, channels, data } => {
+            head(out, Kind::OpusMulti);
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.extend_from_slice(&pts.to_le_bytes());
+            out.push(channels);
+            out.extend_from_slice(data);
+        }
+        Msg::Resume { token } => {
+            head(out, Kind::Resume);
+            out.extend_from_slice(&token);
+        }
     }
 }
 
@@ -809,6 +880,8 @@ pub fn read(b: &[u8]) -> Option<Msg<'_>> {
         27 => Msg::Mic(b.get(4..)?),
         28 => Msg::Cursor { shape: u16_at(b, 4)?, visible: *b.get(6)? != 0, std: b.get(6)?.saturating_sub(1), part: *b.get(7)?, parts: *b.get(8)?, data: b.get(9..)? },
         29 => Msg::Mouse { relative: *b.get(4)? != 0 },
+        30 => Msg::OpusMulti { seq: u32_at(b, 4)?, pts: i64_at(b, 8)?, channels: *b.get(16)?, data: b.get(17..)? },
+        31 => Msg::Resume { token: b.get(4..20)?.try_into().ok()? },
         _ => return None,
     })
 }
@@ -979,6 +1052,8 @@ mod tests {
         round(Msg::Cursor { shape: 0, visible: false, std: 0, part: 0, parts: 0, data: &[] });
         round(Msg::Mouse { relative: true });
         round(Msg::Mouse { relative: false });
+        round(Msg::OpusMulti { seq: 11, pts: 4200, channels: 6, data: &[1, 2, 3, 4] });
+        round(Msg::Resume { token: [7; 16] });
         round(Msg::Nack { frame: 77 });
         round(Msg::Hello { w: 3840, h: 2160, hz: 119, codecs: 7, pid: 4321, flags: SEES_HDR | DECODES_444 });
         round(Msg::Hello { w: 1920, h: 1080, hz: 60, codecs: 7, pid: 1, flags: CONSTANT | ASKS_10 | LOCAL_CURSOR | RELATIVE_MOUSE });
