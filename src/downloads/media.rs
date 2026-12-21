@@ -247,9 +247,20 @@ pub fn is_hls_url(url: &str) -> bool {
     clean.ends_with(".m3u8")
 }
 
+const IG_HOSTS: [&str; 2] = ["instagram.com", "instagr.am"];
+const YT_HOSTS: [&str; 2] = ["youtube.com", "youtu.be"];
+
+fn host_matches(host: &str, domains: &[&str]) -> bool {
+    let h = host.to_ascii_lowercase();
+    domains.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+fn url_has_host(url: &str, domains: &[&str]) -> bool {
+    parse_url(url).is_ok_and(|p| host_matches(&p.host, domains))
+}
+
 pub fn looks_like_video_page(url: &str) -> bool {
     let Ok(p) = parse_url(url) else { return false };
-    let h = p.host.to_ascii_lowercase();
     let path = p.path.split('?').next().unwrap_or("").to_ascii_lowercase();
     if path.ends_with(".m3u8") {
         return false;
@@ -257,7 +268,7 @@ pub fn looks_like_video_page(url: &str) -> bool {
     if path.ends_with(".mpd") {
         return true;
     }
-    const HOSTS: [&str; 14] = [
+    const HOSTS: [&str; 15] = [
         "youtube.com",
         "youtu.be",
         "twitch.tv",
@@ -265,6 +276,7 @@ pub fn looks_like_video_page(url: &str) -> bool {
         "dailymotion.com",
         "tiktok.com",
         "instagram.com",
+        "instagr.am",
         "facebook.com",
         "fb.watch",
         "x.com",
@@ -273,7 +285,7 @@ pub fn looks_like_video_page(url: &str) -> bool {
         "kick.com",
         "bilibili.com",
     ];
-    HOSTS.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
+    host_matches(&p.host, &HOSTS)
 }
 
 /// Procura `name` (`yt-dlp.exe` / `ffmpeg.exe`) na pasta `tools` do Prisma e depois no `PATH`.
@@ -719,9 +731,107 @@ fn remux_url_with_ffmpeg(
 }
 
 pub fn is_youtube_url(url: &str) -> bool {
-    let Ok(p) = parse_url(url) else { return false };
-    let h = p.host.to_ascii_lowercase();
-    h == "youtube.com" || h.ends_with(".youtube.com") || h == "youtu.be"
+    url_has_host(url, &YT_HOSTS)
+}
+
+fn cookie_domain_for_url(url: &str) -> Option<(String, bool, bool)> {
+    let p = parse_url(url).ok()?;
+    let host: String = p
+        .host
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\0'))
+        .collect();
+    if host.is_empty() {
+        return None;
+    }
+    if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+        return Some((host, false, p.secure));
+    }
+    let base = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .or_else(|| host.strip_prefix("mobile."))
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(&host);
+    Some((format!(".{base}"), true, p.secure))
+}
+
+/// Converte cabeçalhos `Cookie` em arquivo Netscape (`--cookies`) para que subdomínios
+/// de API (ex.: `i.instagram.com`) e tokens CSRF funcionem no `yt-dlp`.
+fn format_ytdlp_netscape_cookies(url: &str, headers: &[(String, String)]) -> Option<String> {
+    let (domain, include_subdomains, secure) = cookie_domain_for_url(url)?;
+    let flag = if include_subdomains { "TRUE" } else { "FALSE" };
+    let sec = if secure { "TRUE" } else { "FALSE" };
+    let mut rows = String::new();
+    for (k, v) in headers {
+        if !k.trim().eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for part in v.split(';') {
+            let Some((raw_n, raw_v)) = part.trim().split_once('=') else { continue };
+            let name: String = raw_n
+                .trim()
+                .chars()
+                .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\0'))
+                .collect();
+            let val: String = raw_v
+                .trim()
+                .chars()
+                .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\0'))
+                .collect();
+            if name.is_empty() {
+                continue;
+            }
+            rows.push_str(&format!("{domain}\t{flag}\t/\t{sec}\t0\t{name}\t{val}\n"));
+        }
+    }
+    (!rows.is_empty()).then(|| format!("# Netscape HTTP Cookie File\n{rows}"))
+}
+
+fn prepare_ytdlp_headers(url: &str, headers: &[(String, String)]) -> Vec<(String, String)> {
+    let is_ig = url_has_host(url, &IG_HOSTS);
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            let kt = k.trim();
+            !kt.eq_ignore_ascii_case("cookie") && !(is_ig && kt.eq_ignore_ascii_case("user-agent"))
+        })
+        .cloned()
+        .collect()
+}
+
+fn is_auth_or_block_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    [
+        "http error 401",
+        "http 401",
+        "http error 403",
+        "http 403",
+        "unauthorized",
+        "forbidden",
+        "login",
+        "cookie",
+        "<!doctype",
+        "expecting value",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+fn can_retry_without_cookies(url: &str, has_cookies: bool, err: &str) -> bool {
+    has_cookies && !is_youtube_url(url) && is_auth_or_block_error(err)
+}
+
+fn format_ytdlp_error(url: &str, err: String) -> String {
+    if url_has_host(url, &IG_HOSTS) && is_auth_or_block_error(&err) {
+        format!(
+            "Instagram recusou acesso ao vídeo ({err}). Se for privado ou exigir login, acesse logado no navegador e baixe pela extensão."
+        )
+    } else {
+        err
+    }
 }
 
 static YTDLP_WORK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -773,6 +883,59 @@ fn useful_suggested_stem(name: Option<&str>) -> Option<String> {
 /// Executa `yt-dlp.exe` em pasta temporária exclusiva por job, com UTF-8, `--no-mtime` e cancelamento seguro.
 #[allow(clippy::too_many_arguments)]
 pub fn run_ytdlp_tool(
+    yt: &Path,
+    url: &str,
+    headers: &[(String, String)],
+    dest_dir: &Path,
+    suggested_name: Option<&str>,
+    conns: u32,
+    quality: VideoQuality,
+    cancel: &AtomicBool,
+    done_bytes: &AtomicU64,
+    total_bytes: &AtomicU64,
+    on_title: &(dyn Fn(&str) + Sync),
+) -> Result<PathBuf, String> {
+    let has_cookies = !is_youtube_url(url) && format_ytdlp_netscape_cookies(url, headers).is_some();
+    let res = run_ytdlp_once(
+        yt,
+        url,
+        headers,
+        dest_dir,
+        suggested_name,
+        conns,
+        quality,
+        cancel,
+        done_bytes,
+        total_bytes,
+        on_title,
+    );
+    match res {
+        Ok(p) => Ok(p),
+        Err(err) if !cancel.load(Relaxed) && can_retry_without_cookies(url, has_cookies, &err) => {
+            // Se cookies do navegador estiverem expirados ou rejeitados pela API
+            // (comum no Instagram com HTTP 401), tenta novamente em sessão anônima limpa.
+            let retry_hdrs = prepare_ytdlp_headers(url, headers);
+            run_ytdlp_once(
+                yt,
+                url,
+                &retry_hdrs,
+                dest_dir,
+                suggested_name,
+                conns,
+                quality,
+                cancel,
+                done_bytes,
+                total_bytes,
+                on_title,
+            )
+            .map_err(|err2| format_ytdlp_error(url, err2))
+        }
+        Err(err) => Err(format_ytdlp_error(url, err)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ytdlp_once(
     yt: &Path,
     url: &str,
     headers: &[(String, String)],
@@ -843,11 +1006,20 @@ pub fn run_ytdlp_tool(
     }
     configure_ytdlp_windows_ca(&mut cmd);
     // No YouTube, repassar User-Agent/Cookie do navegador quebra os clientes internos do yt-dlp.
-    // Fora dele, grava os cabeçalhos em arquivo temporário dentro de `work_dir` para não expor
-    // `Cookie` na linha de comando do processo (`GetCommandLineW` / Gerenciador de Tarefas).
+    // Fora dele, grava cookies no formato Netscape (`--cookies`) e demais cabeçalhos em arquivo
+    // temporário dentro de `work_dir` para não expor `Cookie` em `argv`.
     let mut hdr_cfg_guard: Option<TempFileGuard> = None;
+    let mut cookie_cfg_guard: Option<TempFileGuard> = None;
     if !is_youtube_url(url) {
-        let cfg_text = format_ytdlp_config_headers(headers);
+        if let Some(cookies_txt) = format_ytdlp_netscape_cookies(url, headers) {
+            let ck_path = work_dir.join(".prisma-cookies.txt");
+            std::fs::write(&ck_path, cookies_txt.as_bytes())
+                .map_err(|e| format!("gravar cookies temporários: {e}"))?;
+            cmd.arg("--cookies").arg(&ck_path);
+            cookie_cfg_guard = Some(TempFileGuard(ck_path));
+        }
+        let filtered_hdrs = prepare_ytdlp_headers(url, headers);
+        let cfg_text = format_ytdlp_config_headers(&filtered_hdrs);
         if !cfg_text.is_empty() {
             let cfg_path = work_dir.join(".prisma-headers.tmp");
             std::fs::write(&cfg_path, cfg_text.as_bytes())
@@ -929,6 +1101,7 @@ pub fn run_ytdlp_tool(
         wait_res.map_err(|e| format!("yt-dlp: {e}"))
     })?;
     drop(hdr_cfg_guard);
+    drop(cookie_cfg_guard);
 
     if cancel.load(Relaxed) {
         return Err("pausado".into());
@@ -1309,6 +1482,56 @@ assert ctx is not None
         std::fs::write(&real, vec![1u8; 8192]).unwrap();
         assert_eq!(find_single_output_file(&dir), Some(real));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converte_cookie_header_em_netscape_cookies_e_filtra_instagram() {
+        let ig_url = "https://www.instagram.com/p/DgPMV9gIrTP/";
+        assert!(looks_like_video_page(ig_url));
+        assert!(looks_like_video_page("https://instagr.am/p/abc/"));
+        assert!(url_has_host(ig_url, &IG_HOSTS));
+        assert!(url_has_host("https://instagr.am/p/abc/", &IG_HOSTS));
+        assert!(!url_has_host("https://www.youtube.com/watch?v=1", &IG_HOSTS));
+
+        let hdrs = vec![
+            ("Referer".to_string(), ig_url.to_string()),
+            ("Cookie".to_string(), "csrftoken=tok1; sessionid=123%3Aabc\t\nbad; vazio=".to_string()),
+            ("User-Agent".to_string(), "Mozilla/5.0 Chrome/131".to_string()),
+        ];
+        let netscape = format_ytdlp_netscape_cookies(ig_url, &hdrs).unwrap();
+        assert!(netscape.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(netscape.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\ttok1\n"));
+        assert!(netscape.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\t123%3Aabcbad\n"));
+        assert!(netscape.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tvazio\t\n"));
+
+        let mobile_ck = format_ytdlp_netscape_cookies("http://m.instagram.com/reel/xyz/", &hdrs).unwrap();
+        assert!(mobile_ck.contains(".instagram.com\tTRUE\t/\tFALSE\t0\tcsrftoken\ttok1\n"));
+
+        let local_ck = format_ytdlp_netscape_cookies("http://localhost:8080/v", &hdrs).unwrap();
+        assert!(local_ck.contains("localhost\tFALSE\t/\tFALSE\t0\tcsrftoken\ttok1\n"));
+
+        let ip_ck = format_ytdlp_netscape_cookies("http://127.0.0.1:8080/v", &hdrs).unwrap();
+        assert!(ip_ck.contains("127.0.0.1\tFALSE\t/\tFALSE\t0\tcsrftoken\ttok1\n"));
+
+        let ig_filtered = prepare_ytdlp_headers(ig_url, &hdrs);
+        assert_eq!(ig_filtered, vec![("Referer".to_string(), ig_url.to_string())]);
+
+        let other_filtered = prepare_ytdlp_headers("https://vimeo.com/123", &hdrs);
+        assert_eq!(
+            other_filtered,
+            vec![
+                ("Referer".to_string(), ig_url.to_string()),
+                ("User-Agent".to_string(), "Mozilla/5.0 Chrome/131".to_string()),
+            ]
+        );
+
+        assert!(can_retry_without_cookies(ig_url, true, "ERROR: [Instagram] Video info extraction failed: HTTP Error 401: Unauthorized"));
+        assert!(can_retry_without_cookies(ig_url, true, "JSONDecodeError(\"Expecting value in '<!DOCTYPE '...\")"));
+        assert!(!can_retry_without_cookies(ig_url, false, "HTTP Error 401: Unauthorized"));
+        assert!(!can_retry_without_cookies(ig_url, true, "ERROR: [Instagram] C401xyz: Unsupported URL"));
+        assert!(!can_retry_without_cookies(ig_url, true, "HTTP Error 429: Too Many Requests"));
+        assert!(format_ytdlp_error(ig_url, "HTTP Error 401: Unauthorized".into()).contains("Instagram recusou acesso"));
+        assert_eq!(format_ytdlp_error(ig_url, "HTTP Error 429: Too Many Requests".into()), "HTTP Error 429: Too Many Requests");
     }
 }
 

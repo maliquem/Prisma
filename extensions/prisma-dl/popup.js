@@ -235,8 +235,15 @@ async function init() {
       setSelectedQuality(q);
       await chrome.storage.local.set({ videoQuality: q });
       if (!tab?.url) return;
+      const pageUrl = await new Promise((resolve) => {
+        if (tab.id == null) return resolve(tab.url);
+        chrome.tabs.sendMessage(tab.id, { type: "get_page_video_url" }, (res) => {
+          void chrome.runtime.lastError;
+          resolve(res?.url || tab.url);
+        });
+      });
       enqueue({
-        url: tab.url,
+        url: pageUrl,
         kind: "page",
         referer: tab.url,
         quality: q,

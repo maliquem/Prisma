@@ -139,6 +139,9 @@ fn installed(names: &[&str]) -> Option<StartApp> {
 /// Abre como o menu Iniciar abriria. Como administrador só programas comuns: os da Loja não
 /// aceitam e abrem normalmente.
 pub fn launch_app(a: &StartApp, admin: bool, elevated: bool) -> bool {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     let low = a.path.to_ascii_lowercase();
     if admin && low.ends_with(".exe") && !low.contains("\\windowsapps\\") {
         let dir = std::path::Path::new(&a.path).parent().map(|p| p.display().to_string()).unwrap_or_default();
@@ -291,6 +294,9 @@ pub fn home() -> PathBuf {
 /// Roda o comando numa janela nova, que fica aberta. Normal roda sem administrador mesmo com o
 /// Prisma como administrador.
 pub fn run_command(ps: bool, cmd: &str, admin: bool, elevated: bool) -> bool {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     let (exe, args) = if ps {
         let script = format!("Write-Host -ForegroundColor DarkGray {}\n{}", ps_quote(&format!("> {cmd}")), cmd);
         (powershell(), format!("-NoLogo -NoExit -EncodedCommand {}", utf16_b64(&script)))
@@ -308,27 +314,48 @@ pub fn run_command(ps: bool, cmd: &str, admin: bool, elevated: bool) -> bool {
     std::process::Command::new(&exe).raw_arg(&args).current_dir(&dir).creation_flags(CREATE_NEW_CONSOLE.0).spawn().is_ok()
 }
 
-/// Pede o administrador ao Windows. Se a pessoa recusar, nada abre.
-pub fn run_admin(file: &str, args: &str, dir: &str) -> bool {
-    use windows::core::w;
+fn shell_exec(verb: PCWSTR, file: &str, args: &str, dir: &str) -> (bool, Option<u32>) {
     use windows::Win32::UI::Shell::*;
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     let (f, a, d) = (HSTRING::from(file), HSTRING::from(args), HSTRING::from(dir));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
-        lpVerb: w!("runas"),
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb,
         lpFile: PCWSTR(f.as_ptr()),
         lpParameters: if args.is_empty() { PCWSTR::null() } else { PCWSTR(a.as_ptr()) },
-        lpDirectory: PCWSTR(d.as_ptr()),
+        lpDirectory: if dir.is_empty() { PCWSTR::null() } else { PCWSTR(d.as_ptr()) },
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info).is_ok() }
+    unsafe {
+        if ShellExecuteExW(&mut info).is_err() {
+            return (false, None);
+        }
+        let pid = if !info.hProcess.is_invalid() {
+            let id = GetProcessId(info.hProcess);
+            let _ = CloseHandle(info.hProcess);
+            (id != 0).then_some(id)
+        } else {
+            None
+        };
+        (true, pid)
+    }
+}
+
+/// Pede o administrador ao Windows. Se a pessoa recusar, nada abre.
+pub fn run_admin(file: &str, args: &str, dir: &str) -> bool {
+    shell_exec(windows::core::w!("runas"), file, args, dir).0
 }
 
 /// Como `run_admin`, mas com o Prisma já como administrador a pergunta do Windows aparece: um
 /// PowerShell escondido, aberto com a permissão da pessoa, pede o administrador.
 pub fn run_admin_asking(file: &str) -> bool {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     if !crate::startup::is_elevated() {
         return run_admin(file, "", "");
     }
@@ -338,18 +365,248 @@ pub fn run_admin_asking(file: &str) -> bool {
     run_as_user(&powershell().display().to_string(), &args, &dir, CREATE_NO_WINDOW)
 }
 
-/// Abre um programa, arquivo ou link de um perfil ou do radial. Com o Prisma como administrador, abre
-/// pelo Explorer, com a permissão da pessoa: o caminho vem de arquivos que qualquer programa da conta
-/// altera, e não pode virar um programa aberto como administrador.
-pub fn open_as_user(path: &str) -> bool {
+fn open_as_user_pid(path: &str) -> (bool, Option<u32>) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let p = std::path::Path::new(path);
+    let is_exe = path.to_ascii_lowercase().ends_with(".exe") && p.is_file();
+    let exe_dir = is_exe.then(|| p.parent().map(|d| d.display().to_string())).flatten().unwrap_or_default();
     if crate::startup::is_elevated() {
+        if is_exe {
+            if let Some(pid) = run_as_user_pid(path, "", &exe_dir, Default::default()) {
+                return (true, Some(pid));
+            }
+        }
         let explorer = crate::sys::system_tool("explorer").display().to_string();
         let dir = crate::sys::windows_dir().display().to_string();
-        return run_as_user(&explorer, &format!("\"{path}\""), &dir, CREATE_NEW_CONSOLE);
+        // Não devolve o PID do explorer: ele só repassa o pedido ao shell e fecha logo.
+        return (run_as_user(&explorer, &format!("\"{path}\""), &dir, CREATE_NEW_CONSOLE), None);
     }
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    let r = unsafe { ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(path), None, None, SW_SHOWNORMAL) };
-    r.0 as isize > 32
+    shell_exec(windows::core::w!("open"), path, "", &exe_dir)
+}
+
+/// Abre um programa, arquivo ou link de um perfil ou do radial. Com o Prisma como administrador, abre
+/// com a permissão da pessoa (direto quando é `.exe`, ou pelo Explorer nos demais casos): o caminho
+/// vem de arquivos que qualquer programa da conta altera, e não pode abrir como administrador.
+pub fn open_as_user(path: &str) -> bool {
+    open_as_user_pid(path).0
+}
+
+static FRONT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn target_exe_name(path: &str) -> Option<String> {
+    let exe = crate::sys::procs::exe_name(path).trim().to_ascii_lowercase();
+    exe.ends_with(".exe").then_some(exe)
+}
+
+fn is_ignored_front_exe(exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("consent.exe")
+        || exe.eq_ignore_ascii_case("credentialuibroker.exe")
+        || exe.eq_ignore_ascii_case("searchhost.exe")
+}
+
+fn is_shell_window(h: HWND) -> bool {
+    matches!(
+        crate::sys::procs::class_of(h).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+fn real_window_info(h: HWND) -> (u32, String) {
+    let mut pid = crate::sys::procs::window_pid(h);
+    let mut exe = crate::sys::procs::image_path(pid).map(|p| crate::sys::procs::exe_name(&p)).unwrap_or_default();
+    if exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+        let real = crate::sys::procs::app_pid(h, pid);
+        if real != pid {
+            pid = real;
+            exe = crate::sys::procs::image_path(pid).map(|p| crate::sys::procs::exe_name(&p)).unwrap_or_default();
+        }
+    }
+    (pid, exe)
+}
+
+unsafe fn bring_window_to_front(h: HWND) {
+    if !IsWindow(Some(h)).as_bool() {
+        return;
+    }
+    if IsIconic(h).as_bool() {
+        let _ = ShowWindow(h, SW_RESTORE);
+    }
+    let fg = GetForegroundWindow();
+    if fg == h {
+        return;
+    }
+    let fg_thread = if !fg.is_invalid() { GetWindowThreadProcessId(fg, None) } else { 0 };
+    let me = GetCurrentThreadId();
+    let hung = !fg.is_invalid() && IsHungAppWindow(fg).as_bool();
+    let attached = !hung && fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    // Só alterna TOPMOST/NOTOPMOST quando a janela não é topmost de origem.
+    let was_topmost = (GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+    if !was_topmost {
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    }
+    let _ = BringWindowToTop(h);
+    let _ = SetForegroundWindow(h);
+    if attached {
+        let _ = AttachThreadInput(me, fg_thread, false);
+    }
+}
+
+fn find_new_front_window(
+    top: &[HWND],
+    before: &std::collections::HashSet<isize>,
+    pid: Option<u32>,
+    target_exe: Option<&str>,
+    my_pid: u32,
+    allow_any: bool,
+) -> Option<HWND> {
+    if !top.iter().any(|h| !before.contains(&(h.0 as isize))) {
+        return None;
+    }
+    let parents = pid.map(|_| crate::sys::procs::parent_map());
+    let mut any_new = None;
+    for &h in top {
+        if before.contains(&(h.0 as isize)) || is_shell_window(h) {
+            continue;
+        }
+        let (wpid, exe) = real_window_info(h);
+        if wpid == 0 || wpid == my_pid || is_ignored_front_exe(&exe) {
+            continue;
+        }
+        let pid_match = pid.is_some_and(|p| wpid == p || parents.as_ref().is_some_and(|m| crate::sys::procs::is_descendant(m, wpid, p)));
+        let exe_match = target_exe.is_some_and(|t| exe.eq_ignore_ascii_case(t));
+        if pid_match || exe_match {
+            return Some(h);
+        }
+        if allow_any && any_new.is_none() {
+            any_new = Some(h);
+        }
+    }
+    any_new
+}
+
+fn find_existing_exe_window(top: &[HWND], want: &str, my_pid: u32) -> Option<HWND> {
+    top.iter().copied().find(|&h| {
+        if is_shell_window(h) {
+            return false;
+        }
+        let (wpid, exe) = real_window_info(h);
+        wpid != 0 && wpid != my_pid && exe.eq_ignore_ascii_case(want)
+    })
+}
+
+fn same_real_app(fg: HWND, h: HWND) -> bool {
+    if fg == h {
+        return true;
+    }
+    if fg.is_invalid() {
+        return false;
+    }
+    let (fg_pid, _) = real_window_info(fg);
+    let (h_pid, _) = real_window_info(h);
+    fg_pid != 0 && fg_pid == h_pid
+}
+
+fn spawn_to_front(path: String, pid: Option<u32>, before: std::collections::HashSet<isize>, fg_before: isize, uac_wait: bool) {
+    let seq = FRONT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let _ = std::thread::Builder::new().name("run-front".into()).spawn(move || {
+        let target_exe = target_exe_name(&path);
+        let my_pid = std::process::id();
+        let timeout = Duration::from_millis(if uac_wait { 15000 } else { 4000 });
+        let start = Instant::now();
+        let mut chosen: Option<HWND> = None;
+        let mut attempts = 0u8;
+        let mut dead_since: Option<Instant> = None;
+
+        while start.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(50));
+            if FRONT_SEQ.load(Ordering::Relaxed) != seq {
+                return;
+            }
+            let fg = unsafe { GetForegroundWindow() };
+            let fg_raw = fg.0 as isize;
+            if let Some(h) = chosen {
+                if !unsafe { IsWindow(Some(h)).as_bool() } {
+                    chosen = None;
+                } else if same_real_app(fg, h) {
+                    return;
+                } else if attempts < 3 && (fg_raw == fg_before || fg_raw == 0) {
+                    unsafe { bring_window_to_front(h) };
+                    attempts += 1;
+                    continue;
+                } else {
+                    return;
+                }
+            }
+
+            let elapsed = start.elapsed();
+            let dead = pid.is_some_and(|p| !crate::sys::procs::is_alive(p));
+            if dead && dead_since.is_none() {
+                dead_since = Some(Instant::now());
+            }
+            let allow_any = (pid.is_none() || dead) && (target_exe.is_none() || elapsed >= Duration::from_millis(400));
+
+            let top = crate::sys::procs::top_windows();
+            if let Some(h) = find_new_front_window(&top, &before, pid, target_exe.as_deref(), my_pid, allow_any) {
+                if same_real_app(fg, h) {
+                    return;
+                }
+                unsafe { bring_window_to_front(h) };
+                if unsafe { GetForegroundWindow() } == h {
+                    return;
+                }
+                chosen = Some(h);
+                attempts = 1;
+                continue;
+            }
+
+            if fg_raw != fg_before {
+                continue;
+            }
+            // Só recorre à janela existente após o processo inicial sair (instância única) ou
+            // quando não há PID direto (sem UAC pendente) e nenhuma janela nova abriu.
+            let try_existing = if pid.is_some() {
+                dead_since.is_some_and(|d| d.elapsed() >= Duration::from_millis(350))
+            } else {
+                !uac_wait && elapsed >= Duration::from_millis(1200)
+            };
+            if try_existing {
+                if let Some(h) = target_exe.as_deref().and_then(|want| find_existing_exe_window(&top, want, my_pid)) {
+                    unsafe { bring_window_to_front(h) };
+                    return;
+                }
+                if dead_since.is_some_and(|d| d.elapsed() >= Duration::from_millis(2500)) {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Abre o programa do atalho ou radial (normal ou administrador) e traz a janela dele para a frente
+/// das outras telas, inclusive quando disparado pelo gancho em segundo plano.
+pub fn launch_to_front(path: &str, admin: bool, ask_uac: bool) -> bool {
+    let before: std::collections::HashSet<isize> = crate::sys::procs::top_windows().into_iter().map(|h| h.0 as isize).collect();
+    let fg_before = unsafe { GetForegroundWindow() }.0 as isize;
+    let (ok, pid) = match (admin, ask_uac) {
+        (true, true) => {
+            if !crate::startup::is_elevated() {
+                shell_exec(windows::core::w!("runas"), path, "", "")
+            } else {
+                (run_admin_asking(path), None)
+            }
+        }
+        (true, false) => shell_exec(windows::core::w!("runas"), path, "", ""),
+        (false, _) => open_as_user_pid(path),
+    };
+    if ok {
+        let uac_wait = admin && (ask_uac || !crate::startup::is_elevated());
+        spawn_to_front(path.to_string(), pid, before, fg_before, uac_wait);
+    }
+    ok
 }
 
 /// Com o Prisma como administrador: roda `f` nesta thread com a permissão do Explorer, a da pessoa.
@@ -370,24 +627,42 @@ pub(crate) fn as_user<T>(f: impl FnOnce() -> T) -> Option<T> {
     }
 }
 
-/// Com o Prisma como administrador: abre com a permissão do Explorer, a da pessoa.
-pub(crate) fn run_as_user(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_FLAGS) -> bool {
-    let Some(token) = crate::sys::procs::shell_pid().and_then(crate::sys::procs::shell_token) else { return false };
-    let mut line: Vec<u16> = format!("\"{file}\" {args}").encode_utf16().chain([0]).collect();
+fn run_as_user_pid(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_FLAGS) -> Option<u32> {
+    let Some(token) = crate::sys::procs::shell_pid().and_then(crate::sys::procs::shell_token) else { return None };
+    let mut line: Vec<u16> = if args.is_empty() {
+        format!("\"{file}\"")
+    } else {
+        format!("\"{file}\" {args}")
+    }
+    .encode_utf16()
+    .chain([0])
+    .collect();
     let app = HSTRING::from(file);
     let cwd = (!dir.is_empty()).then(|| HSTRING::from(dir));
     let cwd_ptr = cwd.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
-    let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    if !window.contains(CREATE_NO_WINDOW) {
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWNORMAL.0 as u16;
+    }
     let mut pi = PROCESS_INFORMATION::default();
     unsafe {
         let ok = CreateProcessWithTokenW(token, LOGON_WITH_PROFILE, &app, Some(PWSTR(line.as_mut_ptr())), window | CREATE_UNICODE_ENVIRONMENT, None, cwd_ptr, &si, &mut pi).is_ok();
         let _ = CloseHandle(token);
         if ok {
+            let pid = pi.dwProcessId;
             let _ = CloseHandle(pi.hThread);
             let _ = CloseHandle(pi.hProcess);
+            Some(pid)
+        } else {
+            None
         }
-        ok
     }
+}
+
+/// Com o Prisma como administrador: abre com a permissão do Explorer, a da pessoa.
+pub(crate) fn run_as_user(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_FLAGS) -> bool {
+    run_as_user_pid(file, args, dir, window).is_some()
 }
 
 #[cfg(test)]
@@ -431,5 +706,14 @@ mod tests {
         assert_eq!(b64(b"ab"), "YWI=");
         assert_eq!(b64(b"abc"), "YWJj");
         assert_eq!(b64(b"a"), "YQ==");
+    }
+
+    #[test]
+    fn target_exe_extracts_only_exe_names() {
+        assert_eq!(target_exe_name(r"C:\Windows\System32\Notepad.EXE").as_deref(), Some("notepad.exe"));
+        assert_eq!(target_exe_name(r"C:\Users\Jael\Desktop\App.lnk"), None);
+        assert_eq!(target_exe_name("https://example.com"), None);
+        assert!(is_ignored_front_exe("Consent.exe"));
+        assert!(!is_ignored_front_exe("notepad.exe"));
     }
 }

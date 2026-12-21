@@ -35,7 +35,7 @@
     const h = location.hostname.toLowerCase();
     return [
       "youtube.com", "youtu.be", "twitch.tv", "vimeo.com", "dailymotion.com",
-      "tiktok.com", "instagram.com", "facebook.com", "fb.watch", "x.com",
+      "tiktok.com", "instagram.com", "instagr.am", "facebook.com", "fb.watch", "x.com",
       "twitter.com", "reddit.com", "kick.com", "bilibili.com",
     ].some((d) => h === d || h.endsWith("." + d));
   }
@@ -229,9 +229,20 @@
     );
   }
 
+  function resolvePageVideoUrl() {
+    const h = location.hostname.toLowerCase();
+    const isIg = h === "instagram.com" || h.endsWith(".instagram.com") || h === "instagr.am";
+    if (isIg && !/^\/(?:p|reels?|tv)\/[^/]+|^\/stories\/[^/]+\/[^/]+/i.test(location.pathname)) {
+      const sel = 'a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"]';
+      const link = activeVideo?.closest?.(sel) || activeVideo?.closest?.("article, [role='dialog']")?.querySelector?.(sel);
+      if (link?.href) return link.href;
+    }
+    return location.href;
+  }
+
   function enqueueCurrentVideo(quality) {
     if (isVideoPageHost()) {
-      enqueueUrl(location.href, "page", undefined, quality);
+      enqueueUrl(resolvePageVideoUrl(), "page", undefined, quality);
       return;
     }
     const src = activeVideo?.currentSrc || activeVideo?.src || "";
@@ -377,4 +388,9 @@
   if (document.documentElement) {
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
+  chrome.runtime?.onMessage?.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === "get_page_video_url") {
+      sendResponse({ url: resolvePageVideoUrl() });
+    }
+  });
 })();

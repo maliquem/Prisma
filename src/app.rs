@@ -2694,12 +2694,7 @@ impl App {
         if k.path.is_empty() {
             return;
         }
-        let ok = match (k.admin, self.cfg.run_key_uac) {
-            (true, true) => crate::sys::quick::run_admin_asking(&k.path),
-            (true, false) => crate::sys::quick::run_admin(&k.path, "", ""),
-            (false, _) => crate::sys::quick::open_as_user(&k.path),
-        };
-        if !ok {
+        if !crate::sys::quick::launch_to_front(&k.path, k.admin, self.cfg.run_key_uac) {
             self.toast.info("O programa do atalho não abriu");
         }
     }
@@ -4428,7 +4423,7 @@ impl App {
                     if on { format!("Turbo ligado no {b}") } else { format!("Turbo desligado no {b}") }
                 }
                 Event::Run { path } => {
-                    if crate::sys::quick::open_as_user(&path) {
+                    if crate::sys::quick::launch_to_front(&path, false, false) {
                         continue;
                     }
                     format!("Não consegui abrir {path}")

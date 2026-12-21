@@ -251,7 +251,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
     if (info.menuItemId === "prisma-dl-link") {
       const targetUrl = info.linkUrl || info.srcUrl;
-      if (targetUrl) {
+      if (targetUrl?.startsWith("blob:") && tab?.url) {
+        await sendToPrisma({ url: tab.url, kind: "page", referer: tab.url });
+      } else if (targetUrl) {
         await sendToPrisma({ url: targetUrl, referer: tab?.url });
       }
     } else if (info.menuItemId === "prisma-dl-page" && tab?.url) {
