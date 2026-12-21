@@ -1,6 +1,7 @@
-//! Desinstalador: escolher, remover em lote e limpar o que sobrou.
+//! Desinstalador: escolher, remover em lote, caçar sobras órfãs e limpar o que sobrou.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::config::Defaults;
@@ -8,9 +9,13 @@ use crate::sys::uninstall::{self, LeftKind, Program, Stage};
 
 #[derive(Default)]
 struct St {
-    filter_sel: bool,
+    /// Filtro da lista principal: 0 Todos, 1 Selecionados, 2 Fantasmas.
+    filter: u8,
     /// Filtro em "O que sobrou": 0 Todos, 1 Pastas, 2 Arquivos, 3 Registro.
     left_filter: u8,
+    /// Contagem em cache de arquivos `.reg` no cofre de backups (evita I/O por frame).
+    backup_count: usize,
+    backup_at: Option<Instant>,
 }
 
 thread_local! {
@@ -18,7 +23,7 @@ thread_local! {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    let job = app.un_job.lock().unwrap().clone();
+    let job = app.un_job.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if job.running {
         draw_running(ui, a, &job);
     } else if app.un_review {
@@ -37,7 +42,9 @@ fn fmt_date(d: &str) -> String {
 }
 
 fn silent_tag(p: &Program) -> Option<&'static str> {
-    if p.uninstall.to_ascii_lowercase().contains("msiexec") {
+    if !p.engine.is_empty() {
+        Some(p.engine)
+    } else if p.uninstall.to_ascii_lowercase().contains("msiexec") {
         Some("MSI")
     } else if p.inno {
         Some("Inno")
@@ -58,24 +65,98 @@ fn is_save_protected(path: &str) -> bool {
         || low.contains("\\documentos\\")
 }
 
+fn reg_backup_count(force: bool) -> usize {
+    ST.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let fresh = !force
+            && st
+                .backup_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if fresh {
+            return st.backup_count;
+        }
+        let dir = crate::config::data_dir().join("backups");
+        let n = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.path()
+                            .extension()
+                            .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("reg"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        st.backup_count = n;
+        st.backup_at = Some(Instant::now());
+        n
+    })
+}
+
+fn open_backup_vault() {
+    let dir = crate::config::data_dir().join("backups");
+    if dir.is_dir() {
+        let _ = std::process::Command::new(crate::sys::system_tool("explorer"))
+            .arg(&dir)
+            .spawn();
+    }
+}
+
 fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
+    if uninstall::hydrate_missing_sizes(&mut app.programs) && app.un_sort == 1 {
+        app.sort_programs(1);
+    }
+
     let total = app.programs.len();
     let chosen_n = app.programs.iter().filter(|p| p.on).count();
+    let broken_n = app.programs.iter().filter(|p| p.broken).count();
     let chosen_bytes: u64 = app.programs.iter().filter(|p| p.on).map(|p| p.size).sum();
+    let backups_n = reg_backup_count(false);
 
+    let right_room = if backups_n > 0 { 386.0 } else { 268.0 };
     let sub = format!("{total} programas instalados. Após remover, o Prisma procura sobras no disco e no registro.");
-    header_room(ui, a, "Desinstalar", &sub, 150.0);
-    defaults_button(ui, app, a.right() - 124.0, Defaults::Uninstall, "Volta as opções de ponto de restauração e de desinstalar sem janela ao padrão.");
+    header_room(ui, a, "Desinstalar", &sub, right_room);
+
+    let def_x = a.right() - 124.0;
+    defaults_button(
+        ui,
+        app,
+        def_x,
+        Defaults::Uninstall,
+        "Volta as opções de ponto de restauração e de desinstalar sem janela ao padrão.",
+    );
+    let hunt_w = 118.0;
+    let hunt_x = def_x - hunt_w - 8.0;
+    if ui.button_tone("un-orphan", rect(hunt_x, 30.0, hunt_w, 36.0), "Caçar sobras", ACCENT, true) {
+        app.un_review = true;
+        app.un_left = None;
+        ST.with(|s| s.borrow_mut().left_filter = 0);
+        uninstall::start_orphan_scan(app.programs.clone(), app.un_job.clone());
+    }
+    if backups_n > 0 {
+        let vault_w = 108.0;
+        let vault_x = hunt_x - vault_w - 8.0;
+        if ui.button("un-vault", rect(vault_x, 30.0, vault_w, 36.0), "Cofre .reg", false) {
+            open_backup_vault();
+        }
+    }
 
     // Badges inline no cabeçalho
     let title_w = measure("Desinstalar", 24.0, Weight::Semibold, None).0;
     let mut bx = a.x + 28.0 + title_w + 12.0;
-    let max_bx = a.right() - 136.0;
+    let max_bx = a.right() - right_room - 8.0;
     if chosen_n > 0 {
         let sel_lbl = if chosen_bytes > 0 {
-            format!("{chosen_n} {} · {}", crate::i18n::tr(if chosen_n == 1 { "selecionado" } else { "selecionados" }), fmt_mem(chosen_bytes))
+            format!(
+                "{chosen_n} {} · {}",
+                crate::i18n::tr(if chosen_n == 1 { "selecionado" } else { "selecionados" }),
+                fmt_mem(chosen_bytes)
+            )
         } else {
-            format!("{chosen_n} {}", crate::i18n::tr(if chosen_n == 1 { "selecionado" } else { "selecionados" }))
+            format!(
+                "{chosen_n} {}",
+                crate::i18n::tr(if chosen_n == 1 { "selecionado" } else { "selecionados" })
+            )
         };
         let sw = (measure_raw(&sel_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
         if bx + sw <= max_bx {
@@ -130,32 +211,54 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     app.un_search = q;
 
-    // Linha 2: pílulas Todos / Selecionados + Limpar seleção
+    // Linha 2: pílulas Todos / Selecionados / Fantasmas + Limpar seleção
     let chip_y = l.y + 50.0;
-    let mut filter_sel = ST.with(|s| s.borrow().filter_sel);
+    let mut filter = ST.with(|s| {
+        let mut st = s.borrow_mut();
+        if broken_n == 0 && st.filter == 2 {
+            st.filter = 0;
+        }
+        st.filter
+    });
     let mut cx = l.x + 12.0;
     let lbl_all = format!("{} ({total})", crate::i18n::tr("Todos"));
     let pw_all = Ui::pill_chip_raw_w(&lbl_all);
-    if ui.pill_chip_raw("un-f-all", rect(cx, chip_y, pw_all, 24.0), &lbl_all, !filter_sel, ACCENT) {
-        filter_sel = false;
-        ST.with(|s| s.borrow_mut().filter_sel = false);
+    if ui.pill_chip_raw("un-f-all", rect(cx, chip_y, pw_all, 24.0), &lbl_all, filter == 0, ACCENT) {
+        filter = 0;
+        ST.with(|s| s.borrow_mut().filter = 0);
         ui.reset_scroll("un");
     }
     cx += pw_all + 6.0;
     let lbl_sel = format!("{} ({chosen_n})", crate::i18n::tr("Selecionados"));
     let pw_sel = Ui::pill_chip_raw_w(&lbl_sel);
-    if ui.pill_chip_raw("un-f-sel", rect(cx, chip_y, pw_sel, 24.0), &lbl_sel, filter_sel, ACCENT) {
-        filter_sel = true;
-        ST.with(|s| s.borrow_mut().filter_sel = true);
+    if ui.pill_chip_raw("un-f-sel", rect(cx, chip_y, pw_sel, 24.0), &lbl_sel, filter == 1, ACCENT) {
+        filter = 1;
+        ST.with(|s| s.borrow_mut().filter = 1);
         ui.reset_scroll("un");
     }
-    cx += pw_sel + 8.0;
-    if chosen_n > 0 && ui.button("un-clr-sel", rect(cx, chip_y, 112.0, 24.0), "Limpar seleção", false) {
-        for p in &mut app.programs {
-            p.on = false;
+    cx += pw_sel + 6.0;
+    if broken_n > 0 {
+        let lbl_ghost = format!("Fantasmas ({broken_n})");
+        let pw_ghost = Ui::pill_chip_raw_w(&lbl_ghost);
+        if cx + pw_ghost <= l.right() - 120.0 {
+            if ui.pill_chip_raw("un-f-ghost", rect(cx, chip_y, pw_ghost, 24.0), &lbl_ghost, filter == 2, WARN) {
+                filter = 2;
+                ST.with(|s| s.borrow_mut().filter = 2);
+                ui.reset_scroll("un");
+            }
+            cx += pw_ghost + 6.0;
         }
-        filter_sel = false;
-        ST.with(|s| s.borrow_mut().filter_sel = false);
+    }
+    if chosen_n > 0 && cx + 112.0 <= l.right() - 108.0 {
+        if ui.button("un-clr-sel", rect(cx + 2.0, chip_y, 112.0, 24.0), "Limpar seleção", false) {
+            for p in &mut app.programs {
+                p.on = false;
+            }
+            if filter == 1 {
+                filter = 0;
+                ST.with(|s| s.borrow_mut().filter = 0);
+            }
+        }
     }
 
     let needle = app.un_search.trim().to_lowercase();
@@ -163,13 +266,21 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         .programs
         .iter()
         .enumerate()
-        .filter(|(_, p)| !filter_sel || p.on)
+        .filter(|(_, p)| match filter {
+            1 => p.on,
+            2 => p.broken,
+            _ => true,
+        })
         .filter(|(_, p)| needle.is_empty() || p.name.to_lowercase().contains(&needle) || p.publisher.to_lowercase().contains(&needle))
         .map(|(i, _)| i)
         .collect();
 
-    let shown_lbl = format!("{} {}", rows.len(), crate::i18n::tr("exibidos"));
-    ui.c.text_fit_raw(rect(l.right() - 104.0, chip_y, 92.0, 24.0), &shown_lbl, 11.5, MUTED, Align::Right, Weight::Regular);
+    let shown_lbl = if uninstall::size_hydration_active() {
+        format!("{} {} · …", rows.len(), crate::i18n::tr("exibidos"))
+    } else {
+        format!("{} {}", rows.len(), crate::i18n::tr("exibidos"))
+    };
+    ui.c.text_fit_raw(rect(l.right() - 126.0, chip_y, 114.0, 24.0), &shown_lbl, 11.5, MUTED, Align::Right, Weight::Regular);
 
     // Cabeçalho das colunas
     let hy = l.y + 80.0;
@@ -219,21 +330,35 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.file_icon(&path, &p.name, rect(r.x + 38.0, r.y + 10.0, 24.0, 24.0));
 
         let tag = silent_tag(&p);
-        let tag_w = tag.map_or(0.0, |t| (measure(t, 11.5, Weight::Semibold, None).0 + 22.0).max(42.0));
-        let tw = (ver_x - (r.x + 70.0) - 8.0 - tag_w).max(60.0);
-        ui.c.text_fit_raw(
-            rect(r.x + 70.0, r.y + 4.0, tw, 19.0),
-            &p.name,
-            13.5,
-            TEXT,
-            Align::Left,
-            if p.on { Weight::Semibold } else { Weight::Regular },
-        );
-        if let Some(t) = tag {
-            let nw = measure_raw(&p.name, 13.5, if p.on { Weight::Semibold } else { Weight::Regular }).min(tw);
-            ui.badge(r.x + 70.0 + nw + 6.0, r.y + 4.0, 18.0, t, MUTED);
+        let ghost_w = if p.broken {
+            (measure("Fantasma", 11.5, Weight::Semibold, None).0 + 20.0).max(64.0)
+        } else {
+            0.0
+        };
+        let tag_w = tag.map_or(0.0, |t| (measure(t, 11.5, Weight::Semibold, None).0 + 20.0).max(40.0));
+        let badges_w = ghost_w + tag_w + if p.broken && tag.is_some() { 6.0 } else { 0.0 };
+        let tw = (ver_x - (r.x + 70.0) - 8.0 - badges_w).max(60.0);
+        let name_wgt = if p.on { Weight::Semibold } else { Weight::Regular };
+        ui.c.text_fit_raw(rect(r.x + 70.0, r.y + 4.0, tw, 19.0), &p.name, 13.5, TEXT, Align::Left, name_wgt);
+
+        let nw = measure_raw(&p.name, 13.5, name_wgt).min(tw);
+        let mut bx_row = r.x + 70.0 + nw + 6.0;
+        if p.broken && bx_row + ghost_w <= ver_x - 4.0 {
+            bx_row += ui.badge(bx_row, r.y + 4.0, 18.0, "Fantasma", WARN) + 6.0;
         }
-        ui.c.text_fit_raw(rect(r.x + 70.0, r.y + 23.0, (ver_x - (r.x + 70.0) - 8.0).max(60.0), 16.0), &p.publisher, 11.5, MUTED, Align::Left, Weight::Regular);
+        if let Some(t) = tag {
+            if bx_row + tag_w <= ver_x - 4.0 {
+                ui.badge(bx_row, r.y + 4.0, 18.0, t, MUTED);
+            }
+        }
+        ui.c.text_fit_raw(
+            rect(r.x + 70.0, r.y + 23.0, (ver_x - (r.x + 70.0) - 8.0).max(60.0), 16.0),
+            &p.publisher,
+            11.5,
+            MUTED,
+            Align::Left,
+            Weight::Regular,
+        );
 
         let ver: String = p.version.chars().take(12).collect();
         let ver_disp = if ver.is_empty() { "—" } else { ver.as_str() };
@@ -284,6 +409,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if ui.answered("un-go") {
         app.un_review = true;
+        app.un_left = None;
         ST.with(|s| s.borrow_mut().left_filter = 0);
         let chosen: Vec<_> = app.programs.iter().filter(|p| p.on).cloned().collect();
         for p in &chosen {
@@ -295,10 +421,28 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
 
 fn draw_running(ui: &mut Ui, a: Rect, job: &uninstall::Job) {
     let is_scan = job.stage == Stage::Scanning;
-    let title = if is_scan { "Procurando restos" } else { "Desinstalando" };
-    header_room(ui, a, title, "Se o programa abrir a própria janela, siga por ela.", 220.0);
+    let (title, sub, badge) = if job.orphan_mode {
+        (
+            "Caçando sobras órfãs",
+            "Procurando pastas de programas antigos e atalhos quebrados (nada é apagado ainda).",
+            "Varredura órfã",
+        )
+    } else if is_scan {
+        (
+            "Procurando restos",
+            "Se o programa abrir a própria janela, siga por ela.",
+            "Varredura profunda",
+        )
+    } else {
+        (
+            "Desinstalando",
+            "Se o programa abrir a própria janela, siga por ela.",
+            "Em andamento",
+        )
+    };
+    header_room(ui, a, title, sub, 220.0);
     let title_w = measure(title, 24.0, Weight::Semibold, None).0;
-    ui.badge_dot(a.x + 28.0 + title_w + 12.0, 27.0, 22.0, if is_scan { "Varredura profunda" } else { "Em andamento" }, ACCENT);
+    ui.badge_dot(a.x + 28.0 + title_w + 12.0, 27.0, 22.0, badge, ACCENT);
 
     let x = a.x + 28.0;
     let w = a.w - 56.0;
@@ -307,50 +451,72 @@ fn draw_running(ui: &mut Ui, a: Rect, job: &uninstall::Job) {
     // Cartão de etapas + barra de progresso tonal
     let prog = rect(x, top, w, 92.0);
     ui.card_on(prog);
-    let done_n = job.done.len();
-    let total_n = job.queue.len().max(1);
-    let step1_done = job.restore.is_some() || !job.want_restore;
-    let step1_active = job.restore.is_none() && job.want_restore;
-    let step2_done = is_scan;
-    let step2_active = !is_scan && step1_done;
-    let steps = [
-        ("1. Ponto de restauração".to_string(), step1_done, step1_active),
-        (format!("2. {} ({done_n}/{total_n})", crate::i18n::tr("Desinstalando")), step2_done, step2_active),
-        ("3. Procurando restos".to_string(), false, is_scan),
-    ];
-    let sw = (prog.w - 32.0 - 20.0) / 3.0;
-    for (i, (slbl, done, active)) in steps.iter().enumerate() {
-        let sr = rect(prog.x + 16.0 + i as f32 * (sw + 10.0), prog.y + 14.0, sw, 42.0);
-        let rim = if *active { ACCENT.alpha(0.45) } else if *done { OK.alpha(0.40) } else { LINE };
+    if job.orphan_mode {
+        let sr = rect(prog.x + 16.0, prog.y + 14.0, prog.w - 32.0, 42.0);
         ui.c.round(sr, 9.0, BG);
-        ui.c.round_line(sr, 9.0, rim, 1.0);
-        let (st_t, st_c) = if *done { ("OK", OK) } else if *active { ("Agora", ACCENT) } else { ("Aguarda", MUTED) };
-        let bw = (measure(st_t, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-        ui.c.text_fit_raw(
-            rect(sr.x + 10.0, sr.y, (sr.w - bw - 22.0).max(40.0), sr.h),
-            slbl,
+        ui.c.round_line(sr, 9.0, ACCENT.alpha(0.45), 1.0);
+        let bw = (measure("Agora", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        ui.c.text_fit(
+            rect(sr.x + 12.0, sr.y, (sr.w - bw - 26.0).max(80.0), sr.h),
+            "Varrendo AppData, ProgramData e atalhos quebrados…",
             12.5,
-            if *active { TEXT } else if *done { OK } else { MUTED },
+            TEXT,
             Align::Left,
-            if *active || *done { Weight::Semibold } else { Weight::Regular },
+            Weight::Semibold,
         );
-        ui.badge(sr.right() - bw - 8.0, sr.y + 10.0, 22.0, st_t, st_c);
-    }
-    let frac = if is_scan {
-        0.88
+        ui.badge(sr.right() - bw - 8.0, sr.y + 10.0, 22.0, "Agora", ACCENT);
+        ui.progress_bar(rect(prog.x + 16.0, prog.bottom() - 20.0, prog.w - 32.0, 7.0), 0.55, ACCENT);
     } else {
-        let base = if step1_done { 0.12 } else { 0.05 };
-        let mid = ((done_n as f32 + if job.current.is_empty() { 0.0 } else { 0.4 }) / total_n as f32) * 0.72;
-        (base + mid).clamp(0.06, 0.95)
-    };
-    ui.progress_bar(rect(prog.x + 16.0, prog.bottom() - 20.0, prog.w - 32.0, 7.0), frac, ACCENT);
+        let done_n = job.done.len();
+        let total_n = job.queue.len().max(1);
+        let step1_done = job.restore.is_some() || !job.want_restore;
+        let step1_active = job.restore.is_none() && job.want_restore;
+        let step2_done = is_scan;
+        let step2_active = !is_scan && step1_done;
+        let steps = [
+            ("1. Ponto de restauração".to_string(), step1_done, step1_active),
+            (format!("2. {} ({done_n}/{total_n})", crate::i18n::tr("Desinstalando")), step2_done, step2_active),
+            ("3. Procurando restos".to_string(), false, is_scan),
+        ];
+        let sw = (prog.w - 32.0 - 20.0) / 3.0;
+        for (i, (slbl, done, active)) in steps.iter().enumerate() {
+            let sr = rect(prog.x + 16.0 + i as f32 * (sw + 10.0), prog.y + 14.0, sw, 42.0);
+            let rim = if *active { ACCENT.alpha(0.45) } else if *done { OK.alpha(0.40) } else { LINE };
+            ui.c.round(sr, 9.0, BG);
+            ui.c.round_line(sr, 9.0, rim, 1.0);
+            let (st_t, st_c) = if *done { ("OK", OK) } else if *active { ("Agora", ACCENT) } else { ("Aguarda", MUTED) };
+            let bw = (measure(st_t, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            ui.c.text_fit_raw(
+                rect(sr.x + 10.0, sr.y, (sr.w - bw - 22.0).max(40.0), sr.h),
+                slbl,
+                12.5,
+                if *active { TEXT } else if *done { OK } else { MUTED },
+                Align::Left,
+                if *active || *done { Weight::Semibold } else { Weight::Regular },
+            );
+            ui.badge(sr.right() - bw - 8.0, sr.y + 10.0, 22.0, st_t, st_c);
+        }
+        let frac = if is_scan {
+            0.88
+        } else {
+            let base = if step1_done { 0.12 } else { 0.05 };
+            let mid = ((done_n as f32 + if job.current.is_empty() { 0.0 } else { 0.4 }) / total_n as f32) * 0.72;
+            (base + mid).clamp(0.06, 0.95)
+        };
+        ui.progress_bar(rect(prog.x + 16.0, prog.bottom() - 20.0, prog.w - 32.0, 7.0), frac, ACCENT);
+    }
 
     let r = rect(x, prog.bottom() + 12.0, w, (a.h - prog.bottom() - 32.0).max(160.0));
     ui.card(r);
     ui.title(rect(r.x + 16.0, r.y + 12.0, r.w * 0.5, 22.0), "Registro passo a passo");
+    let right_note = if job.orphan_mode {
+        "Nenhuma pasta do sistema ou toolchain é tocada"
+    } else {
+        "Espera também processos filhos do desinstalador"
+    };
     ui.c.text_fit(
         rect(r.x + r.w * 0.45, r.y + 12.0, r.w * 0.55 - 16.0, 22.0),
-        "Espera também processos filhos do desinstalador",
+        right_note,
         12.0,
         MUTED,
         Align::Right,
@@ -390,17 +556,32 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
     let files_n = left.iter().filter(|l| matches!(l.kind, LeftKind::File)).count();
     let reg_n = left.iter().filter(|l| matches!(l.kind, LeftKind::Registry(..))).count();
     let saves_n = left.iter().filter(|l| matches!(l.kind, LeftKind::Folder) && is_save_protected(&l.label)).count();
+    let backups_n = reg_backup_count(false);
 
     let stuck: Vec<&str> = job.done.iter().filter(|d| !d.1).map(|d| d.0.as_str()).collect();
-    let sub = if !stuck.is_empty() {
+    let title = if job.orphan_mode { "Sobras órfãs" } else { "O que sobrou" };
+    let sub = if job.orphan_mode {
+        if left.is_empty() {
+            "Nenhuma sobra órfã encontrada.".to_string()
+        } else {
+            format!("{total_l} itens órfãos encontrados. Tudo veio desmarcado por segurança; confira antes de limpar.")
+        }
+    } else if !stuck.is_empty() {
         format!("Não foi removido: {}", stuck.join(", "))
     } else if left.is_empty() {
         "Nada sobrou.".to_string()
     } else {
         format!("{total_l} restos encontrados. Só vêm marcados os que têm o nome exato; confira os outros.")
     };
-    header_room(ui, a, "O que sobrou", &sub, 120.0);
-    let title_w = measure("O que sobrou", 24.0, Weight::Semibold, None).0;
+    let room = if backups_n > 0 { 160.0 } else { 120.0 };
+    header_room(ui, a, title, &sub, room);
+    if backups_n > 0 {
+        let vault_w = 108.0;
+        if ui.button("un-rev-vault", rect(a.right() - 28.0 - vault_w, 30.0, vault_w, 36.0), "Cofre .reg", false) {
+            open_backup_vault();
+        }
+    }
+    let title_w = measure(title, 24.0, Weight::Semibold, None).0;
     let bx = a.x + 28.0 + title_w + 12.0;
     if total_l > 0 {
         let b_lbl = if sel_bytes > 0 {
@@ -441,7 +622,9 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
         let badge_col = if stuck.is_empty() { OK } else { WARN };
         let bw = (measure(badge_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
         ui.badge(l.x + (l.w - bw) / 2.0, l.y + l.h / 2.0 - 44.0, 24.0, badge_lbl, badge_col);
-        let headline = if stuck.is_empty() {
+        let headline = if job.orphan_mode {
+            "Nenhuma pasta órfã nem atalho quebrado encontrado."
+        } else if stuck.is_empty() {
             "Nada sobrou no disco nem no registro."
         } else {
             "Nenhum resto dos programas removidos foi encontrado."
@@ -564,6 +747,7 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
                 failed.push(it.label.clone());
             }
         }
+        let _ = reg_backup_count(true);
         if failed.is_empty() {
             ui.notice("Restos excluídos", &format!("{removed} itens foram excluídos com sucesso."));
         } else {
@@ -574,14 +758,18 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
     if clean || close {
         app.un_left = None;
         app.un_review = false;
-        app.programs = uninstall::list();
-        app.sort_programs(app.un_sort);
+        let _ = reg_backup_count(true);
+        if clean || !job.orphan_mode {
+            app.programs = uninstall::list();
+            app.sort_programs(app.un_sort);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::uninstall::InstallerKind;
 
     #[test]
     fn detects_protected_save_directories() {
@@ -589,5 +777,22 @@ mod tests {
         assert!(is_save_protected(r"C:\Users\jael1\Saved Games\Cyberpunk 2077"));
         assert!(is_save_protected(r"C:\Users\jael1\AppData\LocalLow\Larian"));
         assert!(!is_save_protected(r"C:\Program Files\GIMP 2"));
+    }
+
+    #[test]
+    fn silent_tag_exposes_all_detected_engines() {
+        for (kind, expected) in [
+            (InstallerKind::Msi, Some("MSI")),
+            (InstallerKind::Inno, Some("Inno")),
+            (InstallerKind::WixBurn, Some("WiX")),
+            (InstallerKind::Squirrel, Some("Electron")),
+            (InstallerKind::Nsis, Some("NSIS")),
+            (InstallerKind::InstallShield, Some("InstallShield")),
+            (InstallerKind::Quiet, Some("Silencioso")),
+            (InstallerKind::Unknown, None),
+        ] {
+            let p = Program { kind, engine: kind.tag(), ..Default::default() };
+            assert_eq!(silent_tag(&p), expected);
+        }
     }
 }
