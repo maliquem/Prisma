@@ -45,11 +45,6 @@ pub struct MinidumpInfo {
     pub param_hint: Option<String>,
 }
 
-fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
-    let s = buf.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
 fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     let s = buf.get(off..off.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
@@ -261,13 +256,14 @@ fn parse_mdmp(bytes: &[u8], file_name: &str) -> Option<MinidumpInfo> {
             STREAM_EXCEPTION if sz >= 48 => {
                 // MINIDUMP_EXCEPTION_STREAM: ThreadId(0), __align(4), ExceptionRecord começa em +8.
                 // ExceptionCode(+8), ExceptionFlags(+12), ExceptionRecord(+16), ExceptionAddress(+24), NumberParameters(+32), __unused(+36), ExceptionInformation[0..4](+40..+72)
-                if let Some(code) = read_u32_le(bytes, rva + 8) {
+                let exc_slice = &bytes[rva..rva + sz];
+                if let Some(code) = read_u32_le(exc_slice, 8) {
                     info.bugcheck_code = code;
                 }
-                exc_addr = read_u64_le(bytes, rva + 24).unwrap_or(0);
-                let nparams = read_u32_le(bytes, rva + 32).unwrap_or(0).min(4) as usize;
+                exc_addr = read_u64_le(exc_slice, 24).unwrap_or(0);
+                let nparams = read_u32_le(exc_slice, 32).unwrap_or(0).min(4) as usize;
                 for p in 0..nparams {
-                    if let Some(v) = read_u64_le(bytes, rva + 40 + p * 8) {
+                    if let Some(v) = read_u64_le(exc_slice, 40 + p * 8) {
                         info.bugcheck_args[p] = v;
                     }
                 }
@@ -330,9 +326,6 @@ fn parse_mdmp(bytes: &[u8], file_name: &str) -> Option<MinidumpInfo> {
             info.faulting_module = Some(m.clone());
         }
     }
-    if info.faulting_module.is_none() {
-        info.faulting_module = info.third_party_modules.first().cloned();
-    }
     info.third_party_modules.truncate(12);
     info.unloaded_modules.truncate(8);
     if info.bugcheck_code != 0 {
@@ -355,8 +348,9 @@ fn parse_pagedu64(bytes: &[u8], file_name: &str) -> Option<MinidumpInfo> {
     ];
 
     // Extrai nomes UTF-16LE de drivers `.sys` de terceiros (filtrando inbox ANTES de aplicar o limite).
+    // Varredura de strings não prova culpa: `faulting_module` fica `None` em `PAGEDU64` sem IP resolvido.
     let third_party_modules = extract_utf16_third_party_sys_names(bytes, 16);
-    let faulting_module = third_party_modules.first().cloned();
+    let faulting_module = None;
     let param_hint = if bugcheck_code != 0 {
         decode_bugcheck_params(bugcheck_code, &bugcheck_args)
     } else {
@@ -665,7 +659,8 @@ mod tests {
         assert_eq!(info.format, "PAGEDU64");
         assert_eq!(info.bugcheck_code, 0x124);
         assert_eq!(info.bugcheck_args[0], 4);
-        assert_eq!(info.faulting_module.as_deref(), Some("vgk.sys"));
+        assert_eq!(info.faulting_module, None);
+        assert_eq!(info.third_party_modules, vec!["vgk.sys"]);
         assert!(info.param_hint.as_deref().unwrap_or("").contains("PCI Express"));
         // Não deve dar panic com UTF-8 multi-byte em describe_third_party_driver.
         assert!(describe_third_party_driver("C:\\éé\\αβ.sys").is_none());

@@ -52,8 +52,8 @@ impl ResumableJournal {
         Self { path, entries: Mutex::new(map) }
     }
 
-    pub fn key(parent: &str, name: &str, size: u64, mtime: u64) -> String {
-        format!("{parent}|{name}|{size}|{mtime}")
+    pub fn key(parent: &str, name: &str, id: &str, size: u64, mtime: u64) -> String {
+        format!("{parent}|{name}|{id}|{size}|{mtime}")
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -464,55 +464,61 @@ impl Drive {
     /// consulta `Content-Range: bytes */total` (`308 Range`) e retoma exatamente da fronteira de 256 KiB.
     fn resumable(&self, up: &Up, ctl: &Ctl) -> Result<(Remote, [u8; 32]), String> {
         let mut src = Source::open(up.path, up.size).map_err(|e| e.to_string())?;
-        let jkey = ResumableJournal::key(up.parent, up.name, up.size, up.mtime);
+        // Arquivos E2EE temporários têm sal/nonce aleatórios por tentativa: nunca retomar sessão anterior entre tentativas.
+        let use_journal = !super::crypto::is_encrypted_file(up.path);
+        let jkey = ResumableJournal::key(up.parent, up.name, up.id.unwrap_or(""), up.size, up.mtime);
         let (mut url, mut pos) = (String::new(), 0u64);
         let mut counted = 0u64;
 
-        if let Some(saved_url) = self.journal.get(&jkey) {
-            for attempt in 0..2 {
-                let h = format!("{}Content-Range: bytes */{}\r\n", self.auth()?, up.size);
-                match self.http.call("PUT", &saved_url, &h, &[]) {
-                    Ok(r) if r.status == 200 || r.status == 201 => {
-                        src.advance_hash(up.size).map_err(|e| e.to_string())?;
-                        let sha = src.finish().ok_or(CHANGED)?;
-                        self.journal.remove(&jkey);
-                        self.resumed_bytes.fetch_add(up.size, Relaxed);
-                        (ctl.sent)(up.size as i64);
-                        return Ok((remote(&r.json()), sha));
-                    }
-                    Ok(r) if r.status == 308 => {
-                        let server_pos = range_end(&r);
-                        let aligned = (server_pos / RESUME_QUANTUM) * RESUME_QUANTUM;
-                        if aligned > 0 && aligned < up.size {
-                            src.advance_hash(aligned).map_err(|e| e.to_string())?;
-                            self.resumed_bytes.fetch_add(aligned, Relaxed);
-                            (ctl.sent)(aligned as i64);
-                            counted = aligned;
-                            pos = aligned;
+        if use_journal {
+            if let Some(saved_url) = self.journal.get(&jkey) {
+                for attempt in 0..2 {
+                    let h = format!("{}Content-Range: bytes */{}\r\n", self.auth()?, up.size);
+                    match self.http.call("PUT", &saved_url, &h, &[]) {
+                        Ok(r) if r.status == 200 || r.status == 201 => {
+                            src.advance_hash(up.size).map_err(|e| e.to_string())?;
+                            let sha = src.finish().ok_or(CHANGED)?;
+                            self.journal.remove(&jkey);
+                            self.resumed_bytes.fetch_add(up.size, Relaxed);
+                            (ctl.sent)(up.size as i64);
+                            return Ok((remote(&r.json()), sha));
                         }
-                        url = saved_url;
-                        break;
+                        Ok(r) if r.status == 308 => {
+                            let server_pos = range_end(&r);
+                            let aligned = (server_pos / RESUME_QUANTUM) * RESUME_QUANTUM;
+                            if aligned > 0 && aligned < up.size {
+                                src.advance_hash(aligned).map_err(|e| e.to_string())?;
+                                self.resumed_bytes.fetch_add(aligned, Relaxed);
+                                (ctl.sent)(aligned as i64);
+                                counted = aligned;
+                                pos = aligned;
+                            }
+                            url = saved_url;
+                            break;
+                        }
+                        Ok(r) if r.status == 401 && attempt == 0 => {
+                            oauth::forget();
+                            continue;
+                        }
+                        Ok(r) if r.status == 404 || r.status == 410 => {
+                            self.journal.remove(&jkey);
+                            break;
+                        }
+                        Ok(r) if again(&r) => break,
+                        Ok(_) => {
+                            self.journal.remove(&jkey);
+                            break;
+                        }
+                        Err(_) => break,
                     }
-                    Ok(r) if r.status == 401 && attempt == 0 => {
-                        oauth::forget();
-                        continue;
-                    }
-                    Ok(r) if r.status == 404 || r.status == 410 => {
-                        self.journal.remove(&jkey);
-                        break;
-                    }
-                    Ok(r) if again(&r) => break,
-                    Ok(_) => {
-                        self.journal.remove(&jkey);
-                        break;
-                    }
-                    Err(_) => break,
                 }
             }
         }
         if url.is_empty() {
             url = self.session(up)?;
-            self.journal.put(jkey.clone(), url.clone());
+            if use_journal {
+                self.journal.put(jkey.clone(), url.clone());
+            }
         }
 
         let (mut fails, mut restarts) = (0u32, 0u32);
@@ -544,7 +550,9 @@ impl Drive {
             let r = match res {
                 Ok(r) if r.status == 200 || r.status == 201 => {
                     let sha = src.finish().ok_or(CHANGED)?;
-                    self.journal.remove(&jkey);
+                    if use_journal {
+                        self.journal.remove(&jkey);
+                    }
                     return Ok((remote(&r.json()), sha));
                 }
                 Ok(r) if r.status == 308 => {
@@ -554,13 +562,17 @@ impl Drive {
                 }
                 Ok(r) if r.status == 404 || r.status == 410 => {
                     // Sessão vencida: limpa e começa de novo.
-                    self.journal.remove(&jkey);
+                    if use_journal {
+                        self.journal.remove(&jkey);
+                    }
                     restarts += 1;
                     if restarts > 3 {
                         return Err(reason(&r));
                     }
                     url = self.session(up)?;
-                    self.journal.put(jkey.clone(), url.clone());
+                    if use_journal {
+                        self.journal.put(jkey.clone(), url.clone());
+                    }
                     pos = 0;
                     continue;
                 }
@@ -572,7 +584,7 @@ impl Drive {
                 Ok(r) => {
                     // Em limite diário (750 GB), mantém a sessão no diário para retomar depois!
                     let why = reason(&r);
-                    if !why.contains("750 GB") {
+                    if use_journal && !why.contains("750 GB") {
                         self.journal.remove(&jkey);
                     }
                     return Err(why);
@@ -593,7 +605,9 @@ impl Drive {
             match self.http.call("PUT", &url, &h, &[]) {
                 Ok(r) if r.status == 200 || r.status == 201 => {
                     let sha = src.finish().ok_or(CHANGED)?;
-                    self.journal.remove(&jkey);
+                    if use_journal {
+                        self.journal.remove(&jkey);
+                    }
                     return Ok((remote(&r.json()), sha));
                 }
                 Ok(r) if r.status == 308 => pos = range_end(&r),
@@ -609,7 +623,10 @@ impl Drive {
         for n in 0..TRIES {
             let h = format!("{}Range: bytes={start}-{end_inclusive}\r\n", self.auth()?);
             match self.http.call("GET", &url, &h, &[]) {
-                Ok(r) if r.status == 206 || r.status == 200 => return Ok(r.body),
+                Ok(r) if r.status == 206 || r.status == 200 => {
+                    let cr = r.header("Content-Range").map(str::to_string);
+                    return extract_range_body(r.status, cr.as_deref(), r.body, start, end_inclusive);
+                }
                 Ok(r) if r.status == 401 && n == 0 => oauth::forget(),
                 Ok(r) if again(&r) => {
                     last = reason(&r);
@@ -891,6 +908,45 @@ impl Provider for Drive {
     }
 }
 
+/// Valida `206 Partial Content` (`Content-Range: bytes {start}-...`) e fatia corretamente
+/// `200 OK` (quando o servidor/proxy devolve o corpo inteiro a partir do byte 0).
+pub(crate) fn extract_range_body(
+    status: u32,
+    content_range: Option<&str>,
+    mut body: Vec<u8>,
+    start: u64,
+    end_inclusive: u64,
+) -> Result<Vec<u8>, String> {
+    if end_inclusive < start {
+        return Err("intervalo Range inválido".into());
+    }
+    let max_len = (end_inclusive - start).saturating_add(1).min(usize::MAX as u64) as usize;
+    if status == 206 {
+        let cr = content_range.ok_or("resposta 206 do Drive sem cabeçalho Content-Range")?;
+        let rest = cr.trim().strip_prefix("bytes ").or_else(|| cr.trim().strip_prefix("BYTES ")).ok_or("Content-Range inesperado do Drive")?;
+        let got_start = rest.split('-').next().and_then(|s| s.trim().parse::<u64>().ok()).ok_or("Content-Range malformado do Drive")?;
+        if got_start != start {
+            return Err(format!("Content-Range divergente do Drive (esperado {start}, recebido {got_start})"));
+        }
+        if body.len() > max_len {
+            body.truncate(max_len);
+        }
+        return Ok(body);
+    }
+    if status == 200 {
+        let lo = usize::try_from(start).map_err(|_| "offset Range fora do limite")?;
+        if lo >= body.len() {
+            return Err("resposta 200 menor que o offset solicitado".into());
+        }
+        let hi = lo.saturating_add(max_len).min(body.len());
+        if lo == 0 && hi == body.len() {
+            return Ok(body);
+        }
+        return Ok(body[lo..hi].to_vec());
+    }
+    Err(format!("status HTTP inesperado em download_range: {status}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,7 +990,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let jpath = dir.join("resumable_sessions.json");
         let j1 = ResumableJournal::open(jpath.clone());
-        let k = ResumableJournal::key("parent1", "grande.mkv", 10_000_000_000, 999);
+        let k = ResumableJournal::key("parent1", "grande.mkv", "file_id_1", 10_000_000_000, 999);
+        assert_ne!(k, ResumableJournal::key("parent1", "grande.mkv", "", 10_000_000_000, 999));
         j1.put(k.clone(), "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc".into());
         let j2 = ResumableJournal::open(jpath.clone());
         assert_eq!(j2.get(&k).as_deref(), Some("https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"));
@@ -942,6 +999,13 @@ mod tests {
         let j3 = ResumableJournal::open(jpath);
         assert_eq!(j3.get(&k), None);
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Validação de 206 Content-Range e fatiamento de 200 OK em `extract_range_body`.
+        assert_eq!(extract_range_body(206, Some("bytes 4-7/100"), b"abcd".to_vec(), 4, 7).unwrap(), b"abcd");
+        assert!(extract_range_body(206, Some("bytes 0-3/100"), b"abcd".to_vec(), 4, 7).is_err());
+        assert!(extract_range_body(206, None, b"abcd".to_vec(), 4, 7).is_err());
+        assert_eq!(extract_range_body(200, None, b"0123456789".to_vec(), 4, 7).unwrap(), b"4567");
+        assert!(extract_range_body(200, None, b"0123".to_vec(), 4, 7).is_err());
 
         // Parse da resposta `multipart/mixed` de lote.
         let ct = "multipart/mixed; boundary=batch_xyz123";

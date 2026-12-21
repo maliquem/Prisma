@@ -44,7 +44,14 @@ pub struct RestoreAction {
 pub struct RestoreSummary {
     pub restored: usize,
     pub bytes: u64,
+    pub fallback_revisions: Vec<String>,
     pub errors: Vec<(String, String)>,
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 pub fn folder_snapshots_dir(base_dir: &Path, folder_id: u32) -> PathBuf {
@@ -64,14 +71,19 @@ pub fn save_snapshot(base_dir: &Path, folder_id: u32, folder_name: &str, ix: &In
     std::fs::create_dir_all(&dir)?;
     let stamp = stamp_from_unix(unix_secs);
     let path = dir.join(format!("{stamp}.tsv"));
-    let mut out = format!("# snapshot\t{unix_secs}\t{folder_name}\n");
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut body = String::with_capacity(ix.files.len() * 80);
     for (rel, e) in &ix.files {
         if e.gone || e.id.is_empty() {
             continue;
         }
-        out += &format!("f\t{rel}\t{}\t{}\t{}\t{}\t\n", e.size, e.mtime, e.sha, e.id);
+        file_count += 1;
+        total_bytes = total_bytes.saturating_add(e.size);
+        body += &format!("f\t{rel}\t{}\t{}\t{}\t{}\t\n", e.size, e.mtime, e.sha, e.id);
     }
-    let tmp = path.with_extension("tsv.tmp");
+    let out = format!("# snapshot\t{unix_secs}\t{folder_name}\t{file_count}\t{total_bytes}\n{body}");
+    let tmp = append_suffix(&path, ".tmp");
     std::fs::write(&tmp, out)?;
     let _ = std::fs::remove_file(&path);
     std::fs::rename(&tmp, &path)?;
@@ -86,8 +98,9 @@ pub fn save_snapshot(base_dir: &Path, folder_id: u32, folder_name: &str, ix: &In
     Ok(path)
 }
 
-/// Lista os snapshots locais de uma pasta, do mais novo para o mais antigo.
+/// Lista os snapshots locais de uma pasta, do mais novo para o mais antigo (lê só a 1ª linha de resumo quando presente).
 pub fn list_snapshots(base_dir: &Path, folder_id: u32) -> Vec<SnapshotMeta> {
+    use std::io::{BufRead, BufReader};
     let dir = folder_snapshots_dir(base_dir, folder_id);
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     let mut out = Vec::new();
@@ -97,22 +110,48 @@ pub fn list_snapshots(base_dir: &Path, folder_id: u32) -> Vec<SnapshotMeta> {
             continue;
         }
         let stamp = p.file_stem().and_then(|x| x.to_str()).unwrap_or_default().to_string();
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let Ok(file) = std::fs::File::open(&p) else { continue };
+        let mut reader = BufReader::new(file);
+        let mut first_line = String::new();
+        if reader.read_line(&mut first_line).is_err() {
+            continue;
+        }
+        let first = first_line.trim_end_matches(&['\r', '\n'][..]);
         let mut unix_secs = 0u64;
         let mut file_count = 0usize;
         let mut total_bytes = 0u64;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("# snapshot\t") {
-                if let Some(ts) = rest.split('\t').next() {
-                    unix_secs = ts.parse().unwrap_or(0);
+        let mut header_complete = false;
+        if let Some(rest) = first.strip_prefix("# snapshot\t") {
+            let cols: Vec<&str> = rest.split('\t').collect();
+            if let Some(ts) = cols.first() {
+                unix_secs = ts.parse().unwrap_or(0);
+            }
+            if let (Some(fc), Some(tb)) = (cols.get(2).and_then(|s| s.parse::<usize>().ok()), cols.get(3).and_then(|s| s.parse::<u64>().ok())) {
+                file_count = fc;
+                total_bytes = tb;
+                header_complete = true;
+            }
+        }
+        if !header_complete {
+            // Fallback para manifestos antigos sem contagem no cabeçalho.
+            let mut line = String::new();
+            let count_line = |l: &str, fc: &mut usize, tb: &mut u64| {
+                if l.starts_with("f\t") {
+                    let mut cols = l.split('\t');
+                    let _ = cols.next();
+                    let _ = cols.next();
+                    let sz = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                    *fc += 1;
+                    *tb = tb.saturating_add(sz);
                 }
-            } else if line.starts_with("f\t") {
-                let mut cols = line.split('\t');
-                let _ = cols.next();
-                let _ = cols.next();
-                let sz = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                file_count += 1;
-                total_bytes = total_bytes.saturating_add(sz);
+            };
+            count_line(first, &mut file_count, &mut total_bytes);
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => count_line(line.trim_end_matches(&['\r', '\n'][..]), &mut file_count, &mut total_bytes),
+                }
             }
         }
         out.push(SnapshotMeta { folder_id, stamp, unix_secs, file_count, total_bytes, path: p });
@@ -163,14 +202,21 @@ pub fn plan_restore(entries: &[SnapshotEntry], dest_root: &Path) -> Vec<RestoreA
     actions
 }
 
-/// Escolhe a revisão do Drive que bate exatamente com o `sha` (ou, se vazio, a mais recente).
-pub fn pick_revision<'a>(revs: &'a [Revision], expected_sha: &str) -> Option<&'a Revision> {
+/// Escolhe a revisão do Drive que bate exatamente com o `sha` (ou, se não existir, a mais recente),
+/// indicando no `bool` se houve correspondência exata do SHA-256.
+pub fn pick_revision_exact<'a>(revs: &'a [Revision], expected_sha: &str) -> Option<(&'a Revision, bool)> {
     if !expected_sha.is_empty() {
         if let Some(hit) = revs.iter().rev().find(|r| r.sha256.eq_ignore_ascii_case(expected_sha)) {
-            return Some(hit);
+            return Some((hit, true));
         }
+        return revs.last().map(|r| (r, false));
     }
-    revs.last()
+    revs.last().map(|r| (r, true))
+}
+
+/// Escolhe a revisão do Drive que bate exatamente com o `sha` (ou, se vazio, a mais recente).
+pub fn pick_revision<'a>(revs: &'a [Revision], expected_sha: &str) -> Option<&'a Revision> {
+    pick_revision_exact(revs, expected_sha).map(|(r, _)| r)
 }
 
 /// Restaura um snapshot inteiro para `dest_dir` (pasta de recuperação escolhida pela usuária).
@@ -190,17 +236,32 @@ pub fn restore_snapshot_to(
                 continue;
             }
         }
-        let tmp = act.dest.with_extension("prisma-snap-tmp");
+        let tmp = append_suffix(&act.dest, ".prisma-snap-tmp");
+        let mut used_fallback = false;
         let dl_res = if !act.entry.rev_id.is_empty() {
             pv.download_revision(&act.entry.drive_id, &act.entry.rev_id, &tmp)
         } else if !act.entry.sha.is_empty() {
             // Tenta achar a revisão exata correspondente ao hash daquele ponto no tempo.
             let rev = pv.list_revisions(&act.entry.drive_id).ok().and_then(|revs| {
-                pick_revision(&revs, &act.entry.sha).map(|r| r.id.clone())
+                pick_revision_exact(&revs, &act.entry.sha).map(|(r, exact)| (r.id.clone(), exact))
             });
             match rev {
-                Some(rid) => pv.download_revision(&act.entry.drive_id, &rid, &tmp).or_else(|_| pv.download(&act.entry.drive_id, &tmp)),
-                None => pv.download(&act.entry.drive_id, &tmp),
+                Some((rid, exact)) => {
+                    if !exact {
+                        used_fallback = true;
+                    }
+                    match pv.download_revision(&act.entry.drive_id, &rid, &tmp) {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            used_fallback = true;
+                            pv.download(&act.entry.drive_id, &tmp)
+                        }
+                    }
+                }
+                None => {
+                    used_fallback = true;
+                    pv.download(&act.entry.drive_id, &tmp)
+                }
             }
         } else {
             pv.download(&act.entry.drive_id, &tmp)
@@ -218,17 +279,33 @@ pub fn restore_snapshot_to(
                 sum.errors.push((act.entry.rel, "arquivo cifrado: chave do cofre ausente".into()));
                 continue;
             };
-            let dec_res = crypto::decrypt_file(&tmp, &act.dest, key);
+            let dec_tmp = append_suffix(&act.dest, ".prisma-dec-tmp");
+            let dec_res = crypto::decrypt_file(&tmp, &dec_tmp, key);
             let _ = std::fs::remove_file(&tmp);
             match dec_res {
                 Ok(n) => {
-                    if act.entry.mtime != 0 {
-                        gdrive::set_file_mtime(&act.dest, act.entry.mtime);
+                    let _ = std::fs::remove_file(&act.dest);
+                    match std::fs::rename(&dec_tmp, &act.dest) {
+                        Ok(()) => {
+                            if act.entry.mtime != 0 {
+                                gdrive::set_file_mtime(&act.dest, act.entry.mtime);
+                            }
+                            if used_fallback {
+                                sum.fallback_revisions.push(act.entry.rel);
+                            }
+                            sum.restored += 1;
+                            sum.bytes = sum.bytes.saturating_add(n);
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&dec_tmp);
+                            sum.errors.push((act.entry.rel, format!("gravação: {e}")));
+                        }
                     }
-                    sum.restored += 1;
-                    sum.bytes = sum.bytes.saturating_add(n);
                 }
-                Err(e) => sum.errors.push((act.entry.rel, e)),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&dec_tmp);
+                    sum.errors.push((act.entry.rel, e));
+                }
             }
         } else {
             let sz = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
@@ -237,6 +314,9 @@ pub fn restore_snapshot_to(
                 Ok(()) => {
                     if act.entry.mtime != 0 {
                         gdrive::set_file_mtime(&act.dest, act.entry.mtime);
+                    }
+                    if used_fallback {
+                        sum.fallback_revisions.push(act.entry.rel);
                     }
                     sum.restored += 1;
                     sum.bytes = sum.bytes.saturating_add(sz);

@@ -19,6 +19,62 @@ struct Row {
 /// Volume de programa fixo mudado: grava um pouco depois, não a cada passo do arraste.
 static SAVE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Cache de UI para evitar COM (`default_id`) e `read_dir` (`eq::profiles`) em cada quadro/linha.
+struct VolumeUiCache {
+    default_out_seq: u64,
+    default_out_id: String,
+    eq_profiles: std::collections::HashMap<String, (Instant, Vec<String>)>,
+}
+
+static VOLUME_CACHE: Mutex<Option<VolumeUiCache>> = Mutex::new(None);
+
+fn cached_default_out_id() -> String {
+    let seq = audio::default_output_seq();
+    if let Ok(guard) = VOLUME_CACHE.lock() {
+        if let Some(c) = guard.as_ref() {
+            if c.default_out_seq == seq {
+                return c.default_out_id.clone();
+            }
+        }
+    }
+    let id = audio::default_id(false).unwrap_or_default();
+    if let Ok(mut guard) = VOLUME_CACHE.lock() {
+        let c = guard.get_or_insert_with(|| VolumeUiCache {
+            default_out_seq: 0,
+            default_out_id: String::new(),
+            eq_profiles: std::collections::HashMap::new(),
+        });
+        c.default_out_seq = seq;
+        c.default_out_id = id.clone();
+    }
+    id
+}
+
+fn cached_eq_profiles(guid: &str) -> Vec<String> {
+    if guid.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(guard) = VOLUME_CACHE.lock() {
+        if let Some(c) = guard.as_ref() {
+            if let Some((at, list)) = c.eq_profiles.get(guid) {
+                if at.elapsed() < Duration::from_millis(1500) {
+                    return list.clone();
+                }
+            }
+        }
+    }
+    let list = crate::sys::eq::profiles(guid);
+    if let Ok(mut guard) = VOLUME_CACHE.lock() {
+        let c = guard.get_or_insert_with(|| VolumeUiCache {
+            default_out_seq: 0,
+            default_out_id: String::new(),
+            eq_profiles: std::collections::HashMap::new(),
+        });
+        c.eq_profiles.insert(guid.to_string(), (Instant::now(), list.clone()));
+    }
+    list
+}
+
 /// Alfinete de fixar.
 const PIN: [&[(f32, f32)]; 2] = [&[(9., 4.), (15., 4.), (14., 10.), (17., 13.), (7., 13.), (10., 10.), (9., 4.)], &[(12., 13.), (12., 20.)]];
 
@@ -103,7 +159,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         return;
     }
 
-    let default_out_id = audio::default_id(false).unwrap_or_default();
+    let default_out_id = cached_default_out_id();
     let list = rect(t.x + 10.0, t.y + 48.0, (t.w - 22.0).max(200.0), (t.h - 56.0).max(80.0));
     let row_h = 108.0;
     ui.begin_scroll("snd", list, rows.len() as f32 * row_h);
@@ -249,7 +305,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         let ex = ix + in_lw + 4.0 + fw + 10.0;
         ui.c.text_fit(rect(ex, fy, eq_lw, 34.0), "EQ", 12.0, if has_eq { VIOLET } else { MUTED }, Align::Left, if has_eq { Weight::Semibold } else { Weight::Regular });
         let target_dev = if saved.output.is_empty() { default_out_id.as_str() } else { saved.output.as_str() };
-        let eq_profiles = crate::sys::eq::profiles(&crate::sys::eq::guid_of(target_dev));
+        let eq_profiles = cached_eq_profiles(&crate::sys::eq::guid_of(target_dev));
         let mut eq_opts = vec![crate::i18n::tr("Padrão do aparelho").into_owned()];
         eq_opts.extend(eq_profiles.iter().cloned());
         let mut eq_sel = eq_profiles.iter().position(|p| *p == cur_eq).map_or(0, |p| p + 1);
@@ -497,15 +553,15 @@ fn draw_latency(ui: &mut Ui, app: &mut App, a: Rect) {
     };
     ui.kpi_card(rect(c1.x + 16.0 + 2.0 * (kw + 12.0), ky, kw, kpi_h), "FORMATO", &fmt_val, &fmt_sub, fmt_col);
     let (sp_val, sp_sub, sp_col) = if !rep.spatial_active.is_empty() {
-        (rep.spatial_active.clone(), "Ativo (+latência de codificação)".into(), WARN)
+        (rep.spatial_active.clone(), "Ativo (+latência de codificação)", WARN)
     } else {
         (
             format!("{} APOs", rep.apo_chain.len()),
-            if rep.enhancements_disabled { "Melhorias desligadas".into() } else { "Sem som espacial".into() },
+            if rep.enhancements_disabled { "Melhorias desligadas" } else { "Sem som espacial" },
             if rep.apo_chain.is_empty() || rep.enhancements_disabled { OK } else { ACCENT },
         )
     };
-    ui.kpi_card(rect(c1.x + 16.0 + 3.0 * (kw + 12.0), ky, kw, kpi_h), "EFEITOS / ESPACIAL", &sp_val, &sp_sub, sp_col);
+    ui.kpi_card(rect(c1.x + 16.0 + 3.0 * (kw + 12.0), ky, kw, kpi_h), "EFEITOS / ESPACIAL", &sp_val, sp_sub, sp_col);
 
     // Linhas chave-valor
     let mut kvy = ky + kpi_h + 14.0;
@@ -620,7 +676,7 @@ fn draw_latency(ui: &mut Ui, app: &mut App, a: Rect) {
         match &chirp_res {
             Some(Ok(r)) => {
                 let warn = if r.bt_handsfree_warning { " · Aviso: BT Hands-Free!" } else { "" };
-                format!("{:.1} ms (conf. {:.0}%){warn}", r.median_ms, r.confidence * 100.0)
+                format!("{:.1} ms ({} pulsos, conf. {:.0}%){warn}", r.median_ms, r.pulses_ms.len(), r.confidence * 100.0)
             }
             Some(Err(_)) => "Sinal não detectado (aproxime o microfone).".into(),
             None => "Mede saída + TV/caixa + ar (~1 ms, sem gravar).".into(),
@@ -726,8 +782,8 @@ fn draw_latency(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if let Some(Ok(ref g)) = glitch_res {
         let stats = format!(
-            "Pacotes: {} · Descontinuidades: {} · Jitter p99: {:.1} ms (máx {:.1} ms) · Intervalo médio: {:.1} ms",
-            g.packets, g.discontinuities, g.p99_jitter_ms, g.max_jitter_ms, g.avg_interval_ms
+            "{:.1} s · Pacotes: {} ({} silêncio) · Cortes: {} · Jitter p99: {:.1} ms (máx {:.1} ms) · Intervalo: {:.1} ms",
+            g.duration_secs, g.packets, g.silent_packets, g.discontinuities, g.p99_jitter_ms, g.max_jitter_ms, g.avg_interval_ms
         );
         ui.c.text_fit_raw(rect(c3.x + 16.0, c3.y + 62.0, c3.w - 32.0, 20.0), &stats, 12.0, TEXT2, Align::Left, Weight::Semibold);
         let bh = Ui::banner_h(c3.w - 32.0, "", &g.verdict);
@@ -1000,7 +1056,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     for (i, ro, ri, re) in selects {
         // Perfis da saída do atalho; sem saída escolhida, só "Não mudar".
         let out = &app.cfg.snd_keys[i].output;
-        let profiles = if out.is_empty() { Vec::new() } else { crate::sys::eq::profiles(&crate::sys::eq::guid_of(out)) };
+        let profiles = if out.is_empty() { Vec::new() } else { cached_eq_profiles(&crate::sys::eq::guid_of(out)) };
         let mut sel = profiles.iter().position(|p| *p == app.cfg.snd_keys[i].eq).map_or(0, |p| p + 1);
         let names: Vec<String> = std::iter::once(crate::i18n::tr("Não mudar").into_owned()).chain(profiles.iter().cloned()).collect();
         if ui.select(&format!("snd-ke{i}"), re, &names, &mut sel) {

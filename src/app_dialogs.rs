@@ -209,6 +209,8 @@ pub(crate) unsafe fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRE
             } else {
                 let path = if w.0 == crate::pages::backup::PICK_CLIENT {
                     capture::choose_file(h, "JSON", w!("*.json"))
+                } else if w.0 == crate::pages::backup::PICK_RECOVERY_FILE {
+                    capture::choose_file(h, "TXT", w!("*.txt"))
                 } else {
                     capture::choose_folder(h)
                 };

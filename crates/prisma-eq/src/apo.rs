@@ -166,7 +166,9 @@ impl Profile {
                     for pair in arg.split(';') {
                         let mut w = pair.split_whitespace().map(num);
                         if let (Some(Ok(f)), Some(Ok(g))) = (w.next(), w.next()) {
-                            points.push((f, g));
+                            if f.is_finite() && f > 0.0 && g.is_finite() {
+                                points.push((f, g.clamp(-60.0, 60.0)));
+                            }
                         }
                     }
                 }

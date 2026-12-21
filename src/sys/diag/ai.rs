@@ -458,7 +458,9 @@ pub enum CommandSafety {
     Blocked(String),
 }
 
-/// Tokenizador consciente de aspas para preservar caminhos com espaço (ex.: `"C:\Program Files"`).
+/// Tokenizador consciente de aspas: preserva o trecho inteiro (ex.: `"C:\Program Files"`) E
+/// também subdivide o conteúdo interno por espaços/separadores para impedir bypass via `cmd /c "..."`
+/// ou `powershell -Command "..."`.
 fn split_cmd_tokens(norm: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = norm.as_bytes();
@@ -479,7 +481,26 @@ fn split_cmd_tokens(norm: &str) -> Vec<&str> {
                 i += 1;
             }
             if i > start {
-                out.push(&norm[start..i]);
+                let inner = &norm[start..i];
+                out.push(inner);
+                // Se contiver múltiplos subtokens (ex.: comando dentro de aspas), emite-os também.
+                let mut j = 0usize;
+                let ib = inner.as_bytes();
+                while j < ib.len() {
+                    while j < ib.len() && is_sep(ib[j]) {
+                        j += 1;
+                    }
+                    let s = j;
+                    while j < ib.len() && !is_sep(ib[j]) {
+                        j += 1;
+                    }
+                    if j > s {
+                        let sub = inner[s..j].trim_matches(|ch: char| ch == '"' || ch == '\'');
+                        if !sub.is_empty() && sub != inner {
+                            out.push(sub);
+                        }
+                    }
+                }
             }
             if i < bytes.len() {
                 i += 1;
@@ -588,15 +609,25 @@ fn deobfuscate_shell(s: &str) -> (String, bool) {
     let mut had_obf = false;
     let bytes = s.as_bytes();
     let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
     while i < bytes.len() {
         let ch = s[i..].chars().next().unwrap();
         let clen = ch.len_utf8();
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        }
         if ch == '`' {
-            // Crase fora de escape legítimo (\n, \r, \t, \0) dentro de identificadores indica ofuscação.
+            // Crase fora de escape legítimo (`n, `r, `t, `0) dentro de identificadores indica ofuscação.
+            // Em PowerShell `n/`r/`t/`0 são sequências de controle reais dentro de strings (não no-op).
             let next_ch = s[i + clen..].chars().next();
             let prev_is_ident = out.chars().last().is_some_and(|c| c.is_ascii_alphanumeric() || c == '-');
+            let in_quotes = in_double || in_single;
+            let is_ps_escape = matches!(next_ch, Some('n' | 'r' | 't' | '0')) && (in_quotes || !prev_is_ident);
             let next_is_ident = next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-');
-            if prev_is_ident || next_is_ident {
+            if !is_ps_escape && (prev_is_ident || next_is_ident) {
                 had_obf = true;
                 i += clen;
                 continue;
@@ -2199,5 +2230,27 @@ mod tests {
         }
         assert!(tail.is_empty());
         assert_eq!(rebuilt, text);
+    }
+
+    #[test]
+    fn quoted_destructive_subcommands_are_blocked_and_ps_escapes_allowed() {
+        for evil in [
+            r#"cmd /c "rd /s /q C:\Windows""#,
+            r#"powershell -Command "Remove-Item C:\Windows\System32 -Recurse -Force""#,
+            r#"powershell -Command "Clear-Disk 0 -RemoveData""#,
+            r#"cmd /c "vssadmin delete shadows /all""#,
+            r#"cmd /c "net user admin pass /add""#,
+            r#"cmd /c "reg delete HKLM\SYSTEM /f""#,
+            r#"powershell -Command "iex $x""#,
+        ] {
+            assert!(
+                matches!(check_command_safety(evil), CommandSafety::Blocked(_)),
+                "must block quoted command: {evil}"
+            );
+        }
+        assert_eq!(
+            check_command_safety(r#"powershell -Command "Write-Output 'ok`nline2'""#),
+            CommandSafety::Safe
+        );
     }
 }

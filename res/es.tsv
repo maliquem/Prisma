@@ -5615,3 +5615,49 @@ Pasta da extensão aberta: {}	Carpeta de la extensión abierta: {}
 Pacote Firefox pronto em {} (token automático). Carregue manifest.json em about:debugging#/runtime/this-firefox.	Paquete Firefox listo en {} (token automático). Carga manifest.json en about:debugging#/runtime/this-firefox.
 Pasta copiada e aberta ({}). Carregue em chrome://extensions (Modo desenvolvedor); o token já vai automático.	Carpeta copiada y abierta ({}). Cárgalo en chrome://extensions (Modo desarrollador); el token ya va automático.
 Fechar	Cerrar
+
+Prisma Drive (Streaming)	Prisma Drive (Streaming)
+Auditar Drive	Auditar Drive
+Versões	Versiones
+Cofre E2EE (AES-256-GCM)	Bóveda E2EE (AES-256-GCM)
+Snapshots temporais	Instantáneas temporales
+Comparar	Comparar
+Chave ativa	Clave activa
+Sem chave	Sin clave
+Chave pronta	Clave lista
+Gerar chave	Generar clave
+Chave salva em	Clave guardada en
+Chave AES-256 gerada no Cofre do Windows	Clave AES-256 generada en el Administrador de credenciales de Windows
+Chave de recuperação importada no Cofre do Windows	Clave de recuperación importada en el Administrador de credenciales de Windows
+Guarde uma cópia de recuperação: sem a chave ninguém abre pastas cifradas.	Guarda una copia de recuperación: sin la clave nadie puede abrir carpetas cifradas.
+Escolher pasta e ativar…	Elegir carpeta y activar…
+Liberar espaço	Liberar espacio
+Desligar o Prisma Drive?	¿Desactivar Prisma Drive?
+Arquivos já baixados ficam como arquivos comuns no PC. Placeholders só na nuvem somem desta pasta (mas continuam seguros no Google Drive).	Los archivos ya descargados quedan como archivos normales en el PC. Los marcadores solo en la nube desaparecen de esta carpeta (pero siguen seguros en Google Drive).
+Nenhuma pasta montada ainda.	Ninguna carpeta montada todavía.
+Auditoria no Drive:	Auditoría en Drive:
+Auditoria no Drive falhou:	La auditoría en Drive falló:
+arquivos 100% verificados sem download.	archivos 100% verificados sin descargar.
+íntegros	íntegros
+ausente(s)	ausente(s)
+divergente(s)	divergente(s)
+Confere os SHA-256 de todos os arquivos desta pasta no Google Drive sem baixar nenhum byte.	Comprueba el SHA-256 de todos los archivos de esta carpeta en Google Drive sin descargar un solo byte.
+Ver snapshots temporais salvos e restaurar versões anteriores em outra pasta.	Ver instantáneas temporales guardadas y restaurar versiones anteriores en otra carpeta.
+Cada rodada grava um ponto no tempo. Restaurar extrai para uma pasta de recuperação escolhida, sem sobrescrever seus arquivos atuais.	Cada ejecución guarda un punto en el tiempo. Restaurar extrae en una carpeta de recuperación que elijas, sin sobrescribir tus archivos actuales.
+Nenhum snapshot gravado ainda para esta pasta. Rode o backup ao menos uma vez.	Todavía no hay instantáneas guardadas para esta carpeta. Ejecuta la copia al menos una vez.
+Versão restaurada:	Versión restaurada:
+Restaurados	Restaurados
+erro(s)	error(es)
+sem revisão exata (usada a mais recente)	sin revisión exacta (se usó la más reciente)
+enviados	enviados
+baixados	descargados
+movidos	movidos
+conflitos	conflictos
+lixeira	papelera
+retomados	reanudados
+Comparando slot com o save local…	Comparando ranura con el guardado local…
+novos	nuevos
+modificados	modificados
+removidos	eliminados
+iguais	iguales
+chave(s) HKCU	clave(s) HKCU

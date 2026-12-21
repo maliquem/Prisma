@@ -264,17 +264,6 @@ pub fn now_epoch_ms() -> i64 {
 }
 
 /// Executa todos os coletores de domínio em paralelo com janela sobreposta de 900 ms e lote único de Event Log.
-#[allow(dead_code)]
-pub fn collect_all() -> SystemSnapshot {
-    collect_all_with_progress(None)
-}
-
-/// Varredura rápida (~0,6 s) com janela de 450 ms e sem caminhada profunda de caches.
-#[allow(dead_code)]
-pub fn collect_fast() -> SystemSnapshot {
-    collect_internal(None, 450, false)
-}
-
 pub fn collect_all_with_progress(progress: Option<Arc<ScanProgress>>) -> SystemSnapshot {
     collect_internal(progress, 900, true)
 }

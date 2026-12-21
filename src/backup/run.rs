@@ -246,6 +246,8 @@ struct Work {
     dir_flight: (Mutex<HashSet<String>>, Condvar),
     /// Serializa appends no `.idx.wal` e compactação no `.idx` desta pasta.
     wal_lock: Mutex<()>,
+    /// Marca atividade real nesta pasta (envio, download, renomeação ou lixeira) para gravar snapshot apenas quando mudou.
+    dirty: AtomicBool,
 }
 
 impl Engine {
@@ -820,18 +822,14 @@ impl Engine {
             None => {}
         }
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let any_activity = {
-            let st = self.stats.lock().unwrap();
-            st.files > 0 || st.downloaded > 0 || st.moved > 0 || st.trashed_drive > 0 || st.trashed_pc > 0
-        };
         for w in &works {
             self.save(w);
             self.show(w, &self.replan(w));
-            // Grava snapshot temporal leve se houve atividade ou se a pasta ainda não tem nenhum snapshot.
+            // Grava snapshot temporal leve somente quando esta pasta teve atividade real ou ainda não tem snapshot.
             if pv.is_some() && !self.stop.load(Relaxed) {
                 let ix = w.ix.lock().unwrap();
                 let has_files = ix.files.values().any(|e| !e.gone && !e.id.is_empty());
-                if has_files && (any_activity || snapshots::list_snapshots(&self.dir, w.f.id).is_empty()) {
+                if has_files && (w.dirty.load(Relaxed) || snapshots::list_snapshots(&self.dir, w.f.id).is_empty()) {
                     let _ = snapshots::save_snapshot(&self.dir, w.f.id, &w.f.name, &ix, now_unix);
                 }
             }
@@ -867,7 +865,7 @@ impl Engine {
                 None => (None, Skipped::default()),
             }
         };
-        Work { f, ix: Mutex::new(ix), disk, skipped, dir_flight: (Mutex::default(), Condvar::new()), wal_lock: Mutex::new(()) }
+        Work { f, ix: Mutex::new(ix), disk, skipped, dir_flight: (Mutex::default(), Condvar::new()), wal_lock: Mutex::new(()), dirty: AtomicBool::new(false) }
     }
 
     fn replan(&self, w: &Work) -> Plan {
@@ -1137,16 +1135,20 @@ impl Engine {
         for w in works.iter_mut() {
             let mut ix = w.ix.lock().unwrap();
             let all = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
-            ix.apply_for(&all, w.f.is_file.then_some(w.f.name.as_str()));
+            if ix.apply_for_folder(&all, w.f.is_file.then_some(w.f.name.as_str()), w.f.encrypted) {
+                w.dirty.store(true, Relaxed);
+            }
             // Propaga renomeações feitas no Drive com segurança (sem conflito e sem sobrescrever nada).
             if !w.f.is_file && w.f.rules.download && w.f.parent_present() {
                 self.propagate_remote_renames(&mut ix, &mut w.disk, &w.f, &all);
             }
         }
+        let enc_by_id: HashMap<u32, bool> = self.folders.lock().unwrap().iter().map(|f| (f.id, f.encrypted)).collect();
         for (id, only) in &rest {
             let mut ix = Index::load(&self.idx_path(*id));
             let all = [ch.as_slice(), &occupants(pv, &ix, &ch)].concat();
-            if ix.apply_for(&all, only.as_deref()) {
+            let enc = enc_by_id.get(id).copied().unwrap_or(false);
+            if ix.apply_for_folder(&all, only.as_deref(), enc) {
                 self.write_idx(*id, &ix);
             }
         }
@@ -1336,12 +1338,17 @@ impl Engine {
             st.checked += 1;
             e.gone = false;
             let rmtime = gdrive::parse_rfc3339_to_ft(&r.modified).unwrap_or(0);
+            let remote_plain_size = if w.f.encrypted {
+                crypto::plain_size_from_cipher_size(r.size, crypto::DEFAULT_CHUNK_SIZE).unwrap_or(r.size)
+            } else {
+                r.size
+            };
             let differs = if r.sha256.is_empty() { !w.f.encrypted && r.size != e.size } else { r.sha256 != e.sha };
             if !differs {
                 (e.rsha, e.rsize, e.rmtime) = (String::new(), 0, rmtime);
             } else if e.sha.is_empty() || e.mtime == 0 || r.sha256.is_empty() {
                 st.check_bad += 1;
-                *e = Entry { size: r.size, sha: r.sha256, id: r.id, rmtime, ..Default::default() };
+                *e = Entry { size: remote_plain_size, sha: r.sha256, id: r.id, rmtime, ..Default::default() };
             } else {
                 st.check_bad += 1;
                 (e.rsha, e.rsize, e.rmtime) = (r.sha256, r.size, rmtime);
@@ -1351,7 +1358,12 @@ impl Engine {
             st.checked += 1;
             if ix.files.get(&path).is_none_or(|e| e.gone) {
                 let rmtime = gdrive::parse_rfc3339_to_ft(&r.modified).unwrap_or(0);
-                ix.files.insert(path, Entry { size: r.size, sha: r.sha256, id, rmtime, ..Default::default() });
+                let remote_plain_size = if w.f.encrypted {
+                    crypto::plain_size_from_cipher_size(r.size, crypto::DEFAULT_CHUNK_SIZE).unwrap_or(r.size)
+                } else {
+                    r.size
+                };
+                ix.files.insert(path, Entry { size: remote_plain_size, sha: r.sha256, id, rmtime, ..Default::default() });
             }
         }
         Ok(())
@@ -1417,6 +1429,7 @@ impl Engine {
                     self.append_wal(w, &WalOp::UpsertFile(g.rel.clone(), entry));
                 }
                 self.stats.lock().unwrap().downloaded += 1;
+                w.dirty.store(true, Relaxed);
                 finish(size);
             }
             Err(e) => {
@@ -1462,6 +1475,7 @@ impl Engine {
                         w.ix.lock().unwrap().files.remove(rel);
                         self.append_wal(w, &WalOp::RemoveFile(rel.clone()));
                         self.stats.lock().unwrap().trashed_drive += 1;
+                        w.dirty.store(true, Relaxed);
                     }
                 }
             }
@@ -1483,6 +1497,7 @@ impl Engine {
                 w.ix.lock().unwrap().files.remove(rel);
                 self.append_wal(w, &WalOp::RemoveFile(rel.to_string()));
                 self.stats.lock().unwrap().trashed_drive += 1;
+                w.dirty.store(true, Relaxed);
             }
         }
     }
@@ -1549,7 +1564,7 @@ impl Engine {
                 }
                 let mut inflight = w.dir_flight.0.lock().unwrap();
                 if inflight.contains(&cur) {
-                    let _ = w.dir_flight.1.wait(inflight).unwrap();
+                    drop(w.dir_flight.1.wait(inflight).unwrap());
                     continue;
                 }
                 if let Some(k) = w.ix.lock().unwrap().dirs.get(&cur).cloned() {
@@ -1699,6 +1714,7 @@ impl Engine {
                 let entry = Entry { size, mtime, sha: hex(&sha), id: r.id, ..Default::default() };
                 w.ix.lock().unwrap().files.insert(s.rel.clone(), entry.clone());
                 self.append_wal(w, &WalOp::UpsertFile(s.rel.clone(), entry));
+                w.dirty.store(true, Relaxed);
                 finish(up_size);
                 None
             }
@@ -1735,7 +1751,7 @@ impl Engine {
 ///   pelo handle aberto (`GetFileInformationByHandle`), e troca via `ReplaceFileW` com backup temporário.
 /// - Se `dst` não existia: move via `MoveFileExW` sem `REPLACE_EXISTING` (falha se o usuário criou um arquivo no intervalo).
 fn atomic_replace_checked(tmp: &Path, dst: &Path, expected: Option<(u64, u64)>) -> Result<(), String> {
-    use windows::core::HSTRING;
+    use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, MoveFileExW, ReplaceFileW, BY_HANDLE_FILE_INFORMATION,
@@ -1771,19 +1787,17 @@ fn atomic_replace_checked(tmp: &Path, dst: &Path, expected: Option<(u64, u64)>) 
         if cur_size != exp_size || cur_mtime != exp_mtime {
             return Err(String::new());
         }
-        let bak = dst.with_extension("prisma-bak");
         let rep = unsafe {
             ReplaceFileW(
                 &HSTRING::from(dst.as_os_str()),
                 &HSTRING::from(tmp.as_os_str()),
-                &HSTRING::from(bak.as_os_str()),
+                PCWSTR::null(),
                 REPLACEFILE_IGNORE_MERGE_ERRORS,
                 None,
                 None,
             )
         };
         if rep.is_ok() {
-            let _ = std::fs::remove_file(&bak);
             return Ok(());
         }
         let mv = unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(dst.as_os_str()), MOVEFILE_REPLACE_EXISTING) };
@@ -1794,12 +1808,10 @@ fn atomic_replace_checked(tmp: &Path, dst: &Path, expected: Option<(u64, u64)>) 
     } else {
         // Sem `REPLACE_EXISTING`: se um arquivo local surgiu no meio tempo, não sobrescreve.
         let mv = unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(dst.as_os_str()), MOVE_FILE_FLAGS(0)) };
-        if mv.is_ok() {
-            Ok(())
-        } else if dst.exists() {
-            Err(String::new())
-        } else {
-            std::fs::rename(tmp, dst).map_err(|e| format!("gravação: {e}"))
+        match mv {
+            Ok(()) => Ok(()),
+            Err(_) if dst.exists() => Err(String::new()),
+            Err(e) => Err(format!("gravação: {e}")),
         }
     }
 }

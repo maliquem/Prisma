@@ -888,27 +888,7 @@ fn run_job_inner(m: &Arc<Manager>, hash: &str) -> Result<(), String> {
             // 1b. Pipelining imediato: assim que qualquer arquivo do lote N termina o upload e libera disco,
             // ativa imediatamente o lote N+1 no qBittorrent sem esperar os demais uploads ou o próximo poll.
             if freed_any && !m.stop.load(Relaxed) {
-                let quota_gb = m.st.lock().unwrap_or_else(|e| e.into_inner()).settings.quota_gb;
-                let quota_bytes = (quota_gb as u64) << 30;
-                let (to_enable, oversized) = plan_window(&job.items, quota_bytes);
-                if !oversized.is_empty() {
-                    for pos in oversized {
-                        job.items[pos].state = ItemState::Failed;
-                        job.items[pos].error = format!("Arquivo maior que a cota local ({quota_gb} GB).");
-                    }
-                    sync_job(m, &job);
-                }
-                if !to_enable.is_empty() {
-                    let ids: Vec<u32> = to_enable.iter().map(|&p| job.items[p].index).collect();
-                    if qbt.set_file_prio(hash, &ids, 1).is_ok() {
-                        for pos in to_enable {
-                            job.items[pos].state = ItemState::Downloading;
-                        }
-                        sync_job(m, &job);
-                        let _ = qbt.start(hash);
-                        qbt_started = true;
-                    }
-                }
+                let _ = refill_window(m, &qbt, hash, &mut job, &mut qbt_started, false);
             }
 
             // 3b. Itens já enviados ao Drive que só faltaram apagar do PC (após retry de falha de remoção).
@@ -999,29 +979,7 @@ fn run_job_inner(m: &Arc<Manager>, hash: &str) -> Result<(), String> {
             }
 
             // 5. Reabastece a janela deslizante de download dentro da cota local.
-            let quota_gb = m.st.lock().unwrap_or_else(|e| e.into_inner()).settings.quota_gb;
-            let quota_bytes = (quota_gb as u64) << 30;
-            let (to_enable, oversized) = plan_window(&job.items, quota_bytes);
-            if !oversized.is_empty() {
-                for pos in oversized {
-                    job.items[pos].state = ItemState::Failed;
-                    job.items[pos].error = format!("Arquivo maior que a cota local ({quota_gb} GB).");
-                }
-                sync_job(m, &job);
-            }
-            if !to_enable.is_empty() {
-                let ids: Vec<u32> = to_enable.iter().map(|&p| job.items[p].index).collect();
-                qbt.set_file_prio(hash, &ids, 1)?;
-                for pos in to_enable {
-                    job.items[pos].state = ItemState::Downloading;
-                }
-                sync_job(m, &job);
-                qbt.start(hash)?;
-                qbt_started = true;
-            } else if !qbt_started && job.items.iter().any(|i| i.state == ItemState::Downloading) {
-                let _ = qbt.start(hash);
-                qbt_started = true;
-            }
+            refill_window(m, &qbt, hash, &mut job, &mut qbt_started, true)?;
 
             // Se não há nada baixando nem enviando, mas sobram itens na fila bloqueados pela cota ocupada por falhas, para limpo.
             let any_active = in_flight_uploads > 0 || job.items.iter().any(|i| matches!(i.state, ItemState::Downloading | ItemState::Uploading));
@@ -1052,6 +1010,40 @@ fn run_job_inner(m: &Arc<Manager>, hash: &str) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn refill_window(
+    m: &Arc<Manager>,
+    qbt: &QbtClient,
+    hash: &str,
+    job: &mut Job,
+    qbt_started: &mut bool,
+    start_if_idle: bool,
+) -> Result<(), String> {
+    let quota_gb = m.st.lock().unwrap_or_else(|e| e.into_inner()).settings.quota_gb;
+    let quota_bytes = (quota_gb as u64) << 30;
+    let (to_enable, oversized) = plan_window(&job.items, quota_bytes);
+    if !oversized.is_empty() {
+        for pos in oversized {
+            job.items[pos].state = ItemState::Failed;
+            job.items[pos].error = format!("Arquivo maior que a cota local ({quota_gb} GB).");
+        }
+        sync_job(m, job);
+    }
+    if !to_enable.is_empty() {
+        let ids: Vec<u32> = to_enable.iter().map(|&p| job.items[p].index).collect();
+        qbt.set_file_prio(hash, &ids, 1)?;
+        for pos in to_enable {
+            job.items[pos].state = ItemState::Downloading;
+        }
+        sync_job(m, job);
+        qbt.start(hash)?;
+        *qbt_started = true;
+    } else if start_if_idle && !*qbt_started && job.items.iter().any(|i| i.state == ItemState::Downloading) {
+        let _ = qbt.start(hash);
+        *qbt_started = true;
+    }
+    Ok(())
+}
+
 fn spawn_upload(
     m: Arc<Manager>,
     drive: Arc<Drive>,

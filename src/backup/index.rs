@@ -108,11 +108,26 @@ impl Index {
         self.apply_lines(wal_text, true);
     }
 
+    /// Reaplica bytes brutos de `.idx.wal`, tolerando corte no meio de um caractere UTF-8 multi-byte na última linha.
+    pub fn replay_wal_bytes(&mut self, wal_bytes: &[u8]) {
+        let Some(end) = wal_bytes.iter().rposition(|&b| b == b'\n') else {
+            return;
+        };
+        for raw_line in wal_bytes[..end].split(|&b| b == b'\n') {
+            if let Ok(line) = std::str::from_utf8(raw_line) {
+                let mut single = String::with_capacity(line.len() + 1);
+                single.push_str(line);
+                single.push('\n');
+                self.apply_lines(&single, true);
+            }
+        }
+    }
+
     pub fn load(path: &Path) -> Index {
         let mut ix = std::fs::read_to_string(path).map(|t| Index::parse(&t)).unwrap_or_default();
         let wal = wal_path(path);
-        if let Ok(wt) = std::fs::read_to_string(&wal) {
-            ix.replay_wal(&wt);
+        if let Ok(raw) = std::fs::read(&wal) {
+            ix.replay_wal_bytes(&raw);
         }
         ix
     }
@@ -172,6 +187,17 @@ impl Index {
     /// Como [`Index::apply`], mas quando `only_file` é `Some(nome)` (item único), ignora criação de
     /// subpastas e de outros arquivos fora de `nome` na raiz da pasta `<PC>`.
     pub fn apply_for(&mut self, ch: &[Change], only_file: Option<&str>) -> bool {
+        self.apply_for_folder(ch, only_file, false)
+    }
+
+    pub fn apply_for_folder(&mut self, ch: &[Change], only_file: Option<&str>, encrypted: bool) -> bool {
+        let remote_size = |sz: u64| {
+            if encrypted {
+                super::crypto::plain_size_from_cipher_size(sz, super::crypto::DEFAULT_CHUNK_SIZE).unwrap_or(sz)
+            } else {
+                sz
+            }
+        };
         let by_id = self.by_id();
         let mut dir_of: HashMap<String, String> = self.dirs.iter().map(|(r, id)| (id.clone(), r.clone())).collect();
         let mut hit = false;
@@ -255,7 +281,7 @@ impl Index {
                             }
                             let sha = if x.item.sha256.is_empty() { e.sha.clone() } else { x.item.sha256.clone() };
                             let xrmtime = super::gdrive::parse_rfc3339_to_ft(&x.item.modified).unwrap_or(0);
-                            let copy = Entry { size: x.item.size, sha, id: e.id.clone(), rmtime: xrmtime, ..Default::default() };
+                            let copy = Entry { size: remote_size(x.item.size), sha, id: e.id.clone(), rmtime: xrmtime, ..Default::default() };
                             self.files.insert(xrel, copy);
                             let e = self.files.get_mut(&rel).unwrap();
                             let crmtime = super::gdrive::parse_rfc3339_to_ft(&c.item.modified).unwrap_or(0);
@@ -266,7 +292,7 @@ impl Index {
                         Some(_) => continue,
                     }
                     let rmtime = super::gdrive::parse_rfc3339_to_ft(&c.item.modified).unwrap_or(0);
-                    self.files.insert(rel, Entry { size: c.item.size, sha: c.item.sha256.clone(), id: c.id.clone(), rmtime, ..Default::default() });
+                    self.files.insert(rel, Entry { size: remote_size(c.item.size), sha: c.item.sha256.clone(), id: c.id.clone(), rmtime, ..Default::default() });
                     hit = true;
                 }
             }
@@ -479,16 +505,16 @@ mod tests {
         Index::append_wal(&idx, &WalOp::UpsertFile("sub\\b.txt".into(), e2.clone())).unwrap();
         Index::append_wal(&idx, &WalOp::RemoveFile("a.txt".into())).unwrap();
 
-        // Simula queda de energia no meio de uma escrita truncada no fim do WAL (sem '\n').
+        // Simula queda de energia no meio de um caractere UTF-8 multi-byte ("ç" = 0xC3 0xA7 cortado em 0xC3) sem '\n'.
         let mut f = std::fs::OpenOptions::new().append(true).open(wal_path(&idx)).unwrap();
-        f.write_all(b"f\tquebrado.txt\t99\t12").unwrap();
+        f.write_all(b"f\tcora\xC3").unwrap();
         drop(f);
 
         let loaded = Index::load(&idx);
         assert!(!loaded.files.contains_key("a.txt"));
         assert_eq!(loaded.files.get("sub\\b.txt"), Some(&e2));
         assert_eq!(loaded.dirs.get("sub").map(String::as_str), Some("d1"));
-        assert!(!loaded.files.contains_key("quebrado.txt"));
+        assert!(!loaded.files.contains_key("cora"));
 
         // Compactação grava `<id>.idx` e apaga `.idx.wal`.
         loaded.compact(&idx).unwrap();

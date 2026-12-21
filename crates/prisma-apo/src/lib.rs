@@ -451,26 +451,35 @@ impl IAudioProcessingObjectRT_Impl for Agg {
             if nin < 1 || nout < 1 || ins.is_null() || outs.is_null() {
                 return;
             }
-            let (i, o) = unsafe { (&**ins, &mut **outs) };
+            let (pi, po) = unsafe { (*ins, *outs) };
+            if pi.is_null() || po.is_null() {
+                return;
+            }
+            let (i, o) = unsafe { (&*pi, &mut *po) };
             let frames = i.u32ValidFrameCount;
             let silent = i.u32BufferFlags == BUFFER_SILENT;
             let mut out_flags = i.u32BufferFlags;
             let mut count_silent = silent;
+            let aligned_out = o.pBuffer != 0 && (o.pBuffer as usize) % std::mem::align_of::<f32>() == 0;
+            let sample_count = if frames > 0 && aligned_out {
+                (frames as usize).checked_mul(self.channels.load(Relaxed) as usize)
+            } else {
+                None
+            };
             if !silent {
                 // Zero-copy quando entrada == saída (in-place).
                 if frames > 0 && i.pBuffer != o.pBuffer && i.pBuffer != 0 && o.pBuffer != 0 {
-                    let n = frames as usize * self.frame_bytes.load(Relaxed) as usize;
-                    unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, n) };
-                    self.copied.fetch_add(1, Relaxed);
+                    if let Some(n) = (frames as usize).checked_mul(self.frame_bytes.load(Relaxed) as usize) {
+                        unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, n) };
+                        self.copied.fetch_add(1, Relaxed);
+                    }
                 }
                 // Equalizador no buffer de saída (já com a cópia ou in-place).
-                if frames > 0 && o.pBuffer != 0 {
-                    let n = frames as usize * self.channels.load(Relaxed) as usize;
+                if let Some(n) = sample_count {
                     self.eq.process(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) });
                 }
-            } else if o.pBuffer != 0 && frames > 0 {
+            } else if let Some(n) = sample_count {
                 // Esvazia amostras pendentes de atraso (5.1/7.1) ou cauda IIR antes de silenciar a saída.
-                let n = frames as usize * self.channels.load(Relaxed) as usize;
                 if self.eq.process_silent(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) }) {
                     out_flags = BUFFER_VALID;
                     count_silent = false;

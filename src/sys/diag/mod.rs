@@ -717,15 +717,6 @@ pub fn scan_with_progress(progress: Option<std::sync::Arc<collect::ScanProgress>
     report
 }
 
-/// Varredura rápida (~0,6 s) com janela de amostragem reduzida e sem varredura profunda de caches.
-#[allow(dead_code)]
-pub fn scan_fast() -> DiagReport {
-    let snapshot = collect::collect_fast();
-    let report = evaluate_snapshot(snapshot);
-    baseline::save_if_healthy(&report);
-    report
-}
-
 /// Executa a varredura completa do PC (padrão sem UAC; usa SMART/Diagnostics-Performance quando elevado).
 pub fn scan() -> DiagReport {
     scan_with_progress(None)

@@ -33,6 +33,8 @@ pub const PICK_STREAM_DIR: usize = 4;
 pub const PICK_SNAPSHOT_DEST: usize = 5;
 /// Pasta onde exportar a chave de recuperação do cofre E2EE.
 pub const PICK_RECOVERY_DIR: usize = 6;
+/// Arquivo `.txt` de chave de recuperação do cofre E2EE para importar.
+pub const PICK_RECOVERY_FILE: usize = 7;
 
 const TAB_SAVES: usize = 2;
 const TAB_DRIVEFS: usize = 3;
@@ -212,7 +214,18 @@ pub fn picked(app: &mut App, kind: usize, path: &str) {
     }
     if kind == PICK_RECOVERY_DIR {
         match backup::crypto::export_recovery_key(Path::new(path)) {
-            Ok(p) => app.toast.info(&format!("Chave salva em {}", p.display())),
+            Ok(p) => app.toast.info(&format!("{} {}", tr("Chave salva em"), p.display())),
+            Err(e) => app.toast.info(&e),
+        }
+        app.bk.stale();
+        return;
+    }
+    if kind == PICK_RECOVERY_FILE {
+        match backup::crypto::import_recovery_key(Path::new(path)) {
+            Ok(_) => {
+                app.bk.vault_has_key = true;
+                app.toast.info("Chave de recuperação importada no Cofre do Windows");
+            }
             Err(e) => app.toast.info(&e),
         }
         app.bk.stale();
@@ -604,18 +617,21 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 ui.s.needs_redraw = true;
             }
             Err(TryRecvError::Disconnected) => app.bk.audit_rx = None,
-            Err(TryRecvError::Empty) => ui.s.needs_redraw = true,
+            Err(TryRecvError::Empty) => {}
         }
     }
     if let Some(rx) = &app.bk.snapshot_restore_rx {
         match rx.try_recv() {
             Ok(Ok(sum)) => {
                 app.bk.snapshot_restore_rx = None;
-                let msg = if sum.errors.is_empty() {
-                    format!("Versão restaurada: {} arquivos ({})", sum.restored, size_text(sum.bytes))
+                let mut msg = if sum.errors.is_empty() {
+                    format!("{} {} {} ({})", tr("Versão restaurada:"), sum.restored, tr("arquivos"), size_text(sum.bytes))
                 } else {
-                    format!("Restaurados {} arquivos com {} erro(s)", sum.restored, sum.errors.len())
+                    format!("{} {} {} · {} {}", tr("Restaurados"), sum.restored, tr("arquivos"), sum.errors.len(), tr("erro(s)"))
                 };
+                if !sum.fallback_revisions.is_empty() {
+                    msg.push_str(&format!(" · {} {}", sum.fallback_revisions.len(), tr("sem revisão exata (usada a mais recente)")));
+                }
                 app.toast.info(&msg);
                 ui.s.needs_redraw = true;
             }
@@ -625,7 +641,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 ui.s.needs_redraw = true;
             }
             Err(TryRecvError::Disconnected) => app.bk.snapshot_restore_rx = None,
-            Err(TryRecvError::Empty) => ui.s.needs_redraw = true,
+            Err(TryRecvError::Empty) => {}
         }
     }
     if let Some(rx) = &app.bk.stream_op_rx {
@@ -643,7 +659,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 ui.s.needs_redraw = true;
             }
             Err(TryRecvError::Disconnected) => app.bk.stream_op_rx = None,
-            Err(TryRecvError::Empty) => ui.s.needs_redraw = true,
+            Err(TryRecvError::Empty) => {}
         }
     }
 
@@ -911,17 +927,21 @@ fn state(ui: &mut Ui, app: &mut App, f: &FolderView, r: Rect) {
     // Resultado da auditoria zero-download desta pasta.
     if let Some(rep) = app.bk.audit_report.as_ref().filter(|rep| rep.folder_id == f.id) {
         let (msg, col) = if let Some(err) = &rep.error {
-            (format!("Auditoria no Drive falhou: {err}"), WARN)
+            (format!("{} {err}", tr("Auditoria no Drive falhou:")), WARN)
         } else if rep.missing.is_empty() && rep.mismatched.is_empty() {
-            (format!("Auditoria no Drive: {}/{} arquivos 100% verificados sem download.", rep.verified, rep.total_indexed), OK)
+            (format!("{} {}/{} {}", tr("Auditoria no Drive:"), rep.verified, rep.total_indexed, tr("arquivos 100% verificados sem download.")), OK)
         } else {
             (
                 format!(
-                    "Auditoria no Drive: {}/{} íntegros · {} ausente(s) · {} divergente(s).",
+                    "{} {}/{} {} · {} {} · {} {}.",
+                    tr("Auditoria no Drive:"),
                     rep.verified,
                     rep.total_indexed,
+                    tr("íntegros"),
                     rep.missing.len(),
-                    rep.mismatched.len()
+                    tr("ausente(s)"),
+                    rep.mismatched.len(),
+                    tr("divergente(s)")
                 ),
                 WARN,
             )
@@ -1691,8 +1711,10 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
     let vbw = (measure(vlbl, 11.5, Weight::Semibold, None).0 + 24.0).max(58.0);
     ui.badge_dot(vc.right() - 18.0 - vbw, vc.y + 12.0, 22.0, vlbl, vcol);
     ui.c.text_fit(rect(x, vc.y + 38.0, w, 18.0), "Guarde uma cópia de recuperação: sem a chave ninguém abre pastas cifradas.", 11.5, MUTED, Align::Left, Weight::Regular);
-    let vb1 = ((w - 8.0) / 2.0).floor();
-    if ui.button_ex("bk-vault-gen", rect(x, vc.y + 62.0, vb1, 30.0), if app.bk.vault_has_key { "Chave pronta" } else { "Gerar chave no Cofre" }, false, !app.bk.vault_has_key) {
+    let vb1 = ((w - 12.0) / 3.0).floor();
+    let vb2 = ((w - 12.0) / 3.0).floor();
+    let vb3 = (w - vb1 - vb2 - 12.0).max(70.0);
+    if ui.button_ex("bk-vault-gen", rect(x, vc.y + 62.0, vb1, 30.0), if app.bk.vault_has_key { "Chave pronta" } else { "Gerar chave" }, false, !app.bk.vault_has_key) {
         match backup::crypto::ensure_vault_key() {
             Ok(_) => {
                 app.bk.vault_has_key = true;
@@ -1701,7 +1723,10 @@ fn account(ui: &mut Ui, app: &mut App, s: &Snapshot, b: Rect) {
             Err(e) => app.toast.info(&e),
         }
     }
-    if ui.button_ex("bk-vault-exp", rect(x + vb1 + 8.0, vc.y + 62.0, w - vb1 - 8.0, 30.0), "Exportar recuperação…", false, app.bk.vault_has_key) {
+    if ui.button_ex("bk-vault-imp", rect(x + vb1 + 6.0, vc.y + 62.0, vb2, 30.0), "Importar…", false, true) {
+        pick(app, PICK_RECOVERY_FILE);
+    }
+    if ui.button_ex("bk-vault-exp", rect(x + vb1 + vb2 + 12.0, vc.y + 62.0, vb3, 30.0), "Exportar…", false, app.bk.vault_has_key) {
         pick(app, PICK_RECOVERY_DIR);
     }
     ly = vc.bottom() + 8.0;
@@ -1882,23 +1907,23 @@ fn progress(ui: &mut Ui, app: &mut App, s: &Snapshot, r: Rect) {
     } else if !p.running {
         if let Some(sum) = &s.last_summary {
             if sum.files > 0 {
-                line.push(format!("↑ {} enviados", sum.files));
+                line.push(format!("↑ {} {}", sum.files, tr("enviados")));
             }
             if sum.downloaded > 0 {
-                line.push(format!("↓ {} baixados", sum.downloaded));
+                line.push(format!("↓ {} {}", sum.downloaded, tr("baixados")));
             }
             if sum.moved > 0 {
-                line.push(format!("⇄ {} movidos", sum.moved));
+                line.push(format!("⇄ {} {}", sum.moved, tr("movidos")));
             }
             if sum.conflicts > 0 {
-                line.push(format!("{} conflitos", sum.conflicts));
+                line.push(format!("{} {}", sum.conflicts, tr("conflitos")));
             }
             let trashed = sum.trashed_drive + sum.trashed_pc;
             if trashed > 0 {
-                line.push(format!("{} lixeira", trashed));
+                line.push(format!("{} {}", trashed, tr("lixeira")));
             }
             if sum.resumed_bytes > 0 {
-                line.push(format!("{} retomados", size_text(sum.resumed_bytes)));
+                line.push(format!("{} {}", size_text(sum.resumed_bytes), tr("retomados")));
             }
         }
     }

@@ -1285,9 +1285,21 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             };
             let culprit = md.faulting_module.as_deref().map_or_else(String::new, |m| {
                 let desc = minidump::describe_third_party_driver(m).map_or_else(String::new, |d| format!(" [{d}]"));
-                format!(" · módulo provável: `{m}`{desc}")
+                format!(" · módulo no IP da falha: `{m}`{desc}")
             });
             ev.push(format!("Dump `{}` ({}): 0x{:X} ({name}){culprit}.", md.file_name, md.format, md.bugcheck_code));
+            if md.faulting_module.is_none() && !md.third_party_modules.is_empty() {
+                let loaded: Vec<String> = md
+                    .third_party_modules
+                    .iter()
+                    .take(4)
+                    .map(|m| match minidump::describe_third_party_driver(m) {
+                        Some(d) => format!("`{m}` [{d}]"),
+                        None => format!("`{m}`"),
+                    })
+                    .collect();
+                ev.push(format!("  ↳ Drivers de terceiros presentes no dump (não prova culpa direta): {}.", loaded.join(", ")));
+            }
             if let Some(hint) = &md.param_hint {
                 ev.push(format!("  ↳ {hint}"));
             }

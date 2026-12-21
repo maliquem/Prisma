@@ -4,11 +4,13 @@
 //! em que detecta anomalia (ex.: queda de pistas PCIe, throttle de GPU, commit > 92% ou surto de Pool > 250 MB).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-use super::{baseline::LiveDiff, collect, pool};
+use super::{baseline::LiveDiff, pool};
 use crate::sys::nvml;
 
 const RING_CAPACITY: usize = 60;
@@ -16,9 +18,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const TRIGGER_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default, PartialEq)]
-#[allow(dead_code)]
 pub struct SentinelTick {
-    pub timestamp_ms: i64,
     pub pcie_gen: u32,
     pub pcie_width: u32,
     pub pcie_max_width: u32,
@@ -26,7 +26,6 @@ pub struct SentinelTick {
     pub gpu_reasons: u64,
     pub commit_pct: f32,
     pub nonpaged_pool_mb: u32,
-    pub timer_res_100ns: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -40,8 +39,10 @@ pub struct BlackBoxCapture {
 pub fn detect_anomaly(baseline_np_mb: Option<u32>, prev: Option<&SentinelTick>, cur: &SentinelTick) -> Option<String> {
     if cur.pcie_max_width >= 8 && cur.pcie_width > 0 && cur.pcie_width < cur.pcie_max_width {
         return Some(format!(
-            "Largura PCIe da GPU caiu para x{} (máximo x{}).",
-            cur.pcie_width, cur.pcie_max_width
+            "Largura PCIe da GPU caiu para Gen{} x{} (máximo x{}).",
+            cur.pcie_gen.max(1),
+            cur.pcie_width,
+            cur.pcie_max_width
         ));
     }
     // Bits NVML: 0x08 HW slowdown, 0x20 SW thermal, 0x40 HW thermal, 0x80 HW power brake.
@@ -79,119 +80,141 @@ pub fn local_hms() -> String {
     format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
 }
 
+#[derive(Default)]
+struct SentinelShared {
+    ring: VecDeque<SentinelTick>,
+    baseline_np_mb: Option<u32>,
+    pending_trigger: Option<String>,
+}
+
 pub struct AnomalySentinel {
     pub armed: bool,
-    pub ring: VecDeque<SentinelTick>,
-    pub baseline_np_mb: Option<u32>,
-    #[allow(dead_code)]
-    pub last_trigger_reason: Option<String>,
     pub last_capture: Option<BlackBoxCapture>,
-    last_poll: Option<Instant>,
-    last_trigger: Option<Instant>,
-    nvml: Option<nvml::Nvml>,
-    nvml_loaded: bool,
+    shared: Arc<Mutex<SentinelShared>>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Default for AnomalySentinel {
     fn default() -> Self {
         Self {
             armed: false,
-            ring: VecDeque::with_capacity(RING_CAPACITY),
-            baseline_np_mb: None,
-            last_trigger_reason: None,
             last_capture: None,
-            last_poll: None,
-            last_trigger: None,
-            nvml: None,
-            nvml_loaded: false,
+            shared: Arc::new(Mutex::new(SentinelShared {
+                ring: VecDeque::with_capacity(RING_CAPACITY),
+                baseline_np_mb: None,
+                pending_trigger: None,
+            })),
+            stop: None,
+        }
+    }
+}
+
+impl Drop for AnomalySentinel {
+    fn drop(&mut self) {
+        if let Some(s) = self.stop.take() {
+            s.store(true, Ordering::Release);
         }
     }
 }
 
 impl AnomalySentinel {
+    /// Arma ou desarma o Sentinela sem bloquear a thread de UI (NVML e sondagem rodam em segundo plano).
     pub fn set_armed(&mut self, on: bool) {
         if self.armed == on {
             return;
         }
         self.armed = on;
-        if on {
-            self.last_poll = None;
-            self.baseline_np_mb = pool::quick_nonpaged_bytes().map(|b| (b >> 20) as u32);
-            if !self.nvml_loaded {
-                self.nvml = nvml::Nvml::load();
-                self.nvml_loaded = true;
-            }
-        } else {
-            self.nvml = None;
-            self.nvml_loaded = false;
+        if let Some(prev_stop) = self.stop.take() {
+            prev_stop.store(true, Ordering::Release);
         }
+        if !on {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = Some(stop.clone());
+        let shared = self.shared.clone();
+        let _ = std::thread::Builder::new().name("diag-sentinel-bg".into()).spawn(move || {
+            let nvml = nvml::Nvml::load();
+            let mut last_trigger: Option<Instant> = None;
+            if let Ok(mut g) = shared.lock() {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                g.baseline_np_mb = pool::quick_nonpaged_bytes().map(|b| (b >> 20) as u32);
+                g.pending_trigger = None;
+            }
+            while !stop.load(Ordering::Acquire) {
+                let tick = sample_fast_tick(nvml.as_ref());
+                if let Ok(mut g) = shared.lock() {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if g.baseline_np_mb.is_none() && tick.nonpaged_pool_mb > 0 {
+                        g.baseline_np_mb = Some(tick.nonpaged_pool_mb);
+                    }
+                    let prev = g.ring.back().cloned();
+                    if g.ring.len() >= RING_CAPACITY {
+                        g.ring.pop_front();
+                    }
+                    g.ring.push_back(tick.clone());
+                    if let Some(reason) = detect_anomaly(g.baseline_np_mb, prev.as_ref(), &tick) {
+                        let now = Instant::now();
+                        if last_trigger.is_none_or(|lt| now.duration_since(lt) >= TRIGGER_COOLDOWN) {
+                            last_trigger = Some(now);
+                            g.pending_trigger = Some(reason);
+                        }
+                    }
+                }
+                let slept_until = Instant::now() + POLL_INTERVAL;
+                while Instant::now() < slept_until {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
     }
 
-    /// Chamado no `tick` (1 Hz); só amostra a cada 5 s quando armado.
-    /// Devolve `Some(motivo)` quando deve disparar captura automática de `LiveDiff`.
+    /// Chamado no `tick` da UI (1 Hz); apenas consome disparo pendente da thread de fundo (zero I/O/NVML).
     pub fn poll(&mut self) -> Option<String> {
         if !self.armed {
             return None;
         }
-        let now = Instant::now();
-        if let Some(lp) = self.last_poll {
-            if now.duration_since(lp) < POLL_INTERVAL {
-                return None;
-            }
-        }
-        self.last_poll = Some(now);
-
-        let tick = self.sample_fast_tick();
-        if self.baseline_np_mb.is_none() && tick.nonpaged_pool_mb > 0 {
-            self.baseline_np_mb = Some(tick.nonpaged_pool_mb);
-        }
-        let prev = self.ring.back().cloned();
-        if self.ring.len() >= RING_CAPACITY {
-            self.ring.pop_front();
-        }
-        self.ring.push_back(tick.clone());
-
-        let reason = detect_anomaly(self.baseline_np_mb, prev.as_ref(), &tick)?;
-        if let Some(lt) = self.last_trigger {
-            if now.duration_since(lt) < TRIGGER_COOLDOWN {
-                return None;
-            }
-        }
-        self.last_trigger = Some(now);
-        self.last_trigger_reason = Some(reason.clone());
-        Some(reason)
+        self.shared.lock().ok().and_then(|mut g| g.pending_trigger.take())
     }
 
-    pub fn latest(&self) -> Option<&SentinelTick> {
-        self.ring.back()
+    pub fn latest(&self) -> Option<SentinelTick> {
+        self.shared.lock().ok().and_then(|g| g.ring.back().cloned())
     }
 
-    fn sample_fast_tick(&self) -> SentinelTick {
-        let mut ms = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        let commit_pct = if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_ok() && ms.ullTotalPageFile > 0 {
-            let used = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile);
-            (used as f64 * 100.0 / ms.ullTotalPageFile as f64) as f32
-        } else {
-            0.0
-        };
-        let nonpaged_pool_mb = pool::quick_nonpaged_bytes().map_or(0, |b| (b >> 20) as u32);
-        let timer_res_100ns = collect::current_timer_resolution_100ns();
-        let nv = self.nvml.as_ref().map(|n| n.diag_info());
+    pub fn sample_count(&self) -> usize {
+        self.shared.lock().ok().map_or(0, |g| g.ring.len())
+    }
+}
 
-        SentinelTick {
-            timestamp_ms: collect::now_epoch_ms(),
-            pcie_gen: nv.as_ref().map_or(0, |n| n.curr_pcie_gen),
-            pcie_width: nv.as_ref().map_or(0, |n| n.curr_pcie_width),
-            pcie_max_width: nv.as_ref().map_or(0, |n| n.max_pcie_width),
-            gpu_temp: nv.as_ref().map_or(0, |n| n.temp),
-            gpu_reasons: nv.as_ref().map_or(0, |n| n.reasons),
-            commit_pct,
-            nonpaged_pool_mb,
-            timer_res_100ns,
-        }
+fn sample_fast_tick(nvml: Option<&nvml::Nvml>) -> SentinelTick {
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    let commit_pct = if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_ok() && ms.ullTotalPageFile > 0 {
+        let used = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile);
+        (used as f64 * 100.0 / ms.ullTotalPageFile as f64) as f32
+    } else {
+        0.0
+    };
+    let nonpaged_pool_mb = pool::quick_nonpaged_bytes().map_or(0, |b| (b >> 20) as u32);
+    let nv = nvml.map(|n| n.diag_info());
+
+    SentinelTick {
+        pcie_gen: nv.as_ref().map_or(0, |n| n.curr_pcie_gen),
+        pcie_width: nv.as_ref().map_or(0, |n| n.curr_pcie_width),
+        pcie_max_width: nv.as_ref().map_or(0, |n| n.max_pcie_width),
+        gpu_temp: nv.as_ref().map_or(0, |n| n.temp),
+        gpu_reasons: nv.as_ref().map_or(0, |n| n.reasons),
+        commit_pct,
+        nonpaged_pool_mb,
     }
 }
 

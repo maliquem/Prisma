@@ -198,14 +198,15 @@ fn probe_dns_udp(label: &str, ip: Ipv4Addr, attempts: usize) -> EndpointProbe {
 
 /// Resolve o gateway IPv4 da rota ativa real via `GetBestRoute(1.1.1.1)` (ignora adaptadores desconectados/virtuais).
 fn discover_default_gateway() -> Option<Ipv4Addr> {
-    // MIB_IPFORWARDROW: 14 DWORDs (56 bytes); dwForwardNextHop fica em bytes 12..16 (ordem de rede).
-    let mut row = [0u8; 64];
+    // MIB_IPFORWARDROW: 14 DWORDs (56 bytes, alinhamento 4); dwForwardNextHop fica no índice 3 (bytes 12..16).
+    let mut row = [0u32; 16];
     let dest = u32::from_ne_bytes([1, 1, 1, 1]);
-    let st = unsafe { GetBestRoute(dest, 0, row.as_mut_ptr()) };
+    let st = unsafe { GetBestRoute(dest, 0, row.as_mut_ptr() as *mut u8) };
     if st != 0 {
         return None;
     }
-    let gw = Ipv4Addr::new(row[12], row[13], row[14], row[15]);
+    let gw_bytes = row[3].to_ne_bytes();
+    let gw = Ipv4Addr::new(gw_bytes[0], gw_bytes[1], gw_bytes[2], gw_bytes[3]);
     if gw.is_unspecified() || gw.is_loopback() {
         None
     } else {
@@ -226,7 +227,8 @@ fn probe_icmp(label: &str, ip: Ipv4Addr, attempts: usize) -> EndpointProbe {
     }
     let dest = u32::from_ne_bytes(ip.octets());
     let payload = b"PRISMA-PING-0123";
-    let mut reply = [0u8; 256];
+    // Alinhamento de 8 bytes para PICMP_ECHO_REPLY (256 bytes totais).
+    let mut reply = [0u64; 32];
     let mut rtts = Vec::with_capacity(attempts);
     let mut ok = 0usize;
 
@@ -239,13 +241,14 @@ fn probe_icmp(label: &str, ip: Ipv4Addr, attempts: usize) -> EndpointProbe {
                 payload.as_ptr(),
                 payload.len() as u16,
                 std::ptr::null(),
-                reply.as_mut_ptr(),
-                reply.len() as u32,
+                reply.as_mut_ptr() as *mut u8,
+                std::mem::size_of_val(&reply) as u32,
                 350,
             )
         };
         if n > 0 {
-            let status = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+            let reply_bytes = unsafe { std::slice::from_raw_parts(reply.as_ptr() as *const u8, std::mem::size_of_val(&reply)) };
+            let status = u32::from_le_bytes([reply_bytes[4], reply_bytes[5], reply_bytes[6], reply_bytes[7]]);
             if status == 0 {
                 // Usa precisão sub-ms de Instant para captar jitter real em LAN/Wi-Fi.
                 let rtt_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -273,10 +276,14 @@ fn probe_icmp(label: &str, ip: Ipv4Addr, attempts: usize) -> EndpointProbe {
 }
 
 fn probe_system_resolver_ms() -> Option<f32> {
-    let t0 = Instant::now();
-    let ok = ("one.one.one.one", 443).to_socket_addrs().is_ok()
-        || ("dns.google", 443).to_socket_addrs().is_ok();
-    ok.then(|| t0.elapsed().as_secs_f32() * 1000.0)
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<f32>>(1);
+    let _ = std::thread::Builder::new().name("diag-dns-probe".into()).spawn(move || {
+        let t0 = Instant::now();
+        let ok = ("one.one.one.one", 443).to_socket_addrs().is_ok()
+            || ("dns.google", 443).to_socket_addrs().is_ok();
+        let _ = tx.send(ok.then(|| t0.elapsed().as_secs_f32() * 1000.0));
+    });
+    rx.recv_timeout(Duration::from_millis(1500)).ok().flatten()
 }
 
 /// Classifica a causa mais provável de latência/jitter na rede (função pura para testes).

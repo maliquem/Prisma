@@ -8,13 +8,16 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prisma_eq::{
-    DeviceSlot, Profile, SHARED_STATE_NAME, SHARED_STATE_SIZE, STATE_HEADER_LEN, StateSnapshot, StreamOverride, StreamSlot, StreamTable, guid_hash,
+    DeviceSlot, Profile, SHARED_STATE_FILE, SHARED_STATE_SIZE, STATE_HEADER_LEN, StateSnapshot, StreamOverride, StreamSlot, StreamTable, guid_hash,
     peek_generation,
 };
 
@@ -26,23 +29,6 @@ pub fn dir() -> PathBuf {
 /// GUID do aparelho como o APO usa: `{0.0.0.00000000}.{GUID}` → `guid`.
 pub fn guid_of(endpoint: &str) -> String {
     endpoint.rsplit_once('.').map_or("", |(_, g)| g).trim_matches(['{', '}']).to_ascii_lowercase()
-}
-
-/// Flag de diagnóstico do APO (`C:\ProgramData\Prisma\eq\diag.flag`): ativa/desativa log em disco.
-pub fn diag_flag_enabled() -> bool {
-    dir().join("diag.flag").exists()
-}
-
-pub fn set_diag_flag(enabled: bool) -> Result<(), String> {
-    let p = dir().join("diag.flag");
-    if enabled {
-        std::fs::create_dir_all(dir()).map_err(|e| format!("pasta {}: {e}", dir().display()))?;
-        std::fs::write(&p, b"1").map_err(|e| format!("não criei diag.flag: {e}"))
-    } else if p.exists() {
-        std::fs::remove_file(&p).map_err(|e| format!("não apaguei diag.flag: {e}"))
-    } else {
-        Ok(())
-    }
 }
 
 /// Nomes dos perfis guardados para o aparelho, em ordem.
@@ -92,13 +78,17 @@ impl Drop for ShmemWriter {
 }
 
 impl ShmemWriter {
-    fn open_or_create() -> Option<Self> {
-        use windows::core::HSTRING;
-        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    /// Mapeamento apoiado em arquivo (`<base>\estado.shm`) compartilhável entre Sessão 1 e Sessão 0.
+    fn open_or_create(base: &Path) -> Option<Self> {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE};
+        let path = base.join(SHARED_STATE_FILE);
+        let file = OpenOptions::new().read(true).write(true).create(true).share_mode(7).open(&path).ok()?;
+        if file.metadata().ok().is_none_or(|m| m.len() < SHARED_STATE_SIZE as u64) {
+            file.set_len(SHARED_STATE_SIZE as u64).ok()?;
+        }
         unsafe {
-            let name = HSTRING::from(SHARED_STATE_NAME);
-            let handle = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, SHARED_STATE_SIZE as u32, &name).ok()?;
+            let handle = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READWRITE, 0, SHARED_STATE_SIZE as u32, None).ok()?;
             let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, SHARED_STATE_SIZE);
             if view.Value.is_null() {
                 let _ = CloseHandle(handle);
@@ -108,16 +98,22 @@ impl ShmemWriter {
         }
     }
 
+    /// Seqlock par/ímpar: publica geração ímpar antes de mutar e geração par ao concluir.
     fn write_snapshot(&mut self, bytes: &[u8], generation: u64) {
         if bytes.len() < STATE_HEADER_LEN || bytes.len() > SHARED_STATE_SIZE {
             return;
         }
+        let even_gen = if generation == 0 { 2 } else { (generation + 1) & !1 };
         unsafe {
-            // Grava payload e resto do cabeçalho antes de publicar `generation` com Release.
+            let seq = &*(self.ptr.add(8) as *const AtomicU64);
+            let prev = seq.load(Ordering::Relaxed);
+            let writing = (prev & !1).wrapping_add(1);
+            seq.store(writing, Ordering::Release);
+            std::sync::atomic::fence(Ordering::Release);
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, 8);
             std::ptr::copy_nonoverlapping(bytes.as_ptr().add(16), self.ptr.add(16), bytes.len() - 16);
             std::sync::atomic::fence(Ordering::Release);
-            (*(self.ptr.add(8) as *const AtomicU64)).store(generation, Ordering::Release);
+            seq.store(even_gen, Ordering::Release);
         }
     }
 }
@@ -131,9 +127,11 @@ fn next_generation(base: &Path) -> u64 {
             .ok()
             .and_then(|b| peek_generation(&b).map(|(g, _)| g))
             .unwrap_or(0);
-        let _ = BINARY_GEN.compare_exchange(0, on_disk, Ordering::AcqRel, Ordering::Relaxed);
+        let aligned = (on_disk + 1) & !1;
+        let _ = BINARY_GEN.compare_exchange(0, aligned, Ordering::AcqRel, Ordering::Relaxed);
     }
-    BINARY_GEN.fetch_add(1, Ordering::AcqRel) + 1
+    // Sempre devolve geração par não nula (2, 4, 6...) para o seqlock em `estado.shm`.
+    (BINARY_GEN.fetch_add(2, Ordering::AcqRel) + 2) & !1
 }
 
 /// Reconstrói e grava `estado.bin` atomicamente a partir dos arquivos do diretório `base` +
@@ -186,7 +184,7 @@ pub fn publish_binary_in(base: &Path, overrides: &[StreamOverride]) -> Result<u6
     if base == dir() {
         if let Ok(mut w) = SHMEM_WRITER.lock() {
             if w.is_none() {
-                *w = ShmemWriter::open_or_create();
+                *w = ShmemWriter::open_or_create(base);
             }
             if let Some(writer) = w.as_mut() {
                 writer.write_snapshot(&bytes, generation);

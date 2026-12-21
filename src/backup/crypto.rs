@@ -256,10 +256,38 @@ pub fn encrypt_stream(reader: &mut dyn Read, writer: &mut dyn Write, master_key:
     Ok(written)
 }
 
-/// Descriptografa `reader` para `writer`, validando integridade, ordem e ausência de truncamento/lixo final.
-pub fn decrypt_stream(reader: &mut dyn Read, writer: &mut dyn Write, master_key: &[u8; 32]) -> Result<u64, String> {
-    let mut hdr = [0u8; HEADER_LEN];
-    reader.read_exact(&mut hdr).map_err(|_| "cabeçalho E2EE ausente ou truncado".to_string())?;
+/// Calcula o tamanho exato em texto plano a partir do tamanho cifrado `PRISMAE1` e `chunk_size`.
+pub fn plain_size_from_cipher_size(cipher_size: u64, chunk_size: usize) -> Option<u64> {
+    let overhead = (FRAME_HDR_LEN + TAG_LEN) as u64;
+    let min_len = HEADER_LEN as u64 + overhead;
+    if cipher_size < min_len || !(64..=DEFAULT_CHUNK_SIZE).contains(&chunk_size) {
+        return None;
+    }
+    let body = cipher_size - HEADER_LEN as u64;
+    let frame_max = chunk_size as u64 + overhead;
+    let full_chunks = body / frame_max;
+    let rem = body % frame_max;
+    if rem == 0 {
+        Some(full_chunks.checked_mul(chunk_size as u64)?)
+    } else if rem >= overhead {
+        full_chunks.checked_mul(chunk_size as u64)?.checked_add(rem - overhead)
+    } else {
+        None
+    }
+}
+
+/// Cabeçalho `PRISMAE1` decodificado (40 bytes) para acesso aleatório/streaming por bloco de 4 MiB.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamHeader {
+    pub chunk_size: usize,
+    pub salt: [u8; 16],
+    pub base_nonce: [u8; 12],
+}
+
+pub fn parse_header(hdr: &[u8]) -> Result<StreamHeader, String> {
+    if hdr.len() < HEADER_LEN {
+        return Err("cabeçalho E2EE ausente ou truncado".into());
+    }
     if hdr[..8] != MAGIC {
         return Err("arquivo não está no formato E2EE PRISMAE1".into());
     }
@@ -271,9 +299,77 @@ pub fn decrypt_stream(reader: &mut dyn Read, writer: &mut dyn Write, master_key:
     salt.copy_from_slice(&hdr[12..28]);
     let mut base_nonce = [0u8; 12];
     base_nonce.copy_from_slice(&hdr[28..40]);
+    Ok(StreamHeader { chunk_size, salt, base_nonce })
+}
+
+/// Descriptografador em RAM por bloco (usado pela hidratação streaming `cfapi` sem gravar plaintext no disco).
+pub struct ChunkDecryptor {
+    _alg: AlgHandle,
+    key: KeyHandle,
+    pub chunk_size: usize,
+    base_nonce: [u8; 12],
+}
+
+impl ChunkDecryptor {
+    pub fn new(hdr: &StreamHeader, master_key: &[u8; 32]) -> Result<Self, String> {
+        let alg = open_aes_gcm()?;
+        let file_key = derive_file_key(master_key, &hdr.salt)?;
+        let key = import_aes_key(&alg, &file_key)?;
+        Ok(Self { _alg: alg, key, chunk_size: hdr.chunk_size, base_nonce: hdr.base_nonce })
+    }
+
+    /// Offset em bytes no arquivo cifrado onde começa o quadro `chunk_idx`.
+    pub fn frame_wire_offset(&self, chunk_idx: u64) -> u64 {
+        let frame_max = (self.chunk_size + FRAME_HDR_LEN + TAG_LEN) as u64;
+        (HEADER_LEN as u64).saturating_add(chunk_idx.saturating_mul(frame_max))
+    }
+
+    /// Tamanho máximo em bytes de um quadro na rede (cabeçalho + ciphertext + tag GCM).
+    pub fn max_frame_wire_len(&self) -> usize {
+        self.chunk_size + FRAME_HDR_LEN + TAG_LEN
+    }
+
+    /// Autentica e descriptografa o quadro `chunk_idx` em `out` (reutilizando a capacidade). Devolve `true` se for o bloco final.
+    pub fn decrypt_frame(&self, chunk_idx: u64, frame: &[u8], out: &mut Vec<u8>) -> Result<bool, String> {
+        if frame.len() < FRAME_HDR_LEN + TAG_LEN {
+            return Err("quadro E2EE truncado".into());
+        }
+        let plain_len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        let flags = frame[4];
+        if plain_len > self.chunk_size || (flags != FLAG_MIDDLE && flags != FLAG_FINAL) {
+            return Err("quadro E2EE corrompido".into());
+        }
+        if flags == FLAG_MIDDLE && plain_len != self.chunk_size {
+            return Err("bloco intermediário E2EE incompleto".into());
+        }
+        let need = FRAME_HDR_LEN + plain_len + TAG_LEN;
+        if frame.len() < need {
+            return Err("bloco cifrado ou tag GCM truncada".into());
+        }
+        if flags == FLAG_FINAL && frame.len() != need {
+            return Err("dados extras após o fim do fluxo E2EE".into());
+        }
+        let cipher = &frame[FRAME_HDR_LEN..FRAME_HDR_LEN + plain_len];
+        let mut tag = [0u8; TAG_LEN];
+        tag.copy_from_slice(&frame[FRAME_HDR_LEN + plain_len..need]);
+        out.resize(plain_len, 0);
+        let mut nonce = chunk_nonce(&self.base_nonce, chunk_idx);
+        let mut aad = chunk_aad(chunk_idx, flags, plain_len as u32);
+        gcm_decrypt_chunk(&self.key, &mut nonce, &mut aad, cipher, &mut tag, out)?;
+        Ok(flags == FLAG_FINAL)
+    }
+}
+
+/// Descriptografa `reader` para `writer`, validando integridade, ordem e ausência de truncamento/lixo final.
+pub fn decrypt_stream(reader: &mut dyn Read, writer: &mut dyn Write, master_key: &[u8; 32]) -> Result<u64, String> {
+    let mut hdr_bytes = [0u8; HEADER_LEN];
+    reader.read_exact(&mut hdr_bytes).map_err(|_| "cabeçalho E2EE ausente ou truncado".to_string())?;
+    let hdr = parse_header(&hdr_bytes)?;
+    let chunk_size = hdr.chunk_size;
+    let base_nonce = hdr.base_nonce;
 
     let alg = open_aes_gcm()?;
-    let file_key = derive_file_key(master_key, &salt)?;
+    let file_key = derive_file_key(master_key, &hdr.salt)?;
     let key = import_aes_key(&alg, &file_key)?;
 
     let mut cipher = vec![0u8; chunk_size];
@@ -531,5 +627,33 @@ mod tests {
         assert_eq!(parse_recovery_key(&txt).unwrap(), k1);
         let tampered = txt.replace("check=", "check=0");
         assert!(parse_recovery_key(&tampered).is_err());
+    }
+
+    #[test]
+    fn plain_size_inverse_and_random_access_chunk_decrypt() {
+        let key = [0x7Au8; 32];
+        let cs = 128usize;
+        for &plain_len in &[0usize, 1, 63, 127, 128, 129, 255, 256, 257, 400] {
+            let src: Vec<u8> = (0..plain_len).map(|i| (i * 19 + 7) as u8).collect();
+            let mut enc = Vec::new();
+            let written = encrypt_stream(&mut Cursor::new(&src), &mut enc, &key, cs).unwrap();
+            assert_eq!(plain_size_from_cipher_size(written, cs), Some(plain_len as u64), "plain_len={plain_len}");
+
+            let hdr = parse_header(&enc[..HEADER_LEN]).unwrap();
+            let dec = ChunkDecryptor::new(&hdr, &key).unwrap();
+            let mut out = Vec::new();
+            let total_chunks = if plain_len == 0 { 1 } else { plain_len.div_ceil(cs) };
+            // Descriptografa do último bloco ao primeiro (acesso aleatório fora de ordem).
+            for idx in (0..total_chunks as u64).rev() {
+                let off = dec.frame_wire_offset(idx) as usize;
+                let end = (off + dec.max_frame_wire_len()).min(enc.len());
+                let is_final = dec.decrypt_frame(idx, &enc[off..end], &mut out).unwrap();
+                assert_eq!(is_final, idx + 1 == total_chunks as u64);
+                let lo = idx as usize * cs;
+                let hi = (lo + cs).min(plain_len);
+                assert_eq!(out, &src[lo..hi]);
+            }
+        }
+        assert_eq!(plain_size_from_cipher_size(HEADER_LEN as u64 + 10, cs), None);
     }
 }

@@ -474,7 +474,7 @@ pub fn set_default(id: &str) -> bool {
     };
     if ok {
         RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
-        DEVICES_SEQ.fetch_add(1, Ordering::Relaxed);
+        invalidate_device_cache();
     }
     ok
 }
@@ -490,25 +490,25 @@ impl IAgileObject_Impl for DefaultOutputClient_Impl {}
 
 impl IMMNotificationClient_Impl for DefaultOutputClient_Impl {
     fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> Result<()> {
-        DEVICES_SEQ.fetch_add(1, Ordering::Relaxed);
+        invalidate_device_cache();
         RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> Result<()> {
-        DEVICES_SEQ.fetch_add(1, Ordering::Relaxed);
+        invalidate_device_cache();
         RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> Result<()> {
-        DEVICES_SEQ.fetch_add(1, Ordering::Relaxed);
+        invalidate_device_cache();
         RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _pwstrdefaultdeviceid: &PCWSTR) -> Result<()> {
-        DEVICES_SEQ.fetch_add(1, Ordering::Relaxed);
+        invalidate_device_cache();
         if flow == eRender && role == eConsole {
             RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
             let hub = WATCH_HUB.load(Ordering::Relaxed);
@@ -1351,10 +1351,31 @@ pub fn measure_mic_chirp_ms(render_id: &str, capture_id: &str) -> Result<ChirpRe
         let rclient: IAudioClient = rdev.Activate(CLSCTX_ALL, None)?;
         let rmix = rclient.GetMixFormat()?;
         let rate = (*rmix).nSamplesPerSec.max(44_100);
-        let rch = (*rmix).nChannels.max(1) as usize;
-        let r_init = rclient.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, rmix, None);
         CoTaskMemFree(Some(rmix as *const _));
-        r_init?;
+        // Saída explícita em float32 estéreo (AUTOCONVERTPCM) para garantir segurança do ponteiro `*mut f32`.
+        let rch = 2usize;
+        let rfmt = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: rch as u16,
+                nSamplesPerSec: rate,
+                nAvgBytesPerSec: rate * (rch as u32) * 4,
+                nBlockAlign: (rch as u16) * 4,
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+            dwChannelMask: 0x3,
+            SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+        rclient.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            2_000_000,
+            0,
+            &rfmt.Format,
+            None,
+        )?;
         let rbuf_size = rclient.GetBufferSize()? as usize;
         let render: IAudioRenderClient = rclient.GetService()?;
 
@@ -1394,7 +1415,7 @@ pub fn measure_mic_chirp_ms(render_id: &str, capture_id: &str) -> Result<ChirpRe
         let mut recorded: Vec<f32> = Vec::with_capacity(total_render_frames + rate as usize / 2);
 
         // Preenche buffer inicial de silêncio e dispara captura + saída juntos.
-        let mut write_render = |written: &mut usize| -> Result<()> {
+        let write_render = |written: &mut usize| -> Result<()> {
             let pad = rclient.GetCurrentPadding()? as usize;
             let free = rbuf_size.saturating_sub(pad);
             let take = free.min(total_render_frames.saturating_sub(*written));
@@ -1517,6 +1538,7 @@ pub fn detect_loopback_glitches(device_id: &str, secs: f32) -> Result<GlitchRepo
         let mut discontinuities = 0u32;
         let mut silent_packets = 0u32;
         let mut prev_qpc_hns: Option<u64> = None;
+        let mut prev_frames: u32 = 0;
         let mut jitters_ms: Vec<f64> = Vec::new();
         let mut intervals_ms: Vec<f64> = Vec::new();
 
@@ -1534,23 +1556,32 @@ pub fn detect_loopback_glitches(device_id: &str, secs: f32) -> Result<GlitchRepo
                             break;
                         }
                         packets += 1;
-                        if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 {
+                        let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+                        let is_disc = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0;
+                        if is_silent {
                             silent_packets += 1;
                         }
                         // O primeiro pacote logo após Start() costuma sinalizar descontinuidade inicial.
-                        if packets > 1 && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0 {
+                        if packets > 1 && is_disc {
                             discontinuities += 1;
                         }
-                        if qpc_hns > 0 {
+                        if is_silent || is_disc {
+                            prev_qpc_hns = None;
+                            prev_frames = 0;
+                        } else if qpc_hns > 0 {
                             if let Some(prev) = prev_qpc_hns {
-                                if qpc_hns > prev {
+                                if qpc_hns > prev && prev_frames > 0 {
                                     let dt_ms = (qpc_hns - prev) as f64 / 10_000.0;
-                                    let expected_ms = frames as f64 * 1000.0 / rate as f64;
-                                    intervals_ms.push(dt_ms);
-                                    jitters_ms.push((dt_ms - expected_ms).abs());
+                                    // Pausas de ociosidade do loopback (>250 ms sem descontinuidade) não são jitter.
+                                    if dt_ms <= 250.0 {
+                                        let expected_ms = prev_frames as f64 * 1000.0 / rate as f64;
+                                        intervals_ms.push(dt_ms);
+                                        jitters_ms.push((dt_ms - expected_ms).abs());
+                                    }
                                 }
                             }
                             prev_qpc_hns = Some(qpc_hns);
+                            prev_frames = frames;
                         }
                         let _ = capture.ReleaseBuffer(frames);
                     }
@@ -1597,12 +1628,14 @@ pub fn detect_loopback_glitches(device_id: &str, secs: f32) -> Result<GlitchRepo
 // Modo Baixa Latência (IAudioClient3 período mínimo compartilhado, sem administrador e reversível)
 
 struct KeeperState {
+    token: u64,
     stop: Arc<AtomicBool>,
     device_id: String,
     period_ms: f64,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+static KEEPER_TOKEN: AtomicU64 = AtomicU64::new(1);
 static LOW_LATENCY_KEEPER: Mutex<Option<KeeperState>> = Mutex::new(None);
 
 /// Estado atual do mantenedor de período mínimo (`Some((device_id, period_ms))`).
@@ -1617,6 +1650,7 @@ pub fn set_low_latency_keeper(device_id: Option<String>) -> Result<Option<(f64, 
     if let Ok(mut guard) = LOW_LATENCY_KEEPER.lock() {
         if let Some(mut old) = guard.take() {
             old.stop.store(true, Ordering::Release);
+            drop(guard);
             if let Some(h) = old.handle.take() {
                 let _ = h.join();
             }
@@ -1634,43 +1668,91 @@ pub fn set_low_latency_keeper(device_id: Option<String>) -> Result<Option<(f64, 
     let min_frames = rep.shared_min_frames;
     let min_ms = rep.shared_min_ms;
     let def_ms = rep.shared_default_ms;
+    let token = KEEPER_TOKEN.fetch_add(1, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
+    let exited_bg = exited.clone();
     let dev_bg = dev_id.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
 
     let handle = std::thread::Builder::new()
         .name("audio-lowlat".into())
         .spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _ = run_low_latency_keeper(&dev_bg, min_frames, &stop_bg);
+            let _ = run_low_latency_keeper(&dev_bg, min_frames, &stop_bg, tx);
             CoUninitialize();
+            exited_bg.store(true, Ordering::Release);
+            if let Ok(mut guard) = LOW_LATENCY_KEEPER.lock() {
+                if guard.as_ref().is_some_and(|k| k.token == token) {
+                    *guard = None;
+                }
+            }
         })
-        .ok();
+        .map_err(|_| Error::from(E_FAIL))?;
 
-    if let Ok(mut guard) = LOW_LATENCY_KEEPER.lock() {
-        *guard = Some(KeeperState { stop, device_id: dev_id, period_ms: min_ms, handle });
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(())) => {
+            let mut already_exited = false;
+            if let Ok(mut guard) = LOW_LATENCY_KEEPER.lock() {
+                if exited.load(Ordering::Acquire) {
+                    already_exited = true;
+                } else {
+                    *guard = Some(KeeperState { token, stop, device_id: dev_id, period_ms: min_ms, handle: Some(handle) });
+                    return Ok(Some((min_ms, def_ms)));
+                }
+            }
+            if already_exited {
+                let _ = handle.join();
+                return Err(Error::from(E_FAIL));
+            }
+            let _ = handle.join();
+            Err(Error::from(E_FAIL))
+        }
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::Release);
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Release);
+            let _ = handle.join();
+            Err(Error::from(E_FAIL))
+        }
     }
-    Ok(Some((min_ms, def_ms)))
 }
 
-unsafe fn run_low_latency_keeper(device_id: &str, min_frames: u32, stop: &AtomicBool) -> Result<()> {
-    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let dev = if device_id.is_empty() {
-        en.GetDefaultAudioEndpoint(eRender, eConsole)?
-    } else {
-        en.GetDevice(&HSTRING::from(device_id))?
+unsafe fn run_low_latency_keeper(device_id: &str, min_frames: u32, stop: &AtomicBool, ready: std::sync::mpsc::SyncSender<Result<()>>) -> Result<()> {
+    let init_res: Result<(IAudioClient3, IAudioRenderClient, u32, u32)> = (|| {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let dev = if device_id.is_empty() {
+            en.GetDefaultAudioEndpoint(eRender, eConsole)?
+        } else {
+            en.GetDevice(&HSTRING::from(device_id))?
+        };
+        let c3: IAudioClient3 = dev.Activate(CLSCTX_ALL, None)?;
+        let mix = c3.GetMixFormat()?;
+        let rate = (*mix).nSamplesPerSec.max(44_100);
+        let init = c3.InitializeSharedAudioStream(0, min_frames, mix, None);
+        CoTaskMemFree(Some(mix as *const _));
+        init?;
+        let buf_size = c3.GetBufferSize()?;
+        let render: IAudioRenderClient = c3.GetService()?;
+        let _ = render.GetBuffer(buf_size)?;
+        render.ReleaseBuffer(buf_size, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+        c3.Start()?;
+        Ok((c3, render, buf_size, rate))
+    })();
+    let (c3, render, buf_size, rate) = match init_res {
+        Ok(v) => {
+            let _ = ready.send(Ok(()));
+            v
+        }
+        Err(e) => {
+            let _ = ready.send(Err(e.clone()));
+            return Err(e);
+        }
     };
-    let c3: IAudioClient3 = dev.Activate(CLSCTX_ALL, None)?;
-    let mix = c3.GetMixFormat()?;
-    let rate = (*mix).nSamplesPerSec.max(44_100);
-    let init = c3.InitializeSharedAudioStream(0, min_frames, mix, None);
-    CoTaskMemFree(Some(mix as *const _));
-    init?;
-    let buf_size = c3.GetBufferSize()?;
-    let render: IAudioRenderClient = c3.GetService()?;
-    let _ = render.GetBuffer(buf_size)?;
-    render.ReleaseBuffer(buf_size, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
-    c3.Start()?;
     let sleep_ms = ((min_frames as f64 * 500.0 / rate as f64).round() as u64).clamp(1, 5);
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(sleep_ms));

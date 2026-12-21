@@ -543,7 +543,8 @@ fn selected_ai_available(st: &State, custom_cmd: &str) -> bool {
         ai::resolve_cli(CliKind::Custom, custom_cmd).is_some()
     } else {
         st.ai_detected
-            .get(st.ai_cli_idx)
+            .iter()
+            .find(|d| d.kind == kind)
             .map(|d| d.available)
             .unwrap_or_else(|| ai::resolve_cli(kind, custom_cmd).is_some())
     }
@@ -1110,7 +1111,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let status_txt = if let Some(cap) = &app.diag.sentinel.last_capture {
                 format!("Caixa-Preta {} · {}", cap.captured_hms, cap.trigger_reason)
             } else if let Some(tk) = app.diag.sentinel.latest() {
-                format!("{} amostras · Commit {:.0}% · Pool {} MB", app.diag.sentinel.ring.len(), tk.commit_pct, tk.nonpaged_pool_mb)
+                format!("{} amostras · Commit {:.0}% · Pool {} MB", app.diag.sentinel.sample_count(), tk.commit_pct, tk.nonpaged_pool_mb)
             } else {
                 "Vigiando (5 s)…".into()
             };
@@ -2104,13 +2105,13 @@ fn draw_ai_mode(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let cli_opts: Vec<String> = ai::ALL_CLI_KINDS
         .iter()
-        .enumerate()
-        .map(|(i, k)| {
-            let base = crate::i18n::tr(k.display_name());
+        .map(|k| {
+            let det = app.diag.ai_detected.iter().find(|d| d.kind == *k);
+            let base = crate::i18n::tr(det.map_or_else(|| k.display_name(), |d| d.display_name.as_str()));
             if *k == CliKind::Custom {
                 base.into_owned()
             } else {
-                let avail = app.diag.ai_detected.get(i).map(|d| d.available).unwrap_or(false);
+                let avail = det.map(|d| d.available).unwrap_or(false);
                 let tag = if avail { crate::i18n::tr("instalado") } else { crate::i18n::tr("não encontrado") };
                 format!("{base} — {tag}")
             }

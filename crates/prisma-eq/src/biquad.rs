@@ -41,9 +41,10 @@ pub struct Biquad {
 impl Biquad {
     pub fn new(kind: Kind, freq: f64, gain_db: f64, q: f64, rate: f64) -> Self {
         let rate = if rate > 0.0 && rate.is_finite() { rate } else { 48_000.0 };
-        // Frequência acima de Nyquist vira instável: segura um pouco abaixo.
-        let freq = freq.clamp(1.0, rate * 0.49);
-        let q = if q > 0.0 && q.is_finite() { q } else { std::f64::consts::FRAC_1_SQRT_2 };
+        // Frequência acima de Nyquist vira instável: segura um pouco abaixo; NaN/Inf cai no padrão.
+        let freq = if freq.is_finite() { freq.clamp(1.0, rate * 0.49) } else { 1000.0 };
+        let q = if q > 0.0 && q.is_finite() { q.clamp(0.05, 50.0) } else { std::f64::consts::FRAC_1_SQRT_2 };
+        let gain_db = if gain_db.is_finite() { gain_db.clamp(-60.0, 60.0) } else { 0.0 };
         let a = 10f64.powf(gain_db / 40.0);
         let w = 2.0 * PI * freq / rate;
         let (sin, cos) = w.sin_cos();
@@ -91,7 +92,14 @@ impl Biquad {
                 (b0, b1, 0.0, a0, a1, 0.0)
             }
         };
-        Biquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, s1: 0.0, s2: 0.0 }
+        if !a0.is_finite() || a0 == 0.0 {
+            return Biquad { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, s1: 0.0, s2: 0.0 };
+        }
+        let (nb0, nb1, nb2, na1, na2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+        if !(nb0.is_finite() && nb1.is_finite() && nb2.is_finite() && na1.is_finite() && na2.is_finite()) {
+            return Biquad { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, s1: 0.0, s2: 0.0 };
+        }
+        Biquad { b0: nb0, b1: nb1, b2: nb2, a1: na1, a2: na2, s1: 0.0, s2: 0.0 }
     }
 
     #[inline(always)]

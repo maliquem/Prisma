@@ -169,8 +169,10 @@ impl BassMgmt {
         for (i, sample) in frame.iter_mut().enumerate() {
             if let (Some(hp), Some(lp)) = (&mut self.sat_hp[i], &mut self.sat_lp[i]) {
                 let x = *sample as f64;
-                let hi = hp[1].run(hp[0].run(x));
-                let lo = lp[1].run(lp[0].run(x));
+                let hi = hp[0].run(x);
+                let hi = hp[1].run(hi);
+                let lo = lp[0].run(x);
+                let lo = lp[1].run(lo);
                 *sample = hi as f32;
                 sub_sum += lo;
             }
@@ -440,6 +442,9 @@ impl Chain {
         self.tail_left = self.tail_left.saturating_sub(frames);
         if self.tail_left == 0 {
             for ch in &mut self.channels {
+                for f in &mut ch.filters {
+                    f.reset();
+                }
                 ch.delay.reset();
             }
             if let Some(cf) = &mut self.crossfeed {

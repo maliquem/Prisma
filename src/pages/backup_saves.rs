@@ -660,9 +660,7 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
             Err(TryRecvError::Disconnected) => {
                 d.diff_rx = None;
             }
-            Err(TryRecvError::Empty) => {
-                ui.s.needs_redraw = true;
-            }
+            Err(TryRecvError::Empty) => {}
         }
     }
     let show_diff = !d.slot.is_empty() && d.diff_slot == d.slot && (d.diff_rx.is_some() || d.diff_res.is_some());
@@ -768,14 +766,18 @@ fn slots(ui: &mut Ui, app: &mut App, game: &SaveGame, row: &Row, busy: Option<Ki
             match res {
                 Ok(df) => {
                     let mut txt = format!(
-                        "+{} novos · ~{} modificados · -{} removidos · {} iguais",
+                        "+{} {} · ~{} {} · -{} {} · {} {}",
                         df.added.len(),
+                        tr("novos"),
                         df.modified.len(),
+                        tr("modificados"),
                         df.removed.len(),
-                        df.unchanged
+                        tr("removidos"),
+                        df.unchanged,
+                        tr("iguais")
                     );
                     if df.registry_keys > 0 {
-                        txt.push_str(&format!(" · {} chave(s) HKCU", df.registry_keys));
+                        txt.push_str(&format!(" · {} {}", df.registry_keys, tr("chave(s) HKCU")));
                     }
                     let col = if df.added.is_empty() && df.modified.is_empty() && df.removed.is_empty() { OK } else { ACCENT };
                     ui.banner(dr, "", &txt, col);

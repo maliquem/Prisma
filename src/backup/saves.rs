@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::gdrive::rfc3339;
 use crate::sys::{u16_at, u32_at};
 use super::index::{hex, shared_hash_cache};
-use super::provider::{Ctl, Provider, Remote, Source, Up};
+use super::provider::{Ctl, Provider, Remote, Up};
 
 pub const DEFAULT_KEEP: u32 = 10;
 const PC_DIR: &str = "Jogos de PC";
@@ -294,15 +294,13 @@ fn spot(portable: &str, g: &SaveGame) -> Option<Spot> {
 
 /// Bloqueia chaves críticas do Windows, inicialização automática, políticas e classes.
 const HKCU_DENY_PREFIXES: &[&str] = &[
-    "software\\microsoft\\windows\\currentversion\\run",
-    "software\\microsoft\\windows\\currentversion\\policies",
-    "software\\microsoft\\windows\\currentversion\\explorer",
+    "software\\microsoft\\windows",
     "software\\microsoft\\windows nt",
     "software\\microsoft\\command processor",
     "software\\policies",
     "software\\classes",
-    "software\\wow6432node\\microsoft\\windows\\currentversion\\run",
-    "software\\wow6432node\\microsoft\\windows\\currentversion\\policies",
+    "software\\wow6432node\\microsoft\\windows",
+    "software\\wow6432node\\microsoft\\windows nt",
 ];
 
 /// Valida se um caminho portável é uma chave de registro segura sob `HKCU\Software\<subchave>`.
@@ -463,6 +461,42 @@ fn gather_registry(g: &SaveGame) -> RegSnapshot {
     RegSnapshot { roots }
 }
 
+fn safe_rel_path(rel: &str) -> bool {
+    use std::path::Component;
+    if rel.is_empty() {
+        return false;
+    }
+    let norm = rel.replace('/', "\\");
+    Path::new(&norm).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn validate_reg_dump(dump: &RegKeyDump, root_prefix_low: &str) -> Res<()> {
+    let safe_sub = allowed_hkcu_path(&format!("HKCU\\{}", dump.path))
+        .ok_or((fail::INVALID, format!("chave de registro fora da allowlist: {}", dump.path)))?;
+    let sub_low = safe_sub.to_ascii_lowercase();
+    if sub_low != root_prefix_low && !sub_low.starts_with(&format!("{root_prefix_low}\\")) {
+        return Err((fail::INVALID, format!("subchave fora da raiz permitida: {}", dump.path)));
+    }
+    for v in &dump.values {
+        if b64_decode(&v.data_b64).is_none() {
+            return Err((fail::FAILED, format!("valor base64 inválido no registro: {}", v.name)));
+        }
+    }
+    for sub in &dump.subkeys {
+        validate_reg_dump(sub, root_prefix_low)?;
+    }
+    Ok(())
+}
+
+fn validate_reg_snapshot(snap: &RegSnapshot) -> Res<()> {
+    for root in &snap.roots {
+        let safe_sub = allowed_hkcu_path(&format!("HKCU\\{}", root.path))
+            .ok_or((fail::INVALID, format!("chave de registro não permitida no slot: {}", root.path)))?;
+        validate_reg_dump(root, &safe_sub.to_ascii_lowercase())?;
+    }
+    Ok(())
+}
+
 fn write_reg_dump(dump: &RegKeyDump) -> Res<()> {
     let safe_sub = allowed_hkcu_path(&format!("HKCU\\{}", dump.path))
         .ok_or((fail::INVALID, format!("chave de registro fora da allowlist: {}", dump.path)))?;
@@ -479,6 +513,8 @@ fn write_reg_dump(dump: &RegKeyDump) -> Res<()> {
 }
 
 fn restore_registry(snap: &RegSnapshot) -> Res<()> {
+    // Valida recursivamente todas as raízes, subchaves e valores Base64 ANTES de apagar qualquer chave viva.
+    validate_reg_snapshot(snap)?;
     for root in &snap.roots {
         let safe_sub = allowed_hkcu_path(&format!("HKCU\\{}", root.path))
             .ok_or((fail::INVALID, format!("chave de registro bloqueada: {}", root.path)))?;
@@ -615,7 +651,9 @@ pub fn preview_slot_diff(game: SaveGame, slot: String) -> std::sync::mpsc::Recei
             let target = s.slots(&*d, &folder).map_err(|(_, e)| e)?.into_iter().find(|x| x.name == slot).ok_or("slot não encontrado")?;
             let tmp_dir = s.dir.join("tmp");
             let _ = std::fs::create_dir_all(&tmp_dir);
-            let tmp = tmp_dir.join(format!("diff-{}.zip", std::process::id()));
+            static DIFF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = DIFF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = tmp_dir.join(format!("diff-{}-{seq}.zip", std::process::id()));
             d.download(&target.id, &tmp)?;
             let diff = diff_slot_summary(&tmp, &game);
             let _ = std::fs::remove_file(&tmp);
@@ -1030,6 +1068,9 @@ fn verify_zip_integrity(zip: &Path) -> Res<(Manifest, Option<RegSnapshot>)> {
     let m: Manifest = serde_json::from_slice(&mb).map_err(disk_err)?;
 
     for mf in &m.files {
+        if !safe_rel_path(&mf.rel) {
+            return Err((fail::INVALID, format!("caminho relativo inválido no manifesto do slot: {}", mf.rel)));
+        }
         let ze = by_name.get(mf.entry.as_str()).ok_or((fail::FAILED, format!("falta {} no zip", mf.entry)))?;
         let mut sink = VerifySink { sha: crate::sys::Sha::new().map_err(disk_err)?, bytes: 0 };
         zip_read(&mut f, ze, &mut sink).map_err(disk_err)?;
@@ -1048,11 +1089,7 @@ fn verify_zip_integrity(zip: &Path) -> Res<(Manifest, Option<RegSnapshot>)> {
         let mut rb = Vec::new();
         zip_read(&mut f, re, &mut rb).map_err(disk_err)?;
         let snap: RegSnapshot = serde_json::from_slice(&rb).map_err(disk_err)?;
-        for r in &snap.roots {
-            if allowed_hkcu_path(&format!("HKCU\\{}", r.path)).is_none() {
-                return Err((fail::INVALID, format!("chave de registro não permitida no slot: {}", r.path)));
-            }
-        }
+        validate_reg_snapshot(&snap)?;
         Some(snap)
     } else {
         None
@@ -1276,10 +1313,16 @@ impl Saves {
         {
             let mut c = self.cfg.lock().unwrap();
             match game {
-                None => c.pending_keep = None,
+                None => {
+                    if c.pending_keep == keep {
+                        c.pending_keep = None;
+                    }
+                }
                 Some(n) => {
                     if let Some(g) = c.games.get_mut(n) {
-                        g.pending_keep = None;
+                        if g.pending_keep == keep {
+                            g.pending_keep = None;
+                        }
                     }
                 }
             }
@@ -3309,6 +3352,36 @@ mod tests {
         assert!(verify_zip_integrity(&bad_zip).is_err());
         assert!(s2.apply(&bad_zip, &g, &gather(&g).unwrap()).is_err());
         assert_eq!(std::fs::read(save_dir.join("a.sav")).unwrap(), b"local-igual");
+
+        // 5) Zip-slip (`..\escape.sav`) e subchave de registro escapando da raiz são bloqueados em `verify_zip_integrity`.
+        let slip_zip = base.join("slip.zip");
+        let m_slip = Manifest {
+            game: m.game.clone(),
+            pc: m.pc.clone(),
+            taken_at: m.taken_at,
+            digest: m.digest.clone(),
+            paths: m.paths.clone(),
+            files: vec![MFile { root: 0, rel: r"..\escape.sav".into(), entry: "s/a.sav".into(), size: 11, sha256: h_a.clone(), mtime: 0 }],
+        };
+        let mut z3 = ZipOut::create(&slip_zip).unwrap();
+        z3.add(MANIFEST, &mut serde_json::to_vec(&m_slip).unwrap().as_slice()).unwrap();
+        z3.add("s/a.sav", &mut &b"local-igual"[..]).unwrap();
+        z3.finish().unwrap();
+        assert!(verify_zip_integrity(&slip_zip).is_err());
+
+        let bad_reg = RegSnapshot {
+            roots: vec![RegKeyDump {
+                path: r"Software\MeuEstudio\Jogo1".into(),
+                values: vec![],
+                subkeys: vec![RegKeyDump {
+                    path: r"Software\OutroEstudio\ForaDaRaiz".into(),
+                    values: vec![],
+                    subkeys: vec![],
+                }],
+            }],
+        };
+        assert!(validate_reg_snapshot(&bad_reg).is_err());
+        assert_eq!(allowed_hkcu_path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce"), None);
 
         let _ = std::fs::remove_dir_all(&base);
     }

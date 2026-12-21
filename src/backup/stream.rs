@@ -24,12 +24,16 @@ use serde::{Deserialize, Serialize};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Storage::Provider::*;
 use windows::Storage::StorageFolder;
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, NTSTATUS};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, NTSTATUS, WAIT_OBJECT_0};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+};
 
 use super::crypto;
 use super::gdrive::Drive;
@@ -234,11 +238,32 @@ pub fn validate_sync_root_path(path: &Path, existing_roots: &[PathBuf]) -> Resul
     Ok(())
 }
 
-/// Remove chaves de registro sobrantes em HKCU caso `StorageProviderSyncRootManager::Register` falhe.
+/// Guarda RAII para inicializar COM MTA em threads de fundo antes de usar WinRT (`StorageProviderSyncRootManager`).
+struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    fn enter() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        Self(ok)
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Remove chaves de registro sobrantes em HKCU (e HKLM se acessível) caso `StorageProviderSyncRootManager::Register` falhe.
 fn cleanup_failed_registration_keys(sync_id: &str) {
     use crate::sys::reg::{self, Hive};
     let srm = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\{sync_id}");
     let _ = reg::delete_tree(Hive::User, &srm);
+    let _ = reg::delete_tree(Hive::Machine, &srm);
 
     let ns_root = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace";
     for clsid in reg::subkeys(Hive::User, ns_root) {
@@ -312,10 +337,41 @@ fn register_sync_root(root: &Path, sync_id: &str) -> Result<(), String> {
 
 // ---------- Gerenciador ativo do provedor cfapi ----------
 
+struct PinWatchControl {
+    stop: AtomicBool,
+    stop_event: HANDLE,
+}
+
+unsafe impl Send for PinWatchControl {}
+unsafe impl Sync for PinWatchControl {}
+
+impl PinWatchControl {
+    fn new() -> Option<Arc<Self>> {
+        let ev = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        Some(Arc::new(Self { stop: AtomicBool::new(false), stop_event: ev }))
+    }
+
+    fn signal_stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        unsafe {
+            let _ = SetEvent(self.stop_event);
+        }
+    }
+}
+
+impl Drop for PinWatchControl {
+    fn drop(&mut self) {
+        if !self.stop_event.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.stop_event);
+            }
+        }
+    }
+}
+
 struct Runtime {
     cfg_path: PathBuf,
     st: Mutex<StreamState>,
-    stop: AtomicBool,
     active_hydrations: AtomicUsize,
     blocked_scans: AtomicUsize,
     drive: Mutex<Option<Arc<Drive>>>,
@@ -324,6 +380,7 @@ struct Runtime {
 struct StreamState {
     cfg: StreamConfig,
     conn_key: Option<i64>,
+    watcher: Option<Arc<PinWatchControl>>,
     placeholders: usize,
     busy: bool,
     error: Option<String>,
@@ -340,8 +397,7 @@ fn runtime() -> &'static Arc<Runtime> {
             .unwrap_or_default();
         Arc::new(Runtime {
             cfg_path,
-            st: Mutex::new(StreamState { cfg, conn_key: None, placeholders: 0, busy: false, error: None }),
-            stop: AtomicBool::new(false),
+            st: Mutex::new(StreamState { cfg, conn_key: None, watcher: None, placeholders: 0, busy: false, error: None }),
             active_hydrations: AtomicUsize::new(0),
             blocked_scans: AtomicUsize::new(0),
             drive: Mutex::new(None),
@@ -385,6 +441,7 @@ pub fn start_if_enabled() {
         (s.cfg.enabled, s.cfg.root.clone())
     };
     let _ = std::thread::Builder::new().name("prisma-drive-init".into()).spawn(move || {
+        let _com = ComMtaGuard::enter();
         cleanup_orphan_roots();
         if enabled && !root.as_os_str().is_empty() && super::oauth::logged_in() {
             if let Err(e) = connect_existing(&rt, &root) {
@@ -397,6 +454,7 @@ pub fn start_if_enabled() {
 
 /// Liga o Prisma Drive na pasta `root`: valida, registra via WinRT, popula placeholders e conecta callbacks.
 pub fn enable(root: PathBuf) -> Result<(), String> {
+    let _com = ComMtaGuard::enter();
     if !super::oauth::logged_in() {
         return Err("entre na conta do Google antes de ativar o Prisma Drive".into());
     }
@@ -416,8 +474,18 @@ pub fn enable(root: PathBuf) -> Result<(), String> {
         validate_sync_root_path(&root, &others)?;
         disconnect_inner(&rt);
         register_sync_root(&root, &id)?;
-        connect_existing(&rt, &root)?;
-        let count = populate_placeholders_from_indices(&root)?;
+        let setup = (|| -> Result<usize, String> {
+            connect_existing(&rt, &root)?;
+            populate_placeholders_from_indices(&root)
+        })();
+        let count = match setup {
+            Ok(n) => n,
+            Err(e) => {
+                disconnect_inner(&rt);
+                let _ = StorageProviderSyncRootManager::Unregister(&HSTRING::from(&id));
+                return Err(e);
+            }
+        };
         let mut s = rt.st.lock().unwrap_or_else(|e| e.into_inner());
         s.cfg.enabled = true;
         s.cfg.root = root;
@@ -436,6 +504,7 @@ pub fn enable(root: PathBuf) -> Result<(), String> {
 /// Desliga o Prisma Drive: desconecta callbacks e chama `StorageProviderSyncRootManager::Unregister`.
 /// Arquivos já hidratados permanecem intactos como arquivos comuns; placeholders só-nuvem são removidos.
 pub fn disable() -> Result<(), String> {
+    let _com = ComMtaGuard::enter();
     let rt = runtime().clone();
     let account = {
         let mut s = rt.st.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,8 +573,13 @@ pub fn dehydrate_all() -> Result<usize, String> {
 }
 
 fn disconnect_inner(rt: &Arc<Runtime>) {
-    rt.stop.store(true, Relaxed);
-    let key = rt.st.lock().unwrap_or_else(|e| e.into_inner()).conn_key.take();
+    let (key, watcher) = {
+        let mut s = rt.st.lock().unwrap_or_else(|e| e.into_inner());
+        (s.conn_key.take(), s.watcher.take())
+    };
+    if let Some(w) = watcher {
+        w.signal_stop();
+    }
     if let Some(k) = key {
         unsafe {
             let _ = CfDisconnectSyncRoot(CF_CONNECTION_KEY(k));
@@ -523,7 +597,6 @@ fn connect_existing(rt: &Arc<Runtime>, root: &Path) -> Result<(), String> {
         return Err("WinHTTP indisponível para o Prisma Drive".into());
     }
     disconnect_inner(rt);
-    rt.stop.store(false, Relaxed);
     let table = [
         CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_FETCH_DATA, Callback: Some(on_fetch) },
         CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, Callback: Some(on_dehydrate) },
@@ -533,13 +606,18 @@ fn connect_existing(rt: &Arc<Runtime>, root: &Path) -> Result<(), String> {
     let flags = CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH | CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION;
     let key = unsafe { CfConnectSyncRoot(PCWSTR(rootw.as_ptr()), table.as_ptr(), None, flags) }
         .map_err(|e| format!("CfConnectSyncRoot ({:#010x}): {}", e.code().0, e.message()))?;
-    rt.st.lock().unwrap_or_else(|e| e.into_inner()).conn_key = Some(key.0);
-
-    let root_watch = root.to_path_buf();
-    let rt_watch = rt.clone();
-    let _ = std::thread::Builder::new().name("prisma-drive-pin".into()).spawn(move || {
-        watch_pin_attributes(&rt_watch, &root_watch);
-    });
+    let watcher = PinWatchControl::new();
+    {
+        let mut s = rt.st.lock().unwrap_or_else(|e| e.into_inner());
+        s.conn_key = Some(key.0);
+        s.watcher = watcher.clone();
+    }
+    if let Some(ctl) = watcher {
+        let root_watch = root.to_path_buf();
+        let _ = std::thread::Builder::new().name("prisma-drive-pin".into()).spawn(move || {
+            watch_pin_attributes(ctl, &root_watch);
+        });
+    }
     Ok(())
 }
 
@@ -633,8 +711,16 @@ fn populate_placeholders_from_indices(root: &Path) -> Result<usize, String> {
 // ---------- Callbacks do filtro de nuvem (cfapi) ----------
 
 unsafe extern "system" fn on_fetch(info: *const CF_CALLBACK_INFO, params: *const CF_CALLBACK_PARAMETERS) {
-    let info = &*info;
-    let p = (*params).Anonymous.FetchData;
+    if info.is_null() || params.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let p = (*params).Anonymous.FetchData;
+        on_fetch_inner(&*info, p.RequiredFileOffset, p.RequiredLength);
+    }));
+}
+
+unsafe fn on_fetch_inner(info: &CF_CALLBACK_INFO, req_offset: i64, req_len: i64) {
     let rt = runtime();
 
     // 1) Bloqueia hidratação implícita de antivírus/indexadores.
@@ -642,44 +728,60 @@ unsafe extern "system" fn on_fetch(info: *const CF_CALLBACK_INFO, params: *const
         let who = (*info.ProcessInfo).ImagePath.to_string().unwrap_or_default();
         if is_blocked_scanner_process(&who) {
             rt.blocked_scans.fetch_add(1, Relaxed);
-            let _ = transfer(info, std::ptr::null(), p.RequiredFileOffset, p.RequiredLength, NTSTATUS(STATUS_ACCESS_DENIED));
+            let _ = transfer(info, std::ptr::null(), req_offset, req_len, NTSTATUS(STATUS_ACCESS_DENIED));
             return;
         }
     }
 
+    if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
+        let _ = transfer(info, std::ptr::null(), req_offset, req_len, NTSTATUS(STATUS_UNSUCCESSFUL));
+        return;
+    }
     let id_bytes = std::slice::from_raw_parts(info.FileIdentity as *const u8, info.FileIdentityLength as usize);
     let Some((drive_id, encrypted)) = decode_identity(id_bytes) else {
-        let _ = transfer(info, std::ptr::null(), p.RequiredFileOffset, p.RequiredLength, NTSTATUS(STATUS_UNSUCCESSFUL));
+        let _ = transfer(info, std::ptr::null(), req_offset, req_len, NTSTATUS(STATUS_UNSUCCESSFUL));
         return;
     };
     let Some(drive) = rt.drive.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-        let _ = transfer(info, std::ptr::null(), p.RequiredFileOffset, p.RequiredLength, NTSTATUS(STATUS_UNSUCCESSFUL));
+        let _ = transfer(info, std::ptr::null(), req_offset, req_len, NTSTATUS(STATUS_UNSUCCESSFUL));
         return;
     };
 
-    rt.active_hydrations.fetch_add(1, Relaxed);
     let size = info.FileSize.max(0);
-    let start = p.RequiredFileOffset.max(0);
-    let end = ((start + p.RequiredLength + 4095) & !4095).min(size);
+    let start = req_offset.max(0);
+    let req_end = start.saturating_add(req_len.max(0));
+    let end = (req_end.saturating_add(4095) & !4095).min(size);
+    if start >= end {
+        // Arquivo de 0 bytes ou faixa vazia: completa explicitamente para não travar o watchdog de 60 s.
+        let _ = transfer(info, std::ptr::null(), start, 0, NTSTATUS(0));
+        return;
+    }
 
+    rt.active_hydrations.fetch_add(1, Relaxed);
+    let mut off = start;
     let res: Result<(), String> = if encrypted {
-        // Arquivo E2EE: baixa cifrado, descriptografa com chave do cofre e transfere o trecho em blocos de 4 MiB.
-        hydrate_encrypted(info, &drive, &drive_id, start, end)
+        // Arquivo E2EE: streaming direto em RAM por bloco de 4 MiB (zero plaintext em disco).
+        hydrate_encrypted(info, &drive, &drive_id, &mut off, end, size)
     } else {
         // Arquivo comum: baixa progressivamente em fatias de 4 MiB via HTTP Range e chama CfExecute por fatia.
-        let mut off = start;
         let mut err = None;
         while off < end {
-            let n = ((end - off) as usize).min(HYDRATE_CHUNK);
-            let end_incl = (off as u64) + (n as u64) - 1;
+            let want = ((end - off) as usize).min(HYDRATE_CHUNK);
+            let end_incl = (off as u64) + (want as u64) - 1;
             match drive.download_range(&drive_id, off as u64, end_incl) {
                 Ok(data) if !data.is_empty() => {
                     let take = data.len().min((end - off) as usize);
-                    if let Err(e) = transfer(info, data.as_ptr().cast(), off, take as i64, NTSTATUS(0)) {
+                    let at_eof = off.saturating_add(take as i64) >= size;
+                    let aligned_take = if at_eof { take } else { take & !4095 };
+                    if aligned_take == 0 {
+                        err = Some("fatia desalinhada (< 4 KiB) antes do EOF".into());
+                        break;
+                    }
+                    if let Err(e) = transfer(info, data.as_ptr().cast(), off, aligned_take as i64, NTSTATUS(0)) {
                         err = Some(format!("CfExecute: {e}"));
                         break;
                     }
-                    off += take as i64;
+                    off = off.saturating_add(aligned_take as i64);
                 }
                 Ok(_) => {
                     err = Some("resposta vazia do Drive".into());
@@ -699,61 +801,84 @@ unsafe extern "system" fn on_fetch(info: *const CF_CALLBACK_INFO, params: *const
 
     rt.active_hydrations.fetch_sub(1, Relaxed);
     if res.is_err() {
-        let _ = transfer(info, std::ptr::null(), start, p.RequiredLength, NTSTATUS(STATUS_UNSUCCESSFUL));
+        let rem = (end - off).max(1);
+        let _ = transfer(info, std::ptr::null(), off, rem, NTSTATUS(STATUS_UNSUCCESSFUL));
     }
 }
 
-unsafe fn hydrate_encrypted(info: &CF_CALLBACK_INFO, drive: &Drive, drive_id: &str, start: i64, end: i64) -> Result<(), String> {
-    use std::io::{Read, Seek, SeekFrom};
-    use super::provider::Provider;
+/// Hidrata apenas os blocos de 4 MiB necessários do arquivo `PRISMAE1` diretamente em RAM via `Range` + `ChunkDecryptor`
+/// (sem gravar plaintext no disco e reiniciando o watchdog de 60 s do `cfapi` a cada bloco).
+unsafe fn hydrate_encrypted(info: &CF_CALLBACK_INFO, drive: &Drive, drive_id: &str, off: &mut i64, end: i64, file_size: i64) -> Result<(), String> {
     let key = crypto::read_vault_key().ok_or("chave do cofre ausente")?;
-    let tmp_dir = crate::config::data_dir().join("backup").join("tmp");
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let seq = SEQ.fetch_add(1, Relaxed);
-    let enc_p = tmp_dir.join(format!("stream-enc-{seq}.bin"));
-    let dec_p = tmp_dir.join(format!("stream-dec-{seq}.bin"));
-    let res = (|| -> Result<(), String> {
-        drive.download(drive_id, &enc_p)?;
-        crypto::decrypt_file(&enc_p, &dec_p, &key)?;
-        let mut f = std::fs::File::open(&dec_p).map_err(|e| e.to_string())?;
-        f.seek(SeekFrom::Start(start as u64)).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; HYDRATE_CHUNK];
-        let mut off = start;
-        while off < end {
-            let want = ((end - off) as usize).min(HYDRATE_CHUNK);
-            f.read_exact(&mut buf[..want]).map_err(|e| e.to_string())?;
-            transfer(info, buf.as_ptr().cast(), off, want as i64, NTSTATUS(0)).map_err(|e| e.to_string())?;
-            off += want as i64;
+    let hdr_bytes = drive.download_range(drive_id, 0, (crypto::HEADER_LEN - 1) as u64)?;
+    let hdr = crypto::parse_header(&hdr_bytes)?;
+    let dec = crypto::ChunkDecryptor::new(&hdr, &key)?;
+    let cs = dec.chunk_size as u64;
+
+    let first_chunk = (*off as u64) / cs;
+    let last_chunk = ((end - 1) as u64) / cs;
+    let mut plain_buf = Vec::with_capacity(dec.chunk_size);
+    let max_wire = dec.max_frame_wire_len() as u64;
+
+    for idx in first_chunk..=last_chunk {
+        let wire_start = dec.frame_wire_offset(idx);
+        let wire_end = wire_start.saturating_add(max_wire).saturating_sub(1);
+        let frame = drive.download_range(drive_id, wire_start, wire_end)?;
+        let is_final = dec.decrypt_frame(idx, &frame, &mut plain_buf)?;
+
+        let chunk_plain_start = (idx * cs) as i64;
+        let chunk_plain_end = chunk_plain_start.saturating_add(plain_buf.len() as i64);
+        let slice_start = (*off).max(chunk_plain_start);
+        let slice_end = end.min(chunk_plain_end);
+        if slice_start < slice_end {
+            let lo = (slice_start - chunk_plain_start) as usize;
+            let hi = (slice_end - chunk_plain_start) as usize;
+            let len = hi - lo;
+            let at_eof = slice_end >= file_size || is_final;
+            let aligned_len = if at_eof { len } else { len & !4095 };
+            if aligned_len == 0 {
+                return Err("bloco E2EE desalinhado antes do EOF".into());
+            }
+            transfer(info, plain_buf[lo..].as_ptr().cast(), slice_start, aligned_len as i64, NTSTATUS(0))
+                .map_err(|e| format!("CfExecute: {e}"))?;
+            *off = slice_start.saturating_add(aligned_len as i64);
         }
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(&enc_p);
-    let _ = std::fs::remove_file(&dec_p);
-    res
+        if is_final {
+            break;
+        }
+    }
+    if *off < end {
+        return Err("arquivo E2EE menor que o tamanho anunciado".into());
+    }
+    Ok(())
 }
 
 unsafe extern "system" fn on_dehydrate(info: *const CF_CALLBACK_INFO, _params: *const CF_CALLBACK_PARAMETERS) {
-    let info = &*info;
-    let op = CF_OPERATION_INFO {
-        StructSize: std::mem::size_of::<CF_OPERATION_INFO>() as u32,
-        Type: CF_OPERATION_TYPE_ACK_DEHYDRATE,
-        ConnectionKey: info.ConnectionKey,
-        TransferKey: info.TransferKey,
-        RequestKey: info.RequestKey,
-        ..Default::default()
-    };
-    let mut p = CF_OPERATION_PARAMETERS {
-        ParamSize: (std::mem::offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + std::mem::size_of::<CF_OPERATION_PARAMETERS_0_5>()) as u32,
-        ..Default::default()
-    };
-    p.Anonymous.AckDehydrate = CF_OPERATION_PARAMETERS_0_5 {
-        Flags: CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
-        CompletionStatus: NTSTATUS(0),
-        FileIdentity: info.FileIdentity,
-        FileIdentityLength: info.FileIdentityLength,
-    };
-    let _ = CfExecute(&op, &mut p);
+    if info.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let info = &*info;
+        let op = CF_OPERATION_INFO {
+            StructSize: std::mem::size_of::<CF_OPERATION_INFO>() as u32,
+            Type: CF_OPERATION_TYPE_ACK_DEHYDRATE,
+            ConnectionKey: info.ConnectionKey,
+            TransferKey: info.TransferKey,
+            RequestKey: info.RequestKey,
+            ..Default::default()
+        };
+        let mut p = CF_OPERATION_PARAMETERS {
+            ParamSize: (std::mem::offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + std::mem::size_of::<CF_OPERATION_PARAMETERS_0_5>()) as u32,
+            ..Default::default()
+        };
+        p.Anonymous.AckDehydrate = CF_OPERATION_PARAMETERS_0_5 {
+            Flags: CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
+            CompletionStatus: NTSTATUS(0),
+            FileIdentity: info.FileIdentity,
+            FileIdentityLength: info.FileIdentityLength,
+        };
+        let _ = CfExecute(&op, &mut p);
+    }));
 }
 
 unsafe fn transfer(info: &CF_CALLBACK_INFO, buf: *const c_void, off: i64, len: i64, st: NTSTATUS) -> windows::core::Result<()> {
@@ -819,7 +944,7 @@ fn apply_pin_state(path: &Path) {
     }
 }
 
-fn watch_pin_attributes(rt: &Arc<Runtime>, root: &Path) {
+fn watch_pin_attributes(ctl: Arc<PinWatchControl>, root: &Path) {
     let h = unsafe {
         CreateFileW(
             &HSTRING::from(root.as_os_str()),
@@ -827,14 +952,23 @@ fn watch_pin_attributes(rt: &Arc<Runtime>, root: &Path) {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
             None,
         )
     };
     let Ok(h) = h else { return };
+    let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        return;
+    };
     let mut buf = vec![0u32; 8 << 10];
-    while !rt.stop.load(Relaxed) {
-        let mut got = 0u32;
+    while !ctl.stop.load(std::sync::atomic::Ordering::Acquire) {
+        unsafe {
+            let _ = ResetEvent(io_event);
+        }
+        let mut ov = OVERLAPPED { hEvent: io_event, ..Default::default() };
         let ok = unsafe {
             ReadDirectoryChangesW(
                 h,
@@ -842,12 +976,26 @@ fn watch_pin_attributes(rt: &Arc<Runtime>, root: &Path) {
                 (buf.len() * 4) as u32,
                 true,
                 FILE_NOTIFY_CHANGE_ATTRIBUTES,
-                Some(&mut got),
                 None,
+                Some(&mut ov),
                 None,
             )
         };
-        if ok.is_err() || rt.stop.load(Relaxed) {
+        if ok.is_err() {
+            break;
+        }
+        let handles = [io_event, ctl.stop_event];
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        if wait != WAIT_OBJECT_0 || ctl.stop.load(std::sync::atomic::Ordering::Acquire) {
+            unsafe {
+                let _ = CancelIoEx(h, Some(&ov));
+                let mut ignored = 0u32;
+                let _ = GetOverlappedResult(h, &ov, &mut ignored, true);
+            }
+            break;
+        }
+        let mut got = 0u32;
+        if unsafe { GetOverlappedResult(h, &ov, &mut got, false) }.is_err() {
             break;
         }
         let mut at = 0usize;
@@ -857,7 +1005,11 @@ fn watch_pin_attributes(rt: &Arc<Runtime>, root: &Path) {
             let units = unsafe { std::slice::from_raw_parts((buf.as_ptr().add(w + 3)) as *const u16, (len / 2).min((got as usize - at - 12) / 2)) };
             let rel = String::from_utf16_lossy(units);
             if !rel.is_empty() {
-                apply_pin_state(&root.join(rel));
+                let target = root.join(rel);
+                // Despacha hidratação/desidratação em thread separada para não travar o vigia durante downloads longos.
+                let _ = std::thread::Builder::new().name("prisma-drive-pin-op".into()).spawn(move || {
+                    apply_pin_state(&target);
+                });
             }
             if next == 0 {
                 break;
@@ -866,6 +1018,7 @@ fn watch_pin_attributes(rt: &Arc<Runtime>, root: &Path) {
         }
     }
     unsafe {
+        let _ = CloseHandle(io_event);
         let _ = CloseHandle(h);
     }
 }

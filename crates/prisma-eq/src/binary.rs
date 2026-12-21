@@ -1,6 +1,6 @@
 //! Formato binário compacto, versionado e protegido por CRC32 para handoff de estado entre o
-//! Prisma (`sys::eq`) e o APO (`prisma-apo`), tanto em `estado.bin` quanto na memória compartilhada
-//! `Local\PrismaEqState`, além da tabela de fluxos SFX ativos (`streams.bin`).
+//! Prisma (`sys::eq`) e o APO (`prisma-apo`), tanto em `estado.bin` quanto na memória mapeada
+//! compartilhada entre sessões (`estado.shm`), além da tabela de fluxos SFX ativos (`streams.bin`).
 
 use crate::{Filter, Group, Kind, Profile};
 
@@ -8,7 +8,7 @@ pub const STATE_MAGIC: [u8; 4] = *b"PEQ1";
 pub const STATE_VERSION: u32 = 1;
 /// Cabeçalho fixo de 24 bytes: magic(4) + version(4) + generation(8) + payload_len(4) + crc32(4).
 pub const STATE_HEADER_LEN: usize = 24;
-pub const SHARED_STATE_NAME: &str = "Local\\PrismaEqState";
+pub const SHARED_STATE_FILE: &str = "estado.shm";
 pub const SHARED_STATE_SIZE: usize = 256 * 1024;
 
 pub const STREAM_MAGIC: [u8; 4] = *b"PST1";

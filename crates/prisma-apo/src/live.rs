@@ -1,10 +1,13 @@
-//! Troca do perfil ao vivo: lê o estado binário versionado (`Local\PrismaEqState` / `estado.bin`)
+//! Troca do perfil ao vivo: lê o estado binário versionado (`estado.shm` / `estado.bin`)
 //! via cache compartilhado no processo (zero parsing de texto e checagem por geração), com fallback
 //! transparente para `jogo-<guid>.txt` / `perfil-<guid>.txt` / `perfil.txt`.
 //! O tempo real pega com `try_lock` e aplica crossfade cosseno elevado (20 ms) sem alocar.
 //! Também publica os fluxos SFX ativos em `streams.bin` para correlação de EQ por aplicativo.
 
 use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,13 +15,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use prisma_eq::{
-    Chain, Profile, SHARED_STATE_NAME, SHARED_STATE_SIZE, STATE_HEADER_LEN, StateSnapshot, StreamSlot, StreamTable, channel_names, guid_hash,
+    Chain, Profile, SHARED_STATE_FILE, SHARED_STATE_SIZE, STATE_HEADER_LEN, StateSnapshot, StreamSlot, StreamTable, channel_names, guid_hash,
     peek_generation,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Memory::{FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile};
+use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows_core::HSTRING;
 
 use crate::{log, logging_enabled};
 
@@ -66,12 +68,12 @@ static STREAMS: Mutex<StreamTable> = Mutex::new(StreamTable {
         prisma_eq::MAX_STREAM_SLOTS],
 });
 
-fn write_streams_file(dir: &Path, bytes: &[u8]) {
+fn write_streams_file(dir: &Path, seq: u64, bytes: &[u8]) {
     if dir.as_os_str().is_empty() {
         return;
     }
     let path = dir.join("streams.bin");
-    let tmp = dir.join(format!("streams-{}.tmp", std::process::id()));
+    let tmp = dir.join(format!("streams-{}-{seq}.tmp", std::process::id()));
     if std::fs::write(&tmp, bytes).is_ok() {
         if std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::write(&path, bytes);
@@ -81,7 +83,7 @@ fn write_streams_file(dir: &Path, bytes: &[u8]) {
 }
 
 fn publish_stream_start(p: &Params) {
-    let bytes = if let Ok(mut t) = STREAMS.lock() {
+    if let Ok(mut t) = STREAMS.lock() {
         t.upsert(StreamSlot {
             instance_id: p.id,
             active: true,
@@ -90,27 +92,26 @@ fn publish_stream_start(p: &Params) {
             pid_hint: 0,
             sample_rate: p.rate.round() as u32,
         });
-        t.encode()
-    } else {
-        return;
-    };
-    write_streams_file(&p.dir, &bytes);
+        let seq = t.seq;
+        let bytes = t.encode();
+        write_streams_file(&p.dir, seq, &bytes);
+    }
 }
 
 fn publish_stream_stop(dir: &Path, id: u32) {
-    let bytes = if let Ok(mut t) = STREAMS.lock() {
+    if let Ok(mut t) = STREAMS.lock() {
         t.deactivate(id);
-        t.encode()
-    } else {
-        return;
-    };
-    write_streams_file(dir, &bytes);
+        let seq = t.seq;
+        let bytes = t.encode();
+        write_streams_file(dir, seq, &bytes);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Leitura binária compartilhada (`Local\PrismaEqState` + `estado.bin`) com cache no processo
+// Leitura binária compartilhada (`estado.shm` mapeado por arquivo + `estado.bin`) com cache no processo
 
 struct ShmemView {
+    dir: PathBuf,
     handle: HANDLE,
     ptr: *const u8,
 }
@@ -131,40 +132,57 @@ impl Drop for ShmemView {
 }
 
 impl ShmemView {
-    fn open() -> Option<Self> {
+    /// Mapeia `<dir>\estado.shm` somente leitura (funciona entre Sessão 1 e Sessão 0 do `audiodg.exe`).
+    fn open(dir: &Path) -> Option<Self> {
+        let path = dir.join(SHARED_STATE_FILE);
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE = 7
+        let file = OpenOptions::new().read(true).share_mode(7).open(&path).ok()?;
+        if file.metadata().ok()?.len() < SHARED_STATE_SIZE as u64 {
+            return None;
+        }
         unsafe {
-            let name = HSTRING::from(SHARED_STATE_NAME);
-            let handle = OpenFileMappingW(FILE_MAP_READ.0, false, &name).ok()?;
+            let handle = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, SHARED_STATE_SIZE as u32, None).ok()?;
             let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, SHARED_STATE_SIZE);
             if view.Value.is_null() {
                 let _ = CloseHandle(handle);
                 return None;
             }
-            Some(ShmemView { handle, ptr: view.Value as *const u8 })
+            Some(ShmemView { dir: dir.to_path_buf(), handle, ptr: view.Value as *const u8 })
         }
     }
 
     fn read_generation(&self) -> u64 {
-        // Offset 8..16 é `generation: u64` alinhado a 8 bytes no início da página mapeada.
+        // Offset 8..16 é `generation: u64` alinhado a 8 bytes (seqlock par/ímpar).
         unsafe { (*(self.ptr.add(8) as *const AtomicU64)).load(Ordering::Acquire) }
     }
 
     fn try_decode(&self) -> Option<StateSnapshot> {
-        for _ in 0..2 {
+        for _ in 0..8 {
             let g0 = self.read_generation();
-            let header = unsafe { std::slice::from_raw_parts(self.ptr, STATE_HEADER_LEN) };
-            let Some((gen_hdr, total)) = peek_generation(header) else { return None };
+            if g0 == 0 || (g0 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut hdr = [0u8; STATE_HEADER_LEN];
+            unsafe { std::ptr::copy_nonoverlapping(self.ptr, hdr.as_mut_ptr(), STATE_HEADER_LEN) };
+            let Some((gen_hdr, total)) = peek_generation(&hdr) else {
+                std::hint::spin_loop();
+                continue;
+            };
             if gen_hdr != g0 || total > SHARED_STATE_SIZE {
+                std::hint::spin_loop();
                 continue;
             }
             let mut copy = vec![0u8; total];
             unsafe { std::ptr::copy_nonoverlapping(self.ptr, copy.as_mut_ptr(), total) };
+            std::sync::atomic::fence(Ordering::Acquire);
             let g1 = self.read_generation();
             if g0 == g1
                 && let Ok(snap) = StateSnapshot::decode(&copy)
             {
                 return Some(snap);
             }
+            std::hint::spin_loop();
         }
         None
     }
@@ -183,34 +201,35 @@ struct SharedBinCache {
 
 static BIN_CACHE: Mutex<Option<SharedBinCache>> = Mutex::new(None);
 
-/// Tenta obter o snapshot binário mais recente (memória compartilhada primeiro, depois `estado.bin`).
-/// Em `tests/in_process.rs` (com `PRISMA_APO_LOG`), ignora `Local\PrismaEqState` global para manter
-/// isolamento completo do diretório temporário do teste.
+/// Tenta obter o snapshot binário mais recente (`estado.shm` mapeado por arquivo, depois `estado.bin`).
 fn read_binary_snapshot(dir: &Path) -> Option<Arc<StateSnapshot>> {
-    let allow_shmem = std::env::var_os("PRISMA_APO_LOG").is_none();
     let Ok(mut slot) = BIN_CACHE.lock() else { return None };
     let cache = slot.get_or_insert_with(SharedBinCache::default);
     let now = Instant::now();
 
-    if allow_shmem {
-        if cache.shmem.is_none()
-            && cache.shmem_checked_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
-        {
-            cache.shmem = ShmemView::open();
-            cache.shmem_checked_at = Some(now);
-        }
-        if let Some(view) = &cache.shmem {
-            let gen = view.read_generation();
-            if gen != 0 {
-                if gen == cache.last_gen && cache.snapshot.is_some() {
-                    return cache.snapshot.clone();
-                }
-                if let Some(snap) = view.try_decode() {
-                    cache.last_gen = snap.generation;
-                    let arc = Arc::new(snap);
-                    cache.snapshot = Some(arc.clone());
-                    return Some(arc);
-                }
+    if cache.shmem.as_ref().is_some_and(|v| v.dir != dir) {
+        cache.shmem = None;
+        cache.shmem_checked_at = None;
+        cache.last_gen = 0;
+        cache.snapshot = None;
+    }
+    if cache.shmem.is_none()
+        && cache.shmem_checked_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
+    {
+        cache.shmem = ShmemView::open(dir);
+        cache.shmem_checked_at = Some(now);
+    }
+    if let Some(view) = &cache.shmem {
+        let generation = view.read_generation();
+        if generation != 0 && (generation & 1) == 0 {
+            if generation == cache.last_gen && cache.snapshot.is_some() {
+                return cache.snapshot.clone();
+            }
+            if let Some(snap) = view.try_decode() {
+                cache.last_gen = snap.generation;
+                let arc = Arc::new(snap);
+                cache.snapshot = Some(arc.clone());
+                return Some(arc);
             }
         }
     }
@@ -291,16 +310,16 @@ fn check_state(p: &Params) -> (Stamp, Option<Arc<StateSnapshot>>) {
 
 /// Corrente do perfil; `None` = passar o som sem mexer (sem perfil, perfil plano ou com erro).
 fn build(p: &Params, stamp: &Stamp, bin: Option<&StateSnapshot>) -> Option<Chain> {
-    if let (Stamp::Binary(gen), Some(snap)) = (stamp, bin) {
+    if let (Stamp::Binary(generation), Some(snap)) = (stamp, bin) {
         let Some(profile) = snap.resolve(p.id, &p.device) else {
             if logging_enabled() {
-                log(&format!("instância {} estado binário gen={gen} sem perfil: passa o som sem mexer", p.id));
+                log(&format!("instância {} estado binário gen={generation} sem perfil: passa o som sem mexer", p.id));
             }
             return None;
         };
         if logging_enabled() {
             log(&format!(
-                "instância {} estado binário gen={gen} ({} filtros, canais {:?})",
+                "instância {} estado binário gen={generation} ({} filtros, canais {:?})",
                 p.id,
                 profile.filters.len(),
                 channel_names(p.mask, p.ch as usize)

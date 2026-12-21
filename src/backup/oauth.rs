@@ -103,9 +103,16 @@ pub(super) fn read_cred_key(key: &str) -> Option<String> {
     unsafe {
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
         CredReadW(&HSTRING::from(key), CRED_TYPE_GENERIC, None, &mut p).ok()?;
+        if p.is_null() {
+            return None;
+        }
         let c = &*p;
-        let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-        let s = String::from_utf8(blob.to_vec()).ok();
+        let s = if !c.CredentialBlob.is_null() && c.CredentialBlobSize > 0 {
+            let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
+            String::from_utf8(blob.to_vec()).ok()
+        } else {
+            None
+        };
         CredFree(p as *const _);
         s.filter(|s| !s.is_empty())
     }

@@ -137,15 +137,10 @@ pub fn scan_dir(base: &Path) -> DfsReport {
     if !root_db_path.is_file() {
         return DfsReport { found: true, folders: Vec::new(), error: None };
     }
-    let root_db = match sqlite::SnapDb::open(&root_db_path) {
-        Ok(db) => db,
-        Err(e) => return DfsReport { found: true, folders: Vec::new(), error: Some(e) },
-    };
-    let roots = match read_roots(&root_db) {
+    let roots = match sqlite::SnapDb::with_db(&root_db_path, read_roots) {
         Ok(r) => r,
         Err(e) => return DfsReport { found: true, folders: Vec::new(), error: Some(e) },
     };
-    drop(root_db);
     if roots.is_empty() {
         return DfsReport { found: true, folders: Vec::new(), error: None };
     }
@@ -166,7 +161,7 @@ pub fn scan_dir(base: &Path) -> DfsReport {
             let mirror_path = base.join(&acct).join("mirror_sqlite.db");
             let res = accounts
                 .entry(acct.clone())
-                .or_insert_with(|| sqlite::SnapDb::open(&mirror_path).and_then(|db| read_mirror(&db)));
+                .or_insert_with(|| sqlite::SnapDb::with_db(&mirror_path, read_mirror));
             match res {
                 Ok(ms) => Some(ms as &MirrorState),
                 Err(e) => return DfsReport { found: true, folders: Vec::new(), error: Some(e.clone()) },
@@ -722,31 +717,39 @@ mod sqlite {
     }
 
     impl SnapDb {
-        /// Abre o banco do DriveFS sem bloquear o app: tenta leitura direta somente-leitura via URI
-        /// (zero cópia em disco quando desbloqueado) e só cai para cópia de snapshot compartilhado
-        /// em `%TEMP%` (`share_mode(7)`) se o banco estiver travado (`SQLITE_BUSY`/`SQLITE_LOCKED`).
-        pub(super) fn open(src: &Path) -> Result<Self, String> {
-            let wal_src = sidecar(src, "-wal");
-            let shm_src = sidecar(src, "-shm");
+        /// Tenta leitura direta somente-leitura via URI `mode=ro` (sem `immutable=1` em banco vivo, evitando
+        /// `SQLITE_CORRUPT` caso o DriveFS escreva durante o scan).
+        fn open_live(src: &Path) -> Option<Self> {
+            let uri = file_uri(src, "mode=ro");
+            let s = Self::try_uri(&uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, None).ok()?;
+            let _ = s.exec("PRAGMA busy_timeout = 200");
+            let _ = s.exec("PRAGMA query_only = ON");
+            s.probe_ok().then_some(s)
+        }
 
-            // 0) Caminho rápido sem cópia: URI somente-leitura direta (immutable=1 se sem WAL, ou mode=ro com busy_timeout).
-            if !wal_src.is_file() {
-                let uri = file_uri(src, "mode=ro&immutable=1");
-                if let Ok(s) = Self::try_uri(&uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, None) {
-                    if s.probe_ok() {
-                        return Ok(s);
-                    }
-                }
-            } else {
-                let uri = file_uri(src, "mode=ro");
-                if let Ok(s) = Self::try_uri(&uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, None) {
-                    let _ = s.exec("PRAGMA busy_timeout = 200");
-                    let _ = s.exec("PRAGMA query_only = ON");
-                    if s.probe_ok() {
-                        return Ok(s);
-                    }
+        /// Executa `f` no banco vivo somente-leitura e, se qualquer leitura falhar (ex.: `SQLITE_BUSY` no meio do scan),
+        /// cai automaticamente para uma cópia isolada em `%TEMP%` (`share_mode(7)`).
+        pub(super) fn with_db<T>(src: &Path, f: impl Fn(&Self) -> Result<T, String>) -> Result<T, String> {
+            if let Some(live) = Self::open_live(src) {
+                if let Ok(v) = f(&live) {
+                    return Ok(v);
                 }
             }
+            let copy = Self::open_copy(src)?;
+            f(&copy)
+        }
+
+        /// Abre o banco do DriveFS sem bloquear o app (caminho rápido `mode=ro` com fallback para cópia isolada).
+        pub(super) fn open(src: &Path) -> Result<Self, String> {
+            if let Some(live) = Self::open_live(src) {
+                return Ok(live);
+            }
+            Self::open_copy(src)
+        }
+
+        fn open_copy(src: &Path) -> Result<Self, String> {
+            let wal_src = sidecar(src, "-wal");
+            let shm_src = sidecar(src, "-shm");
 
             static SEQ: AtomicU32 = AtomicU32::new(0);
             let tmp_dir = std::env::temp_dir().join(format!("prisma-dfs-{}-{}", std::process::id(), SEQ.fetch_add(1, Relaxed)));
