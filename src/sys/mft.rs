@@ -37,8 +37,8 @@ pub(crate) const DIR: u8 = 2;
 const DOS_NAME: u8 = 4;
 pub(crate) const CLOUD: u8 = 8;
 
-const CLOUD_ATTR_MASK: u32 = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
-const REPARSE_SURROGATE_BIT: u32 = 0x2000_0000;
+pub(crate) const CLOUD_ATTR_MASK: u32 = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+pub(crate) const REPARSE_SURROGATE_BIT: u32 = 0x2000_0000;
 
 impl Node {
     pub fn is_dir(&self) -> bool {
@@ -58,15 +58,15 @@ pub(crate) fn is_cloud_reparse_tag(tag: u32) -> bool {
 }
 
 #[inline]
-pub(crate) fn is_cloud_placeholder(attr: u32, reparse_tag: u32) -> bool {
-    (attr & CLOUD_ATTR_MASK) != 0 || ((attr & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 && is_cloud_reparse_tag(reparse_tag))
+pub(crate) fn is_cloud_placeholder(attr: u32, _reparse_tag: u32) -> bool {
+    (attr & CLOUD_ATTR_MASK) != 0
 }
 
 /// Caminho com prefixo `\\?\` para suportar caminhos > 260 caracteres nas APIs Win32.
 pub(crate) fn long_path_str(p: &Path) -> String {
-    let s = p.to_string_lossy();
+    let s = p.to_string_lossy().replace('/', "\\");
     if s.starts_with(r"\\?\") {
-        s.into_owned()
+        s
     } else if let Some(unc) = s.strip_prefix(r"\\") {
         format!(r"\\?\UNC\{unc}")
     } else {
@@ -85,26 +85,15 @@ impl Drop for FindHandle {
     }
 }
 
-/// Confere atributos/reparse tag sem abrir o conteúdo do arquivo, evitando hidratar arquivos na nuvem.
+/// Confere atributos sem abrir o conteúdo do arquivo, evitando hidratar placeholders em nuvem.
+/// Falha fechado (`true`) se os atributos não puderem ser lidos para evitar hidratação acidental.
 pub(crate) fn path_is_cloud_placeholder(path: &Path) -> bool {
     let wide = HSTRING::from(long_path_str(path));
     let attr = unsafe { GetFileAttributesW(&wide) };
     if attr == INVALID_FILE_ATTRIBUTES {
-        return false;
-    }
-    if (attr & CLOUD_ATTR_MASK) != 0 {
         return true;
     }
-    if (attr & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-        let mut d = WIN32_FIND_DATAW::default();
-        if let Ok(h) = unsafe {
-            FindFirstFileExW(&wide, FindExInfoBasic, &mut d as *mut _ as *mut c_void, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0))
-        } {
-            let _fh = FindHandle(h);
-            return is_cloud_reparse_tag(d.dwReserved0);
-        }
-    }
-    false
+    (attr & CLOUD_ATTR_MASK) != 0
 }
 
 /// Decodifica UTF-16LE direto para UTF-8 no buffer `out` sem alocação intermediária.
@@ -381,6 +370,9 @@ impl Scan {
 
     /// Tira um item da análise depois de apagado, sem refazer a leitura.
     pub fn forget(&mut self, i: u32) {
+        if (i as usize) >= self.nodes.len() {
+            return;
+        }
         let n = self.nodes[i as usize];
         if !n.used() {
             return;
@@ -828,9 +820,9 @@ impl Parser {
                     let vl = u32_at(a, 16) as usize;
                     if vl >= 4 && v + 4 <= a.len() && is_cloud_reparse_tag(u32_at(a, v)) {
                         let node = &mut self.nodes[id];
-                        if !node.is_dir() {
+                        // Arquivos OneDrive/CfAPI hidratados mantêm IO_REPARSE_TAG_CLOUD mas têm alocação real em disco.
+                        if !node.is_dir() && node.alloc == 0 && node.size > 0 {
                             node.flags |= CLOUD;
-                            node.alloc = 0;
                         }
                     }
                 }
@@ -889,7 +881,7 @@ pub(crate) fn read_table(drive: char, p: &Progress, with_times: bool) -> Option<
         let rec = u32_at(&info, 48) as usize;
         let mft_len = u64_at(&info, 56);
         let mft_lcn = u64_at(&info, 64);
-        if rec == 0 || cluster == 0 {
+        if rec < 48 || rec > CHUNK || !rec.is_power_of_two() || cluster == 0 {
             return None;
         }
         let mut buf = Aligned::new(CHUNK.max(rec * 8));
@@ -957,6 +949,9 @@ pub(crate) fn read_table(drive: char, p: &Progress, with_times: bool) -> Option<
         }
 
         let total = (mft_len / rec as u64) as usize;
+        if total <= ROOT as usize {
+            return None;
+        }
         p.total.store(total as u64, Ordering::Relaxed);
         let times = if with_times { vec![0u32; total + 1] } else { Vec::new() };
         let parser = Parser { nodes: vec![Node::default(); total + 1], names: Vec::with_capacity(total * 24), times };
@@ -970,7 +965,6 @@ pub(crate) fn read_table(drive: char, p: &Progress, with_times: bool) -> Option<
         let (filled_tx, filled_rx) = mpsc::sync_channel::<(Aligned, usize, u32)>(2);
         let _ = empty_tx.send(buf);
         let _ = empty_tx.send(buf1);
-        let empty_tx_reader = empty_tx.clone();
 
         let mut cancelled = false;
         let parser = std::thread::scope(|sc| {
@@ -992,9 +986,10 @@ pub(crate) fn read_table(drive: char, p: &Progress, with_times: bool) -> Option<
             });
 
             let mut idx = 0u32;
+            let mut spare: Option<Aligned> = None;
             'runs: for &(lcn, clusters) in &runs {
                 let mut off = 0u64;
-                let bytes = clusters * cluster;
+                let bytes = clusters.saturating_mul(cluster);
                 while off < bytes && (idx as usize) < total {
                     if p.cancel.load(Ordering::Relaxed) {
                         cancelled = true;
@@ -1006,13 +1001,19 @@ pub(crate) fn read_table(drive: char, p: &Progress, with_times: bool) -> Option<
                         off += n as u64;
                         continue;
                     }
-                    let Ok(mut b) = empty_rx.recv() else {
-                        cancelled = true;
-                        break 'runs;
+                    let mut b = match spare.take() {
+                        Some(buf) => buf,
+                        None => match empty_rx.recv() {
+                            Ok(buf) => buf,
+                            Err(_) => {
+                                cancelled = true;
+                                break 'runs;
+                            }
+                        },
                     };
-                    // Setor defeituoso não derruba a análise: devolve o buffer, pula o trecho e segue.
-                    if !raw.read(lcn as u64 * cluster + off, b.get(n)) {
-                        let _ = empty_tx_reader.send(b);
+                    // Setor defeituoso não derruba a análise: reaproveita o buffer localmente, pula o trecho e segue.
+                    if !raw.read((lcn as u64).saturating_mul(cluster).saturating_add(off), b.get(n)) {
+                        spare = Some(b);
                         idx += (n / rec) as u32;
                         off += n as u64;
                         continue;
@@ -1026,7 +1027,6 @@ pub(crate) fn read_table(drive: char, p: &Progress, with_times: bool) -> Option<
                 }
             }
             drop(filled_tx);
-            drop(empty_tx_reader);
             worker.join().ok()
         })?;
         if cancelled || p.cancel.load(Ordering::Relaxed) {
@@ -1065,7 +1065,7 @@ pub(crate) fn read_dir_win32(dir: &Path, query_compressed: bool) -> Option<(Vec<
     let pat = if lp.ends_with('\\') { format!("{lp}*") } else { format!("{lp}\\*") };
     let hpat = HSTRING::from(pat);
     let mut d = WIN32_FIND_DATAW::default();
-    let h = unsafe {
+    let h = match unsafe {
         FindFirstFileExW(
             &hpat,
             FindExInfoBasic,
@@ -1074,8 +1074,16 @@ pub(crate) fn read_dir_win32(dir: &Path, query_compressed: bool) -> Option<(Vec<
             None,
             FIND_FIRST_EX_LARGE_FETCH,
         )
-    }
-    .ok()?;
+    } {
+        Ok(h) => h,
+        Err(_) => {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES {
+                return Some((Vec::new(), Vec::new()));
+            }
+            return None;
+        }
+    };
     let fh = FindHandle(h);
     let mut entries = Vec::with_capacity(32);
     let mut names = Vec::with_capacity(512);
@@ -1151,6 +1159,21 @@ fn walk(root: PathBuf, p: &Progress) -> Walked {
     let cv = Condvar::new();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
 
+    struct InFlightGuard<'a> {
+        state: &'a Mutex<Shared>,
+        cv: &'a Condvar,
+        cancel: &'a AtomicBool,
+    }
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if st.in_flight == 0 || self.cancel.load(Ordering::Relaxed) {
+                self.cv.notify_all();
+            }
+        }
+    }
+
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| loop {
@@ -1158,7 +1181,9 @@ fn walk(root: PathBuf, p: &Progress) -> Walked {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if p.cancel.load(Ordering::Relaxed) {
+                            let cleared = st.queue.len();
                             st.queue.clear();
+                            st.in_flight = st.in_flight.saturating_sub(cleared);
                             cv.notify_all();
                             return;
                         }
@@ -1172,6 +1197,7 @@ fn walk(root: PathBuf, p: &Progress) -> Walked {
                     }
                 };
 
+                let _guard = InFlightGuard { state: &state, cv: &cv, cancel: &p.cancel };
                 let (id, dir) = task;
                 let listing = read_dir_win32(&dir, true);
 
@@ -1226,10 +1252,6 @@ fn walk(root: PathBuf, p: &Progress) -> Walked {
                             p.done.fetch_add(count, Ordering::Relaxed);
                         }
                     }
-                }
-                st.in_flight -= 1;
-                if st.in_flight == 0 || p.cancel.load(Ordering::Relaxed) {
-                    cv.notify_all();
                 }
             });
         }
@@ -1704,18 +1726,29 @@ mod tests {
         assert_eq!(n.alloc, 0);
         assert!(n.is_cloud());
 
-        // $REPARSE_POINT (0xC0) com IO_REPARSE_TAG_CLOUD_6 (0x9000_601A) mesmo após $DATA zera alloc.
+        // $REPARSE_POINT (0xC0) com IO_REPARSE_TAG_CLOUD_6 (0x9000_601A):
+        // hidratado (alloc > 0) mantém alloc real (8192 no helper `data_runs`) e NÃO vira nuvem;
+        // desidratado (alloc == 0, size > 0) marca CLOUD.
         let mut rp = vec![0u8; 8];
         rp[..4].copy_from_slice(&0x9000_601Au32.to_le_bytes());
         let mut r2 = record_with(&[file_name(5, 1, "onedrive.iso"), data_runs(100_000), resident(0xC0, &rp)]);
-        let (_, n2) = parse(&mut r2).expect("cloud reparse MFT record");
+        let (_, n2) = parse(&mut r2).expect("hydrated cloud reparse MFT record");
         assert_eq!(n2.size, 100_000);
-        assert_eq!(n2.alloc, 0);
-        assert!(n2.is_cloud());
+        assert_eq!(n2.alloc, 8192);
+        assert!(!n2.is_cloud());
+
+        let mut d_sparse = data_runs(100_000);
+        d_sparse[40..48].copy_from_slice(&0u64.to_le_bytes());
+        let mut r3 = record_with(&[file_name(5, 1, "onedrive_stub.iso"), d_sparse, resident(0xC0, &rp)]);
+        let (_, n3) = parse(&mut r3).expect("dehydrated cloud reparse MFT record");
+        assert_eq!(n3.size, 100_000);
+        assert_eq!(n3.alloc, 0);
+        assert!(n3.is_cloud());
 
         assert!(is_cloud_placeholder(FILE_ATTRIBUTE_OFFLINE.0, 0));
         assert!(is_cloud_placeholder(FILE_ATTRIBUTE_RECALL_ON_OPEN.0, 0));
-        assert!(is_cloud_placeholder(FILE_ATTRIBUTE_REPARSE_POINT.0, 0x9000_101A));
+        assert!(is_cloud_placeholder(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0, 0x9000_101A));
+        assert!(!is_cloud_placeholder(FILE_ATTRIBUTE_REPARSE_POINT.0, 0x9000_101A));
         assert!(!is_cloud_placeholder(FILE_ATTRIBUTE_ARCHIVE.0, 0));
         assert!(!is_cloud_placeholder(FILE_ATTRIBUTE_REPARSE_POINT.0, 0xA000_0003));
     }

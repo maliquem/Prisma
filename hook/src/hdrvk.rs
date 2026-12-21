@@ -317,7 +317,7 @@ impl LowLatency2State {
         }
     }
 
-    unsafe fn do_sleep(&mut self, dev: &Dev, fns: LowLatency2Fns, sc: vk::SwapchainKHR) -> bool {
+    unsafe fn do_sleep(&mut self, dev: &Dev, fns: LowLatency2Fns, sc: vk::SwapchainKHR, interval_us: u32) -> bool {
         let Some(sem) = self.ensure_semaphore(dev) else { return false };
         let val = self.sleep_val.wrapping_add(1).max(1);
         let info = LatencySleepInfoNv {
@@ -338,8 +338,12 @@ impl LowLatency2State {
             p_semaphores: &sem,
             p_values: &val,
         };
-        let wr = (fns.wait_semaphores)(dev.fns.handle(), &wait_info, 50_000_000);
-        if !matches!(wr, vk::Result::SUCCESS | vk::Result::TIMEOUT) {
+        let timeout_ns = (interval_us as u64)
+            .saturating_mul(1_000)
+            .saturating_add(50_000_000)
+            .clamp(100_000_000, 250_000_000);
+        let wr = (fns.wait_semaphores)(dev.fns.handle(), &wait_info, timeout_ns);
+        if wr != vk::Result::SUCCESS {
             return false;
         }
         self.present_id = self.present_id.wrapping_add(1);
@@ -678,43 +682,76 @@ unsafe extern "system" fn create_device(phys: vk::PhysicalDevice, info: *const v
     let app_has_pt = dev_exts.iter().any(|p| CStr::from_ptr(*p) == EXT_PRESENT_TIMING_NAME);
     let driver_has_pt = !app_has_pt && hdr::wanted() && has_driver_ext(EXT_PRESENT_TIMING_NAME);
     let app_has_ll2 = dev_exts.iter().any(|p| CStr::from_ptr(*p) == NV_LOW_LATENCY2_NAME);
-    let driver_has_ll2 = !app_has_ll2 && has_driver_ext(NV_LOW_LATENCY2_NAME);
+    // `VK_NV_low_latency2` exige timeline semaphores habilitados e só é injetada quando o jogo não a usa.
+    let app_has_tl_ext = dev_exts.iter().any(|p| CStr::from_ptr(*p) == c"VK_KHR_timeline_semaphore");
+    let phys_api = inst.fns.get_physical_device_properties(phys).api_version;
+    let v12_in_chain = find::<vk::PhysicalDeviceVulkan12Features>(i.p_next, vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    let tl_in_chain = find::<vk::PhysicalDeviceTimelineSemaphoreFeatures>(i.p_next, vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
+    let tl_already_on = v12_in_chain.is_some_and(|f| (*f).timeline_semaphore == vk::TRUE)
+        || tl_in_chain.is_some_and(|f| (*f).timeline_semaphore == vk::TRUE);
+    let can_enable_tl = tl_already_on
+        || (v12_in_chain.is_none()
+            && tl_in_chain.is_none()
+            && (phys_api >= vk::API_VERSION_1_2 || app_has_tl_ext || has_driver_ext(c"VK_KHR_timeline_semaphore")));
+    let need_tl_ext = !tl_already_on && phys_api < vk::API_VERSION_1_2 && !app_has_tl_ext;
+    let driver_has_ll2 = !app_has_ll2 && can_enable_tl && has_driver_ext(NV_LOW_LATENCY2_NAME);
 
     let mut pt_enabled = false;
-    let mut ll2_enabled = app_has_ll2;
+    let mut ll2_enabled = false;
     let mut r = vk::Result::ERROR_EXTENSION_NOT_PRESENT;
-    if driver_has_pt || driver_has_ll2 {
+
+    let mut try_create = |use_pt: bool, use_ll2: bool| -> vk::Result {
         let mut more: Vec<*const c_char> = dev_exts.to_vec();
-        if driver_has_pt {
+        if use_pt {
             more.push(EXT_PRESENT_TIMING_NAME.as_ptr());
         }
-        if driver_has_ll2 {
+        if use_ll2 {
             more.push(NV_LOW_LATENCY2_NAME.as_ptr());
+            if need_tl_ext {
+                more.push(c"VK_KHR_timeline_semaphore".as_ptr());
+            }
         }
-        let mut feat = PhysicalDevicePresentTimingFeaturesExt {
+        let mut head = i.p_next;
+        let mut tl_feat = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        if use_ll2 && !tl_already_on {
+            tl_feat.p_next = head as *mut c_void;
+            head = &mut tl_feat as *mut _ as *const c_void;
+        }
+        let mut pt_feat = PhysicalDevicePresentTimingFeaturesExt {
             s_type: STYPE_PHYS_PRESENT_TIMING_FEATURES,
-            p_next: i.p_next as *mut c_void,
+            p_next: head as *mut c_void,
             present_timing: vk::TRUE,
             present_at_absolute_time: vk::FALSE,
             present_at_relative_time: vk::FALSE,
         };
+        if use_pt
+            && find::<PhysicalDevicePresentTimingFeaturesExt>(i.p_next, vk::StructureType::from_raw(STYPE_PHYS_PRESENT_TIMING_FEATURES)).is_none()
+        {
+            head = &mut pt_feat as *mut _ as *const c_void;
+        }
         let mut with = *i;
         with.enabled_extension_count = more.len() as u32;
         with.pp_enabled_extension_names = more.as_ptr();
-        if driver_has_pt
-            && find::<PhysicalDevicePresentTimingFeaturesExt>(i.p_next, vk::StructureType::from_raw(STYPE_PHYS_PRESENT_TIMING_FEATURES)).is_none()
-        {
-            with.p_next = &mut feat as *mut _ as *const c_void;
-        }
-        r = create(phys, &with, alloc, out);
+        with.p_next = head;
+        link.u = below as *mut c_void;
+        create(phys, &with, alloc, out)
+    };
+
+    if driver_has_pt || driver_has_ll2 {
+        r = try_create(driver_has_pt, driver_has_ll2);
         if r == vk::Result::SUCCESS {
             pt_enabled = driver_has_pt;
-            ll2_enabled = app_has_ll2 || driver_has_ll2;
-        } else {
-            link.u = below as *mut c_void;
+            ll2_enabled = driver_has_ll2;
+        } else if driver_has_pt && driver_has_ll2 {
+            // Falha ao injetar `VK_NV_low_latency2` não deve derrubar `VK_EXT_present_timing`.
+            r = try_create(true, false);
+            if r == vk::Result::SUCCESS {
+                pt_enabled = true;
+            }
         }
     }
     if r != vk::Result::SUCCESS {
+        link.u = below as *mut c_void;
         r = create(phys, info, alloc, out);
     }
     if r != vk::Result::SUCCESS {
@@ -812,6 +849,7 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: *const vk::A
     {
         let mut st = lock(&dev.ll2_state);
         if st.sem != vk::Semaphore::null() {
+            let _ = dev.fns.device_wait_idle();
             dev.fns.destroy_semaphore(st.sem, None);
             st.sem = vk::Semaphore::null();
         }
@@ -1429,7 +1467,7 @@ unsafe extern "system" fn create_swapchain(device: vk::Device, info: *const vk::
     }
     let queried_stages = dev.present_timing.and_then(|_| query_present_timing_stages(dev, g.surface));
     let mut pt_active = false;
-    let r = if queried_stages.is_some() {
+    let mut r = if queried_stages.is_some() {
         real.flags = vk::SwapchainCreateFlagsKHR::from_raw(VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT);
         let first = call(&real);
         if first == vk::Result::SUCCESS {
@@ -1437,11 +1475,20 @@ unsafe extern "system" fn create_swapchain(device: vk::Device, info: *const vk::
             first
         } else {
             real.flags = vk::SwapchainCreateFlagsKHR::empty();
+            real.old_swapchain = vk::SwapchainKHR::null();
             call(&real)
         }
     } else {
         call(&real)
     };
+    if r != vk::Result::SUCCESS && ll2_chained {
+        // Rejeição de `SwapchainLatencyCreateInfoNv` não deve derrubar o swapchain HDR para SDR.
+        real.p_next = ll2_ci.p_next;
+        real.flags = vk::SwapchainCreateFlagsKHR::empty();
+        real.old_swapchain = vk::SwapchainKHR::null();
+        pt_active = false;
+        r = call(&real);
+    }
     if let Some((link, was)) = back {
         *link = was;
     }
@@ -1753,10 +1800,11 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
         res = hdr::passthrough(|| next(queue, &copy));
     }
     if let Some((ll2, sc, eff_milli, s)) = vk_reflex {
+        let interval_us = (1_000_000_000u64 / eff_milli as u64).max(1) as u32;
         let slept = {
             let mut st = lock(&dev.ll2_state);
             st.mark(dev, ll2, sc, NV_LATENCY_MARKER_PRESENT_END);
-            st.do_sleep(dev, ll2, sc)
+            st.do_sleep(dev, ll2, sc, interval_us)
         };
         if slept {
             s.waits.fetch_add(1, Relaxed);

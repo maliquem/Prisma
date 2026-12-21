@@ -5661,3 +5661,116 @@ modificados	modificados
 removidos	eliminados
 iguais	iguales
 chave(s) HKCU	clave(s) HKCU
+
+Preditivo (Zero-Fila)	Predictivo (Cero cola)
+Preditivo	Predictivo
+Eco 2º plano	Eco 2.º plano
+Economia em 2º plano (30 FPS)	Ahorro en 2.º plano (30 FPS)
+Presets ({} Hz):	Preajustes ({} Hz):
+VRR Ideal ({})	VRR ideal ({})
+÷2 Exato ({})	÷2 exacto ({})
+÷3 Exato ({})	÷3 exacto ({})
+÷4 Exato ({})	÷4 exacto ({})
+Ajusta o DynamicCap 2.0 ao joelho da curva FPS/Watt mantendo P1 acima do piso VRR.	Ajusta DynamicCap 2.0 al codo de la curva FPS/W manteniendo P1 sobre el piso VRR.
+Ative o Limitador no modo Dinâmico para o controle automático W/FPS atuar no jogo.	Activa el Limitador en modo Dinámico para que actúe el control automático W/FPS.
+Reduz para 30 FPS sem foco e 15 FPS minimizado; recupera a fase instantaneamente ao voltar.	Reduce a 30 FPS sin foco y 15 FPS minimizado; recupera la fase al volver.
+Disponível com Injeção ativa: economiza GPU/energia ao dar Alt+Tab ou minimizar o jogo.	Disponible con Inyección activa: ahorra GPU y energía al usar Alt+Tab o minimizar.
+• Reflex / Anti-Lag 2 / XeLL: paridade multi-vendor de baixa latência (NVIDIA DX/Vulkan, AMD e Intel) e automático no Guarda FG.	• Reflex / Anti-Lag 2 / XeLL: paridad multivendedor de baja latencia (NVIDIA DX/Vulkan, AMD e Intel) y automático con Guarda FG.
+• Latent Sync: empurra o tearing para fora da tela com espera híbrida MWAITX/TPAUSE; exige janela sem borda e Upgrade Swapchain.	• Latent Sync: empuja el tearing fuera de pantalla con espera híbrida MWAITX/TPAUSE; requiere ventana sin bordes y Mejora de Swapchain.
+• Preditivo (Zero-Fila): mede a duração real do quadro e atrasa o início da simulação para latência mínima + telemetria de jitter (±µs).	• Predictivo (Cero cola): mide el trabajo real del fotograma y retrasa la simulación para latencia mínima + telemetría de jitter (±µs).
+URL, lote [01-12], magnet:? ou caminho .torrent…	URL, lote [01-12], magnet:? o ruta .torrent…
+{} downloads adicionados à fila.	{} descargas añadidas a la cola.
+Mirrors extras (opcional)	Mirrors extra (opcional)
+Fila: {}	Cola: {}
+Ao concluir fila: {}	Al terminar cola: {}
+Notificar	Notificar
+Suspender PC	Suspender PC
+Range 206	Range 206
+Fluxo único	Flujo único
+Fila de downloads concluída	Cola de descargas completada
+nenhuma URL, link magnet ou .torrent informado	no se indicó ninguna URL, enlace magnet ni .torrent
+nenhuma URL válida encontrada	no se encontró ninguna URL válida
+URL precisa começar com http://, https://, magnet:? ou apontar para um arquivo .torrent	La URL debe empezar por http://, https://, magnet:? o apuntar a un archivo .torrent
+servidor não suporta Range (206) para comparação multi-conexão	el servidor no admite Range (206) para comparar varias conexiones
+Mostra o que ocupa espaço, limpa caches seguros e encontra duplicados.	Muestra qué ocupa espacio, limpia cachés seguros y encuentra duplicados.
+Duplicados	Duplicados
+{} em disco	{} en disco
+Filtrar nesta lista…	Filtrar esta lista…
+Os {} maiores arquivos. Ctrl e Shift escolhem vários.	Los {} archivos más grandes. Ctrl y Shift seleccionan varios.
+Lixeira	Papelera
+Nuvem	Nube
+Enviar para a Lixeira	Enviar a la Papelera
+Os itens selecionados são protegidos pelo Windows.	Los elementos seleccionados están protegidos por Windows.
+{} itens ({}) serão enviados para a Lixeira.	{} elementos ({}) se enviarán a la Papelera.
+Clique num arquivo para escolher; Ctrl/Shift selecionam vários.	Haz clic en un archivo para elegir; Ctrl/Shift seleccionan varios.
+Apagar (Lixeira)	Eliminar (Papelera)
+{} lógico / {} em disco	{} lógico / {} en disco
+Itens enviados para a Lixeira	Elementos enviados a la Papelera
+Limpeza: {} liberados ({} itens; {} em uso pulados)	Limpieza: {} liberados ({} elementos; {} en uso omitidos)
+Limpeza: {} liberados ({} itens)	Limpieza: {} liberados ({} elementos)
+Nenhuma limpeza nesta sessão	Sin limpieza en esta sesión
+{} itens removidos	{} elementos eliminados
+Total recuperável	Total recuperable
+{} categorias	{} categorías
+Segurança	Seguridad
+Sem links · respeita sistema	Sin enlaces · respeta el sistema
+Última limpeza	Última limpieza
+Analisar limpeza	Analizar limpieza
+Limpando…	Limpiando…
+Limpar selecionados	Limpiar seleccionados
+Executar limpeza segura?	¿Ejecutar limpieza segura?
+Serão limpos {} ({} itens) nas categorias marcadas. Arquivos em uso são pulados com segurança.	Se limpiarán {} ({} elementos) en las categorías marcadas. Los archivos en uso se omiten de forma segura.
+Clique em Analisar limpeza para calcular temporários, caches de shader, Lixeira e artefatos dev.	Haz clic en Analizar limpieza para calcular temporales, cachés de shaders, Papelera y artefactos dev.
+Opt-in	Opcional
+{} itens · admin parcial	{} elementos · admin parcial
+Temporários antigos (> 24 h)	Temporales antiguos (> 24 h)
+%TEMP% e Windows\Temp com mais de 24h (pula arquivos em uso e temporários ativos do Prisma).	%TEMP% y Windows\Temp con más de 24 h (omite archivos en uso y temporales activos de Prisma).
+Caches de Atualização e Relatórios de Erro	Cachés de actualización e informes de error
+SoftwareDistribution\Download, WER ReportArchive/Queue e arquivos .dmp com mais de 30 dias.	SoftwareDistribution\Download, WER ReportArchive/Queue y archivos .dmp con más de 30 días.
+Caches de Shaders e GPU	Cachés de shaders y GPU
+DirectX D3DSCache, NVIDIA DXCache/GLCache e AMD DxCache (recompilados automaticamente).	DirectX D3DSCache, NVIDIA DXCache/GLCache y AMD DxCache (se recompilan automáticamente).
+Lixeira do Windows	Papelera de reciclaje de Windows
+Esvazia permanentemente os itens acumulados na Lixeira de todos os discos.	Vacía permanentemente los elementos acumulados en la Papelera de todos los discos.
+Artefatos de Compilação/Dev (Opt-in)	Artefactos de compilación/dev (opcional)
+Pastas regeneráveis antigas (> 14 dias): target/ (Rust), node_modules/ (JS) e __pycache__/.	Carpetas regenerables antiguas (> 14 días): target/ (Rust), node_modules/ (JS) y __pycache__/.
+Analise um disco primeiro para procurar arquivos duplicados.	Analiza un disco primero para buscar archivos duplicados.
+O localizador em 3 etapas pula arquivos na nuvem (0 B em disco) sem hidratar nada.	El buscador en 3 etapas omite archivos en la nube (0 B en disco) sin hidratar nada.
+Etapa 1/3 · Tamanho	Etapa 1/3 · Tamaño
+Etapa 2/3 · 2×4 KiB	Etapa 2/3 · 2×4 KiB
+Etapa 3/3 · SHA-256	Etapa 3/3 · SHA-256
+Grupos duplicados	Grupos duplicados
+Espaço recuperável	Espacio recuperable
+Mantendo 1 cópia por grupo	Conservando 1 copia por grupo
+Motor 3 etapas	Motor de 3 etapas
+Pula nuvem automaticamente	Omite la nube automáticamente
+Procurar duplicados	Buscar duplicados
+Lixeira ({})	Papelera ({})
+Enviar duplicados para a Lixeira?	¿Enviar duplicados a la Papelera?
+{} arquivos selecionados ({}) serão enviados para a Lixeira.	{} archivos seleccionados ({}) se enviarán a la Papelera.
+Manter mais recente	Conservar más reciente
+Manter mais antigo	Conservar más antiguo
+Nenhum arquivo duplicado encontrado acima do tamanho mínimo escolhido.	No se encontraron archivos duplicados por encima del tamaño mínimo elegido.
+Escolha o tamanho mínimo e clique em Procurar duplicados.	Elige el tamaño mínimo y haz clic en Buscar duplicados.
+{} cópias · {} cada · {} recuperáveis · SHA-256 {}…	{} copias · {} cada una · {} recuperables · SHA-256 {}…
+mais recente	más reciente
+Digite parte do nome. Dicas: ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra · docs\nota · > comando	Escribe parte del nombre. Trucos: ext:pdf · folder: · size:>100mb · dm:7d · *.mp4 · !palabra · docs\nota · > comando
+Digite parte do nome. Dicas: ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra · docs\nota	Escribe parte del nombre. Trucos: ext:pdf · folder: · size:>100mb · dm:7d · *.mp4 · !palabra · docs\nota
+Filtra por tamanho, ex.: size:>100mb ou size:10mb..500mb	Filtra por tamaño, ej.: size:>100mb o size:10mb..500mb
+Filtra por data, ex.: dm:hoje, dm:7d, dm:2026 ou dm:>2026-01-01	Filtra por fecha, ej.: dm:today, dm:7d, dm:2026 o dm:>2026-01-01
+> comando · ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4	> comando · ext:pdf · folder: · size:>100mb · dm:7d · *.mp4
+ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra	ext:pdf · folder: · size:>100mb · dm:7d · *.mp4 · !palabra
+Tempo em temp. crítica	Tiempo en temp. crítica
+Tempo em temp. elevada	Tiempo en temp. elevada
+Otimizar (TRIM)	Optimizar (TRIM)
+Desfragmentar	Desfragmentar
+Otimizar (TRIM) {}	Optimizar (TRIM) {}
+Desfragmentar {}	Desfragmentar {}
+Otimização (TRIM) concluída.	Optimización (TRIM) completada.
+Desfragmentação concluída.	Desfragmentación completada.
+Vida útil estimada	Vida útil estimada
+Média de escrita	Promedio de escritura
+{} GB/dia	{} GB/día
+> 50 anos	> 50 años
+< 1 mês	< 1 mes
+~{} meses	~{} meses
+~{} anos	~{} años

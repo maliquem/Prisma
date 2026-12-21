@@ -427,6 +427,7 @@
   }
 
   chrome.runtime?.onMessage?.addListener((msg, _sender, sendResponse) => {
+    if (window !== window.top) return;
     if (msg?.type === "get_page_video_url") {
       sendResponse({ url: resolvePageVideoUrl() });
     } else if (msg?.type === "collect_page_links") {

@@ -2,14 +2,28 @@
 //! Zero travessia de junções/symlinks, respeito estrito a `erase::protected()` e zero hidratação
 //! de arquivos em nuvem (OneDrive / Google Drive / Prisma Drive).
 
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::PCWSTR;
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FindFirstFileExW, FindExInfoBasic, FindExSearchNameMatch, GetFileAttributesW,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, SetFileAttributesW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_FLAGS, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
+};
 use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHQueryRecycleBinW, FOLDERID_LocalAppData, FOLDERID_Profile,
     FOLDERID_ProgramData, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
@@ -90,16 +104,55 @@ fn is_locked_err(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(5 | 32 | 33)) || e.kind() == std::io::ErrorKind::PermissionDenied
 }
 
-/// Valida se `path` é um alvo seguro para limpeza:
-/// - Rejeita caminhos vazios, `..` (traversal) e qualquer junção/symlink.
-/// - Exige `erase::refusal(path, pr).is_none()` para todo caminho geral.
-/// - Para `allow_win_cache == true`, libera exclusivamente descendentes diretos dentro de
-///   `<Windows>\Temp\*` ou `<Windows>\SoftwareDistribution\Download\*` (nunca as raízes).
-pub fn is_safe_clean_target(path: &Path, pr: &erase::Protected, allow_win_cache: bool) -> bool {
-    if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return false;
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
-    if super::is_link(path) {
+}
+
+/// Verifica se um caminho existente é junção/symlink (reparse point substituto) usando `\\?\`.
+/// Se não existir (`NotFound`), retorna `Ok(false)`; se houver erro inesperado, falha fechado (`Err`).
+fn check_surrogate_reparse(path: &Path) -> Result<bool, ()> {
+    let wide = HSTRING::from(mft::long_path_str(path));
+    let attr = unsafe { GetFileAttributesW(&wide) };
+    if attr == INVALID_FILE_ATTRIBUTES {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(false);
+        }
+        return Err(());
+    }
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return Ok(false);
+    }
+    let mut d = WIN32_FIND_DATAW::default();
+    let Ok(h) = (unsafe {
+        FindFirstFileExW(
+            &wide,
+            FindExInfoBasic,
+            &mut d as *mut _ as *mut c_void,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_FLAGS(0),
+        )
+    }) else {
+        return Err(());
+    };
+    let _fh = mft::FindHandle(h);
+    Ok((d.dwReserved0 & mft::REPARSE_SURROGATE_BIT) != 0)
+}
+
+fn is_safe_clean_path(path: &Path, pr: &erase::Protected, allow_win_cache: bool) -> bool {
+    if path.as_os_str().is_empty()
+        || !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
         return false;
     }
     if erase::refusal(path, pr).is_none() {
@@ -124,6 +177,120 @@ pub fn is_safe_clean_target(path: &Path, pr: &erase::Protected, allow_win_cache:
                 .strip_prefix(root.as_str())
                 .is_some_and(|rest| rest.starts_with('\\') && rest.len() > 1)
     })
+}
+
+/// Valida se `path` é um alvo seguro para limpeza:
+/// - Exige caminho absoluto sem `.` nem `..` (traversal).
+/// - Rejeita junção/symlink no alvo ou em qualquer ancestral existente (fail-closed).
+/// - Exige `erase::refusal(path, pr).is_none()` para todo caminho geral.
+/// - Para `allow_win_cache == true`, libera exclusivamente descendentes diretos dentro de
+///   `<Windows>\Temp\*` ou `<Windows>\SoftwareDistribution\Download\*` (nunca as raízes).
+pub fn is_safe_clean_target(path: &Path, pr: &erase::Protected, allow_win_cache: bool) -> bool {
+    if !is_safe_clean_path(path, pr, allow_win_cache) {
+        return false;
+    }
+    // Verifica o alvo e todos os ancestrais (até a raiz do volume) contra junções/symlinks.
+    for anc in path.ancestors() {
+        if anc.parent().is_none() {
+            break;
+        }
+        match check_surrogate_reparse(anc) {
+            Ok(false) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Validação ao vivo pré-exclusão com handle aberto (`FILE_FLAG_OPEN_REPARSE_POINT`) +
+/// `GetFinalPathNameByHandleW`, eliminando TOCTOU de troca de ancestral por junção e evitando nuvem.
+/// Retorna `Ok(true)` se seguro para apagar, `Ok(false)` se já sumiu (`NotFound`), `Err(())` se recusado.
+fn verify_live_clean_target(path: &Path, pr: &erase::Protected, allow_win_cache: bool) -> Result<bool, ()> {
+    if !is_safe_clean_target(path, pr, allow_win_cache) {
+        return Err(());
+    }
+    let lp = mft::long_path_str(path);
+    let wide = HSTRING::from(&lp);
+    let h = match unsafe {
+        CreateFileW(
+            &wide,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(h) if h != INVALID_HANDLE_VALUE => HandleGuard(h),
+        _ => {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                return Ok(false);
+            }
+            return Err(());
+        }
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(h.0, &mut info) }.is_err() {
+        return Err(());
+    }
+    if (info.dwFileAttributes & mft::CLOUD_ATTR_MASK) != 0 {
+        return Err(());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        if check_surrogate_reparse(path) != Ok(false) {
+            return Err(());
+        }
+    }
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetFinalPathNameByHandleW(h.0, &mut buf, FILE_NAME_NORMALIZED) } as usize;
+    if n == 0 {
+        return Err(());
+    }
+    if n >= buf.len() {
+        buf.resize(n + 1, 0);
+        let n2 = unsafe { GetFinalPathNameByHandleW(h.0, &mut buf, FILE_NAME_NORMALIZED) } as usize;
+        if n2 == 0 || n2 >= buf.len() {
+            return Err(());
+        }
+        buf.truncate(n2);
+    } else {
+        buf.truncate(n);
+    }
+    let resolved_raw = String::from_utf16_lossy(&buf);
+    let resolved_clean = if let Some(unc) = resolved_raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        resolved_raw.strip_prefix(r"\\?\").unwrap_or(&resolved_raw).to_string()
+    };
+    if !is_safe_clean_path(Path::new(&resolved_clean), pr, allow_win_cache) {
+        return Err(());
+    }
+    Ok(true)
+}
+
+fn remove_file_safe(path: &Path) -> std::io::Result<()> {
+    let lp = mft::long_path_str(path);
+    match std::fs::remove_file(&lp) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Tenta remover atributo READONLY antes de desistir como bloqueado.
+            let wide = HSTRING::from(&lp);
+            let attr = unsafe { GetFileAttributesW(&wide) };
+            if attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY.0) != 0 {
+                let _ = unsafe { SetFileAttributesW(&wide, FILE_FLAGS_AND_ATTRIBUTES(attr & !FILE_ATTRIBUTE_READONLY.0)) };
+                match std::fs::remove_file(&lp) {
+                    Ok(()) => return Ok(()),
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e2) => return Err(e2),
+                }
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Consulta ao vivo o tamanho (bytes) e a quantidade de itens da Lixeira do Windows.
@@ -224,7 +391,8 @@ fn collect_files_under(
 }
 
 /// Soma tamanho, contagem de arquivos e `mtime` mais recente sob uma pasta de artefato sem seguir links.
-fn measure_artifact_dir(root: &Path, cancel: &AtomicBool, deadline: Instant) -> (u64, u64, u64) {
+/// Falha fechado (`None`) se cancelado, expirar o orçamento de tempo ou atingir o limite de pastas.
+fn measure_artifact_dir(root: &Path, cancel: &AtomicBool, deadline: Instant) -> Option<(u64, u64, u64)> {
     let mut bytes = 0u64;
     let mut files = 0u64;
     let mut newest = 0u64;
@@ -232,10 +400,10 @@ fn measure_artifact_dir(root: &Path, cancel: &AtomicBool, deadline: Instant) -> 
     let mut dirs_seen = 0usize;
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline || dirs_seen >= 8_000 {
-            break;
+            return None;
         }
         dirs_seen += 1;
-        let Some((entries, names)) = mft::read_dir_win32(&dir, false) else { continue };
+        let Some((entries, names)) = mft::read_dir_win32(&dir, false) else { return None };
         for e in entries {
             if e.is_surrogate {
                 continue;
@@ -253,7 +421,7 @@ fn measure_artifact_dir(root: &Path, cancel: &AtomicBool, deadline: Instant) -> 
             }
         }
     }
-    (bytes, files, newest)
+    Some((bytes, files, newest))
 }
 
 /// Varre raízes de código do usuário buscando artefatos regeneráveis antigos (`> min_age_days`):
@@ -328,7 +496,9 @@ pub fn scan_dev_artifacts_in(
                 if !is_safe_clean_target(&child, &pr, false) {
                     continue;
                 }
-                let (bytes, files, newest) = measure_artifact_dir(&child, cancel, deadline);
+                let Some((bytes, files, newest)) = measure_artifact_dir(&child, cancel, deadline) else {
+                    continue;
+                };
                 let latest = newest.max(e.mtime as u64).max(manifest_mtime);
                 if files > 0 && latest > 0 && now.saturating_sub(latest) >= min_age_secs {
                     out.push(CleanEntry {
@@ -495,7 +665,7 @@ fn remove_tree_no_links(
     cancel: &AtomicBool,
     report: &mut CleanReport,
 ) {
-    if !is_safe_clean_target(root, pr, allow_win_cache) {
+    if verify_live_clean_target(root, pr, allow_win_cache) != Ok(true) {
         return;
     }
     let mut to_scan = vec![root.to_path_buf()];
@@ -509,21 +679,21 @@ fn remove_tree_no_links(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if e.is_surrogate {
+            if e.is_surrogate || e.is_cloud {
                 continue;
             }
             let off = e.name_off as usize;
             let len = e.name_len as usize;
             let Ok(name) = std::str::from_utf8(&names[off..off + len]) else { continue };
             let child = dir.join(name);
-            if super::is_link(&child) || !is_safe_clean_target(&child, pr, allow_win_cache) {
+            if verify_live_clean_target(&child, pr, allow_win_cache) != Ok(true) {
                 continue;
             }
             if e.is_dir {
                 to_scan.push(child.clone());
                 to_remove.push(child);
             } else {
-                match std::fs::remove_file(&child) {
+                match remove_file_safe(&child) {
                     Ok(()) => {
                         report.freed_bytes = report.freed_bytes.saturating_add(e.size);
                         report.removed_items = report.removed_items.saturating_add(1);
@@ -541,7 +711,7 @@ fn remove_tree_no_links(
         }
     }
     for d in to_remove.into_iter().rev() {
-        let _ = std::fs::remove_dir(&d);
+        let _ = std::fs::remove_dir(mft::long_path_str(&d));
     }
 }
 
@@ -588,11 +758,11 @@ pub fn execute_clean(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if is_safe_clean_target(&entry.path, &pr, entry.allow_win_cache) {
+            if verify_live_clean_target(&entry.path, &pr, entry.allow_win_cache) == Ok(true) {
                 if entry.is_dir {
                     remove_tree_no_links(&entry.path, &pr, entry.allow_win_cache, cancel, &mut report);
                 } else {
-                    match std::fs::remove_file(&entry.path) {
+                    match remove_file_safe(&entry.path) {
                         Ok(()) => {
                             report.freed_bytes = report.freed_bytes.saturating_add(entry.bytes);
                             report.removed_items = report.removed_items.saturating_add(1);
@@ -649,9 +819,29 @@ pub struct DupProgress {
     pub cancel: AtomicBool,
 }
 
-fn partial_hash_4k(path: &str, expected_size: u64) -> Option<([u8; 32], u64)> {
-    let mut f = File::open(path).ok()?;
+fn open_local_no_recall(path: &str) -> Option<(File, std::fs::Metadata, Option<(u32, u64)>)> {
+    let lp = mft::long_path_str(Path::new(path));
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
+        .open(&lp)
+        .ok()?;
     let meta = f.metadata().ok()?;
+    if (meta.file_attributes() & mft::CLOUD_ATTR_MASK) != 0 {
+        return None;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let fid = if unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.is_ok() {
+        let id = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Some((info.dwVolumeSerialNumber, id))
+    } else {
+        None
+    };
+    Some((f, meta, fid))
+}
+
+fn partial_hash_4k(path: &str, expected_size: u64) -> Option<([u8; 32], u64, Option<(u32, u64)>)> {
+    let (mut f, meta, fid) = open_local_no_recall(path)?;
     if meta.len() != expected_size {
         return None;
     }
@@ -674,13 +864,17 @@ fn partial_hash_4k(path: &str, expected_size: u64) -> Option<([u8; 32], u64)> {
         f.read_exact(&mut buf).ok()?;
         sha.add(&buf).ok()?;
     }
-    Some((sha.finish().ok()?, mtime))
+    Some((sha.finish().ok()?, mtime, fid))
 }
 
-fn full_sha256_file(path: &str, cancel: &AtomicBool) -> Option<[u8; 32]> {
-    let mut f = File::open(path).ok()?;
+fn full_sha256_file(path: &str, expected_size: u64, cancel: &AtomicBool) -> Option<[u8; 32]> {
+    let (mut f, meta, _) = open_local_no_recall(path)?;
+    if meta.len() != expected_size {
+        return None;
+    }
     let sha = Sha::new().ok()?;
     let mut buf = vec![0u8; 64 * 1024];
+    let mut total_read = 0u64;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -689,7 +883,14 @@ fn full_sha256_file(path: &str, cancel: &AtomicBool) -> Option<[u8; 32]> {
         if n == 0 {
             break;
         }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > expected_size {
+            return None;
+        }
         sha.add(&buf[..n]).ok()?;
+    }
+    if total_read != expected_size {
+        return None;
     }
     sha.finish().ok()
 }
@@ -761,7 +962,7 @@ fn run_stages_2_3(
     }
     let next = AtomicUsize::new(0);
     let workers = 4usize.min(stage2_work.len());
-    let stage2_parts: Vec<Vec<(u64, [u8; 32], DupFile)>> = std::thread::scope(|sc| {
+    let stage2_parts: Vec<Vec<(u64, [u8; 32], Option<(u32, u64)>, DupFile)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..workers)
             .map(|_| {
                 let work = &stage2_work;
@@ -777,8 +978,8 @@ fn run_stages_2_3(
                             break;
                         }
                         let (id, size, ref path) = work[i];
-                        if let Some((ph, mtime)) = partial_hash_4k(path, size) {
-                            out.push((size, ph, DupFile { node_id: id, path: path.clone(), mtime }));
+                        if let Some((ph, mtime, fid)) = partial_hash_4k(path, size) {
+                            out.push((size, ph, fid, DupFile { node_id: id, path: path.clone(), mtime }));
                         }
                         if let Some(p) = progress {
                             p.done.fetch_add(1, Ordering::Relaxed);
@@ -794,9 +995,16 @@ fn run_stages_2_3(
         return Vec::new();
     }
 
+    // Deduplica hardlinks (mesmo `(vol_serial, file_id)` NTFS) para nunca reportar o mesmo inode como duplicado.
+    let mut seen_fids: HashSet<(u32, u64)> = HashSet::new();
     let mut by_partial: HashMap<(u64, [u8; 32]), Vec<DupFile>> = HashMap::new();
     for part in stage2_parts {
-        for (size, ph, file) in part {
+        for (size, ph, fid, file) in part {
+            if let Some(id_pair) = fid {
+                if !seen_fids.insert(id_pair) {
+                    continue;
+                }
+            }
             by_partial.entry((size, ph)).or_default().push(file);
         }
     }
@@ -836,7 +1044,7 @@ fn run_stages_2_3(
                             break;
                         }
                         let (size, ref file) = work[i];
-                        if let Some(h) = full_sha256_file(&file.path, cancel) {
+                        if let Some(h) = full_sha256_file(&file.path, size, cancel) {
                             out.push((size, h, file.clone()));
                         }
                         if let Some(p) = progress {
@@ -889,18 +1097,19 @@ pub fn find_duplicates(
 
 /// Executa o localizador de duplicados travando `slot` apenas durante a Etapa 1 (em RAM, ~ms)
 /// e liberando o mutex antes de toda leitura de disco nas Etapas 2 e 3 (zero travamento de UI).
+/// Devolve `(scan.version, grupos)` para invalidar resultados se o disco/árvore mudar no meio.
 pub fn find_duplicates_from_slot(
     slot: &mft::Slot,
     min_size: u64,
     cancel: &AtomicBool,
     progress: Option<&DupProgress>,
-) -> Option<Vec<DuplicateGroup>> {
-    let stage2_work = {
+) -> Option<(u32, Vec<DuplicateGroup>)> {
+    let (scan_ver, stage2_work) = {
         let g = slot.lock().unwrap_or_else(|e| e.into_inner());
         let scan = g.as_ref()?;
-        stage1_candidates(scan, min_size, cancel, progress)
+        (scan.version, stage1_candidates(scan, min_size, cancel, progress))
     };
-    Some(run_stages_2_3(stage2_work, cancel, progress))
+    Some((scan_ver, run_stages_2_3(stage2_work, cancel, progress)))
 }
 
 /// Seleciona todas as cópias exceto a mais recente de cada grupo (para envio à Lixeira).
@@ -996,8 +1205,8 @@ mod tests {
         }
 
         // Confirma colisão na Etapa 2 para `same_ends_*` e separação na Etapa 3.
-        let (ph_b1, _) = partial_hash_4k(&fb1.to_string_lossy(), 16 * 1024).unwrap();
-        let (ph_b2, _) = partial_hash_4k(&fb2.to_string_lossy(), 16 * 1024).unwrap();
+        let (ph_b1, _, _) = partial_hash_4k(&fb1.to_string_lossy(), 16 * 1024).unwrap();
+        let (ph_b2, _, _) = partial_hash_4k(&fb2.to_string_lossy(), 16 * 1024).unwrap();
         assert_eq!(ph_b1, ph_b2);
 
         let cancel = AtomicBool::new(false);
@@ -1036,6 +1245,8 @@ mod tests {
         assert!(!is_safe_clean_target(&win.join("System32\\cmd.exe"), &pr, true));
         assert!(!is_safe_clean_target(&win.join("Temp"), &pr, true));
         assert!(!is_safe_clean_target(&win.join("Temp\\..\\System32\\a.dll"), &pr, true));
+        assert!(!is_safe_clean_target(Path::new("relative\\temp.tmp"), &pr, false));
+        assert!(!is_safe_clean_target(&win.join("Temp\\."), &pr, true));
         assert!(!is_safe_clean_target(&crate::config::data_dir().join("config.txt"), &pr, true));
         // Descendente direto em Windows\Temp só passa com allow_win_cache = true.
         assert!(!is_safe_clean_target(&win.join("Temp\\old.tmp"), &pr, false));

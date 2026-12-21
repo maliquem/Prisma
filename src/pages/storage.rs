@@ -339,7 +339,7 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
             s.view = view;
         }
         if s.view == 1 {
-            draw_tools(ui, app, &mut s, r);
+            draw_tools(ui, app, &mut s, r, &health);
         } else {
             draw_health(ui, app, r, &health);
         }
@@ -488,7 +488,7 @@ fn new_sheet(kind: Kind, vol: &Volume, d: &disks::Disk) -> Sheet {
     }
 }
 
-fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
+fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect, health: &std::collections::HashMap<u32, Health>) {
     if s.run.is_some() {
         return draw_run(ui, app, s, r);
     }
@@ -541,14 +541,15 @@ fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         ui.c.text_wrap(rect(x, y, w, chk_note_h + 4.0), chk_note, 11.5, MUTED, Weight::Regular);
         y += chk_note_h + 10.0;
 
-        let opt_lbl = if d.ssd { "Otimizar (TRIM)" } else { "Desfragmentar" };
+        let is_ssd = d.ssd || health.get(&d.number).is_some_and(|h| h.is_nvme);
+        let opt_lbl = if is_ssd { "Otimizar (TRIM)" } else { "Desfragmentar" };
         if ui.button("st-opt", rect(x, y, w, 34.0), opt_lbl, false) {
-            let title = if d.ssd {
+            let title = if is_ssd {
                 format!("Otimizar (TRIM) {}", vol_name(&vol))
             } else {
                 format!("Desfragmentar {}", vol_name(&vol))
             };
-            start(app, s, Job::Optimize { letter: l, ssd: d.ssd }, title);
+            start(app, s, Job::Optimize { letter: l, ssd: is_ssd }, title);
         }
         y += 42.0;
 
@@ -611,7 +612,7 @@ fn draw_run(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
     let x = r.x + 16.0;
     let w = r.w - 32.0;
     let mut y = r.y + 54.0;
-    ui.c.text_fit_raw(rect(x, y, w, 22.0), &run.title, 15.0, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(x, y, w, 22.0), &run.title, 15.0, TEXT, Align::Left, Weight::Semibold);
     y += 28.0;
     let (status, color) = match run.p.done {
         None => {

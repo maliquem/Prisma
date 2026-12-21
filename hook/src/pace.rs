@@ -808,6 +808,7 @@ impl PredictivePacer {
         self.initialized = false;
     }
 
+    #[cfg(test)]
     pub fn est_work_ticks(&self) -> i64 {
         self.est_work_ticks
     }
@@ -1326,18 +1327,25 @@ impl IntelXellState {
         false
     }
 
+    unsafe fn deinit(&mut self) {
+        if !self.ctx.is_null() {
+            if let Some(d) = self.destroy {
+                let _ = d(self.ctx);
+            }
+            self.ctx = std::ptr::null_mut();
+        }
+        self.last_dev = 0;
+        self.enabled = false;
+        self.last_us = 0;
+    }
+
     unsafe fn configure(&mut self, dev: Ptr, is_d3d11: bool, enable: bool, interval_us: u32) -> bool {
         if is_d3d11 || dev.is_null() || !self.probe() {
             return false;
         }
         let dev_id = dev as usize;
         if self.last_dev != dev_id || self.ctx.is_null() {
-            if !self.ctx.is_null() {
-                if let Some(d) = self.destroy {
-                    let _ = d(self.ctx);
-                }
-                self.ctx = std::ptr::null_mut();
-            }
+            self.deinit();
             let mut ctx: Ptr = std::ptr::null_mut();
             if (self.create_d3d12.unwrap())(dev, &mut ctx) != 0 || ctx.is_null() {
                 return false;
@@ -1396,18 +1404,50 @@ unsafe fn disable_all_vendor_ll(dev: Ptr, is_d3d11: bool) {
         return;
     }
     let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-    if r.enabled {
+    if r.enabled && !dev.is_null() {
         let _ = r.configure(dev, false, 0);
     }
+    r.enabled = false;
+    r.last_dev = 0;
+    r.last_us = 0;
     drop(r);
     let mut a = AMD_ANTILAG2.lock().unwrap_or_else(|e| e.into_inner());
-    if a.enabled {
+    if a.enabled && !dev.is_null() {
         let _ = a.configure(dev, is_d3d11, false, 0);
     }
+    a.deinit();
     drop(a);
     let mut x = INTEL_XELL.lock().unwrap_or_else(|e| e.into_inner());
-    if x.enabled {
+    if x.enabled && !dev.is_null() {
         let _ = x.configure(dev, is_d3d11, false, 0);
+    }
+    x.deinit();
+}
+
+unsafe fn release_vendor_ll_for_device(dev: Ptr) {
+    if dev.is_null() {
+        return;
+    }
+    let dev_id = dev as usize;
+    {
+        let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
+        if r.last_dev == dev_id {
+            r.last_dev = 0;
+            r.enabled = false;
+            r.last_us = 0;
+        }
+    }
+    {
+        let mut a = AMD_ANTILAG2.lock().unwrap_or_else(|e| e.into_inner());
+        if a.inited_dev == dev_id {
+            a.deinit();
+        }
+    }
+    {
+        let mut x = INTEL_XELL.lock().unwrap_or_else(|e| e.into_inner());
+        if x.last_dev == dev_id {
+            x.deinit();
+        }
     }
 }
 
@@ -1535,7 +1575,6 @@ unsafe fn release_com_pair((dev, ctx): (Ptr, Ptr)) {
     }
 }
 
-#[derive(Clone, Copy)]
 struct ChainSnapshot {
     dev: Ptr,
     d3d11_ctx: Ptr,
@@ -1545,6 +1584,31 @@ struct ChainSnapshot {
     windowed_tearing_ok: bool,
     bg_state: u8,
     focus_returned: bool,
+}
+
+impl ChainSnapshot {
+    unsafe fn from_entry(e: &ChainEntry, focus_returned: bool) -> Self {
+        crate::add_ref(e.dev);
+        crate::add_ref(e.d3d11_ctx);
+        Self {
+            dev: e.dev,
+            d3d11_ctx: e.d3d11_ctx,
+            is_d3d11: e.is_d3d11,
+            hwnd: e.hwnd,
+            pixels: e.width as u64 * e.height as u64,
+            windowed_tearing_ok: e.windowed_tearing_ok,
+            bg_state: e.bg_state,
+            focus_returned,
+        }
+    }
+}
+
+impl Drop for ChainSnapshot {
+    fn drop(&mut self) {
+        unsafe {
+            release_com_pair((self.dev, self.d3d11_ctx));
+        }
+    }
 }
 
 struct ChainFastCache {
@@ -1610,11 +1674,14 @@ impl ChainFastCache {
         out
     }
 
-    fn dev_for(&self, chain: usize) -> Option<(Ptr, bool)> {
+    unsafe fn dev_for_owned(&self, chain: usize) -> Option<(Ptr, bool)> {
         self.slots
             .iter()
             .find(|s| s.chain == chain && !s.dev.is_null())
-            .map(|s| (s.dev, s.is_d3d11))
+            .map(|s| {
+                crate::add_ref(s.dev);
+                (s.dev, s.is_d3d11)
+            })
     }
 }
 
@@ -1640,42 +1707,25 @@ unsafe fn query_chain_snapshot(
             cached_hwnd = e.hwnd;
             let tick = e.tearing_tick;
             e.tearing_tick = tick.wrapping_add(1);
-            // Checa validade do HWND a cada 64 quadros (evita ABA se uma swapchain antiga foi recriada no mesmo endereço).
+            // Checa validade do HWND e dimensões a cada 64 quadros (evita ABA/tamanho desatualizado).
             check_hwnd_alive = e.hwnd != 0 && (tick & 63) == 0;
-            need_desc = refresh_tearing && (tick & 63) == 0;
+            need_desc = (tick & 63) == 0 || (refresh_tearing && (tick & 63) == 0);
             need_dev = want_dev && e.dev.is_null();
             if check_bg && e.hwnd != 0 {
                 let bt = e.bg_tick;
                 e.bg_tick = bt.wrapping_add(1);
-                need_bg_poll = (bt & 15) == 0;
+                // Quando fora de foco/minimizado, sonda a cada quadro para recuperar foco instantaneamente.
+                need_bg_poll = e.bg_state != BG_FOCUSED || (bt & 15) == 0;
             } else if !check_bg {
                 let prev_bg = e.bg_state;
                 e.bg_state = BG_FOCUSED;
                 e.bg_tick = 0;
                 if !check_hwnd_alive && !need_desc && !need_dev {
-                    return ChainSnapshot {
-                        dev: e.dev,
-                        d3d11_ctx: e.d3d11_ctx,
-                        is_d3d11: e.is_d3d11,
-                        hwnd: e.hwnd,
-                        pixels: e.width as u64 * e.height as u64,
-                        windowed_tearing_ok: e.windowed_tearing_ok,
-                        bg_state: e.bg_state,
-                        focus_returned: prev_bg != BG_FOCUSED,
-                    };
+                    return ChainSnapshot::from_entry(e, prev_bg != BG_FOCUSED);
                 }
             }
             if !check_hwnd_alive && !need_desc && !need_dev && !need_bg_poll {
-                return ChainSnapshot {
-                    dev: e.dev,
-                    d3d11_ctx: e.d3d11_ctx,
-                    is_d3d11: e.is_d3d11,
-                    hwnd: e.hwnd,
-                    pixels: e.width as u64 * e.height as u64,
-                    windowed_tearing_ok: e.windowed_tearing_ok,
-                    bg_state: e.bg_state,
-                    focus_returned: false,
-                };
+                return ChainSnapshot::from_entry(e, false);
             }
         }
     }
@@ -1756,16 +1806,7 @@ unsafe fn query_chain_snapshot(
                 bg_tick: if check_bg { 1 } else { 0 },
                 bg_state: polled_bg.unwrap_or(BG_FOCUSED),
             };
-            ChainSnapshot {
-                dev: e.dev,
-                d3d11_ctx: e.d3d11_ctx,
-                is_d3d11: e.is_d3d11,
-                hwnd: e.hwnd,
-                pixels: e.width as u64 * e.height as u64,
-                windowed_tearing_ok: e.windowed_tearing_ok,
-                bg_state: e.bg_state,
-                focus_returned: false,
-            }
+            ChainSnapshot::from_entry(e, false)
         } else {
             if let Some((hwnd, width, height, tearing)) = desc_val {
                 if hwnd != 0 {
@@ -1794,16 +1835,7 @@ unsafe fn query_chain_snapshot(
                 e.bg_state = BG_FOCUSED;
                 e.bg_tick = 0;
             }
-            ChainSnapshot {
-                dev: e.dev,
-                d3d11_ctx: e.d3d11_ctx,
-                is_d3d11: e.is_d3d11,
-                hwnd: e.hwnd,
-                pixels: e.width as u64 * e.height as u64,
-                windowed_tearing_ok: e.windowed_tearing_ok,
-                bg_state: e.bg_state,
-                focus_returned: prev_bg != BG_FOCUSED && e.bg_state == BG_FOCUSED,
-            }
+            ChainSnapshot::from_entry(e, prev_bg != BG_FOCUSED && e.bg_state == BG_FOCUSED)
         }
     };
 
@@ -1823,6 +1855,7 @@ pub(crate) unsafe fn invalidate_chain(chain: Ptr) {
     let released = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take_invalidated(cid);
     PRIMARY.lock().unwrap_or_else(|e| e.into_inner()).invalidate(cid);
     for pair in released {
+        release_vendor_ll_for_device(pair.0);
         release_com_pair(pair);
     }
 }
@@ -1830,6 +1863,7 @@ pub(crate) unsafe fn invalidate_chain(chain: Ptr) {
 unsafe fn clear_chain_cache() {
     let released = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take_all();
     for pair in released {
+        release_vendor_ll_for_device(pair.0);
         release_com_pair(pair);
     }
 }
@@ -1869,7 +1903,7 @@ unsafe fn poll_simple_bg_state(check_bg: bool) -> (u8, bool) {
     }
     let tick = SIMPLE_BG_TICK.fetch_add(1, Relaxed);
     let prev = SIMPLE_BG_STATE.load(Relaxed);
-    if tick & 15 == 0 {
+    if prev != BG_FOCUSED || (tick & 15) == 0 {
         let fg = GetForegroundWindow();
         let next = if fg.is_null() {
             BG_FOCUSED
@@ -2237,23 +2271,21 @@ pub(crate) unsafe fn before_dxgi_present(chain: Ptr, sync: u32, flags: u32) -> (
     let Some((raw_milli, mode)) = check_active(s) else {
         // Desliga baixa latência multi-vendor apenas se realmente estava ativa (zero mutex/COM no caminho inativo).
         if VENDOR_LL_ACTIVE.load(Relaxed) {
-            let (dev, is_d3d11, owned) = match CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).dev_for(chain as usize) {
-                Some((d, is11)) => (d, is11, false),
+            let (dev, is_d3d11) = match CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).dev_for_owned(chain as usize) {
+                Some((d, is11)) => (d, is11),
                 None => {
                     let (d, ctx_tmp, is11) = ChainFastCache::populate_device(chain);
                     if !ctx_tmp.is_null() {
                         crate::release(ctx_tmp);
                     }
-                    (d, is11, true)
+                    (d, is11)
                 }
             };
             if !dev.is_null() {
                 disable_all_vendor_ll(dev, is_d3d11);
-                if owned {
-                    crate::release(dev);
-                }
+                crate::release(dev);
             } else {
-                VENDOR_LL_ACTIVE.store(false, Release);
+                disable_all_vendor_ll(std::ptr::null_mut(), false);
             }
         }
         return (ctx, flags);
@@ -2395,11 +2427,15 @@ pub(crate) unsafe fn after_dxgi_present(mut ctx: FrameCtx) {
     if ctx.mode == PACE_REFLEX && ctx.vendor_ll != VENDOR_NONE {
         let slept = match ctx.vendor_ll {
             VENDOR_NVIDIA_REFLEX => {
-                let dev = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).dev_for(ctx.chain).map(|d| d.0);
+                let dev = CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).dev_for_owned(ctx.chain).map(|d| d.0);
                 if let Some(dev) = dev {
-                    let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
-                    r.mark(dev, MARKER_PRESENT_END);
-                    r.do_sleep(dev)
+                    let slept = {
+                        let mut r = REFLEX.lock().unwrap_or_else(|e| e.into_inner());
+                        r.mark(dev, MARKER_PRESENT_END);
+                        r.do_sleep(dev)
+                    };
+                    crate::release(dev);
+                    slept
                 } else {
                     false
                 }

@@ -109,16 +109,23 @@ fn to_hex_lower(bytes: &[u8]) -> String {
     s
 }
 
-/// Decodifica 32 caracteres Base32 (RFC 4648) em 20 bytes (info-hash v1 de magnet).
-pub fn base32_decode_20(input: &str) -> Option<[u8; 20]> {
-    let s = input.trim().trim_end_matches('=');
-    if s.len() != 32 {
+/// Decodifica Base32 (RFC 4648, case-insensitive, padding `=` opcional) em bytes brutos.
+pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim();
+    let s = trimmed.trim_end_matches('=');
+    if s.is_empty() || s.contains('=') {
         return None;
     }
-    let mut out = [0u8; 20];
+    let pad_len = trimmed.len() - s.len();
+    if pad_len > 0 && trimmed.len() % 8 != 0 {
+        return None;
+    }
+    if matches!(s.len() % 8, 1 | 3 | 6) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((s.len() * 5) / 8);
     let mut bit_buf: u32 = 0;
     let mut bit_len: u32 = 0;
-    let mut out_idx = 0usize;
     for b in s.bytes() {
         let val = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
@@ -130,18 +137,20 @@ pub fn base32_decode_20(input: &str) -> Option<[u8; 20]> {
         bit_len += 5;
         if bit_len >= 8 {
             bit_len -= 8;
-            if out_idx >= 20 {
-                return None;
-            }
-            out[out_idx] = ((bit_buf >> bit_len) & 0xFF) as u8;
-            out_idx += 1;
+            out.push(((bit_buf >> bit_len) & 0xFF) as u8);
+            bit_buf &= (1u32 << bit_len) - 1;
         }
     }
-    if out_idx == 20 && bit_len == 0 {
-        Some(out)
-    } else {
-        None
+    if bit_len > 0 && (bit_buf & ((1u32 << bit_len) - 1)) != 0 {
+        return None;
     }
+    Some(out)
+}
+
+/// Decodifica 32 caracteres Base32 (RFC 4648) em 20 bytes (info-hash v1 de magnet).
+pub fn base32_decode_20(input: &str) -> Option<[u8; 20]> {
+    let raw = base32_decode(input)?;
+    raw.try_into().ok()
 }
 
 #[derive(Debug)]
@@ -237,8 +246,10 @@ impl<'a> BDecoder<'a> {
             .map_err(|_| "inteiro bencode não-UTF8".to_string())?;
         if raw.is_empty()
             || raw == "-0"
+            || raw.starts_with('+')
             || (raw.len() > 1 && raw.starts_with('0'))
             || raw.starts_with("-0")
+            || !raw.strip_prefix('-').unwrap_or(raw).bytes().all(|b| b.is_ascii_digit())
         {
             return Err(format!("inteiro bencode malformado: '{raw}'"));
         }
@@ -259,6 +270,12 @@ impl<'a> BDecoder<'a> {
         }
         let len_str = std::str::from_utf8(&self.data[start..self.pos])
             .map_err(|_| "tamanho de string bencode inválido".to_string())?;
+        if len_str.is_empty()
+            || !len_str.bytes().all(|b| b.is_ascii_digit())
+            || (len_str.len() > 1 && len_str.starts_with('0'))
+        {
+            return Err(format!("tamanho bencode inválido: '{len_str}'"));
+        }
         let len: usize = len_str
             .parse()
             .map_err(|_| format!("tamanho bencode inválido: '{len_str}'"))?;
@@ -328,7 +345,52 @@ fn push_unique(list: &mut Vec<String>, seen: &mut HashSet<String>, val: String) 
     }
 }
 
-/// Faz parse de um arquivo `.torrent` em memória (Bencode v1/híbrido) e calcula o info-hash SHA-1.
+fn sha256_digest(data: &[u8]) -> Result<[u8; 32], String> {
+    let sha = crate::sys::Sha::new().map_err(|e| format!("CNG SHA-256: {e}"))?;
+    if !data.is_empty() {
+        sha.add(data).map_err(|e| format!("CNG SHA-256 update: {e}"))?;
+    }
+    sha.finish().map_err(|e| format!("CNG SHA-256 finish: {e}"))
+}
+
+fn collect_v2_file_tree(
+    node: &BVal<'_>,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<TorrentFileEntry>,
+    total: &mut u64,
+) -> Result<(), String> {
+    let Some(dict) = node.as_dict() else {
+        return Ok(());
+    };
+    for (k, v, _, _) in dict {
+        if k.is_empty() {
+            if let Some(len) = v.dict_get(b"length").and_then(BVal::as_int).filter(|&n| n >= 0) {
+                let sz = len as u64;
+                let path = if prefix.is_empty() {
+                    format!("file_{}", out.len())
+                } else {
+                    prefix.join("/")
+                };
+                *total = total.saturating_add(sz);
+                out.push(TorrentFileEntry {
+                    index: out.len() as u32,
+                    path,
+                    size: sz,
+                });
+            }
+        } else {
+            let seg = String::from_utf8_lossy(k).into_owned();
+            if !seg.is_empty() && seg != "." && seg != ".." {
+                prefix.push(seg);
+                collect_v2_file_tree(v, prefix, out, total)?;
+                prefix.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Faz parse de um arquivo `.torrent` em memória (Bencode v1, v2 BEP 52 ou híbrido) e calcula o info-hash.
 pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMeta, String> {
     if raw.is_empty() {
         return Err("arquivo .torrent vazio".into());
@@ -345,7 +407,14 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMeta, String> {
     if info_val.as_dict().is_none() {
         return Err("campo 'info' do .torrent não é dicionário".into());
     }
-    let info_hash = to_hex_lower(&sha1_digest(&raw[info_start..info_end])?);
+    let is_pure_v2 = info_val.dict_get(b"meta version").and_then(BVal::as_int) == Some(2)
+        && info_val.dict_get(b"pieces").is_none()
+        && info_val.dict_get(b"file tree").is_some();
+    let info_hash = if is_pure_v2 {
+        to_hex_lower(&sha256_digest(&raw[info_start..info_end])?)
+    } else {
+        to_hex_lower(&sha1_digest(&raw[info_start..info_end])?)
+    };
 
     let name_bytes = info_val
         .dict_get(b"name.utf-8")
@@ -417,13 +486,19 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMeta, String> {
             path: name.clone(),
             size: total_bytes,
         });
+    } else if let Some(ft) = info_val.dict_get(b"file tree") {
+        let mut prefix = Vec::new();
+        collect_v2_file_tree(ft, &mut prefix, &mut files, &mut total_bytes)?;
+        if files.is_empty() {
+            return Err(".torrent v2 sem arquivos em 'file tree'".into());
+        }
     } else {
-        return Err(".torrent sem 'length' nem lista 'files' em 'info'".into());
+        return Err(".torrent sem 'length', lista 'files' nem 'file tree' em 'info'".into());
     }
 
     Ok(TorrentMeta {
         info_hash,
-        is_v2: false,
+        is_v2: is_pure_v2,
         name,
         total_bytes,
         trackers,
@@ -685,8 +760,14 @@ mod tests {
         assert_eq!(meta.total_bytes, 650_000_000);
         assert_eq!(meta.trackers, vec!["udp://tracker.opentrackr.org:1337/announce"]);
 
-        // SHA-1("abc") em Base32 = VGM34NSFAQAWVORDETYXQUGCNTONTWEN
-        let m_b32 = "magnet:?xt=urn:btih:VGM34NSFAQAWVORDETYXQUGCNTONTWEN&dn=Teste%20Base32";
+        // Vetores RFC 4648 Base32 ("foobar" -> "MZXW6YTBOI======") e case-insensitive sem padding.
+        assert_eq!(base32_decode("MZXW6YTBOI======").as_deref(), Some(b"foobar".as_slice()));
+        assert_eq!(base32_decode("mzxw6ytboi").as_deref(), Some(b"foobar".as_slice()));
+        assert_eq!(base32_decode("MZXW6===").as_deref(), Some(b"foo".as_slice()));
+        assert!(base32_decode("MZXW6YTBOI=").is_none());
+
+        // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d -> RFC 4648 Base32 = VGMT4NSHA2AWVOR6EVYXQUGCNSONBWE5
+        let m_b32 = "magnet:?xt=urn:btih:VGMT4NSHA2AWVOR6EVYXQUGCNSONBWE5&dn=Teste%20Base32";
         let meta_b32 = parse_magnet_uri(m_b32).expect("magnet base32");
         assert_eq!(meta_b32.info_hash, "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(meta_b32.name, "Teste Base32");

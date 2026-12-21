@@ -299,15 +299,31 @@ fn walk(letter: char, serial: u32, p: &mft::Progress) -> Option<Vol> {
     let cv = Condvar::new();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
 
+    struct InFlightGuard<'a> {
+        state: &'a Mutex<Shared>,
+        cv: &'a Condvar,
+    }
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if st.in_flight == 0 || st.aborted {
+                self.cv.notify_all();
+            }
+        }
+    }
+
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| loop {
                 let task = {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        if p.cancel.load(Ordering::Relaxed) || !active() {
+                        if st.aborted || p.cancel.load(Ordering::Relaxed) || !active() {
                             st.aborted = true;
+                            let cleared = st.queue.len();
                             st.queue.clear();
+                            st.in_flight = st.in_flight.saturating_sub(cleared);
                             cv.notify_all();
                             return;
                         }
@@ -321,6 +337,7 @@ fn walk(letter: char, serial: u32, p: &mft::Progress) -> Option<Vol> {
                     }
                 };
 
+                let _guard = InFlightGuard { state: &state, cv: &cv };
                 let (id, dir) = task;
                 let listing = mft::read_dir_win32(&dir, false).map(|(entries, local_names)| {
                     let local_masks: Vec<u32> = entries
@@ -335,9 +352,11 @@ fn walk(letter: char, serial: u32, p: &mft::Progress) -> Option<Vol> {
                 });
 
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                if p.cancel.load(Ordering::Relaxed) || !active() {
+                if st.aborted || p.cancel.load(Ordering::Relaxed) || !active() {
                     st.aborted = true;
+                    let cleared = st.queue.len();
                     st.queue.clear();
+                    st.in_flight = st.in_flight.saturating_sub(cleared);
                 } else if let Some((entries, local_names, local_masks)) = listing {
                     let st = &mut *st;
                     let base_off = st.names.len() as u32;
@@ -378,10 +397,6 @@ fn walk(letter: char, serial: u32, p: &mft::Progress) -> Option<Vol> {
                     if count > 0 {
                         p.done.fetch_add(count, Ordering::Relaxed);
                     }
-                }
-                st.in_flight -= 1;
-                if st.in_flight == 0 || st.aborted {
-                    cv.notify_all();
                 }
             });
         }
@@ -1133,7 +1148,9 @@ pub(crate) fn name_mask(s: &str) -> u32 {
             continue;
         }
         for c in ch.to_lowercase() {
-            if let Some(plain) = fold_ch(c) {
+            if c.is_ascii() {
+                m |= byte_bit(c as u8);
+            } else if let Some(plain) = fold_ch(c) {
                 for b in plain.bytes() {
                     m |= byte_bit(b);
                 }
@@ -1207,7 +1224,6 @@ struct Term {
     not: bool,
     kind: Kind,
     text: Vec<u8>,
-    req_mask: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1543,7 +1559,7 @@ impl Query {
                 0
             };
             out.req_mask |= req_mask;
-            out.terms.push(Term { not, kind, text, req_mask });
+            out.terms.push(Term { not, kind, text });
         }
         out
     }
@@ -1633,12 +1649,6 @@ fn matches(v: &Vol, i: u32, q: &Query, rank: Option<&[u8]>, s: &mut Scratch) -> 
     let ascii = nb.is_ascii();
     let mut folded = false;
     for t in &q.terms {
-        if !t.not && t.req_mask != 0 {
-            let m = v.masks.get(i as usize).copied().unwrap_or(u32::MAX);
-            if (m & t.req_mask) != t.req_mask {
-                return None;
-            }
-        }
         let hit = match t.kind {
             Kind::Name if ascii => has_ascii_ci(nb, &t.text),
             Kind::Name | Kind::Glob => {

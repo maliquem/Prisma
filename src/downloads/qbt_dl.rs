@@ -54,10 +54,16 @@ pub struct QbtTorrentStatus {
 
 impl QbtTorrentStatus {
     pub fn is_completed(&self) -> bool {
-        self.progress >= 0.99999
-            || matches!(
+        if matches!(
+            self.state.as_str(),
+            "uploading" | "stalledUP" | "queuedUP" | "forcedUP" | "pausedUP" | "stoppedUP"
+        ) {
+            return true;
+        }
+        self.progress >= 1.0
+            && !matches!(
                 self.state.as_str(),
-                "uploading" | "stalledUP" | "queuedUP" | "forcedUP" | "pausedUP" | "stoppedUP"
+                "checkingDL" | "checkingUP" | "checkingResumeData" | "moving" | "metaDL" | "allocating" | "error" | "missingFiles"
             )
     }
 
@@ -180,6 +186,9 @@ impl QbtClient {
             if req.0.is_null() {
                 return Err(format!("qBittorrent open_request ({})", GetLastError().0));
             }
+            // Desativa cookie jar automático do WinHTTP para evitar conflito com `Cookie: SID=...` gerenciado manualmente.
+            let disable_cookies = (WINHTTP_DISABLE_COOKIES as u32).to_ne_bytes();
+            let _ = WinHttpSetOption(Some(req.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disable_cookies));
             if !extra_headers.is_empty() {
                 let w_hdrs: Vec<u16> = extra_headers.encode_utf16().collect();
                 WinHttpAddRequestHeaders(
@@ -558,9 +567,10 @@ fn parse_torrent_statuses(body: &[u8]) -> Result<Vec<QbtTorrentStatus>, String> 
             continue;
         }
         let total_size = v
-            .get("total_size")
-            .or_else(|| v.get("size"))
+            .get("size")
             .and_then(|x| x.as_u64())
+            .filter(|&n| n > 0)
+            .or_else(|| v.get("total_size").and_then(|x| x.as_u64()))
             .unwrap_or(0);
         let progress = v.get("progress").and_then(|x| x.as_f64()).unwrap_or(0.0);
         let completed = v

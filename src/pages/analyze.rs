@@ -40,10 +40,11 @@ struct AnalyzeUi {
     clean_last: Option<CleanReport>,
     /// Localizador de duplicados em 3 etapas.
     dup_min_idx: usize,
-    dup_groups: Vec<DuplicateGroup>,
+    dup_scan_ver: u32,
+    dup_groups: Arc<Vec<DuplicateGroup>>,
     dup_picked: HashSet<u32>,
     dup_prog: Arc<DupProgress>,
-    dup_out: Arc<Mutex<Option<Vec<DuplicateGroup>>>>,
+    dup_out: Arc<Mutex<Option<(u32, Vec<DuplicateGroup>)>>>,
     dup_searched: bool,
 }
 
@@ -68,7 +69,8 @@ impl Default for AnalyzeUi {
             clean_run_out: Arc::new(Mutex::new(None)),
             clean_last: None,
             dup_min_idx: 0,
-            dup_groups: Vec::new(),
+            dup_scan_ver: 0,
+            dup_groups: Arc::new(Vec::new()),
             dup_picked: HashSet::new(),
             dup_prog: Arc::new(DupProgress::default()),
             dup_out: Arc::new(Mutex::new(None)),
@@ -232,14 +234,19 @@ fn apply_delete_result(app: &mut App, res: DeleteDone) -> Vec<String> {
         app.log(line);
     }
     if !res.removed_ids.is_empty() {
+        let new_ver = app.scan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.version);
         ST.with(|st| {
             let mut st = st.borrow_mut();
             let removed: HashSet<u32> = res.removed_ids.iter().copied().collect();
-            for g in &mut st.dup_groups {
+            let groups = Arc::make_mut(&mut st.dup_groups);
+            for g in groups.iter_mut() {
                 g.files.retain(|f| !removed.contains(&f.node_id));
             }
-            st.dup_groups.retain(|g| g.files.len() >= 2);
+            groups.retain(|g| g.files.len() >= 2);
             st.dup_picked.retain(|id| !removed.contains(id));
+            if st.dup_scan_ver == res.scan_version && new_ver != 0 {
+                st.dup_scan_ver = new_ver;
+            }
         });
     }
     if res.recycle {
@@ -471,7 +478,7 @@ fn start_clean_exec(hub: isize) {
 
 fn start_dup_scan(slot: mft::Slot, hub: isize) {
     ST.with(|st| {
-        let mut st = st.borrow_mut();
+        let st = st.borrow_mut();
         if st.dup_prog.running.load(Ordering::Acquire) {
             return;
         }
@@ -525,10 +532,14 @@ fn drain_aux_jobs(ui: &mut Ui, app: &mut App) {
             trigger_rescan = true;
         }
         let dup_done = st.dup_out.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(groups) = dup_done {
-            st.dup_groups = groups;
-            st.dup_picked.clear();
-            st.dup_searched = true;
+        if let Some((ver, groups)) = dup_done {
+            let cur_ver = app.scan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.version);
+            if cur_ver != 0 && ver == cur_ver {
+                st.dup_scan_ver = ver;
+                st.dup_groups = Arc::new(groups);
+                st.dup_picked.clear();
+                st.dup_searched = true;
+            }
         }
     });
     if let Some(m) = toast_msg {
@@ -577,7 +588,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             ST.with(|st| {
                 let mut st = st.borrow_mut();
                 st.dup_prog.cancel.store(true, Ordering::Relaxed);
-                st.dup_groups.clear();
+                *st.dup_out.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                st.dup_scan_ver = 0;
+                st.dup_groups = Arc::new(Vec::new());
                 st.dup_picked.clear();
                 st.dup_searched = false;
             });
@@ -727,12 +740,17 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
     let root_size = root_node.size.max(1);
     let cur_label = if cur == s.root { format!("{}:\\", s.drive) } else { s.name(cur).to_string() };
     let cur_sub = if alloc_differs(cur_node.size, cur_node.alloc) {
-        format!("{cur_label} · {} em disco", fmt_size(cur_node.alloc))
+        format!("{cur_label} · {}", crate::i18n::tr(&format!("{} em disco", fmt_size(cur_node.alloc))))
     } else {
         cur_label
     };
     let root_sub = if alloc_differs(root_node.size, root_node.alloc) {
-        format!("{} {} · {} em disco", s.files, crate::i18n::tr("arquivos"), fmt_size(root_node.alloc))
+        format!(
+            "{} {} · {}",
+            s.files,
+            crate::i18n::tr("arquivos"),
+            crate::i18n::tr(&format!("{} em disco", fmt_size(root_node.alloc)))
+        )
     } else {
         format!("{} {}", s.files, crate::i18n::tr("arquivos"))
     };
@@ -878,7 +896,7 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
             let size: u64 = app.scan_pick.iter().filter(|i| s.exists(**i)).map(|i| s.nodes[*i as usize].size).sum();
             format!("{} escolhidos, {}", app.scan_pick.len(), fmt_size(size))
         };
-        ui.c.text_fit_raw(rect(l.x + 14.0, l.y + 48.0, (l.w - 28.0 - clr_w).max(80.0), 30.0), &t, 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(l.x + 14.0, l.y + 48.0, (l.w - 28.0 - clr_w).max(80.0), 30.0), &t, 12.5, TEXT2, Align::Left, Weight::Regular);
         if has_pick && ui.button("an-clr-pick", rect(l.right() - 12.0 - 66.0, l.y + 50.0, 66.0, 26.0), "Limpar", false) {
             app.scan_pick.clear();
             app.scan_anchor = 0;
@@ -1089,7 +1107,7 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
 
     if multi {
         let first = app.scan_pick.first().map(|i| s.path(*i));
-        let tp = del_status.clone().or_else(|| first.clone()).unwrap_or_else(|| "Clique num arquivo para escolher; Ctrl/Shift selecionam vários.".to_string());
+        let tp = del_status.clone().or_else(|| first.clone()).unwrap_or_else(|| crate::i18n::tr("Clique num arquivo para escolher; Ctrl/Shift selecionam vários.").into_owned());
         ui.c.text_fit_raw(rect(f.x, f.y + 6.0, f.w, 22.0), &tp, 12.0, if deleting { ACCENT } else { TEXT2 }, Align::Left, Weight::Regular);
         draw_del_bar(ui);
         if ui.button_ex("exp-f", rect(f.x, btn_y, exp_w, btn_h), "Abrir no Explorador", false, first.is_some()) {
@@ -1130,7 +1148,7 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         let info_line = if let Some(ds) = del_status.as_deref() {
             ds.to_string()
         } else if alloc_differs(tn.size, tn.alloc) {
-            format!("{tp} · {} lógico / {} em disco", fmt_size(tn.size), fmt_size(tn.alloc))
+            format!("{tp} · {}", crate::i18n::tr(&format!("{} lógico / {} em disco", fmt_size(tn.size), fmt_size(tn.alloc))))
         } else {
             tp.clone()
         };
@@ -1232,7 +1250,7 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
         let info_x = row.x + 26.0 + ext_w + 6.0;
         let info_w = (row.right() - pct_w - sz_w - 18.0 - info_x).max(20.0);
         let info = format!("{} arquivos", ty.files);
-        ui.c.text_fit_raw(rect(info_x, row.y, info_w, row.h), &info, 12.0, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(info_x, row.y, info_w, row.h), &info, 12.0, MUTED, Align::Left, Weight::Regular);
         let pct = format!("{:.1}%", ty.size as f32 / vol as f32 * 100.0).replace('.', crate::i18n::comma());
         ui.c.text_fit_raw(rect(row.right() - pct_w - sz_w - 12.0, row.y, sz_w, row.h), &fmt_size(ty.size), 12.5, TEXT, Align::Right, Weight::Semibold);
         ui.c.text_fit_raw(rect(row.right() - pct_w - 6.0, row.y, pct_w, row.h), &pct, 12.0, MUTED, Align::Right, Weight::Regular);
@@ -1255,16 +1273,38 @@ fn draw_result(ui: &mut Ui, app: &mut App, s: &Scan, area: Rect) {
 }
 
 fn draw_cleaner(ui: &mut Ui, app: &mut App, area: Rect) {
+    struct CatSummary {
+        id: cleaner::CategoryId,
+        name: String,
+        desc: String,
+        bytes: u64,
+        files: u64,
+        checked: bool,
+        needs_admin: bool,
+    }
     let hub = app.hub.0 as isize;
     let (busy, scanned, done, total, cats, last) = ST.with(|st| {
         let st = st.borrow();
         let active_busy = if st.clean_prog.running.load(Ordering::Acquire) { st.clean_busy } else { 0 };
+        let summaries: Vec<CatSummary> = st
+            .clean_cats
+            .iter()
+            .map(|c| CatSummary {
+                id: c.id,
+                name: c.name.clone(),
+                desc: c.desc.clone(),
+                bytes: c.bytes,
+                files: c.files,
+                checked: c.checked,
+                needs_admin: c.needs_admin,
+            })
+            .collect();
         (
             active_busy,
             st.clean_scanned,
             st.clean_prog.done.load(Ordering::Relaxed),
             st.clean_prog.total.load(Ordering::Relaxed),
-            st.clean_cats.clone(),
+            summaries,
             st.clean_last.clone(),
         )
     });
@@ -1273,16 +1313,17 @@ fn draw_cleaner(ui: &mut Ui, app: &mut App, area: Rect) {
     let sel_bytes: u64 = cats.iter().filter(|c| c.checked).map(|c| c.bytes).sum();
     let sel_items: u64 = cats.iter().filter(|c| c.checked).map(|c| c.files).sum();
     let last_val = last.as_ref().map_or("—".to_string(), |r| fmt_size(r.freed_bytes));
-    let last_sub = last
-        .as_ref()
-        .map_or("Nenhuma limpeza nesta sessão".to_string(), |r| format!("{} itens removidos", r.removed_items));
+    let last_sub = last.as_ref().map_or_else(
+        || crate::i18n::tr("Nenhuma limpeza nesta sessão").into_owned(),
+        |r| crate::i18n::tr(&format!("{} itens removidos", r.removed_items)).into_owned(),
+    );
 
     let kpi_h = 72.0;
     let kw = (area.w - 36.0) / 4.0;
     let kpis = [
-        ("Total recuperável", fmt_size(total_bytes), format!("{} categorias", cats.len()), ACCENT),
-        ("Selecionado", fmt_size(sel_bytes), format!("{sel_items} itens"), if sel_bytes > 0 { OK } else { MUTED }),
-        ("Segurança", "100%".into(), "Sem links · respeita sistema".into(), OK),
+        ("Total recuperável", fmt_size(total_bytes), crate::i18n::tr(&format!("{} categorias", cats.len())).into_owned(), ACCENT),
+        ("Selecionado", fmt_size(sel_bytes), crate::i18n::tr(&format!("{sel_items} itens")).into_owned(), if sel_bytes > 0 { OK } else { MUTED }),
+        ("Segurança", "100%".into(), crate::i18n::tr("Sem links · respeita sistema").into_owned(), OK),
         ("Última limpeza", last_val, last_sub, ACCENT),
     ];
     for (i, (lbl, val, sub, col)) in kpis.iter().enumerate() {
@@ -1350,12 +1391,12 @@ fn draw_cleaner(ui: &mut Ui, app: &mut App, area: Rect) {
             let tw = (r.w - 58.0 - right_w).max(120.0);
             let is_optin = c.id == cleaner::CategoryId::DevArtifacts;
             let badge_w = if is_optin { (measure("Opt-in", 11.0, Weight::Semibold, None).0 + 22.0).max(56.0) } else { 0.0 };
-            ui.c.text_fit_raw(rect(tx, r.y + 10.0, (tw - badge_w).max(80.0), 22.0), &c.name, 14.0, TEXT, Align::Left, Weight::Semibold);
+            ui.c.text_fit(rect(tx, r.y + 10.0, (tw - badge_w).max(80.0), 22.0), &c.name, 14.0, TEXT, Align::Left, Weight::Semibold);
             if is_optin {
-                let nw = measure_raw(&c.name, 14.0, Weight::Semibold).min((tw - badge_w).max(80.0));
+                let nw = measure(&c.name, 14.0, Weight::Semibold, None).0.min((tw - badge_w).max(80.0));
                 ui.badge(tx + nw + 8.0, r.y + 11.0, 19.0, "Opt-in", WARN);
             }
-            ui.c.text_fit_raw(rect(tx, r.y + 34.0, tw, 30.0), &c.desc, 12.0, MUTED, Align::Left, Weight::Regular);
+            ui.c.text_fit(rect(tx, r.y + 34.0, tw, 30.0), &c.desc, 12.0, MUTED, Align::Left, Weight::Regular);
 
             let rx = r.right() - right_w - 14.0;
             ui.c.text_fit_raw(rect(rx, r.y + 14.0, right_w, 22.0), &fmt_size(c.bytes), 15.0, if c.bytes > 0 { TEXT } else { MUTED }, Align::Right, Weight::Semibold);
@@ -1364,7 +1405,7 @@ fn draw_cleaner(ui: &mut Ui, app: &mut App, area: Rect) {
             } else {
                 format!("{} itens", c.files)
             };
-            ui.c.text_fit_raw(rect(rx, r.y + 38.0, right_w, 18.0), &sub_cnt, 11.5, MUTED, Align::Right, Weight::Regular);
+            ui.c.text_fit(rect(rx, r.y + 38.0, right_w, 18.0), &sub_cnt, 11.5, MUTED, Align::Right, Weight::Regular);
         }
         ui.end_scroll();
         if let Some(i) = toggle {
@@ -1406,14 +1447,20 @@ fn draw_duplicates(ui: &mut Ui, app: &mut App, scan: Option<&Scan>, area: Rect) 
     let hub = app.hub.0 as isize;
     let deleting = app.scan_del.running.load(Ordering::Acquire);
     let (running, stage, done, total, mut min_idx, groups, picked, searched) = ST.with(|st| {
-        let st = st.borrow();
+        let mut st = st.borrow_mut();
+        if st.dup_searched && st.dup_scan_ver != s.version {
+            st.dup_scan_ver = 0;
+            st.dup_groups = Arc::new(Vec::new());
+            st.dup_picked.clear();
+            st.dup_searched = false;
+        }
         (
             st.dup_prog.running.load(Ordering::Acquire),
             st.dup_prog.stage.load(Ordering::Relaxed),
             st.dup_prog.done.load(Ordering::Relaxed),
             st.dup_prog.total.load(Ordering::Relaxed),
             st.dup_min_idx,
-            st.dup_groups.clone(),
+            Arc::clone(&st.dup_groups),
             st.dup_picked.clone(),
             st.dup_searched,
         )
@@ -1436,10 +1483,10 @@ fn draw_duplicates(ui: &mut Ui, app: &mut App, scan: Option<&Scan>, area: Rect) 
         _ => "Pronto",
     };
     let kpis = [
-        ("Grupos duplicados", groups.len().to_string(), format!("Disco {}:", s.drive), ACCENT),
-        ("Espaço recuperável", fmt_size(total_reclaim), "Mantendo 1 cópia por grupo".to_string(), WARN),
+        ("Grupos duplicados", groups.len().to_string(), crate::i18n::tr(&format!("Disco {}:", s.drive)).into_owned(), ACCENT),
+        ("Espaço recuperável", fmt_size(total_reclaim), crate::i18n::tr("Mantendo 1 cópia por grupo").into_owned(), WARN),
         ("Selecionados", picked.len().to_string(), fmt_size(picked_bytes), if !picked.is_empty() { REC } else { MUTED }),
-        ("Motor 3 etapas", if running { stage_lbl.to_string() } else { "SHA-256 CNG".to_string() }, "Pula nuvem automaticamente".to_string(), OK),
+        ("Motor 3 etapas", if running { crate::i18n::tr(stage_lbl).into_owned() } else { "SHA-256 CNG".to_string() }, crate::i18n::tr("Pula nuvem automaticamente").into_owned(), OK),
     ];
     for (i, (lbl, val, sub, col)) in kpis.iter().enumerate() {
         ui.kpi_card(rect(area.x + i as f32 * (kw + 12.0), area.y, kw, kpi_h), lbl, val, sub, *col);
@@ -1547,7 +1594,7 @@ fn draw_duplicates(ui: &mut Ui, app: &mut App, scan: Option<&Scan>, area: Rect) 
                         fmt_size(g.size),
                         fmt_size(g.reclaimable())
                     );
-                    ui.c.text_fit_raw(r.inset_xy(10.0, 0.0), &title, 12.5, ACCENT, Align::Left, Weight::Semibold);
+                    ui.c.text_fit(r.inset_xy(10.0, 0.0), &title, 12.5, ACCENT, Align::Left, Weight::Semibold);
                 }
                 DupRow::File(gi, fi) => {
                     let g = &groups[gi];
@@ -1576,8 +1623,11 @@ fn draw_duplicates(ui: &mut Ui, app: &mut App, scan: Option<&Scan>, area: Rect) 
                     if !exp_hit && ui.hit(&format!("dup-f-{gi}-{fi}"), rect(r.x, r.y, r.w - 94.0, r.h)) {
                         toggle_id = Some(f.node_id);
                     }
-                    let tag = if fi == 0 { " · mais recente" } else { "" };
-                    let line = format!("{}{tag}", f.path);
+                    let line = if fi == 0 {
+                        format!("{} · {}", f.path, crate::i18n::tr("mais recente"))
+                    } else {
+                        f.path.clone()
+                    };
                     ui.c.text_fit_raw(rect(r.x + 36.0, r.y, (r.w - 134.0).max(80.0), r.h), &line, 12.5, if is_sel { TEXT } else { TEXT2 }, Align::Left, Weight::Regular);
                 }
             }

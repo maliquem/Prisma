@@ -266,7 +266,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
                 write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"JSON inválido"}"#);
                 return;
             };
-            match enqueue_single_req(req) {
+            match enqueue_single_req(req, true) {
                 Ok(id) => {
                     write_json(&mut stream, "202 Accepted", cors_origin, &serde_json::json!({ "ok": true, "id": id }).to_string());
                 }
@@ -287,10 +287,13 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
             let mut ids = Vec::new();
             let mut errors = Vec::new();
             for item in batch.items.into_iter().take(super::MAX_BATCH_URLS) {
-                match enqueue_single_req(item) {
+                match enqueue_single_req(item, false) {
                     Ok(id) => ids.push(id),
                     Err(e) => errors.push(e),
                 }
+            }
+            if !ids.is_empty() {
+                super::manager().commit_enqueued_batch();
             }
             if ids.is_empty() {
                 let err = errors.first().cloned().unwrap_or_else(|| "nenhuma URL válida no lote".into());
@@ -313,7 +316,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
     }
 }
 
-fn enqueue_single_req(req: EnqueueBody) -> Result<String, String> {
+fn enqueue_single_req(req: EnqueueBody, persist: bool) -> Result<String, String> {
     let u = req.url.trim();
     if !u.starts_with("http://") && !u.starts_with("https://") && !is_magnet_uri(u) {
         return Err("URL deve usar http://, https:// ou magnet:?".into());
@@ -336,7 +339,11 @@ fn enqueue_single_req(req: EnqueueBody) -> Result<String, String> {
     let filename = req.filename.map(|f| sanitize_filename(&f, "download.bin"));
     let force_ytdlp = req.kind.as_deref() == Some("page");
     let quality = req.quality.as_deref().and_then(VideoQuality::from_code);
-    super::manager().enqueue_ex(u.to_string(), mirrors, hdrs, filename, None, force_ytdlp, quality)
+    if persist {
+        super::manager().enqueue_ex(u.to_string(), mirrors, hdrs, filename, None, force_ytdlp, quality)
+    } else {
+        super::manager().enqueue_ex_deferred(u.to_string(), mirrors, hdrs, filename, None, force_ytdlp, quality)
+    }
 }
 
 #[cfg(test)]

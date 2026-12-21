@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
@@ -16,10 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, HANDLE};
+use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::Storage::FileSystem::WriteFile;
-use windows::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 
 use crate::backup::http::{dec, RateLimiter};
 
@@ -416,13 +414,15 @@ fn send_follow_pooled(
     extra: &[(String, String)],
     range: Option<RangeSpec>,
 ) -> Result<(String, Handle, RespHeaders), String> {
-    let origin_host = parse_url(url).map(|p| p.host.to_ascii_lowercase()).unwrap_or_default();
+    let origin = parse_url(url).map(|p| (p.secure, p.host.to_ascii_lowercase(), p.port));
     let mut cur = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let p = parse_url(&cur)?;
-        let same_host = p.host.eq_ignore_ascii_case(&origin_host);
+        let same_origin = origin
+            .as_ref()
+            .is_ok_and(|(sec, host, port)| p.secure == *sec && p.port == *port && p.host.eq_ignore_ascii_case(host));
         let filtered: Vec<(String, String)>;
-        let hdrs_slice = if same_host {
+        let hdrs_slice = if same_origin {
             extra
         } else {
             filtered = extra
@@ -463,14 +463,15 @@ fn send_follow(
     extra: &[(String, String)],
     range: Option<RangeSpec>,
 ) -> Result<(String, Handle, Handle, RespHeaders), String> {
-    let origin_host = parse_url(url).map(|p| p.host.to_ascii_lowercase()).unwrap_or_default();
+    let origin = parse_url(url).map(|p| (p.secure, p.host.to_ascii_lowercase(), p.port));
     let mut cur = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
-        let same_host = parse_url(&cur)
-            .map(|p| p.host.eq_ignore_ascii_case(&origin_host))
-            .unwrap_or(false);
+        let same_origin = parse_url(&cur)
+            .ok()
+            .zip(origin.as_ref().ok())
+            .is_some_and(|(p, (sec, host, port))| p.secure == *sec && p.port == *port && p.host.eq_ignore_ascii_case(host));
         let filtered: Vec<(String, String)>;
-        let hdrs_slice = if same_host {
+        let hdrs_slice = if same_origin {
             extra
         } else {
             filtered = extra
@@ -711,6 +712,7 @@ pub fn mark_block_done(mask: &mut [u64], idx: usize) {
     }
 }
 
+#[cfg(test)]
 pub fn count_done_blocks(mask: &[u64]) -> usize {
     mask.iter().map(|w| w.count_ones() as usize).sum()
 }
@@ -746,33 +748,19 @@ impl BlockErr {
     }
 }
 
-/// Grava `data` exatamente no deslocamento `offset` de `file` via `WriteFile` posicional (`OVERLAPPED`)
-/// sem alterar nem disputar o cursor compartilhado (`Seek`) do handle do sistema operacional.
+/// Grava `data` exatamente no deslocamento `offset` de `file` via `FileExt::seek_write` (seguro, sem `unsafe`
+/// e sem disputar o cursor compartilhado entre workers quando cada worker abre seu próprio handle).
 pub fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
-    let h = HANDLE(file.as_raw_handle());
     while !data.is_empty() {
-        let chunk_len = data.len().min(u32::MAX as usize);
-        let mut ov = OVERLAPPED {
-            Anonymous: OVERLAPPED_0 {
-                Anonymous: OVERLAPPED_0_0 {
-                    Offset: (offset & 0xFFFF_FFFF) as u32,
-                    OffsetHigh: (offset >> 32) as u32,
-                },
-            },
-            ..Default::default()
-        };
-        let mut wrote = 0u32;
-        unsafe { WriteFile(h, Some(&data[..chunk_len]), Some(&mut wrote), Some(&mut ov)) }
-            .map_err(|e| std::io::Error::other(format!("WriteFile @{offset}: {e}")))?;
+        let wrote = file.seek_write(data, offset)?;
         if wrote == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
-                "WriteFile gravou 0 bytes",
+                "seek_write gravou 0 bytes",
             ));
         }
-        let n = wrote as usize;
-        offset += n as u64;
-        data = &data[n..];
+        offset += wrote as u64;
+        data = &data[wrote..];
     }
     Ok(())
 }
@@ -1046,7 +1034,6 @@ struct WorkQueue {
     allowed_workers: usize,
     active_workers: usize,
     in_flight: usize,
-    completed: usize,
     rate_limited: bool,
     fallback_single: bool,
     fatal: Option<String>,
@@ -1091,6 +1078,11 @@ pub fn download_to_part(
         return download_single_stream(session, &urls[0], headers, part_path, total_bytes, 0, hooks);
     }
 
+    let block_size = if block_size == 0 {
+        choose_block_size(total_bytes, conns)
+    } else {
+        block_size
+    };
     let total_blocks = (total_bytes.div_ceil(block_size)) as usize;
     let mut completed_mask = initial_mask.to_vec();
     completed_mask.resize(bitmask_words(total_blocks), 0);
@@ -1113,21 +1105,22 @@ pub fn download_to_part(
             });
         }
     }
-    let initial_done = count_done_blocks(&completed_mask);
     hooks.done_bytes.store(already, Relaxed);
 
-    // Único handle de arquivo compartilhado para todos os workers (gravações posicionais OVERLAPPED).
-    let shared_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(part_path)
-        .map_err(|e| format!("abrir arquivo temporário: {e}"))?;
-    let cur_len = shared_file.metadata().map(|m| m.len()).unwrap_or(0);
-    if cur_len != total_bytes {
-        shared_file
-            .set_len(total_bytes)
-            .map_err(|e| format!("reservar espaço: {e}"))?;
+    // Prealoca o arquivo uma vez; cada worker abre seu próprio handle para escrita posicional sem contenção em `FileObject->Lock`.
+    {
+        let init_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(part_path)
+            .map_err(|e| format!("abrir arquivo temporário: {e}"))?;
+        let cur_len = init_file.metadata().map(|m| m.len()).unwrap_or(0);
+        if cur_len != total_bytes {
+            init_file
+                .set_len(total_bytes)
+                .map_err(|e| format!("reservar espaço: {e}"))?;
+        }
     }
 
     if pending.is_empty() {
@@ -1147,7 +1140,6 @@ pub fn download_to_part(
         allowed_workers: workers,
         active_workers: workers,
         in_flight: 0,
-        completed: initial_done,
         rate_limited: false,
         fallback_single: false,
         fatal: None,
@@ -1159,13 +1151,25 @@ pub fn download_to_part(
             let session = Arc::clone(session);
             let queue = &queue;
             let slots = &slots;
-            let shared_file = &shared_file;
+            let part_path = part_path;
             let urls = urls;
             let headers = headers;
             handles.push(scope.spawn(move || {
                 hooks.active_conns.fetch_add(1, Relaxed);
+                let worker_file = match OpenOptions::new().read(true).write(true).open(part_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut q = queue.lock().unwrap();
+                        if q.fatal.is_none() {
+                            q.fatal = Some(format!("abrir arquivo temporário: {e}"));
+                        }
+                        q.active_workers = q.active_workers.saturating_sub(1);
+                        hooks.active_conns.fetch_sub(1, Relaxed);
+                        return;
+                    }
+                };
                 let mut pool = ConnPool::default();
-                let mut writer = StagedWriter::new(shared_file, STAGE_BUF_CAP);
+                let mut writer = StagedWriter::new(&worker_file, STAGE_BUF_CAP);
                 let mut buf = vec![0u8; READ_CHUNK];
                 loop {
                     if hooks.cancel.load(Relaxed) {
@@ -1244,7 +1248,6 @@ pub fn download_to_part(
                                     && !is_block_done(&q.completed_mask, span.block_idx)
                                 {
                                     mark_block_done(&mut q.completed_mask, span.block_idx);
-                                    q.completed += 1;
                                     finished_block = true;
                                 }
                             }
@@ -1317,7 +1320,6 @@ pub fn download_to_part(
         }
     });
 
-    drop(shared_file);
     if hooks.cancel.load(Relaxed) {
         return Err("pausado".into());
     }
@@ -1365,6 +1367,19 @@ fn fetch_span_into_file(
             retry_after_ms,
             msg: format!("servidor respondeu HTTP {} (esperado 206)", hdrs.status),
         });
+    }
+    if let Some(cr) = hdrs.get("content-range") {
+        let expected_prefix = format!("bytes {}-", span.start);
+        if !cr
+            .trim()
+            .get(..expected_prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(&expected_prefix))
+        {
+            return Err(BlockErr::text(format!(
+                "Content-Range inesperado ({cr}, esperado início {})",
+                span.start
+            )));
+        }
     }
 
     writer.reset(span.start);

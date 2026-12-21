@@ -895,16 +895,16 @@ fn games(ui: &mut Ui, app: &mut App, r: Rect) {
         let cur_milli = (g.limit_mode == 2).then(|| crate::meter::effective_fps_milli(&g.exe, g.limit_mode, g.limit_fps));
         let mut px = inner_x;
         if wide {
-            let plbl = format!("Presets ({:.0} Hz):", hz);
+            let plbl = crate::i18n::tr(&format!("Presets ({:.0} Hz):", hz)).into_owned();
             let plw = measure_raw(&plbl, 11.5, Weight::Regular) + 10.0;
             ui.c.text_fit_raw(rect(px, preset_y, plw, 30.0), &plbl, 11.5, MUTED, Align::Left, Weight::Regular);
             px += plw;
         }
         let chip_specs = [
-            (format!("mt-pvrr{i}"), format!("VRR Ideal ({})", crate::meter::format_fps_milli(vrr_m)), vrr_m),
-            (format!("mt-pd2{i}"), format!("÷2 Exato ({})", crate::meter::format_fps_milli(d2_m)), d2_m),
-            (format!("mt-pd3{i}"), format!("÷3 Exato ({})", crate::meter::format_fps_milli(d3_m)), d3_m),
-            (format!("mt-pd4{i}"), format!("÷4 Exato ({})", crate::meter::format_fps_milli(d4_m)), d4_m),
+            (format!("mt-pvrr{i}"), crate::i18n::tr(&format!("VRR Ideal ({})", crate::meter::format_fps_milli(vrr_m))).into_owned(), vrr_m),
+            (format!("mt-pd2{i}"), crate::i18n::tr(&format!("÷2 Exato ({})", crate::meter::format_fps_milli(d2_m))).into_owned(), d2_m),
+            (format!("mt-pd3{i}"), crate::i18n::tr(&format!("÷3 Exato ({})", crate::meter::format_fps_milli(d3_m))).into_owned(), d3_m),
+            (format!("mt-pd4{i}"), crate::i18n::tr(&format!("÷4 Exato ({})", crate::meter::format_fps_milli(d4_m))).into_owned(), d4_m),
         ];
         let chip_avail = (inner_x + inner_w - px).max(160.0);
         let chip_w = ((chip_avail - 3.0 * 6.0) / 4.0).max(56.0);

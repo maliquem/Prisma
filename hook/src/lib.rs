@@ -212,6 +212,27 @@ pub(crate) static FREQ: AtomicI64 = AtomicI64::new(0);
 pub(crate) static TIMER: AtomicUsize = AtomicUsize::new(0);
 static OLD_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static OLD_PRESENT1: AtomicUsize = AtomicUsize::new(0);
+static OLD_RESIZE_PACE: AtomicUsize = AtomicUsize::new(0);
+static OLD_RESIZE1_PACE: AtomicUsize = AtomicUsize::new(0);
+
+const SLOT_RESIZE: usize = 13;
+const SLOT_RESIZE1: usize = 39;
+const IID_SWAPCHAIN3: Guid = Guid(0x94d99bdb, 0xf1f8, 0x4ab0, [0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1]);
+
+type ResizePace = unsafe extern "system" fn(Ptr, u32, u32, u32, u32, u32) -> i32;
+type Resize1Pace = unsafe extern "system" fn(Ptr, u32, u32, u32, u32, u32, *const u32, *const Ptr) -> i32;
+
+unsafe extern "system" fn on_resize_pace(this: Ptr, count: u32, w: u32, h: u32, format: u32, flags: u32) -> i32 {
+    pace::invalidate_chain(this);
+    let old: ResizePace = std::mem::transmute(OLD_RESIZE_PACE.load(Relaxed));
+    old(this, count, w, h, format, flags)
+}
+
+unsafe extern "system" fn on_resize1_pace(this: Ptr, count: u32, w: u32, h: u32, format: u32, flags: u32, mask: *const u32, queues: *const Ptr) -> i32 {
+    pace::invalidate_chain(this);
+    let old: Resize1Pace = std::mem::transmute(OLD_RESIZE1_PACE.load(Relaxed));
+    old(this, count, w, h, format, flags, mask, queues)
+}
 
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -276,11 +297,31 @@ pub(crate) unsafe fn export_loaded(dll: &str, name: &[u8]) -> Ptr {
     if module.is_null() { module } else { GetProcAddress(module, name.as_ptr()) }
 }
 
+pub(crate) unsafe fn add_ref(obj: Ptr) {
+    if !obj.is_null() {
+        let table = *(obj as *const *const usize);
+        let f: unsafe extern "system" fn(Ptr) -> u32 = std::mem::transmute(*table.add(1));
+        f(obj);
+    }
+}
+
 pub(crate) unsafe fn release(obj: Ptr) {
     if !obj.is_null() {
         let table = *(obj as *const *const usize);
         let f: unsafe extern "system" fn(Ptr) -> u32 = std::mem::transmute(*table.add(2));
         f(obj);
+    }
+}
+
+/// Liga `ResizeBuffers` / `ResizeBuffers1` no modo somente-limitador para liberar refs COM antes de resize/teardown.
+unsafe fn hook_resize_pace(chain: Ptr) {
+    let table = *(chain as *const *mut usize);
+    let _ = patch(table, SLOT_RESIZE, on_resize_pace as *const () as usize, &OLD_RESIZE_PACE);
+    let mut sc3 = std::ptr::null_mut();
+    let ask: unsafe extern "system" fn(Ptr, *const Guid, *mut Ptr) -> i32 = std::mem::transmute(*table);
+    if ask(chain, &IID_SWAPCHAIN3, &mut sc3) >= 0 {
+        let _ = patch(*(sc3 as *const *mut usize), SLOT_RESIZE1, on_resize1_pace as *const () as usize, &OLD_RESIZE1_PACE);
+        release(sc3);
     }
 }
 
@@ -326,6 +367,8 @@ unsafe fn install() -> bool {
         done = hook_present(chain);
         if hdr::wanted() || swap_upgrade_wanted() {
             done &= hdr::hook_chain(chain) & hdr::install();
+        } else {
+            hook_resize_pace(chain);
         }
     }
     release(chain);

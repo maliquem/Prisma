@@ -226,7 +226,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             if n == 0 {
                 crate::i18n::tr("Ilimitado").into_owned()
             } else {
-                format!("Fila: {n}")
+                crate::i18n::tr(&format!("Fila: {n}")).into_owned()
             }
         })
         .collect();
@@ -243,7 +243,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.c.text_fit_raw(rect(ix, r1_y, (iw - pick_w - post_w - 18.0).max(80.0), 28.0), &dir_txt, 12.5, TEXT2, Align::Left, Weight::Regular);
     let post_opts: Vec<String> = PostQueueAction::ALL
         .iter()
-        .map(|a| format!("Ao concluir fila: {}", crate::i18n::tr(a.label())))
+        .map(|a| crate::i18n::tr(&format!("Ao concluir fila: {}", a.label())).into_owned())
         .collect();
     let mut post_sel = PostQueueAction::ALL.iter().position(|&a| a == app.dl.post_action).unwrap_or(0);
     if ui.select("dl-post-act", rect(ix + iw - pick_w - post_w - 8.0, r1_y, post_w, 28.0), &post_opts, &mut post_sel) && !app.dl.test {
@@ -339,7 +339,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // Banners eventuais (benchmark, instalação yt-dlp ou aviso).
     if let Some(ref b_res) = app.dl.bench.result {
-        let msg = crate::i18n::tr(&format!(
+        let base_raw = format!(
             "1 conexão: {:.2} MB/s ({} ms)  |  {} conexões: {:.2} MB/s ({} ms)  →  {:.2}× mais rápido ({})",
             b_res.single_mbps,
             b_res.single_ms,
@@ -348,8 +348,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             b_res.multi_ms,
             b_res.speedup,
             size_text(b_res.bytes)
-        ))
-        .into_owned();
+        );
+        let base = crate::i18n::tr(&base_raw);
+        let range_tag = crate::i18n::tr(if b_res.range_ok { "Range 206" } else { "Fluxo único" });
+        let msg = format!("{base}  ·  {range_tag}");
         let bh = Ui::banner_h(w, "Resultado do benchmark de velocidade", &msg);
         ui.banner(rect(x, y, w, bh), "Resultado do benchmark de velocidade", &msg, OK);
         y += bh + 8.0;
@@ -396,10 +398,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.c.sparkline(rect(sr.x + 4.0, sr.y + 3.0, sr.w - 8.0, sr.h - 6.0), &norm, ACCENT, 1.8);
     }
     if total_bps > 0 {
-        let spd_s = crate::i18n::tr(&format!("Velocidade total: {}", fmt_rate(total_bps))).into_owned();
         let right_reserve = if has_spark { spark_w + 10.0 } else { 0.0 };
-        let avail_w = (x + w - right_reserve - px - 8.0).max(80.0);
-        ui.c.text_fit_raw(rect(px + 8.0, y, avail_w, 28.0), &spd_s, 13.0, ACCENT, Align::Right, Weight::Semibold);
+        let avail_w = x + w - right_reserve - px - 8.0;
+        if avail_w >= 40.0 {
+            let spd_s = crate::i18n::tr(&format!("Velocidade total: {}", fmt_rate(total_bps))).into_owned();
+            ui.c.text_fit_raw(rect(px + 8.0, y, avail_w, 28.0), &spd_s, 13.0, ACCENT, Align::Right, Weight::Semibold);
+        }
     }
 
     y += 34.0;
@@ -496,7 +500,7 @@ fn draw_job_row(ui: &mut Ui, app: &mut App, r: Rect, job: &Job) {
     };
     let kw = (measure_raw(&kind_txt, 11.5, Weight::Semibold) + 18.0).max(46.0);
     let kind_col = if job.kind == JobKind::Torrent { OK } else { ACCENT };
-    ui.badge(ix, r.y + 10.0, 20.0, &kind_txt, kind_col);
+    ui.badge_raw(ix, r.y + 10.0, 20.0, &kind_txt, kind_col);
 
     let state_col = match job.state {
         JobState::Done => OK,
@@ -614,12 +618,10 @@ fn extension_folder() -> PathBuf {
 }
 
 fn effective_bench_url(input: &str) -> String {
-    let t = input.trim();
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
-    } else {
-        downloads::YTDLP_RELEASE_URL.to_string()
-    }
+    downloads::expand_url_patterns(input)
+        .into_iter()
+        .find(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .unwrap_or_else(|| downloads::YTDLP_RELEASE_URL.to_string())
 }
 
 #[cfg(debug_assertions)]

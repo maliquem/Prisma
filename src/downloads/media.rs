@@ -144,6 +144,8 @@ pub enum HlsPlan {
     Master { best_url: String, has_separate_audio: bool },
     Media {
         init_url: Option<String>,
+        init_key: HlsKeyMethod,
+        first_media_seq: u64,
         segments: Vec<HlsSegment>,
         unsupported_crypto: bool,
         is_fmp4: bool,
@@ -151,6 +153,8 @@ pub enum HlsPlan {
 }
 
 struct CngAlgGuard(BCRYPT_ALG_HANDLE);
+unsafe impl Send for CngAlgGuard {}
+unsafe impl Sync for CngAlgGuard {}
 
 impl Drop for CngAlgGuard {
     fn drop(&mut self) {
@@ -174,53 +178,70 @@ impl Drop for CngKeyGuard {
     }
 }
 
-fn open_aes_cbc_alg() -> Result<CngAlgGuard, String> {
-    let mut alg = BCRYPT_ALG_HANDLE::default();
-    unsafe {
-        BCryptOpenAlgorithmProvider(
-            &mut alg,
-            BCRYPT_AES_ALGORITHM,
-            PCWSTR::null(),
-            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
-        )
-        .ok()
-        .map_err(|e| format!("CNG AES: {e}"))?;
-    }
-    let guard = CngAlgGuard(alg);
-    let mode_w: Vec<u16> = "ChainingModeCBC\0".encode_utf16().collect();
-    let mode_bytes =
-        unsafe { std::slice::from_raw_parts(mode_w.as_ptr() as *const u8, mode_w.len() * 2) };
-    unsafe {
-        BCryptSetProperty(BCRYPT_HANDLE(guard.0 .0), BCRYPT_CHAINING_MODE, mode_bytes, 0)
+const CBC_MODE_W: [u16; 16] = [
+    b'C' as u16, b'h' as u16, b'a' as u16, b'i' as u16, b'n' as u16, b'i' as u16, b'n' as u16,
+    b'g' as u16, b'M' as u16, b'o' as u16, b'd' as u16, b'e' as u16, b'C' as u16, b'B' as u16,
+    b'C' as u16, 0,
+];
+
+fn shared_aes_cbc_alg() -> Result<BCRYPT_ALG_HANDLE, String> {
+    static ALG: std::sync::OnceLock<Result<CngAlgGuard, String>> = std::sync::OnceLock::new();
+    match ALG.get_or_init(|| {
+        let mut alg = BCRYPT_ALG_HANDLE::default();
+        unsafe {
+            BCryptOpenAlgorithmProvider(
+                &mut alg,
+                BCRYPT_AES_ALGORITHM,
+                PCWSTR::null(),
+                BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+            )
             .ok()
-            .map_err(|e| format!("CNG CBC: {e}"))?;
+            .map_err(|e| format!("CNG AES: {e}"))?;
+        }
+        let guard = CngAlgGuard(alg);
+        let mode_bytes = unsafe {
+            std::slice::from_raw_parts(CBC_MODE_W.as_ptr() as *const u8, CBC_MODE_W.len() * 2)
+        };
+        unsafe {
+            BCryptSetProperty(BCRYPT_HANDLE(guard.0 .0), BCRYPT_CHAINING_MODE, mode_bytes, 0)
+                .ok()
+                .map_err(|e| format!("CNG CBC: {e}"))?;
+        }
+        Ok(guard)
+    }) {
+        Ok(g) => Ok(g.0),
+        Err(e) => Err(e.clone()),
     }
-    Ok(guard)
 }
 
-/// Decripta um segmento HLS `AES-128-CBC` nativamente via Windows CNG com validação estrita de PKCS#7.
-pub fn decrypt_aes128_cbc(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+fn create_aes128_key(key: &[u8; 16]) -> Result<CngKeyGuard, String> {
+    let alg = shared_aes_cbc_alg()?;
+    let mut key_h = BCRYPT_KEY_HANDLE::default();
+    unsafe {
+        BCryptGenerateSymmetricKey(alg, &mut key_h, None, key, 0)
+            .ok()
+            .map_err(|e| format!("CNG chave AES-128: {e}"))?;
+    }
+    Ok(CngKeyGuard(key_h))
+}
+
+fn decrypt_aes128_cbc_with_handle(
+    key_h: BCRYPT_KEY_HANDLE,
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
     if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
         return Err(format!(
             "segmento AES-128-CBC com tamanho inválido ({} bytes)",
             ciphertext.len()
         ));
     }
-    let alg = open_aes_cbc_alg()?;
-    let mut key_h = BCRYPT_KEY_HANDLE::default();
-    unsafe {
-        BCryptGenerateSymmetricKey(alg.0, &mut key_h, None, key, 0)
-            .ok()
-            .map_err(|e| format!("CNG chave AES-128: {e}"))?;
-    }
-    let key_guard = CngKeyGuard(key_h);
-
     let mut iv_buf = *iv;
     let mut plain = vec![0u8; ciphertext.len()];
     let mut wrote = 0u32;
     unsafe {
         BCryptDecrypt(
-            key_guard.0,
+            key_h,
             Some(ciphertext),
             None,
             Some(&mut iv_buf),
@@ -251,6 +272,19 @@ pub fn decrypt_aes128_cbc(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> R
     Ok(plain)
 }
 
+/// Decripta um segmento HLS `AES-128-CBC` nativamente via Windows CNG com validação estrita de PKCS#7.
+#[cfg(test)]
+pub fn decrypt_aes128_cbc(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        return Err(format!(
+            "segmento AES-128-CBC com tamanho inválido ({} bytes)",
+            ciphertext.len()
+        ));
+    }
+    let key_guard = create_aes128_key(key)?;
+    decrypt_aes128_cbc_with_handle(key_guard.0, iv, ciphertext)
+}
+
 fn parse_hls_iv(raw: &str) -> Option<[u8; 16]> {
     let hex = raw
         .trim()
@@ -267,15 +301,59 @@ fn parse_hls_iv(raw: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn parse_attr_unquoted(attrs: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=");
-    for part in attrs.split(',') {
-        let p = part.trim();
-        if let Some(rest) = p.strip_prefix(&needle) {
-            return Some(rest.trim().trim_matches('"').to_string());
+/// Extrai atributo `KEY=VALUE` ou `KEY="VALUE"` respeitando vírgulas dentro de aspas e limites de chave.
+fn parse_attr_val(attrs: &str, key: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        let k_name = attrs[k_start..i].trim();
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // '='
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let v = &attrs[v_start..i];
+            if i < bytes.len() {
+                i += 1; // closing '"'
+            }
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            v
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            attrs[v_start..i].trim()
+        };
+        if k_name == key {
+            return Some(val.to_string());
         }
     }
     None
+}
+
+fn parse_attr_unquoted(attrs: &str, key: &str) -> Option<String> {
+    parse_attr_val(attrs, key)
 }
 
 fn parse_ext_x_key(base_url: &str, attrs: &str) -> Result<HlsKeyMethod, String> {
@@ -283,6 +361,11 @@ fn parse_ext_x_key(base_url: &str, attrs: &str) -> Result<HlsKeyMethod, String> 
     match method.as_str() {
         "" | "NONE" => Ok(HlsKeyMethod::None),
         "AES-128" => {
+            if let Some(kf) = parse_attr_val(attrs, "KEYFORMAT") {
+                if !kf.is_empty() && !kf.eq_ignore_ascii_case("identity") {
+                    return Ok(HlsKeyMethod::Unsupported(format!("AES-128 ({kf})")));
+                }
+            }
             let raw_uri = parse_attr_str(attrs, "URI")
                 .ok_or_else(|| "EXT-X-KEY AES-128 sem atributo URI".to_string())?;
             let uri = resolve_url(base_url, &raw_uri)?;
@@ -312,6 +395,8 @@ fn segment_iv(explicit: Option<[u8; 16]>, seq: u64) -> [u8; 16] {
 struct HlsSidecar {
     playlist_url: String,
     is_fmp4: bool,
+    #[serde(default)]
+    first_media_seq: u64,
     written_segments: u64,
     written_bytes: u64,
 }
@@ -392,11 +477,14 @@ pub fn parse_m3u8_with_quality(base_url: &str, text: &str, max_height: Option<u3
     let mut media_seq = 0u64;
     let mut cur_key = HlsKeyMethod::None;
 
+    let mut init_key = HlsKeyMethod::None;
     for (idx, line) in lines.iter().enumerate() {
         if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             if let Ok(n) = rest.trim().parse::<u64>() {
                 media_seq = n;
             }
+        } else if line.starts_with("#EXT-X-BYTERANGE:") {
+            unsupported_crypto = true;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
             let parsed = parse_ext_x_key(base_url, rest)?;
             if matches!(parsed, HlsKeyMethod::Unsupported(_)) {
@@ -404,8 +492,12 @@ pub fn parse_m3u8_with_quality(base_url: &str, text: &str, max_height: Option<u3
             }
             cur_key = parsed;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if parse_attr_val(rest, "BYTERANGE").is_some() {
+                unsupported_crypto = true;
+            }
             if let Some(uri) = parse_attr_str(rest, "URI") {
                 init_url = Some(resolve_url(base_url, &uri)?);
+                init_key = cur_key.clone();
                 is_fmp4 = true;
             }
         } else if !line.starts_with('#') {
@@ -431,6 +523,8 @@ pub fn parse_m3u8_with_quality(base_url: &str, text: &str, max_height: Option<u3
     }
     Ok(HlsPlan::Media {
         init_url,
+        init_key,
+        first_media_seq: media_seq,
         segments,
         unsupported_crypto,
         is_fmp4,
@@ -438,33 +532,17 @@ pub fn parse_m3u8_with_quality(base_url: &str, text: &str, max_height: Option<u3
 }
 
 fn parse_attr_u64(attrs: &str, key: &str) -> Option<u64> {
-    let prefix = format!("{key}=");
-    for part in attrs.split(',') {
-        let p = part.trim();
-        if let Some(v) = p.strip_prefix(&prefix) {
-            return v.trim_matches('"').parse::<u64>().ok();
-        }
-    }
-    None
+    parse_attr_val(attrs, key)?.parse::<u64>().ok()
 }
 
 fn parse_attr_height(attrs: &str) -> Option<u32> {
-    for part in attrs.split(',') {
-        let p = part.trim();
-        if let Some(v) = p.strip_prefix("RESOLUTION=") {
-            let (_, h) = v.trim_matches('"').split_once('x')?;
-            return h.parse::<u32>().ok();
-        }
-    }
-    None
+    let v = parse_attr_val(attrs, "RESOLUTION")?;
+    let (_, h) = v.split_once('x')?;
+    h.parse::<u32>().ok()
 }
 
 fn parse_attr_str(attrs: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=\"");
-    let pos = attrs.find(&needle)?;
-    let rest = &attrs[pos + needle.len()..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    parse_attr_val(attrs, key)
 }
 
 pub fn is_hls_url(url: &str) -> bool {
@@ -642,6 +720,8 @@ pub fn download_hls_with_part(
 
     let HlsPlan::Media {
         init_url,
+        init_key,
+        first_media_seq,
         segments,
         unsupported_crypto,
         is_fmp4,
@@ -679,21 +759,22 @@ pub fn download_hls_with_part(
     if let Some(init) = init_url {
         all_segs.push(HlsSegment {
             url: init,
-            seq: 0,
-            key: HlsKeyMethod::None,
+            seq: first_media_seq,
+            key: init_key,
         });
     }
     all_segs.extend(segments);
 
     let seg_count = all_segs.len() as u64;
 
-    // Retomada via sidecar `.hls` se o arquivo parcial e a playlist forem compatíveis.
+    // Retomada via sidecar `.hls` se o arquivo parcial e a playlist (incluindo `first_media_seq`) forem compatíveis.
     let mut write_cursor = 0u64;
     let mut written_bytes = 0u64;
     let mut resumed = false;
     if let Some(sc) = load_hls_sidecar(&sidecar_path) {
         if sc.playlist_url == cur_url
             && sc.is_fmp4 == is_fmp4
+            && sc.first_media_seq == first_media_seq
             && sc.written_segments <= seg_count
             && part_path.is_file()
         {
@@ -754,6 +835,7 @@ pub fn download_hls_with_part(
                 let stop_workers = &stop_workers;
                 handles.push(s.spawn(move || {
                     active_conns.fetch_add(1, Relaxed);
+                    let mut cached_cng_key: Option<([u8; 16], CngKeyGuard)> = None;
                     loop {
                         if cancel.load(Relaxed) || stop_workers.load(Relaxed) || fatal.lock().unwrap().is_some() {
                             break;
@@ -811,7 +893,16 @@ pub fn download_hls_with_part(
                                             match key_res {
                                                 Ok(k) => {
                                                     let eff_iv = segment_iv(*iv, seg.seq);
-                                                    decrypt_aes128_cbc(&k, &eff_iv, &raw_data)
+                                                    let key_handle = if cached_cng_key.as_ref().is_some_and(|(ck, _)| *ck == k) {
+                                                        Ok(cached_cng_key.as_ref().unwrap().1 .0)
+                                                    } else {
+                                                        create_aes128_key(&k).map(|g| {
+                                                            let h = g.0;
+                                                            cached_cng_key = Some((k, g));
+                                                            h
+                                                        })
+                                                    };
+                                                    key_handle.and_then(|kh| decrypt_aes128_cbc_with_handle(kh, &eff_iv, &raw_data))
                                                 }
                                                 Err(e) => Err(e),
                                             }
@@ -885,6 +976,7 @@ pub fn download_hls_with_part(
                             &HlsSidecar {
                                 playlist_url: cur_url.clone(),
                                 is_fmp4,
+                                first_media_seq,
                                 written_segments: write_cursor,
                                 written_bytes,
                             },
@@ -912,6 +1004,7 @@ pub fn download_hls_with_part(
                 &HlsSidecar {
                     playlist_url: cur_url,
                     is_fmp4,
+                    first_media_seq,
                     written_segments: write_cursor,
                     written_bytes,
                 },
@@ -930,6 +1023,7 @@ pub fn download_hls_with_part(
             &HlsSidecar {
                 playlist_url: cur_url,
                 is_fmp4,
+                first_media_seq,
                 written_segments: write_cursor,
                 written_bytes,
             },
@@ -944,6 +1038,7 @@ pub fn download_hls_with_part(
                 &HlsSidecar {
                     playlist_url: cur_url,
                     is_fmp4,
+                    first_media_seq,
                     written_segments: write_cursor,
                     written_bytes,
                 },
@@ -1678,6 +1773,8 @@ mod tests {
             parse_m3u8("https://cdn.ex/v/hd/index.m3u8", media).unwrap(),
             HlsPlan::Media {
                 init_url: Some("https://cdn.ex/v/hd/init.mp4".into()),
+                init_key: HlsKeyMethod::None,
+                first_media_seq: 0,
                 segments: vec![
                     HlsSegment { url: "https://cdn.ex/v/hd/seg0.m4s".into(), seq: 0, key: HlsKeyMethod::None },
                     HlsSegment { url: "https://cdn.ex/v/hd/seg1.m4s".into(), seq: 1, key: HlsKeyMethod::None },
@@ -1988,10 +2085,10 @@ assert ctx is not None
         padded.extend_from_slice(plain);
         padded.resize(plain.len() + pad, pad as u8);
 
-        let alg = open_aes_cbc_alg().unwrap();
+        let alg = shared_aes_cbc_alg().unwrap();
         let mut key_h = BCRYPT_KEY_HANDLE::default();
         unsafe {
-            BCryptGenerateSymmetricKey(alg.0, &mut key_h, None, key, 0).ok().unwrap();
+            BCryptGenerateSymmetricKey(alg, &mut key_h, None, key, 0).ok().unwrap();
         }
         let key_guard = CngKeyGuard(key_h);
         let mut iv_buf = *iv;

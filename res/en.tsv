@@ -5662,3 +5662,116 @@ modificados	modified
 removidos	removed
 iguais	unchanged
 chave(s) HKCU	HKCU key(s)
+
+Preditivo (Zero-Fila)	Predictive (Zero-Queue)
+Preditivo	Predictive
+Eco 2º plano	BG Eco
+Economia em 2º plano (30 FPS)	Background eco (30 FPS)
+Presets ({} Hz):	Presets ({} Hz):
+VRR Ideal ({})	Ideal VRR ({})
+÷2 Exato ({})	Exact ÷2 ({})
+÷3 Exato ({})	Exact ÷3 ({})
+÷4 Exato ({})	Exact ÷4 ({})
+Ajusta o DynamicCap 2.0 ao joelho da curva FPS/Watt mantendo P1 acima do piso VRR.	Tunes DynamicCap 2.0 to the FPS/Watt knee while keeping P1 above the VRR floor.
+Ative o Limitador no modo Dinâmico para o controle automático W/FPS atuar no jogo.	Enable the Limiter in Dynamic mode for automatic W/FPS control in-game.
+Reduz para 30 FPS sem foco e 15 FPS minimizado; recupera a fase instantaneamente ao voltar.	Drops to 30 FPS unfocused and 15 FPS minimized; recovers phase instantly on return.
+Disponível com Injeção ativa: economiza GPU/energia ao dar Alt+Tab ou minimizar o jogo.	Available with Injection active: saves GPU/power on Alt+Tab or when minimized.
+• Reflex / Anti-Lag 2 / XeLL: paridade multi-vendor de baixa latência (NVIDIA DX/Vulkan, AMD e Intel) e automático no Guarda FG.	• Reflex / Anti-Lag 2 / XeLL: multi-vendor low-latency parity (NVIDIA DX/Vulkan, AMD & Intel) and automatic with FG Guard.
+• Latent Sync: empurra o tearing para fora da tela com espera híbrida MWAITX/TPAUSE; exige janela sem borda e Upgrade Swapchain.	• Latent Sync: pushes tearing off-screen with MWAITX/TPAUSE hybrid wait; requires borderless window and Swapchain upgrade.
+• Preditivo (Zero-Fila): mede a duração real do quadro e atrasa o início da simulação para latência mínima + telemetria de jitter (±µs).	• Predictive (Zero-Queue): measures real frame work time and delays simulation start for minimal latency + jitter telemetry (±µs).
+URL, lote [01-12], magnet:? ou caminho .torrent…	URL, batch [01-12], magnet:? or .torrent path…
+{} downloads adicionados à fila.	{} downloads added to the queue.
+Mirrors extras (opcional)	Extra mirrors (optional)
+Fila: {}	Queue: {}
+Ao concluir fila: {}	When queue finishes: {}
+Notificar	Notify
+Suspender PC	Sleep PC
+Range 206	Range 206
+Fluxo único	Single stream
+Fila de downloads concluída	Download queue completed
+nenhuma URL, link magnet ou .torrent informado	no URL, magnet link or .torrent provided
+nenhuma URL válida encontrada	no valid URL found
+URL precisa começar com http://, https://, magnet:? ou apontar para um arquivo .torrent	URL must start with http://, https://, magnet:? or point to a .torrent file
+servidor não suporta Range (206) para comparação multi-conexão	server does not support Range (206) for multi-connection comparison
+Mostra o que ocupa espaço, limpa caches seguros e encontra duplicados.	Shows what takes up space, cleans safe caches and finds duplicates.
+Duplicados	Duplicates
+{} em disco	{} on disk
+Filtrar nesta lista…	Filter this list…
+Os {} maiores arquivos. Ctrl e Shift escolhem vários.	The {} largest files. Use Ctrl and Shift to select multiple.
+Lixeira	Recycle Bin
+Nuvem	Cloud
+Enviar para a Lixeira	Send to Recycle Bin
+Os itens selecionados são protegidos pelo Windows.	The selected items are protected by Windows.
+{} itens ({}) serão enviados para a Lixeira.	{} items ({}) will be sent to the Recycle Bin.
+Clique num arquivo para escolher; Ctrl/Shift selecionam vários.	Click a file to select; Ctrl/Shift select multiple.
+Apagar (Lixeira)	Delete (Recycle Bin)
+{} lógico / {} em disco	{} logical / {} on disk
+Itens enviados para a Lixeira	Items sent to Recycle Bin
+Limpeza: {} liberados ({} itens; {} em uso pulados)	Cleanup: {} freed ({} items; {} in use skipped)
+Limpeza: {} liberados ({} itens)	Cleanup: {} freed ({} items)
+Nenhuma limpeza nesta sessão	No cleanup this session
+{} itens removidos	{} items removed
+Total recuperável	Total reclaimable
+{} categorias	{} categories
+Segurança	Safety
+Sem links · respeita sistema	No links · respects system
+Última limpeza	Last cleanup
+Analisar limpeza	Scan cleanup
+Limpando…	Cleaning…
+Limpar selecionados	Clean selected
+Executar limpeza segura?	Run safe cleanup?
+Serão limpos {} ({} itens) nas categorias marcadas. Arquivos em uso são pulados com segurança.	{} ({} items) in the checked categories will be cleaned. Files in use are safely skipped.
+Clique em Analisar limpeza para calcular temporários, caches de shader, Lixeira e artefatos dev.	Click Scan cleanup to calculate temp files, shader caches, Recycle Bin and dev artifacts.
+Opt-in	Opt-in
+{} itens · admin parcial	{} items · partial admin
+Temporários antigos (> 24 h)	Old temporary files (> 24 h)
+%TEMP% e Windows\Temp com mais de 24h (pula arquivos em uso e temporários ativos do Prisma).	%TEMP% and Windows\Temp older than 24h (skips in-use files and active Prisma temp files).
+Caches de Atualização e Relatórios de Erro	Update Caches & Crash Reports
+SoftwareDistribution\Download, WER ReportArchive/Queue e arquivos .dmp com mais de 30 dias.	SoftwareDistribution\Download, WER ReportArchive/Queue and .dmp files older than 30 days.
+Caches de Shaders e GPU	Shader & GPU Caches
+DirectX D3DSCache, NVIDIA DXCache/GLCache e AMD DxCache (recompilados automaticamente).	DirectX D3DSCache, NVIDIA DXCache/GLCache and AMD DxCache (rebuilt automatically).
+Lixeira do Windows	Windows Recycle Bin
+Esvazia permanentemente os itens acumulados na Lixeira de todos os discos.	Permanently empties accumulated Recycle Bin items across all drives.
+Artefatos de Compilação/Dev (Opt-in)	Build/Dev Artifacts (Opt-in)
+Pastas regeneráveis antigas (> 14 dias): target/ (Rust), node_modules/ (JS) e __pycache__/.	Old regenerable folders (> 14 days): target/ (Rust), node_modules/ (JS) and __pycache__/.
+Analise um disco primeiro para procurar arquivos duplicados.	Analyze a drive first to search for duplicate files.
+O localizador em 3 etapas pula arquivos na nuvem (0 B em disco) sem hidratar nada.	The 3-stage finder skips cloud files (0 B on disk) without hydrating anything.
+Etapa 1/3 · Tamanho	Stage 1/3 · Size
+Etapa 2/3 · 2×4 KiB	Stage 2/3 · 2×4 KiB
+Etapa 3/3 · SHA-256	Stage 3/3 · SHA-256
+Grupos duplicados	Duplicate groups
+Espaço recuperável	Reclaimable space
+Mantendo 1 cópia por grupo	Keeping 1 copy per group
+Motor 3 etapas	3-stage engine
+Pula nuvem automaticamente	Skips cloud automatically
+Procurar duplicados	Find duplicates
+Lixeira ({})	Recycle Bin ({})
+Enviar duplicados para a Lixeira?	Send duplicates to Recycle Bin?
+{} arquivos selecionados ({}) serão enviados para a Lixeira.	{} selected files ({}) will be sent to the Recycle Bin.
+Manter mais recente	Keep newest
+Manter mais antigo	Keep oldest
+Nenhum arquivo duplicado encontrado acima do tamanho mínimo escolhido.	No duplicate files found above the chosen minimum size.
+Escolha o tamanho mínimo e clique em Procurar duplicados.	Choose the minimum size and click Find duplicates.
+{} cópias · {} cada · {} recuperáveis · SHA-256 {}…	{} copies · {} each · {} reclaimable · SHA-256 {}…
+mais recente	newest
+Digite parte do nome. Dicas: ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra · docs\nota · > comando	Type part of the name. Tips: ext:pdf · folder: · size:>100mb · dm:7d · *.mp4 · !word · docs\note · > command
+Digite parte do nome. Dicas: ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra · docs\nota	Type part of the name. Tips: ext:pdf · folder: · size:>100mb · dm:7d · *.mp4 · !word · docs\note
+Filtra por tamanho, ex.: size:>100mb ou size:10mb..500mb	Filter by size, e.g. size:>100mb or size:10mb..500mb
+Filtra por data, ex.: dm:hoje, dm:7d, dm:2026 ou dm:>2026-01-01	Filter by date, e.g. dm:today, dm:7d, dm:2026 or dm:>2026-01-01
+> comando · ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4	> command · ext:pdf · folder: · size:>100mb · dm:7d · *.mp4
+ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra	ext:pdf · folder: · size:>100mb · dm:7d · *.mp4 · !word
+Tempo em temp. crítica	Time at critical temp
+Tempo em temp. elevada	Time at warning temp
+Otimizar (TRIM)	Optimize (TRIM)
+Desfragmentar	Defragment
+Otimizar (TRIM) {}	Optimize (TRIM) {}
+Desfragmentar {}	Defragment {}
+Otimização (TRIM) concluída.	Optimization (TRIM) complete.
+Desfragmentação concluída.	Defragmentation complete.
+Vida útil estimada	Estimated remaining life
+Média de escrita	Average writes
+{} GB/dia	{} GB/day
+> 50 anos	> 50 years
+< 1 mês	< 1 month
+~{} meses	~{} months
+~{} anos	~{} years

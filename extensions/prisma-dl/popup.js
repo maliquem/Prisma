@@ -320,7 +320,7 @@ async function init() {
       if (!tab?.url) return;
       const pageUrl = await new Promise((resolve) => {
         if (tab.id == null) return resolve(tab.url);
-        chrome.tabs.sendMessage(tab.id, { type: "get_page_video_url" }, (res) => {
+        chrome.tabs.sendMessage(tab.id, { type: "get_page_video_url" }, { frameId: 0 }, (res) => {
           void chrome.runtime.lastError;
           resolve(res?.url || tab.url);
         });
@@ -338,7 +338,7 @@ async function init() {
     chrome.runtime.sendMessage({ type: "get_tab_media", tabId: tab.id }, (res) => {
       renderMedia(res?.items || [], tab.url, tab.title);
     });
-    chrome.tabs.sendMessage(tab.id, { type: "collect_page_links" }, (res) => {
+    chrome.tabs.sendMessage(tab.id, { type: "collect_page_links" }, { frameId: 0 }, (res) => {
       void chrome.runtime.lastError;
       renderBatchLinks(res?.links || [], tab.url);
     });

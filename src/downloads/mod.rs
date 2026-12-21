@@ -176,7 +176,11 @@ fn expand_single_pattern(line: &str, budget: usize) -> Option<Vec<String>> {
     if !line.starts_with("http://") && !line.starts_with("https://") {
         return None;
     }
-    let open = line.find('[')?;
+    let scheme_len = if line.starts_with("https://") { 8 } else { 7 };
+    let path_start = line[scheme_len..]
+        .find(['/', '?'])
+        .map(|i| scheme_len + i)?;
+    let open = path_start + line[path_start..].find('[')?;
     let rel_close = line[open + 1..].find(']')?;
     let close = open + 1 + rel_close;
     let inner = &line[open + 1..close];
@@ -508,11 +512,82 @@ struct QbtConfig {
     pass: String,
 }
 
+const QBT_DPAPI_ENTROPY: &[u8] = b"prisma-qbt-pass-v1";
+
+fn dpapi_qbt_pass(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    unsafe {
+        let inp = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+        let ent = CRYPT_INTEGER_BLOB {
+            cbData: QBT_DPAPI_ENTROPY.len() as u32,
+            pbData: QBT_DPAPI_ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        let res = if protect {
+            CryptProtectData(&inp, w!("Prisma"), Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&inp, None, Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        res.ok()?;
+        if out.pbData.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
+        Some(v)
+    }
+}
+
+fn protect_qbt_pass(plain: &str) -> String {
+    if plain.is_empty() {
+        return String::new();
+    }
+    if let Some(blob) = dpapi_qbt_pass(plain.as_bytes(), true) {
+        let mut s = String::with_capacity(6 + blob.len() * 2);
+        s.push_str("dpapi:");
+        for b in blob {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    } else {
+        String::new()
+    }
+}
+
+fn unprotect_qbt_pass(stored: &str) -> String {
+    if stored.is_empty() {
+        return String::new();
+    }
+    let Some(hex) = stored.strip_prefix("dpapi:") else {
+        // Migração transparente de valores legados em texto claro.
+        return stored.to_string();
+    };
+    if hex.len() % 2 != 0 {
+        return String::new();
+    }
+    let mut blob = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        let Ok(b) = u8::from_str_radix(&hex[i..i + 2], 16) else {
+            return String::new();
+        };
+        blob.push(b);
+    }
+    dpapi_qbt_pass(&blob, false)
+        .and_then(|v| String::from_utf8(v).ok())
+        .unwrap_or_default()
+}
+
 struct LiveControl {
     cancel: Arc<AtomicBool>,
     active_conns: Arc<AtomicU32>,
     done_bytes: Arc<AtomicU64>,
     total_bytes: Arc<AtomicU64>,
+    part_path: Mutex<PathBuf>,
+    delete_files: AtomicBool,
 }
 
 pub struct Manager {
@@ -706,7 +781,7 @@ impl Manager {
             qbt: Mutex::new(QbtConfig {
                 url: qbt_url,
                 user: store.qbt_user,
-                pass: store.qbt_pass,
+                pass: unprotect_qbt_pass(&store.qbt_pass),
             }),
             speed_hist: Mutex::new(VecDeque::with_capacity(SPEED_HISTORY_LEN)),
             last_speed_sample: Mutex::new(Instant::now() - Duration::from_secs(1)),
@@ -731,10 +806,13 @@ impl Manager {
     }
 
     fn write_store_locked(&self) {
+        // Limpa `dirty_save` ANTES de fotografar `self.jobs` para não engolir marcas concorrentes feitas durante I/O.
+        self.dirty_save.store(false, Release);
         let json = {
             let jobs = self.jobs.lock().unwrap();
             let dir = self.default_dir.lock().unwrap();
             let qbt = self.qbt.lock().unwrap();
+            let qbt_pass_enc = protect_qbt_pass(&qbt.pass);
             let store = PersistedStoreRef {
                 jobs: &jobs,
                 default_dir: &dir,
@@ -747,7 +825,7 @@ impl Manager {
                 post_queue_action: self.post_queue_action(),
                 qbt_url: &qbt.url,
                 qbt_user: &qbt.user,
-                qbt_pass: &qbt.pass,
+                qbt_pass: &qbt_pass_enc,
             };
             serde_json::to_string_pretty(&store)
         };
@@ -756,7 +834,6 @@ impl Manager {
             let p = self.root.join("jobs.json");
             let _ = crate::config::write_safe(&p, json.as_bytes());
         }
-        self.dirty_save.store(false, Release);
         self.last_saved_ms
             .store(self.epoch.elapsed().as_millis() as u64, Release);
     }
@@ -977,7 +1054,8 @@ impl Manager {
         self.enqueue_ex(url, mirrors, Vec::new(), None, dir, false, None)
     }
 
-    /// Enfileira múltiplas URLs (multi-linha ou padrão numérico `[01-12]`), links `magnet:?` ou arquivos `.torrent`.
+    /// Enfileira múltiplas URLs (multi-linha ou padrão numérico `[01-12]`), links `magnet:?` ou arquivos `.torrent`
+    /// com uma única persistência `save()` + `promote_queued()` ao final do lote.
     pub fn enqueue_batch(
         self: &Arc<Self>,
         input: &str,
@@ -996,7 +1074,7 @@ impl Manager {
             } else {
                 Vec::new()
             };
-            match self.enqueue_ex(item.clone(), item_mirrors, Vec::new(), None, dir.clone(), false, None) {
+            match self.enqueue_ex_inner(item.clone(), item_mirrors, Vec::new(), None, dir.clone(), false, None, false) {
                 Ok(id) => ids.push(id),
                 Err(e) => {
                     if first_err.is_none() {
@@ -1008,8 +1086,29 @@ impl Manager {
         if ids.is_empty() {
             Err(first_err.unwrap_or_else(|| "nenhuma URL válida encontrada".into()))
         } else {
+            self.commit_enqueued_batch();
             Ok(ids)
         }
+    }
+
+    pub(crate) fn commit_enqueued_batch(self: &Arc<Self>) {
+        self.save();
+        self.bump();
+        self.promote_queued();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_ex_deferred(
+        self: &Arc<Self>,
+        url: String,
+        mirrors: Vec<String>,
+        headers: Vec<(String, String)>,
+        filename: Option<String>,
+        dir: Option<PathBuf>,
+        force_ytdlp: bool,
+        quality: Option<VideoQuality>,
+    ) -> Result<String, String> {
+        self.enqueue_ex_inner(url, mirrors, headers, filename, dir, force_ytdlp, quality, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1022,6 +1121,21 @@ impl Manager {
         dir: Option<PathBuf>,
         force_ytdlp: bool,
         quality: Option<VideoQuality>,
+    ) -> Result<String, String> {
+        self.enqueue_ex_inner(url, mirrors, headers, filename, dir, force_ytdlp, quality, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_ex_inner(
+        self: &Arc<Self>,
+        url: String,
+        mirrors: Vec<String>,
+        headers: Vec<(String, String)>,
+        filename: Option<String>,
+        dir: Option<PathBuf>,
+        force_ytdlp: bool,
+        quality: Option<VideoQuality>,
+        persist: bool,
     ) -> Result<String, String> {
         let raw_trimmed = url.trim().trim_matches('"').to_string();
         let (clean_url, expected_sha256) = if raw_trimmed.starts_with("http://") || raw_trimmed.starts_with("https://") {
@@ -1097,7 +1211,7 @@ impl Manager {
             headers,
             filename: fname.clone(),
             dest_dir: dest_dir.clone(),
-            part_path: dest_dir.join(format!("{fname}.prisma-part")),
+            part_path: dest_dir.join(format!("{id}.{fname}.prisma-part")),
             final_path: dest_dir.join(&fname),
             kind,
             state: JobState::Queued,
@@ -1125,24 +1239,32 @@ impl Manager {
         };
 
         self.jobs.lock().unwrap().insert(0, job);
-        self.save();
-        self.bump();
-        self.promote_queued();
+        if persist {
+            self.save();
+            self.bump();
+            self.promote_queued();
+        }
         Ok(id)
     }
 
     pub fn pause(self: &Arc<Self>, id: &str) {
-        if let Some(ctl) = self.live.lock().unwrap().get(id) {
-            ctl.cancel.store(true, Relaxed);
-        } else {
+        let paused_queued = {
             let mut jobs = self.jobs.lock().unwrap();
-            if let Some(j) = jobs.iter_mut().find(|j| j.id == id && j.state.is_active()) {
+            let live = self.live.lock().unwrap();
+            if let Some(ctl) = live.get(id) {
+                ctl.cancel.store(true, Release);
+                false
+            } else if let Some(j) = jobs.iter_mut().find(|j| j.id == id && j.state.is_active()) {
                 j.state = JobState::Paused;
                 j.speed_bps = 0.0;
                 j.upspeed_bps = 0.0;
                 j.eta_secs = None;
+                true
+            } else {
+                false
             }
-            drop(jobs);
+        };
+        if paused_queued {
             self.save();
             self.bump();
             self.promote_queued();
@@ -1176,16 +1298,18 @@ impl Manager {
     }
 
     pub fn remove(self: &Arc<Self>, id: &str, delete_files: bool) {
-        let was_live = if let Some(ctl) = self.live.lock().unwrap().get(id) {
-            ctl.cancel.store(true, Relaxed);
-            true
-        } else {
-            false
-        };
-        let removed = {
+        let (was_live, removed) = {
             let mut jobs = self.jobs.lock().unwrap();
+            let live = self.live.lock().unwrap();
+            let was_live = if let Some(ctl) = live.get(id) {
+                ctl.delete_files.store(delete_files, Release);
+                ctl.cancel.store(true, Release);
+                true
+            } else {
+                false
+            };
             let pos = jobs.iter().position(|j| j.id == id);
-            pos.map(|i| jobs.remove(i))
+            (was_live, pos.map(|i| jobs.remove(i)))
         };
         if let Some(j) = removed {
             if j.kind == JobKind::Torrent {
@@ -1253,6 +1377,8 @@ impl Manager {
                         active_conns: Arc::clone(&active_conns),
                         done_bytes: Arc::clone(&done_bytes),
                         total_bytes: Arc::clone(&total_bytes),
+                        part_path: Mutex::new(j.part_path.clone()),
+                        delete_files: AtomicBool::new(false),
                     },
                 );
                 to_spawn.push((j.id.clone(), cancel, active_conns, done_bytes, total_bytes));
@@ -1384,7 +1510,7 @@ impl Manager {
 
         mon_stop.store(true, Relaxed);
         let _ = monitor.join();
-        self.live.lock().unwrap().remove(id);
+        let ctl_done = self.live.lock().unwrap().remove(id);
 
         let mut still_present = false;
         let mut part_to_clean = None;
@@ -1444,17 +1570,29 @@ impl Manager {
                     }
                 }
             } else {
-                part_to_clean = Some(job_init.part_path.clone());
+                part_to_clean = Some(
+                    ctl_done
+                        .as_ref()
+                        .map(|c| c.part_path.lock().unwrap().clone())
+                        .unwrap_or_else(|| job_init.part_path.clone()),
+                );
             }
         }
         if !still_present {
             if let Some(p) = part_to_clean {
                 let _ = std::fs::remove_file(&p);
                 let _ = std::fs::remove_file(hls_sidecar_path(&p));
+                if p != job_init.part_path {
+                    let _ = std::fs::remove_file(&job_init.part_path);
+                    let _ = std::fs::remove_file(hls_sidecar_path(&job_init.part_path));
+                }
             }
-            if let Ok(final_path) = result {
-                if final_path.is_file() {
-                    let _ = std::fs::remove_file(final_path);
+            let del_final = ctl_done.as_ref().is_some_and(|c| c.delete_files.load(Acquire));
+            if del_final {
+                if let Ok(final_path) = result {
+                    if final_path.is_file() {
+                        let _ = std::fs::remove_file(final_path);
+                    }
                 }
             }
         }
@@ -1605,10 +1743,13 @@ impl Manager {
                         j.category = Some(cat);
                         j.dest_dir = category_dir(&self.default_dir(), cat);
                         let _ = std::fs::create_dir_all(&j.dest_dir);
-                        j.part_path = j.dest_dir.join(format!("{}.prisma-part", j.filename));
+                        j.part_path = j.dest_dir.join(format!("{id}.{}.prisma-part", j.filename));
                     }
                     out_dir = j.dest_dir.clone();
                     out_part = j.part_path.clone();
+                }
+                if let Some(ctl) = self.live.lock().unwrap().get(id) {
+                    *ctl.part_path.lock().unwrap() = out_part.clone();
                 }
                 (out_dir, out_part)
             };
@@ -1651,7 +1792,11 @@ impl Manager {
                     j.expected_sha256 = Some(hdr_sha.clone());
                 }
             }
-            let resuming = j.total_bytes == info.total_bytes && j.total_bytes > 0 && j.part_path.exists() && !j.done_blocks.is_empty();
+            let resuming = j.total_bytes == info.total_bytes
+                && j.total_bytes > 0
+                && j.block_size > 0
+                && j.part_path.exists()
+                && !j.done_blocks.is_empty();
             if !resuming {
                 let chosen_name = if j.filename == "download.bin" || j.filename == filename_from_url(&init.url) {
                     info.filename.clone()
@@ -1669,10 +1814,13 @@ impl Manager {
                 }
                 j.final_path = unique_path(&j.dest_dir, &j.filename);
                 let part_name = format!(
-                    "{}.prisma-part",
+                    "{id}.{}.prisma-part",
                     j.final_path.file_name().and_then(|s| s.to_str()).unwrap_or(&j.filename)
                 );
                 j.part_path = j.dest_dir.join(part_name);
+                if let Some(ctl) = self.live.lock().unwrap().get(id) {
+                    *ctl.part_path.lock().unwrap() = j.part_path.clone();
+                }
                 j.total_bytes = info.total_bytes;
                 j.range_ok = info.range_ok;
                 j.block_size = choose_block_size(info.total_bytes, j.connections);
@@ -1817,6 +1965,7 @@ impl Manager {
 
         self.set_state(id, JobState::Downloading);
         let mut missing_polls = 0u32;
+        let mut transient_errs = 0u32;
         loop {
             for _ in 0..10 {
                 if cancel.load(Relaxed) {
@@ -1825,7 +1974,20 @@ impl Manager {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let Some(st) = client.torrent_info(hash)? else {
+            let st_opt = match client.torrent_info(hash) {
+                Ok(v) => {
+                    transient_errs = 0;
+                    v
+                }
+                Err(e) => {
+                    transient_errs += 1;
+                    if transient_errs >= 10 {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            };
+            let Some(st) = st_opt else {
                 missing_polls += 1;
                 if missing_polls >= 30 {
                     return Err("torrent não encontrado ou removido no qBittorrent".into());

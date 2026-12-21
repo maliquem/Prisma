@@ -923,7 +923,7 @@ pub fn script(job: &Job, windows: char, system: &[char], log: &str) -> std::resu
         ),
         Job::Optimize { letter, ssd } => {
             let flag = if *ssd { "-ReTrim" } else { "-Defrag" };
-            format!("Optimize-Volume -DriveLetter {letter} {flag} -Verbose 4>&1 2>&1 | ForEach-Object {{ Say $_ }}\nSay '@@fim 0'")
+            format!("Optimize-Volume -DriveLetter {letter} {flag} -Verbose -ErrorAction Stop 4>&1 | ForEach-Object {{ Say $_ }}\nSay '@@fim 0'")
         }
     };
     Ok(format!(
