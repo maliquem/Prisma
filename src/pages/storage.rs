@@ -292,7 +292,7 @@ fn draw_disks(ui: &mut Ui, app: &mut App, a: Rect) {
         let sx = r.right() - side;
         let sw = side - 14.0;
         let color = level_color(lvl);
-        let nvme = d.bus == crate::sys::disks::BUS_NVME;
+        let nvme = d.bus == crate::sys::disks::BUS_NVME || hl.is_some_and(|h| h.is_nvme);
         let lbl = if lvl == Level::Good {
             if let Some(life) = hl.and_then(|h| h.life_pct) {
                 format!("{} · {life}%", crate::i18n::tr(level_name(lvl)))
@@ -358,7 +358,7 @@ fn draw_health(ui: &mut Ui, app: &mut App, r: Rect, health: &std::collections::H
     let x = r.x + 16.0;
     let w = r.w - 32.0;
 
-    let nvme = d.bus == crate::sys::disks::BUS_NVME;
+    let nvme = d.bus == crate::sys::disks::BUS_NVME || h0.is_nvme;
     let lbl = if lvl == Level::Good {
         if let Some(life) = h0.life_pct {
             format!("{} · {life}%", crate::i18n::tr(level_name(lvl)))
@@ -395,7 +395,14 @@ fn draw_health(ui: &mut Ui, app: &mut App, r: Rect, health: &std::collections::H
         rows.push(("Tempo ligado".into(), fmt_hours(v), TEXT));
     }
     for (k, v) in &h0.details {
-        rows.push((k.clone(), v.clone(), TEXT));
+        let vc = if h0.temp_crit_min > 0 && k == "Tempo em temp. crítica" {
+            REC
+        } else if h0.temp_warn_min > 0 && k == "Tempo em temp. elevada" {
+            WARN
+        } else {
+            TEXT
+        };
+        rows.push((k.clone(), v.clone(), vc));
     }
     rows.push(("Número de série".into(), d.serial.clone(), TEXT2));
 
@@ -430,7 +437,7 @@ fn poll(app: &mut App, s: &mut St) {
     run.p.lines.drain(..extra);
     run.p.range = new.range.or(run.p.range);
     run.p.done = new.done;
-    if run.p.done.is_some() && !matches!(run.job, Job::Scan(_) | Job::Repair { .. }) {
+    if run.p.done.is_some() && !matches!(run.job, Job::Scan(_) | Job::Repair { .. } | Job::Optimize { .. }) {
         // A lista volta em outra ordem: fica no mesmo disco, se ele ainda existe.
         let number = app.disks.get(app.disk_sel).map(|d| d.number);
         app.disks = disks::list();
@@ -503,7 +510,7 @@ fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         l == win || sys.contains(&l)
     };
     let content_h = if has_vols {
-        34.0 + 12.0 + 22.0 + 34.0 + 6.0 + chk_note_h + 12.0 + 22.0 + 34.0 + 8.0 + 34.0 + 10.0 + if locked_now { locked_h + 12.0 } else { 0.0 } + 10.0 + 22.0 + 36.0 + 10.0
+        34.0 + 12.0 + 22.0 + 34.0 + 6.0 + chk_note_h + 12.0 + 42.0 + 22.0 + 34.0 + 8.0 + 34.0 + 10.0 + if locked_now { locked_h + 12.0 } else { 0.0 } + 10.0 + 22.0 + 36.0 + 10.0
     } else {
         44.0 + 22.0 + 36.0 + 10.0
     };
@@ -533,6 +540,17 @@ fn draw_tools(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         y += 40.0;
         ui.c.text_wrap(rect(x, y, w, chk_note_h + 4.0), chk_note, 11.5, MUTED, Weight::Regular);
         y += chk_note_h + 10.0;
+
+        let opt_lbl = if d.ssd { "Otimizar (TRIM)" } else { "Desfragmentar" };
+        if ui.button("st-opt", rect(x, y, w, 34.0), opt_lbl, false) {
+            let title = if d.ssd {
+                format!("Otimizar (TRIM) {}", vol_name(&vol))
+            } else {
+                format!("Desfragmentar {}", vol_name(&vol))
+            };
+            start(app, s, Job::Optimize { letter: l, ssd: d.ssd }, title);
+        }
+        y += 42.0;
 
         ui.c.text_fit(rect(x, y, w, 20.0), "Volume", 12.5, TEXT2, Align::Left, Weight::Semibold);
         y += 22.0;
@@ -581,6 +599,8 @@ fn outcome(job: &Job, code: i32, win: char) -> (&'static str, Color) {
         (Job::Repair { .. }, 2) => ("Limpeza feita, sem erros.", OK),
         (Job::Scan(_), _) => ("O CHKDSK achou problemas ou não conseguiu ler o volume. Veja abaixo; Reparar corrige.", WARN),
         (Job::Repair { .. }, _) => ("O reparo não terminou agora. Veja abaixo o que o CHKDSK disse.", WARN),
+        (Job::Optimize { ssd: true, .. }, 0) => ("Otimização (TRIM) concluída.", OK),
+        (Job::Optimize { ssd: false, .. }, 0) => ("Desfragmentação concluída.", OK),
         _ => ("Pronto.", OK),
     }
 }

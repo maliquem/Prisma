@@ -2,10 +2,11 @@
 //! visitar pasta por pasta, que é o que torna a análise rápida. Precisa de administrador.
 //! Fora disso, percorre as pastas do jeito normal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::*;
@@ -34,14 +35,150 @@ pub struct Node {
 pub(crate) const USED: u8 = 1;
 pub(crate) const DIR: u8 = 2;
 const DOS_NAME: u8 = 4;
+pub(crate) const CLOUD: u8 = 8;
+
+const CLOUD_ATTR_MASK: u32 = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+const REPARSE_SURROGATE_BIT: u32 = 0x2000_0000;
 
 impl Node {
     pub fn is_dir(&self) -> bool {
         self.flags & DIR != 0
     }
+    pub fn is_cloud(&self) -> bool {
+        self.flags & CLOUD != 0
+    }
     pub(crate) fn used(&self) -> bool {
         self.flags & USED != 0
     }
+}
+
+#[inline]
+pub(crate) fn is_cloud_reparse_tag(tag: u32) -> bool {
+    (tag & 0xFFFF_0FFF) == 0x9000_001A
+}
+
+#[inline]
+pub(crate) fn is_cloud_placeholder(attr: u32, reparse_tag: u32) -> bool {
+    (attr & CLOUD_ATTR_MASK) != 0 || ((attr & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 && is_cloud_reparse_tag(reparse_tag))
+}
+
+/// Caminho com prefixo `\\?\` para suportar caminhos > 260 caracteres nas APIs Win32.
+pub(crate) fn long_path_str(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if s.starts_with(r"\\?\") {
+        s.into_owned()
+    } else if let Some(unc) = s.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}")
+    } else {
+        format!(r"\\?\{s}")
+    }
+}
+
+/// RAII wrapper para `HANDLE` de `FindFirstFileExW`, fechando sempre via `FindClose`.
+pub(crate) struct FindHandle(pub(crate) HANDLE);
+
+impl Drop for FindHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FindClose(self.0);
+        }
+    }
+}
+
+/// Confere atributos/reparse tag sem abrir o conteúdo do arquivo, evitando hidratar arquivos na nuvem.
+pub(crate) fn path_is_cloud_placeholder(path: &Path) -> bool {
+    let wide = HSTRING::from(long_path_str(path));
+    let attr = unsafe { GetFileAttributesW(&wide) };
+    if attr == INVALID_FILE_ATTRIBUTES {
+        return false;
+    }
+    if (attr & CLOUD_ATTR_MASK) != 0 {
+        return true;
+    }
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        let mut d = WIN32_FIND_DATAW::default();
+        if let Ok(h) = unsafe {
+            FindFirstFileExW(&wide, FindExInfoBasic, &mut d as *mut _ as *mut c_void, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0))
+        } {
+            let _fh = FindHandle(h);
+            return is_cloud_reparse_tag(d.dwReserved0);
+        }
+    }
+    false
+}
+
+/// Decodifica UTF-16LE direto para UTF-8 no buffer `out` sem alocação intermediária.
+/// Fast-path ASCII + tratamento completo de pares substitutos UTF-16 e `U+FFFD` para inválidos.
+pub(crate) fn push_utf16le_to_utf8(bytes: &[u8], out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    let len = bytes.len() & !1;
+    out.reserve(len / 2);
+    let mut i = 0usize;
+    let mut tmp = [0u8; 4];
+    while i < len {
+        let u = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        if u < 0x80 {
+            out.push(u as u8);
+            i += 2;
+        } else if (0xD800..=0xDBFF).contains(&u) {
+            if i + 3 < len {
+                let u2 = u16::from_le_bytes([bytes[i + 2], bytes[i + 3]]);
+                if (0xDC00..=0xDFFF).contains(&u2) {
+                    let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                    let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                    out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    i += 4;
+                    continue;
+                }
+            }
+            out.extend_from_slice("\u{FFFD}".as_bytes());
+            i += 2;
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            out.extend_from_slice("\u{FFFD}".as_bytes());
+            i += 2;
+        } else {
+            let ch = char::from_u32(u as u32).unwrap_or('\u{FFFD}');
+            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            i += 2;
+        }
+    }
+    out.len() - start
+}
+
+/// Decodifica slice UTF-16 nativo direto para UTF-8 em `out` sem alocação intermediária.
+pub(crate) fn push_utf16_to_utf8(units: &[u16], out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    out.reserve(units.len());
+    let mut i = 0usize;
+    let mut tmp = [0u8; 4];
+    while i < units.len() {
+        let u = units[i];
+        if u < 0x80 {
+            out.push(u as u8);
+            i += 1;
+        } else if (0xD800..=0xDBFF).contains(&u) {
+            if i + 1 < units.len() {
+                let u2 = units[i + 1];
+                if (0xDC00..=0xDFFF).contains(&u2) {
+                    let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                    let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                    out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    i += 2;
+                    continue;
+                }
+            }
+            out.extend_from_slice("\u{FFFD}".as_bytes());
+            i += 1;
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            out.extend_from_slice("\u{FFFD}".as_bytes());
+            i += 1;
+        } else {
+            let ch = char::from_u32(u as u32).unwrap_or('\u{FFFD}');
+            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            i += 1;
+        }
+    }
+    out.len() - start
 }
 
 pub struct TypeStat {
@@ -156,9 +293,10 @@ impl Scan {
         self.top_files();
     }
 
-    /// Conta os arquivos e soma os tipos (os 100 maiores) de tudo que está na análise.
+    /// Conta os arquivos e soma os tipos (os 100 maiores) usando chave fixa na stack,
+    /// alocando `String` apenas para os 100 resultados finais.
     fn count_types(&mut self) {
-        let mut types: HashMap<String, (u64, u32)> = HashMap::new();
+        let mut types: HashMap<[u8; 12], (u8, u64, u32)> = HashMap::with_capacity(256);
         self.files = 0;
         for i in 0..self.nodes.len() as u32 {
             let nd = self.nodes[i as usize];
@@ -166,14 +304,30 @@ impl Scan {
                 continue;
             }
             self.files += 1;
-            let e = types.entry(ext(self.name(i)).to_ascii_lowercase()).or_default();
-            e.0 += nd.size;
-            e.1 += 1;
+            let raw_ext = ext(self.name(i)).as_bytes();
+            let mut key = [0u8; 12];
+            let len = raw_ext.len().min(12);
+            for j in 0..len {
+                key[j] = raw_ext[j].to_ascii_lowercase();
+            }
+            let e = types.entry(key).or_insert((len as u8, 0, 0));
+            e.1 += nd.size;
+            e.2 += 1;
         }
-        let mut t: Vec<TypeStat> = types.into_iter().map(|(ext, v)| TypeStat { ext, size: v.0, files: v.1 }).collect();
-        t.sort_unstable_by_key(|s| std::cmp::Reverse(s.size));
-        t.truncate(100);
-        self.types = t;
+        let mut entries: Vec<([u8; 12], u8, u64, u32)> = types.into_iter().map(|(k, (len, sz, cnt))| (k, len, sz, cnt)).collect();
+        if entries.len() > 100 {
+            entries.select_nth_unstable_by_key(99, |s| std::cmp::Reverse(s.2));
+            entries.truncate(100);
+        }
+        entries.sort_unstable_by_key(|s| std::cmp::Reverse(s.2));
+        self.types = entries
+            .into_iter()
+            .map(|(k, len, size, files)| TypeStat {
+                ext: String::from_utf8_lossy(&k[..len as usize]).into_owned(),
+                size,
+                files,
+            })
+            .collect();
     }
 
     /// Filhos de cada pasta, do maior para o menor.
@@ -608,10 +762,17 @@ impl Parser {
         for (t, o, len) in attrs(r) {
             let a = &r[o..o + len];
             match t {
-                0x10 if a[8] == 0 && !self.times.is_empty() => {
+                0x10 if a[8] == 0 => {
                     let v = u16_at(a, 20) as usize;
-                    if v + 16 <= a.len() {
+                    if !self.times.is_empty() && v + 16 <= a.len() {
                         self.times[id] = unix_secs(u64_at(a, v + 8));
+                    }
+                    if v + 36 <= a.len() {
+                        let file_attrs = u32_at(a, v + 32);
+                        if (file_attrs & CLOUD_ATTR_MASK) != 0 && !self.nodes[id].is_dir() {
+                            self.nodes[id].flags |= CLOUD;
+                            self.nodes[id].alloc = 0;
+                        }
                     }
                 }
                 0x30 if a[8] == 0 => {
@@ -637,22 +798,40 @@ impl Parser {
                     } else {
                         node.flags &= !DOS_NAME;
                     }
-                    let w: Vec<u16> = d[66..66 + nl * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                    let s = String::from_utf16_lossy(&w);
                     node.name_off = self.names.len() as u32;
-                    node.name_len = s.len().min(u16::MAX as usize) as u16;
-                    self.names.extend_from_slice(s.as_bytes());
+                    let written = push_utf16le_to_utf8(&d[66..66 + nl * 2], &mut self.names);
+                    let clamped = written.min(u16::MAX as usize);
+                    if written > clamped {
+                        self.names.truncate(node.name_off as usize + clamped);
+                    }
+                    node.name_len = clamped as u16;
                 }
                 0x80 if a[9] == 0 => {
                     let node = &mut self.nodes[id];
+                    let is_cloud = node.flags & CLOUD != 0;
                     if a[8] == 0 {
                         let v = u32_at(a, 16) as u64;
                         node.size = v;
-                        node.alloc = v;
+                        node.alloc = if is_cloud { 0 } else { v };
                     } else if u64_at(a, 16) == 0 && a.len() >= 64 {
                         node.size = u64_at(a, 48);
-                        let compressed = u16_at(a, 12) & 0x8001 != 0 && a.len() >= 72;
-                        node.alloc = if compressed { u64_at(a, 64) } else { u64_at(a, 40) };
+                        if is_cloud {
+                            node.alloc = 0;
+                        } else {
+                            let compressed = u16_at(a, 12) & 0x8001 != 0 && a.len() >= 72;
+                            node.alloc = if compressed { u64_at(a, 64) } else { u64_at(a, 40) };
+                        }
+                    }
+                }
+                0xC0 if a[8] == 0 => {
+                    let v = u16_at(a, 20) as usize;
+                    let vl = u32_at(a, 16) as usize;
+                    if vl >= 4 && v + 4 <= a.len() && is_cloud_reparse_tag(u32_at(a, v)) {
+                        let node = &mut self.nodes[id];
+                        if !node.is_dir() {
+                            node.flags |= CLOUD;
+                            node.alloc = 0;
+                        }
                     }
                 }
                 _ => {}
@@ -780,82 +959,284 @@ pub(crate) fn read_table(drive: char, p: &Progress, with_times: bool) -> Option<
         let total = (mft_len / rec as u64) as usize;
         p.total.store(total as u64, Ordering::Relaxed);
         let times = if with_times { vec![0u32; total + 1] } else { Vec::new() };
-        let mut parser = Parser { nodes: vec![Node::default(); total + 1], names: Vec::with_capacity(total * 24), times };
-        let mut idx = 0u32;
+        let parser = Parser { nodes: vec![Node::default(); total + 1], names: Vec::with_capacity(total * 24), times };
         let step = (CHUNK / rec) * rec;
-        for (lcn, clusters) in &runs {
-            let mut off = 0u64;
-            let bytes = clusters * cluster;
-            while off < bytes && (idx as usize) < total {
-                if p.cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let n = ((bytes - off) as usize).min(step);
-                if *lcn < 0 {
-                    idx += (n / rec) as u32;
-                    off += n as u64;
-                    continue;
-                }
-                // Setor defeituoso não derruba a análise: pula o trecho e segue.
-                if !raw.read(*lcn as u64 * cluster + off, buf.get(n)) {
-                    idx += (n / rec) as u32;
-                    off += n as u64;
-                    continue;
-                }
-                for r in buf.get(n).chunks_exact_mut(rec) {
-                    if (idx as usize) < total && fixup(r) {
-                        parser.record(idx, r);
+        let buf_cap = CHUNK.max(rec * 8);
+        let buf1 = Aligned::new(buf_cap);
+
+        // Pipeline duplo de 8 MiB: a thread leitora faz prefetch do bloco N+1 enquanto o parser
+        // executa fixup + decodificação zero-alloc no bloco N.
+        let (empty_tx, empty_rx) = mpsc::sync_channel::<Aligned>(2);
+        let (filled_tx, filled_rx) = mpsc::sync_channel::<(Aligned, usize, u32)>(2);
+        let _ = empty_tx.send(buf);
+        let _ = empty_tx.send(buf1);
+        let empty_tx_reader = empty_tx.clone();
+
+        let mut cancelled = false;
+        let parser = std::thread::scope(|sc| {
+            let worker = sc.spawn(move || {
+                let mut parser = parser;
+                while let Ok((mut b, n, mut ridx)) = filled_rx.recv() {
+                    if !p.cancel.load(Ordering::Relaxed) {
+                        for r in b.get(n).chunks_exact_mut(rec) {
+                            if (ridx as usize) < total && fixup(r) {
+                                parser.record(ridx, r);
+                            }
+                            ridx += 1;
+                        }
+                        p.done.store(ridx as u64, Ordering::Relaxed);
                     }
-                    idx += 1;
+                    let _ = empty_tx.send(b);
                 }
-                off += n as u64;
-                p.done.store(idx as u64, Ordering::Relaxed);
+                parser
+            });
+
+            let mut idx = 0u32;
+            'runs: for &(lcn, clusters) in &runs {
+                let mut off = 0u64;
+                let bytes = clusters * cluster;
+                while off < bytes && (idx as usize) < total {
+                    if p.cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break 'runs;
+                    }
+                    let n = ((bytes - off) as usize).min(step);
+                    if lcn < 0 {
+                        idx += (n / rec) as u32;
+                        off += n as u64;
+                        continue;
+                    }
+                    let Ok(mut b) = empty_rx.recv() else {
+                        cancelled = true;
+                        break 'runs;
+                    };
+                    // Setor defeituoso não derruba a análise: devolve o buffer, pula o trecho e segue.
+                    if !raw.read(lcn as u64 * cluster + off, b.get(n)) {
+                        let _ = empty_tx_reader.send(b);
+                        idx += (n / rec) as u32;
+                        off += n as u64;
+                        continue;
+                    }
+                    if filled_tx.send((b, n, idx)).is_err() {
+                        cancelled = true;
+                        break 'runs;
+                    }
+                    idx += (n / rec) as u32;
+                    off += n as u64;
+                }
             }
+            drop(filled_tx);
+            drop(empty_tx_reader);
+            worker.join().ok()
+        })?;
+        if cancelled || p.cancel.load(Ordering::Relaxed) {
+            return None;
         }
         Some(Table { nodes: parser.nodes, names: parser.names, times: parser.times })
     }
 }
 
-/// Lê a pasta `root` e tudo dentro dela. Para no meio se pedirem para cancelar.
-fn walk(root: std::path::PathBuf, p: &Progress) -> Walked {
-    let mut nodes = vec![Node { flags: USED | DIR, ..Default::default() }];
-    let mut names: Vec<u8> = Vec::new();
-    let mut denied = Vec::new();
-    let mut stack = vec![(0u32, root)];
-    while let Some((id, dir)) = stack.pop() {
-        if p.cancel.load(Ordering::Relaxed) {
+/// Entrada crua de diretório lida direto de `WIN32_FIND_DATAW` sem abrir cada arquivo.
+pub(crate) struct WalkEntry {
+    pub name_off: u32,
+    pub name_len: u16,
+    pub is_dir: bool,
+    pub is_surrogate: bool,
+    pub is_cloud: bool,
+    pub size: u64,
+    pub alloc: u64,
+    pub mtime: u32,
+}
+
+fn compressed_file_size(path: &Path) -> Option<u64> {
+    let wide = HSTRING::from(long_path_str(path));
+    let mut hi = 0u32;
+    let lo = unsafe { GetCompressedFileSizeW(&wide, Some(&mut hi)) };
+    if lo == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
+        return None;
+    }
+    Some(((hi as u64) << 32) | (lo as u64))
+}
+
+/// Enumera uma pasta via `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` + `FindNextFileW`
+/// sem abrir cada arquivo, gravando os nomes UTF-8 num único buffer local contíguo.
+pub(crate) fn read_dir_win32(dir: &Path, query_compressed: bool) -> Option<(Vec<WalkEntry>, Vec<u8>)> {
+    let lp = long_path_str(dir);
+    let pat = if lp.ends_with('\\') { format!("{lp}*") } else { format!("{lp}\\*") };
+    let hpat = HSTRING::from(pat);
+    let mut d = WIN32_FIND_DATAW::default();
+    let h = unsafe {
+        FindFirstFileExW(
+            &hpat,
+            FindExInfoBasic,
+            &mut d as *mut _ as *mut c_void,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    }
+    .ok()?;
+    let fh = FindHandle(h);
+    let mut entries = Vec::with_capacity(32);
+    let mut names = Vec::with_capacity(512);
+    loop {
+        let wlen = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
+        let wslice = &d.cFileName[..wlen];
+        let is_dots = wslice == [b'.' as u16] || wslice == [b'.' as u16, b'.' as u16];
+        if !is_dots && !wslice.is_empty() {
+            let name_off = names.len() as u32;
+            let written = push_utf16_to_utf8(wslice, &mut names);
+            let clamped = written.min(u16::MAX as usize);
+            if written > clamped {
+                names.truncate(name_off as usize + clamped);
+            }
+            let attr = d.dwFileAttributes;
+            let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse = (attr & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            let is_surrogate = is_reparse && (d.dwReserved0 & REPARSE_SURROGATE_BIT) != 0;
+            let is_cloud = !is_dir && is_cloud_placeholder(attr, d.dwReserved0);
+            let size = if is_dir {
+                0
+            } else {
+                ((d.nFileSizeHigh as u64) << 32) | (d.nFileSizeLow as u64)
+            };
+            let alloc = if is_dir || is_cloud {
+                0
+            } else if query_compressed && (attr & (FILE_ATTRIBUTE_COMPRESSED.0 | FILE_ATTRIBUTE_SPARSE_FILE.0)) != 0 {
+                let name_str = std::str::from_utf8(&names[name_off as usize..name_off as usize + clamped]).unwrap_or("");
+                compressed_file_size(&dir.join(name_str)).unwrap_or(size)
+            } else {
+                size
+            };
+            let ft = ((d.ftLastWriteTime.dwHighDateTime as u64) << 32) | (d.ftLastWriteTime.dwLowDateTime as u64);
+            let mtime = unix_secs(ft);
+            entries.push(WalkEntry {
+                name_off,
+                name_len: clamped as u16,
+                is_dir,
+                is_surrogate,
+                is_cloud,
+                size,
+                alloc,
+                mtime,
+            });
+        }
+        if unsafe { FindNextFileW(fh.0, &mut d) }.is_err() {
             break;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            denied.push(id);
-            continue;
-        };
-        for e in rd.flatten() {
-            let Ok(meta) = e.metadata() else { continue };
-            let name = e.file_name().to_string_lossy().to_string();
-            let i = nodes.len() as u32;
-            let mut n = Node {
-                parent: id,
-                name_off: names.len() as u32,
-                name_len: name.len().min(u16::MAX as usize) as u16,
-                flags: USED,
-                ..Default::default()
-            };
-            names.extend_from_slice(name.as_bytes());
-            if meta.is_dir() {
-                n.flags |= DIR;
-                if !meta.file_type().is_symlink() {
-                    stack.push((i, e.path()));
-                }
-            } else {
-                n.size = meta.len();
-                n.alloc = meta.len();
-            }
-            nodes.push(n);
-            p.done.fetch_add(1, Ordering::Relaxed);
-        }
     }
-    Walked { nodes, names, denied }
+    Some((entries, names))
+}
+
+/// Lê a pasta `root` e tudo dentro dela em paralelo (4–8 threads) via `FindFirstFileExW`.
+/// Garante que todo filho recebe índice > índice do pai (invariante exigido por `Scan::replace`).
+fn walk(root: PathBuf, p: &Progress) -> Walked {
+    struct Shared {
+        queue: VecDeque<(u32, PathBuf)>,
+        in_flight: usize,
+        nodes: Vec<Node>,
+        names: Vec<u8>,
+        denied: Vec<u32>,
+    }
+
+    let mut q = VecDeque::new();
+    q.push_back((0u32, root));
+    let state = Mutex::new(Shared {
+        queue: q,
+        in_flight: 1,
+        nodes: vec![Node { flags: USED | DIR, ..Default::default() }],
+        names: Vec::with_capacity(64 * 1024),
+        denied: Vec::new(),
+    });
+    let cv = Condvar::new();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
+
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let task = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if p.cancel.load(Ordering::Relaxed) {
+                            st.queue.clear();
+                            cv.notify_all();
+                            return;
+                        }
+                        if let Some(item) = st.queue.pop_back() {
+                            break item;
+                        }
+                        if st.in_flight == 0 {
+                            return;
+                        }
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+
+                let (id, dir) = task;
+                let listing = read_dir_win32(&dir, true);
+
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                match listing {
+                    None => {
+                        st.denied.push(id);
+                    }
+                    Some((entries, local_names)) => {
+                        let st = &mut *st;
+                        let base_off = st.names.len() as u32;
+                        st.names.extend_from_slice(&local_names);
+                        let count = entries.len() as u64;
+                        let mut added_dirs = 0usize;
+                        for e in entries {
+                            let child_id = st.nodes.len() as u32;
+                            let mut flags = USED;
+                            if e.is_dir {
+                                flags |= DIR;
+                            }
+                            if e.is_cloud {
+                                flags |= CLOUD;
+                            }
+                            let name_off = base_off + e.name_off;
+                            st.nodes.push(Node {
+                                parent: id,
+                                name_off,
+                                name_len: e.name_len,
+                                flags,
+                                size: e.size,
+                                alloc: e.alloc,
+                                files: 0,
+                            });
+                            if e.is_dir && !e.is_surrogate && !p.cancel.load(Ordering::Relaxed) {
+                                let lo = e.name_off as usize;
+                                let hi = lo + e.name_len as usize;
+                                if let Ok(name_str) = std::str::from_utf8(&local_names[lo..hi]) {
+                                    st.queue.push_back((child_id, dir.join(name_str)));
+                                    added_dirs += 1;
+                                }
+                            }
+                        }
+                        if added_dirs > 0 {
+                            st.in_flight += added_dirs;
+                            if added_dirs == 1 {
+                                cv.notify_one();
+                            } else {
+                                cv.notify_all();
+                            }
+                        }
+                        if count > 0 {
+                            p.done.fetch_add(count, Ordering::Relaxed);
+                        }
+                    }
+                }
+                st.in_flight -= 1;
+                if st.in_flight == 0 || p.cancel.load(Ordering::Relaxed) {
+                    cv.notify_all();
+                }
+            });
+        }
+    });
+
+    let st = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    Walked { nodes: st.nodes, names: st.names, denied: st.denied }
 }
 
 /// Caminho lento: para discos que não são NTFS ou sem administrador.
@@ -887,6 +1268,58 @@ pub fn scan_dir_for_test(root: &std::path::Path) -> Scan {
     let Walked { nodes, names, .. } = walk(root.to_path_buf(), &p);
     let mut s = Scan {
         drive: 'C',
+        nodes,
+        root: 0,
+        names,
+        first: Vec::new(),
+        list: Vec::new(),
+        types: Vec::new(),
+        files: 0,
+        elapsed: Duration::ZERO,
+        used_mft: false,
+        largest: Vec::new(),
+        version: next_version(),
+    };
+    s.finish();
+    s
+}
+
+/// Igual a `scan_dir_for_test`, mas monta a cadeia real de ancestrais desde a raiz do disco
+/// para que `Scan::path(id)` resolva o caminho absoluto verdadeiro no disco.
+#[cfg(test)]
+pub(crate) fn scan_dir_rooted_for_test(root: &std::path::Path) -> Scan {
+    let full = root.to_string_lossy().replace('/', "\\");
+    let drive = full.chars().next().unwrap_or('C').to_ascii_uppercase();
+    let tail = full.get(3..).unwrap_or("").trim_matches('\\');
+    let parts: Vec<&str> = tail.split('\\').filter(|s| !s.is_empty()).collect();
+
+    let mut nodes = vec![Node { flags: USED | DIR, ..Default::default() }];
+    let mut names = Vec::new();
+    let mut cur = 0u32;
+    for part in parts {
+        let id = nodes.len() as u32;
+        let off = names.len() as u32;
+        names.extend_from_slice(part.as_bytes());
+        nodes.push(Node {
+            parent: cur,
+            name_off: off,
+            name_len: part.len() as u16,
+            flags: USED | DIR,
+            ..Default::default()
+        });
+        cur = id;
+    }
+    let w = walk(root.to_path_buf(), &Progress::default());
+    let base = nodes.len() as u32;
+    let name_base = names.len() as u32;
+    names.extend_from_slice(&w.names);
+    for mut n in w.nodes.into_iter().skip(1) {
+        n.parent = if n.parent == 0 { cur } else { base + n.parent - 1 };
+        n.name_off += name_base;
+        nodes.push(n);
+    }
+    let mut s = Scan {
+        drive,
         nodes,
         root: 0,
         names,
@@ -1240,5 +1673,81 @@ mod tests {
         assert_eq!(locate(&runs, 5000, 4096), None);
         assert_eq!(locate(&runs, 8192 + 5, 4096), Some(100 * 4096 + 5));
         assert_eq!(locate(&runs, 1 << 30, 4096), None);
+    }
+
+    #[test]
+    fn utf16le_decoder_handles_ascii_unicode_surrogates_and_invalid() {
+        let mut out = Vec::new();
+        let sample = "Relatório_2026_🚀_日本語.txt";
+        let bytes: Vec<u8> = sample.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let n = push_utf16le_to_utf8(&bytes, &mut out);
+        assert_eq!(n, sample.len());
+        assert_eq!(std::str::from_utf8(&out).unwrap(), sample);
+
+        // Unpaired high surrogate followed by ASCII + unpaired low surrogate at end -> U+FFFD.
+        let mut out2 = Vec::new();
+        let bad: Vec<u8> = [0xD800u16, b'A' as u16, 0xDC00u16].iter().flat_map(|u| u.to_le_bytes()).collect();
+        let n2 = push_utf16le_to_utf8(&bad, &mut out2);
+        assert_eq!(n2, out2.len());
+        assert_eq!(std::str::from_utf8(&out2).unwrap(), "\u{FFFD}A\u{FFFD}");
+    }
+
+    #[test]
+    fn cloud_placeholder_sets_zero_alloc_in_mft_and_helpers() {
+        // $STANDARD_INFORMATION com FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS (0x400000) em offset 32.
+        let mut si = vec![0u8; 48];
+        si[32..36].copy_from_slice(&FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0.to_le_bytes());
+        let mut r = record_with(&[resident(0x10, &si), file_name(5, 1, "nuvem.mp4"), data_runs(50_000)]);
+        let (name, n) = parse(&mut r).expect("cloud MFT record");
+        assert_eq!(name, "nuvem.mp4");
+        assert_eq!(n.size, 50_000);
+        assert_eq!(n.alloc, 0);
+        assert!(n.is_cloud());
+
+        // $REPARSE_POINT (0xC0) com IO_REPARSE_TAG_CLOUD_6 (0x9000_601A) mesmo após $DATA zera alloc.
+        let mut rp = vec![0u8; 8];
+        rp[..4].copy_from_slice(&0x9000_601Au32.to_le_bytes());
+        let mut r2 = record_with(&[file_name(5, 1, "onedrive.iso"), data_runs(100_000), resident(0xC0, &rp)]);
+        let (_, n2) = parse(&mut r2).expect("cloud reparse MFT record");
+        assert_eq!(n2.size, 100_000);
+        assert_eq!(n2.alloc, 0);
+        assert!(n2.is_cloud());
+
+        assert!(is_cloud_placeholder(FILE_ATTRIBUTE_OFFLINE.0, 0));
+        assert!(is_cloud_placeholder(FILE_ATTRIBUTE_RECALL_ON_OPEN.0, 0));
+        assert!(is_cloud_placeholder(FILE_ATTRIBUTE_REPARSE_POINT.0, 0x9000_101A));
+        assert!(!is_cloud_placeholder(FILE_ATTRIBUTE_ARCHIVE.0, 0));
+        assert!(!is_cloud_placeholder(FILE_ATTRIBUTE_REPARSE_POINT.0, 0xA000_0003));
+    }
+
+    #[test]
+    fn parallel_findfirst_walk_scans_tree_and_skips_junctions() {
+        let root = temp("parwalk");
+        let outside = temp("parwalk_outside");
+        put(&outside, "secret.bin", 9999);
+        for d in 0..6 {
+            put(&root.join(format!("dir_{d}")).join("nested"), &format!("f_{d}.dat"), 1000 + d * 100);
+        }
+        put(&root, "top.TXT", 250);
+        // Cria junção apontando para fora: o walker paralelo NÃO pode segui-la.
+        let link = root.join("juncao");
+        let ok = std::process::Command::new(crate::sys::system_tool("cmd"))
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "mklink /J falhou");
+
+        let s = scan_of(&root);
+        // 6 arquivos nested + 1 top.TXT = 7 arquivos (secret.bin fora da junção NÃO entra).
+        assert_eq!(s.files, 7);
+        let expected_size: u64 = 250 + (0..6u64).map(|d| 1000 + d * 100).sum::<u64>();
+        assert_eq!(s.nodes[s.root as usize].size, expected_size);
+        assert_eq!(ty(&s, "dat"), (expected_size - 250, 6));
+        assert_eq!(ty(&s, "txt"), (250, 1));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

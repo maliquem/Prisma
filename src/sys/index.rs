@@ -3,12 +3,12 @@
 //! Windows (USN), sem varrer nada de novo. Sem NTFS ou sem administrador, percorre as pastas e
 //! refaz de tempos em tempos. O índice fica salvo para a pesquisa responder logo ao abrir.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::*;
@@ -68,6 +68,8 @@ struct Vol {
     /// Os números são os registros da tabela do NTFS, e o diário mantém tudo em dia.
     ntfs: bool,
     entries: Vec<Entry>,
+    /// Pré-filtro de 32 bits por entrada (letras a..=z, dígitos 0..=9, pontuação/outros) em paralelo com `entries`.
+    masks: Vec<u32>,
     names: Vec<u8>,
     root: u32,
     serial: u32,
@@ -83,6 +85,22 @@ struct Vol {
 }
 
 impl Vol {
+    fn rebuild_masks(&mut self) {
+        self.masks.clear();
+        self.masks.resize(self.entries.len(), 0);
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.flags & USED != 0 && e.name_len > 0 {
+                let off = e.name_off as usize;
+                let len = e.name_len as usize;
+                if let Some(b) = self.names.get(off..off + len) {
+                    if let Ok(s) = std::str::from_utf8(b) {
+                        self.masks[i] = name_mask(s);
+                    }
+                }
+            }
+        }
+    }
+
     fn name(&self, i: u32) -> &str {
         let e = &self.entries[i as usize];
         let b = self.names.get(e.name_off as usize..e.name_off as usize + e.name_len as usize).unwrap_or(&[]);
@@ -103,6 +121,10 @@ impl Vol {
             self.names.reserve_exact(1 << 20);
         }
         self.names.extend_from_slice(&s.as_bytes()[..e.name_len as usize]);
+        if self.masks.len() <= i as usize {
+            self.masks.resize(i as usize + 1, 0);
+        }
+        self.masks[i as usize] = name_mask(s);
     }
 
     fn path(&self, i: u32) -> String {
@@ -149,11 +171,14 @@ impl Vol {
             self.compact();
         }
         self.entries.shrink_to_fit();
+        self.masks.shrink_to_fit();
         self.names.shrink_to_fit();
     }
 
     fn memory(&self) -> usize {
-        self.entries.capacity() * std::mem::size_of::<Entry>() + self.names.capacity()
+        self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.masks.capacity() * std::mem::size_of::<u32>()
+            + self.names.capacity()
     }
 }
 
@@ -232,6 +257,7 @@ fn from_table(letter: char, t: mft::Table, serial: u32, journal: u64, next_usn: 
         letter,
         ntfs: true,
         entries,
+        masks: Vec::new(),
         names: t.names,
         root: NTFS_ROOT,
         serial,
@@ -244,44 +270,144 @@ fn from_table(letter: char, t: mft::Table, serial: u32, journal: u64, next_usn: 
         live: journal != 0,
     };
     v.tidy();
+    v.rebuild_masks();
     v
 }
 
-fn mtime_of(m: &std::fs::Metadata) -> u32 {
-    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32)
-}
-
-/// Caminho lento: percorre as pastas. Atalhos de pasta (junções) não são seguidos.
+/// Caminho sem admin / não-NTFS: varredura paralela (4–8 threads) via `FindFirstFileExW`
+/// com `FindExInfoBasic` e `FIND_FIRST_EX_LARGE_FETCH`, sem seguir junções/symlinks.
 fn walk(letter: char, serial: u32, p: &mft::Progress) -> Option<Vol> {
-    let mut entries = vec![Entry { flags: USED | DIR, ..Default::default() }];
-    let mut names: Vec<u8> = Vec::new();
-    let mut stack = vec![(0u32, PathBuf::from(format!("{letter}:\\")))];
-    while let Some((id, dir)) = stack.pop() {
-        if p.cancel.load(Ordering::Relaxed) || !active() {
-            return None;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(meta) = e.metadata() else { continue };
-            let name = e.file_name().to_string_lossy().to_string();
-            let i = entries.len() as u32;
-            let len = name.len().min(u16::MAX as usize);
-            let mut n = Entry { parent: id, name_off: names.len() as u32, name_len: len as u16, flags: USED, mtime: mtime_of(&meta), ..Default::default() };
-            names.extend_from_slice(&name.as_bytes()[..len]);
-            if meta.is_dir() {
-                n.flags |= DIR;
-                if !meta.file_type().is_symlink() {
-                    stack.push((i, e.path()));
-                }
-            } else {
-                n.size = meta.len();
-            }
-            entries.push(n);
-            p.done.fetch_add(1, Ordering::Relaxed);
-        }
+    struct Shared {
+        queue: VecDeque<(u32, PathBuf)>,
+        in_flight: usize,
+        entries: Vec<Entry>,
+        masks: Vec<u32>,
+        names: Vec<u8>,
+        aborted: bool,
     }
-    let files = entries.len() as u32 - 1;
-    let mut v = Vol { letter, ntfs: false, entries, names, root: 0, serial, journal: 0, next_usn: 0, built: now_secs(), garbage: 0, dirty: true, files, live: false };
+
+    let mut q = VecDeque::new();
+    q.push_back((0u32, PathBuf::from(format!("{letter}:\\"))));
+    let state = Mutex::new(Shared {
+        queue: q,
+        in_flight: 1,
+        entries: vec![Entry { flags: USED | DIR, ..Default::default() }],
+        masks: vec![0u32],
+        names: Vec::with_capacity(64 * 1024),
+        aborted: false,
+    });
+    let cv = Condvar::new();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
+
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let task = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if p.cancel.load(Ordering::Relaxed) || !active() {
+                            st.aborted = true;
+                            st.queue.clear();
+                            cv.notify_all();
+                            return;
+                        }
+                        if let Some(item) = st.queue.pop_back() {
+                            break item;
+                        }
+                        if st.in_flight == 0 {
+                            return;
+                        }
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+
+                let (id, dir) = task;
+                let listing = mft::read_dir_win32(&dir, false).map(|(entries, local_names)| {
+                    let local_masks: Vec<u32> = entries
+                        .iter()
+                        .map(|e| {
+                            let off = e.name_off as usize;
+                            let len = e.name_len as usize;
+                            std::str::from_utf8(&local_names[off..off + len]).map_or(0, name_mask)
+                        })
+                        .collect();
+                    (entries, local_names, local_masks)
+                });
+
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if p.cancel.load(Ordering::Relaxed) || !active() {
+                    st.aborted = true;
+                    st.queue.clear();
+                } else if let Some((entries, local_names, local_masks)) = listing {
+                    let st = &mut *st;
+                    let base_off = st.names.len() as u32;
+                    st.names.extend_from_slice(&local_names);
+                    let count = entries.len() as u64;
+                    let mut added_dirs = 0usize;
+                    for (e, m) in entries.into_iter().zip(local_masks) {
+                        let child_id = st.entries.len() as u32;
+                        let name_off = base_off + e.name_off;
+                        let flags = USED | if e.is_dir { DIR } else { 0 };
+                        st.entries.push(Entry {
+                            parent: id,
+                            name_off,
+                            name_len: e.name_len,
+                            flags,
+                            _pad: 0,
+                            mtime: e.mtime,
+                            size: if e.is_dir { 0 } else { e.size },
+                        });
+                        st.masks.push(m);
+                        if e.is_dir && !e.is_surrogate {
+                            let lo = e.name_off as usize;
+                            let hi = lo + e.name_len as usize;
+                            if let Ok(name_str) = std::str::from_utf8(&local_names[lo..hi]) {
+                                st.queue.push_back((child_id, dir.join(name_str)));
+                                added_dirs += 1;
+                            }
+                        }
+                    }
+                    if added_dirs > 0 {
+                        st.in_flight += added_dirs;
+                        if added_dirs == 1 {
+                            cv.notify_one();
+                        } else {
+                            cv.notify_all();
+                        }
+                    }
+                    if count > 0 {
+                        p.done.fetch_add(count, Ordering::Relaxed);
+                    }
+                }
+                st.in_flight -= 1;
+                if st.in_flight == 0 || st.aborted {
+                    cv.notify_all();
+                }
+            });
+        }
+    });
+
+    let st = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    if st.aborted {
+        return None;
+    }
+    let files = st.entries.len().saturating_sub(1) as u32;
+    let mut v = Vol {
+        letter,
+        ntfs: false,
+        entries: st.entries,
+        masks: st.masks,
+        names: st.names,
+        root: 0,
+        serial,
+        journal: 0,
+        next_usn: 0,
+        built: now_secs(),
+        garbage: 0,
+        dirty: true,
+        files,
+        live: false,
+    };
     v.tidy();
     Some(v)
 }
@@ -380,11 +506,15 @@ fn apply(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>) -> bool {
                 v.entries.reserve_exact(idx as usize + 1 - v.entries.len() + 4096);
             }
             v.entries.resize(idx as usize + 1, Entry::default());
+            v.masks.resize(idx as usize + 1, 0);
         }
         let was = v.entries[idx as usize].flags & USED != 0;
         if reason & R_DELETE != 0 {
             if reason & R_CLOSE != 0 && was {
                 v.entries[idx as usize].flags = 0;
+                if let Some(m) = v.masks.get_mut(idx as usize) {
+                    *m = 0;
+                }
                 v.garbage += v.entries[idx as usize].name_len as usize;
                 v.files = v.files.saturating_sub(1);
                 refresh.remove(&idx);
@@ -505,10 +635,11 @@ fn load(dir: &Path, letter: char) -> Option<Vol> {
     f.read_exact(unsafe { std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut u8, n * es) }).ok()?;
     let mut names = vec![0u8; nl];
     f.read_exact(&mut names).ok()?;
-    Some(Vol {
+    let mut v = Vol {
         letter,
         ntfs: b[5] != 0,
         entries,
+        masks: Vec::new(),
         names,
         root,
         serial: u32_at(&b, 12),
@@ -519,7 +650,9 @@ fn load(dir: &Path, letter: char) -> Option<Vol> {
         dirty: false,
         files: u32_at(&b, 40),
         live: false,
-    })
+    };
+    v.rebuild_masks();
+    Some(v)
 }
 
 // ---------- Estado compartilhado ----------
@@ -935,6 +1068,31 @@ fn run() {
 
 // ---------- Pesquisa ----------
 
+#[inline]
+fn fold_ch(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ł' | 'ĺ' | 'ľ' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'ŕ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' => "s",
+        'ţ' | 'ť' => "t",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ý' | 'ÿ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        'ß' => "ss",
+        'æ' => "ae",
+        'œ' => "oe",
+        _ => return None,
+    })
+}
+
 /// Minúsculas e sem acento, para "relatorio" achar "Relatório".
 pub fn fold(s: &str, out: &mut Vec<u8>) {
     for ch in s.chars() {
@@ -943,34 +1101,56 @@ pub fn fold(s: &str, out: &mut Vec<u8>) {
             continue;
         }
         for c in ch.to_lowercase() {
-            let plain = match c {
-                'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
-                'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
-                'ď' | 'đ' => "d",
-                'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
-                'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
-                'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
-                'ł' | 'ĺ' | 'ľ' => "l",
-                'ñ' | 'ń' | 'ņ' | 'ň' => "n",
-                'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
-                'ŕ' | 'ř' => "r",
-                'ś' | 'ŝ' | 'ş' | 'š' => "s",
-                'ţ' | 'ť' => "t",
-                'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
-                'ý' | 'ÿ' => "y",
-                'ź' | 'ż' | 'ž' => "z",
-                'ß' => "ss",
-                'æ' => "ae",
-                'œ' => "oe",
-                _ => {
-                    let mut b = [0u8; 4];
-                    out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
-                    continue;
-                }
-            };
-            out.extend_from_slice(plain.as_bytes());
+            if let Some(plain) = fold_ch(c) {
+                out.extend_from_slice(plain.as_bytes());
+            } else {
+                let mut b = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+            }
         }
     }
+}
+
+#[inline]
+fn byte_bit(b: u8) -> u32 {
+    match b {
+        b'a'..=b'z' => 1u32 << (b - b'a'),
+        b'0'..=b'9' => 1u32 << (26 + ((b - b'0') >> 1)),
+        _ => 1u32 << 31,
+    }
+}
+
+/// Máscara de presença de caracteres dobrados (32 bits):
+/// `a..=z` -> bits `0..25`, `0..=9` -> bits `26..30`, pontuação/outros -> bit `31`.
+pub(crate) fn name_mask(s: &str) -> u32 {
+    if s.is_ascii() {
+        return s.bytes().fold(0u32, |m, b| m | byte_bit(b.to_ascii_lowercase()));
+    }
+    let mut m = 0u32;
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            m |= byte_bit((ch as u8).to_ascii_lowercase());
+            continue;
+        }
+        for c in ch.to_lowercase() {
+            if let Some(plain) = fold_ch(c) {
+                for b in plain.bytes() {
+                    m |= byte_bit(b);
+                }
+            } else {
+                m |= 1u32 << 31;
+            }
+        }
+    }
+    m
+}
+
+fn mask_bytes(b: &[u8]) -> u32 {
+    b.iter().copied().fold(0u32, |m, x| m | byte_bit(x))
+}
+
+fn glob_mask(b: &[u8]) -> u32 {
+    b.iter().copied().filter(|&x| x != b'*' && x != b'?').fold(0u32, |m, x| m | byte_bit(x))
 }
 
 fn has_ascii_ci(h: &[u8], n: &[u8]) -> bool {
@@ -1027,18 +1207,258 @@ struct Term {
     not: bool,
     kind: Kind,
     text: Vec<u8>,
+    req_mask: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SizeFilter {
+    not: bool,
+    min: Option<u64>,
+    max: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DateFilter {
+    not: bool,
+    min: Option<u32>,
+    max: Option<u32>,
 }
 
 #[derive(Default)]
 struct Query {
     terms: Vec<Term>,
     exts: Vec<Vec<u8>>,
+    sizes: Vec<SizeFilter>,
+    dates: Vec<DateFilter>,
+    req_mask: u32,
     /// 1: só arquivos. 2: só pastas.
     only: u8,
 }
 
+fn local_utc_offset() -> i64 {
+    let now = now_secs();
+    let ft = (now + 11_644_473_600) * 10_000_000;
+    let utc = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+    let mut loc = FILETIME::default();
+    if unsafe { FileTimeToLocalFileTime(&utc, &mut loc) }.is_err() {
+        return 0;
+    }
+    let l = ((loc.dwHighDateTime as u64) << 32) | loc.dwLowDateTime as u64;
+    (l as i64 - ft as i64) / 10_000_000
+}
+
+fn parse_size_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let num_end = s
+        .bytes()
+        .position(|b| !(b.is_ascii_digit() || b == b'.' || b == b','))
+        .unwrap_or(s.len());
+    if num_end == 0 {
+        return None;
+    }
+    let num_str = s[..num_end].replace(',', ".");
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let mult: f64 = match s[num_end..].trim() {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => (1u64 << 20) as f64,
+        "g" | "gb" | "gib" => (1u64 << 30) as f64,
+        "t" | "tb" | "tib" => (1u64 << 40) as f64,
+        _ => return None,
+    };
+    let prod = val * mult;
+    if prod >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(prod.round() as u64)
+    }
+}
+
+fn parse_size_filter(raw: &str, not: bool) -> Option<SizeFilter> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((lo, hi)) = s.split_once("..") {
+        let min = if lo.trim().is_empty() { None } else { Some(parse_size_bytes(lo)?) };
+        let max = if hi.trim().is_empty() { None } else { Some(parse_size_bytes(hi)?) };
+        if min.is_none() && max.is_none() {
+            return None;
+        }
+        return Some(SizeFilter { not, min, max });
+    }
+    if let Some(r) = s.strip_prefix(">=") {
+        return Some(SizeFilter { not, min: Some(parse_size_bytes(r)?), max: None });
+    }
+    if let Some(r) = s.strip_prefix('>') {
+        let v = parse_size_bytes(r)?;
+        return Some(SizeFilter { not, min: Some(v.saturating_add(1)), max: None });
+    }
+    if let Some(r) = s.strip_prefix("<=") {
+        return Some(SizeFilter { not, min: None, max: Some(parse_size_bytes(r)?) });
+    }
+    if let Some(r) = s.strip_prefix('<') {
+        let v = parse_size_bytes(r)?;
+        return if v == 0 {
+            Some(SizeFilter { not, min: Some(1), max: Some(0) })
+        } else {
+            Some(SizeFilter { not, min: None, max: Some(v - 1) })
+        };
+    }
+    let r = s.strip_prefix('=').unwrap_or(s);
+    let v = parse_size_bytes(r)?;
+    Some(SizeFilter { not, min: Some(v), max: Some(v) })
+}
+
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(y) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+fn civil_to_unix(y: i32, m: u32, d: u32) -> Option<i64> {
+    if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) {
+        return None;
+    }
+    let dim = days_in_month(y, m);
+    if d == 0 || d > dim {
+        return None;
+    }
+    let yy = y - i32::from(m <= 2);
+    let era = yy.div_euclid(400);
+    let yoe = (yy - era * 400) as u32;
+    let mm = m as i32 + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mm as u32 + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era as i64 * 146_097 + doe as i64 - 719_468;
+    Some(days * 86_400)
+}
+
+fn parse_calendar_bounds(spec: &str, local_off: i64) -> Option<(u32, u32)> {
+    let parts: Vec<&str> = spec.trim().split('-').collect();
+    let (start_local, end_local) = match parts.as_slice() {
+        [ys] if ys.len() == 4 => {
+            let y: i32 = ys.parse().ok()?;
+            let s = civil_to_unix(y, 1, 1)?;
+            let e = civil_to_unix(y, 12, 31)? + 86_399;
+            (s, e)
+        }
+        [ys, ms] if ys.len() == 4 && (1..=2).contains(&ms.len()) => {
+            let y: i32 = ys.parse().ok()?;
+            let m: u32 = ms.parse().ok()?;
+            let s = civil_to_unix(y, m, 1)?;
+            let e = civil_to_unix(y, m, days_in_month(y, m))? + 86_399;
+            (s, e)
+        }
+        [ys, ms, ds] if ys.len() == 4 && (1..=2).contains(&ms.len()) && (1..=2).contains(&ds.len()) => {
+            let y: i32 = ys.parse().ok()?;
+            let m: u32 = ms.parse().ok()?;
+            let d: u32 = ds.parse().ok()?;
+            let s = civil_to_unix(y, m, d)?;
+            (s, s + 86_399)
+        }
+        _ => return None,
+    };
+    let s = (start_local - local_off).clamp(0, u32::MAX as i64) as u32;
+    let e = (end_local - local_off).clamp(0, u32::MAX as i64) as u32;
+    Some((s, e))
+}
+
+fn parse_rel_duration(spec: &str) -> Option<u64> {
+    if spec.len() < 2 {
+        return None;
+    }
+    let unit = *spec.as_bytes().last()?;
+    let n: u64 = spec[..spec.len() - 1].parse().ok()?;
+    let mult = match unit {
+        b'm' => 60,
+        b'h' => 3600,
+        b'd' => 86_400,
+        b'w' => 7 * 86_400,
+        _ => return None,
+    };
+    Some(n.saturating_mul(mult))
+}
+
+fn parse_date_filter(raw: &str, not: bool, now: u64, local_off: i64) -> Option<DateFilter> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let local_now = now as i64 + local_off;
+    let local_day = local_now.div_euclid(86_400) * 86_400;
+    let today_start = (local_day - local_off).clamp(0, u32::MAX as i64) as u32;
+    let yesterday_start = (local_day - 86_400 - local_off).clamp(0, u32::MAX as i64) as u32;
+
+    if matches!(s.as_str(), "today" | "hoje") {
+        return Some(DateFilter { not, min: Some(today_start), max: None });
+    }
+    if matches!(s.as_str(), "yesterday" | "ontem") {
+        return Some(DateFilter { not, min: Some(yesterday_start), max: Some(today_start.saturating_sub(1)) });
+    }
+    if let Some((lo, hi)) = s.split_once("..") {
+        let min = if lo.trim().is_empty() { None } else { Some(parse_calendar_bounds(lo, local_off)?.0) };
+        let max = if hi.trim().is_empty() { None } else { Some(parse_calendar_bounds(hi, local_off)?.1) };
+        if min.is_none() && max.is_none() {
+            return None;
+        }
+        return Some(DateFilter { not, min, max });
+    }
+    let (op, body) = if let Some(r) = s.strip_prefix(">=") {
+        (">=", r)
+    } else if let Some(r) = s.strip_prefix('>') {
+        (">", r)
+    } else if let Some(r) = s.strip_prefix("<=") {
+        ("<=", r)
+    } else if let Some(r) = s.strip_prefix('<') {
+        ("<", r)
+    } else if let Some(r) = s.strip_prefix('=') {
+        ("=", r)
+    } else {
+        ("", s.as_str())
+    };
+    if let Some(secs) = parse_rel_duration(body) {
+        let cutoff = now.saturating_sub(secs).min(u32::MAX as u64) as u32;
+        return match op {
+            ">" | ">=" => Some(DateFilter { not, min: None, max: Some(cutoff) }),
+            _ => Some(DateFilter { not, min: Some(cutoff), max: None }),
+        };
+    }
+    let (start, end) = parse_calendar_bounds(body, local_off)?;
+    match op {
+        ">" => Some(DateFilter { not, min: Some(end.saturating_add(1)), max: None }),
+        ">=" => Some(DateFilter { not, min: Some(start), max: None }),
+        "<" => {
+            if start == 0 {
+                Some(DateFilter { not, min: Some(1), max: Some(0) })
+            } else {
+                Some(DateFilter { not, min: None, max: Some(start - 1) })
+            }
+        }
+        "<=" => Some(DateFilter { not, min: None, max: Some(end) }),
+        _ => Some(DateFilter { not, min: Some(start), max: Some(end) }),
+    }
+}
+
 impl Query {
     fn parse(q: &str) -> Query {
+        Self::parse_at(q, now_secs(), local_utc_offset())
+    }
+
+    fn parse_at(q: &str, now: u64, local_off: i64) -> Query {
         let mut out = Query::default();
         let mut toks = Vec::new();
         let mut cur = String::new();
@@ -1080,6 +1500,18 @@ impl Query {
                 }
                 continue;
             }
+            if let Some(arg) = low.strip_prefix("size:").or_else(|| low.strip_prefix("tamanho:")) {
+                if let Some(sf) = parse_size_filter(arg, not) {
+                    out.sizes.push(sf);
+                }
+                continue;
+            }
+            if let Some(arg) = low.strip_prefix("dm:").or_else(|| low.strip_prefix("data:")) {
+                if let Some(df) = parse_date_filter(arg, not, now, local_off) {
+                    out.dates.push(df);
+                }
+                continue;
+            }
             if rest.is_empty() {
                 continue;
             }
@@ -1101,13 +1533,23 @@ impl Query {
                 (false, true) => Kind::Path,
                 (false, false) => Kind::Name,
             };
-            out.terms.push(Term { not, kind, text });
+            let req_mask = if !not {
+                match kind {
+                    Kind::Name => mask_bytes(&text),
+                    Kind::Glob => glob_mask(&text),
+                    Kind::Path | Kind::PathGlob => 0,
+                }
+            } else {
+                0
+            };
+            out.req_mask |= req_mask;
+            out.terms.push(Term { not, kind, text, req_mask });
         }
         out
     }
 
     fn empty(&self) -> bool {
-        self.terms.is_empty() && self.exts.is_empty()
+        self.terms.is_empty() && self.exts.is_empty() && self.sizes.is_empty() && self.dates.is_empty()
     }
 
     fn rank_term(&self) -> Option<&[u8]> {
@@ -1157,6 +1599,26 @@ fn matches(v: &Vol, i: u32, q: &Query, rank: Option<&[u8]>, s: &mut Scratch) -> 
     if (q.only == 1 && dir) || (q.only == 2 && !dir) {
         return None;
     }
+    // Filtros numéricos O(1) em tamanho e data antes de tocar nomes ou máscaras.
+    for sf in &q.sizes {
+        let hit = !dir && sf.min.is_none_or(|lo| e.size >= lo) && sf.max.is_none_or(|hi| e.size <= hi);
+        if hit == sf.not {
+            return None;
+        }
+    }
+    for df in &q.dates {
+        let hit = e.mtime > 0 && df.min.is_none_or(|lo| e.mtime >= lo) && df.max.is_none_or(|hi| e.mtime <= hi);
+        if hit == df.not {
+            return None;
+        }
+    }
+    // Pré-filtro bloom de 32 bits em 2 instruções antes de tocar `v.names` ou `fold`.
+    if q.req_mask != 0 {
+        let m = v.masks.get(i as usize).copied().unwrap_or(u32::MAX);
+        if (m & q.req_mask) != q.req_mask {
+            return None;
+        }
+    }
     let nb = v.name(i).as_bytes();
     if !q.exts.is_empty() {
         if dir {
@@ -1171,6 +1633,12 @@ fn matches(v: &Vol, i: u32, q: &Query, rank: Option<&[u8]>, s: &mut Scratch) -> 
     let ascii = nb.is_ascii();
     let mut folded = false;
     for t in &q.terms {
+        if !t.not && t.req_mask != 0 {
+            let m = v.masks.get(i as usize).copied().unwrap_or(u32::MAX);
+            if (m & t.req_mask) != t.req_mask {
+                return None;
+            }
+        }
         let hit = match t.kind {
             Kind::Name if ascii => has_ascii_ci(nb, &t.text),
             Kind::Name | Kind::Glob => {
@@ -1485,6 +1953,7 @@ mod tests {
             letter: 'Q',
             ntfs: true,
             entries: vec![Entry::default(); 3],
+            masks: vec![0u32; 3],
             names: Vec::new(),
             root: 0,
             serial: 0xABCD,
@@ -1516,6 +1985,7 @@ mod tests {
             letter: 'Q',
             ntfs: true,
             entries: vec![Entry::default(); 40],
+            masks: vec![0u32; 40],
             names: Vec::new(),
             root: NTFS_ROOT,
             serial: 0,
@@ -1629,6 +2099,57 @@ mod tests {
         let mut v: Vec<u64> = (0..CAP as u64 + 5).rev().collect();
         keep_first(&mut v, false);
         assert_eq!(v.iter().max(), Some(&(CAP as u64 - 1)));
+    }
+
+    #[test]
+    fn bloom_mask_prefilters_accented_and_glob_names() {
+        let m_rel = name_mask("Relatório_2026.PDF");
+        let q = Query::parse("relatorio");
+        assert_ne!(q.req_mask, 0);
+        assert_eq!(m_rel & q.req_mask, q.req_mask);
+        // Palavra com letra ausente ('z') é rejeitada só pela máscara de 32 bits.
+        let q_miss = Query::parse("zebra");
+        assert_ne!(m_rel & q_miss.req_mask, q_miss.req_mask);
+        // Glob ignora '*' e '?' ao calcular bits obrigatórios.
+        let q_glob = Query::parse("*.pdf");
+        assert_eq!(m_rel & q_glob.req_mask, q_glob.req_mask);
+        let q_glob_miss = Query::parse("*.mkv");
+        assert_ne!(m_rel & q_glob_miss.req_mask, q_glob_miss.req_mask);
+    }
+
+    #[test]
+    fn size_and_date_operators_filter_entries() {
+        let mut v = vol();
+        put(&mut v, 30, 5, "pequeno.txt", false);
+        v.entries[30].size = 20 * 1024; // 20 KB
+        v.entries[30].mtime = civil_to_unix(2024, 5, 10).unwrap() as u32 + 3600;
+
+        put(&mut v, 31, 5, "medio.bin", false);
+        v.entries[31].size = 150 * (1 << 20); // 150 MB
+        v.entries[31].mtime = civil_to_unix(2026, 6, 14).unwrap() as u32 + 3600; // yesterday
+
+        put(&mut v, 32, 5, "gigante.iso", false);
+        v.entries[32].size = 2 * (1 << 30); // 2 GB
+        v.entries[32].mtime = civil_to_unix(2026, 6, 15).unwrap() as u32 + 7200; // today
+
+        let now = (civil_to_unix(2026, 6, 15).unwrap() + 12 * 3600) as u64;
+        let run_at = |q: &str| -> Vec<u32> {
+            let parsed = Query::parse_at(q, now, 0);
+            let mut s = Scratch { folded: Vec::new(), path: Vec::new(), memo: HashMap::new() };
+            (0..v.entries.len() as u32).filter(|&i| matches(&v, i, &parsed, parsed.rank_term(), &mut s).is_some()).collect()
+        };
+
+        assert_eq!(run_at("size:>100mb"), vec![31, 32]);
+        assert_eq!(run_at("tamanho:>=1gb"), vec![32]);
+        assert_eq!(run_at("size:<50kb"), vec![30]);
+        assert_eq!(run_at("size:10mb..500mb"), vec![31]);
+        assert_eq!(run_at("dm:hoje"), vec![32]);
+        assert_eq!(run_at("dm:ontem"), vec![31]);
+        assert_eq!(run_at("dm:7d"), vec![31, 32]);
+        assert_eq!(run_at("data:2024"), vec![30]);
+        assert_eq!(run_at("dm:2026-06"), vec![31, 32]);
+        assert_eq!(run_at("dm:>2026-06-14"), vec![32]);
+        assert_eq!(run_at("size:>100mb dm:hoje .iso"), vec![32]);
     }
 }
 

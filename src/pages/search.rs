@@ -922,9 +922,9 @@ fn empty_hint(ui: &Ui, r: Rect, app: &App, st: &Find) {
         }
     } else if st.q.trim().is_empty() {
         if app.cfg.search_cmds {
-            "Digite parte do nome. Dicas: ext:pdf só PDFs · pasta: só pastas · *.mp4 com curinga · !palavra tira · docs\\nota procura no caminho · > roda um comando"
+            "Digite parte do nome. Dicas: ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra · docs\\nota · > comando"
         } else {
-            "Digite parte do nome. Dicas: ext:pdf só PDFs · pasta: só pastas · *.mp4 com curinga · !palavra tira · docs\\nota procura no caminho"
+            "Digite parte do nome. Dicas: ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra · docs\\nota"
         }
     } else if index::status().iter().all(|d| d.state != index::State::Ready) {
         "O índice ainda está sendo preparado."
@@ -970,6 +970,10 @@ fn syntax_chip_active(q: &str, token: &str) -> bool {
             lw.starts_with('!')
         } else if token == "*.mp4" {
             lw.contains('*')
+        } else if token == "size:>100mb" {
+            lw.starts_with("size:") || lw.starts_with("tamanho:")
+        } else if token == "dm:7d" {
+            lw.starts_with("dm:") || lw.starts_with("data:")
         } else {
             lw.starts_with(token)
         }
@@ -1092,6 +1096,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut chips_spec: Vec<(&str, &str, &str)> = vec![
         ("ext:", "ext:", "Filtra por extensão, ex.: ext:pdf"),
         ("pasta:", "pasta:", "Mostra apenas pastas"),
+        ("size:", "size:>100mb", "Filtra por tamanho, ex.: size:>100mb ou size:10mb..500mb"),
+        ("dm:", "dm:7d", "Filtra por data, ex.: dm:hoje, dm:7d, dm:2026 ou dm:>2026-01-01"),
         ("*.mp4", "*.mp4", "Busca com curinga no nome"),
         ("!", "!", "Exclui uma palavra, ex.: !temp"),
     ];
@@ -1411,8 +1417,8 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     ui.c.fill(rect(t.x + 12.0, foot.y - 4.0, t.w - 24.0, 1.0), LINE);
     let sel_row = app.pop.row(app.pop.sel);
     let hint = match sel_row.and_then(|r| app.pop.extra(r)) {
-        _ if n == 0 && app.cfg.search_cmds && !app.pop.cmd => "> roda um comando · ext:pdf só PDFs · pasta: só pastas · *.mp4 curinga",
-        _ if n == 0 => "ext:pdf só PDFs · pasta: só pastas · *.mp4 curinga · !palavra tira",
+        _ if n == 0 && app.cfg.search_cmds && !app.pop.cmd => "> comando · ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4",
+        _ if n == 0 => "ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra",
         Some(Extra::App(_)) => "Enter abre · Ctrl+Shift+Enter como administrador · Ctrl+Enter mostra na pasta",
         Some(Extra::Web(_)) => "Enter abre · Ctrl+C copia o texto",
         Some(Extra::Run(_)) => "Enter roda · Ctrl+Shift+Enter como administrador · Tab completa",
@@ -1473,5 +1479,12 @@ mod tests {
         assert!(syntax_chip_active(&q, ">"));
         apply_syntax_chip(&mut q, ">");
         assert!(q.is_empty());
+
+        apply_syntax_chip(&mut q, "size:>100mb");
+        assert_eq!(q, "size:>100mb");
+        assert!(syntax_chip_active(&q, "size:>100mb"));
+        apply_syntax_chip(&mut q, "dm:7d");
+        assert_eq!(q, "size:>100mb dm:7d");
+        assert!(syntax_chip_active(&q, "dm:7d"));
     }
 }
