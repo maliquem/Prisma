@@ -118,6 +118,14 @@ pub struct Opts {
     pub sound_out: String,
     /// Entrada que vai junto com o som: vazio nenhuma, [`MIC_DEFAULT`] a padrão, ou o id do Windows.
     pub sound_in: String,
+    /// Prioridade ROI (delta QP no NVENC/AMF) ao redor do cursor, mira e faixas de HUD.
+    pub roi_boost: bool,
+    /// Áudio surround 5.1 / 7.1 em Opus multistream quando host e convidado têm saída multicanal.
+    pub surround: bool,
+    /// Isolamento Dual-Tier Co-op: isola convidados lentos/relay sem derrubar convidados LAN/fibra.
+    pub dual_tier: bool,
+    /// Permite reproduzir voz do convidado direto na saída padrão do host sem VB-CABLE (com exclusão de eco).
+    pub direct_voice: bool,
 }
 
 /// `Opts::sound_in`: a entrada padrão do Windows.
@@ -182,6 +190,10 @@ impl Default for Opts {
             gpu: String::new(),
             sound_out: String::new(),
             sound_in: String::new(),
+            roi_boost: true,
+            surround: true,
+            dual_tier: true,
+            direct_voice: true,
         }
     }
 }
@@ -230,6 +242,10 @@ impl Opts {
                 "gpu" => o.gpu = clean(v, 128),
                 "som_saida" => o.sound_out = clean(v, 200),
                 "som_entrada" => o.sound_in = clean(v, 200),
+                "roi_foco" => o.roi_boost = flag(v),
+                "som_surround" => o.surround = flag(v),
+                "co_op_duplo" => o.dual_tier = flag(v),
+                "voz_direta" => o.direct_voice = flag(v),
                 _ => {}
             }
         }
@@ -242,7 +258,7 @@ impl Opts {
         format!(
             "hdr_desligar={}\npessoas={}\ncontroles={}\ncontroles_modo={}\nconvite={}\nnome={}\nresolucao={}\nquadros={}\nbanda={}\ncodec={}\nprioridade={}\n\
 dez_bits={}\npermitir_444={}\nmonitor={}\nsom_programa={}\nsem_chamadas={}\num_por_vez={}\nhost_primeiro={}\n\
-sem_cadeia={}\nporta={}\njanela={}:{}\nupnp={}\natalho_emergencia={}\ngpu={}\nsom_saida={}\nsom_entrada={}\nconvite_minutos={}\ngpu_maximo={}\nredes_fora={}\n",
+sem_cadeia={}\nporta={}\njanela={}:{}\nupnp={}\natalho_emergencia={}\ngpu={}\nsom_saida={}\nsom_entrada={}\nconvite_minutos={}\ngpu_maximo={}\nredes_fora={}\nroi_foco={}\nsom_surround={}\nco_op_duplo={}\nvoz_direta={}\n",
             b(self.hdr_off),
             self.guests,
             self.pads,
@@ -273,6 +289,10 @@ sem_cadeia={}\nporta={}\njanela={}:{}\nupnp={}\natalho_emergencia={}\ngpu={}\nso
             self.invite_min,
             b(self.gpu_max),
             self.nets_off,
+            b(self.roi_boost),
+            b(self.surround),
+            b(self.dual_tier),
+            b(self.direct_voice),
         )
     }
 
@@ -287,6 +307,7 @@ sem_cadeia={}\nporta={}\njanela={}:{}\nupnp={}\natalho_emergencia={}\ngpu={}\nso
     }
 
     /// O aparelho tem configuração própria? Só as redes (da aba Rede) não contam.
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
     pub fn has_own(id: &str) -> bool {
         !id.is_empty() && std::fs::read_to_string(Self::client_path(id)).is_ok_and(|t| !nets_only(&t))
     }
@@ -542,6 +563,16 @@ pub struct ClientOpts {
     pub key_sound: Keys,
     /// Trava o mouse na tela em que ele está (Mouse e teclado).
     pub key_lock: Keys,
+    /// Nitidez adaptativa por contraste (CAS D3D11 universal, 0..=100; 0 desligado).
+    pub sharpen: u8,
+    /// Aceita áudio surround 5.1 / 7.1 em Opus multistream quando o dispositivo de saída suporta.
+    pub surround: bool,
+    /// Topologia 2D livre para KVM (`eu|1:0,pcA|cima,pcB|direita`); vazio usa `screens` 1D.
+    pub screens_2d: String,
+    /// Reconexão rápida de sessão (<300 ms) em quedas curtas de Wi-Fi sem fechar a janela.
+    pub fast_reconnect: bool,
+    /// Filtro leve anti-ruído e anti-clique de teclado no microfone do convidado.
+    pub mic_denoise: bool,
 }
 
 /// Quadros por segundo que dá para pedir pelo menu e pela aba Cliente (0: automático).
@@ -577,6 +608,11 @@ impl Default for ClientOpts {
             gpu: String::new(),
             screens: [String::new(), "eu".into(), String::new()],
             key_lock: (0, VK_SCROLL),
+            sharpen: 0,
+            surround: true,
+            screens_2d: String::new(),
+            fast_reconnect: true,
+            mic_denoise: true,
         }
     }
 }
@@ -619,6 +655,11 @@ impl ClientOpts {
                 "gpu" => o.gpu = clean(v, 128),
                 "telas" => o.screens = screens_parse(v),
                 "atalho_travar_mouse" => o.key_lock = keys_parse(v, o.key_lock),
+                "nitidez" => o.sharpen = v.parse::<u8>().unwrap_or(35).min(100),
+                "som_surround" => o.surround = flag(v),
+                "telas_2d" => o.screens_2d = clean(v, 256),
+                "reconexao_rapida" => o.fast_reconnect = flag(v),
+                "filtro_mic" => o.mic_denoise = flag(v),
                 _ => {}
             }
         }
@@ -630,7 +671,7 @@ impl ClientOpts {
         let b = |x: bool| x as u8;
         format!(
             "tela_cheia={}\nvsync={}\nimersivo={}\nmedidor={}\naviso={}\nmudo={}\nmicrofone={}\npedir_444={}\ncontrole_fundo={}\nteclado_controle={}\n\
-quadros={}\natalho_menu={}\natalho_tela_cheia={}\natalho_ctrl_alt_del={}\natalho_desconectar={}\natalho_imersivo={}\natalho_medidor={}\natalho_som={}\ngpu={}\ntelas={}\natalho_travar_mouse={}\nvrr={}\nsuper_resolucao={}\nritmo_constante={}\npedir_10_bits={}\ncursor_local={}\nmouse_relativo={}\n",
+quadros={}\natalho_menu={}\natalho_tela_cheia={}\natalho_ctrl_alt_del={}\natalho_desconectar={}\natalho_imersivo={}\natalho_medidor={}\natalho_som={}\ngpu={}\ntelas={}\natalho_travar_mouse={}\nvrr={}\nsuper_resolucao={}\nritmo_constante={}\npedir_10_bits={}\ncursor_local={}\nmouse_relativo={}\nnitidez={}\nsom_surround={}\ntelas_2d={}\nreconexao_rapida={}\nfiltro_mic={}\n",
             b(self.fullscreen),
             b(self.vsync),
             self.immersive,
@@ -658,6 +699,11 @@ quadros={}\natalho_menu={}\natalho_tela_cheia={}\natalho_ctrl_alt_del={}\natalho
             b(self.ask10),
             b(self.local_cursor),
             b(self.relative_mouse),
+            self.sharpen,
+            b(self.surround),
+            self.screens_2d,
+            b(self.fast_reconnect),
+            b(self.mic_denoise),
         )
     }
 
@@ -711,6 +757,10 @@ mod tests {
             gpu: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
             sound_out: "{0.0.0.00000000}.{aa-bb}".into(),
             sound_in: MIC_DEFAULT.into(),
+            roi_boost: false,
+            surround: false,
+            dual_tier: false,
+            direct_voice: false,
         };
         assert_eq!(Opts::parse(&o.text()), o);
         assert_eq!(Opts::default().pad_mode, "sempre");

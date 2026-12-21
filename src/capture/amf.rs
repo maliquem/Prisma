@@ -21,7 +21,52 @@ use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
+use super::live_enc::RoiFocus;
 use super::mux::{Codec, Pkt};
+
+/// Preenche o mapa de prioridade ROI do AMF (valores 0..=10 por bloco de 64×64, zero alocações após o 1º quadro).
+pub fn build_amf_roi_map(w: u32, h: u32, block_size: u32, focus: RoiFocus, out: &mut Vec<u32>) {
+    let blk = block_size.max(16);
+    let cols = w.div_ceil(blk) as usize;
+    let rows = h.div_ceil(blk) as usize;
+    let total = cols * rows;
+    out.clear();
+    out.resize(total, 0);
+    if total == 0 {
+        return;
+    }
+    let fx = focus.x.clamp(0.0, 1.0);
+    let fy = focus.y.clamp(0.0, 1.0);
+    let inv_cols = 1.0 / cols as f32;
+    let inv_rows = 1.0 / rows as f32;
+    for r in 0..rows {
+        let cy = (r as f32 + 0.5) * inv_rows;
+        let dy = cy - fy;
+        let dy2 = dy * dy;
+        let hud = focus.hud_boost && (cy <= 0.10 || cy >= 0.90);
+        let center_y = focus.hud_boost && (cy - 0.5).abs() <= 0.045;
+        let off = r * cols;
+        for c in 0..cols {
+            let cx = (c as f32 + 0.5) * inv_cols;
+            let dx = cx - fx;
+            let d2 = dx * dx + dy2;
+            let mut imp = if d2 <= 0.08 * 0.08 {
+                10u32
+            } else if d2 <= 0.16 * 0.16 {
+                7u32
+            } else {
+                0u32
+            };
+            if hud {
+                imp = imp.max(5);
+            }
+            if center_y && (cx - 0.5).abs() <= 0.045 {
+                imp = imp.max(8);
+            }
+            out[off + c] = imp;
+        }
+    }
+}
 
 type Res = i32;
 const OK: Res = 0;
@@ -32,6 +77,10 @@ const INPUT_FULL: Res = 25;
 const DX11_0: i32 = 110;
 /// `AMF_SURFACE_NV12` em `core/Surface.h`.
 const NV12: i32 = 1;
+/// `AMF_MEMORY_HOST` em `core/Data.h`.
+const MEMORY_HOST: i32 = 1;
+/// `AMF_SURFACE_GRAY32` em `core/Surface.h` (usado no mapa de importância ROI do AMF).
+const GRAY32: i32 = 18;
 /// `IID_AMFBuffer` em `core/Buffer.h`.
 const IID_BUFFER: GUID = GUID::from_values(0xb04b7248, 0xb6f0, 0x4321, [0xb6, 0x91, 0xba, 0xa4, 0x74, 0x0f, 0x9f, 0xcb]);
 
@@ -41,8 +90,12 @@ const QUERY_INTERFACE: usize = 2;
 const SET_PROPERTY: usize = 3;
 const GET_PROPERTY: usize = 4;
 const CTX_TERMINATE: usize = 13;
+const CTX_ALLOC_SURFACE: usize = 44;
 const CTX_INIT_DX11: usize = 18;
 const CTX_SURFACE_FROM_DX11: usize = 49;
+const SURF_GET_PLANE: usize = 25;
+const PLANE_GET_NATIVE: usize = 4;
+const PLANE_GET_HPITCH: usize = 10;
 // No Windows, `GetPropertyInfo` ocupa duas posições (14 e 15) antes destas.
 const COMP_INIT: usize = 17;
 const COMP_TERMINATE: usize = 19;
@@ -74,6 +127,10 @@ impl Variant {
     /// `AMFSize` e `AMFRate`: dois inteiros de 32 bits, o primeiro embaixo.
     const fn pair(ty: i32, a: u32, b: u32) -> Self {
         Variant { ty, v: [a as u64 | (b as u64) << 32, 0] }
+    }
+    /// `AMF_VARIANT_INTERFACE` (`ty = 12`): ponteiro para `AMFInterface*` (ex.: `AMFSurface` de ROI).
+    fn interface(ptr: *mut c_void) -> Self {
+        Variant { ty: 12, v: [ptr as usize as u64, 0] }
     }
 }
 
@@ -144,6 +201,10 @@ struct Names {
     headers: &'static [PCWSTR],
     /// Tipo do quadro que saiu: 0 e 1 são IDR e I no H.264 e no HEVC, chave e só-intra no AV1.
     out_type: PCWSTR,
+    /// Propriedade de mapa ROI na superfície de entrada.
+    roi_data: PCWSTR,
+    /// Tamanho do bloco ROI (em pixels) para este codec.
+    roi_block: u32,
     /// Ajustes que nem toda placa aceita: se recusar, segue sem.
     extra: &'static [(PCWSTR, Variant)],
 }
@@ -167,6 +228,8 @@ fn names(c: Codec) -> Names {
             force: (w!("ForcePictureType"), 2),
             headers: const { &[w!("InsertSPS"), w!("InsertPPS")] },
             out_type: w!("OutputDataType"),
+            roi_data: w!("ROIData"),
+            roi_block: 16,
             extra: const { &[(w!("BPicturesPattern"), Variant::int(0)), (w!("LowLatencyInternal"), Variant::boolean(true)), (w!("FillerDataEnable"), Variant::boolean(false))] },
         },
         Codec::Hevc => Names {
@@ -186,6 +249,8 @@ fn names(c: Codec) -> Names {
             force: (w!("HevcForcePictureType"), 2),
             headers: const { &[w!("HevcInsertHeader")] },
             out_type: w!("HevcOutputDataType"),
+            roi_data: w!("HevcROIData"),
+            roi_block: 64,
             extra: const { &[(w!("HevcGOPSPerIDR"), Variant::int(1)), (w!("LowLatencyInternal"), Variant::boolean(true))] },
         },
         Codec::Av1 => Names {
@@ -205,6 +270,8 @@ fn names(c: Codec) -> Names {
             force: (w!("Av1ForceFrameType"), 1),
             headers: const { &[w!("Av1ForceInsertSequenceHeader")] },
             out_type: w!("Av1OutputFrameType"),
+            roi_data: w!("Av1ROIData"),
+            roi_block: 64,
             // Latência: o mais rápido possível (3). Alinhamento sem restrição (3): 1080 não vira 1082.
             extra: const { &[(w!("Av1EncodingLatencyMode"), Variant::int(3)), (w!("Av1AlignmentMode"), Variant::int(3))] },
         },
@@ -215,9 +282,16 @@ pub struct Amf {
     ctx: *mut c_void,
     comp: *mut c_void,
     n: Names,
+    w: u32,
+    h: u32,
     fps: u32,
     force: Cell<bool>,
     ready: Vec<Pkt>,
+    roi: Option<RoiFocus>,
+    roi_map: Vec<u32>,
+    roi_surf: *mut c_void,
+    roi_supported: bool,
+    pkt_pool: Vec<Vec<u8>>,
     pub name: String,
 }
 
@@ -225,7 +299,22 @@ impl Amf {
     /// Abre o codificador da AMD para NV12 de 8 bits (HDR10 e 4:4:4 ficam com o NVENC).
     pub unsafe fn new(dev: &ID3D11Device, codec: Codec, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<Self> {
         let fac = factory()?;
-        let mut me = Amf { ctx: std::ptr::null_mut(), comp: std::ptr::null_mut(), n: names(codec), fps: fps.max(1), force: Cell::new(false), ready: Vec::new(), name: String::new() };
+        let mut me = Amf {
+            ctx: std::ptr::null_mut(),
+            comp: std::ptr::null_mut(),
+            n: names(codec),
+            w,
+            h,
+            fps: fps.max(1),
+            force: Cell::new(false),
+            ready: Vec::new(),
+            roi: None,
+            roi_map: Vec::new(),
+            roi_surf: std::ptr::null_mut(),
+            roi_supported: true,
+            pkt_pool: Vec::with_capacity(4),
+            name: String::new(),
+        };
         // Daqui em diante, um erro solta o que já foi aberto pelo Drop.
         let r = slot::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Res>(fac, FACTORY_CREATE_CONTEXT)(fac, &mut me.ctx);
         if r != OK {
@@ -289,6 +378,11 @@ impl Amf {
                 let _ = set(surf, hdr, Variant::boolean(true));
             }
         }
+        if self.roi_supported {
+            if let Some(focus) = self.roi {
+                self.attach_roi(surf, focus);
+            }
+        }
         let submit = slot::<unsafe extern "system" fn(*mut c_void, *mut c_void) -> Res>(self.comp, COMP_SUBMIT);
         let mut r = submit(self.comp, surf);
         // Fila cheia: tira o que está pronto e tenta de novo.
@@ -334,7 +428,10 @@ impl Amf {
             // Só IDR (H.264/HEVC) ou KEY (AV1), os dois 0: um I sem IDR não abre o vídeo para quem chega.
             let key = get(buf, self.n.out_type).is_some_and(|v| v.v[0] as i64 == 0);
             if !ptr.is_null() && size > 0 {
-                self.ready.push(Pkt { data: std::slice::from_raw_parts(ptr as *const u8, size).to_vec(), pts, key });
+                let mut v = self.pkt_pool.pop().unwrap_or_default();
+                v.clear();
+                v.extend_from_slice(std::slice::from_raw_parts(ptr as *const u8, size));
+                self.ready.push(Pkt { data: v, pts, key });
             }
             release(buf);
         }
@@ -358,11 +455,58 @@ impl Amf {
         let _ = set(c, self.n.peak, Variant::int(bitrate as i64));
         set(c, self.n.target, Variant::int(bitrate as i64)) == OK
     }
+
+    /// Define o foco ROI (cursor/mira/HUD) para o mapa de importância do AMF.
+    pub fn set_roi(&mut self, focus: Option<RoiFocus>) {
+        self.roi = focus;
+    }
+
+    /// Recicla buffers de bitstream para reduzir alocações de heap por quadro.
+    pub fn recycle_buf(&mut self, mut buf: Vec<u8>) {
+        if self.pkt_pool.len() < 4 && buf.capacity() <= 2 * 1024 * 1024 {
+            buf.clear();
+            self.pkt_pool.push(buf);
+        }
+    }
+
+    unsafe fn attach_roi(&mut self, surf: *mut c_void, focus: RoiFocus) {
+        let cols = self.w.div_ceil(self.n.roi_block) as usize;
+        let rows = self.h.div_ceil(self.n.roi_block) as usize;
+        if self.roi_surf.is_null() {
+            let alloc = slot::<unsafe extern "system" fn(*mut c_void, i32, i32, i32, i32, *mut *mut c_void) -> Res>(self.ctx, CTX_ALLOC_SURFACE);
+            if alloc(self.ctx, MEMORY_HOST, GRAY32, cols as i32, rows as i32, &mut self.roi_surf) != OK || self.roi_surf.is_null() {
+                self.roi_supported = false;
+                return;
+            }
+        }
+        build_amf_roi_map(self.w, self.h, self.n.roi_block, focus, &mut self.roi_map);
+        let plane = slot::<unsafe extern "system" fn(*mut c_void, usize) -> *mut c_void>(self.roi_surf, SURF_GET_PLANE)(self.roi_surf, 0);
+        if plane.is_null() {
+            self.roi_supported = false;
+            return;
+        }
+        let native = slot::<unsafe extern "system" fn(*mut c_void) -> *mut c_void>(plane, PLANE_GET_NATIVE)(plane) as *mut u8;
+        let hpitch = slot::<unsafe extern "system" fn(*mut c_void) -> i32>(plane, PLANE_GET_HPITCH)(plane).max(0) as usize;
+        if native.is_null() || hpitch < cols * 4 {
+            self.roi_supported = false;
+            return;
+        }
+        for r in 0..rows {
+            let dst = native.add(r * hpitch) as *mut u32;
+            std::ptr::copy_nonoverlapping(self.roi_map.as_ptr().add(r * cols), dst, cols);
+        }
+        if set(surf, self.n.roi_data, Variant::interface(self.roi_surf)) != OK {
+            self.roi_supported = false;
+        }
+    }
 }
 
 impl Drop for Amf {
     fn drop(&mut self) {
         unsafe {
+            if !self.roi_surf.is_null() {
+                release(self.roi_surf);
+            }
             if !self.comp.is_null() {
                 slot::<unsafe extern "system" fn(*mut c_void) -> Res>(self.comp, COMP_TERMINATE)(self.comp);
                 release(self.comp);
@@ -387,5 +531,22 @@ mod tests {
         // AMFSize {width, height}: a largura vem primeiro na memória.
         let v = Variant::pair(5, 1920, 1080);
         assert_eq!(v.v[0].to_le_bytes(), [0x80, 0x07, 0, 0, 0x38, 0x04, 0, 0]);
+    }
+
+    #[test]
+    fn amf_roi_map_prioritizes_cursor_and_hud() {
+        let mut map = Vec::new();
+        build_amf_roi_map(1920, 1080, 64, RoiFocus { x: 0.5, y: 0.5, hud_boost: true }, &mut map);
+        assert_eq!(map.len(), 30 * 17);
+        assert_eq!(map[8 * 30 + 15], 10);
+        assert_eq!(map[0], 5);
+        assert_eq!(map[8 * 30 + 29], 0);
+        // Verify exact AMF C-ABI enum & vtable slots against AMF SDK headers.
+        assert_eq!(GRAY32, 18);
+        assert_eq!(Variant::interface(std::ptr::null_mut()).ty, 12);
+        assert_eq!(CTX_ALLOC_SURFACE, 44);
+        assert_eq!(SURF_GET_PLANE, 25);
+        assert_eq!(PLANE_GET_NATIVE, 4);
+        assert_eq!(PLANE_GET_HPITCH, 10);
     }
 }

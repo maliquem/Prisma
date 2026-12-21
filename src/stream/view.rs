@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -28,6 +29,7 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::Input::XboxController::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::*;
@@ -97,12 +99,11 @@ struct Shared {
     pad_keys: AtomicBool,
 }
 
-/// Junta os pedaços de um quadro.
+/// Junta os pedaços de um quadro (PyroWave).
 struct Asm {
     frame: u32,
     count: u16,
     got: u16,
-    key: bool,
     pts: i64,
     parts: Vec<Option<Vec<u8>>>,
     /// O pacote do PyroWave continua no pedaço seguinte.
@@ -120,11 +121,74 @@ struct RxOut {
     nack: Option<u32>,
 }
 
-/// Remontagem de quadros no vídeo padrão (`!wave`) com janela de dois quadros em voo para
-/// aceitar pacotes reconstruídos pelo FEC mesmo depois de o quadro seguinte já ter começado.
+/// Slot plano pré-alocado para remontagem de quadros padrão sem `Vec<Option<Vec<u8>>>` por datagrama.
+#[derive(Default)]
+struct FlatAsm {
+    active: bool,
+    frame: u32,
+    count: u16,
+    got: u16,
+    key: bool,
+    pts: i64,
+    buf: Vec<u8>,
+    offs: Vec<u32>,
+    lens: Vec<u16>,
+    present: Vec<bool>,
+}
+
+impl FlatAsm {
+    fn reset(&mut self, frame: u32, count: u16, key: bool, pts: i64) {
+        self.active = true;
+        self.frame = frame;
+        self.count = count;
+        self.got = 0;
+        self.key = key;
+        self.pts = pts;
+        self.buf.clear();
+        let n = count as usize;
+        self.offs.clear();
+        self.offs.resize(n, 0);
+        self.lens.clear();
+        self.lens.resize(n, 0);
+        self.present.clear();
+        self.present.resize(n, false);
+    }
+
+    fn clear(&mut self) {
+        self.active = false;
+        self.got = 0;
+    }
+
+    fn insert(&mut self, idx: usize, data: &[u8]) {
+        if !self.present[idx] {
+            let off = self.buf.len() as u32;
+            self.buf.extend_from_slice(data);
+            self.offs[idx] = off;
+            self.lens[idx] = data.len() as u16;
+            self.present[idx] = true;
+            self.got += 1;
+        }
+    }
+
+    fn assemble(&self, mut out: Vec<u8>) -> Vec<u8> {
+        out.clear();
+        out.reserve(self.buf.len());
+        for i in 0..self.count as usize {
+            if self.present[i] {
+                let o = self.offs[i] as usize;
+                let l = self.lens[i] as usize;
+                out.extend_from_slice(&self.buf[o..o + l]);
+            }
+        }
+        out
+    }
+}
+
+/// Remontagem de quadros no vídeo padrão (`!wave`) com 2 slots planos pré-alocados (zero-alloc por
+/// datagrama) para aceitar pacotes reconstruídos pelo FEC mesmo após o quadro seguinte começar.
 struct StdRx {
-    prev: Option<Asm>,
-    cur: Option<Asm>,
+    prev: FlatAsm,
+    cur: FlatAsm,
     expect: Option<u32>,
     waiting_key: bool,
     seen_key: bool,
@@ -132,28 +196,24 @@ struct StdRx {
 
 impl StdRx {
     fn new() -> Self {
-        Self { prev: None, cur: None, expect: None, waiting_key: true, seen_key: false }
+        Self { prev: FlatAsm::default(), cur: FlatAsm::default(), expect: None, waiting_key: true, seen_key: false }
     }
 
     fn reset(&mut self) {
-        self.prev = None;
-        self.cur = None;
+        self.prev.clear();
+        self.cur.clear();
         self.expect = None;
         self.waiting_key = true;
         self.seen_key = false;
     }
 
-    fn new_asm(frame: u32, count: u16, key: bool, pts: i64) -> Asm {
-        Asm { frame, count, got: 0, key, pts, parts: vec![None; count as usize], more: vec![false; count as usize] }
-    }
-
-    fn evict(&mut self, p: Asm, recover: bool, out: &mut RxOut) {
+    fn evict(&mut self, frame: u32, recover: bool, out: &mut RxOut) {
         let (lost, nack_id) = match self.expect {
-            Some(e) if newer(p.frame.wrapping_add(1), e) => (p.frame.wrapping_sub(e).wrapping_add(1).min(1000), e),
-            _ => (1, p.frame),
+            Some(e) if newer(frame.wrapping_add(1), e) => (frame.wrapping_sub(e).wrapping_add(1).min(1000), e),
+            _ => (1, frame),
         };
         out.lost += lost;
-        self.expect = Some(p.frame.wrapping_add(1));
+        self.expect = Some(frame.wrapping_add(1));
         if recover && !self.waiting_key {
             out.nack.get_or_insert(nack_id);
         } else {
@@ -161,10 +221,14 @@ impl StdRx {
         }
     }
 
-    fn finish(&mut self, a: Asm, recover: bool, out: &mut RxOut) {
-        if let Some(e) = self.expect.filter(|&e| newer(a.frame, e)) {
-            out.lost += a.frame.wrapping_sub(e).min(1000);
-            if !a.key {
+    fn finish(&mut self, from_prev: bool, recover: bool, out: &mut RxOut) {
+        let (frame, key, pts) = {
+            let a = if from_prev { &self.prev } else { &self.cur };
+            (a.frame, a.key, a.pts)
+        };
+        if let Some(e) = self.expect.filter(|&e| newer(frame, e)) {
+            out.lost += frame.wrapping_sub(e).min(1000);
+            if !key {
                 if recover && !self.waiting_key {
                     out.nack.get_or_insert(e);
                 } else {
@@ -172,16 +236,23 @@ impl StdRx {
                 }
             }
         }
-        self.expect = Some(a.frame.wrapping_add(1));
-        if a.key {
+        self.expect = Some(frame.wrapping_add(1));
+        if key {
             self.waiting_key = false;
             self.seen_key = true;
         }
         if !self.waiting_key {
-            let data = a.parts.into_iter().flatten().flatten().collect();
-            out.frame = Some(Frame { key: a.key, pts: a.pts, data });
+            let a = if from_prev { &self.prev } else { &self.cur };
+            let data = a.assemble(Vec::with_capacity(a.buf.len()));
+            out.frame = Some(Frame { key, pts, data });
         } else if self.seen_key {
             out.lost += 1;
+        }
+        if from_prev {
+            self.prev.clear();
+        } else {
+            self.cur.clear();
+            self.prev.clear();
         }
     }
 
@@ -197,49 +268,43 @@ impl StdRx {
                 return out;
             }
         }
-        let is_prev = if self.cur.as_ref().is_some_and(|a| a.frame == frame) {
+        let is_prev = if self.cur.active && self.cur.frame == frame {
             false
-        } else if self.prev.as_ref().is_some_and(|a| a.frame == frame) {
+        } else if self.prev.active && self.prev.frame == frame {
             true
-        } else if self.cur.is_none() {
-            self.cur = Some(Self::new_asm(frame, count, key, pts));
+        } else if !self.cur.active {
+            self.cur.reset(frame, count, key, pts);
             false
-        } else if newer(frame, self.cur.as_ref().unwrap().frame) {
-            if let Some(p) = self.prev.take() {
-                self.evict(p, recover, &mut out);
+        } else if newer(frame, self.cur.frame) {
+            if self.prev.active {
+                let pf = self.prev.frame;
+                self.evict(pf, recover, &mut out);
             }
-            self.prev = self.cur.take();
-            self.cur = Some(Self::new_asm(frame, count, key, pts));
+            std::mem::swap(&mut self.prev, &mut self.cur);
+            self.cur.reset(frame, count, key, pts);
             false
-        } else if self.prev.is_none() {
-            self.prev = Some(Self::new_asm(frame, count, key, pts));
+        } else if !self.prev.active {
+            self.prev.reset(frame, count, key, pts);
             true
-        } else if newer(frame, self.prev.as_ref().unwrap().frame) {
-            let p = self.prev.take().unwrap();
-            self.evict(p, recover, &mut out);
-            self.prev = Some(Self::new_asm(frame, count, key, pts));
+        } else if newer(frame, self.prev.frame) {
+            let pf = self.prev.frame;
+            self.evict(pf, recover, &mut out);
+            self.prev.reset(frame, count, key, pts);
             true
         } else {
             return out;
         };
 
-        let slot_asm = if is_prev { self.prev.as_mut().unwrap() } else { self.cur.as_mut().unwrap() };
-        if slot_asm.count != count {
-            return out;
-        }
-        let slot = &mut slot_asm.parts[idx as usize];
-        if slot.is_none() {
-            *slot = Some(data.to_vec());
-            slot_asm.got += 1;
-        }
-        if is_prev && self.prev.as_ref().is_some_and(|a| a.got == a.count) {
-            let a = self.prev.take().unwrap();
-            self.finish(a, recover, &mut out);
-        } else if !is_prev && self.cur.as_ref().is_some_and(|a| a.got == a.count) {
-            // A perda de `prev`, se existia, é contabilizada por `expect` dentro de `finish`.
-            self.prev = None;
-            let a = self.cur.take().unwrap();
-            self.finish(a, recover, &mut out);
+        let complete = {
+            let slot_asm = if is_prev { &mut self.prev } else { &mut self.cur };
+            if slot_asm.count != count {
+                return out;
+            }
+            slot_asm.insert(idx as usize, data);
+            slot_asm.got == slot_asm.count
+        };
+        if complete {
+            self.finish(is_prev, recover, &mut out);
         }
         out
     }
@@ -261,6 +326,9 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
     let mut recover = false;
     // PyroWave: cada quadro vale sozinho; um quadro incompleto ainda vai para a tela.
     let mut wave = false;
+    // Última assinatura de fluxo recebida em `Msg::Info`: qualquer troca (incluindo rebaixamento/promoção
+    // Dual-Tier) reseta o remontador e o FEC para nunca misturar nem descartar quadros da camada nova.
+    let mut last_stream: Option<(VideoCodec, u32, u32, u32, bool, bool, bool)> = None;
     // Área de transferência, aberta quando o host dá a permissão.
     let mut clip: Option<super::clip::Clip> = None;
     let mut clip_in = super::clip::Pieces::default();
@@ -277,7 +345,9 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
     // chegaram pela rede, antes do próximo pacote (e antes de um Nack).
     let mut fec = FecRx::default();
     let mut opus = OpusDecoder::default();
-    let mut fixed: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut surround_dec: Option<SurroundDecoder> = None;
+    let mut fixed_slab = super::fec::PacketSlab::default();
+    let mut fixed_pos = 0usize;
     // Fila e perda do vídeo, mandadas ao host para ele ajustar a taxa (host antigo ignora).
     let mut meter = super::rate::Meter::default();
 
@@ -340,9 +410,15 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
             write(&mut out, &Msg::Loss { permille });
             link.send(&out);
         }
-        let n = if let Some(p) = fixed.pop_front() {
-            buf[..p.len()].copy_from_slice(&p);
-            p.len()
+        let n = if let Some(p) = fixed_slab.get(fixed_pos) {
+            fixed_pos += 1;
+            let len = p.len().min(buf.len());
+            buf[..len].copy_from_slice(&p[..len]);
+            if fixed_pos >= fixed_slab.len() {
+                fixed_slab.clear();
+                fixed_pos = 0;
+            }
+            len
         } else {
             let n = match link.recv(&mut buf, Duration::from_millis(20)) {
                 Poll::Got(n) => n,
@@ -375,11 +451,16 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
                 }
                 recover = r;
                 let now_wave = codec == VideoCodec::Wave;
-                if now_wave != wave {
+                let stream_sig = (codec, w, h, fps, hdr10, yuv444, deep);
+                if now_wave != wave || last_stream.is_some_and(|prev| prev != stream_sig) {
                     cur = None;
                     expect = None;
                     std_rx.reset();
+                    fec = FecRx::default();
+                    fixed_slab.clear();
+                    fixed_pos = 0;
                 }
+                last_stream = Some(stream_sig);
                 wave = now_wave;
                 sh.got_info.store(true, Ordering::Relaxed);
                 sh.perms.store(perms, Ordering::Relaxed);
@@ -432,8 +513,12 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
                     }
                 }
                 audio_next = Some(seq.wrapping_add(1));
+                if sh.spk.channels.load(Ordering::Relaxed) != 2 {
+                    sh.spk.channels.store(2, Ordering::Release);
+                    sh.spk.audio.lock().unwrap().clear();
+                }
                 if !sh.mute {
-                    sh.spk.audio.lock().unwrap().extend(data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+                    push_audio_capped(&mut sh.spk.audio.lock().unwrap(), 2, data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
                 }
             }
             Some(Msg::Opus { seq, data, .. }) => {
@@ -445,9 +530,34 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
                     }
                 }
                 audio_next = Some(seq.wrapping_add(1));
+                if sh.spk.channels.load(Ordering::Relaxed) != 2 {
+                    sh.spk.channels.store(2, Ordering::Release);
+                    sh.spk.audio.lock().unwrap().clear();
+                }
                 let pcm = opus.decode(seq, data);
                 if !sh.mute {
-                    sh.spk.audio.lock().unwrap().extend(pcm);
+                    push_audio_capped(&mut sh.spk.audio.lock().unwrap(), 2, pcm);
+                }
+            }
+            Some(Msg::OpusMulti { seq, channels, data, .. }) if matches!(channels, 2 | 6 | 8) => {
+                sh.audio_blocks.fetch_add(1, Ordering::Relaxed);
+                if let Some(n) = audio_next {
+                    let gap = seq.wrapping_sub(n);
+                    if gap > 0 && gap < 1000 {
+                        sh.audio_lost.fetch_add(gap, Ordering::Relaxed);
+                    }
+                }
+                audio_next = Some(seq.wrapping_add(1));
+                if surround_dec.as_ref().is_none_or(|d| d.channels() != channels) {
+                    surround_dec = SurroundDecoder::new(channels);
+                    sh.spk.channels.store(channels, Ordering::Release);
+                    sh.spk.audio.lock().unwrap().clear();
+                }
+                if let Some(dec) = &mut surround_dec {
+                    let pcm = dec.decode(seq, data);
+                    if !sh.mute {
+                        push_audio_capped(&mut sh.spk.audio.lock().unwrap(), channels as usize, pcm);
+                    }
                 }
             }
             Some(Msg::Pong { t, host, gpu }) => {
@@ -464,14 +574,14 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
                 }
             }
             Some(Msg::Fec { frame, pts, key, count, idx, rec, data }) => {
-                fixed.extend(fec.parity(frame, count, idx, rec, key, pts, data));
+                fec.parity_into(frame, count, idx, rec, key, pts, data, &mut fixed_slab);
             }
             Some(Msg::Video { key, more, idx, count, frame, pts, data }) => {
                 if count == 0 || idx >= count {
                     continue;
                 }
                 if !wave {
-                    fixed.extend(fec.data(frame, count, idx, key, pts, data));
+                    fec.data_into(frame, count, idx, key, pts, data, &mut fixed_slab);
                 }
                 meter.video(frame, count, pts, data.len(), now());
                 if wave {
@@ -500,7 +610,7 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
                         sh.lost.fetch_add(frame.wrapping_sub(e).min(1000), Ordering::Relaxed);
                     }
                     // Um pedaço que não chegou conta como "continua": o fim do pacote dele não sai como pacote inteiro.
-                    let a = cur.get_or_insert_with(|| Asm { frame, count, got: 0, key, pts, parts: vec![None; count as usize], more: vec![true; count as usize] });
+                    let a = cur.get_or_insert_with(|| Asm { frame, count, got: 0, pts, parts: vec![None; count as usize], more: vec![true; count as usize] });
                     if a.count != count {
                         continue;
                     }
@@ -534,11 +644,24 @@ fn receive(link: Arc<dyn Link>, hello: Vec<u8>, sh: Arc<Shared>) {
     }
 }
 
-/// Som que fica esperando antes de tocar: 15 ms. Pouco o bastante para não atrasar,
-/// e o bastante para a rede variar um pouco sem o som falhar.
-const AUDIO_TARGET: usize = 720;
+/// Limite superior da fila PCM de reprodução (1 s a 48 kHz) para impedir crescimento sem fim
+/// caso a saída WASAPI esteja temporariamente indisponível.
+const AUDIO_QUEUE_MAX_FRAMES: usize = 48_000;
 
-/// O som que chega, a caminho da saída padrão. Serve ao Assistir e ao Só o som.
+fn push_audio_capped<I: IntoIterator<Item = i16>>(q: &mut VecDeque<i16>, ch: usize, samples: I) {
+    let ch = ch.max(1);
+    q.extend(samples);
+    let max_samples = AUDIO_QUEUE_MAX_FRAMES * ch;
+    if q.len() > max_samples {
+        let excess = q.len() - max_samples;
+        // Remove sempre múltiplos exatos de `ch` para preservar o alinhamento dos canais.
+        let drop_samples = excess.div_ceil(ch) * ch;
+        let n = drop_samples.min(q.len());
+        q.drain(..n);
+    }
+}
+
+/// O som que chega, a caminho da saída padrão (estéreo, 5.1 ou 7.1). Serve ao Assistir e ao Só o som.
 pub(super) struct Speaker {
     /// Som recebido esperando para tocar, em amostras de 16 bits intercaladas.
     pub(super) audio: Mutex<VecDeque<i16>>,
@@ -548,11 +671,19 @@ pub(super) struct Speaker {
     pub(super) underruns: AtomicU32,
     /// Som no buffer na hora de tocar, em quadros, para saber a latência do som.
     pub(super) fill: AtomicU32,
+    /// Número de canais atual (2 estéreo, 6 surround 5.1, 8 surround 7.1).
+    pub(super) channels: AtomicU8,
 }
 
 impl Speaker {
     pub(super) fn new(silenced: bool) -> Self {
-        Self { audio: Mutex::new(VecDeque::new()), silenced: AtomicBool::new(silenced), underruns: AtomicU32::new(0), fill: AtomicU32::new(0) }
+        Self {
+            audio: Mutex::new(VecDeque::new()),
+            silenced: AtomicBool::new(silenced),
+            underruns: AtomicU32::new(0),
+            fill: AtomicU32::new(0),
+            channels: AtomicU8::new(2),
+        }
     }
 }
 
@@ -569,28 +700,35 @@ pub(super) fn play_until(spk: &Speaker, quit: &AtomicBool, id: &str) {
         let Ok(ev) = CreateEventW(None, false, false, None) else { return eprintln!("som: sem evento") };
         let mut last = String::new();
         while !quit.load(Ordering::Relaxed) {
-            let Err(e) = play_loop(spk, quit, id, ev) else { break };
-            let msg = format!("{e:?}");
-            if msg != last {
-                eprintln!("som: {msg}");
-                last = msg;
-            }
-            spk.audio.lock().unwrap().clear();
-            for _ in 0..10 {
-                if quit.load(Ordering::Relaxed) {
-                    break;
+            match play_loop(spk, quit, id, ev) {
+                // Troca de layout (estéreo <-> 5.1/7.1): reabre a saída WASAPI imediatamente.
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(e) => {
+                    let msg = format!("{e:?}");
+                    if msg != last {
+                        eprintln!("som: {msg}");
+                        last = msg;
+                    }
+                    spk.audio.lock().unwrap().clear();
+                    for _ in 0..10 {
+                        if quit.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(100));
             }
         }
         let _ = CloseHandle(ev);
     }
 }
 
-unsafe fn play_loop(sh: &Speaker, quit: &AtomicBool, id: &str, ev: HANDLE) -> Result<()> {
+unsafe fn play_loop(sh: &Speaker, quit: &AtomicBool, id: &str, ev: HANDLE) -> Result<bool> {
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let dev = if id.is_empty() { en.GetDefaultAudioEndpoint(eRender, eConsole)? } else { en.GetDevice(&HSTRING::from(id))? };
-    let f = sound::format();
+    let open_ch = sh.channels.load(Ordering::Acquire).max(2);
+    let f = if open_ch >= 6 { super::audio_dsp::pcm_format(open_ch as u16) } else { sound::format() };
     let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let mut low = false;
     if let Ok(c3) = client.cast::<IAudioClient3>() {
@@ -608,8 +746,15 @@ unsafe fn play_loop(sh: &Speaker, quit: &AtomicBool, id: &str, ev: HANDLE) -> Re
     let size = client.GetBufferSize()?;
     let render: IAudioRenderClient = client.GetService()?;
     client.Start()?;
-    let mut priming = true;
+    let ch = open_ch as usize;
+    let mut resampler = super::audio_dsp::AdaptiveResampler::new(ch, super::audio_dsp::AUDIO_TARGET_FRAMES);
+    let mut reopen = false;
     while !quit.load(Ordering::Relaxed) {
+        // Troca limpa de canais (ex.: estéreo <-> 5.1/7.1): sai do laço para reabrir no formato certo.
+        if sh.channels.load(Ordering::Acquire).max(2) != open_ch {
+            reopen = true;
+            break;
+        }
         let _ = WaitForSingleObject(ev, 100);
         let pad = client.GetCurrentPadding()?;
         let free = size.saturating_sub(pad);
@@ -617,39 +762,27 @@ unsafe fn play_loop(sh: &Speaker, quit: &AtomicBool, id: &str, ev: HANDLE) -> Re
             continue;
         }
         let ptr = render.GetBuffer(free)? as *mut f32;
-        let out = std::slice::from_raw_parts_mut(ptr, free as usize * 2);
+        let out = std::slice::from_raw_parts_mut(ptr, free as usize * ch);
         let mut q = sh.audio.lock().unwrap();
-        let have = q.len() / 2;
+        let have = q.len() / ch;
         sh.fill.store((have as u32).wrapping_add(pad), Ordering::Relaxed);
-        if priming && have >= AUDIO_TARGET {
-            priming = false;
-        }
-        // Atrasou demais (o relógio do outro PC anda um pouco mais rápido): descarta o excesso.
-        if have > AUDIO_TARGET + 2400 {
-            q.drain(..(have - AUDIO_TARGET) * 2);
-        }
         if sh.silenced.load(Ordering::Relaxed) {
             q.clear();
-            priming = true;
+            resampler.reset();
+            drop(q);
+            out.fill(0.0);
+            render.ReleaseBuffer(free, 0)?;
+            continue;
         }
-        let mut i = 0;
-        if !priming {
-            while i < out.len() {
-                let Some(v) = q.pop_front() else { break };
-                out[i] = v as f32 / 32768.0;
-                i += 1;
-            }
-            if i < out.len() {
-                priming = true;
-                sh.underruns.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        let (_, underrun) = resampler.render(&mut q, out);
         drop(q);
-        out[i..].fill(0.0);
+        if underrun {
+            sh.underruns.fetch_add(1, Ordering::Relaxed);
+        }
         render.ReleaseBuffer(free, 0)?;
     }
     let _ = client.Stop();
-    Ok(())
+    Ok(reopen)
 }
 
 /// Mouse e teclado da janela, guardados pela função da janela até a próxima volta.
@@ -680,6 +813,8 @@ struct Keys {
     immersive: u8,
     /// Mouse relativo no ar: o movimento vai como deslocamento do mouse cru, não como posição.
     rel: bool,
+    /// Arquivos arrastados diretamente sobre a janela do visualizador (`WM_DROPFILES`).
+    dropped: Vec<String>,
 }
 
 static KEYS: Mutex<Keys> = Mutex::new(Keys {
@@ -702,6 +837,7 @@ static KEYS: Mutex<Keys> = Mutex::new(Keys {
     acts: Vec::new(),
     immersive: 0,
     rel: false,
+    dropped: Vec::new(),
 });
 
 /// A janela de quem assiste, para o gancho do teclado e para a área de transferência.
@@ -1034,7 +1170,8 @@ fn fmt_label(v: (bool, bool, bool)) -> &'static str {
     }
 }
 
-/// Converte o quadro decodificado (NV12, ou P010 no HDR10 e nos 10 bits) para a tela e encaixa com faixas pretas.
+/// Converte o quadro decodificado (NV12 ou P010) para a tela com cache de vistas COM
+/// (`ID3D11VideoProcessorInputView` / `OutputView`) para evitar recriação a cada quadro.
 struct Scaler {
     vd: ID3D11VideoDevice,
     vc: ID3D11VideoContext1,
@@ -1042,6 +1179,8 @@ struct Scaler {
     vp: ID3D11VideoProcessor,
     size: (u32, u32, u32, u32),
     hdr: bool,
+    in_views: Vec<((usize, u32), ID3D11VideoProcessorInputView)>,
+    out_views: Vec<(usize, ID3D11VideoProcessorOutputView)>,
 }
 
 impl Scaler {
@@ -1061,7 +1200,6 @@ impl Scaler {
         };
         let en = vd.CreateVideoProcessorEnumerator(&desc)?;
         let vp = vd.CreateVideoProcessor(&en, 0)?;
-        // HDR10: o PQ e o BT.2020 passam direto para a janela, que também está em HDR10.
         let (cin, cout) = if hdr {
             (DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
         } else {
@@ -1073,7 +1211,6 @@ impl Scaler {
         vc.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
         let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
         vc.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
-        // Tamanho certo do vídeo: o decodificador pode entregar a textura com sobra.
         let src = RECT { left: 0, top: 0, right: iw as i32, bottom: ih as i32 };
         vc.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
         let scale = (ow as f64 / iw as f64).min(oh as f64 / ih as f64);
@@ -1081,36 +1218,201 @@ impl Scaler {
         let (x, y) = ((ow as i32 - dw) / 2, (oh as i32 - dh) / 2);
         vc.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&RECT { left: x, top: y, right: x + dw, bottom: y + dh }));
         vc.VideoProcessorSetOutputTargetRect(&vp, true, Some(&RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 }));
-        // Só vale aumentando: no mesmo tamanho ou diminuindo não há o que refazer.
         if sr && (dw as u32 > iw || dh as u32 > ih) {
             eprintln!("super-resolução ({iw}x{ih} para {dw}x{dh}): {}", super_res(d, &vc, &vp));
         }
-        Ok(Self { vd, vc, en, vp, size: (iw, ih, ow, oh), hdr })
+        Ok(Self {
+            vd,
+            vc,
+            en,
+            vp,
+            size: (iw, ih, ow, oh),
+            hdr,
+            in_views: Vec::with_capacity(16),
+            out_views: Vec::with_capacity(4),
+        })
     }
 
-    unsafe fn blt(&self, tex: &ID3D11Texture2D, slice: u32, target: &ID3D11Texture2D) -> Result<()> {
-        let iv = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: slice } },
+    unsafe fn blt(&mut self, tex: &ID3D11Texture2D, slice: u32, target: &ID3D11Texture2D) -> Result<()> {
+        let in_key = (tex.as_raw() as usize, slice);
+        let input = if let Some((_, v)) = self.in_views.iter().find(|(k, _)| *k == in_key) {
+            v.clone()
+        } else {
+            if self.in_views.len() >= 32 {
+                self.in_views.clear();
+            }
+            let iv = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: slice } },
+            };
+            let mut v = None;
+            self.vd.CreateVideoProcessorInputView(tex, &self.en, &iv, Some(&mut v))?;
+            let v = v.unwrap();
+            self.in_views.push((in_key, v.clone()));
+            v
         };
-        let mut input = None;
-        self.vd.CreateVideoProcessorInputView(tex, &self.en, &iv, Some(&mut input))?;
-        let ov = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+        let out_key = target.as_raw() as usize;
+        let output = if let Some((_, v)) = self.out_views.iter().find(|(k, _)| *k == out_key) {
+            v.clone()
+        } else {
+            if self.out_views.len() >= 8 {
+                self.out_views.clear();
+            }
+            let ov = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+            };
+            let mut v = None;
+            self.vd.CreateVideoProcessorOutputView(target, &self.en, &ov, Some(&mut v))?;
+            let v = v.unwrap();
+            self.out_views.push((out_key, v.clone()));
+            v
         };
-        let mut output = None;
-        self.vd.CreateVideoProcessorOutputView(target, &self.en, &ov, Some(&mut output))?;
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: std::mem::ManuallyDrop::new(input),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(input)),
             ..Default::default()
         };
         let mut streams = [stream];
-        let r = self.vc.VideoProcessorBlt(&self.vp, output.as_ref().unwrap(), 0, &streams);
+        let r = self.vc.VideoProcessorBlt(&self.vp, &output, 0, &streams);
         std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
         r
+    }
+}
+
+/// Passada universal D3D11 de **AMD FidelityFX CAS 3×3 (Contrast Adaptive Sharpening)** —
+/// funciona em AMD, Intel e NVIDIA (SDR BGRA8 e HDR10 R10G10B10A2) sem depender de RTX VSR,
+/// com proteção de realces `[0, 2]` (`2.0 - mx`) sobre vizinhança dupla 3×3 e clamp nas bordas.
+const PS_CAS: &str = r#"
+Texture2D tex : register(t0);
+cbuffer C : register(b0) { float2 inv_size; float sharpness; float _pad; };
+float4 main(float4 pos : SV_Position, float2 uv : T) : SV_Target {
+    uint tw, th;
+    tex.GetDimensions(tw, th);
+    int2 hi = int2(max(int(tw) - 1, 0), max(int(th) - 1, 0));
+    int2 p = clamp(int2(pos.xy), int2(0, 0), hi);
+    float3 a = tex.Load(int3(clamp(p + int2(-1, -1), int2(0, 0), hi), 0)).rgb;
+    float3 b = tex.Load(int3(clamp(p + int2( 0, -1), int2(0, 0), hi), 0)).rgb;
+    float3 c = tex.Load(int3(clamp(p + int2( 1, -1), int2(0, 0), hi), 0)).rgb;
+    float3 d = tex.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb;
+    float3 e = tex.Load(int3(p, 0)).rgb;
+    float3 f = tex.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb;
+    float3 g = tex.Load(int3(clamp(p + int2(-1,  1), int2(0, 0), hi), 0)).rgb;
+    float3 h = tex.Load(int3(clamp(p + int2( 0,  1), int2(0, 0), hi), 0)).rgb;
+    float3 i = tex.Load(int3(clamp(p + int2( 1,  1), int2(0, 0), hi), 0)).rgb;
+    // Soft min/max FidelityFX CAS: soma cruz 5-tap + caixa 3x3 (faixa [0, 2], proteção 2.0 - mx).
+    float3 mn = min(min(min(d, e), min(f, b)), h);
+    float3 mn2 = min(min(min(mn, a), min(c, g)), i);
+    mn += mn2;
+    float3 mx = max(max(max(d, e), max(f, b)), h);
+    float3 mx2 = max(max(max(mx, a), max(c, g)), i);
+    mx += mx2;
+    float3 amp = saturate(min(mn, 2.0 - mx) * rcp(max(mx, 1e-5)));
+    float peak = -rcp(lerp(8.0, 5.0, saturate(sharpness)));
+    float3 w = sqrt(amp) * peak;
+    float3 out_rgb = saturate((e + (b + d + f + h) * w) * rcp(1.0 + 4.0 * w));
+    return float4(out_rgb, 1.0);
+}
+"#;
+
+struct CasPass {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    mid: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    size: (u32, u32),
+    fmt: DXGI_FORMAT,
+    rtvs: Vec<(usize, ID3D11RenderTargetView)>,
+}
+
+impl CasPass {
+    unsafe fn new(dev: &ID3D11Device, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<Self> {
+        use crate::capture::hdr::{compile, VS};
+        let vb = compile(VS, s!("vs_5_0"))?;
+        let pb = compile(PS_CAS, s!("ps_5_0"))?;
+        let (mut vs, mut ps, mut cb) = (None, None, None);
+        dev.CreateVertexShader(&vb, None, Some(&mut vs))?;
+        dev.CreatePixelShader(&pb, None, Some(&mut ps))?;
+        let bd = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        dev.CreateBuffer(&bd, None, Some(&mut cb))?;
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: w.max(1),
+            Height: h.max(1),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let (mut mid, mut srv) = (None, None);
+        dev.CreateTexture2D(&td, None, Some(&mut mid))?;
+        let mid = mid.unwrap();
+        dev.CreateShaderResourceView(&mid, None, Some(&mut srv))?;
+        Ok(Self {
+            vs: vs.unwrap(),
+            ps: ps.unwrap(),
+            cb: cb.unwrap(),
+            mid,
+            srv: srv.unwrap(),
+            size: (w, h),
+            fmt,
+            rtvs: Vec::with_capacity(4),
+        })
+    }
+
+    fn input(&self) -> &ID3D11Texture2D {
+        &self.mid
+    }
+
+    unsafe fn apply(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, target: &ID3D11Texture2D, sharpness: f32) -> Result<()> {
+        let key = target.as_raw() as usize;
+        let rtv = if let Some((_, v)) = self.rtvs.iter().find(|(k, _)| *k == key) {
+            v.clone()
+        } else {
+            if self.rtvs.len() >= 8 {
+                self.rtvs.clear();
+            }
+            let mut v = None;
+            dev.CreateRenderTargetView(target, None, Some(&mut v))?;
+            let v = v.unwrap();
+            self.rtvs.push((key, v.clone()));
+            v
+        };
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+        *(m.pData as *mut [f32; 4]) = [1.0 / self.size.0.max(1) as f32, 1.0 / self.size.1.max(1) as f32, sharpness.clamp(0.0, 1.0), 0.0];
+        ctx.Unmap(&self.cb, 0);
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: self.size.0 as f32,
+            Height: self.size.1 as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        ctx.RSSetViewports(Some(&[vp]));
+        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.IASetInputLayout(None);
+        ctx.VSSetShader(&self.vs, None);
+        ctx.PSSetShader(&self.ps, None);
+        ctx.PSSetShaderResources(0, Some(&[Some(self.srv.clone())]));
+        ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+        ctx.Draw(3, 0);
+        ctx.PSSetShaderResources(0, Some(&[None]));
+        ctx.OMSetRenderTargets(None, None);
+        Ok(())
     }
 }
 
@@ -1254,6 +1556,28 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             let c = LOCAL_NOW.load(Ordering::Relaxed);
             SetCursor((c != 0).then_some(HCURSOR(c as *mut _)));
             LRESULT(1)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(w.0 as *mut _);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        paths.push(String::from_utf16_lossy(&buf[..got as usize]));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() {
+                if let Ok(mut k) = KEYS.lock() {
+                    k.dropped.extend(paths);
+                }
+            }
+            LRESULT(0)
         }
         WM_SIZE => {
             RESIZED.store(true, Ordering::Relaxed);
@@ -1539,6 +1863,8 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
         None,
     )?;
     VIEW_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    // Aceita arrastar e soltar arquivos diretamente sobre a janela para envio instantâneo P2P (`ALPN_FILES`).
+    DragAcceptFiles(hwnd, true);
     // O cursor local da conexão anterior não vale nesta janela (o handle podia ficar para sempre).
     LOCAL_NOW.store(0, Ordering::Relaxed);
     // Mouse cru para o relativo; só chega com a janela na frente.
@@ -1628,11 +1954,17 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
     // O FEC refaz pedaços perdidos aqui; host de versão anterior ignora o bit.
     let mut flags = FEC_OK | OPUS_OK;
     #[cfg(feature = "stream")]
-    let can444 = crate::capture::nvdec::can_444();
+    let can444 = crate::capture::nvdec::can_444() || crate::capture::nvdec::can_444_10bit();
     #[cfg(not(feature = "stream"))]
     let can444 = false;
     if crate::capture::monitor_color(mon).hdr {
         flags |= SEES_HDR;
+    }
+    if co.surround && super::audio_dsp::endpoint_channels("") >= 6 {
+        flags |= SURROUND_OK;
+    }
+    if co.fast_reconnect {
+        flags |= FAST_RECONNECT;
     }
     // O pedido de 4:4:4: para o PyroWave basta pedir; para o HEVC, a placa também precisa decodificar.
     let ask = |on: bool| if on { ASKS_444 | if can444 { DECODES_444 } else { 0 } } else { 0 };
@@ -1718,6 +2050,7 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
     // O último formato recebido e a escala em que o cursor foi feito (0: fazer de novo).
     let (mut local_shape, mut local_zoom) = (None::<super::pointer::Shape>, 0.0f64);
     let mut seen_info: Option<(VideoCodec, u32, u32, u32, u8, bool, bool, u8, bool)> = None;
+    let mut dropped_any = false;
     // Prioridade do host (255: versão que não manda).
     let mut host_priority = 255u8;
     // HDR10 e 4:4:4 do vídeo atual; a janela em HDR10.
@@ -1738,7 +2071,11 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
     let (mut sas_left, mut sas_at, mut sas_pkt) = (0u8, Instant::now(), Vec::new());
     let mut fill: Vec<i64> = Vec::new();
     let mut scaler: Option<Scaler> = None;
+    let mut cas: Option<CasPass> = None;
     let mut decoded: Vec<Decoded> = Vec::new();
+    let mut was_reconnecting = false;
+    let mut tel_at = Instant::now();
+    let mut last_file_toast = String::new();
     let start = Instant::now();
     let warm = Duration::from_secs(2);
     let mut total = Stats::default();
@@ -1765,10 +2102,59 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
         }
         if RESIZED.swap(false, Ordering::Relaxed) {
             scaler = None;
+            cas = None;
+            if let Some(w) = &mut wave {
+                w.clear_rtv_cache();
+            }
+            #[cfg(feature = "stream")]
+            if let Some((_, draw)) = &nv {
+                draw.clear_rtv_cache();
+            }
             if let Err(e) = resize_swap(&d, &swap, DXGI_FORMAT_UNKNOWN, swap_flags) {
                 eprintln!("janela: não deu para mudar o tamanho: {e:?}");
             }
             if let Some(h) = &mut hud {
+                h.update(hwnd, co.meter, co.warn, None);
+            }
+        }
+        // Arquivos arrastados para a janela do visualizador: exige permissão `FILES` antes de disparar P2P.
+        let dropped: Vec<String> = std::mem::take(&mut KEYS.lock().unwrap().dropped);
+        if !dropped.is_empty() {
+            if sh.perms.load(Ordering::Relaxed) & FILES == 0 {
+                if let Some(h) = &mut hud {
+                    h.notice("Envio de arquivos não permitido nesta sessão".to_string());
+                    h.update(hwnd, co.meter, co.warn, None);
+                }
+            } else {
+                dropped_any = true;
+                let count = dropped.len();
+                if let Some(h) = &mut hud {
+                    let msg = if count == 1 {
+                        let name = std::path::Path::new(&dropped[0]).file_name().and_then(|n| n.to_str()).unwrap_or("arquivo");
+                        format!("Enviando «{name}» via P2P...")
+                    } else {
+                        format!("Enviando {count} arquivos via P2P...")
+                    };
+                    h.notice(msg);
+                    h.update(hwnd, co.meter, co.warn, None);
+                }
+                std::thread::Builder::new()
+                    .name("assistir-arquivos-drop".into())
+                    .spawn(move || {
+                        if let Err(e) = super::files::add_paths(&dropped, true) {
+                            eprintln!("arrastar arquivo: {e}");
+                            super::notice("Falha ao enviar arquivo: {}", &e);
+                        }
+                    })
+                    .ok();
+            }
+        }
+        // Indicador discreto de reconexão rápida sem fechar a janela.
+        let reconnecting = link.is_reconnecting();
+        if reconnecting != was_reconnecting {
+            was_reconnecting = reconnecting;
+            if let Some(h) = &mut hud {
+                h.notice((if reconnecting { "Reconectando sessão..." } else { "Sessão reconectada" }).to_string());
                 h.update(hwnd, co.meter, co.warn, None);
             }
         }
@@ -2018,6 +2404,7 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
                         info = Some((codec, w, h, fps));
                         vfmt = (hdr10, yuv444, deep);
                         scaler = None;
+                        cas = None;
                         dec = None;
                         wave = None;
                         wave_frame = None;
@@ -2056,7 +2443,12 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
                             #[cfg(feature = "stream")]
                             {
                                 use crate::capture::nvdec::{Draw444, Nvdec};
-                                nv = match Nvdec::new(&d.dev, w, h).and_then(|n| Ok((n, Draw444::new(&d.dev, h)?))) {
+                                let std_codec = match codec {
+                                    VideoCodec::Std(c) => c,
+                                    VideoCodec::Wave => Codec::Hevc,
+                                };
+                                let ten = hdr10 || deep;
+                                nv = match Nvdec::new_ex(&d.dev, w, h, std_codec, ten).and_then(|n| Ok((n, Draw444::new_ex(&d.dev, h, hdr10, ten)?))) {
                                     Ok(x) => Some(x),
                                     Err(e) => {
                                         eprintln!("sem NVDEC para o 4:4:4: {e:?}");
@@ -2170,12 +2562,27 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
             last_send = Instant::now();
         }
 
+        let cas_strength = if co.sharpen > 0 { co.sharpen as f32 / 100.0 } else if co.upscale { 0.35 } else { 0.0 };
+        let bb_fmt = if hdr_out { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+
         #[cfg(feature = "stream")]
         if let (Some(pts), Some((n, draw))) = (nv_pts.take(), &nv) {
             wait_ready();
             let bb: ID3D11Texture2D = swap.GetBuffer(0)?;
             let (ow, oh) = buffer_size(&bb);
-            if draw.draw(&d.dev, &d.ctx, n, &bb, ow, oh).is_ok() && present(&swap, sync, present_flags, vrr_hz, &mut shown_at) {
+            let ok = if cas_strength > 0.0 {
+                if cas.as_ref().is_none_or(|c| c.size != (ow, oh) || c.fmt != bb_fmt) {
+                    cas = CasPass::new(&d.dev, ow, oh, bb_fmt).ok();
+                }
+                if let Some(c) = &mut cas {
+                    draw.draw(&d.dev, &d.ctx, n, c.input(), ow, oh).and_then(|_| c.apply(&d.dev, &d.ctx, &bb, cas_strength)).is_ok()
+                } else {
+                    draw.draw(&d.dev, &d.ctx, n, &bb, ow, oh).is_ok()
+                }
+            } else {
+                draw.draw(&d.dev, &d.ctx, n, &bb, ow, oh).is_ok()
+            };
+            if ok && present(&swap, sync, present_flags, vrr_hz, &mut shown_at) {
                 owed.set(false);
                 let shown = now();
                 second.gaps.push(shown - std::mem::replace(&mut last_shown, shown));
@@ -2191,7 +2598,20 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
                     wait_ready();
                     let bb: ID3D11Texture2D = swap.GetBuffer(0)?;
                     let (ow, oh) = buffer_size(&bb);
-                    if wd.draw(&d.dev, &d.ctx, &bb, video_rect(wd.w, wd.h, ow, oh)).is_ok() && present(&swap, sync, present_flags, vrr_hz, &mut shown_at) {
+                    let vr = video_rect(wd.w, wd.h, ow, oh);
+                    let ok = if cas_strength > 0.0 {
+                        if cas.as_ref().is_none_or(|c| c.size != (ow, oh) || c.fmt != bb_fmt) {
+                            cas = CasPass::new(&d.dev, ow, oh, bb_fmt).ok();
+                        }
+                        if let Some(c) = &mut cas {
+                            wd.draw(&d.dev, &d.ctx, c.input(), vr).and_then(|_| c.apply(&d.dev, &d.ctx, &bb, cas_strength)).is_ok()
+                        } else {
+                            wd.draw(&d.dev, &d.ctx, &bb, vr).is_ok()
+                        }
+                    } else {
+                        wd.draw(&d.dev, &d.ctx, &bb, vr).is_ok()
+                    };
+                    if ok && present(&swap, sync, present_flags, vrr_hz, &mut shown_at) {
                         owed.set(false);
                         let shown = now();
                         second.gaps.push(shown - std::mem::replace(&mut last_shown, shown));
@@ -2211,8 +2631,20 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
                 if scaler.as_ref().is_none_or(|s| s.size != (w, h, ow, oh) || s.hdr != hdr_out) {
                     scaler = Scaler::new(&d, w, h, ow, oh, fps, hdr_out, co.upscale).ok();
                 }
-                if let Some(s) = &scaler {
-                    if s.blt(&tex, slice, &bb).is_ok() && present(&swap, sync, present_flags, vrr_hz, &mut shown_at) {
+                if let Some(s) = &mut scaler {
+                    let ok = if cas_strength > 0.0 {
+                        if cas.as_ref().is_none_or(|c| c.size != (ow, oh) || c.fmt != bb_fmt) {
+                            cas = CasPass::new(&d.dev, ow, oh, bb_fmt).ok();
+                        }
+                        if let Some(c) = &mut cas {
+                            s.blt(&tex, slice, c.input()).and_then(|_| c.apply(&d.dev, &d.ctx, &bb, cas_strength)).is_ok()
+                        } else {
+                            s.blt(&tex, slice, &bb).is_ok()
+                        }
+                    } else {
+                        s.blt(&tex, slice, &bb).is_ok()
+                    };
+                    if ok && present(&swap, sync, present_flags, vrr_hz, &mut shown_at) {
                         owed.set(false);
                         let shown = now();
                         second.gaps.push(shown - std::mem::replace(&mut last_shown, shown));
@@ -2220,6 +2652,24 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
                         second.e2e.push(shown + sh.offset.load(Ordering::Relaxed) - f.pts);
                     }
                 }
+            }
+        }
+        // Publica telemetria ao vivo a 60 Hz na memória compartilhada.
+        if tel_at.elapsed() >= Duration::from_millis(16) {
+            tel_at = Instant::now();
+            if let Some(shm) = super::ipc::global() {
+                let codec_id = match info.map(|i| i.0) {
+                    Some(VideoCodec::Std(Codec::H264)) => 0,
+                    Some(VideoCodec::Std(Codec::Hevc)) => 1,
+                    Some(VideoCodec::Std(Codec::Av1)) => 2,
+                    Some(VideoCodec::Wave) => 3,
+                    None => 255,
+                };
+                let fps_x10 = ((second.shown as f64 / tick.elapsed().as_secs_f64().max(0.016)) * 10.0) as u32;
+                let rtt_us = (sh.rtt.load(Ordering::Relaxed).max(0) / 10) as u32;
+                let e2e_us = (second.e2e.last().copied().unwrap_or(0).max(0) / 10) as u32;
+                let mbps_x10 = ((sh.bytes.load(Ordering::Relaxed).saturating_sub(bytes_mark) as f64 * 8.0 / tick.elapsed().as_secs_f64().max(0.016) / 1e5)) as u32;
+                shm.write_view_telemetry(fps_x10, e2e_us, rtt_us, mbps_x10, sh.lost.load(Ordering::Relaxed), codec_id, was_reconnecting);
             }
         }
 
@@ -2254,6 +2704,18 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
                     route: link.route(),
                     priority: host_priority,
                 };
+                // Toast discreto de progresso para transferências P2P ativas disparadas por arrastar-e-soltar.
+                let fsnap = super::files::snapshot();
+                if let Some(tr) = fsnap.transfers.iter().find(|t| t.total_bytes > 0 && t.done_bytes < t.total_bytes) {
+                    let pct_done = (tr.done_bytes * 100 / tr.total_bytes.max(1)).min(100);
+                    let msg = format!("Arquivo «{}»: {pct_done}%", tr.name);
+                    if msg != last_file_toast {
+                        h.notice(msg.clone());
+                        last_file_toast = msg;
+                    }
+                } else {
+                    last_file_toast.clear();
+                }
                 lat.add(sample.rtt_ms, Some(sample.e2e_ms));
                 h.update(hwnd, co.meter, co.warn, info.is_some().then_some(&sample));
             }
@@ -2314,6 +2776,9 @@ unsafe fn watch(link: Arc<dyn Link>, out_file: Option<&str>, secs: Option<u64>) 
     }
     if let Some(t) = mic_thread {
         let _ = t.join();
+    }
+    if dropped_any {
+        super::files::shutdown();
     }
     let _ = CloseHandle(wake);
 
@@ -2419,7 +2884,7 @@ mod tests {
 
     #[test]
     fn client_shortcuts_reach_the_hook() {
-        let mut k = Keys { keyboard: true, mouse: false, pad_keys: false, video: (0, 0), pending: Vec::new(), held: Vec::new(), buttons: [false; 5], sas: false, menu: false, key_menu: (0, 0), key_full: (0, 0), key_cad: (0, 0), key_disc: (0, 0), key_imm: (0, 0), key_meter: (0, 0), key_sound: (0, 0), acts: Vec::new(), immersive: 7, rel: false };
+        let mut k = Keys { keyboard: true, mouse: false, pad_keys: false, video: (0, 0), pending: Vec::new(), held: Vec::new(), buttons: [false; 5], sas: false, menu: false, key_menu: (0, 0), key_full: (0, 0), key_cad: (0, 0), key_disc: (0, 0), key_imm: (0, 0), key_meter: (0, 0), key_sound: (0, 0), acts: Vec::new(), immersive: 7, rel: false, dropped: Vec::new() };
         let co = ClientOpts { key_disc: (crate::config::MOD_CTRL, b'Q' as u32), ..ClientOpts::default() };
         set_keys(&mut k, &co);
         // Menu padrão com Ctrl, Alt e Shift apertados fica aqui; só com Ctrl e Shift (o Alt que faltava), vai.
@@ -2494,5 +2959,17 @@ mod tests {
         let r = rx.push(18, 1, 2, false, 180, b"y", true);
         let f18 = r.frame.expect("quadro 18 deveria completar depois do Nack de 17");
         assert_eq!((f18.data.as_slice(), r.lost, r.nack), (b"xy".as_slice(), 0, None));
+    }
+
+    #[test]
+    fn push_audio_capped_bounds_ram_and_preserves_channel_alignment() {
+        let mut q = VecDeque::new();
+        let ch = 6usize;
+        // Empurra 1.5 s de 5.1: deve ficar limitado a 1.0 s e manter alinhamento múltiplo de 6.
+        push_audio_capped(&mut q, ch, (0..(AUDIO_QUEUE_MAX_FRAMES + 24_000) * ch).map(|i| (i % 6) as i16));
+        assert_eq!(q.len(), AUDIO_QUEUE_MAX_FRAMES * ch);
+        assert_eq!(q[0], 0);
+        assert_eq!(q[1], 1);
+        assert_eq!(q[5], 5);
     }
 }

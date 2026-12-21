@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::pads::{Bridge, VirtualPad};
 use super::*;
-use crate::capture::live_enc::{LiveEncoder, VideoFmt};
+use crate::capture::live_enc::{LiveEncoder, RoiFocus, VideoFmt};
 use crate::capture::engine::{bgra_texture, bitrate, even, ConvOut, Prep};
 use crate::capture::hdr::{Downscale, ToneMap};
 use crate::capture::mux::{Codec, Pkt};
@@ -107,11 +107,18 @@ struct Guest {
     /// Perda de pacotes de vídeo que ela mediu no último segundo, em milésimos (`Msg::Loss`; zero
     /// enquanto não chega nenhuma, e sempre com versões que não medem).
     loss: u16,
+    /// Desconexão explícita (`Msg::Bye` ou comando da página) vs queda abrupta de transporte.
+    explicit_bye: bool,
+    /// Identificador monotônico estável usado pelo planejador Dual-Tier (imune a remoção de outros convidados).
+    tier_id: u32,
 }
+
+static NEXT_TIER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 impl Guest {
     fn new(j: Joiner) -> Self {
-        Guest { link: j.link, hello: j.hello, perms: j.perms, name: j.name, id: j.id, input: None, pads: Default::default(), refused: [PAD_OK; PADS], heard: Instant::now(), gone: false, clip_in: Default::default(), rich: Default::default(), loss: 0 }
+        let tier_id = NEXT_TIER_ID.fetch_add(1, Ordering::Relaxed);
+        Guest { link: j.link, hello: j.hello, perms: j.perms, name: j.name, id: j.id, input: None, pads: Default::default(), refused: [PAD_OK; PADS], heard: Instant::now(), gone: false, clip_in: Default::default(), rich: Default::default(), loss: 0, explicit_bye: false, tier_id }
     }
 
     fn send(&self, m: &Msg, out: &mut Vec<u8>) {
@@ -156,16 +163,25 @@ struct Room {
     gpu: GpuMax,
     /// O PyroWave não abriu nesta sala: fica o automático até ela acabar (senão recomeçaria sem fim).
     wave_failed: bool,
+    /// Controles virtuais mantidos por até 8 s durante reconexão rápida de sessão (não desplugam ViGEm).
+    suspended: HashMap<String, ([Option<Slot>; PADS], Instant)>,
 }
 
 impl Room {
     fn pads(&self) -> usize {
-        self.guests.iter().map(|g| g.pads.iter().flatten().count()).sum()
+        let live: usize = self.guests.iter().map(|g| g.pads.iter().flatten().count()).sum();
+        let susp: usize = self.suspended.values().map(|(p, _)| p.iter().flatten().count()).sum();
+        live + susp
     }
 
-    /// Vagas do XInput dos controles virtuais daqui.
+    /// Vagas do XInput dos controles virtuais daqui (ativos e suspensos na janela de reconexão).
     fn virtual_slots(&self) -> u8 {
-        self.guests.iter().flat_map(|g| g.pads.iter().flatten()).filter_map(|s| s.dev.slot()).fold(0, |m, s| m | 1 << s)
+        self.guests
+            .iter()
+            .flat_map(|g| g.pads.iter().flatten())
+            .chain(self.suspended.values().flat_map(|(p, _)| p.iter().flatten()))
+            .filter_map(|s| s.dev.slot())
+            .fold(0, |m, s| m | 1 << s)
     }
 
     fn bridge(&mut self) -> std::result::Result<&Bridge, String> {
@@ -490,6 +506,11 @@ pub struct Present {
 }
 
 pub fn room() -> Vec<Present> {
+    if let Some(s) = super::ipc::global().and_then(|shm| shm.read_room()) {
+        if !s.is_empty() || !super::service_dir().join("servico.tsv").exists() {
+            return parse_room(&s);
+        }
+    }
     parse_room(&std::fs::read_to_string(room_path()).unwrap_or_default())
 }
 
@@ -512,36 +533,54 @@ pub fn commands_path() -> std::path::PathBuf {
     super::dir().join("comandos.txt")
 }
 
-/// A página pede: o host lê o arquivo em até um segundo.
+/// A página pede: empurra no anel lock-free de memória compartilhada (wakeup instantâneo) e
+/// grava no arquivo somente quando o serviço cross-session está ativo ou sem SHM.
 #[cfg_attr(not(feature = "stream"), allow(dead_code))]
 pub fn ask_room(line: &str) -> std::io::Result<()> {
     use std::io::Write;
+    let pushed = super::ipc::global().is_some_and(|s| s.push_command(line));
+    if pushed && !super::service_dir().join("servico.tsv").exists() {
+        return Ok(());
+    }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(commands_path())?;
     writeln!(f, "{line}")
 }
 
-/// Lê e apaga os pedidos (renomeia antes, para não perder um que chegue no meio).
+/// Lê comandos do anel de memória compartilhada (zero disco) e do arquivo legado se presente.
 fn take_commands() -> Vec<(String, String, Option<u8>)> {
+    let mut out = Vec::new();
+    let parse_line = |l: &str| {
+        let mut w = l.split_whitespace();
+        let (cmd, key) = (w.next()?, w.next()?);
+        Some((cmd.to_string(), key.to_string(), w.next().and_then(|p| p.parse().ok())))
+    };
+    if let Some(shm) = super::ipc::global() {
+        for l in shm.pop_commands() {
+            if let Some(parsed) = parse_line(&l) {
+                out.push(parsed);
+            }
+        }
+    }
     let path = commands_path();
-    if !path.exists() {
-        return Vec::new();
+    if path.exists() {
+        let read = path.with_extension("lendo");
+        if std::fs::rename(&path, &read).is_ok() {
+            let s = std::fs::read_to_string(&read).unwrap_or_default();
+            let _ = std::fs::remove_file(&read);
+            out.extend(s.lines().filter_map(parse_line));
+        }
     }
-    let read = path.with_extension("lendo");
-    if std::fs::rename(&path, &read).is_err() {
-        return Vec::new();
-    }
-    let s = std::fs::read_to_string(&read).unwrap_or_default();
-    let _ = std::fs::remove_file(&read);
-    s.lines()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            let (cmd, key) = (w.next()?, w.next()?);
-            Some((cmd.to_string(), key.to_string(), w.next().and_then(|p| p.parse().ok())))
-        })
-        .collect()
+    out
 }
 
 fn write_room(names: &str) {
+    if let Some(shm) = super::ipc::global() {
+        if names.is_empty() {
+            shm.clear_host();
+        } else {
+            shm.write_room(names);
+        }
+    }
     let _ = std::fs::write(room_path(), names);
     if names.is_empty() {
         let _ = std::fs::write(pads_path(), "");
@@ -571,7 +610,11 @@ fn format_pads(room: &Room) -> String {
 }
 
 fn write_pads(room: &Room) {
-    let _ = std::fs::write(pads_path(), format_pads(room));
+    let text = format_pads(room);
+    if let Some(shm) = super::ipc::global() {
+        shm.write_pads(&text);
+    }
+    let _ = std::fs::write(pads_path(), text);
     invalidate_share_pad_masks();
 }
 
@@ -615,6 +658,9 @@ struct PadPlugGuard(Option<std::path::PathBuf>);
 
 impl Drop for PadPlugGuard {
     fn drop(&mut self) {
+        if let Some(shm) = super::ipc::global() {
+            shm.set_plugging(false);
+        }
         if let Some(p) = self.0.take() {
             let _ = std::fs::remove_file(p);
             invalidate_share_pad_masks();
@@ -673,6 +719,18 @@ pub fn invalidate_share_pad_masks() {
 /// com invalidação imediata quando `sala.txt`, `controles.txt` ou `plugando.txt` mudam:
 /// `(share_slots, share_no_kbm, plugging)`.
 pub fn share_pad_masks() -> (u8, u8, bool) {
+    if !super::service_dir().join("servico.tsv").exists() {
+        if let Some(shm) = super::ipc::global() {
+            if let Some(room_txt) = shm.read_room() {
+                if room_txt.trim().is_empty() {
+                    return (0, 0, false);
+                }
+                let pads_txt = shm.read_pads().unwrap_or_default();
+                let (slots, no_kbm) = parse_pad_masks(&pads_txt);
+                return (slots, no_kbm, shm.is_plugging());
+            }
+        }
+    }
     let (u, s) = (super::user_dir(), super::service_dir());
     let stamp = mask_stamp(u.as_path(), s.as_path());
     {
@@ -767,12 +825,53 @@ pub(super) fn serve(d: &D3d, first: Joiner, joins: Option<&mpsc::Receiver<Joiner
     hdr_off.sync_flags(first.hello.flags & SEES_HDR == 0, room_opts().hdr_off);
     let h = &first.hello;
     let _virtual = crate::sys::vdd::Virtual::for_monitor(room_opts().monitor, h.w, h.h, h.hz, h.flags & SEES_HDR != 0);
-    let mut room = Room { guests: vec![Guest::new(first)], bridge: None, bridge_err: None, anti_cheat: false, checked: Instant::now() - Duration::from_secs(10), no_game: false, game_checked: Instant::now() - Duration::from_secs(10), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax::new() };
+    let mut room = Room { guests: vec![Guest::new(first)], bridge: None, bridge_err: None, anti_cheat: false, checked: Instant::now() - Duration::from_secs(10), no_game: false, game_checked: Instant::now() - Duration::from_secs(10), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax::new(), suspended: HashMap::new() };
     let g = &room.guests[0];
     eprintln!("chegou «{}»: tela {}x{} a {} Hz, {} ({})", g.name, g.hello.w, g.hello.h, g.hello.hz, perms_text(g.perms), g.link.route());
     loop {
         match unsafe { session(d, &mut room, joins, &mut hdr_off) } {
             Ok(End::Gone) => {
+                // Reconexão rápida para sessão de 1 convidado: mantém controles virtuais ViGEm vivos
+                // por até 8 s esperando o convidado voltar pelo canal `joins` antes de encerrar a sala.
+                if !room.suspended.is_empty() {
+                    if let Some(rx) = joins {
+                        let mut reconnected = false;
+                        loop {
+                            room.suspended.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(8));
+                            let Some(rem) = room
+                                .suspended
+                                .values()
+                                .map(|(_, at)| Duration::from_secs(8).saturating_sub(at.elapsed()))
+                                .max()
+                            else {
+                                break;
+                            };
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match rx.recv_timeout(rem.min(Duration::from_millis(250))) {
+                                Ok(j) => {
+                                    let mut g = Guest::new(j);
+                                    if let Some((saved_pads, at)) = room.suspended.remove(g.key()) {
+                                        if at.elapsed() < Duration::from_secs(8) {
+                                            g.pads = saved_pads;
+                                            eprintln!("«{}» reconectou em {:.0} ms; controles virtuais mantidos sem desplugar", g.name, at.elapsed().as_millis());
+                                        }
+                                    }
+                                    room.guests.push(g);
+                                    reconnected = true;
+                                    break;
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        if reconnected {
+                            continue;
+                        }
+                    }
+                    room.suspended.clear();
+                }
                 write_room("");
                 let _ = std::fs::write(pads_path(), "");
                 let _ = std::fs::remove_file(pad_plug_path());
@@ -917,6 +1016,10 @@ fn sound_from(opts: &Opts, viewer_here: Option<u32>, keep: Option<u32>) -> (Soun
     )
 }
 
+/// Ativo enquanto a voz do convidado está sendo reproduzida direto na saída padrão do host
+/// (sem VB-CABLE): faz `sound_from_with` excluir o próprio processo Prisma do loopback WASAPI.
+static DIRECT_VOICE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 #[allow(clippy::too_many_arguments)]
 fn sound_from_with(
     opts: &Opts,
@@ -949,6 +1052,10 @@ fn sound_from_with(
     if let Some(pid) = viewer_here {
         return (SoundFrom::Without(pid, def_out.to_string()), format!("sem a janela que assiste neste PC{note}"));
     }
+    // Voz direta do convidado sem VB-CABLE: exclui o próprio processo Prisma para zero eco.
+    if DIRECT_VOICE_ACTIVE.load(Ordering::Acquire) {
+        return (SoundFrom::Without(std::process::id(), def_out.to_string()), format!("sem eco da voz do convidado (sem VB-CABLE){note}"));
+    }
     if opts.no_calls {
         if let Some((pid, name)) = call_exclude(keep) {
             return (SoundFrom::Without(pid, def_out.to_string()), format!("sem {name} (programa de chamada){note}"));
@@ -957,13 +1064,16 @@ fn sound_from_with(
     (SoundFrom::All(def_out.to_string()), format!("o PC todo{note}"))
 }
 
-/// Som do PC em blocos de 5 ms, para quem tem a permissão de som. A origem segue as opções e os
-/// programas abertos durante a transmissão: outra linha decide a cada segundo, e esta só troca a
-/// captura quando a decisão muda (procurar processos e sessões de som atrasaria os blocos).
-/// Quem tem `true` ao lado recebe o som em Opus.
-pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: Option<u32>, stop: Arc<AtomicBool>) {
-    // A origem do som, e a entrada que vai junto ((chave que inclui a entrada padrão, id/padrao)).
-    type Choice = (SoundFrom, String, (String, String));
+/// Destino de áudio de um convidado: link, usa Opus, aceita Surround 5.1/7.1.
+pub(super) struct AudioTarget {
+    pub link: Arc<dyn Link>,
+    pub opus: bool,
+    pub surround: bool,
+}
+
+/// Áudio estéreo + surround 5.1/7.1 Opus multistream (quando host e convidado têm saída multicanal).
+pub(super) fn audio_multi(links: Arc<Mutex<Vec<AudioTarget>>>, viewer_here: Option<u32>, stop: Arc<AtomicBool>) {
+    type Choice = (SoundFrom, String, (String, String), bool);
     let choice: Arc<Mutex<Option<Choice>>> = Arc::new(Mutex::new(None));
     let chooser = {
         let (choice, stop) = (choice.clone(), stop.clone());
@@ -984,7 +1094,7 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
                 } else {
                     opts.sound_in.clone()
                 };
-                *choice.lock().unwrap() = Some((from, text, (mic_key, opts.sound_in)));
+                *choice.lock().unwrap() = Some((from, text, (mic_key, opts.sound_in), opts.surround));
                 for _ in 0..10 {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -997,12 +1107,18 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut src: Option<sound::Source> = None;
+        let mut multi_src: Option<super::audio_dsp::MultiSource> = None;
+        let mut multi_enc: Option<super::opus::SurroundEncoder> = None;
+        let mut multi_ch: u8 = 2;
         let mut from: Option<SoundFrom> = None;
+        let mut want_surround = false;
         let mut last_src_err = String::new();
         let mut mic: Option<sound::Source> = None;
         let mut mic_from: Option<String> = None;
         let mut last_mic_err = String::new();
         let (mut a, mut m) = (Vec::<f32>::new(), Vec::<f32>::new());
+        let mut multi_raw: Vec<f32> = Vec::new();
+        let mut multi_samples: Vec<i16> = Vec::new();
         let mut pcm: Vec<f32> = Vec::new();
         let mut block = Vec::with_capacity(AUDIO_BLOCK * 4);
         let mut samples = Vec::with_capacity(AUDIO_BLOCK * 2);
@@ -1011,30 +1127,64 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
         let mut seq = 0u32;
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(2));
-            if let Some((want, text, (mic_key, want_mic))) = choice.lock().unwrap().take() {
-                if from.as_ref() != Some(&want) {
+            if let Some((want, text, (mic_key, want_mic), surr_opt)) = choice.lock().unwrap().take() {
+                let any_surr_guest = links.lock().unwrap().iter().any(|l| l.surround);
+                let target_surr_ch = if surr_opt && any_surr_guest {
+                    match &want {
+                        SoundFrom::All(id) | SoundFrom::Device(id) => super::audio_dsp::endpoint_channels(id),
+                        _ => 2,
+                    }
+                } else {
+                    2
+                };
+                let use_surr = target_surr_ch >= 6;
+                if from.as_ref() != Some(&want) || want_surround != use_surr || (use_surr && multi_ch != target_surr_ch) {
                     if let Some(s) = src.take() {
                         let _ = s.client.Stop();
                     }
+                    if let Some(ms) = multi_src.take() {
+                        let _ = ms.client.Stop();
+                    }
+                    multi_enc = None;
                     a.clear();
-                    let s = match &want {
-                        SoundFrom::Only(pid, _) => sound::open_process_mode(*pid, false),
-                        SoundFrom::Without(pid, _) => sound::open_process_mode(*pid, true),
-                        SoundFrom::All(id) | SoundFrom::Device(id) => sound::open_on(id, eRender, true),
-                    };
-                    match s {
-                        Ok(s) => {
-                            last_src_err.clear();
-                            eprintln!("som: {text}");
-                            from = Some(want);
-                            src = Some(s);
+                    multi_raw.clear();
+                    want_surround = use_surr;
+                    multi_ch = if use_surr { target_surr_ch } else { 2 };
+
+                    let mut opened_multi = false;
+                    if use_surr {
+                        if let SoundFrom::All(id) | SoundFrom::Device(id) = &want {
+                            if let Ok(ms) = super::audio_dsp::MultiSource::open_loopback(id, target_surr_ch) {
+                                if let Some(me) = super::opus::SurroundEncoder::new(target_surr_ch) {
+                                    eprintln!("som: {text} (surround {}.1 Opus)", target_surr_ch - 1);
+                                    from = Some(want.clone());
+                                    multi_src = Some(ms);
+                                    multi_enc = Some(me);
+                                    opened_multi = true;
+                                }
+                            }
                         }
-                        Err(e) => {
-                            from = None;
-                            let err = format!("sem som ({text}): {e:?}");
-                            if err != last_src_err {
-                                eprintln!("{err}");
-                                last_src_err = err;
+                    }
+                    if !opened_multi {
+                        let s = match &want {
+                            SoundFrom::Only(pid, _) => sound::open_process_mode(*pid, false),
+                            SoundFrom::Without(pid, _) => sound::open_process_mode(*pid, true),
+                            SoundFrom::All(id) | SoundFrom::Device(id) => sound::open_on(id, eRender, true),
+                        };
+                        match s {
+                            Ok(s) => {
+                                last_src_err.clear();
+                                eprintln!("som: {text}");
+                                from = Some(want);
+                                src = Some(s);
+                            }
+                            Err(e) => {
+                                from = None;
+                                let err = format!("sem som ({text}): {e:?}");
+                                if err != last_src_err {
+                                    eprintln!("{err}");
+                                    last_src_err = err;
+                                }
                             }
                         }
                     }
@@ -1072,6 +1222,84 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
                     }
                 }
             }
+            // Caminho multicanal 5.1/7.1: manda OpusMulti para quem aceita e downmix estéreo para os demais.
+            if let Some(ms) = &multi_src {
+                if let Some(s) = &mic {
+                    if !sound::read(s, &mut m) {
+                        let _ = s.client.Stop();
+                        mic = None;
+                        mic_from = None;
+                        m.clear();
+                    }
+                }
+                if !ms.read(&mut multi_raw) {
+                    let _ = ms.client.Stop();
+                    multi_src = None;
+                    multi_enc = None;
+                    from = None;
+                    multi_raw.clear();
+                } else {
+                    let ch = ms.channels as usize;
+                    let block_samps = AUDIO_BLOCK * ch;
+                    while multi_raw.len() >= block_samps {
+                        multi_samples.clear();
+                        samples.clear();
+                        let mix_mic = m.len() >= AUDIO_BLOCK * 2;
+                        for (fi, f) in multi_raw[..block_samps].chunks_exact(ch).enumerate() {
+                            let (ml, mr) = if mix_mic { (m[fi * 2], m[fi * 2 + 1]) } else { (0.0, 0.0) };
+                            for (ci, &v) in f.iter().enumerate() {
+                                let mv = match ci {
+                                    0 => (v + ml).clamp(-1.0, 1.0),
+                                    1 => (v + mr).clamp(-1.0, 1.0),
+                                    _ => v.clamp(-1.0, 1.0),
+                                };
+                                multi_samples.push((mv * 32767.0) as i16);
+                            }
+                            // Downmix ITU-R BS.775 (5.1 e 7.1 com canais laterais SL/SR) para convidados estéreo.
+                            let c = f.get(2).copied().unwrap_or(0.0) * 0.707;
+                            let rl = f.get(4).copied().unwrap_or(0.0) * 0.707;
+                            let rr = f.get(5).copied().unwrap_or(0.0) * 0.707;
+                            let sl = f.get(6).copied().unwrap_or(0.0) * 0.707;
+                            let sr = f.get(7).copied().unwrap_or(0.0) * 0.707;
+                            let l = (f[0] + ml + c + rl + sl).clamp(-1.0, 1.0);
+                            let r = (f[1] + mr + c + rr + sr).clamp(-1.0, 1.0);
+                            samples.push((l * 32767.0) as i16);
+                            samples.push((r * 32767.0) as i16);
+                        }
+                        multi_raw.drain(..block_samps);
+                        if mix_mic {
+                            m.drain(..AUDIO_BLOCK * 2);
+                        }
+                        let ls = links.lock().unwrap();
+                        let surr_coded = if ls.iter().any(|l| l.surround) {
+                            multi_enc.as_mut().and_then(|me| me.encode(&multi_samples))
+                        } else {
+                            None
+                        };
+                        if let Some(c) = &surr_coded {
+                            write(&mut out, &Msg::OpusMulti { seq, pts: now(), channels: ms.channels, data: c });
+                            ls.iter().filter(|l| l.surround).for_each(|l| l.link.send(&out));
+                        }
+                        let need_stereo_opus = ls.iter().any(|l| !l.surround && l.opus);
+                        let stereo_coded = if need_stereo_opus { enc.encode(&samples) } else { None };
+                        if let Some(c) = &stereo_coded {
+                            write(&mut out, &Msg::Opus { seq, pts: now(), data: c });
+                            ls.iter().filter(|l| !l.surround && l.opus).for_each(|l| l.link.send(&out));
+                        }
+                        if ls.iter().any(|l| (!l.surround && (!l.opus || stereo_coded.is_none())) || (l.surround && surr_coded.is_none())) {
+                            block.clear();
+                            samples.iter().for_each(|v| block.extend_from_slice(&v.to_le_bytes()));
+                            write(&mut out, &Msg::Audio { seq, pts: now(), data: &block });
+                            ls.iter()
+                                .filter(|l| (!l.surround && (!l.opus || stereo_coded.is_none())) || (l.surround && surr_coded.is_none()))
+                                .for_each(|l| l.link.send(&out));
+                        }
+                        drop(ls);
+                        seq = seq.wrapping_add(1);
+                    }
+                }
+                continue;
+            }
             if let Some(s) = &src {
                 if !sound::read(s, &mut a) {
                     let _ = s.client.Stop();
@@ -1096,17 +1324,16 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
                 samples.clear();
                 samples.extend(pcm.drain(..AUDIO_BLOCK * 2).map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16));
                 let ls = links.lock().unwrap();
-                // Sem Opus (o codificador não abriu), todo mundo recebe PCM.
-                let coded = if ls.iter().any(|l| l.1) { enc.encode(&samples) } else { None };
+                let coded = if ls.iter().any(|l| l.opus) { enc.encode(&samples) } else { None };
                 if let Some(c) = &coded {
                     write(&mut out, &Msg::Opus { seq, pts: now(), data: c });
-                    ls.iter().filter(|l| l.1).for_each(|l| l.0.send(&out));
+                    ls.iter().filter(|l| l.opus).for_each(|l| l.link.send(&out));
                 }
-                if ls.iter().any(|l| !l.1 || coded.is_none()) {
+                if ls.iter().any(|l| !l.opus || coded.is_none()) {
                     block.clear();
                     samples.iter().for_each(|v| block.extend_from_slice(&v.to_le_bytes()));
                     write(&mut out, &Msg::Audio { seq, pts: now(), data: &block });
-                    ls.iter().filter(|l| !l.1 || coded.is_none()).for_each(|l| l.0.send(&out));
+                    ls.iter().filter(|l| !l.opus || coded.is_none()).for_each(|l| l.link.send(&out));
                 }
                 drop(ls);
                 seq = seq.wrapping_add(1);
@@ -1115,12 +1342,46 @@ pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: 
         if let Some(s) = src {
             let _ = s.client.Stop();
         }
+        if let Some(ms) = multi_src {
+            let _ = ms.client.Stop();
+        }
         if let Some(s) = mic.take() {
             let _ = s.client.Stop();
         }
         m.clear();
     }
     if let Ok(t) = chooser {
+        let _ = t.join();
+    }
+}
+
+/// Compatibilidade com `ear.rs` (Só o som).
+#[cfg(feature = "stream")]
+pub(super) fn audio(links: Arc<Mutex<Vec<(Arc<dyn Link>, bool)>>>, viewer_here: Option<u32>, stop: Arc<AtomicBool>) {
+    let wrapped: Arc<Mutex<Vec<AudioTarget>>> = Arc::new(Mutex::new(
+        links
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(link, opus)| AudioTarget { link: link.clone(), opus: *opus, surround: false })
+            .collect(),
+    ));
+    let w2 = wrapped.clone();
+    let stop2 = stop.clone();
+    let syncer = std::thread::Builder::new().name("compartilhar-som-sync".into()).spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            let cur: Vec<AudioTarget> = links
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(link, opus)| AudioTarget { link: link.clone(), opus: *opus, surround: false })
+                .collect();
+            *w2.lock().unwrap() = cur;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    audio_multi(wrapped, viewer_here, stop);
+    if let Ok(t) = syncer {
         let _ = t.join();
     }
 }
@@ -1659,6 +1920,9 @@ fn pad_msg(room: &mut Room, m: PadMsg, out: &mut Vec<u8>) -> bool {
         return refuse(room, PAD_FULL, out);
     }
     let _plug_guard = if cfg!(not(test)) {
+        if let Some(shm) = super::ipc::global() {
+            shm.set_plugging(true);
+        }
         let p = pad_plug_path();
         let _ = std::fs::write(&p, "1");
         invalidate_share_pad_masks();
@@ -1794,6 +2058,12 @@ fn pads_tick_with(room: &mut Room, game_only: bool, game_fn: impl FnOnce() -> bo
             }
         }
     }
+    // Expira controles virtuais suspensos de convidados que não reconectaram em 8 s.
+    let before_susp = room.suspended.len();
+    room.suspended.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(8));
+    if room.suspended.len() != before_susp {
+        dirty = true;
+    }
     if dirty || (repeat_info && room.pads() > 0) {
         write_pads(room);
     }
@@ -1856,13 +2126,6 @@ fn fits(hello: &Hello, codec: VideoCodec, vf: VideoFmt) -> bool {
     hello.codecs & codec_bit(codec) != 0 && (!vf.hdr10 || hello.flags & SEES_HDR != 0)
 }
 
-/// Um quadro pronto para a rede, já em pedaços que cabem num pacote.
-struct Ready {
-    key: bool,
-    pts: i64,
-    chunks: super::wave::Chunks,
-}
-
 /// O codificador da sessão: o NVENC (depois da conversão para NV12, P010 ou AYUV) ou o PyroWave,
 /// que lê a captura direto e faz cada quadro sozinho, sem quadro-chave.
 enum Coder {
@@ -1891,11 +2154,25 @@ impl Coder {
         }
     }
 
-    /// Troca a taxa (só o NVENC e o Media Foundation; o PyroWave segue a dele).
+    /// Troca a taxa em tempo real (NVENC, AMF, Media Foundation e PyroWave dinâmico).
     fn set_bitrate(&mut self, bits: u32) -> bool {
         match self {
             Coder::Nv { enc, .. } => enc.set_bitrate(bits),
-            Coder::Wave { .. } => false,
+            Coder::Wave { enc, .. } => enc.set_bitrate(bits as u64),
+        }
+    }
+
+    /// Atualiza o foco ROI (cursor/mira/HUD) no NVENC ou AMF.
+    fn set_roi(&mut self, focus: Option<RoiFocus>) {
+        if let Coder::Nv { enc, .. } = self {
+            enc.set_roi(focus);
+        }
+    }
+
+    /// Recicla buffers de bitstream para evitar alocações de heap por quadro.
+    fn recycle_buf(&mut self, buf: Vec<u8>) {
+        if let Coder::Nv { enc, .. } = self {
+            enc.recycle_buf(buf);
         }
     }
 
@@ -1906,43 +2183,132 @@ impl Coder {
         }
     }
 
-    /// Codifica o quadro que está na textura do meio. O PyroWave devolve o quadro na hora, já em
-    /// pacotes de até `space` bytes; o NVENC devolve depois, por [`Coder::pump`]. Quando a imagem não
-    /// mudou (`!fresh`) e o codificador é síncrono na textura de entrada, reaproveita a última textura.
-    unsafe fn feed(&mut self, ctx: &ID3D11DeviceContext, pts: i64, fresh: bool, space: usize, out: &mut Vec<Ready>) -> Result<()> {
-        match self {
-            Coder::Nv { enc, conv, scale, last_tex } => {
-                if !fresh && enc.sync_input() {
-                    if let Some(t) = last_tex {
-                        return enc.feed(t, pts);
-                    }
+    /// Alimenta o codificador padrão (`Coder::Nv`) com o quadro que está na textura do meio.
+    /// Quando a imagem não mudou (`!fresh`) e o codificador é síncrono na textura de entrada,
+    /// reaproveita a última textura convertida.
+    unsafe fn feed_nv(&mut self, ctx: &ID3D11DeviceContext, pts: i64, fresh: bool) -> Result<()> {
+        if let Coder::Nv { enc, conv, scale, last_tex } = self {
+            if !fresh && enc.sync_input() {
+                if let Some(t) = last_tex {
+                    return enc.feed(t, pts);
                 }
-                if let Some(ds) = scale {
-                    ds.draw(ctx);
-                }
-                let t = conv.convert(ctx)?;
-                *last_tex = enc.sync_input().then(|| t.clone());
-                enc.feed(&t, pts)
             }
-            Coder::Wave { enc, scale, scaled } => {
-                if let Some(ds) = scale {
-                    if fresh || !*scaled {
-                        ds.draw(ctx);
-                        *scaled = true;
-                    }
+            if let Some(ds) = scale {
+                ds.draw(ctx);
+            }
+            let t = conv.convert(ctx)?;
+            *last_tex = enc.sync_input().then(|| t.clone());
+            return enc.feed(&t, pts);
+        }
+        Ok(())
+    }
+
+    /// Caminho zero-alloc do PyroWave: escreve diretamente no `PacketSlab` reciclado.
+    unsafe fn feed_wave_slab(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        pts: i64,
+        fresh: bool,
+        space: usize,
+        frame_id: u32,
+        slab: &mut super::fec::PacketSlab,
+    ) -> Result<Option<usize>> {
+        if let Coder::Wave { enc, scale, scaled } = self {
+            if let Some(ds) = scale {
+                if fresh || !*scaled {
+                    ds.draw(ctx);
+                    *scaled = true;
                 }
-                out.push(Ready { key: false, pts, chunks: enc.encode(ctx, space)? });
-                Ok(())
+            }
+            let crit = enc.encode_into_slab(ctx, space, frame_id, pts, slab)?;
+            Ok(Some(crit))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn pump_pkts(&mut self, pkts: &mut Vec<Pkt>) -> Result<()> {
+        if let Coder::Nv { enc, .. } = self {
+            enc.pump(pkts)?;
+        }
+        Ok(())
+    }
+}
+
+/// Codificador secundário leve para isolamento Dual-Tier Co-op (metade da resolução, 1/2 taxa de quadros):
+/// impede que um convidado lento/relay puxe a sala inteira para baixo em codecs padrão (H.264/HEVC/AV1).
+struct SecondaryTier {
+    enc: LiveEncoder,
+    conv: Prep,
+    scale: Downscale,
+    w: u32,
+    h: u32,
+    fps: u32,
+    codec: Codec,
+    hdr10: bool,
+    bitrate: u32,
+    pkts: Vec<Pkt>,
+}
+
+impl SecondaryTier {
+    unsafe fn open(d: &D3d, mid: &ID3D11Texture2D, src_w: u32, src_h: u32, out_w: u32, out_h: u32, fps: u32, codec: Codec, bitrate: u32, fmt: DXGI_FORMAT, hdr10: bool) -> Option<Self> {
+        let sw = even((out_w / 2).max(640));
+        let sh = even((out_h / 2).max(360));
+        let sfps = (fps / 2).max(15);
+        let scale = Downscale::new(&d.dev, mid, src_w, src_h, sw, sh, fmt).ok()?;
+        let conv_out = if hdr10 { ConvOut::P010 } else { ConvOut::Nv12 };
+        let vf = if hdr10 { VideoFmt { hdr10: true, ..Default::default() } } else { VideoFmt::default() };
+        let conv = Prep::new(&d.dev, &d.ctx, scale.output(), sw, sh, sw, sh, sfps, conv_out).ok()?;
+        let enc = LiveEncoder::open(&d.dev, codec, sw, sh, sfps, bitrate.max(1_000_000), vf).ok()?;
+        eprintln!("co-op dual-tier: camada secundária aberta ({sw}x{sh} a {sfps} FPS{}, {:.1} Mbit/s)", if hdr10 { ", HDR10" } else { "" }, bitrate as f64 / 1e6);
+        Some(Self { enc, conv, scale, w: sw, h: sh, fps: sfps, codec, hdr10, bitrate, pkts: Vec::new() })
+    }
+
+    unsafe fn set_bitrate(&mut self, bits: u32) {
+        let bits = bits.max(1_000_000);
+        if bits.abs_diff(self.bitrate) > self.bitrate / 10 {
+            if self.enc.set_bitrate(bits) {
+                self.bitrate = bits;
             }
         }
     }
 
-    fn pump(&mut self, space: usize, pkts: &mut Vec<Pkt>, out: &mut Vec<Ready>) -> Result<()> {
-        if let Coder::Nv { enc, .. } = self {
-            enc.pump(pkts)?;
-            out.extend(pkts.drain(..).map(|p| Ready { key: p.key, pts: p.pts, chunks: super::wave::Chunks::plain(&p.data, space) }));
+    unsafe fn encode_and_send(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        pts: i64,
+        space: usize,
+        frame_id: &mut u32,
+        fec_arena: &mut super::fec::TxArena,
+        pacer: &super::pace::Pacer,
+        guests: &[&Guest],
+        gap: Duration,
+    ) {
+        if guests.is_empty() {
+            return;
         }
-        Ok(())
+        self.scale.draw(ctx);
+        let Ok(tex) = self.conv.convert(ctx) else { return };
+        if self.enc.feed(&tex, pts).is_err() {
+            return;
+        }
+        let _ = self.enc.pump(&mut self.pkts);
+        let loss = guests.iter().filter(|g| g.wants_fec()).map(|g| g.loss).max().unwrap_or(0);
+        let fec_pct = if guests.iter().any(|g| g.wants_fec()) { super::fec::percent(loss) } else { 0 };
+        for p in self.pkts.drain(..) {
+            let mut slab = pacer.take_slab();
+            let fid = *frame_id;
+            let parity_from = fec_arena.pack_frame_into(&mut slab, &p.data, space, fid, p.pts, p.key, fec_pct);
+            self.enc.recycle_buf(p.data);
+            if parity_from > 0 {
+                let dests: Vec<super::pace::Dest> = guests
+                    .iter()
+                    .map(|g| super::pace::Dest { link: g.link.clone(), fec: g.wants_fec(), max_data_pkts: usize::MAX })
+                    .collect();
+                pacer.frame_slab(dests, slab, parity_from, gap);
+                *frame_id = frame_id.wrapping_add(1);
+            }
+        }
     }
 }
 
@@ -2052,6 +2418,7 @@ pub fn chosen_window(w: (u64, u32)) -> Option<HWND> {
 }
 
 /// Uma janela que dá para compartilhar: hwnd, processo e título.
+#[cfg_attr(not(feature = "stream"), allow(dead_code))]
 pub struct Shareable {
     pub hwnd: u64,
     pub pid: u32,
@@ -2066,6 +2433,7 @@ fn shareable(exe: Option<&str>, own_exe: &str) -> bool {
 
 /// As janelas abertas que dá para compartilhar, de cima para baixo: visíveis, com título, sem as
 /// de ferramenta, as escondidas e as do Prisma (o filtro de `top_windows`, mais este).
+#[cfg_attr(not(feature = "stream"), allow(dead_code))]
 pub fn share_windows() -> Vec<Shareable> {
     let own = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     crate::sys::procs::top_windows()
@@ -2201,7 +2569,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             match super::wave::WaveEncoder::new(d, in_w, in_h, out_w, out_h, fps, bits, vf) {
                 Ok(w) => {
                     eprintln!("vídeo: {}x{} a {} quadros/s, PyroWave {}, {:.0} Mbit/s ({})", out_w, out_h, fps, super::wave::fmt_name(vf), bits as f64 / 1e6, w.name());
-                    wave = Some(w);
+                    wave = Some((w, bits));
                 }
                 Err(e) => {
                     eprintln!("{}; fica o automático", e.message());
@@ -2248,7 +2616,8 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     // A textura do meio recebe a captura: a do PyroWave é compartilhada com o Vulkan dele.
     // HDR10 sai em PQ de 10 bits; senão a tela em HDR vira SDR antes de codificar.
     let (mut enc, mid, codec, vf) = match (wave, made) {
-        (Some(w), _) => {
+        (Some((w, wave_bits)), _) => {
+            top_bits = wave_bits.min(u32::MAX as u64) as u32;
             let vf = w.vf;
             if downscale {
                 let fmt = if vf.hdr10 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM };
@@ -2315,7 +2684,10 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                 let cd = device(Some(a))?;
                 let cm = bgra_texture(&cd.dev, src_w, src_h, fmt)?;
                 let cc = super::screen::CrossCopy::new(&cd, d, fmt, src_w, src_h)?;
-                eprintln!("captura: a tela é de outra placa; a imagem passa pela memória do PC");
+                eprintln!(
+                    "captura: a tela é de outra placa; {}",
+                    if cc.is_zero_copy() { "compartilhamento DXGI direto entre GPUs (zero-copy)" } else { "staging ping-pong assíncrono entre GPUs" }
+                );
                 cross = Some((cd, cm, cc));
             }
             let x = match &cross {
@@ -2344,20 +2716,31 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     let mut first_size: Option<(u32, u32)> = None;
 
     // Som para quem tem a permissão. Mesmo PC: tira o som da janela que assiste.
-    // Fora da rede local, quem decodifica Opus recebe o som em Opus.
-    let hearing = |guests: &[Guest]| -> Vec<(Arc<dyn Link>, bool)> {
-        guests.iter().filter(|g| g.perms & SOUND != 0).map(|g| (g.link.clone(), g.hello.flags & OPUS_OK != 0 && !g.link.near())).collect()
+    // Fora da rede local, quem decodifica Opus recebe o som em Opus (e 5.1/7.1 se SURROUND_OK).
+    let hearing = |guests: &[Guest]| -> Vec<AudioTarget> {
+        guests
+            .iter()
+            .filter(|g| g.perms & SOUND != 0)
+            .map(|g| AudioTarget {
+                link: g.link.clone(),
+                opus: g.hello.flags & OPUS_OK != 0 && !g.link.near(),
+                surround: g.hello.flags & SURROUND_OK != 0,
+            })
+            .collect()
     };
     let audio_links = Arc::new(Mutex::new(hearing(&room.guests)));
     let exclude = room.guests.iter().find(|g| g.link.same_pc() && g.hello.pid != 0).map(|g| g.hello.pid);
     let stop_audio = Arc::new(AtomicBool::new(false));
     let audio_thread = {
         let (l, stop) = (audio_links.clone(), stop_audio.clone());
-        std::thread::Builder::new().name("compartilhar-som".into()).spawn(move || audio(l, exclude, stop)).ok()
+        std::thread::Builder::new().name("compartilhar-som".into()).spawn(move || audio_multi(l, exclude, stop)).ok()
     };
+    // Evento dedicado sincronizado (`WakeHandle`) para socket/input + comandos SHM (sem use-after-close).
+    let io_wake = CreateEventW(None, false, false, None).ok().map(super::link::WakeHandle::new);
     for g in &mut room.guests {
         g.input = (g.perms & (KEYBOARD | MOUSE) != 0).then(|| Injector::new(mon, g.perms).with_window(win));
         g.heard = Instant::now();
+        g.link.attach_wakeup(io_wake.clone());
     }
 
     let mut out = Vec::with_capacity(MTU);
@@ -2370,10 +2753,16 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     }).collect();
     // Quadros enviados há pouco, com a hora de cada um, para invalidar os que se perderam.
     let mut sent: VecDeque<(u32, i64)> = VecDeque::new();
-    // Controle de taxa: um por pessoa (pela chave dela); o codificador segue a pior.
+    // Controle de taxa Kalman GCC + planejador Dual-Tier Co-op.
     let mut rates: HashMap<String, super::rate::Rate> = HashMap::new();
+    let mut coop = super::rate::CoopTierPlanner::new();
+    let mut sec_tier: Option<SecondaryTier> = None;
+    let mut sec_tier_failed = false;
+    let mut guest_tiers: HashMap<String, super::rate::GuestTier> = HashMap::new();
     let mut applied = top_bits;
-    // O CABLE Input do VB-CABLE, aberto no primeiro bloco de microfone (uma tentativa por sessão).
+    let mut sec_applied = (top_bits / 3).max(1_500_000);
+    let mut tel_at = Instant::now();
+    // Voz do convidado: tenta VB-CABLE primeiro; sem ele e com `direct_voice`, toca direto com exclusão de eco.
     let mut cable: Option<Option<super::mic::Cable>> = None;
     let born = Instant::now();
     for g in &room.guests {
@@ -2386,8 +2775,21 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     let mut pending: Option<i64> = None;
     let mut last_was_repeat = false;
     let mut pkts: Vec<Pkt> = Vec::new();
-    let mut ready: Vec<Ready> = Vec::new();
-    let pacer = super::pace::Pacer::new();
+    let slab_pool = super::fec::SlabPool::new(8, 128 * 1024, 128);
+    let pacer = super::pace::Pacer::with_pool(slab_pool);
+    let mut fec_arena = super::fec::TxArena::default();
+    let mut wave_slabs: Vec<(i64, u32, usize, super::fec::PacketSlab)> = Vec::new();
+    // Retângulo do monitor ou janela capturada, para mapear o cursor no mapa de ROI QP.
+    let mut cap_rect: RECT = if let Some(h) = win {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        r
+    } else {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        mi.rcMonitor
+    };
+    let mid_fmt = if vf.hdr10 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM };
     // PyroWave pedido: se o caminho de alguém sair da rede local ou da VPN (ou voltar), o vídeo
     // recomeça com o codec que cabe.
     let wave_asked = codec_opt == "pyrowave" && !room.wave_failed;
@@ -2410,6 +2812,53 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
     eprintln!("ritmo: {}, pedido por quem assiste", pace_name(constant));
     let _ = std::fs::remove_file(commands_path());
     'run: loop {
+        // Expira controles virtuais suspensos que passaram da janela de reconexão de 8 s.
+        if !room.suspended.is_empty() {
+            let before = room.suspended.len();
+            room.suspended.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(8));
+            if room.suspended.len() != before {
+                write_pads(room);
+            }
+        }
+        // Comandos ao vivo da página (SHM `cmd_ev` / fallback arquivo): executam imediatamente no wakeup,
+        // sem esperar o temporizador de 1 s.
+        let mut cmd_pads_dirty = false;
+        for (cmd, key, perms) in take_commands() {
+            let Some(g) = room.guests.iter_mut().find(|g| g.key() == key) else { continue };
+            match (cmd.as_str(), perms) {
+                ("desconectar", _) => {
+                    eprintln!("«{}» desconectado por este PC", g.name);
+                    write(&mut out, &Msg::Bye);
+                    g.link.send(&out);
+                    g.link.send(&out);
+                    g.explicit_bye = true;
+                    g.gone = true;
+                }
+                ("acesso", Some(p)) if p != g.perms => {
+                    let old = g.perms;
+                    eprintln!("«{}» agora: {}", g.name, perms_text(p));
+                    super::notice("Acesso de «{}» mudou na hora", &g.name);
+                    g.perms = p;
+                    if p & PAD == 0 {
+                        cmd_pads_dirty |= unplug_guest_pads(g, PAD_NO_PERMISSION, &mut out);
+                    }
+                    if let Some(inj) = &mut g.input {
+                        inj.release();
+                    }
+                    g.input = (p & (KEYBOARD | MOUSE) != 0).then(|| Injector::new(mon, p).with_window(win));
+                    g.link.send(&infos[p as usize]);
+                    *audio_links.lock().unwrap() = hearing(&room.guests);
+                    room_count = usize::MAX;
+                    if (old ^ p) & (PAD | MOUSE | KEYBOARD) != 0 {
+                        cmd_pads_dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cmd_pads_dirty {
+            write_pads(room);
+        }
         // A lista da sala, para a página: na hora quando alguém entra ou sai, e a cada segundo
         // pelo caminho, que muda (relé, direto) e custa uma consulta à conexão.
         if room.guests.len() != room_count || room_at.elapsed() > Duration::from_secs(1) {
@@ -2419,43 +2868,6 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             if names != room_names {
                 write_room(&names);
                 room_names = names;
-            }
-            // O que a página pediu: desconectar alguém ou mudar o acesso na hora.
-            let mut perms_pads_dirty = false;
-            for (cmd, key, perms) in take_commands() {
-                let Some(g) = room.guests.iter_mut().find(|g| g.key() == key) else { continue };
-                match (cmd.as_str(), perms) {
-                    ("desconectar", _) => {
-                        eprintln!("«{}» desconectado por este PC", g.name);
-                        write(&mut out, &Msg::Bye);
-                        g.link.send(&out);
-                        g.link.send(&out);
-                        g.gone = true;
-                    }
-                    ("acesso", Some(p)) if p != g.perms => {
-                        let old = g.perms;
-                        eprintln!("«{}» agora: {}", g.name, perms_text(p));
-                        super::notice("Acesso de «{}» mudou na hora", &g.name);
-                        g.perms = p;
-                        if p & PAD == 0 {
-                            perms_pads_dirty |= unplug_guest_pads(g, PAD_NO_PERMISSION, &mut out);
-                        }
-                        if let Some(inj) = &mut g.input {
-                            inj.release();
-                        }
-                        g.input = (p & (KEYBOARD | MOUSE) != 0).then(|| Injector::new(mon, p).with_window(win));
-                        g.link.send(&infos[p as usize]);
-                        *audio_links.lock().unwrap() = hearing(&room.guests);
-                        room_count = usize::MAX;
-                        if (old ^ p) & (PAD | MOUSE | KEYBOARD) != 0 {
-                            perms_pads_dirty = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if perms_pads_dirty {
-                write_pads(room);
             }
             // O ritmo segue o que pede quem lidera a sala, sem recomeçar o vídeo.
             if constant != asks_constant(&room.guests) {
@@ -2566,7 +2978,19 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
         let secure = match &cap {
             Cap::Wgc { pool, .. } => {
                 if let Some((_, _, event, _)) = pool {
-                    let _ = WaitForSingleObject(*event, 1);
+                    // Multiplexação de eventos Win32: acorda imediatamente no quadro WGC, datagrama
+                    // de rede/input ou comando IPC sem polling de 1 ms.
+                    let mut handles = [*event; 3];
+                    let mut hlen = 1usize;
+                    if let Some(io) = io_wake.as_ref().and_then(|w| w.handle()) {
+                        handles[hlen] = io;
+                        hlen += 1;
+                    }
+                    if let Some(cmd_ev) = super::ipc::global().and_then(|s| s.cmd_event()) {
+                        handles[hlen] = cmd_ev;
+                        hlen += 1;
+                    }
+                    let _ = WaitForMultipleObjects(&handles[..hlen], false, 4);
                 }
                 false
             }
@@ -2589,6 +3013,14 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                 let echo = j.link.same_pc() && exclude.is_none() && j.perms & SOUND != 0;
                 let ok = fits(&j.hello, codec, vf) && (codec != VideoCodec::Wave || j.link.near()) && !echo;
                 let mut g = Guest::new(j);
+                g.link.attach_wakeup(io_wake.clone());
+                // Reconexão rápida: devolve controles virtuais ViGEm preservados na janela de 8 s.
+                if let Some((saved_pads, at)) = room.suspended.remove(g.key()) {
+                    if at.elapsed() < Duration::from_secs(8) {
+                        g.pads = saved_pads;
+                        eprintln!("reconexão rápida: controles virtuais de «{}» preservados", g.name);
+                    }
+                }
                 if ok {
                     g.input = (g.perms & (KEYBOARD | MOUSE) != 0).then(|| Injector::new(mon, g.perms).with_window(win));
                     g.link.send(&infos[g.perms as usize]);
@@ -2666,23 +3098,38 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                             break 'run;
                         }
                         g.heard = Instant::now();
+                        let g_is_sec = sec_tier.is_some() && guest_tiers.get(g.key()).copied() == Some(super::rate::GuestTier::Secondary);
                         match m {
                             Msg::Ping { t, gpu } => g.send(&Msg::Pong { t, host: now(), gpu: if gpu { gpu_use.get() } else { None } }, &mut out),
-                            Msg::KeyReq => enc.force_key(),
+                            Msg::KeyReq => {
+                                if g_is_sec {
+                                    if let Some(st) = &sec_tier {
+                                        st.enc.force_key();
+                                    }
+                                } else {
+                                    enc.force_key();
+                                }
+                            }
                             Msg::Loss { permille } => g.loss = permille.min(1000),
                             Msg::Nack { frame } => {
-                                // Para de usar o quadro perdido e os enviados depois dele, que dependiam dele.
-                                let mut ok = false;
-                                let mut gone = 0;
-                                for &(id, pts) in sent.iter() {
-                                    if id == frame || (id.wrapping_sub(frame) as i32) > 0 {
-                                        gone += 1;
-                                        ok = enc.invalidate(pts) || ok;
+                                if g_is_sec {
+                                    if let Some(st) = &sec_tier {
+                                        st.enc.force_key();
                                     }
-                                }
-                                // Sem como invalidar, ou perda antiga demais: quadro-chave.
-                                if !ok || gone == 0 || gone > 16 {
-                                    enc.force_key();
+                                } else {
+                                    // Para de usar o quadro perdido e os enviados depois dele, que dependiam dele.
+                                    let mut ok = false;
+                                    let mut gone = 0;
+                                    for &(id, pts) in sent.iter() {
+                                        if id == frame || (id.wrapping_sub(frame) as i32) > 0 {
+                                            gone += 1;
+                                            ok = enc.invalidate(pts) || ok;
+                                        }
+                                    }
+                                    // Sem como invalidar, ou perda antiga demais: quadro-chave.
+                                    if !ok || gone == 0 || gone > 16 {
+                                        enc.force_key();
+                                    }
                                 }
                             }
                             Msg::Rate(mut r) if top_bits > 0 => {
@@ -2723,8 +3170,12 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                             Msg::Pad { pad, seq, on, state } => pad_msgs.push(PadMsg { guest: gi, pad, seq, on, state }),
                             Msg::Mic(data) if g.perms & MIC != 0 => {
                                 let c = cable.get_or_insert_with(|| {
-                                    let c = super::mic::Cable::open();
-                                    if c.is_none() {
+                                    let c = super::mic::Cable::open_with_fallback(opts.direct_voice);
+                                    if let Some(ref cab) = c {
+                                        if cab.is_direct() {
+                                            DIRECT_VOICE_ACTIVE.store(true, Ordering::Release);
+                                        }
+                                    } else {
                                         eprintln!("microfone de «{}»: o VB-CABLE não está instalado neste PC", g.name);
                                     }
                                     c
@@ -2733,7 +3184,18 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                                     c.push(g.key(), data);
                                 }
                             }
+                            Msg::Resume { .. } => {
+                                // Reconexão rápida confirmada: reenvia descrição e força quadro-chave.
+                                g.link.send(&infos[g.perms as usize]);
+                                enc.force_key();
+                                if let Some((saved_pads, at)) = room.suspended.remove(g.key()) {
+                                    if at.elapsed() < Duration::from_secs(8) {
+                                        g.pads = saved_pads;
+                                    }
+                                }
+                            }
                             Msg::Bye => {
+                                g.explicit_bye = true;
                                 g.gone = true;
                                 break;
                             }
@@ -2758,12 +3220,115 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                 g.gone = true;
             }
         }
-        // O mais lento manda; quando ele sai, os outros puxam de volta para cima. Recusado pelo
-        // codificador: não tenta de novo a cada volta.
-        let want = rates.values().map(|r| r.current()).min().unwrap_or(top_bits);
-        if want != applied {
-            let _ = enc.set_bitrate(want);
-            applied = want;
+        // Controle de taxa Kalman GCC + isolamento Dual-Tier Co-op.
+        let t_now_ms = born.elapsed().as_millis() as i64;
+        let min_bits = (top_bits / 6).max(1_000_000).min(top_bits);
+        let prev_tiers = guest_tiers.clone();
+        let plan = if opts.dual_tier && room.guests.len() > 1 && top_bits > 0 {
+            let samples: Vec<super::rate::GuestLinkSample> = room
+                .guests
+                .iter()
+                .map(|g| {
+                    let r = rates.get(g.key());
+                    super::rate::GuestLinkSample {
+                        id: g.tier_id,
+                        rate_bps: r.map_or(top_bits, |r| r.current()),
+                        delay_ms: r.map_or(0.0, |r| r.delay_ms()),
+                        loss_pm: r.map_or(g.loss as f32, |r| r.loss_pm()),
+                        gradient_ms_s: r.map_or(0.0, |r| r.gradient_ms_per_sec()),
+                        relayed: g.link.is_relayed(),
+                    }
+                })
+                .collect();
+            let p = coop.update(&samples, top_bits, min_bits, t_now_ms);
+            guest_tiers.clear();
+            for g in &room.guests {
+                guest_tiers.insert(g.key().to_string(), coop.tier_of(g.tier_id));
+            }
+            p
+        } else {
+            guest_tiers.clear();
+            let want = rates.values().map(|r| r.current()).min().unwrap_or(top_bits);
+            super::rate::CoopPlan { primary_bps: want, secondary_bps: min_bits, primary_count: room.guests.len(), secondary_count: 0 }
+        };
+        if plan.primary_bps != applied && plan.primary_bps > 0 {
+            let _ = enc.set_bitrate(plan.primary_bps);
+            applied = plan.primary_bps;
+        }
+        if plan.has_secondary() {
+            sec_applied = plan.secondary_bps;
+            if let VideoCodec::Std(std_c) = codec {
+                let mut newly_opened = false;
+                if sec_tier.is_none() && !sec_tier_failed {
+                    match SecondaryTier::open(d, &mid, src_w, src_h, out_w, out_h, fps, std_c, plan.secondary_bps, mid_fmt, vf.hdr10) {
+                        Some(st) => {
+                            sec_tier = Some(st);
+                            newly_opened = true;
+                        }
+                        None => sec_tier_failed = true,
+                    }
+                }
+                if let Some(st) = &mut sec_tier {
+                    let mut sec_info = Vec::new();
+                    let mut need_sec_key = false;
+                    let mut need_pri_key = false;
+                    for g in &room.guests {
+                        let cur_t = guest_tiers.get(g.key()).copied().unwrap_or(super::rate::GuestTier::Primary);
+                        let old_t = prev_tiers.get(g.key()).copied().unwrap_or(super::rate::GuestTier::Primary);
+                        if cur_t == super::rate::GuestTier::Secondary && (newly_opened || old_t != super::rate::GuestTier::Secondary) {
+                            write(
+                                &mut sec_info,
+                                &Msg::Info {
+                                    codec: VideoCodec::Std(st.codec),
+                                    w: st.w,
+                                    h: st.h,
+                                    fps: st.fps,
+                                    perms: g.perms,
+                                    recover: st.enc.recovers(),
+                                    hdr10: st.hdr10,
+                                    yuv444: false,
+                                    priority: 0,
+                                    deep: false,
+                                },
+                            );
+                            g.link.send(&sec_info);
+                            need_sec_key = true;
+                        } else if cur_t == super::rate::GuestTier::Primary && old_t == super::rate::GuestTier::Secondary {
+                            g.link.send(&infos[g.perms as usize]);
+                            need_pri_key = true;
+                        }
+                    }
+                    if need_sec_key {
+                        st.enc.force_key();
+                    }
+                    if need_pri_key {
+                        enc.force_key();
+                    }
+                    st.set_bitrate(plan.secondary_bps);
+                }
+            }
+        } else if sec_tier.is_some() {
+            sec_tier = None;
+            for g in &room.guests {
+                g.link.send(&infos[g.perms as usize]);
+            }
+            enc.force_key();
+        }
+        // Publica telemetria ao vivo a 60 Hz na memória compartilhada (zero disco).
+        if tel_at.elapsed() >= Duration::from_millis(16) {
+            tel_at = Instant::now();
+            if let Some(shm) = super::ipc::global() {
+                let max_loss = room.guests.iter().map(|g| g.loss).max().unwrap_or(0);
+                let max_delay_us = rates.values().map(|r| (r.delay_ms().max(0.0) * 1000.0) as u32).max().unwrap_or(0);
+                shm.write_host_telemetry(
+                    fps.saturating_mul(10),
+                    applied / 1000,
+                    max_delay_us,
+                    max_loss,
+                    room.guests.len().min(255) as u8,
+                    plan.secondary_count.min(255) as u8,
+                );
+            }
         }
         let repeat = info_tick.elapsed() > Duration::from_secs(2);
         if repeat {
@@ -2776,7 +3341,19 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
         }
         if room.guests.iter().any(|g| g.gone) {
             for g in room.guests.iter_mut().filter(|g| g.gone) {
-                if g.pads.iter().any(Option::is_some) {
+                // Desvincula o handle `io_wake` antes de descartar o convidado.
+                g.link.attach_wakeup(None);
+                // Queda abrupta com FAST_RECONNECT: neutraliza entradas e mantém controles ViGEm vivos por 8 s.
+                let keep_pads = !g.explicit_bye && g.hello.flags & FAST_RECONNECT != 0 && g.pads.iter().any(Option::is_some);
+                if keep_pads {
+                    let mut saved = std::mem::take(&mut g.pads);
+                    for s in saved.iter_mut().flatten() {
+                        s.dev.update(&PadState::default());
+                        s.idle = true;
+                    }
+                    room.suspended.insert(g.key().to_string(), (saved, Instant::now()));
+                    eprintln!("«{}» desconectou inesperadamente; preservando controles por 8 s para reconexão rápida", g.name);
+                } else if g.pads.iter().any(Option::is_some) {
                     pads_dirty = true;
                 }
                 if let Some(inj) = &mut g.input {
@@ -2803,6 +3380,23 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
         // O PyroWave fica sem FEC: só sai na rede local, e os pedaços críticos já vão duas vezes.
         let fec_on = codec != VideoCodec::Wave && room.guests.iter().any(Guest::wants_fec);
         let space = room_mtu - VIDEO_HEAD - if fec_on { super::fec::EXTRA } else { 0 };
+        // Atualiza foco ROI (posição do cursor normalizada + faixas HUD) para NVENC/AMF.
+        if opts.roi_boost {
+            if let Some(h) = win {
+                let _ = GetWindowRect(h, &mut cap_rect);
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let rw = (cap_rect.right - cap_rect.left).max(1) as f32;
+                let rh = (cap_rect.bottom - cap_rect.top).max(1) as f32;
+                let fx = ((pt.x - cap_rect.left) as f32 / rw).clamp(0.0, 1.0);
+                let fy = ((pt.y - cap_rect.top) as f32 / rh).clamp(0.0, 1.0);
+                enc.set_roi(Some(RoiFocus { x: fx, y: fy, hud_boost: true }));
+            }
+        } else {
+            enc.set_roi(None);
+        }
+        let mut feed_pts_sec: Option<i64> = None;
         let step = (|| -> Result<()> {
             let pool = match &mut cap {
                 Cap::Wgc { pool: Some((pool, ..)), .. } => pool,
@@ -2816,8 +3410,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                         super::screen::Got::Changed => changed = true,
                         super::screen::Got::Nothing => {}
                     }
-                    enc.pump(space, &mut pkts, &mut ready)?;
-                    // A Desktop Duplication entrega cada mudança (o mouse também): o ritmo fica aqui.
+                    enc.pump_pkts(&mut pkts)?;
                     let t = now();
                     if enc.ready() && time_to_feed(t, due, interval, pending.is_some(), constant && fed > 0, last_was_repeat) {
                         due = next_due(t, due, interval);
@@ -2825,7 +3418,6 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                             fed_gaps.push(fed_at.elapsed().as_nanos() as i64 / 100);
                         }
                         fed_at = Instant::now();
-                        // Ritmo constante com a tela parada: o último quadro de novo.
                         let fresh = pending.is_some();
                         last_was_repeat = !fresh;
                         let pts = match pending.take() {
@@ -2841,16 +3433,22 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                             }
                             None => now(),
                         };
-                        enc.feed(&d.ctx, pts, fresh, space, &mut ready)?;
+                        if matches!(enc, Coder::Wave { .. }) {
+                            let mut slab = pacer.take_slab();
+                            let fid = frame_id;
+                            frame_id = frame_id.wrapping_add(1);
+                            if let Some(crit) = enc.feed_wave_slab(&d.ctx, pts, fresh, space, fid, &mut slab)? {
+                                wave_slabs.push((pts, fid, crit, slab));
+                            }
+                        } else {
+                            enc.feed_nv(&d.ctx, pts, fresh)?;
+                            feed_pts_sec = Some(pts);
+                        }
                         fed += 1;
                     }
                     return Ok(());
                 }
             };
-            // Numa mudança grande (Alt+Tab, minimizar), chegam vários quadros de uma vez: só o
-            // mais novo é copiado (ou convertido do HDR). Antes, cada um passava pela GPU e o
-            // anterior era jogado fora. `mid` com `pending` é a caixa de um quadro até o codificador:
-            // com ele ocupado (`!enc.ready()`), o quadro seguinte escreve por cima do que esperava.
             let mut newest = None;
             while let Ok(f) = pool.TryGetNextFrame() {
                 let pts = f.SystemRelativeTime()?.Duration;
@@ -2860,12 +3458,9 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                 }
             }
             if let Some((f, pts)) = newest {
-                // Janela com outro tamanho: o vídeo recomeça quando ela para de mudar (abaixo).
                 if win.is_some() {
                     let cs = f.ContentSize()?;
                     let now_size = (even(cs.Width.max(0) as u32), even(cs.Height.max(0) as u32));
-                    // Comparado ao primeiro quadro, e não ao tamanho do item, para nunca recomeçar em
-                    // laço se os dois diferirem.
                     let base = *first_size.get_or_insert(now_size);
                     if now_size == base || now_size.0 < 16 || now_size.1 < 16 {
                         resize = None;
@@ -2887,7 +3482,7 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             if resize.is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(500)) {
                 changed = true;
             }
-            enc.pump(space, &mut pkts, &mut ready)?;
+            enc.pump_pkts(&mut pkts)?;
             let t = now();
             if enc.ready() && time_to_feed(t, due, interval, pending.is_some(), constant && fed > 0, last_was_repeat) {
                 due = next_due(t, due, interval);
@@ -2895,11 +3490,20 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
                     fed_gaps.push(fed_at.elapsed().as_nanos() as i64 / 100);
                 }
                 fed_at = Instant::now();
-                // Ritmo constante com a tela parada: o último quadro de novo.
                 let fresh = pending.is_some();
                 last_was_repeat = !fresh;
                 let pts = pending.take().unwrap_or_else(now);
-                enc.feed(&d.ctx, pts, fresh, space, &mut ready)?;
+                if matches!(enc, Coder::Wave { .. }) {
+                    let mut slab = pacer.take_slab();
+                    let fid = frame_id;
+                    frame_id = frame_id.wrapping_add(1);
+                    if let Some(crit) = enc.feed_wave_slab(&d.ctx, pts, fresh, space, fid, &mut slab)? {
+                        wave_slabs.push((pts, fid, crit, slab));
+                    }
+                } else {
+                    enc.feed_nv(&d.ctx, pts, fresh)?;
+                    feed_pts_sec = Some(pts);
+                }
                 fed += 1;
             }
             Ok(())
@@ -2913,36 +3517,79 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             result = End::Again;
             break;
         }
-        for p in ready.drain(..) {
-            if p.key {
-                // Repete a descrição com cada quadro-chave, caso a primeira tenha se perdido.
-                for g in &room.guests {
-                    g.link.send(&infos[g.perms as usize]);
-                }
+        let gap = if room.guests.iter().all(|g| g.link.same_pc()) { Duration::ZERO } else { Duration::from_nanos(interval as u64 * 100) };
+        // Envia camada secundária Dual-Tier (a metade do FPS) para convidados lentos isolados.
+        if let (Some(pts), Some(st)) = (feed_pts_sec, &mut sec_tier) {
+            if fed % 2 == 0 {
+                let sec_guests: Vec<&Guest> = room
+                    .guests
+                    .iter()
+                    .filter(|g| guest_tiers.get(g.key()).copied() == Some(super::rate::GuestTier::Secondary))
+                    .collect();
+                st.encode_and_send(&d.ctx, pts, space, &mut frame_id, &mut fec_arena, &pacer, &sec_guests, gap);
             }
-            let c = &p.chunks;
-            let count = c.parts.len();
-            if count == 0 || count > u16::MAX as usize {
+        }
+        // Envia quadros PyroWave via PacketSlab zero-alloc (com cap de sub-bandas base para convidados Secondary).
+        for (pts, fid, crit, slab) in wave_slabs.drain(..) {
+            let total_pkts = slab.len();
+            if total_pkts == 0 {
                 continue;
             }
-            let mut packets = Vec::with_capacity(count);
-            for (idx, chunk) in c.parts.iter().enumerate() {
-                write(&mut out, &Msg::Video { key: p.key, more: c.more[idx], idx: idx as u16, count: count as u16, frame: frame_id, pts: p.pts, data: chunk });
-                // Os pedaços críticos do PyroWave vão duas vezes: sem eles, o quadro inteiro se perde.
-                for _ in 0..if idx < c.critical { 2 } else { 1 } {
-                    packets.push(out.clone());
+            let base_cap = ((total_pkts / 2).max(crit)).max(1);
+            let dests: Vec<super::pace::Dest> = room
+                .guests
+                .iter()
+                .filter_map(|g| {
+                    let is_sec = guest_tiers.get(g.key()).copied() == Some(super::rate::GuestTier::Secondary);
+                    if is_sec && sec_applied * 100 < applied.max(1) * 30 && (fid & 1) != 0 {
+                        return None;
+                    }
+                    Some(super::pace::Dest {
+                        link: g.link.clone(),
+                        fec: false,
+                        max_data_pkts: if is_sec { base_cap } else { usize::MAX },
+                    })
+                })
+                .collect();
+            pacer.frame_slab(dests, slab, total_pkts, gap);
+            sent.push_back((fid, pts));
+            if sent.len() > 32 {
+                sent.pop_front();
+            }
+        }
+        // Envia quadros NVENC/AMF/MF via TxArena + PacketSlab zero-alloc (reciclando Pkt::data).
+        // Exclui convidados Secondary do cálculo de perda da camada primária.
+        let primary_loss = room
+            .guests
+            .iter()
+            .filter(|g| g.wants_fec() && (sec_tier.is_none() || guest_tiers.get(g.key()).copied() != Some(super::rate::GuestTier::Secondary)))
+            .map(|g| g.loss)
+            .max()
+            .unwrap_or(0);
+        let fec_pct = if fec_on { super::fec::percent(primary_loss) } else { 0 };
+        for p in pkts.drain(..) {
+            if p.key {
+                for g in &room.guests {
+                    if sec_tier.is_none() || guest_tiers.get(g.key()).copied() != Some(super::rate::GuestTier::Secondary) {
+                        g.link.send(&infos[g.perms as usize]);
+                    }
                 }
             }
-            let parity_from = packets.len();
-            if fec_on {
-                // A paridade segue a pior perda medida entre quem recebe o FEC.
-                let loss = room.guests.iter().filter(|g| g.wants_fec()).map(|g| g.loss).max().unwrap_or(0);
-                packets.extend(super::fec::packets(&c.parts, frame_id, p.pts, p.key, super::fec::percent(loss)));
+            let mut slab = pacer.take_slab();
+            let parity_from = fec_arena.pack_frame_into(&mut slab, &p.data, space, frame_id, p.pts, p.key, fec_pct);
+            enc.recycle_buf(p.data);
+            if parity_from == 0 {
+                continue;
             }
-            // Com os dois lados no mesmo PC não há roteador para encher: sai tudo de uma vez.
-            let links: Vec<(Arc<dyn Link>, bool)> = room.guests.iter().map(|g| (g.link.clone(), g.wants_fec())).collect();
-            let gap = if room.guests.iter().all(|g| g.link.same_pc()) { Duration::ZERO } else { Duration::from_nanos(interval as u64 * 100) };
-            pacer.frame(links, packets, parity_from, gap);
+            let dests: Vec<super::pace::Dest> = room
+                .guests
+                .iter()
+                .filter(|g| sec_tier.is_none() || guest_tiers.get(g.key()).copied() != Some(super::rate::GuestTier::Secondary))
+                .map(|g| super::pace::Dest { link: g.link.clone(), fec: g.wants_fec(), max_data_pkts: usize::MAX })
+                .collect();
+            if !dests.is_empty() {
+                pacer.frame_slab(dests, slab, parity_from, gap);
+            }
             sent.push_back((frame_id, p.pts));
             if sent.len() > 32 {
                 sent.pop_front();
@@ -2959,6 +3606,14 @@ unsafe fn session(d: &D3d, room: &mut Room, joins: Option<&mpsc::Receiver<Joiner
             inj.release();
         }
         g.input = None;
+    }
+    DIRECT_VOICE_ACTIVE.store(false, Ordering::Release);
+    drop(cable);
+    if let Some(ev) = io_wake {
+        for g in &room.guests {
+            g.link.attach_wakeup(None);
+        }
+        ev.close();
     }
     stop_audio.store(true, Ordering::Relaxed);
     if let Some(t) = audio_thread {
@@ -3135,7 +3790,7 @@ mod tests {
 
     fn room(guests: Vec<Guest>) -> (Room, super::super::pads::FakeLog) {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let r = Room { guests, bridge: Some(Bridge::fake(log.clone())), bridge_err: None, anti_cheat: false, checked: Instant::now(), no_game: false, game_checked: Instant::now() - Duration::from_secs(10), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax(false) };
+        let r = Room { guests, bridge: Some(Bridge::fake(log.clone())), bridge_err: None, anti_cheat: false, checked: Instant::now(), no_game: false, game_checked: Instant::now() - Duration::from_secs(10), clip: None, clip_id: 0, frame_id: 0, wave_failed: false, gpu: GpuMax(false), suspended: HashMap::new() };
         (r, log)
     }
 
@@ -3188,6 +3843,13 @@ mod tests {
         pad_msg(&mut r, msg(1, 1, 1, 0), &mut out);
         assert_eq!(r.pads(), 4);
         assert_eq!(infos(&lb), vec![(0, 4, PAD_OK), (1, 0, PAD_FULL)]);
+
+        // Controles suspensos na janela de reconexão de 8 s continuam contando no limite de 4 vagas.
+        let saved = std::mem::take(&mut r.guests[0].pads);
+        r.suspended.insert(r.guests[0].key().to_string(), (saved, Instant::now()));
+        assert_eq!(r.pads(), 4);
+        pad_msg(&mut r, msg(1, 2, 1, 0), &mut out);
+        assert_eq!(infos(&lb).last().copied(), Some((2, 0, PAD_FULL)));
     }
 
     #[test]

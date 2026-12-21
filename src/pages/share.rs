@@ -404,6 +404,15 @@ fn read_tail(path: &std::path::Path, seen: &mut Seen) -> Vec<String> {
     seen.lines.clone()
 }
 
+/// O convite mais novo da memória compartilhada (zero disco).
+fn invite_from_shm() -> Option<Shown> {
+    let (code, long, published, until) = stream::ipc::global()?.read_invite()?;
+    if until != 0 && until <= stream::unix_now() {
+        return None;
+    }
+    Some(Shown { code, long, published, until })
+}
+
 /// O convite mais novo que o processo do convite escreveu.
 pub(crate) fn invite_of(lines: &[String]) -> Option<Shown> {
     let at = lines.iter().rposition(|l| l.starts_with(stream::CODE_LINE))?;
@@ -1136,8 +1145,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
 
-    let invite_lines = tail(&st.invite);
-    let shown = invite_of(&invite_lines).or_else(|| st.test_invite.clone());
+    let shown = invite_from_shm()
+        .or_else(|| invite_of(&tail(&st.invite)))
+        .or_else(|| st.test_invite.clone());
     if let Some(s) = &shown {
         if should_open_invite(&s.code, &mut st.seen, st.quiet_invite) {
             st.popup = true;
@@ -2501,9 +2511,15 @@ fn net_tab(ui: &mut Ui, app: &mut App, st: &mut State, o: &mut Opts, x: f32, top
         y += 4.0;
     }
     y += switch_row(ui, "sh-upnp", ix, y, iw, "Pedir ao roteador para abrir a porta (UPnP, NAT-PMP, PCP)", &mut o.upnp).1 + 4.0;
-    // O `rede.txt` fica no disco depois que o host para: só vale com o host no ar.
+    // Lê estado da rede pela memória compartilhada (zero disco), caindo para `rede.txt` no serviço.
     let live = stream::service::installed() || st.host.as_mut().is_some_and(Proc::alive);
-    if let Some(seen) = live.then(|| std::fs::read_to_string(stream::net_path()).unwrap_or_default()).and_then(|t| net_seen(&t, o.upnp)) {
+    let net_text = live.then(|| {
+        stream::ipc::global()
+            .and_then(|s| s.read_net())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::fs::read_to_string(stream::net_path()).unwrap_or_default())
+    });
+    if let Some(seen) = net_text.and_then(|t| net_seen(&t, o.upnp)) {
         let sh = crate::ui::gfx::measure(&seen, 12.0, Weight::Regular, Some((iw - 20.0).max(80.0))).1.ceil();
         let sr = rect(ix, y, iw, (sh + 14.0).max(32.0));
         ui.c.round(sr, 8.0, BG);
@@ -2955,7 +2971,9 @@ fn pads_tab(ui: &mut Ui, o: &mut Opts, c: &mut ClientOpts, x: f32, top: f32, w: 
     y += 10.0;
     ui.c.text_fit(rect(rx, y, rw, 18.0), "Virtuais de quem assiste a este PC", 12.0, MUTED, Align::Left, Weight::Semibold);
     y += 24.0;
-    let list = std::fs::read_to_string(stream::host::pads_path()).unwrap_or_default();
+    let list = stream::ipc::global()
+        .and_then(|s| s.read_pads())
+        .unwrap_or_else(|| std::fs::read_to_string(stream::host::pads_path()).unwrap_or_default());
     let lines = stream::host::parse_pads_lines(&list);
     let any = !lines.is_empty();
     for (who, pad, player, idle) in lines {
