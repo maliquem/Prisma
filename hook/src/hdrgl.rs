@@ -243,9 +243,9 @@ impl Bridge {
 }
 
 impl Window {
-    /// `None`: esta janela fica sem HDR (tela sem HDR, MSAA, sem interop).
+    /// `None`: esta janela fica sem HDR (monitor somente SDR, MSAA, sem interop). Permite criar em SDR num monitor HDR para `Win+Alt+B` ao vivo.
     unsafe fn new(hwnd: HWND, glrc: usize) -> Result<Option<Self>> {
-        if !hdr::screen_hdr(hwnd) {
+        if !hdr::screen_supports_hdr(hwnd) {
             return Ok(None);
         }
         let Some(gl) = Gl::load() else { return Ok(None) };

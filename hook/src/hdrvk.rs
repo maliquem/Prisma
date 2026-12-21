@@ -28,6 +28,159 @@ const MAX: usize = 8;
 const FP16: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const SCRGB: vk::ColorSpaceKHR = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
 
+// --- VK_EXT_present_timing (extensão 209, sondada dinamicamente sem quebrar drivers antigos) ---
+const EXT_PRESENT_TIMING_NAME: &CStr = c"VK_EXT_present_timing";
+const VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT: u32 = 0x0000_0200;
+const STYPE_PHYS_PRESENT_TIMING_FEATURES: i32 = 1_000_208_000;
+const STYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES: i32 = 1_000_208_002;
+const STYPE_PRESENT_TIMINGS_INFO: i32 = 1_000_208_003;
+const STYPE_PRESENT_TIMING_INFO: i32 = 1_000_208_004;
+const STYPE_PAST_PRESENTATION_TIMING_INFO: i32 = 1_000_208_005;
+const STYPE_PAST_PRESENTATION_TIMING_PROPS: i32 = 1_000_208_006;
+const STYPE_PAST_PRESENTATION_TIMING: i32 = 1_000_208_007;
+const STYPE_PRESENT_TIMING_SURFACE_CAPS: i32 = 1_000_208_008;
+const VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT: i32 = -1_000_208_000;
+const PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT: u32 = 0x0000_0001;
+const PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT: u32 = 0x0000_0004;
+const PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT: u32 = 0x0000_0008;
+
+#[repr(C)]
+struct PresentTimingSurfaceCapabilitiesExt {
+    s_type: i32,
+    p_next: *mut c_void,
+    present_timing_supported: vk::Bool32,
+    present_at_absolute_time_supported: vk::Bool32,
+    present_at_relative_time_supported: vk::Bool32,
+    present_stage_queries: u32,
+}
+
+#[repr(C)]
+struct SwapchainTimeDomainPropertiesExt {
+    s_type: i32,
+    p_next: *mut c_void,
+    time_domain_count: u32,
+    p_time_domains: *mut i32,
+    p_time_domain_ids: *mut u64,
+}
+
+#[repr(C)]
+struct PhysicalDevicePresentTimingFeaturesExt {
+    s_type: i32,
+    p_next: *mut c_void,
+    present_timing: vk::Bool32,
+    present_at_absolute_time: vk::Bool32,
+    present_at_relative_time: vk::Bool32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PresentTimingInfoExt {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    target_time: u64,
+    time_domain_id: u64,
+    present_stage_queries: u32,
+    target_time_domain_present_stage: u32,
+}
+
+#[repr(C)]
+struct PresentTimingsInfoExt {
+    s_type: i32,
+    p_next: *const c_void,
+    swapchain_count: u32,
+    p_timing_infos: *const PresentTimingInfoExt,
+}
+
+#[repr(C)]
+struct PastPresentationTimingInfoExt {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    swapchain: vk::SwapchainKHR,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PresentStageTimeExt {
+    stage: u32,
+    time: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PastPresentationTimingExt {
+    s_type: i32,
+    p_next: *mut c_void,
+    present_id: u64,
+    target_time: u64,
+    present_stage_count: u32,
+    p_present_stages: *mut PresentStageTimeExt,
+    time_domain: i32,
+    time_domain_id: u64,
+    report_complete: vk::Bool32,
+}
+
+#[repr(C)]
+struct PastPresentationTimingPropertiesExt {
+    s_type: i32,
+    p_next: *mut c_void,
+    timing_properties_counter: u64,
+    time_domains_counter: u64,
+    presentation_timing_count: u32,
+    p_presentation_timings: *mut PastPresentationTimingExt,
+}
+
+type SetSwapchainPresentTimingQueueSizeExt = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, u32) -> vk::Result;
+type GetPastPresentationTimingExt = unsafe extern "system" fn(vk::Device, *const PastPresentationTimingInfoExt, *mut PastPresentationTimingPropertiesExt) -> vk::Result;
+type GetSwapchainTimeDomainPropertiesExt = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *mut SwapchainTimeDomainPropertiesExt, *mut u64) -> vk::Result;
+type GetPhysicalDeviceSurfaceCapabilities2Khr = unsafe extern "system" fn(vk::PhysicalDevice, *const vk::PhysicalDeviceSurfaceInfo2KHR<'static>, *mut vk::SurfaceCapabilities2KHR<'static>) -> vk::Result;
+
+#[derive(Clone, Copy)]
+struct PresentTimingFns {
+    set_queue_size: SetSwapchainPresentTimingQueueSizeExt,
+    get_past: GetPastPresentationTimingExt,
+    get_time_domains: GetSwapchainTimeDomainPropertiesExt,
+}
+
+/// Escolhe o par de estágios suportado pela superfície (`QUEUE_OPERATIONS_END` + primeiro pixel de scanout/visível).
+fn pick_present_stage_queries(supported: u32) -> Option<u32> {
+    if supported & PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT == 0 {
+        return None;
+    }
+    let scanout = if supported & PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT != 0 {
+        PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT
+    } else if supported & PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT != 0 {
+        PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT
+    } else {
+        return None;
+    };
+    Some(PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT | scanout)
+}
+
+fn is_present_timing_fallback_error(res: vk::Result) -> bool {
+    res.as_raw() == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT
+        || (res.as_raw() < 0
+            && !matches!(
+                res,
+                vk::Result::ERROR_OUT_OF_DATE_KHR
+                    | vk::Result::ERROR_SURFACE_LOST_KHR
+                    | vk::Result::ERROR_DEVICE_LOST
+                    | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+            ))
+}
+
+/// Extrai a latência real de apresentação (em µs) dos estágios reportados por `VK_EXT_present_timing`.
+fn extract_present_latency_us(stages: &[PresentStageTimeExt]) -> Option<u32> {
+    let q_end = stages.iter().find(|s| s.stage & PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT != 0 && s.time > 0).map(|s| s.time);
+    let scanout = stages
+        .iter()
+        .find(|s| s.stage & (PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT | PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT) != 0 && s.time > 0)
+        .map(|s| s.time);
+    let (a, b) = (q_end?, scanout?);
+    (b >= a).then(|| ((b - a) / 1000).min(u32::MAX as u64) as u32)
+}
+
 /// Põe a camada no jogo. Roda com o jogo ainda parado, então o carregador do Vulkan já acha tudo.
 pub(crate) unsafe fn setup(module: Ptr) {
     let mut buf = [0u16; 1024];
@@ -154,6 +307,7 @@ struct Inst {
     fns: ash::Instance,
     surface: ash::khr::surface::InstanceFn,
     win32: ash::khr::win32_surface::InstanceFn,
+    get_surface_caps2: Option<GetPhysicalDeviceSurfaceCapabilities2Khr>,
     /// `VK_EXT_swapchain_colorspace` ligado: sem ele não há sRGB estendido.
     space: bool,
 }
@@ -169,6 +323,7 @@ struct Dev {
     families: Vec<vk::QueueFamilyProperties>,
     mem: vk::PhysicalDeviceMemoryProperties,
     period: f32,
+    present_timing: Option<PresentTimingFns>,
 }
 
 static INSTANCES: Table<Inst> = Table::new();
@@ -269,6 +424,8 @@ unsafe extern "system" fn create_instance(info: *const vk::InstanceCreateInfo, a
     if r == vk::Result::SUCCESS {
         let instance = *out;
         let load = |n: &CStr| gipa_next(instance, n.as_ptr()).map_or(std::ptr::null(), |f| f as *const c_void);
+        let get_surface_caps2 = gipa_next(instance, c"vkGetPhysicalDeviceSurfaceCapabilities2KHR".as_ptr())
+            .map(|f| std::mem::transmute::<unsafe extern "system" fn(), GetPhysicalDeviceSurfaceCapabilities2Khr>(f));
         INSTANCES.put(
             key(instance.as_raw()),
             Inst {
@@ -276,6 +433,7 @@ unsafe extern "system" fn create_instance(info: *const vk::InstanceCreateInfo, a
                 fns: ash::Instance::load_with(load, instance),
                 surface: ash::khr::surface::InstanceFn::load(load),
                 win32: ash::khr::win32_surface::InstanceFn::load(load),
+                get_surface_caps2,
                 space,
             },
         );
@@ -296,15 +454,69 @@ unsafe extern "system" fn create_device(phys: vk::PhysicalDevice, info: *const v
     // O objeto da placa usa a chave da instância.
     let (Some(inst), Some(link)) = (INSTANCES.get(key(phys.as_raw())), link_info((*info).p_next, LOADER_DEVICE_CREATE_INFO, LAYER_LINK_INFO)) else { return fail };
     let l = &*(link.u as *const DeviceLink);
-    let (gipa_next, gdpa_next) = (l.gipa, l.gdpa);
-    link.u = l.next as *mut c_void;
+    let (gipa_next, gdpa_next, below) = (l.gipa, l.gdpa, l.next);
+    link.u = below as *mut c_void;
     let Some(create) = gipa_next(vk::Instance::null(), c"vkCreateDevice".as_ptr()) else { return fail };
     let create: vk::PFN_vkCreateDevice = std::mem::transmute(create);
-    let r = create(phys, info, alloc, out);
+
+    // Sonda dinamicamente `VK_EXT_present_timing` somente quando o jogo NÃO a habilitou (evita roubar a fila do jogo).
+    let i = &*info;
+    let dev_exts = slice(i.pp_enabled_extension_names, i.enabled_extension_count);
+    let app_has_pt = dev_exts.iter().any(|p| CStr::from_ptr(*p) == EXT_PRESENT_TIMING_NAME);
+    let driver_has_pt = !app_has_pt
+        && hdr::wanted()
+        && inst
+            .fns
+            .enumerate_device_extension_properties(phys)
+            .is_ok_and(|props| props.iter().any(|p| CStr::from_ptr(p.extension_name.as_ptr()) == EXT_PRESENT_TIMING_NAME));
+
+    let mut pt_enabled = false;
+    let mut r = vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    if driver_has_pt {
+        let mut more: Vec<*const c_char> = dev_exts.to_vec();
+        more.push(EXT_PRESENT_TIMING_NAME.as_ptr());
+        let mut feat = PhysicalDevicePresentTimingFeaturesExt {
+            s_type: STYPE_PHYS_PRESENT_TIMING_FEATURES,
+            p_next: i.p_next as *mut c_void,
+            present_timing: vk::TRUE,
+            present_at_absolute_time: vk::FALSE,
+            present_at_relative_time: vk::FALSE,
+        };
+        let mut with = *i;
+        with.enabled_extension_count = more.len() as u32;
+        with.pp_enabled_extension_names = more.as_ptr();
+        if find::<PhysicalDevicePresentTimingFeaturesExt>(i.p_next, vk::StructureType::from_raw(STYPE_PHYS_PRESENT_TIMING_FEATURES)).is_none() {
+            with.p_next = &mut feat as *mut _ as *const c_void;
+        }
+        r = create(phys, &with, alloc, out);
+        pt_enabled = r == vk::Result::SUCCESS;
+        if !pt_enabled {
+            link.u = below as *mut c_void;
+        }
+    }
+    if r != vk::Result::SUCCESS {
+        r = create(phys, info, alloc, out);
+    }
     if r != vk::Result::SUCCESS {
         return r;
     }
     let device = *out;
+    let present_timing = if pt_enabled {
+        match (
+            gdpa_next(device, c"vkSetSwapchainPresentTimingQueueSizeEXT".as_ptr()),
+            gdpa_next(device, c"vkGetPastPresentationTimingEXT".as_ptr()),
+            gdpa_next(device, c"vkGetSwapchainTimeDomainPropertiesEXT".as_ptr()),
+        ) {
+            (Some(set_q), Some(get_p), Some(get_td)) => Some(PresentTimingFns {
+                set_queue_size: std::mem::transmute(set_q),
+                get_past: std::mem::transmute(get_p),
+                get_time_domains: std::mem::transmute(get_td),
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let loader_data = link_info((*info).p_next, LOADER_DEVICE_CREATE_INFO, LOADER_DATA_CALLBACK).map(|l| std::mem::transmute::<*mut c_void, SetLoaderData>(l.u));
     // Dispositivo 1.0 ou 1.1 com a extensão: o nome com KHR no fim.
     let load = |n: &CStr| {
@@ -337,6 +549,7 @@ unsafe extern "system" fn create_device(phys: vk::PhysicalDevice, info: *const v
             families: inst.fns.get_physical_device_queue_family_properties(phys),
             mem: inst.fns.get_physical_device_memory_properties(phys),
             period: inst.fns.get_physical_device_properties(phys).limits.timestamp_period,
+            present_timing,
         },
     );
     r
@@ -421,8 +634,10 @@ struct Res {
 struct Chain {
     real: vk::SwapchainKHR,
     dev: &'static Dev,
+    hwnd: usize,
     extent: vk::Extent2D,
     srgb: bool,
+    is_8bit: bool,
     mode: u32,
     r: Res,
     scene_ready: bool,
@@ -431,6 +646,13 @@ struct Chain {
     ms: f64,
     /// Sem ele o Analisar não mede neste jogo.
     ring: Option<scan::Ring>,
+    /// Estado ao vivo de HDR do Windows (`Win+Alt+B`).
+    live_hdr: hdr::LiveHdr,
+    /// `VK_EXT_present_timing` validado nesta cadeia (estágios e `time_domain_id` consultados da superfície/swapchain).
+    present_timing: bool,
+    pt_stage_mask: u32,
+    pt_time_domain_id: u64,
+    present_us: f64,
 }
 
 unsafe impl Send for Chain {}
@@ -748,11 +970,19 @@ impl Chain {
             let ms = (t[1].wrapping_sub(t[0]) & self.mask) as f64 * self.dev.period as f64 / 1e6;
             self.ms = if self.ms <= 0.0 { ms } else { self.ms * 0.9 + ms * 0.1 };
         }
-        let mut ring = self.ring.as_mut().and_then(|g| g.start(s).then_some(g));
-        if let Some(g) = ring.as_mut().filter(|g| g.ready(i)) {
-            let cur = std::slice::from_raw_parts((r.read_at as *const u8).add(i * scan::BYTES as usize) as *const u32, scan::WORDS).to_vec();
-            g.feed(s, self.mode, &cur);
-        }
+        let dispatch_scan = if let Some(g) = self.ring.as_mut() {
+            let run = g.start(s);
+            if g.ready(i) {
+                let mut cur = [0u32; scan::WORDS];
+                std::ptr::copy_nonoverlapping((r.read_at as *const u8).add(i * scan::BYTES as usize) as *const u32, cur.as_mut_ptr(), scan::WORDS);
+                g.consume(i);
+                g.feed(s, self.mode, &cur);
+            }
+            run
+        } else {
+            false
+        };
+        let ring = self.ring.as_mut().filter(|_| dispatch_scan);
         d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
         if self.mask != 0 {
@@ -760,12 +990,13 @@ impl Chain {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, r.queries, first);
         }
         let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-        let mut pre = vec![barrier(image, vk::ImageLayout::PRESENT_SRC_KHR, read, vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::SHADER_READ)];
-        if !self.scene_ready {
-            pre.push(barrier(r.scene, vk::ImageLayout::UNDEFINED, read, vk::AccessFlags::empty(), vk::AccessFlags::SHADER_READ));
-        }
+        let pre_buf = [
+            barrier(image, vk::ImageLayout::PRESENT_SRC_KHR, read, vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::SHADER_READ),
+            barrier(r.scene, vk::ImageLayout::UNDEFINED, read, vk::AccessFlags::empty(), vk::AccessFlags::SHADER_READ),
+        ];
+        let pre = if self.scene_ready { &pre_buf[..1] } else { &pre_buf[..2] };
         let shaders = vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER;
-        d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, shaders, vk::DependencyFlags::empty(), &[], &[], &pre);
+        d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, shaders, vk::DependencyFlags::empty(), &[], &[], pre);
         let bytes = std::slice::from_raw_parts(&pr as *const Params as *const u8, std::mem::size_of::<Params>());
         if let Some(g) = ring {
             let mem = |src, dst| [vk::MemoryBarrier::default().src_access_mask(src).dst_access_mask(dst)];
@@ -795,9 +1026,16 @@ impl Chain {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, r.queries, first + 1);
         }
         d.end_command_buffer(cmd)?;
-        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+        let stack_stages = [vk::PipelineStageFlags::ALL_COMMANDS; 8];
+        let heap_stages;
+        let stages = if waits.len() <= stack_stages.len() {
+            &stack_stages[..waits.len()]
+        } else {
+            heap_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+            &heap_stages[..]
+        };
         let (cmds, signal) = ([cmd], [r.sems[i]]);
-        let submit = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signal);
+        let submit = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(stages).command_buffers(&cmds).signal_semaphores(&signal);
         d.reset_fences(&[fence])?;
         d.queue_submit(queue, &[submit], fence)?;
         self.scene_ready = true;
@@ -813,7 +1051,7 @@ unsafe fn takes(dev: &Dev, g: &vk::SwapchainCreateInfoKHR) -> bool {
         return false;
     }
     let Some(hwnd) = lock(&SURFACES).as_ref().and_then(|m| m.get(&g.surface.as_raw()).copied()) else { return false };
-    if !hdr::screen_hdr(HWND(hwnd as *mut c_void)) {
+    if !hdr::screen_supports_hdr(HWND(hwnd as *mut c_void)) {
         return false;
     }
     let f = &dev.inst.surface;
@@ -854,6 +1092,45 @@ fn note(e: vk::Result) {
     hdr::note(HRESULT(e.as_raw()));
 }
 
+/// Consulta `VkPresentTimingSurfaceCapabilitiesEXT` antes de ligar `VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT`.
+unsafe fn query_present_timing_stages(dev: &Dev, surface: vk::SurfaceKHR) -> Option<u32> {
+    let get_caps2 = dev.inst.get_surface_caps2?;
+    let mut pt_caps = PresentTimingSurfaceCapabilitiesExt {
+        s_type: STYPE_PRESENT_TIMING_SURFACE_CAPS,
+        p_next: std::ptr::null_mut(),
+        present_timing_supported: vk::FALSE,
+        present_at_absolute_time_supported: vk::FALSE,
+        present_at_relative_time_supported: vk::FALSE,
+        present_stage_queries: 0,
+    };
+    let s_info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(surface);
+    let mut s_caps = vk::SurfaceCapabilities2KHR::default();
+    s_caps.p_next = &mut pt_caps as *mut _ as *mut c_void;
+    if get_caps2(dev.phys, &s_info, &mut s_caps) != vk::Result::SUCCESS || pt_caps.present_timing_supported == vk::FALSE {
+        return None;
+    }
+    pick_present_stage_queries(pt_caps.present_stage_queries)
+}
+
+/// Consulta um `time_domain_id` válido da swapchain via `vkGetSwapchainTimeDomainPropertiesEXT`.
+unsafe fn query_swapchain_time_domain_id(pt: PresentTimingFns, device: vk::Device, swapchain: vk::SwapchainKHR) -> Option<u64> {
+    let mut domains = [0i32; 8];
+    let mut ids = [0u64; 8];
+    let mut td_props = SwapchainTimeDomainPropertiesExt {
+        s_type: STYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES,
+        p_next: std::ptr::null_mut(),
+        time_domain_count: domains.len() as u32,
+        p_time_domains: domains.as_mut_ptr(),
+        p_time_domain_ids: ids.as_mut_ptr(),
+    };
+    let r = (pt.get_time_domains)(device, swapchain, &mut td_props, std::ptr::null_mut());
+    if matches!(r, vk::Result::SUCCESS | vk::Result::INCOMPLETE) && td_props.time_domain_count > 0 {
+        Some(ids[0])
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn create_swapchain(device: vk::Device, info: *const vk::SwapchainCreateInfoKHR, alloc: *const vk::AllocationCallbacks, out: *mut vk::SwapchainKHR) -> vk::Result {
     let Some(dev) = dev_of(device.as_raw()) else { return vk::Result::ERROR_INITIALIZATION_FAILED };
     let next = dev.swap.create_swapchain_khr;
@@ -863,13 +1140,28 @@ unsafe extern "system" fn create_swapchain(device: vk::Device, info: *const vk::
     if !takes(dev, g) {
         return call(g);
     }
+    let hwnd = lock(&SURFACES).as_ref().and_then(|m| m.get(&g.surface.as_raw()).copied()).unwrap_or(0);
     let mut real = *g;
     real.image_format = FP16;
     real.image_color_space = SCRGB;
     real.image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
     real.flags = vk::SwapchainCreateFlagsKHR::empty();
     let back = cut(&mut real.p_next, vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO);
-    let r = call(&real);
+    let queried_stages = dev.present_timing.and_then(|_| query_present_timing_stages(dev, g.surface));
+    let mut pt_active = false;
+    let r = if queried_stages.is_some() {
+        real.flags = vk::SwapchainCreateFlagsKHR::from_raw(VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT);
+        let first = call(&real);
+        if first == vk::Result::SUCCESS {
+            pt_active = true;
+            first
+        } else {
+            real.flags = vk::SwapchainCreateFlagsKHR::empty();
+            call(&real)
+        }
+    } else {
+        call(&real)
+    };
     if let Some((link, was)) = back {
         *link = was;
     }
@@ -879,13 +1171,55 @@ unsafe extern "system" fn create_swapchain(device: vk::Device, info: *const vk::
         note(r);
         return call(&plain);
     }
+    let mut pt_stage_mask = 0u32;
+    let mut pt_time_domain_id = 0u64;
+    if pt_active {
+        if let (Some(pt), Some(stages)) = (dev.present_timing, queried_stages) {
+            if let Some(td_id) = query_swapchain_time_domain_id(pt, device, *out) {
+                if (pt.set_queue_size)(device, *out, 8) == vk::Result::SUCCESS {
+                    pt_stage_mask = stages;
+                    pt_time_domain_id = td_id;
+                } else {
+                    pt_active = false;
+                }
+            } else {
+                pt_active = false;
+            }
+        } else {
+            pt_active = false;
+        }
+    }
     let mode = match (g.image_format, g.image_color_space) {
         (_, vk::ColorSpaceKHR::HDR10_ST2084_EXT) => hdr::MODE_HDR10,
         (FP16, SCRGB) => hdr::MODE_SCRGB,
         _ => hdr::MODE_SDR,
     };
     let srgb = matches!(g.image_format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB | vk::Format::A8B8G8R8_SRGB_PACK32);
-    let mut c = Chain { real: *out, dev, extent: g.image_extent, srgb, mode, r: Res::default(), scene_ready: false, mask: 0, ms: 0.0, ring: None };
+    let is_8bit = srgb
+        || matches!(
+            g.image_format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM | vk::Format::A8B8G8R8_UNORM_PACK32
+        );
+    let live_hdr = hdr::LiveHdr::new(HWND(hwnd as *mut c_void));
+    let mut c = Chain {
+        real: *out,
+        dev,
+        hwnd,
+        extent: g.image_extent,
+        srgb,
+        is_8bit,
+        mode,
+        r: Res::default(),
+        scene_ready: false,
+        mask: 0,
+        ms: 0.0,
+        ring: None,
+        live_hdr,
+        present_timing: pt_active,
+        pt_stage_mask,
+        pt_time_domain_id,
+        present_us: 0.0,
+    };
     match c.build(g, find(g.p_next, vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO)) {
         Ok(()) => {
             lock(&CHAINS).push(c);
@@ -930,42 +1264,162 @@ unsafe extern "system" fn get_images(device: vk::Device, chain: vk::SwapchainKHR
     (dev.swap.get_swapchain_images_khr)(device, chain, count, images)
 }
 
+/// Drena resultados recentes de `VK_EXT_present_timing` (buffer fixo de 8 vagas na pilha, zero heap) e publica EMA em `Shared`.
+unsafe fn poll_present_timing(dev: &Dev, c: &mut Chain, s: &Shared) {
+    let Some(pt) = dev.present_timing else { return };
+    let mut stage_buf = [[PresentStageTimeExt::default(); 4]; 8];
+    let mut entries = [PastPresentationTimingExt {
+        s_type: STYPE_PAST_PRESENTATION_TIMING,
+        p_next: std::ptr::null_mut(),
+        present_id: 0,
+        target_time: 0,
+        present_stage_count: 4,
+        p_present_stages: std::ptr::null_mut(),
+        time_domain: 0,
+        time_domain_id: 0,
+        report_complete: 0,
+    }; 8];
+    for (entry, stages) in entries.iter_mut().zip(stage_buf.iter_mut()) {
+        entry.p_present_stages = stages.as_mut_ptr();
+    }
+    let q_info = PastPresentationTimingInfoExt {
+        s_type: STYPE_PAST_PRESENTATION_TIMING_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        swapchain: c.real,
+    };
+    let mut props = PastPresentationTimingPropertiesExt {
+        s_type: STYPE_PAST_PRESENTATION_TIMING_PROPS,
+        p_next: std::ptr::null_mut(),
+        timing_properties_counter: 0,
+        time_domains_counter: 0,
+        presentation_timing_count: entries.len() as u32,
+        p_presentation_timings: entries.as_mut_ptr(),
+    };
+    let r = (pt.get_past)(dev.fns.handle(), &q_info, &mut props);
+    if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+        return;
+    }
+    let got = (props.presentation_timing_count as usize).min(entries.len());
+    for (entry, stages) in entries[..got].iter().zip(&stage_buf[..got]) {
+        let n_st = (entry.present_stage_count as usize).min(stages.len());
+        if let Some(us) = extract_present_latency_us(&stages[..n_st]) {
+            let v = us as f64;
+            c.present_us = if c.present_us <= 0.0 { v } else { c.present_us * 0.85 + v * 0.15 };
+            s.vk_present_us.store(c.present_us.round() as u32, Relaxed);
+        }
+    }
+}
+
 unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
     let Some(dev) = dev_of(queue.as_raw()) else { return vk::Result::ERROR_INITIALIZATION_FAILED };
     let next = dev.swap.queue_present_khr;
     let i = &*info;
-    let mut waits = slice(i.p_wait_semaphores, i.wait_semaphore_count).to_vec();
+    let orig_waits = slice(i.p_wait_semaphores, i.wait_semaphore_count);
+    let mut wait_stack = [vk::Semaphore::null(); 8];
+    let mut wait_heap = Vec::new();
+    let mut wait_len = orig_waits.len();
+    if wait_len <= wait_stack.len() {
+        wait_stack[..wait_len].copy_from_slice(orig_waits);
+    } else {
+        wait_heap.extend_from_slice(orig_waits);
+    }
+    let mut pt_mask = 0u32;
+    let mut pt_cfg = [(0u32, 0u64, vk::SwapchainKHR::null()); 4];
     if let Some(s) = hdr::shared().filter(|_| !INSIDE.get()) {
         let chains = slice(i.p_swapchains, i.swapchain_count);
         let indices = slice(i.p_image_indices, i.swapchain_count);
         let mut list = lock(&CHAINS);
-        for (sc, idx) in chains.iter().zip(indices) {
+        for (slot, (sc, idx)) in chains.iter().zip(indices).enumerate() {
             let Some(c) = list.iter_mut().find(|c| c.real == *sc) else { continue };
             let idx = *idx as usize;
             if idx >= c.r.images.len() {
                 continue;
+            }
+            // Sondagem leve de `Win+Alt+B` no Vulkan.
+            let _ = hdr::passthrough(|| c.live_hdr.poll(HWND(c.hwnd as *mut c_void)));
+            let win_hdr = c.live_hdr.on;
+            if c.present_timing && c.pt_stage_mask != 0 {
+                if slot < 4 {
+                    pt_mask |= 1u32 << slot;
+                    pt_cfg[slot] = (c.pt_stage_mask, c.pt_time_domain_id, *sc);
+                }
+                poll_present_timing(dev, c, s);
             }
             let phase = match PHASES.get(idx) {
                 Some(p) if c.splits() => p.swap(hdr::PHASE_NONE, Relaxed),
                 _ => hdr::PHASE_NONE,
             };
             let split = hdr::split_of(s, phase);
-            let pr = hdr::params(s, c.srgb, c.mode, split == hdr::SPLIT_ON);
-            match c.draw(queue, idx, &waits, pr, s) {
+            let deband_ok = c.mode == hdr::MODE_SDR && c.is_8bit;
+            let pr = hdr::params(s, c.srgb, deband_ok, c.mode, split == hdr::SPLIT_ON, win_hdr);
+            let cur_waits: &[vk::Semaphore] = if wait_heap.is_empty() { &wait_stack[..wait_len] } else { &wait_heap };
+            match c.draw(queue, idx, cur_waits, pr, s) {
                 Ok(ms) => {
-                    waits = vec![c.r.sems[idx]];
-                    // O Vulkan sempre diz o espaço de cor da cadeia.
-                    hdr::report(s, ms, split, c.mode, false);
+                    wait_heap.clear();
+                    wait_stack[0] = c.r.sems[idx];
+                    wait_len = 1;
+                    hdr::report(s, ms, split, c.mode, false, win_hdr);
                 }
                 Err(e) => note(e),
             }
         }
     }
     let mut copy = *i;
-    copy.wait_semaphore_count = waits.len() as u32;
-    copy.p_wait_semaphores = waits.as_ptr();
+    if wait_heap.is_empty() {
+        copy.wait_semaphore_count = wait_len as u32;
+        copy.p_wait_semaphores = wait_stack.as_ptr();
+    } else {
+        copy.wait_semaphore_count = wait_heap.len() as u32;
+        copy.p_wait_semaphores = wait_heap.as_ptr();
+    }
+    // Anexa `VkPresentTimingsInfoEXT` com estágios e `time_domain_id` consultados da superfície/swapchain.
+    let orig_p_next = copy.p_next;
+    let sc_count = (i.swapchain_count as usize).min(4);
+    let mut pt_items = [PresentTimingInfoExt {
+        s_type: STYPE_PRESENT_TIMING_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        target_time: 0,
+        time_domain_id: 0,
+        present_stage_queries: 0,
+        target_time_domain_present_stage: 0,
+    }; 4];
+    for (slot, item) in pt_items[..sc_count].iter_mut().enumerate() {
+        if pt_mask & (1u32 << slot) != 0 {
+            item.present_stage_queries = pt_cfg[slot].0;
+            item.time_domain_id = pt_cfg[slot].1;
+        }
+    }
+    let pt_chain = PresentTimingsInfoExt {
+        s_type: STYPE_PRESENT_TIMINGS_INFO,
+        p_next: orig_p_next,
+        swapchain_count: sc_count as u32,
+        p_timing_infos: pt_items.as_ptr(),
+    };
+    let pt_attached = pt_mask != 0
+        && sc_count > 0
+        && sc_count == i.swapchain_count as usize
+        && find::<PresentTimingsInfoExt>(orig_p_next, vk::StructureType::from_raw(STYPE_PRESENT_TIMINGS_INFO)).is_none();
+    if pt_attached {
+        copy.p_next = &pt_chain as *const _ as *const c_void;
+    }
     let state = if INSIDE.get() { None } else { crate::pace::before_simple_present() };
-    let res = hdr::passthrough(|| next(queue, &copy));
+    let mut res = hdr::passthrough(|| next(queue, &copy));
+    // Se a fila de timing lotar (`VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT`) ou o driver rejeitar o pNext, desliga e reenvia limpo.
+    if pt_attached && is_present_timing_fallback_error(res) {
+        let mut list = lock(&CHAINS);
+        for slot in 0..sc_count {
+            if pt_mask & (1u32 << slot) != 0 {
+                if let Some(c) = list.iter_mut().find(|c| c.real == pt_cfg[slot].2) {
+                    c.present_timing = false;
+                }
+            }
+        }
+        drop(list);
+        copy.p_next = orig_p_next;
+        res = hdr::passthrough(|| next(queue, &copy));
+    }
     crate::pace::after_simple_present(state);
     res
 }
@@ -1177,11 +1631,14 @@ fn drawn(cmd: vk::CommandBuffer, count: u32, instances: u32) {
         }
         return;
     }
-    let (next, snap) = hdr::step(PHASES[i].load(Relaxed), full);
-    if snap {
-        PASS.set((c, idx, layout, area, true));
-    } else {
-        PHASES[i].store(next, Relaxed);
+    let phase = PHASES[i].load(Relaxed);
+    match (phase, full) {
+        (hdr::PHASE_LATE, _) => {}
+        (hdr::PHASE_UI, true) => PHASES[i].store(hdr::PHASE_LATE, Relaxed),
+        (hdr::PHASE_UI, false) => {}
+        (_, true) => PASS.set((c, idx, layout, area, true)),
+        (hdr::PHASE_SCENE, false) => PHASES[i].store(hdr::PHASE_UI, Relaxed),
+        (_, false) => {}
     }
 }
 
@@ -1301,5 +1758,37 @@ mod tests {
         let (link, was) = back.unwrap();
         unsafe { *link = was };
         assert_eq!(tail.p_next, &list as *const _ as *const c_void);
+    }
+
+    #[test]
+    fn present_timing_latency_extracts_queue_to_scanout_us() {
+        let stages = [
+            PresentStageTimeExt { stage: PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT, time: 10_000_000 },
+            PresentStageTimeExt { stage: PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT, time: 13_450_000 },
+        ];
+        assert_eq!(extract_present_latency_us(&stages), Some(3450));
+        // Sem estágio de scanout: devolve None.
+        assert_eq!(extract_present_latency_us(&stages[..1]), None);
+    }
+
+    #[test]
+    fn present_timing_stage_selection_and_queue_full_fallback() {
+        assert_eq!(pick_present_stage_queries(0), None);
+        assert_eq!(pick_present_stage_queries(PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT), None);
+        assert_eq!(
+            pick_present_stage_queries(PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT | PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT),
+            Some(PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT | PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT)
+        );
+        assert_eq!(
+            pick_present_stage_queries(
+                PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT
+                    | PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT
+                    | PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT
+            ),
+            Some(PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT | PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT)
+        );
+        assert!(is_present_timing_fallback_error(vk::Result::from_raw(VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT)));
+        assert!(!is_present_timing_fallback_error(vk::Result::ERROR_OUT_OF_DATE_KHR));
+        assert!(!is_present_timing_fallback_error(vk::Result::ERROR_DEVICE_LOST));
     }
 }

@@ -219,6 +219,56 @@ pub fn activate(t: Target, file: &str) -> bool {
     default_is(t, file)
 }
 
+/// Ativa um perfil `.icc` para modo SDR (`CPST_STANDARD_DISPLAY_COLOR_MODE`, trabalho sRGB/P3 preciso).
+pub fn activate_sdr(t: Target, file: &str) -> bool {
+    if file.is_empty() {
+        return true;
+    }
+    let name = HSTRING::from(file);
+    unsafe {
+        let _ = ColorProfileAddDisplayAssociation(scope(t), &name, t.adapter, t.source, true, false);
+    }
+    if hdr::default_sdr_profile(t.adapter, t.source).is_some_and(|n| n.eq_ignore_ascii_case(file)) {
+        reload();
+        return true;
+    }
+    unsafe {
+        let _ = ColorProfileSetDisplayDefaultAssociation(scope(t), &name, CPT_ICC, CPST_STANDARD_DISPLAY_COLOR_MODE, t.adapter, t.source);
+    }
+    reload();
+    hdr::default_sdr_profile(t.adapter, t.source).is_some_and(|n| n.eq_ignore_ascii_case(file))
+}
+
+/// Troca automática de Perfil Duplo:
+/// - `hdr_mode == true` ("Jogo HDR Calibrado"): liga HDR do Windows e ativa o perfil MHC2 `.icc` calibrado;
+/// - `hdr_mode == false` ("Trabalho SDR Preciso"): desliga HDR do Windows e ativa o perfil SDR sRGB/P3 `.icc`.
+pub fn apply_dual_mode(gdi: &str, hdr_mode: bool, sdr_profile: &str, hdr_profile: &str) -> bool {
+    let Some((adapter, source, target_id)) = hdr::output_for_gdi(gdi)
+        .or_else(|| hdr::hdr_output_full().map(|(a, s, t, _)| (a, s, t)))
+    else {
+        return false;
+    };
+    let cur_on = hdr::hdr_on(gdi).unwrap_or(!hdr_mode);
+    let hdr_ok = if cur_on == hdr_mode {
+        true
+    } else {
+        hdr::set_hdr_for(adapter, target_id, hdr_mode, std::time::Duration::from_secs(6))
+    };
+    let t = Target { adapter, source };
+    let prof_ok = if hdr_mode {
+        if hdr_profile.is_empty() {
+            true
+        } else {
+            let ok = activate(t, hdr_profile);
+            reload();
+            ok
+        }
+    } else {
+        activate_sdr(t, sdr_profile)
+    };
+    hdr_ok && prof_ok
+}
+
 /// Tira o perfil da tela e apaga o arquivo.
 pub fn remove(t: Target, file: &str) {
     let name = HSTRING::from(file);

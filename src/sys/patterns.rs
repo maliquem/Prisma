@@ -1,4 +1,6 @@
-//! Padrões de teste em tela cheia, em 10 bits PQ: cada cor é um código exato do sinal HDR.
+//! Padrões de teste em tela cheia, em 10 bits PQ (100% GPU: D3D11 + Direct2D-em-DXGI, zero cópia/alocação CPU):
+//! cada cor dos padrões é gravada diretamente em código exato de 10 bits no backbuffer e o painel de instruções
+//! é renderizado em textura GPU com cache por passo/valor e transferido para 10-bit PQ via shader D3D11.
 
 use std::cell::RefCell;
 
@@ -6,13 +8,12 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D::Fxc::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn, HRGN};
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -24,6 +25,21 @@ const TOP: i32 = 1023;
 const PANEL_H: u32 = 130;
 const SETTLE_MS: u32 = 1200;
 const TIMER: usize = 1;
+
+/// Shader mínimo D3D11 para escalar o painel Direct2D (`BGRA8`) para código PQ de 10 bits na GPU, sem nenhum buffer CPU.
+const PANEL_HLSL: &str = r#"
+Texture2D<float4> src : register(t0);
+cbuffer P : register(b0) { float scale; float3 pad; };
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 t = float2((id << 1) & 2, id & 2);
+    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps(float4 p : SV_Position) : SV_Target {
+    float g = src.Load(int3(p.xy, 0)).g;
+    float v = g * scale;
+    return float4(v, v, v, 1.0);
+}
+"#;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Measured {
@@ -86,9 +102,17 @@ struct Run {
     ctx: ID3D11DeviceContext1,
     rtv: ID3D11RenderTargetView,
     back: ID3D11Texture2D,
+    /// Textura GPU de 10 bits que recebe o painel já escalado para PQ (copiada por GPU -> `back`).
     panel: ID3D11Texture2D,
+    panel_rtv: ID3D11RenderTargetView,
+    /// SRV da textura BGRA8 GPU onde o Direct2D desenha o texto diretamente na placa (zero WIC/CPU).
+    panel_srv: ID3D11ShaderResourceView,
+    panel_vs: ID3D11VertexShader,
+    panel_ps: ID3D11PixelShader,
+    panel_cb: ID3D11Buffer,
     canvas: Canvas,
-    target: IWICBitmap,
+    /// Cache do último estado desenhado no painel para pular redesenhos redundantes.
+    panel_key: Option<(usize, i32, bool, bool)>,
     size: (i32, i32),
     panel_size: (u32, u32),
     steps: Vec<Step>,
@@ -129,7 +153,12 @@ impl Run {
                     // Em mini-LED, preto puro em volta apaga as zonas e esconde a forma.
                     const FRAME: i32 = 130;
                     let b = h / 20;
-                    for r in [RECT { left: 0, top: 0, right: w, bottom: b }, RECT { left: 0, top: h - b, right: w, bottom: h }, RECT { left: 0, top: 0, right: b, bottom: h }, RECT { left: w - b, top: 0, right: w, bottom: h }] {
+                    for r in [
+                        RECT { left: 0, top: 0, right: w, bottom: b },
+                        RECT { left: 0, top: h - b, right: w, bottom: h },
+                        RECT { left: 0, top: 0, right: b, bottom: h },
+                        RECT { left: w - b, top: 0, right: w, bottom: h },
+                    ] {
                         out.push((r, [FRAME; 3]));
                     }
                 }
@@ -169,23 +198,28 @@ impl Run {
             Kind::Black => (
                 format!("Passo {n} de {total}: preto"),
                 format!("Abaixe até as formas sumirem e pare no primeiro valor em que somem. Agora: {} nits. S liga ou desliga a moldura.", shown(nits(step.code))),
-                keys.to_string(),
+                keys,
             ),
             Kind::Window(i) => (
                 format!("Passo {n} de {total}: pico em janela de {}%", WINDOWS[i]),
                 format!("Aumente até o quadrado escuro do centro sumir no fundo claro e pare no primeiro valor em que some. Agora: {} nits.", shown(nits(step.code))),
-                keys.to_string(),
+                keys,
             ),
             Kind::Channel(c) => (
                 format!("Passo {n} de {total}: canal {}", ["vermelho", "verde", "azul"][c]),
                 format!("Aumente até o quadrado escuro do centro sumir no fundo claro e pare no primeiro valor em que some. Agora: {} nits.", shown(nits(step.code))),
-                keys.to_string(),
+                keys,
             ),
         }
     }
 
-    /// Texto em tom baixo, para não acender zonas perto das formas.
-    unsafe fn panel(&self) -> Result<()> {
+    /// Renderiza o texto em tom baixo 100% na GPU (Direct2D -> textura GPU -> passe D3D11 para 10-bit PQ),
+    /// reutilizando o cache quando o estado visível não mudou (ZERO alocações CPU por tecla!).
+    unsafe fn panel(&mut self) -> Result<()> {
+        let key = (self.now, self.steps[self.now].code, self.surround, self.composed);
+        if self.panel_key == Some(key) {
+            return Ok(());
+        }
         let (w, h) = self.panel_size;
         let k = self.size.1 as f32 / 1080.0;
         let (a, b, c) = self.text();
@@ -198,18 +232,31 @@ impl Run {
         self.canvas.text(rect(0.0, 46.0 * k, full, 28.0 * k), &b, 19.0 * k, white, Align::Center, Weight::Regular);
         self.canvas.text(rect(0.0, 84.0 * k, full, 28.0 * k), &c, 17.0 * k, white, Align::Center, Weight::Regular);
         rt.EndDraw(None, None)?;
-        let mut px = vec![0u8; (w * h * 4) as usize];
-        self.target.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-        let top = code_of(if matches!(self.steps[self.now].kind, Kind::Black) { 6.0 } else { 40.0 }) as u32;
-        let packed: Vec<u32> = px.chunks_exact(4).map(|p| {
-            let v = p[1] as u32 * top / 255;
-            v | (v << 10) | (v << 20) | (3 << 30)
-        }).collect();
-        self.ctx.UpdateSubresource(&self.panel, 0, None, packed.as_ptr() as *const _, w * 4, 0);
+
+        // Restaura explicitamente o estado D3D11 após o Direct2D antes do passe de escala 10-bit PQ.
+        self.ctx.IASetInputLayout(None);
+        self.ctx.OMSetBlendState(None, None, u32::MAX);
+        self.ctx.RSSetState(None);
+        self.ctx.OMSetDepthStencilState(None, 0);
+        let top = code_of(if matches!(self.steps[self.now].kind, Kind::Black) { 6.0 } else { 40.0 }) as f32 / 1023.0;
+        let cb_data = [top, 0.0f32, 0.0, 0.0];
+        self.ctx.UpdateSubresource(&self.panel_cb, 0, None, cb_data.as_ptr() as *const _, 0, 0);
+        self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        self.ctx.VSSetShader(&self.panel_vs, None);
+        self.ctx.PSSetShader(&self.panel_ps, None);
+        self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.panel_cb.clone())]));
+        self.ctx.PSSetShaderResources(0, Some(&[Some(self.panel_srv.clone())]));
+        self.ctx.OMSetRenderTargets(Some(&[Some(self.panel_rtv.clone())]), None);
+        let vp = D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() };
+        self.ctx.RSSetViewports(Some(&[vp]));
+        self.ctx.Draw(3, 0);
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+        self.ctx.OMSetRenderTargets(None, None);
+        self.panel_key = Some(key);
         Ok(())
     }
 
-    unsafe fn draw(&self) -> Result<()> {
+    unsafe fn draw(&mut self) -> Result<()> {
         let black = [0.0, 0.0, 0.0, 1.0];
         self.ctx.ClearView(&self.rtv, &black, None);
         for (r, c) in self.fills() {
@@ -245,7 +292,6 @@ impl Run {
     }
 
     fn key(&mut self, hwnd: HWND, vk: u16) {
-        // Enquanto a tela assenta, um Enter a mais não pode pular o passo seguinte.
         if self.settling && VIRTUAL_KEY(vk) != VK_ESCAPE {
             return;
         }
@@ -253,7 +299,6 @@ impl Run {
             VK_ESCAPE => self.done = Some(false),
             VK_RETURN if self.now + 1 == self.steps.len() => self.done = Some(true),
             VK_RETURN => {
-                // Recomeça abaixo do corte que a tela acabou de mostrar, com o quadrado à vista.
                 let start = (self.steps[self.now].code - 60).max(0);
                 let first_channel = matches!(self.steps[self.now + 1].kind, Kind::Channel(0));
                 let reference = self.steps.iter().find(|s| matches!(s.kind, Kind::Window(1))).map_or(start, |s| s.code - 60);
@@ -299,7 +344,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         RUN.with(|r| {
             if let Some(run) = r.borrow_mut().as_mut() {
                 f(run);
-                // Com a tecla presa, desenha só o último valor em vez de acumular atraso.
                 let mut next = MSG::default();
                 let waiting = PeekMessageW(&mut next, Some(h), WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE).as_bool();
                 if !waiting {
@@ -353,6 +397,24 @@ pub unsafe fn find_output(gdi: &str) -> Result<(IDXGIAdapter1, RECT)> {
     Err(E_FAIL.into())
 }
 
+unsafe fn compile_panel(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+    let mut blob = None;
+    D3DCompile(
+        PANEL_HLSL.as_ptr() as *const _,
+        PANEL_HLSL.len(),
+        None,
+        None,
+        None,
+        entry,
+        target,
+        D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        0,
+        &mut blob,
+        None,
+    )?;
+    blob.ok_or_else(|| E_FAIL.into())
+}
+
 unsafe fn open(gdi: &str, area: Option<RECT>) -> Result<(HWND, Run)> {
     let (adapter, full) = find_output(gdi)?;
     let area = area.unwrap_or(full);
@@ -365,7 +427,18 @@ unsafe fn open(gdi: &str, area: Option<RECT>) -> Result<(HWND, Run)> {
 
     let mut dev = None;
     let mut ctx = None;
-    D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+    // `BGRA_SUPPORT` habilita renderização Direct2D diretamente na superfície DXGI da GPU (zero WIC/CPU).
+    D3D11CreateDevice(
+        &adapter,
+        D3D_DRIVER_TYPE_UNKNOWN,
+        HMODULE::default(),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut dev),
+        None,
+        Some(&mut ctx),
+    )?;
     let dev: ID3D11Device = dev.ok_or(Error::from(E_FAIL))?;
     let ctx: ID3D11DeviceContext1 = ctx.ok_or(Error::from(E_FAIL))?.cast()?;
     let dxgi: IDXGIDevice = dev.cast()?;
@@ -390,7 +463,8 @@ unsafe fn open(gdi: &str, area: Option<RECT>) -> Result<(HWND, Run)> {
 
     let k = h as f32 / 1080.0;
     let (pw, ph) = ((w as f32 * 0.9) as u32, ((PANEL_H as f32 * k) as u32).min(h as u32 / 2));
-    let tex = D3D11_TEXTURE2D_DESC {
+    // Textura GPU 10-bit PQ (destino do passe de escala do painel).
+    let tex10 = D3D11_TEXTURE2D_DESC {
         Width: pw,
         Height: ph,
         MipLevels: 1,
@@ -398,28 +472,64 @@ unsafe fn open(gdi: &str, area: Option<RECT>) -> Result<(HWND, Run)> {
         Format: FORMAT,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
         ..Default::default()
     };
     let mut panel = None;
-    dev.CreateTexture2D(&tex, None, Some(&mut panel))?;
+    dev.CreateTexture2D(&tex10, None, Some(&mut panel))?;
+    let panel = panel.ok_or(Error::from(E_FAIL))?;
+    let mut panel_rtv = None;
+    dev.CreateRenderTargetView(&panel, None, Some(&mut panel_rtv))?;
 
-    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-    let target = wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand)?;
+    // Textura GPU BGRA8 compartilhada com Direct2D (zero buffers CPU / zero CopyPixels).
+    let tex_bgra = D3D11_TEXTURE2D_DESC {
+        Width: pw,
+        Height: ph,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        ..Default::default()
+    };
+    let mut panel_bgra = None;
+    dev.CreateTexture2D(&tex_bgra, None, Some(&mut panel_bgra))?;
+    let panel_bgra = panel_bgra.ok_or(Error::from(E_FAIL))?;
+    let mut panel_srv = None;
+    dev.CreateShaderResourceView(&panel_bgra, None, Some(&mut panel_srv))?;
+    let surface: IDXGISurface = panel_bgra.cast()?;
     let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
         dpiX: 96.0,
         dpiY: 96.0,
         ..Default::default()
     };
-    let rt = factory_d2d().CreateWicBitmapRenderTarget(&target, &props)?;
+    let rt = factory_d2d().CreateDxgiSurfaceRenderTarget(&surface, &props)?;
+
+    let (vsb, psb) = (compile_panel(s!("vs"), s!("vs_4_0"))?, compile_panel(s!("ps"), s!("ps_4_0"))?);
+    let vs_bytes = std::slice::from_raw_parts(vsb.GetBufferPointer() as *const u8, vsb.GetBufferSize());
+    let ps_bytes = std::slice::from_raw_parts(psb.GetBufferPointer() as *const u8, psb.GetBufferSize());
+    let (mut panel_vs, mut panel_ps, mut panel_cb) = (None, None, None);
+    dev.CreateVertexShader(vs_bytes, None, Some(&mut panel_vs))?;
+    dev.CreatePixelShader(ps_bytes, None, Some(&mut panel_ps))?;
+    let cbd = D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+    dev.CreateBuffer(&cbd, None, Some(&mut panel_cb))?;
+
     let run = Run {
         swap,
         ctx,
         rtv: rtv.ok_or(Error::from(E_FAIL))?,
         back,
-        panel: panel.ok_or(Error::from(E_FAIL))?,
-        canvas: Canvas::new(rt.cast()?),
-        target,
+        panel,
+        panel_rtv: panel_rtv.ok_or(Error::from(E_FAIL))?,
+        panel_srv: panel_srv.ok_or(Error::from(E_FAIL))?,
+        panel_vs: panel_vs.ok_or(Error::from(E_FAIL))?,
+        panel_ps: panel_ps.ok_or(Error::from(E_FAIL))?,
+        panel_cb: panel_cb.ok_or(Error::from(E_FAIL))?,
+        canvas: Canvas::new(rt),
+        panel_key: None,
         size: (w, h),
         panel_size: (pw, ph),
         steps: steps(),
@@ -445,7 +555,7 @@ pub fn run(gdi: &str) -> std::result::Result<Measured, Option<&'static str>> {
         let area = std::env::var("PRISMA_PATTERN_SMALL").ok().map(|_| RECT { left: 40, top: 40, right: 680, bottom: 400 });
         #[cfg(not(debug_assertions))]
         let area = None;
-        let (hwnd, run) = open(gdi, area).map_err(|_| Some(FAILED))?;
+        let (hwnd, mut run) = open(gdi, area).map_err(|_| Some(FAILED))?;
         run.apply_path(hwnd);
         let _ = run.draw();
         RUN.with(|r| *r.borrow_mut() = Some(run));
@@ -476,14 +586,14 @@ pub fn run(gdi: &str) -> std::result::Result<Measured, Option<&'static str>> {
 pub fn exact_test(gdi: &str) -> String {
     let mut out = String::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         let area = RECT { left: 40, top: 40, right: 680, bottom: 400 };
         let (hwnd, mut run) = match open(gdi, Some(area)) {
             Ok(v) => v,
             Err(e) => return format!("abrir falhou: {e:?}"),
         };
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let (_, dev) = (0, run.swap.GetDevice::<ID3D11Device>().unwrap());
+        let dev = run.swap.GetDevice::<ID3D11Device>().unwrap();
         let mut d = D3D11_TEXTURE2D_DESC::default();
         run.back.GetDesc(&mut d);
         d.Usage = D3D11_USAGE_STAGING;

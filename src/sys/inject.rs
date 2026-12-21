@@ -38,6 +38,17 @@ pub const PACE_LATENT: u32 = 3;
 pub const PACE_DEFAULT: u8 = PACE_FRONT as u8;
 pub const PACE_LABELS: [&str; 4] = ["Async (VRR)", "Front-Edge", "Reflex", "Latent Sync"];
 
+/// Flags de recursos avançados do HDR 10x (espelham `hook/src/lib.rs`).
+pub const HDR_FLAG_DEBAND: u32 = 1 << 0;
+pub const HDR_FLAG_AUTO_KNEE: u32 = 1 << 1;
+pub const HDR_FLAG_ANTI_ABL: u32 = 1 << 2;
+pub const HDR_FLAG_FSE_PROMOTE: u32 = 1 << 3;
+
+/// Modos do Inspetor HDR ao vivo no jogo (`0` desligado, `1` Nits, `2` Gamut BT.2020, `3` Dividido).
+pub const INSPECTOR_OFF: u32 = 0;
+pub const INSPECTOR_SPLIT: u32 = 3;
+pub const INSPECTOR_LABELS: [&str; 4] = ["Desligado", "Mapa de Nits", "Gamut BT.2020", "Dividido"];
+
 /// Mesmo formato de `hook/src/lib.rs`.
 #[repr(C)]
 struct Shared {
@@ -90,9 +101,26 @@ struct Shared {
     reflex_active: AtomicU32,
     wait_method: AtomicU32,
     pace_reserved: AtomicU32,
+    // --- Fase 4: HDR 10x (append-only, espelha `hook/src/lib.rs`) ---
+    hdr_flags: AtomicU32,
+    hdr_inspector: AtomicU32,
+    hdr_black_toe: AtomicU32,
+    hdr_abl_limit: AtomicU32,
+    scan_fall: AtomicU32,
+    scan_entropy: AtomicU32,
+    scan_mid_ratio: AtomicU32,
+    scan_live_peak: AtomicU32,
+    scan_live_fall: AtomicU32,
+    hdr_dyn_peak: AtomicU32,
+    hdr_abl_gain: AtomicU32,
+    hdr_win_active: AtomicU32,
+    vk_present_us: AtomicU32,
+    scan_heartbeat: AtomicU32,
+    hdr_extra_reserved0: AtomicU32,
+    hdr_extra_reserved1: AtomicU32,
 }
 
-const _: () = assert!(std::mem::size_of::<Shared>() == 208);
+const _: () = assert!(std::mem::size_of::<Shared>() == 272);
 
 /// `Shared::hdr_split` do gancho: um passe de tela cheia depois da interface juntou tudo de novo.
 pub const SPLIT_LATE: u32 = 2;
@@ -116,6 +144,34 @@ pub struct Hdr {
     pub src_paper: f32,
     /// Contraste da curva: 0 é neutro; de -0,5 a 0,5 (a inclinação no meio vai de 0,5 a 1,5).
     pub contrast: f32,
+    /// Máscara `HDR_FLAG_*` (bit0 deband+IGN, bit1 Auto-Knee, bit2 Anti-ABL, bit3 FSE->Flip).
+    pub flags: u32,
+    /// Perceptual Black Floor Fix em nits (0..=5).
+    pub black_toe: f32,
+    /// Limite alvo de MaxFALL do estabilizador OLED Anti-ABL em nits (80..=600).
+    pub abl_limit: f32,
+    /// Modo do Inspetor ao vivo (`INSPECTOR_*`).
+    pub inspector: u32,
+}
+
+/// Métricas extras do Analisar (mantém `Scan` intacto para `config.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScanExtra {
+    pub fall: f32,
+    pub entropy: f32,
+    pub mid_ratio: f32,
+}
+
+/// Telemetria ao vivo escrita pelo gancho (Inspetor, Auto-Knee, Anti-ABL, Win+Alt+B e Vulkan).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HdrTelemetry {
+    pub live_peak: f32,
+    pub live_fall: f32,
+    pub dyn_peak: f32,
+    pub abl_gain: f32,
+    pub win_hdr_active: bool,
+    pub vk_present_us: u32,
+    pub inspector: u32,
 }
 
 /// O que o Analisar mediu, em nits: pico e preto (o mais claro e o mais escuro dos quadros), p99,9 e p99 do
@@ -140,8 +196,20 @@ impl Hdr {
         let (peak, full, black) = p.map_or((1000.0, 400.0, 0.0), |p| (p.peak, p.full, p.black));
         let peak = if peak > 80.0 { peak } else { 1000.0 };
         // Paper white até o brilho de tela inteira branca: o brilho médio não aciona o limitador da TV.
-        let paper = 200f32.min(if full > 80.0 { full } else { peak });
-        Self { on: true, peak, paper, gamma: 2.2, sat: 1.0, boost: 1.0, black: black.clamp(0.0, 1.0), ..Self::default() }
+        let full_ok = if full > 80.0 { full } else { peak };
+        let paper = 200f32.min(full_ok);
+        Self {
+            on: true,
+            peak,
+            paper,
+            gamma: 2.2,
+            sat: 1.0,
+            boost: 1.0,
+            black: black.clamp(0.0, 1.0),
+            flags: HDR_FLAG_DEBAND,
+            abl_limit: full_ok.clamp(80.0, 600.0),
+            ..Self::default()
+        }
     }
 }
 
@@ -474,7 +542,23 @@ pub fn is_crash(code: u32) -> bool {
 
 fn write_hdr(s: &Shared, h: &Hdr) {
     s.hdr_on.store(h.on as u32, Relaxed);
-    for (at, v) in [(&s.hdr_peak, h.peak), (&s.hdr_paper, h.paper), (&s.hdr_gamma, h.gamma), (&s.hdr_sat, h.sat), (&s.hdr_boost, h.boost), (&s.hdr_black, h.black), (&s.hdr_ui, h.ui), (&s.hdr_src_peak, h.src_peak), (&s.hdr_src_black, h.src_black), (&s.hdr_src_paper, h.src_paper), (&s.hdr_contrast, h.contrast)] {
+    s.hdr_flags.store(h.flags, Relaxed);
+    s.hdr_inspector.store(h.inspector, Relaxed);
+    for (at, v) in [
+        (&s.hdr_peak, h.peak),
+        (&s.hdr_paper, h.paper),
+        (&s.hdr_gamma, h.gamma),
+        (&s.hdr_sat, h.sat),
+        (&s.hdr_boost, h.boost),
+        (&s.hdr_black, h.black),
+        (&s.hdr_ui, h.ui),
+        (&s.hdr_src_peak, h.src_peak),
+        (&s.hdr_src_black, h.src_black),
+        (&s.hdr_src_paper, h.src_paper),
+        (&s.hdr_contrast, h.contrast),
+        (&s.hdr_black_toe, h.black_toe),
+        (&s.hdr_abl_limit, h.abl_limit),
+    ] {
         at.store(v.to_bits(), Relaxed);
     }
 }
@@ -505,7 +589,24 @@ impl HdrLive {
     pub fn get(&self) -> Hdr {
         let s = self.shared();
         let f = |a: &AtomicU32| f32::from_bits(a.load(Relaxed));
-        Hdr { on: s.hdr_on.load(Relaxed) != 0, peak: f(&s.hdr_peak), paper: f(&s.hdr_paper), gamma: f(&s.hdr_gamma), sat: f(&s.hdr_sat), boost: f(&s.hdr_boost), black: f(&s.hdr_black), ui: f(&s.hdr_ui), src_peak: f(&s.hdr_src_peak), src_black: f(&s.hdr_src_black), src_paper: f(&s.hdr_src_paper), contrast: f(&s.hdr_contrast) }
+        Hdr {
+            on: s.hdr_on.load(Relaxed) != 0,
+            peak: f(&s.hdr_peak),
+            paper: f(&s.hdr_paper),
+            gamma: f(&s.hdr_gamma),
+            sat: f(&s.hdr_sat),
+            boost: f(&s.hdr_boost),
+            black: f(&s.hdr_black),
+            ui: f(&s.hdr_ui),
+            src_peak: f(&s.hdr_src_peak),
+            src_black: f(&s.hdr_src_black),
+            src_paper: f(&s.hdr_src_paper),
+            contrast: f(&s.hdr_contrast),
+            flags: s.hdr_flags.load(Relaxed),
+            black_toe: f(&s.hdr_black_toe),
+            abl_limit: f(&s.hdr_abl_limit),
+            inspector: s.hdr_inspector.load(Relaxed),
+        }
     }
 
     /// Saída do jogo no último quadro (0 SDR, 1 HDR10, 2 scRGB) e quadros desenhados pelo passe do HDR.
@@ -548,6 +649,41 @@ impl HdrLive {
         }
         let f = |a: &AtomicU32| f32::from_bits(a.load(Relaxed));
         Some(Scan { frames: s.scan_frames.load(Relaxed), peak: f(&s.scan_peak), p999: f(&s.scan_p999), p99: f(&s.scan_p99), med: f(&s.scan_med), black: f(&s.scan_black), ui: f(&s.scan_ui), white: f(&s.scan_white), mode: s.scan_mode.load(Relaxed) })
+    }
+
+    /// Métricas extras da medida `gen` (FALL, entropia e razão de meios-tons PQ para `guess_pq` 2.0).
+    pub fn scan_extra(&self, gen: u32) -> Option<ScanExtra> {
+        let s = self.shared();
+        if s.scan_gen.load(Acquire) != gen {
+            return None;
+        }
+        let f = |a: &AtomicU32| f32::from_bits(a.load(Relaxed));
+        Some(ScanExtra { fall: f(&s.scan_fall), entropy: f(&s.scan_entropy), mid_ratio: f(&s.scan_mid_ratio) })
+    }
+
+    /// Telemetria ao vivo do quadro (MaxCLL, FALL, pico dinâmico do Auto-Knee, ganho Anti-ABL, Win+Alt+B e Vulkan).
+    pub fn telemetry(&self) -> HdrTelemetry {
+        let s = self.shared();
+        let f = |a: &AtomicU32| f32::from_bits(a.load(Relaxed));
+        let abl = f(&s.hdr_abl_gain);
+        HdrTelemetry {
+            live_peak: f(&s.scan_live_peak),
+            live_fall: f(&s.scan_live_fall),
+            dyn_peak: f(&s.hdr_dyn_peak),
+            abl_gain: if abl.is_finite() && abl > 0.0 { abl } else { 1.0 },
+            win_hdr_active: s.hdr_win_active.load(Relaxed) != 0,
+            vk_present_us: s.vk_present_us.load(Relaxed),
+            inspector: s.hdr_inspector.load(Relaxed),
+        }
+    }
+
+    /// Ativa/desativa o modo heartbeat 1-em-120 quadros no `GUESS_SCAN` após confirmar SDR de 10 bits estável.
+    pub fn set_scan_heartbeat(&self, on: bool) {
+        self.shared().scan_heartbeat.store(on as u32, Relaxed);
+    }
+
+    pub fn scan_heartbeat(&self) -> bool {
+        self.shared().scan_heartbeat.load(Relaxed) != 0
     }
 
     pub fn set(&self, h: &Hdr) {

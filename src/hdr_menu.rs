@@ -1,8 +1,7 @@
 //! Menu do HDR do Prisma por cima do jogo: o atalho abre, os ajustes vão ao vivo pela memória
-//! compartilhada e, ao fechar com mudanças, ele pergunta se salva no perfil do jogo. O jogo segue
-//! com o foco: as teclas do menu chegam como atalhos registrados só enquanto ele está aberto, e o
-//! controle navega por `nav::menu_feed` (direcional como as setas, A como Enter, B como Esc).
-//! Analisar mede por uns segundos o que o jogo entrega e refaz o Automático com isso.
+//! compartilhada (incluindo Inspetor de Nits / Gamut BT.2020 ao vivo, Black Floor Toe, Auto-Knee,
+//! OLED Anti-ABL, Debanding e telemetria `MaxCLL`/`FALL` em tempo real) e, ao fechar com mudanças,
+//! pergunta se salva no perfil do jogo (`config.ini` + `hdr_extra.ini`).
 
 use std::time::{Duration, Instant};
 
@@ -14,18 +13,28 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::HdrGame;
 use crate::overlays::{focus_monitor, register};
 use crate::sys::autohdr;
-use crate::sys::inject::{Hdr, HdrLive};
+use crate::sys::inject::{
+    Hdr, HdrLive, HdrTelemetry, HDR_FLAG_ANTI_ABL, HDR_FLAG_AUTO_KNEE, HDR_FLAG_DEBAND,
+    INSPECTOR_LABELS, INSPECTOR_OFF, INSPECTOR_SPLIT,
+};
 use crate::ui::gfx::*;
 use crate::ui::layered::{create_overlay, Layered};
 use crate::ui::{Ui, UiState};
 
-const W: f32 = 460.0;
+const W: f32 = 492.0;
 const PAD: f32 = 16.0;
-/// Os ajustes, um por linha.
-const KNOBS_H: f32 = crate::pages::hdr::KNOBS.len() as f32 * 48.0;
+/// Os 8 ajustes principais, um por linha.
+const KNOBS_N: usize = crate::pages::hdr::KNOBS.len();
+const KNOBS_H: f32 = KNOBS_N as f32 * 48.0;
+/// Linhas extras navegáveis no menu: Black Floor Toe, Inspetor ao vivo, toggles (Deband/Auto-Knee/Anti-ABL) e botões.
+const ROW_TOE: usize = KNOBS_N;
+const ROW_INSPECTOR: usize = KNOBS_N + 1;
+const ROW_TOGGLES: usize = KNOBS_N + 2;
+const ROW_BUTTONS: usize = KNOBS_N + 3;
+const TOTAL_ROWS: usize = KNOBS_N + 4;
 /// Teclas do menu; o atalho de cada uma é a posição + 1.
 const KEYS: [VIRTUAL_KEY; 6] = [VK_ESCAPE, VK_RETURN, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT];
-/// Confere duas vezes por segundo se o jogo ainda está aberto e em foco.
+/// Confere duas vezes por segundo se o jogo ainda está aberto e atualiza telemetria ao vivo.
 const TIMER_GAME: usize = 1;
 /// Analisar: quanto tempo mede e quantos quadros precisam contar (fora pausa e carregamento).
 const SCAN_TIME: Duration = Duration::from_secs(10);
@@ -44,6 +53,7 @@ pub struct HdrMenu {
     /// Posição do jogo em `hdr_games`; sem ela não há perfil onde salvar.
     game: Option<usize>,
     pid: u32,
+    exe: String,
     name: String,
     start: Hdr,
     now: Hdr,
@@ -58,9 +68,9 @@ pub struct HdrMenu {
     /// O que a última análise mediu, ou por que não mediu.
     note: String,
     asking: bool,
-    /// Linha do ajuste que as setas mudam; a seguinte à do último ajuste é a dos botões.
+    /// Linha selecionada (0..7 knobs, 8 Black Floor Toe, 9 Inspetor, 10 toggles, 11 botões).
     row: usize,
-    /// Na linha dos botões, o escolhido (`BUTTONS`); `press` o aperta no próximo desenho.
+    /// Coluna selecionada nas linhas com múltiplos controles (`ROW_TOGGLES` e `ROW_BUTTONS`).
     col: usize,
     press: bool,
 }
@@ -91,6 +101,26 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 
+fn telemetry_line(t: &HdrTelemetry) -> String {
+    let mut parts = Vec::new();
+    if t.live_peak > 0.0 || t.live_fall > 0.0 {
+        parts.push(format!("MaxCLL {:.0} nits · FALL {:.0} nits", t.live_peak, t.live_fall));
+    }
+    if t.dyn_peak > 0.0 {
+        parts.push(format!("Auto-Knee {:.0} nits", t.dyn_peak));
+    }
+    if t.abl_gain < 0.995 {
+        parts.push(format!("ABL {:.0}%", t.abl_gain * 100.0));
+    }
+    if !t.win_hdr_active {
+        parts.push("Win HDR: OFF (SDR)".into());
+    }
+    if t.vk_present_us > 0 {
+        parts.push(format!("Vk {:.1} ms", t.vk_present_us as f32 / 1000.0));
+    }
+    parts.join(" · ")
+}
+
 impl HdrMenu {
     pub fn new() -> Self {
         register(w!("PrismaHdrMenu"), menu_proc);
@@ -104,6 +134,7 @@ impl HdrMenu {
             live: None,
             game: None,
             pid: 0,
+            exe: String::new(),
             name: String::new(),
             start: h,
             now: h,
@@ -128,12 +159,13 @@ impl HdrMenu {
         crate::capture::hide_from_capture(self.surface.hwnd);
     }
 
-    fn open(&mut self, live: HdrLive, game: Option<(usize, &HdrGame)>, pid: u32, name: String, cal: Hdr) {
+    fn open(&mut self, live: HdrLive, game: Option<(usize, &HdrGame)>, pid: u32, exe: String, name: String, cal: Hdr) {
         self.start = live.get();
         self.now = self.start;
         self.live = Some(live);
         self.game = game.map(|g| g.0);
         self.pid = pid;
+        self.exe = exe;
         self.name = name;
         self.cal = cal;
         self.base = game.map_or(cal, |g| autohdr::auto_base(cal, g.1));
@@ -149,7 +181,6 @@ impl HdrMenu {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             for (i, k) in KEYS.into_iter().enumerate() {
-                // Esc e Enter sem repetir: segurar não fecha e já salva. As setas repetem.
                 let once = if i < 2 { MOD_NOREPEAT } else { HOT_KEY_MODIFIERS(0) };
                 let _ = RegisterHotKey(Some(hwnd), i as i32 + 1, once, k.0 as u32);
             }
@@ -175,7 +206,6 @@ impl HdrMenu {
         }
     }
 
-    /// O jogo fechou ou saiu da frente: o menu some e solta as teclas. Os ajustes ficam valendo.
     fn watch(&mut self) {
         let front = crate::sys::procs::window_pid(unsafe { GetForegroundWindow() });
         if self.is_open() && (front != self.pid || !crate::sys::procs::is_alive(self.pid)) {
@@ -183,13 +213,24 @@ impl HdrMenu {
         }
     }
 
-    /// Setas para os lados: um centésimo da faixa do ajuste escolhido.
+    /// Setas para os lados: muda o slider escolhido, cicla o Inspetor ou move entre toggles/botões.
     fn step(&mut self, dir: f32) {
-        let (_, lo, hi) = crate::pages::hdr::KNOBS[self.row];
-        let mut h = self.now;
-        let v = crate::pages::hdr::knob(&mut h, self.row);
-        *v = (*v + dir * (hi - lo) / 100.0).clamp(lo, hi);
-        self.set(h);
+        if self.row < KNOBS_N {
+            let (_, lo, hi) = crate::pages::hdr::KNOBS[self.row];
+            let mut h = self.now;
+            let v = crate::pages::hdr::knob(&mut h, self.row);
+            *v = (*v + dir * (hi - lo) / 100.0).clamp(lo, hi);
+            self.set(h);
+        } else if self.row == ROW_TOE {
+            let mut h = self.now;
+            h.black_toe = (h.black_toe + dir * 0.05).clamp(0.0, 5.0);
+            self.set(h);
+        } else if self.row == ROW_INSPECTOR {
+            let mut h = self.now;
+            let n = INSPECTOR_LABELS.len() as i32;
+            h.inspector = ((h.inspector as i32 + if dir > 0.0 { 1 } else { n - 1 }) % n) as u32;
+            self.set(h);
+        }
     }
 
     fn set(&mut self, h: Hdr) {
@@ -223,23 +264,24 @@ impl HdrMenu {
     fn redraw(&mut self) -> Option<Act> {
         let mon = focus_monitor();
         let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.surface.hwnd) } as f32 / 96.0;
-        // A aba HDR pode ter mudado os valores do jogo com o menu aberto.
+        let tel = self.live.as_ref().map(|l| l.telemetry()).unwrap_or_default();
         if let Some(l) = &self.live {
             self.now = l.get();
         }
-        let h = if self.asking { 150.0 } else { 54.0 + KNOBS_H + 8.0 + 26.0 + 34.0 + PAD };
-        // Canto superior esquerdo: o medidor fica no direito.
+        let tel_str = telemetry_line(&tel);
+        let extra_h = 44.0 + 38.0 + 38.0 + if tel_str.is_empty() { 0.0 } else { 22.0 };
+        let h = if self.asking { 150.0 } else { 54.0 + KNOBS_H + extra_h + 10.0 + 26.0 + 34.0 + PAD };
         let (x, y) = (mon.left + (24.0 * scale) as i32, mon.top + (24.0 * scale) as i32);
         let (mut act, mut now, mut moved, mut to_auto, mut scan) = (None, self.now, false, false, false);
         let (asking, base, auto, can_save, row) = (self.asking, self.base, self.auto, self.game.is_some(), self.row);
-        let on_buttons = row == crate::pages::hdr::KNOBS.len();
-        let (col, press) = (on_buttons.then_some(self.col), std::mem::take(&mut self.press));
-        // O botão escolhido pelas setas ou pelo controle: contorno, e Enter (A) aperta.
-        let pick = |u: &mut Ui, i: usize, r: Rect| {
-            if col == Some(i) {
+        let on_buttons = row == ROW_BUTTONS;
+        let on_toggles = row == ROW_TOGGLES;
+        let (col, press) = ((on_buttons || on_toggles).then_some(self.col), std::mem::take(&mut self.press));
+        let pick = |u: &mut Ui, active_row: bool, i: usize, r: Rect| {
+            if active_row && col == Some(i) {
                 u.c.round(rect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0), 10.0, ACCENT);
             }
-            press && col == Some(i)
+            active_row && press && col == Some(i)
         };
         let title = format!("{} · {}", crate::i18n::tr("HDR do Prisma"), self.name);
         let note = match (self.scanning, &self.live) {
@@ -265,23 +307,84 @@ impl HdrMenu {
                 u.c.text(rect(PAD, 12.0, W - 2.0 * PAD - 110.0, 26.0), &title, 14.0, WHITE, Align::Left, Weight::Semibold);
                 let (way, color) = if auto { ("Automático", ACCENT) } else { ("Manual", TEXT2) };
                 u.c.text(rect(W - PAD - 110.0, 12.0, 110.0, 26.0), way, 13.0, color, Align::Right, Weight::Regular);
-                if !on_buttons {
+                if row < KNOBS_N {
                     u.c.round(rect(PAD - 8.0, 54.0 + row as f32 * 48.0 - 6.0, W - 2.0 * PAD + 16.0, 42.0), 8.0, rgb(0x262a33));
                 }
                 moved = crate::pages::hdr::knobs(&mut u, "hm-k", rect(PAD, 54.0, W - 2.0 * PAD, KNOBS_H), 1, &mut now, auto.then_some(base));
+
+                // Linha 8: Perceptual Black Floor Toe (0..5 nits)
+                let mut ey = 54.0 + KNOBS_H;
+                if row == ROW_TOE {
+                    u.c.round(rect(PAD - 8.0, ey - 4.0, W - 2.0 * PAD + 16.0, 38.0), 8.0, rgb(0x262a33));
+                }
+                let lbl_w = 136.0;
+                let val_w = 88.0;
+                let inner_w = W - 2.0 * PAD;
+                u.c.text_fit(rect(PAD, ey, lbl_w, 30.0), "Piso de preto (Toe)", 13.0, TEXT2, Align::Left, Weight::Regular);
+                let mut t_toe = (now.black_toe / 5.0).clamp(0.0, 1.0);
+                if u.slider("hm-toe", rect(PAD + lbl_w + 6.0, ey + 3.0, (inner_w - lbl_w - val_w - 12.0).max(50.0), 24.0), &mut t_toe) {
+                    now.black_toe = (t_toe * 5.0 * 20.0).round() / 20.0;
+                    moved = true;
+                }
+                let toe_lbl = if now.black_toe < 0.01 { "Off".to_string() } else { format!("{:.2} nits", now.black_toe) };
+                u.c.text_fit_raw(rect(PAD + inner_w - val_w, ey, val_w, 30.0), &toe_lbl, 13.0, TEXT, Align::Right, Weight::Semibold);
+                ey += 44.0;
+
+                // Linha 9: Inspetor HDR ao vivo (Mapa de Nits / Gamut BT.2020 / Dividido)
+                if row == ROW_INSPECTOR {
+                    u.c.round(rect(PAD - 8.0, ey - 4.0, inner_w + 16.0, 36.0), 8.0, rgb(0x262a33));
+                }
+                u.c.text_fit(rect(PAD, ey, 136.0, 28.0), "Inspetor ao vivo", 13.0, TEXT2, Align::Left, Weight::Regular);
+                let insp_idx = (now.inspector as usize).min(INSPECTOR_LABELS.len() - 1);
+                let insp_r = rect(PAD + 142.0, ey, inner_w - 142.0, 28.0);
+                if (row == ROW_INSPECTOR && press) | u.pill_chip("hm-insp", insp_r, INSPECTOR_LABELS[insp_idx], now.inspector != INSPECTOR_OFF, if now.inspector != INSPECTOR_OFF { VIOLET } else { TEXT2 }) {
+                    now.inspector = (now.inspector + 1) % (INSPECTOR_SPLIT + 1);
+                    moved = true;
+                }
+                ey += 38.0;
+
+                // Linha 10: Toggles rápidos (Deband + IGN, Auto-Knee Dinâmico, OLED Anti-ABL)
+                let tw = (inner_w - 16.0) / 3.0;
+                let chips: [(u32, &str, Color); 3] = [
+                    (HDR_FLAG_DEBAND, "Deband + IGN", ACCENT),
+                    (HDR_FLAG_AUTO_KNEE, "Auto-Knee", OK),
+                    (HDR_FLAG_ANTI_ABL, "Anti-ABL", WARN),
+                ];
+                for (ci, (bit, lbl, col_c)) in chips.into_iter().enumerate() {
+                    let cr = rect(PAD + ci as f32 * (tw + 8.0), ey, tw, 28.0);
+                    let on = now.flags & bit != 0;
+                    if pick(&mut u, on_toggles, ci, cr) | u.pill_chip(&format!("hm-f{ci}"), cr, lbl, on, col_c) {
+                        now.flags ^= bit;
+                        moved = true;
+                    }
+                }
+                ey += 38.0;
+
+                // Telemetria ao vivo (MaxCLL / FALL / Auto-Knee / ABL / Win+Alt+B / Vulkan timing)
+                if !tel_str.is_empty() {
+                    u.c.text_fit_raw(rect(PAD, ey, inner_w, 20.0), &tel_str, 12.0, ACCENT, Align::Left, Weight::Semibold);
+                }
+
                 let by = h - PAD - 34.0;
-                u.c.text(rect(PAD, by - 30.0, W - 2.0 * PAD, 24.0), &note, 12.0, TEXT2, Align::Left, Weight::Regular);
-                let r = rect(PAD, by, 180.0, 34.0);
-                if pick(&mut u, 0, r) | u.button("hm-cal", r, "Voltar ao automático", false) {
-                    now = Hdr { on: now.on, ..base };
+                u.c.text(rect(PAD, by - 30.0, inner_w, 24.0), &note, 12.0, TEXT2, Align::Left, Weight::Regular);
+                let r = rect(PAD, by, 188.0, 34.0);
+                if pick(&mut u, on_buttons, 0, r) | u.button("hm-cal", r, "Voltar ao automático", false) {
+                    now = Hdr {
+                        on: now.on,
+                        flags: now.flags,
+                        black_toe: now.black_toe,
+                        abl_limit: now.abl_limit,
+                        inspector: now.inspector,
+                        ..base
+                    };
                     (moved, to_auto) = (true, true);
                 }
-                let r = rect(PAD + 190.0, by, 120.0, 34.0);
-                if can_save && (pick(&mut u, 1, r) | u.button("hm-scan", r, if scanning { "Analisando" } else { "Analisar" }, false)) {
+                let r = rect(PAD + 198.0, by, 130.0, 34.0);
+                if can_save && (pick(&mut u, on_buttons, 1, r) | u.button("hm-scan", r, if scanning { "Analisando" } else { "Analisar" }, false)) {
                     scan = !scanning;
                 }
-                let r = rect(W - PAD - 110.0, by, 110.0, 34.0);
-                if pick(&mut u, 2, r) | u.button("hm-close", r, "Fechar", true) {
+                let r = rect(W - PAD - 116.0, by, 116.0, 34.0);
+                if pick(&mut u, on_buttons, 2, r) | u.button("hm-close", r, "Fechar", true) {
                     act = Some(Act::Close);
                 }
             }
@@ -292,12 +395,10 @@ impl HdrMenu {
         }
         self.auto |= to_auto;
         if let (true, Some(l)) = (scan, &self.live) {
-            // Número novo a cada medida, também entre aberturas do Prisma: o gancho recomeça a soma.
             let gen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u32) | 1;
             l.scan_set(gen);
             self.scanning = Some((gen, Instant::now()));
         }
-        // Sem perfil no config não há o que perguntar.
         if matches!(act, Some(Act::Close)) && !can_save {
             act = None;
             self.hide();
@@ -305,8 +406,11 @@ impl HdrMenu {
         act
     }
 
+    /// Ignora `inspector` ao decidir se pergunta "Salvar?" (abrir o heatmap para conferir não altera o perfil).
     fn changed(&self) -> bool {
-        self.now != self.start || self.auto != self.start_auto
+        let a = Hdr { inspector: INSPECTOR_OFF, ..self.now };
+        let b = Hdr { inspector: INSPECTOR_OFF, ..self.start };
+        a != b || self.auto != self.start_auto
     }
 }
 
@@ -322,18 +426,27 @@ impl crate::app::App {
             return;
         };
         let game = self.cfg.hdr_games.iter().enumerate().find(|g| g.1.exe.eq_ignore_ascii_case(&exe));
-        // A calibração da tela onde o jogo está, a mesma que a aba HDR mostra para ela.
         let cal = autohdr::calibrated(&self.cfg, &crate::overlays::monitor_name(front));
         let name = crate::pages::app_name(&exe).to_string();
-        self.hdr_menu.open(live, game, pid, name, cal);
+        self.hdr_menu.open(live, game, pid, exe, name, cal);
     }
 
-    /// Meio segundo: o menu some sem o jogo na frente e o Analisar mostra quantos quadros já somou. No
-    /// fim guarda a medida no perfil do jogo e refaz o Automático com ela, mantendo o ajuste fino.
+    /// Meio segundo: fecha sem o jogo na frente, atualiza telemetria ao vivo (`MaxCLL`/`FALL`/Auto-Knee/ABL)
+    /// e conclui o Analisar quando terminar.
     pub(crate) fn hdr_menu_watch(&mut self) {
         let m = &mut self.hdr_menu;
         m.watch();
-        let (Some((gen, since)), Some(live)) = (m.scanning, &m.live) else { return };
+        if !m.is_open() {
+            return;
+        }
+        let Some((gen, since)) = m.scanning else {
+            // Atualiza telemetria ao vivo quando Inspetor, Auto-Knee ou Anti-ABL estão ativos.
+            if m.now.inspector != 0 || (m.now.flags & (HDR_FLAG_AUTO_KNEE | HDR_FLAG_ANTI_ABL)) != 0 {
+                m.redraw();
+            }
+            return;
+        };
+        let Some(live) = &m.live else { return };
         if since.elapsed() < SCAN_TIME {
             m.redraw();
             return;
@@ -345,11 +458,18 @@ impl crate::app::App {
             (Some(sc), Some(g)) => {
                 g.scan = Some(sc);
                 let base = autohdr::auto_base(m.cal, g);
-                let now = if m.auto { autohdr::tuned(base, &autohdr::tune_of(m.base, m.now)) } else { Hdr { src_peak: base.src_peak, src_black: base.src_black, src_paper: base.src_paper, ..m.now } };
+                let mut now = if m.auto {
+                    autohdr::tuned(base, &autohdr::tune_of(m.base, m.now))
+                } else {
+                    Hdr { src_peak: base.src_peak, src_black: base.src_black, src_paper: base.src_paper, ..m.now }
+                };
+                now.flags = m.now.flags;
+                now.black_toe = m.now.black_toe;
+                now.abl_limit = m.now.abl_limit;
+                now.inspector = m.now.inspector;
                 let quiet = !m.changed();
                 (m.base, m.note) = (base, crate::pages::hdr::scan_text(&sc));
                 m.set(now);
-                // Sem mudança pendente a medida já vai para o disco; com ela, vai junto ao salvar ou descartar.
                 if quiet {
                     m.start = m.now;
                     self.cfg.save();
@@ -380,23 +500,30 @@ impl crate::app::App {
         }
     }
 
-    /// Esc fecha; Enter fecha ou, na linha dos botões, aperta o escolhido. Na pergunta, Enter salva e
-    /// Esc descarta. Setas: para cima e para baixo a linha (ajustes e, por último, os botões), para os
-    /// lados o valor ou o botão.
     fn hdr_menu_keydown(&mut self, k: VIRTUAL_KEY) {
         let m = &mut self.hdr_menu;
-        let n = crate::pages::hdr::KNOBS.len();
-        // Sem perfil do jogo não há Analisar.
         let scan = m.game.is_some();
         match (k, m.asking) {
             (VK_RETURN, true) => return self.hdr_menu_act(Act::Save),
             (VK_ESCAPE, true) => return self.hdr_menu_act(Act::Discard),
-            (VK_RETURN, false) if m.row == n => m.press = true,
+            (VK_RETURN, false) if matches!(m.row, ROW_INSPECTOR | ROW_TOGGLES | ROW_BUTTONS) => m.press = true,
             (VK_ESCAPE | VK_RETURN, false) => return self.hdr_menu_close(),
-            (VK_UP, false) => m.row = (m.row + n) % (n + 1),
-            (VK_DOWN, false) => m.row = (m.row + 1) % (n + 1),
-            (VK_LEFT, false) if m.row == n => m.col = if m.col == BUTTONS - 1 && scan { 1 } else { 0 },
-            (VK_RIGHT, false) if m.row == n => m.col = if m.col == 0 && scan { 1 } else { BUTTONS - 1 },
+            (VK_UP, false) => {
+                m.row = (m.row + TOTAL_ROWS - 1) % TOTAL_ROWS;
+                if m.row == ROW_BUTTONS && !scan && m.col == 1 {
+                    m.col = 0;
+                }
+            }
+            (VK_DOWN, false) => {
+                m.row = (m.row + 1) % TOTAL_ROWS;
+                if m.row == ROW_BUTTONS && !scan && m.col == 1 {
+                    m.col = 0;
+                }
+            }
+            (VK_LEFT, false) if m.row == ROW_BUTTONS => m.col = if m.col == BUTTONS - 1 && scan { 1 } else { 0 },
+            (VK_RIGHT, false) if m.row == ROW_BUTTONS => m.col = if m.col == 0 && scan { 1 } else { BUTTONS - 1 },
+            (VK_LEFT, false) if m.row == ROW_TOGGLES => m.col = (m.col + 2) % 3,
+            (VK_RIGHT, false) if m.row == ROW_TOGGLES => m.col = (m.col + 1) % 3,
             (VK_LEFT, false) => m.step(-1.0),
             (VK_RIGHT, false) => m.step(1.0),
             _ => return,
@@ -406,7 +533,6 @@ impl crate::app::App {
         }
     }
 
-    /// O controle no menu: o direcional faz as setas, A o Enter e B o Esc.
     pub(crate) fn hdr_menu_pad(&mut self, c: crate::sys::nav::Cmd) {
         use crate::sys::nav::Cmd;
         if !self.hdr_menu.is_open() {
@@ -433,6 +559,16 @@ impl crate::app::App {
                         g.prisma = Some(m.now);
                     }
                     self.cfg.save();
+                    // Persiste parâmetros estendidos (Black Floor Toe, Deband, Auto-Knee, Anti-ABL) em `hdr_extra.ini`.
+                    let mut extra = autohdr::load_extra();
+                    let mut ge = extra.game(&m.exe);
+                    ge.deband = m.now.flags & HDR_FLAG_DEBAND != 0;
+                    ge.auto_knee = m.now.flags & HDR_FLAG_AUTO_KNEE != 0;
+                    ge.anti_abl = m.now.flags & HDR_FLAG_ANTI_ABL != 0;
+                    ge.black_toe = m.now.black_toe.clamp(0.0, 5.0);
+                    ge.abl_limit = m.now.abl_limit.clamp(80.0, 600.0);
+                    extra.set_game(&m.exe, ge);
+                    autohdr::save_extra(&extra);
                 }
                 m.hide();
                 self.invalidate();
@@ -442,7 +578,6 @@ impl crate::app::App {
                 let start = m.start;
                 m.set(start);
                 m.hide();
-                // Uma análise feita com mudanças pendentes fica no perfil.
                 self.cfg.save();
             }
         }

@@ -38,6 +38,9 @@ pub struct Edid {
     pub dv: Option<DolbyVision>,
     /// Nome do formato de som e canais.
     pub audio: Vec<(&'static str, u8)>,
+    /// EOTFs declarados no bloco CTA-861.3 Static HDR Metadata.
+    pub pq_eotf: bool,
+    pub hlg_eotf: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -70,7 +73,17 @@ pub struct Screen {
     pub profile: Option<Profile>,
     pub adapter: LUID,
     pub source: u32,
+    pub target: u32,
     pub gdi: String,
+    /// Windows 11 24H2/25H2 ACM (Auto Color Management / WCG) e políticas de cor avançada.
+    pub acm_supported: bool,
+    pub acm_active: bool,
+    pub hdr_user_enabled: bool,
+    pub limited_by_policy: bool,
+    /// Origem da leitura do EDID físico (`"NVAPI"`, `"EDID físico (Windows/DDC)"` etc.).
+    pub edid_source: &'static str,
+    /// Perfil SDR padrão associado no Windows Color System (`CPST_STANDARD_DISPLAY_COLOR_MODE`).
+    pub sdr_profile: Option<String>,
 }
 
 /// Caminhos ativos das telas (origem e destino).
@@ -88,10 +101,16 @@ fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
 
 /// Primeira tela que aceita HDR: adaptador, saída e se o HDR está ligado.
 pub fn hdr_output() -> Option<(LUID, u32, bool)> {
+    hdr_output_full().map(|(a, _, t, on)| (a, t, on))
+}
+
+/// Primeira tela que aceita HDR com `source_id` real (`(adapter, source_id, target_id, hdr_on)`).
+pub fn hdr_output_full() -> Option<(LUID, u32, u32, bool)> {
     active_paths()?.iter().find_map(|p| {
         let (adapter, id) = (p.targetInfo.adapterId, p.targetInfo.id);
         let mut color = ColorInfo2::default();
-        (info_type(&mut color, DISPLAYCONFIG_DEVICE_INFO_TYPE(15), adapter, id) && color.value & 0x10 != 0).then_some((adapter, id, color.mode == 2))
+        (info_type(&mut color, DISPLAYCONFIG_DEVICE_INFO_TYPE(15), adapter, id) && color.value & 0x10 != 0)
+            .then_some((p.sourceInfo.adapterId, p.sourceInfo.id, id, color.mode == 2))
     })
 }
 
@@ -124,6 +143,31 @@ pub fn gdi_name(m: windows::Win32::Graphics::Gdi::HMONITOR) -> String {
     mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     let _ = unsafe { GetMonitorInfoW(m, &mut mi as *mut _ as *mut MONITORINFO) };
     wide_text(&mi.szDevice)
+}
+
+/// Adaptador, `source_id` e `target_id` da tela com este nome GDI.
+pub fn output_for_gdi(gdi: &str) -> Option<(LUID, u32, u32)> {
+    let p = path_of(gdi)?;
+    Some((p.sourceInfo.adapterId, p.sourceInfo.id, p.targetInfo.id))
+}
+
+/// Acha o nome GDI da tela ativa pelo nome amigável (`Screen::name`).
+pub fn gdi_for_screen_name(friendly: &str) -> Option<String> {
+    if friendly.is_empty() {
+        return None;
+    }
+    active_paths()?.into_iter().find_map(|p| {
+        let mut tname = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        if !info_type(&mut tname, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, p.targetInfo.adapterId, p.targetInfo.id) {
+            return None;
+        }
+        if !wide_text(&tname.monitorFriendlyDeviceName).eq_ignore_ascii_case(friendly) {
+            return None;
+        }
+        let mut sname = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        info_type(&mut sname, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, p.sourceInfo.adapterId, p.sourceInfo.id)
+            .then(|| wide_text(&sname.viewGdiDeviceName))
+    })
 }
 
 /// Liga ou desliga o HDR e espera a tela chegar lá por até `wait`.
@@ -208,11 +252,18 @@ fn pq(code: f32) -> f32 {
     10000.0 * ((e - c1).max(0.0) / (c2 - c3 * e)).powf(1.0 / m1)
 }
 
-fn hdr_block(b: &[u8]) -> Option<Light> {
-    let peak = 50.0 * 2f32.powf(*b.get(3)? as f32 / 32.0);
-    let full = b.get(4).map_or(0.0, |v| 50.0 * 2f32.powf(*v as f32 / 32.0));
-    let black = b.get(5).map_or(0.0, |v| peak * (*v as f32 / 255.0).powi(2) / 100.0);
-    Some(Light { peak, full, black })
+/// CTA-861.3 Static HDR Metadata Data Block (Extended Tag `0x06`):
+/// `b[1]` = EOTF flags (bit2 PQ ST2084, bit3 HLG), `b[3]` = MaxCLL (`0` = não especificado),
+/// `b[4]` = MaxFALL (`0` = não especificado), `b[5]` = MinLuminance (`peak * (v/255)^2 / 100`).
+fn hdr_block(b: &[u8]) -> (Option<Light>, bool, bool) {
+    let eotf = b.get(1).copied().unwrap_or(0);
+    let pq_eotf = eotf & 0x04 != 0;
+    let hlg_eotf = eotf & 0x08 != 0;
+    let peak = b.get(3).copied().filter(|&v| v > 0).map_or(0.0, |v| 50.0 * 2f32.powf(v as f32 / 32.0));
+    let full = b.get(4).copied().filter(|&v| v > 0).map_or(0.0, |v| 50.0 * 2f32.powf(v as f32 / 32.0));
+    let black = b.get(5).copied().map_or(0.0, |v| if peak > 0.0 { peak * (v as f32 / 255.0).powi(2) / 100.0 } else { 0.0 });
+    let light = (peak > 0.0 || full > 0.0 || black > 0.0).then_some(Light { peak, full, black });
+    (light, pq_eotf, hlg_eotf)
 }
 
 fn dv_block(b: &[u8]) -> DolbyVision {
@@ -241,7 +292,7 @@ fn audio_name(b: &[u8]) -> Option<&'static str> {
 
 pub fn parse(e: &[u8]) -> Edid {
     let mut out = Edid::default();
-    if e.len() < 128 {
+    if e.len() < 128 || e[0..8] != [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00] {
         return out;
     }
     // Cada coordenada tem 10 bits: os 2 de baixo nos bytes 25 e 26, os 8 de cima depois.
@@ -269,7 +320,12 @@ pub fn parse(e: &[u8]) -> Edid {
                         }
                     }
                 }
-                7 if b.first() == Some(&6) => out.light = hdr_block(b),
+                7 if b.first() == Some(&6) => {
+                    let (light, pq_eotf, hlg_eotf) = hdr_block(b);
+                    out.light = light;
+                    out.pq_eotf |= pq_eotf;
+                    out.hlg_eotf |= hlg_eotf;
+                }
                 7 if b.len() > 4 && b[..4] == [1, 0x46, 0xd0, 0x00] => out.dv = Some(dv_block(b)),
                 _ => {}
             }
@@ -402,13 +458,38 @@ fn file_date(path: &std::path::Path) -> String {
 
 /// Nome do arquivo do perfil de HDR que está valendo nesta tela.
 pub fn default_profile(adapter: LUID, source: u32) -> Option<String> {
+    default_profile_kind(adapter, source, CPST_EXTENDED_DISPLAY_COLOR_MODE)
+}
+
+/// Nome do arquivo do perfil SDR que está valendo nesta tela (`CPST_STANDARD_DISPLAY_COLOR_MODE`).
+pub fn default_sdr_profile(adapter: LUID, source: u32) -> Option<String> {
+    default_profile_kind(adapter, source, CPST_STANDARD_DISPLAY_COLOR_MODE)
+}
+
+fn default_profile_kind(adapter: LUID, source: u32, subtype: COLORPROFILESUBTYPE) -> Option<String> {
     unsafe {
         let scopes = [WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE];
-        let name = scopes.iter().find_map(|s| ColorProfileGetDisplayDefault(*s, adapter, source, CPT_ICC, CPST_EXTENDED_DISPLAY_COLOR_MODE).ok().filter(|n| !n.is_null()))?;
+        let name = scopes.iter().find_map(|s| ColorProfileGetDisplayDefault(*s, adapter, source, CPT_ICC, subtype).ok().filter(|n| !n.is_null()))?;
         let file = name.to_string().unwrap_or_default();
         let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(name.0 as *mut _)));
         Some(file)
     }
+}
+
+/// Lista todos os perfis `.icc` / `.icm` instalados na pasta do Windows Color System.
+pub fn list_color_profiles() -> Vec<String> {
+    let dir = crate::sys::system_dir().join("spool\\drivers\\color");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let low = name.to_ascii_lowercase();
+            (low.ends_with(".icc") || low.ends_with(".icm")).then_some(name)
+        })
+        .collect();
+    out.sort_by_cached_key(|s| s.to_ascii_lowercase());
+    out
 }
 
 fn active_profile(adapter: LUID, source: u32) -> Option<Profile> {
@@ -491,15 +572,95 @@ fn nvidia_edid(gdi: &str) -> Option<Vec<u8>> {
 }
 
 /// A leitura direta passa pelo cabo: uma vez por tela basta enquanto o Prisma estiver aberto.
-static HARDWARE: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+/// Guarda `(edid_fisico, origem, chave_device_parameters_em_cache)` para evitar re-enumerar `Enum\DISPLAY` a cada 10 s.
+static HARDWARE: Mutex<Option<HashMap<String, (Vec<u8>, &'static str, Option<String>)>>> = Mutex::new(None);
 
-fn hardware_edid(gdi: &str, device: &str) -> Option<Edid> {
+/// Sobrepõe quaisquer blocos presentes em `EDID_OVERRIDE` (`0..=7`) sobre uma cópia do `EDID` base,
+/// preservando overrides parciais do CRU (ex.: apenas bloco `"1"` CTA-861 sem bloco `"0"`).
+fn merge_edid_override(base: Option<&[u8]>, overrides: &[Option<Vec<u8>>]) -> Option<Vec<u8>> {
+    let mut merged = base.map(|b| b.to_vec()).unwrap_or_default();
+    let mut any = false;
+    for (block, ov) in overrides.iter().enumerate() {
+        let Some(data) = ov.as_ref().filter(|d| d.len() >= 128) else { continue };
+        let start = block * 128;
+        let end = start + 128;
+        if start > merged.len() {
+            continue;
+        }
+        if merged.len() < end {
+            merged.resize(end, 0);
+        }
+        merged[start..end].copy_from_slice(&data[..128]);
+        any = true;
+    }
+    (any && merged.len() >= 128).then_some(merged)
+}
+
+/// Lê blocos de `EDID_OVERRIDE` (`0`..`7`) mesclados sobre o `EDID` base (suporta overrides parciais do CRU).
+fn read_edid_override(device_params_key: &str, base: Option<&[u8]>) -> Option<Vec<u8>> {
+    let ov_key = format!("{device_params_key}\\EDID_OVERRIDE");
+    if !reg::exists(Hive::Machine, &ov_key) {
+        return None;
+    }
+    let blocks: Vec<Option<Vec<u8>>> = (0..8u32)
+        .map(|b| reg::read(Hive::Machine, &ov_key, &b.to_string()).map(|(_, d)| d))
+        .collect();
+    merge_edid_override(base, &blocks)
+}
+
+/// Extrai `(edidManufactureId, edidProductCodeId)` no mesmo formato little-endian retornado pelo
+/// `DISPLAYCONFIG_TARGET_DEVICE_NAME` do Windows, validando o cabeçalho EDID de 8 bytes.
+fn edid_ids(raw: &[u8]) -> Option<(u16, u16)> {
+    if raw.len() < 128 || raw[0..8] != [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00] {
+        return None;
+    }
+    Some((u16::from_le_bytes([raw[8], raw[9]]), u16::from_le_bytes([raw[10], raw[11]])))
+}
+
+/// Busca universal de EDID físico no Registro do Windows (`Enum\DISPLAY\<Model>\<Instance>\Device Parameters\EDID`),
+/// funcionando igualmente em **AMD, Intel e NVIDIA** (com fallback por `edidManufactureId`/`edidProductCodeId`).
+fn registry_physical_edid(device: &str, mfg_id: u16, prod_id: u16) -> Option<(Vec<u8>, String)> {
+    let parts: Vec<&str> = device.split('#').collect();
+    if parts.len() > 2 {
+        let key = format!("SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{}\\{}\\Device Parameters", parts[1], parts[2]);
+        if let Some((_, raw)) = reg::read(Hive::Machine, &key, "EDID") {
+            if edid_ids(&raw).is_some() {
+                return Some((raw, key));
+            }
+        }
+    }
+    if mfg_id == 0 && prod_id == 0 {
+        return None;
+    }
+    let root = "SYSTEM\\CurrentControlSet\\Enum\\DISPLAY";
+    for model in reg::subkeys(Hive::Machine, root) {
+        let mkey = format!("{root}\\{model}");
+        for inst in reg::subkeys(Hive::Machine, &mkey) {
+            let pkey = format!("{mkey}\\{inst}\\Device Parameters");
+            if let Some((_, raw)) = reg::read(Hive::Machine, &pkey, "EDID") {
+                if edid_ids(&raw) == Some((mfg_id, prod_id)) {
+                    return Some((raw, pkey));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn hardware_edid(gdi: &str, device: &str, mfg_id: u16, prod_id: u16) -> Option<(Edid, &'static str, Option<String>)> {
     let mut seen = HARDWARE.lock().unwrap();
     let map = seen.get_or_insert_with(HashMap::new);
     if !map.contains_key(device) {
-        map.insert(device.to_string(), nvidia_edid(gdi)?);
+        let reg_entry = registry_physical_edid(device, mfg_id, prod_id);
+        let reg_key = reg_entry.as_ref().map(|(_, k)| k.clone());
+        if let Some(nv) = nvidia_edid(gdi).filter(|b| b.len() >= 128) {
+            map.insert(device.to_string(), (nv, "NVAPI (DDC direto)", reg_key));
+        } else if let Some((raw, key)) = reg_entry {
+            map.insert(device.to_string(), (raw, "EDID físico (Windows/DDC)", Some(key)));
+        }
     }
-    Some(parse(map.get(device)?))
+    let (raw, src, key) = map.get(device)?;
+    Some((parse(raw), *src, key.clone()))
 }
 
 /// Valor sem documentação: 1 tem sido visto como HDR10 e 2 como Dolby Vision.
@@ -532,6 +693,27 @@ struct ColorInfo2 {
     encoding: i32,
     bits: u32,
     mode: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ColorInfoLegacy {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    encoding: i32,
+    bits: u32,
+}
+
+/// Decodifica os campos de `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` (Win11 24H2/25H2):
+/// `(mode, hdr_support, hdr_user_enabled, acm_supported, acm_active, limited_by_policy)`.
+pub(crate) fn decode_color_info2(value: u32, mode: u32) -> (u32, bool, bool, bool, bool, bool) {
+    let limited_by_policy = value & 0x08 != 0;
+    let hdr_support = value & 0x10 != 0;
+    let hdr_user_enabled = value & 0x20 != 0;
+    let acm_supported = value & 0x40 != 0;
+    let wcg_user = value & 0x80 != 0;
+    let acm_active = mode == 1 || (wcg_user && mode != 2);
+    (mode, hdr_support, hdr_user_enabled, acm_supported, acm_active, limited_by_policy)
 }
 
 fn screens() -> Vec<Screen> {
@@ -568,9 +750,27 @@ fn screens() -> Vec<Screen> {
             s.hz = rate.Numerator as f32 / rate.Denominator.max(1) as f32;
             let mut color = ColorInfo2::default();
             if info_type(&mut color, DISPLAYCONFIG_DEVICE_INFO_TYPE(15), adapter, target) {
-                s.mode = color.mode;
+                let (m, hdr_sup, hdr_usr, acm_sup, acm_on, policy) = decode_color_info2(color.value, color.mode);
+                s.mode = m;
                 s.bits = color.bits;
-                s.hdr_support = color.value & 0x10 != 0;
+                s.hdr_support = hdr_sup;
+                s.hdr_user_enabled = hdr_usr;
+                s.acm_supported = acm_sup;
+                s.acm_active = acm_on;
+                s.limited_by_policy = policy;
+            } else {
+                // Fallback para Windows 10 / 11 < 24H2 (`DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO`).
+                let mut legacy = ColorInfoLegacy::default();
+                if info_type(&mut legacy, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, adapter, target) {
+                    s.bits = legacy.bits;
+                    let supported = legacy.value & 0x01 != 0;
+                    let enabled = legacy.value & 0x02 != 0;
+                    let wcg_enforced = legacy.value & 0x04 != 0;
+                    s.hdr_support = supported && !wcg_enforced;
+                    s.acm_supported = wcg_enforced;
+                    s.acm_active = enabled && wcg_enforced;
+                    s.mode = if enabled && !wcg_enforced { 2 } else if s.acm_active { 1 } else { 0 };
+                }
             }
             let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
             if info_type(&mut white, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, adapter, target) {
@@ -579,15 +779,28 @@ fn screens() -> Vec<Screen> {
             s.windows = reported.get(&gdi).copied();
             s.adapter = p.sourceInfo.adapterId;
             s.source = p.sourceInfo.id;
+            s.target = target;
             s.gdi = gdi.clone();
-            s.hardware = hardware_edid(&gdi, &device);
-            if parts.len() > 2 {
-                let key = format!("SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{}\\{}\\Device Parameters", parts[1], parts[2]);
-                s.overridden = reg::exists(Hive::Machine, &format!("{key}\\EDID_OVERRIDE"));
-                s.active = reg::read(Hive::Machine, &key, "EDID").map(|(_, e)| parse(&e));
+            let mut cached_key = None;
+            if let Some((hw, src, key)) = hardware_edid(&gdi, &device, name.edidManufactureId, name.edidProductCodeId) {
+                s.hardware = Some(hw);
+                s.edid_source = src;
+                cached_key = key;
+            }
+            let key = cached_key.or_else(|| {
+                (parts.len() > 2).then(|| format!("SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{}\\{}\\Device Parameters", parts[1], parts[2]))
+            });
+            if let Some(key) = key {
+                let base_raw = reg::read(Hive::Machine, &key, "EDID").map(|(_, e)| e);
+                let ov = read_edid_override(&key, base_raw.as_deref());
+                s.overridden = ov.is_some() || reg::exists(Hive::Machine, &format!("{key}\\EDID_OVERRIDE"));
+                s.active = ov.as_deref().or(base_raw.as_deref()).map(parse);
+            }
+            if parts.len() > 1 {
                 s.hdr_flavor = hdr_flavor(parts[1]);
             }
             s.profile = active_profile(p.sourceInfo.adapterId, p.sourceInfo.id);
+            s.sdr_profile = default_sdr_profile(p.sourceInfo.adapterId, p.sourceInfo.id);
             out.push(s);
         }
     }
@@ -647,5 +860,96 @@ mod tests {
         assert!(!s.stale());
         s.at = Some(Instant::now() - EVERY);
         assert!(s.stale());
+    }
+
+    #[test]
+    fn parses_cta861_3_static_hdr_metadata_and_unspecified_zeros() {
+        // EDID sintético 256 bytes: bloco base (cabeçalho válido + primárias Rec.709) + extensão CTA-861.3.
+        let mut edid = vec![0u8; 256];
+        edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        // Primárias aproximadas em 10 bits: R=(0.64,0.33), G=(0.30,0.60), B=(0.15,0.06).
+        let enc = |v: f32| (v * 1024.0).round() as u32;
+        let (rx, ry, gx, gy, bx, by) = (enc(0.64), enc(0.33), enc(0.30), enc(0.60), enc(0.15), enc(0.06));
+        edid[25] = (((rx & 3) << 6) | ((ry & 3) << 4) | ((gx & 3) << 2) | (gy & 3)) as u8;
+        edid[26] = (((bx & 3) << 6) | ((by & 3) << 4)) as u8;
+        edid[27] = (rx >> 2) as u8;
+        edid[28] = (ry >> 2) as u8;
+        edid[29] = (gx >> 2) as u8;
+        edid[30] = (gy >> 2) as u8;
+        edid[31] = (bx >> 2) as u8;
+        edid[32] = (by >> 2) as u8;
+        // Bloco de extensão CTA-861 (tag 0x02, rev 3, dtd_offset = 18).
+        let ext = &mut edid[128..256];
+        ext[0] = 0x02;
+        ext[1] = 0x03;
+        ext[2] = 11;
+        // Extended Tag Block (tag=7, len=6): ext_tag=6 (HDR Static Metadata), EOTF=PQ|HLG (0x0C), desc=1,
+        // MaxCLL CV=138 (~995 nits), MaxFALL CV=96 (400 nits), MinLum CV=18 (~0.05 nits).
+        ext[4] = (7 << 5) | 6;
+        ext[5] = 0x06;
+        ext[6] = 0x04 | 0x08;
+        ext[7] = 0x01;
+        ext[8] = 138;
+        ext[9] = 96;
+        ext[10] = 18;
+
+        let parsed = parse(&edid);
+        assert!(parsed.pq_eotf && parsed.hlg_eotf);
+        assert!((parsed.primaries[0][0] - 0.64).abs() < 0.002);
+        let l = parsed.light.expect("CTA-861.3 light block");
+        assert!((l.peak - 995.0).abs() < 10.0, "peak={}", l.peak);
+        assert!((l.full - 400.0).abs() < 2.0, "full={}", l.full);
+        assert!(l.black > 0.03 && l.black < 0.07, "black={}", l.black);
+
+        // Valores 0 significam "não especificado" no CTA-861.3 (não 50 nits!).
+        edid[128 + 8] = 0;
+        edid[128 + 9] = 0;
+        edid[128 + 10] = 0;
+        let zeroed = parse(&edid);
+        assert!(zeroed.pq_eotf && zeroed.light.is_none());
+
+        // Cabeçalho inválido / buffer truncado: não entra em pânico e devolve vazio.
+        assert!(parse(&[1, 2, 3]).light.is_none());
+    }
+
+    #[test]
+    fn decodes_win11_24h2_acm_and_hdr_flags() {
+        // WCG / ACM ativo em SDR (mode=1, wideColorSupported=0x40, wideColorUserEnabled=0x80, hdrSupported=0x10).
+        let (mode, hdr_sup, hdr_usr, acm_sup, acm_on, policy) = decode_color_info2(0x01 | 0x02 | 0x10 | 0x40 | 0x80, 1);
+        assert_eq!((mode, hdr_sup, hdr_usr, acm_sup, acm_on, policy), (1, true, false, true, true, false));
+        // HDR ligado (mode=2): ACM SDR não é reportado como conflito ativo.
+        let (mode, hdr_sup, hdr_usr, acm_sup, acm_on, _) = decode_color_info2(0x01 | 0x02 | 0x10 | 0x20 | 0x40 | 0x80, 2);
+        assert_eq!((mode, hdr_sup, hdr_usr, acm_sup, acm_on), (2, true, true, true, false));
+    }
+
+    #[test]
+    fn edid_ids_matches_windows_displayconfig_byte_order() {
+        let mut edid = vec![0u8; 128];
+        edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        // Bytes 8..12 reais de EDID no Windows: `DISPLAYCONFIG_TARGET_DEVICE_NAME` expõe ambos em little-endian.
+        edid[8..12].copy_from_slice(&[0x63, 0x18, 0x15, 0x96]);
+        assert_eq!(edid_ids(&edid), Some((0x1863, 0x9615)));
+        assert_eq!(edid_ids(&edid[..64]), None);
+    }
+
+    #[test]
+    fn merges_partial_cru_block1_edid_override() {
+        let mut base = vec![0u8; 128];
+        base[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let mut ext1 = vec![0u8; 128];
+        ext1[0] = 0x02;
+        ext1[1] = 0x03;
+        ext1[2] = 11;
+        ext1[4] = (7 << 5) | 6;
+        ext1[5] = 0x06;
+        ext1[6] = 0x04;
+        ext1[7] = 0x01;
+        ext1[8] = 138; // ~995 nits MaxCLL
+        let merged = merge_edid_override(Some(&base), &[None, Some(ext1)]).expect("block 1 partial override");
+        assert_eq!(merged.len(), 256);
+        let parsed = parse(&merged);
+        assert!(parsed.pq_eotf);
+        assert!((parsed.light.unwrap().peak - 995.0).abs() < 10.0);
+        assert!(merge_edid_override(Some(&base), &[None, None]).is_none());
     }
 }
