@@ -2,7 +2,7 @@
 //! mesmo), o `ParametricEQ.txt` e o `GraphicEQ.txt` do AutoEQ (também lido pelo Wavelet) e o
 //! "Filter Settings" do REW. Importar nunca falha: o que o Prisma não faz vira aviso.
 
-use crate::profile::{PROTECT, num, parse_filter};
+use crate::profile::{PROTECT, kind_name, loudness_filters, num, parse_filter};
 use crate::{Filter, Group, Kind, Profile, graphic_freqs};
 
 /// Nome do canal no Equalizer APO <-> no Prisma (os outros são iguais).
@@ -16,6 +16,11 @@ fn from_apo_name(c: &str) -> String {
         return BY_NUMBER[n - 1].into();
     }
     RENAMES.iter().find(|r| r.0 == c).map_or(c, |r| r.1.into())
+}
+
+fn to_apo_name(c: &str) -> String {
+    let c = c.to_ascii_uppercase();
+    RENAMES.iter().find(|r| r.1 == c).map_or(c, |r| r.0.into())
 }
 
 /// Q de uma prateleira dada pela inclinação S (fórmula do RBJ cookbook).
@@ -44,6 +49,21 @@ fn graphic_from_points(points: &[(f64, f64)]) -> Vec<f64> {
     graphic_freqs(31).unwrap().0.iter().map(|&f| (at(f) * 10.0).round() / 10.0).collect()
 }
 
+fn format_apo_filter(idx: usize, f: &Filter) -> String {
+    let on = if f.on { "ON" } else { "OFF" };
+    match f.kind {
+        Kind::LowShelf6dB | Kind::HighShelf6dB => {
+            format!("Filter {idx}: {on} {} Fc {} Hz Gain {} dB\n", kind_name(f.kind), f.freq, f.gain_db)
+        }
+        Kind::LowPass | Kind::HighPass | Kind::Notch | Kind::BandPass | Kind::AllPass => {
+            format!("Filter {idx}: {on} {} Fc {} Hz Q {}\n", kind_name(f.kind), f.freq, f.q)
+        }
+        Kind::Peak | Kind::LowShelf | Kind::HighShelf => {
+            format!("Filter {idx}: {on} {} Fc {} Hz Gain {} dB Q {}\n", kind_name(f.kind), f.freq, f.gain_db, f.q)
+        }
+    }
+}
+
 impl Profile {
     /// Lê um perfil do Prisma ou de outro programa. Avisos: o que ficou de fora ou aproximado.
     pub fn import(text: &str) -> (Profile, Vec<String>) {
@@ -53,8 +73,8 @@ impl Profile {
         }
     }
 
-    /// Formato do Equalizer APO. Linhas que o Prisma não faz (Copy, Include, Device, Convolution,
-    /// filtros BP/NO/AP/IIR...) ficam de fora com um aviso.
+    /// Formato do Equalizer APO (Peace, AutoEQ, REW). Todos os filtros RBJ e prateleiras de 6 dB
+    /// entram sem perdas; comandos não suportados (Copy, Include, Device, Convolution, IIR) viram aviso.
     pub fn from_apo(text: &str) -> (Profile, Vec<String>) {
         let mut p = Profile::default();
         let mut warn = Vec::new();
@@ -126,14 +146,13 @@ impl Profile {
                     };
                     let words: Vec<&str> = arg.split_whitespace().collect();
                     let has_q = words.iter().any(|w| w.eq_ignore_ascii_case("Q") || w.eq_ignore_ascii_case("BW"));
-                    if matches!(f.kind, Kind::LowShelf | Kind::HighShelf) && !has_q {
-                        if words.get(2).is_some_and(|w| w.eq_ignore_ascii_case("6dB")) {
-                            // shortcut: prateleira de 1ª ordem vira de 2ª com Q 0,5; fazer a de 1ª se alguém usar.
-                            skip("prateleira de 6 dB/oitava aproximada");
-                            f.q = 0.5;
-                        } else if !words.get(2).is_some_and(|w| w.eq_ignore_ascii_case("12dB")) {
-                            f.q = shelf_q(f.gain_db, 0.9); // LS/HS sem Q: inclinação 0,9 do Equalizer APO
-                        }
+                    // `LS`/`HS` de 2ª ordem sem Q explícito e sem "12dB" usa inclinação 0,9 do Equalizer APO.
+                    // `LS 6dB` / `HS 6dB` já viraram `LowShelf6dB` / `HighShelf6dB` exatos em `parse_filter`.
+                    if matches!(f.kind, Kind::LowShelf | Kind::HighShelf)
+                        && !has_q
+                        && !words.get(2).is_some_and(|w| w.eq_ignore_ascii_case("12dB"))
+                    {
+                        f.q = shelf_q(f.gain_db, 0.9);
                     }
                     match group(&mut p, &sel) {
                         Some(i) => p.groups[i].filters.push(f),
@@ -166,6 +185,51 @@ impl Profile {
         }
         (p, warn)
     }
+
+    /// Exporta no formato do Equalizer APO / Peace / REW (incluindo proteção, gráfico e todos os
+    /// tipos RBJ + prateleiras 6 dB/oitava sem perdas).
+    pub fn to_apo(&self) -> String {
+        let mut s = String::new();
+        let preamp = self.effective_preamp_db(48_000.0);
+        if preamp != 0.0 {
+            s += &format!("Preamp: {preamp} dB\n");
+        }
+        let mut idx = 1usize;
+        if self.protect {
+            for &(kind, freq, q) in &PROTECT {
+                s += &format_apo_filter(idx, &Filter { on: true, kind, freq, gain_db: 0.0, q });
+                idx += 1;
+            }
+        }
+        if self.loudness > 0 {
+            for f in loudness_filters(self.loudness) {
+                s += &format_apo_filter(idx, &f);
+                idx += 1;
+            }
+        }
+        if let Some((freqs, _)) = graphic_freqs(self.graphic.len()) {
+            let pairs: Vec<String> = freqs.iter().zip(&self.graphic).map(|(f, g)| format!("{f} {g}")).collect();
+            s += &format!("GraphicEQ: {}\n", pairs.join("; "));
+        }
+        for f in &self.filters {
+            s += &format_apo_filter(idx, f);
+            idx += 1;
+        }
+        for g in &self.groups {
+            let names: Vec<String> = g.channels.iter().map(|c| to_apo_name(c)).collect();
+            s += &format!("Channel: {}\n", names.join(" "));
+            if g.gain_db != 0.0 {
+                s += &format!("Preamp: {} dB\n", g.gain_db);
+            }
+            if g.delay_ms != 0.0 {
+                s += &format!("Delay: {} ms\n", g.delay_ms);
+            }
+            for (i, f) in g.filters.iter().enumerate() {
+                s += &format_apo_filter(i + 1, f);
+            }
+        }
+        s
+    }
 }
 
 #[cfg(test)]
@@ -174,17 +238,22 @@ mod tests {
 
     #[test]
     fn le_config_do_equalizer_apo() {
-        let text = "Device: Speakers\nPreamp: -6 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3 dB BW Oct 1\nFilter: ON LS Fc 100 Hz Gain 4 dB\nFilter: ON BP Fc 500 Hz Q 2\nChannel: SUB\nPreamp: 2 dB\nFilter: ON LP Fc 120 Hz\nChannel: 7 8\nDelay: 5 ms\nChannel: all\nCopy: L=R\n";
+        let text = "Device: Speakers\nPreamp: -6 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3 dB BW Oct 1\nFilter: ON LS Fc 100 Hz Gain 4 dB\nFilter: ON BP Fc 500 Hz Q 2\nFilter: ON NO Fc 60 Hz Q 10\nFilter: ON AP Fc 2000 Hz Q 0.707\nFilter: ON LS 6dB Fc 80 Hz Gain 3 dB\nFilter: ON HS 6dB Fc 8000 Hz Gain -2 dB\nChannel: SUB\nPreamp: 2 dB\nFilter: ON LP Fc 120 Hz\nChannel: 7 8\nDelay: 5 ms\nChannel: all\nCopy: L=R\n";
         let (p, warn) = Profile::import(text);
         assert_eq!(p.preamp_db, -6.0);
-        assert_eq!(p.filters.len(), 2);
+        assert_eq!(p.filters.len(), 7);
         assert!((p.filters[0].q - 1.414).abs() < 0.01, "BW Oct 1 = Q 1,41");
         assert!((p.filters[1].q - shelf_q(4.0, 0.9)).abs() < 1e-9);
+        assert_eq!(p.filters[2].kind, Kind::BandPass);
+        assert_eq!(p.filters[3].kind, Kind::Notch);
+        assert_eq!(p.filters[4].kind, Kind::AllPass);
+        assert_eq!(p.filters[5].kind, Kind::LowShelf6dB);
+        assert_eq!(p.filters[6].kind, Kind::HighShelf6dB);
         assert_eq!(p.gain_delay_for("LFE"), (-4.0, 0.0));
         assert_eq!(p.gain_delay_for("SR"), (-6.0, 5.0));
-        assert_eq!(p.filters_for("LFE").len(), 3);
-        assert_eq!(warn.len(), 3, "Device, BP e Copy: {warn:?}");
-        assert!(warn[1].starts_with("linha 5:"));
+        assert_eq!(p.filters_for("LFE").len(), 8);
+        assert_eq!(warn.len(), 2, "apenas Device e Copy ficam de fora: {warn:?}");
+        assert!(warn[0].starts_with("linha 1:"));
     }
 
     #[test]
@@ -192,6 +261,34 @@ mod tests {
         let (p, warn) = Profile::import("preamp=-2\n[C] ganho=1\n");
         assert!(warn.is_empty());
         assert_eq!(p.groups[0].gain_db, 1.0);
+    }
+
+    #[test]
+    fn ida_e_volta_to_apo_sem_perdas() {
+        let mut p = Profile::default();
+        p.preamp_db = -3.5;
+        p.protect = true;
+        p.filters = vec![
+            Filter { on: true, kind: Kind::Peak, freq: 1000.0, gain_db: 3.0, q: 1.5 },
+            Filter { on: true, kind: Kind::Notch, freq: 60.0, gain_db: 0.0, q: 12.0 },
+            Filter { on: true, kind: Kind::BandPass, freq: 500.0, gain_db: 0.0, q: 2.0 },
+            Filter { on: true, kind: Kind::AllPass, freq: 1500.0, gain_db: 0.0, q: 0.707 },
+            Filter { on: true, kind: Kind::LowShelf6dB, freq: 100.0, gain_db: 4.0, q: std::f64::consts::FRAC_1_SQRT_2 },
+            Filter { on: true, kind: Kind::HighShelf6dB, freq: 9000.0, gain_db: -2.5, q: std::f64::consts::FRAC_1_SQRT_2 },
+        ];
+        p.groups = vec![Group {
+            channels: vec!["LFE".into()],
+            gain_db: 2.0,
+            delay_ms: 4.5,
+            filters: vec![Filter { on: true, kind: Kind::LowPass, freq: 120.0, gain_db: 0.0, q: 0.707 }],
+        }];
+        let apo_text = p.to_apo();
+        let (back, warn) = Profile::from_apo(&apo_text);
+        assert!(warn.is_empty(), "avisos inesperados: {warn:?}");
+        assert_eq!(back.preamp_db, p.preamp_db);
+        assert!(back.protect);
+        assert_eq!(back.filters, p.filters);
+        assert_eq!(back.groups, p.groups);
     }
 
     #[test]

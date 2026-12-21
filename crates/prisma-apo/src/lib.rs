@@ -1,11 +1,9 @@
 //! APO do equalizador do Prisma (seções 2.2 e 2.3 de `docs/estudo-equalizador.md`).
 //!
-//! Aplica o perfil de `perfil-<guid do aparelho>.txt` ou `perfil.txt` (pasta do log) com o
-//! `prisma-eq`; sem perfil ou com erro nele, passa o som sem mexer. Anota em `C:\ProgramData\Prisma\eq\apo.log` tudo que o motor de áudio
-//! entrega: a estrutura de `Initialize` (versão, modo, aparelho e todas as propriedades), os
-//! formatos pedidos e o que passou em cada instância. Responde:
-//! carrega? (há log), uma instância por fluxo? (instâncias SFX), dá para saber o programa?
-//! (propriedades de cada instância), qual formato chega? (`LockForProcess`).
+//! Aplica o estado binário publicado pelo Prisma (`Local\PrismaEqState` / `estado.bin`) com fallback
+//! para `jogo-<guid>.txt`, `perfil-<guid>.txt` e `perfil.txt`. O log em disco fica desligado por
+//! padrão para eliminar I/O durante a reprodução normal, ligando apenas com `PRISMA_APO_LOG` ou
+//! quando existe `C:\ProgramData\Prisma\eq\diag.flag`.
 //!
 //! Regras de tempo real: `APOProcess` não aloca, não trava e não escreve no log; só soma contadores.
 //! Toda entrada passa por `guard`: um pânico vira "erro" ou "passar o som", nunca derruba o audiodg.
@@ -22,6 +20,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HANDLE, PROPERTYKEY, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::Apo::*;
@@ -36,24 +35,49 @@ use windows_core::{BOOL, GUID, HRESULT, IUnknown, Interface, PWSTR, Ref, Result,
 pub const CLSID: GUID = GUID::from_u128(0x6f1e3a52_8c47_4d0b_9a3e_2b5c7d9e1f40);
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static DIAG_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
 // ---------------------------------------------------------------------------------------------
-// Log (só fora do tempo real)
+// Log (só fora do tempo real; desligado por padrão sem PRISMA_APO_LOG / diag.flag)
+
+pub(crate) fn default_eq_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join(r"Prisma\eq")
+}
 
 fn log_path() -> PathBuf {
     // O teste dentro do processo troca o caminho para não sujar o ProgramData.
     if let Some(p) = std::env::var_os("PRISMA_APO_LOG") {
         return p.into();
     }
-    let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join(r"Prisma\eq\apo.log")
+    default_eq_dir().join("apo.log")
 }
 
-fn log(line: &str) {
+pub(crate) fn logging_enabled() -> bool {
+    if std::env::var_os("PRISMA_APO_LOG").is_some() {
+        return true;
+    }
+    let now = Instant::now();
+    if let Ok(mut guard) = DIAG_CACHE.lock() {
+        if let Some((at, on)) = *guard
+            && now.duration_since(at) < Duration::from_secs(5)
+        {
+            return on;
+        }
+        let on = default_eq_dir().join("diag.flag").exists();
+        *guard = Some((now, on));
+        return on;
+    }
+    false
+}
+
+pub(crate) fn log(line: &str) {
+    if !logging_enabled() {
+        return;
+    }
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let text = format!("{ms} pid={pid} tid={tid} {line}
-");
+    let text = format!("{ms} pid={pid} tid={tid} {line}\n");
     // O audiodg pode não ter escrita no ProgramData; nesse caso vai para a pasta temporária do serviço
     // (C:\Windows\ServiceProfiles\LocalService\AppData\Local\Temp\prisma-apo.log).
     for path in [log_path(), std::env::temp_dir().join("prisma-apo.log")] {
@@ -96,8 +120,11 @@ fn key_name(k: &PROPERTYKEY) -> String {
     }
 }
 
-/// Todas as propriedades de um `IPropertyStore`, uma por linha (valores longos cortados).
+/// Todas as propriedades de um `IPropertyStore`, uma por linha (só roda com diagnóstico ligado).
 fn dump_store(title: &str, store: Option<&IPropertyStore>) {
+    if !logging_enabled() {
+        return;
+    }
     let Some(store) = store else {
         log(&format!("  {title}: nenhum"));
         return;
@@ -167,8 +194,20 @@ pub struct Apo {
 impl Apo {
     pub fn new() -> Self {
         let id = NEXT_ID.fetch_add(1, Relaxed);
-        log(&format!("instância {id} criada"));
-        Apo { id, channels: AtomicU32::new(0), frame_bytes: AtomicU32::new(0), calls: AtomicU64::new(0), frames: AtomicU64::new(0), silent: AtomicU64::new(0), copied: AtomicU64::new(0), device: Mutex::default(), eq: live::Live::default() }
+        if logging_enabled() {
+            log(&format!("instância {id} criada"));
+        }
+        Apo {
+            id,
+            channels: AtomicU32::new(0),
+            frame_bytes: AtomicU32::new(0),
+            calls: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            silent: AtomicU64::new(0),
+            copied: AtomicU64::new(0),
+            device: Mutex::default(),
+            eq: live::Live::default(),
+        }
     }
 
     fn counters(&self) -> String {
@@ -177,7 +216,9 @@ impl Apo {
 
     /// Anota os aparelhos e guarda o GUID do endpoint (`{0.0.0.00000000}.{guid}` → `guid`).
     fn remember_device(&self, list: &str) {
-        log(&format!("  aparelhos: {list}"));
+        if logging_enabled() {
+            log(&format!("  aparelhos: {list}"));
+        }
         let guid = list.split(" | ").find(|d| d.starts_with("{0.0.")).and_then(|d| d.rsplit_once('.')).map(|(_, g)| g.trim_matches(['{', '}']).to_ascii_lowercase());
         if let (Some(g), Ok(mut d)) = (guid, self.device.lock()) {
             *d = g;
@@ -200,30 +241,41 @@ impl Apo {
         let opp = unsafe { IAudioMediaType::from_raw_borrowed(&opposite) };
         let req_f = format_of(Some(req));
         let opp_f = format_of(opp);
+        let do_log = logging_enabled();
         match opp {
             None if is_f32_fmt(req_f) => {
                 unsafe { *out = req.clone().into_raw() };
-                log(&format!("instância {} {side}: pedido [{}] outro lado [nenhum] → aceito", self.id, format_text(Some(req))));
+                if do_log {
+                    log(&format!("instância {} {side}: pedido [{}] outro lado [nenhum] → aceito", self.id, format_text(Some(req))));
+                }
                 S_OK
             }
             None => {
-                log(&format!("instância {} {side}: pedido [{}] outro lado [nenhum] → recusado", self.id, format_text(Some(req))));
+                if do_log {
+                    log(&format!("instância {} {side}: pedido [{}] outro lado [nenhum] → recusado", self.id, format_text(Some(req))));
+                }
                 APOERR_FORMAT_NOT_SUPPORTED
             }
             Some(o) if !is_f32_fmt(opp_f) => {
-                log(&format!("instância {} {side}: pedido [{}] outro lado [{}] → recusado", self.id, format_text(Some(req)), format_text(Some(o))));
+                if do_log {
+                    log(&format!("instância {} {side}: pedido [{}] outro lado [{}] → recusado", self.id, format_text(Some(req)), format_text(Some(o))));
+                }
                 APOERR_FORMAT_NOT_SUPPORTED
             }
             Some(o) => {
                 let (_, och, obytes, orate, _) = opp_f.unwrap();
                 if is_f32_fmt(req_f) && req_f.is_some_and(|(_, ch, bytes, rate, _)| ch == och && bytes == obytes && rate == orate) {
                     unsafe { *out = req.clone().into_raw() };
-                    log(&format!("instância {} {side}: pedido [{}] outro lado [{}] → aceito", self.id, format_text(Some(req)), format_text(Some(o))));
+                    if do_log {
+                        log(&format!("instância {} {side}: pedido [{}] outro lado [{}] → aceito", self.id, format_text(Some(req)), format_text(Some(o))));
+                    }
                     S_OK
                 } else {
-                    let msg = format_text(Some(o));
                     unsafe { *out = o.clone().into_raw() };
-                    log(&format!("instância {} {side}: pedido [{}] outro lado [{msg}] → sugerido [{msg}]", self.id, format_text(Some(req))));
+                    if do_log {
+                        let msg = format_text(Some(o));
+                        log(&format!("instância {} {side}: pedido [{}] outro lado [{msg}] → sugerido [{msg}]", self.id, format_text(Some(req))));
+                    }
                     S_FALSE
                 }
             }
@@ -239,7 +291,9 @@ impl Default for Apo {
 
 impl Drop for Apo {
     fn drop(&mut self) {
-        log(&format!("instância {} destruída: {}", self.id, self.counters()));
+        if logging_enabled() {
+            log(&format!("instância {} destruída: {}", self.id, self.counters()));
+        }
     }
 }
 
@@ -273,31 +327,48 @@ impl IAudioProcessingObject_Impl for Agg {
     fn Initialize(&self, cbdatasize: u32, pbydata: *const u8) -> Result<()> {
         guard(Err(E_FAIL.into()), "Initialize", || {
             let size = cbdatasize as usize;
+            let do_log = logging_enabled();
             if pbydata.is_null() || size < std::mem::size_of::<APOInitBaseStruct>() {
-                log(&format!("instância {} Initialize sem dados ({size} bytes)", self.id));
+                if do_log {
+                    log(&format!("instância {} Initialize sem dados ({size} bytes)", self.id));
+                }
                 return if pbydata.is_null() && size == 0 { Ok(()) } else { Err(E_INVALIDARG.into()) };
             }
             let base = unsafe { &*(pbydata as *const APOInitBaseStruct) };
-            log(&format!("instância {} Initialize: {size} bytes, cbSize={} clsid={:?}", self.id, base.cbSize, base.clsid));
+            if do_log {
+                log(&format!("instância {} Initialize: {size} bytes, cbSize={} clsid={:?}", self.id, base.cbSize, base.clsid));
+            }
             // Os campos de interface são lidos por referência: quem é dono é o motor de áudio.
             if size == std::mem::size_of::<APOInitSystemEffects3>() {
                 let d = unsafe { &*(pbydata as *const APOInitSystemEffects3) };
-                log(&format!("  versão 3: modo={:?} só descoberta={} aparelho no conjunto={} conector={} serviços={}", d.AudioProcessingMode, d.InitializeForDiscoveryOnly.as_bool(), d.nSoftwareIoDeviceInCollection, d.nSoftwareIoConnectorIndex, d.pServiceProvider.is_some()));
+                if do_log {
+                    log(&format!("  versão 3: modo={:?} só descoberta={} aparelho no conjunto={} conector={} serviços={}", d.AudioProcessingMode, d.InitializeForDiscoveryOnly.as_bool(), d.nSoftwareIoDeviceInCollection, d.nSoftwareIoConnectorIndex, d.pServiceProvider.is_some()));
+                }
                 self.remember_device(&devices(d.pDeviceCollection.as_ref()));
-                dump_store("propriedades do aparelho", d.pAPOEndpointProperties.as_ref());
+                if do_log {
+                    dump_store("propriedades do aparelho", d.pAPOEndpointProperties.as_ref());
+                }
             } else if size == std::mem::size_of::<APOInitSystemEffects2>() {
                 let d = unsafe { &*(pbydata as *const APOInitSystemEffects2) };
-                log(&format!("  versão 2: modo={:?} só descoberta={} aparelho no conjunto={} conector={}", d.AudioProcessingMode, d.InitializeForDiscoveryOnly.as_bool(), d.nSoftwareIoDeviceInCollection, d.nSoftwareIoConnectorIndex));
+                if do_log {
+                    log(&format!("  versão 2: modo={:?} só descoberta={} aparelho no conjunto={} conector={}", d.AudioProcessingMode, d.InitializeForDiscoveryOnly.as_bool(), d.nSoftwareIoDeviceInCollection, d.nSoftwareIoConnectorIndex));
+                }
                 self.remember_device(&devices(d.pDeviceCollection.as_ref()));
-                dump_store("propriedades do aparelho", d.pAPOEndpointProperties.as_ref());
-                dump_store("propriedades de efeitos", d.pAPOSystemEffectsProperties.as_ref());
+                if do_log {
+                    dump_store("propriedades do aparelho", d.pAPOEndpointProperties.as_ref());
+                    dump_store("propriedades de efeitos", d.pAPOSystemEffectsProperties.as_ref());
+                }
             } else if size == std::mem::size_of::<APOInitSystemEffects>() {
                 let d = unsafe { &*(pbydata as *const APOInitSystemEffects) };
-                log("  versão 1");
-                log(&format!("  aparelhos: {}", devices(d.pDeviceCollection.as_ref())));
-                dump_store("propriedades do aparelho", d.pAPOEndpointProperties.as_ref());
-                dump_store("propriedades de efeitos", d.pAPOSystemEffectsProperties.as_ref());
-            } else {
+                if do_log {
+                    log("  versão 1");
+                }
+                self.remember_device(&devices(d.pDeviceCollection.as_ref()));
+                if do_log {
+                    dump_store("propriedades do aparelho", d.pAPOEndpointProperties.as_ref());
+                    dump_store("propriedades de efeitos", d.pAPOSystemEffectsProperties.as_ref());
+                }
+            } else if do_log {
                 log("  tamanho desconhecido: nada lido além do cabeçalho");
             }
             Ok(())
@@ -344,17 +415,19 @@ impl IAudioProcessingObjectConfiguration_Impl for Agg {
             }
             self.channels.store(ch, Relaxed);
             self.frame_bytes.store(ch * bytes, Relaxed);
-            log(&format!(
-                "instância {} LockForProcess: entrada [{}] tipo {} até {} quadros; saída [{}] tipo {} até {} quadros; mesmo buffer={}",
-                self.id,
-                format_text(i.pFormat.as_ref()),
-                i.Type.0,
-                i.u32MaxFrameCount,
-                format_text(o.pFormat.as_ref()),
-                o.Type.0,
-                o.u32MaxFrameCount,
-                i.pBuffer == o.pBuffer
-            ));
+            if logging_enabled() {
+                log(&format!(
+                    "instância {} LockForProcess: entrada [{}] tipo {} até {} quadros; saída [{}] tipo {} até {} quadros; mesmo buffer={}",
+                    self.id,
+                    format_text(i.pFormat.as_ref()),
+                    i.Type.0,
+                    i.u32MaxFrameCount,
+                    format_text(o.pFormat.as_ref()),
+                    o.Type.0,
+                    o.u32MaxFrameCount,
+                    i.pBuffer == o.pBuffer
+                ));
+            }
             let device = self.device.lock().map(|d| d.clone()).unwrap_or_default();
             let dir = log_path().parent().map(PathBuf::from).unwrap_or_default();
             self.eq.start(live::Params { id: self.id, dir, device, mask, ch, rate }, i.u32MaxFrameCount.max(o.u32MaxFrameCount));
@@ -363,7 +436,9 @@ impl IAudioProcessingObjectConfiguration_Impl for Agg {
     }
 
     fn UnlockForProcess(&self) -> Result<()> {
-        log(&format!("instância {} UnlockForProcess: {}", self.id, self.counters()));
+        if logging_enabled() {
+            log(&format!("instância {} UnlockForProcess: {}", self.id, self.counters()));
+        }
         self.eq.stop();
         Ok(())
     }
@@ -382,13 +457,14 @@ impl IAudioProcessingObjectRT_Impl for Agg {
             let mut out_flags = i.u32BufferFlags;
             let mut count_silent = silent;
             if !silent {
-                if i.pBuffer != o.pBuffer && i.pBuffer != 0 && o.pBuffer != 0 {
+                // Zero-copy quando entrada == saída (in-place).
+                if frames > 0 && i.pBuffer != o.pBuffer && i.pBuffer != 0 && o.pBuffer != 0 {
                     let n = frames as usize * self.frame_bytes.load(Relaxed) as usize;
                     unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, n) };
                     self.copied.fetch_add(1, Relaxed);
                 }
-                // Equalizador no buffer de saída (já com a cópia).
-                if o.pBuffer != 0 {
+                // Equalizador no buffer de saída (já com a cópia ou in-place).
+                if frames > 0 && o.pBuffer != 0 {
                     let n = frames as usize * self.channels.load(Relaxed) as usize;
                     self.eq.process(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) });
                 }
@@ -512,7 +588,9 @@ impl Agg {
             if outer.is_null() {
                 (*p).outer = p as *mut c_void;
             }
-            log(&format!("instância {} {}", (*p).state.id, if outer.is_null() { "sozinha" } else { "agregada" }));
+            if logging_enabled() {
+                log(&format!("instância {} {}", (*p).state.id, if outer.is_null() { "sozinha" } else { "agregada" }));
+            }
             let inner = p as *mut c_void;
             let hr = inner_qi(inner, riid, out);
             inner_release(inner);

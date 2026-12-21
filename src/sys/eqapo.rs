@@ -418,4 +418,14 @@ mod tests {
         assert_eq!(std::fs::read(&dll).unwrap(), b"v2");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multi_encode_preserva_ordem_e_chaves_fx() {
+        let items = vec!["{11111111-1111-1111-1111-111111111111}".to_string(), CLSID.to_string()];
+        let enc = multi_encode(&items);
+        // Terminador duplo NUL UTF-16LE (4 bytes zero no fim).
+        assert!(enc.len() >= 4 && enc[enc.len() - 4..] == [0, 0, 0, 0]);
+        assert_eq!(multi_decode(&enc), items);
+        assert!(fx_key("6f1e3a52-8c47-4d0b-9a3e-2b5c7d9e1f40").ends_with(r"\{6f1e3a52-8c47-4d0b-9a3e-2b5c7d9e1f40}\FxProperties"));
+    }
 }

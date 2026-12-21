@@ -194,6 +194,11 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
     lock(&mut input, &mut output)?;
     assert_eq!(unsafe { apo.GetInputChannelCount() }?, CH);
 
+    // Verifica que streams.bin foi publicado com este fluxo ativo durante LockForProcess.
+    let streams_bytes = std::fs::read(dir.join("streams.bin")).expect("streams.bin não publicado");
+    let streams = prisma_eq::StreamTable::decode(&streams_bytes).expect("streams.bin inválido");
+    assert_eq!(streams.active_slots().len(), 1);
+
     // Buffers separados: copia igual.
     let o = process(&rt, input.as_mut_ptr(), output.as_mut_ptr(), frames, BUFFER_VALID);
     assert_eq!(o.u32ValidFrameCount, frames);
@@ -208,9 +213,12 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
     assert_eq!(input, before);
     unsafe { cfg.UnlockForProcess() }?;
 
+    // Após UnlockForProcess, o slot SFX fica inativo.
+    let streams_after = prisma_eq::StreamTable::decode(&std::fs::read(dir.join("streams.bin")).unwrap()).unwrap();
+    assert!(streams_after.active_slots().is_empty());
+
     // Com perfil (vale no próximo LockForProcess): -6,02 dB = metade, nos dois jeitos de buffer.
-    std::fs::write(dir.join("perfil.txt"), "preamp=-6.0206
-").unwrap();
+    std::fs::write(dir.join("perfil.txt"), "preamp=-6.0206\n").unwrap();
     lock(&mut input, &mut output)?;
     process(&rt, input.as_mut_ptr(), output.as_mut_ptr(), frames, BUFFER_VALID);
     assert!(input.iter().zip(&output).all(|(i, o)| (i * 0.5 - o).abs() < 1e-6));
@@ -220,9 +228,8 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
 
     // Troca ao vivo: o perfil salvo de novo vale sem outro LockForProcess, depois de 20 ms de mistura
     // (960 quadros a 48 kHz: o terceiro bloco de 480 já é só o novo).
-    std::fs::write(dir.join("perfil.txt"), "preamp=-12.0412
-").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    std::fs::write(dir.join("perfil.txt"), "preamp=-12.0412\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(450));
     let mut src = before.clone();
     for _ in 0..3 {
         process(&rt, src.as_mut_ptr(), output.as_mut_ptr(), frames, BUFFER_VALID);
@@ -231,8 +238,7 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
     unsafe { cfg.UnlockForProcess() }?;
 
     // Perfil com erro: passa o som sem mexer.
-    std::fs::write(dir.join("perfil.txt"), "bobagem
-").unwrap();
+    std::fs::write(dir.join("perfil.txt"), "bobagem\n").unwrap();
     lock(&mut input, &mut output)?;
     let before = input.clone();
     process(&rt, input.as_mut_ptr(), output.as_mut_ptr(), frames, BUFFER_VALID);
@@ -258,12 +264,35 @@ fn passa_o_som_e_anota_no_log() -> Result<()> {
     // O IUnknown das interfaces é o de fora (identidade do COM agregado).
     let via_agg: IUnknown = agg.cast()?;
     assert_eq!(via_agg.as_raw(), outer.as_raw());
-    drop((via_agg, agg_rt, agg, inner, factory));
+    drop((via_agg, agg_rt, agg, inner));
 
     let text = std::fs::read_to_string(&log).expect("log não foi escrito");
     for wanted in ["criada", "Initialize", "versão 2", "aceito", "sugerido", "recusado", "LockForProcess: entrada [float 2 canais 32 bits 48000 Hz", "chamadas=9 quadros=4320 silenciosos=1 copias=6", "sem perfil", "com aviso", "perfil.txt (0 filtros", "sozinha", "agregada", "instância 2 destruída"] {
         assert!(text.contains(wanted), "falta \"{wanted}\" no log:\n{text}");
     }
+
+    // Handoff binário (`estado.bin`) ao vivo com geração incrementada.
+    let apo3: IAudioProcessingObject = unsafe { factory.CreateInstance(None::<&IUnknown>) }?;
+    let cfg3: IAudioProcessingObjectConfiguration = apo3.cast()?;
+    let rt3: IAudioProcessingObjectRT = apo3.cast()?;
+    let p_bin = prisma_eq::Profile::parse("preamp=-6.0206\n").unwrap();
+    let snap = prisma_eq::StateSnapshot {
+        generation: 1,
+        devices: vec![prisma_eq::DeviceSlot { guid: String::new(), game_profile: None, device_profile: Some(p_bin) }],
+        stream_overrides: Vec::new(),
+    };
+    std::fs::write(dir.join("estado.bin"), snap.encode()).unwrap();
+    let (di3, do3) = (descriptor(&mut input, &f), descriptor(&mut output, &f));
+    unsafe { cfg3.LockForProcess(&[&di3 as *const _], &[&do3 as *const _]) }?;
+    release(di3);
+    release(do3);
+    let mut bin_in = vec![1.0f32; n];
+    let mut bin_out = vec![0.0f32; n];
+    process(&rt3, bin_in.as_mut_ptr(), bin_out.as_mut_ptr(), frames, BUFFER_VALID);
+    assert!(bin_out.iter().all(|v| (*v - 0.5).abs() < 1e-5), "estado.bin -6 dB falhou");
+    unsafe { cfg3.UnlockForProcess() }?;
+    drop((rt3, cfg3, apo3, factory));
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

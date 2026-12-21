@@ -90,9 +90,13 @@ struct Sound {
 }
 
 impl Sound {
-    unsafe fn open() -> Result<Sound> {
+    unsafe fn open_device(device_id: &str) -> Result<Sound> {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let dev = if device_id.is_empty() {
+            en.GetDefaultAudioEndpoint(eRender, eConsole)?
+        } else {
+            en.GetDevice(&HSTRING::from(device_id))?
+        };
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         let format = client.GetMixFormat()?;
         let (rate, channels) = ((*format).nSamplesPerSec as u64, (*format).nChannels as usize);
@@ -273,10 +277,10 @@ unsafe fn open(gdi: &str) -> Result<(HWND, View)> {
     Ok((hwnd, view))
 }
 
-unsafe fn measure(gdi: &str, hz: f32) -> Result<i32> {
+unsafe fn measure(gdi: &str, device_id: &str, hz: f32) -> Result<i32> {
     KEYS.with(|k| *k.borrow_mut() = Keys { offset: 0, done: false });
     let (hwnd, mut view) = open(gdi)?;
-    let mut sound = Sound::open()?;
+    let mut sound = Sound::open_device(device_id)?;
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(Some(hwnd));
@@ -311,8 +315,13 @@ unsafe fn measure(gdi: &str, hz: f32) -> Result<i32> {
     Ok(KEYS.with(|k| k.borrow().offset))
 }
 
-/// Mede em segundo plano e guarda o resultado com o formato de som usado.
+/// Mede em segundo plano na saída padrão e guarda o resultado com o formato de som usado.
 pub fn run(shared: Shared, gdi: String, format: String, hz: f32, window: isize) {
+    run_for_device(shared, gdi, String::new(), format, hz, window);
+}
+
+/// Mede em segundo plano mirando uma saída de áudio específica (`device_id` vazio = padrão).
+pub fn run_for_device(shared: Shared, gdi: String, device_id: String, format: String, hz: f32, window: isize) {
     {
         let mut s = shared.lock().unwrap();
         s.running = true;
@@ -320,7 +329,7 @@ pub fn run(shared: Shared, gdi: String, format: String, hz: f32, window: isize) 
     }
     let _ = std::thread::Builder::new().name("sincronia".into()).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let result = measure(&gdi, hz);
+        let result = measure(&gdi, &device_id, hz);
         CoUninitialize();
         let mut s = shared.lock().unwrap();
         s.running = false;
