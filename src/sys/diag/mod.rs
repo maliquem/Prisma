@@ -11,9 +11,13 @@ pub mod baseline;
 pub mod collect;
 pub mod fixes;
 pub mod guides;
+pub mod history;
+pub mod minidump;
 pub mod pci;
 pub mod pool;
+pub mod probes;
 pub mod rules;
+pub mod sentinel;
 pub mod smbios;
 pub mod timeline;
 
@@ -303,6 +307,10 @@ pub struct CrashInfo {
     pub bugchecks: Vec<BugCheckEvent>,
     pub minidump_count: u32,
     pub watchdog_count: u32,
+    #[serde(default)]
+    pub minidumps: Vec<minidump::MinidumpInfo>,
+    #[serde(default)]
+    pub whea_decoded: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -588,6 +596,46 @@ pub struct PowerPlanDiag {
     pub prisma_game_guid: String,
     #[serde(default)]
     pub prisma_game_aspm_ac: Option<u32>,
+    #[serde(default)]
+    pub portable_chassis: bool,
+    #[serde(default)]
+    pub battery_pct: Option<u8>,
+    #[serde(default)]
+    pub ac_online: Option<bool>,
+    #[serde(default)]
+    pub battery_wear_pct: Option<u8>,
+    #[serde(default)]
+    pub modern_standby_s0ix: bool,
+    #[serde(default)]
+    pub sleep_drain_events_30d: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AudioSnap {
+    #[serde(default)]
+    pub max_apo_chain_depth: u32,
+    #[serde(default)]
+    pub apo_endpoints_heavy: Vec<String>,
+    #[serde(default)]
+    pub disable_protected_audio_dg: bool,
+    #[serde(default)]
+    pub spatial_bitstream_active: Option<String>,
+    #[serde(default)]
+    pub audiosrv_restarts_30d: u32,
+    #[serde(default)]
+    pub xhci_resets_30d: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct NetworkSnap {
+    #[serde(default)]
+    pub ndis_resets_30d: u32,
+    #[serde(default)]
+    pub wlan_disconnects_30d: u32,
+    #[serde(default)]
+    pub dns_timeouts_30d: u32,
+    #[serde(default)]
+    pub details: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -608,6 +656,10 @@ pub struct WindowsCfgSnap {
     pub use_platform_clock: bool,
     #[serde(default)]
     pub qpf_hz: i64,
+    #[serde(default)]
+    pub ntfs_130_30d: u32,
+    #[serde(default)]
+    pub cbs_failures_30d: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -628,6 +680,10 @@ pub struct SystemSnapshot {
     pub drivers: DriversSnap,
     pub power: PowerPlanDiag,
     pub windows: WindowsCfgSnap,
+    #[serde(default)]
+    pub audio: AudioSnap,
+    #[serde(default)]
+    pub network: NetworkSnap,
 }
 
 /// Conta quantos diagnósticos existem em cada severidade.
@@ -652,12 +708,27 @@ pub fn evaluate_snapshot(snapshot: SystemSnapshot) -> DiagReport {
     DiagReport { snapshot, diagnoses, counts }
 }
 
-/// Executa a varredura completa do PC (padrão sem UAC; usa SMART/Diagnostics-Performance quando elevado).
-pub fn scan() -> DiagReport {
-    let snapshot = collect::collect_all();
+/// Executa a varredura completa do PC reportando progresso ao vivo por domínio.
+pub fn scan_with_progress(progress: Option<std::sync::Arc<collect::ScanProgress>>) -> DiagReport {
+    let snapshot = collect::collect_all_with_progress(progress);
+    let report = evaluate_snapshot(snapshot);
+    baseline::save_if_healthy(&report);
+    let _ = history::record_report(&report);
+    report
+}
+
+/// Varredura rápida (~0,6 s) com janela de amostragem reduzida e sem varredura profunda de caches.
+#[allow(dead_code)]
+pub fn scan_fast() -> DiagReport {
+    let snapshot = collect::collect_fast();
     let report = evaluate_snapshot(snapshot);
     baseline::save_if_healthy(&report);
     report
+}
+
+/// Executa a varredura completa do PC (padrão sem UAC; usa SMART/Diagnostics-Performance quando elevado).
+pub fn scan() -> DiagReport {
+    scan_with_progress(None)
 }
 
 /// Processa argumentos elevados (`--diag-apply=<json>`, `--diag-ai-apply=<json>` ou `--diag-scan`). Devolve `Some(exit_code)` se consumiu.

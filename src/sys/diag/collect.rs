@@ -1,44 +1,243 @@
 //! Camada 1 — Coletores paralelos somente leitura com timeout individual (`5 s`),
 //! 100% Win32 / NTAPI / SetupAPI / PDH / EvtLog / SMBIOS / NVML (zero PowerShell na coleta).
+//!
+//! Otimizações 10x:
+//! - Dispatcher unificado de Event Log: 1 query `System` + 1 query `Application` indexadas em O(N) em memória.
+//! - `NtQuerySystemInformation(5 = SystemProcessInformation)`: 1 syscall lê todos os processos (PID, handles, RAM, CPU).
+//! - Janela sobreposta PDH + Kernel Pool (900 ms) com progresso atômico por domínio (`ScanProgress`).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{PCWSTR, w};
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS};
-use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
+use windows::core::{GUID, HSTRING, PCWSTR, w};
+use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, EnumDisplaySettingsW, InvalidateRect, DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS};
+use windows::Win32::Storage::FileSystem::{CreateFileW, GetVolumeInformationW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Performance::*;
-use windows::Win32::System::Power::PowerReadACValueIndex;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Power::{GetSystemPowerStatus, PowerReadACValueIndex, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Services::*;
 use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetGuiResources, GetProcessHandleCount, OpenProcess, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetGuiResources, OpenProcess, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName, GPS_DEFAULT,
 };
 
 use super::*;
-use crate::sys::{audit, cputemp, disks, drs, events, nvml, perf, power, powerplan, procs, reg::{self, Hive}, shadercache};
+use crate::sys::{audit, cputemp, disks, drs, events, nvml, perf, power, powerplan, reg::{self, Hive}, shadercache};
 
 const COLLECTOR_TIMEOUT: Duration = Duration::from_secs(5);
 const DAY_MS: u64 = 86_400_000;
+const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 
 #[link(name = "ntdll")]
 extern "system" {
     fn NtQueryTimerResolution(min_res: *mut u32, max_res: *mut u32, cur_res: *mut u32) -> i32;
+    fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
 }
 
-fn spawn_timed<T: Send + 'static>(name: &'static str, f: impl FnOnce() -> T + Send + 'static) -> (&'static str, mpsc::Receiver<T>) {
+/// Progresso atômico por domínio para feedback ao vivo na UI + `InvalidateRect` imediato.
+pub struct ScanProgress {
+    pub done: AtomicU32,
+    pub total: AtomicU32,
+    current: Mutex<String>,
+    hwnd: AtomicIsize,
+}
+
+impl ScanProgress {
+    pub fn new(total: u32, hwnd: isize) -> Self {
+        Self {
+            done: AtomicU32::new(0),
+            total: AtomicU32::new(total.max(1)),
+            current: Mutex::new("Iniciando coletores…".into()),
+            hwnd: AtomicIsize::new(hwnd),
+        }
+    }
+
+    pub fn mark_done(&self, stage: &str) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.current.lock() {
+            *g = stage.to_string();
+        }
+        self.wake_ui();
+    }
+
+    pub fn wake_ui(&self) {
+        let h = self.hwnd.load(Ordering::Relaxed);
+        if h != 0 {
+            unsafe {
+                let _ = InvalidateRect(Some(HWND(h as *mut c_void)), None, false);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> (u32, u32, String) {
+        let d = self.done.load(Ordering::Relaxed);
+        let t = self.total.load(Ordering::Relaxed);
+        let cur = self.current.lock().map(|g| g.clone()).unwrap_or_default();
+        (d.min(t), t, cur)
+    }
+}
+
+pub fn current_timer_resolution_100ns() -> Option<u32> {
+    let (mut min_r, mut max_r, mut cur_r) = (0u32, 0u32, 0u32);
+    let st = unsafe { NtQueryTimerResolution(&mut min_r, &mut max_r, &mut cur_r) };
+    (st == 0 && cur_r > 0).then_some(cur_r)
+}
+
+/// Lote único de eventos `System` e `Application` coletados em 1 passada e indexados por `(provider_lower, event_id)`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EventBatch {
+    pub system: Vec<events::Event>,
+    pub application: Vec<events::Event>,
+    sys_idx: HashMap<(String, u32), Vec<usize>>,
+    app_idx: HashMap<(String, u32), Vec<usize>>,
+}
+
+impl EventBatch {
+    pub(crate) fn from_raw(system: Vec<events::Event>, application: Vec<events::Event>) -> Self {
+        let mut sys_idx: HashMap<(String, u32), Vec<usize>> = HashMap::with_capacity(64);
+        for (i, e) in system.iter().enumerate() {
+            sys_idx.entry((e.provider.to_ascii_lowercase(), e.id)).or_default().push(i);
+        }
+        let mut app_idx: HashMap<(String, u32), Vec<usize>> = HashMap::with_capacity(16);
+        for (i, e) in application.iter().enumerate() {
+            app_idx.entry((e.provider.to_ascii_lowercase(), e.id)).or_default().push(i);
+        }
+        Self { system, application, sys_idx, app_idx }
+    }
+
+    pub(crate) fn sys_by<'a>(&'a self, provider_lower: &str, id: u32) -> impl Iterator<Item = &'a events::Event> + 'a {
+        let idxs = self.sys_idx.get(&(provider_lower.to_string(), id)).map(Vec::as_slice).unwrap_or(&[]);
+        idxs.iter().map(move |&i| &self.system[i])
+    }
+
+    pub(crate) fn sys_ids<'a>(&'a self, provider_lower: &str, ids: &[u32]) -> Vec<&'a events::Event> {
+        let mut out = Vec::new();
+        for &id in ids {
+            out.extend(self.sys_by(provider_lower, id));
+        }
+        out
+    }
+
+    pub(crate) fn app_by<'a>(&'a self, provider_lower: &str, id: u32) -> impl Iterator<Item = &'a events::Event> + 'a {
+        let idxs = self.app_idx.get(&(provider_lower.to_string(), id)).map(Vec::as_slice).unwrap_or(&[]);
+        idxs.iter().map(move |&i| &self.application[i])
+    }
+
+    pub(crate) fn app_id<'a>(&'a self, id: u32) -> impl Iterator<Item = &'a events::Event> + 'a {
+        self.application.iter().filter(move |e| e.id == id)
+    }
+
+    /// Extrai apenas os eventos relevantes para a linha do tempo de boot/desligamento.
+    pub(crate) fn timeline_system_events(&self) -> Vec<events::Event> {
+        let mut out = Vec::new();
+        let pairs: &[(&str, &[u32])] = &[
+            ("user32", &[1074]),
+            ("eventlog", &[6005, 6006]),
+            ("microsoft-windows-kernel-power", &[109, 577]),
+            ("microsoft-windows-kernel-general", &[12, 13]),
+            ("microsoft-windows-wininit", &[12]),
+            ("microsoft-windows-ntfs", &[98]),
+            ("microsoft-windows-kernel-pnp", &[219]),
+            ("winsrvext", &[100]),
+            ("service control manager", &[7043]),
+        ];
+        for &(prov, ids) in pairs {
+            for &id in ids {
+                out.extend(self.sys_by(prov, id).cloned());
+            }
+        }
+        out
+    }
+}
+
+fn collect_event_batch() -> EventBatch {
+    let t30 = 30 * DAY_MS;
+    // 1 única consulta unificada no canal System (substitui 6+ EvtQuery redundantes em paralelo).
+    let sys_xpath = format!(
+        "*[System[(\
+            (Provider[@Name='Microsoft-Windows-Kernel-Processor-Power'] and (EventID=35 or EventID=37)) or \
+            (Provider[@Name='Microsoft-Windows-Hyper-V-Hypervisor'] and EventID=42) or \
+            (Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=124) or \
+            (Provider[@Name='Microsoft-Windows-WHEA-Logger'] and (EventID=1 or EventID=17 or EventID=18 or EventID=19 or EventID=20 or EventID=47)) or \
+            (Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41 or EventID=109 or EventID=506 or EventID=507 or EventID=566 or EventID=577)) or \
+            (Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001) or \
+            (Provider[@Name='disk'] and (EventID=7 or EventID=11 or EventID=51 or EventID=153 or EventID=157)) or \
+            ((Provider[@Name='storahci'] or Provider[@Name='stornvme']) and EventID=129) or \
+            ((Provider[@Name='Ntfs'] or Provider[@Name='Microsoft-Windows-Ntfs']) and (EventID=55 or EventID=98 or EventID=130)) or \
+            (Provider[@Name='volsnap'] and (EventID=6 or EventID=15 or EventID=36)) or \
+            (Provider[@Name='User32'] and EventID=1074) or \
+            (Provider[@Name='EventLog'] and (EventID=6005 or EventID=6006)) or \
+            (Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=12 or EventID=13)) or \
+            (Provider[@Name='Microsoft-Windows-Wininit'] and EventID=12) or \
+            (Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=219) or \
+            (Provider[@Name='winsrvext'] and EventID=100) or \
+            (Provider[@Name='Service Control Manager'] and (EventID=7009 or EventID=7031 or EventID=7034 or EventID=7043)) or \
+            (Provider[@Name='Microsoft-Windows-Resource-Exhaustion-Detector'] and EventID=2004) or \
+            (Provider[@Name='nvlddmkm'] and (EventID=0 or EventID=13 or EventID=14 or EventID=153)) or \
+            ((Provider[@Name='amdkmdag'] or Provider[@Name='amdwddmg']) and (EventID=1 or EventID=2 or EventID=4101)) or \
+            (Provider[@Name='Display'] and EventID=4101) or \
+            (Provider[@Name='HidBth'] and EventID=2) or \
+            (Provider[@Name='BTHUSB'] and (EventID=7 or EventID=16)) or \
+            (Provider[@Name='Microsoft-Windows-WindowsUpdateClient'] and EventID=20) or \
+            (Provider[@Name='NDIS'] and EventID=10400) or \
+            (Provider[@Name='Microsoft-Windows-DNS-Client'] and EventID=1014) or \
+            ((Provider[@Name='Microsoft-Windows-USB-USBXHCI'] or Provider[@Name='USBXHCI']) and (Level=1 or Level=2 or Level=3)) or \
+            (Provider[@Name='Microsoft-Windows-Servicing'] and (Level=1 or Level=2))\
+        ) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
+    );
+
+    let app_xpath = format!(
+        "*[System[(\
+            EventID=1530 or \
+            (Provider[@Name='Application Error'] and EventID=1000) or \
+            (Provider[@Name='Microsoft-Windows-Winlogon'] and EventID=1002) or \
+            EventID=4176\
+        ) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
+    );
+
+    let h_app = std::thread::Builder::new()
+        .name("diag-ev-app".into())
+        .spawn(move || events::query_channel("Application", &app_xpath, 300));
+    let mut system = events::query_channel("System", &sys_xpath, 900);
+    // Fallback de segurança caso uma tempestade de erros (ex.: 900 eventos de disco) tenha truncado as âncoras de boot.
+    if system.len() >= 900 && !system.iter().any(|e| e.id == 12 && e.provider.eq_ignore_ascii_case("Microsoft-Windows-Kernel-General")) {
+        let boot_x = format!(
+            "*[System[((Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=12 or EventID=13)) or \
+             (Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=109 or EventID=577)) or \
+             (Provider[@Name='Microsoft-Windows-Wininit'] and EventID=12) or \
+             (Provider[@Name='EventLog'] and (EventID=6005 or EventID=6006)) or \
+             (Provider[@Name='User32'] and EventID=1074)) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
+        );
+        system.extend(events::query_channel("System", &boot_x, 120));
+    }
+    let application = h_app.ok().and_then(|h| h.join().ok()).unwrap_or_default();
+    EventBatch::from_raw(system, application)
+}
+
+fn spawn_timed<T: Send + 'static>(
+    name: &'static str,
+    progress: Option<Arc<ScanProgress>>,
+    stage_label: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> (&'static str, mpsc::Receiver<T>) {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new().name(format!("diag-{name}")).spawn(move || {
-        let _ = tx.send(f());
+        let v = f();
+        if let Some(p) = progress {
+            p.mark_done(stage_label);
+        }
+        let _ = tx.send(v);
     });
     (name, rx)
 }
@@ -64,44 +263,166 @@ pub fn now_epoch_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Executa todos os coletores de domínio em paralelo, respeitando teto de `5 s` por coletor.
+/// Executa todos os coletores de domínio em paralelo com janela sobreposta de 900 ms e lote único de Event Log.
+#[allow(dead_code)]
 pub fn collect_all() -> SystemSnapshot {
+    collect_all_with_progress(None)
+}
+
+/// Varredura rápida (~0,6 s) com janela de 450 ms e sem caminhada profunda de caches.
+#[allow(dead_code)]
+pub fn collect_fast() -> SystemSnapshot {
+    collect_internal(None, 450, false)
+}
+
+pub fn collect_all_with_progress(progress: Option<Arc<ScanProgress>>) -> SystemSnapshot {
+    collect_internal(progress, 900, true)
+}
+
+fn collect_internal(progress: Option<Arc<ScanProgress>>, sample_window_ms: u64, scan_caches: bool) -> SystemSnapshot {
     let t0 = Instant::now();
     let elevated = crate::startup::is_elevated();
     let mut partial_timeouts = Vec::new();
+    let pg = |p: &Option<Arc<ScanProgress>>| p.clone();
 
-    // Dispara todos os coletores pesados em paralelo (pool de 1,4 s mantém varredura < 3 s em PC saudável).
-    let h_pci = spawn_timed("pcie", pci::collect);
-    let h_smbios = spawn_timed("smbios", smbios::collect);
-    let h_pool = spawn_timed("pool", || pool::collect_with_interval(1400));
-    let h_cpu = spawn_timed("cpu-pdh", collect_cpu_and_dpc);
-    let h_sec = spawn_timed("security", collect_security);
-    let h_crashes = spawn_timed("crashes", collect_crashes);
-    let h_storage = spawn_timed("storage", move || collect_storage(elevated));
-    let h_caches = spawn_timed("caches", || collect_caches(Instant::now() + Duration::from_millis(2400)));
-    let h_timeline = spawn_timed("timeline", move || timeline::collect(elevated));
-    let h_mem = spawn_timed("memory", collect_memory_static);
-    let h_video = spawn_timed("video", collect_video);
-    let h_drivers = spawn_timed("drivers", collect_drivers_and_events);
-    let h_power = spawn_timed("power", move || collect_power_and_windows(elevated));
+    // Fase A: dispara em paralelo o lote único de Event Log + coletores independentes de hardware/SO.
+    let h_events = spawn_timed("events", pg(&progress), "Log de Eventos (lote único)", collect_event_batch);
+    let h_pci = spawn_timed("pcie", pg(&progress), "PCIe e dispositivos", pci::collect);
+    let h_smbios = spawn_timed("smbios", pg(&progress), "SMBIOS / BIOS / RAM", smbios::collect);
+    let h_cpu_pool = spawn_timed("cpu-pool", pg(&progress), "CPU, DPC e Kernel Pool", move || {
+        collect_cpu_and_pool_overlapped(sample_window_ms)
+    });
+    let h_procs = spawn_timed("procs", pg(&progress), "Processos e handles", query_system_processes);
+    let h_caches = spawn_timed("caches", pg(&progress), "Caches seguros", move || {
+        if scan_caches {
+            collect_caches(Instant::now() + Duration::from_millis(sample_window_ms.max(850)))
+        } else {
+            CacheSnap::default()
+        }
+    });
+    let h_dumps = spawn_timed("minidumps", pg(&progress), "Minidumps e crashes", || {
+        let win = crate::sys::windows_dir();
+        let md_cnt = count_files_in(&win.join("Minidump"));
+        let wd_cnt = count_files_in(&win.join("LiveKernelReports").join("WATCHDOG"));
+        let parsed = if md_cnt > 0 || wd_cnt > 0 {
+            minidump::collect_recent_dumps(6)
+        } else {
+            Vec::new()
+        };
+        (md_cnt, wd_cnt, parsed)
+    });
+    let h_sec_hw = spawn_timed("security", pg(&progress), "Segurança e BitLocker", || {
+        (read_bitlocker_c(), is_microsoft_account(), audit::hvci_running())
+    });
+    let h_audio_hw = spawn_timed("audio", pg(&progress), "Áudio e cadeia APO", collect_audio_registry);
+    let h_kdrv = spawn_timed("kdrivers", None, "Drivers de kernel e NIC", || {
+        let (legacy, pairs) = collect_kernel_drivers();
+        let nic = collect_nic_power_saving();
+        let scm_map = scm_display_to_service_map();
+        (legacy, pairs, nic, scm_map)
+    });
 
     let deadline = t0 + COLLECTOR_TIMEOUT;
 
+    // Aguarda o lote único de Event Log (~60–150 ms) e dispara coletores de domínio que usam `Arc<EventBatch>` em O(N).
+    let batch = Arc::new(wait_timed(h_events, deadline, &mut partial_timeouts));
+
+    let b_stor = batch.clone();
+    let h_storage = spawn_timed("storage", pg(&progress), "Discos e SMART", move || {
+        collect_storage_from_batch(elevated, &b_stor)
+    });
+    let b_tl = batch.clone();
+    let h_timeline = spawn_timed("timeline", pg(&progress), "Timeline de boot/shutdown", move || {
+        let sys_tl = b_tl.timeline_system_events();
+        let app_tl: Vec<events::Event> = b_tl.app_id(1530).cloned().collect();
+        timeline::collect_from_batch(elevated, sys_tl, app_tl)
+    });
+    let b_vid = batch.clone();
+    let h_video = spawn_timed("video", pg(&progress), "Vídeo, GPU e Vulkan", move || {
+        collect_video_from_batch(&b_vid)
+    });
+
+    // Coleta rápida de rede/WLAN + energia/bateria + Windows em paralelo enquanto `cpu-pool` (900 ms) termina.
+    let b_net = batch.clone();
+    let h_net = spawn_timed("network", None, "Rede", move || collect_network_from_batch(&b_net));
+    let b_pwr = batch.clone();
+    let h_power = spawn_timed("power", None, "Energia e Windows", move || collect_power_and_windows(elevated, &b_pwr));
+
     let setup = wait_timed(h_pci, deadline, &mut partial_timeouts);
     let smbios = wait_timed(h_smbios, deadline, &mut partial_timeouts);
-    let pool_snap = wait_timed(h_pool, deadline, &mut partial_timeouts);
-    let cpu = wait_timed(h_cpu, deadline, &mut partial_timeouts);
-    let security = wait_timed(h_sec, deadline, &mut partial_timeouts);
-    let crashes = wait_timed(h_crashes, deadline, &mut partial_timeouts);
-    let mut storage = wait_timed(h_storage, deadline, &mut partial_timeouts);
+    let (mut cpu, pool_snap) = wait_timed(h_cpu_pool, deadline, &mut partial_timeouts);
+    let proc_entries = wait_timed(h_procs, deadline, &mut partial_timeouts);
     let caches = wait_timed(h_caches, deadline, &mut partial_timeouts);
+    let (minidump_count, watchdog_count, parsed_dumps) = wait_timed(h_dumps, deadline, &mut partial_timeouts);
+    let (bitlocker_status, microsoft_account, hvci_running) = wait_timed(h_sec_hw, deadline, &mut partial_timeouts);
+    let mut audio = wait_timed(h_audio_hw, deadline, &mut partial_timeouts);
+    let (legacy_drivers, duplicate_driver_pairs, nic_power_saving, scm_map) = wait_timed(h_kdrv, deadline, &mut partial_timeouts);
+    let mut storage = wait_timed(h_storage, deadline, &mut partial_timeouts);
     let (timeline_info, ntfs_147) = wait_timed(h_timeline, deadline, &mut partial_timeouts);
-    let mut memory = wait_timed(h_mem, deadline, &mut partial_timeouts);
-    let video = wait_timed(h_video, deadline, &mut partial_timeouts);
-    let mut drivers = wait_timed(h_drivers, deadline, &mut partial_timeouts);
-    let (power_diag, win_cfg) = wait_timed(h_power, deadline, &mut partial_timeouts);
+    let mut video = wait_timed(h_video, deadline, &mut partial_timeouts);
+    let network = wait_timed(h_net, deadline, &mut partial_timeouts);
+    let (mut power_diag, win_cfg) = wait_timed(h_power, deadline, &mut partial_timeouts);
 
-    // Cruza dados entre coletores (controladoras SATA -> discos, PnP/drivers -> drivers, pool -> memory, caches/ntfs 147 -> storage).
+    // Particionamento O(N) em memória a partir do `EventBatch` unificado:
+    let now_ms = now_epoch_ms();
+    let cutoff_14d = now_ms - (14 * DAY_MS as i64);
+    cpu.power_throttle_events_35_37 = (batch.sys_by("microsoft-windows-kernel-processor-power", 35).count()
+        + batch.sys_by("microsoft-windows-kernel-processor-power", 37).count()) as u32;
+
+    let hv42 = batch
+        .sys_by("microsoft-windows-hyper-v-hypervisor", 42)
+        .any(|e| e.time_ms == 0 || e.time_ms >= cutoff_14d);
+    let kb124 = batch
+        .sys_by("microsoft-windows-kernel-boot", 124)
+        .find(|e| e.time_ms == 0 || e.time_ms >= cutoff_14d)
+        .map(|e| e.data.clone());
+    let security = SecurityPrecheck {
+        bitlocker_status,
+        microsoft_account,
+        hvci_running,
+        hyperv_no_virt_event42: hv42,
+        kernel_boot_124_vbs: kb124,
+    };
+
+    let crashes = build_crashes_from_batch(&batch, minidump_count, watchdog_count, parsed_dumps);
+
+    // Conjuntos de processos já obtidos em 1 syscall NtQuerySystemInformation(5) (zero Toolhelp32 extra!).
+    let running_exes: HashSet<String> = proc_entries
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
+    video.active_overlays = detect_active_overlays(&running_exes);
+
+    let mut memory = build_memory_from_batch(&batch, &running_exes, &proc_entries);
+    memory.pool = pool_snap;
+
+    let mut drivers = build_drivers_from_batch(&batch, legacy_drivers, duplicate_driver_pairs, nic_power_saving, scm_map);
+
+    // Completa métricas de áudio a partir do EventBatch (Audiosrv crashes + USBXHCI resets).
+    audio.audiosrv_restarts_30d = batch
+        .sys_ids("service control manager", &[7031, 7034])
+        .into_iter()
+        .filter(|e| {
+            let low = e.data.to_ascii_lowercase();
+            low.contains("audiosrv") || low.contains("áudio do windows") || low.contains("windows audio")
+        })
+        .count() as u32;
+    audio.xhci_resets_30d = batch
+        .system
+        .iter()
+        .filter(|e| {
+            let p = e.provider.to_ascii_lowercase();
+            (p.contains("usbxhci")) && (e.id != 0)
+        })
+        .count() as u32;
+
+    // Completa flag portátil do chassi SMBIOS Type 3 em `power_diag`.
+    power_diag.portable_chassis = smbios.is_portable_chassis();
+    if power_diag.has_battery || power_diag.portable_chassis {
+        power_diag.battery_wear_pct = read_battery_wear_pct();
+    }
+
+    // Cruza dados entre coletores (controladoras SATA -> discos, PnP/drivers -> drivers, caches/ntfs 147 -> storage).
     storage.caches = caches;
     storage.ntfs_147_stalls = ntfs_147;
     for d in &mut storage.disks {
@@ -114,7 +435,6 @@ pub fn collect_all() -> SystemSnapshot {
             d.controller_name = cname.clone();
         }
     }
-    memory.pool = pool_snap;
     drivers.pnp_problems = setup.pnp_problems;
     drivers.outdated_drivers = setup.outdated_drivers;
     if !setup.usb_descriptor_failures.is_empty() {
@@ -122,6 +442,10 @@ pub fn collect_all() -> SystemSnapshot {
         for u in setup.usb_descriptor_failures {
             drivers.usb_bt_details.push(format!("USB\\VID_0000&PID_0002: {u}"));
         }
+    }
+
+    if let Some(p) = &progress {
+        p.wake_ui();
     }
 
     SystemSnapshot {
@@ -141,6 +465,8 @@ pub fn collect_all() -> SystemSnapshot {
         drivers,
         power: power_diag,
         windows: win_cfg,
+        audio,
+        network,
     }
 }
 
@@ -201,14 +527,51 @@ pub fn sample_cpu_pdh(wait_ms: u64) -> CpuReading {
     r
 }
 
-fn collect_cpu_and_dpc() -> CpuReading {
-    let mut r = sample_cpu_pdh(1600);
-    let t30 = 30 * DAY_MS;
-    let x = format!(
-        "*[System[Provider[@Name='Microsoft-Windows-Kernel-Processor-Power'] and (EventID=35 or EventID=37) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    r.power_throttle_events_35_37 = events::query_channel("System", &x, 60).len() as u32;
-    r
+/// Amostra CPU PDH + Kernel Pool sobrepostos na mesma janela de `wait_ms` (ex.: 900 ms).
+fn collect_cpu_and_pool_overlapped(wait_ms: u64) -> (CpuReading, pool::PoolSnap) {
+    let mut r = CpuReading {
+        name: perf::cpu_name(),
+        ..Default::default()
+    };
+    let pool_s1 = pool::sample_now();
+    unsafe {
+        let mut q = PDH_HQUERY::default();
+        if PdhOpenQueryW(None, 0, &mut q) == 0 {
+            let c_use = pdh_add(q, w!("\\Processor Information(_Total)\\% Processor Utility"));
+            let c_use_fb = pdh_add(q, w!("\\Processor(_Total)\\% Processor Time"));
+            let c_perf = pdh_add(q, w!("\\Processor Information(_Total)\\% Processor Performance"));
+            let c_lim = pdh_add(q, w!("\\Processor Information(_Total)\\% Performance Limit"));
+            let c_flags = pdh_add(q, w!("\\Processor Information(_Total)\\Performance Limit Flags"));
+            let c_freq = pdh_add(q, w!("\\Processor Information(_Total)\\Processor Frequency"));
+            let c_dpc = pdh_add(q, w!("\\Processor Information(_Total)\\% DPC Time"));
+            let c_int = pdh_add(q, w!("\\Processor Information(_Total)\\% Interrupt Time"));
+            let _ = PdhCollectQueryData(q);
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            let _ = PdhCollectQueryData(q);
+            let u = pdh_val(c_use);
+            r.usage_pct = (if u > 0.0 { u } else { pdh_val(c_use_fb) }) as f32;
+            r.perf_pct = pdh_val(c_perf) as f32;
+            r.perf_limit_pct = pdh_val(c_lim) as f32;
+            r.perf_limit_flags = pdh_val(c_flags) as u32;
+            r.freq_mhz = pdh_val(c_freq) as f32;
+            r.dpc_pct = pdh_val(c_dpc) as f32;
+            r.interrupt_pct = pdh_val(c_int) as f32;
+            let _ = PdhCloseQuery(q);
+        } else {
+            std::thread::sleep(Duration::from_millis(wait_ms));
+        }
+    }
+    let pool_s2 = pool::sample_now();
+    r.timer_resolution_100ns = current_timer_resolution_100ns();
+    if let Some(ct) = cputemp::CpuTemp::open() {
+        r.temp_c = ct.read();
+    }
+    let pool_snap = match (pool_s1, pool_s2) {
+        (Some(a), Some(b)) => pool::finish_snap(&a, &b, wait_ms, true),
+        (Some(a), None) => pool::finish_snap(&a, &a, wait_ms, true),
+        _ => pool::PoolSnap::default(),
+    };
+    (r, pool_snap)
 }
 
 // ---------- Segurança / BitLocker / Conta Microsoft / Virtualização ----------
@@ -244,22 +607,6 @@ fn is_microsoft_account() -> bool {
         && reg::text(Hive::User, "Software\\Microsoft\\Windows\\CurrentVersion\\AccountPicture", "SourceId").is_some()
 }
 
-fn collect_security() -> SecurityPrecheck {
-    let t14 = 14 * DAY_MS;
-    let hv_x = format!("*[System[Provider[@Name='Microsoft-Windows-Hyper-V-Hypervisor'] and EventID=42 and TimeCreated[timediff(@SystemTime) <= {t14}]]]");
-    let hv42 = !events::query_channel("System", &hv_x, 3).is_empty();
-    let kb_x = format!("*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=124 and TimeCreated[timediff(@SystemTime) <= {t14}]]]");
-    let kb124 = events::query_channel("System", &kb_x, 1).into_iter().next().map(|e| e.data);
-
-    SecurityPrecheck {
-        bitlocker_status: read_bitlocker_c(),
-        microsoft_account: is_microsoft_account(),
-        hvci_running: audit::hvci_running(),
-        hyperv_no_virt_event42: hv42,
-        kernel_boot_124_vbs: kb124,
-    }
-}
-
 // ---------- Quedas, WHEA e BugChecks ----------
 
 fn parse_bugcheck_code(text: &str) -> Option<u32> {
@@ -286,45 +633,45 @@ fn count_files_in(dir: &Path) -> u32 {
         .unwrap_or(0)
 }
 
-fn collect_crashes() -> CrashInfo {
-    let t30 = 30 * DAY_MS;
-    let whea_x = format!(
-        "*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and (EventID=1 or EventID=18 or EventID=19 or EventID=20) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let whea = events::query_channel("System", &whea_x, 50);
-
-    let kp41_x = format!(
-        "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41 and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let kp41 = events::query_channel("System", &kp41_x, 30);
-
-    let wer_x = format!(
-        "*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001 and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let wer = events::query_channel("System", &wer_x, 30);
+fn build_crashes_from_batch(
+    batch: &EventBatch,
+    minidump_count: u32,
+    watchdog_count: u32,
+    minidumps: Vec<minidump::MinidumpInfo>,
+) -> CrashInfo {
+    let whea = batch.sys_ids("microsoft-windows-whea-logger", &[1, 17, 18, 19, 20, 47]);
+    let kp41_count = batch.sys_by("microsoft-windows-kernel-power", 41).count() as u32;
 
     let mut bugchecks = Vec::new();
-    for e in wer {
+    for e in batch.sys_by("microsoft-windows-wer-systemerrorreporting", 1001).take(30) {
         if let Some(code) = parse_bugcheck_code(&e.data) {
             bugchecks.push(BugCheckEvent {
                 code,
-                time: e.time,
+                time: e.time.clone(),
                 raw: e.data.chars().take(120).collect(),
             });
         }
     }
 
-    let win = crate::sys::windows_dir();
-    let minidump_count = count_files_in(&win.join("Minidump"));
-    let watchdog_count = count_files_in(&win.join("LiveKernelReports").join("WATCHDOG"));
+    let whea_decoded: Vec<String> = whea
+        .iter()
+        .filter_map(|e| minidump::parse_whea_cper_hint(e))
+        .take(6)
+        .collect();
 
     CrashInfo {
         whea_count_30d: whea.len() as u32,
-        whea_details: whea.into_iter().take(5).map(|e| format!("{} (ID {}): {}", e.time, e.id, e.data.chars().take(90).collect::<String>())).collect(),
-        kernel_power_41_30d: kp41.len() as u32,
+        whea_details: whea
+            .into_iter()
+            .take(5)
+            .map(|e| format!("{} (ID {}): {}", e.time, e.id, e.data.chars().take(90).collect::<String>()))
+            .collect(),
+        kernel_power_41_30d: kp41_count,
         bugchecks,
         minidump_count,
         watchdog_count,
+        minidumps,
+        whea_decoded,
     }
 }
 
@@ -546,7 +893,7 @@ pub(crate) fn event_matches_disk(ev_model: Option<&str>, ev_serial: Option<&str>
     true
 }
 
-fn collect_storage(elevated: bool) -> StorageSnap {
+fn collect_storage_from_batch(elevated: bool, batch: &EventBatch) -> StorageSnap {
     let t30 = 30 * DAY_MS;
     let raw_disks = disks::list();
     let win_letter = crate::sys::windows_dir()
@@ -556,16 +903,14 @@ fn collect_storage(elevated: bool) -> StorageSnap {
         .unwrap_or('C')
         .to_ascii_uppercase();
 
-    // Erros de disco/controladora nos últimos 30 dias.
-    let disk_x = format!(
-        "*[System[(\
-            (Provider[@Name='disk'] and (EventID=7 or EventID=11 or EventID=51 or EventID=153 or EventID=157)) or \
-            ((Provider[@Name='storahci'] or Provider[@Name='stornvme']) and EventID=129) or \
-            (Provider[@Name='Ntfs'] and EventID=55) or \
-            (Provider[@Name='volsnap'] and (EventID=6 or EventID=15 or EventID=36))\
-        ) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let disk_evs = events::query_channel("System", &disk_x, 500);
+    // Erros de disco/controladora já vieram no `EventBatch` unificado do canal System (0 EvtQuery extra!).
+    let mut disk_evs: Vec<&events::Event> = Vec::new();
+    disk_evs.extend(batch.sys_ids("disk", &[7, 11, 51, 153, 157]));
+    disk_evs.extend(batch.sys_by("storahci", 129));
+    disk_evs.extend(batch.sys_by("stornvme", 129));
+    disk_evs.extend(batch.sys_by("ntfs", 55));
+    disk_evs.extend(batch.sys_by("microsoft-windows-ntfs", 55));
+    disk_evs.extend(batch.sys_ids("volsnap", &[6, 15, 36]));
     let classpnp_x = format!(
         "*[System[(EventID=500 or EventID=502 or EventID=505) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
     );
@@ -583,7 +928,7 @@ fn collect_storage(elevated: bool) -> StorageSnap {
     let mut err55_vol: HashMap<char, u32> = HashMap::new();
     let mut volsnap_errors_30d = 0u32;
 
-    for e in &disk_evs {
+    for e in disk_evs {
         let p = e.provider.to_ascii_lowercase();
         if p == "volsnap" {
             volsnap_errors_30d += 1;
@@ -603,7 +948,7 @@ fn collect_storage(elevated: bool) -> StorageSnap {
             } else {
                 global_129_sata += 1;
             }
-        } else if p == "ntfs" && e.id == 55 {
+        } else if (p == "ntfs" || p == "microsoft-windows-ntfs") && e.id == 55 {
             if let Some(ch) = e.data.chars().zip(e.data.chars().skip(1)).find(|&(a, b)| a.is_ascii_alphabetic() && b == ':').map(|(a, _)| a.to_ascii_uppercase()) {
                 *err55_vol.entry(ch).or_default() += 1;
             }
@@ -867,68 +1212,167 @@ fn collect_verified_av_exclusions() -> Vec<String> {
     out
 }
 
-fn proc_cpu_100ns(pid: u32) -> Option<u64> {
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::GetProcessTimes;
+/// Registro compacto retornado por 1 única syscall `NtQuerySystemInformation(5 = SystemProcessInformation)`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SysProcEntry {
+    pub pid: u32,
+    pub name: String,
+    pub session_id: u32,
+    pub handles: u32,
+    pub working_set_bytes: u64,
+    pub pagefile_bytes: u64,
+    pub cpu_100ns: u64,
+}
+
+/// Lê todos os processos do Windows em 1 única syscall NTAPI (`SystemProcessInformation = 5`).
+/// Offsets x64 validados em `sys::monitor.rs` com buffer alinhado em 8 bytes (`Vec<u64>`) e verificação estrita de limites.
+pub(crate) fn query_system_processes() -> Vec<SysProcEntry> {
+    let mut buf = vec![0u64; (512 * 1024usize).div_ceil(8)];
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let (mut cr, mut ex, mut kt, mut ut) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-        let ok = GetProcessTimes(h, &mut cr, &mut ex, &mut kt, &mut ut).is_ok();
-        let _ = CloseHandle(h);
-        if !ok {
-            return None;
+        let mut ok = false;
+        for _ in 0..6 {
+            let mut ret = 0u32;
+            let byte_len = (buf.len() * 8) as u32;
+            let st = NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                byte_len,
+                &mut ret,
+            );
+            if st == 0 {
+                ok = true;
+                break;
+            }
+            if st == STATUS_INFO_LENGTH_MISMATCH {
+                let next_bytes = (ret as usize)
+                    .max((buf.len() * 8).saturating_mul(2))
+                    .saturating_add(65_536)
+                    .min(64 * 1024 * 1024);
+                buf.resize(next_bytes.div_ceil(8), 0);
+            } else {
+                return Vec::new();
+            }
         }
-        let k = ((kt.dwHighDateTime as u64) << 32) | kt.dwLowDateTime as u64;
-        let u = ((ut.dwHighDateTime as u64) << 32) | ut.dwLowDateTime as u64;
-        Some(k.saturating_add(u))
+        if !ok {
+            return Vec::new();
+        }
+        let buf_bytes = buf.len() * 8;
+        let base_ptr = buf.as_ptr() as *const u8;
+        let base_addr = base_ptr as usize;
+        let end_addr = base_addr.saturating_add(buf_bytes);
+        let mut out = Vec::with_capacity(320);
+        let mut off = 0usize;
+        while off.saturating_add(192) <= buf_bytes {
+            let p = base_ptr.add(off);
+            let next = (p as *const u32).read_unaligned() as usize;
+            let user_time = (p.add(40) as *const i64).read_unaligned().max(0) as u64;
+            let kernel_time = (p.add(48) as *const i64).read_unaligned().max(0) as u64;
+            let name_bytes = (p.add(56) as *const u16).read_unaligned() as usize;
+            let name_ptr = (p.add(64) as *const *const u16).read_unaligned();
+            let pid = (p.add(80) as *const usize).read_unaligned() as u32;
+            let handles = (p.add(96) as *const u32).read_unaligned();
+            let session_id = (p.add(100) as *const u32).read_unaligned();
+            let working_set_bytes = (p.add(144) as *const usize).read_unaligned() as u64;
+            let pagefile_bytes = (p.add(184) as *const usize).read_unaligned() as u64;
+
+            if pid > 4 {
+                let name = if !name_ptr.is_null() && name_bytes >= 2 {
+                    let na = name_ptr as usize;
+                    if na >= base_addr && na.saturating_add(name_bytes) <= end_addr {
+                        let rel = na - base_addr;
+                        let unit_count = name_bytes / 2;
+                        let mut units = Vec::with_capacity(unit_count);
+                        for i in 0..unit_count {
+                            let lo = *base_ptr.add(rel + i * 2);
+                            let hi = *base_ptr.add(rel + i * 2 + 1);
+                            units.push(u16::from_le_bytes([lo, hi]));
+                        }
+                        String::from_utf16_lossy(&units)
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                out.push(SysProcEntry {
+                    pid,
+                    name,
+                    session_id,
+                    handles,
+                    working_set_bytes,
+                    pagefile_bytes,
+                    cpu_100ns: user_time.saturating_add(kernel_time),
+                });
+            }
+            if next == 0 {
+                break;
+            }
+            off = match off.checked_add(next) {
+                Some(n) if n > off && n < buf_bytes => n,
+                _ => break,
+            };
+        }
+        out
     }
 }
 
-/// Amostra top processos com % CPU real (delta via `GetProcessTimes`) + RAM/Handles/GDI para o Modo Sintoma ao Vivo.
-pub fn sample_process_cpu_and_leaks(wait_ms: u64) -> Vec<ProcLeakSnap> {
-    let mut t1: HashMap<u32, (String, u64)> = HashMap::new();
+fn query_gui_objects(pid: u32) -> (u32, u32) {
     unsafe {
-        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            if Process32FirstW(snap, &mut e).is_ok() {
-                loop {
-                    if e.th32ProcessID > 4 {
-                        if let Some(cpu) = proc_cpu_100ns(e.th32ProcessID) {
-                            t1.insert(e.th32ProcessID, (crate::sys::from_wide(&e.szExeFile), cpu));
-                        }
-                    }
-                    if Process32NextW(snap, &mut e).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(snap);
-        }
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (0, 0);
+        };
+        let gdi = GetGuiResources(h, GR_GDIOBJECTS);
+        let user_objs = GetGuiResources(h, GR_USEROBJECTS);
+        let _ = CloseHandle(h);
+        (gdi, user_objs)
     }
+}
+
+/// Amostra top processos com % CPU real (delta em 2 syscalls `NtQuerySystemInformation(5)`)
+/// + RAM/Handles sem chamar `OpenProcess` em centenas de processos; só consulta GDI/USER nos top 20 candidatos.
+pub fn sample_process_cpu_and_leaks(wait_ms: u64) -> Vec<ProcLeakSnap> {
+    let t1_map: HashMap<u32, u64> = query_system_processes()
+        .into_iter()
+        .map(|p| (p.pid, p.cpu_100ns))
+        .collect();
     let start = Instant::now();
     std::thread::sleep(Duration::from_millis(wait_ms));
+    let t2_list = query_system_processes();
     let dt_100ns = (start.elapsed().as_nanos() / 100).max(1) as f64;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
 
-    let mut out = Vec::new();
-    for (pid, (name, c1)) in t1 {
-        let Some(c2) = proc_cpu_100ns(pid) else { continue };
-        let cpu_pct = ((c2.saturating_sub(c1) as f64 / (dt_100ns * cpus)) * 100.0).clamp(0.0, 100.0) as f32;
-        let (mut handles, mut gdi, mut user_objs, mut ram_mb) = (0u32, 0u32, 0u32, 0u64);
-        unsafe {
-            if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let _ = GetProcessHandleCount(h, &mut handles);
-                gdi = GetGuiResources(h, GR_GDIOBJECTS);
-                user_objs = GetGuiResources(h, GR_USEROBJECTS);
-                let mut pmc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-                if GetProcessMemoryInfo(h, &mut pmc, pmc.cb).is_ok() {
-                    ram_mb = (pmc.WorkingSetSize as u64) >> 20;
-                }
-                let _ = CloseHandle(h);
-            }
+    let mut ranked: Vec<(u64, SysProcEntry, f32)> = Vec::with_capacity(t2_list.len());
+    for p in t2_list {
+        let c1 = t1_map.get(&p.pid).copied().unwrap_or(p.cpu_100ns);
+        let cpu_pct = ((p.cpu_100ns.saturating_sub(c1) as f64 / (dt_100ns * cpus)) * 100.0).clamp(0.0, 100.0) as f32;
+        let ram_mb = p.working_set_bytes.max(p.pagefile_bytes) >> 20;
+        let prio = (cpu_pct * 500.0) as u64 + p.handles as u64 + ram_mb;
+        if cpu_pct >= 0.5 || p.handles >= 400 || ram_mb >= 128 {
+            ranked.push((prio, p, cpu_pct));
         }
-        if cpu_pct >= 1.0 || gdi >= 1_000 || user_objs >= 1_000 || handles >= 5_000 || ram_mb >= 512 {
-            out.push(ProcLeakSnap { pid, name, cpu_pct, ram_mb, handles, gdi, user_objs });
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut out = Vec::new();
+    let mut gui_probed = 0usize;
+    for (_, p, cpu_pct) in ranked {
+        let ram_mb = p.working_set_bytes.max(p.pagefile_bytes) >> 20;
+        let (gdi, user_objs) = if p.session_id > 0 && gui_probed < 20 {
+            gui_probed += 1;
+            query_gui_objects(p.pid)
+        } else {
+            (0, 0)
+        };
+        if cpu_pct >= 1.0 || gdi >= 1_000 || user_objs >= 1_000 || p.handles >= 5_000 || ram_mb >= 512 {
+            out.push(ProcLeakSnap {
+                pid: p.pid,
+                name: p.name,
+                cpu_pct,
+                ram_mb,
+                handles: p.handles,
+                gdi,
+                user_objs,
+            });
         }
     }
     out.sort_by(|a, b| {
@@ -940,45 +1384,39 @@ pub fn sample_process_cpu_and_leaks(wait_ms: u64) -> Vec<ProcLeakSnap> {
     out
 }
 
-pub fn scan_process_leaks() -> Vec<ProcLeakSnap> {
+fn scan_process_leaks_from(procs: &[SysProcEntry]) -> Vec<ProcLeakSnap> {
+    // Seleciona apenas o subconjunto pequeno de processos interativos (sessão > 0) para consultar GDI/USER (~15–25 OpenProcess).
+    let mut gui_candidates: Vec<&SysProcEntry> = procs
+        .iter()
+        .filter(|p| p.session_id > 0 && ((p.working_set_bytes >> 20) >= 48 || p.handles >= 350))
+        .collect();
+    gui_candidates.sort_by(|a, b| {
+        let sa = a.handles as u64 + (a.working_set_bytes >> 20);
+        let sb = b.handles as u64 + (b.working_set_bytes >> 20);
+        sb.cmp(&sa)
+    });
+    gui_candidates.truncate(25);
+    let gui_pids: HashSet<u32> = gui_candidates.iter().map(|p| p.pid).collect();
+
     let mut out = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-        let mut e = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
+    for p in procs {
+        let ram_mb = p.working_set_bytes.max(p.pagefile_bytes) >> 20;
+        let (gdi, user_objs) = if gui_pids.contains(&p.pid) {
+            query_gui_objects(p.pid)
+        } else {
+            (0, 0)
         };
-        if Process32FirstW(snap, &mut e).is_ok() {
-            loop {
-                let pid = e.th32ProcessID;
-                if pid > 4 {
-                    if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                        let mut handles = 0u32;
-                        let _ = GetProcessHandleCount(h, &mut handles);
-                        let gdi = GetGuiResources(h, GR_GDIOBJECTS);
-                        let user_objs = GetGuiResources(h, GR_USEROBJECTS);
-                        let mut pmc = PROCESS_MEMORY_COUNTERS {
-                            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                            ..Default::default()
-                        };
-                        let ram_mb = if GetProcessMemoryInfo(h, &mut pmc, pmc.cb).is_ok() {
-                            (pmc.WorkingSetSize as u64) >> 20
-                        } else {
-                            0
-                        };
-                        let _ = CloseHandle(h);
-                        let name = crate::sys::from_wide(&e.szExeFile);
-                        if gdi >= 1_000 || user_objs >= 1_000 || handles >= 5_000 || ram_mb >= 512 {
-                            out.push(ProcLeakSnap { pid, name, cpu_pct: 0.0, ram_mb, handles, gdi, user_objs });
-                        }
-                    }
-                }
-                if Process32NextW(snap, &mut e).is_err() {
-                    break;
-                }
-            }
+        if gdi >= 1_000 || user_objs >= 1_000 || p.handles >= 5_000 || ram_mb >= 512 {
+            out.push(ProcLeakSnap {
+                pid: p.pid,
+                name: p.name.clone(),
+                cpu_pct: 0.0,
+                ram_mb,
+                handles: p.handles,
+                gdi,
+                user_objs,
+            });
         }
-        let _ = CloseHandle(snap);
     }
     out.sort_by(|a, b| {
         let sa = (a.gdi.max(a.user_objs) as u64) * 100 + a.handles as u64 + a.ram_mb;
@@ -989,7 +1427,13 @@ pub fn scan_process_leaks() -> Vec<ProcLeakSnap> {
     out
 }
 
-fn collect_memory_static() -> MemorySnap {
+#[allow(dead_code)]
+pub fn scan_process_leaks() -> Vec<ProcLeakSnap> {
+    let procs = query_system_processes();
+    scan_process_leaks_from(&procs)
+}
+
+fn build_memory_from_batch(batch: &EventBatch, running: &HashSet<String>, proc_entries: &[SysProcEntry]) -> MemorySnap {
     let mut ms = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -1003,13 +1447,8 @@ fn collect_memory_static() -> MemorySnap {
     let pagefile_fixed_c_mb = parse_fixed_c_pagefile_mb(&paging_files_raw);
     let verify_drivers = reg::text(Hive::Machine, mm_key, "VerifyDrivers").unwrap_or_default().trim().to_string();
 
-    let t30 = 30 * DAY_MS;
-    let oom_x = format!(
-        "*[System[Provider[@Name='Microsoft-Windows-Resource-Exhaustion-Detector'] and EventID=2004 and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let oom_evs = events::query_channel("System", &oom_x, 30);
     let mut oom_2004_30d = Vec::new();
-    for e in oom_evs {
+    for e in batch.sys_by("microsoft-windows-resource-exhaustion-detector", 2004).take(30) {
         let limit_mb = e
             .field("SystemCommitLimit")
             .and_then(|v| v.parse::<u64>().ok())
@@ -1026,16 +1465,15 @@ fn collect_memory_static() -> MemorySnap {
             }
         }
         oom_2004_30d.push(OomEvent {
-            time: e.time,
+            time: e.time.clone(),
             commit_limit_mb: limit_mb,
             top_procs: procs,
         });
     }
 
-    let running = procs::running_exes();
-    let detected_av = detect_installed_av(&running);
+    let detected_av = detect_installed_av(running);
     let av_exclusion_paths = collect_verified_av_exclusions();
-    let top_leaks = scan_process_leaks();
+    let top_leaks = scan_process_leaks_from(proc_entries);
     let uptime_hours = unsafe { GetTickCount64() } / 3_600_000;
 
     MemorySnap {
@@ -1190,7 +1628,33 @@ fn collect_edid_overrides() -> Vec<String> {
     out
 }
 
-fn collect_video() -> VideoSnap {
+fn detect_active_overlays(running: &HashSet<String>) -> Vec<String> {
+    let known_overlays = [
+        ("overwolf.exe", "Overwolf"),
+        ("rtss.exe", "RTSS (RivaTuner)"),
+        ("specialk64.exe", "Special K"),
+        ("discord.exe", "Discord Overlay"),
+        ("gameoverlayui.exe", "Steam Overlay"),
+        ("nvidia overlay.exe", "NVIDIA Overlay"),
+        ("nvcontainer.exe", "NVIDIA Overlay/Container"),
+        ("wallpaper64.exe", "Wallpaper Engine"),
+        ("wallpaper32.exe", "Wallpaper Engine"),
+        ("amdow.exe", "AMD Overlay"),
+        ("msiafterburner.exe", "MSI Afterburner"),
+    ];
+    let mut active_overlays = Vec::new();
+    for (exe, label) in known_overlays {
+        if running.contains(exe) && !active_overlays.iter().any(|x| x == label) {
+            if exe == "nvcontainer.exe" {
+                continue;
+            }
+            active_overlays.push(label.to_string());
+        }
+    }
+    active_overlays
+}
+
+fn collect_video_from_batch(batch: &EventBatch) -> VideoSnap {
     let nvml_diag = nvml::Nvml::load().map(|n| n.diag_info());
     let drs_snap = drs::snapshot(
         &drs::Profile::Global,
@@ -1205,62 +1669,23 @@ fn collect_video() -> VideoSnap {
     let nv_precompile_shaders = drs_val(3).map(|v| v.now);
     let nv_reg = shadercache::find_nvidia_display_reg();
 
-    let t30 = 30 * DAY_MS;
     let now_ms = now_epoch_ms();
-    let gpu_x = format!(
-        "*[System[(\
-            (Provider[@Name='nvlddmkm'] and (EventID=153 or EventID=13 or EventID=14 or EventID=0)) or \
-            ((Provider[@Name='amdkmdag'] or Provider[@Name='amdwddmg']) and (EventID=4101 or EventID=1 or EventID=2)) or \
-            (Provider[@Name='Display'] and EventID=4101)\
-        ) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let gpu_evs = events::query_channel("System", &gpu_x, 200);
     let mut nv153_30 = 0u32;
     let mut nv153_3 = 0u32;
     let mut nv_other = 0u32;
-    let mut amd_err = 0u32;
-    let mut tdr = 0u32;
-    for e in &gpu_evs {
-        let p = e.provider.to_ascii_lowercase();
+    for e in batch.sys_ids("nvlddmkm", &[0, 13, 14, 153]) {
         let recent_3d = now_ms > 0 && e.time_ms > 0 && (now_ms - e.time_ms) <= (3 * DAY_MS as i64);
-        if p == "nvlddmkm" {
-            if e.id == 153 {
-                nv153_30 += 1;
-                if recent_3d {
-                    nv153_3 += 1;
-                }
-            } else {
-                nv_other += 1;
+        if e.id == 153 {
+            nv153_30 += 1;
+            if recent_3d {
+                nv153_3 += 1;
             }
-        } else if p == "display" && e.id == 4101 {
-            tdr += 1;
         } else {
-            amd_err += 1;
+            nv_other += 1;
         }
     }
-
-    let running = procs::running_exes();
-    let known_overlays = [
-        ("overwolf.exe", "Overwolf"),
-        ("rtss.exe", "RTSS (RivaTuner)"),
-        ("specialk64.exe", "Special K"),
-        ("discord.exe", "Discord Overlay"),
-        ("gameoverlayui.exe", "Steam Overlay"),
-        ("nvidia overlay.exe", "NVIDIA Overlay"),
-        ("nvcontainer.exe", "NVIDIA Overlay/Container"),
-        ("wallpaper64.exe", "Wallpaper Engine"),
-        ("wallpaper32.exe", "Wallpaper Engine"),
-    ];
-    let mut active_overlays = Vec::new();
-    for (exe, label) in known_overlays {
-        if running.contains(exe) && !active_overlays.iter().any(|x| x == label) {
-            // Não conta nvcontainer sozinho se NVIDIA Overlay não estiver rodando.
-            if exe == "nvcontainer.exe" {
-                continue;
-            }
-            active_overlays.push(label.to_string());
-        }
-    }
+    let amd_err = (batch.sys_ids("amdkmdag", &[1, 2, 4101]).len() + batch.sys_ids("amdwddmg", &[1, 2, 4101]).len()) as u32;
+    let tdr = batch.sys_by("display", 4101).count() as u32;
 
     let hags_on = reg::dword(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", "HwSchMode").map(|v| v == 2);
     let mpo_disabled = reg::dword(Hive::Machine, "SOFTWARE\\Microsoft\\Windows\\Dwm", "OverlayTestMode") == Some(5);
@@ -1293,7 +1718,7 @@ fn collect_video() -> VideoSnap {
         unsupported_modes_allowed,
         dx_user_global_settings,
         vulkan_layers: collect_vulkan_layers(),
-        active_overlays,
+        active_overlays: Vec::new(),
         nv_drs_read,
         nv_shader_cache_on,
         nv_shader_cache_size,
@@ -1476,58 +1901,59 @@ fn collect_nic_power_saving() -> Vec<NicPowerSnap> {
     out
 }
 
-fn collect_drivers_and_events() -> DriversSnap {
+fn build_drivers_from_batch(
+    batch: &EventBatch,
+    legacy_drivers: Vec<LegacyDriverSnap>,
+    duplicate_driver_pairs: Vec<(String, String)>,
+    nic_power_saving: Vec<NicPowerSnap>,
+    scm_map: HashMap<String, String>,
+) -> DriversSnap {
     let t30 = 30 * DAY_MS;
-    let t7 = 7 * DAY_MS;
-    let (legacy_drivers, duplicate_driver_pairs) = collect_kernel_drivers();
+    let now_ms = now_epoch_ms();
+    let cutoff_7d = now_ms - (7 * DAY_MS as i64);
+
     let usbhub3_upper_filters = read_multi_sz(Hive::Machine, "SYSTEM\\CurrentControlSet\\Enum\\USB", "UpperFilters")
         .into_iter()
         .chain(read_multi_sz(Hive::Machine, "SYSTEM\\CurrentControlSet\\Services\\USBHUB3\\Parameters", "UpperFilters"))
         .chain(read_multi_sz(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control\\Class\\{36fc9e60-c465-11cf-8056-444553540000}", "UpperFilters"))
         .collect();
 
-    // PnP 219 (WUDFRd)
-    let pnp219_x = format!("*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=219 and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
-    let pnp_219_timeouts: Vec<String> = events::query_channel("System", &pnp219_x, 20)
-        .into_iter()
+    // PnP 219 já está no lote unificado.
+    let pnp_219_timeouts: Vec<String> = batch
+        .sys_by("microsoft-windows-kernel-pnp", 219)
+        .take(20)
         .map(|e| format!("{}: {}", e.time, e.data.chars().take(90).collect::<String>()))
         .collect();
 
-    // USB / BT failures
+    // USB / BT failures (canal operacional Kernel-PnP/Configuration + BT do lote System).
     let usb_x = format!(
         "*[System[((EventID=411 or EventID=442)) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
     );
     let usb_evs = events::query_channel("Microsoft-Windows-Kernel-PnP/Configuration", &usb_x, 50);
-    let bt_x = format!(
-        "*[System[((Provider[@Name='HidBth'] and EventID=2) or (Provider[@Name='BTHUSB'] and (EventID=7 or EventID=16))) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let bt_evs = events::query_channel("System", &bt_x, 50);
+    let mut bt_evs: Vec<&events::Event> = Vec::new();
+    bt_evs.extend(batch.sys_by("hidbth", 2));
+    bt_evs.extend(batch.sys_ids("bthusb", &[7, 16]));
     let usb_bt_failures_30d = (usb_evs.len() + bt_evs.len()) as u32;
-    let usb_bt_details: Vec<String> = usb_evs
+    let mut usb_bt_details: Vec<String> = usb_evs
         .into_iter()
-        .chain(bt_evs)
         .take(6)
         .map(|e| format!("{} ({} {}): {}", e.time, e.provider, e.id, e.data.chars().take(80).collect::<String>()))
         .collect();
-
-    // Serviços caindo em loop (SCM 7034 / 7031) e timeouts (SCM 7009).
-    let scm_map = scm_display_to_service_map();
-    let scm_x = format!(
-        "*[System[Provider[@Name='Service Control Manager'] and (EventID=7034 or EventID=7031 or EventID=7009) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let scm_evs = events::query_channel("System", &scm_x, 150);
-    let mut svc_counts: HashMap<String, (String, u32, HashSet<String>)> = HashMap::new();
-    let mut scm_7009_timeouts_30d = 0u32;
-    for e in scm_evs {
-        if e.id == 7009 {
-            scm_7009_timeouts_30d += 1;
-            continue;
+    for e in bt_evs {
+        if usb_bt_details.len() >= 6 {
+            break;
         }
+        usb_bt_details.push(format!("{} ({} {}): {}", e.time, e.provider, e.id, e.data.chars().take(80).collect::<String>()));
+    }
+
+    // Serviços caindo em loop (SCM 7034 / 7031) e timeouts (SCM 7009) a partir do lote System.
+    let mut svc_counts: HashMap<String, (String, u32, HashSet<String>)> = HashMap::new();
+    let scm_7009_timeouts_30d = batch.sys_by("service control manager", 7009).count() as u32;
+    for e in batch.sys_ids("service control manager", &[7034, 7031]).into_iter().take(150) {
         let raw_disp = e.field("param1").unwrap_or_else(|| e.data.split_whitespace().next().unwrap_or("")).trim().to_string();
         if raw_disp.is_empty() {
             continue;
         }
-        // Resolve DisplayName localizado para o ServiceName real do SCM (exigido pelo OpenServiceW).
         let svc_name = scm_map.get(&raw_disp.to_ascii_lowercase()).cloned().unwrap_or_else(|| raw_disp.clone());
         let day = e.time.chars().take(10).collect::<String>();
         let entry = svc_counts.entry(svc_name).or_insert_with(|| (raw_disp, 0, HashSet::new()));
@@ -1546,11 +1972,12 @@ fn collect_drivers_and_events() -> DriversSnap {
         .collect();
     looping_services.sort_by(|a, b| b.crash_count_30d.cmp(&a.crash_count_30d));
 
-    // App crashes (1000 em 7d), Winlogon 1002 e Application 4176 em 30d.
-    let app1000_x = format!("*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {t7}]]]");
-    let app1000 = events::query_channel("Application", &app1000_x, 150);
+    // App crashes (1000 em 7d), Winlogon 1002 e Application 4176 em 30d a partir do lote Application (0 EvtQuery extra!).
     let mut exe_counts: HashMap<String, u32> = HashMap::new();
-    for e in app1000 {
+    for e in batch.app_by("application error", 1000) {
+        if e.time_ms > 0 && e.time_ms < cutoff_7d {
+            continue;
+        }
         let exe = e.field("AppName").unwrap_or_else(|| e.data.split_whitespace().next().unwrap_or("")).trim().to_string();
         if !exe.is_empty() {
             *exe_counts.entry(exe).or_default() += 1;
@@ -1563,13 +1990,9 @@ fn collect_drivers_and_events() -> DriversSnap {
         .collect();
     crashing_apps.sort_by(|a, b| b.count_7d.cmp(&a.count_7d));
 
-    let wl_x = format!("*[System[Provider[@Name='Microsoft-Windows-Winlogon'] and EventID=1002 and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
-    let winlogon_1002_30d = events::query_channel("Application", &wl_x, 30).len() as u32;
-    let app4176_x = format!("*[System[(EventID=4176) and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
-    let app_4176_30d = events::query_channel("Application", &app4176_x, 30).len() as u32;
-
-    let wu_x = format!("*[System[Provider[@Name='Microsoft-Windows-WindowsUpdateClient'] and EventID=20 and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
-    let wu_failures_20_30d = events::query_channel("System", &wu_x, 30).len() as u32;
+    let winlogon_1002_30d = batch.app_by("microsoft-windows-winlogon", 1002).count() as u32;
+    let app_4176_30d = batch.app_id(4176).count() as u32;
+    let wu_failures_20_30d = batch.sys_by("microsoft-windows-windowsupdateclient", 20).count() as u32;
 
     DriversSnap {
         pnp_problems: Vec::new(),
@@ -1578,7 +2001,7 @@ fn collect_drivers_and_events() -> DriversSnap {
         duplicate_driver_pairs,
         usbhub3_upper_filters,
         outdated_drivers: Vec::new(),
-        nic_power_saving: collect_nic_power_saving(),
+        nic_power_saving,
         usb_bt_failures_30d,
         usb_bt_details,
         looping_services,
@@ -1587,6 +2010,207 @@ fn collect_drivers_and_events() -> DriversSnap {
         winlogon_1002_30d,
         app_4176_30d,
         wu_failures_20_30d,
+    }
+}
+
+// ---------- Áudio (cadeia APO, Spatial/MAT, ProtectedAudioDG) e Rede (NDIS/WLAN/DNS) ----------
+
+fn collect_audio_registry() -> AudioSnap {
+    let mut snap = AudioSnap::default();
+    let audio_key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio";
+    snap.disable_protected_audio_dg = reg::dword(Hive::Machine, audio_key, "DisableProtectedAudioDG") == Some(1);
+
+    let render_key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render";
+    const FX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}";
+    for guid in reg::subkeys(Hive::Machine, render_key) {
+        let ep_key = format!("{render_key}\\{guid}");
+        // DEVICE_STATE_ACTIVE = 1
+        if reg::dword(Hive::Machine, &ep_key, "DeviceState") != Some(1) {
+            continue;
+        }
+        let fx_key = format!("{ep_key}\\FxProperties");
+        // Deduplica CLSIDs entre chaves compostas (,13/,14/,15) e legadas (,5/,6/,7) para não contar em dobro.
+        let mut unique_apos: HashSet<String> = HashSet::new();
+        for idx in [13, 14, 15] {
+            for clsid in read_multi_sz(Hive::Machine, &fx_key, &format!("{FX},{idx}")) {
+                let norm = clsid.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    unique_apos.insert(norm);
+                }
+            }
+        }
+        for idx in [5, 6, 7] {
+            if let Some(clsid) = reg::text(Hive::Machine, &fx_key, &format!("{FX},{idx}")) {
+                let norm = clsid.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    unique_apos.insert(norm);
+                }
+            }
+        }
+        let depth = unique_apos.len() as u32;
+        if depth > snap.max_apo_chain_depth {
+            snap.max_apo_chain_depth = depth;
+        }
+        if depth >= 4 {
+            let prop_key = format!("{ep_key}\\Properties");
+            let friendly = reg::text(Hive::Machine, &prop_key, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6")
+                .or_else(|| reg::text(Hive::Machine, &prop_key, "{a45c254e-df1c-4efd-8020-67d146a850e0},2"))
+                .unwrap_or_else(|| guid.clone());
+            snap.apo_endpoints_heavy.push(format!("{friendly} ({depth} APOs)"));
+        }
+        // Detecta codificação espacial ativa (Dolby Atmos Home Theater / DTS:X / MAT bitstream)
+        if snap.spatial_bitstream_active.is_none() {
+            for val in ["{83da6326-97a6-4088-9453-a1923f573b29},3", "{9c119480-ddc2-4954-a150-5bd240d454ad},1"] {
+                if let Some(txt) = reg::text(Hive::Machine, &fx_key, val) {
+                    let low = txt.to_ascii_lowercase();
+                    if low.contains("dolby") || low.contains("atmos") || low.contains("dts") || low.contains("truehd") || low.contains("mlp") {
+                        snap.spatial_bitstream_active = Some(txt);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if snap.spatial_bitstream_active.is_none() {
+        let sp_base = "Software\\Microsoft\\Multimedia\\Audio\\SpatialAudio";
+        for sub in reg::subkeys(Hive::User, sp_base) {
+            let full = format!("{sp_base}\\{sub}");
+            if let Some(enc) = reg::text(Hive::User, &full, "SpatialAudioEncoderId") {
+                let low = enc.to_ascii_lowercase();
+                if low.contains("dolby") || low.contains("dts") || low.contains("atmos") || low.contains("mat") {
+                    snap.spatial_bitstream_active = Some(enc);
+                    break;
+                }
+            }
+        }
+    }
+    snap
+}
+
+fn collect_network_from_batch(batch: &EventBatch) -> NetworkSnap {
+    let t30 = 30 * DAY_MS;
+    let ndis = batch.sys_by("ndis", 10400).collect::<Vec<_>>();
+    let dns = batch.sys_by("microsoft-windows-dns-client", 1014).collect::<Vec<_>>();
+
+    let wlan_x = format!(
+        "*[System[(EventID=8002 or EventID=8003 or EventID=11004 or EventID=4003) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
+    );
+    let wlan = events::query_channel("Microsoft-Windows-WLAN-AutoConfig/Operational", &wlan_x, 40);
+
+    let mut details = Vec::new();
+    if let Some(e) = ndis.first() {
+        details.push(format!("NDIS 10400 ({}): {}", e.time, e.data.chars().take(70).collect::<String>()));
+    }
+    if let Some(e) = wlan.first() {
+        details.push(format!("WLAN {} ({}): {}", e.id, e.time, e.data.chars().take(70).collect::<String>()));
+    }
+    if let Some(e) = dns.first() {
+        details.push(format!("DNS 1014 ({}): {}", e.time, e.data.chars().take(70).collect::<String>()));
+    }
+
+    NetworkSnap {
+        ndis_resets_30d: ndis.len() as u32,
+        wlan_disconnects_30d: wlan.len() as u32,
+        dns_timeouts_30d: dns.len() as u32,
+        details,
+    }
+}
+
+/// Lê desgaste real da bateria (`100 - full_charge/design_cap`) via SetupAPI + IOCTL_BATTERY_QUERY_INFORMATION (sem Admin).
+fn read_battery_wear_pct() -> Option<u8> {
+    const GUID_DEVCLASS_BATTERY: GUID = GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
+    const IOCTL_BATTERY_QUERY_TAG: u32 = 0x0029_4040;
+    const IOCTL_BATTERY_QUERY_INFORMATION: u32 = 0x0029_4044;
+
+    unsafe {
+        let dev_info = SetupDiGetClassDevsW(
+            Some(&GUID_DEVCLASS_BATTERY),
+            None,
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+        .ok()?;
+        let mut wear_out: Option<u8> = None;
+        for idx in 0..4u32 {
+            let mut if_data = SP_DEVICE_INTERFACE_DATA {
+                cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInterfaces(dev_info, None, &GUID_DEVCLASS_BATTERY, idx, &mut if_data).is_err() {
+                break;
+            }
+            let mut need = 0u32;
+            let _ = SetupDiGetDeviceInterfaceDetailW(dev_info, &if_data, None, 0, Some(&mut need), None);
+            if need < 8 || need > 4096 {
+                continue;
+            }
+            let mut detail_buf = vec![0u64; (need as usize).div_ceil(8)];
+            let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(dev_info, &if_data, Some(detail_ptr), need, None, None).is_err() {
+                continue;
+            }
+            let dev_path = PCWSTR((*detail_ptr).DevicePath.as_ptr()).to_string().unwrap_or_default();
+            let Ok(h) = CreateFileW(
+                &HSTRING::from(dev_path),
+                0x8000_0000u32, // GENERIC_READ
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) else {
+                continue;
+            };
+            let wait_ms = 0u32;
+            let mut tag = 0u32;
+            let mut got = 0u32;
+            let ok_tag = DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_TAG,
+                Some(&wait_ms as *const u32 as *const c_void),
+                4,
+                Some(&mut tag as *mut u32 as *mut c_void),
+                4,
+                Some(&mut got),
+                None,
+            )
+            .is_ok();
+            if ok_tag && tag != 0 {
+                // BATTERY_QUERY_INFORMATION: BatteryTag (u32), InformationLevel = 0 (BatteryInformation, u32), AtRate = 0 (i32)
+                let mut qin = [0u8; 12];
+                qin[0..4].copy_from_slice(&tag.to_le_bytes());
+                // BATTERY_INFORMATION: Capabilities(0..4), Technology(4), Reserved(5..8), Chemistry(8..12), DesignedCapacity(12..16), FullChargedCapacity(16..20)
+                let mut qout = [0u8; 64];
+                if DeviceIoControl(
+                    h,
+                    IOCTL_BATTERY_QUERY_INFORMATION,
+                    Some(qin.as_ptr() as *const c_void),
+                    qin.len() as u32,
+                    Some(qout.as_mut_ptr() as *mut c_void),
+                    qout.len() as u32,
+                    Some(&mut got),
+                    None,
+                )
+                .is_ok()
+                    && got >= 20
+                {
+                    let design = u32::from_le_bytes([qout[12], qout[13], qout[14], qout[15]]);
+                    let full = u32::from_le_bytes([qout[16], qout[17], qout[18], qout[19]]);
+                    if design > 0 && full <= design.saturating_mul(2) {
+                        let health = ((full as f64 / design as f64) * 100.0).clamp(0.0, 100.0);
+                        let wear = (100.0 - health).round().clamp(0.0, 100.0) as u8;
+                        wear_out = Some(wear);
+                    }
+                }
+            }
+            let _ = CloseHandle(h);
+            if wear_out.is_some() {
+                break;
+            }
+        }
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+        wear_out
     }
 }
 
@@ -1649,11 +2273,37 @@ pub(crate) fn has_useplatformclock(start_options: &str) -> bool {
     })
 }
 
-fn collect_power_and_windows(elevated: bool) -> (PowerPlanDiag, WindowsCfgSnap) {
+fn collect_power_and_windows(elevated: bool, batch: &EventBatch) -> (PowerPlanDiag, WindowsCfgSnap) {
     let mut pd = PowerPlanDiag {
         has_battery: powerplan::has_battery(),
         ..Default::default()
     };
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut sps) }.is_ok() {
+        if sps.BatteryLifePercent <= 100 {
+            pd.battery_pct = Some(sps.BatteryLifePercent);
+        }
+        if sps.ACLineStatus <= 1 {
+            pd.ac_online = Some(sps.ACLineStatus == 1);
+        }
+    }
+    let s0ix_events = batch.sys_ids("microsoft-windows-kernel-power", &[506, 507, 566]);
+    let aoac_override = reg::dword(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control\\Power", "PlatformAoAcOverride");
+    let cs_enabled = reg::dword(Hive::Machine, "SYSTEM\\CurrentControlSet\\Control\\Power", "CsEnabled");
+    pd.modern_standby_s0ix = aoac_override != Some(0) && (!s0ix_events.is_empty() || cs_enabled == Some(1));
+    // Conta apenas saídas de Modern Standby (ID 507) que mostram dreno real de bateria ou churn alto de acordadas.
+    let mut drain_507 = 0u32;
+    for e in batch.sys_by("microsoft-windows-kernel-power", 507) {
+        let cap_in = e.field("BatteryCapacityAtStart").or_else(|| e.field("BatteryRemainingCapacityAtStart")).and_then(|v| v.parse::<u64>().ok());
+        let cap_out = e.field("BatteryCapacityAtEnd").or_else(|| e.field("BatteryRemainingCapacityAtEnd")).and_then(|v| v.parse::<u64>().ok());
+        if let (Some(a), Some(b)) = (cap_in, cap_out) {
+            if a > b && (a - b) * 100 / a.max(1) >= 5 {
+                drain_507 += 1;
+            }
+        }
+    }
+    let exit_507_total = batch.sys_by("microsoft-windows-kernel-power", 507).count() as u32;
+    pd.sleep_drain_events_30d = if drain_507 > 0 { drain_507 } else if exit_507_total >= 20 { exit_507_total } else { 0 };
     let all_plans = power::list();
     if let Some(active_id) = power::active() {
         pd.active_guid = active_id.clone();
@@ -1697,6 +2347,13 @@ fn collect_power_and_windows(elevated: bool) -> (PowerPlanDiag, WindowsCfgSnap) 
         let _ = QueryPerformanceFrequency(&mut qpf_hz);
     }
 
+    let ntfs_130_30d = (batch.sys_by("ntfs", 130).count() + batch.sys_by("microsoft-windows-ntfs", 130).count()) as u32;
+    let cbs_failures_30d = batch
+        .system
+        .iter()
+        .filter(|e| e.provider.eq_ignore_ascii_case("Microsoft-Windows-Servicing"))
+        .count() as u32;
+
     let wc = WindowsCfgSnap {
         build,
         display_version,
@@ -1711,6 +2368,8 @@ fn collect_power_and_windows(elevated: bool) -> (PowerPlanDiag, WindowsCfgSnap) 
         dynamic_lighting_enabled,
         use_platform_clock,
         qpf_hz,
+        ntfs_130_30d,
+        cbs_failures_30d,
     };
 
     (pd, wc)
@@ -1767,5 +2426,35 @@ mod tests {
         assert!(!event_matches_disk(None, Some("OTHER_SERIAL_999"), "SM2P41D8Q-512GC1", "KP40291N1SNE"));
         assert!(!event_matches_disk(None, Some("OTHER_SERIAL_999"), "SM2P41D8Q-512GC1", ""));
         assert!(event_matches_disk(None, None, "SM2P41D8Q-512GC1", "KP40291N1SNE"));
+    }
+
+    #[test]
+    fn event_batch_indexes_and_partitions_in_single_pass() {
+        let mk = |prov: &str, id: u32, data: &str| events::Event {
+            id,
+            provider: prov.into(),
+            time: "2026-12-21T10:00:00".into(),
+            time_ms: 1_765_000_000_000,
+            data: data.into(),
+            fields: Vec::new(),
+        };
+        let batch = EventBatch::from_raw(
+            vec![
+                mk("Microsoft-Windows-Kernel-General", 12, "boot"),
+                mk("nvlddmkm", 153, "gpu timeout"),
+                mk("NDIS", 10400, "nic reset"),
+                mk("Microsoft-Windows-DNS-Client", 1014, "dns timeout"),
+                mk("Microsoft-Windows-WHEA-Logger", 17, "pcie aer"),
+            ],
+            vec![
+                mk("Application Error", 1000, "game.exe"),
+                mk("Microsoft-Windows-Winlogon", 1002, "shell"),
+            ],
+        );
+        assert_eq!(batch.sys_by("nvlddmkm", 153).count(), 1);
+        assert_eq!(batch.sys_by("ndis", 10400).count(), 1);
+        assert_eq!(batch.sys_by("microsoft-windows-dns-client", 1014).count(), 1);
+        assert_eq!(batch.app_by("application error", 1000).count(), 1);
+        assert_eq!(batch.timeline_system_events().len(), 1);
     }
 }

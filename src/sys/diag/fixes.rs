@@ -61,6 +61,117 @@ pub struct JournalEntry {
     pub states: Vec<PrevState>,
 }
 
+/// Estado ao vivo de uma entrada do Diário antes de clicar em "Desfazer".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UndoDriftStatus {
+    /// O valor atual no Windows ainda bate exatamente com o que o Prisma aplicou (1 clique seguro).
+    SafeToUndo,
+    /// O valor foi modificado fora do Prisma depois da aplicação (reversão será recusada por segurança).
+    ExternallyModified(String),
+    /// Entrada não possui reversão automática gravada.
+    NotReversible,
+    /// Não foi possível ler ao vivo sem elevação ou estado é checado apenas no momento do Undo.
+    RequiresCheck,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoDriftReport {
+    pub status: UndoDriftStatus,
+    pub summary: String,
+}
+
+pub(crate) fn compare_state_bytes(name: &str, applied: Option<&[u8]>, live: Option<&[u8]>) -> UndoDriftStatus {
+    if live == applied {
+        UndoDriftStatus::SafeToUndo
+    } else {
+        UndoDriftStatus::ExternallyModified(format!("`{name}` alterado fora do Prisma"))
+    }
+}
+
+pub(crate) fn compare_u32_state(label: &str, applied: u32, live: u32) -> UndoDriftStatus {
+    if live == applied {
+        UndoDriftStatus::SafeToUndo
+    } else {
+        UndoDriftStatus::ExternallyModified(format!("{label}: esperado {applied}, atual {live}"))
+    }
+}
+
+/// Inspeciona ao vivo (somente leitura) se os valores atuais no Windows ainda coincidem com `applied`.
+pub fn inspect_undo_drift(entry: &JournalEntry) -> UndoDriftReport {
+    if !entry.reversible || entry.states.is_empty() {
+        return UndoDriftReport {
+            status: UndoDriftStatus::NotReversible,
+            summary: "Sem estado de reversão gravado.".into(),
+        };
+    }
+    let mut needs_check = false;
+    for st in &entry.states {
+        match st {
+            PrevState::PowerAc { scheme, sub, setting, applied_val, .. } => {
+                let (Some(sg), Some(subg), Some(setg)) = (power::parse_guid(scheme), power::parse_guid(sub), power::parse_guid(setting)) else {
+                    needs_check = true;
+                    continue;
+                };
+                let mut cur = 0u32;
+                let ok = unsafe { PowerReadACValueIndex(None, Some(&sg), Some(&subg), Some(&setg), &mut cur) }.0 == 0;
+                if ok {
+                    if let UndoDriftStatus::ExternallyModified(msg) = compare_u32_state("Plano AC", *applied_val, cur) {
+                        return UndoDriftReport {
+                            status: UndoDriftStatus::ExternallyModified(msg.clone()),
+                            summary: format!("Alterado fora do Prisma ({msg})."),
+                        };
+                    }
+                } else {
+                    needs_check = true;
+                }
+            }
+            PrevState::RegValue { hive, key, name, applied_bytes, .. } => {
+                let Some(h) = Hive::try_parse(hive) else {
+                    needs_check = true;
+                    continue;
+                };
+                let live = reg::read(h, key, name).map(|(_, b)| b);
+                if let UndoDriftStatus::ExternallyModified(msg) = compare_state_bytes(name, applied_bytes.as_deref(), live.as_deref()) {
+                    return UndoDriftReport {
+                        status: UndoDriftStatus::ExternallyModified(msg.clone()),
+                        summary: format!("Alterado fora do Prisma ({msg})."),
+                    };
+                }
+            }
+            PrevState::ServiceStart { service, applied_start, .. } => match query_service_start_type(service) {
+                Ok(cur) => {
+                    if let UndoDriftStatus::ExternallyModified(msg) = compare_u32_state(service, *applied_start, cur) {
+                        return UndoDriftReport {
+                            status: UndoDriftStatus::ExternallyModified(msg.clone()),
+                            summary: format!("Serviço alterado fora do Prisma ({msg})."),
+                        };
+                    }
+                }
+                Err(_) => needs_check = true,
+            },
+            PrevState::NvidiaGlobalPstate { .. }
+            | PrevState::NvidiaGlobalDrs { .. }
+            | PrevState::DiskOnline { .. }
+            | PrevState::BcdUsePlatformClock => {
+                // Estado DRS, disco offline ou BCD (só muda após reinício) é validado no momento do Undo.
+                needs_check = true;
+            }
+            PrevState::None => {}
+        }
+    }
+    if needs_check {
+        UndoDriftReport {
+            status: UndoDriftStatus::RequiresCheck,
+            summary: "Verificação completa feita ao desfazer.".into(),
+        }
+    } else {
+        UndoDriftReport {
+            status: UndoDriftStatus::SafeToUndo,
+            summary: "Valor atual confere — pronto para desfazer em 1 clique.".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BatchResult {
     pub applied: Vec<String>,
@@ -1146,5 +1257,32 @@ mod tests {
             ..bad_vrr
         };
         assert!(execute_one(&bad_sc).is_err());
+    }
+
+    #[test]
+    fn undo_drift_detects_matching_and_externally_modified_states() {
+        assert_eq!(compare_state_bytes("OverlayTestMode", Some(&[5, 0, 0, 0]), Some(&[5, 0, 0, 0])), UndoDriftStatus::SafeToUndo);
+        assert!(matches!(
+            compare_state_bytes("OverlayTestMode", Some(&[5, 0, 0, 0]), Some(&[0, 0, 0, 0])),
+            UndoDriftStatus::ExternallyModified(_)
+        ));
+        assert!(matches!(
+            compare_state_bytes("OverlayTestMode", Some(&[5, 0, 0, 0]), None),
+            UndoDriftStatus::ExternallyModified(_)
+        ));
+        assert_eq!(compare_u32_state("Svc", 4, 4), UndoDriftStatus::SafeToUndo);
+        assert!(matches!(compare_u32_state("Svc", 4, 2), UndoDriftStatus::ExternallyModified(_)));
+
+        let non_rev = JournalEntry {
+            id: "j0".into(),
+            timestamp_ms: 1,
+            title: "Clean".into(),
+            tier: RiskTier::S1,
+            needs_admin: false,
+            needs_reboot: false,
+            reversible: false,
+            states: Vec::new(),
+        };
+        assert_eq!(inspect_undo_drift(&non_rev).status, UndoDriftStatus::NotReversible);
     }
 }

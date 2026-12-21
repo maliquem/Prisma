@@ -1,4 +1,4 @@
-//! Camada 2 — Motor puro de regras determinísticas e correlação de causa raiz (C1–C5 + domínios 3.1–3.7).
+//! Camada 2 — Motor puro de regras determinísticas e correlação de causa raiz (C1–C12 + domínios 3.1–3.7).
 //! Nenhuma chamada de sistema aqui: recebe apenas `&SystemSnapshot`, permitindo testes 100% reproduzíveis.
 
 use std::collections::HashSet;
@@ -26,34 +26,67 @@ fn t3(s: &str, a: impl std::fmt::Display, b: impl std::fmt::Display, c: impl std
         .replacen("{}", &c.to_string(), 1)
 }
 
-/// Decodificador estático dos ~25 BugChecks principais do Windows.
+/// Decodificador estático dos ~50 BugChecks principais do Windows.
 pub fn decode_bugcheck(code: u32) -> (&'static str, &'static str) {
     match code {
         0x0000_000A => ("IRQL_NOT_LESS_OR_EQUAL", "Driver acessou memória inválida em IRQL alto; atualize chipset, rede e áudio."),
+        0x0000_0012 => ("TRAP_CAUSE_UNKNOWN", "Exceção de hardware/kernel desconhecida; verifique CPU, RAM e drivers recém-instalados."),
+        0x0000_0019 => ("BAD_POOL_HEADER", "Corrupção do cabeçalho de Kernel Pool causada por driver de terceiros ou antivírus."),
         0x0000_001A => ("MEMORY_MANAGEMENT", "Falha grave na RAM ou pagefile; rode o Diagnóstico de Memória e confira XMP/DOCP."),
+        0x0000_001D => ("NO_EXCEPTION_HANDLING_SUPPORT", "Erro raro de exceção no kernel."),
         0x0000_001E => ("KMODE_EXCEPTION_NOT_HANDLED", "Exceção não tratada em driver de kernel; confira drivers legados ou recém-atualizados."),
+        0x0000_0020 => ("KERNEL_APC_PENDING_DURING_EXIT", "Driver saiu de thread com APC pendente no kernel (antivírus ou filtro de I/O)."),
+        0x0000_0023 => ("FAT_FILE_SYSTEM", "Erro grave no sistema de arquivos FAT/exFAT ou unidade removível."),
         0x0000_0024 => ("NTFS_FILE_SYSTEM", "Erro grave no sistema de arquivos NTFS ou disco falhando; faça backup antes de reparar."),
+        0x0000_002E => ("DATA_BUS_ERROR", "Erro de paridade ou hardware na memória RAM, cache L2/L3 ou barramento de dados."),
         0x0000_003B => ("SYSTEM_SERVICE_EXCEPTION", "Exceção de driver gráfico, antivírus ou filtro de kernel."),
+        0x0000_003F => ("NO_MORE_SYSTEM_PTES", "Esgotamento de System PTEs por vazamento de driver de kernel."),
+        0x0000_0044 => ("MULTIPLE_IRP_COMPLETE_REQUESTS", "Driver completou o mesmo IRP duas vezes (storage, USB ou antivírus)."),
+        0x0000_004E => ("PFN_LIST_CORRUPT", "Lista de frames de página corrompida — RAM instável ou driver com buffer overflow."),
         0x0000_0050 => ("PAGE_FAULT_IN_NONPAGED_AREA", "Memória RAM instável, antivírus ou driver corrompido."),
+        0x0000_0051 => ("REGISTRY_ERROR", "Hive do Registro corrompido ou falha de leitura/gravação no disco do sistema."),
+        0x0000_0077 => ("KERNEL_STACK_INPAGE_ERROR", "Falha ao ler pilha do kernel do pagefile — verifique SSD/HD, cabo SATA ou RAM."),
         0x0000_007A => ("KERNEL_DATA_INPAGE_ERROR", "Falha ao ler página do pagefile/disco — forte sinal de SSD/HD ou cabo SATA com defeito."),
+        0x0000_007B => ("INACCESSIBLE_BOOT_DEVICE", "Controladora de boot (NVMe/AHCI/VMD) ou partição do Windows inacessível."),
         0x0000_007E => ("SYSTEM_THREAD_EXCEPTION_NOT_HANDLED", "Driver de kernel falhou na inicialização ou operação."),
         0x0000_007F => ("UNEXPECTED_KERNEL_MODE_TRAP", "Estouro de pilha de kernel ou instabilidade de CPU/RAM/overclock."),
+        0x0000_008E => ("KERNEL_MODE_EXCEPTION_NOT_HANDLED", "Exceção de modo kernel em driver de vídeo, áudio ou RAM."),
+        0x0000_009C => ("MACHINE_CHECK_EXCEPTION", "Erro fatal de hardware detectado pela CPU (overclock, Vcore, temperatura ou placa-mãe)."),
         0x0000_009F => ("DRIVER_POWER_STATE_FAILURE", "Driver travou ao entrar/sair de suspensão ou desligar (GPU, USB ou disco)."),
+        0x0000_00C2 => ("BAD_POOL_CALLER", "Driver alocou ou liberou memória do Kernel Pool incorretamente."),
+        0x0000_00C4 => ("DRIVER_VERIFIER_DETECTED_VIOLATION", "O Driver Verifier flagrou violação grave em driver de kernel."),
+        0x0000_00C5 => ("DRIVER_CORRUPTED_EXPOOL", "Driver corrompeu memória de Kernel Pool em uso por outro componente."),
+        0x0000_00CE => ("DRIVER_UNLOADED_WITHOUT_CANCELLING_PENDING_OPERATIONS", "Driver foi descarregado deixando timers/DPCs ativos (anti-cheat ou driver legado)."),
         0x0000_00D1 => ("DRIVER_IRQL_NOT_LESS_OR_EQUAL", "Driver (geralmente rede, áudio ou storage) acessou endereço inválido."),
+        0x0000_00D8 => ("DRIVER_USED_EXCESSIVE_PTES", "Driver consumiu PTEs em excesso no kernel."),
+        0x0000_00E2 => ("MANUALLY_INITIATED_CRASH", "Crash disparado manualmente via teclado/debugger."),
+        0x0000_00EA => ("THREAD_STUCK_IN_DEVICE_DRIVER", "Thread travou em loop infinito dentro do driver de vídeo."),
         0x0000_00EF => ("CRITICAL_PROCESS_DIED", "Processo crítico do Windows caiu; verifique saúde do disco de sistema e rode DISM/SFC."),
         0x0000_00F4 => ("CRITICAL_OBJECT_TERMINATION", "Disco de boot desconectou ou processo crítico foi encerrado abruptamente."),
+        0x0000_00F7 => ("DRIVER_OVERRAN_STACK_BUFFER", "Driver sobrescreveu pilha do kernel (bug de driver ou instabilidade de RAM)."),
+        0x0000_00FC => ("ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY", "Driver tentou executar memória não executável."),
         0x0000_0101 => ("CLOCK_WATCHDOG_TIMEOUT", "Núcleo da CPU parou de responder — instabilidade de Vcore/overclock/BIOS."),
+        0x0000_0109 => ("CRITICAL_STRUCTURE_CORRUPTION", "PatchGuard detectou modificação/corrupção de código crítico do kernel (RAM ou driver/anti-cheat)."),
+        0x0000_010D => ("WDF_VIOLATION", "Violação do framework de driver KMDF/WDF (USB, rede ou periférico)."),
         0x0000_010E => ("VIDEO_MEMORY_MANAGEMENT_INTERNAL", "Falha no gerenciador de VRAM / barramento PCIe da GPU."),
         0x0000_0113 => ("VIDEO_DXGKRNL_FATAL_ERROR", "Erro fatal no subsistema DirectX / driver de vídeo."),
         0x0000_0116 => ("VIDEO_TDR_FAILURE", "GPU travou e o driver não conseguiu recuperar no tempo limite (link PCIe, energia ou driver)."),
+        0x0000_0117 => ("VIDEO_TDR_TIMEOUT_DETECTED", "Driver de vídeo demorou além do limite para responder (LiveKernel WATCHDOG)."),
         0x0000_0119 => ("VIDEO_SCHEDULER_INTERNAL_ERROR", "Erro interno do agendador de GPU (driver, PCIe ou VRAM)."),
         0x0000_0124 => ("WHEA_UNCORRECTABLE_ERROR", "Erro fatal de hardware (CPU, cache, barramento PCIe, RAM ou VRM/fonte)."),
         0x0000_0133 => ("DPC_WATCHDOG_VIOLATION", "Driver travou em DPC por muito tempo (SSD/AHCI/NVMe, Wi-Fi, GPU ou firmware)."),
+        0x0000_0138 => ("GPIO_CONTROLLER_DRIVER_ERROR", "Erro no driver controlador GPIO da placa-mãe/chipset."),
         0x0000_0139 => ("KERNEL_SECURITY_CHECK_FAILURE", "Corrupção de memória em driver de kernel ou RAM instável."),
+        0x0000_013A => ("KERNEL_MODE_HEAP_CORRUPTION", "Corrupção de heap do kernel causada por driver ou memória RAM instável."),
         0x0000_0141 => ("VIDEO_ENGINE_TIMEOUT_DETECTED", "Timeout de recuperação da GPU (LiveKernelEvent WATCHDOG)."),
+        0x0000_0142 => ("VIDEO_TDR_APPLICATION_BLOCKED", "Aplicativo bloqueado repetidamente de acessar o hardware gráfico."),
+        0x0000_0144 => ("BUGCODE_USB3_DRIVER", "Falha fatal no controlador/driver USB 3.0 xHCI (hub, cabo ou periférico)."),
         0x0000_0154 => ("UNEXPECTED_STORE_EXCEPTION", "Falha na leitura do armazenamento/pagefile — verifique SSD/HD imediatamente."),
+        0x0000_0192 => ("KERNEL_AUTO_BOOST_LOCK_ACQUISITION_WITH_RAISED_IRQL", "Driver adquiriu trava de kernel em IRQL incompatível."),
         0x0000_019C => ("WIN32K_POWER_WATCHDOG_TIMEOUT", "Monitor/driver de vídeo travou ao acordar ou trocar modo."),
-        0x0000_01D => ("NO_EXCEPTION_HANDLING_SUPPORT", "Erro raro de exceção no kernel."),
+        0x0000_01C7 => ("STORE_DATA_STRUCTURE_CORRUPTION", "Corrupção na compressão de memória do Windows (RAM instável ou disco)."),
+        0x0000_01D4 => ("UCMUCSI_LIVEDUMP", "Falha de negociação USB-C/Power Delivery no firmware."),
+        0x0000_01E0 => ("HYPERVISOR_ERROR", "Erro fatal no hipervisor (VBS/HVCI/BIOS/CPU)."),
         _ => ("BUGCHECK_DESCONHECIDO", "Consulte o minidump em C:\\Windows\\Minidump ou o Histórico de falhas."),
     }
 }
@@ -571,6 +604,401 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
     }
 
     // =========================================================================
+    // CORRELAÇÃO C6: Causa raiz de Stutter e Frame-Pacing em Jogos
+    // =========================================================================
+    {
+        let mut c6_ev: Vec<String> = Vec::new();
+        let mut c6_fixes: Vec<AutoFix> = Vec::new();
+        let dpc_isr = snap.cpu.dpc_pct >= 2.5 || snap.cpu.interrupt_pct >= 2.5;
+        if dpc_isr {
+            c6_ev.push(format!(
+                "Latência de kernel elevada: DPC {:.1}% · ISR {:.1}%.",
+                snap.cpu.dpc_pct, snap.cpu.interrupt_pct
+            ));
+        }
+        // Apenas `useplatformclock` (HPET forçado) ou thrash agressivo (< 0,49 ms) conta como anomalia de timer (15,625 ms é o padrão ocioso do Win11).
+        let timer_anom = snap.windows.use_platform_clock
+            || snap.cpu.timer_resolution_100ns.is_some_and(|r| r > 0 && r < 4_900);
+        if snap.windows.use_platform_clock {
+            c6_ev.push("HPET forçado (`useplatformclock` ativo no boot) — degrada leituras de tempo e frametimes.".into());
+            c6_fixes.push(AutoFix {
+                id: "c6-remove-useplatformclock".into(),
+                title: t("Remover `useplatformclock` do boot (restaurar TSC)"),
+                what_changes: t("Executa `bcdedit /deletevalue useplatformclock` para restaurar o relógio TSC invariante."),
+                tier: RiskTier::S2,
+                needs_admin: true,
+                needs_reboot: true,
+                reversible: true,
+                risk_warning: t("Pede reinício; restaura o padrão oficial do Windows e é reversível no Diário."),
+                op: FixOp::RemoveUsePlatformClock,
+            });
+        } else if let Some(res) = snap.cpu.timer_resolution_100ns.filter(|&r| r > 0 && r < 4_900) {
+            c6_ev.push(format!(
+                "Timer do sistema forçado abaixo de 0,5 ms ({:.2} ms) — aumenta overhead de interrupções de clock.",
+                res as f64 / 10_000.0
+            ));
+        }
+        if snap.security.hvci_running {
+            c6_ev.push("VBS/HVCI (Integridade da Memória) ativo — adiciona sobrecarga em jogos limitados por CPU.".into());
+        }
+        let shader_off = snap.video.nv_drs_read && snap.video.nv_shader_cache_on == Some(0);
+        if shader_off {
+            c6_ev.push("Cache de shaders NVIDIA desligado no perfil global (causa travamentos constantes de compilação).".into());
+            c6_fixes.push(AutoFix {
+                id: "c6-enable-nv-shader-cache".into(),
+                title: t("Reativar Cache de Shaders NVIDIA (10 GB)"),
+                what_changes: t("Ativa Shader Cache e define teto de 10 GB no perfil global NVIDIA (DRS)."),
+                tier: RiskTier::S1,
+                needs_admin: false,
+                needs_reboot: false,
+                reversible: true,
+                risk_warning: t("Usa até 10 GB em LocalAppData; reversível no Diário."),
+                op: FixOp::SetNvidiaShaderCache { enable: true, size: Some(crate::sys::drs::SHADER_CACHE_10GB) },
+            });
+        }
+        let pstate_forced = snap.video.nv_global_pstate_pref.is_some_and(|v| v != 0 && v != 5);
+        if pstate_forced {
+            c6_ev.push(format!("Perfil global NVIDIA com gerenciamento de energia forçado (P-State pref={}).", snap.video.nv_global_pstate_pref.unwrap_or(0)));
+        }
+        if snap.video.mpo_disabled && !snap.video.mpo_min_fps_zero {
+            c6_ev.push("MPO parcialmente desativado (`OverlayTestMode=5` sem `OverlayMinFPS=0` no Win11 24H2+).".into());
+        } else if snap.video.hags_on == Some(false) && snap.video.nvml.is_some() {
+            c6_ev.push("HAGS (Agendamento de GPU por Hardware) desligado com GPU NVIDIA dedicada.".into());
+        }
+        if snap.windows.dynamic_lighting_enabled == Some(1) && snap.windows.build >= 26100 {
+            c6_ev.push("Iluminação Dinâmica do Windows 11 24H2+ ativa (causa conhecida de stutter rítmico ~1 Hz).".into());
+        }
+
+        let primary_stutter = dpc_isr || timer_anom || shader_off || pstate_forced;
+        if primary_stutter && c6_ev.len() >= 2 {
+            out.push(Diagnosis {
+                id: "corr-c6-gaming-framepacing".into(),
+                code: "C6".into(),
+                domain: Domain::Video,
+                severity: if dpc_isr || snap.windows.use_platform_clock || shader_off { Severity::Alto } else { Severity::Medio },
+                confidence: Confidence::Forte,
+                title: t1("Causa raiz combinada de stutter e frame-pacing ({} fatores ativos)", c6_ev.len()),
+                summary: t("Múltiplos gargalos de latência de kernel, temporizador, compositor/MPO ou cache de shaders estão somando variações nos tempos de quadro (1% low)."),
+                evidence: c6_ev,
+                fixes: c6_fixes,
+                guide: None,
+            });
+        }
+    }
+
+    // =========================================================================
+    // CORRELAÇÃO C7: Estalos, quedas de áudio e atraso de lip-sync
+    // =========================================================================
+    {
+        let a = &snap.audio;
+        let deep_apo = a.max_apo_chain_depth >= 4;
+        let dpc_audio = snap.cpu.dpc_pct >= 2.5 || snap.cpu.interrupt_pct >= 2.5;
+        let svc_crash = a.audiosrv_restarts_30d >= 2;
+        let xhci = a.xhci_resets_30d >= 2;
+        let spatial = a.spatial_bitstream_active.is_some();
+
+        let fire_c7 = (svc_crash && (deep_apo || xhci || dpc_audio || a.disable_protected_audio_dg))
+            || (deep_apo && (spatial || a.disable_protected_audio_dg || xhci || dpc_audio))
+            || (spatial && (a.disable_protected_audio_dg || xhci || a.audiosrv_restarts_30d >= 1))
+            || (xhci && dpc_audio);
+        if fire_c7 {
+            let mut ev = Vec::new();
+            if a.max_apo_chain_depth > 0 {
+                ev.push(format!("Profundidade máxima da cadeia APO de áudio: {} filtros empilhados.", a.max_apo_chain_depth));
+            }
+            for ep in a.apo_endpoints_heavy.iter().take(3) {
+                ev.push(format!("Saída com cadeia APO densa: {ep}."));
+            }
+            if a.disable_protected_audio_dg {
+                ev.push("`DisableProtectedAudioDG = 1` ativo no Registro (altera proteção do motor de áudio).".into());
+            }
+            if let Some(sp) = &a.spatial_bitstream_active {
+                ev.push(format!("Bitstream/Spatial Audio ativo ({sp}) — adiciona latência de codificação/MAT (lip-sync)."));
+            }
+            if a.audiosrv_restarts_30d > 0 {
+                ev.push(format!("Serviço `Audiosrv` caiu/reiniciou {}× nos últimos 30 dias.", a.audiosrv_restarts_30d));
+            }
+            if a.xhci_resets_30d > 0 {
+                ev.push(format!("Controlador USB xHCI registrou {} resets/eventos em 30 dias (impacta DACs e headsets USB).", a.xhci_resets_30d));
+            }
+            if dpc_audio {
+                ev.push(format!("Latência DPC/ISR elevada (DPC {:.1}% · ISR {:.1}%) causa dropouts de buffer de áudio.", snap.cpu.dpc_pct, snap.cpu.interrupt_pct));
+            }
+            out.push(Diagnosis {
+                id: "corr-c7-audio-glitches".into(),
+                code: "C7".into(),
+                domain: Domain::Drivers,
+                severity: if svc_crash || (xhci && dpc_audio) { Severity::Alto } else { Severity::Medio },
+                confidence: Confidence::Forte,
+                title: t("Causa combinada de estalos, cortes de áudio ou atraso de lip-sync"),
+                summary: t("A combinação de cadeia APO longa, quedas do serviço de áudio, resets USB xHCI ou bitstream espacial provoca estalos, silêncios momentâneos e dessincronia de voz."),
+                evidence: ev,
+                fixes: Vec::new(),
+                guide: None,
+            });
+        }
+    }
+
+    // =========================================================================
+    // CORRELAÇÃO C8: Micro-quedas de rede, roaming Wi-Fi e economia da NIC
+    // =========================================================================
+    {
+        let net = &snap.network;
+        let has_ndis = net.ndis_resets_30d >= 2;
+        let has_wlan = net.wlan_disconnects_30d >= 3;
+        let has_dns = net.dns_timeouts_30d >= 5;
+        let has_nic_eee = !snap.drivers.nic_power_saving.is_empty();
+        let net_signals = (has_ndis as u8) + (has_wlan as u8) + (has_dns as u8) + (has_nic_eee as u8);
+        if net_signals >= 2 && (has_ndis || has_wlan || has_dns) {
+            let mut ev = Vec::new();
+            if net.ndis_resets_30d > 0 {
+                ev.push(format!("NDIS Event 10400 (reset de placa de rede): {}× em 30 dias.", net.ndis_resets_30d));
+            }
+            if net.wlan_disconnects_30d > 0 {
+                ev.push(format!("WLAN-AutoConfig (desconexões/roaming Wi-Fi): {}× em 30 dias.", net.wlan_disconnects_30d));
+            }
+            if net.dns_timeouts_30d > 0 {
+                ev.push(format!("DNS Client Event 1014 (timeouts de resolução DNS): {}× em 30 dias.", net.dns_timeouts_30d));
+            }
+            let mut fixes = Vec::new();
+            for nic in &snap.drivers.nic_power_saving {
+                let flags_s: Vec<String> = nic.active_flags.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                ev.push(format!("NIC `{}` com economia agressiva: {}.", nic.name, flags_s.join(", ")));
+                let zero_vals: Vec<(String, String)> = nic.active_flags.iter().map(|(k, _)| (k.clone(), "0".into())).collect();
+                fixes.push(AutoFix {
+                    id: format!("c8-nic-power-{}", nic.reg_subkey),
+                    title: t1("Desligar EEE / economia agressiva em {}", &nic.name),
+                    what_changes: t("Grava 0 nas flags EEE/GreenEthernet/PowerSavingMode da placa de rede no Registro."),
+                    tier: RiskTier::S2,
+                    needs_admin: true,
+                    needs_reboot: true,
+                    reversible: true,
+                    risk_warning: t("Pede reinício; consome fração mínima a mais na placa de rede, mas elimina quedas de link."),
+                    op: FixOp::DisableNicPowerSaving { reg_subkey: nic.reg_subkey.clone(), values: zero_vals },
+                });
+            }
+            ev.extend(net.details.iter().take(2).cloned());
+            out.push(Diagnosis {
+                id: "corr-c8-network-drops".into(),
+                code: "C8".into(),
+                domain: Domain::Drivers,
+                severity: if has_ndis && (has_nic_eee || has_dns) { Severity::Alto } else { Severity::Medio },
+                confidence: Confidence::Comprovado,
+                title: t("Micro-quedas de rede correlacionadas (NDIS / Wi-Fi / DNS / economia da NIC)"),
+                summary: t("Resets do driver de rede, timeouts DNS e modos agressivos de economia (EEE/GreenEthernet) estão gerando desconexões breves e picos de latência."),
+                evidence: ev,
+                fixes,
+                guide: None,
+            });
+        }
+    }
+
+    // =========================================================================
+    // CORRELAÇÃO C9: Saturação térmica cruzada entre GPU, CPU e NVMe
+    // =========================================================================
+    {
+        let gpu_hot = snap.video.nvml.as_ref().is_some_and(|n| n.temp >= 83 || (n.reasons & (0x20 | 0x40)) != 0);
+        let cpu_hot = snap.cpu.temp_c.is_some_and(|t| t >= 88.0) || snap.cpu.power_throttle_events_35_37 >= 3;
+        let hot_nvmes: Vec<&DiskSnap> = snap
+            .storage
+            .disks
+            .iter()
+            .filter(|d| d.bus == "NVMe" && d.smart_temp.is_some_and(|t| t >= 68))
+            .collect();
+        let thermal_count = (gpu_hot as u8) + (cpu_hot as u8) + (!hot_nvmes.is_empty() as u8);
+        if thermal_count >= 2 {
+            let mut ev = Vec::new();
+            if let Some(nv) = &snap.video.nvml {
+                if gpu_hot {
+                    ev.push(format!("GPU {}: {}°C (throttle flags 0x{:X}).", nv.name, nv.temp, nv.reasons));
+                }
+            }
+            if cpu_hot {
+                ev.push(format!(
+                    "CPU {}: temp {} · eventos PROCHOT/35-37 = {}.",
+                    snap.cpu.name,
+                    snap.cpu.temp_c.map_or("n/d".into(), |t| format!("{t:.0}°C")),
+                    snap.cpu.power_throttle_events_35_37
+                ));
+            }
+            for d in &hot_nvmes {
+                ev.push(format!(
+                    "SSD NVMe `{}` a {}°C (limite térmico >= 68°C — comum em slot M.2 sob o exaustor da GPU).",
+                    d.model,
+                    d.smart_temp.unwrap_or(0)
+                ));
+            }
+            out.push(Diagnosis {
+                id: "corr-c9-thermal-saturation".into(),
+                code: "C9".into(),
+                domain: Domain::Hardware,
+                severity: if gpu_hot && cpu_hot { Severity::Critico } else { Severity::Alto },
+                confidence: Confidence::Comprovado,
+                title: t("Saturação térmica cruzada no gabinete (GPU / CPU / SSD NVMe)"),
+                summary: t("Mais de um componente está sob estresse térmico ao mesmo tempo — sinal de fluxo de ar insuficiente no gabinete ou SSD M.2 aquecido diretamente pelo exaustor da GPU."),
+                evidence: ev,
+                fixes: Vec::new(),
+                guide: None,
+            });
+        }
+    }
+
+    // =========================================================================
+    // CORRELAÇÃO C10: Degradação silenciosa de integridade (WHEA + NTFS + Volsnap + CBS)
+    // =========================================================================
+    {
+        let ntfs_55_sum: u32 = snap.storage.disks.iter().map(|d| d.ntfs_55_30d).sum();
+        let has_whea = snap.crashes.whea_count_30d >= 1;
+        let has_ntfs = ntfs_55_sum >= 1 || snap.windows.ntfs_130_30d >= 1;
+        let has_volsnap = snap.storage.volsnap_errors_30d >= 2;
+        let has_cbs = snap.windows.cbs_failures_30d >= 1 || !snap.windows.trusted_installer_ok;
+        let sig_n = (has_whea as u8) + (has_ntfs as u8) + (has_volsnap as u8) + (has_cbs as u8);
+        if sig_n >= 2 {
+            let mut ev = Vec::new();
+            if has_whea {
+                ev.push(format!("WHEA-Logger: {} erro(s) de hardware nos últimos 30 dias.", snap.crashes.whea_count_30d));
+            }
+            if has_ntfs {
+                ev.push(format!("NTFS: {}× Event 55 e {}× Event 130 (corrupção/inconsistência de metadados).", ntfs_55_sum, snap.windows.ntfs_130_30d));
+            }
+            if has_volsnap {
+                ev.push(format!("Volsnap (Cópias de Sombra): {} erro(s) em 30 dias.", snap.storage.volsnap_errors_30d));
+            }
+            if has_cbs {
+                ev.push(format!("Servicing/CBS: {} falha(s) · TrustedInstaller OK = {}.", snap.windows.cbs_failures_30d, snap.windows.trusted_installer_ok));
+            }
+            let any_phys_failing = snap.storage.disks.iter().any(|d| d.smart_failing || d.smart_predictive_fail || d.smart_media_errors > 0);
+            let fixes = if !any_phys_failing {
+                vec![AutoFix {
+                    id: "c10-run-dism-sfc".into(),
+                    title: t("Abrir reparo de integridade do Windows (DISM + SFC)"),
+                    what_changes: t("Abre a ferramenta DISM + SFC na página Ferramentas para reparar arquivos protegidos do Windows."),
+                    tier: RiskTier::S3,
+                    needs_admin: true,
+                    needs_reboot: false,
+                    reversible: false,
+                    risk_warning: t("Rode somente com discos fisicamente saudáveis; leva de 10 a 30 minutos."),
+                    op: FixOp::RunDismSfc,
+                }]
+            } else {
+                Vec::new()
+            };
+            out.push(Diagnosis {
+                id: "corr-c10-silent-integrity".into(),
+                code: "C10".into(),
+                domain: Domain::Discos,
+                severity: if has_whea && has_ntfs { Severity::Critico } else { Severity::Alto },
+                confidence: Confidence::Comprovado,
+                title: t("Degradação silenciosa de integridade do sistema e sistema de arquivos"),
+                summary: t("A coincidência de erros de hardware/armazenamento, inconsistências NTFS, falhas de Volsnap ou CBS indica risco de corrupção progressiva do Windows."),
+                evidence: ev,
+                fixes,
+                guide: None,
+            });
+        }
+    }
+
+    // =========================================================================
+    // CORRELAÇÃO C11: Colisão de Overlays, Camadas Vulkan e Hooks de Kernel
+    // =========================================================================
+    {
+        let ov_n = snap.video.active_overlays.len();
+        let heavy_vk: Vec<&VulkanLayerSnap> = snap
+            .video
+            .vulkan_layers
+            .iter()
+            .filter(|v| !v.disabled && v.exists && v.is_heavy_profiler)
+            .collect();
+        let active_vk = snap.video.vulkan_layers.iter().filter(|v| !v.disabled && v.exists).count();
+        let has_hooks = !snap.drivers.legacy_drivers.is_empty() || !snap.drivers.usbhub3_upper_filters.is_empty();
+        let fire_c11 = (ov_n >= 3 && (!heavy_vk.is_empty() || active_vk >= 3 || has_hooks))
+            || (ov_n >= 2 && !heavy_vk.is_empty() && has_hooks)
+            || ov_n >= 4;
+        if fire_c11 {
+            let mut ev = vec![format!(
+                "{} overlay(s) simultâneo(s): {}.",
+                ov_n,
+                snap.video.active_overlays.join(", ")
+            )];
+            if !heavy_vk.is_empty() {
+                ev.push(format!(
+                    "{} camada(s) Vulkan pesada(s) implícita(s): {}.",
+                    heavy_vk.len(),
+                    heavy_vk.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", ")
+                ));
+            } else if active_vk >= 3 {
+                ev.push(format!("{active_vk} camadas Vulkan ImplicitLayers ativas globalmente em todo processo 3D."));
+            }
+            if !snap.drivers.legacy_drivers.is_empty() {
+                ev.push(format!(
+                    "{} driver(s) legado(s) de kernel ativo(s) ({}).",
+                    snap.drivers.legacy_drivers.len(),
+                    snap.drivers.legacy_drivers.iter().take(3).map(|d| d.service.as_str()).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            if !snap.drivers.usbhub3_upper_filters.is_empty() {
+                ev.push(format!("Filtros superiores USBHUB3: {}.", snap.drivers.usbhub3_upper_filters.join(", ")));
+            }
+            out.push(Diagnosis {
+                id: "corr-c11-overlay-hook-collision".into(),
+                code: "C11".into(),
+                domain: Domain::Video,
+                severity: if !heavy_vk.is_empty() || ov_n >= 4 { Severity::Alto } else { Severity::Medio },
+                confidence: Confidence::Forte,
+                title: t("Colisão de overlays, camadas Vulkan implícitas e hooks de kernel"),
+                summary: t("Empilhar múltiplos hooks de renderização (DirectX/Vulkan) e filtros legados aumenta crashes ao abrir jogos, conflitos com anti-cheat e microstutter."),
+                evidence: ev,
+                fixes: Vec::new(),
+                guide: None,
+            });
+        }
+    }
+
+    // =========================================================================
+    // CORRELAÇÃO C12: Desgaste de bateria e dreno em Modern Standby (S0ix)
+    // =========================================================================
+    if snap.power.has_battery || snap.power.portable_chassis || snap.smbios.is_portable_chassis() {
+        let wear = snap.power.battery_wear_pct;
+        let wear_high = wear.is_some_and(|w| w >= 25);
+        let wear_severe = wear.is_some_and(|w| w >= 40);
+        let s0ix = snap.power.modern_standby_s0ix;
+        let real_drain = snap.power.sleep_drain_events_30d >= 3 && (!snap.power.power_requests.is_empty() || wear_high || snap.power.sleep_drain_events_30d >= 20);
+        if wear_severe || (wear_high && (s0ix || real_drain || !snap.power.power_requests.is_empty())) || (s0ix && real_drain) {
+            let mut ev = Vec::new();
+            if let Some(w) = wear {
+                ev.push(format!("Desgaste medido da bateria: {w}% ({}% da capacidade original restante).", 100u8.saturating_sub(w)));
+            }
+            if let Some(pct) = snap.power.battery_pct {
+                ev.push(format!(
+                    "Carga atual: {pct}% ({}).",
+                    if snap.power.ac_online == Some(true) { "na tomada" } else { "na bateria" }
+                ));
+            }
+            if s0ix {
+                ev.push(format!(
+                    "Modern Standby (S0ix) ativo · {} transições/acordadas S0ix (Kernel-Power 506/507/566) em 30 dias.",
+                    snap.power.sleep_drain_events_30d
+                ));
+            }
+            if !snap.power.power_requests.is_empty() {
+                ev.push(format!("{} bloqueio(s) de suspensão ativos em `powercfg /requests`.", snap.power.power_requests.len()));
+            }
+            out.push(Diagnosis {
+                id: "corr-c12-battery-s0ix-drain".into(),
+                code: "C12".into(),
+                domain: Domain::Energia,
+                severity: if wear_severe { Severity::Alto } else { Severity::Medio },
+                confidence: Confidence::Comprovado,
+                title: t("Desgaste de bateria e dreno em Modern Standby (S0ix)"),
+                summary: t("Em notebooks com Modern Standby (S0ix), acordadas frequentes em repouso drenam a bateria na mochila e aceleram o desgaste químico das células."),
+                evidence: ev,
+                fixes: Vec::new(),
+                guide: None,
+            });
+        }
+    }
+
+    // =========================================================================
     // REGRAS INDIVIDUAIS — 3.1 Hardware, PCIe, BIOS, RAM, CPU, Segurança, BSOD
     // =========================================================================
     if !covered_pcie_gpu && (gpu_width_degraded || gpu_replay_only) {
@@ -827,12 +1255,20 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
         });
     }
 
-    // WHEA e BSODs
-    if snap.crashes.whea_count_30d > 0 || !snap.crashes.bugchecks.is_empty() || snap.crashes.kernel_power_41_30d >= 2 {
+    // WHEA, BSODs e Minidumps forenses
+    if snap.crashes.whea_count_30d > 0
+        || !snap.crashes.bugchecks.is_empty()
+        || snap.crashes.kernel_power_41_30d >= 2
+        || !snap.crashes.minidumps.is_empty()
+    {
         let mut ev = Vec::new();
         if snap.crashes.whea_count_30d > 0 {
             ev.push(t1("WHEA-Logger (erros de hardware): {} eventos em 30 dias.", snap.crashes.whea_count_30d));
-            ev.extend(snap.crashes.whea_details.iter().take(2).cloned());
+            if !snap.crashes.whea_decoded.is_empty() {
+                ev.extend(snap.crashes.whea_decoded.iter().take(3).cloned());
+            } else {
+                ev.extend(snap.crashes.whea_details.iter().take(2).cloned());
+            }
         }
         if snap.crashes.kernel_power_41_30d > 0 {
             ev.push(t1("Kernel-Power 41 (reinício inesperado / perda de energia): {} vezes em 30 dias.", snap.crashes.kernel_power_41_30d));
@@ -841,6 +1277,24 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
             let (name, hint) = decode_bugcheck(bc.code);
             ev.push(format!("BSOD 0x{:X} ({name}) em {} — {}", bc.code, bc.time, tr(hint)));
         }
+        for md in snap.crashes.minidumps.iter().take(4) {
+            let (name, _) = if md.bugcheck_code != 0 {
+                decode_bugcheck(md.bugcheck_code)
+            } else {
+                ("DUMP", "")
+            };
+            let culprit = md.faulting_module.as_deref().map_or_else(String::new, |m| {
+                let desc = minidump::describe_third_party_driver(m).map_or_else(String::new, |d| format!(" [{d}]"));
+                format!(" · módulo provável: `{m}`{desc}")
+            });
+            ev.push(format!("Dump `{}` ({}): 0x{:X} ({name}){culprit}.", md.file_name, md.format, md.bugcheck_code));
+            if let Some(hint) = &md.param_hint {
+                ev.push(format!("  ↳ {hint}"));
+            }
+            if !md.unloaded_modules.is_empty() {
+                ev.push(format!("  ↳ Módulos recém-descarregados: {}.", md.unloaded_modules.iter().take(4).cloned().collect::<Vec<_>>().join(", ")));
+            }
+        }
         if snap.crashes.minidump_count > 0 || snap.crashes.watchdog_count > 0 {
             ev.push(t2(
                 "Dumps gravados: {} em Minidump · {} em LiveKernelReports\\WATCHDOG.",
@@ -848,7 +1302,7 @@ pub fn evaluate(snap: &SystemSnapshot) -> Vec<Diagnosis> {
                 snap.crashes.watchdog_count,
             ));
         }
-        let sev = if snap.crashes.whea_count_30d >= 3 || snap.crashes.bugchecks.len() >= 2 {
+        let sev = if snap.crashes.whea_count_30d >= 3 || snap.crashes.bugchecks.len() >= 2 || snap.crashes.minidumps.len() >= 2 {
             Severity::Critico
         } else {
             Severity::Alto
@@ -3139,5 +3593,87 @@ mod tests {
         assert_eq!(c1.severity, Severity::Alto);
         assert!(c1.guide.is_none());
         assert!(!c1.fixes.iter().any(|f| matches!(f.op, FixOp::OfflineFailingDisk { .. })));
+    }
+
+    #[test]
+    fn c6_through_c12_causal_correlations_and_expanded_bugchecks_work() {
+        // BugCheck table coverage (> 45 codes)
+        assert_eq!(decode_bugcheck(0x133).0, "DPC_WATCHDOG_VIOLATION");
+        assert_eq!(decode_bugcheck(0x109).0, "CRITICAL_STRUCTURE_CORRUPTION");
+        assert_eq!(decode_bugcheck(0x13A).0, "KERNEL_MODE_HEAP_CORRUPTION");
+        assert_eq!(decode_bugcheck(0x144).0, "BUGCODE_USB3_DRIVER");
+        assert_eq!(decode_bugcheck(0x7B).0, "INACCESSIBLE_BOOT_DEVICE");
+
+        // C6: Gaming frame-pacing & stutter
+        let mut s6 = base_healthy_snap();
+        s6.cpu.dpc_pct = 4.2;
+        s6.windows.use_platform_clock = true;
+        s6.security.hvci_running = true;
+        let r6 = evaluate_snapshot(s6);
+        assert!(r6.diagnoses.iter().any(|d| d.code == "C6" && d.severity == Severity::Alto));
+
+        // C7: Audio crackling / dropouts / lip-sync
+        let mut s7 = base_healthy_snap();
+        s7.audio = AudioSnap {
+            max_apo_chain_depth: 5,
+            apo_endpoints_heavy: vec!["HDMI AVR (5 APOs)".into()],
+            disable_protected_audio_dg: true,
+            spatial_bitstream_active: Some("Dolby Atmos for Home Theater".into()),
+            audiosrv_restarts_30d: 2,
+            xhci_resets_30d: 3,
+        };
+        let r7 = evaluate_snapshot(s7);
+        assert!(r7.diagnoses.iter().any(|d| d.code == "C7" && d.severity == Severity::Alto));
+
+        // C8: Network micro-drops + NIC EEE
+        let mut s8 = base_healthy_snap();
+        s8.network = NetworkSnap { ndis_resets_30d: 4, wlan_disconnects_30d: 5, dns_timeouts_30d: 8, details: vec![] };
+        s8.drivers.nic_power_saving.push(NicPowerSnap {
+            name: "Realtek PCIe 2.5GbE".into(),
+            reg_subkey: "0001".into(),
+            active_flags: vec![("EEE".into(), "1".into())],
+        });
+        let r8 = evaluate_snapshot(s8);
+        let c8 = r8.diagnoses.iter().find(|d| d.code == "C8").expect("C8 missing");
+        assert!(c8.fixes.iter().any(|f| matches!(f.op, FixOp::DisableNicPowerSaving { .. })));
+
+        // C9: Cross-component thermal saturation (GPU + M.2 NVMe under GPU exhaust)
+        let mut s9 = base_healthy_snap();
+        s9.video.nvml = Some(NvmlDiag { name: "RTX 4080".into(), temp: 86, reasons: 0x20, curr_pcie_width: 16, max_pcie_width: 16, ..Default::default() });
+        s9.storage.disks[0].smart_temp = Some(72);
+        let r9 = evaluate_snapshot(s9);
+        assert!(r9.diagnoses.iter().any(|d| d.code == "C9" && d.severity == Severity::Alto));
+
+        // C10: Silent system/filesystem integrity degradation
+        let mut s10 = base_healthy_snap();
+        s10.crashes.whea_count_30d = 2;
+        s10.storage.disks[0].ntfs_55_30d = 2;
+        s10.storage.volsnap_errors_30d = 3;
+        s10.windows.cbs_failures_30d = 1;
+        let r10 = evaluate_snapshot(s10);
+        assert!(r10.diagnoses.iter().any(|d| d.code == "C10" && d.severity == Severity::Critico));
+
+        // C11: Overlay + Vulkan layer + kernel hook collision
+        let mut s11 = base_healthy_snap();
+        s11.video.active_overlays = vec!["RTSS (RivaTuner)".into(), "Discord Overlay".into(), "Overwolf".into()];
+        s11.video.vulkan_layers.push(VulkanLayerSnap {
+            hive: "HKLM".into(),
+            key: "SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers".into(),
+            path: "C:\\Tools\\RenderDoc\\renderdoc.json".into(),
+            exists: true,
+            disabled: false,
+            is_heavy_profiler: true,
+        });
+        let r11 = evaluate_snapshot(s11);
+        assert!(r11.diagnoses.iter().any(|d| d.code == "C11" && d.severity == Severity::Alto));
+
+        // C12: Battery wear + Modern Standby S0ix drain
+        let mut s12 = base_healthy_snap();
+        s12.power.has_battery = true;
+        s12.power.battery_wear_pct = Some(34);
+        s12.power.modern_standby_s0ix = true;
+        s12.power.sleep_drain_events_30d = 6;
+        let r12 = evaluate_snapshot(s12);
+        assert!(r12.diagnoses.iter().any(|d| d.code == "C12"));
     }
 }
