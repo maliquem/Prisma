@@ -76,8 +76,8 @@ async function getCookiesHeader(url) {
   }
 }
 
-async function postEnqueue(cfg, body) {
-  const resp = await fetch(`http://127.0.0.1:${cfg.port}/enqueue`, {
+async function postBridge(cfg, path, body) {
+  const resp = await fetch(`http://127.0.0.1:${cfg.port}${path}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -89,12 +89,16 @@ async function postEnqueue(cfg, body) {
   return { resp, data };
 }
 
+async function postEnqueue(cfg, body) {
+  return postBridge(cfg, "/enqueue", body);
+}
+
 async function sendToPrisma(payload) {
   let cfg = await getConfig(false);
   if (!cfg.token) {
     throw new Error("Abra o Prisma e clique em 'Instalar extensão' (ou informe o token).");
   }
-  const cookie = payload.cookie || (await getCookiesHeader(payload.url));
+  const cookie = payload.cookie || (payload.url?.startsWith("http") ? await getCookiesHeader(payload.url) : "");
   const quality =
     payload.quality || (cfg.videoQuality && cfg.videoQuality !== "default" ? cfg.videoQuality : undefined);
   const body = {
@@ -113,6 +117,43 @@ async function sendToPrisma(payload) {
     cfg = await getConfig(true);
     if (cfg.token) {
       ({ resp, data } = await postEnqueue(cfg, body));
+    }
+  }
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+async function sendBatchToPrisma(items) {
+  let cfg = await getConfig(false);
+  if (!cfg.token) {
+    throw new Error("Abra o Prisma e clique em 'Instalar extensão' (ou informe o token).");
+  }
+  const qualityDefault = cfg.videoQuality && cfg.videoQuality !== "default" ? cfg.videoQuality : undefined;
+  const prepared = [];
+  for (const it of (items || []).slice(0, 200)) {
+    if (!it?.url) continue;
+    const cookie = it.cookie || (it.url.startsWith("http") ? await getCookiesHeader(it.url) : "");
+    prepared.push({
+      url: it.url,
+      mirrors: it.mirrors || [],
+      filename: it.filename || undefined,
+      referer: it.referer || undefined,
+      cookie: cookie || undefined,
+      user_agent: navigator.userAgent,
+      kind: it.kind || undefined,
+      quality: it.quality || qualityDefault,
+    });
+  }
+  if (!prepared.length) {
+    throw new Error("Nenhum link selecionado.");
+  }
+  let { resp, data } = await postBridge(cfg, "/enqueue_batch", { items: prepared });
+  if (resp.status === 401) {
+    cfg = await getConfig(true);
+    if (cfg.token) {
+      ({ resp, data } = await postBridge(cfg, "/enqueue_batch", { items: prepared }));
     }
   }
   if (!resp.ok || !data.ok) {
@@ -287,6 +328,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "enqueue") {
     sendToPrisma(msg.payload)
+      .then((res) => sendResponse({ ok: true, res }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+  if (msg.type === "enqueue_batch") {
+    sendBatchToPrisma(msg.items)
       .then((res) => sendResponse({ ok: true, res }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

@@ -6,10 +6,15 @@ pub mod ext_install;
 pub mod http_engine;
 pub mod media;
 pub mod notify;
+pub mod qbt_dl;
+pub mod torrent_meta;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -26,11 +32,19 @@ use http_engine::{
     bitmask_words, choose_block_size, download_to_part, fetch_bytes, filename_from_url, mark_block_done,
     probe, sanitize_filename, BenchResult, DownloadHooks, Session, MAX_CONNS,
 };
-use media::{download_hls, find_tool, is_hls_url, looks_like_video_page, run_ytdlp_tool, tools_dir, unique_path};
+use media::{
+    download_hls_with_part, find_tool, hls_sidecar_path, is_hls_url, looks_like_video_page,
+    run_ytdlp_tool, tools_dir, unique_path,
+};
 pub use media::VideoQuality;
+use qbt_dl::{QbtClient, DEFAULT_QBT_URL};
+use torrent_meta::{is_magnet_uri, is_torrent_path, parse_magnet_uri, parse_torrent_file};
 
 pub const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 pub const YTDLP_SHA256_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+pub const MAX_BATCH_URLS: usize = 200;
+const SPEED_HISTORY_LEN: usize = 60;
+const SAVE_COALESCE_MS: u64 = 2_000;
 
 fn parse_sha256sums_for(text: &str, file_name: &str) -> Option<String> {
     for line in text.lines() {
@@ -69,6 +83,7 @@ pub enum JobKind {
     Http,
     Hls,
     YtDlp,
+    Torrent,
 }
 
 impl JobKind {
@@ -77,8 +92,135 @@ impl JobKind {
             Self::Http => "HTTP",
             Self::Hls => "HLS",
             Self::YtDlp => "yt-dlp",
+            Self::Torrent => "Torrent",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostQueueAction {
+    #[default]
+    None,
+    Notify,
+    Suspend,
+}
+
+impl PostQueueAction {
+    pub const ALL: [Self; 3] = [Self::None, Self::Notify, Self::Suspend];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Nada",
+            Self::Notify => "Notificar",
+            Self::Suspend => "Suspender PC",
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Notify => 1,
+            Self::Suspend => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Notify,
+            2 => Self::Suspend,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Separa `#sha256=<64hex>` opcional do final de uma URL HTTP/HTTPS.
+pub fn split_url_sha256(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((base, frag)) = trimmed.rsplit_once('#') {
+        if let Some(rest) = frag.get(..7).filter(|p| p.eq_ignore_ascii_case("sha256=")).map(|_| &frag[7..]) {
+            let h = rest.trim();
+            if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return (base.to_string(), Some(h.to_ascii_lowercase()));
+            }
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Expande múltiplas linhas e padrões numéricos `[01-12]` / `[1-5]` em uma lista de URLs/alvos,
+/// limitada com segurança a `MAX_BATCH_URLS` (200) itens.
+pub fn expand_url_patterns(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if out.len() >= MAX_BATCH_URLS {
+            break;
+        }
+        if is_magnet_uri(line) || is_torrent_path(line) {
+            out.push(line.trim_matches('"').to_string());
+            continue;
+        }
+        if let Some(expanded) = expand_single_pattern(line, MAX_BATCH_URLS - out.len()) {
+            out.extend(expanded);
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+fn expand_single_pattern(line: &str, budget: usize) -> Option<Vec<String>> {
+    if !line.starts_with("http://") && !line.starts_with("https://") {
+        return None;
+    }
+    let open = line.find('[')?;
+    let rel_close = line[open + 1..].find(']')?;
+    let close = open + 1 + rel_close;
+    let inner = &line[open + 1..close];
+    let (a_str, b_str) = inner.split_once('-')?;
+    if a_str.is_empty()
+        || b_str.is_empty()
+        || !a_str.bytes().all(|b| b.is_ascii_digit())
+        || !b_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let start: u64 = a_str.parse().ok()?;
+    let end: u64 = b_str.parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let width = if a_str.starts_with('0') && a_str.len() > 1 {
+        a_str.len()
+    } else {
+        0
+    };
+    let prefix = &line[..open];
+    let suffix = &line[close + 1..];
+    let count = ((end - start).saturating_add(1) as usize).min(budget);
+    let mut res = Vec::with_capacity(count);
+    for i in 0..count {
+        let n = start + i as u64;
+        if width > 0 {
+            res.push(format!("{prefix}{n:0width$}{suffix}"));
+        } else {
+            res.push(format!("{prefix}{n}{suffix}"));
+        }
+    }
+    Some(res)
+}
+
+/// Retorna `true` se o texto contiver ao menos uma URL HTTP/HTTPS, `magnet:?` ou caminho `.torrent`.
+pub fn has_enqueueable_input(input: &str) -> bool {
+    expand_url_patterns(input).iter().any(|item| {
+        item.starts_with("http://")
+            || item.starts_with("https://")
+            || is_magnet_uri(item)
+            || is_torrent_path(item)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +406,20 @@ pub struct Job {
     pub category: Option<FileCategory>,
     #[serde(default)]
     pub use_category_dir: bool,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub sha256_verified: bool,
+    #[serde(default)]
+    pub torrent_hash: Option<String>,
+    #[serde(default)]
+    pub torrent_files: Vec<u32>,
+    #[serde(skip)]
+    pub upspeed_bps: f64,
+    #[serde(skip)]
+    pub seeds: u32,
+    #[serde(skip)]
+    pub peers: u32,
     pub error: Option<String>,
     pub created_at: u64,
 }
@@ -277,6 +433,14 @@ impl Job {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_concurrent() -> u32 {
+    4
+}
+
+fn default_qbt_url() -> String {
+    DEFAULT_QBT_URL.into()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -309,6 +473,39 @@ struct PersistedStore {
     default_quality: Option<VideoQuality>,
     #[serde(default = "default_true")]
     convert_ts_mp4: bool,
+    #[serde(default = "default_max_concurrent")]
+    max_concurrent: u32,
+    #[serde(default)]
+    post_queue_action: PostQueueAction,
+    #[serde(default = "default_qbt_url")]
+    qbt_url: String,
+    #[serde(default)]
+    qbt_user: String,
+    #[serde(default)]
+    qbt_pass: String,
+}
+
+#[derive(Serialize)]
+struct PersistedStoreRef<'a> {
+    jobs: &'a [Job],
+    default_dir: &'a Path,
+    custom_dir: bool,
+    default_conns: u32,
+    limit_mb_s: u32,
+    default_quality: VideoQuality,
+    convert_ts_mp4: bool,
+    max_concurrent: u32,
+    post_queue_action: PostQueueAction,
+    qbt_url: &'a str,
+    qbt_user: &'a str,
+    qbt_pass: &'a str,
+}
+
+#[derive(Clone, Debug)]
+struct QbtConfig {
+    url: String,
+    user: String,
+    pass: String,
 }
 
 struct LiveControl {
@@ -323,6 +520,9 @@ pub struct Manager {
     jobs: Mutex<Vec<Job>>,
     live: Mutex<HashMap<String, LiveControl>>,
     save_lock: Mutex<()>,
+    dirty_save: AtomicBool,
+    last_saved_ms: AtomicU64,
+    epoch: Instant,
     bridge: Mutex<Option<Bridge>>,
     bench: Mutex<BenchSnapshot>,
     tool_install: Mutex<ToolInstallSnapshot>,
@@ -331,6 +531,14 @@ pub struct Manager {
     default_conns: AtomicU32,
     default_quality: AtomicU8,
     convert_ts_mp4: AtomicBool,
+    max_concurrent: AtomicU32,
+    post_queue_action: AtomicU8,
+    post_queue_armed: AtomicBool,
+    allow_system_power: AtomicBool,
+    post_queue_fired: AtomicU32,
+    qbt: Mutex<QbtConfig>,
+    speed_hist: Mutex<VecDeque<f32>>,
+    last_speed_sample: Mutex<Instant>,
     limiter: Arc<RateLimiter>,
     token: String,
     rev: AtomicU64,
@@ -424,14 +632,21 @@ fn now_secs() -> u64 {
 
 impl Manager {
     fn load() -> Self {
-        Self::load_at(dir_root())
+        let m = Self::load_at(dir_root());
+        m.allow_system_power.store(true, Relaxed);
+        m
     }
 
     fn load_at(root: PathBuf) -> Self {
         let mut store: PersistedStore = std::fs::read_to_string(root.join("jobs.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| PersistedStore { convert_ts_mp4: true, ..Default::default() });
+            .unwrap_or_else(|| PersistedStore {
+                convert_ts_mp4: true,
+                max_concurrent: default_max_concurrent(),
+                qbt_url: default_qbt_url(),
+                ..Default::default()
+            });
 
         for j in &mut store.jobs {
             if j.state.is_active() {
@@ -439,6 +654,9 @@ impl Manager {
             }
             j.active_conns = 0;
             j.speed_bps = 0.0;
+            j.upspeed_bps = 0.0;
+            j.seeds = 0;
+            j.peers = 0;
             j.eta_secs = None;
         }
 
@@ -454,6 +672,13 @@ impl Manager {
         let default_conns = store.default_conns.unwrap_or(8).clamp(1, MAX_CONNS);
         let default_quality = store.default_quality.unwrap_or_default();
         let convert_ts_mp4 = store.convert_ts_mp4;
+        let max_concurrent = store.max_concurrent;
+        let post_queue_action = store.post_queue_action;
+        let qbt_url = if store.qbt_url.trim().is_empty() {
+            default_qbt_url()
+        } else {
+            store.qbt_url
+        };
         let limiter = Arc::new(RateLimiter::new((store.limit_mb_s.unwrap_or(0) as u64) << 20));
         let token = load_or_create_token_at(&root);
 
@@ -462,6 +687,9 @@ impl Manager {
             jobs: Mutex::new(store.jobs),
             live: Mutex::new(HashMap::new()),
             save_lock: Mutex::new(()),
+            dirty_save: AtomicBool::new(false),
+            last_saved_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
             bridge: Mutex::new(None),
             bench: Mutex::new(BenchSnapshot::default()),
             tool_install: Mutex::new(ToolInstallSnapshot::default()),
@@ -470,6 +698,18 @@ impl Manager {
             default_conns: AtomicU32::new(default_conns),
             default_quality: AtomicU8::new(quality_to_u8(default_quality)),
             convert_ts_mp4: AtomicBool::new(convert_ts_mp4),
+            max_concurrent: AtomicU32::new(max_concurrent),
+            post_queue_action: AtomicU8::new(post_queue_action.to_u8()),
+            post_queue_armed: AtomicBool::new(false),
+            allow_system_power: AtomicBool::new(false),
+            post_queue_fired: AtomicU32::new(0),
+            qbt: Mutex::new(QbtConfig {
+                url: qbt_url,
+                user: store.qbt_user,
+                pass: store.qbt_pass,
+            }),
+            speed_hist: Mutex::new(VecDeque::with_capacity(SPEED_HISTORY_LEN)),
+            last_speed_sample: Mutex::new(Instant::now() - Duration::from_secs(1)),
             limiter,
             token,
             rev: AtomicU64::new(1),
@@ -490,21 +730,55 @@ impl Manager {
         }
     }
 
-    fn save(&self) {
-        let _guard = self.save_lock.lock().unwrap();
-        let store = PersistedStore {
-            jobs: self.jobs.lock().unwrap().clone(),
-            default_dir: Some(self.default_dir.lock().unwrap().clone()),
-            custom_dir: self.custom_dir.load(Relaxed),
-            default_conns: Some(self.default_conns.load(Relaxed)),
-            limit_mb_s: Some(self.limiter.mb_s()),
-            default_quality: Some(self.video_quality()),
-            convert_ts_mp4: self.convert_ts_mp4.load(Relaxed),
+    fn write_store_locked(&self) {
+        let json = {
+            let jobs = self.jobs.lock().unwrap();
+            let dir = self.default_dir.lock().unwrap();
+            let qbt = self.qbt.lock().unwrap();
+            let store = PersistedStoreRef {
+                jobs: &jobs,
+                default_dir: &dir,
+                custom_dir: self.custom_dir.load(Relaxed),
+                default_conns: self.default_conns.load(Relaxed),
+                limit_mb_s: self.limiter.mb_s(),
+                default_quality: self.video_quality(),
+                convert_ts_mp4: self.convert_ts_mp4.load(Relaxed),
+                max_concurrent: self.max_concurrent.load(Relaxed),
+                post_queue_action: self.post_queue_action(),
+                qbt_url: &qbt.url,
+                qbt_user: &qbt.user,
+                qbt_pass: &qbt.pass,
+            };
+            serde_json::to_string_pretty(&store)
         };
         let _ = std::fs::create_dir_all(&self.root);
-        if let Ok(json) = serde_json::to_string_pretty(&store) {
+        if let Ok(json) = json {
             let p = self.root.join("jobs.json");
             let _ = crate::config::write_safe(&p, json.as_bytes());
+        }
+        self.dirty_save.store(false, Release);
+        self.last_saved_ms
+            .store(self.epoch.elapsed().as_millis() as u64, Release);
+    }
+
+    fn save(&self) {
+        let _guard = self.save_lock.lock().unwrap();
+        self.write_store_locked();
+    }
+
+    /// Persistência coalescida para atualizações de alta frequência (blocos/progresso):
+    /// evita clonar `Vec<Job>` ou bloquear workers concorrentes se outro salvamento já ocorreu há < 2 s.
+    fn request_save(&self) {
+        self.dirty_save.store(true, Release);
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        let prev = self.last_saved_ms.load(Acquire);
+        if now_ms.saturating_sub(prev) < SAVE_COALESCE_MS {
+            return;
+        }
+        if let Ok(_guard) = self.save_lock.try_lock() {
+            if self.dirty_save.load(Acquire) {
+                self.write_store_locked();
+            }
         }
     }
 
@@ -581,6 +855,70 @@ impl Manager {
         self.bump();
     }
 
+    pub fn max_concurrent(&self) -> u32 {
+        self.max_concurrent.load(Relaxed)
+    }
+
+    pub fn set_max_concurrent(self: &Arc<Self>, n: u32) {
+        self.max_concurrent.store(n, Relaxed);
+        self.save();
+        self.promote_queued();
+        self.bump();
+    }
+
+    pub fn post_queue_action(&self) -> PostQueueAction {
+        PostQueueAction::from_u8(self.post_queue_action.load(Relaxed))
+    }
+
+    pub fn set_post_queue_action(&self, action: PostQueueAction) {
+        self.post_queue_action.store(action.to_u8(), Relaxed);
+        self.save();
+        self.bump();
+    }
+
+    pub fn qbt_config(&self) -> (String, String, String) {
+        let q = self.qbt.lock().unwrap();
+        (q.url.clone(), q.user.clone(), q.pass.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_qbt_config(&self, url: String, user: String, pass: String) {
+        let clean = if url.trim().is_empty() {
+            default_qbt_url()
+        } else {
+            url.trim().trim_end_matches('/').to_string()
+        };
+        *self.qbt.lock().unwrap() = QbtConfig { url: clean, user: user.trim().to_string(), pass };
+        self.save();
+        self.bump();
+    }
+
+    pub fn speed_history(&self) -> Vec<f32> {
+        self.speed_hist.lock().unwrap().iter().copied().collect()
+    }
+
+    fn record_speed_sample(&self) {
+        let mut last = self.last_speed_sample.lock().unwrap();
+        if last.elapsed() < Duration::from_millis(450) {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+        let total_bps: f64 = self
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|j| j.state == JobState::Downloading)
+            .map(|j| j.speed_bps)
+            .sum();
+        let mut hist = self.speed_hist.lock().unwrap();
+        if hist.len() >= SPEED_HISTORY_LEN {
+            hist.pop_front();
+        }
+        hist.push_back(total_bps as f32);
+    }
+
     pub fn bridge_token(&self) -> &str {
         &self.token
     }
@@ -634,8 +972,44 @@ impl Manager {
         self.bump();
     }
 
+    #[allow(dead_code)]
     pub fn enqueue(self: &Arc<Self>, url: String, mirrors: Vec<String>, dir: Option<PathBuf>) -> Result<String, String> {
         self.enqueue_ex(url, mirrors, Vec::new(), None, dir, false, None)
+    }
+
+    /// Enfileira múltiplas URLs (multi-linha ou padrão numérico `[01-12]`), links `magnet:?` ou arquivos `.torrent`.
+    pub fn enqueue_batch(
+        self: &Arc<Self>,
+        input: &str,
+        mirrors: Vec<String>,
+        dir: Option<PathBuf>,
+    ) -> Result<Vec<String>, String> {
+        let items = expand_url_patterns(input);
+        if items.is_empty() {
+            return Err("nenhuma URL, link magnet ou .torrent informado".into());
+        }
+        let mut ids = Vec::with_capacity(items.len());
+        let mut first_err = None;
+        for (i, item) in items.iter().enumerate() {
+            let item_mirrors = if i == 0 && items.len() == 1 {
+                mirrors.clone()
+            } else {
+                Vec::new()
+            };
+            match self.enqueue_ex(item.clone(), item_mirrors, Vec::new(), None, dir.clone(), false, None) {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if ids.is_empty() {
+            Err(first_err.unwrap_or_else(|| "nenhuma URL válida encontrada".into()))
+        } else {
+            Ok(ids)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -649,14 +1023,44 @@ impl Manager {
         force_ytdlp: bool,
         quality: Option<VideoQuality>,
     ) -> Result<String, String> {
-        let url = url.trim().to_string();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err("URL precisa começar com http:// ou https://".into());
+        let raw_trimmed = url.trim().trim_matches('"').to_string();
+        let (clean_url, expected_sha256) = if raw_trimmed.starts_with("http://") || raw_trimmed.starts_with("https://") {
+            split_url_sha256(&raw_trimmed)
+        } else {
+            (raw_trimmed, None)
+        };
+
+        let is_magnet = is_magnet_uri(&clean_url);
+        let is_torrent_file = is_torrent_path(&clean_url);
+        if !clean_url.starts_with("http://")
+            && !clean_url.starts_with("https://")
+            && !is_magnet
+            && !is_torrent_file
+        {
+            return Err("URL precisa começar com http://, https://, magnet:? ou apontar para um arquivo .torrent".into());
         }
+
+        let mut torrent_hash = None;
+        let mut init_total_bytes = 0u64;
+        let mut torrent_name = None;
+        if is_magnet {
+            let meta = parse_magnet_uri(&clean_url)?;
+            torrent_hash = Some(meta.info_hash);
+            init_total_bytes = meta.total_bytes;
+            torrent_name = Some(meta.name);
+        } else if is_torrent_file {
+            let meta = parse_torrent_file(Path::new(&clean_url))?;
+            torrent_hash = Some(meta.info_hash);
+            init_total_bytes = meta.total_bytes;
+            torrent_name = Some(meta.name);
+        }
+
         let use_category_dir = dir.is_none();
-        let kind = if force_ytdlp || looks_like_video_page(&url) {
+        let kind = if is_magnet || is_torrent_file {
+            JobKind::Torrent
+        } else if force_ytdlp || looks_like_video_page(&clean_url) {
             JobKind::YtDlp
-        } else if is_hls_url(&url) {
+        } else if is_hls_url(&clean_url) {
             JobKind::Hls
         } else {
             JobKind::Http
@@ -665,11 +1069,12 @@ impl Manager {
         let id = format!("dl_{}_{}", now_secs(), self.seq.fetch_add(1, Relaxed));
         let fname = filename
             .map(|f| sanitize_filename(&f, "download.bin"))
+            .or(torrent_name)
             .unwrap_or_else(|| {
                 if kind == JobKind::YtDlp {
                     "video".into()
                 } else {
-                    filename_from_url(&url)
+                    filename_from_url(&clean_url)
                 }
             });
         let eff_quality = quality.unwrap_or_else(|| self.video_quality());
@@ -687,7 +1092,7 @@ impl Manager {
         let conns = self.default_conns();
         let job = Job {
             id: id.clone(),
-            url,
+            url: clean_url,
             mirrors,
             headers,
             filename: fname.clone(),
@@ -696,7 +1101,7 @@ impl Manager {
             final_path: dest_dir.join(&fname),
             kind,
             state: JobState::Queued,
-            total_bytes: 0,
+            total_bytes: init_total_bytes,
             done_bytes: 0,
             speed_bps: 0.0,
             eta_secs: None,
@@ -708,6 +1113,13 @@ impl Manager {
             video_quality: eff_quality,
             category: Some(cat),
             use_category_dir,
+            expected_sha256,
+            sha256_verified: false,
+            torrent_hash,
+            torrent_files: Vec::new(),
+            upspeed_bps: 0.0,
+            seeds: 0,
+            peers: 0,
             error: None,
             created_at: now_secs(),
         };
@@ -715,11 +1127,11 @@ impl Manager {
         self.jobs.lock().unwrap().insert(0, job);
         self.save();
         self.bump();
-        self.spawn_worker(&id);
+        self.promote_queued();
         Ok(id)
     }
 
-    pub fn pause(&self, id: &str) {
+    pub fn pause(self: &Arc<Self>, id: &str) {
         if let Some(ctl) = self.live.lock().unwrap().get(id) {
             ctl.cancel.store(true, Relaxed);
         } else {
@@ -727,11 +1139,13 @@ impl Manager {
             if let Some(j) = jobs.iter_mut().find(|j| j.id == id && j.state.is_active()) {
                 j.state = JobState::Paused;
                 j.speed_bps = 0.0;
+                j.upspeed_bps = 0.0;
                 j.eta_secs = None;
             }
             drop(jobs);
             self.save();
             self.bump();
+            self.promote_queued();
         }
     }
 
@@ -757,11 +1171,11 @@ impl Manager {
         if should {
             self.save();
             self.bump();
-            self.spawn_worker(id);
+            self.promote_queued();
         }
     }
 
-    pub fn remove(&self, id: &str, delete_files: bool) {
+    pub fn remove(self: &Arc<Self>, id: &str, delete_files: bool) {
         let was_live = if let Some(ctl) = self.live.lock().unwrap().get(id) {
             ctl.cancel.store(true, Relaxed);
             true
@@ -774,10 +1188,21 @@ impl Manager {
             pos.map(|i| jobs.remove(i))
         };
         if let Some(j) = removed {
-            // Se ainda há workers rodando, `run_job` remove `part_path` após fechar os handles.
+            if j.kind == JobKind::Torrent {
+                if let Some(hash) = j.torrent_hash.clone() {
+                    let (qbt_url, qbt_user, qbt_pass) = self.qbt_config();
+                    std::thread::spawn(move || {
+                        if let Ok(cli) = QbtClient::new(&qbt_url, &qbt_user, &qbt_pass) {
+                            let _ = cli.delete(&hash, delete_files);
+                        }
+                    });
+                }
+            }
+            // Se ainda há workers rodando, `run_job` remove `part_path` + sidecar após fechar os handles.
             if !was_live {
                 if delete_files || j.state != JobState::Done {
                     let _ = std::fs::remove_file(&j.part_path);
+                    let _ = std::fs::remove_file(hls_sidecar_path(&j.part_path));
                 }
                 if delete_files && j.state == JobState::Done {
                     let _ = std::fs::remove_file(&j.final_path);
@@ -785,6 +1210,7 @@ impl Manager {
             }
             self.save();
             self.bump();
+            self.promote_queued();
         }
     }
 
@@ -794,36 +1220,119 @@ impl Manager {
         self.bump();
     }
 
-    fn spawn_worker(self: &Arc<Self>, id: &str) {
-        let id = id.to_string();
-        let mgr = Arc::clone(self);
-        std::thread::spawn(move || mgr.run_job(&id));
+    /// Promove tarefas `Queued` (FIFO) respeitando o governador de concorrência `max_concurrent` (`0` = ilimitado).
+    fn promote_queued(self: &Arc<Self>) {
+        let cap = {
+            let v = self.max_concurrent.load(Relaxed);
+            if v == 0 { usize::MAX } else { v as usize }
+        };
+        let mut to_spawn: Vec<(String, Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU64>, Arc<AtomicU64>)> =
+            Vec::new();
+        {
+            let jobs = self.jobs.lock().unwrap();
+            let mut live = self.live.lock().unwrap();
+            if live.len() >= cap {
+                return;
+            }
+            // `jobs` insere novos no índice 0, logo `.iter().rev()` preserva ordem FIFO.
+            for j in jobs.iter().rev() {
+                if live.len() >= cap {
+                    break;
+                }
+                if j.state != JobState::Queued || live.contains_key(&j.id) {
+                    continue;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                let active_conns = Arc::new(AtomicU32::new(0));
+                let done_bytes = Arc::new(AtomicU64::new(j.done_bytes));
+                let total_bytes = Arc::new(AtomicU64::new(j.total_bytes));
+                live.insert(
+                    j.id.clone(),
+                    LiveControl {
+                        cancel: Arc::clone(&cancel),
+                        active_conns: Arc::clone(&active_conns),
+                        done_bytes: Arc::clone(&done_bytes),
+                        total_bytes: Arc::clone(&total_bytes),
+                    },
+                );
+                to_spawn.push((j.id.clone(), cancel, active_conns, done_bytes, total_bytes));
+            }
+        }
+        for (id, cancel, active_conns, done_bytes, total_bytes) in to_spawn {
+            let mgr = Arc::clone(self);
+            std::thread::spawn(move || {
+                mgr.run_job_with_ctl(&id, cancel, active_conns, done_bytes, total_bytes)
+            });
+        }
     }
 
-    fn run_job(self: Arc<Self>, id: &str) {
+    fn maybe_trigger_post_queue_action(&self) {
+        let has_remaining = {
+            let jobs = self.jobs.lock().unwrap();
+            let live = self.live.lock().unwrap();
+            !live.is_empty() || jobs.iter().any(|j| j.state.is_active())
+        };
+        if has_remaining {
+            return;
+        }
+        if !self.post_queue_armed.swap(false, AcqRel) {
+            return;
+        }
+        let action = self.post_queue_action();
+        match action {
+            PostQueueAction::None => {}
+            PostQueueAction::Notify => {
+                self.post_queue_fired.fetch_add(1, Relaxed);
+                let total_done: u64 = self
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|j| j.state == JobState::Done)
+                    .map(|j| j.total_bytes.max(j.done_bytes))
+                    .sum();
+                notify::done(
+                    "queue_done",
+                    "Fila de downloads concluída",
+                    total_done,
+                    self.default_dir(),
+                    PathBuf::new(),
+                );
+            }
+            PostQueueAction::Suspend => {
+                self.post_queue_fired.fetch_add(1, Relaxed);
+                // Reseta antes de suspender para o PC não suspender de novo ao acordar.
+                self.post_queue_action.store(PostQueueAction::None.to_u8(), Relaxed);
+                self.save();
+                self.bump();
+                if self.allow_system_power.load(Relaxed) {
+                    unsafe {
+                        let _ = SetSuspendState(false, false, false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_job_with_ctl(
+        self: Arc<Self>,
+        id: &str,
+        cancel: Arc<AtomicBool>,
+        active_conns: Arc<AtomicU32>,
+        done_bytes: Arc<AtomicU64>,
+        total_bytes: Arc<AtomicU64>,
+    ) {
         let Some(job_init) = self.jobs.lock().unwrap().iter().find(|j| j.id == id).cloned() else {
+            self.live.lock().unwrap().remove(id);
+            self.promote_queued();
             return;
         };
 
-        let cancel = Arc::new(AtomicBool::new(false));
-        let active_conns = Arc::new(AtomicU32::new(0));
-        let done_bytes = Arc::new(AtomicU64::new(job_init.done_bytes));
-        let total_bytes = Arc::new(AtomicU64::new(job_init.total_bytes));
-
-        self.live.lock().unwrap().insert(
-            id.to_string(),
-            LiveControl {
-                cancel: Arc::clone(&cancel),
-                active_conns: Arc::clone(&active_conns),
-                done_bytes: Arc::clone(&done_bytes),
-                total_bytes: Arc::clone(&total_bytes),
-            },
-        );
-
+        self.post_queue_armed.store(true, Release);
         notify::started(id, &job_init.filename, job_init.kind.label(), job_init.dest_dir.clone());
         self.bump();
 
-        // Thread leve de telemetria (janela deslizante de 1,5 s para taxa suave + ETA).
+        // Thread leve de telemetria (janela deslizante de 1,5 s para taxa suave + ETA + histórico sparkline).
         let mon_stop = Arc::new(AtomicBool::new(false));
         let mon_stop2 = Arc::clone(&mon_stop);
         let mon_mgr = Arc::clone(&self);
@@ -831,6 +1340,7 @@ impl Manager {
         let mon_done = Arc::clone(&done_bytes);
         let mon_tot = Arc::clone(&total_bytes);
         let mon_conns = Arc::clone(&active_conns);
+        let is_torrent = job_init.kind == JobKind::Torrent;
         let monitor = std::thread::spawn(move || {
             let mut win: VecDeque<(Instant, u64)> = VecDeque::with_capacity(8);
             win.push_back((Instant::now(), mon_done.load(Relaxed)));
@@ -839,30 +1349,33 @@ impl Manager {
                 if mon_stop2.load(Relaxed) {
                     break;
                 }
-                let now_t = Instant::now();
-                let now_b = mon_done.load(Relaxed);
-                win.push_back((now_t, now_b));
-                while win.len() > 2 && now_t.duration_since(win.front().unwrap().0) > Duration::from_millis(1500) {
-                    win.pop_front();
-                }
-                let (t0, b0) = win.front().copied().unwrap_or((now_t, now_b));
-                let dt = now_t.duration_since(t0).as_secs_f64().max(0.2);
-                let speed = now_b.saturating_sub(b0) as f64 / dt;
-                let tot = mon_tot.load(Relaxed);
-                let eta = if tot > now_b && speed > 1.0 {
-                    Some(((tot - now_b) as f64 / speed) as u64)
-                } else {
-                    None
-                };
-                if let Some(j) = mon_mgr.jobs.lock().unwrap().iter_mut().find(|j| j.id == mon_id) {
-                    j.done_bytes = now_b;
-                    if tot > 0 {
-                        j.total_bytes = tot;
+                if !is_torrent {
+                    let now_t = Instant::now();
+                    let now_b = mon_done.load(Relaxed);
+                    win.push_back((now_t, now_b));
+                    while win.len() > 2 && now_t.duration_since(win.front().unwrap().0) > Duration::from_millis(1500) {
+                        win.pop_front();
                     }
-                    j.speed_bps = speed;
-                    j.eta_secs = eta;
-                    j.active_conns = mon_conns.load(Relaxed);
+                    let (t0, b0) = win.front().copied().unwrap_or((now_t, now_b));
+                    let dt = now_t.duration_since(t0).as_secs_f64().max(0.2);
+                    let speed = now_b.saturating_sub(b0) as f64 / dt;
+                    let tot = mon_tot.load(Relaxed);
+                    let eta = if tot > now_b && speed > 1.0 {
+                        Some(((tot - now_b) as f64 / speed) as u64)
+                    } else {
+                        None
+                    };
+                    if let Some(j) = mon_mgr.jobs.lock().unwrap().iter_mut().find(|j| j.id == mon_id) {
+                        j.done_bytes = now_b;
+                        if tot > 0 {
+                            j.total_bytes = tot;
+                        }
+                        j.speed_bps = speed;
+                        j.eta_secs = eta;
+                        j.active_conns = mon_conns.load(Relaxed);
+                    }
                 }
+                mon_mgr.record_speed_sample();
                 mon_mgr.bump();
             }
         });
@@ -875,25 +1388,32 @@ impl Manager {
 
         let mut still_present = false;
         let mut part_to_clean = None;
+        let mut completed_ok = false;
         {
             let mut jobs = self.jobs.lock().unwrap();
             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                 still_present = true;
                 j.active_conns = 0;
                 j.speed_bps = 0.0;
+                j.upspeed_bps = 0.0;
                 j.eta_secs = None;
                 match &result {
                     Ok(final_path) => {
-                        if !final_path.is_file() {
+                        let valid_target = final_path.is_file()
+                            || (j.kind == JobKind::Torrent && final_path.exists());
+                        if !valid_target {
                             j.state = JobState::Failed;
                             j.error = Some("arquivo final inválido".into());
                             j.final_path = PathBuf::new();
                             notify::failed(id, &j.filename, "arquivo final inválido", j.dest_dir.clone());
                         } else {
+                            completed_ok = true;
                             j.state = JobState::Done;
                             j.final_path = final_path.clone();
-                            if let Some(dir) = final_path.parent() {
-                                j.dest_dir = dir.to_path_buf();
+                            if final_path.is_file() {
+                                if let Some(dir) = final_path.parent() {
+                                    j.dest_dir = dir.to_path_buf();
+                                }
                             }
                             if let Some(name) = final_path.file_name().and_then(|s| s.to_str()) {
                                 j.filename = name.to_string();
@@ -929,13 +1449,21 @@ impl Manager {
         }
         if !still_present {
             if let Some(p) = part_to_clean {
-                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(hls_sidecar_path(&p));
             }
             if let Ok(final_path) = result {
-                let _ = std::fs::remove_file(final_path);
+                if final_path.is_file() {
+                    let _ = std::fs::remove_file(final_path);
+                }
             }
         }
+        self.record_speed_sample();
         self.save();
+        self.promote_queued();
+        if completed_ok {
+            self.maybe_trigger_post_queue_action();
+        }
         self.bump();
     }
 
@@ -964,6 +1492,13 @@ impl Manager {
             self.bump();
         };
 
+        if cancel.load(Relaxed) {
+            return Err("pausado".into());
+        }
+        if init.kind == JobKind::Torrent {
+            return self.execute_torrent_job(id, init, cancel, done_bytes, total_bytes);
+        }
+
         if init.kind == JobKind::YtDlp {
             let Some(yt) = find_tool("yt-dlp.exe") else {
                 return Err("yt-dlp.exe não encontrado (clique em 'Instalar yt-dlp' na aba Downloads)".into());
@@ -989,11 +1524,12 @@ impl Manager {
 
         if init.kind == JobKind::Hls {
             self.set_state(id, JobState::Downloading);
-            return download_hls(
+            return download_hls_with_part(
                 &session,
                 &init.url,
                 &init.headers,
                 &init.dest_dir,
+                Some(&init.part_path),
                 Some(&init.filename),
                 init.connections,
                 init.video_quality,
@@ -1057,9 +1593,10 @@ impl Manager {
             return self.postprocess_output(id, out, init.video_quality, cancel);
         }
         if ct_low.contains("mpegurl") || is_hls_url(&info.final_url) {
-            let dest_dir = {
+            let (dest_dir, hls_part) = {
                 let mut jobs = self.jobs.lock().unwrap();
                 let mut out_dir = init.dest_dir.clone();
+                let mut out_part = init.part_path.clone();
                 if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                     j.kind = JobKind::Hls;
                     j.state = JobState::Downloading;
@@ -1068,16 +1605,19 @@ impl Manager {
                         j.category = Some(cat);
                         j.dest_dir = category_dir(&self.default_dir(), cat);
                         let _ = std::fs::create_dir_all(&j.dest_dir);
+                        j.part_path = j.dest_dir.join(format!("{}.prisma-part", j.filename));
                     }
                     out_dir = j.dest_dir.clone();
+                    out_part = j.part_path.clone();
                 }
-                out_dir
+                (out_dir, out_part)
             };
-            return download_hls(
+            return download_hls_with_part(
                 &session,
                 &info.final_url,
                 &init.headers,
                 &dest_dir,
+                Some(&hls_part),
                 Some(&init.filename),
                 init.connections,
                 init.video_quality,
@@ -1103,9 +1643,14 @@ impl Manager {
             }
         }
 
-        let (dest_dir, part_path, final_name, block_size, mask, conns) = {
+        let (dest_dir, part_path, final_name, block_size, mask, conns, expected_sha256) = {
             let mut jobs = self.jobs.lock().unwrap();
             let j = jobs.iter_mut().find(|j| j.id == id).ok_or("tarefa removida")?;
+            if j.expected_sha256.is_none() {
+                if let Some(ref hdr_sha) = info.expected_sha256 {
+                    j.expected_sha256 = Some(hdr_sha.clone());
+                }
+            }
             let resuming = j.total_bytes == info.total_bytes && j.total_bytes > 0 && j.part_path.exists() && !j.done_blocks.is_empty();
             if !resuming {
                 let chosen_name = if j.filename == "download.bin" || j.filename == filename_from_url(&init.url) {
@@ -1141,12 +1686,19 @@ impl Manager {
             }
             j.state = JobState::Downloading;
             total_bytes.store(j.total_bytes, Relaxed);
-            (j.dest_dir.clone(), j.part_path.clone(), j.filename.clone(), j.block_size, j.done_blocks.clone(), j.connections)
+            (
+                j.dest_dir.clone(),
+                j.part_path.clone(),
+                j.filename.clone(),
+                j.block_size,
+                j.done_blocks.clone(),
+                j.connections,
+                j.expected_sha256.clone(),
+            )
         };
         self.save();
         self.bump();
 
-        let last_save = Mutex::new(Instant::now());
         let hooks = DownloadHooks {
             cancel,
             active_conns,
@@ -1160,12 +1712,7 @@ impl Manager {
                         j.done_bytes = done_b;
                     }
                 }
-                let mut ls = last_save.lock().unwrap();
-                if ls.elapsed() >= Duration::from_secs(2) {
-                    *ls = Instant::now();
-                    drop(ls);
-                    self.save();
-                }
+                self.request_save();
             },
             on_reset: &|| {
                 {
@@ -1194,9 +1741,133 @@ impl Manager {
         )?;
 
         self.set_state(id, JobState::Merging);
+        if let Some(ref exp_sha) = expected_sha256 {
+            let actual = sha256_file_hex(&part_path)?;
+            if !actual.eq_ignore_ascii_case(exp_sha) {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!(
+                    "SHA-256 divergente (esperado {}, obtido {})",
+                    &exp_sha[..12.min(exp_sha.len())],
+                    &actual[..12.min(actual.len())]
+                ));
+            }
+            if let Some(j) = self.jobs.lock().unwrap().iter_mut().find(|j| j.id == id) {
+                j.sha256_verified = true;
+            }
+        }
         let final_dest = unique_path(&dest_dir, &final_name);
         std::fs::rename(&part_path, &final_dest).map_err(|e| format!("renomear arquivo: {e}"))?;
         self.postprocess_output(id, final_dest, init.video_quality, cancel)
+    }
+
+    fn execute_torrent_job(
+        &self,
+        id: &str,
+        init: &Job,
+        cancel: &AtomicBool,
+        done_bytes: &AtomicU64,
+        total_bytes: &AtomicU64,
+    ) -> Result<PathBuf, String> {
+        let hash = init
+            .torrent_hash
+            .as_deref()
+            .ok_or_else(|| "tarefa torrent sem info-hash".to_string())?;
+        let (qbt_url, qbt_user, qbt_pass) = self.qbt_config();
+        let client = QbtClient::new(&qbt_url, &qbt_user, &qbt_pass)?;
+
+        self.set_state(id, JobState::Probing);
+        std::fs::create_dir_all(&init.dest_dir).map_err(|e| format!("criar pasta torrent: {e}"))?;
+
+        let existing = client.torrent_info(hash)?;
+        let selective = !init.torrent_files.is_empty();
+        if existing.is_none() {
+            if is_magnet_uri(&init.url) {
+                client.add_magnet(&init.url, &init.dest_dir, selective)?;
+            } else {
+                let raw = std::fs::read(&init.url).map_err(|e| format!("ler .torrent: {e}"))?;
+                let fname = Path::new(&init.url)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("download.torrent");
+                client.add_torrent_bytes(fname, &raw, &init.dest_dir, selective)?;
+            }
+            if selective {
+                // Aguarda lista de arquivos estar disponível antes de aplicar prioridades.
+                for _ in 0..20 {
+                    if cancel.load(Relaxed) {
+                        let _ = client.stop(hash);
+                        return Err("pausado".into());
+                    }
+                    if let Ok(files) = client.files(hash) {
+                        if !files.is_empty() {
+                            let _ = client.apply_selected_files(hash, &init.torrent_files);
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                client.start(hash)?;
+            }
+        } else {
+            if selective {
+                let _ = client.apply_selected_files(hash, &init.torrent_files);
+            }
+            let _ = client.start(hash);
+        }
+
+        self.set_state(id, JobState::Downloading);
+        let mut missing_polls = 0u32;
+        loop {
+            for _ in 0..10 {
+                if cancel.load(Relaxed) {
+                    let _ = client.stop(hash);
+                    return Err("pausado".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let Some(st) = client.torrent_info(hash)? else {
+                missing_polls += 1;
+                if missing_polls >= 30 {
+                    return Err("torrent não encontrado ou removido no qBittorrent".into());
+                }
+                continue;
+            };
+            missing_polls = 0;
+            done_bytes.store(st.completed, Relaxed);
+            if st.total_size > 0 {
+                total_bytes.store(st.total_size, Relaxed);
+            }
+            {
+                let mut jobs = self.jobs.lock().unwrap();
+                if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                    if !st.name.is_empty() {
+                        j.filename = sanitize_filename(&st.name, &j.filename);
+                    }
+                    j.done_bytes = st.completed;
+                    if st.total_size > 0 {
+                        j.total_bytes = st.total_size;
+                    }
+                    j.speed_bps = st.dlspeed as f64;
+                    j.upspeed_bps = st.upspeed as f64;
+                    j.seeds = st.num_seeds;
+                    j.peers = st.num_leechs;
+                    j.eta_secs = st.eta_secs();
+                }
+            }
+            self.bump();
+
+            if st.is_errored() {
+                return Err(format!("qBittorrent reportou erro ({})", st.state));
+            }
+            if st.is_completed() {
+                let final_path = if !st.content_path.trim().is_empty() {
+                    PathBuf::from(&st.content_path)
+                } else {
+                    init.dest_dir.join(sanitize_filename(&st.name, &init.filename))
+                };
+                return Ok(final_path);
+            }
+        }
     }
 
     fn postprocess_output(
@@ -1506,5 +2177,132 @@ mod tests {
             Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
         );
         assert!(parse_sha256sums_for("hash_curto  yt-dlp.exe\n", "yt-dlp.exe").is_none());
+    }
+
+    #[test]
+    fn expande_padroes_lote_e_sha256_fragmento() {
+        let urls = expand_url_patterns("https://ex.com/part[01-05].rar\n\nhttps://ex.com/ep[8-10].mkv\nmagnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(urls.len(), 9);
+        assert_eq!(urls[0], "https://ex.com/part01.rar");
+        assert_eq!(urls[4], "https://ex.com/part05.rar");
+        assert_eq!(urls[5], "https://ex.com/ep8.mkv");
+        assert_eq!(urls[7], "https://ex.com/ep10.mkv");
+        assert!(urls[8].starts_with("magnet:?"));
+
+        // Limite de segurança de 200 itens.
+        let huge = expand_url_patterns("https://ex.com/f[001-999].bin");
+        assert_eq!(huge.len(), MAX_BATCH_URLS);
+
+        // Extração de #sha256=<64hex>.
+        let h = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let (clean, sha) = split_url_sha256(&format!("https://ex.com/a.iso#SHA256={}", h.to_ascii_uppercase()));
+        assert_eq!(clean, "https://ex.com/a.iso");
+        assert_eq!(sha.as_deref(), Some(h));
+        let (raw, none_sha) = split_url_sha256("https://ex.com/a.iso#sha256=curto");
+        assert_eq!(raw, "https://ex.com/a.iso#sha256=curto");
+        assert!(none_sha.is_none());
+    }
+
+    #[test]
+    fn governador_fila_promove_e_verifica_sha256() {
+        let payload = b"conteudo de teste para verificar sha256 e fila concorrente".to_vec();
+        let expected_sha = {
+            let dig = crate::sys::Sha::digest(&payload).unwrap();
+            dig.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let p_arc = Arc::new(payload.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let max_seen_concur = Arc::new(AtomicU32::new(0));
+        let cur_concur = Arc::new(AtomicU32::new(0));
+        let max_c2 = Arc::clone(&max_seen_concur);
+        let cur_c2 = Arc::clone(&cur_concur);
+
+        let srv = std::thread::spawn(move || {
+            while !stop2.load(Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let data = Arc::clone(&p_arc);
+                        let max_c = Arc::clone(&max_c2);
+                        let cur_c = Arc::clone(&cur_c2);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut r = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if r.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let method = line.split_whitespace().next().unwrap_or("GET").to_string();
+                            loop {
+                                let mut h = String::new();
+                                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                                    break;
+                                }
+                            }
+                            if method == "HEAD" {
+                                let _ = stream.write_all(
+                                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len())
+                                        .as_bytes(),
+                                );
+                                return;
+                            }
+                            let now_c = cur_c.fetch_add(1, Relaxed) + 1;
+                            max_c.fetch_max(now_c, Relaxed);
+                            std::thread::sleep(Duration::from_millis(80));
+                            let _ = stream.write_all(
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len())
+                                    .as_bytes(),
+                            );
+                            let _ = stream.write_all(&data);
+                            cur_c.fetch_sub(1, Relaxed);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("prisma-gov-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("out");
+        let mgr = Arc::new(Manager::load_at(root.join("state")));
+        mgr.set_max_concurrent(1);
+        mgr.set_post_queue_action(PostQueueAction::Notify);
+
+        let id_ok = mgr
+            .enqueue(format!("http://127.0.0.1:{port}/ok.bin#sha256={expected_sha}"), vec![], Some(dest.clone()))
+            .unwrap();
+        let bad_sha = "0".repeat(64);
+        let id_bad = mgr
+            .enqueue(format!("http://127.0.0.1:{port}/bad.bin#sha256={bad_sha}"), vec![], Some(dest.clone()))
+            .unwrap();
+
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            let snap = mgr.snapshot();
+            let ok_done = snap.iter().any(|j| j.id == id_ok && j.state == JobState::Done);
+            let bad_failed = snap.iter().any(|j| j.id == id_bad && j.state == JobState::Failed);
+            if ok_done && bad_failed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let snap = mgr.snapshot();
+        let j_ok = snap.iter().find(|j| j.id == id_ok).unwrap();
+        let j_bad = snap.iter().find(|j| j.id == id_bad).unwrap();
+        assert_eq!(j_ok.state, JobState::Done);
+        assert!(j_ok.sha256_verified);
+        assert_eq!(j_bad.state, JobState::Failed);
+        assert!(j_bad.error.as_deref().unwrap_or("").contains("SHA-256"));
+        assert_eq!(max_seen_concur.load(Relaxed), 1, "governador max_concurrent=1 não pode rodar >1 job simultâneo");
+
+        stop.store(true, Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
