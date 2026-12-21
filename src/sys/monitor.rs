@@ -162,25 +162,41 @@ struct Proc {
 /// `times`: tempo de cada thread na leitura anterior e o mapa que recebe o de agora, para achar a
 /// thread mais cheia de cada processo.
 fn read_processes(
-    buf: &mut Vec<u8>,
+    buf: &mut Vec<u64>,
     out: &mut Vec<Proc>,
     threads: Option<&mut HashMap<u32, u32>>,
     times: Option<(&HashMap<u32, i64>, &mut HashMap<u32, i64>)>,
 ) {
     out.clear();
+    const MAX_BUF_BYTES: usize = 64 << 20;
     unsafe {
-        let valid_len = loop {
+        let mut valid_len = 0usize;
+        let mut ok = false;
+        for _ in 0..8 {
             let mut ret = 0u32;
-            let st = NtQuerySystemInformation(5, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut ret);
+            let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+            let st = NtQuerySystemInformation(5, buf.as_mut_ptr() as *mut _, buf_bytes as u32, &mut ret);
             if st as u32 == 0xC0000004 {
-                buf.resize(ret as usize + 65536, 0);
+                let next_bytes = (ret as usize).max(buf_bytes).saturating_add(65536);
+                if next_bytes > MAX_BUF_BYTES {
+                    return;
+                }
+                buf.resize(next_bytes.div_ceil(std::mem::size_of::<u64>()), 0);
                 continue;
             }
             if st != 0 {
                 return;
             }
-            break if ret > 0 { (ret as usize).min(buf.len()) } else { buf.len() };
-        };
+            valid_len = if ret > 0 { (ret as usize).min(buf_bytes) } else { buf_bytes };
+            ok = true;
+            break;
+        }
+        if !ok {
+            return;
+        }
+        let base = buf.as_ptr() as *const u8;
+        let buf_start = base as usize;
+        let buf_end = buf_start.saturating_add(valid_len);
         let mut off = 0usize;
         let mut threads = threads;
         let mut times = times;
@@ -188,7 +204,7 @@ fn read_processes(
             if off + 256 > valid_len {
                 break;
             }
-            let p = buf.as_ptr().add(off);
+            let p = base.add(off);
             let next = (p as *const u32).read_unaligned() as usize;
             let private = (p.add(8) as *const i64).read_unaligned().max(0) as u64;
             let user = (p.add(40) as *const i64).read_unaligned();
@@ -218,10 +234,17 @@ fn read_processes(
                 }
             }
             if pid != 0 {
-                let exe = if name_ptr.is_null() {
-                    "System".to_string()
-                } else {
+                let name_addr = name_ptr as usize;
+                let name_bytes = name_len.saturating_mul(2);
+                let name_valid = !name_ptr.is_null()
+                    && name_len > 0
+                    && name_addr % 2 == 0
+                    && name_addr >= buf_start
+                    && name_addr.checked_add(name_bytes).is_some_and(|e| e <= buf_end);
+                let exe = if name_valid {
                     String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_len))
+                } else {
+                    "System".to_string()
                 };
                 out.push(Proc {
                     pid,
@@ -310,21 +333,28 @@ impl GpuCounters {
 }
 
 /// Visita instâncias de um contador PDH com `*` em UTF-16 sem alocar `String` temporária.
-pub(super) fn for_each_counter_item(counter: PDH_HCOUNTER, buf: &mut Vec<u8>, mut f: impl FnMut(&[u16], f64)) {
+pub(super) fn for_each_counter_item(counter: PDH_HCOUNTER, buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], f64)) {
     if counter == PDH_HCOUNTER::default() {
         return;
     }
+    const MAX_PDH_BYTES: usize = 32 << 20;
     unsafe {
         let mut size = 0u32;
         let mut count = 0u32;
         let st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
-        if st != PDH_MORE_DATA || size == 0 {
+        if st != PDH_MORE_DATA || size == 0 || (size as usize) > MAX_PDH_BYTES {
             return;
         }
         for _ in 0..2 {
-            if buf.len() < size as usize {
-                buf.resize(size as usize, 0);
+            let need_words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+            if buf.len() < need_words {
+                if need_words * std::mem::size_of::<u64>() > MAX_PDH_BYTES {
+                    return;
+                }
+                buf.resize(need_words, 0);
             }
+            let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+            size = buf_bytes as u32;
             let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
             let st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items));
             if st == PDH_MORE_DATA && size > 0 {
@@ -333,13 +363,26 @@ pub(super) fn for_each_counter_item(counter: PDH_HCOUNTER, buf: &mut Vec<u8>, mu
             if st != 0 {
                 return;
             }
-            for i in 0..count as usize {
+            let valid_bytes = (size as usize).min(buf_bytes);
+            let max_items = valid_bytes / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            let n = (count as usize).min(max_items);
+            let buf_start = buf.as_ptr() as usize;
+            let buf_end = buf_start.saturating_add(valid_bytes);
+            for i in 0..n {
                 let it = items.add(i).read_unaligned();
-                if it.FmtValue.CStatus != 0 || it.szName.is_null() {
+                // PDH_CSTATUS_VALID_DATA (0) e PDH_CSTATUS_NEW_DATA (1) são leituras válidas.
+                if (it.FmtValue.CStatus != 0 && it.FmtValue.CStatus != 1) || it.szName.is_null() {
                     continue;
                 }
-                let wide = it.szName.as_wide();
-                f(wide, it.FmtValue.Anonymous.doubleValue);
+                let ptr = it.szName.0 as *const u16;
+                let addr = ptr as usize;
+                if addr < buf_start || addr >= buf_end || addr % 2 != 0 {
+                    continue;
+                }
+                let max_u16 = (buf_end - addr) / 2;
+                let slice = std::slice::from_raw_parts(ptr, max_u16);
+                let len = slice.iter().position(|&w| w == 0).unwrap_or(max_u16);
+                f(&slice[..len], it.FmtValue.Anonymous.doubleValue);
             }
             return;
         }
@@ -347,7 +390,7 @@ pub(super) fn for_each_counter_item(counter: PDH_HCOUNTER, buf: &mut Vec<u8>, mu
 }
 
 /// Valores de um contador com `*`: (instância, valor).
-pub(super) fn counter_array(counter: PDH_HCOUNTER, buf: &mut Vec<u8>) -> Vec<(String, f64)> {
+pub(super) fn counter_array(counter: PDH_HCOUNTER, buf: &mut Vec<u64>) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     for_each_counter_item(counter, buf, |wide, v| {
         out.push((String::from_utf16_lossy(wide), v));
@@ -356,19 +399,22 @@ pub(super) fn counter_array(counter: PDH_HCOUNTER, buf: &mut Vec<u8>) -> Vec<(St
 }
 
 impl GpuCounters {
-    fn read_into(&self, buf: &mut Vec<u8>, gpu: &mut HashMap<u32, f32>, vram: &mut HashMap<u32, u64>) -> f32 {
+    fn read_into(&self, buf: &mut Vec<u64>, gpu: &mut HashMap<u32, f32>, vram: &mut HashMap<u32, u64>) -> f32 {
         gpu.clear();
         vram.clear();
         unsafe { PdhCollectQueryData(self.query) };
         for_each_counter_item(self.engine, buf, |wide, v| {
             if let Some(pid) = instance_pid_u16(wide) {
-                let vf = if v.is_finite() { v as f32 } else { 0.0 };
+                let vf = if v.is_finite() { (v as f32).max(0.0) } else { 0.0 };
                 *gpu.entry(pid).or_default() += vf;
             }
         });
         for_each_counter_item(self.memory, buf, |wide, v| {
-            if let Some(pid) = instance_pid_u16(wide) {
-                *vram.entry(pid).or_default() += v.max(0.0) as u64;
+            if v.is_finite() && v > 0.0 {
+                if let Some(pid) = instance_pid_u16(wide) {
+                    let e = vram.entry(pid).or_default();
+                    *e = e.saturating_add(v as u64);
+                }
             }
         });
         let mut perf = 0.0;
@@ -397,7 +443,7 @@ impl Drop for GpuCounters {
 pub struct DiskBusy {
     query: PDH_HQUERY,
     idle: PDH_HCOUNTER,
-    buf: Vec<u8>,
+    buf: Vec<u64>,
 }
 
 impl DiskBusy {
@@ -523,8 +569,8 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
     let mut curr_io: HashMap<u32, u64> = HashMap::with_capacity(512);
     let mut trace: Option<Trace> = None;
     let mut trace_tried = false;
-    let mut pbuf = vec![0u8; 1 << 20];
-    let mut cbuf = Vec::new();
+    let mut pbuf = vec![0u64; (1 << 20) / std::mem::size_of::<u64>()];
+    let mut cbuf: Vec<u64> = Vec::new();
     let mut procs: Vec<Proc> = Vec::with_capacity(512);
     let mut pgpu: HashMap<u32, f32> = HashMap::with_capacity(128);
     let mut pvram: HashMap<u32, u64> = HashMap::with_capacity(128);
@@ -533,6 +579,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
     let mut counters: Option<GpuCounters> = None;
     let mut perf_counters: Option<super::perf::Counters> = None;
     let mut standby_probe: Option<super::perf::StandbyProbe> = None;
+    let mut standby_probe_at: Option<Instant> = None;
     let mut last_guard_check = Instant::now();
     let mut last_guard_fire: Option<Instant> = None;
     let mut h_eng: [VecDeque<f32>; super::perf::ENGINES] = Default::default();
@@ -656,16 +703,18 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         }
         let mut pr = perf_counters.as_mut().map(|c| c.read()).unwrap_or_default();
 
-        // Guardião Automático de Standby: verifica suavemente a cada 15 s (cooldown de 60 s).
+        // Guardião Automático de Standby: verifica suavemente a cada 15 s (cooldown de 60 s; 5 min após no-op).
         let guard_cfg = super::perf::ram_guard_config();
         if guard_cfg.guard_on && !perf_on {
-            if standby_probe.is_none() {
+            if standby_probe.is_none() && standby_probe_at.map_or(true, |t| t.elapsed().as_secs() >= 60) {
+                standby_probe_at = Some(Instant::now());
                 standby_probe = super::perf::StandbyProbe::new();
                 // Garante uma janela completa de 15 s entre a amostra inicial e a leitura de Page Reads/sec.
                 last_guard_check = Instant::now();
             }
         } else {
             standby_probe = None;
+            standby_probe_at = None;
         }
         if guard_cfg.guard_on
             && !super::perf::ram_clean_busy()
@@ -679,14 +728,29 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
             };
             if let Some((free_b, standby_b, faults)) = sample {
                 let secs_since = last_guard_fire.map(|t| t.elapsed().as_secs());
-                if super::perf::should_trigger_standby_guard(guard_cfg, free_b >> 20, standby_b >> 20, faults, secs_since) {
-                    let _ = super::perf::run_standby_guard_purge();
+                let min_cd = if super::perf::standby_guard_last_noop() {
+                    300
+                } else {
+                    super::perf::STANDBY_GUARD_COOLDOWN_SECS
+                };
+                let cd_ok = secs_since.is_none_or(|s| s >= min_cd);
+                if cd_ok
+                    && super::perf::should_trigger_standby_guard(
+                        guard_cfg,
+                        free_b >> 20,
+                        standby_b >> 20,
+                        faults,
+                        secs_since,
+                    )
+                    && super::perf::trigger_standby_guard_purge()
+                {
                     last_guard_fire = Some(Instant::now());
                 }
             }
         }
 
-        let mut rows = Vec::with_capacity(if detail { procs.len() } else { 0 });
+        let want_procs = detail || super::procs::manager_active();
+        let mut rows = Vec::with_capacity(if want_procs { procs.len() } else { 0 });
         let mut compressed_ram = 0u64;
         for p in procs.drain(..) {
             if p.exe.eq_ignore_ascii_case("Memory Compression") {
@@ -697,7 +761,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
             curr_time.insert(p.pid, p.time);
             let g = groups_map.entry(p.exe.to_ascii_lowercase()).or_default();
             let mut row = ProcRow { pid: p.pid, cpu: dt / elapsed / logical * 100.0, ram: p.ram, ..Default::default() };
-            if detail {
+            if want_procs {
                 row.exe = p.exe.clone();
             }
             if g.exe.is_empty() {
@@ -744,7 +808,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
                 }
             }
             g.shared += pr.pid_shared.get(&p.pid).copied().unwrap_or(0);
-            if detail {
+            if want_procs {
                 rows.push(row);
             }
         }

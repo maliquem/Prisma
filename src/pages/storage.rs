@@ -812,10 +812,11 @@ struct NetActionOutcome {
     msg: Result<String, String>,
     refreshed_nets: Option<Vec<crate::sys::nets::Net>>,
     refresh_conns: bool,
+    update_dns_note: bool,
 }
 
 struct ConnRefreshOut {
-    entries: Vec<crate::sys::nets::AppNetEntry>,
+    entries: std::sync::Arc<[crate::sys::nets::AppNetEntry]>,
     fw_count: usize,
     qos_count: usize,
 }
@@ -835,8 +836,8 @@ struct NetSt {
     dns_note: Option<(String, bool)>,
     /// Filtro de texto na aba de Conexões, Firewall & QoS.
     query: String,
-    /// Cache de conexões ativas por programa (nunca bloqueia 60 FPS).
-    conns: Vec<crate::sys::nets::AppNetEntry>,
+    /// Cache de conexões ativas por programa (`Arc<[AppNetEntry]>` evita clone profundo a 60 FPS).
+    conns: std::sync::Arc<[crate::sys::nets::AppNetEntry]>,
     fw_count: usize,
     qos_count: usize,
     conn_last: Option<Instant>,
@@ -855,7 +856,7 @@ impl Default for NetSt {
             action: None,
             dns_note: None,
             query: String::new(),
-            conns: Vec::new(),
+            conns: std::sync::Arc::from([]),
             fw_count: 0,
             qos_count: 0,
             conn_last: None,
@@ -869,6 +870,66 @@ thread_local! {
     static NET_ST: RefCell<NetSt> = RefCell::new(NetSt::default());
 }
 
+/// Normaliza uma série em ms ou Mbps para a faixa 0..=100 do `ui.c.sparkline` usando pico dinâmico.
+fn normalize_sparkline(vals: &[f32], floor_peak: f32) -> Vec<f32> {
+    let peak = vals
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(floor_peak.max(1.0), f32::max);
+    vals.iter()
+        .map(|&v| {
+            if v.is_finite() && v > 0.0 {
+                (v / peak * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+fn stable_app_key(e: &crate::sys::nets::AppNetEntry) -> u32 {
+    let key = if !e.exe_path.is_empty() { e.exe_path.as_str() } else { e.exe_name.as_str() };
+    let mut h = 0x811c_9dc5u32;
+    for b in key.bytes() {
+        h ^= b.to_ascii_lowercase() as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Larguras das colunas de um cartão de adaptador em `Redes -> Adaptadores & Ping`.
+fn nets_adapters_cols(row_w: f32) -> (f32, f32, f32) {
+    let tw = (row_w * 0.40).max(190.0);
+    let spark_w = (row_w * 0.22).clamp(136.0, 210.0);
+    let sw = (row_w - 32.0 - tw - 18.0 - spark_w - 14.0).max(120.0);
+    (tw, sw, spark_w)
+}
+
+/// Larguras das colunas da tabela em `Redes -> DNS & Benchmark`.
+fn nets_dns_cols(row_w: f32) -> (f32, f32, f32, f32, f32, f32) {
+    let cw = (row_w - 16.0).max(220.0);
+    let col_rank = 28.0;
+    let col_max = 72.0;
+    let col_rel = 68.0;
+    let col_act = 82.0;
+    let flex = (cw - col_rank - col_max - col_rel - col_act - 40.0).max(120.0);
+    let col_name = (flex * 0.48).max(60.0);
+    let col_bar = (flex - col_name).max(60.0);
+    (col_rank, col_name, col_bar, col_max, col_rel, col_act)
+}
+
+/// Larguras das colunas de cada linha em `Redes -> Conexões, Firewall & QoS`.
+fn nets_conn_cols(row_w: f32) -> (f32, f32, f32, f32, f32) {
+    let fw_w = 114.0;
+    let qos_w = 132.0;
+    let left_avail = (row_w - 24.0 - fw_w - 8.0 - qos_w - 14.0).max(220.0);
+    let rate_w = (left_avail * 0.25).clamp(112.0, 170.0);
+    let sock_w = (left_avail * 0.25).clamp(112.0, 175.0);
+    let name_w = (left_avail - rate_w - sock_w - 20.0).max(120.0);
+    (name_w, sock_w, rate_w, qos_w, fw_w)
+}
+
 fn spawn_conn_refresh(ns: &mut NetSt, force_policy: bool) {
     if ns.conn_job.is_some() {
         return;
@@ -880,7 +941,7 @@ fn spawn_conn_refresh(ns: &mut NetSt, force_policy: bool) {
         .name("net-conns".into())
         .spawn(move || {
             let (fw, qos) = crate::sys::nets::cached_policy_sets(force_policy);
-            let entries = crate::sys::nets::snapshot_active_connections(&fw, &qos);
+            let entries = std::sync::Arc::from(crate::sys::nets::snapshot_active_connections(&fw, &qos));
             let out = ConnRefreshOut {
                 entries,
                 fw_count: fw.len(),
@@ -943,11 +1004,15 @@ fn draw_nets(ui: &mut Ui, app: &mut App, a: Rect) {
                 match out.msg {
                     Ok(ok) => {
                         app.toast.info(&ok);
-                        ns.dns_note = Some((ok, true));
+                        if out.update_dns_note {
+                            ns.dns_note = Some((ok, true));
+                        }
                     }
                     Err(err) => {
                         app.toast.info(&err);
-                        ns.dns_note = Some((err, false));
+                        if out.update_dns_note {
+                            ns.dns_note = Some((err, false));
+                        }
                     }
                 }
                 if out.refresh_conns {
@@ -973,33 +1038,9 @@ fn draw_nets(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     });
 
-    // Monitor ao vivo de Ping/Jitter/Perda/Bufferbloat: roda apenas enquanto a aba "Redes" está aberta.
-    let primary_nic = app
-        .nets
-        .iter()
-        .find(|n| n.up && n.hardware)
-        .or_else(|| app.nets.iter().find(|n| n.up));
-    let gw_v4 = primary_nic.and_then(|n| n.gateway.parse::<std::net::Ipv4Addr>().ok());
-    let (util_pct, active_mbps) = match primary_nic {
-        Some(n) => {
-            let bps = (n.down_rate + n.up_rate) as f32 * 8.0;
-            let pct = if n.speed > 0 { (bps / n.speed as f32 * 100.0).min(100.0) } else { 0.0 };
-            (pct, bps / 1_000_000.0)
-        }
-        None => (0.0, 0.0),
-    };
-    let line_snap = nets::poll_line_monitor(gw_v4, util_pct, active_mbps);
-
     let sub_y = 82.0;
     const SUB_TABS: [&str; 3] = ["Adaptadores & Ping", "DNS & Benchmark", "Conexões, Firewall & QoS"];
-    let mut view = NET_ST.with(|c| {
-        let mut ns = c.borrow_mut();
-        if line_snap.seq != ns.last_line_seq {
-            ns.last_line_seq = line_snap.seq;
-            ui.s.needs_redraw = true;
-        }
-        ns.view
-    });
+    let mut view = NET_ST.with(|c| c.borrow().view);
     if ui.segment("net-sub", x, sub_y, 32.0, &SUB_TABS, &mut view) {
         NET_ST.with(|c| {
             let mut ns = c.borrow_mut();
@@ -1012,7 +1053,32 @@ fn draw_nets(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let content_top = sub_y + 42.0;
     match view {
-        0 => draw_nets_adapters(ui, app, x, content_top, w, a.h, &line_snap),
+        0 => {
+            // Monitor ao vivo de Ping/Jitter/Perda/Bufferbloat: roda apenas na sub-aba "Adaptadores & Ping".
+            let primary_nic = app
+                .nets
+                .iter()
+                .find(|n| n.up && n.hardware)
+                .or_else(|| app.nets.iter().find(|n| n.up));
+            let gw_v4 = primary_nic.and_then(|n| n.gateway.parse::<std::net::Ipv4Addr>().ok());
+            let (util_pct, active_mbps) = match primary_nic {
+                Some(n) => {
+                    let bps = (n.down_rate + n.up_rate) as f32 * 8.0;
+                    let pct = if n.speed > 0 { (bps / n.speed as f32 * 100.0).min(100.0) } else { 0.0 };
+                    (pct, bps / 1_000_000.0)
+                }
+                None => (0.0, 0.0),
+            };
+            let line_snap = nets::poll_line_monitor(gw_v4, util_pct, active_mbps);
+            NET_ST.with(|c| {
+                let mut ns = c.borrow_mut();
+                if line_snap.seq != ns.last_line_seq {
+                    ns.last_line_seq = line_snap.seq;
+                    ui.s.needs_redraw = true;
+                }
+            });
+            draw_nets_adapters(ui, app, x, content_top, w, a.h, &line_snap);
+        }
         1 => draw_nets_dns(ui, app, x, content_top, w, a.h),
         _ => draw_nets_connections(ui, app, x, content_top, w, a.h),
     }
@@ -1033,6 +1099,7 @@ fn draw_nets(ui: &mut Ui, app: &mut App, a: Rect) {
                     msg,
                     refreshed_nets: None,
                     refresh_conns: true,
+                    update_dns_note: false,
                 }
             });
         });
@@ -1065,13 +1132,13 @@ fn draw_nets_adapters(
             };
             (
                 format!("{} · ±{}", fmt_ms(ms), fmt_ms(snap.internet.jitter_ms)),
-                format!("Perda {:.0}% · {}", snap.internet.loss_pct, snap.internet_label),
+                crate::i18n::tr(&format!("Perda {:.0}% · {}", snap.internet.loss_pct, snap.internet_label)).into_owned(),
                 col,
             )
         }
         None => (
-            if snap.internet.samples > 0 { "Sem resposta".to_string() } else { "Medindo…".to_string() },
-            format!("Perda {:.0}% · {}", snap.internet.loss_pct, snap.internet_label),
+            crate::i18n::tr(if snap.internet.samples > 0 { "Sem resposta" } else { "Medindo…" }).into_owned(),
+            crate::i18n::tr(&format!("Perda {:.0}% · {}", snap.internet.loss_pct, snap.internet_label)).into_owned(),
             if snap.internet.samples > 0 { REC } else { MUTED },
         ),
     };
@@ -1126,7 +1193,7 @@ fn draw_nets_adapters(
         None => format!("Internet ({}): aguardando resposta", snap.internet_label),
     };
     if info_w > bw + 80.0 {
-        ui.c.text_fit_raw(
+        ui.c.text_fit(
             rect(ix + bw + 10.0, diag_r.y + 11.0, info_w - bw - 10.0, 22.0),
             &gw_txt,
             12.0,
@@ -1135,14 +1202,15 @@ fn draw_nets_adapters(
             Weight::Regular,
         );
     }
-    ui.c.text_fit_raw(rect(ix, diag_r.y + 38.0, info_w, 18.0), &inet_txt, 12.5, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(ix, diag_r.y + 38.0, info_w, 18.0), &inet_txt, 12.5, TEXT, Align::Left, Weight::Semibold);
     ui.c.text_fit(rect(ix, diag_r.y + 57.0, info_w, 18.0), snap.verdict.detail, 11.5, MUTED, Align::Left, Weight::Regular);
 
     let g = rect(diag_r.right() - 14.0 - spark_w, diag_r.y + 13.0, spark_w, 56.0);
     ui.c.round(g, 6.0, BG);
     ui.c.round_line(g, 6.0, BORDER, 1.0);
     if snap.internet.history.len() >= 2 {
-        ui.c.sparkline(g.inset(3.0), &snap.internet.history, v_col, 1.6);
+        let norm = normalize_sparkline(&snap.internet.history, 50.0);
+        ui.c.sparkline(g.inset(3.0), &norm, v_col, 1.6);
     } else {
         ui.c.text(g, "RTT ao vivo", 11.5, MUTED, Align::Center, Weight::Regular);
     }
@@ -1164,9 +1232,9 @@ fn draw_nets_adapters(
         }
 
         let tx = r.x + 16.0;
-        let tw = (r.w * 0.40).max(190.0);
+        let (tw, sw, spark_w) = nets_adapters_cols(r.w);
         let med_col = if !n.hardware { VIOLET } else if n.medium == "Wi-Fi" { ACCENT } else { OK };
-        let med_w = (measure_raw(n.medium, 11.5, Weight::Semibold) + 18.0).max(38.0);
+        let med_w = (measure(n.medium, 11.5, Weight::Semibold, None).0 + 18.0).max(38.0);
         ui.c.text_fit_raw(
             rect(tx, r.y + 11.0, (tw - med_w - 8.0).max(90.0), 22.0),
             &n.name,
@@ -1175,7 +1243,7 @@ fn draw_nets_adapters(
             Align::Left,
             Weight::Semibold,
         );
-        ui.badge_raw(tx + (tw - med_w).max(96.0), r.y + 12.0, 20.0, n.medium, med_col);
+        ui.badge(tx + (tw - med_w).max(96.0), r.y + 12.0, 20.0, n.medium, med_col);
         ui.c.text_fit_raw(rect(tx, r.y + 35.0, tw, 18.0), &n.desc, 12.0, MUTED, Align::Left, Weight::Regular);
 
         let bw = ui.badge_dot(tx, r.y + 58.0, 22.0, if n.up { "Conectado" } else { "Desconectado" }, if n.up { OK } else { MUTED });
@@ -1203,9 +1271,7 @@ fn draw_nets_adapters(
         };
         ui.c.text_fit_raw(rect(tx, r.y + 88.0, tw, 18.0), &gw_line, 11.5, MUTED, Align::Left, Weight::Regular);
 
-        let spark_w = (r.w * 0.22).clamp(136.0, 210.0);
         let sx = tx + tw + 18.0;
-        let sw = (r.right() - 16.0 - spark_w - 14.0 - sx).max(120.0);
         ui.c.text_fit_raw(
             rect(sx, r.y + 13.0, sw, 20.0),
             &format!("↓ {}   ↑ {}", fmt_rate(n.down_rate), fmt_rate(n.up_rate)),
@@ -1217,24 +1283,24 @@ fn draw_nets_adapters(
         let t = format!("Total: {} ↓ · {} ↑", fmt_mem(n.total_down), fmt_mem(n.total_up));
         ui.c.text_fit_raw(rect(sx, r.y + 37.0, sw, 18.0), &t, 12.0, TEXT2, Align::Left, Weight::Regular);
 
-        let dns_str = if n.dns_servers.is_empty() {
-            "DNS: automático / sem servidor".to_string()
+        if n.dns_servers.is_empty() {
+            ui.c.text_fit(rect(sx, r.y + 62.0, sw, 18.0), "DNS: automático / sem servidor", 12.0, MUTED, Align::Left, Weight::Regular);
         } else {
             let shown: Vec<&str> = n.dns_servers.iter().take(2).map(String::as_str).collect();
             let extra = n.dns_servers.len().saturating_sub(2);
-            if extra > 0 {
+            let dns_str = if extra > 0 {
                 format!("DNS: {} (+{extra})", shown.join(", "))
             } else {
                 format!("DNS: {}", shown.join(", "))
-            }
-        };
-        ui.c.text_fit_raw(rect(sx, r.y + 62.0, sw, 18.0), &dns_str, 12.0, MUTED, Align::Left, Weight::Regular);
+            };
+            ui.c.text_fit_raw(rect(sx, r.y + 62.0, sw, 18.0), &dns_str, 12.0, MUTED, Align::Left, Weight::Regular);
+        }
         if let Some(mac) = n.mac {
             let mac_s = format!("MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
             ui.c.text_fit_raw(rect(sx, r.y + 86.0, sw, 18.0), &mac_s, 11.5, MUTED, Align::Left, Weight::Regular);
         }
 
-        // Sparkline duplo (Download + Upload; sobrepõe série de utilização total).
+        // Sparkline duplo normalizado para 0..=100 (Download + Upload; sem teto artificial em 100 Mbps).
         let g = rect(r.right() - 16.0 - spark_w, r.y + 18.0, spark_w, 84.0);
         ui.c.round(g, 6.0, BG);
         ui.c.round_line(g, 6.0, BORDER, 1.0);
@@ -1242,10 +1308,12 @@ fn draw_nets_adapters(
         let bot_g = rect(g.x + 2.0, top_g.bottom() + 2.0, g.w - 4.0, (g.h - 6.0) / 2.0);
         ui.c.line(g.x + 6.0, top_g.bottom() + 1.0, g.right() - 6.0, top_g.bottom() + 1.0, LINE.alpha(0.6), 1.0);
         if n.down_hist.len() >= 2 {
-            ui.c.sparkline(top_g, &n.down_hist, if n.up { ACCENT } else { MUTED }, 1.5);
+            let norm = normalize_sparkline(&n.down_hist, 10.0);
+            ui.c.sparkline(top_g, &norm, if n.up { ACCENT } else { MUTED }, 1.5);
         }
         if n.up_hist.len() >= 2 {
-            ui.c.sparkline(bot_g, &n.up_hist, if n.up { OK } else { MUTED }, 1.5);
+            let norm = normalize_sparkline(&n.up_hist, 10.0);
+            ui.c.sparkline(bot_g, &norm, if n.up { OK } else { MUTED }, 1.5);
         }
         ui.c.text_raw(rect(top_g.x + 4.0, top_g.y + 1.0, 20.0, 14.0), "↓", 10.5, ACCENT, Align::Left, Weight::Semibold);
         ui.c.text_raw(rect(bot_g.x + 4.0, bot_g.y + 1.0, 20.0, 14.0), "↑", 10.5, OK, Align::Left, Weight::Semibold);
@@ -1323,7 +1391,7 @@ fn draw_nets_dns(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, area_h: f
                 spawn_net_action(&mut ns, move || {
                     let msg = nets::apply_dns_preset(&nic_name, pidx, doh);
                     let refreshed_nets = if msg.is_ok() { Some(nets::list()) } else { None };
-                    NetActionOutcome { msg, refreshed_nets, refresh_conns: false }
+                    NetActionOutcome { msg, refreshed_nets, refresh_conns: false, update_dns_note: true }
                 });
             });
         }
@@ -1336,6 +1404,7 @@ fn draw_nets_dns(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, area_h: f
                 msg: nets::flush_dns_cache(),
                 refreshed_nets: None,
                 refresh_conns: false,
+                update_dns_note: true,
             });
         });
     }
@@ -1355,9 +1424,9 @@ fn draw_nets_dns(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, area_h: f
     if !app.elevated {
         ui.c.text_fit(note_r, "Requer Administrador para aplicar DNS no adaptador.", 12.0, WARN, Align::Right, Weight::Regular);
     } else if let Some((msg, ok)) = &dns_note {
-        ui.c.text_fit_raw(note_r, msg, 12.0, if *ok { OK } else { REC }, Align::Right, Weight::Regular);
+        ui.c.text_fit(note_r, msg, 12.0, if *ok { OK } else { REC }, Align::Right, Weight::Regular);
     } else if let Some(ip) = current_dns_v4 {
-        ui.c.text_fit_raw(note_r, &format!("DNS IPv4 atual: {ip}"), 12.0, MUTED, Align::Right, Weight::Regular);
+        ui.c.text_fit(note_r, &format!("DNS IPv4 atual: {ip}"), 12.0, MUTED, Align::Right, Weight::Regular);
     }
 
     // Tabela ranqueada dos 6 provedores DNS.
@@ -1369,15 +1438,8 @@ fn draw_nets_dns(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, area_h: f
     let row_x = list_r.x + 4.0;
     let row_w = (list_r.w - 8.0).max(240.0);
     let col_x = row_x + 8.0;
-    let cw = (row_w - 16.0).max(220.0);
     let hy = tbl_r.y + 10.0;
-    let col_rank = 28.0;
-    let col_max = 72.0;
-    let col_rel = 68.0;
-    let col_act = 82.0;
-    let flex = (cw - col_rank - col_max - col_rel - col_act - 40.0).max(120.0);
-    let col_name = (flex * 0.48).max(60.0);
-    let col_bar = (flex - col_name).max(60.0);
+    let (col_rank, col_name, col_bar, col_max, col_rel, col_act) = nets_dns_cols(row_w);
     let x_name = col_x + col_rank + 6.0;
     let x_bar = x_name + col_name + 10.0;
     let x_max = x_bar + col_bar + 8.0;
@@ -1450,10 +1512,10 @@ fn draw_nets_dns(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, area_h: f
             Weight::Semibold,
         );
 
-        ui.c.text_fit_raw(rect(x_name, rr.y + 7.0, col_name, 20.0), &row.name, 13.5, TEXT, Align::Left, Weight::Semibold);
+        ui.c.text_fit(rect(x_name, rr.y + 7.0, col_name, 20.0), &row.name, 13.5, TEXT, Align::Left, Weight::Semibold);
         let sub_ip = match row.preset_index.and_then(|idx| DNS_PRESETS.get(idx)) {
             Some(p) if !p.v6_primary.is_empty() => format!("{} · IPv6 + DoH", p.v4_primary),
-            _ => row.ip.clone(),
+            _ => crate::i18n::tr(&row.ip).into_owned(),
         };
         ui.c.text_fit_raw(rect(x_name, rr.y + 28.0, col_name, 16.0), &sub_ip, 11.5, MUTED, Align::Left, Weight::Regular);
 
@@ -1492,7 +1554,7 @@ fn draw_nets_dns(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, area_h: f
                     spawn_net_action(&mut ns, move || {
                         let msg = nets::apply_dns_preset(&nic_name, pidx, doh);
                         let refreshed_nets = if msg.is_ok() { Some(nets::list()) } else { None };
-                        NetActionOutcome { msg, refreshed_nets, refresh_conns: false }
+                        NetActionOutcome { msg, refreshed_nets, refresh_conns: false, update_dns_note: true }
                     });
                 });
             }
@@ -1527,7 +1589,7 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
         }
         (
             ns.query.clone(),
-            ns.conns.clone(),
+            std::sync::Arc::clone(&ns.conns),
             ns.fw_count,
             ns.qos_count,
             ns.conn_job.is_some(),
@@ -1606,9 +1668,13 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
     }
 
     let row_h = 62.0;
-    ui.begin_scroll("net-conns", list_r, filtered.len() as f32 * (row_h + 6.0));
-    for (i, e) in filtered.iter().enumerate() {
-        let rr = rect(list_r.x, list_r.y + i as f32 * (row_h + 6.0), list_r.w, row_h);
+    let step_h = row_h + 6.0;
+    ui.begin_scroll("net-conns", list_r, filtered.len() as f32 * step_h);
+    let first = (ui.scroll_y() / step_h) as usize;
+    let last = first + (list_r.h / step_h) as usize + 2;
+    let (name_w, sock_w, rate_w, qos_w, fw_w) = nets_conn_cols(list_r.w);
+    for (i, e) in filtered.iter().enumerate().take(last).skip(first) {
+        let rr = rect(list_r.x, list_r.y + i as f32 * step_h, list_r.w, row_h);
         if e.fw_blocked {
             ui.c.round(rr, 10.0, REC.alpha(0.07));
             ui.c.round_line(rr, 10.0, REC.alpha(0.36), 1.0);
@@ -1624,15 +1690,8 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
         }
 
         // Botões à direita: QoS Jogo (DSCP 46) e Bloquear/Desbloquear no Firewall.
-        let fw_w = 114.0;
-        let qos_w = 132.0;
         let fw_r = rect(rr.right() - 12.0 - fw_w, rr.y + 15.0, fw_w, 32.0);
         let qos_r = rect(fw_r.x - 8.0 - qos_w, rr.y + 15.0, qos_w, 32.0);
-
-        let left_avail = (qos_r.x - 14.0 - (rr.x + 12.0)).max(220.0);
-        let rate_w = (left_avail * 0.25).clamp(112.0, 170.0);
-        let sock_w = (left_avail * 0.25).clamp(112.0, 175.0);
-        let name_w = (left_avail - rate_w - sock_w - 20.0).max(120.0);
 
         // Ícone + nome + endpoint remoto.
         let icon_r = rect(rr.x + 12.0, rr.y + 17.0, 28.0, 28.0);
@@ -1645,28 +1704,30 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
             app_name(&e.exe_name).to_string()
         };
         ui.c.text_fit_raw(rect(nx, rr.y + 10.0, nw, 20.0), &title_str, 13.5, TEXT, Align::Left, Weight::Semibold);
-        let sub_str = if !e.sample_remote.is_empty() {
-            format!("Remoto: {}", e.sample_remote)
-        } else if e.system_protected {
-            "Processo protegido do sistema".to_string()
-        } else if e.tcp_listen > 0 {
-            "Escutando conexões locais".to_string()
-        } else if e.udp_endpoints > 0 {
-            "Sockets UDP ativos".to_string()
-        } else if e.rx_bps > 0 || e.tx_bps > 0 {
-            "Tráfego recente (ETW)".to_string()
-        } else if e.fw_blocked {
-            "Regra de bloqueio ativa (sem sockets abertos)".to_string()
-        } else if e.qos_active {
-            "Política QoS ativa (sem sockets abertos)".to_string()
+        if !e.sample_remote.is_empty() {
+            ui.c.text_fit(rect(nx, rr.y + 33.0, nw, 18.0), &format!("Remoto: {}", e.sample_remote), 11.5, MUTED, Align::Left, Weight::Regular);
         } else {
-            "Conexão TCP em encerramento / aguardando".to_string()
-        };
-        ui.c.text_fit_raw(rect(nx, rr.y + 33.0, nw, 18.0), &sub_str, 11.5, MUTED, Align::Left, Weight::Regular);
+            let sub_lbl = if e.system_protected {
+                "Processo protegido do sistema"
+            } else if e.tcp_listen > 0 {
+                "Escutando conexões locais"
+            } else if e.udp_endpoints > 0 {
+                "Sockets UDP ativos"
+            } else if e.rx_bps > 0 || e.tx_bps > 0 {
+                "Tráfego recente (ETW)"
+            } else if e.fw_blocked {
+                "Regra de bloqueio ativa (sem sockets abertos)"
+            } else if e.qos_active {
+                "Política QoS ativa (sem sockets abertos)"
+            } else {
+                "Conexão TCP em encerramento / aguardando"
+            };
+            ui.c.text_fit(rect(nx, rr.y + 33.0, nw, 18.0), sub_lbl, 11.5, MUTED, Align::Left, Weight::Regular);
+        }
 
         // Contagem TCP / Escuta / UDP.
         let sx = rr.x + 12.0 + name_w + 10.0;
-        ui.c.text_fit_raw(
+        ui.c.text_fit(
             rect(sx, rr.y + 11.0, sock_w, 18.0),
             &format!("{} TCP ativas", e.tcp_established),
             12.5,
@@ -1674,7 +1735,7 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
             Align::Left,
             Weight::Semibold,
         );
-        ui.c.text_fit_raw(
+        ui.c.text_fit(
             rect(sx, rr.y + 33.0, sock_w, 18.0),
             &format!("{} escuta · {} UDP", e.tcp_listen, e.udp_endpoints),
             11.5,
@@ -1703,9 +1764,10 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
             Weight::Regular,
         );
 
+        let app_key = stable_app_key(e);
         let can_qos = app.elevated && !mutating && !e.system_protected && e.exe_name.to_ascii_lowercase().ends_with(".exe");
         let qos_lbl = if e.qos_active { "QoS DSCP 46 ✓" } else { "QoS Jogo (46)" };
-        if ui.button_tone(&format!("net-qos-{i}"), qos_r, qos_lbl, if e.qos_active { OK } else { ACCENT }, can_qos) {
+        if ui.button_tone(&format!("net-qos-{app_key:08x}"), qos_r, qos_lbl, if e.qos_active { OK } else { ACCENT }, can_qos) {
             let exe = e.exe_name.clone();
             let enable = !e.qos_active;
             app.log(&format!("{} QoS DSCP 46 para {exe}", if enable { "ativou" } else { "removeu" }));
@@ -1719,7 +1781,7 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
                             format!("QoS Jogo removido de {exe}.")
                         }
                     });
-                    NetActionOutcome { msg, refreshed_nets: None, refresh_conns: true }
+                    NetActionOutcome { msg, refreshed_nets: None, refresh_conns: true, update_dns_note: false }
                 });
             });
         }
@@ -1729,7 +1791,7 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
 
         let can_fw = app.elevated && !mutating && !e.system_protected && !e.exe_path.is_empty();
         let fw_lbl = if e.fw_blocked { "Desbloquear" } else { "Bloquear" };
-        if ui.button_tone(&format!("net-fw-{i}"), fw_r, fw_lbl, if e.fw_blocked { OK } else { REC }, can_fw) {
+        if ui.button_tone(&format!("net-fw-{app_key:08x}"), fw_r, fw_lbl, if e.fw_blocked { OK } else { REC }, can_fw) {
             let path = e.exe_path.clone();
             let label = app_name(&e.exe_name).to_string();
             let block = !e.fw_blocked;
@@ -1744,7 +1806,7 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
                             format!("{label} desbloqueado no Firewall do Windows.")
                         }
                     });
-                    NetActionOutcome { msg, refreshed_nets: None, refresh_conns: true }
+                    NetActionOutcome { msg, refreshed_nets: None, refresh_conns: true, update_dns_note: false }
                 });
             });
         }
@@ -1753,4 +1815,67 @@ fn draw_nets_connections(ui: &mut Ui, app: &mut App, x: f32, top: f32, w: f32, a
         }
     }
     ui.end_scroll();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redes_three_view_columns_stay_bounded_across_1100_to_1600px() {
+        // Largura útil = win_w - SIDE_W(216) - margens(56) = 828..1328px.
+        for win_w in [1100.0f32, 1280.0, 1440.0, 1600.0] {
+            let w = win_w - 216.0 - 56.0;
+
+            // View 0: Adaptadores & Ping
+            let (tw, sw, spark_w) = nets_adapters_cols(w);
+            assert!(tw >= 190.0 && sw >= 120.0 && spark_w >= 136.0);
+            assert!(16.0 + tw + 18.0 + sw + 14.0 + spark_w + 16.0 <= w + 0.5, "adapters overflow at win_w={win_w}");
+
+            // View 1: DNS & Benchmark
+            let dns_row_w = (w - 16.0 - 8.0).max(240.0);
+            let (c_rank, c_name, c_bar, c_max, c_rel, c_act) = nets_dns_cols(dns_row_w);
+            assert!(c_name >= 60.0 && c_bar >= 60.0);
+            let dns_total = 8.0 + c_rank + 6.0 + c_name + 10.0 + c_bar + 8.0 + c_max + 8.0 + c_rel + 8.0 + c_act + 8.0;
+            assert!(dns_total <= dns_row_w + 0.5, "dns cols ({dns_total}) overflow {dns_row_w} at win_w={win_w}");
+
+            // View 2: Conexões, Firewall & QoS
+            let (name_w, sock_w, rate_w, qos_w, fw_w) = nets_conn_cols(w);
+            assert!(name_w >= 120.0 && sock_w >= 112.0 && rate_w >= 112.0);
+            let conn_total = 12.0 + name_w + 10.0 + sock_w + 10.0 + rate_w + 14.0 + qos_w + 8.0 + fw_w + 12.0;
+            assert!(conn_total <= w + 0.5, "conn cols ({conn_total}) overflow {w} at win_w={win_w}");
+        }
+    }
+
+    #[test]
+    fn sparkline_normalization_and_storage_helpers() {
+        // RTT com pico > 100 ms (Bufferbloat) escala sem saturar plano em 100%.
+        let rtt = normalize_sparkline(&[12.0, 20.0, 200.0, 50.0], 50.0);
+        assert_eq!(rtt.len(), 4);
+        assert!((rtt[0] - 6.0).abs() < 0.01);
+        assert!((rtt[2] - 100.0).abs() < 0.01);
+        assert!((rtt[3] - 25.0).abs() < 0.01);
+
+        // Velocidade Gigabit > 100 Mbps escala para 0..=100.
+        let mbps = normalize_sparkline(&[0.0, 500.0, 1000.0], 10.0);
+        assert_eq!(mbps, vec![0.0, 50.0, 100.0]);
+
+        // Helpers de volume, tamanho, horas, ms e vereditos de disco.
+        let v_lbl = Volume { letter: 'D', label: "Jogos".into(), total: 0, free: 0 };
+        let v_empty = Volume { letter: 'E', label: String::new(), total: 0, free: 0 };
+        assert_eq!(vol_name(&v_lbl), "D: (Jogos)");
+        assert_eq!(vol_name(&v_empty), "E:");
+        assert_eq!(fmt_size(500_000_000_000), "500 GB");
+        assert!(fmt_size(2_000_000_000_000).ends_with(" TB"));
+        assert_eq!(fmt_hours(120), "120 h");
+        assert!(fmt_hours(24 * 365 * 2).contains("anos"));
+        assert!(fmt_ms(4.5).ends_with(" ms") && fmt_ms(24.6) == "25 ms");
+
+        assert_eq!(outcome(&Job::Scan('D'), 0, 'C').1, OK);
+        assert_eq!(outcome(&Job::Scan('D'), 2, 'C').1, WARN);
+        assert_eq!(outcome(&Job::Repair { letter: 'C', sectors: false }, 0, 'C').1, WARN);
+        assert_eq!(outcome(&Job::Optimize { letter: 'D', ssd: true }, 0, 'C').0, "Otimização (TRIM) concluída.");
+        assert_eq!(outcome(&Job::Optimize { letter: 'D', ssd: false }, 0, 'C').0, "Desfragmentação concluída.");
+        assert_eq!(outcome(&Job::Scan('D'), -1, 'C').1, REC);
+    }
 }

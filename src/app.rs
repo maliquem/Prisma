@@ -1264,6 +1264,7 @@ pub fn shutdown() {
     crate::pages::share::shutdown();
     crate::downloads::shutdown();
     crate::reminders::stop();
+    crate::sys::procs::shutdown();
     with(|a| a.meter.leave(&mut a.cfg));
     with(|a| {
         if a.rec_start.is_some() {
@@ -4148,6 +4149,10 @@ impl App {
 
     fn on_tick(&mut self) {
         self.snap = self.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if (self.page == Page::Monitor && self.main.is_some()) || procs::manager_active() {
+            let win = procs::ui_window_snap();
+            let _ = procs::tick_manager(&self.snap, &win);
+        }
         #[cfg(debug_assertions)]
         self.test_shot_tick();
         crate::sys::cmds::term_tick();

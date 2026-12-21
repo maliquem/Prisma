@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -72,7 +72,7 @@ pub struct Counters {
     free: PDH_HCOUNTER,
     hard_faults: PDH_HCOUNTER,
     pagefile: PDH_HCOUNTER,
-    buf: Vec<u8>,
+    buf: Vec<u64>,
     eng_arena: Vec<u16>,
     eng_entries: Vec<(u64, u32, u32, Option<usize>, f32)>,
     threads_scratch: Vec<((u32, u32), f32)>,
@@ -103,6 +103,13 @@ impl StandbyProbe {
                 free: add(query, w!("\\Memory\\Free & Zero Page List Bytes")),
                 hard_faults: add(query, w!("\\Memory\\Page Reads/sec")),
             };
+            if p.free == PDH_HCOUNTER::default()
+                || p.hard_faults == PDH_HCOUNTER::default()
+                || p.standby.iter().all(|&c| c == PDH_HCOUNTER::default())
+            {
+                PdhCloseQuery(query);
+                return None;
+            }
             PdhCollectQueryData(query);
             Some(p)
         }
@@ -342,7 +349,7 @@ impl Counters {
     }
 
     pub fn read(&mut self) -> Reading {
-        unsafe { PdhCollectQueryData(self.query) };
+        let collect_ok = unsafe { PdhCollectQueryData(self.query) } == 0;
         let mut r = Reading::default();
 
         self.eng_arena.clear();
@@ -353,7 +360,7 @@ impl Counters {
             let Some(key) = luid_engine_key_u16(wide) else { return };
             let kind = engine_kind_u16(key);
             let h = hash_u16(key);
-            let vf = if v.is_finite() { v as f32 } else { 0.0 };
+            let vf = if v.is_finite() { (v as f32).max(0.0) } else { 0.0 };
             if let Some(entry) = eng_entries.iter_mut().find(|e| {
                 e.0 == h && {
                     let s = e.1 as usize;
@@ -383,19 +390,24 @@ impl Counters {
         }
 
         super::monitor::for_each_counter_item(self.pid_shared, &mut self.buf, |wide, v| {
-            if let Some(pid) = super::monitor::instance_pid_u16(wide) {
-                *r.pid_shared.entry(pid).or_default() += v.max(0.0) as u64;
+            if v.is_finite() && v > 0.0 {
+                if let Some(pid) = super::monitor::instance_pid_u16(wide) {
+                    let e = r.pid_shared.entry(pid).or_default();
+                    *e = e.saturating_add(v as u64);
+                }
             }
         });
         super::monitor::for_each_counter_item(self.shared, &mut self.buf, |_wide, v| {
-            r.shared = r.shared.max(v.max(0.0) as u64);
+            if v.is_finite() && v > 0.0 {
+                r.shared = r.shared.max(v as u64);
+            }
         });
 
         self.threads_scratch.clear();
         let threads_scratch = &mut self.threads_scratch;
         super::monitor::for_each_counter_item(self.thread, &mut self.buf, |wide, v| {
             if let Some(k) = thread_of_u16(wide) {
-                let vf = if v.is_finite() { v as f32 } else { 0.0 };
+                let vf = if v.is_finite() { (v as f32).max(0.0) } else { 0.0 };
                 threads_scratch.push((k, vf));
             }
         });
@@ -403,12 +415,20 @@ impl Counters {
         r.thread_perf = self.threads_scratch.iter().map(|t| t.1).collect();
 
         r.modified = value_u64(self.modified);
-        r.standby = self.standby.iter().map(|&c| value_u64(c)).sum();
+        let mut standby = 0u64;
+        let mut any_standby = false;
+        for &c in &self.standby {
+            if let Some(v) = try_value(c) {
+                standby = standby.saturating_add(v.max(0.0) as u64);
+                any_standby = true;
+            }
+        }
+        r.standby = standby;
         let free_opt = try_value(self.free);
         let faults_opt = try_value(self.hard_faults);
         r.free = free_opt.map_or(0, |v| v.max(0.0) as u64);
         r.hard_faults_sec = faults_opt.map_or(0.0, |v| v.max(0.0) as f32);
-        r.ram_lists_ok = free_opt.is_some() && faults_opt.is_some();
+        r.ram_lists_ok = collect_ok && free_opt.is_some() && faults_opt.is_some() && any_standby;
         r.pagefile_pct = value(self.pagefile).clamp(0.0, 100.0) as f32;
         fill_perf_info(&mut r);
         r
@@ -515,9 +535,11 @@ fn parse_smbios_full(t: &[u8]) -> (Ram, RamExtra) {
                     0x1A => "DDR4",
                     0x1D => "LPDDR3",
                     0x1E => "LPDDR4",
+                    0x20 => "HBM",
+                    0x21 => "HBM2",
                     0x22 => "DDR5",
                     0x23 => "LPDDR5",
-                    0x24 => "LPDDR5X",
+                    0x24 => "HBM3",
                     _ => r.kind,
                 };
                 ex.form_factor = match s[0x0E] {
@@ -617,6 +639,7 @@ struct RamCleanState {
 }
 
 static ACTIVE_GAME_PID: AtomicU32 = AtomicU32::new(0);
+static LAST_GUARD_NOOP: AtomicBool = AtomicBool::new(false);
 
 /// Registra o PID do jogo ativo para o otimizador Tier 1 nunca compactá-lo.
 pub fn set_active_game_pid(pid: u32) {
@@ -821,6 +844,20 @@ fn enable_profile_single_process() -> bool {
     }
 }
 
+fn active_audio_pids() -> Vec<u32> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = hr == S_OK || hr == S_FALSE;
+    let pids = {
+        let sessions = crate::sys::audio::sessions();
+        sessions.into_iter().filter(|s| s.active && s.pid > 4).map(|s| s.pid).collect()
+    };
+    if need_uninit {
+        unsafe { CoUninitialize() };
+    }
+    pids
+}
+
 fn clean_background_working_set(game_pid: u32) -> RamCleanReport {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA};
@@ -837,6 +874,7 @@ fn clean_background_working_set(game_pid: u32) -> RamCleanReport {
         pid
     };
     let busy_gpu: Vec<u32> = busy_gpu_pids_store().lock().map(|g| g.clone()).unwrap_or_default();
+    let busy_audio = active_audio_pids();
     let mut trimmed_procs = 0usize;
 
     unsafe {
@@ -852,7 +890,8 @@ fn clean_background_working_set(game_pid: u32) -> RamCleanReport {
                         || pid == self_pid
                         || pid == fg_pid
                         || (game_pid != 0 && pid == game_pid)
-                        || busy_gpu.contains(&pid);
+                        || busy_gpu.contains(&pid)
+                        || busy_audio.contains(&pid);
                     if !skip_pid {
                         let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                         let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
@@ -923,17 +962,14 @@ fn clean_standby(mode: RamCleanMode) -> RamCleanReport {
     let (after_avail, _) = memory_status();
     let standby_after = if standby_ok { query_standby_bytes() } else { None };
     let avail_delta = after_avail.saturating_sub(before_avail);
-    let standby_delta = match (standby_before, standby_after) {
-        (Some(b), Some(a)) => b.saturating_sub(a),
-        _ => 0,
-    };
-    let (before_used, after_used) = match (standby_before, standby_after) {
-        (Some(b), Some(a)) if b > 0 => (b, a),
-        _ => (0, 0),
+    let (freed_bytes, before_used, after_used) = match (standby_before, standby_after) {
+        (Some(b), Some(a)) if b > 0 => (b.saturating_sub(a), b, a),
+        (Some(b), Some(a)) => (b.saturating_sub(a), 0, 0),
+        _ => (avail_delta, 0, 0),
     };
     RamCleanReport {
         mode,
-        freed_bytes: avail_delta.max(standby_delta),
+        freed_bytes,
         trimmed_procs: 0,
         standby_ok,
         needs_admin: false,
@@ -979,18 +1015,44 @@ pub fn poll_ram_clean() -> Option<RamCleanReport> {
     ram_clean_state().lock().ok().and_then(|st| st.last)
 }
 
-/// Execução interna do Guardião Automático de Standby (usa apenas `MemoryPurgeLowPriorityStandbyList`).
-pub(super) fn run_standby_guard_purge() -> RamCleanReport {
-    let rep = clean_standby(RamCleanMode::StandbyLowPriority);
-    if let Ok(mut st) = guard_status_store().lock() {
-        st.needs_admin = rep.needs_admin;
-        if rep.standby_ok {
-            st.last_freed_bytes = rep.freed_bytes;
-            st.last_at_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            st.auto_runs = st.auto_runs.saturating_add(1);
+/// True quando a última tentativa automática liberou < 1 MiB (permite backoff de 5 min em Standby Normal/Core).
+pub(super) fn standby_guard_last_noop() -> bool {
+    LAST_GUARD_NOOP.load(Ordering::Relaxed)
+}
+
+/// Dispara limpeza automática da Standby leve em thread separada, serializada com ações manuais.
+pub(super) fn trigger_standby_guard_purge() -> bool {
+    {
+        let Ok(mut st) = ram_clean_state().lock() else { return false };
+        if st.running {
+            return false;
         }
+        st.running = true;
     }
-    rep
+    let spawned = std::thread::Builder::new().name("ram-guard".into()).spawn(|| {
+        let rep = clean_standby(RamCleanMode::StandbyLowPriority);
+        if let Ok(mut st) = guard_status_store().lock() {
+            st.needs_admin = rep.needs_admin;
+            if rep.standby_ok && rep.freed_bytes >= (1 << 20) {
+                st.last_freed_bytes = rep.freed_bytes;
+                st.last_at_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                st.auto_runs = st.auto_runs.saturating_add(1);
+                LAST_GUARD_NOOP.store(false, Ordering::Relaxed);
+            } else {
+                LAST_GUARD_NOOP.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut st) = ram_clean_state().lock() {
+            st.running = false;
+        }
+    });
+    if spawned.is_err() {
+        if let Ok(mut st) = ram_clean_state().lock() {
+            st.running = false;
+        }
+        return false;
+    }
+    true
 }
 
 /// Nome do processador, como o Windows mostra.
@@ -1104,13 +1166,13 @@ mod tests {
         assert_eq!(r, Ram { kind: "DDR5", speed: 7200, used: 2, slots: 4 });
         assert_eq!(ex, RamExtra { total_mb: 65536, form_factor: "DIMM" });
 
-        // 64 GB LPDDR5X SODIMM (Extended Size = 65536 MiB) + tabela DSP0134 completa (0x5C) com 0x50 sujo (Logical Size).
+        // 64 GB LPDDR5 SODIMM (Extended Size = 65536 MiB) + tabela DSP0134 completa (0x5C) com 0x50 sujo (Logical Size).
         let mut lp64 = vec![0u8; 0x5C];
         lp64[0] = 17;
         lp64[1] = 0x5C;
         lp64[0x0C..0x0E].copy_from_slice(&0x7FFFu16.to_le_bytes());
         lp64[0x0E] = 0x0D; // SODIMM
-        lp64[0x12] = 0x24; // LPDDR5X
+        lp64[0x12] = 0x23; // LPDDR5 (DSP0134)
         lp64[0x15..0x17].copy_from_slice(&0xFFFFu16.to_le_bytes());
         lp64[0x1C..0x20].copy_from_slice(&65536u32.to_le_bytes());
         lp64[0x20..0x22].copy_from_slice(&0xFFFFu16.to_le_bytes());
@@ -1122,8 +1184,16 @@ mod tests {
         t2.extend_from_slice(b"M0\0\0");
         t2.extend_from_slice(&[127, 4, 0, 0, 0, 0]);
         let (r2, ex2) = parse_smbios_full(&t2);
-        assert_eq!(r2, Ram { kind: "LPDDR5X", speed: 8533, used: 1, slots: 1 });
+        assert_eq!(r2, Ram { kind: "LPDDR5", speed: 8533, used: 1, slots: 1 });
         assert_eq!(ex2, RamExtra { total_mb: 65536, form_factor: "SODIMM" });
+
+        // 0x24 = HBM3 conforme DMTF DSP0134 Table 77.
+        lp64[0x12] = 0x24;
+        let mut t_hbm = Vec::new();
+        t_hbm.extend_from_slice(&lp64);
+        t_hbm.extend_from_slice(b"M0\0\0");
+        t_hbm.extend_from_slice(&[127, 4, 0, 0, 0, 0]);
+        assert_eq!(parse_smbios(&t_hbm).kind, "HBM3");
 
         // Fallback para Extended Max Speed em 0x54 quando Configured Speed é 0 (ignorando 0x50).
         lp64[0x20..0x22].copy_from_slice(&0u16.to_le_bytes());

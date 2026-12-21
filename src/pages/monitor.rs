@@ -41,7 +41,7 @@ impl RowBadge {
     }
 }
 
-/// Uma linha da lista, seja o programa inteiro ou um processo só.
+/// Uma linha da lista, seja o programa inteiro ou um processo só (campos de exibição pré-formatados a 1 Hz).
 struct Row {
     exe: String,
     pids: Vec<u32>,
@@ -53,6 +53,12 @@ struct Row {
     net: u64,
     cat: usize,
     badge: RowBadge,
+    display_name: String,
+    path: Option<String>,
+    pid_text: String,
+    vals: [String; 6],
+    hit_key: String,
+    ctx_key: String,
 }
 
 /// Grupos da ordem por nome em Programas, como no Gerenciador de Tarefas.
@@ -64,7 +70,7 @@ enum Item {
     Proc(Row),
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SnapFingerprint {
     procs_len: usize,
     groups_len: usize,
@@ -79,6 +85,8 @@ struct SnapFingerprint {
     threads_hash: u64,
     win_gen: u64,
     mgr_gen: u64,
+    net_ok: bool,
+    lang: u8,
 }
 
 impl SnapFingerprint {
@@ -103,6 +111,8 @@ impl SnapFingerprint {
             threads_hash: th,
             win_gen,
             mgr_gen,
+            net_ok: s.net_ok,
+            lang: crate::i18n::lang(),
         }
     }
 }
@@ -270,6 +280,12 @@ fn ensure_rows(
                     net: p.net,
                     cat,
                     badge,
+                    display_name: String::new(),
+                    path: None,
+                    pid_text: String::new(),
+                    vals: Default::default(),
+                    hit_key: String::new(),
+                    ctx_key: String::new(),
                 }
             })
             .collect()
@@ -290,6 +306,12 @@ fn ensure_rows(
                     net: g.net,
                     cat,
                     badge,
+                    display_name: String::new(),
+                    path: None,
+                    pid_text: String::new(),
+                    vals: Default::default(),
+                    hit_key: String::new(),
+                    ctx_key: String::new(),
                 }
             })
             .collect()
@@ -325,6 +347,37 @@ fn ensure_rows(
         NAME if details => rows.sort_by_cached_key(|r| r.exe.to_lowercase()),
         NAME => rows.sort_by_cached_key(|r| app.name_of(&r.exe, r.pids.first().copied().unwrap_or(0)).to_lowercase()),
         _ => rows.sort_by(|a, b| b.cpu.total_cmp(&a.cpu)),
+    }
+
+    // Pré-formata strings de exibição uma única vez (1 Hz) para evitar ~250 alocações/frame no laço de desenho.
+    for r in &mut rows {
+        let pid = r.pids.first().copied().unwrap_or(0);
+        r.path = app.path_of(&r.exe, pid);
+        r.display_name = if details {
+            r.exe.clone()
+        } else {
+            let base = app.name_of(&r.exe, pid);
+            if r.pids.len() > 1 {
+                format!("{base} ({})", r.pids.len())
+            } else {
+                base
+            }
+        };
+        r.pid_text = if r.pids.len() == 1 { pid.to_string() } else { "—".to_string() };
+        r.vals = [
+            fmt_pct(r.cpu),
+            fmt_mem(r.ram),
+            fmt_pct(r.gpu.min(100.0)),
+            fmt_mem(r.vram),
+            fmt_rate(r.disk),
+            if s.net_ok { fmt_rate(r.net) } else { "—".to_string() },
+        ];
+        r.ctx_key = format!("mon-ctx-{}-{pid}", r.exe);
+        r.hit_key = if details {
+            format!("row{pid}")
+        } else {
+            format!("row{}", r.exe)
+        };
     }
 
     let by_name = app.sort == NAME;
@@ -467,8 +520,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut nav_to: Option<(Page, Option<u8>)> = None;
     let mut do_restart_explorer = false;
 
-    let win = procs::ui_window_snap();
-    let mut mgr = procs::tick_manager(&s, &win);
+    // Leitura 100% cacheada na thread de pintura (EnumWindows/ProBalance/I/O rodam em `App::on_tick`).
+    let win = procs::cached_ui_window_snap();
+    let mut mgr = procs::cached_manager_state();
     let mut fp = SnapFingerprint::from_state(&s, win.generation, mgr.generation);
     ensure_sparks(&s, fp);
 
@@ -575,20 +629,23 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     let details = app.mon_tab == 1;
 
-    let target: Option<(String, Vec<u32>)> = if details {
+    let sel_detail = if details {
         app.sel_pid
             .and_then(|pid| s.procs.iter().find(|p| p.pid == pid))
-            .map(|p| (p.exe.clone(), vec![p.pid]))
+            .map(|p| (p.exe.clone(), vec![p.pid], p.cpu, p.ram, p.gpu, p.vram, p.disk, p.net))
     } else {
         app.selected
             .as_ref()
             .and_then(|e| s.groups.iter().find(|g| &g.exe == e))
-            .map(|g| (g.exe.clone(), g.pids.clone()))
+            .map(|g| (g.exe.clone(), g.pids.clone(), g.cpu, g.ram, g.gpu, g.vram, g.disk, g.net))
     };
-    let can_end = target.as_ref().is_some_and(|t| !crate::optimizer::is_system(&t.0));
+    let self_pid = std::process::id();
+    let can_end = sel_detail
+        .as_ref()
+        .is_some_and(|d| !crate::optimizer::is_system(&d.0) && !d.1.contains(&self_pid));
     let end_w = (measure("Finalizar tarefa", 13.5, Weight::Semibold, None).0 + 26.0).clamp(124.0, 152.0);
     if ui.button_tone("end-task", rect(t.right() - 12.0 - end_w, t.y + 10.0, end_w, 32.0), "Finalizar tarefa", REC, can_end) {
-        app.mon_target = target.clone();
+        app.mon_target = sel_detail.as_ref().map(|d| (d.0.clone(), d.1.clone()));
         ask_end(ui, app);
     }
 
@@ -636,11 +693,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     };
     let pb_w = Ui::pill_chip_raw_w(&pb_lbl).min((t.w * 0.34).max(96.0));
     let pb_r = rect(t.right() - 12.0 - pb_w, chip_y, pb_w, 24.0);
+    let mut filter_changed = false;
     if ui.pill_chip_raw("mon-probalance", pb_r, &pb_lbl, mgr.probalance_on, pb_col) {
         let _ = procs::toggle_probalance(&s, &win);
-        mgr = procs::tick_manager(&s, &win);
+        mgr = procs::cached_manager_state();
         fp = SnapFingerprint::from_state(&s, win.generation, mgr.generation);
         invalidate_rows_cache();
+        filter_changed = true;
         ui.s.needs_redraw = true;
     }
     ui.tip(
@@ -650,7 +709,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let mut chip_x = t.x + 12.0;
     let chip_max = pb_r.x - 8.0;
-    let mut filter_changed = false;
     // Chip ativo de "Mostrando <exe> ×" vem primeiro para nunca sumir em larguras compactas (1100px).
     if let Some(f) = app.mon_filter.clone() {
         let lbl = format!("{} {} ×", crate::i18n::tr("Mostrando"), app_name(&f));
@@ -780,8 +838,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 ui.c.round(r, 7.0, CARD2.alpha(0.55));
             }
 
-            let path = app.path_of(&p.exe, pid);
-            if let Some(p_str) = &path {
+            if let Some(p_str) = &p.path {
                 ui.file_icon(p_str, &p.exe, rect(r.x + 8.0, r.y + 8.0, 18.0, 18.0));
             } else {
                 ui.c.round(rect(r.x + 8.0, r.y + 8.0, 18.0, 18.0), 5.0, LINE);
@@ -794,18 +851,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 ui.c.round_line(ctx_r, 5.0, if ctx_hov { BORDER2 } else { LINE }, 1.0);
             }
             ui.c.text_raw(ctx_r, "⋯", 13.0, if ctx_hov { TEXT } else { MUTED }, Align::Center, Weight::Semibold);
-            let ctx_hit = ui.hit(&format!("mon-ctx-{}-{pid}", p.exe), ctx_r);
+            let ctx_hit = ui.hit(&p.ctx_key, ctx_r);
 
-            let name = if details {
-                p.exe.clone()
-            } else {
-                let base = app.name_of(&p.exe, pid);
-                if p.pids.len() > 1 {
-                    format!("{base} ({})", p.pids.len())
-                } else {
-                    base
-                }
-            };
             let name_x = r.x + 34.0;
             let mut nw = (pid_x - name_x - 6.0).max(40.0);
             if let Some((b_lbl, b_col)) = p.badge.label_color() {
@@ -821,25 +868,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             }
             ui.c.text_fit_raw(
                 rect(name_x, r.y, nw, r.h),
-                &name,
+                &p.display_name,
                 13.5,
                 TEXT,
                 Align::Left,
                 if sel { Weight::Semibold } else { Weight::Regular },
             );
 
-            let pid_text = if p.pids.len() == 1 { pid.to_string() } else { "—".to_string() };
-            ui.c.text_fit_raw(rect(pid_x, r.y, pid_w, r.h), &pid_text, 12.5, MUTED, Align::Right, Weight::Regular);
+            ui.c.text_fit_raw(rect(pid_x, r.y, pid_w, r.h), &p.pid_text, 12.5, MUTED, Align::Right, Weight::Regular);
 
-            let net = if s.net_ok { fmt_rate(p.net) } else { "—".to_string() };
-            let vals = [
-                fmt_pct(p.cpu),
-                fmt_mem(p.ram),
-                fmt_pct(p.gpu.min(100.0)),
-                fmt_mem(p.vram),
-                fmt_rate(p.disk),
-                net,
-            ];
             let ram_pct = (p.ram as f32 / s.ram_total.max(1) as f32 * 100.0).clamp(0.0, 100.0);
             let bar_pcts: [Option<f32>; 6] = [
                 Some(p.cpu.clamp(0.0, 100.0)),
@@ -850,7 +887,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 None,
             ];
             let mut vx = num_x;
-            for (j, v) in vals.iter().enumerate() {
+            for (j, v) in p.vals.iter().enumerate() {
                 let col_w = cols[j].1;
                 ui.c.text_fit_raw(rect(vx, r.y, col_w, r.h - 4.0), v, 12.5, TEXT, Align::Right, Weight::Regular);
                 if let Some(pct) = bar_pcts[j] {
@@ -868,15 +905,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             if ctx_hit {
                 app.selected = Some(p.exe.clone());
                 app.sel_pid = Some(pid);
-                open_menu = Some((p.exe.clone(), p.pids.clone(), path.is_some()));
-            } else if ui.hit(&format!("row{}", if details { pid.to_string() } else { p.exe.clone() }), row_hit_r) {
+                open_menu = Some((p.exe.clone(), p.pids.clone(), p.path.is_some()));
+            } else if ui.hit(&p.hit_key, row_hit_r) {
                 app.selected = Some(p.exe.clone());
                 app.sel_pid = Some(pid);
             }
             if ui.right_hit(r) {
                 app.selected = Some(p.exe.clone());
                 app.sel_pid = Some(pid);
-                open_menu = Some((p.exe.clone(), p.pids.clone(), path.is_some()));
+                open_menu = Some((p.exe.clone(), p.pids.clone(), p.path.is_some()));
             }
         }
     });
@@ -1036,16 +1073,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     // Painel lateral direito: Núcleos (topologia física P/E/CCD) + Detalhe do processo selecionado
-    let sel_detail = if details {
-        app.sel_pid
-            .and_then(|pid| s.procs.iter().find(|p| p.pid == pid))
-            .map(|p| (p.exe.clone(), vec![p.pid], p.cpu, p.ram, p.gpu, p.vram, p.disk, p.net))
-    } else {
-        app.selected
-            .as_ref()
-            .and_then(|e| s.groups.iter().find(|g| &g.exe == e))
-            .map(|g| (g.exe.clone(), g.pids.clone(), g.cpu, g.ram, g.gpu, g.vram, g.disk, g.net))
-    };
     let show_det = sel_detail.is_some() && bh >= 430.0;
     let cores_h = if show_det { (bh * 0.40).clamp(186.0, 236.0) } else { bh };
     let c = rect(t.right() + 12.0, by, side_w, cores_h);
@@ -1264,9 +1291,9 @@ fn draw_cores_card(ui: &Ui, c: Rect, s: &crate::sys::monitor::Snapshot) {
             }
 
             let loads = core.loads_slice();
-            if loads.len() == 1 {
-                // Núcleo sem SMT (ex.: E-core): barra única ocupando toda a coluna.
-                let v = loads[0];
+            if loads.len() == 1 || col < 4.0 {
+                // Núcleo sem SMT (ex.: E-core) ou CPUs com >32 núcleos onde sub-barras gêmeas sobreporiam.
+                let v = if loads.len() == 1 { loads[0] } else { core.peak };
                 let track = rect(cx, by2, col, bar_h);
                 let rim = if core.tag == "E" { OK.alpha(0.32) } else { BORDER };
                 ui.c.round(track, 2.5, BG);

@@ -2,10 +2,11 @@
 //! benchmark paralelo DNS RFC 1035, conexões TCP/UDP por programa, Firewall COM e QoS DSCP 46.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR,
     RPC_E_CHANGED_MODE, S_FALSE, S_OK, VARIANT_TRUE,
 };
+use windows::Win32::Globalization::{GetOEMCP, MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::*;
 use windows::Win32::NetworkManagement::WindowsFirewall::*;
@@ -372,7 +374,6 @@ pub fn compute_probe_stats(samples: &[Option<f32>]) -> ProbeStats {
             }
             _ => {
                 lost += 1;
-                history.push(0.0);
             }
         }
     }
@@ -458,15 +459,14 @@ impl Drop for IcmpHandle {
 #[repr(C, align(8))]
 struct IcmpReplyBuf([u8; 256]);
 
-fn icmp_ping_v4(ip: Ipv4Addr, timeout_ms: u32) -> Option<f32> {
-    let h = IcmpHandle(unsafe { IcmpCreateFile() }.ok()?);
+fn icmp_ping_v4_with(h: HANDLE, ip: Ipv4Addr, timeout_ms: u32) -> Option<f32> {
     let dest = u32::from_ne_bytes(ip.octets());
     let payload = b"PRISMA_PING_PROBE_08";
     let mut reply = IcmpReplyBuf([0u8; 256]);
     let t0 = Instant::now();
     let count = unsafe {
         IcmpSendEcho(
-            h.0,
+            h,
             dest,
             payload.as_ptr() as *const _,
             payload.len() as u16,
@@ -488,6 +488,11 @@ fn icmp_ping_v4(ip: Ipv4Addr, timeout_ms: u32) -> Option<f32> {
     } else {
         Some(rep.RoundTripTime as f32)
     }
+}
+
+fn icmp_ping_v4(ip: Ipv4Addr, timeout_ms: u32) -> Option<f32> {
+    let h = IcmpHandle(unsafe { IcmpCreateFile() }.ok()?);
+    icmp_ping_v4_with(h.0, ip, timeout_ms)
 }
 
 fn tcp_443_probe(ip: Ipv4Addr, timeout_ms: u32) -> Option<f32> {
@@ -521,11 +526,17 @@ impl InternetTarget {
         }
     }
 
-    fn probe(self) -> Option<f32> {
+    fn probe(self, icmp: Option<HANDLE>) -> Option<f32> {
         match self {
-            InternetTarget::IcmpCf => icmp_ping_v4(Ipv4Addr::new(1, 1, 1, 1), 700),
-            InternetTarget::IcmpGoogle => icmp_ping_v4(Ipv4Addr::new(8, 8, 8, 8), 700),
-            InternetTarget::TcpCf443 => tcp_443_probe(Ipv4Addr::new(1, 1, 1, 1), 700),
+            InternetTarget::IcmpCf => match icmp {
+                Some(h) => icmp_ping_v4_with(h, Ipv4Addr::new(1, 1, 1, 1), 650),
+                None => icmp_ping_v4(Ipv4Addr::new(1, 1, 1, 1), 650),
+            },
+            InternetTarget::IcmpGoogle => match icmp {
+                Some(h) => icmp_ping_v4_with(h, Ipv4Addr::new(8, 8, 8, 8), 650),
+                None => icmp_ping_v4(Ipv4Addr::new(8, 8, 8, 8), 650),
+            },
+            InternetTarget::TcpCf443 => tcp_443_probe(Ipv4Addr::new(1, 1, 1, 1), 650),
         }
     }
 }
@@ -586,6 +597,9 @@ fn line_monitor_loop() {
     let mut last_gw: Option<Ipv4Addr> = None;
     let mut target = InternetTarget::IcmpCf;
     let mut consec_fail = 0u8;
+    // Handle ICMP persistente reutilizado em todo o ciclo (zero churn de 120 handles/min e zero thread spawn a 1 Hz).
+    let icmp_handle = unsafe { IcmpCreateFile() }.ok().map(IcmpHandle);
+    let icmp_raw = icmp_handle.as_ref().map(|h| h.0);
 
     loop {
         let cycle_start = Instant::now();
@@ -604,29 +618,41 @@ fn line_monitor_loop() {
             last_gw = gw_target;
         }
 
-        // Sondagem paralela de gateway local e endpoint externo fixado (sem mascarar perda de pacotes
-        // nem misturar RTTs de alvos diferentes; só troca de transporte/alvo após 3 timeouts seguidos).
-        let gw_handle = gw_target.map(|ip| std::thread::spawn(move || icmp_ping_v4(ip, 500)));
-        let mut inet_rtt = target.probe();
+        // Gateway local tem RTT típico < 3 ms; timeout curto de 250 ms mantém o ciclo sob 1 s sem spawn de thread.
+        let gw_rtt = gw_target.and_then(|ip| match icmp_raw {
+            Some(h) => icmp_ping_v4_with(h, ip, 250),
+            None => icmp_ping_v4(ip, 250),
+        });
+        let mut inet_rtt = target.probe(icmp_raw);
         if inet_rtt.is_some() {
             consec_fail = 0;
         } else {
             consec_fail = consec_fail.saturating_add(1);
+            // Após 3 falhas seguidas, rotaciona 1 alvo por ciclo (evita travar 2,1 s offline e honra idle-stop).
             if consec_fail >= 3 {
-                let mut cand = target.next();
-                while cand != target {
-                    if let Some(rtt) = cand.probe() {
-                        target = cand;
-                        consec_fail = 0;
-                        inet_hist.clear();
-                        inet_rtt = Some(rtt);
-                        break;
+                let still_polled = LINE_MONITOR
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|st| st.last_poll.elapsed() <= Duration::from_secs(3));
+                if !still_polled {
+                    if let Some(st) = LINE_MONITOR.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        st.running = false;
                     }
-                    cand = cand.next();
+                    return;
+                }
+                let next_target = target.next();
+                if let Some(rtt) = next_target.probe(icmp_raw) {
+                    target = next_target;
+                    consec_fail = 0;
+                    inet_hist.clear();
+                    inet_rtt = Some(rtt);
+                } else {
+                    target = next_target;
+                    consec_fail = 1;
                 }
             }
         }
-        let gw_rtt = gw_handle.and_then(|h| h.join().ok()).flatten();
 
         if gw_target.is_some() {
             if gw_hist.len() == 60 {
@@ -867,7 +893,7 @@ fn probe_dns_server(ip: Ipv4Addr, base_txid: u16) -> (Option<f32>, Option<f32>, 
         return (None, None, 0);
     }
     let mut rtts = Vec::with_capacity(BENCH_DOMAINS.len());
-    let mut rx = [0u8; 512];
+    let mut rx = [0u8; 2048];
     for (i, domain) in BENCH_DOMAINS.iter().enumerate() {
         let txid = base_txid.wrapping_add((i as u16).wrapping_mul(257));
         let Ok(pkt) = encode_dns_query(txid, domain) else { continue };
@@ -887,15 +913,16 @@ fn probe_dns_server(ip: Ipv4Addr, base_txid: u16) -> (Option<f32>, Option<f32>, 
             match sock.recv(&mut rx) {
                 Ok(n) => {
                     let ms = (t0.elapsed().as_secs_f64() * 1000.0) as f32;
-                    if n >= 2 && u16::from_be_bytes([rx[0], rx[1]]) != txid {
-                        // Descarta pacote atrasado de consulta anterior com TXID antigo.
+                    if n < 2 || u16::from_be_bytes([rx[0], rx[1]]) != txid {
+                        // Descarta pacote curto/atrasado de consulta anterior com TXID antigo.
                         continue;
                     }
-                    if validate_dns_response(&rx[..n], txid).is_ok() {
+                    if matches!(validate_dns_response(&rx[..n], txid), Ok(an) if an > 0) {
                         rtts.push(ms.max(0.1));
                     }
                     break;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
@@ -971,26 +998,84 @@ pub fn start_dns_benchmark(current_dns_v4: Option<Ipv4Addr>) -> Arc<Mutex<DnsBen
     state
 }
 
-fn run_hidden_tool(exe: &str, args: &[&str]) -> (bool, String) {
-    let out = Command::new(crate::sys::system_tool(exe))
-        .args(args)
-        .creation_flags(0x0800_0000)
-        .output();
-    match out {
-        Ok(o) => {
-            let ok = o.status.success();
-            let txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let msg = if !txt.is_empty() { txt } else { err };
-            (ok, msg)
-        }
-        Err(e) => (false, e.to_string()),
+fn decode_tool_output(b: &[u8]) -> String {
+    if b.is_empty() {
+        return String::new();
     }
+    if let Ok(s) = std::str::from_utf8(b) {
+        return s.trim().to_string();
+    }
+    unsafe {
+        let cp = GetOEMCP();
+        let n = MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, None);
+        if n <= 0 {
+            return String::from_utf8_lossy(b).trim().to_string();
+        }
+        let mut w = vec![0u16; n as usize];
+        let written = MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, Some(&mut w));
+        w.truncate(written.max(0) as usize);
+        String::from_utf16_lossy(&w).trim().to_string()
+    }
+}
+
+fn run_hidden_tool(exe: &str, args: &[&str]) -> (bool, String) {
+    let Ok(mut child) = Command::new(crate::sys::system_tool(exe))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()
+    else {
+        return (false, format!("Falha ao iniciar {exe}."));
+    };
+
+    let out_h = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = s.read_to_end(&mut b);
+            b
+        })
+    });
+    let err_h = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = s.read_to_end(&mut b);
+            b
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let out_b = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err_b = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let Some(st) = status else {
+        return (false, format!("Tempo esgotado ao executar {exe}."));
+    };
+    let txt = decode_tool_output(&out_b);
+    let err = decode_tool_output(&err_b);
+    let msg = if !txt.is_empty() { txt } else { err };
+    (st.success(), msg)
 }
 
 /// Configura IPv6 (melhor esforço) e DoH nativo do Windows 11 (melhor esforço) via `netsh`.
 /// Compartilhado por `Redes -> DNS & Benchmark` e `Ferramentas -> Trocar DNS`.
-pub fn apply_dns_ipv6_and_doh(adapter_name: &str, preset: &DnsPreset, enable_doh: bool, log: &mut Vec<String>) {
+/// Retorna `(ipv6_ok, doh_ok)`.
+pub fn apply_dns_ipv6_and_doh(adapter_name: &str, preset: &DnsPreset, enable_doh: bool, log: &mut Vec<String>) -> (bool, bool) {
     let iface = format!("name={adapter_name}");
     if preset.v4_primary.is_empty() {
         let (ok6, msg6) = run_hidden_tool("netsh", &["interface", "ipv6", "set", "dnsservers", &iface, "source=dhcp"]);
@@ -999,15 +1084,17 @@ pub fn apply_dns_ipv6_and_doh(adapter_name: &str, preset: &DnsPreset, enable_doh
         } else if !msg6.is_empty() {
             log.push(format!("  IPv6 opcional não alterado: {msg6}"));
         }
-        return;
+        return (ok6, false);
     }
 
+    let mut v6_ok = false;
     if !preset.v6_primary.is_empty() {
         let (ok6a, msg6a) = run_hidden_tool(
             "netsh",
             &["interface", "ipv6", "set", "dnsservers", &iface, "static", preset.v6_primary, "primary"],
         );
         if ok6a {
+            v6_ok = true;
             log.push(format!("  ✓ IPv6 principal: {}", preset.v6_primary));
             if !preset.v6_secondary.is_empty() {
                 let (ok6b, _) = run_hidden_tool(
@@ -1023,9 +1110,9 @@ pub fn apply_dns_ipv6_and_doh(adapter_name: &str, preset: &DnsPreset, enable_doh
         }
     }
 
+    let mut doh_ok = 0usize;
     if enable_doh && !preset.doh.is_empty() {
         let tpl = format!("dohtemplate={}", preset.doh);
-        let mut doh_ok = 0usize;
         for ip in [preset.v4_primary, preset.v4_secondary, preset.v6_primary, preset.v6_secondary] {
             if ip.is_empty() {
                 continue;
@@ -1045,6 +1132,7 @@ pub fn apply_dns_ipv6_and_doh(adapter_name: &str, preset: &DnsPreset, enable_doh
             log.push("  DoH nativo já configurado ou indisponível nesta versão do Windows.".to_string());
         }
     }
+    (v6_ok, doh_ok > 0)
 }
 
 /// Aplica um preset DNS completo (IPv4 + IPv6 + DoH opcional + flush) em um adaptador.
@@ -1068,17 +1156,26 @@ pub fn apply_dns_preset(adapter_name: &str, preset_idx: usize, enable_doh: bool)
             return Err(if msg1.is_empty() { "Falha ao aplicar DNS IPv4 principal (requer Administrador).".to_string() } else { msg1 });
         }
         if !preset.v4_secondary.is_empty() {
-            let _ = run_hidden_tool(
+            let (ok2, msg2) = run_hidden_tool(
                 "netsh",
                 &["interface", "ipv4", "add", "dnsservers", &iface, preset.v4_secondary, "index=2"],
             );
+            if !ok2 {
+                crate::config::log(&format!("dns: secundário IPv4 falhou em {adapter_name}: {msg2}"));
+            }
         }
     }
 
     let mut notes = Vec::new();
-    apply_dns_ipv6_and_doh(adapter_name, preset, enable_doh, &mut notes);
+    let (v6_ok, doh_ok) = apply_dns_ipv6_and_doh(adapter_name, preset, enable_doh, &mut notes);
     let _ = run_hidden_tool("ipconfig", &["/flushdns"]);
-    Ok(format!("DNS {} aplicado em {adapter_name} (IPv4 + IPv6{}).", preset.name, if enable_doh && !preset.doh.is_empty() { " + DoH" } else { "" }))
+    let proto = match (v6_ok, doh_ok) {
+        (true, true) => "IPv4 + IPv6 + DoH",
+        (true, false) => "IPv4 + IPv6",
+        (false, true) => "IPv4 + DoH",
+        (false, false) => "IPv4",
+    };
+    Ok(format!("DNS {} aplicado em {adapter_name} ({proto}).", preset.name))
 }
 
 /// Limpa o cache DNS local (`ipconfig /flushdns`) sem janela de console.
@@ -1206,7 +1303,10 @@ fn enumerate_prisma_fw_rules_in(rules: &INetFwRules) -> Result<Vec<PrismaFirewal
         let mut vars: [VARIANT; 32] = std::array::from_fn(|_| VARIANT::default());
         let mut fetched = 0u32;
         let hr = unsafe { ev.Next(&mut vars, &mut fetched) };
-        if hr.is_err() || fetched == 0 {
+        if hr.is_err() {
+            return Err(format!("Falha ao enumerar regras do Firewall: {hr}"));
+        }
+        if fetched == 0 {
             break;
         }
         let count = (fetched as usize).min(vars.len());
@@ -1242,28 +1342,33 @@ pub fn invalidate_policy_cache() {
 
 /// Lê regras de Firewall + QoS com cache de 20 s para evitar enumeração COM completa a cada 2 s.
 pub fn cached_policy_sets(force_refresh: bool) -> (HashMap<String, String>, HashSet<String>) {
-    if !force_refresh {
+    let prev_fw = {
         let g = POLICY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ts, fw, qos)) = g.as_ref() {
-            if ts.elapsed() < Duration::from_secs(20) {
+            if !force_refresh && ts.elapsed() < Duration::from_secs(20) {
                 return (fw.clone(), qos.clone());
             }
+            Some(fw.clone())
+        } else {
+            None
         }
-    }
-    let fw = list_prisma_firewall_blocked_paths();
+    };
     let qos = list_prisma_qos_apps();
-    *POLICY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fw.clone(), qos.clone()));
-    (fw, qos)
+    match try_list_prisma_firewall_blocked_paths() {
+        Ok(fw) => {
+            *POLICY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fw.clone(), qos.clone()));
+            (fw, qos)
+        }
+        Err(_) => (prev_fw.unwrap_or_default(), qos),
+    }
 }
 
-/// Mapa `caminho_minúsculo -> caminho_original` bloqueado pelo grupo `"Prisma Firewall"`.
-pub fn list_prisma_firewall_blocked_paths() -> HashMap<String, String> {
-    let Ok(_com) = ComGuard::enter() else { return HashMap::new() };
-    let Ok(policy) = (unsafe { CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }) else {
-        return HashMap::new();
-    };
-    let Ok(rules) = (unsafe { policy.Rules() }) else { return HashMap::new() };
-    let Ok(items) = enumerate_prisma_fw_rules_in(&rules) else { return HashMap::new() };
+fn try_list_prisma_firewall_blocked_paths() -> Result<HashMap<String, String>, String> {
+    let _com = ComGuard::enter()?;
+    let policy: INetFwPolicy2 = unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| format!("Falha ao abrir INetFwPolicy2: {e}"))?;
+    let rules = unsafe { policy.Rules() }.map_err(|e| format!("Falha ao ler regras do Firewall: {e}"))?;
+    let items = enumerate_prisma_fw_rules_in(&rules)?;
     let mut out = HashMap::new();
     for r in items {
         if r.enabled && !r.app_path.is_empty() {
@@ -1271,7 +1376,7 @@ pub fn list_prisma_firewall_blocked_paths() -> HashMap<String, String> {
             out.entry(norm.to_ascii_lowercase()).or_insert(norm);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Bloqueia ou desbloqueia um executável no Firewall do Windows (Entrada + Saída) sob `"Prisma Firewall"`.
@@ -1287,11 +1392,17 @@ pub fn set_app_firewall_block(exe_path: &str, app_label: &str, block: bool) -> R
 
     let target_low = norm.to_ascii_lowercase();
     let existing = enumerate_prisma_fw_rules_in(&rules)?;
+    let mut mutated = false;
     for r in existing {
         if r.app_path.replace('/', "\\").to_ascii_lowercase() == target_low && !r.name.is_empty() {
             let bname = BSTR::from(r.name.as_str());
-            unsafe { rules.Remove(&bname) }
-                .map_err(|e| format!("Falha ao remover regra '{}' (requer Administrador): {e}", r.name))?;
+            if let Err(e) = unsafe { rules.Remove(&bname) } {
+                if mutated {
+                    invalidate_policy_cache();
+                }
+                return Err(format!("Falha ao remover regra '{}' (requer Administrador): {e}", r.name));
+            }
+            mutated = true;
         }
     }
 
@@ -1310,24 +1421,38 @@ pub fn set_app_firewall_block(exe_path: &str, app_label: &str, block: bool) -> R
     let app_bstr = BSTR::from(norm.as_str());
     let desc_bstr = BSTR::from("Bloqueio gerenciado pelo Prisma (100% reversível).");
 
+    let mut added_names: Vec<BSTR> = Vec::with_capacity(2);
     for (dir, tag) in [(NET_FW_RULE_DIR_OUT, "OUT"), (NET_FW_RULE_DIR_IN, "IN")] {
-        let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("Falha ao criar INetFwRule: {e}"))?;
         let rname = BSTR::from(format!("Prisma Firewall [{tag}] {clean_label} ({hash:08x})"));
-        unsafe {
-            rule.SetName(&rname).map_err(|e| e.to_string())?;
-            rule.SetDescription(&desc_bstr).map_err(|e| e.to_string())?;
-            rule.SetApplicationName(&app_bstr).map_err(|e| e.to_string())?;
-            rule.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0).map_err(|e| e.to_string())?;
-            rule.SetDirection(dir).map_err(|e| e.to_string())?;
-            rule.SetAction(NET_FW_ACTION_BLOCK).map_err(|e| e.to_string())?;
-            rule.SetProfiles(NET_FW_PROFILE2_ALL.0).map_err(|e| e.to_string())?;
-            rule.SetGrouping(&grp_bstr).map_err(|e| e.to_string())?;
-            rule.SetEnabled(VARIANT_TRUE).map_err(|e| e.to_string())?;
-            rules
-                .Add(&rule)
-                .map_err(|e| format!("Falha ao gravar regra no Firewall (requer Administrador): {e}"))?;
+        let res: Result<(), String> = (|| {
+            let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("Falha ao criar INetFwRule: {e}"))?;
+            unsafe {
+                rule.SetName(&rname).map_err(|e| e.to_string())?;
+                rule.SetDescription(&desc_bstr).map_err(|e| e.to_string())?;
+                rule.SetApplicationName(&app_bstr).map_err(|e| e.to_string())?;
+                rule.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0).map_err(|e| e.to_string())?;
+                rule.SetDirection(dir).map_err(|e| e.to_string())?;
+                rule.SetAction(NET_FW_ACTION_BLOCK).map_err(|e| e.to_string())?;
+                rule.SetProfiles(NET_FW_PROFILE2_ALL.0).map_err(|e| e.to_string())?;
+                rule.SetGrouping(&grp_bstr).map_err(|e| e.to_string())?;
+                rule.SetEnabled(VARIANT_TRUE).map_err(|e| e.to_string())?;
+                rules
+                    .Add(&rule)
+                    .map_err(|e| format!("Falha ao gravar regra no Firewall (requer Administrador): {e}"))?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            for prev in &added_names {
+                let _ = unsafe { rules.Remove(prev) };
+            }
+            if mutated || !added_names.is_empty() {
+                invalidate_policy_cache();
+            }
+            return Err(err);
         }
+        added_names.push(rname);
     }
     invalidate_policy_cache();
     Ok(())
@@ -1346,8 +1471,12 @@ pub fn clear_all_prisma_firewall_rules() -> Result<usize, String> {
             continue;
         }
         let bname = BSTR::from(r.name.as_str());
-        unsafe { rules.Remove(&bname) }
-            .map_err(|e| format!("Falha ao remover '{}' (requer Administrador): {e}", r.name))?;
+        if let Err(e) = unsafe { rules.Remove(&bname) } {
+            if removed > 0 {
+                invalidate_policy_cache();
+            }
+            return Err(format!("Falha ao remover '{}' (requer Administrador): {e}", r.name));
+        }
         removed += 1;
     }
     invalidate_policy_cache();
@@ -1378,6 +1507,18 @@ pub fn list_prisma_qos_apps() -> HashSet<String> {
     out
 }
 
+const PRISMA_NLA_MARKER: &str = "Prisma Created NLA";
+
+fn cleanup_qos_nla_if_empty() {
+    if !list_prisma_qos_apps().is_empty() {
+        return;
+    }
+    if reg::text(Hive::Machine, TCPIP_QOS_KEY, PRISMA_NLA_MARKER).is_some() {
+        let _ = reg::delete(Hive::Machine, TCPIP_QOS_KEY, "Do not use NLA");
+        let _ = reg::delete(Hive::Machine, TCPIP_QOS_KEY, PRISMA_NLA_MARKER);
+    }
+}
+
 /// Ativa ou remove prioridade de pacotes de jogo (`DSCP EF 46`) via Windows Policy QoS.
 pub fn set_app_gaming_qos(exe_name: &str, enable: bool) -> Result<(), String> {
     let clean = validate_qos_target(exe_name)?;
@@ -1385,6 +1526,7 @@ pub fn set_app_gaming_qos(exe_name: &str, enable: bool) -> Result<(), String> {
     let subkey = format!("{QOS_POLICY_KEY}\\{QOS_PREFIX}{low}");
     if !enable {
         if reg::delete_tree(Hive::Machine, &subkey) {
+            cleanup_qos_nla_if_empty();
             invalidate_policy_cache();
             return Ok(());
         }
@@ -1406,10 +1548,18 @@ pub fn set_app_gaming_qos(exe_name: &str, enable: bool) -> Result<(), String> {
     ];
     for (k, v) in pairs {
         if !reg_write_sz(&subkey, k, v) {
+            let _ = reg::delete_tree(Hive::Machine, &subkey);
             return Err("Falha ao gravar política QoS no Registro (requer Administrador).".to_string());
         }
     }
-    let _ = reg_write_sz(TCPIP_QOS_KEY, "Do not use NLA", "1");
+    let had_nla = reg::read(Hive::Machine, TCPIP_QOS_KEY, "Do not use NLA").is_some();
+    if !reg_write_sz(TCPIP_QOS_KEY, "Do not use NLA", "1") {
+        let _ = reg::delete_tree(Hive::Machine, &subkey);
+        return Err("Falha ao gravar política QoS no Registro (requer Administrador).".to_string());
+    }
+    if !had_nla {
+        let _ = reg_write_sz(TCPIP_QOS_KEY, PRISMA_NLA_MARKER, "1");
+    }
     invalidate_policy_cache();
     Ok(())
 }
@@ -1421,11 +1571,15 @@ pub fn clear_all_prisma_qos_policies() -> Result<usize, String> {
         if sub.starts_with(QOS_PREFIX) {
             let full = format!("{QOS_POLICY_KEY}\\{sub}");
             if !reg::delete_tree(Hive::Machine, &full) {
+                if removed > 0 {
+                    invalidate_policy_cache();
+                }
                 return Err(format!("Falha ao remover política QoS '{sub}' (requer Administrador)."));
             }
             removed += 1;
         }
     }
+    cleanup_qos_nla_if_empty();
     invalidate_policy_cache();
     Ok(removed)
 }
@@ -1532,11 +1686,13 @@ fn read_tcp_v4() -> Vec<(u32, u32, String)> {
                 return out;
             }
             unsafe {
-                let hdr = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-                let off = (&hdr.table as *const MIB_TCPROW_OWNER_PID as usize) - (hdr as *const _ as usize);
+                let base = buf.as_ptr() as *const u8;
+                let hdr_ptr = base as *const MIB_TCPTABLE_OWNER_PID;
+                let num_entries = std::ptr::addr_of!((*hdr_ptr).dwNumEntries).read() as usize;
+                let off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
                 let cap = buf_bytes.saturating_sub(off) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
-                let n = (hdr.dwNumEntries as usize).min(cap);
-                let rows = std::slice::from_raw_parts(hdr.table.as_ptr(), n);
+                let n = num_entries.min(cap);
+                let rows = std::slice::from_raw_parts(base.add(off) as *const MIB_TCPROW_OWNER_PID, n);
                 for row in rows {
                     let remote = if row.dwState == MIB_TCP_STATE_ESTAB.0 as u32 {
                         let ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
@@ -1585,11 +1741,13 @@ fn read_tcp_v6() -> Vec<(u32, u32, String)> {
                 return out;
             }
             unsafe {
-                let hdr = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-                let off = (&hdr.table as *const MIB_TCP6ROW_OWNER_PID as usize) - (hdr as *const _ as usize);
+                let base = buf.as_ptr() as *const u8;
+                let hdr_ptr = base as *const MIB_TCP6TABLE_OWNER_PID;
+                let num_entries = std::ptr::addr_of!((*hdr_ptr).dwNumEntries).read() as usize;
+                let off = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
                 let cap = buf_bytes.saturating_sub(off) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-                let n = (hdr.dwNumEntries as usize).min(cap);
-                let rows = std::slice::from_raw_parts(hdr.table.as_ptr(), n);
+                let n = num_entries.min(cap);
+                let rows = std::slice::from_raw_parts(base.add(off) as *const MIB_TCP6ROW_OWNER_PID, n);
                 for row in rows {
                     let remote = if row.dwState == MIB_TCP_STATE_ESTAB.0 as u32 {
                         let ip = Ipv6Addr::from(row.ucRemoteAddr);
@@ -1638,11 +1796,13 @@ fn read_udp_v4() -> Vec<u32> {
                 return out;
             }
             unsafe {
-                let hdr = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-                let off = (&hdr.table as *const MIB_UDPROW_OWNER_PID as usize) - (hdr as *const _ as usize);
+                let base = buf.as_ptr() as *const u8;
+                let hdr_ptr = base as *const MIB_UDPTABLE_OWNER_PID;
+                let num_entries = std::ptr::addr_of!((*hdr_ptr).dwNumEntries).read() as usize;
+                let off = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
                 let cap = buf_bytes.saturating_sub(off) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
-                let n = (hdr.dwNumEntries as usize).min(cap);
-                let rows = std::slice::from_raw_parts(hdr.table.as_ptr(), n);
+                let n = num_entries.min(cap);
+                let rows = std::slice::from_raw_parts(base.add(off) as *const MIB_UDPROW_OWNER_PID, n);
                 out.extend(rows.iter().map(|row| row.dwOwningPid));
             }
             return out;
@@ -1678,11 +1838,13 @@ fn read_udp_v6() -> Vec<u32> {
                 return out;
             }
             unsafe {
-                let hdr = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-                let off = (&hdr.table as *const MIB_UDP6ROW_OWNER_PID as usize) - (hdr as *const _ as usize);
+                let base = buf.as_ptr() as *const u8;
+                let hdr_ptr = base as *const MIB_UDP6TABLE_OWNER_PID;
+                let num_entries = std::ptr::addr_of!((*hdr_ptr).dwNumEntries).read() as usize;
+                let off = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
                 let cap = buf_bytes.saturating_sub(off) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
-                let n = (hdr.dwNumEntries as usize).min(cap);
-                let rows = std::slice::from_raw_parts(hdr.table.as_ptr(), n);
+                let n = num_entries.min(cap);
+                let rows = std::slice::from_raw_parts(base.add(off) as *const MIB_UDP6ROW_OWNER_PID, n);
                 out.extend(rows.iter().map(|row| row.dwOwningPid));
             }
             return out;
@@ -1708,7 +1870,14 @@ pub fn snapshot_active_connections(
     let mut fallback_names = None;
     let mut by_app: HashMap<String, AppNetEntry> = HashMap::new();
 
-    let mut touch = |pid: u32, fallback_names: &mut Option<HashMap<u32, String>>| -> &mut AppNetEntry {
+    fn touch<'a>(
+        by_app: &'a mut HashMap<String, AppNetEntry>,
+        pid: u32,
+        fallback_names: &mut Option<HashMap<u32, String>>,
+        etw_rates: &HashMap<u32, (u64, u64)>,
+        fw_blocked: &HashMap<String, String>,
+        qos_apps: &HashSet<String>,
+    ) -> &'a mut AppNetEntry {
         let (exe_name, exe_path) = resolve_pid_cached(pid, fallback_names);
         let key = if !exe_path.is_empty() {
             exe_path.replace('/', "\\").to_ascii_lowercase()
@@ -1743,10 +1912,10 @@ pub fn snapshot_active_connections(
             }
         }
         e
-    };
+    }
 
     for (pid, state, remote) in read_tcp_v4().into_iter().chain(read_tcp_v6()) {
-        let e = touch(pid, &mut fallback_names);
+        let e = touch(&mut by_app, pid, &mut fallback_names, &etw_rates, fw_blocked, qos_apps);
         if state == MIB_TCP_STATE_ESTAB.0 as u32 {
             e.tcp_established += 1;
             if e.sample_remote.is_empty() && !remote.is_empty() {
@@ -1757,11 +1926,11 @@ pub fn snapshot_active_connections(
         }
     }
     for pid in read_udp_v4().into_iter().chain(read_udp_v6()) {
-        let e = touch(pid, &mut fallback_names);
+        let e = touch(&mut by_app, pid, &mut fallback_names, &etw_rates, fw_blocked, qos_apps);
         e.udp_endpoints += 1;
     }
     for &pid in etw_rates.keys() {
-        let _ = touch(pid, &mut fallback_names);
+        let _ = touch(&mut by_app, pid, &mut fallback_names, &etw_rates, fw_blocked, qos_apps);
     }
 
     // Garante que apps bloqueados no Firewall ou com QoS ativo continuem visíveis para desbloqueio em 1 clique.

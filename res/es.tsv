@@ -5774,3 +5774,164 @@ Média de escrita	Promedio de escritura
 < 1 mês	< 1 mes
 ~{} meses	~{} meses
 ~{} anos	~{} años
+Travado	No responde
+Contido	Contenido
+Eco	Eco
+Regra	Regla
+Finalizar árvore de processos?	¿Finalizar árbol de procesos?
+{} e todos os processos filhos serão encerrados à força. O que não foi salvo será perdido.	{} y todos los procesos hijos se cerrarán a la fuerza. Lo que no esté guardado se perderá.
+ProBalance	ProBalance
+ProBalance contém processos pesados em segundo plano acima de 65% de CPU, protegendo o app em foco.	ProBalance contiene procesos pesados en segundo plano por encima del 65% de CPU, protegiendo la app en foco.
+Finalizar árvore	Finalizar árbol
+Prioridade...	Prioridad...
+Desativar Modo Eficiência	Desactivar Modo Eficiencia
+Modo Eficiência (EcoQoS)	Modo Eficiencia (EcoQoS)
+Núcleos (CPU Sets)...	Núcleos (CPU Sets)...
+Limpar regra	Borrar regla
+Salvar regra fixa	Guardar regla fija
+núcleos	núcleos
+proc.	proc.
+PID / CPU	PID / CPU
+RAM / GPU	RAM / GPU
+Disco / Rede	Disco / Red
+Protegido pelo sistema	Protegido por el sistema
+Modo Eficiência	Modo Eficiencia
+Modo Eficiência (protegido)	Modo Eficiencia (protegido)
+Núcleos (CPU Sets)	Núcleos (CPU Sets)
+E-cores (eficiência)	E-cores (eficiencia)
+há {}s	hace {}s
+há {}m	hace {}m
+há {}h	hace {}h
+Working Set	Conjunto de trabajo
+Memória comprimida	Memoria comprimida
+Hard Faults/s	Fallos graves/s
+Paginação	Paginación
+Cache do sistema	Caché del sistema
+Pools (pag. / não)	Pools (pag. / no pag.)
+Compactar 2º plano	Compactar 2.º plano
+Reduz o Working Set de apps ociosos em segundo plano (pula o jogo, app em foco, GPU ativa e áudio). Não requer administrador.	Reduce el conjunto de trabajo de apps inactivas en segundo plano (omite juegos, app en foco, GPU activa y audio). No requiere administrador.
+Limpar Standby leve	Limpiar Standby leve
+Limpa apenas a Standby List de baixa prioridade (preserva texturas e dados quentes do jogo).	Limpia solo la lista Standby de baja prioridad (conserva texturas y datos activos del juego).
+Requer executar o Prisma como administrador para limpar a Standby List.	Requiere ejecutar Prisma como administrador para limpiar la lista Standby.
+Limpar Standby total	Limpiar Standby total
+Limpa toda a Standby List do Windows (pode causar leve recarga de arquivos no disco).	Limpia toda la lista Standby de Windows (puede provocar una breve recarga de archivos desde el disco).
+Otimizando RAM...	Optimizando RAM...
+Requer administrador	Requiere administrador
+Falha ao limpar Standby	Error al limpiar Standby
+procs	proc.
+livres	libres
+Admin p/ Standby	Admin p/ Standby
+Pronto · sem travar a tela	Listo · sin bloquear la pantalla
+Guardião automático	Guardián automático
+A cada 15 s limpa a Standby leve se RAM livre cair abaixo do piso, Standby >= 3 GB e Hard Faults < 80/s (pausa de 60 s).	Cada 15 s limpia la Standby leve si la RAM libre cae por debajo del umbral, Standby >= 3 GB y fallos graves < 80/s (pausa de 60 s).
+Requer administrador para atuar	Requiere administrador para actuar
+Último auto:	Último auto:
+Ativo · limpa Standby leve se < piso	Activo · limpia Standby leve si < umbral
+Opcional · atua se livre < piso e Standby >= 3 GB	Opcional · actúa si libre < umbral y Standby >= 3 GB
+Privada	Privada
+Soldada	Soldada
+Adaptadores & Ping	Adaptadores y Ping
+DNS & Benchmark	DNS y Benchmark
+Conexões, Firewall & QoS	Conexiones, Firewall y QoS
+Removidas {} regras de Firewall e {} políticas QoS do Prisma.	Se eliminaron {} reglas de Firewall y {} políticas QoS de Prisma.
+Perda {}% · {}	Pérdida {}% · {}
+Sem resposta	Sin respuesta
+Ping & Jitter	Ping y Jitter
+Gateway ({}): {} · jitter {}	Puerta de enlace ({}): {} · jitter {}
+Gateway ({}): sem resposta	Puerta de enlace ({}): sin respuesta
+Gateway local: indisponível	Puerta de enlace local: no disponible
+Internet ({}): {} (mín {}, máx {}, perda {}%)	Internet ({}): {} (mín {}, máx {}, pérdida {}%)
+Internet ({}): aguardando resposta	Internet ({}): esperando respuesta
+RTT ao vivo	RTT en vivo
+Virtual / VPN	Virtual / VPN
+Celular	Móvil
+DNS: automático / sem servidor	DNS: automático / sin servidor
+Testar velocidade dos DNS	Medir velocidad de DNS
+Aplicar DNS vencedor (IPv4 + IPv6)	Aplicar DNS ganador (IPv4 + IPv6)
+Limpar cache DNS	Limpiar caché DNS
+Ativar DNS criptografado (DoH nativo do Windows 11)	Activar DNS cifrado (DoH nativo de Windows 11)
+Requer Administrador para aplicar DNS no adaptador.	Requiere administrador para aplicar DNS al adaptador.
+DNS IPv4 atual: {}	DNS IPv4 actual: {}
+Provedor DNS	Proveedor DNS
+Mediana (p50)	Mediana (p50)
+Pior (max)	Peor (máx)
+Resposta	Respuestas
+Roteador / Atual	Router / Actual
+Timeout	Tiempo agotado
+Pronto para testar	Listo para probar
+Sem adaptador ativo	Sin adaptador activo
+Filtrar programa ou IP remoto…	Filtrar programa o IP remota…
+Limpar regras Prisma	Limpiar reglas Prisma
+Remover todas as regras do Prisma?	¿Eliminar todas las reglas de Prisma?
+Remove todos os bloqueios do grupo 'Prisma Firewall' e todas as políticas QoS DSCP 46 criadas pelo Prisma.	Elimina todos los bloqueos del grupo 'Prisma Firewall' y todas las políticas QoS DSCP 46 creadas por Prisma.
+Conexões TCP/UDP ativas sem privilégios. Abra o Prisma como Administrador para alternar Firewall (Entrada+Saída), QoS Jogo (DSCP 46) e taxas ETW por app.	Conexiones TCP/UDP activas sin privilegios. Abre Prisma como administrador para alternar Firewall (Entrada+Salida), QoS Juego (DSCP 46) y tasas ETW por app.
+Lendo conexões ativas…	Leyendo conexiones activas…
+Nenhum programa encontrado com o filtro atual.	No se encontró ningún programa con el filtro actual.
+Remoto: {}	Remoto: {}
+Processo protegido do sistema	Proceso protegido del sistema
+Escutando conexões locais	Escuchando conexiones locales
+Sockets UDP ativos	Sockets UDP activos
+Tráfego recente (ETW)	Tráfico reciente (ETW)
+Regra de bloqueio ativa (sem sockets abertos)	Regla de bloqueo activa (sin sockets abiertos)
+Política QoS ativa (sem sockets abertos)	Política QoS activa (sin sockets abiertos)
+Conexão TCP em encerramento / aguardando	Conexión TCP cerrándose / esperando
+{} TCP ativas	{} TCP activas
+{} escuta · {} UDP	{} escucha · {} UDP
+QoS DSCP 46 ✓	QoS DSCP 46 ✓
+QoS Jogo (46)	QoS Juego (46)
+QoS Jogo (DSCP 46) ativado para {}.	QoS Juego (DSCP 46) activado para {}.
+QoS Jogo removido de {}.	QoS Juego eliminado de {}.
+Processo do sistema protegido contra alteração.	Proceso del sistema protegido contra cambios.
+{} bloqueado no Firewall do Windows (Entrada + Saída).	{} bloqueado en el Firewall de Windows (Entrada + Salida).
+{} desbloqueado no Firewall do Windows.	{} desbloqueado en el Firewall de Windows.
+Processo do sistema/Prisma não pode ser bloqueado.	El proceso del sistema/Prisma no se puede bloquear.
+Muda o servidor de nomes do adaptador (IPv4 + IPv6), ativa DoH nativo no Windows 11 e limpa o cache DNS.	Cambia el servidor DNS del adaptador (IPv4 + IPv6), activa DoH nativo en Windows 11 y limpia la caché DNS.
+IPv4 automático (DHCP)	IPv4 automático (DHCP)
+IPv4 principal	IPv4 principal
+IPv4 secundário	IPv4 secundario
+IPv6 e DNS criptografado (DoH)	IPv6 y DNS cifrado (DoH)
+Limpando cache de DNS	Limpiando caché DNS
+Conferindo IPv4	Comprobando IPv4
+DNS alterado (IPv4 + IPv6) e cache limpo. Confira acima.	DNS cambiado (IPv4 + IPv6) y caché limpiada. Comprueba arriba.
+Medindo qualidade da linha…	Midiendo calidad de la línea…
+Coletando amostras de gateway local e rota externa.	Recopilando muestras de la puerta de enlace local y ruta externa.
+Aguarde alguns segundos para fechar o diagnóstico de rota e Bufferbloat.	Espera unos segundos para completar el diagnóstico de ruta y Bufferbloat.
+Bufferbloat sob tráfego alto	Bufferbloat con tráfico alto
+O ping dispara acima de 3× o mínimo durante carga alta. Ative QoS/SQM no roteador ou limite downloads.	El ping supera 3× el mínimo bajo carga alta. Activa QoS/SQM en el router o limita las descargas.
+Instabilidade na rede local / Wi-Fi	Inestabilidad en la red local / Wi-Fi
+O próprio roteador está oscilando ou perdendo pacotes. Verifique sinal Wi-Fi, canal ou cabo.	El propio router está oscilando o perdiendo paquetes. Revisa la señal Wi-Fi, el canal o el cable.
+Oscilação na rota da operadora	Oscilación en la ruta del proveedor
+A rede local está firme (< 3 ms), mas a rota externa apresenta picos ou perdas.	La red local es estable (< 3 ms), pero la ruta externa presenta picos o pérdidas.
+Perda ou variação elevada na conexão externa.	Pérdida o variación elevada en la conexión externa.
+Linha estável	Línea estable
+Latência consistente, sem perda relevante nem sinais de Bufferbloat.	Latencia constante, sin pérdida relevante ni signos de Bufferbloat.
+DNS {} aplicado em {} ({}).	DNS {} aplicado en {} ({}).
+Falha ao iniciar {}.	Error al iniciar {}.
+Tempo esgotado ao executar {}.	Tiempo agotado al ejecutar {}.
+Preset DNS inválido.	Perfil DNS no válido.
+Nenhum adaptador selecionado.	Ningún adaptador seleccionado.
+Falha ao voltar DNS para automático (requer Administrador).	Error al restaurar DNS automático (requiere administrador).
+Falha ao aplicar DNS IPv4 principal (requer Administrador).	Error al aplicar DNS IPv4 principal (requiere administrador).
+Falha ao limpar cache DNS.	Error al limpiar la caché DNS.
+Caminho do executável vazio.	Ruta del ejecutable vacía.
+Informe um caminho absoluto válido no formato C:\...\app.exe.	Indica una ruta absoluta válida con formato C:\...\app.exe.
+Caminho relativo com '..' não é permitido.	No se permiten rutas relativas con '..'.
+Apenas executáveis .exe podem ser controlados no Firewall.	Solo se pueden controlar ejecutables .exe en el Firewall.
+{} é um processo protegido do sistema/Prisma e não pode ser bloqueado.	{} es un proceso protegido del sistema/Prisma y no se puede bloquear.
+Nome do executável vazio.	Nombre de ejecutable vacío.
+Nome de executável inválido para política QoS.	Nombre de ejecutable no válido para la política QoS.
+Apenas executáveis .exe suportam prioridade QoS DSCP 46.	Solo los ejecutables .exe admiten prioridad QoS DSCP 46.
+{} é protegido e não recebe política QoS de jogo.	{} está protegido y no admite política QoS de juego.
+Executável não encontrado no disco para criar regra de Firewall.	No se encontró el ejecutable en disco para crear la regla de Firewall.
+Falha ao remover política QoS (requer Administrador).	Error al eliminar la política QoS (requiere administrador).
+Falha ao gravar política QoS no Registro (requer Administrador).	Error al escribir la política QoS en el Registro (requiere administrador).
+Falha ao remover política QoS '{}' (requer Administrador).	Error al eliminar la política QoS '{}' (requiere administrador).
+Falha ao gravar regra no Firewall (requer Administrador): {}	Error al guardar regla en el Firewall (requiere administrador): {}
+Falha ao remover regra '{}' (requer Administrador): {}	Error al eliminar regla '{}' (requiere administrador): {}
+Falha ao remover '{}' (requer Administrador): {}	Error al eliminar '{}' (requiere administrador): {}
+Falha ao inicializar COM (0x{}).	Error al inicializar COM (0x{}).
+Falha ao abrir INetFwPolicy2: {}	Error al abrir INetFwPolicy2: {}
+Falha ao ler regras do Firewall: {}	Error al leer reglas del Firewall: {}
+Falha ao criar INetFwRule: {}	Error al crear INetFwRule: {}
+Falha ao enumerar regras do Firewall: {}	Error al enumerar reglas del Firewall: {}
+Falha ao obter IEnumVARIANT: {}	Error al obtener IEnumVARIANT: {}

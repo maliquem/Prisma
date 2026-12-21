@@ -5775,3 +5775,164 @@ Média de escrita	Average writes
 < 1 mês	< 1 month
 ~{} meses	~{} months
 ~{} anos	~{} years
+Travado	Not responding
+Contido	Restrained
+Eco	Eco
+Regra	Rule
+Finalizar árvore de processos?	End process tree?
+{} e todos os processos filhos serão encerrados à força. O que não foi salvo será perdido.	{} and all child processes will be force-closed. Unsaved work will be lost.
+ProBalance	ProBalance
+ProBalance contém processos pesados em segundo plano acima de 65% de CPU, protegendo o app em foco.	ProBalance restrains heavy background processes above 65% CPU, keeping the focused app responsive.
+Finalizar árvore	End process tree
+Prioridade...	Priority...
+Desativar Modo Eficiência	Turn off Efficiency Mode
+Modo Eficiência (EcoQoS)	Efficiency Mode (EcoQoS)
+Núcleos (CPU Sets)...	Cores (CPU Sets)...
+Limpar regra	Clear rule
+Salvar regra fixa	Save persistent rule
+núcleos	cores
+proc.	procs
+PID / CPU	PID / CPU
+RAM / GPU	RAM / GPU
+Disco / Rede	Disk / Network
+Protegido pelo sistema	System-protected
+Modo Eficiência	Efficiency Mode
+Modo Eficiência (protegido)	Efficiency Mode (protected)
+Núcleos (CPU Sets)	Cores (CPU Sets)
+E-cores (eficiência)	E-cores (efficiency)
+há {}s	{}s ago
+há {}m	{}m ago
+há {}h	{}h ago
+Working Set	Working Set
+Memória comprimida	Compressed memory
+Hard Faults/s	Hard faults/s
+Paginação	Page file
+Cache do sistema	System cache
+Pools (pag. / não)	Pools (paged / non)
+Compactar 2º plano	Trim background
+Reduz o Working Set de apps ociosos em segundo plano (pula o jogo, app em foco, GPU ativa e áudio). Não requer administrador.	Trims the Working Set of idle background apps (skips games, focused app, active GPU, and audio). No admin required.
+Limpar Standby leve	Clear low Standby
+Limpa apenas a Standby List de baixa prioridade (preserva texturas e dados quentes do jogo).	Clears only the low-priority Standby List (preserves game textures and hot cached data).
+Requer executar o Prisma como administrador para limpar a Standby List.	Run Prisma as administrator to clear the Standby List.
+Limpar Standby total	Clear full Standby
+Limpa toda a Standby List do Windows (pode causar leve recarga de arquivos no disco).	Clears the entire Windows Standby List (may briefly reload cached files from disk).
+Otimizando RAM...	Optimizing RAM...
+Requer administrador	Requires administrator
+Falha ao limpar Standby	Failed to clear Standby
+procs	procs
+livres	free
+Admin p/ Standby	Admin for Standby
+Pronto · sem travar a tela	Ready · non-blocking
+Guardião automático	Auto Standby Guard
+A cada 15 s limpa a Standby leve se RAM livre cair abaixo do piso, Standby >= 3 GB e Hard Faults < 80/s (pausa de 60 s).	Every 15s clears low-priority Standby if free RAM drops below the floor, Standby >= 3 GB, and Hard Faults < 80/s (60s cooldown).
+Requer administrador para atuar	Requires administrator to run
+Último auto:	Last auto:
+Ativo · limpa Standby leve se < piso	Active · clears low Standby below floor
+Opcional · atua se livre < piso e Standby >= 3 GB	Optional · triggers if free < floor & Standby >= 3 GB
+Privada	Private
+Soldada	Soldered
+Adaptadores & Ping	Adapters & Ping
+DNS & Benchmark	DNS & Benchmark
+Conexões, Firewall & QoS	Connections, Firewall & QoS
+Removidas {} regras de Firewall e {} políticas QoS do Prisma.	Removed {} Prisma Firewall rules and {} QoS policies.
+Perda {}% · {}	Loss {}% · {}
+Sem resposta	No response
+Ping & Jitter	Ping & Jitter
+Gateway ({}): {} · jitter {}	Gateway ({}): {} · jitter {}
+Gateway ({}): sem resposta	Gateway ({}): no response
+Gateway local: indisponível	Local gateway: unavailable
+Internet ({}): {} (mín {}, máx {}, perda {}%)	Internet ({}): {} (min {}, max {}, loss {}%)
+Internet ({}): aguardando resposta	Internet ({}): waiting for response
+RTT ao vivo	Live RTT
+Virtual / VPN	Virtual / VPN
+Celular	Cellular
+DNS: automático / sem servidor	DNS: automatic / no server
+Testar velocidade dos DNS	Benchmark DNS speed
+Aplicar DNS vencedor (IPv4 + IPv6)	Apply fastest DNS (IPv4 + IPv6)
+Limpar cache DNS	Flush DNS cache
+Ativar DNS criptografado (DoH nativo do Windows 11)	Enable encrypted DNS (Windows 11 native DoH)
+Requer Administrador para aplicar DNS no adaptador.	Requires Administrator to apply DNS to the adapter.
+DNS IPv4 atual: {}	Current IPv4 DNS: {}
+Provedor DNS	DNS Provider
+Mediana (p50)	Median (p50)
+Pior (max)	Worst (max)
+Resposta	Replies
+Roteador / Atual	Router / Current
+Timeout	Timeout
+Pronto para testar	Ready to test
+Sem adaptador ativo	No active adapter
+Filtrar programa ou IP remoto…	Filter app or remote IP…
+Limpar regras Prisma	Clear Prisma rules
+Remover todas as regras do Prisma?	Remove all Prisma rules?
+Remove todos os bloqueios do grupo 'Prisma Firewall' e todas as políticas QoS DSCP 46 criadas pelo Prisma.	Removes all blocks in the 'Prisma Firewall' group and all DSCP 46 QoS policies created by Prisma.
+Conexões TCP/UDP ativas sem privilégios. Abra o Prisma como Administrador para alternar Firewall (Entrada+Saída), QoS Jogo (DSCP 46) e taxas ETW por app.	Active TCP/UDP connections require no privileges. Run Prisma as Administrator to toggle Firewall (In+Out), Game QoS (DSCP 46), and per-app ETW rates.
+Lendo conexões ativas…	Reading active connections…
+Nenhum programa encontrado com o filtro atual.	No programs match the current filter.
+Remoto: {}	Remote: {}
+Processo protegido do sistema	Protected system process
+Escutando conexões locais	Listening for local connections
+Sockets UDP ativos	Active UDP sockets
+Tráfego recente (ETW)	Recent traffic (ETW)
+Regra de bloqueio ativa (sem sockets abertos)	Block rule active (no open sockets)
+Política QoS ativa (sem sockets abertos)	QoS policy active (no open sockets)
+Conexão TCP em encerramento / aguardando	TCP connection closing / waiting
+{} TCP ativas	{} active TCP
+{} escuta · {} UDP	{} listening · {} UDP
+QoS DSCP 46 ✓	QoS DSCP 46 ✓
+QoS Jogo (46)	Game QoS (46)
+QoS Jogo (DSCP 46) ativado para {}.	Game QoS (DSCP 46) enabled for {}.
+QoS Jogo removido de {}.	Game QoS removed from {}.
+Processo do sistema protegido contra alteração.	System process protected from changes.
+{} bloqueado no Firewall do Windows (Entrada + Saída).	{} blocked in Windows Firewall (Inbound + Outbound).
+{} desbloqueado no Firewall do Windows.	{} unblocked in Windows Firewall.
+Processo do sistema/Prisma não pode ser bloqueado.	System/Prisma process cannot be blocked.
+Muda o servidor de nomes do adaptador (IPv4 + IPv6), ativa DoH nativo no Windows 11 e limpa o cache DNS.	Changes the adapter DNS server (IPv4 + IPv6), enables native Windows 11 DoH, and flushes the DNS cache.
+IPv4 automático (DHCP)	Automatic IPv4 (DHCP)
+IPv4 principal	Primary IPv4
+IPv4 secundário	Secondary IPv4
+IPv6 e DNS criptografado (DoH)	IPv6 and encrypted DNS (DoH)
+Limpando cache de DNS	Flushing DNS cache
+Conferindo IPv4	Checking IPv4
+DNS alterado (IPv4 + IPv6) e cache limpo. Confira acima.	DNS changed (IPv4 + IPv6) and cache flushed. Check above.
+Medindo qualidade da linha…	Measuring line quality…
+Coletando amostras de gateway local e rota externa.	Collecting local gateway and external route samples.
+Aguarde alguns segundos para fechar o diagnóstico de rota e Bufferbloat.	Wait a few seconds to complete route and Bufferbloat diagnostics.
+Bufferbloat sob tráfego alto	Bufferbloat under heavy traffic
+O ping dispara acima de 3× o mínimo durante carga alta. Ative QoS/SQM no roteador ou limite downloads.	Ping spikes above 3× minimum under heavy load. Enable QoS/SQM on your router or cap downloads.
+Instabilidade na rede local / Wi-Fi	Local network / Wi-Fi instability
+O próprio roteador está oscilando ou perdendo pacotes. Verifique sinal Wi-Fi, canal ou cabo.	Your router itself is spiking or dropping packets. Check Wi-Fi signal, channel, or cable.
+Oscilação na rota da operadora	ISP route instability
+A rede local está firme (< 3 ms), mas a rota externa apresenta picos ou perdas.	Local network is solid (< 3 ms), but the external route shows spikes or packet loss.
+Perda ou variação elevada na conexão externa.	High packet loss or jitter on the external connection.
+Linha estável	Stable line
+Latência consistente, sem perda relevante nem sinais de Bufferbloat.	Consistent latency, no significant packet loss or Bufferbloat signs.
+DNS {} aplicado em {} ({}).	DNS {} applied to {} ({}).
+Falha ao iniciar {}.	Failed to start {}.
+Tempo esgotado ao executar {}.	Timed out running {}.
+Preset DNS inválido.	Invalid DNS preset.
+Nenhum adaptador selecionado.	No adapter selected.
+Falha ao voltar DNS para automático (requer Administrador).	Failed to reset DNS to automatic (requires Administrator).
+Falha ao aplicar DNS IPv4 principal (requer Administrador).	Failed to apply primary IPv4 DNS (requires Administrator).
+Falha ao limpar cache DNS.	Failed to flush DNS cache.
+Caminho do executável vazio.	Empty executable path.
+Informe um caminho absoluto válido no formato C:\...\app.exe.	Enter a valid absolute path in C:\...\app.exe format.
+Caminho relativo com '..' não é permitido.	Relative paths with '..' are not allowed.
+Apenas executáveis .exe podem ser controlados no Firewall.	Only .exe executables can be controlled in Firewall.
+{} é um processo protegido do sistema/Prisma e não pode ser bloqueado.	{} is a protected system/Prisma process and cannot be blocked.
+Nome do executável vazio.	Empty executable name.
+Nome de executável inválido para política QoS.	Invalid executable name for QoS policy.
+Apenas executáveis .exe suportam prioridade QoS DSCP 46.	Only .exe executables support DSCP 46 QoS priority.
+{} é protegido e não recebe política QoS de jogo.	{} is protected and cannot receive a gaming QoS policy.
+Executável não encontrado no disco para criar regra de Firewall.	Executable not found on disk to create Firewall rule.
+Falha ao remover política QoS (requer Administrador).	Failed to remove QoS policy (requires Administrator).
+Falha ao gravar política QoS no Registro (requer Administrador).	Failed to write QoS policy to Registry (requires Administrator).
+Falha ao remover política QoS '{}' (requer Administrador).	Failed to remove QoS policy '{}' (requires Administrator).
+Falha ao gravar regra no Firewall (requer Administrador): {}	Failed to add Firewall rule (requires Administrator): {}
+Falha ao remover regra '{}' (requer Administrador): {}	Failed to remove rule '{}' (requires Administrator): {}
+Falha ao remover '{}' (requer Administrador): {}	Failed to remove '{}' (requires Administrator): {}
+Falha ao inicializar COM (0x{}).	Failed to initialize COM (0x{}).
+Falha ao abrir INetFwPolicy2: {}	Failed to open INetFwPolicy2: {}
+Falha ao ler regras do Firewall: {}	Failed to read Firewall rules: {}
+Falha ao criar INetFwRule: {}	Failed to create INetFwRule: {}
+Falha ao enumerar regras do Firewall: {}	Failed to enumerate Firewall rules: {}
+Falha ao obter IEnumVARIANT: {}	Failed to acquire IEnumVARIANT: {}

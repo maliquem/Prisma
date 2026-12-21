@@ -98,6 +98,16 @@ fn fault_color(v: f32) -> Color {
     }
 }
 
+fn fmt_ago_delta(dt: u64) -> String {
+    if dt < 60 {
+        tr(&format!("há {}s", dt)).into_owned()
+    } else if dt < 3600 {
+        tr(&format!("há {}m", dt / 60)).into_owned()
+    } else {
+        tr(&format!("há {}h", dt / 3600)).into_owned()
+    }
+}
+
 fn fmt_ago(epoch_secs: u64) -> String {
     if epoch_secs == 0 {
         return String::new();
@@ -105,13 +115,43 @@ fn fmt_ago(epoch_secs: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let dt = now.saturating_sub(epoch_secs);
-    if dt < 60 {
-        format!("{} {}s", tr("há"), dt)
-    } else if dt < 3600 {
-        format!("{} {}m", tr("há"), dt / 60)
-    } else {
-        format!("{} {}h", tr("há"), dt / 3600)
+    fmt_ago_delta(now.saturating_sub(epoch_secs))
+}
+
+fn ram_tab_heights(area_h: f32, start_y: f32) -> (bool, f32, f32, f32, f32, f32) {
+    let compact_v = area_h < 730.0;
+    let gap_v = if compact_v { 8.0 } else { 10.0 };
+    let stack_h = if compact_v { 70.0 } else { 80.0 };
+    let mid_h = if compact_v { 188.0 } else { 218.0 };
+    let opt_h = if compact_v { 80.0 } else { 90.0 };
+    let table_y = start_y + stack_h + gap_v + mid_h + gap_v + opt_h + gap_v;
+    let table_h = (area_h - table_y - 14.0).max(96.0);
+    (compact_v, gap_v, stack_h, mid_h, opt_h, table_h)
+}
+
+fn ram_clean_feedback_text(rep: &crate::sys::perf::RamCleanReport) -> String {
+    if rep.needs_admin {
+        return tr("Requer administrador").into_owned();
+    }
+    if rep.mode != RamCleanMode::BackgroundWorkingSet && !rep.standby_ok {
+        return tr("Falha ao limpar Standby").into_owned();
+    }
+    match rep.mode {
+        RamCleanMode::BackgroundWorkingSet => format!(
+            "{} → {} · +{} ({} {})",
+            fmt_mem(rep.before_used),
+            fmt_mem(rep.after_used),
+            fmt_mem(rep.freed_bytes),
+            rep.trimmed_procs,
+            tr("procs")
+        ),
+        RamCleanMode::StandbyLowPriority | RamCleanMode::StandbyFull => {
+            if rep.before_used > 0 {
+                format!("Standby {} → {} · +{}", fmt_mem(rep.before_used), fmt_mem(rep.after_used), fmt_mem(rep.freed_bytes))
+            } else {
+                format!("+{} {}", fmt_mem(rep.freed_bytes), tr("livres"))
+            }
+        }
     }
 }
 
@@ -138,7 +178,7 @@ fn smbios_summary(ram: crate::sys::perf::Ram, extra: crate::sys::perf::RamExtra,
         let ff = if extra.form_factor.is_empty() {
             String::new()
         } else {
-            format!(" {}", extra.form_factor)
+            format!(" {}", tr(extra.form_factor))
         };
         if compact {
             parts.push(format!("{}/{}{ff}", ram.used, ram.slots));
@@ -361,7 +401,6 @@ fn detail(ui: &mut Ui, app: &mut App, r: Rect, s: &Snapshot) {
         if let Some(p) = &path {
             app.add_meter_game(&exe, p);
             app.page = Page::Meter;
-            app.refresh_page();
             ui.s.needs_redraw = true;
         }
     }
@@ -378,7 +417,10 @@ fn detail(ui: &mut Ui, app: &mut App, r: Rect, s: &Snapshot) {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    let s = app.snap.clone();
+    // Move o Snapshot para fora de `app` durante o desenho (zero clone profundo a 60 FPS)
+    // e restaura antes de qualquer transição de página ou retorno.
+    let s = std::mem::take(&mut app.snap);
+    let mut need_refresh = false;
     let ram = crate::sys::perf::ram();
     let ram_kind = if ram.kind.is_empty() { String::new() } else { format!(" {}", ram.kind) };
     let sub = format!(
@@ -392,7 +434,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     header_room(ui, a, "Desempenho", &sub, sw_w + 38.0);
     if ui.switch("perf-always", rect(a.right() - 28.0 - sw_w, 30.0, sw_w, 28.0), sw_lbl, &mut app.cfg.perf_always) {
         app.cfg.save();
-        app.refresh_page();
+        need_refresh = true;
     }
 
     let x = a.x + 28.0;
@@ -466,9 +508,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let pi = kernel_perf_info(&s);
             let p = &s.perf;
             let ram_ex = crate::sys::perf::ram_extra();
-            let compact_v = a.h < 730.0;
-            let gap_v = if compact_v { 8.0 } else { 10.0 };
-            let stack_h = if compact_v { 70.0 } else { 80.0 };
+            let (compact_v, gap_v, stack_h, mid_h, opt_h, table_h) = ram_tab_heights(a.h, y);
             // Sem a leitura das listas (primeiro segundo), mostra só o em uso do Windows.
             let in_use = if p.free + p.standby > 0 { s.ram_total.saturating_sub(p.modified + p.standby + p.free) } else { s.ram_used };
             let parts = [
@@ -483,7 +523,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
             let half = (w - GAP) / 2.0;
             let kv_h = if compact_v { 19.5 } else { 23.0 };
-            let mid_h = if compact_v { 188.0 } else { 218.0 };
             let ram_col = if s.ram_pct() >= 85.0 { REC } else if s.ram_pct() >= 70.0 { WARN } else { ACCENT };
             chart(ui, rect(x, y, half, mid_h), "Em uso · 60 s", &format!("{:.0}%", s.ram_pct()), &s.hist_ram, ram_col);
             let d = rect(x + half + GAP, y, half, mid_h);
@@ -518,7 +557,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
             // Cartão de otimização de RAM em 2 níveis + Guardião Automático de Standby.
             crate::sys::perf::set_active_game_pid(app.detector.game_pid);
-            let opt_h = if compact_v { 80.0 } else { 90.0 };
             let opt_r = rect(x, y, w, opt_h);
             ui.card(opt_r);
             let elevated = app.elevated;
@@ -568,30 +606,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             if busy {
                 ui.c.text_fit(rect(fb_x, by, fb_w, btn_h), "Otimizando RAM...", 12.5, ACCENT, Align::Right, Weight::Semibold);
             } else if let Some(rep) = crate::sys::perf::poll_ram_clean() {
-                if rep.needs_admin {
-                    ui.c.text_fit(rect(fb_x, by, fb_w, btn_h), "Requer administrador", 12.5, WARN, Align::Right, Weight::Semibold);
-                } else if rep.mode != RamCleanMode::BackgroundWorkingSet && !rep.standby_ok {
-                    ui.c.text_fit(rect(fb_x, by, fb_w, btn_h), "Falha ao limpar Standby", 12.5, WARN, Align::Right, Weight::Semibold);
+                let msg = ram_clean_feedback_text(&rep);
+                let col = if rep.needs_admin || (rep.mode != RamCleanMode::BackgroundWorkingSet && !rep.standby_ok) {
+                    WARN
                 } else {
-                    let msg = match rep.mode {
-                        RamCleanMode::BackgroundWorkingSet => format!(
-                            "{} → {} · +{} ({} {})",
-                            fmt_mem(rep.before_used),
-                            fmt_mem(rep.after_used),
-                            fmt_mem(rep.freed_bytes),
-                            rep.trimmed_procs,
-                            tr("procs")
-                        ),
-                        RamCleanMode::StandbyLowPriority | RamCleanMode::StandbyFull => {
-                            if rep.before_used > 0 {
-                                format!("Standby {} → {} · +{}", fmt_mem(rep.before_used), fmt_mem(rep.after_used), fmt_mem(rep.freed_bytes))
-                            } else {
-                                format!("+{} {}", fmt_mem(rep.freed_bytes), tr("livres"))
-                            }
-                        }
-                    };
-                    ui.c.text_fit_raw(rect(fb_x, by, fb_w, btn_h), &msg, 12.0, OK, Align::Right, Weight::Semibold);
-                }
+                    OK
+                };
+                ui.c.text_fit_raw(rect(fb_x, by, fb_w, btn_h), &msg, 12.0, col, Align::Right, Weight::Semibold);
             } else if !elevated {
                 let btxt = tr("Admin p/ Standby");
                 let bw_badge = (measure_raw(&btxt, 11.5, Weight::Semibold) + 18.0).max(28.0);
@@ -653,7 +674,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let mut gs: Vec<&Group> = s.groups.iter().collect();
             gs.sort_by(|a, b| b.ram.cmp(&a.ram));
             let rows: Vec<Row> = gs.into_iter().map(|g| Row { g, vals: vec![fmt_mem(g.ram), fmt_mem(g.working_set), g.pids.len().to_string()] }).collect();
-            let table_h = (a.h - y - 14.0).max(96.0);
             table(
                 ui,
                 app,
@@ -767,13 +787,21 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if app.perf_sel.is_some() {
         let det_h = if app.perf_tab == 2 { (a.h - y - 14.0).max(96.0) } else { (a.h - y - 20.0).max(140.0) };
+        let page_before = app.page;
         detail(ui, app, rect(x + rows_w + GAP, y, side, det_h), &s);
+        if app.page != page_before {
+            need_refresh = true;
+        }
     }
     if ui.answered("perf-end") {
         if let Some((_, pids)) = app.mon_target.take() {
             crate::optimizer::force(&pids);
             app.perf_sel = None;
         }
+    }
+    app.snap = s;
+    if need_refresh {
+        app.refresh_page();
     }
 }
 
@@ -802,5 +830,83 @@ fn threads(ui: &mut Ui, r: Rect, s: &Snapshot) {
                 ui.c.text_fit_raw(rect(c.x, c.bottom() - 15.0, c.w, 14.0), &dec(ghz, 2), 10.5, TEXT2, Align::Center, Weight::Regular);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::perf::{Ram, RamCleanReport, RamExtra};
+
+    #[test]
+    fn scaled_cols_and_ram_heights_stay_bounded_across_resolutions() {
+        let cols_cpu = [("CPU", 58.0), ("Thread mais cheia", 116.0), ("Threads", 66.0), ("Prioridade", 112.0), ("Processos", 74.0)];
+        let cols_ram = [("Privada", 86.0), ("Working Set", 94.0), ("Processos", 74.0)];
+        // Janelas de 1100..1600px (com barra lateral de 216px e painel lateral de detalhe aberto).
+        for win_w in [1100.0f32, 1280.0, 1440.0, 1600.0] {
+            let w = win_w - 216.0 - 56.0;
+            let side = if w < 900.0 { 268.0 } else { 296.0 };
+            let split_w = (w - side - GAP).max(360.0) - 16.0;
+            for list_w in [w - 16.0, split_w] {
+                for cols in [&cols_cpu[..], &cols_ram[..]] {
+                    let widths = scaled_cols(cols, list_w);
+                    assert_eq!(widths.len(), cols.len());
+                    assert!(widths.iter().all(|&cw| cw >= 38.0));
+                    let total: f32 = widths.iter().map(|cw| cw + 6.0).sum();
+                    assert!(total <= list_w - 80.0, "cols ({total}) overflow list_w ({list_w}) at win_w={win_w}");
+                }
+            }
+        }
+        // Alturas úteis de 656..860px (janelas 700..900px com barra de título de 44px).
+        for area_h in [656.0f32, 700.0, 729.0, 730.0, 856.0] {
+            let (compact_v, gap_v, stack_h, mid_h, opt_h, table_h) = ram_tab_heights(area_h, 130.0);
+            assert_eq!(compact_v, area_h < 730.0);
+            assert!(stack_h > 0.0 && mid_h > 0.0 && opt_h > 0.0 && gap_v > 0.0);
+            assert!(table_h >= 96.0, "table_h={table_h} too small at area_h={area_h}");
+        }
+    }
+
+    #[test]
+    fn ram_feedback_smbios_and_ago_formatting() {
+        let bg = RamCleanReport {
+            mode: RamCleanMode::BackgroundWorkingSet,
+            freed_bytes: 512 << 20,
+            trimmed_procs: 14,
+            standby_ok: false,
+            needs_admin: false,
+            before_used: 10 << 30,
+            after_used: 9 << 30,
+        };
+        let bg_txt = ram_clean_feedback_text(&bg);
+        assert!(bg_txt.contains("→") && bg_txt.contains("512 MB") && bg_txt.contains("14"));
+
+        let stby = RamCleanReport {
+            mode: RamCleanMode::StandbyLowPriority,
+            freed_bytes: 2 << 30,
+            trimmed_procs: 0,
+            standby_ok: true,
+            needs_admin: false,
+            before_used: 4 << 30,
+            after_used: 2 << 30,
+        };
+        let stby_txt = ram_clean_feedback_text(&stby);
+        assert!(stby_txt.starts_with("Standby ") && stby_txt.contains("→"));
+
+        let no_admin = RamCleanReport { needs_admin: true, ..stby };
+        assert!(!ram_clean_feedback_text(&no_admin).is_empty());
+
+        let failed = RamCleanReport { standby_ok: false, ..stby };
+        assert!(!ram_clean_feedback_text(&failed).is_empty());
+
+        let ram = Ram { kind: "DDR5", speed: 6000, used: 2, slots: 4 };
+        let ex = RamExtra { total_mb: 32768, form_factor: "DIMM" };
+        assert_eq!(smbios_summary(ram, ex, true), "32 GB · DDR5-6000 · 2/4 DIMM");
+        assert!(smbios_summary(ram, ex, false).contains("32 GB · DDR5-6000"));
+        assert_eq!(smbios_summary(Ram::default(), RamExtra::default(), false), "—");
+
+        assert!(fmt_ago_delta(15).contains("15s"));
+        assert!(fmt_ago_delta(180).contains("3m"));
+        assert!(fmt_ago_delta(7200).contains("2h"));
+        assert!(fmt_ago(0).is_empty());
     }
 }

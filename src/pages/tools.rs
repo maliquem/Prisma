@@ -7,8 +7,8 @@ use crate::sys::disks::Level;
 use crate::sys::tools::{self, cmd, native, neutral, simple, Enc, Step};
 use crate::sys::{events, reg};
 
-/// Estado local da opção DoH em `Ferramentas -> Trocar DNS`.
 thread_local! {
+    /// Estado local da opção DoH em `Ferramentas -> Trocar DNS`.
     static TOOL_DNS_DOH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
@@ -308,7 +308,11 @@ fn plan(id: Id, app: &mut App, letter: char) -> Option<(Vec<Step>, tools::Verdic
             )
         }
         Id::Dns => {
-            let name = app.nets.iter().filter(|n| n.up).nth(app.tool_net).map(|n| n.name.clone())?;
+            let active: Vec<&str> = app.nets.iter().filter(|n| n.up).map(|n| n.name.as_str()).collect();
+            if active.is_empty() {
+                return None;
+            }
+            let name = active[app.tool_net.min(active.len() - 1)].to_string();
             let presets = crate::sys::nets::DNS_PRESETS;
             let preset = presets[app.tool_dns.min(presets.len() - 1)];
             let doh_on = TOOL_DNS_DOH.with(|c| c.get());
@@ -326,7 +330,7 @@ fn plan(id: Id, app: &mut App, letter: char) -> Option<(Vec<Step>, tools::Verdic
             }
             let adapter_for_v6 = name.clone();
             s.push(native("IPv6 e DNS criptografado (DoH)", move |l| {
-                crate::sys::nets::apply_dns_ipv6_and_doh(&adapter_for_v6, &preset, doh_on, l);
+                let _ = crate::sys::nets::apply_dns_ipv6_and_doh(&adapter_for_v6, &preset, doh_on, l);
                 true
             }));
             s.push(cmd("Limpando cache de DNS", "ipconfig", &["/flushdns"], Enc::Oem));

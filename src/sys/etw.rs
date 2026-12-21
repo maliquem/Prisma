@@ -84,7 +84,7 @@ impl BankGuard {
     fn enter() -> (Self, usize) {
         loop {
             let idx = ACTIVE_PID_BANK.load(Acquire) & 1;
-            WRITER_BANK.store(idx + 1, Relaxed);
+            WRITER_BANK.store(idx + 1, Release);
             compiler_fence(SeqCst);
             if (ACTIVE_PID_BANK.load(Acquire) & 1) == idx {
                 return (Self, idx);
@@ -418,13 +418,18 @@ impl RawTrace {
                 return None;
             }
             let c = consumer.Value;
-            let thread = std::thread::Builder::new()
+            let Ok(thread) = std::thread::Builder::new()
                 .name("etw".into())
                 .spawn(move || {
                     let _ = ProcessTrace(&[PROCESSTRACE_HANDLE { Value: c }], None, None);
                 })
-                .ok();
-            Some(Self { handle, consumer, thread })
+            else {
+                let mut sp = props();
+                let _ = ControlTraceW(handle, PCWSTR::null(), &mut sp.p, EVENT_TRACE_CONTROL_STOP);
+                let _ = CloseTrace(consumer);
+                return None;
+            };
+            Some(Self { handle, consumer, thread: Some(thread) })
         }
     }
 }
@@ -448,7 +453,7 @@ impl Drop for RawTrace {
 /// Encerra automaticamente após 3 s ocioso para manter 0% de custo fora da aba.
 pub fn keep_net_rates_alive() {
     *NET_WATCH_LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-    if MONITOR_TRACE_ACTIVE.load(Acquire) {
+    if MONITOR_TRACE_ACTIVE.load(Acquire) || NET_WATCH_RUNNING.load(Acquire) {
         return;
     }
     if let Some(t) = *NET_WATCH_FAIL_AT.lock().unwrap_or_else(|e| e.into_inner()) {

@@ -264,11 +264,12 @@ fn query_system_entries() -> Vec<CpuSetEntry> {
         if needed == 0 {
             return Vec::new();
         }
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+        let mut cap_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
         if !GetSystemCpuSetInformation(
             Some(buf.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION),
-            needed,
-            &mut needed,
+            cap_bytes,
+            &mut cap_bytes,
             None,
             Some(0),
         )
@@ -278,9 +279,10 @@ fn query_system_entries() -> Vec<CpuSetEntry> {
         }
         let mut out = Vec::new();
         let mut off = 0usize;
-        let limit = (needed as usize).min(buf.len());
+        let base = buf.as_ptr() as *const u8;
+        let limit = (cap_bytes as usize).min(buf.len() * std::mem::size_of::<u64>());
         while off + std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>() <= limit {
-            let item = &*(buf.as_ptr().add(off) as *const SYSTEM_CPU_SET_INFORMATION);
+            let item = std::ptr::read_unaligned(base.add(off) as *const SYSTEM_CPU_SET_INFORMATION);
             let sz = item.Size as usize;
             if sz == 0 || off + sz > limit {
                 break;
@@ -360,7 +362,7 @@ pub fn topology() -> &'static Topology {
 /// Aplica `SetProcessDefaultCpuSets` ao PID do jogo usando `PROCESS_SET_LIMITED_INFORMATION`.
 /// Silenciosamente devolve `false` se o jogo tiver anti-cheat que recusa o handle ou em CPU uniforme.
 pub fn apply(pid: u32, mode: u8) -> bool {
-    if pid == 0 || mode == MODE_DEFAULT {
+    if pid == 0 || mode == MODE_DEFAULT || crate::sys::procs::is_protected_pid(pid) {
         return false;
     }
     let topo = topology();
@@ -380,7 +382,7 @@ pub fn apply(pid: u32, mode: u8) -> bool {
 
 /// Aplica o modo escolhido de CPU Sets ou limpa a preferência (`MODE_DEFAULT`) de volta ao escalonador do Windows.
 pub fn apply_or_reset(pid: u32, mode: u8) -> bool {
-    if pid == 0 {
+    if pid == 0 || crate::sys::procs::is_protected_pid(pid) {
         return false;
     }
     if mode == MODE_DEFAULT {

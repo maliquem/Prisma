@@ -548,6 +548,15 @@ pub fn ui_window_snap() -> Arc<UiWindowSnap> {
     Arc::clone(&cache.as_ref().unwrap().0)
 }
 
+/// Retorna o `UiWindowSnap` já cacheado sem executar `EnumWindows` (seguro em `WM_PAINT` a 60 FPS).
+pub fn cached_ui_window_snap() -> Arc<UiWindowSnap> {
+    let cache = UI_WIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .as_ref()
+        .map(|(snap, _)| Arc::clone(snap))
+        .unwrap_or_else(|| Arc::new(UiWindowSnap::default()))
+}
+
 /// Força a renovação do `UiWindowSnap` na próxima leitura (ex.: após encerrar árvore).
 pub fn invalidate_ui_window_snap() {
     if let Ok(mut cache) = UI_WIN_CACHE.lock() {
@@ -683,7 +692,7 @@ pub fn is_probalance_protected_exe(exe: &str) -> bool {
     CRITICAL_NO_THROTTLE.contains(&low.as_str())
 }
 
-fn is_protected_pid(pid: u32) -> bool {
+pub(crate) fn is_protected_pid(pid: u32) -> bool {
     if pid == 0 || pid == 4 || pid == std::process::id() {
         return true;
     }
@@ -737,7 +746,7 @@ pub fn set_priority_pids(pids: &[u32], prio: PrioClass) -> usize {
     pids.iter().filter(|&&pid| set_priority(pid, prio)).count()
 }
 
-static ECO_ORIG_PRIO: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+static ECO_ORIG_PRIO: Mutex<Option<HashMap<u32, (Option<u64>, u32)>>> = Mutex::new(None);
 
 /// Consulta se o processo está em Modo Eficiência (EcoQoS `EXECUTION_SPEED`).
 pub fn is_eco_qos(pid: u32) -> bool {
@@ -794,6 +803,7 @@ pub fn set_eco_qos(pid: u32, enable: bool) -> bool {
         )
         .is_ok();
         if ok {
+            let ct = process_creation_time(pid);
             if enable {
                 if cur_prio != 0 && cur_prio != IDLE_PRIORITY_CLASS.0 && cur_prio != REALTIME_PRIORITY_CLASS.0 {
                     if let Ok(mut guard) = ECO_ORIG_PRIO.lock() {
@@ -801,7 +811,16 @@ pub fn set_eco_qos(pid: u32, enable: bool) -> bool {
                         if map.len() > 256 {
                             map.retain(|&k, _| is_alive(k));
                         }
-                        map.entry(pid).or_insert(cur_prio);
+                        match map.get_mut(&pid) {
+                            Some((saved_ct, saved_prio)) if *saved_ct != ct => {
+                                *saved_ct = ct;
+                                *saved_prio = cur_prio;
+                            }
+                            None => {
+                                map.insert(pid, (ct, cur_prio));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 let _ = SetPriorityClass(h, IDLE_PRIORITY_CLASS);
@@ -810,7 +829,14 @@ pub fn set_eco_qos(pid: u32, enable: bool) -> bool {
                     .lock()
                     .ok()
                     .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&pid)));
-                if let Some(orig) = saved.and_then(PrioClass::from_win32) {
+                let matched_orig = saved.and_then(|(saved_ct, orig)| {
+                    if saved_ct.is_some() && saved_ct == ct {
+                        PrioClass::from_win32(orig)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(orig) = matched_orig {
                     let _ = SetPriorityClass(h, orig.to_win32());
                 } else if cur_prio == IDLE_PRIORITY_CLASS.0 {
                     let _ = SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
@@ -965,7 +991,7 @@ impl ProcRule {
 pub struct ProcRulesStore {
     pub probalance_on: bool,
     rules: HashMap<String, ProcRule>,
-    applied_pid_gen: HashMap<u32, ProcRule>,
+    applied_pid_gen: HashMap<u32, (Option<u64>, ProcRule)>,
     dirty: bool,
 }
 
@@ -976,6 +1002,7 @@ impl ProcRulesStore {
 
     pub fn parse_ini(text: &str) -> Self {
         let mut store = Self::default();
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -1120,15 +1147,25 @@ impl ProcRulesStore {
         for p in procs {
             let key = p.exe.to_ascii_lowercase();
             let Some(&rule) = self.rules.get(&key) else { continue };
+            let ct = process_creation_time(p.pid);
             let prev = self.applied_pid_gen.get(&p.pid).copied();
-            if prev == Some(rule) {
+            if prev.is_some_and(|(saved_ct, saved_rule)| saved_ct == ct && saved_rule == rule) {
                 continue;
             }
-            if prev.is_some_and(|old| old.eco_qos) && !rule.eco_qos {
-                let _ = set_eco_qos(p.pid, false);
+            if let Some((saved_ct, old)) = prev {
+                if saved_ct == ct {
+                    if old.eco_qos && !rule.eco_qos {
+                        let _ = set_eco_qos(p.pid, false);
+                    }
+                    if old.cpu_sets != crate::sys::cpusets::MODE_DEFAULT
+                        && rule.cpu_sets == crate::sys::cpusets::MODE_DEFAULT
+                    {
+                        let _ = crate::sys::cpusets::apply_or_reset(p.pid, crate::sys::cpusets::MODE_DEFAULT);
+                    }
+                }
             }
             apply_rule_to_pid(p.pid, rule);
-            self.applied_pid_gen.insert(p.pid, rule);
+            self.applied_pid_gen.insert(p.pid, (ct, rule));
         }
     }
 }
@@ -1288,7 +1325,7 @@ impl ProBalanceEngine {
         }
 
         // 2) Avaliação de candidatos sob carga alta do sistema.
-        if total_cpu < PROBALANCE_SYS_CPU_TRIGGER {
+        if !total_cpu.is_finite() || total_cpu < PROBALANCE_SYS_CPU_TRIGGER {
             self.high_streak.clear();
             return actions;
         }
@@ -1306,7 +1343,7 @@ impl ProBalanceEngine {
                 || in_fg_lineage(parents, s.pid, fg_pid)
                 || (visible_unminimized && total_cpu < 80.0);
 
-            if excluded || s.cpu < PROBALANCE_PROC_CPU_TRIGGER {
+            if excluded || !s.cpu.is_finite() || s.cpu < PROBALANCE_PROC_CPU_TRIGGER {
                 self.high_streak.remove(&s.pid);
                 continue;
             }
@@ -1362,6 +1399,7 @@ pub struct ManagerUiState {
 struct ProcManager {
     rules: ProcRulesStore,
     probalance: ProBalanceEngine,
+    restrained_ct: HashMap<u32, Option<u64>>,
     manual_eco_pids: HashSet<u32>,
     manual_cpu_modes: HashMap<String, u8>,
     last_eval: Option<Instant>,
@@ -1384,12 +1422,53 @@ impl ProcManager {
         Self {
             rules,
             probalance: ProBalanceEngine::default(),
+            restrained_ct: HashMap::new(),
             manual_eco_pids: HashSet::new(),
             manual_cpu_modes: HashMap::new(),
             last_eval: None,
             ui_state,
             gen: 1,
         }
+    }
+
+    fn restore_pid(&mut self, pid: u32, orig_prio: PrioClass, reset_cpu_sets: bool) {
+        let saved_ct = self.restrained_ct.remove(&pid).flatten();
+        let cur_ct = process_creation_time(pid);
+        // Evita alterar outro processo se o Windows reusou o PID antes da restauração.
+        if saved_ct.is_some() && cur_ct != saved_ct {
+            return;
+        }
+        let _ = set_priority(pid, orig_prio);
+        if reset_cpu_sets {
+            let _ = crate::sys::cpusets::apply_or_reset(pid, crate::sys::cpusets::MODE_DEFAULT);
+        }
+    }
+
+    fn restore_all_restrained(&mut self) -> bool {
+        let empty_set = HashSet::new();
+        let empty_map = HashMap::new();
+        let actions = self.probalance.evaluate(
+            false,
+            0.0,
+            &[],
+            0,
+            &empty_set,
+            &empty_set,
+            &empty_map,
+            |_| false,
+            std::process::id(),
+            false,
+            |_| None,
+        );
+        let mut changed = false;
+        for act in actions {
+            if let ProBalanceAction::Restore { pid, orig_prio, reset_cpu_sets } = act {
+                self.restore_pid(pid, orig_prio, reset_cpu_sets);
+                changed = true;
+            }
+        }
+        self.restrained_ct.clear();
+        changed
     }
 
     fn rebuild_ui_state(&mut self) {
@@ -1406,10 +1485,28 @@ impl ProcManager {
     }
 
     fn run_eval(&mut self, snap: &crate::sys::monitor::Snapshot, win: &UiWindowSnap) {
+        // Quando ProBalance está desligado, restaura todos os processos imediatamente mesmo com snapshot vazio.
+        if !self.rules.probalance_on && self.probalance.active_count() > 0 {
+            if self.restore_all_restrained() {
+                self.rebuild_ui_state();
+            }
+        }
+        // Nunca poda `restrained`/`manual_eco_pids`/`applied_pid_gen` com lista de processos ainda vazia.
+        if snap.procs.is_empty() {
+            self.rules.save();
+            self.last_eval = Some(Instant::now());
+            return;
+        }
+
         let live: HashSet<u32> = snap.procs.iter().map(|p| p.pid).collect();
         let eco_before = self.manual_eco_pids.len();
         self.manual_eco_pids.retain(|pid| live.contains(pid));
         let mut changed = self.manual_eco_pids.len() != eco_before;
+        if !self.manual_cpu_modes.is_empty() {
+            let live_exes: HashSet<String> = snap.procs.iter().map(|p| p.exe.to_ascii_lowercase()).collect();
+            self.manual_cpu_modes.retain(|exe, _| live_exes.contains(exe));
+        }
+        self.restrained_ct.retain(|pid, _| live.contains(pid));
 
         // 1) Avalia e aplica ProBalance ANTES das regras persistentes: se uma regra do usuário
         // acabou de ser criada para o exe, o Restore do ProBalance devolve o estado limpo primeiro
@@ -1443,7 +1540,9 @@ impl ProcManager {
         for act in actions {
             match act {
                 ProBalanceAction::Restrain { pid, orig_prio, use_e_cores } => {
+                    let ct = process_creation_time(pid);
                     if set_priority(pid, PrioClass::BelowNormal) {
+                        self.restrained_ct.insert(pid, ct);
                         if use_e_cores {
                             let _ = crate::sys::cpusets::apply_or_reset(pid, crate::sys::cpusets::MODE_EFFICIENCY);
                         }
@@ -1455,13 +1554,11 @@ impl ProcManager {
                         changed = true;
                     } else {
                         self.probalance.forget_restrained(pid, true);
+                        self.restrained_ct.remove(&pid);
                     }
                 }
                 ProBalanceAction::Restore { pid, orig_prio, reset_cpu_sets } => {
-                    let _ = set_priority(pid, orig_prio);
-                    if reset_cpu_sets {
-                        let _ = crate::sys::cpusets::apply_or_reset(pid, crate::sys::cpusets::MODE_DEFAULT);
-                    }
+                    self.restore_pid(pid, orig_prio, reset_cpu_sets);
                     changed = true;
                 }
             }
@@ -1483,6 +1580,28 @@ static PROC_MGR: OnceLock<Mutex<ProcManager>> = OnceLock::new();
 
 fn mgr() -> &'static Mutex<ProcManager> {
     PROC_MGR.get_or_init(|| Mutex::new(ProcManager::new()))
+}
+
+/// True quando o ProBalance está ativo, há processos contidos ou existem regras persistentes salvas.
+pub fn manager_active() -> bool {
+    let m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    m.rules.probalance_on || !m.rules.rules.is_empty() || m.probalance.active_count() > 0
+}
+
+/// Devolve o estado leve cacheado para a UI sem rodar avaliação/I/O em `WM_PAINT`.
+pub fn cached_manager_state() -> Arc<ManagerUiState> {
+    let m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(&m.ui_state)
+}
+
+/// Restaura todos os processos contidos pelo ProBalance e grava regras pendentes ao fechar o Prisma.
+pub fn shutdown() {
+    if let Some(lock) = PROC_MGR.get() {
+        let mut m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = m.restore_all_restrained();
+        m.rules.save();
+        m.rebuild_ui_state();
+    }
 }
 
 /// Atualiza regras automáticas e ProBalance no máximo 1 vez por segundo e devolve o estado leve para a UI.
@@ -1527,6 +1646,7 @@ pub fn apply_priority_for_exe(exe: &str, pids: &[u32], prio: PrioClass) -> usize
     let had_eco_rule = m.rules.get(exe).is_some_and(|r| r.eco_qos);
     for &pid in pids {
         m.probalance.forget_restrained(pid, false);
+        m.restrained_ct.remove(&pid);
         if prio != PrioClass::Idle && (m.manual_eco_pids.remove(&pid) || had_eco_rule || is_eco_qos(pid)) {
             let _ = set_eco_qos(pid, false);
         }
@@ -1540,7 +1660,11 @@ pub fn apply_priority_for_exe(exe: &str, pids: &[u32], prio: PrioClass) -> usize
         m.rules.set(exe, r);
         if let Some(norm) = m.rules.get(exe) {
             for &pid in pids {
-                m.rules.applied_pid_gen.insert(pid, norm);
+                m.rules.applied_pid_gen.insert(pid, (process_creation_time(pid), norm));
+            }
+        } else {
+            for &pid in pids {
+                m.rules.applied_pid_gen.remove(&pid);
             }
         }
         m.rules.save();
@@ -1554,6 +1678,7 @@ pub fn apply_eco_for_exe(exe: &str, pids: &[u32], enable: bool) -> usize {
     let mut ok = 0usize;
     for &pid in pids {
         m.probalance.forget_restrained(pid, false);
+        m.restrained_ct.remove(&pid);
         if set_eco_qos(pid, enable) {
             ok += 1;
             if enable {
@@ -1571,11 +1696,13 @@ pub fn apply_eco_for_exe(exe: &str, pids: &[u32], enable: bool) -> usize {
             r.prio = None;
         }
         m.rules.set(exe, r);
-        for &pid in pids {
-            if r.is_empty() {
+        if let Some(norm) = m.rules.get(exe) {
+            for &pid in pids {
+                m.rules.applied_pid_gen.insert(pid, (process_creation_time(pid), norm));
+            }
+        } else {
+            for &pid in pids {
                 m.rules.applied_pid_gen.remove(&pid);
-            } else {
-                m.rules.applied_pid_gen.insert(pid, r);
             }
         }
         m.rules.save();
@@ -1588,7 +1715,11 @@ pub fn apply_cpusets_for_exe(exe: &str, pids: &[u32], mode: u8) -> usize {
     let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
     let mut ok = 0usize;
     for &pid in pids {
+        if is_protected_pid(pid) {
+            continue;
+        }
         m.probalance.forget_restrained(pid, false);
+        m.restrained_ct.remove(&pid);
         if crate::sys::cpusets::apply_or_reset(pid, mode) {
             ok += 1;
         }
@@ -1596,17 +1727,19 @@ pub fn apply_cpusets_for_exe(exe: &str, pids: &[u32], mode: u8) -> usize {
     let key = exe.to_ascii_lowercase();
     if mode == crate::sys::cpusets::MODE_DEFAULT {
         m.manual_cpu_modes.remove(&key);
-    } else {
+    } else if ok > 0 {
         m.manual_cpu_modes.insert(key, mode);
     }
     if let Some(mut r) = m.rules.get(exe) {
         r.cpu_sets = mode;
         m.rules.set(exe, r);
-        for &pid in pids {
-            if r.is_empty() {
+        if let Some(norm) = m.rules.get(exe) {
+            for &pid in pids {
+                m.rules.applied_pid_gen.insert(pid, (process_creation_time(pid), norm));
+            }
+        } else {
+            for &pid in pids {
                 m.rules.applied_pid_gen.remove(&pid);
-            } else {
-                m.rules.applied_pid_gen.insert(pid, r);
             }
         }
         m.rules.save();
@@ -1617,14 +1750,25 @@ pub fn apply_cpusets_for_exe(exe: &str, pids: &[u32], mode: u8) -> usize {
 
 pub fn save_rule_for_exe(exe: &str, pids: &[u32], rule: ProcRule) {
     let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    let prev_rule = m.rules.get(exe);
     for &pid in pids {
         m.probalance.forget_restrained(pid, false);
+        m.restrained_ct.remove(&pid);
     }
     m.rules.set(exe, rule);
     if let Some(norm) = m.rules.get(exe) {
         for &pid in pids {
+            if prev_rule.is_some_and(|old| old.eco_qos) && !norm.eco_qos {
+                let _ = set_eco_qos(pid, false);
+                m.manual_eco_pids.remove(&pid);
+            }
+            if prev_rule.is_some_and(|old| old.cpu_sets != crate::sys::cpusets::MODE_DEFAULT)
+                && norm.cpu_sets == crate::sys::cpusets::MODE_DEFAULT
+            {
+                let _ = crate::sys::cpusets::apply_or_reset(pid, crate::sys::cpusets::MODE_DEFAULT);
+            }
             apply_rule_to_pid(pid, norm);
-            m.rules.applied_pid_gen.insert(pid, norm);
+            m.rules.applied_pid_gen.insert(pid, (process_creation_time(pid), norm));
             if norm.eco_qos {
                 m.manual_eco_pids.insert(pid);
             }
