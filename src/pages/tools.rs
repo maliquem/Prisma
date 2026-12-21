@@ -7,6 +7,11 @@ use crate::sys::disks::Level;
 use crate::sys::tools::{self, cmd, native, neutral, simple, Enc, Step};
 use crate::sys::{events, reg};
 
+/// Estado local da opção DoH em `Ferramentas -> Trocar DNS`.
+thread_local! {
+    static TOOL_DNS_DOH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 /// Executáveis da ferramenta em curso para o botão `Parar` encerrar apenas filhos diretos do Prisma.
 static ACTIVE_EXES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -62,7 +67,7 @@ const LIST: &[Item] = &[
     Item { id: Id::Retrim, group: "Disco", title: "Otimizar SSD (TRIM)", desc: "Avisa o SSD sobre o espaço livre. Só para SSD saudável.", writes: true, time: "< 5 s" },
     Item { id: Id::Flush, group: "Rede", title: "Limpar cache de DNS", desc: "Primeiro degrau quando sites não abrem. Não tem efeito colateral.", writes: false, time: "< 1 s" },
     Item { id: Id::NetReset, group: "Rede", title: "Refazer a pilha de rede", desc: "Segundo degrau: Winsock e TCP/IP. Salva o estado atual antes. Pede reinício.", writes: true, time: "~5 s" },
-    Item { id: Id::Dns, group: "Rede", title: "Trocar DNS", desc: "Muda o servidor de nomes do adaptador. DNS criptografado se ativa em Configurações, Rede.", writes: true, time: "< 2 s" },
+    Item { id: Id::Dns, group: "Rede", title: "Trocar DNS", desc: "Muda o servidor de nomes do adaptador (IPv4 + IPv6), ativa DoH nativo no Windows 11 e limpa o cache DNS.", writes: true, time: "< 2 s" },
     Item { id: Id::Clean, group: "Limpeza", title: "Limpar arquivos do sistema", desc: "Temporários, restos de atualização e relatórios. Não toca em Windows.old, Lixeira, Downloads nem shaders.", writes: true, time: "1–3 min" },
     Item { id: Id::Winget, group: "Programas", title: "Ver programas desatualizados", desc: "Lista o que tem versão nova pelo winget.", writes: false, time: "~5 s" },
     Item { id: Id::WingetAll, group: "Programas", title: "Atualizar todos os programas", desc: "Atualiza pelo winget, um por um, sem janelas.", writes: true, time: "2–10 min" },
@@ -88,13 +93,6 @@ const PANELS: &[(&str, &str, &str)] = &[
     ("Inicialização", "msconfig", ""),
     ("Recursos", "resmon", ""),
     ("Todas as opções", "explorer", "shell:::{ED7BA470-8E54-465E-825C-99712043E01C}"),
-];
-
-const DNS: &[(&str, &str, &str)] = &[
-    ("Automático do roteador", "", ""),
-    ("Cloudflare", "1.1.1.1", "1.0.0.1"),
-    ("Google", "8.8.8.8", "8.8.4.4"),
-    ("Quad9", "9.9.9.9", "149.112.112.112"),
 ];
 
 const CHK_MODES: [&str; 4] = ["Só verificar, sem reparar", "Reparar online (/scan)", "Corrigir (/f)", "Corrigir e ler a superfície (/r)"];
@@ -311,18 +309,29 @@ fn plan(id: Id, app: &mut App, letter: char) -> Option<(Vec<Step>, tools::Verdic
         }
         Id::Dns => {
             let name = app.nets.iter().filter(|n| n.up).nth(app.tool_net).map(|n| n.name.clone())?;
-            let (_, a, b) = DNS[app.tool_dns];
-            app.log(&format!("trocou DNS de {name} para {}", if a.is_empty() { "automático" } else { a }));
+            let presets = crate::sys::nets::DNS_PRESETS;
+            let preset = presets[app.tool_dns.min(presets.len() - 1)];
+            let doh_on = TOOL_DNS_DOH.with(|c| c.get());
+            app.log(&format!(
+                "trocou DNS de {name} para {}",
+                if preset.v4_primary.is_empty() { "automático" } else { preset.name }
+            ));
             let n = format!("name={name}");
             let mut s = vec![];
-            if a.is_empty() {
-                s.push(cmd("Voltando ao automático", "netsh", &["interface", "ipv4", "set", "dnsservers", &n, "source=dhcp"], Enc::Utf8));
+            if preset.v4_primary.is_empty() {
+                s.push(cmd("IPv4 automático (DHCP)", "netsh", &["interface", "ipv4", "set", "dnsservers", &n, "source=dhcp"], Enc::Utf8));
             } else {
-                s.push(cmd("Servidor principal", "netsh", &["interface", "ipv4", "set", "dnsservers", &n, "static", a, "primary"], Enc::Utf8));
-                s.push(cmd("Servidor secundário", "netsh", &["interface", "ipv4", "add", "dnsservers", &n, b, "index=2"], Enc::Utf8));
+                s.push(cmd("IPv4 principal", "netsh", &["interface", "ipv4", "set", "dnsservers", &n, "static", preset.v4_primary, "primary"], Enc::Utf8));
+                s.push(cmd("IPv4 secundário", "netsh", &["interface", "ipv4", "add", "dnsservers", &n, preset.v4_secondary, "index=2"], Enc::Utf8));
             }
-            s.push(cmd("Conferindo", "netsh", &["interface", "ipv4", "show", "dnsservers", &n], Enc::Utf8));
-            (s, simple("DNS alterado. Confira acima.", "Não funcionou"))
+            let adapter_for_v6 = name.clone();
+            s.push(native("IPv6 e DNS criptografado (DoH)", move |l| {
+                crate::sys::nets::apply_dns_ipv6_and_doh(&adapter_for_v6, &preset, doh_on, l);
+                true
+            }));
+            s.push(cmd("Limpando cache de DNS", "ipconfig", &["/flushdns"], Enc::Oem));
+            s.push(cmd("Conferindo IPv4", "netsh", &["interface", "ipv4", "show", "dnsservers", &n], Enc::Utf8));
+            (s, simple("DNS alterado (IPv4 + IPv6) e cache limpo. Confira acima.", "Não funcionou"))
         }
         Id::Clean => {
             const KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VolumeCaches";
@@ -675,7 +684,16 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if it.id == Id::Dns {
         let sw = ((pw - 10.0) / 2.0).max(150.0);
         dns_at = Some(rect(px, y, sw, 40.0));
-        y += 50.0;
+        y += 48.0;
+        let presets = crate::sys::nets::DNS_PRESETS;
+        let sel_dns = app.tool_dns.min(presets.len() - 1);
+        if sel_dns > 0 {
+            let mut doh = TOOL_DNS_DOH.with(|c| c.get());
+            if ui.switch("tool-dns-doh", rect(px, y, pw, 28.0), "Ativar DNS criptografado (DoH nativo do Windows 11)", &mut doh) {
+                TOOL_DNS_DOH.with(|c| c.set(doh));
+            }
+            y += 34.0;
+        }
         if active_nets.is_empty() {
             blocked = Some("Nenhum adaptador de rede ativo.".to_string());
         }
@@ -772,11 +790,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // Listas por último, para abrirem por cima do resto.
     if let Some(s) = dns_at {
-        let opts: Vec<String> = DNS
+        let presets = crate::sys::nets::DNS_PRESETS;
+        let opts: Vec<String> = presets
             .iter()
-            .map(|(n, a, b)| if a.is_empty() { (*n).to_string() } else { format!("{n} ({a} / {b})") })
+            .map(|p| {
+                if p.v4_primary.is_empty() {
+                    p.name.to_string()
+                } else {
+                    format!("{} ({} / {})", p.name, p.v4_primary, p.v4_secondary)
+                }
+            })
             .collect();
-        let mut v = app.tool_dns;
+        let mut v = app.tool_dns.min(presets.len() - 1);
         if ui.select("dns", s, &opts, &mut v) {
             app.tool_dns = v;
         }
@@ -832,5 +857,19 @@ mod tests {
         assert!(same_drive("F:\\Arquivos", "f:\\Backup"));
         assert!(!same_drive("F:\\Arquivos", "D:\\Backup"));
         assert!(!same_drive("", "D:\\Backup"));
+    }
+
+    #[test]
+    fn dns_presets_cover_all_six_providers_with_ipv6_and_doh() {
+        let presets = crate::sys::nets::DNS_PRESETS;
+        assert_eq!(presets.len(), 6);
+        assert!(presets[0].v4_primary.is_empty());
+        let names: Vec<&str> = presets.iter().skip(1).map(|p| p.name).collect();
+        assert_eq!(names, ["Cloudflare", "Google", "Quad9", "AdGuard", "OpenDNS"]);
+        for p in presets.iter().skip(1) {
+            assert!(!p.v4_primary.is_empty() && !p.v4_secondary.is_empty());
+            assert!(!p.v6_primary.is_empty() && !p.v6_secondary.is_empty());
+            assert!(p.doh.starts_with("https://"));
+        }
     }
 }
