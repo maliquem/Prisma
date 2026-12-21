@@ -6,6 +6,7 @@ pub mod autohdr;
 pub mod autostart;
 pub mod avsync;
 pub mod catalog;
+pub mod cleaner;
 pub mod cputemp;
 pub mod cpusets;
 pub mod diag;

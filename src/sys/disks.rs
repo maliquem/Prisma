@@ -299,6 +299,51 @@ pub struct Health {
     pub is_nvme: bool,
 }
 
+/// Taxa média de escrita diária (GB/dia) quando há dados escritos e ao menos 24h ligadas.
+pub fn daily_write_gb(written_bytes: u64, hours: u64) -> Option<f64> {
+    if written_bytes == 0 || hours < 24 {
+        return None;
+    }
+    let days = hours as f64 / 24.0;
+    Some((written_bytes as f64 / 1e9) / days)
+}
+
+/// Projeção de vida útil restante em anos com base no desgaste (`100 - life_pct`) e horas ligadas (`>= 24h`).
+pub fn estimated_remaining_years(life_pct: u32, hours: u64) -> Option<f64> {
+    if hours < 24 {
+        return None;
+    }
+    if life_pct == 0 {
+        return Some(0.0);
+    }
+    let used = 100u32.saturating_sub(life_pct);
+    if used == 0 {
+        return None;
+    }
+    let years_used = hours as f64 / (24.0 * 365.25);
+    Some((years_used * (life_pct as f64 / used as f64)).min(50.0))
+}
+
+fn fmt_daily_write(gb_day: f64) -> String {
+    if gb_day >= 100.0 {
+        format!("{gb_day:.0} GB/dia")
+    } else {
+        format!("{gb_day:.1} GB/dia").replace('.', crate::i18n::comma())
+    }
+}
+
+fn fmt_remaining_years(years: f64) -> String {
+    if years >= 50.0 {
+        "> 50 anos".to_string()
+    } else if years <= 0.0 {
+        "< 1 mês".to_string()
+    } else if years < 1.0 {
+        format!("~{:.0} meses", (years * 12.0).max(1.0))
+    } else {
+        format!("~{years:.1} anos").replace('.', crate::i18n::comma())
+    }
+}
+
 pub(crate) fn parse_nvme_log(d: &[u8]) -> Option<Health> {
     if d.len() < 176 || !d.iter().any(|&b| b != 0) {
         return None;
@@ -379,11 +424,17 @@ pub(crate) fn parse_nvme_log(d: &[u8]) -> Option<Health> {
         }
     };
     let mut details = vec![("Vida útil restante".into(), format!("{life}%"))];
+    if let Some(rem) = estimated_remaining_years(life, hours) {
+        details.push(("Vida útil estimada".into(), fmt_remaining_years(rem)));
+    }
     if spare_valid {
         details.push(("Reserva disponível".into(), format!("{spare}% (mínimo {spare_min}%)")));
     }
+    details.push(("Total escrito".into(), fmt_io(written)));
+    if let Some(gb_day) = daily_write_gb(written, hours) {
+        details.push(("Média de escrita".into(), fmt_daily_write(gb_day)));
+    }
     details.extend([
-        ("Total escrito".into(), fmt_io(written)),
         ("Total lido".into(), fmt_io(read)),
         ("Vezes ligado".into(), cycles.to_string()),
         ("Desligamentos incorretos".into(), unsafe_off.to_string()),
@@ -391,6 +442,9 @@ pub(crate) fn parse_nvme_log(d: &[u8]) -> Option<Health> {
     ]);
     if err_log > 0 {
         details.push(("Erros no log NVMe".into(), err_log.to_string()));
+    }
+    if temp_warn_min > 0 {
+        details.push(("Tempo em temp. elevada".into(), format!("{temp_warn_min} min")));
     }
     if temp_crit_min > 0 {
         details.push(("Tempo em temp. crítica".into(), format!("{temp_crit_min} min")));
@@ -627,6 +681,11 @@ fn judge_smart(attrs: &[Attr], failing: bool, ssd: bool) -> Health {
     let mut details = Vec::new();
     if let Some(l) = life {
         details.push(("Vida útil restante".to_string(), format!("{l}%")));
+        if let Some(h) = hours {
+            if let Some(rem) = estimated_remaining_years(l, h) {
+                details.push(("Vida útil estimada".to_string(), fmt_remaining_years(rem)));
+            }
+        }
     }
     details.extend([
         ("Setores realocados".to_string(), realloc.to_string()),
@@ -764,6 +823,8 @@ pub enum Job {
     /// Partição nova no espaço livre: tamanho em GB, ou None para todo o maior espaço livre.
     Create { disk: u32, gb: Option<u64>, fs: usize, label: String },
     Resize { letter: char, gb: u64 },
+    /// Otimização de volume: ReTrim em SSD ou Defrag em HD.
+    Optimize { letter: char, ssd: bool },
 }
 
 /// Rótulo aceito pelo sistema de arquivos: sem caracteres de controle nem os proibidos, no tamanho dele.
@@ -798,7 +859,13 @@ fn gb_bytes(gb: u64) -> u64 {
 /// letras do disco onde ele está.
 pub fn refuse(job: &Job, windows: char, system: &[char]) -> std::result::Result<(), &'static str> {
     let letter = match job {
-        Job::Scan(l) | Job::Delete(l) | Job::Repair { letter: l, .. } | Job::Format { letter: l, .. } | Job::Letter { letter: l, .. } | Job::Resize { letter: l, .. } => Some(*l),
+        Job::Scan(l)
+        | Job::Delete(l)
+        | Job::Repair { letter: l, .. }
+        | Job::Format { letter: l, .. }
+        | Job::Letter { letter: l, .. }
+        | Job::Resize { letter: l, .. }
+        | Job::Optimize { letter: l, .. } => Some(*l),
         Job::Create { .. } => None,
     };
     if letter.is_some_and(|l| !l.is_ascii_uppercase()) {
@@ -854,6 +921,10 @@ pub fn script(job: &Job, windows: char, system: &[char], log: &str) -> std::resu
              $p | Resize-Partition -Size {} -ErrorAction Stop\nSay '@@fim 0'",
             gb_bytes(*gb)
         ),
+        Job::Optimize { letter, ssd } => {
+            let flag = if *ssd { "-ReTrim" } else { "-Defrag" };
+            format!("Optimize-Volume -DriveLetter {letter} {flag} -Verbose 4>&1 2>&1 | ForEach-Object {{ Say $_ }}\nSay '@@fim 0'")
+        }
     };
     Ok(format!(
         "$log = {}\nfunction Say($t) {{ Add-Content -LiteralPath $log -Value $t -Encoding UTF8 }}\ntry {{\n{body}\n}} catch {{ Say $_.Exception.Message; Say '@@fim -1' }}\n",
@@ -875,7 +946,13 @@ pub fn target(list: &[Disk], job: &Job) -> Option<String> {
         Job::Create { disk, .. } => {
             return list.iter().find(|d| d.number == *disk).map(|d| format!("{}|{}|{}", d.name, d.serial, d.size));
         }
-        Job::Scan(l) | Job::Delete(l) | Job::Repair { letter: l, .. } | Job::Format { letter: l, .. } | Job::Letter { letter: l, .. } | Job::Resize { letter: l, .. } => *l,
+        Job::Scan(l)
+        | Job::Delete(l)
+        | Job::Repair { letter: l, .. }
+        | Job::Format { letter: l, .. }
+        | Job::Letter { letter: l, .. }
+        | Job::Resize { letter: l, .. }
+        | Job::Optimize { letter: l, .. } => *l,
     };
     list.iter().flat_map(|d| &d.volumes).find(|v| v.letter == letter).map(|v| format!("{}|{}", v.label, v.total))
 }
@@ -1091,5 +1168,39 @@ mod tests {
         let h_ssd = judge_smart(&worn_ssd, false, true);
         assert_eq!(h_ssd.life_pct, Some(0));
         assert_eq!(h_ssd.level, Level::Warn);
+    }
+
+    #[test]
+    fn tbw_burn_rate_lifespan_and_optimize_job() {
+        assert_eq!(daily_write_gb(0, 100), None);
+        assert_eq!(daily_write_gb(100_000_000_000, 12), None);
+        let rate = daily_write_gb(1_000_000_000_000, 240).unwrap(); // 1000 GB em 10 dias = 100 GB/dia
+        assert!((rate - 100.0).abs() < 0.01);
+
+        assert_eq!(estimated_remaining_years(100, 1000), None);
+        assert_eq!(estimated_remaining_years(90, 10), None);
+        assert_eq!(estimated_remaining_years(0, 1000), Some(0.0));
+        // 50% usado em 1 ano (~8766h) -> ~1.0 ano restante.
+        let rem = estimated_remaining_years(50, 8766).unwrap();
+        assert!((rem - 1.0).abs() < 0.05);
+
+        // NVMe log com escrita + horas gera detalhes de média diária e vida útil estimada.
+        let mut d = [0u8; 512];
+        d[1..3].copy_from_slice(&310u16.to_le_bytes());
+        d[3] = 100;
+        d[4] = 10;
+        d[5] = 10; // 90% restante
+        d[48..56].copy_from_slice(&2_000_000u64.to_le_bytes()); // ~1.024 TB
+        d[128..136].copy_from_slice(&2400u64.to_le_bytes()); // 100 dias
+        let h = parse_nvme_log(&d).unwrap();
+        assert!(h.details.iter().any(|(k, v)| k == "Média de escrita" && v.contains("GB/dia")));
+        assert!(h.details.iter().any(|(k, v)| k == "Vida útil estimada" && v.contains("anos")));
+
+        // Optimize-Volume gera -ReTrim para SSD e -Defrag para HD, inclusive no volume C:.
+        let s_ssd = run(Job::Optimize { letter: 'C', ssd: true }).unwrap();
+        assert!(s_ssd.contains("Optimize-Volume -DriveLetter C -ReTrim -Verbose"), "{s_ssd}");
+        let s_hdd = run(Job::Optimize { letter: 'E', ssd: false }).unwrap();
+        assert!(s_hdd.contains("Optimize-Volume -DriveLetter E -Defrag -Verbose"), "{s_hdd}");
+        assert!(run(Job::Optimize { letter: 'c', ssd: true }).is_err());
     }
 }

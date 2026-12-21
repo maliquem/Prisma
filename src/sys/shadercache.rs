@@ -52,6 +52,14 @@ pub fn d3ds_cache_dir() -> PathBuf {
     local_app_data().join("D3DSCache")
 }
 
+pub fn amd_dx_cache_dir() -> PathBuf {
+    local_app_data().join("AMD\\DxCache")
+}
+
+pub fn amd_gl_cache_dir() -> PathBuf {
+    local_app_data().join("AMD\\GLCache")
+}
+
 /// Varre uma pasta de cache com limite de entradas e tempo, sem seguir reparse points/junções.
 pub fn scan_dir_stats(root: &Path, max_entries: usize, deadline: Instant) -> DirStats {
     let mut out = DirStats::default();
