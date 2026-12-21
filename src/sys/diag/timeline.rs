@@ -425,26 +425,9 @@ fn build_attribution(cyc: &CycleTimeline) -> String {
     }
 }
 
-pub fn collect(elevated: bool) -> (TimelineInfo, Vec<NtfsStall>) {
+/// Reconstrói a linha do tempo reaproveitando eventos `System` e `Application` já coletados em lote único.
+pub fn collect_from_batch(elevated: bool, system: Vec<Event>, application: Vec<Event>) -> (TimelineInfo, Vec<NtfsStall>) {
     let t30 = 30 * DAY_MS;
-    let sys_xpath = format!(
-        "*[System[(\
-            (Provider[@Name='User32'] and EventID=1074) or \
-            (Provider[@Name='EventLog'] and (EventID=6005 or EventID=6006)) or \
-            (Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=109 or EventID=577)) or \
-            (Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=12 or EventID=13)) or \
-            (Provider[@Name='Microsoft-Windows-Wininit'] and EventID=12) or \
-            (Provider[@Name='Microsoft-Windows-Ntfs'] and EventID=98) or \
-            (Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=219) or \
-            (Provider[@Name='winsrvext'] and EventID=100) or \
-            (Provider[@Name='Service Control Manager'] and EventID=7043)\
-        ) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
-    );
-    let system = events::query_channel("System", &sys_xpath, 400);
-
-    let app_xpath = format!("*[System[(EventID=1530) and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
-    let application = events::query_channel("Application", &app_xpath, 50);
-
     let ntfs_147 = query_ntfs_147(30);
 
     let vhd_xpath = format!("*[System[TimeCreated[timediff(@SystemTime) <= {t30}]]]");
@@ -467,6 +450,30 @@ pub fn collect(elevated: bool) -> (TimelineInfo, Vec<NtfsStall>) {
         diag_perf,
     });
     (info, ntfs_147)
+}
+
+#[allow(dead_code)]
+pub fn collect(elevated: bool) -> (TimelineInfo, Vec<NtfsStall>) {
+    let t30 = 30 * DAY_MS;
+    let sys_xpath = format!(
+        "*[System[(\
+            (Provider[@Name='User32'] and EventID=1074) or \
+            (Provider[@Name='EventLog'] and (EventID=6005 or EventID=6006)) or \
+            (Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=109 or EventID=577)) or \
+            (Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=12 or EventID=13)) or \
+            (Provider[@Name='Microsoft-Windows-Wininit'] and EventID=12) or \
+            (Provider[@Name='Microsoft-Windows-Ntfs'] and EventID=98) or \
+            (Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=219) or \
+            (Provider[@Name='winsrvext'] and EventID=100) or \
+            (Provider[@Name='Service Control Manager'] and EventID=7043)\
+        ) and TimeCreated[timediff(@SystemTime) <= {t30}]]]"
+    );
+    let system = events::query_channel("System", &sys_xpath, 400);
+
+    let app_xpath = format!("*[System[(EventID=1530) and TimeCreated[timediff(@SystemTime) <= {t30}]]]");
+    let application = events::query_channel("Application", &app_xpath, 50);
+
+    collect_from_batch(elevated, system, application)
 }
 
 #[cfg(test)]
@@ -536,5 +543,32 @@ mod tests {
         assert_eq!(c.phase3_boot_kernel_ms, Some(52_000));
         assert_eq!(c.boot_gap_ms, Some(45_000));
         assert!(c.boot_gap_target.as_deref().unwrap_or("").contains("F:"));
+    }
+
+    #[test]
+    fn extracts_phase1_blockers_and_diag_perf_culprits() {
+        let base = 1_765_000_000_000i64;
+        let inp = TimelineInputs {
+            system: vec![
+                ev(1074, "User32", base, vec![]),
+                ev(7043, "Service Control Manager", base + 12_000, vec![("param1", "MySlowSvc")]),
+                ev(6006, "EventLog", base + 42_000, vec![]),
+                ev(109, "Microsoft-Windows-Kernel-Power", base + 43_000, vec![]),
+                ev(577, "Microsoft-Windows-Kernel-Power", base + 48_000, vec![]),
+                ev(12, "Microsoft-Windows-Kernel-General", base + 60_000, vec![]),
+                ev(12, "Microsoft-Windows-Wininit", base + 70_000, vec![]),
+                ev(6005, "EventLog", base + 73_000, vec![]),
+            ],
+            application: vec![ev(1530, "Microsoft-Windows-User Profiles Service", base + 20_000, vec![("Detail", "registry handle open")])],
+            diag_perf: vec![
+                ev(100, "Microsoft-Windows-Diagnostics-Performance", base + 80_000, vec![("BootTime", "18500")]),
+                ev(101, "Microsoft-Windows-Diagnostics-Performance", base + 81_000, vec![("FriendlyName", "OneDrive.exe"), ("TotalTime", "3400")]),
+            ],
+            ..Default::default()
+        };
+        let tl = build_timeline(&inp);
+        assert_eq!(tl.cycles.len(), 1);
+        assert!(tl.cycles[0].phase1_blockers.len() >= 2);
+        assert!(tl.diag_perf_culprits.iter().any(|s| s.contains("OneDrive.exe")));
     }
 }

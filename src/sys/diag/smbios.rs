@@ -28,9 +28,16 @@ pub struct SmbiosInfo {
     pub board_version: String,
     pub total_slots: u32,
     pub modules: Vec<RamModule>,
+    /// SMBIOS Type 3 Chassis Type (bits 0..6): 8/9/10/11/14/30/31/32 = notebook/portátil.
+    #[serde(default)]
+    pub chassis_type: u8,
 }
 
 impl SmbiosInfo {
+    /// True quando o chassi SMBIOS Type 3 indica notebook, ultrabook ou tablet portátil.
+    pub fn is_portable_chassis(&self) -> bool {
+        matches!(self.chassis_type, 8 | 9 | 10 | 11 | 14 | 30 | 31 | 32)
+    }
     /// True quando algum pente roda abaixo da velocidade nominal (XMP/DOCP desligado).
     pub fn xmp_disabled(&self) -> bool {
         self.modules.iter().any(|m| m.rated_speed_mhz >= 2666 && m.configured_speed_mhz > 0 && m.configured_speed_mhz + 100 < m.rated_speed_mhz)
@@ -175,6 +182,9 @@ pub fn parse_raw_smbios(t: &[u8], now_ym: (u32, u32)) -> SmbiosInfo {
                 info.board_product = smbios_string(strings, s[0x05]);
                 info.board_version = smbios_string(strings, s[0x06]);
             }
+            3 if len >= 0x06 => {
+                info.chassis_type = s[0x05] & 0x7F;
+            }
             17 if len >= 0x17 => {
                 info.total_slots += 1;
                 let raw_size = u16_at(0x0C);
@@ -267,6 +277,8 @@ mod tests {
         table.extend(build_struct(0, &[1, 2, 0, 0, 3], &["American Megatrends Inc.", "2803", "04/27/2022"]));
         // Type 2: mfr=1, product=2, version=3
         table.extend(build_struct(2, &[1, 2, 3], &["ASUSTeK COMPUTER INC.", "TUF GAMING B550M-PLUS (WI-FI)", "Rev X.0x"]));
+        // Type 3: chassis type = 10 (Notebook) em offset 0x05 (index 1 em fixed)
+        table.extend(build_struct(3, &[0, 10], &[]));
         // Type 17 (len 0x22 = 34 bytes -> 30 fixed bytes after 4-byte header)
         let mut t17 = vec![0u8; 30];
         // offset 0x0C in struct = index 8 in fixed: size 16384 MB
@@ -290,5 +302,7 @@ mod tests {
         assert!(info.xmp_disabled());
         assert!(info.is_single_channel());
         assert!(!info.has_mixed_speeds());
+        assert_eq!(info.chassis_type, 10);
+        assert!(info.is_portable_chassis());
     }
 }

@@ -1,8 +1,9 @@
 //! Kernel Pool (`NonPaged` e `Paged`) sem Admin via `NtQuerySystemInformation(22)`.
 //! Faz 2 amostras separadas para detectar crescimento contínuo e resolve tags via tabela estática + scanner `.sys` em cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -267,10 +268,119 @@ fn tag_string(raw: [u8; 4]) -> String {
         .collect()
 }
 
+/// Amostra bruta de Kernel Pool para sobrepor o intervalo de espera com outros coletores (ex.: PDH).
+pub struct PoolSample {
+    raw: HashMap<[u8; 4], (u64, u64)>,
+}
+
+/// Captura instantânea do Kernel Pool sem dormir (1 syscall `NtQuerySystemInformation(22)`).
+pub fn sample_now() -> Option<PoolSample> {
+    read_raw_tags().map(|raw| PoolSample { raw })
+}
+
+/// Fecha a comparação entre duas amostras capturadas anteriormente.
+pub fn finish_snap(s1: &PoolSample, s2: &PoolSample, interval_ms: u64, scan_sys: bool) -> PoolSnap {
+    build_snap(&s1.raw, &s2.raw, interval_ms, scan_sys)
+}
+
+/// Leitura ultrarrápida (zero HashMap) do total de NonPaged Pool em bytes para o Sentinela em 2º plano.
+pub fn quick_nonpaged_bytes() -> Option<u64> {
+    let mut len = 256 * 1024u32;
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    for _ in 0..6 {
+        let mut ret = 0u32;
+        let byte_len = (buf.len() * 8) as u32;
+        let st = unsafe { NtQuerySystemInformation(SYSTEM_POOLTAG_INFORMATION, buf.as_mut_ptr() as *mut c_void, byte_len, &mut ret) };
+        if st == 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 8) };
+            if bytes.len() < 8 {
+                return None;
+            }
+            let count = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+            let header = std::mem::align_of::<SystemPoolTag>().max(4);
+            let stride = std::mem::size_of::<SystemPoolTag>();
+            let max_items = bytes.len().saturating_sub(header) / stride;
+            let n = count.min(max_items);
+            let mut total = 0u64;
+            for i in 0..n {
+                let item = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(header + i * stride) as *const SystemPoolTag) };
+                total = total.saturating_add(item.nonpaged_used as u64);
+            }
+            return Some(total);
+        }
+        if st == STATUS_INFO_LENGTH_MISMATCH {
+            len = ret.max(len.saturating_mul(2)).min(64 * 1024 * 1024);
+            buf.resize((len as usize).div_ceil(8), 0);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SysTagFileEntry {
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    mtime: u64,
+    #[serde(default)]
+    tags: HashMap<String, bool>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct SysTagCache {
-    /// filename -> (mtime_secs, matched_tags)
-    files: HashMap<String, (u64, HashMap<String, bool>)>,
+    /// filename -> (size, mtime_secs, matched_tags)
+    #[serde(default)]
+    entries: HashMap<String, SysTagFileEntry>,
+}
+
+const SCAN_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Varre qualquer `Read` em blocos de 256 KB procurando todos os tags `u32` de uma só vez,
+/// com filtro de primeiro byte (`[bool; 256]`) e sobreposição de 3 bytes entre blocos (zero alocação de 16 MB).
+pub(crate) fn scan_reader_for_tags<R: Read>(mut reader: R, needles: &HashSet<u32>, chunk_size: usize) -> HashSet<u32> {
+    let mut hits = HashSet::new();
+    if needles.is_empty() {
+        return hits;
+    }
+    let mut first_byte = [false; 256];
+    for &tag in needles {
+        first_byte[(tag & 0xFF) as usize] = true;
+    }
+    let step = chunk_size.max(16);
+    let mut buf = vec![0u8; step + 3];
+    let mut carry = 0usize;
+
+    loop {
+        let Ok(n) = reader.read(&mut buf[carry..carry + step]) else { break };
+        if n == 0 {
+            break;
+        }
+        let valid = carry + n;
+        if valid >= 4 {
+            let limit = valid - 3;
+            for i in 0..limit {
+                if first_byte[buf[i] as usize] {
+                    let word = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+                    if needles.contains(&word) {
+                        hits.insert(word);
+                        if hits.len() == needles.len() {
+                            return hits;
+                        }
+                    }
+                }
+            }
+            // Preserva os 3 últimos bytes para casar tags que atravessem a fronteira do bloco.
+            buf[0] = buf[valid - 3];
+            buf[1] = buf[valid - 2];
+            buf[2] = buf[valid - 1];
+            carry = 3;
+        } else {
+            carry = valid;
+        }
+    }
+    hits
 }
 
 fn cache_path() -> PathBuf {
@@ -337,39 +447,48 @@ fn resolve_unknown_via_sys(unknown_tags: &[[u8; 4]]) -> HashMap<[u8; 4], String>
             continue;
         }
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-        let entry_cache = cache.files.get(&name).filter(|(mt, _)| *mt == mtime);
+        let entry_cache = cache.entries.get(&name).filter(|e| e.size == len && e.mtime == mtime);
 
-        let mut need_read = false;
+        let mut pending_for_file: HashSet<u32> = HashSet::new();
         for &tag in unknown_tags {
             if found.contains_key(&tag) {
                 continue;
             }
             let ts = tag_string(tag);
-            if let Some((_, map)) = entry_cache {
-                match map.get(&ts) {
+            if let Some(ent) = entry_cache {
+                match ent.tags.get(&ts) {
                     Some(true) => {
                         found.insert(tag, name.clone());
                     }
                     Some(false) => {}
-                    None => need_read = true,
+                    None => {
+                        pending_for_file.insert(u32::from_le_bytes(tag));
+                    }
                 }
             } else {
-                need_read = true;
+                pending_for_file.insert(u32::from_le_bytes(tag));
             }
         }
-        if !need_read {
+        if pending_for_file.is_empty() {
             continue;
         }
         scanned += 1;
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let rec = cache.files.entry(name.clone()).or_insert_with(|| (mtime, HashMap::new()));
-        if rec.0 != mtime {
-            rec.0 = mtime;
-            rec.1.clear();
+        let Ok(file) = std::fs::File::open(&path) else { continue };
+        let hits = scan_reader_for_tags(file, &pending_for_file, SCAN_CHUNK_SIZE);
+        let rec = cache.entries.entry(name.clone()).or_insert_with(|| SysTagFileEntry {
+            size: len,
+            mtime,
+            tags: HashMap::new(),
+        });
+        if rec.size != len || rec.mtime != mtime {
+            rec.size = len;
+            rec.mtime = mtime;
+            rec.tags.clear();
         }
-        for &tag in unknown_tags {
-            let hit = bytes.windows(4).any(|w| w == tag);
-            rec.1.insert(tag_string(tag), hit);
+        for &word in &pending_for_file {
+            let tag = word.to_le_bytes();
+            let hit = hits.contains(&word);
+            rec.tags.insert(tag_string(tag), hit);
             if hit && !found.contains_key(&tag) {
                 found.insert(tag, name.clone());
             }
@@ -503,5 +622,23 @@ mod tests {
         assert_eq!(snap.nonpaged_delta_bytes, 30 << 20);
         assert_eq!(snap.top_nonpaged[0].tag, "#FCI");
         assert!(snap.top_nonpaged[0].is_antivirus);
+    }
+
+    #[test]
+    fn chunked_multi_tag_scanner_finds_tags_across_chunk_boundaries() {
+        let mut data = vec![0x90u8; 64];
+        // Tag 1 atravessa exatamente a fronteira de bloco de 32 bytes (índices 30..34).
+        data[30..34].copy_from_slice(b"XyZ1");
+        // Tag 2 no final do buffer (índices 60..64).
+        data[60..64].copy_from_slice(b"AbC2");
+        let t1 = u32::from_le_bytes(*b"XyZ1");
+        let t2 = u32::from_le_bytes(*b"AbC2");
+        let t3 = u32::from_le_bytes(*b"NoPe");
+        let needles: HashSet<u32> = [t1, t2, t3].into_iter().collect();
+
+        let hits = scan_reader_for_tags(std::io::Cursor::new(&data), &needles, 32);
+        assert!(hits.contains(&t1), "must detect tag straddling chunk boundary");
+        assert!(hits.contains(&t2), "must detect tag at end of stream");
+        assert!(!hits.contains(&t3));
     }
 }

@@ -2,7 +2,7 @@
 //! propostas automáticas S1/S2/S3 com aviso de risco + diário reversível, guias passo a passo e Modo Sintoma ao Vivo.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +14,11 @@ use crate::sys::diag::{
         CliKind, CommandSafety, DetectedCli,
     },
     baseline::{self, LiveDiff, ReportDelta},
-    fixes::{self, BatchResult, JournalEntry},
+    collect::ScanProgress,
+    fixes::{self, BatchResult, JournalEntry, UndoDriftReport, UndoDriftStatus},
+    history::{self, HealthTrend},
+    probes::{self, ProbeReport},
+    sentinel::{self, AnomalySentinel, BlackBoxCapture},
     AutoFix, DiagReport, Diagnosis, Domain, RiskTier, Severity, Shortcut, StepGuide,
 };
 
@@ -91,11 +95,22 @@ pub struct State {
     pub done_steps: HashSet<String>,
     pub show_journal: bool,
     pub journal: Vec<JournalEntry>,
+    pub journal_drift: HashMap<String, UndoDriftReport>,
     pub status_msg: Option<String>,
     applying_ids: Vec<String>,
+    scan_progress: Option<Arc<ScanProgress>>,
     scan_slot: Arc<Mutex<Option<Result<DiagReport, String>>>>,
     live_slot: Arc<Mutex<Option<LiveDiff>>>,
     apply_slot: Arc<Mutex<Option<BatchResult>>>,
+
+    // --- Histórico longitudinal, Sondas Ativas e Sentinela Caixa-Preta ---
+    pub history_trend: HealthTrend,
+    pub probes_running: bool,
+    pub probes_report: Option<ProbeReport>,
+    probes_slot: Arc<Mutex<Option<ProbeReport>>>,
+    pub sentinel: AnomalySentinel,
+    pub sentinel_capture_running: bool,
+    sentinel_slot: Arc<Mutex<Option<BlackBoxCapture>>>,
 
     // --- Modo separado IA (CLI) ---
     pub mode: usize,
@@ -137,11 +152,20 @@ impl Default for State {
             done_steps: HashSet::new(),
             show_journal: false,
             journal: Vec::new(),
+            journal_drift: HashMap::new(),
             status_msg: None,
             applying_ids: Vec::new(),
+            scan_progress: None,
             scan_slot: Arc::new(Mutex::new(None)),
             live_slot: Arc::new(Mutex::new(None)),
             apply_slot: Arc::new(Mutex::new(None)),
+            history_trend: HealthTrend::default(),
+            probes_running: false,
+            probes_report: None,
+            probes_slot: Arc::new(Mutex::new(None)),
+            sentinel: AnomalySentinel::default(),
+            sentinel_capture_running: false,
+            sentinel_slot: Arc::new(Mutex::new(None)),
             mode: 0,
             ai_detected: Vec::new(),
             ai_cli_idx: 0,
@@ -169,10 +193,18 @@ impl State {
     pub fn load_journal(&mut self) {
         self.journal = fixes::load_journal();
     }
+
+    pub fn refresh_journal_drift(&mut self) {
+        self.journal_drift.clear();
+        for e in &self.journal {
+            self.journal_drift.insert(e.id.clone(), fixes::inspect_undo_drift(e));
+        }
+    }
 }
 
 pub fn enter(app: &mut App) {
     app.diag.load_journal();
+    app.diag.history_trend = history::load_trend();
     app.diag.ai_history = ai::load_history();
     if app.diag.ai_detected.is_empty() {
         refresh_ai_clis(app, false);
@@ -188,15 +220,43 @@ pub fn start_scan(app: &mut App, force_admin: bool) {
     }
     app.diag.scanning = true;
     app.diag.status_msg = None;
+    let hwnd = app.main.as_ref().map_or(app.paint_window.0, |m| m.hwnd).0 as isize;
+    let progress = Arc::new(ScanProgress::new(12, hwnd));
+    app.diag.scan_progress = Some(progress.clone());
     let slot = app.diag.scan_slot.clone();
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = std::thread::Builder::new().name("diag-scan".into()).spawn(move || {
         let res = if force_admin {
             fixes::run_deep_scan_elevated()
         } else {
-            Ok(diag::scan())
+            Ok(diag::scan_with_progress(Some(progress.clone())))
         };
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        progress.wake_ui();
+    });
+    app.invalidate();
+}
+
+pub fn start_probes(app: &mut App) {
+    if app.diag.probes_running {
+        return;
+    }
+    app.diag.probes_running = true;
+    let hwnd = app.main.as_ref().map_or(app.paint_window.0, |m| m.hwnd).0 as isize;
+    let slot = app.diag.probes_slot.clone();
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let _ = std::thread::Builder::new().name("diag-probes".into()).spawn(move || {
+        let rep = probes::run_probes();
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rep);
+        if hwnd != 0 {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                    Some(windows::Win32::Foundation::HWND(hwnd as *mut std::ffi::c_void)),
+                    None,
+                    false,
+                );
+            }
+        }
     });
     app.invalidate();
 }
@@ -248,14 +308,15 @@ fn start_undo(app: &mut App, entry: JournalEntry) {
     app.invalidate();
 }
 
-/// Chamado no `TIMER_ROOM` (1 Hz) para recolher resultados das threads de diagnóstico sem travar a UI.
-pub fn tick(app: &mut App) {
+/// Recolhe resultados já concluídos das threads de diagnóstico sem esperar o próximo tick de 1 Hz.
+fn drain_completed_slots(app: &mut App) -> bool {
     let mut dirty = false;
 
     if app.diag.scanning {
         let got = app.diag.scan_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(res) = got {
             app.diag.scanning = false;
+            app.diag.scan_progress = None;
             match res {
                 Ok(rep) => {
                     if let Some(prev) = app.diag.report.take() {
@@ -273,6 +334,7 @@ pub fn tick(app: &mut App) {
                     }
                     app.diag.selected_fixes.clear();
                     app.diag.s3_ack.clear();
+                    app.diag.history_trend = history::load_trend();
                     app.diag.report = Some(rep);
                     app.diag.load_journal();
                     DOMAIN_FILTER.with(|f| *f.borrow_mut() = 0);
@@ -282,6 +344,32 @@ pub fn tick(app: &mut App) {
                     app.toast.info(&e);
                 }
             }
+            dirty = true;
+        }
+    }
+
+    if app.diag.probes_running {
+        let got = app.diag.probes_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(rep) = got {
+            app.diag.probes_running = false;
+            let msg = format!("Sondas concluídas em {:.1} s: {}", rep.duration_ms as f64 / 1000.0, rep.summary);
+            app.diag.probes_report = Some(rep);
+            app.toast.info(&msg);
+            dirty = true;
+        }
+    }
+
+    if app.diag.sentinel_capture_running {
+        let got = app.diag.sentinel_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(cap) = got {
+            app.diag.sentinel_capture_running = false;
+            let msg = format!(
+                "Caixa-Preta capturada automaticamente às {} — {}",
+                cap.captured_hms, cap.trigger_reason
+            );
+            app.diag.live_diff = Some(cap.diff.clone());
+            app.diag.sentinel.last_capture = Some(cap);
+            app.toast.info(&msg);
             dirty = true;
         }
     }
@@ -321,6 +409,9 @@ pub fn tick(app: &mut App) {
             }
             app.diag.last_batch = Some(res);
             app.diag.load_journal();
+            if app.diag.show_journal {
+                app.diag.refresh_journal_drift();
+            }
             let summary = if err_n == 0 {
                 crate::i18n::tr("{} melhoria(s) aplicada(s). Clique em Revalidar agora.").replace("{}", &ok_n.to_string())
             } else {
@@ -332,6 +423,44 @@ pub fn tick(app: &mut App) {
             if open_repair {
                 crate::pages::tools::start_repair(app);
             }
+            dirty = true;
+        }
+    }
+
+    dirty
+}
+
+/// Chamado no `TIMER_ROOM` (1 Hz) para recolher resultados das threads de diagnóstico e vigiar o Sentinela (a cada 5 s).
+pub fn tick(app: &mut App) {
+    let mut dirty = drain_completed_slots(app);
+
+    // Sentinela Caixa-Preta (opt-in, amostrado a cada 5 s com < 0.05% CPU e zero disco enquanto calmo).
+    if app.diag.sentinel.armed && !app.diag.sentinel_capture_running {
+        if let Some(reason) = app.diag.sentinel.poll() {
+            app.diag.sentinel_capture_running = true;
+            let slot = app.diag.sentinel_slot.clone();
+            let hwnd = app.main.as_ref().map_or(app.paint_window.0, |m| m.hwnd).0 as isize;
+            let hms = sentinel::local_hms();
+            let _ = std::thread::Builder::new().name("diag-sentinel".into()).spawn(move || {
+                let diff = baseline::capture_live();
+                let cap = BlackBoxCapture {
+                    captured_hms: hms,
+                    trigger_reason: reason,
+                    diff,
+                };
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cap);
+                if hwnd != 0 {
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                            Some(windows::Win32::Foundation::HWND(hwnd as *mut std::ffi::c_void)),
+                            None,
+                            false,
+                        );
+                    }
+                }
+            });
+            dirty = true;
+        } else if app.page == Page::Diag {
             dirty = true;
         }
     }
@@ -608,6 +737,8 @@ fn open_shortcut(app: &mut App, sc: &Shortcut) {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
+    // Recolhe imediatamente resultados acordados via `InvalidateRect` (zero espera de 1 s pelo tick).
+    let _ = drain_completed_slots(app);
     if app.diag.show_journal || app.diag.ai_show_history {
         ui.block();
     }
@@ -701,6 +832,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.diag.load_journal();
         app.diag.show_journal = !app.diag.show_journal;
         if app.diag.show_journal {
+            app.diag.refresh_journal_drift();
             JOURNAL_JUST_OPENED.with(|j| *j.borrow_mut() = true);
         }
     }
@@ -711,13 +843,16 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let dom_filter = DOMAIN_FILTER.with(|f| *f.borrow());
     let visible_diags: Vec<&Diagnosis> = diag_list.iter().filter(|d| domain_matches(dom_filter, d.domain)).collect();
 
-    let calc_heights = |w: f32| -> (f32, f32, f32, f32, f32) {
+    let calc_heights = |w: f32| -> (f32, f32, f32, f32, f32, f32, f32, f32) {
         let sum_h = if app.diag.report.is_some() {
             let kpi_rows = if w < 640.0 { 2.0 } else { 1.0 };
             74.0 + 10.0 + kpi_rows * 76.0 + (kpi_rows - 1.0) * 10.0
         } else {
             72.0
         };
+        let tools_h = if w < 660.0 { 92.0 } else { 52.0 };
+        let hist_h = measure_history_strip(&app.diag.history_trend, w);
+        let probe_h = measure_probes_panel(app, w);
         let ph = measure_post_banner(app, w);
         let lh = measure_live_panel(app, w);
         let dh = if app.diag.report.is_some() && !app.diag.scanning {
@@ -726,7 +861,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             0.0
         };
         let ch = if app.diag.scanning {
-            106.0
+            116.0
         } else if app.diag.report.is_none() {
             measure_empty_card(w) + 8.0
         } else if visible_diags.is_empty() {
@@ -741,19 +876,26 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         };
         let tot = sum_h
             + 12.0
+            + tools_h
+            + 12.0
+            + (if hist_h > 0.0 { hist_h + 12.0 } else { 0.0 })
+            + (if probe_h > 0.0 { probe_h + 12.0 } else { 0.0 })
             + (if ph > 0.0 { ph + 12.0 } else { 0.0 })
             + (if lh > 0.0 { lh + 12.0 } else { 0.0 })
             + (if dh > 0.0 { dh + 12.0 } else { 0.0 })
             + ch
             + 16.0;
-        (sum_h, ph, lh, dh, tot)
+        (sum_h, tools_h, hist_h, probe_h, ph, lh, dh, tot)
     };
 
-    let (mut sum_h, mut post_h, mut live_h, mut dom_h, mut total_h) = calc_heights(scroll_area.w);
+    let (mut sum_h, mut tools_h, mut hist_h, mut probe_h, mut post_h, mut live_h, mut dom_h, mut total_h) = calc_heights(scroll_area.w);
     let card_w = if total_h > scroll_area.h {
         let w = (scroll_area.w - 12.0).max(280.0);
-        let (sh, ph, lh, dh, tot) = calc_heights(w);
+        let (sh, th, hh, prh, ph, lh, dh, tot) = calc_heights(w);
         sum_h = sh;
+        tools_h = th;
+        hist_h = hh;
+        probe_h = prh;
         post_h = ph;
         live_h = lh;
         dom_h = dh;
@@ -768,6 +910,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // Ações coletadas dentro do loop para aplicar após desenhar.
     let mut req_scan_revalidate = false;
+    let mut req_start_probes = false;
+    let mut req_dismiss_probes = false;
     let mut req_dismiss_live = false;
     let mut req_apply_fixes: Option<Vec<AutoFix>> = None;
     let mut req_shortcut: Option<Shortcut> = None;
@@ -939,6 +1083,71 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     y += sum_h + 12.0;
 
+    // 0.5) Faixa de utilitários 10x: Sentinela Caixa-Preta + Sondas Ativas (Rede/DNS e Discos 4K)
+    {
+        let tr = rect(scroll_area.x, y, card_w, tools_h);
+        ui.card(tr);
+        let stacked = card_w < 660.0;
+        let probe_lbl = if app.diag.probes_running {
+            "Testando rede e discos (2 s)…"
+        } else {
+            "Testar rede e latência de discos (2 s)"
+        };
+        let pw = (measure(probe_lbl, 12.5, Weight::Semibold, None).0 + 26.0).max(240.0).min(card_w - 28.0);
+        let mut armed = app.diag.sentinel.armed;
+        let sw_w = if stacked { card_w - 28.0 } else { (card_w - pw - 42.0).max(220.0) };
+        let sw_r = rect(tr.x + 14.0, tr.y + 10.0, sw_w, 32.0);
+        if ui.switch("diag-sentinel-arm", sw_r, "Vigiar anomalias em segundo plano", &mut armed) {
+            app.diag.sentinel.set_armed(armed);
+            let msg = if armed {
+                "Caixa-Preta armada: vigiando PCIe, GPU, Commit e Kernel Pool a cada 5 s (< 0.05% CPU)."
+            } else {
+                "Caixa-Preta desativada."
+            };
+            app.toast.info(msg);
+        }
+        if app.diag.sentinel.armed {
+            let status_txt = if let Some(cap) = &app.diag.sentinel.last_capture {
+                format!("Caixa-Preta {} · {}", cap.captured_hms, cap.trigger_reason)
+            } else if let Some(tk) = app.diag.sentinel.latest() {
+                format!("{} amostras · Commit {:.0}% · Pool {} MB", app.diag.sentinel.ring.len(), tk.commit_pct, tk.nonpaged_pool_mb)
+            } else {
+                "Vigiando (5 s)…".into()
+            };
+            let sw_lbl_w = measure("Vigiar anomalias em segundo plano", 13.5, Weight::Regular, None).0 + 62.0;
+            if sw_w > sw_lbl_w + 90.0 {
+                let bx_s = sw_r.x + sw_lbl_w;
+                let bw_s = (sw_r.right() - bx_s - 6.0).max(60.0);
+                let col = if app.diag.sentinel.last_capture.is_some() { WARN } else { OK };
+                ui.c.text_fit_raw(rect(bx_s, tr.y + 17.0, bw_s, 18.0), &status_txt, 11.5, col, Align::Left, Weight::Semibold);
+            }
+        }
+        let pb_r = if stacked {
+            rect(tr.x + 14.0, tr.y + 48.0, pw, 32.0)
+        } else {
+            rect(tr.right() - 14.0 - pw, tr.y + 10.0, pw, 32.0)
+        };
+        if ui.button_ex("diag-probes-run", pb_r, probe_lbl, false, !app.diag.probes_running) {
+            req_start_probes = true;
+        }
+        ui.tip(pb_r, "Mede gateway, DNS 1.1.1.1 / 8.8.8.8 / sistema e latência 4K p50/p95/p99 de cada disco sem Admin.");
+        y += tools_h + 12.0;
+    }
+
+    // 0.6) Histórico longitudinal + Sparkline Direct2D
+    if hist_h > 0.0 {
+        draw_history_strip(ui, &app.diag.history_trend, rect(scroll_area.x, y, card_w, hist_h));
+        y += hist_h + 12.0;
+    }
+
+    // 0.7) Resultado das Sondas Ativas (Rede/DNS + Discos 4K)
+    if probe_h > 0.0 {
+        if draw_probes_panel(ui, app, rect(scroll_area.x, y, card_w, probe_h)) {
+            req_dismiss_probes = true;
+        }
+        y += probe_h + 12.0;
+    }
+
     // 1) Banner pós-ação / Antes -> Depois (usando `ui.banner`)
     if post_h > 0.0 {
         let r = rect(scroll_area.x, y, card_w, post_h);
@@ -1081,10 +1290,27 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // 3) Lista de diagnósticos (ou vazio / carregando)
     if app.diag.scanning {
-        let r = rect(scroll_area.x, y, card_w, 96.0);
+        let r = rect(scroll_area.x, y, card_w, 106.0);
         ui.card(r);
-        ui.c.text(rect(r.x + 18.0, r.y + 18.0, r.w - 36.0, 22.0), "Analisando o sistema em paralelo…", 15.0, ACCENT, Align::Left, Weight::Semibold);
-        ui.c.text_wrap(rect(r.x + 18.0, r.y + 46.0, r.w - 36.0, 40.0), "Lendo PCIe, SMBIOS/BIOS/RAM, Discos/Eventos, Timeline de boot, Kernel Pool, Vídeo, Drivers e Energia (< 4 s).", 12.5, TEXT2, Weight::Regular);
+        let (done, total, stage) = app
+            .diag
+            .scan_progress
+            .as_ref()
+            .map_or((0, 12, String::new()), |p| p.snapshot());
+        let prog_title = if total > 0 {
+            format!("Coletando {done}/{total} domínios…")
+        } else {
+            "Analisando o sistema em paralelo…".to_string()
+        };
+        ui.c.text_raw(rect(r.x + 18.0, r.y + 14.0, r.w - 36.0, 22.0), &prog_title, 15.0, ACCENT, Align::Left, Weight::Semibold);
+        let frac = if total > 0 { (done as f32 / total as f32).clamp(0.05, 1.0) } else { 0.15 };
+        ui.progress_bar(rect(r.x + 18.0, r.y + 42.0, r.w - 36.0, 6.0), frac, ACCENT);
+        let stage_line = if stage.is_empty() {
+            "Lendo PCIe, SMBIOS/BIOS/RAM, Discos/SMART, Event Log unificado, Kernel Pool, Vídeo, Áudio, Rede e Energia.".to_string()
+        } else {
+            format!("Último coletor concluído: {stage} · varredura paralela 100% local.")
+        };
+        ui.c.text_wrap_raw(rect(r.x + 18.0, r.y + 56.0, r.w - 36.0, 38.0), &stage_line, 12.0, TEXT2, Weight::Regular);
     } else if app.diag.report.is_none() {
         let empty_desc = "Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.";
         let dh = wrap_h(empty_desc, 13.0, Weight::Regular, card_w - 40.0);
@@ -1280,6 +1506,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if req_scan_revalidate {
         start_scan(app, false);
     }
+    if req_start_probes {
+        start_probes(app);
+    }
+    if req_dismiss_probes {
+        app.diag.probes_report = None;
+    }
     if req_dismiss_live {
         app.diag.live_diff = None;
     }
@@ -1445,21 +1677,56 @@ fn draw_journal_sheet(ui: &mut Ui, app: &mut App) {
         return;
     }
     let mut undo_req: Option<JournalEntry> = None;
-    ui.begin_scroll("diag-jlist", list_r, entries.len() as f32 * 64.0 + 8.0);
+    ui.begin_scroll("diag-jlist", list_r, entries.len() as f32 * 68.0 + 8.0);
     for (i, e) in entries.iter().enumerate() {
-        let ry = list_r.y + i as f32 * 64.0;
-        let row = rect(list_r.x, ry, list_r.w - 10.0, 58.0);
+        let ry = list_r.y + i as f32 * 68.0;
+        let row = rect(list_r.x, ry, list_r.w - 10.0, 62.0);
         if ui.is_hover(row) {
             ui.card_on(row);
         } else {
             ui.card(row);
         }
-        let pw = pill(ui, row.x + 10.0, row.y + 10.0, e.tier.label(), tier_color(e.tier));
-        ui.c.text_fit_raw(rect(row.x + 18.0 + pw, row.y + 10.0, (row.w - pw - 122.0).max(80.0), 20.0), &e.title, 13.0, TEXT, Align::Left, Weight::Semibold);
-        let (sub, sub_col) = if e.needs_reboot { ("Reversível · pede reinício", WARN) } else { ("Reversível na hora", OK) };
-        ui.c.text(rect(row.x + 10.0, row.y + 35.0, row.w - 120.0, 16.0), sub, 11.5, sub_col, Align::Left, Weight::Regular);
-        if ui.button_ex(&format!("ju-{i}"), rect(row.right() - 96.0, row.y + 13.0, 86.0, 32.0), "Desfazer", false, e.reversible && !app.diag.applying) {
+        let pw = pill(ui, row.x + 10.0, row.y + 9.0, e.tier.label(), tier_color(e.tier));
+        ui.c.text_fit_raw(rect(row.x + 18.0 + pw, row.y + 9.0, (row.w - pw - 122.0).max(80.0), 20.0), &e.title, 13.0, TEXT, Align::Left, Weight::Semibold);
+        let drift = app.diag.journal_drift.get(&e.id);
+        let (sub_txt, sub_col, blocked_by_drift) = match drift.map(|d| &d.status) {
+            Some(UndoDriftStatus::ExternallyModified(_)) => (
+                drift.unwrap().summary.clone(),
+                REC,
+                true,
+            ),
+            Some(UndoDriftStatus::SafeToUndo) => (
+                if e.needs_reboot {
+                    "Valor confere · Reversível (pede reinício)".to_string()
+                } else {
+                    "Valor confere · Pronto para desfazer em 1 clique".to_string()
+                },
+                OK,
+                false,
+            ),
+            Some(UndoDriftStatus::RequiresCheck) => (
+                drift.unwrap().summary.clone(),
+                WARN,
+                false,
+            ),
+            Some(UndoDriftStatus::NotReversible) => (
+                "Sem reversão automática gravada".to_string(),
+                MUTED,
+                true,
+            ),
+            None => (
+                if e.needs_reboot { "Reversível · pede reinício".into() } else { "Reversível na hora".into() },
+                if e.needs_reboot { WARN } else { OK },
+                false,
+            ),
+        };
+        ui.c.text_fit_raw(rect(row.x + 10.0, row.y + 36.0, row.w - 120.0, 18.0), &sub_txt, 11.5, sub_col, Align::Left, Weight::Regular);
+        let btn_r = rect(row.right() - 96.0, row.y + 15.0, 86.0, 32.0);
+        if ui.button_ex(&format!("ju-{i}"), btn_r, "Desfazer", false, e.reversible && !blocked_by_drift && !app.diag.applying) {
             undo_req = Some(e.clone());
+        }
+        if blocked_by_drift {
+            ui.tip(btn_r, "Valor alterado fora do Prisma; reversão bloqueada para não sobrescrever sua mudança.");
         }
     }
     ui.end_scroll();
@@ -2317,6 +2584,150 @@ fn draw_ai_history_sheet(ui: &mut Ui, app: &mut App) {
 }
 
 // ---------- Cálculo determinístico das alturas dos blocos ----------
+
+fn measure_history_strip(trend: &HealthTrend, w: f32) -> f32 {
+    if trend.entries.len() < 2 {
+        return 0.0;
+    }
+    let mut h = 92.0f32;
+    for reg in trend.regressions.iter().take(4) {
+        let line = format!("• {}: {}", reg.metric, reg.detail);
+        h += wrap_h_raw(&line, 11.5, Weight::Regular, (w - 32.0).max(120.0)) + 4.0;
+    }
+    h + 6.0
+}
+
+fn draw_history_strip(ui: &Ui, trend: &HealthTrend, r: Rect) {
+    ui.card(r);
+    let ix = r.x + 14.0;
+    let iw = (r.w - 28.0).max(160.0);
+    let title = format!("Histórico longitudinal de saúde ({} varreduras)", trend.entries.len());
+    ui.c.text_fit_raw(rect(ix, r.y + 10.0, (iw - 150.0).max(120.0), 20.0), &title, 13.0, TEXT, Align::Left, Weight::Semibold);
+
+    if let Some(delta) = trend.score_delta {
+        let (lbl, col) = if delta > 0 {
+            (format!("Tendência +{delta} pts"), OK)
+        } else if delta < 0 {
+            (format!("Tendência {delta} pts"), if delta <= -15 { REC } else { WARN })
+        } else {
+            ("Tendência estável".into(), ACCENT)
+        };
+        let bw = (measure_raw(&lbl, 11.5, Weight::Semibold) + 18.0).max(80.0);
+        ui.badge_raw(r.right() - 14.0 - bw, r.y + 9.0, 22.0, &lbl, col);
+    }
+
+    // Sparkline Direct2D dos últimos até 30 pontos (0..100).
+    let plot = rect(ix, r.y + 36.0, iw, 44.0);
+    ui.c.round(plot, 6.0, BG);
+    ui.c.round_line(plot, 6.0, BORDER, 1.0);
+    let y80 = plot.y + plot.h * (1.0 - 0.80);
+    let y50 = plot.y + plot.h * (1.0 - 0.50);
+    ui.c.line(plot.x + 6.0, y80, plot.right() - 6.0, y80, OK.alpha(0.20), 1.0);
+    ui.c.line(plot.x + 6.0, y50, plot.right() - 6.0, y50, WARN.alpha(0.20), 1.0);
+
+    let start_idx = trend.entries.len().saturating_sub(30);
+    let slice = &trend.entries[start_idx..];
+    if slice.len() >= 2 {
+        let pad_x = 10.0;
+        let pad_y = 6.0;
+        let pw = (plot.w - pad_x * 2.0).max(10.0);
+        let ph = (plot.h - pad_y * 2.0).max(10.0);
+        let step_x = pw / (slice.len() - 1) as f32;
+        let pt_pos = |idx: usize, score: i32| -> (f32, f32) {
+            let frac = (score.clamp(0, 100) as f32) / 100.0;
+            (plot.x + pad_x + idx as f32 * step_x, plot.y + pad_y + ph * (1.0 - frac))
+        };
+        for i in 0..slice.len() - 1 {
+            let (x0, y0) = pt_pos(i, slice[i].score);
+            let (x1, y1) = pt_pos(i + 1, slice[i + 1].score);
+            ui.c.line(x0, y0, x1, y1, ACCENT, 1.8);
+        }
+        for (i, p) in slice.iter().enumerate() {
+            let (px, py) = pt_pos(i, p.score);
+            let col = if p.score >= 80 { OK } else if p.score >= 50 { WARN } else { REC };
+            ui.c.circle(px, py, 2.8, col);
+        }
+    }
+
+    let mut ry = plot.bottom() + 8.0;
+    for reg in trend.regressions.iter().take(4) {
+        let line = format!("• {}: {}", reg.metric, reg.detail);
+        let lh = wrap_h_raw(&line, 11.5, Weight::Regular, iw);
+        ui.c.text_wrap_raw(rect(ix, ry, iw, lh), &line, 11.5, sev_color(reg.severity), Weight::Regular);
+        ry += lh + 4.0;
+    }
+}
+
+fn measure_probes_panel(app: &App, w: f32) -> f32 {
+    if app.diag.probes_running {
+        return Ui::banner_h(w, "Sondas Ativas (Rede / DNS / Discos 4K)", "Medindo gateway local, DNS (1.1.1.1 / 8.8.8.8 / sistema) e leituras aleatórias 4K sem cache…");
+    }
+    let Some(rep) = &app.diag.probes_report else { return 0.0 };
+    let iw = (w - 32.0).max(140.0);
+    let mut h = 44.0 + wrap_h_raw(&rep.network.diagnosis, 12.5, Weight::Regular, iw) + 8.0;
+    h += 24.0; // linha métricas de rede
+    for d in rep.disks.iter().take(6) {
+        let line = format!("{}: ({}) — p50 {:.2} ms · p95 {:.2} ms · p99 {:.2} ms · {}", d.volume, d.model, d.p50_ms, d.p95_ms, d.p99_ms, d.note);
+        h += wrap_h_raw(&line, 11.5, Weight::Regular, iw) + 4.0;
+    }
+    h + 14.0
+}
+
+fn draw_probes_panel(ui: &mut Ui, app: &App, r: Rect) -> bool {
+    if app.diag.probes_running {
+        ui.banner(
+            r,
+            "Sondas Ativas (Rede / DNS / Discos 4K)",
+            "Medindo gateway local, DNS (1.1.1.1 / 8.8.8.8 / sistema) e leituras aleatórias 4K sem cache…",
+            ACCENT,
+        );
+        return false;
+    }
+    let Some(rep) = &app.diag.probes_report else { return false };
+    let col = sev_color(rep.verdict);
+    ui.c.round(r, 12.0, CARD);
+    ui.c.round_line(r, 12.0, col.alpha(0.55), 1.0);
+    ui.c.round(rect(r.x + 1.0, r.y + 8.0, 3.0, (r.h - 16.0).max(8.0)), 1.5, col);
+
+    let ix = r.x + 16.0;
+    let iw = (r.w - 32.0).max(140.0);
+    let mut y = r.y + 12.0;
+    let hdr = format!("Sondas de Rede/DNS e Latência 4K ({:.1} s)", rep.duration_ms as f64 / 1000.0);
+    ui.c.text_fit_raw(rect(ix, y, (iw - 86.0).max(120.0), 22.0), &hdr, 14.0, TEXT, Align::Left, Weight::Semibold);
+    let closed = ui.button("probe-close", rect(r.right() - 88.0, r.y + 10.0, 74.0, 28.0), "Fechar", false);
+    y += 28.0;
+
+    let dh = wrap_h_raw(&rep.network.diagnosis, 12.5, Weight::Regular, iw);
+    ui.c.text_wrap_raw(rect(ix, y, iw, dh), &rep.network.diagnosis, 12.5, col, Weight::Regular);
+    y += dh + 6.0;
+
+    let fmt_ep = |ep: &probes::EndpointProbe| -> String {
+        match ep.p50_ms {
+            Some(ms) => format!("{ms:.1} ms (jitter {:.1} ms, perda {}%)", ep.jitter_ms.unwrap_or(0.0), ep.loss_pct),
+            None => format!("sem resposta ({}% perda)", ep.loss_pct),
+        }
+    };
+    let gw_txt = rep.network.gateway.as_ref().map_or_else(|| "n/d".into(), fmt_ep);
+    let sys_txt = rep.network.dns_system_ms.map_or_else(|| "falhou".into(), |ms| format!("{ms:.1} ms"));
+    let net_line = format!(
+        "Gateway: {gw_txt}  ·  1.1.1.1: {}  ·  8.8.8.8: {}  ·  DNS Windows: {sys_txt}",
+        fmt_ep(&rep.network.dns_cloudflare),
+        fmt_ep(&rep.network.dns_google),
+    );
+    ui.c.text_fit_raw(rect(ix, y, iw, 20.0), &net_line, 11.5, TEXT2, Align::Left, Weight::Regular);
+    y += 24.0;
+
+    for d in rep.disks.iter().take(6) {
+        let line = format!(
+            "• {}: ({}) — p50 {:.2} ms · p95 {:.2} ms · p99 {:.2} ms — {}",
+            d.volume, d.model, d.p50_ms, d.p95_ms, d.p99_ms, d.note
+        );
+        let lh = wrap_h_raw(&line, 11.5, Weight::Regular, iw);
+        ui.c.text_wrap_raw(rect(ix, y, iw, lh), &line, 11.5, if d.stalled { WARN } else { TEXT2 }, Weight::Regular);
+        y += lh + 4.0;
+    }
+    closed
+}
 
 fn measure_empty_card(w: f32) -> f32 {
     let empty_desc = "Cruza PCIe, BIOS/RAM, discos/SMART, timeline de reinício/boot, vazamento de Kernel Pool, erros de GPU, drivers legados e energia — 100% local, sem IA e sem alterar nada sem sua confirmação.";
