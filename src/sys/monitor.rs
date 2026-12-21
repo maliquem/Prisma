@@ -45,6 +45,8 @@ pub struct Group {
     pub hot: f32,
     pub prio: u8,
     pub vram_peak: u64,
+    /// Conjunto de trabalho total (WorkingSetSize) em bytes.
+    pub working_set: u64,
 }
 
 /// Uma linha da aba Detalhes: um processo, não o programa inteiro.
@@ -90,6 +92,10 @@ pub struct Snapshot {
     pub base_mhz: f32,
     /// VRAM que o Windows deixa um programa usar na placa principal (DXGI); 0 sem leitura.
     pub vram_budget: u64,
+    /// WorkingSetSize do processo de sistema "Memory Compression" (store físico comprimido).
+    pub compressed_ram: u64,
+    /// Histórico de 60 s de Hard Faults/s (`\Memory\Page Reads/sec`).
+    pub hist_faults: VecDeque<f32>,
 }
 
 impl Snapshot {
@@ -144,6 +150,7 @@ struct Proc {
     pid: u32,
     time: i64,
     ram: u64,
+    working_set: u64,
     io: u64,
     threads: u32,
     /// Maior tempo de CPU de uma thread desde a leitura anterior, em 100 ns (só com `times`).
@@ -154,9 +161,15 @@ struct Proc {
 
 /// `times`: tempo de cada thread na leitura anterior e o mapa que recebe o de agora, para achar a
 /// thread mais cheia de cada processo.
-fn read_processes(buf: &mut Vec<u8>, threads: Option<&mut HashMap<u32, u32>>, times: Option<(&HashMap<u32, i64>, &mut HashMap<u32, i64>)>) -> Vec<Proc> {
+fn read_processes(
+    buf: &mut Vec<u8>,
+    out: &mut Vec<Proc>,
+    threads: Option<&mut HashMap<u32, u32>>,
+    times: Option<(&HashMap<u32, i64>, &mut HashMap<u32, i64>)>,
+) {
+    out.clear();
     unsafe {
-        loop {
+        let valid_len = loop {
             let mut ret = 0u32;
             let st = NtQuerySystemInformation(5, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut ret);
             if st as u32 == 0xC0000004 {
@@ -164,30 +177,35 @@ fn read_processes(buf: &mut Vec<u8>, threads: Option<&mut HashMap<u32, u32>>, ti
                 continue;
             }
             if st != 0 {
-                return Vec::new();
+                return;
             }
-            break;
-        }
-        let mut out = Vec::with_capacity(512);
+            break if ret > 0 { (ret as usize).min(buf.len()) } else { buf.len() };
+        };
         let mut off = 0usize;
         let mut threads = threads;
         let mut times = times;
         loop {
+            if off + 256 > valid_len {
+                break;
+            }
             let p = buf.as_ptr().add(off);
             let next = (p as *const u32).read_unaligned() as usize;
-            let private = (p.add(8) as *const i64).read_unaligned() as u64;
+            let private = (p.add(8) as *const i64).read_unaligned().max(0) as u64;
             let user = (p.add(40) as *const i64).read_unaligned();
             let kernel = (p.add(48) as *const i64).read_unaligned();
-            let name_len = (p.add(56) as *const u16).read_unaligned() as usize / 2;
+            let name_len = ((p.add(56) as *const u16).read_unaligned() as usize / 2).min(1024);
             let name_ptr = (p.add(64) as *const *const u16).read_unaligned();
             let pid = (p.add(80) as *const usize).read_unaligned() as u32;
+            let working_set = (p.add(144) as *const usize).read_unaligned() as u64;
             let reads = (p.add(232) as *const u64).read_unaligned();
             let writes = (p.add(240) as *const u64).read_unaligned();
             let nthreads = (p.add(4) as *const u32).read_unaligned();
             let prio = (p.add(72) as *const i32).read_unaligned().clamp(0, 31) as u8;
             let mut hot = 0;
             // Cada SYSTEM_THREAD_INFORMATION tem 80 bytes: tempo de kernel em 0, de usuário em 8, id em 48.
-            for i in 0..nthreads as usize {
+            let rec_end = if next == 0 { valid_len } else { off.saturating_add(next).min(valid_len) };
+            let max_threads = rec_end.saturating_sub(off + 256) / 80;
+            for i in 0..(nthreads as usize).min(max_threads) {
                 let t = p.add(256 + i * 80);
                 let tid = (t.add(48) as *const usize).read_unaligned() as u32;
                 if let Some(map) = &mut threads {
@@ -205,14 +223,27 @@ fn read_processes(buf: &mut Vec<u8>, threads: Option<&mut HashMap<u32, u32>>, ti
                 } else {
                     String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_len))
                 };
-                out.push(Proc { pid, time: user + kernel, ram: private, io: reads + writes, threads: nthreads, hot, prio, exe });
+                out.push(Proc {
+                    pid,
+                    time: user + kernel,
+                    ram: private,
+                    working_set,
+                    io: reads + writes,
+                    threads: nthreads,
+                    hot,
+                    prio,
+                    exe,
+                });
             }
             if next == 0 {
                 break;
             }
-            off += next;
+            let Some(next_off) = off.checked_add(next) else { break };
+            if next_off >= valid_len {
+                break;
+            }
+            off = next_off;
         }
-        out
     }
 }
 
@@ -278,57 +309,79 @@ impl GpuCounters {
 
 }
 
-/// Valores de um contador com `*`: (instância, valor).
-pub(super) fn counter_array(counter: PDH_HCOUNTER, buf: &mut Vec<u8>) -> Vec<(String, f64)> {
-        let mut out = Vec::new();
-        unsafe {
-            let mut size = 0u32;
-            let mut count = 0u32;
-            let st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
-            if st != PDH_MORE_DATA {
-                return out;
+/// Visita instâncias de um contador PDH com `*` em UTF-16 sem alocar `String` temporária.
+pub(super) fn for_each_counter_item(counter: PDH_HCOUNTER, buf: &mut Vec<u8>, mut f: impl FnMut(&[u16], f64)) {
+    if counter == PDH_HCOUNTER::default() {
+        return;
+    }
+    unsafe {
+        let mut size = 0u32;
+        let mut count = 0u32;
+        let st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
+        if st != PDH_MORE_DATA || size == 0 {
+            return;
+        }
+        for _ in 0..2 {
+            if buf.len() < size as usize {
+                buf.resize(size as usize, 0);
             }
-            buf.resize(size as usize, 0);
             let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
             let st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items));
+            if st == PDH_MORE_DATA && size > 0 {
+                continue;
+            }
             if st != 0 {
-                return out;
+                return;
             }
             for i in 0..count as usize {
-                let it = &*items.add(i);
-                if it.FmtValue.CStatus != 0 {
+                let it = items.add(i).read_unaligned();
+                if it.FmtValue.CStatus != 0 || it.szName.is_null() {
                     continue;
                 }
-                let name = it.szName.to_string().unwrap_or_default();
-                out.push((name, it.FmtValue.Anonymous.doubleValue));
+                let wide = it.szName.as_wide();
+                f(wide, it.FmtValue.Anonymous.doubleValue);
             }
+            return;
         }
-        out
+    }
+}
+
+/// Valores de um contador com `*`: (instância, valor).
+pub(super) fn counter_array(counter: PDH_HCOUNTER, buf: &mut Vec<u8>) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    for_each_counter_item(counter, buf, |wide, v| {
+        out.push((String::from_utf16_lossy(wide), v));
+    });
+    out
 }
 
 impl GpuCounters {
-    fn read(&self, buf: &mut Vec<u8>) -> (HashMap<u32, f32>, HashMap<u32, u64>, f32) {
-        let mut gpu: HashMap<u32, f32> = HashMap::new();
-        let mut vram: HashMap<u32, u64> = HashMap::new();
+    fn read_into(&self, buf: &mut Vec<u8>, gpu: &mut HashMap<u32, f32>, vram: &mut HashMap<u32, u64>) -> f32 {
+        gpu.clear();
+        vram.clear();
         unsafe { PdhCollectQueryData(self.query) };
-        for (name, v) in counter_array(self.engine, buf) {
-            if let Some(pid) = instance_pid(&name) {
-                *gpu.entry(pid).or_default() += v as f32;
+        for_each_counter_item(self.engine, buf, |wide, v| {
+            if let Some(pid) = instance_pid_u16(wide) {
+                let vf = if v.is_finite() { v as f32 } else { 0.0 };
+                *gpu.entry(pid).or_default() += vf;
             }
-        }
-        for (name, v) in counter_array(self.memory, buf) {
-            if let Some(pid) = instance_pid(&name) {
-                *vram.entry(pid).or_default() += v as u64;
+        });
+        for_each_counter_item(self.memory, buf, |wide, v| {
+            if let Some(pid) = instance_pid_u16(wide) {
+                *vram.entry(pid).or_default() += v.max(0.0) as u64;
             }
-        }
+        });
         let mut perf = 0.0;
         unsafe {
             let mut v = PDH_FMT_COUNTERVALUE::default();
             if PdhGetFormattedCounterValue(self.perf, PDH_FMT_DOUBLE, None, &mut v) == 0 {
-                perf = v.Anonymous.doubleValue as f32;
+                let d = v.Anonymous.doubleValue;
+                if d.is_finite() {
+                    perf = d as f32;
+                }
             }
         }
-        (gpu, vram, perf)
+        perf
     }
 }
 
@@ -385,8 +438,31 @@ pub fn disk_of(disks: &[(String, f32)], drive: &str) -> Option<usize> {
 }
 
 /// Instâncias têm a forma `pid_1234_luid_0x..._phys_0...`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn instance_pid(name: &str) -> Option<u32> {
     name.strip_prefix("pid_")?.split('_').next()?.parse().ok()
+}
+
+/// Versão zero-alloc em UTF-16 de [`instance_pid`].
+pub(super) fn instance_pid_u16(name: &[u16]) -> Option<u32> {
+    const PREFIX: [u16; 4] = [b'p' as u16, b'i' as u16, b'd' as u16, b'_' as u16];
+    if !name.starts_with(&PREFIX) {
+        return None;
+    }
+    let rest = &name[4..];
+    let end = rest.iter().position(|&w| w == b'_' as u16).unwrap_or(rest.len());
+    let digits = &rest[..end];
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &w in digits {
+        if w < b'0' as u16 || w > b'9' as u16 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((w - b'0' as u16) as u32)?;
+    }
+    Some(acc)
 }
 
 fn base_mhz() -> f32 {
@@ -441,18 +517,29 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
     let mhz = base_mhz();
     let mut prev_cpu = Vec::new();
     let mut threads = Vec::new();
-    let mut prev_time: HashMap<u32, i64> = HashMap::new();
-    let mut prev_io: HashMap<u32, u64> = HashMap::new();
+    let mut prev_time: HashMap<u32, i64> = HashMap::with_capacity(512);
+    let mut curr_time: HashMap<u32, i64> = HashMap::with_capacity(512);
+    let mut prev_io: HashMap<u32, u64> = HashMap::with_capacity(512);
+    let mut curr_io: HashMap<u32, u64> = HashMap::with_capacity(512);
     let mut trace: Option<Trace> = None;
     let mut trace_tried = false;
     let mut pbuf = vec![0u8; 1 << 20];
     let mut cbuf = Vec::new();
+    let mut procs: Vec<Proc> = Vec::with_capacity(512);
+    let mut pgpu: HashMap<u32, f32> = HashMap::with_capacity(128);
+    let mut pvram: HashMap<u32, u64> = HashMap::with_capacity(128);
+    let mut groups_map: HashMap<String, Group> = HashMap::with_capacity(256);
+    let mut busy_gpu_pids: Vec<u32> = Vec::with_capacity(32);
     let mut counters: Option<GpuCounters> = None;
     let mut perf_counters: Option<super::perf::Counters> = None;
+    let mut standby_probe: Option<super::perf::StandbyProbe> = None;
+    let mut last_guard_check = Instant::now();
+    let mut last_guard_fire: Option<Instant> = None;
     let mut h_eng: [VecDeque<f32>; super::perf::ENGINES] = Default::default();
-    let (mut h_gclock, mut h_gtemp) = (VecDeque::new(), VecDeque::new());
+    let (mut h_gclock, mut h_gtemp, mut h_faults) = (VecDeque::new(), VecDeque::new(), VecDeque::new());
     // Desempenho: tempo de cada thread na leitura anterior, pico de VRAM de cada programa e a placa principal.
     let mut thread_times: HashMap<u32, i64> = HashMap::new();
+    let mut curr_thread_times: HashMap<u32, i64> = HashMap::new();
     let mut peaks: HashMap<String, u64> = HashMap::new();
     let mut adapter: Option<super::perf::Adapter> = None;
     let mut cpu_temp: Option<super::cputemp::CpuTemp> = None;
@@ -519,9 +606,18 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
             trace_tried = false;
         }
         let mut tids = HashMap::new();
-        let mut now_times = HashMap::with_capacity(if perf_on { thread_times.len() } else { 0 });
-        let procs = read_processes(&mut pbuf, if trace.is_some() { Some(&mut tids) } else { None }, perf_on.then_some((&thread_times, &mut now_times)));
-        thread_times = now_times;
+        curr_thread_times.clear();
+        read_processes(
+            &mut pbuf,
+            &mut procs,
+            if trace.is_some() { Some(&mut tids) } else { None },
+            perf_on.then_some((&thread_times, &mut curr_thread_times)),
+        );
+        if perf_on {
+            std::mem::swap(&mut thread_times, &mut curr_thread_times);
+        } else {
+            thread_times.clear();
+        }
         if !perf_on {
             peaks.clear();
             adapter = None;
@@ -534,32 +630,72 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         } else {
             HashMap::new()
         };
-        let mut io_map = HashMap::with_capacity(procs.len());
-        let mut groups: HashMap<String, Group> = HashMap::with_capacity(procs.len());
-        let mut times = HashMap::with_capacity(procs.len());
-        let (mut pgpu, mut pvram, mut perf) = (HashMap::new(), HashMap::new(), 0.0);
+        curr_io.clear();
+        groups_map.clear();
+        curr_time.clear();
+        busy_gpu_pids.clear();
+        let mut perf = 0.0;
         if detail || perf_on || GPU_WANTED.load(Ordering::Relaxed) {
             if counters.is_none() {
                 counters = GpuCounters::new();
             }
             if let Some(c) = &counters {
-                (pgpu, pvram, perf) = c.read(&mut cbuf);
+                perf = c.read_into(&mut cbuf, &mut pgpu, &mut pvram);
             }
         } else {
             counters = None;
+            pgpu.clear();
+            pvram.clear();
         }
         if perf_on && perf_counters.is_none() {
             perf_counters = super::perf::Counters::new();
+            // Evita avaliar o Guardião antes de Page Reads/sec ter janela de 2 amostras.
+            last_guard_check = Instant::now();
         } else if !perf_on {
             perf_counters = None;
         }
         let mut pr = perf_counters.as_mut().map(|c| c.read()).unwrap_or_default();
+
+        // Guardião Automático de Standby: verifica suavemente a cada 15 s (cooldown de 60 s).
+        let guard_cfg = super::perf::ram_guard_config();
+        if guard_cfg.guard_on && !perf_on {
+            if standby_probe.is_none() {
+                standby_probe = super::perf::StandbyProbe::new();
+                // Garante uma janela completa de 15 s entre a amostra inicial e a leitura de Page Reads/sec.
+                last_guard_check = Instant::now();
+            }
+        } else {
+            standby_probe = None;
+        }
+        if guard_cfg.guard_on
+            && !super::perf::ram_clean_busy()
+            && last_guard_check.elapsed().as_secs() >= super::perf::STANDBY_GUARD_CHECK_SECS
+        {
+            last_guard_check = Instant::now();
+            let sample = if perf_on {
+                pr.ram_lists_ok.then_some((pr.free, pr.standby, pr.hard_faults_sec))
+            } else {
+                standby_probe.as_mut().and_then(|probe| probe.read())
+            };
+            if let Some((free_b, standby_b, faults)) = sample {
+                let secs_since = last_guard_fire.map(|t| t.elapsed().as_secs());
+                if super::perf::should_trigger_standby_guard(guard_cfg, free_b >> 20, standby_b >> 20, faults, secs_since) {
+                    let _ = super::perf::run_standby_guard_purge();
+                    last_guard_fire = Some(Instant::now());
+                }
+            }
+        }
+
         let mut rows = Vec::with_capacity(if detail { procs.len() } else { 0 });
-        for p in procs {
+        let mut compressed_ram = 0u64;
+        for p in procs.drain(..) {
+            if p.exe.eq_ignore_ascii_case("Memory Compression") {
+                compressed_ram = compressed_ram.saturating_add(p.working_set);
+            }
             let before = prev_time.get(&p.pid).copied().unwrap_or(p.time);
             let dt = (p.time - before).max(0) as f32 / 1e7;
-            times.insert(p.pid, p.time);
-            let g = groups.entry(p.exe.to_ascii_lowercase()).or_default();
+            curr_time.insert(p.pid, p.time);
+            let g = groups_map.entry(p.exe.to_ascii_lowercase()).or_default();
             let mut row = ProcRow { pid: p.pid, cpu: dt / elapsed / logical * 100.0, ram: p.ram, ..Default::default() };
             if detail {
                 row.exe = p.exe.clone();
@@ -570,7 +706,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
             g.pids.push(p.pid);
             if detail {
                 let done = prev_io.get(&p.pid).copied().unwrap_or(p.io);
-                io_map.insert(p.pid, p.io);
+                curr_io.insert(p.pid, p.io);
                 match io_now.get(&p.pid) {
                     Some(v) => {
                         row.net = (v.net as f32 / elapsed) as u64;
@@ -583,6 +719,10 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
                 }
             }
             row.gpu = pgpu.get(&p.pid).copied().unwrap_or(0.0);
+            let eng_busy = pr.pid_eng.get(&p.pid).is_some_and(|e| e.iter().any(|&v| v > 2.0));
+            if row.gpu > 2.0 || eng_busy {
+                busy_gpu_pids.push(p.pid);
+            }
             // O Windows às vezes reporta mais do que a placa tem; isso não é VRAM real.
             let v = pvram.get(&p.pid).copied().unwrap_or(0);
             if gpu.total == 0 || v <= gpu.total {
@@ -590,6 +730,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
             }
             g.cpu += row.cpu;
             g.ram += row.ram;
+            g.working_set = g.working_set.saturating_add(p.working_set);
             g.gpu += row.gpu;
             g.vram += row.vram;
             g.net += row.net;
@@ -607,9 +748,10 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
                 rows.push(row);
             }
         }
-        prev_time = times;
-        prev_io = io_map;
-        let mut groups: Vec<Group> = groups.into_values().collect();
+        super::perf::set_busy_gpu_pids(&busy_gpu_pids);
+        std::mem::swap(&mut prev_time, &mut curr_time);
+        std::mem::swap(&mut prev_io, &mut curr_io);
+        let mut groups: Vec<Group> = groups_map.drain().map(|(_, g)| g).collect();
         reconcile_gpu(gpu.util, &mut groups, &mut rows, &mut pr.eng);
         if perf_on {
             for g in &mut groups {
@@ -639,6 +781,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
         }
         push(&mut h_gclock, if gpu.max_mhz > 0 { gpu.mhz as f32 / gpu.max_mhz as f32 * 100.0 } else { 0.0 });
         push(&mut h_gtemp, gpu.temp as f32);
+        push(&mut h_faults, pr.hard_faults_sec);
         {
             let mut s = out.lock().unwrap();
             s.cpu = cpu;
@@ -648,6 +791,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
             }
             s.ram_used = ram_used;
             s.ram_total = mem.ullTotalPhys;
+            s.compressed_ram = compressed_ram;
             s.gpu = gpu;
             s.cpu_temp = cpu_c;
             s.gpu_name = gpu_name.clone();
@@ -664,6 +808,7 @@ fn run(out: Arc<Mutex<Snapshot>>, hub: isize, msg: u32) {
             s.hist_eng = h_eng.clone();
             s.hist_gclock = h_gclock.clone();
             s.hist_gtemp = h_gtemp.clone();
+            s.hist_faults = h_faults.clone();
             s.vram_budget = adapter.as_ref().map_or(0, |a| a.budget());
             s.base_mhz = mhz;
         }
@@ -794,5 +939,27 @@ mod tests {
         assert_eq!(eng[0], 0.0);
         assert_eq!(groups[0].eng[0], 0.0);
         assert_eq!(eng[2], 12.0);
+    }
+
+    #[test]
+    fn instance_pid_u16_matches_str_and_edge_cases() {
+        let cases = [
+            ("pid_1234_luid_0x0_0x1_phys_0_eng_0_engtype_3D", Some(1234)),
+            ("pid_0_luid_0x0", Some(0)),
+            ("pid_42", Some(42)),
+            ("pid_4294967295_rest", Some(u32::MAX)),
+            ("pid_4294967296_rest", None),
+            ("pid__luid", None),
+            ("pid_", None),
+            ("pid_12a_luid", None),
+            ("PID_12_luid", None),
+            ("_Total", None),
+            ("", None),
+        ];
+        for (raw, expected) in cases {
+            let wide: Vec<u16> = raw.encode_utf16().collect();
+            assert_eq!(super::instance_pid_u16(&wide), expected, "u16 mismatch for {raw:?}");
+            assert_eq!(super::instance_pid(raw), expected, "str mismatch for {raw:?}");
+        }
     }
 }
