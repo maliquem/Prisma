@@ -2,11 +2,12 @@
 //! GOG, Xbox) vêm do Prisma Launcher pelo `prisma-link`; os outros a pessoa põe à mão (um .exe ou .dll, ou
 //! uma pasta escaneada). Os perfis ficam onde já estavam, em cada aba, ligados pelo nome do executável.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -64,12 +65,48 @@ fn one_line(s: &str) -> String {
 
 /// Jogos novos das lojas desde que a aba mostrou o aviso pela última vez.
 pub static FRESH: AtomicUsize = AtomicUsize::new(0);
+static INFO_GEN: AtomicU64 = AtomicU64::new(0);
 static BEFORE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Contador monotônico incrementado quando `INFO` ou a lista de lojas muda (invalida cache da UI).
+pub fn info_gen() -> u64 {
+    INFO_GEN.load(Ordering::Relaxed)
+}
 
 /// A lista do Prisma Launcher: a parte com `first` troca a das lojas, as outras somam.
 pub fn receive(list: &mut Vec<Game>, games: Vec<StoreGame>, first: bool) {
     let fresh = merge(list, games, first, &mut BEFORE.lock().unwrap_or_else(|e| e.into_inner()));
     FRESH.fetch_add(fresh, Ordering::Relaxed);
+    INFO_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Importa jogos descobertos diretamente nas 6 lojas locais, sanitizando campos para `config.ini`.
+/// Devolve `(adicionados, atualizados)`.
+pub fn import_store_games(list: &mut Vec<Game>, imported: Vec<(crate::sys::catalog::Entry, &'static str)>) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    for (entry, store) in imported {
+        let path = one_line(&entry.path.replace('/', "\\"));
+        if path.is_empty() {
+            continue;
+        }
+        let store = one_line(store);
+        if let Some(existing) = list.iter_mut().find(|g| g.path.eq_ignore_ascii_case(&path)) {
+            if existing.store.is_empty() && !store.is_empty() {
+                existing.store = store;
+                updated += 1;
+            }
+        } else {
+            let clean_name = one_line(&entry.name);
+            let name = if clean_name.is_empty() { title(exe_of(&path)) } else { clean_name };
+            list.push(Game { name, path, store, size: 0 });
+            added += 1;
+        }
+    }
+    if added > 0 || updated > 0 {
+        INFO_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+    (added, updated)
 }
 
 /// Um jogo posto à mão com o mesmo caminho vira o da loja. Devolve quantos não estavam na lista anterior
@@ -214,6 +251,12 @@ pub fn copy_settings(cfg: &mut Config, profiles: Vec<Profile>, from: &str, to: &
     take(&mut cfg.snd_apps, |a| &a.exe, from, to, |a| (a.exe, a.path) = (exe.clone(), path.clone()));
     take(&mut cfg.eq_apps, |a| &a.0, from, to, |a| a.0 = exe.clone());
     take(&mut cfg.fs_apps, |a| &a.exe, from, to, |a| (a.exe, a.path) = (exe.clone(), path.clone()));
+    if !to_path.is_empty() {
+        let (to_engine, _) = detect_engine(Path::new(to_path));
+        if to_engine != EngineKind::Unknown {
+            crate::sys::engine_opt::copy_launch_arg_safe(from, to, to_engine);
+        }
+    }
     profiles
         .into_iter()
         .filter(|p| p.games.iter().any(|g| g.eq_ignore_ascii_case(from)) && !p.games.iter().any(|g| g.eq_ignore_ascii_case(to)))
@@ -297,16 +340,54 @@ pub fn sort(rows: &mut [Row], by: usize) {
     }
 }
 
-/// A busca acha pelo nome ou pelo exe, sem acento nem caixa (`q` já dobrado com `index::fold`).
+thread_local! {
+    static MATCH_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(128));
+}
+
+fn cached_engine(path: &str) -> EngineKind {
+    if path.is_empty() {
+        return EngineKind::Unknown;
+    }
+    let Ok(g) = INFO.try_lock() else { return EngineKind::Unknown };
+    g.as_ref()
+        .and_then(|c| c.map.get(path))
+        .and_then(|v| *v)
+        .map_or(EngineKind::Unknown, |i| i.engine)
+}
+
+/// Busca sem alocação por linha (buffer thread-local reutilizado): acha por nome, exe, loja ou engine.
+pub fn matches_with_engine(r: &Row, q: &[u8], engine: EngineKind) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    MATCH_BUF.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.clear();
+        crate::sys::index::fold(&r.name, &mut s);
+        s.push(b' ');
+        crate::sys::index::fold(&r.exe, &mut s);
+        if !r.store.is_empty() {
+            s.push(b' ');
+            crate::sys::index::fold(&r.store, &mut s);
+        }
+        if engine != EngineKind::Unknown {
+            s.push(b' ');
+            crate::sys::index::fold(engine.full_name(), &mut s);
+            if engine.short_name() != engine.full_name() {
+                s.push(b' ');
+                crate::sys::index::fold(engine.short_name(), &mut s);
+            }
+        }
+        s.windows(q.len()).any(|w| w == q)
+    })
+}
+
+/// A busca acha pelo nome, exe, loja ou engine já identificada, sem acento nem caixa (`q` já dobrado com `index::fold`).
 pub fn matches(r: &Row, q: &[u8]) -> bool {
     if q.is_empty() {
         return true;
     }
-    let mut s = Vec::new();
-    crate::sys::index::fold(&r.name, &mut s);
-    s.push(b' ');
-    crate::sys::index::fold(&r.exe, &mut s);
-    s.windows(q.len()).any(|w| w == q)
+    matches_with_engine(r, q, cached_engine(&r.path))
 }
 
 // APIs de imagem.
@@ -492,6 +573,11 @@ pub enum EngineKind {
     Frostbite,
     Creation,
     Godot,
+    Godot4,
+    CryEngine,
+    IdTech,
+    Anvil,
+    Rage,
 }
 
 impl EngineKind {
@@ -508,6 +594,11 @@ impl EngineKind {
             Self::Frostbite => "Frostbite",
             Self::Creation => "Creation",
             Self::Godot => "Godot",
+            Self::Godot4 => "Godot 4",
+            Self::CryEngine => "CryEngine",
+            Self::IdTech => "id Tech",
+            Self::Anvil => "Anvil",
+            Self::Rage => "RAGE",
         }
     }
 
@@ -524,6 +615,11 @@ impl EngineKind {
             Self::Frostbite => "Frostbite",
             Self::Creation => "Creation Engine",
             Self::Godot => "Godot",
+            Self::Godot4 => "Godot 4",
+            Self::CryEngine => "CryEngine",
+            Self::IdTech => "id Tech",
+            Self::Anvil => "Ubisoft Anvil",
+            Self::Rage => "Rockstar RAGE",
         }
     }
 
@@ -570,6 +666,31 @@ fn dir_has_ext(dir: &Path, ext: &str) -> bool {
         e.file_type().is_ok_and(|t| t.is_file())
             && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))
     })
+}
+
+fn dir_has_prefix_ext(dir: &Path, prefix: &str, ext: &str) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+        if !e.file_type().is_ok_and(|t| t.is_file()) {
+            return false;
+        }
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with(prefix) && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))
+    })
+}
+
+/// Lê os primeiros 20 bytes de um `.pck` Godot (`GDPC` + format_version + major/minor/patch).
+fn read_godot_pck_header(pck: &Path) -> Option<(u32, [u16; 3])> {
+    let mut f = File::open(pck).ok()?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"GDPC" {
+        return None;
+    }
+    let fmt = le32(&hdr, 4)?;
+    let maj = le32(&hdr, 8)? as u16;
+    let min = le32(&hdr, 12)? as u16;
+    let pat = le32(&hdr, 16)? as u16;
+    Some((fmt, [maj, min, pat]))
 }
 
 fn is_library_root(d: &Path) -> bool {
@@ -668,9 +789,41 @@ pub fn detect_engine(path: &Path) -> (EngineKind, [u16; 3]) {
         if data.is_dir() && (dir_has_ext(&data, "esm") || dir_has_ext(&data, "ba2")) {
             return (EngineKind::Creation, [0; 3]);
         }
+        if anc.join("CryRenderD3D11.dll").is_file()
+            || anc.join("CryRenderD3D12.dll").is_file()
+            || anc.join("CryRenderVulkan.dll").is_file()
+            || anc.join("CrySystem.dll").is_file()
+            || anc.join("engine.pak").is_file()
+            || anc.join("Engine").join("Engine.pak").is_file()
+        {
+            return (EngineKind::CryEngine, [0; 3]);
+        }
+        let base = anc.join("base");
+        if base.is_dir() && (dir_has_ext(&base, "resources") || dir_has_ext(&base, "streamdb")) {
+            return (EngineKind::IdTech, [0; 3]);
+        }
+        if dir_has_prefix_ext(anc, "datapc", "forge") {
+            return (EngineKind::Anvil, [0; 3]);
+        }
+        if anc.join("x64a.rpf").is_file()
+            || anc.join("common.rpf").is_file()
+            || anc.join("common_0.rpf").is_file()
+            || anc.join("packs_0.rpf").is_file()
+        {
+            return (EngineKind::Rage, [0; 3]);
+        }
     }
-    if !stem.is_empty() && dir.join(format!("{stem}.pck")).is_file() {
-        return (EngineKind::Godot, [0; 3]);
+    if !stem.is_empty() {
+        let pck = dir.join(format!("{stem}.pck"));
+        if pck.is_file() {
+            if let Some((fmt, ver)) = read_godot_pck_header(&pck) {
+                if fmt >= 2 || ver[0] >= 4 {
+                    return (EngineKind::Godot4, ver);
+                }
+                return (EngineKind::Godot, ver);
+            }
+            return (EngineKind::Godot, [0; 3]);
+        }
     }
     (EngineKind::Unknown, [0; 3])
 }
@@ -729,6 +882,7 @@ pub fn info(path: &str, hub: isize) -> Option<Info> {
                 if let Some(c) = INFO.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     c.map.insert(p, Some(i));
                 }
+                INFO_GEN.fetch_add(1, Ordering::Relaxed);
                 done += 1;
                 if done % 16 == 0 {
                     redraw(hub);
@@ -745,6 +899,7 @@ pub fn forget_info() {
     if let Some(c) = INFO.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if !c.busy {
             c.map.clear();
+            INFO_GEN.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1379,6 +1534,57 @@ mod tests {
         assert_eq!(parse_ver3("2022.3.41.58412"), [2022, 3, 41]);
         assert_eq!(engine_label(EngineKind::Unreal5, [5, 4, 4], true), "Unreal Engine 5 (5.4.4)");
         assert_eq!(engine_label(EngineKind::UnityIl2Cpp, [2022, 3, 41], false), "Unity IL2CPP");
+
+        // Novas engines: Godot 4 (header GDPC v2), CryEngine, id Tech, Anvil e RAGE
+        let gd4 = mk(r"GD4\Modern.exe");
+        let mut pck4 = Vec::new();
+        pck4.extend_from_slice(b"GDPC");
+        for v in [2u32, 4, 3, 0] {
+            pck4.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(root.join(r"GD4\Modern.pck"), &pck4).unwrap();
+        assert_eq!(detect_engine(&gd4), (EngineKind::Godot4, [4, 3, 0]));
+
+        let cry = mk(r"Cry\bin\win_x64\KingdomCome.exe");
+        mk(r"Cry\bin\win_x64\CryRenderD3D11.dll");
+        assert_eq!(detect_engine(&cry).0, EngineKind::CryEngine);
+
+        let idt = mk(r"Doom\DOOMEternalx64vk.exe");
+        mk(r"Doom\base\gameresources.resources");
+        assert_eq!(detect_engine(&idt).0, EngineKind::IdTech);
+
+        let anv = mk(r"Anvil\ACValhalla.exe");
+        mk(r"Anvil\DataPC_DX12.forge");
+        assert_eq!(detect_engine(&anv).0, EngineKind::Anvil);
+
+        let rage = mk(r"RDR\RDR2.exe");
+        mk(r"RDR\common_0.rpf");
+        assert_eq!(detect_engine(&rage).0, EngineKind::Rage);
+
+        // Importação sanitizada de lojas (remove `\r`/`\n`/`|`, preserva round-trip do config.ini)
+        let mut imported_list = vec![Game { name: "Manual".into(), path: r"C:\Games\a.exe".into(), ..Default::default() }];
+        let (add_n, upd_n) = import_store_games(
+            &mut imported_list,
+            vec![
+                (crate::sys::catalog::Entry { name: "A".into(), path: "C:/Games/A.exe".into() }, "GOG"),
+                (crate::sys::catalog::Entry { name: "Bad\nName | X".into(), path: "D:/EA/g.exe".into() }, "EA"),
+            ],
+        );
+        assert_eq!((add_n, upd_n), (1, 1));
+        assert_eq!(imported_list[0].store, "GOG");
+        assert_eq!(imported_list[1].name, "Bad Name   X");
+        assert_eq!(Game::parse(&imported_list[1].line()), Some(imported_list[1].clone()));
+
+        // Busca zero-alloc por loja e por engine
+        let row = Row { name: "Doom Eternal".into(), exe: "DOOMEternalx64vk.exe".into(), store: "Xbox".into(), ..Default::default() };
+        let mut q_store = Vec::new();
+        crate::sys::index::fold("xbox", &mut q_store);
+        assert!(matches_with_engine(&row, &q_store, EngineKind::IdTech));
+        let mut q_eng = Vec::new();
+        crate::sys::index::fold("id tech", &mut q_eng);
+        assert!(matches_with_engine(&row, &q_eng, EngineKind::IdTech));
+        assert!(!matches_with_engine(&row, &q_eng, EngineKind::CryEngine));
+
         std::fs::remove_dir_all(&root).ok();
     }
 }
