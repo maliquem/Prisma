@@ -2,8 +2,16 @@
 //! e leitura/validação de `vrrFrameSplitBehavior` na chave de classe do driver NVIDIA.
 //! Zero injeção; nunca segue junções/reparse points.
 
-use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::ffi::c_void;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use windows::core::HSTRING;
+use windows::Win32::Storage::FileSystem::{
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+    WIN32_FIND_DATAW,
+};
 
 use super::reg::{self, Hive};
 
@@ -13,6 +21,9 @@ pub const VRR_SPLIT_VALUE: &str = "vrrFrameSplitBehavior";
 pub const VRR_SPLIT_DEFAULT: u32 = 0x8000_0055;
 /// Bit 16 ligado: espera o limite inferior real de VRR antes de dobrar quadros (reduz cintilação OLED/VRR).
 pub const VRR_SPLIT_LOWEST_LFC: u32 = 0x8001_0055;
+
+const WINDOWS_TO_UNIX_SECS: u64 = 11_644_473_600;
+const MAX_SCAN_DEPTH: u8 = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirStats {
@@ -29,6 +40,46 @@ pub struct NvDisplayReg {
     pub driver_date: String,
     pub driver_date_epoch_s: Option<u64>,
     pub vrr_frame_split: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheKind {
+    NvDx,
+    NvGl,
+    NvLegacy,
+    D3ds,
+    Steam,
+}
+
+pub const ALL_CACHES: [CacheKind; 5] = [
+    CacheKind::NvDx,
+    CacheKind::NvGl,
+    CacheKind::NvLegacy,
+    CacheKind::D3ds,
+    CacheKind::Steam,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheSummary {
+    pub kind: CacheKind,
+    pub label: &'static str,
+    pub path_hint: String,
+    pub stats: DirStats,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanOutcome {
+    pub freed_bytes: u64,
+    pub removed_files: u32,
+    pub skipped_locked: u32,
+}
+
+impl CleanOutcome {
+    fn add(&mut self, other: CleanOutcome) {
+        self.freed_bytes = self.freed_bytes.saturating_add(other.freed_bytes);
+        self.removed_files = self.removed_files.saturating_add(other.removed_files);
+        self.skipped_locked = self.skipped_locked.saturating_add(other.skipped_locked);
+    }
 }
 
 /// Caminho seguro dos caches de shader do usuário em `%LOCALAPPDATA%`.
@@ -60,49 +111,112 @@ pub fn amd_gl_cache_dir() -> PathBuf {
     local_app_data().join("AMD\\GLCache")
 }
 
-/// Varre uma pasta de cache com limite de entradas e tempo, sem seguir reparse points/junções.
+pub fn cache_label(kind: CacheKind) -> &'static str {
+    match kind {
+        CacheKind::NvDx => "NVIDIA DXCache",
+        CacheKind::NvGl => "NVIDIA GLCache",
+        CacheKind::NvLegacy => "NV_Cache",
+        CacheKind::D3ds => "DirectX D3DSCache",
+        CacheKind::Steam => "Steam Shader Cache",
+    }
+}
+
+pub fn cache_dirs(kind: CacheKind) -> Vec<PathBuf> {
+    match kind {
+        CacheKind::NvDx => vec![nv_dx_cache_dir()],
+        CacheKind::NvGl => vec![nv_gl_cache_dir()],
+        CacheKind::NvLegacy => vec![nv_legacy_cache_dir()],
+        CacheKind::D3ds => vec![d3ds_cache_dir()],
+        CacheKind::Steam => super::stores::steam_libraries()
+            .into_iter()
+            .map(|lib| lib.join("steamapps\\shadercache"))
+            .collect(),
+    }
+}
+
+fn dir_search_pattern(d: &Path) -> HSTRING {
+    let base = if d.is_absolute() {
+        super::mft::long_path_str(d)
+    } else {
+        d.to_string_lossy().replace('/', "\\")
+    };
+    let trimmed = base.trim_end_matches('\\');
+    HSTRING::from(format!("{trimmed}\\*"))
+}
+
+#[inline]
+fn is_dot_entry(name: &[u16]) -> bool {
+    name[0] == b'.' as u16 && (name[1] == 0 || (name[1] == b'.' as u16 && name[2] == 0))
+}
+
+#[inline]
+fn filetime_to_epoch_s(ft_low: u32, ft_high: u32) -> u64 {
+    let ft = ((ft_high as u64) << 32) | (ft_low as u64);
+    (ft / 10_000_000).saturating_sub(WINDOWS_TO_UNIX_SECS)
+}
+
+/// Varre uma pasta de cache em passada única via `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`
+/// sem syscalls extras por arquivo e sem seguir reparse points/junções.
 pub fn scan_dir_stats(root: &Path, max_entries: usize, deadline: Instant) -> DirStats {
     let mut out = DirStats::default();
     if !root.is_dir() || super::is_link(root) {
         return out;
     }
     let mut seen = 0usize;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0u8)];
+    while let Some((dir, depth)) = stack.pop() {
         if seen >= max_entries || Instant::now() >= deadline {
             break;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            seen += 1;
-            if seen > max_entries || Instant::now() >= deadline {
-                break;
-            }
-            let p = entry.path();
-            if super::is_link(&p) {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                stack.push(p);
-            } else {
-                out.bytes = out.bytes.saturating_add(meta.len());
-                out.files = out.files.saturating_add(1);
-                if let Ok(m) = meta.modified() {
-                    if let Ok(d) = m.duration_since(UNIX_EPOCH) {
-                        out.newest_epoch_s = out.newest_epoch_s.max(d.as_secs());
+        let pat = dir_search_pattern(&dir);
+        let mut data = WIN32_FIND_DATAW::default();
+        let Ok(h) = (unsafe {
+            FindFirstFileExW(
+                &pat,
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut c_void,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        }) else {
+            continue;
+        };
+        let _fh = super::mft::FindHandle(h);
+        loop {
+            if !is_dot_entry(&data.cFileName) {
+                seen += 1;
+                if seen > max_entries || Instant::now() >= deadline {
+                    break;
+                }
+                let attr = data.dwFileAttributes;
+                if (attr & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                    if (attr & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                        if depth < MAX_SCAN_DEPTH {
+                            stack.push((dir.join(super::from_wide(&data.cFileName)), depth + 1));
+                        }
+                    } else {
+                        let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                        out.bytes = out.bytes.saturating_add(sz);
+                        out.files = out.files.saturating_add(1);
+                        let epoch_s = filetime_to_epoch_s(
+                            data.ftLastWriteTime.dwLowDateTime,
+                            data.ftLastWriteTime.dwHighDateTime,
+                        );
+                        out.newest_epoch_s = out.newest_epoch_s.max(epoch_s);
                     }
                 }
+            }
+            if unsafe { FindNextFileW(h, &mut data) }.is_err() {
+                break;
             }
         }
     }
     out
 }
 
-/// Soma somente leitura de `<SteamLib>\steamapps\shadercache` em todas as bibliotecas Steam.
-pub fn scan_steam_shadercache(max_entries: usize, deadline: Instant) -> DirStats {
+fn scan_steam_dirs(libs: &[PathBuf], max_entries: usize, deadline: Instant) -> DirStats {
     let mut total = DirStats::default();
-    let libs = super::stores::steam_libraries();
     if libs.is_empty() {
         return total;
     }
@@ -115,6 +229,134 @@ pub fn scan_steam_shadercache(max_entries: usize, deadline: Instant) -> DirStats
         total.bytes = total.bytes.saturating_add(st.bytes);
         total.files = total.files.saturating_add(st.files);
         total.newest_epoch_s = total.newest_epoch_s.max(st.newest_epoch_s);
+    }
+    total
+}
+
+/// Soma somente leitura de `<SteamLib>\steamapps\shadercache` em todas as bibliotecas Steam.
+pub fn scan_steam_shadercache(max_entries: usize, deadline: Instant) -> DirStats {
+    let libs = super::stores::steam_libraries();
+    scan_steam_dirs(&libs, max_entries, deadline)
+}
+
+/// Lê estatísticas detalhadas dos 5 principais caches de shader (NVIDIA, DirectX e Steam).
+pub fn scan_all_caches(max_entries_per_cache: usize, budget: Duration) -> Vec<CacheSummary> {
+    let deadline = Instant::now() + budget;
+    ALL_CACHES
+        .iter()
+        .map(|&kind| {
+            let (path_hint, stats) = match kind {
+                CacheKind::Steam => {
+                    let libs = super::stores::steam_libraries();
+                    let hint = if libs.is_empty() {
+                        "Steam\\steamapps\\shadercache".to_string()
+                    } else if libs.len() == 1 {
+                        libs[0].join("steamapps\\shadercache").to_string_lossy().into_owned()
+                    } else {
+                        format!("{} bibliotecas Steam", libs.len())
+                    };
+                    (hint, scan_steam_dirs(&libs, max_entries_per_cache, deadline))
+                }
+                _ => {
+                    let dir = cache_dirs(kind).into_iter().next().unwrap_or_default();
+                    let hint = dir.to_string_lossy().into_owned();
+                    let st = scan_dir_stats(&dir, max_entries_per_cache, deadline);
+                    (hint, st)
+                }
+            };
+            CacheSummary {
+                kind,
+                label: cache_label(kind),
+                path_hint,
+                stats,
+            }
+        })
+        .collect()
+}
+
+/// Remove o conteúdo de uma pasta de cache sem seguir reparse points e ignorando arquivos travados.
+pub fn clean_dir_safe(root: &Path) -> CleanOutcome {
+    let mut out = CleanOutcome::default();
+    if !root.is_dir()
+        || super::is_link(root)
+        || !root.is_absolute()
+        || root.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return out;
+    }
+    clean_dir_inner(root, 0, &mut out);
+    out
+}
+
+fn clean_dir_inner(dir: &Path, depth: u8, out: &mut CleanOutcome) {
+    if depth >= MAX_SCAN_DEPTH {
+        return;
+    }
+    let pat = dir_search_pattern(dir);
+    let mut data = WIN32_FIND_DATAW::default();
+    let Ok(h) = (unsafe {
+        FindFirstFileExW(
+            &pat,
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut c_void,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    }) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    let mut files = Vec::new();
+    {
+        let _fh = super::mft::FindHandle(h);
+        loop {
+            if !is_dot_entry(&data.cFileName) {
+                let attr = data.dwFileAttributes;
+                if (attr & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                    let name = super::from_wide(&data.cFileName);
+                    let child = dir.join(name);
+                    if (attr & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                        subdirs.push(child);
+                    } else {
+                        let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                        files.push((child, sz));
+                    }
+                }
+            }
+            if unsafe { FindNextFileW(h, &mut data) }.is_err() {
+                break;
+            }
+        }
+    }
+    for (file, sz) in files {
+        if std::fs::remove_file(&file).is_ok() {
+            out.freed_bytes = out.freed_bytes.saturating_add(sz);
+            out.removed_files = out.removed_files.saturating_add(1);
+        } else {
+            out.skipped_locked = out.skipped_locked.saturating_add(1);
+        }
+    }
+    for sub in subdirs {
+        clean_dir_inner(&sub, depth + 1, out);
+        let _ = std::fs::remove_dir(&sub);
+    }
+}
+
+/// Limpa seletivamente um dos caches de shader conhecidos.
+pub fn clean_cache(kind: CacheKind) -> CleanOutcome {
+    let mut total = CleanOutcome::default();
+    for dir in cache_dirs(kind) {
+        total.add(clean_dir_safe(&dir));
+    }
+    total
+}
+
+/// Limpa todos os 5 caches de shader em uma passada segura.
+pub fn clean_all_caches() -> CleanOutcome {
+    let mut total = CleanOutcome::default();
+    for kind in ALL_CACHES {
+        total.add(clean_cache(kind));
     }
     total
 }
@@ -219,11 +461,48 @@ mod tests {
         std::fs::create_dir_all(base.join("sub")).unwrap();
         std::fs::write(base.join("a.bin"), vec![0u8; 1024]).unwrap();
         std::fs::write(base.join("sub\\b.bin"), vec![0u8; 2048]).unwrap();
-        let st = scan_dir_stats(&base, 100, Instant::now() + std::time::Duration::from_secs(2));
+        let st = scan_dir_stats(&base, 100, Instant::now() + Duration::from_secs(2));
         assert_eq!(st.bytes, 3072);
         assert_eq!(st.files, 2);
         assert!(st.newest_epoch_s > 1_600_000_000);
+
+        // Limite `max_entries` respeitado sem travar.
+        let capped = scan_dir_stats(&base, 1, Instant::now() + Duration::from_secs(2));
+        assert!(capped.files <= 1);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clean_dir_safe_skips_locked_files_and_preserves_root() {
+        let base = std::env::temp_dir().join(format!("prisma_sc_clean_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("nested")).unwrap();
+        let free_file = base.join("nested\\free.bin");
+        let locked_file = base.join("locked.bin");
+        std::fs::write(&free_file, vec![7u8; 1500]).unwrap();
+        std::fs::write(&locked_file, vec![9u8; 900]).unwrap();
+
+        // Trava o arquivo sem FILE_SHARE_DELETE (share_mode 1), impedindo remove_file enquanto aberto.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&locked_file).unwrap();
+        let res = clean_dir_safe(&base);
+        drop(held);
+
+        assert_eq!(res.removed_files, 1);
+        assert_eq!(res.freed_bytes, 1500);
+        assert_eq!(res.skipped_locked, 1);
+        assert!(base.is_dir(), "raiz do cache deve ser preservada");
+        assert!(!free_file.exists());
+        assert!(locked_file.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn all_caches_metadata_is_consistent() {
+        assert_eq!(ALL_CACHES.len(), 5);
+        for k in ALL_CACHES {
+            assert!(!cache_label(k).is_empty());
+        }
     }
 
     #[test]

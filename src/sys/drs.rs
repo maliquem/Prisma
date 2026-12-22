@@ -1,8 +1,11 @@
 //! Perfis do driver NVIDIA (DRS): o global e um por jogo, sem tocar no jogo.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::*;
 use windows::Win32::Foundation::FreeLibrary;
@@ -24,6 +27,7 @@ const NAME_BYTES: usize = 4096;
 const SETTING_SIZE: usize = 0x3020;
 const PROFILE_SIZE: usize = 0x1014;
 const APP_SIZE: usize = 8 + NAME_BYTES * 4 + 4 + NAME_BYTES;
+const APP_NAME_AT: usize = 8;
 const SETTING_ID_AT: usize = 4 + NAME_BYTES;
 const SETTING_TYPE_AT: usize = SETTING_ID_AT + 4;
 const SETTING_LOCATION_AT: usize = SETTING_ID_AT + 8;
@@ -34,11 +38,16 @@ const SETTING_VALUE_AT: usize = SETTING_ID_AT + 20 + 4100;
 /// NVDRS_SETTING_VALUES: cabeçalho, valor padrão e até 100 valores de 4100 bytes.
 const VALUES_SIZE: usize = 12 + 4100 * 101;
 const VALUES_DEFAULT_AT: usize = 12;
+const PROFILE_IS_PREDEFINED_AT: usize = 4 + NAME_BYTES + 4;
+const PROFILE_APPS_AT: usize = 4 + NAME_BYTES + 8;
 const PROFILE_SETTINGS_AT: usize = 4 + NAME_BYTES + 12;
 const LOCATION_CURRENT: u32 = 0;
 const NOT_FOUND: [i32; 2] = [-163, -166];
+const MAX_APPS_ENUM: usize = 64;
 /// Cópias do banco de perfis guardadas antes de mudar algo; as mais velhas saem.
 const BACKUPS_KEPT: usize = 10;
+const MIN_NVDRS_BYTES: u64 = 64;
+const MAX_NVDRS_BYTES: u64 = 64 * 1024 * 1024;
 
 type H = *mut c_void;
 type Query = unsafe extern "C" fn(u32) -> *mut c_void;
@@ -53,12 +62,20 @@ fn wide_name(s: &str) -> Vec<u16> {
     w
 }
 
+fn read_wide_str(bytes: &[u8]) -> String {
+    let w: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|c| *c != 0)
+        .collect();
+    String::from_utf16_lossy(&w)
+}
+
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
 struct Api {
-    query: Query,
     create: unsafe extern "C" fn(*mut H) -> i32,
     destroy: unsafe extern "C" fn(H) -> i32,
     load: unsafe extern "C" fn(H) -> i32,
@@ -77,6 +94,9 @@ struct Api {
     delete_profile: unsafe extern "C" fn(H, H) -> i32,
     driver: unsafe extern "C" fn(*mut u32, *mut u8) -> i32,
     values: unsafe extern "C" fn(u32, *mut u32, *mut u8) -> i32,
+    enum_apps: Option<unsafe extern "C" fn(H, H, u32, *mut u32, *mut u8) -> i32>,
+    disp_by_name: Option<unsafe extern "C" fn(*const i8, *mut u32) -> i32>,
+    disp_vrr_info: Option<unsafe extern "C" fn(u32, *mut [u32; 6]) -> i32>,
 }
 
 unsafe fn api(query: Query) -> Option<Api> {
@@ -89,12 +109,21 @@ unsafe fn api(query: Query) -> Option<Api> {
             std::mem::transmute(p)
         }};
     }
+    macro_rules! opt_f {
+        ($id:expr) => {{
+            let p = query($id);
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(p))
+            }
+        }};
+    }
     let init: unsafe extern "C" fn() -> i32 = f!(0x0150_e828);
     if init() != 0 {
         return None;
     }
     Some(Api {
-        query,
         create: f!(0x0694_d52e),
         destroy: f!(0xdad9_cff8),
         load: f!(0x375d_bd6b),
@@ -113,21 +142,45 @@ unsafe fn api(query: Query) -> Option<Api> {
         delete_profile: f!(0x1709_3206),
         driver: f!(0x2926_aaad),
         values: f!(0x2ec3_9f90),
+        enum_apps: opt_f!(0x7fa2_173a),
+        disp_by_name: opt_f!(0xae45_7190),
+        disp_vrr_info: opt_f!(0xdf8f_da57),
     })
 }
 
-/// Carrega a NVAPI, faz o trabalho e solta. Sem driver NVIDIA devolve None.
+struct CachedApi {
+    _module_raw: usize,
+    api: Api,
+}
+
+static API_CACHE: OnceLock<Option<CachedApi>> = OnceLock::new();
+/// NvDRSSessionHandle e chamadas NVAPI não são reentrantes entre threads (ex.: `vrr_active` e UI).
+static NVAPI_LOCK: Mutex<()> = Mutex::new(());
+
+fn cached_api() -> Option<&'static Api> {
+    API_CACHE
+        .get_or_init(|| unsafe {
+            let module = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let Some(query_ptr) = GetProcAddress(module, s!("nvapi_QueryInterface")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let query: Query = std::mem::transmute(query_ptr);
+            let Some(api) = api(query) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            Some(CachedApi { _module_raw: module.0 as usize, api })
+        })
+        .as_ref()
+        .map(|c| &c.api)
+}
+
+/// Acessa a tabela NVAPI em cache vitalício sob exclusão mútua. Sem driver NVIDIA devolve None.
 fn with_api<T>(work: impl FnOnce(&Api) -> Option<T>) -> Option<T> {
-    unsafe {
-        let module = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-        let run = || -> Option<T> {
-            let query: Query = std::mem::transmute(GetProcAddress(module, s!("nvapi_QueryInterface"))?);
-            work(&api(query)?)
-        };
-        let out = run();
-        let _ = FreeLibrary(module);
-        out
-    }
+    let a = cached_api()?;
+    let _guard = NVAPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    work(a)
 }
 
 /// Abre o banco de perfis, faz o trabalho e fecha.
@@ -154,7 +207,7 @@ fn with_session_from<T>(file: Option<&Path>, work: impl FnOnce(&Api, H) -> Optio
 
 /// Versão do driver em centésimos: 58197 é o 581.97. None sem placa NVIDIA.
 pub fn driver_version() -> Option<u32> {
-    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    static V: OnceLock<Option<u32>> = OnceLock::new();
     *V.get_or_init(|| {
         with_api(|a| unsafe {
             let (mut v, mut branch) = (0u32, [0u8; 64]);
@@ -198,7 +251,7 @@ unsafe fn game_profile(a: &Api, s: H, exe: &str, create: bool) -> Option<H> {
     }
     let mut app = vec![0u8; APP_SIZE];
     app[..4].copy_from_slice(&version(APP_SIZE, 4).to_le_bytes());
-    std::ptr::copy_nonoverlapping(name.as_ptr() as *const u8, app.as_mut_ptr().add(8), NAME_BYTES);
+    std::ptr::copy_nonoverlapping(name.as_ptr() as *const u8, app.as_mut_ptr().add(APP_NAME_AT), NAME_BYTES);
     ((a.new_app)(s, p, app.as_mut_ptr()) == 0).then_some(p)
 }
 
@@ -209,15 +262,70 @@ unsafe fn profile_of(a: &Api, s: H, who: &Profile, create: bool) -> Option<H> {
     }
 }
 
-/// Nome e número de opções gravadas no perfil.
-unsafe fn info_of(a: &Api, s: H, p: H) -> Option<(String, u32)> {
+/// Metadados básicos do perfil DRS lido de `NVDRS_PROFILE_V1`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileInfo {
+    pub name: String,
+    pub is_predefined: bool,
+    pub num_apps: u32,
+    pub num_settings: u32,
+}
+
+/// Nome, flag `isPredefined`, quantidade de apps e opções gravadas no perfil.
+unsafe fn info_of(a: &Api, s: H, p: H) -> Option<ProfileInfo> {
     let mut b = vec![0u8; PROFILE_SIZE];
     b[..4].copy_from_slice(&version(PROFILE_SIZE, 1).to_le_bytes());
     if (a.info)(s, p, b.as_mut_ptr()) != 0 {
         return None;
     }
-    let w: Vec<u16> = b[4..4 + NAME_BYTES].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
-    Some((String::from_utf16_lossy(&w), u32_at(&b, PROFILE_SETTINGS_AT)))
+    Some(ProfileInfo {
+        name: read_wide_str(&b[4..4 + NAME_BYTES]),
+        is_predefined: u32_at(&b, PROFILE_IS_PREDEFINED_AT) != 0,
+        num_apps: u32_at(&b, PROFILE_APPS_AT),
+        num_settings: u32_at(&b, PROFILE_SETTINGS_AT),
+    })
+}
+
+/// Lista os executáveis associados ao perfil (`NvAPI_DRS_EnumApplications`).
+unsafe fn apps_of(a: &Api, s: H, p: H, num_apps: u32) -> Vec<String> {
+    let Some(enum_apps) = a.enum_apps else {
+        return Vec::new();
+    };
+    if num_apps == 0 {
+        return Vec::new();
+    }
+    let batch = (num_apps as usize).clamp(1, 16);
+    let mut buf = vec![0u8; batch * APP_SIZE];
+    let mut out = Vec::new();
+    let mut start = 0u32;
+    let ver = version(APP_SIZE, 4).to_le_bytes();
+    while out.len() < MAX_APPS_ENUM {
+        buf.fill(0);
+        for i in 0..batch {
+            let off = i * APP_SIZE;
+            buf[off..off + 4].copy_from_slice(&ver);
+        }
+        let mut count = batch as u32;
+        if enum_apps(s, p, start, &mut count, buf.as_mut_ptr()) != 0 || count == 0 {
+            break;
+        }
+        let got = (count as usize).min(batch);
+        for i in 0..got {
+            let off = i * APP_SIZE;
+            let app_name = read_wide_str(&buf[off + APP_NAME_AT..off + APP_NAME_AT + NAME_BYTES]);
+            if !app_name.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&app_name)) {
+                out.push(app_name);
+                if out.len() >= MAX_APPS_ENUM {
+                    break;
+                }
+            }
+        }
+        start = start.saturating_add(got as u32);
+        if got < batch || start >= num_apps as u32 {
+            break;
+        }
+    }
+    out
 }
 
 /// Uma opção como o driver a vê neste perfil.
@@ -232,46 +340,104 @@ pub struct Value {
 }
 
 /// O que um perfil tem para cada opção pedida.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     /// Nome do perfil no driver. Vazio quando o jogo ainda não tem perfil.
     pub name: String,
+    /// Perfil nativo de fábrica da NVIDIA (`isPredefined != 0`).
+    pub is_predefined: bool,
+    /// Executáveis vinculados ao perfil no banco do driver.
+    pub apps: Vec<String>,
     /// Mesma ordem dos ids pedidos; None quando o driver não diz nada.
     pub values: Vec<Option<Value>>,
 }
 
-unsafe fn get_value(a: &Api, s: H, p: H, id: u32, own: bool) -> Option<Value> {
-    let mut set = vec![0u8; SETTING_SIZE];
+unsafe fn get_value_into(a: &Api, s: H, p: H, id: u32, own: bool, set: &mut [u8]) -> Option<Value> {
+    set.fill(0);
     set[..4].copy_from_slice(&version(SETTING_SIZE, 1).to_le_bytes());
     let mut flag = 0u32;
-    if (a.get)(s, p, id, set.as_mut_ptr(), &mut flag) != 0 || u32_at(&set, SETTING_TYPE_AT) != 0 {
+    if (a.get)(s, p, id, set.as_mut_ptr(), &mut flag) != 0 || u32_at(set, SETTING_TYPE_AT) != 0 {
         return None;
     }
-    let here = own && u32_at(&set, SETTING_LOCATION_AT) == LOCATION_CURRENT;
-    let predefined = (here && u32_at(&set, SETTING_PREDEFINED_VALID_AT) != 0).then(|| u32_at(&set, SETTING_PREDEFINED_AT));
-    Some(Value { now: u32_at(&set, SETTING_VALUE_AT), mine: here && u32_at(&set, SETTING_IS_PREDEFINED_AT) == 0, predefined })
+    let here = own && u32_at(set, SETTING_LOCATION_AT) == LOCATION_CURRENT;
+    let predefined = (here && u32_at(set, SETTING_PREDEFINED_VALID_AT) != 0).then(|| u32_at(set, SETTING_PREDEFINED_AT));
+    Some(Value {
+        now: u32_at(set, SETTING_VALUE_AT),
+        mine: here && u32_at(set, SETTING_IS_PREDEFINED_AT) == 0,
+        predefined,
+    })
 }
 
-/// O valor que o próprio driver usa quando ninguém gravou nada.
-unsafe fn driver_default(a: &Api, id: u32) -> Option<u32> {
-    let mut b = vec![0u8; VALUES_SIZE];
-    b[..4].copy_from_slice(&version(VALUES_SIZE, 1).to_le_bytes());
-    let mut n = 100u32;
-    ((a.values)(id, &mut n, b.as_mut_ptr()) == 0 && u32_at(&b, 8) == 0).then(|| u32_at(&b, VALUES_DEFAULT_AT))
+struct DefaultCache {
+    values: HashMap<(u32, u32), Option<u32>>,
+    scratch: Vec<u8>,
+}
+
+impl DefaultCache {
+    fn new() -> Self {
+        Self { values: HashMap::new(), scratch: Vec::new() }
+    }
+
+    fn get_or_fetch(&mut self, driver_ver: u32, id: u32, fetch: impl FnOnce(&mut [u8]) -> Option<u32>) -> Option<u32> {
+        if let Some(&cached) = self.values.get(&(driver_ver, id)) {
+            return cached;
+        }
+        if self.scratch.len() != VALUES_SIZE {
+            self.scratch.resize(VALUES_SIZE, 0);
+        } else {
+            self.scratch.fill(0);
+        }
+        let val = fetch(&mut self.scratch);
+        self.values.insert((driver_ver, id), val);
+        val
+    }
+}
+
+static DRIVER_DEFAULTS: OnceLock<Mutex<DefaultCache>> = OnceLock::new();
+
+fn default_cache() -> &'static Mutex<DefaultCache> {
+    DRIVER_DEFAULTS.get_or_init(|| Mutex::new(DefaultCache::new()))
+}
+
+/// O valor que o próprio driver usa quando ninguém gravou nada, memoizado por `(driver_ver, id)`
+/// com reuso de um único buffer de 414 KB apenas em cache miss.
+unsafe fn driver_default(a: &Api, driver_ver: u32, id: u32) -> Option<u32> {
+    let mut cache = default_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.get_or_fetch(driver_ver, id, |b| {
+        b[..4].copy_from_slice(&version(VALUES_SIZE, 1).to_le_bytes());
+        let mut n = 100u32;
+        ((a.values)(id, &mut n, b.as_mut_ptr()) == 0 && u32_at(b, 8) == 0).then(|| u32_at(b, VALUES_DEFAULT_AT))
+    })
 }
 
 /// Lê as opções de um perfil. Jogo sem perfil mostra o que vem do global.
 pub fn snapshot(who: &Profile, ids: &[u32]) -> Option<Snapshot> {
+    // Pré-aquecido fora de `with_session` para nunca reentrar em `NVAPI_LOCK`.
+    let driver_ver = driver_version().unwrap_or(0);
     with_session(|a, s| unsafe {
         let (p, own) = match profile_of(a, s, who, false) {
             Some(p) => (p, true),
             None => (global_of(a, s)?, false),
         };
-        let name = if own { info_of(a, s, p).map(|i| i.0).unwrap_or_default() } else { String::new() };
+        let (name, is_predefined, apps) = if own {
+            if let Some(info) = info_of(a, s, p) {
+                let apps = if *who == Profile::Global { Vec::new() } else { apps_of(a, s, p, info.num_apps) };
+                (info.name, info.is_predefined, apps)
+            } else {
+                (String::new(), false, Vec::new())
+            }
+        } else {
+            (String::new(), false, Vec::new())
+        };
+        let mut set_buf = vec![0u8; SETTING_SIZE];
         let values = ids
             .iter()
-            .map(|id| get_value(a, s, p, *id, own).or_else(|| driver_default(a, *id).map(|now| Value { now, mine: false, predefined: None })))
+            .map(|id| {
+                get_value_into(a, s, p, *id, own, &mut set_buf)
+                    .or_else(|| driver_default(a, driver_ver, *id).map(|now| Value { now, mine: false, predefined: None }))
+            })
             .collect();
-        Some(Snapshot { name, values })
+        Some(Snapshot { name, is_predefined, apps, values })
     })
 }
 
@@ -281,13 +447,8 @@ pub fn snapshot(who: &Profile, ids: &[u32]) -> Option<Snapshot> {
 pub fn vrr_active(gdi: &str) -> Option<bool> {
     let name = std::ffi::CString::new(gdi).ok()?;
     with_api(|a| unsafe {
-        let by_name = (a.query)(0xae45_7190);
-        let vrr_info = (a.query)(0xdf8f_da57);
-        if by_name.is_null() || vrr_info.is_null() {
-            return None;
-        }
-        let by_name: unsafe extern "C" fn(*const i8, *mut u32) -> i32 = std::mem::transmute(by_name);
-        let vrr_info: unsafe extern "C" fn(u32, *mut [u32; 6]) -> i32 = std::mem::transmute(vrr_info);
+        let by_name = a.disp_by_name?;
+        let vrr_info = a.disp_vrr_info?;
         let mut id = 0u32;
         if by_name(name.as_ptr(), &mut id) != 0 {
             return None;
@@ -309,20 +470,6 @@ fn vrr_state(ok: bool, bits: u32) -> Option<bool> {
     }
 }
 
-#[cfg(test)]
-mod vrr_tests {
-    use super::vrr_state;
-
-    #[test]
-    fn vrr_only_on_when_display_in_vrr_mode() {
-        assert_eq!(vrr_state(false, 0b1_0011), None); // a chamada falhou: não afirma nada
-        assert_eq!(vrr_state(true, 0b1_0011), Some(true)); // tela em modo VRR
-        assert_eq!(vrr_state(true, 0b0_0011), Some(false)); // habilitado e possível, mas parado
-        assert_eq!(vrr_state(true, 0b0_0001), None); // G-SYNC ligado, tela sem suporte
-        assert_eq!(vrr_state(true, 0), None);
-    }
-}
-
 static BACKED_UP: AtomicBool = AtomicBool::new(false);
 
 pub fn backup_dir() -> PathBuf {
@@ -339,23 +486,84 @@ pub fn backups() -> Vec<PathBuf> {
     v
 }
 
+fn unique_backup_path(dir: &Path, stamp: &str, suffix: Option<&str>) -> PathBuf {
+    let suf = suffix.unwrap_or("");
+    let primary = dir.join(format!("perfis-{stamp}{suf}.nvdrs"));
+    if !primary.exists() {
+        return primary;
+    }
+    for n in 2..=99u32 {
+        let cand = dir.join(format!("perfis-{stamp}-{n}{suf}.nvdrs"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    primary
+}
+
+unsafe fn save_backup_file(a: &Api, s: H, suffix: Option<&str>, protect: Option<&Path>) -> Result<PathBuf, String> {
+    let dir = backup_dir();
+    std::fs::create_dir_all(&dir).map_err(|_| "Não foi possível criar a pasta de backups NVIDIA.".to_string())?;
+    let stamp = crate::sys::tools::now_stamp().replace([':', ' '], "-");
+    let file = unique_backup_path(&dir, &stamp, suffix);
+    if (a.save_file)(s, wide_name(&file.to_string_lossy()).as_ptr()) != 0 {
+        return Err("O driver NVIDIA não conseguiu exportar a cópia .nvdrs.".to_string());
+    }
+    for old in backups().into_iter().skip(BACKUPS_KEPT) {
+        if protect.is_some_and(|p| p == old) {
+            continue;
+        }
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(file)
+}
+
 /// Guarda o banco como está, uma vez por abertura do Prisma, antes da primeira mudança.
 unsafe fn backup_once(a: &Api, s: H) -> bool {
     if BACKED_UP.load(Ordering::Relaxed) {
         return true;
     }
-    let dir = backup_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let stamp = crate::sys::tools::now_stamp().replace([':', ' '], "-");
-    let file = dir.join(format!("perfis-{stamp}.nvdrs"));
-    if (a.save_file)(s, wide_name(&file.to_string_lossy()).as_ptr()) != 0 {
-        return false;
+    if save_backup_file(a, s, None, None).is_ok() {
+        BACKED_UP.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
     }
-    BACKED_UP.store(true, Ordering::Relaxed);
-    for old in backups().into_iter().skip(BACKUPS_KEPT) {
-        let _ = std::fs::remove_file(old);
+}
+
+/// Cria uma cópia `.nvdrs` do banco atual imediatamente.
+pub fn backup_now() -> Result<PathBuf, String> {
+    with_session(|a, s| unsafe { Some(save_backup_file(a, s, None, None)) })
+        .unwrap_or_else(|| Err("Driver NVIDIA indisponível para gerar backup.".to_string()))
+        .inspect(|_| {
+            BACKED_UP.store(true, Ordering::Relaxed);
+        })
+}
+
+/// Valida um arquivo `.nvdrs` antes de entregá-lo ao `NvAPI_DRS_LoadSettingsFromFile`.
+pub fn validate_nvdrs_file(file: &Path) -> Result<u64, String> {
+    let Ok(meta) = std::fs::symlink_metadata(file) else {
+        return Err("Arquivo de backup .nvdrs não encontrado.".to_string());
+    };
+    if super::is_link(file) || !meta.is_file() {
+        return Err("O caminho do backup .nvdrs não é um arquivo regular válido.".to_string());
     }
-    true
+    let len = meta.len();
+    if len < MIN_NVDRS_BYTES {
+        return Err("Arquivo de backup .nvdrs vazio ou truncado.".to_string());
+    }
+    if len > MAX_NVDRS_BYTES {
+        return Err("Arquivo de backup .nvdrs excede o tamanho máximo esperado.".to_string());
+    }
+    let mut f = std::fs::File::open(file)
+        .map_err(|_| "Não foi possível abrir o backup .nvdrs (verifique permissões de leitura).".to_string())?;
+    let mut head = [0u8; 64];
+    f.read_exact(&mut head)
+        .map_err(|_| "Falha ao ler o cabeçalho do arquivo de backup .nvdrs.".to_string())?;
+    if head.iter().all(|&b| b == 0) {
+        return Err("Arquivo de backup .nvdrs corrompido (cabeçalho zerado).".to_string());
+    }
+    Ok(len)
 }
 
 /// Grava valores no perfil, criando o do jogo se preciso. `None` volta ao padrão.
@@ -374,10 +582,11 @@ fn write_with(who: &Profile, values: &[(u32, Option<u32>)], backup: bool) -> boo
             // Sem perfil e sem valor a gravar, não há nada para limpar.
             return Some(!wants_value);
         };
+        let mut set = vec![0u8; SETTING_SIZE];
         for (id, value) in values {
             match value {
                 Some(v) => {
-                    let mut set = vec![0u8; SETTING_SIZE];
+                    set.fill(0);
                     set[..4].copy_from_slice(&version(SETTING_SIZE, 1).to_le_bytes());
                     set[SETTING_ID_AT..SETTING_ID_AT + 4].copy_from_slice(&id.to_le_bytes());
                     set[SETTING_VALUE_AT..SETTING_VALUE_AT + 4].copy_from_slice(&v.to_le_bytes());
@@ -418,9 +627,32 @@ pub fn create(exe: &str, copy: &[u32]) -> bool {
     .unwrap_or(false)
 }
 
+/// Volta o banco inteiro a uma cópia guardada após validar o arquivo e salvar um snapshot de segurança pré-restauração.
+pub fn restore_checked(file: &Path) -> Result<(), String> {
+    validate_nvdrs_file(file)?;
+    let safety = with_session(|a, s| unsafe { Some(save_backup_file(a, s, Some("-pre-restore"), Some(file))) });
+    match safety {
+        Some(Ok(_)) => {
+            BACKED_UP.store(true, Ordering::Relaxed);
+        }
+        Some(Err(e)) => {
+            return Err(format!("Não foi possível salvar o snapshot pré-restauração: {e}"));
+        }
+        None => {
+            return Err("Driver NVIDIA indisponível para restaurar o backup.".to_string());
+        }
+    }
+    match with_session_from(Some(file), |a, s| unsafe { Some((a.save)(s) == 0) }) {
+        Some(true) => Ok(()),
+        Some(false) => Err("O driver NVIDIA não conseguiu aplicar a restauração do arquivo .nvdrs.".to_string()),
+        None => Err("O driver NVIDIA recusou o arquivo .nvdrs (formato inválido ou corrompido).".to_string()),
+    }
+}
+
 /// Volta o banco inteiro a uma cópia guardada.
+#[allow(dead_code)]
 pub fn restore(file: &Path) -> bool {
-    with_session_from(Some(file), |a, s| unsafe { Some((a.save)(s) == 0) }).unwrap_or(false)
+    restore_checked(file).is_ok()
 }
 
 /// Grava os valores do Medidor no perfil do jogo. `None` volta ao padrão.
@@ -433,10 +665,12 @@ pub fn apply(exe: &str, values: &[(u32, Option<u32>)]) -> bool {
 pub fn read(exe: &str, id: u32) -> Option<u32> {
     with_session(|a, s| unsafe {
         let p = game_profile(a, s, exe, false)?;
-        get_value(a, s, p, id, true).filter(|v| v.mine || v.predefined.is_some()).map(|v| v.now)
+        let mut set = vec![0u8; SETTING_SIZE];
+        get_value_into(a, s, p, id, true, &mut set)
+            .filter(|v| v.mine || v.predefined.is_some())
+            .map(|v| v.now)
     })
 }
-
 
 /// Tira o que o Prisma gravou no jogo. O perfil criado por ele sai junto se ficou vazio.
 pub fn forget(exe: &str) {
@@ -447,17 +681,31 @@ pub fn forget(exe: &str) {
 /// Voltar ao padrão da aba Driver NVIDIA no jogo: apaga esses valores do perfil dele (com a cópia do
 /// banco antes) e o perfil criado pelo Prisma, se ficou vazio. O limite e o DLSS são do Medidor e ficam.
 pub fn reset_game(exe: &str, ids: &[u32]) -> bool {
-    let values: Vec<(u32, Option<u32>)> = ids.iter().filter(|id| ![FRAME_LIMIT, DLSS_PRESET, DLSS_OVERRIDE].contains(id)).map(|&id| (id, None)).collect();
+    let values: Vec<(u32, Option<u32>)> = ids
+        .iter()
+        .filter(|id| ![FRAME_LIMIT, DLSS_PRESET, DLSS_OVERRIDE].contains(id))
+        .map(|&id| (id, None))
+        .collect();
     let ok = write(&Profile::Game(exe.to_string()), &values);
     drop_empty(exe);
     ok
 }
 
+/// Só permite excluir um perfil se NÃO for nativo da NVIDIA (`!is_predefined`), estiver vazio e
+/// tiver exatamente o título criado pelo Prisma para este executável.
+fn can_delete_empty_profile(info: &ProfileInfo, expected_prisma_title: &str) -> bool {
+    !info.is_predefined && info.num_settings == 0 && info.name.eq_ignore_ascii_case(expected_prisma_title)
+}
+
 fn drop_empty(exe: &str) {
+    let expected = format!("Prisma {}", exe.to_lowercase());
     let _ = with_session(|a, s| unsafe {
-        let title = wide_name(&format!("Prisma {}", exe.to_lowercase()));
+        let title = wide_name(&expected);
         let mut p: H = std::ptr::null_mut();
-        if (a.find_profile)(s, title.as_ptr(), &mut p) == 0 && info_of(a, s, p).is_some_and(|i| i.1 == 0) && (a.delete_profile)(s, p) == 0 {
+        if (a.find_profile)(s, title.as_ptr(), &mut p) == 0
+            && info_of(a, s, p).is_some_and(|i| can_delete_empty_profile(&i, &expected))
+            && (a.delete_profile)(s, p) == 0
+        {
             (a.save)(s);
         }
         Some(())
@@ -478,25 +726,36 @@ pub fn test(exe: &str, fps: u32) -> String {
 pub fn test_page(exe: &str) -> String {
     use crate::sys::nvset;
     let ids = nvset::ids();
-    let mut out = format!("driver {:?}
-", driver_version());
+    let mut out = format!("driver {:?}\n", driver_version());
     let global = snapshot(&Profile::Global, &ids);
-    out += &format!("global: {:?} lidas {}
-", global.as_ref().map(|s| s.name.clone()), global.as_ref().map_or(0, |s| s.values.iter().flatten().count()));
+    out += &format!(
+        "global: {:?} lidas {}\n",
+        global.as_ref().map(|s| s.name.clone()),
+        global.as_ref().map_or(0, |s| s.values.iter().flatten().count())
+    );
     let game = Profile::Game(exe.to_string());
     let before = snapshot(&game, &ids).map(|s| s.name);
     let wrote = write(&game, &[(0x1057_EB71, Some(1)), (0x0064_B541, Some(1))]);
     let after = snapshot(&game, &[0x1057_EB71, 0x0064_B541, FRAME_LIMIT]);
-    out += &format!("antes {before:?} gravou {wrote} depois {:?} {:?}
-", after.as_ref().map(|s| s.name.clone()), after.as_ref().map(|s| s.values.clone()));
+    out += &format!(
+        "antes {before:?} gravou {wrote} depois {:?} {:?}\n",
+        after.as_ref().map(|s| s.name.clone()),
+        after.as_ref().map(|s| s.values.clone())
+    );
     let copy = backups().into_iter().next();
-    let in_copy = copy.as_ref().and_then(|f| with_session_from(Some(f), |a, s| unsafe { Some(game_profile(a, s, exe, false).is_some()) }));
-    out += &format!("cópia {:?} tem o perfil de teste: {in_copy:?}
-", copy.map(|f| f.file_name().unwrap().to_string_lossy().into_owned()));
+    let in_copy = copy
+        .as_ref()
+        .and_then(|f| with_session_from(Some(f), |a, s| unsafe { Some(game_profile(a, s, exe, false).is_some()) }));
+    out += &format!(
+        "cópia {:?} tem o perfil de teste: {in_copy:?}\n",
+        copy.map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+    );
     write(&game, &[(0x1057_EB71, None), (0x0064_B541, None)]);
     forget(exe);
-    out += &format!("no fim: {:?}
-", snapshot(&game, &[0x1057_EB71]).map(|s| (s.name, s.values)));
+    out += &format!(
+        "no fim: {:?}\n",
+        snapshot(&game, &[0x1057_EB71]).map(|s| (s.name, s.values))
+    );
     out
 }
 
@@ -505,4 +764,129 @@ pub fn test_page(exe: &str) -> String {
 pub fn test_clear(exe: &str) -> String {
     forget(exe);
     format!("agora {:?}", read(exe, FRAME_LIMIT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vrr_only_on_when_display_in_vrr_mode() {
+        assert_eq!(vrr_state(false, 0b1_0011), None); // a chamada falhou: não afirma nada
+        assert_eq!(vrr_state(true, 0b1_0011), Some(true)); // tela em modo VRR
+        assert_eq!(vrr_state(true, 0b0_0011), Some(false)); // habilitado e possível, mas parado
+        assert_eq!(vrr_state(true, 0b0_0001), None); // G-SYNC ligado, tela sem suporte
+        assert_eq!(vrr_state(true, 0), None);
+    }
+
+    #[test]
+    fn driver_default_cache_reuses_single_scratch_and_avoids_repeat_fetches() {
+        let mut cache = DefaultCache::new();
+        let mut calls = 0usize;
+        let first = cache.get_or_fetch(58197, 0x1057_EB71, |buf| {
+            calls += 1;
+            assert_eq!(buf.len(), VALUES_SIZE);
+            Some(5)
+        });
+        let cap_after_first = cache.scratch.capacity();
+        let second = cache.get_or_fetch(58197, 0x1057_EB71, |_| {
+            calls += 1;
+            Some(999)
+        });
+        assert_eq!(first, Some(5));
+        assert_eq!(second, Some(5));
+        assert_eq!(calls, 1, "cache hit não deve consultar a NVAPI nem zerar buffer");
+
+        // Outro setting no mesmo driver reutiliza o mesmo buffer sem realocar.
+        let ptr_before = cache.scratch.as_ptr();
+        let other = cache.get_or_fetch(58197, 0x0019_8FFF, |buf| {
+            calls += 1;
+            assert_eq!(buf.len(), VALUES_SIZE);
+            assert!(buf.iter().all(|&b| b == 0), "buffer reutilizado deve vir limpo");
+            Some(1)
+        });
+        assert_eq!(other, Some(1));
+        assert_eq!(calls, 2);
+        assert_eq!(cache.scratch.capacity(), cap_after_first);
+        assert_eq!(cache.scratch.as_ptr(), ptr_before);
+
+        // Outro driver_version tem chave isolada.
+        let new_drv = cache.get_or_fetch(59000, 0x1057_EB71, |_| {
+            calls += 1;
+            Some(1)
+        });
+        assert_eq!(new_drv, Some(1));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn predefined_nvidia_profiles_are_never_deleted_by_drop_empty() {
+        let predefined = ProfileInfo {
+            name: "Prisma game.exe".into(),
+            is_predefined: true,
+            num_apps: 1,
+            num_settings: 0,
+        };
+        assert!(!can_delete_empty_profile(&predefined, "Prisma game.exe"));
+
+        let non_empty = ProfileInfo {
+            name: "Prisma game.exe".into(),
+            is_predefined: false,
+            num_apps: 1,
+            num_settings: 1,
+        };
+        assert!(!can_delete_empty_profile(&non_empty, "Prisma game.exe"));
+
+        let foreign = ProfileInfo {
+            name: "Cyberpunk 2077".into(),
+            is_predefined: false,
+            num_apps: 1,
+            num_settings: 0,
+        };
+        assert!(!can_delete_empty_profile(&foreign, "Prisma game.exe"));
+
+        let prisma_empty = ProfileInfo {
+            name: "Prisma game.exe".into(),
+            is_predefined: false,
+            num_apps: 1,
+            num_settings: 0,
+        };
+        assert!(can_delete_empty_profile(&prisma_empty, "Prisma game.exe"));
+    }
+
+    #[test]
+    fn validate_nvdrs_file_rejects_missing_empty_zeroed_and_accepts_valid() {
+        let dir = std::env::temp_dir().join(format!("prisma_nvdrs_val_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Ausente
+        assert!(validate_nvdrs_file(&dir.join("missing.nvdrs")).is_err());
+
+        // Diretório no lugar de arquivo
+        assert!(validate_nvdrs_file(&dir).is_err());
+
+        // Vazio / truncado
+        let empty = dir.join("empty.nvdrs");
+        std::fs::write(&empty, &[]).unwrap();
+        assert!(validate_nvdrs_file(&empty).is_err());
+
+        let tiny = dir.join("tiny.nvdrs");
+        std::fs::write(&tiny, vec![1u8; 32]).unwrap();
+        assert!(validate_nvdrs_file(&tiny).is_err());
+
+        // Cabeçalho totalmente zerado
+        let zeroed = dir.join("zeroed.nvdrs");
+        std::fs::write(&zeroed, vec![0u8; 256]).unwrap();
+        assert!(validate_nvdrs_file(&zeroed).is_err());
+
+        // Válido (>= 64 bytes, não zerado)
+        let valid = dir.join("valid.nvdrs");
+        let mut payload = vec![0u8; 256];
+        payload[0..4].copy_from_slice(b"DRSB");
+        std::fs::write(&valid, &payload).unwrap();
+        assert_eq!(validate_nvdrs_file(&valid).unwrap(), 256);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
