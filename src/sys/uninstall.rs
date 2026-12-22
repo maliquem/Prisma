@@ -345,7 +345,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// `NullsoftInst` / `Nullsoft.NSIS` — funciona mesmo em stubs NSIS maiores que 64 KB.
 fn is_nsis_binary(path: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else { return false };
-    let mut hdr = vec![0u8; 4096];
+    let mut hdr = [0u8; 4096];
     let n = match f.read(&mut hdr) {
         Ok(n) if n >= 64 => n,
         _ => return false,
@@ -399,13 +399,54 @@ fn has_flag(low_cmd: &str, flag: &str) -> bool {
         .any(|tok| tok.trim_matches('"') == flag)
 }
 
+fn is_squirrel_cmd(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    if !has_flag(&low, "--uninstall") {
+        return false;
+    }
+    extract_exe_path(cmd)
+        .and_then(|exe| Path::new(&exe).file_name().map(|f| f.to_string_lossy().eq_ignore_ascii_case("update.exe")))
+        .unwrap_or(false)
+}
+
+fn norm_path_low(s: &str) -> String {
+    s.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Detecta caminhos protegidos de saves (Documentos, My Games, Saved Games, Jogos Salvos, AppData\LocalLow).
+pub(crate) fn is_save_protected_path(path: &str) -> bool {
+    let low = norm_path_low(path);
+    const NEEDLES: &[&str] = &[
+        "\\my games\\",
+        "\\saved games\\",
+        "\\jogos salvos\\",
+        "\\juegos guardados\\",
+        "\\appdata\\locallow\\",
+        "\\documents\\",
+        "\\documentos\\",
+    ];
+    const TAILS: &[&str] = &[
+        "\\my games",
+        "\\saved games",
+        "\\jogos salvos",
+        "\\juegos guardados",
+        "\\appdata\\locallow",
+        "\\documents",
+        "\\documentos",
+    ];
+    NEEDLES.iter().any(|n| low.contains(n)) || TAILS.iter().any(|t| low.ends_with(t))
+}
+
 fn detect_installer_kind(
     subkey: &str,
     uninstall: &str,
     quiet: &str,
     inno_reg: bool,
     wix_reg: bool,
-    broken: bool,
 ) -> InstallerKind {
     let low = uninstall.to_ascii_lowercase();
     if low.contains("msiexec") && msi_guid(uninstall).is_some() {
@@ -418,7 +459,7 @@ fn detect_installer_kind(
     if wix_reg {
         return InstallerKind::WixBurn;
     }
-    if low.contains("update.exe") && low.contains("--uninstall") {
+    if is_squirrel_cmd(uninstall) {
         return InstallerKind::Squirrel;
     }
     let sub_low = subkey.to_ascii_lowercase();
@@ -426,17 +467,6 @@ fn detect_installer_kind(
         sub_low.starts_with("installshield_") || low.contains("installshield installation information");
     if is_installshield && !quiet.is_empty() {
         return InstallerKind::InstallShield;
-    }
-    if !broken {
-        if let Some(exe) = exe_opt.as_deref() {
-            if is_local_drive_path(exe)
-                && !is_system_uninstaller_exe(exe)
-                && exe.to_ascii_lowercase().ends_with(".exe")
-                && is_nsis_binary(Path::new(exe))
-            {
-                return InstallerKind::Nsis;
-            }
-        }
     }
     if !quiet.is_empty() {
         return InstallerKind::Quiet;
@@ -465,14 +495,15 @@ pub fn list() -> Vec<Program> {
                     || !text(e, "BundleVersion").is_empty()
                     || !text(e, "BundleProviderKey").is_empty();
                 let broken = is_uninstaller_missing(&uninstall);
-                let kind = detect_installer_kind(&sub, &uninstall, &quiet, inno_reg, wix_reg, broken);
+                let kind = detect_installer_kind(&sub, &uninstall, &quiet, inno_reg, wix_reg);
                 let inno = inno_reg || kind == InstallerKind::Inno;
                 let engine = kind.tag();
 
                 let mut location = text(e, "InstallLocation")
                     .trim()
                     .trim_matches('"')
-                    .trim_end_matches(['\\', '/'])
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
                     .to_string();
                 let icon = text(e, "DisplayIcon").split(',').next().unwrap_or("").trim_matches('"').to_string();
                 if location.is_empty() && icon.to_ascii_lowercase().ends_with(".exe") {
@@ -516,9 +547,42 @@ pub fn list() -> Vec<Program> {
 }
 
 fn msi_guid(cmd: &str) -> Option<String> {
-    let a = cmd.find('{')?;
-    let b = cmd[a..].find('}')?;
-    Some(cmd[a..a + b + 1].to_string())
+    let bytes = cmd.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'{' {
+            continue;
+        }
+        let Some(cand) = bytes.get(i..i + 38) else { break };
+        if cand[37] != b'}' {
+            continue;
+        }
+        let valid = cand.iter().enumerate().all(|(idx, &ch)| match idx {
+            0 => ch == b'{',
+            37 => ch == b'}',
+            9 | 14 | 19 | 24 => ch == b'-',
+            _ => ch.is_ascii_hexdigit(),
+        });
+        if valid {
+            return Some(cmd[i..i + 38].to_string());
+        }
+    }
+    None
+}
+
+fn normalize_command_line(raw: &str) -> String {
+    let expanded = expand_env_vars(raw.trim());
+    if expanded.is_empty() || expanded.starts_with('"') {
+        return expanded;
+    }
+    if let Some(exe) = extract_exe_path(&expanded) {
+        if exe.contains(' ') && expanded.len() >= exe.len() && expanded[..exe.len()].eq_ignore_ascii_case(&exe) {
+            let tail = &expanded[exe.len()..];
+            if tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace()) {
+                return format!("\"{}\"{tail}", &expanded[..exe.len()]);
+            }
+        }
+    }
+    expanded
 }
 
 fn infer_kind_from_program(p: &Program) -> InstallerKind {
@@ -529,13 +593,14 @@ fn infer_kind_from_program(p: &Program) -> InstallerKind {
     if low.contains("msiexec") && msi_guid(&p.uninstall).is_some() {
         return InstallerKind::Msi;
     }
-    if p.inno || p.engine == "Inno" || extract_exe_path(&p.uninstall).as_deref().is_some_and(is_inno_exe_name) {
+    let exe_opt = extract_exe_path(&p.uninstall);
+    if p.inno || p.engine == "Inno" || exe_opt.as_deref().is_some_and(is_inno_exe_name) {
         return InstallerKind::Inno;
     }
     if p.engine == "WiX" {
         return InstallerKind::WixBurn;
     }
-    if (low.contains("update.exe") && low.contains("--uninstall")) || p.engine == "Electron" {
+    if is_squirrel_cmd(&p.uninstall) || p.engine == "Electron" {
         return InstallerKind::Squirrel;
     }
     if p.engine == "NSIS" {
@@ -544,70 +609,89 @@ fn infer_kind_from_program(p: &Program) -> InstallerKind {
     if p.engine == "InstallShield" {
         return InstallerKind::InstallShield;
     }
+    if !p.broken {
+        if let Some(exe) = exe_opt.as_deref() {
+            if is_local_drive_path(exe)
+                && !is_system_uninstaller_exe(exe)
+                && exe.to_ascii_lowercase().ends_with(".exe")
+                && is_nsis_binary(Path::new(exe))
+            {
+                return InstallerKind::Nsis;
+            }
+        }
+    }
     if !p.quiet.is_empty() {
         return InstallerKind::Quiet;
     }
     InstallerKind::Unknown
 }
 
+fn msiexec_cmd(guid: &str, silent: bool) -> String {
+    let exe = crate::sys::system_tool("msiexec");
+    if silent {
+        format!("\"{}\" /x {guid} /qn /norestart", exe.display())
+    } else {
+        format!("\"{}\" /x {guid}", exe.display())
+    }
+}
+
 /// Comando final: sem janela sempre que o motor do instalador suportar.
 pub fn command(p: &Program, silent: bool) -> String {
-    let low = p.uninstall.to_ascii_lowercase();
+    let base = normalize_command_line(&p.uninstall);
+    let low = base.to_ascii_lowercase();
     if low.contains("msiexec") {
-        if let Some(g) = msi_guid(&p.uninstall) {
-            return if silent {
-                format!("msiexec.exe /x {g} /qn /norestart")
-            } else {
-                format!("msiexec.exe /x {g}")
-            };
+        if let Some(g) = msi_guid(&base) {
+            return msiexec_cmd(&g, silent);
         }
     }
     if !silent {
-        return p.uninstall.clone();
+        return base;
     }
     if !p.quiet.is_empty() {
-        return p.quiet.clone();
+        return normalize_command_line(&p.quiet);
     }
     let kind = infer_kind_from_program(p);
-    let trimmed = p.uninstall.trim_end();
+    let trimmed = base.trim_end();
     match kind {
         InstallerKind::Msi => {
-            if let Some(g) = msi_guid(&p.uninstall) {
-                format!("msiexec.exe /x {g} /qn /norestart")
+            if let Some(g) = msi_guid(&base) {
+                msiexec_cmd(&g, true)
             } else {
-                p.uninstall.clone()
+                base
             }
         }
         InstallerKind::Inno => {
-            if low.contains("/verysilent") || low.contains("/silent") {
-                p.uninstall.clone()
+            if has_flag(&low, "/verysilent") || has_flag(&low, "/silent") {
+                base
             } else {
                 format!("{trimmed} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART")
             }
         }
         InstallerKind::WixBurn => {
             if has_flag(&low, "/quiet") || has_flag(&low, "/silent") || has_flag(&low, "-q") {
-                p.uninstall.clone()
+                base
             } else {
                 format!("{trimmed} /quiet /norestart")
             }
         }
         InstallerKind::Squirrel => {
             if has_flag(&low, "-s") || has_flag(&low, "--silent") {
-                p.uninstall.clone()
+                base
             } else {
                 format!("{trimmed} -s")
             }
         }
         InstallerKind::Nsis => {
-            // No NSIS o `/S` precisa ser maiúsculo, sem aspas e na ponta final da linha.
-            if p.uninstall.split_whitespace().any(|t| t == "/S") {
-                p.uninstall.clone()
+            // No NSIS o `/S` precisa ser maiúsculo, sem aspas e ANTES de `_?=` (que deve ficar por último).
+            if trimmed.split_whitespace().any(|t| t == "/S") {
+                base
+            } else if let Some(idx) = low.find(" _?=") {
+                format!("{} /S{}", &trimmed[..idx], &trimmed[idx..])
             } else {
                 format!("{trimmed} /S")
             }
         }
-        InstallerKind::InstallShield | InstallerKind::Quiet | InstallerKind::Unknown => p.uninstall.clone(),
+        InstallerKind::InstallShield | InstallerKind::Quiet | InstallerKind::Unknown => base,
     }
 }
 
@@ -634,22 +718,26 @@ fn run_and_wait(cmd: &str) -> bool {
             let _ = CloseHandle(job);
             return false;
         }
-        let _ = AssignProcessToJobObject(job, pi.hProcess);
+        let in_job = AssignProcessToJobObject(job, pi.hProcess).is_ok();
         ResumeThread(pi.hThread);
-        let t0 = Instant::now();
-        loop {
-            std::thread::sleep(Duration::from_millis(300));
-            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            let r = QueryInformationJobObject(
-                Some(job),
-                JobObjectBasicAccountingInformation,
-                &mut info as *mut _ as *mut _,
-                std::mem::size_of_val(&info) as u32,
-                None,
-            );
-            if r.is_err() || info.ActiveProcesses == 0 || t0.elapsed() > Duration::from_secs(1800) {
-                break;
+        if in_job {
+            let t0 = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(300));
+                let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                let r = QueryInformationJobObject(
+                    Some(job),
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of_val(&info) as u32,
+                    None,
+                );
+                if r.is_err() || info.ActiveProcesses == 0 || t0.elapsed() > Duration::from_secs(1800) {
+                    break;
+                }
             }
+        } else {
+            let _ = WaitForSingleObject(pi.hProcess, 1_800_000);
         }
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
@@ -672,6 +760,10 @@ struct RestoreStatus {
     seq: i64,
 }
 
+const _: () = assert!(std::mem::size_of::<RestoreInfo>() == 528 && std::mem::size_of::<RestoreStatus>() == 12);
+
+static RESTORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
 type SrSet = unsafe extern "system" fn(*const RestoreInfo, *mut RestoreStatus) -> BOOL;
 
 /// Pede o ponto de restauração nativamente via `SRSetRestorePointW`.
@@ -692,7 +784,7 @@ pub fn restore_begin(desc: &str) -> Option<i64> {
         };
         if ok {
             let seq = st.seq;
-            Some(seq)
+            (seq > 0).then_some(seq)
         } else {
             None
         }
@@ -719,22 +811,25 @@ pub fn restore_end(seq: i64) -> bool {
 
 /// Cria um ponto de restauração nativamente sem PowerShell: destrava temporariamente o limite
 /// diário (`SystemRestorePointCreationFrequency = 0`), cria, confirma `STATEMGRSTATUS.nStatus == 0`
-/// em begin+end e restaura o valor original do registro.
+/// em begin+end e restaura o valor original do registro sob trava exclusiva.
 pub fn restore_point(desc: &str) -> bool {
     use crate::sys::reg::{self, Hive};
+    let _guard = RESTORE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore";
     let old = reg::dword(Hive::Machine, key, "SystemRestorePointCreationFrequency");
-    reg::write_dword(Hive::Machine, key, "SystemRestorePointCreationFrequency", 0);
+    let wrote = reg::write_dword(Hive::Machine, key, "SystemRestorePointCreationFrequency", 0);
     let ok = match restore_begin(desc) {
         Some(s) => restore_end(s),
         None => false,
     };
-    match old {
-        Some(v) => {
-            reg::write_dword(Hive::Machine, key, "SystemRestorePointCreationFrequency", v);
-        }
-        None => {
-            reg::delete(Hive::Machine, key, "SystemRestorePointCreationFrequency");
+    if wrote {
+        match old {
+            Some(v) => {
+                reg::write_dword(Hive::Machine, key, "SystemRestorePointCreationFrequency", v);
+            }
+            None => {
+                reg::delete(Hive::Machine, key, "SystemRestorePointCreationFrequency");
+            }
         }
     }
     ok
@@ -976,8 +1071,12 @@ fn close_in_dir_helpers(dir: &Path, pids: &[u32]) {
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase();
+    let me = std::process::id();
     let mut pinned: Vec<(u32, HandleGuard)> = Vec::new();
     for &pid in pids {
+        if pid <= 4 || pid == me {
+            continue;
+        }
         let Ok(raw) = (unsafe {
             OpenProcess(
                 PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1173,6 +1272,9 @@ struct SizeCache {
     values: HashMap<String, u64>,
     pending: HashSet<String>,
     queue: VecDeque<String>,
+    nsis_values: HashMap<String, bool>,
+    nsis_pending: HashSet<String>,
+    nsis_queue: VecDeque<String>,
     running: bool,
 }
 
@@ -1180,6 +1282,18 @@ static SIZE_CACHE: OnceLock<Mutex<SizeCache>> = OnceLock::new();
 
 fn size_cache() -> &'static Mutex<SizeCache> {
     SIZE_CACHE.get_or_init(|| Mutex::new(SizeCache::default()))
+}
+
+fn invalidate_size_cache_for(programs: &[&Program]) {
+    let mut cache = size_cache().lock().unwrap_or_else(|e| e.into_inner());
+    for p in programs {
+        if !p.location.is_empty() {
+            cache.values.remove(&norm_path_low(&p.location));
+        }
+        if let Some(exe) = extract_exe_path(&p.uninstall) {
+            cache.nsis_values.remove(&norm_path_low(&exe));
+        }
+    }
 }
 
 /// Garante que a hidratação e o Restart Manager nunca operem na raiz de um disco, pastas do Windows,
@@ -1192,6 +1306,9 @@ fn is_safe_size_root(loc: &str) -> bool {
     }
     let low = trimmed.to_ascii_lowercase();
     let p = Path::new(trimmed);
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
     let leaf = p.file_name().map(|s| norm(&s.to_string_lossy())).unwrap_or_default();
     if too_generic(&leaf) {
         return false;
@@ -1222,8 +1339,9 @@ fn is_safe_size_root(loc: &str) -> bool {
     !FORBIDDEN_TAILS.iter().any(|t| low.ends_with(t))
 }
 
-/// Hidrata sob demanda em background o tamanho real de programas com `size == 0 && !location.is_empty()`.
-/// Nunca bloqueia a thread da UI; devolve `true` quando preencheu algum tamanho novo nesta chamada.
+/// Hidrata sob demanda em background o tamanho real de programas com `size == 0 && !location.is_empty()`
+/// e detecta binários NSIS sem bloquear a thread da UI.
+/// Devolve `true` quando preencheu algum dado novo nesta chamada.
 pub fn hydrate_missing_sizes(programs: &mut [Program]) -> bool {
     let cache_lock = size_cache();
     let mut updated = false;
@@ -1231,10 +1349,30 @@ pub fn hydrate_missing_sizes(programs: &mut [Program]) -> bool {
     {
         let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         for p in programs.iter_mut() {
+            if !p.broken && p.kind == InstallerKind::Unknown {
+                if let Some(exe) = extract_exe_path(&p.uninstall) {
+                    if is_local_drive_path(&exe)
+                        && !is_system_uninstaller_exe(&exe)
+                        && exe.to_ascii_lowercase().ends_with(".exe")
+                    {
+                        let nkey = norm_path_low(&exe);
+                        if let Some(&is_nsis) = cache.nsis_values.get(&nkey) {
+                            if is_nsis {
+                                p.kind = InstallerKind::Nsis;
+                                p.engine = InstallerKind::Nsis.tag();
+                                updated = true;
+                            }
+                        } else if !cache.nsis_pending.contains(&nkey) {
+                            cache.nsis_pending.insert(nkey);
+                            cache.nsis_queue.push_back(exe);
+                        }
+                    }
+                }
+            }
             if p.size > 0 || p.location.is_empty() || p.broken {
                 continue;
             }
-            let key = p.location.trim_end_matches('\\').to_ascii_lowercase();
+            let key = norm_path_low(&p.location);
             if let Some(&sz) = cache.values.get(&key) {
                 if sz > 0 {
                     p.size = sz;
@@ -1245,34 +1383,48 @@ pub fn hydrate_missing_sizes(programs: &mut [Program]) -> bool {
                 cache.queue.push_back(p.location.clone());
             }
         }
-        if !cache.running && !cache.queue.is_empty() {
+        if !cache.running && (!cache.queue.is_empty() || !cache.nsis_queue.is_empty()) {
             cache.running = true;
             should_spawn = true;
         }
     }
     if should_spawn {
-        let _ = std::thread::Builder::new().name("uninst-sizes".into()).spawn(|| {
+        let spawned = std::thread::Builder::new().name("uninst-sizes".into()).spawn(|| {
             let cache_lock = size_cache();
             loop {
-                let next = {
+                let (next_loc, next_nsis) = {
                     let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    match cache.queue.pop_front() {
-                        Some(loc) => Some(loc),
-                        None => {
-                            cache.running = false;
-                            None
-                        }
+                    if let Some(loc) = cache.queue.pop_front() {
+                        (Some(loc), None)
+                    } else if let Some(exe) = cache.nsis_queue.pop_front() {
+                        (None, Some(exe))
+                    } else {
+                        cache.running = false;
+                        (None, None)
                     }
                 };
-                let Some(loc) = next else { break };
-                let path = Path::new(&loc);
-                let sz = if path.is_dir() { folder_size(path) } else { 0 };
-                let key = loc.trim_end_matches('\\').to_ascii_lowercase();
-                let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-                cache.values.insert(key.clone(), sz);
-                cache.pending.remove(&key);
+                if let Some(loc) = next_loc {
+                    let path = Path::new(&loc);
+                    let sz = if path.is_dir() { folder_size(path) } else { 0 };
+                    let key = norm_path_low(&loc);
+                    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.values.insert(key.clone(), sz);
+                    cache.pending.remove(&key);
+                } else if let Some(exe) = next_nsis {
+                    let is_nsis = is_nsis_binary(Path::new(&exe));
+                    let key = norm_path_low(&exe);
+                    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.nsis_values.insert(key.clone(), is_nsis);
+                    cache.nsis_pending.remove(&key);
+                } else {
+                    break;
+                }
             }
         });
+        if spawned.is_err() {
+            let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            cache.running = false;
+        }
     }
     updated
 }
@@ -1454,7 +1606,7 @@ fn lnk_target_bytes(b: &[u8]) -> Option<String> {
             pos = pos.checked_add(2)?.checked_add(bytes_len)?;
         }
     }
-    while pos + 8 <= b.len() {
+    while b.len().saturating_sub(pos) >= 8 {
         let block_size = read_u32_le(b, pos)? as usize;
         if block_size < 4 {
             break;
@@ -1525,7 +1677,7 @@ fn scan_shortcuts_in(
         if !is_lnk {
             return false;
         }
-        lnk_target(path).is_some_and(|t| starts_with_dir_low(&t.to_ascii_lowercase(), dir_low))
+        lnk_target(path).is_some_and(|t| starts_with_dir_low(&norm_path_low(&t), dir_low))
     };
 
     for (root, recurse_one) in roots {
@@ -1585,7 +1737,7 @@ fn scan_in(p: &Program, others: &[Program], deep: &[(PathBuf, bool)]) -> Vec<Lef
     let other_locs: Vec<String> = others
         .iter()
         .filter(|o| !o.location.is_empty())
-        .map(|o| o.location.trim_end_matches('\\').to_ascii_lowercase())
+        .map(|o| norm_path_low(&o.location))
         .collect();
     let shared = |path_low: &str| {
         other_locs
@@ -1633,8 +1785,11 @@ fn scan_in(p: &Program, others: &[Program], deep: &[(PathBuf, bool)]) -> Vec<Lef
     let grade = |f: &str| name_grade(f, &nn, &names, &taken);
     let mut seen: HashSet<String> = HashSet::new();
     let mut add = |path: PathBuf, on: bool| {
+        if super::is_link(&path) {
+            return;
+        }
         let s = path.display().to_string();
-        let s_low = s.trim_end_matches('\\').to_ascii_lowercase();
+        let s_low = norm_path_low(&s);
         if seen.contains(&s_low) || shared(&s_low) {
             return;
         }
@@ -1647,23 +1802,24 @@ fn scan_in(p: &Program, others: &[Program], deep: &[(PathBuf, bool)]) -> Vec<Lef
         } else {
             path.metadata().map(|m| m.len()).unwrap_or(0)
         };
+        let safe_on = on && !is_save_protected_path(&s);
         seen.insert(s_low);
         out.push(Leftover {
             program: p.name.clone(),
             label: s,
             kind: if is_dir { LeftKind::Folder } else { LeftKind::File },
             size,
-            on,
+            on: safe_on,
         });
     };
 
     let dir_low_safe: Option<String> = dir.as_ref().and_then(|d| {
-        let dl = d.display().to_string().trim_end_matches('\\').to_ascii_lowercase();
+        let dl = norm_path_low(&d.display().to_string());
         (!too_generic(&leaf) && !shared(&dl)).then_some(dl)
     });
 
     if let Some(d) = &dir {
-        if d.is_dir() && !too_generic(&leaf) {
+        if d.is_dir() && !super::is_link(d) && !too_generic(&leaf) {
             add(d.clone(), grade(&leaf) == 2);
         }
     }
@@ -1683,9 +1839,13 @@ fn scan_in(p: &Program, others: &[Program], deep: &[(PathBuf, bool)]) -> Vec<Lef
                     let mut kids = 0;
                     for i in inner.flatten() {
                         kids += 1;
+                        let ip = i.path();
+                        if super::is_link(&ip) {
+                            continue;
+                        }
                         match grade(&norm(&i.file_name().to_string_lossy())) {
-                            2 => add(i.path(), *may_mark),
-                            1 => add(i.path(), false),
+                            2 => add(ip, *may_mark),
+                            1 => add(ip, false),
                             _ => {}
                         }
                     }
@@ -1813,7 +1973,7 @@ const ORPHAN_ALLOWLIST: &[&str] = &[
     "inkscape", "krita", "godot", "unity", "unity3d", "unrealengine",
     // Launchers de jogos, emuladores, anti-cheat e utilitários gamer
     "valve", "steampowered", "epicgames", "epicgameslauncher", "gogcom", "ubisoft",
-    "ubisoftgameluncher", "ubisoftgamelauncher", "electronicarts", "eadesktop", "origin",
+    "ubisoftgamelauncher", "electronicarts", "eadesktop", "origin",
     "battlenet", "blizzard", "blizzardentertainment", "riotgames", "riot", "rockstargames",
     "rockstar", "bethesda", "bethesdanet", "itch", "playnite", "heroic", "retroarch", "pcsx2",
     "dolphin", "rpcs3", "duckstation", "ppsspp", "yuzu", "ryujinx", "cemu", "easyanticheat",
@@ -1875,25 +2035,25 @@ pub(crate) fn is_orphan_protected(raw_name: &str) -> bool {
 }
 
 fn build_installed_tokens(installed: &[Program], prog_dirs: &[PathBuf]) -> Vec<String> {
-    let mut set = HashSet::new();
-    let mut push = |s: &str| {
+    fn push(set: &mut HashSet<String>, s: &str) {
         let n = norm(s);
         if n.len() >= 4 {
             set.insert(n);
         }
-    };
+    }
+    let mut set = HashSet::new();
     for p in installed {
-        push(&p.name);
-        push(&clean_name(&p.name));
+        push(&mut set, &p.name);
+        push(&mut set, &clean_name(&p.name));
         let pub_c = clean_publisher(&p.publisher);
         if !pub_c.is_empty() {
-            push(&pub_c);
-            push(&p.publisher);
+            push(&mut set, &pub_c);
+            push(&mut set, &p.publisher);
         }
         if !p.location.is_empty() {
             let lp = Path::new(&p.location);
             if let Some(leaf) = lp.file_name() {
-                push(&leaf.to_string_lossy());
+                push(&mut set, &leaf.to_string_lossy());
             }
             if let Some(parent) = lp.parent().and_then(|d| d.file_name()) {
                 let pn = norm(&parent.to_string_lossy());
@@ -1903,10 +2063,10 @@ fn build_installed_tokens(installed: &[Program], prog_dirs: &[PathBuf]) -> Vec<S
             }
         }
         if let Some(st) = stem_of(&p.icon) {
-            push(&st);
+            push(&mut set, &st);
         }
         if let Some(st) = stem_of(&p.uninstall) {
-            push(&st);
+            push(&mut set, &st);
         }
     }
     // Também indexa pastas de 1º nível em Program Files / Program Files (x86) para nunca
@@ -1915,7 +2075,7 @@ fn build_installed_tokens(installed: &[Program], prog_dirs: &[PathBuf]) -> Vec<S
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
         for e in rd.flatten() {
             if e.path().is_dir() {
-                push(&e.file_name().to_string_lossy());
+                push(&mut set, &e.file_name().to_string_lossy());
             }
         }
     }
@@ -2069,7 +2229,8 @@ pub fn start_orphan_scan(installed: Vec<Program>, shared: Shared) {
             ..Default::default()
         };
     }
-    let _ = std::thread::Builder::new().name("cacar-sobras".into()).spawn(move || {
+    let shared_err = shared.clone();
+    if std::thread::Builder::new().name("cacar-sobras".into()).spawn(move || {
         let orphan_roots = [
             (super::known_folder(&FOLDERID_LocalAppData), "AppData\\Local"),
             (super::known_folder(&FOLDERID_RoamingAppData), "AppData\\Roaming"),
@@ -2096,7 +2257,11 @@ pub fn start_orphan_scan(installed: Vec<Program>, shared: Shared) {
         j.notes.push((format!("Varredura concluída: {} itens encontrados", found.len()), 0));
         j.leftovers = found;
         j.running = false;
-    });
+    }).is_err() {
+        let mut j = shared_err.lock().unwrap_or_else(|e| e.into_inner());
+        j.notes.push(("Falha ao iniciar a varredura em segundo plano.".to_string(), 2));
+        j.running = false;
+    }
 }
 
 /// Manda para a Lixeira. Se o disco não tiver Lixeira, o Windows avisa antes.
@@ -2132,14 +2297,22 @@ fn backup_reg_key(hive: isize, path: &str, backups: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Garante que nunca chamaremos `RegDeleteTreeW` na raiz da colmeia ou em uma chave de topo (ex.: `Software`).
+/// Garante que nunca chamaremos `RegDeleteTreeW` na raiz da colmeia ou em chaves de topo/sistema (`Software`, `Software\Microsoft`, `Software\WOW6432Node`).
 fn is_safe_delete_reg_path(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.starts_with('\\') || trimmed.ends_with('\\') {
         return false;
     }
     let parts: Vec<&str> = trimmed.split('\\').filter(|s| !s.is_empty()).collect();
-    parts.len() >= 2
+    if parts.len() < 2 {
+        return false;
+    }
+    if parts.len() == 2
+        && (parts[1].eq_ignore_ascii_case("wow6432node") || parts[1].eq_ignore_ascii_case("microsoft"))
+    {
+        return false;
+    }
+    true
 }
 
 /// Valida que a chave fantasma pertence estritamente a uma subchave concreta de `Uninstall`.
@@ -2254,7 +2427,8 @@ pub fn start(list: Vec<Program>, silent: bool, restore: bool, shared: Shared) {
     let queue: Vec<String> = list.iter().map(|p| p.name.clone()).collect();
     *shared.lock().unwrap_or_else(|e| e.into_inner()) =
         Job { running: true, queue, want_restore: restore, ..Default::default() };
-    let _ = std::thread::Builder::new().name("desinstalar".into()).spawn(move || {
+    let shared_err = shared.clone();
+    if std::thread::Builder::new().name("desinstalar".into()).spawn(move || {
         if restore {
             let ok = restore_point("Prisma: antes de desinstalar");
             shared.lock().unwrap_or_else(|e| e.into_inner()).restore = Some(ok);
@@ -2365,10 +2539,15 @@ pub fn start(list: Vec<Program>, silent: bool, restore: bool, shared: Shared) {
                 }
             }
         }
+        invalidate_size_cache_for(&gone);
         let mut j = shared.lock().unwrap_or_else(|e| e.into_inner());
         j.leftovers = found;
         j.running = false;
-    });
+    }).is_err() {
+        let mut j = shared_err.lock().unwrap_or_else(|e| e.into_inner());
+        j.notes.push(("Falha ao iniciar a desinstalação em segundo plano.".to_string(), 2));
+        j.running = false;
+    }
 }
 
 fn list_all_except(gone: &[&Program]) -> Vec<Program> {
@@ -2477,8 +2656,15 @@ mod tests {
             kind: InstallerKind::Msi,
             ..Default::default()
         };
-        assert_eq!(command(&msi, true), "msiexec.exe /x {11111111-2222-3333-4444-555555555555} /qn /norestart");
-        assert_eq!(command(&msi, false), "msiexec.exe /x {11111111-2222-3333-4444-555555555555}");
+        let msi_bin = crate::sys::system_tool("msiexec");
+        assert_eq!(
+            command(&msi, true),
+            format!("\"{}\" /x {{11111111-2222-3333-4444-555555555555}} /qn /norestart", msi_bin.display())
+        );
+        assert_eq!(
+            command(&msi, false),
+            format!("\"{}\" /x {{11111111-2222-3333-4444-555555555555}}", msi_bin.display())
+        );
 
         // 2. Inno Setup
         let inno = Program {
@@ -2719,6 +2905,120 @@ mod tests {
         assert_eq!(caught.len(), 1);
         assert_eq!(caught[0].0, lnk);
         assert!(caught[0].1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn command_hardens_msi_injection_unquoted_spaces_and_nsis_instdir() {
+        let bad_msi = Program {
+            uninstall: r"msiexec.exe /x {x /i \\attacker\evil.msi}".into(),
+            ..Default::default()
+        };
+        assert!(msi_guid(&bad_msi.uninstall).is_none());
+
+        let unquoted_nsis = Program {
+            uninstall: r"C:\Program Files\My App\uninstall.exe".into(),
+            kind: InstallerKind::Nsis,
+            ..Default::default()
+        };
+        assert_eq!(command(&unquoted_nsis, true), r#""C:\Program Files\My App\uninstall.exe" /S"#);
+
+        let nsis_instdir = Program {
+            uninstall: r#""C:\Program Files\App\uninst.exe" _?=C:\Program Files\App"#.into(),
+            kind: InstallerKind::Nsis,
+            ..Default::default()
+        };
+        assert_eq!(
+            command(&nsis_instdir, true),
+            r#""C:\Program Files\App\uninst.exe" /S _?=C:\Program Files\App"#
+        );
+
+        let inno_log = Program {
+            uninstall: r#""C:\App\unins000.exe" /silentlog=out.txt"#.into(),
+            kind: InstallerKind::Inno,
+            ..Default::default()
+        };
+        assert!(command(&inno_log, true).contains("/VERYSILENT"));
+    }
+
+    #[test]
+    fn trust_boundaries_block_top_level_reg_and_parent_dir_traversal() {
+        assert!(!is_safe_delete_reg_path("Software\\Microsoft"));
+        assert!(!is_safe_delete_reg_path("Software\\WOW6432Node"));
+        assert!(is_safe_delete_reg_path("Software\\WOW6432Node\\OldApp"));
+        assert!(is_safe_delete_reg_path("Software\\MyVendor"));
+
+        assert!(!is_safe_size_root(r"C:\Foo\Bar\..\..\Users\Jael"));
+        assert!(is_safe_size_root(r"C:\Program Files\ZorblaxApp"));
+    }
+
+    #[test]
+    fn scan_in_normalizes_slashes_for_shared_and_protects_save_install_dir() {
+        let tmp = unique_tmp("slash-save");
+        let shared_dir = tmp.join("OtherApp");
+        let save_dir = tmp.join("Documents").join("ZorblaxSaveApp");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let other = Program {
+            name: "OtherApp".into(),
+            location: shared_dir.display().to_string().replace('\\', "/"),
+            ..Default::default()
+        };
+        let p_shared = Program {
+            name: "OtherApp".into(),
+            location: shared_dir.display().to_string(),
+            ..Default::default()
+        };
+        assert!(scan_in(&p_shared, &[other], &[]).is_empty());
+
+        let p_save = Program {
+            name: "ZorblaxSaveApp".into(),
+            location: save_dir.display().to_string(),
+            ..Default::default()
+        };
+        let found = scan_in(&p_save, &[], &[]);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].on, "save-protected InstallLocation must default to unchecked");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_nsis_binary_and_lnk_unicode_and_env_blocks() {
+        let tmp = unique_tmp("nsis-lnk");
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0u16.to_le_bytes());
+        pe[0x98..0x9F].copy_from_slice(b".ndata\0");
+        let nsis_pe = tmp.join("uninst_nsis.exe");
+        std::fs::write(&nsis_pe, &pe).unwrap();
+        assert!(is_nsis_binary(&nsis_pe));
+
+        let bad_pe = tmp.join("bad.exe");
+        std::fs::write(&bad_pe, b"MZ\x00\x00short").unwrap();
+        assert!(!is_nsis_binary(&bad_pe));
+
+        assert!(lnk_target_bytes(&[0u8; 10]).is_none());
+
+        let mut env_lnk = vec![0u8; 76];
+        env_lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        env_lnk[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+        ]);
+        let mut block = vec![0u8; 0x314];
+        block[0..4].copy_from_slice(&0x314u32.to_le_bytes());
+        block[4..8].copy_from_slice(&0xA000_0001u32.to_le_bytes());
+        let target_u16: Vec<u16> = r"C:\Tools\EnvApp.exe".encode_utf16().chain(Some(0)).collect();
+        for (idx, u) in target_u16.iter().enumerate() {
+            block[268 + idx * 2..268 + idx * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        env_lnk.extend_from_slice(&block);
+        assert_eq!(lnk_target_bytes(&env_lnk).as_deref(), Some(r"C:\Tools\EnvApp.exe"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

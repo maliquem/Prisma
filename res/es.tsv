@@ -5935,3 +5935,131 @@ Falha ao ler regras do Firewall: {}	Error al leer reglas del Firewall: {}
 Falha ao criar INetFwRule: {}	Error al crear INetFwRule: {}
 Falha ao enumerar regras do Firewall: {}	Error al enumerar reglas del Firewall: {}
 Falha ao obter IEnumVARIANT: {}	Error al obtener IEnumVARIANT: {}
+Executar 1x (usuário)	Ejecutar 1 vez (usuario)
+Executar 1x (sistema)	Ejecutar 1 vez (sistema)
+Tarefa agendada (logon)	Tarea programada (inicio de sesión)
+Sem impacto	Sin impacto
+Agendador de Tarefas	Programador de tareas
+Agendador de Tarefas: {}	Programador de tareas: {}
+Impacto e tarefas	Impacto y tareas
+Impacto	Impacto
+Tarefas	Tareas
+Alto impacto	Alto impacto
+Fantasma	Fantasma
+Arquivo ausente	Archivo faltante
+Arquivo ausente (Fantasma)	Archivo faltante (Fantasma)
+O executável apontado por esta entrada não foi encontrado no disco. Você pode limpá-la com segurança.	El ejecutable al que apunta esta entrada no se encontró en el disco. Puedes limpiarla con seguridad.
+Limpar entrada fantasma	Limpiar entrada fantasma
+Execução única	Ejecución única
+Execução única (sem StartupApproved)	Ejecución única (sin StartupApproved)
+Entradas Executar 1x rodam uma só vez no próximo logon; o Windows não aplica StartupApproved neles.	Las entradas Ejecutar 1 vez se ejecutan una sola vez en el próximo inicio de sesión; Windows no les aplica StartupApproved.
+Tarefa ativa no Agendador de Tarefas	Tarea activa en el Programador de tareas
+Tarefa desativada no Agendador	Tarea desactivada en el Programador
+Pausado em {}	Pausado el {}
+Escolha um item para ver impacto no boot, assinatura, origem e atraso inteligente.	Elige un elemento para ver el impacto en el arranque, firma, origen y retraso inteligente.
+Ligar ou desligar usa a mesma chave StartupApproved do Gerenciador de Tarefas e lê tarefas de logon.	Activar o desactivar usa la misma clave StartupApproved del Administrador de tareas y lee tareas de inicio de sesión.
+Precisa do Prisma como administrador para alterar ou remover itens de todos os usuários ou tarefas do sistema.	Necesitas Prisma como administrador para cambiar o quitar elementos de todos los usuarios o tareas del sistema.
+Impacto no boot e uso agora	Impacto en el arranque y uso actual
+Impacto estimado	Impacto estimado
+Sem registro	Sin registro
+Impacto no boot	Impacto en el arranque
+Uso agora (aberto)	Uso actual (en ejecución)
+Fechado agora	Cerrado ahora
+Tamanho do executável	Tamaño del ejecutable
+Atraso inteligente	Retraso inteligente
+Adia abertura sem janela visível; reversível a qualquer hora.	Retrasa el inicio sin ventana visible; reversible en cualquier momento.
+{} com atraso · de {}	{} con retraso · de {}
+{} fantasmas · {} pausados	{} fantasmas · {} pausados
+{} alto	{} alto
+{} tarefas	{} tareas
+{} tarefas logon · {} admin	{} tareas de inicio · {} admin
+Automático (Atrasado)	Automático (Retrasado)
+Atrasado	Retrasado
+Iniciando…	Iniciando…
+Parando…	Deteniendo…
+Reiniciando…	Reiniciando…
+Serviço protegido de segurança do Windows (PPL) — desativar ou parar pode comprometer a proteção ou ser recusado.	Servicio protegido de seguridad de Windows (PPL): desactivarlo o detenerlo puede comprometer la protección o ser rechazado.
+Serviço essencial do núcleo do Windows. Desativar ou parar pode causar instabilidade ou travar o sistema.	Servicio esencial del núcleo de Windows. Desactivarlo o detenerlo puede causar inestabilidad o bloquear el sistema.
+Acesso negado pelo Windows (serviço protegido/PPL ou sem permissão).	Acceso denegado por Windows (servicio protegido/PPL o sin permisos).
+Outros serviços ativos dependem deste serviço.	Otros servicios activos dependen de este servicio.
+Este serviço não aceita esse comando manualmente.	Este servicio no acepta ese comando manualmente.
+Serviço desativado. Mude o tipo de início antes de iniciar.	Servicio desactivado. Cambia el tipo de inicio antes de iniciarlo.
+O serviço já está rodando.	El servicio ya está en ejecución.
+Erro do Windows ({}).	Error de Windows ({}).
+Não foi possível abrir o Gerenciador de Serviços do Windows.	No se pudo abrir el Administrador de servicios de Windows.
+Não foi possível conectar ao Gerenciador de Serviços do Windows.	No se pudo conectar con el Administrador de servicios de Windows.
+Proteção ativa: não é seguro desativar {}. {}	Protección activa: no es seguro desactivar {}. {}
+Este serviço não tem alteração registrada para restaurar.	Este servicio no tiene ningún cambio registrado para restaurar.
+Tempo esgotado aguardando o serviço parar.	Se agotó el tiempo esperando a que el servicio se detenga.
+Tempo esgotado aguardando o serviço iniciar.	Se agotó el tiempo esperando a que el servicio inicie.
+Falha ao parar dependente {}: {}	Error al detener el dependiente {}: {}
+Falha ao abrir dependente {}: {}	Error al abrir el dependiente {}: {}
+Falha ao reiniciar dependente {}: {}	Error al reiniciar el dependiente {}: {}
+Falha ao abrir dependente {} para reiniciar: {}	Error al abrir el dependiente {} para reiniciar: {}
+Falha ao iniciar thread de controle do serviço: {}	Error al iniciar el hilo de control del servicio: {}
+Serializar histórico de serviços: {}	Error al serializar el historial de servicios: {}
+Gravar histórico temporário: {}	Error al escribir el historial temporal: {}
+Substituir services_journal.json: {}	Error al reemplazar services_journal.json: {}
+Serviços ativos que dependem dele também serão parados: {}.	También se detendrán los servicios activos que dependen de él: {}.
+Serviços ativos que dependem dele serão parados e reiniciados junto: {}.	Los servicios activos que dependen de él se detendrán y reiniciarán juntos: {}.
+Serviço dependente	Servicio dependiente
+{}: agora {}	{}: ahora {}
+{} rodando de {}. Edite o tipo de início com reversão automática ou inspecione dependências.	{} en ejecución de {}. Edita el tipo de inicio con reversión automática o inspecciona dependencias.
+Restaurar ({})	Restaurar ({})
+{} alterados	{} modificados
+alterados	modificados
+Restaurar todos os serviços?	¿Restaurar todos los servicios?
+Os {} serviço(s) alterados pelo Prisma voltarão ao tipo de início original de fábrica.	Los {} servicio(s) modificados por Prisma volverán a su tipo de inicio original.
+{} serviço(s) restaurado(s) ao padrão original	{} servicio(s) restaurado(s) al valor original
+Ordenar: RAM	Ordenar: RAM
+Ordenar: CPU	Ordenar: CPU
+Ordenar: Nome	Ordenar: Nombre
+Todas origens	Todos los orígenes
+Terceiros	Terceros
+Alterados	Modificados
+Alterado	Modificado
+host compartilhado	host compartido
+{} (host compartilhado)	{} (host compartido)
+{} (compartilhado)	{} (compartido)
+{} ({} serv.)	{} ({} serv.)
+Escolha um serviço para ver o que ele faz, editar o tipo de início ou conferir dependências.	Elige un servicio para ver qué hace, editar su tipo de inicio o revisar dependencias.
+Precisa do Prisma como administrador para iniciar, parar, reiniciar ou mudar o tipo de início.	Necesitas Prisma como administrador para iniciar, detener, reiniciar o cambiar el tipo de inicio.
+Nenhuma dependência direta.	Sin dependencias directas.
+Nenhum serviço depende dele.	Ningún servicio depende de él.
+{}: início alterado para {}	{}: inicio cambiado a {}
+Padrão original: {}	Valor original: {}
+Restaurar padrão original	Restaurar valor original
+{}: restaurado para {}	{}: restaurado a {}
+Microsoft / Windows	Microsoft / Windows
+Memória (RAM)	Memoria (RAM)
+Depende de ({})	Depende de ({})
+Dependem dele ({})	Dependen de él ({})
+Dependem dele ({} · {} ativos)	Dependen de él ({} · {} activos)
+Caçar sobras	Buscar restos
+Cofre .reg	Bóveda .reg
+Fantasmas	Fantasmas
+Fantasmas ({})	Fantasmas ({})
+Caçando sobras órfãs	Buscando restos huérfanos
+Procurando pastas de programas antigos e atalhos quebrados (nada é apagado ainda).	Buscando carpetas de programas antiguos y accesos directos rotos (aún no se borra nada).
+Varredura órfã	Escaneo huérfano
+Varrendo AppData, ProgramData e atalhos quebrados…	Escaneando AppData, ProgramData y accesos directos rotos…
+Analisando AppData, ProgramData e atalhos quebrados…	Analizando AppData, ProgramData y accesos directos rotos…
+Caçando pastas órfãs e atalhos quebrados…	Buscando carpetas huérfanas y accesos directos rotos…
+Nenhuma pasta do sistema ou toolchain é tocada	No se toca ninguna carpeta del sistema ni de herramientas
+Sobras órfãs	Restos huérfanos
+Nenhuma sobra órfã encontrada.	No se encontraron restos huérfanos.
+{} itens órfãos encontrados. Tudo veio desmarcado por segurança; confira antes de limpar.	Se encontraron {} elementos huérfanos. Todo viene desmarcado por seguridad; revísalo antes de limpiar.
+Nenhuma pasta órfã nem atalho quebrado encontrado.	No se encontraron carpetas huérfanas ni accesos directos rotos.
+Varredura concluída: {} itens encontrados	Escaneo completado: {} elementos encontrados
+Entrada órfã removida (com backup .reg): {}	Entrada huérfana eliminada (con respaldo .reg): {}
+Falha ao limpar entrada órfã de {}	Error al limpiar la entrada huérfana de {}
+Fechando processos em segundo plano de {} ({})…	Cerrando procesos en segundo plano de {} ({})…
+Aviso: {} usa arquivos de {}	Aviso: {} está usando archivos de {}
+Órfã · {}	Huérfana · {}
+Atalho quebrado · {}	Acceso directo roto · {}
+Área de Trabalho	Escritorio
+Não foi possível aplicar a alteração	No se pudo aplicar el cambio
+Falha ao iniciar a varredura em segundo plano.	Error al iniciar el escaneo en segundo plano.
+Falha ao iniciar a desinstalação em segundo plano.	Error al iniciar la desinstalación en segundo plano.
+{} serviço(s) restaurado(s); {} falhou(aram)	{} servicio(s) restaurado(s); {} falló(aron)
+Nenhum serviço pôde ser restaurado	No se pudo restaurar ningún servicio

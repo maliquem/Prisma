@@ -334,17 +334,32 @@ pub fn exe_of(cmd: &str) -> String {
     if let Some(rest) = c.strip_prefix('"') {
         return rest.split('"').next().unwrap_or("").trim().to_string();
     }
-    let low = c.to_ascii_lowercase();
-    let mut pos = 0usize;
-    while let Some(rel) = low[pos..].find(".exe") {
-        let end = pos + rel + 4;
-        let tail = &c[end..];
-        if tail.is_empty() || tail.starts_with(|ch: char| ch.is_whitespace()) {
-            return c[..end].trim().to_string();
-        }
-        pos = end;
+    if let Some(end) = find_unquoted_exec_end(&c) {
+        return c[..end].trim().to_string();
     }
     c.split_whitespace().next().unwrap_or("").to_string()
+}
+
+fn find_unquoted_exec_end(s: &str) -> Option<usize> {
+    const EXTS: [&str; 6] = [".exe", ".cmd", ".bat", ".vbs", ".msc", ".ps1"];
+    let low = s.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for ext in EXTS {
+        let mut pos = 0usize;
+        while let Some(rel) = low[pos..].find(ext) {
+            let end = pos + rel + ext.len();
+            let tail = &s[end..];
+            if tail.is_empty() || tail.starts_with(|ch: char| ch.is_whitespace()) {
+                best = Some(match best {
+                    Some(cur) => cur.min(end),
+                    None => end,
+                });
+                break;
+            }
+            pos = end;
+        }
+    }
+    best
 }
 
 fn resolve_exe_on_disk(path: &str) -> Option<PathBuf> {
@@ -441,6 +456,23 @@ fn read_utf16_nul(b: &[u8]) -> String {
 fn read_ansi_nul(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     let slice = &b[..end];
+    if slice.is_empty() {
+        return String::new();
+    }
+    if slice.is_ascii() {
+        return String::from_utf8_lossy(slice).into_owned();
+    }
+    unsafe {
+        use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+        let need = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), slice, None);
+        if need > 0 {
+            let mut wide = vec![0u16; need as usize];
+            let got = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), slice, Some(&mut wide));
+            if got > 0 {
+                return String::from_utf16_lossy(&wide[..got as usize]);
+            }
+        }
+    }
     match std::str::from_utf8(slice) {
         Ok(s) => s.to_string(),
         Err(_) => slice.iter().map(|&c| c as char).collect(),
@@ -463,6 +495,11 @@ fn join_base_suffix(base: String, suffix: String) -> String {
 
 /// Resolve um atalho MS-SHLLINK (`.lnk`) em Rust puro, retornando `(alvo, argumentos)`.
 pub fn resolve_lnk(path: &Path) -> Option<(String, String)> {
+    const MAX_LNK_BYTES: u64 = 512 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LNK_BYTES {
+        return None;
+    }
     let data = std::fs::read(path).ok()?;
     resolve_lnk_bytes(&data, path.parent())
 }
@@ -1021,26 +1058,9 @@ fn format_for_cmd_start(original: &str) -> String {
     let quoted = if trimmed.starts_with('"') {
         trimmed.to_string()
     } else {
-        let low = trimmed.to_ascii_lowercase();
-        let mut split_at = None;
-        let mut pos = 0usize;
-        while let Some(rel) = low[pos..].find(".exe") {
-            let end = pos + rel + 4;
-            let tail = &trimmed[end..];
-            if tail.is_empty() || tail.starts_with(|ch: char| ch.is_whitespace()) {
-                split_at = Some(end);
-                break;
-            }
-            pos = end;
-        }
-        match split_at {
-            Some(end) if trimmed[..end].contains(' ') => format!("\"{}\"{}", &trimmed[..end], &trimmed[end..]),
-            _ if trimmed.contains(' ')
-                && [".cmd", ".bat", ".vbs", ".msc", ".ps1"]
-                    .iter()
-                    .any(|ext| low.ends_with(ext)) =>
-            {
-                format!("\"{trimmed}\"")
+        match find_unquoted_exec_end(trimmed) {
+            Some(end) if trimmed[..end].contains([' ', '%']) => {
+                format!("\"{}\"{}", &trimmed[..end], &trimmed[end..])
             }
             _ => trimmed.to_string(),
         }
@@ -1151,8 +1171,7 @@ pub fn list() -> Vec<Item> {
             let (command, delay_secs) = match unwrap_delay_command(&raw_cmd) {
                 Some((secs, inner)) => {
                     let orig = manifest_entry.map(|d| d.original.clone()).unwrap_or(inner);
-                    let delay = manifest_entry.map(|d| d.delay_secs).filter(|&s| s > 0).unwrap_or(secs);
-                    (orig, delay)
+                    (orig, secs)
                 }
                 None => (raw_cmd, 0),
             };
@@ -1185,14 +1204,14 @@ pub fn list() -> Vec<Item> {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let approved = approved_map(src);
         for e in rd.flatten() {
-            if e.file_type().is_ok_and(|ft| ft.is_dir()) {
+            let file_path = e.path();
+            if e.file_type().is_ok_and(|ft| ft.is_dir()) || file_path.is_dir() {
                 continue;
             }
             let name = e.file_name().to_string_lossy().to_string();
             if name.eq_ignore_ascii_case("desktop.ini") {
                 continue;
             }
-            let file_path = e.path();
             let link_str = file_path.display().to_string();
             let is_lnk = file_path
                 .extension()
@@ -1278,17 +1297,63 @@ fn delete_reg_value(root: HKEY, sub: &str, access: REG_SAM_FLAGS, name: &str) ->
     }
 }
 
+fn run_schtasks(args: &[&str]) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let Ok(mut child) = Command::new(super::system_tool("schtasks"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn is_safe_startup_folder_target(expected_dir: &Path, target_lnk: &str) -> bool {
+    if target_lnk.trim().is_empty() {
+        return false;
+    }
+    let lnk_path = Path::new(target_lnk);
+    if lnk_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let norm_dir = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let Some(parent) = lnk_path.parent() else {
+        return false;
+    };
+    if norm_dir(parent) != norm_dir(expected_dir) {
+        return false;
+    }
+    std::fs::symlink_metadata(lnk_path).is_ok_and(|m| !m.is_dir())
+}
+
 pub fn set_enabled(item: &Item, on: bool) -> bool {
     if item.source == Source::LogonTask {
         if item.task_path.is_empty() {
             return false;
         }
         let flag = if on { "/ENABLE" } else { "/DISABLE" };
-        return Command::new(super::system_tool("schtasks"))
-            .args(["/Change", "/TN", &item.task_path, flag])
-            .creation_flags(CREATE_NO_WINDOW_FLAG)
-            .output()
-            .is_ok_and(|o| o.status.success());
+        return run_schtasks(&["/Change", "/TN", &item.task_path, flag]);
     }
     let Some((root, sub, access)) = item.source.approved() else {
         return false;
@@ -1315,10 +1380,15 @@ pub fn set_delay(item: &mut Item, secs: u16) -> bool {
     };
 
     let mut delays = load_delays();
-    let existing_orig = delays
-        .iter()
-        .find(|d| d.source == item.source.tag() && d.name.eq_ignore_ascii_case(&item.name))
-        .map(|d| d.original.clone());
+    let is_currently_delayed = item.delay_secs > 0 || unwrap_delay_command(&item.command).is_some();
+    let existing_orig = if is_currently_delayed {
+        delays
+            .iter()
+            .find(|d| d.source == item.source.tag() && d.name.eq_ignore_ascii_case(&item.name))
+            .map(|d| d.original.clone())
+    } else {
+        None
+    };
     let original = existing_orig
         .or_else(|| unwrap_delay_command(&item.command).map(|(_, orig)| orig))
         .unwrap_or_else(|| item.command.clone());
@@ -1385,11 +1455,7 @@ pub fn remove(item: &Item) -> bool {
         if item.task_path.is_empty() {
             return false;
         }
-        return Command::new(super::system_tool("schtasks"))
-            .args(["/Delete", "/TN", &item.task_path, "/F"])
-            .creation_flags(CREATE_NO_WINDOW_FLAG)
-            .output()
-            .is_ok_and(|o| o.status.success());
+        return run_schtasks(&["/Delete", "/TN", &item.task_path, "/F"]);
     }
 
     if matches!(item.source, Source::UserFolder | Source::CommonFolder) {
@@ -1397,16 +1463,10 @@ pub fn remove(item: &Item) -> bool {
             return false;
         };
         // INVARIANTE DE SEGURANÇA: apaga somente o atalho dentro da pasta Inicializar, nunca o .exe alvo.
-        let target_lnk = if !item.link_path.is_empty() { &item.link_path } else { &item.path };
-        let lnk_path = Path::new(target_lnk);
-        let in_startup_folder = lnk_path.parent().is_some_and(|p| {
-            p.to_string_lossy().eq_ignore_ascii_case(&expected_dir.to_string_lossy())
-        });
-        if !in_startup_folder || !lnk_path.is_file() {
+        if !is_safe_startup_folder_target(&expected_dir, &item.link_path) {
             return false;
         }
-        let ok = super::uninstall::to_recycle(target_lnk)
-            || (!lnk_path.exists() || std::fs::remove_file(lnk_path).is_ok());
+        let ok = super::uninstall::to_recycle(&item.link_path);
         if ok {
             if let Some((root, sub, access)) = item.source.approved() {
                 let _ = delete_reg_value(root, &sub, access, &item.name);
@@ -1443,7 +1503,7 @@ mod tests {
         let sub = format!("Software\\PrismaTeste-{}", std::process::id());
         unsafe {
             let mut key = HKEY::default();
-            let s = super::wide(&sub);
+            let s = crate::sys::wide(&sub);
             assert!(RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(s.as_ptr()),
@@ -1456,8 +1516,8 @@ mod tests {
                 None
             )
             .is_ok());
-            let big: Vec<u8> = super::wide(&"x".repeat(20_000)).iter().flat_map(|c| c.to_le_bytes()).collect();
-            let small: Vec<u8> = super::wide("ok").iter().flat_map(|c| c.to_le_bytes()).collect();
+            let big: Vec<u8> = crate::sys::wide(&"x".repeat(20_000)).iter().flat_map(|c| c.to_le_bytes()).collect();
+            let small: Vec<u8> = crate::sys::wide("ok").iter().flat_map(|c| c.to_le_bytes()).collect();
             let dword: [u8; 4] = 42u32.to_le_bytes();
             let _ = RegSetValueExW(key, w!("a"), None, REG_SZ, Some(&big));
             let _ = RegSetValueExW(key, w!("num"), None, REG_DWORD, Some(&dword));
@@ -1606,5 +1666,42 @@ mod tests {
 
         let inj = wrap_delay_command_with("conhost.exe", "cmd.exe", "C:\\Tools\\app.exe --x=1&calc", 15);
         assert!(inj.contains("1^&calc"));
+
+        // M1: unquoted %ENV% path & script with spaces + args must be quoted
+        let env_cmd = "%ProgramFiles%\\MyApp\\app.exe --tray";
+        let env_wrapped = wrap_delay_command_with("conhost.exe", "cmd.exe", env_cmd, 15);
+        assert!(env_wrapped.contains("start \"\" \"%ProgramFiles%\\MyApp\\app.exe\" --tray"));
+
+        let vbs_cmd = "C:\\Program Files\\My App\\run.vbs //B";
+        let vbs_wrapped = wrap_delay_command_with("conhost.exe", "cmd.exe", vbs_cmd, 30);
+        assert!(vbs_wrapped.contains("start \"\" \"C:\\Program Files\\My App\\run.vbs\" //B"));
+    }
+
+    #[test]
+    fn exe_of_handles_unquoted_scripts_with_spaces() {
+        assert_eq!(exe_of("C:\\Program Files\\My App\\run.vbs //B"), "C:\\Program Files\\My App\\run.vbs");
+        assert_eq!(exe_of("C:\\My Tools\\start.bat /min"), "C:\\My Tools\\start.bat");
+        assert_eq!(exe_of("C:\\My Tools\\helper.ps1 -NoProfile"), "C:\\My Tools\\helper.ps1");
+    }
+
+    #[test]
+    fn startup_folder_remove_safety_rejects_outside_and_traversal() {
+        let tmp = std::env::temp_dir().join(format!("prisma-boot-rm-{}", std::process::id()));
+        let other = tmp.join("other");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&other).unwrap();
+        let good = tmp.join("MyApp.lnk");
+        let bad_outside = other.join("Victim.exe");
+        std::fs::write(&good, b"lnk").unwrap();
+        std::fs::write(&bad_outside, b"exe").unwrap();
+
+        assert!(is_safe_startup_folder_target(&tmp, &good.display().to_string()));
+        assert!(!is_safe_startup_folder_target(&tmp, ""));
+        assert!(!is_safe_startup_folder_target(&tmp, &bad_outside.display().to_string()));
+        assert!(!is_safe_startup_folder_target(&tmp, &other.display().to_string()));
+        let traversal = format!("{}\\..\\other\\Victim.exe", tmp.display());
+        assert!(!is_safe_startup_folder_target(&tmp, &traversal));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

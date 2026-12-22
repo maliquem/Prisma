@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use windows::core::{w, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_INVALID_SERVICE_CONTROL,
-    ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DISABLED, ERROR_SUCCESS,
+    ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DISABLED,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SUCCESS,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
@@ -438,61 +439,36 @@ pub fn list() -> Vec<Service> {
         return out;
     };
     unsafe {
-        let (mut need, mut count, mut resume) = (0u32, 0u32, 0u32);
-        let _ = EnumServicesStatusExW(
-            scm,
-            SC_ENUM_PROCESS_INFO,
-            SERVICE_WIN32,
-            SERVICE_STATE_ALL,
-            None,
-            &mut need,
-            &mut count,
-            Some(&mut resume),
-            None,
-        );
-        if need > 0 {
-            // Até 2 tentativas caso um serviço seja criado entre a consulta de tamanho e a leitura.
-            let mut buf = AlignedBuf::with_bytes(need as usize + 4096);
-            let mut ok = false;
-            for attempt in 0..2 {
-                if attempt > 0 {
-                    // `pcbBytesNeeded` informa apenas os bytes restantes em `ERROR_MORE_DATA`.
-                    let grown = buf.len_bytes().saturating_add(need as usize).saturating_add(4096);
-                    buf = AlignedBuf::with_bytes(grown);
-                }
-                resume = 0;
-                count = 0;
-                match EnumServicesStatusExW(
-                    scm,
-                    SC_ENUM_PROCESS_INFO,
-                    SERVICE_WIN32,
-                    SERVICE_STATE_ALL,
-                    Some(buf.as_mut_bytes()),
-                    &mut need,
-                    &mut count,
-                    Some(&mut resume),
-                    None,
-                ) {
-                    Ok(()) => {
-                        ok = true;
-                        break;
-                    }
-                    Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && need > 0 => continue,
-                    Err(_) => break,
-                }
-            }
-            if ok {
-                let stride = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
-                if (count as usize).saturating_mul(stride) <= buf.len_bytes() {
+        // Paginação em blocos de 64 KiB (abaixo do limite de 256 KiB do EnumServicesStatusExW).
+        let mut buf = AlignedBuf::with_bytes(64 * 1024);
+        let mut resume = 0u32;
+        let mut root = HKEY::default();
+        let root_open =
+            RegOpenKeyExW(HKEY_LOCAL_MACHINE, SERVICES_REG_ROOT, None, KEY_READ, &mut root) == ERROR_SUCCESS;
+        let mut wide_buf = Vec::with_capacity(128);
+        let stride = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+        for _ in 0..256 {
+            let mut need = 0u32;
+            let mut count = 0u32;
+            let res = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(buf.as_mut_bytes()),
+                &mut need,
+                &mut count,
+                Some(&mut resume),
+                None,
+            );
+            let more = matches!(&res, Err(e) if e.code() == ERROR_MORE_DATA.to_hresult());
+            if res.is_ok() || more {
+                if count > 0 && (count as usize).saturating_mul(stride) <= buf.len_bytes() {
                     let items = std::slice::from_raw_parts(
                         buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
                         count as usize,
                     );
                     out.reserve(items.len());
-                    let mut root = HKEY::default();
-                    let root_open =
-                        RegOpenKeyExW(HKEY_LOCAL_MACHINE, SERVICES_REG_ROOT, None, KEY_READ, &mut root) == ERROR_SUCCESS;
-                    let mut wide_buf = Vec::with_capacity(128);
                     for s in items {
                         let name = wstr(s.lpServiceName);
                         let (st, delayed, image_path) = if root_open {
@@ -517,11 +493,16 @@ pub fn list() -> Vec<Service> {
                             name,
                         });
                     }
-                    if root_open {
-                        let _ = RegCloseKey(root);
-                    }
                 }
+                if !more {
+                    break;
+                }
+            } else {
+                break;
             }
+        }
+        if root_open {
+            let _ = RegCloseKey(root);
         }
         let _ = CloseServiceHandle(scm);
     }
@@ -725,12 +706,30 @@ impl ServiceJournal {
     }
 
     fn to_map(&self) -> HashMap<String, (u32, bool)> {
+        self.entries.iter().map(|(k, v)| (k.to_ascii_lowercase(), (v.start, v.delayed))).collect()
+    }
+
+    fn to_entries(&self) -> Vec<(String, (u32, bool))> {
         self.entries.iter().map(|(k, v)| (k.clone(), (v.start, v.delayed))).collect()
     }
 }
 
 static JOURNAL_PATH: OnceLock<PathBuf> = OnceLock::new();
 static JOURNAL_STATE: OnceLock<Mutex<Option<ServiceJournal>>> = OnceLock::new();
+static JOURNAL_GEN: AtomicU64 = AtomicU64::new(1);
+static DEPS_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub fn journal_gen() -> u64 {
+    JOURNAL_GEN.load(Ordering::Relaxed)
+}
+
+pub fn deps_gen() -> u64 {
+    DEPS_GEN.load(Ordering::Relaxed)
+}
+
+pub fn bump_deps_gen() {
+    DEPS_GEN.fetch_add(1, Ordering::Relaxed);
+}
 
 fn journal_path() -> &'static Path {
     JOURNAL_PATH.get_or_init(|| crate::config::data_dir().join("services_journal.json")).as_path()
@@ -792,16 +791,17 @@ fn read_single_reg_start(name: &str) -> Option<(u32, bool)> {
     }
 }
 
-fn apply_start_config(name: &str, start: u32, delayed: bool, record_in_journal: bool) -> Result<(), String> {
+fn apply_start_config(name: &str, start: u32, delayed: bool, record_in_journal: bool) -> Result<(), (String, bool)> {
     let Some(scm) = manager(SC_MANAGER_CONNECT) else {
-        return Err("Não foi possível abrir o Gerenciador de Serviços do Windows.".into());
+        return Err(("Não foi possível abrir o Gerenciador de Serviços do Windows.".into(), false));
     };
-    let (current, base_ok, final_res) = unsafe {
+    let (current, base_ok, rolled_back, final_res) = unsafe {
         let h = match OpenServiceW(scm, &HSTRING::from(name), SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG) {
             Ok(h) => h,
             Err(e) => {
                 let _ = CloseServiceHandle(scm);
-                return Err(win_err_pt(&e));
+                let missing = e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult();
+                return Err((win_err_pt(&e), missing));
             }
         };
         let current = query_handle_start_config(h).or_else(|| read_single_reg_start(name));
@@ -818,27 +818,50 @@ fn apply_start_config(name: &str, start: u32, delayed: bool, record_in_journal: 
             None,
             None,
         )
-        .map_err(|e| win_err_pt(&e));
+        .map_err(|e| (win_err_pt(&e), e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult()));
 
         let base_ok = change_res.is_ok();
+        let mut rolled_back = false;
         let final_res = match change_res {
             Ok(()) if start == 2 => {
                 let info = SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart: BOOL::from(delayed) };
-                ChangeServiceConfig2W(
+                match ChangeServiceConfig2W(
                     h,
                     SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
                     Some(&info as *const SERVICE_DELAYED_AUTO_START_INFO as *const core::ffi::c_void),
-                )
-                .map_err(|e| win_err_pt(&e))
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        if let Some((orig_start, _)) = current {
+                            if orig_start != 2 {
+                                rolled_back = ChangeServiceConfigW(
+                                    h,
+                                    ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                                    SERVICE_START_TYPE(orig_start),
+                                    SERVICE_ERROR(SERVICE_NO_CHANGE),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .is_ok();
+                            }
+                        }
+                        Err((win_err_pt(&e), false))
+                    }
+                }
             }
             other => other,
         };
         let _ = CloseServiceHandle(h);
         let _ = CloseServiceHandle(scm);
-        (current, base_ok, final_res)
+        (current, base_ok, rolled_back, final_res)
     };
 
-    if base_ok && record_in_journal {
+    if base_ok && !rolled_back && record_in_journal {
         if let Some((orig_start, orig_delayed)) = current {
             let eff_delayed = if start == 2 && final_res.is_ok() {
                 delayed
@@ -850,10 +873,11 @@ fn apply_start_config(name: &str, start: u32, delayed: bool, record_in_journal: 
             with_journal(|j, path| {
                 let mut next = j.clone();
                 if next.record_edit(name, orig_start, orig_delayed, start, eff_delayed) {
-                    match next.save_to_path(path) {
-                        Ok(()) => *j = next,
-                        Err(e) => crate::config::log(&format!("serviços: falha ao gravar journal ({name}): {e}")),
+                    if let Err(e) = next.save_to_path(path) {
+                        crate::config::log(&format!("serviços: falha ao gravar journal ({name}): {e}"));
                     }
+                    *j = next;
+                    JOURNAL_GEN.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
@@ -870,47 +894,62 @@ pub fn set_start_mode(name: &str, mode: StartMode) -> Result<(), String> {
         }
     }
     let (start, delayed) = mode.to_parts();
-    apply_start_config(name, start, delayed, true)
+    apply_start_config(name, start, delayed, true).map_err(|(e, _)| e)
 }
 
 /// Restaura um serviço específico ao seu padrão original salvo no journal.
 pub fn restore_service_default(name: &str) -> Result<(u32, bool), String> {
     let orig = with_journal(|j, _| j.get(name))
         .ok_or_else(|| "Este serviço não tem alteração registrada para restaurar.".to_string())?;
-    apply_start_config(name, orig.0, orig.1, false)?;
+    apply_start_config(name, orig.0, orig.1, false).map_err(|(e, _)| e)?;
     with_journal(|j, path| {
         let mut next = j.clone();
         next.remove(name);
-        match next.save_to_path(path) {
-            Ok(()) => *j = next,
-            Err(e) => crate::config::log(&format!("serviços: falha ao atualizar journal após restaurar {name}: {e}")),
+        if let Err(e) = next.save_to_path(path) {
+            crate::config::log(&format!("serviços: falha ao atualizar journal após restaurar {name}: {e}"));
         }
+        *j = next;
+        JOURNAL_GEN.fetch_add(1, Ordering::Relaxed);
     });
     Ok(orig)
 }
 
-/// Restaura em 1 clique todos os serviços alterados pelo Prisma; retorna quantos foram restaurados.
-pub fn restore_all_defaults() -> usize {
-    let snapshot: Vec<(String, (u32, bool))> = with_journal(|j, _| j.to_map().into_iter().collect());
-    let mut restored = Vec::new();
+/// Restaura em 1 clique todos os serviços alterados pelo Prisma; retorna `(restaurados, falhas)`.
+pub fn restore_all_defaults() -> (usize, usize) {
+    let snapshot: Vec<(String, (u32, bool))> = with_journal(|j, _| j.to_entries());
+    let mut to_remove = Vec::new();
+    let mut restored_n = 0usize;
+    let mut failed_n = 0usize;
     for (name, (start, delayed)) in snapshot {
-        if apply_start_config(&name, start, delayed, false).is_ok() {
-            restored.push(name);
+        match apply_start_config(&name, start, delayed, false) {
+            Ok(()) => {
+                restored_n += 1;
+                to_remove.push(name);
+            }
+            Err((err, missing)) => {
+                crate::config::log(&format!("serviços: falha ao restaurar {name}: {err}"));
+                if missing {
+                    to_remove.push(name);
+                } else {
+                    failed_n += 1;
+                }
+            }
         }
     }
-    if !restored.is_empty() {
+    if !to_remove.is_empty() {
         with_journal(|j, path| {
             let mut next = j.clone();
-            for name in &restored {
+            for name in &to_remove {
                 next.remove(name);
             }
-            match next.save_to_path(path) {
-                Ok(()) => *j = next,
-                Err(e) => crate::config::log(&format!("serviços: falha ao atualizar journal após restauração geral: {e}")),
+            if let Err(e) = next.save_to_path(path) {
+                crate::config::log(&format!("serviços: falha ao atualizar journal após restauração geral: {e}"));
             }
+            *j = next;
+            JOURNAL_GEN.fetch_add(1, Ordering::Relaxed);
         });
     }
-    restored.len()
+    (restored_n, failed_n)
 }
 
 // -----------------------------------------------------------------------------
@@ -919,6 +958,7 @@ pub fn restore_all_defaults() -> usize {
 
 static PENDING: OnceLock<Mutex<HashMap<String, (&'static str, usize)>>> = OnceLock::new();
 static COMPLETED: OnceLock<Mutex<Vec<ServiceStateUpdate>>> = OnceLock::new();
+static PENDING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn pending_map() -> &'static Mutex<HashMap<String, (&'static str, usize)>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
@@ -939,6 +979,7 @@ fn pending_release(keys: &[String]) {
             }
         }
     }
+    PENDING_COUNT.store(p.len(), Ordering::Relaxed);
 }
 
 fn pending_set_label(name: &str, label: &'static str) {
@@ -958,12 +999,16 @@ impl Drop for PendingGuard {
 }
 
 pub fn pending_label(name: &str) -> Option<&'static str> {
+    if PENDING_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
     let key = name.to_ascii_lowercase();
     pending_map().lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|&(lbl, _)| lbl)
 }
 
 pub fn has_pending() -> bool {
     !pending_map().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || !completed_queue().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// Aplica atualizações concluídas em segundo plano diretamente em `services`
@@ -1024,10 +1069,23 @@ unsafe fn start_handle_and_wait(h: SC_HANDLE) -> Result<(), String> {
         }
     }
     for _ in 0..150 {
-        match query_status_process(h).map(|s| s.dwCurrentState) {
-            Some(SERVICE_RUNNING) | Some(SERVICE_STOPPED) => return Ok(()),
-            _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+        if let Some(sp) = query_status_process(h) {
+            if sp.dwCurrentState == SERVICE_RUNNING {
+                return Ok(());
+            }
+            if sp.dwCurrentState == SERVICE_STOPPED {
+                let code = if sp.dwWin32ExitCode != 0 {
+                    sp.dwWin32ExitCode
+                } else {
+                    sp.dwServiceSpecificExitCode
+                };
+                if code != 0 {
+                    return Err(format!("Erro do Windows ({code:#010x})."));
+                }
+                return Ok(());
+            }
         }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     Err("Tempo esgotado aguardando o serviço iniciar.".into())
 }
@@ -1036,14 +1094,58 @@ fn push_update(upd: ServiceStateUpdate) {
     completed_queue().lock().unwrap_or_else(|e| e.into_inner()).push(upd);
 }
 
+unsafe fn restart_stopped_dependents(scm: SC_HANDLE, stopped_deps: &[String]) -> Option<String> {
+    let mut first_err: Option<String> = None;
+    for dep in stopped_deps.iter().rev() {
+        pending_set_label(dep, "Iniciando…");
+        match OpenServiceW(scm, &HSTRING::from(dep.as_str()), SERVICE_START | SERVICE_QUERY_STATUS) {
+            Ok(dh) => {
+                let res = start_handle_and_wait(dh);
+                let st = query_status_process(dh);
+                let _ = CloseServiceHandle(dh);
+                let (d_run, d_pid, d_code) = match st {
+                    Some(sp) => (sp.dwCurrentState == SERVICE_RUNNING, sp.dwProcessId, sp.dwCurrentState.0),
+                    None => (false, 0, 0),
+                };
+                let dep_err = res.err().map(|e| format!("Falha ao reiniciar dependente {dep}: {e}"));
+                if first_err.is_none() {
+                    first_err = dep_err.clone();
+                }
+                if d_code != 0 || dep_err.is_some() {
+                    push_update(ServiceStateUpdate {
+                        name: dep.clone(),
+                        running: d_run,
+                        pid: d_pid,
+                        state_code: d_code,
+                        error: dep_err,
+                    });
+                }
+            }
+            Err(e) => {
+                let msg = format!("Falha ao abrir dependente {dep} para reiniciar: {}", win_err_pt(&e));
+                if first_err.is_none() {
+                    first_err = Some(msg.clone());
+                }
+                push_update(ServiceStateUpdate {
+                    name: dep.clone(),
+                    running: false,
+                    pid: 0,
+                    state_code: 0,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+    first_err
+}
+
 /// Roda em segundo plano, atualizando `PENDING` e `COMPLETED` ao terminar.
 pub fn control(name: String, act: Action) {
     control_with_dependents(name, act, Vec::new());
 }
 
-/// Controla um serviço em segundo plano; ao parar/reiniciar com `stop_dependents`
-/// (já ordenados por `EnumDependentServicesW` com folhas primeiro), para os dependentes
-/// antes do alvo e, em caso de `Restart`, reinicia os dependentes na ordem inversa.
+/// Controla um serviço em segundo plano; valida acesso/aceite de parada no alvo antes
+/// de tocar dependentes e, em caso de `Restart`, reinicia os dependentes na ordem inversa.
 pub fn control_with_dependents(name: String, act: Action, stop_dependents: Vec<String>) {
     let badge = match act {
         Action::Start => "Iniciando…",
@@ -1054,7 +1156,10 @@ pub fn control_with_dependents(name: String, act: Action, stop_dependents: Vec<S
     let mut tracked_keys = Vec::with_capacity(1 + stop_dependents.len());
     {
         let mut p = pending_map().lock().unwrap_or_else(|e| e.into_inner());
-        if p.contains_key(&target_key) {
+        let conflict = p.contains_key(&target_key)
+            || (matches!(act, Action::Stop | Action::Restart)
+                && stop_dependents.iter().any(|d| p.contains_key(&d.to_ascii_lowercase())));
+        if conflict {
             return;
         }
         p.insert(target_key.clone(), (badge, 1));
@@ -1063,16 +1168,12 @@ pub fn control_with_dependents(name: String, act: Action, stop_dependents: Vec<S
             for dep in &stop_dependents {
                 let dkey = dep.to_ascii_lowercase();
                 if dkey != target_key && !tracked_keys.contains(&dkey) {
-                    p.entry(dkey.clone())
-                        .and_modify(|e| {
-                            e.0 = "Parando…";
-                            e.1 += 1;
-                        })
-                        .or_insert(("Parando…", 1));
+                    p.insert(dkey.clone(), ("Parando…", 1));
                     tracked_keys.push(dkey);
                 }
             }
         }
+        PENDING_COUNT.store(p.len(), Ordering::Relaxed);
     }
 
     let name_for_err = name.clone();
@@ -1090,8 +1191,58 @@ pub fn control_with_dependents(name: String, act: Action, stop_dependents: Vec<S
             return;
         };
 
+        let access = match act {
+            Action::Start => SERVICE_START | SERVICE_QUERY_STATUS,
+            Action::Stop => SERVICE_STOP | SERVICE_QUERY_STATUS,
+            Action::Restart => SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
+        };
+
+        // Abre e valida permissão/aceite de parada no alvo ANTES de parar qualquer dependente.
+        let target_h = match OpenServiceW(scm, &HSTRING::from(name.as_str()), access) {
+            Ok(h) => h,
+            Err(e) => {
+                let final_status = OpenServiceW(scm, &HSTRING::from(name.as_str()), SERVICE_QUERY_STATUS)
+                    .ok()
+                    .and_then(|qh| {
+                        let st = query_status_process(qh);
+                        let _ = CloseServiceHandle(qh);
+                        st
+                    });
+                let _ = CloseServiceHandle(scm);
+                let (running, pid, state_code) = match final_status {
+                    Some(sp) => (sp.dwCurrentState == SERVICE_RUNNING, sp.dwProcessId, sp.dwCurrentState.0),
+                    None => (false, 0, 0),
+                };
+                push_update(ServiceStateUpdate {
+                    name,
+                    running,
+                    pid,
+                    state_code,
+                    error: Some(win_err_pt(&e)),
+                });
+                return;
+            }
+        };
+
+        if matches!(act, Action::Stop | Action::Restart) {
+            if let Some(sp) = query_status_process(target_h) {
+                if sp.dwCurrentState != SERVICE_STOPPED && (sp.dwControlsAccepted & SERVICE_ACCEPT_STOP) == 0 {
+                    let _ = CloseServiceHandle(target_h);
+                    let _ = CloseServiceHandle(scm);
+                    push_update(ServiceStateUpdate {
+                        name,
+                        running: sp.dwCurrentState == SERVICE_RUNNING,
+                        pid: sp.dwProcessId,
+                        state_code: sp.dwCurrentState.0,
+                        error: Some("Este serviço não aceita esse comando manualmente.".into()),
+                    });
+                    return;
+                }
+            }
+        }
+
         let mut stopped_deps: Vec<String> = Vec::new();
-        let mut dep_error: Option<String> = None;
+        let mut err_out: Option<String> = None;
 
         // `EnumDependentServicesW` devolve dependentes na ordem reversa de início (folhas primeiro).
         if matches!(act, Action::Stop | Action::Restart) {
@@ -1114,86 +1265,39 @@ pub fn control_with_dependents(name: String, act: Action, stop_dependents: Vec<S
                             });
                         }
                         if let Err(e) = res {
-                            dep_error = Some(format!("Falha ao parar dependente {dep}: {e}"));
+                            err_out = Some(format!("Falha ao parar dependente {dep}: {e}"));
                             break;
                         }
                         stopped_deps.push(dep.clone());
                     }
                     Err(e) => {
-                        dep_error = Some(format!("Falha ao abrir dependente {dep}: {}", win_err_pt(&e)));
+                        err_out = Some(format!("Falha ao abrir dependente {dep}: {}", win_err_pt(&e)));
                         break;
                     }
                 }
             }
         }
 
-        let access = match act {
-            Action::Start => SERVICE_START | SERVICE_QUERY_STATUS,
-            Action::Stop => SERVICE_STOP | SERVICE_QUERY_STATUS,
-            Action::Restart => SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
-        };
-
-        let mut err_out = dep_error;
-        let mut final_status: Option<SERVICE_STATUS_PROCESS> = None;
-
-        match OpenServiceW(scm, &HSTRING::from(name.as_str()), access) {
-            Ok(h) => {
-                if err_out.is_none() && matches!(act, Action::Stop | Action::Restart) {
-                    if let Err(e) = stop_handle_and_wait(h) {
-                        err_out = Some(e);
-                    }
-                }
-                if err_out.is_none() && matches!(act, Action::Start | Action::Restart) {
-                    if let Err(e) = start_handle_and_wait(h) {
-                        err_out = Some(e);
-                    }
-                }
-                final_status = query_status_process(h);
-                let _ = CloseServiceHandle(h);
+        if err_out.is_none() && matches!(act, Action::Stop | Action::Restart) {
+            if let Err(e) = stop_handle_and_wait(target_h) {
+                err_out = Some(e);
             }
-            Err(e) => {
-                if err_out.is_none() {
-                    err_out = Some(win_err_pt(&e));
-                }
-                if let Ok(qh) = OpenServiceW(scm, &HSTRING::from(name.as_str()), SERVICE_QUERY_STATUS) {
-                    final_status = query_status_process(qh);
-                    let _ = CloseServiceHandle(qh);
-                }
+        }
+        if err_out.is_none() && matches!(act, Action::Start | Action::Restart) {
+            if let Err(e) = start_handle_and_wait(target_h) {
+                err_out = Some(e);
             }
         }
 
-        // Em `Restart`, sobe os dependentes de volta na ordem inversa da parada (raiz -> folha).
-        if act == Action::Restart && err_out.is_none() {
-            for dep in stopped_deps.iter().rev() {
-                pending_set_label(dep, "Iniciando…");
-                match OpenServiceW(scm, &HSTRING::from(dep.as_str()), SERVICE_START | SERVICE_QUERY_STATUS) {
-                    Ok(dh) => {
-                        let res = start_handle_and_wait(dh);
-                        let st = query_status_process(dh);
-                        let _ = CloseServiceHandle(dh);
-                        let (d_run, d_pid, d_code) = match st {
-                            Some(sp) => (sp.dwCurrentState == SERVICE_RUNNING, sp.dwProcessId, sp.dwCurrentState.0),
-                            None => (false, 0, 0),
-                        };
-                        if d_code != 0 || res.is_err() {
-                            push_update(ServiceStateUpdate {
-                                name: dep.clone(),
-                                running: d_run,
-                                pid: d_pid,
-                                state_code: d_code,
-                                error: res.err().map(|e| format!("Falha ao reiniciar dependente {dep}: {e}")),
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        push_update(ServiceStateUpdate {
-                            name: dep.clone(),
-                            running: false,
-                            pid: 0,
-                            state_code: 0,
-                            error: Some(format!("Falha ao abrir dependente {dep} para reiniciar: {}", win_err_pt(&e))),
-                        });
-                    }
+        let final_status = query_status_process(target_h);
+        let _ = CloseServiceHandle(target_h);
+
+        // Em `Restart`, sobe os dependentes de volta se o alvo está rodando (inclusive rollback caso parada tenha falhado).
+        let target_is_running = final_status.is_some_and(|sp| sp.dwCurrentState == SERVICE_RUNNING);
+        if act == Action::Restart && target_is_running && !stopped_deps.is_empty() {
+            if let Some(dep_restart_err) = restart_stopped_dependents(scm, &stopped_deps) {
+                if err_out.is_none() {
+                    err_out = Some(dep_restart_err);
                 }
             }
         }
@@ -1619,5 +1723,48 @@ mod tests {
         apply_updates_to_slice(&mut svcs, &[upd_err]);
         assert!(svcs[0].running);
         assert_eq!(svcs[0].pid, 4321);
+    }
+
+    #[test]
+    fn start_mode_roundtrip_and_boot_drivers_return_none() {
+        assert_eq!(StartMode::from_parts(2, false), Some(StartMode::Auto));
+        assert_eq!(StartMode::from_parts(2, true), Some(StartMode::AutoDelayed));
+        assert_eq!(StartMode::from_parts(3, false), Some(StartMode::Manual));
+        assert_eq!(StartMode::from_parts(4, false), Some(StartMode::Disabled));
+        assert_eq!(StartMode::from_parts(0, false), None);
+        assert_eq!(StartMode::from_parts(1, false), None);
+        for m in [StartMode::Auto, StartMode::AutoDelayed, StartMode::Manual, StartMode::Disabled] {
+            let (s, d) = m.to_parts();
+            assert_eq!(StartMode::from_parts(s, d), Some(m));
+        }
+    }
+
+    #[test]
+    fn pending_guard_and_completed_queue_drive_has_pending() {
+        let key = format!("prisma_test_svc_{}", std::process::id());
+        {
+            let mut p = pending_map().lock().unwrap_or_else(|e| e.into_inner());
+            p.insert(key.clone(), ("Iniciando…", 1));
+            PENDING_COUNT.store(p.len(), Ordering::Relaxed);
+        }
+        assert!(has_pending());
+        assert_eq!(pending_label(&key.to_uppercase()), Some("Iniciando…"));
+        {
+            let _g = PendingGuard(vec![key.clone()]);
+        }
+        assert_eq!(pending_label(&key), None);
+
+        // COMPLETED non-empty must also keep has_pending() true until drained
+        push_update(ServiceStateUpdate {
+            name: key.clone(),
+            running: true,
+            pid: 99,
+            state_code: SERVICE_RUNNING.0,
+            error: None,
+        });
+        assert!(has_pending());
+        let mut dummy = Vec::new();
+        let drained = drain_updates(&mut dummy);
+        assert!(drained.iter().any(|u| u.name == key));
     }
 }

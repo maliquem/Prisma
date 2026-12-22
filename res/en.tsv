@@ -5936,3 +5936,131 @@ Falha ao ler regras do Firewall: {}	Failed to read Firewall rules: {}
 Falha ao criar INetFwRule: {}	Failed to create INetFwRule: {}
 Falha ao enumerar regras do Firewall: {}	Failed to enumerate Firewall rules: {}
 Falha ao obter IEnumVARIANT: {}	Failed to acquire IEnumVARIANT: {}
+Executar 1x (usuário)	Run once (user)
+Executar 1x (sistema)	Run once (system)
+Tarefa agendada (logon)	Scheduled task (logon)
+Sem impacto	No impact
+Agendador de Tarefas	Task Scheduler
+Agendador de Tarefas: {}	Task Scheduler: {}
+Impacto e tarefas	Impact & tasks
+Impacto	Impact
+Tarefas	Tasks
+Alto impacto	High impact
+Fantasma	Ghost
+Arquivo ausente	Missing file
+Arquivo ausente (Fantasma)	Missing file (Ghost)
+O executável apontado por esta entrada não foi encontrado no disco. Você pode limpá-la com segurança.	The executable referenced by this entry was not found on disk. You can safely clean it up.
+Limpar entrada fantasma	Clean ghost entry
+Execução única	Run once
+Execução única (sem StartupApproved)	Run once (no StartupApproved)
+Entradas Executar 1x rodam uma só vez no próximo logon; o Windows não aplica StartupApproved neles.	RunOnce entries run a single time on next logon; Windows does not apply StartupApproved to them.
+Tarefa ativa no Agendador de Tarefas	Active task in Task Scheduler
+Tarefa desativada no Agendador	Disabled task in Task Scheduler
+Pausado em {}	Paused on {}
+Escolha um item para ver impacto no boot, assinatura, origem e atraso inteligente.	Select an item to view boot impact, signature, origin, and smart delay.
+Ligar ou desligar usa a mesma chave StartupApproved do Gerenciador de Tarefas e lê tarefas de logon.	Toggling uses the same StartupApproved key as Task Manager and reads logon tasks.
+Precisa do Prisma como administrador para alterar ou remover itens de todos os usuários ou tarefas do sistema.	Run Prisma as administrator to change or remove all-user items or system tasks.
+Impacto no boot e uso agora	Boot impact & live usage
+Impacto estimado	Estimated impact
+Sem registro	Not recorded
+Impacto no boot	Boot impact
+Uso agora (aberto)	Live usage (running)
+Fechado agora	Not running
+Tamanho do executável	Executable size
+Atraso inteligente	Smart delay
+Adia abertura sem janela visível; reversível a qualquer hora.	Delays launch without a visible window; reversible at any time.
+{} com atraso · de {}	{} delayed · of {}
+{} fantasmas · {} pausados	{} ghosts · {} paused
+{} alto	{} high
+{} tarefas	{} tasks
+{} tarefas logon · {} admin	{} logon tasks · {} admin
+Automático (Atrasado)	Automatic (Delayed)
+Atrasado	Delayed
+Iniciando…	Starting…
+Parando…	Stopping…
+Reiniciando…	Restarting…
+Serviço protegido de segurança do Windows (PPL) — desativar ou parar pode comprometer a proteção ou ser recusado.	Protected Windows security service (PPL) — disabling or stopping it may weaken protection or be denied.
+Serviço essencial do núcleo do Windows. Desativar ou parar pode causar instabilidade ou travar o sistema.	Essential Windows core service. Disabling or stopping it may cause instability or freeze the system.
+Acesso negado pelo Windows (serviço protegido/PPL ou sem permissão).	Access denied by Windows (protected/PPL service or missing permissions).
+Outros serviços ativos dependem deste serviço.	Other active services depend on this service.
+Este serviço não aceita esse comando manualmente.	This service does not accept this command manually.
+Serviço desativado. Mude o tipo de início antes de iniciar.	Service is disabled. Change its startup type before starting.
+O serviço já está rodando.	The service is already running.
+Erro do Windows ({}).	Windows error ({}).
+Não foi possível abrir o Gerenciador de Serviços do Windows.	Could not open Windows Service Control Manager.
+Não foi possível conectar ao Gerenciador de Serviços do Windows.	Could not connect to Windows Service Control Manager.
+Proteção ativa: não é seguro desativar {}. {}	Protection active: it is not safe to disable {}. {}
+Este serviço não tem alteração registrada para restaurar.	This service has no recorded change to restore.
+Tempo esgotado aguardando o serviço parar.	Timed out waiting for the service to stop.
+Tempo esgotado aguardando o serviço iniciar.	Timed out waiting for the service to start.
+Falha ao parar dependente {}: {}	Failed to stop dependent {}: {}
+Falha ao abrir dependente {}: {}	Failed to open dependent {}: {}
+Falha ao reiniciar dependente {}: {}	Failed to restart dependent {}: {}
+Falha ao abrir dependente {} para reiniciar: {}	Failed to open dependent {} to restart: {}
+Falha ao iniciar thread de controle do serviço: {}	Failed to start service control thread: {}
+Serializar histórico de serviços: {}	Failed to serialize service journal: {}
+Gravar histórico temporário: {}	Failed to write temporary journal: {}
+Substituir services_journal.json: {}	Failed to replace services_journal.json: {}
+Serviços ativos que dependem dele também serão parados: {}.	Active services depending on it will also be stopped: {}.
+Serviços ativos que dependem dele serão parados e reiniciados junto: {}.	Active services depending on it will be stopped and restarted together: {}.
+Serviço dependente	Dependent service
+{}: agora {}	{}: now {}
+{} rodando de {}. Edite o tipo de início com reversão automática ou inspecione dependências.	{} running of {}. Edit startup type with automatic rollback or inspect dependencies.
+Restaurar ({})	Restore ({})
+{} alterados	{} modified
+alterados	modified
+Restaurar todos os serviços?	Restore all services?
+Os {} serviço(s) alterados pelo Prisma voltarão ao tipo de início original de fábrica.	The {} service(s) modified by Prisma will return to their original default startup type.
+{} serviço(s) restaurado(s) ao padrão original	{} service(s) restored to original default
+Ordenar: RAM	Sort: RAM
+Ordenar: CPU	Sort: CPU
+Ordenar: Nome	Sort: Name
+Todas origens	All origins
+Terceiros	Third-party
+Alterados	Modified
+Alterado	Modified
+host compartilhado	shared host
+{} (host compartilhado)	{} (shared host)
+{} (compartilhado)	{} (shared)
+{} ({} serv.)	{} ({} svcs)
+Escolha um serviço para ver o que ele faz, editar o tipo de início ou conferir dependências.	Select a service to see what it does, edit its startup type, or check dependencies.
+Precisa do Prisma como administrador para iniciar, parar, reiniciar ou mudar o tipo de início.	Run Prisma as administrator to start, stop, restart, or change startup types.
+Nenhuma dependência direta.	No direct dependencies.
+Nenhum serviço depende dele.	No services depend on it.
+{}: início alterado para {}	{}: startup changed to {}
+Padrão original: {}	Original default: {}
+Restaurar padrão original	Restore original default
+{}: restaurado para {}	{}: restored to {}
+Microsoft / Windows	Microsoft / Windows
+Memória (RAM)	Memory (RAM)
+Depende de ({})	Depends on ({})
+Dependem dele ({})	Depended on by ({})
+Dependem dele ({} · {} ativos)	Depended on by ({} · {} active)
+Caçar sobras	Hunt leftovers
+Cofre .reg	.reg Vault
+Fantasmas	Ghosts
+Fantasmas ({})	Ghosts ({})
+Caçando sobras órfãs	Hunting orphan leftovers
+Procurando pastas de programas antigos e atalhos quebrados (nada é apagado ainda).	Scanning for old app folders and broken shortcuts (nothing is deleted yet).
+Varredura órfã	Orphan scan
+Varrendo AppData, ProgramData e atalhos quebrados…	Scanning AppData, ProgramData, and broken shortcuts…
+Analisando AppData, ProgramData e atalhos quebrados…	Analyzing AppData, ProgramData, and broken shortcuts…
+Caçando pastas órfãs e atalhos quebrados…	Hunting orphan folders and broken shortcuts…
+Nenhuma pasta do sistema ou toolchain é tocada	No system or toolchain folder is ever touched
+Sobras órfãs	Orphan leftovers
+Nenhuma sobra órfã encontrada.	No orphan leftovers found.
+{} itens órfãos encontrados. Tudo veio desmarcado por segurança; confira antes de limpar.	{} orphan items found. Everything starts unchecked for safety; review before cleaning.
+Nenhuma pasta órfã nem atalho quebrado encontrado.	No orphan folders or broken shortcuts found.
+Varredura concluída: {} itens encontrados	Scan complete: {} items found
+Entrada órfã removida (com backup .reg): {}	Orphan entry removed (with .reg backup): {}
+Falha ao limpar entrada órfã de {}	Failed to clean orphan entry for {}
+Fechando processos em segundo plano de {} ({})…	Closing background processes for {} ({})…
+Aviso: {} usa arquivos de {}	Warning: {} is using files from {}
+Órfã · {}	Orphan · {}
+Atalho quebrado · {}	Broken shortcut · {}
+Área de Trabalho	Desktop
+Não foi possível aplicar a alteração	Could not apply the change
+Falha ao iniciar a varredura em segundo plano.	Failed to start background scan.
+Falha ao iniciar a desinstalação em segundo plano.	Failed to start background uninstallation.
+{} serviço(s) restaurado(s); {} falhou(aram)	{} service(s) restored; {} failed
+Nenhum serviço pôde ser restaurado	No services could be restored

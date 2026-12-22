@@ -55,14 +55,9 @@ fn silent_tag(p: &Program) -> Option<&'static str> {
     }
 }
 
-/// Detecta caminhos protegidos de saves (Documentos, My Games, Saved Games, AppData\LocalLow).
+/// Detecta caminhos protegidos de saves (Documentos, My Games, Saved Games, Jogos Salvos, AppData\LocalLow).
 fn is_save_protected(path: &str) -> bool {
-    let low = path.to_ascii_lowercase();
-    low.contains("\\my games\\")
-        || low.contains("\\saved games\\")
-        || low.contains("\\appdata\\locallow\\")
-        || low.contains("\\documents\\")
-        || low.contains("\\documentos\\")
+    uninstall::is_save_protected_path(path)
 }
 
 fn reg_backup_count(force: bool) -> usize {
@@ -131,6 +126,8 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         app.un_review = true;
         app.un_left = None;
         ST.with(|s| s.borrow_mut().left_filter = 0);
+        ui.reset_scroll("left");
+        ui.s.needs_redraw = true;
         uninstall::start_orphan_scan(app.programs.clone(), app.un_job.clone());
     }
     if backups_n > 0 {
@@ -238,18 +235,19 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     cx += pw_sel + 6.0;
     if broken_n > 0 {
-        let lbl_ghost = format!("Fantasmas ({broken_n})");
+        let lbl_ghost = format!("{} ({broken_n})", crate::i18n::tr("Fantasmas"));
         let pw_ghost = Ui::pill_chip_raw_w(&lbl_ghost);
-        if cx + pw_ghost <= l.right() - 120.0 {
+        if cx + pw_ghost <= l.right() - 134.0 {
             if ui.pill_chip_raw("un-f-ghost", rect(cx, chip_y, pw_ghost, 24.0), &lbl_ghost, filter == 2, WARN) {
                 filter = 2;
                 ST.with(|s| s.borrow_mut().filter = 2);
                 ui.reset_scroll("un");
+                ui.s.needs_redraw = true;
             }
             cx += pw_ghost + 6.0;
         }
     }
-    if chosen_n > 0 && cx + 112.0 <= l.right() - 108.0 {
+    if chosen_n > 0 && cx + 2.0 + 112.0 <= l.right() - 134.0 {
         if ui.button("un-clr-sel", rect(cx + 2.0, chip_y, 112.0, 24.0), "Limpar seleção", false) {
             for p in &mut app.programs {
                 p.on = false;
@@ -257,7 +255,9 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
             if filter == 1 {
                 filter = 0;
                 ST.with(|s| s.borrow_mut().filter = 0);
+                ui.reset_scroll("un");
             }
+            ui.s.needs_redraw = true;
         }
     }
 
@@ -411,6 +411,8 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         app.un_review = true;
         app.un_left = None;
         ST.with(|s| s.borrow_mut().left_filter = 0);
+        ui.reset_scroll("left");
+        ui.s.needs_redraw = true;
         let chosen: Vec<_> = app.programs.iter().filter(|p| p.on).cloned().collect();
         for p in &chosen {
             app.log(&format!("desinstalou {} {}", p.name, p.version));
@@ -474,9 +476,9 @@ fn draw_running(ui: &mut Ui, a: Rect, job: &uninstall::Job) {
         let step2_done = is_scan;
         let step2_active = !is_scan && step1_done;
         let steps = [
-            ("1. Ponto de restauração".to_string(), step1_done, step1_active),
+            (crate::i18n::tr("1. Ponto de restauração").into_owned(), step1_done, step1_active),
             (format!("2. {} ({done_n}/{total_n})", crate::i18n::tr("Desinstalando")), step2_done, step2_active),
-            ("3. Procurando restos".to_string(), false, is_scan),
+            (crate::i18n::tr("3. Procurando restos").into_owned(), false, is_scan),
         ];
         let sw = (prog.w - 32.0 - 20.0) / 3.0;
         for (i, (slbl, done, active)) in steps.iter().enumerate() {
@@ -539,7 +541,7 @@ fn draw_running(ui: &mut Ui, a: Rect, job: &uninstall::Job) {
         let y = list.y + i as f32 * 28.0;
         ui.c.circle(list.x + 6.0, y + 12.0, 3.5, dc);
         let wgt = if *strong { Weight::Semibold } else { Weight::Regular };
-        ui.c.text_fit_raw(rect(list.x + 18.0, y, (list.w - 24.0).max(80.0), 24.0), text, 13.5, tc, Align::Left, wgt);
+        ui.c.text_fit(rect(list.x + 18.0, y, (list.w - 24.0).max(80.0), 24.0), text, 13.5, tc, Align::Left, wgt);
     }
     ui.end_scroll();
 }
@@ -706,7 +708,8 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
             let kw = (measure(kind, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
             let text_w = (r.w - 60.0 - kw).max(80.0);
             ui.c.text_fit_raw(rect(r.x + 40.0, r.y + 4.0, text_w, 19.0), &it.label, 12.5, TEXT, Align::Left, Weight::Regular);
-            let sub_meta = if it.size > 0 { format!("{} · {}", fmt_mem(it.size), it.program) } else { it.program.clone() };
+            let prog_t = crate::i18n::tr(&it.program);
+            let sub_meta = if it.size > 0 { format!("{} · {prog_t}", fmt_mem(it.size)) } else { prog_t.into_owned() };
             let save_prot = matches!(it.kind, LeftKind::Folder) && is_save_protected(&it.label);
             let sub_mw = measure_raw(&sub_meta, 11.5, Weight::Regular).min(text_w);
             ui.c.text_fit_raw(rect(r.x + 40.0, r.y + 24.0, text_w, 16.0), &sub_meta, 11.5, MUTED, Align::Left, Weight::Regular);
@@ -758,6 +761,7 @@ fn draw_review(ui: &mut Ui, app: &mut App, a: Rect, job: &uninstall::Job) {
     if clean || close {
         app.un_left = None;
         app.un_review = false;
+        ui.s.needs_redraw = true;
         let _ = reg_backup_count(true);
         if clean || !job.orphan_mode {
             app.programs = uninstall::list();

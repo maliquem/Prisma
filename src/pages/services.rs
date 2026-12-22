@@ -3,12 +3,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::sys::services::{self, critical_note, Action, StartMode};
 
 struct DepsCache {
+    gen: u64,
     service: String,
     upstream: Vec<String>,
     downstream: Vec<(String, String, bool)>,
@@ -23,6 +23,8 @@ thread_local! {
     static SORT_MODE: Cell<u8> = const { Cell::new(0) };
     /// Cache de dependências do serviço selecionado (evita consultas Win32 a cada quadro).
     static DEPS_CACHE: RefCell<Option<DepsCache>> = const { RefCell::new(None) };
+    /// Cache local do journal indexado por nome em minúsculas e geração atômica.
+    static JOURNAL_CACHE: RefCell<(u64, HashMap<String, (u32, bool)>)> = RefCell::new((0, HashMap::new()));
     /// Dependentes ativos aguardando confirmação para parar/reiniciar.
     static PENDING_STOP_DEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Buffers reaproveitados por quadro para evitar alocações repetidas.
@@ -31,19 +33,34 @@ thread_local! {
 }
 
 fn invalidate_deps_cache() {
+    services::bump_deps_gen();
     DEPS_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
+fn with_journal_cache<R>(f: impl FnOnce(&HashMap<String, (u32, bool)>) -> R) -> R {
+    let gen = services::journal_gen();
+    JOURNAL_CACHE.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.0 != gen {
+            slot.1 = services::journal_map();
+            slot.0 = gen;
+        }
+        f(&slot.1)
+    })
+}
+
 fn get_cached_deps(name: &str) -> (Vec<String>, Vec<(String, String, bool)>) {
+    let gen = services::deps_gen();
     DEPS_CACHE.with(|c| {
         let mut slot = c.borrow_mut();
         if let Some(cached) = slot.as_ref() {
-            if cached.service.eq_ignore_ascii_case(name) {
+            if cached.gen == gen && cached.service.eq_ignore_ascii_case(name) {
                 return (cached.upstream.clone(), cached.downstream.clone());
             }
         }
         let (upstream, downstream) = services::service_dependencies(name);
         *slot = Some(DepsCache {
+            gen,
             service: name.to_string(),
             upstream: upstream.clone(),
             downstream: downstream.clone(),
@@ -53,9 +70,11 @@ fn get_cached_deps(name: &str) -> (Vec<String>, Vec<(String, String, bool)>) {
 }
 
 fn refresh_cached_deps(name: &str) -> (Vec<String>, Vec<(String, String, bool)>) {
+    let gen = services::deps_gen();
     let (upstream, downstream) = services::service_dependencies(name);
     DEPS_CACHE.with(|c| {
         *c.borrow_mut() = Some(DepsCache {
+            gen,
             service: name.to_string(),
             upstream: upstream.clone(),
             downstream: downstream.clone(),
@@ -91,8 +110,9 @@ fn format_dependents_prompt(display: &str, stop: bool, active_deps: &[(String, S
     } else {
         format!("{display} vai parar e iniciar de novo.")
     };
+    let base_t = crate::i18n::tr(&base);
     if active_deps.is_empty() {
-        return base;
+        return base_t.into_owned();
     }
     const MAX_SHOWN: usize = 6;
     let shown: Vec<&str> = active_deps.iter().take(MAX_SHOWN).map(|(_, d)| d.as_str()).collect();
@@ -102,24 +122,33 @@ fn format_dependents_prompt(display: &str, stop: bool, active_deps: &[(String, S
     } else {
         shown.join(", ")
     };
-    if stop {
-        format!("{base}\n\nServiços ativos que dependem dele também serão parados: {list}.")
+    let extra_msg = if stop {
+        format!("Serviços ativos que dependem dele também serão parados: {list}.")
     } else {
-        format!("{base}\n\nServiços ativos que dependem dele serão parados e reiniciados junto: {list}.")
-    }
+        format!("Serviços ativos que dependem dele serão parados e reiniciados junto: {list}.")
+    };
+    format!("{base_t}\n\n{}", crate::i18n::tr(&extra_msg))
 }
 
-fn ask_action(ui: &mut Ui, service_name: &str, display: &str, stop: bool) {
+fn ask_action(ui: &mut Ui, app: &mut App, service_name: &str, display: &str, stop: bool) {
+    if !app.elevated {
+        app.toast.info("Precisa do Prisma como administrador");
+        return;
+    }
     // Consulta fresca no clique para não perder dependentes iniciados externamente.
     let (_, downstream) = refresh_cached_deps(service_name);
     let active_deps: Vec<(String, String)> = downstream
         .into_iter()
         .filter(|(_, _, running)| *running)
-        .map(|(n, d, _)| (n, if d.is_empty() { "Serviço dependente".into() } else { d }))
+        .map(|(n, d, _)| (n, if d.is_empty() { crate::i18n::tr("Serviço dependente").into_owned() } else { d }))
         .collect();
     let stop_names: Vec<String> = active_deps.iter().map(|(n, _)| n.clone()).collect();
     PENDING_STOP_DEPS.with(|p| *p.borrow_mut() = stop_names);
-    let body = format_dependents_prompt(display, stop, &active_deps);
+    let mut body = format_dependents_prompt(display, stop, &active_deps);
+    if let Some(note) = critical_note(service_name) {
+        body.push_str("\n\n");
+        body.push_str(&crate::i18n::tr(note));
+    }
     if stop {
         ui.ask("svc-stop", "Parar este serviço?", &body);
     } else {
@@ -136,16 +165,22 @@ fn start_badge_color(start: u32) -> Color {
 }
 
 fn is_modified(s: &services::Service, journal: &HashMap<String, (u32, bool)>) -> bool {
+    if journal.is_empty() {
+        return false;
+    }
     journal
-        .get(&s.name)
-        .or_else(|| journal.iter().find(|(k, _)| k.eq_ignore_ascii_case(&s.name)).map(|(_, v)| v))
+        .get(&s.name.to_ascii_lowercase())
+        .or_else(|| journal.get(&s.name))
         .is_some_and(|&(bs, bd)| (s.start, s.delayed) != (bs, bd))
 }
 
 fn original_baseline(s: &services::Service, journal: &HashMap<String, (u32, bool)>) -> Option<(u32, bool)> {
+    if journal.is_empty() {
+        return None;
+    }
     journal
-        .get(&s.name)
-        .or_else(|| journal.iter().find(|(k, _)| k.eq_ignore_ascii_case(&s.name)).map(|(_, v)| v))
+        .get(&s.name.to_ascii_lowercase())
+        .or_else(|| journal.get(&s.name))
         .copied()
         .filter(|&(bs, bd)| (s.start, s.delayed) != (bs, bd))
 }
@@ -159,47 +194,29 @@ fn start_mode_btn(ui: &mut Ui, key: &str, r: Rect, label: &str, active: bool, en
         let txt_c = if enabled { color } else { color.alpha(0.75) };
         ui.c.round(r, 7.0, color.alpha(fill_a));
         ui.c.round_line(r, 7.0, color.alpha(rim_a), 1.0);
-        ui.c.text_fit_raw(r.inset_xy(6.0, 0.0), label, 12.0, txt_c, Align::Center, Weight::Semibold);
+        ui.c.text_fit(r.inset_xy(6.0, 0.0), label, 12.0, txt_c, Align::Center, Weight::Semibold);
     } else if enabled {
         ui.c.round(r, 7.0, if hover { CARD2 } else { CARD });
         ui.c.round_line(r, 7.0, if hover { BORDER2 } else { BORDER }, 1.0);
-        ui.c.text_fit_raw(r.inset_xy(6.0, 0.0), label, 12.0, if hover { TEXT } else { TEXT2 }, Align::Center, Weight::Regular);
+        ui.c.text_fit(r.inset_xy(6.0, 0.0), label, 12.0, if hover { TEXT } else { TEXT2 }, Align::Center, Weight::Regular);
     } else {
         ui.c.round(r, 7.0, SIDE);
         ui.c.round_line(r, 7.0, BORDER.alpha(0.75), 1.0);
-        ui.c.text_fit_raw(r.inset_xy(6.0, 0.0), label, 12.0, MUTED.alpha(0.65), Align::Center, Weight::Regular);
+        ui.c.text_fit(r.inset_xy(6.0, 0.0), label, 12.0, MUTED.alpha(0.65), Align::Center, Weight::Regular);
     }
     clicked
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    // Mantém `app.snap.procs` alimentado pelo monitor enquanto a aba Serviços está aberta.
-    crate::sys::monitor::DETAIL.store(true, Ordering::Relaxed);
-
     // Sincronização reativa de operações em segundo plano (Iniciar / Parar / Reiniciar).
     let updates = services::drain_updates(&mut app.services);
     if !updates.is_empty() {
+        app.apply_service_updates(updates);
         invalidate_deps_cache();
         ui.s.needs_redraw = true;
-        for upd in updates {
-            let disp = app
-                .services
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&upd.name))
-                .map(|s| s.display.clone())
-                .unwrap_or_else(|| upd.name.clone());
-            if let Some(err) = upd.error {
-                app.toast.info(&format!("{disp}: {err}"));
-                app.log(&format!("serviço {} falhou: {err}", upd.name));
-            } else {
-                let st = if upd.running { "rodando" } else { "parado" };
-                app.toast.info(&format!("{disp}: agora {st}"));
-                app.log(&format!("serviço {} agora {st}", upd.name));
-            }
-        }
     }
 
-    let journal = services::journal_map();
+    let journal = with_journal_cache(|j| j.clone());
 
     // Índice local PID -> índice em `app.snap.procs` e contagem de serviços compartilhando o mesmo PID.
     PROC_MAP.with(|pm| {
@@ -229,7 +246,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let nat_w = (measure("Editar no Windows", 14.0, Weight::Regular, None).0 + 30.0).clamp(160.0, 204.0);
     let restore_lbl = format!("Restaurar ({modified_n})");
     let restore_w = if modified_n > 0 {
-        (measure_raw(&restore_lbl, 13.0, Weight::Semibold) + 26.0).clamp(124.0, 176.0)
+        (measure(&restore_lbl, 13.0, Weight::Semibold, None).0 + 26.0).clamp(124.0, 176.0)
     } else {
         0.0
     };
@@ -246,16 +263,16 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         bx += ui.badge_dot_raw(bx, 27.0, 22.0, &run_lbl, OK) + 6.0;
     }
     if modified_n > 0 {
-        let mod_lbl = format!("{modified_n} alterados");
+        let mod_lbl = format!("{modified_n} {}", crate::i18n::tr("alterados"));
         let mod_bw = (measure_raw(&mod_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
         if bx + mod_bw <= max_bx {
             bx += ui.badge_raw(bx, 27.0, 22.0, &mod_lbl, WARN) + 6.0;
         }
     }
     if services::has_pending() {
-        let pend_bw = (measure_raw("Aplicando…", 11.5, Weight::Semibold) + 28.0).max(38.0);
+        let pend_bw = (measure("Aplicando…", 11.5, Weight::Semibold, None).0 + 28.0).max(38.0);
         if bx + pend_bw <= max_bx {
-            bx += ui.badge_dot_raw(bx, 27.0, 22.0, "Aplicando…", WARN) + 6.0;
+            bx += ui.badge_dot(bx, 27.0, 22.0, "Aplicando…", WARN) + 6.0;
         }
     }
     if !app.elevated {
@@ -287,12 +304,21 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         if !app.elevated {
             app.toast.info("Precisa do Prisma como administrador");
         } else {
-            let count = services::restore_all_defaults();
-            app.services = services::list();
+            let (count, failed) = services::restore_all_defaults();
+            let fresh = services::list();
+            if !fresh.is_empty() {
+                app.services = fresh;
+            }
             invalidate_deps_cache();
             ui.s.needs_redraw = true;
-            app.log(&format!("serviços: {count} restaurados para o padrão original"));
-            app.toast.info(&format!("{count} serviço(s) restaurado(s) ao padrão original"));
+            app.log(&format!("serviços: {count} restaurados, {failed} falharam"));
+            if failed == 0 && count > 0 {
+                app.toast.info(&format!("{count} serviço(s) restaurado(s) ao padrão original"));
+            } else if count > 0 {
+                app.toast.info(&format!("{count} serviço(s) restaurado(s); {failed} falhou(aram)"));
+            } else {
+                app.toast.info("Nenhum serviço pôde ser restaurado");
+            }
         }
     }
 
@@ -317,6 +343,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         if ui.pill_chip_raw(&format!("svc-st-{fid}"), rect(cx, l.y + 12.0, pw, 28.0), flbl, app.svc_filter == *fid, *fcol) {
             app.svc_filter = *fid;
             ui.reset_scroll("svc");
+            ui.s.needs_redraw = true;
         }
         cx += pw + 6.0;
     }
@@ -339,6 +366,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         if ui.hit("svc-q-clr", clr) {
             q.clear();
             ui.reset_scroll("svc");
+            ui.s.needs_redraw = true;
         }
     }
     app.svc_search = q;
@@ -358,7 +386,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let row2_y = if stacked_search { l.y + 84.0 } else { l.y + 50.0 };
     let mut sf = START_FILTER.with(|c| c.get());
     let start_chips = [
-        (0u8, crate::i18n::tr("Qualquer início").into_owned(), ACCENT),
+        (0u8, crate::i18n::tr("Todos").into_owned(), ACCENT),
         (1u8, format!("{} ({auto_n})", crate::i18n::tr("Automático")), ACCENT),
         (2u8, format!("{} ({man_n})", crate::i18n::tr("Manual")), MUTED),
         (3u8, format!("{} ({dis_n})", crate::i18n::tr("Desativado")), WARN),
@@ -366,11 +394,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut fx = l.x + 12.0;
     for (fid, flbl, fcol) in &start_chips {
         let pw = Ui::pill_chip_raw_w(flbl);
-        if fx + pw <= l.right() - 86.0 {
+        if fx + pw <= l.right() - 92.0 {
             if ui.pill_chip_raw(&format!("svc-sf-{fid}"), rect(fx, row2_y, pw, 24.0), flbl, sf == *fid, *fcol) {
                 sf = *fid;
                 START_FILTER.with(|c| c.set(sf));
                 ui.reset_scroll("svc");
+                ui.s.needs_redraw = true;
             }
             fx += pw + 6.0;
         }
@@ -380,17 +409,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let row3_y = row2_y + 30.0;
     let mut of = ORIGIN_FILTER.with(|c| c.get());
     let mut sort_mode = SORT_MODE.with(|c| c.get());
-    let sort_lbl = match sort_mode {
+    let sort_lbl = crate::i18n::tr(match sort_mode {
         1 => "Ordenar: RAM",
         2 => "Ordenar: CPU",
         _ => "Ordenar: Nome",
-    };
-    let sort_w = Ui::pill_chip_raw_w(sort_lbl);
+    });
+    let sort_w = Ui::pill_chip_raw_w(&sort_lbl);
     let sort_x = (l.right() - 12.0 - sort_w).max(l.x + 12.0);
     let origin_chips = [
-        (0u8, "Todas origens".to_string(), ACCENT),
-        (1u8, format!("Terceiros ({third_party_n})"), VIOLET),
-        (2u8, format!("Alterados ({modified_n})"), WARN),
+        (0u8, crate::i18n::tr("Todas origens").into_owned(), ACCENT),
+        (1u8, format!("{} ({third_party_n})", crate::i18n::tr("Terceiros")), VIOLET),
+        (2u8, format!("{} ({modified_n})", crate::i18n::tr("Alterados")), WARN),
     ];
     let mut ox = l.x + 12.0;
     for (oid, olbl, ocol) in &origin_chips {
@@ -400,14 +429,16 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 of = *oid;
                 ORIGIN_FILTER.with(|c| c.set(of));
                 ui.reset_scroll("svc");
+                ui.s.needs_redraw = true;
             }
             ox += pw + 6.0;
         }
     }
-    if ui.pill_chip_raw("svc-sort", rect(sort_x, row3_y, sort_w, 24.0), sort_lbl, sort_mode != 0, ACCENT) {
+    if ui.pill_chip_raw("svc-sort", rect(sort_x, row3_y, sort_w, 24.0), &sort_lbl, sort_mode != 0, ACCENT) {
         sort_mode = (sort_mode + 1) % 3;
         SORT_MODE.with(|c| c.set(sort_mode));
         ui.reset_scroll("svc");
+        ui.s.needs_redraw = true;
     }
 
     let needle = app.svc_search.trim().to_lowercase();
@@ -542,17 +573,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                     ui.c.circle(r.x + 15.0, r.y + r.h / 2.0, 4.0, MUTED.alpha(0.50));
                 }
 
-                let badge_lbl = pending.unwrap_or_else(|| s.start_name());
+                let badge_lbl = crate::i18n::tr(pending.unwrap_or_else(|| s.start_name()));
                 let badge_col = if pending.is_some() { WARN } else { start_badge_color(s.start) };
-                let bw = (measure_raw(badge_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+                let bw = (measure_raw(&badge_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
                 let mut right_edge = menu_r.x - bw - 6.0;
-                ui.badge_raw(right_edge, r.y + 12.0, 20.0, badge_lbl, badge_col);
+                ui.badge_raw(right_edge, r.y + 12.0, 20.0, &badge_lbl, badge_col);
 
                 if is_modified(s, &journal) {
-                    let mw = (measure_raw("Alterado", 11.5, Weight::Semibold) + 18.0).max(28.0);
+                    let mod_t = crate::i18n::tr("Alterado");
+                    let mw = (measure_raw(&mod_t, 11.5, Weight::Semibold) + 18.0).max(28.0);
                     if right_edge - mw - 6.0 - (r.x + 28.0) >= 120.0 {
                         right_edge -= mw + 6.0;
-                        ui.badge_raw(right_edge, r.y + 12.0, 20.0, "Alterado", WARN);
+                        ui.badge_raw(right_edge, r.y + 12.0, 20.0, &mod_t, WARN);
                     }
                 }
 
@@ -574,7 +606,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                             m.push_str(&format!(" · {}", fmt_pct(p.cpu)));
                         }
                         if pcounts.get(&s.pid).copied().unwrap_or(0) > 1 {
-                            m.push_str(" (host compartilhado)");
+                            m.push_str(&format!(" ({})", crate::i18n::tr("host compartilhado")));
                         }
                     }
                     m
@@ -582,7 +614,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                     s.name.clone()
                 };
                 if !s.is_microsoft {
-                    meta.push_str(" · Terceiros");
+                    meta.push_str(&format!(" · {}", crate::i18n::tr("Terceiros")));
                 }
                 ui.c.text_fit_raw(rect(r.x + 28.0, r.y + 24.0, text_w, 15.0), &meta, 11.5, MUTED, Align::Left, Weight::Regular);
             }
@@ -591,7 +623,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.end_scroll();
 
     if let Some(n) = pick {
-        app.select_service(n);
+        if app.svc_sel.as_deref() != Some(n.as_str()) {
+            ui.reset_scroll("svc-det");
+            app.select_service(n);
+            ui.s.needs_redraw = true;
+        }
     }
     if let Some((n, d, on)) = right {
         let busy = services::pending_label(&n).is_some();
@@ -610,8 +646,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         if let Some((n, d)) = app.svc_target.clone() {
             match i {
                 0 => run_action(ui, app, &n, Action::Start, Vec::new()),
-                1 => ask_action(ui, &n, &d, true),
-                2 => ask_action(ui, &n, &d, false),
+                1 => ask_action(ui, app, &n, &d, true),
+                2 => ask_action(ui, app, &n, &d, false),
                 _ if app.elevated => {
                     app.toast.info("Abrindo as propriedades no Windows");
                     services::show_properties(d);
@@ -702,7 +738,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // Texto pré-calculado das dependências para medir altura exata do scroll
     let up_text = if upstream.is_empty() {
-        "Nenhuma dependência direta.".to_string()
+        crate::i18n::tr("Nenhuma dependência direta.").into_owned()
     } else {
         upstream
             .iter()
@@ -729,18 +765,19 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         + if proc_ram_cpu.is_some() { 2 } else { 0 };
 
     // Calcula a altura exata das linhas de badges para que o scroll nunca corte o rodapé.
-    let st_badge_lbl = pending.unwrap_or_else(|| services::state_label(s.state_code, s.running));
+    let st_badge_lbl = crate::i18n::tr(pending.unwrap_or_else(|| services::state_label(s.state_code, s.running)));
     let st_badge_col = if pending.is_some() { WARN } else if s.running { OK } else { MUTED };
-    let st_name = s.start_name();
-    let orig_lbl = if s.is_microsoft { "Microsoft" } else { "Terceiros" };
+    let st_name = crate::i18n::tr(s.start_name());
+    let mod_badge_lbl = crate::i18n::tr("Alterado");
+    let orig_lbl = crate::i18n::tr(if s.is_microsoft { "Microsoft" } else { "Terceiros" });
     let orig_col = if s.is_microsoft { MUTED } else { VIOLET };
     let pid_s = if s.running && s.pid > 0 { Some(format!("PID {}", s.pid)) } else { None };
     let mut badge_rows = 1usize;
-    let mut sim_x = (measure_raw(st_badge_lbl, 11.5, Weight::Semibold) + 28.0).max(38.0) + 6.0;
+    let mut sim_x = (measure_raw(&st_badge_lbl, 11.5, Weight::Semibold) + 28.0).max(38.0) + 6.0;
     for bw in [
-        Some((measure_raw(st_name, 11.5, Weight::Semibold) + 18.0).max(28.0)),
-        baseline.map(|_| (measure_raw("Alterado", 11.5, Weight::Semibold) + 18.0).max(28.0)),
-        Some((measure_raw(orig_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0)),
+        Some((measure_raw(&st_name, 11.5, Weight::Semibold) + 18.0).max(28.0)),
+        baseline.map(|_| (measure_raw(&mod_badge_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0)),
+        Some((measure_raw(&orig_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0)),
         pid_s.as_deref().map(|p| (measure_raw(p, 11.5, Weight::Semibold) + 18.0).max(28.0)),
     ]
     .into_iter()
@@ -783,27 +820,27 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     // Badges com quebra automática para a linha seguinte sem nunca cortar
     let mut px = dx;
     let mut py = y;
-    px += ui.badge_dot_raw(px, py, 22.0, st_badge_lbl, st_badge_col) + 6.0;
-    let sw = (measure_raw(st_name, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    px += ui.badge_dot_raw(px, py, 22.0, &st_badge_lbl, st_badge_col) + 6.0;
+    let sw = (measure_raw(&st_name, 11.5, Weight::Semibold) + 18.0).max(28.0);
     if px + sw > dx + dw {
         px = dx;
         py += 26.0;
     }
-    px += ui.badge_raw(px, py, 22.0, st_name, start_badge_color(s.start)) + 6.0;
+    px += ui.badge_raw(px, py, 22.0, &st_name, start_badge_color(s.start)) + 6.0;
     if baseline.is_some() {
-        let mw = (measure_raw("Alterado", 11.5, Weight::Semibold) + 18.0).max(28.0);
+        let mw = (measure_raw(&mod_badge_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
         if px + mw > dx + dw {
             px = dx;
             py += 26.0;
         }
-        px += ui.badge_raw(px, py, 22.0, "Alterado", WARN) + 6.0;
+        px += ui.badge_raw(px, py, 22.0, &mod_badge_lbl, WARN) + 6.0;
     }
-    let ow = (measure_raw(orig_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    let ow = (measure_raw(&orig_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
     if px + ow > dx + dw {
         px = dx;
         py += 26.0;
     }
-    px += ui.badge_raw(px, py, 22.0, orig_lbl, orig_col) + 6.0;
+    px += ui.badge_raw(px, py, 22.0, &orig_lbl, orig_col) + 6.0;
     if let Some(pid_lbl) = &pid_s {
         let pw = (measure_raw(pid_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
         if px + pw > dx + dw {
@@ -864,7 +901,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     if let Some((orig_s, orig_d)) = baseline {
         let orig_txt = format!("Padrão original: {}", services::start_label(orig_s, orig_d));
-        ui.c.text_fit_raw(rect(dx, y, dw, 16.0), &orig_txt, 11.5, WARN, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(dx, y, dw, 16.0), &orig_txt, 11.5, WARN, Align::Left, Weight::Regular);
         if ui.button_tone("svc-restore-one", rect(dx, y + 18.0, dw, 28.0), "Restaurar padrão original", WARN, app.elevated) {
             match services::restore_service_default(&s.name) {
                 Ok((rs, rd)) => {
@@ -892,34 +929,29 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.c.text_wrap(dbox.inset_xy(10.0, 9.0), desc_txt, 12.5, if desc.is_empty() { MUTED } else { TEXT2 }, Weight::Regular);
     y += desc_h + 12.0;
 
-    ui.kv_row(rect(dx, y, dw, 25.0), "Estado", st_badge_lbl, st_badge_col);
+    ui.kv_row(rect(dx, y, dw, 25.0), "Estado", &st_badge_lbl, st_badge_col);
     y += 25.0;
-    ui.kv_row(rect(dx, y, dw, 25.0), "Tipo de início", st_name, TEXT);
+    ui.kv_row(rect(dx, y, dw, 25.0), "Tipo de início", &st_name, TEXT);
     y += 25.0;
     ui.kv_row(
         rect(dx, y, dw, 25.0),
         "Origem",
-        if s.is_microsoft { "Microsoft / Windows" } else { "Terceiros" },
+        &crate::i18n::tr(if s.is_microsoft { "Microsoft / Windows" } else { "Terceiros" }),
         if s.is_microsoft { TEXT2 } else { VIOLET },
     );
     y += 25.0;
     if s.running && s.pid > 0 {
         let pid_val = if shared_count > 1 {
-            format!("{} ({shared_count} serv.)", s.pid)
+            crate::i18n::tr(&format!("{} ({shared_count} serv.)", s.pid)).into_owned()
         } else if s.shared_process {
-            format!("{} (compartilhado)", s.pid)
+            crate::i18n::tr(&format!("{} (compartilhado)", s.pid)).into_owned()
         } else {
             s.pid.to_string()
         };
         ui.kv_row(rect(dx, y, dw, 25.0), "PID", &pid_val, TEXT);
         y += 25.0;
         if let Some((ram, cpu)) = proc_ram_cpu {
-            let ram_val = if shared_count > 1 || s.shared_process {
-                format!("{} (host compartilhado)", fmt_mem(ram))
-            } else {
-                fmt_mem(ram)
-            };
-            ui.kv_row(rect(dx, y, dw, 25.0), "Memória (RAM)", &ram_val, TEXT);
+            ui.kv_row(rect(dx, y, dw, 25.0), "Memória (RAM)", &fmt_mem(ram), TEXT);
             y += 25.0;
             ui.kv_row(rect(dx, y, dw, 25.0), "CPU", &fmt_pct(cpu), if cpu >= 5.0 { WARN } else { TEXT });
             y += 25.0;
@@ -929,7 +961,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // Dependências: upstream (`Depende de`) e downstream (`Dependem dele`)
     let up_hdr = format!("Depende de ({})", upstream.len());
-    ui.c.text_fit_raw(rect(dx, y, dw, 18.0), &up_hdr, 11.5, MUTED, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(dx, y, dw, 18.0), &up_hdr, 11.5, MUTED, Align::Left, Weight::Semibold);
     y += 20.0;
     let ubox = rect(dx, y, dw, up_h);
     ui.c.round(ubox, 8.0, BG);
@@ -943,13 +975,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     } else {
         format!("Dependem dele ({})", downstream.len())
     };
-    ui.c.text_fit_raw(rect(dx, y, dw, 18.0), &down_hdr, 11.5, MUTED, Align::Left, Weight::Semibold);
+    ui.c.text_fit(rect(dx, y, dw, 18.0), &down_hdr, 11.5, MUTED, Align::Left, Weight::Semibold);
     y += 20.0;
     let depbox = rect(dx, y, dw, down_rows_h);
     ui.c.round(depbox, 8.0, BG);
     ui.c.round_line(depbox, 8.0, LINE, 1.0);
     if downstream.is_empty() {
-        ui.c.text_fit_raw(depbox.inset_xy(10.0, 0.0), "Nenhum serviço depende dele.", 11.5, MUTED, Align::Left, Weight::Regular);
+        ui.c.text_fit(depbox.inset_xy(10.0, 0.0), "Nenhum serviço depende dele.", 11.5, MUTED, Align::Left, Weight::Regular);
     } else {
         let mut dy = depbox.y + 6.0;
         for (dep_name, dep_disp, dep_on) in &downstream {
@@ -991,14 +1023,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if s.running {
         if ui.button_tone("svc-stop-b", rect(r.x + 16.0, by, bw, 36.0), pending.unwrap_or("Parar"), REC, !busy) {
             app.svc_target = Some((name.clone(), s.display.clone()));
-            ask_action(ui, &name, &s.display, true);
+            ask_action(ui, app, &name, &s.display, true);
         }
     } else if ui.button_prism("svc-start", rect(r.x + 16.0, by, bw, 36.0), pending.unwrap_or("Iniciar"), !busy) {
         run_action(ui, app, &name, Action::Start, Vec::new());
     }
     if ui.button_ex("svc-re", rect(r.x + 24.0 + bw, by, bw, 36.0), "Reiniciar", false, s.running && !busy) {
         app.svc_target = Some((name.clone(), s.display.clone()));
-        ask_action(ui, &name, &s.display, false);
+        ask_action(ui, app, &name, &s.display, false);
     }
     if ui.button("svc-props-b", rect(r.x + 16.0, by + 44.0, r.w - 32.0, 32.0), "Abrir propriedades no Windows", false) {
         if app.elevated {

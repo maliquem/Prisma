@@ -4298,9 +4298,43 @@ impl App {
             self.last_save = Instant::now();
             self.usage.save();
         }
+        if services::has_pending() {
+            let updates = services::drain_updates(&mut self.services);
+            if !updates.is_empty() {
+                self.apply_service_updates(updates);
+            }
+        }
         if self.main.is_some() {
             self.refresh_page();
             self.invalidate();
+        }
+    }
+
+    pub fn apply_service_updates(&mut self, updates: Vec<services::ServiceStateUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
+        services::bump_deps_gen();
+        let mut last_ok_toast: Option<String> = None;
+        let mut last_err_toast: Option<String> = None;
+        for upd in updates {
+            let disp = self
+                .services
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(&upd.name))
+                .map(|s| s.display.clone())
+                .unwrap_or_else(|| upd.name.clone());
+            if let Some(err) = upd.error {
+                last_err_toast = Some(format!("{disp}: {err}"));
+                self.log(&format!("serviço {} falhou: {err}", upd.name));
+            } else {
+                let st = if upd.running { "rodando" } else { "parado" };
+                last_ok_toast = Some(format!("{disp}: agora {st}"));
+                self.log(&format!("serviço {} agora {st}", upd.name));
+            }
+        }
+        if let Some(msg) = last_err_toast.or(last_ok_toast) {
+            self.toast.info(&msg);
         }
     }
 
@@ -4743,7 +4777,20 @@ impl App {
                     self.sort_boot(self.boot_sort);
                 }
             }
-            Page::Services => self.services = services::list(),
+            Page::Services => {
+                thread_local! {
+                    static LAST_SVC_LIST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+                }
+                let stale = self.services.is_empty()
+                    || LAST_SVC_LIST.with(|c| c.get().is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)));
+                if stale {
+                    let fresh = services::list();
+                    if !fresh.is_empty() || self.services.is_empty() {
+                        self.services = fresh;
+                    }
+                    LAST_SVC_LIST.with(|c| c.set(Some(Instant::now())));
+                }
+            }
             Page::Storage => {
                 self.load_disks_bg();
                 disks::sample(&mut self.disks);
@@ -4754,9 +4801,11 @@ impl App {
         let fast = matches!(self.page, Page::Storage | Page::Tools | Page::Tweaks)
             || self.scan_progress.running.load(Ordering::Relaxed)
             || self.scan_del.running.load(Ordering::Relaxed)
-            || self.un_job.lock().unwrap_or_else(|e| e.into_inner()).running;
+            || self.un_job.lock().unwrap_or_else(|e| e.into_inner()).running
+            || (self.page == Page::Uninstall && uninstall::size_hydration_active())
+            || services::has_pending();
         monitor::FAST.store(fast && self.main.is_some(), Ordering::Relaxed);
-        let detail = matches!(self.page, Page::Monitor | Page::Optimize);
+        let detail = matches!(self.page, Page::Monitor | Page::Optimize | Page::Services | Page::Startup);
         monitor::DETAIL.store(detail && self.main.is_some(), Ordering::Relaxed);
         monitor::PERF.store((self.page == Page::Performance && self.main.is_some()) || self.perf_always(), Ordering::Relaxed);
         monitor::WIDGET_PREVIEW.store(self.page == Page::Widget && self.main.is_some(), Ordering::Relaxed);

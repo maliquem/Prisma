@@ -48,7 +48,7 @@ fn origin_text(it: &Item) -> String {
                 "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".to_string()
             }
         }
-        Source::LogonTask => format!("Agendador de Tarefas: {}", it.task_path),
+        Source::LogonTask => format!("{}: {}", crate::i18n::tr("Agendador de Tarefas"), it.task_path),
     }
 }
 
@@ -260,23 +260,23 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let kpi_h = 74.0;
     let kw = (w - 24.0) / 3.0;
     let kpi1_sub = if delayed_n > 0 {
-        format!("{delayed_n} com atraso · de {total}")
+        crate::i18n::tr(&format!("{delayed_n} com atraso · de {total}")).into_owned()
     } else {
         format!("{} {total} {}", crate::i18n::tr("de"), crate::i18n::tr("itens"))
     };
     let (kpi2_sub, kpi2_col) = if orphan_n > 0 {
-        (format!("{orphan_n} fantasmas · {off} pausados"), WARN)
+        (crate::i18n::tr(&format!("{orphan_n} fantasmas · {off} pausados")).into_owned(), WARN)
     } else {
         (crate::i18n::tr("pausados no StartupApproved").into_owned(), MUTED)
     };
     let (kpi3_val, kpi3_col) = if high_n > 0 {
-        (format!("{high_n} alto"), REC)
+        (crate::i18n::tr(&format!("{high_n} alto")).into_owned(), REC)
     } else if tasks_n > 0 {
-        (format!("{tasks_n} tarefas"), ACCENT)
+        (crate::i18n::tr(&format!("{tasks_n} tarefas")).into_owned(), ACCENT)
     } else {
         (admin_n.to_string(), if admin_n > 0 && !app.elevated { WARN } else { ACCENT })
     };
-    let kpi3_sub = format!("{tasks_n} tarefas logon · {admin_n} admin");
+    let kpi3_sub = crate::i18n::tr(&format!("{tasks_n} tarefas logon · {admin_n} admin")).into_owned();
     let kpis = [
         ("Ativados", on.to_string(), kpi1_sub, OK),
         ("Desativados", off.to_string(), kpi2_sub, kpi2_col),
@@ -333,6 +333,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             if ui.hit("boot-q-clr", clr) {
                 s.query.clear();
                 ui.reset_scroll("boot");
+                ui.s.needs_redraw = true;
             }
         }
 
@@ -360,6 +361,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             if ui.pill_chip_raw(&format!("boot-f-{fid}"), rect(cx, chip_y, pw, 24.0), flbl, s.filter == *fid, *fcol) {
                 s.filter = *fid;
                 ui.reset_scroll("boot");
+                ui.s.needs_redraw = true;
             }
             cx += pw + 6.0;
         }
@@ -520,7 +522,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.end_scroll();
 
     if let Some(i) = pick {
+        if app.boot_sel != Some(i) {
+            ui.reset_scroll("boot-det");
+        }
         app.select_boot(i);
+        ui.s.needs_redraw = true;
     }
     if let Some(i) = right_open {
         let it = &app.boot_items[i];
@@ -554,7 +560,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
     if let Some(i) = toggle {
-        toggle_boot_item(app, i);
+        toggle_boot_item(ui, app, i);
     }
 
     // Painel lateral de inspeção
@@ -809,15 +815,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.end_scroll();
 
     if det_toggle {
-        toggle_boot_item(app, i);
+        toggle_boot_item(ui, app, i);
     }
     if let Some(secs) = new_delay {
         if let Some(item_mut) = app.boot_items.get_mut(i) {
             if autostart::set_delay(item_mut, secs) {
                 app.log(&format!("inicialização definiu atraso +{secs}s em {}", it.name));
                 app.select_boot(i);
-            } else {
+                ui.s.needs_redraw = true;
+            } else if needs_admin(it.source) && !app.elevated {
                 app.toast.info("Precisa do Prisma como administrador");
+            } else {
+                app.toast.info("Não foi possível aplicar a alteração");
             }
         }
     }
@@ -827,8 +836,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             app.boot_items.remove(i);
             app.boot_sel = None;
             app.boot_sig = None;
-        } else {
+            ui.s.needs_redraw = true;
+            return;
+        } else if needs_admin(it.source) && !app.elevated {
             app.toast.info("Precisa do Prisma como administrador");
+        } else {
+            app.toast.info("Não foi possível aplicar a alteração");
         }
     }
 
@@ -843,13 +856,16 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             app.boot_items.remove(i);
             app.boot_sel = None;
             app.boot_sig = None;
-        } else {
+            ui.s.needs_redraw = true;
+        } else if needs_admin(it.source) && !app.elevated {
             app.toast.info("Precisa do Prisma como administrador");
+        } else {
+            app.toast.info("Não foi possível aplicar a alteração");
         }
     }
 }
 
-fn toggle_boot_item(app: &mut App, i: usize) {
+fn toggle_boot_item(ui: &mut Ui, app: &mut App, i: usize) {
     let Some(it) = app.boot_items.get(i).cloned() else { return };
     if !autostart::supports_toggle(it.source) {
         return;
@@ -862,9 +878,12 @@ fn toggle_boot_item(app: &mut App, i: usize) {
         } else {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
         };
+        ui.s.needs_redraw = true;
         app.log(&format!("inicialização {} {}", if want { "ativou" } else { "desativou" }, it.name));
-    } else {
+    } else if needs_admin(it.source) && !app.elevated {
         app.toast.info("Precisa do Prisma como administrador");
+    } else {
+        app.toast.info("Não foi possível aplicar a alteração");
     }
 }
 
