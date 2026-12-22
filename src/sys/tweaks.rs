@@ -3,21 +3,33 @@
 //! e só desfazer se ninguém mexeu depois. Nunca toca em atualização, antivírus, UAC,
 //! Integridade da Memória ou plataforma de virtualização.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use windows::core::*;
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ, KEY_WOW64_64KEY, REG_SZ,
+};
 use windows::Win32::System::Services::*;
 
 use super::reg::{self, Hive};
 
 const CDM: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
 const ADV: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+const APPX_USER_KEY: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+const APPX_ALL_USERS_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Applications";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     /// Valor DWORD no registro.
     Dw(Hive, &'static str, &'static str, u32),
+    /// Valor texto (`REG_SZ`, UTF-16) no registro.
+    Sz(Hive, &'static str, &'static str, &'static str),
+    /// Chave CLSID em HKCU com subchave `InprocServer32` e valor padrão `""`.
+    ClsidEmpty(&'static str),
     /// Tipo de início de serviço: 3 manual, 4 desativado.
     Svc(&'static str, u32),
     /// Pacote Appx, para este usuário e para contas novas.
@@ -239,6 +251,64 @@ pub const CATALOG: &[Tweak] = &[
         class: R3, base: "", opt: "JDP", subjective: true,
         acts: &[App("Microsoft.Copilot")],
     },
+    Tweak {
+        id: "recall",
+        title: "Bloquear Windows Recall e análise de tela por IA",
+        note: "Desliga snapshots do Recall e análise de tela por política em HKLM e HKCU.",
+        class: R1, base: "P", opt: "JD", subjective: false,
+        acts: &[
+            Dw(M, "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI", "DisableAIDataAnalysis", 1),
+            Dw(M, "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI", "AllowRecallEnablement", 0),
+            Dw(U, "Software\\Policies\\Microsoft\\Windows\\WindowsAI", "DisableAIDataAnalysis", 1),
+            Dw(U, "Software\\Policies\\Microsoft\\Windows\\WindowsAI", "AllowRecallEnablement", 0),
+        ],
+    },
+    Tweak {
+        id: "copilot_off",
+        title: "Desativar integração do Copilot na barra e no sistema",
+        note: "Política oficial que oculta e bloqueia o Copilot integrado no Windows.",
+        class: R1, base: "P", opt: "JD", subjective: true,
+        acts: &[
+            Dw(M, "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot", "TurnOffWindowsCopilot", 1),
+            Dw(U, "Software\\Policies\\Microsoft\\Windows\\WindowsCopilot", "TurnOffWindowsCopilot", 1),
+        ],
+    },
+    Tweak {
+        id: "bing_start",
+        title: "Menu Iniciar sem busca web do Bing",
+        note: "Desliga sugestões da internet na caixa de pesquisa do Menu Iniciar.",
+        class: R1, base: "P", opt: "JD", subjective: true,
+        acts: &[Dw(U, "Software\\Policies\\Microsoft\\Windows\\Explorer", "DisableSearchBoxSuggestions", 1)],
+    },
+    Tweak {
+        id: "classic_ctx",
+        title: "Menu de botão direito clássico completo",
+        note: "Restaura o menu clássico do Windows 10. Reiniciar o Explorer ou encerrar a sessão aplica na hora.",
+        class: R1, base: "", opt: "JDP", subjective: true,
+        acts: &[ClsidEmpty("{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}")],
+    },
+    Tweak {
+        id: "lock_ads",
+        title: "Tela de bloqueio e Configurações sem dicas e anúncios",
+        note: "Remove dicas promocionais na tela de bloqueio e sugestões nas Configurações.",
+        class: R1, base: "JDP", opt: "", subjective: false,
+        acts: &[
+            Dw(U, CDM, "RotatingLockScreenOverlayEnabled", 0),
+            Dw(U, CDM, "SubscribedContent-338387Enabled", 0),
+            Dw(U, CDM, "SubscribedContent-310093Enabled", 0),
+        ],
+    },
+    Tweak {
+        id: "mouse_1to1",
+        title: "Mouse 1:1 sem aceleração do ponteiro (Enhance Pointer Precision)",
+        note: "Desativa a curva de aceleração do Windows. Pede reiniciar a sessão para aplicar.",
+        class: R2, base: "", opt: "J", subjective: true,
+        acts: &[
+            Sz(U, "Control Panel\\Mouse", "MouseSpeed", "0"),
+            Sz(U, "Control Panel\\Mouse", "MouseThreshold1", "0"),
+            Sz(U, "Control Panel\\Mouse", "MouseThreshold2", "0"),
+        ],
+    },
 ];
 
 /// Pacotes que o Prisma recusa remover, seja qual for o pedido.
@@ -312,6 +382,7 @@ pub fn load_journal() -> Vec<Entry> {
         .collect()
 }
 
+#[cfg(not(test))]
 fn save_journal(list: &[Entry]) {
     let mut s = String::new();
     for e in list {
@@ -323,12 +394,53 @@ fn save_journal(list: &[Entry]) {
     }
 }
 
+#[cfg(test)]
+fn save_journal(_list: &[Entry]) {}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|v| format!("{v:02x}")).collect()
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect()
+    s.as_bytes()
+        .chunks_exact(2)
+        .filter_map(|c| std::str::from_utf8(c).ok().and_then(|x| u8::from_str_radix(x, 16).ok()))
+        .collect()
+}
+
+fn utf16_sz_bytes(s: &str) -> Vec<u8> {
+    s.encode_utf16().chain(std::iter::once(0u16)).flat_map(|u| u.to_le_bytes()).collect()
+}
+
+fn decode_utf16_sz(b: &[u8]) -> String {
+    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let end = w.iter().position(|c| *c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..end])
+}
+
+fn valid_clsid(clsid: &str) -> bool {
+    clsid.len() >= 3
+        && clsid.starts_with('{')
+        && clsid.ends_with('}')
+        && clsid[1..clsid.len() - 1].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn clsid_key(clsid: &str) -> String {
+    format!("Software\\Classes\\CLSID\\{clsid}")
+}
+
+fn clsid_inproc_key(clsid: &str) -> String {
+    format!("Software\\Classes\\CLSID\\{clsid}\\InprocServer32")
+}
+
+fn clsid_state(clsid: &str) -> String {
+    if !reg::exists(Hive::User, &clsid_key(clsid)) {
+        return "-".to_string();
+    }
+    match reg::read(Hive::User, &clsid_inproc_key(clsid), "") {
+        Some((t, b)) if t == REG_SZ.0 && decode_utf16_sz(&b).is_empty() => "empty".to_string(),
+        _ => "present".to_string(),
+    }
 }
 
 fn reg_state(h: Hive, key: &str, name: &str) -> String {
@@ -349,6 +461,36 @@ fn svc_state(name: &str) -> String {
             format!("{v}:{d}")
         }
         None => "-".to_string(),
+    }
+}
+
+/// Insere ou atualiza a entrada do diário por `(tweak, target)`: herda o `before` original mais
+/// antigo já gravado para esse `target` (mesmo entre ajustes que compartilham a mesma chave, como
+/// `ai` e `recall`) e deduplica apenas entradas repetidas do mesmo `(tweak, target)`.
+fn upsert_journal(journal: &mut Vec<Entry>, tweak: &str, target: String, before: String, after: String) {
+    let baseline = journal
+        .iter()
+        .find(|e| e.target.eq_ignore_ascii_case(&target))
+        .map(|e| e.before.clone())
+        .unwrap_or(before);
+    let mut updated = false;
+    journal.retain_mut(|e| {
+        if e.tweak == tweak && e.target.eq_ignore_ascii_case(&target) {
+            if !updated {
+                e.target = target.clone();
+                e.before = baseline.clone();
+                e.after = after.clone();
+                updated = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+    if !updated {
+        journal.push(Entry { tweak: tweak.into(), target, before: baseline, after });
     }
 }
 
@@ -392,21 +534,125 @@ fn powershell(cmd: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&o.stdout).to_string())
 }
 
-/// Nomes dos pacotes instalados para este usuário.
-pub fn installed_apps() -> Vec<String> {
-    powershell("(Get-AppxPackage).Name").unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+/// Extrai o nome lógico do pacote a partir de um PackageFullName do registro
+/// (ex.: `Microsoft.BingNews_4.54.22741.0_x64__8wekyb3d8bbwe` -> `Microsoft.BingNews`).
+fn parse_appx_package_name(full_name: &str) -> Option<&str> {
+    let (name, rest) = full_name.split_once('_')?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
+        return None;
+    }
+    let (ver, tail) = rest.split_once('_')?;
+    if ver.is_empty()
+        || tail.is_empty()
+        || !ver.as_bytes()[0].is_ascii_digit()
+        || !ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    Some(name)
 }
 
-fn remove_app(name: &str) -> bool {
-    if !may_remove(name) || name.contains(['\'', '"', ';', ' ']) {
-        return false;
+/// Enumera nomes de pacotes Appx direto no registro (< 1 ms, sem abrir PowerShell).
+fn enum_appx_registry(root: HKEY, subkey: &str, wow64: bool) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let k = super::wide(subkey);
+    let access = if wow64 { KEY_READ | KEY_WOW64_64KEY } else { KEY_READ };
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(k.as_ptr()), None, access, &mut hkey) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut idx = 0u32;
+        let mut buf = [0u16; 260];
+        loop {
+            let mut len = buf.len() as u32;
+            let r = RegEnumKeyExW(hkey, idx, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None);
+            if r == ERROR_MORE_DATA {
+                idx += 1;
+                continue;
+            }
+            if r != ERROR_SUCCESS {
+                break;
+            }
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            if let Some(name) = parse_appx_package_name(&full) {
+                if seen.insert(name.to_ascii_lowercase()) {
+                    out.push(name.to_string());
+                }
+            }
+            idx += 1;
+        }
+        let _ = RegCloseKey(hkey);
     }
+    Some(out)
+}
+
+/// Consulta nativa e instantânea (< 1 ms) dos pacotes Appx instalados para este usuário.
+/// Devolve `None` se a chave do registro não estiver disponível ou vier vazia.
+pub fn installed_apps_native() -> Option<Vec<String>> {
+    enum_appx_registry(HKEY_CURRENT_USER, APPX_USER_KEY, false).filter(|v| !v.is_empty())
+}
+
+/// Nomes dos pacotes instalados para este usuário.
+pub fn installed_apps() -> Vec<String> {
+    if let Some(list) = installed_apps_native() {
+        return list;
+    }
+    let mut seen = HashSet::new();
+    powershell("(Get-AppxPackage).Name")
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && seen.insert(l.to_ascii_lowercase()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn valid_app_name(name: &str) -> bool {
+    !name.is_empty()
+        && may_remove(name)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Remove todos os pacotes Appx válidos de um ajuste numa única sessão PowerShell.
+fn remove_apps_batch(names: &[&str]) -> HashMap<String, bool> {
+    let mut results = HashMap::new();
+    let mut valid: Vec<&str> = Vec::new();
+    for &n in names {
+        let key = n.to_ascii_lowercase();
+        if !valid_app_name(n) {
+            results.insert(key, false);
+        } else if !results.contains_key(&key) {
+            results.insert(key, false);
+            valid.push(n);
+        }
+    }
+    if valid.is_empty() {
+        return results;
+    }
+    let list_ps: String = valid.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(",");
     let cmd = format!(
-        "Get-AppxPackage -Name '{name}' | Remove-AppxPackage -ErrorAction SilentlyContinue; \
-         Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq '{name}' | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null; \
-         if (Get-AppxPackage -Name '{name}') {{ 'ficou' }} else {{ 'saiu' }}"
+        "$ErrorActionPreference='SilentlyContinue'; \
+         $names=@({list_ps}); \
+         $prov=@(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue); \
+         foreach ($n in $names) {{ \
+           Get-AppxPackage -Name $n | Remove-AppxPackage -ErrorAction SilentlyContinue; \
+           $prov | Where-Object {{ $_.DisplayName -eq $n }} | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null; \
+           if (Get-AppxPackage -Name $n) {{ Write-Output ($n + '|ficou') }} else {{ Write-Output ($n + '|saiu') }} \
+         }}"
     );
-    powershell(&cmd).is_some_and(|o| o.contains("saiu"))
+    if let Some(out) = powershell(&cmd) {
+        for line in out.lines() {
+            if let Some((pkg, st)) = line.trim().split_once('|') {
+                let k = pkg.trim().to_ascii_lowercase();
+                if results.contains_key(&k) {
+                    results.insert(k, st.trim() == "saiu");
+                }
+            }
+        }
+    }
+    results
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -424,6 +670,11 @@ pub enum Status {
 fn act_matches(a: &Act, apps: &[String]) -> bool {
     match a {
         Dw(h, k, n, v) => reg::dword(*h, k, n) == Some(*v),
+        Sz(h, k, n, v) => match reg::read(*h, k, n) {
+            Some((t, b)) if t == REG_SZ.0 => decode_utf16_sz(&b) == *v,
+            _ => false,
+        },
+        ClsidEmpty(clsid) => valid_clsid(clsid) && clsid_state(clsid) == "empty",
         Svc(n, s) => reg::dword(Hive::Machine, &svc_key(n), "Start") == Some(*s),
         App(n) => !apps.is_empty() && !apps.iter().any(|x| x.eq_ignore_ascii_case(n)),
     }
@@ -445,12 +696,19 @@ pub fn apply(t: &Tweak, journal: &mut Vec<Entry>, log: &mut dyn FnMut(String)) -
     apply_acts(t.id, t.acts, journal, log)
 }
 
-/// Valor do registro como aparece no passo a passo.
+/// Valor do registro como aparece no passo a passo e no Diário.
 fn show_reg(s: &str) -> String {
+    if s == "-" {
+        return "não existia".to_string();
+    }
     match s.split_once(':') {
         Some(("4", b)) => {
             let v = unhex(b);
             v.get(..4).map_or(s.to_string(), |d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]).to_string())
+        }
+        Some(("1" | "2", b)) => {
+            let txt = decode_utf16_sz(&unhex(b));
+            format!("\"{txt}\"")
         }
         Some((_, _)) => "outro valor".to_string(),
         None => "não existia".to_string(),
@@ -458,6 +716,9 @@ fn show_reg(s: &str) -> String {
 }
 
 fn show_svc(s: &str) -> String {
+    if s == "-" {
+        return "não existia".to_string();
+    }
     let (start, delayed) = s.split_once(':').unwrap_or((s, "0"));
     match (start, delayed) {
         ("2", "1") => "Automático com atraso".to_string(),
@@ -468,8 +729,115 @@ fn show_svc(s: &str) -> String {
     }
 }
 
+/// Alvo legível para exibição na aba Diário.
+pub fn format_entry_target(target: &str) -> String {
+    let p: Vec<&str> = target.splitn(4, '|').collect();
+    match p[0] {
+        "reg" if p.len() == 4 => {
+            if p[3].is_empty() {
+                format!("{}\\{}\\(Padrão)", p[1], p[2])
+            } else {
+                format!("{}\\{}\\{}", p[1], p[2], p[3])
+            }
+        }
+        "clsid" if p.len() == 2 => format!("HKCU\\Software\\Classes\\CLSID\\{}\\InprocServer32", p[1]),
+        "svc" if p.len() == 2 => format!("Serviço {}", p[1]),
+        "app" if p.len() == 2 => format!("App {}", p[1]),
+        _ => target.to_string(),
+    }
+}
+
+/// Valor legível (`antes` ou `depois`) para exibição na aba Diário.
+pub fn format_entry_val(target: &str, raw: &str) -> String {
+    if target.starts_with("reg|") {
+        show_reg(raw)
+    } else if target.starts_with("svc|") {
+        show_svc(raw)
+    } else if target.starts_with("clsid|") {
+        match raw {
+            "-" => "não existia".to_string(),
+            "empty" => "menu clássico (\"\")".to_string(),
+            "present" => "já existia".to_string(),
+            other => other.to_string(),
+        }
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Resumo compacto das ações de um ajuste (ex.: `3 chaves · HKLM/HKCU`, `1 serviço`, `8 apps`).
+pub fn act_summary(acts: &[Act]) -> String {
+    let (mut reg_n, mut clsid_n, mut svc_n, mut app_n) = (0usize, 0usize, 0usize, 0usize);
+    let (mut has_m, mut has_u) = (false, false);
+    for a in acts {
+        match a {
+            Dw(h, _, _, _) | Sz(h, _, _, _) => {
+                reg_n += 1;
+                match h {
+                    Hive::Machine => has_m = true,
+                    Hive::User => has_u = true,
+                }
+            }
+            ClsidEmpty(_) => {
+                clsid_n += 1;
+                has_u = true;
+            }
+            Svc(_, _) => svc_n += 1,
+            App(_) => app_n += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    let total_reg = reg_n + clsid_n;
+    if total_reg > 0 {
+        let hive = match (has_m, has_u) {
+            (true, true) => "HKLM/HKCU",
+            (true, false) => "HKLM",
+            (false, true) => "HKCU",
+            (false, false) => "",
+        };
+        let noun = if reg_n == 0 && clsid_n > 0 {
+            if clsid_n == 1 { "CLSID" } else { "CLSIDs" }
+        } else if total_reg == 1 {
+            "chave"
+        } else {
+            "chaves"
+        };
+        parts.push(if hive.is_empty() { format!("{total_reg} {noun}") } else { format!("{total_reg} {noun} · {hive}") });
+    }
+    if svc_n > 0 {
+        parts.push(format!("{svc_n} {}", if svc_n == 1 { "serviço" } else { "serviços" }));
+    }
+    if app_n > 0 {
+        parts.push(format!("{app_n} {}", if app_n == 1 { "app" } else { "apps" }));
+    }
+    parts.join(" + ")
+}
+
+/// Dica detalhada com todos os caminhos exatos que um ajuste altera.
+pub fn acts_tooltip(acts: &[Act]) -> String {
+    acts.iter()
+        .map(|a| match a {
+            Dw(h, k, n, v) => format!("{}\\{k}\\{n} = {v}", h.tag()),
+            Sz(h, k, n, v) => format!("{}\\{k}\\{n} = \"{v}\"", h.tag()),
+            ClsidEmpty(c) => format!("HKCU\\Software\\Classes\\CLSID\\{c}\\InprocServer32 = \"\""),
+            Svc(n, s) => format!("Serviço {n} → {}", show_svc(&s.to_string())),
+            App(n) => format!("App Appx: {n}"),
+        })
+        .collect::<Vec<_>>()
+        .join("  •  ")
+}
+
 pub fn apply_acts(id: &str, acts: &[Act], journal: &mut Vec<Entry>, log: &mut dyn FnMut(String)) -> usize {
     let mut failed = 0;
+    let app_batch: Vec<&str> = acts
+        .iter()
+        .filter_map(|a| match a {
+            App(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    let mut app_results: Option<HashMap<String, bool>> = None;
+
     for a in acts {
         match a {
             Dw(h, k, n, v) => {
@@ -478,10 +846,45 @@ pub fn apply_acts(id: &str, acts: &[Act], journal: &mut Vec<Entry>, log: &mut dy
                 let before = reg_state(*h, k, n);
                 if reg::write_dword(*h, k, n, *v) {
                     log(format!("  ✓ Registro {name}: {} → {v}", show_reg(&before)));
-                    journal.push(Entry { tweak: id.into(), target, before, after: reg_state(*h, k, n) });
+                    upsert_journal(journal, id, target, before, reg_state(*h, k, n));
                     save_journal(journal);
                 } else {
                     log(format!("  ✗ Registro {name}: o Windows recusou a escrita"));
+                    failed += 1;
+                }
+            }
+            Sz(h, k, n, v) => {
+                let target = format!("reg|{}|{k}|{n}", h.tag());
+                let name = format!("{}\\{k}\\{n}", h.tag());
+                let before = reg_state(*h, k, n);
+                if reg::write(*h, k, n, REG_SZ.0, &utf16_sz_bytes(v)) {
+                    log(format!("  ✓ Registro {name}: {} → \"{v}\"", show_reg(&before)));
+                    upsert_journal(journal, id, target, before, reg_state(*h, k, n));
+                    save_journal(journal);
+                } else {
+                    log(format!("  ✗ Registro {name}: o Windows recusou a escrita"));
+                    failed += 1;
+                }
+            }
+            ClsidEmpty(clsid) => {
+                if !valid_clsid(clsid) {
+                    log(format!("  ✗ CLSID {clsid}: identificador inválido"));
+                    failed += 1;
+                    continue;
+                }
+                let target = format!("clsid|{clsid}");
+                let before = if reg::exists(Hive::User, &clsid_key(clsid)) {
+                    "present".to_string()
+                } else {
+                    "-".to_string()
+                };
+                if reg::write(Hive::User, &clsid_inproc_key(clsid), "", REG_SZ.0, &utf16_sz_bytes("")) {
+                    let after = clsid_state(clsid);
+                    log(format!("  ✓ CLSID {clsid}: {} → menu clássico (\"\")", format_entry_val(&target, &before)));
+                    upsert_journal(journal, id, target, before, after);
+                    save_journal(journal);
+                } else {
+                    log(format!("  ✗ CLSID {clsid}: o Windows recusou a escrita"));
                     failed += 1;
                 }
             }
@@ -494,7 +897,7 @@ pub fn apply_acts(id: &str, acts: &[Act], journal: &mut Vec<Entry>, log: &mut dy
                 if set_service(n, *s, false) {
                     let after = svc_state(n);
                     log(format!("  ✓ Serviço {n}: início {} → {}", show_svc(&before), show_svc(&after)));
-                    journal.push(Entry { tweak: id.into(), target: format!("svc|{n}"), before, after });
+                    upsert_journal(journal, id, format!("svc|{n}"), before, after);
                     save_journal(journal);
                 } else {
                     log(format!("  ✗ Serviço {n}: o Windows recusou a mudança"));
@@ -502,10 +905,21 @@ pub fn apply_acts(id: &str, acts: &[Act], journal: &mut Vec<Entry>, log: &mut dy
                 }
             }
             App(n) => {
-                log(format!("  Removendo o app {n}…"));
-                if remove_app(n) {
+                if app_results.is_none() {
+                    if app_batch.len() > 1 {
+                        log(format!("  Removendo {} apps em lote…", app_batch.len()));
+                    } else {
+                        log(format!("  Removendo o app {n}…"));
+                    }
+                    app_results = Some(remove_apps_batch(&app_batch));
+                }
+                let removed = app_results
+                    .as_ref()
+                    .and_then(|m| m.get(&n.to_ascii_lowercase()).copied())
+                    .unwrap_or(false);
+                if removed {
                     log(format!("  ✓ App {n}: removido"));
-                    journal.push(Entry { tweak: id.into(), target: format!("app|{n}"), before: "instalado".into(), after: "removido".into() });
+                    upsert_journal(journal, id, format!("app|{n}"), "instalado".into(), "removido".into());
                     save_journal(journal);
                 } else {
                     log(format!("  ✗ App {n}: continua instalado"));
@@ -530,10 +944,28 @@ pub struct UndoReport {
 /// Desfaz um ajuste, ou todos com `id` vazio, do mais novo para o mais velho.
 pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
     let mut rep = UndoReport::default();
+    let remaining_targets: HashSet<String> = if id.is_empty() {
+        HashSet::new()
+    } else {
+        journal
+            .iter()
+            .filter(|e| e.tweak != id)
+            .map(|e| e.target.to_ascii_lowercase())
+            .collect()
+    };
+    let mut already_reverted: HashSet<String> = HashSet::new();
     let mut keep = Vec::new();
     for e in journal.drain(..).rev() {
         if !id.is_empty() && e.tweak != id {
             keep.push(e);
+            continue;
+        }
+        let target_low = e.target.to_ascii_lowercase();
+        if remaining_targets.contains(&target_low) {
+            rep.lines.push(format!("  • {}: mantido em uso por outro ajuste", format_entry_target(&e.target)));
+            continue;
+        }
+        if already_reverted.contains(&target_low) {
             continue;
         }
         let p: Vec<&str> = e.target.splitn(4, '|').collect();
@@ -559,9 +991,37 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
                         format!("  ✓ Registro {name}: voltou para {}", show_reg(&e.before))
                     });
                     rep.restored += 1;
+                    already_reverted.insert(target_low);
                 } else {
                     rep.lines.push(format!("  ✗ Registro {name}: não consegui restaurar"));
                     keep.push(e);
+                }
+            }
+            "clsid" if p.len() == 2 => {
+                let clsid = p[1];
+                let name = clsid_key(clsid);
+                if !valid_clsid(clsid) {
+                    rep.lines.push(format!("  ✗ CLSID {clsid}: identificador inválido, ficou como está"));
+                    rep.skipped.push(name);
+                    continue;
+                }
+                if clsid_state(clsid) != e.after {
+                    rep.lines.push(format!("  ✗ CLSID {clsid}: mudou depois do Prisma, ficou como está"));
+                    rep.skipped.push(name);
+                    continue;
+                }
+                if e.before == "-" {
+                    if reg::delete_tree(Hive::User, &name) {
+                        rep.lines.push(format!("  ✓ CLSID {clsid}: chave removida, como era antes"));
+                        rep.restored += 1;
+                        already_reverted.insert(target_low);
+                    } else {
+                        rep.lines.push(format!("  ✗ CLSID {clsid}: não consegui remover a chave"));
+                        keep.push(e);
+                    }
+                } else {
+                    rep.lines.push(format!("  ✗ CLSID {clsid}: já existia antes do Prisma, ficou como está"));
+                    rep.skipped.push(name);
                 }
             }
             "svc" if p.len() == 2 => {
@@ -574,6 +1034,7 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
                 if set_service(p[1], s.parse().unwrap_or(3), d == "1") {
                     rep.lines.push(format!("  ✓ Serviço {}: início voltou para {}", p[1], show_svc(&e.before)));
                     rep.restored += 1;
+                    already_reverted.insert(target_low);
                 } else {
                     rep.lines.push(format!("  ✗ Serviço {}: não consegui restaurar", p[1]));
                     keep.push(e);
@@ -582,6 +1043,7 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
             "app" if p.len() == 2 => {
                 rep.lines.push(format!("  App {}: volta pela Loja, não por aqui", p[1]));
                 rep.apps.push(p[1].to_string());
+                already_reverted.insert(target_low);
             }
             _ => {}
         }
@@ -590,6 +1052,143 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
     *journal = keep;
     save_journal(journal);
     rep
+}
+
+fn escape_reg_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_reg_hex_bytes(b: &[u8]) -> String {
+    b.iter().map(|v| format!("{v:02x}")).collect::<Vec<_>>().join(",")
+}
+
+/// Gera o conteúdo `.reg` (Windows Registry Editor Version 5.00) para restaurar todos os valores
+/// originais gravados no diário.
+pub fn format_backup_reg(journal: &[Entry]) -> String {
+    let mut sections: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut delete_keys: Vec<String> = Vec::new();
+    let mut comments: Vec<String> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+
+    for e in journal {
+        if !seen_targets.insert(e.target.to_ascii_lowercase()) {
+            continue;
+        }
+        let p: Vec<&str> = e.target.splitn(4, '|').collect();
+        match p[0] {
+            "reg" if p.len() == 4 => {
+                let root = match p[1] {
+                    "HKLM" => "HKEY_LOCAL_MACHINE",
+                    _ => "HKEY_CURRENT_USER",
+                };
+                let full_key = format!("{root}\\{}", p[2]);
+                let val_name = if p[3].is_empty() {
+                    "@".to_string()
+                } else {
+                    format!("\"{}\"", escape_reg_str(p[3]))
+                };
+                let line = if e.before == "-" {
+                    format!("{val_name}=-")
+                } else if let Some((ty_s, hex_b)) = e.before.split_once(':') {
+                    let ty: u32 = ty_s.parse().unwrap_or(4);
+                    let bytes = unhex(hex_b);
+                    match ty {
+                        4 if bytes.len() >= 4 => {
+                            let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            format!("{val_name}=dword:{v:08x}")
+                        }
+                        1 => {
+                            let txt = decode_utf16_sz(&bytes);
+                            if !txt.contains(['\r', '\n']) {
+                                format!("{val_name}=\"{}\"", escape_reg_str(&txt))
+                            } else {
+                                format!("{val_name}=hex(1):{}", format_reg_hex_bytes(&bytes))
+                            }
+                        }
+                        3 => format!("{val_name}=hex:{}", format_reg_hex_bytes(&bytes)),
+                        other => format!("{val_name}=hex({other:x}):{}", format_reg_hex_bytes(&bytes)),
+                    }
+                } else {
+                    continue;
+                };
+                sections.entry(full_key).or_default().push(line);
+            }
+            "clsid" if p.len() == 2 => {
+                if e.before == "-" && valid_clsid(p[1]) {
+                    let del = format!("[-HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{}]", p[1]);
+                    if !delete_keys.contains(&del) {
+                        delete_keys.push(del);
+                    }
+                } else {
+                    comments.push(format!("; CLSID {} já existia antes do Prisma (preservado)", p[1]));
+                }
+            }
+            "svc" if p.len() == 2 => {
+                if let Some((s, d)) = e.before.split_once(':') {
+                    if let Ok(sv) = s.parse::<u32>() {
+                        let full_key = format!("HKEY_LOCAL_MACHINE\\{}", svc_key(p[1]));
+                        let list = sections.entry(full_key).or_default();
+                        list.push(format!("\"Start\"=dword:{sv:08x}"));
+                        if sv == 2 {
+                            let dv: u32 = if d == "1" { 1 } else { 0 };
+                            list.push(format!("\"DelayedAutostart\"=dword:{dv:08x}"));
+                        }
+                    }
+                }
+            }
+            "app" if p.len() == 2 => {
+                comments.push(format!("; App Appx removido (reinstale pela Microsoft Store): {}", p[1]));
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = String::from("Windows Registry Editor Version 5.00\r\n\r\n; Prisma - Backup dos valores originais antes dos ajustes\r\n\r\n");
+    for (key, lines) in sections {
+        out.push_str(&format!("[{key}]\r\n"));
+        for l in lines {
+            out.push_str(&l);
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+    }
+    for dk in delete_keys {
+        out.push_str(&dk);
+        out.push_str("\r\n\r\n");
+    }
+    for c in comments {
+        out.push_str(&c);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Codifica o texto em UTF-16LE com BOM (`\u{FEFF}`) exigido pelo Editor de Registro do Windows.
+pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for u in text.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+/// Exporta o backup `.reg` dos valores originais para `<data_dir>/backups/ajustes_originais.reg`.
+pub fn export_backup_reg(journal: &[Entry]) -> std::io::Result<PathBuf> {
+    let dir = crate::config::data_dir().join("backups");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("ajustes_originais.reg");
+    let bytes = encode_utf16le_bom(&format_backup_reg(journal));
+    crate::config::write_safe(&path, &bytes)?;
+    Ok(path)
 }
 
 #[derive(Default, Clone)]
@@ -607,13 +1206,34 @@ pub struct Run {
 pub type Shared = Arc<Mutex<Run>>;
 
 fn say(s: &Shared, line: String) {
-    s.lock().unwrap().lines.push(line);
+    s.lock().unwrap_or_else(|e| e.into_inner()).lines.push(line);
+}
+
+fn has_windows_store() -> bool {
+    if let Some(user_apps) = enum_appx_registry(HKEY_CURRENT_USER, APPX_USER_KEY, false) {
+        if user_apps.iter().any(|n| n.eq_ignore_ascii_case("Microsoft.WindowsStore")) {
+            return true;
+        }
+        if let Some(all_apps) = enum_appx_registry(HKEY_LOCAL_MACHINE, APPX_ALL_USERS_KEY, true) {
+            if all_apps.iter().any(|n| n.eq_ignore_ascii_case("Microsoft.WindowsStore")) {
+                return true;
+            }
+        }
+        if !user_apps.is_empty() {
+            return false;
+        }
+    } else if let Some(all_apps) = enum_appx_registry(HKEY_LOCAL_MACHINE, APPX_ALL_USERS_KEY, true) {
+        if all_apps.iter().any(|n| n.eq_ignore_ascii_case("Microsoft.WindowsStore")) {
+            return true;
+        }
+    }
+    powershell("(Get-AppxPackage -Name Microsoft.WindowsStore).Name").is_some_and(|o| o.contains("WindowsStore"))
 }
 
 /// Confere que o essencial segue de pé depois de aplicar.
 fn verify() -> Vec<(bool, String)> {
     let start = |n: &str| reg::dword(Hive::Machine, &svc_key(n), "Start").unwrap_or(0);
-    let store = powershell("(Get-AppxPackage -Name Microsoft.WindowsStore).Name").is_some_and(|o| o.contains("WindowsStore"));
+    let store = has_windows_store();
     vec![
         (start("wuauserv") != 4, "Windows Update não está desativado".to_string()),
         (start("BITS") != 4, "Transferência em segundo plano não está desativada".to_string()),
@@ -625,38 +1245,327 @@ fn verify() -> Vec<(bool, String)> {
 use super::tools::clock;
 
 pub fn start(ids: Vec<&'static str>, restore: bool, shared: Shared) {
-    *shared.lock().unwrap() = Run { running: true, total: ids.len(), ..Default::default() };
-    let _ = std::thread::Builder::new().name("ajustes".into()).spawn(move || {
+    *shared.lock().unwrap_or_else(|e| e.into_inner()) = Run { running: true, total: ids.len(), ..Default::default() };
+    let worker_shared = shared.clone();
+    let spawn = std::thread::Builder::new().name("ajustes".into()).spawn(move || {
         let begin = std::time::Instant::now();
         if restore {
-            say(&shared, format!("▸ {}  Ponto de restauração", clock()));
+            say(&worker_shared, format!("▸ {}  Ponto de restauração", clock()));
             let ok = super::uninstall::restore_point("Prisma: antes de ajustar o Windows");
-            shared.lock().unwrap().restore = Some(ok);
-            say(&shared, if ok { "  ✓ Criado".to_string() } else { "  ✗ O Windows recusou".to_string() });
+            worker_shared.lock().unwrap_or_else(|e| e.into_inner()).restore = Some(ok);
+            say(&worker_shared, if ok { "  ✓ Criado".to_string() } else { "  ✗ O Windows recusou".to_string() });
         }
         let mut j = load_journal();
         for id in ids {
             let Some(t) = CATALOG.iter().find(|t| t.id == id) else { continue };
-            shared.lock().unwrap().current = t.title.to_string();
-            say(&shared, format!("▸ {}  {}", clock(), t.title));
-            let log = shared.clone();
+            worker_shared.lock().unwrap_or_else(|e| e.into_inner()).current = t.title.to_string();
+            say(&worker_shared, format!("▸ {}  {}", clock(), t.title));
+            let log = worker_shared.clone();
             let bad = apply(t, &mut j, &mut |l| say(&log, l));
-            let mut s = shared.lock().unwrap();
+            let mut s = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
             s.done += 1;
             if bad > 0 {
                 s.failed.push(t.title.to_string());
             }
         }
-        say(&shared, format!("▸ {}  Conferindo o essencial", clock()));
-        shared.lock().unwrap().current = "Conferindo o essencial".to_string();
+        say(&worker_shared, format!("▸ {}  Conferindo o essencial", clock()));
+        worker_shared.lock().unwrap_or_else(|e| e.into_inner()).current = "Conferindo o essencial".to_string();
         let c = verify();
         for (ok, text) in &c {
-            say(&shared, format!("  {} {text}", if *ok { "✓" } else { "✗" }));
+            say(&worker_shared, format!("  {} {text}", if *ok { "✓" } else { "✗" }));
         }
-        say(&shared, format!("▸ {}  Fim, em {}", clock(), super::tools::elapsed(begin.elapsed())));
-        let mut s = shared.lock().unwrap();
+        say(&worker_shared, format!("▸ {}  Fim, em {}", clock(), super::tools::elapsed(begin.elapsed())));
+        let mut s = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
         s.checks = c;
         s.current.clear();
         s.running = false;
     });
+    if let Err(e) = spawn {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.running = false;
+        s.current.clear();
+        s.lines.push(format!("  ✗ Não consegui iniciar a tarefa de ajustes: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Registry::{RegCreateKeyExW, KEY_WRITE, REG_OPTION_VOLATILE};
+
+    struct RegCleanup(String);
+
+    impl Drop for RegCleanup {
+        fn drop(&mut self) {
+            let _ = reg::delete_tree(Hive::User, &self.0);
+        }
+    }
+
+    fn create_volatile_hkcu(subkey: &str) {
+        let k = super::super::wide(subkey);
+        unsafe {
+            let mut h = HKEY::default();
+            let r = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(k.as_ptr()),
+                None,
+                None,
+                REG_OPTION_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut h,
+                None,
+            );
+            assert_eq!(r, ERROR_SUCCESS, "failed creating volatile test key {subkey}");
+            let _ = RegCloseKey(h);
+        }
+    }
+
+    #[test]
+    fn catalog_invariants_and_new_entries() {
+        let mut ids = HashSet::new();
+        for t in CATALOG {
+            assert!(!t.id.is_empty(), "empty tweak id");
+            assert!(ids.insert(t.id), "duplicate tweak id: {}", t.id);
+            assert!(!t.acts.is_empty(), "tweak {} has empty acts", t.id);
+            for a in t.acts {
+                match a {
+                    App(n) => {
+                        assert!(may_remove(n), "catalog app {n} violates NEVER_REMOVE");
+                        assert!(valid_app_name(n), "catalog app {n} fails strict identifier validation");
+                    }
+                    ClsidEmpty(c) => {
+                        assert!(valid_clsid(c), "catalog clsid {c} is invalid");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for required in ["diag", "apps", "copilot", "recall", "copilot_off", "bing_start", "classic_ctx", "lock_ads", "mouse_1to1"] {
+            assert!(ids.contains(required), "missing required tweak id: {required}");
+        }
+    }
+
+    #[test]
+    fn parse_appx_package_name_valid_and_malformed() {
+        assert_eq!(
+            parse_appx_package_name("Microsoft.BingNews_4.54.0_x64__8wekyb3d8bbwe"),
+            Some("Microsoft.BingNews")
+        );
+        assert_eq!(
+            parse_appx_package_name("Microsoft.BingNews_4.54.22741.0_x64__8wekyb3d8bbwe"),
+            Some("Microsoft.BingNews")
+        );
+        assert_eq!(
+            parse_appx_package_name("Clipchamp.Clipchamp_3.1.10.0_neutral__yxz26nhyzhsrt"),
+            Some("Clipchamp.Clipchamp")
+        );
+        assert_eq!(parse_appx_package_name(""), None);
+        assert_eq!(parse_appx_package_name("Microsoft.BingNews"), None);
+        assert_eq!(parse_appx_package_name("_4.54.0_x64__8wekyb3d8bbwe"), None);
+        assert_eq!(parse_appx_package_name("Bad Name_4.54.0_x64__8wekyb3d8bbwe"), None);
+        assert_eq!(parse_appx_package_name("Microsoft.Foo_"), None);
+        assert_eq!(parse_appx_package_name("Microsoft.Foo_notver_x64__abc"), None);
+        assert_eq!(parse_appx_package_name("Microsoft.Foo_4.54.0"), None);
+    }
+
+    #[test]
+    fn valid_app_name_blocks_injection_and_protected() {
+        assert!(valid_app_name("Microsoft.BingNews"));
+        assert!(valid_app_name("Clipchamp.Clipchamp"));
+        assert!(!valid_app_name("Microsoft.WindowsStore"));
+        assert!(!valid_app_name("Microsoft.Paint"));
+        assert!(!valid_app_name(""));
+        assert!(!valid_app_name("Foo'; calc.exe"));
+        assert!(!valid_app_name("Foo Bar"));
+    }
+
+    #[test]
+    fn journal_dedup_preserves_original_baseline_after_drift() {
+        let key_str = format!("Software\\PrismaTesteLote6_{}", std::process::id());
+        let _guard = RegCleanup(key_str.clone());
+        let _ = reg::delete_tree(Hive::User, &key_str);
+        create_volatile_hkcu(&key_str);
+
+        let key_static: &'static str = Box::leak(key_str.into_boxed_str());
+        assert!(reg::write_dword(Hive::User, key_static, "Existia", 7));
+
+        let acts = [Dw(Hive::User, key_static, "Existia", 1)];
+        let mut journal = Vec::new();
+        let mut logs = Vec::new();
+
+        // 1. Initial apply: 7 -> 1
+        assert_eq!(apply_acts("teste_drift", &acts, &mut journal, &mut |l| logs.push(l)), 0);
+        assert_eq!(journal.len(), 1);
+        assert_eq!(reg::dword(Hive::User, key_static, "Existia"), Some(1));
+        let orig_before = journal[0].before.clone();
+        assert_eq!(show_reg(&orig_before), "7");
+
+        // 2. External Windows Update drift: 1 -> 0
+        assert!(reg::write_dword(Hive::User, key_static, "Existia", 0));
+
+        // 3. Re-apply: 0 -> 1 must deduplicate and preserve original before = 7 (NOT 0!)
+        assert_eq!(apply_acts("teste_drift", &acts, &mut journal, &mut |l| logs.push(l)), 0);
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].before, orig_before);
+        assert_eq!(reg::dword(Hive::User, key_static, "Existia"), Some(1));
+
+        // 4. Undo must restore factory baseline 7, NOT drifted value 0
+        let rep = undo("teste_drift", &mut journal);
+        assert_eq!(rep.restored, 1);
+        assert!(rep.skipped.is_empty());
+        assert!(journal.is_empty());
+        assert_eq!(reg::dword(Hive::User, key_static, "Existia"), Some(7));
+    }
+
+    #[test]
+    fn sz_and_clsid_empty_apply_undo_roundtrip() {
+        let pid = std::process::id();
+        let sz_key = format!("Software\\PrismaTesteLote6_Sz_{pid}");
+        let _sz_guard = RegCleanup(sz_key.clone());
+        let _ = reg::delete_tree(Hive::User, &sz_key);
+        create_volatile_hkcu(&sz_key);
+
+        let sz_key_static: &'static str = Box::leak(sz_key.into_boxed_str());
+        assert!(reg::write(Hive::User, sz_key_static, "MouseSpeed", REG_SZ.0, &utf16_sz_bytes("1")));
+
+        let clsid = format!("{{f00d1337-5a1e-4b07-9c0d-{pid:012x}}}");
+        let clsid_reg_path = clsid_key(&clsid);
+        let _clsid_guard = RegCleanup(clsid_reg_path.clone());
+        let _ = reg::delete_tree(Hive::User, &clsid_reg_path);
+        let clsid_static: &'static str = Box::leak(clsid.clone().into_boxed_str());
+
+        let acts = [
+            Sz(Hive::User, sz_key_static, "MouseSpeed", "0"),
+            Sz(Hive::User, sz_key_static, "NovoTexto", "ativo"),
+            ClsidEmpty(clsid_static),
+        ];
+        let mut journal = Vec::new();
+        let mut logs = Vec::new();
+        assert_eq!(apply_acts("teste_ext", &acts, &mut journal, &mut |l| logs.push(l)), 0);
+        assert_eq!(journal.len(), 3);
+        assert!(acts.iter().all(|a| act_matches(a, &[])));
+        assert_eq!(reg::text(Hive::User, sz_key_static, "MouseSpeed").as_deref(), Some("0"));
+        assert_eq!(reg::text(Hive::User, sz_key_static, "NovoTexto").as_deref(), Some("ativo"));
+        assert_eq!(clsid_state(clsid_static), "empty");
+
+        let rep = undo("teste_ext", &mut journal);
+        assert_eq!(rep.restored, 3);
+        assert!(rep.skipped.is_empty());
+        assert!(journal.is_empty());
+        assert_eq!(reg::text(Hive::User, sz_key_static, "MouseSpeed").as_deref(), Some("1"));
+        assert_eq!(reg::read(Hive::User, sz_key_static, "NovoTexto"), None);
+        assert!(!reg::exists(Hive::User, &clsid_reg_path));
+
+        // Pre-existing CLSID must record before="present" and NEVER be deleted on undo.
+        assert!(reg::write_dword(Hive::User, &clsid_reg_path, "Sentinela", 42));
+        let clsid_only = [ClsidEmpty(clsid_static)];
+        assert_eq!(apply_acts("teste_present", &clsid_only, &mut journal, &mut |l| logs.push(l)), 0);
+        assert_eq!(journal[0].before, "present");
+        let rep2 = undo("teste_present", &mut journal);
+        assert_eq!(rep2.restored, 0);
+        assert_eq!(rep2.skipped.len(), 1);
+        assert!(reg::exists(Hive::User, &clsid_reg_path));
+        assert_eq!(reg::dword(Hive::User, &clsid_reg_path, "Sentinela"), Some(42));
+    }
+
+    #[test]
+    fn backup_reg_exporter_formatting_and_utf16le() {
+        let sz_hex = hex(&utf16_sz_bytes("C:\\Program Files\\\"Teste\""));
+        let entries = vec![
+            Entry {
+                tweak: "diag".into(),
+                target: "reg|HKCU|Software\\PrismaTeste|Existia".into(),
+                before: "4:07000000".into(),
+                after: "4:01000000".into(),
+            },
+            // Duplicate legacy/drifted entry for the same target must NOT overwrite the factory baseline 7
+            Entry {
+                tweak: "diag".into(),
+                target: "reg|HKCU|software\\prismateste|existia".into(),
+                before: "4:00000000".into(),
+                after: "4:01000000".into(),
+            },
+            Entry {
+                tweak: "diag".into(),
+                target: "reg|HKCU|Software\\PrismaTeste|Criado".into(),
+                before: "-".into(),
+                after: "4:01000000".into(),
+            },
+            Entry {
+                tweak: "mouse_1to1".into(),
+                target: "reg|HKCU|Software\\PrismaTeste|Caminho".into(),
+                before: format!("1:{sz_hex}"),
+                after: "1:30000000".into(),
+            },
+            Entry {
+                tweak: "classic_ctx".into(),
+                target: "clsid|{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}".into(),
+                before: "-".into(),
+                after: "empty".into(),
+            },
+            Entry {
+                tweak: "maps".into(),
+                target: "svc|MapsBroker".into(),
+                before: "2:1".into(),
+                after: "3:0".into(),
+            },
+        ];
+
+        let reg_txt = format_backup_reg(&entries);
+        assert!(reg_txt.starts_with("Windows Registry Editor Version 5.00\r\n"));
+        assert!(reg_txt.contains("[HKEY_CURRENT_USER\\Software\\PrismaTeste]\r\n"));
+        assert!(reg_txt.contains("\"Existia\"=dword:00000007\r\n"));
+        assert!(!reg_txt.contains("dword:00000000"));
+        assert!(reg_txt.contains("\"Criado\"=-\r\n"));
+        assert!(reg_txt.contains("\"Caminho\"=\"C:\\\\Program Files\\\\\\\"Teste\\\"\"\r\n"));
+        assert!(reg_txt.contains("[-HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}]\r\n"));
+        assert!(reg_txt.contains("[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\MapsBroker]\r\n"));
+        assert!(reg_txt.contains("\"Start\"=dword:00000002\r\n"));
+        assert!(reg_txt.contains("\"DelayedAutostart\"=dword:00000001\r\n"));
+
+        let bytes = encode_utf16le_bom(&reg_txt);
+        assert!(bytes.starts_with(&[0xFF, 0xFE]));
+        let decoded_units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16(&decoded_units).unwrap(), reg_txt);
+    }
+
+    #[test]
+    fn shared_target_ownership_between_tweaks_and_unhex_utf8_safety() {
+        // Multi-byte UTF-8 input in unhex must never panic.
+        assert!(unhex("áéíóú").is_empty());
+        assert_eq!(unhex("07000000"), vec![7, 0, 0, 0]);
+
+        let key_str = format!("Software\\PrismaTesteLote6_Shared_{}", std::process::id());
+        let _guard = RegCleanup(key_str.clone());
+        let _ = reg::delete_tree(Hive::User, &key_str);
+        create_volatile_hkcu(&key_str);
+        let key_static: &'static str = Box::leak(key_str.into_boxed_str());
+        assert!(reg::write_dword(Hive::User, key_static, "SharedVal", 9));
+
+        let acts_a = [Dw(Hive::User, key_static, "SharedVal", 1)];
+        let acts_b = [Dw(Hive::User, key_static, "SharedVal", 1)];
+        let mut journal = Vec::new();
+        let mut logs = Vec::new();
+
+        assert_eq!(apply_acts("tw_a", &acts_a, &mut journal, &mut |l| logs.push(l)), 0);
+        assert_eq!(apply_acts("tw_b", &acts_b, &mut journal, &mut |l| logs.push(l)), 0);
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal[0].before, journal[1].before);
+
+        // Undoing tw_b must NOT revert SharedVal while tw_a still owns it.
+        let rep_b = undo("tw_b", &mut journal);
+        assert_eq!(rep_b.restored, 0);
+        assert!(rep_b.skipped.is_empty());
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].tweak, "tw_a");
+        assert_eq!(reg::dword(Hive::User, key_static, "SharedVal"), Some(1));
+
+        // Undoing tw_a now restores the original factory baseline 9.
+        let rep_a = undo("tw_a", &mut journal);
+        assert_eq!(rep_a.restored, 1);
+        assert!(rep_a.skipped.is_empty());
+        assert!(journal.is_empty());
+        assert_eq!(reg::dword(Hive::User, key_static, "SharedVal"), Some(9));
+    }
 }
