@@ -134,6 +134,76 @@ pub(crate) fn push_utf16le_to_utf8(bytes: &[u8], out: &mut Vec<u8>) -> usize {
     out.len() - start
 }
 
+/// Decodifica UTF-16LE direto para um slice UTF-8 na stack sem alocar heap.
+/// Devolve `None` se a saída exceder `buf.len()`.
+pub(crate) fn decode_utf16le_utf8(bytes: &[u8], buf: &mut [u8]) -> Option<usize> {
+    let len = bytes.len() & !1;
+    let mut i = 0usize;
+    let mut w = 0usize;
+    let mut tmp = [0u8; 4];
+    while i < len {
+        let u = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        if u < 0x80 {
+            if w >= buf.len() {
+                return None;
+            }
+            buf[w] = u as u8;
+            w += 1;
+            i += 2;
+        } else if (0xD800..=0xDBFF).contains(&u) {
+            let (ch, step) = if i + 3 < len {
+                let u2 = u16::from_le_bytes([bytes[i + 2], bytes[i + 3]]);
+                if (0xDC00..=0xDFFF).contains(&u2) {
+                    let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                    (char::from_u32(cp).unwrap_or('\u{FFFD}'), 4)
+                } else {
+                    ('\u{FFFD}', 2)
+                }
+            } else {
+                ('\u{FFFD}', 2)
+            };
+            let enc = ch.encode_utf8(&mut tmp).as_bytes();
+            if w + enc.len() > buf.len() {
+                return None;
+            }
+            buf[w..w + enc.len()].copy_from_slice(enc);
+            w += enc.len();
+            i += step;
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            let enc = "\u{FFFD}".as_bytes();
+            if w + enc.len() > buf.len() {
+                return None;
+            }
+            buf[w..w + enc.len()].copy_from_slice(enc);
+            w += enc.len();
+            i += 2;
+        } else {
+            let ch = char::from_u32(u as u32).unwrap_or('\u{FFFD}');
+            let enc = ch.encode_utf8(&mut tmp).as_bytes();
+            if w + enc.len() > buf.len() {
+                return None;
+            }
+            buf[w..w + enc.len()].copy_from_slice(enc);
+            w += enc.len();
+            i += 2;
+        }
+    }
+    Some(w)
+}
+
+/// Decodifica UTF-16LE para `&str` usando buffer na stack para nomes até 256 unidades UTF-16
+/// (100% dos nomes NTFS válidos) e recorre ao `heap` somente para entradas excepcionalmente longas.
+pub(crate) fn decode_utf16le_buf<'a>(bytes: &[u8], stack: &'a mut [u8; 1024], heap: &'a mut Vec<u8>) -> &'a str {
+    if bytes.len() <= 512 {
+        if let Some(n) = decode_utf16le_utf8(bytes, stack) {
+            return std::str::from_utf8(&stack[..n]).unwrap_or("");
+        }
+    }
+    heap.clear();
+    push_utf16le_to_utf8(bytes, heap);
+    std::str::from_utf8(heap).unwrap_or("")
+}
+
 /// Decodifica slice UTF-16 nativo direto para UTF-8 em `out` sem alocação intermediária.
 pub(crate) fn push_utf16_to_utf8(units: &[u16], out: &mut Vec<u8>) -> usize {
     let start = out.len();
@@ -1712,6 +1782,39 @@ mod tests {
         let n2 = push_utf16le_to_utf8(&bad, &mut out2);
         assert_eq!(n2, out2.len());
         assert_eq!(std::str::from_utf8(&out2).unwrap(), "\u{FFFD}A\u{FFFD}");
+    }
+
+    #[test]
+    fn utf16le_stack_decoder_zero_alloc_and_heap_fallback() {
+        let mut stack = [0u8; 1024];
+        let mut heap = Vec::new();
+
+        // ASCII + acentos PT-BR + pares substitutos (emoji): zero alocação no heap.
+        for sample in ["README.md", "Relatório_Ação_ÉÇ_2026.pdf", "jogo_🚀_🎮.bin"] {
+            let raw: Vec<u8> = sample.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let decoded = decode_utf16le_buf(&raw, &mut stack, &mut heap);
+            assert_eq!(decoded, sample);
+            assert!(heap.is_empty(), "não deve alocar heap para nome <= 256 unidades UTF-16");
+        }
+
+        // Substitutos órfãos e byte ímpar sobrando no fim.
+        let mut odd_bad: Vec<u8> = [0xD800u16, b'A' as u16, 0xDC00u16].iter().flat_map(|u| u.to_le_bytes()).collect();
+        odd_bad.push(0xFF);
+        let decoded_bad = decode_utf16le_buf(&odd_bad, &mut stack, &mut heap);
+        assert_eq!(decoded_bad, "\u{FFFD}A\u{FFFD}");
+        assert!(heap.is_empty());
+
+        // Estouro de buffer pequeno devolve None sem pânico.
+        let mut tiny = [0u8; 3];
+        let raw_four: Vec<u8> = "abcd".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_utf16le_utf8(&raw_four, &mut tiny), None);
+
+        // Nome excepcionalmente longo (> 256 unidades UTF-16) usa fallback no heap.
+        let long_name = "á".repeat(300);
+        let raw_long: Vec<u8> = long_name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let decoded_long = decode_utf16le_buf(&raw_long, &mut stack, &mut heap);
+        assert_eq!(decoded_long, long_name);
+        assert!(!heap.is_empty());
     }
 
     #[test]

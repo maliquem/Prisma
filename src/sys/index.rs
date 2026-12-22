@@ -3,11 +3,11 @@
 //! Windows (USN), sem varrer nada de novo. Sem NTFS ou sem administrador, percorre as pastas e
 //! refaz de tempos em tempos. O índice fica salvo para a pesquisa responder logo ao abrir.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -68,8 +68,8 @@ struct Vol {
     /// Os números são os registros da tabela do NTFS, e o diário mantém tudo em dia.
     ntfs: bool,
     entries: Vec<Entry>,
-    /// Pré-filtro de 32 bits por entrada (letras a..=z, dígitos 0..=9, pontuação/outros) em paralelo com `entries`.
-    masks: Vec<u32>,
+    /// Pré-filtro de 64 bits por entrada (letras a..=z, dígitos 0..=9, pontuação e bigramas) em paralelo com `entries`.
+    masks: Vec<u64>,
     names: Vec<u8>,
     root: u32,
     serial: u32,
@@ -177,9 +177,55 @@ impl Vol {
 
     fn memory(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<Entry>()
-            + self.masks.capacity() * std::mem::size_of::<u32>()
+            + self.masks.capacity() * std::mem::size_of::<u64>()
             + self.names.capacity()
     }
+}
+
+/// Poda incrementalmente entradas vivas cuja cadeia de pais foi quebrada (ex.: pasta apagada pelo USN),
+/// atualizando `masks`, `garbage`, `files` e `refresh`.
+fn prune_live(v: &mut Vol, refresh: &mut HashMap<u32, u64>) -> usize {
+    let n = v.entries.len();
+    let mut state = vec![0u8; n];
+    let mut chain = Vec::new();
+    for i in 0..n {
+        if v.entries[i].flags & USED == 0 || state[i] != 0 {
+            continue;
+        }
+        chain.clear();
+        let mut c = i as u32;
+        let ok = loop {
+            if c == v.root {
+                break 1;
+            }
+            let Some(e) = v.entries.get(c as usize) else { break 2 };
+            if state[c as usize] != 0 {
+                break state[c as usize];
+            }
+            if e.flags & USED == 0 || chain.len() > 400 {
+                break 2;
+            }
+            chain.push(c);
+            c = e.parent;
+        };
+        for &x in &chain {
+            state[x as usize] = ok;
+        }
+    }
+    let mut removed = 0usize;
+    for i in 0..n {
+        if state[i] == 2 && v.entries[i].flags & USED != 0 {
+            v.garbage += v.entries[i].name_len as usize;
+            v.entries[i].flags = 0;
+            if let Some(m) = v.masks.get_mut(i) {
+                *m = 0;
+            }
+            v.files = v.files.saturating_sub(1);
+            refresh.remove(&(i as u32));
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Apaga o que não tem caminho até a raiz: tabelas internas e restos de pastas apagadas.
@@ -281,7 +327,7 @@ fn walk(letter: char, serial: u32, p: &mft::Progress) -> Option<Vol> {
         queue: VecDeque<(u32, PathBuf)>,
         in_flight: usize,
         entries: Vec<Entry>,
-        masks: Vec<u32>,
+        masks: Vec<u64>,
         names: Vec<u8>,
         aborted: bool,
     }
@@ -292,7 +338,7 @@ fn walk(letter: char, serial: u32, p: &mft::Progress) -> Option<Vol> {
         queue: q,
         in_flight: 1,
         entries: vec![Entry { flags: USED | DIR, ..Default::default() }],
-        masks: vec![0u32],
+        masks: vec![0u64],
         names: Vec::with_capacity(64 * 1024),
         aborted: false,
     });
@@ -340,7 +386,7 @@ fn walk(letter: char, serial: u32, p: &mft::Progress) -> Option<Vol> {
                 let _guard = InFlightGuard { state: &state, cv: &cv };
                 let (id, dir) = task;
                 let listing = mft::read_dir_win32(&dir, false).map(|(entries, local_names)| {
-                    let local_masks: Vec<u32> = entries
+                    let local_masks: Vec<u64> = entries
                         .iter()
                         .map(|e| {
                             let off = e.name_off as usize;
@@ -468,17 +514,68 @@ fn query_journal(h: &Handle) -> Option<(u64, i64)> {
     Some((u64::from_le_bytes(out[0..8].try_into().unwrap()), i64::from_le_bytes(out[16..24].try_into().unwrap())))
 }
 
+/// Entrada de `FSCTL_READ_USN_JOURNAL` (`READ_USN_JOURNAL_DATA_V1`, 48 bytes alinhados a 8 bytes).
+#[repr(C)]
+#[allow(dead_code)]
+struct ReadUsnV1 {
+    start_usn: i64,
+    reason_mask: u32,
+    return_only_on_close: u32,
+    timeout: u64,
+    bytes_to_wait_for: u64,
+    journal_id: u64,
+    min_major: u16,
+    max_major: u16,
+    _pad: u32,
+}
+
 /// Tudo o que mudou desde `from`, entregue a `each` um bloco de 64 KB por vez. Erro quer dizer que
 /// o diário foi refeito ou já esqueceu: lê de novo.
 fn read_journal(h: &Handle, journal: u64, mut from: i64, mut each: impl FnMut(&[u8])) -> std::result::Result<i64, ()> {
     let mut buf = vec![0u8; 1 << 16];
+    let mut use_v1 = true;
     for _ in 0..4096 {
-        let mut input = [0u8; 40];
-        input[0..8].copy_from_slice(&from.to_le_bytes());
-        input[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        input[32..40].copy_from_slice(&journal.to_le_bytes());
+        let input = ReadUsnV1 {
+            start_usn: from,
+            reason_mask: u32::MAX,
+            return_only_on_close: 0,
+            timeout: 0,
+            bytes_to_wait_for: 0,
+            journal_id: journal,
+            min_major: 2,
+            max_major: 3,
+            _pad: 0,
+        };
         let mut got = 0u32;
-        let ok = unsafe { DeviceIoControl(h.0, READ_USN, Some(input.as_ptr() as *const c_void), 40, Some(buf.as_mut_ptr() as *mut c_void), buf.len() as u32, Some(&mut got), None) };
+        let in_len = if use_v1 { std::mem::size_of::<ReadUsnV1>() as u32 } else { 40 };
+        let mut ok = unsafe {
+            DeviceIoControl(
+                h.0,
+                READ_USN,
+                Some(&input as *const ReadUsnV1 as *const c_void),
+                in_len,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                buf.len() as u32,
+                Some(&mut got),
+                None,
+            )
+        };
+        if ok.is_err() && use_v1 {
+            use_v1 = false;
+            got = 0;
+            ok = unsafe {
+                DeviceIoControl(
+                    h.0,
+                    READ_USN,
+                    Some(&input as *const ReadUsnV1 as *const c_void),
+                    40,
+                    Some(buf.as_mut_ptr() as *mut c_void),
+                    buf.len() as u32,
+                    Some(&mut got),
+                    None,
+                )
+            };
+        }
         if ok.is_err() || got < 8 {
             return Err(());
         }
@@ -492,30 +589,82 @@ fn read_journal(h: &Handle, journal: u64, mut from: i64, mut each: impl FnMut(&[
     Ok(from)
 }
 
-/// Aplica os registros do diário. Devolve os arquivos que precisam ter o tamanho lido de novo.
-fn apply(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>) -> bool {
+#[derive(Default)]
+struct UsnPruneState {
+    deleted_dirs: HashSet<u32>,
+    orphan_check: bool,
+}
+
+/// Aplica um bloco de registros do diário (`USN_RECORD_V2` e `USN_RECORD_V3`) sem alocar no heap por registro,
+/// acumulando pastas removidas em `prune_st` para podar órfãos em uma única passada ao fim do lote.
+fn apply_chunk(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>, prune_st: &mut UsnPruneState) -> bool {
     let mut changed = false;
-    let mut o = 0;
-    while o + 60 <= data.len() {
+    let mut o = 0usize;
+    let mut name_stack = [0u8; 1024];
+    let mut name_heap = Vec::new();
+
+    while o + 8 <= data.len() {
         let len = u32_at(data, o) as usize;
-        if len < 60 || o + len > data.len() {
+        if len < 8 || o + len > data.len() {
             break;
         }
         let r = &data[o..o + len];
         o += len;
-        if u16_at(r, 4) != 2 {
+
+        let major = u16_at(r, 4);
+        let (frn, parent_frn, ts, reason, attr, nl, no, min_hdr) = match major {
+            2 => {
+                if r.len() < 60 {
+                    continue;
+                }
+                (
+                    u64_at(r, 8),
+                    u64_at(r, 16),
+                    u64_at(r, 32),
+                    u32_at(r, 40),
+                    u32_at(r, 52),
+                    u16_at(r, 56) as usize,
+                    u16_at(r, 58) as usize,
+                    60usize,
+                )
+            }
+            3 => {
+                if r.len() < 76 {
+                    continue;
+                }
+                // FILE_ID_128: low-64 em 8..16 / 24..32; high-64 em 16..24 / 32..40.
+                // NTFS padrão guarda o FRN de 64 bits na metade baixa e 0 na metade alta;
+                // IDs não representáveis em 64 bits são ignorados sem perder o cursor.
+                let frn_hi = u64_at(r, 16);
+                let parent_hi = u64_at(r, 32);
+                if frn_hi != 0 || parent_hi != 0 {
+                    continue;
+                }
+                (
+                    u64_at(r, 8),
+                    u64_at(r, 24),
+                    u64_at(r, 48),
+                    u32_at(r, 56),
+                    u32_at(r, 68),
+                    u16_at(r, 72) as usize,
+                    u16_at(r, 74) as usize,
+                    76usize,
+                )
+            }
+            _ => continue,
+        };
+
+        if no < min_hdr || no + nl > r.len() {
             continue;
         }
-        let frn = u64_at(r, 8);
-        let idx = frn as u32;
-        let parent = u64_at(r, 16) as u32;
-        let ts = u64_at(r, 32);
-        let reason = u32_at(r, 40);
-        let attr = u32_at(r, 52);
-        let (nl, no) = (u16_at(r, 56) as usize, u16_at(r, 58) as usize);
-        if no + nl > r.len() || idx < 24 || idx >= 1 << 28 {
+        let frn_idx = frn & 0x0000_FFFF_FFFF_FFFF;
+        let parent_idx = parent_frn & 0x0000_FFFF_FFFF_FFFF;
+        if frn_idx < 24 || frn_idx >= (1u64 << 28) || parent_idx >= (1u64 << 28) {
             continue;
         }
+        let idx = frn_idx as u32;
+        let parent = parent_idx as u32;
+
         if idx as usize >= v.entries.len() {
             if idx as usize >= v.entries.capacity() {
                 v.entries.reserve_exact(idx as usize + 1 - v.entries.len() + 4096);
@@ -526,6 +675,7 @@ fn apply(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>) -> bool {
         let was = v.entries[idx as usize].flags & USED != 0;
         if reason & R_DELETE != 0 {
             if reason & R_CLOSE != 0 && was {
+                let was_dir = (v.entries[idx as usize].flags & DIR != 0) || (attr & 0x10 != 0);
                 v.entries[idx as usize].flags = 0;
                 if let Some(m) = v.masks.get_mut(idx as usize) {
                     *m = 0;
@@ -533,6 +683,9 @@ fn apply(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>) -> bool {
                 v.garbage += v.entries[idx as usize].name_len as usize;
                 v.files = v.files.saturating_sub(1);
                 refresh.remove(&idx);
+                if was_dir {
+                    prune_st.deleted_dirs.insert(idx);
+                }
                 changed = true;
             }
             continue;
@@ -540,19 +693,22 @@ fn apply(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>) -> bool {
         if reason & R_RENAME_OLD != 0 && reason & R_RENAME_NEW == 0 {
             continue;
         }
-        let w: Vec<u16> = r[no..no + nl].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let name = String::from_utf16_lossy(&w);
+        let name = mft::decode_utf16le_buf(&r[no..no + nl], &mut name_stack, &mut name_heap);
         let dir = attr & 0x10 != 0;
         let e = v.entries[idx as usize];
         if !was || e.parent != parent || v.name(idx) != name {
-            v.set_name(idx, &name);
+            v.set_name(idx, name);
             let e = &mut v.entries[idx as usize];
             e.parent = parent;
             e.flags = USED | if dir { DIR } else { 0 };
+            prune_st.deleted_dirs.remove(&idx);
             if !was {
                 e.size = 0;
                 e.mtime = mft::unix_secs(ts);
                 v.files += 1;
+            }
+            if parent != v.root && !v.live_entry(parent) {
+                prune_st.orphan_check = true;
             }
             changed = true;
         }
@@ -564,9 +720,33 @@ fn apply(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>) -> bool {
             changed = true;
         }
     }
+
     if changed {
         v.dirty = true;
     }
+    changed
+}
+
+/// Executa a poda de subárvores órfãs em O(N) uma única vez após aplicar um lote de blocos USN.
+fn finish_prune(v: &mut Vol, refresh: &mut HashMap<u32, u64>, prune_st: &UsnPruneState) -> bool {
+    if prune_st.deleted_dirs.is_empty() && !prune_st.orphan_check {
+        return false;
+    }
+    let has_orphan_child = prune_st.orphan_check
+        || v.entries.iter().any(|e| e.flags & USED != 0 && prune_st.deleted_dirs.contains(&e.parent));
+    if has_orphan_child && prune_live(v, refresh) > 0 {
+        v.dirty = true;
+        return true;
+    }
+    false
+}
+
+/// Aplica um bloco isolado do diário e poda órfãos imediatamente (usado em testes e lotes simples).
+#[cfg(test)]
+fn apply(v: &mut Vol, data: &[u8], refresh: &mut HashMap<u32, u64>) -> bool {
+    let mut prune_st = UsnPruneState::default();
+    let mut changed = apply_chunk(v, data, refresh, &mut prune_st);
+    changed |= finish_prune(v, refresh, &prune_st);
     changed
 }
 
@@ -584,7 +764,9 @@ fn file_info(vol: &Handle, frn: u64) -> Option<(u64, u32)> {
 
 // ---------- Gravação em disco ----------
 
-const MAGIC: &[u8; 4] = b"PRX1";
+const MAGIC_V1: &[u8; 4] = b"PRX1";
+const MAGIC_V2: &[u8; 4] = b"PRX2";
+const MASK_VER: u32 = 1;
 const HEADER: usize = 56;
 
 fn store_dir() -> PathBuf {
@@ -608,7 +790,7 @@ fn save(dir: &Path, v: &Vol) -> bool {
     let tmp = dir.join(format!("{}.tmp", v.letter));
     let ok = (|| -> std::io::Result<()> {
         let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-        f.write_all(MAGIC)?;
+        f.write_all(MAGIC_V2)?;
         f.write_all(&[v.letter as u8, v.ntfs as u8, 0, 0])?;
         f.write_all(&v.root.to_le_bytes())?;
         f.write_all(&v.serial.to_le_bytes())?;
@@ -618,10 +800,23 @@ fn save(dir: &Path, v: &Vol) -> bool {
         f.write_all(&v.files.to_le_bytes())?;
         f.write_all(&(v.entries.len() as u32).to_le_bytes())?;
         f.write_all(&(v.names.len() as u32).to_le_bytes())?;
-        f.write_all(&[0u8; 4])?;
+        f.write_all(&MASK_VER.to_le_bytes())?;
         // Entry é repr(C) sem ponteiros: os bytes dela são o formato do arquivo.
         let raw = unsafe { std::slice::from_raw_parts(v.entries.as_ptr() as *const u8, v.entries.len() * std::mem::size_of::<Entry>()) };
         f.write_all(raw)?;
+        if v.masks.len() == v.entries.len() {
+            let raw_masks = unsafe { std::slice::from_raw_parts(v.masks.as_ptr() as *const u8, v.masks.len() * std::mem::size_of::<u64>()) };
+            f.write_all(raw_masks)?;
+        } else {
+            let mut tmp_masks = vec![0u64; v.entries.len()];
+            for (i, e) in v.entries.iter().enumerate() {
+                if e.flags & USED != 0 && e.name_len > 0 {
+                    tmp_masks[i] = name_mask(v.name(i as u32));
+                }
+            }
+            let raw_masks = unsafe { std::slice::from_raw_parts(tmp_masks.as_ptr() as *const u8, tmp_masks.len() * std::mem::size_of::<u64>()) };
+            f.write_all(raw_masks)?;
+        }
         f.write_all(&v.names)?;
         f.flush()?;
         Ok(())
@@ -635,26 +830,48 @@ fn load(dir: &Path, letter: char) -> Option<Vol> {
     let mut f = std::fs::File::open(file_for(dir, letter)).ok()?;
     let mut b = [0u8; HEADER];
     f.read_exact(&mut b).ok()?;
-    if &b[0..4] != MAGIC || b[4] != letter as u8 {
+    let is_v2 = match &b[0..4] {
+        m if m == MAGIC_V2 => true,
+        m if m == MAGIC_V1 => false,
+        _ => return None,
+    };
+    if b[4] != letter as u8 {
         return None;
     }
     let n = u32_at(&b, 44) as usize;
     let nl = u32_at(&b, 48) as usize;
     let es = std::mem::size_of::<Entry>();
     let root = u32_at(&b, 8);
-    if f.metadata().ok()?.len() != (HEADER + n * es + nl) as u64 || root as usize >= n {
+    let entries_bytes = n.checked_mul(es)?;
+    let masks_bytes = if is_v2 { n.checked_mul(std::mem::size_of::<u64>())? } else { 0 };
+    let expected = (HEADER as u64)
+        .checked_add(entries_bytes as u64)?
+        .checked_add(masks_bytes as u64)?
+        .checked_add(nl as u64)?;
+    if n == 0 || f.metadata().ok()?.len() != expected || root as usize >= n {
         return None;
     }
     // Direto do arquivo para as listas, sem uma cópia inteira no meio.
     let mut entries = vec![Entry::default(); n];
-    f.read_exact(unsafe { std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut u8, n * es) }).ok()?;
+    f.read_exact(unsafe { std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut u8, entries_bytes) }).ok()?;
+    let mut masks = if is_v2 {
+        let mut m = vec![0u64; n];
+        f.read_exact(unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut u8, masks_bytes) }).ok()?;
+        m
+    } else {
+        Vec::new()
+    };
     let mut names = vec![0u8; nl];
     f.read_exact(&mut names).ok()?;
+    let need_rebuild = !is_v2 || u32_at(&b, 52) != MASK_VER;
+    if need_rebuild {
+        masks.clear();
+    }
     let mut v = Vol {
         letter,
         ntfs: b[5] != 0,
         entries,
-        masks: Vec::new(),
+        masks,
         names,
         root,
         serial: u32_at(&b, 12),
@@ -662,11 +879,13 @@ fn load(dir: &Path, letter: char) -> Option<Vol> {
         next_usn: u64_at(&b, 24) as i64,
         built: u64_at(&b, 32),
         garbage: 0,
-        dirty: false,
+        dirty: need_rebuild,
         files: u32_at(&b, 40),
         live: false,
     };
-    v.rebuild_masks();
+    if need_rebuild {
+        v.rebuild_masks();
+    }
     Some(v)
 }
 
@@ -698,6 +917,7 @@ struct Index {
     version: AtomicU64,
     progress: mft::Progress,
     building: Mutex<Option<char>>,
+    building_letter: AtomicU8,
     refresh: AtomicBool,
     /// Ao desligar, apaga o índice salvo em vez de gravar.
     wipe: AtomicBool,
@@ -714,6 +934,7 @@ static IX: LazyLock<Index> = LazyLock::new(|| Index {
     version: AtomicU64::new(1),
     progress: mft::Progress::default(),
     building: Mutex::new(None),
+    building_letter: AtomicU8::new(0),
     refresh: AtomicBool::new(false),
     wipe: AtomicBool::new(false),
     thread: Mutex::new(None),
@@ -721,12 +942,36 @@ static IX: LazyLock<Index> = LazyLock::new(|| Index {
     asleep: Mutex::new(Vec::new()),
 });
 
+/// Snapshot leve e cacheado por versão do estado do índice para pintura a 60–240 Hz sem clonar vetores.
+#[derive(Clone, Default)]
+pub struct StatusSnap {
+    pub drives: Vec<Drive>,
+    pub memory: usize,
+    pub busy: bool,
+    pub all_unready: bool,
+}
+
+static STATUS_CACHE: LazyLock<RwLock<((u64, u64, u64), Arc<StatusSnap>)>> =
+    LazyLock::new(|| RwLock::new(((0, 0, 0), Arc::new(StatusSnap::default()))));
+
+/// Carimbo 100% lock-free (leituras atômicas com Acquire) que muda apenas quando o estado ou progresso altera.
+pub fn progress_stamp() -> (u64, u64, u64) {
+    let ver = IX.version.load(Ordering::Acquire);
+    let bld = IX.building_letter.load(Ordering::Acquire);
+    let (done, total) = if bld != 0 {
+        (IX.progress.done.load(Ordering::Relaxed), IX.progress.total.load(Ordering::Relaxed))
+    } else {
+        (0, 0)
+    };
+    ((ver << 8) | bld as u64, done, total)
+}
+
 fn active() -> bool {
     IX.wanted.lock().unwrap().0
 }
 
 fn bump() {
-    IX.version.fetch_add(1, Ordering::Relaxed);
+    IX.version.fetch_add(1, Ordering::Release);
 }
 
 fn wake() {
@@ -753,6 +998,7 @@ pub fn set(on: bool, drives: Vec<char>) {
         }
         *w = (on, drives);
     }
+    bump();
     touch();
     if on {
         IX.wipe.store(false, Ordering::Relaxed);
@@ -798,18 +1044,21 @@ pub fn memory() -> usize {
     IX.vols.read().unwrap().iter().map(|v| v.memory()).sum()
 }
 
-pub fn status() -> Vec<Drive> {
+fn build_status_snap() -> StatusSnap {
     let (on, wanted) = IX.wanted.lock().unwrap().clone();
     if !on {
-        return Vec::new();
+        return StatusSnap { drives: Vec::new(), memory: 0, busy: false, all_unready: true };
     }
     let asleep = IX.asleep.lock().unwrap().clone();
     if !asleep.is_empty() {
-        return asleep;
+        let busy = asleep.iter().any(|d| d.state != State::Ready);
+        let all_unready = asleep.iter().all(|d| d.state != State::Ready);
+        return StatusSnap { drives: asleep, memory: 0, busy, all_unready };
     }
     let vols = IX.vols.read().unwrap();
+    let mem = vols.iter().map(|v| v.memory()).sum();
     let building = *IX.building.lock().unwrap();
-    wanted
+    let drives: Vec<Drive> = wanted
         .iter()
         .map(|&l| match vols.iter().find(|v| v.letter == l) {
             Some(v) => Drive { letter: l, state: State::Ready, files: v.files, live: v.live, done: 0, total: 0 },
@@ -823,7 +1072,30 @@ pub fn status() -> Vec<Drive> {
             },
             None => Drive { letter: l, state: State::Waiting, files: 0, live: false, done: 0, total: 0 },
         })
-        .collect()
+        .collect();
+    let busy = drives.is_empty() || drives.iter().any(|d| d.state != State::Ready);
+    let all_unready = drives.iter().all(|d| d.state != State::Ready);
+    StatusSnap { drives, memory: mem, busy, all_unready }
+}
+
+/// Snapshot versionado de estado + memória, evitando clonar `wanted`/`asleep` em quadros de pintura repetidos.
+pub fn status_snapshot() -> Arc<StatusSnap> {
+    let stamp = progress_stamp();
+    {
+        let cache = STATUS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if cache.0 == stamp {
+            return cache.1.clone();
+        }
+    }
+    let snap = Arc::new(build_status_snap());
+    let mut cache = STATUS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    cache.0 = stamp;
+    cache.1 = snap.clone();
+    snap
+}
+
+pub fn status() -> Vec<Drive> {
+    status_snapshot().drives.clone()
 }
 
 fn present(letter: char) -> bool {
@@ -840,6 +1112,7 @@ fn build(letter: char) -> Option<Vol> {
     p.total.store(0, Ordering::Relaxed);
     p.cancel.store(false, Ordering::Relaxed);
     *IX.building.lock().unwrap() = Some(letter);
+    IX.building_letter.store(letter as u8, Ordering::Release);
     bump();
     let mut out = None;
     if ntfs && crate::startup::is_elevated() {
@@ -853,6 +1126,8 @@ fn build(letter: char) -> Option<Vol> {
         out = walk(letter, serial, p);
     }
     *IX.building.lock().unwrap() = None;
+    IX.building_letter.store(0, Ordering::Release);
+    bump();
     out
 }
 
@@ -871,11 +1146,13 @@ fn restore(letter: char) -> Option<Vol> {
             return None;
         }
         let mut refresh = HashMap::new();
+        let mut prune_st = UsnPruneState::default();
         let (journal, from) = (v.journal, v.next_usn);
         let next = read_journal(&h, journal, from, |d| {
-            apply(&mut v, d, &mut refresh);
+            apply_chunk(&mut v, d, &mut refresh, &mut prune_st);
         });
         v.next_usn = next.ok()?;
+        finish_prune(&mut v, &mut refresh, &prune_st);
         for (idx, frn) in refresh.into_iter().take(REFRESH_MAX * 4) {
             if let Some((size, mtime)) = file_info(&h, frn) {
                 let e = &mut v.entries[idx as usize];
@@ -904,16 +1181,18 @@ fn poll() {
     for (letter, journal, from) in list {
         let Some(h) = open_volume(letter) else { continue };
         let mut refresh = HashMap::new();
+        let mut prune_st = UsnPruneState::default();
         let mut changed = false;
         // A trava de escrita só por bloco: a pesquisa não espera o diário inteiro de uma vez.
         let next = read_journal(&h, journal, from, |d| {
             if let Some(v) = IX.vols.write().unwrap().iter_mut().find(|v| v.letter == letter) {
-                changed |= apply(v, d, &mut refresh);
+                changed |= apply_chunk(v, d, &mut refresh, &mut prune_st);
             }
         });
         {
             let mut vols = IX.vols.write().unwrap();
             let Some(v) = vols.iter_mut().find(|v| v.letter == letter) else { continue };
+            changed |= finish_prune(v, &mut refresh, &prune_st);
             match next {
                 Ok(n) => {
                     if n != v.next_usn {
@@ -925,6 +1204,7 @@ fn poll() {
                 Err(()) => {
                     v.live = false;
                     v.built = 0;
+                    changed = true;
                 }
             }
         }
@@ -1026,6 +1306,7 @@ fn run() {
                 v.built = 0;
                 v.live = false;
             }
+            bump();
         }
         // Um disco por volta, para os outros continuarem em dia.
         let have: Vec<char> = IX.vols.read().unwrap().iter().map(|v| v.letter).collect();
@@ -1126,48 +1407,158 @@ pub fn fold(s: &str, out: &mut Vec<u8>) {
     }
 }
 
-#[inline]
-fn byte_bit(b: u8) -> u32 {
-    match b {
-        b'a'..=b'z' => 1u32 << (b - b'a'),
-        b'0'..=b'9' => 1u32 << (26 + ((b - b'0') >> 1)),
-        _ => 1u32 << 31,
+/// Iterador zero-alloc que produz exatamente os mesmos bytes de [`fold`].
+struct FoldBytes<'a> {
+    chars: std::str::Chars<'a>,
+    buf: [u8; 16],
+    pos: u8,
+    len: u8,
+}
+
+impl<'a> FoldBytes<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        Self { chars: s.chars(), buf: [0u8; 16], pos: 0, len: 0 }
     }
 }
 
-/// Máscara de presença de caracteres dobrados (32 bits):
-/// `a..=z` -> bits `0..25`, `0..=9` -> bits `26..30`, pontuação/outros -> bit `31`.
-pub(crate) fn name_mask(s: &str) -> u32 {
-    if s.is_ascii() {
-        return s.bytes().fold(0u32, |m, b| m | byte_bit(b.to_ascii_lowercase()));
-    }
-    let mut m = 0u32;
-    for ch in s.chars() {
-        if ch.is_ascii() {
-            m |= byte_bit((ch as u8).to_ascii_lowercase());
-            continue;
+impl Iterator for FoldBytes<'_> {
+    type Item = u8;
+
+    #[inline]
+    fn next(&mut self) -> Option<u8> {
+        if self.pos < self.len {
+            let b = self.buf[self.pos as usize];
+            self.pos += 1;
+            return Some(b);
         }
+        let ch = self.chars.next()?;
+        if ch.is_ascii() {
+            return Some((ch as u8).to_ascii_lowercase());
+        }
+        self.pos = 0;
+        self.len = 0;
+        let mut tmp = [0u8; 4];
         for c in ch.to_lowercase() {
-            if c.is_ascii() {
-                m |= byte_bit(c as u8);
-            } else if let Some(plain) = fold_ch(c) {
-                for b in plain.bytes() {
-                    m |= byte_bit(b);
-                }
+            let bytes = if let Some(plain) = fold_ch(c) {
+                plain.as_bytes()
             } else {
-                m |= 1u32 << 31;
+                c.encode_utf8(&mut tmp).as_bytes()
+            };
+            let end = self.len as usize + bytes.len();
+            if end <= self.buf.len() {
+                self.buf[self.len as usize..end].copy_from_slice(bytes);
+                self.len = end as u8;
             }
         }
+        if self.len == 0 {
+            return None;
+        }
+        let b = self.buf[0];
+        self.pos = 1;
+        Some(b)
+    }
+}
+
+/// Compara dois nomes diretamente na arena sem alocar `Vec<u8>`, equivalente a comparar seus bytes dobrados.
+#[inline]
+fn cmp_folded_str(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    FoldBytes::new(a).cmp(FoldBytes::new(b))
+}
+
+#[inline]
+fn byte_bit(b: u8) -> u64 {
+    match b {
+        b'a'..=b'z' => 1u64 << (b - b'a'),
+        b'0'..=b'9' => 1u64 << (26 + (b - b'0')),
+        b'.' => 1u64 << 36,
+        b'_' => 1u64 << 37,
+        b'-' => 1u64 << 38,
+        b' ' => 1u64 << 39,
+        b'(' => 1u64 << 40,
+        b')' => 1u64 << 41,
+        b'[' => 1u64 << 42,
+        b']' => 1u64 << 43,
+        _ => 1u64 << 44,
+    }
+}
+
+#[inline]
+fn bigram_bit(a: u8, b: u8) -> u64 {
+    let h = ((a as u32).wrapping_mul(31) ^ (b as u32)) % 19;
+    1u64 << (45 + h)
+}
+
+/// Máscara de presença de 64 bits (unigramas + filtro bloom de bigramas de 19 bits):
+/// `a..=z` -> bits `0..25`, `0..=9` -> bits `26..35`, pontuação -> `36..44`, bigramas -> `45..63`.
+pub(crate) fn name_mask(s: &str) -> u64 {
+    let mut m = 0u64;
+    let mut prev = 0u8;
+    let mut has_prev = false;
+    if s.is_ascii() {
+        for b in s.bytes() {
+            let lb = b.to_ascii_lowercase();
+            m |= byte_bit(lb);
+            if has_prev {
+                m |= bigram_bit(prev, lb);
+            }
+            prev = lb;
+            has_prev = true;
+        }
+        return m;
+    }
+    for lb in FoldBytes::new(s) {
+        m |= byte_bit(lb);
+        if has_prev {
+            m |= bigram_bit(prev, lb);
+        }
+        prev = lb;
+        has_prev = true;
     }
     m
 }
 
-fn mask_bytes(b: &[u8]) -> u32 {
-    b.iter().copied().fold(0u32, |m, x| m | byte_bit(x))
+fn mask_bytes(b: &[u8]) -> u64 {
+    let mut m = 0u64;
+    let mut prev = 0u8;
+    let mut has_prev = false;
+    for &x in b {
+        m |= byte_bit(x);
+        if has_prev {
+            m |= bigram_bit(prev, x);
+        }
+        prev = x;
+        has_prev = true;
+    }
+    m
 }
 
-fn glob_mask(b: &[u8]) -> u32 {
-    b.iter().copied().filter(|&x| x != b'*' && x != b'?').fold(0u32, |m, x| m | byte_bit(x))
+fn glob_mask(b: &[u8]) -> u64 {
+    let mut m = 0u64;
+    let mut prev = 0u8;
+    let mut has_prev = false;
+    for &x in b {
+        if x == b'*' || x == b'?' {
+            has_prev = false;
+            continue;
+        }
+        m |= byte_bit(x);
+        if has_prev {
+            m |= bigram_bit(prev, x);
+        }
+        prev = x;
+        has_prev = true;
+    }
+    m
 }
 
 fn has_ascii_ci(h: &[u8], n: &[u8]) -> bool {
@@ -1224,6 +1615,13 @@ struct Term {
     not: bool,
     kind: Kind,
     text: Vec<u8>,
+    /// Alternativas OR separadas por `|` (vazio para termo simples).
+    alts: Vec<(Kind, Vec<u8>)>,
+}
+
+struct ExtFilter {
+    not: bool,
+    exts: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1244,14 +1642,41 @@ struct DateFilter {
 struct Query {
     terms: Vec<Term>,
     exts: Vec<Vec<u8>>,
+    ext_groups: Vec<ExtFilter>,
     sizes: Vec<SizeFilter>,
     dates: Vec<DateFilter>,
-    req_mask: u32,
+    req_mask: u64,
     /// 1: só arquivos. 2: só pastas.
     only: u8,
+    /// Agrupa candidatos duplicados com mesmo `(size > 0, folded_name)`.
+    dupes: bool,
 }
 
-fn local_utc_offset() -> i64 {
+fn category_exts(cat: &str) -> Option<&'static [&'static str]> {
+    let mut folded = Vec::new();
+    fold(cat.trim(), &mut folded);
+    match std::str::from_utf8(&folded).ok()? {
+        "video" | "videos" => Some(&["mp4", "mkv", "avi", "mov", "wmv", "webm", "flv", "m4v", "mpg", "mpeg", "ts", "m2ts", "3gp", "ogv"]),
+        "imagem" | "imagens" | "image" | "images" | "img" | "foto" | "fotos" => {
+            Some(&["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "tif", "tiff", "heic", "heif", "avif", "psd", "raw", "cr2", "nef", "dds", "tga"])
+        }
+        "audio" | "som" | "musica" | "musicas" => Some(&["mp3", "wav", "flac", "ogg", "opus", "aac", "m4a", "wma", "aiff", "mid", "midi"]),
+        "doc" | "docs" | "documento" | "documentos" | "document" | "documents" => {
+            Some(&["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "md", "csv", "epub"])
+        }
+        "codigo" | "code" | "dev" | "src" => Some(&[
+            "rs", "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "java", "kt", "py", "js", "jsx", "ts", "tsx", "go", "rb", "php", "swift", "lua", "sh", "ps1", "bat", "cmd", "sql",
+            "html", "css", "scss", "json", "toml", "yaml", "yml", "xml", "ini", "zig",
+        ]),
+        "compactado" | "compactados" | "archive" | "archives" | "zip" => {
+            Some(&["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "tgz", "iso", "cab", "img"])
+        }
+        "exe" | "app" | "apps" | "programa" | "programas" => Some(&["exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "lnk", "ps1"]),
+        _ => None,
+    }
+}
+
+fn compute_local_utc_offset() -> i64 {
     let now = now_secs();
     let ft = (now + 11_644_473_600) * 10_000_000;
     let utc = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
@@ -1261,6 +1686,26 @@ fn local_utc_offset() -> i64 {
     }
     let l = ((loc.dwHighDateTime as u64) << 32) | loc.dwLowDateTime as u64;
     (l as i64 - ft as i64) / 10_000_000
+}
+
+/// Deslocamento do fuso local em segundos, cacheado por janela atômica de 60 s (zero syscalls por quadro).
+pub(crate) fn cached_local_utc_offset() -> i64 {
+    static TZ_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static TZ_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
+    static TZ_CACHED_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = TZ_EPOCH.elapsed().as_millis() as u64 + 1;
+    let prev_ms = TZ_CACHED_MS.load(Ordering::Acquire);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < 60_000 {
+        return TZ_OFFSET_SECS.load(Ordering::Relaxed);
+    }
+    let off = compute_local_utc_offset();
+    TZ_OFFSET_SECS.store(off, Ordering::Relaxed);
+    TZ_CACHED_MS.store(now_ms, Ordering::Release);
+    off
+}
+
+fn local_utc_offset() -> i64 {
+    cached_local_utc_offset()
 }
 
 fn parse_size_bytes(raw: &str) -> Option<u64> {
@@ -1469,6 +1914,43 @@ fn parse_date_filter(raw: &str, not: bool, now: u64, local_off: i64) -> Option<D
     }
 }
 
+fn parse_term_atom(raw: &str) -> (Kind, Vec<u8>) {
+    let mut text = Vec::new();
+    fold(&raw.replace('/', "\\"), &mut text);
+    let wild = text.contains(&b'*') || text.contains(&b'?');
+    let kind = match (wild, text.contains(&b'\\')) {
+        (true, false) => Kind::Glob,
+        (true, true) => {
+            // Sem a letra do disco, o padrão casa com o fim do caminho: `downloads\*.pdf`.
+            if text.get(1) != Some(&b':') {
+                if text.first() != Some(&b'\\') {
+                    text.insert(0, b'\\');
+                }
+                text.insert(0, b'*');
+            }
+            Kind::PathGlob
+        }
+        (false, true) => Kind::Path,
+        (false, false) => Kind::Name,
+    };
+    (kind, text)
+}
+
+#[inline]
+fn atom_mask(kind: Kind, text: &[u8]) -> u64 {
+    match kind {
+        Kind::Name => mask_bytes(text),
+        Kind::Glob => glob_mask(text),
+        Kind::Path | Kind::PathGlob => 0,
+    }
+}
+
+/// Retira prefixo ASCII sem distinguir caixa diretamente de `s` (evita pânico UTF-8 quando `to_lowercase` muda bytes).
+#[inline]
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
+}
+
 impl Query {
     fn parse(q: &str) -> Query {
         Self::parse_at(q, now_secs(), local_utc_offset())
@@ -1494,35 +1976,76 @@ impl Query {
             toks.push(cur);
         }
         for t in toks {
-            let (not, t) = match t.strip_prefix('!') {
+            let (mut not, t) = match t.strip_prefix('!') {
                 Some(r) => (true, r.to_string()),
                 None => (false, t),
             };
-            let low = t.to_lowercase();
             let mut rest = t.as_str();
             for (pre, only) in [("pasta:", 2u8), ("folder:", 2), ("arquivo:", 1), ("file:", 1)] {
-                if low.starts_with(pre) {
+                if let Some(after) = strip_ascii_prefix(rest, pre) {
                     out.only = only;
-                    rest = &t[pre.len()..];
+                    rest = after;
                 }
             }
-            if low.starts_with("ext:") {
-                for e in t[4..].split([';', ',']) {
+            if let Some(after) = strip_ascii_prefix(rest, "vazio:").or_else(|| strip_ascii_prefix(rest, "empty:")) {
+                out.sizes.push(SizeFilter { not, min: Some(0), max: Some(0) });
+                rest = after;
+                not = false;
+                if rest.is_empty() {
+                    continue;
+                }
+            }
+            if let Some(after) = strip_ascii_prefix(rest, "duplicados:").or_else(|| strip_ascii_prefix(rest, "dupe:")) {
+                out.dupes = true;
+                out.only = 1;
+                rest = after;
+                not = false;
+                if rest.is_empty() {
+                    continue;
+                }
+            }
+            if let Some(arg) = strip_ascii_prefix(rest, "tipo:").or_else(|| strip_ascii_prefix(rest, "type:")) {
+                let mut exts = Vec::new();
+                for cat in arg.split([';', ',', '|']) {
+                    if let Some(list) = category_exts(cat) {
+                        for &e in list {
+                            let eb = e.as_bytes().to_vec();
+                            if !exts.contains(&eb) {
+                                exts.push(eb);
+                            }
+                        }
+                    }
+                }
+                if !exts.is_empty() {
+                    out.ext_groups.push(ExtFilter { not, exts });
+                }
+                continue;
+            }
+            if let Some(arg) = strip_ascii_prefix(rest, "ext:") {
+                let mut exts = Vec::new();
+                for e in arg.split([';', ',', '|']) {
                     let mut f = Vec::new();
                     fold(e.trim_start_matches('.'), &mut f);
                     if !f.is_empty() {
-                        out.exts.push(f);
+                        exts.push(f);
+                    }
+                }
+                if !exts.is_empty() {
+                    if not {
+                        out.ext_groups.push(ExtFilter { not: true, exts });
+                    } else {
+                        out.exts.extend(exts);
                     }
                 }
                 continue;
             }
-            if let Some(arg) = low.strip_prefix("size:").or_else(|| low.strip_prefix("tamanho:")) {
+            if let Some(arg) = strip_ascii_prefix(rest, "size:").or_else(|| strip_ascii_prefix(rest, "tamanho:")) {
                 if let Some(sf) = parse_size_filter(arg, not) {
                     out.sizes.push(sf);
                 }
                 continue;
             }
-            if let Some(arg) = low.strip_prefix("dm:").or_else(|| low.strip_prefix("data:")) {
+            if let Some(arg) = strip_ascii_prefix(rest, "dm:").or_else(|| strip_ascii_prefix(rest, "data:")) {
                 if let Some(df) = parse_date_filter(arg, not, now, local_off) {
                     out.dates.push(df);
                 }
@@ -1531,45 +2054,43 @@ impl Query {
             if rest.is_empty() {
                 continue;
             }
-            let mut text = Vec::new();
-            fold(&rest.replace('/', "\\"), &mut text);
-            let wild = text.contains(&b'*') || text.contains(&b'?');
-            let kind = match (wild, text.contains(&b'\\')) {
-                (true, false) => Kind::Glob,
-                (true, true) => {
-                    // Sem a letra do disco, o padrão casa com o fim do caminho: `downloads\*.pdf`.
-                    if text.get(1) != Some(&b':') {
-                        if text[0] != b'\\' {
-                            text.insert(0, b'\\');
-                        }
-                        text.insert(0, b'*');
+            if rest.contains('|') {
+                let pieces: Vec<&str> = rest.split('|').filter(|p| !p.is_empty()).collect();
+                if pieces.len() >= 2 {
+                    let alts: Vec<(Kind, Vec<u8>)> = pieces.into_iter().map(parse_term_atom).collect();
+                    if !not {
+                        let inter = alts.iter().fold(u64::MAX, |acc, (k, tx)| acc & atom_mask(*k, tx));
+                        out.req_mask |= inter;
                     }
-                    Kind::PathGlob
+                    out.terms.push(Term { not, kind: alts[0].0, text: Vec::new(), alts });
+                    continue;
                 }
-                (false, true) => Kind::Path,
-                (false, false) => Kind::Name,
-            };
-            let req_mask = if !not {
-                match kind {
-                    Kind::Name => mask_bytes(&text),
-                    Kind::Glob => glob_mask(&text),
-                    Kind::Path | Kind::PathGlob => 0,
+                if let Some(&single) = pieces.first() {
+                    rest = single;
+                } else {
+                    continue;
                 }
-            } else {
-                0
-            };
-            out.req_mask |= req_mask;
-            out.terms.push(Term { not, kind, text });
+            }
+            let (kind, text) = parse_term_atom(rest);
+            if !not {
+                out.req_mask |= atom_mask(kind, &text);
+            }
+            out.terms.push(Term { not, kind, text, alts: Vec::new() });
         }
         out
     }
 
     fn empty(&self) -> bool {
-        self.terms.is_empty() && self.exts.is_empty() && self.sizes.is_empty() && self.dates.is_empty()
+        self.terms.is_empty()
+            && self.exts.is_empty()
+            && self.ext_groups.is_empty()
+            && self.sizes.is_empty()
+            && self.dates.is_empty()
+            && !self.dupes
     }
 
     fn rank_term(&self) -> Option<&[u8]> {
-        self.terms.iter().find(|t| !t.not && t.kind == Kind::Name).map(|t| t.text.as_slice())
+        self.terms.iter().find(|t| !t.not && t.alts.is_empty() && t.kind == Kind::Name).map(|t| t.text.as_slice())
     }
 }
 
@@ -1603,16 +2124,188 @@ struct Scratch {
     folded: Vec<u8>,
     path: Vec<u8>,
     memo: HashMap<u32, Vec<u8>>,
+    depth_memo: HashMap<u32, u8>,
 }
 
-/// Nota de relevância (menor é melhor), ou None se não serve.
-fn matches(v: &Vol, i: u32, q: &Query, rank: Option<&[u8]>, s: &mut Scratch) -> Option<u32> {
+impl Scratch {
+    fn new() -> Self {
+        Self { folded: Vec::new(), path: Vec::new(), memo: HashMap::new(), depth_memo: HashMap::new() }
+    }
+}
+
+/// Profundidade da pasta em relação à raiz do volume (memoizada por pasta durante a busca).
+fn dir_depth(v: &Vol, d: u32, memo: &mut HashMap<u32, u8>) -> u8 {
+    if d == v.root {
+        return 0;
+    }
+    if let Some(&dep) = memo.get(&d) {
+        return dep;
+    }
+    let mut chain = Vec::new();
+    let mut c = d;
+    let base = loop {
+        if c == v.root {
+            break 0u8;
+        }
+        if let Some(&dep) = memo.get(&c) {
+            break dep;
+        }
+        if chain.len() >= 255 {
+            break 255u8;
+        }
+        let Some(e) = v.entries.get(c as usize) else { break 255u8 };
+        chain.push(c);
+        c = e.parent;
+    };
+    let mut cur = base;
+    for &x in chain.iter().rev() {
+        cur = cur.saturating_add(1);
+        memo.insert(x, cur);
+    }
+    cur
+}
+
+#[inline]
+fn is_sep_byte(b: u8) -> bool {
+    matches!(b, b'_' | b'-' | b'.' | b' ' | b'(' | b')' | b'[' | b']' | b'/' | b'\\')
+}
+
+#[inline]
+fn is_digit_alpha_boundary(prev: u8, cur: u8) -> bool {
+    prev.is_ascii_alphanumeric() && cur.is_ascii_alphanumeric() && (prev.is_ascii_digit() != cur.is_ascii_digit())
+}
+
+#[inline]
+fn is_word_boundary_before(orig: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    let prev = orig[pos - 1];
+    let cur = orig[pos];
+    is_sep_byte(prev)
+        || (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+        || is_digit_alpha_boundary(prev, cur)
+}
+
+#[inline]
+fn is_word_boundary_after(orig: &[u8], end: usize) -> bool {
+    if end >= orig.len() {
+        return true;
+    }
+    let prev = orig[end - 1];
+    let next = orig[end];
+    is_sep_byte(next)
+        || (prev.is_ascii_lowercase() && next.is_ascii_uppercase())
+        || is_digit_alpha_boundary(prev, next)
+}
+
+/// Faixa de relevância (menor é melhor):
+/// 0 = nome exato · 1 = stem exato · 2 = prefixo inicial em fronteira de palavra ·
+/// 3 = prefixo em fronteira interna (`_`, `-`, `.`, espaço, camelCase, dígito) ·
+/// 4 = prefixo geral · 5 = substring.
+fn rank_tier(orig: &str, folded: &[u8], r: &[u8]) -> u8 {
+    if r.is_empty() || folded == r {
+        return 0;
+    }
+    if let Some(dot) = folded.iter().rposition(|&b| b == b'.') {
+        if dot > 0 && &folded[..dot] == r {
+            return 1;
+        }
+    }
+    let orig_bytes = orig.as_bytes();
+    let ascii_map = orig_bytes.len() == folded.len() && orig_bytes.is_ascii();
+    let starts = folded.starts_with(r);
+    if starts {
+        let end = r.len();
+        let after_ok = if ascii_map {
+            is_word_boundary_after(orig_bytes, end)
+        } else {
+            folded.get(end).is_none_or(|&b| is_sep_byte(b) || is_digit_alpha_boundary(folded[end - 1], b))
+        };
+        if after_ok {
+            return 2;
+        }
+    }
+    if r.len() <= folded.len() {
+        let mut pos = 1usize;
+        while pos + r.len() <= folded.len() {
+            if &folded[pos..pos + r.len()] == r {
+                let boundary = if ascii_map {
+                    is_word_boundary_before(orig_bytes, pos)
+                } else {
+                    is_sep_byte(folded[pos - 1]) || is_digit_alpha_boundary(folded[pos - 1], folded[pos])
+                };
+                if boundary {
+                    return 3;
+                }
+            }
+            pos += 1;
+        }
+    }
+    if starts {
+        4
+    } else {
+        5
+    }
+}
+
+#[inline]
+fn ext_matches(nb: &[u8], exts: &[Vec<u8>]) -> bool {
+    let Some(dot) = nb.iter().rposition(|&c| c == b'.') else { return false };
+    let ext = &nb[dot + 1..];
+    exts.iter().any(|x| x.len() == ext.len() && ext.iter().zip(x).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+fn match_atom(
+    v: &Vol,
+    i: u32,
+    parent: u32,
+    nb: &[u8],
+    ascii: bool,
+    kind: Kind,
+    text: &[u8],
+    folded: &mut bool,
+    s: &mut Scratch,
+) -> bool {
+    match kind {
+        Kind::Name if ascii => has_ascii_ci(nb, text),
+        Kind::Name | Kind::Glob => {
+            if !*folded {
+                s.folded.clear();
+                fold(v.name(i), &mut s.folded);
+                *folded = true;
+            }
+            if kind == Kind::Glob {
+                glob(text, &s.folded)
+            } else {
+                has(&s.folded, text)
+            }
+        }
+        Kind::Path | Kind::PathGlob => {
+            s.path.clear();
+            s.path.extend_from_slice(dir_key(v, parent, &mut s.memo));
+            s.path.push(b'\\');
+            fold(v.name(i), &mut s.path);
+            if kind == Kind::Path {
+                has(&s.path, text)
+            } else {
+                glob(text, &s.path)
+            }
+        }
+    }
+}
+
+/// Nota de relevância empacotada em `u64` (menor é melhor), ou None se não serve.
+fn matches(v: &Vol, i: u32, q: &Query, rank: Option<&[u8]>, need_score: bool, s: &mut Scratch) -> Option<u64> {
     let e = &v.entries[i as usize];
     if e.flags & USED == 0 || i == v.root {
         return None;
     }
     let dir = e.flags & DIR != 0;
     if (q.only == 1 && dir) || (q.only == 2 && !dir) {
+        return None;
+    }
+    if q.dupes && (dir || e.size == 0) {
         return None;
     }
     // Filtros numéricos O(1) em tamanho e data antes de tocar nomes ou máscaras.
@@ -1628,71 +2321,52 @@ fn matches(v: &Vol, i: u32, q: &Query, rank: Option<&[u8]>, s: &mut Scratch) -> 
             return None;
         }
     }
-    // Pré-filtro bloom de 32 bits em 2 instruções antes de tocar `v.names` ou `fold`.
+    // Pré-filtro bloom de 64 bits (unigramas + bigramas) em 2 instruções antes de tocar `v.names` ou `fold`.
     if q.req_mask != 0 {
-        let m = v.masks.get(i as usize).copied().unwrap_or(u32::MAX);
+        let m = v.masks.get(i as usize).copied().unwrap_or(u64::MAX);
         if (m & q.req_mask) != q.req_mask {
             return None;
         }
     }
-    let nb = v.name(i).as_bytes();
-    if !q.exts.is_empty() {
-        if dir {
-            return None;
-        }
-        let dot = nb.iter().rposition(|&c| c == b'.')?;
-        let ext = &nb[dot + 1..];
-        if !q.exts.iter().any(|x| x.len() == ext.len() && ext.iter().zip(x).all(|(a, b)| a.to_ascii_lowercase() == *b)) {
+    let name_str = v.name(i);
+    let nb = name_str.as_bytes();
+    if !q.exts.is_empty() && (dir || !ext_matches(nb, &q.exts)) {
+        return None;
+    }
+    for eg in &q.ext_groups {
+        let hit = !dir && ext_matches(nb, &eg.exts);
+        if hit == eg.not {
             return None;
         }
     }
     let ascii = nb.is_ascii();
     let mut folded = false;
     for t in &q.terms {
-        let hit = match t.kind {
-            Kind::Name if ascii => has_ascii_ci(nb, &t.text),
-            Kind::Name | Kind::Glob => {
-                if !folded {
-                    s.folded.clear();
-                    fold(v.name(i), &mut s.folded);
-                    folded = true;
-                }
-                if t.kind == Kind::Glob {
-                    glob(&t.text, &s.folded)
-                } else {
-                    has(&s.folded, &t.text)
-                }
-            }
-            Kind::Path | Kind::PathGlob => {
-                s.path.clear();
-                s.path.extend_from_slice(dir_key(v, e.parent, &mut s.memo));
-                s.path.push(b'\\');
-                fold(v.name(i), &mut s.path);
-                if t.kind == Kind::Path {
-                    has(&s.path, &t.text)
-                } else {
-                    glob(&t.text, &s.path)
-                }
-            }
+        let hit = if t.alts.is_empty() {
+            match_atom(v, i, e.parent, nb, ascii, t.kind, &t.text, &mut folded, s)
+        } else {
+            t.alts.iter().any(|(k, tx)| match_atom(v, i, e.parent, nb, ascii, *k, tx, &mut folded, s))
         };
         if hit == t.not {
             return None;
         }
     }
-    let len = (nb.len() as u32).min(0xFFFF);
-    let Some(r) = rank else { return Some(len) };
-    if !folded {
-        s.folded.clear();
-        fold(v.name(i), &mut s.folded);
+    if !need_score {
+        return Some(0);
     }
-    let score = if s.folded == r {
-        0
-    } else if s.folded.starts_with(r) {
-        1
+    let tier = if let Some(r) = rank {
+        if !folded {
+            s.folded.clear();
+            fold(name_str, &mut s.folded);
+        }
+        rank_tier(name_str, &s.folded, r)
     } else {
-        2
+        0
     };
-    Some(score << 16 | len)
+    let depth = dir_depth(v, e.parent, &mut s.depth_memo);
+    let len = nb.len().min(u16::MAX as usize) as u16;
+    let recency = u32::MAX - e.mtime;
+    Some(((tier as u64) << 56) | ((depth as u64) << 48) | ((len as u64) << 32) | recency as u64)
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -1716,37 +2390,54 @@ pub fn key(letter: char, i: u32) -> u64 {
     (letter as u64) << 32 | i as u64
 }
 
-/// Só os CAP primeiros na ordem pedida (os últimos, com `desc`), ainda fora de ordem entre si.
-fn keep_first<T: Ord>(v: &mut Vec<T>, desc: bool) {
-    if v.len() > CAP {
-        if desc {
-            v.select_nth_unstable_by(CAP, |a, b| b.cmp(a));
-        } else {
-            v.select_nth_unstable(CAP);
-        }
-        v.truncate(CAP);
+#[derive(Clone, Copy)]
+struct RawHit {
+    score: u64,
+    idx: u32,
+    vi: u8,
+}
+
+/// Mantém apenas os `cap` primeiros elementos segundo `cmp` em tempo linear O(N), sem pré-ordenação.
+fn keep_first_by<T, F: FnMut(&T, &T) -> std::cmp::Ordering>(v: &mut Vec<T>, cap: usize, mut cmp: F) {
+    if v.len() > cap {
+        v.select_nth_unstable_by(cap, &mut cmp);
+        v.truncate(cap);
     }
 }
 
-fn search(q: &str, sort: Sort, desc: bool, gen: &AtomicU64, my: u64) -> Option<Results> {
+fn search_vols_cap(
+    vols: &[Vol],
+    q: &str,
+    sort: Sort,
+    desc: bool,
+    gen: &AtomicU64,
+    my: u64,
+    now: u64,
+    local_off: i64,
+    cap: usize,
+) -> Option<Results> {
     let t0 = Instant::now();
-    let query = Query::parse(q);
+    let query = Query::parse_at(q, now, local_off);
     if query.empty() {
         return Some(Results { query: q.to_string(), hits: Vec::new(), total: 0, ms: 0 });
     }
-    touch();
-    let vols = IX.vols.read().unwrap();
     const CHUNK: usize = 1 << 15;
-    let chunks: Vec<(usize, usize)> = vols.iter().enumerate().flat_map(|(vi, v)| (0..v.entries.len()).step_by(CHUNK).map(move |s| (vi, s))).collect();
+    let chunks: Vec<(usize, usize)> = vols
+        .iter()
+        .enumerate()
+        .take(u8::MAX as usize)
+        .flat_map(|(vi, v)| (0..v.entries.len()).step_by(CHUNK).map(move |s| (vi, s)))
+        .collect();
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
-    let rank = query.rank_term();
-    let parts: Vec<Vec<(u32, u64)>> = std::thread::scope(|sc| {
+    let need_score = sort == Sort::Best && !query.dupes;
+    let rank = if need_score { query.rank_term() } else { None };
+    let parts: Vec<Vec<RawHit>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
                 sc.spawn(|| {
                     let mut out = Vec::new();
-                    let mut s = Scratch { folded: Vec::new(), path: Vec::new(), memo: HashMap::new() };
+                    let mut s = Scratch::new();
                     let mut memo_vol = usize::MAX;
                     loop {
                         let c = next.fetch_add(1, Ordering::Relaxed);
@@ -1757,12 +2448,13 @@ fn search(q: &str, sort: Sort, desc: bool, gen: &AtomicU64, my: u64) -> Option<R
                         let v = &vols[vi];
                         if memo_vol != vi {
                             s.memo.clear();
+                            s.depth_memo.clear();
                             memo_vol = vi;
                         }
                         let end = (start + CHUNK).min(v.entries.len());
                         for i in start as u32..end as u32 {
-                            if let Some(score) = matches(v, i, &query, rank, &mut s) {
-                                out.push((score, key(v.letter, i)));
+                            if let Some(score) = matches(v, i, &query, rank, need_score, &mut s) {
+                                out.push(RawHit { score, idx: i, vi: vi as u8 });
                             }
                         }
                     }
@@ -1775,98 +2467,310 @@ fn search(q: &str, sort: Sort, desc: bool, gen: &AtomicU64, my: u64) -> Option<R
     if gen.load(Ordering::Relaxed) != my {
         return None;
     }
-    let mut all: Vec<(u32, u64)> = parts.into_iter().flatten().collect();
-    let total = all.len();
-    // shortcut: Nome e Pasta com mais de CAP acertos cortam pela nota antes de ordenar (a chave de
-    // texto de milhões de acertos custaria centenas de MB); trocar se pedirem "todos por nome".
-    if !matches!(sort, Sort::Size | Sort::Date) {
-        keep_first(&mut all, false);
+    let mut all: Vec<RawHit> = parts.into_iter().flatten().collect();
+
+    // Agrupamento rápido em memória para `duplicados:` / `dupe:` em 2 passos com zero alocação de strings:
+    // Passo 1 descarta tamanhos únicos; Passo 2 ordena in-place por `(size, folded_name)` e mantém runs >= 2.
+    if query.dupes {
+        let mut size_counts: HashMap<u64, u32> = HashMap::with_capacity(all.len().min(65_536));
+        for h in &all {
+            let sz = vols[h.vi as usize].entries[h.idx as usize].size;
+            if sz > 0 {
+                *size_counts.entry(sz).or_insert(0) += 1;
+            }
+        }
+        if gen.load(Ordering::Relaxed) != my {
+            return None;
+        }
+        all.retain(|h| {
+            let sz = vols[h.vi as usize].entries[h.idx as usize].size;
+            size_counts.get(&sz).copied().unwrap_or(0) >= 2
+        });
+        drop(size_counts);
+        if gen.load(Ordering::Relaxed) != my {
+            return None;
+        }
+        all.sort_unstable_by(|a, b| {
+            let va = &vols[a.vi as usize];
+            let vb = &vols[b.vi as usize];
+            va.entries[a.idx as usize]
+                .size
+                .cmp(&vb.entries[b.idx as usize].size)
+                .then_with(|| cmp_folded_str(va.name(a.idx), vb.name(b.idx)))
+                .then_with(|| (a.vi, a.idx).cmp(&(b.vi, b.idx)))
+        });
+        if gen.load(Ordering::Relaxed) != my {
+            return None;
+        }
+        let mut write = 0usize;
+        let mut i = 0usize;
+        while i < all.len() {
+            let sz = vols[all[i].vi as usize].entries[all[i].idx as usize].size;
+            let name_i = vols[all[i].vi as usize].name(all[i].idx);
+            let mut j = i + 1;
+            while j < all.len() {
+                let vj = &vols[all[j].vi as usize];
+                if vj.entries[all[j].idx as usize].size != sz || cmp_folded_str(name_i, vj.name(all[j].idx)) != std::cmp::Ordering::Equal {
+                    break;
+                }
+                j += 1;
+            }
+            if j - i >= 2 {
+                for k in i..j {
+                    let mut h = all[k];
+                    if sort == Sort::Best {
+                        h.score = u64::MAX - sz;
+                    }
+                    all[write] = h;
+                    write += 1;
+                }
+            }
+            i = j;
+        }
+        all.truncate(write);
     }
-    let find = |k: u64| -> Option<(&Vol, u32)> {
-        let l = (k >> 32) as u8 as char;
-        vols.iter().find(|v| v.letter == l).map(|v| (v, k as u32))
-    };
-    let mut hits: Vec<u64> = match sort {
+
+    let total = all.len();
+    match sort {
         Sort::Best => {
-            all.sort_unstable();
-            all.into_iter().map(|(_, k)| k).collect()
+            let dupes = query.dupes;
+            let cmp = |a: &RawHit, b: &RawHit| {
+                let ord = if dupes {
+                    a.score
+                        .cmp(&b.score)
+                        .then_with(|| cmp_folded_str(vols[a.vi as usize].name(a.idx), vols[b.vi as usize].name(b.idx)))
+                        .then_with(|| (a.vi, a.idx).cmp(&(b.vi, b.idx)))
+                } else {
+                    a.score.cmp(&b.score).then_with(|| (a.vi, a.idx).cmp(&(b.vi, b.idx)))
+                };
+                if desc { ord.reverse() } else { ord }
+            };
+            keep_first_by(&mut all, cap, cmp);
+            all.sort_unstable_by(cmp);
         }
         Sort::Size | Sort::Date => {
-            let mut v: Vec<(u64, u64)> = all
-                .into_iter()
-                .map(|(_, k)| {
-                    let x = find(k).map_or(0, |(v, i)| {
-                        let e = &v.entries[i as usize];
-                        if sort == Sort::Size {
-                            e.size
-                        } else {
-                            e.mtime as u64
-                        }
-                    });
-                    (x, k)
-                })
-                .collect();
-            // O corte vem depois da chave: cortar pela nota deixaria de fora os maiores ou os mais novos.
-            keep_first(&mut v, desc);
-            v.sort_unstable();
-            v.into_iter().map(|(_, k)| k).collect()
+            for h in &mut all {
+                let e = &vols[h.vi as usize].entries[h.idx as usize];
+                h.score = if sort == Sort::Size { e.size } else { e.mtime as u64 };
+            }
+            let cmp = |a: &RawHit, b: &RawHit| {
+                let ord = a
+                    .score
+                    .cmp(&b.score)
+                    .then_with(|| cmp_folded_str(vols[a.vi as usize].name(a.idx), vols[b.vi as usize].name(b.idx)))
+                    .then_with(|| (a.vi, a.idx).cmp(&(b.vi, b.idx)));
+                if desc { ord.reverse() } else { ord }
+            };
+            keep_first_by(&mut all, cap, cmp);
+            all.sort_unstable_by(cmp);
         }
-        Sort::Name | Sort::Folder => {
-            let mut memo = HashMap::new();
-            let mut v: Vec<(Vec<u8>, u64)> = all
-                .into_iter()
-                .map(|(_, k)| {
-                    let mut s = Vec::new();
-                    if let Some((v, i)) = find(k) {
-                        if sort == Sort::Folder {
-                            if memo.len() > 200_000 {
-                                memo.clear();
-                            }
-                            s.extend_from_slice(dir_key(v, v.entries[i as usize].parent, &mut memo));
-                            s.push(0);
-                        }
-                        fold(v.name(i), &mut s);
-                    }
-                    (s, k)
-                })
-                .collect();
-            v.sort_unstable();
-            v.into_iter().map(|(_, k)| k).collect()
+        Sort::Name => {
+            // Compara nomes dobrados direto na arena contígua de cada volume sem alocar `Vec<u8>`,
+            // mantendo o top `cap` exato na ordem alfabética (sem truncar antes por `Sort::Best`).
+            let cmp = |a: &RawHit, b: &RawHit| {
+                let ord = cmp_folded_str(vols[a.vi as usize].name(a.idx), vols[b.vi as usize].name(b.idx))
+                    .then_with(|| (a.vi, a.idx).cmp(&(b.vi, b.idx)));
+                if desc { ord.reverse() } else { ord }
+            };
+            keep_first_by(&mut all, cap, cmp);
+            all.sort_unstable_by(cmp);
         }
-    };
-    if desc {
-        hits.reverse();
+        Sort::Folder => {
+            // Deduplica apenas pastas únicas numa única arena contígua e atribui rank ordinal denso `u32`,
+            // evitando centenas de milhares de alocações `Vec<u8>` e sem truncar antes por `Sort::Best`.
+            if gen.load(Ordering::Relaxed) != my {
+                return None;
+            }
+            let mut dir_arena: Vec<u8> = Vec::new();
+            let mut seen_dirs: HashSet<(u8, u32)> = HashSet::new();
+            let mut unique_dirs: Vec<(u8, u32, usize, usize)> = Vec::new();
+            let mut per_vol_memo: Vec<HashMap<u32, Vec<u8>>> = (0..vols.len()).map(|_| HashMap::new()).collect();
+            for h in &all {
+                let parent = vols[h.vi as usize].entries[h.idx as usize].parent;
+                if seen_dirs.insert((h.vi, parent)) {
+                    let bytes = dir_key(&vols[h.vi as usize], parent, &mut per_vol_memo[h.vi as usize]);
+                    let off = dir_arena.len();
+                    let len = bytes.len();
+                    dir_arena.extend_from_slice(bytes);
+                    unique_dirs.push((h.vi, parent, off, len));
+                }
+            }
+            drop(per_vol_memo);
+            drop(seen_dirs);
+            if gen.load(Ordering::Relaxed) != my {
+                return None;
+            }
+            unique_dirs.sort_unstable_by(|a, b| {
+                dir_arena[a.2..a.2 + a.3]
+                    .cmp(&dir_arena[b.2..b.2 + b.3])
+                    .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+            });
+            let mut dir_rank: HashMap<(u8, u32), u32> = HashMap::with_capacity(unique_dirs.len());
+            for (rank, &(vi, parent, _, _)) in unique_dirs.iter().enumerate() {
+                dir_rank.insert((vi, parent), rank as u32);
+            }
+            for h in &mut all {
+                let parent = vols[h.vi as usize].entries[h.idx as usize].parent;
+                h.score = dir_rank.get(&(h.vi, parent)).copied().unwrap_or(u32::MAX) as u64;
+            }
+            let cmp = |a: &RawHit, b: &RawHit| {
+                let ord = a
+                    .score
+                    .cmp(&b.score)
+                    .then_with(|| cmp_folded_str(vols[a.vi as usize].name(a.idx), vols[b.vi as usize].name(b.idx)))
+                    .then_with(|| (a.vi, a.idx).cmp(&(b.vi, b.idx)));
+                if desc { ord.reverse() } else { ord }
+            };
+            keep_first_by(&mut all, cap, cmp);
+            all.sort_unstable_by(cmp);
+        }
     }
+    let hits: Vec<u64> = all.into_iter().map(|h| key(vols[h.vi as usize].letter, h.idx)).collect();
     Some(Results { query: q.to_string(), hits, total, ms: t0.elapsed().as_millis() as u32 })
 }
 
-/// Uma pesquisa por vez: a nova cancela a anterior no meio.
-#[derive(Clone, Default)]
+fn search(q: &str, sort: Sort, desc: bool, gen: &AtomicU64, my: u64) -> Option<Results> {
+    touch();
+    let vols = IX.vols.read().unwrap();
+    search_vols_cap(&vols, q, sort, desc, gen, my, now_secs(), local_utc_offset(), CAP)
+}
+
+struct SearchJob {
+    gen: u64,
+    query: String,
+    sort: Sort,
+    desc: bool,
+    notify: isize,
+    msg: u32,
+    tag: usize,
+}
+
+struct WorkerSlot {
+    job: Option<SearchJob>,
+    stop: bool,
+}
+
+struct WorkerShared {
+    gen: AtomicU64,
+    pending: Mutex<WorkerSlot>,
+    cv: Condvar,
+}
+
+struct WorkerGuard {
+    shared: Arc<WorkerShared>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.shared.gen.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut slot = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            slot.job = None;
+            slot.stop = true;
+        }
+        self.shared.cv.notify_all();
+        if let Some(h) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn worker_loop(shared: Arc<WorkerShared>, out: Arc<Mutex<Option<Results>>>) {
+    loop {
+        let job = {
+            let mut slot = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if slot.stop {
+                    return;
+                }
+                if let Some(j) = slot.job.take() {
+                    break j;
+                }
+                slot = shared.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if shared.gen.load(Ordering::Acquire) != job.gen {
+            continue;
+        }
+        if let Some(r) = search(&job.query, job.sort, job.desc, &shared.gen, job.gen) {
+            let published = {
+                let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.gen.load(Ordering::Acquire) == job.gen {
+                    *guard = Some(r);
+                    true
+                } else {
+                    false
+                }
+            };
+            if published && job.notify != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(job.notify as *mut c_void)), job.msg, WPARAM(job.tag), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+/// Uma pesquisa por vez em worker persistente estacionado (coalescência de teclas sem spawn por tecla).
+#[derive(Clone)]
 pub struct Searcher {
-    gen: Arc<AtomicU64>,
+    worker: Arc<WorkerGuard>,
     pub out: Arc<Mutex<Option<Results>>>,
+}
+
+impl Default for Searcher {
+    fn default() -> Self {
+        let shared = Arc::new(WorkerShared {
+            gen: AtomicU64::new(0),
+            pending: Mutex::new(WorkerSlot { job: None, stop: false }),
+            cv: Condvar::new(),
+        });
+        Self {
+            worker: Arc::new(WorkerGuard { shared, handle: Mutex::new(None) }),
+            out: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl Searcher {
     /// O resultado chega em `out`, e `msg` avisa a janela `notify` com `tag`.
     pub fn run(&self, q: &str, sort: Sort, desc: bool, notify: isize, msg: u32, tag: usize) {
-        let my = self.gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let (gen, out, q) = (self.gen.clone(), self.out.clone(), q.to_string());
-        let _ = std::thread::Builder::new().name("pesquisa".into()).spawn(move || {
-            if let Some(r) = search(&q, sort, desc, &gen, my) {
-                if gen.load(Ordering::Relaxed) == my {
-                    *out.lock().unwrap() = Some(r);
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(notify as *mut c_void)), msg, WPARAM(tag), LPARAM(0));
-                    }
+        {
+            let mut slot = self.worker.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let my = self.worker.shared.gen.fetch_add(1, Ordering::Release) + 1;
+            slot.job = Some(SearchJob {
+                gen: my,
+                query: q.to_string(),
+                sort,
+                desc,
+                notify,
+                msg,
+                tag,
+            });
+        }
+        {
+            let mut handle = self.worker.handle.lock().unwrap_or_else(|e| e.into_inner());
+            if handle.is_none() {
+                let shared = self.worker.shared.clone();
+                let out = self.out.clone();
+                if let Ok(h) = std::thread::Builder::new().name("pesquisa".into()).spawn(move || worker_loop(shared, out)) {
+                    *handle = Some(h);
                 }
             }
-        });
+        }
+        self.worker.shared.cv.notify_one();
     }
 
     pub fn clear(&self) {
-        self.gen.fetch_add(1, Ordering::Relaxed);
-        *self.out.lock().unwrap() = None;
+        {
+            let mut slot = self.worker.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.worker.shared.gen.fetch_add(1, Ordering::Release);
+            slot.job = None;
+        }
+        let mut guard = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        self.worker.shared.gen.fetch_add(1, Ordering::Release);
+        *guard = None;
     }
 }
 
@@ -1963,7 +2867,7 @@ mod tests {
             letter: 'Q',
             ntfs: true,
             entries: vec![Entry::default(); 3],
-            masks: vec![0u32; 3],
+            masks: vec![0u64; 3],
             names: Vec::new(),
             root: 0,
             serial: 0xABCD,
@@ -1980,13 +2884,67 @@ mod tests {
         v.set_name(1, "pasta");
         v.set_name(2, "ação.txt");
         assert!(save(&dir, &v));
+        // Verifica cabeçalho PRX2 e máscaras de 64 bits persistidas.
+        let raw = std::fs::read(file_for(&dir, 'Q')).unwrap();
+        assert_eq!(&raw[0..4], MAGIC_V2);
         let w = load(&dir, 'Q').expect("lê o que gravou");
         assert!(load(&dir, 'R').is_none());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((w.ntfs, w.root, w.serial, w.journal, w.next_usn, w.built, w.files), (true, 0, 0xABCD, 7, -5, 99, 2));
         assert_eq!(w.path(2), r"Q:\pasta\ação.txt");
         assert_eq!((w.entries[1].size, w.entries[2].mtime, w.entries[2].parent), (1 << 40, 34, 1));
+        assert_eq!(w.masks, v.masks);
         assert!(!w.dirty && !w.live);
+    }
+
+    #[test]
+    fn loads_legacy_prx1_and_rebuilds_64bit_masks() {
+        let dir = std::env::temp_dir().join(format!("prisma-idx-v1-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut v = Vol {
+            letter: 'P',
+            ntfs: true,
+            entries: vec![Entry::default(); 3],
+            masks: vec![0u64; 3],
+            names: Vec::new(),
+            root: 0,
+            serial: 0x1234,
+            journal: 9,
+            next_usn: 42,
+            built: 500,
+            garbage: 0,
+            dirty: false,
+            files: 2,
+            live: false,
+        };
+        v.entries[1] = Entry { parent: 0, flags: USED | DIR, mtime: 10, size: 0, ..Default::default() };
+        v.entries[2] = Entry { parent: 1, flags: USED, mtime: 20, size: 99, ..Default::default() };
+        v.set_name(1, "Docs");
+        v.set_name(2, "Relatório.pdf");
+
+        // Serializa manualmente no formato legado PRX1 (sem vetor de máscaras).
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC_V1);
+        bytes.extend_from_slice(&[b'P', 1, 0, 0]);
+        bytes.extend_from_slice(&v.root.to_le_bytes());
+        bytes.extend_from_slice(&v.serial.to_le_bytes());
+        bytes.extend_from_slice(&v.journal.to_le_bytes());
+        bytes.extend_from_slice(&v.next_usn.to_le_bytes());
+        bytes.extend_from_slice(&v.built.to_le_bytes());
+        bytes.extend_from_slice(&v.files.to_le_bytes());
+        bytes.extend_from_slice(&(v.entries.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(v.names.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 4]);
+        let raw_entries = unsafe { std::slice::from_raw_parts(v.entries.as_ptr() as *const u8, v.entries.len() * std::mem::size_of::<Entry>()) };
+        bytes.extend_from_slice(raw_entries);
+        bytes.extend_from_slice(&v.names);
+        std::fs::write(file_for(&dir, 'P'), &bytes).unwrap();
+
+        let w = load(&dir, 'P').expect("carrega PRX1 legado");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(w.path(2), r"P:\Docs\Relatório.pdf");
+        assert_eq!(w.masks[2], name_mask("Relatório.pdf"));
+        assert!(w.dirty, "PRX1 carregado deve marcar dirty para upgrade para PRX2");
     }
 
     /// Disco Q: com a raiz do NTFS (5) e espaço até o registro 40.
@@ -1995,7 +2953,7 @@ mod tests {
             letter: 'Q',
             ntfs: true,
             entries: vec![Entry::default(); 40],
-            masks: vec![0u32; 40],
+            masks: vec![0u64; 40],
             names: Vec::new(),
             root: NTFS_ROOT,
             serial: 0,
@@ -2012,6 +2970,10 @@ mod tests {
     }
 
     fn put(v: &mut Vol, i: u32, parent: u32, name: &str, dir: bool) {
+        if i as usize >= v.entries.len() {
+            v.entries.resize(i as usize + 1, Entry::default());
+            v.masks.resize(i as usize + 1, 0);
+        }
         v.entries[i as usize] = Entry { parent, flags: USED | if dir { DIR } else { 0 }, ..Default::default() };
         v.set_name(i, name);
     }
@@ -2031,6 +2993,26 @@ mod tests {
         r[56..58].copy_from_slice(&(w.len() as u16).to_le_bytes());
         r[58..60].copy_from_slice(&60u16.to_le_bytes());
         r[60..60 + w.len()].copy_from_slice(&w);
+        r
+    }
+
+    /// Registro USN V3 (128-bit FileId) como o Windows 8+/11 entrega.
+    fn usn_v3(frn_lo: u64, frn_hi: u64, parent_lo: u64, parent_hi: u64, reason: u32, dir: bool, name: &str) -> Vec<u8> {
+        let w: Vec<u8> = name.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        let len = (76 + w.len() + 7) & !7;
+        let mut r = vec![0u8; len];
+        r[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        r[4..6].copy_from_slice(&3u16.to_le_bytes());
+        r[8..16].copy_from_slice(&frn_lo.to_le_bytes());
+        r[16..24].copy_from_slice(&frn_hi.to_le_bytes());
+        r[24..32].copy_from_slice(&parent_lo.to_le_bytes());
+        r[32..40].copy_from_slice(&parent_hi.to_le_bytes());
+        r[48..56].copy_from_slice(&((11_644_473_600u64 + 2000) * 10_000_000).to_le_bytes());
+        r[56..60].copy_from_slice(&reason.to_le_bytes());
+        r[68..72].copy_from_slice(&(if dir { 0x10u32 } else { 0x20 }).to_le_bytes());
+        r[72..74].copy_from_slice(&(w.len() as u16).to_le_bytes());
+        r[74..76].copy_from_slice(&76u16.to_le_bytes());
+        r[76..76 + w.len()].copy_from_slice(&w);
         r
     }
 
@@ -2061,10 +3043,41 @@ mod tests {
         assert!(!v.live_entry(101));
     }
 
+    #[test]
+    fn usn_v3_and_deleted_directory_subtree_pruning() {
+        assert_eq!(std::mem::size_of::<ReadUsnV1>(), 48);
+        let mut v = vol();
+        let mut refresh = HashMap::new();
+        // Mistura V3 válido (high-64 == 0), V3 com high-64 != 0 (ignorado sem perder cursor) e acentos/emoji.
+        let batch = [
+            usn_v3(30 | (2 << 48), 0, 5, 0, R_CREATE | R_CLOSE, true, "Projeto_🚀"),
+            usn_v3(99, 1, 5, 0, R_CREATE | R_CLOSE, false, "ignorado_128bit.bin"),
+            usn_v3(31 | (2 << 48), 0, 30, 0, R_CREATE | R_CLOSE, true, "Subpasta"),
+            usn_v3(32 | (2 << 48), 0, 31, 0, R_CREATE | R_DATA | R_CLOSE, false, "Relatório_Final.pdf"),
+            usn_v3(33 | (2 << 48), 0, 5, 0, R_CREATE | R_CLOSE, false, "raiz.txt"),
+        ]
+        .concat();
+        assert!(apply(&mut v, &batch, &mut refresh));
+        assert_eq!(v.path(32), r"Q:\Projeto_🚀\Subpasta\Relatório_Final.pdf");
+        assert_eq!(v.path(33), r"Q:\raiz.txt");
+        assert!(!v.live_entry(99), "ID 128-bit com metade alta != 0 deve ser pulado");
+        assert_eq!(v.files, 4);
+        assert!(refresh.contains_key(&32));
+
+        // Apagar a pasta raiz da subárvore (30) deve podar 31 e 32 imediatamente.
+        assert!(apply(&mut v, &usn_v3(30, 0, 5, 0, R_DELETE | R_CLOSE, true, "Projeto_🚀"), &mut refresh));
+        assert!(!v.live_entry(30));
+        assert!(!v.live_entry(31));
+        assert!(!v.live_entry(32));
+        assert!(!refresh.contains_key(&32));
+        assert!(v.live_entry(33));
+        assert_eq!(v.files, 1);
+    }
+
     fn hits(v: &Vol, q: &str) -> Vec<u32> {
         let q = Query::parse(q);
-        let mut s = Scratch { folded: Vec::new(), path: Vec::new(), memo: HashMap::new() };
-        (0..v.entries.len() as u32).filter(|&i| matches(v, i, &q, q.rank_term(), &mut s).is_some()).collect()
+        let mut s = Scratch::new();
+        (0..v.entries.len() as u32).filter(|&i| matches(v, i, &q, q.rank_term(), true, &mut s).is_some()).collect()
     }
 
     #[test]
@@ -2104,10 +3117,10 @@ mod tests {
     #[test]
     fn cap_keeps_the_right_end() {
         let mut v: Vec<u64> = (0..CAP as u64 + 5).collect();
-        keep_first(&mut v, true);
+        keep_first_by(&mut v, CAP, |a, b| b.cmp(a));
         assert_eq!((v.len(), v.iter().min()), (CAP, Some(&5)));
         let mut v: Vec<u64> = (0..CAP as u64 + 5).rev().collect();
-        keep_first(&mut v, false);
+        keep_first_by(&mut v, CAP, |a, b| a.cmp(b));
         assert_eq!(v.iter().max(), Some(&(CAP as u64 - 1)));
     }
 
@@ -2117,9 +3130,13 @@ mod tests {
         let q = Query::parse("relatorio");
         assert_ne!(q.req_mask, 0);
         assert_eq!(m_rel & q.req_mask, q.req_mask);
-        // Palavra com letra ausente ('z') é rejeitada só pela máscara de 32 bits.
+        // Palavra com letra ausente ('z') é rejeitada só pela máscara de 64 bits.
         let q_miss = Query::parse("zebra");
         assert_ne!(m_rel & q_miss.req_mask, q_miss.req_mask);
+        // Bigramas rejeitam combinações de letras existentes fora de ordem ("cat" vs "tac").
+        let m_cat = name_mask("cat");
+        let q_tac = Query::parse("tac");
+        assert_ne!(m_cat & q_tac.req_mask, q_tac.req_mask);
         // Glob ignora '*' e '?' ao calcular bits obrigatórios.
         let q_glob = Query::parse("*.pdf");
         assert_eq!(m_rel & q_glob.req_mask, q_glob.req_mask);
@@ -2145,8 +3162,8 @@ mod tests {
         let now = (civil_to_unix(2026, 6, 15).unwrap() + 12 * 3600) as u64;
         let run_at = |q: &str| -> Vec<u32> {
             let parsed = Query::parse_at(q, now, 0);
-            let mut s = Scratch { folded: Vec::new(), path: Vec::new(), memo: HashMap::new() };
-            (0..v.entries.len() as u32).filter(|&i| matches(&v, i, &parsed, parsed.rank_term(), &mut s).is_some()).collect()
+            let mut s = Scratch::new();
+            (0..v.entries.len() as u32).filter(|&i| matches(&v, i, &parsed, parsed.rank_term(), true, &mut s).is_some()).collect()
         };
 
         assert_eq!(run_at("size:>100mb"), vec![31, 32]);
@@ -2160,6 +3177,169 @@ mod tests {
         assert_eq!(run_at("dm:2026-06"), vec![31, 32]);
         assert_eq!(run_at("dm:>2026-06-14"), vec![32]);
         assert_eq!(run_at("size:>100mb dm:hoje .iso"), vec![32]);
+    }
+
+    #[test]
+    fn rich_query_filters_tipo_or_vazio_and_duplicados() {
+        let mut v1 = vol();
+        put(&mut v1, 30, 5, "clipe.mp4", false);
+        v1.entries[30].size = 5000;
+        put(&mut v1, 31, 5, "foto.WEBP", false);
+        v1.entries[31].size = 2000;
+        put(&mut v1, 32, 5, "musica.flac", false);
+        v1.entries[32].size = 8000;
+        put(&mut v1, 33, 5, "contrato.docx", false);
+        v1.entries[33].size = 1500;
+        put(&mut v1, 34, 5, "main.rs", false);
+        v1.entries[34].size = 900;
+        put(&mut v1, 35, 5, "backup.7z", false);
+        v1.entries[35].size = 9000;
+        put(&mut v1, 36, 5, "app.exe", false);
+        v1.entries[36].size = 4000;
+        put(&mut v1, 37, 5, "zerado.log", false);
+        v1.entries[37].size = 0;
+        put(&mut v1, 38, 5, "pasta_vazia", true);
+        v1.entries[38].size = 0;
+
+        assert_eq!(hits(&v1, "tipo:video"), vec![30]);
+        assert_eq!(hits(&v1, "type:image"), vec![31]);
+        assert_eq!(hits(&v1, "tipo:som"), vec![32]);
+        assert_eq!(hits(&v1, "tipo:doc"), vec![33]);
+        assert_eq!(hits(&v1, "tipo:codigo"), vec![34]);
+        assert_eq!(hits(&v1, "type:archive"), vec![35]);
+        assert_eq!(hits(&v1, "tipo:exe"), vec![36]);
+        assert_eq!(hits(&v1, "tipo:video|audio"), vec![30, 32]);
+        assert_eq!(hits(&v1, "ext:mp4|webp"), vec![30, 31]);
+        assert_eq!(hits(&v1, "clipe|contrato|backup"), vec![30, 33, 35]);
+        assert_eq!(hits(&v1, "vazio:"), vec![37]);
+        assert_eq!(hits(&v1, "empty:"), vec![37]);
+        // Unicode que altera tamanho em bytes ao dobrar para minúsculas não pode gerar pânico.
+        let _ = Query::parse("vazio:ẞ duplicados:İİİİİİİ tipo:video");
+
+        // Segundo volume com um duplicado exato (mesmo nome dobrado e mesmo tamanho > 0) e um de tamanho diferente.
+        let mut v2 = vol();
+        v2.letter = 'R';
+        put(&mut v2, 30, 5, "CLIPE.MP4", false);
+        v2.entries[30].size = 5000;
+        put(&mut v2, 31, 5, "foto.webp", false);
+        v2.entries[31].size = 9999; // tamanho diferente: não é duplicado
+        put(&mut v2, 32, 5, "zerado.log", false);
+        v2.entries[32].size = 0; // size == 0: ignorado em duplicados
+
+        let gen = AtomicU64::new(0);
+        let r = search_vols_cap(&[v1, v2], "duplicados:", Sort::Best, false, &gen, 0, 1000, 0, CAP).unwrap();
+        assert_eq!(r.total, 2);
+        assert_eq!(r.hits, vec![key('Q', 30), key('R', 30)]);
+    }
+
+    #[test]
+    fn relevance_ranking_prefers_exact_stem_word_boundary_depth_and_recency() {
+        let mut v = vol();
+        put(&mut v, 30, 5, "a", true);
+        put(&mut v, 31, 30, "b", true);
+        put(&mut v, 32, 31, "c", true);
+
+        // Tier 0: nome exato
+        put(&mut v, 40, 5, "note", false);
+        v.entries[40].mtime = 100;
+        // Tier 1: stem exato (mais raso vs mais fundo)
+        put(&mut v, 41, 5, "note.txt", false);
+        v.entries[41].mtime = 100;
+        put(&mut v, 42, 32, "note.txt", false);
+        v.entries[42].mtime = 900;
+        // Tier 2: prefixo inicial com fronteira
+        put(&mut v, 43, 5, "note_2026.txt", false);
+        v.entries[43].mtime = 100;
+        // Tier 3: fronteira interna camelCase / separador
+        put(&mut v, 44, 5, "myNote.txt", false);
+        v.entries[44].mtime = 200;
+        put(&mut v, 45, 5, "myNote.txt", false);
+        v.entries[45].mtime = 800; // mais recente vence desempate
+        // Tier 4: prefixo geral sem fronteira
+        put(&mut v, 46, 5, "notebook.txt", false);
+        v.entries[46].mtime = 900;
+        // Tier 5: substring no meio
+        put(&mut v, 47, 5, "denote.txt", false);
+        v.entries[47].mtime = 999;
+
+        let gen = AtomicU64::new(0);
+        let r = search_vols_cap(&[v], "note", Sort::Best, false, &gen, 0, 1000, 0, CAP).unwrap();
+        let got: Vec<u32> = r.hits.into_iter().map(|k| k as u32).collect();
+        assert_eq!(got, vec![40, 41, 42, 43, 45, 44, 46, 47]);
+    }
+
+    #[test]
+    fn arena_sorting_handles_over_200_items_without_premature_truncation() {
+        let mut v = vol();
+        put(&mut v, 30, 5, "z_dir", true);
+        put(&mut v, 31, 5, "a_dir", true);
+        // Cria 260 arquivos: os alfabeticamente primeiros têm pior score Sort::Best (substring longa em pasta funda).
+        for i in 0..260u32 {
+            let id = 40 + i;
+            let parent = if i % 2 == 0 { 30 } else { 31 };
+            let name = if i == 255 {
+                "aaa_best_alpha_item.dat".to_string()
+            } else if i == 256 {
+                "áab_accent_item.dat".to_string()
+            } else {
+                format!("item_{i:03}.dat")
+            };
+            put(&mut v, id, parent, &name, false);
+            v.entries[id as usize].size = (i as u64 + 1) * 10;
+            v.entries[id as usize].mtime = 1000 + i;
+        }
+
+        let gen = AtomicU64::new(0);
+        // Com cap=5 sobre 260 itens, Sort::Name ainda devolve os 5 verdadeiros primeiros alfabeticamente!
+        let by_name = search_vols_cap(&[v], "item", Sort::Name, false, &gen, 0, 2000, 0, 5).unwrap();
+        assert_eq!(by_name.total, 260);
+        assert_eq!(by_name.hits.len(), 5);
+        assert_eq!(by_name.hits[0] as u32, 40 + 255); // aaa_best_alpha_item.dat
+        assert_eq!(by_name.hits[1] as u32, 40 + 256); // áab_accent_item.dat
+        assert_eq!(by_name.hits[2] as u32, 40); // item_000.dat
+    }
+
+    #[test]
+    fn folder_sort_orders_by_folder_path_then_name_without_truncation() {
+        let mut v = vol();
+        put(&mut v, 30, 5, "zeta", true);
+        put(&mut v, 31, 5, "alpha", true);
+        for i in 0..220u32 {
+            put(&mut v, 40 + i, 30, &format!("doc_{i:03}.txt"), false);
+        }
+        // Único item na pasta `alpha` (deve vir primeiro em Sort::Folder mesmo com cap=3).
+        put(&mut v, 300, 31, "zzz_doc.txt", false);
+
+        let gen = AtomicU64::new(0);
+        let r = search_vols_cap(&[v], "doc", Sort::Folder, false, &gen, 0, 2000, 0, 3).unwrap();
+        assert_eq!(r.total, 221);
+        assert_eq!(r.hits.len(), 3);
+        assert_eq!(r.hits[0] as u32, 300);
+        assert_eq!(r.hits[1] as u32, 40);
+        assert_eq!(r.hits[2] as u32, 41);
+    }
+
+    #[test]
+    fn persistent_searcher_coalesces_and_drops_cleanly() {
+        let s = Searcher::default();
+        // Várias chamadas rápidas com notify = 0: worker único estacionado coalesce para a última consulta.
+        for q in ["a", "ab", "abc", "abcd", "final_q"] {
+            s.run(q, Sort::Best, false, 0, 0, 0);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let res = loop {
+            if let Some(r) = s.out.lock().unwrap().take() {
+                if r.query == "final_q" {
+                    break Some(r);
+                }
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(res.map(|r| r.query), Some("final_q".to_string()));
+        drop(s);
     }
 }
 
