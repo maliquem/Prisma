@@ -3,7 +3,7 @@
 //! de administrador que continua o que o Windows negou. O motor fica em `sys::erase`.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,9 +30,9 @@ enum Pick {
     Close,
 }
 
-/// O que a janela mostra, copiado do trabalho a cada quadro.
+/// O que a janela mostra, lido sem clonar `errors` ou `refused` a cada tick de 100 ms.
 #[derive(Clone, Default)]
-struct View {
+struct View<'a> {
     /// Ainda perguntando.
     asking: bool,
     admin: bool,
@@ -49,8 +49,8 @@ struct View {
     step: u8,
     current: String,
     /// (item, motivo) dos itens que o Prisma não apaga.
-    refused: Vec<(String, String)>,
-    errors: Vec<(String, String)>,
+    refused: &'a [(String, String)],
+    errors: &'a [(String, String)],
 }
 
 struct Win {
@@ -60,6 +60,8 @@ struct Win {
     pos: (i32, i32),
     items: Vec<PathBuf>,
     refused: Vec<(String, String)>,
+    cached_error_rev: usize,
+    cached_errors: Vec<(String, String)>,
     admin: bool,
     /// A contagem roda à parte e para quando a pessoa confirma.
     count: Arc<State>,
@@ -105,7 +107,7 @@ fn file_name(p: &str) -> String {
     std::path::Path::new(p).file_name().map_or(p.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-fn title(v: &View) -> String {
+fn title(v: &View<'_>) -> String {
     let errs = v.errors.len();
     match v.phase {
         _ if v.asking => tr("Apagar para sempre?").into_owned(),
@@ -123,7 +125,7 @@ fn amount(files: u64, bytes: u64) -> String {
     format!("{n}, {}", size_text(bytes))
 }
 
-fn step_text(v: &View) -> String {
+fn step_text(v: &View<'_>) -> String {
     let name = file_name(&v.current);
     match v.step {
         erase::STEP_OWNER => tr(&format!("Tomando posse de {}", name)).into_owned(),
@@ -141,7 +143,7 @@ fn lines_height(n: usize) -> f32 {
     }
 }
 
-fn height(v: &View) -> f32 {
+fn height(v: &View<'_>) -> f32 {
     let body = if v.asking { 196.0 } else { 150.0 };
     let notes = if v.asking { 0.0 } else { (v.pending > 0) as u8 as f32 * 20.0 + v.plan_b as u8 as f32 * 20.0 };
     body + notes + lines_height(v.refused.len()) + lines_height(v.errors.len()) + 66.0
@@ -167,7 +169,7 @@ fn list(c: &Canvas, x: f32, w: f32, y: &mut f32, head: &str, rows: &[(String, St
 }
 
 /// Desenha a janela e devolve as áreas que se clicam.
-fn draw(c: &Canvas, r: Rect, v: &View, hover: Option<usize>) -> Vec<(Rect, Pick)> {
+fn draw(c: &Canvas, r: Rect, v: &View<'_>, hover: Option<usize>) -> Vec<(Rect, Pick)> {
     let mut hits = Vec::new();
     c.round(r, 12.0, CARD);
     c.round_line(r, 12.0, BORDER, 1.0);
@@ -244,10 +246,19 @@ fn names(items: &[PathBuf]) -> (String, String) {
     }
 }
 
-fn view(o: &Win) -> View {
+fn sync_errors(o: &mut Win) {
+    let rev = o.st.error_rev.load(Acquire);
+    if rev != o.cached_error_rev {
+        o.cached_errors = o.st.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        o.cached_error_rev = rev;
+    }
+}
+
+fn repaint(o: &mut Win) {
+    sync_errors(o);
     let st = if o.asking { &o.count } else { &o.st };
     let (name, parent) = names(&o.items);
-    View {
+    let v = View {
         asking: o.asking,
         admin: o.admin,
         phase: o.st.phase.load(Relaxed),
@@ -262,16 +273,13 @@ fn view(o: &Win) -> View {
         plan_b: o.st.plan_b.load(Relaxed),
         step: st.step.load(Relaxed),
         current: st.current.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        refused: o.refused.clone(),
-        errors: o.st.errors.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    }
-}
-
-fn repaint(o: &mut Win) {
-    let v = view(o);
+        refused: &o.refused,
+        errors: &o.cached_errors,
+    };
     let hover = o.hover;
+    let h = height(&v);
     let mut hits = Vec::new();
-    o.layer.paint(o.pos.0, o.pos.1, W, height(&v), |c, r| hits = draw(c, r, &v, hover));
+    o.layer.paint(o.pos.0, o.pos.1, W, h, |c, r| hits = draw(c, r, &v, hover));
     o.hits = hits;
 }
 
@@ -333,7 +341,7 @@ fn hand_off(h: HWND, o: &mut Win) {
         let _ = std::fs::remove_file(&path);
     }
     let first = o.st.denied.lock().unwrap_or_else(|e| e.into_inner()).first().map(|p| p.display().to_string()).unwrap_or_default();
-    o.st.errors.lock().unwrap_or_else(|e| e.into_inner()).push((first, tr("O Windows não deu a permissão de administrador").into_owned()));
+    o.st.push_error(first, tr("O Windows não deu a permissão de administrador").into_owned());
     o.st.phase.store(erase::DONE, Relaxed);
     record(&o.st, &o.items, o.base);
     o.done_at = Some(Instant::now());
@@ -420,12 +428,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let finished = !o.asking && !running(o);
                 if !finished || o.done_at.is_none() {
                     repaint(o);
+                } else {
+                    sync_errors(o);
                 }
                 if finished {
                     o.done_at.get_or_insert(now);
                 }
                 // Tudo saiu, sem erro nem nada para o reinício: fecha sozinha depois de mostrar.
-                let clean = o.st.phase.load(Relaxed) == erase::DONE && o.st.errors.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && o.st.pending.load(Relaxed) == 0 && o.refused.is_empty();
+                let clean = o.st.phase.load(Relaxed) == erase::DONE && o.cached_errors.is_empty() && o.st.error_rev.load(Acquire) == 0 && o.st.pending.load(Relaxed) == 0 && o.refused.is_empty();
                 if finished && clean && o.done_at.is_some_and(|at| now.duration_since(at).as_millis() >= 1200) {
                     close(h, o);
                 }
@@ -477,6 +487,8 @@ fn open(items: Vec<PathBuf>, admin: bool, ask: bool, base: (u64, u64)) {
             pos,
             items,
             refused,
+            cached_error_rev: 0,
+            cached_errors: Vec::new(),
             admin,
             count: count.clone(),
             st: Arc::new(State::default()),
@@ -542,10 +554,11 @@ fn test(dir: &str) {
             ..Default::default()
         };
         let errors = vec![("D:\\Programas\\WindowsApps antigo\\app.dll".to_string(), tr("Em uso por outro programa").into_owned())];
+        let refused = vec![("C:\\Windows".into(), tr("Pasta do Windows ou do Prisma").into_owned())];
         let views = [
-            View { refused: vec![("C:\\Windows".into(), tr("Pasta do Windows ou do Prisma").into_owned())], ..base() },
+            View { refused: &refused, ..base() },
             View { asking: false, admin: true, phase: erase::DELETING, counted: true, done: 8_000, freed: 2_000_000_000, step: erase::STEP_PLAN_B, current: "D:\\Programas\\WindowsApps antigo\\x".into(), ..base() },
-            View { asking: false, admin: true, phase: erase::DONE, counted: true, done: 12_344, freed: 3_650_000_000, pending: 1, plan_b: true, errors, ..base() },
+            View { asking: false, admin: true, phase: erase::DONE, counted: true, done: 12_344, freed: 3_650_000_000, pending: 1, plan_b: true, errors: &errors, ..base() },
             View { asking: false, phase: erase::DONE, counted: true, done: 12_345, freed: 3_650_722_201, name: tr("3 itens").into_owned(), ..base() },
         ];
         std::env::set_var("PRISMA_LAYER_DUMP", dir);

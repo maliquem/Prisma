@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex};
 
 use windows::Win32::Foundation::HANDLE;
@@ -48,6 +48,8 @@ pub struct State {
     pub step: AtomicU8,
     pub current: Mutex<String>,
     pub cancel: AtomicBool,
+    /// Revisão monotônica de `errors` para a janela só clonar quando houver erro novo.
+    pub error_rev: AtomicUsize,
     /// (caminho, motivo).
     pub errors: Mutex<Vec<(String, String)>>,
     /// Itens escolhidos com algo que ficou por permissão ou em uso (só sem administrador).
@@ -56,7 +58,12 @@ pub struct State {
 
 impl State {
     fn error(&self, p: &Path, why: &str) {
-        self.errors.lock().unwrap_or_else(|e| e.into_inner()).push((p.display().to_string(), why.to_string()));
+        self.push_error(p.display().to_string(), why.to_string());
+    }
+
+    pub fn push_error(&self, path: String, why: String) {
+        self.errors.lock().unwrap_or_else(|e| e.into_inner()).push((path, why));
+        self.error_rev.fetch_add(1, Release);
     }
 }
 
@@ -154,6 +161,7 @@ const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
 const ERR_DENIED: u32 = 5;
 const ERR_IN_USE: u32 = 32;
+const ERR_LOCK_VIOLATION: u32 = 33;
 const ERR_NOT_EMPTY: u32 = 145;
 
 /// Abre `name` dentro da pasta `dir`, sem seguir link. Com os privilégios de backup ligados, a
@@ -419,11 +427,12 @@ impl Ctx {
                 }
                 return;
             }
-        } else if matches!(err, ERR_DENIED | ERR_IN_USE) {
+        } else if matches!(err, ERR_DENIED | ERR_IN_USE | ERR_LOCK_VIOLATION) {
             self.denied(top);
         }
         if count {
-            self.st.error(p, &super::copy::reason(&std::io::Error::from_raw_os_error(err as i32)));
+            let io_e = std::io::Error::from_raw_os_error(err as i32);
+            self.st.error(p, &super::copy::reason_for_path(p, &io_e));
         }
     }
 
@@ -989,6 +998,7 @@ mod tests {
         let errs = st.errors.lock().unwrap().clone();
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert_eq!(errs[0].1, "Em uso por outro programa");
+        assert_eq!(st.error_rev.load(std::sync::atomic::Ordering::Acquire), 1);
         // Sem administrador, o que ficou vai para a cópia de administrador.
         assert_eq!(st.phase.load(Relaxed), NEED_ADMIN);
         assert_eq!(*st.denied.lock().unwrap(), vec![top.clone()]);

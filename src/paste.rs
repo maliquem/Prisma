@@ -3,8 +3,9 @@
 //! (página Cópias ou agenda: a lista vem num arquivo temporário). O motor fica em `sys::copy`;
 //! ao terminar, a cópia vai para o histórico (`sys::copylist`).
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -28,20 +29,27 @@ const MAX_ERRORS: usize = 5;
 /// Pontos do gráfico de velocidade, um a cada meio segundo; os mais velhos saem.
 const SAMPLES: usize = 120;
 /// Onde começa a lista de erros.
-const BODY: f32 = 384.0;
+const BODY: f32 = 418.0;
+const BW_PRESETS: [(&str, u64); 4] = [
+    ("Sem limite", 0),
+    ("50 MB/s", 50 << 20),
+    ("150 MB/s", 150 << 20),
+    ("300 MB/s", 300 << 20),
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pick {
     Policy(u8),
     Verify,
     CloseDone,
+    Limit(u64),
     Pause,
     Retry,
     Close,
 }
 
-/// O que a janela mostra, copiado do estado do trabalho a cada quadro.
-struct View {
+/// O que a janela mostra, lido sem clonar `errors` ou `samples` a cada tick de 100 ms.
+struct View<'a> {
     dest: String,
     dest_path: String,
     from: String,
@@ -53,15 +61,17 @@ struct View {
     files_done: u32,
     files: u32,
     speed: f64,
-    samples: Vec<f32>,
+    samples: &'a VecDeque<f32>,
+    spark_vals: &'a [f32],
     asking: bool,
     policy: u8,
     verify: bool,
     close_done: bool,
+    bw_limit: u64,
     paused: bool,
     need: u64,
     free: u64,
-    errors: Vec<(String, String)>,
+    errors: &'a [(String, String)],
     can_retry: bool,
     /// Bytes lidos na conferência, de `check_total`.
     checked: u64,
@@ -81,6 +91,9 @@ pub struct Opts {
     pub name: String,
     /// Cópia agendada: aparece sem roubar o foco.
     pub quiet: bool,
+    pub skip_cloud: bool,
+    pub write_manifest: bool,
+    pub bw_limit: u64,
 }
 
 struct Win {
@@ -97,7 +110,10 @@ struct Win {
     mv: bool,
     close_done: bool,
     speed: f64,
-    samples: Vec<f32>,
+    samples: VecDeque<f32>,
+    spark_vals: Vec<f32>,
+    cached_error_rev: usize,
+    cached_errors: Vec<(String, String)>,
     last: (Instant, u64),
     worker: Option<std::thread::JoinHandle<()>>,
     done_at: Option<Instant>,
@@ -128,7 +144,20 @@ pub fn run_args() -> bool {
     if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--copy-file=").map(str::to_string)) {
         if let Some(job) = copylist::read_spec(std::path::Path::new(spec.trim_matches('"'))) {
             let quiet = std::env::args().any(|a| a == "--quiet");
-            open(job.items, job.dest, job.mv, Opts { policy: job.policy, verify: job.verify, name: job.name, quiet });
+            open(
+                job.items,
+                job.dest,
+                job.mv,
+                Opts {
+                    policy: job.policy,
+                    verify: job.verify,
+                    name: job.name,
+                    quiet,
+                    skip_cloud: job.skip_cloud,
+                    write_manifest: job.write_manifest,
+                    bw_limit: job.bw_limit,
+                },
+            );
         }
         return true;
     }
@@ -139,7 +168,20 @@ pub fn run_args() -> bool {
         unsafe { MessageBoxW(None, &msg, w!("Prisma"), MB_OK | MB_ICONINFORMATION) };
         return true;
     };
-    open(items, dest, cut, Opts { policy: copy::ASK, verify: false, name: String::new(), quiet: false });
+    open(
+        items,
+        dest,
+        cut,
+        Opts {
+            policy: copy::ASK,
+            verify: false,
+            name: String::new(),
+            quiet: false,
+            skip_cloud: false,
+            write_manifest: false,
+            bw_limit: 0,
+        },
+    );
     true
 }
 
@@ -153,12 +195,12 @@ pub fn size_text(b: u64) -> String {
     }
 }
 
-fn height(v: &View) -> f32 {
+fn height(v: &View<'_>) -> f32 {
     let errs = v.errors.len().min(MAX_ERRORS) as f32 * 20.0 + if v.errors.len() > MAX_ERRORS { 20.0 } else { 0.0 };
     BODY + if v.errors.is_empty() { 0.0 } else { 26.0 + errs } + 66.0
 }
 
-fn title(v: &View) -> String {
+fn title(v: &View<'_>) -> String {
     match v.phase {
         copy::PREPARING => tr("Preparando a lista de arquivos…").into_owned(),
         copy::NO_SPACE => tr("Falta espaço no destino").into_owned(),
@@ -193,7 +235,7 @@ fn clock(s: u64) -> String {
 }
 
 /// O que a barra mede: a conferência na fase dela, a cópia no resto.
-fn progress(v: &View) -> (u64, u64) {
+fn progress(v: &View<'_>) -> (u64, u64) {
     if v.phase == copy::VERIFYING {
         (v.checked, v.check_total)
     } else {
@@ -212,7 +254,7 @@ fn check(c: &Canvas, b: Rect, on: bool) {
 }
 
 /// Desenha a janela e devolve as áreas que se clicam.
-fn draw(c: &Canvas, r: Rect, v: &View, hover: Option<usize>) -> Vec<(Rect, Pick)> {
+fn draw(c: &Canvas, r: Rect, v: &View<'_>, hover: Option<usize>) -> Vec<(Rect, Pick)> {
     let mut hits = Vec::new();
     c.round(r, 12.0, CARD);
     c.round_line(r, 12.0, BORDER, 1.0);
@@ -270,7 +312,7 @@ fn draw(c: &Canvas, r: Rect, v: &View, hover: Option<usize>) -> Vec<(Rect, Pick)
     let g = rect(x, 192.0, w, 56.0);
     c.round(g, 8.0, BG.alpha(0.55));
     let peak = v.samples.iter().cloned().fold(0.0f32, f32::max);
-    if v.samples.len() >= 2 && peak > 0.0 {
+    if v.samples.len() >= 2 && peak > 0.0 && v.spark_vals.len() >= 2 {
         let inner = g.inset_xy(6.0, 6.0);
         let dx = inner.w / (SAMPLES - 1) as f32;
         let top = peak * 1.15;
@@ -278,8 +320,7 @@ fn draw(c: &Canvas, r: Rect, v: &View, hover: Option<usize>) -> Vec<(Rect, Pick)
             let h = s / top * inner.h;
             c.fill(rect(inner.x + i as f32 * dx, inner.bottom() - h, dx + 0.5, h), ACCENT.alpha(0.16));
         }
-        let vals: Vec<f32> = v.samples.iter().map(|s| s / top * 100.0).collect();
-        c.sparkline(rect(inner.x, inner.y, dx * (vals.len() - 1) as f32, inner.h), &vals, ACCENT, 1.5);
+        c.sparkline(rect(inner.x, inner.y, dx * (v.spark_vals.len() - 1) as f32, inner.h), v.spark_vals, ACCENT, 1.5);
         c.text_raw(rect(g.right() - 166.0, g.y + 4.0, 158.0, 16.0), &tr(&format!("Pico: {}/s", size_text(peak as u64))), 11.0, MUTED, Align::Right, Weight::Regular);
     }
 
@@ -296,8 +337,16 @@ fn draw(c: &Canvas, r: Rect, v: &View, hover: Option<usize>) -> Vec<(Rect, Pick)
     let (label, col) = if v.asking { ("Já existe um arquivo com esse nome. Escolha para todos:", WARN) } else { ("Arquivos que já existem no destino", TEXT2) };
     c.text_fit(rect(x, 282.0, w, 20.0), label, 13.0, col, Align::Left, Weight::Regular);
     let gap = 6.0;
-    let sw = ((w - 2.0 * gap) / 3.0).floor();
-    for (i, (t, p)) in [("Pular", copy::SKIP), ("Substituir", copy::REPLACE), ("Manter os dois", copy::KEEP_BOTH)].into_iter().enumerate() {
+    let sw = ((w - 3.0 * gap) / 4.0).floor();
+    for (i, (t, p)) in [
+        ("Pular", copy::SKIP),
+        ("Só mais novos", copy::NEWER_OR_DIFF),
+        ("Substituir", copy::REPLACE),
+        ("Manter os dois", copy::KEEP_BOTH),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let s = rect(x + i as f32 * (sw + gap), 304.0, sw, 30.0);
         let on = v.policy == p;
         let (bg, fg) = if on { (ACCENT, ON_ACCENT) } else if hovered(&hits) { (CARD2, TEXT) } else { (LINE.alpha(0.6), TEXT2) };
@@ -305,7 +354,7 @@ fn draw(c: &Canvas, r: Rect, v: &View, hover: Option<usize>) -> Vec<(Rect, Pick)
         if v.asking && !on {
             c.round_line(s, 7.0, WARN.alpha(0.7), 1.0);
         }
-        c.text_fit(s.inset_xy(6.0, 0.0), t, 13.0, fg, Align::Center, if on { Weight::Semibold } else { Weight::Regular });
+        c.text_fit(s.inset_xy(4.0, 0.0), t, 12.0, fg, Align::Center, if on { Weight::Semibold } else { Weight::Regular });
         hits.push((s, Pick::Policy(p)));
     }
     }
@@ -320,6 +369,21 @@ fn draw(c: &Canvas, r: Rect, v: &View, hover: Option<usize>) -> Vec<(Rect, Pick)
         check(c, rect(row.x + 12.0, row.y + 7.0, 16.0, 16.0), on);
         c.text_fit(rect(row.x + 38.0, row.y, row.w - 44.0, row.h), t, 13.0, TEXT, Align::Left, Weight::Regular);
         hits.push((row, p));
+    }
+
+    // Limite de banda ajustável ao vivo (MB/s).
+    let bw_lbl_w = 128.0;
+    c.text_fit(rect(x, 382.0, bw_lbl_w, 26.0), "Limite de velocidade", 12.0, TEXT2, Align::Left, Weight::Regular);
+    let bw_gap = 6.0;
+    let bw_w = ((w - bw_lbl_w - 8.0 - 3.0 * bw_gap) / 4.0).floor();
+    let bw_x0 = x + bw_lbl_w + 8.0;
+    for (i, &(lbl, bps)) in BW_PRESETS.iter().enumerate() {
+        let s = rect(bw_x0 + i as f32 * (bw_w + bw_gap), 382.0, bw_w, 26.0);
+        let on = v.bw_limit == bps;
+        let (bg, fg) = if on { (ACCENT, ON_ACCENT) } else if hovered(&hits) { (CARD2, TEXT) } else { (LINE.alpha(0.6), TEXT2) };
+        c.round(s, 7.0, bg);
+        c.text_fit(s.inset_xy(4.0, 0.0), lbl, 11.5, fg, Align::Center, if on { Weight::Semibold } else { Weight::Regular });
+        hits.push((s, Pick::Limit(bps)));
     }
 
     let mut y = BODY;
@@ -362,45 +426,61 @@ fn draw(c: &Canvas, r: Rect, v: &View, hover: Option<usize>) -> Vec<(Rect, Pick)
     hits
 }
 
-fn view(o: &Win) -> View {
+fn sync_errors(o: &mut Win) {
+    let rev = o.st.error_rev.load(Acquire);
+    if rev != o.cached_error_rev {
+        o.cached_errors = o.st.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        o.cached_error_rev = rev;
+    }
+}
+
+fn repaint(o: &mut Win) {
+    sync_errors(o);
+    let peak = o.samples.iter().cloned().fold(0.0f32, f32::max);
+    o.spark_vals.clear();
+    if o.samples.len() >= 2 && peak > 0.0 {
+        let top = peak * 1.15;
+        o.spark_vals.extend(o.samples.iter().map(|s| s / top * 100.0));
+    }
+    let hover = o.hover;
+    let (px, py) = o.pos;
     let st = &o.st;
     let phase = st.phase.load(Relaxed);
-    let errors = st.errors.lock().unwrap().clone();
-    View {
+    let errors = o.cached_errors.as_slice();
+    let is_running = o.worker.as_ref().is_some_and(|t| !t.is_finished());
+    let v = View {
         dest: o.dest.clone(),
         dest_path: o.dest_path.display().to_string(),
         from: o.from.clone(),
         mv: o.mv,
         phase,
-        current: st.current.lock().unwrap().clone(),
+        current: st.current.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         done: st.done.load(Relaxed),
         total: st.total.load(Relaxed),
         files_done: st.files_done.load(Relaxed),
         files: st.files.load(Relaxed),
         speed: o.speed,
-        samples: o.samples.clone(),
+        samples: &o.samples,
+        spark_vals: &o.spark_vals,
         asking: st.asking.load(Relaxed),
         policy: st.policy.load(Relaxed),
         verify: st.verify.load(Relaxed),
         close_done: o.close_done,
+        bw_limit: st.bw_limit.load(Relaxed),
         paused: st.paused.load(Relaxed),
         need: st.need.load(Relaxed),
         free: st.free.load(Relaxed),
-        can_retry: phase == copy::DONE && !running(o) && !copy::retry_pairs(&o.items, &o.dest_path, &errors).is_empty(),
+        can_retry: phase == copy::DONE && !is_running && !errors.is_empty() && !copy::retry_pairs(&o.items, &o.dest_path, errors).is_empty(),
         errors,
         checked: st.checked.load(Relaxed),
         check_total: st.check_total.load(Relaxed),
         elapsed: o.done_at.unwrap_or_else(Instant::now).duration_since(o.started).as_secs(),
         cpu: o.cpu,
         disks: o.disks.clone(),
-    }
-}
-
-fn repaint(o: &mut Win) {
-    let v = view(o);
-    let hover = o.hover;
+    };
+    let h = height(&v);
     let mut hits = Vec::new();
-    o.layer.paint(o.pos.0, o.pos.1, W, height(&v), |c, r| hits = draw(c, r, &v, hover));
+    o.layer.paint(px, py, W, h, |c, r| hits = draw(c, r, &v, hover));
     o.hits = hits;
 }
 
@@ -434,15 +514,20 @@ fn record(o: &Win) -> Record {
 
 /// Copia de novo só o que deu erro, com a mesma escolha para o que já existe (`copy::retry_policy`).
 fn retry(o: &mut Win) {
-    let errors = o.st.errors.lock().unwrap().clone();
-    let pairs = copy::retry_pairs(&o.items, &o.dest_path, &errors);
+    sync_errors(o);
+    let pairs = copy::retry_pairs(&o.items, &o.dest_path, &o.cached_errors);
     if pairs.is_empty() || running(o) {
         return;
     }
     let st = Arc::new(State::default());
     st.policy.store(copy::retry_policy(o.st.policy.load(Relaxed)), Relaxed);
     st.verify.store(o.st.verify.load(Relaxed), Relaxed);
+    st.skip_cloud.store(o.st.skip_cloud.load(Relaxed), Relaxed);
+    st.write_manifest.store(o.st.write_manifest.load(Relaxed), Relaxed);
+    st.bw_limit.store(o.st.bw_limit.load(Relaxed), Relaxed);
     o.st = st.clone();
+    o.cached_error_rev = 0;
+    o.cached_errors.clear();
     o.samples.clear();
     o.speed = 0.0;
     o.last = (Instant::now(), 0);
@@ -500,6 +585,7 @@ fn act(h: HWND, o: &mut Win, p: Pick) {
             o.st.verify.store(on, Relaxed);
         }
         Pick::CloseDone => o.close_done = !o.close_done,
+        Pick::Limit(bps) => o.st.bw_limit.store(bps, Relaxed),
         Pick::Pause => {
             let on = !o.st.paused.load(Relaxed);
             o.st.paused.store(on, Relaxed);
@@ -578,9 +664,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     o.last = (now, done);
                     if running(o) && phase == copy::COPYING && !o.st.paused.load(Relaxed) {
                         if o.samples.len() == SAMPLES {
-                            o.samples.remove(0);
+                            o.samples.pop_front();
                         }
-                        o.samples.push(rate as f32);
+                        o.samples.push_back(rate as f32);
                     }
                 }
                 if now.duration_since(o.meter_at).as_millis() >= 1000 {
@@ -591,13 +677,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 // Terminada, a tela não muda mais sozinha: desenha uma vez e depois só com o mouse.
                 if !finished || o.done_at.is_none() {
                     repaint(o);
+                } else {
+                    sync_errors(o);
                 }
                 if finished {
                     o.done_at.get_or_insert(now);
                 }
                 // Terminou sem erro (e conferida, com o hash ligado): fecha sozinha depois de mostrar o
                 // "Pronto". Com erro, conflito ou hash que não bate, fica aberta com o aviso.
-                let ok = phase == copy::DONE && o.st.errors.lock().unwrap().is_empty();
+                let ok = phase == copy::DONE && o.cached_errors.is_empty() && o.st.error_rev.load(Acquire) == 0;
                 if o.close_done && finished && ok && o.done_at.is_some_and(|at| now.duration_since(at).as_millis() >= 1200) {
                     close(h, o);
                 }
@@ -639,6 +727,9 @@ fn open(items: Vec<PathBuf>, dest: PathBuf, mv: bool, opts: Opts) {
         let st = Arc::new(State::default());
         st.policy.store(opts.policy, Relaxed);
         st.verify.store(opts.verify, Relaxed);
+        st.skip_cloud.store(opts.skip_cloud, Relaxed);
+        st.write_manifest.store(opts.write_manifest, Relaxed);
+        st.bw_limit.store(opts.bw_limit, Relaxed);
         let dest_name = dest.file_name().map_or(dest.display().to_string(), |n| n.to_string_lossy().into_owned());
         let mut o = Win {
             layer: Layered::new(h),
@@ -654,7 +745,10 @@ fn open(items: Vec<PathBuf>, dest: PathBuf, mv: bool, opts: Opts) {
             mv,
             close_done: true,
             speed: 0.0,
-            samples: Vec::new(),
+            samples: VecDeque::with_capacity(SAMPLES),
+            spark_vals: Vec::with_capacity(SAMPLES),
+            cached_error_rev: 0,
+            cached_errors: Vec::new(),
             last: (Instant::now(), 0),
             worker: None,
             done_at: None,
@@ -732,7 +826,10 @@ fn test(dir: &str) {
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
         // Velocidade que oscila, como num disco de verdade.
-        let samples: Vec<f32> = (0..SAMPLES).map(|i| 80e6 + 25e6 * ((i as f32) * 0.21).sin() + 10e6 * ((i as f32) * 0.77).cos()).collect();
+        let samples: VecDeque<f32> = (0..SAMPLES).map(|i| 80e6 + 25e6 * ((i as f32) * 0.21).sin() + 10e6 * ((i as f32) * 0.77).cos()).collect();
+        let peak = samples.iter().cloned().fold(0.0f32, f32::max);
+        let spark_vals: Vec<f32> = samples.iter().map(|s| s / (peak * 1.15) * 100.0).collect();
+        let empty_samples: VecDeque<f32> = VecDeque::new();
         let base = || View {
             dest: "Documentos do trabalho".into(),
             dest_path: "E:\\Backup\\Documentos do trabalho".into(),
@@ -745,15 +842,17 @@ fn test(dir: &str) {
             files_done: 34,
             files: 1208,
             speed: 89_128_960.0,
-            samples: samples.clone(),
+            samples: &samples,
+            spark_vals: &spark_vals,
             asking: false,
             policy: copy::ASK,
             verify: true,
             close_done: true,
+            bw_limit: 0,
             paused: false,
             need: 0,
             free: 0,
-            errors: Vec::new(),
+            errors: &[],
             can_retry: false,
             checked: 0,
             check_total: 0,
@@ -763,9 +862,9 @@ fn test(dir: &str) {
         };
         let views = [
             View { asking: true, ..base() },
-            View { mv: true, policy: copy::KEEP_BOTH, paused: true, errors: errors[..2].to_vec(), ..base() },
-            View { phase: copy::DONE, policy: copy::REPLACE, current: String::new(), done: 3_650_722_201, files_done: 1208, errors, can_retry: true, ..base() },
-            View { phase: copy::NO_SPACE, need: 3_650_722_201, free: 1_288_490_188, done: 0, files_done: 0, samples: Vec::new(), ..base() },
+            View { mv: true, policy: copy::KEEP_BOTH, paused: true, errors: &errors[..2], ..base() },
+            View { phase: copy::DONE, policy: copy::REPLACE, current: String::new(), done: 3_650_722_201, files_done: 1208, errors: &errors, can_retry: true, ..base() },
+            View { phase: copy::NO_SPACE, need: 3_650_722_201, free: 1_288_490_188, done: 0, files_done: 0, samples: &empty_samples, spark_vals: &[], ..base() },
             View { phase: copy::VERIFYING, done: 3_650_722_201, files_done: 1208, checked: 2_400_000_000, check_total: 7_301_444_402, elapsed: 3725, disks: vec![("Disco", "D:".into(), 88.0)], ..base() },
         ];
         std::env::set_var("PRISMA_LAYER_DUMP", dir);
