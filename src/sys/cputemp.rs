@@ -7,8 +7,9 @@
 //! como código: os módulos rodam dentro do driver.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -29,6 +30,9 @@ const LOAD_BINARY: u32 = ctl(0x821);
 const EXECUTE_FN: u32 = ctl(0x841);
 /// Nome da função do módulo: 32 bytes, completados com zero.
 const NAME_LEN: usize = 32;
+/// Máximo de argumentos u64 aceitos no buffer de pilha sem alocação.
+const MAX_ARGS: usize = 4;
+const MAX_INPUT_LEN: usize = NAME_LEN + MAX_ARGS * 8;
 
 /// Sensor da Ryzen (THM_TCON_CUR_TMP), lido pela rede interna da AMD.
 const AMD_TCTL: u64 = 0x0005_9800;
@@ -41,6 +45,57 @@ pub static WANTED: AtomicBool = AtomicBool::new(false);
 pub static WIDGET: AtomicBool = AtomicBool::new(false);
 /// O driver abriu na última tentativa: a tela usa para dizer o que falta.
 pub static OPEN: AtomicBool = AtomicBool::new(false);
+
+static TEMP_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_TEMP_BITS: AtomicU32 = AtomicU32::new(0);
+static LAST_TEMP_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn epoch_ms() -> u64 {
+    let base = TEMP_EPOCH.get_or_init(Instant::now);
+    base.elapsed().as_millis() as u64 + 1
+}
+
+fn record_reading(temp_c: f32) {
+    LAST_TEMP_BITS.store(temp_c.to_bits(), Ordering::Relaxed);
+    LAST_TEMP_MS.store(epoch_ms(), Ordering::Relaxed);
+    LAST_TEMP_SEQ.fetch_add(1, Ordering::Release);
+}
+
+/// Sequência monotônica da última leitura válida do PawnIO (0 = nenhuma leitura).
+pub fn last_seq() -> u64 {
+    LAST_TEMP_SEQ.load(Ordering::Acquire)
+}
+
+/// Última temperatura válida lida do PawnIO dentro da janela `max_age` junto com sua sequência única.
+pub fn last_reading_seq(max_age: Duration) -> Option<(f32, u64)> {
+    let seq = LAST_TEMP_SEQ.load(Ordering::Acquire);
+    if seq == 0 {
+        return None;
+    }
+    let ts = LAST_TEMP_MS.load(Ordering::Relaxed);
+    if ts == 0 || epoch_ms().saturating_sub(ts) > max_age.as_millis() as u64 {
+        return None;
+    }
+    let t = f32::from_bits(LAST_TEMP_BITS.load(Ordering::Relaxed));
+    (t.is_finite() && (0.0..150.0).contains(&t)).then_some((t, seq))
+}
+
+/// Empacota o nome da função (32 bytes, NUL-padded) e até `MAX_ARGS` argumentos `u64` LE na pilha.
+fn pack_call_input(name: &str, args: &[u64], buf: &mut [u8; MAX_INPUT_LEN]) -> Option<usize> {
+    if args.len() > MAX_ARGS {
+        return None;
+    }
+    let len = NAME_LEN + args.len() * 8;
+    buf[..len].fill(0);
+    let n = name.len().min(NAME_LEN - 1);
+    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+    for (i, &a) in args.iter().enumerate() {
+        let off = NAME_LEN + i * 8;
+        buf[off..off + 8].copy_from_slice(&a.to_le_bytes());
+    }
+    Some(len)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Vendor {
@@ -171,21 +226,19 @@ impl CpuTemp {
     }
 
     fn call(&self, name: &str, args: &[u64]) -> Option<u64> {
-        let mut input = vec![0u8; NAME_LEN + args.len() * 8];
-        input[..name.len().min(NAME_LEN - 1)].copy_from_slice(&name.as_bytes()[..name.len().min(NAME_LEN - 1)]);
-        for (i, a) in args.iter().enumerate() {
-            input[NAME_LEN + i * 8..NAME_LEN + i * 8 + 8].copy_from_slice(&a.to_le_bytes());
-        }
+        let mut input = [0u8; MAX_INPUT_LEN];
+        let len = pack_call_input(name, args, &mut input)?;
         let mut out = [0u8; 8];
-        (ioctl(self.dev, EXECUTE_FN, &input, &mut out)? == 8).then(|| u64::from_le_bytes(out))
+        (ioctl(self.dev, EXECUTE_FN, &input[..len], &mut out)? == 8).then(|| u64::from_le_bytes(out))
     }
 
     /// Temperatura do processador em °C.
     pub fn read(&self) -> Option<f32> {
-        match self.vendor {
+        let temp = match self.vendor {
             Vendor::Amd => {
                 // Mesma trava dos outros programas que leem este sensor, para não misturar as leituras.
-                let locked = !self.pci.is_invalid() && unsafe { WaitForSingleObject(self.pci, 20) } == WAIT_OBJECT_0;
+                let locked = !self.pci.is_invalid()
+                    && matches!(unsafe { WaitForSingleObject(self.pci, 20) }, WAIT_OBJECT_0 | WAIT_ABANDONED);
                 let raw = self.call("ioctl_read_smn", &[AMD_TCTL]);
                 if locked {
                     unsafe {
@@ -211,7 +264,11 @@ impl CpuTemp {
                 (0.0..150.0).contains(&t).then_some(t)
             }
             Vendor::Other => None,
+        };
+        if let Some(t) = temp {
+            record_reading(t);
         }
+        temp
     }
 }
 
@@ -305,5 +362,48 @@ pub mod setup {
             let _ = CloseHandle(info.hProcess);
             Some(code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_call_input_packs_name_and_le_args_with_bounds() {
+        let mut buf = [0xAAu8; MAX_INPUT_LEN];
+        let len = pack_call_input("ioctl_read_smn", &[AMD_TCTL], &mut buf).expect("1 arg fits");
+        assert_eq!(len, NAME_LEN + 8);
+        assert_eq!(&buf[..14], b"ioctl_read_smn");
+        assert!(buf[14..NAME_LEN].iter().all(|&b| b == 0));
+        assert_eq!(u64::from_le_bytes(buf[NAME_LEN..NAME_LEN + 8].try_into().unwrap()), AMD_TCTL);
+
+        let len0 = pack_call_input("ping", &[], &mut buf).expect("0 args fit");
+        assert_eq!(len0, NAME_LEN);
+        assert_eq!(&buf[..4], b"ping");
+        assert!(buf[4..NAME_LEN].iter().all(|&b| b == 0));
+
+        let args4 = [0x0102_0304_0506_0708u64, 0x11, 0x22, 0xDEAD_BEEF_CAFE_BABEu64];
+        let len4 = pack_call_input("a_very_long_pawnio_function_name_exceeding_32_bytes", &args4, &mut buf).expect("4 args fit");
+        assert_eq!(len4, NAME_LEN + 32);
+        assert_eq!(buf[NAME_LEN - 1], 0, "name must remain NUL-terminated");
+        assert_eq!(
+            &buf[..NAME_LEN - 1],
+            &b"a_very_long_pawnio_function_name_exceeding_32_bytes"[..NAME_LEN - 1]
+        );
+        for (i, &expected) in args4.iter().enumerate() {
+            let off = NAME_LEN + i * 8;
+            assert_eq!(u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()), expected);
+        }
+
+        assert_eq!(pack_call_input("too_many", &[1, 2, 3, 4, 5], &mut buf), None);
+    }
+
+    #[test]
+    fn amd_offset_matches_legacy_ryzen_skus() {
+        assert_eq!(amd_offset("AMD Ryzen 7 1700X Eight-Core"), 20.0);
+        assert_eq!(amd_offset("AMD Ryzen 7 2700X Eight-Core"), 10.0);
+        assert_eq!(amd_offset("AMD Ryzen Threadripper 2990WX"), 27.0);
+        assert_eq!(amd_offset("AMD Ryzen 7 7800X3D 8-Core"), 0.0);
     }
 }
