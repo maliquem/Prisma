@@ -4,8 +4,8 @@
 
 use super::reg::{delete, dword, write_dword, Hive};
 use serde::{Deserialize, Serialize};
-use windows::core::BSTR;
-use windows::Win32::Foundation::VARIANT_BOOL;
+use windows::core::{Interface, BSTR};
+use windows::Win32::Foundation::{DECIMAL, VARIANT_BOOL};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::UpdateAgent::*;
 
@@ -20,6 +20,14 @@ pub struct WinUpd {
     pub hidden: bool,
     /// Definições do Defender: saem várias vezes por dia e não contam como novidade.
     pub definition: bool,
+    #[serde(default)]
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub reboot_hint: bool,
+    #[serde(default)]
+    pub is_driver: bool,
+    #[serde(default)]
+    pub is_optional: bool,
 }
 
 const DEFINITIONS: &str = "e0789628-ce08-4437-be74-2495b842f43b";
@@ -34,8 +42,33 @@ fn session() -> windows::core::Result<IUpdateSession> {
     }
 }
 
+fn search_with(s: &IUpdateSession, online: bool) -> windows::core::Result<IUpdateCollection> {
+    unsafe {
+        let searcher = s.CreateUpdateSearcher()?;
+        let _ = searcher.SetOnline(VARIANT_BOOL::from(online));
+        searcher.Search(&BSTR::from(ALL))?.Updates()
+    }
+}
+
 fn search(s: &IUpdateSession) -> windows::core::Result<IUpdateCollection> {
-    unsafe { s.CreateUpdateSearcher()?.Search(&BSTR::from(ALL))?.Updates() }
+    search_with(s, true)
+}
+
+fn decimal_bytes(d: DECIMAL) -> u64 {
+    unsafe {
+        if (d.Anonymous1.Anonymous.sign & 0x80) != 0 {
+            return 0;
+        }
+        let mut val = ((d.Hi32 as u128) << 64) | (d.Anonymous2.Lo64 as u128);
+        let scale = d.Anonymous1.Anonymous.scale;
+        if scale > 0 {
+            let Some(div) = 10u128.checked_pow(scale as u32) else {
+                return 0;
+            };
+            val /= div;
+        }
+        val.min(u64::MAX as u128) as u64
+    }
 }
 
 fn info(u: &IUpdate) -> windows::core::Result<WinUpd> {
@@ -51,6 +84,20 @@ fn info(u: &IUpdate) -> windows::core::Result<WinUpd> {
             }
             definition |= c.CategoryID()?.to_string().eq_ignore_ascii_case(DEFINITIONS);
         }
+        let mut max_bytes = u.MaxDownloadSize().map(decimal_bytes).unwrap_or(0);
+        if max_bytes == 0 {
+            max_bytes = u.MinDownloadSize().map(decimal_bytes).unwrap_or(0);
+        }
+        let reboot_hint = u
+            .InstallationBehavior()
+            .ok()
+            .and_then(|b| b.RebootBehavior().ok())
+            .is_some_and(|rb| rb == irbAlwaysRequiresReboot || rb == irbCanRequestReboot);
+        let is_driver = u.Type().ok().is_some_and(|t| t == utDriver);
+        let browse_only = u.cast::<IUpdate3>().ok().and_then(|u3| u3.BrowseOnly().ok()).is_some_and(|b| b.as_bool());
+        let mandatory = u.IsMandatory().ok().is_some_and(|b| b.as_bool());
+        let auto_select = u.AutoSelectOnWebSites().ok().is_some_and(|b| b.as_bool());
+        let is_optional = !definition && (browse_only || (!mandatory && !auto_select));
         Ok(WinUpd {
             id: u.Identity()?.UpdateID()?.to_string(),
             title: u.Title()?.to_string(),
@@ -59,6 +106,10 @@ fn info(u: &IUpdate) -> windows::core::Result<WinUpd> {
             severity: u.MsrcSeverity().map(|s| s.to_string()).unwrap_or_default(),
             hidden: u.IsHidden()?.as_bool(),
             definition,
+            max_bytes,
+            reboot_hint,
+            is_driver,
+            is_optional,
         })
     }
 }
@@ -76,18 +127,33 @@ pub fn pending() -> Result<Vec<WinUpd>, String> {
     list.map_err(|e| format!("{:#010x}", e.code().0))
 }
 
-/// As atualizações de `ids` na busca de agora.
-fn pick(s: &IUpdateSession, ids: &[&str]) -> windows::core::Result<Vec<IUpdate>> {
-    let all = search(s)?;
+fn collect_matches(all: &IUpdateCollection, ids: &[&str]) -> windows::core::Result<Vec<(IUpdate, String)>> {
     let mut out = Vec::new();
     for i in 0..unsafe { all.Count()? } {
         let u = unsafe { all.get_Item(i)? };
         let id = unsafe { u.Identity()?.UpdateID()? }.to_string();
         if ids.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
-            out.push(u);
+            out.push((u, id));
         }
     }
     Ok(out)
+}
+
+/// As atualizações de `ids`: consulta primeiro o cache offline da WUA (< 200 ms) e só cai na
+/// busca online quando algum UpdateID pedido falta no cache local.
+fn pick(s: &IUpdateSession, ids: &[&str]) -> windows::core::Result<Vec<IUpdate>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(all) = search_with(s, false) {
+        if let Ok(found) = collect_matches(&all, ids) {
+            if ids.iter().all(|want| found.iter().any(|(_, id)| id.eq_ignore_ascii_case(want))) {
+                return Ok(found.into_iter().map(|(u, _)| u).collect());
+            }
+        }
+    }
+    let all = search_with(s, true)?;
+    Ok(collect_matches(&all, ids)?.into_iter().map(|(u, _)| u).collect())
 }
 
 fn set_hidden(ids: &[&str], hide: bool) -> windows::core::Result<u32> {
@@ -209,5 +275,25 @@ mod tests {
         }
         assert!(parse(&format!("show:{g},")).is_none());
         assert!(parse(&format!("show:{g} & calc")).is_none());
+    }
+
+    #[test]
+    fn decimal_e_compatibilidade_winupd() {
+        let mut d = DECIMAL::default();
+        unsafe {
+            d.Anonymous2.Lo64 = 524_288_000;
+            assert_eq!(decimal_bytes(d), 524_288_000);
+
+            d.Anonymous1.Anonymous.scale = 2;
+            d.Anonymous2.Lo64 = 123_450;
+            assert_eq!(decimal_bytes(d), 1234);
+
+            d.Anonymous1.Anonymous.sign = 0x80;
+            assert_eq!(decimal_bytes(d), 0);
+        }
+
+        let old_json = r#"{"id":"g1","title":"KB500","kb":"KB500","category":"Security","severity":"Important","hidden":false,"definition":false}"#;
+        let u: WinUpd = serde_json::from_str(old_json).unwrap();
+        assert_eq!((u.max_bytes, u.reboot_hint, u.is_driver, u.is_optional), (0, false, false, false));
     }
 }

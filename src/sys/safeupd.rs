@@ -98,7 +98,33 @@ pub struct Watch {
     pub error: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct AppUpd {
+    pub name: String,
+    pub id: String,
+    pub current: String,
+    pub available: String,
+    pub source: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct HistoryItem {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub judged: u64,
+    #[serde(default)]
+    pub ok_pct: u8,
+    #[serde(default)]
+    pub recommend: bool,
+    #[serde(default)]
+    pub summary: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
 pub struct State {
     pub checked: u64,
     /// Driver instalado, "621.24"; vazio sem placa NVIDIA.
@@ -109,6 +135,16 @@ pub struct State {
     pub updates: Vec<WinUpd>,
     pub win_error: String,
     pub win: Option<Watch>,
+    #[serde(default)]
+    pub alt_gpu_name: String,
+    #[serde(default)]
+    pub alt_gpu_driver: String,
+    #[serde(default)]
+    pub apps: Vec<AppUpd>,
+    #[serde(default)]
+    pub apps_error: String,
+    #[serde(default)]
+    pub history: Vec<HistoryItem>,
 }
 
 pub fn now() -> u64 {
@@ -207,11 +243,118 @@ pub fn parse_nv(json: &str) -> Option<Driver> {
     Some(Driver { version: field(d, "Version"), date: field(d, "ReleaseDateTime"), url: field(d, "DownloadURL"), notes, details: field(d, "DetailsURL") })
 }
 
+fn gpu_tokens(s: &str, strip_geforce: bool, strip_laptop: bool) -> Vec<String> {
+    let mut clean = s.trim().to_lowercase();
+    if let Some(idx) = clean.rfind(" #") {
+        if clean[idx + 2..].chars().all(|c| c.is_ascii_digit()) && !clean[idx + 2..].is_empty() {
+            clean.truncate(idx);
+        }
+    }
+    for junk in ["(tm)", "(r)", "(c)", "™", "®", "max-q"] {
+        let rep = if junk == "max-q" { " laptop " } else { " " };
+        clean = clean.replace(junk, rep);
+    }
+    let clean: String = clean
+        .chars()
+        .map(|c| match c {
+            '-' | '_' | '/' | ',' | '(' | ')' => ' ',
+            _ => c,
+        })
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for raw in clean.split_whitespace() {
+        let tok = match raw {
+            "nvidia" | "graphics" | "gpu" | "with" | "design" | "edition" | "series" => continue,
+            "geforce" if strip_geforce => continue,
+            "mobile" | "notebook" | "laptop" => {
+                if strip_laptop {
+                    continue;
+                }
+                "laptop"
+            }
+            other => other,
+        };
+        if tok == "laptop" && out.last().is_some_and(|l| l == "laptop") {
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    out
+}
+
 /// O código da placa na busca da NVIDIA, pelo nome do DXGI ("NVIDIA GeForce RTX 4070").
 pub fn pfid(gpus_json: &str, name: &str) -> Option<String> {
     let v: Value = serde_json::from_str(gpus_json).ok()?;
-    let want = name.trim().strip_prefix("NVIDIA ").unwrap_or(name.trim()).to_lowercase();
-    ["desktop", "notebook"].iter().filter_map(|k| v[*k].as_object()).flatten().find(|(k, _)| k.to_lowercase() == want).and_then(|(_, id)| id.as_str().map(str::to_string))
+    let trimmed = name.trim();
+    let stripped = trimmed.strip_prefix("NVIDIA ").unwrap_or(trimmed);
+    let want_exact = stripped.to_lowercase();
+    let mut entries: Vec<(&str, &String, &str)> = Vec::new();
+    for sect in ["desktop", "notebook"] {
+        if let Some(obj) = v[sect].as_object() {
+            for (k, id) in obj {
+                if let Some(id_s) = id.as_str() {
+                    entries.push((sect, k, id_s));
+                }
+            }
+        }
+    }
+    if let Some((_, _, id)) = entries.iter().find(|(_, k, _)| k.to_lowercase() == want_exact) {
+        return Some((*id).to_string());
+    }
+    let want_norm = gpu_tokens(trimmed, false, false);
+    if !want_norm.is_empty() {
+        if let Some((_, _, id)) = entries.iter().find(|(_, k, _)| gpu_tokens(k, false, false) == want_norm) {
+            return Some((*id).to_string());
+        }
+        let want_no_gf = gpu_tokens(trimmed, true, false);
+        if let Some((_, _, id)) = entries.iter().find(|(_, k, _)| gpu_tokens(k, true, false) == want_no_gf) {
+            return Some((*id).to_string());
+        }
+        if want_norm.iter().any(|t| t == "laptop") {
+            let want_nb = gpu_tokens(trimmed, true, true);
+            if let Some((_, _, id)) = entries.iter().find(|(sect, k, _)| *sect == "notebook" && gpu_tokens(k, true, true) == want_nb) {
+                return Some((*id).to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Detecta placa de vídeo local AMD/Intel e versão do driver via Registro quando não há NVIDIA ativa.
+pub fn detect_alt_gpu() -> (String, String) {
+    use super::reg::{text, Hive};
+    let mut fallback: Option<(String, String)> = None;
+    for i in 0..=3 {
+        let sub = format!(r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{i:04}");
+        let Some(desc) = text(Hive::Machine, &sub, "DriverDesc").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let low = desc.to_lowercase();
+        if low.contains("nvidia") || low.contains("microsoft basic") || low.contains("virtual") || low.contains("indirect") {
+            continue;
+        }
+        let radeon_ver = text(Hive::Machine, &sub, "RadeonSoftwareVersion").map(|s| s.trim().to_string()).unwrap_or_default();
+        let drv_ver = text(Hive::Machine, &sub, "DriverVersion").map(|s| s.trim().to_string()).unwrap_or_default();
+        let ver = if !radeon_ver.is_empty() { radeon_ver } else { drv_ver };
+        if low.contains("amd") || low.contains("radeon") || low.contains("ati") || low.contains("intel") || low.contains("arc") {
+            return (desc, ver);
+        }
+        if fallback.is_none() {
+            fallback = Some((desc, ver));
+        }
+    }
+    fallback.unwrap_or_default()
+}
+
+pub fn alt_gpu_url(name: &str) -> &'static str {
+    let low = name.to_lowercase();
+    if low.contains("amd") || low.contains("radeon") || low.contains("ati") {
+        "https://www.amd.com/en/support/download/drivers.html"
+    } else if low.contains("intel") || low.contains("arc") {
+        "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html"
+    } else {
+        ""
+    }
 }
 
 /// Windows 11 a partir do build 22000; os códigos vêm do os-data.json do nvidia-data.
@@ -294,8 +437,97 @@ fn pdf_char(b: u8) -> char {
     }
 }
 
-/// Junta as strings dos operadores de texto. Td/TD com deslocamento vertical, Tm em outra altura,
-/// T* e ET quebram a linha; Td na mesma linha vira espaço.
+fn read_pdf_literal(t: &[u8], i: &mut usize, out: &mut String) {
+    *i += 1;
+    let mut depth = 0usize;
+    while *i < t.len() {
+        match t[*i] {
+            b'\\' if *i + 1 < t.len() => {
+                *i += 1;
+                let e = t[*i];
+                if e.is_ascii_digit() {
+                    let mut v = 0u32;
+                    let mut k = 0;
+                    while k < 3 && *i < t.len() && (b'0'..=b'7').contains(&t[*i]) {
+                        v = v * 8 + (t[*i] - b'0') as u32;
+                        *i += 1;
+                        k += 1;
+                    }
+                    out.push(pdf_char(v as u8));
+                    continue;
+                }
+                out.push(match e {
+                    b'n' | b'r' | b't' => ' ',
+                    x => pdf_char(x),
+                });
+            }
+            b'(' => {
+                depth += 1;
+                out.push('(');
+            }
+            b')' if depth > 0 => {
+                depth -= 1;
+                out.push(')');
+            }
+            b')' => {
+                *i += 1;
+                return;
+            }
+            x => out.push(pdf_char(x)),
+        }
+        *i += 1;
+    }
+}
+
+fn read_pdf_hex(t: &[u8], i: &mut usize, out: &mut String) {
+    *i += 1;
+    let mut nibbles: Vec<u8> = Vec::new();
+    while *i < t.len() {
+        let b = t[*i];
+        if b == b'>' {
+            *i += 1;
+            break;
+        }
+        if !b.is_ascii_whitespace() {
+            let v = match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let Some(n) = v {
+                nibbles.push(n);
+            }
+        }
+        *i += 1;
+    }
+    if nibbles.is_empty() {
+        return;
+    }
+    if nibbles.len() % 2 == 1 {
+        nibbles.push(0);
+    }
+    let bytes: Vec<u8> = nibbles.chunks_exact(2).map(|c| (c[0] << 4) | c[1]).collect();
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        out.push_str(&String::from_utf16_lossy(&units));
+    } else {
+        for b in bytes {
+            out.push(pdf_char(b));
+        }
+    }
+}
+
+fn read_pdf_num(t: &[u8], i: &mut usize) -> f32 {
+    let s = *i;
+    *i += 1;
+    while *i < t.len() && (t[*i] == b'.' || t[*i].is_ascii_digit()) {
+        *i += 1;
+    }
+    std::str::from_utf8(&t[s..*i]).ok().and_then(|x| x.parse().ok()).unwrap_or(0.0)
+}
+
+/// Junta as strings dos operadores de texto (`Tj`, `TJ`, hex `<...>`, `Td`/`TD`/`Tm`/`T*`/`ET`).
 fn text_ops(t: &[u8], out: &mut Vec<String>) {
     let mut line = String::new();
     let mut nums: Vec<f32> = Vec::new();
@@ -310,51 +542,57 @@ fn text_ops(t: &[u8], out: &mut Vec<String>) {
     while i < t.len() {
         let c = t[i];
         if c == b'(' {
+            read_pdf_literal(t, &mut i, &mut line);
+            nums.clear();
+        } else if c == b'<' {
+            if t.get(i + 1) == Some(&b'<') {
+                i += 2;
+            } else {
+                read_pdf_hex(t, &mut i, &mut line);
+                nums.clear();
+            }
+        } else if c == b'>' && t.get(i + 1) == Some(&b'>') {
+            i += 2;
+        } else if c == b'[' {
             i += 1;
-            let mut depth = 0;
-            while i < t.len() {
-                match t[i] {
-                    b'\\' if i + 1 < t.len() => {
-                        i += 1;
-                        let e = t[i];
-                        if e.is_ascii_digit() {
-                            let mut v = 0u32;
-                            let mut k = 0;
-                            while k < 3 && i < t.len() && (b'0'..=b'7').contains(&t[i]) {
-                                v = v * 8 + (t[i] - b'0') as u32;
-                                i += 1;
-                                k += 1;
-                            }
-                            line.push(pdf_char(v as u8));
-                            continue;
-                        }
-                        line.push(match e {
-                            b'n' | b'r' | b't' => ' ',
-                            x => pdf_char(x),
-                        });
+            let mut had_str = false;
+            let mut need_space = false;
+            while i < t.len() && t[i] != b']' {
+                let b = t[i];
+                if b == b'<' && t.get(i + 1) == Some(&b'<') {
+                    i += 2;
+                } else if b == b'>' && t.get(i + 1) == Some(&b'>') {
+                    i += 2;
+                } else if b == b'(' || b == b'<' {
+                    let mut seg = String::new();
+                    if b == b'(' {
+                        read_pdf_literal(t, &mut i, &mut seg);
+                    } else {
+                        read_pdf_hex(t, &mut i, &mut seg);
                     }
-                    b'(' => {
-                        depth += 1;
-                        line.push('(');
+                    if need_space && !seg.is_empty() && !seg.starts_with(' ') && !line.is_empty() && !line.ends_with(' ') {
+                        line.push(' ');
                     }
-                    b')' if depth > 0 => {
-                        depth -= 1;
-                        line.push(')');
+                    line.push_str(&seg);
+                    if !seg.is_empty() {
+                        had_str = true;
+                        need_space = false;
                     }
-                    b')' => break,
-                    x => line.push(pdf_char(x)),
+                } else if b == b'-' || b == b'+' || b == b'.' || b.is_ascii_digit() {
+                    let adj = read_pdf_num(t, &mut i);
+                    if had_str && adj < -120.0 {
+                        need_space = true;
+                    }
+                } else {
+                    i += 1;
                 }
+            }
+            if i < t.len() && t[i] == b']' {
                 i += 1;
             }
-            i += 1;
             nums.clear();
         } else if c == b'-' || c == b'.' || c.is_ascii_digit() {
-            let s = i;
-            i += 1;
-            while i < t.len() && (t[i] == b'.' || t[i].is_ascii_digit()) {
-                i += 1;
-            }
-            nums.push(std::str::from_utf8(&t[s..i]).ok().and_then(|x| x.parse().ok()).unwrap_or(0.0));
+            nums.push(read_pdf_num(t, &mut i));
         } else if c.is_ascii_alphabetic() || c == b'*' {
             let s = i;
             i += 1;
@@ -530,6 +768,13 @@ pub fn keys_of(cfg: &crate::config::Config) -> Vec<(Ai, String)> {
     chosen(cfg.safe_ais, [&cfg.safe_key, &cfg.safe_ds_key, &cfg.safe_claude_key, &cfg.safe_gpt_key])
 }
 
+/// Versão sem alocação para checagem no ciclo de pintura.
+pub fn has_keys(cfg: &crate::config::Config) -> bool {
+    ALL.into_iter()
+        .zip([&cfg.safe_key, &cfg.safe_ds_key, &cfg.safe_claude_key, &cfg.safe_gpt_key])
+        .any(|(a, k)| cfg.safe_ais & a.bit() != 0 && !k.trim().is_empty())
+}
+
 /// Pergunta a uma IA; `search` liga a busca na web. Devolve o texto e as páginas que ela leu. A chave
 /// vai só no cabeçalho, nunca no log nem no endereço.
 pub fn ask(ai: Ai, key: &str, prompt: &str, search: bool) -> Result<(String, Vec<String>), String> {
@@ -695,10 +940,96 @@ fn sev(s: &str) -> Sev {
     }
 }
 
-/// O objeto JSON pedido no texto (às vezes entre crases).
+fn scan_object_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
+    for (idx, &b) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn balanced_json_in(s: &str) -> Option<Value> {
+    let bytes = s.as_bytes();
+    let mut last_valid: Option<Value> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(end) = scan_object_end(bytes, i) {
+                if let Some(cand) = s.get(i..=end) {
+                    if let Ok(v) = serde_json::from_str::<Value>(cand) {
+                        if v.is_object() {
+                            last_valid = Some(v);
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    last_valid
+}
+
+fn fenced_blocks(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(open_rel) = text[pos..].find("```") {
+        let after_open = pos + open_rel + 3;
+        let Some(close_rel) = text[after_open..].find("```") else { break };
+        let close = after_open + close_rel;
+        let content_start = match text[after_open..close].find('\n') {
+            Some(nl) => after_open + nl + 1,
+            None => after_open,
+        };
+        out.push(&text[content_start..close]);
+        pos = close + 3;
+    }
+    out
+}
+
+/// O objeto JSON pedido no texto (suporta blocos markdown e chaves extras na prosa ao redor).
 pub fn json_in(text: &str) -> Option<Value> {
-    let (a, b) = (text.find('{')?, text.rfind('}')?);
-    serde_json::from_str(text.get(a..=b)?).ok()
+    for block in fenced_blocks(text).into_iter().rev() {
+        if let Some(v) = balanced_json_in(block) {
+            return Some(v);
+        }
+    }
+    balanced_json_in(text)
+}
+
+/// Teste rápido da chave da IA (sem busca na web).
+pub fn test_key(ai: Ai, key: &str) -> Result<(), String> {
+    let k = key.trim();
+    if k.is_empty() {
+        return Err("chave".into());
+    }
+    let (text, _) = ask(ai, k, "Reply ONLY with JSON: {\"ok\":true}", false)?;
+    if json_in(&text).is_some() || text.to_lowercase().contains("ok") {
+        Ok(())
+    } else {
+        Err("resposta".into())
+    }
 }
 
 fn bugs_of(r: &Value) -> Vec<Bug> {
@@ -798,13 +1129,14 @@ fn track_win(slot: &mut Option<Watch>, kbs: &[String], now: u64) -> bool {
 
 /// Roda o veredito de uma novidade: as fontes oficiais e, com chave, as IAs (juntas, ao mesmo tempo).
 /// Uma IA que falha não derruba o veredito da outra; só quando todas falham a pesquisa volta a tentar.
-fn judge(w: &mut Watch, keys: &[(Ai, String)], official: impl FnOnce() -> Result<Vec<String>, ()>, prompt: impl FnOnce(&[String]) -> String, now: u64) {
+/// Devolve `true` quando produziu um novo `Verdict`.
+fn judge(w: &mut Watch, keys: &[(Ai, String)], official: impl FnOnce() -> Result<Vec<String>, ()>, prompt: impl FnOnce(&[String]) -> String, now: u64) -> bool {
     if let Ok(o) = official() {
         w.official = o;
     }
     if keys.is_empty() {
         w.judged = now;
-        return;
+        return false;
     }
     let p = prompt(&w.official);
     let res: Vec<(Ai, Result<Verdict, String>)> = std::thread::scope(|s| {
@@ -831,7 +1163,7 @@ fn judge(w: &mut Watch, keys: &[(Ai, String)], official: impl FnOnce() -> Result
     }
     let Some(ai) = got.first().map(|(a, _)| *a) else {
         w.error = format!("{err}@{now}");
-        return;
+        return false;
     };
     let mut v = if got.len() == 1 {
         got.pop().map(|(_, v)| v).unwrap_or_default()
@@ -845,6 +1177,301 @@ fn judge(w: &mut Watch, keys: &[(Ai, String)], official: impl FnOnce() -> Result
     w.verdict = Some(v);
     w.error.clear();
     w.judged = now;
+    true
+}
+
+const HISTORY_CAP: usize = 16;
+
+pub fn record_history(history: &mut Vec<HistoryItem>, target: String, w: &Watch) {
+    let Some(v) = &w.verdict else { return };
+    let summary = match v.bugs.as_slice() {
+        [] => String::new(),
+        [one] => one.text.clone(),
+        [first, rest @ ..] => format!("{} (+{})", first.text, rest.len()),
+    };
+    history.retain(|h| h.target != target);
+    history.insert(
+        0,
+        HistoryItem {
+            target,
+            judged: w.judged,
+            ok_pct: v.ok_pct,
+            recommend: v.recommend,
+            summary,
+        },
+    );
+    history.truncate(HISTORY_CAP);
+}
+
+fn is_dash_line(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 10 && t.chars().all(|c| c == '-')
+}
+
+fn header_col_starts(header: &str) -> Option<Vec<usize>> {
+    let mut starts = Vec::new();
+    let mut in_word = false;
+    for (col, c) in header.chars().enumerate() {
+        if c.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            starts.push(col);
+            in_word = true;
+        }
+    }
+    (starts.len() >= 4).then_some(starts)
+}
+
+fn slice_cols(chars: &[char], starts: &[usize], idx: usize) -> String {
+    let Some(&s) = starts.get(idx) else { return String::new() };
+    if s >= chars.len() {
+        return String::new();
+    }
+    let e = starts.get(idx + 1).copied().unwrap_or(chars.len()).min(chars.len());
+    chars[s..e].iter().collect::<String>().trim().to_string()
+}
+
+fn is_winget_footer(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    low.contains("upgrades available")
+        || low.contains("upgrade available")
+        || low.contains("atualizações disponíveis")
+        || low.contains("atualização disponível")
+        || low.contains("actualizaciones disponibles")
+        || low.contains("require explicit targeting")
+        || low.contains("exigem direcionamento explícito")
+}
+
+/// Faz o parsing da saída tabular de `winget upgrade --include-pinned`, preservando UTF-8 e
+/// ignorando linhas de spinner sobrescritas com `\r` e rodapés de contagem.
+pub fn parse_winget_upgrade(output: &str) -> Vec<AppUpd> {
+    let output = output.trim_start_matches('\u{FEFF}');
+    let lines: Vec<String> = output
+        .split('\n')
+        .map(|raw| {
+            let trimmed = raw.trim_end_matches('\r');
+            trimmed.rsplit('\r').next().unwrap_or("").to_string()
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut cols: Option<Vec<usize>> = None;
+    let mut pinned_section = false;
+    for idx in 0..lines.len() {
+        let line = &lines[idx];
+        let trimmed = line.trim();
+        if is_dash_line(trimmed) {
+            if let Some(prev) = idx.checked_sub(1).and_then(|p| lines.get(p)) {
+                cols = header_col_starts(prev);
+            }
+            continue;
+        }
+        if lines.get(idx + 1).is_some_and(|n| is_dash_line(n)) {
+            continue;
+        }
+        if trimmed.is_empty() {
+            cols = None;
+            continue;
+        }
+        let low = trimmed.to_lowercase();
+        if low.contains("pins that prevent") || low.contains("pinos que impedem") || low.contains("fixados que impedem") {
+            pinned_section = true;
+            cols = None;
+            continue;
+        }
+        if low.contains("require explicit targeting") || low.contains("exigem direcionamento explícito") {
+            pinned_section = false;
+            cols = None;
+            continue;
+        }
+        if is_winget_footer(trimmed) {
+            cols = None;
+            continue;
+        }
+        let Some(ref starts) = cols else { continue };
+        let chars: Vec<char> = line.chars().collect();
+        let name = slice_cols(&chars, starts, 0);
+        let id = slice_cols(&chars, starts, 1);
+        let current = slice_cols(&chars, starts, 2);
+        let available = slice_cols(&chars, starts, 3);
+        let source = slice_cols(&chars, starts, 4);
+        let pin_col = slice_cols(&chars, starts, 5);
+        if name.is_empty() || id.is_empty() || available.is_empty() || id.chars().all(|c| c == '-') {
+            continue;
+        }
+        out.push(AppUpd {
+            name,
+            id,
+            current,
+            available,
+            source,
+            pinned: pinned_section || !pin_col.is_empty(),
+        });
+    }
+    out
+}
+
+struct JobGuard(windows::Win32::Foundation::HANDLE);
+
+impl JobGuard {
+    fn kill_on_close(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::*;
+        unsafe {
+            let h = CreateJobObjectW(None, None).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of_val(&info) as u32,
+            )
+            .is_ok()
+                && AssignProcessToJobObject(h, HANDLE(child.as_raw_handle())).is_ok();
+            if ok {
+                Some(Self(h))
+            } else {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn run_winget(args: &[&str], timeout_secs: u64) -> Result<(i32, String, String), String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut child = Command::new("winget.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "winget_missing".to_string() } else { format!("spawn: {e}") })?;
+
+    let job = JobGuard::kill_on_close(&child);
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() >= deadline => {
+                drop(job);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timeout".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(e) => {
+                drop(job);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait: {e}"));
+            }
+        }
+    };
+    let out = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
+    let err = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
+    Ok((status.code().unwrap_or(-1), out, err))
+}
+
+pub fn winget_outdated() -> Result<Vec<AppUpd>, String> {
+    let (code, out, err) = run_winget(
+        &["upgrade", "--include-pinned", "--accept-source-agreements", "--disable-interactivity"],
+        25,
+    )?;
+    let parsed = parse_winget_upgrade(&out);
+    if !parsed.is_empty() || code == 0 {
+        return Ok(parsed);
+    }
+    let low = out.to_lowercase();
+    let err_low = err.to_lowercase();
+    if code == 0x8A15_0014u32 as i32
+        || low.contains("no installed package")
+        || low.contains("no applicable update")
+        || low.contains("nenhum pacote")
+        || low.contains("nenhuma atualização")
+        || err_low.contains("no installed package")
+    {
+        return Ok(Vec::new());
+    }
+    Err(format!("winget {code:#x}"))
+}
+
+fn winget_err(code: i32, out: &str, err: &str) -> String {
+    let pick_last = |s: &str| -> Option<String> {
+        s.split('\n')
+            .filter_map(|raw| {
+                let clean = raw.trim_end_matches('\r').rsplit('\r').next().unwrap_or("").trim();
+                (!clean.is_empty() && !matches!(clean, "-" | "\\" | "|" | "/")).then(|| clean.to_string())
+            })
+            .last()
+    };
+    pick_last(err).or_else(|| pick_last(out)).unwrap_or_else(|| format!("winget {code:#x}"))
+}
+
+pub fn winget_upgrade_app(id: &str) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("id inválido".into());
+    }
+    let (code, out, err) = run_winget(
+        &[
+            "upgrade",
+            "--id",
+            id,
+            "--exact",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+            "--disable-interactivity",
+        ],
+        300,
+    )?;
+    if code == 0 { Ok(()) } else { Err(winget_err(code, &out, &err)) }
+}
+
+pub fn winget_set_pin(id: &str, pin: bool) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("id inválido".into());
+    }
+    let sub = if pin { "add" } else { "remove" };
+    let (code, out, err) = run_winget(
+        &["pin", sub, "--id", id, "--exact", "--accept-source-agreements", "--disable-interactivity"],
+        15,
+    )?;
+    if code == 0 { Ok(()) } else { Err(winget_err(code, &out, &err)) }
 }
 
 /// Avisos que a conferência devolve para a tela.
@@ -859,18 +1486,77 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
     let now = now();
     let mut notes = Vec::new();
     st.checked = now;
-    // NVIDIA
-    st.installed = super::drs::driver_version().map(version_text).unwrap_or_default();
+
+    let prev_nv_ver = st.nv.as_ref().map(|w| w.name.clone());
+    let prev_nv_has_off = st.nv.as_ref().is_some_and(|w| !w.official.is_empty());
+    let prev_win_tracked = st.win.is_some();
+    let prev_win_kbs = st.win.as_ref().map(|w| w.name.clone()).unwrap_or_default();
+    let prev_win_has_off = st.win.as_ref().is_some_and(|w| !w.official.is_empty());
+
+    let (nv_res, win_res, apps_res) = std::thread::scope(|s| {
+        let h_nv = s.spawn(|| {
+            let installed = super::drs::driver_version().map(version_text).unwrap_or_default();
+            if installed.is_empty() {
+                let (alt_name, alt_drv) = detect_alt_gpu();
+                return (installed, alt_name, alt_drv, None, None, false);
+            }
+            let latest = nv_latest();
+            let (prefetched_off, tried_off) = match &latest {
+                Some(d) if newer(&d.version, &installed) => {
+                    let cached = prev_nv_ver.as_deref() == Some(d.version.as_str()) && prev_nv_has_off;
+                    if cached { (None, false) } else { (nv_official(d).ok(), true) }
+                }
+                _ => (None, false),
+            };
+            (installed, String::new(), String::new(), latest, prefetched_off, tried_off)
+        });
+        let h_win = s.spawn(|| {
+            let prefetch_win_off = prev_win_tracked && (force || !prev_win_has_off);
+            std::thread::scope(|ws| {
+                let h_pend = ws.spawn(super::winupd::pending);
+                let h_off = prefetch_win_off.then(|| ws.spawn(win_official));
+                let pending = h_pend.join().unwrap_or_else(|_| Err("panic".into()));
+                let mut off = h_off.and_then(|h| h.join().ok()).and_then(Result::ok);
+                let mut tried_off = prefetch_win_off;
+                if !tried_off {
+                    if let Ok(ref list) = pending {
+                        let has_counting = list.iter().any(counts);
+                        let has_new_kb = list.iter().filter(|u| counts(u)).any(|u| {
+                            let kb = if u.kb.is_empty() { u.title.as_str() } else { u.kb.as_str() };
+                            !prev_win_kbs.split(", ").any(|o| o == kb)
+                        });
+                        if has_counting && (!prev_win_tracked || has_new_kb) {
+                            off = win_official().ok();
+                            tried_off = true;
+                        }
+                    }
+                }
+                (pending, off, tried_off)
+            })
+        });
+        let h_apps = s.spawn(winget_outdated);
+        (
+            h_nv.join().unwrap_or_default(),
+            h_win.join().unwrap_or_else(|_| (Err("panic".into()), None, false)),
+            h_apps.join().unwrap_or_else(|_| Err("panic".into())),
+        )
+    });
+
+    // Branch A: NVIDIA / Alt GPU
+    let (installed, alt_name, alt_drv, latest_nv, nv_prefetched_off, nv_off_tried) = nv_res;
+    st.installed = installed;
+    st.alt_gpu_name = alt_name;
+    st.alt_gpu_driver = alt_drv;
     if !st.installed.is_empty() {
-        match nv_latest() {
+        match latest_nv {
             Some(d) => {
                 st.nv_error = false;
                 if newer(&d.version, &st.installed) {
                     if track(&mut st.nv, d.version.clone(), now) {
                         notes.push(Notice::NewDriver(d.version.clone()));
-                        if let (Some(w), Ok(o)) = (st.nv.as_mut(), nv_official(&d)) {
-                            w.official = o;
-                        }
+                    }
+                    if let (Some(w), Some(o)) = (st.nv.as_mut(), nv_prefetched_off) {
+                        w.official = o;
                     }
                 } else {
                     st.nv = None;
@@ -883,14 +1569,27 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
     if let (Some(w), Some(d)) = (st.nv.as_mut(), st.driver.clone()) {
         if force && w.verdict.is_none() || waiting_done(w, wait_h, now) {
             let installed = st.installed.clone();
-            judge(w, keys, || nv_official(&d), |o| nv_prompt(&d.version, &installed, o), now);
+            let need_off = !nv_off_tried && w.official.is_empty();
+            let produced = judge(
+                w,
+                keys,
+                || if need_off { nv_official(&d) } else { Err(()) },
+                |o| nv_prompt(&d.version, &installed, o),
+                now,
+            );
             if w.judged != 0 {
-                notes.push(Notice::Verdict(format!("NVIDIA {}", d.version)));
+                let target = format!("NVIDIA {}", d.version);
+                if produced {
+                    record_history(&mut st.history, target.clone(), w);
+                }
+                notes.push(Notice::Verdict(target));
             }
         }
     }
-    // Windows
-    match super::winupd::pending() {
+
+    // Branch B: Windows Update
+    let (win_pending, win_prefetched_off, win_off_tried) = win_res;
+    match win_pending {
         Ok(list) => {
             st.win_error.clear();
             st.updates = list;
@@ -898,9 +1597,11 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
             kbs.sort();
             if kbs.is_empty() {
                 st.win = None;
-            } else if track_win(&mut st.win, &kbs, now) {
-                notes.push(Notice::NewWindows(kbs.len()));
-                if let (Some(w), Ok(o)) = (st.win.as_mut(), win_official()) {
+            } else {
+                if track_win(&mut st.win, &kbs, now) {
+                    notes.push(Notice::NewWindows(kbs.len()));
+                }
+                if let (Some(w), Some(o)) = (st.win.as_mut(), win_prefetched_off) {
                     w.official = o;
                 }
             }
@@ -910,12 +1611,33 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
     let ups: Vec<WinUpd> = st.updates.iter().filter(|u| counts(u)).cloned().collect();
     if let Some(w) = st.win.as_mut() {
         if force && w.verdict.is_none() || waiting_done(w, wait_h, now) {
-            judge(w, keys, win_official, |o| win_prompt(&ups.iter().collect::<Vec<_>>(), o), now);
+            let need_off = !win_off_tried && w.official.is_empty();
+            let produced = judge(
+                w,
+                keys,
+                || if need_off { win_official() } else { Err(()) },
+                |o| win_prompt(&ups.iter().collect::<Vec<_>>(), o),
+                now,
+            );
             if w.judged != 0 {
+                if produced {
+                    let target = if w.name.is_empty() { "Windows Update".into() } else { format!("Windows ({})", w.name) };
+                    record_history(&mut st.history, target, w);
+                }
                 notes.push(Notice::Verdict("Windows Update".into()));
             }
         }
     }
+
+    // Branch C: Winget
+    match apps_res {
+        Ok(list) => {
+            st.apps_error.clear();
+            st.apps = list;
+        }
+        Err(e) => st.apps_error = e,
+    }
+
     (st, notes)
 }
 
@@ -1115,5 +1837,123 @@ mod tests {
 <tr><td><b>Audio &amp; HDMI</b><br></td><td>OS Build 1<br></td><td>Resolved</td></tr></table><table><tr><td><b>fora</b></td><td>a</td><td>b</td></tr></table>"##;
         assert_eq!(parse_known(html), vec!["Some games can't start (KB5127648, Confirmed)".to_string(), "Audio & HDMI (Resolved)".to_string()]);
         assert!(parse_known("<html></html>").is_empty());
+    }
+
+    #[test]
+    fn pdf_com_tj_array_e_hex() {
+        let ops = b"BT 72 700 Td [(Open)-250( Issues )10(in Version) -180 <3632312E3234>] TJ 0 -14 Td <FEFF003E00200046006C00690063006B> Tj <6572> Tj 0 -12 Td (Issues Not Caused) Tj ET";
+        let mut out = Vec::new();
+        text_ops(ops, &mut out);
+        let txt = out.join("\n");
+        assert!(txt.contains("Open Issues in Version 621.24"), "{txt}");
+        assert_eq!(open_issues(&txt), vec!["Flicker".to_string()]);
+        // Hex ímpar (<434> -> "C@"), dicionário << >> dentro e fora de [].
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(b"BT << /Foo 1 >> [(A)-200 << /X 2 >> (B)] TJ 10 0 Td <434> Tj ET", 6);
+        let mut pdf = b"%PDF-1.4\n1 0 obj<<>>stream\r\n".to_vec();
+        pdf.extend_from_slice(&z);
+        pdf.extend_from_slice(b"\nendstream endobj");
+        assert_eq!(pdf_text(&pdf), "A B C@");
+    }
+
+    #[test]
+    fn json_in_balanceado_com_prosa_e_chaves() {
+        let raw = r#"Reasoning {step 1} on 27" OLED and "{ignored \"quote\"}".
+```json
+{"bugs":[{"text":"Crash with {shader}","severity":"high"}],"ok_percent":62,"recommend":false}
+```
+Trailing note {ignore}."#;
+        let v = json_in(raw).unwrap();
+        assert_eq!(v["ok_percent"], 62);
+        assert_eq!(v["bugs"][0]["text"], "Crash with {shader}");
+
+        // Cerca markdown de linha única.
+        assert_eq!(json_in("```{\"ok_percent\":77,\"recommend\":true}```\ntext").unwrap()["ok_percent"], 77);
+
+        // Sem cerca markdown, com aspas soltas (27") e chaves na prosa antes e depois.
+        let plain = r#"See 27" monitor {foo} and {"draft":1} then final {"bugs":[],"ok_percent":95,"recommend":true} {end}"#;
+        let v2 = json_in(plain).unwrap();
+        assert_eq!(v2["ok_percent"], 95);
+        assert_eq!(v2["recommend"], true);
+
+        // Chave não fechada antes do JSON válido.
+        let broken = "Unclosed {brace before {\"ok_percent\":88,\"recommend\":true}";
+        assert_eq!(json_in(broken).unwrap()["ok_percent"], 88);
+        assert!(json_in("no json {broken").is_none());
+    }
+
+    #[test]
+    fn pfid_normalizado_e_laptop() {
+        let j = r#"{
+            "desktop": {
+                "GeForce RTX 4070": "1015",
+                "GeForce RTX 4070 SUPER": "1039",
+                "GeForce RTX 4070 Ti SUPER": "1040"
+            },
+            "notebook": {
+                "GeForce RTX 4070 Laptop GPU": "1006"
+            }
+        }"#;
+        assert_eq!(pfid(j, "NVIDIA GeForce RTX 4070(TM) Ti   SUPER").as_deref(), Some("1040"));
+        assert_eq!(pfid(j, "RTX 4070 Ti SUPER").as_deref(), Some("1040"));
+        assert_eq!(pfid(j, "NVIDIA GeForce RTX 4070 Max-Q").as_deref(), Some("1006"));
+        assert_eq!(pfid(j, "NVIDIA GeForce RTX 4070 Mobile #2").as_deref(), Some("1006"));
+        // Não confunde 4070 Ti SUPER com 4070 SUPER ou 4070.
+        assert_eq!(pfid(j, "NVIDIA GeForce RTX 4080 Ti SUPER"), None);
+    }
+
+    #[test]
+    fn parse_winget_upgrade_en_pt_utf8_e_rodapes() {
+        let en = "\r  - \r  \\ \rName                          Id                            Version      Available    Source\r\n--------------------------------------------------------------------------------------------\r\n7-Zip 24.08 (x64)             7zip.7zip                     24.08        24.09        winget\r\nVisual Studio Code            Microsoft.VisualStudioCode    1.95.0       1.96.2       winget\r\n2 upgrades available.\r\n";
+        let got = parse_winget_upgrade(en);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], AppUpd { name: "7-Zip 24.08 (x64)".into(), id: "7zip.7zip".into(), current: "24.08".into(), available: "24.09".into(), source: "winget".into(), pinned: false });
+        assert_eq!(got[1].id, "Microsoft.VisualStudioCode");
+
+        // Português com BOM, acentos UTF-8, sem coluna Source e seção de pinos + erro limpo.
+        let pt = "\u{FEFF}Nome                          Id                            Versão       Disponível\n-------------------------------------------------------------------------------------\nAção & Revisão App            Acme.Acao                     1.0          1.1\n1 atualizações disponíveis.\nOs seguintes pacotes têm pinos que impedem a atualização:\nNome                          Id                            Versão       Disponível\n-------------------------------------------------------------------------------------\nFerramenta Fixa               Acme.Fixa                     2.0          2.5\n";
+        let got_pt = parse_winget_upgrade(pt);
+        assert_eq!(got_pt.len(), 2);
+        assert_eq!(got_pt[0].name, "Ação & Revisão App");
+        assert_eq!(got_pt[0].source, "");
+        assert!(!got_pt[0].pinned);
+        assert!(got_pt[1].pinned);
+        assert_eq!(got_pt[1].id, "Acme.Fixa");
+        assert_eq!(winget_err(1, "  - \r  \\ \rFound app\nInstaller failed", ""), "Installer failed");
+    }
+
+    #[test]
+    fn historico_vereditos_dedup_e_limite() {
+        let mut h = Vec::new();
+        for i in 0..20u64 {
+            let ver = 620 + i;
+            let w = Watch {
+                name: format!("{ver}.00"),
+                judged: 1000 + i,
+                verdict: Some(Verdict { ok_pct: 80 + (i % 10) as u8, recommend: i % 2 == 0, bugs: vec![Bug { text: format!("Bug {i}"), sev: Sev::Low }], ..Default::default() }),
+                ..Default::default()
+            };
+            record_history(&mut h, format!("NVIDIA {ver}.00"), &w);
+        }
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert_eq!(h[0].target, "NVIDIA 639.00");
+        // Atualiza alvo repetido sem duplicar.
+        let w_dup = Watch {
+            name: "639.00".into(),
+            judged: 9999,
+            verdict: Some(Verdict { ok_pct: 99, recommend: true, ..Default::default() }),
+            ..Default::default()
+        };
+        record_history(&mut h, "NVIDIA 639.00".into(), &w_dup);
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert_eq!(h[0].judged, 9999);
+        assert_eq!(h[0].ok_pct, 99);
+        assert_eq!(h.iter().filter(|x| x.target == "NVIDIA 639.00").count(), 1);
+
+        // Desserialização compatível com arquivo antigo sem novos campos.
+        let old_st: State = serde_json::from_str(r#"{"checked":123,"installed":"580.00","updates":[]}"#).unwrap();
+        assert_eq!(old_st.checked, 123);
+        assert!(old_st.apps.is_empty());
+        assert!(old_st.history.is_empty());
+        assert!(old_st.alt_gpu_name.is_empty());
     }
 }
