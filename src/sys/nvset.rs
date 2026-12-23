@@ -1,8 +1,12 @@
-//! Opções do driver NVIDIA que a tela Driver NVIDIA mostra.
+//! Opções do driver NVIDIA que a tela Driver NVIDIA mostra, presets e exportação `.json`.
 //!
 //! Os ids e valores vêm do estudo do NVIDIA Profile Inspector (MIT, Orbmu2k e colaboradores).
 //! Ficam de fora o que não serve mais: SLI, 3D Vision, Ansel, CSAA, MFAA, depuração,
 //! compatibilidade em hexadecimal e o resto só de OpenGL antigo.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
 
 /// Como o valor é escolhido.
 pub enum Kind {
@@ -152,6 +156,19 @@ pub fn ids() -> Vec<u32> {
     GROUPS.iter().flat_map(|g| g.1.iter().map(|s| s.id)).collect()
 }
 
+/// Busca a definição conhecida de um ajuste pelo seu identificador DRS.
+pub fn find_setting(id: u32) -> Option<&'static Setting> {
+    GROUPS.iter().flat_map(|g| g.1.iter()).find(|s| s.id == id)
+}
+
+/// Confere se `val` é aceito pela definição do ajuste (`List` ou faixa `Number`).
+pub fn is_valid_value(s: &Setting, val: u32) -> bool {
+    match &s.kind {
+        Kind::List(l) => l.iter().any(|x| x.0 == val),
+        Kind::Number { min, max, .. } => (*min..=*max).contains(&val),
+    }
+}
+
 /// Nome do valor na tela, ou o número quando não está na lista.
 pub fn value_name(s: &Setting, v: u32) -> String {
     match &s.kind {
@@ -160,6 +177,243 @@ pub fn value_name(s: &Setting, v: u32) -> String {
         Kind::Number { min, .. } if v < *min => crate::i18n::tr("Desligado").into_owned(),
         Kind::Number { unit, .. } => format!("{v}{unit}"),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetId {
+    Competitive,
+    Dlss4Clarity,
+    OledGsync,
+    QuietEfficiency,
+}
+
+pub struct Preset {
+    pub id: PresetId,
+    pub short: &'static str,
+    pub name: &'static str,
+    pub tip: &'static str,
+    pub pairs: &'static [(u32, u32)],
+}
+
+const PRESET_COMPETITIVE: &[(u32, u32)] = &[
+    (0x0005_F543, 2),          // Modo de baixa latência: Ultra
+    (0x1083_5000, 1),          // Baixa latência ultra: Ligado
+    (0x007B_A09E, 1),          // Quadros preparados antes: 1
+    (0x1057_EB71, 1),          // Gerenciamento de energia: Desempenho máximo
+    (0x0064_B541, 1),          // Taxa de atualização preferida: A mais alta
+    (0x0019_8FFF, 1),          // Cache de shaders: Ligado
+    (0x00AC_8497, 0x2800),     // Tamanho do cache de shaders: 10 GB (global)
+    (0x1094_F157, 1),          // G-SYNC: Ligado (global)
+    (0x1094_F1F7, 1),          // Modo do G-SYNC: Só tela cheia (global)
+    (0x1194_F158, 1),          // Modo do G-SYNC no jogo: Só tela cheia
+    (0x10A8_79CF, 0),          // Estado do G-SYNC: Permitir
+];
+
+const PRESET_DLSS4_CLARITY: &[(u32, u32)] = &[
+    (0x10E4_1E01, 1),          // DLSS mais novo: Usar o mais novo do driver
+    (0x0063_4291, 2),          // Escolha do preset: Escolhido aqui
+    (0x10E4_1DF3, 11),         // Preset do DLSS: Preset K (Transformer)
+    (0x10E4_1E02, 1),          // Ray Reconstruction mais novo: Usar o mais novo do driver
+    (0x10E4_1DF7, 4),          // Preset do Ray Reconstruction: Preset D (Transformer)
+    (0x10E4_1E03, 1),          // Geração de quadros mais nova: Usar o mais novo do driver
+    (0x10E4_1DF1, 0x00FF_FFFF),// Preset da geração de quadros: O mais novo
+    (0x10D2_BB16, 1),          // Modo do anisotrópico: Definido aqui
+    (0x101E_61A9, 16),         // Filtro anisotrópico: 16x
+    (0x00CE_2691, 0xFFFF_FFF6),// Qualidade da filtragem: Alta qualidade
+];
+
+const PRESET_OLED_GSYNC: &[(u32, u32)] = &[
+    (0x1094_F157, 1),          // G-SYNC: Ligado (global)
+    (0x1094_F1F7, 1),          // Modo do G-SYNC: Só tela cheia (global)
+    (0x1194_F158, 1),          // Modo do G-SYNC no jogo: Só tela cheia
+    (0x10A8_79CF, 0),          // Estado do G-SYNC: Permitir
+    (0x00A8_79CF, 0x4781_4940),// VSync: Forçar ligado (estabilidade de teto VRR)
+    (0x005A_375C, 0x9686_1077),// VSync adaptativo: Normal
+    (0x0005_F543, 1),          // Modo de baixa latência: Ligado
+    (0x1083_5000, 0),          // Baixa latência ultra: Desligado
+    (0x007B_A09E, 1),          // Quadros preparados antes: 1
+];
+
+const PRESET_QUIET_EFFICIENCY: &[(u32, u32)] = &[
+    (0x1057_EB71, 5),          // Gerenciamento de energia: Desempenho ideal
+    (0x0005_F543, 0),          // Modo de baixa latência: Desligado
+    (0x1083_5000, 0),          // Baixa latência ultra: Desligado
+    (0x1083_5005, 30),         // Limite de FPS em segundo plano: 30 FPS
+    (0x0019_8FFF, 1),          // Cache de shaders: Ligado
+    (0x00AC_8497, 0x2000),     // Tamanho do cache de shaders: 8 GB (global)
+];
+
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        id: PresetId::Competitive,
+        short: "Competitivo",
+        name: "Competitivo / Menor Latência",
+        tip: "Baixa latência Ultra, 1 quadro preparado, desempenho máximo, taxa mais alta e G-SYNC em tela cheia (cache 10 GB no global). Gera backup automático antes de aplicar.",
+        pairs: PRESET_COMPETITIVE,
+    },
+    Preset {
+        id: PresetId::Dlss4Clarity,
+        short: "DLSS 4 Transformer",
+        name: "DLSS 4 Transformer / Nitidez Máxima",
+        tip: "Ativa os modelos mais novos (DLSS Preset K Transformer, Ray Reconstruction D e FG mais novo) + Anisotrópico 16x e filtragem Alta qualidade. Gera backup automático antes de aplicar.",
+        pairs: PRESET_DLSS4_CLARITY,
+    },
+    Preset {
+        id: PresetId::OledGsync,
+        short: "OLED / G-SYNC",
+        name: "OLED / G-SYNC Anti-Cintilação",
+        tip: "G-SYNC só em tela cheia, VSync ligado no driver para segurar o teto VRR sem cortes e baixa latência Ligado para ritmo estável. Gera backup automático antes de aplicar.",
+        pairs: PRESET_OLED_GSYNC,
+    },
+    Preset {
+        id: PresetId::QuietEfficiency,
+        short: "Silencioso",
+        name: "Silencioso / Eficiência",
+        tip: "Energia em Desempenho ideal, limite de 30 FPS em segundo plano e fila de latência padrão para menor ruído e consumo. Gera backup automático antes de aplicar.",
+        pairs: PRESET_QUIET_EFFICIENCY,
+    },
+];
+
+pub fn find_preset(id: PresetId) -> &'static Preset {
+    PRESETS.iter().find(|p| p.id == id).unwrap()
+}
+
+/// Filtra os pares do preset respeitando `global_only` e `min_driver` para o perfil alvo.
+pub fn preset_values(id: PresetId, is_global: bool, driver_ver: u32) -> Vec<(u32, Option<u32>)> {
+    find_preset(id)
+        .pairs
+        .iter()
+        .filter_map(|&(sid, val)| {
+            let s = find_setting(sid)?;
+            if s.min_driver <= driver_ver && (is_global || !s.global_only) {
+                Some((sid, Some(val)))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub const PROFILE_JSON_VERSION: u32 = 1;
+const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_JSON_SETTINGS: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSettingJson {
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub value: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileExportJson {
+    pub version: u32,
+    pub profile_name: String,
+    #[serde(default)]
+    pub is_global: bool,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    pub settings: Vec<ProfileSettingJson>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedProfileImport {
+    pub profile_name: String,
+    #[allow(dead_code)]
+    pub is_global: bool,
+    #[allow(dead_code)]
+    pub apps: Vec<String>,
+    pub values: Vec<(u32, Option<u32>)>,
+    pub skipped_global: usize,
+    pub skipped_driver: usize,
+}
+
+/// Serializa um perfil NVIDIA para `.json` versionado contendo apenas ajustes conhecidos e válidos do `nvset`.
+pub fn export_profile_json(profile_name: &str, is_global: bool, apps: &[String], pairs: &[(u32, u32)]) -> Result<String, String> {
+    let mut settings = Vec::with_capacity(pairs.len());
+    let mut seen = HashSet::new();
+    for &(id, value) in pairs {
+        let Some(s) = find_setting(id).filter(|s| is_valid_value(s, value)) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        settings.push(ProfileSettingJson {
+            id,
+            name: s.name.to_string(),
+            value,
+        });
+    }
+    let doc = ProfileExportJson {
+        version: PROFILE_JSON_VERSION,
+        profile_name: profile_name.to_string(),
+        is_global,
+        apps: apps.to_vec(),
+        settings,
+    };
+    serde_json::to_string_pretty(&doc).map_err(|_| "Não foi possível gerar o JSON do perfil.".to_string())
+}
+
+fn is_safe_app_name(exe: &str) -> bool {
+    !exe.is_empty() && !exe.contains(['\\', '/', ':']) && !exe.contains("..")
+}
+
+/// Lê e valida estritamente um `.json` exportado antes de aplicar no driver NVIDIA.
+pub fn parse_and_validate_profile_json(raw: &str, target_is_global: bool, driver_ver: u32) -> Result<ValidatedProfileImport, String> {
+    if raw.len() > MAX_JSON_BYTES {
+        return Err("Arquivo .json muito grande para um perfil NVIDIA.".to_string());
+    }
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let doc: ProfileExportJson = serde_json::from_str(raw)
+        .map_err(|_| "Arquivo .json inválido ou corrompido.".to_string())?;
+    if doc.version != PROFILE_JSON_VERSION {
+        return Err(format!("Versão de perfil .json não suportada (v{}).", doc.version));
+    }
+    if doc.settings.len() > MAX_JSON_SETTINGS {
+        return Err("O arquivo .json excede o limite máximo de ajustes.".to_string());
+    }
+    for app in &doc.apps {
+        if !is_safe_app_name(app) {
+            return Err(format!("Nome de executável inválido no .json: {app}"));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut values = Vec::with_capacity(doc.settings.len());
+    let mut skipped_global = 0usize;
+    let mut skipped_driver = 0usize;
+    for entry in &doc.settings {
+        if !seen.insert(entry.id) {
+            return Err(format!("Ajuste duplicado no arquivo .json (0x{:08X}).", entry.id));
+        }
+        let Some(s) = find_setting(entry.id) else {
+            return Err(format!("Ajuste desconhecido (0x{:08X}) recusado por segurança.", entry.id));
+        };
+        if !is_valid_value(s, entry.value) {
+            return Err(format!("Valor inválido (0x{:08X}) para {}.", entry.value, s.name));
+        }
+        if s.global_only && !target_is_global {
+            skipped_global += 1;
+            continue;
+        }
+        if s.min_driver > driver_ver {
+            skipped_driver += 1;
+            continue;
+        }
+        values.push((entry.id, Some(entry.value)));
+    }
+    if values.is_empty() {
+        return Err("Nenhum ajuste aplicável ao perfil selecionado foi encontrado no .json.".to_string());
+    }
+    Ok(ValidatedProfileImport {
+        profile_name: doc.profile_name,
+        is_global: doc.is_global,
+        apps: doc.apps,
+        values,
+        skipped_global,
+        skipped_driver,
+    })
 }
 
 #[cfg(test)]
@@ -186,5 +440,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn presets_use_only_valid_ids_and_values() {
+        assert_eq!(PRESETS.len(), 4);
+        for p in PRESETS {
+            assert!(!p.pairs.is_empty(), "preset {} vazio", p.name);
+            let mut seen = HashSet::new();
+            for &(id, val) in p.pairs {
+                assert!(seen.insert(id), "id 0x{id:08X} repetido no preset {}", p.name);
+                let s = find_setting(id).unwrap_or_else(|| panic!("id 0x{id:08X} desconhecido em {}", p.name));
+                assert!(is_valid_value(s, val), "valor 0x{val:08X} inválido para {} em {}", s.name, p.name);
+            }
+        }
+    }
+
+    #[test]
+    fn preset_values_filter_global_only_for_games() {
+        let global_vals = preset_values(PresetId::Competitive, true, 999_99);
+        let game_vals = preset_values(PresetId::Competitive, false, 999_99);
+        assert!(global_vals.iter().any(|&(id, _)| id == 0x1094_F157));
+        assert!(!game_vals.iter().any(|&(id, _)| id == 0x1094_F157));
+        assert!(!game_vals.iter().any(|&(id, _)| id == 0x00AC_8497));
+        assert!(game_vals.iter().any(|&(id, _)| id == 0x0005_F543));
+    }
+
+    #[test]
+    fn json_export_import_roundtrip_and_strict_validation() {
+        let exported = export_profile_json(
+            "Prisma cyber.exe",
+            false,
+            &["cyber.exe".into()],
+            &[(0x0005_F543, 2), (0x1083_5002, 144), (0x10E4_1DF3, 11), (0x1083_5002, 0)],
+        )
+        .unwrap();
+        let parsed = parse_and_validate_profile_json(&format!("\u{feff}{exported}"), false, 999_99).unwrap();
+        assert_eq!(parsed.profile_name, "Prisma cyber.exe");
+        assert_eq!(parsed.apps, vec!["cyber.exe".to_string()]);
+        assert_eq!(parsed.values, vec![(0x0005_F543, Some(2)), (0x1083_5002, Some(144)), (0x10E4_1DF3, Some(11))]);
+
+        // Rejeita JSON corrompido
+        assert!(parse_and_validate_profile_json("{not valid json", true, 999_99).is_err());
+
+        // Rejeita versão incorreta
+        let bad_ver = exported.replace("\"version\": 1", "\"version\": 99");
+        assert!(parse_and_validate_profile_json(&bad_ver, true, 999_99).is_err());
+
+        // Rejeita ID desconhecido
+        let unknown_id = r#"{"version":1,"profile_name":"x","is_global":false,"apps":[],"settings":[{"id":3735928559,"value":1}]}"#;
+        assert!(parse_and_validate_profile_json(unknown_id, true, 999_99).is_err());
+
+        // Rejeita valor fora da faixa (FPS = 5000, máx 1000)
+        let bad_num = r#"{"version":1,"profile_name":"x","is_global":false,"apps":[],"settings":[{"id":277041154,"value":5000}]}"#;
+        assert!(parse_and_validate_profile_json(bad_num, true, 999_99).is_err());
+
+        // Rejeita valor inválido em List
+        let bad_list = r#"{"version":1,"profile_name":"x","is_global":false,"apps":[],"settings":[{"id":390467,"value":99}]}"#;
+        assert!(parse_and_validate_profile_json(bad_list, true, 999_99).is_err());
+
+        // Rejeita executável com separador de caminho
+        let bad_app = r#"{"version":1,"profile_name":"x","is_global":false,"apps":["..\\evil.exe"],"settings":[{"id":390467,"value":2}]}"#;
+        assert!(parse_and_validate_profile_json(bad_app, true, 999_99).is_err());
+
+        // Pula ajustes `global_only` quando importando para perfil de jogo
+        let global_export = export_profile_json(
+            "Global",
+            true,
+            &[],
+            &[(0x1094_F157, 1), (0x0005_F543, 2)],
+        )
+        .unwrap();
+        let imported_to_game = parse_and_validate_profile_json(&global_export, false, 999_99).unwrap();
+        assert_eq!(imported_to_game.skipped_global, 1);
+        assert_eq!(imported_to_game.values, vec![(0x0005_F543, Some(2))]);
     }
 }

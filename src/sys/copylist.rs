@@ -5,11 +5,18 @@
 //! Horários em minutos locais desde 1º/1/1970 (`now`): a agenda segue o relógio que a pessoa vê.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
-use super::copy::{KEEP_BOTH, SKIP};
+use serde::{Deserialize, Serialize};
+
+use super::copy::{DryRun, NEWER_OR_DIFF, SKIP};
+
+fn default_skip_cloud() -> bool {
+    true
+}
 
 /// Quando a lista roda. Minuto do dia de 0 a 1439; dias da semana em bits, bit 0 = domingo.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum When {
     Manual,
     Once(i64),
@@ -17,19 +24,28 @@ pub enum When {
     Weekly(u8, u16),
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
     pub name: String,
     pub items: Vec<PathBuf>,
     pub dest: PathBuf,
     pub when: When,
-    /// `SKIP`, `REPLACE` ou `KEEP_BOTH`: sem ninguém olhando, nunca `ASK`.
+    /// `SKIP`, `REPLACE`, `KEEP_BOTH` ou `NEWER_OR_DIFF`: sem ninguém olhando, nunca `ASK`.
     pub policy: u8,
     pub verify: bool,
     pub mv: bool,
     /// Quando rodou ou foi salva pela última vez: a agenda só conta horários depois disso.
     pub last: i64,
+    /// Pula placeholders desidratados em nuvem (OneDrive/etc.) por padrão em listas automáticas.
+    #[serde(default = "default_skip_cloud")]
+    pub skip_cloud: bool,
+    /// Com `verify` ligado, grava `prisma-checksums.sha256` na raiz do destino.
+    #[serde(default)]
+    pub write_manifest: bool,
+    /// Limite de banda inicial em bytes/s (`0` = sem limite).
+    #[serde(default)]
+    pub bw_limit: u64,
 }
 
 /// Resultado de uma cópia no histórico.
@@ -107,7 +123,7 @@ impl When {
 
 impl Job {
     pub fn line(&self) -> String {
-        format!(
+        let base = format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.id,
             clean(&self.name),
@@ -118,19 +134,63 @@ impl Job {
             self.mv as u8,
             self.last,
             join(&self.items)
-        )
+        );
+        if !self.skip_cloud || self.write_manifest || self.bw_limit > 0 {
+            format!("{base}\tc{},m{},b{}", self.skip_cloud as u8, self.write_manifest as u8, self.bw_limit)
+        } else {
+            base
+        }
     }
 
     pub fn parse(line: &str) -> Option<Job> {
         let f: Vec<&str> = line.split('\t').collect();
-        let [id, name, dest, when, policy, verify, mv, last, items] = f[..] else { return None };
+        let (id, name, dest, when, policy, verify, mv, last, items, flags) = match f.as_slice() {
+            [id, name, dest, when, policy, verify, mv, last, items] => (*id, *name, *dest, *when, *policy, *verify, *mv, *last, *items, None),
+            [id, name, dest, when, policy, verify, mv, last, items, flags] => (*id, *name, *dest, *when, *policy, *verify, *mv, *last, *items, Some(*flags)),
+            _ => return None,
+        };
         let items = paths(items);
         if items.is_empty() || dest.is_empty() {
             return None;
         }
-        let policy = policy.parse::<u8>().ok().filter(|p| (SKIP..=KEEP_BOTH).contains(p)).unwrap_or(SKIP);
-        Some(Job { id: id.parse().ok()?, name: name.into(), items, dest: dest.into(), when: When::parse(when)?, policy, verify: verify == "1", mv: mv == "1", last: last.parse().ok()? })
+        let policy = policy.parse::<u8>().ok().filter(|p| (SKIP..=NEWER_OR_DIFF).contains(p)).unwrap_or(SKIP);
+        let mut skip_cloud = true;
+        let mut write_manifest = false;
+        let mut bw_limit = 0u64;
+        if let Some(fl) = flags {
+            for part in fl.split(',') {
+                if let Some(v) = part.strip_prefix('c') {
+                    skip_cloud = v != "0";
+                } else if let Some(v) = part.strip_prefix('m') {
+                    write_manifest = v == "1";
+                } else if let Some(v) = part.strip_prefix('b') {
+                    if let Ok(n) = v.parse::<u64>() {
+                        bw_limit = n;
+                    }
+                }
+            }
+        }
+        Some(Job {
+            id: id.parse().ok()?,
+            name: name.into(),
+            items,
+            dest: dest.into(),
+            when: When::parse(when)?,
+            policy,
+            verify: verify == "1",
+            mv: mv == "1",
+            last: last.parse().ok()?,
+            skip_cloud,
+            write_manifest,
+            bw_limit,
+        })
     }
+}
+
+/// Simula (dry-run) uma lista de cópia sem gravar nem hidratar arquivos.
+pub fn simulate(job: &Job, cancel: &AtomicBool) -> DryRun {
+    let pairs: Vec<(PathBuf, PathBuf)> = job.items.iter().map(|i| (i.clone(), job.dest.clone())).collect();
+    super::copy::simulate(&pairs, job.policy, job.skip_cloud, cancel)
 }
 
 /// As listas salvas. Sem o arquivo, nenhuma; outro erro volta, para ninguém gravar por cima.
@@ -315,7 +375,20 @@ mod tests {
     }
 
     fn job(when: When, last: i64) -> Job {
-        Job { id: 7, name: "Projetos à noite".into(), items: vec!["C:\\Projetos".into(), "D:\\notas.xlsx".into()], dest: "\\\\NAS\\backup".into(), when, policy: REPLACE, verify: true, mv: false, last }
+        Job {
+            id: 7,
+            name: "Projetos à noite".into(),
+            items: vec!["C:\\Projetos".into(), "D:\\notas.xlsx".into()],
+            dest: "\\\\NAS\\backup".into(),
+            when,
+            policy: REPLACE,
+            verify: true,
+            mv: false,
+            last,
+            skip_cloud: true,
+            write_manifest: false,
+            bw_limit: 0,
+        }
     }
 
     #[test]
@@ -447,6 +520,67 @@ mod tests {
         // Uma pasta no lugar do arquivo: o Windows recusa a leitura.
         std::fs::create_dir_all(&dir).unwrap();
         assert!(load_jobs(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extended_options_and_json_round_trip_backward_compatible() {
+        let mut j = job(When::Daily(120), 42);
+        j.policy = NEWER_OR_DIFF;
+        j.skip_cloud = false;
+        j.write_manifest = true;
+        j.bw_limit = 50 << 20;
+        let line = j.line();
+        assert_eq!(Job::parse(&line), Some(j.clone()));
+
+        // Linha legada (9 colunas) carrega com skip_cloud=true, write_manifest=false, bw_limit=0.
+        let legacy_tsv = "3\tFotos\tE:\\Backup\tm\t2\t1\t0\t99\tC:\\Fotos";
+        let parsed = Job::parse(legacy_tsv).unwrap();
+        assert_eq!(parsed.policy, REPLACE);
+        assert!(parsed.skip_cloud);
+        assert!(!parsed.write_manifest);
+        assert_eq!(parsed.bw_limit, 0);
+
+        // JSON serde round-trip e compatibilidade com JSON antigo sem os campos novos.
+        let json = serde_json::to_string(&j).unwrap();
+        assert_eq!(serde_json::from_str::<Job>(&json).unwrap(), j);
+        let legacy_json = r#"{"id":9,"name":"Antigo","items":["C:\\A"],"dest":"D:\\B","when":"Manual","policy":4,"verify":true,"mv":false,"last":10}"#;
+        let from_legacy: Job = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(from_legacy.policy, NEWER_OR_DIFF);
+        assert!(from_legacy.skip_cloud);
+        assert!(!from_legacy.write_manifest);
+        assert_eq!(from_legacy.bw_limit, 0);
+    }
+
+    #[test]
+    fn copylist_simulate_dry_run_counts() {
+        let dir = std::env::temp_dir().join(format!("prisma_sim_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("dst\\src")).unwrap();
+        std::fs::write(dir.join("src\\a.txt"), b"12345").unwrap();
+        std::fs::write(dir.join("src\\b.txt"), b"abcdef").unwrap();
+        std::fs::copy(dir.join("src\\a.txt"), dir.join("dst\\src\\a.txt")).unwrap();
+        let j = Job {
+            id: 1,
+            name: "Sim".into(),
+            items: vec![dir.join("src"), dir.join("inexistente.txt")],
+            dest: dir.join("dst"),
+            when: When::Manual,
+            policy: NEWER_OR_DIFF,
+            verify: true,
+            mv: false,
+            last: 0,
+            skip_cloud: true,
+            write_manifest: false,
+            bw_limit: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        let dr = simulate(&j, &cancel);
+        assert_eq!(dr.files_to_copy, 1);
+        assert_eq!(dr.bytes_to_copy, 6);
+        assert_eq!(dr.files_skipped_up_to_date, 1);
+        assert_eq!(dr.missing_sources, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

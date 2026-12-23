@@ -2,7 +2,11 @@
 //! pesquisa abre numa janelinha pelo atalho, por cima de qualquer programa. Junto vêm programas
 //! instalados, perguntas na internet ou a uma IA e comandos do PowerShell e do CMD depois de `>`.
 
+use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::*;
@@ -33,10 +37,40 @@ const ICON_GLOBE: Icon = &[
 ];
 const ICON_SPARK: Icon = &[&[(12., 3.), (13.8, 10.2), (21., 12.), (13.8, 13.8), (12., 21.), (10.2, 13.8), (3., 12.), (10.2, 10.2), (12., 3.)]];
 const ICON_PROMPT: Icon = &[&[(5., 8.), (9., 12.), (5., 16.)], &[(11., 16.), (19., 16.)]];
+const ICON_CALC: Icon = &[
+    &[(5., 4.), (19., 4.), (19., 20.), (5., 20.), (5., 4.)],
+    &[(8., 8.5), (16., 8.5)],
+    &[(8., 13.5), (16., 13.5)],
+    &[(8., 16.5), (16., 16.5)],
+];
 
-/// Linha que não é arquivo: programa, internet ou IA, rodar comando ou sugestão de comando.
+/// Resultado da calculadora/conversor inline exibido no topo da busca.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalcResult {
+    pub display: String,
+    pub copy_val: String,
+    pub subtitle: String,
+}
+
+/// Estado do cálculo assíncrono de SHA-256 sob demanda do inspetor rápido.
+struct HashJob {
+    path: String,
+    cancel: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<(Result<String, String>, bool)>>>,
+    done: Option<Result<String, String>>,
+    auto_copy: bool,
+}
+
+impl Drop for HashJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Linha que não é arquivo: calculadora, programa, internet ou IA, rodar comando ou sugestão de comando.
 #[derive(Clone)]
 pub enum Extra {
+    Calc(CalcResult),
     App(StartApp),
     Web(usize),
     /// true: PowerShell. false: CMD.
@@ -80,6 +114,10 @@ pub struct Find {
     extras_q: String,
     /// Começa com `>`: é comando, não arquivo.
     pub cmd: bool,
+    /// Barra expansível de detalhes rápidos do item selecionado.
+    inspector: bool,
+    /// Cálculo assíncrono de SHA-256 em andamento ou concluído para o item selecionado.
+    hash: Option<HashJob>,
 }
 
 /// O comando depois do `>`.
@@ -193,6 +231,9 @@ impl Find {
         self.extras_key.clear();
         self.extras_q.clear();
         self.cmd = false;
+        if let Some(h) = self.hash.take() {
+            h.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Monta as linhas extras para o texto de agora.
@@ -251,6 +292,9 @@ impl Find {
             }
         } else {
             let t = q.trim();
+            if let Some(calc) = eval_calc(t) {
+                self.pre.push(Extra::Calc(calc));
+            }
             let plain = !t.contains(['\\', '*', '"', ':']) && !t.starts_with('!');
             let apps = if cfg.search_apps && plain { quick::find_apps(t.trim_end_matches('?'), 3) } else { Vec::new() };
             let web: Vec<usize> = if cfg.search_web && t.chars().count() >= 3 { quick::chosen(&cfg.search_engines) } else { Vec::new() };
@@ -297,6 +341,509 @@ impl Find {
     }
 }
 
+// ---------- Calculadora e conversor inline ----------
+
+#[derive(Clone, Copy)]
+enum Tok {
+    Num(f64),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    LParen,
+    RParen,
+}
+
+fn is_iso_date_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn parse_radix_u64(s: &str, radix: u32) -> Option<u64> {
+    let mut val = 0u64;
+    let mut digits = 0usize;
+    for b in s.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        let d = (b as char).to_digit(radix)?;
+        val = val.checked_mul(radix as u64)?.checked_add(d as u64)?;
+        digits += 1;
+    }
+    (digits > 0).then_some(val)
+}
+
+fn tokenize_expr(s: &str) -> Option<(Vec<Tok>, bool, bool)> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut toks = Vec::new();
+    let mut has_op = false;
+    let mut has_radix = false;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match c {
+            b'+' => {
+                toks.push(Tok::Plus);
+                has_op = true;
+                i += 1;
+            }
+            b'-' => {
+                toks.push(Tok::Minus);
+                has_op = true;
+                i += 1;
+            }
+            b'*' => {
+                toks.push(Tok::Star);
+                has_op = true;
+                i += 1;
+            }
+            b'/' => {
+                toks.push(Tok::Slash);
+                has_op = true;
+                i += 1;
+            }
+            b'%' => {
+                toks.push(Tok::Percent);
+                has_op = true;
+                i += 1;
+            }
+            b'^' => {
+                toks.push(Tok::Caret);
+                has_op = true;
+                i += 1;
+            }
+            b'(' => {
+                toks.push(Tok::LParen);
+                i += 1;
+            }
+            b')' => {
+                toks.push(Tok::RParen);
+                i += 1;
+            }
+            b'0'..=b'9' | b'.' => {
+                if c == b'0' && i + 1 < b.len() && matches!(b[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                    let radix = match b[i + 1] {
+                        b'x' | b'X' => 16,
+                        b'b' | b'B' => 2,
+                        _ => 8,
+                    };
+                    i += 2;
+                    let start = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    let u = parse_radix_u64(&s[start..i], radix)?;
+                    toks.push(Tok::Num(u as f64));
+                    has_radix = true;
+                    continue;
+                }
+                let start = i;
+                let mut sep_count = 0u8;
+                let mut digits = 0usize;
+                while i < b.len() {
+                    let ch = b[i];
+                    if ch.is_ascii_digit() {
+                        digits += 1;
+                        i += 1;
+                    } else if ch == b'.' || ch == b',' {
+                        sep_count += 1;
+                        if sep_count > 1 {
+                            return None;
+                        }
+                        i += 1;
+                    } else if ch == b'_' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if digits == 0 {
+                    return None;
+                }
+                // Evita falsos positivos como `win32-x64.exe` ou `10px`.
+                if i < b.len() && b[i].is_ascii_alphabetic() {
+                    return None;
+                }
+                let raw = &s[start..i];
+                let norm = raw.replace(',', ".").replace('_', "");
+                let val: f64 = norm.parse().ok()?;
+                if !val.is_finite() {
+                    return None;
+                }
+                toks.push(Tok::Num(val));
+            }
+            _ => return None,
+        }
+    }
+    if toks.is_empty() {
+        return None;
+    }
+    Some((toks, has_op, has_radix))
+}
+
+struct ExprParser<'a> {
+    toks: &'a [Tok],
+    pos: usize,
+    depth: u8,
+}
+
+impl ExprParser<'_> {
+    fn peek(&self) -> Option<Tok> {
+        self.toks.get(self.pos).copied()
+    }
+
+    fn parse_expr(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_term()?;
+        while let Some(tok) = self.peek() {
+            match tok {
+                Tok::Plus => {
+                    self.pos += 1;
+                    lhs += self.parse_term()?;
+                }
+                Tok::Minus => {
+                    self.pos += 1;
+                    lhs -= self.parse_term()?;
+                }
+                _ => break,
+            }
+            if !lhs.is_finite() {
+                return None;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_unary()?;
+        while let Some(tok) = self.peek() {
+            match tok {
+                Tok::Star => {
+                    self.pos += 1;
+                    lhs *= self.parse_unary()?;
+                }
+                Tok::Slash => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0.0 {
+                        return None;
+                    }
+                    lhs /= rhs;
+                }
+                Tok::Percent => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0.0 {
+                        return None;
+                    }
+                    lhs %= rhs;
+                }
+                _ => break,
+            }
+            if !lhs.is_finite() {
+                return None;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<f64> {
+        if self.depth >= 64 {
+            return None;
+        }
+        match self.peek()? {
+            Tok::Plus => {
+                self.pos += 1;
+                self.depth += 1;
+                let v = self.parse_unary();
+                self.depth -= 1;
+                v
+            }
+            Tok::Minus => {
+                self.pos += 1;
+                self.depth += 1;
+                let v = self.parse_unary().map(|x| -x);
+                self.depth -= 1;
+                v
+            }
+            _ => self.parse_power(),
+        }
+    }
+
+    fn parse_power(&mut self) -> Option<f64> {
+        let base = self.parse_primary()?;
+        if matches!(self.peek(), Some(Tok::Caret)) {
+            self.pos += 1;
+            if self.depth >= 64 {
+                return None;
+            }
+            self.depth += 1;
+            let exp = self.parse_unary()?;
+            self.depth -= 1;
+            let v = base.powf(exp);
+            if !v.is_finite() {
+                return None;
+            }
+            return Some(v);
+        }
+        Some(base)
+    }
+
+    fn parse_primary(&mut self) -> Option<f64> {
+        match self.peek()? {
+            Tok::Num(v) => {
+                self.pos += 1;
+                Some(v)
+            }
+            Tok::LParen => {
+                if self.depth >= 64 {
+                    return None;
+                }
+                self.pos += 1;
+                self.depth += 1;
+                let v = self.parse_expr()?;
+                self.depth -= 1;
+                if !matches!(self.peek(), Some(Tok::RParen)) {
+                    return None;
+                }
+                self.pos += 1;
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn eval_arith(s: &str, require_op_or_radix: bool) -> Option<(f64, bool)> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || is_iso_date_like(trimmed) {
+        return None;
+    }
+    let (toks, has_op, has_radix) = tokenize_expr(trimmed)?;
+    if require_op_or_radix && !has_op && !has_radix {
+        return None;
+    }
+    let mut p = ExprParser { toks: &toks, pos: 0, depth: 0 };
+    let val = p.parse_expr()?;
+    if p.pos != toks.len() || !val.is_finite() {
+        return None;
+    }
+    let val = if val == 0.0 { 0.0 } else { val };
+    Some((val, has_radix))
+}
+
+fn format_calc_num(v: f64, max_dec: usize) -> String {
+    let v = if v.abs() < 1e-12 { 0.0 } else { v };
+    if v.abs() < 9_007_199_254_740_992.0 && (v - v.round()).abs() < 1e-9 {
+        let iv = v.round() as i64;
+        return iv.to_string();
+    }
+    let raw = format!("{v:.max_dec$}");
+    let out = if raw.contains('.') {
+        raw.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        raw
+    };
+    if out == "-0" { "0".to_string() } else { out }
+}
+
+/// Faz o parse exato em `u64` de um literal inteiro (`0x...`, `0b...`, `0o...` ou decimal puro)
+/// sem perda de precisão acima de `2^53`.
+fn parse_exact_u64(raw: &str) -> Option<(u64, bool)> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return parse_radix_u64(rest, 16).map(|v| (v, true));
+    }
+    if let Some(rest) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        return parse_radix_u64(rest, 2).map(|v| (v, true));
+    }
+    if let Some(rest) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        return parse_radix_u64(rest, 8).map(|v| (v, true));
+    }
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+        return parse_radix_u64(s, 10).map(|v| (v, false));
+    }
+    None
+}
+
+fn format_calc_display(v: f64, max_dec: usize) -> String {
+    let plain = format_calc_num(v, max_dec);
+    if let Some((int_part, frac_part)) = plain.split_once('.') {
+        let neg = int_part.starts_with('-');
+        let digits = int_part.trim_start_matches('-');
+        let grouped = digits.parse::<u64>().map(group).unwrap_or_else(|_| digits.to_string());
+        let sign = if neg { "-" } else { "" };
+        format!("{sign}{grouped}{}{frac_part}", crate::i18n::comma())
+    } else {
+        let neg = plain.starts_with('-');
+        let digits = plain.trim_start_matches('-');
+        let grouped = digits.parse::<u64>().map(group).unwrap_or_else(|_| digits.to_string());
+        if neg { format!("-{grouped}") } else { grouped }
+    }
+}
+
+fn parse_storage_unit(raw: &str) -> Option<(&'static str, f64)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bit" | "bits" => Some(("bit", 0.125)),
+        "kbit" | "kbps" => Some(("kbit", 125.0)),
+        "mbit" | "mbps" => Some(("Mbit", 125_000.0)),
+        "gbit" | "gbps" => Some(("Gbit", 125_000_000.0)),
+        "b" | "byte" | "bytes" => Some(("B", 1.0)),
+        "kb" => Some(("KB", 1_000.0)),
+        "mb" => Some(("MB", 1_000_000.0)),
+        "gb" => Some(("GB", 1_000_000_000.0)),
+        "tb" => Some(("TB", 1_000_000_000_000.0)),
+        "pb" => Some(("PB", 1_000_000_000_000_000.0)),
+        "kib" => Some(("KiB", 1024.0)),
+        "mib" => Some(("MiB", 1_048_576.0)),
+        "gib" => Some(("GiB", 1_073_741_824.0)),
+        "tib" => Some(("TiB", 1_099_511_627_776.0)),
+        "pib" => Some(("PiB", 1_125_899_906_842_624.0)),
+        _ => None,
+    }
+}
+
+fn split_conversion(raw: &str) -> Option<(&str, &str)> {
+    for arrow in ["->", "=>"] {
+        if let Some((l, r)) = raw.split_once(arrow) {
+            let (l, r) = (l.trim(), r.trim());
+            if !l.is_empty() && !r.is_empty() {
+                return Some((l, r));
+            }
+        }
+    }
+    let low = raw.to_ascii_lowercase();
+    for kw in [" in ", " to ", " em ", " para "] {
+        if let Some(idx) = low.rfind(kw) {
+            let l = raw[..idx].trim();
+            let r = raw[idx + kw.len()..].trim();
+            if !l.is_empty() && !r.is_empty() {
+                return Some((l, r));
+            }
+        }
+    }
+    None
+}
+
+fn split_trailing_unit(lhs: &str) -> Option<(&str, &str)> {
+    let s = lhs.trim();
+    let unit_start = s.bytes().rposition(|b| !b.is_ascii_alphabetic()).map_or(0, |i| i + 1);
+    if unit_start == 0 || unit_start >= s.len() {
+        return None;
+    }
+    Some((s[..unit_start].trim(), &s[unit_start..]))
+}
+
+/// Detecta e avalia expressões aritméticas, literais `0x`/`0b`/`0o` e conversões de armazenamento/base
+/// sem interferir em nomes de arquivos normais (ex.: `win32-x64.exe`, `2026-06-15`, `2026`).
+fn eval_calc(raw: &str) -> Option<CalcResult> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('>') || s.contains(['\\', ':', '?', '"', '|', '!', ';', '<']) {
+        return None;
+    }
+    if s.starts_with('*') {
+        return None;
+    }
+    // 1. Conversão de base ou de unidades de armazenamento (`16 gb in mib`, `255 em hex`, `4096 mib to gb`).
+    if let Some((lhs, rhs)) = split_conversion(s) {
+        let target = rhs.to_lowercase();
+        let base_target = match target.as_str() {
+            "hex" | "hexadecimal" => Some(16u32),
+            "bin" | "binary" | "binario" | "binário" => Some(2u32),
+            "oct" | "octal" => Some(8u32),
+            "dec" | "decimal" => Some(10u32),
+            _ => None,
+        };
+        if let Some(radix) = base_target {
+            const EXACT_F64_MAX: f64 = 9_007_199_254_740_992.0; // 2^53
+            let u = if let Some((exact, _)) = parse_exact_u64(lhs) {
+                exact
+            } else {
+                let (val, _) = eval_arith(lhs, false)?;
+                if val < 0.0 || val >= EXACT_F64_MAX || (val - val.round()).abs() > 1e-9 {
+                    return None;
+                }
+                val.round() as u64
+            };
+            let (copy_val, extra) = match radix {
+                16 => (format!("0x{u:X}"), format!("Dec: {u} · Bin: 0b{u:b}")),
+                2 => (format!("0b{u:b}"), format!("Dec: {u} · Hex: 0x{u:X}")),
+                8 => (format!("0o{u:o}"), format!("Dec: {u} · Hex: 0x{u:X}")),
+                _ => (u.to_string(), format!("Hex: 0x{u:X} · Bin: 0b{u:b}")),
+            };
+            return Some(CalcResult {
+                display: format!("= {copy_val}"),
+                copy_val,
+                subtitle: format!("{lhs} · {extra}"),
+            });
+        }
+        if let Some((to_label, to_bytes)) = parse_storage_unit(rhs) {
+            let (num_expr, from_str) = split_trailing_unit(lhs)?;
+            let (from_label, from_bytes) = parse_storage_unit(from_str)?;
+            let (val, _) = eval_arith(num_expr, false)?;
+            let out = val * from_bytes / to_bytes;
+            if !out.is_finite() {
+                return None;
+            }
+            let copy_num = format_calc_num(out, 4);
+            let disp_num = format_calc_display(out, 4);
+            let in_disp = format_calc_display(val, 4);
+            return Some(CalcResult {
+                display: format!("= {disp_num} {to_label}"),
+                copy_val: format!("{copy_num} {to_label}"),
+                subtitle: format!("{in_disp} {from_label} → {to_label}"),
+            });
+        }
+        return None;
+    }
+
+    // 2. Literal isolado em base 16/2/8 com precisão exata de 64 bits (`0x1000000000000005`, `0b101010`).
+    if let Some((u, true)) = parse_exact_u64(s) {
+        let copy_val = u.to_string();
+        let disp_val = group(u);
+        let subtitle = if u <= 0xFFFF {
+            format!("{s} · Hex: 0x{u:X} · Bin: 0b{u:b}")
+        } else {
+            format!("{s} · Hex: 0x{u:X}")
+        };
+        return Some(CalcResult {
+            display: format!("= {disp_val}"),
+            copy_val,
+            subtitle,
+        });
+    }
+
+    // 3. Expressão aritmética (`2+2*3`, `0b1010 + 6`).
+    let (val, has_radix) = eval_arith(s, true)?;
+    let copy_val = format_calc_num(val, 6);
+    let disp_val = format_calc_display(val, 6);
+    let mut subtitle = s.to_string();
+    const EXACT_F64_MAX: f64 = 9_007_199_254_740_992.0; // 2^53
+    if val >= 0.0 && val < EXACT_F64_MAX && (val - val.round()).abs() < 1e-9 {
+        let u = val.round() as u64;
+        if has_radix || u <= 0xFFFF {
+            subtitle = format!("{s} · Hex: 0x{u:X} · Bin: 0b{u:b}");
+        } else {
+            subtitle = format!("{s} · Hex: 0x{u:X}");
+        }
+    }
+    Some(CalcResult {
+        display: format!("= {disp_val}"),
+        copy_val,
+        subtitle,
+    })
+}
+
 /// Abre como o Explorador abriria: com o programa padrão e sem herdar o administrador.
 pub fn open(path: &str) {
     let _ = std::process::Command::new(crate::sys::system_tool("explorer")).raw_arg(format!("\"{path}\"")).spawn();
@@ -306,11 +853,275 @@ fn copy(app: &App, path: &str) {
     crate::capture::copy_text(app.hub, path);
 }
 
-fn act(app: &mut App, it: &Item, what: u8) {
+/// Monta o bloco binário `DROPFILES` (UTF-16LE, duplo zero final) para `CF_HDROP`.
+fn build_hdrop_bytes(paths: &[&str]) -> Vec<u8> {
+    let mut out: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+    for p in paths {
+        out.extend(p.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    out.extend([0u8, 0u8]);
+    out
+}
+
+/// Copia o arquivo/pasta real para a área de transferência (`CF_HDROP`) para colar com Ctrl+V no Explorer/Discord/navegador.
+fn copy_file_hdrop(owner: windows::Win32::Foundation::HWND, path: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    const CF_HDROP: u32 = 15;
+    let bytes = build_hdrop_bytes(&[path]);
+    unsafe {
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
+        let p = GlobalLock(mem) as *mut u8;
+        if p.is_null() {
+            let _ = GlobalFree(Some(mem));
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(mem);
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(Some(owner)).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !opened {
+            let _ = GlobalFree(Some(mem));
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_HDROP, Some(HANDLE(mem.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(mem));
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Abre o Windows Terminal (`wt.exe`) na pasta alvo sem herdar administrador e sem injeção por `;`,
+/// usando `-d .` com `current_dir(dir)` e fallback automático para PowerShell.
+fn open_terminal_in(dir: &str, elevated: bool) -> bool {
+    use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
+    let wt = crate::sys::known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)
+        .join("Microsoft\\WindowsApps\\wt.exe");
+    let ps = quick::powershell();
+    if elevated {
+        if wt.is_file() && quick::run_as_user(&wt.display().to_string(), "-d .", dir, Default::default()) {
+            return true;
+        }
+        return quick::run_as_user(&ps.display().to_string(), "-NoLogo -NoExit", dir, CREATE_NEW_CONSOLE);
+    }
+    if wt.is_file() && std::process::Command::new(&wt).args(["-d", "."]).current_dir(dir).spawn().is_ok() {
+        return true;
+    }
+    std::process::Command::new(&ps)
+        .args(["-NoLogo", "-NoExit"])
+        .current_dir(dir)
+        .creation_flags(CREATE_NEW_CONSOLE.0)
+        .spawn()
+        .is_ok()
+}
+
+/// Inicia cálculo assíncrono de SHA-256 em streaming (64 KiB) via BCrypt, pulando placeholders em nuvem.
+fn start_sha256(st: &mut Find, path: String, notify: isize, tag: usize, auto_copy: bool) {
+    if let Some(prev) = st.hash.take() {
+        prev.cancel.store(true, Ordering::Relaxed);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let slot: Arc<Mutex<Option<(Result<String, String>, bool)>>> = Arc::new(Mutex::new(None));
+    st.hash = Some(HashJob {
+        path: path.clone(),
+        cancel: cancel.clone(),
+        slot: slot.clone(),
+        done: None,
+        auto_copy,
+    });
+    let _ = std::thread::Builder::new().name("prisma-sha256".into()).spawn(move || {
+        use std::io::Read;
+        let res = (|| -> Result<String, String> {
+            let p = Path::new(&path);
+            if std::fs::symlink_metadata(p).is_err() {
+                return Err(crate::i18n::tr("Arquivo não encontrado").into_owned());
+            }
+            if crate::sys::mft::path_is_cloud_placeholder(p) {
+                return Err(crate::i18n::tr("Arquivo apenas na nuvem").into_owned());
+            }
+            let mut f = std::fs::File::open(p).map_err(|_| crate::i18n::tr("Não foi possível abrir o arquivo").into_owned())?;
+            let sha = crate::sys::Sha::new().map_err(|_| crate::i18n::tr("Erro ao iniciar SHA-256").into_owned())?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(String::new());
+                }
+                let n = f.read(&mut buf).map_err(|_| crate::i18n::tr("Erro ao ler o arquivo").into_owned())?;
+                if n == 0 {
+                    break;
+                }
+                sha.add(&buf[..n]).map_err(|_| crate::i18n::tr("Erro ao calcular SHA-256").into_owned())?;
+            }
+            let digest = sha.finish().map_err(|_| crate::i18n::tr("Erro ao finalizar SHA-256").into_owned())?;
+            let mut hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{b:02x}");
+            }
+            Ok(hex)
+        })();
+        if !cancel.load(Ordering::Relaxed) {
+            let mut copied = false;
+            if auto_copy {
+                if let Ok(hex) = &res {
+                    let owner = windows::Win32::Foundation::HWND(notify as *mut std::ffi::c_void);
+                    copied = crate::capture::copy_text(owner, hex);
+                }
+            }
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((res, copied));
+            if notify != 0 {
+                unsafe {
+                    use windows::Win32::Foundation::*;
+                    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+                    let h = Some(HWND(notify as *mut std::ffi::c_void));
+                    let _ = PostMessageW(h, crate::app::WM_FIND_DONE, WPARAM(tag), LPARAM(0));
+                }
+            }
+        }
+    });
+}
+
+/// Coleta resultado concluído do SHA-256 no fio da UI e garante cópia/toast quando pedido pelo menu.
+fn poll_sha256(app: &mut App, pop: bool) {
+    let mut to_copy: Option<String> = None;
+    let mut already_copied = false;
+    let mut err_msg: Option<String> = None;
+    {
+        let st = find_of(app, pop);
+        if let Some(h) = st.hash.as_mut() {
+            if h.done.is_none() {
+                if let Some((res, copied)) = h.slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    if h.auto_copy {
+                        match &res {
+                            Ok(hex) => {
+                                if copied {
+                                    already_copied = true;
+                                } else {
+                                    to_copy = Some(hex.clone());
+                                }
+                            }
+                            Err(e) if !e.is_empty() => err_msg = Some(e.clone()),
+                            _ => {}
+                        }
+                    }
+                    h.done = Some(res);
+                }
+            }
+        }
+    }
+    if already_copied {
+        app.toast.info("SHA-256 copiado");
+    } else if let Some(hex) = to_copy {
+        copy(app, &hex);
+        app.toast.info("SHA-256 copiado");
+    } else if let Some(msg) = err_msg {
+        app.toast.info(&msg);
+    }
+}
+
+/// Envia arquivo/pasta para o motor de cópia verificada do Prisma após escolher a pasta destino.
+fn send_to_prisma_copy(path: String) {
+    static COPY_SEQ: AtomicU64 = AtomicU64::new(1u64 << 62);
+    let _ = std::thread::Builder::new().name("prisma-copy-pick".into()).spawn(move || {
+        let com_ok = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok()
+        };
+        let picked = crate::capture::choose_folder(windows::Win32::Foundation::HWND::default());
+        if com_ok {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+        if let Some(dest) = picked {
+            let id = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+            let job = crate::sys::copylist::Job {
+                id,
+                name: String::new(),
+                items: vec![PathBuf::from(path)],
+                dest: PathBuf::from(dest),
+                when: crate::sys::copylist::When::Manual,
+                policy: crate::sys::copy::KEEP_BOTH,
+                verify: false,
+                mv: false,
+                last: 0,
+                skip_cloud: true,
+                write_manifest: false,
+                bw_limit: 0,
+            };
+            crate::pages::copies::launch(&job, false);
+        }
+    });
+}
+
+/// Abre a janela de exclusão segura (`--erase`) do Prisma para o item escolhido.
+fn send_to_prisma_delete(path: &str) -> bool {
+    use std::io::Write;
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(mut ch) = std::process::Command::new(exe)
+        .arg("--erase")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    let _ = unsafe { AllowSetForegroundWindow(ch.id()) };
+    if let Some(mut pipe) = ch.stdin.take() {
+        let _ = writeln!(pipe, "{path}");
+    }
+    true
+}
+
+fn act(app: &mut App, pop: bool, it: &Item, what: u8) {
     let p = it.path();
     match what {
         0 => open(&p),
         1 => crate::sys::procs::reveal(&p),
+        2 => {
+            if copy_file_hdrop(app.hub, &p) {
+                app.toast.info("Arquivo copiado (cole com Ctrl+V)");
+            } else {
+                app.toast.info("Não foi possível copiar o arquivo");
+            }
+        }
+        3 => {
+            copy(app, &p);
+            app.toast.info("Caminho copiado");
+        }
+        4 => {
+            let dir = if it.dir { p.as_str() } else { it.folder.as_str() };
+            if !open_terminal_in(dir, app.elevated) {
+                app.toast.info("Não deu para abrir o terminal");
+            }
+        }
+        5 => {
+            if !it.dir {
+                let notify = app.hub.0 as isize;
+                let tag = usize::from(pop);
+                let st = find_of(app, pop);
+                if !pop {
+                    st.inspector = true;
+                }
+                start_sha256(st, p, notify, tag, true);
+                app.toast.info("Calculando SHA-256…");
+            }
+        }
+        6 => send_to_prisma_copy(p),
+        7 => {
+            if !send_to_prisma_delete(&p) {
+                app.toast.info("Não deu para abrir a exclusão do Prisma");
+            }
+        }
         _ => {
             copy(app, &p);
             app.toast.info("Caminho copiado");
@@ -332,6 +1143,11 @@ fn act_extra(app: &mut App, pop: bool, i: usize, admin: bool, reveal: bool) -> b
     let Some(e) = st.row(i).and_then(|r| st.extra(r)).cloned() else { return false };
     let q = st.q.trim().to_string();
     match e {
+        Extra::Calc(c) => {
+            copy(app, &c.copy_val);
+            app.toast.info("Resultado copiado");
+            true
+        }
         Extra::App(a) => {
             if reveal && !a.path.is_empty() {
                 crate::sys::procs::reveal(&a.path);
@@ -368,6 +1184,7 @@ fn act_extra(app: &mut App, pop: bool, i: usize, admin: bool, reveal: bool) -> b
 /// Texto que o Ctrl+C copia numa linha extra.
 fn extra_text(e: &Extra, q: &str) -> String {
     match e {
+        Extra::Calc(c) => c.copy_val.clone(),
         Extra::App(a) => if a.path.is_empty() { a.name.clone() } else { a.path.clone() },
         Extra::Web(_) => q.trim().to_string(),
         Extra::Run(_) => cmd_line(q),
@@ -396,6 +1213,15 @@ struct View {
 
 fn view(e: &Extra, q: &str, tab: bool) -> View {
     match e {
+        Extra::Calc(c) => View {
+            title: c.display.clone(),
+            title_raw: true,
+            sub: c.subtitle.clone(),
+            sub_raw: true,
+            side: "Copiar".into(),
+            icon: Ico::Glyph(ICON_CALC),
+            letter: "=".into(),
+        },
         Extra::App(a) => View {
             title: a.name.clone(),
             title_raw: true,
@@ -497,19 +1323,9 @@ fn fmt_size(b: u64) -> String {
     }
 }
 
-/// Deslocamento do horário local agora, em segundos.
+/// Deslocamento do horário local em segundos (cache atômico de 60 s, zero syscalls por quadro).
 fn local_offset() -> i64 {
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let ft = (now + 11_644_473_600) * 10_000_000;
-    let utc = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
-    let mut loc = FILETIME::default();
-    if unsafe { FileTimeToLocalFileTime(&utc, &mut loc) }.is_err() {
-        return 0;
-    }
-    let l = ((loc.dwHighDateTime as u64) << 32) | loc.dwLowDateTime as u64;
-    (l as i64 - ft as i64) / 10_000_000
+    index::cached_local_utc_offset()
 }
 
 fn fmt_date(t: u32, off: i64) -> String {
@@ -536,29 +1352,70 @@ fn fmt_date(t: u32, off: i64) -> String {
     }
 }
 
-/// Andamento do índice numa linha + fração de progresso (quando está lendo).
-fn status_info(app: &App) -> (String, Option<f32>, bool) {
-    let st = index::status();
-    if let Some(d) = st.iter().find(|d| d.state == index::State::Reading) {
-        let (t, frac) = if d.total > 0 {
-            let pct = (d.done * 100 / d.total.max(1)).min(100);
-            let f = (d.done as f32 / d.total.max(1) as f32).clamp(0.0, 1.0);
-            (format!("Lendo o disco {}: {}%", d.letter, pct), f)
+#[derive(Clone, Default)]
+struct CachedStatusView {
+    stamp: (u64, u64, u64),
+    empty_drives: bool,
+    lang: u8,
+    text: String,
+    prog: Option<f32>,
+    is_indexing: bool,
+    busy: bool,
+    all_unready: bool,
+}
+
+thread_local! {
+    static STATUS_VIEW_CACHE: RefCell<CachedStatusView> = RefCell::new(CachedStatusView::default());
+}
+
+/// Andamento do índice cacheado por versão atômica (zero clones de `wanted`/`asleep` a 60–240 Hz).
+fn status_view(app: &App) -> CachedStatusView {
+    let stamp = index::progress_stamp();
+    let empty_drives = app.cfg.search_drives.is_empty();
+    let lang = crate::i18n::lang();
+    STATUS_VIEW_CACHE.with(|cell| {
+        {
+            let cur = cell.borrow();
+            if cur.stamp == stamp && cur.empty_drives == empty_drives && cur.lang == lang && !cur.text.is_empty() {
+                return cur.clone();
+            }
+        }
+        let snap = index::status_snapshot();
+        let st = &snap.drives;
+        let (text, prog, is_indexing) = if let Some(d) = st.iter().find(|d| d.state == index::State::Reading) {
+            if d.total > 0 {
+                let pct = (d.done * 100 / d.total.max(1)).min(100);
+                let f = (d.done as f32 / d.total.max(1) as f32).clamp(0.0, 1.0);
+                (format!("Lendo o disco {}: {}%", d.letter, pct), Some(f), true)
+            } else {
+                let f = ((d.done % 250_000) as f32 / 250_000.0).clamp(0.12, 0.92);
+                (format!("Lendo o disco {}: {} itens", d.letter, group(d.done)), Some(f), true)
+            }
         } else {
-            let f = ((d.done % 250_000) as f32 / 250_000.0).clamp(0.12, 0.92);
-            (format!("Lendo o disco {}: {} itens", d.letter, group(d.done)), f)
+            let ready: Vec<&index::Drive> = st.iter().filter(|d| d.state == index::State::Ready).collect();
+            if ready.is_empty() {
+                let t = if st.is_empty() && empty_drives { "Conferindo a saúde dos discos…" } else { "Preparando o índice…" };
+                (t.to_string(), Some(0.15), true)
+            } else {
+                let files: u64 = ready.iter().map(|d| d.files as u64).sum();
+                let letters: Vec<String> = ready.iter().map(|d| format!("{}:", d.letter)).collect();
+                let live = if ready.iter().all(|d| d.live) { "atualiza na hora" } else { "atualiza a cada 15 minutos" };
+                (format!("{} itens em {} · {} de memória · {live}", group(files), letters.join(" "), fmt_mem(snap.memory as u64)), None, false)
+            }
         };
-        return (t, Some(frac), true);
-    }
-    let ready: Vec<&index::Drive> = st.iter().filter(|d| d.state == index::State::Ready).collect();
-    if ready.is_empty() {
-        let t = if st.is_empty() && app.cfg.search_drives.is_empty() { "Conferindo a saúde dos discos…" } else { "Preparando o índice…" };
-        return (t.to_string(), Some(0.15), true);
-    }
-    let files: u64 = ready.iter().map(|d| d.files as u64).sum();
-    let letters: Vec<String> = ready.iter().map(|d| format!("{}:", d.letter)).collect();
-    let live = if ready.iter().all(|d| d.live) { "atualiza na hora" } else { "atualiza a cada 15 minutos" };
-    (format!("{} itens em {} · {} de memória · {live}", group(files), letters.join(" "), fmt_mem(index::memory() as u64)), None, false)
+        let next = CachedStatusView {
+            stamp,
+            empty_drives,
+            lang,
+            text,
+            prog,
+            is_indexing,
+            busy: snap.busy,
+            all_unready: snap.all_unready,
+        };
+        *cell.borrow_mut() = next.clone();
+        next
+    })
 }
 
 fn intro(ui: &mut Ui, app: &mut App, x: f32, w: f32) {
@@ -853,7 +1710,7 @@ fn keys(ui: &mut Ui, app: &mut App, pop: bool, page: usize) -> bool {
             0x0D => match st.row(st.sel) {
                 Some(Row::File(_)) => {
                     if let Some(it) = st.selected() {
-                        act(app, &it, if ctrl { 1 } else { 0 });
+                        act(app, pop, &it, if ctrl { 1 } else { 0 });
                         if pop {
                             app.close_find();
                         }
@@ -872,16 +1729,24 @@ fn keys(ui: &mut Ui, app: &mut App, pop: bool, page: usize) -> bool {
                     act_extra(app, pop, i, false, false);
                 }
             }
+            0x43 if ctrl && shift => {
+                if let Some(Row::File(_)) = st.row(st.sel) {
+                    if let Some(it) = st.selected() {
+                        act(app, pop, &it, 2);
+                    }
+                }
+            }
             0x43 if ctrl => match st.row(st.sel) {
                 Some(Row::File(_)) => {
                     if let Some(it) = st.selected() {
-                        act(app, &it, 2);
+                        act(app, pop, &it, 3);
                     }
                 }
                 Some(r) => {
                     if let Some(t) = st.extra(r).map(|e| extra_text(e, &st.q)) {
+                        let is_calc = matches!(st.extra(r), Some(Extra::Calc(_)));
                         copy(app, &t);
-                        app.toast.info("Texto copiado");
+                        app.toast.info(if is_calc { "Resultado copiado" } else { "Texto copiado" });
                     }
                 }
                 None => {}
@@ -898,22 +1763,34 @@ fn menu(ui: &mut Ui, app: &mut App, pop: bool) {
     if let Some(i) = ui.menu_pick(MENU) {
         let st = find_of(app, pop);
         if let Some(it) = st.menu_key.take().and_then(|k| index::items(&[k]).pop().flatten()) {
-            act(app, &it, i as u8);
-            if pop && i < 2 {
+            act(app, pop, &it, i as u8);
+            if pop && matches!(i, 0 | 1 | 4 | 6 | 7) {
                 app.close_find();
             }
         }
     }
 }
 
-fn open_menu(ui: &mut Ui, st: &mut Find, i: usize, k: u64) {
+fn open_menu(ui: &mut Ui, st: &mut Find, i: usize, k: u64, is_dir: bool) {
     st.sel = i;
     st.sel_key = Some(k);
     st.menu_key = Some(k);
-    ui.menu(MENU, &[("Abrir", true), ("Mostrar na pasta", true), ("Copiar caminho", true)]);
+    ui.menu(
+        MENU,
+        &[
+            ("Abrir", true),
+            ("Mostrar na pasta", true),
+            ("Copiar arquivo", true),
+            ("Copiar caminho", true),
+            ("Abrir terminal aqui", true),
+            ("Calcular SHA-256", !is_dir),
+            ("Copiar com o Prisma", true),
+            ("Apagar com o Prisma", true),
+        ],
+    );
 }
 
-fn empty_hint(ui: &Ui, r: Rect, app: &App, st: &Find) {
+fn empty_hint(ui: &Ui, r: Rect, app: &App, st: &Find, all_unready: bool) {
     let t = if st.cmd {
         if cmd_line(&st.q).is_empty() {
             "Digite um comando do PowerShell ou do CMD."
@@ -922,11 +1799,11 @@ fn empty_hint(ui: &Ui, r: Rect, app: &App, st: &Find) {
         }
     } else if st.q.trim().is_empty() {
         if app.cfg.search_cmds {
-            "Digite parte do nome. Dicas: ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra · docs\\nota · > comando"
+            "Digite parte do nome ou cálculo. Dicas: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib · > comando"
         } else {
-            "Digite parte do nome. Dicas: ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra · docs\\nota"
+            "Digite parte do nome ou cálculo. Dicas: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib"
         }
-    } else if index::status().iter().all(|d| d.state != index::State::Ready) {
+    } else if all_unready {
         "O índice ainda está sendo preparado."
     } else if st.hits_query != st.q {
         ""
@@ -974,10 +1851,135 @@ fn syntax_chip_active(q: &str, token: &str) -> bool {
             lw.starts_with("size:") || lw.starts_with("tamanho:")
         } else if token == "dm:7d" {
             lw.starts_with("dm:") || lw.starts_with("data:")
+        } else if token == "tipo:video" {
+            lw.starts_with("tipo:") || lw.starts_with("type:")
+        } else if token == "vazio:" {
+            lw.starts_with("vazio:") || lw.starts_with("empty:")
+        } else if token == "duplicados:" {
+            lw.starts_with("duplicados:") || lw.starts_with("dupe:")
         } else {
             lw.starts_with(token)
         }
     })
+}
+
+fn item_type_label(it: &Item) -> String {
+    if it.dir {
+        return crate::i18n::tr("Pasta").into_owned();
+    }
+    if let Some((_, ext)) = it.name.rsplit_once('.') {
+        let ext = ext.trim();
+        if !ext.is_empty() && ext.len() <= 10 {
+            return format!("{} {}", crate::i18n::tr("Arquivo"), ext.to_ascii_uppercase());
+        }
+    }
+    crate::i18n::tr("Arquivo").into_owned()
+}
+
+/// Barra expansível de detalhes rápidos do item selecionado (zero VRAM dedicada).
+fn draw_inspector(ui: &mut Ui, app: &mut App, it: &Item, r: Rect, off: i64) {
+    ui.card(r);
+    let path = it.path();
+    let pad = 12.0;
+    let row1_y = r.y + 8.0;
+    let row2_y = r.y + 42.0;
+
+    // Linha 1: ícone + caminho completo + botões rápidos à direita.
+    ui.kind_icon(&path, &it.name, it.dir, rect(r.x + pad, row1_y + 4.0, 20.0, 20.0));
+    let close_w = 26.0;
+    let sha_w = if it.dir { 0.0 } else { (measure("SHA-256", 13.5, Weight::Semibold, None).0 + 22.0).max(80.0) };
+    let term_w = (measure("Terminal", 13.5, Weight::Regular, None).0 + 22.0).max(84.0);
+    let cp_w = (measure("Copiar arquivo", 13.5, Weight::Regular, None).0 + 22.0).max(118.0);
+    let mut rx = r.right() - pad - close_w;
+    let close_r = rect(rx, row1_y, close_w, 26.0);
+    if ui.button("insp-close", close_r, "×", false) {
+        app.find.inspector = false;
+        ui.s.needs_redraw = true;
+    }
+    ui.tip(close_r, "Fechar detalhes");
+
+    if !it.dir {
+        rx -= sha_w + 6.0;
+        let sha_r = rect(rx, row1_y, sha_w, 26.0);
+        let running_same = app.find.hash.as_ref().is_some_and(|h| h.path == path && h.done.is_none());
+        if ui.button_tone("insp-sha", sha_r, "SHA-256", ACCENT, !running_same) {
+            let notify = app.hub.0 as isize;
+            start_sha256(&mut app.find, path.clone(), notify, 0, false);
+            ui.s.needs_redraw = true;
+        }
+        ui.tip(sha_r, "Calcula o hash SHA-256 deste arquivo sob demanda");
+    }
+
+    rx -= term_w + 6.0;
+    let term_r = rect(rx, row1_y, term_w, 26.0);
+    if ui.button("insp-term", term_r, "Terminal", false) {
+        let dir = if it.dir { path.as_str() } else { it.folder.as_str() };
+        if !open_terminal_in(dir, app.elevated) {
+            app.toast.info("Não deu para abrir o terminal");
+        }
+    }
+    ui.tip(term_r, "Abre o terminal nesta pasta");
+
+    rx -= cp_w + 6.0;
+    let cp_r = rect(rx, row1_y, cp_w, 26.0);
+    if ui.button("insp-cp", cp_r, "Copiar arquivo", false) {
+        act(app, false, it, 2);
+    }
+    ui.tip(cp_r, "Copia o arquivo para colar com Ctrl+V no Explorer (Ctrl+Shift+C)");
+
+    let path_w = (rx - (r.x + pad + 26.0) - 10.0).max(0.0);
+    if path_w >= 24.0 {
+        let path_r = rect(r.x + pad + 26.0, row1_y, path_w, 26.0);
+        ui.c.text_fit_raw(path_r, &path, 12.5, TEXT, Align::Left, Weight::Semibold);
+        ui.tip(path_r, &path);
+        if ui.hit("insp-path", path_r) {
+            copy(app, &path);
+            app.toast.info("Caminho copiado");
+        }
+    }
+
+    // Linha 2: tipo + tamanho (humano + bytes exatos) + data modificada + SHA-256 sob demanda.
+    let kind_lbl = item_type_label(it);
+    let size_part = if it.dir {
+        String::new()
+    } else {
+        format!(" · {} ({} bytes)", fmt_size(it.size), group(it.size))
+    };
+    let date_s = fmt_date(it.mtime, off);
+    let date_part = if date_s.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}: {date_s}", crate::i18n::tr("Modificado"))
+    };
+    let meta = format!("{kind_lbl}{size_part}{date_part}");
+
+    // Verifica estado do SHA-256 para o arquivo atual.
+    let hash_info = app.find.hash.as_ref().filter(|h| h.path == path).map(|h| match &h.done {
+        None => (crate::i18n::tr("Calculando SHA-256…").into_owned(), None, ACCENT),
+        Some(Ok(hex)) => (format!("SHA-256: {}…{}", &hex[..16], &hex[hex.len() - 8..]), Some(hex.clone()), OK),
+        Some(Err(e)) => (e.clone(), None, WARN),
+    });
+
+    if let Some((htext, hex_opt, hcol)) = hash_info {
+        let copy_hw = if hex_opt.is_some() { (measure("Copiar hash", 11.5, Weight::Semibold, None).0 + 18.0).max(86.0) } else { 0.0 };
+        let h_tw = (measure_raw(&htext, 11.5, Weight::Semibold) + 12.0).min(240.0);
+        let right_block = h_tw + if copy_hw > 0.0 { copy_hw + 6.0 } else { 0.0 };
+        let meta_w = (r.w - pad * 2.0 - right_block - 12.0).max(120.0);
+        ui.c.text_fit_raw(rect(r.x + pad, row2_y, meta_w, 24.0), &meta, 12.0, MUTED, Align::Left, Weight::Regular);
+        let hx = r.right() - pad - copy_hw - if copy_hw > 0.0 { 6.0 } else { 0.0 } - h_tw;
+        let hr = rect(hx, row2_y, h_tw, 24.0);
+        ui.c.text_fit_raw(hr, &htext, 11.5, hcol, Align::Right, Weight::Semibold);
+        if let Some(full_hex) = hex_opt {
+            ui.tip(hr, &full_hex);
+            let btn_r = rect(r.right() - pad - copy_hw, row2_y, copy_hw, 24.0);
+            if ui.button_tone("insp-copy-sha", btn_r, "Copiar hash", OK, true) {
+                copy(app, &full_hex);
+                app.toast.info("SHA-256 copiado");
+            }
+        }
+    } else {
+        ui.c.text_fit_raw(rect(r.x + pad, row2_y, (r.w - pad * 2.0).max(120.0), 24.0), &meta, 12.0, MUTED, Align::Left, Weight::Regular);
+    }
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
@@ -991,20 +1993,34 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let opts_w = (measure("Opções", 13.5, Weight::Semibold, None).0 + 30.0).max(108.0);
     let opts_x = a.right() - 28.0 - opts_w;
+    let det_w = (measure("Detalhes", 13.5, Weight::Semibold, None).0 + 28.0).max(98.0);
+    let det_x = opts_x - 8.0 - det_w;
     let hk_lbl = app.cfg.hk_find.label();
     let hk_chip = if hk_lbl.is_empty() { String::new() } else { format!("{}: {hk_lbl}", crate::i18n::tr("Janelinha")) };
     let hk_w = if hk_chip.is_empty() { 0.0 } else { (measure_raw(&hk_chip, 12.0, Weight::Regular) + 22.0).max(110.0) };
-    let head_right = if hk_w > 0.0 && a.w >= 760.0 { opts_x - 8.0 - hk_w } else { opts_x };
+    let head_right = if hk_w > 0.0 && a.w >= 860.0 { det_x - 8.0 - hk_w } else { det_x };
     let room = (a.right() - head_right + 16.0).max(160.0);
     header_room(ui, a, "Pesquisar arquivos", "Acha arquivos e pastas pelo nome em todos os discos, enquanto você digita.", room);
 
-    if hk_w > 0.0 && a.w >= 760.0 {
-        let hr = rect(opts_x - 8.0 - hk_w, 33.0, hk_w, 30.0);
+    if hk_w > 0.0 && a.w >= 860.0 {
+        let hr = rect(det_x - 8.0 - hk_w, 33.0, hk_w, 30.0);
         ui.c.round(hr, 15.0, CARD);
         ui.c.round_line(hr, 15.0, BORDER, 1.0);
         ui.c.text_fit_raw(hr.inset_xy(10.0, 0.0), &hk_chip, 12.0, TEXT2, Align::Center, Weight::Regular);
         ui.tip(hr, "Atalho global que abre a pesquisa flutuante por cima de qualquer programa.");
     }
+    let det_r = rect(det_x, 30.0, det_w, 36.0);
+    let det_hit = if app.find.inspector {
+        ui.button_tone("find-det", det_r, "Detalhes", ACCENT, true)
+    } else {
+        ui.button_ex("find-det", det_r, "Detalhes", false, true)
+    };
+    ui.tip(det_r, "Mostra caminho, tamanho em bytes, data e SHA-256 do item selecionado");
+    if det_hit {
+        app.find.inspector = !app.find.inspector;
+        ui.s.needs_redraw = true;
+    }
+
     let opts_r = rect(opts_x, 30.0, opts_w, 36.0);
     let opts_hit = if app.find_opts {
         ui.button_tone("find-opts", opts_r, "Opções", ACCENT, true)
@@ -1016,6 +2032,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     app.find.take();
+    poll_sha256(app, false);
     if app.find_opts && app.find_drives.is_empty() {
         app.find_drives = crate::sys::mft::drives();
     }
@@ -1023,7 +2040,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut y = top + 48.0;
     let opts_h = options_h(app, w);
     let table_y = y + 26.0 + 30.0 + if app.find_opts { opts_h + 12.0 } else { 0.0 };
-    let table_r = rect(x, table_y, w, (a.bottom() - 18.0 - table_y).max(140.0));
+    let show_insp = app.find.inspector && app.find.file_key(app.find.sel).is_some() && a.h >= 420.0;
+    let insp_h = if show_insp { 78.0 } else { 0.0 };
+    let table_bottom = a.bottom() - 18.0 - if show_insp { insp_h + 8.0 } else { 0.0 };
+    let table_r = rect(x, table_y, w, (table_bottom - table_y).max(140.0));
     let list = rect(table_r.x + 8.0, table_r.y + 38.0, table_r.w - 16.0, (table_r.h - 46.0).max(64.0));
     let page = ((list.h / ROW) as usize).max(1);
     if keys(ui, app, false, page) {
@@ -1039,7 +2059,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if ui.focused(SEARCH) {
         ui.c.round(sb.inset(-2.0), 11.0, ACCENT.alpha(0.10));
     }
-    ui.search(SEARCH, sb, &mut q, "Nome do arquivo ou da pasta");
+    ui.search(SEARCH, sb, &mut q, "Nome do arquivo, filtro ou cálculo");
     if has_q && ui.button("find-clear", rect(sb.right() + 8.0, top, clear_w, 40.0), "Limpar", false) {
         q.clear();
         app.find.clear();
@@ -1055,7 +2075,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     app.find.send(notify, 0);
 
     // Linha de status + barra de progresso tonal durante indexação + contador de resultados.
-    let (status, prog, is_indexing) = status_info(app);
+    let sv = status_view(app);
+    let (status, prog, is_indexing) = (sv.text.as_str(), sv.prog, sv.is_indexing);
     let count = if app.find.cmd || app.find.q.trim().is_empty() || app.find.hits_query != app.find.q {
         String::new()
     } else {
@@ -1065,7 +2086,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let tr_count = crate::i18n::tr(&count);
     let cw = if tr_count.is_empty() { 0.0 } else { (measure_raw(&tr_count, 11.5, Weight::Semibold) + 18.0).max(28.0) };
     let status_max_w = (w - cw - if prog.is_some() { 164.0 } else { 12.0 }).max(100.0);
-    let status_tr = crate::i18n::tr(&status);
+    let status_tr = crate::i18n::tr(status);
     let status_tw = measure_raw(&status_tr, 12.5, Weight::Regular).min(status_max_w);
     ui.c.text_fit_raw(
         rect(x + 2.0, y, status_max_w, 22.0),
@@ -1087,17 +2108,20 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     y += 26.0;
 
-    // Pílulas rápidas de dicas de sintaxe (ext:, pasta:, *.mp4, !, >).
+    // Pílulas rápidas de dicas de sintaxe (ext:, tipo:, pasta:, size:, dm:, vazio:, duplicados:, *.mp4, !, >).
     let mut sx = x;
     let hint_lbl = crate::i18n::tr("Sintaxe:");
     let hl_w = measure_raw(&hint_lbl, 11.5, Weight::Semibold) + 8.0;
     ui.c.text_raw(rect(sx, y + 1.0, hl_w, 24.0), &hint_lbl, 11.5, MUTED, Align::Left, Weight::Semibold);
     sx += hl_w;
     let mut chips_spec: Vec<(&str, &str, &str)> = vec![
-        ("ext:", "ext:", "Filtra por extensão, ex.: ext:pdf"),
+        ("ext:", "ext:", "Filtra por extensão, ex.: ext:pdf|docx"),
+        ("tipo:", "tipo:video", "Filtra por categoria: video, imagem, audio, doc, codigo, compactado, exe"),
         ("pasta:", "pasta:", "Mostra apenas pastas"),
         ("size:", "size:>100mb", "Filtra por tamanho, ex.: size:>100mb ou size:10mb..500mb"),
         ("dm:", "dm:7d", "Filtra por data, ex.: dm:hoje, dm:7d, dm:2026 ou dm:>2026-01-01"),
+        ("vazio:", "vazio:", "Encontra arquivos vazios (0 bytes)"),
+        ("duplicados:", "duplicados:", "Agrupa arquivos com mesmo nome e tamanho"),
         ("*.mp4", "*.mp4", "Busca com curinga no nome"),
         ("!", "!", "Exclui uma palavra, ex.: !temp"),
     ];
@@ -1164,7 +2188,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let n = app.find.rows();
     if n == 0 {
-        empty_hint(ui, rect(list.x + 10.0, list.y + 10.0, (list.w - 20.0).max(120.0), (list.h - 20.0).max(40.0)), app, &app.find);
+        empty_hint(ui, rect(list.x + 10.0, list.y + 10.0, (list.w - 20.0).max(120.0), (list.h - 20.0).max(40.0)), app, &app.find, sv.all_unready);
         menu(ui, app, false);
         return;
     }
@@ -1212,6 +2236,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             if !v.side.is_empty() {
                 let sw = (measure(&v.side, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
                 let sc = match e {
+                    Extra::Calc(_) => OK,
                     Extra::Web(k) if ENGINES[k].ai => VIOLET,
                     _ => ACCENT,
                 };
@@ -1219,7 +2244,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             }
             let k = u64::MAX - i as u64;
             if ui.hit(&format!("find-r{i}"), r) {
-                if app.find.click.is_some_and(|(ck, t)| ck == k && t.elapsed() <= dbl) {
+                if matches!(e, Extra::Calc(_)) || app.find.click.is_some_and(|(ck, t)| ck == k && t.elapsed() <= dbl) {
                     app.find.click = None;
                     act_extra(app, false, i, false, false);
                 } else {
@@ -1257,7 +2282,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         let mut opened_menu = false;
         if ui.hit_as(&format!("find-m{i}"), mbtn, "Ações", crate::ui::a11y::Role::Button, None) {
-            open_menu(ui, &mut app.find, i, k);
+            open_menu(ui, &mut app.find, i, k, it.dir);
             opened_menu = true;
         }
         let row_hit_r = rect(r.x, r.y, (mbtn.x - r.x - 2.0).max(40.0), r.h);
@@ -1274,10 +2299,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.s.needs_redraw = true;
         }
         if ui.right_hit(r) {
-            open_menu(ui, &mut app.find, i, k);
+            open_menu(ui, &mut app.find, i, k, it.dir);
         }
     }
     ui.end_scroll();
+    if show_insp {
+        if let Some(it) = app.find.selected() {
+            draw_inspector(ui, app, &it, rect(x, table_r.bottom() + 8.0, w, insp_h), off);
+        }
+    }
     menu(ui, app, false);
 }
 
@@ -1296,6 +2326,7 @@ pub fn pop_height(app: &App) -> f32 {
 
 pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     app.pop.take();
+    poll_sha256(app, true);
     if keys(ui, app, true, POP_ROWS) {
         ui.s.needs_redraw = true;
     }
@@ -1314,7 +2345,7 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
         ui.c.round(psb.inset(-2.0), 11.0, ACCENT.alpha(0.10));
     }
     let mut q = std::mem::take(&mut app.pop.q);
-    ui.search(POP_SEARCH, psb, &mut q, "Pesquisar arquivos e pastas");
+    ui.search(POP_SEARCH, psb, &mut q, "Pesquisar arquivos, pastas ou cálculos");
     app.pop.q = q;
     let esc_r = rect(psb.right() + 8.0, t.y + 16.0, esc_w, 32.0);
     if ui.button("pop-esc", esc_r, "Esc", false) {
@@ -1333,12 +2364,13 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     }
     let foot = rect(t.x + 16.0, t.bottom() - POP_FOOT, t.w - 32.0, POP_FOOT - 6.0);
     let n = app.pop.rows();
-    let busy = index::status().iter().any(|d| d.state != index::State::Ready) || index::status().is_empty();
+    let sv = status_view(app);
+    let busy = sv.busy;
     if !app.pop.q.trim().is_empty() && n == 0 {
         let msg = if app.pop.cmd {
             if cmd_line(&app.pop.q).is_empty() { "Digite um comando do PowerShell ou do CMD.".to_string() } else { String::new() }
-        } else if busy && index::status().iter().all(|d| d.state != index::State::Ready) {
-            status_info(app).0
+        } else if busy && sv.all_unready {
+            sv.text.clone()
         } else if app.pop.hits_query != app.pop.q {
             String::new()
         } else {
@@ -1384,6 +2416,7 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
             if !v.side.is_empty() {
                 let sw = (measure(&v.side, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
                 let sc = match e {
+                    Extra::Calc(_) => OK,
                     Extra::Web(k) if ENGINES[k].ai => VIOLET,
                     _ => ACCENT,
                 };
@@ -1411,19 +2444,20 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
             pick = Some(path.clone());
         }
         if ui.right_hit(r) {
-            open_menu(ui, &mut app.pop, i, k);
+            open_menu(ui, &mut app.pop, i, k, it.dir);
         }
     }
     ui.c.fill(rect(t.x + 12.0, foot.y - 4.0, t.w - 24.0, 1.0), LINE);
     let sel_row = app.pop.row(app.pop.sel);
     let hint = match sel_row.and_then(|r| app.pop.extra(r)) {
-        _ if n == 0 && app.cfg.search_cmds && !app.pop.cmd => "> comando · ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4",
-        _ if n == 0 => "ext:pdf · pasta: · size:>100mb · dm:7d · *.mp4 · !palavra",
+        _ if n == 0 && app.cfg.search_cmds && !app.pop.cmd => "> comando · tipo:video · ext:pdf|docx · size:>100mb · 16 gb in mib",
+        _ if n == 0 => "tipo:video · ext:pdf|docx · size:>100mb · dm:7d · vazio: · 16 gb in mib",
+        Some(Extra::Calc(_)) => "Enter ou clique copia o resultado",
         Some(Extra::App(_)) => "Enter abre · Ctrl+Shift+Enter como administrador · Ctrl+Enter mostra na pasta",
         Some(Extra::Web(_)) => "Enter abre · Ctrl+C copia o texto",
         Some(Extra::Run(_)) => "Enter roda · Ctrl+Shift+Enter como administrador · Tab completa",
         Some(Extra::Sug(_)) => "Enter ou Tab completa · Esc fecha",
-        None => "Enter abre · Ctrl+Enter mostra na pasta · Ctrl+C copia o caminho",
+        None => "Enter abre · Ctrl+Shift+C copia arquivo · Ctrl+Enter mostra na pasta · Ctrl+C caminho",
     };
     let count = if app.pop.cmd {
         if cmds::count().is_none() { "Lendo a lista de comandos…".to_string() } else { String::new() }
@@ -1432,7 +2466,7 @@ pub fn draw_popup(ui: &mut Ui, app: &mut App, t: Rect) {
     } else if app.pop.total > 0 {
         format!("{} arquivos", group(app.pop.total as u64))
     } else if busy {
-        status_info(app).0
+        sv.text.clone()
     } else {
         String::new()
     };
@@ -1486,5 +2520,91 @@ mod tests {
         apply_syntax_chip(&mut q, "dm:7d");
         assert_eq!(q, "size:>100mb dm:7d");
         assert!(syntax_chip_active(&q, "dm:7d"));
+
+        apply_syntax_chip(&mut q, "tipo:video");
+        assert!(syntax_chip_active(&q, "tipo:video"));
+        apply_syntax_chip(&mut q, "vazio:");
+        assert!(syntax_chip_active(&q, "vazio:"));
+        apply_syntax_chip(&mut q, "duplicados:");
+        assert!(syntax_chip_active(&q, "duplicados:"));
+    }
+
+    #[test]
+    fn inline_calc_arithmetic_precedence_and_radix() {
+        assert_eq!(eval_calc("2 + 3 * 4").unwrap().copy_val, "14");
+        assert_eq!(eval_calc("(2 + 3) * 4").unwrap().copy_val, "20");
+        assert_eq!(eval_calc("2^10").unwrap().copy_val, "1024");
+        assert_eq!(eval_calc("2^3^2").unwrap().copy_val, "512");
+        assert_eq!(eval_calc("10 % 3").unwrap().copy_val, "1");
+        assert_eq!(eval_calc("-5 + 2").unwrap().copy_val, "-3");
+        assert_eq!(eval_calc("3,5 * 2").unwrap().copy_val, "7");
+
+        let hex = eval_calc("0xff").unwrap();
+        assert_eq!(hex.copy_val, "255");
+        assert!(hex.subtitle.contains("0xFF") && hex.subtitle.contains("0b11111111"));
+
+        assert_eq!(eval_calc("0b1010 + 0x10").unwrap().copy_val, "26");
+        assert_eq!(eval_calc("255 in hex").unwrap().copy_val, "0xFF");
+        assert_eq!(eval_calc("255 em bin").unwrap().copy_val, "0b11111111");
+        assert_eq!(eval_calc("255 EM BINÁRIO").unwrap().copy_val, "0b11111111");
+        assert_eq!(eval_calc("0xff to dec").unwrap().copy_val, "255");
+        // Precisão exata de 64 bits em literais e conversões de base (sem truncamento f64 > 2^53).
+        assert_eq!(eval_calc("0x1000000000000005").unwrap().copy_val, "1152921504606846981");
+        assert_eq!(eval_calc("0x1000000000000005 in dec").unwrap().copy_val, "1152921504606846981");
+        assert_eq!(eval_calc("18446744073709551615 in hex").unwrap().copy_val, "0xFFFFFFFFFFFFFFFF");
+        // 2^64 derivado de f64 excede precisão inteira de 53 bits e não deve saturar em u64::MAX.
+        assert!(eval_calc("2^64 in hex").is_none());
+        // Evita "-0" para negativos minúsculos arredondados para zero.
+        assert_eq!(eval_calc("-0.0000001 + 0").unwrap().copy_val, "0");
+    }
+
+    #[test]
+    fn inline_calc_storage_unit_conversions() {
+        assert_eq!(eval_calc("1 gib in mib").unwrap().copy_val, "1024 MiB");
+        assert_eq!(eval_calc("1 gb in mb").unwrap().copy_val, "1000 MB");
+        assert_eq!(eval_calc("16 gb in mib").unwrap().copy_val, "15258.7891 MiB");
+        assert_eq!(eval_calc("4096 mib to gb").unwrap().copy_val, "4.295 GB");
+        assert_eq!(eval_calc("500 mb em gib").unwrap().copy_val, "0.4657 GiB");
+        assert_eq!(eval_calc("2*1024 kib para mib").unwrap().copy_val, "2 MiB");
+    }
+
+    #[test]
+    fn inline_calc_rejects_div_zero_overflow_and_normal_filenames() {
+        assert!(eval_calc("1 / 0").is_none());
+        assert!(eval_calc("10 % 0").is_none());
+        assert!(eval_calc("10^400").is_none());
+        assert!(eval_calc("2^2000").is_none());
+        assert!(eval_calc("(2 + 3").is_none());
+        assert!(eval_calc(&"(".repeat(80)).is_none());
+
+        // Nomes de arquivos comuns, datas ISO, versões e filtros não podem disparar a calculadora.
+        for non_calc in [
+            "win32-x64.exe",
+            "prisma-v3.1.2.zip",
+            "2026-06-15",
+            "2026",
+            "1.2.3",
+            "ext:pdf",
+            "size:>100mb",
+            "dm:7d",
+            "*.mp4",
+            "docs\\2+2.txt",
+            "10px + 2",
+        ] {
+            assert!(eval_calc(non_calc).is_none(), "não deve disparar para {non_calc:?}");
+        }
+    }
+
+    #[test]
+    fn hdrop_payload_matches_windows_dropfiles_layout() {
+        let raw = build_hdrop_bytes(&[r"C:\Temp\a.txt"]);
+        // Cabeçalho DROPFILES de 20 bytes: pFiles=20, pt=(0,0), fNC=0, fWide=1.
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(raw[16..20].try_into().unwrap()), 1);
+        let units: Vec<u16> = raw[20..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        // Termina em duplo zero UTF-16 (\0\0).
+        assert!(units.ends_with(&[0, 0]));
+        let decoded = String::from_utf16(&units[..units.len() - 2]).unwrap();
+        assert_eq!(decoded, r"C:\Temp\a.txt");
     }
 }

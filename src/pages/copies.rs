@@ -5,23 +5,30 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed}};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::*;
 use crate::i18n::tr;
 use crate::paste::size_text;
-use crate::sys::copy::{self, State as CopyState};
+use crate::sys::copy::{self, DryRun, State as CopyState};
 use crate::sys::copylist::{self, Job, Record, When};
 use crate::sys::monitor::{self, CpuTimes, DiskBusy};
 
 const WHEN: [&str; 4] = ["Só quando eu mandar", "Uma vez", "Todo dia", "Dias da semana"];
 const DAYS: [&str; 7] = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
-const POLICIES: [(&str, u8); 3] = [
+const POLICIES: [(&str, u8); 4] = [
     ("Pular", copy::SKIP),
+    ("Só alterados / mais novos", copy::NEWER_OR_DIFF),
     ("Substituir", copy::REPLACE),
     ("Manter os dois", copy::KEEP_BOTH),
+];
+const BW_PRESETS: [(&str, u64); 4] = [
+    ("Sem limite", 0),
+    ("50 MB/s", 50 << 20),
+    ("150 MB/s", 150 << 20),
+    ("300 MB/s", 300 << 20),
 ];
 const ROW: f32 = 60.0;
 const SPEED_SAMPLES: usize = 60;
@@ -103,7 +110,10 @@ struct ActiveCopy {
     dest_path: String,
     speed: f64,
     peak: f32,
-    samples: Vec<f32>,
+    samples: VecDeque<f32>,
+    spark_vals: Vec<f32>,
+    cached_error_rev: usize,
+    cached_errors: Vec<(String, String)>,
     last_sample: (Instant, u64),
     started: Instant,
     done_at: Option<Instant>,
@@ -123,6 +133,9 @@ impl ActiveCopy {
         let st = Arc::new(CopyState::default());
         st.policy.store(job.policy, Relaxed);
         st.verify.store(job.verify, Relaxed);
+        st.skip_cloud.store(job.skip_cloud, Relaxed);
+        st.write_manifest.store(job.write_manifest, Relaxed);
+        st.bw_limit.store(job.bw_limit, Relaxed);
         let from = from_text(&job.items);
         let dest_path = job.dest.display().to_string();
         let dest_name = job.dest.file_name().map_or_else(|| dest_path.clone(), |n| n.to_string_lossy().into_owned());
@@ -150,7 +163,10 @@ impl ActiveCopy {
             dest_path,
             speed: 0.0,
             peak: 0.0,
-            samples: Vec::new(),
+            samples: VecDeque::with_capacity(SPEED_SAMPLES),
+            spark_vals: Vec::with_capacity(SPEED_SAMPLES),
+            cached_error_rev: 0,
+            cached_errors: Vec::new(),
             last_sample: (now, 0),
             started: now,
             done_at: None,
@@ -170,7 +186,16 @@ impl ActiveCopy {
         self.worker.as_ref().is_some_and(|t| !t.is_finished())
     }
 
+    fn sync_errors(&mut self) {
+        let rev = self.st.error_rev.load(Acquire);
+        if rev != self.cached_error_rev {
+            self.cached_errors = self.st.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            self.cached_error_rev = rev;
+        }
+    }
+
     fn poll(&mut self) -> bool {
+        self.sync_errors();
         let now = Instant::now();
         let phase = self.st.phase.load(Relaxed);
         let done = if phase == copy::VERIFYING { self.st.checked.load(Relaxed) } else { self.st.done.load(Relaxed) };
@@ -188,9 +213,9 @@ impl ActiveCopy {
                 let r = rate as f32;
                 self.peak = self.peak.max(r);
                 if self.samples.len() >= SPEED_SAMPLES {
-                    self.samples.remove(0);
+                    self.samples.pop_front();
                 }
-                self.samples.push(r);
+                self.samples.push_back(r);
             }
         }
         if now.duration_since(self.meter_at).as_millis() >= 900 {
@@ -210,6 +235,7 @@ impl ActiveCopy {
             if let Some(h) = self.worker.take() {
                 let _ = h.join();
             }
+            self.sync_errors();
             self.done_at.get_or_insert(now);
             return true;
         }
@@ -220,14 +246,17 @@ impl ActiveCopy {
         if self.running() {
             return;
         }
-        let errors = self.st.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let pairs = copy::retry_pairs(&self.job.items, &self.job.dest, &errors);
+        self.sync_errors();
+        let pairs = copy::retry_pairs(&self.job.items, &self.job.dest, &self.cached_errors);
         if pairs.is_empty() {
             return;
         }
         let st = Arc::new(CopyState::default());
         st.policy.store(copy::retry_policy(self.st.policy.load(Relaxed)), Relaxed);
         st.verify.store(self.st.verify.load(Relaxed), Relaxed);
+        st.skip_cloud.store(self.st.skip_cloud.load(Relaxed), Relaxed);
+        st.write_manifest.store(self.st.write_manifest.load(Relaxed), Relaxed);
+        st.bw_limit.store(self.st.bw_limit.load(Relaxed), Relaxed);
         let rec_base = Record {
             name: self.job.name.clone(),
             dest: self.dest_path.clone(),
@@ -236,6 +265,8 @@ impl ActiveCopy {
         };
         let now = Instant::now();
         self.st = st.clone();
+        self.cached_error_rev = 0;
+        self.cached_errors.clear();
         self.samples.clear();
         self.speed = 0.0;
         self.peak = 0.0;
@@ -251,14 +282,50 @@ impl ActiveCopy {
     }
 }
 
+struct SimRun {
+    cancel: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<DryRun>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
 #[derive(Default)]
 struct UiLocal {
     active: Option<ActiveCopy>,
     queue: VecDeque<Job>,
     /// Altura medida do editor de listas no quadro anterior.
     editor_h: f32,
+    /// Altura medida do cartão esquerdo da fila ativa no quadro anterior.
+    active_h: f32,
     /// Marca que a lista aberta no editor foi preenchida pela área de transferência.
     from_clip: bool,
+    /// Simulação (dry-run) em andamento e último resultado da lista aberta.
+    sim: Option<SimRun>,
+    sim_result: Option<DryRun>,
+}
+
+fn reset_sim(l: &mut UiLocal) {
+    if let Some(s) = l.sim.take() {
+        s.cancel.store(true, Relaxed);
+    }
+    l.sim_result = None;
+}
+
+fn start_sim(job: Job) {
+    LOCAL.with(|cell| {
+        let mut l = cell.borrow_mut();
+        reset_sim(&mut l);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let c_bg = cancel.clone();
+        let r_bg = result.clone();
+        let worker = std::thread::spawn(move || {
+            let dr = copylist::simulate(&job, &c_bg);
+            if !c_bg.load(Relaxed) {
+                *r_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(dr);
+            }
+        });
+        l.sim = Some(SimRun { cancel, result, worker: Some(worker) });
+    });
 }
 
 thread_local! {
@@ -310,7 +377,20 @@ fn fmt_clock(s: u64) -> String {
 }
 
 fn blank() -> Job {
-    Job { id: 0, name: String::new(), items: Vec::new(), dest: PathBuf::new(), when: When::Manual, policy: copy::SKIP, verify: false, mv: false, last: 0 }
+    Job {
+        id: 0,
+        name: String::new(),
+        items: Vec::new(),
+        dest: PathBuf::new(),
+        when: When::Manual,
+        policy: copy::SKIP,
+        verify: false,
+        mv: false,
+        last: 0,
+        skip_cloud: true,
+        write_manifest: false,
+        bw_limit: 0,
+    }
 }
 
 /// Data e hora de um horário em minutos locais.
@@ -439,7 +519,7 @@ pub fn enter(app: &mut App) {
     load_history(&mut app.cp);
 }
 
-/// Avança a fila ativa e recolhe telemetria. Devolve `(ha_ativa, mudou_algo)`.
+/// Avança a fila ativa, recolhe simulação concluída e telemetria. Devolve `(ha_ativa, mudou_algo)`.
 fn poll_queue() -> (bool, bool) {
     LOCAL.with(|cell| {
         let mut l = cell.borrow_mut();
@@ -455,7 +535,7 @@ fn poll_queue() -> (bool, bool) {
             changed = was_running || just_finished;
             if !running {
                 let phase = a.st.phase.load(Relaxed);
-                let ok = phase == copy::DONE && a.st.errors.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                let ok = phase == copy::DONE && a.cached_errors.is_empty() && a.st.error_rev.load(Acquire) == 0;
                 if has_queued && (ok || phase == copy::CANCELED) {
                     advance = true;
                 } else if ok && a.close_done && a.done_at.is_some_and(|t| t.elapsed().as_millis() >= 1200) {
@@ -473,7 +553,19 @@ fn poll_queue() -> (bool, bool) {
             l.active = None;
             changed = true;
         }
-        (running, changed)
+        let sim_done = l.sim.as_ref().is_some_and(|s| s.worker.as_ref().is_some_and(|w| w.is_finished()));
+        if sim_done {
+            if let Some(mut s) = l.sim.take() {
+                if let Some(w) = s.worker.take() {
+                    let _ = w.join();
+                }
+                if !s.cancel.load(Relaxed) {
+                    l.sim_result = s.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+                changed = true;
+            }
+        }
+        (running || l.sim.is_some(), changed)
     })
 }
 
@@ -517,13 +609,19 @@ pub fn picked(app: &mut App, kind: usize, paths: Vec<String>) {
     if kind == 2 {
         if let Some(p) = paths.into_iter().next() {
             e.job.dest = p.into();
+            LOCAL.with(|c| reset_sim(&mut c.borrow_mut()));
         }
         return;
     }
+    let mut added = false;
     for p in paths.into_iter().map(PathBuf::from) {
         if !e.job.items.contains(&p) {
             e.job.items.push(p);
+            added = true;
         }
+    }
+    if added {
+        LOCAL.with(|c| reset_sim(&mut c.borrow_mut()));
     }
 }
 
@@ -536,7 +634,11 @@ fn new_list(app: &mut App) {
         job.items = items;
         job.mv = cut;
     }
-    LOCAL.with(|c| c.borrow_mut().from_clip = clip);
+    LOCAL.with(|c| {
+        let mut l = c.borrow_mut();
+        l.from_clip = clip;
+        reset_sim(&mut l);
+    });
     app.cp.tab = 1;
     app.cp.sel = None;
     app.cp.edit = Some(Edit::new(job));
@@ -961,7 +1063,11 @@ fn lists(ui: &mut Ui, app: &mut App, b: Rect) {
     let head_lbl = format!("{} ({})", tr("Listas salvas"), app.cp.jobs.len());
     ui.c.text_fit_raw(rect(l.x + 14.0, l.y + 12.0, lw - 126.0, 26.0), &head_lbl, 12.5, TEXT2, Align::Left, Weight::Semibold);
     if ui.button("cp-add", rect(l.right() - 108.0, l.y + 10.0, 96.0, 28.0), "+ Nova lista", false) {
-        LOCAL.with(|c| c.borrow_mut().from_clip = false);
+        LOCAL.with(|c| {
+            let mut loc = c.borrow_mut();
+            loc.from_clip = false;
+            reset_sim(&mut loc);
+        });
         app.cp.sel = None;
         app.cp.edit = Some(Edit::new(blank()));
     }
@@ -1009,7 +1115,11 @@ fn lists(ui: &mut Ui, app: &mut App, b: Rect) {
     }
     ui.end_scroll();
     if let Some(i) = pick {
-        LOCAL.with(|c| c.borrow_mut().from_clip = false);
+        LOCAL.with(|c| {
+            let mut loc = c.borrow_mut();
+            loc.from_clip = false;
+            reset_sim(&mut loc);
+        });
         app.cp.sel = Some(i);
         app.cp.edit = Some(Edit::new(app.cp.jobs[i].clone()));
     }
@@ -1024,10 +1134,13 @@ fn lists(ui: &mut Ui, app: &mut App, b: Rect) {
 }
 
 fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
+    let _ = poll_queue();
     let host = app.hub;
     let saved = app.cp.sel.is_some();
-    let from_clip = LOCAL.with(|c| c.borrow().from_clip);
-    let prev_h = LOCAL.with(|c| c.borrow().editor_h);
+    let (from_clip, prev_h, sim_running, sim_result) = LOCAL.with(|c| {
+        let l = c.borrow();
+        (l.from_clip, l.editor_h, l.sim.is_some(), l.sim_result.clone())
+    });
     let Some(e) = app.cp.edit.as_mut() else { return };
 
     let x = r.x + 18.0;
@@ -1115,6 +1228,7 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
     }
     if let Some(i) = drop_idx {
         e.job.items.remove(i);
+        LOCAL.with(|c| reset_sim(&mut c.borrow_mut()));
     }
     y += 10.0;
 
@@ -1199,8 +1313,9 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
     // Política de conflito.
     ui.label(rect(x, y, w, 18.0), "Se o arquivo já existir no destino", MUTED);
     y += 22.0;
-    let pol_names = [POLICIES[0].0, POLICIES[1].0, POLICIES[2].0];
+    let pol_names = [POLICIES[0].0, POLICIES[1].0, POLICIES[2].0, POLICIES[3].0];
     let mut pol_idx = POLICIES.iter().position(|&(_, p)| p == e.job.policy).unwrap_or(0);
+    let prev_policy = e.job.policy;
     if Ui::segment_width(&pol_names) + 6.0 <= w {
         if ui.segment("cp-pol", x + 3.0, y + 2.0, 32.0, &pol_names, &mut pol_idx) {
             e.job.policy = POLICIES[pol_idx].1;
@@ -1221,17 +1336,63 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
         }
         y = cy + 38.0;
     }
+    if e.job.policy != prev_policy {
+        LOCAL.with(|c| reset_sim(&mut c.borrow_mut()));
+    }
 
-    // Switches pílula SHA-256 e Mover.
+    // Switches pílula: SHA-256, Mover, Proteção Nuvem e Manifesto .sha256.
+    let prev_verify = e.job.verify;
+    let prev_cloud = e.job.skip_cloud;
+    let prev_manifest = e.job.write_manifest;
     if w >= 480.0 {
         let hw = ((w - 10.0) / 2.0).floor();
         ui.switch_tile("cp-verify", rect(x, y, hw, 56.0), "Conferir com hash (SHA-256)", "Relê o destino e valida integridade", &mut e.job.verify);
         ui.switch_tile("cp-mv", rect(x + hw + 10.0, y, w - hw - 10.0, 56.0), "Mover em vez de copiar", "Remove da origem só após confirmar", &mut e.job.mv);
+        y += 64.0;
+        ui.switch_tile("cp-cloud", rect(x, y, hw, 56.0), "Pular só na nuvem (OneDrive)", "Evita baixar placeholders desidratados", &mut e.job.skip_cloud);
+        ui.switch_tile("cp-manifest", rect(x + hw + 10.0, y, w - hw - 10.0, 56.0), "Exportar manifesto .sha256", "Grava prisma-checksums.sha256 no destino", &mut e.job.write_manifest);
         y += 68.0;
     } else {
         ui.switch_tile("cp-verify", rect(x, y, w, 56.0), "Conferir com hash (SHA-256)", "Relê o destino e valida integridade", &mut e.job.verify);
         ui.switch_tile("cp-mv", rect(x, y + 64.0, w, 56.0), "Mover em vez de copiar", "Remove da origem só após confirmar", &mut e.job.mv);
-        y += 132.0;
+        ui.switch_tile("cp-cloud", rect(x, y + 128.0, w, 56.0), "Pular só na nuvem (OneDrive)", "Evita baixar placeholders desidratados", &mut e.job.skip_cloud);
+        ui.switch_tile("cp-manifest", rect(x, y + 192.0, w, 56.0), "Exportar manifesto .sha256", "Grava prisma-checksums.sha256 no destino", &mut e.job.write_manifest);
+        y += 260.0;
+    }
+    if e.job.skip_cloud != prev_cloud {
+        LOCAL.with(|c| reset_sim(&mut c.borrow_mut()));
+    }
+    if e.job.write_manifest && !prev_manifest {
+        e.job.verify = true;
+    } else if !e.job.verify && prev_verify {
+        e.job.write_manifest = false;
+    }
+
+    // Resumo da simulação (dry-run) sem tocar no disco.
+    if sim_running {
+        let body = "Analisando arquivos no destino sem copiar nem baixar arquivos da nuvem…";
+        let bh = Ui::banner_h(w, "Simulando lista…", body);
+        ui.banner(rect(x, y, w, bh), "Simulando lista…", body, ACCENT);
+        y += bh + 12.0;
+    } else if let Some(dr) = sim_result {
+        let mut parts = vec![format!("{} arquivos ({}) a copiar", dr.files_to_copy, size_text(dr.bytes_to_copy))];
+        if dr.files_skipped_up_to_date > 0 {
+            parts.push(format!("{} já atualizados (pulados)", dr.files_skipped_up_to_date));
+        }
+        if dr.cloud_placeholders_skipped > 0 {
+            parts.push(format!("{} só na nuvem (pulados)", dr.cloud_placeholders_skipped));
+        }
+        if dr.missing_sources > 0 {
+            parts.push(format!("{} origens ausentes", dr.missing_sources));
+        }
+        if dr.errors > 0 {
+            parts.push(format!("{} erros de leitura", dr.errors));
+        }
+        let body = parts.join(" · ");
+        let tone = if dr.missing_sources > 0 || dr.errors > 0 { WARN } else { OK };
+        let bh = Ui::banner_h(w, "Resultado da simulação (sem alterar o disco)", &body);
+        ui.banner(rect(x, y, w, bh), "Resultado da simulação (sem alterar o disco)", &body, tone);
+        y += bh + 12.0;
     }
 
     let note = "A cópia agendada roda com o Prisma aberto na bandeja. Se o PC estiver desligado na hora, ela roda assim que o Prisma abrir.";
@@ -1249,20 +1410,38 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
     // Botões fixos embaixo.
     let bar_y = r.bottom() - 56.0;
     ui.c.line(x, bar_y - 8.0, r.right() - 18.0, bar_y - 8.0, LINE, 1.0);
-    if ui.button_tone("cp-del", rect(x, bar_y, 128.0, 38.0), "Apagar lista", REC, saved) {
+    let del_w = 112.0;
+    if ui.button_tone("cp-del", rect(x, bar_y, del_w, 38.0), "Apagar lista", REC, saved) {
         ui.ask("cp-del-ask", "Apagar esta lista?", "A lista e a agenda dela somem. Os arquivos não mudam.");
     }
 
     let now = copylist::now();
+    let mut sim_job: Option<Result<Job, &'static str>> = None;
     let mut run_job: Option<Result<Job, &'static str>> = None;
     let mut save_job: Option<Result<Job, &'static str>> = None;
-    if ui.button("cp-run", rect(r.right() - 18.0 - 122.0 - 134.0 - 8.0, bar_y, 134.0, 38.0), "Copiar agora", false) {
+    let save_w = 104.0;
+    let run_w = 122.0;
+    let sim_w = 112.0;
+    let rx = r.right() - 18.0;
+    if ui.button_ex("cp-sim", rect(rx - save_w - run_w - sim_w - 16.0, bar_y, sim_w, 38.0), if sim_running { "Simulando…" } else { "Testar lista" }, false, !sim_running) {
+        sim_job = Some(e.job(now));
+    }
+    if ui.button("cp-run", rect(rx - save_w - run_w - 8.0, bar_y, run_w, 38.0), "Copiar agora", false) {
         run_job = Some(e.job(now));
     }
-    if ui.button_prism("cp-save", rect(r.right() - 18.0 - 122.0, bar_y, 122.0, 38.0), "Salvar", true) {
+    if ui.button_prism("cp-save", rect(rx - save_w, bar_y, save_w, 38.0), "Salvar", true) {
         save_job = Some(e.job(now));
     }
 
+    if let Some(res) = sim_job {
+        match res {
+            Ok(j) => {
+                start_sim(j);
+                ui.s.needs_redraw = true;
+            }
+            Err(why) => app.toast.info(why),
+        }
+    }
     if let Some(res) = run_job {
         match res {
             Ok(j) => start_copy(app, j),
@@ -1303,6 +1482,7 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
         }
         d.sel = None;
         d.edit = None;
+        LOCAL.with(|c| reset_sim(&mut c.borrow_mut()));
     }
 }
 
@@ -1319,15 +1499,22 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
 
     LOCAL.with(|cell| {
         let mut l = cell.borrow_mut();
+        let prev_act_h = l.active_h;
+        let mut new_act_h: Option<f32> = None;
 
         // --- Cartão esquerdo: cópia ativa ou resumo pronto ---
         if let Some(a) = l.active.as_mut() {
+            a.sync_errors();
             let phase = a.st.phase.load(Relaxed);
             let paused = a.st.paused.load(Relaxed);
             let running = a.running();
             let verify = a.st.verify.load(Relaxed);
             let policy = a.st.policy.load(Relaxed);
             let asking = a.st.asking.load(Relaxed);
+            let bw_limit = a.st.bw_limit.load(Relaxed);
+            let write_manifest = a.st.write_manifest.load(Relaxed);
+            let cloud_skipped = a.st.cloud_skipped.load(Relaxed);
+            let up_to_date_skipped = a.st.up_to_date_skipped.load(Relaxed);
             let done_b = a.st.done.load(Relaxed);
             let total_b = a.st.total.load(Relaxed);
             let checked_b = a.st.checked.load(Relaxed);
@@ -1337,7 +1524,7 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
             let need_b = a.st.need.load(Relaxed);
             let free_b = a.st.free.load(Relaxed);
             let current = a.st.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let err_list = a.st.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let err_count = a.cached_errors.len();
 
             let (cur_b, all_b) = if phase == copy::VERIFYING { (checked_b, check_tot) } else { (done_b, total_b) };
             let frac = if all_b == 0 {
@@ -1351,9 +1538,9 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
                 copy::PREPARING => (tr("Preparando a lista de arquivos…").into_owned(), "Preparando", ACCENT, ACCENT),
                 copy::NO_SPACE => (tr("Falta espaço no destino").into_owned(), "Sem espaço", REC, REC),
                 copy::CANCELED => (tr("Cancelado").into_owned(), "Cancelado", MUTED, WARN),
-                copy::DONE if err_list.is_empty() && check_tot > 0 => (tr("Pronto, tudo conferido").into_owned(), "Concluído", OK, OK),
-                copy::DONE if err_list.is_empty() => (tr("Pronto").into_owned(), "Concluído", OK, OK),
-                copy::DONE => (tr(&format!("Pronto, com {} erros", err_list.len())).into_owned(), "Com erros", WARN, WARN),
+                copy::DONE if err_count == 0 && check_tot > 0 => (tr("Pronto, tudo conferido").into_owned(), "Concluído", OK, OK),
+                copy::DONE if err_count == 0 => (tr("Pronto").into_owned(), "Concluído", OK, OK),
+                copy::DONE => (tr(&format!("Pronto, com {} erros", err_count)).into_owned(), "Com erros", WARN, WARN),
                 _ if paused => (tr("Pausado").into_owned(), "Pausado", WARN, WARN),
                 copy::VERIFYING => (tr("Conferindo as cópias (SHA-256)…").into_owned(), "Conferindo hash", ACCENT, ACCENT),
                 _ if a.job.mv => (tr(&format!("Movendo para {}", a.dest_name)).into_owned(), "Em andamento", ACCENT, ACCENT),
@@ -1373,7 +1560,7 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
             let iw = left.w - 36.0;
             let foot_bar_h = 52.0;
             let scroll_r = rect(left.x, left.y + 4.0, left.w, (left.h - foot_bar_h - 4.0).max(120.0));
-            ui.begin_scroll("cp-act-scroll", scroll_r, 470.0);
+            ui.begin_scroll("cp-act-scroll", scroll_r, prev_act_h.max(540.0));
             let mut y = scroll_r.y + 12.0;
 
             let pct_txt = format!("{:.1}%", frac * 100.0).replace('.', crate::i18n::comma());
@@ -1447,8 +1634,9 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
             let plot = rect(gr.x + 10.0, gr.y + 24.0, gr.w - 20.0, 42.0);
             if a.samples.len() >= 2 && a.peak > 0.0 {
                 let top = a.peak * 1.15;
-                let vals: Vec<f32> = a.samples.iter().map(|s| (s / top * 100.0).clamp(0.0, 100.0)).collect();
-                ui.c.sparkline(plot, &vals, if paused { WARN } else { ACCENT }, 1.8);
+                a.spark_vals.clear();
+                a.spark_vals.extend(a.samples.iter().map(|s| (s / top * 100.0).clamp(0.0, 100.0)));
+                ui.c.sparkline(plot, &a.spark_vals, if paused { WARN } else { ACCENT }, 1.8);
             } else {
                 ui.c.line(plot.x, plot.bottom() - 2.0, plot.right(), plot.bottom() - 2.0, LINE, 1.0);
             }
@@ -1467,7 +1655,19 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
             };
             ui.c.text_raw(cur_r.inset_xy(10.0, 0.0), &cur_txt, 11.5, if phase == copy::NO_SPACE { WARN } else { TEXT2 }, Align::Left, Weight::Regular);
             ui.tip(cur_r, &cur_txt);
-            y += 36.0;
+            y += 34.0;
+
+            if cloud_skipped > 0 || up_to_date_skipped > 0 {
+                let mut notes = Vec::new();
+                if up_to_date_skipped > 0 {
+                    notes.push(format!("{up_to_date_skipped} já atualizados pulados"));
+                }
+                if cloud_skipped > 0 {
+                    notes.push(format!("{cloud_skipped} só na nuvem pulados"));
+                }
+                ui.c.text_fit_raw(rect(ix, y, iw, 16.0), &notes.join(" · "), 11.5, MUTED, Align::Left, Weight::Regular);
+                y += 20.0;
+            }
 
             // Conflito (quando não está na conferência).
             if phase != copy::VERIFYING {
@@ -1478,7 +1678,7 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
                 };
                 ui.c.text_fit(rect(ix, y, iw, 18.0), clbl, 12.0, if asking { WARN } else { MUTED }, Align::Left, Weight::Regular);
                 y += 22.0;
-                let pol_names = [POLICIES[0].0, POLICIES[1].0, POLICIES[2].0];
+                let pol_names = [POLICIES[0].0, POLICIES[1].0, POLICIES[2].0, POLICIES[3].0];
                 let mut pol_idx = POLICIES.iter().position(|&(_, p)| p == policy).unwrap_or(0);
                 if Ui::segment_width(&pol_names) + 6.0 <= iw {
                     if ui.segment("cp-act-pol", ix + 3.0, y + 2.0, 30.0, &pol_names, &mut pol_idx) {
@@ -1486,32 +1686,76 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
                     }
                     y += 42.0;
                 } else {
-                    let mut cx = ix;
+                    let (mut cx, mut cy) = (ix, y);
                     for (i, &(lbl, p)) in POLICIES.iter().enumerate() {
                         let cw = Ui::pill_chip_w(lbl);
-                        if ui.pill_chip(&format!("cp-act-p{i}"), rect(cx, y, cw, 28.0), lbl, policy == p, ACCENT) {
+                        if cx > ix && cx + cw > ix + iw {
+                            cx = ix;
+                            cy += 34.0;
+                        }
+                        if ui.pill_chip(&format!("cp-act-p{i}"), rect(cx, cy, cw, 28.0), lbl, policy == p, ACCENT) {
                             a.st.policy.store(p, Relaxed);
                         }
                         cx += cw + 6.0;
                     }
-                    y += 36.0;
+                    y = cy + 36.0;
                 }
             }
 
-            // Switches pílula SHA-256 e Fechar ao terminar.
+            // Limite de velocidade ajustável ao vivo (MB/s).
+            ui.c.text_fit(rect(ix, y, iw, 18.0), "Limite de velocidade", 12.0, MUTED, Align::Left, Weight::Regular);
+            y += 22.0;
+            let (mut bx, mut by) = (ix, y);
+            for (i, &(lbl, bps)) in BW_PRESETS.iter().enumerate() {
+                let cw = Ui::pill_chip_w(lbl);
+                if bx > ix && bx + cw > ix + iw {
+                    bx = ix;
+                    by += 32.0;
+                }
+                if ui.pill_chip(&format!("cp-act-bw{i}"), rect(bx, by, cw, 26.0), lbl, bw_limit == bps, ACCENT) {
+                    a.st.bw_limit.store(bps, Relaxed);
+                }
+                bx += cw + 6.0;
+            }
+            y = by + 34.0;
+
+            // Switches pílula SHA-256, Manifesto .sha256 e Limpar ao terminar.
             let mut ver_on = verify;
+            let mut man_on = write_manifest;
             let hw = ((iw - 10.0) / 2.0).floor();
             if iw >= 430.0 {
                 if ui.switch_tile("cp-act-ver", rect(ix, y, hw, 48.0), "Conferir com hash (SHA-256)", "", &mut ver_on) {
                     a.st.verify.store(ver_on, Relaxed);
+                    if !ver_on {
+                        a.st.write_manifest.store(false, Relaxed);
+                    }
                 }
                 ui.switch_tile("cp-act-close", rect(ix + hw + 10.0, y, iw - hw - 10.0, 48.0), "Limpar ao terminar", "", &mut a.close_done);
+                y += 54.0;
+                if ui.switch_tile("cp-act-man", rect(ix, y, iw, 46.0), "Exportar manifesto .sha256", "Grava prisma-checksums.sha256 ao finalizar a conferência", &mut man_on) {
+                    a.st.write_manifest.store(man_on, Relaxed);
+                    if man_on {
+                        a.st.verify.store(true, Relaxed);
+                    }
+                }
+                y += 54.0;
             } else {
                 if ui.switch_tile("cp-act-ver", rect(ix, y, iw, 46.0), "Conferir com hash (SHA-256)", "", &mut ver_on) {
                     a.st.verify.store(ver_on, Relaxed);
+                    if !ver_on {
+                        a.st.write_manifest.store(false, Relaxed);
+                    }
                 }
                 ui.switch_tile("cp-act-close", rect(ix, y + 52.0, iw, 46.0), "Limpar ao terminar", "", &mut a.close_done);
+                if ui.switch_tile("cp-act-man", rect(ix, y + 104.0, iw, 46.0), "Exportar manifesto .sha256", "", &mut man_on) {
+                    a.st.write_manifest.store(man_on, Relaxed);
+                    if man_on {
+                        a.st.verify.store(true, Relaxed);
+                    }
+                }
+                y += 158.0;
             }
+            new_act_h = Some(y - scroll_r.y + 8.0);
             ui.end_scroll();
 
             // Barra de ações fixa no rodapé do cartão esquerdo.
@@ -1548,7 +1792,7 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
                 if ui.button_prism("cp-act-restart", rect(rx, ay, again_w, 34.0), "Copiar novamente", true) {
                     restart_job = Some(a.job.clone());
                 }
-                if !err_list.is_empty() {
+                if err_count > 0 {
                     let retry_w = 132.0;
                     rx -= retry_w + 8.0;
                     if ui.button_tone("cp-act-retry", rect(rx, ay, retry_w, 34.0), "Tentar erros", WARN, true) {
@@ -1623,6 +1867,13 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
                 }
             } else if ui.button("cp-idle-lists", rect(left.right() - 18.0 - 150.0, ay, 150.0, 36.0), "Listas de cópia", false) {
                 open_lists = true;
+            }
+        }
+
+        if let Some(h) = new_act_h {
+            if (h - prev_act_h).abs() > 1.0 {
+                l.active_h = h;
+                ui.s.needs_redraw = true;
             }
         }
 
