@@ -346,6 +346,9 @@ pub fn export_profile_json(profile_name: &str, is_global: bool, apps: &[String],
             value,
         });
     }
+    if settings.is_empty() {
+        return Err("Este perfil está no padrão do driver (nenhum ajuste personalizado para exportar).".to_string());
+    }
     let doc = ProfileExportJson {
         version: PROFILE_JSON_VERSION,
         profile_name: profile_name.to_string(),

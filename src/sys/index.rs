@@ -508,10 +508,13 @@ fn volume_info(letter: char) -> Option<(u32, bool)> {
 
 /// Identificador do diário e o próximo número dele.
 fn query_journal(h: &Handle) -> Option<(u64, i64)> {
-    let mut out = [0u8; 80];
+    let mut out = [0u64; 10];
     let mut got = 0u32;
-    unsafe { DeviceIoControl(h.0, QUERY_USN, None, 0, Some(out.as_mut_ptr() as *mut c_void), 80, Some(&mut got), None).ok()? };
-    Some((u64::from_le_bytes(out[0..8].try_into().unwrap()), i64::from_le_bytes(out[16..24].try_into().unwrap())))
+    unsafe { DeviceIoControl(h.0, QUERY_USN, None, 0, Some(out.as_mut_ptr() as *mut c_void), (out.len() * 8) as u32, Some(&mut got), None).ok()? };
+    if got < 24 {
+        return None;
+    }
+    Some((out[0], out[2] as i64))
 }
 
 /// Entrada de `FSCTL_READ_USN_JOURNAL` (`READ_USN_JOURNAL_DATA_V1`, 48 bytes alinhados a 8 bytes).
@@ -532,7 +535,8 @@ struct ReadUsnV1 {
 /// Tudo o que mudou desde `from`, entregue a `each` um bloco de 64 KB por vez. Erro quer dizer que
 /// o diário foi refeito ou já esqueceu: lê de novo.
 fn read_journal(h: &Handle, journal: u64, mut from: i64, mut each: impl FnMut(&[u8])) -> std::result::Result<i64, ()> {
-    let mut buf = vec![0u8; 1 << 16];
+    let mut buf = vec![0u64; 1 << 13];
+    let buf_bytes = buf.len() * 8;
     let mut use_v1 = true;
     for _ in 0..4096 {
         let input = ReadUsnV1 {
@@ -555,7 +559,7 @@ fn read_journal(h: &Handle, journal: u64, mut from: i64, mut each: impl FnMut(&[
                 Some(&input as *const ReadUsnV1 as *const c_void),
                 in_len,
                 Some(buf.as_mut_ptr() as *mut c_void),
-                buf.len() as u32,
+                buf_bytes as u32,
                 Some(&mut got),
                 None,
             )
@@ -570,20 +574,21 @@ fn read_journal(h: &Handle, journal: u64, mut from: i64, mut each: impl FnMut(&[
                     Some(&input as *const ReadUsnV1 as *const c_void),
                     40,
                     Some(buf.as_mut_ptr() as *mut c_void),
-                    buf.len() as u32,
+                    buf_bytes as u32,
                     Some(&mut got),
                     None,
                 )
             };
         }
-        if ok.is_err() || got < 8 {
+        if ok.is_err() || got < 8 || got as usize > buf_bytes {
             return Err(());
         }
-        let next = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let next = buf[0] as i64;
         if got == 8 || next == from {
             return Ok(next);
         }
-        each(&buf[8..got as usize]);
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, got as usize) };
+        each(&bytes[8..]);
         from = next;
     }
     Ok(from)
@@ -1040,6 +1045,7 @@ pub fn version() -> u64 {
     IX.version.load(Ordering::Relaxed)
 }
 
+#[cfg(debug_assertions)]
 pub fn memory() -> usize {
     IX.vols.read().unwrap().iter().map(|v| v.memory()).sum()
 }
@@ -1952,6 +1958,7 @@ fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 impl Query {
+    #[cfg(test)]
     fn parse(q: &str) -> Query {
         Self::parse_at(q, now_secs(), local_utc_offset())
     }

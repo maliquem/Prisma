@@ -72,7 +72,6 @@ pub struct Nvml {
     set_mem_locked_clocks: Option<SetLockedClocks>,
     reset_gpu_locked_clocks: Option<ResetLockedClocks>,
     reset_mem_locked_clocks: Option<ResetLockedClocks>,
-    cached_power_limit: OnceLock<f32>,
     cached_max_clocks: OnceLock<(u32, u32)>,
     cached_max_pcie: OnceLock<(u32, u32)>,
     /// Versão do driver, para o registro.
@@ -138,7 +137,7 @@ impl Drop for LoadGuard {
 impl Nvml {
     pub fn load() -> Option<Self> {
         unsafe {
-            let lib = LoadLibraryW(w!("nvml.dll")).ok()?;
+            let lib = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
             let mut guard = LoadGuard { lib, shutdown: None };
             macro_rules! sym {
                 ($n:literal) => {
@@ -196,7 +195,6 @@ impl Nvml {
                 set_mem_locked_clocks: opt_sym!(b"nvmlDeviceSetMemoryLockedClocks\0"),
                 reset_gpu_locked_clocks: opt_sym!(b"nvmlDeviceResetGpuLockedClocks\0"),
                 reset_mem_locked_clocks: opt_sym!(b"nvmlDeviceResetMemoryLockedClocks\0"),
-                cached_power_limit: OnceLock::new(),
                 cached_max_clocks: OnceLock::new(),
                 cached_max_pcie: OnceLock::new(),
                 driver: {
@@ -219,8 +217,8 @@ impl Nvml {
         }
     }
 
-    fn power_limit_cached(&self) -> f32 {
-        *self.cached_power_limit.get_or_init(|| unsafe {
+    fn read_power_limit(&self) -> f32 {
+        unsafe {
             if let Some(f) = self.power_limit {
                 let mut mw = 0;
                 if f(self.dev, &mut mw) == 0 {
@@ -228,7 +226,7 @@ impl Nvml {
                 }
             }
             0.0
-        })
+        }
     }
 
     fn max_clocks_cached(&self) -> (u32, u32) {
@@ -257,7 +255,7 @@ impl Nvml {
 
     pub fn read(&self) -> GpuReading {
         let mut r = GpuReading::default();
-        r.power_limit = self.power_limit_cached();
+        r.power_limit = self.read_power_limit();
         (r.max_mhz, r.max_mem_mhz) = self.max_clocks_cached();
         unsafe {
             let mut u = Utilization::default();
@@ -399,7 +397,7 @@ impl Nvml {
             }
             if let Some(f) = self.pstate {
                 let mut p = 0u32;
-                if f(self.dev, &mut p) == 0 {
+                if f(self.dev, &mut p) == 0 && p <= 15 {
                     d.pstate = Some(p);
                 }
             }

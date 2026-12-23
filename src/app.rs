@@ -5279,6 +5279,7 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_FIND_DONE => {
             with(|a| {
+                crate::pages::search::poll_sha256(a, w.0 == 1);
                 if w.0 == 1 {
                     a.fit_find();
                 } else if a.page == Page::Search {

@@ -10,6 +10,7 @@ use crate::sys::nvset::{self, Kind, PresetId, Setting};
 use crate::sys::shadercache::{
     self, CacheKind, CacheSummary, NvDisplayReg, VRR_SPLIT_DEFAULT, VRR_SPLIT_LOWEST_LFC,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -22,6 +23,7 @@ const DEFAULT_W: f32 = 88.0;
 const ROW_GAP: f32 = 6.0;
 const TELEM_POLL_INTERVAL: Duration = Duration::from_millis(950);
 const TELEM_IDLE_DROP: Duration = Duration::from_secs(4);
+const TELEM_LOAD_BACKOFF: Duration = Duration::from_secs(15);
 const CACHE_SCAN_BUDGET: Duration = Duration::from_secs(2);
 const CACHE_MAX_ENTRIES: usize = 4_000;
 const SNAP_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
@@ -241,14 +243,16 @@ fn spawn_telem_poll(hwnd: isize) {
     *guard = Some(tx);
     let _ = std::thread::Builder::new().name("nv-telem".into()).spawn(move || {
         let mut nvml = Nvml::load();
+        let mut last_load_fail: Option<Instant> = nvml.is_none().then(Instant::now);
         loop {
             match rx.recv_timeout(TELEM_IDLE_DROP) {
                 Ok(mut target_hwnd) => {
                     while let Ok(newer) = rx.try_recv() {
                         target_hwnd = newer;
                     }
-                    if nvml.is_none() {
+                    if nvml.is_none() && last_load_fail.is_none_or(|t| t.elapsed() >= TELEM_LOAD_BACKOFF) {
                         nvml = Nvml::load();
+                        last_load_fail = nvml.is_none().then(Instant::now);
                     }
                     let diag = nvml.as_ref().map(|n| n.diag_info());
                     mailbox().lock().unwrap_or_else(|e| e.into_inner()).telem = Some(diag);
@@ -257,6 +261,9 @@ fn spawn_telem_poll(hwnd: isize) {
                 Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+        // Desconecta o canal antes de rodar nvmlShutdown para evitar envios em canal morrendo.
+        drop(rx);
+        drop(nvml);
     });
 }
 
@@ -388,9 +395,11 @@ fn spawn_import_json(who: Profile, driver_ver: u32, hwnd: isize) {
                 match raw.and_then(|s| nvset::parse_and_validate_profile_json(&s, target_is_global, driver_ver)) {
                     Ok(parsed) => {
                         let count = parsed.values.len();
-                        let extra = match (parsed.skipped_global, parsed.skipped_driver) {
-                            (0, 0) => String::new(),
-                            (g, d) => format!(" ({g} globais e {d} de driver mais novo ignorados)"),
+                        let toast_ok = match (parsed.profile_name.is_empty(), parsed.skipped_global, parsed.skipped_driver) {
+                            (true, 0, 0) => format!("Perfil importado ({count} ajustes)"),
+                            (false, 0, 0) => format!("Perfil '{}' importado ({count} ajustes)", parsed.profile_name),
+                            (true, g, d) => format!("Perfil importado ({count} ajustes) ({g} globais e {d} de driver mais novo ignorados)"),
+                            (false, g, d) => format!("Perfil '{}' importado ({count} ajustes) ({g} globais e {d} de driver mais novo ignorados)", parsed.profile_name),
                         };
                         let name_part = if parsed.profile_name.is_empty() {
                             String::new()
@@ -401,7 +410,7 @@ fn spawn_import_json(who: Profile, driver_ver: u32, hwnd: isize) {
                             who,
                             values: parsed.values,
                             take_backup: true,
-                            toast_ok: format!("Perfil{name_part} importado ({count} ajustes){extra}"),
+                            toast_ok,
                             toast_err: "O driver não aceitou o perfil importado".to_string(),
                             log_msg: format!("driver NVIDIA: importar .json{name_part} ({count} ajustes)"),
                             hwnd,
@@ -421,6 +430,79 @@ fn spawn_import_json(who: Profile, driver_ver: u32, hwnd: isize) {
     }
 }
 
+struct TelemDisplay {
+    lang: u8,
+    pstate_lbl: String,
+    pcie_lbl: String,
+    rebar_lbl: String,
+    rebar_on: bool,
+    thr_lbl: String,
+    thr_col: Color,
+    title: String,
+    metrics: String,
+}
+
+impl TelemDisplay {
+    fn from_diag(d: &NvmlDiag, lang: u8) -> Self {
+        let pstate_lbl = nvml::format_pstate(d.pstate);
+        let pcie_lbl = crate::i18n::tr(&nvml::format_pcie_link(
+            d.curr_pcie_gen,
+            d.curr_pcie_width,
+            d.max_pcie_gen,
+            d.max_pcie_width,
+        ))
+        .into_owned();
+        let (rebar_raw, rebar_on) = nvml::format_bar1_status(d.bar1_used, d.bar1_total);
+        let rebar_lbl = crate::i18n::tr(&rebar_raw).into_owned();
+        let thr_raw = nvml::format_throttle_reasons(d.reasons);
+        let thr_lbl = thr_raw
+            .split(" · ")
+            .map(|p| crate::i18n::tr(p).into_owned())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let thr_col = if nvml::throttle_is_limiting(d.reasons) {
+            if (d.reasons & (0x20 | 0x40)) != 0 { REC } else { WARN }
+        } else if d.reasons == 0x1 {
+            MUTED
+        } else {
+            OK
+        };
+        let title = if d.name.is_empty() {
+            crate::i18n::tr("GPU NVIDIA").into_owned()
+        } else if d.driver.is_empty() {
+            d.name.clone()
+        } else {
+            crate::i18n::tr(&format!("{} · Driver {}", d.name, d.driver)).into_owned()
+        };
+        let power_str = if d.power_limit > 0.0 {
+            format!("{:.0}/{:.0} W", d.watts, d.power_limit)
+        } else {
+            format!("{:.0} W", d.watts)
+        };
+        let vram_str = if d.vram_total > 0 {
+            format!("VRAM {} / {}", fmt_bytes_short(d.vram_used), fmt_bytes_short(d.vram_total))
+        } else {
+            "VRAM —".to_string()
+        };
+        let metrics = crate::i18n::tr(&format!(
+            "Uso {:.0}%  ·  {}°C  ·  GPU {} MHz  ·  Memória {} MHz  ·  Energia {}  ·  {}",
+            d.util, d.temp, d.mhz, d.mem_mhz, power_str, vram_str
+        ))
+        .into_owned();
+        Self {
+            lang,
+            pstate_lbl,
+            pcie_lbl,
+            rebar_lbl,
+            rebar_on,
+            thr_lbl,
+            thr_col,
+            title,
+            metrics,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// 0 é o global; depois, os jogos na ordem de `games`.
@@ -430,7 +512,8 @@ struct State {
     only_custom: bool,
     /// Perfil e ids lidos, com o que o driver disse de cada um.
     snap: Option<(Profile, Vec<u32>, Snapshot)>,
-    requested_snap: Option<(Profile, Vec<u32>, u64)>,
+    snap_idx: HashMap<u32, usize>,
+    requested_snap: Option<Profile>,
     snap_gen: u64,
     snap_dirty: bool,
     snap_failed: bool,
@@ -443,9 +526,10 @@ struct State {
     backups: Vec<PathBuf>,
     backups_loaded: bool,
     backups_open: bool,
-    restore_pick: Option<usize>,
+    restore_pick: Option<PathBuf>,
     restore_busy: bool,
     telem: Option<NvmlDiag>,
+    telem_display: Option<TelemDisplay>,
     last_telem_at: Option<Instant>,
     caches: Option<Vec<CacheSummary>>,
     last_preset_undo: Option<(Profile, &'static str, Vec<(u32, Option<u32>)>)>,
@@ -484,6 +568,7 @@ pub fn add_game(app: &mut App, exe: &str) {
     let st = st.get_or_insert_with(State::default);
     st.who = who;
     st.snap = None;
+    st.snap_idx.clear();
     st.requested_snap = None;
     st.snap_dirty = false;
     st.snap_failed = false;
@@ -495,6 +580,7 @@ pub fn add_game(app: &mut App, exe: &str) {
 pub fn stale() {
     if let Some(st) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         st.snap = None;
+        st.snap_idx.clear();
         st.requested_snap = None;
         st.snap_dirty = false;
         st.snap_failed = false;
@@ -536,6 +622,11 @@ fn drain_worker_mailbox(app: &mut App, st: &mut State) -> bool {
             st.snap_dirty = false;
             match maybe_snap {
                 Some(s) => {
+                    st.snap_idx.clear();
+                    st.snap_idx.reserve(ids.len());
+                    for (i, &id) in ids.iter().enumerate() {
+                        st.snap_idx.insert(id, i);
+                    }
                     st.snap = Some((who, ids, s));
                     st.snap_failed = false;
                     st.snap_retry_at = None;
@@ -558,8 +649,12 @@ fn drain_worker_mailbox(app: &mut App, st: &mut State) -> bool {
         changed = true;
     }
     if let Some(diag) = telem {
-        st.telem = diag;
-        changed = true;
+        if st.telem != diag {
+            let lang = crate::i18n::lang();
+            st.telem_display = diag.as_ref().map(|d| TelemDisplay::from_diag(d, lang));
+            st.telem = diag;
+            changed = true;
+        }
     }
     if let Some(list) = caches {
         st.caches = Some(list);
@@ -675,6 +770,11 @@ fn snap_value(snap: &Option<(Profile, Vec<u32>, Snapshot)>, id: u32) -> Option<V
         .and_then(|(_, ids, s)| ids.iter().position(|x| *x == id).and_then(|k| s.values[k]))
 }
 
+fn snap_value_idx(snap: &Option<(Profile, Vec<u32>, Snapshot)>, idx: &HashMap<u32, usize>, id: u32) -> Option<Value> {
+    snap.as_ref()
+        .and_then(|(_, _, s)| idx.get(&id).copied().and_then(|k| s.values.get(k).copied().flatten()))
+}
+
 fn optimistic_apply(snap: &mut Option<(Profile, Vec<u32>, Snapshot)>, values: &[(u32, Option<u32>)]) {
     let Some((_, ids, s)) = snap.as_mut() else { return };
     for &(id, new_val) in values {
@@ -686,9 +786,11 @@ fn optimistic_apply(snap: &mut Option<(Profile, Vec<u32>, Snapshot)>, values: &[
             }
             None => {
                 if let Some(slot) = s.values[idx].as_mut() {
-                    slot.mine = false;
                     if let Some(pre) = slot.predefined {
+                        slot.mine = false;
                         slot.now = pre;
+                    } else {
+                        s.values[idx] = None;
                     }
                 }
             }
@@ -711,7 +813,8 @@ fn export_pairs_from_snapshot(ids: &[u32], snap: &Snapshot) -> Vec<(u32, u32)> {
         .zip(&snap.values)
         .filter_map(|(&id, v)| {
             let v = (*v)?;
-            if v.mine || (snap.is_predefined && v.predefined.is_some()) {
+            let include = v.mine || (snap.is_predefined && v.predefined.is_some());
+            if include && nvset::find_setting(id).is_some_and(|s| nvset::is_valid_value(s, v.now)) {
                 Some((id, v.now))
             } else {
                 None
@@ -863,22 +966,23 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     let who = if st.who == 0 { Profile::Global } else { Profile::Game(list[st.who - 1].clone()) };
     if st.snap.as_ref().is_some_and(|s| s.0 != who) {
         st.snap = None;
+        st.snap_idx.clear();
         st.snap_dirty = false;
     }
-    let ids: Vec<u32> = nvset::GROUPS.iter().flat_map(|g| shown(&who, g.1).map(|s| s.id)).collect();
-    let snap_stale = st.snap.as_ref().is_none_or(|s| s.0 != who || s.1 != ids);
-    let need_req = (snap_stale || st.snap_dirty) && st.requested_snap.as_ref().is_none_or(|r| r.0 != who || r.1 != ids);
+    let snap_stale = st.snap.as_ref().is_none_or(|s| s.0 != who);
+    let need_req = (snap_stale || st.snap_dirty) && st.requested_snap.as_ref().is_none_or(|r| *r != who);
     let retry_ready = st.snap_retry_at.is_none_or(|t| Instant::now() >= t);
     if retry_ready && (need_req || st.nv_reg.is_none() || !st.backups_loaded) {
         let should_send = need_req || st.requested_snap.is_none();
         if should_send {
+            let ids: Vec<u32> = nvset::GROUPS.iter().flat_map(|g| shown(&who, g.1).map(|s| s.id)).collect();
             let gen = bump_snap_gen(st);
             st.snap_retry_at = None;
-            st.requested_snap = Some((who.clone(), ids.clone(), gen));
+            st.requested_snap = Some(who.clone());
             let _ = drs_worker().send(DrsCmd::Snapshot {
                 gen,
                 who: who.clone(),
-                ids: ids.clone(),
+                ids,
                 need_reg: st.nv_reg.is_none(),
                 need_backups: !st.backups_loaded,
                 hwnd,
@@ -923,7 +1027,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     }
     if ui.button("nv-bk", rect(a.right() - 28.0 - bk_w, 28.0, bk_w, 36.0), &bk_lbl, false) {
         st.backups_open = true;
-        st.restore_pick = (!st.backups.is_empty()).then_some(0);
+        st.restore_pick = st.backups.first().cloned();
     }
 
     let mut vrr_change: Option<bool> = None;
@@ -966,7 +1070,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     let w = a.w - 56.0;
     let mut y = 82.0;
     let telem_r = rect(x, y, w, 54.0);
-    draw_telemetry_strip(ui, telem_r, st.telem.as_ref());
+    draw_telemetry_strip(ui, telem_r, st);
     y = telem_r.bottom() + 10.0;
 
     // ---------- Cartão de perfil + Presets 1-clique + Exportar/Importar .json ----------
@@ -1075,7 +1179,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
         (Profile::Game(_), None) => crate::i18n::tr("Lendo perfil no driver NVIDIA…").into_owned(),
         (Profile::Game(exe), Some(s)) if !s.name.is_empty() => {
             let bound = if s.apps.is_empty() { exe.clone() } else { s.apps.join(", ") };
-            format!("{} ({bound})", crate::i18n::tr(&format!("Perfil: {}", s.name)))
+            format!("{}: {} ({bound})", crate::i18n::tr("Perfil"), s.name)
         }
         _ => crate::i18n::tr("Este jogo ainda não tem perfil no driver. O Prisma cria um na primeira mudança.").into_owned(),
     };
@@ -1130,7 +1234,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
         } else {
             ui.button_ex(&key, br, preset.short, false, preset_ready)
         };
-        ui.tip(br, &format!("{}: {}", preset.name, preset.tip));
+        ui.tip(br, &format!("{}: {}", crate::i18n::tr(preset.name), crate::i18n::tr(preset.tip)));
         if hit {
             clicked_preset = Some(preset.id);
         }
@@ -1188,7 +1292,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
         .iter()
         .enumerate()
         .map(|(gi, (name, grp))| {
-            let mut cnt = shown(&who, grp).filter(|s| snap_value(&st.snap, s.id).is_some_and(|v| v.mine)).count();
+            let mut cnt = shown(&who, grp).filter(|s| snap_value_idx(&st.snap, &st.snap_idx, s.id).is_some_and(|v| v.mine)).count();
             if gi == 0 && who == Profile::Global && vrr_custom {
                 cnt += 1;
             }
@@ -1274,7 +1378,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
         let group = nvset::GROUPS[st.tab].1;
         let rows: Vec<&Setting> = shown(&who, group)
             .filter(|s| {
-                let mine = snap_value(&st.snap, s.id).is_some_and(|v| v.mine);
+                let mine = snap_value_idx(&st.snap, &st.snap_idx, s.id).is_some_and(|v| v.mine);
                 if st.only_custom && !mine {
                     return false;
                 }
@@ -1312,10 +1416,17 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
         } else if rows.is_empty() && !show_vrr {
             ui.c.text_wrap(rect(inner.x + 8.0, inner.y + 12.0, inner.w - 16.0, 40.0), "Nenhuma opção encontrada nesta aba com o filtro atual.", 13.5, MUTED, Weight::Regular);
         } else {
+            let sy = ui.scroll_y();
+            let view_top = inner.y + sy;
+            let view_bot = inner.bottom() + sy;
             let mut ry = inner.y;
             for (i, s) in rows.iter().enumerate() {
                 let rh = row_hs[i];
-                let v = snap_value(&st.snap, s.id);
+                if ry + rh < view_top || ry > view_bot {
+                    ry += rh + ROW_GAP;
+                    continue;
+                }
+                let v = snap_value_idx(&st.snap, &st.snap_idx, s.id);
                 let r = rect(inner.x, ry, inner.w, rh);
                 if let Some(c) = row(ui, s, v, r, ctl_w) {
                     change = Some((s.id, c));
@@ -1397,6 +1508,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     if ui.select("nv-who", who_r, &names, &mut sel) && sel != st.who {
         st.who = sel;
         st.snap = None;
+        st.snap_idx.clear();
         st.requested_snap = None;
         st.snap_dirty = false;
         st.snap_failed = false;
@@ -1441,6 +1553,7 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
             Profile::Game(exe) => exe.clone(),
         };
         optimistic_apply(&mut st.snap, &[(id, value)]);
+        st.last_preset_undo = None;
         let _ = drs_worker().send(DrsCmd::Write {
             who,
             values: vec![(id, value)],
@@ -1460,36 +1573,33 @@ fn draw_with(ui: &mut Ui, app: &mut App, a: Rect, st: &mut State) {
     }
 }
 
-fn draw_telemetry_strip(ui: &Ui, r: Rect, telem: Option<&NvmlDiag>) {
+fn draw_telemetry_strip(ui: &Ui, r: Rect, st: &mut State) {
     ui.card(r);
     let ix = r.x + 14.0;
     let iw = (r.w - 28.0).max(120.0);
 
-    let Some(d) = telem else {
+    let lang = crate::i18n::lang();
+    if let Some(d) = st.telem.as_ref() {
+        if st.telem_display.as_ref().is_none_or(|td| td.lang != lang) {
+            st.telem_display = Some(TelemDisplay::from_diag(d, lang));
+        }
+    } else {
+        st.telem_display = None;
+    }
+
+    let Some(td) = st.telem_display.as_ref() else {
         ui.c.text_fit(rect(ix, r.y + 8.0, iw, 18.0), "Telemetria ao vivo da GPU (NVML)", 13.0, TEXT, Align::Left, Weight::Semibold);
         ui.c.text_fit(rect(ix, r.y + 28.0, iw, 16.0), "Coletando P-State, link PCIe, Resizable BAR, temperatura e clocks…", 12.0, MUTED, Align::Left, Weight::Regular);
         return;
     };
 
-    let pstate_lbl = nvml::format_pstate(d.pstate);
-    let pcie_lbl = nvml::format_pcie_link(d.curr_pcie_gen, d.curr_pcie_width, d.max_pcie_gen, d.max_pcie_width);
-    let (rebar_lbl, rebar_on) = nvml::format_bar1_status(d.bar1_used, d.bar1_total);
-    let thr_lbl = nvml::format_throttle_reasons(d.reasons);
-    let thr_col = if nvml::throttle_is_limiting(d.reasons) {
-        if (d.reasons & (0x20 | 0x40)) != 0 { REC } else { WARN }
-    } else if d.reasons == 0x1 {
-        MUTED
-    } else {
-        OK
-    };
-
     // Badges alinhadas à direita na linha superior: Throttle, ReBAR, PCIe, P-State.
     let mut rx = r.right() - 14.0;
     for (lbl, col) in [
-        (&thr_lbl, thr_col),
-        (&rebar_lbl, if rebar_on { OK } else { MUTED }),
-        (&pcie_lbl, ACCENT),
-        (&pstate_lbl, VIOLET),
+        (&td.thr_lbl, td.thr_col),
+        (&td.rebar_lbl, if td.rebar_on { OK } else { MUTED }),
+        (&td.pcie_lbl, ACCENT),
+        (&td.pstate_lbl, VIOLET),
     ] {
         let bw = (crate::ui::gfx::measure_raw(lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
         if rx - bw < ix + 180.0 {
@@ -1500,30 +1610,8 @@ fn draw_telemetry_strip(ui: &Ui, r: Rect, telem: Option<&NvmlDiag>) {
         rx -= 6.0;
     }
 
-    let title = if d.name.is_empty() {
-        "GPU NVIDIA".to_string()
-    } else if d.driver.is_empty() {
-        d.name.clone()
-    } else {
-        format!("{} · Driver {}", d.name, d.driver)
-    };
-    ui.c.text_fit_raw(rect(ix, r.y + 7.0, (rx - ix - 8.0).max(80.0), 20.0), &title, 13.5, TEXT, Align::Left, Weight::Semibold);
-
-    let power_str = if d.power_limit > 0.0 {
-        format!("{:.0}/{:.0} W", d.watts, d.power_limit)
-    } else {
-        format!("{:.0} W", d.watts)
-    };
-    let vram_str = if d.vram_total > 0 {
-        format!("VRAM {} / {}", fmt_bytes_short(d.vram_used), fmt_bytes_short(d.vram_total))
-    } else {
-        "VRAM —".to_string()
-    };
-    let metrics = format!(
-        "Uso {:.0}%  ·  {}°C  ·  GPU {} MHz  ·  Memória {} MHz  ·  Energia {}  ·  {}",
-        d.util, d.temp, d.mhz, d.mem_mhz, power_str, vram_str
-    );
-    ui.c.text_fit_raw(rect(ix, r.y + 30.0, iw, 18.0), &metrics, 12.0, TEXT2, Align::Left, Weight::Regular);
+    ui.c.text_fit_raw(rect(ix, r.y + 7.0, (rx - ix - 8.0).max(80.0), 20.0), &td.title, 13.5, TEXT, Align::Left, Weight::Semibold);
+    ui.c.text_fit_raw(rect(ix, r.y + 30.0, iw, 18.0), &td.metrics, 12.0, TEXT2, Align::Left, Weight::Regular);
 }
 
 fn draw_shader_cache_tab(ui: &mut Ui, card: Rect, caches: Option<&[CacheSummary]>, q: &str, hwnd: isize) {
@@ -1540,9 +1628,9 @@ fn draw_shader_cache_tab(ui: &mut Ui, card: Rect, caches: Option<&[CacheSummary]
     let head_w = (refresh_r.x - inner.x - 12.0).max(120.0);
 
     let head_txt = if caches.is_none() || busy {
-        "Verificando pastas de cache de shaders…".to_string()
+        crate::i18n::tr("Verificando pastas de cache de shaders…").into_owned()
     } else {
-        format!("Total em caches: {} ({total_files} arquivos) · Arquivos em uso são pulados com segurança", fmt_bytes_short(total_bytes))
+        crate::i18n::tr(&format!("Total em caches: {} ({total_files} arquivos) · Arquivos em uso são pulados com segurança", fmt_bytes_short(total_bytes))).into_owned()
     };
     ui.c.text_fit_raw(rect(inner.x, inner.y + 6.0, head_w, 20.0), &head_txt, 13.0, TEXT2, Align::Left, Weight::Semibold);
 
@@ -1550,6 +1638,13 @@ fn draw_shader_cache_tab(ui: &mut Ui, card: Rect, caches: Option<&[CacheSummary]
         spawn_cache_scan(hwnd);
     }
     if ui.button_tone("nv-sc-clean-all", clean_all_r, "Limpar tudo", WARN, !busy && (total_bytes > 0 || total_files > 0)) {
+        ui.ask(
+            "nv-sc-clean-all-ask",
+            "Limpar todos os caches de shaders?",
+            "Remove NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache e Steam Shader Cache. Arquivos em uso são pulados com segurança.",
+        );
+    }
+    if ui.answered("nv-sc-clean-all-ask") && !busy {
         spawn_cache_clean(None, hwnd);
     }
 
@@ -1578,14 +1673,15 @@ fn draw_shader_cache_tab(ui: &mut Ui, card: Rect, caches: Option<&[CacheSummary]
             }
             let btn_w = 104.0;
             let btn_r = rect(row.right() - 12.0 - btn_w, row.y + (row.h - 32.0) / 2.0, btn_w, 32.0);
-            let sz_lbl = format!("{} ({} arq.)", fmt_bytes_short(entry.stats.bytes), entry.stats.files);
+            let sz_lbl = crate::i18n::tr(&format!("{} ({} arq.)", fmt_bytes_short(entry.stats.bytes), entry.stats.files)).into_owned();
             let sz_w = (crate::ui::gfx::measure_raw(&sz_lbl, 11.5, Weight::Semibold) + 18.0).max(40.0);
             let sz_x = btn_r.x - 10.0 - sz_w;
             ui.badge_raw(sz_x, row.y + (row.h - 20.0) / 2.0, 20.0, &sz_lbl, if entry.stats.bytes > 0 { ACCENT } else { MUTED });
 
             let tw = (sz_x - row.x - 24.0).max(100.0);
             ui.c.text_fit_raw(rect(row.x + 14.0, row.y + 8.0, tw, 20.0), entry.label, 13.5, TEXT, Align::Left, Weight::Semibold);
-            ui.c.text_fit_raw(rect(row.x + 14.0, row.y + 30.0, tw, 18.0), &entry.path_hint, 11.5, MUTED, Align::Left, Weight::Regular);
+            let hint_tr = crate::i18n::tr(&entry.path_hint);
+            ui.c.text_fit_raw(rect(row.x + 14.0, row.y + 30.0, tw, 18.0), &hint_tr, 11.5, MUTED, Align::Left, Weight::Regular);
 
             let can_clean = !busy && (entry.stats.bytes > 0 || entry.stats.files > 0);
             if ui.button_ex(&format!("nv-sc-clean-{:?}", entry.kind), btn_r, "Limpar", false, can_clean) {
@@ -1606,11 +1702,15 @@ fn backups_sheet(ui: &mut Ui, st: &mut State, hwnd: isize) {
     ui.c.text_fit(rect(ix, b.y + 42.0, iw - 40.0, 18.0), "O Prisma valida o .nvdrs e guarda uma cópia de segurança antes de restaurar.", 12.0, MUTED, Align::Left, Weight::Regular);
     let mut close = ui.button("nv-bk-x", rect(b.right() - 20.0 - 30.0, b.y + 16.0, 30.0, 30.0), "✕", false);
 
-    let sel_path = st.restore_pick.and_then(|i| st.backups.get(i)).cloned();
+    let sel_path = st
+        .restore_pick
+        .as_ref()
+        .and_then(|pick| st.backups.iter().find(|p| *p == pick))
+        .cloned();
     let warn_body = sel_path.as_ref().map(|p| {
         format!(
             "Os perfis do driver voltam como estavam em {}. Um backup de segurança do estado atual será salvo antes.",
-            backup_name(p)
+            crate::i18n::tr(&backup_name(p))
         )
     });
     let warn_h = warn_body.as_deref().map_or(0.0, |body| Ui::banner_h(iw, "Voltar a esta cópia?", body));
@@ -1624,7 +1724,7 @@ fn backups_sheet(ui: &mut Ui, st: &mut State, hwnd: isize) {
     } else {
         for (i, p) in st.backups.iter().enumerate() {
             let row = rect(list_r.x, list_r.y + i as f32 * ITEM_H, list_r.w, ITEM_H - 6.0);
-            let active = st.restore_pick == Some(i);
+            let active = st.restore_pick.as_deref() == Some(p.as_path());
             if active {
                 ui.card_on(row);
             } else if ui.is_hover(row) {
@@ -1638,11 +1738,13 @@ fn backups_sheet(ui: &mut Ui, st: &mut State, hwnd: isize) {
             let tag_w = (crate::ui::gfx::measure(tag, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
             ui.badge(row.right() - 10.0 - tag_w, row.y + (row.h - 20.0) / 2.0, 20.0, tag, if active { ACCENT } else { MUTED });
             let tw = (row.w - tag_w - 30.0).max(80.0);
-            ui.c.text_fit_raw(rect(row.x + 12.0, row.y + 7.0, tw, 20.0), &backup_name(p), 13.5, TEXT, Align::Left, Weight::Semibold);
+            let bk_name = backup_name(p);
+            let bk_title = crate::i18n::tr(&bk_name);
+            ui.c.text_fit_raw(rect(row.x + 12.0, row.y + 7.0, tw, 20.0), &bk_title, 13.5, TEXT, Align::Left, Weight::Semibold);
             let fname = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             ui.c.text_fit_raw(rect(row.x + 12.0, row.y + 28.0, tw, 16.0), &fname, 11.5, MUTED, Align::Left, Weight::Regular);
             if ui.hit(&format!("nv-bk-pick-{i}"), row) {
-                st.restore_pick = Some(i);
+                st.restore_pick = Some(p.clone());
             }
         }
     }
@@ -1753,9 +1855,9 @@ mod tests {
         assert!(snap_value(&snap_opt, 0x0005_F543).unwrap().mine);
         assert_eq!(snap_value(&snap_opt, 0x1057_EB71).unwrap().now, 1);
 
-        // Reverter volta ao estado original exato
+        // Reverter volta ao estado original exato (sem predefined volta a None para não piscar valor antigo)
         optimistic_apply(&mut snap_opt, &undo);
-        assert!(!snap_value(&snap_opt, 0x0005_F543).unwrap().mine);
+        assert!(snap_value(&snap_opt, 0x0005_F543).is_none());
         assert_eq!(snap_value(&snap_opt, 0x1057_EB71).unwrap().now, 5);
         assert!(snap_value(&snap_opt, 0x1057_EB71).unwrap().mine);
 

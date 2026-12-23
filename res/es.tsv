@@ -6296,3 +6296,158 @@ Repositório WMI estava inconsistente e foi reparado com sucesso (/salvagereposi
 Repositório WMI inconsistente e o reparo automático falhou. Confira a saída acima.	Repositorio WMI incoherente y la reparación automática falló. Revisa la salida de arriba.
 Não foi possível verificar o repositório WMI. Confira a permissão de Administrador e o serviço winmgmt.	No se pudo verificar el repositorio WMI. Revisa los permisos de Administrador y el servicio winmgmt.
 Verificação WMI terminou sem confirmação clara. Confira a saída acima.	La verificación WMI terminó sin confirmación clara. Revisa la salida de arriba.
+Só alterados / mais novos	Solo modificados / más nuevos
+Só mais novos	Solo más nuevos
+Pular só na nuvem (OneDrive)	Omitir solo en la nube (OneDrive)
+Evita baixar placeholders desidratados	Evita descargar marcadores sin contenido local
+Exportar manifesto .sha256	Exportar manifiesto .sha256
+Grava prisma-checksums.sha256 no destino	Guarda prisma-checksums.sha256 en el destino
+Grava prisma-checksums.sha256 ao finalizar a conferência	Guarda prisma-checksums.sha256 al finalizar la verificación
+Analisando arquivos no destino sem copiar nem baixar arquivos da nuvem…	Analizando archivos en el destino sin copiar ni descargar archivos de la nube…
+Simulando lista…	Simulando lista…
+{} arquivos ({}) a copiar	{} archivos ({}) por copiar
+{} já atualizados (pulados)	{} ya actualizados (omitidos)
+{} já atualizados ({}, pulados)	{} ya actualizados ({}, omitidos)
+{} só na nuvem (pulados)	{} solo en la nube (omitidos)
+{} origens ausentes	{} orígenes ausentes
+{} erros de leitura	{} errores de lectura
+Resultado da simulação (sem alterar o disco)	Resultado de la simulación (sin modificar el disco)
+Testar lista	Probar lista
+{} já atualizados pulados	{} ya actualizados omitidos
+{} só na nuvem pulados	{} solo en la nube omitidos
+Limite de velocidade	Límite de velocidad
+Em uso por {} (PID {})	En uso por {} (PID {})
+Link simbólico, não copiado	Enlace simbólico, no copiado
+Arquivo não encontrado	Archivo no encontrado
+Arquivo apenas na nuvem	Archivo solo en la nube
+Não foi possível abrir o arquivo	No se pudo abrir el archivo
+Erro ao iniciar SHA-256	Error al iniciar SHA-256
+Erro ao ler o arquivo	Error al leer el archivo
+Erro ao calcular SHA-256	Error al calcular SHA-256
+Erro ao finalizar SHA-256	Error al finalizar SHA-256
+SHA-256 copiado	SHA-256 copiado
+Arquivo copiado (cole com Ctrl+V)	Archivo copiado (pega con Ctrl+V)
+Não foi possível copiar o arquivo	No se pudo copiar el archivo
+Calculando SHA-256…	Calculando SHA-256…
+Não deu para abrir a exclusão do Prisma	No se pudo abrir el borrado de Prisma
+Resultado copiado	Resultado copiado
+Copiar arquivo	Copiar archivo
+Abrir terminal aqui	Abrir terminal aquí
+Calcular SHA-256	Calcular SHA-256
+Copiar com o Prisma	Copiar con Prisma
+Apagar com o Prisma	Borrar con Prisma
+Digite parte do nome ou cálculo. Dicas: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib · > comando	Escribe parte del nombre o cálculo. Consejos: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib · > comando
+Digite parte do nome ou cálculo. Dicas: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib	Escribe parte del nombre o cálculo. Consejos: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib
+Fechar detalhes	Cerrar detalles
+Calcula o hash SHA-256 deste arquivo sob demanda	Calcula el hash SHA-256 de este archivo bajo demanda
+Abre o terminal nesta pasta	Abre la terminal en esta carpeta
+Copia o arquivo para colar com Ctrl+V no Explorer (Ctrl+Shift+C)	Copia el archivo para pegar con Ctrl+V en el Explorador (Ctrl+Shift+C)
+Copiar hash	Copiar hash
+Mostra caminho, tamanho em bytes, data e SHA-256 do item selecionado	Muestra ruta, tamaño en bytes, fecha y SHA-256 del elemento seleccionado
+Nome do arquivo, filtro ou cálculo	Nombre de archivo, filtro o cálculo
+Filtra por extensão, ex.: ext:pdf|docx	Filtra por extensión, p. ej. ext:pdf|docx
+Filtra por categoria: video, imagem, audio, doc, codigo, compactado, exe	Filtra por categoría: video, imagem, audio, doc, codigo, compactado, exe
+Encontra arquivos vazios (0 bytes)	Encuentra archivos vacíos (0 bytes)
+Agrupa arquivos com mesmo nome e tamanho	Agrupa archivos con el mismo nombre y tamaño
+Pesquisar arquivos, pastas ou cálculos	Buscar archivos, carpetas o cálculos
+> comando · tipo:video · ext:pdf|docx · size:>100mb · 16 gb in mib	> comando · tipo:video · ext:pdf|docx · size:>100mb · 16 gb in mib
+tipo:video · ext:pdf|docx · size:>100mb · dm:7d · vazio: · 16 gb in mib	tipo:video · ext:pdf|docx · size:>100mb · dm:7d · vazio: · 16 gb in mib
+Enter ou clique copia o resultado	Enter o clic copia el resultado
+Enter abre · Ctrl+Shift+C copia arquivo · Ctrl+Enter mostra na pasta · Ctrl+C caminho	Enter abre · Ctrl+Shift+C copia archivo · Ctrl+Enter muestra en carpeta · Ctrl+C ruta
+Cópia de segurança .nvdrs criada	Copia de seguridad .nvdrs creada
+Perfis do driver restaurados (cópia de segurança salva)	Perfiles del controlador restaurados (copia de seguridad guardada)
+Cache de shaders já estava vazio	La caché de shaders ya estaba vacía
+Limpeza concluída: {} liberados ({} arquivos; {} em uso mantidos)	Limpieza completada: {} liberados ({} archivos; {} en uso conservados)
+Limpeza concluída: {} liberados ({} arquivos removidos)	Limpieza completada: {} liberados ({} archivos eliminados)
+Perfis NVIDIA (.json)	Perfiles NVIDIA (.json)
+Perfil exportado para {}	Perfil exportado a {}
+Não foi possível gravar o arquivo .json.	No se pudo escribir el archivo .json.
+Não foi possível ler o arquivo .json.	No se pudo leer el archivo .json.
+Arquivo .json muito grande para um perfil NVIDIA.	El archivo .json es demasiado grande para un perfil NVIDIA.
+Arquivo .json não encontrado.	Archivo .json no encontrado.
+ ({} globais e {} de driver mais novo ignorados)	 ({} globales y {} de controlador más reciente omitidos)
+Perfil importado ({} ajustes)	Perfil importado ({} ajustes)
+Perfil '{}' importado ({} ajustes)	Perfil '{}' importado ({} ajustes)
+Perfil importado ({} ajustes) ({} globais e {} de driver mais novo ignorados)	Perfil importado ({} ajustes) ({} globales y {} de controlador más reciente omitidos)
+Perfil '{}' importado ({} ajustes) ({} globais e {} de driver mais novo ignorados)	Perfil '{}' importado ({} ajustes) ({} globales y {} de controlador más reciente omitidos)
+O driver não aceitou o perfil importado	El controlador rechazó el perfil importado
+Perfil Nativo NVIDIA	Perfil nativo NVIDIA
+Perfil Prisma	Perfil Prisma
+Lendo perfil no driver NVIDIA…	Leyendo perfil en el controlador NVIDIA…
+Perfil: {}	Perfil: {}
+Executáveis vinculados: {}	Ejecutables vinculados: {}
+Exportar .json	Exportar .json
+Este perfil está no padrão do driver (nenhum ajuste personalizado para exportar).	Este perfil usa los valores predeterminados del controlador (no hay ajustes personalizados para exportar).
+Importar .json	Importar .json
+Presets:	Preajustes:
+Desfazer preset	Deshacer preajuste
+Preset '{}' revertido ao estado anterior	Preajuste '{}' revertido al estado anterior
+Não foi possível reverter o preset	No se pudo revertir el preajuste
+Este preset não possui opções compatíveis com este perfil/driver.	Este preajuste no tiene opciones compatibles con este perfil o controlador.
+Preset '{}' aplicado em {} (backup salvo)	Preajuste '{}' aplicado en {} (copia de seguridad guardada)
+O driver não aceitou o preset	El controlador rechazó el preajuste
+Não foi possível ler o perfil no driver NVIDIA. Tentando novamente…	No se pudo leer el perfil en el controlador NVIDIA. Reintentando…
+Lendo ajustes do driver NVIDIA em segundo plano…	Leyendo ajustes del controlador NVIDIA en segundo plano…
+Telemetria ao vivo da GPU (NVML)	Telemetría en vivo de la GPU (NVML)
+Coletando P-State, link PCIe, Resizable BAR, temperatura e clocks…	Recopilando P-State, enlace PCIe, Resizable BAR, temperatura y frecuencias…
+GPU NVIDIA	GPU NVIDIA
+{} · Driver {}	{} · Controlador {}
+Uso {}%  ·  {}°C  ·  GPU {} MHz  ·  Memória {} MHz  ·  Energia {}  ·  {}	Uso {}%  ·  {}°C  ·  GPU {} MHz  ·  Memoria {} MHz  ·  Energía {}  ·  {}
+Verificando pastas de cache de shaders…	Analizando carpetas de caché de shaders…
+Total em caches: {} ({} arquivos) · Arquivos em uso são pulados com segurança	Total en cachés: {} ({} archivos) · Los archivos en uso se omiten con seguridad
+Varrendo NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache e Steam…	Analizando NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache y Steam…
+Nenhum cache de shader corresponde ao filtro.	Ninguna caché de shaders coincide con el filtro.
+{} ({} arq.)	{} ({} arch.)
+O Prisma valida o .nvdrs e guarda uma cópia de segurança antes de restaurar.	Prisma valida el archivo .nvdrs y guarda una copia de seguridad antes de restaurar.
+Os perfis do driver voltam como estavam em {}. Um backup de segurança do estado atual será salvo antes.	Los perfiles del controlador volverán al estado de {}. Antes se guardará una copia de seguridad del estado actual.
+Ainda não há cópias .nvdrs. Clique em "Criar backup agora" para salvar o estado atual.	Aún no hay copias .nvdrs. Haz clic en "Crear copia ahora" para guardar el estado actual.
+Criar backup agora	Crear copia ahora
+{} (pré-restauração)	{} (prerrestauración)
+Não foi possível criar a pasta de backups NVIDIA.	No se pudo crear la carpeta de copias de seguridad NVIDIA.
+O driver NVIDIA não conseguiu exportar a cópia .nvdrs.	El controlador NVIDIA no pudo exportar la copia .nvdrs.
+Driver NVIDIA indisponível para gerar backup.	Controlador NVIDIA no disponible para crear copia de seguridad.
+Arquivo de backup .nvdrs não encontrado.	Archivo de copia .nvdrs no encontrado.
+O caminho do backup .nvdrs não é um arquivo regular válido.	La ruta de la copia .nvdrs no es un archivo regular válido.
+Arquivo de backup .nvdrs vazio ou truncado.	Archivo de copia .nvdrs vacío o truncado.
+Arquivo de backup .nvdrs excede o tamanho máximo esperado.	El archivo de copia .nvdrs supera el tamaño máximo esperado.
+Não foi possível abrir o backup .nvdrs (verifique permissões de leitura).	No se pudo abrir la copia .nvdrs (verifica los permisos de lectura).
+Falha ao ler o cabeçalho do arquivo de backup .nvdrs.	Error al leer la cabecera del archivo de copia .nvdrs.
+Arquivo de backup .nvdrs corrompido (cabeçalho zerado).	Archivo de copia .nvdrs dañado (cabecera en ceros).
+Não foi possível salvar o snapshot pré-restauração: {}	No se pudo guardar la instantánea previa a la restauración: {}
+Driver NVIDIA indisponível para restaurar o backup.	Controlador NVIDIA no disponible para restaurar la copia de seguridad.
+O driver NVIDIA não conseguiu aplicar a restauração do arquivo .nvdrs.	El controlador NVIDIA no pudo aplicar la restauración del archivo .nvdrs.
+O driver NVIDIA recusou o arquivo .nvdrs (formato inválido ou corrompido).	El controlador NVIDIA rechazó el archivo .nvdrs (formato no válido o dañado).
+Sem limitação	Sin limitación
+Limite térmico (HW)	Límite térmico (HW)
+Limite térmico	Límite térmico
+Freio de energia	Freno de energía
+Redução de hardware	Reducción de hardware
+Sync Boost	Sync Boost
+Clock de tela	Reloj de pantalla
+Limitada (0x{})	Limitada (0x{})
+Gen{} x{} (máx. Gen{} x{})	Gen{} x{} (máx. Gen{} x{})
+Gen{} x{} (máx.)	Gen{} x{} (máx.)
+BAR1 indisponível	BAR1 no disponible
+ReBAR ativo ({} / {})	ReBAR activo ({} / {})
+ReBAR desligado ({} / {})	ReBAR desactivado ({} / {})
+Competitivo	Competitivo
+Competitivo / Menor Latência	Competitivo / Menor latencia
+Baixa latência Ultra, 1 quadro preparado, desempenho máximo, taxa mais alta e G-SYNC em tela cheia (cache 10 GB no global). Gera backup automático antes de aplicar.	Baja latencia Ultra, 1 fotograma prerrenderizado, rendimiento máximo, mayor frecuencia y G-SYNC en pantalla completa (caché de 10 GB en global). Crea copia automática antes de aplicar.
+DLSS 4 Transformer / Nitidez Máxima	DLSS 4 Transformer / Nitidez máxima
+Ativa os modelos mais novos (DLSS Preset K Transformer, Ray Reconstruction D e FG mais novo) + Anisotrópico 16x e filtragem Alta qualidade. Gera backup automático antes de aplicar.	Activa los modelos más recientes (DLSS Preset K Transformer, Ray Reconstruction D y FG más nuevo) + Anisotrópico 16x y filtrado Alta calidad. Crea copia automática antes de aplicar.
+OLED / G-SYNC Anti-Cintilação	OLED / G-SYNC antiparpadeo
+G-SYNC só em tela cheia, VSync ligado no driver para segurar o teto VRR sem cortes e baixa latência Ligado para ritmo estável. Gera backup automático antes de aplicar.	G-SYNC solo en pantalla completa, VSync activado en el controlador para mantener el techo VRR sin cortes y baja latencia Activada para un ritmo estable. Crea copia automática antes de aplicar.
+Silencioso / Eficiência	Silencioso / Eficiencia
+Energia em Desempenho ideal, limite de 30 FPS em segundo plano e fila de latência padrão para menor ruído e consumo. Gera backup automático antes de aplicar.	Energía en Rendimiento óptimo, límite de 30 FPS en segundo plano y cola de latencia predeterminada para menor ruido y consumo. Crea copia automática antes de aplicar.
+Não foi possível gerar o JSON do perfil.	No se pudo generar el JSON del perfil.
+Arquivo .json inválido ou corrompido.	Archivo .json no válido o dañado.
+Versão de perfil .json não suportada (v{}).	Versión de perfil .json no compatible (v{}).
+O arquivo .json excede o limite máximo de ajustes.	El archivo .json supera el límite máximo de ajustes.
+Nome de executável inválido no .json: {}	Nombre de ejecutable no válido en .json: {}
+Ajuste duplicado no arquivo .json (0x{}).	Ajuste duplicado en el archivo .json (0x{}).
+Ajuste desconhecido (0x{}) recusado por segurança.	Ajuste desconocido (0x{}) rechazado por seguridad.
+Valor inválido (0x{}) para {}.	Valor no válido (0x{}) para {}.
+Nenhum ajuste aplicável ao perfil selecionado foi encontrado no .json.	No se encontró ningún ajuste aplicable al perfil seleccionado en el .json.
+{} bibliotecas Steam	{} bibliotecas de Steam
+Limpar todos os caches de shaders?	¿Limpiar todas las cachés de shaders?
+Remove NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache e Steam Shader Cache. Arquivos em uso são pulados com segurança.	Elimina NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache y Steam Shader Cache. Los archivos en uso se omiten con seguridad.

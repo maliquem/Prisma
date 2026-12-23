@@ -971,14 +971,7 @@ fn start_sha256(st: &mut Find, path: String, notify: isize, tag: usize, auto_cop
             Ok(hex)
         })();
         if !cancel.load(Ordering::Relaxed) {
-            let mut copied = false;
-            if auto_copy {
-                if let Ok(hex) = &res {
-                    let owner = windows::Win32::Foundation::HWND(notify as *mut std::ffi::c_void);
-                    copied = crate::capture::copy_text(owner, hex);
-                }
-            }
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((res, copied));
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((res, false));
             if notify != 0 {
                 unsafe {
                     use windows::Win32::Foundation::*;
@@ -992,7 +985,7 @@ fn start_sha256(st: &mut Find, path: String, notify: isize, tag: usize, auto_cop
 }
 
 /// Coleta resultado concluído do SHA-256 no fio da UI e garante cópia/toast quando pedido pelo menu.
-fn poll_sha256(app: &mut App, pop: bool) {
+pub fn poll_sha256(app: &mut App, pop: bool) {
     let mut to_copy: Option<String> = None;
     let mut already_copied = false;
     let mut err_msg: Option<String> = None;

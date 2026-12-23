@@ -57,7 +57,7 @@ fn version(size: usize, v: u32) -> u32 {
 }
 
 fn wide_name(s: &str) -> Vec<u16> {
-    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let mut w: Vec<u16> = s.encode_utf16().take(2047).collect();
     w.resize(2048, 0);
     w
 }
@@ -119,11 +119,23 @@ unsafe fn api(query: Query) -> Option<Api> {
             }
         }};
     }
+    struct UnloadGuard(Option<unsafe extern "C" fn() -> i32>);
+    impl Drop for UnloadGuard {
+        fn drop(&mut self) {
+            if let Some(u) = self.0 {
+                unsafe {
+                    let _ = u();
+                }
+            }
+        }
+    }
     let init: unsafe extern "C" fn() -> i32 = f!(0x0150_e828);
+    let unload: Option<unsafe extern "C" fn() -> i32> = opt_f!(0xd22b_dd7e);
     if init() != 0 {
         return None;
     }
-    Some(Api {
+    let guard = UnloadGuard(unload);
+    let out = Api {
         create: f!(0x0694_d52e),
         destroy: f!(0xdad9_cff8),
         load: f!(0x375d_bd6b),
@@ -145,7 +157,9 @@ unsafe fn api(query: Query) -> Option<Api> {
         enum_apps: opt_f!(0x7fa2_173a),
         disp_by_name: opt_f!(0xae45_7190),
         disp_vrr_info: opt_f!(0xdf8f_da57),
-    })
+    };
+    std::mem::forget(guard);
+    Some(out)
 }
 
 struct CachedApi {
@@ -188,6 +202,16 @@ fn with_session<T>(work: impl FnOnce(&Api, H) -> Option<T>) -> Option<T> {
     with_session_from(None, work)
 }
 
+struct SessionGuard<'a>(&'a Api, H);
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.0.destroy)(self.1);
+        }
+    }
+}
+
 /// Igual, mas com o banco lido de um arquivo em vez do que o driver usa.
 fn with_session_from<T>(file: Option<&Path>, work: impl FnOnce(&Api, H) -> Option<T>) -> Option<T> {
     with_api(|a| unsafe {
@@ -195,13 +219,12 @@ fn with_session_from<T>(file: Option<&Path>, work: impl FnOnce(&Api, H) -> Optio
         if (a.create)(&mut session) != 0 {
             return None;
         }
+        let guard = SessionGuard(a, session);
         let loaded = match file {
-            Some(f) => (a.load_file)(session, wide_name(&f.to_string_lossy()).as_ptr()),
-            None => (a.load)(session),
+            Some(f) => (a.load_file)(guard.1, wide_name(&f.to_string_lossy()).as_ptr()),
+            None => (a.load)(guard.1),
         };
-        let out = if loaded == 0 { work(a, session) } else { None };
-        (a.destroy)(session);
-        out
+        if loaded == 0 { work(a, guard.1) } else { None }
     })
 }
 
@@ -504,13 +527,27 @@ fn unique_backup_path(dir: &Path, stamp: &str, suffix: Option<&str>) -> PathBuf 
 unsafe fn save_backup_file(a: &Api, s: H, suffix: Option<&str>, protect: Option<&Path>) -> std::result::Result<PathBuf, String> {
     let dir = backup_dir();
     std::fs::create_dir_all(&dir).map_err(|_| "Não foi possível criar a pasta de backups NVIDIA.".to_string())?;
+    if dir.ancestors().any(super::is_link) {
+        return Err("Não foi possível criar a pasta de backups NVIDIA.".to_string());
+    }
     let stamp = crate::sys::tools::now_stamp().replace([':', ' '], "-");
     let file = unique_backup_path(&dir, &stamp, suffix);
-    if (a.save_file)(s, wide_name(&file.to_string_lossy()).as_ptr()) != 0 {
+    let tmp = file.with_extension("nvdrs.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    if (a.save_file)(s, wide_name(&tmp.to_string_lossy()).as_ptr()) != 0 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("O driver NVIDIA não conseguiu exportar a cópia .nvdrs.".to_string());
+    }
+    if let Err(e) = validate_nvdrs_file(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if std::fs::rename(&tmp, &file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return Err("O driver NVIDIA não conseguiu exportar a cópia .nvdrs.".to_string());
     }
     for old in backups().into_iter().skip(BACKUPS_KEPT) {
-        if protect.is_some_and(|p| p == old) {
+        if protect.is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&old.to_string_lossy())) {
             continue;
         }
         let _ = std::fs::remove_file(old);
@@ -628,25 +665,43 @@ pub fn create(exe: &str, copy: &[u32]) -> bool {
 }
 
 /// Volta o banco inteiro a uma cópia guardada após validar o arquivo e salvar um snapshot de segurança pré-restauração.
+/// Executa validação no NVAPI, backup pré-restauração e gravação atomicamente sob um único `NVAPI_LOCK`.
 pub fn restore_checked(file: &Path) -> std::result::Result<(), String> {
     validate_nvdrs_file(file)?;
-    let safety = with_session(|a, s| unsafe { Some(save_backup_file(a, s, Some("-pre-restore"), Some(file))) });
-    match safety {
-        Some(Ok(_)) => {
-            BACKED_UP.store(true, Ordering::Relaxed);
+    with_api(|a| unsafe {
+        // 1. Carrega e valida o arquivo de restauração primeiro (evita criar `-pre-restore` órfão se o NVAPI recusar).
+        let mut restore_s: H = std::ptr::null_mut();
+        if (a.create)(&mut restore_s) != 0 {
+            return Some(Err("Driver NVIDIA indisponível para restaurar o backup.".to_string()));
         }
-        Some(Err(e)) => {
-            return Err(format!("Não foi possível salvar o snapshot pré-restauração: {e}"));
+        let restore_guard = SessionGuard(a, restore_s);
+        if (a.load_file)(restore_guard.1, wide_name(&file.to_string_lossy()).as_ptr()) != 0 {
+            return Some(Err("O driver NVIDIA recusou o arquivo .nvdrs (formato inválido ou corrompido).".to_string()));
         }
-        None => {
-            return Err("Driver NVIDIA indisponível para restaurar o backup.".to_string());
+
+        // 2. Com a restauração já validada em memória, salva o snapshot do estado atual antes de sobrescrever.
+        let mut cur_s: H = std::ptr::null_mut();
+        if (a.create)(&mut cur_s) != 0 {
+            return Some(Err("Driver NVIDIA indisponível para restaurar o backup.".to_string()));
         }
-    }
-    match with_session_from(Some(file), |a, s| unsafe { Some((a.save)(s) == 0) }) {
-        Some(true) => Ok(()),
-        Some(false) => Err("O driver NVIDIA não conseguiu aplicar a restauração do arquivo .nvdrs.".to_string()),
-        None => Err("O driver NVIDIA recusou o arquivo .nvdrs (formato inválido ou corrompido).".to_string()),
-    }
+        let cur_guard = SessionGuard(a, cur_s);
+        if (a.load)(cur_guard.1) != 0 {
+            return Some(Err("Driver NVIDIA indisponível para restaurar o backup.".to_string()));
+        }
+        if let Err(e) = save_backup_file(a, cur_guard.1, Some("-pre-restore"), Some(file)) {
+            return Some(Err(format!("Não foi possível salvar o snapshot pré-restauração: {e}")));
+        }
+        BACKED_UP.store(true, Ordering::Relaxed);
+        drop(cur_guard);
+
+        // 3. Aplica o banco restaurado no driver.
+        if (a.save)(restore_guard.1) == 0 {
+            Some(Ok(()))
+        } else {
+            Some(Err("O driver NVIDIA não conseguiu aplicar a restauração do arquivo .nvdrs.".to_string()))
+        }
+    })
+    .unwrap_or_else(|| Err("Driver NVIDIA indisponível para restaurar o backup.".to_string()))
 }
 
 /// Volta o banco inteiro a uma cópia guardada.
@@ -888,5 +943,18 @@ mod tests {
         assert_eq!(validate_nvdrs_file(&valid).unwrap(), 256);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wide_name_always_nul_terminates_even_when_truncated() {
+        let long = "a".repeat(3000);
+        let w = wide_name(&long);
+        assert_eq!(w.len(), 2048);
+        assert_eq!(w[2047], 0);
+        assert_eq!(w[2046], b'a' as u16);
+
+        let short = wide_name("game.exe");
+        assert_eq!(short.len(), 2048);
+        assert_eq!(short[8], 0);
     }
 }

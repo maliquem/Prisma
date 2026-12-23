@@ -2,15 +2,20 @@
 //! e leitura/validação de `vrrFrameSplitBehavior` na chave de classe do driver NVIDIA.
 //! Zero injeção; nunca segue junções/reparse points.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-    WIN32_FIND_DATAW,
+    CreateFileW, FileDispositionInfo, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetFileInformationByHandle, RemoveDirectoryW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE,
+    FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 
 use super::reg::{self, Hive};
@@ -274,13 +279,56 @@ pub fn scan_all_caches(max_entries_per_cache: usize, budget: Duration) -> Vec<Ca
         .collect()
 }
 
+/// Abre um arquivo regular de forma estritamente exclusiva (`share_mode = 0`), sem seguir reparse points.
+/// Falha se qualquer processo (jogo, navegador, DWM) mantiver um handle aberto — inclusive com `FILE_SHARE_DELETE`.
+fn open_exclusive_for_delete(path: &Path) -> Option<OwnedHandle> {
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    let lp = HSTRING::from(super::mft::long_path_str(path));
+    let h = unsafe {
+        CreateFileW(
+            &lp,
+            DELETE_ACCESS | FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_MODE(0),
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .ok()?;
+    let owned = unsafe { OwnedHandle::from_raw_handle(h.0) };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(HANDLE(owned.as_raw_handle()), &mut info) }.is_err() {
+        return None;
+    }
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0)) != 0 {
+        return None;
+    }
+    Some(owned)
+}
+
+fn mark_handle_deleted(h: &OwnedHandle) -> bool {
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(h.as_raw_handle()),
+            FileDispositionInfo,
+            &disp as *const _ as *const c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .is_ok()
+}
+
 /// Remove o conteúdo de uma pasta de cache sem seguir reparse points e ignorando arquivos travados.
 pub fn clean_dir_safe(root: &Path) -> CleanOutcome {
     let mut out = CleanOutcome::default();
+    let normal_depth = root.components().filter(|c| matches!(c, Component::Normal(_))).count();
     if !root.is_dir()
-        || super::is_link(root)
         || !root.is_absolute()
+        || normal_depth < 2
         || root.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || root.ancestors().any(super::is_link)
     {
         return out;
     }
@@ -289,7 +337,7 @@ pub fn clean_dir_safe(root: &Path) -> CleanOutcome {
 }
 
 fn clean_dir_inner(dir: &Path, depth: u8, out: &mut CleanOutcome) {
-    if depth >= MAX_SCAN_DEPTH {
+    if depth >= MAX_SCAN_DEPTH || super::is_link(dir) {
         return;
     }
     let pat = dir_search_pattern(dir);
@@ -329,17 +377,70 @@ fn clean_dir_inner(dir: &Path, depth: u8, out: &mut CleanOutcome) {
             }
         }
     }
-    for (file, sz) in files {
-        if std::fs::remove_file(&file).is_ok() {
-            out.freed_bytes = out.freed_bytes.saturating_add(sz);
-            out.removed_files = out.removed_files.saturating_add(1);
+    // Em NVIDIA DXCache/GLCache, `.bin` e `.toc` com o mesmo stem formam um par indivisível:
+    // só remove se ambos abrirem com acesso exclusivo, evitando corromper entradas de processos ativos.
+    let mut paired: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, (file, _)) in files.iter().enumerate() {
+        let is_pair_ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("bin") || e.eq_ignore_ascii_case("toc"));
+        if is_pair_ext {
+            if let Some(stem) = file.file_stem().and_then(|s| s.to_str()) {
+                paired.entry(stem.to_ascii_lowercase()).or_default().push(idx);
+            }
+        }
+    }
+    let mut handled = vec![false; files.len()];
+    for indices in paired.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        for &idx in indices {
+            handled[idx] = true;
+        }
+        let mut opens = Vec::with_capacity(indices.len());
+        let mut all_ok = true;
+        for &idx in indices {
+            if let Some(oh) = open_exclusive_for_delete(&files[idx].0) {
+                opens.push((idx, oh));
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            for (idx, oh) in opens {
+                if mark_handle_deleted(&oh) {
+                    out.freed_bytes = out.freed_bytes.saturating_add(files[idx].1);
+                    out.removed_files = out.removed_files.saturating_add(1);
+                } else {
+                    out.skipped_locked = out.skipped_locked.saturating_add(1);
+                }
+            }
+        } else {
+            out.skipped_locked = out.skipped_locked.saturating_add(indices.len() as u32);
+        }
+    }
+    for (idx, (file, sz)) in files.into_iter().enumerate() {
+        if handled[idx] {
+            continue;
+        }
+        if let Some(oh) = open_exclusive_for_delete(&file) {
+            if mark_handle_deleted(&oh) {
+                out.freed_bytes = out.freed_bytes.saturating_add(sz);
+                out.removed_files = out.removed_files.saturating_add(1);
+            } else {
+                out.skipped_locked = out.skipped_locked.saturating_add(1);
+            }
         } else {
             out.skipped_locked = out.skipped_locked.saturating_add(1);
         }
     }
     for sub in subdirs {
         clean_dir_inner(&sub, depth + 1, out);
-        let _ = std::fs::remove_dir(&sub);
+        let lp = HSTRING::from(super::mft::long_path_str(&sub));
+        let _ = unsafe { RemoveDirectoryW(&lp) };
     }
 }
 
@@ -494,6 +595,37 @@ mod tests {
         assert!(base.is_dir(), "raiz do cache deve ser preservada");
         assert!(!free_file.exists());
         assert!(locked_file.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clean_dir_safe_preserves_share_delete_and_bin_toc_siblings() {
+        let base = std::env::temp_dir().join(format!("prisma_sc_pair_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let active_bin = base.join("live.bin");
+        let active_toc = base.join("live.toc");
+        let stale_bin = base.join("stale.bin");
+        let stale_toc = base.join("stale.toc");
+        std::fs::write(&active_bin, vec![1u8; 512]).unwrap();
+        std::fs::write(&active_toc, vec![2u8; 256]).unwrap();
+        std::fs::write(&stale_bin, vec![3u8; 1024]).unwrap();
+        std::fs::write(&stale_toc, vec![4u8; 128]).unwrap();
+
+        // Mesmo com FILE_SHARE_READ|WRITE|DELETE (7), um arquivo aberto por jogo/DWM não pode ser removido,
+        // nem seu companheiro `.toc`.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(7).open(&active_bin).unwrap();
+        let res = clean_dir_safe(&base);
+        drop(held);
+
+        assert_eq!(res.removed_files, 2);
+        assert_eq!(res.freed_bytes, 1152);
+        assert_eq!(res.skipped_locked, 2);
+        assert!(active_bin.exists());
+        assert!(active_toc.exists());
+        assert!(!stale_bin.exists());
+        assert!(!stale_toc.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -130,7 +130,7 @@ enum Done {
     /// Copiado; com a conferência ligada, leva o SHA-256 da origem lido durante a cópia.
     Copied(PathBuf, Option<[u8; 32]>),
     /// Movido no mesmo disco só trocando o nome.
-    Moved,
+    Moved(PathBuf),
     /// Pulado ou com erro: segue o próximo.
     Skipped,
     /// Parar tudo: cancelado ou disco cheio.
@@ -254,12 +254,15 @@ fn throttle_wait(st: &State, bytes: u64) {
     if wait_ns == 0 {
         return;
     }
-    let deadline = Instant::now() + Duration::from_nanos(wait_ns);
+    let Some(deadline) = Instant::now().checked_add(Duration::from_nanos(wait_ns)) else {
+        return;
+    };
     loop {
         if st.cancel.load(Relaxed) {
             return;
         }
-        if st.bw_limit.load(Relaxed) == 0 {
+        let cur = st.bw_limit.load(Relaxed);
+        if cur == 0 || cur > limit {
             let mut g = st.throttle.lock().unwrap_or_else(|e| e.into_inner());
             g.origin = None;
             g.next_ns = 0;
@@ -517,13 +520,37 @@ fn same_file(a: &Path, b: &Path) -> bool {
     same_path(a, b) || file_id(a).is_some_and(|x| file_id(b) == Some(x))
 }
 
+fn norm_verbatim(p: &Path) -> String {
+    verbatim_path(p).to_string_lossy().trim_end_matches('\\').to_lowercase()
+}
+
+/// Verdadeiro quando `dest` é a própria pasta `item` ou está dentro dela (inclusive via junção/`subst`/`..`).
+fn is_inside(item: &Path, dest: &Path) -> bool {
+    let a = norm_verbatim(item);
+    let b = norm_verbatim(dest);
+    if !a.is_empty() && (b == a || b.strip_prefix(&a).is_some_and(|r| r.starts_with('\\'))) {
+        return true;
+    }
+    same_file(item, dest) || dest.ancestors().skip(1).any(|anc| same_file(item, anc))
+}
+
 /// Número de série do volume e número do arquivo nele.
 fn file_id(p: &Path) -> Option<(u32, u32, u32)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, INVALID_FILE_ATTRIBUTES,
+    };
+    let lp = long_path(p);
+    let w = windows::core::HSTRING::from(lp.as_os_str());
+    let attrs = unsafe { GetFileAttributesW(&w) };
     // Só ler atributos, sem travar ninguém; FILE_FLAG_BACKUP_SEMANTICS abre pasta também.
-    let f = std::fs::OpenOptions::new().access_mode(0x80).share_mode(7).custom_flags(0x0200_0000).open(long_path(p)).ok()?;
+    // Em placeholders da nuvem, adiciona FILE_FLAG_OPEN_REPARSE_POINT para nunca disparar hidratação.
+    let mut flags = 0x0200_0000u32;
+    if attrs != INVALID_FILE_ATTRIBUTES && is_cloud_placeholder_attr(attrs) {
+        flags |= 0x0020_0000;
+    }
+    let f = std::fs::OpenOptions::new().access_mode(0x80).share_mode(7).custom_flags(flags).open(&lp).ok()?;
     let mut bi = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(windows::Win32::Foundation::HANDLE(f.as_raw_handle()), &mut bi) }.ok()?;
     Some((bi.dwVolumeSerialNumber, bi.nFileIndexHigh, bi.nFileIndexLow))
@@ -804,7 +831,7 @@ pub fn simulate(pairs: &[(PathBuf, PathBuf)], policy: u8, skip_cloud: bool, canc
             break;
         }
         let Some(name) = item.file_name() else { continue };
-        if same_file(item, dest) || dest.to_string_lossy().to_lowercase().starts_with(&format!("{}\\", item.to_string_lossy().to_lowercase())) {
+        if is_inside(item, dest) {
             st.error(item, "Uma pasta não pode ir para dentro dela mesma");
             continue;
         }
@@ -1003,6 +1030,7 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
     // Onde começa no plano o que vai para cada destino, para somar o espaço de cada disco.
     let mut groups: Vec<(usize, &Path)> = Vec::new();
     let skip_cloud = st.skip_cloud.load(Relaxed);
+    let want_manifest = st.verify.load(Relaxed) && st.write_manifest.load(Relaxed);
     for (item, dest) in pairs {
         if st.cancel.load(Relaxed) {
             st.phase.store(CANCELED, Relaxed);
@@ -1010,7 +1038,7 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
         }
         let dest = dest.as_path();
         let Some(name) = item.file_name() else { continue };
-        if same_file(item, dest) || dest.to_string_lossy().to_lowercase().starts_with(&format!("{}\\", item.to_string_lossy().to_lowercase())) {
+        if is_inside(item, dest) {
             st.error(item, "Uma pasta não pode ir para dentro dela mesma");
             continue;
         }
@@ -1024,7 +1052,8 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
         }
         let new = std::fs::symlink_metadata(long_path(&dst)).is_err();
         // Mover no mesmo disco é só trocar o nome: instantâneo, sem espaço novo.
-        if mv && new && !(skip_cloud && is_cloud_placeholder(item)) && std::fs::rename(long_path(item), long_path(&dst)).is_ok() {
+        // Quando o manifesto `.sha256` está ligado, percorre os arquivos para registrar os hashes.
+        if mv && new && !want_manifest && !(skip_cloud && is_cloud_placeholder(item)) && std::fs::rename(long_path(item), long_path(&dst)).is_ok() {
             st.files.fetch_add(1, Relaxed);
             st.files_done.fetch_add(1, Relaxed);
             st.ok_files.fetch_add(1, Relaxed);
@@ -1079,6 +1108,7 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     // (origem, cópia, tamanho, hash da origem, raiz de destino) de cada arquivo que chegou.
+    let moved_manifest: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
     let copied = Mutex::new(Vec::new());
     let worker_count = if files.len() > 1 { workers(pairs) } else { 1 };
     std::thread::scope(|s| {
@@ -1111,9 +1141,12 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
                             st.ok_bytes.fetch_add(e.size, Relaxed);
                             copied.lock().unwrap_or_else(|e| e.into_inner()).push((e.src.clone(), dst, e.size, h, e.root_dst.clone()));
                         }
-                        Done::Moved => {
+                        Done::Moved(dst) => {
                             st.ok_files.fetch_add(1, Relaxed);
                             st.ok_bytes.fetch_add(e.size, Relaxed);
+                            if st.write_manifest.load(Relaxed) {
+                                moved_manifest.lock().unwrap_or_else(|e| e.into_inner()).push((dst, e.root_dst.clone()));
+                            }
                         }
                         Done::Skipped => {}
                         Done::Stop => stop.store(true, Relaxed),
@@ -1144,6 +1177,26 @@ pub fn run_to(pairs: &[(PathBuf, PathBuf)], mv: bool, st: &State, free: impl Fn(
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| dst.file_name().map_or_else(|| dst.display().to_string(), |n| n.to_string_lossy().into_owned()));
                 by_root.entry(root_dst.clone()).or_default().push((rel, *h));
+            }
+        }
+        let moved_items = moved_manifest.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !moved_items.is_empty() {
+            let mut buf = chunk();
+            for (dst, root_dst) in moved_items {
+                if st.cancel.load(Relaxed) {
+                    break;
+                }
+                match sha256(&dst, st, aligned(&mut buf)) {
+                    Ok(h) => {
+                        let rel = dst
+                            .strip_prefix(&root_dst)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| dst.file_name().map_or_else(|| dst.display().to_string(), |n| n.to_string_lossy().into_owned()));
+                        by_root.entry(root_dst).or_default().push((rel, h));
+                    }
+                    Err(err) if !st.cancel.load(Relaxed) => st.error(&dst, reason_for_path(&dst, &err)),
+                    Err(_) => {}
+                }
             }
         }
         for (root, entries) in by_root {
@@ -1201,7 +1254,7 @@ fn needs<'a>(plan: &[Entry], groups: &[(usize, &'a Path)], mv: bool, policy: u8)
                         _ => e.size,
                     }
                 } else if policy == REPLACE && !e.new {
-                    e.size.saturating_sub(std::fs::metadata(long_path(&e.dst)).map_or(0, |m| m.len()))
+                    e.size.saturating_sub(std::fs::symlink_metadata(long_path(&e.dst)).ok().filter(|m| !m.is_dir()).map_or(0, |m| m.len()))
                 } else {
                     e.size
                 }
@@ -1293,7 +1346,7 @@ fn copy_file(
     // Mover para uma pasta que já existe, no mesmo disco: troca o nome de cada arquivo, sem copiar.
     // Em outro disco o Windows recusa e segue a cópia.
     if mv && drive(&e.src) == drive(&dst) && rename_file(&e.src, &dst, replace) {
-        return Done::Moved;
+        return Done::Moved(dst);
     }
     // Substituir escreve num arquivo ao lado e só troca no fim: cancelado ou com erro no meio, o
     // antigo continua inteiro.
@@ -1353,23 +1406,33 @@ fn copy_file(
 
 /// Só leitura no destino faz a troca de nome dar "acesso negado"; a cópia leva o atributo junto, então
 /// um arquivo copiado uma vez não seria substituído nunca mais.
-/// Devolve os atributos de antes quando tirou, para pôr de volta se a troca falhar.
-fn clear_readonly(p: &Path) -> Option<std::fs::Permissions> {
+/// Usa `GetFileAttributesW`/`SetFileAttributesW` e ignora pontos de reparse para nunca seguir symlinks.
+fn clear_readonly(p: &Path) -> Option<u32> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+    };
     let lp = long_path(p);
-    let old = std::fs::metadata(&lp).ok()?.permissions();
-    if !old.readonly() {
+    let w = windows::core::HSTRING::from(lp.as_os_str());
+    let attrs = unsafe { GetFileAttributesW(&w) };
+    if attrs == INVALID_FILE_ATTRIBUTES
+        || (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        || (attrs & FILE_ATTRIBUTE_READONLY.0) == 0
+    {
         return None;
     }
-    let mut perm = old.clone();
-    perm.set_readonly(false);
-    std::fs::set_permissions(&lp, perm).ok()?;
-    Some(old)
+    let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+    unsafe { SetFileAttributesW(&w, FILE_FLAGS_AND_ATTRIBUTES(cleared)) }.ok()?;
+    Some(attrs)
 }
 
 /// A troca falhou (destino aberto em outro programa): o antigo fica como estava, só leitura inclusive.
-fn restore_readonly(p: &Path, old: Option<std::fs::Permissions>) {
-    if let Some(perm) = old {
-        let _ = std::fs::set_permissions(long_path(p), perm);
+fn restore_readonly(p: &Path, old: Option<u32>) {
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
+    if let Some(attrs) = old {
+        let lp = long_path(p);
+        let w = windows::core::HSTRING::from(lp.as_os_str());
+        let _ = unsafe { SetFileAttributesW(&w, FILE_FLAGS_AND_ATTRIBUTES(attrs)) };
     }
 }
 
@@ -1603,19 +1666,24 @@ fn copy_stream(
                 return Err(std::io::Error::from_raw_os_error(1223));
             }
             let cap = read_slice_len(buf.len(), nocache, st.bw_limit.load(Relaxed));
-            let n = if nocache {
-                // Com FILE_FLAG_NO_BUFFERING, leitura deve manter ponteiro e tamanho múltiplos de 4 KB:
-                // leitura curta já significa EOF (nunca chamar read(&mut buf[n..])).
-                f.read(&mut buf[..cap])?
+            let (n, eof) = if nocache {
+                // Com FILE_FLAG_NO_BUFFERING, leitura deve manter ponteiro e tamanho múltiplos de 4 KB.
+                // Leitura curta alinhada (ex.: SMB/UNC) NÃO garante EOF: só termina em 0 ou bloco final desalinhado.
+                let r = f.read(&mut buf[..cap])?;
+                (r, r == 0 || (r & 4095) != 0)
             } else {
                 let mut got = 0;
+                let mut hit_eof = false;
                 while got < cap {
                     match f.read(&mut buf[got..cap])? {
-                        0 => break,
+                        0 => {
+                            hit_eof = true;
+                            break;
+                        }
                         r => got += r,
                     }
                 }
-                got
+                (got, hit_eof)
             };
             if n > 0 {
                 if let Some(ref s) = sha {
@@ -1631,7 +1699,7 @@ fn copy_stream(
                 st.done.fetch_add(n as u64, Relaxed);
                 throttle_wait(st, n as u64);
             }
-            if n < cap {
+            if n == 0 || eof {
                 break;
             }
         }

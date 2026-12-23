@@ -128,6 +128,15 @@ struct ActiveCopy {
     meter_at: Instant,
 }
 
+impl Drop for ActiveCopy {
+    fn drop(&mut self) {
+        self.st.cancel.store(true, Relaxed);
+        if let Some(t) = self.worker.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 impl ActiveCopy {
     fn start(job: Job) -> Self {
         let st = Arc::new(CopyState::default());
@@ -1375,18 +1384,18 @@ fn editor(ui: &mut Ui, app: &mut App, r: Rect) {
         ui.banner(rect(x, y, w, bh), "Simulando lista…", body, ACCENT);
         y += bh + 12.0;
     } else if let Some(dr) = sim_result {
-        let mut parts = vec![format!("{} arquivos ({}) a copiar", dr.files_to_copy, size_text(dr.bytes_to_copy))];
+        let mut parts = vec![tr(&format!("{} arquivos ({}) a copiar", dr.files_to_copy, size_text(dr.bytes_to_copy))).into_owned()];
         if dr.files_skipped_up_to_date > 0 {
-            parts.push(format!("{} já atualizados (pulados)", dr.files_skipped_up_to_date));
+            parts.push(tr(&format!("{} já atualizados ({}, pulados)", dr.files_skipped_up_to_date, size_text(dr.bytes_skipped))).into_owned());
         }
         if dr.cloud_placeholders_skipped > 0 {
-            parts.push(format!("{} só na nuvem (pulados)", dr.cloud_placeholders_skipped));
+            parts.push(tr(&format!("{} só na nuvem (pulados)", dr.cloud_placeholders_skipped)).into_owned());
         }
         if dr.missing_sources > 0 {
-            parts.push(format!("{} origens ausentes", dr.missing_sources));
+            parts.push(tr(&format!("{} origens ausentes", dr.missing_sources)).into_owned());
         }
         if dr.errors > 0 {
-            parts.push(format!("{} erros de leitura", dr.errors));
+            parts.push(tr(&format!("{} erros de leitura", dr.errors)).into_owned());
         }
         let body = parts.join(" · ");
         let tone = if dr.missing_sources > 0 || dr.errors > 0 { WARN } else { OK };
@@ -1660,10 +1669,10 @@ fn active_queue(ui: &mut Ui, app: &mut App, b: Rect) {
             if cloud_skipped > 0 || up_to_date_skipped > 0 {
                 let mut notes = Vec::new();
                 if up_to_date_skipped > 0 {
-                    notes.push(format!("{up_to_date_skipped} já atualizados pulados"));
+                    notes.push(tr(&format!("{up_to_date_skipped} já atualizados pulados")).into_owned());
                 }
                 if cloud_skipped > 0 {
-                    notes.push(format!("{cloud_skipped} só na nuvem pulados"));
+                    notes.push(tr(&format!("{cloud_skipped} só na nuvem pulados")).into_owned());
                 }
                 ui.c.text_fit_raw(rect(ix, y, iw, 16.0), &notes.join(" · "), 11.5, MUTED, Align::Left, Weight::Regular);
                 y += 20.0;

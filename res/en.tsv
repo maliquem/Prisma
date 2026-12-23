@@ -6297,3 +6297,158 @@ Repositório WMI estava inconsistente e foi reparado com sucesso (/salvagereposi
 Repositório WMI inconsistente e o reparo automático falhou. Confira a saída acima.	WMI repository is inconsistent and automatic repair failed. Check the output above.
 Não foi possível verificar o repositório WMI. Confira a permissão de Administrador e o serviço winmgmt.	Could not verify the WMI repository. Check Administrator permissions and the winmgmt service.
 Verificação WMI terminou sem confirmação clara. Confira a saída acima.	WMI verification finished without clear confirmation. Check the output above.
+Só alterados / mais novos	Changed / newer only
+Só mais novos	Newer only
+Pular só na nuvem (OneDrive)	Skip cloud-only (OneDrive)
+Evita baixar placeholders desidratados	Avoids downloading dehydrated placeholders
+Exportar manifesto .sha256	Export .sha256 manifest
+Grava prisma-checksums.sha256 no destino	Writes prisma-checksums.sha256 to destination
+Grava prisma-checksums.sha256 ao finalizar a conferência	Writes prisma-checksums.sha256 after verification finishes
+Analisando arquivos no destino sem copiar nem baixar arquivos da nuvem…	Analyzing destination files without copying or downloading cloud files…
+Simulando lista…	Simulating list…
+{} arquivos ({}) a copiar	{} files ({}) to copy
+{} já atualizados (pulados)	{} already up to date (skipped)
+{} já atualizados ({}, pulados)	{} already up to date ({}, skipped)
+{} só na nuvem (pulados)	{} cloud-only (skipped)
+{} origens ausentes	{} missing sources
+{} erros de leitura	{} read errors
+Resultado da simulação (sem alterar o disco)	Simulation result (without modifying disk)
+Testar lista	Test list
+{} já atualizados pulados	{} already up to date skipped
+{} só na nuvem pulados	{} cloud-only skipped
+Limite de velocidade	Speed limit
+Em uso por {} (PID {})	In use by {} (PID {})
+Link simbólico, não copiado	Symbolic link, not copied
+Arquivo não encontrado	File not found
+Arquivo apenas na nuvem	Cloud-only file
+Não foi possível abrir o arquivo	Could not open the file
+Erro ao iniciar SHA-256	Error starting SHA-256
+Erro ao ler o arquivo	Error reading the file
+Erro ao calcular SHA-256	Error computing SHA-256
+Erro ao finalizar SHA-256	Error finalizing SHA-256
+SHA-256 copiado	SHA-256 copied
+Arquivo copiado (cole com Ctrl+V)	File copied (paste with Ctrl+V)
+Não foi possível copiar o arquivo	Could not copy the file
+Calculando SHA-256…	Computing SHA-256…
+Não deu para abrir a exclusão do Prisma	Could not open Prisma erase
+Resultado copiado	Result copied
+Copiar arquivo	Copy file
+Abrir terminal aqui	Open terminal here
+Calcular SHA-256	Compute SHA-256
+Copiar com o Prisma	Copy with Prisma
+Apagar com o Prisma	Erase with Prisma
+Digite parte do nome ou cálculo. Dicas: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib · > comando	Type part of a name or calculation. Tips: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib · > command
+Digite parte do nome ou cálculo. Dicas: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib	Type part of a name or calculation. Tips: ext:pdf|docx · tipo:video · pasta: · size:>100mb · dm:7d · vazio: · duplicados: · 16 gb in mib
+Fechar detalhes	Close details
+Calcula o hash SHA-256 deste arquivo sob demanda	Computes this file's SHA-256 hash on demand
+Abre o terminal nesta pasta	Opens the terminal in this folder
+Copia o arquivo para colar com Ctrl+V no Explorer (Ctrl+Shift+C)	Copies the file to paste with Ctrl+V in Explorer (Ctrl+Shift+C)
+Copiar hash	Copy hash
+Mostra caminho, tamanho em bytes, data e SHA-256 do item selecionado	Shows path, size in bytes, date, and SHA-256 of the selected item
+Nome do arquivo, filtro ou cálculo	File name, filter, or calculation
+Filtra por extensão, ex.: ext:pdf|docx	Filters by extension, e.g. ext:pdf|docx
+Filtra por categoria: video, imagem, audio, doc, codigo, compactado, exe	Filters by category: video, imagem, audio, doc, codigo, compactado, exe
+Encontra arquivos vazios (0 bytes)	Finds empty files (0 bytes)
+Agrupa arquivos com mesmo nome e tamanho	Groups files with the same name and size
+Pesquisar arquivos, pastas ou cálculos	Search files, folders, or calculations
+> comando · tipo:video · ext:pdf|docx · size:>100mb · 16 gb in mib	> command · tipo:video · ext:pdf|docx · size:>100mb · 16 gb in mib
+tipo:video · ext:pdf|docx · size:>100mb · dm:7d · vazio: · 16 gb in mib	tipo:video · ext:pdf|docx · size:>100mb · dm:7d · vazio: · 16 gb in mib
+Enter ou clique copia o resultado	Enter or click copies the result
+Enter abre · Ctrl+Shift+C copia arquivo · Ctrl+Enter mostra na pasta · Ctrl+C caminho	Enter opens · Ctrl+Shift+C copies file · Ctrl+Enter shows in folder · Ctrl+C path
+Cópia de segurança .nvdrs criada	.nvdrs backup created
+Perfis do driver restaurados (cópia de segurança salva)	Driver profiles restored (safety backup saved)
+Cache de shaders já estava vazio	Shader cache was already empty
+Limpeza concluída: {} liberados ({} arquivos; {} em uso mantidos)	Cleanup finished: {} freed ({} files; {} in use kept)
+Limpeza concluída: {} liberados ({} arquivos removidos)	Cleanup finished: {} freed ({} files removed)
+Perfis NVIDIA (.json)	NVIDIA Profiles (.json)
+Perfil exportado para {}	Profile exported to {}
+Não foi possível gravar o arquivo .json.	Could not write the .json file.
+Não foi possível ler o arquivo .json.	Could not read the .json file.
+Arquivo .json muito grande para um perfil NVIDIA.	.json file is too large for an NVIDIA profile.
+Arquivo .json não encontrado.	.json file not found.
+ ({} globais e {} de driver mais novo ignorados)	 ({} global and {} newer-driver settings skipped)
+Perfil importado ({} ajustes)	Profile imported ({} settings)
+Perfil '{}' importado ({} ajustes)	Profile '{}' imported ({} settings)
+Perfil importado ({} ajustes) ({} globais e {} de driver mais novo ignorados)	Profile imported ({} settings) ({} global and {} newer-driver settings skipped)
+Perfil '{}' importado ({} ajustes) ({} globais e {} de driver mais novo ignorados)	Profile '{}' imported ({} settings) ({} global and {} newer-driver settings skipped)
+O driver não aceitou o perfil importado	The driver rejected the imported profile
+Perfil Nativo NVIDIA	Native NVIDIA Profile
+Perfil Prisma	Prisma Profile
+Lendo perfil no driver NVIDIA…	Reading profile from NVIDIA driver…
+Perfil: {}	Profile: {}
+Executáveis vinculados: {}	Linked executables: {}
+Exportar .json	Export .json
+Este perfil está no padrão do driver (nenhum ajuste personalizado para exportar).	This profile uses driver defaults (no custom settings to export).
+Importar .json	Import .json
+Presets:	Presets:
+Desfazer preset	Undo preset
+Preset '{}' revertido ao estado anterior	Preset '{}' reverted to previous state
+Não foi possível reverter o preset	Could not revert the preset
+Este preset não possui opções compatíveis com este perfil/driver.	This preset has no options compatible with this profile/driver.
+Preset '{}' aplicado em {} (backup salvo)	Preset '{}' applied to {} (backup saved)
+O driver não aceitou o preset	The driver rejected the preset
+Não foi possível ler o perfil no driver NVIDIA. Tentando novamente…	Could not read profile from NVIDIA driver. Retrying…
+Lendo ajustes do driver NVIDIA em segundo plano…	Reading NVIDIA driver settings in the background…
+Telemetria ao vivo da GPU (NVML)	Live GPU telemetry (NVML)
+Coletando P-State, link PCIe, Resizable BAR, temperatura e clocks…	Collecting P-State, PCIe link, Resizable BAR, temperature, and clocks…
+GPU NVIDIA	NVIDIA GPU
+{} · Driver {}	{} · Driver {}
+Uso {}%  ·  {}°C  ·  GPU {} MHz  ·  Memória {} MHz  ·  Energia {}  ·  {}	Usage {}%  ·  {}°C  ·  GPU {} MHz  ·  Memory {} MHz  ·  Power {}  ·  {}
+Verificando pastas de cache de shaders…	Scanning shader cache folders…
+Total em caches: {} ({} arquivos) · Arquivos em uso são pulados com segurança	Total in caches: {} ({} files) · Files in use are safely skipped
+Varrendo NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache e Steam…	Scanning NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache, and Steam…
+Nenhum cache de shader corresponde ao filtro.	No shader cache matches the filter.
+{} ({} arq.)	{} ({} files)
+O Prisma valida o .nvdrs e guarda uma cópia de segurança antes de restaurar.	Prisma validates the .nvdrs file and saves a safety backup before restoring.
+Os perfis do driver voltam como estavam em {}. Um backup de segurança do estado atual será salvo antes.	Driver profiles will return to their state from {}. A safety backup of the current state will be saved first.
+Ainda não há cópias .nvdrs. Clique em "Criar backup agora" para salvar o estado atual.	No .nvdrs backups yet. Click "Create backup now" to save the current state.
+Criar backup agora	Create backup now
+{} (pré-restauração)	{} (pre-restore)
+Não foi possível criar a pasta de backups NVIDIA.	Could not create the NVIDIA backups folder.
+O driver NVIDIA não conseguiu exportar a cópia .nvdrs.	The NVIDIA driver could not export the .nvdrs backup.
+Driver NVIDIA indisponível para gerar backup.	NVIDIA driver unavailable to create backup.
+Arquivo de backup .nvdrs não encontrado.	.nvdrs backup file not found.
+O caminho do backup .nvdrs não é um arquivo regular válido.	The .nvdrs backup path is not a valid regular file.
+Arquivo de backup .nvdrs vazio ou truncado.	.nvdrs backup file is empty or truncated.
+Arquivo de backup .nvdrs excede o tamanho máximo esperado.	.nvdrs backup file exceeds the maximum expected size.
+Não foi possível abrir o backup .nvdrs (verifique permissões de leitura).	Could not open the .nvdrs backup (check read permissions).
+Falha ao ler o cabeçalho do arquivo de backup .nvdrs.	Failed to read the .nvdrs backup file header.
+Arquivo de backup .nvdrs corrompido (cabeçalho zerado).	Corrupted .nvdrs backup file (zeroed header).
+Não foi possível salvar o snapshot pré-restauração: {}	Could not save the pre-restore snapshot: {}
+Driver NVIDIA indisponível para restaurar o backup.	NVIDIA driver unavailable to restore backup.
+O driver NVIDIA não conseguiu aplicar a restauração do arquivo .nvdrs.	The NVIDIA driver could not apply the .nvdrs restore.
+O driver NVIDIA recusou o arquivo .nvdrs (formato inválido ou corrompido).	The NVIDIA driver rejected the .nvdrs file (invalid or corrupted format).
+Sem limitação	No throttling
+Limite térmico (HW)	Thermal limit (HW)
+Limite térmico	Thermal limit
+Freio de energia	Power brake
+Redução de hardware	Hardware slowdown
+Sync Boost	Sync Boost
+Clock de tela	Display clock
+Limitada (0x{})	Throttled (0x{})
+Gen{} x{} (máx. Gen{} x{})	Gen{} x{} (max Gen{} x{})
+Gen{} x{} (máx.)	Gen{} x{} (max)
+BAR1 indisponível	BAR1 unavailable
+ReBAR ativo ({} / {})	ReBAR active ({} / {})
+ReBAR desligado ({} / {})	ReBAR off ({} / {})
+Competitivo	Competitive
+Competitivo / Menor Latência	Competitive / Lowest Latency
+Baixa latência Ultra, 1 quadro preparado, desempenho máximo, taxa mais alta e G-SYNC em tela cheia (cache 10 GB no global). Gera backup automático antes de aplicar.	Ultra low latency, 1 pre-rendered frame, maximum performance, highest refresh rate, and fullscreen G-SYNC (10 GB cache globally). Creates an automatic backup before applying.
+DLSS 4 Transformer / Nitidez Máxima	DLSS 4 Transformer / Maximum Sharpness
+Ativa os modelos mais novos (DLSS Preset K Transformer, Ray Reconstruction D e FG mais novo) + Anisotrópico 16x e filtragem Alta qualidade. Gera backup automático antes de aplicar.	Enables the latest models (DLSS Preset K Transformer, Ray Reconstruction D, and newest FG) + 16x Anisotropic and High quality filtering. Creates an automatic backup before applying.
+OLED / G-SYNC Anti-Cintilação	OLED / G-SYNC Anti-Flicker
+G-SYNC só em tela cheia, VSync ligado no driver para segurar o teto VRR sem cortes e baixa latência Ligado para ritmo estável. Gera backup automático antes de aplicar.	Fullscreen-only G-SYNC, driver VSync On to hold the VRR cap tear-free, and Low Latency On for steady frame pacing. Creates an automatic backup before applying.
+Silencioso / Eficiência	Quiet / Efficiency
+Energia em Desempenho ideal, limite de 30 FPS em segundo plano e fila de latência padrão para menor ruído e consumo. Gera backup automático antes de aplicar.	Optimal power management, 30 FPS background cap, and default latency queue for lower noise and power draw. Creates an automatic backup before applying.
+Não foi possível gerar o JSON do perfil.	Could not generate profile JSON.
+Arquivo .json inválido ou corrompido.	Invalid or corrupted .json file.
+Versão de perfil .json não suportada (v{}).	Unsupported .json profile version (v{}).
+O arquivo .json excede o limite máximo de ajustes.	The .json file exceeds the maximum settings limit.
+Nome de executável inválido no .json: {}	Invalid executable name in .json: {}
+Ajuste duplicado no arquivo .json (0x{}).	Duplicate setting in .json file (0x{}).
+Ajuste desconhecido (0x{}) recusado por segurança.	Unknown setting (0x{}) rejected for safety.
+Valor inválido (0x{}) para {}.	Invalid value (0x{}) for {}.
+Nenhum ajuste aplicável ao perfil selecionado foi encontrado no .json.	No settings applicable to the selected profile were found in the .json file.
+{} bibliotecas Steam	{} Steam libraries
+Limpar todos os caches de shaders?	Clear all shader caches?
+Remove NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache e Steam Shader Cache. Arquivos em uso são pulados com segurança.	Removes NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache, and Steam Shader Cache. Files in use are safely skipped.

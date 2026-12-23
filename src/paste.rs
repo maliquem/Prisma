@@ -492,7 +492,7 @@ fn running(o: &Win) -> bool {
 fn spawn(st: Arc<State>, pairs: Vec<(PathBuf, PathBuf)>, mv: bool, rec: Record) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         copy::run_to(&pairs, mv, &st, copy::free_space);
-        let errors = st.errors.lock().unwrap().clone();
+        let errors = st.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let result = match st.phase.load(Relaxed) {
             copy::NO_SPACE => copylist::NO_SPACE,
             copy::CANCELED => copylist::CANCELED,
@@ -877,5 +877,146 @@ fn test(dir: &str) {
             let _ = std::fs::rename(&from, std::path::Path::new(dir).join(format!("copia_{i}.png")));
         }
         let _ = DestroyWindow(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_view<'a>(samples: &'a VecDeque<f32>, errors: &'a [(String, String)]) -> View<'a> {
+        View {
+            dest: "Backup".into(),
+            dest_path: "E:\\Backup".into(),
+            from: "D:\\Docs".into(),
+            mv: false,
+            phase: copy::COPYING,
+            current: "D:\\Docs\\a.bin".into(),
+            done: 500,
+            total: 1000,
+            files_done: 1,
+            files: 2,
+            speed: 100.0,
+            samples,
+            spark_vals: &[],
+            asking: false,
+            policy: copy::ASK,
+            verify: false,
+            close_done: true,
+            bw_limit: 0,
+            paused: false,
+            need: 0,
+            free: 0,
+            errors,
+            can_retry: false,
+            checked: 250,
+            check_total: 2000,
+            elapsed: 10,
+            cpu: None,
+            disks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn size_text_formats_kb_mb_gb_boundaries() {
+        let kb = tr("KB");
+        let mb = tr("MB");
+        let gb = tr("GB");
+        assert_eq!(size_text(0), format!("0 {kb}"));
+        assert_eq!(size_text(1), format!("1 {kb}"));
+        assert_eq!(size_text(1024), format!("1 {kb}"));
+        assert_eq!(size_text(1025), format!("2 {kb}"));
+        assert_eq!(size_text((1 << 20) - 1), format!("1024 {kb}"));
+        assert_eq!(size_text(1 << 20), format!("1 {mb}"));
+        assert_eq!(size_text(1 << 30), format!("1{}0 {gb}", crate::i18n::comma()));
+        assert_eq!(size_text(3_650_722_201), format!("3{}4 {gb}", crate::i18n::comma()));
+    }
+
+    #[test]
+    fn clock_formats_minutes_and_hours() {
+        assert_eq!(clock(0), "0:00");
+        assert_eq!(clock(5), "0:05");
+        assert_eq!(clock(65), "1:05");
+        assert_eq!(clock(3599), "59:59");
+        assert_eq!(clock(3600), "1:00:00");
+        assert_eq!(clock(3725), "1:02:05");
+    }
+
+    #[test]
+    fn from_text_joins_first_full_path_and_rest_basenames() {
+        assert_eq!(from_text(&[]), "");
+        assert_eq!(from_text(&[PathBuf::from(r"D:\Fotos\Viagem")]), r"D:\Fotos\Viagem");
+        let items = vec![
+            PathBuf::from(r"D:\Fotos\Viagem"),
+            PathBuf::from(r"D:\Projetos\App"),
+            PathBuf::from(r"C:\notas.txt"),
+            PathBuf::from(r"E:\"),
+        ];
+        assert_eq!(from_text(&items), r"D:\Fotos\Viagem, App, notas.txt, E:\");
+    }
+
+    #[test]
+    fn progress_switches_between_copy_and_verify() {
+        let samples = VecDeque::new();
+        let mut v = sample_view(&samples, &[]);
+        assert_eq!(progress(&v), (500, 1000));
+        v.phase = copy::VERIFYING;
+        assert_eq!(progress(&v), (250, 2000));
+        v.phase = copy::DONE;
+        assert_eq!(progress(&v), (500, 1000));
+    }
+
+    #[test]
+    fn height_grows_with_errors_and_caps_at_max_errors() {
+        let samples = VecDeque::new();
+        let v0 = sample_view(&samples, &[]);
+        assert_eq!(height(&v0), BODY + 66.0);
+
+        let two: Vec<(String, String)> = (0..2).map(|i| (format!("f{i}"), "err".into())).collect();
+        let v2 = sample_view(&samples, &two);
+        assert_eq!(height(&v2), BODY + 26.0 + 40.0 + 66.0);
+
+        let five: Vec<(String, String)> = (0..MAX_ERRORS).map(|i| (format!("f{i}"), "err".into())).collect();
+        let v5 = sample_view(&samples, &five);
+        assert_eq!(height(&v5), BODY + 26.0 + MAX_ERRORS as f32 * 20.0 + 66.0);
+
+        let seven: Vec<(String, String)> = (0..MAX_ERRORS + 2).map(|i| (format!("f{i}"), "err".into())).collect();
+        let v7 = sample_view(&samples, &seven);
+        assert_eq!(height(&v7), BODY + 26.0 + (MAX_ERRORS as f32 + 1.0) * 20.0 + 66.0);
+    }
+
+    #[test]
+    fn title_respects_phase_pause_verify_and_error_precedence() {
+        let samples = VecDeque::new();
+        let errs = vec![("a".into(), "denied".into()), ("b".into(), "locked".into())];
+        let mut v = sample_view(&samples, &[]);
+
+        v.phase = copy::PREPARING;
+        assert_eq!(title(&v), tr("Preparando a lista de arquivos…").as_ref());
+
+        v.phase = copy::COPYING;
+        assert_eq!(title(&v), tr("Copiando para Backup").as_ref());
+        v.mv = true;
+        assert_eq!(title(&v), tr("Movendo para Backup").as_ref());
+        v.paused = true;
+        assert_eq!(title(&v), tr("Pausado").as_ref());
+
+        v.paused = false;
+        v.phase = copy::VERIFYING;
+        assert_eq!(title(&v), tr("Conferindo as cópias…").as_ref());
+
+        v.phase = copy::DONE;
+        v.check_total = 0;
+        assert_eq!(title(&v), tr("Pronto").as_ref());
+        v.check_total = 1024;
+        assert_eq!(title(&v), tr("Pronto, tudo conferido").as_ref());
+
+        v.errors = &errs;
+        assert_eq!(title(&v), tr("Pronto, com 2 erros").as_ref());
+
+        v.phase = copy::NO_SPACE;
+        assert_eq!(title(&v), tr("Falta espaço no destino").as_ref());
+        v.phase = copy::CANCELED;
+        assert_eq!(title(&v), tr("Cancelado").as_ref());
     }
 }

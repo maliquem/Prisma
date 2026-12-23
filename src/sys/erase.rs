@@ -376,11 +376,19 @@ struct Ctx {
     items: Vec<PathBuf>,
     /// Item escolhido com algo já contado como erro ou para o reinício.
     trouble: Vec<AtomicBool>,
+    pr: Protected,
 }
 
 impl Ctx {
     fn new(items: &[PathBuf], st: &Arc<State>, admin: bool, delete: bool) -> Arc<Ctx> {
-        Arc::new(Ctx { st: st.clone(), delete, admin, items: items.to_vec(), trouble: items.iter().map(|_| AtomicBool::new(false)).collect() })
+        Arc::new(Ctx {
+            st: st.clone(),
+            delete,
+            admin,
+            items: items.to_vec(),
+            trouble: items.iter().map(|_| AtomicBool::new(false)).collect(),
+            pr: protected(),
+        })
     }
 }
 
@@ -616,8 +624,7 @@ fn root(ctx: &Arc<Ctx>, q: &Queue, i: usize) {
     };
     // O caminho final, pelo handle: unidade de `subst`, pasta mapeada e junção no caminho já resolvidas.
     let real = final_path(&h).unwrap_or_else(|| p.clone());
-    let pr = protected();
-    if let Some(why) = refusal(&real, &pr).or_else(|| refusal(&p, &pr)) {
+    if let Some(why) = refusal(&real, &ctx.pr).or_else(|| refusal(&p, &ctx.pr)) {
         if ctx.delete {
             ctx.trouble[i].store(true, Relaxed);
             ctx.st.error(&p, why);
