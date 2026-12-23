@@ -103,7 +103,8 @@ fn flush(app: &mut App, t: &mut Tune) {
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     // Avança a contagem de 15 s de confirmação de Hz e consome eventual reversão disparada em `follow`/`sweep`.
-    if let Some(reverted) = fs::tick_pending_hz().or_else(fs::take_reverted_hz) {
+    let _ = fs::tick_pending_hz();
+    if let Some(reverted) = fs::take_reverted_hz() {
         app.toast.info(&format!(
             "Taxa revertida para {} Hz ({})",
             reverted.prev_hz, reverted.friendly_name
@@ -267,7 +268,19 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         .as_ref()
         .is_some_and(|d| fs::underclocked_high_hz(d.current_hz, d.max_hz_at_res));
     let show_underclock_bar = is_underclocked && pending_hz.is_none();
-    let disp_h = if show_underclock_bar { 124.0 } else { 80.0 };
+    let underclock_bar = show_underclock_bar.then(|| cur_disp.as_ref()).flatten().map(|d| {
+        let boost_lbl = format!("Subir para {} Hz", d.max_hz_at_res);
+        let boost_tr = crate::i18n::tr(&boost_lbl);
+        let btn_w = (measure_raw(&boost_tr, 13.0, Weight::Semibold) + 28.0).clamp(144.0, 210.0);
+        let warn_msg = format!(
+            "Este monitor está em {} Hz, mas suporta até {} Hz nesta resolução.",
+            d.current_hz, d.max_hz_at_res
+        );
+        let banner_w = (w - 32.0 - btn_w - 10.0).max(120.0);
+        let bar_h = Ui::banner_h(banner_w, "", &warn_msg).max(38.0);
+        (boost_lbl, btn_w, warn_msg, bar_h)
+    });
+    let disp_h = if let Some((_, _, _, bar_h)) = &underclock_bar { 86.0 + *bar_h } else { 80.0 };
     let dc = rect(x, top, w, disp_h);
     if is_underclocked || ext.auto_game_hz || (has_battery && ext.battery_60hz) {
         ui.card_on(dc);
@@ -300,7 +313,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             drx -= 6.0;
         }
         if d.max_hz_at_res > d.current_hz {
-            let max_lbl = format!("Máx {} Hz", d.max_hz_at_res);
+            let max_lbl = crate::i18n::tr(&format!("Máx {} Hz", d.max_hz_at_res)).into_owned();
             let max_bw = (measure_raw(&max_lbl, 11.5, Weight::Semibold) + 18.0).max(56.0);
             if drx - max_bw > dc.x + 240.0 {
                 drx -= max_bw;
@@ -320,12 +333,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if let Some(d) = cur_disp.as_ref() {
         let mon_w = (w * 0.25).clamp(156.0, 250.0);
         if displays.len() >= 2 {
+            let prim_lbl = crate::i18n::tr("Principal");
             let mon_opts: Vec<String> = displays
                 .iter()
                 .enumerate()
                 .map(|(i, m)| {
                     if m.primary {
-                        format!("{} · {} (Principal)", i + 1, m.friendly_name)
+                        format!("{} · {} ({prim_lbl})", i + 1, m.friendly_name)
                     } else {
                         format!("{} · {}", i + 1, m.friendly_name)
                     }
@@ -371,6 +385,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     let rem_w = (dc.right() - 16.0 - cx).max(0.0);
     if rem_w >= 140.0 {
+        let mut auto_game = ext.auto_game_hz;
+        let mut bat_60 = ext.battery_60hz;
         let mut ext_changed = false;
         if has_battery && rem_w >= 280.0 {
             let sw_gap = 10.0;
@@ -379,22 +395,20 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let g_lbl = if sw1_w >= 210.0 { "Hz máximo ao abrir jogo" } else { "Hz máx. em jogos" };
             let r_game = rect(cx, ctrl_y + 1.0, sw1_w, 32.0);
             ui.tip(r_game, "Sobe o monitor para a taxa máxima suportada quando um jogo em tela cheia estiver ativo e restaura ao sair.");
-            ext_changed |= ui.switch("fs-auto-hz", r_game, g_lbl, &mut ext.auto_game_hz);
+            ext_changed |= ui.switch("fs-auto-hz", r_game, g_lbl, &mut auto_game);
 
             let b_lbl = if sw2_w >= 156.0 { "60 Hz na bateria" } else { "60 Hz bateria" };
             let r_bat = rect(cx + sw1_w + sw_gap, ctrl_y + 1.0, sw2_w, 32.0);
             ui.tip(r_bat, "Reduz a tela principal para 60 Hz na bateria fora de jogos e restaura ao ligar na tomada ou abrir jogo.");
-            ext_changed |= ui.switch("fs-bat-60hz", r_bat, b_lbl, &mut ext.battery_60hz);
+            ext_changed |= ui.switch("fs-bat-60hz", r_bat, b_lbl, &mut bat_60);
         } else {
             let sw1_w = rem_w.min(260.0);
             let g_lbl = if sw1_w >= 210.0 { "Hz máximo ao abrir jogo" } else { "Hz máx. em jogos" };
             let r_game = rect(cx, ctrl_y + 1.0, sw1_w, 32.0);
             ui.tip(r_game, "Sobe o monitor para a taxa máxima suportada quando um jogo em tela cheia estiver ativo e restaura ao sair.");
-            ext_changed |= ui.switch("fs-auto-hz", r_game, g_lbl, &mut ext.auto_game_hz);
+            ext_changed |= ui.switch("fs-auto-hz", r_game, g_lbl, &mut auto_game);
         }
         if ext_changed {
-            let auto_game = ext.auto_game_hz;
-            let bat_60 = ext.battery_60hz;
             ext = fs::update_ext_config(|c| {
                 c.auto_game_hz = auto_game;
                 c.battery_60hz = bat_60;
@@ -405,21 +419,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     // Banner tonal + botão 1-clique quando monitor >= 100 Hz está rodando em <= 60 Hz.
-    if show_underclock_bar {
-        if let Some(d) = cur_disp.as_ref() {
-            let bar = rect(dc.x + 16.0, dc.y + 76.0, dc.w - 32.0, 38.0);
-            let boost_lbl = crate::i18n::tr("Subir para {} Hz").replace("{}", &d.max_hz_at_res.to_string());
-            let btn_w = (measure_raw(&boost_lbl, 13.0, Weight::Semibold) + 28.0).clamp(144.0, 210.0);
-            let warn_msg = format!(
-                "Este monitor está em {} Hz, mas suporta até {} Hz nesta resolução.",
-                d.current_hz, d.max_hz_at_res
-            );
-            ui.banner(rect(bar.x, bar.y, (bar.w - btn_w - 10.0).max(120.0), bar.h), "", &warn_msg, WARN);
-            if ui.button_tone("fs-hz-boost", rect(bar.right() - btn_w, bar.y + 2.0, btn_w, 34.0), &boost_lbl, WARN, true) {
-                match fs::apply_refresh_hz(&d.gdi_name, d.width, d.height, d.max_hz_at_res) {
-                    Ok(_) => ui.s.needs_redraw = true,
-                    Err(e) => app.toast.info(&e),
-                }
+    if let (Some(d), Some((boost_lbl, btn_w, warn_msg, bar_h))) = (cur_disp.as_ref(), underclock_bar.as_ref()) {
+        let bar = rect(dc.x + 16.0, dc.y + 76.0, dc.w - 32.0, *bar_h);
+        ui.banner(rect(bar.x, bar.y, (bar.w - *btn_w - 10.0).max(120.0), bar.h), "", warn_msg, WARN);
+        if ui.button_tone("fs-hz-boost", rect(bar.right() - *btn_w, bar.y + (bar.h - 34.0) * 0.5, *btn_w, 34.0), boost_lbl, WARN, true) {
+            match fs::apply_refresh_hz(&d.gdi_name, d.width, d.height, d.max_hz_at_res) {
+                Ok(_) => ui.s.needs_redraw = true,
+                Err(e) => app.toast.info(&e),
             }
         }
     }
@@ -492,9 +498,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let list = rect(t.x + 10.0, t.y + 44.0, t.w - 20.0, (t.h - 54.0).max(40.0));
     const WIN_ROW: f32 = 58.0;
     ui.begin_scroll("wins", list, app.windows.len() as f32 * WIN_ROW);
+    let win_sy = ui.scroll_y();
     let mut toggle = None;
     for (i, wi) in app.windows.iter().enumerate() {
         let y = list.y + i as f32 * WIN_ROW;
+        if y + WIN_ROW < list.y + win_sy || y > list.bottom() + win_sy {
+            continue;
+        }
         let row_r = rect(list.x, y, list.w, WIN_ROW - 6.0);
         let on = app.full.is_on(wi.hwnd);
         if on {
@@ -546,6 +556,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     const APP_ROW: f32 = 84.0;
     ui.begin_scroll("fs-apps", list, app.cfg.fs_apps.len() as f32 * APP_ROW);
+    let app_sy = ui.scroll_y();
     let mut remove: Option<(usize, String)> = None;
     let mut open = None;
     let mut changed = false;
@@ -573,6 +584,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let apps = &mut app.cfg.fs_apps;
     for (i, p) in apps.iter_mut().enumerate() {
         let y = list.y + i as f32 * APP_ROW;
+        if y + APP_ROW < list.y + app_sy || y > list.bottom() + app_sy {
+            continue;
+        }
         let row_r = rect(list.x, y, list.w, APP_ROW - 6.0);
         let mut aext = fs::app_ext(&ext, &p.exe);
         let mut aext_changed = false;
@@ -782,18 +796,21 @@ fn hz_confirm_sheet(ui: &mut Ui, app: &mut App, p: &PendingHzConfirm) {
     let ix = r.x + 22.0;
     let iw = r.w - 44.0;
     ui.title(rect(ix, r.y + 18.0, iw, 24.0), "Manter nova taxa de atualização?");
-    let body = format!(
-        "{} ({} × {}) agora está em {} Hz. Se você não confirmar, o Prisma volta para {} Hz em {} s.",
-        p.friendly_name, p.width, p.height, p.new_hz, p.prev_hz, rem
+    let tail_raw = format!(
+        "({} × {}) agora está em {} Hz. Se você não confirmar, o Prisma volta para {} Hz em {} s.",
+        p.width, p.height, p.new_hz, p.prev_hz, rem
     );
-    ui.c.text_wrap(rect(ix, r.y + 52.0, iw, 54.0), &body, 13.0, TEXT2, Weight::Regular);
+    let tail = crate::i18n::tr(&tail_raw);
+    let body = format!("{} {tail}", p.friendly_name);
+    ui.c.text_wrap_raw(rect(ix, r.y + 52.0, iw, 54.0), &body, 13.0, TEXT2, Weight::Regular);
     ui.progress_bar(rect(ix, r.y + 116.0, iw, 8.0), frac, WARN);
 
     let keep_lbl = format!("Manter {} Hz ({}s)", p.new_hz, rem);
     let rev_lbl = format!("Reverter ({} Hz)", p.prev_hz);
     let btn_y = r.bottom() - 52.0;
     let bw = (iw - 12.0) / 2.0;
-    if ui.button_tone("fs-hz-revert", rect(ix, btn_y, bw, 36.0), &rev_lbl, WARN, true) {
+    let esc = std::mem::take(&mut ui.s.key_cancel);
+    if esc || ui.button_tone("fs-hz-revert", rect(ix, btn_y, bw, 36.0), &rev_lbl, WARN, true) {
         match fs::revert_pending_hz() {
             Some(Ok(hz)) => app.toast.info(&format!("Taxa revertida para {hz} Hz")),
             Some(Err(e)) => app.toast.info(&e),

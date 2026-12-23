@@ -59,7 +59,8 @@ pub(crate) struct BgOffender {
 /// Leitura direta de threads do processo alvo + processo externo mais pesado em uma única chamada
 /// `NtQuerySystemInformation(SystemProcessInformation)` (sem `CreateToolhelp32Snapshot` global).
 struct NtProcessQuery {
-    buf: Vec<u8>,
+    /// Buffer alinhado a 8 bytes (exigência de `SYSTEM_PROCESS_INFORMATION` em x64).
+    buf: Vec<u64>,
     prev_proc_time: HashMap<u32, u64>,
     scratch_proc_time: HashMap<u32, u64>,
     own_pid: u32,
@@ -68,7 +69,7 @@ struct NtProcessQuery {
 impl Default for NtProcessQuery {
     fn default() -> Self {
         Self {
-            buf: vec![0u8; 256 * 1024],
+            buf: vec![0u64; 32 * 1024],
             prev_proc_time: HashMap::with_capacity(128),
             scratch_proc_time: HashMap::with_capacity(128),
             own_pid: std::process::id(),
@@ -103,53 +104,57 @@ impl NtProcessQuery {
         std::mem::swap(&mut self.prev_proc_time, &mut self.scratch_proc_time);
     }
 
-    /// Preenche `target_threads` (`(tid, kernel_100ns, user_100ns)`) reutilizando o vetor e devolve `top_bg_offender`.
-    fn sample_into(&mut self, target_pid: u32, span_100ns: Option<f32>, target_threads: &mut Vec<(u32, u64, u64)>) -> Option<BgOffender> {
+    /// Preenche `target_threads` (`(tid, kernel_100ns, user_100ns)`) reutilizando o vetor e devolve
+    /// `Some(top_bg_offender)` em caso de sucesso ou `None` se a chamada ao kernel falhar transitoriamente.
+    fn sample_into(&mut self, target_pid: u32, span_100ns: Option<f32>, target_threads: &mut Vec<(u32, u64, u64)>) -> Option<Option<BgOffender>> {
         target_threads.clear();
-        let Some(query) = nt_query_system_info() else {
-            return None;
-        };
+        let query = nt_query_system_info()?;
         unsafe {
             const MAX_RETRIES: usize = 8;
-            const MAX_BUF: usize = 32 * 1024 * 1024;
+            const MAX_BUF_BYTES: usize = 32 * 1024 * 1024;
             let mut ok = false;
+            let mut returned_bytes = 0usize;
             for _ in 0..MAX_RETRIES {
                 let mut ret = 0u32;
+                let byte_len = self.buf.len().saturating_mul(std::mem::size_of::<u64>());
                 let st = query(
                     SYSTEM_PROCESS_INFORMATION,
                     self.buf.as_mut_ptr() as *mut c_void,
-                    self.buf.len() as u32,
+                    byte_len as u32,
                     &mut ret,
                 );
                 if st as u32 == STATUS_INFO_LENGTH_MISMATCH {
-                    let next = (ret as usize)
+                    let next_bytes = (ret as usize)
                         .saturating_add(65_536)
-                        .max(self.buf.len().saturating_mul(2))
-                        .min(MAX_BUF);
-                    if next <= self.buf.len() {
+                        .max(byte_len.saturating_mul(2))
+                        .min(MAX_BUF_BYTES);
+                    let next_words = next_bytes.div_ceil(std::mem::size_of::<u64>());
+                    if next_words <= self.buf.len() {
                         return None;
                     }
-                    self.buf.resize(next, 0);
+                    self.buf.resize(next_words, 0);
                     continue;
                 }
                 if st != 0 {
                     return None;
                 }
+                returned_bytes = if ret > 0 { (ret as usize).min(byte_len) } else { byte_len };
                 ok = true;
                 break;
             }
             if !ok {
                 return None;
             }
-            let buf_start = self.buf.as_ptr() as usize;
-            let buf_len = self.buf.len();
+            let buf_base = self.buf.as_ptr() as *const u8;
+            let buf_start = buf_base as usize;
+            let buf_len = returned_bytes;
             let buf_end = buf_start.saturating_add(buf_len);
             let mut off = 0usize;
             self.scratch_proc_time.clear();
             let mut best_bg: Option<BgOffender> = None;
 
             while off + 256 <= buf_len {
-                let p = self.buf.as_ptr().add(off);
+                let p = buf_base.add(off);
                 let next = (p as *const u32).read_unaligned() as usize;
                 let nthreads = (p.add(4) as *const u32).read_unaligned() as usize;
                 let user = (p.add(40) as *const i64).read_unaligned().max(0) as u64;
@@ -167,7 +172,7 @@ impl NtProcessQuery {
                         if t_off + 80 > entry_end {
                             break;
                         }
-                        let t = self.buf.as_ptr().add(t_off);
+                        let t = buf_base.add(t_off);
                         let tk = (t as *const i64).read_unaligned().max(0) as u64;
                         let tu = (t.add(8) as *const i64).read_unaligned().max(0) as u64;
                         let tid = (t.add(48) as *const usize).read_unaligned() as u32;
@@ -206,7 +211,7 @@ impl NtProcessQuery {
                 off = next_off;
             }
             self.finish_proc_pass();
-            best_bg
+            Some(best_bg)
         }
     }
 }
@@ -348,7 +353,7 @@ impl ThreadSampler {
     fn sample_bg_only(&mut self, pid: u32) -> Option<BgOffender> {
         let span = self.sampled.map(|s| s.elapsed().as_secs_f32() * 1e7);
         self.sampled = Some(Instant::now());
-        self.nt_query.sample_into(pid, span, &mut self.threads_scratch)
+        self.nt_query.sample_into(pid, span, &mut self.threads_scratch).flatten()
     }
 
     /// Núcleo compartilhado entre Radar ao vivo e `Writer` de log: consulta o snapshot único do kernel,
@@ -366,7 +371,9 @@ impl ThreadSampler {
         self.epoch = self.epoch.wrapping_add(1);
         let cur_epoch = self.epoch;
 
-        let bg = self.nt_query.sample_into(pid, span, &mut self.threads_scratch);
+        let Some(bg) = self.nt_query.sample_into(pid, span, &mut self.threads_scratch) else {
+            return (load, None);
+        };
         for &(tid, k, u) in &self.threads_scratch {
             let entry = self.cached.entry(tid).or_insert_with(|| {
                 let name = unsafe {
@@ -593,9 +600,11 @@ impl Writer {
             let pick = |q: f32| sorted[((sorted.len() - 1) as f32 * q) as usize];
             median = pick(0.5);
             let span: f32 = sorted.iter().sum();
-            fps_avg = sorted.len() as f32 * 1000.0 / span;
-            low1 = 1000.0 / pick(0.99);
-            low01 = 1000.0 / pick(0.999);
+            let p99 = pick(0.99);
+            let p999 = pick(0.999);
+            fps_avg = if span > 0.0 { sorted.len() as f32 * 1000.0 / span } else { 0.0 };
+            low1 = if p99 > 0.0 { 1000.0 / p99 } else { 0.0 };
+            low01 = if p999 > 0.0 { 1000.0 / p999 } else { 0.0 };
             line(&mut out, "FPS médio", format!("{fps_avg:.1}"));
             line(&mut out, "1% low", format!("{low1:.1}"));
             line(&mut out, "0,1% low", format!("{low01:.1}"));
@@ -608,7 +617,7 @@ impl Writer {
         let rep = stutter::analyze(&self.frame_ms, &self.frame_at, &self.samples, ctx);
         if let Some(dir) = self.summary.parent() {
             write_stutters_csv(dir, &rep.spikes, &self.sample_top_threads);
-            if fps_avg > 0.0 {
+            if fps_avg > 0.0 && fps_avg.is_finite() {
                 let dominant_cause = rep
                     .findings
                     .iter()
@@ -619,15 +628,15 @@ impl Writer {
                 let m = super::engine_opt::SessionMetric {
                     ts_unix: super::engine_opt::now_unix(),
                     fps_avg,
-                    low1,
-                    low01,
-                    stutter_pct: rep.stutter_pct,
+                    low1: if low1.is_finite() { low1 } else { 0.0 },
+                    low01: if low01.is_finite() { low01 } else { 0.0 },
+                    stutter_pct: if rep.stutter_pct.is_finite() { rep.stutter_pct } else { 0.0 },
                     spikes: rep.gameplay_spikes,
                     dominant_cause,
                     duration_s,
                 };
                 if let Ok(json) = serde_json::to_string(&m) {
-                    let _ = std::fs::write(dir.join("metrics.json"), json);
+                    let _ = crate::config::write_safe(&dir.join("metrics.json"), json);
                 }
             }
         }

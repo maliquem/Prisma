@@ -22,14 +22,21 @@ fn bump_list_gen() {
 }
 
 fn start_import_stores(hub: isize) {
-    if IMPORTING_STORES.swap(true, Ordering::Relaxed) {
+    if IMPORTING_STORES.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new().name("importar-lojas".into()).spawn(move || {
+    struct ImportGuard;
+    impl Drop for ImportGuard {
+        fn drop(&mut self) {
+            IMPORTING_STORES.store(false, Ordering::Release);
+        }
+    }
+    let spawned = std::thread::Builder::new().name("importar-lojas".into()).spawn(move || {
+        let _guard = ImportGuard;
         crate::sys::stores::invalidate_cache();
         let found = crate::sys::stores::games_with_store();
         *IMPORTED_STORES.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
-        IMPORTING_STORES.store(false, Ordering::Relaxed);
+        drop(_guard);
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(windows::Win32::Foundation::HWND(hub as _)),
@@ -39,6 +46,9 @@ fn start_import_stores(hub: isize) {
             );
         }
     });
+    if spawned.is_err() {
+        IMPORTING_STORES.store(false, Ordering::Release);
+    }
 }
 
 fn take_imported_stores() -> Option<Vec<(crate::sys::catalog::Entry, &'static str)>> {
@@ -276,13 +286,14 @@ fn ensure_list_cache(app: &App, s: &mut St, on: u16) {
         info_gen: cur_info_gen,
     };
     let extra = gm::extra();
+    let adjusted_engine_exes = engine_opt::adjusted_exes();
     let mut rows = gm::rows(&app.cfg, &extra, on);
-    let (with_count, without_count) = rows.iter().fold((0, 0), |(a, b), r| if r.funcs != 0 { (a + 1, b) } else { (a, b + 1) });
+    let has_profile = |r: &Row| r.funcs != 0 || adjusted_engine_exes.contains(&r.exe.to_ascii_lowercase());
+    let (with_count, without_count) = rows.iter().fold((0, 0), |(a, b), r| if has_profile(r) { (a + 1, b) } else { (a, b + 1) });
     let mut q = Vec::new();
     crate::sys::index::fold(&s.query, &mut q);
-    rows.retain(|r| (r.funcs != 0) == (s.tab == 0) && gm::matches(r, &q));
+    rows.retain(|r| has_profile(r) == (s.tab == 0) && gm::matches(r, &q));
     gm::sort(&mut rows, s.sort);
-    let adjusted_engine_exes = engine_opt::adjusted_exes();
     let rows = rows
         .into_iter()
         .map(|r| {
@@ -1680,8 +1691,8 @@ fn apply_auto_profile(
     kind: engine_opt::AutoProfileKind,
     ini_exists: bool,
 ) {
-    // Fail-closed: mesmo se `gm::info` ainda estiver medindo em segundo plano, confere anti-cheat síncrono antes de aplicar.
-    let protected = protected || (!path.is_empty() && crate::meter::anti_cheat(path));
+    // Fail-closed: caminho vazio ou anti-cheat detectado bloqueiam injeção, swap_upgrade e edição de INI/boot.config.
+    let protected = protected || path.is_empty() || crate::meter::anti_cheat(path);
     let existing_snap = engine_opt::auto_profile_snapshot(exe);
     let meter_at = app.cfg.meter_games.iter().position(|g| g.exe.eq_ignore_ascii_case(exe));
     let meter_snap = existing_snap.as_ref().map(|x| x.meter.clone()).unwrap_or_else(|| match meter_at {
@@ -1749,7 +1760,11 @@ fn apply_auto_profile(
                 engine_touched = true;
             }
         } else if engine_touched {
-            if eng_kind.is_unreal() {
+            if !base_ue.is_active() && !base_unity.is_active() {
+                if engine_opt::restore_file_only(exe).is_ok() {
+                    engine_touched = false;
+                }
+            } else if eng_kind.is_unreal() {
                 let _ = engine_opt::apply_ue_opts(exe, exe_p, base_ue.clone(), app.snap.gpu.total);
             } else if eng_kind.is_unity() {
                 let _ = engine_opt::apply_unity_opts(exe, exe_p, base_unity.clone());
@@ -1835,7 +1850,29 @@ fn apply_auto_profile(
 }
 
 fn undo_auto_profile(app: &mut App, s: &mut St, exe: &str, path: &str, eng_kind: gm::EngineKind) {
-    let Some(snap) = engine_opt::take_auto_profile_snapshot(exe) else { return };
+    let Some(snap) = engine_opt::auto_profile_snapshot(exe) else { return };
+    if snap.engine_touched {
+        let eng_res = if !snap.prev_ue.is_active() && !snap.prev_unity.is_active() {
+            engine_opt::restore_file_only(exe)
+        } else if !path.is_empty() {
+            let exe_p = Path::new(path);
+            if eng_kind.is_unreal() {
+                engine_opt::apply_ue_opts(exe, exe_p, snap.prev_ue.clone(), app.snap.gpu.total)
+            } else if eng_kind.is_unity() {
+                engine_opt::apply_unity_opts(exe, exe_p, snap.prev_unity.clone())
+            } else {
+                engine_opt::restore_file_only(exe)
+            }
+        } else {
+            engine_opt::restore_file_only(exe)
+        };
+        if let Err(e) = eng_res {
+            app.toast.info(&e);
+            return;
+        }
+        let _ = engine_opt::set_launch_arg(exe, &snap.prev_launch_arg);
+    }
+    let _ = engine_opt::take_auto_profile_snapshot(exe);
     crate::meter::set_fractional_milli(exe, snap.meter.fractional_milli);
     crate::meter::set_bg_eco_fps(exe, snap.meter.bg_eco_fps);
     if snap.meter.existed {
@@ -1850,15 +1887,24 @@ fn undo_auto_profile(app: &mut App, s: &mut St, exe: &str, path: &str, eng_kind:
             let g_cl = g.clone();
             let _ = crate::meter::write_limit(&g_cl);
         }
-    } else {
-        if let Some(mut g) = app.cfg.meter_games.iter().find(|g| g.exe.eq_ignore_ascii_case(exe)).cloned() {
+    } else if let Some(idx) = app.cfg.meter_games.iter().position(|g| g.exe.eq_ignore_ascii_case(exe)) {
+        let drop_row = {
+            let g = &mut app.cfg.meter_games[idx];
             g.limit_mode = 0;
             g.limit_fps = 0;
+            g.limit_real = false;
+            g.inject = false;
+            g.pace_mode = 0;
             g.swap_upgrade = false;
-            let _ = crate::meter::write_limit(&g);
+            g.power.clear();
+            let g_cl = g.clone();
+            let _ = crate::meter::write_limit(&g_cl);
+            g.preset == 0 && g.hdr == 0 && g.show == 0 && g.cpu_sets == 0 && g.view == 0
+        };
+        if drop_row {
+            app.cfg.meter_games.remove(idx);
+            app.apply_pads();
         }
-        app.cfg.meter_games.retain(|g| !g.exe.eq_ignore_ascii_case(exe));
-        app.apply_pads();
     }
     if snap.fs.existed {
         if let Some(f) = app.cfg.fs_apps.iter_mut().find(|f| f.exe.eq_ignore_ascii_case(exe)) {
@@ -1867,21 +1913,6 @@ fn undo_auto_profile(app: &mut App, s: &mut St, exe: &str, path: &str, eng_kind:
         }
     } else {
         app.cfg.fs_apps.retain(|f| !f.exe.eq_ignore_ascii_case(exe));
-    }
-    if snap.engine_touched {
-        let cur = engine_opt::get(exe);
-        let prev_empty = !snap.prev_ue.is_active() && !snap.prev_unity.is_active() && snap.prev_launch_arg.is_empty();
-        if prev_empty && cur.dxvk.is_none() {
-            let _ = engine_opt::undo_game(exe);
-        } else if !path.is_empty() {
-            let exe_p = Path::new(path);
-            if eng_kind.is_unreal() {
-                let _ = engine_opt::apply_ue_opts(exe, exe_p, snap.prev_ue, app.snap.gpu.total);
-            } else if eng_kind.is_unity() {
-                let _ = engine_opt::apply_unity_opts(exe, exe_p, snap.prev_unity);
-            }
-            let _ = engine_opt::set_launch_arg(exe, &snap.prev_launch_arg);
-        }
     }
     app.cfg.save();
     s.eng_cache = None;
@@ -1950,9 +1981,10 @@ fn session_history_card(ui: &mut Ui, r: Rect, sessions: &[engine_opt::SessionMet
         let mx = rr.x + 10.0 + slot_w + 10.0;
         let mw = (rr.right() - badge_w - mx - 6.0).max(80.0);
         let metrics = format!(
-            "FPS {:.0} · 1% low {:.0} · 0,1% low {:.0} · {} {:.1}%",
+            "FPS {:.0} · 1% low {:.0} · {} {:.0} · {} {:.1}%",
             m.fps_avg,
             m.low1,
+            crate::i18n::tr("0,1% low"),
             m.low01,
             crate::i18n::tr("Engasgos"),
             m.stutter_pct
@@ -1975,7 +2007,7 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
         }
         _ => {}
     }
-    let cur = engine_opt::get(exe);
+    let cur = engine_opt::get_ui(exe);
     let adjusted = cur.is_adjusted();
     let view = engine_view(exe, path, kind, prisma_limit_fps, s);
     let opts = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

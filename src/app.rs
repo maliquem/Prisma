@@ -52,6 +52,7 @@ const TIMER_PADS: usize = 80;
 /// O aviso da gravação de macro se atualiza enquanto ela grava.
 const TIMER_MACRO: usize = 81;
 const TIMER_ANIM: usize = 82;
+const TIMER_FS_CLIP: usize = 83;
 const WM_UPDATED: u32 = WM_APP + 77;
 pub(crate) const WM_PICK_FS: u32 = WM_APP + 78;
 pub(crate) const WM_PICK_SND: u32 = WM_APP + 79;
@@ -1259,7 +1260,13 @@ fn share_start() {
     }
 }
 
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FS_CLIP_TIMER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn shutdown() {
+    if SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
+        return;
+    }
     crate::sys::hotkeys::stop();
     // O TerminateProcess não manda o Up: sem isto, tecla ou clique segurado pelo controle fica preso no Windows.
     crate::sys::remap::release_held();
@@ -1271,8 +1278,20 @@ pub fn shutdown() {
     crate::downloads::shutdown();
     crate::reminders::stop();
     crate::sys::procs::shutdown();
+    crate::sys::power::restore_all_guards();
     with(|a| a.meter.leave(&mut a.cfg));
     with(|a| {
+        if a.on(Page::Energy) && a.cfg.power_auto && a.detector.mode != Mode::Rest && !a.cfg.plan_rest.is_empty() {
+            let _ = power::set_active(&a.cfg.plan_rest);
+        }
+        for p in a.full.restore_all() {
+            crate::shader_profile::upscale_off(std::path::Path::new(&p));
+        }
+        if FS_CLIP_TIMER.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let _ = KillTimer(Some(a.hub), TIMER_FS_CLIP);
+            }
+        }
         if a.rec_start.is_some() {
             a.toggle_record(true);
         }
@@ -2214,6 +2233,8 @@ impl App {
                 self.apply_power_choice();
             }
             Page::Energy => {
+                power::restore_all_guards();
+                self.detector.release_fallbacks();
                 if self.cfg.power_auto && !self.cfg.plan_rest.is_empty() {
                     let plan = self.cfg.plan_rest.clone();
                     self.apply_plan(&plan);
@@ -2223,6 +2244,7 @@ impl App {
                 for p in self.full.restore_all() {
                     crate::shader_profile::upscale_off(std::path::Path::new(&p));
                 }
+                self.sync_fs_clip_timer();
             }
             Page::Controllers if !on => {
                 self.set_keyboard(false, None);
@@ -3035,13 +3057,14 @@ impl App {
         self.refresh_plans();
     }
 
-    pub fn set_plan_value(&mut self, plan: &Plan, index: usize, dc: bool, value: u32) {
+    pub fn set_plan_value(&mut self, plan: &Plan, index: usize, dc: bool, value: u32) -> bool {
         use crate::sys::powerplan;
-        let Some(s) = self.pw_list.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(index).cloned()) else { return };
+        let Some(s) = self.pw_list.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(index).cloned()) else { return false };
         powerplan::backup(&crate::config::data_dir().join("planos"), &plan.id);
         if !powerplan::write(&plan.guid, &s, dc, value, plan.id == self.active_plan) {
             let hint = if self.elevated { "O Windows não aceitou esse valor" } else { "Precisa do Prisma como administrador" };
-            return self.toast.info(hint);
+            self.toast.info(hint);
+            return false;
         }
         if let Some(item) = self.pw_list.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|l| l.get_mut(index)) {
             if dc {
@@ -3051,6 +3074,23 @@ impl App {
             }
         }
         self.log(&format!("plano {}: {} = {value}{}", plan.name, s.name, if dc { " na bateria" } else { "" }));
+        true
+    }
+
+    fn sync_fs_clip_timer(&self) {
+        let want = self.full.has_cursor_clip();
+        let have = FS_CLIP_TIMER.load(Ordering::Acquire);
+        if want && !have {
+            unsafe {
+                SetTimer(Some(self.hub), TIMER_FS_CLIP, 80, None);
+            }
+            FS_CLIP_TIMER.store(true, Ordering::Release);
+        } else if !want && have {
+            unsafe {
+                let _ = KillTimer(Some(self.hub), TIMER_FS_CLIP);
+            }
+            FS_CLIP_TIMER.store(false, Ordering::Release);
+        }
     }
 
     pub fn pick_report_photo(&self) {
@@ -3960,6 +4000,8 @@ impl App {
             }
             Defaults::Fullscreen => self.register_hotkeys(),
             Defaults::Energy => {
+                power::set_ext_config(power::PowerExtConfig::default());
+                let _ = power::sync_guards(&self.cfg, self.detector.mode);
                 let switched = self.apply_power_choice();
                 if !switched && (self.cfg.power_auto != prev_power.0 || !self.cfg.plan_fixed.eq_ignore_ascii_case(&prev_power.1)) {
                     crate::link::options_changed("");
@@ -4218,8 +4260,9 @@ impl App {
         let fg = unsafe { GetForegroundWindow() };
         let fg_pid = if fg.is_invalid() { 0 } else { procs::window_pid(fg) };
         let fg_exe = (fg_pid != 0).then(|| procs::image_path(fg_pid).map(|p| procs::exe_name(&p))).flatten();
-        if fg_exe.is_some() && self.on(Page::Fullscreen) {
+        if self.on(Page::Fullscreen) {
             self.full.follow(fg);
+            self.sync_fs_clip_timer();
         }
         if fg_pid != self.fg_pid {
             self.fg_pid = fg_pid;
@@ -4241,9 +4284,11 @@ impl App {
             self.hdr_watch();
         }
 
-        let ev = if self.on(Page::Capture) || self.on(Page::Energy) || self.on(Page::Optimize) || self.on(Page::Share) {
-            self.detector.tick(&self.cfg, self.snap.cpu, self.snap.gpu.util, &self.snap.groups)
+        let energy_on = self.on(Page::Energy);
+        let ev = if self.on(Page::Capture) || energy_on || self.on(Page::Optimize) || self.on(Page::Share) {
+            self.detector.tick(&self.cfg, self.snap.cpu, self.snap.gpu.util, &self.snap.groups, energy_on)
         } else {
+            self.detector.release_fallbacks();
             crate::sys::monitor::GPU_WANTED.store(false, Ordering::Relaxed);
             Event::None
         };
@@ -4322,6 +4367,7 @@ impl App {
         for p in self.full.sweep().into_iter().filter(|p| !p.is_empty()) {
             crate::shader_profile::upscale_off(std::path::Path::new(&p));
         }
+        self.sync_fs_clip_timer();
         self.retry_hotkeys();
         self.update_tick();
         if self.on(Page::Volume) {
@@ -5216,6 +5262,14 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         return LRESULT(0);
     }
     match m {
+        WM_ENDSESSION if w.0 != 0 => {
+            shutdown();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            crate::sys::fullscreen::invalidate_displays();
+            LRESULT(0)
+        }
         WM_POWERBROADCAST if matches!(w.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
             with(|a| a.rearm_hotkeys());
             LRESULT(1)
@@ -5361,6 +5415,10 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     }
                 } else if w.0 == TIMER_MACRO {
                     a.macro_tick();
+                } else if w.0 == TIMER_FS_CLIP {
+                    let fg = unsafe { GetForegroundWindow() };
+                    a.full.check_cursor_clip(fg);
+                    a.sync_fs_clip_timer();
                 } else {
                     a.hud_update();
                 }

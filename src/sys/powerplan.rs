@@ -154,7 +154,7 @@ pub fn read(scheme: &GUID) -> Vec<Setting> {
     let mut groups = guids(None, ACCESS_SUBGROUP);
     groups.push(NO_GROUP);
     for sub in groups {
-        let group = if sub == NO_GROUP { "Geral".to_string() } else { name_of(Some(&sub), None) };
+        let group = if sub == NO_GROUP { crate::i18n::tr("Geral").into_owned() } else { name_of(Some(&sub), None) };
         for id in guids(Some(&sub), ACCESS_INDIVIDUAL_SETTING) {
             let hidden = unsafe { PowerReadSettingAttributes(Some(&sub), Some(&id)) } & HIDDEN != 0;
             let kind = range(&sub, &id).unwrap_or_else(|| Kind::Options(options(&sub, &id)));
@@ -174,6 +174,7 @@ pub fn read(scheme: &GUID) -> Vec<Setting> {
 }
 
 static LOAD_GEN: AtomicU64 = AtomicU64::new(0);
+static LOAD_REQ: AtomicU64 = AtomicU64::new(0);
 
 /// Contador monotônico incrementado a cada conclusão de `load()` (impede ABA no cache de visualização).
 pub fn generation() -> u64 {
@@ -181,13 +182,19 @@ pub fn generation() -> u64 {
 }
 
 pub fn load(shared: Shared, scheme: GUID, window: isize) {
+    let req = LOAD_REQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     *shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = std::thread::Builder::new().name("plano".into()).spawn(move || {
         let list = read(&scheme);
+        if LOAD_REQ.load(Ordering::Acquire) != req {
+            return;
+        }
         *shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
         LOAD_GEN.fetch_add(1, Ordering::Release);
-        unsafe {
-            let _ = InvalidateRect(Some(HWND(window as *mut _)), None, false);
+        if window != 0 {
+            unsafe {
+                let _ = InvalidateRect(Some(HWND(window as *mut _)), None, false);
+            }
         }
     });
 }

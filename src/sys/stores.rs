@@ -164,7 +164,7 @@ fn steam(keep: &dyn Fn(&Path) -> bool) -> Vec<Entry> {
             if tool(&title) {
                 continue;
             }
-            let folder = apps.join("common").join(&dir);
+            let Some(folder) = safe_join_rel(&apps.join("common"), &dir) else { continue };
             if let Some(exe) = main_exe(&folder, &dir) {
                 out.push(Entry { name: title, path: exe.display().to_string() });
             }
@@ -267,8 +267,37 @@ fn epic() -> Vec<Entry> {
     out
 }
 
-/// Lê arquivo de texto UTF-8 ou UTF-16LE/BE (comum em manifestos XML da EA e Xbox).
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GAMING_ROOT_BYTES: u64 = 4096;
+
+/// Junta `rel` a `base` rejeitando `..`, raiz ou prefixo de drive (`C:\...`) para impedir path traversal de manifestos.
+fn safe_join_rel(base: &Path, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let norm = rel.trim().replace('/', "\\");
+    let mut out = base.to_path_buf();
+    let mut any = false;
+    for c in Path::new(&norm).components() {
+        match c {
+            Component::Normal(part) => {
+                out.push(part);
+                any = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    any.then_some(out)
+}
+
+/// Lê arquivo de texto UTF-8 ou UTF-16LE/BE (comum em manifestos XML da EA e Xbox), com limite de tamanho e sem symlinks.
 fn read_text_utf8_or_utf16(path: &Path) -> Option<String> {
+    if crate::sys::is_link(path) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let u16s: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
@@ -276,6 +305,10 @@ fn read_text_utf8_or_utf16(path: &Path) -> Option<String> {
     }
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let u16s: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return Some(String::from_utf16_lossy(&u16s));
+    }
+    if bytes.len() >= 4 && bytes[0] == b'<' && bytes[1] == 0 && bytes[3] == 0 {
+        let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         return Some(String::from_utf16_lossy(&u16s));
     }
     let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
@@ -540,7 +573,7 @@ fn ea_entry_from(install_dir: &Path, xml: &str, fallback_title: Option<&str>) ->
         return None;
     }
     for rel in &rel_exes {
-        let p = install_dir.join(rel);
+        let Some(p) = safe_join_rel(install_dir, rel) else { continue };
         let low = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if p.is_file() && low.ends_with(".exe") && !NOT_GAME.iter().any(|n| low.contains(n)) {
             return Some(Entry { name: title, path: p.display().to_string() });
@@ -550,7 +583,7 @@ fn ea_entry_from(install_dir: &Path, xml: &str, fallback_title: Option<&str>) ->
         return Some(Entry { name: title, path: exe.display().to_string() });
     }
     for rel in &rel_exes {
-        let p = install_dir.join(rel);
+        let Some(p) = safe_join_rel(install_dir, rel) else { continue };
         if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
             return Some(Entry { name: title, path: p.display().to_string() });
         }
@@ -702,7 +735,7 @@ fn xbox_entry_from(content_dir: &Path, xml: &str, folder_name: &str) -> Option<E
         return None;
     }
     for rel in &exes {
-        let p = content_dir.join(rel);
+        let Some(p) = safe_join_rel(content_dir, rel) else { continue };
         let low = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if p.is_file() && low.ends_with(".exe") && !NOT_GAME.iter().any(|n| low.contains(n)) {
             return Some(Entry { name: title, path: p.display().to_string() });
@@ -712,7 +745,7 @@ fn xbox_entry_from(content_dir: &Path, xml: &str, folder_name: &str) -> Option<E
         return Some(Entry { name: title, path: exe.display().to_string() });
     }
     for rel in &exes {
-        let p = content_dir.join(rel);
+        let Some(p) = safe_join_rel(content_dir, rel) else { continue };
         if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
             return Some(Entry { name: title, path: p.display().to_string() });
         }
@@ -742,11 +775,17 @@ fn fixed_drives() -> Vec<PathBuf> {
 fn xbox() -> Vec<Entry> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for drive in fixed_drives() {
-        if let Ok(bytes) = std::fs::read(drive.join(".GamingRoot")) {
-            if let Some(rel) = parse_gaming_root(&bytes) {
-                let p = drive.join(rel);
-                if p.is_dir() && !roots.iter().any(|r| same_dir(r, &p)) {
-                    roots.push(p);
+        let gr_path = drive.join(".GamingRoot");
+        if !crate::sys::is_link(&gr_path)
+            && std::fs::metadata(&gr_path).is_ok_and(|m| m.is_file() && m.len() <= MAX_GAMING_ROOT_BYTES)
+        {
+            if let Ok(bytes) = std::fs::read(&gr_path) {
+                if let Some(rel) = parse_gaming_root(&bytes) {
+                    if let Some(p) = safe_join_rel(&drive, &rel) {
+                        if p.is_dir() && !roots.iter().any(|r| same_dir(r, &p)) {
+                            roots.push(p);
+                        }
+                    }
                 }
             }
         }

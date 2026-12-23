@@ -6452,3 +6452,94 @@ Nenhum ajuste aplicável ao perfil selecionado foi encontrado no .json.	No setti
 {} bibliotecas Steam	{} Steam libraries
 Limpar todos os caches de shaders?	Clear all shader caches?
 Remove NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache e Steam Shader Cache. Arquivos em uso são pulados com segurança.	Removes NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache, and Steam Shader Cache. Files in use are safely skipped.
+({} × {}) agora está em {} Hz. Se você não confirmar, o Prisma volta para {} Hz em {} s.	({} × {}) is now at {} Hz. If you do not confirm, Prisma reverts to {} Hz in {} s.
+1 jogo importado das lojas.	1 game imported from stores.
+{} jogos importados das lojas.	{} games imported from stores.
+1 sessão	1 session
+60 Hz bateria	60 Hz battery
+60 Hz na bateria	60 Hz on battery
+Anterior	Previous
+Ao tirar da tomada em repouso, aplica modo econômico (EPP 80 e boost desligado na bateria) e restaura ao reconectar o carregador.	When unplugged while idle, applies power-saving mode (EPP 80 and boost off on battery) and restores when reconnected to AC.
+Atual	Current
+Backup do plano restaurado	Plan backup restored
+Boost desligado	Boost off
+Buscando lojas…	Scanning stores…
+Campanha	Campaign
+Campanha · Fluidez Constante	Campaign · Steady Smoothness
+Competitivo · Menor Latência	Competitive · Lowest Latency
+Conflito de FPS: GameUserSettings.ini limita a {} FPS (Prisma: {} FPS). Deixe sem limite no jogo.	FPS conflict: GameUserSettings.ini caps at {} FPS (Prisma: {} FPS). Leave uncapped in-game.
+Desfazer perfil	Undo profile
+Desktop (sem bateria)	Desktop (no battery)
+Eco bateria	Battery eco
+Economia automática na bateria	Automatic battery saver
+Economia na bateria	Battery saver
+Encaixe só para este programa (ou Padrão para seguir a escolha global).	Fit mode only for this app (or Default to follow the global setting).
+Essenciais	Essentials
+Essenciais (CPU / PCIe / USB)	Essentials (CPU / PCIe / USB)
+Esta taxa de atualização já está ativa	This refresh rate is already active
+Este PC usa Modern Standby (S0): o Windows oculta planos clássicos extras e gerencia estados de repouso dinamicamente. Os planos do Prisma funcionam normalmente a partir do Equilibrado.	This PC uses Modern Standby (S0): Windows hides extra classic plans and manages idle states dynamically. Prisma plans work normally based on Balanced.
+Este monitor está em {} Hz, mas suporta até {} Hz nesta resolução.	This monitor is at {} Hz, but supports up to {} Hz at this resolution.
+Estável	Stable
+Forçar carga total de texturas (=1) causa estouro de VRAM e engasgos	Forcing full texture loading (=1) causes VRAM overflow and stutters
+Forçar r.FinishCurrentFrame!=0 destrói paralelismo CPU/GPU e derruba FPS	Forcing r.FinishCurrentFrame!=0 breaks CPU/GPU parallelism and drops FPS
+Guardião térmico suave	Soft thermal guard
+Histórico de sessões	Session history
+Hz máx. em jogos	Max Hz in games
+Hz máximo ao abrir jogo	Max Hz when launching a game
+Importar das lojas	Import from stores
+Inteira	Integer
+Lojas atualizadas na lista.	Stores updated in the list.
+Manter	Keep
+Manter nova taxa de atualização?	Keep new refresh rate?
+Manter {} Hz ({}s)	Keep {} Hz ({}s)
+Melhorou	Improved
+Modern Standby S0	Modern Standby S0
+Modo gráfico não suportado por este monitor	Display mode not supported by this monitor
+Monitor alvo: abre o jogo em tela cheia neste monitor.	Target monitor: opens the game fullscreen on this monitor.
+Monitor ou taxa de atualização inválida	Invalid monitor or refresh rate
+Monitor ou taxa inválida	Invalid monitor or rate
+Monitores e taxa de atualização (Hz)	Monitors & refresh rate (Hz)
+Máx {} Hz	Max {} Hz
+Nenhum jogo. Use Importar das lojas, Adicionar ou Escanear pasta.	No games yet. Use Import from stores, Add, or Scan folder.
+Não consegui salvar o diário de backup antes de editar o arquivo.	Could not save the backup journal before editing the file.
+Não foi possível consultar a taxa atual do monitor	Could not query the monitor's current refresh rate
+Não foi possível gravar a taxa nas configurações do Windows	Could not save the refresh rate to Windows settings
+Não foi possível ler o modo atual do monitor	Could not read the monitor's current display mode
+Não foi possível restaurar o backup do plano	Could not restore the plan backup
+O Windows pediu reinício para aplicar esta taxa	Windows requested a restart to apply this refresh rate
+O driver recusou a troca de taxa (código {})	The driver rejected the refresh rate change (code {})
+Otimizações da engine, histórico de sessões, limitador de FPS, energia e núcleos da CPU	Engine optimizations, session history, FPS limiter, power, and CPU cores
+Parâmetro de vídeo recusado pelo driver	Display parameter rejected by the driver
+Perfil aplicado: {} (reversível em 1 clique).	Profile applied: {} (1-click reversible).
+Perfil automático desfeito.	Auto profile undone.
+Perfil rápido	Quick profile
+Portátil · Silencioso	Portable · Quiet
+Proteção & Portátil	Protection & Portable
+Proteção térmica & Modo portátil	Thermal protection & Portable mode
+Reduz a tela principal para 60 Hz na bateria fora de jogos e restaura ao ligar na tomada ou abrir jogo.	Lowers the primary display to 60 Hz on battery outside games and restores when plugged in or launching a game.
+Restaura o arquivo .pow salvo antes da primeira edição deste plano	Restores the .pow file saved before the first edit of this plan
+Restaurar backup	Restore backup
+Restaurar backup do plano	Restore plan backup
+Reverter ({} Hz)	Revert ({} Hz)
+Sai em 15 s ao fechar o jogo, segura {} s no Alt+Tab e volta da carga em 60 s.	Exits 15 s after closing the game, holds {} s on Alt+Tab, and leaves load after 60 s.
+Se CPU ou GPU passar do teto por 4 s, reduz o boost para Eficiente (ou Desligado a +4 °C) e restaura automaticamente ao esfriar.	If CPU or GPU exceeds the cap for 4 s, lowers boost to Efficient (or Off at +4 °C) and restores automatically once cooled.
+Segurar Modo Jogo no Alt+Tab	Hold Game Mode on Alt+Tab
+Segurar Modo Jogo no Alt+Tab enquanto o jogo continuar aberto; ao fechar o jogo, volta ao repouso em 15 s.	Holds Game Mode on Alt+Tab while the game stays open; returns to Rest 15 s after closing the game.
+Segurar no Alt+Tab	Hold on Alt+Tab
+Sem gargalo	No bottleneck
+Sem sensor PawnIO	No PawnIO sensor
+Sobe o monitor para a taxa máxima suportada quando um jogo em tela cheia estiver ativo e restaura ao sair.	Raises the monitor to its maximum supported refresh rate while a fullscreen game is active and restores on exit.
+Suavizando boost	Softening boost
+Subir para {} Hz	Raise to {} Hz
+Taxa confirmada: {} Hz	Refresh rate confirmed: {} Hz
+Taxa revertida para {} Hz	Refresh rate reverted to {} Hz
+Taxa revertida para {} Hz ({})	Refresh rate reverted to {} Hz ({})
+Teto	Cap
+Todos os jogos das lojas já estão na lista.	All store games are already in the list.
+Tomada ≠ Bateria	AC ≠ Battery
+Travar mouse	Lock cursor
+Travar mouse: mantém o cursor dentro da janela enquanto o jogo estiver em foco. Solta automaticamente no Alt+Tab ou ao restaurar.	Lock cursor: keeps the cursor inside the window while the game is focused. Releases automatically on Alt+Tab or restore.
+Troca a taxa de atualização com confirmação segura de 15 s (reverte sozinho se a tela apagar).	Switches refresh rate with a safe 15 s confirmation (reverts automatically if the screen goes blank).
+Use "Importar das lojas" para achar jogos da Steam, Epic, GOG, Ubisoft, EA e Xbox direto no PC (mesmo sem o Prisma Launcher aberto).	Use "Import from stores" to find Steam, Epic, GOG, Ubisoft, EA, and Xbox games directly on your PC (even without Prisma Launcher open).
+Volta todas as opções deste plano para como estavam antes da primeira edição no Prisma.	Restores all settings in this plan to how they were before the first edit in Prisma.
+Última	Latest

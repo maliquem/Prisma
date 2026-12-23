@@ -17,6 +17,7 @@ fn dump_path() -> PathBuf {
 }
 
 unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
+    let _ = windows::Win32::UI::WindowsAndMessaging::ClipCursor(None);
     if let Some(path) = DUMP.get() {
         if let Ok(f) = CreateFileW(path, FILE_GENERIC_WRITE.0, FILE_SHARE_NONE, None, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, None) {
             let e = MINIDUMP_EXCEPTION_INFORMATION {
@@ -38,6 +39,9 @@ pub fn install() {
         SetUnhandledExceptionFilter(Some(on_crash));
     }
     std::panic::set_hook(Box::new(|p| {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ClipCursor(None);
+        }
         use std::io::Write;
         let path = crate::config::data_dir().join("acoes.log");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

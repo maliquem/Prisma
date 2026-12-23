@@ -237,8 +237,15 @@ impl CpuTemp {
         let temp = match self.vendor {
             Vendor::Amd => {
                 // Mesma trava dos outros programas que leem este sensor, para não misturar as leituras.
-                let locked = !self.pci.is_invalid()
-                    && matches!(unsafe { WaitForSingleObject(self.pci, 20) }, WAIT_OBJECT_0 | WAIT_ABANDONED);
+                let locked = if !self.pci.is_invalid() {
+                    if matches!(unsafe { WaitForSingleObject(self.pci, 20) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                        true
+                    } else {
+                        return None;
+                    }
+                } else {
+                    false
+                };
                 let raw = self.call("ioctl_read_smn", &[AMD_TCTL]);
                 if locked {
                     unsafe {

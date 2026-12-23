@@ -371,6 +371,30 @@ pub fn get(exe: &str) -> GameOpt {
     with_store(|st| st.games.get(&k).cloned().unwrap_or_default())
 }
 
+/// Lê o estado de Engine para pintura da UI sem clonar `FileBackup::original` (pode ter dezenas de KB).
+pub fn get_ui(exe: &str) -> GameOpt {
+    let k = key_of(exe);
+    with_store(|st| {
+        st.games
+            .get(&k)
+            .map(|g| GameOpt {
+                launch_arg: g.launch_arg.clone(),
+                ue: g.ue.clone(),
+                unity: g.unity.clone(),
+                file_backup: g.file_backup.as_ref().map(|b| FileBackup {
+                    path: b.path.clone(),
+                    existed: b.existed,
+                    original: String::new(),
+                    applied_sha256: b.applied_sha256.clone(),
+                }),
+                dxvk: g.dxvk.clone(),
+                baseline: g.baseline.clone(),
+                auto_profile: g.auto_profile.clone(),
+            })
+            .unwrap_or_default()
+    })
+}
+
 fn is_adjusted_in(st: &Store, exe: &str) -> bool {
     let k = key_of(exe);
     st.games.get(&k).is_some_and(GameOpt::is_adjusted)
@@ -514,9 +538,9 @@ pub fn compute_auto_profile_targets(
                 fs_auto: Some(true),
                 power_mode: 0,
                 ue_allow_tearing: false,
-                ue_pool_auto: engine.is_unreal(),
+                ue_pool_auto: !protected && engine.is_unreal(),
                 unity_gfx_jobs: 0,
-                unity_gc_slice_ms: if engine.is_unity() { 3 } else { 0 },
+                unity_gc_slice_ms: if !protected && engine.is_unity() { 3 } else { 0 },
             }
         }
         AutoProfileKind::Portable => {
@@ -586,7 +610,8 @@ pub fn set_launch_arg(exe: &str, arg: &str) -> Result<(), String> {
 
 /// Texto pronto para colar em Opções de Inicialização da Steam (`None` se nem wrapper nem argumento estiver ativo).
 pub fn steam_launch_option(exe: &str, needs_wrapper: bool) -> Option<String> {
-    let arg = get(exe).launch_arg;
+    let k = key_of(exe);
+    let arg = with_store(|st| st.games.get(&k).map(|g| g.launch_arg.clone()).unwrap_or_default());
     let valid_arg = (!arg.is_empty() && is_allowed_launch_arg(&arg)).then_some(arg);
     match (needs_wrapper, valid_arg) {
         (true, Some(a)) => Some(format!("{} {a}", crate::sys::autohdr::launch_option())),
@@ -967,6 +992,7 @@ fn render_ue_ini(base: &str, opts: &UeOpts, pool: u32) -> (String, usize) {
     (patch_ue_engine_ini(&stripped, opts, pool), removed)
 }
 
+#[cfg(test)]
 fn apply_file_patch_with(
     store: &mut Store,
     exe: &str,
@@ -1024,7 +1050,102 @@ fn apply_file_patch_with(
 
 fn apply_file_patch(exe: &str, path: &Path, make: impl FnOnce(&str) -> String, update_entry: impl FnOnce(&mut GameOpt)) -> Result<(), String> {
     let snap = latest_metric(exe);
-    mutate_store(|st| apply_file_patch_with(st, exe, path, snap, make, update_entry))
+    let mut g = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = g.get_or_insert_with(|| load_store_from(&store_path()));
+    if path.exists() && is_readonly(path) {
+        return Err(tr("O arquivo está somente leitura: {}").replace("{}", &path.display().to_string()));
+    }
+    let existed = path.is_file();
+    let current = if existed {
+        std::fs::read_to_string(path).map_err(|e| format!("{e}"))?
+    } else {
+        String::new()
+    };
+    let k = key_of(exe);
+    let prev_entry = st.games.get(&k).cloned();
+    let existing_backup = prev_entry.as_ref().and_then(|e| e.file_backup.clone());
+    let same_unmodified = existing_backup
+        .as_ref()
+        .is_some_and(|b| b.path.eq_ignore_ascii_case(&path.to_string_lossy()) && !b.applied_sha256.is_empty() && sha256_str(&current) == b.applied_sha256);
+    let base_text = if same_unmodified {
+        existing_backup.as_ref().map(|b| b.original.clone()).unwrap_or_else(|| current.clone())
+    } else {
+        current.clone()
+    };
+    let patched = make(&base_text);
+    let applied_sha = sha256_str(&patched);
+    if applied_sha.is_empty() {
+        return Err(tr("Não consegui calcular o hash do arquivo salvo.").into_owned());
+    }
+    // Persiste o diário com o backup original ANTES de alterar o arquivo do jogo (evita perda do backup se o disco falhar).
+    {
+        let entry = st.games.entry(k.clone()).or_default();
+        if entry.baseline.is_none() {
+            entry.baseline = snap;
+        }
+        if same_unmodified {
+            if let Some(b) = entry.file_backup.as_mut() {
+                b.applied_sha256 = applied_sha;
+            }
+        } else {
+            entry.file_backup = Some(FileBackup {
+                path: path.to_string_lossy().into_owned(),
+                existed,
+                original: current,
+                applied_sha256: applied_sha,
+            });
+        }
+        update_entry(entry);
+    }
+    let sp = store_path();
+    if !save_store_to(&sp, st) {
+        match prev_entry {
+            Some(old) => {
+                st.games.insert(k, old);
+            }
+            None => {
+                st.games.remove(&k);
+            }
+        }
+        return Err(tr("Não consegui salvar o diário de backup antes de editar o arquivo.").into_owned());
+    }
+    if let Err(e) = write_safe(path, &patched) {
+        match prev_entry {
+            Some(old) => {
+                st.games.insert(k, old);
+            }
+            None => {
+                st.games.remove(&k);
+            }
+        }
+        let _ = save_store_to(&sp, st);
+        return Err(format!("{e}"));
+    }
+    Ok(())
+}
+
+/// Restaura apenas o arquivo de configuração (`Engine.ini` / `boot.config`) a partir do `file_backup`,
+/// preservando DXVK, `launch_arg` e `auto_profile` quando existirem.
+pub fn restore_file_only(exe: &str) -> Result<(), String> {
+    let k = key_of(exe);
+    mutate_store(|st| {
+        let backup = st.games.get(&k).and_then(|g| g.file_backup.clone());
+        if let Some(b) = &backup {
+            restore_file_backup(b)?;
+        }
+        if let Some(entry) = st.games.get_mut(&k) {
+            entry.ue = UeOpts::default();
+            entry.unity = UnityOpts::default();
+            entry.file_backup = None;
+            if let Some(ap) = entry.auto_profile.as_mut() {
+                ap.engine_touched = false;
+            }
+            if !entry.is_adjusted() && entry.baseline.is_none() && entry.auto_profile.is_none() {
+                st.games.remove(&k);
+            }
+        }
+        Ok(())
+    })
 }
 
 pub fn apply_ue_opts(exe: &str, exe_path: &Path, opts: UeOpts, vram_bytes: u64) -> Result<(), String> {
@@ -1139,6 +1260,7 @@ pub fn pe_is_64bit(path: &Path) -> Option<bool> {
     }
 }
 
+#[cfg(test)]
 pub fn pe_is_64bit_bytes(data: &[u8]) -> Option<bool> {
     if data.len() < 0x40 || &data[0..2] != b"MZ" {
         return None;
@@ -2125,6 +2247,10 @@ mod tests {
         let camp_u = compute_auto_profile_targets(AutoProfileKind::Campaign, 60.0, EngineKind::UnityIl2Cpp, false);
         assert_eq!(camp_u.limit_fps, 50);
         assert_eq!(camp_u.unity_gc_slice_ms, 3);
+        let camp_ac_ue = compute_auto_profile_targets(AutoProfileKind::Campaign, 144.0, EngineKind::Unreal5, true);
+        assert!(!camp_ac_ue.ue_pool_auto);
+        let camp_ac_u = compute_auto_profile_targets(AutoProfileKind::Campaign, 60.0, EngineKind::UnityIl2Cpp, true);
+        assert_eq!(camp_ac_u.unity_gc_slice_ms, 0);
 
         // Portátil -> 40..=60 FPS + bg_eco_fps = 15 + plano repouso
         let port = compute_auto_profile_targets(AutoProfileKind::Portable, 90.0, EngineKind::Unknown, true);

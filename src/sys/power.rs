@@ -856,6 +856,8 @@ struct GuardRuntime {
     thermal: ThermalGuard,
     battery: BatteryEcoGuard,
     status: GuardStatus,
+    thermal_backoff: Option<Instant>,
+    battery_backoff: Option<Instant>,
 }
 
 impl GuardRuntime {
@@ -869,6 +871,8 @@ impl GuardRuntime {
                 has_sensor: false,
                 battery_eco_active: false,
             },
+            thermal_backoff: None,
+            battery_backoff: None,
         }
     }
 }
@@ -916,10 +920,16 @@ pub fn notify_scheme_modified(scheme: &GUID) {
 }
 
 fn write_boost(scheme: &GUID, ac: u32, dc: u32, reactivate_if_active: bool) -> bool {
+    let prev_ac = read_ac(scheme, &BOOST_MODE);
     let ok = unsafe {
-        let a = PowerWriteACValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), ac).0 == 0;
-        let d = PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), dc) == 0;
-        a && d
+        if PowerWriteACValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), ac).0 != 0 {
+            false
+        } else if PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), dc) != 0 {
+            let _ = PowerWriteACValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), prev_ac);
+            false
+        } else {
+            true
+        }
     };
     if ok && reactivate_if_active && active().is_some_and(|cur| cur.eq_ignore_ascii_case(&guid_str(scheme))) {
         unsafe {
@@ -930,10 +940,16 @@ fn write_boost(scheme: &GUID, ac: u32, dc: u32, reactivate_if_active: bool) -> b
 }
 
 fn write_dc_eco(scheme: &GUID, dc_epp: u32, dc_boost: u32, reactivate_if_active: bool) -> bool {
+    let prev_epp = read_dc(scheme, &EPP);
     let ok = unsafe {
-        let e = PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&EPP), dc_epp) == 0;
-        let b = PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), dc_boost) == 0;
-        e && b
+        if PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&EPP), dc_epp) != 0 {
+            false
+        } else if PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), dc_boost) != 0 {
+            let _ = PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&EPP), prev_epp);
+            false
+        } else {
+            true
+        }
     };
     if ok && reactivate_if_active && active().is_some_and(|cur| cur.eq_ignore_ascii_case(&guid_str(scheme))) {
         unsafe {
@@ -983,36 +999,48 @@ fn tick_guards_inner(
     // 1) Modo Eco automático na bateria (DC).
     match rt.battery.step(ext.battery_eco_on, has_bat, ac, mode, cfg.power_auto, defer_battery_engage) {
         BatteryEcoAction::Engage => {
-            let prev_scheme = active();
-            let target_id = if !cfg.plan_rest.is_empty() && parse_guid(&cfg.plan_rest).is_some() {
-                if prev_scheme.as_deref().map_or(true, |p| !p.eq_ignore_ascii_case(&cfg.plan_rest)) {
-                    let _ = set_active(&cfg.plan_rest);
-                    changed_plan = true;
-                }
-                Some(cfg.plan_rest.clone())
+            if rt.battery_backoff.is_some_and(|until| now < until) {
+                // Evita storm 1 Hz sem elevação até expirar o backoff.
             } else {
-                prev_scheme.clone()
-            };
-            if let Some(g) = target_id.as_deref().and_then(parse_guid) {
-                let orig_dc_epp = read_dc(&g, &EPP);
-                let orig_dc_boost = rt
-                    .thermal
-                    .saved
-                    .filter(|s| s.scheme == g)
-                    .map_or_else(|| read_dc(&g, &BOOST_MODE), |s| s.dc);
-                if write_dc_eco(&g, orig_dc_epp.max(80), 0, true) {
-                    // Com troca automática ligada em repouso, nunca gravar `plan_game` como destino de volta.
-                    let safe_prev = prev_scheme.filter(|p| {
-                        !(cfg.power_auto && !cfg.plan_game.is_empty() && p.eq_ignore_ascii_case(&cfg.plan_game))
-                    });
-                    rt.battery.saved = Some(BatteryEcoSaved {
-                        prev_scheme: safe_prev,
-                        tuned_scheme: g,
-                        orig_dc_epp,
-                        orig_dc_boost,
-                    });
-                    changed_plan = true;
-                    journal_dirty = true;
+                let prev_scheme = active();
+                let mut switched_scheme = false;
+                let target_id = if !cfg.plan_rest.is_empty() && parse_guid(&cfg.plan_rest).is_some() {
+                    if prev_scheme.as_deref().map_or(true, |p| !p.eq_ignore_ascii_case(&cfg.plan_rest)) {
+                        switched_scheme = set_active(&cfg.plan_rest);
+                    }
+                    Some(cfg.plan_rest.clone())
+                } else {
+                    prev_scheme.clone()
+                };
+                if let Some(g) = target_id.as_deref().and_then(parse_guid) {
+                    let orig_dc_epp = read_dc(&g, &EPP);
+                    let orig_dc_boost = rt
+                        .thermal
+                        .saved
+                        .filter(|s| s.scheme == g)
+                        .map_or_else(|| read_dc(&g, &BOOST_MODE), |s| s.dc);
+                    if write_dc_eco(&g, orig_dc_epp.max(80), 0, true) {
+                        // Com troca automática ligada em repouso, nunca gravar `plan_game` como destino de volta.
+                        let safe_prev = prev_scheme.filter(|p| {
+                            !(cfg.power_auto && !cfg.plan_game.is_empty() && p.eq_ignore_ascii_case(&cfg.plan_game))
+                        });
+                        rt.battery.saved = Some(BatteryEcoSaved {
+                            prev_scheme: safe_prev,
+                            tuned_scheme: g,
+                            orig_dc_epp,
+                            orig_dc_boost,
+                        });
+                        rt.battery_backoff = None;
+                        changed_plan = true;
+                        journal_dirty = true;
+                    } else {
+                        if switched_scheme {
+                            if let Some(prev) = &prev_scheme {
+                                let _ = set_active(prev);
+                            }
+                        }
+                        rt.battery_backoff = Some(now + Duration::from_secs(30));
+                    }
                 }
             }
         }
@@ -1049,14 +1077,22 @@ fn tick_guards_inner(
     let active_guid = active().and_then(|id| parse_guid(&id));
     match rt.thermal.step(ext, now, cpu_temp, gpu_temp, active_guid) {
         ThermalAction::Apply { target_boost } => {
-            if let Some(scheme) = active_guid {
+            if rt.thermal_backoff.is_some_and(|until| now < until) {
+                // Evita retry storm 1 Hz sem elevação.
+            } else if let Some(scheme) = active_guid {
+                let bat_orig_dc_boost = rt
+                    .battery
+                    .saved
+                    .as_ref()
+                    .filter(|b| b.tuned_scheme == scheme)
+                    .map(|b| b.orig_dc_boost);
                 let saved = rt.thermal.saved.unwrap_or_else(|| SavedBoost {
                     scheme,
                     ac: read_ac(&scheme, &BOOST_MODE),
-                    dc: read_dc(&scheme, &BOOST_MODE),
+                    dc: bat_orig_dc_boost.unwrap_or_else(|| read_dc(&scheme, &BOOST_MODE)),
                 });
                 let new_ac = stepped_boost(saved.ac, target_boost);
-                let new_dc = if rt.battery.saved.as_ref().is_some_and(|b| b.tuned_scheme == scheme) {
+                let new_dc = if bat_orig_dc_boost.is_some() {
                     0
                 } else {
                     stepped_boost(saved.dc, target_boost)
@@ -1064,8 +1100,11 @@ fn tick_guards_inner(
                 if new_ac != saved.ac || new_dc != saved.dc {
                     if write_boost(&scheme, new_ac, new_dc, true) {
                         rt.thermal.note_applied(saved, target_boost);
+                        rt.thermal_backoff = None;
                         changed_plan = true;
                         journal_dirty = true;
+                    } else {
+                        rt.thermal_backoff = Some(now + Duration::from_secs(30));
                     }
                 } else {
                     rt.thermal.note_noop(target_boost);
@@ -1107,10 +1146,9 @@ pub fn sync_guards(cfg: &Config, mode: Mode) -> bool {
     tick_guards_inner(cfg, &ext, mode, Instant::now(), None, None, false)
 }
 
-fn restore_all_guards() {
-    let Ok(mut rt) = guard_rt().lock() else {
-        return;
-    };
+/// Restaura imediatamente qualquer override ativo do Guardião Térmico ou Modo Eco na bateria.
+pub fn restore_all_guards() {
+    let mut rt = guard_rt().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = rt.thermal.take_saved_for_restore() {
         let _ = write_boost(&s.scheme, s.ac, s.dc, true);
     }
@@ -1120,6 +1158,8 @@ fn restore_all_guards() {
             let _ = set_active(prev);
         }
     }
+    rt.thermal_backoff = None;
+    rt.battery_backoff = None;
     rt.status.thermal = ThermalState::Off;
     rt.status.battery_eco_active = false;
     sync_journal_file(None, None);
@@ -1298,6 +1338,9 @@ fn apply_settings(g: &GUID, name: &str, desc: &str, vals: &[Entry]) -> bool {
         unsafe {
             let _ = PowerSetActiveScheme(None, Some(g));
         }
+    }
+    if core_ok > 0 {
+        notify_scheme_modified(g);
     }
     core_ok == 4
 }
@@ -1624,6 +1667,8 @@ impl Detector {
             return None;
         }
         if let Some(fresh) = read_cached_temp(&SNAP_GPU_BITS, &SNAP_GPU_MS, Duration::from_secs(3)) {
+            self.fallback_gpu = None;
+            self.fallback_gpu_at = None;
             return Some(fresh);
         }
         if self.fallback_gpu.is_none() && self.fallback_gpu_at.map_or(true, |t| t.elapsed().as_secs() >= 30) {
@@ -1637,8 +1682,16 @@ impl Detector {
             .map(|t| t as f32)
     }
 
+    /// Solta os handles de fallback térmico (PawnIO/KMT) quando a aba Energia é desligada.
+    pub fn release_fallbacks(&mut self) {
+        self.fallback_cpu = None;
+        self.fallback_cpu_at = None;
+        self.fallback_gpu = None;
+        self.fallback_gpu_at = None;
+    }
+
     /// `groups` traz a GPU de cada programa: jogo é quem desenha, não quem divide a tela com ele.
-    pub fn tick(&mut self, cfg: &Config, cpu: f32, gpu: f32, groups: &[crate::sys::monitor::Group]) -> Event {
+    pub fn tick(&mut self, cfg: &Config, cpu: f32, gpu: f32, groups: &[crate::sys::monitor::Group], energy_on: bool) -> Event {
         let now = Instant::now();
         let ext = ext_config();
         self.prune(procs::is_alive);
@@ -1703,10 +1756,21 @@ impl Detector {
             }
         }
 
-        let extra_cpu = self.poll_fallback_cpu(ext.thermal_guard_on);
-        let extra_gpu = self.poll_fallback_gpu(ext.thermal_guard_on);
-        let defer_bat_engage = !matches!(event, Event::None);
-        let _ = tick_guards_inner(cfg, &ext, self.mode, now, extra_cpu, extra_gpu, defer_bat_engage);
+        if energy_on {
+            let extra_cpu = self.poll_fallback_cpu(ext.thermal_guard_on);
+            let extra_gpu = self.poll_fallback_gpu(ext.thermal_guard_on);
+            let defer_bat_engage = !matches!(event, Event::None);
+            let _ = tick_guards_inner(cfg, &ext, self.mode, now, extra_cpu, extra_gpu, defer_bat_engage);
+        } else {
+            self.fallback_cpu = None;
+            self.fallback_cpu_at = None;
+            self.fallback_gpu = None;
+            self.fallback_gpu_at = None;
+            let st = guard_status();
+            if st.battery_eco_active || st.thermal != ThermalState::Off {
+                restore_all_guards();
+            }
+        }
         event
     }
 }

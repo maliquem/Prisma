@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -153,7 +153,7 @@ impl FullscreenExtConfig {
     }
 }
 
-static EXT_CFG: Mutex<Option<FullscreenExtConfig>> = Mutex::new(None);
+static EXT_CFG: Mutex<Option<Arc<FullscreenExtConfig>>> = Mutex::new(None);
 
 fn ext_config_path() -> std::path::PathBuf {
     crate::config::data_dir().join("fullscreen_ext.json")
@@ -163,29 +163,42 @@ fn ext_config_path() -> std::path::PathBuf {
 fn with_ext_config<R>(f: impl FnOnce(&FullscreenExtConfig) -> R) -> R {
     let mut guard = EXT_CFG.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = guard.get_or_insert_with(|| {
-        std::fs::read_to_string(ext_config_path())
-            .map(|s| FullscreenExtConfig::from_json(&s))
-            .unwrap_or_default()
+        Arc::new(
+            std::fs::read_to_string(ext_config_path())
+                .map(|s| FullscreenExtConfig::from_json(&s))
+                .unwrap_or_default(),
+        )
     });
     f(cfg)
 }
 
-/// Lê a configuração estendida do cache em memória (0 I/O de disco por quadro).
-pub fn ext_config() -> FullscreenExtConfig {
-    with_ext_config(Clone::clone)
+/// Lê a configuração estendida do cache em memória via `Arc` (0 alocações por quadro).
+pub fn ext_config() -> Arc<FullscreenExtConfig> {
+    let mut guard = EXT_CFG.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = guard.get_or_insert_with(|| {
+        Arc::new(
+            std::fs::read_to_string(ext_config_path())
+                .map(|s| FullscreenExtConfig::from_json(&s))
+                .unwrap_or_default(),
+        )
+    });
+    Arc::clone(cfg)
 }
 
 /// Atualiza a configuração estendida em memória e grava atomicamente em `fullscreen_ext.json`.
-pub fn update_ext_config<F: FnOnce(&mut FullscreenExtConfig)>(f: F) -> FullscreenExtConfig {
+pub fn update_ext_config<F: FnOnce(&mut FullscreenExtConfig)>(f: F) -> Arc<FullscreenExtConfig> {
     let mut guard = EXT_CFG.lock().unwrap_or_else(|e| e.into_inner());
-    let cfg = guard.get_or_insert_with(|| {
-        std::fs::read_to_string(ext_config_path())
-            .map(|s| FullscreenExtConfig::from_json(&s))
-            .unwrap_or_default()
-    });
-    f(cfg);
+    let mut next = guard
+        .as_ref()
+        .map(|a| (**a).clone())
+        .unwrap_or_else(|| {
+            std::fs::read_to_string(ext_config_path())
+                .map(|s| FullscreenExtConfig::from_json(&s))
+                .unwrap_or_default()
+        });
+    f(&mut next);
     // Normaliza chaves em minúsculas e remove entradas idênticas ao padrão para manter o JSON enxuto.
-    let cleaned: HashMap<String, AppFsExt> = std::mem::take(&mut cfg.per_app)
+    let cleaned: HashMap<String, AppFsExt> = std::mem::take(&mut next.per_app)
         .into_iter()
         .filter_map(|(k, mut v)| {
             let key = k.trim().to_ascii_lowercase();
@@ -197,8 +210,9 @@ pub fn update_ext_config<F: FnOnce(&mut FullscreenExtConfig)>(f: F) -> Fullscree
             (!key.is_empty() && !v.is_default()).then_some((key, v))
         })
         .collect();
-    cfg.per_app = cleaned;
-    let snapshot = cfg.clone();
+    next.per_app = cleaned;
+    let snapshot = Arc::new(next);
+    *guard = Some(Arc::clone(&snapshot));
     drop(guard);
     let path = ext_config_path();
     if let Some(parent) = path.parent() {
@@ -315,7 +329,7 @@ pub fn decide_auto_hz(
     AutoHzTarget::KeepOriginal
 }
 
-static DISPLAY_CACHE: Mutex<Option<(Instant, Vec<DisplayInfo>)>> = Mutex::new(None);
+static DISPLAY_CACHE: Mutex<Option<(Instant, Arc<[DisplayInfo]>)>> = Mutex::new(None);
 static PENDING_HZ: Mutex<Option<PendingHzConfirm>> = Mutex::new(None);
 static LAST_REVERTED_HZ: Mutex<Option<PendingHzConfirm>> = Mutex::new(None);
 static MANUAL_HZ_GEN: AtomicU64 = AtomicU64::new(0);
@@ -522,18 +536,18 @@ fn enumerate_displays_uncached() -> Vec<DisplayInfo> {
     list
 }
 
-/// Lista monitores ativos com cache de 3 s (evita `EnumDisplaySettingsExW` por quadro na UI).
-pub fn displays() -> Vec<DisplayInfo> {
+/// Lista monitores ativos com cache de 3 s via `Arc` (evita `EnumDisplaySettingsExW` e clones por quadro na UI).
+pub fn displays() -> Arc<[DisplayInfo]> {
     let guard = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, list)) = guard.as_ref() {
         if at.elapsed() < DISPLAY_CACHE_TTL {
-            return list.clone();
+            return Arc::clone(list);
         }
     }
     drop(guard);
-    let fresh = enumerate_displays_uncached();
+    let fresh: Arc<[DisplayInfo]> = Arc::from(enumerate_displays_uncached());
     let mut guard = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((Instant::now(), fresh.clone()));
+    *guard = Some((Instant::now(), Arc::clone(&fresh)));
     fresh
 }
 
@@ -647,9 +661,9 @@ pub fn apply_refresh_hz(
         }
     };
     let friendly_name = displays()
-        .into_iter()
+        .iter()
         .find(|d| d.gdi_name.eq_ignore_ascii_case(gdi_name))
-        .map(|d| d.friendly_name)
+        .map(|d| d.friendly_name.clone())
         .unwrap_or_else(|| gdi_fallback_name(gdi_name));
 
     // Aplica somente na sessão atual (sem `CDS_UPDATEREGISTRY`) até o usuário clicar em "Manter".
@@ -976,7 +990,7 @@ impl Fullscreenizer {
         let battery = battery_60hz && on_battery();
         let any_game_active = self.saved.values().any(|s| !s.was_iconic);
 
-        for d in &disps {
+        for d in disps.iter() {
             let key = d.gdi_name.to_ascii_lowercase();
             let game_on_this = self
                 .saved
@@ -1000,20 +1014,22 @@ impl Fullscreenizer {
                     if self.auto_hz_applied.get(&key).copied() == Some(want_hz) {
                         continue;
                     }
-                    self.auto_hz_saved
-                        .entry(key.clone())
-                        .or_insert_with(|| (d.gdi_name.clone(), d.width, d.height, d.current_hz));
+                    let already_saved = self.auto_hz_saved.contains_key(&key);
                     if d.current_hz == want_hz
                         || set_display_hz_raw(&d.gdi_name, d.width, d.height, want_hz, CDS_TYPE(0)).is_ok()
                     {
+                        if !already_saved {
+                            self.auto_hz_saved
+                                .insert(key.clone(), (d.gdi_name.clone(), d.width, d.height, d.current_hz));
+                        }
                         self.auto_hz_applied.insert(key, want_hz);
                     }
                 }
                 AutoHzTarget::KeepOriginal => {
-                    if let Some((gdi_orig, w, h, orig_hz)) = self.auto_hz_saved.remove(&key) {
+                    if let Some((gdi_orig, _w, _h, orig_hz)) = self.auto_hz_saved.remove(&key) {
                         self.auto_hz_applied.remove(&key);
-                        if d.current_hz != orig_hz {
-                            let _ = set_display_hz_raw(&gdi_orig, w, h, orig_hz, CDS_TYPE(0));
+                        if d.current_hz != orig_hz && d.available_hz.contains(&orig_hz) {
+                            let _ = set_display_hz_raw(&gdi_orig, d.width, d.height, orig_hz, CDS_TYPE(0));
                         }
                     }
                 }
@@ -1052,7 +1068,7 @@ impl Fullscreenizer {
         });
         let target_mon = if !target_gdi.is_empty() {
             displays()
-                .into_iter()
+                .iter()
                 .find(|d| d.gdi_name.eq_ignore_ascii_case(&target_gdi))
                 .map(|d| d.rect)
         } else {
@@ -1070,13 +1086,16 @@ impl Fullscreenizer {
     }
 
     fn apply_on_with_path(&mut self, hwnd: HWND, mon: RECT, fit: Fit, pre_path: Option<String>) -> Option<Applied> {
+        if self.saved.contains_key(&(hwnd.0 as isize)) {
+            return None;
+        }
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_STYLE);
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect).ok()?;
             let maximized = IsZoomed(hwnd).as_bool();
-            if maximized {
+            if maximized || IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = GetWindowRect(hwnd, &mut rect);
             }
@@ -1117,6 +1136,11 @@ impl Fullscreenizer {
                 self.restore(hwnd);
                 return None;
             }
+            // Troca entre monitores com DPI diferente dispara WM_DPICHANGED e o jogo pode se redimensionar sobre `to`.
+            let mut after = RECT::default();
+            if GetWindowRect(hwnd, &mut after).is_ok() && after != to {
+                let _ = SetWindowPos(hwnd, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             if bars {
                 mark_fullscreen(hwnd, true);
             }
@@ -1131,21 +1155,44 @@ impl Fullscreenizer {
         }
         let Some(s) = self.saved.remove(&key) else { return };
         unsafe {
+            let alive = IsWindow(Some(hwnd)).as_bool();
             if let Some(b) = s.backdrop {
                 let _ = DestroyWindow(HWND(b as *mut _));
-                mark_fullscreen(hwnd, false);
+                if alive {
+                    mark_fullscreen(hwnd, false);
+                }
             }
-            // Primeiro o tamanho, ainda como popup (sem o limite do WM_GETMINMAXINFO); depois o estilo de volta.
-            let _ = SetWindowPos(hwnd, None, s.rect.left, s.rect.top, s.rect.right - s.rect.left, s.rect.bottom - s.rect.top, SWP_NOZORDER | SWP_SHOWWINDOW);
-            SetWindowLongW(hwnd, GWL_STYLE, s.style);
-            SetWindowLongW(hwnd, GWL_EXSTYLE, s.ex);
-            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-            if s.maximized {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            if alive {
+                // Primeiro o tamanho, ainda como popup (sem o limite do WM_GETMINMAXINFO); depois o estilo de volta.
+                let _ = SetWindowPos(hwnd, None, s.rect.left, s.rect.top, s.rect.right - s.rect.left, s.rect.bottom - s.rect.top, SWP_NOZORDER | SWP_SHOWWINDOW);
+                SetWindowLongW(hwnd, GWL_STYLE, s.style);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, s.ex);
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+                if s.maximized {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
             }
         }
-        if self.saved.is_empty() && !self.auto_hz_saved.is_empty() {
+        if !self.auto_hz_saved.is_empty() {
             self.tick_auto_hz(true);
+        }
+    }
+
+    /// Indica se há confinamento ativo de cursor (usado para ativar guarda rápida de foco).
+    pub fn has_cursor_clip(&self) -> bool {
+        self.clipped_for.is_some()
+    }
+
+    /// Libera imediatamente o cursor se a janela confinada perdeu foco, foi minimizada ou fechou.
+    pub fn check_cursor_clip(&mut self, fg: HWND) {
+        if let Some(ch) = self.clipped_for {
+            let h = HWND(ch as *mut _);
+            let lost = unsafe {
+                fg.0 as isize != ch || !IsWindow(Some(h)).as_bool() || IsIconic(h).as_bool()
+            };
+            if lost {
+                self.release_cursor_clip();
+            }
         }
     }
 
@@ -1162,6 +1209,9 @@ impl Fullscreenizer {
         for (&h, s) in &mut self.saved {
             let game = HWND(h as *mut _);
             unsafe {
+                if !IsWindow(Some(game)).as_bool() {
+                    continue;
+                }
                 let iconic = IsIconic(game).as_bool();
                 // Jogo travado não responde às mensagens e travaria o Prisma junto.
                 if !iconic && !IsHungAppWindow(game).as_bool() {
@@ -1248,6 +1298,8 @@ impl Fullscreenizer {
                     if unsafe { ClipCursor(Some(&r as *const RECT)) }.is_ok() {
                         self.clipped_for = Some(fg_key);
                         self.clipped_rect = Some(r);
+                    } else {
+                        self.release_cursor_clip();
                     }
                 }
             } else {
@@ -1299,9 +1351,10 @@ impl Fullscreenizer {
         gone
     }
 
-    /// Devolve todas as janelas já mexidas ao tamanho normal (ao desligar a função).
+    /// Devolve todas as janelas já mexidas ao tamanho normal (ao desligar a função ou encerrar o Prisma).
     pub fn restore_all(&mut self) -> Vec<String> {
         self.release_cursor_clip();
+        let _ = revert_pending_hz();
         let items: Vec<(isize, String)> = self.saved.iter().map(|(&h, s)| (h, s.path.clone())).collect();
         for (h, _) in &items {
             self.restore(HWND(*h as *mut _));

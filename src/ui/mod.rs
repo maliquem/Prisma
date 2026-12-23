@@ -1411,7 +1411,7 @@ impl<'a> Ui<'a> {
             changed = true;
         }
         if self.clickable(hash_id(&format!("{key}+")), more) {
-            *val = (*val + step).min(range.1);
+            *val = val.saturating_add(step).min(range.1);
             changed = true;
         }
         for (b, s) in [(less, "−"), (more, "+")] {

@@ -6451,3 +6451,94 @@ Nenhum ajuste aplicável ao perfil selecionado foi encontrado no .json.	No se en
 {} bibliotecas Steam	{} bibliotecas de Steam
 Limpar todos os caches de shaders?	¿Limpiar todas las cachés de shaders?
 Remove NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache e Steam Shader Cache. Arquivos em uso são pulados com segurança.	Elimina NVIDIA DXCache, GLCache, NV_Cache, DirectX D3DSCache y Steam Shader Cache. Los archivos en uso se omiten con seguridad.
+({} × {}) agora está em {} Hz. Se você não confirmar, o Prisma volta para {} Hz em {} s.	({} × {}) ahora está a {} Hz. Si no confirmas, Prisma volverá a {} Hz en {} s.
+1 jogo importado das lojas.	1 juego importado desde las tiendas.
+{} jogos importados das lojas.	{} juegos importados desde las tiendas.
+1 sessão	1 sesión
+60 Hz bateria	60 Hz batería
+60 Hz na bateria	60 Hz en batería
+Anterior	Anterior
+Ao tirar da tomada em repouso, aplica modo econômico (EPP 80 e boost desligado na bateria) e restaura ao reconectar o carregador.	Al desconectar de la corriente en reposo, aplica el modo ahorro (EPP 80 y boost desactivado en batería) y restaura al reconectar el cargador.
+Atual	Actual
+Backup do plano restaurado	Copia de seguridad del plan restaurada
+Boost desligado	Boost desactivado
+Buscando lojas…	Buscando tiendas…
+Campanha	Campaña
+Campanha · Fluidez Constante	Campaña · Fluidez Constante
+Competitivo · Menor Latência	Competitivo · Menor Latencia
+Conflito de FPS: GameUserSettings.ini limita a {} FPS (Prisma: {} FPS). Deixe sem limite no jogo.	Conflicto de FPS: GameUserSettings.ini limita a {} FPS (Prisma: {} FPS). Déjalo sin límite en el juego.
+Desfazer perfil	Deshacer perfil
+Desktop (sem bateria)	Escritorio (sin batería)
+Eco bateria	Eco batería
+Economia automática na bateria	Ahorro automático en batería
+Economia na bateria	Ahorro en batería
+Encaixe só para este programa (ou Padrão para seguir a escolha global).	Ajuste solo para este programa (o Predeterminado para seguir la opción global).
+Essenciais	Esenciales
+Essenciais (CPU / PCIe / USB)	Esenciales (CPU / PCIe / USB)
+Esta taxa de atualização já está ativa	Esta frecuencia de actualización ya está activa
+Este PC usa Modern Standby (S0): o Windows oculta planos clássicos extras e gerencia estados de repouso dinamicamente. Os planos do Prisma funcionam normalmente a partir do Equilibrado.	Este PC usa Modern Standby (S0): Windows oculta los planes clásicos adicionales y gestiona los estados de reposo dinámicamente. Los planes de Prisma funcionan con normalidad a partir de Equilibrado.
+Este monitor está em {} Hz, mas suporta até {} Hz nesta resolução.	Este monitor está a {} Hz, pero admite hasta {} Hz en esta resolución.
+Estável	Estable
+Forçar carga total de texturas (=1) causa estouro de VRAM e engasgos	Forzar la carga total de texturas (=1) provoca desbordamiento de VRAM y tirones
+Forçar r.FinishCurrentFrame!=0 destrói paralelismo CPU/GPU e derruba FPS	Forzar r.FinishCurrentFrame!=0 rompe el paralelismo CPU/GPU y reduce los FPS
+Guardião térmico suave	Guardián térmico suave
+Histórico de sessões	Historial de sesiones
+Hz máx. em jogos	Hz máx. en juegos
+Hz máximo ao abrir jogo	Hz máximo al abrir un juego
+Importar das lojas	Importar de tiendas
+Inteira	Entera
+Lojas atualizadas na lista.	Tiendas actualizadas en la lista.
+Manter	Mantener
+Manter nova taxa de atualização?	¿Mantener la nueva frecuencia de actualización?
+Manter {} Hz ({}s)	Mantener {} Hz ({}s)
+Melhorou	Mejoró
+Modern Standby S0	Modern Standby S0
+Modo gráfico não suportado por este monitor	Modo de vídeo no compatible con este monitor
+Monitor alvo: abre o jogo em tela cheia neste monitor.	Monitor destino: abre el juego en pantalla completa en este monitor.
+Monitor ou taxa de atualização inválida	Monitor o frecuencia de actualización no válida
+Monitor ou taxa inválida	Monitor o frecuencia no válida
+Monitores e taxa de atualização (Hz)	Monitores y frecuencia de actualización (Hz)
+Máx {} Hz	Máx. {} Hz
+Nenhum jogo. Use Importar das lojas, Adicionar ou Escanear pasta.	Ningún juego. Usa Importar de tiendas, Añadir o Escanear carpeta.
+Não consegui salvar o diário de backup antes de editar o arquivo.	No se pudo guardar el registro de copia antes de editar el archivo.
+Não foi possível consultar a taxa atual do monitor	No se pudo consultar la frecuencia actual del monitor
+Não foi possível gravar a taxa nas configurações do Windows	No se pudo guardar la frecuencia en la configuración de Windows
+Não foi possível ler o modo atual do monitor	No se pudo leer el modo actual del monitor
+Não foi possível restaurar o backup do plano	No se pudo restaurar la copia de seguridad del plan
+O Windows pediu reinício para aplicar esta taxa	Windows solicitó reiniciar para aplicar esta frecuencia
+O driver recusou a troca de taxa (código {})	El controlador rechazó el cambio de frecuencia (código {})
+Otimizações da engine, histórico de sessões, limitador de FPS, energia e núcleos da CPU	Optimizaciones del motor, historial de sesiones, limitador de FPS, energía y núcleos de CPU
+Parâmetro de vídeo recusado pelo driver	Parámetro de vídeo rechazado por el controlador
+Perfil aplicado: {} (reversível em 1 clique).	Perfil aplicado: {} (reversible en 1 clic).
+Perfil automático desfeito.	Perfil automático deshecho.
+Perfil rápido	Perfil rápido
+Portátil · Silencioso	Portátil · Silencioso
+Proteção & Portátil	Protección y Portátil
+Proteção térmica & Modo portátil	Protección térmica y Modo portátil
+Reduz a tela principal para 60 Hz na bateria fora de jogos e restaura ao ligar na tomada ou abrir jogo.	Reduce la pantalla principal a 60 Hz en batería fuera de juegos y la restaura al conectar a la corriente o abrir un juego.
+Restaura o arquivo .pow salvo antes da primeira edição deste plano	Restaura el archivo .pow guardado antes de la primera edición de este plan
+Restaurar backup	Restaurar copia
+Restaurar backup do plano	Restaurar copia del plan
+Reverter ({} Hz)	Revertir ({} Hz)
+Sai em 15 s ao fechar o jogo, segura {} s no Alt+Tab e volta da carga em 60 s.	Sale a los 15 s de cerrar el juego, mantiene {} s en Alt+Tab y sale de carga en 60 s.
+Se CPU ou GPU passar do teto por 4 s, reduz o boost para Eficiente (ou Desligado a +4 °C) e restaura automaticamente ao esfriar.	Si la CPU o GPU supera el límite durante 4 s, reduce el boost a Eficiente (o Desactivado a +4 °C) y lo restaura automáticamente al enfriarse.
+Segurar Modo Jogo no Alt+Tab	Mantener Modo Juego en Alt+Tab
+Segurar Modo Jogo no Alt+Tab enquanto o jogo continuar aberto; ao fechar o jogo, volta ao repouso em 15 s.	Mantiene el Modo Juego en Alt+Tab mientras el juego siga abierto; al cerrarlo, vuelve a Reposo en 15 s.
+Segurar no Alt+Tab	Mantener en Alt+Tab
+Sem gargalo	Sin cuello de botella
+Sem sensor PawnIO	Sin sensor PawnIO
+Sobe o monitor para a taxa máxima suportada quando um jogo em tela cheia estiver ativo e restaura ao sair.	Sube el monitor a la frecuencia máxima admitida mientras haya un juego en pantalla completa activo y la restaura al salir.
+Suavizando boost	Suavizando boost
+Subir para {} Hz	Subir a {} Hz
+Taxa confirmada: {} Hz	Frecuencia confirmada: {} Hz
+Taxa revertida para {} Hz	Frecuencia revertida a {} Hz
+Taxa revertida para {} Hz ({})	Frecuencia revertida a {} Hz ({})
+Teto	Límite
+Todos os jogos das lojas já estão na lista.	Todos los juegos de las tiendas ya están en la lista.
+Tomada ≠ Bateria	Corriente ≠ Batería
+Travar mouse	Bloquear ratón
+Travar mouse: mantém o cursor dentro da janela enquanto o jogo estiver em foco. Solta automaticamente no Alt+Tab ou ao restaurar.	Bloquear ratón: mantiene el cursor dentro de la ventana mientras el juego está en foco. Se libera automáticamente al usar Alt+Tab o restaurar.
+Troca a taxa de atualização com confirmação segura de 15 s (reverte sozinho se a tela apagar).	Cambia la frecuencia de actualización con confirmación segura de 15 s (revierte automáticamente si la pantalla se apaga).
+Use "Importar das lojas" para achar jogos da Steam, Epic, GOG, Ubisoft, EA e Xbox direto no PC (mesmo sem o Prisma Launcher aberto).	Usa "Importar de tiendas" para encontrar juegos de Steam, Epic, GOG, Ubisoft, EA y Xbox directamente en tu PC (incluso sin Prisma Launcher abierto).
+Volta todas as opções deste plano para como estavam antes da primeira edição no Prisma.	Devuelve todas las opciones de este plan a como estaban antes de la primera edición en Prisma.
+Última	Última

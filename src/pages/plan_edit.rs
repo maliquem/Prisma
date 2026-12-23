@@ -193,7 +193,7 @@ thread_local! {
 
 /// Passo que não obriga a clicar milhares de vezes em faixas grandes, como segundos.
 fn step_for(min: u32, max: u32, step: u32) -> u32 {
-    match max - min {
+    match max.saturating_sub(min) {
         0..=100 => step,
         101..=1000 => step.max(10),
         _ => step.max(60),
@@ -502,13 +502,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     if let Some((n, dc, v)) = change {
-        app.set_plan_value(&plan, n, dc, v);
-        power::notify_scheme_modified(&plan.guid);
-        VIEW.with(|vc| {
-            let mut c = vc.borrow_mut();
-            c.invalidate_backup();
-            c.diff_rev = c.diff_rev.wrapping_add(1);
-        });
+        if app.set_plan_value(&plan, n, dc, v) {
+            power::notify_scheme_modified(&plan.guid);
+            VIEW.with(|vc| {
+                let mut c = vc.borrow_mut();
+                c.invalidate_backup();
+                c.diff_rev = c.diff_rev.wrapping_add(1);
+            });
+        }
     }
 }
 
