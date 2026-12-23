@@ -379,9 +379,10 @@ fn item_matches(it: &Item, query_folded: &str) -> bool {
     }
     let tr_title = crate::i18n::tr(it.title);
     let tr_group = crate::i18n::tr(it.group);
+    let tr_desc = crate::i18n::tr(it.desc);
     let hay = fold_search(&format!(
-        "{} {} {} {} {} {}",
-        it.title, tr_title, it.group, tr_group, it.desc, it.keywords
+        "{} {} {} {} {} {} {}",
+        it.title, tr_title, it.group, tr_group, it.desc, tr_desc, it.keywords
     ));
     query_folded.split_whitespace().all(|tok| hay.contains(tok))
 }
@@ -517,26 +518,22 @@ fn plan(id: Id, app: &mut App, letter: char, shared: &tools::Shared) -> Option<(
         Id::WuReset => {
             let stamp = tools::now_stamp().replace([' ', ':', '-'], "");
             let win = crate::sys::windows_dir();
-            let stop_ref = shared.clone();
-            let rename_ref = shared.clone();
-            let start_ref = shared.clone();
-            let steps = vec![
-                native("Parar serviços do Windows Update (SCM)", move |l| {
-                    let ok = tools::scm_stop_services(
-                        &["usosvc", "dosvc", "wuauserv", "bits", "cryptsvc"],
-                        Duration::from_secs(12),
-                        Some(&stop_ref),
-                        l,
-                    );
-                    if tools::is_cancelled(&stop_ref) {
-                        l.push("  Religando serviços essenciais após interrupção…".to_string());
-                        tools::scm_start_services(&["cryptsvc", "bits", "wuauserv"], Duration::from_secs(6), None, l);
-                    }
-                    ok
-                }),
-                native("Renomear as pastas de cache", move |l| {
-                    let mut ok = true;
+            let cancel_ref = shared.clone();
+            let steps = vec![native("Renovar cache do Windows Update (SCM)", move |l| {
+                l.push("  Parando serviços do Windows Update (SCM)…".to_string());
+                let stop_ok = tools::scm_stop_services(
+                    &["usosvc", "dosvc", "wuauserv", "bits", "cryptsvc"],
+                    Duration::from_secs(12),
+                    Some(&cancel_ref),
+                    l,
+                );
+                let mut rename_ok = true;
+                if !tools::is_cancelled(&cancel_ref) {
+                    l.push("  Renomeando pastas de cache…".to_string());
                     for (rel, name) in [("SoftwareDistribution", "SoftwareDistribution"), ("System32\\catroot2", "catroot2")] {
+                        if tools::is_cancelled(&cancel_ref) {
+                            break;
+                        }
                         let from = win.join(rel);
                         if !from.exists() {
                             l.push(format!("{name}: não existia (será recriada pelo Windows)"));
@@ -547,25 +544,26 @@ fn plan(id: Id, app: &mut App, letter: char, shared: &tools::Shared) -> Option<(
                             Ok(_) => l.push(format!("{name} guardada em {}", to.display())),
                             Err(e) => {
                                 l.push(format!("{name}: {e}"));
-                                ok = false;
+                                rename_ok = false;
                             }
                         }
                     }
-                    if tools::is_cancelled(&rename_ref) {
-                        l.push("  Religando serviços essenciais após interrupção…".to_string());
-                        tools::scm_start_services(&["cryptsvc", "bits", "wuauserv"], Duration::from_secs(6), None, l);
-                    }
-                    ok
-                }),
-                native("Religar serviços do Windows Update (SCM)", move |l| {
-                    tools::scm_start_services(
-                        &["cryptsvc", "bits", "wuauserv"],
-                        Duration::from_secs(12),
-                        Some(&start_ref),
-                        l,
-                    )
-                }),
-            ];
+                }
+                // Sempre religa os serviços essenciais com cancel=None para nunca deixar cryptsvc/bits/wuauserv parados.
+                let cancelled = tools::is_cancelled(&cancel_ref);
+                if cancelled {
+                    l.push("  Religando serviços essenciais após interrupção…".to_string());
+                } else {
+                    l.push("  Religando serviços do Windows Update (SCM)…".to_string());
+                }
+                let start_ok = tools::scm_start_services(
+                    &["cryptsvc", "bits", "wuauserv"],
+                    Duration::from_secs(12),
+                    None,
+                    l,
+                );
+                stop_ok && rename_ok && start_ok && !cancelled
+            })];
             app.log("resetou o cache do Windows Update");
             (steps, simple("Pronto. Cache renovado e serviços religados; procure atualizações em Configurações.", "Algo não terminou"))
         }
@@ -597,9 +595,21 @@ fn plan(id: Id, app: &mut App, letter: char, shared: &tools::Shared) -> Option<(
                         return true;
                     }
                     let low = combined.to_lowercase();
-                    if low.contains("access is denied") || low.contains("acesso negado") || low.contains("0x80070005") {
+                    if low.contains("access is denied")
+                        || low.contains("acesso negado")
+                        || low.contains("acceso denegado")
+                        || low.contains("0x80070005")
+                        || low.contains("0x80070422")
+                        || low.contains("0x800706ba")
+                        || low.contains("service cannot be started")
+                        || low.contains("serviço não pode ser iniciado")
+                        || low.contains("servico nao pode ser iniciado")
+                    {
                         st_run.lock().unwrap_or_else(|e| e.into_inner()).2 = true;
                         return false;
+                    }
+                    if code1 == Some(0) && !tools::wmi_is_inconsistent(&combined) {
+                        return true;
                     }
                     if tools::is_cancelled(&cancel_ref) {
                         return false;
@@ -627,7 +637,8 @@ fn plan(id: Id, app: &mut App, letter: char, shared: &tools::Shared) -> Option<(
                             || low2.contains("recuperado")
                             || low2.contains("reparado")
                             || low2.contains("salvo")
-                            || low2.contains("restaurado"));
+                            || low2.contains("restaurado")
+                            || low2.contains("rescatado"));
                     st_run.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(ok2);
                     ok2
                 })],
@@ -989,18 +1000,26 @@ fn plan(id: Id, app: &mut App, letter: char, shared: &tools::Shared) -> Option<(
                         let xml_s = xml_path.display().to_string();
                         let html_s = html_path.display().to_string();
                         l.push(format!("  > powercfg /batteryreport /xml /output \"{xml_s}\""));
-                        let _ = tools::run_cmd_capture(
+                        let xml_res = tools::run_cmd_capture(
                             "powercfg",
                             &["/batteryreport", "/xml", "/output", &xml_s],
                             Enc::Oem,
                             &cancel_bat,
                         );
+                        let xml_exists = xml_path.is_file();
                         let batteries = std::fs::read(&xml_path)
                             .map(|b| tools::parse_battery_xml(&tools::decode_xml_bytes(&b)))
                             .unwrap_or_default();
                         let _ = std::fs::remove_file(&xml_path);
                         if tools::is_cancelled(&cancel_bat) {
                             return false;
+                        }
+                        if !xml_exists {
+                            if let Some((_, ref out)) = xml_res {
+                                for line in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                                    l.push(format!("  {line}"));
+                                }
+                            }
                         }
 
                         let mut saved_html = None;

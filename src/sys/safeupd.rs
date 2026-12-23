@@ -320,11 +320,22 @@ pub fn pfid(gpus_json: &str, name: &str) -> Option<String> {
     None
 }
 
+fn has_word_token(hay: &str, token: &str) -> bool {
+    hay.split(|c: char| !c.is_alphanumeric()).any(|w| w == token)
+}
+
 /// Detecta placa de vídeo local AMD/Intel e versão do driver via Registro quando não há NVIDIA ativa.
 pub fn detect_alt_gpu() -> (String, String) {
     use super::reg::{text, Hive};
+    let active_dxgi: Vec<String> = crate::capture::adapters()
+        .into_iter()
+        .map(|(n, _)| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty() && !n.contains("nvidia") && !n.contains("microsoft basic") && !n.contains("virtual") && !n.contains("indirect"))
+        .collect();
+    let mut active_match: Option<(String, String)> = None;
+    let mut vendor_match: Option<(String, String)> = None;
     let mut fallback: Option<(String, String)> = None;
-    for i in 0..=3 {
+    for i in 0..=15 {
         let sub = format!(r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{i:04}");
         let Some(desc) = text(Hive::Machine, &sub, "DriverDesc").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
             continue;
@@ -336,21 +347,30 @@ pub fn detect_alt_gpu() -> (String, String) {
         let radeon_ver = text(Hive::Machine, &sub, "RadeonSoftwareVersion").map(|s| s.trim().to_string()).unwrap_or_default();
         let drv_ver = text(Hive::Machine, &sub, "DriverVersion").map(|s| s.trim().to_string()).unwrap_or_default();
         let ver = if !radeon_ver.is_empty() { radeon_ver } else { drv_ver };
-        if low.contains("amd") || low.contains("radeon") || low.contains("ati") || low.contains("intel") || low.contains("arc") {
-            return (desc, ver);
+        if active_match.is_none() && active_dxgi.iter().any(|a| a == &low || a.contains(&low) || low.contains(a)) {
+            active_match = Some((desc.clone(), ver.clone()));
+        }
+        if vendor_match.is_none()
+            && (has_word_token(&low, "amd")
+                || low.contains("radeon")
+                || has_word_token(&low, "ati")
+                || has_word_token(&low, "intel")
+                || has_word_token(&low, "arc"))
+        {
+            vendor_match = Some((desc.clone(), ver.clone()));
         }
         if fallback.is_none() {
             fallback = Some((desc, ver));
         }
     }
-    fallback.unwrap_or_default()
+    active_match.or(vendor_match).or(fallback).unwrap_or_default()
 }
 
 pub fn alt_gpu_url(name: &str) -> &'static str {
     let low = name.to_lowercase();
-    if low.contains("amd") || low.contains("radeon") || low.contains("ati") {
+    if has_word_token(&low, "amd") || low.contains("radeon") || has_word_token(&low, "ati") {
         "https://www.amd.com/en/support/download/drivers.html"
-    } else if low.contains("intel") || low.contains("arc") {
+    } else if has_word_token(&low, "intel") || has_word_token(&low, "arc") {
         "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html"
     } else {
         ""
@@ -364,8 +384,13 @@ fn nv_os() -> &'static str {
 }
 
 fn win_build() -> u32 {
-    use super::reg::{text, Hive};
-    text(Hive::Machine, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
+        use super::reg::{text, Hive};
+        text(Hive::Machine, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 fn http_text(url: &str) -> Option<String> {
@@ -401,7 +426,10 @@ fn nv_latest() -> Option<Driver> {
 
 /// Texto de um PDF simples (as notas da NVIDIA): os blocos comprimidos com texto, linha por linha.
 pub fn pdf_text(pdf: &[u8]) -> String {
+    const MAX_STREAM_INFLATE: usize = 4 << 20;
+    const MAX_TOTAL_TEXT: usize = 8 << 20;
     let mut out: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
     let mut pos = 0;
     while let Some(i) = find(&pdf[pos..], b"stream") {
         let mut s = pos + i + 6;
@@ -415,9 +443,18 @@ pub fn pdf_text(pdf: &[u8]) -> String {
         s += 1;
         let Some(e) = find(&pdf[s..], b"endstream") else { break };
         pos = s + e + 9;
-        let Ok(t) = miniz_oxide::inflate::decompress_to_vec_zlib(&pdf[s..s + e]) else { continue };
+        let Ok(t) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&pdf[s..s + e], MAX_STREAM_INFLATE) else {
+            continue;
+        };
         if find(&t, b"BT").is_some() {
+            let before_len = out.len();
             text_ops(&t, &mut out);
+            for line in &out[before_len..] {
+                total_bytes += line.len() + 1;
+            }
+            if total_bytes >= MAX_TOTAL_TEXT {
+                break;
+            }
         }
     }
     out.join("\n")
@@ -445,7 +482,7 @@ fn read_pdf_literal(t: &[u8], i: &mut usize, out: &mut String) {
             b'\\' if *i + 1 < t.len() => {
                 *i += 1;
                 let e = t[*i];
-                if e.is_ascii_digit() {
+                if (b'0'..=b'7').contains(&e) {
                     let mut v = 0u32;
                     let mut k = 0;
                     while k < 3 && *i < t.len() && (b'0'..=b'7').contains(&t[*i]) {
@@ -1208,27 +1245,78 @@ fn is_dash_line(s: &str) -> bool {
     t.len() >= 10 && t.chars().all(|c| c == '-')
 }
 
-fn header_col_starts(header: &str) -> Option<Vec<usize>> {
-    let mut starts = Vec::new();
-    let mut in_word = false;
-    for (col, c) in header.chars().enumerate() {
-        if c.is_whitespace() {
-            in_word = false;
-        } else if !in_word {
-            starts.push(col);
-            in_word = true;
-        }
+fn char_display_width(c: char) -> usize {
+    let u = c as u32;
+    if matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
     }
-    (starts.len() >= 4).then_some(starts)
 }
 
-fn slice_cols(chars: &[char], starts: &[usize], idx: usize) -> String {
-    let Some(&s) = starts.get(idx) else { return String::new() };
-    if s >= chars.len() {
-        return String::new();
+/// Colunas de cabeçalho tabular do Winget separadas por >= 2 espaços (preserva cabeçalhos compostos como "Pin type" / "Tipo de pino").
+fn header_col_starts(header: &str, min_cols: usize) -> Option<Vec<usize>> {
+    let mut starts = Vec::new();
+    let mut col = 0usize;
+    let mut spaces = 2usize;
+    let mut started = false;
+    for c in header.chars() {
+        let w = char_display_width(c);
+        if c == ' ' || c == '\t' {
+            spaces += w;
+        } else {
+            if !started || spaces >= 2 {
+                starts.push(col);
+                started = true;
+            }
+            spaces = 0;
+        }
+        col += w;
     }
-    let e = starts.get(idx + 1).copied().unwrap_or(chars.len()).min(chars.len());
-    chars[s..e].iter().collect::<String>().trim().to_string()
+    (starts.len() >= min_cols).then_some(starts)
+}
+
+fn slice_cols(line: &str, starts: &[usize], idx: usize) -> String {
+    let Some(&s) = starts.get(idx) else { return String::new() };
+    let e = starts.get(idx + 1).copied().unwrap_or(usize::MAX);
+    let mut out = String::new();
+    let mut col = 0usize;
+    for c in line.chars() {
+        let w = char_display_width(c);
+        if col >= e {
+            break;
+        }
+        if col >= s {
+            out.push(c);
+        }
+        col += w;
+    }
+    out.trim().to_string()
+}
+
+/// Valida um ID de pacote Winget antes de passar como argumento CLI (`--id <id> --exact`),
+/// bloqueando flags iniciadas por `-`, espaços/caracteres de controle e IDs truncados (`…`/`...`).
+pub(crate) fn valid_winget_id(id: &str) -> bool {
+    let t = id.trim();
+    !t.is_empty()
+        && !t.starts_with('-')
+        && !t.ends_with('…')
+        && !t.ends_with("...")
+        && !t.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn is_winget_footer(line: &str) -> bool {
@@ -1242,8 +1330,8 @@ fn is_winget_footer(line: &str) -> bool {
         || low.contains("exigem direcionamento explícito")
 }
 
-/// Faz o parsing da saída tabular de `winget upgrade --include-pinned`, preservando UTF-8 e
-/// ignorando linhas de spinner sobrescritas com `\r` e rodapés de contagem.
+/// Faz o parsing da saída tabular de `winget upgrade --include-pinned`, preservando UTF-8,
+/// colunas com largura CJK/fullwidth e cabeçalhos compostos, ignorando spinners `\r` e rodapés.
 pub fn parse_winget_upgrade(output: &str) -> Vec<AppUpd> {
     let output = output.trim_start_matches('\u{FEFF}');
     let lines: Vec<String> = output
@@ -1261,7 +1349,7 @@ pub fn parse_winget_upgrade(output: &str) -> Vec<AppUpd> {
         let trimmed = line.trim();
         if is_dash_line(trimmed) {
             if let Some(prev) = idx.checked_sub(1).and_then(|p| lines.get(p)) {
-                cols = header_col_starts(prev);
+                cols = header_col_starts(prev, 4);
             }
             continue;
         }
@@ -1288,13 +1376,12 @@ pub fn parse_winget_upgrade(output: &str) -> Vec<AppUpd> {
             continue;
         }
         let Some(ref starts) = cols else { continue };
-        let chars: Vec<char> = line.chars().collect();
-        let name = slice_cols(&chars, starts, 0);
-        let id = slice_cols(&chars, starts, 1);
-        let current = slice_cols(&chars, starts, 2);
-        let available = slice_cols(&chars, starts, 3);
-        let source = slice_cols(&chars, starts, 4);
-        let pin_col = slice_cols(&chars, starts, 5);
+        let name = slice_cols(line, starts, 0);
+        let id = slice_cols(line, starts, 1);
+        let current = slice_cols(line, starts, 2);
+        let available = slice_cols(line, starts, 3);
+        let source = slice_cols(line, starts, 4);
+        let pin_col = slice_cols(line, starts, 5);
         if name.is_empty() || id.is_empty() || available.is_empty() || id.chars().all(|c| c == '-') {
             continue;
         }
@@ -1308,6 +1395,43 @@ pub fn parse_winget_upgrade(output: &str) -> Vec<AppUpd> {
         });
     }
     out
+}
+
+/// Faz o parsing de `winget pin list` para recuperar todos os IDs fixados (inclusive pinos padrão não bloqueantes).
+pub fn parse_winget_pin_list(output: &str) -> std::collections::HashSet<String> {
+    let output = output.trim_start_matches('\u{FEFF}');
+    let lines: Vec<String> = output
+        .split('\n')
+        .map(|raw| {
+            let trimmed = raw.trim_end_matches('\r');
+            trimmed.rsplit('\r').next().unwrap_or("").to_string()
+        })
+        .collect();
+    let mut ids = std::collections::HashSet::new();
+    let mut cols: Option<Vec<usize>> = None;
+    for idx in 0..lines.len() {
+        let line = &lines[idx];
+        let trimmed = line.trim();
+        if is_dash_line(trimmed) {
+            if let Some(prev) = idx.checked_sub(1).and_then(|p| lines.get(p)) {
+                cols = header_col_starts(prev, 2);
+            }
+            continue;
+        }
+        if lines.get(idx + 1).is_some_and(|n| is_dash_line(n)) {
+            continue;
+        }
+        if trimmed.is_empty() {
+            cols = None;
+            continue;
+        }
+        let Some(ref starts) = cols else { continue };
+        let id = slice_cols(line, starts, 1);
+        if valid_winget_id(&id) && !id.chars().all(|c| c == '-') {
+            ids.insert(id.to_ascii_lowercase());
+        }
+    }
+    ids
 }
 
 struct JobGuard(windows::Win32::Foundation::HANDLE);
@@ -1337,6 +1461,27 @@ impl JobGuard {
             }
         }
     }
+
+    fn terminate(&self) {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            let _ = TerminateJobObject(self.0, 1);
+        }
+    }
+
+    /// Em saída limpa, desarma `KILL_ON_JOB_CLOSE` para não matar apps relançados pelo instalador.
+    fn disarm(&self) {
+        use windows::Win32::System::JobObjects::*;
+        unsafe {
+            let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            let _ = SetInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of_val(&info) as u32,
+            );
+        }
+    }
 }
 
 impl Drop for JobGuard {
@@ -1347,14 +1492,46 @@ impl Drop for JobGuard {
     }
 }
 
+fn spawn_pipe_reader(pipe: Option<impl std::io::Read + Send + 'static>, name: &str) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    const MAX_CAPTURE: usize = 2 * 1024 * 1024;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(mut p) = pipe {
+        let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                match p.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < MAX_CAPTURE {
+                            let take = n.min(MAX_CAPTURE - buf.len());
+                            buf.extend_from_slice(&tmp[..take]);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(buf);
+        });
+    } else {
+        let _ = tx.send(Vec::new());
+    }
+    rx
+}
+
 fn run_winget(args: &[&str], timeout_secs: u64) -> Result<(i32, String, String), String> {
-    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::WaitForSingleObject;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let mut child = Command::new("winget.exe")
+    let exe = super::system_tool("winget");
+    if exe.as_os_str().is_empty() || !exe.is_absolute() {
+        return Err("winget_missing".to_string());
+    }
+    let mut child = Command::new(&exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -1364,54 +1541,57 @@ fn run_winget(args: &[&str], timeout_secs: u64) -> Result<(i32, String, String),
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "winget_missing".to_string() } else { format!("spawn: {e}") })?;
 
     let job = JobGuard::kill_on_close(&child);
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let rx_out = spawn_pipe_reader(child.stdout.take(), "wg-out");
+    let rx_err = spawn_pipe_reader(child.stderr.take(), "wg-err");
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() >= deadline => {
-                drop(job);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("timeout".into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
-            Err(e) => {
-                drop(job);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("wait: {e}"));
-            }
+    let timeout_ms = (timeout_secs.saturating_mul(1000)).min(u32::MAX as u64 - 1) as u32;
+    let wait = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), timeout_ms) };
+    if wait != WAIT_OBJECT_0 {
+        if let Some(ref j) = job {
+            j.terminate();
         }
-    };
-    let out = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
-    let err = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
+        drop(job);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(if wait == WAIT_TIMEOUT { "timeout".into() } else { format!("wait: {}", wait.0) });
+    }
+    if let Some(ref j) = job {
+        j.disarm();
+    }
+    drop(job);
+    let status = child.wait().map_err(|e| format!("wait: {e}"))?;
+    let out_bytes = rx_out.recv_timeout(Duration::from_millis(250)).unwrap_or_default();
+    let err_bytes = rx_err.recv_timeout(Duration::from_millis(250)).unwrap_or_default();
+    let out = String::from_utf8_lossy(&out_bytes).into_owned();
+    let err = String::from_utf8_lossy(&err_bytes).into_owned();
     Ok((status.code().unwrap_or(-1), out, err))
+}
+
+fn winget_pinned_ids() -> std::collections::HashSet<String> {
+    match run_winget(&["pin", "list", "--accept-source-agreements", "--disable-interactivity"], 20) {
+        Ok((_, out, _)) => parse_winget_pin_list(&out),
+        Err(_) => std::collections::HashSet::new(),
+    }
 }
 
 pub fn winget_outdated() -> Result<Vec<AppUpd>, String> {
     let (code, out, err) = run_winget(
         &["upgrade", "--include-pinned", "--accept-source-agreements", "--disable-interactivity"],
-        25,
+        45,
     )?;
-    let parsed = parse_winget_upgrade(&out);
-    if !parsed.is_empty() || code == 0 {
+    let mut parsed = parse_winget_upgrade(&out);
+    if !parsed.is_empty() {
+        let pinned = winget_pinned_ids();
+        if !pinned.is_empty() {
+            for a in &mut parsed {
+                if pinned.contains(&a.id.to_ascii_lowercase()) {
+                    a.pinned = true;
+                }
+            }
+        }
+        return Ok(parsed);
+    }
+    if code == 0 {
         return Ok(parsed);
     }
     let low = out.to_lowercase();
@@ -1440,30 +1620,37 @@ fn winget_err(code: i32, out: &str, err: &str) -> String {
     pick_last(err).or_else(|| pick_last(out)).unwrap_or_else(|| format!("winget {code:#x}"))
 }
 
-pub fn winget_upgrade_app(id: &str) -> Result<(), String> {
+fn winget_upgrade_exit_ok(code: i32) -> bool {
+    matches!(code, 0 | 3010 | 1641) || code == 0x8A15_010Au32 as i32
+}
+
+pub fn winget_upgrade_app(id: &str, source: &str) -> Result<(), String> {
     let id = id.trim();
-    if id.is_empty() {
+    if !valid_winget_id(id) {
         return Err("id inválido".into());
     }
-    let (code, out, err) = run_winget(
-        &[
-            "upgrade",
-            "--id",
-            id,
-            "--exact",
-            "--silent",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-            "--disable-interactivity",
-        ],
-        300,
-    )?;
-    if code == 0 { Ok(()) } else { Err(winget_err(code, &out, &err)) }
+    let mut args = vec![
+        "upgrade",
+        "--id",
+        id,
+        "--exact",
+        "--silent",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ];
+    let src = source.trim();
+    if matches!(src, "winget" | "msstore") {
+        args.push("--source");
+        args.push(src);
+    }
+    let (code, out, err) = run_winget(&args, 300)?;
+    if winget_upgrade_exit_ok(code) { Ok(()) } else { Err(winget_err(code, &out, &err)) }
 }
 
 pub fn winget_set_pin(id: &str, pin: bool) -> Result<(), String> {
     let id = id.trim();
-    if id.is_empty() {
+    if !valid_winget_id(id) {
         return Err("id inválido".into());
     }
     let sub = if pin { "add" } else { "remove" };
@@ -1489,9 +1676,11 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
 
     let prev_nv_ver = st.nv.as_ref().map(|w| w.name.clone());
     let prev_nv_has_off = st.nv.as_ref().is_some_and(|w| !w.official.is_empty());
+    let prev_nv_due = st.nv.as_ref().is_some_and(|w| (force && w.verdict.is_none()) || waiting_done(w, wait_h, now));
     let prev_win_tracked = st.win.is_some();
     let prev_win_kbs = st.win.as_ref().map(|w| w.name.clone()).unwrap_or_default();
     let prev_win_has_off = st.win.as_ref().is_some_and(|w| !w.official.is_empty());
+    let prev_win_due = st.win.as_ref().is_some_and(|w| (force && w.verdict.is_none()) || waiting_done(w, wait_h, now));
 
     let (nv_res, win_res, apps_res) = std::thread::scope(|s| {
         let h_nv = s.spawn(|| {
@@ -1503,7 +1692,7 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
             let latest = nv_latest();
             let (prefetched_off, tried_off) = match &latest {
                 Some(d) if newer(&d.version, &installed) => {
-                    let cached = prev_nv_ver.as_deref() == Some(d.version.as_str()) && prev_nv_has_off;
+                    let cached = prev_nv_ver.as_deref() == Some(d.version.as_str()) && prev_nv_has_off && !prev_nv_due;
                     if cached { (None, false) } else { (nv_official(d).ok(), true) }
                 }
                 _ => (None, false),
@@ -1511,7 +1700,7 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
             (installed, String::new(), String::new(), latest, prefetched_off, tried_off)
         });
         let h_win = s.spawn(|| {
-            let prefetch_win_off = prev_win_tracked && (force || !prev_win_has_off);
+            let prefetch_win_off = prev_win_tracked && (force || !prev_win_has_off || prev_win_due);
             std::thread::scope(|ws| {
                 let h_pend = ws.spawn(super::winupd::pending);
                 let h_off = prefetch_win_off.then(|| ws.spawn(win_official));
@@ -1565,11 +1754,15 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
             }
             None => st.nv_error = true,
         }
+    } else {
+        st.nv = None;
+        st.driver = None;
+        st.nv_error = false;
     }
     if let (Some(w), Some(d)) = (st.nv.as_mut(), st.driver.clone()) {
         if force && w.verdict.is_none() || waiting_done(w, wait_h, now) {
             let installed = st.installed.clone();
-            let need_off = !nv_off_tried && w.official.is_empty();
+            let need_off = !nv_off_tried;
             let produced = judge(
                 w,
                 keys,
@@ -1611,7 +1804,7 @@ pub fn run(mut st: State, keys: &[(Ai, String)], wait_h: u32, force: bool) -> (S
     let ups: Vec<WinUpd> = st.updates.iter().filter(|u| counts(u)).cloned().collect();
     if let Some(w) = st.win.as_mut() {
         if force && w.verdict.is_none() || waiting_done(w, wait_h, now) {
-            let need_off = !win_off_tried && w.official.is_empty();
+            let need_off = !win_off_tried;
             let produced = judge(
                 w,
                 keys,
@@ -1955,5 +2148,51 @@ Trailing note {ignore}."#;
         assert!(old_st.apps.is_empty());
         assert!(old_st.history.is_empty());
         assert!(old_st.alt_gpu_name.is_empty());
+    }
+
+    #[test]
+    fn winget_hardening_pin_list_cjk_headers_pdf_octal_and_alt_gpu() {
+        // ID validation: reject flags, whitespace, control chars, truncated IDs
+        assert!(valid_winget_id("7zip.7zip"));
+        assert!(valid_winget_id("Microsoft.VisualStudioCode"));
+        assert!(!valid_winget_id(""));
+        assert!(!valid_winget_id("--all"));
+        assert!(!valid_winget_id("-e"));
+        assert!(!valid_winget_id("foo bar"));
+        assert!(!valid_winget_id("Microsoft.DotNet.DesktopRunt…"));
+        assert!(!valid_winget_id("Microsoft.DotNet..."));
+
+        // Multi-word headers ("Pin type" / "Tipo de pino") must NOT split into extra columns
+        let pin_out = "Name                  Id                         Version  Source  Pin type\r\n---------------------------------------------------------------------------\r\n7-Zip 24.08           7zip.7zip                  24.08    winget  Pinning\r\nVisual Studio Code    Microsoft.VisualStudioCode 1.95.0   winget  Blocking\r\n";
+        let pinned = parse_winget_pin_list(pin_out);
+        assert!(pinned.contains("7zip.7zip"));
+        assert!(pinned.contains("microsoft.visualstudiocode"));
+
+        // CJK wide display-width column alignment
+        let cjk = "Name            Id            Version   Available  Source\n---------------------------------------------------------\n日本語ツール    Acme.JpTool   1.0       2.0        winget\n";
+        let got_cjk = parse_winget_upgrade(cjk);
+        assert_eq!(got_cjk.len(), 1);
+        assert_eq!(got_cjk[0].name, "日本語ツール");
+        assert_eq!(got_cjk[0].id, "Acme.JpTool");
+        assert_eq!(got_cjk[0].available, "2.0");
+
+        // Reboot-required exit codes accepted as success
+        assert!(winget_upgrade_exit_ok(0));
+        assert!(winget_upgrade_exit_ok(3010));
+        assert!(winget_upgrade_exit_ok(1641));
+        assert!(winget_upgrade_exit_ok(0x8A15_010Au32 as i32));
+        assert!(!winget_upgrade_exit_ok(1));
+
+        // PDF octal escape: \8 / \9 must NOT inject NUL bytes
+        let mut i = 0;
+        let mut s = String::new();
+        read_pdf_literal(br"(a\8b\9c\101)", &mut i, &mut s);
+        assert_eq!(s, "a8b9cA");
+
+        // alt_gpu_url must NOT falsely match "ati" inside "Workstation" / "Compatibility"
+        assert_eq!(alt_gpu_url("Workstation Display Adapter"), "");
+        assert_eq!(alt_gpu_url("Compatibility GPU"), "");
+        assert!(alt_gpu_url("ATI Radeon HD 5870").contains("amd.com"));
+        assert!(alt_gpu_url("Intel Arc A770").contains("intel.com"));
     }
 }

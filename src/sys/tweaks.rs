@@ -525,13 +525,51 @@ fn set_service(name: &str, start: u32, delayed: bool) -> bool {
 }
 
 fn powershell(cmd: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
-    let o = std::process::Command::new(crate::sys::system_tool("powershell"))
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    const MAX_OUT: usize = 2 * 1024 * 1024;
+    let mut child = std::process::Command::new(crate::sys::system_tool("powershell"))
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd])
         .creation_flags(0x0800_0000)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    Some(String::from_utf8_lossy(&o.stdout).to_string())
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let _ = std::thread::Builder::new().name("tw-ps-out".into()).spawn(move || {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            match stdout.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_OUT {
+                        let take = n.min(MAX_OUT - buf.len());
+                        buf.extend_from_slice(&tmp[..take]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    let wait = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 45_000) };
+    if wait != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let _ = child.wait();
+    let buf = rx.recv_timeout(Duration::from_millis(250)).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Extrai o nome lógico do pacote a partir de um PackageFullName do registro
@@ -633,13 +671,14 @@ fn remove_apps_batch(names: &[&str]) -> HashMap<String, bool> {
     }
     let list_ps: String = valid.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(",");
     let cmd = format!(
-        "$ErrorActionPreference='SilentlyContinue'; \
-         $names=@({list_ps}); \
+        "$names=@({list_ps}); \
          $prov=@(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue); \
          foreach ($n in $names) {{ \
-           Get-AppxPackage -Name $n | Remove-AppxPackage -ErrorAction SilentlyContinue; \
+           Get-AppxPackage -Name $n -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; \
            $prov | Where-Object {{ $_.DisplayName -eq $n }} | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null; \
-           if (Get-AppxPackage -Name $n) {{ Write-Output ($n + '|ficou') }} else {{ Write-Output ($n + '|saiu') }} \
+           $err=$null; \
+           $p=Get-AppxPackage -Name $n -ErrorAction SilentlyContinue -ErrorVariable err; \
+           if ($err -or $p) {{ Write-Output ($n + '|ficou') }} else {{ Write-Output ($n + '|saiu') }} \
          }}"
     );
     if let Some(out) = powershell(&cmd) {
@@ -667,7 +706,7 @@ pub enum Status {
     Already,
 }
 
-fn act_matches(a: &Act, apps: &[String]) -> bool {
+fn act_matches(a: &Act, apps: &[String], ours: bool) -> bool {
     match a {
         Dw(h, k, n, v) => reg::dword(*h, k, n) == Some(*v),
         Sz(h, k, n, v) => match reg::read(*h, k, n) {
@@ -676,13 +715,20 @@ fn act_matches(a: &Act, apps: &[String]) -> bool {
         },
         ClsidEmpty(clsid) => valid_clsid(clsid) && clsid_state(clsid) == "empty",
         Svc(n, s) => reg::dword(Hive::Machine, &svc_key(n), "Start") == Some(*s),
-        App(n) => !apps.is_empty() && !apps.iter().any(|x| x.eq_ignore_ascii_case(n)),
+        App(n) => {
+            if apps.is_empty() {
+                // Sem lista de apps carregada: não acusa "Desfeito" falso se já aplicamos, nem "Já estava" se não aplicamos.
+                ours
+            } else {
+                !apps.iter().any(|x| x.eq_ignore_ascii_case(n))
+            }
+        }
     }
 }
 
 pub fn status(t: &Tweak, journal: &[Entry], apps: &[String]) -> Status {
-    let all = t.acts.iter().all(|a| act_matches(a, apps));
     let ours = journal.iter().any(|e| e.tweak == t.id);
+    let all = t.acts.iter().all(|a| act_matches(a, apps, ours));
     match (ours, all) {
         (true, true) => Status::On,
         (true, false) => Status::Drifted,
@@ -699,7 +745,7 @@ pub fn apply(t: &Tweak, journal: &mut Vec<Entry>, log: &mut dyn FnMut(String)) -
 /// Valor do registro como aparece no passo a passo e no Diário.
 fn show_reg(s: &str) -> String {
     if s == "-" {
-        return "não existia".to_string();
+        return crate::i18n::tr("não existia").into_owned();
     }
     match s.split_once(':') {
         Some(("4", b)) => {
@@ -710,22 +756,22 @@ fn show_reg(s: &str) -> String {
             let txt = decode_utf16_sz(&unhex(b));
             format!("\"{txt}\"")
         }
-        Some((_, _)) => "outro valor".to_string(),
-        None => "não existia".to_string(),
+        Some((_, _)) => crate::i18n::tr("outro valor").into_owned(),
+        None => crate::i18n::tr("não existia").into_owned(),
     }
 }
 
 fn show_svc(s: &str) -> String {
     if s == "-" {
-        return "não existia".to_string();
+        return crate::i18n::tr("não existia").into_owned();
     }
     let (start, delayed) = s.split_once(':').unwrap_or((s, "0"));
     match (start, delayed) {
-        ("2", "1") => "Automático com atraso".to_string(),
-        ("2", _) => "Automático".to_string(),
-        ("3", _) => "Manual".to_string(),
-        ("4", _) => "Desativado".to_string(),
-        _ => format!("tipo {start}"),
+        ("2", "1") => crate::i18n::tr("Automático com atraso").into_owned(),
+        ("2", _) => crate::i18n::tr("Automático").into_owned(),
+        ("3", _) => crate::i18n::tr("Manual").into_owned(),
+        ("4", _) => crate::i18n::tr("Desativado").into_owned(),
+        _ => crate::i18n::tr("tipo {}").replace("{}", start),
     }
 }
 
@@ -735,14 +781,14 @@ pub fn format_entry_target(target: &str) -> String {
     match p[0] {
         "reg" if p.len() == 4 => {
             if p[3].is_empty() {
-                format!("{}\\{}\\(Padrão)", p[1], p[2])
+                format!("{}\\{}\\({})", p[1], p[2], crate::i18n::tr("Padrão"))
             } else {
                 format!("{}\\{}\\{}", p[1], p[2], p[3])
             }
         }
         "clsid" if p.len() == 2 => format!("HKCU\\Software\\Classes\\CLSID\\{}\\InprocServer32", p[1]),
-        "svc" if p.len() == 2 => format!("Serviço {}", p[1]),
-        "app" if p.len() == 2 => format!("App {}", p[1]),
+        "svc" if p.len() == 2 => format!("{} {}", crate::i18n::tr("Serviço"), p[1]),
+        "app" if p.len() == 2 => format!("{} {}", crate::i18n::tr("App"), p[1]),
         _ => target.to_string(),
     }
 }
@@ -754,14 +800,18 @@ pub fn format_entry_val(target: &str, raw: &str) -> String {
     } else if target.starts_with("svc|") {
         show_svc(raw)
     } else if target.starts_with("clsid|") {
-        match raw {
-            "-" => "não existia".to_string(),
-            "empty" => "menu clássico (\"\")".to_string(),
-            "present" => "já existia".to_string(),
-            other => other.to_string(),
+        if let Some(prev) = raw.strip_prefix("inproc:") {
+            show_reg(prev)
+        } else {
+            match raw {
+                "-" => crate::i18n::tr("não existia").into_owned(),
+                "empty" => crate::i18n::tr("menu clássico (\"\")").into_owned(),
+                "present" | "key_only" => crate::i18n::tr("já existia").into_owned(),
+                other => other.to_string(),
+            }
         }
     } else {
-        raw.to_string()
+        crate::i18n::tr(raw).into_owned()
     }
 }
 
@@ -802,13 +852,16 @@ pub fn act_summary(acts: &[Act]) -> String {
         } else {
             "chaves"
         };
-        parts.push(if hive.is_empty() { format!("{total_reg} {noun}") } else { format!("{total_reg} {noun} · {hive}") });
+        let noun_tr = crate::i18n::tr(noun);
+        parts.push(if hive.is_empty() { format!("{total_reg} {noun_tr}") } else { format!("{total_reg} {noun_tr} · {hive}") });
     }
     if svc_n > 0 {
-        parts.push(format!("{svc_n} {}", if svc_n == 1 { "serviço" } else { "serviços" }));
+        let noun_tr = crate::i18n::tr(if svc_n == 1 { "serviço" } else { "serviços" });
+        parts.push(format!("{svc_n} {noun_tr}"));
     }
     if app_n > 0 {
-        parts.push(format!("{app_n} {}", if app_n == 1 { "app" } else { "apps" }));
+        let noun_tr = crate::i18n::tr(if app_n == 1 { "app" } else { "apps" });
+        parts.push(format!("{app_n} {noun_tr}"));
     }
     parts.join(" + ")
 }
@@ -874,7 +927,8 @@ pub fn apply_acts(id: &str, acts: &[Act], journal: &mut Vec<Entry>, log: &mut dy
                 }
                 let target = format!("clsid|{clsid}");
                 let before = if reg::exists(Hive::User, &clsid_key(clsid)) {
-                    "present".to_string()
+                    let prev = reg_state(Hive::User, &clsid_inproc_key(clsid), "");
+                    if prev == "-" { "key_only".to_string() } else { format!("inproc:{prev}") }
                 } else {
                     "-".to_string()
                 };
@@ -953,7 +1007,14 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
             .map(|e| e.target.to_ascii_lowercase())
             .collect()
     };
-    let mut already_reverted: HashSet<String> = HashSet::new();
+    // Preserva sempre o baseline mais antigo (de fábrica) em diários legados com entradas duplicadas.
+    let mut oldest_before: HashMap<String, String> = HashMap::new();
+    for e in journal.iter() {
+        if id.is_empty() || e.tweak == id {
+            oldest_before.entry(e.target.to_ascii_lowercase()).or_insert_with(|| e.before.clone());
+        }
+    }
+    let mut handled: HashSet<String> = HashSet::new();
     let mut keep = Vec::new();
     for e in journal.drain(..).rev() {
         if !id.is_empty() && e.tweak != id {
@@ -965,9 +1026,10 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
             rep.lines.push(format!("  • {}: mantido em uso por outro ajuste", format_entry_target(&e.target)));
             continue;
         }
-        if already_reverted.contains(&target_low) {
+        if handled.contains(&target_low) {
             continue;
         }
+        let before = oldest_before.get(&target_low).map(String::as_str).unwrap_or(e.before.as_str());
         let p: Vec<&str> = e.target.splitn(4, '|').collect();
         match p[0] {
             "reg" if p.len() == 4 => {
@@ -976,22 +1038,23 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
                 if reg_state(h, p[2], p[3]) != e.after {
                     rep.lines.push(format!("  ✗ Registro {name}: mudou depois do Prisma, ficou como está"));
                     rep.skipped.push(format!("{}\\{}", p[2], p[3]));
+                    handled.insert(target_low);
                     continue;
                 }
-                let ok = if e.before == "-" {
+                let ok = if before == "-" {
                     reg::delete(h, p[2], p[3])
                 } else {
-                    let (t, b) = e.before.split_once(':').unwrap_or(("4", ""));
+                    let (t, b) = before.split_once(':').unwrap_or(("4", ""));
                     reg::write(h, p[2], p[3], t.parse().unwrap_or(4), &unhex(b))
                 };
                 if ok {
-                    rep.lines.push(if e.before == "-" {
+                    rep.lines.push(if before == "-" {
                         format!("  ✓ Registro {name}: removido, como era antes")
                     } else {
-                        format!("  ✓ Registro {name}: voltou para {}", show_reg(&e.before))
+                        format!("  ✓ Registro {name}: voltou para {}", show_reg(before))
                     });
                     rep.restored += 1;
-                    already_reverted.insert(target_low);
+                    handled.insert(target_low);
                 } else {
                     rep.lines.push(format!("  ✗ Registro {name}: não consegui restaurar"));
                     keep.push(e);
@@ -1003,18 +1066,39 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
                 if !valid_clsid(clsid) {
                     rep.lines.push(format!("  ✗ CLSID {clsid}: identificador inválido, ficou como está"));
                     rep.skipped.push(name);
+                    handled.insert(target_low);
                     continue;
                 }
                 if clsid_state(clsid) != e.after {
                     rep.lines.push(format!("  ✗ CLSID {clsid}: mudou depois do Prisma, ficou como está"));
                     rep.skipped.push(name);
+                    handled.insert(target_low);
                     continue;
                 }
-                if e.before == "-" {
+                if before == "-" {
                     if reg::delete_tree(Hive::User, &name) {
                         rep.lines.push(format!("  ✓ CLSID {clsid}: chave removida, como era antes"));
                         rep.restored += 1;
-                        already_reverted.insert(target_low);
+                        handled.insert(target_low);
+                    } else {
+                        rep.lines.push(format!("  ✗ CLSID {clsid}: não consegui remover a chave"));
+                        keep.push(e);
+                    }
+                } else if before == "key_only" {
+                    if reg::delete_tree(Hive::User, &clsid_inproc_key(clsid)) {
+                        rep.lines.push(format!("  ✓ CLSID {clsid}: chave removida, como era antes"));
+                        rep.restored += 1;
+                        handled.insert(target_low);
+                    } else {
+                        rep.lines.push(format!("  ✗ CLSID {clsid}: não consegui remover a chave"));
+                        keep.push(e);
+                    }
+                } else if let Some(prev) = before.strip_prefix("inproc:") {
+                    let (t, b) = prev.split_once(':').unwrap_or(("1", ""));
+                    if reg::write(Hive::User, &clsid_inproc_key(clsid), "", t.parse().unwrap_or(1), &unhex(b)) {
+                        rep.lines.push(format!("  ✓ CLSID {clsid}: voltou para {}", show_reg(prev)));
+                        rep.restored += 1;
+                        handled.insert(target_low);
                     } else {
                         rep.lines.push(format!("  ✗ CLSID {clsid}: não consegui remover a chave"));
                         keep.push(e);
@@ -1022,19 +1106,21 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
                 } else {
                     rep.lines.push(format!("  ✗ CLSID {clsid}: já existia antes do Prisma, ficou como está"));
                     rep.skipped.push(name);
+                    handled.insert(target_low);
                 }
             }
             "svc" if p.len() == 2 => {
                 if svc_state(p[1]) != e.after {
                     rep.lines.push(format!("  ✗ Serviço {}: mudou depois do Prisma, ficou como está", p[1]));
                     rep.skipped.push(p[1].to_string());
+                    handled.insert(target_low);
                     continue;
                 }
-                let (s, d) = e.before.split_once(':').unwrap_or(("3", "0"));
+                let (s, d) = before.split_once(':').unwrap_or(("3", "0"));
                 if set_service(p[1], s.parse().unwrap_or(3), d == "1") {
-                    rep.lines.push(format!("  ✓ Serviço {}: início voltou para {}", p[1], show_svc(&e.before)));
+                    rep.lines.push(format!("  ✓ Serviço {}: início voltou para {}", p[1], show_svc(before)));
                     rep.restored += 1;
-                    already_reverted.insert(target_low);
+                    handled.insert(target_low);
                 } else {
                     rep.lines.push(format!("  ✗ Serviço {}: não consegui restaurar", p[1]));
                     keep.push(e);
@@ -1043,7 +1129,7 @@ pub fn undo(id: &str, journal: &mut Vec<Entry>) -> UndoReport {
             "app" if p.len() == 2 => {
                 rep.lines.push(format!("  App {}: volta pela Loja, não por aqui", p[1]));
                 rep.apps.push(p[1].to_string());
-                already_reverted.insert(target_low);
+                handled.insert(target_low);
             }
             _ => {}
         }
@@ -1087,7 +1173,8 @@ pub fn format_backup_reg(journal: &[Entry]) -> String {
             "reg" if p.len() == 4 => {
                 let root = match p[1] {
                     "HKLM" => "HKEY_LOCAL_MACHINE",
-                    _ => "HKEY_CURRENT_USER",
+                    "HKCU" => "HKEY_CURRENT_USER",
+                    _ => continue,
                 };
                 let full_key = format!("{root}\\{}", p[2]);
                 let val_name = if p[3].is_empty() {
@@ -1098,7 +1185,7 @@ pub fn format_backup_reg(journal: &[Entry]) -> String {
                 let line = if e.before == "-" {
                     format!("{val_name}=-")
                 } else if let Some((ty_s, hex_b)) = e.before.split_once(':') {
-                    let ty: u32 = ty_s.parse().unwrap_or(4);
+                    let Ok(ty) = ty_s.parse::<u32>() else { continue };
                     let bytes = unhex(hex_b);
                     match ty {
                         4 if bytes.len() >= 4 => {
@@ -1122,10 +1209,37 @@ pub fn format_backup_reg(journal: &[Entry]) -> String {
                 sections.entry(full_key).or_default().push(line);
             }
             "clsid" if p.len() == 2 => {
-                if e.before == "-" && valid_clsid(p[1]) {
+                if !valid_clsid(p[1]) {
+                    continue;
+                }
+                if e.before == "-" {
                     let del = format!("[-HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{}]", p[1]);
                     if !delete_keys.contains(&del) {
                         delete_keys.push(del);
+                    }
+                } else if e.before == "key_only" {
+                    let del = format!("[-HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{}\\InprocServer32]", p[1]);
+                    if !delete_keys.contains(&del) {
+                        delete_keys.push(del);
+                    }
+                } else if let Some(prev) = e.before.strip_prefix("inproc:") {
+                    if let Some((ty_s, hex_b)) = prev.split_once(':') {
+                        if let Ok(ty) = ty_s.parse::<u32>() {
+                            let bytes = unhex(hex_b);
+                            let full_key = format!("HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{}\\InprocServer32", p[1]);
+                            let line = match ty {
+                                1 => {
+                                    let txt = decode_utf16_sz(&bytes);
+                                    if !txt.contains(['\r', '\n']) {
+                                        format!("@=\"{}\"", escape_reg_str(&txt))
+                                    } else {
+                                        format!("@=hex(1):{}", format_reg_hex_bytes(&bytes))
+                                    }
+                                }
+                                other => format!("@=hex({other:x}):{}", format_reg_hex_bytes(&bytes)),
+                            };
+                            sections.entry(full_key).or_default().push(line);
+                        }
                     }
                 } else {
                     comments.push(format!("; CLSID {} já existia antes do Prisma (preservado)", p[1]));
@@ -1444,7 +1558,7 @@ mod tests {
         let mut logs = Vec::new();
         assert_eq!(apply_acts("teste_ext", &acts, &mut journal, &mut |l| logs.push(l)), 0);
         assert_eq!(journal.len(), 3);
-        assert!(acts.iter().all(|a| act_matches(a, &[])));
+        assert!(acts.iter().all(|a| act_matches(a, &[], true)));
         assert_eq!(reg::text(Hive::User, sz_key_static, "MouseSpeed").as_deref(), Some("0"));
         assert_eq!(reg::text(Hive::User, sz_key_static, "NovoTexto").as_deref(), Some("ativo"));
         assert_eq!(clsid_state(clsid_static), "empty");
@@ -1457,15 +1571,17 @@ mod tests {
         assert_eq!(reg::read(Hive::User, sz_key_static, "NovoTexto"), None);
         assert!(!reg::exists(Hive::User, &clsid_reg_path));
 
-        // Pre-existing CLSID must record before="present" and NEVER be deleted on undo.
+        // Pre-existing CLSID without InprocServer32 records before="key_only" and undo deletes only InprocServer32.
         assert!(reg::write_dword(Hive::User, &clsid_reg_path, "Sentinela", 42));
         let clsid_only = [ClsidEmpty(clsid_static)];
         assert_eq!(apply_acts("teste_present", &clsid_only, &mut journal, &mut |l| logs.push(l)), 0);
-        assert_eq!(journal[0].before, "present");
+        assert_eq!(journal[0].before, "key_only");
         let rep2 = undo("teste_present", &mut journal);
-        assert_eq!(rep2.restored, 0);
-        assert_eq!(rep2.skipped.len(), 1);
+        assert_eq!(rep2.restored, 1);
+        assert!(rep2.skipped.is_empty());
+        assert!(journal.is_empty());
         assert!(reg::exists(Hive::User, &clsid_reg_path));
+        assert!(!reg::exists(Hive::User, &clsid_inproc_key(clsid_static)));
         assert_eq!(reg::dword(Hive::User, &clsid_reg_path, "Sentinela"), Some(42));
     }
 
@@ -1567,5 +1683,117 @@ mod tests {
         assert!(rep_a.skipped.is_empty());
         assert!(journal.is_empty());
         assert_eq!(reg::dword(Hive::User, key_static, "SharedVal"), Some(9));
+    }
+
+    #[test]
+    fn empty_apps_list_does_not_mark_applied_app_tweak_as_drifted() {
+        let apps_tw = CATALOG.iter().find(|t| t.id == "apps").expect("apps tweak");
+        let journal = vec![Entry {
+            tweak: "apps".into(),
+            target: "app|Microsoft.BingNews".into(),
+            before: "instalado".into(),
+            after: "removido".into(),
+        }];
+        assert_eq!(status(apps_tw, &journal, &[]), Status::On);
+        assert_eq!(status(apps_tw, &[], &[]), Status::Off);
+    }
+
+    #[test]
+    fn legacy_duplicate_target_undo_restores_oldest_factory_baseline_and_dedups_skips() {
+        let key_str = format!("Software\\PrismaTesteLote6_Legacy_{}", std::process::id());
+        let _guard = RegCleanup(key_str.clone());
+        let _ = reg::delete_tree(Hive::User, &key_str);
+        create_volatile_hkcu(&key_str);
+        let key_static: &'static str = Box::leak(key_str.into_boxed_str());
+        assert!(reg::write_dword(Hive::User, key_static, "LegacyVal", 1));
+
+        let mut journal = vec![
+            Entry {
+                tweak: "diag".into(),
+                target: format!("reg|HKCU|{key_static}|LegacyVal"),
+                before: "4:07000000".into(), // factory baseline = 7
+                after: "4:01000000".into(),
+            },
+            Entry {
+                tweak: "diag".into(),
+                target: format!("reg|HKCU|{key_static}|LegacyVal"),
+                before: "4:00000000".into(), // drifted intermediate = 0
+                after: "4:01000000".into(),
+            },
+        ];
+        let rep = undo("diag", &mut journal);
+        assert_eq!(rep.restored, 1);
+        assert!(journal.is_empty());
+        assert_eq!(reg::dword(Hive::User, key_static, "LegacyVal"), Some(7));
+
+        // Undo All on drifted shared target must only record 1 skip, not 2.
+        assert!(reg::write_dword(Hive::User, key_static, "LegacyVal", 99));
+        let mut shared_j = vec![
+            Entry {
+                tweak: "ai".into(),
+                target: format!("reg|HKCU|{key_static}|LegacyVal"),
+                before: "4:07000000".into(),
+                after: "4:01000000".into(),
+            },
+            Entry {
+                tweak: "recall".into(),
+                target: format!("reg|HKCU|{key_static}|LegacyVal"),
+                before: "4:07000000".into(),
+                after: "4:01000000".into(),
+            },
+        ];
+        let rep_all = undo("", &mut shared_j);
+        assert_eq!(rep_all.skipped.len(), 1);
+    }
+
+    #[test]
+    fn format_backup_reg_handles_expand_binary_multiline_default_and_invalid_rows() {
+        let multi_hex = hex(&utf16_sz_bytes("linha1\r\nlinha2"));
+        let exp_hex = hex(&utf16_sz_bytes("%SystemRoot%\\test"));
+        let entries = vec![
+            Entry {
+                tweak: "t1".into(),
+                target: "reg|HKCU|Software\\PrismaRegTest|".into(),
+                before: "4:02000000".into(),
+                after: "4:00000000".into(),
+            },
+            Entry {
+                tweak: "t1".into(),
+                target: "reg|HKCU|Software\\PrismaRegTest|Multi".into(),
+                before: format!("1:{multi_hex}"),
+                after: "1:0000".into(),
+            },
+            Entry {
+                tweak: "t1".into(),
+                target: "reg|HKCU|Software\\PrismaRegTest|Exp".into(),
+                before: format!("2:{exp_hex}"),
+                after: "2:0000".into(),
+            },
+            Entry {
+                tweak: "t1".into(),
+                target: "reg|HKCU|Software\\PrismaRegTest|Bin".into(),
+                before: "3:de01ad".into(),
+                after: "3:00".into(),
+            },
+            Entry {
+                tweak: "t1".into(),
+                target: "reg|INVALID_HIVE|Software\\PrismaRegTest|Bad".into(),
+                before: "4:01000000".into(),
+                after: "4:00000000".into(),
+            },
+            Entry {
+                tweak: "t1".into(),
+                target: "reg|HKCU|Software\\PrismaRegTest|BadType".into(),
+                before: "notanum:01000000".into(),
+                after: "4:00000000".into(),
+            },
+        ];
+        let out = format_backup_reg(&entries);
+        assert!(out.contains("@=dword:00000002\r\n"));
+        assert!(out.contains("\"Multi\"=hex(1):"));
+        assert!(out.contains("\"Exp\"=hex(2):"));
+        assert!(out.contains("\"Bin\"=hex:de,01,ad\r\n"));
+        assert!(!out.contains("\"Bad\"="));
+        assert!(!out.contains("\"BadType\"="));
     }
 }

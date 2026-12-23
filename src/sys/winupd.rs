@@ -5,8 +5,8 @@
 use super::reg::{delete, dword, write_dword, Hive};
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, BSTR};
-use windows::Win32::Foundation::{DECIMAL, VARIANT_BOOL};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::Foundation::{DECIMAL, S_FALSE, S_OK, VARIANT_BOOL};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::UpdateAgent::*;
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -33,25 +33,33 @@ pub struct WinUpd {
 const DEFINITIONS: &str = "e0789628-ce08-4437-be74-2495b842f43b";
 const ALL: &str = "IsInstalled=0 and IsHidden=0 or IsInstalled=0 and IsHidden=1";
 
-fn session() -> windows::core::Result<IUpdateSession> {
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Devolve `(session, guard)` nesta ordem para que `IUpdateSession` seja liberada ANTES de `CoUninitialize`.
+fn session() -> windows::core::Result<(IUpdateSession, ComGuard)> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let guard = ComGuard(hr == S_OK || hr == S_FALSE);
         let s: IUpdateSession = CoCreateInstance(&UpdateSession, None, CLSCTX_INPROC_SERVER)?;
         let _ = s.SetClientApplicationID(&BSTR::from("Prisma"));
-        Ok(s)
+        Ok((s, guard))
     }
 }
 
 fn search_with(s: &IUpdateSession, online: bool) -> windows::core::Result<IUpdateCollection> {
     unsafe {
         let searcher = s.CreateUpdateSearcher()?;
-        let _ = searcher.SetOnline(VARIANT_BOOL::from(online));
+        searcher.SetOnline(VARIANT_BOOL::from(online))?;
         searcher.Search(&BSTR::from(ALL))?.Updates()
     }
-}
-
-fn search(s: &IUpdateSession) -> windows::core::Result<IUpdateCollection> {
-    search_with(s, true)
 }
 
 fn decimal_bytes(d: DECIMAL) -> u64 {
@@ -117,7 +125,8 @@ fn info(u: &IUpdate) -> windows::core::Result<WinUpd> {
 /// As atualizações que faltam instalar, as escondidas também. Demora (o Windows consulta o servidor).
 pub fn pending() -> Result<Vec<WinUpd>, String> {
     let list = (|| -> windows::core::Result<Vec<WinUpd>> {
-        let all = search(&session()?)?;
+        let (s, _com) = session()?;
+        let all = search_with(&s, true)?;
         let mut out = Vec::new();
         for i in 0..unsafe { all.Count()? } {
             out.push(info(&unsafe { all.get_Item(i)? })?);
@@ -157,7 +166,8 @@ fn pick(s: &IUpdateSession, ids: &[&str]) -> windows::core::Result<Vec<IUpdate>>
 }
 
 fn set_hidden(ids: &[&str], hide: bool) -> windows::core::Result<u32> {
-    for u in pick(&session()?, ids)? {
+    let (s, _com) = session()?;
+    for u in pick(&s, ids)? {
         unsafe { u.SetIsHidden(VARIANT_BOOL::from(hide))? };
     }
     Ok(0)
@@ -165,7 +175,7 @@ fn set_hidden(ids: &[&str], hide: bool) -> windows::core::Result<u32> {
 
 /// Baixa e instala. 0 instalou, 2 instalou e pede reiniciar, 3 falhou.
 fn install(ids: &[&str]) -> windows::core::Result<u32> {
-    let s = session()?;
+    let (s, _com) = session()?;
     let ups = pick(&s, ids)?;
     if ups.is_empty() {
         return Ok(3);
@@ -280,17 +290,15 @@ mod tests {
     #[test]
     fn decimal_e_compatibilidade_winupd() {
         let mut d = DECIMAL::default();
-        unsafe {
-            d.Anonymous2.Lo64 = 524_288_000;
-            assert_eq!(decimal_bytes(d), 524_288_000);
+        d.Anonymous2.Lo64 = 524_288_000;
+        assert_eq!(decimal_bytes(d), 524_288_000);
 
-            d.Anonymous1.Anonymous.scale = 2;
-            d.Anonymous2.Lo64 = 123_450;
-            assert_eq!(decimal_bytes(d), 1234);
+        d.Anonymous1.Anonymous.scale = 2;
+        d.Anonymous2.Lo64 = 123_450;
+        assert_eq!(decimal_bytes(d), 1234);
 
-            d.Anonymous1.Anonymous.sign = 0x80;
-            assert_eq!(decimal_bytes(d), 0);
-        }
+        d.Anonymous1.Anonymous.sign = 0x80;
+        assert_eq!(decimal_bytes(d), 0);
 
         let old_json = r#"{"id":"g1","title":"KB500","kb":"KB500","category":"Security","severity":"Important","hidden":false,"definition":false}"#;
         let u: WinUpd = serde_json::from_str(old_json).unwrap();

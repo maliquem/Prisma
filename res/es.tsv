@@ -6063,3 +6063,236 @@ Falha ao iniciar a varredura em segundo plano.	Error al iniciar el escaneo en se
 Falha ao iniciar a desinstalação em segundo plano.	Error al iniciar la desinstalación en segundo plano.
 {} serviço(s) restaurado(s); {} falhou(aram)	{} servicio(s) restaurado(s); {} falló(aron)
 Nenhum serviço pôde ser restaurado	No se pudo restaurar ningún servicio
+Preparando atualização ({})...	Preparando actualización ({})...
+Atualizando {name} ({cur}/{tot})...	Actualizando {name} ({cur}/{tot})...
+Fixando {}...	Fijando {}...
+Desafixando {}...	Desfijando {}...
+O Winget demorou demais para responder; tente conferir novamente.	Winget tardó demasiado en responder; intenta comprobar de nuevo.
+Winget não encontrado neste Windows.	No se encontró Winget en este Windows.
+Não consegui consultar o Winget ({}).	No se pudo consultar Winget ({}).
+{} programa(s) atualizado(s).	{} programa(s) actualizado(s).
+{ok} atualizado(s), {fail} falhou.	{ok} actualizado(s), {fail} falló.
+Não foi possível atualizar ({}).	No se pudo actualizar ({}).
+Chave válida ({})	Clave válida ({})
+Versão fixada	Versión fijada
+Versão desafixada	Versión desfijada
+Não foi possível alterar a fixação ({}).	No se pudo cambiar el fijado ({}).
+Driver local	Controlador local
+Driver de vídeo	Controlador de video
+Sem placa NVIDIA ativa	Sin tarjeta NVIDIA activa
+Placa detectada	Tarjeta detectada
+Site de drivers	Sitio de controladores
+Windows Update	Windows Update
+Principais ({})	Principales ({})
+Todas ({})	Todas ({})
+Opcional	Opcional
+Apenas definições do Defender pendentes ({}).	Solo hay definiciones de Defender pendientes ({}).
+Em dia	Al día
+1 atualização	1 actualización
+{} atualizações	{} actualizaciones
+Programas instalados (Winget)	Programas instalados (Winget)
+Todos os programas estão atualizados.	Todos los programas están actualizados.
+Winget	Winget
+Desafixe antes de atualizar	Desfija antes de actualizar
+ID truncado pelo Winget	ID truncado por Winget
+Marcar todos	Marcar todos
+Atualizar selecionados	Actualizar seleccionados
+● Testando…	● Probando…
+Histórico de vereditos	Historial de veredictos
+Nenhum problema relatado	Ningún problema reportado
+id inválido	ID inválido
+O Windows desfez 1 ajuste após uma atualização	Windows revirtió 1 ajuste tras una actualización
+O Windows desfez {} ajustes após uma atualização	Windows revirtió {} ajustes tras una actualización
+Reaplicar desfeitos	Reaplicar revertidos
+Aplicados	Aplicados
+Desfeitos	Revertidos
+Reversíveis	Reversibles
+Buscar ajuste ou chave…	Buscar ajuste o clave…
+Nenhum ajuste encontrado para essa busca.	No se encontró ningún ajuste para esa búsqueda.
+Nenhum ajuste foi desfeito pelo Windows.	Windows no revirtió ningún ajuste.
+Nenhum ajuste aplicado no momento.	No hay ajustes aplicados en este momento.
+Ative um perfil acima (Jogo, Desenvolvimento ou Privacidade) ou use os filtros para explorar ajustes.	Activa un perfil arriba (Juego, Desarrollo o Privacidad) o usa los filtros para explorar ajustes.
+Nenhuma alteração registrada ainda. Cada chave, serviço ou app alterado pelo Prisma fica salvo aqui com o valor original.	Aún no hay cambios registrados. Cada clave, servicio o app modificado por Prisma se guarda aquí con su valor original.
+{} alterações gravadas em {} ajustes. O valor original de fábrica é preservado mesmo se o Windows reverter após uma atualização.	{} cambios guardados en {} ajustes. El valor original de fábrica se conserva incluso si Windows lo revierte tras una actualización.
+Diário de reversão	Diario de reversión
+Exportar backup .reg	Exportar respaldo .reg
+Backup .reg exportado com os valores originais	Respaldo .reg exportado con los valores originales
+Não consegui gravar o backup .reg	No se pudo guardar el respaldo .reg
+Nenhum ajuste gravado no diário.	No hay ajustes guardados en el diario.
+Antes	Antes
+Depois	Después
+Bloquear Windows Recall e análise de tela por IA	Bloquear Windows Recall y análisis de pantalla por IA
+Desliga snapshots do Recall e análise de tela por política em HKLM e HKCU.	Desactiva las capturas de Recall y el análisis de pantalla mediante políticas en HKLM y HKCU.
+Desativar integração do Copilot na barra e no sistema	Desactivar integración de Copilot en la barra y el sistema
+Política oficial que oculta e bloqueia o Copilot integrado no Windows.	Política oficial que oculta y bloquea el Copilot integrado en Windows.
+Menu Iniciar sem busca web do Bing	Menú Inicio sin búsqueda web de Bing
+Desliga sugestões da internet na caixa de pesquisa do Menu Iniciar.	Desactiva sugerencias de internet en el cuadro de búsqueda del Menú Inicio.
+Menu de botão direito clássico completo	Menú contextual clásico completo
+Restaura o menu clássico do Windows 10. Reiniciar o Explorer ou encerrar a sessão aplica na hora.	Restaura el menú clásico de Windows 10. Reiniciar Explorer o cerrar sesión lo aplica al instante.
+Tela de bloqueio e Configurações sem dicas e anúncios	Pantalla de bloqueo y Configuración sin consejos ni anuncios
+Remove dicas promocionais na tela de bloqueio e sugestões nas Configurações.	Elimina consejos promocionales en la pantalla de bloqueo y sugerencias en Configuración.
+Mouse 1:1 sem aceleração do ponteiro (Enhance Pointer Precision)	Ratón 1:1 sin aceleración del puntero (Mejorar la precisión del puntero)
+Desativa a curva de aceleração do Windows. Pede reiniciar a sessão para aplicar.	Desactiva la curva de aceleración de Windows. Requiere cerrar sesión para aplicarse.
+Serviço	Servicio
+App	App
+menu clássico ("")	menú clásico ("")
+já existia	ya existía
+removido	eliminado
+chave	clave
+chaves	claves
+serviço	servicio
+serviços	servicios
+app	app
+apps	apps
+CLSID	CLSID
+CLSIDs	CLSIDs
+Serviço {} → {}	Servicio {} → {}
+App Appx: {}	App Appx: {}
+  ✗ CLSID {}: identificador inválido	  ✗ CLSID {}: identificador no válido
+  ✓ CLSID {}: {} → menu clássico ("")	  ✓ CLSID {}: {} → menú clásico ("")
+  ✗ CLSID {}: o Windows recusou a escrita	  ✗ CLSID {}: Windows rechazó la escritura
+  Removendo {} apps em lote…	  Eliminando {} apps en lote…
+  • {}: mantido em uso por outro ajuste	  • {}: mantenido en uso por otro ajuste
+  ✗ CLSID {}: identificador inválido, ficou como está	  ✗ CLSID {}: identificador no válido, quedó igual
+  ✗ CLSID {}: mudou depois do Prisma, ficou como está	  ✗ CLSID {}: cambió después de Prisma, quedó igual
+  ✓ CLSID {}: chave removida, como era antes	  ✓ CLSID {}: clave eliminada, como estaba antes
+  ✗ CLSID {}: não consegui remover a chave	  ✗ CLSID {}: no se pudo eliminar la clave
+  ✓ CLSID {}: voltou para {}	  ✓ CLSID {}: restaurado a {}
+  ✗ CLSID {}: já existia antes do Prisma, ficou como está	  ✗ CLSID {}: ya existía antes de Prisma, quedó igual
+▸ {}  Ponto de restauração	▸ {}  Punto de restauración
+▸ {}  Conferindo o essencial	▸ {}  Comprobando lo esencial
+  ✗ Não consegui iniciar a tarefa de ajustes: {}	  ✗ No se pudo iniciar la tarea de ajustes: {}
+Para os serviços com segurança pelo SCM, renomeia as pastas de cache sem apagá-las e religa tudo. Para quando as atualizações travam.	Detiene los servicios con seguridad mediante SCM, renombra las carpetas de caché sin borrarlas y reinicia todo. Para actualizaciones atascadas.
+Verificar e reparar WMI	Verificar y reparar WMI
+Confere a integridade do repositório WMI e executa reparo seguro automaticamente se houver inconsistência. Útil quando sensores, eventos ou ferramentas falham.	Comprueba la integridad del repositorio WMI y ejecuta una reparación segura automática si hay inconsistencias. Útil cuando sensores, eventos o herramientas fallan.
+Reconstruir cache de ícones e miniaturas	Reconstruir caché de iconos y miniaturas
+Reinicia o Explorer, limpa os bancos de ícones e miniaturas corrompidos do perfil atual e recria tudo automaticamente.	Reinicia Explorer, limpia las bases de iconos y miniaturas dañadas del perfil actual y las recrea automáticamente.
+~3 s	~3 s
+Reparar Microsoft Store e apps	Reparar Microsoft Store y apps
+Limpa o cache local da Microsoft Store e re-registra o pacote AppxManifest para corrigir downloads travados ou loja que não abre.	Limpia la caché local de Microsoft Store y vuelve a registrar su AppxManifest para corregir descargas atascadas o la tienda que no abre.
+Lista dispositivos com erro e traduz os códigos PnP mais comuns. Só leitura.	Lista los dispositivos con error y explica los códigos PnP más comunes. Solo lectura.
+Saúde da bateria e energia	Salud de la batería y energía
+Gera o relatório oficial do Windows, calcula desgaste e ciclos reais da bateria em notebooks e mostra o plano e estados de energia.	Genera el informe oficial de Windows, calcula el desgaste y ciclos reales de la batería en portátiles y muestra el plan y estados de energía.
+Mostra se o ambiente de recuperação do Windows (WinRE) está ativo.	Muestra si el entorno de recuperación de Windows (WinRE) está activo.
+AVISO	AVISO
+RISCO	RIESGO
+INFO	INFO
+Renovar cache do Windows Update (SCM)	Renovar caché de Windows Update (SCM)
+  Parando serviços do Windows Update (SCM)…	  Deteniendo servicios de Windows Update (SCM)…
+  Renomeando pastas de cache…	  Renombrando carpetas de caché…
+{}: não existia (será recriada pelo Windows)	{}: no existía (Windows la volverá a crear)
+  Religando serviços essenciais após interrupção…	  Reiniciando servicios esenciales tras la interrupción…
+  Religando serviços do Windows Update (SCM)…	  Reiniciando servicios de Windows Update (SCM)…
+Pronto. Cache renovado e serviços religados; procure atualizações em Configurações.	Listo. Caché renovada y servicios reiniciados; busca actualizaciones en Configuración.
+Verificando e reparando repositório WMI	Verificando y reparando repositorio WMI
+  Não foi possível executar winmgmt.	  No se pudo ejecutar winmgmt.
+  Repositório inconsistente — executando reparo seguro (/salvagerepository)…	  Repositorio incoherente — ejecutando reparación segura (/salvagerepository)…
+Reconstruindo cache de ícones e miniaturas	Reconstruyendo caché de iconos y miniaturas
+Pasta de cache do Explorer não encontrada neste perfil; nenhuma alteração foi feita.	No se encontró la carpeta de caché de Explorer en este perfil; no se hicieron cambios.
+Não foi possível reiniciar o Explorer automaticamente. Abra o Gerenciador de Tarefas (Ctrl+Shift+Esc) e execute explorer.exe.	No se pudo reiniciar Explorer automáticamente. Abre el Administrador de tareas (Ctrl+Shift+Esc) y ejecuta explorer.exe.
+Cache reconstruído: {} arquivo(s) de ícones e miniaturas removidos e Explorer reiniciado.	Caché reconstruida: {} archivo(s) de iconos y miniaturas eliminados y Explorer reiniciado.
+Removidos {} arquivo(s); {} ainda estavam em uso pelo Windows. Explorer reiniciado.	Eliminados {} archivo(s); {} seguían en uso por Windows. Explorer reiniciado.
+Nenhum arquivo pôde ser removido ({} em uso). Reinicie o PC para reconstruir o cache completo.	No se pudo eliminar ningún archivo ({} en uso). Reinicia el PC para reconstruir la caché completa.
+Nenhum arquivo de cache antigo encontrado; Explorer reiniciado.	No se encontraron archivos de caché antiguos; Explorer reiniciado.
+Limpando cache local da Microsoft Store	Limpiando caché local de Microsoft Store
+  LocalCache da Store limpo ({} item(ns) removido(s)).	  LocalCache de la Tienda limpiada ({} elemento(s) eliminado(s)).
+  Pasta LocalCache da Microsoft Store não encontrada neste perfil.	  No se encontró la carpeta LocalCache de Microsoft Store en este perfil.
+Re-registrando Microsoft Store (AppxManifest)	Volviendo a registrar Microsoft Store (AppxManifest)
+Pacote da Microsoft Store não foi encontrado neste Windows (pode ter sido removido ou edição LTSC).	No se encontró el paquete de Microsoft Store en este Windows (puede haberse eliminado o ser edición LTSC).
+Cache da Microsoft Store limpo e aplicativo re-registrado com sucesso.	Caché de Microsoft Store limpiada y aplicación registrada de nuevo con éxito.
+Cache limpo, mas o re-registro retornou aviso. Feche a Store se estiver aberta e confira a saída acima.	Caché limpiada, pero el re-registro devolvió un aviso. Cierra la Tienda si está abierta y revisa la salida de arriba.
+Gerando e analisando relatório de bateria	Generando y analizando informe de batería
+  Relatório HTML salvo em: {}	  Informe HTML guardado en: {}
+  Bateria #{}: {} — Projeto: {} mWh | Carga máxima: {} mWh | Saúde: {}% (desgaste {}%)	  Batería #{}: {} — Diseño: {} mWh | Carga máxima: {} mWh | Salud: {}% (desgaste {}%)
+  Bateria #{}: {} — Projeto: {} mWh | Carga máxima: {} mWh | Saúde: {}% (desgaste {}%) | Ciclos: {}	  Batería #{}: {} — Diseño: {} mWh | Carga máxima: {} mWh | Salud: {}% (desgaste {}%) | Ciclos: {}
+  Nenhuma bateria detectada neste computador (PC de mesa).	  No se detectó ninguna batería en este equipo (PC de escritorio).
+Plano de energia ativo	Plan de energía activo
+Estados de suspensão disponíveis	Estados de suspensión disponibles
+Buscar ferramenta ou sintoma…	Buscar herramienta o síntoma…
+Nenhuma ferramenta encontrada para este sintoma.	No se encontró ninguna herramienta para este síntoma.
+Limpar busca	Limpiar búsqueda
+Salvar .txt	Guardar .txt
+Relatório salvo na pasta de relatórios.	Informe guardado en la carpeta de informes.
+Não foi possível salvar o relatório.	No se pudo guardar el informe.
+  ✗ Interrompido pelo usuário.	  ✗ Interrumpido por el usuario.
+Execução interrompida pelo usuário.	Ejecución interrumpida por el usuario.
+Não foi possível iniciar a tarefa em segundo plano.	No se pudo iniciar la tarea en segundo plano.
+{} em backups/recursos recuperáveis	{} en respaldos/funciones recuperables
+{} pacote(s) limpável(is)	{} paquete(s) limpiable(s)
+Limpeza do WinSxS recomendada. Use 'Limpar cache de atualizações' para recuperar espaço.	Se recomienda limpiar WinSxS. Usa 'Limpiar caché de actualizaciones' para recuperar espacio.
+Limpeza recomendada ({}). Use 'Limpar cache de atualizações'.	Limpieza recomendada ({}). Usa 'Limpiar caché de actualizaciones'.
+Cache de atualizações (WinSxS: {}) enxuto — limpeza não é necessária agora.	Caché de actualizaciones (WinSxS: {}) ligera — no hace falta limpiarla ahora.
+Cache de atualizações (WinSxS) enxuto — limpeza não é necessária agora.	Caché de actualizaciones (WinSxS) ligera — no hace falta limpiarla ahora.
+O DISM retornou erro ao analisar o WinSxS. Confira os detalhes acima.	DISM devolvió un error al analizar WinSxS. Revisa los detalles de arriba.
+Não encontrei a recomendação na saída do DISM. Confira os detalhes acima.	No se encontró la recomendación en la salida de DISM. Revisa los detalles de arriba.
+código 1: dispositivo não configurado corretamente	código 1: dispositivo mal configurado
+código 10: falhou ao iniciar	código 10: error al iniciar
+código 12: sem recursos livres suficientes	código 12: sin recursos libres suficientes
+código 18: reinstale os drivers	código 18: reinstala los controladores
+código 19: registro do driver corrompido	código 19: registro del controlador dañado
+código 22: dispositivo desativado	código 22: dispositivo deshabilitado
+código 28: sem driver instalado	código 28: sin controlador instalado
+código 31: falha ao carregar o driver	código 31: error al cargar el controlador
+código 37: falha ao inicializar o driver	código 37: error al inicializar el controlador
+código 39: driver corrompido ou ausente	código 39: controlador dañado o ausente
+código 43: dispositivo reportou falha	código 43: el dispositivo informó un fallo
+código 45: dispositivo desconectado	código 45: dispositivo desconectado
+código 52: assinatura digital inválida	código 52: firma digital no válida
+código {}	código {}
+Sem permissão para consultar os dispositivos PnP.	Sin permisos para consultar los dispositivos PnP.
+Nenhum driver ou dispositivo com problema encontrado.	No se encontraron controladores ni dispositivos con problemas.
+Não consegui interpretar a saída do pnputil. Confira os detalhes acima.	No se pudo interpretar la salida de pnputil. Revisa los detalles de arriba.
+Sem saída do pnputil para analisar.	Sin salida de pnputil para analizar.
+{} dispositivo(s) com problema encontrado(s). Veja os detalhes acima.	Se encontraron {} dispositivo(s) con problemas. Consulta los detalles arriba.
+{} dispositivo(s) com problema — {}.	{} dispositivo(s) con problemas — {}.
+{} dispositivo(s) com problema — {} (+{} outro(s)).	{} dispositivo(s) con problemas — {} (+{} más).
+Ambiente de recuperação (WinRE) está desativado.	El entorno de recuperación (WinRE) está deshabilitado.
+Ambiente de recuperação (WinRE) ativo e pronto.	El entorno de recuperación (WinRE) está activo y listo.
+Não foi possível consultar o WinRE. Confira a permissão de Administrador e a saída acima.	No se pudo consultar WinRE. Revisa los permisos de Administrador y la salida de arriba.
+Não consegui identificar o estado do WinRE na saída acima.	No se pudo identificar el estado de WinRE en la salida de arriba.
+Sem saída do powercfg para analisar.	Sin salida de powercfg para analizar.
+último despertar: {}	última reactivación: {}
+nenhum despertar recente registrado	ninguna reactivación reciente registrada
+{} evento(s) de despertar no histórico	{} evento(s) de reactivación en el historial
+histórico de despertar listado acima	historial de reactivación listado arriba
+{} bloqueio(s) de sono ativo(s)	{} bloqueo(s) de suspensión activo(s)
+{} timer(s) agendado(s)	{} temporizador(es) programado(s)
+{}. Execute como Administrador para ver bloqueios (/requests) e timers.	{}. Ejecuta como Administrador para ver bloqueos (/requests) y temporizadores.
+Nenhum processo impedindo o sono agora ({}).	Ningún proceso impide la suspensión ahora ({}).
+O TRIM falhou neste volume: {}	TRIM falló en este volumen: {}
+TRIM concluído com sucesso no SSD ({} informados ao controlador).	TRIM completado con éxito en el SSD ({} informados al controlador).
+TRIM concluído com sucesso no SSD.	TRIM completado con éxito en el SSD.
+O defrag terminou sem confirmar o TRIM. Confira a saída acima.	defrag terminó sin confirmar TRIM. Revisa la salida de arriba.
+  SCM: não foi possível abrir o gerenciador de serviços ({})	  SCM: no se pudo abrir el administrador de servicios ({})
+  {}: não instalado (ignorado)	  {}: no instalado (omitido)
+  {}: protegido pelo Windows (continuando)	  {}: protegido por Windows (continuando)
+  {}: falha ao abrir serviço ({})	  {}: error al abrir el servicio ({})
+  {}: já estava parado	  {}: ya estaba detenido
+  {}: parado	  {}: detenido
+  {}: não aceitou parada externa (continuando)	  {}: no aceptó detención externa (continuando)
+  {}: erro ao solicitar parada ({})	  {}: error al solicitar detención ({})
+  {}: tempo esgotado aguardando parada (estado {})	  {}: tiempo agotado esperando detención (estado {})
+  {}: já estava em execução	  {}: ya estaba en ejecución
+  {}: serviço está desativado	  {}: el servicio está deshabilitado
+  {}: erro ao iniciar ({})	  {}: error al iniciar ({})
+  {}: iniciado	  {}: iniciado
+  {}: não confirmou inicialização (estado {})	  {}: no confirmó el inicio (estado {})
+Pasta de cache do Explorer não encontrada neste perfil.	No se encontró la carpeta de caché de Explorer en este perfil.
+  Explorer encerrado temporariamente.	  Explorer cerrado temporalmente.
+  Em uso (ignorado): {}	  En uso (omitido): {}
+  Removidos {} arquivo(s) de cache ({} ainda em uso).	  Eliminados {} archivo(s) de caché ({} aún en uso).
+  Explorer reiniciado — os ícones serão recriados automaticamente.	  Explorer reiniciado — los iconos se recrearán automáticamente.
+  ✗ Não foi possível reiniciar o explorer.exe automaticamente.	  ✗ No se pudo reiniciar explorer.exe automáticamente.
+PC de mesa (sem bateria detectada). Confira o plano de energia e os estados de suspensão acima.	PC de escritorio (sin batería detectada). Revisa el plan de energía y los estados de suspensión arriba.
+Bateria saudável	Batería saludable
+Bateria com desgaste moderado	Batería con desgaste moderado
+Bateria degradada	Batería degradada
+{}: {}% da capacidade original (desgaste de {}%).	{}: {}% de la capacidad original (desgaste del {}%).
+{}: {}% da capacidade original (desgaste de {}%, {} ciclos).	{}: {}% de la capacidad original (desgaste del {}%, {} ciclos).
+{}: {}% da capacidade original (desgaste de {}%). Relatório HTML salvo na pasta de relatórios.	{}: {}% de la capacidad original (desgaste del {}%). Informe HTML guardado en la carpeta de informes.
+{}: {}% da capacidade original (desgaste de {}%, {} ciclos). Relatório HTML salvo na pasta de relatórios.	{}: {}% de la capacidad original (desgaste del {}%, {} ciclos). Informe HTML guardado en la carpeta de informes.
+Repositório WMI consistente: nenhum reparo foi necessário.	Repositorio WMI coherente: no hizo falta ninguna reparación.
+Repositório WMI estava inconsistente e foi reparado com sucesso (/salvagerepository). Reinicie se algum sensor continuar falhando.	El repositorio WMI era incoherente y se reparó con éxito (/salvagerepository). Reinicia si algún sensor sigue fallando.
+Repositório WMI inconsistente e o reparo automático falhou. Confira a saída acima.	Repositorio WMI incoherente y la reparación automática falló. Revisa la salida de arriba.
+Não foi possível verificar o repositório WMI. Confira a permissão de Administrador e o serviço winmgmt.	No se pudo verificar el repositorio WMI. Revisa los permisos de Administrador y el servicio winmgmt.
+Verificação WMI terminou sem confirmação clara. Confira a saída acima.	La verificación WMI terminó sin confirmación clara. Revisa la salida de arriba.

@@ -40,7 +40,6 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 use super::disks::Level;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CBS_TAIL_CAP_BYTES: u64 = 16 * 1024 * 1024;
 const CBS_ADAPTIVE_WINDOWS: [u64; 4] = [
     4 * 1024 * 1024,
     8 * 1024 * 1024,
@@ -368,7 +367,11 @@ fn pump(mut o: impl Read, enc: Enc, out: &Shared) {
     push(out, &text);
 }
 
-fn run_cmd(exe: &str, args: &[String], enc: Enc, out: &Shared, cancel: &Arc<CancelCtl>) -> Option<i32> {
+fn spawn_managed<S: AsRef<std::ffi::OsStr>>(
+    exe: &str,
+    args: &[S],
+    cancel: &Arc<CancelCtl>,
+) -> Option<(std::process::Child, ActiveGuard)> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -407,17 +410,23 @@ fn run_cmd(exe: &str, args: &[String], enc: Enc, out: &Shared, cancel: &Arc<Canc
         None => (ActiveTarget::Process(c.as_raw_handle() as isize), None),
     };
 
-    let _guard = ActiveGuard { ctl: cancel.clone(), job: owned_job };
+    let guard = ActiveGuard { ctl: cancel.clone(), job: owned_job };
     if !cancel.register_or_kill(target) {
         let _ = c.wait();
         return None;
     }
+    Some((c, guard))
+}
 
+fn run_cmd(exe: &str, args: &[String], enc: Enc, out: &Shared, cancel: &Arc<CancelCtl>) -> Option<i32> {
+    let (mut c, _guard) = spawn_managed(exe, args, cancel)?;
     let (o, e) = (c.stdout.take()?, c.stderr.take()?);
     let errors = out.clone();
-    let t = std::thread::spawn(move || pump(e, enc, &errors));
+    let t = std::thread::Builder::new().name("tool-stderr".into()).spawn(move || pump(e, enc, &errors)).ok();
     pump(o, enc, out);
-    let _ = t.join();
+    if let Some(h) = t {
+        let _ = h.join();
+    }
     c.wait().ok()?.code()
 }
 
@@ -425,59 +434,19 @@ fn run_cmd(exe: &str, args: &[String], enc: Enc, out: &Shared, cancel: &Arc<Canc
 /// da execução em curso para que `Parar` encerre imediatamente a árvore de processos.
 pub(crate) fn run_cmd_capture(exe: &str, args: &[&str], enc: Enc, shared: &Shared) -> Option<(Option<i32>, String)> {
     let cancel = shared.lock().unwrap_or_else(|e| e.into_inner()).cancel.clone();
-    if cancel.is_cancelled() {
-        return None;
-    }
-    let job = create_kill_job();
-    let mut c = match Command::new(super::system_tool(exe))
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => {
-            if let Some(h) = job {
-                unsafe {
-                    let _ = CloseHandle(h);
-                }
-            }
-            return None;
-        }
-    };
-
-    let (target, owned_job) = match job {
-        Some(j) => {
-            let assigned = unsafe { AssignProcessToJobObject(j, HANDLE(c.as_raw_handle())).is_ok() };
-            if assigned {
-                (ActiveTarget::Job(j.0 as isize), Some(j))
-            } else {
-                unsafe {
-                    let _ = CloseHandle(j);
-                }
-                (ActiveTarget::Process(c.as_raw_handle() as isize), None)
-            }
-        }
-        None => (ActiveTarget::Process(c.as_raw_handle() as isize), None),
-    };
-
-    let _guard = ActiveGuard { ctl: cancel.clone(), job: owned_job };
-    if !cancel.register_or_kill(target) {
-        let _ = c.wait();
-        return None;
-    }
-
+    let (mut c, _guard) = spawn_managed(exe, args, &cancel)?;
     let (mut o, mut e) = (c.stdout.take()?, c.stderr.take()?);
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = e.read_to_end(&mut buf);
-        buf
-    });
+    let err_thread = std::thread::Builder::new()
+        .name("tool-stderr".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = e.read_to_end(&mut buf);
+            buf
+        })
+        .ok();
     let mut out_buf = Vec::new();
     let _ = o.read_to_end(&mut out_buf);
-    let err_buf = err_thread.join().unwrap_or_default();
+    let err_buf = err_thread.and_then(|h| h.join().ok()).unwrap_or_default();
     let code = c.wait().ok()?.code();
     if cancel.is_cancelled() {
         return None;
@@ -669,25 +638,19 @@ fn line_timestamp(line: &str) -> Option<&str> {
     Some(&line[..19])
 }
 
-fn read_tail_bytes(file: &mut File, file_len: u64, max_bytes: u64) -> std::io::Result<(u64, usize, Vec<u8>)> {
-    let take = file_len.min(max_bytes);
-    let offset = file_len.saturating_sub(take);
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::with_capacity(take as usize);
-    file.by_ref().take(take).read_to_end(&mut buf)?;
-    // Quando começamos no meio do arquivo, avança o índice além da primeira linha parcial (sem memmove).
-    let start = if offset > 0 {
+fn tail_chunk_start(offset: u64, buf: &[u8]) -> usize {
+    // Quando começamos no meio do arquivo, avança o índice além da primeira linha parcial (0x0A é sempre fronteira UTF-8).
+    if offset > 0 {
         buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |nl| nl + 1)
     } else if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
     } else {
         0
-    };
-    Ok((offset, start, buf))
+    }
 }
 
-/// Leitura O(1) do fim de um log tipo `CBS.log` a partir de `since` (`YYYY-MM-DD HH:MM:SS`),
-/// expandindo de 4 MiB até no máximo 32 MiB só se o carimbo mais antigo do trecho ainda for `>= since`.
+/// Leitura O(1) incremental do fim de um log tipo `CBS.log` a partir de `since` (`YYYY-MM-DD HH:MM:SS`),
+/// expandindo de 4 MiB até no máximo 32 MiB sem reler blocos sobrepostos e decodificando UTF-8 uma única vez.
 pub(crate) fn read_tail_since_path(path: &Path, since: &str) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
@@ -696,43 +659,56 @@ pub(crate) fn read_tail_since_path(path: &Path, since: &str) -> String {
     if file_len == 0 {
         return String::new();
     }
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(CBS_ADAPTIVE_WINDOWS.len());
+    let mut read_from = file_len;
     for (idx, &win) in CBS_ADAPTIVE_WINDOWS.iter().enumerate() {
-        let Ok((offset, start, buf)) = read_tail_bytes(&mut file, file_len, win) else {
-            return String::new();
-        };
-        let slice = &buf[start..];
-        let text = String::from_utf8_lossy(slice);
-        let is_last = idx + 1 == CBS_ADAPTIVE_WINDOWS.len();
-        if offset == 0 || since.is_empty() || is_last {
-            return text.into_owned();
+        let want_from = file_len.saturating_sub(win);
+        if want_from < read_from {
+            let need = (read_from - want_from) as usize;
+            if file.seek(SeekFrom::Start(want_from)).is_err() {
+                return String::new();
+            }
+            let mut chunk = Vec::with_capacity(need);
+            if file.by_ref().take(need as u64).read_to_end(&mut chunk).is_err() {
+                return String::new();
+            }
+            read_from = want_from;
+            chunks.push(chunk);
         }
-        let earliest = text.lines().find_map(line_timestamp);
-        if earliest.is_some_and(|ts| ts < since) {
-            return text.into_owned();
+        let is_last = idx + 1 == CBS_ADAPTIVE_WINDOWS.len();
+        if read_from == 0 || since.is_empty() || is_last {
+            break;
+        }
+        if let Some(oldest) = chunks.last() {
+            let start = tail_chunk_start(read_from, oldest);
+            let head_end = (start + 4096).min(oldest.len());
+            let head = String::from_utf8_lossy(&oldest[start..head_end]);
+            let earliest = head.lines().find_map(line_timestamp);
+            if earliest.is_some_and(|ts| ts < since) {
+                break;
+            }
         }
     }
-    String::new()
+    if chunks.is_empty() {
+        return String::new();
+    }
+    let first_start = tail_chunk_start(read_from, chunks.last().unwrap());
+    if chunks.len() == 1 {
+        return String::from_utf8_lossy(&chunks[0][first_start..]).into_owned();
+    }
+    let total_bytes: usize = chunks.iter().map(Vec::len).sum::<usize>().saturating_sub(first_start);
+    let mut combined = Vec::with_capacity(total_bytes);
+    for (i, chunk) in chunks.into_iter().rev().enumerate() {
+        let s = if i == 0 { first_start } else { 0 };
+        combined.extend_from_slice(&chunk[s..]);
+    }
+    String::from_utf8_lossy(&combined).into_owned()
 }
 
 /// Lê apenas o trecho final relevante de `CBS.log` desde `since`, evitando alocar 100–400 MB em RAM.
 pub fn read_cbs_since(since: &str) -> String {
     let path = super::windows_dir().join("Logs\\CBS\\CBS.log");
     read_tail_since_path(&path, since)
-}
-
-/// Lê os últimos 16 MiB de `CBS.log` via tail-seek (limitado para nunca causar OOM).
-pub fn read_cbs() -> String {
-    let path = super::windows_dir().join("Logs\\CBS\\CBS.log");
-    let Ok(mut file) = File::open(path) else {
-        return String::new();
-    };
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if file_len == 0 {
-        return String::new();
-    }
-    read_tail_bytes(&mut file, file_len, CBS_TAIL_CAP_BYTES)
-        .map(|(_, start, b)| String::from_utf8_lossy(&b[start..]).into_owned())
-        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -853,12 +829,13 @@ fn pnp_code_pt(code: u32) -> String {
     }
 }
 
-/// Analisa a saída de `pnputil /enum-devices /problem` (EN/PT-BR), contando dispositivos e
+/// Analisa a saída de `pnputil /enum-devices /problem` (EN/PT-BR/ES), contando dispositivos e
 /// explicando códigos PnP frequentes em português.
 pub fn drivers_verdict(lines: &[String]) -> (Level, String) {
     let mut instances = 0usize;
     let mut codes: Vec<u32> = Vec::new();
     let mut saw_output = false;
+    let mut saw_no_devices = false;
     let mut access_err = false;
 
     for raw in lines {
@@ -871,19 +848,28 @@ pub fn drivers_verdict(lines: &[String]) -> (Level, String) {
         }
         saw_output = true;
         let low = t.to_lowercase();
-        if low.contains("access is denied") || low.contains("acesso negado") {
+        if low.contains("access is denied") || low.contains("acesso negado") || low.contains("acceso denegado") {
             access_err = true;
+        }
+        if low.contains("no devices were found")
+            || low.contains("nenhum dispositivo")
+            || low.contains("no se encontraron dispositivos")
+        {
+            saw_no_devices = true;
         }
         if low.starts_with("instance id:")
             || low.starts_with("id da instância:")
             || low.starts_with("id da instancia:")
             || low.starts_with("id de instância:")
+            || low.starts_with("id. de instancia:")
+            || low.starts_with("id de instancia:")
         {
             instances += 1;
         } else if low.starts_with("problem code:")
             || low.starts_with("código do problema:")
             || low.starts_with("codigo do problema:")
             || low.starts_with("código de problema:")
+            || low.starts_with("codigo de problema:")
         {
             if let Some(val) = value_after_colon(t) {
                 let tok = val.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty());
@@ -899,8 +885,11 @@ pub fn drivers_verdict(lines: &[String]) -> (Level, String) {
     }
     let total = instances.max(codes.len());
     if total == 0 {
-        if saw_output {
+        if saw_no_devices {
             return (Level::Good, "Nenhum driver ou dispositivo com problema encontrado.".to_string());
+        }
+        if saw_output {
+            return (Level::Unknown, "Não consegui interpretar a saída do pnputil. Confira os detalhes acima.".to_string());
         }
         return (Level::Unknown, "Sem saída do pnputil para analisar.".to_string());
     }
@@ -960,13 +949,14 @@ pub fn reagentc_verdict(lines: &[String]) -> (Level, String) {
     }
 }
 
-/// Analisa `powercfg /lastwake`, `/a`, `/requests` e `/waketimers` (EN/PT-BR).
+/// Analisa `powercfg /lastwake`, `/a`, `/requests` e `/waketimers` (EN/PT-BR/ES).
 pub fn wake_verdict(lines: &[String]) -> (Level, String) {
     let mut wake_count: Option<u32> = None;
     let mut wake_device: Option<String> = None;
     let mut requests = 0usize;
     let mut timers = 0usize;
     let mut admin_needed = false;
+    let mut saw_output = false;
 
     for raw in lines {
         if is_meta_line(raw) {
@@ -976,29 +966,35 @@ pub fn wake_verdict(lines: &[String]) -> (Level, String) {
         if t.is_empty() {
             continue;
         }
+        saw_output = true;
         let low = t.to_lowercase();
         if low.contains("requires administrator")
             || low.contains("privilégios de administrador")
             || low.contains("privilegios de administrador")
             || low.contains("acesso negado")
+            || low.contains("acceso denegado")
         {
             admin_needed = true;
             continue;
         }
         if low.starts_with("wake history count")
             || low.starts_with("contagem de histórico de ativação")
+            || low.starts_with("contagem do histórico de ativação")
             || low.starts_with("contagem de historico de ativacao")
+            || low.starts_with("contagem do historico de ativacao")
+            || low.starts_with("recuento del historial de reactivación")
+            || low.starts_with("recuento del historial de reactivacion")
         {
             if let Some(v) = t.split(|c| c == '-' || c == ':').last() {
                 wake_count = v.trim().parse::<u32>().ok();
             }
-        } else if (low.starts_with("friendly name:") || low.starts_with("nome amigável:") || low.starts_with("nome amigavel:"))
+        } else if (low.starts_with("friendly name:") || low.starts_with("nome amigável:") || low.starts_with("nome amigavel:") || low.starts_with("nombre descriptivo:"))
             && wake_device.is_none()
         {
             if let Some(v) = value_after_colon(t) {
                 wake_device = Some(v.to_string());
             }
-        } else if (low.starts_with("description:") || low.starts_with("descrição:") || low.starts_with("descricao:"))
+        } else if (low.starts_with("description:") || low.starts_with("descrição:") || low.starts_with("descricao:") || low.starts_with("descripción:"))
             && wake_device.is_none()
         {
             if let Some(v) = value_after_colon(t) {
@@ -1007,14 +1003,26 @@ pub fn wake_verdict(lines: &[String]) -> (Level, String) {
         } else if t.starts_with("[DRIVER]")
             || t.starts_with("[PROCESS]")
             || t.starts_with("[SERVICE]")
+            || t.starts_with("[FILE]")
+            || t.starts_with("[LEGACY]")
             || t.starts_with("[PROCESSO]")
             || t.starts_with("[SERVIÇO]")
             || t.starts_with("[SERVICO]")
+            || t.starts_with("[ARQUIVO]")
+            || t.starts_with("[LEGADO]")
+            || t.starts_with("[ARCHIVO]")
         {
             requests += 1;
-        } else if low.starts_with("timer set by") || low.starts_with("temporizador definido por") {
+        } else if low.starts_with("timer set by")
+            || low.starts_with("temporizador definido por")
+            || low.starts_with("temporizador establecido por")
+        {
             timers += 1;
         }
+    }
+
+    if !saw_output {
+        return (Level::Unknown, "Sem saída do powercfg para analisar.".to_string());
     }
 
     let wake_desc = match (&wake_device, wake_count) {
@@ -1346,7 +1354,8 @@ pub fn rebuild_icon_cache(lines: &mut Vec<String>) -> IconCacheOutcome {
         return IconCacheOutcome::MissingDir;
     }
 
-    // 1. Fixa os handles atuais do explorer.exe antes de pedir saída limpa, evitando zumbis em re-scans.
+    // 1. Captura o token não-elevado do Explorer atual e fixa os handles antes de pedir saída limpa.
+    let shell_tok = super::procs::shell_pid().and_then(super::procs::shell_token);
     let handles = pinned_explorer_handles();
     const WM_EXIT_EXPLORER: u32 = 0x05B4;
     if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
@@ -1399,8 +1408,18 @@ pub fn rebuild_icon_cache(lines: &mut Vec<String>) -> IconCacheOutcome {
     }
     lines.push(format!("  Removidos {deleted} arquivo(s) de cache ({locked} ainda em uso)."));
 
-    // 3. Sempre religa o Explorer.
-    let restarted = Command::new(super::system_tool("explorer")).spawn().is_ok();
+    // 3. Sempre religa o Explorer no nível de privilégio original (sem elevar) e sem duplicar se AutoRestartShell já religou.
+    std::thread::sleep(Duration::from_millis(300));
+    let restarted = if super::procs::shell_pid().is_some() {
+        if let Some(tok) = shell_tok {
+            unsafe {
+                let _ = CloseHandle(tok);
+            }
+        }
+        true
+    } else {
+        super::procs::start_explorer(shell_tok)
+    };
     if restarted {
         lines.push("  Explorer reiniciado — os ícones serão recriados automaticamente.".to_string());
     } else {
@@ -1588,18 +1607,31 @@ pub fn battery_verdict(batteries: &[BatteryInfo], html_path: Option<&str>) -> (L
     (level, msg)
 }
 
-/// Verifica se a saída de `winmgmt /verifyrepository` confirma repositório WMI consistente (EN/PT-BR).
-pub fn wmi_is_consistent(output: &str) -> bool {
+/// Verifica se a saída de `winmgmt /verifyrepository` indica explicitamente inconsistência (EN/PT-BR/ES).
+pub fn wmi_is_inconsistent(output: &str) -> bool {
     let low = output.to_lowercase();
-    if low.contains("inconsistent")
+    low.contains("inconsistent")
         || low.contains("inconsistente")
+        || low.contains("incoherente")
         || low.contains("not consistent")
         || low.contains("não é consistente")
         || low.contains("nao e consistente")
-    {
+        || low.contains("no es coherente")
+        || low.contains("no es consistente")
+}
+
+/// Verifica se a saída de `winmgmt /verifyrepository` confirma repositório WMI consistente (EN/PT-BR/ES).
+pub fn wmi_is_consistent(output: &str) -> bool {
+    if wmi_is_inconsistent(output) {
         return false;
     }
-    low.contains("is consistent") || low.contains("é consistente") || low.contains("e consistente") || low.contains("consistente")
+    let low = output.to_lowercase();
+    low.contains("is consistent")
+        || low.contains("é consistente")
+        || low.contains("e consistente")
+        || low.contains("es coherente")
+        || low.contains("es consistente")
+        || low.contains("consistente")
 }
 
 /// Veredito em português para verificação e reparo do repositório WMI.
@@ -1898,5 +1930,41 @@ mod tests {
         let (dlv, dmsg) = battery_verdict(&[], None);
         assert_eq!(dlv, Level::Unknown);
         assert!(dmsg.contains("PC de mesa"));
+    }
+
+    #[test]
+    fn verdicts_edge_cases_non_en_and_empty_outputs() {
+        // drivers_verdict: unrecognized non-empty error/locale output must NOT return Level::Good
+        let drv_unrec: Vec<String> = ["Microsoft PnP Utility", "Failed to enumerate devices: 0x0000001F"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(drivers_verdict(&drv_unrec).0, Level::Unknown);
+        let drv_es: Vec<String> = ["Id. de instancia: PCI\\VEN_10DE&DEV_0001", "Código de problema: 43"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(drivers_verdict(&drv_es).0, Level::Risk);
+
+        // wake_verdict: empty -> Unknown; [FILE]/[LEGACY] counted; PT-BR "Contagem do Histórico de Ativação"
+        assert_eq!(wake_verdict(&[]).0, Level::Unknown);
+        let wake_pt: Vec<String> = [
+            "Contagem do Histórico de Ativação - 0",
+            "[FILE] \\Device\\HarddiskVolume3\\doc.txt",
+            "[LEGACY] Kernel caller",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (wlv, wmsg) = wake_verdict(&wake_pt);
+        assert_eq!(wlv, Level::Warn);
+        assert!(wmsg.contains("nenhum despertar") && wmsg.contains("2 bloqueio"));
+
+        // wmi_is_consistent / wmi_is_inconsistent ES support
+        assert!(wmi_is_consistent("El repositorio WMI es coherente"));
+        assert!(!wmi_is_consistent("El repositorio WMI es incoherente"));
+        assert!(wmi_is_inconsistent("El repositorio WMI es incoherente"));
+        assert!(!wmi_is_consistent("El repositorio WMI no es coherente"));
+        assert!(wmi_is_inconsistent("El repositorio WMI no es coherente"));
     }
 }

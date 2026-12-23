@@ -16,6 +16,7 @@ struct StatusCache {
     journal_len: usize,
     journal_hash: u64,
     apps_len: usize,
+    apps_hash: u64,
     running: bool,
     done: usize,
     refreshed_at: Instant,
@@ -25,7 +26,19 @@ thread_local! {
     static STATUS_CACHE: RefCell<Option<StatusCache>> = const { RefCell::new(None) };
     static TW_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
     static TW_FILTER: Cell<u8> = const { Cell::new(0) };
-    static WAS_RUNNING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn hash_apps(apps: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for a in apps {
+        for &b in a.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 fn hash_journal(journal: &[Entry]) -> u64 {
@@ -55,7 +68,7 @@ fn invalidate_status_cache() {
 
 fn start_tweaks(app: &mut App, ids: Vec<&'static str>, ui: &mut Ui) {
     tweaks::start(ids, app.cfg.un_restore, app.tw_run.clone());
-    WAS_RUNNING.with(|c| c.set(true));
+    app.mark_tw_running();
     invalidate_status_cache();
     ui.s.needs_redraw = true;
 }
@@ -69,12 +82,14 @@ fn cached_statuses(
     let j_len = journal.len();
     let j_hash = hash_journal(journal);
     let a_len = apps.len();
+    let a_hash = hash_apps(apps);
     STATUS_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let valid = guard.as_ref().is_some_and(|c| {
             c.journal_len == j_len
                 && c.journal_hash == j_hash
                 && c.apps_len == a_len
+                && c.apps_hash == a_hash
                 && c.running == running
                 && c.done == done
                 && c.refreshed_at.elapsed() < STATUS_TTL
@@ -89,6 +104,7 @@ fn cached_statuses(
                 journal_len: j_len,
                 journal_hash: j_hash,
                 apps_len: a_len,
+                apps_hash: a_hash,
                 running,
                 done,
                 refreshed_at: Instant::now(),
@@ -121,6 +137,8 @@ fn tweak_matches_query(t: &Tweak, needle: &str) -> bool {
     if fold_ascii(t.id).contains(needle)
         || fold_ascii(t.title).contains(needle)
         || fold_ascii(t.note).contains(needle)
+        || fold_ascii(&crate::i18n::tr(t.title)).contains(needle)
+        || fold_ascii(&crate::i18n::tr(t.note)).contains(needle)
     {
         return true;
     }
@@ -169,16 +187,11 @@ fn left_out_color(grade: &str) -> Color {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    let is_running = app.tw_run.lock().unwrap_or_else(|e| e.into_inner()).running;
-    let was_running = WAS_RUNNING.with(|c| c.replace(is_running));
-    if was_running && !is_running {
-        app.tw_journal = tweaks::load_journal();
-        if let Some(apps) = tweaks::installed_apps_native() {
-            app.tw_apps = apps;
-        }
+    if app.sync_tweaks_run() {
         invalidate_status_cache();
         ui.s.needs_redraw = true;
     }
+    let is_running = app.tw_run.lock().unwrap_or_else(|e| e.into_inner()).running;
 
     const TABS: [&str; 4] = ["Auditoria", "Perfis", "Diário", "Fora da lista"];
     let mut tab = (app.tw_tab as usize).min(TABS.len() - 1);
@@ -333,13 +346,13 @@ fn draw_profiles(ui: &mut Ui, app: &mut App, r: Rect) {
         let btn_lbl = "Reaplicar desfeitos";
         let btn_w = (measure(btn_lbl, 13.5, Weight::Semibold, None).0 + 26.0).max(168.0);
         let text_w = (r.w - btn_w - 44.0).max(160.0);
-        let msg_h = measure_raw_box(&drift_msg, 13.0, Weight::Semibold, Some(text_w)).1.ceil().max(18.0);
+        let msg_h = measure(&drift_msg, 13.0, Weight::Semibold, Some(text_w)).1.ceil().max(18.0);
         let bh = (msg_h + 26.0).max(48.0);
         let b = rect(r.x, y, r.w, bh);
         ui.c.round(b, 10.0, WARN.alpha(0.09));
         ui.c.round_line(b, 10.0, WARN.alpha(0.34), 1.0);
         ui.c.round(rect(b.x + 1.0, b.y + 7.0, 3.0, (b.h - 14.0).max(6.0)), 1.5, WARN);
-        ui.c.text_wrap_raw(
+        ui.c.text_wrap(
             rect(b.x + 14.0, b.y + (b.h - msg_h) / 2.0, text_w, msg_h + 4.0),
             &drift_msg,
             13.0,
@@ -697,12 +710,12 @@ fn draw_journal(ui: &mut Ui, app: &mut App, r: Rect, is_running: bool) {
             unique_tweaks
         )
     };
-    let sub_h = measure_raw_box(&sub, 12.5, Weight::Regular, Some(hero_tw)).1.ceil().max(18.0);
+    let sub_h = measure(&sub, 12.5, Weight::Regular, Some(hero_tw)).1.ceil().max(18.0);
     let hero_h = (42.0 + sub_h + 12.0).max(72.0);
     let hero = rect(r.x, r.y, r.w, hero_h);
     ui.card_hero(hero);
     ui.c.text_fit(rect(hero.x + 18.0, hero.y + 12.0, hero_tw, 22.0), "Diário de reversão", 15.0, TEXT, Align::Left, Weight::Semibold);
-    ui.c.text_wrap_raw(rect(hero.x + 18.0, hero.y + 36.0, hero_tw, sub_h + 4.0), &sub, 12.5, TEXT2, Weight::Regular);
+    ui.c.text_wrap(rect(hero.x + 18.0, hero.y + 36.0, hero_tw, sub_h + 4.0), &sub, 12.5, TEXT2, Weight::Regular);
 
     let btn_y = hero.y + (hero.h - 36.0) / 2.0;
     let has_entries = !app.tw_journal.is_empty();
@@ -712,11 +725,11 @@ fn draw_journal(ui: &mut Ui, app: &mut App, r: Rect, is_running: bool) {
                 let s = path.display().to_string();
                 app.log(&format!("exportou backup .reg: {s}"));
                 crate::sys::procs::reveal(&s);
-                app.toast.info("Backup .reg exportado com os valores originais");
+                app.toast.info(&crate::i18n::tr("Backup .reg exportado com os valores originais"));
             }
             Err(e) => {
                 app.log(&format!("erro ao exportar backup .reg: {e}"));
-                app.toast.info("Não consegui gravar o backup .reg");
+                app.toast.info(&crate::i18n::tr("Não consegui gravar o backup .reg"));
             }
         }
         ui.s.needs_redraw = true;
@@ -770,7 +783,11 @@ fn draw_journal(ui: &mut Ui, app: &mut App, r: Rect, is_running: bool) {
         let target_lbl = tweaks::format_entry_target(&e.target);
         let before_lbl = tweaks::format_entry_val(&e.target, &e.before);
         let after_lbl = tweaks::format_entry_val(&e.target, &e.after);
-        let diff_lbl = format!("Antes: {before_lbl}   →   Depois: {after_lbl}");
+        let diff_lbl = format!(
+            "{}: {before_lbl}   →   {}: {after_lbl}",
+            crate::i18n::tr("Antes"),
+            crate::i18n::tr("Depois")
+        );
 
         let content_right = row_r.right() - undo_w - 18.0;
         let max_badge_w = ((content_right - row_r.x - 24.0) * 0.36).max(80.0);

@@ -348,7 +348,7 @@ pub(crate) fn shell_token(pid: u32) -> Option<HANDLE> {
 }
 
 /// Abre o Explorer na pasta do Windows, para ele não prender a pasta do Prisma.
-fn start_explorer(token: Option<HANDLE>) -> bool {
+pub(crate) fn start_explorer(token: Option<HANDLE>) -> bool {
     let exe = crate::sys::system_tool("explorer");
     let dir = crate::sys::windows_dir();
     if let Some(t) = token {

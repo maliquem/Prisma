@@ -6064,3 +6064,236 @@ Falha ao iniciar a varredura em segundo plano.	Failed to start background scan.
 Falha ao iniciar a desinstalação em segundo plano.	Failed to start background uninstallation.
 {} serviço(s) restaurado(s); {} falhou(aram)	{} service(s) restored; {} failed
 Nenhum serviço pôde ser restaurado	No services could be restored
+Preparando atualização ({})...	Preparing update ({})...
+Atualizando {name} ({cur}/{tot})...	Updating {name} ({cur}/{tot})...
+Fixando {}...	Pinning {}...
+Desafixando {}...	Unpinning {}...
+O Winget demorou demais para responder; tente conferir novamente.	Winget took too long to respond; try checking again.
+Winget não encontrado neste Windows.	Winget was not found on this Windows installation.
+Não consegui consultar o Winget ({}).	Could not query Winget ({}).
+{} programa(s) atualizado(s).	{} program(s) updated.
+{ok} atualizado(s), {fail} falhou.	{ok} updated, {fail} failed.
+Não foi possível atualizar ({}).	Could not update ({}).
+Chave válida ({})	Valid key ({})
+Versão fixada	Version pinned
+Versão desafixada	Version unpinned
+Não foi possível alterar a fixação ({}).	Could not change pin state ({}).
+Driver local	Local driver
+Driver de vídeo	Display driver
+Sem placa NVIDIA ativa	No active NVIDIA GPU
+Placa detectada	Detected GPU
+Site de drivers	Driver website
+Windows Update	Windows Update
+Principais ({})	Main ({})
+Todas ({})	All ({})
+Opcional	Optional
+Apenas definições do Defender pendentes ({}).	Only Defender definitions pending ({}).
+Em dia	Up to date
+1 atualização	1 update
+{} atualizações	{} updates
+Programas instalados (Winget)	Installed apps (Winget)
+Todos os programas estão atualizados.	All apps are up to date.
+Winget	Winget
+Desafixe antes de atualizar	Unpin before updating
+ID truncado pelo Winget	ID truncated by Winget
+Marcar todos	Select all
+Atualizar selecionados	Update selected
+● Testando…	● Testing…
+Histórico de vereditos	Verdict history
+Nenhum problema relatado	No issues reported
+id inválido	invalid id
+O Windows desfez 1 ajuste após uma atualização	Windows reverted 1 tweak after an update
+O Windows desfez {} ajustes após uma atualização	Windows reverted {} tweaks after an update
+Reaplicar desfeitos	Reapply reverted
+Aplicados	Applied
+Desfeitos	Reverted
+Reversíveis	Reversible
+Buscar ajuste ou chave…	Search tweak or registry key…
+Nenhum ajuste encontrado para essa busca.	No tweaks match that search.
+Nenhum ajuste foi desfeito pelo Windows.	No tweaks were reverted by Windows.
+Nenhum ajuste aplicado no momento.	No tweaks currently applied.
+Ative um perfil acima (Jogo, Desenvolvimento ou Privacidade) ou use os filtros para explorar ajustes.	Enable a profile above (Gaming, Development, or Privacy) or use the filters to explore tweaks.
+Nenhuma alteração registrada ainda. Cada chave, serviço ou app alterado pelo Prisma fica salvo aqui com o valor original.	No changes recorded yet. Every registry key, service, or app changed by Prisma is saved here with its original value.
+{} alterações gravadas em {} ajustes. O valor original de fábrica é preservado mesmo se o Windows reverter após uma atualização.	{} changes saved across {} tweaks. The original factory value is preserved even if Windows reverts it after an update.
+Diário de reversão	Rollback journal
+Exportar backup .reg	Export .reg backup
+Backup .reg exportado com os valores originais	.reg backup exported with original values
+Não consegui gravar o backup .reg	Could not save the .reg backup
+Nenhum ajuste gravado no diário.	No tweaks recorded in the journal.
+Antes	Before
+Depois	After
+Bloquear Windows Recall e análise de tela por IA	Block Windows Recall and AI screen analysis
+Desliga snapshots do Recall e análise de tela por política em HKLM e HKCU.	Disables Recall snapshots and screen analysis via HKLM and HKCU policies.
+Desativar integração do Copilot na barra e no sistema	Disable Copilot integration in taskbar and system
+Política oficial que oculta e bloqueia o Copilot integrado no Windows.	Official policy that hides and blocks built-in Windows Copilot.
+Menu Iniciar sem busca web do Bing	Start Menu without Bing web search
+Desliga sugestões da internet na caixa de pesquisa do Menu Iniciar.	Disables web suggestions in the Start Menu search box.
+Menu de botão direito clássico completo	Full classic right-click context menu
+Restaura o menu clássico do Windows 10. Reiniciar o Explorer ou encerrar a sessão aplica na hora.	Restores the classic Windows 10 context menu. Restarting Explorer or signing out applies it right away.
+Tela de bloqueio e Configurações sem dicas e anúncios	Lock screen and Settings without tips and ads
+Remove dicas promocionais na tela de bloqueio e sugestões nas Configurações.	Removes promotional tips on the lock screen and suggestions in Settings.
+Mouse 1:1 sem aceleração do ponteiro (Enhance Pointer Precision)	1:1 mouse without pointer acceleration (Enhance Pointer Precision)
+Desativa a curva de aceleração do Windows. Pede reiniciar a sessão para aplicar.	Disables the Windows pointer acceleration curve. Requires signing out to apply.
+Serviço	Service
+App	App
+menu clássico ("")	classic menu ("")
+já existia	already existed
+removido	removed
+chave	key
+chaves	keys
+serviço	service
+serviços	services
+app	app
+apps	apps
+CLSID	CLSID
+CLSIDs	CLSIDs
+Serviço {} → {}	Service {} → {}
+App Appx: {}	Appx app: {}
+  ✗ CLSID {}: identificador inválido	  ✗ CLSID {}: invalid identifier
+  ✓ CLSID {}: {} → menu clássico ("")	  ✓ CLSID {}: {} → classic menu ("")
+  ✗ CLSID {}: o Windows recusou a escrita	  ✗ CLSID {}: Windows refused the write
+  Removendo {} apps em lote…	  Removing {} apps in batch…
+  • {}: mantido em uso por outro ajuste	  • {}: kept in use by another tweak
+  ✗ CLSID {}: identificador inválido, ficou como está	  ✗ CLSID {}: invalid identifier, left as is
+  ✗ CLSID {}: mudou depois do Prisma, ficou como está	  ✗ CLSID {}: changed after Prisma, left as is
+  ✓ CLSID {}: chave removida, como era antes	  ✓ CLSID {}: key removed, as it was before
+  ✗ CLSID {}: não consegui remover a chave	  ✗ CLSID {}: could not remove the key
+  ✓ CLSID {}: voltou para {}	  ✓ CLSID {}: restored to {}
+  ✗ CLSID {}: já existia antes do Prisma, ficou como está	  ✗ CLSID {}: already existed before Prisma, left as is
+▸ {}  Ponto de restauração	▸ {}  Restore point
+▸ {}  Conferindo o essencial	▸ {}  Checking essentials
+  ✗ Não consegui iniciar a tarefa de ajustes: {}	  ✗ Could not start tweaks task: {}
+Para os serviços com segurança pelo SCM, renomeia as pastas de cache sem apagá-las e religa tudo. Para quando as atualizações travam.	Safely stops services via SCM, renames the cache folders without deleting them, and restarts everything. For stuck updates.
+Verificar e reparar WMI	Verify and repair WMI
+Confere a integridade do repositório WMI e executa reparo seguro automaticamente se houver inconsistência. Útil quando sensores, eventos ou ferramentas falham.	Checks WMI repository integrity and automatically runs a safe salvage if inconsistent. Useful when sensors, events, or tools fail.
+Reconstruir cache de ícones e miniaturas	Rebuild icon and thumbnail cache
+Reinicia o Explorer, limpa os bancos de ícones e miniaturas corrompidos do perfil atual e recria tudo automaticamente.	Restarts Explorer, clears corrupted icon and thumbnail databases for the current profile, and rebuilds them automatically.
+~3 s	~3 s
+Reparar Microsoft Store e apps	Repair Microsoft Store and apps
+Limpa o cache local da Microsoft Store e re-registra o pacote AppxManifest para corrigir downloads travados ou loja que não abre.	Clears the local Microsoft Store cache and re-registers its AppxManifest package to fix stuck downloads or a broken Store.
+Lista dispositivos com erro e traduz os códigos PnP mais comuns. Só leitura.	Lists devices reporting errors and explains common PnP error codes. Read-only.
+Saúde da bateria e energia	Battery health and power
+Gera o relatório oficial do Windows, calcula desgaste e ciclos reais da bateria em notebooks e mostra o plano e estados de energia.	Generates the official Windows report, calculates real battery wear and cycle count on laptops, and shows power plan and sleep states.
+Mostra se o ambiente de recuperação do Windows (WinRE) está ativo.	Shows whether the Windows Recovery Environment (WinRE) is enabled.
+AVISO	WARN
+RISCO	RISK
+INFO	INFO
+Renovar cache do Windows Update (SCM)	Reset Windows Update cache (SCM)
+  Parando serviços do Windows Update (SCM)…	  Stopping Windows Update services (SCM)…
+  Renomeando pastas de cache…	  Renaming cache folders…
+{}: não existia (será recriada pelo Windows)	{}: did not exist (Windows will recreate it)
+  Religando serviços essenciais após interrupção…	  Restarting essential services after cancellation…
+  Religando serviços do Windows Update (SCM)…	  Restarting Windows Update services (SCM)…
+Pronto. Cache renovado e serviços religados; procure atualizações em Configurações.	Done. Cache renewed and services restarted; check for updates in Settings.
+Verificando e reparando repositório WMI	Verifying and repairing WMI repository
+  Não foi possível executar winmgmt.	  Could not run winmgmt.
+  Repositório inconsistente — executando reparo seguro (/salvagerepository)…	  Inconsistent repository — running safe repair (/salvagerepository)…
+Reconstruindo cache de ícones e miniaturas	Rebuilding icon and thumbnail cache
+Pasta de cache do Explorer não encontrada neste perfil; nenhuma alteração foi feita.	Explorer cache folder was not found in this profile; no changes were made.
+Não foi possível reiniciar o Explorer automaticamente. Abra o Gerenciador de Tarefas (Ctrl+Shift+Esc) e execute explorer.exe.	Could not restart Explorer automatically. Open Task Manager (Ctrl+Shift+Esc) and run explorer.exe.
+Cache reconstruído: {} arquivo(s) de ícones e miniaturas removidos e Explorer reiniciado.	Cache rebuilt: {} icon and thumbnail file(s) removed and Explorer restarted.
+Removidos {} arquivo(s); {} ainda estavam em uso pelo Windows. Explorer reiniciado.	Removed {} file(s); {} were still in use by Windows. Explorer restarted.
+Nenhum arquivo pôde ser removido ({} em uso). Reinicie o PC para reconstruir o cache completo.	No files could be removed ({} in use). Restart your PC to rebuild the full cache.
+Nenhum arquivo de cache antigo encontrado; Explorer reiniciado.	No old cache files found; Explorer restarted.
+Limpando cache local da Microsoft Store	Clearing Microsoft Store local cache
+  LocalCache da Store limpo ({} item(ns) removido(s)).	  Store LocalCache cleared ({} item(s) removed).
+  Pasta LocalCache da Microsoft Store não encontrada neste perfil.	  Microsoft Store LocalCache folder not found in this profile.
+Re-registrando Microsoft Store (AppxManifest)	Re-registering Microsoft Store (AppxManifest)
+Pacote da Microsoft Store não foi encontrado neste Windows (pode ter sido removido ou edição LTSC).	Microsoft Store package was not found on this Windows (it may have been removed or this is an LTSC edition).
+Cache da Microsoft Store limpo e aplicativo re-registrado com sucesso.	Microsoft Store cache cleared and app re-registered successfully.
+Cache limpo, mas o re-registro retornou aviso. Feche a Store se estiver aberta e confira a saída acima.	Cache cleared, but re-registration returned a warning. Close the Store if open and check the output above.
+Gerando e analisando relatório de bateria	Generating and analyzing battery report
+  Relatório HTML salvo em: {}	  HTML report saved to: {}
+  Bateria #{}: {} — Projeto: {} mWh | Carga máxima: {} mWh | Saúde: {}% (desgaste {}%)	  Battery #{}: {} — Design: {} mWh | Full charge: {} mWh | Health: {}% (wear {}%)
+  Bateria #{}: {} — Projeto: {} mWh | Carga máxima: {} mWh | Saúde: {}% (desgaste {}%) | Ciclos: {}	  Battery #{}: {} — Design: {} mWh | Full charge: {} mWh | Health: {}% (wear {}%) | Cycles: {}
+  Nenhuma bateria detectada neste computador (PC de mesa).	  No battery detected on this computer (desktop PC).
+Plano de energia ativo	Active power plan
+Estados de suspensão disponíveis	Available sleep states
+Buscar ferramenta ou sintoma…	Search tool or symptom…
+Nenhuma ferramenta encontrada para este sintoma.	No tools found for this symptom.
+Limpar busca	Clear search
+Salvar .txt	Save .txt
+Relatório salvo na pasta de relatórios.	Report saved to the reports folder.
+Não foi possível salvar o relatório.	Could not save the report.
+  ✗ Interrompido pelo usuário.	  ✗ Stopped by user.
+Execução interrompida pelo usuário.	Run stopped by user.
+Não foi possível iniciar a tarefa em segundo plano.	Could not start the background task.
+{} em backups/recursos recuperáveis	{} in reclaimable backups/features
+{} pacote(s) limpável(is)	{} cleanable package(s)
+Limpeza do WinSxS recomendada. Use 'Limpar cache de atualizações' para recuperar espaço.	WinSxS cleanup recommended. Use 'Clean update cache' to reclaim space.
+Limpeza recomendada ({}). Use 'Limpar cache de atualizações'.	Cleanup recommended ({}). Use 'Clean update cache'.
+Cache de atualizações (WinSxS: {}) enxuto — limpeza não é necessária agora.	Update cache (WinSxS: {}) is lean — cleanup is not needed right now.
+Cache de atualizações (WinSxS) enxuto — limpeza não é necessária agora.	Update cache (WinSxS) is lean — cleanup is not needed right now.
+O DISM retornou erro ao analisar o WinSxS. Confira os detalhes acima.	DISM returned an error analyzing WinSxS. Check the details above.
+Não encontrei a recomendação na saída do DISM. Confira os detalhes acima.	Could not find a recommendation in DISM output. Check the details above.
+código 1: dispositivo não configurado corretamente	code 1: device is not configured correctly
+código 10: falhou ao iniciar	code 10: failed to start
+código 12: sem recursos livres suficientes	code 12: not enough free resources
+código 18: reinstale os drivers	code 18: reinstall drivers
+código 19: registro do driver corrompido	code 19: driver registry corrupted
+código 22: dispositivo desativado	code 22: device disabled
+código 28: sem driver instalado	code 28: no driver installed
+código 31: falha ao carregar o driver	code 31: failed to load driver
+código 37: falha ao inicializar o driver	code 37: failed to initialize driver
+código 39: driver corrompido ou ausente	code 39: driver corrupted or missing
+código 43: dispositivo reportou falha	code 43: device reported a failure
+código 45: dispositivo desconectado	code 45: device disconnected
+código 52: assinatura digital inválida	code 52: invalid digital signature
+código {}	code {}
+Sem permissão para consultar os dispositivos PnP.	No permission to query PnP devices.
+Nenhum driver ou dispositivo com problema encontrado.	No drivers or devices with problems found.
+Não consegui interpretar a saída do pnputil. Confira os detalhes acima.	Could not interpret pnputil output. Check the details above.
+Sem saída do pnputil para analisar.	No pnputil output to analyze.
+{} dispositivo(s) com problema encontrado(s). Veja os detalhes acima.	{} device(s) with problems found. See details above.
+{} dispositivo(s) com problema — {}.	{} device(s) with problems — {}.
+{} dispositivo(s) com problema — {} (+{} outro(s)).	{} device(s) with problems — {} (+{} more).
+Ambiente de recuperação (WinRE) está desativado.	Windows Recovery Environment (WinRE) is disabled.
+Ambiente de recuperação (WinRE) ativo e pronto.	Windows Recovery Environment (WinRE) is active and ready.
+Não foi possível consultar o WinRE. Confira a permissão de Administrador e a saída acima.	Could not query WinRE. Check Administrator permissions and the output above.
+Não consegui identificar o estado do WinRE na saída acima.	Could not determine WinRE status from the output above.
+Sem saída do powercfg para analisar.	No powercfg output to analyze.
+último despertar: {}	last wake: {}
+nenhum despertar recente registrado	no recent wake recorded
+{} evento(s) de despertar no histórico	{} wake event(s) in history
+histórico de despertar listado acima	wake history listed above
+{} bloqueio(s) de sono ativo(s)	{} active sleep blocker(s)
+{} timer(s) agendado(s)	{} scheduled wake timer(s)
+{}. Execute como Administrador para ver bloqueios (/requests) e timers.	{}. Run as Administrator to inspect sleep blockers (/requests) and timers.
+Nenhum processo impedindo o sono agora ({}).	No processes blocking sleep right now ({}).
+O TRIM falhou neste volume: {}	TRIM failed on this volume: {}
+TRIM concluído com sucesso no SSD ({} informados ao controlador).	TRIM completed successfully on SSD ({} reported to controller).
+TRIM concluído com sucesso no SSD.	TRIM completed successfully on SSD.
+O defrag terminou sem confirmar o TRIM. Confira a saída acima.	defrag finished without confirming TRIM. Check the output above.
+  SCM: não foi possível abrir o gerenciador de serviços ({})	  SCM: could not open Service Control Manager ({})
+  {}: não instalado (ignorado)	  {}: not installed (skipped)
+  {}: protegido pelo Windows (continuando)	  {}: protected by Windows (continuing)
+  {}: falha ao abrir serviço ({})	  {}: failed to open service ({})
+  {}: já estava parado	  {}: already stopped
+  {}: parado	  {}: stopped
+  {}: não aceitou parada externa (continuando)	  {}: did not accept external stop (continuing)
+  {}: erro ao solicitar parada ({})	  {}: error requesting stop ({})
+  {}: tempo esgotado aguardando parada (estado {})	  {}: timed out waiting to stop (state {})
+  {}: já estava em execução	  {}: already running
+  {}: serviço está desativado	  {}: service is disabled
+  {}: erro ao iniciar ({})	  {}: error starting ({})
+  {}: iniciado	  {}: started
+  {}: não confirmou inicialização (estado {})	  {}: did not confirm startup (state {})
+Pasta de cache do Explorer não encontrada neste perfil.	Explorer cache folder not found in this profile.
+  Explorer encerrado temporariamente.	  Explorer closed temporarily.
+  Em uso (ignorado): {}	  In use (skipped): {}
+  Removidos {} arquivo(s) de cache ({} ainda em uso).	  Removed {} cache file(s) ({} still in use).
+  Explorer reiniciado — os ícones serão recriados automaticamente.	  Explorer restarted — icons will rebuild automatically.
+  ✗ Não foi possível reiniciar o explorer.exe automaticamente.	  ✗ Could not restart explorer.exe automatically.
+PC de mesa (sem bateria detectada). Confira o plano de energia e os estados de suspensão acima.	Desktop PC (no battery detected). Check the power plan and sleep states above.
+Bateria saudável	Healthy battery
+Bateria com desgaste moderado	Moderately worn battery
+Bateria degradada	Degraded battery
+{}: {}% da capacidade original (desgaste de {}%).	{}: {}% of original capacity ({}% wear).
+{}: {}% da capacidade original (desgaste de {}%, {} ciclos).	{}: {}% of original capacity ({}% wear, {} cycles).
+{}: {}% da capacidade original (desgaste de {}%). Relatório HTML salvo na pasta de relatórios.	{}: {}% of original capacity ({}% wear). HTML report saved to the reports folder.
+{}: {}% da capacidade original (desgaste de {}%, {} ciclos). Relatório HTML salvo na pasta de relatórios.	{}: {}% of original capacity ({}% wear, {} cycles). HTML report saved to the reports folder.
+Repositório WMI consistente: nenhum reparo foi necessário.	WMI repository is consistent: no repair was needed.
+Repositório WMI estava inconsistente e foi reparado com sucesso (/salvagerepository). Reinicie se algum sensor continuar falhando.	WMI repository was inconsistent and was repaired successfully (/salvagerepository). Restart if any sensor still fails.
+Repositório WMI inconsistente e o reparo automático falhou. Confira a saída acima.	WMI repository is inconsistent and automatic repair failed. Check the output above.
+Não foi possível verificar o repositório WMI. Confira a permissão de Administrador e o serviço winmgmt.	Could not verify the WMI repository. Check Administrator permissions and the winmgmt service.
+Verificação WMI terminou sem confirmação clara. Confira a saída acima.	WMI verification finished without clear confirmation. Check the output above.

@@ -2,12 +2,13 @@
 //! esperar os relatos, diz se vale instalar. A conferência roda aqui, com o Prisma aberto ou na
 //! bandeja (`tick`), sem tarefa no Windows; a lógica e as fontes ficam em `sys::safeupd`.
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 use super::*;
 use crate::i18n::tr;
-use crate::sys::safeupd::{self, Ai, Notice, Sev, State, Watch};
-use crate::sys::winupd;
+use crate::sys::safeupd::{self, Ai, AppUpd, Notice, Sev, State, Watch};
+use crate::sys::winupd::{self, WinUpd};
 
 /// Dias entre as conferências (0: desligado) e horas de espera pelos relatos.
 const EVERY: [u32; 5] = [0, 1, 2, 3, 7];
@@ -49,16 +50,20 @@ enum WingetDone {
     Pin { id: String, pinned: bool, ok: bool, err: String },
 }
 
+#[derive(Default)]
+struct WingetPipe {
+    status: Option<String>,
+    done: Option<WingetDone>,
+}
+
 /// Resultado da conferência (o estado novo, os avisos e se foi pedida no botão).
 static DONE: Mutex<Option<(State, Vec<Notice>, bool)>> = Mutex::new(None);
 /// Resultado da cópia de administrador: a ação e o código de saída (None: UAC recusado).
 static OP: Mutex<Option<(&'static str, Option<u32>)>> = Mutex::new(None);
-/// Resultado do teste rápido de chave de IA.
-static TEST_KEY: Mutex<Option<(Ai, Result<(), String>)>> = Mutex::new(None);
-/// Status ao vivo da atualização de programas via Winget.
-static WINGET_STATUS: Mutex<Option<String>> = Mutex::new(None);
-/// Resultado final da operação Winget.
-static WINGET_DONE: Mutex<Option<WingetDone>> = Mutex::new(None);
+/// Resultado do teste rápido de chave de IA (inclui a chave testada para ignorar resultados obsoletos).
+static TEST_KEY: Mutex<Option<(Ai, String, Result<(), String>)>> = Mutex::new(None);
+/// Estado sincronizado da operação Winget (evita corrida entre status e conclusão).
+static WINGET_PIPE: Mutex<WingetPipe> = Mutex::new(WingetPipe { status: None, done: None });
 
 fn load(app: &mut App) {
     if !app.su.loaded {
@@ -108,25 +113,30 @@ fn start_test_key(app: &mut App, ai: Ai, key: String) {
     app.su.testing_ai = Some(ai);
     std::thread::spawn(move || {
         let res = safeupd::test_key(ai, &key);
-        *TEST_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some((ai, res));
+        *TEST_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some((ai, key, res));
     });
 }
 
-fn start_winget_upgrade(app: &mut App, targets: Vec<(String, String)>) {
+fn start_winget_upgrade(app: &mut App, targets: Vec<(String, String, String)>) {
     if app.su.winget_op.is_some() || targets.is_empty() {
         return;
     }
     let total = targets.len();
     app.su.winget_op = Some(tr("Preparando atualização ({})...").replace("{}", &total.to_string()));
+    {
+        let mut p = WINGET_PIPE.lock().unwrap_or_else(|e| e.into_inner());
+        p.status = None;
+        p.done = None;
+    }
     std::thread::spawn(move || {
         let (mut ok, mut fail, mut last_err) = (0usize, 0usize, String::new());
-        for (idx, (id, name)) in targets.into_iter().enumerate() {
+        for (idx, (id, name, source)) in targets.into_iter().enumerate() {
             let status = tr("Atualizando {name} ({cur}/{tot})...")
                 .replace("{name}", &name)
                 .replace("{cur}", &(idx + 1).to_string())
                 .replace("{tot}", &total.to_string());
-            *WINGET_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
-            match safeupd::winget_upgrade_app(&id) {
+            WINGET_PIPE.lock().unwrap_or_else(|e| e.into_inner()).status = Some(status);
+            match safeupd::winget_upgrade_app(&id, &source) {
                 Ok(()) => ok += 1,
                 Err(e) => {
                     fail += 1;
@@ -134,7 +144,9 @@ fn start_winget_upgrade(app: &mut App, targets: Vec<(String, String)>) {
                 }
             }
         }
-        *WINGET_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(WingetDone::Upgrade { ok, fail, last_err });
+        let mut p = WINGET_PIPE.lock().unwrap_or_else(|e| e.into_inner());
+        p.status = None;
+        p.done = Some(WingetDone::Upgrade { ok, fail, last_err });
     });
 }
 
@@ -148,13 +160,131 @@ fn start_winget_pin(app: &mut App, id: String, name: String, pin: bool) {
         tr("Desafixando {}...").replace("{}", &name)
     };
     app.su.winget_op = Some(msg);
+    {
+        let mut p = WINGET_PIPE.lock().unwrap_or_else(|e| e.into_inner());
+        p.status = None;
+        p.done = None;
+    }
     std::thread::spawn(move || {
         let res = safeupd::winget_set_pin(&id, pin);
-        *WINGET_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(match res {
+        let mut p = WINGET_PIPE.lock().unwrap_or_else(|e| e.into_inner());
+        p.status = None;
+        p.done = Some(match res {
             Ok(()) => WingetDone::Pin { id, pinned: pin, ok: true, err: String::new() },
             Err(err) => WingetDone::Pin { id, pinned: !pin, ok: false, err },
         });
     });
+}
+
+fn prune_update_selection(sel: &mut Vec<String>, updates: &[WinUpd], show_defs: bool) {
+    sel.retain(|id| updates.iter().any(|u| (show_defs || !u.definition) && &u.id == id));
+}
+
+fn prune_app_selection(app_sel: &mut Vec<String>, apps: &[AppUpd]) {
+    app_sel.retain(|id| apps.iter().any(|a| !a.pinned && safeupd::valid_winget_id(&a.id) && &a.id == id));
+}
+
+fn toggle_select_all(sel: &mut Vec<String>, visible_ids: &[&str]) -> bool {
+    let all_marked = !visible_ids.is_empty() && visible_ids.iter().all(|id| sel.iter().any(|s| s == id));
+    if all_marked {
+        sel.retain(|s| !visible_ids.iter().any(|v| v == s));
+        false
+    } else {
+        for id in visible_ids {
+            if !sel.iter().any(|s| s == id) {
+                sel.push((*id).to_string());
+            }
+        }
+        true
+    }
+}
+
+fn selected_update_csv(updates: &[WinUpd], sel: &[String], show_defs: bool) -> String {
+    updates
+        .iter()
+        .filter(|u| (show_defs || !u.definition) && sel.iter().any(|s| s == &u.id))
+        .map(|u| u.id.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn upgrade_targets(apps: &[AppUpd], app_sel: &[String]) -> Vec<(String, String, String)> {
+    apps.iter()
+        .filter(|a| !a.pinned && safeupd::valid_winget_id(&a.id) && app_sel.iter().any(|s| s == &a.id))
+        .map(|a| (a.id.clone(), a.name.clone(), a.source.clone()))
+        .collect()
+}
+
+fn apply_pin_result(apps: &mut [AppUpd], app_sel: &mut Vec<String>, id: &str, pinned: bool) {
+    if let Some(a) = apps.iter_mut().find(|a| a.id == id) {
+        a.pinned = pinned;
+    }
+    if pinned {
+        app_sel.retain(|x| x != id);
+    }
+}
+
+fn winget_error_msg(code: &str) -> String {
+    match code {
+        "timeout" => tr("O Winget demorou demais para responder; tente conferir novamente.").into_owned(),
+        "winget_missing" => tr("Winget não encontrado neste Windows.").into_owned(),
+        other => tr("Não consegui consultar o Winget ({}).").replace("{}", other),
+    }
+}
+
+fn upgrade_toast_msg(ok: usize, fail: usize, last_err: &str) -> String {
+    if fail == 0 {
+        tr("{} programa(s) atualizado(s).").replace("{}", &ok.to_string())
+    } else if ok > 0 {
+        tr("{ok} atualizado(s), {fail} falhou.")
+            .replace("{ok}", &ok.to_string())
+            .replace("{fail}", &fail.to_string())
+    } else {
+        tr("Não foi possível atualizar ({}).").replace("{}", last_err)
+    }
+}
+
+fn format_win_meta(u: &WinUpd) -> String {
+    let sz = fmt_bytes(u.max_bytes);
+    let info: Vec<&str> = [u.kb.as_str(), u.category.as_str(), u.severity.as_str(), sz.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    info.join(" · ")
+}
+
+fn format_app_sub(a: &AppUpd) -> String {
+    if a.current.is_empty() {
+        format!("{} · → {}", a.id, a.available)
+    } else {
+        format!("{} · {} → {}", a.id, a.current, a.available)
+    }
+}
+
+fn active_ais_summary(mask: u8, has_key: [bool; 4]) -> (usize, Option<Ai>) {
+    let mut count = 0usize;
+    let mut first = None;
+    for (idx, ai) in safeupd::ALL.into_iter().enumerate() {
+        if mask & ai.bit() != 0 && has_key[idx] {
+            if first.is_none() {
+                first = Some(ai);
+            }
+            count += 1;
+        }
+    }
+    (count, first)
+}
+
+fn active_ais_of(cfg: &crate::config::Config) -> (usize, Option<Ai>) {
+    active_ais_summary(
+        cfg.safe_ais,
+        [
+            !cfg.safe_key.trim().is_empty(),
+            !cfg.safe_ds_key.trim().is_empty(),
+            !cfg.safe_claude_key.trim().is_empty(),
+            !cfg.safe_gpt_key.trim().is_empty(),
+        ],
+    )
 }
 
 /// A cada segundo: recolhe o que as threads terminaram e começa a conferência quando chega a hora.
@@ -165,10 +295,8 @@ pub fn tick(app: &mut App) {
         app.su.running = false;
         safeupd::save(&st);
         app.su.st = st;
-        let ids: Vec<String> = app.su.st.updates.iter().map(|u| u.id.clone()).collect();
-        app.su.sel.retain(|id| ids.contains(id));
-        let app_ids: Vec<String> = app.su.st.apps.iter().filter(|a| !a.pinned).map(|a| a.id.clone()).collect();
-        app.su.app_sel.retain(|id| app_ids.contains(id));
+        prune_update_selection(&mut app.su.sel, &app.su.st.updates, app.su.show_defs);
+        prune_app_selection(&mut app.su.app_sel, &app.su.st.apps);
         let msgs: Vec<String> = notes
             .iter()
             .map(|n| match n {
@@ -201,40 +329,34 @@ pub fn tick(app: &mut App) {
         if name == "policy" {
             app.su.policy = winupd::policy_on();
         } else if code.is_some() {
-            start(app, false, false);
+            if app.su.running {
+                app.su.refresh_after_run = true;
+            } else {
+                start(app, false, false);
+            }
         }
         app.invalidate();
     }
-    if let Some((ai, res)) = TEST_KEY.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some((ai, tested_key, res)) = TEST_KEY.lock().unwrap_or_else(|e| e.into_inner()).take() {
         app.su.testing_ai = None;
-        match res {
-            Ok(()) => app.toast.info(&tr("Chave válida ({})").replace("{}", ai.name())),
-            Err(e) => app.toast.info(&why(ai.name(), &e)),
+        if key_mut(&mut app.cfg, ai).trim() == tested_key.trim() {
+            match res {
+                Ok(()) => app.toast.info(&tr("Chave válida ({})").replace("{}", ai.name())),
+                Err(e) => app.toast.info(&why(ai.name(), &e)),
+            }
         }
         app.invalidate();
     }
-    if let Some(status) = WINGET_STATUS.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        if app.su.winget_op.is_some() {
-            app.su.winget_op = Some(status);
-            app.invalidate();
-        }
-    }
-    if let Some(wdone) = WINGET_DONE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let (wg_status, wg_done) = {
+        let mut p = WINGET_PIPE.lock().unwrap_or_else(|e| e.into_inner());
+        (p.status.take(), p.done.take())
+    };
+    if let Some(wdone) = wg_done {
         app.su.winget_op = None;
         match wdone {
             WingetDone::Upgrade { ok, fail, last_err } => {
                 app.su.app_sel.clear();
-                if fail == 0 {
-                    app.toast.info(&tr("{} programa(s) atualizado(s).").replace("{}", &ok.to_string()));
-                } else if ok > 0 {
-                    app.toast.info(
-                        &tr("{ok} atualizado(s), {fail} falhou.")
-                            .replace("{ok}", &ok.to_string())
-                            .replace("{fail}", &fail.to_string()),
-                    );
-                } else {
-                    app.toast.info(&tr("Não foi possível atualizar ({}).").replace("{}", &last_err));
-                }
+                app.toast.info(&upgrade_toast_msg(ok, fail, &last_err));
                 if app.su.running {
                     app.su.refresh_after_run = true;
                 } else {
@@ -243,13 +365,11 @@ pub fn tick(app: &mut App) {
             }
             WingetDone::Pin { id, pinned, ok, err } => {
                 if ok {
-                    if let Some(a) = app.su.st.apps.iter_mut().find(|a| a.id == id) {
-                        a.pinned = pinned;
-                    }
-                    if pinned {
-                        app.su.app_sel.retain(|x| x != &id);
-                    }
+                    apply_pin_result(&mut app.su.st.apps, &mut app.su.app_sel, &id, pinned);
                     safeupd::save(&app.su.st);
+                    if app.su.running {
+                        app.su.refresh_after_run = true;
+                    }
                     app.toast.info(&tr(if pinned { "Versão fixada" } else { "Versão desafixada" }));
                 } else {
                     app.toast.info(&tr("Não foi possível alterar a fixação ({}).").replace("{}", &err));
@@ -257,21 +377,33 @@ pub fn tick(app: &mut App) {
             }
         }
         app.invalidate();
+    } else if let Some(status) = wg_status {
+        if app.su.winget_op.is_some() {
+            app.su.winget_op = Some(status);
+            app.invalidate();
+        }
     }
     if safeupd::due(&app.su.st, app.cfg.safe_every, app.cfg.safe_wait, safeupd::now()) {
         start(app, false, false);
     }
 }
 
-/// Data e hora locais de um horário Unix.
-fn when(t: u64) -> String {
-    let off = crate::sys::copylist::now() - safeupd::now() as i64 / 60;
+fn local_tz_offset_min() -> i64 {
+    crate::sys::copylist::now() - safeupd::now() as i64 / 60
+}
+
+fn when_with_offset(t: u64, off: i64) -> String {
     let (y, m, d, h, mi) = crate::sys::copylist::civil(t as i64 / 60 + off);
     if crate::i18n::is_english() {
         format!("{y}-{m:02}-{d:02} {h:02}:{mi:02}")
     } else {
         format!("{d:02}/{m:02}/{y} {h:02}:{mi:02}")
     }
+}
+
+/// Data e hora locais de um horário Unix.
+fn when(t: u64) -> String {
+    when_with_offset(t, local_tz_offset_min())
 }
 
 fn wrap_h_raw(s: &str, size: f32, w: f32) -> f32 {
@@ -599,11 +731,12 @@ fn nvidia(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
         if st.installed.is_empty() {
             if st.checked != 0 && !st.alt_gpu_name.is_empty() {
                 let kw = ((w - 10.0) / 2.0).floor();
+                let alt_sub = tr("Sem placa NVIDIA ativa");
                 ui.kpi_card(
                     rect(x, y, kw, 76.0),
                     "Placa detectada",
                     &st.alt_gpu_name,
-                    "Sem placa NVIDIA ativa",
+                    &alt_sub,
                     MUTED,
                 );
                 let drv = if st.alt_gpu_driver.is_empty() { "—" } else { st.alt_gpu_driver.as_str() };
@@ -633,11 +766,12 @@ fn nvidia(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             let newest_ver = st.driver.as_ref().map_or("—", |d| d.version.as_str());
             let newest_date = st.driver.as_ref().map_or("", |d| d.date.as_str());
             let kw = ((w - 10.0) / 2.0).floor();
+            let inst_sub = tr(if up_to_date { "Atualizado" } else { "Versão atual neste PC" });
             ui.kpi_card(
                 rect(x, y, kw, 76.0),
                 "Instalado",
                 &st.installed,
-                if up_to_date { "Atualizado" } else { "Versão atual neste PC" },
+                &inst_sub,
                 if up_to_date { OK } else { MUTED },
             );
             ui.kpi_card(
@@ -713,7 +847,7 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
         y += 32.0;
 
         if !st.win_error.is_empty() {
-            let s = tr("Não consegui consultar o Windows Update ({}).").replace("{}", &st.win_error);
+            let s = format!("Não consegui consultar o Windows Update ({}).", st.win_error);
             let bh = Ui::banner_h(w, "", &s);
             ui.banner(rect(x, y, w, bh), "", &s, WARN);
             y += bh + 10.0;
@@ -731,7 +865,7 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             let p2_w = Ui::pill_chip_raw_w(&p2);
             if ui.pill_chip_raw("su-wf-main", rect(x, y, p1_w, 26.0), &p1, !*show_defs, ACCENT) {
                 *show_defs = false;
-                sel.retain(|id| st.updates.iter().any(|u| !u.definition && &u.id == id));
+                prune_update_selection(sel, &st.updates, false);
                 ui.s.needs_redraw = true;
             }
             if ui.pill_chip_raw("su-wf-all", rect(x + p1_w + 6.0, y, p2_w, 26.0), &p2, *show_defs, ACCENT) {
@@ -739,24 +873,24 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
                 ui.s.needs_redraw = true;
             }
             let visible_ids: Vec<&str> = st.updates.iter().filter(|u| *show_defs || !u.definition).map(|u| u.id.as_str()).collect();
+            let mut filter_h = 34.0f32;
             if !visible_ids.is_empty() {
                 let all_marked = visible_ids.iter().all(|id| sel.iter().any(|s| s == id));
                 let mark_lbl = if all_marked { "Desmarcar" } else { "Marcar todas" };
                 let mw = (measure(mark_lbl, 12.0, Weight::Regular, None).0 + 20.0).clamp(88.0, 150.0);
-                if ui.button_ex("su-w-all", rect(x + w - mw, y - 1.0, mw, 28.0), mark_lbl, false, true) {
-                    if all_marked {
-                        sel.retain(|s| !visible_ids.iter().any(|v| v == s));
-                    } else {
-                        for id in &visible_ids {
-                            if !sel.iter().any(|s| s == id) {
-                                sel.push((*id).to_string());
-                            }
-                        }
-                    }
+                let fits_same_row = p1_w + 6.0 + p2_w + 8.0 + mw <= w;
+                let (mx, my) = if fits_same_row {
+                    (x + w - mw, y - 1.0)
+                } else {
+                    filter_h = 68.0;
+                    (x, y + 33.0)
+                };
+                if ui.button_ex("su-w-all", rect(mx, my, mw, 28.0), mark_lbl, false, true) {
+                    toggle_select_all(sel, &visible_ids);
                     ui.s.needs_redraw = true;
                 }
             }
-            y += 34.0;
+            y += filter_h;
         }
 
         let mut shown = 0usize;
@@ -788,21 +922,18 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             }
             ui.tip(chk_r, &u.title);
 
-            let mut badges: Vec<(&str, Color, f32)> = Vec::new();
+            let mut bx_right = row.right() - 10.0;
+            let mut placed_w = 8.0f32;
             for (flag, lbl, col) in [
                 (u.hidden, "Bloqueada", WARN),
                 (u.reboot_hint, "Pede reinício", WARN),
                 (u.is_driver, "Driver", ACCENT),
                 (u.is_optional, "Opcional", MUTED),
             ] {
-                if flag {
-                    let bw = (measure(lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-                    badges.push((lbl, col, bw));
+                if !flag {
+                    continue;
                 }
-            }
-            let mut bx_right = row.right() - 10.0;
-            let mut placed_w = 8.0f32;
-            for (lbl, col, bw) in badges {
+                let bw = (measure(lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
                 if bx_right - bw >= x + 160.0 {
                     bx_right -= bw;
                     ui.badge(bx_right, y + 14.0, 20.0, lbl, col);
@@ -814,12 +945,8 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             let tx = x + 38.0;
             let tw = (w - 38.0 - placed_w).max(80.0);
             ui.c.text_raw(rect(tx, y + 5.0, tw, 20.0), &u.title, 13.5, if u.hidden { MUTED } else { TEXT }, Align::Left, Weight::Regular);
-            let sz = fmt_bytes(u.max_bytes);
-            let info: Vec<&str> = [u.kb.as_str(), u.category.as_str(), u.severity.as_str(), sz.as_str()]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
-            ui.c.text_raw(rect(tx, y + 25.0, tw, 17.0), &info.join(" · "), 11.5, MUTED, Align::Left, Weight::Regular);
+            let meta = format_win_meta(u);
+            ui.c.text_raw(rect(tx, y + 25.0, tw, 17.0), &meta, 11.5, MUTED, Align::Left, Weight::Regular);
             ui.tip(rect(tx, y, tw, 48.0), &u.title);
             y += 53.0;
         }
@@ -830,14 +957,8 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             y += 4.0;
         }
 
-        let ids = st
-            .updates
-            .iter()
-            .filter(|u| (*show_defs || !u.definition) && sel.iter().any(|s| s == &u.id))
-            .map(|u| u.id.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let any = !ids.is_empty() && op_active.is_none();
+        let any = op_active.is_none()
+            && st.updates.iter().any(|u| (*show_defs || !u.definition) && sel.iter().any(|s| s == &u.id));
         let mut bx = x;
         let mut by = y;
         for (k, label, op, tone_ok) in [
@@ -845,7 +966,7 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             ("su-show", "Desbloquear", "show", false),
             ("su-inst", "Instalar", "install", true),
         ] {
-            let bw = (measure(&tr(label), 13.5, Weight::Semibold, None).0 + 26.0).clamp(88.0, w);
+            let bw = (measure(label, 13.5, Weight::Semibold, None).0 + 26.0).clamp(88.0, w);
             if bx > x && bx + bw > x + w {
                 bx = x;
                 by += 38.0;
@@ -857,8 +978,11 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
                 ui.button_ex(k, br, label, false, any)
             };
             if hit {
-                elev_op = Some((op, format!("{op}:{ids}")));
-                ui.s.needs_redraw = true;
+                let ids = selected_update_csv(&st.updates, sel, *show_defs);
+                if !ids.is_empty() {
+                    elev_op = Some((op, format!("{op}:{ids}")));
+                    ui.s.needs_redraw = true;
+                }
             }
             bx += bw + 8.0;
         }
@@ -896,7 +1020,7 @@ fn windows(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
 }
 
 fn programs(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
-    let mut do_upgrade: Option<Vec<(String, String)>> = None;
+    let mut do_upgrade: Option<Vec<(String, String, String)>> = None;
     let mut do_pin: Option<(String, String, bool)> = None;
 
     let used = {
@@ -922,11 +1046,7 @@ fn programs(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
         y += 32.0;
 
         if !st.apps_error.is_empty() {
-            let err_msg = match st.apps_error.as_str() {
-                "timeout" => tr("O Winget demorou demais para responder; tente conferir novamente.").into_owned(),
-                "winget_missing" => tr("Winget não encontrado neste Windows.").into_owned(),
-                other => tr("Não consegui consultar o Winget ({}).").replace("{}", other),
-            };
+            let err_msg = winget_error_msg(&st.apps_error);
             let bh = Ui::banner_h(w, "", &err_msg);
             ui.banner(rect(x, y, w, bh), "", &err_msg, WARN);
             y += bh + 10.0;
@@ -945,6 +1065,7 @@ fn programs(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             let busy = winget_op.is_some();
             for (i, a) in st.apps.iter().enumerate() {
                 let row = rect(x, y, w, 50.0);
+                let id_ok = safeupd::valid_winget_id(&a.id);
                 let mut on = app_sel.contains(&a.id);
                 if on {
                     ui.c.round(row, 8.0, CARD2);
@@ -957,7 +1078,7 @@ fn programs(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
                     ui.c.round_line(row, 8.0, BORDER.alpha(0.6), 1.0);
                 }
                 let chk_r = rect(x + 8.0, y + 5.0, 26.0, 40.0);
-                if !a.pinned {
+                if !a.pinned && id_ok {
                     if ui.check(&format!("su-wg{i}"), chk_r, "", &mut on) {
                         app_sel.retain(|s| s != &a.id);
                         if on {
@@ -970,13 +1091,13 @@ fn programs(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
                     let bx = rect(chk_r.x + 4.0, chk_r.y + 11.0, 18.0, 18.0);
                     ui.c.round(bx, 5.0, SIDE);
                     ui.c.round_line(bx, 5.0, BORDER, 1.0);
-                    ui.tip(chk_r, "Desafixe antes de atualizar");
+                    ui.tip(chk_r, if a.pinned { "Desafixe antes de atualizar" } else { "ID truncado pelo Winget" });
                 }
 
                 let pin_lbl = if a.pinned { "Desafixar" } else { "Fixar" };
                 let pin_w = (measure(pin_lbl, 12.0, Weight::Regular, None).0 + 20.0).clamp(64.0, 108.0);
                 let pin_r = rect(row.right() - pin_w - 8.0, y + 11.0, pin_w, 28.0);
-                if ui.button_ex(&format!("su-wg-pin{i}"), pin_r, pin_lbl, false, !busy) {
+                if ui.button_ex(&format!("su-wg-pin{i}"), pin_r, pin_lbl, false, !busy && id_ok) {
                     do_pin = Some((a.id.clone(), a.name.clone(), !a.pinned));
                     ui.s.needs_redraw = true;
                 }
@@ -1000,18 +1121,14 @@ fn programs(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
                 let tx = x + 38.0;
                 let tw = (w - 38.0 - right_used).max(80.0);
                 ui.c.text_raw(rect(tx, y + 6.0, tw, 20.0), &a.name, 13.5, if a.pinned { MUTED } else { TEXT }, Align::Left, Weight::Regular);
-                let sub = if a.current.is_empty() {
-                    format!("{} · → {}", a.id, a.available)
-                } else {
-                    format!("{} · {} → {}", a.id, a.current, a.available)
-                };
+                let sub = format_app_sub(a);
                 ui.c.text_raw(rect(tx, y + 26.0, tw, 17.0), &sub, 11.5, MUTED, Align::Left, Weight::Regular);
                 ui.tip(rect(tx, y, tw, 50.0), &sub);
                 y += 55.0;
             }
             y += 4.0;
 
-            let toggle_pool: Vec<&str> = st.apps.iter().filter(|a| !a.pinned).map(|a| a.id.as_str()).collect();
+            let toggle_pool: Vec<&str> = st.apps.iter().filter(|a| !a.pinned && safeupd::valid_winget_id(&a.id)).map(|a| a.id.as_str()).collect();
             let all_marked = !toggle_pool.is_empty() && toggle_pool.iter().all(|id| app_sel.iter().any(|s| s == id));
             let mark_lbl = if all_marked { "Desmarcar" } else { "Marcar todos" };
             let mw = (measure(mark_lbl, 13.5, Weight::Regular, None).0 + 24.0).clamp(108.0, 168.0);
@@ -1027,12 +1144,7 @@ fn programs(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             let upg_x = if mw + 8.0 + upg_w <= w { x + mw + 8.0 } else { x };
             let upg_y = if mw + 8.0 + upg_w <= w { y } else { y + 38.0 };
             if ui.button_tone("su-wg-go", rect(upg_x, upg_y, upg_w, 32.0), "Atualizar selecionados", OK, !app_sel.is_empty() && !busy) {
-                let targets: Vec<(String, String)> = st
-                    .apps
-                    .iter()
-                    .filter(|a| !a.pinned && app_sel.iter().any(|s| s == &a.id))
-                    .map(|a| (a.id.clone(), a.name.clone()))
-                    .collect();
+                let targets = upgrade_targets(&st.apps, app_sel);
                 if !targets.is_empty() {
                     do_upgrade = Some(targets);
                     ui.s.needs_redraw = true;
@@ -1104,15 +1216,24 @@ fn draw_ai_card(ui: &mut Ui, app: &mut App, ai: Ai, r: Rect) {
         ui.s.needs_redraw = true;
     }
 
-    // Rodapé do cartão da IA: Colar / Apagar / Pegar chave.
+    // Rodapé do cartão da IA: Colar / Apagar / Pegar chave (escala proporcionalmente em larguras estreitas).
     let by = r.y + 72.0;
-    let b_get_w = (measure(get_lbl, 12.0, Weight::Semibold, None).0 + 18.0).clamp(86.0, 140.0);
-    let b_del_w = (measure("Apagar", 12.5, Weight::Regular, None).0 + 18.0).clamp(62.0, 86.0);
-    let b_paste_w = (measure("Colar chave", 12.5, Weight::Regular, None).0 + 18.0).clamp(84.0, 116.0);
+    let mut b_get_w = (measure(get_lbl, 12.0, Weight::Semibold, None).0 + 18.0).clamp(86.0, 140.0);
+    let mut b_del_w = (measure("Apagar", 12.5, Weight::Regular, None).0 + 18.0).clamp(62.0, 86.0);
+    let mut b_paste_w = (measure("Colar chave", 12.5, Weight::Regular, None).0 + 18.0).clamp(84.0, 116.0);
+    let avail_w = (r.w - 24.0).max(120.0);
+    let raw_sum = b_paste_w + b_del_w + b_get_w;
+    if raw_sum + 10.0 > avail_w {
+        let scale = ((avail_w - 10.0).max(90.0)) / raw_sum;
+        b_paste_w = (b_paste_w * scale).floor();
+        b_del_w = (b_del_w * scale).floor();
+        b_get_w = (avail_w - 10.0 - b_paste_w - b_del_w).max(40.0);
+    }
     let btns_w = b_paste_w + b_del_w + b_get_w + 10.0;
+    let is_testing_this = app.su.testing_ai == Some(ai);
 
-    let mut bx = r.right() - 12.0 - btns_w.min(r.w - 24.0);
-    if ui.button(&format!("su-key-{id}"), rect(bx, by, b_paste_w, 26.0), "Colar chave", false) {
+    let mut bx = r.right() - 12.0 - btns_w;
+    if ui.button_ex(&format!("su-key-{id}"), rect(bx, by, b_paste_w, 26.0), "Colar chave", false, !is_testing_this) {
         match crate::capture::clipboard_text(app.hub)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
@@ -1128,7 +1249,7 @@ fn draw_ai_card(ui: &mut Ui, app: &mut App, ai: Ai, r: Rect) {
         ui.s.needs_redraw = true;
     }
     bx += b_paste_w + 5.0;
-    if ui.button_ex(&format!("su-key-del-{id}"), rect(bx, by, b_del_w, 26.0), "Apagar", false, has) {
+    if ui.button_ex(&format!("su-key-del-{id}"), rect(bx, by, b_del_w, 26.0), "Apagar", false, has && !is_testing_this) {
         key_mut(&mut app.cfg, ai).clear();
         app.cfg.save();
         ui.s.needs_redraw = true;
@@ -1216,7 +1337,7 @@ fn options(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
     // Grade 2x2 dos cartões de IAs com switches pílula.
     ui.label(rect(x, y, w, 18.0), "Pesquisar relatos com IAs", MUTED);
     y += 24.0;
-    let cols = if w < 740.0 { 1 } else { 2 };
+    let cols = if w < 780.0 { 1 } else { 2 };
     let cw = if cols == 1 { w } else { ((w - 10.0) / 2.0).floor() };
     let ch = 108.0;
     for (idx, ai) in safeupd::ALL.into_iter().enumerate() {
@@ -1228,12 +1349,12 @@ fn options(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
     let ai_rows = safeupd::ALL.len().div_ceil(cols);
     y += ai_rows as f32 * (ch + 10.0);
 
-    let keys = keys(&app.cfg);
-    let s = match keys.as_slice() {
-        [] => tr("Sem chave, o veredito usa só as fontes oficiais: os problemas conhecidos da Microsoft e os da NVIDIA nas notas da versão.").into_owned(),
-        [_] if app.cfg.safe_ais.count_ones() > 1 => tr("Só uma das IAs marcadas tem chave: a pesquisa usa só ela.").into_owned(),
-        [(Ai::Gemini, _)] => tr("Chave guardada. O Gemini pesquisa os relatos com a busca do Google (megathreads do r/nvidia e do r/Windows11, fórum da NVIDIA, Guru3D e sites de notícias) e dá o veredito. A cota grátis passa de 500 pesquisas por dia.").into_owned(),
-        [(ai, _)] => tr("Chave guardada. O {} pesquisa os relatos com a busca própria (megathreads do r/nvidia e do r/Windows11, fórum da NVIDIA, Guru3D e sites de notícias) e dá o veredito. Ele não tem cota grátis: cada pesquisa gasta um pouco do saldo da conta.").replace("{}", ai.name()),
+    let (active_n, first_ai) = active_ais_of(&app.cfg);
+    let s = match (active_n, first_ai) {
+        (0, _) => tr("Sem chave, o veredito usa só as fontes oficiais: os problemas conhecidos da Microsoft e os da NVIDIA nas notas da versão.").into_owned(),
+        (1, _) if app.cfg.safe_ais.count_ones() > 1 => tr("Só uma das IAs marcadas tem chave: a pesquisa usa só ela.").into_owned(),
+        (1, Some(Ai::Gemini)) => tr("Chave guardada. O Gemini pesquisa os relatos com a busca do Google (megathreads do r/nvidia e do r/Windows11, fórum da NVIDIA, Guru3D e sites de notícias) e dá o veredito. A cota grátis passa de 500 pesquisas por dia.").into_owned(),
+        (1, Some(ai)) => tr("Chave guardada. O {} pesquisa os relatos com a busca própria (megathreads do r/nvidia e do r/Windows11, fórum da NVIDIA, Guru3D e sites de notícias) e dá o veredito. Ele não tem cota grátis: cada pesquisa gasta um pouco do saldo da conta.").replace("{}", ai.name()),
         _ => tr("As IAs marcadas pesquisam ao mesmo tempo e o Prisma junta os resultados: os problemas de todas as listas sem repetir, a média da estimativa, e só recomenda instalar se todas recomendarem. Se uma falhar, valem as outras. Só o Gemini é grátis: as outras gastam um pouco do saldo da conta a cada pesquisa.").into_owned(),
     };
     y += para_raw(ui, x, y, w, &s, 12.0, MUTED) + 14.0;
@@ -1265,6 +1386,7 @@ fn options(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
         y += 12.0;
         ui.c.text(rect(x, y, w, 20.0), "Histórico de vereditos", 13.0, TEXT, Align::Left, Weight::Semibold);
         y += 26.0;
+        let tz_off = local_tz_offset_min();
         for item in &app.su.st.history {
             let (lbl, col) = if item.recommend { ("Recomendado", OK) } else { ("Melhor esperar", WARN) };
             let rr = rect(x, y, w, 48.0);
@@ -1277,13 +1399,13 @@ fn options(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
             ui.badge_raw(rr.right() - pw - 10.0, y + 7.0, 20.0, &pct, col);
             ui.badge(rr.right() - pw - bw - 16.0, y + 7.0, 20.0, lbl, col);
 
-            let head = format!("{} · {}", item.target, when(item.judged));
+            let head = format!("{} · {}", item.target, when_with_offset(item.judged, tz_off));
             let tw = (w - pw - bw - 36.0).max(80.0);
             ui.c.text_fit_raw(rect(x + 12.0, y + 7.0, tw, 20.0), &head, 12.5, TEXT, Align::Left, Weight::Semibold);
-            let summary = if item.summary.is_empty() {
-                tr("Nenhum problema relatado").into_owned()
+            let summary: Cow<'_, str> = if item.summary.is_empty() {
+                tr("Nenhum problema relatado")
             } else {
-                item.summary.clone()
+                Cow::Borrowed(&item.summary)
             };
             ui.c.text_fit_raw(rect(x + 12.0, y + 26.0, (w - 24.0).max(80.0), 17.0), &summary, 11.5, MUTED, Align::Left, Weight::Regular);
             y += 54.0;
@@ -1292,11 +1414,10 @@ fn options(ui: &mut Ui, app: &mut App, x: f32, y0: f32, w: f32) -> f32 {
     y + 4.0 - y0
 }
 
-fn header_badge(app: &App) -> Option<(&'static str, Color)> {
-    if app.su.running {
+fn header_badge_for(running: bool, st: &State) -> Option<(&'static str, Color)> {
+    if running {
         return Some(("Procurando…", ACCENT));
     }
-    let st = &app.su.st;
     if st.checked == 0 {
         return None;
     }
@@ -1319,6 +1440,10 @@ fn header_badge(app: &App) -> Option<(&'static str, Color)> {
         return Some(("Veredito pronto", OK));
     }
     None
+}
+
+fn header_badge(app: &App) -> Option<(&'static str, Color)> {
+    header_badge_for(app.su.running, &app.su.st)
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
@@ -1382,5 +1507,132 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if (total - app.su.h).abs() > 0.5 {
         app.su.h = total;
         app.invalidate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::safeupd::{Bug, Driver, Verdict};
+
+    fn mk_upd(id: &str, def: bool) -> WinUpd {
+        WinUpd {
+            id: id.into(),
+            title: format!("Title {id}"),
+            kb: "KB500".into(),
+            category: "Security".into(),
+            severity: "Important".into(),
+            definition: def,
+            max_bytes: 1_500_000,
+            ..Default::default()
+        }
+    }
+
+    fn mk_app(id: &str, pinned: bool, current: &str, available: &str, source: &str) -> AppUpd {
+        AppUpd {
+            name: format!("App {id}"),
+            id: id.into(),
+            current: current.into(),
+            available: available.into(),
+            source: source.into(),
+            pinned,
+        }
+    }
+
+    #[test]
+    fn fmt_bytes_web_host_and_error_helpers() {
+        assert_eq!(fmt_bytes(0), "");
+        assert_eq!(fmt_bytes(1), "1 KB");
+        assert_eq!(fmt_bytes(1024), "1 KB");
+        assert_eq!(fmt_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(fmt_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+
+        assert!(web("https://www.nvidia.com/drivers"));
+        assert!(web("http://example.com"));
+        assert!(!web("file:///C:/Windows/cmd.exe"));
+        assert!(!web("javascript:alert(1)"));
+        assert!(!web(""));
+
+        assert_eq!(host("https://www.reddit.com/r/nvidia"), "reddit.com");
+        assert_eq!(host("https://learn.microsoft.com/en-us"), "learn.microsoft.com");
+        assert_eq!(host("example.org/x"), "example.org");
+
+        assert!(why("Gemini", "chave").contains("Gemini"));
+        assert!(why("Claude", "http 503").contains("Claude"));
+        assert!(error_text("DeepSeek:saldo@123").contains("DeepSeek"));
+        assert!(error_text("rede@123").contains("internet"));
+    }
+
+    #[test]
+    fn wua_filter_selection_and_meta_formatting() {
+        let ups = vec![mk_upd("u-main", false), mk_upd("u-def", true), mk_upd("u-main2", false)];
+        let mut sel = vec!["u-main".into(), "u-def".into(), "u-stale".into()];
+        prune_update_selection(&mut sel, &ups, false);
+        assert_eq!(sel, vec!["u-main"]);
+
+        let vis: Vec<&str> = ups.iter().filter(|u| !u.definition).map(|u| u.id.as_str()).collect();
+        assert!(toggle_select_all(&mut sel, &vis));
+        assert_eq!(selected_update_csv(&ups, &sel, false), "u-main,u-main2");
+        assert!(!toggle_select_all(&mut sel, &vis));
+        assert!(sel.is_empty());
+
+        let meta = format_win_meta(&ups[0]);
+        assert!(meta.contains("KB500") && meta.contains("Security") && meta.contains("Important") && meta.contains("MB"));
+    }
+
+    #[test]
+    fn winget_selection_pin_transitions_and_active_ais() {
+        let mut apps = vec![
+            mk_app("7zip.7zip", false, "24.08", "24.09", "winget"),
+            mk_app("Acme.Pinned", true, "1.0", "2.0", "winget"),
+            mk_app("Acme.Trunc…", false, "", "3.0", "msstore"),
+        ];
+        let mut app_sel = vec!["7zip.7zip".into(), "Acme.Pinned".into(), "Acme.Trunc…".into()];
+        prune_app_selection(&mut app_sel, &apps);
+        assert_eq!(app_sel, vec!["7zip.7zip"]);
+
+        let targets = upgrade_targets(&apps, &app_sel);
+        assert_eq!(targets, vec![("7zip.7zip".into(), "App 7zip.7zip".into(), "winget".into())]);
+
+        apply_pin_result(&mut apps, &mut app_sel, "7zip.7zip", true);
+        assert!(apps[0].pinned);
+        assert!(app_sel.is_empty());
+
+        assert_eq!(format_app_sub(&apps[0]), "7zip.7zip · 24.08 → 24.09");
+        assert_eq!(format_app_sub(&apps[2]), "Acme.Trunc… · → 3.0");
+        assert!(winget_error_msg("timeout").contains("Winget"));
+        assert!(winget_error_msg("winget_missing").contains("Winget"));
+        assert!(upgrade_toast_msg(2, 0, "").contains('2'));
+        assert!(upgrade_toast_msg(1, 1, "x").contains('1'));
+        assert!(upgrade_toast_msg(0, 1, "boom").contains("boom"));
+
+        assert_eq!(active_ais_summary(0b1111, [false; 4]), (0, None));
+        assert_eq!(active_ais_summary(Ai::Gemini.bit() | Ai::Claude.bit(), [false, false, true, false]), (1, Some(Ai::Claude)));
+        assert_eq!(active_ais_summary(0b1111, [true, true, false, false]), (2, Some(Ai::Gemini)));
+    }
+
+    #[test]
+    fn header_badge_priority_matrix() {
+        let mut st = State::default();
+        assert_eq!(header_badge_for(true, &st).map(|x| x.0), Some("Procurando…"));
+        assert_eq!(header_badge_for(false, &st), None);
+
+        st.checked = 100;
+        st.driver = Some(Driver::default());
+        assert_eq!(header_badge_for(false, &st).map(|x| x.0), Some("Tudo em dia"));
+
+        st.nv = Some(Watch { name: "580.00".into(), ..Default::default() });
+        assert_eq!(header_badge_for(false, &st).map(|x| x.0), Some("Aguardando relatos"));
+
+        st.nv.as_mut().unwrap().judged = 200;
+        st.nv.as_mut().unwrap().verdict = Some(Verdict { recommend: true, ..Default::default() });
+        assert_eq!(header_badge_for(false, &st).map(|x| x.0), Some("Veredito pronto"));
+
+        st.nv.as_mut().unwrap().verdict = Some(Verdict {
+            recommend: false,
+            bugs: vec![Bug { text: "BSOD".into(), sev: Sev::High }],
+            ..Default::default()
+        });
+        assert_eq!(header_badge_for(false, &st), Some(("Melhor esperar", REC)));
     }
 }

@@ -383,6 +383,9 @@ pub struct App {
     pub tw_journal: Vec<tweaks::Entry>,
     pub tw_apps: Vec<String>,
     tw_apps_slot: std::sync::Arc<Mutex<Option<Vec<String>>>>,
+    tw_apps_loading: bool,
+    tw_apps_loaded: bool,
+    tw_was_running: bool,
     pub tw_run: tweaks::Shared,
     pub upd: crate::sys::update::Shared,
     /// Janela aberta e já perguntou nesta abertura.
@@ -654,6 +657,9 @@ pub fn start(background: bool) {
             tw_journal: tweaks::load_journal(),
             tw_apps: Vec::new(),
             tw_apps_slot: Default::default(),
+            tw_apps_loading: false,
+            tw_apps_loaded: false,
+            tw_was_running: false,
             tw_run: Default::default(),
             upd: Default::default(),
             upd_opened: false,
@@ -2340,8 +2346,42 @@ impl App {
         });
     }
 
+    pub fn mark_tw_running(&mut self) {
+        self.tw_was_running = true;
+    }
+
+    /// Detecta o término de uma rodada em segundo plano de Ajustes e recarrega diário + lista de apps
+    /// sem depender de reabrir a página e sem sobrescrita tardia do fallback PowerShell.
+    pub fn sync_tweaks_run(&mut self) -> bool {
+        let running = self.tw_run.lock().unwrap_or_else(|e| e.into_inner()).running;
+        if self.tw_was_running && !running {
+            self.tw_was_running = false;
+            self.tw_journal = tweaks::load_journal();
+            let _ = self.tw_apps_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(v) = tweaks::installed_apps_native() {
+                self.tw_apps = v;
+                self.tw_apps_loaded = true;
+                self.tw_apps_loading = false;
+            } else {
+                self.tw_apps_loaded = false;
+            }
+            return true;
+        }
+        if running {
+            self.tw_was_running = true;
+        }
+        false
+    }
+
     pub fn tw_undo(&mut self, id: &str) {
         let rep = tweaks::undo(id, &mut self.tw_journal);
+        if let Some(v) = tweaks::installed_apps_native() {
+            self.tw_apps = v;
+            self.tw_apps_loaded = true;
+            self.tw_apps_loading = false;
+        } else if !rep.apps.is_empty() {
+            self.tw_apps_loaded = false;
+        }
         {
             let mut run = self.tw_run.lock().unwrap_or_else(|e| e.into_inner());
             let what = if id.is_empty() { "Desfazendo tudo" } else { "Desfazendo" };
@@ -2356,7 +2396,7 @@ impl App {
         } else {
             format!("{} restaurados, {} mudaram depois e ficaram como estão", rep.restored, rep.skipped.len())
         };
-        self.toast.info(&msg);
+        self.toast.info(&crate::i18n::tr(&msg));
     }
 
     pub fn pick_tool_folder(&self, which: usize) {
@@ -4740,17 +4780,39 @@ impl App {
                 if self.audit.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                     self.start_audit();
                 }
-                if self.tw_apps.is_empty() {
-                    if let Some(v) = self.tw_apps_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let finished = self.sync_tweaks_run();
+                if opened {
+                    let _ = self.tw_apps_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(v) = tweaks::installed_apps_native() {
                         self.tw_apps = v;
+                        self.tw_apps_loaded = true;
+                        self.tw_apps_loading = false;
                     } else {
-                        let slot = self.tw_apps_slot.clone();
-                        let _ = std::thread::Builder::new().name("apps".into()).spawn(move || {
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tweaks::installed_apps());
-                        });
+                        self.tw_apps_loaded = false;
                     }
                 }
-                self.tw_journal = tweaks::load_journal();
+                if !self.tw_apps_loaded {
+                    if let Some(v) = self.tw_apps_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        self.tw_apps = v;
+                        self.tw_apps_loading = false;
+                        self.tw_apps_loaded = true;
+                    } else if !self.tw_apps_loading {
+                        self.tw_apps_loading = true;
+                        let slot = self.tw_apps_slot.clone();
+                        if std::thread::Builder::new()
+                            .name("apps".into())
+                            .spawn(move || {
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tweaks::installed_apps());
+                            })
+                            .is_err()
+                        {
+                            self.tw_apps_loading = false;
+                        }
+                    }
+                }
+                if !finished && (opened || self.tw_was_running) {
+                    self.tw_journal = tweaks::load_journal();
+                }
             }
             Page::Tools => {
                 self.load_disks();
