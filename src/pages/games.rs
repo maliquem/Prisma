@@ -4,11 +4,46 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::config::{FsApp, HdrGame, MeterGame};
 use crate::games::{self as gm, Found, Row};
 use crate::sys::{autohdr, engine_opt};
+
+static LIST_GEN: AtomicU64 = AtomicU64::new(0);
+static IMPORTING_STORES: AtomicBool = AtomicBool::new(false);
+static IMPORTED_STORES: Mutex<Option<Vec<(crate::sys::catalog::Entry, &'static str)>>> = Mutex::new(None);
+
+fn bump_list_gen() {
+    LIST_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+fn start_import_stores(hub: isize) {
+    if IMPORTING_STORES.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("importar-lojas".into()).spawn(move || {
+        crate::sys::stores::invalidate_cache();
+        let found = crate::sys::stores::games_with_store();
+        *IMPORTED_STORES.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+        IMPORTING_STORES.store(false, Ordering::Relaxed);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(windows::Win32::Foundation::HWND(hub as _)),
+                crate::app::WM_PICK_GAMES,
+                windows::Win32::Foundation::WPARAM(REDRAW),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    });
+}
+
+fn take_imported_stores() -> Option<Vec<(crate::sys::catalog::Entry, &'static str)>> {
+    IMPORTED_STORES.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 /// `WM_PICK_GAMES`: adicionar um .exe ou .dll, escanear uma pasta, ou só redesenhar (medida pronta).
 pub const ADD: usize = 0;
@@ -47,10 +82,38 @@ struct St {
     copy: Option<(String, String)>,
     /// A janela de escolher de qual jogo copiar está aberta, com o que foi digitado.
     copying: Option<String>,
-    /// Cache leve da seção Engine (evita ler Engine.ini/boot.config/gamelog a cada quadro).
-    eng_cache: Option<(String, EngineView)>,
+    /// Cache leve da seção Engine & Histórico (keyed por exe + EngineKind + limite Prisma).
+    eng_cache: Option<(String, gm::EngineKind, u32, EngineView)>,
     /// Escolha avançada de UE aguardando confirmação do usuário (`ui.ask`).
     eng_pending_adv: Option<usize>,
+    /// Cache da lista filtrada/ordenada de jogos (elimina `gm::rows` + `gm::sort` + clones por quadro).
+    list_cache: Option<ListCache>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ListKey {
+    games_len: usize,
+    meter_len: usize,
+    hdr_len: usize,
+    fs_len: usize,
+    snd_len: usize,
+    eq_len: usize,
+    nv_len: usize,
+    on: u16,
+    tab: usize,
+    sort: usize,
+    query: String,
+    gen: u64,
+    info_gen: u64,
+}
+
+struct ListCache {
+    key: ListKey,
+    built_at: Instant,
+    with_count: usize,
+    without_count: usize,
+    /// `(Row, engine_adjusted)` pré-computado para zero lookup/alocação por linha durante a pintura.
+    rows: Vec<(Row, bool)>,
 }
 
 #[derive(Clone, Default)]
@@ -58,9 +121,12 @@ struct EngineView {
     ini_exists: bool,
     placebos: usize,
     placebo_keys: Vec<&'static str>,
+    ue_fps_conflict: Option<(u32, u32)>,
     dxvk_cache: Option<engine_opt::DxvkCache>,
     before_after: Option<(String, bool)>,
     has_baseline: bool,
+    recent_sessions: Vec<engine_opt::SessionMetric>,
+    auto_profile_id: Option<String>,
 }
 
 thread_local! {
@@ -89,6 +155,12 @@ fn sec_of(bit: u16) -> &'static (u16, Page, &'static str, &'static str) {
 pub fn refresh() {
     gm::forget_info();
     gm::forget_extra();
+    bump_list_gen();
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.eng_cache = None;
+        s.list_cache = None;
+    });
 }
 
 /// Foto de teste (`--test-page=games-open`): abre o primeiro jogo com ajuste.
@@ -113,6 +185,7 @@ pub fn open_row(app: &mut App, r: &Row) {
 pub fn added(app: &mut App, path: &str) {
     if gm::add(&mut app.cfg.games, path, "") {
         app.cfg.save();
+        bump_list_gen();
     } else {
         app.toast.info("Esse jogo já está na lista.");
     }
@@ -121,6 +194,23 @@ pub fn added(app: &mut App, path: &str) {
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
+        if let Some(imported) = take_imported_stores() {
+            let (added_n, updated_n) = gm::import_store_games(&mut app.cfg.games, imported);
+            if added_n > 0 || updated_n > 0 {
+                app.cfg.save();
+                bump_list_gen();
+                s.list_cache = None;
+            }
+            if added_n == 1 {
+                app.toast.info("1 jogo importado das lojas.");
+            } else if added_n > 1 {
+                app.toast.info(&crate::i18n::tr("{} jogos importados das lojas.").replace("{}", &added_n.to_string()));
+            } else if updated_n > 0 {
+                app.toast.info("Lojas atualizadas na lista.");
+            } else {
+                app.toast.info("Todos os jogos das lojas já estão na lista.");
+            }
+        }
         if let Some(f) = gm::take_scan() {
             if f.is_empty() {
                 app.toast.info("Nenhum executável nessa pasta.");
@@ -148,20 +238,87 @@ fn hub(app: &App) -> isize {
     app.hub.0 as isize
 }
 
+fn ensure_list_cache(app: &App, s: &mut St, on: u16) {
+    let cur_gen = LIST_GEN.load(Ordering::Relaxed);
+    let cur_info_gen = gm::info_gen();
+    let hit = s.list_cache.as_ref().is_some_and(|c| {
+        c.key.games_len == app.cfg.games.len()
+            && c.key.meter_len == app.cfg.meter_games.len()
+            && c.key.hdr_len == app.cfg.hdr_games.len()
+            && c.key.fs_len == app.cfg.fs_apps.len()
+            && c.key.snd_len == app.cfg.snd_apps.len()
+            && c.key.eq_len == app.cfg.eq_apps.len()
+            && c.key.nv_len == app.cfg.nv_games.len()
+            && c.key.on == on
+            && c.key.tab == s.tab
+            && c.key.sort == s.sort
+            && c.key.gen == cur_gen
+            && c.key.info_gen == cur_info_gen
+            && c.key.query == s.query
+            && c.built_at.elapsed() < Duration::from_secs(2)
+    });
+    if hit {
+        return;
+    }
+    let key = ListKey {
+        games_len: app.cfg.games.len(),
+        meter_len: app.cfg.meter_games.len(),
+        hdr_len: app.cfg.hdr_games.len(),
+        fs_len: app.cfg.fs_apps.len(),
+        snd_len: app.cfg.snd_apps.len(),
+        eq_len: app.cfg.eq_apps.len(),
+        nv_len: app.cfg.nv_games.len(),
+        on,
+        tab: s.tab,
+        sort: s.sort,
+        query: s.query.clone(),
+        gen: cur_gen,
+        info_gen: cur_info_gen,
+    };
+    let extra = gm::extra();
+    let mut rows = gm::rows(&app.cfg, &extra, on);
+    let (with_count, without_count) = rows.iter().fold((0, 0), |(a, b), r| if r.funcs != 0 { (a + 1, b) } else { (a, b + 1) });
+    let mut q = Vec::new();
+    crate::sys::index::fold(&s.query, &mut q);
+    rows.retain(|r| (r.funcs != 0) == (s.tab == 0) && gm::matches(r, &q));
+    gm::sort(&mut rows, s.sort);
+    let adjusted_engine_exes = engine_opt::adjusted_exes();
+    let rows = rows
+        .into_iter()
+        .map(|r| {
+            let eng = adjusted_engine_exes.contains(&r.exe.to_ascii_lowercase());
+            (r, eng)
+        })
+        .collect();
+    s.list_cache = Some(ListCache {
+        key,
+        built_at: Instant::now(),
+        with_count,
+        without_count,
+        rows,
+    });
+}
+
 fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
     let x = a.x + 28.0;
     let w = a.w - 56.0;
     let post = |kind: usize| unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(app.hub), crate::app::WM_PICK_GAMES, windows::Win32::Foundation::WPARAM(kind), windows::Win32::Foundation::LPARAM(0));
     };
-    let add_w = 204.0;
-    let scan_w = 156.0;
-    ui.c.text_fit(rect(x, 20.0, (w - add_w - scan_w - 24.0).max(120.0), 32.0), "Jogos", 24.0, TEXT, Align::Left, Weight::Semibold);
+    let add_w = 196.0;
+    let scan_w = 148.0;
+    let imp_w = 166.0;
+    let importing = IMPORTING_STORES.load(Ordering::Relaxed);
+    ui.c.text_fit(rect(x, 20.0, (w - add_w - scan_w - imp_w - 36.0).max(100.0), 32.0), "Jogos", 24.0, TEXT, Align::Left, Weight::Semibold);
     if ui.button_prism("gm-add", rect(a.right() - 28.0 - add_w, 20.0, add_w, 34.0), "Adicionar .exe ou .dll…", true) {
         post(ADD);
     }
     if ui.button_ex("gm-scan", rect(a.right() - 28.0 - add_w - 10.0 - scan_w, 20.0, scan_w, 34.0), "Escanear pasta…", false, !gm::scanning()) {
         post(SCAN);
+    }
+    let imp_lbl = if importing { "Buscando lojas…" } else { "Importar das lojas" };
+    if ui.button_ex("gm-import-stores", rect(a.right() - 28.0 - add_w - 10.0 - scan_w - 10.0 - imp_w, 20.0, imp_w, 34.0), imp_lbl, false, !importing) {
+        start_import_stores(hub(app));
     }
     ui.c.text_fit(
         rect(x, 56.0, w, 20.0),
@@ -173,9 +330,8 @@ fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
     );
 
     let on = mask(app);
-    let extra = gm::extra();
-    let mut rows = gm::rows(&app.cfg, &extra, on);
-    let (with, without) = rows.iter().fold((0, 0), |(a, b), r| if r.funcs != 0 { (a + 1, b) } else { (a, b + 1) });
+    ensure_list_cache(app, s, on);
+    let (with, without) = s.list_cache.as_ref().map_or((0, 0), |c| (c.with_count, c.without_count));
     let names = [format!("{} ({with})", crate::i18n::tr("Com perfil")), format!("{} ({without})", crate::i18n::tr("Sem perfil"))];
     let mut y = 88.0;
     ui.tabs("gm-tab", x, y, &names, &mut s.tab, true, None);
@@ -187,9 +343,12 @@ fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
     ui.search("gm-q", rect(a.right() - 28.0 - sort_w - 10.0 - sw, y, sw, 34.0), &mut s.query, "Buscar jogo, .exe ou engine…");
     y += 46.0;
 
-    // Sem o Prisma Launcher, as lojas não chegam: dizer de onde elas vêm.
+    // Se a aba, ordenação ou busca mudou neste quadro, atualiza o cache imediatamente (sem 1 quadro obsoleto).
+    ensure_list_cache(app, s, on);
+
+    // Sem jogos de loja ainda: avisar que dá para importar das 6 lojas em 1 clique mesmo sem o Launcher.
     if !app.cfg.games.iter().any(|g| !g.store.is_empty()) {
-        let msg = "Os jogos da Steam, Epic, GOG e Xbox aparecem aqui sozinhos com o Prisma Launcher aberto. Sem ele, ficam os postos à mão e os que já têm ajuste.";
+        let msg = "Use \"Importar das lojas\" para achar jogos da Steam, Epic, GOG, Ubisoft, EA e Xbox direto no PC (mesmo sem o Prisma Launcher aberto).";
         let bh = Ui::banner_h(w, "", msg);
         ui.banner(rect(x, y, w, bh), "", msg, ACCENT);
         y += bh + 10.0;
@@ -212,28 +371,24 @@ fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
         y += bh + 10.0;
     }
 
-    let mut q = Vec::new();
-    crate::sys::index::fold(&s.query, &mut q);
-    rows.retain(|r| (r.funcs != 0) == (s.tab == 0) && gm::matches(r, &q));
-    gm::sort(&mut rows, s.sort);
-
     let panel = rect(x, y, w, (a.h - y - 20.0).max(80.0));
     ui.card(panel);
     let view = rect(panel.x + 10.0, panel.y + 10.0, panel.w - 20.0, (panel.h - 20.0).max(40.0));
-    if rows.is_empty() {
+    let Some(cache) = s.list_cache.as_ref() else { return };
+    if cache.rows.is_empty() {
         let t = match (s.query.is_empty(), s.tab) {
             (false, _) => "Nenhum jogo com esse nome.",
             (true, 0) => "Nenhum jogo com ajuste ainda. Abra um da aba Sem perfil para ajustar.",
-            _ => "Nenhum jogo. Use Adicionar ou Escanear pasta.",
+            _ => "Nenhum jogo. Use Importar das lojas, Adicionar ou Escanear pasta.",
         };
         ui.c.text_wrap(rect(view.x + 8.0, view.y + 12.0, view.w - 16.0, 48.0), t, 13.5, MUTED, Weight::Regular);
         return;
     }
 
     const ROW: f32 = 66.0;
-    ui.begin_scroll("gm-list", view, rows.len() as f32 * ROW);
+    ui.begin_scroll("gm-list", view, cache.rows.len() as f32 * ROW);
     let mut open = None;
-    for (i, r) in rows.iter().enumerate() {
+    for (i, (r, eng_adjusted)) in cache.rows.iter().enumerate() {
         let top = view.y + i as f32 * ROW;
         // Fora da tela, nem mede nem desenha.
         if top + ROW < view.y + ui.scroll_y() || top > view.bottom() + ui.scroll_y() {
@@ -252,9 +407,9 @@ fn list(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St) {
         }
         ui.file_icon(&r.path, &r.exe, rect(rr.x + 12.0, top + 14.0, 30.0, 30.0));
 
-        // Pílulas coloridas dos módulos ativos, alinhadas à direita.
+        // Pílulas coloridas dos módulos ativos, alinhadas à direita (pré-computado no cache, zero alocação por linha).
         let mut active_pills: Vec<(String, Color)> = Vec::new();
-        if engine_opt::get(&r.exe).is_adjusted() {
+        if *eng_adjusted {
             active_pills.push((crate::i18n::tr("Engine").into_owned(), VIOLET));
         }
         for sec in SECTIONS.iter().filter(|sec| r.funcs & sec.0 != 0) {
@@ -419,6 +574,22 @@ fn base_card_h(bit: u16, app: &App, exe: &str, extra: &gm::Extra) -> f32 {
     52.0 + rows as f32 * 42.0 + extra_h + 54.0
 }
 
+const AUTO_BAR_H: f32 = 50.0;
+
+fn ue_fps_conflict_msg(game_cap: u32, prisma_cap: u32) -> String {
+    crate::i18n::tr("Conflito de FPS: GameUserSettings.ini limita a {} FPS (Prisma: {} FPS). Deixe sem limite no jogo.")
+        .replacen("{}", &game_cap.to_string(), 1)
+        .replacen("{}", &prisma_cap.to_string(), 1)
+}
+
+fn history_card_h(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        50.0 + count.min(3) as f32 * 38.0 + 10.0
+    }
+}
+
 fn engine_card_h(w: f32, kind: gm::EngineKind, view: &EngineView) -> f32 {
     let two = w >= 720.0;
     let col_w = if two { (w - 48.0) / 2.0 } else { w - 32.0 };
@@ -443,7 +614,12 @@ fn engine_card_h(w: f32, kind: gm::EngineKind, view: &EngineView) -> f32 {
     if kind.is_unreal() && view.placebos > 0 {
         status_h += 38.0;
     }
-    let right_h = 34.0 + right_rows as f32 * 40.0 + status_h + 18.0;
+    let conflict_h = if let Some((g_cap, p_cap)) = view.ue_fps_conflict {
+        Ui::banner_h(col_w - 24.0, "", &ue_fps_conflict_msg(g_cap, p_cap)) + 8.0
+    } else {
+        0.0
+    };
+    let right_h = 34.0 + right_rows as f32 * 40.0 + status_h + conflict_h + 18.0;
     let body_h = if two { left_h.max(right_h) } else { left_h + 12.0 + right_h };
     60.0 + body_h + 56.0
 }
@@ -467,6 +643,8 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     let back_w = 114.0;
     if ui.button("gm-back", rect(a.right() - 28.0 - back_w, 22.0, back_w, 34.0), "← Voltar", false) {
         s.open = None;
+        s.list_cache = None;
+        bump_list_gen();
         return;
     }
     ui.file_icon(path, exe, rect(x, 20.0, 40.0, 40.0));
@@ -508,8 +686,10 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     let sub_line = if folder.is_empty() { exe.to_string() } else { format!("{exe} · {folder}") };
     ui.c.text_fit_raw(rect(title_x, 50.0, (head_right - title_x).max(120.0), 18.0), &sub_line, 12.5, MUTED, Align::Left, Weight::Regular);
 
-    // Fontes para copiar e estado da IA.
-    let sources: Vec<&Row> = all.iter().filter(|r| r.funcs != 0 && !r.exe.eq_ignore_ascii_case(exe)).collect();
+    // Fontes para copiar e estado da IA (curto-circuito sem alocar Vec nem travar o store em cada linha).
+    let has_sources = all
+        .iter()
+        .any(|r| !r.exe.eq_ignore_ascii_case(exe) && (r.funcs != 0 || engine_opt::is_adjusted_fast(&r.exe)));
     let ais = crate::sys::safeupd::keys_of(&app.cfg);
     let has_key = !ais.is_empty();
     let ai = gm::ai_state(exe);
@@ -520,7 +700,13 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
 
     let eng_kind = info.map(|i| i.engine).unwrap_or(gm::EngineKind::Unknown);
     let has_engine = eng_kind.is_unreal() || eng_kind.is_unity();
-    let eng_view = if has_engine { Some(engine_view(exe, path, eng_kind, s)) } else { None };
+    let prisma_limit_fps = app
+        .cfg
+        .meter_games
+        .iter()
+        .find(|m| m.exe.eq_ignore_ascii_case(exe) && m.limit_mode != 0 && m.limit_fps > 0)
+        .map_or(0, |m| m.limit_fps);
+    let eng_view = engine_view(exe, path, eng_kind, prisma_limit_fps, s);
     let two = w >= 740.0;
     let cw = if two { (w - 14.0) / 2.0 } else { w };
 
@@ -553,13 +739,15 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     let visual_pairs = pair_rows(&visual_bits);
     let io_pairs = pair_rows(&io_bits);
 
-    let eng_h = eng_view.as_ref().map_or(0.0, |v| engine_card_h(w, eng_kind, v));
+    let eng_h = if has_engine { engine_card_h(w, eng_kind, &eng_view) } else { 0.0 };
+    let hist_h = history_card_h(eng_view.recent_sessions.len());
+    let perf_extra_h = eng_h + hist_h + if eng_h > 0.0 && hist_h > 0.0 { 14.0 } else { 0.0 };
 
-    // Sub-abas fixas acima da área rolável? Melhor: dentro da rolagem logo abaixo do Hero, igual ao batch2a.js!
+    // Sub-abas dentro da rolagem logo abaixo do Hero + barra de Perfis automáticos.
     let top = 80.0;
     let view = rect(x, top, w, (a.h - top - 20.0).max(80.0));
 
-    let mut content_h = hero_h + 14.0 + 34.0 + 16.0;
+    let mut content_h = hero_h + 12.0 + AUTO_BAR_H + 12.0 + 34.0 + 16.0;
     let mut add_sec_h = |has_items: bool, extra_first: f32, pairs: &[(Option<u16>, Option<u16>, f32)]| {
         if !has_items {
             return;
@@ -574,7 +762,7 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
         content_h += 6.0;
     };
     if show_perf {
-        add_sec_h(has_engine || !perf_pairs.is_empty(), eng_h, &perf_pairs);
+        add_sec_h(has_engine || hist_h > 0.0 || !perf_pairs.is_empty(), perf_extra_h, &perf_pairs);
     }
     if show_visual {
         add_sec_h(!visual_pairs.is_empty(), 0.0, &visual_pairs);
@@ -623,7 +811,7 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
         }
         act_x -= 8.0;
     }
-    if !sources.is_empty() {
+    if has_sources {
         let bw = 152.0;
         act_x -= bw;
         if ui.button("gm-copy-open", rect(act_x, act_y, bw, 32.0), "Copiar ajustes de…", false) {
@@ -636,12 +824,15 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     if ui.answered("gm-copy") {
         if let Some((from, from_name)) = s.copy.take() {
             copy_from(app, &from, exe, path);
+            s.eng_cache = None;
+            bump_list_gen();
             app.toast.info(&crate::i18n::tr("Ajustes de {} copiados.").replace("{}", &from_name));
         }
     }
     if ui.answered("gm-drop") {
         app.cfg.games.retain(|g| !(g.store.is_empty() && g.path.eq_ignore_ascii_case(path)));
         app.cfg.save();
+        bump_list_gen();
     }
     if ui.answered("gm-del") {
         // Todas as funções, também as desligadas: o jogo não volta para nenhuma aba.
@@ -656,6 +847,8 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
         gm::forget_ai(exe);
         s.nv.remove(&exe.to_lowercase());
         s.eng_cache = None;
+        s.list_cache = None;
+        bump_list_gen();
         s.open = None;
         ui.end_scroll();
         return;
@@ -710,7 +903,11 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
             s.open = Some((moved.0, moved.1, name.to_string()));
         }
     }
-    y += hero_h + 14.0;
+    y += hero_h + 12.0;
+
+    // 1b. Barra de Perfis Automáticos 1-clique (100% reversível e respeitando anti-cheat)
+    auto_profile_bar(ui, app, s, rect(x, y, w, AUTO_BAR_H), exe, path, eng_kind, protected, &eng_view);
+    y += AUTO_BAR_H + 12.0;
 
     // 2. Sub-abas de filtro das 3 seções
     let dtabs = [
@@ -770,13 +967,18 @@ fn game(ui: &mut Ui, app: &mut App, a: Rect, s: &mut St, g: &(String, String, St
     };
 
     // 3. SEÇÃO 1: Engine & Desempenho
-    if show_perf && (has_engine || !perf_pairs.is_empty()) {
-        section_head(ui, x, y, w, "Engine & Desempenho", "Otimizações da engine, limitador de FPS, energia e núcleos da CPU");
+    if show_perf && (has_engine || hist_h > 0.0 || !perf_pairs.is_empty()) {
+        section_head(ui, x, y, w, "Engine & Desempenho", "Otimizações da engine, histórico de sessões, limitador de FPS, energia e núcleos da CPU");
         y += SEC_HEAD_H + 10.0;
         if has_engine {
             let er = rect(x, y, w, eng_h);
-            engine_card(ui, app, er, exe, path, eng_kind, protected, s);
+            engine_card(ui, app, er, exe, path, eng_kind, protected, prisma_limit_fps, s);
             y += eng_h + 14.0;
+        }
+        if hist_h > 0.0 {
+            let hr = rect(x, y, w, hist_h);
+            session_history_card(ui, hr, &eng_view.recent_sessions);
+            y += hist_h + 14.0;
         }
         for &(left, right, rh) in &perf_pairs {
             if let Some(b0) = left {
@@ -1359,10 +1561,10 @@ fn full(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str) {
     app.cfg.save();
 }
 
-fn engine_view(exe: &str, path: &str, kind: gm::EngineKind, s: &mut St) -> EngineView {
+fn engine_view(exe: &str, path: &str, kind: gm::EngineKind, prisma_limit_fps: u32, s: &mut St) -> EngineView {
     let key = exe.to_ascii_lowercase();
-    if let Some((k, v)) = &s.eng_cache {
-        if *k == key {
+    if let Some((k, ek, lim, v)) = &s.eng_cache {
+        if *k == key && *ek == kind && *lim == prisma_limit_fps {
             return v.clone();
         }
     }
@@ -1383,22 +1585,384 @@ fn engine_view(exe: &str, path: &str, kind: gm::EngineKind, s: &mut St) -> Engin
         Vec::new()
     };
     let placebos = placebo_keys.len();
+    let ue_fps_conflict = if kind.is_unreal() && prisma_limit_fps > 0 {
+        engine_opt::detect_ue_fps_cap_conflict(p, prisma_limit_fps).map(|g| (g, prisma_limit_fps))
+    } else {
+        None
+    };
     let cur = engine_opt::get(exe);
-    let ba = engine_opt::before_after(exe).map(|(b, a)| engine_opt::format_before_after(&b, &a));
+    let recent_sessions = engine_opt::recent_metrics(exe, 5);
+    let ba = cur.baseline.as_ref().and_then(|base| {
+        recent_sessions
+            .first()
+            .filter(|after| after.ts_unix > base.ts_unix)
+            .map(|after| engine_opt::format_before_after(base, after))
+    });
+    let dxvk_cache = if kind.is_unreal() || kind.is_unity() { engine_opt::cached_dxvk() } else { None };
     let v = EngineView {
         ini_exists: ini.is_some(),
         placebos,
         placebo_keys,
-        dxvk_cache: engine_opt::cached_dxvk(),
+        ue_fps_conflict,
+        dxvk_cache,
         before_after: ba,
         has_baseline: cur.baseline.is_some(),
+        recent_sessions,
+        auto_profile_id: cur.auto_profile.map(|a| a.profile_id),
     };
-    s.eng_cache = Some((key, v.clone()));
+    s.eng_cache = Some((key, kind, prisma_limit_fps, v.clone()));
     v
 }
 
+fn auto_profile_bar(
+    ui: &mut Ui,
+    app: &mut App,
+    s: &mut St,
+    r: Rect,
+    exe: &str,
+    path: &str,
+    kind: gm::EngineKind,
+    protected: bool,
+    view: &EngineView,
+) {
+    ui.card(r);
+    let has_snap = view.auto_profile_id.is_some();
+    let lbl_w = 90.0;
+    ui.c.text_fit(rect(r.x + 14.0, r.y, lbl_w, r.h), "Perfil rápido", 12.5, MUTED, Align::Left, Weight::Semibold);
+    let undo_w = if has_snap { 128.0 } else { 0.0 };
+    let undo_gap = if has_snap { 10.0 } else { 0.0 };
+    let chips_x = r.x + 14.0 + lbl_w + 8.0;
+    let chips_w = (r.right() - 14.0 - undo_w - undo_gap - chips_x).max(180.0);
+    let chip_w = (chips_w - 16.0) / 3.0;
+    let compact = chip_w < 176.0;
+    let specs = [
+        (
+            engine_opt::AutoProfileKind::Competitive,
+            "gm-ap-comp",
+            if compact { "Competitivo" } else { "Competitivo · Menor Latência" },
+            ACCENT,
+        ),
+        (
+            engine_opt::AutoProfileKind::Campaign,
+            "gm-ap-camp",
+            if compact { "Campanha" } else { "Campanha · Fluidez Constante" },
+            VIOLET,
+        ),
+        (
+            engine_opt::AutoProfileKind::Portable,
+            "gm-ap-port",
+            if compact { "Portátil" } else { "Portátil · Silencioso" },
+            OK,
+        ),
+    ];
+    for (idx, (pk, key, lbl, col)) in specs.into_iter().enumerate() {
+        let cr = rect(chips_x + idx as f32 * (chip_w + 8.0), r.y + 9.0, chip_w, 32.0);
+        let active = view.auto_profile_id.as_deref() == Some(pk.id());
+        if ui.pill_chip_raw(key, cr, &crate::i18n::tr(lbl), active, col) {
+            apply_auto_profile(app, s, exe, path, kind, protected, pk, view.ini_exists);
+        }
+    }
+    if has_snap {
+        let ur = rect(r.right() - 14.0 - undo_w, r.y + 9.0, undo_w, 32.0);
+        if ui.button_tone("gm-ap-undo", ur, "Desfazer perfil", WARN, true) {
+            undo_auto_profile(app, s, exe, path, kind);
+        }
+    }
+}
+
+fn apply_auto_profile(
+    app: &mut App,
+    s: &mut St,
+    exe: &str,
+    path: &str,
+    eng_kind: gm::EngineKind,
+    protected: bool,
+    kind: engine_opt::AutoProfileKind,
+    ini_exists: bool,
+) {
+    // Fail-closed: mesmo se `gm::info` ainda estiver medindo em segundo plano, confere anti-cheat síncrono antes de aplicar.
+    let protected = protected || (!path.is_empty() && crate::meter::anti_cheat(path));
+    let existing_snap = engine_opt::auto_profile_snapshot(exe);
+    let meter_at = app.cfg.meter_games.iter().position(|g| g.exe.eq_ignore_ascii_case(exe));
+    let meter_snap = existing_snap.as_ref().map(|x| x.meter.clone()).unwrap_or_else(|| match meter_at {
+        Some(i) => {
+            let g = &app.cfg.meter_games[i];
+            engine_opt::MeterSnap {
+                existed: true,
+                limit_mode: g.limit_mode,
+                limit_fps: g.limit_fps,
+                limit_real: g.limit_real,
+                inject: g.inject,
+                pace_mode: g.pace_mode,
+                swap_upgrade: g.swap_upgrade,
+                power: g.power.clone(),
+                fractional_milli: crate::meter::fractional_milli(exe),
+                bg_eco_fps: crate::meter::bg_eco_fps(exe),
+            }
+        }
+        None => engine_opt::MeterSnap {
+            existed: false,
+            fractional_milli: crate::meter::fractional_milli(exe),
+            bg_eco_fps: crate::meter::bg_eco_fps(exe),
+            ..Default::default()
+        },
+    });
+    let fs_at = app.cfg.fs_apps.iter().position(|a| a.exe.eq_ignore_ascii_case(exe));
+    let fs_snap = existing_snap.as_ref().map(|x| x.fs.clone()).unwrap_or_else(|| match fs_at {
+        Some(i) => engine_opt::FsSnap {
+            existed: true,
+            auto: app.cfg.fs_apps[i].auto,
+            kind: app.cfg.fs_apps[i].kind,
+        },
+        None => engine_opt::FsSnap::default(),
+    });
+    let cur_opt = engine_opt::get(exe);
+    let base_ue = existing_snap.as_ref().map(|x| x.prev_ue.clone()).unwrap_or_else(|| cur_opt.ue.clone());
+    let base_unity = existing_snap.as_ref().map(|x| x.prev_unity.clone()).unwrap_or_else(|| cur_opt.unity.clone());
+    let base_launch = existing_snap.as_ref().map(|x| x.prev_launch_arg.clone()).unwrap_or_else(|| cur_opt.launch_arg.clone());
+    let targets = engine_opt::compute_auto_profile_targets(kind, app.refresh_hz(), eng_kind, protected);
+    let mut engine_touched = existing_snap.as_ref().is_some_and(|x| x.engine_touched);
+
+    // Aplica ajustes seguros de engine sempre sobre a base original (sem vazar ajustes de outro auto-perfil).
+    let exe_p = Path::new(path);
+    if ini_exists && !path.is_empty() {
+        if targets.ue_allow_tearing || targets.ue_pool_auto {
+            let mut ue = base_ue.clone();
+            if targets.ue_allow_tearing {
+                ue.allow_tearing = true;
+            }
+            if targets.ue_pool_auto {
+                ue.pool_mb = 1;
+            }
+            if engine_opt::apply_ue_opts(exe, exe_p, ue, app.snap.gpu.total).is_ok() {
+                engine_touched = true;
+            }
+        } else if targets.unity_gfx_jobs > 0 || targets.unity_gc_slice_ms > 0 {
+            let mut u = base_unity.clone();
+            if targets.unity_gfx_jobs > 0 {
+                u.gfx_jobs = targets.unity_gfx_jobs;
+            }
+            if targets.unity_gc_slice_ms > 0 {
+                u.gc_slice_ms = targets.unity_gc_slice_ms;
+            }
+            if engine_opt::apply_unity_opts(exe, exe_p, u).is_ok() {
+                engine_touched = true;
+            }
+        } else if engine_touched {
+            if eng_kind.is_unreal() {
+                let _ = engine_opt::apply_ue_opts(exe, exe_p, base_ue.clone(), app.snap.gpu.total);
+            } else if eng_kind.is_unity() {
+                let _ = engine_opt::apply_unity_opts(exe, exe_p, base_unity.clone());
+            }
+        }
+    }
+
+    engine_opt::save_auto_profile_snapshot(
+        exe,
+        engine_opt::AutoProfileSnapshot {
+            profile_id: kind.id().to_string(),
+            meter: meter_snap.clone(),
+            fs: fs_snap.clone(),
+            prev_launch_arg: base_launch,
+            prev_ue: base_ue,
+            prev_unity: base_unity,
+            engine_touched,
+        },
+    );
+
+    // Aplica Medidor + Energia sobre a base original, respeitando estritamente `protected`.
+    let mut g = meter_at.map(|i| app.cfg.meter_games[i].clone()).unwrap_or_else(|| App::meter_row(exe, path));
+    if existing_snap.is_some() {
+        g.pace_mode = meter_snap.pace_mode;
+        g.swap_upgrade = meter_snap.swap_upgrade;
+        g.power = meter_snap.power.clone();
+    }
+    g.limit_mode = targets.limit_mode;
+    g.limit_fps = targets.limit_fps;
+    if protected {
+        g.inject = false;
+        g.swap_upgrade = false;
+    } else {
+        if let Some(pm) = targets.pace_mode {
+            g.pace_mode = pm;
+        }
+        if let Some(sw) = targets.swap_upgrade {
+            g.swap_upgrade = sw;
+        }
+    }
+    match targets.power_mode {
+        1 if !app.cfg.plan_game.is_empty() => g.power = app.cfg.plan_game.clone(),
+        2 if !app.cfg.plan_rest.is_empty() => g.power = app.cfg.plan_rest.clone(),
+        _ => {}
+    }
+    crate::meter::set_fractional_milli(exe, targets.fractional_milli);
+    crate::meter::set_bg_eco_fps(exe, targets.bg_eco_fps.unwrap_or(meter_snap.bg_eco_fps));
+    match meter_at {
+        Some(i) => app.cfg.meter_games[i] = g.clone(),
+        None => {
+            app.cfg.meter_games.push(g.clone());
+            app.apply_pads();
+        }
+    }
+    let _ = crate::meter::write_limit(&g);
+
+    if let Some(auto_fs) = targets.fs_auto {
+        match fs_at {
+            Some(i) => app.cfg.fs_apps[i].auto = auto_fs,
+            None => app.cfg.fs_apps.push(FsApp { exe: exe.to_string(), path: path.to_string(), auto: auto_fs, kind: 0 }),
+        }
+    } else if existing_snap.is_some() {
+        if fs_snap.existed {
+            if let Some(i) = fs_at {
+                app.cfg.fs_apps[i].auto = fs_snap.auto;
+                app.cfg.fs_apps[i].kind = fs_snap.kind;
+            }
+        } else {
+            app.cfg.fs_apps.retain(|a| !a.exe.eq_ignore_ascii_case(exe));
+        }
+    }
+
+    app.cfg.save();
+    s.eng_cache = None;
+    s.list_cache = None;
+    bump_list_gen();
+    let name = match kind {
+        engine_opt::AutoProfileKind::Competitive => "Competitivo · Menor Latência",
+        engine_opt::AutoProfileKind::Campaign => "Campanha · Fluidez Constante",
+        engine_opt::AutoProfileKind::Portable => "Portátil · Silencioso",
+    };
+    app.toast.info(&crate::i18n::tr("Perfil aplicado: {} (reversível em 1 clique).").replace("{}", &crate::i18n::tr(name)));
+}
+
+fn undo_auto_profile(app: &mut App, s: &mut St, exe: &str, path: &str, eng_kind: gm::EngineKind) {
+    let Some(snap) = engine_opt::take_auto_profile_snapshot(exe) else { return };
+    crate::meter::set_fractional_milli(exe, snap.meter.fractional_milli);
+    crate::meter::set_bg_eco_fps(exe, snap.meter.bg_eco_fps);
+    if snap.meter.existed {
+        if let Some(g) = app.cfg.meter_games.iter_mut().find(|g| g.exe.eq_ignore_ascii_case(exe)) {
+            g.limit_mode = snap.meter.limit_mode;
+            g.limit_fps = snap.meter.limit_fps;
+            g.limit_real = snap.meter.limit_real;
+            g.inject = snap.meter.inject;
+            g.pace_mode = snap.meter.pace_mode;
+            g.swap_upgrade = snap.meter.swap_upgrade;
+            g.power = snap.meter.power.clone();
+            let g_cl = g.clone();
+            let _ = crate::meter::write_limit(&g_cl);
+        }
+    } else {
+        if let Some(mut g) = app.cfg.meter_games.iter().find(|g| g.exe.eq_ignore_ascii_case(exe)).cloned() {
+            g.limit_mode = 0;
+            g.limit_fps = 0;
+            g.swap_upgrade = false;
+            let _ = crate::meter::write_limit(&g);
+        }
+        app.cfg.meter_games.retain(|g| !g.exe.eq_ignore_ascii_case(exe));
+        app.apply_pads();
+    }
+    if snap.fs.existed {
+        if let Some(f) = app.cfg.fs_apps.iter_mut().find(|f| f.exe.eq_ignore_ascii_case(exe)) {
+            f.auto = snap.fs.auto;
+            f.kind = snap.fs.kind;
+        }
+    } else {
+        app.cfg.fs_apps.retain(|f| !f.exe.eq_ignore_ascii_case(exe));
+    }
+    if snap.engine_touched {
+        let cur = engine_opt::get(exe);
+        let prev_empty = !snap.prev_ue.is_active() && !snap.prev_unity.is_active() && snap.prev_launch_arg.is_empty();
+        if prev_empty && cur.dxvk.is_none() {
+            let _ = engine_opt::undo_game(exe);
+        } else if !path.is_empty() {
+            let exe_p = Path::new(path);
+            if eng_kind.is_unreal() {
+                let _ = engine_opt::apply_ue_opts(exe, exe_p, snap.prev_ue, app.snap.gpu.total);
+            } else if eng_kind.is_unity() {
+                let _ = engine_opt::apply_unity_opts(exe, exe_p, snap.prev_unity);
+            }
+            let _ = engine_opt::set_launch_arg(exe, &snap.prev_launch_arg);
+        }
+    }
+    app.cfg.save();
+    s.eng_cache = None;
+    s.list_cache = None;
+    bump_list_gen();
+    app.toast.info("Perfil automático desfeito.");
+}
+
+fn format_session_dur(secs: u32) -> String {
+    if secs >= 3600 {
+        format!("{} h {} min", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{} min", secs / 60)
+    } else if secs > 0 {
+        format!("{secs} s")
+    } else {
+        String::new()
+    }
+}
+
+fn session_history_card(ui: &mut Ui, r: Rect, sessions: &[engine_opt::SessionMetric]) {
+    ui.card(r);
+    let trend = engine_opt::session_trend(sessions);
+    let (trend_lbl, trend_col) = match trend {
+        engine_opt::SessionTrend::Improved => ("Melhorou", OK),
+        engine_opt::SessionTrend::Stable => ("Estável", ACCENT),
+        engine_opt::SessionTrend::Attention => ("Atenção", WARN),
+        engine_opt::SessionTrend::Single => ("1 sessão", MUTED),
+    };
+    let tw = (measure(trend_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+    ui.title(rect(r.x + 16.0, r.y + 12.0, (r.w - 38.0 - tw).max(120.0), 22.0), "Histórico de sessões");
+    ui.badge(r.right() - 16.0 - tw, r.y + 13.0, 22.0, trend_lbl, trend_col);
+
+    for (idx, m) in sessions.iter().take(3).enumerate() {
+        let ry = r.y + 46.0 + idx as f32 * 38.0;
+        let rr = rect(r.x + 14.0, ry, r.w - 28.0, 32.0);
+        ui.c.round(rr, 8.0, BG);
+        ui.c.round_line(rr, 8.0, LINE, 1.0);
+        let slot_base = match idx {
+            0 => crate::i18n::tr("Última").into_owned(),
+            1 => crate::i18n::tr("Anterior").into_owned(),
+            _ => format!("#{}", idx + 1),
+        };
+        let dur = format_session_dur(m.duration_s);
+        let slot = if dur.is_empty() { slot_base } else { format!("{slot_base} · {dur}") };
+        let slot_w = (measure_raw(&slot, 12.0, Weight::Semibold) + 8.0).min(136.0);
+        ui.c.text_fit_raw(rect(rr.x + 10.0, rr.y, slot_w, rr.h), &slot, 12.0, TEXT2, Align::Left, Weight::Semibold);
+
+        let right_badge: Option<(String, Color)> = if !m.dominant_cause.is_empty() {
+            Some((crate::i18n::tr(&m.dominant_cause).into_owned(), WARN))
+        } else if m.stutter_pct < 0.5 {
+            Some((crate::i18n::tr("Sem gargalo").into_owned(), OK))
+        } else {
+            None
+        };
+        let badge_w = if let Some((b_txt, b_col)) = right_badge {
+            let bw = (measure_raw(&b_txt, 11.5, Weight::Semibold) + 18.0).clamp(40.0, rr.w * 0.34);
+            let br = rect(rr.right() - 8.0 - bw, rr.y + 6.0, bw, 20.0);
+            ui.c.round(br, 10.0, b_col.alpha(0.16));
+            ui.c.round_line(br, 10.0, b_col.alpha(0.42), 1.0);
+            ui.c.text_fit_raw(rect(br.x + 6.0, br.y, br.w - 12.0, br.h), &b_txt, 11.5, b_col, Align::Center, Weight::Semibold);
+            bw + 16.0
+        } else {
+            8.0
+        };
+        let mx = rr.x + 10.0 + slot_w + 10.0;
+        let mw = (rr.right() - badge_w - mx - 6.0).max(80.0);
+        let metrics = format!(
+            "FPS {:.0} · 1% low {:.0} · 0,1% low {:.0} · {} {:.1}%",
+            m.fps_avg,
+            m.low1,
+            m.low01,
+            crate::i18n::tr("Engasgos"),
+            m.stutter_pct
+        );
+        ui.c.text_fit_raw(rect(mx, rr.y, mw, rr.h), &metrics, 12.0, TEXT, Align::Left, Weight::Regular);
+    }
+}
+
 /// Seção Engine (Fase 4 — Unreal 4/5 e Unity, 100% opt-in e reversível pelo diário) em largura total com 2 sub-colunas.
-fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind: gm::EngineKind, protected: bool, s: &mut St) {
+fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind: gm::EngineKind, protected: bool, prisma_limit_fps: u32, s: &mut St) {
     match engine_opt::dxvk_dl_state() {
         engine_opt::DxvkDlState::Done(ver) => {
             engine_opt::clear_dxvk_dl_notice();
@@ -1413,7 +1977,7 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
     }
     let cur = engine_opt::get(exe);
     let adjusted = cur.is_adjusted();
-    let view = engine_view(exe, path, kind, s);
+    let view = engine_view(exe, path, kind, prisma_limit_fps, s);
     let opts = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let title = format!("Engine · {}", kind.short_name());
     if adjusted {
@@ -1611,9 +2175,12 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
         ry += 40.0;
     }
 
-    // Banner tonal de diagnóstico: placebos, Antes -> Depois ou estado do diário.
+    // Banner tonal de diagnóstico: placebos, Antes -> Depois ou estado do diário (+ conflito de FPS no GameUserSettings.ini).
     let bw_in = right_box.w - 24.0;
-    let rem_h = (right_box.bottom() - 10.0 - ry).max(40.0);
+    let conflict_msg = view.ue_fps_conflict.map(|(g_cap, p_cap)| ue_fps_conflict_msg(g_cap, p_cap));
+    let conflict_reserve = conflict_msg.as_ref().map_or(0.0, |m| Ui::banner_h(bw_in, "", m) + 8.0);
+    let rem_h = (right_box.bottom() - 10.0 - ry - conflict_reserve).max(40.0);
+    let used_h;
     if kind.is_unreal() && view.placebos > 0 {
         let lbl = if view.placebo_keys.is_empty() {
             crate::i18n::tr("Placebos no Engine.ini: {}").replace("{}", &view.placebos.to_string())
@@ -1626,14 +2193,17 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
             match engine_opt::clean_ue_placebos(exe, exe_p, vram) {
                 Ok(n) => {
                     s.eng_cache = None;
+                    bump_list_gen();
                     app.toast.info(&crate::i18n::tr("Placebos removidos: {}").replace("{}", &n.to_string()));
                 }
                 Err(e) => app.toast.info(&e),
             }
         }
+        used_h = bh + 38.0;
     } else if let Some((delta, improved)) = &view.before_after {
         let bh = Ui::banner_h(bw_in, "", delta).min(rem_h);
         ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", delta, if *improved { OK } else { WARN });
+        used_h = bh;
     } else if !view.ini_exists {
         let miss = if kind.is_unreal() {
             "Abra o jogo uma vez para gerar o Engine.ini."
@@ -1642,14 +2212,22 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
         };
         let bh = Ui::banner_h(bw_in, "", miss).min(rem_h);
         ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", miss, MUTED);
+        used_h = bh;
     } else if view.has_baseline {
         let msg = "Referência salva. Jogue e grave um registro no Medidor.";
         let bh = Ui::banner_h(bw_in, "", msg).min(rem_h);
         ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", msg, ACCENT);
+        used_h = bh;
     } else {
         let msg = "Mudanças gravadas no diário (reversível).";
         let bh = Ui::banner_h(bw_in, "", msg).min(rem_h);
         ui.banner(rect(right_box.x + 12.0, ry, bw_in, bh), "", msg, MUTED);
+        used_h = bh;
+    }
+    if let Some(msg) = &conflict_msg {
+        let cy = ry + used_h + 8.0;
+        let ch = Ui::banner_h(bw_in, "", msg).min((right_box.bottom() - 8.0 - cy).max(32.0));
+        ui.banner(rect(right_box.x + 12.0, cy, bw_in, ch), "", msg, WARN);
     }
 
     // Rodapé: Copiar opção Steam + Voltar ao padrão (reversível pelo diário).
@@ -1670,10 +2248,12 @@ fn engine_card(ui: &mut Ui, app: &mut App, r: Rect, exe: &str, path: &str, kind:
         match engine_opt::undo_game(exe) {
             Ok(()) => {
                 s.eng_cache = None;
+                bump_list_gen();
                 app.toast.info("Ajustes de engine desfeitos.");
             }
             Err(e) => {
                 s.eng_cache = None;
+                bump_list_gen();
                 app.toast.info(&e);
             }
         }
@@ -1732,7 +2312,7 @@ fn copy_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
     let mut rows = gm::rows(&app.cfg, &gm::extra(), mask(app));
     let mut needle = Vec::new();
     crate::sys::index::fold(&q, &mut needle);
-    rows.retain(|g| g.funcs != 0 && !g.exe.eq_ignore_ascii_case(&exe) && gm::matches(g, &needle));
+    rows.retain(|g| (g.funcs != 0 || engine_opt::is_adjusted_fast(&g.exe)) && !g.exe.eq_ignore_ascii_case(&exe) && gm::matches(g, &needle));
     gm::sort(&mut rows, 0);
     const H: f32 = 50.0;
     let list = rect(ix - 4.0, r.y + 114.0, iw + 8.0, r.h - 114.0 - 64.0);
@@ -1844,6 +2424,7 @@ fn scan_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
             put += gm::add(&mut app.cfg.games, &c.path.display().to_string(), &f.name) as usize;
         }
         app.cfg.save();
+        bump_list_gen();
         if put < n {
             app.toast.info("Alguns já estavam na lista.");
         }

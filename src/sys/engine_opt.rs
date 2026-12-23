@@ -7,7 +7,8 @@
 //!   confere arquitetura PE 64/32-bit, nunca sobrescreve DLL de terceiros, remoção por SHA-256).
 //! - Diário reversível em `<data_dir>\engine_opt.json` + comparativo `Antes → Depois` via `gamelog`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -73,10 +74,12 @@ const UNITY_MANAGED_KEYS: [&str; 5] = [
 ];
 
 /// CVars/flags comprovadamente placebo ou prejudiciais em builds Shipping da Unreal.
-const UE_PLACEBOS: [(&str, &str); 6] = [
+const UE_PLACEBOS: [(&str, &str); 8] = [
     ("r.CreateShadersOnLoad", "Placebo em Shipping: consome RAM sem evitar PSO stutter"),
     ("r.OneFrameThreadLag", "Desligar (0) aumenta engasgos de CPU em UE4/5"),
     ("r.GTSyncType", "Forçar sincronia de GameThread piora estabilidade do frame time"),
+    ("r.FinishCurrentFrame", "Forçar r.FinishCurrentFrame!=0 destrói paralelismo CPU/GPU e derruba FPS"),
+    ("r.Streaming.FullyLoadUsedTextures", "Forçar carga total de texturas (=1) causa estouro de VRAM e engasgos"),
     ("-NoVerifyGC", "Risco de corrupção e queda no coletor de lixo"),
     ("-USEALLAVAILABLECORES", "Placebo em builds Shipping (ignorado pela engine)"),
     ("-malloc=system", "Placebo em builds modernos da Unreal"),
@@ -166,7 +169,7 @@ pub struct DxvkInstall {
     pub files: Vec<ManagedFile>,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionMetric {
     pub ts_unix: u64,
     pub fps_avg: f32,
@@ -174,6 +177,107 @@ pub struct SessionMetric {
     pub low01: f32,
     pub stutter_pct: f32,
     pub spikes: u32,
+    #[serde(default)]
+    pub dominant_cause: String,
+    #[serde(default)]
+    pub duration_s: u32,
+}
+
+/// Fotografia reversível dos ajustes do Medidor antes de um perfil automático 1-clique.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeterSnap {
+    #[serde(default)]
+    pub existed: bool,
+    #[serde(default)]
+    pub limit_mode: u8,
+    #[serde(default)]
+    pub limit_fps: u32,
+    #[serde(default)]
+    pub limit_real: bool,
+    #[serde(default)]
+    pub inject: bool,
+    #[serde(default)]
+    pub pace_mode: u8,
+    #[serde(default)]
+    pub swap_upgrade: bool,
+    #[serde(default)]
+    pub power: String,
+    #[serde(default)]
+    pub fractional_milli: Option<u32>,
+    #[serde(default)]
+    pub bg_eco_fps: u32,
+}
+
+/// Fotografia reversível do Fullscreenizer antes de um perfil automático 1-clique.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSnap {
+    #[serde(default)]
+    pub existed: bool,
+    #[serde(default)]
+    pub auto: bool,
+    #[serde(default)]
+    pub kind: usize,
+}
+
+/// Fotografia completa pré-perfil para restaurar tudo em 1 clique (`Desfazer perfil`).
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoProfileSnapshot {
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub meter: MeterSnap,
+    #[serde(default)]
+    pub fs: FsSnap,
+    #[serde(default)]
+    pub prev_launch_arg: String,
+    #[serde(default)]
+    pub prev_ue: UeOpts,
+    #[serde(default)]
+    pub prev_unity: UnityOpts,
+    #[serde(default)]
+    pub engine_touched: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoProfileKind {
+    Competitive,
+    Campaign,
+    Portable,
+}
+
+impl AutoProfileKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Competitive => "competitive",
+            Self::Campaign => "campaign",
+            Self::Portable => "portable",
+        }
+    }
+}
+
+/// Alvos calculados por um perfil automático 1-clique (respeitando `protected` / anti-cheat).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct AutoProfileTargets {
+    pub limit_mode: u8,
+    pub limit_fps: u32,
+    pub fractional_milli: Option<u32>,
+    pub pace_mode: Option<u8>,
+    pub swap_upgrade: Option<bool>,
+    pub bg_eco_fps: Option<u32>,
+    pub fs_auto: Option<bool>,
+    pub power_mode: u8, // 0 = não muda, 1 = plan_game, 2 = plan_rest
+    pub ue_allow_tearing: bool,
+    pub ue_pool_auto: bool,
+    pub unity_gfx_jobs: u8,
+    pub unity_gc_slice_ms: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionTrend {
+    Single,
+    Improved,
+    Stable,
+    Attention,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -190,6 +294,8 @@ pub struct GameOpt {
     pub dxvk: Option<DxvkInstall>,
     #[serde(default)]
     pub baseline: Option<SessionMetric>,
+    #[serde(default)]
+    pub auto_profile: Option<AutoProfileSnapshot>,
 }
 
 impl GameOpt {
@@ -265,11 +371,172 @@ pub fn get(exe: &str) -> GameOpt {
     with_store(|st| st.games.get(&k).cloned().unwrap_or_default())
 }
 
+fn is_adjusted_in(st: &Store, exe: &str) -> bool {
+    let k = key_of(exe);
+    st.games.get(&k).is_some_and(GameOpt::is_adjusted)
+}
+
+/// Verifica se o jogo tem ajuste de Engine ativo sem clonar `GameOpt` nem `FileBackup::original`.
+pub fn is_adjusted_fast(exe: &str) -> bool {
+    with_store(|st| is_adjusted_in(st, exe))
+}
+
+/// Conjunto de executáveis (em minúsculas) com ajustes de Engine ativos, numa única trava do diário.
+pub fn adjusted_exes() -> HashSet<String> {
+    with_store(|st| {
+        st.games
+            .iter()
+            .filter_map(|(k, v)| v.is_adjusted().then(|| k.clone()))
+            .collect()
+    })
+}
+
 pub fn clear_game(exe: &str) {
     let k = key_of(exe);
     mutate_store(|st| {
         st.games.remove(&k);
     });
+}
+
+/// Confere se `arg` pertence à família de engine de destino (evita copiar `-dx12` para Unity ou `-force-*` para Unreal).
+pub fn is_launch_arg_for_engine(arg: &str, kind: crate::games::EngineKind) -> bool {
+    if arg.is_empty() {
+        return true;
+    }
+    if UE_LAUNCH_OPTS.iter().any(|(a, _)| !a.is_empty() && a.eq_ignore_ascii_case(arg)) {
+        return kind.is_unreal();
+    }
+    if UNITY_LAUNCH_OPTS.iter().any(|(a, _)| !a.is_empty() && a.eq_ignore_ascii_case(arg)) {
+        return kind.is_unity();
+    }
+    false
+}
+
+/// Copia apenas o `launch_arg` compatível de `from_exe` para `to_exe` (nunca copia DXVK nem backups de outro jogo).
+pub fn copy_launch_arg_safe(from_exe: &str, to_exe: &str, to_engine: crate::games::EngineKind) -> bool {
+    let from_k = key_of(from_exe);
+    let to_k = key_of(to_exe);
+    if from_k.is_empty() || to_k.is_empty() || from_k == to_k {
+        return false;
+    }
+    let arg = with_store(|st| st.games.get(&from_k).map(|g| g.launch_arg.clone()).unwrap_or_default());
+    if arg.is_empty() || !is_allowed_launch_arg(&arg) || !is_launch_arg_for_engine(&arg, to_engine) {
+        return false;
+    }
+    let snap = latest_metric(to_exe);
+    mutate_store(|st| {
+        let entry = st.games.entry(to_k).or_default();
+        if entry.baseline.is_none() {
+            entry.baseline = snap;
+        }
+        entry.launch_arg = arg;
+    });
+    true
+}
+
+pub fn auto_profile_snapshot(exe: &str) -> Option<AutoProfileSnapshot> {
+    let k = key_of(exe);
+    with_store(|st| st.games.get(&k).and_then(|g| g.auto_profile.clone()))
+}
+
+/// Salva o snapshot pré-perfil. Se já existir um snapshot ativo (troca direta de um perfil para outro),
+/// preserva o estado original anterior do usuário e atualiza apenas o `profile_id` e `engine_touched`.
+pub fn save_auto_profile_snapshot(exe: &str, snap: AutoProfileSnapshot) {
+    let k = key_of(exe);
+    mutate_store(|st| {
+        let entry = st.games.entry(k).or_default();
+        match entry.auto_profile.as_mut() {
+            Some(existing) => {
+                existing.profile_id = snap.profile_id;
+                existing.engine_touched |= snap.engine_touched;
+            }
+            None => {
+                entry.auto_profile = Some(snap);
+            }
+        }
+    });
+}
+
+pub fn take_auto_profile_snapshot(exe: &str) -> Option<AutoProfileSnapshot> {
+    let k = key_of(exe);
+    mutate_store(|st| {
+        let snap = st.games.get_mut(&k).and_then(|g| g.auto_profile.take());
+        if st.games.get(&k).is_some_and(|g| !g.is_adjusted() && g.baseline.is_none() && g.auto_profile.is_none()) {
+            st.games.remove(&k);
+        }
+        snap
+    })
+}
+
+/// Calcula os alvos de um perfil automático 1-clique, garantindo estritamente zero injeção/swap_upgrade/DXVK quando `protected == true`.
+pub fn compute_auto_profile_targets(
+    kind: AutoProfileKind,
+    refresh_hz: f32,
+    engine: crate::games::EngineKind,
+    protected: bool,
+) -> AutoProfileTargets {
+    let hz = if refresh_hz > 1.0 && refresh_hz.is_finite() { refresh_hz } else { 60.0 };
+    match kind {
+        AutoProfileKind::Competitive => {
+            let milli = crate::meter::vrr_ideal_milli(hz);
+            let fps = if milli > 0 { (milli + 500) / 1000 } else { crate::meter::first_limit(hz) };
+            AutoProfileTargets {
+                limit_mode: 2,
+                limit_fps: fps.max(20),
+                fractional_milli: (milli > 0).then_some(milli),
+                pace_mode: if protected { None } else { Some(crate::sys::inject::PACE_REFLEX as u8) },
+                swap_upgrade: Some(!protected),
+                bg_eco_fps: None,
+                fs_auto: None,
+                power_mode: 1,
+                ue_allow_tearing: !protected && engine.is_unreal(),
+                ue_pool_auto: false,
+                unity_gfx_jobs: if !protected && engine.is_unity() { 1 } else { 0 },
+                unity_gc_slice_ms: 0,
+            }
+        }
+        AutoProfileKind::Campaign => {
+            let (fps, milli) = if hz >= 110.0 {
+                let m = crate::meter::subharmonic_milli(hz, 2);
+                ((m + 500) / 1000, Some(m))
+            } else if engine.is_unity() {
+                (unity_50hz_cap(hz), None)
+            } else {
+                (60, None)
+            };
+            AutoProfileTargets {
+                limit_mode: 2,
+                limit_fps: fps.max(20),
+                fractional_milli: milli,
+                pace_mode: None,
+                swap_upgrade: protected.then_some(false),
+                bg_eco_fps: None,
+                fs_auto: Some(true),
+                power_mode: 0,
+                ue_allow_tearing: false,
+                ue_pool_auto: engine.is_unreal(),
+                unity_gfx_jobs: 0,
+                unity_gc_slice_ms: if engine.is_unity() { 3 } else { 0 },
+            }
+        }
+        AutoProfileKind::Portable => {
+            let fps = ((hz / 2.0).round() as u32).clamp(40, 60);
+            AutoProfileTargets {
+                limit_mode: 2,
+                limit_fps: fps,
+                fractional_milli: None,
+                pace_mode: None,
+                swap_upgrade: protected.then_some(false),
+                bg_eco_fps: Some(15),
+                fs_auto: None,
+                power_mode: 2,
+                ue_allow_tearing: false,
+                ue_pool_auto: false,
+                unity_gfx_jobs: 0,
+                unity_gc_slice_ms: 0,
+            }
+        }
+    }
 }
 
 /// Confere se um argumento de inicialização está na allowlist fechada (nunca aceita texto arbitrário).
@@ -431,6 +698,27 @@ pub fn find_ue_engine_ini_in(exe_path: &Path, local_appdata: Option<&Path>) -> O
     None
 }
 
+fn is_ue_placebo_line(line: &str, key: &str) -> bool {
+    if key.starts_with('-') {
+        return line.to_ascii_lowercase().contains(&key.to_ascii_lowercase());
+    }
+    let Some((k, v)) = line.split_once('=') else { return false };
+    if !k.trim().eq_ignore_ascii_case(key) {
+        return false;
+    }
+    let val = v.split([';', '#']).next().unwrap_or("").trim();
+    let is_zero = val == "0" || val.eq_ignore_ascii_case("false") || val.parse::<f32>().ok() == Some(0.0);
+    if key.eq_ignore_ascii_case("r.OneFrameThreadLag") {
+        is_zero
+    } else if key.eq_ignore_ascii_case("r.FinishCurrentFrame") {
+        !val.is_empty() && !is_zero
+    } else if key.eq_ignore_ascii_case("r.Streaming.FullyLoadUsedTextures") {
+        val == "1" || val.eq_ignore_ascii_case("true") || val.parse::<f32>().ok().is_some_and(|n| n > 0.0)
+    } else {
+        true
+    }
+}
+
 /// Detecta CVars placebo ou perigosas já presentes no `Engine.ini`.
 pub fn scan_ue_placebos(text: &str) -> Vec<PlaceboHit> {
     let mut hits = Vec::new();
@@ -440,20 +728,7 @@ pub fn scan_ue_placebos(text: &str) -> Vec<PlaceboHit> {
             continue;
         }
         for &(key, reason) in &UE_PLACEBOS {
-            let matched = if key.starts_with('-') {
-                line.to_ascii_lowercase().contains(&key.to_ascii_lowercase())
-            } else if let Some((k, v)) = line.split_once('=') {
-                if !k.trim().eq_ignore_ascii_case(key) {
-                    false
-                } else if key.eq_ignore_ascii_case("r.OneFrameThreadLag") {
-                    v.trim() == "0"
-                } else {
-                    true
-                }
-            } else {
-                false
-            };
-            if matched && !hits.iter().any(|h: &PlaceboHit| h.key == key) {
+            if is_ue_placebo_line(line, key) && !hits.iter().any(|h: &PlaceboHit| h.key == key) {
                 hits.push(PlaceboHit { key, reason });
             }
         }
@@ -473,15 +748,7 @@ pub fn strip_ue_placebos(text: &str) -> (String, usize) {
             && !line.starts_with(';')
             && !line.starts_with('#')
             && !line.starts_with('[')
-            && UE_PLACEBOS.iter().any(|&(key, _)| {
-                if key.starts_with('-') {
-                    line.to_ascii_lowercase().contains(&key.to_ascii_lowercase())
-                } else if let Some((k, v)) = line.split_once('=') {
-                    k.trim().eq_ignore_ascii_case(key) && (!key.eq_ignore_ascii_case("r.OneFrameThreadLag") || v.trim() == "0")
-                } else {
-                    false
-                }
-            });
+            && UE_PLACEBOS.iter().any(|&(key, _)| is_ue_placebo_line(line, key));
         if is_bad {
             removed += 1;
         } else {
@@ -493,6 +760,42 @@ pub fn strip_ue_placebos(text: &str) -> (String, usize) {
         joined.push_str(nl);
     }
     (joined, removed)
+}
+
+/// Extrai `FrameRateLimit=<valor>` (> 0) de um `GameUserSettings.ini` da Unreal.
+pub fn parse_ue_fps_cap(text: &str) -> Option<u32> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case("FrameRateLimit") {
+            if let Ok(fps) = v.trim().parse::<f32>() {
+                if fps.is_finite() && fps > 0.5 {
+                    return Some(fps.round() as u32);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detecta conflito somente-leitura entre `FrameRateLimit` do `GameUserSettings.ini` e o limitador do Prisma.
+pub fn detect_ue_fps_cap_conflict(exe_path: &Path, prisma_limit_fps: u32) -> Option<u32> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    detect_ue_fps_cap_conflict_in(exe_path, local.as_deref(), prisma_limit_fps)
+}
+
+pub fn detect_ue_fps_cap_conflict_in(exe_path: &Path, local_appdata: Option<&Path>, prisma_limit_fps: u32) -> Option<u32> {
+    if prisma_limit_fps == 0 {
+        return None;
+    }
+    let ini = find_ue_engine_ini_in(exe_path, local_appdata)?;
+    let gus = ini.with_file_name("GameUserSettings.ini");
+    let raw = std::fs::read_to_string(&gus).ok()?;
+    let game_cap = parse_ue_fps_cap(&raw)?;
+    (game_cap <= prisma_limit_fps.saturating_add(5)).then_some(game_cap)
 }
 
 /// Aplica apenas as CVars da allowlist na seção `[SystemSettings]`, preservando o resto do arquivo.
@@ -799,10 +1102,41 @@ fn restore_file_backup(b: &FileBackup) -> Result<(), String> {
 
 // ---------- DXVK / DXVK-GPLAsync gerenciado (offline, anti-cheat bloqueado) ----------
 
-/// Lê cabeçalho PE para saber se o executável/DLL é x64 (`Some(true)`) ou x86 (`Some(false)`).
+/// Lê apenas o cabeçalho PE (buffer de 4 KB na pilha, com seek só se `e_lfanew` passar de 4090)
+/// para saber se o executável/DLL é x64 (`Some(true)`) ou x86 (`Some(false)`).
 pub fn pe_is_64bit(path: &Path) -> Option<bool> {
-    let data = std::fs::read(path).ok()?;
-    pe_is_64bit_bytes(&data)
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if n < 0x40 || &buf[0..2] != b"MZ" {
+        return None;
+    }
+    let off = u32::from_le_bytes(buf[0x3C..0x40].try_into().ok()?) as usize;
+    let pe_hdr = if off.checked_add(6).is_some_and(|end| end <= n) {
+        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5]]
+    } else {
+        f.seek(SeekFrom::Start(off as u64)).ok()?;
+        let mut pe = [0u8; 6];
+        f.read_exact(&mut pe).ok()?;
+        pe
+    };
+    if &pe_hdr[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let machine = u16::from_le_bytes([pe_hdr[4], pe_hdr[5]]);
+    match machine {
+        0x8664 => Some(true),
+        0x014C => Some(false),
+        _ => None,
+    }
 }
 
 pub fn pe_is_64bit_bytes(data: &[u8]) -> Option<bool> {
@@ -810,7 +1144,8 @@ pub fn pe_is_64bit_bytes(data: &[u8]) -> Option<bool> {
         return None;
     }
     let off = u32::from_le_bytes(data[0x3C..0x40].try_into().ok()?) as usize;
-    if off + 6 > data.len() || &data[off..off + 4] != b"PE\0\0" {
+    let end = off.checked_add(6)?;
+    if end > data.len() || &data[off..off + 4] != b"PE\0\0" {
         return None;
     }
     let machine = u16::from_le_bytes(data[off + 4..off + 6].try_into().ok()?);
@@ -1161,13 +1496,29 @@ fn undo_game_with(store: &mut Store, exe: &str) -> Result<(), String> {
         }
     }
     if first_err.is_none() {
-        store.games.remove(&k);
+        if let Some(entry) = store.games.get_mut(&k) {
+            if let Some(ap) = entry.auto_profile.as_mut() {
+                // Preserva o snapshot do perfil automático (Medidor/Energia/Fullscreenizer ainda precisam do Desfazer).
+                ap.engine_touched = false;
+                entry.launch_arg.clear();
+                entry.ue = UeOpts::default();
+                entry.unity = UnityOpts::default();
+                entry.file_backup = None;
+                entry.dxvk = None;
+                entry.baseline = None;
+            } else {
+                store.games.remove(&k);
+            }
+        }
     } else if let Some(entry) = store.games.get_mut(&k) {
         entry.launch_arg.clear();
         if file_restored {
             entry.ue = UeOpts::default();
             entry.unity = UnityOpts::default();
             entry.file_backup = None;
+            if let Some(ap) = entry.auto_profile.as_mut() {
+                ap.engine_touched = false;
+            }
         }
         if dxvk_cleared {
             entry.dxvk = None;
@@ -1201,6 +1552,7 @@ pub fn parse_resumo_metrics(text: &str, ts_unix: u64) -> Option<SessionMetric> {
     let low1_keys: Vec<String> = every("1% low").map(str::to_string).collect();
     let low01_keys: Vec<String> = every("0,1% low").map(str::to_string).collect();
     let spike_keys: Vec<String> = every("Engasgos").map(str::to_string).collect();
+    let dur_keys: Vec<String> = every("Duração").map(str::to_string).collect();
     let mut m = SessionMetric { ts_unix, ..Default::default() };
     let mut got_fps = false;
     for raw in text.lines() {
@@ -1227,6 +1579,10 @@ pub fn parse_resumo_metrics(text: &str, ts_unix: u64) -> Option<SessionMetric> {
             if let Some(p) = v.split('(').nth(1).and_then(|r| r.split('%').next()).and_then(parse_f32_prefix) {
                 m.stutter_pct = p;
             }
+        } else if dur_keys.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+            if let Some(n) = v.split_whitespace().next().and_then(|t| t.parse::<u32>().ok()) {
+                m.duration_s = n;
+            }
         }
     }
     got_fps.then_some(m)
@@ -1234,6 +1590,11 @@ pub fn parse_resumo_metrics(text: &str, ts_unix: u64) -> Option<SessionMetric> {
 
 pub fn latest_metric(exe: &str) -> Option<SessionMetric> {
     latest_metric_in(&crate::sys::gamelog::root(), exe)
+}
+
+/// Lê até as últimas `max` sessões gravadas do jogo, da mais recente para a mais antiga.
+pub fn recent_metrics(exe: &str, max: usize) -> Vec<SessionMetric> {
+    recent_metrics_in(&crate::sys::gamelog::root(), exe, max)
 }
 
 /// Confere prefixo de carimbo `YYYY-MM-DD ` (ou `YYYY-MM-DD_`), impedindo `doom.exe` de casar com `doom eternal 2026-...`.
@@ -1248,14 +1609,17 @@ fn is_log_stamp(s: &str) -> bool {
         && (b.len() == 10 || b[10] == b' ' || b[10] == b'_')
 }
 
-pub fn latest_metric_in(root: &Path, exe: &str) -> Option<SessionMetric> {
+pub fn recent_metrics_in(root: &Path, exe: &str, max: usize) -> Vec<SessionMetric> {
+    if max == 0 {
+        return Vec::new();
+    }
     let stem = crate::sys::gamelog::exe_stem(exe).to_ascii_lowercase();
     if stem.is_empty() {
-        return None;
+        return Vec::new();
     }
     let prefix = format!("{stem} ");
-    let mut dirs: Vec<(u64, PathBuf)> = std::fs::read_dir(root)
-        .ok()?
+    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut dirs: Vec<(u64, PathBuf)> = rd
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
@@ -1276,6 +1640,7 @@ pub fn latest_metric_in(root: &Path, exe: &str) -> Option<SessionMetric> {
         })
         .collect();
     dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = Vec::with_capacity(max.min(dirs.len()));
     for (ts, dir) in dirs {
         if let Ok(raw) = std::fs::read_to_string(dir.join("metrics.json")) {
             if let Ok(mut m) = serde_json::from_str::<SessionMetric>(&raw) {
@@ -1283,24 +1648,56 @@ pub fn latest_metric_in(root: &Path, exe: &str) -> Option<SessionMetric> {
                     m.ts_unix = ts;
                 }
                 if m.fps_avg > 0.0 {
-                    return Some(m);
+                    out.push(m);
+                    if out.len() >= max {
+                        break;
+                    }
+                    continue;
                 }
             }
         }
         if let Ok(raw) = std::fs::read_to_string(dir.join("resumo.txt")) {
             if let Some(m) = parse_resumo_metrics(&raw, ts) {
-                return Some(m);
+                out.push(m);
+                if out.len() >= max {
+                    break;
+                }
             }
         }
     }
-    None
+    out.sort_by(|a, b| b.ts_unix.cmp(&a.ts_unix));
+    out
+}
+
+pub fn latest_metric_in(root: &Path, exe: &str) -> Option<SessionMetric> {
+    recent_metrics_in(root, exe, 1).into_iter().next()
+}
+
+/// Tendência entre a sessão mais recente (`sessions[0]`) e a anterior (`sessions[1]`).
+pub fn session_trend(sessions: &[SessionMetric]) -> SessionTrend {
+    if sessions.len() < 2 {
+        return SessionTrend::Single;
+    }
+    let newest = &sessions[0];
+    let prev = &sessions[1];
+    let low_delta = newest.low1 - prev.low1;
+    let stutter_drop = prev.stutter_pct - newest.stutter_pct;
+    if low_delta <= -2.0 || stutter_drop <= -0.5 {
+        SessionTrend::Attention
+    } else if low_delta >= 1.5 || stutter_drop >= 0.3 || (newest.spikes < prev.spikes && low_delta >= -0.5) {
+        SessionTrend::Improved
+    } else {
+        SessionTrend::Stable
+    }
 }
 
 /// Devolve `(antes, depois)` quando já existe um registro de sessão posterior à referência salva.
+#[allow(dead_code)]
 pub fn before_after(exe: &str) -> Option<(SessionMetric, SessionMetric)> {
     before_after_in(&crate::sys::gamelog::root(), exe)
 }
 
+#[allow(dead_code)]
 pub fn before_after_in(root: &Path, exe: &str) -> Option<(SessionMetric, SessionMetric)> {
     let base = get(exe).baseline?;
     let after = latest_metric_in(root, exe)?;
@@ -1579,7 +1976,7 @@ mod tests {
         assert_eq!(m1.spikes, 14);
         assert!((m1.stutter_pct - 3.4).abs() < 0.05);
 
-        let m2 = SessionMetric { ts_unix: 200, fps_avg: 82.0, low1: 71.0, low01: 60.0, stutter_pct: 0.4, spikes: 2 };
+        let m2 = SessionMetric { ts_unix: 200, fps_avg: 82.0, low1: 71.0, low01: 60.0, stutter_pct: 0.4, spikes: 2, ..Default::default() };
         std::fs::write(s2.join("metrics.json"), serde_json::to_string(&m2).unwrap()).unwrap();
         let latest = latest_metric_in(&root, "eldenring.exe").unwrap();
         assert_eq!(latest.ts_unix, 200);
@@ -1608,5 +2005,168 @@ mod tests {
         std::fs::write(&ini, "[SystemSettings]\n").unwrap();
         assert_eq!(find_ue_engine_ini_in(&game_exe, Some(&la)), Some(ini));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pe_is_64bit_reads_4kb_stack_and_seeks_large_offset() {
+        let root = temp_dir("pe4k");
+        let small = root.join("small64.exe");
+        std::fs::write(&small, fake_pe(true)).unwrap();
+        assert_eq!(pe_is_64bit(&small), Some(true));
+
+        let small32 = root.join("small32.exe");
+        std::fs::write(&small32, fake_pe(false)).unwrap();
+        assert_eq!(pe_is_64bit(&small32), Some(false));
+
+        // Cabeçalho PE além de 4096 bytes (ex.: stub grande em 0x1800) exige seek seguro.
+        let mut big = vec![0u8; 0x2000];
+        big[0] = b'M';
+        big[1] = b'Z';
+        big[0x3C..0x40].copy_from_slice(&0x1800u32.to_le_bytes());
+        big[0x1800..0x1804].copy_from_slice(b"PE\0\0");
+        big[0x1804..0x1806].copy_from_slice(&0x8664u16.to_le_bytes());
+        let big_p = root.join("big64.exe");
+        std::fs::write(&big_p, &big).unwrap();
+        assert_eq!(pe_is_64bit(&big_p), Some(true));
+
+        let bad = root.join("bad.exe");
+        std::fs::write(&bad, b"MZ\x00\x00").unwrap();
+        assert_eq!(pe_is_64bit(&bad), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_ue_placebos_and_gameusersettings_fps_conflict() {
+        // r.FinishCurrentFrame=0 (ou 0.0 / comentário) e r.Streaming.FullyLoadUsedTextures=0 são seguros.
+        assert!(scan_ue_placebos("[SystemSettings]\nr.FinishCurrentFrame=0.0 ; ok\nr.Streaming.FullyLoadUsedTextures=0 # ok\n").is_empty());
+        let bad = "[SystemSettings]\r\nr.FinishCurrentFrame=1\r\nr.Streaming.FullyLoadUsedTextures=1\r\nr.BloomQuality=3\r\n";
+        let hits = scan_ue_placebos(bad);
+        assert_eq!(hits.len(), 2);
+        let (clean, n) = strip_ue_placebos(bad);
+        assert_eq!(n, 2);
+        assert!(clean.contains("r.BloomQuality=3"));
+        assert!(scan_ue_placebos(&clean).is_empty());
+
+        // Detector de conflito `FrameRateLimit` no GameUserSettings.ini
+        assert_eq!(parse_ue_fps_cap("[/Script/Engine.GameUserSettings]\nFrameRateLimit=0.000000\n"), None);
+        assert_eq!(parse_ue_fps_cap("[/Script/Engine.GameUserSettings]\nFrameRateLimit=60.000000\n"), Some(60));
+
+        let root = temp_dir("gus");
+        let exe = root.join("Proj").join("Binaries").join("Win64").join("Proj-Win64-Shipping.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let cfg_dir = root.join("Proj").join("Saved").join("Config").join("Windows");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("Engine.ini"), "[SystemSettings]\n").unwrap();
+        std::fs::write(cfg_dir.join("GameUserSettings.ini"), "[/Script/Engine.GameUserSettings]\nFrameRateLimit=60.000000\n").unwrap();
+        assert_eq!(detect_ue_fps_cap_conflict_in(&exe, None, 120), Some(60));
+        assert_eq!(detect_ue_fps_cap_conflict_in(&exe, None, 60), Some(60));
+        assert_eq!(detect_ue_fps_cap_conflict_in(&exe, None, 30), None);
+        assert_eq!(detect_ue_fps_cap_conflict_in(&exe, None, 0), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recent_metrics_ordering_backward_compat_and_trend() {
+        let root = temp_dir("recent");
+        // JSON antigo sem `dominant_cause` nem `duration_s` continua desserializando perfeitamente.
+        let legacy_json = r#"{"ts_unix":100,"fps_avg":75.0,"low1":48.0,"low01":32.0,"stutter_pct":2.5,"spikes":9}"#;
+        let legacy: SessionMetric = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.dominant_cause, "");
+        assert_eq!(legacy.duration_s, 0);
+
+        let s1 = root.join("mygame 2026-12-01 10-00-00");
+        let s2 = root.join("mygame 2026-12-02 10-00-00");
+        let s3 = root.join("mygame 2026-12-03 10-00-00");
+        for s in [&s1, &s2, &s3] {
+            std::fs::create_dir_all(s).unwrap();
+        }
+        std::fs::write(s1.join("metrics.json"), legacy_json).unwrap();
+        let m2 = SessionMetric { ts_unix: 200, fps_avg: 80.0, low1: 58.0, low01: 44.0, stutter_pct: 1.2, spikes: 4, dominant_cause: "Shaders / PSO".into(), duration_s: 620 };
+        let m3 = SessionMetric { ts_unix: 300, fps_avg: 84.0, low1: 68.0, low01: 55.0, stutter_pct: 0.3, spikes: 1, dominant_cause: String::new(), duration_s: 900 };
+        std::fs::write(s2.join("metrics.json"), serde_json::to_string(&m2).unwrap()).unwrap();
+        std::fs::write(s3.join("metrics.json"), serde_json::to_string(&m3).unwrap()).unwrap();
+
+        let rec = recent_metrics_in(&root, "mygame.exe", 5);
+        assert_eq!(rec.len(), 3);
+        assert_eq!(rec[0].ts_unix, 300);
+        assert_eq!(rec[1].ts_unix, 200);
+        assert_eq!(rec[1].dominant_cause, "Shaders / PSO");
+        assert_eq!(rec[2].ts_unix, 100);
+        assert_eq!(session_trend(&rec), SessionTrend::Improved);
+        assert_eq!(session_trend(&rec[..1]), SessionTrend::Single);
+        // Regressão forte -> Attention
+        let reg = [
+            SessionMetric { ts_unix: 400, fps_avg: 70.0, low1: 42.0, low01: 30.0, stutter_pct: 3.1, spikes: 12, ..Default::default() },
+            m3,
+        ];
+        assert_eq!(session_trend(&reg), SessionTrend::Attention);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_profile_targets_respect_anticheat_and_launch_arg_engine_compat() {
+        use crate::games::EngineKind;
+        // Competitivo sem anti-cheat vs com anti-cheat
+        let comp_open = compute_auto_profile_targets(AutoProfileKind::Competitive, 144.0, EngineKind::Unreal5, false);
+        assert_eq!(comp_open.limit_mode, 2);
+        assert_eq!(comp_open.swap_upgrade, Some(true));
+        assert!(comp_open.ue_allow_tearing);
+        let comp_ac = compute_auto_profile_targets(AutoProfileKind::Competitive, 144.0, EngineKind::Unreal5, true);
+        assert_eq!(comp_ac.swap_upgrade, Some(false));
+        assert!(!comp_ac.ue_allow_tearing);
+        assert_eq!(comp_ac.pace_mode, None);
+
+        // Campanha 144Hz -> sub-harmônico ÷2; 60Hz Unity -> 50 FPS
+        let camp_hi = compute_auto_profile_targets(AutoProfileKind::Campaign, 144.0, EngineKind::Unreal5, false);
+        assert_eq!(camp_hi.limit_fps, 72);
+        assert_eq!(camp_hi.fs_auto, Some(true));
+        assert!(camp_hi.ue_pool_auto);
+        let camp_u = compute_auto_profile_targets(AutoProfileKind::Campaign, 60.0, EngineKind::UnityIl2Cpp, false);
+        assert_eq!(camp_u.limit_fps, 50);
+        assert_eq!(camp_u.unity_gc_slice_ms, 3);
+
+        // Portátil -> 40..=60 FPS + bg_eco_fps = 15 + plano repouso
+        let port = compute_auto_profile_targets(AutoProfileKind::Portable, 90.0, EngineKind::Unknown, true);
+        assert_eq!(port.limit_fps, 45);
+        assert_eq!(port.bg_eco_fps, Some(15));
+        assert_eq!(port.power_mode, 2);
+        assert_eq!(port.swap_upgrade, Some(false));
+
+        // Compatibilidade de launch_arg por engine
+        assert!(is_launch_arg_for_engine("-dx12", EngineKind::Unreal5));
+        assert!(!is_launch_arg_for_engine("-dx12", EngineKind::UnityIl2Cpp));
+        assert!(is_launch_arg_for_engine("-force-vulkan", EngineKind::UnityMono));
+        assert!(!is_launch_arg_for_engine("-force-vulkan", EngineKind::Unreal4));
+        assert!(!is_launch_arg_for_engine("-dx12", EngineKind::Unknown));
+
+        // Round-trip de AutoProfileSnapshot no JSON do store (compatível com versões anteriores)
+        let mut st = Store::default();
+        st.games.insert(
+            "test.exe".into(),
+            GameOpt {
+                launch_arg: "-dx12".into(),
+                auto_profile: Some(AutoProfileSnapshot {
+                    profile_id: "competitive".into(),
+                    meter: MeterSnap { existed: true, limit_mode: 2, limit_fps: 90, ..Default::default() },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let ser = serde_json::to_string(&st).unwrap();
+        let back: Store = serde_json::from_str(&ser).unwrap();
+        assert_eq!(back.games["test.exe"].auto_profile.as_ref().unwrap().meter.limit_fps, 90);
+        assert!(back.games["test.exe"].is_adjusted());
+
+        // `is_adjusted_in` (mesma lógica sem clone de `is_adjusted_fast`) e `undo_game_with` preservando `auto_profile`
+        assert!(is_adjusted_in(&st, "TEST.EXE"));
+        assert!(!is_adjusted_in(&st, "other.exe"));
+        st.games.get_mut("test.exe").unwrap().auto_profile.as_mut().unwrap().engine_touched = true;
+        assert!(undo_game_with(&mut st, "test.exe").is_ok());
+        assert!(!is_adjusted_in(&st, "test.exe"));
+        let kept = st.games.get("test.exe").and_then(|g| g.auto_profile.as_ref()).expect("auto_profile preservado após undo de engine");
+        assert!(!kept.engine_touched);
+        assert_eq!(kept.meter.limit_fps, 90);
     }
 }

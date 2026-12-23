@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use super::*;
-use crate::sys::power::{self, Mode, Plan, PlanValues};
+use crate::sys::power::{self, Mode, Plan, PlanValues, ThermalState};
 
 fn plan_select(ui: &mut Ui, key: &str, r: Rect, app_plans: &[String], ids: &[String], cur: &mut String) -> bool {
     let mut sel = ids.iter().position(|i| i == cur).unwrap_or(0);
@@ -97,6 +97,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         return plan_edit::draw(ui, app, a);
     }
 
+    // Alimenta o cache lock-free de temperaturas (CPU/GPU) para o Guardião Térmico.
+    power::report_temps(
+        app.snap.cpu_temp,
+        (app.snap.gpu.temp > 0).then_some(app.snap.gpu.temp as f32),
+    );
+    if power::take_plan_dirty() {
+        app.refresh_plans();
+    }
+    let mut ext = power::ext_config();
+    let guard_st = power::guard_status();
+    let has_bat = power::has_battery_cached();
+
     let sub = match app.detector.mode {
         Mode::Rest => "Em repouso".to_string(),
         Mode::Load => format!("Carga alta há {} min", app.detector.since.elapsed().as_secs() / 60),
@@ -117,7 +129,21 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let sw_x = def_x - 12.0 - sw_w;
     let title_w = (sw_x - (a.x + 28.0) - 12.0).max(160.0);
 
-    ui.c.text_fit(rect(a.x + 28.0, 22.0, title_w, 32.0), "Energia", 24.0, TEXT, Align::Left, Weight::Semibold);
+    let hdr_str = crate::i18n::tr("Energia");
+    let hdr_w = measure_raw(&hdr_str, 24.0, Weight::Semibold).min(title_w);
+    ui.c.text_fit_raw(rect(a.x + 28.0, 22.0, hdr_w + 4.0, 32.0), &hdr_str, 24.0, TEXT, Align::Left, Weight::Semibold);
+    if power::is_modern_standby() {
+        let s0_lbl = "Modern Standby S0";
+        let s0_w = (measure(s0_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+        let s0_x = a.x + 28.0 + hdr_w + 12.0;
+        if s0_x + s0_w <= sw_x - 12.0 {
+            let bw = ui.badge(s0_x, 27.0, 22.0, s0_lbl, ACCENT);
+            ui.tip(
+                rect(s0_x, 27.0, bw, 22.0),
+                "Este PC usa Modern Standby (S0): o Windows oculta planos clássicos extras e gerencia estados de repouso dinamicamente. Os planos do Prisma funcionam normalmente a partir do Equilibrado.",
+            );
+        }
+    }
     ui.c.text_fit_raw(rect(a.x + 28.0, 54.0, title_w, 20.0), &crate::i18n::tr(&sub), 13.5, MUTED, Align::Left, Weight::Regular);
 
     let mut auto = app.cfg.power_auto;
@@ -359,11 +385,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     ui.c.pop_clip();
 
-    // Seção inferior responsiva: Tabela de planos + Cartão lateral de regras de carga.
+    // Seção inferior responsiva: Tabela de planos + Proteção térmica/portátil à esquerda, regras de carga à direita.
     let by = tl_y + tl_h + 12.0;
-    let bh = (a.h - by - 16.0).max(200.0);
+    let bh = (a.h - by - 16.0).max(280.0);
     let rules_w = if w < 900.0 { 300.0 } else { 318.0 };
-    let t = rect(x, by, w - rules_w - 14.0, bh);
+    let left_w = w - rules_w - 14.0;
+    let compact_prot = bh < 360.0;
+    let prot_h = if compact_prot { 114.0 } else { 126.0 };
+    let tbl_h = (bh - prot_h - 12.0).max(154.0);
+    let t = rect(x, by, left_w, tbl_h);
     ui.card(t);
 
     let chosen = app.plans.iter().find(|p| p.id == app.pw_sel).map(|p| p.id.clone());
@@ -430,7 +460,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let warn_reserve = if warn { banner_h + 22.0 } else { 10.0 };
 
     const PLAN_ROW: f32 = 38.0;
-    let list = rect(t.x + 8.0, hy + 26.0, t.w - 16.0, (t.bottom() - hy - 26.0 - warn_reserve).max(44.0));
+    let list = rect(t.x + 8.0, hy + 26.0, t.w - 16.0, (t.bottom() - hy - 26.0 - warn_reserve).max(0.0));
     ui.begin_scroll("plans", list, app.plan_values.len() as f32 * PLAN_ROW);
     for (i, v) in app.plan_values.iter().enumerate() {
         let ry = list.y + i as f32 * PLAN_ROW;
@@ -507,6 +537,176 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.banner(rect(t.x + 14.0, t.bottom() - banner_h - 10.0, t.w - 28.0, banner_h), "", warn_msg, WARN);
     }
 
+    // Cartão "Proteção térmica & Modo portátil" abaixo da tabela de planos (cabe limpo de 1100px a 1600px).
+    let pr = rect(x, t.bottom() + 12.0, left_w, prot_h);
+    ui.card(pr);
+    let (pill_txt, pill_col, pill_dot) = if !ext.thermal_guard_on {
+        if let Some(tc) = guard_st.temp_c.or(app.snap.cpu_temp).or_else(|| (app.snap.gpu.temp > 0).then_some(app.snap.gpu.temp as f32)) {
+            (format!("{} · {:.0} °C", crate::i18n::tr("Desligado"), tc), MUTED, false)
+        } else {
+            (crate::i18n::tr("Desligado").into_owned(), MUTED, false)
+        }
+    } else {
+        match guard_st.thermal {
+            ThermalState::Softening => {
+                let txt = match guard_st.temp_c {
+                    Some(tc) => format!("{} · {:.0} °C", crate::i18n::tr("Suavizando boost"), tc),
+                    None => crate::i18n::tr("Suavizando boost").into_owned(),
+                };
+                (txt, WARN, true)
+            }
+            ThermalState::Severe => {
+                let txt = match guard_st.temp_c {
+                    Some(tc) => format!("{} · {:.0} °C", crate::i18n::tr("Boost desligado"), tc),
+                    None => crate::i18n::tr("Boost desligado").into_owned(),
+                };
+                (txt, REC, true)
+            }
+            ThermalState::NoSensor => (crate::i18n::tr("Sem sensor PawnIO").into_owned(), WARN, false),
+            ThermalState::Normal | ThermalState::Off => {
+                let live_t = guard_st
+                    .temp_c
+                    .or(app.snap.cpu_temp)
+                    .or_else(|| (app.snap.gpu.temp > 0).then_some(app.snap.gpu.temp as f32));
+                if let Some(tc) = live_t {
+                    (format!("{} · {:.0} °C", crate::i18n::tr("Normal"), tc), OK, true)
+                } else if !guard_st.has_sensor && !crate::sys::cputemp::OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    (crate::i18n::tr("Sem sensor PawnIO").into_owned(), WARN, false)
+                } else {
+                    (crate::i18n::tr("Normal").into_owned(), OK, true)
+                }
+            }
+        }
+    };
+    let pill_w = if pill_dot {
+        (measure_raw(&pill_txt, 11.5, Weight::Semibold) + 28.0).max(38.0)
+    } else {
+        (measure_raw(&pill_txt, 11.5, Weight::Semibold) + 18.0).max(28.0)
+    };
+    let min_title_end = pr.x + 14.0 + 188.0;
+    let mut pr_right = pr.right() - 14.0;
+    if pr_right - pill_w > min_title_end {
+        pr_right -= pill_w;
+        if pill_dot {
+            ui.badge_dot_raw(pr_right, pr.y + 10.0, 22.0, &pill_txt, pill_col);
+        } else {
+            ui.badge_raw(pr_right, pr.y + 10.0, 22.0, &pill_txt, pill_col);
+        }
+        pr_right -= 8.0;
+    }
+    if guard_st.battery_eco_active {
+        let eco_lbl = crate::i18n::tr("Eco bateria");
+        let eco_w = (measure_raw(&eco_lbl, 11.5, Weight::Semibold) + 28.0).max(38.0);
+        if pr_right - eco_w > min_title_end {
+            pr_right -= eco_w;
+            ui.badge_dot_raw(pr_right, pr.y + 10.0, 22.0, &eco_lbl, OK);
+            pr_right -= 8.0;
+        }
+    }
+    let pr_title_w = (pr_right - (pr.x + 14.0)).max(120.0);
+    let pr_title = if pr_title_w >= 230.0 {
+        "Proteção térmica & Modo portátil"
+    } else {
+        "Proteção & Portátil"
+    };
+    ui.c.text_fit(
+        rect(pr.x + 14.0, pr.y + 10.0, pr_title_w, 22.0),
+        pr_title,
+        15.0,
+        TEXT,
+        Align::Left,
+        Weight::Semibold,
+    );
+
+    let mut ext_changed = false;
+    let inner_x = pr.x + 14.0;
+    let inner_w = (pr.w - 28.0).max(260.0);
+    let step_w = 114.0;
+    let right_col_w = if inner_w >= 680.0 {
+        310.0
+    } else if inner_w >= 540.0 {
+        250.0
+    } else {
+        204.0
+    };
+    let left_col_w = (inner_w - right_col_w - 14.0).max(160.0);
+    let right_col_x = inner_x + left_col_w + 14.0;
+
+    // Linha 1: Guardião térmico suave + Stepper Teto (75..=95 °C).
+    let row1_y = pr.y + if compact_prot { 36.0 } else { 42.0 };
+    let th_r = rect(inner_x, row1_y, left_col_w, 32.0);
+    ext_changed |= ui.switch("th-guard", th_r, "Guardião térmico suave", &mut ext.thermal_guard_on);
+    ui.tip(
+        th_r,
+        "Se CPU ou GPU passar do teto por 4 s, reduz o boost para Eficiente (ou Desligado a +4 °C) e restaura automaticamente ao esfriar.",
+    );
+    let teto_lbl_w = (right_col_w - step_w - 8.0).max(36.0);
+    ui.c.text_fit(
+        rect(right_col_x, row1_y, teto_lbl_w, 32.0),
+        "Teto",
+        12.5,
+        if ext.thermal_guard_on { TEXT2 } else { MUTED },
+        Align::Right,
+        Weight::Regular,
+    );
+    ext_changed |= ui.stepper(
+        "th-limit",
+        rect(right_col_x + teto_lbl_w + 8.0, row1_y + 1.0, step_w, 30.0),
+        &mut ext.thermal_limit_c,
+        (75, 95),
+        1,
+        " °C",
+    );
+
+    // Linha 2: Economia automática na bateria + Stepper Segurar Modo Jogo no Alt+Tab (15..=300 s).
+    let row2_y = pr.y + if compact_prot { 74.0 } else { 82.0 };
+    let bat_r = rect(inner_x, row2_y, left_col_w, 32.0);
+    if has_bat {
+        ext_changed |= ui.switch("bat-eco", bat_r, "Economia automática na bateria", &mut ext.battery_eco_on);
+        ui.tip(
+            bat_r,
+            "Ao tirar da tomada em repouso, aplica modo econômico (EPP 80 e boost desligado na bateria) e restaura ao reconectar o carregador.",
+        );
+    } else {
+        let desk_lbl = crate::i18n::tr("Desktop (sem bateria)");
+        let desk_w = (measure_raw(&desk_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        let lbl_w = (left_col_w - desk_w - 8.0).max(80.0);
+        ui.c.text_fit(rect(inner_x, row2_y, lbl_w, 32.0), "Economia na bateria", 13.0, MUTED, Align::Left, Weight::Regular);
+        if left_col_w >= desk_w + 84.0 {
+            ui.badge_raw(inner_x + lbl_w + 8.0, row2_y + 5.0, 22.0, &desk_lbl, MUTED);
+        }
+    }
+
+    let alt_lbl = if right_col_w >= 300.0 {
+        "Segurar Modo Jogo no Alt+Tab"
+    } else if right_col_w >= 240.0 {
+        "Segurar no Alt+Tab"
+    } else {
+        "Alt+Tab"
+    };
+    let alt_lbl_w = (right_col_w - step_w - 8.0).max(48.0);
+    let alt_lbl_r = rect(right_col_x, row2_y, alt_lbl_w, 32.0);
+    ui.c.text_fit(alt_lbl_r, alt_lbl, 12.5, TEXT2, Align::Right, Weight::Regular);
+    ui.tip(
+        alt_lbl_r,
+        "Segurar Modo Jogo no Alt+Tab enquanto o jogo continuar aberto; ao fechar o jogo, volta ao repouso em 15 s.",
+    );
+    ext_changed |= ui.stepper(
+        "alt-hold",
+        rect(right_col_x + alt_lbl_w + 8.0, row2_y + 1.0, step_w, 30.0),
+        &mut ext.alt_tab_hold_secs,
+        (15, 300),
+        15,
+        " s",
+    );
+
+    if ext_changed {
+        power::set_ext_config(ext);
+        if power::sync_guards(&app.cfg, app.detector.mode) {
+            app.refresh_plans();
+        }
+    }
+
     // Cartão lateral: "O que conta como carga" usando switches pílula.
     let rr = rect(t.right() + 14.0, by, rules_w, bh);
     ui.card(rr);
@@ -524,8 +724,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         .ceil()
         .max(24.0)
         + 6.0;
-    let note_txt = "Volta ao repouso após 60 s sem carga.";
-    let note_h = measure(note_txt, 12.0, Weight::Regular, Some(rw.max(80.0))).1.ceil().max(18.0);
+    let note_txt = format!(
+        "Sai em 15 s ao fechar o jogo, segura {} s no Alt+Tab e volta da carga em 60 s.",
+        ext.alt_tab_hold_secs
+    );
+    let note_h = measure(&note_txt, 12.0, Weight::Regular, Some(rw.max(80.0))).1.ceil().max(18.0);
     let box_h = 72.0;
     let rules_content_h = full_h + 8.0 + box_h + 8.0 + box_h + 8.0 + lib_h + 12.0 + note_h + 6.0;
 
@@ -556,7 +759,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ry += lib_h + 6.0;
 
     ui.c.line(rx, ry, rx + rw, ry, LINE, 1.0);
-    ui.c.text_wrap(rect(rx, ry + 6.0, rw, note_h + 2.0), note_txt, 12.0, MUTED, Weight::Regular);
+    ui.c.text_wrap(rect(rx, ry + 6.0, rw, note_h + 2.0), &note_txt, 12.0, MUTED, Weight::Regular);
     ui.end_scroll();
 
     // Por último, porque a lista aberta dos seletores fica por cima do resto.

@@ -1,14 +1,18 @@
 //! Planos de energia e detecção de carga para a troca automática.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 use windows::Win32::System::Power::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{fullscreen, procs, reg};
+use super::{cputemp, fullscreen, kmt, powerplan, procs, reg};
 use crate::config::Config;
 
 /// Versão dos perfis Prisma; subir ao mudar a tabela para reaplicar uma vez nas instalações antigas.
@@ -193,6 +197,14 @@ fn read_ac(scheme: &GUID, setting: &GUID) -> u32 {
     v
 }
 
+fn read_dc(scheme: &GUID, setting: &GUID) -> u32 {
+    let mut v = 0;
+    unsafe {
+        let _ = PowerReadDCValueIndex(None, Some(scheme), Some(&SUB_PROCESSOR), Some(setting), &mut v);
+    }
+    v
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
     sub: GUID,
@@ -292,9 +304,825 @@ fn query_l3_cache_sizes() -> Vec<u32> {
     out
 }
 
+static DUAL_CCD_X3D: OnceLock<bool> = OnceLock::new();
+static MODERN_STANDBY: OnceLock<bool> = OnceLock::new();
+
 pub fn is_dual_ccd_x3d() -> bool {
-    let brand = reg::text(reg::Hive::Machine, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString").unwrap_or_default();
-    brand.to_ascii_lowercase().contains("x3d") && is_asymmetric_x3d(&brand, &query_l3_cache_sizes())
+    *DUAL_CCD_X3D.get_or_init(|| {
+        let brand = reg::text(reg::Hive::Machine, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString").unwrap_or_default();
+        brand.to_ascii_lowercase().contains("x3d") && is_asymmetric_x3d(&brand, &query_l3_cache_sizes())
+    })
+}
+
+/// Detecta Modern Standby (S0 Low Power Idle / AoAc) uma única vez.
+pub fn is_modern_standby() -> bool {
+    *MODERN_STANDBY.get_or_init(|| unsafe {
+        let mut caps = SYSTEM_POWER_CAPABILITIES::default();
+        let st = CallNtPowerInformation(
+            SystemPowerCapabilities,
+            None,
+            0,
+            Some(&mut caps as *mut SYSTEM_POWER_CAPABILITIES as *mut std::ffi::c_void),
+            std::mem::size_of::<SYSTEM_POWER_CAPABILITIES>() as u32,
+        );
+        st.0 == 0 && caps.AoAc
+    })
+}
+
+/// `Some(true)` na tomada (AC), `Some(false)` na bateria (DC), `None` se desconhecido.
+pub fn ac_online() -> Option<bool> {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.ok()?;
+    match s.ACLineStatus {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+static BAT_CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+
+/// Cache leve (5 s) de `powerplan::has_battery()` para não fazer syscall por quadro na UI.
+pub fn has_battery_cached() -> bool {
+    let mut g = BAT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some((has, at)) = *g {
+        if now.duration_since(at) < Duration::from_secs(5) {
+            return has;
+        }
+    }
+    let has = powerplan::has_battery();
+    *g = Some((has, now));
+    has
+}
+
+/// Preferências extras da aba Energia persistidas em `<data_dir>\power_ext.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PowerExtConfig {
+    pub alt_tab_hold_secs: u32,
+    pub thermal_guard_on: bool,
+    pub thermal_limit_c: u32,
+    pub thermal_hyst_c: u32,
+    pub battery_eco_on: bool,
+}
+
+impl Default for PowerExtConfig {
+    fn default() -> Self {
+        Self {
+            alt_tab_hold_secs: 90,
+            thermal_guard_on: false,
+            thermal_limit_c: 88,
+            thermal_hyst_c: 5,
+            battery_eco_on: false,
+        }
+    }
+}
+
+impl PowerExtConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.alt_tab_hold_secs = self.alt_tab_hold_secs.clamp(15, 300);
+        self.thermal_limit_c = self.thermal_limit_c.clamp(75, 95);
+        self.thermal_hyst_c = self.thermal_hyst_c.clamp(3, 12);
+        self
+    }
+}
+
+static EXT_CFG: Mutex<Option<PowerExtConfig>> = Mutex::new(None);
+
+fn ext_config_path() -> PathBuf {
+    crate::config::data_dir().join("power_ext.json")
+}
+
+fn load_ext_from(path: &Path) -> PowerExtConfig {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return PowerExtConfig::default();
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str::<PowerExtConfig>(text)
+        .unwrap_or_default()
+        .sanitized()
+}
+
+fn save_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(val)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json.as_bytes())?;
+    let mv = unsafe {
+        MoveFileExW(
+            &HSTRING::from(tmp.as_os_str()),
+            &HSTRING::from(path.as_os_str()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if let Err(e) = mv {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::from_raw_os_error(e.code().0));
+    }
+    Ok(())
+}
+
+fn save_ext_to(path: &Path, cfg: &PowerExtConfig) -> std::io::Result<()> {
+    save_json_atomic(path, cfg)
+}
+
+/// Diário persistente dos ajustes temporários ativos: garante restauração exata mesmo após
+/// encerramento por `TerminateProcess`, queda de energia ou reinício do Windows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct GuardJournal {
+    thermal: Option<JournalBoost>,
+    battery: Option<JournalBattery>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct JournalBoost {
+    scheme: String,
+    ac: u32,
+    dc: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct JournalBattery {
+    prev_scheme: Option<String>,
+    tuned_scheme: String,
+    orig_dc_epp: u32,
+    orig_dc_boost: u32,
+}
+
+fn journal_path() -> PathBuf {
+    crate::config::data_dir().join("power_guard_journal.json")
+}
+
+fn load_journal_from(path: &Path) -> Option<GuardJournal> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let j: GuardJournal = serde_json::from_str(text).ok()?;
+    (j.thermal.is_some() || j.battery.is_some()).then_some(j)
+}
+
+fn sync_journal_file(thermal: Option<SavedBoost>, battery: Option<&BatteryEcoSaved>) {
+    if cfg!(test) {
+        return;
+    }
+    let path = journal_path();
+    let j = GuardJournal {
+        thermal: thermal.map(|s| JournalBoost {
+            scheme: guid_str(&s.scheme),
+            ac: s.ac,
+            dc: s.dc,
+        }),
+        battery: battery.map(|b| JournalBattery {
+            prev_scheme: b.prev_scheme.clone(),
+            tuned_scheme: guid_str(&b.tuned_scheme),
+            orig_dc_epp: b.orig_dc_epp,
+            orig_dc_boost: b.orig_dc_boost,
+        }),
+    };
+    if j.thermal.is_none() && j.battery.is_none() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let _ = save_json_atomic(&path, &j);
+    }
+}
+
+static JOURNAL_RECONCILED: OnceLock<()> = OnceLock::new();
+
+fn reconcile_guard_journal_once() {
+    if cfg!(test) {
+        return;
+    }
+    JOURNAL_RECONCILED.get_or_init(|| {
+        let path = journal_path();
+        let Some(j) = load_journal_from(&path) else {
+            return;
+        };
+        if let Some(t) = j.thermal {
+            if let Some(g) = parse_guid(&t.scheme) {
+                let _ = write_boost(&g, t.ac, t.dc, true);
+            }
+        }
+        if let Some(b) = j.battery {
+            if let Some(g) = parse_guid(&b.tuned_scheme) {
+                let _ = write_dc_eco(&g, b.orig_dc_epp, b.orig_dc_boost, true);
+            }
+            if let Some(prev) = b.prev_scheme {
+                let _ = set_active(&prev);
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        crate::config::log("energia: restaurados ajustes temporários pendentes da sessão anterior");
+    });
+}
+
+pub fn ext_config() -> PowerExtConfig {
+    let mut g = EXT_CFG.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = *g {
+        return c;
+    }
+    let loaded = if cfg!(test) {
+        PowerExtConfig::default()
+    } else {
+        load_ext_from(&ext_config_path())
+    };
+    *g = Some(loaded);
+    loaded
+}
+
+pub fn set_ext_config(cfg: PowerExtConfig) {
+    let clean = cfg.sanitized();
+    *EXT_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(clean);
+    if !cfg!(test) {
+        let _ = save_ext_to(&ext_config_path(), &clean);
+    }
+}
+
+// Cache atômico de temperaturas alimentado por `app.snap` na UI e pelo PawnIO no monitor.
+static TEMP_EPOCH: OnceLock<Instant> = OnceLock::new();
+static SNAP_CPU_BITS: AtomicU32 = AtomicU32::new(0);
+static SNAP_CPU_MS: AtomicU64 = AtomicU64::new(0);
+static SNAP_GPU_BITS: AtomicU32 = AtomicU32::new(0);
+static SNAP_GPU_MS: AtomicU64 = AtomicU64::new(0);
+
+fn temp_epoch_ms() -> u64 {
+    TEMP_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Atualiza cache lock-free de temperaturas (CPU/GPU) a partir do `app.snap`.
+pub fn report_temps(cpu_temp: Option<f32>, gpu_temp: Option<f32>) {
+    let now = temp_epoch_ms();
+    if let Some(t) = cpu_temp.filter(|t| t.is_finite() && *t > 0.0 && *t < 150.0) {
+        SNAP_CPU_BITS.store(t.to_bits(), Ordering::Relaxed);
+        SNAP_CPU_MS.store(now, Ordering::Release);
+    }
+    if let Some(t) = gpu_temp.filter(|t| t.is_finite() && *t > 0.0 && *t < 150.0) {
+        SNAP_GPU_BITS.store(t.to_bits(), Ordering::Relaxed);
+        SNAP_GPU_MS.store(now, Ordering::Release);
+    }
+}
+
+fn read_cached_temp(bits: &AtomicU32, ms: &AtomicU64, max_age: Duration) -> Option<f32> {
+    let ts = ms.load(Ordering::Acquire);
+    if ts == 0 {
+        return None;
+    }
+    if temp_epoch_ms().saturating_sub(ts) > max_age.as_millis() as u64 {
+        return None;
+    }
+    let t = f32::from_bits(bits.load(Ordering::Relaxed));
+    (t.is_finite() && t > 0.0 && t < 150.0).then_some(t)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThermalState {
+    Off,
+    NoSensor,
+    Normal,
+    Softening,
+    Severe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedBoost {
+    scheme: GUID,
+    ac: u32,
+    dc: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThermalAction {
+    None,
+    Apply { target_boost: u32 },
+    Restore(SavedBoost),
+}
+
+fn is_aggressive_boost(v: u32) -> bool {
+    matches!(v, 1 | 2 | 4 | 5 | 6)
+}
+
+/// Calcula o valor suavizado de `BOOST_MODE` sem jamais elevar um valor já mais baixo (ex.: 0 → 3).
+fn stepped_boost(orig: u32, target: u32) -> u32 {
+    if target == 0 {
+        0
+    } else if target == 3 && is_aggressive_boost(orig) {
+        3
+    } else {
+        orig
+    }
+}
+
+/// Máquina de estados pura e determinística do Guardião Térmico (sem efeitos colaterais Win32).
+#[derive(Debug)]
+struct ThermalGuard {
+    state: ThermalState,
+    saved: Option<SavedBoost>,
+    applied_target: Option<u32>,
+    hot_since: Option<Instant>,
+    severe_since: Option<Instant>,
+    cool_since: Option<Instant>,
+    no_sensor_since: Option<Instant>,
+    last_temp: Option<f32>,
+}
+
+impl ThermalGuard {
+    fn new() -> Self {
+        Self {
+            state: ThermalState::Off,
+            saved: None,
+            applied_target: None,
+            hot_since: None,
+            severe_since: None,
+            cool_since: None,
+            no_sensor_since: None,
+            last_temp: None,
+        }
+    }
+
+    fn max_temp(cpu: Option<f32>, gpu: Option<f32>) -> Option<f32> {
+        let c = cpu.filter(|t| t.is_finite() && *t > 0.0 && *t < 150.0);
+        let g = gpu.filter(|t| t.is_finite() && *t > 0.0 && *t < 150.0);
+        match (c, g) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn step(
+        &mut self,
+        cfg: &PowerExtConfig,
+        now: Instant,
+        cpu_temp: Option<f32>,
+        gpu_temp: Option<f32>,
+        active_scheme: Option<GUID>,
+    ) -> ThermalAction {
+        let temp = Self::max_temp(cpu_temp, gpu_temp);
+        self.last_temp = temp;
+
+        if !cfg.thermal_guard_on {
+            self.hot_since = None;
+            self.severe_since = None;
+            self.cool_since = None;
+            self.no_sensor_since = None;
+            self.applied_target = None;
+            self.state = ThermalState::Off;
+            if let Some(s) = self.saved.take() {
+                return ThermalAction::Restore(s);
+            }
+            return ThermalAction::None;
+        }
+
+        // Plano ativo mudou enquanto o boost estava suavizado: devolve o original no plano anterior.
+        if let Some(s) = self.saved {
+            if active_scheme != Some(s.scheme) {
+                self.saved = None;
+                self.applied_target = None;
+                self.hot_since = None;
+                self.severe_since = None;
+                self.cool_since = None;
+                self.state = if temp.is_some() { ThermalState::Normal } else { ThermalState::NoSensor };
+                return ThermalAction::Restore(s);
+            }
+        }
+
+        let Some(t) = temp else {
+            self.hot_since = None;
+            self.severe_since = None;
+            self.cool_since = None;
+            let since = *self.no_sensor_since.get_or_insert(now);
+            if let Some(s) = self.saved {
+                if now.duration_since(since) >= Duration::from_secs(10) {
+                    self.saved = None;
+                    self.applied_target = None;
+                    self.state = ThermalState::NoSensor;
+                    return ThermalAction::Restore(s);
+                }
+                return ThermalAction::None;
+            }
+            self.state = ThermalState::NoSensor;
+            return ThermalAction::None;
+        };
+        self.no_sensor_since = None;
+
+        let limit = cfg.thermal_limit_c.clamp(75, 95) as f32;
+        let hyst = cfg.thermal_hyst_c.clamp(3, 12) as f32;
+        let cool_at = limit - hyst;
+        let severe_at = limit + 4.0;
+
+        if t >= limit {
+            let hot_at = *self.hot_since.get_or_insert(now);
+            self.cool_since = None;
+            if t >= severe_at {
+                self.severe_since.get_or_insert(now);
+            } else {
+                self.severe_since = None;
+            }
+
+            if now.duration_since(hot_at) >= Duration::from_secs(4) {
+                let want_severe = self
+                    .severe_since
+                    .is_some_and(|s| now.duration_since(s) >= Duration::from_secs(4));
+                if want_severe && self.applied_target != Some(0) {
+                    return ThermalAction::Apply { target_boost: 0 };
+                }
+                if !want_severe && self.applied_target.is_none() {
+                    return ThermalAction::Apply { target_boost: 3 };
+                }
+            }
+            if self.saved.is_none() {
+                self.state = ThermalState::Normal;
+            }
+            return ThermalAction::None;
+        }
+
+        // Abaixo do limite: limpa temporizadores de superaquecimento.
+        self.hot_since = None;
+        self.severe_since = None;
+
+        if self.saved.is_some() {
+            if t <= cool_at {
+                let cooled = *self.cool_since.get_or_insert(now);
+                if now.duration_since(cooled) >= Duration::from_secs(5) {
+                    let s = self.saved.take().unwrap();
+                    self.applied_target = None;
+                    self.cool_since = None;
+                    self.state = ThermalState::Normal;
+                    return ThermalAction::Restore(s);
+                }
+            } else {
+                self.cool_since = None;
+            }
+        } else {
+            self.applied_target = None;
+            self.cool_since = None;
+            self.state = ThermalState::Normal;
+        }
+        ThermalAction::None
+    }
+
+    fn note_applied(&mut self, saved: SavedBoost, target_boost: u32) {
+        if self.saved.is_none() {
+            self.saved = Some(saved);
+        }
+        self.applied_target = Some(target_boost);
+        self.state = if target_boost == 0 {
+            ThermalState::Severe
+        } else {
+            ThermalState::Softening
+        };
+    }
+
+    /// Marca alvo já satisfeito pelo plano atual (ex.: Prisma Repouso com boost=3) para não repetir leitura a cada 1 s.
+    fn note_noop(&mut self, target_boost: u32) {
+        self.applied_target = Some(target_boost);
+    }
+
+    fn take_saved_for_restore(&mut self) -> Option<SavedBoost> {
+        self.applied_target = None;
+        self.hot_since = None;
+        self.severe_since = None;
+        self.cool_since = None;
+        self.state = ThermalState::Off;
+        self.saved.take()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatteryEcoSaved {
+    prev_scheme: Option<String>,
+    tuned_scheme: GUID,
+    orig_dc_epp: u32,
+    orig_dc_boost: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatteryEcoAction {
+    None,
+    Engage,
+    Restore { restore_scheme: bool },
+}
+
+/// Máquina de estados pura para o Modo Eco automático na bateria (DC).
+#[derive(Debug, Default)]
+struct BatteryEcoGuard {
+    saved: Option<BatteryEcoSaved>,
+}
+
+impl BatteryEcoGuard {
+    fn step(
+        &mut self,
+        enabled: bool,
+        has_battery: bool,
+        ac_online: Option<bool>,
+        mode: Mode,
+        power_auto: bool,
+        defer_engage: bool,
+    ) -> BatteryEcoAction {
+        if !enabled || !has_battery || ac_online == Some(true) {
+            return if self.saved.is_some() {
+                BatteryEcoAction::Restore { restore_scheme: mode == Mode::Rest }
+            } else {
+                BatteryEcoAction::None
+            };
+        }
+        if ac_online == Some(false) {
+            if mode == Mode::Rest {
+                if self.saved.is_none() && !defer_engage {
+                    return BatteryEcoAction::Engage;
+                }
+            } else if self.saved.is_some() {
+                // Com troca automática, `app.rs` ativa `plan_game`; com plano fixo, devolve `prev_scheme`.
+                return BatteryEcoAction::Restore { restore_scheme: !power_auto };
+            }
+        }
+        BatteryEcoAction::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuardStatus {
+    pub thermal: ThermalState,
+    pub temp_c: Option<f32>,
+    pub has_sensor: bool,
+    pub battery_eco_active: bool,
+}
+
+struct GuardRuntime {
+    thermal: ThermalGuard,
+    battery: BatteryEcoGuard,
+    status: GuardStatus,
+}
+
+impl GuardRuntime {
+    fn new() -> Self {
+        Self {
+            thermal: ThermalGuard::new(),
+            battery: BatteryEcoGuard::default(),
+            status: GuardStatus {
+                thermal: ThermalState::Off,
+                temp_c: None,
+                has_sensor: false,
+                battery_eco_active: false,
+            },
+        }
+    }
+}
+
+static GUARD_RT: OnceLock<Mutex<GuardRuntime>> = OnceLock::new();
+static PLAN_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn guard_rt() -> &'static Mutex<GuardRuntime> {
+    GUARD_RT.get_or_init(|| Mutex::new(GuardRuntime::new()))
+}
+
+pub fn guard_status() -> GuardStatus {
+    guard_rt().lock().unwrap_or_else(|e| e.into_inner()).status
+}
+
+/// Indica à aba Energia que um guardião alterou plano ou valores em segundo plano e a tabela deve recarregar.
+pub fn take_plan_dirty() -> bool {
+    PLAN_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+/// Deve ser chamado após edição manual ou restauração de backup de um plano para não sobrescrever o usuário depois.
+pub fn notify_scheme_modified(scheme: &GUID) {
+    let mut rt = guard_rt().lock().unwrap_or_else(|e| e.into_inner());
+    let mut touched = false;
+    if rt.thermal.saved.is_some_and(|s| s.scheme == *scheme) {
+        rt.thermal.saved = None;
+        rt.thermal.applied_target = None;
+        rt.thermal.hot_since = None;
+        rt.thermal.severe_since = None;
+        rt.thermal.cool_since = None;
+        if rt.thermal.state != ThermalState::Off {
+            rt.thermal.state = ThermalState::Normal;
+        }
+        rt.status.thermal = rt.thermal.state;
+        touched = true;
+    }
+    if rt.battery.saved.as_ref().is_some_and(|b| b.tuned_scheme == *scheme) {
+        rt.battery.saved = None;
+        rt.status.battery_eco_active = false;
+        touched = true;
+    }
+    if touched {
+        sync_journal_file(rt.thermal.saved, rt.battery.saved.as_ref());
+    }
+}
+
+fn write_boost(scheme: &GUID, ac: u32, dc: u32, reactivate_if_active: bool) -> bool {
+    let ok = unsafe {
+        let a = PowerWriteACValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), ac).0 == 0;
+        let d = PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), dc) == 0;
+        a && d
+    };
+    if ok && reactivate_if_active && active().is_some_and(|cur| cur.eq_ignore_ascii_case(&guid_str(scheme))) {
+        unsafe {
+            let _ = PowerSetActiveScheme(None, Some(scheme));
+        }
+    }
+    ok
+}
+
+fn write_dc_eco(scheme: &GUID, dc_epp: u32, dc_boost: u32, reactivate_if_active: bool) -> bool {
+    let ok = unsafe {
+        let e = PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&EPP), dc_epp) == 0;
+        let b = PowerWriteDCValueIndex(None, scheme, Some(&SUB_PROCESSOR), Some(&BOOST_MODE), dc_boost) == 0;
+        e && b
+    };
+    if ok && reactivate_if_active && active().is_some_and(|cur| cur.eq_ignore_ascii_case(&guid_str(scheme))) {
+        unsafe {
+            let _ = PowerSetActiveScheme(None, Some(scheme));
+        }
+    }
+    ok
+}
+
+fn tick_guards_inner(
+    cfg: &Config,
+    ext: &PowerExtConfig,
+    mode: Mode,
+    now: Instant,
+    extra_cpu: Option<f32>,
+    extra_gpu: Option<f32>,
+    defer_battery_engage: bool,
+) -> bool {
+    let mut rt = guard_rt().lock().unwrap_or_else(|e| e.into_inner());
+    let need_bat = ext.battery_eco_on || rt.battery.saved.is_some();
+    let need_therm = ext.thermal_guard_on || rt.thermal.saved.is_some();
+    if !need_bat && !need_therm {
+        rt.thermal.state = ThermalState::Off;
+        rt.status = GuardStatus {
+            thermal: ThermalState::Off,
+            temp_c: extra_cpu
+                .or_else(|| cputemp::last_reading_seq(Duration::from_secs(5)).map(|v| v.0))
+                .or_else(|| read_cached_temp(&SNAP_CPU_BITS, &SNAP_CPU_MS, Duration::from_secs(5)))
+                .or(extra_gpu)
+                .or_else(|| read_cached_temp(&SNAP_GPU_BITS, &SNAP_GPU_MS, Duration::from_secs(5))),
+            has_sensor: cputemp::OPEN.load(Ordering::Relaxed),
+            battery_eco_active: false,
+        };
+        return false;
+    }
+
+    let mut changed_plan = false;
+    let mut journal_dirty = false;
+    let has_bat = if need_bat { has_battery_cached() } else { false };
+    let ac = if has_bat { ac_online() } else { Some(true) };
+    let cpu_temp = extra_cpu
+        .or_else(|| cputemp::last_reading_seq(Duration::from_secs(5)).map(|v| v.0))
+        .or_else(|| read_cached_temp(&SNAP_CPU_BITS, &SNAP_CPU_MS, Duration::from_secs(5)));
+    let gpu_temp = extra_gpu
+        .or_else(|| read_cached_temp(&SNAP_GPU_BITS, &SNAP_GPU_MS, Duration::from_secs(5)));
+
+    // 1) Modo Eco automático na bateria (DC).
+    match rt.battery.step(ext.battery_eco_on, has_bat, ac, mode, cfg.power_auto, defer_battery_engage) {
+        BatteryEcoAction::Engage => {
+            let prev_scheme = active();
+            let target_id = if !cfg.plan_rest.is_empty() && parse_guid(&cfg.plan_rest).is_some() {
+                if prev_scheme.as_deref().map_or(true, |p| !p.eq_ignore_ascii_case(&cfg.plan_rest)) {
+                    let _ = set_active(&cfg.plan_rest);
+                    changed_plan = true;
+                }
+                Some(cfg.plan_rest.clone())
+            } else {
+                prev_scheme.clone()
+            };
+            if let Some(g) = target_id.as_deref().and_then(parse_guid) {
+                let orig_dc_epp = read_dc(&g, &EPP);
+                let orig_dc_boost = rt
+                    .thermal
+                    .saved
+                    .filter(|s| s.scheme == g)
+                    .map_or_else(|| read_dc(&g, &BOOST_MODE), |s| s.dc);
+                if write_dc_eco(&g, orig_dc_epp.max(80), 0, true) {
+                    // Com troca automática ligada em repouso, nunca gravar `plan_game` como destino de volta.
+                    let safe_prev = prev_scheme.filter(|p| {
+                        !(cfg.power_auto && !cfg.plan_game.is_empty() && p.eq_ignore_ascii_case(&cfg.plan_game))
+                    });
+                    rt.battery.saved = Some(BatteryEcoSaved {
+                        prev_scheme: safe_prev,
+                        tuned_scheme: g,
+                        orig_dc_epp,
+                        orig_dc_boost,
+                    });
+                    changed_plan = true;
+                    journal_dirty = true;
+                }
+            }
+        }
+        BatteryEcoAction::Restore { restore_scheme } => {
+            if let Some(s) = rt.battery.saved.take() {
+                // Se o guardião térmico também segura este esquema, restaura EPP DC e ajusta o boost DC ao nível térmico atual.
+                let thermal_target = rt.thermal.applied_target;
+                if let Some(ts) = rt.thermal.saved.as_mut().filter(|ts| ts.scheme == s.tuned_scheme) {
+                    ts.dc = s.orig_dc_boost;
+                    let live_dc_boost = thermal_target.map_or(s.orig_dc_boost, |tgt| stepped_boost(s.orig_dc_boost, tgt));
+                    let _ = write_dc_eco(&s.tuned_scheme, s.orig_dc_epp, live_dc_boost, true);
+                } else {
+                    let _ = write_dc_eco(&s.tuned_scheme, s.orig_dc_epp, s.orig_dc_boost, true);
+                }
+                if restore_scheme {
+                    if let Some(prev) = &s.prev_scheme {
+                        let skip_game_in_rest = cfg.power_auto
+                            && mode == Mode::Rest
+                            && !cfg.plan_game.is_empty()
+                            && prev.eq_ignore_ascii_case(&cfg.plan_game);
+                        if !skip_game_in_rest && active().as_deref().map_or(true, |cur| !cur.eq_ignore_ascii_case(prev)) {
+                            let _ = set_active(prev);
+                        }
+                    }
+                }
+                changed_plan = true;
+                journal_dirty = true;
+            }
+        }
+        BatteryEcoAction::None => {}
+    }
+
+    // 2) Guardião Térmico suave (reage a superaquecimento sustentado com histerese).
+    let active_guid = active().and_then(|id| parse_guid(&id));
+    match rt.thermal.step(ext, now, cpu_temp, gpu_temp, active_guid) {
+        ThermalAction::Apply { target_boost } => {
+            if let Some(scheme) = active_guid {
+                let saved = rt.thermal.saved.unwrap_or_else(|| SavedBoost {
+                    scheme,
+                    ac: read_ac(&scheme, &BOOST_MODE),
+                    dc: read_dc(&scheme, &BOOST_MODE),
+                });
+                let new_ac = stepped_boost(saved.ac, target_boost);
+                let new_dc = if rt.battery.saved.as_ref().is_some_and(|b| b.tuned_scheme == scheme) {
+                    0
+                } else {
+                    stepped_boost(saved.dc, target_boost)
+                };
+                if new_ac != saved.ac || new_dc != saved.dc {
+                    if write_boost(&scheme, new_ac, new_dc, true) {
+                        rt.thermal.note_applied(saved, target_boost);
+                        changed_plan = true;
+                        journal_dirty = true;
+                    }
+                } else {
+                    rt.thermal.note_noop(target_boost);
+                }
+            }
+        }
+        ThermalAction::Restore(s) => {
+            let restore_dc = if rt.battery.saved.as_ref().is_some_and(|b| b.tuned_scheme == s.scheme) {
+                0
+            } else {
+                s.dc
+            };
+            let _ = write_boost(&s.scheme, s.ac, restore_dc, true);
+            changed_plan = true;
+            journal_dirty = true;
+        }
+        ThermalAction::None => {}
+    }
+
+    if journal_dirty {
+        sync_journal_file(rt.thermal.saved, rt.battery.saved.as_ref());
+    }
+    if changed_plan {
+        PLAN_DIRTY.store(true, Ordering::Release);
+    }
+
+    rt.status = GuardStatus {
+        thermal: rt.thermal.state,
+        temp_c: rt.thermal.last_temp,
+        has_sensor: rt.thermal.last_temp.is_some() || cputemp::OPEN.load(Ordering::Relaxed),
+        battery_eco_active: rt.battery.saved.is_some(),
+    };
+    changed_plan
+}
+
+/// Reconcilia imediatamente os guardiões (ex.: após clique na aba Energia).
+pub fn sync_guards(cfg: &Config, mode: Mode) -> bool {
+    let ext = ext_config();
+    tick_guards_inner(cfg, &ext, mode, Instant::now(), None, None, false)
+}
+
+fn restore_all_guards() {
+    let Ok(mut rt) = guard_rt().lock() else {
+        return;
+    };
+    if let Some(s) = rt.thermal.take_saved_for_restore() {
+        let _ = write_boost(&s.scheme, s.ac, s.dc, true);
+    }
+    if let Some(b) = rt.battery.saved.take() {
+        let _ = write_dc_eco(&b.tuned_scheme, b.orig_dc_epp, b.orig_dc_boost, true);
+        if let Some(prev) = &b.prev_scheme {
+            let _ = set_active(prev);
+        }
+    }
+    rt.status.thermal = ThermalState::Off;
+    rt.status.battery_eco_active = false;
+    sync_journal_file(None, None);
 }
 
 /// Prisma Repouso: ocioso e tarefas leves — baixo consumo/calor/ruído sem perder agilidade.
@@ -566,6 +1394,15 @@ pub struct Detector {
     last_load: Option<Instant>,
     /// Jogos abertos pelo launcher: (pid, nome do exe).
     launched: Vec<(u32, String)>,
+    /// Cache da janela em primeiro plano: (hwnd, pid, path, exe, is_not_game, is_in_lib).
+    fg_cache: Option<(isize, u32, String, String, bool, bool)>,
+    /// Leitor PawnIO sob demanda só quando o Guardião Térmico está ativo e o monitor está fechado.
+    fallback_cpu: Option<cputemp::CpuTemp>,
+    fallback_cpu_at: Option<Instant>,
+    fallback_cpu_seq: u64,
+    /// Leitor D3DKMT leve sob demanda para temperatura da GPU durante jogo em segundo plano.
+    fallback_gpu: Option<kmt::Kmt>,
+    fallback_gpu_at: Option<Instant>,
 }
 
 const LIBRARIES: &[&str] = &[
@@ -643,8 +1480,54 @@ pub enum Event {
     Leave,
 }
 
+/// Tempo de espera (s) antes de voltar a Repouso: saída rápida (15 s) quando o jogo fecha,
+/// histerese configurável no Alt+Tab enquanto o jogo continua vivo, e 60 s para carga comum.
+fn leave_grace_secs(mode: Mode, game_pid: u32, game_alive: bool, alt_tab_hold_secs: u32) -> u64 {
+    match mode {
+        Mode::Game => {
+            if game_pid != 0 && game_alive {
+                alt_tab_hold_secs.clamp(15, 300) as u64
+            } else {
+                15
+            }
+        }
+        Mode::Load => 60,
+        Mode::Rest => 0,
+    }
+}
+
+fn fg_cached_in<'a>(
+    cache: &'a mut Option<(isize, u32, String, String, bool, bool)>,
+    hwnd: isize,
+    pid: u32,
+    resolve_path: impl FnOnce(u32) -> Option<String>,
+) -> Option<(&'a str, &'a str, bool, bool)> {
+    let hit = cache.as_ref().is_some_and(|(h, p, ..)| *h == hwnd && *p == pid && pid != 0);
+    if !hit {
+        *cache = None;
+        if pid == 0 {
+            return None;
+        }
+        let path = resolve_path(pid)?;
+        let exe = procs::exe_name(&path);
+        let known = not_game(&exe);
+        let lib = in_library(&path);
+        *cache = Some((hwnd, pid, path, exe, known, lib));
+    }
+    cache.as_ref().map(|(_, _, path, exe, known, lib)| (path.as_str(), exe.as_str(), *known, *lib))
+}
+
+impl Drop for Detector {
+    fn drop(&mut self) {
+        if !cfg!(test) {
+            restore_all_guards();
+        }
+    }
+}
+
 impl Detector {
     pub fn new() -> Self {
+        reconcile_guard_journal_once();
         Self {
             mode: Mode::Rest,
             game_exe: String::new(),
@@ -655,6 +1538,12 @@ impl Detector {
             cpu_since: None,
             last_load: None,
             launched: Vec::new(),
+            fg_cache: None,
+            fallback_cpu: None,
+            fallback_cpu_at: None,
+            fallback_cpu_seq: 0,
+            fallback_gpu: None,
+            fallback_gpu_at: None,
         }
     }
 
@@ -691,9 +1580,67 @@ impl Detector {
         self.since = now;
     }
 
+    fn should_leave(&self, now: Instant, game_alive: bool, alt_tab_hold_secs: u32) -> bool {
+        if self.mode == Mode::Rest {
+            return false;
+        }
+        let grace = Duration::from_secs(leave_grace_secs(self.mode, self.game_pid, game_alive, alt_tab_hold_secs));
+        self.last_load.map_or(true, |t| now.saturating_duration_since(t) >= grace)
+    }
+
+    fn poll_fallback_cpu(&mut self, wanted: bool) -> Option<f32> {
+        if !wanted {
+            self.fallback_cpu = None;
+            self.fallback_cpu_at = None;
+            self.fallback_cpu_seq = 0;
+            return None;
+        }
+        // Só entrega o controle ao monitor se uma sequência diferente (leitor externo) gravou leitura fresca.
+        if let Some((fresh, seq)) = cputemp::last_reading_seq(Duration::from_secs(3)) {
+            if seq != self.fallback_cpu_seq {
+                self.fallback_cpu = None;
+                self.fallback_cpu_at = None;
+                return Some(fresh);
+            }
+        }
+        if self.fallback_cpu.is_none() && self.fallback_cpu_at.map_or(true, |t| t.elapsed().as_secs() >= 30) {
+            self.fallback_cpu_at = Some(Instant::now());
+            self.fallback_cpu = cputemp::CpuTemp::open();
+            if self.fallback_cpu.is_some() {
+                cputemp::OPEN.store(true, Ordering::Relaxed);
+            }
+        }
+        let reading = self.fallback_cpu.as_ref().and_then(|c| c.read());
+        if reading.is_some() {
+            self.fallback_cpu_seq = cputemp::last_seq();
+        }
+        reading
+    }
+
+    fn poll_fallback_gpu(&mut self, wanted: bool) -> Option<f32> {
+        if !wanted {
+            self.fallback_gpu = None;
+            self.fallback_gpu_at = None;
+            return None;
+        }
+        if let Some(fresh) = read_cached_temp(&SNAP_GPU_BITS, &SNAP_GPU_MS, Duration::from_secs(3)) {
+            return Some(fresh);
+        }
+        if self.fallback_gpu.is_none() && self.fallback_gpu_at.map_or(true, |t| t.elapsed().as_secs() >= 30) {
+            self.fallback_gpu_at = Some(Instant::now());
+            self.fallback_gpu = kmt::Kmt::new();
+        }
+        self.fallback_gpu
+            .as_ref()
+            .map(|k| k.temp())
+            .filter(|&t| t > 0 && t < 150)
+            .map(|t| t as f32)
+    }
+
     /// `groups` traz a GPU de cada programa: jogo é quem desenha, não quem divide a tela com ele.
     pub fn tick(&mut self, cfg: &Config, cpu: f32, gpu: f32, groups: &[crate::sys::monitor::Group]) -> Event {
         let now = Instant::now();
+        let ext = ext_config();
         self.prune(procs::is_alive);
         let gpu_on = cfg.rule_gpu && gpu > cfg.load_gpu_pct as f32;
         let cpu_on = cfg.rule_cpu && cpu > cfg.load_cpu_pct as f32;
@@ -702,36 +1649,39 @@ impl Detector {
         let gpu_load = self.gpu_since.is_some_and(|t| now - t >= Duration::from_secs(cfg.load_gpu_secs as u64));
         let cpu_load = self.cpu_since.is_some_and(|t| now - t >= Duration::from_secs(cfg.load_cpu_secs as u64));
 
-        crate::sys::monitor::GPU_WANTED.store(self.mode == Mode::Game, std::sync::atomic::Ordering::Relaxed);
+        crate::sys::monitor::GPU_WANTED.store(self.mode == Mode::Game, Ordering::Relaxed);
         let fg = unsafe { GetForegroundWindow() };
         let mut game: Option<(String, u32)> = None;
         if !fg.is_invalid() && fg != unsafe { GetShellWindow() } {
             let pid = procs::window_pid(fg);
-            if let Some(path) = procs::image_path(pid) {
-                let exe = procs::exe_name(&path);
-                let known = not_game(&exe);
-                let cover = cfg.rule_fullscreen && fullscreen::covers_monitor(fg);
-                let lib = cfg.rule_library && in_library(&path);
-                let candidate = !known && (cover || lib);
-                crate::sys::monitor::GPU_WANTED.store(candidate || self.mode == Mode::Game, std::sync::atomic::Ordering::Relaxed);
-                let own = groups.iter().find(|g| g.pids.contains(&pid)).map_or(0.0, |g| g.gpu);
-                if self.hinted(pid, &exe) || (candidate && ((cover && own >= 10.0) || (lib && own >= 3.0))) {
-                    game = Some((exe, pid));
+            if fg_cached_in(&mut self.fg_cache, fg.0 as isize, pid, procs::image_path).is_some() {
+                if let Some((_, _, _path, exe, known, in_lib)) = self.fg_cache.as_ref() {
+                    let cover = cfg.rule_fullscreen && fullscreen::covers_monitor(fg);
+                    let lib = cfg.rule_library && *in_lib;
+                    let candidate = !*known && (cover || lib);
+                    crate::sys::monitor::GPU_WANTED.store(candidate || self.mode == Mode::Game, Ordering::Relaxed);
+                    let own = groups.iter().find(|g| g.pids.contains(&pid)).map_or(0.0, |g| g.gpu);
+                    if self.hinted(pid, exe) || (candidate && ((cover && own >= 10.0) || (lib && own >= 3.0))) {
+                        game = Some((exe.clone(), pid));
+                    }
                 }
             }
+        } else {
+            self.fg_cache = None;
         }
 
         let load = game.is_some() || gpu_load || cpu_load;
         if load {
             self.last_load = Some(now);
         }
+        let mut event = Event::None;
         match (self.mode, &game) {
             (Mode::Rest | Mode::Load, Some((exe, pid))) => {
                 self.game_exe = exe.clone();
                 self.game_pid = *pid;
                 let label = exe.trim_end_matches(".exe").to_string();
                 self.set_mode(Mode::Game, &label);
-                return Event::Enter { game: Some(exe.clone()) };
+                event = Event::Enter { game: Some(exe.clone()) };
             }
             (Mode::Game, Some((exe, pid))) if *pid != self.game_pid => {
                 self.game_exe = exe.clone();
@@ -739,20 +1689,25 @@ impl Detector {
             }
             (Mode::Rest, None) if load => {
                 self.set_mode(Mode::Load, "Carga alta");
-                return Event::Enter { game: None };
+                event = Event::Enter { game: None };
             }
             _ => {}
         }
-        if self.mode != Mode::Rest && !load {
-            let idle = self.last_load.map_or(true, |t| now - t >= Duration::from_secs(60));
-            if idle {
+        if matches!(event, Event::None) && self.mode != Mode::Rest && !load {
+            let game_alive = self.mode == Mode::Game && self.game_pid != 0 && procs::is_alive(self.game_pid);
+            if self.should_leave(now, game_alive, ext.alt_tab_hold_secs) {
                 self.game_exe.clear();
                 self.game_pid = 0;
                 self.set_mode(Mode::Rest, "Repouso");
-                return Event::Leave;
+                event = Event::Leave;
             }
         }
-        Event::None
+
+        let extra_cpu = self.poll_fallback_cpu(ext.thermal_guard_on);
+        let extra_gpu = self.poll_fallback_gpu(ext.thermal_guard_on);
+        let defer_bat_engage = !matches!(event, Event::None);
+        let _ = tick_guards_inner(cfg, &ext, self.mode, now, extra_cpu, extra_gpu, defer_bat_engage);
+        event
     }
 }
 
@@ -885,5 +1840,199 @@ mod tests {
         assert_unique(&x3d);
         assert_eq!(find_val(&x3d, SUB_PROCESSOR, PARK_MIN), (0, 0));
         assert_eq!(find_val(&x3d, SUB_PROCESSOR, PARK_MIN_1), (0, 0));
+    }
+
+    #[test]
+    fn thermal_guard_hysteresis_severe_and_toggle_restore() {
+        let mut g = ThermalGuard::new();
+        let mut cfg = PowerExtConfig {
+            thermal_guard_on: true,
+            thermal_limit_c: 88,
+            thermal_hyst_c: 5,
+            ..Default::default()
+        };
+        let scheme = BALANCED;
+        let t0 = Instant::now();
+
+        // Abaixo do teto: permanece normal.
+        assert_eq!(g.step(&cfg, t0, Some(75.0), Some(70.0), Some(scheme)), ThermalAction::None);
+        assert_eq!(g.state, ThermalState::Normal);
+
+        // Pico de 3 s (< 4 s): não dispara ainda.
+        assert_eq!(g.step(&cfg, t0 + Duration::from_secs(1), Some(89.0), None, Some(scheme)), ThermalAction::None);
+        assert_eq!(g.step(&cfg, t0 + Duration::from_secs(4), Some(89.0), None, Some(scheme)), ThermalAction::None);
+
+        // Sustentado >= 4 s (t=1 -> t=5): reduz boost para 3 (Eficiente).
+        assert_eq!(
+            g.step(&cfg, t0 + Duration::from_secs(5), Some(89.0), None, Some(scheme)),
+            ThermalAction::Apply { target_boost: 3 }
+        );
+        let orig = SavedBoost { scheme, ac: 2, dc: 4 };
+        g.note_applied(orig, 3);
+        assert_eq!(g.state, ThermalState::Softening);
+        assert_eq!(stepped_boost(2, 3), 3);
+        assert_eq!(stepped_boost(0, 3), 0);
+
+        // Sobe para severo (>= 88 + 4 = 92°C) por >= 4 s: reduz boost para 0 (Desligado).
+        assert_eq!(g.step(&cfg, t0 + Duration::from_secs(6), Some(93.0), None, Some(scheme)), ThermalAction::None);
+        assert_eq!(
+            g.step(&cfg, t0 + Duration::from_secs(10), Some(93.0), None, Some(scheme)),
+            ThermalAction::Apply { target_boost: 0 }
+        );
+        g.note_applied(orig, 0);
+        assert_eq!(g.state, ThermalState::Severe);
+
+        // Faixa de histerese (84°C > 88 - 5 = 83°C): NÃO restaura ainda.
+        assert_eq!(g.step(&cfg, t0 + Duration::from_secs(12), Some(84.0), None, Some(scheme)), ThermalAction::None);
+        assert_eq!(g.step(&cfg, t0 + Duration::from_secs(20), Some(84.0), None, Some(scheme)), ThermalAction::None);
+        assert_eq!(g.state, ThermalState::Severe);
+
+        // Esfriou <= 83°C: precisa sustentar >= 5 s antes de restaurar exatamente `orig`.
+        assert_eq!(g.step(&cfg, t0 + Duration::from_secs(21), Some(82.0), None, Some(scheme)), ThermalAction::None);
+        assert_eq!(g.step(&cfg, t0 + Duration::from_secs(25), Some(82.0), None, Some(scheme)), ThermalAction::None);
+        assert_eq!(
+            g.step(&cfg, t0 + Duration::from_secs(26), Some(82.0), None, Some(scheme)),
+            ThermalAction::Restore(orig)
+        );
+        assert_eq!(g.state, ThermalState::Normal);
+        assert!(g.saved.is_none());
+
+        // Desligar a chave enquanto suavizado restaura imediatamente.
+        assert_eq!(g.step(&cfg, t0 + Duration::from_secs(30), Some(90.0), None, Some(scheme)), ThermalAction::None);
+        assert_eq!(
+            g.step(&cfg, t0 + Duration::from_secs(34), Some(90.0), None, Some(scheme)),
+            ThermalAction::Apply { target_boost: 3 }
+        );
+        g.note_applied(orig, 3);
+        cfg.thermal_guard_on = false;
+        assert_eq!(
+            g.step(&cfg, t0 + Duration::from_secs(35), Some(90.0), None, Some(scheme)),
+            ThermalAction::Restore(orig)
+        );
+        assert_eq!(g.state, ThermalState::Off);
+    }
+
+    #[test]
+    fn detector_alt_tab_hold_vs_fast_exit_and_fg_cache_invalidation() {
+        let mut d = Detector::new();
+        let t0 = Instant::now();
+        d.mode = Mode::Game;
+        d.game_pid = 4242;
+        d.last_load = Some(t0);
+
+        // Jogo vivo em Alt+Tab: segura 90 s.
+        assert!(!d.should_leave(t0 + Duration::from_secs(15), true, 90));
+        assert!(!d.should_leave(t0 + Duration::from_secs(89), true, 90));
+        assert!(d.should_leave(t0 + Duration::from_secs(90), true, 90));
+
+        // Jogo fechou (PID morto): saída rápida em 15 s.
+        assert!(!d.should_leave(t0 + Duration::from_secs(14), false, 90));
+        assert!(d.should_leave(t0 + Duration::from_secs(15), false, 90));
+
+        // Cache da janela em primeiro plano: reutiliza no mesmo (hwnd, pid) e invalida ao mudar qualquer um.
+        let mut resolves = 0u32;
+        let first = fg_cached_in(&mut d.fg_cache, 100, 500, |_| {
+            resolves += 1;
+            Some(r"D:\Steam\steamapps\common\Hades\Hades.exe".into())
+        });
+        assert_eq!(resolves, 1);
+        assert_eq!(first, Some((r"D:\Steam\steamapps\common\Hades\Hades.exe", "Hades.exe", false, true)));
+
+        let second = fg_cached_in(&mut d.fg_cache, 100, 500, |_| {
+            resolves += 1;
+            Some(r"C:\wrong.exe".into())
+        });
+        assert_eq!(resolves, 1, "cache hit must skip image_path lookup");
+        assert_eq!(second.map(|v| v.1), Some("Hades.exe"));
+
+        // Mudou PID (mesmo HWND reciclado) -> invalida.
+        let third = fg_cached_in(&mut d.fg_cache, 100, 501, |_| {
+            resolves += 1;
+            Some(r"C:\Program Files\Chrome\chrome.exe".into())
+        });
+        assert_eq!(resolves, 2);
+        assert_eq!(third.map(|v| (v.1, v.2, v.3)), Some(("chrome.exe", true, false)));
+
+        // Mudou HWND -> invalida.
+        let fourth = fg_cached_in(&mut d.fg_cache, 200, 501, |_| {
+            resolves += 1;
+            Some(r"C:\Games\Indie.exe".into())
+        });
+        assert_eq!(resolves, 3);
+        assert_eq!(fourth.map(|v| v.1), Some("Indie.exe"));
+    }
+
+    #[test]
+    fn power_ext_config_defaults_sanitize_and_roundtrip() {
+        let def: PowerExtConfig = serde_json::from_str("{}").expect("empty json uses defaults");
+        assert_eq!(def, PowerExtConfig::default());
+        assert_eq!(def.alt_tab_hold_secs, 90);
+        assert!(!def.thermal_guard_on);
+        assert_eq!(def.thermal_limit_c, 88);
+        assert_eq!(def.thermal_hyst_c, 5);
+        assert!(!def.battery_eco_on);
+
+        let dirty = PowerExtConfig {
+            alt_tab_hold_secs: 999,
+            thermal_guard_on: true,
+            thermal_limit_c: 40,
+            thermal_hyst_c: 99,
+            battery_eco_on: true,
+        }
+        .sanitized();
+        assert_eq!(dirty.alt_tab_hold_secs, 300);
+        assert_eq!(dirty.thermal_limit_c, 75);
+        assert_eq!(dirty.thermal_hyst_c, 12);
+
+        let path = std::env::temp_dir().join(format!("prisma_power_ext_test_{}.json", std::process::id()));
+        save_ext_to(&path, &dirty).expect("save power_ext.json");
+        let loaded = load_ext_from(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded, dirty);
+    }
+
+    #[test]
+    fn battery_eco_guard_transitions_and_journal_roundtrip() {
+        let mut b = BatteryEcoGuard::default();
+        assert_eq!(b.step(true, true, Some(true), Mode::Rest, true, false), BatteryEcoAction::None);
+        // No tick exato de Event::Leave, adia Engage para `app.rs` aplicar `plan_rest` antes.
+        assert_eq!(b.step(true, true, Some(false), Mode::Rest, true, true), BatteryEcoAction::None);
+        assert_eq!(b.step(true, true, Some(false), Mode::Rest, true, false), BatteryEcoAction::Engage);
+        b.saved = Some(BatteryEcoSaved {
+            prev_scheme: None,
+            tuned_scheme: BALANCED,
+            orig_dc_epp: 50,
+            orig_dc_boost: 3,
+        });
+        assert_eq!(b.step(true, true, Some(false), Mode::Rest, true, false), BatteryEcoAction::None);
+        // Com troca automática ligada, entrar em jogo devolve DC sem sobrescrever plano de jogo.
+        assert_eq!(
+            b.step(true, true, Some(false), Mode::Game, true, false),
+            BatteryEcoAction::Restore { restore_scheme: false }
+        );
+        // Com plano fixo (`power_auto == false`), entrar em jogo devolve também o plano fixo anterior.
+        assert_eq!(
+            b.step(true, true, Some(false), Mode::Game, false, false),
+            BatteryEcoAction::Restore { restore_scheme: true }
+        );
+        // Plugou na tomada em repouso: devolve esquema e valores.
+        assert_eq!(
+            b.step(true, true, Some(true), Mode::Rest, true, false),
+            BatteryEcoAction::Restore { restore_scheme: true }
+        );
+
+        let j = GuardJournal {
+            thermal: Some(JournalBoost { scheme: BALANCED_ID.into(), ac: 2, dc: 4 }),
+            battery: Some(JournalBattery {
+                prev_scheme: Some(BALANCED_ID.into()),
+                tuned_scheme: HIGH_PERF_ID.into(),
+                orig_dc_epp: 65,
+                orig_dc_boost: 3,
+            }),
+        };
+        let jp = std::env::temp_dir().join(format!("prisma_guard_journal_test_{}.json", std::process::id()));
+        save_json_atomic(&jp, &j).expect("save guard journal");
+        assert_eq!(load_journal_from(&jp), Some(j));
+        let _ = std::fs::remove_file(&jp);
     }
 }

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{s, w};
 use windows::Win32::Foundation::*;
@@ -31,6 +31,8 @@ const THREADS_SHOWN: usize = 12;
 const WORST_SHOWN: usize = 10;
 /// Daqui para cima, a leitura final aponta o gargalo.
 const BUSY: f32 = 90.0;
+/// Intervalo de descarga em disco dos CSVs durante a sessão (evita 3 flush/s em gameplay).
+const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
 const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
@@ -59,6 +61,7 @@ pub(crate) struct BgOffender {
 struct NtProcessQuery {
     buf: Vec<u8>,
     prev_proc_time: HashMap<u32, u64>,
+    scratch_proc_time: HashMap<u32, u64>,
     own_pid: u32,
 }
 
@@ -67,6 +70,7 @@ impl Default for NtProcessQuery {
         Self {
             buf: vec![0u8; 256 * 1024],
             prev_proc_time: HashMap::with_capacity(128),
+            scratch_proc_time: HashMap::with_capacity(128),
             own_pid: std::process::id(),
         }
     }
@@ -75,13 +79,35 @@ impl Default for NtProcessQuery {
 impl NtProcessQuery {
     fn clear(&mut self) {
         self.prev_proc_time.clear();
+        self.scratch_proc_time.clear();
     }
 
-    /// Retorna `(threads_do_alvo: Vec<(tid, kernel_100ns, user_100ns)>, top_bg_offender)`.
-    fn sample(&mut self, target_pid: u32, span_100ns: Option<f32>) -> (Vec<(u32, u64, u64)>, Option<BgOffender>) {
-        let mut target_threads = Vec::new();
+    /// Registra o tempo acumulado de um processo externo no mapa de trabalho (zero alocação)
+    /// e devolve o % de núcleo consumido quando passou de 10%.
+    fn record_bg_proc(&mut self, pid: u32, total: u64, span_100ns: Option<f32>) -> Option<f32> {
+        let mut hit = None;
+        if let (Some(span), Some(&prev)) = (span_100ns, self.prev_proc_time.get(&pid)) {
+            if span > 0.0 && total > prev {
+                let pct = total.saturating_sub(prev) as f32 / span * 100.0;
+                if pct >= 10.0 {
+                    hit = Some(pct);
+                }
+            }
+        }
+        self.scratch_proc_time.insert(pid, total);
+        hit
+    }
+
+    /// Troca os mapas `prev_proc_time` <-> `scratch_proc_time` sem realocar a tabela hash.
+    fn finish_proc_pass(&mut self) {
+        std::mem::swap(&mut self.prev_proc_time, &mut self.scratch_proc_time);
+    }
+
+    /// Preenche `target_threads` (`(tid, kernel_100ns, user_100ns)`) reutilizando o vetor e devolve `top_bg_offender`.
+    fn sample_into(&mut self, target_pid: u32, span_100ns: Option<f32>, target_threads: &mut Vec<(u32, u64, u64)>) -> Option<BgOffender> {
+        target_threads.clear();
         let Some(query) = nt_query_system_info() else {
-            return (target_threads, None);
+            return None;
         };
         unsafe {
             const MAX_RETRIES: usize = 8;
@@ -101,25 +127,25 @@ impl NtProcessQuery {
                         .max(self.buf.len().saturating_mul(2))
                         .min(MAX_BUF);
                     if next <= self.buf.len() {
-                        return (target_threads, None);
+                        return None;
                     }
                     self.buf.resize(next, 0);
                     continue;
                 }
                 if st != 0 {
-                    return (target_threads, None);
+                    return None;
                 }
                 ok = true;
                 break;
             }
             if !ok {
-                return (target_threads, None);
+                return None;
             }
             let buf_start = self.buf.as_ptr() as usize;
             let buf_len = self.buf.len();
             let buf_end = buf_start.saturating_add(buf_len);
             let mut off = 0usize;
-            let mut next_times = HashMap::with_capacity(self.prev_proc_time.len().max(64));
+            self.scratch_proc_time.clear();
             let mut best_bg: Option<BgOffender> = None;
 
             while off + 256 <= buf_len {
@@ -150,28 +176,24 @@ impl NtProcessQuery {
                         }
                     }
                 } else if pid != 0 && pid != 4 && pid != self.own_pid {
-                    if let (Some(span), Some(&prev)) = (span_100ns, self.prev_proc_time.get(&pid)) {
-                        if span > 0.0 && total > prev {
-                            let pct = total.saturating_sub(prev) as f32 / span * 100.0;
-                            if pct >= 10.0 && best_bg.as_ref().is_none_or(|b| pct > b.cpu_pct) {
-                                let ptr_addr = name_ptr as usize;
-                                let byte_len = name_len.saturating_mul(2);
-                                let valid_name = !name_ptr.is_null()
-                                    && name_len > 0
-                                    && name_len <= 260
-                                    && ptr_addr % std::mem::align_of::<u16>() == 0
-                                    && ptr_addr >= buf_start
-                                    && ptr_addr.checked_add(byte_len).is_some_and(|e| e <= buf_end);
-                                let name = if !valid_name {
-                                    format!("pid:{pid}")
-                                } else {
-                                    String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_len))
-                                };
-                                best_bg = Some(BgOffender { pid, name, cpu_pct: pct });
-                            }
+                    if let Some(pct) = self.record_bg_proc(pid, total, span_100ns) {
+                        if best_bg.as_ref().is_none_or(|b| pct > b.cpu_pct) {
+                            let ptr_addr = name_ptr as usize;
+                            let byte_len = name_len.saturating_mul(2);
+                            let valid_name = !name_ptr.is_null()
+                                && name_len > 0
+                                && name_len <= 260
+                                && ptr_addr % std::mem::align_of::<u16>() == 0
+                                && ptr_addr >= buf_start
+                                && ptr_addr.checked_add(byte_len).is_some_and(|e| e <= buf_end);
+                            let name = if !valid_name {
+                                format!("pid:{pid}")
+                            } else {
+                                String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_len))
+                            };
+                            best_bg = Some(BgOffender { pid, name, cpu_pct: pct });
                         }
                     }
-                    next_times.insert(pid, total);
                 }
 
                 if next == 0 {
@@ -183,8 +205,8 @@ impl NtProcessQuery {
                 }
                 off = next_off;
             }
-            self.prev_proc_time = next_times;
-            (target_threads, best_bg)
+            self.finish_proc_pass();
+            best_bg
         }
     }
 }
@@ -214,7 +236,7 @@ enum Msg {
 }
 
 pub struct Log {
-    tx: Sender<Msg>,
+    tx: Option<Sender<Msg>>,
     thread: Option<JoinHandle<()>>,
     pub dir: PathBuf,
     /// Segundos com quadros: é tempo de jogo, não de relógio.
@@ -255,6 +277,7 @@ struct Writer {
     threads: BufWriter<File>,
     read_threads: bool,
     begin: Instant,
+    last_flush: Instant,
     ms_per_tick: f64,
     first: Option<i64>,
     last: i64,
@@ -305,6 +328,7 @@ pub(crate) struct ThreadSampler {
     cached: HashMap<u32, CachedThreadName>,
     epoch: u64,
     nt_query: NtProcessQuery,
+    threads_scratch: Vec<(u32, u64, u64)>,
     sampled: Option<Instant>,
 }
 
@@ -313,6 +337,7 @@ impl ThreadSampler {
         self.times.clear();
         self.cached.clear();
         self.nt_query.clear();
+        self.threads_scratch.clear();
         self.sampled = None;
     }
 
@@ -323,8 +348,7 @@ impl ThreadSampler {
     fn sample_bg_only(&mut self, pid: u32) -> Option<BgOffender> {
         let span = self.sampled.map(|s| s.elapsed().as_secs_f32() * 1e7);
         self.sampled = Some(Instant::now());
-        let (_, bg) = self.nt_query.sample(pid, span);
-        bg
+        self.nt_query.sample_into(pid, span, &mut self.threads_scratch)
     }
 
     /// Núcleo compartilhado entre Radar ao vivo e `Writer` de log: consulta o snapshot único do kernel,
@@ -342,8 +366,8 @@ impl ThreadSampler {
         self.epoch = self.epoch.wrapping_add(1);
         let cur_epoch = self.epoch;
 
-        let (threads, bg) = self.nt_query.sample(pid, span);
-        for (tid, k, u) in threads {
+        let bg = self.nt_query.sample_into(pid, span, &mut self.threads_scratch);
+        for &(tid, k, u) in &self.threads_scratch {
             let entry = self.cached.entry(tid).or_insert_with(|| {
                 let name = unsafe {
                     if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) {
@@ -386,7 +410,23 @@ unsafe fn thread_name(h: HANDLE) -> String {
     text.replace([',', '\n', '\r'], " ")
 }
 
+fn should_flush(last_flush: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_flush) >= FLUSH_INTERVAL
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.flush_all();
+    }
+}
+
 impl Writer {
+    fn flush_all(&mut self) {
+        let _ = self.seconds.flush();
+        let _ = self.frames.flush();
+        let _ = self.threads.flush();
+    }
+
     fn second(&mut self, s: &Second) {
         let t = self.begin.elapsed().as_secs_f32();
         if self.rows == 0 {
@@ -504,9 +544,11 @@ impl Writer {
             self.samples.push(sample);
             self.sample_top_threads.push((t_rel, top_name));
         }
-        let _ = self.seconds.flush();
-        let _ = self.frames.flush();
-        let _ = self.threads.flush();
+        let now = Instant::now();
+        if should_flush(self.last_flush, now) {
+            self.flush_all();
+            self.last_flush = now;
+        }
     }
 
     /// Uso direto de cada thread do jogo via `ThreadSampler` compartilhado.
@@ -534,6 +576,7 @@ impl Writer {
     }
 
     fn finish(&mut self, tail: &str, ctx: StutterCtx) {
+        self.flush_all();
         let Ok(mut out) = std::fs::OpenOptions::new().append(true).open(&self.summary) else { return };
         let _ = writeln!(out, "\n{tail}");
         let line = |out: &mut File, name: &str, value: String| {
@@ -566,6 +609,13 @@ impl Writer {
         if let Some(dir) = self.summary.parent() {
             write_stutters_csv(dir, &rep.spikes, &self.sample_top_threads);
             if fps_avg > 0.0 {
+                let dominant_cause = rep
+                    .findings
+                    .iter()
+                    .max_by(|a, b| a.count.cmp(&b.count).then_with(|| a.worst_ms.total_cmp(&b.worst_ms)))
+                    .map(|f| f.cause.short_title().to_string())
+                    .unwrap_or_default();
+                let duration_s = self.begin.elapsed().as_secs().min(u32::MAX as u64) as u32;
                 let m = super::engine_opt::SessionMetric {
                     ts_unix: super::engine_opt::now_unix(),
                     fps_avg,
@@ -573,6 +623,8 @@ impl Writer {
                     low01,
                     stutter_pct: rep.stutter_pct,
                     spikes: rep.gameplay_spikes,
+                    dominant_cause,
+                    duration_s,
                 };
                 if let Ok(json) = serde_json::to_string(&m) {
                     let _ = std::fs::write(dir.join("metrics.json"), json);
@@ -681,13 +733,15 @@ impl Log {
         unsafe {
             let _ = QueryPerformanceFrequency(&mut f);
         }
+        let now = Instant::now();
         let mut w = Writer {
             summary,
             seconds: open("segundos.csv")?,
             frames: open("quadros.csv")?,
             threads: open("threads.csv")?,
             read_threads: threads,
-            begin: Instant::now(),
+            begin: now,
+            last_flush: now,
             ms_per_tick: 1000.0 / f.max(1) as f64,
             first: None,
             last: 0,
@@ -720,21 +774,33 @@ impl Log {
                 }
             })
             .ok()?;
-        Some(Self { tx, thread: Some(thread), dir, seen: 0, limit, gen_secs: 0, gen_max: 0, lossless: false })
+        Some(Self { tx: Some(tx), thread: Some(thread), dir, seen: 0, limit, gen_secs: 0, gen_max: 0, lossless: false })
     }
 
     pub fn second(&self, s: Second) {
-        let _ = self.tx.send(Msg::Second(Box::new(s)));
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Msg::Second(Box::new(s)));
+        }
     }
 
     /// Fecha os arquivos com o resumo final. `tail` traz o que só se soube durante o jogo.
     pub fn finish(mut self, tail: String, ctx: StutterCtx) -> PathBuf {
-        let _ = self.tx.send(Msg::End(tail, ctx));
-        drop(self.tx);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Msg::End(tail, ctx));
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        self.dir
+        std::mem::take(&mut self.dir)
+    }
+}
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -822,5 +888,39 @@ mod tests {
         assert!(load.top_pct >= 0.0);
         sampler.clear();
         assert!(sampler.cached.is_empty());
+    }
+
+    #[test]
+    fn swapped_proc_time_maps_compute_accurate_deltas_without_realloc() {
+        let mut q = NtProcessQuery::default();
+        // Passo 1: popula linha de base (sem delta ainda)
+        q.scratch_proc_time.clear();
+        assert_eq!(q.record_bg_proc(4242, 10_000_000, Some(10_000_000.0)), None);
+        assert_eq!(q.record_bg_proc(9999, 5_000_000, Some(10_000_000.0)), None);
+        q.finish_proc_pass();
+
+        // Passo 2: pid 4242 consumiu 25% de 1 núcleo em 1 s; pid 9999 consumiu 5% (abaixo do limiar de 10%)
+        q.scratch_proc_time.clear();
+        let p1 = q.record_bg_proc(4242, 12_500_000, Some(10_000_000.0)).expect("25% hit");
+        assert!((p1 - 25.0).abs() < 0.01);
+        assert_eq!(q.record_bg_proc(9999, 5_500_000, Some(10_000_000.0)), None);
+        q.finish_proc_pass();
+
+        // Passo 3: pid 4242 encerrou e não aparece; novo pid 7777 entra; capacidade permanece pré-alocada
+        q.scratch_proc_time.clear();
+        assert_eq!(q.record_bg_proc(7777, 1_000_000, Some(10_000_000.0)), None);
+        q.finish_proc_pass();
+        assert!(!q.prev_proc_time.contains_key(&4242));
+        assert!(q.prev_proc_time.contains_key(&7777));
+        assert!(q.prev_proc_time.capacity() >= 128 && q.scratch_proc_time.capacity() >= 128);
+    }
+
+    #[test]
+    fn flush_interval_batches_at_ten_seconds() {
+        let t0 = Instant::now();
+        assert!(!should_flush(t0, t0 + Duration::from_secs(1)));
+        assert!(!should_flush(t0, t0 + Duration::from_secs(9)));
+        assert!(should_flush(t0, t0 + Duration::from_secs(10)));
+        assert!(should_flush(t0, t0 + Duration::from_secs(15)));
     }
 }
