@@ -1,13 +1,361 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use super::*;
 use crate::app::{WM_CFG_EXPORT, WM_CFG_IMPORT};
 use crate::cfg_bundle::{self, Feature, ImportPreview};
-use crate::config::Defaults;
+use crate::config::{Config, Defaults, Hotkey};
 use crate::i18n::tr;
+
+struct HkSummaryCache {
+    sig: u64,
+    lang: u8,
+    has_dups: bool,
+    body: String,
+}
 
 thread_local! {
     static FUNCS_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+    static HK_CACHE: RefCell<Option<HkSummaryCache>> = const { RefCell::new(None) };
+}
+
+fn open_data_dir() {
+    let dir = crate::config::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new(crate::sys::system_tool("explorer")).arg(&dir).spawn();
+}
+
+fn fnv_u64(mut h: u64, v: u64) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn fnv_hk(h: u64, hk: Hotkey) -> u64 {
+    fnv_u64(h, ((hk.mods as u64) << 32) | (hk.vk as u64))
+}
+
+fn hotkey_cfg_sig(cfg: &Config) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for hk in [
+        cfg.hk_fullscreen,
+        cfg.hk_widget,
+        cfg.hk_optimize,
+        cfg.hk_shot,
+        cfg.hk_shot_full,
+        cfg.hk_shot_win,
+        cfg.hk_shot_mon,
+        cfg.hk_record,
+        cfg.hk_record_full,
+        cfg.hk_replay,
+        cfg.hk_meter_compact,
+        cfg.hk_meter_full,
+        cfg.hk_meter_off,
+        cfg.hk_log,
+        cfg.hk_meter_keys,
+        cfg.hk_limit_toggle,
+        cfg.hk_limit_up,
+        cfg.hk_limit_down,
+        cfg.hk_force,
+        cfg.hk_explorer,
+        cfg.hk_show,
+        cfg.hk_macro,
+        cfg.hk_hdr_menu,
+        cfg.hk_shader[0],
+        cfg.hk_shader[1],
+        cfg.hk_find,
+    ] {
+        h = fnv_hk(h, hk);
+    }
+    h = fnv_u64(h, cfg.search_on as u64);
+    h = fnv_u64(h, cfg.funcs_off.len() as u64);
+    for &b in &cfg.funcs_off {
+        h = fnv_u64(h, b as u64);
+    }
+    h = fnv_u64(h, cfg.snd_keys.len() as u64);
+    for k in cfg.snd_keys.iter().take(crate::app::SND_KEYS_MAX) {
+        h = fnv_hk(h, k.key);
+    }
+    h = fnv_u64(h, cfg.run_keys.len() as u64);
+    for k in cfg.run_keys.iter().take(crate::app::RUN_KEYS_MAX) {
+        h = fnv_hk(h, k.key);
+        for &b in k.path.as_bytes() {
+            h = fnv_u64(h, b as u64);
+        }
+        h ^= 0xff;
+    }
+    h = fnv_u64(h, cfg.act_keys.len() as u64);
+    for &(n, k) in &cfg.act_keys {
+        h = fnv_u64(h, n as u64);
+        h = fnv_hk(h, k);
+    }
+    h
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct GlobalHotkeySummary {
+    active_count: usize,
+    duplicates: Vec<(Hotkey, Vec<Cow<'static, str>>)>,
+}
+
+fn inspect_global_hotkeys(cfg: &Config) -> GlobalHotkeySummary {
+    let mut entries: Vec<(Page, Hotkey, Cow<'static, str>)> = Vec::with_capacity(32);
+    entries.extend([
+        (Page::Fullscreen, cfg.hk_fullscreen, Cow::Borrowed("Fullscreenizer")),
+        (Page::Widget, cfg.hk_widget, Cow::Borrowed("Widget")),
+        (Page::Optimize, cfg.hk_optimize, Cow::Borrowed("Otimizar")),
+        (Page::Capture, cfg.hk_shot, Cow::Borrowed("Foto da área")),
+        (Page::Capture, cfg.hk_shot_full, Cow::Borrowed("Foto da tela inteira")),
+        (Page::Capture, cfg.hk_shot_win, Cow::Borrowed("Foto da janela")),
+        (Page::Capture, cfg.hk_shot_mon, Cow::Borrowed("Foto do monitor do mouse")),
+        (Page::Capture, cfg.hk_record, Cow::Borrowed("Gravar janela")),
+        (Page::Capture, cfg.hk_record_full, Cow::Borrowed("Gravar tela")),
+        (Page::Capture, cfg.hk_replay, Cow::Borrowed("Replay")),
+        (Page::Meter, cfg.hk_meter_compact, Cow::Borrowed("Medidor compacto")),
+        (Page::Meter, cfg.hk_meter_full, Cow::Borrowed("Medidor completo")),
+        (Page::Meter, cfg.hk_meter_off, Cow::Borrowed("Esconder medidor")),
+        (Page::Meter, cfg.hk_log, Cow::Borrowed("Registro de dados")),
+        (Page::Meter, cfg.hk_meter_keys, Cow::Borrowed("Controles do medidor")),
+        (Page::Meter, cfg.hk_limit_toggle, Cow::Borrowed("Ligar o limitador")),
+        (Page::Meter, cfg.hk_limit_up, Cow::Borrowed("Aumentar o limite")),
+        (Page::Meter, cfg.hk_limit_down, Cow::Borrowed("Diminuir o limite")),
+        (Page::Adjust, cfg.hk_force, Cow::Borrowed("Fechar à força")),
+        (Page::Adjust, cfg.hk_explorer, Cow::Borrowed("Reiniciar o Explorer")),
+        (Page::Adjust, cfg.hk_show, Cow::Borrowed("Mostrar ou esconder o Prisma")),
+        (Page::Controllers, cfg.hk_macro, Cow::Borrowed("Gravar macro e parar")),
+        (Page::Hdr, cfg.hk_hdr_menu, Cow::Borrowed("Menu do HDR no jogo")),
+        (Page::Shaders, cfg.hk_shader[0], Cow::Borrowed("Shader liga / desliga")),
+        (Page::Shaders, cfg.hk_shader[1], Cow::Borrowed("Menu do shader no jogo")),
+    ]);
+    if cfg.search_on {
+        entries.push((Page::Search, cfg.hk_find, Cow::Borrowed("Pesquisar arquivos")));
+    }
+    for k in cfg.snd_keys.iter().take(crate::app::SND_KEYS_MAX) {
+        entries.push((Page::Volume, k.key, Cow::Borrowed("Aparelho padrão")));
+    }
+    for k in cfg.run_keys.iter().take(crate::app::RUN_KEYS_MAX) {
+        let lbl = if k.path.is_empty() {
+            Cow::Borrowed("Abrir programa")
+        } else {
+            Cow::Owned(format!("Abrir {}", crate::sys::procs::exe_name(&k.path)))
+        };
+        entries.push((Page::Shortcuts, k.key, lbl));
+    }
+    for &(n, k) in &cfg.act_keys {
+        let p = if n == crate::sys::remap::DIAG_LIVE {
+            Page::Diag
+        } else if n >= crate::sys::remap::PAGES && n < crate::sys::remap::MACRO_REC {
+            nav_page((n - crate::sys::remap::PAGES) as usize).map_or(Page::Shortcuts, |x| x.0)
+        } else {
+            Page::Shortcuts
+        };
+        entries.push((p, k, Cow::Borrowed(crate::sys::remap::action_name(n))));
+    }
+
+    let mut active_count = 0usize;
+    let mut order: Vec<(u32, u32)> = Vec::new();
+    let mut by_key: HashMap<(u32, u32), Vec<Cow<'static, str>>> = HashMap::new();
+    for (page, hk, name) in entries {
+        if hk.vk == 0 || !is_on(cfg, page) {
+            continue;
+        }
+        active_count += 1;
+        let k = (hk.mods, hk.vk);
+        if !by_key.contains_key(&k) {
+            order.push(k);
+        }
+        by_key.entry(k).or_default().push(name);
+    }
+    let duplicates = order
+        .into_iter()
+        .filter_map(|k| {
+            let names = by_key.remove(&k)?;
+            (names.len() >= 2).then_some((Hotkey::new(k.0, k.1), names))
+        })
+        .collect();
+    GlobalHotkeySummary { active_count, duplicates }
+}
+
+fn format_hk_summary_body(s: &GlobalHotkeySummary) -> String {
+    if s.duplicates.is_empty() {
+        tr("{n} atalhos globais ativos · nenhum conflito detectado.")
+            .replace("{n}", &s.active_count.to_string())
+    } else {
+        let mut out = tr("{n} atalhos globais ativos · {d} combinação(ões) repetida(s):")
+            .replace("{n}", &s.active_count.to_string())
+            .replace("{d}", &s.duplicates.len().to_string());
+        for (hk, names) in s.duplicates.iter().take(4) {
+            let joined = names.iter().map(|n| tr(n.as_ref()).into_owned()).collect::<Vec<_>>().join(", ");
+            out.push_str(&format!("\n• {}: {joined}", hk.label()));
+        }
+        out
+    }
+}
+
+fn cached_hk_summary(cfg: &Config) -> (bool, String) {
+    let sig = hotkey_cfg_sig(cfg);
+    let lang = crate::i18n::lang();
+    HK_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        if let Some(cached) = g.as_ref() {
+            if cached.sig == sig && cached.lang == lang {
+                return (cached.has_dups, cached.body.clone());
+            }
+        }
+        let s = inspect_global_hotkeys(cfg);
+        let has_dups = !s.duplicates.is_empty();
+        let body = format_hk_summary_body(&s);
+        *g = Some(HkSummaryCache { sig, lang, has_dups, body: body.clone() });
+        (has_dups, body)
+    })
+}
+
+fn apply_funcs_batch(app: &mut App, mut want: impl FnMut(Page) -> bool) {
+    let mut changed = Vec::new();
+    for n in NAV.iter().filter(|n| exists(n.0) && !ALWAYS.contains(&n.0)) {
+        let on = want(n.0);
+        if is_on(&app.cfg, n.0) != on {
+            set_on(&mut app.cfg, n.0, on);
+            changed.push((n.0, on));
+        }
+    }
+    if changed.is_empty() {
+        return;
+    }
+    app.cfg.save();
+    for (p, on) in changed {
+        app.sync_func(p, on);
+    }
+    app.register_hotkeys();
+    app.apply_pads();
+    app.refresh_page();
+    app.invalidate();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FuncPreset {
+    Full,
+    Gaming,
+    Maintenance,
+    Essential,
+}
+
+impl FuncPreset {
+    const ALL: [Self; 4] = [Self::Full, Self::Gaming, Self::Maintenance, Self::Essential];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Gaming => "gaming",
+            Self::Maintenance => "maint",
+            Self::Essential => "ess",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Completo",
+            Self::Gaming => "Jogos",
+            Self::Maintenance => "Manutenção",
+            Self::Essential => "Essencial",
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Self::Full => OK,
+            Self::Gaming => VIOLET,
+            Self::Maintenance => ACCENT,
+            Self::Essential => TEXT2,
+        }
+    }
+
+    fn includes(self, p: Page) -> bool {
+        if ALWAYS.contains(&p) {
+            return true;
+        }
+        match self {
+            Self::Full => true,
+            Self::Gaming => matches!(
+                p,
+                Page::Performance
+                    | Page::Optimize
+                    | Page::Energy
+                    | Page::Games
+                    | Page::Meter
+                    | Page::Fullscreen
+                    | Page::Hdr
+                    | Page::Nvidia
+                    | Page::Capture
+                    | Page::Shaders
+                    | Page::Volume
+                    | Page::Controllers
+                    | Page::Shortcuts
+                    | Page::Widget
+            ),
+            Self::Maintenance => matches!(
+                p,
+                Page::Performance
+                    | Page::Storage
+                    | Page::Analyze
+                    | Page::Startup
+                    | Page::Services
+                    | Page::Uninstall
+                    | Page::Search
+                    | Page::Diag
+                    | Page::Tweaks
+                    | Page::Tools
+                    | Page::Copies
+                    | Page::Downloads
+                    | Page::Backup
+                    | Page::Updates
+                    | Page::Reminders
+            ),
+            Self::Essential => matches!(
+                p,
+                Page::Performance | Page::Search | Page::Volume | Page::Shortcuts | Page::Capture
+            ),
+        }
+    }
+}
+
+fn matches_preset(cfg: &Config, preset: FuncPreset) -> bool {
+    NAV.iter()
+        .filter(|n| exists(n.0) && !ALWAYS.contains(&n.0))
+        .all(|n| is_on(cfg, n.0) == preset.includes(n.0))
+}
+
+#[cfg(test)]
+fn apply_preset_to_cfg(cfg: &mut Config, preset: FuncPreset) {
+    for n in NAV.iter().filter(|n| exists(n.0) && !ALWAYS.contains(&n.0)) {
+        set_on(cfg, n.0, preset.includes(n.0));
+    }
+}
+
+fn func_matches_query(label: &str, desc: &str, needle: &[u8], cur_lang: u8, buf: &mut Vec<u8>) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut hit = |text: &str| -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        buf.clear();
+        crate::sys::index::fold(text, buf);
+        buf.windows(needle.len()).any(|w| w == needle)
+    };
+    if hit(label) || hit(desc) {
+        return true;
+    }
+    if cur_lang != crate::i18n::PT {
+        let tl = tr(label);
+        let td = tr(desc);
+        return hit(&tl) || hit(&td);
+    }
+    false
 }
 
 /// Cartão de destaque com lavagem tonal única da cor semântica (sem gradiente arco-íris).
@@ -106,13 +454,19 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
         ("Versão portátil", "Roda de qualquer pasta. As configurações ficam ao lado do programa, em PrismaData.", "Portátil", ACCENT)
     };
     let hero_iw = cw - 32.0;
+    let data_btn_w = (measure("Abrir pasta de dados", 13.0, Weight::Regular, None).0 + 24.0).clamp(156.0, 212.0);
+    let inst_col_w = ((cw - 44.0) / 2.0).floor();
+    let inst_rw = cw - 32.0 - inst_col_w - 12.0;
+    let inst_elev_w = (measure("Reabrir como administrador", 13.5, Weight::Semibold, None).0 + 24.0).clamp(180.0, inst_rw.min(250.0));
+    let inst_data_wrap = app.installed && !app.elevated && (inst_elev_w + 8.0 + data_btn_w > inst_rw);
+    let port_btns_w = 186.0 + 10.0 + data_btn_w + if !app.elevated { 10.0 + 228.0 } else { 0.0 };
+    let port_wrap_btns = !app.installed && port_btns_w > hero_iw;
     let hero_h = if app.installed {
-        152.0
+        if inst_data_wrap { 190.0 } else { 152.0 }
     } else {
         let port_hint = "Instalar libera o início com o Windows, o menu no botão direito do Explorer e a troca do Gerenciador de Tarefas.";
         let ph = wrap_h_tr(port_hint, 13.0, hero_iw);
-        let need_wrap_admin = cw < 780.0 && !app.elevated;
-        62.0 + ph + 12.0 + 42.0 + if need_wrap_admin { 40.0 } else { 0.0 } + 14.0
+        62.0 + ph + 12.0 + 42.0 + if port_wrap_btns { 44.0 } else { 0.0 } + 40.0 + 12.0
     };
 
     let tm_on = app.replaces_tm || app.cfg.tm_hook;
@@ -147,6 +501,9 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     let row2_h = tm_h.max(paste_h);
 
     // Linha 3: Atalhos gerais (esquerda) + Idioma, avisos e aparência (direita)
+    let (hk_has_dups, hk_sum_body) = cached_hk_summary(&app.cfg);
+    let hk_sum_title = if hk_has_dups { "Conflito de atalhos globais" } else { "" };
+    let hk_sum_h = 10.0 + Ui::banner_h(half - 32.0, hk_sum_title, &hk_sum_body);
     let hk_err_body = if app.hk_errors.is_empty() {
         String::new()
     } else {
@@ -157,7 +514,7 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     } else {
         12.0 + Ui::banner_h(half - 32.0, "Atalhos que não funcionaram", &hk_err_body)
     };
-    let hk_card_h = 62.0 + 4.0 * 68.0 + hk_err_h + 14.0;
+    let hk_card_h = 62.0 + 4.0 * 68.0 + hk_sum_h + hk_err_h + 14.0;
 
     let pref_iw = right_w - 32.0;
     let lang_note = "Em Espanhol, Russo e Chinês simplificado, o Guia e as Novidades permanecem em inglês.";
@@ -224,7 +581,7 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
         ui.tip(exp_r, "Adiciona Pesquisar, Espaço em disco, Compartilhar no Prisma e Subir para o Drive ao botão direito do Explorer.");
 
         if !app.elevated {
-            let btn_w = (measure("Reabrir como administrador", 13.5, Weight::Semibold, None).0 + 24.0).clamp(180.0, rw.min(250.0));
+            let btn_w = inst_elev_w;
             let clicked = if elev_primary {
                 ui.button_prism("elev", rect(rx, r0.y + 106.0, btn_w, 34.0), "Reabrir como administrador", true)
             } else {
@@ -233,15 +590,31 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
             if clicked {
                 crate::startup::relaunch_elevated("");
             }
+            let data_r = if inst_data_wrap {
+                rect(rx, r0.y + 146.0, data_btn_w.min(rw), 34.0)
+            } else {
+                rect(rx + btn_w + 8.0, r0.y + 106.0, data_btn_w.min((rw - btn_w - 8.0).max(120.0)), 34.0)
+            };
+            if ui.button("open-data-dir", data_r, "Abrir pasta de dados", false) {
+                open_data_dir();
+            }
         } else {
-            ui.c.text_fit(
-                rect(rx, r0.y + 104.0, rw, 38.0),
-                "Explorer: Pesquisar, Espaço em disco, Compartilhar e Subir para o Drive.",
-                12.0,
-                MUTED,
-                Align::Left,
-                Weight::Regular,
-            );
+            let data_r = rect(rx, r0.y + 106.0, data_btn_w.min(rw), 34.0);
+            if ui.button("open-data-dir", data_r, "Abrir pasta de dados", false) {
+                open_data_dir();
+            }
+            let hint_x = data_r.right() + 10.0;
+            let hint_w = r0.right() - 16.0 - hint_x;
+            if hint_w >= 140.0 {
+                ui.c.text_fit(
+                    rect(hint_x, r0.y + 104.0, hint_w, 38.0),
+                    "Pasta de config.ini, perfis e backups.",
+                    12.0,
+                    MUTED,
+                    Align::Left,
+                    Weight::Regular,
+                );
+            }
         }
     } else {
         let port_hint = "Instalar libera o início com o Windows, o menu no botão direito do Explorer e a troca do Gerenciador de Tarefas.";
@@ -262,19 +635,22 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
             app.install_now();
         }
         let mut bx = r0.x + 16.0 + inst_w + 10.0;
+        let mut cur_y = by;
         if !app.elevated {
             let ew = 228.0;
-            if ui.button("elev", rect(bx, by, ew, 38.0), "Reabrir como administrador", false) {
+            if ui.button("elev", rect(bx, cur_y, ew, 38.0), "Reabrir como administrador", false) {
                 crate::startup::relaunch_elevated("");
             }
-            bx += ew + 14.0;
+            bx += ew + 10.0;
         }
-        if cw < 780.0 && !app.elevated {
-            admin_check(ui, app, rect(r0.x + 16.0, by + 44.0, hero_iw, 34.0));
-        } else {
-            let aw = (r0.right() - 16.0 - bx).max(160.0);
-            admin_check(ui, app, rect(bx, by, aw, 38.0));
+        if port_wrap_btns {
+            cur_y += 44.0;
+            bx = r0.x + 16.0;
         }
+        if ui.button("open-data-dir", rect(bx, cur_y, data_btn_w.min(hero_iw), 38.0), "Abrir pasta de dados", false) {
+            open_data_dir();
+        }
+        admin_check(ui, app, rect(r0.x + 16.0, cur_y + 44.0, hero_iw, 34.0));
     }
     y += hero_h + 12.0;
 
@@ -458,9 +834,14 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     }
     hy += hk_row_h;
 
+    let sum_bh = Ui::banner_h(hkw, hk_sum_title, &hk_sum_body);
+    let sum_col = if hk_has_dups { WARN } else { OK };
+    ui.banner(rect(hkx, hy + 4.0, hkw, sum_bh), hk_sum_title, &hk_sum_body, sum_col);
+    hy += sum_bh + 10.0;
+
     if !app.hk_errors.is_empty() {
         let bh = Ui::banner_h(hkw, "Atalhos que não funcionaram", &hk_err_body);
-        ui.banner(rect(hkx, hy + 6.0, hkw, bh), "Atalhos que não funcionaram", &hk_err_body, WARN);
+        ui.banner(rect(hkx, hy + 4.0, hkw, bh), "Atalhos que não funcionaram", &hk_err_body, WARN);
     }
 
     // Cartão Idioma, avisos e aparência (direita)
@@ -703,7 +1084,7 @@ fn draw_update(
 fn draw_funcs_tab(ui: &mut Ui, app: &mut App, view: Rect) {
     let mut query = FUNCS_QUERY.with(|q| q.borrow().clone());
 
-    let bar = rect(view.x, view.y, view.w, 54.0);
+    let bar = rect(view.x, view.y, view.w, 90.0);
     ui.card(bar);
 
     let total_opt = NAV.iter().filter(|n| exists(n.0) && !ALWAYS.contains(&n.0)).count();
@@ -720,9 +1101,12 @@ fn draw_funcs_tab(ui: &mut Ui, app: &mut App, view: Rect) {
     let right_reserve = bw + if btn_w > 0.0 { btn_w + 10.0 } else { 0.0 } + 16.0;
     let clear_w = if query.is_empty() { 0.0 } else { 30.0 };
     let search_w = (bar.w - 32.0 - right_reserve - clear_w - if clear_w > 0.0 { 6.0 } else { 0.0 }).clamp(180.0, 380.0);
+    let q_prev = query.clone();
     ui.search("adj-func-q", rect(bar.x + 14.0, bar.y + 10.0, search_w, 34.0), &mut query, "Filtrar função por nome ou descrição…");
     if !query.is_empty() && ui.button("adj-func-clr", rect(bar.x + 14.0 + search_w + 6.0, bar.y + 10.0, clear_w, 34.0), "✕", false) {
         query.clear();
+    }
+    if query != q_prev {
         ui.reset_scroll("funcs");
     }
 
@@ -730,28 +1114,73 @@ fn draw_funcs_tab(ui: &mut Ui, app: &mut App, view: Rect) {
     if btn_w > 0.0 {
         rx -= btn_w;
         if ui.button("adj-funcs-all", rect(rx, bar.y + 11.0, btn_w, 32.0), "Religar todas", false) {
-            for n in NAV.iter().filter(|n| exists(n.0) && !ALWAYS.contains(&n.0)) {
-                if !is_on(&app.cfg, n.0) {
-                    app.set_func(n.0, true);
-                }
-            }
+            apply_funcs_batch(app, |_| true);
+            ui.s.needs_redraw = true;
         }
         rx -= 10.0;
     }
     rx -= bw;
     ui.badge_raw(rx, bar.y + 16.0, 22.0, &badge_txt, if all_on { OK } else { ACCENT });
 
-    let list_r = rect(view.x, bar.bottom() + 10.0, view.w, (view.bottom() - bar.bottom() - 10.0).max(120.0));
-    let ql = query.trim().to_lowercase();
-    let any_match = ql.is_empty()
-        || NAV.iter().any(|n| {
-            exists(n.0)
-                && (tr(n.1).to_lowercase().contains(&ql) || tr(n.3).to_lowercase().contains(&ql))
-        });
+    // Linha 2 da barra: 4 Perfis Rápidos de Funções
+    let py = bar.y + 52.0;
+    let plbl = tr("Perfis rápidos:");
+    let plbl_w = measure_raw(&plbl, 12.0, Weight::Semibold) + 10.0;
+    ui.c.text_raw(rect(bar.x + 14.0, py, plbl_w, 26.0), &plbl, 12.0, MUTED, Align::Left, Weight::Semibold);
+    let mut px = bar.x + 14.0 + plbl_w + 4.0;
+    for preset in FuncPreset::ALL {
+        let cw = Ui::pill_chip_w(preset.label());
+        if px + cw > bar.right() - 14.0 {
+            break;
+        }
+        let active = matches_preset(&app.cfg, preset);
+        if ui.pill_chip(&format!("adj-preset-{}", preset.id()), rect(px, py, cw, 26.0), preset.label(), active, preset.color()) {
+            apply_funcs_batch(app, |p| preset.includes(p));
+            ui.s.needs_redraw = true;
+        }
+        px += cw + 6.0;
+    }
 
-    if any_match {
-        super::funcs_list_filtered(ui, app, list_r, &query, true);
-    } else {
+    let list_r = rect(view.x, bar.bottom() + 10.0, view.w, (view.bottom() - bar.bottom() - 10.0).max(120.0));
+    let mut needle = Vec::new();
+    let q_trim = query.trim();
+    if !q_trim.is_empty() {
+        crate::sys::index::fold(q_trim, &mut needle);
+    }
+    let cur_lang = crate::i18n::lang();
+    let mut scratch = Vec::new();
+
+    const ROW: f32 = 82.0;
+    const CAP: f32 = 30.0;
+    let cols = if list_r.w < 540.0 { 1 } else { 2 };
+    let col = if cols == 1 { list_r.w - 14.0 } else { ((list_r.w - 28.0) / 2.0).floor() };
+    let mut cells: Vec<(Option<usize>, usize, Rect)> = Vec::new();
+    let (mut y, mut group, mut k) = (0.0, usize::MAX, 0);
+    for (i, n) in NAV.iter().enumerate().filter(|(_, n)| exists(n.0)) {
+        if !func_matches_query(n.1, n.3, &needle, cur_lang, &mut scratch) {
+            continue;
+        }
+        if group_of(i) != group {
+            group = group_of(i);
+            if k % cols != 0 {
+                y += ROW;
+            }
+            k = 0;
+            cells.push((Some(group), i, rect(list_r.x, list_r.y + y, list_r.w, CAP)));
+            y += CAP;
+        }
+        let x = if cols == 1 || k % 2 == 0 { list_r.x } else { list_r.x + col + 12.0 };
+        cells.push((None, i, rect(x, list_r.y + y, col, ROW - 8.0)));
+        k += 1;
+        if k % cols == 0 {
+            y += ROW;
+        }
+    }
+    if k % cols != 0 {
+        y += ROW;
+    }
+
+    if cells.is_empty() {
         let empty = rect(list_r.x, list_r.y, list_r.w, 60.0);
         ui.card(empty);
         ui.c.text_fit(
@@ -762,6 +1191,22 @@ fn draw_funcs_tab(ui: &mut Ui, app: &mut App, view: Rect) {
             Align::Left,
             Weight::Regular,
         );
+    } else {
+        ui.begin_scroll("funcs", list_r, y.max(1.0));
+        for (cap, i, c) in cells {
+            if let Some(g) = cap {
+                ui.c.text(rect(c.x, c.y + 6.0, c.w, c.h - 6.0), GROUPS[g].0, 12.5, MUTED, Align::Left, Weight::Semibold);
+                continue;
+            }
+            let (page, label, _, what) = NAV[i];
+            let locked = ALWAYS.contains(&page);
+            let mut on = if locked { true } else { is_on(&app.cfg, page) };
+            let tag = locked.then_some(("Sempre ativa", OK));
+            if ui.switch_tile_ex(&format!("func-{label}"), c, label, what, &mut on, !locked, tag) {
+                app.set_func(page, on);
+            }
+        }
+        ui.end_scroll();
     }
 
     FUNCS_QUERY.with(|q| *q.borrow_mut() = query);
@@ -817,7 +1262,9 @@ fn draw_export_main(ui: &mut Ui, app: &mut App, view: Rect, cw: f32) {
     let imp_sub_h = wrap_h(&imp_sub, 12.5, iw);
     let last_txt = app.cfg_ui.last_result.as_ref().map(format_last_result);
     let last_h = last_txt.as_ref().map_or(0.0, |t| 12.0 + wrap_h(t, 12.5, iw));
-    let imp_h = 48.0 + imp_sub_h + last_h + 16.0;
+    let has_undo = cfg_bundle::has_undo_backup();
+    let undo_h = if has_undo { 46.0 } else { 0.0 };
+    let imp_h = 48.0 + imp_sub_h + last_h + undo_h + 16.0;
 
     let total_h = sec_h + 12.0 + exp_h + 12.0 + imp_h + 6.0;
     ui.begin_scroll("adj-exp", view, total_h);
@@ -890,8 +1337,29 @@ fn draw_export_main(ui: &mut Ui, app: &mut App, view: Rect, cw: f32) {
     }
     iy += 36.0;
     ui.c.text_wrap_raw(rect(ix, iy, iw, imp_sub_h + 4.0), &imp_sub, 12.5, MUTED, Weight::Regular);
+    let mut next_iy = iy + imp_sub_h + 10.0;
     if let Some(txt) = &last_txt {
-        ui.c.text_wrap_raw(rect(ix, iy + imp_sub_h + 10.0, iw, last_h + 2.0), txt, 12.5, ACCENT, Weight::Regular);
+        ui.c.text_wrap_raw(rect(ix, next_iy, iw, last_h + 2.0), txt, 12.5, ACCENT, Weight::Regular);
+        next_iy += last_h;
+    }
+    if has_undo {
+        let undo_w = (measure("Desfazer última importação", 13.0, Weight::Semibold, None).0 + 26.0).clamp(210.0, iw);
+        if ui.button_tone("imp-undo", rect(ix, next_iy + 4.0, undo_w, 34.0), "Desfazer última importação", WARN, !app.cfg_ui.loading) {
+            ui.ask(
+                "imp-undo",
+                "Desfazer última importação?",
+                "O Prisma vai restaurar o snapshot automático salvo imediatamente antes da última importação (.prisma-cfg.zip).",
+            );
+        }
+        if ui.answered("imp-undo") {
+            match cfg_bundle::undo_last_import(app) {
+                Ok(s) => {
+                    let msg = tr("Importação desfeita ({f} funções restauradas).").replace("{f}", &s.functions.to_string());
+                    app.toast.info(&msg);
+                }
+                Err(e) => app.toast.info(&e),
+            }
+        }
     }
 
     ui.end_scroll();
@@ -909,8 +1377,15 @@ fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut prev
         .replace("{ver}", &preview.manifest.app_version)
         .replace("{n}", &avail.len().to_string());
     let meta_h = wrap_h(&meta, 12.5, iw);
+    let diff_txt = if preview.total_changes == 0 {
+        tr("Nenhuma alteração em relação à configuração atual.").into_owned()
+    } else {
+        tr("{c} alterações detectadas nas funções selecionadas · backup automático salvo antes de aplicar.")
+            .replace("{c}", &preview.total_changes.to_string())
+    };
+    let diff_h = wrap_h(&diff_txt, 12.0, iw);
     let rows = avail.len().div_ceil(cols).max(1) as f32;
-    let pkg_h = 46.0 + meta_h + 12.0 + 36.0 + rows * 32.0 + 14.0;
+    let pkg_h = 46.0 + meta_h + 6.0 + diff_h + 12.0 + 36.0 + rows * 32.0 + 14.0;
 
     let off_msg = if preview.off_features.is_empty() {
         String::new()
@@ -984,7 +1459,9 @@ fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut prev
     }
     py += 30.0;
     ui.c.text_wrap_raw(rect(ix, py, iw, meta_h + 4.0), &meta, 12.5, MUTED, Weight::Regular);
-    py += meta_h + 12.0;
+    py += meta_h + 6.0;
+    ui.c.text_wrap_raw(rect(ix, py, iw, diff_h + 4.0), &diff_txt, 12.0, if preview.total_changes > 0 { ACCENT } else { MUTED }, Weight::Regular);
+    py += diff_h + 12.0;
 
     ui.c.text_fit(rect(ix, py + 2.0, (iw - 252.0).max(80.0), 24.0), "Funções do pacote", 14.0, TEXT, Align::Left, Weight::Semibold);
     if ui.button("imp-none", rect(x + cw - 16.0 - 108.0, py, 108.0, 30.0), "Desmarcar", false) {
@@ -1009,12 +1486,33 @@ fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut prev
         let cx = ix + col * (col_w + 12.0);
         let cy = py + row * 32.0;
         let is_off = f.pages().iter().any(|&p| !super::is_on(&app.cfg, p));
-        let check_w = if is_off { (col_w - off_bw - 8.0).max(100.0) } else { col_w };
+        let chg = preview.feature_changes[f.index()];
+        let chg_lbl = (chg > 0).then(|| format!("+{chg}"));
+        let chg_bw = chg_lbl.as_deref().map_or(0.0, badge_raw_w);
+        let mut right_used = 0.0;
+        let show_off = is_off && col_w > off_bw + 96.0;
+        if show_off {
+            right_used += off_bw + 6.0;
+        }
+        let show_chg = chg_lbl.is_some() && col_w > right_used + chg_bw + 96.0;
+        if show_chg {
+            right_used += chg_bw + 6.0;
+        }
+        let check_w = (col_w - right_used).max(100.0);
         if ui.check(&format!("imp-{}", f.id()), rect(cx, cy, check_w, 28.0), f.label(), &mut preview.selected[f.index()]) {
             changed = true;
         }
-        if is_off && col_w > off_bw + 96.0 {
-            ui.badge(cx + col_w - off_bw, cy + 4.0, 20.0, "desligada", WARN);
+        let mut bx = cx + col_w;
+        if show_off {
+            bx -= off_bw;
+            ui.badge(bx, cy + 4.0, 20.0, "desligada", WARN);
+            bx -= 6.0;
+        }
+        if show_chg {
+            if let Some(lbl) = &chg_lbl {
+                bx -= chg_bw;
+                ui.badge_raw(bx, cy + 4.0, 20.0, lbl, ACCENT);
+            }
         }
     }
     y += pkg_h + 12.0;
@@ -1077,5 +1575,63 @@ fn draw_export_preview(ui: &mut Ui, app: &mut App, view: Rect, cw: f32, mut prev
             Ok(s) => app.toast.info(&format_last_result(&s)),
             Err(e) => app.toast.info(&e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_hotkey_inspector_counts_enabled_and_detects_duplicates() {
+        let mut cfg = Config::default();
+        let clean = inspect_global_hotkeys(&cfg);
+        assert!(clean.active_count > 0);
+        assert!(clean.duplicates.is_empty());
+
+        // Cria colisão explícita entre duas funções habilitadas.
+        cfg.hk_force = cfg.hk_fullscreen;
+        let dup = inspect_global_hotkeys(&cfg);
+        assert_eq!(dup.duplicates.len(), 1);
+        assert_eq!(dup.duplicates[0].0, cfg.hk_fullscreen);
+        assert_eq!(dup.duplicates[0].1.len(), 2);
+
+        // Desligar Fullscreen remove o atalho da contagem e elimina o conflito.
+        set_on(&mut cfg, Page::Fullscreen, false);
+        let after_off = inspect_global_hotkeys(&cfg);
+        assert!(after_off.duplicates.is_empty());
+        assert_eq!(after_off.active_count + 1, dup.active_count);
+    }
+
+    #[test]
+    fn func_presets_never_disable_always_pages_and_match_accurately() {
+        for preset in FuncPreset::ALL {
+            let mut cfg = Config::default();
+            apply_preset_to_cfg(&mut cfg, preset);
+            assert!(is_on(&cfg, Page::Monitor));
+            assert!(is_on(&cfg, Page::Adjust));
+            assert!(matches_preset(&cfg, preset));
+        }
+        let mut cfg = Config::default();
+        apply_preset_to_cfg(&mut cfg, FuncPreset::Essential);
+        assert!(is_on(&cfg, Page::Capture));
+        assert!(!is_on(&cfg, Page::Shaders));
+        assert!(!matches_preset(&cfg, FuncPreset::Full));
+    }
+
+    #[test]
+    fn func_search_matches_accent_folded_names_and_descriptions() {
+        let mut needle = Vec::new();
+        let mut buf = Vec::new();
+        crate::sys::index::fold("inicializacao", &mut needle);
+        assert!(func_matches_query("Inicialização", "Programas que abrem com o Windows.", &needle, crate::i18n::PT, &mut buf));
+
+        needle.clear();
+        crate::sys::index::fold("diagnostico", &mut needle);
+        assert!(func_matches_query("Diagnóstico", "Varredura determinística de hardware.", &needle, crate::i18n::PT, &mut buf));
+
+        needle.clear();
+        crate::sys::index::fold("inexistente", &mut needle);
+        assert!(!func_matches_query("Diagnóstico", "Varredura determinística de hardware.", &needle, crate::i18n::PT, &mut buf));
     }
 }

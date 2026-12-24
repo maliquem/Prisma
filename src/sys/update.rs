@@ -4,7 +4,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -340,16 +340,100 @@ pub fn json_text(json: &str, key: &str) -> Option<String> {
     None
 }
 
-/// "1.0.0-beta" vem antes de "1.0.0": a final ganha da prévia de mesmo número.
-/// shortcut: sufixos comparam como texto ("beta.10" < "beta.2"); trocar se houver mais de 9 prévias.
-fn parts(v: &str) -> Option<([u32; 3], bool, &str)> {
-    let (num, pre) = v.trim_start_matches('v').split_once('-').map_or((v.trim_start_matches('v'), None), |(n, p)| (n, Some(p)));
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreId<'a> {
+    Num(u64),
+    Text(&'a str),
+}
+
+impl Ord for PreId<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(_), Self::Text(_)) => Ordering::Less,
+            (Self::Text(_), Self::Num(_)) => Ordering::Greater,
+            (Self::Text(a), Self::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+        }
+    }
+}
+
+impl PartialOrd for PreId<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemVer<'a> {
+    core: [u32; 3],
+    pre: Vec<PreId<'a>>,
+}
+
+impl Ord for SemVer<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match self.core.cmp(&other.core) {
+            Ordering::Equal => match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for SemVer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Compara versões segundo SemVer 2.0 (descarta `+build`, final ganha de prévia e identificadores
+/// numéricos de pré-lançamento comparam numericamente: `"1.0.0-beta.10" > "1.0.0-beta.2"`).
+fn parts(v: &str) -> Option<SemVer<'_>> {
+    let raw = v.strip_prefix('v').unwrap_or(v);
+    let core_and_pre = match raw.split_once('+') {
+        Some((head, build)) => {
+            if build.is_empty() {
+                return None;
+            }
+            head
+        }
+        None => raw,
+    };
+    let (num, pre_str) = match core_and_pre.split_once('-') {
+        Some((n, p)) => (n, Some(p)),
+        None => (core_and_pre, None),
+    };
     let mut it = num.split('.');
-    let n = [it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?];
-    if it.next().is_some() || pre == Some("") {
+    let core = [it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?];
+    if it.next().is_some() {
         return None;
     }
-    Some((n, pre.is_none(), pre.unwrap_or("")))
+    let mut pre = Vec::new();
+    if let Some(p) = pre_str {
+        if p.is_empty() {
+            return None;
+        }
+        for ident in p.split('.') {
+            if ident.is_empty() || !ident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = ident.parse::<u64>() {
+                    pre.push(PreId::Num(n));
+                } else {
+                    pre.push(PreId::Text(ident));
+                }
+            } else {
+                pre.push(PreId::Text(ident));
+            }
+        }
+    }
+    Some(SemVer { core, pre })
 }
 
 pub fn is_newer(found: &str, have: &str) -> bool {
@@ -360,21 +444,47 @@ pub fn sha256(data: &[u8]) -> Option<String> {
     Some(super::Sha::digest(data)?.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+struct CachedVerifyKey(BCRYPT_KEY_HANDLE);
+
+// SAFETY: Chave pública ECDSA P-256 importada no CNG é imutável (somente leitura) e segura
+// para chamadas concorrentes de `BCryptVerifySignature` durante toda a vida do processo.
+unsafe impl Send for CachedVerifyKey {}
+unsafe impl Sync for CachedVerifyKey {}
+
+fn import_update_key() -> Option<CachedVerifyKey> {
+    let mut blob = [0u8; 72];
+    blob[0..4].copy_from_slice(&BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
+    blob[4..8].copy_from_slice(&32u32.to_le_bytes());
+    blob[8..72].copy_from_slice(UPDATE_KEY);
+    unsafe {
+        let mut key = BCRYPT_KEY_HANDLE::default();
+        if BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, BCRYPT_ECCPUBLIC_BLOB, &mut key, &blob, 0).is_ok() {
+            Some(CachedVerifyKey(key))
+        } else {
+            None
+        }
+    }
+}
+
+fn cached_update_key() -> Option<BCRYPT_KEY_HANDLE> {
+    static KEY: OnceLock<Option<CachedVerifyKey>> = OnceLock::new();
+    KEY.get_or_init(import_update_key).as_ref().map(|k| k.0)
+}
+
 /// Confere a assinatura de `tools/update-key.ps1`. O texto assinado junta versão e hash: uma versão
 /// antiga assinada não passa por nova, e um arquivo trocado não passa por nenhuma.
 pub fn signed(version: &str, hash: &str, sig: &[u8]) -> bool {
+    if sig.len() != 64 {
+        return false;
+    }
     let Some(digest) = super::Sha::digest(format!("Prisma {version}\n{hash}").as_bytes()) else { return false };
-    let mut blob = Vec::with_capacity(72);
-    blob.extend_from_slice(&BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
-    blob.extend_from_slice(&32u32.to_le_bytes());
-    blob.extend_from_slice(UPDATE_KEY);
     unsafe {
-        let mut key = BCRYPT_KEY_HANDLE::default();
-        if BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, BCRYPT_ECCPUBLIC_BLOB, &mut key, &blob, 0).is_err() {
-            return false;
+        if let Some(key) = cached_update_key() {
+            return BCryptVerifySignature(key, None, &digest, sig, BCRYPT_FLAGS(0)).is_ok();
         }
-        let ok = sig.len() == 64 && BCryptVerifySignature(key, None, &digest, sig, BCRYPT_FLAGS(0)).is_ok();
-        let _ = BCryptDestroyKey(key);
+        let Some(one_shot) = import_update_key() else { return false };
+        let ok = BCryptVerifySignature(one_shot.0, None, &digest, sig, BCRYPT_FLAGS(0)).is_ok();
+        let _ = BCryptDestroyKey(one_shot.0);
         ok
     }
 }
@@ -584,5 +694,30 @@ mod tests {
         assert!(!is_newer("1.0.0-beta", "1.0.0-beta"));
         assert!(is_newer("1.0.0-beta.2", "1.0.0-beta"));
         assert!(is_newer("1.0.1", "1.0.0-beta"));
+    }
+
+    #[test]
+    fn semver_prerelease_numeric_and_build_metadata() {
+        assert!(is_newer("1.0.0-beta.10", "1.0.0-beta.2"));
+        assert!(!is_newer("1.0.0-beta.2", "1.0.0-beta.10"));
+        assert!(is_newer("1.0.0-alpha.beta", "1.0.0-alpha.1"));
+        assert!(!is_newer("1.0.0-alpha.1", "1.0.0-alpha.beta"));
+        assert!(is_newer("1.0.0-alpha.1", "1.0.0-alpha"));
+        assert!(is_newer("1.0.0-rc.1+sha.abc", "1.0.0-beta.99+sha.xyz"));
+        assert!(!is_newer("1.0.0+build.2", "1.0.0+build.1"));
+        assert!(!is_newer("1.0.0-beta.2+b1", "1.0.0-beta.2+b2"));
+        assert!(!is_newer("1.0.0-", "0.9.0"));
+        assert!(!is_newer("1.0.0+", "0.9.0"));
+        assert!(!is_newer("1.0.0-beta..1", "0.9.0"));
+        assert!(!is_newer("1.0.0-.beta", "0.9.0"));
+    }
+
+    #[test]
+    fn signed_reuses_cached_key_across_calls() {
+        let s = sig();
+        for _ in 0..8 {
+            assert!(signed("0.16.0", HASH, &s));
+            assert!(!signed("0.16.1", HASH, &s));
+        }
     }
 }

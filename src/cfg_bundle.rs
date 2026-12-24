@@ -18,6 +18,22 @@ const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 512;
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const PRE_IMPORT_LAST: &str = "pre_import_last.prisma-cfg.zip";
+const MAX_PRE_IMPORT_BACKUPS: usize = 3;
+/// Cache do estado de `pre_import_last.prisma-cfg.zip` no diretório padrão (`0=desconhecido, 1=ausente, 2=presente`).
+static UNDO_BACKUP_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sidecars JSON (`<data_dir>/*.json`) mapeados exatamente para a função dona.
+const EXT_JSON_FILES: [(&str, Feature); 8] = [
+    ("home_ext.json", Feature::General),
+    ("widget_ext.json", Feature::General),
+    ("shortcuts_ext.json", Feature::Shortcuts),
+    ("fullscreen_ext.json", Feature::Fullscreen),
+    ("mic_ext.json", Feature::SoundEq),
+    ("power_ext.json", Feature::Energy),
+    ("capture_ext.json", Feature::Capture),
+    ("shaders_ext.json", Feature::Shaders),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -594,6 +610,27 @@ fn looks_like_local_program(raw: &str) -> bool {
     has_drive && (low.ends_with(".exe") || low.ends_with(".com") || low.ends_with(".bat") || low.ends_with(".cmd"))
 }
 
+fn looks_like_local_cmd(raw: &str) -> bool {
+    let s = raw.trim();
+    let exe_part = if let Some(rest) = s.strip_prefix('"') {
+        match rest.split_once('"') {
+            Some((e, _)) => e.trim(),
+            None => return false,
+        }
+    } else {
+        let low = s.to_ascii_lowercase();
+        let split = [".exe ", ".com ", ".bat ", ".cmd "]
+            .iter()
+            .filter_map(|ext| low.find(ext).map(|i| i + 4))
+            .min();
+        match split {
+            Some(i) => s[..i].trim(),
+            None => s,
+        }
+    };
+    looks_like_local_program(exe_part)
+}
+
 impl ProgramIndex {
     pub fn from_entries(entries: Vec<ProgramEntry>, install_dirs: Vec<String>, known_roots: Vec<String>, existing_override: Option<HashSet<String>>) -> Self {
         let mut by_exe: HashMap<String, Vec<ProgramEntry>> = HashMap::new();
@@ -956,6 +993,23 @@ pub fn export_to_bytes(cfg: &Config, features: &[Feature], dirs: &DataDirs) -> R
         }
     }
 
+    // Sidecars `*_ext.json` persistentes mapeados por função (somente objetos JSON válidos).
+    for &(file_name, feat) in &EXT_JSON_FILES {
+        if !want.contains(&feat) {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read(dirs.data.join(file_name)) {
+            let clean = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(clean) {
+                if val.is_object() {
+                    if let Ok(pretty) = serde_json::to_vec_pretty(&val) {
+                        owned.push((format!("files/ext/{file_name}"), pretty));
+                    }
+                }
+            }
+        }
+    }
+
     if ordered_features.is_empty() {
         return Err("Nenhuma função selecionada".into());
     }
@@ -1115,6 +1169,141 @@ fn adapt_reminders_json(
     serde_json::to_vec_pretty(&st).ok()
 }
 
+fn adapt_json_value(
+    val: &mut serde_json::Value,
+    index: &ProgramIndex,
+    report: &mut PathReport,
+    adapt_cmds: bool,
+    lower_keys: bool,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            if looks_like_local_program(s) {
+                *s = adapt_path_field(s, index, report);
+            } else if adapt_cmds && looks_like_local_cmd(s) {
+                let orig = s.clone();
+                let (next, res) = index.resolve_cmd(&orig);
+                report.record(&orig, &res, &next);
+                *s = next;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                adapt_json_value(item, index, report, adapt_cmds, lower_keys);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if adapt_cmds {
+                let rekeys: Vec<(String, String)> = map
+                    .keys()
+                    .filter(|k| looks_like_local_program(k))
+                    .map(|k| {
+                        let mut next = adapt_path_field(k, index, report);
+                        if lower_keys {
+                            next = norm_win(&next).to_ascii_lowercase();
+                        }
+                        (k.clone(), next)
+                    })
+                    .filter(|(old, new)| old != new)
+                    .collect();
+                for (old, new) in rekeys {
+                    if let Some(v) = map.remove(&old) {
+                        map.insert(new, v);
+                    }
+                }
+            }
+            for v in map.values_mut() {
+                adapt_json_value(v, index, report, adapt_cmds, lower_keys);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn adapt_ext_json(file_name: &str, raw: &[u8], index: &ProgramIndex, report: &mut PathReport) -> Option<Vec<u8>> {
+    let clean = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let mut val: serde_json::Value = serde_json::from_slice(clean).ok()?;
+    if !val.is_object() {
+        return None;
+    }
+    let adapt_cmds = matches!(file_name, "shortcuts_ext.json" | "fullscreen_ext.json");
+    let lower_keys = file_name == "shortcuts_ext.json";
+    adapt_json_value(&mut val, index, report, adapt_cmds, lower_keys);
+    serde_json::to_vec_pretty(&val).ok()
+}
+
+fn collect_feature_ini_map(text: &str, feat: Feature) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if EXCLUDED_INI_KEYS.contains(&k) || feature_of_ini_key(k) != Some(feat) {
+            continue;
+        }
+        map.entry(k.to_string()).or_default().push(v.to_string());
+    }
+    map
+}
+
+fn count_ini_diff(local_text: &str, incoming_text: &str, feat: Feature) -> usize {
+    let loc = collect_feature_ini_map(local_text, feat);
+    let inc = collect_feature_ini_map(incoming_text, feat);
+    let mut keys: HashSet<&str> = HashSet::with_capacity(loc.len() + inc.len());
+    for k in loc.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in inc.keys() {
+        keys.insert(k.as_str());
+    }
+    let mut total = 0usize;
+    for k in keys {
+        let lv = loc.get(k);
+        let iv = inc.get(k);
+        if lv == iv {
+            continue;
+        }
+        let mut lc: HashMap<&str, usize> = HashMap::new();
+        if let Some(v) = lv {
+            for s in v {
+                *lc.entry(s.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut ic: HashMap<&str, usize> = HashMap::new();
+        if let Some(v) = iv {
+            for s in v {
+                *ic.entry(s.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut loc_only = 0usize;
+        let mut inc_only = 0usize;
+        for (val, &c) in &lc {
+            let o = ic.get(val).copied().unwrap_or(0);
+            if c > o {
+                loc_only += c - o;
+            }
+        }
+        for (val, &c) in &ic {
+            let o = lc.get(val).copied().unwrap_or(0);
+            if c > o {
+                inc_only += c - o;
+            }
+        }
+        total += loc_only.max(inc_only);
+    }
+    total
+}
+
+fn bytes_differ_on_disk(dest: &Path, expected: &[u8], is_json: bool) -> bool {
+    let Ok(existing) = std::fs::read(dest) else { return true };
+    if is_json {
+        let a = existing.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&existing);
+        let b = expected.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(expected);
+        if let (Ok(va), Ok(vb)) = (serde_json::from_slice::<serde_json::Value>(a), serde_json::from_slice::<serde_json::Value>(b)) {
+            return va != vb;
+        }
+    }
+    existing.as_slice() != expected
+}
+
 #[derive(Clone, Debug)]
 pub struct ImportPreview {
     pub file_name: String,
@@ -1124,6 +1313,8 @@ pub struct ImportPreview {
     pub off_features: Vec<Feature>,
     pub per_feature_paths: [PathReport; 15],
     pub paths: PathReport,
+    pub feature_changes: [usize; 15],
+    pub total_changes: usize,
     pub entries: HashMap<String, Vec<u8>>,
     pub index: ProgramIndex,
 }
@@ -1132,11 +1323,13 @@ impl ImportPreview {
     pub fn recompute(&mut self, cfg: &Config) {
         self.off_features.clear();
         self.paths = PathReport::default();
+        self.total_changes = 0;
         for f in Feature::ALL {
             let i = f.index();
             if !(self.available[i] && self.selected[i]) {
                 continue;
             }
+            self.total_changes += self.feature_changes[i];
             if f.pages().iter().any(|&p| !pages::is_on(cfg, p)) {
                 self.off_features.push(f);
             }
@@ -1170,7 +1363,9 @@ pub struct ApplySummary {
 }
 
 fn feature_of_extra_path(path: &str) -> Option<Feature> {
-    if path.starts_with("files/eq/") {
+    if let Some(name) = path.strip_prefix("files/ext/") {
+        EXT_JSON_FILES.iter().find(|&&(f, _)| f == name).map(|&(_, feat)| feat)
+    } else if path.starts_with("files/eq/") {
         Some(Feature::SoundEq)
     } else if path.starts_with("files/perfis/") {
         Some(Feature::Controllers)
@@ -1190,6 +1385,16 @@ fn feature_of_extra_path(path: &str) -> Option<Feature> {
 }
 
 pub fn inspect_zip_bytes(file_name: &str, bytes: &[u8], cfg: &Config, index: &ProgramIndex) -> Result<ImportPreview, String> {
+    inspect_zip_bytes_in(file_name, bytes, cfg, &DataDirs::system(), index)
+}
+
+pub fn inspect_zip_bytes_in(
+    file_name: &str,
+    bytes: &[u8],
+    cfg: &Config,
+    dirs: &DataDirs,
+    index: &ProgramIndex,
+) -> Result<ImportPreview, String> {
     let entries = zip_read(bytes)?;
     let mraw = entries.get("manifest.json").ok_or_else(|| "O arquivo não tem manifest.json".to_string())?;
     let manifest: Manifest = serde_json::from_slice(mraw).map_err(|_| "manifest.json inválido".to_string())?;
@@ -1206,27 +1411,137 @@ pub fn inspect_zip_bytes(file_name: &str, bytes: &[u8], cfg: &Config, index: &Pr
     }
     let selected = available;
     let mut per_feature_paths: [PathReport; 15] = std::array::from_fn(|_| PathReport::default());
+    let mut feature_changes = [0usize; 15];
+    let local_ini = cfg.text();
 
     for f in Feature::ALL {
         let idx = f.index();
         if !available[idx] {
             continue;
         }
-        if let Some(raw) = entries.get(&format!("config/{}.ini", f.id())) {
+        let adapted_ini = if let Some(raw) = entries.get(&format!("config/{}.ini", f.id())) {
             let text = String::from_utf8_lossy(raw);
-            let _ = adapt_ini_for_feature(f, &text, index, &mut per_feature_paths[idx]);
-        }
+            adapt_ini_for_feature(f, &text, index, &mut per_feature_paths[idx])
+        } else {
+            String::new()
+        };
+        feature_changes[idx] += count_ini_diff(&local_ini, &adapted_ini, f);
     }
+
     for (k, v) in &entries {
-        match feature_of_extra_path(k) {
-            Some(Feature::Controllers) if k.ends_with(".txt") => {
-                let _ = adapt_pad_profile(&String::from_utf8_lossy(v), index, &mut per_feature_paths[Feature::Controllers.index()]);
+        let Some(feat) = feature_of_extra_path(k) else { continue };
+        let idx = feat.index();
+        if !available[idx] {
+            continue;
+        }
+        if let Some(name) = k.strip_prefix("files/ext/") {
+            if let Some(adapted) = adapt_ext_json(name, v, index, &mut per_feature_paths[idx]) {
+                if bytes_differ_on_disk(&dirs.data.join(name), &adapted, true) {
+                    feature_changes[idx] += 1;
+                }
             }
-            Some(Feature::Shaders) if k.starts_with("files/shaders/perfis/") && k.ends_with(".txt") => {
-                let _ = adapt_shader_profile(&String::from_utf8_lossy(v), index, &mut per_feature_paths[Feature::Shaders.index()]);
+            continue;
+        }
+        match feat {
+            Feature::SoundEq => {
+                let rel = k.strip_prefix("files/eq/").unwrap_or("");
+                if rel.starts_with("perfil-") && rel.ends_with(".txt") && !rel.contains('/') {
+                    let (prof, _) = prisma_eq::Profile::import(&String::from_utf8_lossy(v));
+                    if bytes_differ_on_disk(&dirs.eq.join(rel), prof.to_text().as_bytes(), false) {
+                        feature_changes[idx] += 1;
+                    }
+                } else if let Some(rest) = rel.strip_prefix("perfis/") {
+                    if let Some((guid, file)) = rest.split_once('/') {
+                        if !file.contains('/') && file.ends_with(".txt") && !guid.is_empty() {
+                            let (prof, _) = prisma_eq::Profile::import(&String::from_utf8_lossy(v));
+                            let name = crate::sys::eq::clean_name(file.strip_suffix(".txt").unwrap_or(file));
+                            if !name.is_empty()
+                                && bytes_differ_on_disk(&dirs.eq.join("perfis").join(guid).join(format!("{name}.txt")), prof.to_text().as_bytes(), false)
+                            {
+                                feature_changes[idx] += 1;
+                            }
+                        }
+                    }
+                }
             }
-            Some(Feature::Reminders) => {
-                let _ = adapt_reminders_json(v, index, &mut per_feature_paths[Feature::Reminders.index()], None);
+            Feature::Controllers => {
+                if let Some(name) = k.strip_prefix("files/perfis/") {
+                    if !name.contains('/') && name.ends_with(".txt") {
+                        let adapted = adapt_pad_profile(&String::from_utf8_lossy(v), index, &mut per_feature_paths[idx]);
+                        if let Some(p) = crate::sys::remap::Profile::parse(&adapted) {
+                            let file = crate::sys::remap::file_name(&p.name);
+                            if bytes_differ_on_disk(&dirs.data.join("perfis").join(file), p.to_text().as_bytes(), false) {
+                                feature_changes[idx] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Feature::Fullscreen => {
+                if let Some(name) = k.strip_prefix("files/shaders_fs/") {
+                    if !name.contains('/') && name.ends_with(".txt") {
+                        let p = crate::shader_profile::Profile::parse(&String::from_utf8_lossy(v));
+                        let dest = dirs.data.join("shaders").join("perfis").join("fullscreenizer").join(name);
+                        if bytes_differ_on_disk(&dest, p.text().as_bytes(), false) {
+                            feature_changes[idx] += 1;
+                        }
+                    }
+                }
+            }
+            Feature::Shaders => {
+                let sroot = dirs.data.join("shaders");
+                if k == "files/shaders/teclas.txt" {
+                    let keys = crate::shader_profile::Keys::parse(&String::from_utf8_lossy(v));
+                    if bytes_differ_on_disk(&sroot.join("teclas.txt"), keys.text().as_bytes(), false) {
+                        feature_changes[idx] += 1;
+                    }
+                } else if let Some(name) = k.strip_prefix("files/shaders/perfis/") {
+                    if !name.contains('/') && name.ends_with(".txt") {
+                        let adapted = adapt_shader_profile(&String::from_utf8_lossy(v), index, &mut per_feature_paths[idx]);
+                        if bytes_differ_on_disk(&sroot.join("perfis").join(name), adapted.as_bytes(), false) {
+                            feature_changes[idx] += 1;
+                        }
+                    }
+                } else if let Some(name) = k.strip_prefix("files/shaders/presets/") {
+                    if !name.contains('/') && name.ends_with(".slangp") && bytes_differ_on_disk(&sroot.join(name), v, false) {
+                        feature_changes[idx] += 1;
+                    }
+                }
+            }
+            Feature::Reminders => {
+                let dest = dirs.data.join("lembretes").join("lembretes.json");
+                let local = std::fs::read(&dest)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<crate::reminders::RemindersState>(&b).ok());
+                if let Some(adapted) = adapt_reminders_json(v, index, &mut per_feature_paths[idx], local.as_ref()) {
+                    if bytes_differ_on_disk(&dest, &adapted, true) {
+                        feature_changes[idx] += 1;
+                    }
+                }
+            }
+            Feature::Backup => {
+                if bytes_differ_on_disk(&dirs.data.join("backup").join("folders.tsv"), v, false) {
+                    feature_changes[idx] += 1;
+                }
+            }
+            Feature::Share => {
+                if k == "files/compartilhar/opcoes.txt" {
+                    let mut opts = crate::stream::Opts::parse(&String::from_utf8_lossy(v));
+                    opts.window = (0, 0);
+                    let target = if dirs.share.join("servico.tsv").exists() { &dirs.share } else { &dirs.share_user };
+                    if bytes_differ_on_disk(&target.join("opcoes.txt"), opts.text().as_bytes(), false) {
+                        feature_changes[idx] += 1;
+                    }
+                } else if k == "files/compartilhar/cliente.txt" {
+                    let opts = crate::stream::ClientOpts::parse(&String::from_utf8_lossy(v));
+                    if bytes_differ_on_disk(&dirs.share_user.join("cliente.txt"), opts.text().as_bytes(), false) {
+                        feature_changes[idx] += 1;
+                    }
+                } else if k == "files/compartilhar/tela_virtual.txt"
+                    && bytes_differ_on_disk(&dirs.share_user.join("tela_virtual.txt"), v, false)
+                {
+                    feature_changes[idx] += 1;
+                }
             }
             _ => {}
         }
@@ -1240,6 +1555,8 @@ pub fn inspect_zip_bytes(file_name: &str, bytes: &[u8], cfg: &Config, index: &Pr
         off_features: Vec::new(),
         per_feature_paths,
         paths: PathReport::default(),
+        feature_changes,
+        total_changes: 0,
         entries,
         index: index.clone(),
     };
@@ -1254,12 +1571,83 @@ fn write_safe_parent(path: &Path, data: &[u8]) -> Result<(), String> {
     crate::config::write_safe(path, data).map_err(|e| e.to_string())
 }
 
+fn prune_pre_import_backups(bdir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(bdir) else { return };
+    let mut stamped: Vec<(u64, String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == PRE_IMPORT_LAST {
+                return None;
+            }
+            let ts = name
+                .strip_prefix("pre_import_")?
+                .strip_suffix(".prisma-cfg.zip")?
+                .parse::<u64>()
+                .ok()?;
+            Some((ts, name, p))
+        })
+        .collect();
+    stamped.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old) in stamped.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+fn save_pre_import_snapshot(cfg: &Config, dirs: &DataDirs) -> Result<(), String> {
+    let bytes = export_to_bytes(cfg, &Feature::ALL, dirs)?;
+    let bdir = dirs.data.join("backups");
+    write_safe_parent(&bdir.join(PRE_IMPORT_LAST), &bytes)?;
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stamped = bdir.join(format!("pre_import_{unix}.prisma-cfg.zip"));
+    write_safe_parent(&stamped, &bytes)?;
+    prune_pre_import_backups(&bdir, MAX_PRE_IMPORT_BACKUPS);
+    if dirs.data == crate::config::data_dir() {
+        UNDO_BACKUP_CACHE.store(2, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub fn has_undo_backup_in(dirs: &DataDirs) -> bool {
+    dirs.data.join("backups").join(PRE_IMPORT_LAST).is_file()
+}
+
+pub fn has_undo_backup() -> bool {
+    use std::sync::atomic::Ordering;
+    match UNDO_BACKUP_CACHE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let exists = crate::config::data_dir().join("backups").join(PRE_IMPORT_LAST).is_file();
+            UNDO_BACKUP_CACHE.store(if exists { 2 } else { 1 }, Ordering::Relaxed);
+            exists
+        }
+    }
+}
+
 pub fn apply_preview_in(
     preview: &ImportPreview,
     cfg: &mut Config,
     dirs: &DataDirs,
     index: &ProgramIndex,
     re_enable_off: bool,
+) -> Result<ApplySummary, String> {
+    apply_preview_core(preview, cfg, dirs, index, re_enable_off, true)
+}
+
+fn apply_preview_core(
+    preview: &ImportPreview,
+    cfg: &mut Config,
+    dirs: &DataDirs,
+    index: &ProgramIndex,
+    re_enable_off: bool,
+    make_backup: bool,
 ) -> Result<ApplySummary, String> {
     let selected: HashSet<Feature> = Feature::ALL
         .iter()
@@ -1268,6 +1656,10 @@ pub fn apply_preview_in(
         .collect();
     if selected.is_empty() {
         return Err("Nenhuma função selecionada para importar".into());
+    }
+
+    if make_backup {
+        save_pre_import_snapshot(cfg, dirs)?;
     }
 
     // 1. Mescla apenas as chaves das funções selecionadas preservando as demais funções e todos os segredos.
@@ -1324,6 +1716,14 @@ pub fn apply_preview_in(
     for (k, v) in &preview.entries {
         let Some(feat) = feature_of_extra_path(k) else { continue };
         if !selected.contains(&feat) || safe_zip_name(k).is_none() {
+            continue;
+        }
+        if let Some(name) = k.strip_prefix("files/ext/") {
+            if EXT_JSON_FILES.iter().any(|&(f, _)| f == name) {
+                if let Some(adapted) = adapt_ext_json(name, v, index, &mut report) {
+                    write_safe_parent(&dirs.data.join(name), &adapted)?;
+                }
+            }
             continue;
         }
         match feat {
@@ -1418,6 +1818,29 @@ pub fn apply_preview_in(
     })
 }
 
+pub fn undo_last_import_in(cfg: &mut Config, dirs: &DataDirs) -> Result<ApplySummary, String> {
+    let path = dirs.data.join("backups").join(PRE_IMPORT_LAST);
+    let meta = std::fs::metadata(&path).map_err(|_| "Nenhum snapshot anterior encontrado para desfazer".to_string())?;
+    if meta.len() > MAX_ARCHIVE_BYTES as u64 {
+        return Err("Snapshot de reversão grande demais".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let idx = ProgramIndex::default();
+    let preview = inspect_zip_bytes_in(PRE_IMPORT_LAST, &bytes, cfg, dirs, &idx)?;
+    let summary = apply_preview_core(&preview, cfg, dirs, &idx, false, false)?;
+    // Remove sidecars `*_ext.json` que não existiam antes da importação desfeita.
+    for &(file_name, _) in &EXT_JSON_FILES {
+        if !preview.entries.contains_key(&format!("files/ext/{file_name}")) {
+            match std::fs::remove_file(dirs.data.join(file_name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(summary)
+}
+
 /// Estado da aba Exportar em Configurações (`pages::adjust`).
 pub struct UiData {
     pub export_sel: [bool; 15],
@@ -1469,6 +1892,10 @@ impl UiData {
             adapted_samples: vec![(r"D:\Steam\steamapps\common\Hades\x64\Hades.exe".into(), r"E:\SteamLibrary\steamapps\common\Hades\x64\Hades.exe".into())],
             unmatched_samples: vec![r"D:\Antigo\NaoInstalado.exe".into()],
         };
+        let mut feature_changes = [0usize; 15];
+        feature_changes[Feature::Shortcuts.index()] = 2;
+        feature_changes[Feature::Games.index()] = 3;
+        feature_changes[Feature::Reminders.index()] = 1;
         let mut preview = ImportPreview {
             file_name: "perfil-notebook.prisma-cfg.zip".into(),
             manifest: Manifest {
@@ -1483,6 +1910,8 @@ impl UiData {
             off_features: Vec::new(),
             per_feature_paths,
             paths: PathReport::default(),
+            feature_changes,
+            total_changes: 0,
             entries: HashMap::new(),
             index: ProgramIndex::default(),
         };
@@ -1507,7 +1936,7 @@ pub fn load_preview(cfg: &Config, path: &str) -> Result<ImportPreview, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
     let index = ProgramIndex::collect_system();
-    inspect_zip_bytes(&name, &bytes, cfg, &index)
+    inspect_zip_bytes_in(&name, &bytes, cfg, &DataDirs::system(), &index)
 }
 
 pub fn start_load_preview(
@@ -1536,11 +1965,15 @@ pub fn start_load_preview(
         .is_ok()
 }
 
-pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<ApplySummary, String> {
-    let Some(preview) = app.cfg_ui.preview.take() else {
-        return Err("Nenhuma prévia aberta".into());
-    };
-    let is_selected = |f: Feature| preview.available[f.index()] && preview.selected[f.index()];
+fn sync_after_apply(
+    app: &mut crate::app::App,
+    dirs: &DataDirs,
+    selected: &[bool; 15],
+    before: Vec<(Page, bool)>,
+    re_enable_off: bool,
+    is_undo: bool,
+) {
+    let is_selected = |f: Feature| selected[f.index()];
     let selected_controllers = is_selected(Feature::Controllers);
     let selected_reminders = is_selected(Feature::Reminders);
     let selected_backup = is_selected(Feature::Backup);
@@ -1548,16 +1981,10 @@ pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<A
     let selected_general = is_selected(Feature::General);
     let selected_shaders = is_selected(Feature::Shaders);
     let selected_fullscreen = is_selected(Feature::Fullscreen);
-    let before: Vec<(Page, bool)> = pages::ACTION_PAGES.iter().copied().map(|p| (p, app.on(p))).collect();
+    let selected_shortcuts = is_selected(Feature::Shortcuts);
+    let selected_energy = is_selected(Feature::Energy);
+    let selected_capture = is_selected(Feature::Capture);
 
-    let res = apply_preview_in(&preview, &mut app.cfg, &DataDirs::system(), &preview.index, re_enable_off);
-    let summary = match res {
-        Ok(s) => s,
-        Err(e) => {
-            app.cfg_ui.preview = Some(preview);
-            return Err(e);
-        }
-    };
     app.cfg.save();
 
     // Sincroniza motores e serviços de todas as funções cujo estado ligado/desligado mudou.
@@ -1573,6 +2000,61 @@ pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<A
         app.sync_explorer_menu();
         app.sync_hook();
         app.set_widget(app.cfg.widget_on && app.on(Page::Widget));
+        if selected_general {
+            match std::fs::read_to_string(dirs.data.join("widget_ext.json")) {
+                Ok(raw) => {
+                    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                    if let Ok(ext) = serde_json::from_str::<crate::overlays::WidgetExtConfig>(clean) {
+                        app.widget.set_ext(ext);
+                    }
+                }
+                Err(_) if is_undo => app.widget.set_ext(Default::default()),
+                Err(_) => {}
+            }
+        }
+    }
+    if selected_shortcuts {
+        match std::fs::read_to_string(dirs.data.join("shortcuts_ext.json")) {
+            Ok(raw) => {
+                let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                if let Ok(ext) = serde_json::from_str::<crate::sys::quick::ShortcutsExt>(clean) {
+                    let _ = crate::sys::quick::save_shortcuts_ext(&ext);
+                }
+            }
+            Err(_) if is_undo => {
+                let _ = crate::sys::quick::save_shortcuts_ext(&Default::default());
+            }
+            Err(_) => {}
+        }
+    }
+    if selected_fullscreen {
+        match std::fs::read_to_string(dirs.data.join("fullscreen_ext.json")) {
+            Ok(raw) => {
+                let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                let loaded = crate::sys::fullscreen::FullscreenExtConfig::from_json(clean);
+                let _ = crate::sys::fullscreen::update_ext_config(|cur| *cur = loaded);
+            }
+            Err(_) if is_undo => {
+                let _ = crate::sys::fullscreen::update_ext_config(|cur| *cur = Default::default());
+            }
+            Err(_) => {}
+        }
+    }
+    if selected_energy {
+        match std::fs::read_to_string(dirs.data.join("power_ext.json")) {
+            Ok(raw) => {
+                let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                if let Ok(ext) = serde_json::from_str::<crate::sys::power::PowerExtConfig>(clean) {
+                    crate::sys::power::set_ext_config(ext);
+                }
+            }
+            Err(_) if is_undo => crate::sys::power::set_ext_config(Default::default()),
+            Err(_) => {}
+        }
+    }
+    if selected_capture {
+        let ext = crate::capture::load_ext_config();
+        crate::pages::capture::reset_ext_cache(ext);
     }
     app.register_hotkeys();
     app.replay_changed();
@@ -1587,6 +2069,8 @@ pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<A
     if selected_volume || re_enable_off {
         app.eq_sync.invalidate();
         crate::sys::keepalive::set(if app.on(Page::Volume) { app.cfg.snd_keep } else { 0 });
+        let mic = crate::sys::audio::load_mic_ext();
+        crate::sys::audio::configure_auto_duck(mic.auto_duck_enabled, mic.duck_target_pct, mic.duck_threshold_dbfs);
     }
     if selected_reminders {
         crate::reminders::reload_from_disk();
@@ -1600,7 +2084,36 @@ pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<A
     crate::link::options_changed("");
     app.refresh_page();
     app.invalidate();
+}
 
+pub fn apply_preview(app: &mut crate::app::App, re_enable_off: bool) -> Result<ApplySummary, String> {
+    let Some(preview) = app.cfg_ui.preview.take() else {
+        return Err("Nenhuma prévia aberta".into());
+    };
+    let selected_mask: [bool; 15] = std::array::from_fn(|i| preview.available[i] && preview.selected[i]);
+    let before: Vec<(Page, bool)> = pages::ACTION_PAGES.iter().copied().map(|p| (p, app.on(p))).collect();
+    let dirs = DataDirs::system();
+
+    let res = apply_preview_in(&preview, &mut app.cfg, &dirs, &preview.index, re_enable_off);
+    let summary = match res {
+        Ok(s) => s,
+        Err(e) => {
+            app.cfg_ui.preview = Some(preview);
+            return Err(e);
+        }
+    };
+    sync_after_apply(app, &dirs, &selected_mask, before, re_enable_off, false);
+    app.cfg_ui.last_result = Some(summary.clone());
+    Ok(summary)
+}
+
+pub fn undo_last_import(app: &mut crate::app::App) -> Result<ApplySummary, String> {
+    let dirs = DataDirs::system();
+    let before: Vec<(Page, bool)> = pages::ACTION_PAGES.iter().copied().map(|p| (p, app.on(p))).collect();
+    let summary = undo_last_import_in(&mut app.cfg, &dirs)?;
+    let all_mask = [true; 15];
+    sync_after_apply(app, &dirs, &all_mask, before, false, true);
+    app.cfg_ui.preview = None;
     app.cfg_ui.last_result = Some(summary.clone());
     Ok(summary)
 }
@@ -1846,5 +2359,98 @@ mod tests {
         assert!(pages::is_on(&dst_on, Page::Reminders));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ext_json_sidecars_export_adapt_reject_malformed_and_undo_restores() {
+        let (root, dirs) = scratch_dirs("ext_undo");
+        let existing_set: HashSet<String> = [r"c:\program files\7-zip\7zfm.exe".to_string()].into_iter().collect();
+        let index = ProgramIndex::from_entries(
+            vec![ProgramEntry {
+                path: r"C:\Program Files\7-Zip\7zFM.exe".into(),
+                install_dir: r"C:\Program Files\7-Zip".into(),
+                name: "7-Zip".into(),
+            }],
+            vec![r"C:\Program Files\7-Zip".into()],
+            vec![r"C:\Program Files".into()],
+            Some(existing_set),
+        );
+
+        // Grava todos os 8 sidecars *_ext.json no diretório de origem.
+        std::fs::write(dirs.data.join("home_ext.json"), r#"{"pinned":["meter"]}"#).unwrap();
+        std::fs::write(dirs.data.join("widget_ext.json"), r#"{"opacity":80,"ghost":true}"#).unwrap();
+        std::fs::write(
+            dirs.data.join("shortcuts_ext.json"),
+            r#"{"version":1,"run_opts":{"d:\\old\\7zfm.exe":{"args":"\"D:\\Old\\7zFM.exe\" --flag","working_dir":"","window_mode":1,"quake_toggle":false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dirs.data.join("fullscreen_ext.json"), r#"{"auto_game_hz":true,"battery_60hz":false}"#).unwrap();
+        std::fs::write(dirs.data.join("mic_ext.json"), r#"{"sidetone_gain_pct":75,"auto_duck_enabled":true}"#).unwrap();
+        std::fs::write(dirs.data.join("power_ext.json"), r#"{"alt_tab_hold_secs":120,"thermal_guard_on":true}"#).unwrap();
+        std::fs::write(dirs.data.join("capture_ext.json"), r#"{"image_format":2,"auto_copy_shots":true}"#).unwrap();
+        std::fs::write(dirs.data.join("shaders_ext.json"), r#"{"favorites":["crt.slangp"],"recents":[]}"#).unwrap();
+
+        let mut src = Config::default();
+        src.lang = 1;
+        src.toast_secs = 5;
+        let zip = export_to_bytes(&src, &Feature::ALL, &dirs).unwrap();
+        let raw_entries = zip_read(&zip).unwrap();
+        for &(file_name, _) in &EXT_JSON_FILES {
+            assert!(raw_entries.contains_key(&format!("files/ext/{file_name}")), "faltou {file_name}");
+        }
+
+        // Simula diretório de destino com configuração local própria.
+        let (root_dst, dirs_dst) = scratch_dirs("ext_undo_dst");
+        std::fs::write(dirs_dst.data.join("widget_ext.json"), r#"{"opacity":100,"ghost":false}"#).unwrap();
+        let mut dst = Config::default();
+        dst.lang = 0;
+        dst.toast_secs = 3;
+
+        assert!(!has_undo_backup_in(&dirs_dst));
+        let prev = inspect_zip_bytes_in("ext.prisma-cfg.zip", &zip, &dst, &dirs_dst, &index).unwrap();
+        assert!(prev.total_changes > 0);
+        assert!(prev.feature_changes[Feature::General.index()] >= 3); // lang + toast_secs + widget_ext/home_ext
+        assert_eq!(prev.per_feature_paths[Feature::Shortcuts.index()].adapted, 2);
+
+        // Aplica importação -> snapshot pre_import_last criado e sidecars gravados/adaptados.
+        apply_preview_in(&prev, &mut dst, &dirs_dst, &index, false).unwrap();
+        assert!(has_undo_backup_in(&dirs_dst));
+        assert_eq!(dst.lang, 1);
+        assert_eq!(dst.toast_secs, 5);
+        let sc_text = std::fs::read_to_string(dirs_dst.data.join("shortcuts_ext.json")).unwrap();
+        assert!(sc_text.contains(r"c:\\program files\\7-zip\\7zfm.exe"));
+        assert!(sc_text.contains(r"C:\\Program Files\\7-Zip\\7zFM.exe"));
+        let w_after: serde_json::Value = serde_json::from_slice(&std::fs::read(dirs_dst.data.join("widget_ext.json")).unwrap()).unwrap();
+        assert_eq!(w_after["opacity"], 80);
+        assert!(dirs_dst.data.join("mic_ext.json").exists());
+
+        // Desfaz a última importação -> restaura estado local exato e remove sidecars novos.
+        undo_last_import_in(&mut dst, &dirs_dst).unwrap();
+        assert_eq!(dst.lang, 0);
+        assert_eq!(dst.toast_secs, 3);
+        let w_restored: serde_json::Value = serde_json::from_slice(&std::fs::read(dirs_dst.data.join("widget_ext.json")).unwrap()).unwrap();
+        assert_eq!(w_restored["opacity"], 100);
+        assert!(!dirs_dst.data.join("mic_ext.json").exists(), "sidecar criado só na importação deve sumir no undo");
+
+        // Rejeita JSON malformado ou raiz não-objeto sem corromper arquivo existente em disco.
+        let mut bad_rep = PathReport::default();
+        assert!(adapt_ext_json("power_ext.json", b"{malformed", &index, &mut bad_rep).is_none());
+        assert!(adapt_ext_json("power_ext.json", b"[1,2,3]", &index, &mut bad_rep).is_none());
+
+        // Pruning mantém apenas os 3 backups pre_import_<unix> mais recentes além do pre_import_last.
+        let bdir = dirs_dst.data.join("backups");
+        for ts in [100u64, 200, 300, 400, 500] {
+            std::fs::write(bdir.join(format!("pre_import_{ts}.prisma-cfg.zip")), b"ok").unwrap();
+        }
+        prune_pre_import_backups(&bdir, MAX_PRE_IMPORT_BACKUPS);
+        assert!(bdir.join(PRE_IMPORT_LAST).exists());
+        assert!(!bdir.join("pre_import_100.prisma-cfg.zip").exists());
+        assert!(!bdir.join("pre_import_200.prisma-cfg.zip").exists());
+        assert!(bdir.join("pre_import_300.prisma-cfg.zip").exists());
+        assert!(bdir.join("pre_import_400.prisma-cfg.zip").exists());
+        assert!(bdir.join("pre_import_500.prisma-cfg.zip").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root_dst);
     }
 }

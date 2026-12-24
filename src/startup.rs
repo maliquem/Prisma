@@ -32,7 +32,11 @@ fn delete_task(name: &str) -> bool {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 /// O padrão do Windows para tarefas não serve aqui: não abre na bateria, fecha o programa
@@ -42,6 +46,7 @@ fn task_xml(exe: &std::path::Path, args: &str, logon: bool, admin: bool) -> Stri
     let trigger = if logon { format!("<LogonTrigger><UserId>{user}</UserId></LogonTrigger>") } else { String::new() };
     let level = if admin { "HighestAvailable" } else { "LeastPrivilege" };
     let command = xml_escape(&exe.display().to_string());
+    let args = xml_escape(args);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
@@ -306,6 +311,24 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+fn append_always_admin(ini_path: &std::path::Path, admin: bool) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Ok(mut f) = std::fs::OpenOptions::new().read(true).append(true).open(ini_path) else { return };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let need_nl = if len > 0 {
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1)).is_ok() && f.read_exact(&mut last).is_ok() && last[0] != b'\n'
+    } else {
+        false
+    };
+    let _ = f.seek(SeekFrom::End(0));
+    if need_nl {
+        let _ = writeln!(f, "\nalways_admin={}", admin as u8);
+    } else {
+        let _ = writeln!(f, "always_admin={}", admin as u8);
+    }
+}
+
 /// Copia para Arquivos de Programas, registra no Windows e leva as configurações junto.
 /// Lá dentro só administrador escreve, então abrir como administrador sem pedir é seguro.
 pub fn install(admin: bool) -> bool {
@@ -347,10 +370,7 @@ pub fn install(admin: bool) -> bool {
         }
     }
     // Numa reinstalação a pasta já existe: a escolha de agora vale mais que a guardada.
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(target.join("config.ini")) {
-        use std::io::Write;
-        let _ = writeln!(f, "always_admin={}", admin as u8);
-    }
+    append_always_admin(&target.join("config.ini"), admin);
     true
 }
 
@@ -469,6 +489,43 @@ mod tests {
         super::copy_tree(&d.join("src"), &d.join("dst2"));
         assert!(d.join(r"dst2\perfis\jogo\p.ini").exists());
         assert!(!d.join(r"dst2\volta").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn xml_escape_escapes_all_five_xml_entities() {
+        assert_eq!(
+            super::xml_escape(r#"A&B <"tag"> 'x'"#),
+            "A&amp;B &lt;&quot;tag&quot;&gt; &apos;x&apos;"
+        );
+        assert_eq!(super::xml_escape(r"C:\Program Files\Prisma\prisma.exe"), r"C:\Program Files\Prisma\prisma.exe");
+    }
+
+    #[test]
+    fn append_always_admin_preserves_line_boundary() {
+        let d = std::env::temp_dir().join(format!("prisma_adm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+
+        let missing = d.join("nao_existe.ini");
+        super::append_always_admin(&missing, true);
+        assert!(!missing.exists());
+
+        let empty = d.join("vazio.ini");
+        std::fs::write(&empty, b"").unwrap();
+        super::append_always_admin(&empty, true);
+        assert_eq!(std::fs::read_to_string(&empty).unwrap(), "always_admin=1\n");
+
+        let with_nl = d.join("com_nl.ini");
+        std::fs::write(&with_nl, b"lang=1\n").unwrap();
+        super::append_always_admin(&with_nl, false);
+        assert_eq!(std::fs::read_to_string(&with_nl).unwrap(), "lang=1\nalways_admin=0\n");
+
+        let no_nl = d.join("sem_nl.ini");
+        std::fs::write(&no_nl, b"lang=1").unwrap();
+        super::append_always_admin(&no_nl, true);
+        assert_eq!(std::fs::read_to_string(&no_nl).unwrap(), "lang=1\nalways_admin=1\n");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

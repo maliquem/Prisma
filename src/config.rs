@@ -911,6 +911,38 @@ static SAVED: std::sync::Mutex<Option<GameLines>> = std::sync::Mutex::new(None);
 static SAVED_GLOBAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// Últimas chaves de IA gravadas no Cofre/DPAPI, evitando regravar em todo `Config::save()`.
 static SAVED_AI_KEYS: std::sync::Mutex<Option<[String; 4]>> = std::sync::Mutex::new(None);
+/// Assinatura `(tamanho_bytes, fnv1a_64)` do último `config.ini` persistido em disco.
+static SAVED_INI_SIG: std::sync::Mutex<Option<(usize, u64)>> = std::sync::Mutex::new(None);
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn ini_sig(text: &str) -> (usize, u64) {
+    (text.len(), fnv1a_64(text.as_bytes()))
+}
+
+fn save_ini_if_changed(
+    path: &std::path::Path,
+    s: &str,
+    sig_slot: &std::sync::Mutex<Option<(usize, u64)>>,
+) -> std::io::Result<bool> {
+    let sig = ini_sig(s);
+    if *sig_slot.lock().unwrap_or_else(|e| e.into_inner()) == Some(sig) && path.exists() {
+        return Ok(false);
+    }
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    write_safe(path, s)?;
+    *sig_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
+    Ok(true)
+}
 
 const AI_CRED_TARGETS: [&str; 4] = [
     "Prisma/safeupd/gemini",
@@ -1088,10 +1120,11 @@ fn changed_global(text: &str) -> bool {
     old.is_some_and(|prev| prev != new)
 }
 
-fn init_baseline(c: &Config) {
+fn init_baseline(c: &Config, on_disk: Option<&str>) {
     let text = c.text();
     *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(game_lines(&text));
     *SAVED_GLOBAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(global_lines(&text));
+    *SAVED_INI_SIG.lock().unwrap_or_else(|e| e.into_inner()) = on_disk.map(ini_sig);
 }
 
 /// As linhas de `GAME_KEYS`, juntas pelo exe (o primeiro campo).
@@ -1174,7 +1207,7 @@ impl Config {
                     [c.safe_key, c.safe_ds_key, c.safe_claude_key, c.safe_gpt_key] = stored.clone();
                     *SAVED_AI_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored);
                 }
-                init_baseline(&c);
+                init_baseline(&c, None);
                 return c;
             }
             Err(e) => {
@@ -1199,6 +1232,7 @@ impl Config {
                 c.fs_apps.push(FsApp { exe: p.exe.clone(), path: String::new(), auto: true, kind: 0 });
             }
         }
+        let mut disk_text: Option<String> = None;
         if !cfg!(test) && std::env::var_os("PRISMA_CONFIG").is_none() {
             let legacy_lines_in_ini = text.lines().any(|l| {
                 matches!(
@@ -1224,10 +1258,13 @@ impl Config {
                 *SAVED_AI_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(merged);
             }
             if legacy_lines_in_ini {
-                let _ = write_safe(&config_path(), &c.text());
+                let cleaned = c.text();
+                if write_safe(&config_path(), &cleaned).is_ok() {
+                    disk_text = Some(cleaned);
+                }
             }
         }
-        init_baseline(&c);
+        init_baseline(&c, Some(disk_text.as_deref().unwrap_or(&text)));
         c
     }
 
@@ -1490,7 +1527,7 @@ impl Config {
 
     /// O config.ini como `save` grava.
     pub(crate) fn text(&self) -> String {
-        let mut s = String::new();
+        let mut s = String::with_capacity(16 * 1024);
         let hk = |s: &mut String, k: &str, h: Hotkey| {
             let _ = writeln!(s, "{k}={},{}", h.mods, h.vk);
         };
@@ -1718,12 +1755,9 @@ impl Config {
             return;
         }
         let path = config_path();
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
         // Antivírus, backup ou OneDrive podem segurar o arquivo por um instante: tenta como o read_text.
         let mut tries = 0;
-        while let Err(e) = write_safe(&path, &s) {
+        while let Err(e) = save_ini_if_changed(&path, &s, &SAVED_INI_SIG) {
             // Só arquivo preso (acesso negado, em uso) passa sozinho; disco cheio não muda esperando.
             let busy = e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32));
             if !busy || tries >= 5 {
@@ -2162,11 +2196,48 @@ mod tests {
     #[test]
     fn global_keys_trigger_change_detection() {
         let mut c = Config::default();
-        init_baseline(&c);
+        init_baseline(&c, None);
         assert!(!changed_global(&c.text()));
         c.replay_on = !c.replay_on;
         c.meter_hdr = 2;
         assert!(changed_global(&c.text()));
         assert!(!changed_global(&c.text()));
+    }
+
+    #[test]
+    fn text_preallocates_16kib_and_fnv1a_tracks_changes() {
+        let c = Config::default();
+        let txt = c.text();
+        assert!(txt.capacity() >= 16 * 1024);
+        assert_eq!(ini_sig(&txt), ini_sig(&txt));
+        let mut alt = txt.clone();
+        alt.push('x');
+        assert_ne!(ini_sig(&txt), ini_sig(&alt));
+    }
+
+    #[test]
+    fn save_ini_if_changed_skips_redundant_writes_and_recovers_if_deleted() {
+        let dir = std::env::temp_dir().join(format!("prisma-cfg-sig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.ini");
+        let slot: std::sync::Mutex<Option<(usize, u64)>> = std::sync::Mutex::new(None);
+
+        let a = "lang=0\ntoast_secs=3\n";
+        let b = "lang=1\ntoast_secs=3\n";
+        // Primeira gravação escreve e registra assinatura.
+        assert!(save_ini_if_changed(&path, a, &slot).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), a);
+        // Conteúdo idêntico com arquivo presente pula a escrita em disco.
+        assert!(!save_ini_if_changed(&path, a, &slot).unwrap());
+        // Mudança no conteúdo força nova gravação.
+        assert!(save_ini_if_changed(&path, b, &slot).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), b);
+        assert!(!save_ini_if_changed(&path, b, &slot).unwrap());
+        // Se o arquivo for removido externamente, regrava mesmo com a assinatura igual.
+        std::fs::remove_file(&path).unwrap();
+        assert!(save_ini_if_changed(&path, b, &slot).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), b);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

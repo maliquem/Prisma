@@ -93,11 +93,7 @@ pub fn system_lang() -> u8 {
 pub fn set_lang(lang: u8) {
     let next = if (lang as usize) < NAMES.len() { lang } else { EN };
     LANG.store(next, Ordering::Relaxed);
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        c.0 = next;
-        c.1.clear();
-    });
+    CACHE.with(|c| c.borrow_mut().reset(next));
 }
 
 pub fn lang() -> u8 {
@@ -229,9 +225,64 @@ fn translate(s: &str, depth: u8) -> Option<String> {
     }
 }
 
+const GEN_CAP: usize = 2048;
+
+struct TrCache {
+    lang: u8,
+    hot: HashMap<String, Option<String>>,
+    warm: HashMap<String, Option<String>>,
+}
+
+impl TrCache {
+    fn new() -> Self {
+        Self { lang: PT, hot: HashMap::new(), warm: HashMap::new() }
+    }
+
+    fn reset(&mut self, lang: u8) {
+        self.lang = lang;
+        self.hot.clear();
+        self.warm.clear();
+    }
+
+    fn rotate(&mut self) {
+        self.warm.clear();
+        std::mem::swap(&mut self.hot, &mut self.warm);
+    }
+
+    fn get_or_insert<'a>(
+        &mut self,
+        cur_lang: u8,
+        s: &'a str,
+        cap: usize,
+        compute: impl FnOnce() -> Option<String>,
+    ) -> Cow<'a, str> {
+        if self.lang != cur_lang {
+            self.reset(cur_lang);
+        }
+        if let Some(v) = self.hot.get(s) {
+            return v.as_ref().map_or(Cow::Borrowed(s), |e| Cow::Owned(e.clone()));
+        }
+        if let Some((k, v)) = self.warm.remove_entry(s) {
+            let out = v.as_ref().map_or(Cow::Borrowed(s), |e| Cow::Owned(e.clone()));
+            if self.hot.len() >= cap {
+                self.rotate();
+            }
+            self.hot.insert(k, v);
+            return out;
+        }
+        let v = compute();
+        if self.hot.len() >= cap {
+            self.rotate();
+        }
+        let out = v.as_ref().map_or(Cow::Borrowed(s), |e| Cow::Owned(e.clone()));
+        self.hot.insert(s.to_string(), v);
+        out
+    }
+}
+
 thread_local! {
-    /// `(idioma_do_cache, mapa)`: se outra thread chamar `set_lang`, esta invalida o próprio mapa na hora.
-    static CACHE: RefCell<(u8, HashMap<String, Option<String>>)> = RefCell::new((PT, HashMap::new()));
+    /// Cache de duas gerações `(idioma, hot, warm)`: evita picos de limpeza total mantendo entradas recentes aquecidas.
+    static CACHE: RefCell<TrCache> = RefCell::new(TrCache::new());
 }
 
 /// Texto no idioma atual. Sem tradução, devolve o original: nomes de programas, por exemplo.
@@ -244,25 +295,14 @@ pub fn tr(s: &str) -> Cow<'_, str> {
         return Cow::Borrowed(to);
     }
     CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.0 != cur_lang {
-            c.0 = cur_lang;
-            c.1.clear();
-        }
-        if let Some(v) = c.1.get(s) {
-            return v.as_ref().map_or(Cow::Borrowed(s), |e| Cow::Owned(e.clone()));
-        }
-        // Números mudam a cada segundo: o cache não pode crescer para sempre.
-        if c.1.len() > 4096 {
-            c.1.clear();
-        }
-        let v = dynamic(s, 0);
-        #[cfg(debug_assertions)]
-        if v.is_none() {
-            note_missing(s);
-        }
-        c.1.insert(s.to_string(), v.clone());
-        v.map_or(Cow::Borrowed(s), Cow::Owned)
+        c.borrow_mut().get_or_insert(cur_lang, s, GEN_CAP, || {
+            let v = dynamic(s, 0);
+            #[cfg(debug_assertions)]
+            if v.is_none() {
+                note_missing(s);
+            }
+            v
+        })
     })
 }
 
@@ -323,5 +363,71 @@ mod tests {
             let indexed = super::match_in_table(&t, probe);
             assert_eq!(indexed, linear, "divergência para {probe:?}");
         }
+    }
+
+    #[test]
+    fn two_gen_cache_promotes_warm_entries_without_full_wipe() {
+        let mut cache = super::TrCache::new();
+        let mut calls = 0usize;
+        let mut lookup = |cache: &mut super::TrCache, lang: u8, key: &str, out: Option<&str>| -> String {
+            cache
+                .get_or_insert(lang, key, 3, || {
+                    calls += 1;
+                    out.map(str::to_string)
+                })
+                .into_owned()
+        };
+
+        assert_eq!(lookup(&mut cache, super::EN, "k1", Some("v1")), "v1");
+        assert_eq!(lookup(&mut cache, super::EN, "k2", Some("v2")), "v2");
+        assert_eq!(lookup(&mut cache, super::EN, "k3", None), "k3");
+        assert_eq!(calls, 3);
+        // Hit em hot (incluindo miss negativo cacheado): 0 recomputações.
+        assert_eq!(lookup(&mut cache, super::EN, "k1", Some("x")), "v1");
+        assert_eq!(lookup(&mut cache, super::EN, "k3", Some("x")), "k3");
+        assert_eq!(calls, 3);
+
+        // 4ª entrada rotaciona hot -> warm sem descartar k1..k3.
+        assert_eq!(lookup(&mut cache, super::EN, "k4", Some("v4")), "v4");
+        assert_eq!(calls, 4);
+        assert_eq!(cache.hot.len(), 1);
+        assert_eq!(cache.warm.len(), 3);
+
+        // Consulta a k1 promove de warm para hot sem recomputar.
+        assert_eq!(lookup(&mut cache, super::EN, "k1", Some("x")), "v1");
+        assert_eq!(calls, 4);
+        assert!(cache.hot.contains_key("k1"));
+        assert!(!cache.warm.contains_key("k1"));
+
+        // Preenche hot até rotacionar novamente: k1 sobrevive em warm, k2 (nunca promovido) sai.
+        assert_eq!(lookup(&mut cache, super::EN, "k5", Some("v5")), "v5");
+        assert_eq!(lookup(&mut cache, super::EN, "k6", Some("v6")), "v6");
+        assert_eq!(calls, 6);
+        assert_eq!(lookup(&mut cache, super::EN, "k1", Some("x")), "v1");
+        assert_eq!(calls, 6);
+        assert_eq!(lookup(&mut cache, super::EN, "k2", Some("v2-new")), "v2-new");
+        assert_eq!(calls, 7);
+    }
+
+    #[test]
+    fn two_gen_cache_clears_both_generations_on_lang_change() {
+        let mut cache = super::TrCache::new();
+        let mut calls = 0usize;
+        for k in ["a", "b", "c", "d"] {
+            let _ = cache.get_or_insert(super::EN, k, 2, || {
+                calls += 1;
+                Some(format!("en:{k}"))
+            });
+        }
+        assert!(!cache.hot.is_empty() && !cache.warm.is_empty());
+        let es = cache.get_or_insert(super::ES, "a", 2, || {
+            calls += 1;
+            Some("es:a".into())
+        });
+        assert_eq!(es.as_ref(), "es:a");
+        assert_eq!(cache.lang, super::ES);
+        assert_eq!(cache.hot.len(), 1);
+        assert!(cache.warm.is_empty());
+        assert_eq!(calls, 5);
     }
 }

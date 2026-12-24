@@ -36,12 +36,32 @@ enum Source {
     Installed,
 }
 
+struct Item {
+    entry: catalog::Entry,
+    open: bool,
+    src: Source,
+    src_label: &'static str,
+    folded_name: Vec<u8>,
+    folded_path: Vec<u8>,
+    folded_src: Vec<u8>,
+}
+
 struct PickerState {
     filter: usize,
     selected: Option<String>,
     last_click: Option<(String, Instant)>,
     last_target: Option<Target>,
     was_loading: bool,
+    catalog_sig: Option<(usize, u64)>,
+    open_sig: u64,
+    items: Vec<Item>,
+    counts: [usize; 5],
+    cached_filter: usize,
+    cached_query: String,
+    cached_lang: u8,
+    filtered: Vec<usize>,
+    needle_buf: Vec<u8>,
+    fold_buf: Vec<u8>,
 }
 
 thread_local! {
@@ -52,8 +72,126 @@ thread_local! {
             last_click: None,
             last_target: None,
             was_loading: false,
+            catalog_sig: None,
+            open_sig: 0,
+            items: Vec::new(),
+            counts: [0; 5],
+            cached_filter: usize::MAX,
+            cached_query: String::new(),
+            cached_lang: u8::MAX,
+            filtered: Vec::new(),
+            needle_buf: Vec::new(),
+            fold_buf: Vec::new(),
         })
     };
+}
+
+fn fnv_str(mut h: u64, s: &str) -> u64 {
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ 0xff
+}
+
+fn catalog_fingerprint(list: &[catalog::Entry]) -> (usize, u64) {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for e in list {
+        h = fnv_str(h, &e.name);
+        h = fnv_str(h, &e.path);
+    }
+    (list.len(), h)
+}
+
+fn build_item(entry: catalog::Entry, open: bool) -> Item {
+    let (src, src_label) = classify_path(&entry.path);
+    let mut folded_name = Vec::with_capacity(entry.name.len());
+    let mut folded_path = Vec::with_capacity(entry.path.len());
+    let mut folded_src = Vec::with_capacity(src_label.len());
+    crate::sys::index::fold(&entry.name, &mut folded_name);
+    crate::sys::index::fold(&entry.path, &mut folded_path);
+    crate::sys::index::fold(src_label, &mut folded_src);
+    Item { entry, open, src, src_label, folded_name, folded_path, folded_src }
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn rebuild_filtered(
+    items: &[Item],
+    filter: usize,
+    query: &str,
+    cur_lang: u8,
+    needle_buf: &mut Vec<u8>,
+    fold_buf: &mut Vec<u8>,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    needle_buf.clear();
+    let q = query.trim();
+    if !q.is_empty() {
+        crate::sys::index::fold(q, needle_buf);
+    }
+    for (idx, it) in items.iter().enumerate() {
+        let src_ok = match filter {
+            1 => it.open,
+            2 => it.src == Source::Store,
+            3 => it.src == Source::Start,
+            4 => it.src == Source::Installed,
+            _ => true,
+        };
+        if !src_ok {
+            continue;
+        }
+        if needle_buf.is_empty()
+            || contains_bytes(&it.folded_name, needle_buf)
+            || contains_bytes(&it.folded_path, needle_buf)
+            || contains_bytes(&it.folded_src, needle_buf)
+        {
+            out.push(idx);
+            continue;
+        }
+        if cur_lang != crate::i18n::PT {
+            fold_buf.clear();
+            let tr_lbl = tr(it.src_label);
+            crate::sys::index::fold(&tr_lbl, fold_buf);
+            if contains_bytes(fold_buf, needle_buf) {
+                out.push(idx);
+            }
+        }
+    }
+}
+
+fn step_selection(cur: usize, len: usize, vk: u32, page_step: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = len - 1;
+    let cur = cur.min(last);
+    let step = page_step.max(1);
+    let next = match vk {
+        0x26 => cur.saturating_sub(1),
+        0x28 => (cur + 1).min(last),
+        0x24 => 0,
+        0x23 => last,
+        0x21 => cur.saturating_sub(step),
+        0x22 => (cur + step).min(last),
+        _ => return None,
+    };
+    Some(next)
+}
+
+fn scroll_for_row(cur_scroll: f32, row_idx: usize, row_h: f32, view_h: f32) -> f32 {
+    let top = row_idx as f32 * row_h;
+    let bottom = top + row_h;
+    if top < cur_scroll {
+        top
+    } else if bottom > cur_scroll + view_h {
+        (bottom - view_h).max(0.0)
+    } else {
+        cur_scroll
+    }
 }
 
 fn target_badge(target: Target) -> &'static str {
@@ -201,19 +339,38 @@ pub fn draw(ui: &mut Ui, app: &mut App, t: Rect) {
     app.pick_search = q;
     y += 44.0;
 
-    // Conjunto de programas abertos agora (janelas e sessões de áudio)
-    let open_paths: HashSet<String> = app.windows.iter().map(|w| w.path.to_ascii_lowercase()).collect();
-    let open_exes: HashSet<String> = app
-        .windows
-        .iter()
-        .map(|w| w.exe.to_ascii_lowercase())
-        .chain(app.sessions.iter().map(|s| s.exe.to_ascii_lowercase()))
-        .collect();
+    // Impressão digital leve dos processos abertos (sem alocar HashSet quando nada mudou).
+    let mut open_sig = 0xcbf2_9ce4_8422_2325u64;
+    for win in &app.windows {
+        open_sig = fnv_str(open_sig, &win.path);
+        open_sig = fnv_str(open_sig, &win.exe);
+    }
+    for ses in &app.sessions {
+        open_sig = fnv_str(open_sig, &ses.exe);
+    }
 
-    let all_opt: Option<Vec<catalog::Entry>> = app.pick_list.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let is_loading = all_opt.is_none();
+    // Só clona `pick_list` quando o catálogo de fato mudar.
+    let prev_sig = STATE.with(|st| st.borrow().catalog_sig);
+    let (is_loading, new_catalog): (bool, Option<(Option<(usize, u64)>, Vec<catalog::Entry>)>) = {
+        let guard = app.pick_list.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            None => (true, if prev_sig.is_some() { Some((None, Vec::new())) } else { None }),
+            Some(slice) => {
+                let sig = Some(catalog_fingerprint(slice));
+                if sig != prev_sig {
+                    (false, Some((sig, slice.to_vec())))
+                } else {
+                    (false, None)
+                }
+            }
+        }
+    };
 
-    let (mut filter, mut selected, mut last_click) = STATE.with(|st| {
+    let cur_lang = crate::i18n::lang();
+    let mut confirmed_path: Option<String> = None;
+
+    // Atualiza cache de itens e contagem de fontes dentro de `STATE`.
+    let (mut filter, counts) = STATE.with(|st| {
         let mut s = st.borrow_mut();
         if s.last_target != Some(target) || (s.was_loading && !is_loading) {
             s.last_target = Some(target);
@@ -224,46 +381,54 @@ pub fn draw(ui: &mut Ui, app: &mut App, t: Rect) {
                 s.selected = None;
                 s.last_click = None;
             }
+            s.cached_filter = usize::MAX;
         }
         s.was_loading = is_loading;
-        (s.filter, s.selected.clone(), s.last_click.clone())
+
+        let catalog_changed = new_catalog.is_some();
+        let open_changed = s.open_sig != open_sig;
+        if let Some((sig, entries)) = new_catalog {
+            s.catalog_sig = sig;
+            s.items = entries.into_iter().map(|e| build_item(e, false)).collect();
+            s.cached_filter = usize::MAX;
+        }
+        if catalog_changed || open_changed {
+            s.open_sig = open_sig;
+            let open_paths: HashSet<String> = app.windows.iter().map(|w| w.path.to_ascii_lowercase()).collect();
+            let open_exes: HashSet<String> = app
+                .windows
+                .iter()
+                .map(|w| w.exe.to_ascii_lowercase())
+                .chain(app.sessions.iter().map(|ses| ses.exe.to_ascii_lowercase()))
+                .collect();
+            let mut c = [0usize; 5];
+            c[0] = s.items.len();
+            for it in &mut s.items {
+                let low_p = it.entry.path.to_ascii_lowercase();
+                let exe = procs::exe_name(&it.entry.path).to_ascii_lowercase();
+                it.open = open_paths.contains(&low_p) || open_exes.contains(&exe);
+                if it.open {
+                    c[1] += 1;
+                }
+                match it.src {
+                    Source::Store => c[2] += 1,
+                    Source::Start => c[3] += 1,
+                    Source::Installed => c[4] += 1,
+                }
+            }
+            s.counts = c;
+            s.cached_filter = usize::MAX;
+        }
+        (s.filter, s.counts)
     });
-
-    // Classificação das 4 fontes reais do catálogo
-    struct Item {
-        entry: catalog::Entry,
-        open: bool,
-        src: Source,
-        src_label: &'static str,
-    }
-
-    let items: Vec<Item> = match all_opt {
-        Some(all) => all
-            .into_iter()
-            .map(|entry| {
-                let low_p = entry.path.to_ascii_lowercase();
-                let exe = procs::exe_name(&entry.path).to_ascii_lowercase();
-                let open = open_paths.contains(&low_p) || open_exes.contains(&exe);
-                let (src, src_label) = classify_path(&entry.path);
-                Item { entry, open, src, src_label }
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-
-    let c_all = items.len();
-    let c_open = items.iter().filter(|i| i.open).count();
-    let c_store = items.iter().filter(|i| i.src == Source::Store).count();
-    let c_start = items.iter().filter(|i| i.src == Source::Start).count();
-    let c_inst = items.iter().filter(|i| i.src == Source::Installed).count();
 
     // ===================== PÍLULAS DE FILTRO DAS 4 FONTES =====================
     let chips = [
-        (0usize, format!("{} ({c_all})", tr("Todos")), ACCENT),
-        (1, format!("{} ({c_open})", tr("Abertos")), OK),
-        (2, format!("Steam / Epic ({c_store})"), ACCENT),
-        (3, format!("{} ({c_start})", tr("Menu Iniciar")), VIOLET),
-        (4, format!("{} ({c_inst})", tr("Instalados")), ACCENT),
+        (0usize, format!("{} ({})", tr("Todos"), counts[0]), ACCENT),
+        (1, format!("{} ({})", tr("Abertos"), counts[1]), OK),
+        (2, format!("Steam / Epic ({})", counts[2]), ACCENT),
+        (3, format!("{} ({})", tr("Menu Iniciar"), counts[3]), VIOLET),
+        (4, format!("{} ({})", tr("Instalados"), counts[4]), ACCENT),
     ];
     let mut cx = x;
     let mut cy = y;
@@ -282,152 +447,184 @@ pub fn draw(ui: &mut Ui, app: &mut App, t: Rect) {
     }
     y = cy + chip_h + 10.0;
 
-    // Filtragem por fonte + busca (nome ou caminho .exe)
-    let needle = app.pick_search.trim().to_lowercase();
-    let rows: Vec<&Item> = items
-        .iter()
-        .filter(|it| match filter {
-            1 => it.open,
-            2 => it.src == Source::Store,
-            3 => it.src == Source::Start,
-            4 => it.src == Source::Installed,
-            _ => true,
-        })
-        .filter(|it| {
-            needle.is_empty()
-                || it.entry.name.to_lowercase().contains(&needle)
-                || it.entry.path.to_lowercase().contains(&needle)
-                || it.src_label.to_lowercase().contains(&needle)
-        })
-        .collect();
-
-    // Mantém seleção válida (ou destaca o primeiro item filtrado)
-    let sel_valid = selected.as_ref().is_some_and(|p| rows.iter().any(|r| r.entry.path == *p));
-    if !sel_valid {
-        selected = rows.first().map(|r| r.entry.path.clone());
-    }
-
     // ===================== ÁREA DA LISTA + PRÉVIA + RODAPÉ =====================
+    const ROW_H: f32 = 52.0;
     let footer_block_h = 34.0 + 10.0 + 38.0 + 14.0;
     let list_box = rect(x, y, w, (t.bottom() - footer_block_h - y - 10.0).max(120.0));
+    let list = rect(list_box.x + 6.0, list_box.y + 6.0, (list_box.w - 20.0).max(120.0), (list_box.h - 12.0).max(40.0));
+    let page_step = ((list.h / ROW_H).floor() as usize).max(1);
+
     ui.c.round(list_box, 10.0, SIDE);
     ui.c.round_line(list_box, 10.0, BORDER, 1.0);
 
-    let mut confirmed_path: Option<String> = None;
+    let (rows_len, selected_path) = STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        s.filter = filter;
+        if s.cached_filter != filter || s.cached_query != app.pick_search || s.cached_lang != cur_lang {
+            let PickerState { items, needle_buf, fold_buf, filtered, .. } = &mut *s;
+            rebuild_filtered(items, filter, &app.pick_search, cur_lang, needle_buf, fold_buf, filtered);
+            s.cached_filter = filter;
+            s.cached_query.clear();
+            s.cached_query.push_str(&app.pick_search);
+            s.cached_lang = cur_lang;
+        }
 
-    if is_loading {
-        let mid_y = list_box.y + (list_box.h - 76.0).max(16.0) / 2.0;
-        ui.c.text_fit(
-            rect(list_box.x + 16.0, mid_y, list_box.w - 32.0, 22.0),
-            "Procurando programas…",
-            14.0,
-            TEXT2,
-            Align::Center,
-            Weight::Semibold,
-        );
-        let bw = (list_box.w - 80.0).clamp(120.0, 260.0);
-        ui.progress_bar(rect(list_box.x + (list_box.w - bw) / 2.0, mid_y + 30.0, bw, 6.0), 0.52, ACCENT);
-        ui.c.text_wrap_center(
-            rect(list_box.x + 20.0, mid_y + 44.0, list_box.w - 40.0, 36.0),
-            "Lendo Menu Iniciar, aplicativos da Loja, Registro e bibliotecas Steam/Epic.",
-            12.0,
-            MUTED,
-            Weight::Regular,
-        );
-    } else if rows.is_empty() {
-        ui.c.text_fit(
-            rect(list_box.x + 16.0, list_box.y + 18.0, list_box.w - 32.0, 24.0),
-            "Nenhum programa encontrado.",
-            13.5,
-            MUTED,
-            Align::Left,
-            Weight::Regular,
-        );
-    } else {
-        const ROW_H: f32 = 52.0;
-        let list = rect(list_box.x + 6.0, list_box.y + 6.0, (list_box.w - 20.0).max(120.0), (list_box.h - 12.0).max(40.0));
-        ui.begin_rows("pick", list, rows.len() as f32 * ROW_H);
-        let first = (ui.scroll_y() / ROW_H) as usize;
-        let last = first + (list.h / ROW_H) as usize + 2;
-        let open_bw = badge_raw_w(&tr("Aberto"));
+        // Mantém seleção válida (ou destaca o primeiro item filtrado).
+        let mut sel_idx = s
+            .selected
+            .as_deref()
+            .and_then(|p| s.filtered.iter().position(|&idx| s.items[idx].entry.path == p));
+        if sel_idx.is_none() && !s.filtered.is_empty() {
+            sel_idx = Some(0);
+            s.selected = Some(s.items[s.filtered[0]].entry.path.clone());
+        } else if s.filtered.is_empty() {
+            s.selected = None;
+        }
 
-        for (i, it) in rows.iter().enumerate().take(last).skip(first) {
-            let ry = list.y + i as f32 * ROW_H;
-            let r = rect(list.x, ry, list.w, ROW_H - 4.0);
-            let is_sel = selected.as_deref() == Some(it.entry.path.as_str());
-            let hov = ui.is_hover(r);
-            if is_sel {
-                ui.c.round(r, 8.0, CARD2);
-                ui.c.round_line(r, 8.0, ACCENT.alpha(0.45), 1.0);
-                ui.c.round_grad_v(rect(r.x + 3.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, ACCENT_LIGHT, ACCENT_DEEP);
-            } else if hov {
-                ui.c.round(r, 8.0, CARD2.alpha(0.60));
-            }
-            ui.file_icon(&it.entry.path, &it.entry.name, rect(r.x + 12.0, r.y + 11.0, 26.0, 26.0));
-
-            let src_txt = tr(it.src_label);
-            let src_bw = badge_raw_w(&src_txt);
-            let mut right_used = 10.0;
-            if r.w >= 340.0 {
-                right_used += src_bw + 8.0;
-                if it.open && r.w >= 410.0 {
-                    right_used += open_bw + 6.0;
+        // Navegação completa por teclado (↑ ↓ Home End PageUp PageDown) mantendo a linha visível.
+        if !is_loading && !s.filtered.is_empty() {
+            let mut moved = false;
+            let mut cur = sel_idx.unwrap_or(0);
+            for &(vk, _) in &ui.s.nav {
+                if let Some(next) = step_selection(cur, s.filtered.len(), vk, page_step) {
+                    if next != cur {
+                        cur = next;
+                        moved = true;
+                    }
                 }
             }
-            let text_w = (r.w - 48.0 - right_used).max(80.0);
-            ui.c.text_fit_raw(
-                rect(r.x + 48.0, r.y + 6.0, text_w, 19.0),
-                &it.entry.name,
-                13.5,
-                TEXT,
-                Align::Left,
-                if is_sel { Weight::Semibold } else { Weight::Regular },
+            if moved {
+                s.selected = Some(s.items[s.filtered[cur]].entry.path.clone());
+                let cur_sc = ui.scroll_y_of("pick");
+                let want_sc = scroll_for_row(cur_sc, cur, ROW_H, list.h);
+                if (want_sc - cur_sc).abs() > 0.5 {
+                    ui.set_scroll("pick", want_sc);
+                }
+                ui.s.needs_redraw = true;
+            }
+        }
+
+        if is_loading {
+            let mid_y = list_box.y + (list_box.h - 76.0).max(16.0) / 2.0;
+            ui.c.text_fit(
+                rect(list_box.x + 16.0, mid_y, list_box.w - 32.0, 22.0),
+                "Procurando programas…",
+                14.0,
+                TEXT2,
+                Align::Center,
+                Weight::Semibold,
             );
-            ui.c.text_fit_raw(
-                rect(r.x + 48.0, r.y + 26.0, text_w, 16.0),
-                &it.entry.path,
-                11.5,
+            let bw = (list_box.w - 80.0).clamp(120.0, 260.0);
+            ui.progress_bar(rect(list_box.x + (list_box.w - bw) / 2.0, mid_y + 30.0, bw, 6.0), 0.52, ACCENT);
+            ui.c.text_wrap_center(
+                rect(list_box.x + 20.0, mid_y + 44.0, list_box.w - 40.0, 36.0),
+                "Lendo Menu Iniciar, aplicativos da Loja, Registro e bibliotecas Steam/Epic.",
+                12.0,
+                MUTED,
+                Weight::Regular,
+            );
+        } else if s.filtered.is_empty() {
+            ui.c.text_fit(
+                rect(list_box.x + 16.0, list_box.y + 18.0, list_box.w - 32.0, 24.0),
+                "Nenhum programa encontrado.",
+                13.5,
                 MUTED,
                 Align::Left,
                 Weight::Regular,
             );
+        } else {
+            ui.begin_rows("pick", list, s.filtered.len() as f32 * ROW_H);
+            let first = (ui.scroll_y() / ROW_H) as usize;
+            let last = (first + (list.h / ROW_H) as usize + 2).min(s.filtered.len());
+            let open_bw = badge_raw_w(&tr("Aberto"));
 
-            if r.w >= 340.0 {
-                let mut brx = r.right() - 10.0;
-                brx -= src_bw;
-                let src_col = match it.src {
-                    Source::Store => ACCENT,
-                    Source::Start => VIOLET,
-                    Source::Installed => MUTED,
-                };
-                ui.badge_raw(brx, r.y + 14.0, 20.0, &src_txt, src_col);
-                if it.open && r.w >= 410.0 {
-                    brx -= 6.0 + open_bw;
-                    ui.badge(brx, r.y + 14.0, 20.0, "Aberto", OK);
+            let mut clicked_path: Option<String> = None;
+            for i in first..last {
+                let it = &s.items[s.filtered[i]];
+                let ry = list.y + i as f32 * ROW_H;
+                let r = rect(list.x, ry, list.w, ROW_H - 4.0);
+                let is_sel = s.selected.as_deref() == Some(it.entry.path.as_str());
+                let hov = ui.is_hover(r);
+                if is_sel {
+                    ui.c.round(r, 8.0, CARD2);
+                    ui.c.round_line(r, 8.0, ACCENT.alpha(0.45), 1.0);
+                    ui.c.round_grad_v(rect(r.x + 3.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, ACCENT_LIGHT, ACCENT_DEEP);
+                } else if hov {
+                    ui.c.round(r, 8.0, CARD2.alpha(0.60));
+                }
+                ui.file_icon(&it.entry.path, &it.entry.name, rect(r.x + 12.0, r.y + 11.0, 26.0, 26.0));
+
+                let src_txt = tr(it.src_label);
+                let src_bw = badge_raw_w(&src_txt);
+                let mut right_used = 10.0;
+                if r.w >= 340.0 {
+                    right_used += src_bw + 8.0;
+                    if it.open && r.w >= 410.0 {
+                        right_used += open_bw + 6.0;
+                    }
+                }
+                let text_w = (r.w - 48.0 - right_used).max(80.0);
+                ui.c.text_fit_raw(
+                    rect(r.x + 48.0, r.y + 6.0, text_w, 19.0),
+                    &it.entry.name,
+                    13.5,
+                    TEXT,
+                    Align::Left,
+                    if is_sel { Weight::Semibold } else { Weight::Regular },
+                );
+                ui.c.text_fit_raw(
+                    rect(r.x + 48.0, r.y + 26.0, text_w, 16.0),
+                    &it.entry.path,
+                    11.5,
+                    MUTED,
+                    Align::Left,
+                    Weight::Regular,
+                );
+
+                if r.w >= 340.0 {
+                    let mut brx = r.right() - 10.0;
+                    brx -= src_bw;
+                    let src_col = match it.src {
+                        Source::Store => ACCENT,
+                        Source::Start => VIOLET,
+                        Source::Installed => MUTED,
+                    };
+                    ui.badge_raw(brx, r.y + 14.0, 20.0, &src_txt, src_col);
+                    if it.open && r.w >= 410.0 {
+                        brx -= 6.0 + open_bw;
+                        ui.badge(brx, r.y + 14.0, 20.0, "Aberto", OK);
+                    }
+                }
+
+                if ui.hit(&format!("pk{i}"), r) {
+                    clicked_path = Some(it.entry.path.clone());
                 }
             }
+            ui.end_scroll();
 
-            if ui.hit(&format!("pk{i}"), r) {
+            if let Some(path) = clicked_path {
                 let now = Instant::now();
-                let is_double = last_click
+                let is_double = s
+                    .last_click
                     .as_ref()
-                    .is_some_and(|(p, at)| p == &it.entry.path && now.duration_since(*at).as_millis() <= 450);
+                    .is_some_and(|(p, at)| p == &path && now.duration_since(*at).as_millis() <= 450);
                 if is_double {
-                    confirmed_path = Some(it.entry.path.clone());
+                    confirmed_path = Some(path);
                 } else {
-                    selected = Some(it.entry.path.clone());
-                    last_click = Some((it.entry.path.clone(), now));
+                    s.selected = Some(path.clone());
+                    s.last_click = Some((path, now));
                 }
             }
         }
-        ui.end_scroll();
-    }
+
+        (s.filtered.len(), s.selected.clone())
+    });
 
     // ===================== PRÉVIA DO SELECIONADO + AÇÕES =====================
     let prev_r = rect(x, list_box.bottom() + 10.0, w, 34.0);
     ui.c.round(prev_r, 8.0, BG);
-    ui.c.round_line(prev_r, 8.0, if selected.is_some() { BORDER2 } else { BORDER }, 1.0);
-    let prev_txt = match selected.as_deref() {
+    ui.c.round_line(prev_r, 8.0, if selected_path.is_some() { BORDER2 } else { BORDER }, 1.0);
+    let prev_txt = match selected_path.as_deref() {
         Some(p) if !is_loading => format!("{}: {p}", tr("Selecionado")),
         _ => tr("Nenhum executável selecionado.").into_owned(),
     };
@@ -435,7 +632,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, t: Rect) {
         prev_r.inset_xy(10.0, 0.0),
         &prev_txt,
         11.5,
-        if selected.is_some() && !is_loading { TEXT2 } else { MUTED },
+        if selected_path.is_some() && !is_loading { TEXT2 } else { MUTED },
         Align::Left,
         Weight::Regular,
     );
@@ -451,7 +648,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, t: Rect) {
         let count_txt = if is_loading {
             tr("Montando lista…").into_owned()
         } else {
-            format!("{} {}", rows.len(), tr("programas listados"))
+            format!("{rows_len} {}", tr("programas listados"))
         };
         ui.c.text_fit_raw(rect(x, btn_y, count_w, 36.0), &count_txt, 12.0, MUTED, Align::Left, Weight::Regular);
     }
@@ -460,17 +657,10 @@ pub fn draw(ui: &mut Ui, app: &mut App, t: Rect) {
         app.close_picker();
         return;
     }
-    let can_ok = selected.is_some() && !is_loading;
+    let can_ok = selected_path.is_some() && !is_loading;
     if ui.button_prism("pick-ok", ok_r, "Selecionar", can_ok) || (pressed_enter && can_ok) {
-        confirmed_path = selected.clone();
+        confirmed_path = selected_path;
     }
-
-    STATE.with(|st| {
-        let mut s = st.borrow_mut();
-        s.filter = filter;
-        s.selected = selected;
-        s.last_click = last_click;
-    });
 
     if let Some(path) = confirmed_path {
         add(app, target, &path);
@@ -487,5 +677,42 @@ mod tests {
         assert_eq!(classify_path(r"D:\Epic Games\AlanWake2\AlanWake2.exe"), (Source::Store, "Epic"));
         assert_eq!(classify_path(r"C:\Program Files\WindowsApps\App\app.exe"), (Source::Start, "Store"));
         assert_eq!(classify_path(r"C:\Program Files\OBS\obs64.exe"), (Source::Installed, "Instalado"));
+    }
+
+    #[test]
+    fn keyboard_step_selection_and_scroll_bounds() {
+        assert_eq!(step_selection(0, 0, 0x28, 5), None);
+        assert_eq!(step_selection(0, 10, 0x26, 5), Some(0));
+        assert_eq!(step_selection(0, 10, 0x28, 5), Some(1));
+        assert_eq!(step_selection(9, 10, 0x28, 5), Some(9));
+        assert_eq!(step_selection(4, 10, 0x24, 5), Some(0)); // Home
+        assert_eq!(step_selection(4, 10, 0x23, 5), Some(9)); // End
+        assert_eq!(step_selection(2, 10, 0x22, 5), Some(7)); // PageDown
+        assert_eq!(step_selection(7, 10, 0x22, 5), Some(9));
+        assert_eq!(step_selection(7, 10, 0x21, 5), Some(2)); // PageUp
+        assert_eq!(step_selection(2, 10, 0x21, 5), Some(0));
+        assert_eq!(step_selection(3, 10, 0x41, 5), None);
+
+        // Scroll acompanha apenas quando a linha sai da janela visível.
+        assert_eq!(scroll_for_row(100.0, 3, 52.0, 260.0), 100.0);
+        assert_eq!(scroll_for_row(200.0, 1, 52.0, 260.0), 52.0);
+        assert_eq!(scroll_for_row(0.0, 6, 52.0, 260.0), 364.0 - 260.0);
+    }
+
+    #[test]
+    fn rebuild_filtered_matches_accents_and_source_filter() {
+        let items = vec![
+            build_item(catalog::Entry { name: "Configuração Áudio".into(), path: r"C:\Apps\audio.exe".into() }, true),
+            build_item(catalog::Entry { name: "Hades".into(), path: r"D:\Steam\steamapps\common\Hades\Hades.exe".into() }, false),
+        ];
+        let (mut nb, mut fb, mut out) = (Vec::new(), Vec::new(), Vec::new());
+        rebuild_filtered(&items, 0, "configuracao audio", crate::i18n::PT, &mut nb, &mut fb, &mut out);
+        assert_eq!(out, vec![0]);
+
+        rebuild_filtered(&items, 2, "hades", crate::i18n::PT, &mut nb, &mut fb, &mut out);
+        assert_eq!(out, vec![1]);
+
+        rebuild_filtered(&items, 1, "hades", crate::i18n::PT, &mut nb, &mut fb, &mut out);
+        assert!(out.is_empty());
     }
 }
