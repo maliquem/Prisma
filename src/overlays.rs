@@ -10,17 +10,35 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::Config;
 use crate::sys::monitor::Snapshot;
 use crate::ui::gfx::*;
-use crate::ui::layered::{create_overlay, Layered};
+use crate::ui::layered::{create_overlay, ensure_topmost, Layered, VisualHasher};
 use crate::ui::{Ui, UiState};
 
 const HOT: f32 = 90.0;
+const TIMER_HOVER: usize = 2;
+const HOVER_IDLE_MS: u32 = 60;
+const HOVER_ANIM_MS: u32 = 16;
+const HOVER_FADE_MS: f32 = 140.0;
+const HOVER_DODGE_ALPHA: u8 = 56; // ~22% de 255
+const SNAP_THRESHOLD_DIP: f32 = 14.0;
 
 fn fmt_gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / (1u64 << 30) as f64).replace('.', crate::i18n::comma())
 }
 
 /// Itens que o widget pode mostrar, na ordem dos bits de `widget_items`.
-pub const ITEMS: [&str; 9] = ["Uso da CPU", "Uso da GPU", "RAM", "VRAM", "Temperatura da CPU", "Temperatura da GPU", "Plano de energia", "HDR", "VRR"];
+pub const ITEMS: [&str; 11] = [
+    "Uso da CPU",
+    "Uso da GPU",
+    "RAM",
+    "VRAM",
+    "Temperatura da CPU",
+    "Temperatura da GPU",
+    "Plano de energia",
+    "HDR",
+    "VRR",
+    "Rede",
+    "Bateria",
+];
 pub const ALL_ITEMS: u16 = (1 << ITEMS.len()) - 1;
 const GPU_USE: usize = 1;
 const CPU_TEMP: usize = 4;
@@ -28,6 +46,8 @@ const GPU_TEMP: usize = 5;
 const PLAN: usize = 6;
 const HDR: usize = 7;
 const VRR: usize = 8;
+const NET: usize = 9;
+const BATTERY: usize = 10;
 
 const fn has(items: u16, i: usize) -> bool {
     items & (1 << i) != 0
@@ -51,12 +71,72 @@ pub fn toggle_item(items: u16, i: usize) -> u16 {
     }
 }
 
+/// Preferências avançadas do widget persistidas em `<data_dir>\widget_ext.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WidgetExtConfig {
+    /// Modo Fantasma (cliques atravessam via `WS_EX_TRANSPARENT`) quando flutuante.
+    pub ghost: bool,
+    /// Auto-esquiva: reduz opacidade para ~22% ao passar o mouse sobre o widget flutuante.
+    pub hover_fade: bool,
+    /// Opacidade do widget flutuante em porcentagem (`40..=100`).
+    pub opacity: u8,
+    /// Encaixe magnético nas bordas e cantos da área útil ao arrastar.
+    pub magnetic_snap: bool,
+}
+
+impl Default for WidgetExtConfig {
+    fn default() -> Self {
+        Self {
+            ghost: false,
+            hover_fade: false,
+            opacity: 100,
+            magnetic_snap: true,
+        }
+    }
+}
+
+impl WidgetExtConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.opacity = self.opacity.clamp(40, 100);
+        self
+    }
+}
+
+fn widget_ext_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("widget_ext.json")
+}
+
+fn load_widget_ext_from(path: &std::path::Path) -> WidgetExtConfig {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return WidgetExtConfig::default();
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str::<WidgetExtConfig>(text)
+        .unwrap_or_default()
+        .sanitized()
+}
+
+fn save_widget_ext_to(path: &std::path::Path, cfg: &WidgetExtConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let clean = cfg.sanitized();
+    let json = serde_json::to_string_pretty(&clean)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::write_safe(path, json.as_bytes())
+}
+
 /// Leituras do widget que não vêm do monitor de desempenho.
 #[derive(Clone, Default)]
 pub struct Status {
     pub plan: String,
     pub hdr: Option<bool>,
     pub vrr: Option<bool>,
+    pub net_down: u64,
+    pub net_up: u64,
+    pub battery_pct: Option<u8>,
+    pub ac_online: Option<bool>,
 }
 
 /// Um item na tela: os medidores têm `gauge` (0 a 100); os de estado, só texto.
@@ -80,6 +160,57 @@ fn on_off(v: Option<bool>) -> String {
     .to_string()
 }
 
+fn fmt_net_compact(down: u64, up: u64) -> String {
+    use crate::pages::fmt_rate;
+    format!("↓ {} ↑ {}", fmt_rate(down), fmt_rate(up))
+}
+
+fn fmt_battery(pct: Option<u8>, ac: Option<bool>) -> String {
+    match (pct, ac) {
+        (Some(p), Some(true)) => format!("{p}% AC"),
+        (Some(p), _) => format!("{p}%"),
+        (None, Some(true)) => "AC".into(),
+        (None, _) => "—".into(),
+    }
+}
+
+fn read_battery_status() -> (Option<u8>, Option<bool>) {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut s = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut s) }.is_err() {
+        return (None, None);
+    }
+    let ac = match s.ACLineStatus {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let pct = if (s.BatteryFlag & 128) == 0 && s.BatteryLifePercent <= 100 {
+        Some(s.BatteryLifePercent)
+    } else {
+        None
+    };
+    (pct, ac)
+}
+
+fn sum_net_rates(nets: &[crate::sys::nets::Net]) -> (u64, u64) {
+    let mut any_hw = false;
+    let (mut down, mut up) = (0u64, 0u64);
+    for n in nets {
+        if n.up && !n.ip.is_empty() && n.hardware {
+            any_hw = true;
+            down = down.saturating_add(n.down_rate);
+            up = up.saturating_add(n.up_rate);
+        }
+    }
+    if any_hw {
+        return (down, up);
+    }
+    nets.iter()
+        .find(|n| n.up && !n.ip.is_empty())
+        .map_or((0, 0), |n| (n.down_rate, n.up_rate))
+}
+
 fn items(s: &Snapshot, st: &Status, mask: u16) -> Vec<Item> {
     let pct = |name, v: f32, detail: String| Item { name, gauge: Some(v), big: format!("{v:.0}"), small: format!("{v:.0}%"), detail };
     let temp = |name, t: Option<f32>| {
@@ -98,7 +229,9 @@ fn items(s: &Snapshot, st: &Status, mask: u16) -> Vec<Item> {
             GPU_TEMP => temp("GPU °C", (s.gpu.temp > 0).then_some(s.gpu.temp as f32)),
             PLAN => text("Plano", if st.plan.is_empty() { "—".into() } else { st.plan.clone() }),
             HDR => text("HDR", on_off(st.hdr)),
-            _ => text("VRR", on_off(st.vrr)),
+            VRR => text("VRR", on_off(st.vrr)),
+            NET => text("Rede", fmt_net_compact(st.net_down, st.net_up)),
+            _ => text("Bateria", fmt_battery(st.battery_pct, st.ac_online)),
         })
         .collect()
 }
@@ -111,6 +244,130 @@ fn hot(v: f32) -> Color {
     }
 }
 
+/// Mantém a janela `(x, y)` de tamanho `(w_px, h_px)` 100% visível dentro de `work` (`rcWork`).
+fn clamp_to_work(x: i32, y: i32, w_px: i32, h_px: i32, work: RECT) -> (i32, i32) {
+    let max_x = (work.right - w_px).max(work.left);
+    let max_y = (work.bottom - h_px).max(work.top);
+    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
+}
+
+/// Encaixe magnético nas bordas e cantos de `work` quando a distância é `<= threshold` px.
+fn magnetic_snap(x: i32, y: i32, w_px: i32, h_px: i32, work: RECT, threshold: i32) -> (i32, i32) {
+    if threshold <= 0 {
+        return (x, y);
+    }
+    let right_x = work.right - w_px;
+    let bottom_y = work.bottom - h_px;
+    let sx = if (x - work.left).abs() <= threshold {
+        work.left
+    } else if (x - right_x).abs() <= threshold {
+        right_x
+    } else {
+        x
+    };
+    let sy = if (y - work.top).abs() <= threshold {
+        work.top
+    } else if (y - bottom_y).abs() <= threshold {
+        bottom_y
+    } else {
+        y
+    };
+    (sx, sy)
+}
+
+fn work_at_point(pt: POINT) -> RECT {
+    unsafe {
+        let m = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut mi).as_bool() && mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
+            return mi.rcWork;
+        }
+    }
+    focus_work()
+}
+
+fn nearest_work(x: i32, y: i32, w_px: i32, h_px: i32) -> RECT {
+    work_at_point(POINT {
+        x: x.saturating_add(w_px / 2),
+        y: y.saturating_add(h_px / 2),
+    })
+}
+
+fn pt_in_rect_px(px: i32, py: i32, r: RECT) -> bool {
+    px >= r.left && px < r.right && py >= r.top && py < r.bottom
+}
+
+fn compute_widget_alpha(docked: bool, opacity: u8, hover_fade: bool, hovered: bool) -> u8 {
+    if docked {
+        return 255;
+    }
+    let base = ((opacity.clamp(40, 100) as f32 / 100.0) * 255.0).round() as u8;
+    if hover_fade && hovered {
+        HOVER_DODGE_ALPHA.min(base)
+    } else {
+        base
+    }
+}
+
+fn step_alpha(cur: u8, target: u8, dt_ms: f32) -> u8 {
+    if cur == target {
+        return target;
+    }
+    let step = ((255.0 * (dt_ms.max(1.0) / HOVER_FADE_MS)).ceil() as i32).max(1);
+    let diff = target as i32 - cur as i32;
+    if diff.abs() <= step {
+        target
+    } else {
+        (cur as i32 + diff.signum() * step).clamp(0, 255) as u8
+    }
+}
+
+fn widget_content_hash(style: u8, docked: bool, list: &[Item], w: f32, h: f32) -> u64 {
+    let mut hasher = VisualHasher::new();
+    hasher.u8(crate::i18n::lang());
+    hasher.u8(style);
+    hasher.bool(docked);
+    hasher.i32((w * 4.0).round() as i32);
+    hasher.i32((h * 4.0).round() as i32);
+    hasher.usize(list.len());
+    for it in list {
+        hasher.str(it.name);
+        hasher.str(&it.big);
+        hasher.str(&it.small);
+        hasher.str(&it.detail);
+        if let Some(v) = it.gauge {
+            hasher.bool(true);
+            hasher.i32((v.clamp(0.0, 100.0) * 2.0).round() as i32);
+            hasher.bool(v >= HOT);
+        } else {
+            hasher.bool(false);
+        }
+    }
+    hasher.finish()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WidgetSig {
+    content_hash: u64,
+    x: i32,
+    y: i32,
+    pw: i32,
+    ph: i32,
+    alpha: u8,
+    dpi_bits: u32,
+    docked: bool,
+    ghost: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DragState {
+    pressed: bool,
+    dragging: bool,
+    start_cursor: (i32, i32),
+    start_win: (i32, i32),
+    win_size: (i32, i32),
+}
+
 pub struct Widget {
     pub surface: Layered,
     pub visible: bool,
@@ -119,42 +376,185 @@ pub struct Widget {
     status_items: u16,
     /// G-SYNC lido numa thread: 0 sem leitura, 1 desligado, 2 ligado.
     vrr: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Impede threads `"vrr"` concorrentes quando a NVAPI demora.
+    vrr_inflight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     vrr_at: Option<std::time::Instant>,
+    /// Adaptadores de rede para o item "Rede" (amostrados sob demanda a 1 Hz).
+    net_adapters: Vec<crate::sys::nets::Net>,
+    net_list_at: Option<std::time::Instant>,
+    net_sample_at: Option<std::time::Instant>,
+    /// Cache de 10 s para `GetSystemPowerStatus` (item "Bateria").
+    bat_at: Option<std::time::Instant>,
     /// Filho da barra de tarefas (estilo Pílula com "Prender na barra").
     docked: bool,
     panel: Option<Panel>,
+    /// Preferências extras em `<data_dir>\widget_ext.json`.
+    ext: WidgetExtConfig,
+    applied_ghost: bool,
+    cur_alpha: u8,
+    hover_at: Option<std::time::Instant>,
+    hover_timer_ms: u32,
+    last_rect: RECT,
+    last_sig: Option<WidgetSig>,
 }
 
 /// O widget preso não se arrasta: o clique abre o painel.
 static DOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAGNETIC_SNAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static DRAG: std::sync::Mutex<DragState> = std::sync::Mutex::new(DragState {
+    pressed: false,
+    dragging: false,
+    start_cursor: (0, 0),
+    start_win: (0, 0),
+    win_size: (0, 0),
+});
+
+fn is_widget_dragging() -> bool {
+    DRAG.lock().map_or(false, |d| d.dragging)
+}
+
+fn finish_widget_drag(h: HWND) {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(h, &mut r) }.is_err() {
+        return;
+    }
+    let w = (r.right - r.left).max(1);
+    let hh = (r.bottom - r.top).max(1);
+    let work = nearest_work(r.left, r.top, w, hh);
+    let scale = dpi_scale(h).max(1.0);
+    let (mut fx, mut fy) = (r.left, r.top);
+    if MAGNETIC_SNAP.load(std::sync::atomic::Ordering::Relaxed) {
+        let thresh = (SNAP_THRESHOLD_DIP * scale).round() as i32;
+        (fx, fy) = magnetic_snap(fx, fy, w, hh, work, thresh);
+    }
+    let (cx, cy) = clamp_to_work(fx, fy, w, hh, work);
+    if (cx, cy) != (r.left, r.top) {
+        unsafe {
+            let _ = SetWindowPos(h, None, cx, cy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    crate::app::with(|a| {
+        a.cfg.widget_x = cx;
+        a.cfg.widget_y = cy;
+        a.cfg.save();
+        // Pode ter ido para outra tela: HDR e VRR são lidos de novo, e o VRR da tela antiga sai.
+        a.widget.status_at = None;
+        a.widget.vrr_at = None;
+        a.widget.vrr.store(0, std::sync::atomic::Ordering::Relaxed);
+        a.widget.last_rect = RECT { left: cx, top: cy, right: cx + w, bottom: cy + hh };
+        a.widget.last_sig = None;
+        a.widget.surface.invalidate();
+    });
+}
 
 unsafe extern "system" fn widget_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        WM_NCHITTEST if DOCKED.load(std::sync::atomic::Ordering::Relaxed) => LRESULT(HTCLIENT as isize),
-        WM_NCHITTEST => LRESULT(HTCAPTION as isize),
-        // Clique inteiro no widget: um botão solto que começou fora (arrasto na barra) não abre nada.
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_LBUTTONDOWN => {
-            PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
+            let docked = DOCKED.load(std::sync::atomic::Ordering::Relaxed);
+            let (mut pt, mut wr) = (POINT::default(), RECT::default());
+            if !docked {
+                let _ = GetCursorPos(&mut pt);
+                let _ = GetWindowRect(h, &mut wr);
+            }
+            if let Ok(mut d) = DRAG.lock() {
+                d.pressed = true;
+                d.dragging = false;
+                d.start_cursor = (pt.x, pt.y);
+                d.start_win = (wr.left, wr.top);
+                d.win_size = ((wr.right - wr.left).max(1), (wr.bottom - wr.top).max(1));
+            }
+            if !docked {
+                SetCapture(h);
+            }
             LRESULT(0)
         }
-        WM_LBUTTONUP if PRESSED.swap(false, std::sync::atomic::Ordering::Relaxed) => {
-            crate::app::with(click);
+        WM_MOUSEMOVE => {
+            if DOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+                return LRESULT(0);
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return LRESULT(0);
+            }
+            let move_to = {
+                let Ok(mut d) = DRAG.lock() else { return LRESULT(0) };
+                if !d.pressed {
+                    None
+                } else {
+                    let dx = pt.x - d.start_cursor.0;
+                    let dy = pt.y - d.start_cursor.1;
+                    if !d.dragging && dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) >= 16 {
+                        d.dragging = true;
+                    }
+                    if d.dragging {
+                        Some((d.start_win.0 + dx, d.start_win.1 + dy, d.win_size.0, d.win_size.1))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some((nx, ny, ww, wh)) = move_to {
+                let (sx, sy) = if MAGNETIC_SNAP.load(std::sync::atomic::Ordering::Relaxed) {
+                    let work = work_at_point(pt);
+                    let thresh = (SNAP_THRESHOLD_DIP * dpi_scale(h).max(1.0)).round() as i32;
+                    magnetic_snap(nx, ny, ww, wh, work, thresh)
+                } else {
+                    (nx, ny)
+                };
+                let _ = SetWindowPos(h, None, sx, sy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let docked = DOCKED.load(std::sync::atomic::Ordering::Relaxed);
+            let (was_pressed, was_dragging) = match DRAG.lock() {
+                Ok(mut d) => {
+                    let st = (d.pressed, d.dragging);
+                    d.pressed = false;
+                    d.dragging = false;
+                    st
+                }
+                Err(_) => (false, false),
+            };
+            if !docked && was_pressed {
+                let _ = ReleaseCapture();
+            }
+            if was_pressed {
+                if was_dragging && !docked {
+                    finish_widget_drag(h);
+                } else {
+                    crate::app::with(click);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let was_dragging = match DRAG.lock() {
+                Ok(mut d) => {
+                    let dr = d.dragging;
+                    d.pressed = false;
+                    d.dragging = false;
+                    dr
+                }
+                Err(_) => false,
+            };
+            if was_dragging && !DOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+                finish_widget_drag(h);
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            crate::app::with(|a| a.widget.on_display_change(&mut a.cfg, &a.snap));
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == TIMER_HOVER => {
+            crate::app::with(|a| a.widget.tick_hover());
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_EXITSIZEMOVE => {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(h, &mut r);
-            crate::app::with(|a| {
-                a.cfg.widget_x = r.left;
-                a.cfg.widget_y = r.top;
-                a.cfg.save();
-                // Pode ter ido para outra tela: HDR e VRR são lidos de novo, e o VRR da tela antiga sai.
-                a.widget.status_at = None;
-                a.widget.vrr_at = None;
-                a.widget.vrr.store(0, std::sync::atomic::Ordering::Relaxed);
-            });
+            finish_widget_drag(h);
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, w, l),
@@ -171,16 +571,169 @@ impl Widget {
         register(w!("PrismaWidget"), widget_proc);
         let hwnd = create_overlay(w!("PrismaWidget"), false);
         crate::capture::hide_from_capture(hwnd);
-        Self {
-            surface: Layered::new(hwnd),
+        let ext = load_widget_ext_from(&widget_ext_path());
+        MAGNETIC_SNAP.store(ext.magnetic_snap, std::sync::atomic::Ordering::Relaxed);
+        let base_a = compute_widget_alpha(false, ext.opacity, false, false);
+        let mut surface = Layered::new(hwnd);
+        surface.alpha = base_a;
+        let mut w = Self {
+            surface,
             visible: false,
             status: Status::default(),
             status_at: None,
             status_items: 0,
             vrr: Default::default(),
+            vrr_inflight: Default::default(),
             vrr_at: None,
+            net_adapters: Vec::new(),
+            net_list_at: None,
+            net_sample_at: None,
+            bat_at: None,
             docked: false,
             panel: None,
+            ext,
+            applied_ghost: false,
+            cur_alpha: base_a,
+            hover_at: None,
+            hover_timer_ms: 0,
+            last_rect: RECT::default(),
+            last_sig: None,
+        };
+        w.apply_ghost_style();
+        w
+    }
+
+    pub(crate) fn ext(&self) -> WidgetExtConfig {
+        self.ext
+    }
+
+    pub(crate) fn set_ext(&mut self, ext: WidgetExtConfig) {
+        let ext = ext.sanitized();
+        let _ = save_widget_ext_to(&widget_ext_path(), &ext);
+        self.ext = ext;
+        MAGNETIC_SNAP.store(ext.magnetic_snap, std::sync::atomic::Ordering::Relaxed);
+        self.apply_ghost_style();
+        let target = compute_widget_alpha(self.docked, ext.opacity, false, false);
+        if !ext.hover_fade || self.docked {
+            self.cur_alpha = target;
+            self.surface.alpha = target;
+        }
+        self.last_sig = None;
+        self.surface.invalidate();
+        self.sync_hover_timer(!self.docked && ext.hover_fade);
+    }
+
+    fn apply_ghost_style(&mut self) {
+        if self.docked {
+            self.applied_ghost = false;
+            return;
+        }
+        let h = self.surface.hwnd;
+        let want = self.ext.ghost;
+        unsafe {
+            let cur = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let next = if want { cur | WS_EX_TRANSPARENT.0 } else { cur & !WS_EX_TRANSPARENT.0 };
+            if next != cur {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, next as isize);
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+        }
+        self.applied_ghost = want;
+    }
+
+    fn sync_hover_timer(&mut self, animating: bool) {
+        let want_ms = if self.visible && !self.docked && self.ext.hover_fade {
+            if animating { HOVER_ANIM_MS } else { HOVER_IDLE_MS }
+        } else {
+            0
+        };
+        if want_ms == self.hover_timer_ms {
+            return;
+        }
+        unsafe {
+            if want_ms == 0 {
+                let _ = KillTimer(Some(self.surface.hwnd), TIMER_HOVER);
+            } else {
+                SetTimer(Some(self.surface.hwnd), TIMER_HOVER, want_ms, None);
+            }
+        }
+        self.hover_timer_ms = want_ms;
+        if want_ms == 0 {
+            self.hover_at = None;
+        }
+    }
+
+    fn tick_hover(&mut self) {
+        if !self.visible || self.docked || !self.ext.hover_fade {
+            self.sync_hover_timer(false);
+            return;
+        }
+        if self.last_sig.is_none() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let dt_ms = if self.hover_timer_ms != HOVER_ANIM_MS {
+            HOVER_ANIM_MS as f32
+        } else {
+            self.hover_at
+                .map_or(HOVER_ANIM_MS as f32, |t| now.saturating_duration_since(t).as_secs_f32() * 1000.0)
+                .clamp(1.0, 32.0)
+        };
+        self.hover_at = Some(now);
+        let mut pt = POINT::default();
+        let hovered = !is_widget_dragging() && unsafe { GetCursorPos(&mut pt) }.is_ok() && pt_in_rect_px(pt.x, pt.y, self.last_rect);
+        let target = compute_widget_alpha(self.docked, self.ext.opacity, true, hovered);
+        let next = step_alpha(self.cur_alpha, target, dt_ms);
+        if next != self.cur_alpha {
+            self.cur_alpha = next;
+            self.surface.alpha = next;
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: next,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            unsafe {
+                let _ = UpdateLayeredWindow(
+                    self.surface.hwnd,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            }
+            if let Some(sig) = self.last_sig.as_mut() {
+                sig.alpha = next;
+            }
+        }
+        self.sync_hover_timer(self.cur_alpha != target);
+    }
+
+    fn on_display_change(&mut self, cfg: &mut Config, s: &Snapshot) {
+        self.status_at = None;
+        self.vrr_at = None;
+        self.vrr.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.last_sig = None;
+        self.surface.invalidate();
+        if !self.docked && self.visible {
+            let mut wr = RECT::default();
+            let (w_px, h_px) = if unsafe { GetWindowRect(self.surface.hwnd, &mut wr) }.is_ok() {
+                ((wr.right - wr.left).max(1), (wr.bottom - wr.top).max(1))
+            } else {
+                (1, 1)
+            };
+            let work = nearest_work(cfg.widget_x, cfg.widget_y, w_px, h_px);
+            let (cx, cy) = clamp_to_work(cfg.widget_x, cfg.widget_y, w_px, h_px, work);
+            if (cx, cy) != (cfg.widget_x, cfg.widget_y) {
+                cfg.widget_x = cx;
+                cfg.widget_y = cy;
+                cfg.save();
+            }
+            self.update(cfg, s);
         }
     }
 
@@ -189,21 +742,32 @@ impl Widget {
         let hwnd = create_overlay(w!("PrismaWidget"), false);
         crate::capture::hide_from_capture(hwnd);
         self.surface = Layered::new(hwnd);
+        self.surface.alpha = self.cur_alpha;
         self.docked = false;
+        self.applied_ghost = false;
+        self.hover_timer_ms = 0;
+        self.last_sig = None;
         DOCKED.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.apply_ghost_style();
         if self.visible {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
+            self.sync_hover_timer(false);
         }
     }
 
     /// Põe o widget dentro da barra (`Some`) ou de volta solto na tela (`None`).
     fn set_parent(&mut self, bar: Option<HWND>) {
         let h = self.surface.hwnd;
+        let ghost = self.ext.ghost;
         let float = |vis: u32| unsafe {
+            let mut ex = WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
+            if ghost {
+                ex |= WS_EX_TRANSPARENT.0;
+            }
             SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP.0 | vis) as isize);
-            SetWindowLongPtrW(h, GWL_EXSTYLE, (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0) as isize);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex as isize);
             let _ = SetParent(h, None);
             crate::capture::hide_from_capture(h);
         };
@@ -231,10 +795,16 @@ impl Widget {
                 float(vis);
             }
             self.docked = ok_docked(h, bar);
+            self.applied_ghost = !self.docked && ghost;
             let z = if self.docked { HWND_TOP } else { HWND_TOPMOST };
             let _ = SetWindowPos(h, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
         DOCKED.store(self.docked, std::sync::atomic::Ordering::Relaxed);
+        self.cur_alpha = compute_widget_alpha(self.docked, self.ext.opacity, false, false);
+        self.surface.alpha = self.cur_alpha;
+        self.last_sig = None;
+        self.surface.invalidate();
+        self.sync_hover_timer(false);
     }
 
     pub fn sync_capture(&self) {
@@ -249,22 +819,60 @@ impl Widget {
     pub fn set_visible(&mut self, on: bool) {
         self.visible = on;
         self.status_at = None;
+        self.last_sig = None;
+        self.surface.invalidate();
         if !on {
             self.close_panel();
+            self.sync_hover_timer(false);
+        } else {
+            self.cur_alpha = compute_widget_alpha(self.docked, self.ext.opacity, false, false);
+            self.surface.alpha = self.cur_alpha;
+            self.sync_hover_timer(false);
         }
         unsafe {
             let _ = ShowWindow(self.surface.hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
     }
 
-    /// Plano, HDR e VRR: só os itens ligados, no máximo a cada 5 s (VRR fora desta thread).
+    /// Plano, HDR, VRR, Rede e Bateria: só os itens ligados, com limites de frequência e thread VRR limitada.
     pub fn refresh(&mut self, items: u16) {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
         self.status.vrr = match self.vrr.load(Relaxed) {
             1 => Some(false),
             2 => Some(true),
             _ => None,
         };
+        if has(items, NET) {
+            let mut seeded = false;
+            if self.net_list_at.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+                let fresh = crate::sys::nets::list();
+                let same_topology = fresh.len() == self.net_adapters.len()
+                    && fresh.iter().zip(&self.net_adapters).all(|(a, b)| {
+                        a.luid == b.luid && a.up == b.up && a.ip == b.ip && a.hardware == b.hardware
+                    });
+                if !same_topology || self.net_adapters.is_empty() {
+                    self.net_adapters = fresh;
+                    // Semeia `prev` sem zerar a leitura visível por 1 s.
+                    crate::sys::nets::sample(&mut self.net_adapters);
+                    self.net_sample_at = Some(std::time::Instant::now());
+                    seeded = true;
+                }
+                self.net_list_at = Some(std::time::Instant::now());
+            }
+            if !seeded && self.net_sample_at.is_none_or(|t| t.elapsed().as_millis() >= 900) {
+                crate::sys::nets::sample(&mut self.net_adapters);
+                let (d, u) = sum_net_rates(&self.net_adapters);
+                self.status.net_down = d;
+                self.status.net_up = u;
+                self.net_sample_at = Some(std::time::Instant::now());
+            }
+        }
+        if has(items, BATTERY) && self.bat_at.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+            let (pct, ac) = read_battery_status();
+            self.status.battery_pct = pct;
+            self.status.ac_online = ac;
+            self.bat_at = Some(std::time::Instant::now());
+        }
         if items == self.status_items && self.status_at.is_some_and(|t| t.elapsed().as_secs() < 5) {
             return;
         }
@@ -277,13 +885,31 @@ impl Widget {
         if has(items, HDR) {
             self.status.hdr = crate::sys::hdr::hdr_on(&monitor_name(self.surface.hwnd));
         }
-        // Carregar a NVAPI leva um tempo; outras placas nem tentam e ficam em —.
-        if has(items, VRR) && self.vrr_at.is_none_or(|t| t.elapsed().as_secs() >= 5) && crate::sys::drs::driver_version().is_some() {
+        // Carregar a NVAPI leva um tempo; `vrr_inflight` impede threads empilhadas se a leitura travar.
+        if has(items, VRR)
+            && self.vrr_at.is_none_or(|t| t.elapsed().as_secs() >= 5)
+            && !self.vrr_inflight.load(Acquire)
+            && crate::sys::drs::driver_version().is_some()
+            && self.vrr_inflight.compare_exchange(false, true, AcqRel, Relaxed).is_ok()
+        {
             self.vrr_at = Some(std::time::Instant::now());
-            let (out, gdi) = (self.vrr.clone(), monitor_name(self.surface.hwnd));
-            let _ = std::thread::Builder::new().name("vrr".into()).spawn(move || {
-                out.store(crate::sys::drs::vrr_active(&gdi).map_or(0, |on| 1 + on as u8), Relaxed);
-            });
+            let (out, inflight, gdi) = (self.vrr.clone(), self.vrr_inflight.clone(), monitor_name(self.surface.hwnd));
+            if std::thread::Builder::new()
+                .name("vrr".into())
+                .spawn(move || {
+                    struct Reset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for Reset {
+                        fn drop(&mut self) {
+                            self.0.store(false, Release);
+                        }
+                    }
+                    let _guard = Reset(inflight);
+                    out.store(crate::sys::drs::vrr_active(&gdi).map_or(0, |on| 1 + on as u8), Relaxed);
+                })
+                .is_err()
+            {
+                self.vrr_inflight.store(false, Release);
+            }
         }
     }
 
@@ -306,7 +932,7 @@ impl Widget {
         let bar = if cfg.widget_dock && style == 0 { taskbar() } else { None };
         // Preso: tira itens do fim até caber no espaço livre, para não cobrir os ícones.
         if let Some(room) = bar.as_ref().and_then(|tb| tb.room(cfg.widget_dock_left)) {
-            let k = unsafe { GetDpiForWindow(self.surface.hwnd) } as f32 / 96.0;
+            let k = dpi_scale(self.surface.hwnd).max(1.0);
             while m.len() > 1 && size(style, &m).0 * k > room as f32 {
                 m.pop();
             }
@@ -318,38 +944,72 @@ impl Widget {
             None if self.docked => self.set_parent(None),
             _ => {}
         }
-        match bar.filter(|_| self.docked) {
+        if !self.docked && self.applied_ghost != self.ext.ghost {
+            self.apply_ghost_style();
+        }
+        self.sync_hover_timer(self.hover_timer_ms == HOVER_ANIM_MS);
+        let k = dpi_scale(self.surface.hwnd).max(1.0);
+        let (pw, ph) = ((w * k).ceil() as i32, (h * k).ceil() as i32);
+        let alpha = if self.docked {
+            255
+        } else if self.ext.hover_fade {
+            self.cur_alpha
+        } else {
+            let base = compute_widget_alpha(false, self.ext.opacity, false, false);
+            self.cur_alpha = base;
+            base
+        };
+        let (tx, ty, screen_rect) = match bar.filter(|_| self.docked) {
             Some(tb) => {
-                let k = unsafe { GetDpiForWindow(self.surface.hwnd) } as f32 / 96.0;
-                let (pw, ph) = ((w * k).ceil() as i32, (h * k).ceil() as i32);
-                let x = if cfg.widget_dock_left { tb.rect.left + tb.gap } else { tb.tray_left - tb.gap - pw };
-                let mut p = POINT { x, y: tb.rect.top + (tb.rect.bottom - tb.rect.top - ph) / 2 };
+                let sx = if cfg.widget_dock_left { tb.rect.left + tb.gap } else { tb.tray_left - tb.gap - pw };
+                let sy = tb.rect.top + (tb.rect.bottom - tb.rect.top - ph) / 2;
+                let mut p = POINT { x: sx, y: sy };
                 unsafe {
                     let _ = ScreenToClient(tb.bar, &mut p);
                 }
-                self.surface.paint(p.x, p.y, w, h, |c, r| draw(c, style, r, &m));
+                (p.x, p.y, RECT { left: sx, top: sy, right: sx + pw, bottom: sy + ph })
+            }
+            None => {
+                let (cx, cy) = if is_widget_dragging() {
+                    let mut wr = RECT::default();
+                    if unsafe { GetWindowRect(self.surface.hwnd, &mut wr) }.is_ok() {
+                        (wr.left, wr.top)
+                    } else {
+                        (cfg.widget_x, cfg.widget_y)
+                    }
+                } else {
+                    let work = nearest_work(cfg.widget_x, cfg.widget_y, pw, ph);
+                    clamp_to_work(cfg.widget_x, cfg.widget_y, pw, ph, work)
+                };
+                (cx, cy, RECT { left: cx, top: cy, right: cx + pw, bottom: cy + ph })
+            }
+        };
+        self.last_rect = screen_rect;
+        let content_hash = widget_content_hash(style, self.docked, &m, w, h);
+        let sig = WidgetSig {
+            content_hash,
+            x: tx,
+            y: ty,
+            pw,
+            ph,
+            alpha,
+            dpi_bits: k.to_bits(),
+            docked: self.docked,
+            ghost: self.applied_ghost,
+        };
+        let already_clean = self.last_sig == Some(sig) && unsafe { IsWindowVisible(self.surface.hwnd).as_bool() };
+        if !already_clean {
+            self.surface.alpha = alpha;
+            self.surface.paint_if_dirty(tx, ty, w, h, content_hash, |c, r| draw(c, style, r, &m));
+            if self.docked {
                 unsafe {
                     // Acima da parte XAML da barra; assíncrono para uma barra travada não segurar o Prisma.
                     let _ = SetWindowPos(self.surface.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                 }
+            } else {
+                ensure_topmost(self.surface.hwnd);
             }
-            None => {
-                self.surface.paint(cfg.widget_x, cfg.widget_y, w, h, |c, r| draw(c, style, r, &m));
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.surface.hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
-        }
-        if !self.docked {
-            self.close_panel();
+            self.last_sig = Some(sig);
         }
         if let Some(p) = self.panel.as_mut().filter(|p| p.open) {
             crate::sys::nets::sample(&mut p.nets);
@@ -411,15 +1071,16 @@ fn taskbar() -> Option<Taskbar> {
     }
 }
 
-/// Clique no widget preso: painel detalhado, se ligado; senão, abre o Prisma no Monitor.
+/// Clique no widget (preso ou flutuante): abre o painel detalhado quando ligado.
+/// No widget preso sem painel detalhado, abre o Prisma na aba Monitor.
 fn click(a: &mut crate::app::App) {
-    if !a.widget.docked {
+    if !a.widget.docked && a.widget.ext.ghost {
         return;
     }
     if a.cfg.widget_panel {
         let (w, s) = (&mut a.widget, &a.snap);
         w.toggle_panel(s);
-    } else {
+    } else if a.widget.docked {
         a.page = crate::pages::Page::Monitor;
         a.show_main();
     }
@@ -427,24 +1088,198 @@ fn click(a: &mut crate::app::App) {
 
 // ---------- Painel detalhado ----------
 
+struct DiskEntry {
+    letter: char,
+    free: u64,
+    total: u64,
+}
+
+#[derive(Default)]
+struct DiskCache {
+    entries: Vec<DiskEntry>,
+    at: Option<std::time::Instant>,
+}
+
+impl DiskCache {
+    /// Atualiza a lista de discos fixos no máximo a cada 5 s (evita 26 syscalls por quadro a 66 Hz).
+    fn get(&mut self) -> &[DiskEntry] {
+        use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+        if self.at.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            return &self.entries;
+        }
+        self.entries.clear();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u8 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i) as char;
+            let root = HSTRING::from(format!("{letter}:\\"));
+            // Só discos fixos: leitor de cartão vazio e unidade de rede podem demorar.
+            if unsafe { GetDriveTypeW(&root) } != 3 {
+                continue;
+            }
+            let (mut free, mut total) = (0u64, 0u64);
+            if unsafe { GetDiskFreeSpaceExW(&root, None, Some(&mut total), Some(&mut free)) }.is_ok() && total > 0 {
+                self.entries.push(DiskEntry { letter, free, total });
+            }
+        }
+        self.at = Some(std::time::Instant::now());
+        &self.entries
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PanelActionRects {
+    ghost: Rect,
+    monitor: Rect,
+}
+
 struct Panel {
     surface: Layered,
     open: bool,
     shown_at: std::time::Instant,
     closed_at: Option<std::time::Instant>,
     nets: Vec<crate::sys::nets::Net>,
+    disks: DiskCache,
+    actions: PanelActionRects,
+    hover_action: Option<u8>,
 }
 
 const WM_PANEL_CLOSE: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const ANIM_MS: f32 = 180.0;
 const PANEL_W: f32 = 340.0;
+const PANEL_ACT_H: f32 = 28.0;
+
+fn panel_action_rects(w: f32, h: f32) -> PanelActionRects {
+    let y = h - PAD - PANEL_ACT_H;
+    let inner = (w - PAD * 2.0).max(20.0);
+    let gap = 8.0;
+    let half = (inner - gap) / 2.0;
+    PanelActionRects {
+        ghost: rect(PAD, y, half, PANEL_ACT_H),
+        monitor: rect(PAD + half + gap, y, half, PANEL_ACT_H),
+    }
+}
+
+/// Posiciona o painel perto do widget (preso ou flutuante), sempre 100% dentro de `work` (`rcWork`).
+fn panel_pos(wr: RECT, work: RECT, docked: bool, bar_top: Option<i32>, pw: i32, ph: i32, gap: i32, slide_px: i32) -> (i32, i32) {
+    let min_x = work.left + gap;
+    let max_x = (work.right - pw - gap).max(min_x);
+    let min_y = work.top + gap;
+    let max_y = (work.bottom - ph - gap).max(min_y);
+    if docked {
+        let x = (wr.right - pw).clamp(min_x, max_x);
+        let anchor = bar_top.unwrap_or(wr.top);
+        let above = anchor - ph - gap;
+        let y = if above >= work.top {
+            (above + slide_px).clamp(work.top, (work.bottom - ph).max(work.top))
+        } else {
+            (wr.bottom + gap - slide_px).clamp(min_y, max_y)
+        };
+        return (x, y);
+    }
+    let x = wr.left.clamp(min_x, max_x);
+    let below = wr.bottom + gap;
+    let above = wr.top - gap - ph;
+    let y = if below + ph <= work.bottom - gap {
+        (below - slide_px).clamp(min_y, max_y)
+    } else if above >= min_y {
+        (above + slide_px).clamp(min_y, max_y)
+    } else {
+        wr.top.clamp(min_y, max_y)
+    };
+    (x, y)
+}
 
 unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let dip_pt = || {
+        let k = dpi_scale(h).max(1.0);
+        ((l.0 & 0xffff) as i16 as f32 / k, ((l.0 >> 16) & 0xffff) as i16 as f32 / k)
+    };
     match m {
         WM_TIMER => {
             crate::app::with(|a| {
                 let (wd, s) = (&mut a.widget, &a.snap);
                 wd.paint_panel(s);
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            let (x, y) = dip_pt();
+            crate::app::with(|a| {
+                let hit = a.widget.panel.as_ref().and_then(|p| {
+                    if p.actions.ghost.contains(x, y) {
+                        Some(0u8)
+                    } else if p.actions.monitor.contains(x, y) {
+                        Some(1u8)
+                    } else {
+                        None
+                    }
+                });
+                let changed = a.widget.panel.as_mut().is_some_and(|p| {
+                    if p.hover_action != hit {
+                        p.hover_action = hit;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    let (wd, s) = (&mut a.widget, &a.snap);
+                    wd.paint_panel(s);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            crate::app::with(|a| {
+                let changed = a.widget.panel.as_mut().is_some_and(|p| p.hover_action.take().is_some());
+                if changed {
+                    let (wd, s) = (&mut a.widget, &a.snap);
+                    wd.paint_panel(s);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = dip_pt();
+            crate::app::with(|a| {
+                let action = a.widget.panel.as_ref().and_then(|p| {
+                    if p.actions.ghost.contains(x, y) {
+                        Some(0u8)
+                    } else if p.actions.monitor.contains(x, y) {
+                        Some(1u8)
+                    } else {
+                        None
+                    }
+                });
+                match action {
+                    Some(0) => {
+                        let mut ext = a.widget.ext();
+                        ext.ghost = !ext.ghost;
+                        a.widget.set_ext(ext);
+                        a.widget.update(&a.cfg, &a.snap);
+                        if !a.widget.visible {
+                            let (wd, s) = (&mut a.widget, &a.snap);
+                            wd.paint_panel(s);
+                        }
+                    }
+                    Some(1) => {
+                        a.widget.close_panel();
+                        a.page = crate::pages::Page::Monitor;
+                        a.show_main();
+                    }
+                    _ => {}
+                }
             });
             LRESULT(0)
         }
@@ -475,7 +1310,16 @@ impl Widget {
                 SetWindowLongPtrW(h, GWL_EXSTYLE, (WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) as isize);
             }
             crate::capture::hide_from_capture(h);
-            self.panel = Some(Panel { surface: Layered::new(h), open: false, shown_at: std::time::Instant::now(), closed_at: None, nets: Vec::new() });
+            self.panel = Some(Panel {
+                surface: Layered::new(h),
+                open: false,
+                shown_at: std::time::Instant::now(),
+                closed_at: None,
+                nets: Vec::new(),
+                disks: DiskCache::default(),
+                actions: PanelActionRects::default(),
+                hover_action: None,
+            });
         }
         let Some(p) = self.panel.as_mut() else { return };
         // O clique no widget já fechou o painel (perdeu o foco): não reabre no mesmo clique.
@@ -485,6 +1329,7 @@ impl Widget {
         }
         p.open = true;
         p.shown_at = std::time::Instant::now();
+        p.hover_action = None;
         p.nets = crate::sys::nets::list();
         crate::sys::nets::sample(&mut p.nets);
         crate::sys::monitor::PANEL.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -500,6 +1345,7 @@ impl Widget {
     fn close_panel(&mut self) {
         let Some(p) = self.panel.as_mut().filter(|p| p.open) else { return };
         p.open = false;
+        p.hover_action = None;
         p.closed_at = Some(std::time::Instant::now());
         crate::sys::monitor::PANEL.store(false, std::sync::atomic::Ordering::Relaxed);
         unsafe {
@@ -508,9 +1354,11 @@ impl Widget {
         }
     }
 
-    /// Desenha o painel acima do widget; nos primeiros quadros ele sobe e aparece.
+    /// Desenha o painel perto do widget (preso ou flutuante); nos primeiros quadros ele desliza e aparece.
     fn paint_panel(&mut self, s: &Snapshot) {
         let wh = self.surface.hwnd;
+        let docked = self.docked;
+        let ghost_on = self.ext.ghost;
         let Some(p) = self.panel.as_mut().filter(|p| p.open) else { return };
         let t = (p.shown_at.elapsed().as_secs_f32() * 1000.0 / ANIM_MS).min(1.0);
         if t >= 1.0 {
@@ -519,23 +1367,26 @@ impl Widget {
             }
         }
         let e = 1.0 - (1.0 - t).powi(3);
-        let d = detail(s, &p.nets);
+        let disks = p.disks.get();
+        let d = detail(s, &p.nets, disks);
         let h = panel_h(&d);
+        p.actions = panel_action_rects(PANEL_W, h);
+        let hover_act = p.hover_action;
         let mut wr = RECT::default();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let k = unsafe {
             let _ = GetWindowRect(wh, &mut wr);
-            let _ = GetMonitorInfoW(MonitorFromWindow(wh, MONITOR_DEFAULTTOPRIMARY), &mut mi);
-            GetDpiForWindow(wh) as f32 / 96.0
+            let _ = GetMonitorInfoW(MonitorFromWindow(wh, MONITOR_DEFAULTTONEAREST), &mut mi);
+            dpi_scale(wh).max(1.0)
         };
+        let work = if mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top { mi.rcWork } else { focus_work() };
         let (pw, ph) = ((PANEL_W * k).ceil() as i32, (h * k).ceil() as i32);
-        let bar_top = taskbar().map_or(wr.top, |tb| tb.rect.top);
-        let m = mi.rcMonitor;
-        let gap = (8.0 * k) as i32;
-        let x = (wr.right - pw).min(m.right - pw - gap).max(m.left + gap);
-        let y = bar_top - ph - (12.0 * k) as i32 + ((1.0 - e) * 24.0 * k) as i32;
+        let bar_top = if docked { taskbar().map(|tb| tb.rect.top) } else { None };
+        let gap = (8.0 * k).round() as i32;
+        let slide = ((1.0 - e) * 18.0 * k).round() as i32;
+        let (x, y) = panel_pos(wr, work, docked, bar_top, pw, ph, gap, slide);
         p.surface.alpha = (e * 255.0) as u8;
-        p.surface.paint(x, y, PANEL_W, h, |c, r| draw_panel(c, r, &d));
+        p.surface.paint(x, y, PANEL_W, h, |c, r| draw_panel(c, r, &d, ghost_on, hover_act));
     }
 }
 
@@ -569,9 +1420,8 @@ pub(crate) fn uptime(secs: u64) -> String {
     }
 }
 
-fn detail(s: &Snapshot, nets: &[crate::sys::nets::Net]) -> Vec<Section> {
+fn detail(s: &Snapshot, nets: &[crate::sys::nets::Net], disk_entries: &[DiskEntry]) -> Vec<Section> {
     use crate::pages::{fmt_mem, fmt_rate};
-    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
     let mut pi = windows::Win32::System::ProcessStatus::PERFORMANCE_INFORMATION::default();
     let pi_ok = unsafe { windows::Win32::System::ProcessStatus::GetPerformanceInfo(&mut pi, std::mem::size_of_val(&pi) as u32) }.is_ok();
     let page = pi.PageSize as u64;
@@ -619,21 +1469,11 @@ fn detail(s: &Snapshot, nets: &[crate::sys::nets::Net]) -> Vec<Section> {
     gpu.push(vec![cell("Mín / méd / máx (1 min)", mma(&s.hist_gpu))]);
     out.push(Section { title: "GPU".into(), value: format!("{:.0}%", g.util), gauge: Some(g.util), lines: gpu });
 
-    let mut disks = Vec::new();
-    let mask = unsafe { GetLogicalDrives() };
-    for i in 0..26u8 {
-        let letter = (b'A' + i) as char;
-        let root = HSTRING::from(format!("{letter}:\\"));
-        // Só discos fixos: leitor de cartão vazio e unidade de rede podem demorar.
-        if mask & (1 << i) == 0 || unsafe { GetDriveTypeW(&root) } != 3 {
-            continue;
-        }
-        let (mut free, mut total) = (0u64, 0u64);
-        if unsafe { GetDiskFreeSpaceExW(&root, None, Some(&mut total), Some(&mut free)) }.is_ok() && total > 0 {
-            disks.push(vec![cell(&format!("{letter}:"), format!("{} livres de {}", fmt_mem(free), fmt_mem(total)))]);
-        }
-    }
-    if !disks.is_empty() {
+    if !disk_entries.is_empty() {
+        let disks: Vec<_> = disk_entries
+            .iter()
+            .map(|d| vec![cell(&format!("{}:", d.letter), format!("{} livres de {}", fmt_mem(d.free), fmt_mem(d.total)))])
+            .collect();
         out.push(Section { title: "Discos".into(), value: String::new(), gauge: None, lines: disks });
     }
 
@@ -653,10 +1493,10 @@ fn section_h(sec: &Section) -> f32 {
 }
 
 fn panel_h(d: &[Section]) -> f32 {
-    PAD * 2.0 + d.iter().map(section_h).sum::<f32>() + d.len().saturating_sub(1) as f32 * SEP
+    PAD * 2.0 + d.iter().map(section_h).sum::<f32>() + d.len().saturating_sub(1) as f32 * SEP + SEP + PANEL_ACT_H
 }
 
-fn draw_panel(c: &Canvas, r: Rect, d: &[Section]) {
+fn draw_panel(c: &Canvas, r: Rect, d: &[Section], ghost_on: bool, hover_act: Option<u8>) {
     c.round(r, 12.0, Color { r: 0.11, g: 0.12, b: 0.15, a: 0.97 });
     c.round_line(r, 12.0, WHITE.alpha(0.1), 1.0);
     let w = r.w - PAD * 2.0;
@@ -686,6 +1526,22 @@ fn draw_panel(c: &Canvas, r: Rect, d: &[Section]) {
             y += LINE_H;
         }
     }
+    // Ações rápidas no rodapé do painel detalhado
+    c.fill(rect(PAD, y + SEP / 2.0, w, 1.0), WHITE.alpha(0.08));
+    let acts = panel_action_rects(r.w, r.h);
+    let (g_bg, g_bd, g_fg, g_wt) = if ghost_on {
+        (ACCENT.alpha(if hover_act == Some(0) { 0.30 } else { 0.20 }), ACCENT.alpha(0.65), ACCENT, Weight::Semibold)
+    } else {
+        (WHITE.alpha(if hover_act == Some(0) { 0.13 } else { 0.06 }), WHITE.alpha(0.14), WHITE, Weight::Regular)
+    };
+    c.round(acts.ghost, 8.0, g_bg);
+    c.round_line(acts.ghost, 8.0, g_bd, 1.0);
+    c.text_fit(acts.ghost.inset_xy(8.0, 0.0), "Fantasma", 12.0, g_fg, Align::Center, g_wt);
+
+    let m_bg = WHITE.alpha(if hover_act == Some(1) { 0.14 } else { 0.07 });
+    c.round(acts.monitor, 8.0, m_bg);
+    c.round_line(acts.monitor, 8.0, WHITE.alpha(0.16), 1.0);
+    c.text_fit(acts.monitor.inset_xy(8.0, 0.0), "Abrir Monitor", 12.0, WHITE, Align::Center, Weight::Semibold);
 }
 
 const PANEL: Color = Color { r: 0.05, g: 0.06, b: 0.08, a: 0.8 };
@@ -887,6 +1743,147 @@ mod widget_tests {
         let narrow = RECT { left: 10, top: 20, right: 210, bottom: 100 };
         assert_eq!(bottom_center_pos(narrow, 420, 110, 24), (10, 20));
     }
+
+    #[test]
+    fn clamp_to_work_recovers_unplugged_and_oversized_widget() {
+        let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        // Monitor secundário à direita desconectado: volta para a borda direita do principal.
+        assert_eq!(clamp_to_work(2600, 400, 320, 36, primary), (1600, 400));
+        // Monitor secundário à esquerda desconectado: volta para a borda esquerda.
+        assert_eq!(clamp_to_work(-800, -40, 320, 36, primary), (0, 0));
+        // Barra de tarefas no rodapé respeitada (`bottom = 1032`).
+        assert_eq!(clamp_to_work(500, 1050, 320, 36, primary), (500, 996));
+        // Widget maior que a área útil: ancora no topo/esquerda.
+        let tiny = RECT { left: 50, top: 60, right: 200, bottom: 100 };
+        assert_eq!(clamp_to_work(120, 80, 400, 120, tiny), (50, 60));
+    }
+
+    #[test]
+    fn magnetic_snap_edges_corners_and_threshold() {
+        let work = RECT { left: 0, top: 40, right: 1920, bottom: 1080 };
+        // Encaixe na borda esquerda + topo (canto superior esquerdo) dentro de 14 px.
+        assert_eq!(magnetic_snap(10, 50, 240, 40, work, 14), (0, 40));
+        // Encaixe na borda direita + rodapé (canto inferior direito).
+        assert_eq!(magnetic_snap(1690, 1028, 240, 40, work, 14), (1680, 1040));
+        // Fora do limite de 14 px: mantém livre.
+        assert_eq!(magnetic_snap(30, 100, 240, 40, work, 14), (30, 100));
+        // Threshold 0 desativa o encaixe.
+        assert_eq!(magnetic_snap(5, 42, 240, 40, work, 0), (5, 42));
+    }
+
+    #[test]
+    fn panel_pos_docked_and_floating_stays_in_work_area() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        // Flutuante no topo: abre abaixo do widget.
+        let top_w = RECT { left: 100, top: 20, right: 420, bottom: 56 };
+        let (px, py) = panel_pos(top_w, work, false, None, 340, 300, 8, 0);
+        assert_eq!((px, py), (100, 64));
+        // Flutuante perto do rodapé: abre acima do widget.
+        let bot_w = RECT { left: 1700, top: 960, right: 1900, bottom: 996 };
+        let (px, py) = panel_pos(bot_w, work, false, None, 340, 300, 8, 0);
+        assert_eq!(px, 1920 - 340 - 8);
+        assert_eq!(py, 960 - 8 - 300);
+        // Preso na barra inferior: abre acima da barra.
+        let dock_w = RECT { left: 1400, top: 1036, right: 1700, bottom: 1076 };
+        let (dx, dy) = panel_pos(dock_w, work, true, Some(1032), 340, 300, 8, 0);
+        assert_eq!((dx, dy), (1700 - 340, 1032 - 300 - 8));
+    }
+
+    #[test]
+    fn toast_layout_wraps_within_work_cap() {
+        // Texto curto permanece em 1 linha compacta com folga de arredondamento (2 DIPs).
+        let (w_short, h_short, wrapped_short) = toast_layout(1920.0, 140.0, 20.0, |_| unreachable!());
+        assert_eq!((w_short, h_short, wrapped_short), (174.0, 40.0, false));
+        // Texto longo quebra em até 3 linhas dentro de `<= (work_w - 48).min(620)`.
+        let (w_long, h_long, wrapped_long) = toast_layout(1920.0, 980.0, 20.0, |max_tw| {
+            assert!((max_tw - (620.0 - 2.0 * TOAST_PAD_X)).abs() < 0.01);
+            (max_tw, 58.0)
+        });
+        assert!(wrapped_long && w_long <= 620.0);
+        assert_eq!(h_long, 58.0 + 2.0 * TOAST_PAD_Y);
+        // Tela estreita (500 DIPs): respeita `work_w - 48 = 452`.
+        let (w_narrow, h_cap, wrapped_narrow) = toast_layout(500.0, 900.0, 20.0, |max_tw| {
+            assert!((max_tw - (452.0 - 2.0 * TOAST_PAD_X)).abs() < 0.01);
+            (max_tw, 120.0)
+        });
+        assert!(wrapped_narrow && w_narrow <= 452.0);
+        assert_eq!(h_cap, TOAST_MAX_LINES_H + 2.0 * TOAST_PAD_Y);
+        // Barra lateral à esquerda (`left = 80`) respeitada no posicionamento.
+        let left_bar = RECT { left: 80, top: 0, right: 1920, bottom: 1080 };
+        let (tx, ty) = bottom_center_pos(left_bar, 400, 60, 24);
+        assert_eq!((tx, ty), (800, 996));
+    }
+
+    #[test]
+    fn widget_ext_json_round_trip_and_bom_tolerance() {
+        let dir = std::env::temp_dir().join(format!("prisma-wg-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("widget_ext.json");
+        let cfg = WidgetExtConfig {
+            ghost: true,
+            hover_fade: true,
+            opacity: 70,
+            magnetic_snap: false,
+        };
+        save_widget_ext_to(&p, &cfg).unwrap();
+        assert_eq!(load_widget_ext_from(&p), cfg);
+
+        // BOM UTF-8 + opacidade fora da faixa -> sanitizada para 40..=100.
+        std::fs::write(&p, "\u{feff}{\"ghost\":true,\"hover_fade\":false,\"opacity\":10,\"magnetic_snap\":true}").unwrap();
+        let bom = load_widget_ext_from(&p);
+        assert_eq!(bom, WidgetExtConfig { ghost: true, hover_fade: false, opacity: 40, magnetic_snap: true });
+
+        // JSON corrompido -> fallback limpo para padrão.
+        std::fs::write(&p, "{corrupted").unwrap();
+        assert_eq!(load_widget_ext_from(&p), WidgetExtConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_signature_invariance_and_alpha_stepping() {
+        let mut s = Snapshot::default();
+        s.cpu = 42.0;
+        let st = Status { plan: "Equilibrado".into(), hdr: Some(true), vrr: Some(false), net_down: 2048, net_up: 1024, battery_pct: Some(85), ac_online: Some(true) };
+        let m1 = items(&s, &st, ALL_ITEMS);
+        let m2 = items(&s, &st, ALL_ITEMS);
+        assert_eq!(widget_content_hash(0, false, &m1, 300.0, 36.0), widget_content_hash(0, false, &m2, 300.0, 36.0));
+        // Mudança de estilo ou valor altera a assinatura.
+        assert_ne!(widget_content_hash(0, false, &m1, 300.0, 36.0), widget_content_hash(1, false, &m1, 300.0, 36.0));
+        s.cpu = 92.0;
+        let m3 = items(&s, &st, ALL_ITEMS);
+        assert_ne!(widget_content_hash(0, false, &m1, 300.0, 36.0), widget_content_hash(0, false, &m3, 300.0, 36.0));
+
+        // Opacidade e auto-esquiva.
+        assert_eq!(compute_widget_alpha(true, 50, true, true), 255);
+        assert_eq!(compute_widget_alpha(false, 70, false, true), 179);
+        assert_eq!(compute_widget_alpha(false, 100, true, true), HOVER_DODGE_ALPHA);
+        let mut a = 255u8;
+        for _ in 0..20 {
+            a = step_alpha(a, HOVER_DODGE_ALPHA, 16.0);
+        }
+        assert_eq!(a, HOVER_DODGE_ALPHA);
+    }
+
+    #[test]
+    fn new_network_and_battery_items_format_and_panel_actions() {
+        let s = Snapshot::default();
+        let st = Status { net_down: 0, net_up: 2048, battery_pct: Some(82), ac_online: Some(true), ..Default::default() };
+        let list = items(&s, &st, (1 << NET) | (1 << BATTERY));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "Rede");
+        assert!(list[0].small.contains("↓ 0") && list[0].small.contains("↑ 2 KB/s"));
+        assert_eq!(list[1].name, "Bateria");
+        assert_eq!(list[1].small, "82% AC");
+        assert_eq!(fmt_battery(Some(64), Some(false)), "64%");
+        assert_eq!(fmt_battery(None, Some(true)), "AC");
+        assert_eq!(fmt_battery(None, None), "—");
+
+        let acts = panel_action_rects(PANEL_W, 400.0);
+        assert!(acts.ghost.w > 100.0 && acts.monitor.w > 100.0);
+        assert!(acts.ghost.right() < acts.monitor.x);
+        assert!(acts.monitor.right() <= PANEL_W - PAD + 0.01);
+        assert!(hash_icon_bytes(32, 32, &[1, 2, 3, 4]) != hash_icon_bytes(32, 32, &[1, 2, 3, 5]));
+    }
 }
 
 pub fn register(name: PCWSTR, proc_: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT) {
@@ -946,6 +1943,27 @@ unsafe extern "system" fn toast_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
     DefWindowProcW(h, m, w, l)
 }
 
+const TOAST_PAD_X: f32 = 16.0;
+const TOAST_PAD_Y: f32 = 10.0;
+const TOAST_MAX_LINES_H: f32 = 66.0;
+
+/// Calcula largura, altura e flag de quebra de um toast em DIPs, quebrando texto longo em até 3 linhas
+/// dentro de `<= (work_w_dip - 48).min(620)` com folga de 2 DIPs para evitar quebra acidental em 1 linha.
+fn toast_layout(work_w_dip: f32, single_w: f32, single_h: f32, measure_wrapped: impl FnOnce(f32) -> (f32, f32)) -> (f32, f32, bool) {
+    let min_box = 120.0f32.min(work_w_dip.max(1.0));
+    let max_box_w = ((work_w_dip - 48.0).min(620.0)).max(min_box);
+    let max_text_w = (max_box_w - 2.0 * TOAST_PAD_X).max(40.0);
+    let (tw, th, wrapped) = if single_w + 2.0 <= max_text_w {
+        (single_w, single_h, false)
+    } else {
+        let (ww, wh) = measure_wrapped(max_text_w);
+        (ww, wh, true)
+    };
+    let box_w = (tw.ceil() + 2.0 + 2.0 * TOAST_PAD_X).clamp(min_box, max_box_w);
+    let box_h = (th.min(TOAST_MAX_LINES_H) + 2.0 * TOAST_PAD_Y).max(40.0);
+    (box_w, box_h, wrapped)
+}
+
 impl Toast {
     pub fn new() -> Self {
         register(w!("PrismaToast"), toast_proc);
@@ -959,11 +1977,12 @@ impl Toast {
     }
 
     fn show(&mut self, w: f32, h: f32, bottom: f32, draw: impl FnOnce(&Canvas, Rect)) {
-        let mon = focus_monitor();
+        let work = focus_work();
         let hwnd = self.surface.hwnd;
-        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
-        let x = (mon.left + mon.right) / 2 - (w * scale / 2.0) as i32;
-        let y = mon.bottom - ((h + bottom) * scale) as i32;
+        let scale = dpi_scale(hwnd).max(1.0);
+        let (pw, ph) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
+        let gap_px = (bottom * scale).round() as i32;
+        let (x, y) = bottom_center_pos(work, pw, ph, gap_px);
         self.surface.paint(x, y, w, h, draw);
         unsafe {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -974,7 +1993,7 @@ impl Toast {
 
     pub fn volume(&mut self, name: &str, vol: f32, muted: bool) {
         let name = name.to_string();
-        self.show(400.0, 62.0, 56.0, move |c, r| {
+        self.show(400.0, 62.0, 24.0, move |c, r| {
             c.round(r, 14.0, PANEL);
             c.text(rect(16.0, 10.0, 300.0, 22.0), &name, 14.0, WHITE, Align::Left, Weight::Regular);
             let t = if muted { "Mudo".to_string() } else { format!("{:.0}%", vol * 100.0) };
@@ -986,18 +2005,29 @@ impl Toast {
     }
 
     pub fn info(&mut self, text: &str) {
-        self.info_at(text, 56.0);
+        self.info_at(text, 24.0);
     }
 
-    /// Aviso a `bottom` DIPs do pé da tela, para não cobrir outra janela flutuante. Cada `\n` é
-    /// uma linha a mais.
+    /// Aviso a `bottom` DIPs do pé da área útil (`rcWork`), com quebra automática em até 3 linhas.
     pub fn info_at(&mut self, text: &str, bottom: f32) {
         crate::report::note(text);
         let text = text.to_string();
-        let (tw, th) = measure(&text, 14.0, Weight::Regular, None);
-        self.show((tw + 32.0).max(120.0), (th + 21.0).max(40.0), bottom, move |c, r| {
+        let work = focus_work();
+        let scale = dpi_scale(self.surface.hwnd).max(1.0);
+        let work_w_dip = (work.right - work.left).max(1) as f32 / scale;
+        let (sw, sh) = measure(&text, 14.0, Weight::Regular, None);
+        let (bw, bh, wrapped) = toast_layout(work_w_dip, sw, sh, |max_w| measure(&text, 14.0, Weight::Regular, Some(max_w)));
+        let multiline = wrapped || text.contains('\n');
+        self.show(bw, bh, bottom, move |c, r| {
             c.round(r, 10.0, PANEL);
-            c.text(r, &text, 14.0, WHITE, Align::Center, Weight::Regular);
+            if multiline {
+                let inner = r.inset_xy(TOAST_PAD_X, TOAST_PAD_Y);
+                c.push_clip(inner);
+                c.text_wrap_center(inner, &text, 14.0, WHITE, Weight::Regular);
+                c.pop_clip();
+            } else {
+                c.text(r.inset_xy(TOAST_PAD_X, 0.0), &text, 14.0, WHITE, Align::Center, Weight::Regular);
+            }
         });
     }
 }
@@ -1273,15 +2303,12 @@ impl Prompt {
         answer
     }
 
-    /// Distância livre a partir do pé do monitor para um `Toast` aparecer acima do aviso inferior.
+    /// Distância livre a partir do pé da área útil (`rcWork`) para um `Toast` aparecer acima do aviso inferior.
     pub fn bottom_lift(&self) -> f32 {
         if !self.open || self.pos != PromptPos::BottomCenter {
-            return 56.0;
+            return 24.0;
         }
-        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.surface.hwnd) };
-        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-        let tb = (focus_monitor().bottom - focus_work().bottom).max(0) as f32 / scale;
-        (tb + self.gap.1 + self.layout().h + 12.0).max(56.0)
+        (self.gap.1 + self.layout().h + 12.0).max(24.0)
     }
 
     #[cfg(debug_assertions)]
@@ -1935,8 +2962,20 @@ impl Keyboard {
     }
 }
 
+fn hash_icon_bytes(w: u32, h: u32, px: &[u8]) -> u64 {
+    let mut hasher = VisualHasher::new();
+    hasher.u32(w);
+    hasher.u32(h);
+    hasher.write_bytes(px);
+    hasher.finish()
+}
+
 /// Radial do Prisma (`sys::radial`): oito ações em gomos de um anel, no meio da tela.
 pub struct Radial {
+    /// Cache de `ID2D1Bitmap` por gomo/ícone, invalidado automaticamente se o render target mudar.
+    /// Declarado antes de `surface` para soltar recursos D2D antes do `Layered`.
+    bitmap_cache: std::collections::HashMap<(usize, u64, u32, u32), windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    bitmap_cache_rt: Option<windows::Win32::Graphics::Direct2D::ID2D1RenderTarget>,
     surface: Layered,
     /// Sticks direito e esquerdo desenhados agora.
     arrow: [(f32, f32); 2],
@@ -1945,9 +2984,9 @@ pub struct Radial {
     names: [String; crate::sys::radial::ALL],
     icons: [u8; crate::sys::radial::ALL],
     /// Programa de cada lugar "Abrir programa" (vazio nos outros), e o ícone de cada programa como o
-    /// Windows mostra (BGRA), lido uma vez.
+    /// Windows mostra (BGRA + hash), lido uma vez.
     paths: [String; crate::sys::radial::ALL],
-    exe_icons: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
+    exe_icons: std::collections::HashMap<String, Option<(u32, u32, u64, Vec<u8>)>>,
     /// Nome do lugar cabe em duas linhas no gomo; senão, uma com reticências.
     wraps: [bool; crate::sys::radial::SLOTS],
     two: bool,
@@ -2003,6 +3042,8 @@ impl Radial {
         register(w!("PrismaRadial"), radial_proc);
         let hwnd = create_overlay(w!("PrismaRadial"), true);
         Self {
+            bitmap_cache: std::collections::HashMap::new(),
+            bitmap_cache_rt: None,
             surface: Layered::new(hwnd),
             arrow: [(0.0, 0.0); 2],
             at: (0, 0),
@@ -2051,6 +3092,8 @@ impl Radial {
                     let _ = KillTimer(Some(hwnd), 1);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
+                self.bitmap_cache.clear();
+                self.bitmap_cache_rt = None;
                 self.ticking = false;
                 return;
             }
@@ -2072,9 +3115,14 @@ impl Radial {
         if opened {
             let mon = focus_monitor();
             let scale = dpi_scale(hwnd);
+            let new_groups = cfg.pad_radial[..SLOTS].iter().any(|&a| a == GROUP || a == PROFILES);
+            if self.two != v.two || self.groups != new_groups {
+                self.bitmap_cache.clear();
+                self.bitmap_cache_rt = None;
+            }
             self.two = v.two;
             self.left = v.left;
-            self.groups = cfg.pad_radial[..SLOTS].iter().any(|&a| a == GROUP || a == PROFILES);
+            self.groups = new_groups;
             self.at = ((mon.left + mon.right) / 2 - (self.width() * scale / 2.0) as i32, (mon.top + mon.bottom) / 2 - (self.height() * scale / 2.0) as i32);
             for (i, &a) in cfg.pad_radial.iter().enumerate() {
                 self.names[i] = if a == crate::sys::radial::PROGRAM {
@@ -2089,7 +3137,11 @@ impl Radial {
             for (i, &a) in cfg.pad_radial.iter().enumerate() {
                 self.paths[i] = if a == crate::sys::radial::PROGRAM { cfg.pad_radial_prog[i].1.clone() } else { String::new() };
                 if !self.paths[i].is_empty() && !self.exe_icons.contains_key(&self.paths[i]) {
-                    self.exe_icons.insert(self.paths[i].clone(), crate::ui::icons::load(&self.paths[i]));
+                    let loaded = crate::ui::icons::load(&self.paths[i]).map(|(w, h, px)| {
+                        let hash = hash_icon_bytes(w, h, &px);
+                        (w, h, hash, px)
+                    });
+                    self.exe_icons.insert(self.paths[i].clone(), loaded);
                 }
             }
             // Lugar de perfis: as opções são os perfis lidos ao abrir.
@@ -2190,6 +3242,8 @@ impl Radial {
                 let _ = KillTimer(Some(self.surface.hwnd), 1);
                 let _ = ShowWindow(self.surface.hwnd, SW_HIDE);
             }
+            self.bitmap_cache.clear();
+            self.bitmap_cache_rt = None;
             self.ticking = false;
             self.closing = false;
             return;
@@ -2230,17 +3284,34 @@ impl Radial {
         let (lk, lprev) = (self.label.v(), self.label_prev);
         let (sv, sslot, sx, son) = (self.strip.v(), self.strip_slot, self.strip_x.v(), self.strip_on.v());
         let (fl, fslot) = (self.flash.v(), self.flash_slot);
-        let (names, icons, wraps, hint, arrow, two, left, style) = (&self.names, &self.icons, &self.wraps, &self.hint, self.arrow, self.two, self.left, self.style);
-        // Ícone do lugar `kk`: o do programa, como o Windows mostra, ou o da ação.
-        let (paths, exe_icons) = (&self.paths, &self.exe_icons);
-        let slot_icon = |c: &Canvas, kk: usize, x: f32, y: f32, size: f32, col: Color| match exe_icons.get(&paths[kk]).and_then(|p| p.as_ref()).and_then(|(w, h, px)| c.bitmap(*w, *h, px)) {
-            Some(b) => c.draw_bitmap(&b, rect(x, y, size, size)),
-            None => c.icon(x, y, size, crate::pages::action_icon(icons[kk]), col),
-        };
         let (w, h) = (self.width(), self.height());
+        let (arrow, two, left, style, at) = (self.arrow, self.two, self.left, self.style, self.at);
         self.surface.alpha = (s.clamp(0.0, 1.0) * 255.0).round() as u8;
         let m = (SHADOW * dpi_scale(self.surface.hwnd)).round() as i32;
-        self.surface.paint(self.at.0 - m, self.at.1 - m, w + 2.0 * SHADOW, h + 2.0 * SHADOW, |c, _| {
+        // Ícone do lugar `kk`: o do programa em cache de `ID2D1Bitmap` no render target atual, ou o da ação.
+        let (names, icons, wraps, hint, paths, exe_icons) = (&self.names, &self.icons, &self.wraps, &self.hint, &self.paths, &self.exe_icons);
+        let (bitmap_cache, bitmap_cache_rt) = (&mut self.bitmap_cache, &mut self.bitmap_cache_rt);
+        self.surface.paint(at.0 - m, at.1 - m, w + 2.0 * SHADOW, h + 2.0 * SHADOW, |c, _| {
+            let rt_raw = c.rt.as_raw();
+            if bitmap_cache_rt.as_ref().map(|r| r.as_raw()) != Some(rt_raw) {
+                bitmap_cache.clear();
+                *bitmap_cache_rt = Some(c.rt.clone());
+            }
+            let mut slot_icon = |c: &Canvas, kk: usize, x: f32, y: f32, size: f32, col: Color| {
+                if let Some((iw, ih, hash, px)) = exe_icons.get(&paths[kk]).and_then(|p| p.as_ref()) {
+                    let key = (kk, *hash, *iw, *ih);
+                    if !bitmap_cache.contains_key(&key) {
+                        if let Some(b) = c.bitmap(*iw, *ih, px) {
+                            bitmap_cache.insert(key, b);
+                        }
+                    }
+                    if let Some(b) = bitmap_cache.get(&key) {
+                        c.draw_bitmap(b, rect(x, y, size, size));
+                        return;
+                    }
+                }
+                c.icon(x, y, size, crate::pages::action_icon(icons[kk]), col);
+            };
             c.scale_at(k, SHADOW + w / 2.0 * (1.0 - k), SHADOW + h / 2.0 * (1.0 - k));
             let r = rect(0.0, 0.0, w, h);
             pad_panel(c, r);

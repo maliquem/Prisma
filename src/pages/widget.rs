@@ -3,9 +3,14 @@ use std::cell::Cell;
 use super::*;
 
 const STYLES: [&str; 4] = ["Pílula", "Barras finas", "Anéis", "Instrumento"];
+const OPACITY_PRESETS: [u8; 4] = [100, 85, 70, 50];
+
+fn opacity_label(pct: u8) -> String {
+    format!("{pct}%")
+}
 
 thread_local! {
-    static WG_SCROLL_H: Cell<f32> = const { Cell::new(820.0) };
+    static WG_SCROLL_H: Cell<f32> = const { Cell::new(980.0) };
     static WG_PANEL_PREVIEW: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -141,10 +146,32 @@ fn draw_detail_panel_preview(ui: &Ui, app: &App, r: Rect) {
     let st_right = format!("HDR: {} · VRR: {}", on_off_lbl(app.widget.status.hdr), on_off_lbl(app.widget.status.vrr));
     ui.c.text_fit_raw(rect(ix, y, iw * 0.52, 16.0), &st_left, 11.5, TEXT2, Align::Left, Weight::Regular);
     ui.c.text_fit_raw(rect(ix + iw * 0.52, y, iw * 0.48, 16.0), &st_right, 11.5, TEXT2, Align::Right, Weight::Regular);
+    y += 22.0;
+
+    // Ações rápidas (prévia das pílulas do painel detalhado)
+    ui.c.line(ix, y, ix + iw, y, LINE.alpha(0.7), 1.0);
+    y += 8.0;
+    let gap = 8.0;
+    let half = (iw - gap) / 2.0;
+    let ghost_on = app.widget.ext().ghost;
+    let g_r = rect(ix, y, half, 24.0);
+    let m_r = rect(ix + half + gap, y, half, 24.0);
+    if ghost_on {
+        ui.c.round(g_r, 7.0, ACCENT.alpha(0.20));
+        ui.c.round_line(g_r, 7.0, ACCENT.alpha(0.60), 1.0);
+        ui.c.text_fit(g_r.inset_xy(6.0, 0.0), "Fantasma", 11.5, ACCENT, Align::Center, Weight::Semibold);
+    } else {
+        ui.c.round(g_r, 7.0, WHITE.alpha(0.06));
+        ui.c.round_line(g_r, 7.0, BORDER, 1.0);
+        ui.c.text_fit(g_r.inset_xy(6.0, 0.0), "Fantasma", 11.5, TEXT2, Align::Center, Weight::Regular);
+    }
+    ui.c.round(m_r, 7.0, WHITE.alpha(0.07));
+    ui.c.round_line(m_r, 7.0, BORDER, 1.0);
+    ui.c.text_fit(m_r.inset_xy(6.0, 0.0), "Abrir Monitor", 11.5, TEXT, Align::Center, Weight::Semibold);
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    header(ui, a, "Widget", "Mostra uso, temperatura, plano de energia, HDR e VRR por cima de tudo. Arraste para mudar de lugar.");
+    header(ui, a, "Widget", "Mostra uso, temperatura, rede, bateria, plano de energia, HDR e VRR por cima de tudo. Arraste para mudar de lugar.");
     defaults_button(ui, app, a.right() - 124.0, crate::config::Defaults::Widget, "Volta o atalho, o estilo, os itens e a posição do widget ao padrão, e esconde o widget.");
     app.widget.refresh(app.cfg.widget_items);
 
@@ -214,13 +241,84 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if ui.switch_tile(
         "wg-panel",
         r3,
-        "Clique no widget da barra abre o painel detalhado",
-        "Mostra CPU, RAM, GPU, plano de energia, HDR e VRR ao clicar no widget preso.",
+        "Clique no widget abre o painel detalhado",
+        "Mostra CPU, RAM, GPU, discos, rede e ações rápidas ao clicar no widget preso ou flutuante.",
         &mut app.cfg.widget_panel,
     ) {
         app.cfg.save();
     }
-    y += row2_h + 14.0;
+    y += row2_h + 12.0;
+
+    // Linha 3: Comportamento flutuante (Modo Fantasma, Auto-esquiva, Encaixe magnético) + Opacidade
+    let mut ext = app.widget.ext();
+    let mut ext_changed = false;
+    let row3_h = 148.0;
+    let r4 = rect(x, y, cw, row3_h);
+    if ext.ghost {
+        ui.card_on(r4);
+        ui.c.round_line(r4, 12.0, ACCENT.alpha(0.45), 1.25);
+    } else {
+        ui.card(r4);
+    }
+    let ghost_badge_w = if ext.ghost { (measure("Fantasma", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0) } else { 0.0 };
+    ui.title(
+        rect(r4.x + 16.0, r4.y + 12.0, r4.w - 32.0 - if ext.ghost { ghost_badge_w + 8.0 } else { 0.0 }, 22.0),
+        "Comportamento flutuante",
+    );
+    if ext.ghost {
+        ui.badge(r4.right() - 16.0 - ghost_badge_w, r4.y + 12.0, 21.0, "Fantasma", ACCENT);
+    }
+    if ui.switch_right("wg-ghost", rect(r4.x + 16.0, r4.y + 42.0, r4.w - 32.0, 30.0), "Modo fantasma (cliques atravessam)", &mut ext.ghost) {
+        ext_changed = true;
+    }
+    ui.c.line(r4.x + 16.0, r4.y + 74.0, r4.right() - 16.0, r4.y + 74.0, LINE.alpha(0.45), 1.0);
+    if ui.switch_right("wg-hover-fade", rect(r4.x + 16.0, r4.y + 76.0, r4.w - 32.0, 30.0), "Auto-esquiva ao passar o mouse", &mut ext.hover_fade) {
+        ext_changed = true;
+    }
+    ui.c.line(r4.x + 16.0, r4.y + 108.0, r4.right() - 16.0, r4.y + 108.0, LINE.alpha(0.45), 1.0);
+    if ui.switch_right("wg-snap", rect(r4.x + 16.0, r4.y + 110.0, r4.w - 32.0, 30.0), "Encaixe magnético nas bordas", &mut ext.magnetic_snap) {
+        ext_changed = true;
+    }
+
+    let r5 = rect(x + cw + 12.0, y, cw, row3_h);
+    ui.card(r5);
+    let op_cur_lbl = opacity_label(ext.opacity);
+    let op_badge_w = (measure_raw(&op_cur_lbl, 11.5, Weight::Semibold) + 18.0).max(36.0);
+    ui.title(rect(r5.x + 16.0, r5.y + 12.0, r5.w - 38.0 - op_badge_w, 22.0), "Opacidade");
+    ui.badge_raw(r5.right() - 16.0 - op_badge_w, r5.y + 12.0, 21.0, &op_cur_lbl, ACCENT);
+    ui.c.text_wrap(
+        rect(r5.x + 16.0, r5.y + 40.0, r5.w - 32.0, 36.0),
+        "Define a transparência do widget solto na tela. Na auto-esquiva, cai para ~22% sob o cursor.",
+        12.0,
+        MUTED,
+        Weight::Regular,
+    );
+    let mut px = r5.x + 16.0;
+    let py = r5.y + 84.0;
+    let max_px = r5.right() - 16.0;
+    for p in OPACITY_PRESETS {
+        let lbl = opacity_label(p);
+        let pw = Ui::pill_chip_raw_w(&lbl).clamp(52.0, (max_px - px).max(52.0));
+        if px + pw <= max_px + 0.5 {
+            if ui.pill_chip_raw(&format!("wg-op-{p}"), rect(px, py, pw, 28.0), &lbl, ext.opacity == p, ACCENT) {
+                ext.opacity = p;
+                ext_changed = true;
+            }
+            px += pw + 8.0;
+        }
+    }
+    let op_hint = if app.cfg.widget_dock && app.cfg.widget_style == 0 {
+        "Ativo quando o widget está flutuante (fora da barra)."
+    } else {
+        "Salvo automaticamente em widget_ext.json."
+    };
+    ui.c.text_fit(rect(r5.x + 16.0, r5.y + 120.0, r5.w - 32.0, 18.0), op_hint, 11.5, MUTED, Align::Left, Weight::Regular);
+
+    if ext_changed {
+        app.widget.set_ext(ext);
+        app.widget.update(&app.cfg, &app.snap);
+    }
+    y += row3_h + 14.0;
 
     // Cartão de prévia ao vivo (Pílula / Barras finas / Anéis / Instrumento + Painel detalhado)
     let panel_open = WG_PANEL_PREVIEW.with(|p| p.get());
@@ -231,7 +329,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         1 => 152.0,
         _ => 122.0,
     };
-    let detail_h = if app.widget.visible && panel_open { 236.0 } else { 0.0 };
+    let detail_h = if app.widget.visible && panel_open { 276.0 } else { 0.0 };
     let taskbar_h = if app.widget.visible && docked_pill { 32.0 } else { 0.0 };
     let stage_h = if !app.widget.visible {
         92.0
@@ -391,4 +489,32 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let total_h = (y + items_h + 16.0 - scroll_r.y).max(200.0);
     WG_SCROLL_H.with(|h| h.set(total_h));
     ui.end_scroll();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opacity_presets_are_ordered_and_valid() {
+        assert_eq!(OPACITY_PRESETS, [100, 85, 70, 50]);
+        for w in OPACITY_PRESETS.windows(2) {
+            assert!(w[0] > w[1]);
+        }
+        for p in OPACITY_PRESETS {
+            assert!((40..=100).contains(&p));
+            assert_eq!(opacity_label(p), format!("{p}%"));
+        }
+    }
+
+    #[test]
+    fn styles_and_widget_items_stay_consistent() {
+        assert_eq!(STYLES.len(), 4);
+        assert_eq!(crate::overlays::ITEMS.len(), 11);
+        assert!(crate::overlays::ITEMS.contains(&"Rede"));
+        assert!(crate::overlays::ITEMS.contains(&"Bateria"));
+        assert_eq!(on_off_lbl(Some(true)), "Ligado");
+        assert_eq!(on_off_lbl(Some(false)), "Desligado");
+        assert_eq!(on_off_lbl(None), "—");
+    }
 }
