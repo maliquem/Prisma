@@ -542,7 +542,10 @@ O jogo aberto pelo launcher também entra no modo jogo na hora, sem esperar a de
 - **Idioma:** português do Brasil, inglês, espanhol, russo ou chinês simplificado. Este guia e as novidades ficam em inglês nos três últimos.
 - **Atualizações:** veja a seção abaixo.
 - **Mostrar as boas-vindas ao abrir:** traz a tela inicial de volta.
-- **Aba Funções:** a mesma lista do segundo passo das boas-vindas, com liga e desliga para cada página do Prisma. Todas vêm ligadas, também para quem atualiza. Uma função desligada some da barra lateral, das ações dos controles e do menu da bandeja, solta os atalhos dela e para o que roda em segundo plano: o Medidor e o limitador saem do jogo, o Widget some, a gravação e o replay param, o índice da Pesquisa sai da memória (o salvo fica), o equalizador e o **Manter o som acordado** param, o Compartilhar tela fecha as conexões, os shaders fecham e as conferências agendadas de Cópias e Atualizações seguras não rodam. Monitor e Configurações não desligam, e o Driver NVIDIA só aparece em PC com placa NVIDIA. O que foi aplicado no Windows (o item do Explorer, os serviços do Compartilhar tela, as rotas de som) continua até ser desfeito na própria página.
+- **Aba Funções:** a mesma lista do segundo passo das boas-vindas, com liga e desliga para cada página do Prisma e **Perfis rápidos de funções** para ligar só o conjunto que você usa. Todas vêm ligadas, também para quem atualiza. Uma função desligada some da barra lateral, das ações dos controles e do menu da bandeja, solta os atalhos dela e para o que roda em segundo plano: o Medidor e o limitador saem do jogo, o Widget some, a gravação e o replay param, o índice da Pesquisa sai da memória (o salvo fica), o equalizador e o **Manter o som acordado** param, o Compartilhar tela fecha as conexões, os shaders fecham e as conferências agendadas de Cópias e Atualizações seguras não rodam. Monitor e Configurações não desligam, e o Driver NVIDIA só aparece em PC com placa NVIDIA. O que foi aplicado no Windows (o item do Explorer, os serviços do Compartilhar tela, as rotas de som) continua até ser desfeito na própria página.
+- **Exportar e importar `.prisma-cfg.zip`:** na aba **Exportar**, salve ou importe seletivamente suas configurações por função (incluindo arquivos extras de configuração), sempre sem chaves de API, tokens ou identificadores do PC e com adaptação automática de caminhos de programas e jogos. Depois de importar, o botão **Desfazer última importação** reverte tudo em 1 clique.
+- **Resumo de atalhos globais:** mostra os atalhos ativos no Prisma em um só lugar para conferir conflitos rapidamente.
+- **Abrir pasta de dados:** abre direto no Explorer a pasta onde ficam suas configurações, logs e relatórios locais.
 
 Cada tela tem um botão **Padrão**, que volta as opções só daquela tela.
 
@@ -561,6 +564,10 @@ Com a busca automática ligada, o Prisma procura uma versão nova uma vez por di
 Clique no botão do inseto, no alto da janela. Escolha a função, a gravidade, descreva o que aconteceu e junte uma foto, se quiser. O navegador abre o GitHub com tudo escrito e você só confirma.
 
 - **Privacidade:** dá para incluir dados do PC e um registro curto, sem nome de usuário, nome do PC ou caminhos de arquivo. A página do GitHub é pública, e você vê tudo antes de enviar.
+- **Capturar tela e tarja pixelada:** capture uma imagem direto pela tela de relato e passe a tarja pixelada sobre qualquer detalhe sensível antes de copiar para a área de transferência.
+- **Rascunho salvo automaticamente:** o que você escreve fica guardado localmente caso feche a tela ou precise voltar depois.
+- **Salvar `.zip` local:** gera um pacote `.zip` já limpo de dados pessoais para você conferir o conteúdo antes de publicar ou anexar em outro lugar.
+- **Autoteste:** roda verificações rápidas em 1 clique para confirmar a saúde dos arquivos e recursos locais do Prisma.
 - **Falhas:** se o Prisma cair, ele guarda um relatório na pasta de dados e avisa na próxima abertura. O arquivo fica só no seu PC.
 
 ## Atalhos
@@ -596,7 +603,7 @@ Os atalhos de Compartilhar tela mudam na aba Atalhos da página: Ctrl + Alt + Sh
 ## Limites gerais
 
 - Windows 11 de 64 bits.
-- Sem temperatura e consumo da CPU.
+- A temperatura da CPU funciona com o driver opcional PawnIO (instalável nas abas Medidor ou Desempenho); o consumo elétrico da CPU em watts não é lido.
 - Os textos que vêm do próprio Windows, como descrições de serviços, ficam no idioma do Windows.
 - Tudo que o Prisma muda no sistema fica registrado em acoes.log, na pasta de dados.
 - O arquivo não tem assinatura digital, então o Windows pode avisar sobre editor desconhecido.

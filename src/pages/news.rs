@@ -682,4 +682,24 @@ mod tests {
         assert!(default_doc_en(crate::i18n::RU));
         assert!(default_doc_en(crate::i18n::ZH));
     }
+
+    #[test]
+    fn changelog_4_0_0_is_bilingual_and_covers_all_categories() {
+        let list = versions();
+        let (_, items) = list.iter().find(|(v, _)| *v == "4.0.0").expect("missing 4.0.0 section");
+        assert_eq!(items.len(), 10);
+        let mut buf = Vec::new();
+        let mut counts = [0usize; 6];
+        for &(en, pt) in items {
+            assert!(!en.trim().is_empty() && !pt.trim().is_empty(), "empty EN/PT half in 4.0.0");
+            assert_ne!(en, pt);
+            assert!(!en.contains(" / "), "unexpected ' / ' in EN item: {en}");
+            assert!(!pt.contains(" / "), "unexpected ' / ' in PT item: {pt}");
+            let cat = classify_item(en, pt, &mut buf);
+            counts[cat.idx()] += 1;
+        }
+        for cat in [Category::Perf, Category::Games, Category::Audio, Category::System, Category::Fixes] {
+            assert!(counts[cat.idx()] >= 1, "missing category {cat:?} in 4.0.0 changelog");
+        }
+    }
 }

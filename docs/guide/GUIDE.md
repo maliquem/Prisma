@@ -542,7 +542,10 @@ The game the launcher opens also enters game mode at once, without waiting for d
 - **Language:** Brazilian Portuguese, English, Spanish, Russian or Simplified Chinese. This guide and the version notes stay in English in the last three.
 - **Updates:** see the section below.
 - **Show the welcome screen on open:** brings the first screen back.
-- **Features tab:** the same list as the second welcome step, with an on/off box for each Prisma page. All come on, also after an update. A feature that is off leaves the sidebar, the controller actions and the tray menu, releases its shortcuts and stops what it runs in the background: the Meter and the limiter leave the game, the Widget hides, recording and replay stop, the Search index leaves memory (the saved one stays), the equalizer and **Keep the sound awake** stop, Share screen closes its connections, shaders close, and the scheduled checks of Copies and Safe updates don't run. Monitor and Settings can't be turned off, and NVIDIA driver only shows on PCs with an NVIDIA card. What was applied to Windows (the Explorer item, the Share screen services, the sound routes) stays until you undo it on its own page.
+- **Features tab:** the same list as the second welcome step, with an on/off box for each Prisma page and **Quick feature profiles** to toggle the exact set you use. All come on, also after an update. A feature that is off leaves the sidebar, the controller actions and the tray menu, releases its shortcuts and stops what it runs in the background: the Meter and the limiter leave the game, the Widget hides, recording and replay stop, the Search index leaves memory (the saved one stays), the equalizer and **Keep the sound awake** stop, Share screen closes its connections, shaders close, and the scheduled checks of Copies and Safe updates don't run. Monitor and Settings can't be turned off, and NVIDIA driver only shows on PCs with an NVIDIA card. What was applied to Windows (the Explorer item, the Share screen services, the sound routes) stays until you undo it on its own page.
+- **Export and import `.prisma-cfg.zip`:** on the **Export** tab, save or selectively import settings by feature (including extra settings files), always without API keys, tokens or PC identifiers and with automatic program/game path adaptation. After importing, **Undo last import** restores everything in 1 click.
+- **Global shortcuts summary:** lists Prisma's active global shortcuts in one place so you can review conflicts quickly.
+- **Open data folder:** opens the folder where Prisma stores your settings, logs and local reports straight in Explorer.
 
 Each page has a **Default** button that resets the options of that page only.
 
@@ -561,6 +564,10 @@ With automatic search on, Prisma looks for a new version once a day on GitHub, w
 Click the bug button at the top of the window. Choose the feature, the severity, describe what happened and add a photo if you want. The browser opens GitHub with everything written and you just confirm.
 
 - **Privacy:** you can include PC data and a short log, without user name, PC name or file paths. The GitHub page is public, and you see everything before sending.
+- **Screen capture and pixelated redaction:** capture a screenshot right from the report screen and paint pixelated redaction over any sensitive detail before copying it to the clipboard.
+- **Auto-saved draft:** what you type is saved locally automatically in case you close the window or come back later.
+- **Save local `.zip`:** builds a locally sanitized `.zip` bundle so you can inspect everything before posting or attaching it elsewhere.
+- **Self-test:** runs quick 1-click checks to verify the health of Prisma's local files and subsystems.
 - **Crashes:** if Prisma crashes, it keeps a report in the data folder and tells you the next time it opens. The file stays on your PC only.
 
 ## Shortcuts
@@ -596,7 +603,7 @@ Share screen shortcuts are changed in the page's Shortcuts tab: Ctrl + Alt + Shi
 ## General limits
 
 - 64-bit Windows 11.
-- No CPU temperature or power.
+- CPU temperature works with the optional PawnIO driver (installable from Meter or Performance); CPU power draw in watts is not read.
 - Text that comes from Windows itself, such as service descriptions, stays in the Windows language.
 - Everything Prisma changes on the system is recorded in acoes.log, in the data folder.
 - The file has no digital signature, so Windows may warn about an unknown publisher.
