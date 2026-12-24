@@ -61,15 +61,63 @@ const ACTION_HELP: [&str; 3] = ["Fixar a imagem flutuando na tela (F)", "Salvar 
 
 #[derive(Clone)]
 enum Mark {
-    Arrow(f32, f32, f32, f32, Color),
-    Rect(f32, f32, f32, f32, Color),
-    Ellipse(f32, f32, f32, f32, Color),
-    Line(f32, f32, f32, f32, Color),
-    Pen(Vec<(f32, f32)>, Color),
-    Marker(Vec<(f32, f32)>, Color),
-    Text(f32, f32, String, Color),
-    Number(f32, f32, u32, Color),
-    Pixelate(f32, f32, f32, f32),
+    Arrow(f32, f32, f32, f32, Color, f32),
+    Rect(f32, f32, f32, f32, Color, f32),
+    Ellipse(f32, f32, f32, f32, Color, f32),
+    Line(f32, f32, f32, f32, Color, f32),
+    Pen(Vec<(f32, f32)>, Color, f32),
+    Marker(Vec<(f32, f32)>, Color, f32),
+    Text(f32, f32, String, Color, f32),
+    Number(f32, f32, u32, Color, f32),
+    Pixelate(f32, f32, f32, f32, f32),
+}
+
+#[derive(Default)]
+struct MarkHistory {
+    marks: Vec<Mark>,
+    redo: Vec<Mark>,
+    number: u32,
+}
+
+impl MarkHistory {
+    fn push(&mut self, mark: Mark) {
+        self.redo.clear();
+        self.marks.push(mark);
+    }
+
+    fn push_number(&mut self, x: f32, y: f32, col: Color, size: f32) {
+        self.redo.clear();
+        self.number += 1;
+        self.marks.push(Mark::Number(x, y, self.number, col, size));
+    }
+
+    fn clear_redo(&mut self) {
+        self.redo.clear();
+    }
+
+    fn clear_all(&mut self) {
+        self.marks.clear();
+        self.redo.clear();
+        self.number = 0;
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(m) = self.marks.pop() else { return false };
+        if matches!(m, Mark::Number(..)) {
+            self.number = self.number.saturating_sub(1);
+        }
+        self.redo.push(m);
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(m) = self.redo.pop() else { return false };
+        if matches!(m, Mark::Number(..)) {
+            self.number += 1;
+        }
+        self.marks.push(m);
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -97,10 +145,10 @@ struct Overlay {
     mouse: (f32, f32),
     tool: Tool,
     color: usize,
-    marks: Vec<Mark>,
+    size_scale: f32,
+    history: MarkHistory,
     live: Option<Mark>,
     typing: Option<(f32, f32, String)>,
-    number: u32,
     dir: String,
     hdr_file: bool,
     done: Option<&'static str>,
@@ -120,6 +168,58 @@ pub fn is_open() -> bool {
 
 fn norm(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
     rect(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
+}
+
+/// Encaixa o segmento `(x0, y0) -> (x1, y1)` ao múltiplo de 45° mais próximo preservando o comprimento.
+fn snap_angle_45(x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = dx.hypot(dy);
+    if len < 1e-4 {
+        return (x1, y1);
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = (dy.atan2(dx) / step).round() * step;
+    (x0 + len * angle.cos(), y0 + len * angle.sin())
+}
+
+/// Restringe `(x0, y0) -> (x1, y1)` a uma caixa 1:1 (quadrado ou círculo perfeito) preservando o quadrante.
+fn constrain_square(x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let side = dx.abs().max(dy.abs());
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    (x0 + sx * side, y0 + sy * side)
+}
+
+fn crop_bounds(s: Rect, scale: f32, fw: u32, fh: u32) -> Option<(u32, u32, u32, u32)> {
+    if fw == 0 || fh == 0 {
+        return None;
+    }
+    let px = ((s.x * scale).round() as i64).clamp(0, (fw - 1) as i64) as u32;
+    let py = ((s.y * scale).round() as i64).clamp(0, (fh - 1) as i64) as u32;
+    let w = ((s.w * scale).round() as u32).clamp(1, fw - px);
+    let h = ((s.h * scale).round() as u32).clamp(1, fh - py);
+    Some((px, py, w, h))
+}
+
+fn crop_subrect_bgra(bgra: &[u8], fw: u32, px: u32, py: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    let row_bytes = w as usize * 4;
+    for row in py..py + h {
+        let start = (row as usize * fw as usize + px as usize) * 4;
+        let end = start + row_bytes;
+        if end <= bgra.len() {
+            out.extend_from_slice(&bgra[start..end]);
+        } else {
+            out.resize(out.len() + row_bytes, 0);
+        }
+    }
+    for px4 in out.chunks_exact_mut(4) {
+        px4[3] = 255;
+    }
+    out
 }
 
 fn handles(r: Rect) -> [(f32, f32); 8] {
@@ -142,15 +242,15 @@ fn bar_rect(sel: Rect, w: f32, h: f32) -> Rect {
     rect(x, y, BW, BH)
 }
 
-fn pixel_blocks(c: &Canvas, f: &Frame, s: f32, r: Rect) {
-    const B: f32 = 14.0;
+fn pixel_blocks(c: &Canvas, f: &Frame, s: f32, r: Rect, size: f32) {
+    let block = (14.0 * size).clamp(6.0, 42.0);
     let (fw, fh) = (f.w as i32, f.h as i32);
     let mut y = r.y;
     while y < r.bottom() {
         let mut x = r.x;
-        let bh = B.min(r.bottom() - y);
+        let bh = block.min(r.bottom() - y);
         while x < r.right() {
-            let bw = B.min(r.right() - x);
+            let bw = block.min(r.right() - x);
             let (px, py) = (((x + bw / 2.0) * s) as i32, ((y + bh / 2.0) * s) as i32);
             if px >= 0 && py >= 0 && px < fw && py < fh {
                 let i = (py * fw + px) as usize * 4;
@@ -162,55 +262,62 @@ fn pixel_blocks(c: &Canvas, f: &Frame, s: f32, r: Rect) {
                 };
                 c.fill(rect(x, y, bw + 0.5, bh + 0.5), col);
             }
-            x += B;
+            x += block;
         }
-        y += B;
+        y += block;
     }
 }
 
-fn draw_arrow(c: &Canvas, x0: f32, y0: f32, x1: f32, y1: f32, col: Color) {
-    c.line(x0, y0, x1, y1, col, 3.5);
+fn draw_arrow(c: &Canvas, x0: f32, y0: f32, x1: f32, y1: f32, col: Color, size: f32) {
+    let stroke = (3.5 * size).clamp(1.5, 14.0);
+    let head = (16.0 * size.clamp(0.7, 2.2)).clamp(10.0, 36.0);
+    c.line(x0, y0, x1, y1, col, stroke);
     let a = (y1 - y0).atan2(x1 - x0);
     for d in [2.6f32, -2.6] {
-        let (hx, hy) = (x1 + 16.0 * (a + d).cos(), y1 + 16.0 * (a + d).sin());
-        c.line(x1, y1, hx, hy, col, 3.5);
+        let (hx, hy) = (x1 + head * (a + d).cos(), y1 + head * (a + d).sin());
+        c.line(x1, y1, hx, hy, col, stroke);
     }
 }
 
 fn draw_mark(c: &Canvas, m: &Mark, f: &Frame, s: f32) {
     match m {
-        Mark::Arrow(a, b, x, y, col) => draw_arrow(c, *a, *b, *x, *y, *col),
-        Mark::Rect(a, b, x, y, col) => c.round_line(norm(*a, *b, *x, *y), 3.0, *col, 3.0),
-        Mark::Ellipse(a, b, x, y, col) => {
+        Mark::Arrow(a, b, x, y, col, sz) => draw_arrow(c, *a, *b, *x, *y, *col, *sz),
+        Mark::Rect(a, b, x, y, col, sz) => c.round_line(norm(*a, *b, *x, *y), 3.0, *col, (3.0 * *sz).clamp(1.5, 12.0)),
+        Mark::Ellipse(a, b, x, y, col, sz) => {
             let r = norm(*a, *b, *x, *y);
             let e = D2D1_ELLIPSE {
                 point: windows_numerics::Vector2 { X: r.x + r.w / 2.0, Y: r.y + r.h / 2.0 },
                 radiusX: r.w / 2.0,
                 radiusY: r.h / 2.0,
             };
-            c.ellipse_line(&e, *col, 3.0);
+            c.ellipse_line(&e, *col, (3.0 * *sz).clamp(1.5, 12.0));
         }
-        Mark::Line(a, b, x, y, col) => c.line(*a, *b, *x, *y, *col, 3.0),
-        Mark::Pen(p, col) => {
+        Mark::Line(a, b, x, y, col, sz) => c.line(*a, *b, *x, *y, *col, (3.0 * *sz).clamp(1.5, 12.0)),
+        Mark::Pen(p, col, sz) => {
+            let w_px = (3.0 * *sz).clamp(1.5, 12.0);
             for w in p.windows(2) {
-                c.line(w[0].0, w[0].1, w[1].0, w[1].1, *col, 3.0);
+                c.line(w[0].0, w[0].1, w[1].0, w[1].1, *col, w_px);
             }
         }
-        Mark::Marker(p, col) => {
+        Mark::Marker(p, col, sz) => {
+            let w_px = (18.0 * *sz).clamp(8.0, 54.0);
             for w in p.windows(2) {
-                c.line(w[0].0, w[0].1, w[1].0, w[1].1, col.alpha(0.4), 18.0);
+                c.line(w[0].0, w[0].1, w[1].0, w[1].1, col.alpha(0.4), w_px);
             }
         }
-        Mark::Text(x, y, t, col) => {
-            let (tw, th) = measure(t, 18.0, Weight::Semibold, None);
-            c.text(rect(*x, *y, tw + 8.0, th + 4.0), t, 18.0, *col, Align::Left, Weight::Semibold);
+        Mark::Text(x, y, t, col, sz) => {
+            let fs = (18.0 * *sz).clamp(10.0, 54.0);
+            let (tw, th) = measure(t, fs, Weight::Semibold, None);
+            c.text(rect(*x, *y, tw + 8.0, th + 4.0), t, fs, *col, Align::Left, Weight::Semibold);
         }
-        Mark::Number(x, y, n, col) => {
-            c.circle(*x, *y, 13.0, *col);
+        Mark::Number(x, y, n, col, sz) => {
+            let rad = (13.0 * *sz).clamp(9.0, 32.0);
+            let fs = (14.0 * *sz).clamp(10.0, 34.0);
+            c.circle(*x, *y, rad, *col);
             let fg = if col.r + col.g + col.b > 1.5 { rgb(0x1f1208) } else { WHITE };
-            c.text(rect(x - 13.0, y - 13.0, 26.0, 26.0), &n.to_string(), 14.0, fg, Align::Center, Weight::Semibold);
+            c.text(rect(x - rad, y - rad, rad * 2.0, rad * 2.0), &n.to_string(), fs, fg, Align::Center, Weight::Semibold);
         }
-        Mark::Pixelate(a, b, x, y) => pixel_blocks(c, f, s, norm(*a, *b, *x, *y)),
+        Mark::Pixelate(a, b, x, y, sz) => pixel_blocks(c, f, s, norm(*a, *b, *x, *y), *sz),
     }
 }
 
@@ -236,7 +343,7 @@ impl Overlay {
                 c.fill(rect(0.0, s.y, s.x, s.h), dim);
                 c.fill(rect(s.right(), s.y, self.w - s.right(), s.h), dim);
                 c.push_clip(s);
-                for m in &self.marks {
+                for m in &self.history.marks {
                     draw_mark(c, m, &self.frame, self.scale);
                 }
                 if let Some(m) = &self.live {
@@ -244,8 +351,9 @@ impl Overlay {
                 }
                 if let Some((x, y, t)) = &self.typing {
                     let shown = format!("{t}|");
-                    let (tw, th) = measure(&shown, 18.0, Weight::Semibold, None);
-                    c.text(rect(*x, *y, tw + 8.0, th + 4.0), &shown, 18.0, COLORS[self.color], Align::Left, Weight::Semibold);
+                    let fs = (18.0 * self.size_scale).clamp(10.0, 54.0);
+                    let (tw, th) = measure(&shown, fs, Weight::Semibold, None);
+                    c.text(rect(*x, *y, tw + 8.0, th + 4.0), &shown, fs, COLORS[self.color], Align::Left, Weight::Semibold);
                 }
                 c.pop_clip();
                 c.round_line(s.inset(-1.0), 0.0, ACCENT, 1.5);
@@ -254,7 +362,11 @@ impl Overlay {
                     c.round(h, 2.0, WHITE);
                     c.round_line(h, 2.0, ACCENT, 1.5);
                 }
-                let size = format!("{} × {}", (s.w * self.scale) as u32, (s.h * self.scale) as u32);
+                let size = if (self.size_scale - 1.0).abs() > 0.01 {
+                    format!("{} × {} · {}%", (s.w * self.scale) as u32, (s.h * self.scale) as u32, (self.size_scale * 100.0).round() as u32)
+                } else {
+                    format!("{} × {}", (s.w * self.scale) as u32, (s.h * self.scale) as u32)
+                };
                 let tw = measure(&size, 13.0, Weight::Regular, None).0 + 16.0;
                 let ly = if s.y > 32.0 { s.y - 30.0 } else { s.y + 6.0 };
                 let l = rect(s.x, ly, tw, 24.0);
@@ -409,10 +521,14 @@ impl Overlay {
         true
     }
 
+    fn adjust_size(&mut self, notches: f32) {
+        self.size_scale = (self.size_scale + notches * 0.15).clamp(0.5, 3.0);
+    }
+
     fn commit_text(&mut self) {
         if let Some((x, y, t)) = self.typing.take() {
             if !t.is_empty() {
-                self.marks.push(Mark::Text(x, y, t, COLORS[self.color]));
+                self.history.push(Mark::Text(x, y, t, COLORS[self.color], self.size_scale));
             }
         }
     }
@@ -439,27 +555,28 @@ impl Overlay {
                 if !s.contains(x, y) {
                     self.drag = Drag::New;
                     self.sel = Some(rect(x, y, 0.0, 0.0));
-                    self.marks.clear();
+                    self.history.clear_all();
                     return;
                 }
                 self.drag = Drag::Mark;
+                self.history.clear_redo();
                 let col = COLORS[self.color];
+                let sz = self.size_scale;
                 self.live = match self.tool {
-                    Tool::Arrow => Some(Mark::Arrow(x, y, x, y, col)),
-                    Tool::Rect => Some(Mark::Rect(x, y, x, y, col)),
-                    Tool::Ellipse => Some(Mark::Ellipse(x, y, x, y, col)),
-                    Tool::Line => Some(Mark::Line(x, y, x, y, col)),
-                    Tool::Pen => Some(Mark::Pen(vec![(x, y)], col)),
-                    Tool::Marker => Some(Mark::Marker(vec![(x, y)], col)),
-                    Tool::Pixelate => Some(Mark::Pixelate(x, y, x, y)),
+                    Tool::Arrow => Some(Mark::Arrow(x, y, x, y, col, sz)),
+                    Tool::Rect => Some(Mark::Rect(x, y, x, y, col, sz)),
+                    Tool::Ellipse => Some(Mark::Ellipse(x, y, x, y, col, sz)),
+                    Tool::Line => Some(Mark::Line(x, y, x, y, col, sz)),
+                    Tool::Pen => Some(Mark::Pen(vec![(x, y)], col, sz)),
+                    Tool::Marker => Some(Mark::Marker(vec![(x, y)], col, sz)),
+                    Tool::Pixelate => Some(Mark::Pixelate(x, y, x, y, sz)),
                     Tool::Text => {
                         self.typing = Some((x, y, String::new()));
                         self.drag = Drag::None;
                         None
                     }
                     Tool::Number => {
-                        self.number += 1;
-                        self.marks.push(Mark::Number(x, y, self.number, col));
+                        self.history.push_number(x, y, col, sz);
                         self.drag = Drag::None;
                         None
                     }
@@ -468,7 +585,7 @@ impl Overlay {
         }
     }
 
-    fn on_move(&mut self, x: f32, y: f32) {
+    fn on_move(&mut self, x: f32, y: f32, shift: bool) {
         self.mouse = (x, y);
         match self.drag {
             Drag::New => self.sel = Some(norm(self.anchor.0, self.anchor.1, x, y)),
@@ -490,15 +607,21 @@ impl Overlay {
                 self.sel = Some(norm(x0, y0, x1, y1));
             }
             Drag::Mark => match &mut self.live {
-                Some(Mark::Arrow(_, _, a, b, _))
-                | Some(Mark::Rect(_, _, a, b, _))
-                | Some(Mark::Ellipse(_, _, a, b, _))
-                | Some(Mark::Line(_, _, a, b, _))
-                | Some(Mark::Pixelate(_, _, a, b)) => {
+                Some(Mark::Arrow(ax, ay, a, b, ..)) | Some(Mark::Line(ax, ay, a, b, ..)) => {
+                    let (nx, ny) = if shift { snap_angle_45(*ax, *ay, x, y) } else { (x, y) };
+                    *a = nx;
+                    *b = ny;
+                }
+                Some(Mark::Rect(ax, ay, a, b, ..)) | Some(Mark::Ellipse(ax, ay, a, b, ..)) => {
+                    let (nx, ny) = if shift { constrain_square(*ax, *ay, x, y) } else { (x, y) };
+                    *a = nx;
+                    *b = ny;
+                }
+                Some(Mark::Pixelate(_, _, a, b, _)) => {
                     *a = x;
                     *b = y;
                 }
-                Some(Mark::Pen(p, _)) | Some(Mark::Marker(p, _)) => p.push((x, y)),
+                Some(Mark::Pen(p, _, _)) | Some(Mark::Marker(p, _, _)) => p.push((x, y)),
                 _ => {}
             },
             Drag::None => {}
@@ -514,18 +637,24 @@ impl Overlay {
             }
         }
         if let Some(m) = self.live.take() {
-            self.marks.push(m);
+            self.history.push(m);
         }
         self.drag = Drag::None;
     }
 
     /// Junta imagem e anotações na área escolhida, em resolução real.
+    /// Envia somente o sub-retângulo recortado `(px, py, w, h)` para o Direct2D em vez do quadro 4K inteiro.
     fn render(&self) -> Result<(u32, u32, Vec<u8>)> {
         let s = self.sel.unwrap_or(rect(0.0, 0.0, self.w, self.h));
         let k = self.scale;
-        let (px, py) = ((s.x * k).round() as u32, (s.y * k).round() as u32);
-        let w = ((s.w * k).round() as u32).clamp(1, self.frame.w - px.min(self.frame.w - 1));
-        let h = ((s.h * k).round() as u32).clamp(1, self.frame.h - py.min(self.frame.h - 1));
+        let (px, py, w, h) = crop_bounds(s, k, self.frame.w, self.frame.h).ok_or_else(|| Error::from(E_INVALIDARG))?;
+        if self.history.marks.is_empty() {
+            return Ok((w, h, crop_subrect_bgra(&self.frame.bgra, self.frame.w, px, py, w, h)));
+        }
+        let needed = ((py as usize + h as usize - 1) * self.frame.w as usize + px as usize + w as usize) * 4;
+        if self.frame.bgra.len() < needed {
+            return Err(Error::from(E_INVALIDARG));
+        }
         unsafe {
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let bmp = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand)?;
@@ -541,22 +670,24 @@ impl Overlay {
                 dpiX: 96.0,
                 dpiY: 96.0,
             };
+            let start_off = (py as usize * self.frame.w as usize + px as usize) * 4;
             let src = rt.CreateBitmap(
-                D2D_SIZE_U { width: self.frame.w, height: self.frame.h },
-                Some(self.frame.bgra.as_ptr() as *const _),
+                D2D_SIZE_U { width: w, height: h },
+                Some(self.frame.bgra.as_ptr().add(start_off) as *const _),
                 self.frame.w * 4,
                 &bprops,
             )?;
             let c = Canvas::new(rt.clone());
             rt.BeginDraw();
             let dst = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
-            let from = D2D_RECT_F { left: px as f32, top: py as f32, right: (px + w) as f32, bottom: (py + h) as f32 };
-            rt.DrawBitmap(&src, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&from));
-            let m = windows_numerics::Matrix3x2::translation(-s.x, -s.y) * windows_numerics::Matrix3x2::scale(k, k);
+            rt.DrawBitmap(&src, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            rt.PushAxisAlignedClip(&dst, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let m = windows_numerics::Matrix3x2::scale(k, k) * windows_numerics::Matrix3x2::translation(-(px as f32), -(py as f32));
             rt.SetTransform(&m);
-            for mark in &self.marks {
+            for mark in &self.history.marks {
                 draw_mark(&c, mark, &self.frame, k);
             }
+            rt.PopAxisAlignedClip();
             rt.EndDraw(None, None)?;
             let mut out = vec![0u8; (w * h * 4) as usize];
             bmp.CopyPixels(std::ptr::null(), w * 4, &mut out)?;
@@ -582,8 +713,7 @@ impl Overlay {
                 }
             }
             Output::Save => {
-                let path = super::new_path(&self.dir, "png");
-                let mut ok = super::save_png(&path, w, h, &px).is_ok();
+                let mut ok = super::save_capture_image(&self.dir, "Prisma", w, h, &px).is_ok();
                 if self.hdr_file && self.sel.is_none() {
                     if let Some(half) = &self.frame.half {
                         let p = super::new_path(&self.dir, "jxr");
@@ -591,7 +721,11 @@ impl Overlay {
                     }
                 }
                 if ok {
-                    "Foto salva"
+                    if super::load_ext_config().auto_copy_shots && super::copy_to_clipboard(self.hwnd, w, h, &px) {
+                        "Foto salva e copiada"
+                    } else {
+                        "Foto salva"
+                    }
                 } else {
                     "Não consegui salvar a foto"
                 }
@@ -599,7 +733,7 @@ impl Overlay {
             Output::Pin => {
                 let s = self.sel.unwrap_or(rect(0.0, 0.0, self.w, self.h));
                 pin(px, w, h, (s.x * self.scale) as i32, (s.y * self.scale) as i32);
-                "Foto fixada: arraste para mover, botão direito fecha"
+                "Foto fixada: arraste para mover, roda dá zoom, meio/O altera opacidade, direito fecha"
             }
         };
         self.done = Some(msg);
@@ -641,7 +775,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_MOUSEMOVE => {
             let (x, y) = xy();
-            with(|o| o.on_move(x, y));
+            let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0;
+            with(|o| o.on_move(x, y, shift));
+        }
+        WM_MOUSEWHEEL => {
+            let notches = ((w.0 >> 16) as u16 as i16) as f32 / 120.0;
+            with(|o| o.adjust_size(notches));
         }
         WM_LBUTTONUP => {
             with(|o| o.on_up());
@@ -672,6 +811,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_KEYDOWN => {
             let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0;
+            let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0;
             match w.0 as u32 {
                 0x1B => {
                     if with(|o| o.typing.take().is_some()) != Some(true) {
@@ -695,10 +835,24 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                         o.finish(Output::Copy);
                     });
                 }
+                0x5A if ctrl && shift => {
+                    with(|o| {
+                        if o.typing.is_none() {
+                            o.history.redo();
+                        }
+                    });
+                }
+                0x59 if ctrl => {
+                    with(|o| {
+                        if o.typing.is_none() {
+                            o.history.redo();
+                        }
+                    });
+                }
                 0x5A if ctrl => {
                     with(|o| {
-                        if matches!(o.marks.pop(), Some(Mark::Number(..))) {
-                            o.number -= 1;
+                        if o.typing.is_none() {
+                            o.history.undo();
                         }
                     });
                 }
@@ -795,10 +949,10 @@ pub fn open(frame: Frame, mon: HMONITOR, dir: String, hdr_file: bool, area: Opti
             mouse: (0.0, 0.0),
             tool: Tool::Arrow,
             color: 0,
-            marks: Vec::new(),
+            size_scale: 1.0,
+            history: MarkHistory::default(),
             live: None,
             typing: None,
-            number: 0,
             dir,
             hdr_file,
             done: None,
@@ -810,11 +964,86 @@ pub fn open(frame: Frame, mon: HMONITOR, dir: String, hdr_file: bool, area: Opti
     }
 }
 
+struct PinState {
+    hwnd: isize,
+    orig_w: u32,
+    orig_h: u32,
+    zoom: f32,
+    ghost: bool,
+    px: Vec<u8>,
+}
+
+fn pin_zoom_rect(cur: RECT, orig_w: u32, orig_h: u32, new_zoom: f32, vscreen: RECT) -> (i32, i32, i32, i32) {
+    let z = new_zoom.clamp(0.5, 3.0);
+    let nw = ((orig_w as f32 * z).round() as i32).max(32);
+    let nh = ((orig_h as f32 * z).round() as i32).max(32);
+    let cx = (cur.left + cur.right) / 2;
+    let cy = (cur.top + cur.bottom) / 2;
+    let mut nx = cx - nw / 2;
+    let mut ny = cy - nh / 2;
+    let vw = (vscreen.right - vscreen.left).max(1);
+    let vh = (vscreen.bottom - vscreen.top).max(1);
+    if nw <= vw {
+        nx = nx.clamp(vscreen.left, vscreen.right - nw);
+    } else {
+        nx = vscreen.left;
+    }
+    if nh <= vh {
+        ny = ny.clamp(vscreen.top, vscreen.bottom - nh);
+    } else {
+        ny = vscreen.top;
+    }
+    (nx, ny, nw, nh)
+}
+
+unsafe fn toggle_pin_opacity(h: HWND) {
+    let alpha = PIN.with(|p| {
+        let mut g = p.borrow_mut();
+        let state = g.iter_mut().find(|v| v.hwnd == h.0 as isize)?;
+        state.ghost = !state.ghost;
+        Some(if state.ghost { 140u8 } else { 255u8 })
+    });
+    if let Some(a) = alpha {
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), a, LWA_ALPHA);
+    }
+}
+
 unsafe extern "system" fn pin_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_NCHITTEST => LRESULT(HTCAPTION as isize),
         WM_NCRBUTTONUP => {
             let _ = DestroyWindow(h);
+            LRESULT(0)
+        }
+        WM_MBUTTONUP | WM_NCMBUTTONUP => {
+            toggle_pin_opacity(h);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if w.0 as u32 == 0x4F && (l.0 & (1 << 30)) == 0 => {
+            toggle_pin_opacity(h);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let notches = ((w.0 >> 16) as u16 as i16) as f32 / 120.0;
+            let mut cur = RECT::default();
+            if GetWindowRect(h, &mut cur).is_ok() {
+                let vscreen = RECT {
+                    left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    right: GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    bottom: GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                };
+                let target = PIN.with(|p| {
+                    let mut g = p.borrow_mut();
+                    let state = g.iter_mut().find(|v| v.hwnd == h.0 as isize)?;
+                    state.zoom = (state.zoom + notches * 0.15).clamp(0.5, 3.0);
+                    Some(pin_zoom_rect(cur, state.orig_w, state.orig_h, state.zoom, vscreen))
+                });
+                if let Some((nx, ny, nw, nh)) = target {
+                    let _ = SetWindowPos(h, None, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -823,12 +1052,12 @@ unsafe extern "system" fn pin_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             let mut r = RECT::default();
             let _ = GetClientRect(h, &mut r);
             PIN.with(|p| {
-                if let Some((w0, h0, px)) = p.borrow().iter().find(|v| v.0 == h.0 as isize).map(|v| (v.1, v.2, &v.3)) {
+                if let Some(st) = p.borrow().iter().find(|v| v.hwnd == h.0 as isize) {
                     let bi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
                             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: w0 as i32,
-                            biHeight: -(h0 as i32),
+                            biWidth: st.orig_w as i32,
+                            biHeight: -(st.orig_h as i32),
                             biPlanes: 1,
                             biBitCount: 32,
                             biCompression: BI_RGB.0,
@@ -836,14 +1065,15 @@ unsafe extern "system" fn pin_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                         },
                         ..Default::default()
                     };
-                    StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, w0 as i32, h0 as i32, Some(px.as_ptr() as *const _), &bi, DIB_RGB_COLORS, SRCCOPY);
+                    let _ = SetStretchBltMode(dc, HALFTONE);
+                    StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, st.orig_w as i32, st.orig_h as i32, Some(st.px.as_ptr() as *const _), &bi, DIB_RGB_COLORS, SRCCOPY);
                 }
             });
             let _ = EndPaint(h, &ps);
             LRESULT(0)
         }
         WM_DESTROY => {
-            PIN.with(|p| p.borrow_mut().retain(|v| v.0 != h.0 as isize));
+            PIN.with(|p| p.borrow_mut().retain(|v| v.hwnd != h.0 as isize));
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, w, l),
@@ -851,14 +1081,14 @@ unsafe extern "system" fn pin_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
 }
 
 thread_local! {
-    static PIN: std::cell::RefCell<Vec<(isize, u32, u32, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PIN: std::cell::RefCell<Vec<PinState>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn pin(px: Vec<u8>, w: u32, h: u32, x: i32, y: i32) {
     register(w!("PrismaPin"), pin_proc);
     unsafe {
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             w!("PrismaPin"),
             w!("Prisma"),
             WS_POPUP | WS_VISIBLE,
@@ -873,7 +1103,8 @@ fn pin(px: Vec<u8>, w: u32, h: u32, x: i32, y: i32) {
         ) else {
             return;
         };
-        PIN.with(|p| p.borrow_mut().push((hwnd.0 as isize, w, h, px)));
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        PIN.with(|p| p.borrow_mut().push(PinState { hwnd: hwnd.0 as isize, orig_w: w, orig_h: h, zoom: 1.0, ghost: false, px }));
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
@@ -885,17 +1116,107 @@ pub fn debug_setup(path: &str) {
         let c = COLORS[0];
         o.sel = Some(rect(300.0, 120.0, 680.0, 400.0));
         o.mouse = (0.0, 0.0);
-        o.marks = vec![
-            Mark::Rect(660.0, 180.0, 900.0, 310.0, c),
-            Mark::Arrow(440.0, 420.0, 648.0, 270.0, c),
-            Mark::Number(685.0, 177.0, 1, c),
-            Mark::Pixelate(340.0, 440.0, 500.0, 488.0),
-            Mark::Text(400.0, 390.0, "Olá, mundo".into(), WHITE),
-            Mark::Marker(vec![(700.0, 400.0), (800.0, 402.0), (900.0, 398.0)], rgb(0xffe14c)),
+        o.history.clear_all();
+        o.history.marks = vec![
+            Mark::Rect(660.0, 180.0, 900.0, 310.0, c, 1.0),
+            Mark::Arrow(440.0, 420.0, 648.0, 270.0, c, 1.0),
+            Mark::Number(685.0, 177.0, 1, c, 1.0),
+            Mark::Pixelate(340.0, 440.0, 500.0, 488.0, 1.0),
+            Mark::Text(400.0, 390.0, "Olá, mundo".into(), WHITE, 1.0),
+            Mark::Marker(vec![(700.0, 400.0), (800.0, 402.0), (900.0, 398.0)], rgb(0xffe14c), 1.0),
         ];
-        o.number = 1;
+        o.history.number = 1;
         if let Ok((w, h, px)) = o.render() {
             eprintln!("{w}x{h} {:?}", super::save_png(path, w, h, &px));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_angle_45_and_square_constraints_are_exact() {
+        // 0° horizontal
+        let (x, y) = snap_angle_45(10.0, 20.0, 110.0, 25.0);
+        assert!((y - 20.0).abs() < 1e-3);
+        assert!((x - 10.0 - 100.0f32.hypot(5.0)).abs() < 1e-3);
+        // 45° diagonal
+        let (x, y) = snap_angle_45(0.0, 0.0, 100.0, 90.0);
+        assert!((x - y).abs() < 1e-3);
+        assert!(x > 0.0 && y > 0.0);
+        // 90° vertical
+        let (x, y) = snap_angle_45(50.0, 50.0, 52.0, 150.0);
+        assert!((x - 50.0).abs() < 1e-3);
+        assert!(y > 140.0);
+        // 1:1 quadrado / círculo em todos os quadrantes
+        for (dx, dy) in [(80.0f32, 30.0f32), (-80.0, 30.0), (20.0, -70.0), (-40.0, -90.0)] {
+            let (cx, cy) = constrain_square(100.0, 100.0, 100.0 + dx, 100.0 + dy);
+            let r = norm(100.0, 100.0, cx, cy);
+            assert!((r.w - r.h).abs() < 1e-4);
+            assert!((r.w - dx.abs().max(dy.abs())).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn undo_redo_stack_tracks_numbers_and_clears_on_new_mark() {
+        let mut h = MarkHistory::default();
+        h.push(Mark::Line(0.0, 0.0, 10.0, 10.0, WHITE, 1.0));
+        h.push_number(20.0, 20.0, ACCENT, 1.0);
+        h.push_number(30.0, 30.0, ACCENT, 1.0);
+        assert_eq!((h.marks.len(), h.redo.len(), h.number), (3, 0, 2));
+
+        assert!(h.undo());
+        assert_eq!((h.marks.len(), h.redo.len(), h.number), (2, 1, 1));
+        assert!(h.undo());
+        assert_eq!((h.marks.len(), h.redo.len(), h.number), (1, 2, 0));
+
+        // Redo restaura número na ordem certa
+        assert!(h.redo());
+        assert_eq!((h.marks.len(), h.redo.len(), h.number), (2, 1, 1));
+
+        // Novo traço limpa a pilha de Redo
+        h.push(Mark::Rect(1.0, 1.0, 5.0, 5.0, WHITE, 1.0));
+        assert_eq!((h.marks.len(), h.redo.len(), h.number), (3, 0, 1));
+        assert!(!h.redo());
+    }
+
+    #[test]
+    fn pin_zoom_preserves_center_within_virtual_screen() {
+        let vs = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let cur = RECT { left: 860, top: 440, right: 1060, bottom: 640 };
+        let (nx, ny, nw, nh) = pin_zoom_rect(cur, 200, 200, 2.0, vs);
+        assert_eq!((nw, nh), (400, 400));
+        assert_eq!((nx + nw / 2, ny + nh / 2), (960, 540));
+        // Clamp na borda esquerda/topo
+        let edge = RECT { left: 0, top: 0, right: 200, bottom: 200 };
+        let (nx2, ny2, nw2, nh2) = pin_zoom_rect(edge, 200, 200, 3.0, vs);
+        assert_eq!((nx2, ny2, nw2, nh2), (0, 0, 600, 600));
+        // Clamp de zoom fora da faixa [0.5..=3.0]
+        let (_, _, nw3, nh3) = pin_zoom_rect(cur, 200, 100, 10.0, vs);
+        assert_eq!((nw3, nh3), (600, 300));
+        let (_, _, nw4, nh4) = pin_zoom_rect(cur, 200, 100, 0.1, vs);
+        assert_eq!((nw4, nh4), (100, 50));
+    }
+
+    #[test]
+    fn crop_subrect_extracts_exact_region_with_opaque_alpha() {
+        let mut frame = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let i = (y * 4 + x) * 4;
+                frame[i] = x as u8;
+                frame[i + 1] = y as u8;
+                frame[i + 2] = (x + y) as u8;
+                frame[i + 3] = 0;
+            }
+        }
+        let sub = crop_subrect_bgra(&frame, 4, 1, 2, 2, 2);
+        assert_eq!(sub.len(), 2 * 2 * 4);
+        assert_eq!(&sub[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&sub[4..8], &[2, 2, 4, 255]);
+        assert_eq!(&sub[8..12], &[1, 3, 4, 255]);
+        assert_eq!(&sub[12..16], &[2, 3, 5, 255]);
+    }
 }

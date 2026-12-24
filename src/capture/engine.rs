@@ -315,6 +315,123 @@ pub(crate) unsafe fn bgra_texture(dev: &ID3D11Device, w: u32, h: u32, fmt: DXGI_
     Ok(t.unwrap())
 }
 
+const MIN_FREE_DISK_BYTES: u64 = 500 * 1024 * 1024;
+const AUDIO_FRAME_100NS: i64 = 1024 * 10_000_000 / 48_000;
+
+fn free_disk_bytes(path: &str) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let p = std::path::Path::new(path);
+    let dir = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    let mut avail = 0u64;
+    let h = HSTRING::from(dir.as_os_str());
+    unsafe { GetDiskFreeSpaceExW(&h, Some(&mut avail), None, None) }.is_ok().then_some(avail)
+}
+
+/// Controla a linha do tempo durante pausa/retomada de gravação, mantendo vídeo e áudio sincronizados
+/// e aguardando um quadro-chave limpo ao retomar.
+#[derive(Default, Debug)]
+struct PauseClock {
+    paused: bool,
+    await_keyframe: bool,
+    paused_anchor: Option<i64>,
+    offset: i64,
+    last_raw_video: Option<i64>,
+    last_raw_audio: Option<i64>,
+    last_out_video: Option<i64>,
+    min_audio_pts: Option<i64>,
+}
+
+impl PauseClock {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Sincroniza com o sinal atômico de pausa. Retorna `true` no instante exato da retomada
+    /// para que o chamador solicite um quadro-chave (`enc.force_key()`).
+    fn sync_pause(&mut self, want_paused: bool, frame_step: i64) -> bool {
+        if want_paused && !self.paused {
+            self.paused = true;
+            self.await_keyframe = false;
+            let v_end = self.last_raw_video.map(|t| t.saturating_add(frame_step));
+            let a_end = self.last_raw_audio.map(|t| t.saturating_add(AUDIO_FRAME_100NS));
+            self.paused_anchor = match (v_end, a_end) {
+                (Some(v), Some(a)) => Some(v.max(a)),
+                (Some(v), None) => Some(v),
+                (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            return false;
+        }
+        if !want_paused && self.paused {
+            self.paused = false;
+            self.await_keyframe = true;
+            return true;
+        }
+        false
+    }
+
+    fn is_blocking(&self) -> bool {
+        self.paused || self.await_keyframe
+    }
+
+    fn on_video(&mut self, raw_pts: i64, key: bool) -> Option<i64> {
+        if self.paused {
+            if self.paused_anchor.is_none() {
+                self.paused_anchor = Some(raw_pts);
+            }
+            return None;
+        }
+        if self.await_keyframe {
+            if !key {
+                return None;
+            }
+            self.await_keyframe = false;
+            if let Some(anchor) = self.paused_anchor.take() {
+                let delta = raw_pts.saturating_sub(anchor).max(0);
+                self.offset = self.offset.saturating_add(delta);
+            }
+            let mut adj = raw_pts.saturating_sub(self.offset);
+            if let Some(prev) = self.last_out_video {
+                adj = adj.max(prev.saturating_add(1));
+            }
+            self.last_raw_video = Some(raw_pts);
+            self.last_out_video = Some(adj);
+            self.min_audio_pts = Some(adj);
+            return Some(adj);
+        }
+        let mut adj = raw_pts.saturating_sub(self.offset);
+        if let Some(prev) = self.last_out_video {
+            adj = adj.max(prev.saturating_add(1));
+        }
+        self.last_raw_video = Some(raw_pts);
+        self.last_out_video = Some(adj);
+        Some(adj)
+    }
+
+    fn on_audio(&mut self, raw_pts: i64) -> Option<i64> {
+        if self.paused {
+            if self.paused_anchor.is_none() {
+                self.paused_anchor = Some(raw_pts);
+            }
+            return None;
+        }
+        if self.await_keyframe {
+            return None;
+        }
+        let adj = raw_pts.saturating_sub(self.offset);
+        if let Some(min_a) = self.min_audio_pts {
+            if adj < min_a {
+                return None;
+            }
+        }
+        self.last_raw_audio = Some(raw_pts);
+        Some(adj)
+    }
+}
+
 pub fn bitrate(w: u32, h: u32, fps: u32, codec: Codec) -> u32 {
     // Calibrado para 4K a 120 quadros dar cerca de 40 Mbit/s em AV1.
     let px = (w as f64 * h as f64) / (3840.0 * 2160.0);
@@ -438,6 +555,8 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
         let mut last_fed = i64::MIN / 2;
         let mut ring = Ring::default();
         let mut file: Option<Mp4> = None;
+        let mut rec_disk_guard: Option<(String, std::time::Instant)> = None;
+        let mut pause_clock = PauseClock::default();
         let mut out: Vec<Pkt> = Vec::new();
         let mut quit = false;
         let mut failed = None;
@@ -446,9 +565,20 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
             while let Ok(c) = rx.try_recv() {
                 match c {
                     Cmd::Record(path) => {
+                        super::set_paused(false);
+                        pause_clock.reset();
+                        if free_disk_bytes(&path).is_some_and(|free| free < MIN_FREE_DISK_BYTES) {
+                            status.recording.store(false, Ordering::Relaxed);
+                            super::set_capture_notice("Gravação cancelada: menos de 500 MB livres no disco.");
+                            if cfg.replay_secs == 0 {
+                                quit = true;
+                            }
+                            continue;
+                        }
                         match Mp4::create(&path, cfg.codec, out_w, out_h, cfg.fps, hdr10, want_audio) {
                             Ok(m) => {
                                 file = Some(m);
+                                rec_disk_guard = Some((path, std::time::Instant::now()));
                                 enc.force_key();
                                 status.recording.store(true, Ordering::Relaxed);
                                 status.bytes.store(0, Ordering::Relaxed);
@@ -460,10 +590,14 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
                         if let Some(m) = file.take() {
                             let _ = m.finish();
                         }
+                        rec_disk_guard = None;
+                        super::set_paused(false);
+                        pause_clock.reset();
                         status.recording.store(false, Ordering::Relaxed);
                     }
                     Cmd::SaveReplay(path) => {
                         // Gravar o MP4 leva tempo: a captura não pode parar esperando o disco.
+                        super::note_replay_saved(&path);
                         let copy = ring.clone();
                         let (codec, fps) = (cfg.codec, cfg.fps);
                         std::thread::spawn(move || {
@@ -478,36 +612,92 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
             if closed.load(Ordering::Relaxed) {
                 break;
             }
+            // Guarda de 500 MB livres no disco (verificada 1x/s durante gravação ativa).
+            if file.is_some() {
+                if let Some((ref rec_path, ref mut checked_at)) = rec_disk_guard {
+                    if checked_at.elapsed() >= Duration::from_secs(1) {
+                        *checked_at = std::time::Instant::now();
+                        if free_disk_bytes(rec_path).is_some_and(|free| free < MIN_FREE_DISK_BYTES) {
+                            if let Some(m) = file.take() {
+                                let _ = m.finish();
+                            }
+                            rec_disk_guard = None;
+                            super::set_paused(false);
+                            pause_clock.reset();
+                            status.recording.store(false, Ordering::Relaxed);
+                            super::set_capture_notice("Gravação encerrada automaticamente: menos de 500 MB livres no disco.");
+                            if cfg.replay_secs == 0 {
+                                quit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if pause_clock.sync_pause(super::is_paused(), interval) {
+                    enc.force_key();
+                }
+            }
             let _ = WaitForSingleObject(event, 4);
 
             if let Err(e) = enc.pump(&mut out) {
                 failed = Some(e);
                 break;
             }
-            while let Ok(a) = arx.try_recv() {
-                if let Some(m) = &mut file {
-                    m.push_audio(&a);
-                }
+            while let Ok(mut a) = arx.try_recv() {
                 if cfg.replay_secs > 0 {
+                    if let Some(m) = &mut file {
+                        if let Some(adj_pts) = pause_clock.on_audio(a.pts) {
+                            if adj_pts == a.pts {
+                                m.push_audio(&a);
+                            } else {
+                                m.push_audio(&Pkt { data: a.data.clone(), pts: adj_pts, key: a.key });
+                            }
+                        }
+                    }
                     ring.push_audio(a, cfg.replay_secs);
+                } else if let Some(m) = &mut file {
+                    if let Some(adj_pts) = pause_clock.on_audio(a.pts) {
+                        a.pts = adj_pts;
+                        m.push_audio(&a);
+                    }
                 }
             }
-            for p in out.drain(..) {
-                if let Some(m) = &mut file {
-                    if m.push_video(&p).is_err() {
-                        status.failed.store(true, Ordering::Relaxed);
-                    }
-                    status.bytes.store(m.bytes, Ordering::Relaxed);
-                }
+            for mut p in out.drain(..) {
                 if cfg.replay_secs > 0 {
+                    if let Some(m) = &mut file {
+                        if let Some(adj_pts) = pause_clock.on_video(p.pts, p.key) {
+                            let res = if adj_pts == p.pts {
+                                m.push_video(&p)
+                            } else {
+                                m.push_video(&Pkt { data: p.data.clone(), pts: adj_pts, key: p.key })
+                            };
+                            if res.is_err() {
+                                status.failed.store(true, Ordering::Relaxed);
+                            }
+                            status.bytes.store(m.bytes, Ordering::Relaxed);
+                        }
+                    }
                     ring.push_video(p, cfg.replay_secs);
+                } else if let Some(m) = &mut file {
+                    if let Some(adj_pts) = pause_clock.on_video(p.pts, p.key) {
+                        p.pts = adj_pts;
+                        if m.push_video(&p).is_err() {
+                            status.failed.store(true, Ordering::Relaxed);
+                        }
+                        status.bytes.store(m.bytes, Ordering::Relaxed);
+                    }
                 }
             }
 
             // Um erro aqui sai do laço como o do pump: o som para e o MP4 fecha lá embaixo.
+            let skip_encode_while_paused = file.is_some() && pause_clock.paused && cfg.replay_secs == 0;
             let mut frames = || -> Result<()> {
                 while let Ok(frame) = pool.TryGetNextFrame() {
                     let pts = frame.SystemRelativeTime()?.Duration;
+                    if skip_encode_while_paused {
+                        let _ = frame.Close();
+                        continue;
+                    }
                     if pts - last_fed < interval * 9 / 10 {
                         let _ = frame.Close();
                         continue;
@@ -575,17 +765,24 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
         std::thread::sleep(Duration::from_millis(40));
         for p in out.drain(..) {
             if let Some(m) = &mut file {
-                let _ = m.push_video(&p);
+                if !pause_clock.is_blocking() {
+                    if let Some(adj_pts) = pause_clock.on_video(p.pts, p.key) {
+                        let _ = m.push_video(&Pkt { data: p.data, pts: adj_pts, key: p.key });
+                    }
+                }
             }
         }
         while let Ok(a) = arx.try_recv() {
             if let Some(m) = &mut file {
-                m.push_audio(&a);
+                if let Some(adj_pts) = pause_clock.on_audio(a.pts) {
+                    m.push_audio(&Pkt { data: a.data, pts: adj_pts, key: a.key });
+                }
             }
         }
         if let Some(m) = file.take() {
             let _ = m.finish();
         }
+        super::set_paused(false);
         let _ = CloseHandle(event);
         match failed {
             Some(e) => Err(e),
@@ -615,5 +812,51 @@ mod tests {
         // A cópia para salvar divide os pacotes, não os bytes.
         let c = r.clone();
         assert!(Arc::ptr_eq(&c.audio[0], &r.audio[0]));
+    }
+
+    #[test]
+    fn pause_clock_keeps_av_sync_across_multiple_pauses() {
+        let step = 10_000_000 / 60; // 166_666 ticks (~16.67 ms)
+        let mut pc = PauseClock::default();
+
+        // Pré-pausa: vídeo e áudio sem deslocamento
+        assert_eq!(pc.on_video(0, true), Some(0));
+        assert_eq!(pc.on_audio(0), Some(0));
+        assert_eq!(pc.on_video(step, false), Some(step));
+        assert_eq!(pc.on_audio(step), Some(step));
+
+        // 1ª pausa: descarta vídeo e áudio durante 5 s
+        assert!(!pc.sync_pause(true, step));
+        assert!(pc.is_blocking());
+        assert_eq!(pc.on_video(step * 2, false), None);
+        assert_eq!(pc.on_audio(step * 2), None);
+
+        // Retomada após 5 s: exige keyframe limpo antes de liberar
+        assert!(pc.sync_pause(false, step));
+        assert!(pc.is_blocking());
+        let resume_raw = 50_000_000;
+        assert_eq!(pc.on_video(resume_raw, false), None);
+        assert_eq!(pc.on_audio(resume_raw), None);
+
+        // Primeiro keyframe entra exatamente após o mais tardio entre vídeo e áudio pré-pausa
+        let key_raw = resume_raw + step;
+        let expected_after_p1 = (step + step).max(step + AUDIO_FRAME_100NS);
+        assert_eq!(pc.on_video(key_raw, true), Some(expected_after_p1));
+        assert!(!pc.is_blocking());
+        // Áudio logo após o keyframe compartilha o mesmo offset exato
+        assert_eq!(pc.on_audio(key_raw + 1000), Some(expected_after_p1 + 1000));
+        // Áudio atrasado de antes do keyframe é descartado para não sobrepor o áudio pré-pausa
+        assert_eq!(pc.on_audio(key_raw - 5000), None);
+
+        // Tela parada com áudio avançando 2 s além do último quadro de vídeo antes da 2ª pausa:
+        // o anchor usa o áudio mais avançado para jamais voltar o tempo para trás.
+        let static_audio_raw = key_raw + 20_000_000;
+        let static_audio_adj = pc.on_audio(static_audio_raw).unwrap();
+        assert!(!pc.sync_pause(true, step));
+        assert!(pc.sync_pause(false, step));
+        let key2_raw = static_audio_raw + 30_000_000;
+        let expected_after_p2 = static_audio_adj + AUDIO_FRAME_100NS;
+        assert_eq!(pc.on_video(key2_raw, true), Some(expected_after_p2));
+        assert_eq!(pc.on_audio(key2_raw + 500), Some(expected_after_p2 + 500));
     }
 }

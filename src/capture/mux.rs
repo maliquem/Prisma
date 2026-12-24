@@ -23,6 +23,7 @@ const VIDEO_SCALE: u64 = 90000;
 const AUDIO_SCALE: u64 = 48000;
 const AAC_CONFIG: [u8; 2] = [0x11, 0x90];
 const FRAGMENT: i64 = 20_000_000;
+const MAX_FRAGMENT_BYTES: usize = 512 * 1024 * 1024;
 
 fn bx(name: &[u8; 4], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut b = vec![0, 0, 0, 0];
@@ -169,9 +170,12 @@ fn nals(d: &[u8]) -> Vec<&[u8]> {
 }
 
 fn avcc(key: &[u8]) -> Vec<u8> {
+    const FALLBACK_SPS: &[u8] = &[0x67, 100, 0, 51];
     let n = nals(key);
-    let sps = n.iter().find(|x| !x.is_empty() && x[0] & 31 == 7).copied().unwrap_or(&[0, 100, 0, 51]);
+    let sps = n.iter().find(|x| x.len() >= 4 && x[0] & 31 == 7).copied().unwrap_or(FALLBACK_SPS);
+    let sps = &sps[..sps.len().min(u16::MAX as usize)];
     let pps = n.iter().find(|x| !x.is_empty() && x[0] & 31 == 8).copied().unwrap_or(&[]);
+    let pps = &pps[..pps.len().min(u16::MAX as usize)];
     bx(b"avcC", |b| {
         b.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xff, 0xe1]);
         u16b(b, sps.len() as u16);
@@ -236,6 +240,17 @@ fn sample_bytes(codec: Codec, d: &[u8]) -> Vec<u8> {
     }
 }
 
+fn should_flush_fragment(v_empty: bool, is_key: bool, elapsed_100ns: i64, projected_bytes: usize, max_bytes: usize) -> bool {
+    if v_empty {
+        return false;
+    }
+    if is_key && (elapsed_100ns >= FRAGMENT || projected_bytes >= max_bytes) {
+        return true;
+    }
+    // Limite absoluto para nunca encostar no estouro de 32 bits da caixa `mdat` mesmo sem keyframe.
+    projected_bytes >= max_bytes.saturating_mul(2)
+}
+
 pub struct Mp4 {
     f: BufWriter<File>,
     codec: Codec,
@@ -249,6 +264,8 @@ pub struct Mp4 {
     seq: u32,
     v: Vec<Pkt>,
     a: Vec<Pkt>,
+    v_bytes: usize,
+    a_bytes: usize,
     a_dts: u64,
     a_pending: i64,
     last_pts: i64,
@@ -272,6 +289,8 @@ impl Mp4 {
             seq: 0,
             v: Vec::new(),
             a: Vec::new(),
+            v_bytes: 0,
+            a_bytes: 0,
             a_dts: 0,
             a_pending: 0,
             last_pts: 0,
@@ -452,17 +471,23 @@ impl Mp4 {
             self.started = true;
             self.t0 = p.pts;
             self.a.retain(|a| a.pts >= p.pts);
+            self.a_bytes = self.a.iter().map(|a| a.data.len()).sum();
         }
-        if p.key && p.pts - self.v.first().map_or(p.pts, |f| f.pts) >= FRAGMENT {
+        let sample = sample_bytes(self.codec, &p.data);
+        let elapsed = p.pts - self.v.first().map_or(p.pts, |f| f.pts);
+        let projected = self.v_bytes.saturating_add(self.a_bytes).saturating_add(sample.len());
+        if should_flush_fragment(self.v.is_empty(), p.key, elapsed, projected, MAX_FRAGMENT_BYTES) {
             self.flush(p.pts)?;
         }
         self.last_pts = p.pts;
-        self.v.push(Pkt { data: sample_bytes(self.codec, &p.data), pts: p.pts, key: p.key });
+        self.v_bytes = self.v_bytes.saturating_add(sample.len());
+        self.v.push(Pkt { data: sample, pts: p.pts, key: p.key });
         Ok(())
     }
 
     pub fn push_audio(&mut self, p: &Pkt) {
         if self.audio && (!self.started || p.pts >= self.t0) {
+            self.a_bytes = self.a_bytes.saturating_add(p.data.len());
             self.a.push(p.clone());
         }
     }
@@ -472,12 +497,17 @@ impl Mp4 {
             return Ok(());
         }
         let v = std::mem::take(&mut self.v);
+        self.v_bytes = 0;
         let split = self.a.iter().position(|a| a.pts >= end).unwrap_or(self.a.len());
         let a: Vec<Pkt> = self.a.drain(..split).collect();
-        if let (0, Some(f)) = (self.a_dts, a.first()) {
-            // Som que começa depois do vídeo (replay com a tela parada, o som já aparado) entra na
-            // hora dele, não colado no começo.
-            self.a_dts = ((f.pts - self.t0).max(0) as u64) * AUDIO_SCALE / 10_000_000;
+        self.a_bytes = self.a.iter().map(|x| x.data.len()).sum();
+        if let Some(f) = a.first() {
+            // Som que começa depois do vídeo (replay com tela parada) ou retoma após pausa ressincroniza
+            // o `tfdt` sem jamais recuar no tempo.
+            let target = ((f.pts - self.t0).max(0) as u64) * AUDIO_SCALE / 10_000_000;
+            if self.a_dts == 0 || target > self.a_dts.saturating_add(1024) {
+                self.a_dts = target;
+            }
         }
         self.seq += 1;
         let conv = |t: i64| (t.max(0) as u64) * VIDEO_SCALE / 10_000_000;
@@ -496,7 +526,7 @@ impl Mp4 {
                     u32b(b, 0);
                     for (i, s) in v.iter().enumerate() {
                         let next = v.get(i + 1).map_or(end, |n| n.pts);
-                        let dur = conv(next - self.t0) - conv(s.pts - self.t0);
+                        let dur = conv(next - self.t0).saturating_sub(conv(s.pts - self.t0));
                         u32b(b, dur.max(1) as u32);
                         u32b(b, s.data.len() as u32);
                         u32b(b, if s.key { 0x0200_0000 } else { 0x0101_0000 });
@@ -528,16 +558,30 @@ impl Mp4 {
         let mut moof = moof;
         let vsize: usize = v.iter().map(|s| s.data.len()).sum();
         let asize: usize = a.iter().map(|s| s.data.len()).sum();
-        let voff = (moof.len() + 8) as u32;
+        let mdat_total = vsize
+            .checked_add(asize)
+            .and_then(|n| n.checked_add(8))
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "mdat 32-bit size overflow"))?;
+        let voff_usize = moof
+            .len()
+            .checked_add(8)
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "trun voff overflow"))?;
+        let aoff_usize = voff_usize
+            .checked_add(vsize)
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "trun aoff overflow"))?;
+        let voff = voff_usize as u32;
         moof[vdata_off_at..vdata_off_at + 4].copy_from_slice(&voff.to_be_bytes());
         if !a.is_empty() {
-            let aoff = voff + vsize as u32;
+            let aoff = aoff_usize as u32;
             moof[adata_off_at..adata_off_at + 4].copy_from_slice(&aoff.to_be_bytes());
             self.a_dts += a.len() as u64 * 1024;
         }
         self.index.push((base, self.bytes));
         self.f.write_all(&moof)?;
-        self.f.write_all(&((vsize + asize + 8) as u32).to_be_bytes())?;
+        self.f.write_all(&(mdat_total as u32).to_be_bytes())?;
         self.f.write_all(b"mdat")?;
         for s in &v {
             self.f.write_all(&s.data)?;
@@ -545,7 +589,7 @@ impl Mp4 {
         for s in &a {
             self.f.write_all(&s.data)?;
         }
-        self.bytes += (moof.len() + 8 + vsize + asize) as u64;
+        self.bytes += (moof.len() + mdat_total) as u64;
         self.f.flush()
     }
 
@@ -579,5 +623,46 @@ impl Mp4 {
         self.f.seek(SeekFrom::Start(self.mehd))?;
         self.f.write_all(&ms.to_be_bytes())?;
         self.f.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avcc_handles_empty_and_short_sps_without_panic() {
+        // Sem NALs
+        let b0 = avcc(&[]);
+        assert_eq!(&b0[4..8], b"avcC");
+        assert_eq!(&b0[8..12], &[1, 100, 0, 51]);
+
+        // SPS truncado com 1, 2 e 3 bytes não pode dar panic em sps[1..4]
+        for short in [
+            &[0, 0, 1, 0x67][..],
+            &[0, 0, 1, 0x67, 0x42][..],
+            &[0, 0, 1, 0x67, 0x42, 0x00][..],
+        ] {
+            let box_bytes = avcc(short);
+            assert_eq!(&box_bytes[4..8], b"avcC");
+            assert_eq!(&box_bytes[8..12], &[1, 100, 0, 51]);
+        }
+
+        // SPS válido (>= 4 bytes) preserva profile/compat/level exatos
+        let valid = [0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0, 0, 1, 0x68, 0xee, 0x3c];
+        let box_bytes = avcc(&valid);
+        assert_eq!(&box_bytes[8..12], &[1, 0x64, 0x00, 0x2a]);
+    }
+
+    #[test]
+    fn fragment_flush_guard_prevents_mdat_32bit_overflow() {
+        assert!(!should_flush_fragment(true, true, FRAGMENT * 2, MAX_FRAGMENT_BYTES * 3, MAX_FRAGMENT_BYTES));
+        assert!(should_flush_fragment(false, true, FRAGMENT, 1024, MAX_FRAGMENT_BYTES));
+        assert!(!should_flush_fragment(false, true, FRAGMENT - 1, MAX_FRAGMENT_BYTES - 1, MAX_FRAGMENT_BYTES));
+        // Keyframe com 512 MiB acumulados força flush imediato mesmo abaixo de 2 s
+        assert!(should_flush_fragment(false, true, 100, MAX_FRAGMENT_BYTES, MAX_FRAGMENT_BYTES));
+        // Mesmo sem keyframe, atingir o limite duro (2x) força flush para nunca estourar u32::MAX
+        assert!(!should_flush_fragment(false, false, FRAGMENT * 10, MAX_FRAGMENT_BYTES, MAX_FRAGMENT_BYTES));
+        assert!(should_flush_fragment(false, false, 100, MAX_FRAGMENT_BYTES * 2, MAX_FRAGMENT_BYTES));
     }
 }

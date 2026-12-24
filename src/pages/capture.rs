@@ -6,10 +6,162 @@ use crate::capture::mux::Codec;
 use crate::sys::reg;
 
 const GAP: f32 = 12.0;
-static REC_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default)]
+struct RecTimer {
+    active: bool,
+    accum: std::time::Duration,
+    running_since: Option<std::time::Instant>,
+}
+
+impl RecTimer {
+    fn tick(&mut self, recording: bool, paused: bool) -> Option<u64> {
+        if !recording {
+            self.active = false;
+            self.accum = std::time::Duration::ZERO;
+            self.running_since = None;
+            return None;
+        }
+        let now = std::time::Instant::now();
+        if !self.active {
+            self.active = true;
+            self.accum = std::time::Duration::ZERO;
+            self.running_since = if paused { None } else { Some(now) };
+        } else if paused {
+            if let Some(since) = self.running_since.take() {
+                self.accum += now.saturating_duration_since(since);
+            }
+        } else if self.running_since.is_none() {
+            self.running_since = Some(now);
+        }
+        let live = self.running_since.map_or(std::time::Duration::ZERO, |s| now.saturating_duration_since(s));
+        Some((self.accum + live).as_secs())
+    }
+}
+
+static REC_TIMER: std::sync::Mutex<RecTimer> = std::sync::Mutex::new(RecTimer {
+    active: false,
+    accum: std::time::Duration::ZERO,
+    running_since: None,
+});
+
+struct CapUiCache {
+    prtsc_at: Option<std::time::Instant>,
+    prtsc_on: bool,
+    fps_at: Option<std::time::Instant>,
+    fps_val: u32,
+    ext_at: Option<std::time::Instant>,
+    ext_cfg: capture::CaptureExtConfig,
+    recent_at: Option<std::time::Instant>,
+    recent_dir: String,
+    recent: Vec<capture::RecentCapture>,
+}
+
+impl CapUiCache {
+    const fn new() -> Self {
+        Self {
+            prtsc_at: None,
+            prtsc_on: false,
+            fps_at: None,
+            fps_val: 60,
+            ext_at: None,
+            ext_cfg: capture::CaptureExtConfig { image_format: capture::IMG_FMT_PNG, auto_copy_shots: false },
+            recent_at: None,
+            recent_dir: String::new(),
+            recent: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static UI_CACHE: std::cell::RefCell<CapUiCache> = const { std::cell::RefCell::new(CapUiCache::new()) };
+}
 
 fn win_print_screen_on() -> bool {
     reg::dword(reg::Hive::User, "Control Panel\\Keyboard", "PrintScreenKeyForSnippingEnabled") == Some(1)
+}
+
+fn cached_win_print_screen_on() -> bool {
+    UI_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        if g.prtsc_at.is_none_or(|t| t.elapsed() >= CACHE_TTL) {
+            g.prtsc_on = win_print_screen_on();
+            g.prtsc_at = Some(std::time::Instant::now());
+        }
+        g.prtsc_on
+    })
+}
+
+fn invalidate_win_print_screen_cache() {
+    UI_CACHE.with(|c| {
+        c.borrow_mut().prtsc_at = None;
+    });
+}
+
+fn cached_native_fps() -> u32 {
+    UI_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        if g.fps_at.is_none_or(|t| t.elapsed() >= CACHE_TTL) {
+            g.fps_val = native_fps(capture::cursor_monitor());
+            g.fps_at = Some(std::time::Instant::now());
+        }
+        g.fps_val
+    })
+}
+
+fn cached_ext_config() -> capture::CaptureExtConfig {
+    UI_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        if g.ext_at.is_none_or(|t| t.elapsed() >= CACHE_TTL) {
+            g.ext_cfg = capture::load_ext_config();
+            g.ext_at = Some(std::time::Instant::now());
+        }
+        g.ext_cfg
+    })
+}
+
+fn set_cached_ext_config(cfg: capture::CaptureExtConfig) {
+    UI_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.ext_cfg = cfg.sanitize();
+        g.ext_at = Some(std::time::Instant::now());
+    });
+}
+
+fn cached_recent_captures(dir: &str) -> Vec<capture::RecentCapture> {
+    UI_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        let stale = g.recent_at.is_none_or(|t| t.elapsed() >= CACHE_TTL) || g.recent_dir != dir;
+        if stale {
+            g.recent = capture::list_recent_captures(dir, 5);
+            g.recent_dir = dir.to_string();
+            g.recent_at = Some(std::time::Instant::now());
+        }
+        g.recent.clone()
+    })
+}
+
+fn invalidate_recent_captures() {
+    UI_CACHE.with(|c| {
+        c.borrow_mut().recent_at = None;
+    });
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn disable_win_print_screen() -> bool {
@@ -26,30 +178,37 @@ fn switch_tile_inline(ui: &mut Ui, key: &str, r: Rect, label: &str, val: &mut bo
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    let rec = app.is_recording();
-    let rec_secs = {
-        let mut g = REC_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if rec {
-            Some(g.get_or_insert_with(std::time::Instant::now).elapsed().as_secs())
-        } else {
-            *g = None;
-            None
+    if let Some(notice) = capture::take_capture_notice() {
+        if app.is_recording() {
+            app.hud_stop();
         }
-    };
+        app.toast.info(&notice);
+        invalidate_recent_captures();
+        ui.s.needs_redraw = true;
+    }
+
+    let rec = app.is_recording();
+    if !rec && capture::is_paused() {
+        capture::set_paused(false);
+    }
+    let paused = rec && capture::is_paused();
+    let rec_secs = REC_TIMER.lock().unwrap_or_else(|e| e.into_inner()).tick(rec, paused);
 
     // ---------- Cabeçalho ----------
     let btn_w = |lbl: &str, min_w: f32| (crate::ui::gfx::measure(lbl, 13.5, Weight::Semibold, None).0 + 26.0).max(min_w);
     let shot_w = btn_w("Tirar foto", 98.0);
     let def_w = 96.0;
     let right_edge = a.right() - 28.0;
-    let (rec_area_w, stop_lbl) = if let Some(secs) = rec_secs {
+    let pause_lbl = if paused { "Retomar" } else { "Pausar" };
+    let pause_w = btn_w(pause_lbl, 86.0);
+    let (rec_area_w, stop_w, stop_lbl) = if let Some(secs) = rec_secs {
         let lbl = format!("■ {} ({:02}:{:02})", crate::i18n::tr("Parar"), secs / 60, secs % 60);
         let sw = (crate::ui::gfx::measure_raw(&lbl, 13.5, Weight::Semibold) + 28.0).max(150.0);
-        (sw, Some(lbl))
+        (pause_w + 8.0 + sw, sw, Some(lbl))
     } else {
         let w_win = btn_w("Gravar Janela", 128.0);
         let w_full = btn_w("Gravar Tela", 112.0);
-        (w_win + 8.0 + w_full, None)
+        (w_win + 8.0 + w_full, 0.0, None)
     };
     let head_room = def_w + 8.0 + shot_w + 8.0 + rec_area_w + 36.0;
     header_room(ui, a, "Captura", "Tudo fica no seu PC. Nada é enviado.", head_room);
@@ -58,10 +217,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let title_w = crate::ui::gfx::measure("Captura", 24.0, Weight::Semibold, None).0;
     let left_buttons_x = right_edge - (def_w + 8.0 + shot_w + 8.0 + rec_area_w);
     if let Some(secs) = rec_secs {
-        let btxt = format!("REC {:02}:{:02}", secs / 60, secs % 60);
+        let (btxt, bcol) = if paused {
+            (format!("PAUSA {:02}:{:02}", secs / 60, secs % 60), WARN)
+        } else {
+            (format!("REC {:02}:{:02}", secs / 60, secs % 60), REC)
+        };
         let bw = (crate::ui::gfx::measure_raw(&btxt, 11.5, Weight::Semibold) + 28.0).max(38.0);
         if a.x + 28.0 + title_w + 12.0 + bw <= left_buttons_x - 8.0 {
-            ui.badge_dot_raw(a.x + 28.0 + title_w + 12.0, 28.0, 22.0, &btxt, REC);
+            ui.badge_dot_raw(a.x + 28.0 + title_w + 12.0, 28.0, 22.0, &btxt, bcol);
         }
     } else if app.cfg.replay_on {
         let bw = (crate::ui::gfx::measure("Replay pronto", 11.5, Weight::Semibold, None).0 + 28.0).max(38.0);
@@ -73,9 +236,16 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     // Ações do cabeçalho alinhadas à direita (no máximo 1 `button_prism`).
     let mut rx = right_edge;
     if let Some(lbl) = &stop_lbl {
-        rx -= rec_area_w;
-        if ui.button_tone("rec", rect(rx, 30.0, rec_area_w, 36.0), lbl, REC, true) {
+        rx -= stop_w;
+        if ui.button_tone("rec", rect(rx, 30.0, stop_w, 36.0), lbl, REC, true) {
             app.post_action(ACT_RECORD);
+            invalidate_recent_captures();
+        }
+        rx -= 8.0 + pause_w;
+        if ui.button_tone("rec-pause", rect(rx, 30.0, pause_w, 36.0), pause_lbl, WARN, true) {
+            let now_paused = capture::toggle_pause();
+            app.toast.info(if now_paused { "Gravação pausada" } else { "Gravação retomada" });
+            ui.s.needs_redraw = true;
         }
     } else {
         let w_full = btn_w("Gravar Tela", 112.0);
@@ -94,17 +264,28 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         app.post_action(ACT_SHOT);
     }
     rx -= 8.0 + def_w;
-    defaults_button(ui, app, rx, crate::config::Defaults::Capture, "Volta atalhos, pasta, formatos, som e replay ao padrão.");
+    if ui.button("defaults-btn", rect(rx, 30.0, 96.0, 36.0), "Padrão", false) {
+        ui.ask("defaults", "Voltar ao padrão?", "Volta atalhos, pasta, formatos, som e replay ao padrão.");
+    }
+    if ui.answered("defaults") {
+        app.reset_defaults(crate::config::Defaults::Capture);
+        let def_ext = capture::CaptureExtConfig::default();
+        let _ = capture::save_ext_config(&def_ext);
+        set_cached_ext_config(def_ext);
+        invalidate_recent_captures();
+        ui.s.needs_redraw = true;
+    }
 
     // ---------- Métricas do corpo em duas colunas ----------
-    let mon = capture::cursor_monitor();
-    let fps = native_fps(mon);
+    let fps = cached_native_fps();
+    let mut ext_cfg = cached_ext_config();
+    let recent = cached_recent_captures(&app.cfg.cap_dir);
     let x = a.x + 28.0;
     let full_w = a.w - 56.0;
     let top = 86.0;
     let view_h = (a.h - top - 18.0).max(200.0);
 
-    let win_prtsc = win_print_screen_on() || (cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--test-prtsc"));
+    let win_prtsc = cached_win_print_screen_on() || (cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--test-prtsc"));
     let sound_note = if app.cfg.cap_sys_audio {
         "Som do sistema ligado: grava todos os sons do PC."
     } else {
@@ -125,6 +306,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let rep_stack = half_iw < 248.0;
     let rep_h = 46.0 + rep_desc_h + 12.0 + if rep_stack { 82.0 } else { 40.0 } + 16.0;
 
+    let auto_copy_lbl = "Copiar foto automaticamente ao salvar no editor";
+    let auto_copy_h = crate::ui::gfx::measure(auto_copy_lbl, 13.5, Weight::Regular, Some((half_iw - 44.0).max(96.0))).1.ceil().max(26.0) + 6.0;
     let prtsc_title = "Print Screen pelo Windows";
     let prtsc_body = "O Windows está tomando a tecla Print Screen.";
     let foto_extra_h = if win_prtsc {
@@ -132,14 +315,17 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     } else {
         crate::ui::gfx::measure("Área, tela inteira, monitor do mouse ou janela em foco ficam salvos direto na pasta ao lado.", 12.0, Weight::Regular, Some(half_iw)).1.ceil()
     };
-    let foto_h = 46.0 + 66.0 + 10.0 + foto_extra_h + 16.0;
+    let foto_h = 46.0 + 66.0 + 66.0 + auto_copy_h + 10.0 + foto_extra_h + 16.0;
     let bot_h = rep_h.max(foto_h).max(198.0);
 
     let left_total_h = video_h + GAP + bot_h;
     let dir_card_h = 102.0;
     let hk_card_h = 44.0 + 22.0 + 4.0 * 38.0 + 12.0 + 22.0 + 3.0 * 38.0 + 14.0;
     let right_total_h = dir_card_h + GAP + hk_card_h;
-    let content_h = left_total_h.max(right_total_h);
+    let main_h = left_total_h.max(right_total_h);
+    let recent_rows_h = if recent.is_empty() { 40.0 } else { recent.len() as f32 * 44.0 };
+    let recent_card_h = 50.0 + recent_rows_h + 12.0;
+    let content_h = main_h + GAP + recent_card_h;
 
     let needs_scroll = content_h > view_h;
     let w = if needs_scroll { full_w - crate::ui::BAR_W - 2.0 } else { full_w };
@@ -150,6 +336,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.begin_scroll("cap-scroll", view, content_h);
 
     let mut changed = false;
+    let mut ext_changed = false;
     let mut hk_changed = false;
     let mut replay_toggled = false;
     let mut save_replay_now = false;
@@ -190,11 +377,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
     if let Some(secs) = rec_secs {
-        let rec_txt = format!("REC {:02}:{:02}", secs / 60, secs % 60);
+        let (rec_txt, rec_col) = if paused {
+            (format!("PAUSA {:02}:{:02}", secs / 60, secs % 60), WARN)
+        } else {
+            (format!("REC {:02}:{:02}", secs / 60, secs % 60), REC)
+        };
         let rw_b = (crate::ui::gfx::measure_raw(&rec_txt, 11.5, Weight::Semibold) + 28.0).max(38.0);
         if bx - rw_b > ix + 150.0 {
             bx -= rw_b;
-            ui.badge_dot_raw(bx, c1.y + 13.0, 22.0, &rec_txt, REC);
+            ui.badge_dot_raw(bx, c1.y + 13.0, 22.0, &rec_txt, rec_col);
             bx -= 6.0;
         }
     } else if app.cfg.replay_on {
@@ -207,7 +398,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     ui.title(rect(ix, c1.y + 12.0, (bx - ix - 8.0).max(100.0), 22.0), "Vídeo e gravação");
     let sub_vid = if let Some(secs) = rec_secs {
-        format!("{} {:02}:{:02}", crate::i18n::tr("Gravando agora há"), secs / 60, secs % 60)
+        if paused {
+            format!("{} {:02}:{:02}", crate::i18n::tr("Gravação pausada em"), secs / 60, secs % 60)
+        } else {
+            format!("{} {:02}:{:02}", crate::i18n::tr("Gravando agora há"), secs / 60, secs % 60)
+        }
     } else {
         crate::i18n::tr("Codificação direta pela placa de vídeo, sem perder nitidez").into_owned()
     };
@@ -315,25 +510,40 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.card(foto_c);
     let fx = foto_c.x + 16.0;
     let fw2 = foto_c.w - 32.0;
-    let (shot_b, shot_col) = if app.cfg.shot_hdr { ("PNG + JPEG XR", VIOLET) } else { ("PNG SDR", MUTED) };
-    let shot_bw = (crate::ui::gfx::measure_raw(shot_b, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    let base_fmt = match ext_cfg.image_format {
+        capture::IMG_FMT_JPEG => "JPEG 92%",
+        capture::IMG_FMT_WEBP => "WebP",
+        _ => "PNG",
+    };
+    let shot_b = if app.cfg.shot_hdr { format!("{base_fmt} + JXR") } else { base_fmt.to_string() };
+    let shot_col = if app.cfg.shot_hdr { VIOLET } else if ext_cfg.image_format != capture::IMG_FMT_PNG { ACCENT } else { MUTED };
+    let shot_bw = (crate::ui::gfx::measure_raw(&shot_b, 11.5, Weight::Semibold) + 18.0).max(28.0);
     if fx + 70.0 + shot_bw <= foto_c.right() - 16.0 {
-        ui.badge_raw(foto_c.right() - 16.0 - shot_bw, foto_c.y + 13.0, 22.0, shot_b, shot_col);
+        ui.badge_raw(foto_c.right() - 16.0 - shot_bw, foto_c.y + 13.0, 22.0, &shot_b, shot_col);
     }
     ui.title(rect(fx, foto_c.y + 13.0, (fw2 - shot_bw - 8.0).max(60.0), 22.0), "Fotos");
-    ui.label(rect(fx, foto_c.y + 46.0, fw2, 18.0), "Formato ao tirar foto com HDR ligado", TEXT2);
-    let fmt_r = rect(fx, foto_c.y + 66.0, fw2, 36.0);
-    let fy_extra = fmt_r.bottom() + 12.0;
+    ui.label(rect(fx, foto_c.y + 46.0, fw2, 18.0), "Formato das fotos", TEXT2);
+    let img_fmt_r = rect(fx, foto_c.y + 66.0, fw2, 36.0);
+    ui.label(rect(fx, foto_c.y + 112.0, fw2, 18.0), "Formato ao tirar foto com HDR ligado", TEXT2);
+    let fmt_r = rect(fx, foto_c.y + 132.0, fw2, 36.0);
+    let auto_copy_r = rect(fx, fmt_r.bottom() + 8.0, fw2, auto_copy_h);
+    if ui.switch_wrap("ext-auto-copy", auto_copy_r, auto_copy_lbl, &mut ext_cfg.auto_copy_shots) {
+        ext_changed = true;
+    }
+    let fy_extra = auto_copy_r.bottom() + 8.0;
     if win_prtsc {
         let bh = Ui::banner_h(fw2, prtsc_title, prtsc_body);
         ui.banner(rect(fx, fy_extra, fw2, bh), prtsc_title, prtsc_body, WARN);
         if ui.button_tone("c-win-prtsc", rect(fx, fy_extra + bh + 8.0, fw2, 32.0), "Liberar Print Screen", WARN, true) {
-            if disable_win_print_screen() {
+            let ok = disable_win_print_screen();
+            invalidate_win_print_screen_cache();
+            if ok {
                 app.toast.info("Print Screen liberado do Windows");
                 app.register_hotkeys();
             } else {
                 app.toast.info("Não consegui mudar a opção do Windows");
             }
+            ui.s.needs_redraw = true;
         }
     } else {
         ui.c.text_wrap(
@@ -425,8 +635,99 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
 
+    // ---------- Cartão Capturas recentes (largura total abaixo das duas colunas) ----------
+    let recent_c = rect(x, top + main_h + GAP, w, recent_card_h);
+    ui.card(recent_c);
+    let rcx = recent_c.x + 16.0;
+    let rcw = recent_c.w - 32.0;
+    let ref_w = btn_w("Atualizar", 84.0);
+    if ui.button("cap-recent-refresh", rect(recent_c.right() - 16.0 - ref_w, recent_c.y + 10.0, ref_w, 28.0), "Atualizar", false) {
+        invalidate_recent_captures();
+        ui.s.needs_redraw = true;
+    }
+    let rec_title_w = crate::ui::gfx::measure("Capturas recentes", 15.0, Weight::Semibold, None).0;
+    ui.title(rect(rcx, recent_c.y + 13.0, rec_title_w + 8.0, 22.0), "Capturas recentes");
+    let count_lbl = if recent.is_empty() {
+        crate::i18n::tr("Vazio").into_owned()
+    } else if recent.len() == 1 {
+        format!("1 {}", crate::i18n::tr("arquivo"))
+    } else {
+        format!("{} {}", recent.len(), crate::i18n::tr("arquivos"))
+    };
+    let count_bw = (crate::ui::gfx::measure_raw(&count_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    if rcx + rec_title_w + 12.0 + count_bw <= recent_c.right() - 16.0 - ref_w - 8.0 {
+        ui.badge_raw(rcx + rec_title_w + 12.0, recent_c.y + 13.0, 22.0, &count_lbl, if recent.is_empty() { MUTED } else { ACCENT });
+    }
+
+    let mut ry = recent_c.y + 50.0;
+    if recent.is_empty() {
+        ui.c.text_fit(rect(rcx, ry, rcw, 34.0), "Nenhuma captura encontrada nesta pasta ainda.", 12.5, MUTED, Align::Left, Weight::Regular);
+    } else {
+        let cp_w = btn_w("Copiar", 68.0);
+        let op_w = btn_w("Abrir na pasta", 110.0);
+        let rm_w = btn_w("Excluir", 68.0);
+        let acts_w = cp_w + 6.0 + op_w + 6.0 + rm_w;
+        let size_w = 76.0;
+        for (i, item) in recent.iter().enumerate() {
+            let row_r = rect(rcx, ry, rcw, 38.0);
+            if ui.is_hover(row_r) {
+                ui.c.round(row_r, 8.0, CARD2.alpha(0.6));
+            }
+            let (klbl, kcol) = match item.kind {
+                capture::CaptureKind::Photo => ("Foto", ACCENT),
+                capture::CaptureKind::Video => ("Vídeo", VIOLET),
+                capture::CaptureKind::Replay => ("Replay", OK),
+            };
+            let kb_w = ui.badge(row_r.x + 6.0, row_r.y + 8.0, 22.0, klbl, kcol);
+            let name_x = row_r.x + 6.0 + kb_w.max(54.0) + 10.0;
+            let acts_left = row_r.right() - 4.0 - acts_w;
+            let size_x = (acts_left - 10.0 - size_w).max(name_x + 60.0);
+            let name_w = (size_x - 8.0 - name_x).max(60.0);
+            let name_r = rect(name_x, row_r.y, name_w, row_r.h);
+            ui.c.text_fit_raw(name_r, &item.name, 13.0, TEXT, Align::Left, Weight::Regular);
+            ui.tip(name_r, &item.path);
+            let sz_txt = format_file_size(item.size);
+            ui.c.text_fit_raw(rect(size_x, row_r.y, size_w, row_r.h), &sz_txt, 12.0, MUTED, Align::Right, Weight::Regular);
+
+            let mut ax = row_r.right() - 4.0;
+            ax -= rm_w;
+            if ui.button_tone(&format!("rc-rm-{i}"), rect(ax, row_r.y + 5.0, rm_w, 28.0), "Excluir", REC, true) {
+                if std::fs::remove_file(&item.path).is_ok() {
+                    app.toast.info("Captura excluída");
+                    invalidate_recent_captures();
+                } else {
+                    app.toast.info("Não consegui excluir o arquivo");
+                }
+                ui.s.needs_redraw = true;
+            }
+            ax -= 6.0 + op_w;
+            if ui.button(&format!("rc-op-{i}"), rect(ax, row_r.y + 5.0, op_w, 28.0), "Abrir na pasta", false) {
+                crate::sys::procs::reveal(&item.path);
+            }
+            ax -= 6.0 + cp_w;
+            if ui.button(&format!("rc-cp-{i}"), rect(ax, row_r.y + 5.0, cp_w, 28.0), "Copiar", false) {
+                if capture::copy_file_to_clipboard(app.hub, &item.path) {
+                    app.toast.info("Captura copiada");
+                } else {
+                    app.toast.info("Não consegui copiar");
+                }
+            }
+            if i + 1 < recent.len() {
+                ui.c.line(row_r.x, ry + 41.0, row_r.right(), ry + 41.0, LINE.alpha(0.55), 1.0);
+            }
+            ry += 44.0;
+        }
+    }
+
     // Listas por último, para abrirem por cima do resto.
     let opt = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    {
+        let mut s = (ext_cfg.image_format as usize).min(2);
+        if ui.select("ext-img-fmt", img_fmt_r, &opt(&["PNG (sem perdas)", "JPEG (92%)", "WebP"]), &mut s) {
+            ext_cfg.image_format = s as u8;
+            ext_changed = true;
+        }
+    }
     {
         let c = &mut app.cfg;
         let mut s = c.shot_hdr as usize;
@@ -469,6 +770,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     if changed || hk_changed {
         app.cfg.save();
     }
+    if ext_changed {
+        let _ = capture::save_ext_config(&ext_cfg);
+        set_cached_ext_config(ext_cfg);
+        ui.s.needs_redraw = true;
+    }
     if hk_changed {
         app.register_hotkeys();
     }
@@ -477,5 +783,32 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if save_replay_now {
         app.save_replay();
+        invalidate_recent_captures();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_file_size_scales_cleanly() {
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2 KB");
+        assert_eq!(format_file_size(3 * 1024 * 1024 / 2), "1.5 MB");
+        assert_eq!(format_file_size(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn rec_timer_freezes_when_paused_and_resets_on_stop() {
+        let mut t = RecTimer::default();
+        assert_eq!(t.tick(false, false), None);
+        assert!(t.tick(true, false).is_some());
+        t.accum = std::time::Duration::from_secs(12);
+        let p = t.tick(true, true);
+        assert!(p.is_some_and(|s| s >= 12));
+        assert!(t.running_since.is_none());
+        assert_eq!(t.tick(false, false), None);
+        assert_eq!(t.accum, std::time::Duration::ZERO);
     }
 }

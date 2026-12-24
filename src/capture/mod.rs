@@ -229,19 +229,23 @@ pub struct Frame {
     pub half: Option<Vec<u16>>,
 }
 
-fn half_table() -> Vec<f32> {
-    (0..=65535u32)
-        .map(|v| {
-            let s = if v & 0x8000 != 0 { -1.0f32 } else { 1.0 };
-            let e = ((v >> 10) & 31) as i32;
-            let m = (v & 1023) as f32;
-            s * match e {
+fn half_table() -> &'static [f32; 65536] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut v = vec![0.0f32; 65536].into_boxed_slice();
+        for (i, slot) in v.iter_mut().enumerate() {
+            let bits = i as u32;
+            let s = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+            let e = ((bits >> 10) & 31) as i32;
+            let m = (bits & 1023) as f32;
+            *slot = s * match e {
                 0 => m / 16777216.0,
                 31 => 0.0,
                 _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
-            }
-        })
-        .collect()
+            };
+        }
+        v.try_into().expect("65536 f32 entries")
+    })
 }
 
 /// Teste: luminância (nits) do quadro HDR: maior, média e o percentil 99.
@@ -280,7 +284,6 @@ fn tonemap(half: &[u16], w: usize, h: usize, white_nits: f32) -> Vec<u8> {
     let rows = (h / threads).max(1);
     std::thread::scope(|s| {
         for (src, dst) in half.chunks(rows * w * 4).zip(out.chunks_mut(rows * w * 4)) {
-            let table = &table;
             s.spawn(move || {
                 for (p, q) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
                     let r = table[p[0] as usize].max(0.0) * scale;
@@ -519,35 +522,200 @@ pub fn new_path(dir: &str, ext: &str) -> String {
     format!("{dir}\\Prisma_{}.{ext}", stamp())
 }
 
+pub const IMG_FMT_PNG: u8 = 0;
+pub const IMG_FMT_JPEG: u8 = 1;
+pub const IMG_FMT_WEBP: u8 = 2;
+
+/// Preferências estendidas de captura salvas em `<data_dir>\capture_ext.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CaptureExtConfig {
+    /// 0 = PNG (sem perdas), 1 = JPEG (92%), 2 = WebP (cai para PNG se o encoder não existir).
+    pub image_format: u8,
+    /// Copia fotos diretas automaticamente para a área de transferência ao salvar.
+    pub auto_copy_shots: bool,
+}
+
+impl CaptureExtConfig {
+    pub fn sanitize(mut self) -> Self {
+        if self.image_format > IMG_FMT_WEBP {
+            self.image_format = IMG_FMT_PNG;
+        }
+        self
+    }
+}
+
+fn capture_ext_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("capture_ext.json")
+}
+
+/// Lê `CaptureExtConfig` de JSON tolerando UTF-8 BOM e saneando campos fora da faixa.
+pub fn parse_ext_config(raw: &str) -> CaptureExtConfig {
+    let clean = raw.trim_start_matches('\u{feff}').trim();
+    if clean.is_empty() {
+        return CaptureExtConfig::default();
+    }
+    serde_json::from_str::<CaptureExtConfig>(clean).unwrap_or_default().sanitize()
+}
+
+pub fn load_ext_config() -> CaptureExtConfig {
+    match std::fs::read_to_string(capture_ext_path()) {
+        Ok(raw) => parse_ext_config(&raw),
+        Err(_) => CaptureExtConfig::default(),
+    }
+}
+
+pub fn save_ext_config(cfg: &CaptureExtConfig) -> std::io::Result<()> {
+    let path = capture_ext_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let clean = cfg.sanitize();
+    let json = serde_json::to_string_pretty(&clean).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::write_safe(&path, json.as_bytes())
+}
+
+pub fn image_format_ext(fmt: u8) -> &'static str {
+    match fmt {
+        IMG_FMT_JPEG => "jpg",
+        IMG_FMT_WEBP => "webp",
+        _ => "png",
+    }
+}
+
+fn fallback_png_path(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("webp")) {
+        p.with_extension("png").to_string_lossy().into_owned()
+    } else {
+        format!("{path}.png")
+    }
+}
+
 /// Salva BGRA como PNG pelo WIC, que já vem no Windows.
 pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> Result<()> {
-    encode(path, &GUID_ContainerFormatPng, w, h, GUID_WICPixelFormat32bppBGRA, bgra, w * 4)
+    encode_wic(path, &GUID_ContainerFormatPng, None, w, h, GUID_WICPixelFormat32bppBGRA, bgra, w * 4)
+}
+
+/// Codifica BGRA no formato escolhido (`0 = PNG`, `1 = JPEG 92%`, `2 = WebP` com fallback para PNG).
+/// Devolve o caminho final realmente gravado (pode terminar em `.png` se WebP não estiver disponível).
+pub fn encode_image_format(path: &str, format: u8, w: u32, h: u32, bgra: &[u8]) -> Result<String> {
+    match format {
+        IMG_FMT_JPEG => {
+            encode_wic(path, &GUID_ContainerFormatJpeg, Some(0.92), w, h, GUID_WICPixelFormat32bppBGRA, bgra, w * 4)?;
+            Ok(path.to_string())
+        }
+        IMG_FMT_WEBP => {
+            if encode_wic(path, &GUID_ContainerFormatWebp, None, w, h, GUID_WICPixelFormat32bppBGRA, bgra, w * 4).is_ok() {
+                Ok(path.to_string())
+            } else {
+                let _ = std::fs::remove_file(path);
+                let fb = fallback_png_path(path);
+                save_png(&fb, w, h, bgra)?;
+                Ok(fb)
+            }
+        }
+        _ => {
+            save_png(path, w, h, bgra)?;
+            Ok(path.to_string())
+        }
+    }
+}
+
+/// Salva uma imagem BGRA na pasta `dir` usando o formato configurado em `capture_ext.json`.
+pub fn save_capture_image(dir: &str, prefix: &str, w: u32, h: u32, bgra: &[u8]) -> Result<String> {
+    let cfg = load_ext_config();
+    let _ = std::fs::create_dir_all(dir);
+    let ext = image_format_ext(cfg.image_format);
+    let path = format!("{}\\{prefix}_{}.{ext}", dir.trim_end_matches(['\\', '/']), stamp());
+    encode_image_format(&path, cfg.image_format, w, h, bgra)
 }
 
 /// Salva o quadro HDR original em JPEG XR.
 pub fn save_jxr(path: &str, w: u32, h: u32, half: &[u16]) -> Result<()> {
     let bytes = unsafe { std::slice::from_raw_parts(half.as_ptr() as *const u8, half.len() * 2) };
-    encode(path, &GUID_ContainerFormatWmp, w, h, GUID_WICPixelFormat64bppRGBAHalf, bytes, w * 8)
+    encode_wic(path, &GUID_ContainerFormatWmp, None, w, h, GUID_WICPixelFormat64bppRGBAHalf, bytes, w * 8)
 }
 
-fn encode(path: &str, container: &GUID, w: u32, h: u32, fmt: GUID, data: &[u8], stride: u32) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn encode_wic(
+    path: &str,
+    container: &GUID,
+    jpeg_quality: Option<f32>,
+    w: u32,
+    h: u32,
+    fmt: GUID,
+    data: &[u8],
+    stride: u32,
+) -> Result<()> {
+    use windows::Win32::System::Com::StructuredStorage::{IPropertyBag2, PROPBAG2};
+    use windows::Win32::System::Variant::VARIANT;
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        // Cria o codificador antes de abrir o arquivo para nunca deixar arquivo vazio se o codec não existir.
+        let enc = wic.CreateEncoder(container, std::ptr::null())?;
         let stream = wic.CreateStream()?;
         stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
-        let enc = wic.CreateEncoder(container, std::ptr::null())?;
         enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
         let mut frame = None;
-        enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.unwrap();
-        frame.Initialize(None)?;
+        let mut bag: Option<IPropertyBag2> = None;
+        if jpeg_quality.is_some() {
+            enc.CreateNewFrame(&mut frame, &mut bag)?;
+        } else {
+            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        }
+        let frame = frame.ok_or_else(|| Error::from(E_FAIL))?;
+        if let (Some(q), Some(b)) = (jpeg_quality, bag.as_ref()) {
+            let mut prop_name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+            let mut prop = PROPBAG2 {
+                pstrName: PWSTR(prop_name.as_mut_ptr()),
+                ..Default::default()
+            };
+            let mut val = VARIANT::from(q);
+            let _ = b.Write(1, &mut prop, &mut val);
+        }
+        frame.Initialize(bag.as_ref())?;
         frame.SetSize(w, h)?;
         let mut f = fmt;
         frame.SetPixelFormat(&mut f)?;
-        frame.WritePixels(h, stride, data)?;
+        if f == fmt || (fmt == GUID_WICPixelFormat32bppBGRA && f == GUID_WICPixelFormat32bppBGR) {
+            frame.WritePixels(h, stride, data)?;
+        } else if fmt == GUID_WICPixelFormat32bppBGRA && f == GUID_WICPixelFormat24bppBGR {
+            let row_bytes = (w as usize).checked_mul(4).ok_or_else(|| Error::from(E_INVALIDARG))?;
+            let mut bgr = Vec::with_capacity(w as usize * h as usize * 3);
+            for row in 0..h as usize {
+                let row_start = row.checked_mul(stride as usize).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                let row_end = row_start.checked_add(row_bytes).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                let row_slice = data.get(row_start..row_end).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                for px in row_slice.chunks_exact(4) {
+                    bgr.push(px[0]);
+                    bgr.push(px[1]);
+                    bgr.push(px[2]);
+                }
+            }
+            frame.WritePixels(h, w * 3, &bgr)?;
+        } else {
+            let src = wic.CreateBitmapFromMemory(w, h, &fmt, stride, data)?;
+            let conv = wic.CreateFormatConverter()?;
+            conv.Initialize(&src, &f, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            frame.WriteSource(&conv, std::ptr::null())?;
+        }
         frame.Commit()?;
         enc.Commit()
     }
+}
+
+unsafe fn open_clipboard_retry(owner: Option<HWND>) -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..3 {
+        if OpenClipboard(owner).is_ok() {
+            return true;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    false
 }
 
 /// Copia BGRA para a área de transferência como DIB de 32 bits.
@@ -555,12 +723,17 @@ pub fn copy_to_clipboard(owner: HWND, w: u32, h: u32, bgra: &[u8]) -> bool {
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Memory::*;
     const CF_DIB: u32 = 8;
+    let Some(expected) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else { return false };
+    if expected == 0 || bgra.len() < expected {
+        return false;
+    }
     unsafe {
         let head = std::mem::size_of::<BITMAPINFOHEADER>();
-        let size = head + bgra.len();
+        let Some(size) = head.checked_add(expected) else { return false };
         let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, size) else { return false };
         let p = GlobalLock(mem) as *mut u8;
         if p.is_null() {
+            let _ = GlobalFree(Some(mem));
             return false;
         }
         let bi = BITMAPINFOHEADER {
@@ -579,11 +752,15 @@ pub fn copy_to_clipboard(owner: HWND, w: u32, h: u32, bgra: &[u8]) -> bool {
             std::ptr::copy_nonoverlapping(s, p.add(head + y * row), row);
         }
         let _ = GlobalUnlock(mem);
-        if OpenClipboard(Some(owner)).is_err() {
+        if !open_clipboard_retry(Some(owner)) {
+            let _ = GlobalFree(Some(mem));
             return false;
         }
         let _ = EmptyClipboard();
         let ok = SetClipboardData(CF_DIB, Some(HANDLE(mem.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(mem));
+        }
         let _ = CloseClipboard();
         ok
     }
@@ -599,15 +776,71 @@ pub fn copy_text(owner: HWND, text: &str) -> bool {
         let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else { return false };
         let p = GlobalLock(mem) as *mut u16;
         if p.is_null() {
+            let _ = GlobalFree(Some(mem));
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
         let _ = GlobalUnlock(mem);
-        if OpenClipboard(Some(owner)).is_err() {
+        if !open_clipboard_retry(Some(owner)) {
+            let _ = GlobalFree(Some(mem));
             return false;
         }
         let _ = EmptyClipboard();
         let ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(mem));
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Monta o bloco `DROPFILES` (UTF-16, terminado por duplo nulo) para copiar arquivo via `CF_HDROP`.
+fn build_hdrop_bytes(path: &str) -> Vec<u8> {
+    let wide: Vec<u16> = path.encode_utf16().collect();
+    let mut out = Vec::with_capacity(20 + (wide.len() + 2) * 2);
+    out.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+    out.extend_from_slice(&[0u8; 12]); // pt (8) + fNC (4)
+    out.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE
+    for u in wide {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&[0u8; 4]); // duplo terminador UTF-16
+    out
+}
+
+/// Copia uma captura para a área de transferência: fotos vão como imagem DIB (para colar direto),
+/// vídeos/outros vão como arquivo (`CF_HDROP`).
+pub fn copy_file_to_clipboard(owner: HWND, path: &str) -> bool {
+    if matches!(classify_capture_file(path), Some(CaptureKind::Photo)) {
+        if let Some((w, h, px)) = load_image(path) {
+            if copy_to_clipboard(owner, w, h, &px) {
+                return true;
+            }
+        }
+    }
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    const CF_HDROP: u32 = 15;
+    let bytes = build_hdrop_bytes(path);
+    unsafe {
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
+        let p = GlobalLock(mem) as *mut u8;
+        if p.is_null() {
+            let _ = GlobalFree(Some(mem));
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(mem);
+        if !open_clipboard_retry(Some(owner)) {
+            let _ = GlobalFree(Some(mem));
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_HDROP, Some(HANDLE(mem.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(mem));
+        }
         let _ = CloseClipboard();
         ok
     }
@@ -619,19 +852,24 @@ pub fn clipboard_text(owner: HWND) -> Option<String> {
     use windows::Win32::System::Memory::*;
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
-        OpenClipboard(Some(owner)).ok()?;
+        if !open_clipboard_retry(Some(owner)) {
+            return None;
+        }
         let out = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
-            let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            let mem = HGLOBAL(h.0);
+            let max_u16 = (GlobalSize(mem) / std::mem::size_of::<u16>()).min(4096);
+            if max_u16 == 0 {
+                return None;
+            }
+            let p = GlobalLock(mem) as *const u16;
             if p.is_null() {
                 return None;
             }
-            let mut n = 0;
-            while *p.add(n) != 0 && n < 4096 {
-                n += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-            let _ = GlobalUnlock(HGLOBAL(h.0));
+            let slice = std::slice::from_raw_parts(p, max_u16);
+            let n = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+            let s = String::from_utf16_lossy(&slice[..n]);
+            let _ = GlobalUnlock(mem);
             Some(s.split(['\r', '\n']).next().unwrap_or("").to_string())
         })();
         let _ = CloseClipboard();
@@ -809,6 +1047,9 @@ fn choose_with(owner: HWND, spec: windows::core::PCWSTR) -> Option<String> {
 }
 
 static SHARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CAPTURE_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static REPLAY_PATHS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn sharing() -> bool {
     SHARING.load(std::sync::atomic::Ordering::Relaxed)
@@ -817,6 +1058,130 @@ pub fn sharing() -> bool {
 /// Atualiza se há compartilhamento de tela ativo e devolve `true` quando mudou.
 pub fn set_sharing(on: bool) -> bool {
     SHARING.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
+/// Pausa ou retoma a gravação de vídeo ativa.
+pub fn set_paused(paused: bool) {
+    PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Alterna o estado de pausa da gravação e devolve o novo estado (`true` = pausada).
+pub fn toggle_pause() -> bool {
+    !PAUSED.fetch_xor(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Indica se a gravação ativa está pausada.
+pub fn is_paused() -> bool {
+    PAUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_capture_notice(msg: impl Into<String>) {
+    *CAPTURE_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.into());
+}
+
+/// Consome o último aviso assíncrono do motor de captura (ex.: parada por falta de espaço em disco).
+pub fn take_capture_notice() -> Option<String> {
+    CAPTURE_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+pub(crate) fn note_replay_saved(path: &str) {
+    let mut g = REPLAY_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = path.to_ascii_lowercase();
+    if !g.iter().any(|p| p == &key) {
+        if g.len() >= 32 {
+            g.remove(0);
+        }
+        g.push(key);
+    }
+}
+
+fn is_saved_replay_path(path: &str) -> bool {
+    let key = path.to_ascii_lowercase();
+    REPLAY_PATHS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == &key)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureKind {
+    Photo,
+    Video,
+    Replay,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentCapture {
+    pub path: String,
+    pub name: String,
+    pub kind: CaptureKind,
+    pub size: u64,
+    pub modified: u64,
+}
+
+/// Classifica um nome/caminho de arquivo de captura (`.png`, `.jpg`, `.jpeg`, `.webp`, `.mp4`).
+pub fn classify_capture_file(path_or_name: &str) -> Option<CaptureKind> {
+    let p = std::path::Path::new(path_or_name);
+    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" => Some(CaptureKind::Photo),
+        "mp4" => {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if stem.contains("replay") || is_saved_replay_path(path_or_name) {
+                Some(CaptureKind::Replay)
+            } else {
+                Some(CaptureKind::Video)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Lista até `max` capturas mais recentes nas pastas informadas, ordenadas da mais nova para a mais antiga.
+pub fn list_recent_captures_in_dirs(dirs: &[&std::path::Path], max: usize) -> Vec<RecentCapture> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut items = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let full = path.to_string_lossy().into_owned();
+            let Some(kind) = classify_capture_file(&full) else { continue };
+            let key = full.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            items.push(RecentCapture { path: full, name, kind, size: meta.len(), modified });
+        }
+    }
+    items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
+    items.truncate(max);
+    items
+}
+
+/// Lista até `max` capturas mais recentes na pasta de saída configurada (e na subpasta do jogo ativo, se houver).
+pub fn list_recent_captures(dir: &str, max: usize) -> Vec<RecentCapture> {
+    let base = std::path::PathBuf::from(dir);
+    let photos = std::path::PathBuf::from(game_dir(dir, false));
+    let videos = std::path::PathBuf::from(game_dir(dir, true));
+    let mut dirs: Vec<&std::path::Path> = vec![base.as_path()];
+    if photos != base {
+        dirs.push(photos.as_path());
+    }
+    if videos != base && videos != photos {
+        dirs.push(videos.as_path());
+    }
+    list_recent_captures_in_dirs(&dirs, max)
 }
 
 /// Controla se uma janela nossa sai de capturas (`WDA_EXCLUDEFROMCAPTURE`) ou aparece (`WDA_NONE`).
@@ -907,5 +1272,68 @@ mod tests {
         assert!(!set_sharing(true));
         assert!(set_sharing(false));
         assert!(!sharing());
+    }
+
+    #[test]
+    fn half_table_exact_ieee754_values_and_cached_ptr() {
+        let t1 = half_table();
+        let t2 = half_table();
+        assert!(std::ptr::eq(t1, t2));
+        // +0.0 e -0.0
+        assert_eq!(t1[0x0000], 0.0);
+        assert_eq!(t1[0x8000], 0.0);
+        // 1.0 (0x3C00) e -2.0 (0xC000)
+        assert!((t1[0x3C00] - 1.0).abs() < 1e-6);
+        assert!((t1[0xC000] - (-2.0)).abs() < 1e-6);
+        // Subnormal mínimo (2^-24) e máximo subnormal (1023 * 2^-24)
+        let min_sub = 1.0f32 / 16_777_216.0;
+        assert!((t1[0x0001] - min_sub).abs() < 1e-12);
+        assert!((t1[0x03FF] - 1023.0 * min_sub).abs() < 1e-10);
+        // Infinitos e NaNs mapeiam para 0.0 finito (sem propagar NaN no tonemap)
+        for bits in [0x7C00usize, 0xFC00, 0x7E00, 0x7FFF, 0xFFFF] {
+            assert_eq!(t1[bits], 0.0);
+            assert!(t1[bits].is_finite());
+        }
+    }
+
+    #[test]
+    fn capture_ext_config_roundtrip_bom_and_sanitization() {
+        let cfg = CaptureExtConfig { image_format: IMG_FMT_JPEG, auto_copy_shots: true };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(parse_ext_config(&json), cfg);
+        // UTF-8 BOM + espaços
+        let with_bom = format!("\u{feff}  {{\"image_format\": 2, \"auto_copy_shots\": true}} ");
+        assert_eq!(parse_ext_config(&with_bom), CaptureExtConfig { image_format: IMG_FMT_WEBP, auto_copy_shots: true });
+        // Valor inválido fora da faixa cai para PNG (0)
+        assert_eq!(parse_ext_config("{\"image_format\": 99, \"auto_copy_shots\": true}"), CaptureExtConfig { image_format: IMG_FMT_PNG, auto_copy_shots: true });
+        // JSON corrompido ou vazio cai para default seguro
+        assert_eq!(parse_ext_config(""), CaptureExtConfig::default());
+        assert_eq!(parse_ext_config("{invalido"), CaptureExtConfig::default());
+        assert_eq!(fallback_png_path("C:\\Caps\\shot.webp"), "C:\\Caps\\shot.png");
+        assert_eq!(fallback_png_path("C:\\Caps\\shot.WEBP"), "C:\\Caps\\shot.png");
+    }
+
+    #[test]
+    fn recent_captures_filter_sort_and_limit() {
+        assert_eq!(classify_capture_file("Prisma_2026.png"), Some(CaptureKind::Photo));
+        assert_eq!(classify_capture_file("shot.JPG"), Some(CaptureKind::Photo));
+        assert_eq!(classify_capture_file("shot.webp"), Some(CaptureKind::Photo));
+        assert_eq!(classify_capture_file("Prisma_2026.mp4"), Some(CaptureKind::Video));
+        assert_eq!(classify_capture_file("Prisma_replay_01.mp4"), Some(CaptureKind::Replay));
+        assert_eq!(classify_capture_file("Prisma_2026.jxr"), None);
+        assert_eq!(classify_capture_file("notes.txt"), None);
+
+        let dir = std::env::temp_dir().join(format!("prisma_cap_recent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.png", "b.jpg", "c.webp", "d.mp4", "e_replay.mp4", "f.png", "ignore.txt", "hdr.jxr"] {
+            std::fs::write(dir.join(name), b"1234").unwrap();
+        }
+        let found = list_recent_captures_in_dirs(&[dir.as_path()], 5);
+        assert_eq!(found.len(), 5);
+        assert!(found.iter().all(|it| !it.name.ends_with(".txt") && !it.name.ends_with(".jxr")));
+        assert!(found.iter().any(|it| it.kind == CaptureKind::Replay));
+        assert_eq!(list_recent_captures_in_dirs(&[dir.as_path()], 0).len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

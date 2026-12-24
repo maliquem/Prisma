@@ -161,8 +161,33 @@ pub(crate) unsafe fn read(s: &Source, out: &mut Vec<f32>) -> bool {
     }
 }
 
+struct SampleSlot {
+    sample: IMFSample,
+    buf: IMFMediaBuffer,
+    cap: u32,
+}
+
+impl SampleSlot {
+    unsafe fn new(cap: u32) -> Result<Self> {
+        let buf = MFCreateMemoryBuffer(cap)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buf)?;
+        Ok(Self { sample, buf, cap })
+    }
+
+    unsafe fn ensure(&mut self, needed: u32) -> Result<()> {
+        if needed > self.cap {
+            *self = Self::new(needed)?;
+        }
+        Ok(())
+    }
+}
+
 struct Aac {
     mft: IMFTransform,
+    in_slot: SampleSlot,
+    in_reusable: bool,
+    out_slot: SampleSlot,
 }
 
 impl Aac {
@@ -184,39 +209,56 @@ impl Aac {
         out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000)?;
         mft.SetOutputType(0, &out, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-        Ok(Self { mft })
+        let in_reusable = mft
+            .GetInputStreamInfo(0)
+            .is_ok_and(|info| (info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32) != 0);
+        let out_cap = mft.GetOutputStreamInfo(0).map_or(4096, |info| info.cbSize.max(4096));
+        let in_slot = SampleSlot::new((FRAME * 2 * 2) as u32)?;
+        let out_slot = SampleSlot::new(out_cap)?;
+        Ok(Self { mft, in_slot, in_reusable, out_slot })
     }
 
-    unsafe fn encode(&self, pcm: &[i16], pts: i64, tx: &Sender<Pkt>) -> Result<()> {
+    unsafe fn encode(&mut self, pcm: &[i16], pts: i64, tx: &Sender<Pkt>) -> Result<()> {
         let bytes = std::slice::from_raw_parts(pcm.as_ptr() as *const u8, pcm.len() * 2);
-        let buf = MFCreateMemoryBuffer(bytes.len() as u32)?;
+        let need = bytes.len() as u32;
+        if self.in_reusable {
+            self.in_slot.ensure(need)?;
+        } else {
+            // MFT pode reter referência ao IMFSample entre chamadas; não sobrescreve o buffer em uso.
+            self.in_slot = SampleSlot::new(need)?;
+        }
         let mut p = std::ptr::null_mut();
-        buf.Lock(&mut p, None, None)?;
+        self.in_slot.buf.Lock(&mut p, None, None)?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        buf.Unlock()?;
-        buf.SetCurrentLength(bytes.len() as u32)?;
-        let s = MFCreateSample()?;
-        s.AddBuffer(&buf)?;
-        s.SetSampleTime(pts)?;
-        s.SetSampleDuration(pcm.len() as i64 / 2 * 10_000_000 / RATE as i64)?;
-        self.mft.ProcessInput(0, &s, 0)?;
+        self.in_slot.buf.Unlock()?;
+        self.in_slot.buf.SetCurrentLength(need)?;
+        self.in_slot.sample.SetSampleTime(pts)?;
+        self.in_slot.sample.SetSampleDuration(pcm.len() as i64 / 2 * 10_000_000 / RATE as i64)?;
+        self.mft.ProcessInput(0, &self.in_slot.sample, 0)?;
         let mut next = pts;
         loop {
-            let ob = MFCreateMemoryBuffer(4096)?;
-            let os = MFCreateSample()?;
-            os.AddBuffer(&ob)?;
-            let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: std::mem::ManuallyDrop::new(Some(os.clone())), ..Default::default() }];
+            self.out_slot.buf.SetCurrentLength(0)?;
+            let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: std::mem::ManuallyDrop::new(Some(self.out_slot.sample.clone())), ..Default::default() }];
             let mut st = 0;
             let r = self.mft.ProcessOutput(0, &mut out, &mut st);
-            drop(std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut out[0].pSample, std::mem::ManuallyDrop::new(None))));
+            let ret_sample = std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut out[0].pSample, std::mem::ManuallyDrop::new(None)));
+            drop(std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut out[0].pEvents, std::mem::ManuallyDrop::new(None))));
             if r.is_err() {
+                drop(ret_sample);
                 return Ok(());
             }
+            let active_buf = match &ret_sample {
+                Some(s) if s != &self.out_slot.sample => Some(s.ConvertToContiguousBuffer()?),
+                _ => None,
+            };
+            let ob = active_buf.as_ref().unwrap_or(&self.out_slot.buf);
             let mut p = std::ptr::null_mut();
             let mut len = 0;
             ob.Lock(&mut p, None, Some(&mut len))?;
             let data = std::slice::from_raw_parts(p, len as usize).to_vec();
             ob.Unlock()?;
+            drop(active_buf);
+            drop(ret_sample);
             if !data.is_empty() {
                 let _ = tx.send(Pkt { data, pts: next, key: true });
                 next += FRAME as i64 * 10_000_000 / RATE as i64;
@@ -280,7 +322,7 @@ unsafe fn run(system: bool, pid: u32, mic: bool, stop: &AtomicBool, tx: &Sender<
     let mut micro = if mic { open(eCapture, false).ok() } else { None };
     let mut retry_sys = std::time::Instant::now();
     let mut retry_mic = std::time::Instant::now();
-    let aac = Aac::new()?;
+    let mut aac = Aac::new()?;
     let start = now_100ns();
     let mut produced: i64 = 0;
     let (mut a, mut b) = (Vec::<f32>::new(), Vec::<f32>::new());
