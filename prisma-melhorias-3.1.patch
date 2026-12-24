@@ -1,0 +1,4243 @@
+From ea80f9208ca56b99a88d1e806e0d6e2b17389309 Mon Sep 17 00:00:00 2001
+From: maliquem <maliquem@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:12:15 +0000
+Subject: [PATCH] =?UTF-8?q?Seguran=C3=A7a,=20APO,=20performance=20de=20UI/?=
+ =?UTF-8?q?extens=C3=A3o=20e=20CI=20reproduz=C3=ADvel?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Migra chaves de IA (safe_*_key) do config.ini em texto puro para o Cofre do Windows / DPAPI (chaves_ia.bin no portátil), limpando linhas legadas automaticamente ao carregar
+- Remove Cookie e cabeçalhos da linha de comando do yt-dlp (--config-locations temporário) e ffmpeg 7+ (-/headers), insere '--' antes da URL e protege caminhos não-UTF8
+- Valida o hash oficial SHA2-256SUMS antes de instalar o yt-dlp.exe e restringe CORS da ponte local (127.0.0.1:17890) apenas à extensão do Prisma
+- Drena cauda de atraso (5.1/7.1) e filtros IIR no APO ao receber BUFFER_SILENT sem cortar o fim nem deixar estalo no próximo som
+- Solta o RefMut de APP antes do TrackPopupMenu da bandeja para não travar WM_TICK, prisma-link, WM_HOTKEY e WM_PAINT
+- Elimina reflow contínuo em páginas sem vídeo e abas ocultas no content.js da extensão prisma-dl
+- Corrige invalidação multi-thread de idioma e indexa padrões {} em i18n.rs, cacheia bundle de CAs do Windows em memória e adiciona cache em 2 gerações para layouts DirectWrite em gfx.rs
+- Versiona Cargo.lock de prisma-apo e shader-hook com --locked no build.rs, remove caminho fixo em publish.ps1/build.rs e adiciona workflow de CI executando os testes de todas as sub-crates e hooks
+---
+ .github/workflows/ci.yml        |   38 +
+ .github/workflows/release.yml   |   10 +-
+ .gitignore                      |    5 +-
+ build.rs                        |   89 +-
+ crates/prisma-apo/.gitignore    |    1 -
+ crates/prisma-apo/Cargo.lock    |  161 +++
+ crates/prisma-apo/src/lib.rs    |   31 +-
+ crates/prisma-apo/src/live.rs   |   55 +
+ crates/prisma-eq/src/chain.rs   |   90 +-
+ extensions/prisma-dl/content.js |   90 +-
+ shader-hook/Cargo.lock          | 1971 +++++++++++++++++++++++++++++++
+ src/app.rs                      |   77 +-
+ src/cfg_bundle.rs               |    3 +-
+ src/config.rs                   |  229 +++-
+ src/downloads/bridge.rs         |   71 +-
+ src/downloads/media.rs          |  152 ++-
+ src/downloads/mod.rs            |   66 +-
+ src/i18n.rs                     |   99 +-
+ src/ui/gfx.rs                   |  283 +++--
+ tools/publish.ps1               |   23 +-
+ 20 files changed, 3315 insertions(+), 229 deletions(-)
+ create mode 100644 .github/workflows/ci.yml
+ create mode 100644 crates/prisma-apo/Cargo.lock
+ create mode 100644 shader-hook/Cargo.lock
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..ec24034
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,38 @@
++name: CI
++
++on:
++  push:
++    branches: [master]
++  pull_request:
++
++permissions:
++  contents: read
++
++env:
++  CARGO_TERM_COLOR: always
++
++jobs:
++  check-and-test:
++    runs-on: windows-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Install 32-bit target for shader-hook
++        run: rustup target add i686-pc-windows-msvc
++
++      - name: Check build without optional stream feature
++        run: cargo check --locked --no-default-features
++
++      - name: Run unit & integration tests (root + sub-crates + hooks)
++        shell: pwsh
++        run: |
++          cargo test --locked
++          cargo test --manifest-path crates/prisma-eq/Cargo.toml
++          cargo test --manifest-path crates/prisma-link/Cargo.toml
++          cargo test --manifest-path crates/prisma-shader/Cargo.toml
++          cargo test --locked --manifest-path crates/prisma-apo/Cargo.toml
++          cargo test --locked --manifest-path hook/Cargo.toml
++          cargo test --locked --manifest-path shader-hook/Cargo.toml
++
++      - name: Build release binary & embedded DLLs
++        run: cargo build --release --locked
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index f755f43..f5d96f5 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -21,9 +21,17 @@ jobs:
+           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml has $v, tag is $env:GITHUB_REF_NAME" }
+ 
+-      - name: Build
++      - name: Test & Build
++        shell: pwsh
+         run: |
+           rustup target add i686-pc-windows-msvc
++          cargo test --locked
++          cargo test --manifest-path crates/prisma-eq/Cargo.toml
++          cargo test --manifest-path crates/prisma-link/Cargo.toml
++          cargo test --manifest-path crates/prisma-shader/Cargo.toml
++          cargo test --locked --manifest-path crates/prisma-apo/Cargo.toml
++          cargo test --locked --manifest-path hook/Cargo.toml
++          cargo test --locked --manifest-path shader-hook/Cargo.toml
+           cargo build --release --locked
+ 
+       - name: Package
+diff --git a/.gitignore b/.gitignore
+index 42eecdd..9ce645f 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -6,6 +6,7 @@
+ /update-key.bin
+ pad_trace.txt
+ /rustrustup
+-crates/*/Cargo.lock
+-shader-hook/Cargo.lock
++crates/prisma-eq/Cargo.lock
++crates/prisma-link/Cargo.lock
++crates/prisma-shader/Cargo.lock
+ tools/*/Cargo.lock
+diff --git a/build.rs b/build.rs
+index 4e742a1..46c17b2 100644
+--- a/build.rs
++++ b/build.rs
+@@ -20,26 +20,38 @@ fn main() {
+     build_apo();
+ }
+ 
+-/// O motor do equalizador (APO) também vai embutido. Sem `--locked`: o Cargo.lock do crate não é
+-/// guardado no repositório.
++/// Localiza `target/<perfil>` (ou `target/<alvo>/<perfil>`) a partir de `OUT_DIR` sem depender de profundidade fixa.
++fn resolve_profile_dir(out_dir: &std::path::Path, profile: &str) -> std::path::PathBuf {
++    let prof_os = std::ffi::OsStr::new(profile);
++    out_dir
++        .ancestors()
++        .find(|p| p.file_name() == Some(prof_os) && p.join("build").is_dir())
++        .or_else(|| out_dir.ancestors().nth(3))
++        .expect("pasta do perfil em target/")
++        .to_path_buf()
++}
++
++/// O motor do equalizador (APO) também vai embutido, com `Cargo.lock` travado no repositório.
+ fn build_apo() {
+-    println!("cargo:rerun-if-changed=crates/prisma-apo/src");
+-    println!("cargo:rerun-if-changed=crates/prisma-apo/Cargo.toml");
+-    println!("cargo:rerun-if-changed=crates/prisma-eq/src");
++    for p in ["crates/prisma-apo/src", "crates/prisma-apo/Cargo.toml", "crates/prisma-apo/Cargo.lock", "crates/prisma-eq/src", "crates/prisma-eq/Cargo.toml"] {
++        println!("cargo:rerun-if-changed={p}");
++    }
+     let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("apo");
+-    let cargo = std::env::var("CARGO").unwrap();
+-    let done = std::process::Command::new(cargo)
+-        .args(["build", "--release", "--lib", "--manifest-path", "crates/prisma-apo/Cargo.toml", "--target-dir"])
+-        .arg(&out)
+-        .status()
+-        .expect("falha ao chamar o cargo");
++    let mut cmd = std::process::Command::new(std::env::var("CARGO").unwrap());
++    cmd.args(["build", "--release", "--lib", "--manifest-path", "crates/prisma-apo/Cargo.toml", "--target-dir"])
++        .arg(&out);
++    if std::path::Path::new("crates/prisma-apo/Cargo.lock").is_file() {
++        cmd.arg("--locked");
++    }
++    let done = cmd.status().expect("falha ao chamar o cargo");
+     assert!(done.success(), "falha ao compilar o APO do equalizador");
+ }
+ 
+ /// O limitador é uma DLL própria, embutida no programa: tudo continua sendo um arquivo só.
+ fn build_hook() {
+-    println!("cargo:rerun-if-changed=hook/src");
+-    println!("cargo:rerun-if-changed=hook/Cargo.toml");
++    for p in ["hook/src", "hook/Cargo.toml", "hook/Cargo.lock"] {
++        println!("cargo:rerun-if-changed={p}");
++    }
+     let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("hook");
+     let cargo = std::env::var("CARGO").unwrap();
+     let done = std::process::Command::new(cargo)
+@@ -51,18 +63,30 @@ fn build_hook() {
+ }
+ 
+ /// Os shaders no modo Injeção: outra DLL, para o limitador continuar pequeno. Sai no mesmo perfil do programa
+-/// (debug no `cargo build`), sem `--locked`: o Cargo.lock dela não é guardado, como o do APO. Não vai dentro do
+-/// exe: fica em `target\<perfil>\injecao`, que a release zipa (`Prisma-injecao.zip`) e o debug usa direto.
++/// (debug no `cargo build`), travada com `shader-hook/Cargo.lock`. Fica em `target\<perfil>\injecao`, que a
++/// release zipa (`Prisma-injecao.zip`) e o debug usa direto.
+ fn build_shader_hook() {
+-    for p in ["shader-hook/src", "shader-hook/Cargo.toml", "shader-hook/vendor", "crates/prisma-shader/src", "crates/prisma-shader/Cargo.toml"] {
++    for p in [
++        "shader-hook/src",
++        "shader-hook/Cargo.toml",
++        "shader-hook/Cargo.lock",
++        "shader-hook/vendor",
++        "crates/prisma-shader/src",
++        "crates/prisma-shader/Cargo.toml",
++    ] {
+         println!("cargo:rerun-if-changed={p}");
+     }
+-    let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("shader-hook");
++    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
++    let out = out_dir.join("shader-hook");
++    let has_lock = std::path::Path::new("shader-hook/Cargo.lock").is_file();
+     // A de 64 bits e, para os jogos de 32 bits, a mesma DLL em i686 com o ajudante que a prende no jogo
+     // (precisa de `rustup target add i686-pc-windows-msvc`).
+     for target in [None, Some("i686-pc-windows-msvc")] {
+         let mut cmd = std::process::Command::new(std::env::var("CARGO").unwrap());
+         cmd.args(["build", "--manifest-path", "shader-hook/Cargo.toml", "--target-dir"]).arg(&out);
++        if has_lock {
++            cmd.arg("--locked");
++        }
+         match target {
+             Some(t) => cmd.args(["--target", t]),
+             None => cmd.arg("--lib"),
+@@ -73,13 +97,32 @@ fn build_shader_hook() {
+         let hint = if target.is_some() { " (falta o alvo? rode: rustup target add i686-pc-windows-msvc)" } else { "" };
+         assert!(cmd.status().expect("falha ao chamar o cargo").success(), "falha ao compilar a DLL de shaders ({target:?}){hint}");
+     }
+-    // shortcut: `out` é target\<perfil>\build\prisma-<hash>\out\shader-hook; trocar se o Cargo mudar esse formato.
+     let profile = std::env::var("PROFILE").unwrap();
+-    let dest = out.ancestors().nth(4).expect("pasta do perfil").join("injecao");
+-    std::fs::create_dir_all(&dest).expect("pasta injecao");
++    let profile_dir = resolve_profile_dir(&out_dir, &profile);
++    let mut dests = vec![profile_dir.join("injecao")];
++    // Se compilado com `--target x86_64-pc-windows-msvc`, espelha também em `target/<perfil>/injecao`.
++    if let Some(root_prof) = profile_dir
++        .parent()
++        .and_then(|p| p.parent())
++        .filter(|root| root.join("CACHEDIR.TAG").is_file() || profile_dir.parent().and_then(|t| t.file_name()).is_some_and(|n| n.to_string_lossy().contains("-windows-")))
++        .map(|root| root.join(&profile).join("injecao"))
++    {
++        if root_prof != dests[0] {
++            dests.push(root_prof);
++        }
++    }
+     let i686 = out.join("i686-pc-windows-msvc").join(&profile);
+-    for (from, to) in [(out.join(&profile).join("prisma_shader_hook.dll"), "prisma_shader_hook.dll"), (i686.join("prisma_shader_hook.dll"), "prisma_shader_hook32.dll"), (i686.join("prisma_hook32.exe"), "prisma_hook32.exe")] {
+-        std::fs::copy(&from, dest.join(to)).unwrap_or_else(|e| panic!("copiar {}: {e}", from.display()));
++    let artifacts = [
++        (out.join(&profile).join("prisma_shader_hook.dll"), "prisma_shader_hook.dll"),
++        (i686.join("prisma_shader_hook.dll"), "prisma_shader_hook32.dll"),
++        (i686.join("prisma_hook32.exe"), "prisma_hook32.exe"),
++    ];
++    let ver = std::env::var("CARGO_PKG_VERSION").unwrap();
++    for dest in dests {
++        std::fs::create_dir_all(&dest).expect("pasta injecao");
++        for (from, to) in &artifacts {
++            std::fs::copy(from, dest.join(to)).unwrap_or_else(|e| panic!("copiar {}: {e}", from.display()));
++        }
++        std::fs::write(dest.join("versao.txt"), &ver).expect("versao.txt");
+     }
+-    std::fs::write(dest.join("versao.txt"), std::env::var("CARGO_PKG_VERSION").unwrap()).expect("versao.txt");
+ }
+diff --git a/crates/prisma-apo/.gitignore b/crates/prisma-apo/.gitignore
+index a9d37c5..eb5a316 100644
+--- a/crates/prisma-apo/.gitignore
++++ b/crates/prisma-apo/.gitignore
+@@ -1,2 +1 @@
+ target
+-Cargo.lock
+diff --git a/crates/prisma-apo/Cargo.lock b/crates/prisma-apo/Cargo.lock
+new file mode 100644
+index 0000000..94cb804
+--- /dev/null
++++ b/crates/prisma-apo/Cargo.lock
+@@ -0,0 +1,161 @@
++# This file is automatically @generated by Cargo.
++# It is not intended for manual editing.
++version = 4
++
++[[package]]
++name = "prisma-apo"
++version = "0.1.0"
++dependencies = [
++ "prisma-eq",
++ "windows",
++ "windows-core",
++]
++
++[[package]]
++name = "prisma-eq"
++version = "0.1.0"
++
++[[package]]
++name = "proc-macro2"
++version = "1.0.107"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
++dependencies = [
++ "unicode-ident",
++]
++
++[[package]]
++name = "quote"
++version = "1.0.47"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
++dependencies = [
++ "proc-macro2",
++]
++
++[[package]]
++name = "syn"
++version = "2.0.119"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
++[[package]]
++name = "unicode-ident"
++version = "1.0.27"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
++
++[[package]]
++name = "windows"
++version = "0.62.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
++dependencies = [
++ "windows-collections",
++ "windows-core",
++ "windows-future",
++ "windows-numerics",
++]
++
++[[package]]
++name = "windows-collections"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
++dependencies = [
++ "windows-core",
++]
++
++[[package]]
++name = "windows-core"
++version = "0.62.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
++dependencies = [
++ "windows-implement",
++ "windows-interface",
++ "windows-link",
++ "windows-result",
++ "windows-strings",
++]
++
++[[package]]
++name = "windows-future"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
++dependencies = [
++ "windows-core",
++ "windows-link",
++ "windows-threading",
++]
++
++[[package]]
++name = "windows-implement"
++version = "0.60.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn",
++]
++
++[[package]]
++name = "windows-interface"
++version = "0.59.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn",
++]
++
++[[package]]
++name = "windows-link"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
++
++[[package]]
++name = "windows-numerics"
++version = "0.3.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
++dependencies = [
++ "windows-core",
++ "windows-link",
++]
++
++[[package]]
++name = "windows-result"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
++dependencies = [
++ "windows-link",
++]
++
++[[package]]
++name = "windows-strings"
++version = "0.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
++dependencies = [
++ "windows-link",
++]
++
++[[package]]
++name = "windows-threading"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
++dependencies = [
++ "windows-link",
++]
+diff --git a/crates/prisma-apo/src/lib.rs b/crates/prisma-apo/src/lib.rs
+index 34e1e17..53a884b 100644
+--- a/crates/prisma-apo/src/lib.rs
++++ b/crates/prisma-apo/src/lib.rs
+@@ -379,21 +379,32 @@ impl IAudioProcessingObjectRT_Impl for Agg {
+             let (i, o) = unsafe { (&**ins, &mut **outs) };
+             let frames = i.u32ValidFrameCount;
+             let silent = i.u32BufferFlags == BUFFER_SILENT;
+-            if !silent && i.pBuffer != o.pBuffer && i.pBuffer != 0 && o.pBuffer != 0 {
+-                let n = frames as usize * self.frame_bytes.load(Relaxed) as usize;
+-                unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, n) };
+-                self.copied.fetch_add(1, Relaxed);
+-            }
+-            // Equalizador no buffer de saída (já com a cópia).
+-            if !silent && o.pBuffer != 0 {
++            let mut out_flags = i.u32BufferFlags;
++            let mut count_silent = silent;
++            if !silent {
++                if i.pBuffer != o.pBuffer && i.pBuffer != 0 && o.pBuffer != 0 {
++                    let n = frames as usize * self.frame_bytes.load(Relaxed) as usize;
++                    unsafe { std::ptr::copy_nonoverlapping(i.pBuffer as *const u8, o.pBuffer as *mut u8, n) };
++                    self.copied.fetch_add(1, Relaxed);
++                }
++                // Equalizador no buffer de saída (já com a cópia).
++                if o.pBuffer != 0 {
++                    let n = frames as usize * self.channels.load(Relaxed) as usize;
++                    self.eq.process(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) });
++                }
++            } else if o.pBuffer != 0 && frames > 0 {
++                // Esvazia amostras pendentes de atraso (5.1/7.1) ou cauda IIR antes de silenciar a saída.
+                 let n = frames as usize * self.channels.load(Relaxed) as usize;
+-                self.eq.process(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) });
++                if self.eq.process_silent(unsafe { std::slice::from_raw_parts_mut(o.pBuffer as *mut f32, n) }) {
++                    out_flags = BUFFER_VALID;
++                    count_silent = false;
++                }
+             }
+             o.u32ValidFrameCount = frames;
+-            o.u32BufferFlags = i.u32BufferFlags;
++            o.u32BufferFlags = out_flags;
+             self.calls.fetch_add(1, Relaxed);
+             self.frames.fetch_add(frames as u64, Relaxed);
+-            if silent {
++            if count_silent {
+                 self.silent.fetch_add(1, Relaxed);
+             }
+         })
+diff --git a/crates/prisma-apo/src/live.rs b/crates/prisma-apo/src/live.rs
+index 5fa245c..8bd26ed 100644
+--- a/crates/prisma-apo/src/live.rs
++++ b/crates/prisma-apo/src/live.rs
+@@ -201,6 +201,61 @@ impl Live {
+             s.chain = old.take();
+         }
+     }
++
++    /// Tempo real (`BUFFER_SILENT`): drena linhas de atraso/filtros sem alocar nem travar.
++    /// Devolve `true` se escreveu cauda válida em `data`; `false` se o buffer pode seguir `BUFFER_SILENT`.
++    pub fn process_silent(&self, data: &mut [f32]) -> bool {
++        let Ok(mut guard) = self.rt.try_lock() else { return false };
++        let Rt { cur, old, fading, fade, fade_len, ch, scratch } = &mut *guard;
++        if *ch == 0 {
++            return false;
++        }
++        if !*fading
++            && let Ok(mut s) = self.slot.try_lock()
++            && s.fresh
++        {
++            let new = s.chain.take();
++            s.chain = old.take();
++            s.fresh = false;
++            *old = std::mem::replace(cur, new);
++            (*fading, *fade) = (old.as_ref().is_some_and(|o| o.has_tail()), 0);
++        }
++        let active = if *fading && data.len() <= scratch.len() {
++            data.fill(0.0);
++            let dry = &mut scratch[..data.len()];
++            dry.fill(0.0);
++            let mut any = false;
++            if let Some(o) = old.as_mut() {
++                any |= o.process_silent(dry);
++            }
++            if let Some(c) = cur.as_mut() {
++                any |= c.process_silent(data);
++            }
++            if any {
++                for (i, (frame, prev)) in data.chunks_exact_mut(*ch).zip(dry.chunks_exact(*ch)).enumerate() {
++                    let t = ((*fade + i) as f32 / *fade_len as f32).min(1.0);
++                    for (v, p) in frame.iter_mut().zip(prev) {
++                        *v = p + (*v - p) * t;
++                    }
++                }
++            }
++            *fade += data.len() / *ch;
++            *fading = any && *fade < *fade_len;
++            any
++        } else {
++            *fading = false;
++            cur.as_mut().is_some_and(|c| c.process_silent(data))
++        };
++        if !*fading
++            && old.is_some()
++            && let Ok(mut s) = self.slot.try_lock()
++            && !s.fresh
++            && s.chain.is_none()
++        {
++            s.chain = old.take();
++        }
++        active
++    }
+ }
+ 
+ impl Drop for Live {
+diff --git a/crates/prisma-eq/src/chain.rs b/crates/prisma-eq/src/chain.rs
+index 7372f03..e1e8378 100644
+--- a/crates/prisma-eq/src/chain.rs
++++ b/crates/prisma-eq/src/chain.rs
+@@ -61,14 +61,19 @@ impl Limiter {
+     }
+ }
+ 
++/// Cauda extra para decaimento de filtros IIR após o último quadro ativo (~15 ms).
++const FILTER_RING_MS: f64 = 15.0;
++
+ pub struct Chain {
+     channels: Vec<Channel>,
+     limiter: Option<Limiter>,
++    tail_cap: usize,
++    tail_left: usize,
+ }
+ 
+ impl Chain {
+     pub fn new(profile: &Profile, mask: u32, count: usize, rate: f64) -> Chain {
+-        let channels = channel_names(mask, count)
++        let channels: Vec<Channel> = channel_names(mask, count)
+             .into_iter()
+             .map(|name| {
+                 let filters = profile.filters_for(name).iter().map(|f| Biquad::new(f.kind, f.freq, f.gain_db, f.q, rate)).collect();
+@@ -77,7 +82,15 @@ impl Chain {
+                 Channel { filters, gain: 10f64.powf(gain_db / 20.0), delay: vec![0.0; samples], pos: 0 }
+             })
+             .collect();
+-        Chain { channels, limiter: profile.limiter.then(|| Limiter::new(rate)) }
++        let max_delay = channels.iter().map(|c| c.delay.len()).max().unwrap_or(0);
++        let has_filters = channels.iter().any(|c| !c.filters.is_empty());
++        let ring = if has_filters { (FILTER_RING_MS * rate / 1000.0).round() as usize } else { 0 };
++        Chain {
++            channels,
++            limiter: profile.limiter.then(|| Limiter::new(rate)),
++            tail_cap: max_delay + ring,
++            tail_left: 0,
++        }
+     }
+ 
+     /// Nada a fazer (perfil vazio): o APO pode só copiar. O limitador não conta: sem ganho, o som do
+@@ -86,8 +99,12 @@ impl Chain {
+         self.channels.iter().all(|c| c.filters.is_empty() && c.gain == 1.0 && c.delay.is_empty())
+     }
+ 
+-    /// Processa quadros intercalados (L R L R ...) no lugar.
+-    pub fn process(&mut self, data: &mut [f32]) {
++    /// Há amostras pendentes na linha de atraso ou cauda IIR para drenar durante `BUFFER_SILENT`.
++    pub fn has_tail(&self) -> bool {
++        self.tail_left > 0
++    }
++
++    fn process_frames(&mut self, data: &mut [f32]) {
+         let n = self.channels.len();
+         if n == 0 {
+             return;
+@@ -113,6 +130,41 @@ impl Chain {
+             f.flush();
+         }
+     }
++
++    /// Processa quadros intercalados (L R L R ...) no lugar.
++    pub fn process(&mut self, data: &mut [f32]) {
++        let n = self.channels.len();
++        if n == 0 || data.len() < n {
++            return;
++        }
++        self.process_frames(data);
++        if self.tail_cap > 0 {
++            self.tail_left = self.tail_cap;
++        }
++    }
++
++    /// Drena a cauda de atraso/filtros quando o Windows envia `BUFFER_SILENT`.
++    /// Devolve `true` se gravou áudio válido em `out`; `false` quando já esvaziou (não toca em `out`).
++    pub fn process_silent(&mut self, out: &mut [f32]) -> bool {
++        let n = self.channels.len();
++        if self.tail_left == 0 || n == 0 || out.len() < n {
++            return false;
++        }
++        out.fill(0.0);
++        self.process_frames(out);
++        let frames = out.len() / n;
++        self.tail_left = self.tail_left.saturating_sub(frames);
++        if self.tail_left == 0 {
++            for ch in &mut self.channels {
++                ch.delay.fill(0.0);
++                ch.pos = 0;
++            }
++            if let Some(l) = &mut self.limiter {
++                l.env = l.ceiling;
++            }
++        }
++        true
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -185,4 +237,34 @@ mod tests {
+         }
+         assert_eq!(whole, parts);
+     }
++
++    #[test]
++    fn drena_cauda_de_atraso_no_silencio_sem_estalo_no_proximo_som() {
++        // 2 ms a 48 kHz = 96 quadros de atraso no canal R.
++        let p = Profile::parse("[R] atraso=2").unwrap();
++        let mut c = Chain::new(&p, 0x3, 2, 48_000.0);
++
++        // Sem áudio prévio, silêncio não mexe no buffer de saída.
++        let mut untouched = vec![9.0f32; 96 * 2];
++        assert!(!c.process_silent(&mut untouched));
++        assert!(untouched.iter().all(|&v| v == 9.0));
++
++        // Envia um pulso nos últimos quadros de um bloco ativo (fica preso na linha de atraso do R).
++        let mut active = vec![0.0f32; 96 * 2];
++        active[95 * 2 + 1] = 0.75; // último quadro no canal R
++        c.process(&mut active);
++        assert_eq!(active[95 * 2 + 1], 0.0, "pulso ainda está na linha de atraso");
++        assert!(c.has_tail());
++
++        // No bloco seguinte o motor manda BUFFER_SILENT com lixo no buffer: a cauda precisa sair limpa.
++        let mut tail_out = vec![9.0f32; 96 * 2];
++        assert!(c.process_silent(&mut tail_out));
++        assert!((tail_out[95 * 2 + 1] - 0.75).abs() < 1e-6, "pulso atrasado saiu na cauda");
++        assert!(!c.has_tail());
++
++        // Depois de esvaziar, novos blocos silenciosos voltam a passar direto sem tocar no buffer.
++        let mut after = vec![7.0f32; 96 * 2];
++        assert!(!c.process_silent(&mut after));
++        assert!(after.iter().all(|&v| v == 7.0));
++    }
+ }
+diff --git a/extensions/prisma-dl/content.js b/extensions/prisma-dl/content.js
+index 155e378..3bcf263 100644
+--- a/extensions/prisma-dl/content.js
++++ b/extensions/prisma-dl/content.js
+@@ -15,6 +15,8 @@
+ 
+   let overlayEnabled = true;
+   let activeVideo = null;
++  let observedVideo = null;
++  let isShown = false;
+   let menuOpen = false;
+   let host = null;
+   let shadow = null;
+@@ -23,6 +25,11 @@
+   let statusEl = null;
+   let streamsBox = null;
+   let rafId = 0;
++  // Coleção viva O(1): permite sair na hora em páginas/iframes sem <video> sem forçar reflow.
++  const liveVideos = document.getElementsByTagName("video");
++  const videoResizeObs = typeof ResizeObserver === "function"
++    ? new ResizeObserver(() => scheduleUpdate())
++    : null;
+ 
+   function isVideoPageHost() {
+     const h = location.hostname.toLowerCase();
+@@ -247,46 +254,60 @@
+     });
+   }
+ 
++  function hideOverlay() {
++    if (observedVideo && videoResizeObs) {
++      videoResizeObs.unobserve(observedVideo);
++      observedVideo = null;
++    }
++    activeVideo = null;
++    if (isShown && shadow) {
++      const wrap = shadow.querySelector(".wrap");
++      if (wrap) wrap.classList.remove("show");
++    }
++    isShown = false;
++  }
++
+   function pickBestVideo() {
+-    const videos = Array.from(document.querySelectorAll("video"));
++    const count = liveVideos.length;
++    if (count === 0) return null;
+     let best = null;
+     let bestArea = 0;
+-    for (const v of videos) {
++    for (let i = 0; i < count; i++) {
++      const v = liveVideos[i];
+       const r = v.getBoundingClientRect();
+       if (r.width < 180 || r.height < 120) continue;
+       if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
++      const area = r.width * r.height;
++      if (area <= bestArea) continue;
+       const cs = getComputedStyle(v);
+       if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
+-      const area = r.width * r.height;
+-      if (area > bestArea) {
+-        bestArea = area;
+-        best = v;
+-      }
++      bestArea = area;
++      best = v;
+     }
+     return best;
+   }
+ 
+   function updatePosition() {
+-    if (!overlayEnabled) {
+-      if (shadow) {
+-        const wrap = shadow.querySelector(".wrap");
+-        if (wrap) wrap.classList.remove("show");
+-      }
++    if (!overlayEnabled || document.hidden || liveVideos.length === 0) {
++      hideOverlay();
+       return;
+     }
+     const targetParent = getOverlayParent();
+     if (host && host.parentElement !== targetParent) {
+       host.remove();
+       host = null;
++      isShown = false;
+     }
+     activeVideo = pickBestVideo();
+     if (!activeVideo) {
+-      if (shadow) {
+-        const wrap = shadow.querySelector(".wrap");
+-        if (wrap) wrap.classList.remove("show");
+-      }
++      hideOverlay();
+       return;
+     }
++    if (videoResizeObs && observedVideo !== activeVideo) {
++      if (observedVideo) videoResizeObs.unobserve(observedVideo);
++      videoResizeObs.observe(activeVideo);
++      observedVideo = activeVideo;
++    }
+     ensureHost();
+     if (!shadow) return;
+     const wrap = shadow.querySelector(".wrap");
+@@ -297,11 +318,15 @@
+     const topPos = Math.max(8, Math.min(window.innerHeight - 44, r.top + 10));
+     wrap.style.top = `${Math.round(topPos)}px`;
+     wrap.style.right = `${Math.round(rightMargin)}px`;
+-    wrap.classList.add("show");
++    if (!isShown) {
++      wrap.classList.add("show");
++      isShown = true;
++    }
+   }
+ 
+   function scheduleUpdate() {
+-    if (rafId) return;
++    if (rafId || !overlayEnabled || document.hidden) return;
++    if (liveVideos.length === 0 && !isShown) return;
+     rafId = requestAnimationFrame(() => {
+       rafId = 0;
+       updatePosition();
+@@ -310,27 +335,46 @@
+ 
+   chrome.storage.local.get({ showVideoOverlay: true }, (cfg) => {
+     overlayEnabled = cfg.showVideoOverlay !== false;
+-    updatePosition();
++    if (overlayEnabled && !document.hidden && liveVideos.length > 0) {
++      updatePosition();
++    }
+   });
+ 
+   chrome.storage.onChanged.addListener((changes, area) => {
+     if (area === "local" && changes.showVideoOverlay) {
+       overlayEnabled = changes.showVideoOverlay.newValue !== false;
+-      if (!overlayEnabled) closeMenu();
+-      scheduleUpdate();
++      if (!overlayEnabled) {
++        closeMenu();
++        hideOverlay();
++      } else {
++        scheduleUpdate();
++      }
+     }
+   });
+ 
+   document.addEventListener("click", (e) => {
+     if (menuOpen && host && e.target !== host) closeMenu();
+   });
++  document.addEventListener("visibilitychange", () => {
++    if (document.hidden) {
++      if (rafId) {
++        cancelAnimationFrame(rafId);
++        rafId = 0;
++      }
++    } else if (overlayEnabled && liveVideos.length > 0) {
++      scheduleUpdate();
++    }
++  });
+   window.addEventListener("scroll", scheduleUpdate, { passive: true, capture: true });
+   window.addEventListener("resize", scheduleUpdate, { passive: true });
+   document.addEventListener("fullscreenchange", scheduleUpdate);
+ 
+-  const obs = new MutationObserver(scheduleUpdate);
++  const obs = new MutationObserver(() => {
++    if (overlayEnabled && !document.hidden && (liveVideos.length > 0 || isShown)) {
++      scheduleUpdate();
++    }
++  });
+   if (document.documentElement) {
+     obs.observe(document.documentElement, { childList: true, subtree: true });
+   }
+-  setInterval(updatePosition, 1200);
+ })();
+diff --git a/shader-hook/Cargo.lock b/shader-hook/Cargo.lock
+new file mode 100644
+index 0000000..5223b71
+--- /dev/null
++++ b/shader-hook/Cargo.lock
+@@ -0,0 +1,1971 @@
++# This file is automatically @generated by Cargo.
++# It is not intended for manual editing.
++version = 4
++
++[[package]]
++name = "adler2"
++version = "2.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
++
++[[package]]
++name = "aho-corasick"
++version = "1.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
++dependencies = [
++ "memchr",
++]
++
++[[package]]
++name = "allocator-api2"
++version = "0.2.22"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
++
++[[package]]
++name = "arc-swap"
++version = "1.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
++dependencies = [
++ "rustversion",
++]
++
++[[package]]
++name = "array-concat"
++version = "0.5.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "de9067cfeb22d851858da2a5af9a82e385d363623094efa61cef7a45e651fc81"
++
++[[package]]
++name = "array-init"
++version = "2.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3d62b7694a562cdf5a74227903507c56ab2cc8bdd1f781ed5cb4cf9c9f810bfc"
++
++[[package]]
++name = "arrayvec"
++version = "0.7.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
++
++[[package]]
++name = "ash"
++version = "0.38.0+1.3.281"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
++dependencies = [
++ "libloading",
++]
++
++[[package]]
++name = "autocfg"
++version = "1.5.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
++
++[[package]]
++name = "bincode"
++version = "2.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
++dependencies = [
++ "bincode_derive",
++ "serde",
++ "unty",
++]
++
++[[package]]
++name = "bincode_derive"
++version = "2.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09"
++dependencies = [
++ "virtue",
++]
++
++[[package]]
++name = "bit-set"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
++dependencies = [
++ "bit-vec 0.8.0",
++]
++
++[[package]]
++name = "bit-set"
++version = "0.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
++dependencies = [
++ "bit-vec 0.9.1",
++]
++
++[[package]]
++name = "bit-vec"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
++
++[[package]]
++name = "bit-vec"
++version = "0.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
++
++[[package]]
++name = "bitflags"
++version = "1.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
++
++[[package]]
++name = "bitflags"
++version = "2.13.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
++dependencies = [
++ "serde_core",
++]
++
++[[package]]
++name = "blake3"
++version = "1.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
++dependencies = [
++ "arrayvec",
++ "cc",
++ "cfg-if",
++ "constant_time_eq",
++ "cpufeatures",
++]
++
++[[package]]
++name = "build-target"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "832133bbabbbaa9fbdba793456a2827627a7d2b8fb96032fa1e7666d7895832b"
++
++[[package]]
++name = "bumpalo"
++version = "3.20.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
++
++[[package]]
++name = "bytecount"
++version = "0.6.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
++
++[[package]]
++name = "bytemuck"
++version = "1.25.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
++dependencies = [
++ "bytemuck_derive",
++]
++
++[[package]]
++name = "bytemuck_derive"
++version = "1.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "byteorder-lite"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
++
++[[package]]
++name = "cc"
++version = "1.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
++dependencies = [
++ "find-msvc-tools",
++ "jobserver",
++ "libc",
++ "shlex",
++]
++
++[[package]]
++name = "cfg-if"
++version = "1.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
++
++[[package]]
++name = "cfg_aliases"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
++
++[[package]]
++name = "chacha20"
++version = "0.10.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "rand_core",
++]
++
++[[package]]
++name = "codespan-reporting"
++version = "0.13.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
++dependencies = [
++ "unicode-width",
++]
++
++[[package]]
++name = "constant_time_eq"
++version = "0.6.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
++dependencies = [
++ "rustversion",
++]
++
++[[package]]
++name = "core_detect"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
++
++[[package]]
++name = "cpufeatures"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
++dependencies = [
++ "libc",
++]
++
++[[package]]
++name = "crc"
++version = "3.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
++dependencies = [
++ "crc-catalog",
++]
++
++[[package]]
++name = "crc-catalog"
++version = "2.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
++
++[[package]]
++name = "crc32fast"
++version = "1.5.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
++dependencies = [
++ "cfg-if",
++]
++
++[[package]]
++name = "crossbeam-deque"
++version = "0.8.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
++dependencies = [
++ "crossbeam-epoch",
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-epoch"
++version = "0.9.21"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
++dependencies = [
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-utils"
++version = "0.8.23"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
++
++[[package]]
++name = "crunchy"
++version = "0.2.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
++
++[[package]]
++name = "data-encoding"
++version = "2.11.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
++
++[[package]]
++name = "dirs-next"
++version = "1.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cf36e65a80337bea855cd4ef9b8401ffce06a7baedf2e85ec467b1ac3f6e82b6"
++dependencies = [
++ "cfg-if",
++ "dirs-sys-next",
++]
++
++[[package]]
++name = "dirs-sys-next"
++version = "0.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4ebda144c4fe02d1f7ea1a7d9641b6fc6b580adcfa024ae48797ecdeb6825b4d"
++dependencies = [
++ "libc",
++ "redox_users",
++ "winapi",
++]
++
++[[package]]
++name = "either"
++version = "1.19.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
++
++[[package]]
++name = "encoding_rs"
++version = "0.8.44"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
++dependencies = [
++ "cfg-if",
++ "core_detect",
++ "multiversion_no_op",
++ "rustversion",
++ "scopeguard",
++ "simdutf8",
++]
++
++[[package]]
++name = "equivalent"
++version = "1.0.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
++
++[[package]]
++name = "fdeflate"
++version = "0.3.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
++dependencies = [
++ "simd-adler32",
++]
++
++[[package]]
++name = "find-msvc-tools"
++version = "0.1.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
++
++[[package]]
++name = "fixedbitset"
++version = "0.5.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
++
++[[package]]
++name = "flate2"
++version = "1.1.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
++dependencies = [
++ "crc32fast",
++ "miniz_oxide 0.9.1",
++ "zlib-rs",
++]
++
++[[package]]
++name = "foldhash"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
++
++[[package]]
++name = "foldhash"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
++
++[[package]]
++name = "fs2"
++version = "0.4.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
++dependencies = [
++ "libc",
++ "winapi",
++]
++
++[[package]]
++name = "futures-core"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
++
++[[package]]
++name = "futures-task"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
++
++[[package]]
++name = "futures-util"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
++dependencies = [
++ "futures-core",
++ "futures-task",
++ "pin-project-lite",
++ "slab",
++]
++
++[[package]]
++name = "generic-array"
++version = "0.14.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4bb6743198531e02858aeaea5398fcc883e71851fcbcb5a2f773e2fb6cb1edf2"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
++[[package]]
++name = "getrandom"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "wasi",
++]
++
++[[package]]
++name = "getrandom"
++version = "0.4.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "r-efi",
++ "rand_core",
++]
++
++[[package]]
++name = "glob"
++version = "0.3.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
++
++[[package]]
++name = "glow"
++version = "0.17.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "29038e1c483364cc6bb3cf78feee1816002e127c331a1eec55a4d202b9e1adb5"
++dependencies = [
++ "js-sys",
++ "slotmap",
++ "wasm-bindgen",
++ "web-sys",
++]
++
++[[package]]
++name = "glslang"
++version = "0.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0db73ac0e8bd6f9c253b70205f2bb1c63845b6e263665ac8063316ce16f408c8"
++dependencies = [
++ "bitflags 2.13.2",
++ "glslang-sys",
++ "rustc-hash 2.1.5",
++ "smartstring",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "glslang-sys"
++version = "0.8.1+275822a"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ec80baca8831e8414db40c562fd76ca6a32a792c1db990451d4e7d3cb246e1ed"
++dependencies = [
++ "cc",
++ "glob",
++]
++
++[[package]]
++name = "gpu-allocator"
++version = "0.28.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "51255ea7cfaadb6c5f1528d43e92a82acb2b96c43365989a28b2d44ee38f8795"
++dependencies = [
++ "ash",
++ "hashbrown 0.16.1",
++ "log",
++ "presser",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "half"
++version = "2.7.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
++dependencies = [
++ "cfg-if",
++ "crunchy",
++ "num-traits",
++ "serde",
++ "zerocopy",
++]
++
++[[package]]
++name = "halfbrown"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0c7ed2f2edad8a14c8186b847909a41fbb9c3eafa44f88bd891114ed5019da09"
++dependencies = [
++ "hashbrown 0.16.1",
++ "serde",
++]
++
++[[package]]
++name = "hashbrown"
++version = "0.15.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
++dependencies = [
++ "foldhash 0.1.5",
++]
++
++[[package]]
++name = "hashbrown"
++version = "0.16.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
++dependencies = [
++ "allocator-api2",
++ "equivalent",
++ "foldhash 0.2.0",
++]
++
++[[package]]
++name = "hashbrown"
++version = "0.17.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
++dependencies = [
++ "foldhash 0.2.0",
++ "serde",
++ "serde_core",
++]
++
++[[package]]
++name = "iced-x86"
++version = "1.22.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c23ad4d19dca41180e835ef6fbd2c1ee655777eca086ad80dd517e0513322879"
++dependencies = [
++ "lazy_static",
++]
++
++[[package]]
++name = "image"
++version = "0.25.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
++dependencies = [
++ "bytemuck",
++ "byteorder-lite",
++ "moxcms",
++ "num-traits",
++ "png",
++ "zune-core",
++ "zune-jpeg",
++]
++
++[[package]]
++name = "indexmap"
++version = "2.15.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
++dependencies = [
++ "equivalent",
++ "hashbrown 0.17.2",
++ "serde",
++ "serde_core",
++]
++
++[[package]]
++name = "jobserver"
++version = "0.1.35"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
++dependencies = [
++ "getrandom 0.4.4",
++ "libc",
++]
++
++[[package]]
++name = "js-sys"
++version = "0.3.107"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
++dependencies = [
++ "cfg-if",
++ "futures-util",
++ "wasm-bindgen",
++]
++
++[[package]]
++name = "lazy_static"
++version = "1.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
++
++[[package]]
++name = "libc"
++version = "0.2.191"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
++
++[[package]]
++name = "libloading"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
++dependencies = [
++ "cfg-if",
++ "windows-link",
++]
++
++[[package]]
++name = "libm"
++version = "0.2.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
++
++[[package]]
++name = "librashader"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "402489b9ecb175871de64d20e3fba9fbd13eb94cb62c0f8d8b940ac4429c9631"
++dependencies = [
++ "ash",
++ "librashader-cache",
++ "librashader-common",
++ "librashader-pack",
++ "librashader-preprocess",
++ "librashader-presets",
++ "librashader-reflect",
++ "librashader-runtime",
++ "librashader-runtime-d3d11",
++ "librashader-runtime-d3d9",
++ "librashader-runtime-gl",
++ "librashader-runtime-vk",
++ "windows",
++]
++
++[[package]]
++name = "librashader-cache"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c0464302145be45ad4364324565e4260d53b4d549754ecb1952ce9924723b252"
++dependencies = [
++ "bincode",
++ "blake3",
++ "bytemuck",
++ "librashader-preprocess",
++ "librashader-reflect",
++ "parking_lot",
++ "persy",
++ "platform-dirs",
++ "serde",
++ "thiserror 2.0.21",
++ "windows",
++]
++
++[[package]]
++name = "librashader-common"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7937193027dfed8c5e8278d20212f56332a78a4f5fb47112808fc1c99e50e459"
++dependencies = [
++ "ash",
++ "bitflags 2.13.2",
++ "glow",
++ "halfbrown",
++ "num-traits",
++ "rustc-hash 2.1.5",
++ "serde",
++ "strumbra",
++ "windows",
++]
++
++[[package]]
++name = "librashader-pack"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "49d246a30f67633b8ed44f145eb9f043bf712e8a44dce7f692e8c96cee40d350"
++dependencies = [
++ "image",
++ "librashader-common",
++ "librashader-preprocess",
++ "librashader-presets",
++ "rayon",
++]
++
++[[package]]
++name = "librashader-preprocess"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "03ae2c834344bb819aa55d75c2b9a7c0e8efb3dd8f413d5ed1ddd29e65218840"
++dependencies = [
++ "encoding_rs",
++ "librashader-common",
++ "nom",
++ "serde",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "librashader-presets"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "377ed24af76a15315a136512eb0a258b4bf9456abfe95f3bbf0ed656d83c0994"
++dependencies = [
++ "librashader-common",
++ "librashader-preprocess",
++ "nom",
++ "nom_locate",
++ "num-traits",
++ "once_cell",
++ "regex",
++ "serde",
++ "thiserror 2.0.21",
++ "vec_extract_if_polyfill",
++]
++
++[[package]]
++name = "librashader-reflect"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "819de04398d5bc53bde506421f405859fa98d12e48a2ac2092a85f28fc93521e"
++dependencies = [
++ "bitflags 2.13.2",
++ "bytemuck",
++ "glslang",
++ "librashader-common",
++ "librashader-pack",
++ "librashader-preprocess",
++ "librashader-presets",
++ "naga",
++ "rspirv",
++ "rustc-hash 2.1.5",
++ "serde",
++ "spirv",
++ "spirv-cross2",
++ "spirv-to-dxil",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "librashader-runtime"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "496ed2a429cbd1fceef068eafeceff64b4e3942fd63f4db783ab188e025450b8"
++dependencies = [
++ "arc-swap",
++ "array-concat",
++ "bit-set 0.8.0",
++ "bytemuck",
++ "image",
++ "librashader-common",
++ "librashader-pack",
++ "librashader-preprocess",
++ "librashader-presets",
++ "librashader-reflect",
++ "num-traits",
++]
++
++[[package]]
++name = "librashader-runtime-d3d11"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ac1cc3cc86d8667f6dc61d679c4132a248dbd8193cda226ff694f892c7db28ca"
++dependencies = [
++ "array-concat",
++ "bytemuck",
++ "librashader-cache",
++ "librashader-common",
++ "librashader-pack",
++ "librashader-preprocess",
++ "librashader-presets",
++ "librashader-reflect",
++ "librashader-runtime",
++ "microseh",
++ "rayon",
++ "thiserror 2.0.21",
++ "windows",
++]
++
++[[package]]
++name = "librashader-runtime-d3d9"
++version = "0.12.1"
++dependencies = [
++ "array-concat",
++ "bytemuck",
++ "librashader-cache",
++ "librashader-common",
++ "librashader-pack",
++ "librashader-preprocess",
++ "librashader-presets",
++ "librashader-reflect",
++ "librashader-runtime",
++ "num-traits",
++ "rayon",
++ "thiserror 2.0.21",
++ "windows",
++ "windows-core",
++ "windows-numerics",
++]
++
++[[package]]
++name = "librashader-runtime-gl"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "acb9210eab8cf808c7aa2d6ae27ebcac0ceab311d663381dbef58fd9531d112f"
++dependencies = [
++ "array-init",
++ "bytemuck",
++ "glow",
++ "librashader-cache",
++ "librashader-common",
++ "librashader-pack",
++ "librashader-preprocess",
++ "librashader-presets",
++ "librashader-reflect",
++ "librashader-runtime",
++ "rayon",
++ "spirv-cross2",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "librashader-runtime-vk"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4902ffe51eeefcbb00463558c2f5493be6c334eab60befa4afaad215411c4f76"
++dependencies = [
++ "array-concat",
++ "ash",
++ "bytemuck",
++ "gpu-allocator",
++ "librashader-cache",
++ "librashader-common",
++ "librashader-pack",
++ "librashader-preprocess",
++ "librashader-presets",
++ "librashader-reflect",
++ "librashader-runtime",
++ "parking_lot",
++ "rayon",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "libredox"
++version = "0.1.25"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
++dependencies = [
++ "libc",
++]
++
++[[package]]
++name = "linked-hash-map"
++version = "0.5.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0717cef1bc8b636c6e1c1bbdefc09e6322da8a9321966e8928ef80d20f7f770f"
++
++[[package]]
++name = "lock_api"
++version = "0.4.14"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
++dependencies = [
++ "scopeguard",
++]
++
++[[package]]
++name = "log"
++version = "0.4.35"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
++
++[[package]]
++name = "mach-siegbert-vogt-dxcsa"
++version = "0.1.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7d3e62358869047ad84e507d5bcd47e7f3917629947ba34ac0b3e5969db00a7b"
++dependencies = [
++ "bytemuck",
++]
++
++[[package]]
++name = "mach2"
++version = "0.4.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
++dependencies = [
++ "libc",
++]
++
++[[package]]
++name = "memchr"
++version = "2.8.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
++
++[[package]]
++name = "microseh"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2c21a3b5df1f93ad17fea4bdf3c99fbd841cda0d4102cd42a6003ff3fdf89b59"
++dependencies = [
++ "cc",
++]
++
++[[package]]
++name = "miniz_oxide"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
++dependencies = [
++ "adler2",
++ "simd-adler32",
++]
++
++[[package]]
++name = "miniz_oxide"
++version = "0.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
++dependencies = [
++ "adler2",
++ "simd-adler32",
++]
++
++[[package]]
++name = "mmap-fixed-fixed"
++version = "0.1.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0681853891801e4763dc252e843672faf32bcfee27a0aa3b19733902af450acc"
++dependencies = [
++ "libc",
++ "winapi",
++]
++
++[[package]]
++name = "moxcms"
++version = "0.8.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
++dependencies = [
++ "num-traits",
++ "pxfm",
++]
++
++[[package]]
++name = "multiversion_no_op"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
++
++[[package]]
++name = "naga"
++version = "30.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fd0dd362bf26c0ffdd143df6da66a25d287e196eff482f117771010b207ad163"
++dependencies = [
++ "arrayvec",
++ "bit-set 0.10.0",
++ "bitflags 2.13.2",
++ "cfg-if",
++ "cfg_aliases",
++ "codespan-reporting",
++ "half",
++ "hashbrown 0.17.2",
++ "indexmap",
++ "libm",
++ "log",
++ "naga-types",
++ "num-traits",
++ "once_cell",
++ "petgraph",
++ "rustc-hash 1.1.0",
++ "serde",
++ "spirv",
++ "thiserror 2.0.21",
++ "unicode-ident",
++]
++
++[[package]]
++name = "naga-types"
++version = "30.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "14474170feb673cfb18b3565111a9869797cc1d290fb9ec969c53f5e1e231c6d"
++dependencies = [
++ "hashbrown 0.17.2",
++ "indexmap",
++ "rustc-hash 1.1.0",
++ "serde",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "nom"
++version = "8.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
++dependencies = [
++ "memchr",
++]
++
++[[package]]
++name = "nom_locate"
++version = "5.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0b577e2d69827c4740cba2b52efaad1c4cc7c73042860b199710b3575c68438d"
++dependencies = [
++ "bytecount",
++ "memchr",
++ "nom",
++]
++
++[[package]]
++name = "num-derive"
++version = "0.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "num-traits"
++version = "0.2.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
++dependencies = [
++ "autocfg",
++ "libm",
++]
++
++[[package]]
++name = "once_cell"
++version = "1.21.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
++
++[[package]]
++name = "parking_lot"
++version = "0.12.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
++dependencies = [
++ "lock_api",
++ "parking_lot_core",
++]
++
++[[package]]
++name = "parking_lot_core"
++version = "0.9.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "redox_syscall",
++ "smallvec",
++ "windows-link",
++]
++
++[[package]]
++name = "persy"
++version = "1.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a911a7866c65e0821ea256d32dd5593c6aa08e71124ae0c3842308d6abee6041"
++dependencies = [
++ "crc",
++ "data-encoding",
++ "fs2",
++ "linked-hash-map",
++ "rand",
++ "thiserror 2.0.21",
++ "unsigned-varint",
++ "zigzag",
++]
++
++[[package]]
++name = "petgraph"
++version = "0.8.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
++dependencies = [
++ "fixedbitset",
++ "hashbrown 0.15.5",
++ "indexmap",
++]
++
++[[package]]
++name = "pin-project-lite"
++version = "0.2.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
++
++[[package]]
++name = "platform-dirs"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e188d043c1a692985f78b5464853a263f1a27e5bd6322bad3a4078ee3c998a38"
++dependencies = [
++ "dirs-next",
++]
++
++[[package]]
++name = "png"
++version = "0.18.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
++dependencies = [
++ "bitflags 2.13.2",
++ "crc32fast",
++ "fdeflate",
++ "flate2",
++ "miniz_oxide 0.8.9",
++]
++
++[[package]]
++name = "presser"
++version = "0.3.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
++
++[[package]]
++name = "prisma-shader"
++version = "0.1.0"
++dependencies = [
++ "librashader",
++ "windows",
++]
++
++[[package]]
++name = "prisma_shader_hook"
++version = "0.1.0"
++dependencies = [
++ "ash",
++ "glow",
++ "librashader",
++ "prisma-shader",
++ "retour",
++ "windows",
++]
++
++[[package]]
++name = "proc-macro2"
++version = "1.0.107"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
++dependencies = [
++ "unicode-ident",
++]
++
++[[package]]
++name = "pxfm"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
++
++[[package]]
++name = "quote"
++version = "1.0.47"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
++dependencies = [
++ "proc-macro2",
++]
++
++[[package]]
++name = "r-efi"
++version = "7.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
++
++[[package]]
++name = "rand"
++version = "0.10.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
++dependencies = [
++ "chacha20",
++ "getrandom 0.4.4",
++ "rand_core",
++]
++
++[[package]]
++name = "rand_core"
++version = "0.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
++
++[[package]]
++name = "rayon"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
++dependencies = [
++ "either",
++ "rayon-core",
++]
++
++[[package]]
++name = "rayon-core"
++version = "1.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
++dependencies = [
++ "crossbeam-deque",
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "redox_syscall"
++version = "0.5.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
++dependencies = [
++ "bitflags 2.13.2",
++]
++
++[[package]]
++name = "redox_users"
++version = "0.4.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ba009ff324d1fc1b900bd1fdb31564febe58a8ccc8a6fdbb93b543d33b13ca43"
++dependencies = [
++ "getrandom 0.2.17",
++ "libredox",
++ "thiserror 1.0.69",
++]
++
++[[package]]
++name = "regex"
++version = "1.13.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
++dependencies = [
++ "aho-corasick",
++ "memchr",
++ "regex-automata",
++ "regex-syntax",
++]
++
++[[package]]
++name = "regex-automata"
++version = "0.4.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
++dependencies = [
++ "aho-corasick",
++ "memchr",
++ "regex-syntax",
++]
++
++[[package]]
++name = "regex-syntax"
++version = "0.8.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
++
++[[package]]
++name = "region"
++version = "3.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e6b6ebd13bc009aef9cd476c1310d49ac354d36e240cf1bd753290f3dc7199a7"
++dependencies = [
++ "bitflags 1.3.2",
++ "libc",
++ "mach2",
++ "windows-sys",
++]
++
++[[package]]
++name = "retour"
++version = "0.4.0-alpha.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ead4bc8e12d553ff70769c5f5c21f5f4f0e73c0018068a6bb5a3d7d3b9e57ec7"
++dependencies = [
++ "cfg-if",
++ "generic-array",
++ "iced-x86",
++ "libc",
++ "mmap-fixed-fixed",
++ "once_cell",
++ "region",
++ "slice-pool2",
++]
++
++[[package]]
++name = "rspirv"
++version = "0.13.0+sdk-1.4.341.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "091dca2e1d6fd3098417b5ec88e77e80d1ba5945750943419dc976858082c296"
++dependencies = [
++ "rustc-hash 1.1.0",
++ "spirv",
++]
++
++[[package]]
++name = "rustc-hash"
++version = "1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
++
++[[package]]
++name = "rustc-hash"
++version = "2.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
++
++[[package]]
++name = "rustversion"
++version = "1.0.23"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
++
++[[package]]
++name = "scopeguard"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
++
++[[package]]
++name = "serde"
++version = "1.0.230"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
++dependencies = [
++ "serde_core",
++ "serde_derive",
++]
++
++[[package]]
++name = "serde_core"
++version = "1.0.230"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
++dependencies = [
++ "serde_derive",
++]
++
++[[package]]
++name = "serde_derive"
++version = "1.0.230"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "shlex"
++version = "2.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
++
++[[package]]
++name = "simd-adler32"
++version = "0.3.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
++
++[[package]]
++name = "simdutf8"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
++
++[[package]]
++name = "slab"
++version = "0.4.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
++
++[[package]]
++name = "slice-pool2"
++version = "0.4.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7a3d689654af89bdfeba29a914ab6ac0236d382eb3b764f7454dde052f2821f8"
++
++[[package]]
++name = "slotmap"
++version = "1.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
++dependencies = [
++ "version_check",
++]
++
++[[package]]
++name = "smallvec"
++version = "1.16.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
++
++[[package]]
++name = "smartstring"
++version = "1.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3fb72c633efbaa2dd666986505016c32c3044395ceaf881518399d2f4127ee29"
++dependencies = [
++ "autocfg",
++ "static_assertions",
++ "version_check",
++]
++
++[[package]]
++name = "spirv"
++version = "0.4.0+sdk-1.4.341.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
++dependencies = [
++ "bitflags 2.13.2",
++]
++
++[[package]]
++name = "spirv-cross-sys"
++version = "0.7.4+aa217ae"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0d4a12082fc9d2414042b776646d6ed9fd650410f500e611dedd3f713cf7bd1d"
++dependencies = [
++ "bytemuck",
++ "cc",
++ "num-derive",
++ "num-traits",
++]
++
++[[package]]
++name = "spirv-cross2"
++version = "0.7.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a95a3933e4d55d029b09cd3b1ce91a6b52a6cec0a7659aa4a4aeffddc260836f"
++dependencies = [
++ "bitflags 2.13.2",
++ "bytemuck",
++ "memchr",
++ "spirv",
++ "spirv-cross-sys",
++ "spirv-cross2-derive",
++ "thiserror 1.0.69",
++]
++
++[[package]]
++name = "spirv-cross2-derive"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "18017a288e6ce64dd5d56510166baeabb01849483555c031f573c091b6934a64"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "spirv-to-dxil"
++version = "0.4.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5a3fb4188c288f0bcf2d6e18a74647a6346ce974c7751ca075de89e4949d4b0e"
++dependencies = [
++ "bytemuck",
++ "mach-siegbert-vogt-dxcsa",
++ "spirv-to-dxil-sys",
++ "thiserror 1.0.69",
++]
++
++[[package]]
++name = "spirv-to-dxil-sys"
++version = "0.4.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "037a06e11f21b121d2aff4575185e1f61486908d1202f91d55997b05fdc51140"
++dependencies = [
++ "build-target",
++ "bytemuck",
++ "cc",
++]
++
++[[package]]
++name = "static_assertions"
++version = "1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
++
++[[package]]
++name = "strumbra"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b498044485e2789b38e047fdb4c7ac827bd72d66407af9e5d15626f9c45364e"
++dependencies = [
++ "serde",
++]
++
++[[package]]
++name = "syn"
++version = "2.0.119"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
++[[package]]
++name = "syn"
++version = "3.0.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
++[[package]]
++name = "thiserror"
++version = "1.0.69"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
++dependencies = [
++ "thiserror-impl 1.0.69",
++]
++
++[[package]]
++name = "thiserror"
++version = "2.0.21"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
++dependencies = [
++ "thiserror-impl 2.0.21",
++]
++
++[[package]]
++name = "thiserror-impl"
++version = "1.0.69"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "thiserror-impl"
++version = "2.0.21"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "typenum"
++version = "1.20.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
++
++[[package]]
++name = "unicode-ident"
++version = "1.0.27"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
++
++[[package]]
++name = "unicode-width"
++version = "0.2.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
++
++[[package]]
++name = "unsigned-varint"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "eb066959b24b5196ae73cb057f45598450d2c5f71460e98c49b738086eff9c06"
++
++[[package]]
++name = "unty"
++version = "0.0.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
++
++[[package]]
++name = "vec_extract_if_polyfill"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "40c9cb5fb67c2692310b6eb3fce7dd4b6e4c9a75be4f2f46b27f0b2b7799759c"
++
++[[package]]
++name = "version_check"
++version = "0.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
++
++[[package]]
++name = "virtue"
++version = "0.0.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
++
++[[package]]
++name = "wasi"
++version = "0.11.1+wasi-snapshot-preview1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
++
++[[package]]
++name = "wasm-bindgen"
++version = "0.2.130"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
++dependencies = [
++ "cfg-if",
++ "rustversion",
++ "wasm-bindgen-macro",
++ "wasm-bindgen-shared",
++]
++
++[[package]]
++name = "wasm-bindgen-macro"
++version = "0.2.130"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
++dependencies = [
++ "quote",
++ "wasm-bindgen-macro-support",
++]
++
++[[package]]
++name = "wasm-bindgen-macro-support"
++version = "0.2.130"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
++dependencies = [
++ "bumpalo",
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++ "wasm-bindgen-shared",
++]
++
++[[package]]
++name = "wasm-bindgen-shared"
++version = "0.2.130"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
++dependencies = [
++ "unicode-ident",
++]
++
++[[package]]
++name = "web-sys"
++version = "0.3.107"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
++dependencies = [
++ "js-sys",
++ "wasm-bindgen",
++]
++
++[[package]]
++name = "winapi"
++version = "0.3.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
++dependencies = [
++ "winapi-i686-pc-windows-gnu",
++ "winapi-x86_64-pc-windows-gnu",
++]
++
++[[package]]
++name = "winapi-i686-pc-windows-gnu"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
++
++[[package]]
++name = "winapi-x86_64-pc-windows-gnu"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
++
++[[package]]
++name = "windows"
++version = "0.62.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
++dependencies = [
++ "windows-collections",
++ "windows-core",
++ "windows-future",
++ "windows-numerics",
++]
++
++[[package]]
++name = "windows-collections"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
++dependencies = [
++ "windows-core",
++]
++
++[[package]]
++name = "windows-core"
++version = "0.62.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
++dependencies = [
++ "windows-implement",
++ "windows-interface",
++ "windows-link",
++ "windows-result",
++ "windows-strings",
++]
++
++[[package]]
++name = "windows-future"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
++dependencies = [
++ "windows-core",
++ "windows-link",
++ "windows-threading",
++]
++
++[[package]]
++name = "windows-implement"
++version = "0.60.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "windows-interface"
++version = "0.59.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "windows-link"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
++
++[[package]]
++name = "windows-numerics"
++version = "0.3.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
++dependencies = [
++ "windows-core",
++ "windows-link",
++]
++
++[[package]]
++name = "windows-result"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
++dependencies = [
++ "windows-link",
++]
++
++[[package]]
++name = "windows-strings"
++version = "0.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
++dependencies = [
++ "windows-link",
++]
++
++[[package]]
++name = "windows-sys"
++version = "0.52.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
++dependencies = [
++ "windows-targets",
++]
++
++[[package]]
++name = "windows-targets"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
++dependencies = [
++ "windows_aarch64_gnullvm",
++ "windows_aarch64_msvc",
++ "windows_i686_gnu",
++ "windows_i686_gnullvm",
++ "windows_i686_msvc",
++ "windows_x86_64_gnu",
++ "windows_x86_64_gnullvm",
++ "windows_x86_64_msvc",
++]
++
++[[package]]
++name = "windows-threading"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
++dependencies = [
++ "windows-link",
++]
++
++[[package]]
++name = "windows_aarch64_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
++
++[[package]]
++name = "windows_aarch64_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
++
++[[package]]
++name = "windows_i686_gnu"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
++
++[[package]]
++name = "windows_i686_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
++
++[[package]]
++name = "windows_i686_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
++
++[[package]]
++name = "windows_x86_64_gnu"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
++
++[[package]]
++name = "windows_x86_64_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
++
++[[package]]
++name = "windows_x86_64_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
++
++[[package]]
++name = "zerocopy"
++version = "0.8.66"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
++dependencies = [
++ "zerocopy-derive",
++]
++
++[[package]]
++name = "zerocopy-derive"
++version = "0.8.66"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "zigzag"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "70b40401a28d86ce16a330b863b86fd7dbee4d7c940587ab09ab8c019f9e3fdf"
++dependencies = [
++ "num-traits",
++]
++
++[[package]]
++name = "zlib-rs"
++version = "0.6.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
++
++[[package]]
++name = "zune-core"
++version = "0.5.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
++
++[[package]]
++name = "zune-jpeg"
++version = "0.5.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
++dependencies = [
++ "zune-core",
++]
+diff --git a/src/app.rs b/src/app.rs
+index a1c36ad..d2df85e 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -5073,36 +5073,24 @@ impl App {
+         self.invalidate();
+     }
+ 
+-    fn tray_menu(&mut self) {
+-        unsafe {
+-            let Ok(menu) = CreatePopupMenu() else { return };
+-            let item = |s: &str| HSTRING::from(crate::i18n::tr(s).as_ref());
+-            let _ = AppendMenuW(menu, MF_STRING, TRAY_OPEN as usize, &item("Abrir o Prisma"));
+-            if self.on(Page::Widget) {
+-                let flag = if self.widget.visible { MF_CHECKED } else { MF_UNCHECKED };
+-                let _ = AppendMenuW(menu, MF_STRING | flag, TRAY_WIDGET as usize, w!("Widget"));
+-            }
+-            if self.on(Page::Optimize) {
+-                let _ = AppendMenuW(menu, MF_STRING, TRAY_OPT as usize, &item("Otimizar agora"));
+-            }
+-            if self.on(Page::Capture) {
+-                let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOT as usize, &item("Tirar foto da área"));
+-            }
+-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+-            let _ = AppendMenuW(menu, MF_STRING, TRAY_EXIT as usize, &item("Sair"));
+-            let mut p = POINT::default();
+-            let _ = GetCursorPos(&mut p);
+-            let _ = SetForegroundWindow(self.hub);
+-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, None, self.hub, None);
+-            let _ = DestroyMenu(menu);
+-            match cmd.0 as u32 {
+-                TRAY_OPEN => self.show_main(),
+-                TRAY_WIDGET => self.toggle_widget(),
+-                TRAY_OPT => self.optimize_prompt(true),
+-                TRAY_SHOT => self.on_hotkey(HK_SHOT),
+-                TRAY_EXIT => PostQuitMessage(0),
+-                _ => {}
+-            }
++    fn tray_spec(&self) -> (HWND, bool, bool, bool, bool) {
++        (
++            self.hub,
++            self.on(Page::Widget),
++            self.widget.visible,
++            self.on(Page::Optimize),
++            self.on(Page::Capture),
++        )
++    }
++
++    fn run_tray_cmd(&mut self, cmd: u32) {
++        match cmd {
++            TRAY_OPEN => self.show_main(),
++            TRAY_WIDGET => self.toggle_widget(),
++            TRAY_OPT => self.optimize_prompt(true),
++            TRAY_SHOT => self.on_hotkey(HK_SHOT),
++            TRAY_EXIT => unsafe { PostQuitMessage(0) },
++            _ => {}
+         }
+     }
+ }
+@@ -5273,7 +5261,34 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
+                     with(|a| a.show_main());
+                 }
+                 WM_RBUTTONUP => {
+-                    with(|a| a.tray_menu());
++                    // Solta o `RefMut` de `APP` antes de `TrackPopupMenu`, para `WM_TICK`, `prisma-link`,
++                    // `WM_HOTKEY` e `WM_PAINT` continuarem rodando enquanto o menu está aberto.
++                    if let Some((hub, widget_on, widget_vis, opt_on, cap_on)) = with(|a| a.tray_spec()) {
++                        if let Ok(menu) = CreatePopupMenu() {
++                            let item = |s: &str| HSTRING::from(crate::i18n::tr(s).as_ref());
++                            let _ = AppendMenuW(menu, MF_STRING, TRAY_OPEN as usize, &item("Abrir o Prisma"));
++                            if widget_on {
++                                let flag = if widget_vis { MF_CHECKED } else { MF_UNCHECKED };
++                                let _ = AppendMenuW(menu, MF_STRING | flag, TRAY_WIDGET as usize, w!("Widget"));
++                            }
++                            if opt_on {
++                                let _ = AppendMenuW(menu, MF_STRING, TRAY_OPT as usize, &item("Otimizar agora"));
++                            }
++                            if cap_on {
++                                let _ = AppendMenuW(menu, MF_STRING, TRAY_SHOT as usize, &item("Tirar foto da área"));
++                            }
++                            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
++                            let _ = AppendMenuW(menu, MF_STRING, TRAY_EXIT as usize, &item("Sair"));
++                            let mut p = POINT::default();
++                            let _ = GetCursorPos(&mut p);
++                            let _ = SetForegroundWindow(hub);
++                            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, None, hub, None);
++                            let _ = DestroyMenu(menu);
++                            if cmd.0 != 0 {
++                                with(|a| a.run_tray_cmd(cmd.0 as u32));
++                            }
++                        }
++                    }
+                 }
+                 _ => {}
+             }
+diff --git a/src/cfg_bundle.rs b/src/cfg_bundle.rs
+index 1cbb2d1..faf908e 100644
+--- a/src/cfg_bundle.rs
++++ b/src/cfg_bundle.rs
+@@ -333,7 +333,7 @@ fn crc32(data: &[u8]) -> u32 {
+ fn is_forbidden_bundle_name(name: &str) -> bool {
+     let low = name.to_ascii_lowercase();
+     let file = low.rsplit('/').next().unwrap_or(&low);
+-    matches!(file, "identidade.bin" | "aparelhos.tsv" | "client.json" | "servico.tsv")
++    matches!(file, "identidade.bin" | "chaves_ia.bin" | "aparelhos.tsv" | "client.json" | "servico.tsv")
+         || file.ends_with(".key")
+         || file.ends_with(".pem")
+         || file.ends_with(".bin")
+@@ -1713,6 +1713,7 @@ mod tests {
+         assert!(safe_zip_name("C:/windows/x.txt").is_none());
+         assert!(safe_zip_name("files/CON.txt").is_none());
+         assert!(safe_zip_name("files/share/identidade.bin").is_none());
++        assert!(safe_zip_name("files/chaves_ia.bin").is_none());
+         assert!(safe_zip_name("files/aparelhos.tsv").is_none());
+ 
+         // Forja um zip onde o header mente dizendo tamanho pequeno, mas o stream deflate expande acima do teto.
+diff --git a/src/config.rs b/src/config.rs
+index 6173335..c39ebb2 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -909,6 +909,167 @@ type GameLines = std::collections::HashMap<String, String>;
+ static SAVED: std::sync::Mutex<Option<GameLines>> = std::sync::Mutex::new(None);
+ /// Último bloco de `GLOBAL_KEYS` gravado em `save`, para emitir `options_changed("")`.
+ static SAVED_GLOBAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
++/// Últimas chaves de IA gravadas no Cofre/DPAPI, evitando regravar em todo `Config::save()`.
++static SAVED_AI_KEYS: std::sync::Mutex<Option<[String; 4]>> = std::sync::Mutex::new(None);
++
++const AI_CRED_TARGETS: [&str; 4] = [
++    "Prisma/safeupd/gemini",
++    "Prisma/safeupd/deepseek",
++    "Prisma/safeupd/claude",
++    "Prisma/safeupd/chatgpt",
++];
++const AI_DPAPI_ENTROPY: &[u8] = b"Prisma atualizacoes seguras";
++
++fn ai_keys_path() -> PathBuf {
++    data_dir().join("chaves_ia.bin")
++}
++
++fn clean_ai_secret(s: &str) -> String {
++    s.trim().chars().filter(|c| !c.is_control()).collect()
++}
++
++fn pack_ai_keys(keys: &[String; 4]) -> Vec<u8> {
++    let mut out = String::new();
++    for (i, k) in keys.iter().enumerate() {
++        if i > 0 {
++            out.push('\n');
++        }
++        out.push_str(&clean_ai_secret(k));
++    }
++    out.into_bytes()
++}
++
++fn unpack_ai_keys(bytes: &[u8]) -> [String; 4] {
++    let text = String::from_utf8_lossy(bytes);
++    let mut out: [String; 4] = Default::default();
++    for (slot, line) in out.iter_mut().zip(text.split('\n')) {
++        *slot = clean_ai_secret(line);
++    }
++    out
++}
++
++unsafe fn dpapi_ai(data: &[u8], protect: bool) -> Option<Vec<u8>> {
++    use windows::core::w;
++    use windows::Win32::Foundation::{LocalFree, HLOCAL};
++    use windows::Win32::Security::Cryptography::{
++        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
++    };
++    let inp = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
++    let ent = CRYPT_INTEGER_BLOB { cbData: AI_DPAPI_ENTROPY.len() as u32, pbData: AI_DPAPI_ENTROPY.as_ptr() as *mut u8 };
++    let mut out = CRYPT_INTEGER_BLOB::default();
++    let res = if protect {
++        CryptProtectData(&inp, w!("Prisma"), Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
++    } else {
++        CryptUnprotectData(&inp, None, Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
++    };
++    res.ok()?;
++    if out.pbData.is_null() {
++        return None;
++    }
++    let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
++    let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
++    Some(v)
++}
++
++fn cred_read_one(target: &str) -> Option<String> {
++    use windows::core::HSTRING;
++    use windows::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
++    unsafe {
++        let mut p: *mut CREDENTIALW = std::ptr::null_mut();
++        CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, None, &mut p).ok()?;
++        let c = &*p;
++        let blob = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
++            &[]
++        } else {
++            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
++        };
++        let s = String::from_utf8(blob.to_vec()).ok();
++        CredFree(p as *const _);
++        s.map(|v| clean_ai_secret(&v)).filter(|v| !v.is_empty())
++    }
++}
++
++fn cred_write_or_delete(target: &str, secret: &str) -> bool {
++    use windows::core::{HSTRING, PWSTR};
++    use windows::Win32::Security::Credentials::{
++        CredDeleteW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
++    };
++    let clean = clean_ai_secret(secret);
++    if clean.is_empty() {
++        let _ = unsafe { CredDeleteW(&HSTRING::from(target), CRED_TYPE_GENERIC, None) };
++        return true;
++    }
++    let mut t_wide: Vec<u16> = target.encode_utf16().chain([0]).collect();
++    let mut u_wide: Vec<u16> = "Prisma".encode_utf16().chain([0]).collect();
++    let mut blob = clean.into_bytes();
++    let cred = CREDENTIALW {
++        Type: CRED_TYPE_GENERIC,
++        TargetName: PWSTR(t_wide.as_mut_ptr()),
++        UserName: PWSTR(u_wide.as_mut_ptr()),
++        CredentialBlobSize: blob.len() as u32,
++        CredentialBlob: blob.as_mut_ptr(),
++        Persist: CRED_PERSIST_LOCAL_MACHINE,
++        ..Default::default()
++    };
++    unsafe { CredWriteW(&cred, 0).is_ok() }
++}
++
++fn read_dpapi_ai_file() -> Option<[String; 4]> {
++    let raw = std::fs::read(ai_keys_path()).ok()?;
++    let dec = unsafe { dpapi_ai(&raw, false) }?;
++    Some(unpack_ai_keys(&dec))
++}
++
++fn write_dpapi_ai_file(keys: &[String; 4]) {
++    let path = ai_keys_path();
++    if keys.iter().all(|k| k.trim().is_empty()) {
++        let _ = std::fs::remove_file(path);
++        return;
++    }
++    if let Some(enc) = unsafe { dpapi_ai(&pack_ai_keys(keys), true) } {
++        if let Some(d) = path.parent() {
++            let _ = std::fs::create_dir_all(d);
++        }
++        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
++        if std::fs::write(&tmp, &enc).is_ok() && std::fs::rename(&tmp, &path).is_err() {
++            let _ = std::fs::remove_file(&tmp);
++        }
++    }
++}
++
++fn load_secure_ai_keys() -> [String; 4] {
++    if crate::startup::is_installed() {
++        let from_cred: [String; 4] = std::array::from_fn(|i| cred_read_one(AI_CRED_TARGETS[i]).unwrap_or_default());
++        if from_cred.iter().any(|k| !k.is_empty()) {
++            return from_cred;
++        }
++    }
++    read_dpapi_ai_file().unwrap_or_default()
++}
++
++fn save_secure_ai_keys(keys: &[String; 4]) {
++    let clean: [String; 4] = std::array::from_fn(|i| clean_ai_secret(&keys[i]));
++    {
++        let mut guard = SAVED_AI_KEYS.lock().unwrap_or_else(|e| e.into_inner());
++        if guard.as_ref() == Some(&clean) {
++            return;
++        }
++        *guard = Some(clean.clone());
++    }
++    if crate::startup::is_installed() {
++        let mut all_ok = true;
++        for (target, val) in AI_CRED_TARGETS.iter().zip(&clean) {
++            if !cred_write_or_delete(target, val) {
++                all_ok = false;
++            }
++        }
++        if all_ok {
++            let _ = std::fs::remove_file(ai_keys_path());
++            return;
++        }
++    }
++    write_dpapi_ai_file(&clean);
++}
+ 
+ fn global_lines(text: &str) -> String {
+     let mut out = String::new();
+@@ -1008,6 +1169,11 @@ impl Config {
+         let text = match read_text(&config_path()) {
+             Ok(Some(t)) => t,
+             Ok(None) => {
++                if !cfg!(test) && std::env::var_os("PRISMA_CONFIG").is_none() {
++                    let stored = load_secure_ai_keys();
++                    [c.safe_key, c.safe_ds_key, c.safe_claude_key, c.safe_gpt_key] = stored.clone();
++                    *SAVED_AI_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored);
++                }
+                 init_baseline(&c);
+                 return c;
+             }
+@@ -1033,6 +1199,34 @@ impl Config {
+                 c.fs_apps.push(FsApp { exe: p.exe.clone(), path: String::new(), auto: true, kind: 0 });
+             }
+         }
++        if !cfg!(test) && std::env::var_os("PRISMA_CONFIG").is_none() {
++            let legacy_lines_in_ini = text.lines().any(|l| {
++                matches!(
++                    l.split_once('=').map(|(k, _)| k),
++                    Some("safe_key" | "safe_ds_key" | "safe_claude_key" | "safe_gpt_key")
++                )
++            });
++            let had_legacy_values = [&c.safe_key, &c.safe_ds_key, &c.safe_claude_key, &c.safe_gpt_key]
++                .iter()
++                .any(|k| !k.trim().is_empty());
++            let stored = load_secure_ai_keys();
++            let mut merged = stored.clone();
++            for (slot, legacy) in merged.iter_mut().zip([&c.safe_key, &c.safe_ds_key, &c.safe_claude_key, &c.safe_gpt_key]) {
++                let clean = clean_ai_secret(legacy);
++                if !clean.is_empty() {
++                    *slot = clean;
++                }
++            }
++            [c.safe_key, c.safe_ds_key, c.safe_claude_key, c.safe_gpt_key] = merged.clone();
++            if had_legacy_values {
++                save_secure_ai_keys(&merged);
++            } else {
++                *SAVED_AI_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(merged);
++            }
++            if legacy_lines_in_ini {
++                let _ = write_safe(&config_path(), &c.text());
++            }
++        }
+         init_baseline(&c);
+         c
+     }
+@@ -1419,10 +1613,6 @@ impl Config {
+         let _ = writeln!(s, "upd_found={}", self.upd_found);
+         let _ = writeln!(s, "safe_every={}", self.safe_every);
+         let _ = writeln!(s, "safe_wait={}", self.safe_wait);
+-        let _ = writeln!(s, "safe_key={}", self.safe_key);
+-        let _ = writeln!(s, "safe_ds_key={}", self.safe_ds_key);
+-        let _ = writeln!(s, "safe_claude_key={}", self.safe_claude_key);
+-        let _ = writeln!(s, "safe_gpt_key={}", self.safe_gpt_key);
+         let _ = writeln!(s, "safe_ais={}", self.safe_ais);
+         let _ = writeln!(s, "seen_version={}", self.seen_version);
+         let _ = writeln!(s, "welcome={}", b(self.welcome));
+@@ -1544,6 +1734,12 @@ impl Config {
+             std::thread::sleep(std::time::Duration::from_millis(100));
+         }
+         if !cfg!(test) && std::env::var_os("PRISMA_CONFIG").is_none() {
++            save_secure_ai_keys(&[
++                self.safe_key.clone(),
++                self.safe_ds_key.clone(),
++                self.safe_claude_key.clone(),
++                self.safe_gpt_key.clone(),
++            ]);
+             let games: Vec<String> = self.meter_games.iter().map(|g| g.exe.clone()).collect();
+             crate::stream::Opts::save_games(&games);
+         }
+@@ -1935,6 +2131,31 @@ mod tests {
+         assert_eq!(guard.files_dest, orig);
+     }
+ 
++    #[test]
++    fn ai_keys_never_written_to_ini_text_and_legacy_lines_still_parse() {
++        let mut c = Config::default();
++        c.safe_key = "AIzaSyTestGemini".into();
++        c.safe_ds_key = "sk-ds-test".into();
++        c.safe_claude_key = "sk-ant-test".into();
++        c.safe_gpt_key = "sk-gpt-test".into();
++        let ini = c.text();
++        for forbidden in ["safe_key=", "safe_ds_key=", "safe_claude_key=", "safe_gpt_key=", "AIzaSyTestGemini", "sk-ds-test", "sk-ant-test", "sk-gpt-test"] {
++            assert!(!ini.contains(forbidden), "chave vazou em config.ini: {forbidden}");
++        }
++        let packed = pack_ai_keys(&[c.safe_key.clone(), c.safe_ds_key.clone(), c.safe_claude_key.clone(), c.safe_gpt_key.clone()]);
++        let unpacked = unpack_ai_keys(&packed);
++        assert_eq!(unpacked, ["AIzaSyTestGemini", "sk-ds-test", "sk-ant-test", "sk-gpt-test"]);
++        if let Some(enc) = unsafe { dpapi_ai(&packed, true) } {
++            assert_ne!(enc, packed);
++            let dec = unsafe { dpapi_ai(&enc, false) }.expect("DPAPI unprotect");
++            assert_eq!(unpack_ai_keys(&dec), unpacked);
++        }
++        let mut legacy = Config::default();
++        legacy.parse_lines("safe_key=AIzaLegacy\nsafe_gpt_key=sk-legacy\n");
++        assert_eq!(legacy.safe_key, "AIzaLegacy");
++        assert_eq!(legacy.safe_gpt_key, "sk-legacy");
++    }
++
+     #[test]
+     fn global_keys_trigger_change_detection() {
+         let mut c = Config::default();
+diff --git a/src/downloads/bridge.rs b/src/downloads/bridge.rs
+index b2748ed..3f8f5d9 100644
+--- a/src/downloads/bridge.rs
++++ b/src/downloads/bridge.rs
+@@ -150,15 +150,39 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<(Str
+     Some((method, path, headers, body))
+ }
+ 
+-fn write_json(stream: &mut TcpStream, status: &str, json: &str) {
++/// Aceita apenas chamadas sem `Origin` (worker/CLI local) ou vindas da própria extensão do Prisma,
++/// impedindo que páginas web arbitrárias sondem `127.0.0.1:17890` via CORS no navegador.
++fn allowed_cors_origin(origin: Option<&str>) -> Result<Option<&str>, ()> {
++    let Some(o) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
++        return Ok(None);
++    };
++    let chr = format!("chrome-extension://{}", super::ext_install::CHROMIUM_EXT_ID);
++    let is_moz = o.strip_prefix("moz-extension://").is_some_and(|rest| {
++        let host = rest.trim_end_matches('/');
++        !host.is_empty() && !host.contains('/') && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
++    });
++    if o.eq_ignore_ascii_case(&chr) || is_moz {
++        Ok(Some(o))
++    } else {
++        Err(())
++    }
++}
++
++fn write_json(stream: &mut TcpStream, status: &str, cors_origin: Option<&str>, json: &str) {
++    let cors = match cors_origin {
++        Some(origin) => format!(
++            "Access-Control-Allow-Origin: {origin}\r\n\
++            Vary: Origin\r\n\
++            Access-Control-Allow-Headers: Content-Type, X-Prisma-Token\r\n\
++            Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
++        ),
++        None => String::new(),
++    };
+     let resp = format!(
+         "HTTP/1.1 {status}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+-        Access-Control-Allow-Origin: *\r\n\
+-        Access-Control-Allow-Headers: Content-Type, X-Prisma-Token\r\n\
+-        Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+-        Connection: close\r\n\r\n{json}",
++        {cors}Connection: close\r\n\r\n{json}",
+         json.len()
+     );
+     let _ = stream.write_all(resp.as_bytes());
+@@ -168,8 +192,16 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
+     let Some((method, path, headers, body)) = read_http_request(&mut stream) else {
+         return;
+     };
++    let raw_origin = headers
++        .iter()
++        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
++        .map(|(_, v)| v.as_str());
++    let Ok(cors_origin) = allowed_cors_origin(raw_origin) else {
++        write_json(&mut stream, "403 Forbidden", None, r#"{"ok":false,"error":"origem não autorizada"}"#);
++        return;
++    };
+     if method == "OPTIONS" {
+-        write_json(&mut stream, "204 No Content", "");
++        write_json(&mut stream, "204 No Content", cors_origin, "");
+         return;
+     }
+ 
+@@ -179,7 +211,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
+         .map(|(_, v)| v.as_str())
+         .unwrap_or("");
+     if !ct_eq(token, expected_token) {
+-        write_json(&mut stream, "401 Unauthorized", r#"{"ok":false,"error":"token inválido"}"#);
++        write_json(&mut stream, "401 Unauthorized", cors_origin, r#"{"ok":false,"error":"token inválido"}"#);
+         return;
+     }
+ 
+@@ -194,7 +226,7 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
+                 "quality": mgr.video_quality().code(),
+                 "default_dir": mgr.default_dir().to_string_lossy(),
+             });
+-            write_json(&mut stream, "200 OK", &resp.to_string());
++            write_json(&mut stream, "200 OK", cors_origin, &resp.to_string());
+         }
+         ("GET", "/jobs") => {
+             let snap = super::manager().snapshot();
+@@ -215,15 +247,15 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
+                     })
+                 })
+                 .collect();
+-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "jobs": list }).to_string());
++            write_json(&mut stream, "200 OK", cors_origin, &serde_json::json!({ "ok": true, "jobs": list }).to_string());
+         }
+         ("POST", "/enqueue") => {
+             let Ok(req) = serde_json::from_slice::<EnqueueBody>(&body) else {
+-                write_json(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"JSON inválido"}"#);
++                write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"JSON inválido"}"#);
+                 return;
+             };
+             if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+-                write_json(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"URL deve usar http:// ou https://"}"#);
++                write_json(&mut stream, "400 Bad Request", cors_origin, r#"{"ok":false,"error":"URL deve usar http:// ou https://"}"#);
+                 return;
+             }
+             let mirrors: Vec<String> = req
+@@ -246,14 +278,14 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
+             let quality = req.quality.as_deref().and_then(VideoQuality::from_code);
+             match super::manager().enqueue_ex(req.url, mirrors, hdrs, filename, None, force_ytdlp, quality) {
+                 Ok(id) => {
+-                    write_json(&mut stream, "202 Accepted", &serde_json::json!({ "ok": true, "id": id }).to_string());
++                    write_json(&mut stream, "202 Accepted", cors_origin, &serde_json::json!({ "ok": true, "id": id }).to_string());
+                 }
+                 Err(e) => {
+-                    write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "ok": false, "error": e }).to_string());
++                    write_json(&mut stream, "400 Bad Request", cors_origin, &serde_json::json!({ "ok": false, "error": e }).to_string());
+                 }
+             }
+         }
+-        _ => write_json(&mut stream, "404 Not Found", r#"{"ok":false,"error":"rota desconhecida"}"#),
++        _ => write_json(&mut stream, "404 Not Found", cors_origin, r#"{"ok":false,"error":"rota desconhecida"}"#),
+     }
+ }
+ 
+@@ -289,6 +321,17 @@ mod tests {
+             bad_body.len()
+         ));
+         assert!(bad.starts_with("HTTP/1.1 400"));
++
++        let web_origin = send("OPTIONS /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://site-qualquer.exemplo\r\n\r\n");
++        assert!(web_origin.starts_with("HTTP/1.1 403"));
++        assert!(!web_origin.contains("Access-Control-Allow-Origin"));
++
++        let ext_origin = send(&format!(
++            "OPTIONS /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://{}\r\n\r\n",
++            super::super::ext_install::CHROMIUM_EXT_ID
++        ));
++        assert!(ext_origin.starts_with("HTTP/1.1 204"));
++        assert!(ext_origin.contains("Access-Control-Allow-Origin: chrome-extension://"));
+         drop(b);
+     }
+ }
+diff --git a/src/downloads/media.rs b/src/downloads/media.rs
+index b73fc58..652c6c5 100644
+--- a/src/downloads/media.rs
++++ b/src/downloads/media.rs
+@@ -620,6 +620,61 @@ pub fn extract_audio_mp3(ff: &Path, input: &Path, cancel: &AtomicBool) -> Result
+     Err("ffmpeg não gerou áudio MP3".into())
+ }
+ 
++struct TempFileGuard(PathBuf);
++
++impl Drop for TempFileGuard {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
++}
++
++/// Verifica uma única vez por caminho se o `ffmpeg` é versão 7+ (suporta `-/headers <arquivo>`,
++/// mantendo `Cookie` e `Authorization` fora da linha de comando do processo).
++fn ffmpeg_supports_opt_file(ff: &Path) -> bool {
++    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
++    let map = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
++    if let Some(&ok) = map.lock().unwrap_or_else(|e| e.into_inner()).get(ff) {
++        return ok;
++    }
++    let ok = Command::new(ff)
++        .creation_flags(CREATE_NO_WINDOW)
++        .arg("-version")
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .output()
++        .ok()
++        .and_then(|o| {
++            let first = String::from_utf8_lossy(&o.stdout).lines().next()?.to_string();
++            let ver = first.strip_prefix("ffmpeg version ")?.trim_start_matches(['n', 'N', 'v']);
++            let major_str: String = ver.chars().take_while(|c| c.is_ascii_digit()).collect();
++            major_str.parse::<u32>().ok().map(|m| m >= 7)
++        })
++        .unwrap_or(false);
++    map.lock().unwrap_or_else(|e| e.into_inner()).insert(ff.to_path_buf(), ok);
++    ok
++}
++
++/// Formata cabeçalhos HTTP para arquivo `--config-locations` do `yt-dlp` (sem expor Cookies em `argv`).
++fn format_ytdlp_config_headers(headers: &[(String, String)]) -> String {
++    let mut out = String::new();
++    for (k, v) in headers {
++        let kc: String = k.chars().filter(|&c| c != '\r' && c != '\n' && c != ':').collect();
++        let vc: String = v.chars().filter(|&c| c != '\r' && c != '\n').collect();
++        let kt = kc.trim();
++        let vt = vc.trim();
++        if !kt.is_empty()
++            && !vt.is_empty()
++            && !kt.eq_ignore_ascii_case("host")
++            && !kt.eq_ignore_ascii_case("content-length")
++        {
++            let ek = kt.replace('\\', "\\\\").replace('"', "\\\"");
++            let ev = vt.replace('\\', "\\\\").replace('"', "\\\"");
++            out.push_str(&format!("--add-header \"{ek}: {ev}\"\n"));
++        }
++    }
++    out
++}
++
+ fn remux_url_with_ffmpeg(
+     ff: &Path,
+     url: &str,
+@@ -627,19 +682,35 @@ fn remux_url_with_ffmpeg(
+     out: &Path,
+     cancel: &AtomicBool,
+ ) -> Result<PathBuf, String> {
++    if !url.starts_with("http://") && !url.starts_with("https://") {
++        return Err("URL inválida para ffmpeg (esperado http:// ou https://)".into());
++    }
+     let mut cmd = Command::new(ff);
+-    cmd.creation_flags(CREATE_NO_WINDOW).arg("-y");
++    cmd.creation_flags(CREATE_NO_WINDOW)
++        .args(["-y", "-protocol_whitelist", "http,https,tcp,tls,crypto"]);
++    let mut _hdr_guard: Option<TempFileGuard> = None;
+     if !headers.is_empty() {
+         let mut h = String::new();
+         for (k, v) in headers {
+-            let kc = k.replace(['\r', '\n'], "");
+-            let vc = v.replace(['\r', '\n'], "");
+-            if !kc.is_empty() && !vc.is_empty() {
+-                h.push_str(&format!("{kc}: {vc}\r\n"));
++            let kc: String = k.chars().filter(|&c| c != '\r' && c != '\n' && c != ':').collect();
++            let vc: String = v.chars().filter(|&c| c != '\r' && c != '\n').collect();
++            if !kc.trim().is_empty() && !vc.trim().is_empty() {
++                h.push_str(&format!("{}: {}\r\n", kc.trim(), vc.trim()));
+             }
+         }
+         if !h.is_empty() {
+-            cmd.args(["-headers", &h]);
++            let parent = out.parent().unwrap_or_else(|| Path::new("."));
++            let hdr_path = parent.join(format!(
++                ".prisma-ffhdr-{}-{}.tmp",
++                std::process::id(),
++                YTDLP_WORK_SEQ.fetch_add(1, Relaxed)
++            ));
++            if ffmpeg_supports_opt_file(ff) && std::fs::write(&hdr_path, h.as_bytes()).is_ok() {
++                cmd.arg("-/headers").arg(&hdr_path);
++                _hdr_guard = Some(TempFileGuard(hdr_path));
++            } else {
++                cmd.args(["-headers", &h]);
++            }
+         }
+     }
+     cmd.args(["-i", url, "-c", "copy", "-movflags", "+faststart"]).arg(out);
+@@ -772,20 +843,29 @@ pub fn run_ytdlp_tool(
+     }
+     configure_ytdlp_windows_ca(&mut cmd);
+     // No YouTube, repassar User-Agent/Cookie do navegador quebra os clientes internos do yt-dlp.
++    // Fora dele, grava os cabeçalhos em arquivo temporário dentro de `work_dir` para não expor
++    // `Cookie` na linha de comando do processo (`GetCommandLineW` / Gerenciador de Tarefas).
++    let mut hdr_cfg_guard: Option<TempFileGuard> = None;
+     if !is_youtube_url(url) {
+-        for (k, v) in headers {
+-            let kc = k.replace(['\r', '\n'], "");
+-            let vc = v.replace(['\r', '\n'], "");
+-            if !kc.is_empty() && !vc.is_empty() && !kc.eq_ignore_ascii_case("host") && !kc.eq_ignore_ascii_case("content-length") {
+-                cmd.arg("--add-header").arg(format!("{kc}:{vc}"));
+-            }
++        let cfg_text = format_ytdlp_config_headers(headers);
++        if !cfg_text.is_empty() {
++            let cfg_path = work_dir.join(".prisma-headers.tmp");
++            std::fs::write(&cfg_path, cfg_text.as_bytes())
++                .map_err(|e| format!("gravar cabeçalhos temporários: {e}"))?;
++            cmd.arg("--ignore-config").arg("--config-locations").arg(&cfg_path);
++            hdr_cfg_guard = Some(TempFileGuard(cfg_path));
++        } else {
++            cmd.arg("--ignore-config");
+         }
++    } else {
++        cmd.arg("--ignore-config");
+     }
+     cmd.args([
+         "--print",
+         "before_dl:PRISMA_TITLE:%(title).120s",
+         "--print",
+         "after_move:PRISMA_OUT:%(filepath)s",
++        "--",
+         url,
+     ]);
+     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+@@ -848,6 +928,7 @@ pub fn run_ytdlp_tool(
+         watch_done.store(true, Relaxed);
+         wait_res.map_err(|e| format!("yt-dlp: {e}"))
+     })?;
++    drop(hdr_cfg_guard);
+ 
+     if cancel.load(Relaxed) {
+         return Err("pausado".into());
+@@ -858,13 +939,12 @@ pub fn run_ytdlp_tool(
+     }
+ 
+     let src = final_file
+-        .filter(|p| p.is_file())
++        .filter(|p| !p.to_string_lossy().contains('\u{FFFD}') && p.is_file())
+         .or_else(|| find_single_output_file(&work_dir))
+         .ok_or_else(|| "arquivo final do yt-dlp não encontrado".to_string())?;
+     let fname = src
+         .file_name()
+-        .and_then(|s| s.to_str())
+-        .map(|s| sanitize_filename(s, "video.mp4"))
++        .map(|s| sanitize_filename(&s.to_string_lossy(), "video.mp4"))
+         .unwrap_or_else(|| "video.mp4".into());
+     let dst = unique_path(dest_dir, &fname);
+     std::fs::rename(&src, &dst).map_err(|e| format!("mover vídeo concluído: {e}"))?;
+@@ -895,9 +975,13 @@ fn find_single_output_file(dir: &Path) -> Option<PathBuf> {
+         .map(|e| e.path())
+         .filter(|p| {
+             p.is_file()
+-                && p.file_name()
+-                    .and_then(|s| s.to_str())
+-                    .is_some_and(|n| !n.ends_with(".part") && !n.ends_with(".ytdl") && !n.ends_with(".tmp"))
++                && p.file_name().is_some_and(|s| {
++                    let n = s.to_string_lossy();
++                    !n.starts_with(".prisma-")
++                        && !n.ends_with(".part")
++                        && !n.ends_with(".ytdl")
++                        && !n.ends_with(".tmp")
++                })
+         })
+         .collect();
+     files.sort_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+@@ -1081,6 +1165,20 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
++    #[test]
++    fn gera_config_headers_ytdlp_sem_expor_cookies_em_argv() {
++        let hdrs = vec![
++            ("Cookie".to_string(), "sid=abc\"123; theme=dark\r\nInjected: bad".to_string()),
++            ("Host".to_string(), "ignorado.ex".to_string()),
++            ("Referer".to_string(), "https://video.ex/watch/1".to_string()),
++        ];
++        let cfg = format_ytdlp_config_headers(&hdrs);
++        assert!(!cfg.contains("ignorado.ex"));
++        assert!(!cfg.contains('\r'));
++        assert!(cfg.contains(r#"--add-header "Cookie: sid=abc\"123; theme=darkInjected: bad""#));
++        assert!(cfg.contains(r#"--add-header "Referer: https://video.ex/watch/1""#));
++    }
++
+     #[test]
+     fn qualidade_video_seleciona_m3u8_e_ytdlp() {
+         assert_eq!(VideoQuality::from_code("720p"), Some(VideoQuality::P720));
+@@ -1311,8 +1409,24 @@ if _pem_path and os.path.isfile(_pem_path):
+         pass
+ "#;
+ 
++fn cached_default_windows_ca_bundle() -> Option<(PathBuf, PathBuf)> {
++    static CACHED: std::sync::OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = std::sync::OnceLock::new();
++    let slot = CACHED.get_or_init(|| Mutex::new(None));
++    {
++        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some((pem, plug_dir)) = guard.as_ref() {
++            if pem.is_file() && plug_dir.join("prisma-winca.zip").is_file() {
++                return Some((pem.clone(), plug_dir.clone()));
++            }
++        }
++    }
++    let fresh = ensure_windows_ca_bundle_at(&tools_dir())?;
++    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
++    Some(fresh)
++}
++
+ fn configure_ytdlp_windows_ca(cmd: &mut Command) {
+-    if let Some((pem, plug_dir)) = ensure_windows_ca_bundle_at(&tools_dir()) {
++    if let Some((pem, plug_dir)) = cached_default_windows_ca_bundle() {
+         cmd.args(["--plugin-dirs", "default", "--plugin-dirs"])
+             .arg(&plug_dir)
+             .env("PRISMA_CA_BUNDLE", &pem)
+diff --git a/src/downloads/mod.rs b/src/downloads/mod.rs
+index 42e9fa5..c69b54f 100644
+--- a/src/downloads/mod.rs
++++ b/src/downloads/mod.rs
+@@ -23,13 +23,46 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+ use crate::backup::http::RateLimiter;
+ use bridge::Bridge;
+ use http_engine::{
+-    bitmask_words, choose_block_size, download_to_part, filename_from_url, mark_block_done, probe,
+-    sanitize_filename, BenchResult, DownloadHooks, Session, MAX_CONNS,
++    bitmask_words, choose_block_size, download_to_part, fetch_bytes, filename_from_url, mark_block_done,
++    probe, sanitize_filename, BenchResult, DownloadHooks, Session, MAX_CONNS,
+ };
+ use media::{download_hls, find_tool, is_hls_url, looks_like_video_page, run_ytdlp_tool, tools_dir, unique_path};
+ pub use media::VideoQuality;
+ 
+ pub const YTDLP_RELEASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
++pub const YTDLP_SHA256_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
++
++fn parse_sha256sums_for(text: &str, file_name: &str) -> Option<String> {
++    for line in text.lines() {
++        let mut parts = line.trim().split_whitespace();
++        let hash = parts.next()?;
++        let name = parts.next()?.trim_start_matches('*');
++        if parts.next().is_none()
++            && name.eq_ignore_ascii_case(file_name)
++            && hash.len() == 64
++            && hash.bytes().all(|b| b.is_ascii_hexdigit())
++        {
++            return Some(hash.to_ascii_lowercase());
++        }
++    }
++    None
++}
++
++fn sha256_file_hex(path: &Path) -> Result<String, String> {
++    use std::io::Read;
++    let mut f = std::fs::File::open(path).map_err(|e| format!("abrir arquivo baixado: {e}"))?;
++    let sha = crate::sys::Sha::new().map_err(|e| format!("iniciar SHA-256: {e}"))?;
++    let mut buf = vec![0u8; 64 * 1024];
++    loop {
++        let n = f.read(&mut buf).map_err(|e| format!("ler arquivo baixado: {e}"))?;
++        if n == 0 {
++            break;
++        }
++        sha.add(&buf[..n]).map_err(|e| format!("calcular SHA-256: {e}"))?;
++    }
++    let digest = sha.finish().map_err(|e| format!("finalizar SHA-256: {e}"))?;
++    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
++}
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ pub enum JobKind {
+@@ -1249,6 +1282,10 @@ impl Manager {
+                 let dir = tools_dir();
+                 std::fs::create_dir_all(&dir).map_err(|e| format!("criar pasta tools: {e}"))?;
+                 let session = Arc::new(Session::new()?);
++                let (_, _, sums_raw) = fetch_bytes(&session, YTDLP_SHA256_URL, &[], 512 * 1024)
++                    .map_err(|e| format!("baixar SHA2-256SUMS oficial do yt-dlp: {e}"))?;
++                let expected_sha = parse_sha256sums_for(&String::from_utf8_lossy(&sums_raw), "yt-dlp.exe")
++                    .ok_or_else(|| "hash oficial de yt-dlp.exe ausente em SHA2-256SUMS".to_string())?;
+                 let info = probe(&session, YTDLP_RELEASE_URL, &[])?;
+                 let part = dir.join("yt-dlp.exe.prisma-part");
+                 let dst = dir.join("yt-dlp.exe");
+@@ -1282,6 +1319,17 @@ impl Manager {
+                     &mask,
+                     &hooks,
+                 )?;
++                let actual_sha = sha256_file_hex(&part).inspect_err(|_| {
++                    let _ = std::fs::remove_file(&part);
++                })?;
++                if actual_sha != expected_sha {
++                    let _ = std::fs::remove_file(&part);
++                    return Err(format!(
++                        "verificação SHA-256 do yt-dlp.exe falhou (esperado {}, obtido {})",
++                        &expected_sha[..12],
++                        &actual_sha[..12]
++                    ));
++                }
+                 let _ = std::fs::remove_file(&dst);
+                 std::fs::rename(&part, &dst).map_err(|e| format!("instalar yt-dlp.exe: {e}"))?;
+                 Ok(())
+@@ -1445,4 +1493,18 @@ mod tests {
+         }
+         let _ = std::fs::remove_dir_all(&base);
+     }
++
++    #[test]
++    fn extrai_hash_oficial_ytdlp_do_sha256sums() {
++        let sample = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  yt-dlp\n4ECF269CF8D492DF9A1E5C8B52658A2B531BB18CB7739045229707FA3D8C76B6  yt-dlp.exe\nfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *yt-dlp_min.exe\n";
++        assert_eq!(
++            parse_sha256sums_for(sample, "yt-dlp.exe").as_deref(),
++            Some("4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6")
++        );
++        assert_eq!(
++            parse_sha256sums_for(sample, "yt-dlp_min.exe").as_deref(),
++            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
++        );
++        assert!(parse_sha256sums_for("hash_curto  yt-dlp.exe\n", "yt-dlp.exe").is_none());
++    }
+ }
+diff --git a/src/i18n.rs b/src/i18n.rs
+index 519347e..4f39297 100644
+--- a/src/i18n.rs
++++ b/src/i18n.rs
+@@ -28,10 +28,19 @@ struct Pattern {
+ struct Table {
+     exact: HashMap<&'static str, &'static str>,
+     patterns: Vec<Pattern>,
++    /// Índices em `patterns` agrupados pelo 1º byte do prefixo fixo (preservando ordem de especificidade).
++    by_first: HashMap<u8, Vec<usize>>,
++    /// Índices de padrões que começam direto com `{}` (prefixo vazio).
++    leading_hole: Vec<usize>,
+ }
+ 
+ fn build(src: &'static str) -> Table {
+-    let mut t = Table { exact: HashMap::new(), patterns: Vec::new() };
++    let mut t = Table {
++        exact: HashMap::new(),
++        patterns: Vec::new(),
++        by_first: HashMap::new(),
++        leading_hole: Vec::new(),
++    };
+     for line in src.lines() {
+         let Some((pt, to)) = line.split_once('\t') else { continue };
+         if pt.contains("{}") {
+@@ -42,6 +51,13 @@ fn build(src: &'static str) -> Table {
+     }
+     // O padrão com mais texto fixo é o mais específico.
+     t.patterns.sort_by_key(|p| std::cmp::Reverse(p.parts.iter().map(|s| s.len()).sum::<usize>()));
++    for (idx, p) in t.patterns.iter().enumerate() {
++        if let Some(&b0) = p.parts.first().and_then(|first| first.as_bytes().first()) {
++            t.by_first.entry(b0).or_default().push(idx);
++        } else {
++            t.leading_hole.push(idx);
++        }
++    }
+     t
+ }
+ 
+@@ -75,8 +91,13 @@ pub fn system_lang() -> u8 {
+ }
+ 
+ pub fn set_lang(lang: u8) {
+-    LANG.store(if (lang as usize) < NAMES.len() { lang } else { EN }, Ordering::Relaxed);
+-    CACHE.with(|c| c.borrow_mut().clear());
++    let next = if (lang as usize) < NAMES.len() { lang } else { EN };
++    LANG.store(next, Ordering::Relaxed);
++    CACHE.with(|c| {
++        let mut c = c.borrow_mut();
++        c.0 = next;
++        c.1.clear();
++    });
+ }
+ 
+ pub fn lang() -> u8 {
+@@ -148,13 +169,46 @@ fn tables() -> impl Iterator<Item = &'static Table> {
+     std::iter::once(table(l)).chain((l != EN).then(|| table(EN)))
+ }
+ 
++fn match_in_table<'a>(t: &'static Table, s: &'a str) -> Option<(&'static str, Vec<&'a str>)> {
++    let Some(&b0) = s.as_bytes().first() else {
++        return None;
++    };
++    let pref = t.by_first.get(&b0).map(Vec::as_slice).unwrap_or(&[]);
++    let hole = t.leading_hole.as_slice();
++    let (mut i, mut j) = (0, 0);
++    while i < pref.len() || j < hole.len() {
++        let idx = match (pref.get(i), hole.get(j)) {
++            (Some(&a), Some(&b)) if a <= b => {
++                i += 1;
++                a
++            }
++            (Some(_), Some(&b)) => {
++                j += 1;
++                b
++            }
++            (Some(&a), None) => {
++                i += 1;
++                a
++            }
++            (None, Some(&b)) => {
++                j += 1;
++                b
++            }
++            (None, None) => break,
++        };
++        let p = &t.patterns[idx];
++        if let Some(caps) = captures(p, s) {
++            return Some((p.to, caps));
++        }
++    }
++    None
++}
++
+ fn dynamic(s: &str, depth: u8) -> Option<String> {
+     for t in tables() {
+-        for p in &t.patterns {
+-            if let Some(caps) = captures(p, s) {
+-                let caps: Vec<String> = caps.iter().map(|c| translate(c, depth + 1).unwrap_or_else(|| c.to_string())).collect();
+-                return Some(fill(p.to, &caps));
+-            }
++        if let Some((to, caps)) = match_in_table(t, s) {
++            let caps: Vec<String> = caps.iter().map(|c| translate(c, depth + 1).unwrap_or_else(|| c.to_string())).collect();
++            return Some(fill(to, &caps));
+         }
+     }
+     None
+@@ -176,12 +230,14 @@ fn translate(s: &str, depth: u8) -> Option<String> {
+ }
+ 
+ thread_local! {
+-    static CACHE: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
++    /// `(idioma_do_cache, mapa)`: se outra thread chamar `set_lang`, esta invalida o próprio mapa na hora.
++    static CACHE: RefCell<(u8, HashMap<String, Option<String>>)> = RefCell::new((PT, HashMap::new()));
+ }
+ 
+ /// Texto no idioma atual. Sem tradução, devolve o original: nomes de programas, por exemplo.
+ pub fn tr(s: &str) -> Cow<'_, str> {
+-    if lang() == PT {
++    let cur_lang = lang();
++    if cur_lang == PT {
+         return Cow::Borrowed(s);
+     }
+     if let Some(to) = exact(s) {
+@@ -189,19 +245,23 @@ pub fn tr(s: &str) -> Cow<'_, str> {
+     }
+     CACHE.with(|c| {
+         let mut c = c.borrow_mut();
+-        if let Some(v) = c.get(s) {
++        if c.0 != cur_lang {
++            c.0 = cur_lang;
++            c.1.clear();
++        }
++        if let Some(v) = c.1.get(s) {
+             return v.as_ref().map_or(Cow::Borrowed(s), |e| Cow::Owned(e.clone()));
+         }
+         // Números mudam a cada segundo: o cache não pode crescer para sempre.
+-        if c.len() > 4096 {
+-            c.clear();
++        if c.1.len() > 4096 {
++            c.1.clear();
+         }
+         let v = dynamic(s, 0);
+         #[cfg(debug_assertions)]
+         if v.is_none() {
+             note_missing(s);
+         }
+-        c.insert(s.to_string(), v.clone());
++        c.1.insert(s.to_string(), v.clone());
+         v.map_or(Cow::Borrowed(s), Cow::Owned)
+     })
+ }
+@@ -240,4 +300,15 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn indice_de_padroes_equivale_a_varredura_linear_em_especificidade() {
++        let sample = "a {}\tA {1}\na {} longo\tAL {1}\n{} sufixo\tS {1}\n{} sufixo maior\tSM {1}\n";
++        let t = super::build(sample);
++        for probe in ["a teste longo", "a curto", "item sufixo maior", "item sufixo", "sem match"] {
++            let linear = t.patterns.iter().find_map(|p| super::captures(p, probe).map(|c| (p.to, c)));
++            let indexed = super::match_in_table(&t, probe);
++            assert_eq!(indexed, linear, "divergência para {probe:?}");
++        }
++    }
+ }
+diff --git a/src/ui/gfx.rs b/src/ui/gfx.rs
+index b59b830..8f120fa 100644
+--- a/src/ui/gfx.rs
++++ b/src/ui/gfx.rs
+@@ -98,7 +98,7 @@ pub const VIOLET: Color = rgb(0xa98bff);
+ pub const SHEEN: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
+ pub const WHITE: Color = rgb(0xffffff);
+ 
+-#[derive(Clone, Copy, PartialEq)]
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+ pub enum Align {
+     Left,
+     Center,
+@@ -111,11 +111,67 @@ pub enum Weight {
+     Semibold,
+ }
+ 
++const TEXT_CACHE_GEN_CAP: usize = 512;
++
++#[derive(Clone, PartialEq, Eq, Hash)]
++struct WidthKey {
++    text: Box<str>,
++    size_tenths: u32,
++    weight: Weight,
++}
++
++#[derive(Clone, PartialEq, Eq, Hash)]
++struct LayoutKey {
++    text: Box<str>,
++    size_tenths: u32,
++    weight: Weight,
++    align: Align,
++    wrap: bool,
++    w_q: u32,
++    h_q: u32,
++}
++
++struct GenCache<K, V> {
++    cur: HashMap<K, V>,
++    prev: HashMap<K, V>,
++}
++
++impl<K: Eq + std::hash::Hash, V: Clone> GenCache<K, V> {
++    fn new() -> Self {
++        Self { cur: HashMap::new(), prev: HashMap::new() }
++    }
++
++    fn get(&mut self, key: &K) -> Option<V> {
++        if let Some(v) = self.cur.get(key) {
++            return Some(v.clone());
++        }
++        if let Some((k, v)) = self.prev.remove_entry(key) {
++            let out = v.clone();
++            if self.cur.len() >= TEXT_CACHE_GEN_CAP {
++                self.prev = std::mem::take(&mut self.cur);
++            }
++            self.cur.insert(k, v);
++            return Some(out);
++        }
++        None
++    }
++
++    fn insert(&mut self, key: K, val: V) {
++        if self.cur.len() >= TEXT_CACHE_GEN_CAP {
++            self.prev = std::mem::take(&mut self.cur);
++        }
++        self.cur.insert(key, val);
++    }
++}
++
+ struct Shared {
+     d2d: ID2D1Factory,
+     dw: IDWriteFactory,
+-    fmts: HashMap<(u32, Weight, bool), IDWriteTextFormat>,
++    fmts: HashMap<(u32, Weight, bool, Align), IDWriteTextFormat>,
+     ellipsis: Option<IDWriteInlineObject>,
++    wide_buf: Vec<u16>,
++    widths: GenCache<WidthKey, f32>,
++    layouts: GenCache<LayoutKey, IDWriteTextLayout>,
+ }
+ 
+ thread_local! {
+@@ -131,7 +187,15 @@ fn shared<T>(f: impl FnOnce(&mut Shared) -> T) -> T {
+                     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("Direct2D");
+                 let dw: IDWriteFactory =
+                     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DirectWrite");
+-                *s = Some(Shared { d2d, dw, fmts: HashMap::new(), ellipsis: None });
++                *s = Some(Shared {
++                    d2d,
++                    dw,
++                    fmts: HashMap::new(),
++                    ellipsis: None,
++                    wide_buf: Vec::with_capacity(128),
++                    widths: GenCache::new(),
++                    layouts: GenCache::new(),
++                });
+             }
+         }
+         f(s.as_mut().unwrap())
+@@ -177,51 +241,64 @@ pub fn factory() -> ID2D1Factory {
+     shared(|s| s.d2d.clone())
+ }
+ 
++#[cfg_attr(not(debug_assertions), allow(dead_code))]
+ fn wide(s: &str) -> Vec<u16> {
+     s.encode_utf16().collect()
+ }
+ 
+-fn format(size: f32, weight: Weight, wrap: bool) -> IDWriteTextFormat {
+-    shared(|s| {
+-        let key = ((size * 10.0) as u32, weight, wrap);
+-        if let Some(f) = s.fmts.get(&key) {
+-            return f.clone();
+-        }
+-        unsafe {
+-            let w = match weight {
+-                Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+-                Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+-            };
+-            let f = s
+-                .dw
+-                .CreateTextFormat(
+-                    w!("Segoe UI Variable Text"),
+-                    None,
+-                    w,
+-                    DWRITE_FONT_STYLE_NORMAL,
+-                    DWRITE_FONT_STRETCH_NORMAL,
+-                    size,
+-                    w!("pt-BR"),
+-                )
+-                .expect("formato de texto");
+-            if wrap {
+-                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+-            } else {
+-                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+-                if s.ellipsis.is_none() {
+-                    s.ellipsis = s.dw.CreateEllipsisTrimmingSign(&f).ok();
+-                }
+-                let trim = DWRITE_TRIMMING {
+-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+-                    delimiter: 0,
+-                    delimiterCount: 0,
+-                };
+-                let _ = f.SetTrimming(&trim, s.ellipsis.as_ref());
++fn create_or_get_format(s: &mut Shared, size: f32, weight: Weight, wrap: bool, align: Align) -> IDWriteTextFormat {
++    let key = ((size * 10.0).round() as u32, weight, wrap, align);
++    if let Some(f) = s.fmts.get(&key) {
++        return f.clone();
++    }
++    unsafe {
++        let w = match weight {
++            Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
++            Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
++        };
++        let f = s
++            .dw
++            .CreateTextFormat(
++                w!("Segoe UI Variable Text"),
++                None,
++                w,
++                DWRITE_FONT_STYLE_NORMAL,
++                DWRITE_FONT_STRETCH_NORMAL,
++                size,
++                w!("pt-BR"),
++            )
++            .expect("formato de texto");
++        let _ = f.SetTextAlignment(match align {
++            Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
++            Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
++            Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
++        });
++        let _ = f.SetParagraphAlignment(if wrap {
++            DWRITE_PARAGRAPH_ALIGNMENT_NEAR
++        } else {
++            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
++        });
++        if wrap {
++            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
++        } else {
++            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
++            if s.ellipsis.is_none() {
++                s.ellipsis = s.dw.CreateEllipsisTrimmingSign(&f).ok();
+             }
+-            s.fmts.insert(key, f.clone());
+-            f
++            let trim = DWRITE_TRIMMING {
++                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
++                delimiter: 0,
++                delimiterCount: 0,
++            };
++            let _ = f.SetTrimming(&trim, s.ellipsis.as_ref());
+         }
+-    })
++        s.fmts.insert(key, f.clone());
++        f
++    }
++}
++
++fn format(size: f32, weight: Weight, wrap: bool) -> IDWriteTextFormat {
++    shared(|s| create_or_get_format(s, size, weight, wrap, Align::Left))
+ }
+ 
+ /// Teste (`PRISMA_OVERFLOW`): o arquivo onde vão os textos que não cabem.
+@@ -326,27 +403,62 @@ fn note_overflow(f: &IDWriteTextFormat, t: &[u16], s: &str, r: Rect, a: Align, w
+     }
+ }
+ 
+-/// Largura de uma linha já traduzida.
++/// Largura de uma linha já traduzida (com cache em 2 gerações para botões e `text_fit_raw`).
+ pub fn measure_raw(text: &str, size: f32, weight: Weight) -> f32 {
+-    let f = format(size, weight, false);
+-    let t = wide(text);
+-    shared(|s| unsafe {
+-        let Ok(layout) = s.dw.CreateTextLayout(&t, &f, 100000.0, 100000.0) else { return 0.0 };
+-        let mut m = DWRITE_TEXT_METRICS::default();
+-        let _ = layout.GetMetrics(&mut m);
+-        m.width
++    if text.is_empty() {
++        return 0.0;
++    }
++    let size_tenths = (size * 10.0).round() as u32;
++    shared(|s| {
++        let key = WidthKey { text: text.into(), size_tenths, weight };
++        if let Some(w) = s.widths.get(&key) {
++            return w;
++        }
++        let f = create_or_get_format(s, size, weight, false, Align::Left);
++        s.wide_buf.clear();
++        s.wide_buf.extend(text.encode_utf16());
++        let w = unsafe {
++            match s.dw.CreateTextLayout(&s.wide_buf, &f, 100000.0, 100000.0) {
++                Ok(layout) => {
++                    let mut m = DWRITE_TEXT_METRICS::default();
++                    let _ = layout.GetMetrics(&mut m);
++                    m.width
++                }
++                Err(_) => 0.0,
++            }
++        };
++        s.widths.insert(key, w);
++        w
+     })
+ }
+ 
+ /// Mede o texto em DIPs (sem traduzir). `max_w` limita a largura quando há quebra de linha.
+ pub fn measure_raw_box(text: &str, size: f32, weight: Weight, max_w: Option<f32>) -> (f32, f32) {
+-    let f = format(size, weight, max_w.is_some());
+-    let t = wide(text);
++    let wrap = max_w.is_some();
++    let mw = max_w.unwrap_or(100000.0).max(0.0);
++    let key = LayoutKey {
++        text: text.into(),
++        size_tenths: (size * 10.0).round() as u32,
++        weight,
++        align: Align::Left,
++        wrap,
++        w_q: if wrap { (mw * 4.0).round() as u32 } else { 0 },
++        h_q: 0,
++    };
+     shared(|s| unsafe {
+-        let layout = s
+-            .dw
+-            .CreateTextLayout(&t, &f, max_w.unwrap_or(100000.0), 100000.0)
+-            .expect("layout de texto");
++        let layout = if let Some(l) = s.layouts.get(&key) {
++            l
++        } else {
++            let f = create_or_get_format(s, size, weight, wrap, Align::Left);
++            s.wide_buf.clear();
++            s.wide_buf.extend(text.encode_utf16());
++            let l = s
++                .dw
++                .CreateTextLayout(&s.wide_buf, &f, mw, 100000.0)
++                .expect("layout de texto");
++            s.layouts.insert(key, l.clone());
++            l
++        };
+         let mut m = DWRITE_TEXT_METRICS::default();
+         let _ = layout.GetMetrics(&mut m);
+         (m.widthIncludingTrailingWhitespace, m.height)
+@@ -718,29 +830,44 @@ impl Canvas {
+     }
+ 
+     fn text_ex(&self, r: Rect, s: &str, size: f32, c: Color, a: Align, wt: Weight, wrap: bool) {
+-        let f = format(size, wt, wrap);
+-        let t = wide(s);
++        if s.is_empty() || r.w <= 0.0 || r.h <= 0.0 {
++            return;
++        }
+         #[cfg(debug_assertions)]
+-        note_overflow(&f, &t, s, r, a, wrap);
+-        unsafe {
+-            let _ = f.SetTextAlignment(match a {
+-                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+-                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+-            });
+-            let _ = f.SetParagraphAlignment(if wrap {
+-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+-            } else {
+-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+-            });
+-            self.rt.DrawText(
+-                &t,
+-                &f,
+-                &r.d2d(),
+-                self.b(c),
+-                D2D1_DRAW_TEXT_OPTIONS_NONE,
+-                DWRITE_MEASURING_MODE_NATURAL,
+-            );
++        if overflow_path().is_some() {
++            let f = shared(|sh| create_or_get_format(sh, size, wt, wrap, a));
++            let t = wide(s);
++            note_overflow(&f, &t, s, r, a, wrap);
++        }
++        let key = LayoutKey {
++            text: s.into(),
++            size_tenths: (size * 10.0).round() as u32,
++            weight: wt,
++            align: a,
++            wrap,
++            w_q: (r.w * 4.0).round() as u32,
++            h_q: (r.h * 4.0).round() as u32,
++        };
++        let layout = shared(|sh| {
++            if let Some(l) = sh.layouts.get(&key) {
++                return Some(l);
++            }
++            let f = create_or_get_format(sh, size, wt, wrap, a);
++            sh.wide_buf.clear();
++            sh.wide_buf.extend(s.encode_utf16());
++            let l = unsafe { sh.dw.CreateTextLayout(&sh.wide_buf, &f, r.w, r.h).ok()? };
++            sh.layouts.insert(key, l.clone());
++            Some(l)
++        });
++        if let Some(l) = layout {
++            unsafe {
++                self.rt.DrawTextLayout(
++                    windows_numerics::Vector2 { X: r.x, Y: r.y },
++                    &l,
++                    self.b(c),
++                    D2D1_DRAW_TEXT_OPTIONS_NONE,
++                );
++            }
+         }
+     }
+ 
+diff --git a/tools/publish.ps1 b/tools/publish.ps1
+index 116c66f..54c2b4c 100644
+--- a/tools/publish.ps1
++++ b/tools/publish.ps1
+@@ -38,11 +38,30 @@ if (-not $env:PRISMA_GDRIVE_CLIENT_ID -or -not $env:PRISMA_GDRIVE_CLIENT_SECRET)
+ if (-not $env:PRISMA_GDRIVE_CLIENT_ID -or -not $env:PRISMA_GDRIVE_CLIENT_SECRET) {
+     throw 'Faltam PRISMA_GDRIVE_CLIENT_ID e PRISMA_GDRIVE_CLIENT_SECRET (ou backup\client.json em %APPDATA%\Prisma) para embutir o cliente do Google Drive na release.'
+ }
+-$env:RUSTUP_HOME = 'K:\rust\rustup'; $env:CARGO_HOME = 'K:\rust\cargo'; $env:PATH = "K:\rust\cargo\bin;$env:PATH"
++if (Test-Path 'K:\rust\cargo\bin') {
++    $env:RUSTUP_HOME = 'K:\rust\rustup'
++    $env:CARGO_HOME = 'K:\rust\cargo'
++    $env:PATH = "K:\rust\cargo\bin;$env:PATH"
++}
++foreach ($lf in 'Cargo.lock', 'hook\Cargo.lock', 'shader-hook\Cargo.lock', 'crates\prisma-apo\Cargo.lock') {
++    if (-not (Test-Path (Join-Path $root $lf))) { throw "Falta $lf versionado para build reproduzível." }
++}
+ # A DLL de shaders sai também em 32 bits, para os jogos de 32 bits.
+ rustup target add i686-pc-windows-msvc
+ cargo test --locked
+-if ($LASTEXITCODE) { throw 'Os testes falharam.' }
++if ($LASTEXITCODE) { throw 'Os testes do binário principal falharam.' }
++foreach ($manifest in @(
++    'crates/prisma-eq/Cargo.toml',
++    'crates/prisma-link/Cargo.toml',
++    'crates/prisma-shader/Cargo.toml',
++    'crates/prisma-apo/Cargo.toml',
++    'hook/Cargo.toml',
++    'shader-hook/Cargo.toml'
++)) {
++    $lockedFlag = if (Test-Path ((Split-Path $manifest) + '\Cargo.lock')) { @('--locked') } else { @() }
++    cargo test @lockedFlag --manifest-path $manifest
++    if ($LASTEXITCODE) { throw "Os testes de $manifest falharam." }
++}
+ cargo build --release --locked
+ if ($LASTEXITCODE) { throw 'A compilação falhou.' }
+ $out = Join-Path ([IO.Path]::GetTempPath()) "prisma-$tag"
+-- 
+2.39.5
+
