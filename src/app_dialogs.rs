@@ -313,7 +313,7 @@ pub(crate) unsafe fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRE
             use crate::pages::shaders as shd;
             let path = match w.0 {
                 shd::PICK_EXE => capture::choose_exe(h),
-                shd::PICK_IMAGE => capture::choose_file(h, "Imagens", w!("*.png;*.jpg;*.jpeg;*.bmp")),
+                shd::PICK_IMAGE => capture::choose_file(h, "Imagens", w!("*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.jxr")),
                 _ => capture::choose_file(h, "Presets de shader", w!("*.slangp")),
             };
             if let Some(path) = path {

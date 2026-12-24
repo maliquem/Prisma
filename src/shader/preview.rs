@@ -101,16 +101,14 @@ fn bars() -> (u32, u32, Vec<u8>) {
     (w as u32, h as u32, px)
 }
 
-/// Abre `.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, `.jxr` (via WIC `capture::load_image` em BGRA),
-/// com fallback para `decode_png`.
+/// Abre `.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, `.jxr` via WIC (`capture::load_image` em BGRA).
 fn load_preview_image(path: &str) -> Res<(u32, u32, Vec<u8>)> {
-    if let Some((w, h, px)) = crate::capture::load_image(path) {
-        if w > 0 && h > 0 && px.len() >= w as usize * h as usize * 4 {
-            return Ok((w, h, px));
-        }
+    if let Err(e) = std::fs::metadata(path) {
+        return Err(format!("{path}: {e}").into());
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let (w, h, px) = crate::ui::icons::decode_png(&bytes).ok_or_else(|| format!("{path}: imagem que não abre"))?;
+    let Some((w, h, px)) = crate::capture::load_image(path) else {
+        return Err(format!("{path}: imagem que não abre (formato não suportado ou codec WIC ausente)").into());
+    };
     if w == 0 || h == 0 || px.len() < w as usize * h as usize * 4 {
         return Err(format!("{path}: imagem vazia ou inválida").into());
     }
@@ -335,18 +333,18 @@ pub fn run(arg: &str) -> Res<()> {
             }
             let mut rc = RECT::default();
             GetClientRect(hwnd, &mut rc)?;
-            let (cw, ch) = (rc.right.max(1) as u32, rc.bottom.max(1) as u32);
-            if IsIconic(hwnd).as_bool() {
+            if IsIconic(hwnd).as_bool() || rc.right <= 0 || rc.bottom <= 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
+            let (cw, ch) = (rc.right as u32, rc.bottom as u32);
             if (cw, ch) != size {
                 swap.ResizeBuffers(2, cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
                 size = (cw, ch);
             }
             // A imagem inteira no meio da janela, na proporção dela.
             let k = (cw as f32 / iw as f32).min(ch as f32 / ih as f32);
-            let (vw, vh) = ((iw as f32 * k).round(), (ih as f32 * k).round());
+            let (vw, vh) = ((iw as f32 * k).round().max(1.0), (ih as f32 * k).round().max(1.0));
             let vp = [((cw as f32 - vw) / 2.0).floor(), ((ch as f32 - vh) / 2.0).floor(), vw, vh];
 
             let (split, update_title) = UI.with(|cell| {

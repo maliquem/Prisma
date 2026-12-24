@@ -89,7 +89,7 @@ impl CachedReader {
         let name = HSTRING::from(cost_name(pid));
         unsafe {
             let map = OpenFileMappingW(FILE_MAP_READ.0, false, &name).ok()?;
-            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, std::mem::size_of::<Cost>());
             if view.Value.is_null() {
                 let _ = CloseHandle(map);
                 return None;

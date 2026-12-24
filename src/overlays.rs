@@ -2368,7 +2368,7 @@ impl Hud {
         }
     }
 
-    pub fn update(&mut self, secs: u64, info: &str, bytes: u64) {
+    pub fn update(&mut self, secs: u64, paused: bool, info: &str, bytes: u64) {
         let mon = focus_monitor();
         let hwnd = self.surface.hwnd;
         let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
@@ -2376,9 +2376,10 @@ impl Hud {
         let y = mon.top + (24.0 * scale) as i32;
         let time = format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
         let line = if bytes > 0 { format!("{info} · {}", fmt_gb(bytes)) } else { info.to_string() };
+        let dot_col = if paused { WARN } else { REC };
         self.surface.paint(x, y, HUD_W, HUD_H, |c, r| {
             c.round(r, r.h / 2.0, rgb(0x0d0f14).alpha(0.86));
-            c.circle(20.0, r.h / 2.0, 5.0, REC);
+            c.circle(20.0, r.h / 2.0, 5.0, dot_col);
             c.text(rect(32.0, 0.0, 70.0, r.h), &time, 14.0, WHITE, Align::Left, Weight::Semibold);
             c.text(rect(106.0, 0.0, 276.0, r.h), &line, 13.0, rgb(0xc5cad6), Align::Left, Weight::Regular);
             let (bx, by) = (r.w - 42.0, 6.0);

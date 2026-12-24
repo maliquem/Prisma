@@ -721,6 +721,7 @@ impl Overlay {
                     }
                 }
                 if ok {
+                    crate::pages::capture::invalidate_recent_captures();
                     if super::load_ext_config().auto_copy_shots && super::copy_to_clipboard(self.hwnd, w, h, &px) {
                         "Foto salva e copiada"
                     } else {

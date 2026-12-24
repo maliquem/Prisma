@@ -147,7 +147,8 @@ fn poll_import_queue(ui: &mut Ui, app: &mut App) -> bool {
         if ed.import.is_none() {
             if let Some(mut next) = (!ed.import_queue.is_empty()).then(|| ed.import_queue.remove(0)) {
                 let list = remap::profiles_arc();
-                next.name = unique_import_name(&next.name, &list, &[]);
+                let queued: Vec<&str> = ed.import_queue.iter().map(|p| p.name.as_str()).collect();
+                next.name = unique_import_name(&next.name, &list, &queued);
                 let runs = collect_runs(&next);
                 ed.import = Some((next, runs, vec![], false));
             } else {
@@ -166,6 +167,9 @@ fn poll_import_queue(ui: &mut Ui, app: &mut App) -> bool {
             break;
         }
         if let Some(&i) = queue.first() {
+            if ui.asking() {
+                break;
+            }
             let path = imp.strings.get(i as usize).cloned().unwrap_or_default();
             let q = if remap::link_ok(&path) { "O perfil {} quer abrir um link. Permitir?" } else { "O perfil {} quer abrir um programa. Permitir?" };
             ui.ask("pp-imp", &tr(q).replace("{}", &imp.name), &path);
@@ -208,11 +212,12 @@ fn poll_import_queue(ui: &mut Ui, app: &mut App) -> bool {
 /// Cola da área de transferência um pacote (`prisma-profile-bundle 1`) ou um perfil único,
 /// passando todo `Out::Run` pela fila de confirmação explícita.
 fn paste_profile_bundle(ui: &mut Ui, app: &mut App) {
-    let Some(text) = crate::capture::clipboard_text(app.hub) else {
+    let Some(text) = crate::capture::clipboard_text_multiline(app.hub, 2 * 1024 * 1024) else {
         app.toast.info("Não há texto na área de transferência");
         return;
     };
-    let parsed = Profile::parse_bundle(&text).or_else(|| Profile::parse(&text).map(|p| vec![p]));
+    let parsed = Profile::parse_bundle(&text)
+        .or_else(|| (text.len() <= 256 * 1024).then(|| Profile::parse(&text)).flatten().map(|p| vec![p]));
     let Some(profiles) = parsed else {
         app.toast.info("O texto copiado não é um pacote de perfis do Prisma");
         return;

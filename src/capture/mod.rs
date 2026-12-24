@@ -519,7 +519,7 @@ pub fn folder_name(name: &str) -> Option<String> {
 
 pub fn new_path(dir: &str, ext: &str) -> String {
     let _ = std::fs::create_dir_all(dir);
-    format!("{dir}\\Prisma_{}.{ext}", stamp())
+    format!("{}\\Prisma_{}.{ext}", dir.trim_end_matches(['\\', '/']), stamp())
 }
 
 pub const IMG_FMT_PNG: u8 = 0;
@@ -656,52 +656,62 @@ fn encode_wic(
         let enc = wic.CreateEncoder(container, std::ptr::null())?;
         let stream = wic.CreateStream()?;
         stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
-        enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let mut frame = None;
-        let mut bag: Option<IPropertyBag2> = None;
-        if jpeg_quality.is_some() {
-            enc.CreateNewFrame(&mut frame, &mut bag)?;
-        } else {
-            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        }
-        let frame = frame.ok_or_else(|| Error::from(E_FAIL))?;
-        if let (Some(q), Some(b)) = (jpeg_quality, bag.as_ref()) {
-            let mut prop_name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
-            let mut prop = PROPBAG2 {
-                pstrName: PWSTR(prop_name.as_mut_ptr()),
-                ..Default::default()
-            };
-            let mut val = VARIANT::from(q);
-            let _ = b.Write(1, &mut prop, &mut val);
-        }
-        frame.Initialize(bag.as_ref())?;
-        frame.SetSize(w, h)?;
-        let mut f = fmt;
-        frame.SetPixelFormat(&mut f)?;
-        if f == fmt || (fmt == GUID_WICPixelFormat32bppBGRA && f == GUID_WICPixelFormat32bppBGR) {
-            frame.WritePixels(h, stride, data)?;
-        } else if fmt == GUID_WICPixelFormat32bppBGRA && f == GUID_WICPixelFormat24bppBGR {
-            let row_bytes = (w as usize).checked_mul(4).ok_or_else(|| Error::from(E_INVALIDARG))?;
-            let mut bgr = Vec::with_capacity(w as usize * h as usize * 3);
-            for row in 0..h as usize {
-                let row_start = row.checked_mul(stride as usize).ok_or_else(|| Error::from(E_INVALIDARG))?;
-                let row_end = row_start.checked_add(row_bytes).ok_or_else(|| Error::from(E_INVALIDARG))?;
-                let row_slice = data.get(row_start..row_end).ok_or_else(|| Error::from(E_INVALIDARG))?;
-                for px in row_slice.chunks_exact(4) {
-                    bgr.push(px[0]);
-                    bgr.push(px[1]);
-                    bgr.push(px[2]);
-                }
+        let write_res: Result<()> = (|| {
+            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            let mut bag: Option<IPropertyBag2> = None;
+            if jpeg_quality.is_some() {
+                enc.CreateNewFrame(&mut frame, &mut bag)?;
+            } else {
+                enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
             }
-            frame.WritePixels(h, w * 3, &bgr)?;
-        } else {
-            let src = wic.CreateBitmapFromMemory(w, h, &fmt, stride, data)?;
-            let conv = wic.CreateFormatConverter()?;
-            conv.Initialize(&src, &f, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-            frame.WriteSource(&conv, std::ptr::null())?;
+            let frame = frame.ok_or_else(|| Error::from(E_FAIL))?;
+            if let (Some(q), Some(b)) = (jpeg_quality, bag.as_ref()) {
+                let mut prop_name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+                let mut prop = PROPBAG2 {
+                    pstrName: PWSTR(prop_name.as_mut_ptr()),
+                    ..Default::default()
+                };
+                let mut val = VARIANT::from(q);
+                let _ = b.Write(1, &mut prop, &mut val);
+            }
+            frame.Initialize(bag.as_ref())?;
+            frame.SetSize(w, h)?;
+            let mut f = fmt;
+            frame.SetPixelFormat(&mut f)?;
+            if f == fmt || (fmt == GUID_WICPixelFormat32bppBGRA && f == GUID_WICPixelFormat32bppBGR) {
+                frame.WritePixels(h, stride, data)?;
+            } else if fmt == GUID_WICPixelFormat32bppBGRA && f == GUID_WICPixelFormat24bppBGR {
+                let row_bytes = (w as usize).checked_mul(4).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                let bgr_stride = w.checked_mul(3).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                let bgr_len = (bgr_stride as usize).checked_mul(h as usize).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                let mut bgr = Vec::with_capacity(bgr_len);
+                for row in 0..h as usize {
+                    let row_start = row.checked_mul(stride as usize).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                    let row_end = row_start.checked_add(row_bytes).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                    let row_slice = data.get(row_start..row_end).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                    for px in row_slice.chunks_exact(4) {
+                        bgr.push(px[0]);
+                        bgr.push(px[1]);
+                        bgr.push(px[2]);
+                    }
+                }
+                frame.WritePixels(h, bgr_stride, &bgr)?;
+            } else {
+                let src = wic.CreateBitmapFromMemory(w, h, &fmt, stride, data)?;
+                let conv = wic.CreateFormatConverter()?;
+                conv.Initialize(&src, &f, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+                frame.WriteSource(&conv, std::ptr::null())?;
+            }
+            frame.Commit()?;
+            enc.Commit()
+        })();
+        drop(enc);
+        drop(stream);
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(path);
         }
-        frame.Commit()?;
-        enc.Commit()
+        write_res
     }
 }
 
@@ -812,6 +822,9 @@ fn build_hdrop_bytes(path: &str) -> Vec<u8> {
 /// Copia uma captura para a área de transferência: fotos vão como imagem DIB (para colar direto),
 /// vídeos/outros vão como arquivo (`CF_HDROP`).
 pub fn copy_file_to_clipboard(owner: HWND, path: &str) -> bool {
+    if !std::path::Path::new(path).is_file() {
+        return false;
+    }
     if matches!(classify_capture_file(path), Some(CaptureKind::Photo)) {
         if let Some((w, h, px)) = load_image(path) {
             if copy_to_clipboard(owner, w, h, &px) {
@@ -846,11 +859,14 @@ pub fn copy_file_to_clipboard(owner: HWND, path: &str) -> bool {
     }
 }
 
-/// Texto copiado, numa linha só.
-pub fn clipboard_text(owner: HWND) -> Option<String> {
+/// Lê texto UTF-16 da área de transferência limitado a `max_u16` code units.
+pub fn clipboard_text_multiline(owner: HWND, max_u16: usize) -> Option<String> {
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Memory::*;
     const CF_UNICODETEXT: u32 = 13;
+    if max_u16 == 0 {
+        return None;
+    }
     unsafe {
         if !open_clipboard_retry(Some(owner)) {
             return None;
@@ -858,23 +874,28 @@ pub fn clipboard_text(owner: HWND) -> Option<String> {
         let out = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
             let mem = HGLOBAL(h.0);
-            let max_u16 = (GlobalSize(mem) / std::mem::size_of::<u16>()).min(4096);
-            if max_u16 == 0 {
+            let avail_u16 = (GlobalSize(mem) / std::mem::size_of::<u16>()).min(max_u16);
+            if avail_u16 == 0 {
                 return None;
             }
             let p = GlobalLock(mem) as *const u16;
             if p.is_null() {
                 return None;
             }
-            let slice = std::slice::from_raw_parts(p, max_u16);
-            let n = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+            let slice = std::slice::from_raw_parts(p, avail_u16);
+            let n = slice.iter().position(|&c| c == 0).unwrap_or(avail_u16);
             let s = String::from_utf16_lossy(&slice[..n]);
             let _ = GlobalUnlock(mem);
-            Some(s.split(['\r', '\n']).next().unwrap_or("").to_string())
+            Some(s)
         })();
         let _ = CloseClipboard();
         out
     }
+}
+
+/// Texto copiado, numa linha só.
+pub fn clipboard_text(owner: HWND) -> Option<String> {
+    clipboard_text_multiline(owner, 4096).map(|s| s.split(['\r', '\n']).next().unwrap_or("").to_string())
 }
 
 /// O bloco de `size` bytes tem o cabeçalho e as `h` linhas de `w` pixels de `bytes` bytes?

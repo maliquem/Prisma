@@ -1361,6 +1361,7 @@ pub fn radial_with_anti(x: f32, y: f32, z: Zone, anti: f32) -> (f32, f32) {
 
 /// Zona morta radial com zona externa: abaixo de `start` é zero, acima de `end` é o máximo, e o
 /// meio é esticado para começar do zero sem salto.
+#[cfg(test)]
 pub fn radial(x: f32, y: f32, z: Zone) -> (f32, f32) {
     radial_with_anti(x, y, z, 0.0)
 }

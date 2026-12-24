@@ -791,7 +791,7 @@ impl HidWriter {
             Ok(()) => Ok(()),
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
                 if WaitForSingleObject(ev, 500) == WAIT_OBJECT_0 {
-                    if GetOverlappedResult(h, &ov, &mut n, false).is_ok() { Ok(()) } else { Err(true) }
+                    if GetOverlappedResult(h, &ov, &mut n, true).is_ok() { Ok(()) } else { Err(true) }
                 } else {
                     trace(|| "escrita sem resposta em 500 ms: cancelada".into());
                     let _ = CancelIoEx(h, Some(&ov));
@@ -984,6 +984,7 @@ impl PadOut {
             t.unpark();
         }
         unsafe { self.writer.close_handle() };
+        LIT.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.0 != self.path);
         self.sent = Want::default();
         self.light_setup = false;
         self.failed = None;

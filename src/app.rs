@@ -1304,6 +1304,7 @@ pub fn shutdown() {
         if a.rec_start.is_some() {
             a.toggle_record(true);
         }
+        capture::set_paused(false);
         a.stop_engine();
         a.cfg.save();
         a.usage.save();
@@ -1312,6 +1313,8 @@ pub fn shutdown() {
         let _ = unsafe { WTSUnRegisterSessionNotification(a.hub) };
         tray_remove(a.hub);
     });
+    capture::set_paused(false);
+    crate::shader::cost::read(0);
 }
 
 unsafe fn tray_add(hub: HWND, add: bool) {
@@ -2011,13 +2014,38 @@ impl App {
         }
     }
 
+    /// Libera o motor se ele já encerrou ou não é motor de replay ativo; se o replay em modo jogo
+    /// estiver ligado, sobe um motor de replay limpo via `replay_changed()`.
+    fn release_engine_after_record(&mut self) {
+        let keep_replay = self.cfg.replay_on
+            && self.detector.mode == Mode::Game
+            && self.engine.as_ref().is_some_and(|e| e.replay && e.status.running.load(Ordering::Relaxed));
+        if !keep_replay {
+            self.stop_engine();
+            self.replay_changed();
+        }
+    }
+
+    pub(crate) fn poll_capture_notice(&mut self) -> bool {
+        let Some(notice) = capture::take_capture_notice() else {
+            return false;
+        };
+        self.end_record_ui();
+        self.release_engine_after_record();
+        self.toast.info(&notice);
+        true
+    }
+
     fn end_record_ui(&mut self) {
         let was = self.rec_start.take().is_some();
+        capture::set_paused(false);
+        let _ = crate::pages::capture::rec_elapsed_secs(false, false);
         self.hud.hide();
         unsafe {
             let _ = KillTimer(Some(self.hub), TIMER_HUD);
         }
         if was {
+            crate::pages::capture::invalidate_recent_captures();
             crate::link::options_changed("");
         }
     }
@@ -2034,12 +2062,11 @@ impl App {
                 e.send(Cmd::StopRecord);
             }
             self.end_record_ui();
-            if !(self.cfg.replay_on && self.detector.mode == Mode::Game) {
-                self.stop_engine();
-            }
+            self.release_engine_after_record();
             self.toast.info(&format!("Gravação salva em {}", self.rec_dir));
             return;
         }
+        let _ = capture::take_capture_notice();
         self.rec_window = window;
         self.rec_hwnd = target.map_or(0, |h| h.0 as isize);
         self.start_engine(false);
@@ -2049,10 +2076,13 @@ impl App {
             e.send(Cmd::Record(path));
         }
         self.rec_start = Some(Instant::now());
+        let _ = crate::pages::capture::rec_elapsed_secs(true, false);
         crate::link::options_changed("");
         self.hud_update();
-        unsafe {
-            SetTimer(Some(self.hub), TIMER_HUD, 1000, None);
+        if self.rec_start.is_some() {
+            unsafe {
+                SetTimer(Some(self.hub), TIMER_HUD, 1000, None);
+            }
         }
     }
 
@@ -2071,18 +2101,24 @@ impl App {
     }
 
     fn hud_update(&mut self) {
+        if self.poll_capture_notice() {
+            return;
+        }
         let Some(t) = self.rec_start else { return };
         let Some(e) = &self.engine else { return };
         let dead = !e.status.running.load(Ordering::Relaxed) && t.elapsed().as_secs() > 2;
         if e.status.failed.load(Ordering::Relaxed) || dead {
             self.end_record_ui();
             self.stop_engine();
+            self.replay_changed();
             self.toast.info("A gravação parou por um erro");
             return;
         }
+        let paused = capture::is_paused();
+        let secs = crate::pages::capture::rec_elapsed_secs(true, paused).unwrap_or(0);
         let info = e.info.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let bytes = e.status.bytes.load(Ordering::Relaxed);
-        self.hud.update(t.elapsed().as_secs(), &info, bytes);
+        self.hud.update(secs, paused, &info, bytes);
     }
 
     /// Começa ou para a gravação de macro: pelo atalho, o radial e a combinação no controle (macro
@@ -2129,6 +2165,7 @@ impl App {
     }
 
     pub fn hud_stop(&mut self) {
+        capture::set_paused(false);
         if self.rec_start.is_some() {
             self.toggle_record(true);
         }
@@ -2703,14 +2740,22 @@ impl App {
     pub(crate) fn save_window_shot(&mut self, h: HWND) -> Option<String> {
         let f = capture::grab_window(h).ok()?;
         let dir = capture::game_dir(&self.cfg.cap_dir, false);
-        let path = capture::new_path(&dir, "png");
-        capture::save_png(&path, f.w, f.h, &f.bgra).ok()?;
+        let ext = capture::load_ext_config();
+        let path = capture::new_path(&dir, capture::image_format_ext(ext.image_format));
+        let written = match capture::encode_image_format(&path, ext.image_format, f.w, f.h, &f.bgra) {
+            Ok(p) => p,
+            Err(_) => {
+                self.toast.info("Não consegui salvar a foto");
+                return None;
+            }
+        };
         if let (true, Some(half)) = (self.cfg.shot_hdr, &f.half) {
             let _ = capture::save_jxr(&capture::new_path(&dir, "jxr"), f.w, f.h, half);
         }
-        self.toast.info("Foto salva e copiada");
-        capture::copy_to_clipboard(self.hub, f.w, f.h, &f.bgra);
-        Some(path)
+        crate::pages::capture::invalidate_recent_captures();
+        let copied = ext.auto_copy_shots && capture::copy_to_clipboard(self.hub, f.w, f.h, &f.bgra);
+        self.toast.info(if copied { "Foto salva e copiada" } else { "Foto salva" });
+        Some(written)
     }
 
     /// Todos os monitores numa foto só, como a área de trabalho.
@@ -2722,20 +2767,32 @@ impl App {
         self.save_shot(capture::grab(capture::cursor_monitor()));
     }
 
-    /// Salva a foto na pasta de capturas (e o JPEG XR, se pedido) e copia.
+    /// Salva a foto na pasta de capturas (e o JPEG XR, se pedido) e copia se configurado.
     fn save_shot(&mut self, f: windows::core::Result<capture::Frame>) {
         let Ok(f) = f else {
             self.toast.info("Não consegui capturar a tela");
             return;
         };
         let dir = capture::game_dir(&self.cfg.cap_dir, false);
-        let path = capture::new_path(&dir, "png");
-        let mut ok = capture::save_png(&path, f.w, f.h, &f.bgra).is_ok();
+        let ext = capture::load_ext_config();
+        let path = capture::new_path(&dir, capture::image_format_ext(ext.image_format));
+        let mut ok = capture::encode_image_format(&path, ext.image_format, f.w, f.h, &f.bgra).is_ok();
         if let (true, Some(half)) = (self.cfg.shot_hdr, &f.half) {
             ok &= capture::save_jxr(&capture::new_path(&dir, "jxr"), f.w, f.h, half).is_ok();
         }
-        capture::copy_to_clipboard(self.hub, f.w, f.h, &f.bgra);
-        self.toast.info(if ok { "Foto salva e copiada" } else { "Não consegui salvar a foto" });
+        if ok {
+            crate::pages::capture::invalidate_recent_captures();
+        }
+        let msg = if ok {
+            if ext.auto_copy_shots && capture::copy_to_clipboard(self.hub, f.w, f.h, &f.bgra) {
+                "Foto salva e copiada"
+            } else {
+                "Foto salva"
+            }
+        } else {
+            "Não consegui salvar a foto"
+        };
+        self.toast.info(msg);
     }
 
     fn volume(&mut self, ch: audio::Change) {
@@ -3993,6 +4050,9 @@ impl App {
         self.cfg.save();
         match page {
             Defaults::Capture => {
+                let def_ext = capture::CaptureExtConfig::default();
+                let _ = capture::save_ext_config(&def_ext);
+                crate::pages::capture::reset_ext_cache(def_ext);
                 self.register_hotkeys();
                 self.replay_changed();
             }

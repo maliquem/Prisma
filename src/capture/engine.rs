@@ -65,6 +65,7 @@ pub struct Handle {
     pub tx: Sender<Cmd>,
     pub status: Arc<Status>,
     pub info: Arc<std::sync::Mutex<String>>,
+    pub replay: bool,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -81,6 +82,7 @@ impl Handle {
 }
 
 pub fn start(cfg: Settings) -> Handle {
+    let replay = cfg.replay_secs > 0;
     let (tx, rx) = channel();
     let status = Arc::new(Status::default());
     let info = Arc::new(std::sync::Mutex::new(String::new()));
@@ -100,7 +102,7 @@ pub fn start(cfg: Settings) -> Handle {
             let _ = MFShutdown();
         })
         .expect("thread de vídeo");
-    Handle { tx, status, info, thread: Some(thread) }
+    Handle { tx, status, info, replay, thread: Some(thread) }
 }
 
 /// Memória do replay: pacotes recentes, a partir de um quadro-chave. Em `Arc` para salvar o
@@ -377,7 +379,7 @@ impl PauseClock {
         self.paused || self.await_keyframe
     }
 
-    fn on_video(&mut self, raw_pts: i64, key: bool) -> Option<i64> {
+    fn on_video(&mut self, raw_pts: i64, key: bool) -> Option<(i64, bool)> {
         if self.paused {
             if self.paused_anchor.is_none() {
                 self.paused_anchor = Some(raw_pts);
@@ -400,7 +402,7 @@ impl PauseClock {
             self.last_raw_video = Some(raw_pts);
             self.last_out_video = Some(adj);
             self.min_audio_pts = Some(adj);
-            return Some(adj);
+            return Some((adj, true));
         }
         let mut adj = raw_pts.saturating_sub(self.offset);
         if let Some(prev) = self.last_out_video {
@@ -408,7 +410,7 @@ impl PauseClock {
         }
         self.last_raw_video = Some(raw_pts);
         self.last_out_video = Some(adj);
-        Some(adj)
+        Some((adj, false))
     }
 
     fn on_audio(&mut self, raw_pts: i64) -> Option<i64> {
@@ -664,12 +666,15 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
             for mut p in out.drain(..) {
                 if cfg.replay_secs > 0 {
                     if let Some(m) = &mut file {
-                        if let Some(adj_pts) = pause_clock.on_video(p.pts, p.key) {
-                            let res = if adj_pts == p.pts {
-                                m.push_video(&p)
-                            } else {
-                                m.push_video(&Pkt { data: p.data.clone(), pts: adj_pts, key: p.key })
-                            };
+                        if let Some((adj_pts, resumed)) = pause_clock.on_video(p.pts, p.key) {
+                            let flush_res = if resumed { m.flush_before(adj_pts) } else { Ok(()) };
+                            let res = flush_res.and_then(|()| {
+                                if adj_pts == p.pts {
+                                    m.push_video(&p)
+                                } else {
+                                    m.push_video(&Pkt { data: p.data.clone(), pts: adj_pts, key: p.key })
+                                }
+                            });
                             if res.is_err() {
                                 status.failed.store(true, Ordering::Relaxed);
                             }
@@ -678,9 +683,10 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
                     }
                     ring.push_video(p, cfg.replay_secs);
                 } else if let Some(m) = &mut file {
-                    if let Some(adj_pts) = pause_clock.on_video(p.pts, p.key) {
+                    if let Some((adj_pts, resumed)) = pause_clock.on_video(p.pts, p.key) {
                         p.pts = adj_pts;
-                        if m.push_video(&p).is_err() {
+                        let flush_res = if resumed { m.flush_before(adj_pts) } else { Ok(()) };
+                        if flush_res.and_then(|()| m.push_video(&p)).is_err() {
                             status.failed.store(true, Ordering::Relaxed);
                         }
                         status.bytes.store(m.bytes, Ordering::Relaxed);
@@ -765,7 +771,10 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
         for p in out.drain(..) {
             if let Some(m) = &mut file {
                 if !pause_clock.is_blocking() {
-                    if let Some(adj_pts) = pause_clock.on_video(p.pts, p.key) {
+                    if let Some((adj_pts, resumed)) = pause_clock.on_video(p.pts, p.key) {
+                        if resumed {
+                            let _ = m.flush_before(adj_pts);
+                        }
                         let _ = m.push_video(&Pkt { data: p.data, pts: adj_pts, key: p.key });
                     }
                 }
@@ -819,9 +828,9 @@ mod tests {
         let mut pc = PauseClock::default();
 
         // Pré-pausa: vídeo e áudio sem deslocamento
-        assert_eq!(pc.on_video(0, true), Some(0));
+        assert_eq!(pc.on_video(0, true), Some((0, false)));
         assert_eq!(pc.on_audio(0), Some(0));
-        assert_eq!(pc.on_video(step, false), Some(step));
+        assert_eq!(pc.on_video(step, false), Some((step, false)));
         assert_eq!(pc.on_audio(step), Some(step));
 
         // 1ª pausa: descarta vídeo e áudio durante 5 s
@@ -837,10 +846,10 @@ mod tests {
         assert_eq!(pc.on_video(resume_raw, false), None);
         assert_eq!(pc.on_audio(resume_raw), None);
 
-        // Primeiro keyframe entra exatamente após o mais tardio entre vídeo e áudio pré-pausa
+        // Primeiro keyframe entra exatamente após o mais tardio entre vídeo e áudio pré-pausa (com sinal de retomada)
         let key_raw = resume_raw + step;
         let expected_after_p1 = (step + step).max(step + AUDIO_FRAME_100NS);
-        assert_eq!(pc.on_video(key_raw, true), Some(expected_after_p1));
+        assert_eq!(pc.on_video(key_raw, true), Some((expected_after_p1, true)));
         assert!(!pc.is_blocking());
         // Áudio logo após o keyframe compartilha o mesmo offset exato
         assert_eq!(pc.on_audio(key_raw + 1000), Some(expected_after_p1 + 1000));
@@ -855,7 +864,7 @@ mod tests {
         assert!(pc.sync_pause(false, step));
         let key2_raw = static_audio_raw + 30_000_000;
         let expected_after_p2 = static_audio_adj + AUDIO_FRAME_100NS;
-        assert_eq!(pc.on_video(key2_raw, true), Some(expected_after_p2));
+        assert_eq!(pc.on_video(key2_raw, true), Some((expected_after_p2, true)));
         assert_eq!(pc.on_audio(key2_raw + 500), Some(expected_after_p2 + 500));
     }
 }

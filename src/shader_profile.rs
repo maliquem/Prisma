@@ -247,6 +247,7 @@ pub fn clone_profile(src: &Path, dst: &Path, exe: &Path, name: &str) -> std::io:
     p.name = name.to_string();
     p.api.clear();
     p.fallback.clear();
+    p.extra.retain(|l| !l.starts_with("fullscreenizer=") && !l.starts_with("fullscreenizer_base="));
     save_game(&p, dst)?;
     Ok(p)
 }
@@ -487,7 +488,7 @@ pub fn save_game(p: &Profile, path: &Path) -> std::io::Result<()> {
 }
 
 /// Remove o perfil de disco e invalida o snapshot em cache.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn delete_game(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)?;
     bump_gen();

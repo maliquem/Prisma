@@ -46,6 +46,13 @@ static REC_TIMER: std::sync::Mutex<RecTimer> = std::sync::Mutex::new(RecTimer {
     running_since: None,
 });
 
+/// Contador de tempo efetivo de gravação (congela enquanto pausada), compartilhado entre HUD e página Captura.
+pub(crate) fn rec_elapsed_secs(recording: bool, paused: bool) -> Option<u64> {
+    REC_TIMER.lock().unwrap_or_else(|e| e.into_inner()).tick(recording, paused)
+}
+
+static RECENT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct CapUiCache {
     prtsc_at: Option<std::time::Instant>,
     prtsc_on: bool,
@@ -54,6 +61,7 @@ struct CapUiCache {
     ext_at: Option<std::time::Instant>,
     ext_cfg: capture::CaptureExtConfig,
     recent_at: Option<std::time::Instant>,
+    recent_gen: u64,
     recent_dir: String,
     recent: Vec<capture::RecentCapture>,
 }
@@ -68,6 +76,7 @@ impl CapUiCache {
             ext_at: None,
             ext_cfg: capture::CaptureExtConfig { image_format: capture::IMG_FMT_PNG, auto_copy_shots: false },
             recent_at: None,
+            recent_gen: u64::MAX,
             recent_dir: String::new(),
             recent: Vec::new(),
         }
@@ -130,22 +139,27 @@ fn set_cached_ext_config(cfg: capture::CaptureExtConfig) {
 }
 
 fn cached_recent_captures(dir: &str) -> Vec<capture::RecentCapture> {
+    let gen = RECENT_GEN.load(std::sync::atomic::Ordering::Relaxed);
     UI_CACHE.with(|c| {
         let mut g = c.borrow_mut();
-        let stale = g.recent_at.is_none_or(|t| t.elapsed() >= CACHE_TTL) || g.recent_dir != dir;
+        let stale = g.recent_gen != gen || g.recent_at.is_none_or(|t| t.elapsed() >= CACHE_TTL) || g.recent_dir != dir;
         if stale {
             g.recent = capture::list_recent_captures(dir, 5);
             g.recent_dir = dir.to_string();
+            g.recent_gen = gen;
             g.recent_at = Some(std::time::Instant::now());
         }
         g.recent.clone()
     })
 }
 
-fn invalidate_recent_captures() {
-    UI_CACHE.with(|c| {
-        c.borrow_mut().recent_at = None;
-    });
+pub(crate) fn reset_ext_cache(cfg: capture::CaptureExtConfig) {
+    set_cached_ext_config(cfg);
+    invalidate_recent_captures();
+}
+
+pub(crate) fn invalidate_recent_captures() {
+    RECENT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn format_file_size(bytes: u64) -> String {
@@ -178,11 +192,7 @@ fn switch_tile_inline(ui: &mut Ui, key: &str, r: Rect, label: &str, val: &mut bo
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    if let Some(notice) = capture::take_capture_notice() {
-        if app.is_recording() {
-            app.hud_stop();
-        }
-        app.toast.info(&notice);
+    if app.poll_capture_notice() {
         invalidate_recent_captures();
         ui.s.needs_redraw = true;
     }
@@ -192,7 +202,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         capture::set_paused(false);
     }
     let paused = rec && capture::is_paused();
-    let rec_secs = REC_TIMER.lock().unwrap_or_else(|e| e.into_inner()).tick(rec, paused);
+    let rec_secs = rec_elapsed_secs(rec, paused);
 
     // ---------- Cabeçalho ----------
     let btn_w = |lbl: &str, min_w: f32| (crate::ui::gfx::measure(lbl, 13.5, Weight::Semibold, None).0 + 26.0).max(min_w);
@@ -269,10 +279,6 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if ui.answered("defaults") {
         app.reset_defaults(crate::config::Defaults::Capture);
-        let def_ext = capture::CaptureExtConfig::default();
-        let _ = capture::save_ext_config(&def_ext);
-        set_cached_ext_config(def_ext);
-        invalidate_recent_captures();
         ui.s.needs_redraw = true;
     }
 
@@ -306,7 +312,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let rep_stack = half_iw < 248.0;
     let rep_h = 46.0 + rep_desc_h + 12.0 + if rep_stack { 82.0 } else { 40.0 } + 16.0;
 
-    let auto_copy_lbl = "Copiar foto automaticamente ao salvar no editor";
+    let auto_copy_lbl = "Copiar foto automaticamente ao salvar";
     let auto_copy_h = crate::ui::gfx::measure(auto_copy_lbl, 13.5, Weight::Regular, Some((half_iw - 44.0).max(96.0))).1.ceil().max(26.0) + 6.0;
     let prtsc_title = "Print Screen pelo Windows";
     let prtsc_body = "O Windows está tomando a tecla Print Screen.";
@@ -709,7 +715,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 if capture::copy_file_to_clipboard(app.hub, &item.path) {
                     app.toast.info("Captura copiada");
                 } else {
+                    invalidate_recent_captures();
                     app.toast.info("Não consegui copiar");
+                    ui.s.needs_redraw = true;
                 }
             }
             if i + 1 < recent.len() {

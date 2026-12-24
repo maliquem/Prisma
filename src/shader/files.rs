@@ -98,14 +98,23 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     !crc
 }
 
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let numbered = |p: &str| {
+        stem.strip_prefix(p)
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
+
 /// Valida o caminho de uma entrada ZIP contra Zip-Slip, caminhos absolutos, prefixos de unidade,
-/// streams NTFS (`:`), bytes NUL e caracteres de controle. Retorna `Ok(Some(rel))` para caminho seguro
-/// ou `Ok(None)` para diretório raiz vazio.
+/// streams NTFS (`:`), nomes reservados do Windows, caracteres proibidos, bytes NUL e caracteres de controle.
+/// Retorna `Ok(Some(rel))` para caminho seguro ou `Ok(None)` para diretório raiz vazio.
 fn validate_zip_path(raw: &str, is_dir: bool) -> Result<Option<PathBuf>, String> {
     if raw.is_empty() {
         return if is_dir { Ok(None) } else { Err("nome de arquivo vazio no .zip".into()) };
     }
-    if raw.bytes().any(|b| b == 0 || b < 0x20) {
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7F) {
         return Err(format!("caractere inválido no .zip: {raw:?}"));
     }
     if raw.starts_with('/') || raw.starts_with('\\') {
@@ -121,7 +130,12 @@ fn validate_zip_path(raw: &str, is_dir: bool) -> Result<Option<PathBuf>, String>
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if seg == ".." || seg.contains(':') {
+        if seg == ".."
+            || seg.contains(':')
+            || seg.ends_with(['.', ' '])
+            || seg.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+            || is_windows_reserved_name(seg)
+        {
             return Err(format!("caminho proibido no .zip: {raw}"));
         }
         let p = Path::new(seg);
@@ -265,7 +279,7 @@ pub fn extract_zip_with_progress(
     f.seek(SeekFrom::Start(cd_off)).map_err(|e| format!("seek CD: {e}"))?;
     f.read_exact(&mut cd).map_err(|e| format!("ler CD: {e}"))?;
 
-    let mut entries = Vec::with_capacity(total_entries as usize);
+    let mut entries = Vec::with_capacity((total_entries as usize).min(cd.len() / 46));
     let mut pos = 0usize;
     for _ in 0..total_entries {
         if pos + 46 > cd.len() || u32_le(&cd, pos) != Some(0x0201_4B50) {
@@ -355,71 +369,79 @@ pub fn extract_zip_with_progress(
                 }
                 f.seek(SeekFrom::Start(data_start)).map_err(|err| format!("seek dados: {err}"))?;
 
-                let file = std::fs::File::create(&target).map_err(|err| format!("criar {}: {err}", target.display()))?;
-                let mut writer = BufWriter::with_capacity(64 * 1024, file);
-                let mut left = e.comp_size;
-                let mut crc = 0u32;
-                let mut written = 0u64;
-                let mut ended = e.method == 0;
-                let mut state = (e.method == 8).then(|| InflateState::new_boxed(DataFormat::Raw));
+                let write_res: Result<(), String> = (|| {
+                    let file = std::fs::File::create(&target).map_err(|err| format!("criar {}: {err}", target.display()))?;
+                    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                    let mut left = e.comp_size;
+                    let mut crc = 0u32;
+                    let mut written = 0u64;
+                    let mut ended = e.method == 0;
+                    let mut state = (e.method == 8).then(|| InflateState::new_boxed(DataFormat::Raw));
 
-                while left > 0 {
-                    let want = left.min(in_buf.len() as u64) as usize;
-                    let n = f.read(&mut in_buf[..want]).map_err(|err| format!("ler dados do zip: {err}"))?;
-                    if n == 0 {
-                        return Err("fim inesperado ao ler entrada do .zip".into());
-                    }
-                    left -= n as u64;
-                    if e.method == 0 {
-                        written = written.checked_add(n as u64).ok_or("overflow de tamanho")?;
-                        total_uncomp = total_uncomp.checked_add(n as u64).ok_or("overflow total")?;
-                        if written > MAX_ENTRY_BYTES || total_uncomp > MAX_TOTAL_BYTES {
-                            return Err("limite de segurança excedido (anti zip-bomb)".into());
+                    while left > 0 {
+                        let want = left.min(in_buf.len() as u64) as usize;
+                        let n = f.read(&mut in_buf[..want]).map_err(|err| format!("ler dados do zip: {err}"))?;
+                        if n == 0 {
+                            return Err("fim inesperado ao ler entrada do .zip".into());
                         }
-                        crc = crc32_update(crc, &in_buf[..n]);
-                        writer.write_all(&in_buf[..n]).map_err(|err| format!("gravar {}: {err}", target.display()))?;
-                        continue;
-                    }
-                    let st = state.as_mut().unwrap();
-                    let mut p = 0usize;
-                    loop {
-                        let r = inflate(st, &in_buf[p..n], &mut out_buf, MZFlush::None);
-                        p += r.bytes_consumed;
-                        if r.bytes_written > 0 {
-                            let chunk = &out_buf[..r.bytes_written];
-                            written = written.checked_add(r.bytes_written as u64).ok_or("overflow de tamanho")?;
-                            total_uncomp = total_uncomp.checked_add(r.bytes_written as u64).ok_or("overflow total")?;
-                            if written > MAX_ENTRY_BYTES || total_uncomp > MAX_TOTAL_BYTES {
+                        left -= n as u64;
+                        if e.method == 0 {
+                            written = written.checked_add(n as u64).ok_or("overflow de tamanho")?;
+                            total_uncomp = total_uncomp.checked_add(n as u64).ok_or("overflow total")?;
+                            if written > e.uncomp_size || written > MAX_ENTRY_BYTES || total_uncomp > MAX_TOTAL_BYTES {
                                 return Err("limite de segurança excedido (anti zip-bomb)".into());
                             }
-                            crc = crc32_update(crc, chunk);
-                            writer.write_all(chunk).map_err(|err| format!("gravar {}: {err}", target.display()))?;
+                            crc = crc32_update(crc, &in_buf[..n]);
+                            writer.write_all(&in_buf[..n]).map_err(|err| format!("gravar {}: {err}", target.display()))?;
+                            continue;
                         }
-                        match r.status {
-                            Ok(MZStatus::StreamEnd) => {
-                                ended = true;
-                                break;
+                        let st = state.as_mut().unwrap();
+                        let flush = if left == 0 { MZFlush::Finish } else { MZFlush::None };
+                        let mut p = 0usize;
+                        loop {
+                            let r = inflate(st, &in_buf[p..n], &mut out_buf, flush);
+                            p += r.bytes_consumed;
+                            if r.bytes_written > 0 {
+                                let chunk = &out_buf[..r.bytes_written];
+                                written = written.checked_add(r.bytes_written as u64).ok_or("overflow de tamanho")?;
+                                total_uncomp = total_uncomp.checked_add(r.bytes_written as u64).ok_or("overflow total")?;
+                                if written > e.uncomp_size || written > MAX_ENTRY_BYTES || total_uncomp > MAX_TOTAL_BYTES {
+                                    return Err("limite de segurança excedido (anti zip-bomb)".into());
+                                }
+                                crc = crc32_update(crc, chunk);
+                                writer.write_all(chunk).map_err(|err| format!("gravar {}: {err}", target.display()))?;
                             }
-                            Ok(_) if r.bytes_consumed == 0 && r.bytes_written == 0 => {
-                                return Err("fluxo Deflate sem progresso no .zip".into());
+                            match r.status {
+                                Ok(MZStatus::StreamEnd) => {
+                                    ended = true;
+                                    break;
+                                }
+                                Ok(_) if r.bytes_consumed == 0 && r.bytes_written == 0 => {
+                                    return Err("fluxo Deflate sem progresso no .zip".into());
+                                }
+                                // miniz_oxide drena em blocos do dicionário de 32 KiB mesmo com out_buf de 64 KiB.
+                                Ok(_) if p < n || r.bytes_written > 0 => {}
+                                Ok(_) => break,
+                                Err(MZError::Buf) if p >= n => break,
+                                Err(_) => return Err("fluxo Deflate corrompido no .zip".into()),
                             }
-                            // miniz_oxide drena em blocos do dicionário de 32 KiB mesmo com out_buf de 64 KiB.
-                            Ok(_) if p < n || r.bytes_written > 0 => {}
-                            Ok(_) => break,
-                            Err(MZError::Buf) if p >= n => break,
-                            Err(_) => return Err("fluxo Deflate corrompido no .zip".into()),
+                        }
+                        if ended {
+                            break;
                         }
                     }
-                    if ended {
-                        break;
+                    if !ended {
+                        return Err("fluxo Deflate incompleto no .zip".into());
                     }
-                }
-                if !ended {
-                    return Err("fluxo Deflate incompleto no .zip".into());
-                }
-                writer.flush().map_err(|err| format!("finalizar {}: {err}", target.display()))?;
-                if written != e.uncomp_size || crc != e.crc {
-                    return Err(format!("CRC ou tamanho inválido em {}", rel.display()));
+                    writer.flush().map_err(|err| format!("finalizar {}: {err}", target.display()))?;
+                    if written != e.uncomp_size || crc != e.crc {
+                        return Err(format!("CRC ou tamanho inválido em {}", rel.display()));
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&target);
+                    return Err(err);
                 }
                 extracted_files += 1;
             }
@@ -711,14 +733,17 @@ mod tests {
             );
         }
 
-        // NUL byte rejeitado pelo validador
-        assert!(validate_zip_path("foo\0bar.txt", false).is_err());
+        // NUL byte, nomes reservados do Windows, trailing '.'/' ' e caracteres proibidos rejeitados pelo validador
+        for bad in ["foo\0bar.txt", "CON", "dir/NUL.slang", "com1.txt", "foo.", "bar ", "bad*name.slang"] {
+            assert!(validate_zip_path(bad, false).is_err(), "devia rejeitar caminho: {bad:?}");
+        }
 
-        // CRC corrompido rejeitado
+        // CRC corrompido rejeitado e arquivo parcial removido do disco
         let bad_crc = build_test_zip(&[("ok.txt", b"hello", 8, 3 << 8, 0, Some(0xDEAD_BEEF))]);
         let zp = d.join("bad-crc.zip");
         std::fs::write(&zp, &bad_crc).unwrap();
         assert!(extract_zip_with_progress(&zp, &d.join("out-crc"), false, |_, _| {}).is_err());
+        assert!(!d.join("out-crc/ok.txt").exists(), "arquivo parcial não pode ficar no disco após erro de CRC");
 
         let _ = std::fs::remove_dir_all(&d);
     }

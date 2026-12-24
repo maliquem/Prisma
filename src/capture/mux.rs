@@ -462,6 +462,14 @@ impl Mp4 {
         Ok(())
     }
 
+    /// Fecha o fragmento corrente antes de um keyframe de retomada pós-pausa para ressincronizar `tfdt` de áudio.
+    pub fn flush_before(&mut self, end: i64) -> std::io::Result<()> {
+        if self.started && !self.v.is_empty() {
+            self.flush(end)?;
+        }
+        Ok(())
+    }
+
     pub fn push_video(&mut self, p: &Pkt) -> std::io::Result<()> {
         if !self.started {
             if !p.key {

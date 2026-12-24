@@ -693,6 +693,20 @@ pub fn tick(app: &mut App) {
         }
     }
     drop(runs);
+    let preview_err = {
+        let mut pg = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let exited = pg.as_mut().and_then(|c| c.try_wait().ok().flatten());
+        if let Some(code) = exited {
+            *pg = None;
+            (!code.success()).then(|| code.code().unwrap_or(-1))
+        } else {
+            None
+        }
+    };
+    if let Some(code) = preview_err {
+        crate::config::log(&format!("shader: prévia saiu com erro ({code}); veja shaders/logs/preview.log"));
+        app.toast.info("Não consegui abrir a prévia dessa imagem");
+    }
     // Depois de uma atualização do Prisma, quem já tinha baixado a Injeção recebe a desta versão sozinho.
     static STALE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !STALE.swap(true, std::sync::atomic::Ordering::Relaxed) && crate::shader::files::stale() {

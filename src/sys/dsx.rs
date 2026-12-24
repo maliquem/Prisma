@@ -64,7 +64,7 @@ pub fn triggers() -> [Option<Trig>; 2] {
 
 /// Liga ou desliga a escuta. Desligar solta o que os mods tinham pedido.
 pub fn set_enabled(on: bool) {
-    ON.store(on, Ordering::Relaxed);
+    ON.store(on, Ordering::Release);
     if !on {
         OVER.lock().unwrap_or_else(|e| e.into_inner()).clear();
         return;
@@ -75,30 +75,37 @@ pub fn set_enabled(on: bool) {
 }
 
 fn serve() {
-    // Só o próprio PC: um mod roda junto do jogo, e ninguém da rede manda no controle.
-    let Ok(sock) = UdpSocket::bind(("127.0.0.1", PORT)) else {
+    loop {
+        // Só o próprio PC: um mod roda junto do jogo, e ninguém da rede manda no controle.
+        let Ok(sock) = UdpSocket::bind(("127.0.0.1", PORT)) else {
+            RUNNING.store(false, Ordering::Release);
+            return;
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = [0u8; MAX_PACKET];
+        while ON.load(Ordering::Acquire) {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+            if n == 0 || n > MAX_PACKET || !from.ip().is_loopback() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
+            let Some(v) = Json::parse(text) else { continue };
+            {
+                let mut st = OVER.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                st.current(now);
+                apply_state(&mut st, &v, now);
+            }
+            let _ = sock.send_to(reply().as_bytes(), from);
+        }
+        drop(sock);
+        OVER.lock().unwrap_or_else(|e| e.into_inner()).clear();
         RUNNING.store(false, Ordering::Release);
-        return;
-    };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut buf = [0u8; MAX_PACKET];
-    while ON.load(Ordering::Relaxed) {
-        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-        if n == 0 || n > MAX_PACKET || !from.ip().is_loopback() {
-            continue;
+        // Fecha janela de corrida se `set_enabled(true)` rodou logo antes de soltarmos `RUNNING`.
+        if !(ON.load(Ordering::Acquire) && !RUNNING.swap(true, Ordering::AcqRel)) {
+            return;
         }
-        let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
-        let Some(v) = Json::parse(text) else { continue };
-        {
-            let mut st = OVER.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            st.current(now);
-            apply_state(&mut st, &v, now);
-        }
-        let _ = sock.send_to(reply().as_bytes(), from);
     }
-    OVER.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    RUNNING.store(false, Ordering::Release);
 }
 
 /// Resposta no formato do DSX: alguns mods esperam saber que a mensagem chegou.
@@ -119,7 +126,7 @@ fn now_text() -> String {
 
 /// Aplica as instruções e eventual expiração (`ttlMs`/`expireMs`) de uma mensagem.
 fn apply_state(st: &mut State, v: &Json, now: Instant) {
-    apply(&mut st.over, v);
+    let changed = apply(&mut st.over, v);
     if st.over == Over::default() {
         st.expires = None;
     } else if let Some(ttl_ms) = v.get("ttlMs").or_else(|| v.get("expireMs")).and_then(Json::num) {
@@ -129,14 +136,15 @@ fn apply_state(st: &mut State, v: &Json, now: Instant) {
         } else {
             st.expires = None;
         }
-    } else {
+    } else if changed {
         st.expires = None;
     }
 }
 
-/// Aplica as instruções de uma mensagem.
-fn apply(o: &mut Over, v: &Json) {
-    let Some(list) = v.get("instructions").and_then(Json::array) else { return };
+/// Aplica as instruções de uma mensagem e devolve `true` se alguma instrução alterou luz/gatilho/reset.
+fn apply(o: &mut Over, v: &Json) -> bool {
+    let Some(list) = v.get("instructions").and_then(Json::array) else { return false };
+    let mut changed = false;
     for ins in list.iter().take(MAX_INSTRUCTIONS) {
         let Some(kind) = ins.get("type").and_then(|t| t.code(INSTRUCTIONS)) else { continue };
         // O modo do gatilho (terceiro número) também pode vir pelo nome.
@@ -155,14 +163,22 @@ fn apply(o: &mut Over, v: &Json) {
                     _ => continue,
                 };
                 o.trig[side] = trigger(at(2) as i64, &p[3.min(p.len())..]);
+                changed = true;
             }
             // RGBUpdate: controle, vermelho, verde, azul.
-            2 => o.light = Some([at(1), at(2), at(3)].map(|c| clamped_u8(c, 0, 255))),
+            2 => {
+                o.light = Some([at(1), at(2), at(3)].map(|c| clamped_u8(c, 0, 255)));
+                changed = true;
+            }
             // ResetToUserSettings: volta ao perfil.
-            7 => *o = Over::default(),
+            7 => {
+                *o = Over::default();
+                changed = true;
+            }
             _ => {}
         }
     }
+    changed
 }
 
 /// Nomes das instruções e dos modos do gatilho, na ordem dos números do DSX.
@@ -456,9 +472,16 @@ mod tests {
         assert_eq!(st.current(t0 + Duration::from_millis(600)), Over::default());
         assert!(st.expires.is_none());
 
-        // `ttlMs <= 0` limpa qualquer expiração pendente em vez de preservá-la.
+        // Poll sem mutação (`GetDSXStatus` ou `{}`) preserva a expiração pendente.
         apply_state(&mut st, &Json::parse(r#"{"ttlMs":500,"instructions":[{"type":2,"parameters":[0,1,2,3]}]}"#).unwrap(), t0);
-        assert!(st.expires.is_some());
+        let prev_exp = st.expires;
+        assert!(prev_exp.is_some());
+        apply_state(&mut st, &Json::parse(r#"{"instructions":[{"type":0,"parameters":[]}]}"#).unwrap(), t0);
+        assert_eq!(st.expires, prev_exp);
+        apply_state(&mut st, &Json::parse(r#"{}"#).unwrap(), t0);
+        assert_eq!(st.expires, prev_exp);
+
+        // `ttlMs <= 0` limpa qualquer expiração pendente em vez de preservá-la.
         apply_state(&mut st, &Json::parse(r#"{"ttlMs":0,"instructions":[{"type":2,"parameters":[0,4,5,6]}]}"#).unwrap(), t0);
         assert!(st.expires.is_none());
         assert_eq!(st.current(t0 + Duration::from_secs(5)).light, Some([4, 5, 6]));
