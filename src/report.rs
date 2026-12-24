@@ -71,11 +71,11 @@ fn downsample_box_bgra(w: u32, h: u32, bgra: &[u8], max_side: u32) -> (u32, u32,
     let (sw, sh, twu, thu) = (w as usize, h as usize, tw as usize, th as usize);
     let mut px = Vec::with_capacity(twu * thu * 4);
     for dy in 0..thu {
-        let y0 = dy * sh / thu;
-        let y1 = ((dy + 1) * sh / thu).max(y0 + 1).min(sh);
+        let y0 = ((dy as u64) * (sh as u64) / (thu as u64)) as usize;
+        let y1 = (((dy as u64 + 1) * (sh as u64) / (thu as u64)) as usize).max(y0 + 1).min(sh);
         for dx in 0..twu {
-            let x0 = dx * sw / twu;
-            let x1 = ((dx + 1) * sw / twu).max(x0 + 1).min(sw);
+            let x0 = ((dx as u64) * (sw as u64) / (twu as u64)) as usize;
+            let x1 = (((dx as u64 + 1) * (sw as u64) / (twu as u64)) as usize).max(x0 + 1).min(sw);
             let (mut sb, mut sg, mut sr, mut sa, mut count) = (0u64, 0u64, 0u64, 0u64, 0u64);
             for sy in y0..y1 {
                 let row = sy * sw;
@@ -165,8 +165,8 @@ pub struct Photo {
     pub bgra: Vec<u8>,
     /// Miniatura pronta: o desenho não reduz a foto inteira a cada quadro.
     pub thumb: (u32, u32, Vec<u8>),
-    /// Cópia original intacta para desfazer tarjas sem perda.
-    orig_bgra: Vec<u8>,
+    /// Cópia original intacta alocada sob demanda na 1ª tarja para desfazer sem perda.
+    orig_bgra: Option<Vec<u8>>,
     /// Tarjas aplicadas `[x, y, w, h]` em coordenadas da imagem original.
     pub redactions: Vec<[u32; 4]>,
 }
@@ -174,9 +174,8 @@ pub struct Photo {
 impl Photo {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Self {
         let thumb = downsample_box_bgra(w, h, &bgra, THUMB_MAX_SIDE);
-        let orig_bgra = bgra.clone();
         let id = NEXT_PHOTO_ID.fetch_add(1, Ordering::Relaxed);
-        Self { id, rev: 0, w, h, bgra, thumb, orig_bgra, redactions: Vec::new() }
+        Self { id, rev: 0, w, h, bgra, thumb, orig_bgra: None, redactions: Vec::new() }
     }
 
     /// Adiciona uma tarja de mosaico não destrutiva e atualiza `bgra`, `thumb` e `rev`.
@@ -191,6 +190,9 @@ impl Photo {
         if x1 <= x0 || y1 <= y0 {
             return false;
         }
+        if self.orig_bgra.is_none() {
+            self.orig_bgra = Some(self.bgra.clone());
+        }
         let clamped = [x0, y0, x1 - x0, y1 - y0];
         self.redactions.push(clamped);
         apply_mosaic_rect(&mut self.bgra, self.w, self.h, clamped);
@@ -204,13 +206,18 @@ impl Photo {
         if self.redactions.pop().is_none() {
             return false;
         }
-        if self.bgra.len() == self.orig_bgra.len() {
-            self.bgra.copy_from_slice(&self.orig_bgra);
-        } else {
-            self.bgra = self.orig_bgra.clone();
+        if let Some(orig) = &self.orig_bgra {
+            if self.bgra.len() == orig.len() {
+                self.bgra.copy_from_slice(orig);
+            } else {
+                self.bgra = orig.clone();
+            }
         }
         for &r in &self.redactions {
             apply_mosaic_rect(&mut self.bgra, self.w, self.h, r);
+        }
+        if self.redactions.is_empty() {
+            self.orig_bgra = None;
         }
         self.thumb = downsample_box_bgra(self.w, self.h, &self.bgra, THUMB_MAX_SIDE);
         self.rev = self.rev.wrapping_add(1);
@@ -407,17 +414,24 @@ impl Form {
         {
             let mut st = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
             if sig != st.edit_sig {
+                let both_empty = self.draft.trim().is_empty() && st.saved_sig.3.trim().is_empty();
                 st.edit_sig = sig;
-                st.deadline = Some(now + Duration::from_millis(DRAFT_DEBOUNCE_MS));
-                st.pending = Some(SavedDraft {
-                    area: self.area,
-                    level: self.level.min(LEVELS.len() - 1),
-                    extras: self.extras,
-                    draft: self.draft.clone(),
-                });
-                if spawn_worker && !st.worker_running {
-                    st.worker_running = true;
-                    should_spawn = true;
+                if both_empty {
+                    st.saved_sig = st.edit_sig.clone();
+                    st.deadline = None;
+                    st.pending = None;
+                } else {
+                    st.deadline = Some(now + Duration::from_millis(DRAFT_DEBOUNCE_MS));
+                    st.pending = Some(SavedDraft {
+                        area: self.area,
+                        level: self.level.min(LEVELS.len() - 1),
+                        extras: self.extras,
+                        draft: self.draft.clone(),
+                    });
+                    if spawn_worker && !st.worker_running {
+                        st.worker_running = true;
+                        should_spawn = true;
+                    }
                 }
             } else if !spawn_worker && st.edit_sig != st.saved_sig {
                 if st.deadline.is_some_and(|d| now >= d) {
@@ -638,8 +652,19 @@ pub fn build_diagnostic_zip_parts(
     log: &[String],
     photo: Option<(u32, u32, &[u8])>,
 ) -> Result<Vec<u8>, String> {
-    let safe_pc = pc.lines().map(scrub).collect::<Vec<_>>().join("\n");
-    let safe_log: Vec<String> = log.iter().map(|l| scrub(l)).collect();
+    let mut safe_pc = if extras {
+        pc.lines().map(scrub).collect::<Vec<_>>().join("\n")
+    } else {
+        String::new()
+    };
+    if !safe_pc.is_empty() && !safe_pc.ends_with('\n') {
+        safe_pc.push('\n');
+    }
+    let safe_log: Vec<String> = if extras {
+        log.iter().map(|l| scrub(l)).collect()
+    } else {
+        Vec::new()
+    };
     let f = Form {
         level: level.min(LEVELS.len() - 1),
         extras,
@@ -651,25 +676,30 @@ pub fn build_diagnostic_zip_parts(
     let body = f.body_with_photo(area, extras.then_some((safe_pc.as_str(), safe_log.as_slice())), false, has_photo);
     let md = format!("# {title}\n\n{body}");
 
-    let mut sys_txt = safe_pc;
-    if !sys_txt.ends_with('\n') {
-        sys_txt.push('\n');
-    }
-    if !safe_log.is_empty() {
-        sys_txt.push_str("\n--- Log ---\n");
-        sys_txt.push_str(&safe_log.join("\n"));
-        sys_txt.push('\n');
-    }
+    let sys_txt = if extras {
+        let mut s = safe_pc;
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        if !safe_log.is_empty() {
+            s.push_str("\n--- Log ---\n");
+            s.push_str(&safe_log.join("\n"));
+            s.push('\n');
+        }
+        Some(s)
+    } else {
+        None
+    };
 
     let photo_png = match photo {
         Some((w, h, bgra)) if w > 0 && h > 0 => Some(encode_bgra_png(w, h, bgra)?),
         _ => None,
     };
 
-    let mut entries: Vec<(&str, &[u8])> = vec![
-        ("relatorio.md", md.as_bytes()),
-        ("sistema.txt", sys_txt.as_bytes()),
-    ];
+    let mut entries: Vec<(&str, &[u8])> = vec![("relatorio.md", md.as_bytes())];
+    if let Some(sys) = sys_txt.as_deref() {
+        entries.push(("sistema.txt", sys.as_bytes()));
+    }
     if let Some(png) = photo_png.as_deref() {
         entries.push(("foto.png", png));
     }
@@ -786,8 +816,11 @@ fn push_next_char(s: &str, i: usize, out: &mut String) -> usize {
 }
 
 fn scrub_secrets(s: &str) -> String {
-    const QUERY_KEYS: [&[u8]; 7] = [
+    const QUERY_KEYS: [&[u8]; 10] = [
         b"access_token=",
+        b"refresh_token=",
+        b"client_secret=",
+        b"id_token=",
         b"api_key=",
         b"apikey=",
         b"password=",
@@ -799,8 +832,36 @@ fn scrub_secrets(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < b.len() {
-        // 1. Parâmetros sensíveis em query string de URL (?token=..., &access_token=...)
-        if b[i] == b'?' || b[i] == b'&' {
+        // 0. Credenciais embutidas em URL (`https://user:pass@host` / `http://user:pass@127.0.0.1`)
+        if is_http_url_at(b, i) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let scheme_end = if b[i..].len() >= 8 && b[i..i + 8].eq_ignore_ascii_case(b"https://") {
+                i + 8
+            } else {
+                i + 7
+            };
+            let mut auth_end = scheme_end;
+            let mut at_pos = None;
+            while auth_end < b.len()
+                && !matches!(b[auth_end], b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b'>')
+            {
+                if b[auth_end] == b'@' {
+                    at_pos = Some(auth_end);
+                }
+                auth_end += 1;
+            }
+            if let Some(at) = at_pos {
+                let userinfo = &b[scheme_end..at];
+                if !userinfo.is_empty() && userinfo != b"<secret>" {
+                    out.push_str(&s[i..scheme_end]);
+                    out.push_str("<secret>@");
+                    i = at + 1;
+                    continue;
+                }
+            }
+        }
+
+        // 1. Parâmetros sensíveis em query string ou fragmento de URL (?token=..., &access_token=..., #access_token=...)
+        if matches!(b[i], b'?' | b'&' | b'#') {
             let after = &b[i + 1..];
             if let Some(k) = QUERY_KEYS.iter().find(|k| after.len() >= k.len() && after[..k.len()].eq_ignore_ascii_case(k)) {
                 let val_start = i + 1 + k.len();
@@ -823,7 +884,7 @@ fn scrub_secrets(s: &str) -> String {
             }
         }
 
-        // 2. Cabeçalho / credencial `Bearer <token>`
+        // 2. Cabeçalho / credencial `Bearer <token>` ou `Authorization: Basic <b64>`
         let word_start = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
         if word_start && b.len().saturating_sub(i) >= 7 && b[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
             let mut tok_start = i + 7;
@@ -838,6 +899,31 @@ fn scrub_secrets(s: &str) -> String {
             let looks_like_token = tok.len() >= 6
                 || (tok.len() >= 4 && tok.iter().any(|c| c.is_ascii_digit() || matches!(c, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')));
             if looks_like_token {
+                out.push_str(&s[i..tok_start]);
+                out.push_str("<secret>");
+                i = j;
+                continue;
+            }
+        }
+        if word_start && b.len().saturating_sub(i) >= 6 && b[i..i + 6].eq_ignore_ascii_case(b"basic ") {
+            let after_auth = s[..i].trim_end().to_ascii_lowercase().ends_with("authorization:");
+            let mut tok_start = i + 6;
+            while tok_start < b.len() && matches!(b[tok_start], b' ' | b'\t') {
+                tok_start += 1;
+            }
+            if b[tok_start..].starts_with(b"<secret>") {
+                out.push_str(&s[i..tok_start + 8]);
+                i = tok_start + 8;
+                continue;
+            }
+            let mut j = tok_start;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'+' | b'/' | b'=' | b'-' | b'_')) {
+                j += 1;
+            }
+            let tok = &b[tok_start..j];
+            let looks_like_b64 = (after_auth && tok.len() >= 4)
+                || (tok.len() >= 8 && (tok.ends_with(b"=") || tok.iter().any(|c| c.is_ascii_digit() || matches!(c, b'+' | b'/'))));
+            if looks_like_b64 {
                 out.push_str(&s[i..tok_start]);
                 out.push_str("<secret>");
                 i = j;
@@ -1005,8 +1091,18 @@ fn starts_known_win_folder_tail(prev_seg: &str, rest: &str) -> Option<usize> {
     None
 }
 
+fn ends_with_file_ext(seg: &str) -> bool {
+    let Some((_, ext)) = seg.rsplit_once('.') else {
+        return false;
+    };
+    let eb = ext.as_bytes();
+    (1..=6).contains(&eb.len())
+        && eb.iter().all(u8::is_ascii_alphanumeric)
+        && eb.iter().any(u8::is_ascii_alphabetic)
+}
+
 /// Verifica se o espaço em `b[space_idx]` está dentro de um caminho Windows sem aspas
-/// (ex.: `Program Files\...`, `Program Files (x86)\...`, `Meus Documentos\...`), sem invadir códigos de erro.
+/// (ex.: `Program Files\...`, `Ana Maria Silva Costa\...`, `My Tax Return.pdf`), sem invadir códigos de erro.
 fn space_continues_path(s: &str, path_start: usize, space_idx: usize, sep: u8) -> bool {
     let b = s.as_bytes();
     let after = space_idx + 1;
@@ -1022,14 +1118,27 @@ fn space_continues_path(s: &str, path_start: usize, space_idx: usize, sep: u8) -
     if starts_known_win_folder_tail(seg_before, &s[after..]).is_some() {
         return true;
     }
-    // Lookahead limitado: procura `sep` em até 3 tokens sem encontrar delimitador ou novo caminho.
-    let limit = (after + 48).min(b.len());
+    let allow_ext_tail = !ends_with_file_ext(seg_before);
+    // Lookahead limitado: procura `sep` (ou extensão de arquivo final `.<ext>`) em até 4 espaços / 64 bytes.
+    let limit = (after + 64).min(b.len());
     let mut k = after;
     let mut spaces = 0usize;
     while k < limit {
         let ch = b[k];
         if ch == sep {
             return true;
+        }
+        if allow_ext_tail && ch == b'.' && k > after && b[k - 1] != b' ' {
+            let mut e = k + 1;
+            while e < b.len() && b[e].is_ascii_alphanumeric() && e - (k + 1) <= 6 {
+                e += 1;
+            }
+            let ext_len = e - (k + 1);
+            let has_alpha = b[k + 1..e].iter().any(u8::is_ascii_alphabetic);
+            let boundary_after = e == b.len() || matches!(b[e], b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b',' | b';' | b'>' | b':');
+            if (1..=6).contains(&ext_len) && has_alpha && boundary_after {
+                return true;
+            }
         }
         if matches!(ch, b'\r' | b'\n' | b'"' | b'\'' | b';' | b',' | b'=' | b'<' | b'>' | b'|' | b'*' | b'?') {
             return false;
@@ -1039,7 +1148,7 @@ fn space_continues_path(s: &str, path_start: usize, space_idx: usize, sep: u8) -
         }
         if ch == b' ' {
             spaces += 1;
-            if spaces > 2 {
+            if spaces > 4 {
                 return false;
             }
             if k + 1 < b.len()
@@ -1333,6 +1442,109 @@ fn scrub_ipv4(s: &str) -> String {
     out
 }
 
+fn parse_ipv6_at(b: &[u8], start: usize) -> Option<usize> {
+    let mut end = start;
+    let mut zone_pct: Option<usize> = None;
+    while end < b.len() {
+        let c = b[end];
+        if zone_pct.is_some() {
+            if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-') {
+                end += 1;
+                continue;
+            }
+            break;
+        }
+        if c == b'%' {
+            zone_pct = Some(end);
+            end += 1;
+        } else if c.is_ascii_hexdigit() || c == b':' || c == b'.' {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b':') {
+        return None;
+    }
+    let core_end = zone_pct.unwrap_or(end);
+    if let Some(pct) = zone_pct {
+        if end <= pct + 1 {
+            return None;
+        }
+    }
+    let core = std::str::from_utf8(&b[start..core_end]).ok()?;
+    let colons = core.bytes().filter(|&c| c == b':').count();
+    if colons < 2 {
+        return None;
+    }
+    let valid_hex = |g: &str| (1..=4).contains(&g.len()) && g.bytes().all(|c| c.is_ascii_hexdigit());
+    let valid_v4 = |g: &str| parse_ipv4_at(g.as_bytes(), 0) == Some(g.len());
+    if let Some((left, right)) = core.split_once("::") {
+        // Apenas um `::` permitido em IPv6 válido; rejeita palavras hex puras tipo `dead::beef`.
+        if right.contains("::") {
+            return None;
+        }
+        if !left.is_empty() && !right.is_empty() && !core.bytes().any(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut groups = 0usize;
+        if !left.is_empty() {
+            for g in left.split(':') {
+                if !valid_hex(g) {
+                    return None;
+                }
+                groups += 1;
+            }
+        }
+        if !right.is_empty() {
+            let parts: Vec<&str> = right.split(':').collect();
+            for (idx, g) in parts.iter().enumerate() {
+                if idx + 1 == parts.len() && g.contains('.') {
+                    if !valid_v4(g) {
+                        return None;
+                    }
+                    groups += 2;
+                } else if valid_hex(g) {
+                    groups += 1;
+                } else {
+                    return None;
+                }
+            }
+        }
+        if groups > 7 {
+            return None;
+        }
+        return Some(end);
+    }
+    // Sem `::`: exige exatamente 8 grupos hex (ou 6 hex + IPv4), nunca confundindo `HH:MM:SS`.
+    let parts: Vec<&str> = core.split(':').collect();
+    if parts.len() == 8 && parts.iter().all(|g| valid_hex(g)) {
+        return Some(end);
+    }
+    if parts.len() == 7 && parts[..6].iter().all(|g| valid_hex(g)) && valid_v4(parts[6]) {
+        return Some(end);
+    }
+    None
+}
+
+fn scrub_ipv6(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b':');
+        if prev_ok && (b[i].is_ascii_hexdigit() || b[i] == b':') {
+            if let Some(end) = parse_ipv6_at(b, i) {
+                out.push_str("<ip>");
+                i = end;
+                continue;
+            }
+        }
+        i = push_next_char(s, i, &mut out);
+    }
+    out
+}
+
 /// Tira segredos, caminhos, e-mails, SIDs, MACs, IPs, nome de usuário e nome do PC in-place.
 pub fn scrub(line: &str) -> String {
     scrub_names(line, &[])
@@ -1346,6 +1558,7 @@ pub fn scrub_names(line: &str, names: &[String]) -> String {
     s = scrub_emails(&s);
     s = scrub_sids(&s);
     s = scrub_macs(&s);
+    s = scrub_ipv6(&s);
     s = scrub_ipv4(&s);
 
     let env = [("USERNAME", "<user>"), ("COMPUTERNAME", "<pc>")].map(|(v, tag)| (std::env::var(v).unwrap_or_default(), tag));
@@ -1395,7 +1608,10 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) -> Result<(), String> {
-    let len = u32::try_from(data.len()).map_err(|_| "Imagem grande demais".to_string())?;
+    let len = u32::try_from(data.len())
+        .ok()
+        .filter(|&n| n <= 0x7FFF_FFFF)
+        .ok_or_else(|| "Imagem grande demais".to_string())?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(tag);
     out.extend_from_slice(data);
@@ -1405,7 +1621,7 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) -> Result<(), 
 }
 
 fn encode_bgra_png(w: u32, h: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > 0x7FFF_FFFF || h > 0x7FFF_FFFF {
         return Err("Dimensões de imagem inválidas".into());
     }
     let row_bytes = (w as usize).checked_mul(4).ok_or_else(|| "Largura inválida".to_string())?;
@@ -1458,12 +1674,13 @@ fn zip_write(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
         let clen = u32::try_from(payload.len()).map_err(|_| "Entrada grande demais".to_string())?;
         let ulen = u32::try_from(data.len()).map_err(|_| "Entrada grande demais".to_string())?;
 
-        // Local file header (flag bit 11 = UTF-8)
+        // Local file header (flag bit 11 = UTF-8; data DOS mínima válida 1980-01-01 = 0x0021)
+        const DOS_TIME_DATE: u32 = 0x0021_0000;
         out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&0x0800u16.to_le_bytes());
         out.extend_from_slice(&method.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&DOS_TIME_DATE.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&clen.to_le_bytes());
         out.extend_from_slice(&ulen.to_le_bytes());
@@ -1478,7 +1695,7 @@ fn zip_write(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&0x0800u16.to_le_bytes());
         central.extend_from_slice(&method.to_le_bytes());
-        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&DOS_TIME_DATE.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
         central.extend_from_slice(&clen.to_le_bytes());
         central.extend_from_slice(&ulen.to_le_bytes());
@@ -1547,8 +1764,10 @@ fn i18n_parity() -> (bool, usize, usize) {
         };
         let (en, en_ok) = parse(include_str!("../res/en.tsv"));
         let (es, es_ok) = parse(include_str!("../res/es.tsv"));
+        let (_, ru_ok) = parse(include_str!("../res/ru.tsv"));
+        let (_, zh_ok) = parse(include_str!("../res/zh.tsv"));
         let same = en.len() == es.len() && en.iter().all(|k| es.contains(k));
-        (same && en_ok && es_ok, en.len(), es.len())
+        (same && en_ok && es_ok && ru_ok && zh_ok, en.len(), es.len())
     })
 }
 
@@ -1653,7 +1872,14 @@ pub fn machine(snap: &Snapshot, scale: f32) -> String {
         (snap.ram_total as f64 / (1u64 << 30) as f64).round(),
         scale * 100.0,
         if crate::startup::is_elevated() { "yes" } else { "no" },
-        if crate::i18n::is_english() { "en" } else { "pt" },
+        match crate::i18n::lang() {
+            crate::i18n::PT => "pt",
+            crate::i18n::EN => "en",
+            crate::i18n::ES => "es",
+            crate::i18n::RU => "ru",
+            crate::i18n::ZH => "zh",
+            _ => "en",
+        },
     );
     out = out.lines().map(scrub).collect::<Vec<_>>().join("\n");
     out.push('\n');
@@ -1667,7 +1893,7 @@ const SAFE_LINES: [&str; 10] = ["erro interno", "o Prisma tinha caído", "plano 
 pub fn recent_log(names: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(c) = crate::crash::last() {
-        out.push(format!("Last crash: {c}"));
+        out.push(scrub_names(&format!("Last crash: {c}"), names));
     }
     let file = std::fs::read_to_string(crate::config::data_dir().join("acoes.log")).unwrap_or_default();
     let mut kept: Vec<String> = file
@@ -2090,5 +2316,47 @@ mod tests {
         assert!(png.windows(4).any(|w| w == b"IHDR"));
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert!(png.windows(4).any(|w| w == b"IEND"));
+    }
+
+    #[test]
+    fn diagnostic_zip_respects_extras_false_and_empty_log_fence() {
+        // extras=false não deve incluir sistema.txt no .zip.
+        let zip_no_extras = build_diagnostic_zip_parts("Medidor", 1, false, "Bug sem extras", "GPU: RTX", &["log".into()], None).unwrap();
+        assert!(!zip_no_extras.windows("sistema.txt".len()).any(|w| w == b"sistema.txt"));
+
+        // extras=true com log vazio deve manter a crase de fechamento ``` na própria linha.
+        let zip_empty_log = build_diagnostic_zip_parts("Medidor", 1, true, "Bug com log vazio", "Language: pt", &[], None).unwrap();
+        let mut off = 0usize;
+        let mut md = String::new();
+        while off + 30 <= zip_empty_log.len() && &zip_empty_log[off..off + 4] == b"PK\x03\x04" {
+            let method = u16::from_le_bytes([zip_empty_log[off + 8], zip_empty_log[off + 9]]);
+            let clen = u32::from_le_bytes(zip_empty_log[off + 18..off + 22].try_into().unwrap()) as usize;
+            let nlen = u16::from_le_bytes([zip_empty_log[off + 26], zip_empty_log[off + 27]]) as usize;
+            let xlen = u16::from_le_bytes([zip_empty_log[off + 28], zip_empty_log[off + 29]]) as usize;
+            let name = std::str::from_utf8(&zip_empty_log[off + 30..off + 30 + nlen]).unwrap();
+            let ds = off + 30 + nlen + xlen;
+            if name == "relatorio.md" {
+                let raw = if method == 8 {
+                    miniz_oxide::inflate::decompress_to_vec(&zip_empty_log[ds..ds + clen]).unwrap()
+                } else {
+                    zip_empty_log[ds..ds + clen].to_vec()
+                };
+                md = String::from_utf8(raw).unwrap();
+            }
+            off = ds + clen;
+        }
+        assert!(md.contains("Language: pt\n```\n"), "fence colado no pc: {md}");
+    }
+
+    #[test]
+    fn scrub_hardened_ipv6_url_creds_fragments_and_spaced_paths() {
+        assert_eq!(scrub("12:34:56 peer [2804:14c::9]:5000 ok"), "12:34:56 peer [<ip>]:5000 ok");
+        assert_eq!(scrub("link fe80::1ff:fe23:4567:890a%12 up"), "link <ip> up");
+        assert_eq!(scrub("full 2001:0db8:85a3:0000:0000:8a2e:0370:7334"), "full <ip>");
+        assert_eq!(scrub("https://alice:s3cr3t@127.0.0.1:8080/cb#access_token=abc123&refresh_token=xyz9"), "https://<secret>@<ip>:8080/cb#access_token=<secret>&refresh_token=<secret>");
+        assert_eq!(scrub("Authorization: Basic dXNlcjpwYXNz ok"), "Authorization: Basic <secret> ok");
+        assert_eq!(scrub(r"C:\Users\Ana\My Tax Return.pdf erro 5"), "<path> erro 5");
+        assert_eq!(scrub(r"C:\Users\Ana Maria Silva Costa\secret.txt erro 5"), "<path> erro 5");
+        assert_eq!(scrub(r"C:\Users\Ana\app.exe failed to open other.log"), "<path> failed to open other.log");
     }
 }

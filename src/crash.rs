@@ -134,7 +134,7 @@ pub fn parse_minidump(d: &[u8], days: u64) -> Option<String> {
             let name_rva = u32at(m.checked_add(20)?)? as usize;
             let Some(name_len_u32) = u32at(name_rva) else { continue };
             let name_len = name_len_u32 as usize;
-            if name_len == 0 || name_len > 512 || (name_len & 1) != 0 {
+            if name_len == 0 || name_len > 4096 || (name_len & 1) != 0 {
                 continue;
             }
             let Some(ns) = name_rva.checked_add(4) else { continue };
@@ -142,7 +142,14 @@ pub fn parse_minidump(d: &[u8], days: u64) -> Option<String> {
             let Some(bytes) = d.get(ns..ne) else { continue };
             let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             let full = String::from_utf16_lossy(&wide);
-            let file = full.trim_end_matches('\0').rsplit(['\\', '/']).next().unwrap_or("");
+            let clean_full = full.split('\0').next().unwrap_or("");
+            let file: String = clean_full
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
             if !file.is_empty() {
                 return Some(format!("{file}+{:#x}", addr - base));
             }
@@ -158,11 +165,17 @@ pub fn parse_minidump(d: &[u8], days: u64) -> Option<String> {
 }
 
 /// Resume a última queda a partir do relatório local: código do erro e ponto do programa.
+/// Resultado cacheado por `(mtime, len, days)` para nunca travar a UI relendo dumps grandes.
 pub fn last() -> Option<String> {
+    use std::sync::Mutex;
+    type CacheEntry = ((std::time::SystemTime, u64, u64), Option<String>);
+    static LAST_CACHE: Mutex<Option<CacheEntry>> = Mutex::new(None);
+
     const MAX_DUMP_BYTES: u64 = 64 * 1024 * 1024;
     let path = dump_path().with_file_name("falha_anterior.dmp");
     let meta = std::fs::metadata(&path).ok()?;
-    if meta.len() > MAX_DUMP_BYTES {
+    let len = meta.len();
+    if len > MAX_DUMP_BYTES {
         return None;
     }
     let when = meta.modified().ok()?;
@@ -170,8 +183,16 @@ pub fn last() -> Option<String> {
     if days > 14 {
         return None;
     }
+    let key = (when, len, days);
+    if let Some((cached_key, cached_val)) = LAST_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *cached_key == key {
+            return cached_val.clone();
+        }
+    }
     let d = std::fs::read(&path).ok()?;
-    parse_minidump(&d, days)
+    let parsed = parse_minidump(&d, days);
+    *LAST_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, parsed.clone()));
+    parsed
 }
 
 /// Há um relatório novo da última execução? Guarda com outro nome para avisar uma vez só.

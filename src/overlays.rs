@@ -619,6 +619,11 @@ impl Widget {
     pub(crate) fn set_ext(&mut self, ext: WidgetExtConfig) {
         let ext = ext.sanitized();
         let _ = save_widget_ext_to(&widget_ext_path(), &ext);
+        self.set_ext_in_memory(ext);
+    }
+
+    pub(crate) fn set_ext_in_memory(&mut self, ext: WidgetExtConfig) {
+        let ext = ext.sanitized();
         self.ext = ext;
         MAGNETIC_SNAP.store(ext.magnetic_snap, std::sync::atomic::Ordering::Relaxed);
         self.apply_ghost_style();

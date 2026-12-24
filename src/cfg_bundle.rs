@@ -1229,6 +1229,21 @@ fn adapt_ext_json(file_name: &str, raw: &[u8], index: &ProgramIndex, report: &mu
     let adapt_cmds = matches!(file_name, "shortcuts_ext.json" | "fullscreen_ext.json");
     let lower_keys = file_name == "shortcuts_ext.json";
     adapt_json_value(&mut val, index, report, adapt_cmds, lower_keys);
+    // Valida esquema tipado na fronteira de confiança antes de gravar no disco.
+    let valid = match file_name {
+        "home_ext.json" => serde_json::from_value::<crate::pages::home::HomeExt>(val.clone()).is_ok(),
+        "widget_ext.json" => serde_json::from_value::<crate::overlays::WidgetExtConfig>(val.clone()).is_ok(),
+        "shortcuts_ext.json" => serde_json::from_value::<crate::sys::quick::ShortcutsExt>(val.clone()).is_ok(),
+        "fullscreen_ext.json" => serde_json::from_value::<crate::sys::fullscreen::FullscreenExtConfig>(val.clone()).is_ok(),
+        "mic_ext.json" => serde_json::from_value::<crate::sys::audio::MicExtConfig>(val.clone()).is_ok(),
+        "power_ext.json" => serde_json::from_value::<crate::sys::power::PowerExtConfig>(val.clone()).is_ok(),
+        "capture_ext.json" => serde_json::from_value::<crate::capture::CaptureExtConfig>(val.clone()).is_ok(),
+        "shaders_ext.json" => serde_json::from_value::<crate::shader_profile::ShadersExtConfig>(val.clone()).is_ok(),
+        _ => true,
+    };
+    if !valid {
+        return None;
+    }
     serde_json::to_vec_pretty(&val).ok()
 }
 
@@ -1384,6 +1399,7 @@ fn feature_of_extra_path(path: &str) -> Option<Feature> {
     }
 }
 
+#[cfg(test)]
 pub fn inspect_zip_bytes(file_name: &str, bytes: &[u8], cfg: &Config, index: &ProgramIndex) -> Result<ImportPreview, String> {
     inspect_zip_bytes_in(file_name, bytes, cfg, &DataDirs::system(), index)
 }
@@ -1614,6 +1630,7 @@ fn save_pre_import_snapshot(cfg: &Config, dirs: &DataDirs) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(test)]
 pub fn has_undo_backup_in(dirs: &DataDirs) -> bool {
     dirs.data.join("backups").join(PRE_IMPORT_LAST).is_file()
 }
@@ -1820,7 +1837,15 @@ fn apply_preview_core(
 
 pub fn undo_last_import_in(cfg: &mut Config, dirs: &DataDirs) -> Result<ApplySummary, String> {
     let path = dirs.data.join("backups").join(PRE_IMPORT_LAST);
-    let meta = std::fs::metadata(&path).map_err(|_| "Nenhum snapshot anterior encontrado para desfazer".to_string())?;
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound && dirs.data == crate::config::data_dir() {
+                UNDO_BACKUP_CACHE.store(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Err("Nenhum snapshot anterior encontrado para desfazer".to_string());
+        }
+    };
     if meta.len() > MAX_ARCHIVE_BYTES as u64 {
         return Err("Snapshot de reversão grande demais".into());
     }
@@ -1999,43 +2024,35 @@ fn sync_after_apply(
         crate::overlays::set_notice_secs(app.cfg.toast_secs);
         app.sync_explorer_menu();
         app.sync_hook();
-        app.set_widget(app.cfg.widget_on && app.on(Page::Widget));
         if selected_general {
             match std::fs::read_to_string(dirs.data.join("widget_ext.json")) {
                 Ok(raw) => {
                     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
                     if let Ok(ext) = serde_json::from_str::<crate::overlays::WidgetExtConfig>(clean) {
-                        app.widget.set_ext(ext);
+                        app.widget.set_ext_in_memory(ext);
                     }
                 }
-                Err(_) if is_undo => app.widget.set_ext(Default::default()),
+                Err(_) if is_undo => app.widget.set_ext_in_memory(Default::default()),
                 Err(_) => {}
             }
+            crate::pages::home::reload_ext_cache();
+            app.search_sync();
         }
+        app.widget.set_visible(app.cfg.widget_on && app.on(Page::Widget));
+        app.widget.update(&app.cfg, &app.snap);
     }
     if selected_shortcuts {
-        match std::fs::read_to_string(dirs.data.join("shortcuts_ext.json")) {
-            Ok(raw) => {
-                let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-                if let Ok(ext) = serde_json::from_str::<crate::sys::quick::ShortcutsExt>(clean) {
-                    let _ = crate::sys::quick::save_shortcuts_ext(&ext);
-                }
-            }
-            Err(_) if is_undo => {
-                let _ = crate::sys::quick::save_shortcuts_ext(&Default::default());
-            }
-            Err(_) => {}
-        }
+        crate::pages::shortcuts::reload_ext_cache(app);
     }
     if selected_fullscreen {
         match std::fs::read_to_string(dirs.data.join("fullscreen_ext.json")) {
             Ok(raw) => {
                 let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
                 let loaded = crate::sys::fullscreen::FullscreenExtConfig::from_json(clean);
-                let _ = crate::sys::fullscreen::update_ext_config(|cur| *cur = loaded);
+                crate::sys::fullscreen::set_ext_in_memory(loaded);
             }
             Err(_) if is_undo => {
-                let _ = crate::sys::fullscreen::update_ext_config(|cur| *cur = Default::default());
+                crate::sys::fullscreen::set_ext_in_memory(Default::default());
             }
             Err(_) => {}
         }
@@ -2045,12 +2062,13 @@ fn sync_after_apply(
             Ok(raw) => {
                 let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
                 if let Ok(ext) = serde_json::from_str::<crate::sys::power::PowerExtConfig>(clean) {
-                    crate::sys::power::set_ext_config(ext);
+                    crate::sys::power::set_ext_in_memory(ext);
                 }
             }
-            Err(_) if is_undo => crate::sys::power::set_ext_config(Default::default()),
+            Err(_) if is_undo => crate::sys::power::set_ext_in_memory(Default::default()),
             Err(_) => {}
         }
+        let _ = crate::sys::power::sync_guards(&app.cfg, app.detector.mode);
     }
     if selected_capture {
         let ext = crate::capture::load_ext_config();
@@ -2064,11 +2082,13 @@ fn sync_after_apply(
         crate::sys::remap::reload();
     }
     if selected_shaders || selected_fullscreen {
+        crate::pages::shaders::reload_from_disk();
         crate::pages::shaders::restart();
     }
     if selected_volume || re_enable_off {
         app.eq_sync.invalidate();
         crate::sys::keepalive::set(if app.on(Page::Volume) { app.cfg.snd_keep } else { 0 });
+        crate::pages::volume::reload_mic_ext_cache();
         let mic = crate::sys::audio::load_mic_ext();
         crate::sys::audio::configure_auto_duck(mic.auto_duck_enabled, mic.duck_target_pct, mic.duck_threshold_dbfs);
     }
@@ -2432,10 +2452,11 @@ mod tests {
         assert_eq!(w_restored["opacity"], 100);
         assert!(!dirs_dst.data.join("mic_ext.json").exists(), "sidecar criado só na importação deve sumir no undo");
 
-        // Rejeita JSON malformado ou raiz não-objeto sem corromper arquivo existente em disco.
+        // Rejeita JSON malformado, raiz não-objeto ou tipos inválidos sem corromper arquivo existente em disco.
         let mut bad_rep = PathReport::default();
         assert!(adapt_ext_json("power_ext.json", b"{malformed", &index, &mut bad_rep).is_none());
         assert!(adapt_ext_json("power_ext.json", b"[1,2,3]", &index, &mut bad_rep).is_none());
+        assert!(adapt_ext_json("widget_ext.json", br#"{"opacity":"bad"}"#, &index, &mut bad_rep).is_none());
 
         // Pruning mantém apenas os 3 backups pre_import_<unix> mais recentes além do pre_import_last.
         let prune_dir = root_dst.join("prune_backups");

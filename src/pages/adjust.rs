@@ -71,6 +71,7 @@ fn hotkey_cfg_sig(cfg: &Config) -> u64 {
         h = fnv_hk(h, hk);
     }
     h = fnv_u64(h, cfg.search_on as u64);
+    h = fnv_u64(h, cfg.vol_mods as u64);
     h = fnv_u64(h, cfg.funcs_off.len() as u64);
     for &b in &cfg.funcs_off {
         h = fnv_u64(h, b as u64);
@@ -129,6 +130,9 @@ fn inspect_global_hotkeys(cfg: &Config) -> GlobalHotkeySummary {
         (Page::Hdr, cfg.hk_hdr_menu, Cow::Borrowed("Menu do HDR no jogo")),
         (Page::Shaders, cfg.hk_shader[0], Cow::Borrowed("Shader liga / desliga")),
         (Page::Shaders, cfg.hk_shader[1], Cow::Borrowed("Menu do shader no jogo")),
+        (Page::Volume, Hotkey::new(cfg.vol_mods, 0xAF), Cow::Borrowed("Aumentar volume")),
+        (Page::Volume, Hotkey::new(cfg.vol_mods, 0xAE), Cow::Borrowed("Diminuir volume")),
+        (Page::Volume, Hotkey::new(cfg.vol_mods, 0xAD), Cow::Borrowed("Mudo")),
     ]);
     if cfg.search_on {
         entries.push((Page::Search, cfg.hk_find, Cow::Borrowed("Pesquisar arquivos")));
@@ -457,7 +461,9 @@ fn draw_general(ui: &mut Ui, app: &mut App, view: Rect) {
     let data_btn_w = (measure("Abrir pasta de dados", 13.0, Weight::Regular, None).0 + 24.0).clamp(156.0, 212.0);
     let inst_col_w = ((cw - 44.0) / 2.0).floor();
     let inst_rw = cw - 32.0 - inst_col_w - 12.0;
-    let inst_elev_w = (measure("Reabrir como administrador", 13.5, Weight::Semibold, None).0 + 24.0).clamp(180.0, inst_rw.min(250.0));
+    let inst_elev_max = inst_rw.min(250.0).max(120.0);
+    let inst_elev_w = (measure("Reabrir como administrador", 13.5, Weight::Semibold, None).0 + 24.0)
+        .clamp(180.0_f32.min(inst_elev_max), inst_elev_max);
     let inst_data_wrap = app.installed && !app.elevated && (inst_elev_w + 8.0 + data_btn_w > inst_rw);
     let port_btns_w = 186.0 + 10.0 + data_btn_w + if !app.elevated { 10.0 + 228.0 } else { 0.0 };
     let port_wrap_btns = !app.installed && port_btns_w > hero_iw;
@@ -1343,7 +1349,9 @@ fn draw_export_main(ui: &mut Ui, app: &mut App, view: Rect, cw: f32) {
         next_iy += last_h;
     }
     if has_undo {
-        let undo_w = (measure("Desfazer última importação", 13.0, Weight::Semibold, None).0 + 26.0).clamp(210.0, iw);
+        let undo_max = iw.max(120.0);
+        let undo_w = (measure("Desfazer última importação", 13.0, Weight::Semibold, None).0 + 26.0)
+            .clamp(210.0_f32.min(undo_max), undo_max);
         if ui.button_tone("imp-undo", rect(ix, next_iy + 4.0, undo_w, 34.0), "Desfazer última importação", WARN, !app.cfg_ui.loading) {
             ui.ask(
                 "imp-undo",

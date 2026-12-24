@@ -6865,3 +6865,40 @@ só Por cima	solo Encima
 ★ Favoritos	★ Favoritos
 {} perfis importados	{} perfiles importados
 Não consegui abrir a prévia dessa imagem	No se pudo abrir la vista previa de esta imagen
+Nenhum snapshot anterior encontrado para desfazer	No se encontró ninguna instantánea anterior para deshacer
+Snapshot de reversão grande demais	Instantánea de reversión demasiado grande
+Widget	Widget
+{n} atalhos globais ativos · nenhum conflito detectado.	{n} atajos globales activos · sin conflictos detectados.
+{n} atalhos globais ativos · {d} combinação(ões) repetida(s):	{n} atajos globales activos · {d} combinación(es) repetida(s):
+Essencial	Esencial
+Abrir pasta de dados	Abrir carpeta de datos
+Conflito de atalhos globais	Conflicto de atajos globales
+Pasta de config.ini, perfis e backups.	Carpeta de config.ini, perfiles y copias de seguridad.
+Perfis rápidos:	Perfiles rápidos:
+Desfazer última importação	Deshacer última importación
+Desfazer última importação?	¿Deshacer última importación?
+O Prisma vai restaurar o snapshot automático salvo imediatamente antes da última importação (.prisma-cfg.zip).	Prisma restaurará la instantánea automática guardada justo antes de la última importación (.prisma-cfg.zip).
+Importação desfeita ({f} funções restauradas).	Importación deshecha ({f} funciones restauradas).
+Nenhuma alteração em relação à configuração atual.	Sin cambios respecto a la configuración actual.
+{c} alterações detectadas nas funções selecionadas · backup automático salvo antes de aplicar.	{c} cambios detectados en las funciones seleccionadas · copia automática guardada antes de aplicar.
+Capturar foto da tela inteira	Capturar foto de pantalla completa
+Salva uma foto de todos os monitores na pasta de capturas.	Guarda una captura de todos los monitores en la carpeta de capturas.
+Exportar configurações (.prisma-cfg.zip)	Exportar configuración (.prisma-cfg.zip)
+Abre a aba Exportar/Importar para salvar ou restaurar suas funções.	Abre la pestaña Exportar/Importar para guardar o restaurar tus funciones.
+Abrir pasta de dados do Prisma	Abrir carpeta de datos de Prisma
+Abre a pasta onde ficam config.ini, perfis e backups no Explorer.	Abre en el Explorador la carpeta donde están config.ini, perfiles y copias.
+Recente	Reciente
+Pacote de diagnóstico	Paquete de diagnóstico
+Pacote .zip salvo	Paquete .zip guardado
+Não consegui salvar o pacote .zip	No se pudo guardar el paquete .zip
+{} tarja(s)	{} tachado(s)
+Arraste sobre a foto para censurar dados	Arrastra sobre la captura para censurar datos
+Desfazer tarja	Deshacer tachado
+Ajuda em bugs visuais. Capture a tela agora, cole da área de transferência ou escolha um arquivo.	Ayuda con errores visuales. Captura la pantalla ahora, pega desde el portapapeles o elige un archivo.
+Capturar tela	Capturar pantalla
+Tela capturada	Pantalla capturada
+A página do GitHub é pública. Nome de usuário, PC, caminhos, IPs, e-mails e tokens não vão junto.	La página de GitHub es pública. Nombre de usuario, PC, rutas, IP, correos y tokens no se incluyen.
+Salvar .zip	Guardar .zip
+Autoteste	Autoprueba
+Autoteste OK ({}/{} em {} ms)	Autoprueba OK ({}/{} en {} ms)
+Autoteste: {}/{} OK ({} ms)	Autoprueba: {}/{} OK ({} ms)

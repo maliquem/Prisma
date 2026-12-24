@@ -1,20 +1,32 @@
 //! Reportar bug: a pessoa preenche aqui e o navegador abre a página do GitHub já escrita.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::core::Interface;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::*;
 use crate::report::{Direct, Photo, Ready, View, CLIENT_ID, LEVELS, TEXT_MAX};
 
 static ZIP_DIALOG_BUSY: AtomicBool = AtomicBool::new(false);
 static ZIP_TOAST: Mutex<Option<String>> = Mutex::new(None);
+static RT_GEN: AtomicU64 = AtomicU64::new(1);
+
+struct ZipBusyGuard;
+impl Drop for ZipBusyGuard {
+    fn drop(&mut self) {
+        ZIP_DIALOG_BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn take_zip_toast() -> Option<String> {
+    ZIP_TOAST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 const MEANING: [&str; 3] = [
     "Incomoda, mas dá para usar.",
@@ -23,7 +35,7 @@ const MEANING: [&str; 3] = [
 ];
 
 struct CachedThumb {
-    key: (usize, u64, u64, u32, u32),
+    key: (u64, usize, u64, u64, u32, u32),
     bmp: ID2D1Bitmap,
 }
 
@@ -34,7 +46,7 @@ struct CachedPreview {
 }
 
 thread_local! {
-    /// Cache de `ID2D1Bitmap` da miniatura indexado por `(rt_ptr, photo.id, photo.rev, tw, th)`.
+    /// Cache de `ID2D1Bitmap` da miniatura indexado por `(rt_gen, rt_ptr, photo.id, photo.rev, tw, th)`.
     static THUMB_CACHE: RefCell<Option<CachedThumb>> = const { RefCell::new(None) };
     /// Arrasto ativo para desenhar tarja de censura sobre a foto: `(photo.id, (start_x, start_y))`.
     static REDACT_DRAG: RefCell<Option<(u64, (f32, f32))>> = const { RefCell::new(None) };
@@ -47,12 +59,20 @@ fn clear_photo_caches() {
     REDACT_DRAG.with(|d| *d.borrow_mut() = None);
 }
 
+/// Libera recursos Direct2D ligados ao render target da janela principal (fechamento / device-lost).
+pub(crate) fn clear_render_caches() {
+    RT_GEN.fetch_add(1, Ordering::AcqRel);
+    THUMB_CACHE.with(|c| *c.borrow_mut() = None);
+    REDACT_DRAG.with(|d| *d.borrow_mut() = None);
+    PREVIEW_CACHE.with(|p| *p.borrow_mut() = None);
+}
+
 fn draw_cached_thumb(ui: &Ui, p: &Photo, dst: Rect) {
     let (tw, th, px) = &p.thumb;
     if *tw == 0 || *th == 0 || dst.w <= 0.0 || dst.h <= 0.0 {
         return;
     }
-    let key = (ui.c.rt.as_raw() as usize, p.id, p.rev, *tw, *th);
+    let key = (RT_GEN.load(Ordering::Acquire), ui.c.rt.as_raw() as usize, p.id, p.rev, *tw, *th);
     THUMB_CACHE.with(|cache| {
         let mut slot = cache.borrow_mut();
         let hit = slot.as_ref().is_some_and(|c| c.key == key);
@@ -94,21 +114,26 @@ fn save_diagnostic_zip(app: &mut App) {
     let list = areas();
     let idx = app.report.area.min(list.len().saturating_sub(1));
     let area = crate::i18n::tr(list[idx]).into_owned();
-    let pc = crate::report::machine(&app.snap, app.paint_window.1);
-    let mut names: Vec<String> = crate::sys::remap::profiles().into_iter().skip(2).map(|p| p.name).collect();
-    let c = &app.cfg;
-    names.extend(c.share_names.iter().chain(&c.eq_apps).chain(&c.eq_devs).map(|(_, n)| n.clone()));
-    names.extend(c.snd_keys.iter().flat_map(|k| [k.output.clone(), k.input.clone()]));
-    let log = crate::report::recent_log(&names);
-    let level = app.report.level;
     let extras = app.report.extras;
+    let (pc, log) = if extras {
+        let pc = crate::report::machine(&app.snap, app.paint_window.1);
+        let mut names: Vec<String> = crate::sys::remap::profiles().into_iter().skip(2).map(|p| p.name).collect();
+        let c = &app.cfg;
+        names.extend(c.share_names.iter().chain(&c.eq_apps).chain(&c.eq_devs).map(|(_, n)| n.clone()));
+        names.extend(c.snd_keys.iter().flat_map(|k| [k.output.clone(), k.input.clone()]));
+        (pc, crate::report::recent_log(&names))
+    } else {
+        (String::new(), Vec::new())
+    };
+    let level = app.report.level;
     let draft = app.report.draft.clone();
     let photo = app.report.photo.as_ref().map(|p| (p.w, p.h, p.bgra.clone()));
-    let hwnd_raw = app.paint_window.0 .0 as isize;
+    let hub_raw = app.hub.0 as isize;
 
     if std::thread::Builder::new()
         .name("report-zip-exp".into())
         .spawn(move || {
+            let _busy = ZipBusyGuard;
             let picked = unsafe {
                 let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                 let res = crate::capture::save_file(
@@ -132,13 +157,17 @@ fn save_diagnostic_zip(app: &mut App) {
                     Err(_) => "Não consegui salvar o pacote .zip".to_string(),
                 };
                 *ZIP_TOAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-                if hwnd_raw != 0 {
+                if hub_raw != 0 {
                     unsafe {
-                        let _ = InvalidateRect(Some(HWND(hwnd_raw as *mut std::ffi::c_void)), None, false);
+                        let _ = PostMessageW(
+                            Some(HWND(hub_raw as *mut std::ffi::c_void)),
+                            crate::app::WM_REPORT_ZIP,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
                 }
             }
-            ZIP_DIALOG_BUSY.store(false, Ordering::Release);
         })
         .is_err()
     {
@@ -189,7 +218,7 @@ fn photo_card(ui: &mut Ui, app: &mut App, r: Rect) {
     if let Some((pid, pw, ph, tw, th, red_count)) = photo_meta {
         let size_txt = format!("{pw} × {ph}");
         let size_bw = badge_raw_w(&size_txt);
-        let red_txt = if red_count > 0 { Some(format!("{red_count} tarja(s)")) } else { None };
+        let red_txt = if red_count > 0 { Some(crate::i18n::tr(&format!("{red_count} tarja(s)")).into_owned()) } else { None };
         let red_bw = red_txt.as_deref().map_or(0.0, badge_raw_w);
 
         let mut right_used = 0.0;
@@ -855,9 +884,6 @@ fn direct(ui: &mut Ui, app: &mut App, a: Rect) {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    if let Some(msg) = ZIP_TOAST.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        app.toast.info(&msg);
-    }
     header(ui, a, "Reportar bug", "Preencha aqui. O navegador abre o GitHub com tudo escrito.");
     if app.report.view != View::Preview {
         let ver = format!("v{}", crate::sys::update::current());

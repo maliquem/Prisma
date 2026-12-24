@@ -747,6 +747,19 @@ pub fn restart() {
     }
 }
 
+/// Recarrega perfis e `shaders_ext.json` do disco após import/undo, descartando gravações pendentes.
+pub(crate) fn reload_from_disk() {
+    sp::bump_gen();
+    if let Some(s) = st().as_mut() {
+        s.save_at = None;
+        let p = sp::ext_config_path();
+        s.ext = ShadersExtConfig::load_from(&p);
+        s.ext_mtime = mtime(&p);
+        s.favs_gen = s.favs_gen.wrapping_add(1);
+        reload(s, None);
+    }
+}
+
 fn exe_of(p: &Profile) -> String {
     p.exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
 }

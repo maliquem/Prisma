@@ -431,24 +431,14 @@ fn run_target(target: Target, app: &mut App, ui: &mut Ui) {
             app.refresh_page();
         }
         Target::FullShot => {
-            let dir = crate::capture::game_dir(&app.cfg.cap_dir, false);
-            match crate::capture::grab_all() {
-                Ok(f) => {
-                    let ext = crate::capture::load_ext_config();
-                    let path = crate::capture::new_path(&dir, crate::capture::image_format_ext(ext.image_format));
-                    let mut ok = crate::capture::encode_image_format(&path, ext.image_format, f.w, f.h, &f.bgra).is_ok();
-                    if let (true, Some(half)) = (app.cfg.shot_hdr, &f.half) {
-                        ok &= crate::capture::save_jxr(&crate::capture::new_path(&dir, "jxr"), f.w, f.h, half).is_ok();
-                    }
-                    if ok {
-                        crate::pages::capture::invalidate_recent_captures();
-                        let copied = ext.auto_copy_shots && crate::capture::copy_to_clipboard(app.hub, f.w, f.h, &f.bgra);
-                        app.toast.info(if copied { "Foto salva e copiada" } else { "Foto salva" });
-                    } else {
-                        app.toast.info("Não consegui salvar a foto");
-                    }
-                }
-                Err(_) => app.toast.info("Não consegui capturar a tela"),
+            // Adia a captura para depois do repaint da janela principal já sem o modal Ctrl+K.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(app.hub),
+                    crate::app::WM_PALETTE_SHOT,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
             }
         }
     }
@@ -464,46 +454,6 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
         crate::ui::focus_on(ui.s, "pal-q");
     }
 
-    app.palette.ensure_cache(&app.cfg);
-    let len = app.palette.cache.items.len();
-    if len == 0 {
-        app.palette.sel = 0;
-    } else if app.palette.sel >= len {
-        app.palette.sel = len - 1;
-    }
-
-    let mut chosen: Option<Target> = None;
-    let mut close = false;
-
-    for &(vk, _) in &ui.s.nav {
-        match vk {
-            0x1B => close = true,
-            0x26 if len > 0 => {
-                app.palette.sel = (app.palette.sel + len - 1) % len;
-                ui.s.needs_redraw = true;
-            }
-            0x28 if len > 0 => {
-                app.palette.sel = (app.palette.sel + 1) % len;
-                ui.s.needs_redraw = true;
-            }
-            0x24 if len > 0 => {
-                app.palette.sel = 0;
-                ui.s.needs_redraw = true;
-            }
-            0x23 if len > 0 => {
-                app.palette.sel = len - 1;
-                ui.s.needs_redraw = true;
-            }
-            0x0D => {
-                if let Some(e) = app.palette.cache.items.get(app.palette.sel) {
-                    chosen = Some(e.target.clone());
-                    close = true;
-                }
-            }
-            _ => {}
-        }
-    }
-
     const ROW_H: f32 = 48.0;
     let w = 600.0f32.min(ui.s.view_w - 48.0);
     let max_rows = (((ui.s.view_h - 48.0 - 102.0) / ROW_H).floor() as usize).clamp(3, 7);
@@ -512,6 +462,10 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
     let b = ui.sheet(w, h);
     // Superfície obsidiana limpa do modal.
     ui.c.round(b.inset(1.0), 13.0, rgb(0x141923));
+
+    let mut chosen: Option<Target> = None;
+    let mut close = false;
+    let mut nav_moved = false;
 
     // Fecha ao clicar fora do modal.
     if ui.s.released && !just && !b.contains(ui.s.mx, ui.s.my) {
@@ -525,6 +479,7 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
         &[(0.0, ACCENT_DEEP.alpha(0.20)), (0.5, ACCENT.alpha(0.78)), (1.0, ACCENT_DEEP.alpha(0.20))],
     );
 
+    // Processa o campo de busca e atualiza o cache ANTES do teclado (`Enter` usa a lista já filtrada).
     let sr = rect(b.x + 14.0, b.y + 14.0, b.w - 28.0, 40.0);
     let mut q = std::mem::take(&mut app.palette.query);
     let query_changed = ui.search("pal-q", sr, &mut q, "Ir para uma função ou ação…");
@@ -532,14 +487,47 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
     if query_changed {
         app.palette.sel = 0;
         ui.reset_scroll("pal-list");
-        app.palette.ensure_cache(&app.cfg);
     }
+    app.palette.ensure_cache(&app.cfg);
 
     let list_len = app.palette.cache.items.len();
     if list_len == 0 {
         app.palette.sel = 0;
     } else if app.palette.sel >= list_len {
         app.palette.sel = list_len - 1;
+    }
+
+    for &(vk, _) in &ui.s.nav {
+        match vk {
+            0x1B => close = true,
+            0x26 if list_len > 0 => {
+                app.palette.sel = (app.palette.sel + list_len - 1) % list_len;
+                nav_moved = true;
+                ui.s.needs_redraw = true;
+            }
+            0x28 if list_len > 0 => {
+                app.palette.sel = (app.palette.sel + 1) % list_len;
+                nav_moved = true;
+                ui.s.needs_redraw = true;
+            }
+            0x24 if list_len > 0 => {
+                app.palette.sel = 0;
+                nav_moved = true;
+                ui.s.needs_redraw = true;
+            }
+            0x23 if list_len > 0 => {
+                app.palette.sel = list_len - 1;
+                nav_moved = true;
+                ui.s.needs_redraw = true;
+            }
+            0x0D => {
+                if let Some(e) = app.palette.cache.items.get(app.palette.sel) {
+                    chosen = Some(e.target.clone());
+                    close = true;
+                }
+            }
+            _ => {}
+        }
     }
 
     // Rodapé: dicas de teclado à esquerda + contagem de itens à direita.
@@ -561,13 +549,15 @@ pub fn draw(ui: &mut Ui, app: &mut App) {
     if list_len == 0 {
         ui.c.text(rect(view.x + 12.0, view.y + 12.0, view.w - 24.0, 24.0), "Nenhum resultado encontrado.", 13.5, MUTED, Align::Left, Weight::Regular);
     } else {
-        // Garante que o item selecionado pelas setas continue visível.
+        // Ajusta a rolagem só quando o teclado moveu a seleção, preservando roda do mouse e barra.
         let sel = app.palette.sel;
-        let top_sel = sel as f32 * ROW_H;
-        let cur_sc = ui.scroll_y_of("pal-list");
-        let want_sc = cur_sc.clamp((top_sel + ROW_H - view.h).max(0.0), top_sel);
-        if (want_sc - cur_sc).abs() > 0.5 {
-            ui.set_scroll("pal-list", want_sc);
+        if nav_moved {
+            let top_sel = sel as f32 * ROW_H;
+            let cur_sc = ui.scroll_y_of("pal-list");
+            let want_sc = cur_sc.clamp((top_sel + ROW_H - view.h).max(0.0), top_sel);
+            if (want_sc - cur_sc).abs() > 0.5 {
+                ui.set_scroll("pal-list", want_sc);
+            }
         }
         ui.begin_scroll("pal-list", view, list_len as f32 * ROW_H);
         let first = (ui.scroll_y() / ROW_H) as usize;

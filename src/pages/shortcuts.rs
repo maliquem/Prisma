@@ -128,6 +128,16 @@ fn games_sig(app: &App) -> u64 {
         ^ (app.cfg.hdr_games.len() as u64)
 }
 
+pub(crate) fn reload_ext_cache(app: &App) {
+    let ext = quick::load_shortcuts_ext();
+    sync_snippet_hotkeys(&ext);
+    keymap::set_win_guard(ext.win_key_guard, collect_game_exes(app));
+    let gsig = games_sig(app);
+    GAMES_SYNC_SIG.with(|s| *s.borrow_mut() = gsig);
+    EXT_STATE.with(|c| *c.borrow_mut() = Some(ext));
+    EXPANDED_RUN.with(|e| *e.borrow_mut() = None);
+}
+
 fn ensure_ext_loaded(app: &mut App) {
     let first_load = EXT_STATE.with(|c| c.borrow().is_none());
     let gsig = games_sig(app);

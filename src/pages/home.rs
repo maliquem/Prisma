@@ -64,7 +64,7 @@ const PINNABLE_KEYS: &[(Page, &str)] = &[
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-struct HomeExt {
+pub(crate) struct HomeExt {
     pinned: Vec<String>,
 }
 
@@ -130,6 +130,10 @@ thread_local! {
             health: None,
         })
     };
+}
+
+pub(crate) fn reload_ext_cache() {
+    HOME_STATE.with(|st| st.borrow_mut().ext = None);
 }
 
 fn ui_text(pt: &'static str, en: &'static str, es: &'static str) -> Cow<'static, str> {

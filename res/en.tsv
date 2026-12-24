@@ -6866,3 +6866,40 @@ só Por cima	Overlay only
 ★ Favoritos	★ Favorites
 {} perfis importados	{} profiles imported
 Não consegui abrir a prévia dessa imagem	Could not open the preview for this image
+Nenhum snapshot anterior encontrado para desfazer	No previous snapshot found to undo
+Snapshot de reversão grande demais	Rollback snapshot is too large
+Widget	Widget
+{n} atalhos globais ativos · nenhum conflito detectado.	{n} active global shortcuts · no conflicts detected.
+{n} atalhos globais ativos · {d} combinação(ões) repetida(s):	{n} active global shortcuts · {d} duplicate combination(s):
+Essencial	Essential
+Abrir pasta de dados	Open data folder
+Conflito de atalhos globais	Global shortcut conflict
+Pasta de config.ini, perfis e backups.	Folder for config.ini, profiles, and backups.
+Perfis rápidos:	Quick profiles:
+Desfazer última importação	Undo last import
+Desfazer última importação?	Undo last import?
+O Prisma vai restaurar o snapshot automático salvo imediatamente antes da última importação (.prisma-cfg.zip).	Prisma will restore the automatic snapshot saved right before the last import (.prisma-cfg.zip).
+Importação desfeita ({f} funções restauradas).	Import undone ({f} features restored).
+Nenhuma alteração em relação à configuração atual.	No changes compared to the current configuration.
+{c} alterações detectadas nas funções selecionadas · backup automático salvo antes de aplicar.	{c} changes detected in the selected features · automatic backup saved before applying.
+Capturar foto da tela inteira	Capture full-screen screenshot
+Salva uma foto de todos os monitores na pasta de capturas.	Saves a screenshot of all monitors to the captures folder.
+Exportar configurações (.prisma-cfg.zip)	Export settings (.prisma-cfg.zip)
+Abre a aba Exportar/Importar para salvar ou restaurar suas funções.	Opens the Export/Import tab to save or restore your features.
+Abrir pasta de dados do Prisma	Open Prisma data folder
+Abre a pasta onde ficam config.ini, perfis e backups no Explorer.	Opens the folder containing config.ini, profiles, and backups in Explorer.
+Recente	Recent
+Pacote de diagnóstico	Diagnostic bundle
+Pacote .zip salvo	Diagnostic .zip saved
+Não consegui salvar o pacote .zip	Could not save the .zip bundle
+{} tarja(s)	{} redaction(s)
+Arraste sobre a foto para censurar dados	Drag over the screenshot to censor sensitive data
+Desfazer tarja	Undo redaction
+Ajuda em bugs visuais. Capture a tela agora, cole da área de transferência ou escolha um arquivo.	Helps with visual bugs. Capture the screen now, paste from the clipboard, or choose a file.
+Capturar tela	Capture screen
+Tela capturada	Screen captured
+A página do GitHub é pública. Nome de usuário, PC, caminhos, IPs, e-mails e tokens não vão junto.	The GitHub page is public. Username, PC name, paths, IPs, emails, and tokens are not included.
+Salvar .zip	Save .zip
+Autoteste	Self-test
+Autoteste OK ({}/{} em {} ms)	Self-test OK ({}/{} in {} ms)
+Autoteste: {}/{} OK ({} ms)	Self-test: {}/{} OK ({} ms)

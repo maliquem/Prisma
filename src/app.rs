@@ -102,6 +102,10 @@ pub const WM_CFG_IMPORT: u32 = WM_APP + 117;
 /// Página Downloads: escolher pasta padrão de saída e acordar a janela ao atualizar filas.
 pub const WM_PICK_DOWNLOADS: u32 = WM_APP + 118;
 pub const WM_DOWNLOADS_WAKE: u32 = WM_APP + 119;
+/// Paleta Ctrl+K: captura tela inteira após repaint sem o modal aberto.
+pub(crate) const WM_PALETTE_SHOT: u32 = WM_APP + 120;
+/// Reportar bug: notificação de conclusão da exportação do pacote diagnóstico `.zip`.
+pub(crate) const WM_REPORT_ZIP: u32 = WM_APP + 121;
 /// Escolher o .exe de um atalho da página Atalhos; WPARAM é o atalho.
 pub(crate) const WM_PICK_RUN: u32 = WM_APP + 100;
 /// Janelas da página Shaders; o WPARAM diz qual (`pages::shaders::PICK_*`).
@@ -1306,6 +1310,7 @@ pub fn shutdown() {
         }
         capture::set_paused(false);
         a.stop_engine();
+        a.report.window_closed();
         a.cfg.save();
         a.usage.save();
         crate::sys::index::flush();
@@ -2759,7 +2764,7 @@ impl App {
     }
 
     /// Todos os monitores numa foto só, como a área de trabalho.
-    fn take_full_shot(&mut self) {
+    pub(crate) fn take_full_shot(&mut self) {
         self.save_shot(capture::grab_all());
     }
 
@@ -3167,7 +3172,8 @@ impl App {
     }
 
     pub fn prepare_report(&mut self) {
-        let area = crate::i18n::tr(crate::pages::report::areas()[self.report.area]).into_owned();
+        let area_name = crate::pages::report::areas().get(self.report.area).copied().unwrap_or("Outra coisa");
+        let area = crate::i18n::tr(area_name).into_owned();
         let pc = crate::report::machine(&self.snap, self.paint_window.1);
         // Desktop e Base são do Prisma; o resto foi nomeado pela pessoa.
         let mut names: Vec<String> = crate::sys::remap::profiles().into_iter().skip(2).map(|p| p.name).collect();
@@ -3537,7 +3543,7 @@ impl App {
     }
 
     /// Índice e janelinha conforme `search_live`. A função desligada só tira o índice da memória: o salvo fica.
-    fn search_sync(&mut self) {
+    pub(crate) fn search_sync(&mut self) {
         if self.search_live() {
             self.load_disks();
             self.find_drives = mft::drives();
@@ -5222,6 +5228,7 @@ impl App {
             let ph = (m.h * m.scale).round().max(1.0) as u32;
             if let Ok((rt, base)) = WindowSurface::new(pw, ph, dpi) {
                 m.ui.clear_icons();
+                crate::pages::report::clear_render_caches();
                 m.canvas = Canvas::new(base);
                 m.rt = rt;
             }
@@ -5795,9 +5802,29 @@ unsafe extern "system" fn picker_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 a.invalidate_picker();
                 Some(0)
             }
-            WM_KEYDOWN if w.0 == 0x1B => {
-                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                Some(0)
+            WM_KEYDOWN => {
+                let vk = w.0 as u32;
+                if vk == 0x1B {
+                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    Some(0)
+                } else {
+                    let handled = if let Some(p) = &mut a.pick_win {
+                        if matches!(vk, 0x23 | 0x24) {
+                            p.ui.nav.push((vk, 0));
+                            true
+                        } else {
+                            nav_key(&mut p.ui, vk)
+                        }
+                    } else {
+                        false
+                    };
+                    if handled {
+                        a.invalidate_picker();
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
             }
             WM_CHAR => {
                 if let Some(p) = &mut a.pick_win {
@@ -6080,6 +6107,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 crate::sys::nav::set_window(0);
                 a.report.window_closed();
                 a.palette.close();
+                crate::pages::report::clear_render_caches();
                 a.main = None;
                 if a.ui_capturing {
                     a.ui_capturing = false;

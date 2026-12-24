@@ -7,11 +7,12 @@ use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::app::{
     with, WM_ANALYZE_DONE, WM_CFG_EXPORT, WM_CFG_IMPORT, WM_DEL_KEY, WM_EQ_DEVICE, WM_EQ_DONE,
-    WM_EQ_IN, WM_EQ_OUT, WM_FILES_WAKE, WM_PAD_IN, WM_PAD_OUT, WM_PASTE_KEY, WM_PICK,
-    WM_PICK_BACKUP, WM_PICK_COPY, WM_PICK_DOWNLOADS, WM_PICK_FILES, WM_PICK_FS, WM_PICK_GAME,
-    WM_PICK_GAMES, WM_PICK_METER, WM_PICK_MODS, WM_PICK_NV, WM_PICK_PAD, WM_PICK_RADIAL,
-    WM_PICK_REMINDER, WM_PICK_RUN, WM_PICK_SHADER, WM_PICK_SND, WM_PICK_WIN, WM_POW_IN,
-    WM_POW_OUT, WM_DOWNLOADS_WAKE, WM_REMINDERS_WAKE, WM_REPORT_DONE, WM_REPORT_PHOTO,
+    WM_EQ_IN, WM_EQ_OUT, WM_FILES_WAKE, WM_PAD_IN, WM_PAD_OUT, WM_PALETTE_SHOT, WM_PASTE_KEY,
+    WM_PICK, WM_PICK_BACKUP, WM_PICK_COPY, WM_PICK_DOWNLOADS, WM_PICK_FILES, WM_PICK_FS,
+    WM_PICK_GAME, WM_PICK_GAMES, WM_PICK_METER, WM_PICK_MODS, WM_PICK_NV, WM_PICK_PAD,
+    WM_PICK_RADIAL, WM_PICK_REMINDER, WM_PICK_RUN, WM_PICK_SHADER, WM_PICK_SND, WM_PICK_WIN,
+    WM_POW_IN, WM_POW_OUT, WM_DOWNLOADS_WAKE, WM_REMINDERS_WAKE, WM_REPORT_DONE, WM_REPORT_PHOTO,
+    WM_REPORT_ZIP,
 };
 use crate::capture;
 use crate::pages::Page;
@@ -44,6 +45,22 @@ pub(crate) unsafe fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRE
         }
         WM_REPORT_DONE => {
             with(|a| a.invalidate());
+            LRESULT(0)
+        }
+        WM_REPORT_ZIP => {
+            if let Some(msg) = crate::pages::report::take_zip_toast() {
+                with(|a| {
+                    a.toast.info(&msg);
+                    a.invalidate();
+                });
+            }
+            LRESULT(0)
+        }
+        WM_PALETTE_SHOT => {
+            if let Some(mh) = with(|a| a.main.as_ref().map(|m| m.hwnd)).flatten() {
+                let _ = windows::Win32::Graphics::Gdi::UpdateWindow(mh);
+            }
+            with(|a| a.take_full_shot());
             LRESULT(0)
         }
         WM_POW_IN => {

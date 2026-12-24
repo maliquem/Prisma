@@ -1270,6 +1270,17 @@ struct MicUi {
 
 static MIC_UI: Mutex<Option<MicUi>> = Mutex::new(None);
 
+/// Recarrega `mic_ext.json` no cache da aba Microfone e descarta gravação pendente (import/undo).
+pub(crate) fn reload_mic_ext_cache() {
+    let ext = audio::load_mic_ext();
+    let mut guard = MIC_UI.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = guard.as_mut() {
+        st.mic_id = ext.selected_mic_id.clone();
+        st.ext = ext;
+        st.save_at = None;
+    }
+}
+
 fn dbfs_to_norm(dbfs: f32) -> f32 {
     if !dbfs.is_finite() {
         return 0.0;

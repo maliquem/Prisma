@@ -541,6 +541,11 @@ pub fn set_ext_config(cfg: PowerExtConfig) {
     }
 }
 
+/// Atualiza o cache em memória sem regravar `power_ext.json` no disco (usado em import/undo).
+pub(crate) fn set_ext_in_memory(cfg: PowerExtConfig) {
+    *EXT_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.sanitized());
+}
+
 // Cache atômico de temperaturas alimentado por `app.snap` na UI e pelo PawnIO no monitor.
 static TEMP_EPOCH: OnceLock<Instant> = OnceLock::new();
 static SNAP_CPU_BITS: AtomicU32 = AtomicU32::new(0);

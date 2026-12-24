@@ -185,6 +185,11 @@ pub fn ext_config() -> Arc<FullscreenExtConfig> {
     Arc::clone(cfg)
 }
 
+/// Atualiza o cache em memória sem regravar `fullscreen_ext.json` no disco (usado em import/undo).
+pub(crate) fn set_ext_in_memory(cfg: FullscreenExtConfig) {
+    *EXT_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cfg));
+}
+
 /// Atualiza a configuração estendida em memória e grava atomicamente em `fullscreen_ext.json`.
 pub fn update_ext_config<F: FnOnce(&mut FullscreenExtConfig)>(f: F) -> Arc<FullscreenExtConfig> {
     let mut guard = EXT_CFG.lock().unwrap_or_else(|e| e.into_inner());

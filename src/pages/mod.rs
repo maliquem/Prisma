@@ -21,7 +21,7 @@ mod fullscreen;
 pub mod games;
 pub mod guide;
 pub(crate) mod hdr;
-mod home;
+pub(crate) mod home;
 pub mod meter;
 mod monitor;
 mod perf;
@@ -586,6 +586,7 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
     if ui.hit_as("nav-home", home_r, "Início", crate::ui::a11y::Role::Tab, Some(home_cur)) && !home_cur {
         crate::report::note("page: Início");
         app.page = Page::Home;
+        app.palette.note_recent(Page::Home);
         app.refresh_page();
         ui.s.needs_redraw = true;
     }
@@ -681,6 +682,7 @@ pub fn draw(mut ui: Ui, app: &mut App, full: Rect) {
         if ui.hit_as(&format!("nav-{label}"), r, label, crate::ui::a11y::Role::Tab, Some(current)) && !current {
             crate::report::note(&format!("page: {label}"));
             app.page = *page;
+            app.palette.note_recent(*page);
             app.refresh_page();
             ui.s.needs_redraw = true;
         }
@@ -787,6 +789,7 @@ fn title_bar(ui: &mut Ui, app: &mut App, w: f32) {
                 app.report.area = report::area_of(app.page);
             }
             app.page = *page;
+            app.palette.note_recent(*page);
             app.refresh_page();
             ui.s.needs_redraw = true;
         }
