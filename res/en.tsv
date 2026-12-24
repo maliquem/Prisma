@@ -6543,3 +6543,219 @@ Troca a taxa de atualização com confirmação segura de 15 s (reverte sozinho 
 Use "Importar das lojas" para achar jogos da Steam, Epic, GOG, Ubisoft, EA e Xbox direto no PC (mesmo sem o Prisma Launcher aberto).	Use "Import from stores" to find Steam, Epic, GOG, Ubisoft, EA, and Xbox games directly on your PC (even without Prisma Launcher open).
 Volta todas as opções deste plano para como estavam antes da primeira edição no Prisma.	Restores all settings in this plan to how they were before the first edit in Prisma.
 Última	Latest
++ Criar	+ Create
++1 h	+1 h
++15m	+15m
++1h	+1h
++25m Pomodoro	+25m Pomodoro
++5 min	+5 min
++5m	+5m
++{} h	+{} h
++{} min	+{} min
++ {} outros	+ {} more
++ {} outros (veja o Histórico)	+ {} more (see History)
+Adia alertas Baixa/Normal/Alta na fila enquanto um jogo está em tela cheia; Máxima e FSE continuam aparecendo.	Defers Low/Normal/High alerts in a queue while a fullscreen game is running; Max and FSE still appear.
+Adiado (Jogo/DND)	Deferred (Game/DND)
+Adiado até amanhã 09:00	Snoozed until tomorrow 09:00
+Adição rápida: em 15m tirar café · amanhã 09:30 boleto !alta · seg/qua/sex 19:00 treino	Quick add: in 15m coffee · tomorrow 09:30 bill !high · mon/wed/fri 19:00 workout
+Alertas adiados pelo Modo Jogo exibidos	Game Mode deferred alerts shown
+Amanhã 09:00	Tomorrow 09:00
+Arquivo .ics com codificação inválida	Invalid .ics file encoding
+Arquivo .ics excede o limite de 1000 eventos	.ics file exceeds the 1000-event limit
+Arquivo .ics inválido (faltou BEGIN:VCALENDAR / END:VCALENDAR)	Invalid .ics file (missing BEGIN:VCALENDAR / END:VCALENDAR)
+Arquivo .ics muito grande (limite de 2 MB)	.ics file too large (2 MB limit)
+Atrasado (consolidado)	Overdue (consolidated)
+Chat ID 1948273610 encontrado (@usuario) ✓	Chat ID 1948273610 found (@user) ✓
+Chat ID {} encontrado ({}) ✓	Chat ID {} found ({}) ✓
+Clique para exibir agora os alertas adiados durante o jogo em tela cheia.	Click to show alerts deferred during the fullscreen game now.
+Consulta getUpdates do seu bot e preenche automaticamente o Chat ID da última mensagem enviada.	Queries your bot's getUpdates and auto-fills the Chat ID from the latest message sent.
+Copie um .ics ou salve em {}	Copy an .ics or save it to {}
+Criado	Created
+Descobrir Chat ID	Discover Chat ID
+END:VEVENT inesperado no arquivo .ics	Unexpected END:VEVENT in .ics file
+Exportado em {} (caminho copiado)	Exported to {} (path copied)
+Exportar .ics	Export .ics
+Importar .ics	Import .ics
+Informe horário ou prazo (ex.: em 15m café, 18:45 tarefa, todo dia 08:00 standup)	Enter a time or delay (e.g., in 15m coffee, 18:45 task, every day 08:00 standup)
+Nenhum evento válido encontrado no arquivo .ics	No valid events found in .ics file
+Nenhuma mensagem recente encontrada. Envie /start para o seu bot no Telegram e tente novamente.	No recent messages found. Send /start to your Telegram bot and try again.
+Não consegui iniciar consulta ao Telegram	Could not start Telegram lookup
+Não perturbe em jogos tela cheia (DND)	Do Not Disturb in fullscreen games (DND)
+Pomodoro 25 min	Pomodoro 25 min
+Procurando mensagens recentes no bot…	Looking for recent bot messages…
+Resposta inválida do Telegram	Invalid response from Telegram
+Telegram 429: limite atingido (tente em {}s)	Telegram 429: rate limit reached (try in {}s)
+Telegram 429: limite de envio atingido	Telegram 429: send rate limit reached
+Telegram 429: limite de envio atingido (tente em {}s)	Telegram 429: send rate limit reached (try in {}s)
+Telegram: {}	Telegram: {}
+Timer 1 hora	1 hour timer
+Timer 15 min	15 min timer
+Timer 5 min	5 min timer
+VEVENT aninhado inválido no arquivo .ics	Invalid nested VEVENT in .ics file
+VEVENT não fechado antes de END:VCALENDAR	Unclosed VEVENT before END:VCALENDAR
+{} adiados (Jogo/DND)	{} deferred (Game/DND)
+{} importados ({} duplicados ignorados)	{} imported ({} duplicates skipped)
+{} lembretes enquanto você esteve ausente	{} reminders while you were away
+{} lembretes importados (.ics)	{} reminders imported (.ics)
+(sem nome)	(unnamed)
+(sem programa)	(no program)
++ Novo snippet	+ New snippet
+Abrir programa: {} já está em uso	Launch program: {} is already in use
+Aguarde um instante antes de disparar outro snippet	Wait a moment before triggering another snippet
+Alt + F4 (Fechar janela)	Alt + F4 (Close window)
+Alt + Tab (Alternar janelas)	Alt + Tab (Switch windows)
+Alternar entre digitação Unicode (KEYEVENTF_UNICODE) e colagem via área de transferência	Switch between Unicode typing (KEYEVENTF_UNICODE) and clipboard pasting
+Anti-cheat ativo ({}): gravação, macros sintéticas, snippets e bloqueio da tecla Windows estão suspensos automaticamente.	Anti-cheat active ({}): recording, synthetic macros, snippets, and Windows-key guard are automatically suspended.
+Argumentos CLI (ex.: --profile trabalho)	CLI arguments (e.g., --profile work)
+Atalhos globais para programas, funções do Prisma, macros e snippets.	Global shortcuts for programs, Prisma actions, macros, and snippets.
+Ativo no jogo	Active in game
+Bloquear tecla Windows acidental em jogos sem anti-cheat	Block accidental Windows key presses in games without anti-cheat
+Colar (Ctrl+V)	Paste (Ctrl+V)
+Conflito com atalho de volume: {}	Conflicts with volume shortcut: {}
+Conflito com função do Prisma: {}	Conflicts with Prisma action: {}
+Conflito com programa: {}	Conflicts with program: {}
+Conflito com snippet: {}	Conflicts with snippet: {}
+Crie respostas rápidas, datas automáticas ou blocos de texto com atalho global ou 1 clique.	Create quick replies, automatic dates, or text blocks via global shortcut or 1 click.
+Ctrl + Alt + Del (Segurança do Windows)	Ctrl + Alt + Del (Windows Security)
+Ctrl + Shift + Esc (Gerenciador de Tarefas)	Ctrl + Shift + Esc (Task Manager)
+Digitar Unicode	Type Unicode
+Envio direto via Unicode (funciona com qualquer idioma de teclado)	Direct Unicode typing (works with any keyboard layout)
+Envio rápido via área de transferência (preserva conteúdo anterior)	Fast clipboard paste (preserves previous clipboard content)
+Execução de macro	Macro playback
+Expande os tokens ({{data}}, {{hora}}, {{area_transferencia}}) e copia para a área de transferência	Expands tokens ({{data}}, {{hora}}, {{area_transferencia}}) and copies to the clipboard
+Exportado com sucesso: {}	Exported successfully: {}
+Exportar backup (.json)	Export backup (.json)
+Exportar cola (.md)	Export cheat sheet (.md)
+F12 (Reservada para depurador do Windows)	F12 (Reserved for Windows debugger)
+Gravando agora: {} passos · {}s	Recording now: {} steps · {}s
+Gravar macro	Record macro
+Gravação bloqueada enquanto um jogo com anti-cheat estiver rodando	Recording blocked while an anti-cheat game is running
+Gravação de macro	Macro recording
+Janela:	Window:
+Já usada por outro programa no Windows	Already used by another Windows program
+Macros & Snippets	Macros & Snippets
+Macros gravadas (perfis)	Recorded macros (profiles)
+Maximizado	Maximized
+Minimizado	Minimized
+Modo Quake (alternar / minimizar se já aberto)	Quake Mode (toggle / minimize if already open)
+Nenhum snippet seguro configurado.	No safe snippets configured.
+Nenhuma macro em execução · {} gravada(s) nos perfis	No macros running · {} saved in profiles
+Nenhuma macro salva ainda. Use Gravar macro ou a página Controles.	No saved macros yet. Use Record macro or the Controllers page.
+Nome do snippet	Snippet name
+Não foi possível acessar a área de transferência	Could not access the clipboard
+Não foi possível salvar {}	Could not save {}
+Parar gravação	Stop recording
+Parar todas	Stop all
+Pasta de trabalho (vazio = pasta do .exe)	Working directory (empty = .exe folder)
+Por exemplo, Ctrl + Alt + T para abrir o terminal com Modo Quake. Use Adicionar.	For example, Ctrl + Alt + T to open the terminal in Quake Mode. Click Add.
+Proteção Anti-Cheat Fail-Closed	Fail-Closed Anti-Cheat Protection
+Quake	Quake
+Remover snippet	Remove snippet
+Reservado pelo Windows: {}	Reserved by Windows: {}
+Se o programa já estiver aberto, alterna foco ou minimiza em vez de abrir outra janela	If the program is already open, toggles focus or minimizes instead of opening another window
+Segurando	Hold
+Sem anti-cheat ativo — macros e snippets prontos para uso.	No active anti-cheat — macros and snippets ready to use.
+Snippet #{}	Snippet #{}
+Snippet bloqueado: anti-cheat ativo ({})	Snippet blocked: anti-cheat active ({})
+Snippet copiado ({} caracteres)	Snippet copied ({} characters)
+Snippet interrompido: anti-cheat detectado	Snippet stopped: anti-cheat detected
+Snippet vazio	Empty snippet
+Snippet vazio após expansão	Snippet empty after expansion
+Snippet {}	Snippet {}
+Snippets Seguros de Texto	Safe Text Snippets
+Suprime apenas o toque simples em Win durante jogos reconhecidos sem anti-cheat, mantendo Win+G e Win+Shift+S. Desliga automaticamente com anti-cheat ou ao sair.	Suppresses only single Win-key taps in recognized non-anti-cheat games, keeping Win+G and Win+Shift+S. Turns off automatically with anti-cheat or on exit.
+Suspenso (anti-cheat)	Suspended (anti-cheat)
+Texto do snippet (ex.: Relatório {{data}} {{hora}})	Snippet text (e.g., Report {{data}} {{hora}})
+Todas as macros em execução foram paradas	All running macros were stopped
+Tokens: {{data}} (AAAA-MM-DD), {{hora}} (HH:MM) e {{area_transferencia}} · Máx. 2048 caracteres · Bloqueado com anti-cheat.	Tokens: {{data}} (YYYY-MM-DD), {{hora}} (HH:MM), and {{area_transferencia}} · Max 2048 chars · Blocked with anti-cheat.
+Unicode	Unicode
+Win + D (Mostrar área de trabalho)	Win + D (Show desktop)
+Win + E (Explorador de Arquivos)	Win + E (File Explorer)
+Win + G (Xbox Game Bar)	Win + G (Xbox Game Bar)
+Win + I (Configurações do Windows)	Win + I (Windows Settings)
+Win + L (Bloquear tela do Windows)	Win + L (Lock Windows)
+Win + P (Projetar tela)	Win + P (Project display)
+Win + R (Executar)	Win + R (Run)
+Win + Shift + S (Captura do Windows)	Win + Shift + S (Windows Snip)
+Win + Tab (Visão de tarefas)	Win + Tab (Task View)
+Win + X (Menu rápido do Windows)	Win + X (Windows Quick Link menu)
+{} bloqueada: anti-cheat ativo ({})	{} blocked: anti-cheat active ({})
+{} macro(s) em execução · {} gravada(s) nos perfis	{} macro(s) running · {} saved in profiles
+{} · {} passos	{} · {} steps
+A saída de som desconectou durante a reprodução	Audio output disconnected during playback
+Ajuste até o clarão e o clique parecerem um só. Para medir no celular, deixe em 0 ms e conte os quadros.	Adjust until the flash and click feel simultaneous. To measure on a phone, leave at 0 ms and count frames.
+Aparelho desconectado	Disconnected device
+Atenua suavemente outros programas enquanto um app usa o microfone (ou você fala) e restaura 100% do volume original ao terminar.	Smoothly lowers other programs while an app uses the microphone (or you speak) and restores 100% of original volume afterward.
+Atenuando {} app(s)	Ducking {} app(s)
+Ativos agora ({})	Active now ({})
+Atraso do som: {} ms (alinhado)	Audio offset: {} ms (aligned)
+Atraso do som: {} ms (áudio adiantado)	Audio offset: {} ms (audio early)
+Atraso do som: {} ms (áudio atrasado)	Audio offset: {} ms (audio late)
+Baixar música/jogos ao falar ou em chamadas	Lower music/games when speaking or in calls
+Bluetooth em modo Hands-Free (áudio estéreo degradado)	Bluetooth in Hands-Free mode (degraded stereo audio)
+Buscar programa…	Search program…
+Clipando! Reduza o ganho	Clipping! Lower the gain
+Envia o microfone para a saída padrão em tempo real. Use com fone para evitar eco.	Routes the microphone to the default output in real time. Use headphones to avoid echo.
+Erro ao obter renderizador	Failed to get audio renderer
+Erro de buffer de saída	Output buffer error
+Erro de escrita na saída	Output write error
+Falha ao abrir enumerador de áudio	Failed to open audio enumerator
+Falha ao abrir saída de som	Failed to open audio output
+Falha ao concluir bloco de reprodução	Failed to complete playback buffer
+Falha ao enviar áudio para a saída	Failed to send audio to output
+Falha ao iniciar captura WASAPI	Failed to start WASAPI capture
+Falha ao tocar gravação	Failed to play recording
+Fixados / Com rota ({})	Pinned / Routed ({})
+Grava 3 s na memória RAM (zero arquivos no disco, memória zerada ao fim) e toca de volta para conferir sua voz.	Records 3 s in RAM only (zero disk files, memory wiped afterward) and plays it back to check your voice.
+Gravando 3 s… {}%	Recording 3 s… {}%
+Gravar e Ouvir 3 s	Record & Listen 3 s
+Microfone definido como padrão do Windows	Microphone set as Windows default
+Microfone e ganho	Microphone & gain
+Microfone indisponível	Microphone unavailable
+Microfone padrão trocado para {} (áudio Bluetooth HD preservado)	Default microphone switched to {} (Bluetooth HD audio preserved)
+Microfone silenciado	Microphone muted
+Mudo (ligar)	Muted (unmute)
+Nenhum app ativo	No active apps
+Nenhum microfone conectado agora.	No microphone connected right now.
+Nenhum programa encontrado para este filtro ou busca.	No programs match this filter or search.
+Nenhum programa está gravando áudio de entrada neste momento.	No program is recording input audio right now.
+Nenhum áudio foi captado pelo microfone	No audio was captured from the microphone
+Nenhuma saída de som disponível para reprodução	No audio output available for playback
+Não foi possível abrir a captura	Could not open capture stream
+Não foi possível iniciar a gravação	Could not start recording
+Não foi possível iniciar o retorno de voz	Could not start sidetone
+Não foi possível iniciar o teste de voz	Could not start voice test
+Não foi possível trocar o microfone padrão no Windows	Could not change the default Windows microphone
+Nível ao vivo: aguardando sinal…	Live level: waiting for signal…
+Nível ao vivo: {} dBFS · Pico segurado: {} dBFS	Live level: {} dBFS · Peak hold: {} dBFS
+Nível ao vivo: {} dBFS · Pico segurado: {} dBFS (PCM direto)	Live level: {} dBFS · Peak hold: {} dBFS (direct PCM)
+O microfone Bluetooth "{}" está em perfil Hands-Free ({}), derrubando o fone "{}" do estéreo HD (A2DP) para áudio abafado de chamada.	Bluetooth microphone "{}" is in Hands-Free profile ({}), downgrading "{}" from HD stereo (A2DP) to muffled call audio.
+O microfone recusou o modo compartilhado	Microphone rejected shared mode
+Ouvir a própria voz com baixa latência	Hear your own voice with low latency
+Padrão ativo	Current default
+Parar teste agora	Stop test now
+Pico {} dBFS (Clipando!) · Piso de ruído {} dBFS	Peak {} dBFS (Clipping!) · Noise floor {} dBFS
+Pico {} dBFS (Limpo) · Piso de ruído {} dBFS	Peak {} dBFS (Clean) · Noise floor {} dBFS
+Pronto para testar nível e ruído de fundo.	Ready to test level and background noise.
+Quem está usando o microfone agora	Who is using the microphone now
+Reativar	Unmute
+Reproduzindo… {}% · Pico {} dBFS · Ruído {} dBFS	Playing… {}% · Peak {} dBFS · Noise {} dBFS
+Restaura a rota desconectada para o Padrão do Windows	Resets the disconnected route to Windows Default
+Restaurar volumes agora	Restore volumes now
+Retorno de voz (Sidetone)	Voice monitoring (Sidetone)
+Rota desconectada restaurada para o Padrão do Windows	Disconnected route reset to Windows Default
+Saída recusou reprodução do teste	Output device rejected test playback
+Silenciar	Mute
+Silenciar mic	Mute mic
+Tempo esgotado ao reproduzir o teste de voz	Voice test playback timed out
+Teste de voz (3 s em RAM)	Voice test (3 s in RAM)
+Todos ({})	All ({})
+Tornar padrão	Set as default
+Trocar microfone para manter áudio estéreo HD ({})	Switch microphone to keep HD stereo audio ({})
+Usar padrão	Use default
+Volume do retorno: {}%	Sidetone volume: {}%
+Volume dos outros apps durante voz: {}%	Other apps volume during voice: {}%
+Volume, aparelhos, equalizador, microfone e diagnóstico de atraso.	Volume, devices, equalizer, microphone, and latency diagnostics.
+Volumes originais restaurados	Original volumes restored
+{} usando agora	{} using now
+← → 5 ms · Shift + ← → 1 ms · ↑ ↓ 25 ms · Roda do mouse · 0 zera · Enter/Esc guarda e sai	← → 5 ms · Shift + ← → 1 ms · ↑ ↓ 25 ms · Mouse wheel · 0 resets · Enter/Esc saves & exits

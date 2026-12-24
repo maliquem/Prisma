@@ -161,12 +161,34 @@ struct CardLayout {
     two_action_rows: bool,
 }
 
-const SNOOZE_PRESETS: [(&str, &str, NotifAction); 4] = [
-    ("5m", "+5 min", NotifAction::Snooze(5)),
-    ("15m", "+15 min", NotifAction::Snooze(15)),
-    ("1h", "+1 h", NotifAction::Snooze(60)),
-    ("tom", "Amanhã 09:00", NotifAction::SnoozeTomorrow),
-];
+fn snooze_chips(default_mins: u32) -> [(&'static str, String, NotifAction); 4] {
+    let m = default_mins.clamp(1, 720);
+    let first_lbl = if m == 5 {
+        tr("+5 min").into_owned()
+    } else if m % 60 == 0 {
+        tr("+{} h").replace("{}", &(m / 60).to_string())
+    } else {
+        tr("+{} min").replace("{}", &m.to_string())
+    };
+    let second = if m == 15 { 30 } else { 15 };
+    let second_lbl = if second == 15 {
+        tr("+15 min").into_owned()
+    } else {
+        tr("+{} min").replace("{}", &second.to_string())
+    };
+    let third = if m == 60 { 120 } else { 60 };
+    let third_lbl = if third == 60 {
+        tr("+1 h").into_owned()
+    } else {
+        tr("+{} h").replace("{}", &(third / 60).to_string())
+    };
+    [
+        ("def", first_lbl, NotifAction::Snooze(m)),
+        ("mid", second_lbl, NotifAction::Snooze(second)),
+        ("hr", third_lbl, NotifAction::Snooze(third)),
+        ("tom", tr("Amanhã 09:00").into_owned(), NotifAction::SnoozeTomorrow),
+    ]
+}
 
 fn card_layout(w: f32, p: &NotifPayload) -> CardLayout {
     let pad_l = 18.0;
@@ -312,8 +334,8 @@ fn draw_card_ex(
     // Linha de soneca rápida em 1 clique: +5 min, +15 min, +1 h, Amanhã 09:00.
     if m.show_snooze_row {
         let gap = 5.0f32;
-        let labels: [String; 4] = SNOOZE_PRESETS.map(|(_, lbl, _)| tr(lbl).into_owned());
-        let raw_ws: [f32; 4] = std::array::from_fn(|i| (measure_raw(&labels[i], 11.5, Weight::Regular) + 14.0).max(40.0));
+        let chips = snooze_chips(p.snooze_mins);
+        let raw_ws: [f32; 4] = std::array::from_fn(|i| (measure_raw(&chips[i].1, 11.5, Weight::Regular) + 14.0).max(40.0));
         let sum_w: f32 = raw_ws.iter().sum::<f32>() + gap * 3.0;
         let scale = if sum_w > inner_w && sum_w > 0.0 {
             ((inner_w - gap * 3.0) / (sum_w - gap * 3.0)).clamp(0.5, 1.0)
@@ -321,13 +343,13 @@ fn draw_card_ex(
             1.0
         };
         let mut sx = r.x + pad_l;
-        for (i, (key, _, preset_act)) in SNOOZE_PRESETS.iter().enumerate() {
+        for (i, (key, lbl, preset_act)) in chips.iter().enumerate() {
             let sw = (raw_ws[i] * scale).floor().max(32.0);
             let sr = rect(sx, snooze_y, sw, 24.0);
             let hover = u.as_ref().is_some_and(|ui_ctx| ui_ctx.is_hover(sr));
             c.round(sr, 7.0, if hover { CARD2 } else { SIDE });
             c.round_line(sr, 7.0, if hover { ACCENT.alpha(0.70) } else { BORDER2 }, 1.0);
-            c.text_fit_raw(sr.inset_xy(4.0, 0.0), &labels[i], 11.5, if hover { TEXT } else { TEXT2 }, Align::Center, Weight::Regular);
+            c.text_fit_raw(sr.inset_xy(4.0, 0.0), lbl, 11.5, if hover { TEXT } else { TEXT2 }, Align::Center, Weight::Regular);
             if let Some(u) = u.as_mut() {
                 if u.hit(&format!("notif-snz-{key}"), sr) {
                     act = Some(*preset_act);
@@ -453,28 +475,32 @@ fn layout_popups(list: &mut [Popup]) {
     }
 }
 
+fn destroy_popup_hwnds(hwnds: Vec<HWND>) {
+    for hwnd in hwnds {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), 1);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
 pub fn show(payload: NotifPayload) {
     ensure_class();
     let size = card_size(&payload);
     let total_dur = (payload.duration_secs > 0).then(|| Duration::from_secs(payload.duration_secs as u64));
+    let mut to_destroy = Vec::new();
 
     POPUPS.with(|cell| {
         let mut list = cell.borrow_mut();
         // Substitui popup anterior do mesmo lembrete para não empilhar duplicados.
         if let Some(pos) = list.iter().position(|p| p.payload.reminder_id == payload.reminder_id && p.payload.preview_only == payload.preview_only) {
             let old = list.remove(pos);
-            unsafe {
-                let _ = KillTimer(Some(old.surface.hwnd), 1);
-                let _ = DestroyWindow(old.surface.hwnd);
-            }
+            to_destroy.push(old.surface.hwnd);
         }
         while list.len() >= MAX_POPUPS {
             let drop_idx = list.iter().position(|p| !p.payload.fse_priority).unwrap_or(0);
             let old = list.remove(drop_idx);
-            unsafe {
-                let _ = KillTimer(Some(old.surface.hwnd), 1);
-                let _ = DestroyWindow(old.surface.hwnd);
-            }
+            to_destroy.push(old.surface.hwnd);
         }
         let hwnd = create_overlay(w!("PrismaLembrete"), false);
         let mut popup = Popup {
@@ -501,6 +527,7 @@ pub fn show(payload: NotifPayload) {
             apply_z_order(last.surface.hwnd, payload.always_on_top, payload.fse_priority);
         }
     });
+    destroy_popup_hwnds(to_destroy);
 }
 
 /// Agenda o fechamento de notificações do lembrete `id` (seguro de chamar de qualquer thread).
@@ -516,16 +543,14 @@ pub fn drain_closed() {
         }
         g.drain().collect()
     };
+    let mut to_destroy = Vec::new();
     POPUPS.with(|cell| {
         let mut list = cell.borrow_mut();
         let before = list.len();
         list.retain(|p| {
             let keep = !ids.contains(&p.payload.reminder_id);
             if !keep {
-                unsafe {
-                    let _ = KillTimer(Some(p.surface.hwnd), 1);
-                    let _ = DestroyWindow(p.surface.hwnd);
-                }
+                to_destroy.push(p.surface.hwnd);
             }
             keep
         });
@@ -533,19 +558,19 @@ pub fn drain_closed() {
             layout_popups(&mut list);
         }
     });
+    destroy_popup_hwnds(to_destroy);
 }
 
 pub fn hide_all() {
     pending_close().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut to_destroy = Vec::new();
     POPUPS.with(|cell| {
         let mut list = cell.borrow_mut();
         for p in list.drain(..) {
-            unsafe {
-                let _ = KillTimer(Some(p.surface.hwnd), 1);
-                let _ = DestroyWindow(p.surface.hwnd);
-            }
+            to_destroy.push(p.surface.hwnd);
         }
     });
+    destroy_popup_hwnds(to_destroy);
 }
 
 unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -553,9 +578,10 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => {
             let now = Instant::now();
-            let mut expired = false;
+            let mut to_destroy = Vec::new();
             POPUPS.with(|cell| {
-                let mut list = cell.borrow_mut();
+                let Ok(mut list) = cell.try_borrow_mut() else { return };
+                let mut expired = false;
                 if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
                     let mut rc = RECT::default();
                     let mut pt = POINT::default();
@@ -586,8 +612,7 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
                 if expired {
                     list.retain(|p| {
                         if p.surface.hwnd == h {
-                            let _ = KillTimer(Some(h), 1);
-                            let _ = DestroyWindow(h);
+                            to_destroy.push(h);
                             false
                         } else {
                             true
@@ -596,11 +621,12 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
                     layout_popups(&mut list);
                 }
             });
+            destroy_popup_hwnds(to_destroy);
             return LRESULT(0);
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             POPUPS.with(|cell| {
-                let mut list = cell.borrow_mut();
+                let Ok(mut list) = cell.try_borrow_mut() else { return };
                 if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
                     p.ui.down = false;
                     p.ui.pressed = false;
@@ -611,7 +637,7 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
         }
         WM_MOUSELEAVE => {
             POPUPS.with(|cell| {
-                let mut list = cell.borrow_mut();
+                let Ok(mut list) = cell.try_borrow_mut() else { return };
                 if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
                     p.hovered = false;
                     p.tracking_leave = false;
@@ -619,8 +645,9 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
                     p.ui.mx = -1.0;
                     p.ui.my = -1.0;
                     let mut rc = RECT::default();
-                    let _ = GetWindowRect(h, &mut rc);
-                    let _ = paint_popup(p, rc.left, rc.top);
+                    if GetWindowRect(h, &mut rc).is_ok() {
+                        let _ = paint_popup(p, rc.left, rc.top);
+                    }
                 }
             });
             return LRESULT(0);
@@ -630,49 +657,62 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             let x = (l.0 & 0xffff) as i16 as f32 / scale;
             let y = ((l.0 >> 16) & 0xffff) as i16 as f32 / scale;
             let mut outcome: Option<(String, i64, bool, NotifAction)> = None;
+            let mut capture_action: i8 = 0; // 1 = SetCapture, -1 = ReleaseCapture
+            let mut to_destroy = Vec::new();
             POPUPS.with(|cell| {
-                let mut list = cell.borrow_mut();
+                let Ok(mut list) = cell.try_borrow_mut() else { return };
                 if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
-                    if !p.tracking_leave {
-                        let mut t = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: h,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut t);
-                        p.tracking_leave = true;
+                    let inside = x >= 0.0 && y >= 0.0 && x < p.size.0 && y < p.size.1;
+                    if inside {
+                        if !p.tracking_leave {
+                            let mut t = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: h,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut t);
+                            p.tracking_leave = true;
+                        }
+                        p.hovered = true;
+                        p.ui.mx = x;
+                        p.ui.my = y;
+                    } else if m == WM_LBUTTONUP || !p.ui.down {
+                        p.hovered = false;
+                        p.tracking_leave = false;
+                        p.ui.mx = -1.0;
+                        p.ui.my = -1.0;
+                    } else {
+                        p.ui.mx = x;
+                        p.ui.my = y;
                     }
-                    p.hovered = true;
                     p.last_tick = Instant::now();
-                    p.ui.mx = x;
-                    p.ui.my = y;
                     match m {
                         WM_LBUTTONDOWN => {
                             p.ui.down = true;
                             p.ui.pressed = true;
-                            SetCapture(h);
+                            capture_action = 1;
                         }
                         WM_LBUTTONUP => {
                             p.ui.down = false;
                             p.ui.released = true;
-                            let _ = ReleaseCapture();
+                            capture_action = -1;
                         }
                         _ => {}
                     }
                     let mut rc = RECT::default();
-                    let _ = GetWindowRect(h, &mut rc);
-                    let clicked = paint_popup(p, rc.left, rc.top);
-                    if let Some(act) = clicked {
-                        outcome = Some((p.payload.reminder_id.clone(), p.payload.fired_slot, p.payload.preview_only, act));
+                    if GetWindowRect(h, &mut rc).is_ok() {
+                        let clicked = paint_popup(p, rc.left, rc.top);
+                        if let Some(act) = clicked {
+                            outcome = Some((p.payload.reminder_id.clone(), p.payload.fired_slot, p.payload.preview_only, act));
+                        }
                     }
                 }
                 if let Some((id, slot, preview, act)) = outcome.take() {
                     if preview {
                         if let Some(pos) = list.iter().position(|p| p.surface.hwnd == h) {
                             let old = list.remove(pos);
-                            let _ = KillTimer(Some(old.surface.hwnd), 1);
-                            let _ = DestroyWindow(old.surface.hwnd);
+                            to_destroy.push(old.surface.hwnd);
                             layout_popups(&mut list);
                         }
                         if act == NotifAction::Trigger {
@@ -683,6 +723,13 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
                     }
                 }
             });
+            // SetCapture / ReleaseCapture / DestroyWindow fora do borrow de `POPUPS` para evitar reentrância via WM_CAPTURECHANGED.
+            if capture_action > 0 && to_destroy.is_empty() {
+                SetCapture(h);
+            } else if capture_action < 0 {
+                let _ = ReleaseCapture();
+            }
+            destroy_popup_hwnds(to_destroy);
             return LRESULT(0);
         }
         _ => {}

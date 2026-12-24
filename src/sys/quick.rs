@@ -635,7 +635,8 @@ fn try_quake_toggle(path: &str, mode: u8) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if !IsIconic(h).as_bool() && same_real_app(fg, h) {
-            let _ = ShowWindow(h, SW_MINIMIZE);
+            let target = if !fg.is_invalid() && !IsIconic(fg).as_bool() { fg } else { h };
+            let _ = ShowWindow(target, SW_MINIMIZE);
         } else {
             bring_window_to_front(h);
             if mode == WIN_MODE_MAX && !IsZoomed(h).as_bool() {
@@ -648,9 +649,14 @@ fn try_quake_toggle(path: &str, mode: u8) -> bool {
 
 /// Abre o programa do atalho ou radial (normal ou administrador) e traz a janela dele para a frente
 /// das outras telas, inclusive quando disparado pelo gancho em segundo plano.
-/// Respeita opções persistidas em `shortcuts_ext.json` (args, working_dir, window_mode, quake_toggle).
 pub fn launch_to_front(path: &str, admin: bool, ask_uac: bool) -> bool {
-    let ext = run_ext_for_path(path);
+    launch_to_front_slot(None, path, admin, ask_uac)
+}
+
+/// Variante com índice de slot (`run_keys[slot]`) para preservar argumentos/Quake independentes
+/// quando dois slots apontam para o mesmo executável (ex.: dois perfis de `wt.exe`).
+pub fn launch_to_front_slot(slot: Option<usize>, path: &str, admin: bool, ask_uac: bool) -> bool {
+    let ext = run_ext_for_slot_or_path(slot, path);
     let mode = ext.normalized_window_mode();
     if ext.quake_toggle && try_quake_toggle(path, mode) {
         return true;
@@ -886,6 +892,7 @@ pub fn window_mode_show_cmd(mode: u8) -> SHOW_WINDOW_CMD {
     }
 }
 
+#[cfg(test)]
 pub fn parse_shortcuts_ext(raw: &str) -> ShortcutsExt {
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut ext: ShortcutsExt = serde_json::from_str(clean).unwrap_or_default();
@@ -947,12 +954,18 @@ pub fn save_shortcuts_ext(ext: &ShortcutsExt) -> bool {
     crate::config::write_safe(&path, json.as_bytes()).is_ok()
 }
 
-fn run_ext_for_path(path: &str) -> RunExt {
+fn run_ext_for_slot_or_path(slot: Option<usize>, path: &str) -> RunExt {
+    let ext = load_shortcuts_ext();
+    if let Some(i) = slot {
+        if let Some(opt) = ext.run_slot_opts.get(&i) {
+            return opt.clone();
+        }
+    }
     let key = normalize_run_key_path(path);
     if key.is_empty() {
         return RunExt::default();
     }
-    load_shortcuts_ext().run_opts.get(&key).cloned().unwrap_or_default()
+    ext.run_opts.get(&key).cloned().unwrap_or_default()
 }
 
 /// Expande tokens dinâmicos (`{{data}}`, `{{hora}}`, `{{area_transferencia}}`), remove caracteres de
@@ -1015,35 +1028,48 @@ pub fn build_unicode_inputs(text: &str) -> Vec<windows::Win32::UI::Input::Keyboa
     out
 }
 
-fn read_clipboard_multiline(max_units: usize) -> String {
+unsafe fn open_clipboard_retry() -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..5 {
+        if OpenClipboard(None).is_ok() {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    false
+}
+
+/// Lê texto Unicode da área de transferência. Retorna `None` se indisponível ou se exceder `max_units`
+/// (evitando truncar silenciosamente clipboards > 2 MB na restauração).
+fn read_clipboard_multiline(max_units: usize) -> Option<String> {
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Memory::*;
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
-        if OpenClipboard(None).is_err() {
-            return String::new();
+        if !open_clipboard_retry() {
+            return None;
         }
         let out = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
             let mem = HGLOBAL(h.0);
             let alloc_units = GlobalSize(mem) / 2;
-            if alloc_units == 0 {
+            if alloc_units == 0 || alloc_units > max_units {
                 return None;
             }
             let p = GlobalLock(mem) as *const u16;
             if p.is_null() {
                 return None;
             }
-            let limit = alloc_units.min(max_units);
             let mut n = 0usize;
-            while n < limit && *p.add(n) != 0 {
+            while n < alloc_units && *p.add(n) != 0 {
                 n += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
             let _ = GlobalUnlock(mem);
             Some(s)
-        })()
-        .unwrap_or_default();
+        })();
         let _ = CloseClipboard();
         out
     }
@@ -1063,7 +1089,7 @@ fn write_clipboard_text(text: &str) -> bool {
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
         let _ = GlobalUnlock(mem);
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_retry() {
             let _ = GlobalFree(Some(mem));
             return false;
         }
@@ -1102,13 +1128,13 @@ fn wait_mods_released(max: Duration) {
 
 fn check_snippet_gate(text: &str, anticheat: Option<&str>, elapsed_ms: u64) -> Result<(), String> {
     if let Some(ac) = anticheat {
-        return Err(format!("Snippet bloqueado: anti-cheat ativo ({ac})"));
+        return Err(crate::i18n::tr("Snippet bloqueado: anti-cheat ativo ({})").replace("{}", ac));
     }
     if elapsed_ms < SNIPPET_RATE_LIMIT_MS {
-        return Err("Aguarde um instante antes de disparar outro snippet".to_string());
+        return Err(crate::i18n::tr("Aguarde um instante antes de disparar outro snippet").into_owned());
     }
     if text.trim().is_empty() {
-        return Err("Snippet vazio".to_string());
+        return Err(crate::i18n::tr("Snippet vazio").into_owned());
     }
     Ok(())
 }
@@ -1118,7 +1144,7 @@ fn expand_snippet_now(template: &str) -> String {
     let date = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
     let time = format!("{:02}:{:02}", st.wHour, st.wMinute);
     let clip = if template.contains("{{area_transferencia}}") {
-        read_clipboard_multiline(MAX_SNIPPET_CHARS * 2)
+        read_clipboard_multiline(MAX_SNIPPET_CHARS * 2).unwrap_or_default()
     } else {
         String::new()
     };
@@ -1128,17 +1154,17 @@ fn expand_snippet_now(template: &str) -> String {
 /// Ação de 1 clique da UI: expande os tokens e copia para a área de transferência sem congelar a UI nem digitar no próprio Prisma.
 pub fn copy_expanded_snippet(snippet: &TextSnippet) -> Result<usize, String> {
     if let Some(ac) = super::macros::running_anticheat() {
-        return Err(format!("Snippet bloqueado: anti-cheat ativo ({ac})"));
+        return Err(crate::i18n::tr("Snippet bloqueado: anti-cheat ativo ({})").replace("{}", ac));
     }
     if snippet.text.trim().is_empty() {
-        return Err("Snippet vazio".to_string());
+        return Err(crate::i18n::tr("Snippet vazio").into_owned());
     }
     let expanded = expand_snippet_now(&snippet.text);
     if expanded.is_empty() {
-        return Err("Snippet vazio após expansão".to_string());
+        return Err(crate::i18n::tr("Snippet vazio após expansão").into_owned());
     }
     if !write_clipboard_text(&expanded) {
-        return Err("Não foi possível acessar a área de transferência".to_string());
+        return Err(crate::i18n::tr("Não foi possível acessar a área de transferência").into_owned());
     }
     Ok(expanded.chars().count())
 }
@@ -1156,14 +1182,14 @@ pub fn run_snippet(snippet: &TextSnippet, from_hotkey: bool) -> Result<usize, St
 
     let expanded = expand_snippet_now(&snippet.text);
     if expanded.is_empty() {
-        return Err("Snippet vazio após expansão".to_string());
+        return Err(crate::i18n::tr("Snippet vazio após expansão").into_owned());
     }
 
     if from_hotkey {
         wait_mods_released(Duration::from_millis(400));
     }
     if let Some(ac2) = super::macros::running_anticheat() {
-        return Err(format!("Snippet bloqueado: anti-cheat ativo ({ac2})"));
+        return Err(crate::i18n::tr("Snippet bloqueado: anti-cheat ativo ({})").replace("{}", ac2));
     }
 
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -1171,7 +1197,7 @@ pub fn run_snippet(snippet: &TextSnippet, from_hotkey: bool) -> Result<usize, St
         const RESTORE_CAP_UNITS: usize = 1_048_576;
         let prev = read_clipboard_multiline(RESTORE_CAP_UNITS);
         if !write_clipboard_text(&expanded) {
-            return Err("Não foi possível acessar a área de transferência".to_string());
+            return Err(crate::i18n::tr("Não foi possível acessar a área de transferência").into_owned());
         }
         std::thread::sleep(Duration::from_millis(15));
         let paste = [
@@ -1183,18 +1209,28 @@ pub fn run_snippet(snippet: &TextSnippet, from_hotkey: bool) -> Result<usize, St
         unsafe {
             SendInput(&paste, std::mem::size_of::<INPUT>() as i32);
         }
-        if !prev.is_empty() {
+        if let Some(prev_txt) = prev.filter(|s| !s.is_empty()) {
             std::thread::sleep(Duration::from_millis(180));
-            let _ = write_clipboard_text(&prev);
+            let _ = write_clipboard_text(&prev_txt);
         }
     } else {
-        let inputs = build_unicode_inputs(&expanded);
-        for chunk in inputs.chunks(128) {
+        // Fatia por caracteres inteiros (máx. 64 chars/lote) para nunca partir um par substituto UTF-16 entre dois SendInput.
+        let mut iter = expanded.chars().peekable();
+        let mut chunk_str = String::with_capacity(256);
+        while iter.peek().is_some() {
             if super::macros::running_anticheat().is_some() {
-                return Err("Snippet interrompido: anti-cheat detectado".to_string());
+                return Err(crate::i18n::tr("Snippet interrompido: anti-cheat detectado").into_owned());
             }
-            unsafe {
-                SendInput(chunk, std::mem::size_of::<INPUT>() as i32);
+            chunk_str.clear();
+            for _ in 0..64 {
+                let Some(c) = iter.next() else { break };
+                chunk_str.push(c);
+            }
+            let batch = build_unicode_inputs(&chunk_str);
+            if !batch.is_empty() {
+                unsafe {
+                    SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
+                }
             }
         }
     }

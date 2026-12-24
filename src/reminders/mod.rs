@@ -1716,21 +1716,51 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
         let force = FORCE_FLUSH_DND.swap(false, Ordering::AcqRel);
         let hub = engine().lock().unwrap_or_else(|e| e.into_inner()).hub;
         if force || !is_fullscreen_game_dnd_active(hub) {
-            let (deferred, consolidate) = {
+            let (deferred, consolidate, drive_on, p2p_on, flushed_any) = {
                 let mut g = engine().lock().unwrap_or_else(|e| e.into_inner());
-                let jobs = std::mem::take(&mut g.deferred_dnd);
+                let raw_jobs = std::mem::take(&mut g.deferred_dnd);
                 sync_dnd_atomics(&g.deferred_dnd);
-                let consolidate = jobs.len() >= CATCHUP_CONSOLIDATE_THRESHOLD;
+                // Descarta adiados que foram concluídos/adiados/removidos manualmente enquanto o jogo rodava,
+                // e avança `last_fired_slot` somente no momento em que o alerta realmente sai na tela.
+                let mut live_jobs = Vec::with_capacity(raw_jobs.len());
+                for j in raw_jobs {
+                    if let Some(r) = g.state.doc.reminders.iter_mut().find(|r| r.id == j.payload.reminder_id) {
+                        if !r.enabled || r.last_fired_slot.is_some_and(|lf| lf >= j.payload.fired_slot) {
+                            continue;
+                        }
+                        advance_on_fire(r, j.payload.fired_slot, now_s);
+                        live_jobs.push(j);
+                    }
+                }
+                let consolidate = live_jobs.len() >= CATCHUP_CONSOLIDATE_THRESHOLD;
                 if !consolidate {
-                    for j in &jobs {
+                    for j in &live_jobs {
                         g.active_fired.insert(j.payload.reminder_id.clone(), j.payload.fired_slot);
                     }
                 }
-                (jobs, consolidate)
+                let flushed_any = !live_jobs.is_empty();
+                if flushed_any {
+                    g.local_gen = g.local_gen.wrapping_add(1);
+                    #[cfg(feature = "stream")]
+                    {
+                        g.cached_json_compact = None;
+                    }
+                    g.cached_json_pretty = None;
+                    refresh_next_due(&g.state.doc.reminders);
+                    save_state(&g.state);
+                    REV.fetch_add(1, Ordering::Relaxed);
+                }
+                (live_jobs, consolidate, g.state.drive_sync, g.state.p2p_sync, flushed_any)
             };
-            if !deferred.is_empty() {
+            if flushed_any {
                 deliver_jobs(deferred, consolidate, app_toast);
                 invalidate_ui();
+                if p2p_on {
+                    p2p::kick();
+                }
+                if drive_on {
+                    sync_drive::kick();
+                }
             }
         }
     }
@@ -1755,6 +1785,7 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
     let now_ms = utc_now_ms();
     let pc = my_pc_name_ref();
     let mut jobs = Vec::new();
+    let mut deferred_tg_sends: Vec<(String, String)> = Vec::new();
     let mut consolidate_now = false;
 
     let (drive_on, p2p_on, fired_any) = {
@@ -1767,7 +1798,7 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
         let last_tick = if prev_tick > 0 { prev_tick } else { g.last_tick_utc };
         g.last_tick_utc = now_s;
 
-        // 1ª passada leve (zero clones): coleta índices elegíveis.
+        // 1ª passada leve (zero clones): coleta índices elegíveis que ainda não estão na fila DND.
         let mut due_indices: Vec<(usize, i64)> = Vec::new();
         for (idx, r) in g.state.doc.reminders.iter().enumerate() {
             if !r.enabled {
@@ -1780,6 +1811,12 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
             if eff > now_s || r.last_fired_slot.is_some_and(|lf| lf >= eff) {
                 continue;
             }
+            if g.deferred_dnd
+                .iter()
+                .any(|d| d.payload.reminder_id == r.id && d.payload.fired_slot == eff)
+            {
+                continue;
+            }
             due_indices.push((idx, eff));
         }
 
@@ -1789,17 +1826,31 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
             }
             (g.state.drive_sync, g.state.p2p_sync, false)
         } else {
-            let due_effs: Vec<i64> = due_indices.iter().map(|&(_, eff)| eff).collect();
-            consolidate_now = should_consolidate_catchup(&due_effs, now_s, last_tick);
-
             let chat = g.state.telegram_chat_id.trim().to_string();
             let has_tg_tok = !chat.is_empty() && telegram::has_token();
             let tg_when = g.state.telegram_when;
             let game_active = if dnd_enabled { is_fullscreen_game_dnd_active(hub) } else { false };
 
+            // Calcula a consolidação exclusivamente sobre os alertas que serão entregues agora (não adiados por DND).
+            let non_deferred_effs: Vec<i64> = {
+                let st = &g.state;
+                due_indices
+                    .iter()
+                    .filter_map(|&(idx, eff)| {
+                        let r = &st.doc.reminders[idx];
+                        let rule = rule_for_slices(&st.imp_rules, &st.type_rules, r);
+                        let fse = effective_fse_with(&rule, r);
+                        let defer = should_defer_for_dnd(dnd_enabled, game_active, r.importance, fse);
+                        (!defer).then_some(eff)
+                    })
+                    .collect()
+            };
+            consolidate_now = should_consolidate_catchup(&non_deferred_effs, now_s, last_tick);
+
             let mut new_hist = Vec::with_capacity(due_indices.len());
             let mut active_pairs = Vec::with_capacity(due_indices.len());
             let mut deferred_added = Vec::new();
+            let mut state_changed = false;
 
             {
                 let st = &mut g.state;
@@ -1811,15 +1862,24 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
                     let fse = effective_fse_with(&rule, r);
                     let send_tg = should_send_telegram_with(&chat, has_tg_tok, tg_when, &rule, r);
                     let defer = should_defer_for_dnd(dnd_enabled, game_active, r.importance, fse);
-                    let auto_trig = (!consolidate_now && r.trigger.kind != TriggerKind::None && r.trigger.mode == TriggerMode::Auto)
+                    let consolidated_item = !defer && consolidate_now;
+                    let auto_trig = (!consolidated_item && r.trigger.kind != TriggerKind::None && r.trigger.mode == TriggerMode::Auto)
                         .then(|| r.trigger.clone());
 
                     let tg_msg = if send_tg { telegram::format_message(r, pc) } else { String::new() };
-                    advance_on_fire(r, eff, now_s);
+                    // Para alertas adiados por DND, NÃO avança `last_fired_slot` antes da exibição real:
+                    // se o PC desligar ou o Prisma fechar durante o jogo, o alerta sobrevive e dispara ao reabrir.
+                    if !defer {
+                        advance_on_fire(r, eff, now_s);
+                        state_changed = true;
+                    } else if send_tg && !chat.is_empty() {
+                        // Telegram vai para o celular (não atrapalha o jogo em tela cheia): envia já e marca no job para não duplicar no flush.
+                        deferred_tg_sends.push((chat.clone(), tg_msg.clone()));
+                    }
 
                     let mut action_parts = vec![if defer {
                         "Adiado (Jogo/DND)"
-                    } else if consolidate_now {
+                    } else if consolidated_item {
                         "Atrasado (consolidado)"
                     } else if fse {
                         "Disparado (FSE)"
@@ -1862,7 +1922,7 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
                     let job = FireJob {
                         payload,
                         rule,
-                        send_tg,
+                        send_tg: if defer { false } else { send_tg },
                         tg_msg,
                         tg_chat: chat.clone(),
                         auto_trigger: auto_trig,
@@ -1870,7 +1930,9 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
                     if defer {
                         deferred_added.push(job);
                     } else {
-                        active_pairs.push((r.id.clone(), eff));
+                        if !consolidate_now {
+                            active_pairs.push((r.id.clone(), eff));
+                        }
                         jobs.push(job);
                     }
                 }
@@ -1881,6 +1943,7 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
             }
             for h in new_hist {
                 push_history(&mut g.state.doc, lim, h);
+                state_changed = true;
             }
             if !deferred_added.is_empty() {
                 for dj in deferred_added {
@@ -1891,19 +1954,24 @@ pub fn tick(app_toast: &mut crate::overlays::Toast) {
                 DEFERRED_DND_COUNT.store(g.deferred_dnd.len(), Ordering::Release);
             }
 
-            g.local_gen = g.local_gen.wrapping_add(1);
-            #[cfg(feature = "stream")]
-            {
-                g.cached_json_compact = None;
+            if state_changed {
+                g.local_gen = g.local_gen.wrapping_add(1);
+                #[cfg(feature = "stream")]
+                {
+                    g.cached_json_compact = None;
+                }
+                g.cached_json_pretty = None;
+                refresh_next_due(&g.state.doc.reminders);
+                save_state(&g.state);
+                REV.fetch_add(1, Ordering::Relaxed);
             }
-            g.cached_json_pretty = None;
-            refresh_next_due(&g.state.doc.reminders);
-            save_state(&g.state);
-            REV.fetch_add(1, Ordering::Relaxed);
-            (g.state.drive_sync, g.state.p2p_sync, true)
+            (g.state.drive_sync, g.state.p2p_sync, state_changed)
         }
     };
 
+    for (tg_chat, tg_msg) in deferred_tg_sends {
+        telegram::send_async(tg_chat, tg_msg, None);
+    }
     if !jobs.is_empty() {
         deliver_jobs(jobs, consolidate_now, app_toast);
     }
@@ -2067,6 +2135,7 @@ pub struct QuickAddSpec {
     pub due_utc: i64,
     pub repeat: Repeat,
     pub importance: Importance,
+    pub is_relative: bool,
 }
 
 fn fold_word(s: &str) -> String {
@@ -2443,13 +2512,46 @@ pub fn parse_quick_add(input: &str, now_civil: (i32, u32, u32, u32, u32)) -> Opt
         }
     };
 
-    Some(QuickAddSpec { title, due_utc, repeat, importance })
+    Some(QuickAddSpec {
+        title,
+        due_utc,
+        repeat,
+        importance,
+        is_relative: rel_secs.is_some(),
+    })
 }
 
 // ---------- Exportação e Importação RFC 5545 (.ics) ----------
 
-const MAX_ICS_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ICS_EVENTS: usize = 1000;
+
+/// Divide uma linha RFC 5545 em `(propriedade+parametros, valor)` no primeiro `:` fora de aspas `"..."`.
+fn split_ics_prop_val(line: &str) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    for (idx, b) in line.bytes().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b':' if !in_quotes => return Some((&line[..idx], &line[idx + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Evita tempestade de alertas históricos ao importar `.ics` com eventos antigos:
+/// recorrentes avançam para a próxima ocorrência futura e únicos > 60 s no passado entram desativados.
+pub fn normalize_imported_past_due(r: &mut Reminder, now_s: i64) {
+    if !r.enabled || r.due_utc >= now_s - 60 {
+        return;
+    }
+    if let Some(next) = r.repeat.next_after(now_s, r.due_utc) {
+        r.due_utc = next;
+    } else {
+        r.last_fired_slot = Some(r.due_utc);
+        r.enabled = false;
+    }
+}
 
 fn fmt_ics_utc(utc_secs: i64) -> String {
     let (y, m, d, h, mi) = civil_min(utc_secs.div_euclid(60));
@@ -2850,7 +2952,7 @@ pub fn import_ics(ics_text: &str) -> Result<Vec<Reminder>, String> {
             continue;
         }
 
-        let Some((lhs, val)) = line.split_once(':') else { continue };
+        let Some((lhs, val)) = split_ics_prop_val(&line) else { continue };
         let prop = lhs.split(';').next().unwrap_or("").trim().to_ascii_uppercase();
         match prop.as_str() {
             "UID" => uid = unescape_ics_text(val),
@@ -2894,12 +2996,14 @@ pub fn export_ics_to_default_path(reminders: &[Reminder]) -> Result<PathBuf, Str
 
 /// Importa lembretes deduplicando por UID existente e por `(title, due_utc)`. Devolve `(importados, ignorados)`.
 pub fn import_reminders_dedup(incoming: Vec<Reminder>) -> (usize, usize) {
+    let now_s = utc_now_secs();
     let now_ms = utc_now_ms();
     mutate(|s| {
         let dev = s.device_id.clone();
         let mut added = 0usize;
         let mut skipped = 0usize;
         for mut r in incoming {
+            normalize_imported_past_due(&mut r, now_s);
             let dup = s
                 .doc
                 .reminders
@@ -3284,5 +3388,30 @@ mod tests {
         let t = local_civil_to_utc(2026, 12, 31, 22, 15);
         let tom = tomorrow_9am_utc(t);
         assert_eq!(utc_to_local_civil(tom), (2027, 1, 1, 9, 0));
+
+        // 6. Parser .ics respeita ':' dentro de parâmetros entre aspas (Outlook TZID / ALTREP).
+        let quoted_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:q1\r\nDTSTART;TZID=\"(UTC-03:00) Brasilia\":20261220T140000\r\nSUMMARY;ALTREP=\"https://example.com:8443/x\":Reunião Outlook\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let q_parsed = import_ics(quoted_ics).unwrap();
+        assert_eq!(q_parsed.len(), 1);
+        assert_eq!(q_parsed[0].title, "Reunião Outlook");
+        assert_eq!(q_parsed[0].due_utc, local_civil_to_utc(2026, 12, 20, 14, 0));
+
+        // 7. normalize_imported_past_due avança recorrentes e desativa únicos antigos (> 60 s no passado).
+        let now2 = local_civil_to_utc(2026, 12, 20, 12, 0);
+        let mut old_once = sample("o1", "Antigo", "Pessoal", Importance::Normal, now2 - 3600);
+        normalize_imported_past_due(&mut old_once, now2);
+        assert!(!old_once.enabled);
+        assert_eq!(old_once.last_fired_slot, Some(now2 - 3600));
+        let mut old_rec = sample("r1", "Diário", "Pessoal", Importance::Normal, now2 - 3 * 86_400);
+        old_rec.repeat = Repeat::Daily;
+        normalize_imported_past_due(&mut old_rec, now2);
+        assert!(old_rec.enabled);
+        assert!(old_rec.due_utc > now2);
+
+        // 8. QuickAddSpec marca corretamente agendamentos relativos vs absolutos.
+        let q_rel = parse_quick_add("em 50s café", (2026, 12, 20, 10, 0)).unwrap();
+        assert!(q_rel.is_relative);
+        let q_abs = parse_quick_add("18:45 tarefa", (2026, 12, 20, 10, 0)).unwrap();
+        assert!(!q_abs.is_relative);
     }
 }

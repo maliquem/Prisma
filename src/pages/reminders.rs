@@ -205,13 +205,14 @@ impl Data {
             self.list_cache.folded_title.reserve(rems.len());
             let mut next_up: Option<(usize, i64)> = None;
             for (i, r) in rems.iter().enumerate() {
-                let mut hay = fold_str(&r.title);
+                let ft = fold_str(&r.title);
+                let mut hay = ft.clone();
                 hay.push(b' ');
                 hay.extend_from_slice(&fold_str(&r.body));
                 hay.push(b' ');
                 let fk = fold_str(&r.kind);
                 hay.extend_from_slice(&fk);
-                self.list_cache.folded_title.push(fold_str(&r.title));
+                self.list_cache.folded_title.push(ft);
                 self.list_cache.folded_kind.push(fk);
                 self.list_cache.folded_hay.push(hay);
                 if r.enabled {
@@ -627,18 +628,45 @@ fn add_quick_reminder(app: &mut App, title: String, due_utc: i64, repeat: Repeat
     app.toast.info(&format!("{}: {} ({})", tr("Criado"), title, fmt_datetime(due_utc)));
 }
 
+fn read_ics_file_bounded(path: &std::path::Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    if meta.len() as usize > reminders::MAX_ICS_BYTES {
+        return Err("Arquivo .ics muito grande (limite de 2 MB)".into());
+    }
+    let Ok(f) = std::fs::File::open(path) else {
+        return Ok(None);
+    };
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(reminders::MAX_ICS_BYTES) + 1);
+    let _ = f.take((reminders::MAX_ICS_BYTES + 1) as u64).read_to_end(&mut buf);
+    if buf.len() > reminders::MAX_ICS_BYTES {
+        return Err("Arquivo .ics muito grande (limite de 2 MB)".into());
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| "Arquivo .ics com codificação inválida".into())
+}
+
 fn import_ics_action(app: &mut App) {
-    let raw = crate::capture::clipboard_text(app.hub)
-        .filter(|s| s.contains("BEGIN:VCALENDAR"))
-        .or_else(|| std::fs::read_to_string(reminders::import_ics_default_path()).ok())
-        .or_else(|| std::fs::read_to_string(reminders::export_ics_default_path()).ok());
-    let Some(text) = raw else {
-        let p = reminders::import_ics_default_path();
-        app.toast.info(
-            &tr("Copie um .ics ou salve em {}")
-                .replace("{}", &p.display().to_string()),
-        );
-        return;
+    let from_clip = crate::capture::clipboard_text(app.hub)
+        .filter(|s| s.len() <= reminders::MAX_ICS_BYTES && s.to_ascii_uppercase().contains("BEGIN:VCALENDAR"));
+    let text = match from_clip {
+        Some(s) => s,
+        None => match read_ics_file_bounded(&reminders::import_ics_default_path()) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                let p = reminders::import_ics_default_path();
+                app.toast.info(
+                    &tr("Copie um .ics ou salve em {}")
+                        .replace("{}", &p.display().to_string()),
+                );
+                return;
+            }
+            Err(why) => {
+                app.toast.info(&tr(&why));
+                return;
+            }
+        },
     };
     match reminders::import_ics(&text) {
         Ok(list) => {
@@ -647,9 +675,11 @@ fn import_ics_action(app: &mut App) {
                 app.rm.refresh(true);
                 res
             } else {
+                let now_s = reminders::utc_now_secs();
                 let mut added = 0usize;
                 let mut skipped = 0usize;
-                for r in list {
+                for mut r in list {
+                    reminders::normalize_imported_past_due(&mut r, now_s);
                     if app.rm.snap.doc.reminders.iter().any(|c| c.id == r.id || (c.title.eq_ignore_ascii_case(&r.title) && c.due_utc == r.due_utc)) {
                         skipped += 1;
                     } else {
@@ -688,7 +718,10 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         &mut app.rm.quick_add,
         "Adição rápida: em 15m tirar café · amanhã 09:30 boleto !alta · seg/qua/sex 19:00 treino",
     );
-    let enter_qa = ui.focused("rem-quick-add") && ui.s.nav.iter().any(|&(vk, _)| vk == 0x0D);
+    let enter_qa = app.rm.edit.is_none()
+        && app.rm.token_modal.is_none()
+        && ui.focused("rem-quick-add")
+        && ui.s.nav.iter().any(|&(vk, _)| vk == 0x0D);
     if enter_qa {
         ui.s.nav.retain(|&(vk, _)| vk != 0x0D);
     }
@@ -699,7 +732,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         let (ny, nm, nd, nh, nmi) = local_now_civil();
         let raw_qa = app.rm.quick_add.clone();
         if let Some(spec) = parse_quick_add(&raw_qa, (ny as i32, nm, nd, nh, nmi)) {
-            let due = if spec.due_utc <= now_s {
+            let due = if spec.is_relative {
                 spec.due_utc.saturating_add(now_s.rem_euclid(60))
             } else {
                 spec.due_utc

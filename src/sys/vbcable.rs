@@ -204,8 +204,8 @@ fn pnp_vbcable_needs_restart() -> bool {
             let mut status = CM_DEVNODE_STATUS_FLAGS(0);
             let mut prob = CM_PROB(0);
             if CM_Get_DevNode_Status(&mut status, &mut prob, dev.DevInst, 0) == CR_SUCCESS
-                && (status.0 & DN_HAS_PROBLEM.0) != 0
-                && prob.0 == CM_PROB_NEED_RESTART_CODE
+                && ((status.0 & DN_NEED_RESTART.0) != 0
+                    || ((status.0 & DN_HAS_PROBLEM.0) != 0 && prob.0 == CM_PROB_NEED_RESTART_CODE))
             {
                 found = true;
                 break;

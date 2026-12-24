@@ -143,6 +143,11 @@ impl Sound {
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         let format = client.GetMixFormat()?;
         let (rate, channels) = ((*format).nSamplesPerSec as u64, (*format).nChannels as usize);
+        let valid_float = is_float32_format(format);
+        if channels == 0 || rate == 0 || !valid_float {
+            CoTaskMemFree(Some(format as *const _));
+            return Err(Error::from(E_FAIL));
+        }
         let opened = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, format, None);
         CoTaskMemFree(Some(format as *const _));
         opened?;
@@ -244,11 +249,12 @@ impl View {
         } else {
             " (alinhado)"
         };
-        let a = format!("Atraso do som: {offset:+} ms{dir}");
+        let off_txt = if offset == 0 { "0".to_string() } else { format!("{offset:+}") };
+        let a = format!("Atraso do som: {off_txt} ms{dir}");
         let b = "Ajuste até o clarão e o clique parecerem um só. Para medir no celular, deixe em 0 ms e conte os quadros.";
         let c = "← → 5 ms · Shift + ← → 1 ms · ↑ ↓ 25 ms · Roda do mouse · 0 zera · Enter/Esc guarda e sai";
 
-        self.canvas.text_raw(rect(0.0, 2.0 * k, full, 32.0 * k), &a, 24.0 * k, rgb(0xeef1f7), Align::Center, Weight::Semibold);
+        self.canvas.text(rect(0.0, 2.0 * k, full, 32.0 * k), &a, 24.0 * k, rgb(0xeef1f7), Align::Center, Weight::Semibold);
         self.canvas.text(rect(0.0, 34.0 * k, full, 22.0 * k), b, 16.0 * k, color, Align::Center, Weight::Regular);
 
         // Régua de milissegundos (-300 ms .. +1000 ms) com marcações principais e cursor ao vivo.
@@ -404,9 +410,37 @@ unsafe fn open(gdi: &str) -> Result<(HWND, View)> {
     Ok((hwnd, view))
 }
 
+unsafe fn is_float32_format(fmt: *const WAVEFORMATEX) -> bool {
+    use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+    use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    if fmt.is_null() {
+        return false;
+    }
+    let tag = (*fmt).wFormatTag;
+    let bits = (*fmt).wBitsPerSample;
+    if tag == 0x0003 && bits == 32 {
+        return true;
+    }
+    if tag == WAVE_FORMAT_EXTENSIBLE as u16 && bits == 32 && (*fmt).cbSize >= 22 {
+        let sub = std::ptr::addr_of!((*(fmt as *const WAVEFORMATEXTENSIBLE)).SubFormat).read_unaligned();
+        return sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    }
+    false
+}
+
+struct HwndGuard(HWND);
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 unsafe fn measure(gdi: &str, device_id: &str, hz: f32) -> Result<i32> {
     KEYS.with(|k| *k.borrow_mut() = Keys { offset: 0, done: false });
     let (hwnd, mut view) = open(gdi)?;
+    let _hwnd_guard = HwndGuard(hwnd);
     let mut sound = Sound::open_device(device_id)?;
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
@@ -444,7 +478,6 @@ unsafe fn measure(gdi: &str, device_id: &str, hz: f32) -> Result<i32> {
         view.draw(flash, phase)?;
     }
     let _ = sound.client.Stop();
-    let _ = DestroyWindow(hwnd);
     Ok(KEYS.with(|k| k.borrow().offset))
 }
 
@@ -461,9 +494,11 @@ pub fn run_for_device(shared: Shared, gdi: String, device_id: String, format: St
         s.failed = false;
     }
     let _ = std::thread::Builder::new().name("sincronia".into()).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let result = measure(&gdi, &device_id, hz);
-        CoUninitialize();
+        if com_ok {
+            CoUninitialize();
+        }
         let mut s = shared.lock().unwrap();
         s.running = false;
         #[cfg(debug_assertions)]

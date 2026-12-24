@@ -1197,6 +1197,12 @@ pub fn start(background: bool) {
         let testing = std::env::args().any(|a| a.starts_with("--test-"));
         let open = !background && !testing;
         if !testing {
+            if app.on(Page::Volume) {
+                let mic_ext = audio::load_mic_ext();
+                if mic_ext.auto_duck_enabled {
+                    audio::configure_auto_duck(true, mic_ext.duck_target_pct, mic_ext.duck_threshold_dbfs);
+                }
+            }
             let _ = WTSRegisterSessionNotification(hub, NOTIFY_FOR_THIS_SESSION);
             audio::watch_default_output(hub.0 as isize);
             SetTimer(Some(hub), TIMER_ROOM, 1000, None);
@@ -1268,12 +1274,14 @@ pub fn shutdown() {
         return;
     }
     crate::sys::hotkeys::stop();
+    crate::sys::macros::stop_recording_and_join();
     // O TerminateProcess não manda o Up: sem isto, tecla ou clique segurado pelo controle fica preso no Windows.
     crate::sys::remap::release_held();
     // A macro parada solta a tecla da thread dela, até uns 10 ms depois.
     crate::sys::macros::wait_stopped(std::time::Duration::from_millis(50));
     crate::sys::remap::flush_last();
     crate::sys::pads::release_pads();
+    crate::sys::audio::shutdown();
     crate::pages::share::shutdown();
     crate::downloads::shutdown();
     crate::reminders::stop();
@@ -1860,6 +1868,7 @@ impl App {
                 wm_show: WM_SHOW,
                 wm_paste: WM_PASTE_KEY,
                 wm_del: WM_DEL_KEY,
+                active,
                 tm,
                 paste,
                 del,
@@ -2757,7 +2766,7 @@ impl App {
         if k.path.is_empty() {
             return;
         }
-        if !crate::sys::quick::launch_to_front(&k.path, k.admin, self.cfg.run_key_uac) {
+        if !crate::sys::quick::launch_to_front_slot(Some(i), &k.path, k.admin, self.cfg.run_key_uac) {
             self.toast.info("O programa do atalho não abriu");
         }
     }

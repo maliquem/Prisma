@@ -181,13 +181,16 @@ fn with_ext_mut<R>(save: bool, f: impl FnOnce(&mut ShortcutsExt) -> R) -> R {
 }
 
 fn run_ext_for_slot(ext: &ShortcutsExt, i: usize, path: &str) -> RunExt {
+    if let Some(opt) = ext.run_slot_opts.get(&i) {
+        return opt.clone();
+    }
     let norm = quick::normalize_run_key_path(path);
     if !norm.is_empty() {
         if let Some(opt) = ext.run_opts.get(&norm) {
             return opt.clone();
         }
     }
-    ext.run_slot_opts.get(&i).cloned().unwrap_or_default()
+    RunExt::default()
 }
 
 fn set_run_ext_for_slot(ext: &mut ShortcutsExt, i: usize, path: &str, mut opt: RunExt) {
@@ -196,12 +199,12 @@ fn set_run_ext_for_slot(ext: &mut ShortcutsExt, i: usize, path: &str, mut opt: R
     let norm = quick::normalize_run_key_path(path);
     if opt.is_default() {
         ext.run_slot_opts.remove(&i);
-        if !norm.is_empty() {
+        if !norm.is_empty() && ext.run_slot_opts.is_empty() {
             ext.run_opts.remove(&norm);
         }
     } else {
         ext.run_slot_opts.insert(i, opt.clone());
-        if !norm.is_empty() {
+        if !norm.is_empty() && !ext.run_opts.contains_key(&norm) {
             ext.run_opts.insert(norm, opt);
         }
     }
@@ -1193,11 +1196,16 @@ fn macros_and_snippets(ui: &mut Ui, app: &mut App, k: Rect) {
     }
 
     let status_line = if let Some(l) = live_rec {
-        format!("Gravando agora: {} passos · {}s", l.steps.len(), l.secs)
+        tr("Gravando agora: {} passos · {}s")
+            .replacen("{}", &l.steps.len().to_string(), 1)
+            .replacen("{}", &l.secs.to_string(), 1)
     } else if active_macros > 0 {
-        format!("{active_macros} macro(s) em execução · {} gravada(s) nos perfis", recorded_macros.len())
+        tr("{} macro(s) em execução · {} gravada(s) nos perfis")
+            .replacen("{}", &active_macros.to_string(), 1)
+            .replacen("{}", &recorded_macros.len().to_string(), 1)
     } else {
-        format!("Nenhuma macro em execução · {} gravada(s) nos perfis", recorded_macros.len())
+        tr("Nenhuma macro em execução · {} gravada(s) nos perfis")
+            .replace("{}", &recorded_macros.len().to_string())
     };
     ui.c.text_fit_raw(rect(mbox.x + 14.0, mbox.y + 42.0, mbox.w - 28.0, 18.0), &status_line, 12.5, if is_rec { REC } else { TEXT2 }, Align::Left, Weight::Regular);
     let mut my = mbox.y + 64.0;
@@ -1210,7 +1218,9 @@ fn macros_and_snippets(ui: &mut Ui, app: &mut App, k: Rect) {
     } else {
         for (prof, name, mode_lbl, steps) in recorded_macros.iter().take(6) {
             let line = format!("{prof} · {name}");
-            let meta = format!("{mode_lbl} · {steps} passos");
+            let meta = tr("{} · {} passos")
+                .replacen("{}", &tr(mode_lbl), 1)
+                .replacen("{}", &steps.to_string(), 1);
             ui.kv_row(rect(mbox.x + 14.0, my, mbox.w - 28.0, 26.0), &line, &meta, TEXT2);
             my += 28.0;
         }

@@ -162,18 +162,22 @@ fn call_with_429_backoff(http: &Http, verb: &str, url: &str, headers: &str, data
         total_slept += sleep_secs;
         std::thread::sleep(Duration::from_secs(sleep_secs));
     }
-    Err("Telegram 429: limite de envio atingido".into())
+    Err(crate::i18n::tr("Telegram 429: limite de envio atingido").into_owned())
 }
 
 /// Extrai o `chat_id` e nome/usuário mais recente de uma resposta JSON de `getUpdates`.
 pub fn parse_latest_chat_from_updates(json_body: &[u8]) -> Result<DiscoveredChat, String> {
-    let v: serde_json::Value = serde_json::from_slice(json_body).map_err(|_| "Resposta inválida do Telegram".to_string())?;
+    let v: serde_json::Value = serde_json::from_slice(json_body)
+        .map_err(|_| crate::i18n::tr("Resposta inválida do Telegram").into_owned())?;
     if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
         let desc = v.get("description").and_then(|d| d.as_str()).unwrap_or("falha ao consultar getUpdates");
         return Err(crate::i18n::tr("Telegram: {}").replace("{}", desc));
     }
     let Some(list) = v.get("result").and_then(|x| x.as_array()) else {
-        return Err("Nenhuma mensagem recente encontrada. Envie /start para o seu bot no Telegram e tente novamente.".into());
+        return Err(
+            crate::i18n::tr("Nenhuma mensagem recente encontrada. Envie /start para o seu bot no Telegram e tente novamente.")
+                .into_owned(),
+        );
     };
     let mut best: Option<(i64, DiscoveredChat)> = None;
     for upd in list {
@@ -218,16 +222,17 @@ pub fn parse_latest_chat_from_updates(json_body: &[u8]) -> Result<DiscoveredChat
         }
     }
     best.map(|(_, c)| c).ok_or_else(|| {
-        "Nenhuma mensagem recente encontrada. Envie /start para o seu bot no Telegram e tente novamente.".into()
+        crate::i18n::tr("Nenhuma mensagem recente encontrada. Envie /start para o seu bot no Telegram e tente novamente.")
+            .into_owned()
     })
 }
 
 fn send_with_token(token: &str, chat_id: &str, html_text: &str) -> Result<(), String> {
     let chat = chat_id.trim();
     if chat.is_empty() {
-        return Err("Informe o Chat ID de destino".into());
+        return Err(crate::i18n::tr("Informe o Chat ID de destino").into_owned());
     }
-    let http = Http::new().ok_or_else(|| "WinHTTP indisponível".to_string())?;
+    let http = Http::new().ok_or_else(|| crate::i18n::tr("WinHTTP indisponível").into_owned())?;
     let url = format!("https://api.telegram.org/bot{token}/sendMessage");
     let body = serde_json::json!({
         "chat_id": chat,
@@ -250,7 +255,7 @@ fn send_with_token(token: &str, chat_id: &str, html_text: &str) -> Result<(), St
 }
 
 fn discover_with_token(token: &str) -> Result<DiscoveredChat, String> {
-    let http = Http::new().ok_or_else(|| "WinHTTP indisponível".to_string())?;
+    let http = Http::new().ok_or_else(|| crate::i18n::tr("WinHTTP indisponível").into_owned())?;
     let url = format!("https://api.telegram.org/bot{token}/getUpdates?limit=100&timeout=0");
     // Nunca inclui `url` ou `token` em textos de erro.
     let reply = call_with_429_backoff(&http, "GET", &url, "", &[])?;
@@ -270,7 +275,7 @@ fn discover_with_token(token: &str) -> Result<DiscoveredChat, String> {
 pub fn discover_chat_id_async(cb: fn(Result<DiscoveredChat, String>)) {
     let spawned = std::thread::Builder::new().name("lembretes-tg-discover".into()).spawn(move || {
         let Some(token) = read_token() else {
-            cb(Err("Token do bot não configurado no Cofre do Windows".into()));
+            cb(Err(crate::i18n::tr("Token do bot não configurado no Cofre do Windows").into_owned()));
             return;
         };
         let res = discover_with_token(&token);
@@ -280,7 +285,7 @@ pub fn discover_chat_id_async(cb: fn(Result<DiscoveredChat, String>)) {
         cb(res);
     });
     if spawned.is_err() {
-        cb(Err("Não consegui iniciar consulta ao Telegram".into()));
+        cb(Err(crate::i18n::tr("Não consegui iniciar consulta ao Telegram").into_owned()));
     }
 }
 

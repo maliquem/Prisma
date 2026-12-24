@@ -43,6 +43,7 @@ pub struct HookSpec {
     pub wm_show: u32,
     pub wm_paste: u32,
     pub wm_del: u32,
+    pub active: bool,
     pub tm: bool,
     pub paste: bool,
     pub del: bool,
@@ -52,6 +53,10 @@ pub struct HookSpec {
 impl HookSpec {
     pub fn want(&self) -> bool {
         self.hub != 0 && (self.tm || self.paste || self.del || self.keys.iter().any(|k| k.vk != 0))
+    }
+
+    pub fn want_with_snippets(&self, has_snippets: bool) -> bool {
+        self.want() || (self.hub != 0 && self.active && has_snippets)
     }
 }
 
@@ -215,13 +220,14 @@ pub fn reserved_system_combo(mods: u32, vk: u32) -> Option<&'static str> {
 }
 
 pub fn format_conflict(kind: &ConflictKind) -> String {
+    use crate::i18n::tr;
     match kind {
-        ConflictKind::ReservedSystem(desc) => format!("Reservado pelo Windows: {desc}"),
-        ConflictKind::PrismaFunction(name) => format!("Conflito com função do Prisma: {name}"),
-        ConflictKind::VolumeShortcut(name) => format!("Conflito com atalho de volume: {name}"),
-        ConflictKind::ProgramShortcut(name) => format!("Conflito com programa: {name}"),
-        ConflictKind::SnippetShortcut(name) => format!("Conflito com snippet: {name}"),
-        ConflictKind::ExternalApp => "Já usada por outro programa no Windows".to_string(),
+        ConflictKind::ReservedSystem(desc) => tr("Reservado pelo Windows: {}").replace("{}", &tr(desc)),
+        ConflictKind::PrismaFunction(name) => tr("Conflito com função do Prisma: {}").replace("{}", name),
+        ConflictKind::VolumeShortcut(name) => tr("Conflito com atalho de volume: {}").replace("{}", name),
+        ConflictKind::ProgramShortcut(name) => tr("Conflito com programa: {}").replace("{}", name),
+        ConflictKind::SnippetShortcut(name) => tr("Conflito com snippet: {}").replace("{}", name),
+        ConflictKind::ExternalApp => tr("Já usada por outro programa no Windows").into_owned(),
     }
 }
 
@@ -271,6 +277,7 @@ static LAST_SPEC: Mutex<HookSpec> = Mutex::new(HookSpec {
     wm_show: 0,
     wm_paste: 0,
     wm_del: 0,
+    active: false,
     tm: false,
     paste: false,
     del: false,
@@ -331,9 +338,8 @@ pub fn sync(spec: HookSpec, rearm: bool) {
             super::keymap::set_win_guard(true, Vec::new());
         }
     }
-    // Respeita `hotkeys_paused` (captura de atalho / acesso remoto) e `--test-*` (`spec.want() == false`):
-    // snippets só ficam armados quando o gancho principal de atalhos do Prisma também está ativo.
-    let want = spec.want();
+    let has_snips = !SNIPPETS.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty();
+    let want = spec.want_with_snippets(has_snips);
     *LAST_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = spec.clone();
     {
         let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -346,12 +352,13 @@ pub fn sync(spec: HookSpec, rearm: bool) {
 /// Atualiza os atalhos globais de Snippets Seguros na mesma thread dedicada (`O(1)` por VK).
 pub fn sync_snippets(keys: Vec<SnippetKey>, on_trigger: fn(usize)) {
     EXT_BOOTSTRAPPED.store(true, Ordering::Release);
+    let has_snips = !keys.is_empty();
     {
         let mut sg = SNIPPETS.lock().unwrap_or_else(|e| e.into_inner());
         *sg = (keys, Some(on_trigger));
     }
     let spec = LAST_SPEC.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let want = spec.want();
+    let want = spec.want_with_snippets(has_snips);
     {
         let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let prev_rearm = g.as_ref().is_some_and(|p| p.rearm);
@@ -360,9 +367,9 @@ pub fn sync_snippets(keys: Vec<SnippetKey>, on_trigger: fn(usize)) {
     ensure_thread_and_sync(want);
 }
 
-/// Solta o gancho, desliga a proteção da tecla Windows e encerra a thread dedicada ao fechar o Prisma.
+/// Solta o gancho, desliga os ganchos do keymap/proteção da tecla Windows e encerra as threads ao fechar o Prisma.
 pub fn stop() {
-    super::keymap::stop_win_guard();
+    super::keymap::stop();
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     SNIPPETS.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
     let tid = THREAD.swap(0, Ordering::AcqRel);
@@ -412,6 +419,7 @@ fn decide_key(
     down: bool,
     time_ms: u32,
     own_fallback: bool,
+    anticheat_fresh: bool,
     explorer_paste: impl FnOnce() -> Option<isize>,
     explorer_del: impl FnOnce() -> Option<isize>,
 ) -> KeyAction {
@@ -490,25 +498,27 @@ fn decide_key(
         return KeyAction::Post { msg: WM_HOTKEY, w: k.id as usize, l: 0 };
     }
 
-    let s_bucket = st.snip_table.slice(vk);
-    if let Some(&idx_u16) = s_bucket.iter().find(|&&j| st.snippets[j as usize].mods == mods) {
-        let i = idx_u16 as usize;
-        let sk = st.snippets[i];
-        let already = st.snip_held[i].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS);
-        let other_held = s_bucket
-            .iter()
-            .any(|&j| j as usize != i && st.snip_held[j as usize].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS))
-            || bucket
+    if !anticheat_fresh {
+        let s_bucket = st.snip_table.slice(vk);
+        if let Some(&idx_u16) = s_bucket.iter().find(|&&j| st.snippets[j as usize].mods == mods) {
+            let i = idx_u16 as usize;
+            let sk = st.snippets[i];
+            let already = st.snip_held[i].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS);
+            let other_held = s_bucket
                 .iter()
-                .any(|&j| st.held[j as usize].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS));
-        if already || other_held {
-            if already {
-                st.snip_held[i] = Some(time_ms);
+                .any(|&j| j as usize != i && st.snip_held[j as usize].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS))
+                || bucket
+                    .iter()
+                    .any(|&j| st.held[j as usize].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS));
+            if already || other_held {
+                if already {
+                    st.snip_held[i] = Some(time_ms);
+                }
+                return KeyAction::Swallow;
             }
-            return KeyAction::Swallow;
+            st.snip_held[i] = Some(time_ms);
+            return KeyAction::Snippet(sk.id);
         }
-        st.snip_held[i] = Some(time_ms);
-        return KeyAction::Snippet(sk.id);
     }
 
     KeyAction::Pass
@@ -524,6 +534,7 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let mods = held_mods(kb.flags.0);
         let own_fallback = kb.dwExtraInfo == crate::sys::copy::FALLBACK_MARK;
+        let ac_fresh = super::macros::is_anticheat_active_fresh(2000);
         let (hub, act) = LOCAL.with(|cell| {
             let Ok(mut st) = cell.try_borrow_mut() else {
                 return (0, KeyAction::Pass);
@@ -535,6 +546,7 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 down,
                 kb.time,
                 own_fallback,
+                ac_fresh,
                 || crate::sys::copy::explorer_paste_target().map(|h| h.0 as isize),
                 || crate::sys::copy::explorer_del_target().map(|h| h.0 as isize),
             );
@@ -550,10 +562,6 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(1);
             }
             KeyAction::Snippet(id) => {
-                // Fail-closed: sob anti-cheat, deixa a tecla passar sem engolir nem disparar thread.
-                if super::macros::is_anticheat_active() {
-                    return CallNextHookEx(None, code, w, l);
-                }
                 let tid = THREAD.load(Ordering::Relaxed);
                 if tid != 0 {
                     let _ = PostThreadMessageW(tid, WM_SNIPPET, WPARAM(id), LPARAM(0));
@@ -569,12 +577,12 @@ unsafe fn apply_pending(hook: &mut Option<HHOOK>) {
     let Some(pending) = STATE.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    let want = pending.spec.want();
-    let snippets = if want {
+    let snippets = if pending.spec.hub != 0 && pending.spec.active {
         SNIPPETS.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
     } else {
         Vec::new()
     };
+    let want = pending.spec.want_with_snippets(!snippets.is_empty());
     LOCAL.with(|cell| cell.borrow_mut().apply(pending.spec, snippets));
     if !want || pending.rearm {
         if let Some(h) = hook.take() {
@@ -625,6 +633,7 @@ mod tests {
                 wm_show: WM_APP + 3,
                 wm_paste: WM_APP + 99,
                 wm_del: WM_APP + 108,
+                active: true,
                 tm: true,
                 paste: true,
                 del: true,
@@ -645,19 +654,19 @@ mod tests {
         let mut st = test_state();
         let no_exp = || None;
         // Fullscreenizer: dispara uma vez ao descer, engole repetição e limpa ao soltar mesmo sem Ctrl/Alt.
-        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 100, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
-        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 400, false, no_exp, no_exp), KeyAction::Swallow);
-        assert_eq!(decide_key(&mut st, 0x46, 0, false, 450, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 100, false, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
+        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 400, false, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x46, 0, false, 450, false, false, no_exp, no_exp), KeyAction::Swallow);
         // Keyup perdido (UAC / troca de janela): após HELD_STALE_MS soltura comum dessa tecla passa livre e o atalho volta.
-        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 1000, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
-        assert_eq!(decide_key(&mut st, 0x46, 0, true, 2600, false, no_exp, no_exp), KeyAction::Pass);
-        assert_eq!(decide_key(&mut st, 0x46, 0, false, 2650, false, no_exp, no_exp), KeyAction::Pass);
-        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 2700, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
-        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, false, 2750, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 1000, false, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
+        assert_eq!(decide_key(&mut st, 0x46, 0, true, 2600, false, false, no_exp, no_exp), KeyAction::Pass);
+        assert_eq!(decide_key(&mut st, 0x46, 0, false, 2650, false, false, no_exp, no_exp), KeyAction::Pass);
+        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, true, 2700, false, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 1, l: 0 });
+        assert_eq!(decide_key(&mut st, 0x46, MOD_CTRL | MOD_ALT, false, 2750, false, false, no_exp, no_exp), KeyAction::Swallow);
         // Volume (`norepeat: false`): dispara a cada repetição segurando.
-        assert_eq!(decide_key(&mut st, 0xAF, MOD_CTRL, true, 3000, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 10, l: 0 });
-        assert_eq!(decide_key(&mut st, 0xAF, MOD_CTRL, true, 3100, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 10, l: 0 });
-        assert_eq!(decide_key(&mut st, 0xAF, 0, false, 3150, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0xAF, MOD_CTRL, true, 3000, false, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 10, l: 0 });
+        assert_eq!(decide_key(&mut st, 0xAF, MOD_CTRL, true, 3100, false, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 10, l: 0 });
+        assert_eq!(decide_key(&mut st, 0xAF, 0, false, 3150, false, false, no_exp, no_exp), KeyAction::Swallow);
     }
 
     #[test]
@@ -665,16 +674,16 @@ mod tests {
         let mut st = test_state();
         let no_exp = || None;
         // Soltar Ctrl antes de Print Screen não dispara o Print Screen puro (id 4).
-        assert_eq!(decide_key(&mut st, 0x2C, MOD_CTRL, true, 100, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 5, l: 0 });
-        assert_eq!(decide_key(&mut st, 0x2C, 0, true, 200, false, no_exp, no_exp), KeyAction::Swallow);
-        assert_eq!(decide_key(&mut st, 0x2C, 0, false, 250, false, no_exp, no_exp), KeyAction::Swallow);
-        assert_eq!(decide_key(&mut st, 0x2C, 0, true, 300, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 4, l: 0 });
-        assert_eq!(decide_key(&mut st, 0x2C, 0, false, 350, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x2C, MOD_CTRL, true, 100, false, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 5, l: 0 });
+        assert_eq!(decide_key(&mut st, 0x2C, 0, true, 200, false, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x2C, 0, false, 250, false, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x2C, 0, true, 300, false, false, no_exp, no_exp), KeyAction::Post { msg: WM_HOTKEY, w: 4, l: 0 });
+        assert_eq!(decide_key(&mut st, 0x2C, 0, false, 350, false, false, no_exp, no_exp), KeyAction::Swallow);
         // Fallback do próprio Explorer passa direto; keyup solto de tecla não interceptada também passa direto.
-        assert_eq!(decide_key(&mut st, 0x56, MOD_CTRL, true, 500, true, || Some(99), no_exp), KeyAction::Pass);
-        assert_eq!(decide_key(&mut st, 0x56, MOD_CTRL, false, 520, false, no_exp, no_exp), KeyAction::Pass);
-        assert_eq!(decide_key(&mut st, 0x56, MOD_CTRL, true, 600, false, || Some(99), no_exp), KeyAction::Post { msg: WM_APP + 99, w: 0, l: 99 });
-        assert_eq!(decide_key(&mut st, 0x56, 0, false, 640, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x56, MOD_CTRL, true, 500, true, false, || Some(99), no_exp), KeyAction::Pass);
+        assert_eq!(decide_key(&mut st, 0x56, MOD_CTRL, false, 520, false, false, no_exp, no_exp), KeyAction::Pass);
+        assert_eq!(decide_key(&mut st, 0x56, MOD_CTRL, true, 600, false, false, || Some(99), no_exp), KeyAction::Post { msg: WM_APP + 99, w: 0, l: 99 });
+        assert_eq!(decide_key(&mut st, 0x56, 0, false, 640, false, false, no_exp, no_exp), KeyAction::Swallow);
     }
 
     #[test]
@@ -684,11 +693,21 @@ mod tests {
         assert!(!st.vk_table.has(0x41));
         assert_eq!(st.vk_table.counts[0x2C], 2);
         assert_eq!(st.snip_table.counts[0x31], 1);
-        assert_eq!(decide_key(&mut st, 0x41, 0, true, 10, false, no_exp, no_exp), KeyAction::Pass);
-        assert_eq!(decide_key(&mut st, 0x31, MOD_CTRL | MOD_ALT, true, 100, false, no_exp, no_exp), KeyAction::Snippet(7));
-        // Repetição de snippet enquanto segurado é engolida.
-        assert_eq!(decide_key(&mut st, 0x31, MOD_CTRL | MOD_ALT, true, 200, false, no_exp, no_exp), KeyAction::Swallow);
-        assert_eq!(decide_key(&mut st, 0x31, 0, false, 250, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x41, 0, true, 10, false, false, no_exp, no_exp), KeyAction::Pass);
+        // Sob anti-cheat fresco: tanto KEYDOWN quanto KEYUP passam intactos (sem prender tecla).
+        assert_eq!(decide_key(&mut st, 0x31, MOD_CTRL | MOD_ALT, true, 50, false, true, no_exp, no_exp), KeyAction::Pass);
+        assert_eq!(decide_key(&mut st, 0x31, MOD_CTRL | MOD_ALT, false, 70, false, true, no_exp, no_exp), KeyAction::Pass);
+        // Sem anti-cheat: dispara snippet e engole repetição + soltura.
+        assert_eq!(decide_key(&mut st, 0x31, MOD_CTRL | MOD_ALT, true, 100, false, false, no_exp, no_exp), KeyAction::Snippet(7));
+        assert_eq!(decide_key(&mut st, 0x31, MOD_CTRL | MOD_ALT, true, 200, false, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x31, 0, false, 250, false, false, no_exp, no_exp), KeyAction::Swallow);
+        // Snippets-only armam o gancho quando `hub != 0 && active`.
+        let only_snips = HookSpec { hub: 1, active: true, ..Default::default() };
+        assert!(!only_snips.want());
+        assert!(only_snips.want_with_snippets(true));
+        assert!(!only_snips.want_with_snippets(false));
+        let paused = HookSpec { hub: 1, active: false, ..Default::default() };
+        assert!(!paused.want_with_snippets(true));
     }
 
     #[test]

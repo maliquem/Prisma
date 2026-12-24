@@ -302,6 +302,19 @@ mod tests {
     }
 
     #[test]
+    fn en_es_symmetric_key_parity() {
+        use std::collections::HashSet;
+        let keys = |src: &'static str| -> HashSet<&'static str> {
+            src.lines().filter_map(|l| l.split_once('\t').map(|(k, _)| k)).collect()
+        };
+        let en = keys(include_str!("../res/en.tsv"));
+        let es = keys(include_str!("../res/es.tsv"));
+        let only_en: Vec<&&str> = en.difference(&es).take(5).collect();
+        let only_es: Vec<&&str> = es.difference(&en).take(5).collect();
+        assert!(only_en.is_empty() && only_es.is_empty(), "EN/ES key mismatch: only_en={only_en:?}, only_es={only_es:?}");
+    }
+
+    #[test]
     fn indice_de_padroes_equivale_a_varredura_linear_em_especificidade() {
         let sample = "a {}\tA {1}\na {} longo\tAL {1}\n{} sufixo\tS {1}\n{} sufixo maior\tSM {1}\n";
         let t = super::build(sample);

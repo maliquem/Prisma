@@ -8,7 +8,7 @@
 //! ponte Xbox: o motor e o Xbox virtual o veem como se fosse do controle.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,8 @@ static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicU32 = AtomicU32::new(0);
 /// Último estado de anti-cheat conhecido, para checagem lock-free durante execução de macro.
 static ANTICHEAT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Instante monotônico (ms via QPC) da última marcação `ANTICHEAT_ACTIVE = true` (evita travamento permanente após fechar jogo).
+static ANTICHEAT_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 /// Cache curto (500 ms) da varredura de processos/janelas anti-cheat.
 static ANTICHEAT_CACHE: Mutex<Option<(Instant, Option<&'static str>)>> = Mutex::new(None);
 /// Cache curto (500 ms) do processo em primeiro plano `(pid, instante, resultado)` para evitar `fs::read_dir` repetido.
@@ -80,7 +82,7 @@ fn format_ac_name(raw: &'static str) -> &'static str {
     if raw.is_empty() { "Anti-Cheat" } else { raw }
 }
 
-fn cached_path_anticheat(path: &str) -> Option<&'static str> {
+pub(super) fn cached_path_anticheat(path: &str) -> Option<&'static str> {
     {
         let g = PATH_AC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = g.as_ref() {
@@ -99,17 +101,37 @@ fn cached_path_anticheat(path: &str) -> Option<&'static str> {
     res
 }
 
+#[inline]
+fn set_anticheat_flag(active: bool) {
+    if active {
+        ANTICHEAT_SEEN_MS.store(super::audio::qpc_ms(), Ordering::Relaxed);
+    }
+    ANTICHEAT_ACTIVE.store(active, Ordering::Release);
+}
+
 /// Leitura lock-free do estado de anti-cheat conhecido, segura dentro de ganchos `WH_KEYBOARD_LL`.
 #[inline(always)]
 pub fn is_anticheat_active() -> bool {
-    ANTICHEAT_ACTIVE.load(Ordering::Relaxed)
+    ANTICHEAT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Leitura lock-free com janela máxima de frescor (`max_age_ms`): se o último sinal de anti-cheat
+/// envelheceu sem renovação (ex.: jogo fechou com a aba Atalhos fechada), devolve `false` para que
+/// o worker revalide `running_anticheat()` de forma autoritativa (fail-closed) e se recupere sozinho.
+#[inline(always)]
+pub fn is_anticheat_active_fresh(max_age_ms: u64) -> bool {
+    if !ANTICHEAT_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let seen = ANTICHEAT_SEEN_MS.load(Ordering::Relaxed);
+    super::audio::qpc_ms().saturating_sub(seen) <= max_age_ms
 }
 
 /// Fail-closed: devolve o nome do anti-cheat ativo no momento (foco, janela visível ou processo ativo).
 pub fn running_anticheat() -> Option<&'static str> {
     #[cfg(test)]
     if let Some(over) = *TEST_ANTICHEAT.lock().unwrap_or_else(|e| e.into_inner()) {
-        ANTICHEAT_ACTIVE.store(over.is_some(), Ordering::Relaxed);
+        set_anticheat_flag(over.is_some());
         return over;
     }
 
@@ -133,13 +155,13 @@ pub fn running_anticheat() -> Option<&'static str> {
                 }
             };
             if let Some(name) = fg_res {
-                ANTICHEAT_ACTIVE.store(true, Ordering::Relaxed);
+                set_anticheat_flag(true);
                 return Some(name);
             }
         }
     }
     if remap::anti_cheat_front() {
-        ANTICHEAT_ACTIVE.store(true, Ordering::Relaxed);
+        set_anticheat_flag(true);
         return Some("Anti-Cheat");
     }
 
@@ -148,7 +170,7 @@ pub fn running_anticheat() -> Option<&'static str> {
         let g = ANTICHEAT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, cached)) = *g {
             if at.elapsed() < TTL {
-                ANTICHEAT_ACTIVE.store(cached.is_some(), Ordering::Relaxed);
+                set_anticheat_flag(cached.is_some());
                 return cached;
             }
         }
@@ -179,7 +201,7 @@ pub fn running_anticheat() -> Option<&'static str> {
     }
 
     *ANTICHEAT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), found));
-    ANTICHEAT_ACTIVE.store(found.is_some(), Ordering::Relaxed);
+    set_anticheat_flag(found.is_some());
     found
 }
 
@@ -187,12 +209,14 @@ pub fn running_anticheat() -> Option<&'static str> {
 pub(crate) fn set_test_anticheat(val: Option<Option<&'static str>>) {
     *TEST_ANTICHEAT.lock().unwrap_or_else(|e| e.into_inner()) = val;
     if let Some(v) = val {
-        ANTICHEAT_ACTIVE.store(v.is_some(), Ordering::Relaxed);
+        set_anticheat_flag(v.is_some());
     }
 }
 
 fn record_block_reason(action: &str, ac: &str) {
-    let msg = format!("{action} bloqueada: anti-cheat ativo ({ac})");
+    let msg = crate::i18n::tr("{} bloqueada: anti-cheat ativo ({})")
+        .replacen("{}", &crate::i18n::tr(action), 1)
+        .replacen("{}", ac, 1);
     *LAST_BLOCK_REASON.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
     if !cfg!(test) {
         crate::config::log(&format!("macro: {msg}"));
@@ -456,6 +480,7 @@ impl Rec {
 
 static REC: Mutex<Option<Rec>> = Mutex::new(None);
 static REC_THREAD: AtomicU32 = AtomicU32::new(0);
+static REC_JOIN: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 /// Os botões que a macro grava, num relatório: os físicos e os gatilhos passando da metade.
 fn pad_bits(inp: &Input) -> Buttons {
@@ -602,10 +627,32 @@ pub fn record_start(into: Option<(String, usize)>) {
     *g = Some(Rec { into, start: Some(Instant::now()), ..Default::default() });
     IS_RECORDING.store(true, Ordering::Release);
     drop(g);
+    if let Some(prev) = REC_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = prev.join();
+    }
     if !cfg!(test) {
         crate::config::log("macro: gravação começou");
     }
-    std::thread::spawn(hooks);
+    if let Ok(handle) = std::thread::Builder::new().name("macro-rec".into()).spawn(hooks) {
+        *REC_JOIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+}
+
+/// Encerra qualquer gravação de macro em curso e aguarda os ganchos serem removidos (ex.: shutdown).
+pub fn stop_recording_and_join() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    IS_RECORDING.store(false, Ordering::Release);
+    *REC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let t = REC_THREAD.swap(0, Ordering::SeqCst);
+    if t != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    if let Some(handle) = REC_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = handle.join();
+    }
 }
 
 /// Para de gravar e guarda no perfil: devolve o nome da macro, ou o motivo de não ter guardado.
@@ -619,6 +666,9 @@ pub fn record_stop() -> Result<String, &'static str> {
         unsafe {
             let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+    }
+    if let Some(handle) = REC_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = handle.join();
     }
     let Some(rec) = rec else { return Err("Nenhuma macro estava sendo gravada") };
     let (pads, key, into) = (rec.pads.len(), rec.pad.clone(), rec.into.clone());
@@ -716,7 +766,7 @@ fn filter_mouse_event(msg: u32, flags: u32, mouse_data: u32, recording: bool) ->
 
 unsafe extern "system" fn key_hook(code: i32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::*;
-    if code >= 0 && code == HC_ACTION as i32 && IS_RECORDING.load(Ordering::Relaxed) {
+    if code >= 0 && code == HC_ACTION as i32 && IS_RECORDING.load(Ordering::Relaxed) && !is_anticheat_active() {
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
         if (k.flags.0 & LLKHF_INJECTED.0) == 0 && (1..=254).contains(&k.vkCode) && !super::nav::front() {
             let o = Out::Key(k.vkCode as u16, 0);
@@ -732,7 +782,7 @@ unsafe extern "system" fn key_hook(code: i32, w: windows::Win32::Foundation::WPA
 
 unsafe extern "system" fn mouse_hook(code: i32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::*;
-    if code >= 0 && code == HC_ACTION as i32 && IS_RECORDING.load(Ordering::Relaxed) {
+    if code >= 0 && code == HC_ACTION as i32 && IS_RECORDING.load(Ordering::Relaxed) && !is_anticheat_active() {
         let msg = w.0 as u32;
         // WM_MOUSEMOVE sai daqui direto para CallNextHookEx em < 50 ns (0 syscalls, 0 travas, 0 alocações).
         if is_recorded_mouse_msg(msg) {
@@ -750,7 +800,7 @@ unsafe extern "system" fn mouse_hook(code: i32, w: windows::Win32::Foundation::W
     CallNextHookEx(None, code, w, l)
 }
 
-/// Os ganchos só existem enquanto grava, numa thread com fila de mensagens; WM_QUIT encerra.
+/// Os ganchos só existem enquanto grava, numa thread com fila de mensagens; WM_QUIT ou anti-cheat encerra.
 fn hooks() {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -759,29 +809,47 @@ fn hooks() {
         let mut msg = MSG::default();
         // Cria a fila antes de dizer quem é, para o WM_QUIT não se perder.
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-        REC_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+        let my_tid = GetCurrentThreadId();
+        REC_THREAD.store(my_tid, Ordering::SeqCst);
         // Parou antes de a thread começar ou anti-cheat entrou: não liga os ganchos e limpa estado.
         if !IS_RECORDING.load(Ordering::Acquire) {
-            REC_THREAD.store(0, Ordering::SeqCst);
+            let _ = REC_THREAD.compare_exchange(my_tid, 0, Ordering::SeqCst, Ordering::Acquire);
             return;
         }
         if let Some(ac) = running_anticheat() {
             IS_RECORDING.store(false, Ordering::Release);
             *REC.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            REC_THREAD.store(0, Ordering::SeqCst);
+            let _ = REC_THREAD.compare_exchange(my_tid, 0, Ordering::SeqCst, Ordering::Acquire);
             record_block_reason("Gravação de macro", ac);
             return;
         }
         let inst = GetModuleHandleW(None).unwrap_or_default();
         let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(inst.into()), 0);
         let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(inst.into()), 0);
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        let timer = SetTimer(None, 0, 500, None);
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_TIMER {
+                if !IS_RECORDING.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(ac) = running_anticheat() {
+                    IS_RECORDING.store(false, Ordering::Release);
+                    *REC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    record_block_reason("Gravação de macro", ac);
+                    break;
+                }
+            }
+        }
+        if timer != 0 {
+            let _ = KillTimer(None, timer);
+        }
         if let Ok(h) = m {
             let _ = UnhookWindowsHookEx(h);
         }
         if let Ok(h) = k {
             let _ = UnhookWindowsHookEx(h);
         }
+        let _ = REC_THREAD.compare_exchange(my_tid, 0, Ordering::SeqCst, Ordering::Acquire);
     }
 }
 

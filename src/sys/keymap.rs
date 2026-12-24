@@ -28,6 +28,7 @@ static WIN_GUARD_PAUSED_AC: AtomicBool = AtomicBool::new(false);
 static WIN_GUARD_GAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static STARTING: AtomicBool = AtomicBool::new(false);
+static JOIN: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WinGuardStatus {
@@ -105,10 +106,14 @@ fn ensure_thread_or_wake(want: bool) {
     if !want || STARTING.swap(true, Ordering::AcqRel) {
         return;
     }
+    if let Some(prev) = JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = prev.join();
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     match std::thread::Builder::new().name("prisma-keymap".into()).spawn(move || run(tx)) {
-        Ok(_) => {
+        Ok(handle) => {
             let _ = rx.recv();
+            *JOIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             STARTING.store(false, Ordering::Release);
             let tid = THREAD.load(Ordering::Acquire);
             if tid != 0 {
@@ -139,16 +144,21 @@ pub fn set_win_guard(enabled: bool, game_exes: Vec<String>) {
     ensure_thread_or_wake(enabled || NEED.load(Ordering::Acquire) != 0);
 }
 
-/// Desliga a proteção da tecla Windows imediatamente (ex.: ao encerrar o Prisma).
-pub fn stop_win_guard() {
+/// Desliga todos os ganchos do keymap (incluindo proteção da tecla Windows) e aguarda a thread encerrar.
+pub fn stop() {
+    NEED.store(0, Ordering::SeqCst);
     WIN_GUARD_ON.store(false, Ordering::Release);
     WIN_GUARD_SUPPRESS.store(false, Ordering::Release);
     WIN_GUARD_PAUSED_AC.store(false, Ordering::Release);
-    let tid = THREAD.load(Ordering::Acquire);
+    STARTING.store(false, Ordering::Release);
+    let tid = THREAD.swap(0, Ordering::AcqRel);
     if tid != 0 {
         unsafe {
-            let _ = PostThreadMessageW(tid, WM_SYNC, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+    }
+    if let Some(handle) = JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = handle.join();
     }
 }
 
@@ -179,8 +189,8 @@ fn foreground_is_non_ac_game() -> bool {
     let Some(path) = super::procs::image_path(pid) else {
         return false;
     };
-    // Fail-closed: nunca ativa em processo com indício de anti-cheat.
-    if crate::meter::anti_cheat_name(&path).is_some() {
+    // Fail-closed: nunca ativa em processo com indício de anti-cheat (usa cache de caminho sem repetir fs::read_dir).
+    if super::macros::cached_path_anticheat(&path).is_some() {
         return false;
     }
     let exe = super::procs::exe_name(&path);

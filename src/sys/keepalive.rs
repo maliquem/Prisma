@@ -61,9 +61,11 @@ pub fn set(mode: u8) {
     cvar.notify_all();
     if spawn {
         let res = std::thread::Builder::new().name("som acordado".into()).spawn(|| unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             run();
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
         });
         if res.is_err() {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,25 +165,31 @@ unsafe fn is_float32_format(fmt: *const WAVEFORMATEX) -> bool {
 #[cfg(debug_assertions)]
 pub fn probe(mode: u8, secs: u64) -> String {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let (lock, cvar) = wake_pair();
-        {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.mode = mode;
-            st.epoch = st.epoch.wrapping_add(1);
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let out = (|| {
+            let (lock, cvar) = wake_pair();
+            {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.mode = mode;
+                st.epoch = st.epoch.wrapping_add(1);
+            }
+            MODE.store(mode, Ordering::Release);
+            cvar.notify_all();
+            let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+                return "sem enumerador".into();
+            };
+            let Some((dev, id)) = default_id(&en) else { return "sem saida".into() };
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(secs));
+                set(0);
+            });
+            let seq = super::audio::default_output_seq();
+            format!("{id}: {:?} idle {:?}", stream(&en, &dev, &id, seq), idle())
+        })();
+        if com_ok {
+            CoUninitialize();
         }
-        MODE.store(mode, Ordering::Release);
-        cvar.notify_all();
-        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
-            return "sem enumerador".into();
-        };
-        let Some((dev, id)) = default_id(&en) else { return "sem saida".into() };
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(secs));
-            set(0);
-        });
-        let seq = super::audio::default_output_seq();
-        format!("{id}: {:?} idle {:?}", stream(&en, &dev, &id, seq), idle())
+        out
     }
 }
 
@@ -190,7 +198,7 @@ unsafe fn run() {
     let mut last_other_audio: Option<Instant> = None;
     let mut last_session_check: Option<Instant> = None;
     loop {
-        let (mode, epoch) = {
+        let epoch = {
             let (lock, cvar) = wake_pair();
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             if st.mode == 0 {
@@ -200,7 +208,7 @@ unsafe fn run() {
                 cvar.notify_all();
                 break;
             }
-            (st.mode, st.epoch)
+            st.epoch
         };
         let Some(ref en) = en else {
             let (lock, cvar) = wake_pair();
@@ -210,7 +218,6 @@ unsafe fn run() {
             cvar.notify_all();
             break;
         };
-        let _ = mode;
         let seq = super::audio::default_output_seq();
         let user_idle = idle();
         let awake = if user_idle < IDLE {

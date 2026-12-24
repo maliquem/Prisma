@@ -384,9 +384,9 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
     };
 
     let bar_y = t.y + 46.0;
-    let lbl_all = format!("Todos ({all_cnt})");
-    let lbl_act = format!("Ativos agora ({active_cnt})");
-    let lbl_rtd = format!("Fixados / Com rota ({routed_cnt})");
+    let lbl_all = crate::i18n::tr(&format!("Todos ({all_cnt})")).into_owned();
+    let lbl_act = crate::i18n::tr(&format!("Ativos agora ({active_cnt})")).into_owned();
+    let lbl_rtd = crate::i18n::tr(&format!("Fixados / Com rota ({routed_cnt})")).into_owned();
     let pw_all = Ui::pill_chip_raw_w(&lbl_all);
     let pw_act = Ui::pill_chip_raw_w(&lbl_act);
     let pw_rtd = Ui::pill_chip_raw_w(&lbl_rtd);
@@ -1339,7 +1339,7 @@ fn draw_dbfs_meter(ui: &Ui, r: Rect, meter: audio::MicMeterSnapshot) {
         let tx = inner.x + inner.w * f;
         let col = if db >= -3.0 { REC } else if db >= -12.0 { WARN } else { MUTED };
         ui.c.line(tx, bar.bottom() + 1.0, tx, bar.bottom() + 5.0, col.alpha(0.75), 1.0);
-        if db == -3.0 && inner.w < 720.0 {
+        if db == -3.0 && inner.w < 980.0 {
             continue;
         }
         let lbl = if db == 0.0 { "0 dB".to_string() } else { format!("{db:.0}") };
@@ -1462,7 +1462,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.banner(br, "Bluetooth em modo Hands-Free (áudio estéreo degradado)", &st.bt_hfp.reason, WARN);
             if let (Some(alt_id), Some(alt_name)) = (st.bt_hfp.alt_mic_id.clone(), st.bt_hfp.alt_mic_name.clone()) {
                 let btn_lbl = format!("Trocar microfone para manter áudio estéreo HD ({alt_name})");
-                let btn_w = (measure_raw(&btn_lbl, 13.0, Weight::Semibold) + 28.0).min(br.w - 28.0).max(260.0);
+                let btn_w = (measure(&btn_lbl, 13.0, Weight::Semibold, None).0 + 28.0).min(br.w - 28.0).max(260.0);
                 if ui.button_tone("mic-bt-fix", rect(br.x + 14.0, br.bottom() - 40.0, btn_w, 32.0), &btn_lbl, WARN, true) {
                     actions.push(MicAction::SetDefaultBtFix(alt_id, alt_name));
                 }
@@ -1526,7 +1526,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
         } else {
             "Nível ao vivo: aguardando sinal…".to_string()
         };
-        ui.c.text_fit_raw(rect(c1.x + 16.0, meter_hdr_y, (c1.w - 240.0).max(160.0), 20.0), &meter_lbl, 12.0, TEXT2, Align::Left, Weight::Semibold);
+        ui.c.text_fit(rect(c1.x + 16.0, meter_hdr_y, (c1.w - 240.0).max(160.0), 20.0), &meter_lbl, 12.0, TEXT2, Align::Left, Weight::Semibold);
         if meter.clipping {
             let clip_lbl = "Clipando! Reduza o ganho";
             let cw = (measure(clip_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(40.0);
@@ -1542,7 +1542,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
 
         // Cartão 2: Teste de Voz 3 s em RAM (esq.) + Retorno de Voz / Sidetone (dir.).
         let half_w = ((rw - 12.0) / 2.0).floor();
-        let c2_h = 178.0;
+        let c2_h = 200.0;
         let c2_l = rect(a.x, y, half_w, c2_h);
         let c2_r = rect(c2_l.right() + 12.0, y, rw - half_w - 12.0, c2_h);
         ui.card(c2_l);
@@ -1551,7 +1551,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
         // Esquerda: Gravar e Ouvir 3 s (RAM-only).
         ui.title(rect(c2_l.x + 16.0, c2_l.y + 12.0, c2_l.w - 32.0, 22.0), "Teste de voz (3 s em RAM)");
         ui.c.text_wrap(
-            rect(c2_l.x + 16.0, c2_l.y + 38.0, c2_l.w - 32.0, 34.0),
+            rect(c2_l.x + 16.0, c2_l.y + 38.0, c2_l.w - 32.0, 48.0),
             "Grava 3 s na memória RAM (zero arquivos no disco, memória zerada ao fim) e toca de volta para conferir sua voz.",
             11.5,
             MUTED,
@@ -1560,22 +1560,22 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
         let vt_busy = matches!(voice_state, audio::VoiceTestState::Recording { .. } | audio::VoiceTestState::Playing { .. });
         match &voice_state {
             audio::VoiceTestState::Idle => {
-                ui.c.text_fit(rect(c2_l.x + 16.0, c2_l.y + 82.0, c2_l.w - 32.0, 20.0), "Pronto para testar nível e ruído de fundo.", 12.0, TEXT2, Align::Left, Weight::Regular);
+                ui.c.text_fit(rect(c2_l.x + 16.0, c2_l.y + 98.0, c2_l.w - 32.0, 20.0), "Pronto para testar nível e ruído de fundo.", 12.0, TEXT2, Align::Left, Weight::Regular);
             }
             audio::VoiceTestState::Recording { progress } => {
-                ui.c.text_fit_raw(rect(c2_l.x + 16.0, c2_l.y + 76.0, c2_l.w - 32.0, 18.0), &format!("Gravando 3 s… {:.0}%", progress * 100.0), 12.0, REC, Align::Left, Weight::Semibold);
-                ui.progress_bar(rect(c2_l.x + 16.0, c2_l.y + 98.0, c2_l.w - 32.0, 10.0), *progress, REC);
+                ui.c.text_fit(rect(c2_l.x + 16.0, c2_l.y + 92.0, c2_l.w - 32.0, 18.0), &format!("Gravando 3 s… {:.0}%", progress * 100.0), 12.0, REC, Align::Left, Weight::Semibold);
+                ui.progress_bar(rect(c2_l.x + 16.0, c2_l.y + 114.0, c2_l.w - 32.0, 10.0), *progress, REC);
             }
             audio::VoiceTestState::Playing { progress, peak_dbfs, noise_floor_dbfs } => {
-                ui.c.text_fit_raw(
-                    rect(c2_l.x + 16.0, c2_l.y + 76.0, c2_l.w - 32.0, 18.0),
+                ui.c.text_fit(
+                    rect(c2_l.x + 16.0, c2_l.y + 92.0, c2_l.w - 32.0, 18.0),
                     &format!("Reproduzindo… {:.0}% · Pico {peak_dbfs:.1} dBFS · Ruído {noise_floor_dbfs:.1} dBFS", progress * 100.0),
                     12.0,
                     ACCENT,
                     Align::Left,
                     Weight::Semibold,
                 );
-                ui.progress_bar(rect(c2_l.x + 16.0, c2_l.y + 98.0, c2_l.w - 32.0, 10.0), *progress, ACCENT);
+                ui.progress_bar(rect(c2_l.x + 16.0, c2_l.y + 114.0, c2_l.w - 32.0, 10.0), *progress, ACCENT);
             }
             audio::VoiceTestState::Done { peak_dbfs, noise_floor_dbfs, clipping } => {
                 let status_txt = if *clipping {
@@ -1583,8 +1583,8 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
                 } else {
                     format!("Pico {peak_dbfs:.1} dBFS (Limpo) · Piso de ruído {noise_floor_dbfs:.1} dBFS")
                 };
-                ui.c.text_fit_raw(
-                    rect(c2_l.x + 16.0, c2_l.y + 82.0, c2_l.w - 32.0, 22.0),
+                ui.c.text_fit(
+                    rect(c2_l.x + 16.0, c2_l.y + 98.0, c2_l.w - 32.0, 22.0),
                     &status_txt,
                     12.0,
                     if *clipping { REC } else { OK },
@@ -1593,7 +1593,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
                 );
             }
             audio::VoiceTestState::Failed(msg) => {
-                ui.c.text_fit_raw(rect(c2_l.x + 16.0, c2_l.y + 82.0, c2_l.w - 32.0, 22.0), msg, 12.0, WARN, Align::Left, Weight::Semibold);
+                ui.c.text_fit(rect(c2_l.x + 16.0, c2_l.y + 98.0, c2_l.w - 32.0, 22.0), msg, 12.0, WARN, Align::Left, Weight::Semibold);
             }
         }
         let vt_btn_r = rect(c2_l.x + 16.0, c2_l.bottom() - 46.0, c2_l.w - 32.0, 34.0);
@@ -1611,7 +1611,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
         let side_tag = if sidetone_on { Some(("Ativo", OK)) } else { None };
         if ui.switch_tile_ex(
             "mic-sidetone-sw",
-            rect(c2_r.x + 16.0, c2_r.y + 42.0, c2_r.w - 32.0, 66.0),
+            rect(c2_r.x + 16.0, c2_r.y + 42.0, c2_r.w - 32.0, 84.0),
             "Ouvir a própria voz com baixa latência",
             "Envia o microfone para a saída padrão em tempo real. Use com fone para evitar eco.",
             &mut side_val,
@@ -1622,7 +1622,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         let sg_y = c2_r.bottom() - 46.0;
         let sg_lbl = format!("Volume do retorno: {}%", st.ext.sidetone_gain_pct);
-        ui.c.text_fit_raw(rect(c2_r.x + 16.0, sg_y, 168.0, 28.0), &sg_lbl, 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(c2_r.x + 16.0, sg_y, 168.0, 28.0), &sg_lbl, 12.5, TEXT2, Align::Left, Weight::Regular);
         let mut sg_norm = ((st.ext.sidetone_gain_pct as f32 - 10.0) / 90.0).clamp(0.0, 1.0);
         if ui.slider("mic-sidetone-gain", rect(c2_r.x + 190.0, sg_y + 2.0, (c2_r.w - 206.0).max(80.0), 24.0), &mut sg_norm) {
             let pct = (10.0 + sg_norm * 90.0).round() as u8;
@@ -1662,7 +1662,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         let dk_y = c3.y + 102.0;
         let dk_lbl = format!("Volume dos outros apps durante voz: {}%", st.ext.duck_target_pct);
-        ui.c.text_fit_raw(rect(c3.x + 16.0, dk_y, 260.0, 28.0), &dk_lbl, 12.5, TEXT2, Align::Left, Weight::Regular);
+        ui.c.text_fit(rect(c3.x + 16.0, dk_y, 260.0, 28.0), &dk_lbl, 12.5, TEXT2, Align::Left, Weight::Regular);
         let rest_w = 176.0;
         let dk_sl_w = (c3.w - 284.0 - rest_w - 28.0).max(100.0);
         let mut dk_norm = ((st.ext.duck_target_pct as f32 - 10.0) / 70.0).clamp(0.0, 1.0);
@@ -1695,9 +1695,9 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
         let pt_w = measure(priv_title, 15.0, Weight::Semibold, None).0;
         ui.title(rect(c4.x + 16.0, c4.y + 12.0, pt_w + 8.0, 22.0), priv_title);
         let priv_badge = if cap_n == 0 {
-            ("Nenhum app ativo".to_string(), OK)
+            (crate::i18n::tr("Nenhum app ativo").into_owned(), OK)
         } else {
-            (format!("{cap_n} usando agora"), WARN)
+            (crate::i18n::tr(&format!("{cap_n} usando agora")).into_owned(), WARN)
         };
         let pb_w = (measure_raw(&priv_badge.0, 11.5, Weight::Semibold) + 18.0).max(32.0);
         if c4.x + 16.0 + pt_w + 12.0 + pb_w < c4.right() - 128.0 {
@@ -1782,7 +1782,7 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
                         g.as_mut().map(|st| {
                             st.mic_id = alt_id.clone();
                             st.default_cap_id = alt_id.clone();
-                            st.ext.selected_mic_id = alt_id;
+                            st.ext.selected_mic_id = alt_id.clone();
                             st.vol_at = None;
                             st.bt_at = None;
                             st.ext.clone()
@@ -1790,6 +1790,9 @@ fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
                     };
                     if let Some(ext) = ext_to_save {
                         let _ = audio::save_mic_ext(&ext);
+                        if audio::sidetone_active() {
+                            let _ = audio::set_sidetone(true, alt_id, ext.sidetone_gain_pct as f32 / 100.0);
+                        }
                     }
                     app.toast.info(&format!("Microfone padrão trocado para {alt_name} (áudio Bluetooth HD preservado)"));
                 } else {

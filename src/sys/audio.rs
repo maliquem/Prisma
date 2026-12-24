@@ -1866,9 +1866,11 @@ pub fn set_low_latency_keeper(device_id: Option<String>) -> Result<Option<(f64, 
     let handle = std::thread::Builder::new()
         .name("audio-lowlat".into())
         .spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let _ = run_low_latency_keeper(&dev_bg, min_frames, &stop_bg, tx);
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
             exited_bg.store(true, Ordering::Release);
             if let Ok(mut guard) = LOW_LATENCY_KEEPER.lock() {
                 if guard.as_ref().is_some_and(|k| k.token == token) {
@@ -2272,9 +2274,11 @@ pub fn mic_meter_touch(device_id: &str, hwnd_raw: isize) -> MicMeterSnapshot {
     };
     if let Some(tok) = spawn_token {
         let res = std::thread::Builder::new().name("mic-meter".into()).spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             run_mic_meter_loop(tok);
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
         });
         if res.is_err() {
             if let Ok(mut g) = MIC_METER.lock() {
@@ -2300,8 +2304,10 @@ fn stop_mic_meter() {
 unsafe fn run_mic_meter_loop(token: u64) {
     let en = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
     let mut cached_dev_id = String::new();
-    let mut cached_meter: Option<ComPtr> = None;
+    // Mantém `IMMDevice` vivo enquanto `IAudioMeterInformation` estiver em uso e solta o meter antes do device.
+    let mut cached_meter: Option<(ComPtr, IMMDevice)> = None;
     let mut cached_seq = 0u64;
+    let mut last_retry: Option<Instant> = None;
     let mut state = PeakMeterState::default();
     let mut last_tick = Instant::now();
     let mut last_drawn_db = METER_FLOOR_DB;
@@ -2331,6 +2337,7 @@ unsafe fn run_mic_meter_loop(token: u64) {
         if cached_dev_id != dev_id {
             cached_dev_id = dev_id.clone();
             cached_meter = None;
+            last_retry = None;
             state = PeakMeterState::default();
         }
 
@@ -2340,21 +2347,31 @@ unsafe fn run_mic_meter_loop(token: u64) {
             (p, r, true)
         } else {
             let seq = DEVICES_SEQ.load(Ordering::Relaxed);
-            if cached_meter.is_none() || cached_seq != seq {
+            let seq_changed = cached_seq != seq;
+            let retry_due = cached_meter.is_none() && last_retry.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+            if seq_changed || retry_due {
                 cached_seq = seq;
-                let cached_dev = en.as_ref().and_then(|e| {
+                last_retry = Some(Instant::now());
+                cached_meter = None;
+                if let Some(dev) = en.as_ref().and_then(|e| {
                     if dev_id.is_empty() {
                         e.GetDefaultAudioEndpoint(eCapture, eConsole).ok()
                     } else {
                         e.GetDevice(&HSTRING::from(&dev_id)).ok()
                     }
-                });
-                cached_meter = cached_dev.as_ref().and_then(|d| activate_device_interface(d, &IID_AUDIO_METER_INFORMATION));
+                }) {
+                    if let Some(meter) = activate_device_interface(&dev, &IID_AUDIO_METER_INFORMATION) {
+                        cached_meter = Some((meter, dev));
+                    }
+                }
             }
-            let p = match cached_meter.as_ref().and_then(|m| read_meter_peak_cached(m)) {
+            let p = match cached_meter.as_ref().and_then(|(m, _)| read_meter_peak_cached(m)) {
                 Some(v) => v,
                 None => {
-                    cached_meter = None;
+                    if cached_meter.is_some() {
+                        cached_meter = None;
+                        last_retry = Some(Instant::now());
+                    }
                     0.0
                 }
             };
@@ -2697,6 +2714,22 @@ pub enum VoiceTestState {
 
 static VOICE_TEST_STATE: Mutex<VoiceTestState> = Mutex::new(VoiceTestState::Idle);
 static VOICE_TEST_GEN: AtomicU64 = AtomicU64::new(0);
+static VOICE_TEST_JOIN: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+#[inline]
+fn clamp_finite_sample(s: f32, limit: f32) -> f32 {
+    if s.is_finite() { s.clamp(-limit, limit) } else { 0.0 }
+}
+
+fn set_voice_test_state_if_current(token: u64, next: VoiceTestState) -> bool {
+    let mut g = VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if VOICE_TEST_GEN.load(Ordering::Acquire) == token {
+        *g = next;
+        true
+    } else {
+        false
+    }
+}
 
 pub fn voice_test_state() -> VoiceTestState {
     VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -2704,8 +2737,11 @@ pub fn voice_test_state() -> VoiceTestState {
 
 pub fn stop_voice_test() {
     VOICE_TEST_GEN.fetch_add(1, Ordering::AcqRel);
-    clear_live_pcm_levels();
     *VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = VoiceTestState::Idle;
+    clear_live_pcm_levels();
+    if let Some(h) = VOICE_TEST_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = h.join();
+    }
 }
 
 /// Grava 3 segundos do microfone exclusivamente em RAM (zera a memória ao soltar) e reproduz na saída padrão.
@@ -2715,29 +2751,44 @@ pub fn start_voice_test(mic_id: String, hwnd_raw: isize) -> bool {
         set_sidetone(false, String::new(), 0.5);
     }
     let token = VOICE_TEST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(prev) = VOICE_TEST_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = prev.join();
+    }
     *VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = VoiceTestState::Recording { progress: 0.0 };
     invalidate_ui(hwnd_raw);
 
-    let spawned = std::thread::Builder::new()
-        .name("mic-voice-test".into())
-        .spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let res = run_voice_test_blocking(&mic_id, token, hwnd_raw);
+    let res = std::thread::Builder::new().name("mic-voice-test".into()).spawn(move || unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = run_voice_test_blocking(&mic_id, token, hwnd_raw);
+        if VOICE_TEST_GEN.load(Ordering::Acquire) == token {
             clear_live_pcm_levels();
+        }
+        if com_ok {
             CoUninitialize();
-            if VOICE_TEST_GEN.load(Ordering::Acquire) == token {
-                if let Err(msg) = res {
-                    *VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = VoiceTestState::Failed(msg);
-                    invalidate_ui(hwnd_raw);
-                }
+        }
+        if let Err(msg) = res {
+            if set_voice_test_state_if_current(token, VoiceTestState::Failed(msg)) {
+                invalidate_ui(hwnd_raw);
             }
-        })
-        .is_ok();
-    if !spawned {
-        *VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = VoiceTestState::Idle;
-        invalidate_ui(hwnd_raw);
+        }
+    });
+    match res {
+        Ok(handle) => {
+            let mut jg = VOICE_TEST_JOIN.lock().unwrap_or_else(|e| e.into_inner());
+            if VOICE_TEST_GEN.load(Ordering::Acquire) == token {
+                *jg = Some(handle);
+            } else {
+                drop(jg);
+                let _ = handle.join();
+            }
+            true
+        }
+        Err(_) => {
+            let _ = set_voice_test_state_if_current(token, VoiceTestState::Idle);
+            invalidate_ui(hwnd_raw);
+            false
+        }
     }
-    spawned
 }
 
 unsafe fn make_float_fmt(rate: u32, channels: u16) -> WAVEFORMATEXTENSIBLE {
@@ -2811,11 +2862,15 @@ unsafe fn run_voice_test_blocking(mic_id: &str, token: u64, hwnd_raw: isize) -> 
                         if take > 0 {
                             if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
                                 ram.0.resize(ram.0.len() + take, 0.0);
-                                publish_live_pcm_levels(0.0, 0.0);
+                                if VOICE_TEST_GEN.load(Ordering::Acquire) == token {
+                                    publish_live_pcm_levels(0.0, 0.0);
+                                }
                             } else {
                                 let sl = std::slice::from_raw_parts(data as *const f32, take);
                                 let (rms, peak) = rms_and_peak(sl);
-                                publish_live_pcm_levels(peak, rms);
+                                if VOICE_TEST_GEN.load(Ordering::Acquire) == token {
+                                    publish_live_pcm_levels(peak, rms);
+                                }
                                 ram.0.extend_from_slice(sl);
                             }
                         }
@@ -2827,12 +2882,15 @@ unsafe fn run_voice_test_blocking(mic_id: &str, token: u64, hwnd_raw: isize) -> 
         if last_ui.elapsed() >= Duration::from_millis(50) {
             last_ui = Instant::now();
             let prog = (ram.0.len() as f32 / TARGET_SAMPLES as f32).clamp(0.0, 1.0);
-            *VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = VoiceTestState::Recording { progress: prog };
-            invalidate_ui(hwnd_raw);
+            if set_voice_test_state_if_current(token, VoiceTestState::Recording { progress: prog }) {
+                invalidate_ui(hwnd_raw);
+            }
         }
     }
     let _ = cclient.Stop();
-    clear_live_pcm_levels();
+    if VOICE_TEST_GEN.load(Ordering::Acquire) == token {
+        clear_live_pcm_levels();
+    }
 
     if ram.0.is_empty() {
         return Err("Nenhum áudio foi captado pelo microfone".to_string());
@@ -2867,7 +2925,7 @@ unsafe fn run_voice_test_blocking(mic_id: &str, token: u64, hwnd_raw: isize) -> 
         let ptr = render.GetBuffer(initial as u32).map_err(|_| "Erro de escrita na saída".to_string())? as *mut f32;
         let out = std::slice::from_raw_parts_mut(ptr, initial * 2);
         for i in 0..initial {
-            let s = ram.0[i].clamp(-0.98, 0.98);
+            let s = clamp_finite_sample(ram.0[i], 0.98);
             out[i * 2] = s;
             out[i * 2 + 1] = s;
         }
@@ -2901,7 +2959,7 @@ unsafe fn run_voice_test_blocking(mic_id: &str, token: u64, hwnd_raw: isize) -> 
             };
             let out = std::slice::from_raw_parts_mut(raw as *mut f32, take * 2);
             for i in 0..take {
-                let s = ram.0[pos + i].clamp(-0.98, 0.98);
+                let s = clamp_finite_sample(ram.0[pos + i], 0.98);
                 out[i * 2] = s;
                 out[i * 2 + 1] = s;
             }
@@ -2914,12 +2972,16 @@ unsafe fn run_voice_test_blocking(mic_id: &str, token: u64, hwnd_raw: isize) -> 
         if last_ui.elapsed() >= Duration::from_millis(50) {
             last_ui = Instant::now();
             let prog = (pos as f32 / total as f32).clamp(0.0, 1.0);
-            *VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = VoiceTestState::Playing {
-                progress: prog,
-                peak_dbfs,
-                noise_floor_dbfs,
-            };
-            invalidate_ui(hwnd_raw);
+            if set_voice_test_state_if_current(
+                token,
+                VoiceTestState::Playing {
+                    progress: prog,
+                    peak_dbfs,
+                    noise_floor_dbfs,
+                },
+            ) {
+                invalidate_ui(hwnd_raw);
+            }
         }
     }
 
@@ -2932,12 +2994,14 @@ unsafe fn run_voice_test_blocking(mic_id: &str, token: u64, hwnd_raw: isize) -> 
     }
     let _ = rclient.Stop();
 
-    if VOICE_TEST_GEN.load(Ordering::Acquire) == token {
-        *VOICE_TEST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = VoiceTestState::Done {
+    if set_voice_test_state_if_current(
+        token,
+        VoiceTestState::Done {
             peak_dbfs,
             noise_floor_dbfs,
             clipping,
-        };
+        },
+    ) {
         invalidate_ui(hwnd_raw);
     }
     // `ram` (ZeroizeBuf) zera todos os samples em memória ao sair do escopo.
@@ -2995,10 +3059,12 @@ pub fn set_sidetone(enabled: bool, mic_id: String, gain: f32) -> bool {
     let mic_bg = mic_id.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
     let Ok(join) = std::thread::Builder::new().name("mic-sidetone".into()).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         run_sidetone_loop(&mic_bg, &stop_bg, tx);
         clear_live_pcm_levels();
-        CoUninitialize();
+        if com_ok {
+            CoUninitialize();
+        }
         exited_bg.store(true, Ordering::Release);
         let mut g = SIDETONE.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_some_and(|h| Arc::ptr_eq(&h.stop, &stop_bg)) {
@@ -3071,6 +3137,13 @@ unsafe fn run_sidetone_loop(mic_id: &str, stop: &AtomicBool, ready: std::sync::m
         let rbuf_frames = rclient.GetBufferSize()? as usize;
         let render: IAudioRenderClient = rclient.GetService()?;
 
+        // Pré-carrega ~12 ms de silêncio antes de iniciar o render para absorver a cadência de 10 ms do modo compartilhado.
+        let prefill = ((RATE as usize * 12) / 1000).min(rbuf_frames) as u32;
+        if prefill > 0 {
+            let _ = render.GetBuffer(prefill)?;
+            render.ReleaseBuffer(prefill, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+        }
+
         cclient.Start()?;
         rclient.Start()?;
         Ok((cclient, capture, rclient, render, rbuf_frames))
@@ -3132,7 +3205,7 @@ unsafe fn run_sidetone_loop(mic_id: &str, stop: &AtomicBool, ready: std::sync::m
             let Ok(raw) = render.GetBuffer(take as u32) else { break 'outer };
             let out = std::slice::from_raw_parts_mut(raw as *mut f32, take * 2);
             for i in 0..take {
-                let s = (ring.pop_front().unwrap_or(0.0) * gain).clamp(-0.96, 0.96);
+                let s = clamp_finite_sample(ring.pop_front().unwrap_or(0.0) * gain, 0.96);
                 out[i * 2] = s;
                 out[i * 2 + 1] = s;
             }
@@ -3229,6 +3302,60 @@ pub struct AutoDuckEngine {
 impl AutoDuckEngine {
     pub fn active_count(&self) -> usize {
         self.tracked.len()
+    }
+
+    pub fn is_ramping(&self, target_factor: f32) -> bool {
+        if self.tracked.is_empty() {
+            return false;
+        }
+        if self.release_hold_ms <= 0.0 {
+            return true;
+        }
+        let target = target_factor.clamp(0.10, 0.90);
+        self.tracked
+            .values()
+            .any(|e| !e.user_overridden && (e.current_factor - target).abs() > 0.005)
+    }
+
+    fn aggregate_live_volumes(live_volumes: &[(u32, f32, bool)]) -> HashMap<u32, (f32, bool)> {
+        let mut live: HashMap<u32, (f32, bool)> = HashMap::with_capacity(live_volumes.len());
+        for &(pid, vol, active) in live_volumes {
+            let vc = vol.clamp(0.0, 1.0);
+            live.entry(pid)
+                .and_modify(|e| {
+                    e.1 |= active;
+                    if active {
+                        e.0 = vc;
+                    }
+                })
+                .or_insert((vc, active));
+        }
+        live
+    }
+
+    /// Restaura imediatamente e remove do rastreamento PIDs que passaram a capturar microfone (ex.: chamada iniciada).
+    pub fn restore_pids(&mut self, pids: &HashSet<u32>, live_volumes: &[(u32, f32, bool)]) -> Vec<(u32, f32)> {
+        if self.tracked.is_empty() || pids.is_empty() {
+            return Vec::new();
+        }
+        let live = Self::aggregate_live_volumes(live_volumes);
+        let mut out = Vec::new();
+        for &pid in pids {
+            if let Some(mut entry) = self.tracked.remove(&pid) {
+                if let Some(&(observed, _)) = live.get(&pid) {
+                    if (observed - entry.last_applied).abs() > 0.03 {
+                        entry.user_overridden = true;
+                    }
+                    let goal = if entry.user_overridden {
+                        entry.original.max(observed)
+                    } else {
+                        entry.original
+                    };
+                    out.push((pid, goal.clamp(0.0, 1.0)));
+                }
+            }
+        }
+        out
     }
 
     /// Avança um passo da máquina de estado de auto-ducking.
@@ -3345,14 +3472,11 @@ impl AutoDuckEngine {
     }
 
     /// Produz restauração imediata e exata (100% do volume original) para todas as sessões atenuadas e limpa o estado.
-    pub fn restore_all(&mut self, live_volumes: &[(u32, f32)]) -> Vec<(u32, f32)> {
-        let mut live: HashMap<u32, f32> = HashMap::with_capacity(live_volumes.len());
-        for &(pid, vol) in live_volumes {
-            live.entry(pid).or_insert(vol.clamp(0.0, 1.0));
-        }
+    pub fn restore_all(&mut self, live_volumes: &[(u32, f32, bool)]) -> Vec<(u32, f32)> {
+        let live = Self::aggregate_live_volumes(live_volumes);
         let mut out = Vec::with_capacity(self.tracked.len());
         for (pid, mut entry) in self.tracked.drain() {
-            if let Some(&observed) = live.get(&pid) {
+            if let Some(&(observed, _)) = live.get(&pid) {
                 if (observed - entry.last_applied).abs() > 0.03 {
                     entry.user_overridden = true;
                     entry.last_applied = observed;
@@ -3421,9 +3545,11 @@ pub fn configure_auto_duck(enabled: bool, target_pct: u8, threshold_dbfs: f32) {
     }
     if spawn {
         let res = std::thread::Builder::new().name("mic-autoduck".into()).spawn(|| unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             run_auto_duck_loop();
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
         });
         if res.is_err() {
             let mut rt = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3435,7 +3561,7 @@ pub fn configure_auto_duck(enabled: bool, target_pct: u8, threshold_dbfs: f32) {
 }
 
 /// Garante restauração imediata e exata (100%) de todos os programas atenuados pelo Auto-Ducking.
-/// Aguarda o worker concluir a restauração única autoritativa (evita corrida entre UI e worker).
+/// Aguarda o worker concluir a restauração única autoritativa e aplica fallback mesmo se o worker exceder o prazo.
 pub fn restore_all_ducked() {
     let (lock, cvar) = auto_duck_pair();
     let direct_restore = {
@@ -3446,7 +3572,7 @@ pub fn restore_all_ducked() {
             let (g, _) = cvar
                 .wait_timeout_while(guard, Duration::from_secs(3), |st| st.running)
                 .unwrap_or_else(|e| e.into_inner());
-            !g.running && g.engine.active_count() > 0
+            g.engine.active_count() > 0
         } else {
             guard.engine.active_count() > 0
         }
@@ -3456,15 +3582,17 @@ pub fn restore_all_ducked() {
     }
     unsafe {
         let need_uninit = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let all = sessions();
-        let live: Vec<(u32, f32)> = all.iter().map(|s| (s.pid, s.volume)).collect();
-        let restores = {
-            let mut rt = lock.lock().unwrap_or_else(|e| e.into_inner());
-            rt.engine.restore_all(&live)
-        };
-        for (pid, vol) in restores {
-            for s in all.iter().filter(|s| s.pid == pid) {
-                s.set_volume(vol);
+        {
+            let all = sessions();
+            let live: Vec<(u32, f32, bool)> = all.iter().map(|s| (s.pid, s.volume, s.active)).collect();
+            let restores = {
+                let mut rt = lock.lock().unwrap_or_else(|e| e.into_inner());
+                rt.engine.restore_all(&live)
+            };
+            for (pid, vol) in restores {
+                for s in all.iter().filter(|s| s.pid == pid) {
+                    s.set_volume(vol);
+                }
             }
         }
         if need_uninit {
@@ -3474,12 +3602,18 @@ pub fn restore_all_ducked() {
 }
 
 /// Encerra todas as funções ativas do estúdio de microfone (medidor, teste 3 s, retorno de voz e auto-ducking).
-#[allow(dead_code)]
 pub fn stop_all_mic_features() {
     stop_mic_meter();
     stop_voice_test();
     let _ = set_sidetone(false, String::new(), 0.5);
     restore_all_ducked();
+}
+
+/// Encerramento limpo do subsistema de áudio ao fechar o Prisma ou encerrar a sessão do Windows.
+pub fn shutdown() {
+    stop_all_mic_features();
+    let _ = set_low_latency_keeper(None);
+    super::keepalive::set(0);
 }
 
 unsafe fn run_auto_duck_loop() {
@@ -3492,8 +3626,13 @@ unsafe fn run_auto_duck_loop() {
                 if !guard.enabled {
                     break;
                 }
+                let wait_dur = if guard.engine.is_ramping(guard.target_pct as f32 / 100.0) {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(250)
+                };
                 let (g, _) = cvar
-                    .wait_timeout_while(guard, Duration::from_millis(250), |st| st.enabled)
+                    .wait_timeout_while(guard, wait_dur, |st| st.enabled)
                     .unwrap_or_else(|e| e.into_inner());
                 if !g.enabled {
                     break;
@@ -3519,6 +3658,7 @@ unsafe fn run_auto_duck_loop() {
             }
 
             let all_render = sessions();
+            let all_live: Vec<(u32, f32, bool)> = all_render.iter().map(|s| (s.pid, s.volume, s.active)).collect();
             // Não atenua os próprios apps de chamada/captura (ex.: Discord/Teams/Zoom).
             let candidates: Vec<(u32, f32, bool)> = all_render
                 .iter()
@@ -3531,7 +3671,10 @@ unsafe fn run_auto_duck_loop() {
                 if !rt.enabled {
                     break;
                 }
-                rt.engine.step(trigger, target_pct as f32 / 100.0, dt_ms, &candidates)
+                // Se um app já atenuado começou a usar o microfone, restaura-o imediatamente antes do passo normal.
+                let mut out = rt.engine.restore_pids(&cap_pids, &all_live);
+                out.extend(rt.engine.step(trigger, target_pct as f32 / 100.0, dt_ms, &candidates));
+                out
             };
             for (pid, vol) in updates {
                 for s in all_render.iter().filter(|s| s.pid == pid) {
@@ -3544,7 +3687,7 @@ unsafe fn run_auto_duck_loop() {
         let has_tracked = { lock.lock().unwrap_or_else(|e| e.into_inner()).engine.active_count() > 0 };
         if has_tracked {
             let all = sessions();
-            let live: Vec<(u32, f32)> = all.iter().map(|s| (s.pid, s.volume)).collect();
+            let live: Vec<(u32, f32, bool)> = all.iter().map(|s| (s.pid, s.volume, s.active)).collect();
             let restores = {
                 let mut rt = lock.lock().unwrap_or_else(|e| e.into_inner());
                 rt.engine.restore_all(&live)
@@ -3719,11 +3862,32 @@ mod tests {
         assert!((v202 - 0.75).abs() < 1e-4, "ajuste manual 202 não deve ser esmagado: {v202}");
 
         // Restauração imediata (ex.: desligar toggle ou shutdown): 101 volta para 0.80 e 202 nunca baixa de 0.75.
-        let restores = eng.restore_all(&[(101, v101), (202, v202)]);
+        // Mesmo com sessão inativa extra em 1.0 no PID 101, a agregação prefere a sessão ativa e não sobe para 100%.
+        let restores = eng.restore_all(&[(101, 1.0, false), (101, v101, true), (202, v202, true)]);
         assert_eq!(eng.active_count(), 0);
         let map: HashMap<u32, f32> = restores.into_iter().collect();
         assert!((map[&101] - 0.80).abs() < 1e-4, "restaurado 101={}", map[&101]);
         assert!((map[&202] - 0.75).abs() < 1e-4, "restaurado 202={}", map[&202]);
+
+        // App já atenuado que inicia captura de microfone (ex.: entra em chamada) deve ser restaurado imediatamente.
+        let mut v404 = 0.80f32;
+        for _ in 0..4 {
+            for (_, v) in eng.step(true, 0.30, 100.0, &[(404, v404, true)]) {
+                v404 = v;
+            }
+        }
+        assert!((v404 - 0.24).abs() < 0.01);
+        let mut cap = HashSet::new();
+        cap.insert(404);
+        let restored_cap = eng.restore_pids(&cap, &[(404, v404, true)]);
+        assert_eq!(restored_cap.len(), 1);
+        assert!((restored_cap[0].1 - 0.80).abs() < 1e-4);
+        assert_eq!(eng.active_count(), 0);
+
+        // Sanitização de NaN/Inf em samples de playback.
+        assert_eq!(clamp_finite_sample(f32::NAN, 0.96), 0.0);
+        assert_eq!(clamp_finite_sample(f32::INFINITY, 0.96), 0.0);
+        assert!((clamp_finite_sample(1.5, 0.96) - 0.96).abs() < 1e-6);
 
         // Teste de restauração suave após fim do gatilho (hold 1200 ms + ramp 550 ms).
         let mut v303 = 0.70f32;
