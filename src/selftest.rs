@@ -236,3 +236,30 @@ pub fn tweak_log() -> Vec<String> {
     let _ = std::process::Command::new("reg").args(["delete", "HKCU\\Software\\PrismaTesteReversao", "/f"]).output();
     lines
 }
+
+/// Autoteste rápido e só de leitura (< 50 ms) usado pelo botão "Autoteste" em Reportar bug.
+pub fn quick_health_check() -> crate::report::HealthCheck {
+    crate::report::quick_health_check()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_health_check_runs_fast_and_reports_all_five_checks() {
+        let res = quick_health_check();
+        assert_eq!(res.total, 5);
+        assert!(res.passed <= res.total);
+        assert_eq!(res.items.len(), 5);
+        let names: Vec<&str> = res.items.iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(names, vec!["config", "disk", "i18n", "dxgi", "crash"]);
+        // Paridade de tabelas embutidas (en.tsv vs es.tsv) deve passar sempre.
+        assert!(res.items[2].1, "i18n parity failed: {}", res.items[2].2);
+        let line = res.summary_line();
+        assert!(line.contains("i18n="));
+        assert!(line.contains("config="));
+        // Deve terminar bem abaixo de 500 ms (orçamento de UX: < 50 ms em máquina ociosa).
+        assert!(res.elapsed_ms < 500, "autoteste lento demais: {} ms", res.elapsed_ms);
+    }
+}
