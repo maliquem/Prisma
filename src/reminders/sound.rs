@@ -1,7 +1,9 @@
 //! Som de alerta dos lembretes via WASAPI compartilhado na saída padrão do Windows.
 //! Segue o mesmo padrão de envelope suave e limpeza de `src/sys/pad_sound.rs`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::core::*;
@@ -11,6 +13,9 @@ use windows::Win32::System::Com::*;
 use super::SoundKind;
 
 static GEN: AtomicU64 = AtomicU64::new(1);
+static CACHE_48K: [OnceLock<Arc<[f32]>>; 5] = [const { OnceLock::new() }; 5];
+static CACHE_44K: [OnceLock<Arc<[f32]>>; 5] = [const { OnceLock::new() }; 5];
+static CACHE_OTHER: OnceLock<Mutex<HashMap<(u8, u32), Arc<[f32]>>>> = OnceLock::new();
 
 fn notes(kind: SoundKind) -> &'static [(f32, u32)] {
     match kind {
@@ -30,13 +35,12 @@ fn notes(kind: SoundKind) -> &'static [(f32, u32)] {
     }
 }
 
-/// Gera amostras mono em `[-1, 1]` na taxa `rate`, com rampa de 5 ms nas pontas para não estalar.
-pub fn samples(kind: SoundKind, volume: u8, rate: u32) -> Vec<f32> {
-    if kind == SoundKind::None || volume == 0 || rate == 0 {
-        return Vec::new();
+fn synthesize_unit(kind: SoundKind, rate: u32) -> Arc<[f32]> {
+    if kind == SoundKind::None || rate == 0 {
+        return Arc::from([]);
     }
-    let gain = 0.45 * (volume.min(100) as f32 / 100.0);
-    let mut out = Vec::new();
+    let total_samples: usize = notes(kind).iter().map(|&(_, ms)| (rate as u64 * ms as u64 / 1000) as usize).sum();
+    let mut out = Vec::with_capacity(total_samples);
     for &(hz, ms) in notes(kind) {
         let n = (rate as u64 * ms as u64 / 1000) as usize;
         if n == 0 {
@@ -52,10 +56,50 @@ pub fn samples(kind: SoundKind, volume: u8, rate: u32) -> Vec<f32> {
             } else {
                 0.0
             };
-            out.push(gain * env * v);
+            out.push(0.45 * env * v);
         }
     }
-    out
+    Arc::from(out)
+}
+
+/// Retorna o buffer PCM pré-sintetizado em ganho unitário (volume 100%, pico 0.45) sem realocar.
+fn cached_unit_samples(kind: SoundKind, rate: u32) -> Arc<[f32]> {
+    if kind == SoundKind::None || rate == 0 {
+        return Arc::from([]);
+    }
+    let idx = kind as usize;
+    match rate {
+        48_000 => CACHE_48K[idx].get_or_init(|| synthesize_unit(kind, 48_000)).clone(),
+        44_100 => CACHE_44K[idx].get_or_init(|| synthesize_unit(kind, 44_100)).clone(),
+        _ => {
+            let map = CACHE_OTHER.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = g.get(&(kind as u8, rate)) {
+                return buf.clone();
+            }
+            let buf = synthesize_unit(kind, rate);
+            if g.len() >= 16 {
+                g.clear();
+            }
+            g.insert((kind as u8, rate), buf.clone());
+            buf
+        }
+    }
+}
+
+/// Gera amostras mono em `[-1, 1]` na taxa `rate`, com rampa de 5 ms nas pontas para não estalar.
+#[cfg(test)]
+pub fn samples(kind: SoundKind, volume: u8, rate: u32) -> Vec<f32> {
+    if kind == SoundKind::None || volume == 0 || rate == 0 {
+        return Vec::new();
+    }
+    let scale = volume.min(100) as f32 / 100.0;
+    let unit = cached_unit_samples(kind, rate);
+    if volume >= 100 {
+        unit.to_vec()
+    } else {
+        unit.iter().map(|&v| v * scale).collect()
+    }
 }
 
 pub fn play(kind: SoundKind, volume: u8) {
@@ -88,10 +132,11 @@ unsafe fn play_default(kind: SoundKind, volume: u8, my_gen: u64) -> Result<()> {
     }
     let render: IAudioRenderClient = client.GetService()?;
     let size = client.GetBufferSize()?;
-    let wave = samples(kind, volume, rate);
+    let wave = cached_unit_samples(kind, rate);
     if wave.is_empty() {
         return Ok(());
     }
+    let scale = volume.min(100) as f32 / 100.0;
     let mut at = 0usize;
     client.Start()?;
     while at < wave.len() {
@@ -105,12 +150,12 @@ unsafe fn play_default(kind: SoundKind, volume: u8, my_gen: u64) -> Result<()> {
             if bits == 32 {
                 let out = std::slice::from_raw_parts_mut(raw as *mut f32, n * channels);
                 for (frame, v) in out.chunks_exact_mut(channels).zip(&wave[at..at + n]) {
-                    frame.fill(*v);
+                    frame.fill(*v * scale);
                 }
             } else {
                 let out = std::slice::from_raw_parts_mut(raw as *mut i16, n * channels);
                 for (frame, v) in out.chunks_exact_mut(channels).zip(&wave[at..at + n]) {
-                    frame.fill((v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+                    frame.fill(((*v * scale).clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
                 }
             }
             render.ReleaseBuffer(n as u32, 0)?;
@@ -142,5 +187,8 @@ mod tests {
         }
         let half = samples(SoundKind::PrismaTone, 50, 48_000);
         assert!(half.iter().all(|v| v.abs() <= 0.226));
+        let a = cached_unit_samples(SoundKind::PrismaTone, 48_000);
+        let b = cached_unit_samples(SoundKind::PrismaTone, 48_000);
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }
