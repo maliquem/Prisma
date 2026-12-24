@@ -7,11 +7,18 @@
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::remap::Trig;
 
 pub const PORT: u16 = 6969;
+/// Limite rígido de payload UDP aceito localmente.
+const MAX_PACKET: usize = 8192;
+/// Máximo de instruções processadas por datagrama e nós por JSON.
+const MAX_INSTRUCTIONS: usize = 32;
+const MAX_PARAMS: usize = 16;
+const MAX_JSON_NODES: usize = 512;
+const MAX_TTL_MS: u64 = 300_000;
 
 /// O que os mods pediram: a cor da luz e os gatilhos (L2, R2). `None` é o do perfil.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -20,25 +27,46 @@ pub struct Over {
     pub trig: [Option<Trig>; 2],
 }
 
-static OVER: Mutex<Over> = Mutex::new(Over { light: None, trig: [None, None] });
+#[derive(Default)]
+struct State {
+    over: Over,
+    expires: Option<Instant>,
+}
+
+impl State {
+    fn current(&mut self, now: Instant) -> Over {
+        if self.expires.is_some_and(|exp| now >= exp) {
+            self.over = Over::default();
+            self.expires = None;
+        }
+        self.over
+    }
+
+    fn clear(&mut self) {
+        self.over = Over::default();
+        self.expires = None;
+    }
+}
+
+static OVER: Mutex<State> = Mutex::new(State { over: Over { light: None, trig: [None, None] }, expires: None });
 static ON: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Luz pedida por um mod, se houver.
 pub fn light() -> Option<[u8; 3]> {
-    if ON.load(Ordering::Relaxed) { OVER.lock().unwrap().light } else { None }
+    if ON.load(Ordering::Relaxed) { OVER.lock().unwrap_or_else(|e| e.into_inner()).current(Instant::now()).light } else { None }
 }
 
 /// Gatilhos pedidos por um mod (cada um `None` quando o mod não mexeu nele).
 pub fn triggers() -> [Option<Trig>; 2] {
-    if ON.load(Ordering::Relaxed) { OVER.lock().unwrap().trig } else { [None; 2] }
+    if ON.load(Ordering::Relaxed) { OVER.lock().unwrap_or_else(|e| e.into_inner()).current(Instant::now()).trig } else { [None; 2] }
 }
 
 /// Liga ou desliga a escuta. Desligar solta o que os mods tinham pedido.
 pub fn set_enabled(on: bool) {
     ON.store(on, Ordering::Relaxed);
     if !on {
-        *OVER.lock().unwrap() = Over::default();
+        OVER.lock().unwrap_or_else(|e| e.into_inner()).clear();
         return;
     }
     if !RUNNING.swap(true, Ordering::AcqRel) && std::thread::Builder::new().name("mods do DSX".into()).spawn(serve).is_err() {
@@ -53,17 +81,23 @@ fn serve() {
         return;
     };
     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; MAX_PACKET];
     while ON.load(Ordering::Relaxed) {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        if n == 0 || n > MAX_PACKET || !from.ip().is_loopback() {
+            continue;
+        }
         let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
         let Some(v) = Json::parse(text) else { continue };
         {
-            let mut o = OVER.lock().unwrap();
-            apply(&mut o, &v);
+            let mut st = OVER.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            st.current(now);
+            apply_state(&mut st, &v, now);
         }
         let _ = sock.send_to(reply().as_bytes(), from);
     }
+    OVER.lock().unwrap_or_else(|e| e.into_inner()).clear();
     RUNNING.store(false, Ordering::Release);
 }
 
@@ -83,14 +117,35 @@ fn now_text() -> String {
     format!("{s}")
 }
 
+/// Aplica as instruções e eventual expiração (`ttlMs`/`expireMs`) de uma mensagem.
+fn apply_state(st: &mut State, v: &Json, now: Instant) {
+    apply(&mut st.over, v);
+    if st.over == Over::default() {
+        st.expires = None;
+    } else if let Some(ttl_ms) = v.get("ttlMs").or_else(|| v.get("expireMs")).and_then(Json::num) {
+        if ttl_ms.is_finite() && ttl_ms > 0.0 {
+            let ms = (ttl_ms.round() as u64).clamp(100, MAX_TTL_MS);
+            st.expires = Some(now + Duration::from_millis(ms));
+        } else {
+            st.expires = None;
+        }
+    } else {
+        st.expires = None;
+    }
+}
+
 /// Aplica as instruções de uma mensagem.
 fn apply(o: &mut Over, v: &Json) {
     let Some(list) = v.get("instructions").and_then(Json::array) else { return };
-    for ins in list {
+    for ins in list.iter().take(MAX_INSTRUCTIONS) {
         let Some(kind) = ins.get("type").and_then(|t| t.code(INSTRUCTIONS)) else { continue };
         // O modo do gatilho (terceiro número) também pode vir pelo nome.
-        let p: Vec<f64> = ins.get("parameters").and_then(Json::array).map(|a| a.iter().map(|x| x.code(MODES).unwrap_or(0.0)).collect()).unwrap_or_default();
-        let at = |i: usize| p.get(i).copied().unwrap_or(0.0);
+        let p: Vec<f64> = ins
+            .get("parameters")
+            .and_then(Json::array)
+            .map(|a| a.iter().take(MAX_PARAMS).map(|x| x.code(MODES).unwrap_or(0.0)).collect())
+            .unwrap_or_default();
+        let at = |i: usize| p.get(i).copied().filter(|n| n.is_finite()).unwrap_or(0.0);
         match kind as i64 {
             // TriggerUpdate: controle, gatilho (1 esquerdo, 2 direito), modo e os números do modo.
             1 => {
@@ -102,7 +157,7 @@ fn apply(o: &mut Over, v: &Json) {
                 o.trig[side] = trigger(at(2) as i64, &p[3.min(p.len())..]);
             }
             // RGBUpdate: controle, vermelho, verde, azul.
-            2 => o.light = Some([at(1), at(2), at(3)].map(|c| c.clamp(0.0, 255.0) as u8)),
+            2 => o.light = Some([at(1), at(2), at(3)].map(|c| clamped_u8(c, 0, 255))),
             // ResetToUserSettings: volta ao perfil.
             7 => *o = Over::default(),
             _ => {}
@@ -114,13 +169,26 @@ fn apply(o: &mut Over, v: &Json) {
 const INSTRUCTIONS: &[&str] = &["GetDSXStatus", "TriggerUpdate", "RGBUpdate", "PlayerLED", "TriggerThreshold", "MicLED", "PlayerLEDNewRevision", "ResetToUserSettings"];
 const MODES: &[&str] = &["Normal", "GameCube", "VerySoft", "Soft", "Hard", "VeryHard", "Hardest", "Rigid", "VibrateTrigger", "Choppy", "Medium", "VibrateTriggerPulse", "CustomTriggerValue", "Resistance", "Bow", "Galloping", "SemiAutomaticGun", "AutomaticGun", "Machine", "VIBRATE_TRIGGER_10Hz", "OFF", "FEEDBACK", "WEAPON", "VIBRATION"];
 
+fn clamped_u8(v: f64, lo: u8, hi: u8) -> u8 {
+    if !v.is_finite() {
+        return lo;
+    }
+    v.round().clamp(lo as f64, hi as f64) as u8
+}
+
 /// Um número de 0 a 255 do mod numa das dez zonas do curso (0 a 9).
 fn zone(v: f64) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
     (v.clamp(0.0, 255.0) / 255.0 * 9.0).round() as u8
 }
 
 /// Um número de 0 a 255 do mod numa força de 1 a 8.
 fn power(v: f64) -> u8 {
+    if !v.is_finite() {
+        return 1;
+    }
     ((v.clamp(0.0, 255.0) / 255.0 * 7.0).round() as u8 + 1).min(8)
 }
 
@@ -129,7 +197,10 @@ fn power(v: f64) -> u8 {
 /// shortcut: modos sem par exato (Bow, Galloping, Machine, CustomTriggerValue) ficam no mais
 /// próximo; trocar por blocos próprios se alguém pedir o efeito igual.
 fn trigger(mode: i64, p: &[f64]) -> Option<Trig> {
-    let at = |i: usize| p.get(i).copied().unwrap_or(0.0);
+    let at = |i: usize| p.get(i).copied().filter(|n| n.is_finite()).unwrap_or(0.0);
+    let st = |i: usize| clamped_u8(at(i), 0, 9);
+    let pw = |i: usize| clamped_u8(at(i), 1, 8);
+    let hz = |i: usize| clamped_u8(at(i), 1, 40);
     Some(match mode {
         0 => Trig::Off,
         // GameCube: resiste no fim do curso, como o gatilho de dois estágios.
@@ -142,7 +213,7 @@ fn trigger(mode: i64, p: &[f64]) -> Option<Trig> {
         6 => Trig::Rigid { start: 0, power: 7 },
         7 => Trig::Rigid { start: 0, power: 8 },
         // VibrateTrigger: a frequência vem no primeiro número.
-        8 => Trig::Buzz { start: 0, power: 6, hz: (at(0) as u8).clamp(1, 40) },
+        8 => Trig::Buzz { start: 0, power: 6, hz: hz(0) },
         9 => Trig::Buzz { start: 0, power: 3, hz: 10 },
         // VibrateTriggerPulse.
         11 => Trig::Buzz { start: 0, power: 8, hz: 20 },
@@ -150,25 +221,25 @@ fn trigger(mode: i64, p: &[f64]) -> Option<Trig> {
         // do ponto e da força dos seguintes.
         12 => Trig::Rigid { start: zone(at(1)), power: power(at(2)) },
         // Resistance: começo (0 a 9) e força (0 a 8).
-        13 => Trig::Rigid { start: (at(0) as u8).min(9), power: (at(1) as u8).clamp(1, 8) },
+        13 => Trig::Rigid { start: st(0), power: pw(1) },
         // Bow: começo, fim, força e força de volta.
-        14 => Trig::Click { start: (at(0) as u8).min(9), power: (at(2) as u8).clamp(1, 8) },
+        14 => Trig::Click { start: st(0), power: pw(2) },
         // Galloping: começo, fim, os dois pés e a frequência.
-        15 => Trig::Buzz { start: (at(0) as u8).min(9), power: 4, hz: (at(4) as u8).clamp(1, 40) },
+        15 => Trig::Buzz { start: st(0), power: 4, hz: hz(4) },
         // SemiAutomaticGun: começo, fim e força.
-        16 => Trig::Click { start: (at(0) as u8).min(9), power: (at(2) as u8).clamp(1, 8) },
+        16 => Trig::Click { start: st(0), power: pw(2) },
         // AutomaticGun: começo, força e frequência.
-        17 => Trig::Buzz { start: (at(0) as u8).min(9), power: (at(1) as u8).clamp(1, 8), hz: (at(2) as u8).clamp(1, 40) },
+        17 => Trig::Buzz { start: st(0), power: pw(1), hz: hz(2) },
         // Machine: começo, fim, as duas forças, a frequência e o período.
-        18 => Trig::Buzz { start: (at(0) as u8).min(9), power: (at(2) as u8).max(at(3) as u8).clamp(1, 8), hz: (at(4) as u8).clamp(1, 40) },
+        18 => Trig::Buzz { start: st(0), power: pw(2).max(pw(3)), hz: hz(4) },
         19 => Trig::Buzz { start: 0, power: 6, hz: 10 },
         20 => Trig::Off,
         // FEEDBACK: começo e força.
-        21 => Trig::Rigid { start: (at(0) as u8).min(9), power: (at(1) as u8).clamp(1, 8) },
+        21 => Trig::Rigid { start: st(0), power: pw(1) },
         // WEAPON: começo, fim e força.
-        22 => Trig::Click { start: (at(0) as u8).min(9), power: (at(2) as u8).clamp(1, 8) },
+        22 => Trig::Click { start: st(0), power: pw(2) },
         // VIBRATION: começo, força e frequência.
-        23 => Trig::Buzz { start: (at(0) as u8).min(9), power: (at(1) as u8).clamp(1, 8), hz: (at(2) as u8).clamp(1, 40) },
+        23 => Trig::Buzz { start: st(0), power: pw(1), hz: hz(2) },
         _ => return None,
     })
 }
@@ -187,9 +258,13 @@ enum Json {
 
 impl Json {
     fn parse(s: &str) -> Option<Json> {
+        if s.len() > MAX_PACKET {
+            return None;
+        }
         let s = s.trim_start_matches('\u{feff}');
         let mut it = s.char_indices().peekable();
-        let v = Self::value(s, &mut it, 0)?;
+        let mut nodes = 0usize;
+        let v = Self::value(s, &mut it, 0, &mut nodes)?;
         Self::ws(&mut it);
         it.peek().is_none().then_some(v)
     }
@@ -205,9 +280,9 @@ impl Json {
     }
     fn num(&self) -> Option<f64> {
         match self {
-            Json::Num(n) => Some(*n),
+            Json::Num(n) if n.is_finite() => Some(*n),
             Json::Bool(b) => Some(*b as u8 as f64),
-            Json::Str(s) => s.trim().parse().ok(),
+            Json::Str(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
             _ => None,
         }
     }
@@ -223,10 +298,11 @@ impl Json {
             it.next();
         }
     }
-    fn value(s: &str, it: &mut std::iter::Peekable<std::str::CharIndices>, depth: u8) -> Option<Json> {
-        if depth > 16 {
+    fn value(s: &str, it: &mut std::iter::Peekable<std::str::CharIndices>, depth: u8, nodes: &mut usize) -> Option<Json> {
+        if depth > 16 || *nodes >= MAX_JSON_NODES {
             return None;
         }
+        *nodes += 1;
         Self::ws(it);
         let &(start, c) = it.peek()?;
         Some(match c {
@@ -239,10 +315,10 @@ impl Json {
                         it.next();
                         break;
                     }
-                    let Json::Str(k) = Self::value(s, it, depth + 1)? else { return None };
+                    let Json::Str(k) = Self::value(s, it, depth + 1, nodes)? else { return None };
                     Self::ws(it);
                     (it.next()?.1 == ':').then_some(())?;
-                    m.push((k, Self::value(s, it, depth + 1)?));
+                    m.push((k, Self::value(s, it, depth + 1, nodes)?));
                     Self::ws(it);
                     match it.next()?.1 {
                         ',' => {}
@@ -261,7 +337,7 @@ impl Json {
                         it.next();
                         break;
                     }
-                    a.push(Self::value(s, it, depth + 1)?);
+                    a.push(Self::value(s, it, depth + 1, nodes)?);
                     Self::ws(it);
                     match it.next()?.1 {
                         ',' => {}
@@ -359,5 +435,32 @@ mod tests {
         assert_eq!(Json::parse(" {\"a\": [true, null, -1.5e2, \"x\\\"\\u0041\"]} ").unwrap().get("A").unwrap().array().unwrap().len(), 4);
         // BOM no começo: os índices têm de ser do texto sem ele.
         assert!(matches!(Json::parse("\u{feff}{\"ab\": \"cd\"}").unwrap().get("ab"), Some(Json::Str(v)) if v == "cd"));
+    }
+
+    #[test]
+    fn dsx_hardening_bounds_and_ttl_expiry() {
+        // Payload acima do limite ou com nós demais é rejeitado.
+        assert!(Json::parse(&" ".repeat(MAX_PACKET + 1)).is_none());
+        let many = format!("[{}]", vec!["1"; MAX_JSON_NODES + 5].join(","));
+        assert!(Json::parse(&many).is_none());
+
+        // Strings não finitas ("NaN", "Infinity") e limites fora da faixa são contidos com segurança.
+        let mut st = State::default();
+        let t0 = Instant::now();
+        let msg = r#"{"ttlMs":500,"instructions":[{"type":2,"parameters":[0,-50,"NaN","Infinity"]},{"type":1,"parameters":[0,1,17,-4,99,250]}]}"#;
+        apply_state(&mut st, &Json::parse(msg).unwrap(), t0);
+        assert_eq!(st.current(t0).light, Some([0, 0, 0]));
+        assert_eq!(st.current(t0).trig[0], Some(Trig::Buzz { start: 0, power: 8, hz: 40 }));
+
+        // Expiração automática após `ttlMs`.
+        assert_eq!(st.current(t0 + Duration::from_millis(600)), Over::default());
+        assert!(st.expires.is_none());
+
+        // `ttlMs <= 0` limpa qualquer expiração pendente em vez de preservá-la.
+        apply_state(&mut st, &Json::parse(r#"{"ttlMs":500,"instructions":[{"type":2,"parameters":[0,1,2,3]}]}"#).unwrap(), t0);
+        assert!(st.expires.is_some());
+        apply_state(&mut st, &Json::parse(r#"{"ttlMs":0,"instructions":[{"type":2,"parameters":[0,4,5,6]}]}"#).unwrap(), t0);
+        assert!(st.expires.is_none());
+        assert_eq!(st.current(t0 + Duration::from_secs(5)).light, Some([4, 5, 6]));
     }
 }

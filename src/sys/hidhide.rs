@@ -243,11 +243,14 @@ fn ledger_path() -> std::path::PathBuf {
     crate::config::data_dir().join("hidhide.txt")
 }
 
-/// A aba desenha a cada quadro: o arquivo e o driver são lidos no máximo uma vez por segundo.
+/// Tempo de cache das consultas de driver/registro na aba Ajustes.
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A aba desenha a cada quadro: o arquivo e o driver são lidos no máximo a cada 3 segundos.
 pub(crate) fn cached<T: Clone>(slot: &Mutex<Option<(std::time::Instant, T)>>, f: impl FnOnce() -> T) -> T {
     let mut c = slot.lock().unwrap_or_else(|e| e.into_inner());
     match &*c {
-        Some((t, v)) if t.elapsed() < std::time::Duration::from_secs(1) => v.clone(),
+        Some((t, v)) if t.elapsed() < CACHE_TTL => v.clone(),
         _ => {
             let v = f();
             *c = Some((std::time::Instant::now(), v.clone()));
@@ -257,6 +260,13 @@ pub(crate) fn cached<T: Clone>(slot: &Mutex<Option<(std::time::Instant, T)>>, f:
 }
 
 static LEDGER: Mutex<Option<(std::time::Instant, Ledger)>> = Mutex::new(None);
+static INSTALLED: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+
+/// Invalida os caches locais do HidHide (chamado após mutações em segundo plano ou `nefarius::forget`).
+pub(crate) fn invalidate_cache() {
+    *LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// None quando o arquivo existe e não abriu: gravar por cima dele perderia o que o Prisma escondeu.
 fn read_ledger() -> Option<Ledger> {
@@ -289,8 +299,7 @@ fn save(l: &Ledger) {
 
 /// O HidHide está instalado (o dispositivo de controle existe, mesmo pedindo administrador).
 pub fn installed() -> bool {
-    static C: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
-    cached(&C, || matches!(Device::open(), Ok(_) | Err(true)))
+    cached(&INSTALLED, || matches!(Device::open(), Ok(_) | Err(true)))
 }
 
 /// Caminho do Prisma no formato que o HidHide guarda (`\Device\HarddiskVolumeN\...`).
@@ -472,6 +481,7 @@ pub fn background(f: impl FnOnce() -> Option<&'static str> + Send + 'static) {
     }
     std::thread::spawn(move || {
         let m = f();
+        invalidate_cache();
         *MESSAGE.lock().unwrap_or_else(|e| e.into_inner()) = m;
         BUSY.store(false, Ordering::Release);
     });

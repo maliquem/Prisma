@@ -26,6 +26,14 @@ pub struct Product {
     pub version: String,
 }
 
+type VerSlot = Mutex<Option<(std::time::Instant, Option<String>)>>;
+type BoolSlot = Mutex<Option<(std::time::Instant, bool)>>;
+
+static HH_VER: VerSlot = Mutex::new(None);
+static VB_VER: VerSlot = Mutex::new(None);
+static VB_INST: BoolSlot = Mutex::new(None);
+static FILTER_MISS: BoolSlot = Mutex::new(None);
+
 impl Kit {
     fn releases(&self) -> String {
         format!("https://api.github.com/repos/{}/releases/latest", self.repo)
@@ -42,21 +50,20 @@ impl Kit {
         })
     }
 
-    /// A versão instalada (vazia se o instalador não disse), lida no máximo uma vez por segundo.
+    /// A versão instalada (vazia se o instalador não disse), lida no máximo a cada 3 segundos.
     pub fn version(&self) -> Option<String> {
-        type Slot = Mutex<Option<(std::time::Instant, Option<String>)>>;
-        static HH: Slot = Mutex::new(None);
-        static VB: Slot = Mutex::new(None);
-        let slot = if self.name == HIDHIDE.name { &HH } else { &VB };
+        let slot = if self.name == HIDHIDE.name { &HH_VER } else { &VB_VER };
         crate::sys::hidhide::cached(slot, || self.product().map(|p| p.version))
     }
 
-    /// Instalado: o registro do instalador ou, sem ele, o próprio driver.
+    /// Instalado: o registro do instalador ou, sem ele, o próprio driver (com cache de 3 s).
     pub fn installed(&self) -> bool {
         if self.name == HIDHIDE.name {
             return crate::sys::hidhide::installed();
         }
-        self.version().is_some() || crate::sys::reg::exists(crate::sys::reg::Hive::Machine, r"SYSTEM\CurrentControlSet\Services\ViGEmBus")
+        crate::sys::hidhide::cached(&VB_INST, || {
+            self.version().is_some() || crate::sys::reg::exists(crate::sys::reg::Hive::Machine, r"SYSTEM\CurrentControlSet\Services\ViGEmBus")
+        })
     }
 
     /// A versão mais nova no GitHub e o instalador dela. Leva tempo: fora da janela.
@@ -168,8 +175,7 @@ pub fn has_filter(multi_sz: &[u16]) -> bool {
 
 /// O HidHide está instalado, mas o filtro não está na classe dos controles (lido sem administrador).
 pub fn filter_missing() -> bool {
-    static C: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
-    crate::sys::hidhide::cached(&C, read_filter_missing)
+    crate::sys::hidhide::cached(&FILTER_MISS, read_filter_missing)
 }
 
 fn read_filter_missing() -> bool {
@@ -203,9 +209,14 @@ pub fn latest(k: &'static Kit) -> Option<Option<String>> {
     None
 }
 
-/// Esquece a versão vista (depois de instalar ou remover, para olhar de novo).
+/// Esquece as versões e o estado dos drivers em cache (depois de instalar ou remover, para olhar de novo).
 pub fn forget() {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *HH_VER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *VB_VER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *VB_INST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *FILTER_MISS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::sys::hidhide::invalidate_cache();
 }
 
 #[cfg(test)]
