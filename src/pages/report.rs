@@ -1,13 +1,150 @@
 //! Reportar bug: a pessoa preenche aqui e o navegador abre a página do GitHub já escrita.
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use windows::core::Interface;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
 use super::*;
-use crate::report::{Direct, Photo, View, CLIENT_ID, LEVELS, TEXT_MAX};
+use crate::report::{Direct, Photo, Ready, View, CLIENT_ID, LEVELS, TEXT_MAX};
+
+static ZIP_DIALOG_BUSY: AtomicBool = AtomicBool::new(false);
+static ZIP_TOAST: Mutex<Option<String>> = Mutex::new(None);
 
 const MEANING: [&str; 3] = [
     "Incomoda, mas dá para usar.",
     "Atrapalha o uso, mas tem como contornar.",
     "Trava, fecha, perde dados ou impede o uso.",
 ];
+
+struct CachedThumb {
+    key: (usize, u64, u64, u32, u32),
+    bmp: ID2D1Bitmap,
+}
+
+struct CachedPreview {
+    ready_rev: u64,
+    cols: usize,
+    rows: Vec<(String, Color, Weight)>,
+}
+
+thread_local! {
+    /// Cache de `ID2D1Bitmap` da miniatura indexado por `(rt_ptr, photo.id, photo.rev, tw, th)`.
+    static THUMB_CACHE: RefCell<Option<CachedThumb>> = const { RefCell::new(None) };
+    /// Arrasto ativo para desenhar tarja de censura sobre a foto: `(photo.id, (start_x, start_y))`.
+    static REDACT_DRAG: RefCell<Option<(u64, (f32, f32))>> = const { RefCell::new(None) };
+    /// Cache das linhas já quebradas da prévia indexado por `(ready.rev, cols)`.
+    static PREVIEW_CACHE: RefCell<Option<CachedPreview>> = const { RefCell::new(None) };
+}
+
+fn clear_photo_caches() {
+    THUMB_CACHE.with(|c| *c.borrow_mut() = None);
+    REDACT_DRAG.with(|d| *d.borrow_mut() = None);
+}
+
+fn draw_cached_thumb(ui: &Ui, p: &Photo, dst: Rect) {
+    let (tw, th, px) = &p.thumb;
+    if *tw == 0 || *th == 0 || dst.w <= 0.0 || dst.h <= 0.0 {
+        return;
+    }
+    let key = (ui.c.rt.as_raw() as usize, p.id, p.rev, *tw, *th);
+    THUMB_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        let hit = slot.as_ref().is_some_and(|c| c.key == key);
+        if !hit {
+            *slot = ui.c.bitmap(*tw, *th, px).map(|bmp| CachedThumb { key, bmp });
+        }
+        if let Some(c) = slot.as_ref() {
+            ui.c.draw_bitmap(&c.bmp, dst);
+        }
+    });
+}
+
+/// Converte um retângulo arrastado em DIPs sobre a miniatura para `[x, y, w, h]` na imagem original.
+/// Ignora cliques acidentais menores que 4 px em qualquer eixo.
+fn dip_rect_to_img(start: (f32, f32), end: (f32, f32), draw_r: Rect, img_w: u32, img_h: u32) -> Option<[u32; 4]> {
+    if draw_r.w <= 0.0 || draw_r.h <= 0.0 || img_w == 0 || img_h == 0 {
+        return None;
+    }
+    let sx = start.0.clamp(draw_r.x, draw_r.right());
+    let sy = start.1.clamp(draw_r.y, draw_r.bottom());
+    let ex = end.0.clamp(draw_r.x, draw_r.right());
+    let ey = end.1.clamp(draw_r.y, draw_r.bottom());
+    let (lx, rx) = (sx.min(ex), sx.max(ex));
+    let (ty, by) = (sy.min(ey), sy.max(ey));
+    if rx - lx < 4.0 || by - ty < 4.0 {
+        return None;
+    }
+    let x0 = (((lx - draw_r.x) / draw_r.w) * img_w as f32).floor().clamp(0.0, img_w as f32) as u32;
+    let y0 = (((ty - draw_r.y) / draw_r.h) * img_h as f32).floor().clamp(0.0, img_h as f32) as u32;
+    let x1 = (((rx - draw_r.x) / draw_r.w) * img_w as f32).ceil().clamp(0.0, img_w as f32) as u32;
+    let y1 = (((by - draw_r.y) / draw_r.h) * img_h as f32).ceil().clamp(0.0, img_h as f32) as u32;
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+fn save_diagnostic_zip(app: &mut App) {
+    if ZIP_DIALOG_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let list = areas();
+    let idx = app.report.area.min(list.len().saturating_sub(1));
+    let area = crate::i18n::tr(list[idx]).into_owned();
+    let pc = crate::report::machine(&app.snap, app.paint_window.1);
+    let mut names: Vec<String> = crate::sys::remap::profiles().into_iter().skip(2).map(|p| p.name).collect();
+    let c = &app.cfg;
+    names.extend(c.share_names.iter().chain(&c.eq_apps).chain(&c.eq_devs).map(|(_, n)| n.clone()));
+    names.extend(c.snd_keys.iter().flat_map(|k| [k.output.clone(), k.input.clone()]));
+    let log = crate::report::recent_log(&names);
+    let level = app.report.level;
+    let extras = app.report.extras;
+    let draft = app.report.draft.clone();
+    let photo = app.report.photo.as_ref().map(|p| (p.w, p.h, p.bgra.clone()));
+    let hwnd_raw = app.paint_window.0 .0 as isize;
+
+    if std::thread::Builder::new()
+        .name("report-zip-exp".into())
+        .spawn(move || {
+            let picked = unsafe {
+                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let res = crate::capture::save_file(
+                    HWND::default(),
+                    "Pacote de diagnóstico",
+                    windows::core::w!("*.zip"),
+                    windows::core::w!("zip"),
+                    "prisma-diagnostico.zip",
+                );
+                if com {
+                    CoUninitialize();
+                }
+                res
+            };
+            if let Some(path) = picked {
+                let photo_ref = photo.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                let msg = match crate::report::build_diagnostic_zip_parts(&area, level, extras, &draft, &pc, &log, photo_ref)
+                    .and_then(|bytes| crate::config::write_safe(std::path::Path::new(&path), &bytes).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => "Pacote .zip salvo".to_string(),
+                    Err(_) => "Não consegui salvar o pacote .zip".to_string(),
+                };
+                *ZIP_TOAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                if hwnd_raw != 0 {
+                    unsafe {
+                        let _ = InvalidateRect(Some(HWND(hwnd_raw as *mut std::ffi::c_void)), None, false);
+                    }
+                }
+            }
+            ZIP_DIALOG_BUSY.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        ZIP_DIALOG_BUSY.store(false, Ordering::Release);
+    }
+}
 
 /// Nomes das funções, na ordem da barra lateral. Termina em Outra coisa.
 pub fn areas() -> Vec<&'static str> {
@@ -37,65 +174,154 @@ fn badge_raw_w(label: &str) -> f32 {
 }
 
 fn photo_card(ui: &mut Ui, app: &mut App, r: Rect) {
-    if app.report.photo.is_some() {
+    let photo_meta = app.report.photo.as_ref().map(|p| (p.id, p.w, p.h, p.thumb.0, p.thumb.1, p.redaction_count()));
+    if photo_meta.is_some() {
         tinted_card(ui, r, OK);
     } else {
+        clear_photo_caches();
         ui.card(r);
     }
     let x = r.x + 14.0;
     let w = r.w - 28.0;
-    let size_badge = app.report.photo.as_ref().map(|p| {
-        let s = format!("{} × {}", p.w, p.h);
-        let bw = badge_raw_w(&s);
-        (s, bw)
-    });
-    let reserve = size_badge.as_ref().filter(|(_, bw)| *bw <= w * 0.5).map_or(0.0, |(_, bw)| bw + 8.0);
-    ui.c.text_fit(rect(x, r.y + 12.0, (w - reserve).max(60.0), 22.0), "Foto (opcional)", 14.5, TEXT, Align::Left, Weight::Semibold);
     let bw = ((w - 8.0) / 2.0).floor();
     let by = r.bottom() - 50.0;
 
-    if let Some(p) = &app.report.photo {
-        if let Some((size, sbw)) = &size_badge {
-            if *sbw <= w * 0.5 {
-                ui.badge_raw(r.right() - 14.0 - sbw, r.y + 12.0, 21.0, size, OK);
+    if let Some((pid, pw, ph, tw, th, red_count)) = photo_meta {
+        let size_txt = format!("{pw} × {ph}");
+        let size_bw = badge_raw_w(&size_txt);
+        let red_txt = if red_count > 0 { Some(format!("{red_count} tarja(s)")) } else { None };
+        let red_bw = red_txt.as_deref().map_or(0.0, badge_raw_w);
+
+        let mut right_used = 0.0;
+        let show_red = red_txt.is_some() && red_bw <= w * 0.48;
+        if show_red {
+            right_used += red_bw + 6.0;
+        }
+        let show_size = size_bw + right_used <= w * 0.56;
+        if show_size {
+            right_used += size_bw + 6.0;
+        }
+
+        ui.c.text_fit(rect(x, r.y + 12.0, (w - right_used).max(60.0), 22.0), "Foto (opcional)", 14.5, TEXT, Align::Left, Weight::Semibold);
+        let mut bx_r = r.right() - 14.0;
+        if show_size {
+            bx_r -= size_bw;
+            ui.badge_raw(bx_r, r.y + 12.0, 21.0, &size_txt, OK);
+            bx_r -= 6.0;
+        }
+        if show_red {
+            if let Some(rt) = &red_txt {
+                bx_r -= red_bw;
+                ui.badge_raw(bx_r, r.y + 12.0, 21.0, rt, WARN);
             }
         }
+
         let frame = rect(x, r.y + 42.0, w, (by - r.y - 54.0).max(48.0));
         ui.c.round(frame, 10.0, BG);
         ui.c.round_line(frame, 10.0, BORDER, 1.0);
         let show_cap = frame.h >= 96.0;
         let area = rect(frame.x + 8.0, frame.y + 8.0, (frame.w - 16.0).max(16.0), (frame.h - if show_cap { 32.0 } else { 16.0 }).max(16.0));
-        let (tw, th, px) = &p.thumb;
-        if *tw > 0 && *th > 0 {
-            let fit = (area.w / *tw as f32).min(area.h / *th as f32);
-            let (dw, dh) = (*tw as f32 * fit, *th as f32 * fit);
-            if let Some(b) = ui.c.bitmap(*tw, *th, px) {
-                ui.c.draw_bitmap(&b, rect(area.x + (area.w - dw) / 2.0, area.y + (area.h - dh) / 2.0, dw, dh));
+        let mut draw_r = Rect::default();
+        if tw > 0 && th > 0 {
+            let fit = (area.w / tw as f32).min(area.h / th as f32);
+            let (dw, dh) = (tw as f32 * fit, th as f32 * fit);
+            draw_r = rect(area.x + (area.w - dw) / 2.0, area.y + (area.h - dh) / 2.0, dw, dh);
+            if let Some(p) = &app.report.photo {
+                draw_cached_thumb(ui, p, draw_r);
             }
         }
+
+        // Arrasto interativo sobre a miniatura para adicionar tarja de censura.
+        let mut new_redaction: Option<[u32; 4]> = None;
+        if draw_r.w > 0.0 && draw_r.h > 0.0 {
+            if ui.s.covered() {
+                REDACT_DRAG.with(|d| *d.borrow_mut() = None);
+            } else {
+                REDACT_DRAG.with(|d| {
+                    let mut drag = d.borrow_mut();
+                    if drag.as_ref().is_some_and(|(id, _)| *id != pid) {
+                        *drag = None;
+                    }
+                    if drag.is_none() && ui.s.pressed && draw_r.contains(ui.s.mx, ui.s.my) {
+                        *drag = Some((pid, (ui.s.mx, ui.s.my)));
+                        ui.s.needs_redraw = true;
+                    }
+                    if let Some((_, start)) = *drag {
+                        let cx = ui.s.mx.clamp(draw_r.x, draw_r.right());
+                        let cy = ui.s.my.clamp(draw_r.y, draw_r.bottom());
+                        let sel = rect(start.0.min(cx), start.1.min(cy), (cx - start.0).abs(), (cy - start.1).abs());
+                        if ui.s.down && !ui.s.released {
+                            if sel.w >= 2.0 && sel.h >= 2.0 {
+                                ui.c.fill(sel, WARN.alpha(0.28));
+                                ui.c.round_line(sel, 2.0, WARN, 1.5);
+                            }
+                        } else {
+                            new_redaction = dip_rect_to_img(start, (ui.s.mx, ui.s.my), draw_r, pw, ph);
+                            *drag = None;
+                            ui.s.needs_redraw = true;
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(r_img) = new_redaction {
+            if let Some(p) = &mut app.report.photo {
+                if p.add_redaction(r_img) {
+                    ui.s.needs_redraw = true;
+                }
+            }
+        }
+
         if show_cap {
             ui.c.text_fit(
                 rect(frame.x + 8.0, frame.bottom() - 22.0, frame.w - 16.0, 16.0),
-                "Colar no GitHub (Ctrl+V)",
+                "Arraste sobre a foto para censurar dados",
                 11.0,
                 MUTED,
                 Align::Center,
                 Weight::Regular,
             );
         }
-        if ui.button("bug-rm", rect(x, by, w, 36.0), "Tirar a foto", false) {
+
+        let has_red = app.report.photo.as_ref().is_some_and(|p| p.redaction_count() > 0);
+        if has_red {
+            if ui.button("bug-undo-red", rect(x, by, bw, 36.0), "Desfazer tarja", false) {
+                if let Some(p) = &mut app.report.photo {
+                    p.undo_redaction();
+                }
+                ui.s.needs_redraw = true;
+            }
+            if ui.button("bug-rm", rect(x + bw + 8.0, by, w - bw - 8.0, 36.0), "Tirar a foto", false) {
+                app.report.photo = None;
+                clear_photo_caches();
+                ui.s.needs_redraw = true;
+            }
+        } else if ui.button("bug-rm", rect(x, by, w, 36.0), "Tirar a foto", false) {
             app.report.photo = None;
+            clear_photo_caches();
             ui.s.needs_redraw = true;
         }
     } else {
-        let hint_r = rect(x, r.y + 44.0, w, (by - r.y - 56.0).max(40.0));
+        ui.c.text_fit(rect(x, r.y + 12.0, w, 22.0), "Foto (opcional)", 14.5, TEXT, Align::Left, Weight::Semibold);
+        let by_grab = by - 42.0;
+        let hint_r = rect(x, r.y + 42.0, w, (by_grab - r.y - 50.0).max(28.0));
         ui.c.text_wrap(
             hint_r,
-            "Ajuda em bugs visuais. Use o atalho de foto do Prisma, copie e clique em Colar.",
-            13.0,
+            "Ajuda em bugs visuais. Capture a tela agora, cole da área de transferência ou escolha um arquivo.",
+            12.5,
             MUTED,
             Weight::Regular,
         );
+        if ui.button_tone("bug-grab", rect(x, by_grab, w, 34.0), "Capturar tela", ACCENT, true) {
+            match crate::capture::grab(crate::capture::cursor_monitor()) {
+                Ok(frame) => {
+                    app.report.photo = Some(Photo::new(frame.w, frame.h, frame.bgra));
+                    app.toast.info("Tela capturada");
+                }
+                Err(_) => app.toast.info("Não consegui capturar a tela"),
+            }
+            ui.s.needs_redraw = true;
+        }
         if ui.button("bug-pick", rect(x, by, bw, 36.0), "Escolher", false) {
             app.pick_report_photo();
         }
@@ -120,6 +346,12 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
     let col = (w - side_w - 14.0).max(320.0);
     let names: Vec<String> = areas().iter().map(|s| s.to_string()).collect();
 
+    // Restaura rascunho não enviado (report_draft.json) antes de desenhar controles e TextBox.
+    app.report.restore_draft_once(names.len());
+    if app.report.level >= LEVELS.len() {
+        app.report.level = LEVELS.len() - 1;
+    }
+
     // ===================== CARTÃO HERO: FUNÇÃO E GRAVIDADE =====================
     let top_card = rect(x, 86.0, col, 112.0);
     ui.card_hero(top_card);
@@ -136,7 +368,7 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
     };
 
     ui.label(rect(ix, top_card.y + 12.0, area_w, 18.0), "Função com problema", TEXT2);
-    let mut area = app.report.area;
+    let mut area = app.report.area.min(names.len().saturating_sub(1));
     // IMPORTANTE: ui.select precisa rodar ANTES de consultar ui.s.covered() para esconder o campo Win32 na hora.
     if ui.select("bug-area", rect(ix, top_card.y + 34.0, area_w, 36.0), &names, &mut area) {
         app.report.area = area;
@@ -159,6 +391,10 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
     );
 
     // ===================== CARTÃO DE DESCRIÇÃO + CAMPO NATIVO WIN32 =====================
+    // Sincroniza o texto da caixa nativa ANTES do contador para refletir o último caractere na hora.
+    if let Some(t) = &app.report.text {
+        app.report.draft = t.text();
+    }
     let desc_card = rect(x, top_card.bottom() + 12.0, col, (main_bottom - (top_card.bottom() + 12.0)).max(120.0));
     ui.card(desc_card);
     let dx = desc_card.x + 14.0;
@@ -196,7 +432,6 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     let covered = ui.s.covered();
     if let Some(t) = &mut app.report.text {
-        app.report.draft = t.text();
         if covered {
             t.hide();
         } else {
@@ -275,15 +510,19 @@ fn form(ui: &mut Ui, app: &mut App, a: Rect) {
 
     ui.c.text_fit(
         rect(fx, foot.y + 54.0, fw, 20.0),
-        "A página do GitHub é pública. Nome de usuário, nome do PC e caminhos de arquivo não vão junto.",
+        "A página do GitHub é pública. Nome de usuário, PC, caminhos, IPs, e-mails e tokens não vão junto.",
         12.0,
         MUTED,
         Align::Left,
         Weight::Regular,
     );
+
+    // Salva o rascunho em report_draft.json com debounce (>= 1,5 s após parar de digitar).
+    app.report.tick_draft_save();
 }
 
 fn wrap_raw_line(line: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(4);
     let mut c: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
     while c.len() > cols {
@@ -298,6 +537,34 @@ fn wrap_raw_line(line: &str, cols: usize) -> Vec<String> {
     }
     out.push(c.into_iter().collect());
     out
+}
+
+fn build_preview_rows(ready: Option<&Ready>, cols: usize) -> Vec<(String, Color, Weight)> {
+    let Some(d) = ready else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let lines = std::iter::once(d.title.as_str())
+        .chain(std::iter::once(""))
+        .chain(d.full.lines());
+    for (idx, l) in lines.enumerate() {
+        let t = l.trim_start();
+        let (color, weight) = if idx == 0 {
+            (TEXT, Weight::Semibold)
+        } else if t.starts_with("### ") {
+            (ACCENT, Weight::Semibold)
+        } else if t.starts_with('|') {
+            (TEXT, Weight::Regular)
+        } else if t.starts_with("```") || t.starts_with("<details") || t.starts_with("</details") || t.starts_with("<summary") {
+            (MUTED, Weight::Regular)
+        } else {
+            (TEXT2, Weight::Regular)
+        };
+        for s in wrap_raw_line(l, cols) {
+            rows.push((s, color, weight));
+        }
+    }
+    rows
 }
 
 fn preview(ui: &mut Ui, app: &mut App, a: Rect) {
@@ -316,10 +583,12 @@ fn preview(ui: &mut Ui, app: &mut App, a: Rect) {
     let ready = !app.report.draft.trim().is_empty();
     let send_w = (measure("Enviar pelo navegador", 13.5, Weight::Semibold, None).0 + 26.0).clamp(168.0, 206.0);
     let copy_w = (measure("Copiar texto", 13.0, Weight::Regular, None).0 + 24.0).clamp(108.0, 140.0);
+    let zip_w = (measure("Salvar .zip", 13.0, Weight::Regular, None).0 + 24.0).clamp(96.0, 132.0);
     let send_r = rect(bar.right() - 14.0 - send_w, bar.y + 10.0, send_w, 34.0);
     let copy_r = rect(send_r.x - 8.0 - copy_w, bar.y + 10.0, copy_w, 34.0);
+    let zip_r = rect(copy_r.x - 8.0 - zip_w, bar.y + 10.0, zip_w, 34.0);
 
-    let left_limit = copy_r.x - 12.0;
+    let left_limit = zip_r.x - 12.0;
     let mut cx = bar.x + 14.0;
     let lbl = "Sanitização aplicada automaticamente";
     let lw = measure(lbl, 13.0, Weight::Semibold, None).0;
@@ -335,6 +604,9 @@ fn preview(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
 
+    if ui.button("bug-pv-zip", zip_r, "Salvar .zip", false) {
+        save_diagnostic_zip(app);
+    }
     if ui.button("bug-pv-copy", copy_r, "Copiar texto", false) {
         app.copy_report_text();
     }
@@ -344,7 +616,7 @@ fn preview(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.s.needs_redraw = true;
     }
 
-    // Caixa escura legível com o relatório sanitizado
+    // Caixa escura legível com o relatório sanitizado (cacheado por ready_rev + cols)
     let outer = rect(x, bar.bottom() + 12.0, w, (a.h - bar.bottom() - 30.0).max(160.0));
     ui.card(outer);
     let code_box = outer.inset(14.0);
@@ -352,42 +624,27 @@ fn preview(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.c.round_line(code_box, 10.0, BORDER, 1.0);
 
     let scroll_r = rect(code_box.x + 12.0, code_box.y + 10.0, (code_box.w - 30.0).max(120.0), (code_box.h - 20.0).max(60.0));
-    let lines: Vec<String> = app
-        .report
-        .ready
-        .as_ref()
-        .map(|d| std::iter::once(d.title.clone()).chain(std::iter::once(String::new())).chain(d.full.lines().map(str::to_string)).collect())
-        .unwrap_or_default();
-
     const ROW_H: f32 = 20.0;
     let cols = ((scroll_r.w / 7.2) as usize).max(28);
-    let rows: Vec<(String, Color, Weight)> = lines
-        .iter()
-        .enumerate()
-        .flat_map(|(idx, l)| {
-            let t = l.trim_start();
-            let (color, weight) = if idx == 0 {
-                (TEXT, Weight::Semibold)
-            } else if t.starts_with("### ") {
-                (ACCENT, Weight::Semibold)
-            } else if t.starts_with('|') {
-                (TEXT, Weight::Regular)
-            } else if t.starts_with("```") || t.starts_with("<details") || t.starts_with("</details") || t.starts_with("<summary") {
-                (MUTED, Weight::Regular)
-            } else {
-                (TEXT2, Weight::Regular)
-            };
-            wrap_raw_line(l, cols).into_iter().map(move |s| (s, color, weight))
-        })
-        .collect();
+    let ready_rev = app.report.ready.as_ref().map_or(0, |r| r.rev);
 
-    ui.begin_scroll("bug-prev", scroll_r, (rows.len() as f32 * ROW_H).max(1.0));
-    let first = (ui.scroll_y() / ROW_H) as usize;
-    let last = first + (scroll_r.h / ROW_H) as usize + 2;
-    for (i, (s, color, weight)) in rows.iter().enumerate().take(last).skip(first) {
-        ui.c.text_raw(rect(scroll_r.x, scroll_r.y + i as f32 * ROW_H, scroll_r.w, ROW_H), s, 12.5, *color, Align::Left, *weight);
-    }
-    ui.end_scroll();
+    PREVIEW_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        let hit = slot.as_ref().is_some_and(|c| c.ready_rev == ready_rev && c.cols == cols);
+        if !hit {
+            let rows = build_preview_rows(app.report.ready.as_ref(), cols);
+            *slot = Some(CachedPreview { ready_rev, cols, rows });
+        }
+        if let Some(cached) = slot.as_ref() {
+            ui.begin_scroll("bug-prev", scroll_r, (cached.rows.len() as f32 * ROW_H).max(1.0));
+            let first = (ui.scroll_y() / ROW_H) as usize;
+            let last = first + (scroll_r.h / ROW_H) as usize + 2;
+            for (i, (s, color, weight)) in cached.rows.iter().enumerate().take(last).skip(first) {
+                ui.c.text_raw(rect(scroll_r.x, scroll_r.y + i as f32 * ROW_H, scroll_r.w, ROW_H), s, 12.5, *color, Align::Left, *weight);
+            }
+            ui.end_scroll();
+        }
+    });
 }
 
 /// Passos que dependem do que coube no endereço e da foto.
@@ -469,7 +726,8 @@ fn sent(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.c.line(card.x + 20.0, div_y, card.right() - 20.0, div_y, LINE, 1.0);
 
     let by = div_y + 14.0;
-    let bw = 166.0;
+    let n_btns = if has_photo { 4.0 } else { 3.0 };
+    let bw = ((card.w - 40.0 - 8.0 * (n_btns - 1.0)) / n_btns).min(166.0).floor();
     let mut bx = card.x + 20.0;
     if has_photo {
         if ui.button("bug-cp", rect(bx, by, bw, 36.0), "Copiar a foto", false) {
@@ -486,6 +744,10 @@ fn sent(ui: &mut Ui, app: &mut App, a: Rect) {
             crate::report::open_url(&r.url);
         }
     }
+    bx += bw + 8.0;
+    if ui.button("bug-sent-zip", rect(bx, by, bw, 36.0), "Salvar .zip", false) {
+        save_diagnostic_zip(app);
+    }
 
     let fy = card.bottom() + 14.0;
     let fbw = 176.0;
@@ -495,6 +757,8 @@ fn sent(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if ui.button_prism("bug-new", rect(x + w - fbw, fy, fbw, 38.0), "Novo relatório", true) {
         app.report.reset();
+        clear_photo_caches();
+        PREVIEW_CACHE.with(|c| *c.borrow_mut() = None);
         ui.s.needs_redraw = true;
     }
 }
@@ -584,16 +848,39 @@ fn direct(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if matches!(state, Direct::Done) && ui.button_prism("bug-dnew", rect(ix + 186.0, card.bottom() - 52.0, 176.0, 36.0), "Novo relatório", true) {
         app.report.reset();
+        clear_photo_caches();
+        PREVIEW_CACHE.with(|c| *c.borrow_mut() = None);
         ui.s.needs_redraw = true;
     }
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
+    if let Some(msg) = ZIP_TOAST.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        app.toast.info(&msg);
+    }
     header(ui, a, "Reportar bug", "Preencha aqui. O navegador abre o GitHub com tudo escrito.");
     if app.report.view != View::Preview {
         let ver = format!("v{}", crate::sys::update::current());
         let vw = badge_raw_w(&ver);
         ui.badge_raw(a.right() - 28.0 - vw, 34.0, 22.0, &ver, ACCENT);
+        if app.report.view == View::Form {
+            let auto_w = (measure("Autoteste", 13.0, Weight::Regular, None).0 + 24.0).clamp(94.0, 132.0);
+            let auto_r = rect(a.right() - 28.0 - vw - 10.0 - auto_w, 28.0, auto_w, 34.0);
+            if ui.button("bug-selftest", auto_r, "Autoteste", false) {
+                #[cfg(debug_assertions)]
+                let res = crate::selftest::quick_health_check();
+                #[cfg(not(debug_assertions))]
+                let res = crate::report::quick_health_check();
+                crate::report::note(&format!("autoteste: {}", res.summary_line()));
+                let msg = if res.ok {
+                    format!("Autoteste OK ({}/{} em {} ms)", res.passed, res.total, res.elapsed_ms)
+                } else {
+                    format!("Autoteste: {}/{} OK ({} ms)", res.passed, res.total, res.elapsed_ms)
+                };
+                app.toast.info(&msg);
+                ui.s.needs_redraw = true;
+            }
+        }
     }
     if app.report.view != View::Form {
         if let Some(t) = &mut app.report.text {
@@ -617,5 +904,44 @@ mod tests {
         let lines = wrap_raw_line("C:\\Users\\demo\\Documents\\Prisma\\logs\\report_output_file.txt", 24);
         assert!(lines.len() >= 2);
         assert!(lines.iter().all(|l| l.chars().count() <= 26));
+    }
+
+    #[test]
+    fn wrap_raw_line_handles_tiny_cols_and_unicode() {
+        assert_eq!(wrap_raw_line("", 24), vec![""]);
+        let tiny = wrap_raw_line("ação rápida", 1);
+        assert!(!tiny.is_empty());
+        assert!(tiny.iter().all(|l| l.chars().count() <= 4));
+    }
+
+    #[test]
+    fn dip_rect_to_img_maps_clamps_and_ignores_tiny_clicks() {
+        let draw_r = rect(100.0, 50.0, 200.0, 100.0);
+        // Arrasto normal: metade esquerda/superior -> [0, 0, 960, 540] em 1920x1080
+        assert_eq!(dip_rect_to_img((100.0, 50.0), (200.0, 100.0), draw_r, 1920, 1080), Some([0, 0, 960, 540]));
+        // Arrasto invertido + fora da borda -> clamping limpo
+        assert_eq!(dip_rect_to_img((350.0, 200.0), (200.0, 100.0), draw_r, 1920, 1080), Some([960, 540, 960, 540]));
+        // Clique acidental (< 4 px) ignorado
+        assert_eq!(dip_rect_to_img((150.0, 80.0), (153.0, 82.0), draw_r, 1920, 1080), None);
+        // Área inválida
+        assert_eq!(dip_rect_to_img((0.0, 0.0), (50.0, 50.0), rect(0.0, 0.0, 0.0, 100.0), 100, 100), None);
+    }
+
+    #[test]
+    fn build_preview_rows_styles_headings_tables_and_fences() {
+        assert!(build_preview_rows(None, 40).is_empty());
+        let r = Ready {
+            title: "[Grave] Medidor: teste".to_string(),
+            full: "| Col |\n### O que aconteceu\n```text\nlinha normal\n```".to_string(),
+            url: String::new(),
+            short: false,
+            rev: 1,
+        };
+        let rows = build_preview_rows(Some(&r), 60);
+        assert!(rows[0].2 == Weight::Semibold);
+        assert_eq!(rows[2].1, TEXT); // | Col |
+        assert_eq!(rows[3].1, ACCENT); // ### O que aconteceu
+        assert_eq!(rows[4].1, MUTED); // ```text
+        assert_eq!(rows[5].1, TEXT2); // linha normal
     }
 }

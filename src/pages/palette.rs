@@ -709,12 +709,12 @@ mod tests {
     #[test]
     fn score_title_handles_multibyte_utf8_acronyms_and_boundaries() {
         let (mut needle, mut buf, mut initials) = (Vec::new(), Vec::new(), String::new());
-        crate::sys::index::fold("соо", &mut needle);
-        // "Сообщить об ошибке" -> initials "соо" (exact UTF-8 acronym -> 750)
-        assert_eq!(score_title("Сообщить об ошибке", &needle, &mut buf, &mut initials), 750);
-        // Word-boundary substring on second Cyrillic word -> 560
+        crate::sys::index::fold("спо", &mut needle);
+        // "Сообщить про ошибку" -> initials "спо" (exact UTF-8 acronym without prefix match -> 750)
+        assert_eq!(score_title("Сообщить про ошибку", &needle, &mut buf, &mut initials), 750);
+        // Word-boundary substring on Cyrillic word -> 560
         needle.clear();
         crate::sys::index::fold("ошиб", &mut needle);
-        assert_eq!(score_title("Сообщить об ошибке", &needle, &mut buf, &mut initials), 560);
+        assert_eq!(score_title("Сообщить про ошибку", &needle, &mut buf, &mut initials), 560);
     }
 }

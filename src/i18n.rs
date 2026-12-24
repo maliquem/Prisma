@@ -368,11 +368,11 @@ mod tests {
     #[test]
     fn two_gen_cache_promotes_warm_entries_without_full_wipe() {
         let mut cache = super::TrCache::new();
-        let mut calls = 0usize;
-        let mut lookup = |cache: &mut super::TrCache, lang: u8, key: &str, out: Option<&str>| -> String {
+        let calls = std::cell::Cell::new(0usize);
+        let lookup = |cache: &mut super::TrCache, lang: u8, key: &str, out: Option<&str>| -> String {
             cache
                 .get_or_insert(lang, key, 3, || {
-                    calls += 1;
+                    calls.set(calls.get() + 1);
                     out.map(str::to_string)
                 })
                 .into_owned()
@@ -381,32 +381,32 @@ mod tests {
         assert_eq!(lookup(&mut cache, super::EN, "k1", Some("v1")), "v1");
         assert_eq!(lookup(&mut cache, super::EN, "k2", Some("v2")), "v2");
         assert_eq!(lookup(&mut cache, super::EN, "k3", None), "k3");
-        assert_eq!(calls, 3);
+        assert_eq!(calls.get(), 3);
         // Hit em hot (incluindo miss negativo cacheado): 0 recomputações.
         assert_eq!(lookup(&mut cache, super::EN, "k1", Some("x")), "v1");
         assert_eq!(lookup(&mut cache, super::EN, "k3", Some("x")), "k3");
-        assert_eq!(calls, 3);
+        assert_eq!(calls.get(), 3);
 
         // 4ª entrada rotaciona hot -> warm sem descartar k1..k3.
         assert_eq!(lookup(&mut cache, super::EN, "k4", Some("v4")), "v4");
-        assert_eq!(calls, 4);
+        assert_eq!(calls.get(), 4);
         assert_eq!(cache.hot.len(), 1);
         assert_eq!(cache.warm.len(), 3);
 
         // Consulta a k1 promove de warm para hot sem recomputar.
         assert_eq!(lookup(&mut cache, super::EN, "k1", Some("x")), "v1");
-        assert_eq!(calls, 4);
+        assert_eq!(calls.get(), 4);
         assert!(cache.hot.contains_key("k1"));
         assert!(!cache.warm.contains_key("k1"));
 
         // Preenche hot até rotacionar novamente: k1 sobrevive em warm, k2 (nunca promovido) sai.
         assert_eq!(lookup(&mut cache, super::EN, "k5", Some("v5")), "v5");
         assert_eq!(lookup(&mut cache, super::EN, "k6", Some("v6")), "v6");
-        assert_eq!(calls, 6);
+        assert_eq!(calls.get(), 6);
         assert_eq!(lookup(&mut cache, super::EN, "k1", Some("x")), "v1");
-        assert_eq!(calls, 6);
+        assert_eq!(calls.get(), 6);
         assert_eq!(lookup(&mut cache, super::EN, "k2", Some("v2-new")), "v2-new");
-        assert_eq!(calls, 7);
+        assert_eq!(calls.get(), 7);
     }
 
     #[test]

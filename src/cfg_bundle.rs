@@ -2438,17 +2438,19 @@ mod tests {
         assert!(adapt_ext_json("power_ext.json", b"[1,2,3]", &index, &mut bad_rep).is_none());
 
         // Pruning mantém apenas os 3 backups pre_import_<unix> mais recentes além do pre_import_last.
-        let bdir = dirs_dst.data.join("backups");
+        let prune_dir = root_dst.join("prune_backups");
+        std::fs::create_dir_all(&prune_dir).unwrap();
+        std::fs::write(prune_dir.join(PRE_IMPORT_LAST), b"last").unwrap();
         for ts in [100u64, 200, 300, 400, 500] {
-            std::fs::write(bdir.join(format!("pre_import_{ts}.prisma-cfg.zip")), b"ok").unwrap();
+            std::fs::write(prune_dir.join(format!("pre_import_{ts}.prisma-cfg.zip")), b"ok").unwrap();
         }
-        prune_pre_import_backups(&bdir, MAX_PRE_IMPORT_BACKUPS);
-        assert!(bdir.join(PRE_IMPORT_LAST).exists());
-        assert!(!bdir.join("pre_import_100.prisma-cfg.zip").exists());
-        assert!(!bdir.join("pre_import_200.prisma-cfg.zip").exists());
-        assert!(bdir.join("pre_import_300.prisma-cfg.zip").exists());
-        assert!(bdir.join("pre_import_400.prisma-cfg.zip").exists());
-        assert!(bdir.join("pre_import_500.prisma-cfg.zip").exists());
+        prune_pre_import_backups(&prune_dir, MAX_PRE_IMPORT_BACKUPS);
+        assert!(prune_dir.join(PRE_IMPORT_LAST).exists());
+        assert!(!prune_dir.join("pre_import_100.prisma-cfg.zip").exists());
+        assert!(!prune_dir.join("pre_import_200.prisma-cfg.zip").exists());
+        assert!(prune_dir.join("pre_import_300.prisma-cfg.zip").exists());
+        assert!(prune_dir.join("pre_import_400.prisma-cfg.zip").exists());
+        assert!(prune_dir.join("pre_import_500.prisma-cfg.zip").exists());
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root_dst);
