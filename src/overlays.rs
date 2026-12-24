@@ -447,6 +447,15 @@ fn finish_widget_drag(h: HWND) {
     });
 }
 
+const MK_LBUTTON_FLAG: usize = 0x0001;
+
+fn reset_drag_state() {
+    if let Ok(mut d) = DRAG.lock() {
+        d.pressed = false;
+        d.dragging = false;
+    }
+}
+
 unsafe extern "system" fn widget_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
@@ -471,6 +480,10 @@ unsafe extern "system" fn widget_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         }
         WM_MOUSEMOVE => {
             if DOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+                return LRESULT(0);
+            }
+            if (w.0 & MK_LBUTTON_FLAG) == 0 {
+                reset_drag_state();
                 return LRESULT(0);
             }
             let mut pt = POINT::default();
@@ -542,10 +555,6 @@ unsafe extern "system" fn widget_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             if was_dragging && !DOCKED.load(std::sync::atomic::Ordering::Relaxed) {
                 finish_widget_drag(h);
             }
-            LRESULT(0)
-        }
-        WM_DISPLAYCHANGE => {
-            crate::app::with(|a| a.widget.on_display_change(&mut a.cfg, &a.snap));
             LRESULT(0)
         }
         WM_TIMER if w.0 == TIMER_HOVER => {
@@ -686,26 +695,7 @@ impl Widget {
         let next = step_alpha(self.cur_alpha, target, dt_ms);
         if next != self.cur_alpha {
             self.cur_alpha = next;
-            self.surface.alpha = next;
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: next,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            unsafe {
-                let _ = UpdateLayeredWindow(
-                    self.surface.hwnd,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
-            }
+            let _ = self.surface.set_alpha_only(next);
             if let Some(sig) = self.last_sig.as_mut() {
                 sig.alpha = next;
             }
@@ -713,40 +703,39 @@ impl Widget {
         self.sync_hover_timer(self.cur_alpha != target);
     }
 
-    fn on_display_change(&mut self, cfg: &mut Config, s: &Snapshot) {
+    pub(crate) fn on_display_change(&mut self, cfg: &mut Config, s: &Snapshot) {
         self.status_at = None;
         self.vrr_at = None;
         self.vrr.store(0, std::sync::atomic::Ordering::Relaxed);
         self.last_sig = None;
         self.surface.invalidate();
-        if !self.docked && self.visible {
-            let mut wr = RECT::default();
-            let (w_px, h_px) = if unsafe { GetWindowRect(self.surface.hwnd, &mut wr) }.is_ok() {
-                ((wr.right - wr.left).max(1), (wr.bottom - wr.top).max(1))
-            } else {
-                (1, 1)
-            };
-            let work = nearest_work(cfg.widget_x, cfg.widget_y, w_px, h_px);
-            let (cx, cy) = clamp_to_work(cfg.widget_x, cfg.widget_y, w_px, h_px, work);
+        if !self.visible {
+            return;
+        }
+        self.update(cfg, s);
+        if !self.docked && !is_widget_dragging() {
+            let cx = self.last_rect.left;
+            let cy = self.last_rect.top;
             if (cx, cy) != (cfg.widget_x, cfg.widget_y) {
                 cfg.widget_x = cx;
                 cfg.widget_y = cy;
                 cfg.save();
             }
-            self.update(cfg, s);
         }
     }
 
     /// O Explorer reiniciou e levou a janela junto: cria outra.
     fn recreate(&mut self) {
+        reset_drag_state();
         let hwnd = create_overlay(w!("PrismaWidget"), false);
         crate::capture::hide_from_capture(hwnd);
         self.surface = Layered::new(hwnd);
-        self.surface.alpha = self.cur_alpha;
         self.docked = false;
         self.applied_ghost = false;
         self.hover_timer_ms = 0;
         self.last_sig = None;
+        self.cur_alpha = compute_widget_alpha(false, self.ext.opacity, false, false);
+        self.surface.alpha = self.cur_alpha;
         DOCKED.store(false, std::sync::atomic::Ordering::Relaxed);
         self.apply_ghost_style();
         if self.visible {
@@ -759,6 +748,7 @@ impl Widget {
 
     /// Põe o widget dentro da barra (`Some`) ou de volta solto na tela (`None`).
     fn set_parent(&mut self, bar: Option<HWND>) {
+        reset_drag_state();
         let h = self.surface.hwnd;
         let ghost = self.ext.ghost;
         let float = |vis: u32| unsafe {
@@ -822,6 +812,7 @@ impl Widget {
         self.last_sig = None;
         self.surface.invalidate();
         if !on {
+            reset_drag_state();
             self.close_panel();
             self.sync_hover_timer(false);
         } else {
@@ -3116,10 +3107,9 @@ impl Radial {
             let mon = focus_monitor();
             let scale = dpi_scale(hwnd);
             let new_groups = cfg.pad_radial[..SLOTS].iter().any(|&a| a == GROUP || a == PROFILES);
-            if self.two != v.two || self.groups != new_groups {
-                self.bitmap_cache.clear();
-                self.bitmap_cache_rt = None;
-            }
+            // Libera bitmaps ligados ao render target anterior antes de eventual troca de DPI/tamanho em `ensure()`.
+            self.bitmap_cache.clear();
+            self.bitmap_cache_rt = None;
             self.two = v.two;
             self.left = v.left;
             self.groups = new_groups;
@@ -3288,10 +3278,16 @@ impl Radial {
         let (arrow, two, left, style, at) = (self.arrow, self.two, self.left, self.style, self.at);
         self.surface.alpha = (s.clamp(0.0, 1.0) * 255.0).round() as u8;
         let m = (SHADOW * dpi_scale(self.surface.hwnd)).round() as i32;
+        let total_w = w + 2.0 * SHADOW;
+        let total_h = h + 2.0 * SHADOW;
+        if self.surface.needs_recreate(total_w, total_h) {
+            self.bitmap_cache.clear();
+            self.bitmap_cache_rt = None;
+        }
         // Ícone do lugar `kk`: o do programa em cache de `ID2D1Bitmap` no render target atual, ou o da ação.
         let (names, icons, wraps, hint, paths, exe_icons) = (&self.names, &self.icons, &self.wraps, &self.hint, &self.paths, &self.exe_icons);
         let (bitmap_cache, bitmap_cache_rt) = (&mut self.bitmap_cache, &mut self.bitmap_cache_rt);
-        self.surface.paint(at.0 - m, at.1 - m, w + 2.0 * SHADOW, h + 2.0 * SHADOW, |c, _| {
+        self.surface.paint(at.0 - m, at.1 - m, total_w, total_h, |c, _| {
             let rt_raw = c.rt.as_raw();
             if bitmap_cache_rt.as_ref().map(|r| r.as_raw()) != Some(rt_raw) {
                 bitmap_cache.clear();

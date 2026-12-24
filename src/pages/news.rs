@@ -411,7 +411,7 @@ fn badge_raw_w(label: &str) -> f32 {
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let app_lang = crate::i18n::lang();
-    let (mut query, mut category, en) = LOCAL.with(|st| {
+    let (mut query, mut category, mut en) = LOCAL.with(|st| {
         let mut s = st.borrow_mut();
         if s.last_app_lang != Some(app_lang) {
             s.last_app_lang = Some(app_lang);
@@ -500,6 +500,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut lang_sel = usize::from(en);
     if ui.segment("news-lang", seg_x, bar.y + 10.0, 34.0, &lang_opts, &mut lang_sel) {
         let next_en = lang_sel == 1;
+        en = next_en;
         LOCAL.with(|st| st.borrow_mut().lang_override = Some(next_en));
         ui.reset_scroll("news");
     }

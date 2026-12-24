@@ -10,15 +10,16 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, S_FALSE, S_OK, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, K32EmptyWorkingSet, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetPriorityClass, GetProcessTimes, OpenProcess, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
-    TerminateProcess, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS,
+    GetPriorityClass, GetProcessTimes, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW,
+    SetPriorityClass, SetProcessInformation, TerminateProcess, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
@@ -671,44 +672,43 @@ fn record_into_batch(store: &mut SessionStore, app: ClosedApp, join_existing: bo
     store.batch.apps.push(app);
 }
 
-fn record_closed_app(exe: String, path: String, ram: u64, force_join: bool) {
+pub(crate) fn record_confirmed_closed_batch(items: Vec<(String, String, u64)>, force_join: bool) {
+    if items.is_empty() {
+        return;
+    }
     let ts = now();
-    let app = ClosedApp {
-        exe,
-        path,
-        ram,
-        closed_at: ts,
-    };
     let snapshot = {
         let mut g = SESSION_STORE.lock().unwrap_or_else(|e| e.into_inner());
-        let join = force_join
+        let base_join = force_join
             || g.last_record_mono.is_some_and(|t| t.elapsed() <= Duration::from_secs(BATCH_JOIN_SECS));
-        record_into_batch(&mut g, app, join);
+        for (idx, (exe, path, ram)) in items.into_iter().enumerate() {
+            let app = ClosedApp {
+                exe,
+                path,
+                ram,
+                closed_at: ts,
+            };
+            record_into_batch(&mut g, app, base_join || idx > 0);
+        }
         g.last_record_mono = Some(Instant::now());
         g.batch.clone()
     };
     persist_session_batch(&snapshot);
 }
 
-fn process_working_set(pid: u32) -> u64 {
-    if pid <= 4 {
-        return 0;
-    }
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return 0;
-        };
-        let mut pmc = PROCESS_MEMORY_COUNTERS {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            ..Default::default()
-        };
-        let ok = GetProcessMemoryInfo(h, &mut pmc, pmc.cb).is_ok();
-        let _ = CloseHandle(h);
-        if ok { pmc.WorkingSetSize as u64 } else { 0 }
+unsafe fn process_working_set_handle(h: HANDLE) -> u64 {
+    let mut pmc = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    if GetProcessMemoryInfo(h, &mut pmc, pmc.cb).is_ok() {
+        pmc.WorkingSetSize as u64
+    } else {
+        0
     }
 }
 
-fn snapshot_candidate_path(pids: &[u32]) -> Option<String> {
+pub(crate) fn snapshot_close_path(pids: &[u32]) -> Option<String> {
     for &pid in pids {
         if let Some(p) = procs::image_path(pid) {
             if let Some(safe) = validated_restore_path(&p) {
@@ -719,13 +719,19 @@ fn snapshot_candidate_path(pids: &[u32]) -> Option<String> {
     None
 }
 
-/// Filtra entradas restauráveis ignorando executáveis já abertos e duplicados no lote.
+/// Filtra entradas restauráveis ignorando executáveis já abertos e duplicados no lote
+/// (usa sempre o basename do caminho real quando presente, nunca confiando só no `exe` do JSON).
 fn filter_restorable_apps<'a>(apps: &'a [ClosedApp], running_lower: &HashSet<String>) -> Vec<&'a ClosedApp> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for a in apps {
-        let low = a.exe.to_ascii_lowercase();
-        if running_lower.contains(&low) || !seen.insert(low) {
+        let eff = procs::exe_name(&a.path);
+        let low = if eff.is_empty() {
+            a.exe.to_ascii_lowercase()
+        } else {
+            eff.to_ascii_lowercase()
+        };
+        if low.is_empty() || running_lower.contains(&low) || !seen.insert(low) {
             continue;
         }
         out.push(a);
@@ -752,7 +758,9 @@ pub fn last_closed_summary(groups: &[Group]) -> LastClosedSummary {
     let mut restorable = 0usize;
     let mut ram = 0u64;
     for app in &g.batch.apps {
-        let running = groups.iter().any(|gr| gr.exe.eq_ignore_ascii_case(&app.exe));
+        let eff = procs::exe_name(&app.path);
+        let key = if eff.is_empty() { app.exe.as_str() } else { eff.as_str() };
+        let running = groups.iter().any(|gr| gr.exe.eq_ignore_ascii_case(key));
         if !running {
             restorable += 1;
             ram = ram.saturating_add(app.ram);
@@ -761,15 +769,12 @@ pub fn last_closed_summary(groups: &[Group]) -> LastClosedSummary {
     LastClosedSummary { total, restorable, ram }
 }
 
-fn launch_desktop_app(path: &str) -> bool {
-    let Some(safe_path) = validated_restore_path(path) else {
-        return false;
-    };
+fn launch_validated_desktop_app(safe_path: &str) -> bool {
     // Com o Prisma elevado, nunca propagar privilégios de administrador para apps restaurados de JSON gravável pelo usuário.
     if crate::startup::is_elevated() {
-        return crate::sys::quick::open_as_user(&safe_path);
+        return crate::sys::quick::open_as_user(safe_path);
     }
-    let p = Path::new(&safe_path);
+    let p = Path::new(safe_path);
     let mut cmd = std::process::Command::new(p);
     if let Some(dir) = p.parent().filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
@@ -778,7 +783,7 @@ fn launch_desktop_app(path: &str) -> bool {
         Ok(_) => true,
         Err(e) if e.raw_os_error() == Some(740) => {
             // Programa exige elevação (ERROR_ELEVATION_REQUIRED): abre pelo shell sem argumentos nem avaliação de string.
-            let file = HSTRING::from(safe_path.as_str());
+            let file = HSTRING::from(safe_path);
             let dir = p.parent().filter(|d| d.is_dir()).map(|d| HSTRING::from(d.as_os_str()));
             let dir_w = dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
             let r = unsafe { ShellExecuteW(None, w!("open"), &file, None, dir_w, SW_SHOWNORMAL) };
@@ -797,11 +802,23 @@ pub fn restore_last_closed() -> usize {
     if apps.is_empty() {
         return 0;
     }
+    let safe_apps: Vec<ClosedApp> = apps
+        .into_iter()
+        .filter_map(|mut app| {
+            let safe = validated_restore_path(&app.path)?;
+            app.exe = procs::exe_name(&safe);
+            app.path = safe;
+            Some(app)
+        })
+        .collect();
+    if safe_apps.is_empty() {
+        return 0;
+    }
     let mut running = procs::running_exes();
-    let targets: Vec<ClosedApp> = filter_restorable_apps(&apps, &running).into_iter().cloned().collect();
+    let targets: Vec<ClosedApp> = filter_restorable_apps(&safe_apps, &running).into_iter().cloned().collect();
     let mut reopened = 0usize;
     for app in targets {
-        if launch_desktop_app(&app.path) {
+        if launch_validated_desktop_app(&app.path) {
             running.insert(app.exe.to_ascii_lowercase());
             reopened += 1;
         }
@@ -825,8 +842,8 @@ pub fn clear_last_closed() {
 
 /// Pede para fechar, inclusive janelas escondidas de programas na bandeja.
 /// Devolve false quando não há janela: aí só fecha à força.
+/// O crédito de RAM e o histórico de restauração são gravados quando a saída é confirmada.
 pub fn close(c: &Candidate) -> bool {
-    let restore_path = snapshot_candidate_path(&c.pids);
     let hwnds = windows_for_pids(&c.pids);
     let mut any = false;
     for raw in hwnds {
@@ -838,50 +855,61 @@ pub fn close(c: &Candidate) -> bool {
             }
         }
     }
-    if any {
-        if let Some(path) = restore_path {
-            record_closed_app(c.exe.clone(), path, c.ram, false);
-        }
-    }
     any
 }
 
-pub fn force(pids: &[u32]) {
-    let mut per_pid: Vec<(u32, Option<(String, String, u64)>)> = Vec::with_capacity(pids.len());
-    for &pid in pids {
-        let info = procs::image_path(pid).and_then(|path| {
-            let safe = validated_restore_path(&path)?;
-            let exe = procs::exe_name(&safe);
-            let ws = process_working_set(pid);
-            Some((exe, safe, ws))
-        });
-        per_pid.push((pid, info));
+fn is_force_pid_allowed(pid: u32, self_pid: u32, exe: &str, in_windows: bool, path_has_anticheat: bool) -> bool {
+    if pid <= 4 || pid == self_pid || exe.is_empty() {
+        return false;
     }
+    if in_windows || path_has_anticheat || is_system(exe) || is_anticheat_exe(exe) {
+        return false;
+    }
+    true
+}
 
+pub fn force(pids: &[u32]) {
+    let self_pid = std::process::id();
     let mut terminated_apps: HashMap<String, (String, String, u64)> = HashMap::new();
-    for (p, info) in per_pid {
-        let killed = unsafe {
-            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, p) {
-                let ok = TerminateProcess(h, 1).is_ok();
+    for &p in pids {
+        if p <= 4 || p == self_pid {
+            continue;
+        }
+        let killed_info = unsafe {
+            let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, p) else {
+                continue;
+            };
+            let Some(path) = handle_image_path(h) else {
                 let _ = CloseHandle(h);
-                ok
+                continue;
+            };
+            let exe = procs::exe_name(&path);
+            let in_win = starts_with_ascii_ci(&path, windows_dir_prefix_lower());
+            let ac_path = cached_path_has_anticheat(&path);
+            if !is_force_pid_allowed(p, self_pid, &exe, in_win, ac_path) {
+                let _ = CloseHandle(h);
+                continue;
+            }
+            let ws = process_working_set_handle(h);
+            let ok = TerminateProcess(h, 1).is_ok();
+            let _ = CloseHandle(h);
+            if ok {
+                validated_restore_path(&path).map(|safe| (procs::exe_name(&safe), safe, ws))
             } else {
-                false
+                None
             }
         };
-        if killed {
-            if let Some((exe, path, ws)) = info {
-                let key = exe.to_ascii_lowercase();
-                terminated_apps
-                    .entry(key)
-                    .and_modify(|e| e.2 = e.2.saturating_add(ws))
-                    .or_insert((exe, path, ws));
-            }
+        if let Some((exe, path, ws)) = killed_info {
+            let key = exe.to_ascii_lowercase();
+            terminated_apps
+                .entry(key)
+                .and_modify(|e| e.2 = e.2.saturating_add(ws))
+                .or_insert((exe, path, ws));
         }
     }
 
-    for (_, (exe, path, ram)) in terminated_apps {
-        record_closed_app(exe, path, ram, true);
+    if !terminated_apps.is_empty() {
+        record_confirmed_closed_batch(terminated_apps.into_values().collect(), true);
     }
 }
 
@@ -946,6 +974,13 @@ pub fn foreground_pid() -> u32 {
     }
 }
 
+unsafe fn handle_image_path(h: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
 fn handle_creation_time(h: HANDLE) -> Option<u64> {
     unsafe {
         let mut creation = FILETIME::default();
@@ -1004,14 +1039,6 @@ fn apply_ecoqos_pid(exe: &str, pid: u32, fg_pid: u32, game_pid: u32, trim_workin
     if !ecoqos_eligibility_check(exe, pid, self_pid, fg_pid, game_pid, false, audio_active, false, false) {
         return (false, false);
     }
-    let Some(path) = procs::image_path(pid) else {
-        return (false, false);
-    };
-    let in_win = starts_with_ascii_ci(&path, windows_dir_prefix_lower());
-    let ac_path = cached_path_has_anticheat(&path);
-    if !ecoqos_eligibility_check(exe, pid, self_pid, fg_pid, game_pid, in_win, audio_active, ac_path, false) {
-        return (false, false);
-    }
 
     unsafe {
         let (h, has_quota) = match OpenProcess(
@@ -1026,8 +1053,28 @@ fn apply_ecoqos_pid(exe: &str, pid: u32, fg_pid: u32, game_pid: u32, trim_workin
             },
         };
 
-        let ct = handle_creation_time(h);
+        // Revalida identidade real no próprio handle aberto (elimina TOCTOU de reutilização de PID).
+        let Some(real_path) = handle_image_path(h) else {
+            let _ = CloseHandle(h);
+            return (false, false);
+        };
+        let real_exe = procs::exe_name(&real_path);
+        let in_win = starts_with_ascii_ci(&real_path, windows_dir_prefix_lower());
+        let ac_path = cached_path_has_anticheat(&real_path);
+        if !real_exe.eq_ignore_ascii_case(exe)
+            || !ecoqos_eligibility_check(&real_exe, pid, self_pid, fg_pid, game_pid, in_win, audio_active, ac_path, false)
+        {
+            let _ = CloseHandle(h);
+            return (false, false);
+        }
+
         let cur_prio = GetPriorityClass(h);
+        if cur_prio == REALTIME_PRIORITY_CLASS.0 {
+            let _ = CloseHandle(h);
+            return (false, false);
+        }
+
+        let ct = handle_creation_time(h);
         let state = ecoqos_state_struct(true);
         let ok = SetProcessInformation(
             h,
@@ -1038,15 +1085,11 @@ fn apply_ecoqos_pid(exe: &str, pid: u32, fg_pid: u32, game_pid: u32, trim_workin
         .is_ok();
 
         let mut trimmed = false;
-        let mut orig_prio = None;
+        let orig_prio = if cur_prio != 0 { Some(cur_prio) } else { None };
         if ok {
-            if cur_prio != 0
-                && cur_prio != IDLE_PRIORITY_CLASS.0
-                && cur_prio != REALTIME_PRIORITY_CLASS.0
-            {
-                orig_prio = Some(cur_prio);
+            if cur_prio != IDLE_PRIORITY_CLASS.0 {
+                let _ = SetPriorityClass(h, IDLE_PRIORITY_CLASS);
             }
-            let _ = SetPriorityClass(h, IDLE_PRIORITY_CLASS);
             if trim_working_set && has_quota {
                 trimmed = K32EmptyWorkingSet(h).as_bool();
             }
@@ -1070,13 +1113,13 @@ fn apply_ecoqos_pid(exe: &str, pid: u32, fg_pid: u32, game_pid: u32, trim_workin
             map.entry(pid)
                 .and_modify(|e| {
                     if e.creation_time != ct {
-                        e.exe = exe.to_string();
+                        e.exe = real_exe.clone();
                         e.creation_time = ct;
                         e.orig_prio = orig_prio;
                     }
                 })
                 .or_insert_with(|| EcoEntry {
-                    exe: exe.to_string(),
+                    exe: real_exe,
                     creation_time: ct,
                     orig_prio,
                 });
@@ -1097,6 +1140,18 @@ pub fn apply_ecoqos_group(
         return EcoOutcome {
             skipped: pids.len(),
             blocked_by_anticheat: true,
+            ..Default::default()
+        };
+    }
+    if (PRISMA_TASKS_ACTIVE.load(Ordering::Acquire) && is_prisma_task_tool(exe))
+        || pids.iter().any(|&p| {
+            (fg_pid != 0 && p == fg_pid)
+                || (game_pid != 0 && p == game_pid)
+                || is_audio_active_pid(p)
+        })
+    {
+        return EcoOutcome {
+            skipped: pids.len(),
             ..Default::default()
         };
     }
@@ -1629,5 +1684,47 @@ mod tests {
         assert!(!ecoqos_eligibility_check("svchost.exe", 5000, 100, 200, 300, false, false, false, false));
         assert!(!ecoqos_eligibility_check("obs64.exe", 5000, 100, 200, 300, false, false, false, false));
         assert!(!ecoqos_eligibility_check("vgc.exe", 5000, 100, 200, 300, false, false, false, false));
+    }
+
+    #[test]
+    fn force_pid_guard_blocks_system_windows_anticheat_and_self() {
+        assert!(is_force_pid_allowed(5000, 100, "discord.exe", false, false));
+        assert!(is_force_pid_allowed(5000, 100, "viiper.exe", false, false));
+        assert!(!is_force_pid_allowed(4, 100, "discord.exe", false, false));
+        assert!(!is_force_pid_allowed(100, 100, "prisma.exe", false, false));
+        assert!(!is_force_pid_allowed(5000, 100, "", false, false));
+        assert!(!is_force_pid_allowed(5000, 100, "svchost.exe", false, false));
+        assert!(!is_force_pid_allowed(5000, 100, "vgc.exe", false, false));
+        assert!(!is_force_pid_allowed(5000, 100, "discord.exe", true, false));
+        assert!(!is_force_pid_allowed(5000, 100, "discord.exe", false, true));
+    }
+
+    #[test]
+    fn filter_restorable_keys_off_real_path_basename() {
+        let apps = vec![
+            ClosedApp {
+                exe: "spoofed_name.exe".into(),
+                path: r"C:\Program Files\Discord\Discord.exe".into(),
+                ram: 100,
+                closed_at: 1,
+            },
+            ClosedApp {
+                exe: "another_alias.exe".into(),
+                path: r"C:\Program Files\Spotify\Spotify.exe".into(),
+                ram: 200,
+                closed_at: 2,
+            },
+            ClosedApp {
+                exe: "third_alias.exe".into(),
+                path: r"C:\Program Files\Spotify\Spotify.exe".into(),
+                ram: 200,
+                closed_at: 3,
+            },
+        ];
+        let mut running = HashSet::new();
+        running.insert("discord.exe".to_string());
+        let out = filter_restorable_apps(&apps, &running);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].path, r"C:\Program Files\Spotify\Spotify.exe");
     }
 }

@@ -219,8 +219,23 @@ fn fill_spark(hist: &VecDeque<f32>, buf: &mut [f32; 64]) -> usize {
     n
 }
 
+fn active_games_mask(cfg: &crate::config::Config) -> u16 {
+    const SECTIONS: [(u16, Page); 8] = [
+        (gm::METER, Page::Meter),
+        (gm::HDR, Page::Hdr),
+        (gm::SOUND, Page::Volume),
+        (gm::ENERGY, Page::Energy),
+        (gm::PAD, Page::Controllers),
+        (gm::SHADER, Page::Shaders),
+        (gm::FULL, Page::Fullscreen),
+        (gm::NVIDIA, Page::Nvidia),
+    ];
+    SECTIONS.iter().filter(|(_, p)| shown(cfg, *p)).fold(0u16, |m, (bit, _)| m | bit)
+}
+
 fn cfg_games_sig(cfg: &crate::config::Config) -> u64 {
     let mut h = DefaultHasher::new();
+    active_games_mask(cfg).hash(&mut h);
     cfg.funcs_off.hash(&mut h);
     cfg.games.len().hash(&mut h);
     for g in &cfg.games {
@@ -284,8 +299,9 @@ fn get_top_games(app: &App, games_on: bool) -> Rc<[CachedTopGame]> {
         }
 
         let top: Rc<[CachedTopGame]> = if games_on {
+            let mask = active_games_mask(&app.cfg);
             let extra = gm::extra();
-            let mut rows = gm::rows(&app.cfg, &extra, 0xff);
+            let mut rows = gm::rows(&app.cfg, &extra, mask);
             rows.sort_by(|a, b| (b.funcs.count_ones()).cmp(&a.funcs.count_ones()).then_with(|| a.name.cmp(&b.name)));
             rows.into_iter()
                 .filter(|r| r.funcs != 0)
@@ -555,7 +571,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     } else {
         (Vec::new(), 0.0)
     };
-    let picker_h = if customize_pins { avail_rows_h + 26.0 } else { 0.0 };
+    let picker_h = if customize_pins && !avail_modules.is_empty() { avail_rows_h + 36.0 } else { 0.0 };
     let pins_section_h = 30.0 + pin_rows_h + if picker_h > 0.0 { 10.0 + picker_h } else { 0.0 } + 14.0;
 
     // Interruptores rápidos disponíveis conforme os módulos habilitados.
@@ -693,7 +709,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 
     // 2. Quatro cartões KPI clicáveis com faixa de acento e sparkline sem alocação em heap
     let cw = (w - 36.0) / 4.0;
-    let vram_right = if gpu_total > 0 { format!("de {}", fmt_gb(gpu_total)) } else { String::new() };
+    let ram_right = crate::i18n::tr(&format!("de {}", fmt_gb(ram_total))).into_owned();
+    let vram_right = if gpu_total > 0 {
+        crate::i18n::tr(&format!("de {}", fmt_gb(gpu_total))).into_owned()
+    } else {
+        String::new()
+    };
     let cards = [
         (
             "CPU",
@@ -715,7 +736,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             "RAM",
             format!("{:.1}", ram_used as f64 / (1u64 << 30) as f64).replace('.', crate::i18n::comma()),
             "GB",
-            format!("de {}", fmt_gb(ram_total)),
+            ram_right,
             WARN,
             2usize,
         ),
@@ -751,13 +772,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         }
         ui.c.text(rect(r.x + 14.0, r.y + 11.0, 64.0, 18.0), name, 12.0, MUTED, Align::Left, Weight::Semibold);
         if !right.is_empty() {
-            ui.c.text_fit(rect(r.x + 76.0, r.y + 11.0, (r.w - 90.0).max(20.0), 18.0), right, 12.0, TEXT2, Align::Right, Weight::Regular);
+            ui.c.text_fit_raw(rect(r.x + 76.0, r.y + 11.0, (r.w - 90.0).max(20.0), 18.0), right, 12.0, TEXT2, Align::Right, Weight::Regular);
         }
         ui.c.text_raw(rect(r.x + 14.0, r.y + 31.0, r.w - 28.0, 38.0), val, 29.0, TEXT, Align::Left, Weight::Semibold);
         let vw = measure_raw(val, 29.0, Weight::Semibold);
         ui.c.text_raw(rect(r.x + 20.0 + vw, r.y + 42.0, (r.w - 34.0 - vw).max(0.0), 22.0), unit, 13.0, MUTED, Align::Left, Weight::Regular);
         ui.c.sparkline(rect(r.x + 14.0, r.y + 78.0, r.w - 28.0, 36.0), vals, line_col, 1.8);
-        if ui.hit(KPI_KEYS[i], r) && shown(&app.cfg, Page::Performance) {
+        if ui.hit_as(KPI_KEYS[i], r, name, crate::ui::a11y::Role::Button, None) && shown(&app.cfg, Page::Performance) {
             app.perf_tab = *perf_tab as u8;
             app.page = Page::Performance;
             app.refresh_page();
@@ -823,7 +844,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.c.text_fit_raw(rect(picker_r.x + 12.0, picker_r.y + 6.0, picker_r.w - 24.0, 16.0), &hint, 11.5, MUTED, Align::Left, Weight::Regular);
         for (idx, ((page, lbl), (cx, cy, pw))) in avail_modules.iter().zip(avail_coords.iter()).enumerate() {
             let is_pinned = page_key(*page).is_some_and(|k| ext_snapshot.pinned.iter().any(|x| x == k));
-            let pr = rect(picker_r.x + 12.0 + *cx, picker_r.y + 22.0 + *cy, *pw, 26.0);
+            let pr = rect(picker_r.x + 12.0 + *cx, picker_r.y + 26.0 + *cy, *pw, 26.0);
             let key = PICK_KEYS.get(idx).copied().unwrap_or("home-pick-x");
             if ui.pill_chip_raw(key, pr, lbl, is_pinned, OK) {
                 HOME_STATE.with(|st| {
@@ -957,7 +978,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 }
                 tx += ui.badge(tx, r.bottom() - 34.0, 22.0, label, col) + 5.0;
             }
-            if ui.hit(GAME_KEYS[slot], r) {
+            if ui.hit_as(GAME_KEYS[slot], r, &g.name, crate::ui::a11y::Role::Button, None) {
                 app.page = Page::Games;
                 crate::pages::games::open_row(app, g);
                 ui.s.needs_redraw = true;
@@ -975,7 +996,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             ui.c.icon(ib.x + 8.0, ib.y + 8.0, 18.0, icon, col);
             ui.c.text_fit(rect(r.x + 58.0, r.y + 18.0, r.w - 72.0, 22.0), title, 14.5, TEXT, Align::Left, Weight::Semibold);
             ui.c.text_wrap(rect(r.x + 14.0, r.y + 54.0, r.w - 28.0, 44.0), desc, 12.0, MUTED, Weight::Regular);
-            if ui.hit(FB_KEYS[slot], r) {
+            let fb_name = crate::i18n::tr(title);
+            if ui.hit_as(FB_KEYS[slot], r, &fb_name, crate::ui::a11y::Role::Button, None) {
                 app.page = page;
                 app.refresh_page();
                 ui.s.needs_redraw = true;

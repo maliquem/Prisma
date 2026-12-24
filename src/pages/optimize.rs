@@ -459,43 +459,45 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             let mem_x = btn_x - 8.0 - mem_w;
 
             let mid_x = ib.right() + 10.0;
-            let mid_w = (mem_x - mid_x - 8.0).max(80.0);
-            let name = app_name(&c.exe);
-            let name_w = measure_raw(name, 13.5, Weight::Semibold);
-            let badge = if c.audio_active {
-                Some((audio_lbl.as_ref(), audio_bw, OK))
-            } else if c.media_protected {
-                Some((media_lbl.as_ref(), media_bw, WARN))
-            } else if is_eco {
-                Some((eco_badge_lbl.as_ref(), eco_badge_bw, OK))
-            } else if c.white {
-                Some((always_lbl.as_ref(), always_bw, ACCENT))
-            } else {
-                None
-            };
-            if let Some((blbl, bw, bcol)) = badge {
-                if mid_w > bw + 60.0 {
-                    let nw = name_w.min(mid_w - bw - 8.0);
-                    ui.c.text_fit_raw(rect(mid_x, row.y + 6.0, nw + 2.0, 19.0), name, 13.5, TEXT, Align::Left, Weight::Semibold);
-                    ui.badge_raw(mid_x + nw + 8.0, row.y + 6.0, 18.0, blbl, bcol);
+            let mid_w = (mem_x - mid_x - 8.0).max(0.0);
+            if mid_w > 12.0 {
+                let name = app_name(&c.exe);
+                let name_w = measure_raw(name, 13.5, Weight::Semibold);
+                let badge = if c.audio_active {
+                    Some((audio_lbl.as_ref(), audio_bw, OK))
+                } else if c.media_protected {
+                    Some((media_lbl.as_ref(), media_bw, WARN))
+                } else if is_eco {
+                    Some((eco_badge_lbl.as_ref(), eco_badge_bw, OK))
+                } else if c.white {
+                    Some((always_lbl.as_ref(), always_bw, ACCENT))
+                } else {
+                    None
+                };
+                if let Some((blbl, bw, bcol)) = badge {
+                    if mid_w > bw + 60.0 {
+                        let nw = name_w.min(mid_w - bw - 8.0);
+                        ui.c.text_fit_raw(rect(mid_x, row.y + 6.0, nw + 2.0, 19.0), name, 13.5, TEXT, Align::Left, Weight::Semibold);
+                        ui.badge_raw(mid_x + nw + 8.0, row.y + 6.0, 18.0, blbl, bcol);
+                    } else {
+                        ui.c.text_fit_raw(rect(mid_x, row.y + 6.0, mid_w, 19.0), name, 13.5, TEXT, Align::Left, Weight::Semibold);
+                    }
                 } else {
                     ui.c.text_fit_raw(rect(mid_x, row.y + 6.0, mid_w, 19.0), name, 13.5, TEXT, Align::Left, Weight::Semibold);
                 }
-            } else {
-                ui.c.text_fit_raw(rect(mid_x, row.y + 6.0, mid_w, 19.0), name, 13.5, TEXT, Align::Left, Weight::Semibold);
-            }
-            ui.c.text_fit(rect(mid_x, row.y + 25.0, mid_w, 16.0), &c.why, 12.0, MUTED, Align::Left, Weight::Regular);
+                ui.c.text_fit(rect(mid_x, row.y + 25.0, mid_w, 16.0), &c.why, 12.0, MUTED, Align::Left, Weight::Regular);
 
-            let bar = rect(mid_x, row.y + 46.0, mid_w, 5.0);
-            let frac = (c.ram as f32 / max_ram as f32).clamp(0.0, 1.0);
-            let bar_col = if !c.on {
-                BORDER2
-            } else if c.ram >= 2u64 << 30 {
-                WARN
-            } else {
-                ACCENT
-            };
-            ui.progress_bar(bar, frac, bar_col);
+                let bar = rect(mid_x, row.y + 46.0, mid_w, 5.0);
+                let frac = (c.ram as f32 / max_ram as f32).clamp(0.0, 1.0);
+                let bar_col = if !c.on {
+                    BORDER2
+                } else if c.ram >= 2u64 << 30 {
+                    WARN
+                } else {
+                    ACCENT
+                };
+                ui.progress_bar(bar, frac, bar_col);
+            }
 
             let mut more = fmt_pct(c.cpu) + " CPU";
             if c.vram > 0 {

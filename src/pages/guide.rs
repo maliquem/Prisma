@@ -358,9 +358,33 @@ fn button_nav_raw(ui: &mut Ui, key: &str, r: Rect, label: &str, on: bool) -> boo
     clicked
 }
 
+const GUIDE_IX_KEYS: [&str; 32] = [
+    "guide-ix0", "guide-ix1", "guide-ix2", "guide-ix3", "guide-ix4", "guide-ix5", "guide-ix6", "guide-ix7",
+    "guide-ix8", "guide-ix9", "guide-ix10", "guide-ix11", "guide-ix12", "guide-ix13", "guide-ix14", "guide-ix15",
+    "guide-ix16", "guide-ix17", "guide-ix18", "guide-ix19", "guide-ix20", "guide-ix21", "guide-ix22", "guide-ix23",
+    "guide-ix24", "guide-ix25", "guide-ix26", "guide-ix27", "guide-ix28", "guide-ix29", "guide-ix30", "guide-ix31",
+];
+
+fn banner_raw_h(w: f32, body: &str) -> f32 {
+    let tw = (w - 34.0).max(80.0);
+    let bh = if body.is_empty() { 0.0 } else { measure_raw_box(body, 12.5, Weight::Regular, Some(tw)).1.ceil() };
+    (20.0 + bh).max(40.0)
+}
+
+fn draw_banner_raw(ui: &Ui, r: Rect, body: &str, color: Color) {
+    ui.c.round(r, 10.0, color.alpha(0.08));
+    ui.c.round_line(r, 10.0, color.alpha(0.30), 1.0);
+    ui.c.round(rect(r.x + 1.0, r.y + 7.0, 3.0, (r.h - 14.0).max(6.0)), 1.5, color);
+    if !body.is_empty() {
+        let tx = r.x + 14.0;
+        let tw = (r.w - 26.0).max(0.0);
+        ui.c.text_wrap_raw(rect(tx, r.y + 9.0, tw, (r.h - 15.0).max(16.0)), body, 12.5, TEXT2, Weight::Regular);
+    }
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let app_lang = crate::i18n::lang();
-    let (mut query, en) = LOCAL.with(|st| {
+    let (mut query, mut en) = LOCAL.with(|st| {
         let mut s = st.borrow_mut();
         if s.last_app_lang != Some(app_lang) {
             s.last_app_lang = Some(app_lang);
@@ -390,6 +414,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut lang_sel = usize::from(en);
     if ui.segment("guide-lang", right_x, 30.0, 34.0, &lang_opts, &mut lang_sel) {
         let next_en = lang_sel == 1;
+        en = next_en;
         LOCAL.with(|st| st.borrow_mut().lang_override = Some(next_en));
         ui.reset_scroll("guide");
         ui.reset_scroll("guide-index");
@@ -527,8 +552,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             g.sections.len(),
             tr(if g.sections.len() == 1 { "capítulo" } else { "capítulos" })
         );
-        let bh = Ui::banner_h(body_card.w - 32.0, "", &info);
-        ui.banner(rect(body_card.x + 16.0, body_top, body_card.w - 32.0, bh), "", &info, ACCENT);
+        let bh = banner_raw_h(body_card.w - 32.0, &info);
+        draw_banner_raw(ui, rect(body_card.x + 16.0, body_top, body_card.w - 32.0, bh), &info, ACCENT);
         body_top += bh + 10.0;
     }
 
@@ -657,7 +682,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
             if sec.has_image {
                 ui.c.round_line(rect(r.right() - 14.0, r.y + (r.h - 9.0) / 2.0, 9.0, 9.0), 2.0, if on { ACCENT } else { MUTED }, 1.1);
             }
-            if ui.hit(&format!("guide-ix{i}"), r) {
+            let key_buf;
+            let key = match GUIDE_IX_KEYS.get(i) {
+                Some(&k) => k,
+                None => {
+                    key_buf = format!("guide-ix{i}");
+                    &key_buf
+                }
+            };
+            if ui.hit_as(key, r, sec.title, crate::ui::a11y::Role::Tab, Some(on)) {
                 ui.set_scroll("guide", sec.y);
             }
         }

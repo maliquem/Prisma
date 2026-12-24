@@ -6759,3 +6759,35 @@ Volume, aparelhos, equalizador, microfone e diagnóstico de atraso.	Volume, devi
 Volumes originais restaurados	Original volumes restored
 {} usando agora	{} using now
 ← → 5 ms · Shift + ← → 1 ms · ↑ ↓ 25 ms · Roda do mouse · 0 zera · Enter/Esc guarda e sai	← → 5 ms · Shift + ← → 1 ms · ↑ ↓ 25 ms · Mouse wheel · 0 resets · Enter/Esc saves & exits
+Abrir Monitor	Open Monitor
+Anti-cheat ativo: Modo Eficiência pausado por segurança	Anti-cheat active: Efficiency Mode paused for safety
+Ativa EcoQoS do Windows 11 e libera RAM ociosa sem fechar os programas.	Enables Windows 11 EcoQoS and frees idle RAM without closing programs.
+Ativo quando o widget está flutuante (fora da barra).	Active when the widget is floating (outside the taskbar).
+Auto-esquiva ao passar o mouse	Auto-dodge on hover
+Bateria	Battery
+Clique no widget abre o painel detalhado	Clicking the widget opens the detailed panel
+Comportamento flutuante	Floating behavior
+Define a transparência do widget solto na tela. Na auto-esquiva, cai para ~22% sob o cursor.	Sets the transparency of the floating widget. With auto-dodge enabled, it fades to ~22% under the cursor.
+Desempenho normal restaurado em {} processos	Normal performance restored on {} processes
+Economizado no histórico: {} ({})	Saved overall: {} ({})
+Encaixe magnético nas bordas	Magnetic edge snap
+Gravação ou mídia protegida	Recording or protected media
+Modo Eficiência (EcoQoS) + enxugar RAM sem fechar.	Efficiency Mode (EcoQoS) + trim RAM without closing.
+Modo Eficiência aplicado em {} processos	Efficiency Mode applied to {} processes
+Modo Eficiência aplicado em {} processos ({} com RAM enxugada)	Efficiency Mode applied to {} processes ({} with trimmed RAM)
+Modo fantasma (cliques atravessam)	Ghost mode (clicks pass through)
+Mostra CPU, RAM, GPU, discos, rede e ações rápidas ao clicar no widget preso ou flutuante.	Shows CPU, RAM, GPU, disks, network, and quick actions when clicking the docked or floating widget.
+Mostra uso, temperatura, rede, bateria, plano de energia, HDR e VRR por cima de tudo. Arraste para mudar de lugar.	Shows usage, temperature, network, battery, power plan, HDR, and VRR on top of everything. Drag to reposition.
+Mídia	Media
+Nenhum processo elegível para Modo Eficiência agora	No eligible processes for Efficiency Mode right now
+Opacidade	Opacity
+Reabertos {} programas	Reopened {} programs
+Reabrir últimos fechados ({})	Reopen last closed ({})
+Restaurar desempenho normal	Restore normal performance
+Restaurar desempenho normal deste programa.	Restore normal performance for this program.
+Restaurar normal	Restore normal
+Salvo automaticamente em widget_ext.json.	Saved automatically to widget_ext.json.
+Sessão: {} ({}) · Total: {}	Session: {} ({}) · Total: {}
+Áudio ativo	Active audio
+Áudio ativo no momento	Audio currently active
+Último lote: {} de RAM	Last batch: {} of RAM

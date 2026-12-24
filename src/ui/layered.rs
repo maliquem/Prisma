@@ -238,6 +238,43 @@ impl Layered {
         self.last_hash = None;
     }
 
+    /// Informa se o próximo `paint(w, h)` vai recriar o DIB e o `ID2D1DCRenderTarget`.
+    /// Permite a quem mantém `ID2D1Bitmap`s em cache liberá-los antes de `ensure()` apagar o DIB.
+    pub fn needs_recreate(&self, w: f32, h: f32) -> bool {
+        let scale = unsafe { GetDpiForWindow(self.hwnd) as f32 / 96.0 };
+        let (pw, ph) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
+        self.dc_rt.is_none() || self.size != (pw, ph)
+    }
+
+    /// Atualiza apenas a opacidade global da janela layered sem redesenhar, mantendo `last_alpha` sincronizado.
+    pub fn set_alpha_only(&mut self, alpha: u8) -> bool {
+        self.alpha = alpha;
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let ok = unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                None,
+                None,
+                None,
+                None,
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok()
+        };
+        if ok {
+            self.last_alpha = alpha;
+        }
+        ok
+    }
+
     /// Prepara o bitmap. Falha (janela já destruída, tamanho zero) só pula o desenho.
     fn ensure(&mut self, w: i32, h: i32) -> bool {
         if w <= 0 || h <= 0 {

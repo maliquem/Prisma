@@ -363,7 +363,7 @@ pub struct App {
     pub unchecked: HashSet<String>,
     pub checked: HashSet<String>,
     pub stubborn: Vec<(String, Vec<u32>)>,
-    pending: Vec<(String, Vec<u32>, Instant)>,
+    pending: Vec<(String, Vec<u32>, Option<String>, u64, Instant)>,
     pub windows: Vec<WinInfo>,
     pub sort: u8,
     pub store_tab: u8,
@@ -1287,6 +1287,7 @@ pub fn shutdown() {
     crate::reminders::stop();
     crate::sys::procs::shutdown();
     crate::sys::power::restore_all_guards();
+    let _ = crate::optimizer::restore_all_ecoqos();
     with(|a| a.meter.leave(&mut a.cfg));
     with(|a| {
         if a.on(Page::Energy) && a.cfg.power_auto && a.detector.mode != Mode::Rest && !a.cfg.plan_rest.is_empty() {
@@ -3997,6 +3998,7 @@ impl App {
             }
             Defaults::Widget => {
                 let on = self.cfg.widget_on;
+                self.widget.set_ext(crate::overlays::WidgetExtConfig::default());
                 self.set_widget(on);
                 self.widget.update(&self.cfg, &self.snap);
                 self.register_hotkeys();
@@ -4034,6 +4036,11 @@ impl App {
     }
 
     pub fn refresh_candidates(&mut self) {
+        let downloads_active = crate::downloads::manager()
+            .snapshot()
+            .iter()
+            .any(|j| j.state.is_active());
+        let _ = optimizer::sync_prisma_tasks_active(self.is_recording(), downloads_active);
         let fg = self.fg_pid;
         self.cands = optimizer::candidates(&self.cfg, &self.usage, &self.snap.groups, fg, self.detector.game_pid);
         for c in &mut self.cands {
@@ -4051,8 +4058,9 @@ impl App {
         let picked: Vec<usize> = self.cands.iter().enumerate().filter(|(_, c)| c.on).map(|(i, _)| i).collect();
         for i in picked {
             let c = &self.cands[i];
+            let restore_path = optimizer::snapshot_close_path(&c.pids);
             if optimizer::close(c) {
-                self.pending.push((c.exe.clone(), c.pids.clone(), now));
+                self.pending.push((c.exe.clone(), c.pids.clone(), restore_path, c.ram, now));
             } else {
                 self.stubborn.push((c.exe.clone(), c.pids.clone()));
             }
@@ -4060,8 +4068,18 @@ impl App {
     }
 
     pub fn force_stubborn(&mut self) {
-        for (_, pids) in self.stubborn.drain(..) {
-            optimizer::force(&pids);
+        let mut matched = Vec::new();
+        for (exe, pids) in self.stubborn.drain(..) {
+            for pid in pids {
+                if crate::sys::procs::image_path(pid)
+                    .is_some_and(|p| crate::sys::procs::exe_name(&p).eq_ignore_ascii_case(&exe))
+                {
+                    matched.push(pid);
+                }
+            }
+        }
+        if !matched.is_empty() {
+            optimizer::force(&matched);
         }
     }
 
@@ -4356,17 +4374,23 @@ impl App {
 
         let now = Instant::now();
         let mut done = Vec::new();
-        for (i, (exe, pids, t)) in self.pending.iter().enumerate() {
+        let mut confirmed = Vec::new();
+        for (i, (exe, pids, restore_path, ram, t)) in self.pending.iter().enumerate() {
             if now.duration_since(*t).as_secs() >= 3 {
                 let alive = self.snap.groups.iter().any(|g| g.pids.iter().any(|p| pids.contains(p)));
                 if alive {
                     self.stubborn.push((exe.clone(), pids.clone()));
+                } else if let Some(path) = restore_path {
+                    confirmed.push((exe.clone(), path.clone(), *ram));
                 }
                 done.push(i);
             }
         }
         for i in done.into_iter().rev() {
             self.pending.remove(i);
+        }
+        if !confirmed.is_empty() {
+            optimizer::record_confirmed_closed_batch(confirmed, false);
         }
 
         if self.on(Page::Meter) {
@@ -5277,6 +5301,7 @@ unsafe extern "system" fn hub_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_DISPLAYCHANGE => {
             crate::sys::fullscreen::invalidate_displays();
+            with(|a| a.widget.on_display_change(&mut a.cfg, &a.snap));
             LRESULT(0)
         }
         WM_POWERBROADCAST if matches!(w.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
