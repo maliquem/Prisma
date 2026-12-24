@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -7,6 +7,7 @@ use super::*;
 use crate::config::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
 use crate::sys::audio;
 
+#[derive(Clone)]
 struct Row {
     exe: String,
     name: String,
@@ -14,19 +15,104 @@ struct Row {
     idx: Vec<usize>,
     saved: bool,
     pinned: bool,
+    saved_output: String,
+    saved_input: String,
+    saved_volume: i32,
+    cur_eq: String,
+    out_disconnected: bool,
+    in_disconnected: bool,
 }
 
 /// Volume de programa fixo mudado: grava um pouco depois, não a cada passo do arraste.
 static SAVE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Cache de UI para evitar COM (`default_id`) e `read_dir` (`eq::profiles`) em cada quadro/linha.
+/// Cache de UI com invalidação por geração para evitar COM, `read_dir`, `BTreeMap` e clones a 60 FPS.
 struct VolumeUiCache {
     default_out_seq: u64,
     default_out_id: String,
-    eq_profiles: std::collections::HashMap<String, (Instant, Vec<String>)>,
+    eq_profiles: HashMap<String, (Instant, Vec<String>)>,
+    last_eq_sync: Option<Instant>,
+    last_eq_sync_fp: u64,
+    search_query: String,
+    /// 0 = Todos, 1 = Ativos agora, 2 = Fixados / Com rota
+    filter_mode: u8,
+    base_fp: u64,
+    rows_fp: u64,
+    all_count: usize,
+    active_count: usize,
+    routed_count: usize,
+    all_rows: Vec<Row>,
+    rows: Arc<[Row]>,
+    out_opts: Arc<[String]>,
+    in_opts: Arc<[String]>,
+}
+
+impl Default for VolumeUiCache {
+    fn default() -> Self {
+        Self {
+            default_out_seq: 0,
+            default_out_id: String::new(),
+            eq_profiles: HashMap::new(),
+            last_eq_sync: None,
+            last_eq_sync_fp: 0,
+            search_query: String::new(),
+            filter_mode: 0,
+            base_fp: 0,
+            rows_fp: 0,
+            all_count: 0,
+            active_count: 0,
+            routed_count: 0,
+            all_rows: Vec::new(),
+            rows: Arc::from(Vec::new()),
+            out_opts: Arc::from(Vec::new()),
+            in_opts: Arc::from(Vec::new()),
+        }
+    }
 }
 
 static VOLUME_CACHE: Mutex<Option<VolumeUiCache>> = Mutex::new(None);
+
+fn fnv_mix(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+fn fnv_u64(h: u64, v: u64) -> u64 {
+    fnv_mix(h, &v.to_le_bytes())
+}
+
+fn is_device_disconnected(saved_id: &str, active_ids: &HashSet<&str>) -> bool {
+    !saved_id.is_empty() && !active_ids.contains(saved_id)
+}
+
+fn row_matches_filter(
+    name: &str,
+    exe: &str,
+    running: bool,
+    active: bool,
+    pinned: bool,
+    has_route: bool,
+    filter_mode: u8,
+    query: &str,
+) -> bool {
+    let pass_tab = match filter_mode {
+        1 => running || active,
+        2 => pinned || has_route,
+        _ => true,
+    };
+    if !pass_tab {
+        return false;
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let q_low = q.to_ascii_lowercase();
+    name.to_ascii_lowercase().contains(&q_low) || exe.to_ascii_lowercase().contains(&q_low)
+}
 
 fn cached_default_out_id() -> String {
     let seq = audio::default_output_seq();
@@ -39,11 +125,7 @@ fn cached_default_out_id() -> String {
     }
     let id = audio::default_id(false).unwrap_or_default();
     if let Ok(mut guard) = VOLUME_CACHE.lock() {
-        let c = guard.get_or_insert_with(|| VolumeUiCache {
-            default_out_seq: 0,
-            default_out_id: String::new(),
-            eq_profiles: std::collections::HashMap::new(),
-        });
+        let c = guard.get_or_insert_with(VolumeUiCache::default);
         c.default_out_seq = seq;
         c.default_out_id = id.clone();
     }
@@ -65,11 +147,7 @@ fn cached_eq_profiles(guid: &str) -> Vec<String> {
     }
     let list = crate::sys::eq::profiles(guid);
     if let Ok(mut guard) = VOLUME_CACHE.lock() {
-        let c = guard.get_or_insert_with(|| VolumeUiCache {
-            default_out_seq: 0,
-            default_out_id: String::new(),
-            eq_profiles: std::collections::HashMap::new(),
-        });
+        let c = guard.get_or_insert_with(VolumeUiCache::default);
         c.eq_profiles.insert(guid.to_string(), (Instant::now(), list.clone()));
     }
     list
@@ -78,12 +156,37 @@ fn cached_eq_profiles(guid: &str) -> Vec<String> {
 /// Alfinete de fixar.
 const PIN: [&[(f32, f32)]; 2] = [&[(9., 4.), (15., 4.), (14., 10.), (17., 13.), (7., 13.), (10., 10.), (9., 4.)], &[(12., 13.), (12., 20.)]];
 
-fn device_select(ui: &mut Ui, key: &str, r: Rect, list: &[audio::Device], cur: &str) -> Option<String> {
-    let mut opts = vec!["Padrão do Windows".to_string()];
-    opts.extend(list.iter().map(|d| d.name.clone()));
+fn device_select_cached(
+    ui: &mut Ui,
+    key: &str,
+    r: Rect,
+    list: &[audio::Device],
+    cached_opts: &[String],
+    cur: &str,
+    disconnected: bool,
+) -> Option<String> {
+    if disconnected {
+        let mut opts = Vec::with_capacity(list.len() + 2);
+        opts.push("Aparelho desconectado".to_string());
+        opts.push("Padrão do Windows".to_string());
+        opts.extend(list.iter().map(|d| d.name.clone()));
+        let mut sel = 0usize;
+        if ui.select(key, r, &opts, &mut sel) {
+            return match sel {
+                0 => None,
+                1 => Some(String::new()),
+                idx => list.get(idx - 2).map(|d| d.id.clone()),
+            };
+        }
+        return None;
+    }
     let mut sel = list.iter().position(|d| d.id == cur).map_or(0, |i| i + 1);
-    if ui.select(key, r, &opts, &mut sel) {
-        return Some(if sel == 0 { String::new() } else { list[sel - 1].id.clone() });
+    if ui.select(key, r, cached_opts, &mut sel) {
+        return if sel == 0 {
+            Some(String::new())
+        } else {
+            list.get(sel - 1).map(|d| d.id.clone())
+        };
     }
     None
 }
@@ -105,8 +208,53 @@ pub fn slide_pinned(app: &mut App, exe: &str, path: &str, v: f32) {
 
 fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inputs: &[audio::Device]) {
     flush_save(app);
-    // Mantém a correlação SFX (streams.bin <-> sessões ativas) atualizada para EQ por aplicativo.
-    crate::sys::eq::sync_stream_correlations(&app.sessions, &app.cfg.eq_apps, &app.cfg.snd_apps);
+
+    // Fingerprint estrutural O(N) para throttle do sync de EQ e cache de linhas sem alocar a 60 FPS.
+    let mut base_fp = 0xcbf2_9ce4_8422_2325u64;
+    base_fp = fnv_u64(base_fp, app.sessions.len() as u64);
+    for s in &app.sessions {
+        base_fp = fnv_u64(base_fp, s.pid as u64);
+        base_fp = fnv_mix(base_fp, s.exe.as_bytes());
+        base_fp = fnv_u64(base_fp, u64::from(s.active) | (u64::from(s.muted) << 1));
+    }
+    base_fp = fnv_u64(base_fp, app.cfg.snd_apps.len() as u64);
+    for a in &app.cfg.snd_apps {
+        base_fp = fnv_mix(base_fp, a.exe.as_bytes());
+        base_fp = fnv_mix(base_fp, a.output.as_bytes());
+        base_fp = fnv_mix(base_fp, a.input.as_bytes());
+        base_fp = fnv_u64(base_fp, u64::from(a.pinned));
+    }
+    base_fp = fnv_u64(base_fp, app.cfg.eq_apps.len() as u64);
+    for (e, p) in &app.cfg.eq_apps {
+        base_fp = fnv_mix(base_fp, e.as_bytes());
+        base_fp = fnv_mix(base_fp, p.as_bytes());
+    }
+    let eq_sync_fp = base_fp;
+    base_fp = fnv_u64(base_fp, outputs.len() as u64);
+    for d in outputs {
+        base_fp = fnv_mix(base_fp, d.id.as_bytes());
+        base_fp = fnv_mix(base_fp, d.name.as_bytes());
+    }
+    base_fp = fnv_u64(base_fp, inputs.len() as u64);
+    for d in inputs {
+        base_fp = fnv_mix(base_fp, d.id.as_bytes());
+        base_fp = fnv_mix(base_fp, d.name.as_bytes());
+    }
+
+    // Throttle de `sync_stream_correlations`: no máximo 1 Hz ou quando sessões/rotas/EQ mudarem.
+    let need_eq_sync = {
+        let mut g = VOLUME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let c = g.get_or_insert_with(VolumeUiCache::default);
+        let due = c.last_eq_sync.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) || c.last_eq_sync_fp != eq_sync_fp;
+        if due {
+            c.last_eq_sync = Some(Instant::now());
+            c.last_eq_sync_fp = eq_sync_fp;
+        }
+        due
+    };
+    if need_eq_sync {
+        crate::sys::eq::sync_stream_correlations(&app.sessions, &app.cfg.eq_apps, &app.cfg.snd_apps);
+    }
 
     let title_w = measure("Programas", 15.0, Weight::Semibold, None).0;
     let add_lbl = "+ Adicionar";
@@ -130,50 +278,216 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         None => {}
     }
 
-    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, s) in app.sessions.iter().enumerate() {
-        groups.entry(s.exe.to_ascii_lowercase()).or_default().push(i);
+    // Atualiza `all_rows` e contadores ANTES de desenhar as pílulas (elimina contagens `(0)` atrasadas).
+    let (mut query, mut filter_mode, all_cnt, active_cnt, routed_cnt) = {
+        let mut g = VOLUME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let c = g.get_or_insert_with(VolumeUiCache::default);
+        if c.base_fp != base_fp || (c.out_opts.is_empty() && !outputs.is_empty()) || (c.in_opts.is_empty() && !inputs.is_empty()) {
+            let out_ids: HashSet<&str> = outputs.iter().map(|d| d.id.as_str()).collect();
+            let in_ids: HashSet<&str> = inputs.iter().map(|d| d.id.as_str()).collect();
+
+            let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (i, s) in app.sessions.iter().enumerate() {
+                groups.entry(s.exe.to_ascii_lowercase()).or_default().push(i);
+            }
+            let mut all_rows: Vec<Row> = Vec::with_capacity(groups.len() + app.cfg.snd_apps.len());
+            let mut seen_exes: HashSet<String> = HashSet::with_capacity(groups.len());
+
+            for (key_low, idx) in groups {
+                seen_exes.insert(key_low);
+                let (exe, pid, name) = {
+                    let s = &app.sessions[idx[0]];
+                    (s.exe.clone(), s.pid, s.name.clone())
+                };
+                let path = app.path_of(&exe, pid).unwrap_or_default();
+                let saved = app.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(&exe));
+                let cur_eq = app
+                    .cfg
+                    .eq_apps
+                    .iter()
+                    .find(|e| e.0.eq_ignore_ascii_case(&exe))
+                    .map(|e| e.1.clone())
+                    .unwrap_or_default();
+                let (saved_out, saved_in, saved_vol, pinned) = match saved {
+                    Some(a) => (a.output.clone(), a.input.clone(), a.volume, a.pinned),
+                    None => (String::new(), String::new(), -1, false),
+                };
+                let out_disc = is_device_disconnected(&saved_out, &out_ids);
+                let in_disc = is_device_disconnected(&saved_in, &in_ids);
+                all_rows.push(Row {
+                    saved: saved.is_some(),
+                    pinned,
+                    exe,
+                    name,
+                    path,
+                    idx,
+                    saved_output: saved_out,
+                    saved_input: saved_in,
+                    saved_volume: saved_vol,
+                    cur_eq,
+                    out_disconnected: out_disc,
+                    in_disconnected: in_disc,
+                });
+            }
+            for a in &app.cfg.snd_apps {
+                if !seen_exes.contains(&a.exe.to_ascii_lowercase()) {
+                    let cur_eq = app
+                        .cfg
+                        .eq_apps
+                        .iter()
+                        .find(|e| e.0.eq_ignore_ascii_case(&a.exe))
+                        .map(|e| e.1.clone())
+                        .unwrap_or_default();
+                    let out_disc = is_device_disconnected(&a.output, &out_ids);
+                    let in_disc = is_device_disconnected(&a.input, &in_ids);
+                    all_rows.push(Row {
+                        exe: a.exe.clone(),
+                        name: app_name(&a.exe).to_string(),
+                        path: a.path.clone(),
+                        idx: Vec::new(),
+                        saved: true,
+                        pinned: a.pinned,
+                        saved_output: a.output.clone(),
+                        saved_input: a.input.clone(),
+                        saved_volume: a.volume,
+                        cur_eq,
+                        out_disconnected: out_disc,
+                        in_disconnected: in_disc,
+                    });
+                }
+            }
+            // Fixos primeiro, depois ordem alfabética.
+            all_rows.sort_by_key(|r| (!r.pinned, r.name.to_lowercase()));
+
+            c.all_count = all_rows.len();
+            c.active_count = all_rows.iter().filter(|r| !r.idx.is_empty()).count();
+            c.routed_count = all_rows
+                .iter()
+                .filter(|r| r.pinned || !r.saved_output.is_empty() || !r.saved_input.is_empty() || !r.cur_eq.is_empty())
+                .count();
+            c.all_rows = all_rows;
+
+            let mut oo = Vec::with_capacity(outputs.len() + 1);
+            oo.push("Padrão do Windows".to_string());
+            oo.extend(outputs.iter().map(|d| d.name.clone()));
+            c.out_opts = Arc::from(oo);
+
+            let mut io = Vec::with_capacity(inputs.len() + 1);
+            io.push("Padrão do Windows".to_string());
+            io.extend(inputs.iter().map(|d| d.name.clone()));
+            c.in_opts = Arc::from(io);
+
+            c.base_fp = base_fp;
+            c.rows_fp = 0; // força refiltrar abaixo
+        }
+        (c.search_query.clone(), c.filter_mode, c.all_count, c.active_count, c.routed_count)
+    };
+
+    let bar_y = t.y + 46.0;
+    let lbl_all = format!("Todos ({all_cnt})");
+    let lbl_act = format!("Ativos agora ({active_cnt})");
+    let lbl_rtd = format!("Fixados / Com rota ({routed_cnt})");
+    let pw_all = Ui::pill_chip_raw_w(&lbl_all);
+    let pw_act = Ui::pill_chip_raw_w(&lbl_act);
+    let pw_rtd = Ui::pill_chip_raw_w(&lbl_rtd);
+    let pills_total = pw_all + pw_act + pw_rtd + 12.0;
+    let search_w = (t.w - 32.0 - pills_total - 12.0).clamp(150.0, 320.0);
+    let search_r = rect(t.x + 16.0, bar_y, search_w, 30.0);
+    let query_changed = ui.search("snd-q", search_r, &mut query, "Buscar programa…");
+    let mut px = search_r.right() + 10.0;
+    let mut filter_changed = false;
+    if px + pw_all <= t.right() - 12.0 {
+        if ui.pill_chip_raw("snd-f-all", rect(px, bar_y + 2.0, pw_all, 26.0), &lbl_all, filter_mode == 0, ACCENT) {
+            filter_mode = 0;
+            filter_changed = true;
+        }
+        px += pw_all + 6.0;
     }
-    let mut rows: Vec<Row> = Vec::new();
-    for idx in groups.values() {
-        let (exe, pid, name) = {
-            let s = &app.sessions[idx[0]];
-            (s.exe.clone(), s.pid, s.name.clone())
-        };
-        let path = app.path_of(&exe, pid).unwrap_or_default();
-        let saved = app.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(&exe));
-        rows.push(Row { saved: saved.is_some(), pinned: saved.is_some_and(|a| a.pinned), exe, name, path, idx: idx.clone() });
+    if px + pw_act <= t.right() - 12.0 {
+        if ui.pill_chip_raw("snd-f-act", rect(px, bar_y + 2.0, pw_act, 26.0), &lbl_act, filter_mode == 1, OK) {
+            filter_mode = 1;
+            filter_changed = true;
+        }
+        px += pw_act + 6.0;
     }
-    for a in &app.cfg.snd_apps {
-        if !rows.iter().any(|r| r.exe.eq_ignore_ascii_case(&a.exe)) {
-            rows.push(Row { exe: a.exe.clone(), name: app_name(&a.exe).to_string(), path: a.path.clone(), idx: Vec::new(), saved: true, pinned: a.pinned });
+    if px + pw_rtd <= t.right() - 12.0 {
+        if ui.pill_chip_raw("snd-f-rtd", rect(px, bar_y + 2.0, pw_rtd, 26.0), &lbl_rtd, filter_mode == 2, VIOLET) {
+            filter_mode = 2;
+            filter_changed = true;
         }
     }
-    // Fixos primeiro.
-    rows.sort_by_key(|r| (!r.pinned, r.name.to_lowercase()));
+
+    let rows_fp = fnv_u64(fnv_mix(base_fp, query.as_bytes()), filter_mode as u64);
+
+    // Zero clones profundos por quadro: `Arc::clone` O(1) quando o filtro/geração não mudou.
+    let (rows, out_opts, in_opts) = {
+        let mut g = VOLUME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let c = g.get_or_insert_with(VolumeUiCache::default);
+        if query_changed {
+            c.search_query = query.clone();
+        }
+        if filter_changed {
+            c.filter_mode = filter_mode;
+        }
+        if c.rows_fp != rows_fp {
+            let filtered: Vec<Row> = c
+                .all_rows
+                .iter()
+                .filter(|r| {
+                    let running = !r.idx.is_empty();
+                    let active = r.idx.iter().any(|&i| app.sessions.get(i).is_some_and(|s| s.active));
+                    let has_route = !r.saved_output.is_empty() || !r.saved_input.is_empty() || !r.cur_eq.is_empty();
+                    row_matches_filter(&r.name, &r.exe, running, active, r.pinned, has_route, filter_mode, &query)
+                })
+                .cloned()
+                .collect();
+            c.rows = Arc::from(filtered);
+            c.rows_fp = rows_fp;
+        }
+        (Arc::clone(&c.rows), Arc::clone(&c.out_opts), Arc::clone(&c.in_opts))
+    };
+
     if rows.is_empty() {
-        let emp = rect(t.x + 16.0, t.y + 48.0, (t.w - 32.0).max(120.0), 54.0);
+        let emp = rect(t.x + 16.0, t.y + 86.0, (t.w - 32.0).max(120.0), 54.0);
         ui.c.round(emp, 10.0, BG.lerp(CARD, 0.55));
         ui.c.round_line(emp, 10.0, LINE, 1.0);
-        ui.c.text_fit(emp.inset_xy(16.0, 0.0), "Nenhum programa com som agora.", 13.5, MUTED, Align::Left, Weight::Regular);
+        let msg = if all_cnt == 0 {
+            "Nenhum programa com som agora."
+        } else {
+            "Nenhum programa encontrado para este filtro ou busca."
+        };
+        ui.c.text_fit(emp.inset_xy(16.0, 0.0), msg, 13.5, MUTED, Align::Left, Weight::Regular);
         return;
     }
 
     let default_out_id = cached_default_out_id();
-    let list = rect(t.x + 10.0, t.y + 48.0, (t.w - 22.0).max(200.0), (t.h - 56.0).max(80.0));
+    let list = rect(t.x + 10.0, t.y + 86.0, (t.w - 22.0).max(200.0), (t.h - 94.0).max(80.0));
     let row_h = 108.0;
     ui.begin_scroll("snd", list, rows.len() as f32 * row_h);
+
+    // Viewport row culling baseado em `ui.scroll_y()` (desenha apenas linhas visíveis + margem de 1 linha).
+    let scroll = ui.scroll_y();
+    let first = ((scroll / row_h).floor() as isize - 1).max(0) as usize;
+    let vis_count = ((list.h / row_h).ceil() as usize) + 3;
+    let last = (first + vis_count).min(rows.len());
+
     let mut remove = None;
     let mut changed = None;
+    let mut reset_disc: Option<(String, bool, bool)> = None;
     let mut eq_changed: Option<(String, String)> = None;
     let mut pin = None;
-    for (i, r) in rows.iter().enumerate() {
+
+    for (i, r) in rows.iter().enumerate().take(last).skip(first) {
         let y = list.y + i as f32 * row_h;
         let row_r = rect(list.x, y, list.w, row_h - 8.0);
         let focused = r.exe.eq_ignore_ascii_case(&app.fg_exe);
         let row_hover = ui.is_hover(row_r);
+        let any_disc = r.out_disconnected || r.in_disconnected;
         if focused {
             ui.card_on(row_r);
+        } else if any_disc {
+            ui.c.round(row_r, 10.0, if row_hover { CARD2 } else { BG.lerp(CARD, 0.55) });
+            ui.c.round_line(row_r, 10.0, WARN.alpha(0.45), 1.0);
         } else if row_hover {
             ui.c.round(row_r, 10.0, CARD2);
             ui.c.round_line(row_r, 10.0, BORDER2, 1.0);
@@ -182,9 +496,9 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
             ui.c.round_line(row_r, 10.0, LINE, 1.0);
         }
         ui.file_icon(&r.path, &r.name, rect(row_r.x + 12.0, y + 13.0, 28.0, 28.0));
-        let running = !r.idx.is_empty();
-        let muted = running && r.idx.iter().all(|i| app.sessions[*i].muted);
-        let active = r.idx.iter().any(|i| app.sessions[*i].active);
+        let running = !r.idx.is_empty() && r.idx.iter().all(|&j| j < app.sessions.len());
+        let muted = running && r.idx.iter().all(|&j| app.sessions[j].muted);
+        let active = running && r.idx.iter().any(|&j| app.sessions[j].active);
         let (state, state_col) = if !running {
             (if r.pinned { "Fixo, fechado" } else { "Sem som agora" }, MUTED)
         } else if muted {
@@ -196,7 +510,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         } else {
             ("Parado", MUTED)
         };
-        let info_w = (row_r.w * 0.25).clamp(156.0, 210.0);
+        let info_w = (row_r.w * 0.28).clamp(168.0, 250.0);
         ui.c.text_fit_raw(
             rect(row_r.x + 48.0, y + 7.0, info_w, 20.0),
             &r.name,
@@ -205,23 +519,25 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
             Align::Left,
             if running || focused { Weight::Semibold } else { Weight::Regular },
         );
-        let saved = app.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(&r.exe)).cloned().unwrap_or_default();
-        let cur_eq = app
-            .cfg
-            .eq_apps
-            .iter()
-            .find(|e| e.0.eq_ignore_ascii_case(&r.exe))
-            .map(|e| e.1.clone())
-            .unwrap_or_default();
-        let has_eq = !cur_eq.is_empty();
+        let has_eq = !r.cur_eq.is_empty();
         let badge_max = row_r.x + 48.0 + info_w;
         let mut bx = row_r.x + 48.0;
-        let sbw = (measure(state, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-        if bx + sbw <= badge_max {
-            bx += ui.badge(bx, y + 29.0, 20.0, state, state_col) + 5.0;
+        if any_disc {
+            let disc_w = (measure("Aparelho desconectado", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            if bx + disc_w <= badge_max {
+                bx += ui.badge(bx, y + 29.0, 20.0, "Aparelho desconectado", WARN) + 5.0;
+            } else {
+                ui.c.text_fit(rect(bx, y + 29.0, info_w, 20.0), "Aparelho desconectado", 12.0, WARN, Align::Left, Weight::Semibold);
+                bx = badge_max;
+            }
         } else {
-            ui.c.text_fit(rect(bx, y + 29.0, info_w, 20.0), state, 12.0, state_col, Align::Left, Weight::Semibold);
-            bx = badge_max;
+            let sbw = (measure(state, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
+            if bx + sbw <= badge_max {
+                bx += ui.badge(bx, y + 29.0, 20.0, state, state_col) + 5.0;
+            } else {
+                ui.c.text_fit(rect(bx, y + 29.0, info_w, 20.0), state, 12.0, state_col, Align::Left, Weight::Semibold);
+                bx = badge_max;
+            }
         }
         if has_eq {
             let ew = (measure_raw("EQ", 11.5, Weight::Semibold) + 18.0).max(28.0);
@@ -229,7 +545,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
                 bx += ui.badge_raw(bx, y + 29.0, 20.0, "EQ", VIOLET) + 5.0;
             }
         }
-        if running && saved.output.is_empty() && !focused && !muted {
+        if !any_disc && running && r.saved_output.is_empty() && !focused && !muted {
             let dw = (measure("Padrão", 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
             if bx + dw <= badge_max {
                 ui.badge(bx, y + 29.0, 20.0, "Padrão", ACCENT);
@@ -250,24 +566,38 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         if ui.hit(&format!("sp{}", r.exe), pb) {
             pin = Some((r.exe.clone(), r.path.clone(), !r.pinned, running.then(|| app.sessions[r.idx[0]].volume)));
         }
+        let rst_w = if any_disc { 112.0 } else { 0.0 };
         let sx = pb.right() + 14.0;
-        let right_reserve = if running { 116.0 } else { 64.0 };
-        let sw = (row_r.right() - sx - right_reserve).max(90.0);
-        let kept = app.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(&r.exe)).map_or(-1, |a| a.volume);
+        let right_reserve = (if running { 116.0 } else { 64.0 }) + if any_disc { rst_w + 8.0 } else { 0.0 };
+        let sw = (row_r.right() - sx - right_reserve).max(70.0);
+        let kept = if r.pinned {
+            app.cfg.snd_apps.iter().find(|a| a.exe.eq_ignore_ascii_case(&r.exe)).map_or(r.saved_volume, |a| a.volume)
+        } else {
+            r.saved_volume
+        };
         if running || (r.pinned && kept >= 0) {
             let mut v = if running { app.sessions[r.idx[0]].volume } else { kept as f32 / 100.0 };
             if ui.slider(&format!("s{}", r.exe), rect(sx, y + 15.0, sw, 24.0), &mut v) {
-                for j in &r.idx {
-                    app.sessions[*j].set_volume(v);
-                    app.sessions[*j].volume = v;
+                for &j in &r.idx {
+                    app.sessions[j].set_volume(v);
+                    app.sessions[j].volume = v;
                 }
                 if r.pinned {
                     slide_pinned(app, &r.exe, &r.path, v);
                 }
             }
-            let t = format!("{:.0}%", v * 100.0);
+            let pct_txt = format!("{:.0}%", v * 100.0);
             let pct_col = if muted { REC } else if focused || v >= 0.85 { ACCENT } else { TEXT };
-            ui.c.text_raw(rect(sx + sw + 8.0, y + 1.0, 44.0, 52.0), &t, 13.5, pct_col, Align::Right, Weight::Semibold);
+            ui.c.text_raw(rect(sx + sw + 8.0, y + 1.0, 44.0, 52.0), &pct_txt, 13.5, pct_col, Align::Right, Weight::Semibold);
+        }
+        // Botão de 1 clique para restaurar aparelho desconectado ao Padrão do Windows.
+        if any_disc {
+            let rx = row_r.right() - (if running { 52.0 + 8.0 + rst_w } else { 12.0 + rst_w });
+            let rr = rect(rx, y + 11.0, rst_w, 32.0);
+            if ui.button_tone(&format!("srst-{}", r.exe), rr, "Usar padrão", WARN, true) {
+                reset_disc = Some((r.exe.clone(), r.out_disconnected, r.in_disconnected));
+            }
+            ui.tip(rr, "Restaura a rota desconectada para o Padrão do Windows");
         }
         if running {
             let b = rect(row_r.right() - 52.0, y + 8.0, 40.0, 38.0);
@@ -278,9 +608,9 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
             ui.c.icon(b.x + 10.0, b.y + 9.0, 20.0, &[&[(4., 9.), (4., 15.), (8., 15.), (13., 19.), (13., 5.), (8., 9.), (4., 9.)], &[(17., 9.5), (21., 14.5)], &[(21., 9.5), (17., 14.5)]], ic);
             ui.tip(b, if muted { "Ativar som" } else { "Silenciar programa" });
             if ui.hit(&format!("m{}", r.exe), b) {
-                for j in &r.idx {
-                    app.sessions[*j].set_mute(!muted);
-                    app.sessions[*j].muted = !muted;
+                for &j in &r.idx {
+                    app.sessions[j].set_mute(!muted);
+                    app.sessions[j].muted = !muted;
                 }
             }
         }
@@ -293,25 +623,46 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
         let eq_w = (avail * 0.28).clamp(112.0, 180.0);
         let fw = ((avail - eq_w) / 2.0).max(80.0);
         let fy = y + 57.0;
-        ui.c.text_fit(rect(row_r.x + 12.0, fy, out_lw, 34.0), "Saída", 12.0, MUTED, Align::Left, Weight::Regular);
-        if let Some(id) = device_select(ui, &format!("o{}", r.exe), rect(row_r.x + 12.0 + out_lw + 4.0, fy, fw, 34.0), outputs, &saved.output) {
+        ui.c.text_fit(
+            rect(row_r.x + 12.0, fy, out_lw, 34.0),
+            "Saída",
+            12.0,
+            if r.out_disconnected { WARN } else { MUTED },
+            Align::Left,
+            if r.out_disconnected { Weight::Semibold } else { Weight::Regular },
+        );
+        if let Some(id) = device_select_cached(ui, &format!("o{}", r.exe), rect(row_r.x + 12.0 + out_lw + 4.0, fy, fw, 34.0), outputs, &out_opts, &r.saved_output, r.out_disconnected) {
             changed = Some((r.exe.clone(), r.path.clone(), false, id));
         }
         let ix = row_r.x + 12.0 + out_lw + 4.0 + fw + 10.0;
-        ui.c.text_fit(rect(ix, fy, in_lw, 34.0), "Entrada", 12.0, MUTED, Align::Left, Weight::Regular);
-        if let Some(id) = device_select(ui, &format!("i{}", r.exe), rect(ix + in_lw + 4.0, fy, fw, 34.0), inputs, &saved.input) {
+        ui.c.text_fit(
+            rect(ix, fy, in_lw, 34.0),
+            "Entrada",
+            12.0,
+            if r.in_disconnected { WARN } else { MUTED },
+            Align::Left,
+            if r.in_disconnected { Weight::Semibold } else { Weight::Regular },
+        );
+        if let Some(id) = device_select_cached(ui, &format!("i{}", r.exe), rect(ix + in_lw + 4.0, fy, fw, 34.0), inputs, &in_opts, &r.saved_input, r.in_disconnected) {
             changed = Some((r.exe.clone(), r.path.clone(), true, id));
         }
         let ex = ix + in_lw + 4.0 + fw + 10.0;
         ui.c.text_fit(rect(ex, fy, eq_lw, 34.0), "EQ", 12.0, if has_eq { VIOLET } else { MUTED }, Align::Left, if has_eq { Weight::Semibold } else { Weight::Regular });
-        let target_dev = if saved.output.is_empty() { default_out_id.as_str() } else { saved.output.as_str() };
+        let target_dev = if r.saved_output.is_empty() || r.out_disconnected {
+            default_out_id.as_str()
+        } else {
+            r.saved_output.as_str()
+        };
         let eq_profiles = cached_eq_profiles(&crate::sys::eq::guid_of(target_dev));
         let mut eq_opts = vec![crate::i18n::tr("Padrão do aparelho").into_owned()];
         eq_opts.extend(eq_profiles.iter().cloned());
-        let mut eq_sel = eq_profiles.iter().position(|p| *p == cur_eq).map_or(0, |p| p + 1);
+        let mut eq_sel = eq_profiles.iter().position(|p| *p == r.cur_eq).map_or(0, |p| p + 1);
         if ui.select(&format!("eqapp-{}", r.exe), rect(ex + eq_lw + 4.0, fy, eq_w, 34.0), &eq_opts, &mut eq_sel) {
-            let chosen = if eq_sel == 0 { String::new() } else { eq_profiles[eq_sel - 1].clone() };
-            eq_changed = Some((r.exe.clone(), chosen));
+            if eq_sel == 0 {
+                eq_changed = Some((r.exe.clone(), String::new()));
+            } else if let Some(chosen) = eq_profiles.get(eq_sel - 1) {
+                eq_changed = Some((r.exe.clone(), chosen.clone()));
+            }
         }
         if r.saved {
             let b = rect(row_r.right() - 36.0, fy + 5.0, 24.0, 24.0);
@@ -332,6 +683,22 @@ fn draw_list(ui: &mut Ui, app: &mut App, t: Rect, outputs: &[audio::Device], inp
     }
     if let Some((exe, path, input, id)) = changed {
         set_device(app, &exe, &path, input, id);
+    }
+    if let Some((exe, reset_out, reset_in)) = reset_disc {
+        let e = app.cfg.snd_entry(&exe, "");
+        if reset_out {
+            e.output.clear();
+        }
+        if reset_in {
+            e.input.clear();
+        }
+        let empty = !e.pinned && e.output.is_empty() && e.input.is_empty();
+        app.route_app(&exe);
+        if empty {
+            app.cfg.snd_apps.retain(|a| !a.exe.eq_ignore_ascii_case(&exe));
+        }
+        app.cfg.save();
+        app.toast.info("Rota desconectada restaurada para o Padrão do Windows");
     }
     if let Some((exe, prof)) = eq_changed {
         app.cfg.eq_apps.retain(|(e, _)| !e.eq_ignore_ascii_case(&exe));
@@ -882,13 +1249,610 @@ fn draw_latency(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.end_scroll();
 }
 
-/// Abas da página: Programas, Equalizador e Atraso.
+// ---------------------------------------------------------------------------------------------
+// Aba "Microfone" (Estúdio WASAPI: Ganho/Mudo, Medidor dBFS, Alerta BT HFP, Privacidade,
+// Teste de Voz 3 s em RAM, Retorno de Voz e Auto-Ducking Reversível)
+
+struct MicUi {
+    ext: audio::MicExtConfig,
+    mic_id: String,
+    default_cap_id: String,
+    vol: f32,
+    muted: bool,
+    vol_at: Option<Instant>,
+    save_at: Option<Instant>,
+    bt_hfp: audio::BtHfpStatus,
+    bt_at: Option<Instant>,
+    cap_sessions: Vec<audio::CaptureSessionInfo>,
+    cap_at: Option<Instant>,
+    body_h: f32,
+}
+
+static MIC_UI: Mutex<Option<MicUi>> = Mutex::new(None);
+
+fn dbfs_to_norm(dbfs: f32) -> f32 {
+    if !dbfs.is_finite() {
+        return 0.0;
+    }
+    ((dbfs - audio::METER_FLOOR_DB) / (0.0 - audio::METER_FLOOR_DB)).clamp(0.0, 1.0)
+}
+
+fn draw_dbfs_meter(ui: &Ui, r: Rect, meter: audio::MicMeterSnapshot) {
+    // Trilho de fundo escuro + marcações de zona verde / âmbar / vermelha.
+    let bar_h = 18.0;
+    let bar = rect(r.x, r.y, r.w, bar_h);
+    ui.c.round(bar, 6.0, BG);
+    ui.c.round_line(bar, 6.0, BORDER, 1.0);
+
+    let peak_norm = dbfs_to_norm(meter.peak_dbfs);
+    let rms_norm = dbfs_to_norm(meter.rms_dbfs);
+    let hold_norm = dbfs_to_norm(meter.peak_hold_dbfs);
+    let inner = bar.inset(2.0);
+
+    // Zonas de referência (-60..-12 dB = 0..0.80 verde, -12..-3 dB = 0.80..0.95 âmbar, -3..0 dB = 0.95..1.00 vermelho).
+    const GREEN_END: f32 = 0.80;
+    const AMBER_END: f32 = 0.95;
+
+    let draw_seg = |frac: f32, alpha: f32| {
+        if frac <= 0.002 {
+            return;
+        }
+        let g = frac.min(GREEN_END);
+        if g > 0.0 {
+            ui.c.round(rect(inner.x, inner.y, inner.w * g, inner.h), 4.0, OK.alpha(alpha));
+        }
+        if frac > GREEN_END {
+            let a = frac.min(AMBER_END) - GREEN_END;
+            if a > 0.0 {
+                ui.c.fill(rect(inner.x + inner.w * GREEN_END, inner.y, inner.w * a, inner.h), WARN.alpha(alpha));
+            }
+        }
+        if frac > AMBER_END {
+            let red = frac - AMBER_END;
+            if red > 0.0 {
+                ui.c.round(rect(inner.x + inner.w * AMBER_END, inner.y, inner.w * red, inner.h), 4.0, REC.alpha(alpha));
+            }
+        }
+    };
+
+    // Pico instantâneo em cor translúcida e RMS em cor cheia para leitura estilo estúdio.
+    draw_seg(peak_norm, 0.45);
+    draw_seg(rms_norm.min(peak_norm), 0.92);
+
+    // Marcador de peak-hold.
+    if hold_norm > 0.01 {
+        let hx = inner.x + inner.w * hold_norm;
+        let hcol = if meter.clipping || meter.peak_hold_dbfs >= -3.0 {
+            REC
+        } else if meter.peak_hold_dbfs >= -12.0 {
+            WARN
+        } else {
+            WHITE
+        };
+        ui.c.round(rect((hx - 1.5).max(inner.x), inner.y - 1.0, 3.0, inner.h + 2.0), 1.5, hcol);
+    }
+
+    // Escala graduada (-60, -40, -24, -12, -6, -3, 0 dB) sem sobreposição em larguras estreitas.
+    let tick_y = bar.bottom() + 4.0;
+    for &db in &[-60.0f32, -40.0, -24.0, -12.0, -6.0, -3.0, 0.0] {
+        let f = dbfs_to_norm(db);
+        let tx = inner.x + inner.w * f;
+        let col = if db >= -3.0 { REC } else if db >= -12.0 { WARN } else { MUTED };
+        ui.c.line(tx, bar.bottom() + 1.0, tx, bar.bottom() + 5.0, col.alpha(0.75), 1.0);
+        if db == -3.0 && inner.w < 720.0 {
+            continue;
+        }
+        let lbl = if db == 0.0 { "0 dB".to_string() } else { format!("{db:.0}") };
+        let (lx, lw, align) = if db <= -60.0 {
+            (tx, 30.0, Align::Left)
+        } else if db >= 0.0 {
+            (tx - 36.0, 36.0, Align::Right)
+        } else {
+            (tx - 13.0, 26.0, Align::Center)
+        };
+        ui.c.text_raw(rect(lx, tick_y + 2.0, lw, 14.0), &lbl, 10.5, col, align, Weight::Regular);
+    }
+}
+
+enum MicAction {
+    SetDefaultBtFix(String, String),
+    SetDefault(String),
+    SetSidetone(bool, String, f32),
+    StartVoiceTest(String),
+    StopVoiceTest,
+    ConfigureDuck(bool, u8, f32),
+    RestoreDucked,
+    SetCapMute(u32, String, bool),
+    Reveal(String),
+    SaveExt(audio::MicExtConfig),
+}
+
+fn draw_microphone(ui: &mut Ui, app: &mut App, a: Rect) {
+    let inputs = audio::devices(true);
+    if inputs.is_empty() {
+        ui.card(rect(a.x, a.y, a.w, 88.0));
+        ui.label(rect(a.x + 16.0, a.y + 34.0, a.w - 32.0, 20.0), "Nenhum microfone conectado agora.", MUTED);
+        return;
+    }
+
+    let hwnd_raw = {
+        let p = (app.paint_window.0).0 as isize;
+        if p != 0 { p } else { app.main.as_ref().map_or(0, |m| m.hwnd.0 as isize) }
+    };
+
+    let mut actions: Vec<MicAction> = Vec::new();
+    let mut init_duck: Option<(u8, f32)> = None;
+
+    {
+        let mut guard = MIC_UI.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(|| {
+            let ext = audio::load_mic_ext();
+            if ext.auto_duck_enabled {
+                init_duck = Some((ext.duck_target_pct, ext.duck_threshold_dbfs));
+            }
+            MicUi {
+                mic_id: ext.selected_mic_id.clone(),
+                default_cap_id: String::new(),
+                ext,
+                vol: 1.0,
+                muted: false,
+                vol_at: None,
+                save_at: None,
+                bt_hfp: audio::BtHfpStatus::default(),
+                bt_at: None,
+                cap_sessions: Vec::new(),
+                cap_at: None,
+                body_h: 820.0,
+            }
+        });
+
+        // Gravação com debounce (~500 ms) para não disparar escrita síncrona em disco a cada pixel do slider.
+        if st.save_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(500)) {
+            st.save_at = None;
+            actions.push(MicAction::SaveExt(st.ext.clone()));
+        }
+
+        if !inputs.iter().any(|d| d.id == st.mic_id) {
+            let def_now = audio::default_id(true).unwrap_or_default();
+            st.default_cap_id = def_now.clone();
+            st.mic_id = if inputs.iter().any(|d| d.id == def_now) {
+                def_now
+            } else {
+                inputs[0].id.clone()
+            };
+            st.vol_at = None;
+            st.bt_at = None;
+        }
+
+        // Atualiza volume/mudo + padrão de captura (4 Hz), sessões ativas (1 Hz) e alerta Bluetooth HFP (0,7 Hz).
+        if st.vol_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+            if let Some((v, m)) = audio::mic_volume_mute(&st.mic_id) {
+                st.vol = v;
+                st.muted = m;
+            }
+            st.default_cap_id = audio::default_id(true).unwrap_or_default();
+            st.vol_at = Some(Instant::now());
+        }
+        if st.cap_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            st.cap_sessions = audio::active_capture_sessions();
+            st.cap_at = Some(Instant::now());
+        }
+        if st.bt_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500)) {
+            st.bt_hfp = audio::check_bt_hfp_status(&st.mic_id, st.cap_sessions.len());
+            st.bt_at = Some(Instant::now());
+        }
+
+        let meter = audio::mic_meter_touch(&st.mic_id, hwnd_raw);
+        let voice_state = audio::voice_test_state();
+        let sidetone_on = audio::sidetone_active();
+        let duck_active_cnt = audio::auto_duck_active_count();
+        let is_default_mic = st.default_cap_id == st.mic_id;
+
+        let scroll_r = rect(a.x, a.y, a.w - 10.0, a.h);
+        ui.begin_scroll("snd-mic-scroll", scroll_r, st.body_h);
+        let rw = scroll_r.w - 2.0;
+        let mut y = a.y;
+
+        // Banner de alerta Bluetooth Hands-Free (HFP / AG Audio) + troca em 1 clique.
+        if st.bt_hfp.degraded {
+            let has_alt = st.bt_hfp.alt_mic_id.is_some();
+            let bh = Ui::banner_h(rw, "Bluetooth em modo Hands-Free (áudio estéreo degradado)", &st.bt_hfp.reason)
+                + if has_alt { 46.0 } else { 4.0 };
+            let br = rect(a.x, y, rw, bh);
+            ui.banner(br, "Bluetooth em modo Hands-Free (áudio estéreo degradado)", &st.bt_hfp.reason, WARN);
+            if let (Some(alt_id), Some(alt_name)) = (st.bt_hfp.alt_mic_id.clone(), st.bt_hfp.alt_mic_name.clone()) {
+                let btn_lbl = format!("Trocar microfone para manter áudio estéreo HD ({alt_name})");
+                let btn_w = (measure_raw(&btn_lbl, 13.0, Weight::Semibold) + 28.0).min(br.w - 28.0).max(260.0);
+                if ui.button_tone("mic-bt-fix", rect(br.x + 14.0, br.bottom() - 40.0, btn_w, 32.0), &btn_lbl, WARN, true) {
+                    actions.push(MicAction::SetDefaultBtFix(alt_id, alt_name));
+                }
+            }
+            y = br.bottom() + 12.0;
+        }
+
+        // Cartão 1: Seletor de Microfone, Ganho, Mudo Global e Medidor dBFS ao Vivo.
+        let c1 = rect(a.x, y, rw, 212.0);
+        ui.card_hero(c1);
+        ui.title(rect(c1.x + 16.0, c1.y + 12.0, 220.0, 22.0), "Microfone e ganho");
+
+        let def_btn_w = 136.0;
+        let mic_sel_r = rect(c1.x + 16.0, c1.y + 42.0, (c1.w - 44.0 - def_btn_w).max(180.0), 34.0);
+        let def_btn_r = rect(c1.right() - 16.0 - def_btn_w, c1.y + 42.0, def_btn_w, 34.0);
+        if is_default_mic {
+            ui.button_tone("mic-set-def", def_btn_r, "Padrão ativo", OK, false);
+        } else if ui.button("mic-set-def", def_btn_r, "Tornar padrão", false) {
+            actions.push(MicAction::SetDefault(st.mic_id.clone()));
+        }
+
+        // Controle de ganho + botão de mudo global.
+        let mute_w = 122.0;
+        let gain_y = c1.y + 90.0;
+        ui.c.text_fit(rect(c1.x + 16.0, gain_y, 70.0, 28.0), "Ganho", 13.0, TEXT2, Align::Left, Weight::Semibold);
+        let slider_x = c1.x + 92.0;
+        let slider_w = (c1.w - 92.0 - 16.0 - 54.0 - mute_w - 16.0).max(120.0);
+        let mut vol = st.vol;
+        if ui.slider("mic-gain", rect(slider_x, gain_y + 2.0, slider_w, 24.0), &mut vol) {
+            st.vol = vol;
+            let _ = audio::set_mic_volume(&st.mic_id, vol);
+            st.vol_at = Some(Instant::now());
+        }
+        let vol_pct = format!("{:.0}%", st.vol * 100.0);
+        ui.c.text_raw(
+            rect(slider_x + slider_w + 6.0, gain_y, 46.0, 28.0),
+            &vol_pct,
+            13.5,
+            if st.muted { REC } else { TEXT },
+            Align::Right,
+            Weight::Semibold,
+        );
+        let mute_r = rect(c1.right() - 16.0 - mute_w, gain_y - 2.0, mute_w, 32.0);
+        if ui.button_tone("mic-mute", mute_r, if st.muted { "Mudo (ligar)" } else { "Silenciar mic" }, if st.muted { REC } else { ACCENT }, true) {
+            let next = !st.muted;
+            if audio::set_mic_mute(&st.mic_id, next) {
+                st.muted = next;
+                st.vol_at = Some(Instant::now());
+            }
+        }
+
+        // Cabeçalho do medidor dBFS + alerta de clipping.
+        let meter_hdr_y = c1.y + 132.0;
+        let meter_lbl = if meter.active {
+            format!(
+                "Nível ao vivo: {:.1} dBFS · Pico segurado: {:.1} dBFS{}",
+                meter.peak_dbfs,
+                meter.peak_hold_dbfs,
+                if meter.from_capture_stream { " (PCM direto)" } else { "" }
+            )
+        } else {
+            "Nível ao vivo: aguardando sinal…".to_string()
+        };
+        ui.c.text_fit_raw(rect(c1.x + 16.0, meter_hdr_y, (c1.w - 240.0).max(160.0), 20.0), &meter_lbl, 12.0, TEXT2, Align::Left, Weight::Semibold);
+        if meter.clipping {
+            let clip_lbl = "Clipando! Reduza o ganho";
+            let cw = (measure(clip_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(40.0);
+            ui.badge(c1.right() - 16.0 - cw, meter_hdr_y - 1.0, 20.0, clip_lbl, REC);
+        } else if st.muted {
+            let ml = "Microfone silenciado";
+            let mw = (measure(ml, 11.5, Weight::Semibold, None).0 + 18.0).max(40.0);
+            ui.badge(c1.right() - 16.0 - mw, meter_hdr_y - 1.0, 20.0, ml, WARN);
+        }
+
+        draw_dbfs_meter(ui, rect(c1.x + 16.0, c1.y + 158.0, c1.w - 32.0, 42.0), meter);
+        y = c1.bottom() + 12.0;
+
+        // Cartão 2: Teste de Voz 3 s em RAM (esq.) + Retorno de Voz / Sidetone (dir.).
+        let half_w = ((rw - 12.0) / 2.0).floor();
+        let c2_h = 178.0;
+        let c2_l = rect(a.x, y, half_w, c2_h);
+        let c2_r = rect(c2_l.right() + 12.0, y, rw - half_w - 12.0, c2_h);
+        ui.card(c2_l);
+        ui.card(c2_r);
+
+        // Esquerda: Gravar e Ouvir 3 s (RAM-only).
+        ui.title(rect(c2_l.x + 16.0, c2_l.y + 12.0, c2_l.w - 32.0, 22.0), "Teste de voz (3 s em RAM)");
+        ui.c.text_wrap(
+            rect(c2_l.x + 16.0, c2_l.y + 38.0, c2_l.w - 32.0, 34.0),
+            "Grava 3 s na memória RAM (zero arquivos no disco, memória zerada ao fim) e toca de volta para conferir sua voz.",
+            11.5,
+            MUTED,
+            Weight::Regular,
+        );
+        let vt_busy = matches!(voice_state, audio::VoiceTestState::Recording { .. } | audio::VoiceTestState::Playing { .. });
+        match &voice_state {
+            audio::VoiceTestState::Idle => {
+                ui.c.text_fit(rect(c2_l.x + 16.0, c2_l.y + 82.0, c2_l.w - 32.0, 20.0), "Pronto para testar nível e ruído de fundo.", 12.0, TEXT2, Align::Left, Weight::Regular);
+            }
+            audio::VoiceTestState::Recording { progress } => {
+                ui.c.text_fit_raw(rect(c2_l.x + 16.0, c2_l.y + 76.0, c2_l.w - 32.0, 18.0), &format!("Gravando 3 s… {:.0}%", progress * 100.0), 12.0, REC, Align::Left, Weight::Semibold);
+                ui.progress_bar(rect(c2_l.x + 16.0, c2_l.y + 98.0, c2_l.w - 32.0, 10.0), *progress, REC);
+            }
+            audio::VoiceTestState::Playing { progress, peak_dbfs, noise_floor_dbfs } => {
+                ui.c.text_fit_raw(
+                    rect(c2_l.x + 16.0, c2_l.y + 76.0, c2_l.w - 32.0, 18.0),
+                    &format!("Reproduzindo… {:.0}% · Pico {peak_dbfs:.1} dBFS · Ruído {noise_floor_dbfs:.1} dBFS", progress * 100.0),
+                    12.0,
+                    ACCENT,
+                    Align::Left,
+                    Weight::Semibold,
+                );
+                ui.progress_bar(rect(c2_l.x + 16.0, c2_l.y + 98.0, c2_l.w - 32.0, 10.0), *progress, ACCENT);
+            }
+            audio::VoiceTestState::Done { peak_dbfs, noise_floor_dbfs, clipping } => {
+                let status_txt = if *clipping {
+                    format!("Pico {peak_dbfs:.1} dBFS (Clipando!) · Piso de ruído {noise_floor_dbfs:.1} dBFS")
+                } else {
+                    format!("Pico {peak_dbfs:.1} dBFS (Limpo) · Piso de ruído {noise_floor_dbfs:.1} dBFS")
+                };
+                ui.c.text_fit_raw(
+                    rect(c2_l.x + 16.0, c2_l.y + 82.0, c2_l.w - 32.0, 22.0),
+                    &status_txt,
+                    12.0,
+                    if *clipping { REC } else { OK },
+                    Align::Left,
+                    Weight::Semibold,
+                );
+            }
+            audio::VoiceTestState::Failed(msg) => {
+                ui.c.text_fit_raw(rect(c2_l.x + 16.0, c2_l.y + 82.0, c2_l.w - 32.0, 22.0), msg, 12.0, WARN, Align::Left, Weight::Semibold);
+            }
+        }
+        let vt_btn_r = rect(c2_l.x + 16.0, c2_l.bottom() - 46.0, c2_l.w - 32.0, 34.0);
+        if vt_busy {
+            if ui.button_tone("mic-vt-stop", vt_btn_r, "Parar teste agora", REC, true) {
+                actions.push(MicAction::StopVoiceTest);
+            }
+        } else if ui.button_prism("mic-vt-go", vt_btn_r, "Gravar e Ouvir 3 s", true) {
+            actions.push(MicAction::StartVoiceTest(st.mic_id.clone()));
+        }
+
+        // Direita: Retorno de Voz (Sidetone baixa latência).
+        ui.title(rect(c2_r.x + 16.0, c2_r.y + 12.0, c2_r.w - 32.0, 22.0), "Retorno de voz (Sidetone)");
+        let mut side_val = sidetone_on;
+        let side_tag = if sidetone_on { Some(("Ativo", OK)) } else { None };
+        if ui.switch_tile_ex(
+            "mic-sidetone-sw",
+            rect(c2_r.x + 16.0, c2_r.y + 42.0, c2_r.w - 32.0, 66.0),
+            "Ouvir a própria voz com baixa latência",
+            "Envia o microfone para a saída padrão em tempo real. Use com fone para evitar eco.",
+            &mut side_val,
+            !vt_busy,
+            side_tag,
+        ) {
+            actions.push(MicAction::SetSidetone(side_val, st.mic_id.clone(), st.ext.sidetone_gain_pct as f32 / 100.0));
+        }
+        let sg_y = c2_r.bottom() - 46.0;
+        let sg_lbl = format!("Volume do retorno: {}%", st.ext.sidetone_gain_pct);
+        ui.c.text_fit_raw(rect(c2_r.x + 16.0, sg_y, 168.0, 28.0), &sg_lbl, 12.5, TEXT2, Align::Left, Weight::Regular);
+        let mut sg_norm = ((st.ext.sidetone_gain_pct as f32 - 10.0) / 90.0).clamp(0.0, 1.0);
+        if ui.slider("mic-sidetone-gain", rect(c2_r.x + 190.0, sg_y + 2.0, (c2_r.w - 206.0).max(80.0), 24.0), &mut sg_norm) {
+            let pct = (10.0 + sg_norm * 90.0).round() as u8;
+            if pct != st.ext.sidetone_gain_pct {
+                st.ext.sidetone_gain_pct = pct.clamp(10, 100);
+                audio::set_sidetone_gain(st.ext.sidetone_gain_pct as f32 / 100.0);
+                st.save_at = Some(Instant::now());
+            }
+        }
+
+        y = c2_l.bottom() + 12.0;
+
+        // Cartão 3: Auto-Ducking Reversível ("Baixar música/jogos ao falar ou em chamadas").
+        let c3 = rect(a.x, y, rw, 152.0);
+        ui.card(c3);
+        let mut duck_val = st.ext.auto_duck_enabled;
+        let duck_tag_owned = if duck_active_cnt > 0 {
+            Some((format!("Atenuando {duck_active_cnt} app(s)"), ACCENT))
+        } else if duck_val {
+            Some(("Pronto".into(), OK))
+        } else {
+            None
+        };
+        if ui.switch_tile_ex(
+            "mic-duck-sw",
+            rect(c3.x + 16.0, c3.y + 14.0, c3.w - 32.0, 74.0),
+            "Baixar música/jogos ao falar ou em chamadas",
+            "Atenua suavemente outros programas enquanto um app usa o microfone (ou você fala) e restaura 100% do volume original ao terminar.",
+            &mut duck_val,
+            true,
+            duck_tag_owned.as_ref().map(|(s, col)| (s.as_str(), *col)),
+        ) {
+            st.ext.auto_duck_enabled = duck_val;
+            st.save_at = None;
+            actions.push(MicAction::ConfigureDuck(duck_val, st.ext.duck_target_pct, st.ext.duck_threshold_dbfs));
+            actions.push(MicAction::SaveExt(st.ext.clone()));
+        }
+        let dk_y = c3.y + 102.0;
+        let dk_lbl = format!("Volume dos outros apps durante voz: {}%", st.ext.duck_target_pct);
+        ui.c.text_fit_raw(rect(c3.x + 16.0, dk_y, 260.0, 28.0), &dk_lbl, 12.5, TEXT2, Align::Left, Weight::Regular);
+        let rest_w = 176.0;
+        let dk_sl_w = (c3.w - 284.0 - rest_w - 28.0).max(100.0);
+        let mut dk_norm = ((st.ext.duck_target_pct as f32 - 10.0) / 70.0).clamp(0.0, 1.0);
+        if ui.slider("mic-duck-pct", rect(c3.x + 284.0, dk_y + 2.0, dk_sl_w, 24.0), &mut dk_norm) {
+            let pct = (10.0 + dk_norm * 70.0).round() as u8;
+            if pct != st.ext.duck_target_pct {
+                st.ext.duck_target_pct = pct.clamp(10, 80);
+                if st.ext.auto_duck_enabled {
+                    actions.push(MicAction::ConfigureDuck(true, st.ext.duck_target_pct, st.ext.duck_threshold_dbfs));
+                }
+                st.save_at = Some(Instant::now());
+            }
+        }
+        if ui.button_ex("mic-duck-restore", rect(c3.right() - 16.0 - rest_w, dk_y - 2.0, rest_w, 32.0), "Restaurar volumes agora", false, duck_active_cnt > 0 || st.ext.auto_duck_enabled) {
+            st.ext.auto_duck_enabled = false;
+            st.save_at = None;
+            actions.push(MicAction::RestoreDucked);
+            actions.push(MicAction::SaveExt(st.ext.clone()));
+        }
+
+        y = c3.bottom() + 12.0;
+
+        // Cartão 4: Privacidade ao Vivo ("Quem está usando o microfone agora").
+        let cap_n = st.cap_sessions.len();
+        let c4_row_h = 54.0;
+        let c4_body_h = if cap_n == 0 { 52.0 } else { cap_n as f32 * c4_row_h + 6.0 };
+        let c4 = rect(a.x, y, rw, 52.0 + c4_body_h);
+        ui.card(c4);
+        let priv_title = "Quem está usando o microfone agora";
+        let pt_w = measure(priv_title, 15.0, Weight::Semibold, None).0;
+        ui.title(rect(c4.x + 16.0, c4.y + 12.0, pt_w + 8.0, 22.0), priv_title);
+        let priv_badge = if cap_n == 0 {
+            ("Nenhum app ativo".to_string(), OK)
+        } else {
+            (format!("{cap_n} usando agora"), WARN)
+        };
+        let pb_w = (measure_raw(&priv_badge.0, 11.5, Weight::Semibold) + 18.0).max(32.0);
+        if c4.x + 16.0 + pt_w + 12.0 + pb_w < c4.right() - 128.0 {
+            ui.badge_raw(c4.x + 16.0 + pt_w + 12.0, c4.y + 12.0, 20.0, &priv_badge.0, priv_badge.1);
+        }
+        if ui.button("mic-priv-ref", rect(c4.right() - 116.0, c4.y + 8.0, 100.0, 30.0), "Atualizar", false) {
+            st.cap_at = None;
+            st.bt_at = None;
+        }
+
+        if cap_n == 0 {
+            let emp = rect(c4.x + 16.0, c4.y + 46.0, c4.w - 32.0, 42.0);
+            ui.c.round(emp, 9.0, BG.lerp(CARD, 0.55));
+            ui.c.round_line(emp, 9.0, LINE, 1.0);
+            ui.c.text_fit(emp.inset_xy(14.0, 0.0), "Nenhum programa está gravando áudio de entrada neste momento.", 12.5, MUTED, Align::Left, Weight::Regular);
+        } else {
+            for (i, s) in st.cap_sessions.iter().enumerate() {
+                let ry = c4.y + 46.0 + i as f32 * c4_row_h;
+                let rr = rect(c4.x + 16.0, ry, c4.w - 32.0, c4_row_h - 6.0);
+                ui.c.round(rr, 9.0, BG.lerp(CARD, 0.55));
+                ui.c.round_line(rr, 9.0, if s.muted { REC.alpha(0.42) } else { LINE }, 1.0);
+                ui.file_icon(&s.path, &s.name, rect(rr.x + 10.0, rr.y + 10.0, 28.0, 28.0));
+                let loc_w = if s.path.is_empty() { 0.0 } else { 102.0 };
+                let m_btn_w = 104.0;
+                let text_w = (rr.w - 50.0 - m_btn_w - loc_w - 28.0).max(120.0);
+                let title_raw = format!("{}  (PID {})", s.name, s.pid);
+                ui.c.text_fit_raw(rect(rr.x + 46.0, rr.y + 6.0, text_w, 18.0), &title_raw, 13.0, TEXT, Align::Left, Weight::Semibold);
+                ui.c.text_fit_raw(rect(rr.x + 46.0, rr.y + 25.0, text_w, 16.0), &s.device_name, 11.5, MUTED, Align::Left, Weight::Regular);
+
+                let mx = rr.right() - 10.0 - m_btn_w - if loc_w > 0.0 { loc_w + 8.0 } else { 0.0 };
+                if ui.button_tone(
+                    &format!("mic-cap-m-{}-{}", s.pid, i),
+                    rect(mx, rr.y + 9.0, m_btn_w, 30.0),
+                    if s.muted { "Reativar" } else { "Silenciar" },
+                    if s.muted { REC } else { WARN },
+                    true,
+                ) {
+                    actions.push(MicAction::SetCapMute(s.pid, s.device_id.clone(), !s.muted));
+                }
+                if !s.path.is_empty() {
+                    if ui.button(&format!("mic-cap-loc-{}-{}", s.pid, i), rect(rr.right() - 10.0 - loc_w, rr.y + 9.0, loc_w, 30.0), "Abrir local", false) {
+                        actions.push(MicAction::Reveal(s.path.clone()));
+                    }
+                }
+            }
+        }
+
+        y = c4.bottom() + 12.0;
+
+        // Seletor de microfone desenhado por último para abrir por cima dos cartões.
+        let mic_names: Vec<String> = inputs.iter().map(|d| d.name.clone()).collect();
+        let mut mi = inputs.iter().position(|d| d.id == st.mic_id).unwrap_or(0);
+        if ui.select("mic-select", mic_sel_r, &mic_names, &mut mi) {
+            if let Some(dev) = inputs.get(mi) {
+                let next_id = dev.id.clone();
+                st.mic_id = next_id.clone();
+                st.ext.selected_mic_id = next_id.clone();
+                st.save_at = None;
+                st.vol_at = None;
+                st.bt_at = None;
+                actions.push(MicAction::SaveExt(st.ext.clone()));
+                if sidetone_on {
+                    actions.push(MicAction::SetSidetone(true, next_id, st.ext.sidetone_gain_pct as f32 / 100.0));
+                }
+            }
+        }
+
+        st.body_h = y - a.y + 12.0;
+        ui.end_scroll();
+    }
+
+    // Executa ações potencialmente bloqueantes (COM, threads, disco) estritamente fora do mutex `MIC_UI`.
+    if let Some((pct, thresh)) = init_duck {
+        audio::configure_auto_duck(true, pct, thresh);
+    }
+    for act in actions {
+        match act {
+            MicAction::SetDefaultBtFix(alt_id, alt_name) => {
+                if audio::set_default(&alt_id) {
+                    let ext_to_save = {
+                        let mut g = MIC_UI.lock().unwrap_or_else(|e| e.into_inner());
+                        g.as_mut().map(|st| {
+                            st.mic_id = alt_id.clone();
+                            st.default_cap_id = alt_id.clone();
+                            st.ext.selected_mic_id = alt_id;
+                            st.vol_at = None;
+                            st.bt_at = None;
+                            st.ext.clone()
+                        })
+                    };
+                    if let Some(ext) = ext_to_save {
+                        let _ = audio::save_mic_ext(&ext);
+                    }
+                    app.toast.info(&format!("Microfone padrão trocado para {alt_name} (áudio Bluetooth HD preservado)"));
+                } else {
+                    app.toast.info("Não foi possível trocar o microfone padrão no Windows");
+                }
+            }
+            MicAction::SetDefault(id) => {
+                if audio::set_default(&id) {
+                    if let Ok(mut g) = MIC_UI.lock() {
+                        if let Some(st) = g.as_mut() {
+                            st.default_cap_id = id;
+                            st.bt_at = None;
+                        }
+                    }
+                    app.toast.info("Microfone definido como padrão do Windows");
+                }
+            }
+            MicAction::SetSidetone(on, id, gain) => {
+                let ok = audio::set_sidetone(on, id, gain);
+                if on && !ok {
+                    app.toast.info("Não foi possível iniciar o retorno de voz");
+                }
+            }
+            MicAction::StartVoiceTest(id) => {
+                if !audio::start_voice_test(id, hwnd_raw) {
+                    app.toast.info("Não foi possível iniciar o teste de voz");
+                }
+            }
+            MicAction::StopVoiceTest => {
+                audio::stop_voice_test();
+            }
+            MicAction::ConfigureDuck(on, pct, thresh) => {
+                audio::configure_auto_duck(on, pct, thresh);
+            }
+            MicAction::RestoreDucked => {
+                audio::restore_all_ducked();
+                app.toast.info("Volumes originais restaurados");
+            }
+            MicAction::SetCapMute(pid, dev_id, next_mute) => {
+                let _ = audio::set_capture_session_mute(pid, &dev_id, next_mute);
+                if let Ok(mut g) = MIC_UI.lock() {
+                    if let Some(st) = g.as_mut() {
+                        st.cap_at = None;
+                    }
+                }
+            }
+            MicAction::Reveal(path) => {
+                crate::sys::procs::reveal(&path);
+            }
+            MicAction::SaveExt(ext) => {
+                let _ = audio::save_mic_ext(&ext);
+            }
+        }
+    }
+}
+
+/// Abas da página: Programas, Equalizador, Atraso e Microfone.
 fn tabs(ui: &mut Ui, x: f32, y: f32, sel: &mut usize) {
-    ui.tabs("snd-tab", x, y, &["Programas", "Equalizador", "Atraso"].map(crate::i18n::tr), sel, true, None);
+    ui.tabs("snd-tab", x, y, &["Programas", "Equalizador", "Atraso", "Microfone"].map(crate::i18n::tr), sel, true, None);
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    header(ui, a, "Som", "Volume, aparelhos, equalizador e diagnóstico de atraso de cada saída e programa.");
+    header(ui, a, "Som", "Volume, aparelhos, equalizador, microfone e diagnóstico de atraso.");
     let x = a.x + 28.0;
     let w = a.w - 56.0;
     tabs(ui, x, 84.0, &mut app.eq.tab);
@@ -897,6 +1861,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     if app.eq.tab == 2 {
         return draw_latency(ui, app, rect(x, 132.0, w, a.h - 132.0 - 20.0));
+    }
+    if app.eq.tab == 3 {
+        return draw_microphone(ui, app, rect(x, 132.0, w, a.h - 132.0 - 20.0));
     }
     defaults_button(ui, app, a.right() - 124.0, crate::config::Defaults::Volume, "Volta o modificador, o passo e o aviso na tela ao padrão.");
 
@@ -1116,5 +2083,31 @@ mod tests {
         assert_eq!(friendly_bus("BTHENUM"), "Bluetooth Clássico");
         assert_eq!(friendly_bus("BTHLEDEVICE"), "Bluetooth LE Audio");
         assert_eq!(friendly_bus(""), "Desconhecido");
+    }
+
+    #[test]
+    fn filtro_busca_e_deteccao_de_aparelho_desconectado() {
+        let mut active = HashSet::new();
+        active.insert("{dev-1}");
+        assert!(!is_device_disconnected("", &active));
+        assert!(!is_device_disconnected("{dev-1}", &active));
+        assert!(is_device_disconnected("{dev-offline}", &active));
+
+        assert!(row_matches_filter("Spotify", "Spotify.exe", true, true, false, false, 0, ""));
+        assert!(row_matches_filter("Spotify", "Spotify.exe", true, true, false, false, 1, "spot"));
+        assert!(!row_matches_filter("Spotify", "Spotify.exe", false, false, true, false, 1, ""));
+        assert!(row_matches_filter("Discord", "Discord.exe", false, false, false, true, 2, "disc"));
+        assert!(!row_matches_filter("Chrome", "chrome.exe", true, true, false, false, 2, ""));
+        assert!(!row_matches_filter("Chrome", "chrome.exe", true, true, true, true, 0, "firefox"));
+    }
+
+    #[test]
+    fn normalizacao_medidor_dbfs() {
+        assert!((dbfs_to_norm(-60.0) - 0.0).abs() < 1e-5);
+        assert!((dbfs_to_norm(-90.0) - 0.0).abs() < 1e-5);
+        assert!((dbfs_to_norm(-30.0) - 0.5).abs() < 1e-5);
+        assert!((dbfs_to_norm(0.0) - 1.0).abs() < 1e-5);
+        assert!((dbfs_to_norm(6.0) - 1.0).abs() < 1e-5);
+        assert!((dbfs_to_norm(f32::NAN) - 0.0).abs() < 1e-5);
     }
 }

@@ -1,12 +1,14 @@
 //! Atalhos da pesquisa: programas do menu Iniciar, perguntas na internet ou a uma IA e comandos
 //! do PowerShell e do CMD, abertos sem herdar o administrador do Prisma quando não se pede.
 
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -314,7 +316,7 @@ pub fn run_command(ps: bool, cmd: &str, admin: bool, elevated: bool) -> bool {
     std::process::Command::new(&exe).raw_arg(&args).current_dir(&dir).creation_flags(CREATE_NEW_CONSOLE.0).spawn().is_ok()
 }
 
-fn shell_exec(verb: PCWSTR, file: &str, args: &str, dir: &str) -> (bool, Option<u32>) {
+fn shell_exec_show(verb: PCWSTR, file: &str, args: &str, dir: &str, show: SHOW_WINDOW_CMD) -> (bool, Option<u32>) {
     use windows::Win32::UI::Shell::*;
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -327,7 +329,7 @@ fn shell_exec(verb: PCWSTR, file: &str, args: &str, dir: &str) -> (bool, Option<
         lpFile: PCWSTR(f.as_ptr()),
         lpParameters: if args.is_empty() { PCWSTR::null() } else { PCWSTR(a.as_ptr()) },
         lpDirectory: if dir.is_empty() { PCWSTR::null() } else { PCWSTR(d.as_ptr()) },
-        nShow: SW_SHOWNORMAL.0,
+        nShow: show.0,
         ..Default::default()
     };
     unsafe {
@@ -345,45 +347,74 @@ fn shell_exec(verb: PCWSTR, file: &str, args: &str, dir: &str) -> (bool, Option<
     }
 }
 
+fn shell_exec(verb: PCWSTR, file: &str, args: &str, dir: &str) -> (bool, Option<u32>) {
+    shell_exec_show(verb, file, args, dir, SW_SHOWNORMAL)
+}
+
 /// Pede o administrador ao Windows. Se a pessoa recusar, nada abre.
 pub fn run_admin(file: &str, args: &str, dir: &str) -> bool {
     shell_exec(windows::core::w!("runas"), file, args, dir).0
 }
 
-/// Como `run_admin`, mas com o Prisma já como administrador a pergunta do Windows aparece: um
-/// PowerShell escondido, aberto com a permissão da pessoa, pede o administrador.
-pub fn run_admin_asking(file: &str) -> bool {
+fn run_admin_asking_ex(file: &str, args: &str, dir: &str, mode: u8) -> bool {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
     if !crate::startup::is_elevated() {
-        return run_admin(file, "", "");
+        return shell_exec_show(windows::core::w!("runas"), file, args, dir, window_mode_show_cmd(mode)).0;
     }
-    let script = format!("Start-Process -Verb RunAs -FilePath {}", ps_quote(file));
-    let args = format!("-NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand {}", utf16_b64(&script));
-    let dir = crate::sys::windows_dir().display().to_string();
-    run_as_user(&powershell().display().to_string(), &args, &dir, CREATE_NO_WINDOW)
+    let mut script = format!("Start-Process -Verb RunAs -FilePath {}", ps_quote(file));
+    if !args.is_empty() {
+        script.push_str(" -ArgumentList ");
+        script.push_str(&ps_quote(args));
+    }
+    if !dir.is_empty() {
+        script.push_str(" -WorkingDirectory ");
+        script.push_str(&ps_quote(dir));
+    }
+    match mode {
+        WIN_MODE_MAX => script.push_str(" -WindowStyle Maximized"),
+        WIN_MODE_MIN => script.push_str(" -WindowStyle Minimized"),
+        _ => {}
+    }
+    let ps_args = format!("-NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand {}", utf16_b64(&script));
+    let ps_dir = crate::sys::windows_dir().display().to_string();
+    run_as_user(&powershell().display().to_string(), &ps_args, &ps_dir, CREATE_NO_WINDOW)
 }
 
-fn open_as_user_pid(path: &str) -> (bool, Option<u32>) {
+/// Como `run_admin`, mas com o Prisma já como administrador a pergunta do Windows aparece: um
+/// PowerShell escondido, aberto com a permissão da pessoa, pede o administrador.
+pub fn run_admin_asking(file: &str) -> bool {
+    run_admin_asking_ex(file, "", "", WIN_MODE_NORMAL)
+}
+
+fn open_as_user_pid_ex(path: &str, args: &str, custom_dir: &str, show: SHOW_WINDOW_CMD) -> (bool, Option<u32>) {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
     let p = std::path::Path::new(path);
     let is_exe = path.to_ascii_lowercase().ends_with(".exe") && p.is_file();
-    let exe_dir = is_exe.then(|| p.parent().map(|d| d.display().to_string())).flatten().unwrap_or_default();
+    let dir = if !custom_dir.is_empty() && std::path::Path::new(custom_dir).is_dir() {
+        custom_dir.to_string()
+    } else {
+        is_exe.then(|| p.parent().map(|d| d.display().to_string())).flatten().unwrap_or_default()
+    };
     if crate::startup::is_elevated() {
         if is_exe {
-            if let Some(pid) = run_as_user_pid(path, "", &exe_dir, Default::default()) {
+            if let Some(pid) = run_as_user_pid_show(path, args, &dir, Default::default(), show) {
                 return (true, Some(pid));
             }
         }
         let explorer = crate::sys::system_tool("explorer").display().to_string();
-        let dir = crate::sys::windows_dir().display().to_string();
+        let wdir = crate::sys::windows_dir().display().to_string();
         // Não devolve o PID do explorer: ele só repassa o pedido ao shell e fecha logo.
-        return (run_as_user(&explorer, &format!("\"{path}\""), &dir, CREATE_NEW_CONSOLE), None);
+        return (run_as_user(&explorer, &format!("\"{path}\""), &wdir, CREATE_NEW_CONSOLE), None);
     }
-    shell_exec(windows::core::w!("open"), path, "", &exe_dir)
+    shell_exec_show(windows::core::w!("open"), path, args, &dir, show)
+}
+
+fn open_as_user_pid(path: &str) -> (bool, Option<u32>) {
+    open_as_user_pid_ex(path, "", "", SW_SHOWNORMAL)
 }
 
 /// Abre um programa, arquivo ou link de um perfil ou do radial. Com o Prisma como administrador, abre
@@ -586,23 +617,69 @@ fn spawn_to_front(path: String, pid: Option<u32>, before: std::collections::Hash
     });
 }
 
+/// Modo Quake: se o `.exe` já tiver janela visível, minimiza quando está em foco ou restaura e
+/// traz para a frente quando está em segundo plano/minimizado. Devolve `false` se precisa abrir.
+fn try_quake_toggle(path: &str, mode: u8) -> bool {
+    let Some(want) = target_exe_name(path) else { return false };
+    let top = crate::sys::procs::top_windows();
+    let me = std::process::id();
+    let existing = find_existing_exe_window(&top, &want, me).or_else(|| {
+        // `wt.exe` é o launcher de alias do Windows Terminal (`WindowsTerminal.exe`).
+        if want.eq_ignore_ascii_case("wt.exe") {
+            find_existing_exe_window(&top, "windowsterminal.exe", me)
+        } else {
+            None
+        }
+    });
+    let Some(h) = existing else { return false };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !IsIconic(h).as_bool() && same_real_app(fg, h) {
+            let _ = ShowWindow(h, SW_MINIMIZE);
+        } else {
+            bring_window_to_front(h);
+            if mode == WIN_MODE_MAX && !IsZoomed(h).as_bool() {
+                let _ = ShowWindow(h, SW_SHOWMAXIMIZED);
+            }
+        }
+    }
+    true
+}
+
 /// Abre o programa do atalho ou radial (normal ou administrador) e traz a janela dele para a frente
 /// das outras telas, inclusive quando disparado pelo gancho em segundo plano.
+/// Respeita opções persistidas em `shortcuts_ext.json` (args, working_dir, window_mode, quake_toggle).
 pub fn launch_to_front(path: &str, admin: bool, ask_uac: bool) -> bool {
+    let ext = run_ext_for_path(path);
+    let mode = ext.normalized_window_mode();
+    if ext.quake_toggle && try_quake_toggle(path, mode) {
+        return true;
+    }
+    let args = sanitize_cli_args(&ext.args);
+    let custom_dir = ext.working_dir.trim();
+    let has_custom_dir = !custom_dir.is_empty() && std::path::Path::new(custom_dir).is_dir();
+    let dir = if has_custom_dir {
+        custom_dir.to_string()
+    } else {
+        std::path::Path::new(path).parent().map(|d| d.display().to_string()).unwrap_or_default()
+    };
+    let show = window_mode_show_cmd(mode);
     let before: std::collections::HashSet<isize> = crate::sys::procs::top_windows().into_iter().map(|h| h.0 as isize).collect();
     let fg_before = unsafe { GetForegroundWindow() }.0 as isize;
     let (ok, pid) = match (admin, ask_uac) {
         (true, true) => {
             if !crate::startup::is_elevated() {
-                shell_exec(windows::core::w!("runas"), path, "", "")
-            } else {
+                shell_exec_show(windows::core::w!("runas"), path, &args, &dir, show)
+            } else if args.is_empty() && !has_custom_dir && mode == WIN_MODE_NORMAL {
                 (run_admin_asking(path), None)
+            } else {
+                (run_admin_asking_ex(path, &args, if has_custom_dir { custom_dir } else { "" }, mode), None)
             }
         }
-        (true, false) => shell_exec(windows::core::w!("runas"), path, "", ""),
-        (false, _) => open_as_user_pid(path),
+        (true, false) => shell_exec_show(windows::core::w!("runas"), path, &args, &dir, show),
+        (false, _) => open_as_user_pid_ex(path, &args, &dir, show),
     };
-    if ok {
+    if ok && mode != WIN_MODE_MIN {
         let uac_wait = admin && (ask_uac || !crate::startup::is_elevated());
         spawn_to_front(path.to_string(), pid, before, fg_before, uac_wait);
     }
@@ -627,7 +704,7 @@ pub(crate) fn as_user<T>(f: impl FnOnce() -> T) -> Option<T> {
     }
 }
 
-fn run_as_user_pid(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_FLAGS) -> Option<u32> {
+fn run_as_user_pid_show(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_FLAGS, show: SHOW_WINDOW_CMD) -> Option<u32> {
     let Some(token) = crate::sys::procs::shell_pid().and_then(crate::sys::procs::shell_token) else { return None };
     let mut line: Vec<u16> = if args.is_empty() {
         format!("\"{file}\"")
@@ -643,7 +720,7 @@ fn run_as_user_pid(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_F
     let mut si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     if !window.contains(CREATE_NO_WINDOW) {
         si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_SHOWNORMAL.0 as u16;
+        si.wShowWindow = show.0 as u16;
     }
     let mut pi = PROCESS_INFORMATION::default();
     unsafe {
@@ -662,7 +739,477 @@ fn run_as_user_pid(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_F
 
 /// Com o Prisma como administrador: abre com a permissão do Explorer, a da pessoa.
 pub(crate) fn run_as_user(file: &str, args: &str, dir: &str, window: PROCESS_CREATION_FLAGS) -> bool {
-    run_as_user_pid(file, args, dir, window).is_some()
+    run_as_user_pid_show(file, args, dir, window, SW_SHOWNORMAL).is_some()
+}
+
+// ---------- Metadados estendidos de Atalhos (`shortcuts_ext.json`) & Snippets Seguros ----------
+
+pub const MAX_SNIPPETS: usize = 16;
+pub const MAX_SNIPPET_CHARS: usize = 2048;
+pub const SNIPPET_RATE_LIMIT_MS: u64 = 250;
+pub const SNIPPET_MARK: usize = 0x5052_534E;
+
+pub const WIN_MODE_NORMAL: u8 = 0;
+pub const WIN_MODE_MAX: u8 = 1;
+pub const WIN_MODE_MIN: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredHotkey {
+    pub mods: u32,
+    pub vk: u32,
+}
+
+impl StoredHotkey {
+    pub fn from_hotkey(hk: crate::config::Hotkey) -> Self {
+        Self { mods: hk.mods, vk: hk.vk }
+    }
+
+    pub fn to_hotkey(self) -> crate::config::Hotkey {
+        crate::config::Hotkey::new(self.mods, self.vk)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunExt {
+    pub args: String,
+    pub working_dir: String,
+    /// 0 = Normal, 1 = Maximizado, 2 = Minimizado.
+    pub window_mode: u8,
+    pub quake_toggle: bool,
+}
+
+impl RunExt {
+    pub fn normalized_window_mode(&self) -> u8 {
+        if self.window_mode <= WIN_MODE_MIN { self.window_mode } else { WIN_MODE_NORMAL }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.args.trim().is_empty()
+            && self.working_dir.trim().is_empty()
+            && self.normalized_window_mode() == WIN_MODE_NORMAL
+            && !self.quake_toggle
+    }
+
+    pub fn window_mode_label(mode: u8) -> &'static str {
+        match mode {
+            WIN_MODE_MAX => "Maximizado",
+            WIN_MODE_MIN => "Minimizado",
+            _ => "Normal",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextSnippet {
+    pub name: String,
+    pub text: String,
+    pub key: StoredHotkey,
+    /// `true`: cola via área de transferência (Ctrl+V); `false`: digita via `KEYEVENTF_UNICODE`.
+    pub use_clipboard: bool,
+    pub enabled: bool,
+}
+
+impl Default for TextSnippet {
+    fn default() -> Self {
+        Self { name: String::new(), text: String::new(), key: StoredHotkey::default(), use_clipboard: false, enabled: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsExt {
+    pub version: u32,
+    pub last_tab: usize,
+    pub paused_run: HashMap<usize, StoredHotkey>,
+    pub paused_act: HashMap<u8, StoredHotkey>,
+    pub run_opts: HashMap<String, RunExt>,
+    pub run_slot_opts: HashMap<usize, RunExt>,
+    pub snippets: Vec<TextSnippet>,
+    pub win_key_guard: bool,
+}
+
+impl ShortcutsExt {
+    pub fn sanitize(&mut self) {
+        self.version = 1;
+        if self.last_tab > 2 {
+            self.last_tab = 0;
+        }
+        self.paused_run.retain(|_, v| v.vk != 0);
+        self.paused_act.retain(|_, v| v.vk != 0);
+        for opt in self.run_opts.values_mut() {
+            opt.args = strip_unsafe_cli_chars(&opt.args);
+            opt.working_dir = opt.working_dir.chars().filter(|c| !c.is_control()).collect();
+            opt.window_mode = opt.normalized_window_mode();
+        }
+        for opt in self.run_slot_opts.values_mut() {
+            opt.args = strip_unsafe_cli_chars(&opt.args);
+            opt.working_dir = opt.working_dir.chars().filter(|c| !c.is_control()).collect();
+            opt.window_mode = opt.normalized_window_mode();
+        }
+        self.run_opts.retain(|k, v| !k.is_empty() && !v.is_default());
+        self.run_slot_opts.retain(|_, v| !v.is_default());
+        self.snippets.truncate(MAX_SNIPPETS);
+        for s in &mut self.snippets {
+            s.name = s.name.chars().filter(|c| !c.is_control()).take(64).collect();
+            s.text = s.text.chars().take(MAX_SNIPPET_CHARS).collect();
+        }
+    }
+}
+
+static EXT_CACHE: LazyLock<Mutex<Option<ShortcutsExt>>> = LazyLock::new(Default::default);
+static LAST_SNIPPET_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static SNIPPET_RUN_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn shortcuts_ext_path() -> PathBuf {
+    crate::config::data_dir().join("shortcuts_ext.json")
+}
+
+pub fn normalize_run_key_path(path: &str) -> String {
+    path.trim().replace('/', "\\").to_ascii_lowercase()
+}
+
+pub fn strip_unsafe_cli_chars(raw: &str) -> String {
+    raw.chars().filter(|c| !matches!(*c, '\0' | '\r' | '\n')).collect()
+}
+
+pub fn sanitize_cli_args(raw: &str) -> String {
+    strip_unsafe_cli_chars(raw).trim().to_string()
+}
+
+pub fn window_mode_show_cmd(mode: u8) -> SHOW_WINDOW_CMD {
+    match mode {
+        WIN_MODE_MAX => SW_SHOWMAXIMIZED,
+        WIN_MODE_MIN => SW_SHOWMINNOACTIVE,
+        _ => SW_SHOWNORMAL,
+    }
+}
+
+pub fn parse_shortcuts_ext(raw: &str) -> ShortcutsExt {
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut ext: ShortcutsExt = serde_json::from_str(clean).unwrap_or_default();
+    ext.sanitize();
+    ext
+}
+
+pub fn serialize_shortcuts_ext(ext: &ShortcutsExt) -> String {
+    let mut clean = ext.clone();
+    clean.sanitize();
+    serde_json::to_string_pretty(&clean).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn load_shortcuts_ext() -> ShortcutsExt {
+    {
+        let g = EXT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = g.as_ref() {
+            return cached.clone();
+        }
+    }
+    let path = shortcuts_ext_path();
+    let parsed = match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            match serde_json::from_str::<ShortcutsExt>(clean) {
+                Ok(mut ext) => {
+                    ext.sanitize();
+                    ext
+                }
+                Err(err) => {
+                    if !cfg!(test) {
+                        crate::config::log(&format!("shortcuts_ext.json inválido ({err}); usando padrões sem sobrescrever"));
+                    }
+                    let mut d = ShortcutsExt::default();
+                    d.sanitize();
+                    d
+                }
+            }
+        }
+        Err(_) => {
+            let mut d = ShortcutsExt::default();
+            d.sanitize();
+            d
+        }
+    };
+    *EXT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed.clone());
+    parsed
+}
+
+pub fn save_shortcuts_ext(ext: &ShortcutsExt) -> bool {
+    let mut clean = ext.clone();
+    clean.sanitize();
+    *EXT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(clean.clone());
+    let path = shortcuts_ext_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serialize_shortcuts_ext(&clean);
+    crate::config::write_safe(&path, json.as_bytes()).is_ok()
+}
+
+fn run_ext_for_path(path: &str) -> RunExt {
+    let key = normalize_run_key_path(path);
+    if key.is_empty() {
+        return RunExt::default();
+    }
+    load_shortcuts_ext().run_opts.get(&key).cloned().unwrap_or_default()
+}
+
+/// Expande tokens dinâmicos (`{{data}}`, `{{hora}}`, `{{area_transferencia}}`), remove caracteres de
+/// controle perigosos e aplica o teto rígido de 2048 caracteres.
+pub fn expand_snippet_tokens(template: &str, date: &str, time: &str, clipboard: &str) -> String {
+    let expanded = template
+        .replace("{{data}}", date)
+        .replace("{{hora}}", time)
+        .replace("{{area_transferencia}}", clipboard)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    expanded
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .take(MAX_SNIPPET_CHARS)
+        .collect()
+}
+
+/// Constrói a sequência de `INPUT` (`KEYEVENTF_UNICODE`) preservando pares substitutos UTF-16, `\n` e `\t`.
+pub fn build_unicode_inputs(text: &str) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let mut out = Vec::with_capacity(text.len().saturating_mul(2));
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\t' {
+            let vk = if ch == '\n' { VK_RETURN } else { VK_TAB };
+            for f in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
+                out.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: f,
+                            dwExtraInfo: SNIPPET_MARK,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+            continue;
+        }
+        let mut units = [0u16; 2];
+        for &mut u in ch.encode_utf16(&mut units) {
+            for f in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                out.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: u,
+                            dwFlags: f,
+                            dwExtraInfo: SNIPPET_MARK,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+        }
+    }
+    out
+}
+
+fn read_clipboard_multiline(max_units: usize) -> String {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return String::new();
+        }
+        let out = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let mem = HGLOBAL(h.0);
+            let alloc_units = GlobalSize(mem) / 2;
+            if alloc_units == 0 {
+                return None;
+            }
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let limit = alloc_units.min(max_units);
+            let mut n = 0usize;
+            while n < limit && *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        })()
+        .unwrap_or_default();
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn write_clipboard_text(text: &str) -> bool {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else { return false };
+        let p = GlobalLock(mem) as *mut u16;
+        if p.is_null() {
+            let _ = GlobalFree(Some(mem));
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+        let _ = GlobalUnlock(mem);
+        if OpenClipboard(None).is_err() {
+            let _ = GlobalFree(Some(mem));
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).is_ok();
+        let _ = CloseClipboard();
+        if !ok {
+            let _ = GlobalFree(Some(mem));
+        }
+        ok
+    }
+}
+
+fn wait_mods_released(max: Duration) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let end = Instant::now() + max;
+    let down = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0 };
+    while Instant::now() < end {
+        let any = down(VK_CONTROL)
+            || down(VK_LCONTROL)
+            || down(VK_RCONTROL)
+            || down(VK_MENU)
+            || down(VK_LMENU)
+            || down(VK_RMENU)
+            || down(VK_SHIFT)
+            || down(VK_LSHIFT)
+            || down(VK_RSHIFT)
+            || down(VK_LWIN)
+            || down(VK_RWIN);
+        if !any {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+fn check_snippet_gate(text: &str, anticheat: Option<&str>, elapsed_ms: u64) -> Result<(), String> {
+    if let Some(ac) = anticheat {
+        return Err(format!("Snippet bloqueado: anti-cheat ativo ({ac})"));
+    }
+    if elapsed_ms < SNIPPET_RATE_LIMIT_MS {
+        return Err("Aguarde um instante antes de disparar outro snippet".to_string());
+    }
+    if text.trim().is_empty() {
+        return Err("Snippet vazio".to_string());
+    }
+    Ok(())
+}
+
+fn expand_snippet_now(template: &str) -> String {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let date = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
+    let time = format!("{:02}:{:02}", st.wHour, st.wMinute);
+    let clip = if template.contains("{{area_transferencia}}") {
+        read_clipboard_multiline(MAX_SNIPPET_CHARS * 2)
+    } else {
+        String::new()
+    };
+    expand_snippet_tokens(template, &date, &time, &clip)
+}
+
+/// Ação de 1 clique da UI: expande os tokens e copia para a área de transferência sem congelar a UI nem digitar no próprio Prisma.
+pub fn copy_expanded_snippet(snippet: &TextSnippet) -> Result<usize, String> {
+    if let Some(ac) = super::macros::running_anticheat() {
+        return Err(format!("Snippet bloqueado: anti-cheat ativo ({ac})"));
+    }
+    if snippet.text.trim().is_empty() {
+        return Err("Snippet vazio".to_string());
+    }
+    let expanded = expand_snippet_now(&snippet.text);
+    if expanded.is_empty() {
+        return Err("Snippet vazio após expansão".to_string());
+    }
+    if !write_clipboard_text(&expanded) {
+        return Err("Não foi possível acessar a área de transferência".to_string());
+    }
+    Ok(expanded.chars().count())
+}
+
+/// Executa um snippet seguro com serialização, bloqueio fail-closed contra anti-cheat, limite de taxa e teto de 2048 chars.
+pub fn run_snippet(snippet: &TextSnippet, from_hotkey: bool) -> Result<usize, String> {
+    let _serial = SNIPPET_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ac = super::macros::running_anticheat();
+    {
+        let mut last = LAST_SNIPPET_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let elapsed_ms = last.map_or(u64::MAX, |t| t.elapsed().as_millis() as u64);
+        check_snippet_gate(&snippet.text, ac, elapsed_ms)?;
+        *last = Some(Instant::now());
+    }
+
+    let expanded = expand_snippet_now(&snippet.text);
+    if expanded.is_empty() {
+        return Err("Snippet vazio após expansão".to_string());
+    }
+
+    if from_hotkey {
+        wait_mods_released(Duration::from_millis(400));
+    }
+    if let Some(ac2) = super::macros::running_anticheat() {
+        return Err(format!("Snippet bloqueado: anti-cheat ativo ({ac2})"));
+    }
+
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    if snippet.use_clipboard {
+        const RESTORE_CAP_UNITS: usize = 1_048_576;
+        let prev = read_clipboard_multiline(RESTORE_CAP_UNITS);
+        if !write_clipboard_text(&expanded) {
+            return Err("Não foi possível acessar a área de transferência".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        let paste = [
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_CONTROL, dwFlags: KEYBD_EVENT_FLAGS(0), dwExtraInfo: SNIPPET_MARK, ..Default::default() } } },
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_V, dwFlags: KEYBD_EVENT_FLAGS(0), dwExtraInfo: SNIPPET_MARK, ..Default::default() } } },
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_V, dwFlags: KEYEVENTF_KEYUP, dwExtraInfo: SNIPPET_MARK, ..Default::default() } } },
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_CONTROL, dwFlags: KEYEVENTF_KEYUP, dwExtraInfo: SNIPPET_MARK, ..Default::default() } } },
+        ];
+        unsafe {
+            SendInput(&paste, std::mem::size_of::<INPUT>() as i32);
+        }
+        if !prev.is_empty() {
+            std::thread::sleep(Duration::from_millis(180));
+            let _ = write_clipboard_text(&prev);
+        }
+    } else {
+        let inputs = build_unicode_inputs(&expanded);
+        for chunk in inputs.chunks(128) {
+            if super::macros::running_anticheat().is_some() {
+                return Err("Snippet interrompido: anti-cheat detectado".to_string());
+            }
+            unsafe {
+                SendInput(chunk, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
+    Ok(expanded.chars().count())
+}
+
+/// Callback disparado em thread separada pela thread de atalhos globais ao acionar um snippet.
+pub fn trigger_snippet_by_index(idx: usize) {
+    let ext = load_shortcuts_ext();
+    let Some(s) = ext.snippets.get(idx).filter(|s| s.enabled) else { return };
+    if let Err(err) = run_snippet(s, true) {
+        if !cfg!(test) {
+            crate::config::log(&format!("snippet[{idx}]: {err}"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -715,5 +1262,99 @@ mod tests {
         assert_eq!(target_exe_name("https://example.com"), None);
         assert!(is_ignored_front_exe("Consent.exe"));
         assert!(!is_ignored_front_exe("notepad.exe"));
+    }
+
+    #[test]
+    fn shortcuts_ext_json_round_trips_and_sanitizes_invalid_values() {
+        let mut ext = ShortcutsExt {
+            version: 0,
+            last_tab: 2,
+            win_key_guard: true,
+            ..Default::default()
+        };
+        ext.paused_run.insert(0, StoredHotkey { mods: 3, vk: 0x54 });
+        ext.paused_act.insert(7, StoredHotkey { mods: 2, vk: 0x46 });
+        ext.run_opts.insert(
+            normalize_run_key_path(r"C:/Tools/wt.exe"),
+            RunExt { args: "--profile \"Work\"\r\n".into(), working_dir: r"C:\Work".into(), window_mode: 99, quake_toggle: true },
+        );
+        ext.snippets.push(TextSnippet {
+            name: "Assinatura".into(),
+            text: "Hoje {{data}} às {{hora}}".into(),
+            key: StoredHotkey { mods: 3, vk: 0x31 },
+            use_clipboard: false,
+            enabled: true,
+        });
+
+        let json = serialize_shortcuts_ext(&ext);
+        let back = parse_shortcuts_ext(&json);
+        assert_eq!(back.version, 1);
+        assert_eq!(back.last_tab, 2);
+        assert!(back.win_key_guard);
+        assert_eq!(back.paused_run.get(&0), Some(&StoredHotkey { mods: 3, vk: 0x54 }));
+        assert_eq!(back.paused_act.get(&7), Some(&StoredHotkey { mods: 2, vk: 0x46 }));
+        let opt = back.run_opts.get(r"c:\tools\wt.exe").unwrap();
+        assert_eq!(opt.args, "--profile \"Work\"");
+        assert_eq!(opt.working_dir, r"C:\Work");
+        assert_eq!(opt.window_mode, WIN_MODE_NORMAL);
+        assert!(opt.quake_toggle);
+        assert_eq!(back.snippets.len(), 1);
+        assert_eq!(back.snippets[0].name, "Assinatura");
+
+        // Migração tolerante de JSON parcial, BOM UTF-8 ou inválido.
+        let partial = parse_shortcuts_ext("\u{feff}{\"win_key_guard\":true,\"last_tab\":9}");
+        assert!(partial.win_key_guard);
+        assert_eq!(partial.last_tab, 0);
+        assert_eq!(parse_shortcuts_ext("not-json").version, 1);
+    }
+
+    #[test]
+    fn cli_args_sanitization_and_window_modes_are_safe() {
+        // `strip_unsafe_cli_chars` preserva espaços durante digitação e remove NUL/CR/LF.
+        assert_eq!(strip_unsafe_cli_chars("--profile \"My Work\" \0\r\n"), "--profile \"My Work\" ");
+        // `sanitize_cli_args` limpa pontas no momento do lançamento.
+        assert_eq!(sanitize_cli_args("  --profile \"My Work\"\r\n  "), "--profile \"My Work\"");
+        assert_eq!(window_mode_show_cmd(WIN_MODE_NORMAL), SW_SHOWNORMAL);
+        assert_eq!(window_mode_show_cmd(WIN_MODE_MAX), SW_SHOWMAXIMIZED);
+        assert_eq!(window_mode_show_cmd(WIN_MODE_MIN), SW_SHOWMINNOACTIVE);
+        assert_eq!(window_mode_show_cmd(255), SW_SHOWNORMAL);
+        assert_eq!(RunExt { window_mode: 42, ..Default::default() }.normalized_window_mode(), WIN_MODE_NORMAL);
+    }
+
+    #[test]
+    fn snippet_tokens_length_cap_surrogate_pairs_and_anticheat_gate() {
+        let _lock = super::super::macros::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let out = expand_snippet_tokens("Data: {{data}} | Hora: {{hora}} | Clip: {{area_transferencia}}\x07\r\nOK", "2026-12-24", "06:15", "Olá");
+        assert_eq!(out, "Data: 2026-12-24 | Hora: 06:15 | Clip: Olá\nOK");
+
+        // Teto rígido de 2048 caracteres mesmo após expansão de clipboard gigante.
+        let huge = "x".repeat(5000);
+        let capped = expand_snippet_tokens("{{area_transferencia}}", "2026-12-24", "06:15", &huge);
+        assert_eq!(capped.chars().count(), MAX_SNIPPET_CHARS);
+
+        // Par substituto UTF-16 (emoji 🚀 = 2 code units -> 4 eventos KEYEVENTF_UNICODE) + \t (VK_TAB) + \n (VK_RETURN).
+        let inputs = build_unicode_inputs("A🚀\t\n");
+        assert_eq!(inputs.len(), 2 + 4 + 2 + 2);
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wScan, 'A' as u16);
+            assert_eq!(inputs[2].Anonymous.ki.wScan, 0xD83D);
+            assert_eq!(inputs[4].Anonymous.ki.wScan, 0xDE80);
+            assert_eq!(inputs[6].Anonymous.ki.wVk, windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB);
+            assert_eq!(inputs[8].Anonymous.ki.wVk, windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN);
+            assert_eq!(inputs[0].Anonymous.ki.dwExtraInfo, SNIPPET_MARK);
+        }
+
+        // Gate fail-closed: anti-cheat e limite de taxa.
+        assert!(check_snippet_gate("oi", Some("Vanguard"), 1000).unwrap_err().contains("Vanguard"));
+        assert!(check_snippet_gate("oi", None, 50).is_err());
+        assert!(check_snippet_gate("   ", None, 1000).is_err());
+        assert!(check_snippet_gate("oi", None, 1000).is_ok());
+
+        // Integração com override de anti-cheat no run_snippet e copy_expanded_snippet.
+        super::super::macros::set_test_anticheat(Some(Some("BattlEye")));
+        let snip = TextSnippet { name: "T".into(), text: "abc".into(), ..Default::default() };
+        assert!(run_snippet(&snip, false).unwrap_err().contains("BattlEye"));
+        assert!(copy_expanded_snippet(&snip).unwrap_err().contains("BattlEye"));
+        super::super::macros::set_test_anticheat(None);
     }
 }

@@ -17,8 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 
 const WM_SYNC: u32 = WM_APP + 1;
+const WM_SNIPPET: u32 = WM_APP + 2;
 /// Se um `KEYUP` se perder (UAC, bloqueio de tela, pausa), evita travar o atalho preso para sempre.
 const HELD_STALE_MS: u32 = 1500;
+const VK_TABLE_LEN: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HookKey {
@@ -26,6 +28,13 @@ pub struct HookKey {
     pub vk: u32,
     pub mods: u32,
     pub norepeat: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnippetKey {
+    pub id: usize,
+    pub vk: u32,
+    pub mods: u32,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -46,22 +55,200 @@ impl HookSpec {
     }
 }
 
+/// Tabela de despacho `O(1)` por Virtual-Key (`0..256`): miss instantâneo em 1 leitura de array.
+struct VkTable {
+    counts: [u8; VK_TABLE_LEN],
+    offsets: [u16; VK_TABLE_LEN],
+    indices: Vec<u16>,
+}
+
+impl Default for VkTable {
+    fn default() -> Self {
+        Self { counts: [0; VK_TABLE_LEN], offsets: [0; VK_TABLE_LEN], indices: Vec::new() }
+    }
+}
+
+impl VkTable {
+    fn build(vks: impl Iterator<Item = u32> + Clone) -> Self {
+        let mut counts = [0u8; VK_TABLE_LEN];
+        let mut total = 0usize;
+        for vk in vks.clone() {
+            if vk != 0 && (vk as usize) < VK_TABLE_LEN {
+                let c = &mut counts[vk as usize];
+                if *c < u8::MAX {
+                    *c += 1;
+                    total += 1;
+                }
+            }
+        }
+        let mut offsets = [0u16; VK_TABLE_LEN];
+        let mut cursor = 0u16;
+        for vk in 0..VK_TABLE_LEN {
+            offsets[vk] = cursor;
+            cursor = cursor.saturating_add(counts[vk] as u16);
+        }
+        let mut fill = offsets;
+        let mut indices = vec![0u16; total];
+        for (i, vk) in vks.enumerate() {
+            if vk != 0 && (vk as usize) < VK_TABLE_LEN {
+                let end = offsets[vk as usize].saturating_add(counts[vk as usize] as u16);
+                let pos = fill[vk as usize];
+                if pos < end && (pos as usize) < indices.len() && i <= u16::MAX as usize {
+                    indices[pos as usize] = i as u16;
+                    fill[vk as usize] = pos + 1;
+                }
+            }
+        }
+        Self { counts, offsets, indices }
+    }
+
+    #[inline(always)]
+    fn has(&self, vk: u32) -> bool {
+        (vk as usize) < VK_TABLE_LEN && self.counts[vk as usize] != 0
+    }
+
+    #[inline(always)]
+    fn slice(&self, vk: u32) -> &[u16] {
+        let idx = vk as usize;
+        if idx >= VK_TABLE_LEN {
+            return &[];
+        }
+        let len = self.counts[idx] as usize;
+        if len == 0 {
+            return &[];
+        }
+        let start = self.offsets[idx] as usize;
+        &self.indices[start..start + len]
+    }
+}
+
+/// Origem de um conflito detectado para explicação clara na UI de Atalhos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    ReservedSystem(&'static str),
+    PrismaFunction(String),
+    VolumeShortcut(String),
+    ProgramShortcut(String),
+    SnippetShortcut(String),
+    ExternalApp,
+}
+
+#[derive(Clone, Debug)]
+struct IndexItem {
+    tag: u64,
+    mods: u32,
+    vk: u32,
+    kind: ConflictKind,
+}
+
+/// Índice `O(1)` (`[u8; 256]`) para consulta instantânea de conflitos entre todos os atalhos do Prisma.
+#[derive(Default)]
+pub struct HotkeyIndex {
+    items: Vec<IndexItem>,
+    table: VkTable,
+}
+
+impl HotkeyIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, tag: u64, mods: u32, vk: u32, kind: ConflictKind) {
+        if vk == 0 || (vk as usize) >= VK_TABLE_LEN {
+            return;
+        }
+        self.items.push(IndexItem { tag, mods, vk, kind });
+    }
+
+    pub fn finish(mut self) -> Self {
+        self.table = VkTable::build(self.items.iter().map(|it| it.vk));
+        self
+    }
+
+    /// Consulta em `O(1)` qual função, volume, programa, snippet ou reserva do Windows conflita com `(mods, vk)`.
+    /// `allow_alt_f4` isenta o padrão nativo `Alt + F4` da ação "Fechar à força".
+    pub fn find_conflict(&self, skip_tag: u64, mods: u32, vk: u32, external_taken: bool, allow_alt_f4: bool) -> Option<ConflictKind> {
+        if vk == 0 {
+            return None;
+        }
+        for &idx in self.table.slice(vk) {
+            let item = &self.items[idx as usize];
+            if item.tag != skip_tag && item.mods == mods && item.vk == vk {
+                return Some(item.kind.clone());
+            }
+        }
+        if let Some(sys) = reserved_system_combo(mods, vk) {
+            if !(allow_alt_f4 && mods == MOD_ALT && vk == 0x73) {
+                return Some(ConflictKind::ReservedSystem(sys));
+            }
+        }
+        if external_taken {
+            return Some(ConflictKind::ExternalApp);
+        }
+        None
+    }
+}
+
+/// Combinações reservadas pelo Windows ou problemáticas para atalhos globais.
+pub fn reserved_system_combo(mods: u32, vk: u32) -> Option<&'static str> {
+    if vk == 0 {
+        return None;
+    }
+    match (mods, vk) {
+        (MOD_WIN, 0x4C) => Some("Win + L (Bloquear tela do Windows)"),
+        (m, 0x2E) if m == MOD_CTRL | MOD_ALT => Some("Ctrl + Alt + Del (Segurança do Windows)"),
+        (m, 0x1B) if m == MOD_CTRL | MOD_SHIFT => Some("Ctrl + Shift + Esc (Gerenciador de Tarefas)"),
+        (MOD_ALT, 0x09) => Some("Alt + Tab (Alternar janelas)"),
+        (MOD_ALT, 0x73) => Some("Alt + F4 (Fechar janela)"),
+        (MOD_WIN, 0x09) => Some("Win + Tab (Visão de tarefas)"),
+        (MOD_WIN, 0x44) => Some("Win + D (Mostrar área de trabalho)"),
+        (MOD_WIN, 0x45) => Some("Win + E (Explorador de Arquivos)"),
+        (MOD_WIN, 0x52) => Some("Win + R (Executar)"),
+        (MOD_WIN, 0x49) => Some("Win + I (Configurações do Windows)"),
+        (MOD_WIN, 0x50) => Some("Win + P (Projetar tela)"),
+        (MOD_WIN, 0x58) => Some("Win + X (Menu rápido do Windows)"),
+        (MOD_WIN, 0x47) => Some("Win + G (Xbox Game Bar)"),
+        (m, 0x53) if m == MOD_WIN | MOD_SHIFT => Some("Win + Shift + S (Captura do Windows)"),
+        (0, 0x7B) => Some("F12 (Reservada para depurador do Windows)"),
+        _ => None,
+    }
+}
+
+pub fn format_conflict(kind: &ConflictKind) -> String {
+    match kind {
+        ConflictKind::ReservedSystem(desc) => format!("Reservado pelo Windows: {desc}"),
+        ConflictKind::PrismaFunction(name) => format!("Conflito com função do Prisma: {name}"),
+        ConflictKind::VolumeShortcut(name) => format!("Conflito com atalho de volume: {name}"),
+        ConflictKind::ProgramShortcut(name) => format!("Conflito com programa: {name}"),
+        ConflictKind::SnippetShortcut(name) => format!("Conflito com snippet: {name}"),
+        ConflictKind::ExternalApp => "Já usada por outro programa no Windows".to_string(),
+    }
+}
+
 #[derive(Default)]
 struct MatchState {
     spec: HookSpec,
+    vk_table: VkTable,
     held: Vec<Option<u32>>,
+    snippets: Vec<SnippetKey>,
+    snip_table: VkTable,
+    snip_held: Vec<Option<u32>>,
     tm_held: Option<u32>,
     paste_held: Option<u32>,
     del_held: Option<u32>,
 }
 
 impl MatchState {
-    fn apply(&mut self, spec: HookSpec) {
+    fn apply(&mut self, spec: HookSpec, snippets: Vec<SnippetKey>) {
+        self.vk_table = VkTable::build(spec.keys.iter().map(|k| k.vk));
         self.held = vec![None; spec.keys.len()];
+        self.snip_table = VkTable::build(snippets.iter().map(|s| s.vk));
+        self.snip_held = vec![None; snippets.len()];
         self.tm_held = None;
         self.paste_held = None;
         self.del_held = None;
         self.spec = spec;
+        self.snippets = snippets;
     }
 }
 
@@ -70,6 +257,7 @@ enum KeyAction {
     Pass,
     Swallow,
     Post { msg: u32, w: usize, l: isize },
+    Snippet(usize),
 }
 
 struct Pending {
@@ -78,6 +266,18 @@ struct Pending {
 }
 
 static STATE: Mutex<Option<Pending>> = Mutex::new(None);
+static LAST_SPEC: Mutex<HookSpec> = Mutex::new(HookSpec {
+    hub: 0,
+    wm_show: 0,
+    wm_paste: 0,
+    wm_del: 0,
+    tm: false,
+    paste: false,
+    del: false,
+    keys: Vec::new(),
+});
+static SNIPPETS: Mutex<(Vec<SnippetKey>, Option<fn(usize)>)> = Mutex::new((Vec::new(), None));
+static EXT_BOOTSTRAPPED: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static STARTING: AtomicBool = AtomicBool::new(false);
 static JOIN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -86,14 +286,7 @@ thread_local! {
     static LOCAL: RefCell<MatchState> = RefCell::new(MatchState::default());
 }
 
-/// Atualiza os atalhos vigiados pela thread dedicada; cria a thread só quando precisa do gancho.
-pub fn sync(spec: HookSpec, rearm: bool) {
-    let want = spec.want();
-    {
-        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_rearm = g.as_ref().is_some_and(|p| p.rearm);
-        *g = Some(Pending { spec, rearm: rearm || prev_rearm });
-    }
+fn ensure_thread_and_sync(want: bool) {
     let tid = THREAD.load(Ordering::Acquire);
     if tid != 0 {
         unsafe {
@@ -121,9 +314,57 @@ pub fn sync(spec: HookSpec, rearm: bool) {
     }
 }
 
-/// Solta o gancho e encerra a thread dedicada ao fechar o Prisma.
+/// Atualiza os atalhos vigiados pela thread dedicada; cria a thread só quando precisa do gancho.
+pub fn sync(spec: HookSpec, rearm: bool) {
+    // Quando `hub == 0` (modo teste `--test-*` ou encerramento) não inicializa snippets/Win-Guard nem arma ganchos.
+    if !cfg!(test) && spec.hub != 0 && !EXT_BOOTSTRAPPED.swap(true, Ordering::AcqRel) {
+        let ext = super::quick::load_shortcuts_ext();
+        let keys: Vec<SnippetKey> = ext
+            .snippets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.enabled && s.key.vk != 0 && !s.text.trim().is_empty())
+            .map(|(i, s)| SnippetKey { id: i, vk: s.key.vk, mods: s.key.mods })
+            .collect();
+        *SNIPPETS.lock().unwrap_or_else(|e| e.into_inner()) = (keys, Some(super::quick::trigger_snippet_by_index));
+        if ext.win_key_guard {
+            super::keymap::set_win_guard(true, Vec::new());
+        }
+    }
+    // Respeita `hotkeys_paused` (captura de atalho / acesso remoto) e `--test-*` (`spec.want() == false`):
+    // snippets só ficam armados quando o gancho principal de atalhos do Prisma também está ativo.
+    let want = spec.want();
+    *LAST_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = spec.clone();
+    {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_rearm = g.as_ref().is_some_and(|p| p.rearm);
+        *g = Some(Pending { spec, rearm: rearm || prev_rearm });
+    }
+    ensure_thread_and_sync(want);
+}
+
+/// Atualiza os atalhos globais de Snippets Seguros na mesma thread dedicada (`O(1)` por VK).
+pub fn sync_snippets(keys: Vec<SnippetKey>, on_trigger: fn(usize)) {
+    EXT_BOOTSTRAPPED.store(true, Ordering::Release);
+    {
+        let mut sg = SNIPPETS.lock().unwrap_or_else(|e| e.into_inner());
+        *sg = (keys, Some(on_trigger));
+    }
+    let spec = LAST_SPEC.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let want = spec.want();
+    {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_rearm = g.as_ref().is_some_and(|p| p.rearm);
+        *g = Some(Pending { spec, rearm: prev_rearm });
+    }
+    ensure_thread_and_sync(want);
+}
+
+/// Solta o gancho, desliga a proteção da tecla Windows e encerra a thread dedicada ao fechar o Prisma.
 pub fn stop() {
+    super::keymap::stop_win_guard();
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    SNIPPETS.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
     let tid = THREAD.swap(0, Ordering::AcqRel);
     STARTING.store(false, Ordering::Release);
     if tid != 0 {
@@ -205,24 +446,35 @@ fn decide_key(
             }
         }
     }
+
+    // Despacho O(1): 99% das teclas digitadas saem aqui em 2 leituras de tabela `[u8; 256]`.
+    if !st.vk_table.has(vk) && !st.snip_table.has(vk) {
+        return KeyAction::Pass;
+    }
+
     if !down {
         let mut swallowed = false;
-        for (i, k) in st.spec.keys.iter().enumerate() {
-            if k.vk == vk && take_fresh(&mut st.held[i], time_ms) {
+        for &idx in st.vk_table.slice(vk) {
+            if take_fresh(&mut st.held[idx as usize], time_ms) {
+                swallowed = true;
+            }
+        }
+        for &idx in st.snip_table.slice(vk) {
+            if take_fresh(&mut st.snip_held[idx as usize], time_ms) {
                 swallowed = true;
             }
         }
         return if swallowed { KeyAction::Swallow } else { KeyAction::Pass };
     }
-    if let Some(i) = st.spec.keys.iter().position(|k| k.vk != 0 && k.vk == vk && k.mods == mods) {
+
+    let bucket = st.vk_table.slice(vk);
+    if let Some(&idx_u16) = bucket.iter().find(|&&j| st.spec.keys[j as usize].mods == mods) {
+        let i = idx_u16 as usize;
         let k = st.spec.keys[i];
         let same_held = st.held[i].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS);
-        let other_vk_held = st
-            .spec
-            .keys
+        let other_vk_held = bucket
             .iter()
-            .enumerate()
-            .any(|(j, other)| j != i && other.vk == vk && st.held[j].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS));
+            .any(|&j| j as usize != i && st.held[j as usize].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS));
         if same_held {
             st.held[i] = Some(time_ms);
             return if k.norepeat {
@@ -237,13 +489,38 @@ fn decide_key(
         st.held[i] = Some(time_ms);
         return KeyAction::Post { msg: WM_HOTKEY, w: k.id as usize, l: 0 };
     }
+
+    let s_bucket = st.snip_table.slice(vk);
+    if let Some(&idx_u16) = s_bucket.iter().find(|&&j| st.snippets[j as usize].mods == mods) {
+        let i = idx_u16 as usize;
+        let sk = st.snippets[i];
+        let already = st.snip_held[i].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS);
+        let other_held = s_bucket
+            .iter()
+            .any(|&j| j as usize != i && st.snip_held[j as usize].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS))
+            || bucket
+                .iter()
+                .any(|&j| st.held[j as usize].is_some_and(|t| time_ms.wrapping_sub(t) <= HELD_STALE_MS));
+        if already || other_held {
+            if already {
+                st.snip_held[i] = Some(time_ms);
+            }
+            return KeyAction::Swallow;
+        }
+        st.snip_held[i] = Some(time_ms);
+        return KeyAction::Snippet(sk.id);
+    }
+
     KeyAction::Pass
 }
 
 /// Roda a cada tecla do sistema na thread dedicada: sem travas de mutex ou chamadas pesadas.
 unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
+    if code >= 0 && code == HC_ACTION as i32 {
         let kb = &*(l.0 as *const KBDLLHOOKSTRUCT);
+        if kb.dwExtraInfo == super::quick::SNIPPET_MARK {
+            return CallNextHookEx(None, code, w, l);
+        }
         let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let mods = held_mods(kb.flags.0);
         let own_fallback = kb.dwExtraInfo == crate::sys::copy::FALLBACK_MARK;
@@ -272,6 +549,17 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 return LRESULT(1);
             }
+            KeyAction::Snippet(id) => {
+                // Fail-closed: sob anti-cheat, deixa a tecla passar sem engolir nem disparar thread.
+                if super::macros::is_anticheat_active() {
+                    return CallNextHookEx(None, code, w, l);
+                }
+                let tid = THREAD.load(Ordering::Relaxed);
+                if tid != 0 {
+                    let _ = PostThreadMessageW(tid, WM_SNIPPET, WPARAM(id), LPARAM(0));
+                }
+                return LRESULT(1);
+            }
         }
     }
     CallNextHookEx(None, code, w, l)
@@ -282,7 +570,12 @@ unsafe fn apply_pending(hook: &mut Option<HHOOK>) {
         return;
     };
     let want = pending.spec.want();
-    LOCAL.with(|cell| cell.borrow_mut().apply(pending.spec));
+    let snippets = if want {
+        SNIPPETS.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
+    } else {
+        Vec::new()
+    };
+    LOCAL.with(|cell| cell.borrow_mut().apply(pending.spec, snippets));
     if !want || pending.rearm {
         if let Some(h) = hook.take() {
             let _ = UnhookWindowsHookEx(h);
@@ -305,6 +598,12 @@ fn run(ready: SyncSender<u32>) {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.hwnd.is_invalid() && msg.message == WM_SYNC {
                 apply_pending(&mut hook);
+            } else if msg.hwnd.is_invalid() && msg.message == WM_SNIPPET {
+                let id = msg.wParam.0;
+                let cb = SNIPPETS.lock().unwrap_or_else(|e| e.into_inner()).1;
+                if let Some(f) = cb {
+                    let _ = std::thread::Builder::new().name("prisma-snippet".into()).spawn(move || f(id));
+                }
             }
         }
         if let Some(h) = hook.take() {
@@ -320,21 +619,24 @@ mod tests {
 
     fn test_state() -> MatchState {
         let mut st = MatchState::default();
-        st.apply(HookSpec {
-            hub: 1,
-            wm_show: WM_APP + 3,
-            wm_paste: WM_APP + 99,
-            wm_del: WM_APP + 108,
-            tm: true,
-            paste: true,
-            del: true,
-            keys: vec![
-                HookKey { id: 1, vk: 0x46, mods: MOD_CTRL | MOD_ALT, norepeat: true },
-                HookKey { id: 10, vk: 0xAF, mods: MOD_CTRL, norepeat: false },
-                HookKey { id: 4, vk: 0x2C, mods: 0, norepeat: true },
-                HookKey { id: 5, vk: 0x2C, mods: MOD_CTRL, norepeat: true },
-            ],
-        });
+        st.apply(
+            HookSpec {
+                hub: 1,
+                wm_show: WM_APP + 3,
+                wm_paste: WM_APP + 99,
+                wm_del: WM_APP + 108,
+                tm: true,
+                paste: true,
+                del: true,
+                keys: vec![
+                    HookKey { id: 1, vk: 0x46, mods: MOD_CTRL | MOD_ALT, norepeat: true },
+                    HookKey { id: 10, vk: 0xAF, mods: MOD_CTRL, norepeat: false },
+                    HookKey { id: 4, vk: 0x2C, mods: 0, norepeat: true },
+                    HookKey { id: 5, vk: 0x2C, mods: MOD_CTRL, norepeat: true },
+                ],
+            },
+            vec![SnippetKey { id: 7, vk: 0x31, mods: MOD_CTRL | MOD_ALT }],
+        );
         st
     }
 
@@ -373,5 +675,58 @@ mod tests {
         assert_eq!(decide_key(&mut st, 0x56, MOD_CTRL, false, 520, false, no_exp, no_exp), KeyAction::Pass);
         assert_eq!(decide_key(&mut st, 0x56, MOD_CTRL, true, 600, false, || Some(99), no_exp), KeyAction::Post { msg: WM_APP + 99, w: 0, l: 99 });
         assert_eq!(decide_key(&mut st, 0x56, 0, false, 640, false, no_exp, no_exp), KeyAction::Swallow);
+    }
+
+    #[test]
+    fn o1_vk_table_dispatches_snippets_and_fast_misses_unbound_keys() {
+        let mut st = test_state();
+        let no_exp = || None;
+        assert!(!st.vk_table.has(0x41));
+        assert_eq!(st.vk_table.counts[0x2C], 2);
+        assert_eq!(st.snip_table.counts[0x31], 1);
+        assert_eq!(decide_key(&mut st, 0x41, 0, true, 10, false, no_exp, no_exp), KeyAction::Pass);
+        assert_eq!(decide_key(&mut st, 0x31, MOD_CTRL | MOD_ALT, true, 100, false, no_exp, no_exp), KeyAction::Snippet(7));
+        // Repetição de snippet enquanto segurado é engolida.
+        assert_eq!(decide_key(&mut st, 0x31, MOD_CTRL | MOD_ALT, true, 200, false, no_exp, no_exp), KeyAction::Swallow);
+        assert_eq!(decide_key(&mut st, 0x31, 0, false, 250, false, no_exp, no_exp), KeyAction::Swallow);
+    }
+
+    #[test]
+    fn conflict_index_and_reserved_combos_classify_accurately() {
+        let mut idx = HotkeyIndex::new();
+        idx.push(1, MOD_CTRL | MOD_ALT, 0x46, ConflictKind::PrismaFunction("Fullscreenizer".into()));
+        idx.push(2, MOD_CTRL, 0xAF, ConflictKind::VolumeShortcut("Aumentar volume".into()));
+        idx.push(3, MOD_CTRL | MOD_SHIFT, 0x54, ConflictKind::ProgramShortcut("wt.exe".into()));
+        idx.push(4, MOD_ALT, 0x31, ConflictKind::SnippetShortcut("Assinatura".into()));
+        let idx = idx.finish();
+
+        // Mesmo tag (si mesmo) não gera falso conflito.
+        assert_eq!(idx.find_conflict(1, MOD_CTRL | MOD_ALT, 0x46, false, false), None);
+        // Outro tag com mesma combinação identifica exatamente o dono.
+        assert_eq!(
+            idx.find_conflict(99, MOD_CTRL | MOD_ALT, 0x46, false, false),
+            Some(ConflictKind::PrismaFunction("Fullscreenizer".into()))
+        );
+        assert_eq!(
+            idx.find_conflict(99, MOD_CTRL, 0xAF, false, false),
+            Some(ConflictKind::VolumeShortcut("Aumentar volume".into()))
+        );
+        assert_eq!(
+            idx.find_conflict(99, MOD_CTRL | MOD_SHIFT, 0x54, false, false),
+            Some(ConflictKind::ProgramShortcut("wt.exe".into()))
+        );
+        assert_eq!(
+            idx.find_conflict(99, MOD_ALT, 0x31, false, false),
+            Some(ConflictKind::SnippetShortcut("Assinatura".into()))
+        );
+        // Combinações reservadas pelo Windows (com isenção opcional para Alt+F4 em Fechar à força).
+        assert!(matches!(idx.find_conflict(99, MOD_WIN, 0x4C, false, false), Some(ConflictKind::ReservedSystem(_))));
+        assert!(matches!(idx.find_conflict(99, MOD_CTRL | MOD_ALT, 0x2E, false, false), Some(ConflictKind::ReservedSystem(_))));
+        assert!(matches!(idx.find_conflict(99, 0, 0x7B, false, false), Some(ConflictKind::ReservedSystem(_))));
+        assert!(matches!(idx.find_conflict(99, MOD_ALT, 0x73, false, false), Some(ConflictKind::ReservedSystem(_))));
+        assert_eq!(idx.find_conflict(99, MOD_ALT, 0x73, false, true), None);
+        // Sem conflito interno, respeita flag de app externo.
+        assert_eq!(idx.find_conflict(99, MOD_CTRL | MOD_ALT, 0x4B, true, false), Some(ConflictKind::ExternalApp));
+        assert!(format_conflict(&ConflictKind::ReservedSystem("Win + L")).contains("Win + L"));
     }
 }

@@ -16,14 +16,34 @@ use crate::reminders::sound;
 use crate::reminders::sync_drive;
 use crate::reminders::telegram;
 use crate::reminders::{
-    self, days_in_month, filter_and_sort, fmt_datetime, local_civil_to_utc, local_now_civil, new_id, parse_app_cmd,
-    reminder_types, utc_to_local_civil, validate_trigger, validate_url, HistoryEntry, Importance, NotifPos, NotifRule, NotifStyle, Reminder,
-    RemindersState, Repeat, SortBy, SoundKind, TelegramWhen, Trigger, TriggerKind, TriggerMode, TypeRule, HIST_MAX, HIST_MIN,
+    self, days_in_month, fmt_datetime, fold_str, local_civil_to_utc, local_now_civil, new_id, parse_app_cmd,
+    parse_quick_add, reminder_types, utc_to_local_civil, validate_trigger, validate_url, HistoryEntry, Importance,
+    NotifPos, NotifRule, NotifStyle, Reminder, RemindersState, Repeat, SortBy, SoundKind, TelegramWhen, Trigger,
+    TriggerKind, TriggerMode, TypeRule, HIST_MAX, HIST_MIN,
 };
 use crate::ui::a11y::Role;
 
 const DAYS_SHORT: [&str; 7] = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 const DURATIONS: [(u32, &str); 5] = [(5, "5 s"), (12, "12 s"), (30, "30 s"), (60, "60 s"), (0, "Até confirmar")];
+
+#[derive(Default)]
+struct ListCache {
+    folded_rev: u64,
+    folded_hay: Vec<Vec<u8>>,
+    folded_kind: Vec<Vec<u8>>,
+    folded_title: Vec<Vec<u8>>,
+    types: Vec<String>,
+    type_counts: Vec<usize>,
+    next_up_idx: Option<usize>,
+
+    key_rev: u64,
+    key_search: String,
+    key_filter: usize,
+    key_sort: usize,
+    key_tab: usize,
+    indices: Vec<usize>,
+    valid: bool,
+}
 
 #[derive(Default)]
 pub struct Data {
@@ -33,11 +53,14 @@ pub struct Data {
     p2p: P2pSnapshot,
     drive: (bool, Option<String>, u64),
     tg_hint: Option<String>,
+    tg_hint_loaded: bool,
     tg_status: Option<(bool, String)>,
     read_at: Option<Instant>,
     search: String,
+    quick_add: String,
     filter_type: usize,
     sort_by: usize,
+    list_cache: ListCache,
     pair_input: String,
     new_rule_type: usize,
     custom_rule_type: String,
@@ -132,6 +155,9 @@ impl Data {
         if self.test {
             return;
         }
+        if !self.tg_hint_loaded {
+            self.refresh_tg_hint();
+        }
         let rev = reminders::revision();
         if !force && self.rev == rev && self.read_at.is_some_and(|t| t.elapsed() < Duration::from_millis(750)) {
             return;
@@ -141,17 +167,146 @@ impl Data {
         self.snap = reminders::snapshot();
         self.p2p = p2p::snapshot();
         self.drive = reminders::drive_status();
-        self.tg_hint = telegram::token_hint();
         self.tg_status = reminders::telegram_status();
     }
 
+    fn refresh_tg_hint(&mut self) {
+        if self.test {
+            return;
+        }
+        self.tg_hint = telegram::token_hint();
+        self.tg_hint_loaded = true;
+    }
+
     fn stale(&mut self) {
+        if self.test {
+            self.rev = self.rev.wrapping_add(1).max(1);
+            self.list_cache.valid = false;
+            return;
+        }
         self.read_at = None;
         self.rev = 0;
+        self.list_cache.valid = false;
+    }
+
+    /// Mantém lista filtrada/ordenada + chaves dobradas em cache por `(rev, search, filter_type, sort_by, tab)`.
+    /// Em quadros estáveis a 60 FPS faz zero clones e zero chamadas a `fold_str`.
+    fn ensure_list_cache(&mut self) {
+        let rems = &self.snap.doc.reminders;
+        let rev = self.rev;
+        let need_fold = !self.list_cache.valid || self.list_cache.folded_rev != rev || self.list_cache.folded_hay.len() != rems.len();
+        if need_fold {
+            self.list_cache.folded_rev = rev;
+            self.list_cache.folded_hay.clear();
+            self.list_cache.folded_kind.clear();
+            self.list_cache.folded_title.clear();
+            self.list_cache.folded_hay.reserve(rems.len());
+            self.list_cache.folded_kind.reserve(rems.len());
+            self.list_cache.folded_title.reserve(rems.len());
+            let mut next_up: Option<(usize, i64)> = None;
+            for (i, r) in rems.iter().enumerate() {
+                let mut hay = fold_str(&r.title);
+                hay.push(b' ');
+                hay.extend_from_slice(&fold_str(&r.body));
+                hay.push(b' ');
+                let fk = fold_str(&r.kind);
+                hay.extend_from_slice(&fk);
+                self.list_cache.folded_title.push(fold_str(&r.title));
+                self.list_cache.folded_kind.push(fk);
+                self.list_cache.folded_hay.push(hay);
+                if r.enabled {
+                    let eff = r.effective_due();
+                    if next_up.is_none_or(|(_, best)| eff < best) {
+                        next_up = Some((i, eff));
+                    }
+                }
+            }
+            self.list_cache.types = reminder_types(rems);
+            self.list_cache.type_counts.clear();
+            self.list_cache.type_counts.push(rems.len());
+            for t in &self.list_cache.types {
+                self.list_cache.type_counts.push(rems.iter().filter(|r| r.kind.eq_ignore_ascii_case(t)).count());
+            }
+            self.list_cache.next_up_idx = next_up.map(|(i, _)| i);
+            self.list_cache.valid = false;
+        }
+
+        let max_filter = self.list_cache.types.len();
+        if self.filter_type > max_filter {
+            self.filter_type = 0;
+        }
+
+        if self.list_cache.valid
+            && self.list_cache.key_rev == rev
+            && self.list_cache.key_filter == self.filter_type
+            && self.list_cache.key_sort == self.sort_by
+            && self.list_cache.key_tab == self.tab
+            && self.list_cache.key_search == self.search
+        {
+            return;
+        }
+
+        let q = fold_str(&self.search);
+        let filter_str = (self.filter_type > 0).then(|| self.list_cache.types[self.filter_type - 1].as_str());
+        let sort = SortBy::ALL.get(self.sort_by).copied().unwrap_or(SortBy::Date);
+
+        self.list_cache.indices.clear();
+        for (i, r) in rems.iter().enumerate() {
+            if let Some(ft) = filter_str {
+                if !r.kind.eq_ignore_ascii_case(ft) {
+                    continue;
+                }
+            }
+            if !q.is_empty() {
+                let hay = &self.list_cache.folded_hay[i];
+                if !hay.windows(q.len()).any(|w| w == q.as_slice()) {
+                    continue;
+                }
+            }
+            self.list_cache.indices.push(i);
+        }
+
+        let folded_kind = &self.list_cache.folded_kind;
+        let folded_title = &self.list_cache.folded_title;
+        self.list_cache.indices.sort_by(|&ai, &bi| {
+            let a = &rems[ai];
+            let b = &rems[bi];
+            match sort {
+                SortBy::Date => b
+                    .enabled
+                    .cmp(&a.enabled)
+                    .then_with(|| a.effective_due().cmp(&b.effective_due()))
+                    .then_with(|| b.importance.cmp(&a.importance))
+                    .then_with(|| a.id.cmp(&b.id)),
+                SortBy::Importance => b
+                    .importance
+                    .cmp(&a.importance)
+                    .then_with(|| a.effective_due().cmp(&b.effective_due()))
+                    .then_with(|| a.id.cmp(&b.id)),
+                SortBy::Type => folded_kind[ai]
+                    .cmp(&folded_kind[bi])
+                    .then_with(|| b.importance.cmp(&a.importance))
+                    .then_with(|| a.effective_due().cmp(&b.effective_due()))
+                    .then_with(|| a.id.cmp(&b.id)),
+                SortBy::Title => folded_title[ai]
+                    .cmp(&folded_title[bi])
+                    .then_with(|| a.effective_due().cmp(&b.effective_due()))
+                    .then_with(|| a.id.cmp(&b.id)),
+            }
+        });
+
+        self.list_cache.key_rev = rev;
+        self.list_cache.key_search.clear();
+        self.list_cache.key_search.push_str(&self.search);
+        self.list_cache.key_filter = self.filter_type;
+        self.list_cache.key_sort = self.sort_by;
+        self.list_cache.key_tab = self.tab;
+        self.list_cache.valid = true;
     }
 }
 
 pub fn enter(app: &mut App) {
+    app.rm.refresh_tg_hint();
     app.rm.refresh(true);
 }
 
@@ -345,38 +500,7 @@ fn snooze_item(app: &mut App, r: &Reminder) {
     let target = now_s + mins as i64 * 60;
     let note = format!("Adiado {mins} min");
     if !app.rm.test {
-        let id = r.id.clone();
-        let eff = r.effective_due();
-        let pc = reminders::my_pc_name();
-        reminders::mutate(|s| {
-            let dev = s.device_id.clone();
-            let lim = s.history_limit.clamp(HIST_MIN, HIST_MAX) as usize;
-            if let Some(it) = s.doc.reminders.iter_mut().find(|x| x.id == id) {
-                it.enabled = true;
-                it.snoozed_until_utc = Some(target);
-                if !it.repeat.is_recurring() {
-                    it.due_utc = target;
-                }
-                it.updated_at = now_ms;
-                it.updated_by = dev;
-                s.doc.history.insert(
-                    0,
-                    HistoryEntry {
-                        id: new_id(),
-                        reminder_id: it.id.clone(),
-                        fired_at_utc: eff,
-                        ts_ms: now_ms,
-                        title: it.title.clone(),
-                        kind: it.kind.clone(),
-                        importance: it.importance,
-                        action: note.clone(),
-                        pc,
-                    },
-                );
-                s.doc.history.truncate(lim);
-            }
-        });
-        notify::close_for(&r.id);
+        let _ = reminders::snooze_reminder(&r.id, target, &note);
         app.rm.stale();
     } else {
         if let Some(it) = app.rm.snap.doc.reminders.iter_mut().find(|x| x.id == r.id) {
@@ -400,6 +524,7 @@ fn snooze_item(app: &mut App, r: &Reminder) {
                 pc: reminders::my_pc_name(),
             },
         );
+        app.rm.stale();
     }
     app.toast.info(&tr("Adiado por {} min").replace("{}", &mins.to_string()));
 }
@@ -466,20 +591,203 @@ fn complete_item(app: &mut App, r: &Reminder) {
                 pc: reminders::my_pc_name(),
             },
         );
+        app.rm.stale();
     }
     app.toast.info("Lembrete concluído e registrado no histórico");
+}
+
+fn add_quick_reminder(app: &mut App, title: String, due_utc: i64, repeat: Repeat, importance: Importance, kind: &str) {
+    let rule = &app.rm.snap.imp_rules[importance as usize];
+    let item = Reminder {
+        id: new_id(),
+        enabled: true,
+        title: title.clone(),
+        kind: kind.into(),
+        importance,
+        body: String::new(),
+        due_utc,
+        snoozed_until_utc: None,
+        last_fired_slot: None,
+        last_ack_slot: None,
+        repeat,
+        trigger: Trigger::default(),
+        telegram: rule.telegram,
+        fse: rule.fse_priority,
+        fse_override: None,
+        updated_at: reminders::utc_now_ms(),
+        updated_by: app.rm.snap.device_id.clone(),
+    };
+    if !app.rm.test {
+        reminders::upsert_reminder(item);
+        app.rm.refresh(true);
+    } else {
+        app.rm.snap.doc.reminders.insert(0, item);
+        app.rm.stale();
+    }
+    app.toast.info(&format!("{}: {} ({})", tr("Criado"), title, fmt_datetime(due_utc)));
+}
+
+fn import_ics_action(app: &mut App) {
+    let raw = crate::capture::clipboard_text(app.hub)
+        .filter(|s| s.contains("BEGIN:VCALENDAR"))
+        .or_else(|| std::fs::read_to_string(reminders::import_ics_default_path()).ok())
+        .or_else(|| std::fs::read_to_string(reminders::export_ics_default_path()).ok());
+    let Some(text) = raw else {
+        let p = reminders::import_ics_default_path();
+        app.toast.info(
+            &tr("Copie um .ics ou salve em {}")
+                .replace("{}", &p.display().to_string()),
+        );
+        return;
+    };
+    match reminders::import_ics(&text) {
+        Ok(list) => {
+            let (added, skipped) = if !app.rm.test {
+                let res = reminders::import_reminders_dedup(list);
+                app.rm.refresh(true);
+                res
+            } else {
+                let mut added = 0usize;
+                let mut skipped = 0usize;
+                for r in list {
+                    if app.rm.snap.doc.reminders.iter().any(|c| c.id == r.id || (c.title.eq_ignore_ascii_case(&r.title) && c.due_utc == r.due_utc)) {
+                        skipped += 1;
+                    } else {
+                        app.rm.snap.doc.reminders.push(r);
+                        added += 1;
+                    }
+                }
+                app.rm.stale();
+                (added, skipped)
+            };
+            let msg = if skipped > 0 {
+                tr("{} importados ({} duplicados ignorados)")
+                    .replacen("{}", &added.to_string(), 1)
+                    .replacen("{}", &skipped.to_string(), 1)
+            } else {
+                tr("{} lembretes importados (.ics)").replace("{}", &added.to_string())
+            };
+            app.toast.info(&msg);
+        }
+        Err(why) => app.toast.info(&tr(&why)),
+    }
 }
 
 // ---------- Aba 1: Lembretes ----------
 
 fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
-    let types = reminder_types(&app.rm.snap.doc.reminders);
-    let mut filter_opts = vec![tr("Todos").into_owned()];
-    filter_opts.extend(types.iter().map(|t| tr(t).into_owned()));
-    if app.rm.filter_type >= filter_opts.len() {
-        app.rm.filter_type = 0;
+    app.rm.ensure_list_cache();
+
+    // Linha 0: Barra de Adição Rápida em linguagem natural + botão "+ Criar".
+    let qa_lbl = tr("+ Criar");
+    let qa_bw = (measure_raw(&qa_lbl, 13.0, Weight::Semibold) + 22.0).max(86.0);
+    let qa_in_w = (a.w - qa_bw - 8.0).max(180.0);
+    ui.search(
+        "rem-quick-add",
+        rect(a.x, a.y, qa_in_w, 34.0),
+        &mut app.rm.quick_add,
+        "Adição rápida: em 15m tirar café · amanhã 09:30 boleto !alta · seg/qua/sex 19:00 treino",
+    );
+    let enter_qa = ui.focused("rem-quick-add") && ui.s.nav.iter().any(|&(vk, _)| vk == 0x0D);
+    if enter_qa {
+        ui.s.nav.retain(|&(vk, _)| vk != 0x0D);
+    }
+    let can_qa = !app.rm.quick_add.trim().is_empty();
+    let click_qa = ui.button_tone("rem-quick-add-go", rect(a.x + qa_in_w + 8.0, a.y, qa_bw, 34.0), "+ Criar", ACCENT, can_qa);
+    if (click_qa || enter_qa) && can_qa {
+        let now_s = reminders::utc_now_secs();
+        let (ny, nm, nd, nh, nmi) = local_now_civil();
+        let raw_qa = app.rm.quick_add.clone();
+        if let Some(spec) = parse_quick_add(&raw_qa, (ny as i32, nm, nd, nh, nmi)) {
+            let due = if spec.due_utc <= now_s {
+                spec.due_utc.saturating_add(now_s.rem_euclid(60))
+            } else {
+                spec.due_utc
+            };
+            app.rm.quick_add.clear();
+            add_quick_reminder(app, spec.title, due, spec.repeat, spec.importance, "Pessoal");
+            app.rm.ensure_list_cache();
+            ui.s.needs_redraw = true;
+        } else {
+            app.toast.info("Informe horário ou prazo (ex.: em 15m café, 18:45 tarefa, todo dia 08:00 standup)");
+        }
     }
 
+    // Linha 0b: Timers rápidos / Pomodoro + fila DND de jogos + Exportar/Importar .ics.
+    let bar_y = a.y + 40.0;
+    let presets: [(&str, &str, i64, &str); 4] = [
+        ("5m", "+5m", 300, "Timer 5 min"),
+        ("15m", "+15m", 900, "Timer 15 min"),
+        ("25m", "+25m Pomodoro", 1500, "Pomodoro 25 min"),
+        ("1h", "+1h", 3600, "Timer 1 hora"),
+    ];
+    let exp_lbl = tr("Exportar .ics");
+    let imp_lbl = tr("Importar .ics");
+    let exp_w = (measure_raw(&exp_lbl, 14.0, Weight::Regular) + 22.0).max(106.0);
+    let imp_w = (measure_raw(&imp_lbl, 14.0, Weight::Regular) + 22.0).max(106.0);
+    let mut right_x = a.right();
+    let imp_r = rect(right_x - imp_w, bar_y, imp_w, 26.0);
+    right_x = imp_r.x - 6.0;
+    let exp_r = rect(right_x - exp_w, bar_y, exp_w, 26.0);
+    right_x = exp_r.x - 6.0;
+
+    if ui.button("rem-ics-export", exp_r, "Exportar .ics", false) {
+        match reminders::export_ics_to_default_path(&app.rm.snap.doc.reminders) {
+            Ok(path) => {
+                let ps = path.display().to_string();
+                crate::capture::copy_text(app.hub, &ps);
+                crate::sys::procs::reveal(&ps);
+                app.toast.info(&tr("Exportado em {} (caminho copiado)").replace("{}", &ps));
+            }
+            Err(why) => app.toast.info(&why),
+        }
+    }
+    if ui.button("rem-ics-import", imp_r, "Importar .ics", false) {
+        import_ics_action(app);
+        app.rm.ensure_list_cache();
+        ui.s.needs_redraw = true;
+    }
+
+    let dnd_n = reminders::deferred_dnd_count();
+    if dnd_n > 0 {
+        let dnd_lbl = tr("{} adiados (Jogo/DND)").replace("{}", &dnd_n.to_string());
+        let dw = Ui::pill_chip_raw_w(&dnd_lbl);
+        if right_x - dw >= a.x + 220.0 {
+            let dr = rect(right_x - dw, bar_y, dw, 26.0);
+            right_x = dr.x - 6.0;
+            if ui.pill_chip_raw("rem-dnd-flush", dr, &dnd_lbl, true, WARN) {
+                reminders::flush_deferred_dnd_now();
+                app.toast.info("Alertas adiados pelo Modo Jogo exibidos");
+            }
+            ui.tip(dr, "Clique para exibir agora os alertas adiados durante o jogo em tela cheia.");
+        }
+    }
+
+    let mut px = a.x;
+    for (pk, plbl, secs, def_title) in presets {
+        let lbl = tr(plbl);
+        let pw = Ui::pill_chip_raw_w(&lbl);
+        if px + pw > right_x {
+            break;
+        }
+        if ui.pill_chip_raw(&format!("rem-timer-{pk}"), rect(px, bar_y, pw, 26.0), &lbl, false, VIOLET) {
+            let custom = app.rm.quick_add.trim().to_string();
+            let title = if !custom.is_empty() {
+                app.rm.quick_add.clear();
+                custom
+            } else {
+                tr(def_title).into_owned()
+            };
+            let due = reminders::utc_now_secs() + secs;
+            let kind = if pk == "25m" { "Trabalho" } else { "Pessoal" };
+            add_quick_reminder(app, title, due, Repeat::Once, Importance::Normal, kind);
+            app.rm.ensure_list_cache();
+            ui.s.needs_redraw = true;
+        }
+        px += pw + 6.0;
+    }
+
+    let search_y = bar_y + 34.0;
     let sort_opts: Vec<String> = SortBy::ALL.iter().map(|s| tr(s.label()).into_owned()).collect();
 
     // Linha 1: busca + ordenação.
@@ -488,22 +796,25 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     let sort_w = 160.0f32.min((a.w * 0.22).max(130.0));
     let search_w = (a.w - sort_lw - sort_w - 14.0).max(180.0);
 
-    ui.search("rem-search", rect(a.x, a.y, search_w, 36.0), &mut app.rm.search, "Buscar por título, tipo ou detalhes...");
+    ui.search("rem-search", rect(a.x, search_y, search_w, 36.0), &mut app.rm.search, "Buscar por título, tipo ou detalhes...");
     let sx = a.x + search_w + 14.0;
-    ui.c.text_raw(rect(sx, a.y, sort_lw, 36.0), &sort_lbl, 12.5, MUTED, Align::Left, Weight::Regular);
-    ui.select("rem-sort", rect(sx + sort_lw, a.y, sort_w, 36.0), &sort_opts, &mut app.rm.sort_by);
+    ui.c.text_raw(rect(sx, search_y, sort_lw, 36.0), &sort_lbl, 12.5, MUTED, Align::Left, Weight::Regular);
+    ui.select("rem-sort", rect(sx + sort_lw, search_y, sort_w, 36.0), &sort_opts, &mut app.rm.sort_by);
 
-    // Linha 2: pílulas de filtro por tipo (`ui.pill_chip_raw`) com contadores ao vivo.
-    let all_rem = &app.rm.snap.doc.reminders;
-    let mut chip_pos: Vec<(usize, String, Rect)> = Vec::with_capacity(filter_opts.len());
+    // Atualiza o cache se busca/ordenação mudaram neste quadro.
+    app.rm.ensure_list_cache();
+
+    // Linha 2: pílulas de filtro por tipo (`ui.pill_chip_raw`) usando contadores em cache.
+    let total_filters = app.rm.list_cache.types.len() + 1;
+    let mut chip_pos: Vec<(usize, String, Rect)> = Vec::with_capacity(total_filters);
     let (mut cx, mut cy) = (0.0f32, 0.0f32);
-    for (idx, lbl) in filter_opts.iter().enumerate() {
-        let cnt = if idx == 0 {
-            all_rem.len()
+    for idx in 0..total_filters {
+        let lbl = if idx == 0 {
+            tr("Todos").into_owned()
         } else {
-            let raw_t = &types[idx - 1];
-            all_rem.iter().filter(|r| r.kind.eq_ignore_ascii_case(raw_t)).count()
+            tr(&app.rm.list_cache.types[idx - 1]).into_owned()
         };
+        let cnt = app.rm.list_cache.type_counts.get(idx).copied().unwrap_or(0);
         let text = format!("{lbl} ({cnt})");
         let pw = Ui::pill_chip_raw_w(&text);
         if cx > 0.0 && cx + pw > a.w {
@@ -513,7 +824,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         chip_pos.push((idx, text, rect(cx, cy, pw, 26.0)));
         cx += pw + 6.0;
     }
-    let chips_y = a.y + 44.0;
+    let chips_y = search_y + 44.0;
     for (idx, text, cr) in &chip_pos {
         if ui.pill_chip_raw(&format!("rem-ft-{idx}"), rect(a.x + cr.x, chips_y + cr.y, cr.w, cr.h), text, app.rm.filter_type == *idx, ACCENT) {
             app.rm.filter_type = *idx;
@@ -521,12 +832,11 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     }
     let chips_bottom = chips_y + chip_pos.last().map_or(26.0, |(_, _, cr)| cr.bottom()) + 10.0;
 
-    let filter_str = (app.rm.filter_type > 0).then(|| types[app.rm.filter_type - 1].as_str());
-    let sort = SortBy::ALL.get(app.rm.sort_by).copied().unwrap_or(SortBy::Date);
-    let items: Vec<Reminder> = filter_and_sort(&app.rm.snap.doc.reminders, &app.rm.search, filter_str, sort).into_iter().cloned().collect();
+    app.rm.ensure_list_cache();
+    let total_items = app.rm.list_cache.indices.len();
     let has_tg = app.rm.tg_hint.is_some() && !app.rm.snap.telegram_chat_id.trim().is_empty();
 
-    if items.is_empty() {
+    if total_items == 0 {
         let list_area = rect(a.x, chips_bottom, a.w - 14.0, (a.bottom() - chips_bottom).max(120.0));
         ui.card_hero(rect(list_area.x, list_area.y, list_area.w, 134.0));
         let msg = if app.rm.snap.doc.reminders.is_empty() {
@@ -543,6 +853,7 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
             Weight::Regular,
         );
         if ui.button("rem-empty-new", rect(list_area.x + 20.0, list_area.y + 84.0, 176.0, 34.0), "+ Novo lembrete", false) {
+            let types = app.rm.list_cache.types.clone();
             app.rm.edit = Some(Editor::new(None, &types, &app.rm.snap));
         }
         if !app.rm.snap.doc.reminders.is_empty() && ui.button("rem-empty-clr", rect(list_area.x + 206.0, list_area.y + 84.0, 132.0, 34.0), "Limpar filtro", false) {
@@ -562,9 +873,9 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     let edit_w = (measure_raw(&edit_lbl, 12.5, Weight::Regular) + 20.0).max(70.0);
     let btns_w = snz_w + done_w + test_w + edit_w + 18.0;
 
-    // Cartão Hero "Próximo lembrete" com canais conectados.
-    let next_up = app.rm.snap.doc.reminders.iter().filter(|r| r.enabled).min_by_key(|r| r.effective_due()).cloned();
-    let list_top = if let Some(nxt) = &next_up {
+    // Cartão Hero "Próximo lembrete" com canais conectados (índice em cache, zero clone).
+    let list_top = if let Some(nxt_idx) = app.rm.list_cache.next_up_idx {
+        let nxt = &app.rm.snap.doc.reminders[nxt_idx];
         let hero = rect(a.x, chips_bottom, a.w - 14.0, 82.0);
         ui.card_hero(hero);
         let hx = hero.x + 16.0;
@@ -610,11 +921,28 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
     let inline_actions = list_area.w >= 980.0;
     let row_h = if inline_actions { 104.0 } else { 134.0 };
     const GAP: f32 = 10.0;
-    let total_h = items.len() as f32 * (row_h + GAP);
+    let step = row_h + GAP;
+    let total_h = total_items as f32 * step;
     ui.begin_scroll("rem-list", list_area, total_h);
 
-    for (idx, r) in items.iter().enumerate() {
-        let ry = list_area.y + idx as f32 * (row_h + GAP);
+    enum ListAction {
+        Toggle(String, bool),
+        Snooze(usize),
+        Complete(usize),
+        Preview(usize),
+        Edit(usize),
+    }
+    let mut action: Option<ListAction> = None;
+
+    // Viewport row culling via `ui.scroll_y()`: pula layout e medição de texto de cartões fora da tela.
+    let scroll_y = ui.scroll_y();
+    let first = (scroll_y / step).floor().max(0.0) as usize;
+    let last = (((scroll_y + list_area.h) / step).ceil().max(0.0) as usize + 1).min(total_items);
+
+    for pos in first..last {
+        let rem_idx = app.rm.list_cache.indices[pos];
+        let r = &app.rm.snap.doc.reminders[rem_idx];
+        let ry = list_area.y + pos as f32 * step;
         let card = rect(list_area.x, ry, list_area.w, row_h);
         if !r.enabled {
             ui.c.round(card, 12.0, CARD.alpha(0.55));
@@ -630,13 +958,8 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
 
         // Switch pílula para ligar/desligar o lembrete.
         let mut on = r.enabled;
-        if ui.switch(&format!("rem-tog-{idx}"), rect(card.x + 14.0, card.y + if inline_actions { (row_h - 28.0) / 2.0 } else { 22.0 }, 40.0, 28.0), "", &mut on) {
-            if !app.rm.test {
-                reminders::toggle_reminder(&r.id);
-                app.rm.stale();
-            } else if let Some(it) = app.rm.snap.doc.reminders.iter_mut().find(|x| x.id == r.id) {
-                it.enabled = on;
-            }
+        if ui.switch(&format!("rem-tog-{pos}"), rect(card.x + 14.0, card.y + if inline_actions { (row_h - 28.0) / 2.0 } else { 22.0 }, 40.0, 28.0), "", &mut on) {
+            action = Some(ListAction::Toggle(r.id.clone(), on));
         }
 
         let cx = card.x + 62.0;
@@ -707,24 +1030,55 @@ fn draw_list(ui: &mut Ui, app: &mut App, a: Rect) {
         // Ações: Soneca, Concluir, Testar aviso, Editar.
         let by = if inline_actions { card.y + (row_h - 32.0) / 2.0 } else { card.bottom() - 40.0 };
         let mut bx = card.right() - 16.0 - btns_w;
-        if ui.button(&format!("rem-snz-{idx}"), rect(bx, by, snz_w, 32.0), "Soneca", false) {
-            snooze_item(app, r);
+        if ui.button(&format!("rem-snz-{pos}"), rect(bx, by, snz_w, 32.0), "Soneca", false) {
+            action = Some(ListAction::Snooze(rem_idx));
         }
         bx += snz_w + 6.0;
-        if ui.button_tone(&format!("rem-done-{idx}"), rect(bx, by, done_w, 32.0), "Concluir", OK, r.enabled) {
-            complete_item(app, r);
+        if ui.button_tone(&format!("rem-done-{pos}"), rect(bx, by, done_w, 32.0), "Concluir", OK, r.enabled) {
+            action = Some(ListAction::Complete(rem_idx));
         }
         bx += done_w + 6.0;
-        if ui.button(&format!("rem-test-{idx}"), rect(bx, by, test_w, 32.0), "Testar aviso", false) {
-            let rule = app.rm.snap.rule_for(r);
-            reminders::fire_preview(r, &rule, app.rm.snap.snooze_mins);
+        if ui.button(&format!("rem-test-{pos}"), rect(bx, by, test_w, 32.0), "Testar aviso", false) {
+            action = Some(ListAction::Preview(rem_idx));
         }
         bx += test_w + 6.0;
-        if ui.button(&format!("rem-edit-{idx}"), rect(bx, by, edit_w, 32.0), "Editar", false) {
-            app.rm.edit = Some(Editor::new(Some(r), &types, &app.rm.snap));
+        if ui.button(&format!("rem-edit-{pos}"), rect(bx, by, edit_w, 32.0), "Editar", false) {
+            action = Some(ListAction::Edit(rem_idx));
         }
     }
     ui.end_scroll();
+
+    if let Some(act) = action {
+        match act {
+            ListAction::Toggle(id, on) => {
+                if !app.rm.test {
+                    reminders::toggle_reminder(&id);
+                    app.rm.stale();
+                } else if let Some(it) = app.rm.snap.doc.reminders.iter_mut().find(|x| x.id == id) {
+                    it.enabled = on;
+                    app.rm.stale();
+                }
+            }
+            ListAction::Snooze(i) => {
+                let r = app.rm.snap.doc.reminders[i].clone();
+                snooze_item(app, &r);
+            }
+            ListAction::Complete(i) => {
+                let r = app.rm.snap.doc.reminders[i].clone();
+                complete_item(app, &r);
+            }
+            ListAction::Preview(i) => {
+                let r = &app.rm.snap.doc.reminders[i];
+                let rule = app.rm.snap.rule_for(r);
+                reminders::fire_preview(r, &rule, app.rm.snap.snooze_mins);
+            }
+            ListAction::Edit(i) => {
+                let types = app.rm.list_cache.types.clone();
+                let r = &app.rm.snap.doc.reminders[i];
+                app.rm.edit = Some(Editor::new(Some(r), &types, &app.rm.snap));
+            }
+        }
+    }
 }
 
 // ---------- Aba 2: Histórico (10 a 200) ----------
@@ -776,13 +1130,21 @@ fn draw_history(ui: &mut Ui, app: &mut App, a: Rect) {
 
     const HROW: f32 = 68.0;
     const GAP: f32 = 8.0;
-    let items = app.rm.snap.doc.history.clone();
-    ui.begin_scroll("rem-hist-scroll", list_r, items.len() as f32 * (HROW + GAP));
+    let step = HROW + GAP;
+    let hist_len = app.rm.snap.doc.history.len();
+    ui.begin_scroll("rem-hist-scroll", list_r, hist_len as f32 * step);
     let resched_lbl = tr("Reagendar");
     let resched_w = (measure_raw(&resched_lbl, 13.0, Weight::Regular) + 24.0).max(106.0);
 
-    for (i, h) in items.iter().enumerate() {
-        let ry = list_r.y + i as f32 * (HROW + GAP);
+    // Viewport row culling no histórico (zero clone da lista de histórico por quadro).
+    let scroll_y = ui.scroll_y();
+    let first = (scroll_y / step).floor().max(0.0) as usize;
+    let last = (((scroll_y + list_r.h) / step).ceil().max(0.0) as usize + 1).min(hist_len);
+    let mut resched_idx: Option<usize> = None;
+
+    for i in first..last {
+        let h = &app.rm.snap.doc.history[i];
+        let ry = list_r.y + i as f32 * step;
         let card = rect(list_r.x, ry, list_r.w, HROW);
         if ui.is_hover(card) {
             ui.card_on(card);
@@ -813,14 +1175,19 @@ fn draw_history(ui: &mut Ui, app: &mut App, a: Rect) {
         }
 
         if ui.button(&format!("rem-resched-{i}"), rect(card.right() - 16.0 - resched_w, card.y + 17.0, resched_w, 34.0), "Reagendar", false) {
-            if !app.rm.test {
-                reminders::reschedule_from_history(h, 3600);
-                app.rm.stale();
-            }
-            app.toast.info("Reagendado para daqui a 1 hora");
+            resched_idx = Some(i);
         }
     }
     ui.end_scroll();
+
+    if let Some(i) = resched_idx {
+        if !app.rm.test {
+            let h = app.rm.snap.doc.history[i].clone();
+            reminders::reschedule_from_history(&h, 3600);
+            app.rm.stale();
+        }
+        app.toast.info("Reagendado para daqui a 1 hora");
+    }
 }
 
 // ---------- Aba 3: Notificações ----------
@@ -850,6 +1217,33 @@ fn draw_notifs(ui: &mut Ui, app: &mut App, a: Rect) {
         }
     }
     y += info_h + 12.0;
+
+    // Fila Não Perturbe (DND) durante jogos em tela cheia.
+    let dnd_card = rect(view.x, y, w, 58.0);
+    ui.card(dnd_card);
+    let mut dnd_on = app.rm.snap.dnd_fullscreen_games;
+    if ui.switch_right(
+        "rem-dnd-games",
+        rect(dnd_card.x + 14.0, dnd_card.y + 6.0, dnd_card.w - 28.0, 26.0),
+        "Não perturbe em jogos tela cheia (DND)",
+        &mut dnd_on,
+    ) {
+        if !app.rm.test {
+            reminders::mutate(|s| s.dnd_fullscreen_games = dnd_on);
+            app.rm.stale();
+        } else {
+            app.rm.snap.dnd_fullscreen_games = dnd_on;
+        }
+    }
+    ui.c.text_fit(
+        rect(dnd_card.x + 14.0, dnd_card.y + 34.0, dnd_card.w - 28.0, 18.0),
+        "Adia alertas Baixa/Normal/Alta na fila enquanto um jogo está em tela cheia; Máxima e FSE continuam aparecendo.",
+        11.5,
+        MUTED,
+        Align::Left,
+        Weight::Regular,
+    );
+    y += 70.0;
 
     let cols = if w >= 820.0 { 2 } else { 1 };
     let col_w = if cols == 2 { (w - 14.0) / 2.0 } else { w };
@@ -1182,6 +1576,7 @@ fn draw_telegram_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
         if let Some(clip) = crate::capture::clipboard_text(app.hub) {
             match telegram::save_token(&clip) {
                 Ok(()) => {
+                    app.rm.refresh_tg_hint();
                     app.rm.stale();
                     app.toast.info("Token salvo no Cofre do Windows");
                 }
@@ -1198,18 +1593,32 @@ fn draw_telegram_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
     bx += tw_b + 6.0;
     if ui.button_tone("rem-tg-del", rect(bx, y, dw_b, 32.0), "Remover", REC, has_tok) && !app.rm.test {
         telegram::delete_token();
+        app.rm.refresh_tg_hint();
         app.rm.stale();
         app.toast.info("Token removido do Cofre");
     }
     y += 44.0;
 
-    // Chat ID
+    // Chat ID + 1-clique "Descobrir Chat ID" (getUpdates)
     ui.c.line(x, y, x + w, y, LINE, 1.0);
     y += 10.0;
     let lw = 150.0;
-    ui.c.text(rect(x, y, lw, 34.0), "Chat ID de destino", 13.0, TEXT2, Align::Left, Weight::Regular);
+    let disc_busy = !app.rm.test && reminders::telegram_discover_busy();
+    let disc_raw = if disc_busy { "Procurando…" } else { "Descobrir Chat ID" };
+    let disc_lbl = tr(disc_raw);
+    let disc_w = (measure_raw(&disc_lbl, 14.0, Weight::Regular) + 22.0).clamp(132.0, (w * 0.48).max(132.0));
     let mut chat = app.rm.snap.telegram_chat_id.clone();
-    if ui.search("rem-tg-chat", rect(x + lw, y, w - lw, 34.0), &mut chat, "Ex.: 1948273610 ou @canal") {
+    let (chat_r, disc_r) = if w < 480.0 {
+        ui.c.text(rect(x, y, w, 20.0), "Chat ID de destino", 13.0, TEXT2, Align::Left, Weight::Regular);
+        y += 22.0;
+        let chat_in_w = (w - disc_w - 8.0).max(96.0);
+        (rect(x, y, chat_in_w, 34.0), rect(x + chat_in_w + 8.0, y, w - chat_in_w - 8.0, 34.0))
+    } else {
+        ui.c.text(rect(x, y, lw, 34.0), "Chat ID de destino", 13.0, TEXT2, Align::Left, Weight::Regular);
+        let chat_in_w = (w - lw - disc_w - 8.0).max(110.0);
+        (rect(x + lw, y, chat_in_w, 34.0), rect(x + lw + chat_in_w + 8.0, y, w - lw - chat_in_w - 8.0, 34.0))
+    };
+    if ui.search("rem-tg-chat", chat_r, &mut chat, "Ex.: 1948273610 ou @canal") {
         if !app.rm.test {
             reminders::mutate(|s| s.telegram_chat_id = chat);
             app.rm.stale();
@@ -1217,6 +1626,15 @@ fn draw_telegram_card(ui: &mut Ui, app: &mut App, card: Rect) -> f32 {
             app.rm.snap.telegram_chat_id = chat;
         }
     }
+    if ui.button_ex("rem-tg-discover", disc_r, disc_raw, false, has_tok && !disc_busy) {
+        if app.rm.test {
+            app.rm.tg_status = Some((true, tr("Chat ID 1948273610 encontrado (@usuario) ✓").into_owned()));
+        } else {
+            reminders::discover_telegram_chat_id();
+            app.rm.stale();
+        }
+    }
+    ui.tip(disc_r, "Consulta getUpdates do seu bot e preenche automaticamente o Chat ID da última mensagem enviada.");
     y += 44.0;
 
     // Quando enviar
@@ -1458,6 +1876,7 @@ fn draw_token_modal(ui: &mut Ui, app: &mut App) {
         if let Some(tok) = app.rm.token_modal.take() {
             match telegram::save_token(&tok) {
                 Ok(()) => {
+                    app.rm.refresh_tg_hint();
                     app.rm.stale();
                     app.toast.info("Token salvo no Cofre do Windows");
                 }
@@ -1649,6 +2068,7 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
                 app.rm.stale();
             } else {
                 app.rm.snap.doc.reminders.retain(|r| r.id != id);
+                app.rm.stale();
             }
             app.rm.edit = None;
             return;
@@ -1721,8 +2141,10 @@ fn draw_editor_modal(ui: &mut Ui, app: &mut App) {
             app.rm.stale();
         } else if let Some(pos) = app.rm.snap.doc.reminders.iter().position(|r| r.id == item.id) {
             app.rm.snap.doc.reminders[pos] = item;
+            app.rm.stale();
         } else {
             app.rm.snap.doc.reminders.insert(0, item);
+            app.rm.stale();
         }
         app.rm.edit = None;
     }
@@ -1812,13 +2234,13 @@ fn draw_popup_showcase(ui: &mut Ui, a: Rect) {
         let col = i % cols;
         let row = i / cols;
         let bx = x + col as f32 * (col_w + 18.0);
-        let by = 96.0 + row as f32 * 238.0;
-        let box_r = rect(bx, by, col_w, 224.0);
+        let by = 96.0 + row as f32 * 266.0;
+        let box_r = rect(bx, by, col_w, 252.0);
         ui.card(box_r);
         ui.c.text_raw(rect(bx + 16.0, by + 12.0, col_w - 32.0, 20.0), &format!("{} — {}", tr(p.importance.label()), tr(p.style.label())), 13.0, MUTED, Align::Left, Weight::Semibold);
         let (cw, ch) = notify::card_size(p);
         let cw = cw.min(col_w - 32.0);
-        let cr = rect(bx + (col_w - cw) / 2.0, by + 44.0 + ((164.0 - ch) / 2.0).max(0.0), cw, ch);
+        let cr = rect(bx + (col_w - cw) / 2.0, by + 40.0 + ((200.0 - ch) / 2.0).max(0.0), cw, ch);
         let _ = notify::draw_card(ui.c, None, cr, p);
     }
 }
@@ -1827,6 +2249,8 @@ fn draw_popup_showcase(ui: &mut Ui, a: Rect) {
 #[cfg(debug_assertions)]
 pub fn test_fill(d: &mut Data, page: &str) {
     d.test = true;
+    d.rev = 1;
+    d.tg_hint_loaded = true;
     d.test_popup = page == "reminders-popup";
     let base = reminders::local_civil_to_utc(2026, 12, 1, 17, 30);
     let mut st = RemindersState::default();

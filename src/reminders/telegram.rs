@@ -2,14 +2,24 @@
 //! token salvo apenas no Gerenciador de Credenciais do Windows (`Prisma/lembretes/telegram`),
 //! nunca gravado em `config.ini`, JSON ou logs.
 
+use std::time::Duration;
+
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Security::Credentials::*;
 
-use crate::backup::http::Http;
+use crate::backup::http::{Http, Reply};
 
 use super::{fmt_datetime, my_pc_name, Reminder, TriggerKind};
 
 const CRED_TARGET: &str = "Prisma/lembretes/telegram";
+const MAX_429_RETRIES: usize = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredChat {
+    pub chat_id: String,
+    pub label: String,
+}
 
 fn read_token() -> Option<String> {
     unsafe {
@@ -117,6 +127,101 @@ pub fn format_test_message() -> String {
     )
 }
 
+/// Extrai `parameters.retry_after` (JSON do Telegram) ou cabeçalho HTTP `Retry-After` em segundos limitados.
+pub fn parse_retry_after_secs(json_body: &[u8], header_retry_after: Option<&str>) -> Option<u64> {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(json_body) {
+        if let Some(ra) = v.pointer("/parameters/retry_after") {
+            if let Some(secs) = ra.as_u64() {
+                return Some(secs.clamp(1, MAX_RETRY_AFTER_SECS));
+            }
+            if let Some(f) = ra.as_f64() {
+                if f.is_finite() && f > 0.0 {
+                    return Some((f.ceil() as u64).clamp(1, MAX_RETRY_AFTER_SECS));
+                }
+            }
+        }
+    }
+    header_retry_after
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, MAX_RETRY_AFTER_SECS))
+}
+
+fn call_with_429_backoff(http: &Http, verb: &str, url: &str, headers: &str, data: &[u8]) -> Result<Reply, String> {
+    let mut total_slept = 0u64;
+    for attempt in 0..=MAX_429_RETRIES {
+        let reply = http.call(verb, url, headers, data)?;
+        if reply.status != 429 || attempt == MAX_429_RETRIES {
+            return Ok(reply);
+        }
+        let wait = parse_retry_after_secs(&reply.body, reply.header("retry-after")).unwrap_or(2);
+        let budget_left = 45u64.saturating_sub(total_slept);
+        if budget_left == 0 {
+            return Ok(reply);
+        }
+        let sleep_secs = wait.min(budget_left);
+        total_slept += sleep_secs;
+        std::thread::sleep(Duration::from_secs(sleep_secs));
+    }
+    Err("Telegram 429: limite de envio atingido".into())
+}
+
+/// Extrai o `chat_id` e nome/usuário mais recente de uma resposta JSON de `getUpdates`.
+pub fn parse_latest_chat_from_updates(json_body: &[u8]) -> Result<DiscoveredChat, String> {
+    let v: serde_json::Value = serde_json::from_slice(json_body).map_err(|_| "Resposta inválida do Telegram".to_string())?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        let desc = v.get("description").and_then(|d| d.as_str()).unwrap_or("falha ao consultar getUpdates");
+        return Err(crate::i18n::tr("Telegram: {}").replace("{}", desc));
+    }
+    let Some(list) = v.get("result").and_then(|x| x.as_array()) else {
+        return Err("Nenhuma mensagem recente encontrada. Envie /start para o seu bot no Telegram e tente novamente.".into());
+    };
+    let mut best: Option<(i64, DiscoveredChat)> = None;
+    for upd in list {
+        let update_id = upd.get("update_id").and_then(|x| x.as_i64()).unwrap_or(i64::MIN);
+        let chat = upd
+            .pointer("/message/chat")
+            .or_else(|| upd.pointer("/edited_message/chat"))
+            .or_else(|| upd.pointer("/channel_post/chat"))
+            .or_else(|| upd.pointer("/edited_channel_post/chat"))
+            .or_else(|| upd.pointer("/my_chat_member/chat"))
+            .or_else(|| upd.pointer("/callback_query/message/chat"));
+        let Some(chat) = chat else { continue };
+        let chat_id = if let Some(n) = chat.get("id").and_then(|x| x.as_i64()) {
+            n.to_string()
+        } else if let Some(s) = chat.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            s.to_string()
+        } else {
+            continue;
+        };
+        let label = chat
+            .get("title")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                chat.get("username")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|u| format!("@{u}"))
+            })
+            .or_else(|| {
+                let first = chat.get("first_name").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let last = chat.get("last_name").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let full = format!("{first} {last}").trim().to_string();
+                (!full.is_empty()).then_some(full)
+            })
+            .unwrap_or_else(|| "Chat".into());
+        if best.as_ref().is_none_or(|(id, _)| update_id >= *id) {
+            best = Some((update_id, DiscoveredChat { chat_id, label }));
+        }
+    }
+    best.map(|(_, c)| c).ok_or_else(|| {
+        "Nenhuma mensagem recente encontrada. Envie /start para o seu bot no Telegram e tente novamente.".into()
+    })
+}
+
 fn send_with_token(token: &str, chat_id: &str, html_text: &str) -> Result<(), String> {
     let chat = chat_id.trim();
     if chat.is_empty() {
@@ -131,13 +236,52 @@ fn send_with_token(token: &str, chat_id: &str, html_text: &str) -> Result<(), St
         "disable_web_page_preview": true,
     });
     // Nunca inclui `url` ou `token` em textos de erro.
-    let reply = http.call("POST", &url, "Content-Type: application/json; charset=UTF-8\r\n", body.to_string().as_bytes())?;
+    let reply = call_with_429_backoff(&http, "POST", &url, "Content-Type: application/json; charset=UTF-8\r\n", body.to_string().as_bytes())?;
     let v = reply.json();
     if reply.status == 200 && v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
         return Ok(());
     }
+    if reply.status == 429 {
+        let ra = parse_retry_after_secs(&reply.body, reply.header("retry-after")).unwrap_or(5);
+        return Err(crate::i18n::tr("Telegram 429: limite de envio atingido (tente em {}s)").replace("{}", &ra.to_string()));
+    }
     let desc = v.get("description").and_then(|d| d.as_str()).unwrap_or("falha ao enviar");
     Err(crate::i18n::tr("Telegram {}: {}").replacen("{}", &reply.status.to_string(), 1).replacen("{}", desc, 1))
+}
+
+fn discover_with_token(token: &str) -> Result<DiscoveredChat, String> {
+    let http = Http::new().ok_or_else(|| "WinHTTP indisponível".to_string())?;
+    let url = format!("https://api.telegram.org/bot{token}/getUpdates?limit=100&timeout=0");
+    // Nunca inclui `url` ou `token` em textos de erro.
+    let reply = call_with_429_backoff(&http, "GET", &url, "", &[])?;
+    if reply.status == 429 {
+        let ra = parse_retry_after_secs(&reply.body, reply.header("retry-after")).unwrap_or(5);
+        return Err(crate::i18n::tr("Telegram 429: limite atingido (tente em {}s)").replace("{}", &ra.to_string()));
+    }
+    if reply.status != 200 {
+        let v = reply.json();
+        let desc = v.get("description").and_then(|d| d.as_str()).unwrap_or("falha ao consultar getUpdates");
+        return Err(crate::i18n::tr("Telegram {}: {}").replacen("{}", &reply.status.to_string(), 1).replacen("{}", desc, 1));
+    }
+    parse_latest_chat_from_updates(&reply.body)
+}
+
+/// Descobre o `chat_id` mais recente em background sem travar a UI.
+pub fn discover_chat_id_async(cb: fn(Result<DiscoveredChat, String>)) {
+    let spawned = std::thread::Builder::new().name("lembretes-tg-discover".into()).spawn(move || {
+        let Some(token) = read_token() else {
+            cb(Err("Token do bot não configurado no Cofre do Windows".into()));
+            return;
+        };
+        let res = discover_with_token(&token);
+        if let Err(ref e) = res {
+            crate::config::log(&format!("lembretes telegram discover: {e}"));
+        }
+        cb(res);
+    });
+    if spawned.is_err() {
+        cb(Err("Não consegui iniciar consulta ao Telegram".into()));
+    }
 }
 
 /// Envia em uma thread separada para nunca travar a UI.
@@ -201,5 +345,50 @@ mod tests {
         assert!(msg.contains("A &lt; B &amp; C &gt; D"));
         assert!(msg.contains("PC&lt;Casa&gt;"));
         assert!(msg.contains("https://exemplo.com?a=1&amp;b=2"));
+    }
+
+    #[test]
+    fn retry_after_429_extracts_json_and_header_clamped() {
+        let body = br#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 12","parameters":{"retry_after":12}}"#;
+        assert_eq!(parse_retry_after_secs(body, None), Some(12));
+
+        let body_cap = br#"{"ok":false,"error_code":429,"parameters":{"retry_after":120}}"#;
+        assert_eq!(parse_retry_after_secs(body_cap, None), Some(MAX_RETRY_AFTER_SECS));
+
+        let body_float = br#"{"ok":false,"parameters":{"retry_after":2.4}}"#;
+        assert_eq!(parse_retry_after_secs(body_float, None), Some(3));
+
+        assert_eq!(parse_retry_after_secs(b"{}", Some("7")), Some(7));
+        assert_eq!(parse_retry_after_secs(b"not-json", Some("0")), Some(1));
+        assert_eq!(parse_retry_after_secs(b"not-json", None), None);
+    }
+
+    #[test]
+    fn get_updates_extracts_latest_chat_id_and_label() {
+        let payload = br#"{
+            "ok": true,
+            "result": [
+                {"update_id": 100, "message": {"chat": {"id": 111111, "first_name": "Antigo"}}},
+                {"update_id": 105, "message": {"chat": {"id": 1948273610, "username": "jael_dev", "first_name": "Jael"}}},
+                {"update_id": 102, "channel_post": {"chat": {"id": -100999, "title": "Canal Antigo"}}}
+            ]
+        }"#;
+        let found = parse_latest_chat_from_updates(payload).unwrap();
+        assert_eq!(found, DiscoveredChat { chat_id: "1948273610".into(), label: "@jael_dev".into() });
+
+        let group_payload = br#"{
+            "ok": true,
+            "result": [
+                {"update_id": 200, "callback_query": {"message": {"chat": {"id": -100555, "title": "Casa Alertas"}}}}
+            ]
+        }"#;
+        let grp = parse_latest_chat_from_updates(group_payload).unwrap();
+        assert_eq!(grp, DiscoveredChat { chat_id: "-100555".into(), label: "Casa Alertas".into() });
+
+        let empty = br#"{"ok": true, "result": []}"#;
+        assert!(parse_latest_chat_from_updates(empty).is_err());
+
+        let api_err = br#"{"ok": false, "description": "Unauthorized"}"#;
+        assert!(parse_latest_chat_from_updates(api_err).unwrap_err().contains("Unauthorized"));
     }
 }

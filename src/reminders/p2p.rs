@@ -43,7 +43,7 @@ mod imp {
     use windows::Win32::Security::Cryptography::*;
 
     use super::{InviteInfo, P2pSnapshot, PeerInfo};
-    use crate::reminders::{apply_remote_doc, invalidate_ui, is_active, mark_sync_settled, my_pc_name, reminders_dir, sync_doc_copy, SyncDoc};
+    use crate::reminders::{apply_remote_doc, invalidate_ui, is_active, mark_sync_settled, my_pc_name, reminders_dir, sync_doc_json_bytes, SyncDoc};
     use crate::stream::{code, unix_now};
 
     static PEERS_LOCK: Mutex<()> = Mutex::new(());
@@ -566,8 +566,7 @@ mod imp {
             if let Ok(remote_doc) = serde_json::from_slice::<SyncDoc>(&raw) {
                 apply_remote_doc(&remote_doc);
             }
-            let (local_doc, _) = sync_doc_copy();
-            if let Ok(out) = serde_json::to_vec(&local_doc) {
+            if let Some(out) = sync_doc_json_bytes() {
                 if out.len() <= MAX_SYNC_BYTES {
                     let _ = send.write_all(&out).await;
                     let _ = send.finish();
@@ -586,12 +585,10 @@ mod imp {
             mark_sync_settled();
             return;
         }
-        let (local_doc, _) = sync_doc_copy();
-        let Ok(payload) = serde_json::to_vec(&local_doc) else { return };
+        let Some(payload) = sync_doc_json_bytes() else { return };
         if payload.len() > MAX_SYNC_BYTES {
             return;
         }
-        let payload = Arc::new(payload);
         let mut set = tokio::task::JoinSet::new();
         for p in peers {
             let ep = ep.clone();

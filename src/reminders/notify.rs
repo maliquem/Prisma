@@ -11,12 +11,12 @@ use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::tr;
-use crate::overlays::{focus_monitor, register};
+use crate::overlays::{focus_work, register};
 use crate::ui::gfx::*;
 use crate::ui::layered::{create_overlay, Layered};
 use crate::ui::{Ui, UiState};
@@ -26,6 +26,8 @@ use super::{push_notif_action, Importance, NotifAction, NotifPos, NotifStyle, Tr
 const MAX_POPUPS: usize = 4;
 const STACK_GAP: f32 = 12.0;
 const EDGE_MARGIN: f32 = 24.0;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const COUNTDOWN_TICK_MS: u32 = 50;
 
 #[derive(Clone, Debug)]
 pub struct NotifPayload {
@@ -50,8 +52,20 @@ struct Popup {
     surface: Layered,
     ui: UiState,
     payload: NotifPayload,
-    expires_at: Option<Instant>,
+    total_dur: Option<Duration>,
+    remaining: Option<Duration>,
+    last_tick: Instant,
+    hovered: bool,
+    tracking_leave: bool,
     size: (f32, f32),
+}
+
+impl Popup {
+    fn countdown_fraction(&self) -> Option<f32> {
+        let (tot, rem) = (self.total_dur?, self.remaining?);
+        let denom = tot.as_secs_f32().max(0.001);
+        Some((rem.as_secs_f32() / denom).clamp(0.0, 1.0))
+    }
 }
 
 thread_local! {
@@ -71,7 +85,7 @@ fn ensure_class() {
     });
 }
 
-fn is_fullscreen_active() -> (bool, HWND) {
+pub(crate) fn is_fullscreen_active() -> (bool, HWND) {
     unsafe {
         let fg = GetForegroundWindow();
         let quns = SHQueryUserNotificationState().ok();
@@ -79,6 +93,10 @@ fn is_fullscreen_active() -> (bool, HWND) {
         let covers = !fg.is_invalid() && crate::sys::fullscreen::covers_monitor(fg);
         (d3d_fse || covers, fg)
     }
+}
+
+pub(crate) fn is_d3d_fullscreen_exclusive() -> bool {
+    matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_RUNNING_D3D_FULL_SCREEN))
 }
 
 fn apply_z_order(hwnd: HWND, always_on_top: bool, fse_priority: bool) {
@@ -136,12 +154,19 @@ struct CardLayout {
     body_h: f32,
     trig_raw: Option<&'static str>,
     bw: f32,
-    snooze_lbl: String,
-    sw: f32,
     ok_raw: &'static str,
     ow: f32,
-    two_rows: bool,
+    show_snooze_row: bool,
+    has_countdown_bar: bool,
+    two_action_rows: bool,
 }
+
+const SNOOZE_PRESETS: [(&str, &str, NotifAction); 4] = [
+    ("5m", "+5 min", NotifAction::Snooze(5)),
+    ("15m", "+15 min", NotifAction::Snooze(15)),
+    ("1h", "+1 h", NotifAction::Snooze(60)),
+    ("tom", "Amanhã 09:00", NotifAction::SnoozeTomorrow),
+];
 
 fn card_layout(w: f32, p: &NotifPayload) -> CardLayout {
     let pad_l = 18.0;
@@ -169,9 +194,7 @@ fn card_layout(w: f32, p: &NotifPayload) -> CardLayout {
         TriggerKind::App if p.trigger.mode == TriggerMode::Button => Some("Abrir programa ↗"),
         _ => None,
     };
-    let bw = trig_raw.map_or(0.0, |tl| (measure_raw(&tr(tl), 12.5, Weight::Semibold) + 22.0).min(148.0));
-    let snooze_lbl = tr("Adiar {} min").replace("{}", &p.snooze_mins.max(1).to_string());
-    let sw = (measure_raw(&snooze_lbl, 12.5, Weight::Regular) + 22.0).min(132.0);
+    let bw = trig_raw.map_or(0.0, |tl| (measure_raw(&tr(tl), 12.5, Weight::Semibold) + 22.0).min(156.0));
     let ok_raw = if p.style == NotifStyle::Aggressive {
         "Confirmar ✓"
     } else if p.style == NotifStyle::Subtle {
@@ -180,11 +203,15 @@ fn card_layout(w: f32, p: &NotifPayload) -> CardLayout {
         "Concluir"
     };
     let ow = (measure_raw(&tr(ok_raw), 12.5, Weight::Semibold) + 24.0).clamp(64.0, 126.0);
-    let needed_single = if trig_raw.is_some() { bw + 8.0 + sw + 8.0 + ow } else { sw + 8.0 + ow };
-    let two_rows = needed_single > inner_w;
+    let show_snooze_row = p.reminder_id != "catchup-summary";
+    let has_countdown_bar = p.duration_secs > 0;
+    let needed_actions = if trig_raw.is_some() { bw + 8.0 + ow } else { ow };
+    let two_action_rows = needed_actions > inner_w;
     let body_step = if body_h > 0.0 { body_h + 10.0 } else { 4.0 };
-    let btns_h = if two_rows { 66.0 } else { 30.0 };
-    let h = (12.0 + title_h + 6.0 + body_step + btns_h + 12.0).max(96.0);
+    let snooze_h = if show_snooze_row { 30.0 } else { 0.0 };
+    let actions_h = if two_action_rows { 66.0 } else { 30.0 };
+    let bar_h = if has_countdown_bar { 8.0 } else { 0.0 };
+    let h = (12.0 + title_h + 6.0 + body_step + snooze_h + actions_h + bar_h + 12.0).max(96.0);
     CardLayout {
         w,
         h,
@@ -196,11 +223,11 @@ fn card_layout(w: f32, p: &NotifPayload) -> CardLayout {
         body_h,
         trig_raw,
         bw,
-        snooze_lbl,
-        sw,
         ok_raw,
         ow,
-        two_rows,
+        show_snooze_row,
+        has_countdown_bar,
+        two_action_rows,
     }
 }
 
@@ -213,6 +240,18 @@ pub fn card_size(p: &NotifPayload) -> (f32, f32) {
 /// Desenha uma notificação no `Canvas`; quando `ui` é `Some`, torna os botões interativos e devolve
 /// a ação clicada. Usado tanto pelas janelas flutuantes ao vivo quanto pelas pré-visualizações `--test-page`.
 pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload) -> Option<NotifAction> {
+    let preview_frac = (p.duration_secs > 0 && ui.is_none()).then_some(0.72);
+    draw_card_ex(c, ui, r, p, preview_frac, false)
+}
+
+fn draw_card_ex(
+    c: &Canvas,
+    ui: Option<&mut UiState>,
+    r: Rect,
+    p: &NotifPayload,
+    countdown_frac: Option<f32>,
+    paused: bool,
+) -> Option<NotifAction> {
     let (bg, border_col, stripe_col, border_w) = match p.style {
         NotifStyle::Subtle => (rgb(0x1f2228).alpha(0.96), BORDER, MUTED, 1.0),
         NotifStyle::Standard => (CARD.alpha(0.97), BORDER2, ACCENT, 1.0),
@@ -251,8 +290,12 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload
         y += 4.0;
     }
 
-    let btns_total = if m.two_rows { 66.0 } else { 30.0 };
-    let by = (r.bottom() - 12.0 - btns_total).max(y);
+    let bar_pad = if m.has_countdown_bar { 8.0 } else { 0.0 };
+    let actions_h = if m.two_action_rows { 66.0 } else { 30.0 };
+    let snooze_h = if m.show_snooze_row { 30.0 } else { 0.0 };
+    let snooze_y = (r.bottom() - 12.0 - bar_pad - actions_h - snooze_h).max(y);
+    let by = snooze_y + snooze_h;
+
     let mut u = ui.map(|s| Ui::begin(c, s));
     if let Some(u) = u.as_mut() {
         if u.is_hover(close_r) {
@@ -264,6 +307,34 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload
         }
     } else {
         c.icon(close_r.x + 2.0, close_r.y + 2.0, 16.0, &[&[(6., 6.), (18., 18.)], &[(18., 6.), (6., 18.)]], MUTED);
+    }
+
+    // Linha de soneca rápida em 1 clique: +5 min, +15 min, +1 h, Amanhã 09:00.
+    if m.show_snooze_row {
+        let gap = 5.0f32;
+        let labels: [String; 4] = SNOOZE_PRESETS.map(|(_, lbl, _)| tr(lbl).into_owned());
+        let raw_ws: [f32; 4] = std::array::from_fn(|i| (measure_raw(&labels[i], 11.5, Weight::Regular) + 14.0).max(40.0));
+        let sum_w: f32 = raw_ws.iter().sum::<f32>() + gap * 3.0;
+        let scale = if sum_w > inner_w && sum_w > 0.0 {
+            ((inner_w - gap * 3.0) / (sum_w - gap * 3.0)).clamp(0.5, 1.0)
+        } else {
+            1.0
+        };
+        let mut sx = r.x + pad_l;
+        for (i, (key, _, preset_act)) in SNOOZE_PRESETS.iter().enumerate() {
+            let sw = (raw_ws[i] * scale).floor().max(32.0);
+            let sr = rect(sx, snooze_y, sw, 24.0);
+            let hover = u.as_ref().is_some_and(|ui_ctx| ui_ctx.is_hover(sr));
+            c.round(sr, 7.0, if hover { CARD2 } else { SIDE });
+            c.round_line(sr, 7.0, if hover { ACCENT.alpha(0.70) } else { BORDER2 }, 1.0);
+            c.text_fit_raw(sr.inset_xy(4.0, 0.0), &labels[i], 11.5, if hover { TEXT } else { TEXT2 }, Align::Center, Weight::Regular);
+            if let Some(u) = u.as_mut() {
+                if u.hit(&format!("notif-snz-{key}"), sr) {
+                    act = Some(*preset_act);
+                }
+            }
+            sx += sw + gap;
+        }
     }
 
     let mut bx = r.x + pad_l;
@@ -280,17 +351,7 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload
         bx += br.w + 8.0;
     }
 
-    let sr = rect(bx, by, m.sw.min((r.right() - pad_r - bx).max(60.0)), 30.0);
-    if let Some(u) = u.as_mut() {
-        if u.button("notif-snooze", sr, &m.snooze_lbl, false) {
-            act = Some(NotifAction::Snooze(p.snooze_mins.max(1)));
-        }
-    } else {
-        c.round_line(sr, 8.0, BORDER2, 1.0);
-        c.text_fit_raw(sr.inset_xy(6.0, 0.0), &m.snooze_lbl, 12.5, TEXT, Align::Center, Weight::Regular);
-    }
-
-    let ok_y = if m.two_rows { by + 36.0 } else { by };
+    let ok_y = if m.two_action_rows { by + 36.0 } else { by };
     let or = rect(r.right() - pad_r - m.ow, ok_y, m.ow, 30.0);
     let ok_primary = m.trig_raw.is_none();
     if let Some(u) = u.as_mut() {
@@ -305,11 +366,25 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload
         c.text_fit(or.inset_xy(6.0, 0.0), m.ok_raw, 12.5, TEXT, Align::Center, Weight::Semibold);
     }
 
-    let tg_left_limit = if m.two_rows { r.x + pad_l } else { sr.right() + 8.0 };
+    let tg_left_limit = if m.two_action_rows { r.x + pad_l } else { bx };
     if p.telegram_sent && tg_left_limit + 74.0 + 8.0 <= or.x {
         let tg_r = rect(or.x - 82.0, ok_y + 4.0, 74.0, 22.0);
         c.round(tg_r, 11.0, ACCENT.alpha(0.14));
         c.text_fit(tg_r.inset_xy(4.0, 0.0), "Telegram ✓", 11.0, ACCENT, Align::Center, Weight::Semibold);
+    }
+
+    // Faixa de contagem regressiva no rodapé (pausa automaticamente enquanto o cursor passa sobre o cartão).
+    if m.has_countdown_bar {
+        if let Some(frac) = countdown_frac {
+            let track_w = (r.w - 28.0).max(0.0);
+            let track_r = rect(r.x + 14.0, r.bottom() - 6.0, track_w, 3.0);
+            c.round(track_r, 1.5, BORDER.alpha(0.65));
+            let fill_w = (track_w * frac.clamp(0.0, 1.0)).max(0.0);
+            if fill_w > 0.5 {
+                let fill_col = if paused { WARN } else { stripe_col };
+                c.round(rect(track_r.x, track_r.y, fill_w, track_r.h), 1.5, fill_col);
+            }
+        }
     }
 
     if let Some(u) = u {
@@ -318,8 +393,47 @@ pub fn draw_card(c: &Canvas, ui: Option<&mut UiState>, r: Rect, p: &NotifPayload
     act
 }
 
+fn advance_countdown(remaining: Duration, elapsed: Duration, hovered: bool) -> Duration {
+    if hovered {
+        remaining
+    } else {
+        remaining.saturating_sub(elapsed)
+    }
+}
+
+fn place_popup_rect(work: RECT, pos: NotifPos, sw: i32, sh: i32, margin: i32, stack_px: i32) -> (i32, i32) {
+    let min_x = work.left + margin;
+    let max_x = (work.right - sw - margin).max(work.left);
+    let min_y = work.top + margin;
+    let max_y = (work.bottom - sh - margin).max(work.top);
+    let (raw_x, raw_y) = match pos {
+        NotifPos::BottomRight => (work.right - sw - margin, work.bottom - sh - margin - stack_px),
+        NotifPos::TopRight => (work.right - sw - margin, work.top + margin + stack_px),
+        NotifPos::BottomLeft => (work.left + margin, work.bottom - sh - margin - stack_px),
+        NotifPos::TopLeft => (work.left + margin, work.top + margin + stack_px),
+        NotifPos::Center => (
+            (work.left + work.right) / 2 - sw / 2,
+            (work.top + work.bottom) / 2 - sh / 2 + stack_px,
+        ),
+    };
+    (raw_x.clamp(min_x.min(max_x), max_x), raw_y.clamp(min_y.min(max_y), max_y))
+}
+
+fn paint_popup(p: &mut Popup, x: i32, y: i32) -> Option<NotifAction> {
+    let (w, h) = p.size;
+    let frac = p.countdown_fraction();
+    let paused = p.hovered;
+    let payload = &p.payload;
+    let ui = &mut p.ui;
+    let mut clicked = None;
+    p.surface.paint(x, y, w, h, |c, r| {
+        clicked = draw_card_ex(c, Some(ui), r, payload, frac, paused);
+    });
+    clicked
+}
+
 fn layout_popups(list: &mut [Popup]) {
-    let mon = focus_monitor();
+    let work = focus_work();
     let mut offsets: [f32; 5] = [0.0; 5];
     for p in list.iter_mut() {
         let hwnd = p.surface.hwnd;
@@ -334,28 +448,15 @@ fn layout_popups(list: &mut [Popup]) {
         let sh = (h * scale).ceil() as i32;
         let st_px = (stack * scale).round() as i32;
 
-        let (x, y) = match p.payload.pos {
-            NotifPos::BottomRight => (mon.right - sw - margin, mon.bottom - sh - margin - st_px),
-            NotifPos::TopRight => (mon.right - sw - margin, mon.top + margin + st_px),
-            NotifPos::BottomLeft => (mon.left + margin, mon.bottom - sh - margin - st_px),
-            NotifPos::TopLeft => (mon.left + margin, mon.top + margin + st_px),
-            NotifPos::Center => (
-                (mon.left + mon.right) / 2 - sw / 2,
-                (mon.top + mon.bottom) / 2 - sh / 2 + st_px,
-            ),
-        };
-        let payload = p.payload.clone();
-        let ui = &mut p.ui;
-        p.surface.paint(x, y, w, h, move |c, r| {
-            let _ = draw_card(c, Some(ui), r, &payload);
-        });
+        let (x, y) = place_popup_rect(work, p.payload.pos, sw, sh, margin, st_px);
+        let _ = paint_popup(p, x, y);
     }
 }
 
 pub fn show(payload: NotifPayload) {
     ensure_class();
     let size = card_size(&payload);
-    let expires_at = (payload.duration_secs > 0).then(|| Instant::now() + Duration::from_secs(payload.duration_secs as u64));
+    let total_dur = (payload.duration_secs > 0).then(|| Duration::from_secs(payload.duration_secs as u64));
 
     POPUPS.with(|cell| {
         let mut list = cell.borrow_mut();
@@ -380,12 +481,16 @@ pub fn show(payload: NotifPayload) {
             surface: Layered::new(hwnd),
             ui: UiState::default(),
             payload: payload.clone(),
-            expires_at,
+            total_dur,
+            remaining: total_dur,
+            last_tick: Instant::now(),
+            hovered: false,
+            tracking_leave: false,
             size,
         };
-        if expires_at.is_some() {
+        if total_dur.is_some() {
             unsafe {
-                let _ = SetTimer(Some(hwnd), 1, 500, None);
+                let _ = SetTimer(Some(hwnd), 1, COUNTDOWN_TICK_MS, None);
             }
         }
         popup.ui.view_w = size.0;
@@ -451,18 +556,71 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             let mut expired = false;
             POPUPS.with(|cell| {
                 let mut list = cell.borrow_mut();
-                list.retain(|p| {
-                    if p.surface.hwnd == h && p.expires_at.is_some_and(|t| now >= t) {
-                        expired = true;
-                        let _ = KillTimer(Some(h), 1);
-                        let _ = DestroyWindow(h);
-                        false
-                    } else {
-                        true
+                if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
+                    let mut rc = RECT::default();
+                    let mut pt = POINT::default();
+                    let got_rc = GetWindowRect(h, &mut rc).is_ok();
+                    let mut left_hover = false;
+                    if got_rc && GetCursorPos(&mut pt).is_ok() {
+                        let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+                        if !inside && !p.ui.down && p.hovered {
+                            p.hovered = false;
+                            p.tracking_leave = false;
+                            p.ui.mx = -1.0;
+                            p.ui.my = -1.0;
+                            left_hover = true;
+                        }
                     }
-                });
+                    let elapsed = now.saturating_duration_since(p.last_tick);
+                    p.last_tick = now;
+                    if let Some(rem) = p.remaining {
+                        let next_rem = advance_countdown(rem, elapsed, p.hovered);
+                        p.remaining = Some(next_rem);
+                        if next_rem.is_zero() {
+                            expired = true;
+                        } else if (!p.hovered || left_hover) && got_rc {
+                            let _ = paint_popup(p, rc.left, rc.top);
+                        }
+                    }
+                }
                 if expired {
+                    list.retain(|p| {
+                        if p.surface.hwnd == h {
+                            let _ = KillTimer(Some(h), 1);
+                            let _ = DestroyWindow(h);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     layout_popups(&mut list);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            POPUPS.with(|cell| {
+                let mut list = cell.borrow_mut();
+                if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
+                    p.ui.down = false;
+                    p.ui.pressed = false;
+                    p.ui.released = false;
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            POPUPS.with(|cell| {
+                let mut list = cell.borrow_mut();
+                if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
+                    p.hovered = false;
+                    p.tracking_leave = false;
+                    p.last_tick = Instant::now();
+                    p.ui.mx = -1.0;
+                    p.ui.my = -1.0;
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(h, &mut rc);
+                    let _ = paint_popup(p, rc.left, rc.top);
                 }
             });
             return LRESULT(0);
@@ -475,6 +633,18 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             POPUPS.with(|cell| {
                 let mut list = cell.borrow_mut();
                 if let Some(p) = list.iter_mut().find(|p| p.surface.hwnd == h) {
+                    if !p.tracking_leave {
+                        let mut t = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: h,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut t);
+                        p.tracking_leave = true;
+                    }
+                    p.hovered = true;
+                    p.last_tick = Instant::now();
                     p.ui.mx = x;
                     p.ui.my = y;
                     match m {
@@ -490,17 +660,11 @@ unsafe extern "system" fn notif_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
                         }
                         _ => {}
                     }
-                    let (pw, ph) = p.size;
-                    let payload = p.payload.clone();
-                    let ui = &mut p.ui;
-                    let mut clicked = None;
                     let mut rc = RECT::default();
                     let _ = GetWindowRect(h, &mut rc);
-                    p.surface.paint(rc.left, rc.top, pw, ph, |c, r| {
-                        clicked = draw_card(c, Some(ui), r, &payload);
-                    });
+                    let clicked = paint_popup(p, rc.left, rc.top);
                     if let Some(act) = clicked {
-                        outcome = Some((payload.reminder_id, payload.fired_slot, payload.preview_only, act));
+                        outcome = Some((p.payload.reminder_id.clone(), p.payload.fired_slot, p.payload.preview_only, act));
                     }
                 }
                 if let Some((id, slot, preview, act)) = outcome.take() {
@@ -556,16 +720,47 @@ mod tests {
         let (wl, hl) = card_size(&long);
         assert!(ws < wl && hs < hl);
 
-        // Subtle estreito (340 px) com gatilho + título comprido: ativa 2 linhas sem cortar nem sobrepor botões.
         let mut subtle_trig = short.clone();
         subtle_trig.title = "Título comprido em duas linhas no modo discreto para validar altura".into();
         subtle_trig.trigger = Trigger { kind: TriggerKind::App, mode: TriggerMode::Button, value: r"C:\Windows\System32\notepad.exe".into() };
         let m = card_layout(ws, &subtle_trig);
         let inner_w = ws - 32.0;
-        if !m.two_rows {
-            assert!(m.bw + 8.0 + m.sw + 8.0 + m.ow <= inner_w + 0.5);
+        if !m.two_action_rows {
+            assert!(m.bw + 8.0 + m.ow <= inner_w + 0.5);
         } else {
-            assert!(m.h >= 12.0 + m.title_h + 6.0 + 4.0 + 66.0 + 12.0);
+            assert!(m.h >= 12.0 + m.title_h + 6.0 + 4.0 + 30.0 + 66.0 + 12.0);
         }
+    }
+
+    #[test]
+    fn rcwork_positioning_respects_taskbar_on_all_edges() {
+        // Barra de tarefas embaixo (48 px num monitor 1920x1080)
+        let work_bot = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        let (x, y) = place_popup_rect(work_bot, NotifPos::BottomRight, 400, 150, 24, 0);
+        assert_eq!(x, 1920 - 400 - 24);
+        assert_eq!(y + 150, 1032 - 24);
+
+        // Barra de tarefas no topo (48 px)
+        let work_top = RECT { left: 0, top: 48, right: 1920, bottom: 1080 };
+        let (_, yt) = place_popup_rect(work_top, NotifPos::TopRight, 400, 150, 24, 0);
+        assert_eq!(yt, 48 + 24);
+
+        // Barra de tarefas à esquerda (64 px)
+        let work_left = RECT { left: 64, top: 0, right: 1920, bottom: 1080 };
+        let (xl, _) = place_popup_rect(work_left, NotifPos::BottomLeft, 400, 150, 24, 0);
+        assert_eq!(xl, 64 + 24);
+
+        // Barra de tarefas à direita (64 px)
+        let work_right = RECT { left: 0, top: 0, right: 1856, bottom: 1080 };
+        let (xr, _) = place_popup_rect(work_right, NotifPos::TopRight, 400, 150, 24, 0);
+        assert_eq!(xr + 400, 1856 - 24);
+    }
+
+    #[test]
+    fn countdown_pauses_while_hovered() {
+        let start = Duration::from_secs(10);
+        assert_eq!(advance_countdown(start, Duration::from_secs(3), true), start);
+        assert_eq!(advance_countdown(start, Duration::from_secs(3), false), Duration::from_secs(7));
+        assert_eq!(advance_countdown(Duration::from_secs(1), Duration::from_secs(5), false), Duration::ZERO);
     }
 }

@@ -20,7 +20,21 @@ struct Control {
     stop: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct LastDriveSync {
+    local_gen: u64,
+    remote_id: String,
+    remote_size: u64,
+    remote_sha256: String,
+    remote_modified: String,
+}
+
 static CTL: OnceLock<(Mutex<Control>, Condvar)> = OnceLock::new();
+static LAST_SYNC: OnceLock<Mutex<Option<LastDriveSync>>> = OnceLock::new();
+
+fn last_sync() -> &'static Mutex<Option<LastDriveSync>> {
+    LAST_SYNC.get_or_init(|| Mutex::new(None))
+}
 
 fn ctl() -> &'static (Mutex<Control>, Condvar) {
     CTL.get_or_init(|| (Mutex::new(Control { running: false, kicked: false, stop: false }), Condvar::new()))
@@ -124,14 +138,36 @@ fn sync_once() -> Result<(Option<SyncDoc>, bool), String> {
     let pv = Drive::new(1 << 20).ok_or_else(|| "WinHTTP indisponível".to_string())?;
     let folder = pv.mkdir(pv.root(), DRIVE_FOLDER)?;
     let existing = pv.list(&folder)?.into_iter().find(|r| !r.dir && r.name == DRIVE_FILE);
+    let cur_gen = super::local_gen();
+
+    // Se nem a revisão local nem os metadados remotos (id/tamanho/sha256/modified) mudaram, evita download e re-serialização.
+    if let Some(ref r) = existing {
+        if !r.sha256.is_empty() || !r.modified.is_empty() {
+            let g = last_sync().lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_some_and(|prev| {
+                prev.local_gen == cur_gen
+                    && prev.remote_id == r.id
+                    && prev.remote_size == r.size
+                    && prev.remote_sha256 == r.sha256
+                    && prev.remote_modified == r.modified
+            }) {
+                return Ok((None, false));
+            }
+        }
+    }
+
     let tmp_dir = reminders_dir().join("tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
     let tmp = tmp_dir.join(DRIVE_FILE);
 
-    let (remote_id, remote_doc) = match existing {
-        Some(r) => (Some(r.id.clone()), Some(download_doc(&pv, &r.id, &tmp)?)),
+    let (remote_meta, remote_doc) = match existing {
+        Some(r) => {
+            let doc = download_doc(&pv, &r.id, &tmp)?;
+            (Some(r), Some(doc))
+        }
         None => (None, None),
     };
+    let remote_id = remote_meta.as_ref().map(|r| r.id.clone());
 
     // Pega o estado local mais recente DEPOIS do download remoto para não perder edições recentes da UI.
     let (mut merged, history_limit, gen_snap) = super::sync_doc_with_gen();
@@ -145,9 +181,17 @@ fn sync_once() -> Result<(Option<SyncDoc>, bool), String> {
         Some(r) => *r != merged,
     };
 
+    let mut synced_remote = remote_meta;
     if need_upload {
-        let bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        let cached_bytes = if !changed_local { super::sync_doc_pretty_bytes_for_gen(gen_snap) } else { None };
+        let owned_bytes;
+        let bytes: &[u8] = if let Some(ref arc) = cached_bytes {
+            arc.as_ref()
+        } else {
+            owned_bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
+            &owned_bytes
+        };
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
         let ft = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
         let mtime = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
         let up = Up {
@@ -161,7 +205,8 @@ fn sync_once() -> Result<(Option<SyncDoc>, bool), String> {
         };
         let res = pv.upload(&up, &Ctl { sent: &|_| {}, hold: &|| {} });
         let _ = std::fs::remove_file(&tmp);
-        res?;
+        let (uploaded, _) = res?;
+        synced_remote = Some(uploaded);
 
         // Se dois PCs criaram `reminders.json` ao mesmo tempo na 1ª sincronização, consolida e remove a duplicata.
         if remote_id.is_none() {
@@ -183,13 +228,29 @@ fn sync_once() -> Result<(Option<SyncDoc>, bool), String> {
                     let bytes2 = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
                     std::fs::write(&tmp, &bytes2).map_err(|e| e.to_string())?;
                     let up2 = Up { path: &tmp, name: DRIVE_FILE, parent: &folder, id: Some(&keeper.id), size: bytes2.len() as u64, mtime, digest: None };
-                    let _ = pv.upload(&up2, &Ctl { sent: &|_| {}, hold: &|| {} });
+                    let res2 = pv.upload(&up2, &Ctl { sent: &|_| {}, hold: &|| {} });
                     let _ = std::fs::remove_file(&tmp);
+                    if let Ok((up_rem, _)) = res2 {
+                        synced_remote = Some(up_rem);
+                    }
                 }
             }
         }
     }
 
     let mutated_during = super::local_gen() != gen_snap;
+    if !changed_local && !mutated_during {
+        if let Some(r) = synced_remote {
+            *last_sync().lock().unwrap_or_else(|e| e.into_inner()) = Some(LastDriveSync {
+                local_gen: gen_snap,
+                remote_id: r.id,
+                remote_size: r.size,
+                remote_sha256: r.sha256,
+                remote_modified: r.modified,
+            });
+        }
+    } else {
+        *last_sync().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     Ok((changed_local.then_some(merged), mutated_during))
 }
