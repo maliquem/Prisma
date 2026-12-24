@@ -17,7 +17,7 @@ const STEPS: [f32; 3] = [3.0, 6.0, 4.0];
 
 #[derive(Default)]
 pub struct State {
-    sel: usize,
+    pub(super) sel: usize,
     wiz: Option<Wizard>,
     result: Option<(String, Results)>,
     conflicts: Vec<&'static str>,
@@ -88,6 +88,7 @@ const DOUBLE_MS: u128 = 60;
 const HIST: usize = 6;
 
 /// Um relatório do controle `key`: os gatilhos contam como botão passando da metade.
+/// Varre todos os 62 bits (incluindo `L4`/`R4`/`PL`/`PR` nos bits 40..=43 e `B15..B32` em 44..=61).
 fn test_feed(t: &mut Test, key: &str, i: pads::Input, now: Instant) {
     if t.key != key {
         *t = Test { key: key.to_string(), ..Default::default() };
@@ -99,13 +100,16 @@ fn test_feed(t: &mut Test, key: &str, i: pads::Input, now: Instant) {
     if i.rt > 0.5 {
         cur |= remap::RT;
     }
-    for n in 0..32 {
+    cur &= (1u64 << 62) - 1;
+    let mut diff = cur ^ t.prev;
+    while diff != 0 {
+        let n = diff.trailing_zeros();
+        diff &= diff - 1;
         let bit: pads::Buttons = 1 << n;
-        let (was, is) = (t.prev & bit != 0, cur & bit != 0);
-        if is && !was {
+        if cur & bit != 0 {
             t.seen |= bit;
             t.down.push((bit, now));
-        } else if was && !is {
+        } else {
             let Some(k) = t.down.iter().position(|d| d.0 == bit) else { continue };
             let (_, at) = t.down.remove(k);
             let double = t.up.iter().any(|u| u.0 == bit && at.saturating_duration_since(u.1).as_millis() < DOUBLE_MS);
@@ -209,6 +213,54 @@ fn rate_text(p: &Pad) -> String {
     }
 }
 
+/// Veredito humano da estabilidade de polling a partir da taxa e variação (p99 - média).
+fn polling_verdict(r: pads::Rate) -> (&'static str, Color) {
+    if r.counted {
+        return if r.hz >= 120.0 { ("Estável", OK) } else { ("Variação alta — prefira cabo", WARN) };
+    }
+    let jitter = (r.p99_ms - r.avg_ms).max(0.0);
+    if r.hz >= 200.0 && r.p99_ms <= 6.0 && jitter <= 2.5 {
+        ("Excelente", OK)
+    } else if r.p99_ms <= 12.0 && jitter <= 6.0 {
+        ("Estável", ACCENT)
+    } else {
+        ("Variação alta — prefira cabo", WARN)
+    }
+}
+
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Calcula zonas mortas sugeridas a partir dos resultados do assistente de 13 segundos.
+fn suggested_zones(r: &Results, base: [remap::Zone; 4]) -> Option<[remap::Zone; 4]> {
+    if r.rest.iter().all(Option::is_none) && r.outer.iter().all(Option::is_none) && r.trig.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = base;
+    for k in 0..2 {
+        if let Some((drift, noise)) = r.rest[k] {
+            out[k].start = round2((drift + 3.0 * noise + 0.03).clamp(0.05, 0.35));
+        }
+        if let Some((_, reach, _)) = r.outer[k] {
+            out[k].end = round2((reach - 0.03).clamp(0.75, 0.98));
+        }
+        if out[k].start >= out[k].end {
+            out[k].end = (out[k].start + 0.10).min(0.98);
+        }
+    }
+    for k in 0..2 {
+        if let Some((start, end, noise)) = r.trig[k] {
+            out[2 + k].start = round2((start + 3.0 * noise + 0.02).clamp(0.02, 0.30));
+            out[2 + k].end = round2((end - 0.02).clamp(0.75, 0.98));
+            if out[2 + k].start >= out[2 + k].end {
+                out[2 + k].end = (out[2 + k].start + 0.10).min(0.98);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Nomes dos botões no desenho de cada família, com o bit comum.
 pub(super) fn button_names(f: Family) -> &'static [(pads::Buttons, &'static str)] {
     use pads::*;
@@ -307,7 +359,7 @@ fn draw_page(ui: &mut Ui, app: &mut App, a: Rect) {
     let family = list.get(app.pads.sel).map_or(Family::Xbox, |p| p.family);
     let key = list.get(app.pads.sel).map(|p| p.key.clone());
     let y = pad_card(ui, app, &list, rect(x, 86.0, fw, 0.0));
-    let prof_count = remap::profiles().len();
+    let prof_count = remap::profiles_arc().len();
     // Gravando uma macro, a aba não troca: o botão Parar fica na aba Macros.
     tabs(ui, x, y, &mut app.pads.tab, prof_count, !crate::sys::macros::recording());
     let mut top = y + 44.0;
@@ -333,16 +385,15 @@ fn draw_page(ui: &mut Ui, app: &mut App, a: Rect) {
                 // Coluna esquerda: desenho, teste e o que a camada muda. Rola: passa da janela.
                 let col: f32 = (fw * 0.36).clamp(320.0, 380.0);
                 ui.begin_scroll("pads-art", rect(x, top, col, h), app.pads.art_h);
-                let art_h = art_head(app) + ((col - 24.0) * 470.0 / 640.0).floor() + 12.0;
+                let art_h = art_head(app, p.rate.is_some()) + ((col - 24.0) * 470.0 / 640.0).floor() + 12.0;
                 let mut cy = top + art_h + 12.0;
                 if !draw_art(ui, app, p, rect(x, top, col, art_h)) {
                     let live = rect(x, top, col, live_h(p, col));
                     ui.card(live);
                     draw_live(ui, p, live);
                     cy = live.bottom() + 12.0;
-                } else {
-                    cy = draw_test(ui, app, p, rect(x, cy, col, 0.0));
                 }
+                cy = draw_test(ui, app, p, rect(x, cy, col, 0.0));
                 cy = draw_motion(ui, p, rect(x, cy, col, 0.0));
                 cy = draw_changes(ui, app, p.family, rect(x, cy, col, 0.0));
                 ui.end_scroll();
@@ -519,7 +570,7 @@ fn pad_card(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     if let Some(p) = list.get(app.pads.sel) {
         let py = ry + 68.0;
         ui.c.text_fit(rect(r.x + 16.0, py, lw - 8.0, 34.0), &tr("Perfil deste controle"), 13.0, TEXT2, Align::Left, Weight::Regular);
-        let profiles = remap::profiles();
+        let profiles = remap::profiles_arc();
         let mut opts = vec![tr("Perfil do programa")];
         opts.extend(profiles.iter().map(|x| x.name.clone()));
         let own = app.cfg.pad_fixed.iter().find(|e| e.0 == p.key).map(|e| e.1.clone());
@@ -660,8 +711,15 @@ fn tools(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
     }
     let mut y = at.y + 48.0;
     if let Some(p) = list.get(app.pads.sel) {
-        // O cartão só fica alto enquanto está medindo ou mostrando o resultado.
-        let mh = if app.pads.wiz.is_some() || app.pads.result.is_some() { 226.0 } else { 154.0 };
+        let has_result = app.pads.result.as_ref().is_some_and(|(k, _)| *k == p.key);
+        let target_prof = has_result.then(|| {
+            super::pad_profiles::current(app).or_else(|| {
+                let name = remap::profile_for(Some(&p.key))?;
+                remap::profiles_arc().iter().find(|x| x.name == name).cloned()
+            })
+        }).flatten();
+        // O cartão só fica alto enquanto está medindo ou mostrando o resultado (com botão 1-clique).
+        let mh = if has_result { 270.0 } else if app.pads.wiz.is_some() { 226.0 } else { 154.0 };
         let m = rect(rx, y, rw, mh);
         ui.card(m);
         let btn_w = 132.0f32.min((rw * 0.42).max(104.0));
@@ -672,6 +730,7 @@ fn tools(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
             app.pads.wiz = Some(Wizard { key: p.key.clone(), started: Instant::now(), rest: Default::default(), turn: Default::default(), trig_rest: Default::default(), trig: Default::default() });
         }
         let body = rect(m.x + 16.0, m.y + 50.0, m.w - 32.0, m.h - 62.0);
+        let mut apply_dz: Option<[remap::Zone; 4]> = None;
         if let Some(w) = &app.pads.wiz {
             let t = w.started.elapsed().as_secs_f32();
             let (step, text) = if t < STEPS[0] {
@@ -687,8 +746,31 @@ fn tools(ui: &mut Ui, app: &mut App, list: &[Pad], at: Rect) -> f32 {
             ui.label(rect(body.x, body.y + 68.0, body.w, 20.0), &format!("{} {} / 3", crate::i18n::tr("Etapa"), step + 1), MUTED);
         } else if let Some((_, r)) = app.pads.result.as_ref().filter(|(k, _)| *k == p.key) {
             draw_results(ui, r, body);
+            let base = target_prof.as_ref().map_or([remap::Zone { start: 0.15, end: 0.95 }, remap::Zone { start: 0.15, end: 0.95 }, remap::Zone { start: 0.05, end: 0.95 }, remap::Zone { start: 0.05, end: 0.95 }], |tp| tp.zones);
+            if let Some(sug) = suggested_zones(r, base) {
+                let preview = format!(
+                    "{} LS {:.0}%–{:.0}% · RS {:.0}%–{:.0}% · LT {:.0}%–{:.0}% · RT {:.0}%–{:.0}%",
+                    crate::i18n::tr("Sugerido:"),
+                    sug[0].start * 100.0, sug[0].end * 100.0,
+                    sug[1].start * 100.0, sug[1].end * 100.0,
+                    sug[2].start * 100.0, sug[2].end * 100.0,
+                    sug[3].start * 100.0, sug[3].end * 100.0,
+                );
+                ui.c.text_fit_raw(rect(body.x, body.y + 142.0, body.w, 18.0), &preview, 11.5, TEXT2, Align::Left, Weight::Regular);
+                if ui.button_prism("pad-apply-dz", rect(body.x, body.y + 166.0, body.w, 34.0), "Aplicar zona morta sugerida", target_prof.is_some()) {
+                    apply_dz = Some(sug);
+                }
+            }
         } else {
             ui.c.text_wrap(rect(body.x, body.y, body.w, 72.0), "Mede o desvio dos sticks parados, a tremida, o alcance, o quanto o contorno foge de um círculo e o curso dos gatilhos. Leva 13 segundos.", 12.5, MUTED, Weight::Regular);
+        }
+        if let (Some(zones), Some(mut prof)) = (apply_dz, target_prof) {
+            prof.zones = zones;
+            if remap::save(&prof) {
+                app.toast.info(&format!("Zona morta aplicada ao perfil {}", prof.name));
+            } else {
+                app.toast.info("Não deu para salvar o perfil.");
+            }
         }
         y = m.bottom() + 12.0;
     }
@@ -770,9 +852,9 @@ fn art(f: Family) -> Option<(&'static str, &'static [u8], &'static [Hit])> {
     }
 }
 
-/// Altura acima do desenho: a linha do estado e, com mais de uma camada no perfil, as fichas delas.
-fn art_head(app: &App) -> f32 {
-    if super::pad_profiles::layers(app).is_some() { 74.0 } else { 40.0 }
+/// Altura acima do desenho: linha de estado, veredito de estabilidade (quando medido) e camadas.
+fn art_head(app: &App, has_rate: bool) -> f32 {
+    40.0 + if has_rate { 26.0 } else { 0.0 } + if super::pad_profiles::layers(app).is_some() { 34.0 } else { 0.0 }
 }
 
 fn draw_art(ui: &mut Ui, app: &mut App, p: &Pad, r: Rect) -> bool {
@@ -793,6 +875,19 @@ fn draw_art(ui: &mut Ui, app: &mut App, p: &Pad, r: Rect) -> bool {
     if pmax - px > 48.0 {
         ui.c.text_fit_raw(rect(px, r.y + 10.0, pmax - px, 20.0), &rate_text(p), 12.0, TEXT2, Align::Right, Weight::Regular);
     }
+    let mut head_y = r.y + 36.0;
+    if let Some(rt) = p.rate {
+        let (verdict, vcol) = polling_verdict(rt);
+        let vw = ui.badge(r.x + 16.0, head_y, 20.0, verdict, vcol);
+        if !rt.counted {
+            let det = format!("{} {} · {} {}", crate::i18n::tr("média"), ms(rt.avg_ms), crate::i18n::tr("máx"), ms(rt.max_ms));
+            let dx = r.x + 16.0 + vw + 8.0;
+            if pmax - dx > 48.0 {
+                ui.c.text_fit_raw(rect(dx, head_y, pmax - dx, 20.0), &det, 11.5, MUTED, Align::Right, Weight::Regular);
+            }
+        }
+        head_y += 26.0;
+    }
     // Fichas das camadas: a escolhida é a que o editor e o desenho mostram.
     if let Some((names, cur)) = super::pad_profiles::layers(app) {
         let mut cx = r.x + 16.0;
@@ -801,14 +896,14 @@ fn draw_art(ui: &mut Ui, app: &mut App, p: &Pad, r: Rect) -> bool {
             if cx + cw > r.right() - 16.0 {
                 break; // shortcut: as que não cabem ficam só na lista do editor.
             }
-            if ui.pill_chip_raw(&format!("pad-layer{i}"), rect(cx, r.y + 38.0, cw, 26.0), n, i == cur, ACCENT) {
+            if ui.pill_chip_raw(&format!("pad-layer{i}"), rect(cx, head_y + 2.0, cw, 26.0), n, i == cur, ACCENT) {
                 super::pad_profiles::set_layer(app, i);
             }
             cx += cw + 6.0;
         }
     }
     let w = r.w - 24.0;
-    let img = rect(r.x + 12.0, r.y + art_head(app), w, (w * 470.0 / 640.0).floor());
+    let img = rect(r.x + 12.0, r.y + art_head(app, p.rate.is_some()), w, (w * 470.0 / 640.0).floor());
     ui.c.round(img.inset(-2.0), 10.0, BG);
     ui.c.round_line(img.inset(-2.0), 10.0, LINE, 1.0);
     ui.png(key, png, img);
@@ -845,16 +940,35 @@ fn draw_art(ui: &mut Ui, app: &mut App, p: &Pad, r: Rect) -> bool {
     true
 }
 
+/// Botões esperados no teste para cada família (incluindo pás `L4`/`R4`/`PL`/`PR` e `B15..B32`).
+fn test_buttons(p: &Pad) -> Vec<pads::Buttons> {
+    if let Some((_, _, hits)) = art(p.family) {
+        return hits.iter().map(|h| h.0).collect();
+    }
+    let mut all = vec![pads::UP, pads::DOWN, pads::LEFT, pads::RIGHT];
+    if p.family == Family::Generic {
+        all.extend((0..p.generic_buttons.min(32)).map(pads::generic_bit).filter(|&b| b != 0));
+    } else {
+        all.extend(button_names(p.family).iter().map(|h| h.0));
+        all.push(remap::LT);
+        all.push(remap::RT);
+    }
+    all
+}
+
 /// Cartão do teste: último botão, quantos responderam, os que faltam e o histórico.
 fn draw_test(ui: &mut Ui, app: &mut App, p: &Pad, at: Rect) -> f32 {
     let tr = |s: &str| crate::i18n::tr(s).into_owned();
-    let Some((_, _, hits)) = art(p.family) else { return at.y };
+    let all = test_buttons(p);
     let name = |bit: pads::Buttons| super::pad_profiles::button_label(p.family, bit);
     let t = &app.pads.test;
     let x = at.x + 16.0;
     let w = at.w - 32.0;
+    let missing: Vec<String> = all.iter().filter(|b| t.seen & **b == 0).map(|b| name(*b)).collect();
+    let rest = if missing.is_empty() { tr("Todos responderam.") } else { tr("Faltam: {}").replace("{}", &missing.join(", ")) };
+    let rest_h = crate::ui::gfx::measure(&rest, 12.0, Weight::Regular, Some(w)).1.ceil().max(20.0);
     let rows = t.hist.len();
-    let r = rect(at.x, at.y, at.w, 142.0 + if rows > 0 { 26.0 + rows as f32 * 22.0 } else { 0.0 });
+    let r = rect(at.x, at.y, at.w, 104.0 + rest_h + if rows > 0 { 28.0 + rows as f32 * 22.0 } else { 0.0 });
     ui.card(r);
     let on = app.pads.testing;
     let btn_w = 88.0f32.min((w * 0.28).max(70.0));
@@ -875,14 +989,11 @@ fn draw_test(ui: &mut Ui, app: &mut App, p: &Pad, at: Rect) -> f32 {
         _ => tr("Aperte um botão no controle."),
     };
     ui.c.text_fit(rect(x, r.y + 44.0, w, 20.0), &last, 12.5, TEXT, Align::Left, Weight::Regular);
-    let all: Vec<pads::Buttons> = hits.iter().map(|h| h.0).collect();
     let ok = all.iter().filter(|b| t.seen & **b != 0).count();
     let count = tr("Responderam {} de {}").replacen("{}", &ok.to_string(), 1).replacen("{}", &all.len().to_string(), 1);
     ui.c.text_fit(rect(x, r.y + 68.0, w, 20.0), &count, 12.5, TEXT2, Align::Left, Weight::Semibold);
-    let missing: Vec<String> = all.iter().filter(|b| t.seen & **b == 0).map(|b| name(*b)).collect();
-    let rest = if missing.is_empty() { tr("Todos responderam.") } else { tr("Faltam: {}").replace("{}", &missing.join(", ")) };
-    ui.c.text_wrap(rect(x, r.y + 92.0, w, 40.0), &rest, 12.0, MUTED, Weight::Regular);
-    let mut y = r.y + 140.0;
+    ui.c.text_wrap(rect(x, r.y + 92.0, w, rest_h), &rest, 12.0, MUTED, Weight::Regular);
+    let mut y = r.y + 100.0 + rest_h;
     if rows > 0 {
         ui.c.text_fit(rect(x, y, w, 20.0), &tr("Histórico"), 12.5, TEXT2, Align::Left, Weight::Semibold);
         y += 24.0;
@@ -1008,9 +1119,16 @@ fn draw_live(ui: &mut Ui, p: &Pad, r: Rect) {
     if pmax - px > 48.0 {
         ui.c.text_fit_raw(rect(px, r.y + 10.0, pmax - px, 20.0), &rate_text(p), 12.0, TEXT2, Align::Right, Weight::Regular);
     }
-    if let Some(rt) = p.rate.filter(|r| !r.counted) {
-        let detail = format!("{} {} · p99 {} · {} {}", crate::i18n::tr("média"), ms(rt.avg_ms), ms(rt.p99_ms), crate::i18n::tr("máx"), ms(rt.max_ms));
-        ui.c.text_fit(rect(r.x + 16.0, r.y + 32.0, r.w - 32.0, 18.0), &detail, 12.0, MUTED, Align::Left, Weight::Regular);
+    if let Some(rt) = p.rate {
+        let (verdict, vcol) = polling_verdict(rt);
+        let vw = ui.badge(r.x + 16.0, r.y + 34.0, 20.0, verdict, vcol);
+        if !rt.counted {
+            let detail = format!("{} {} · p99 {} · {} {}", crate::i18n::tr("média"), ms(rt.avg_ms), ms(rt.p99_ms), crate::i18n::tr("máx"), ms(rt.max_ms));
+            let dx = r.x + 16.0 + vw + 8.0;
+            if pmax - dx > 40.0 {
+                ui.c.text_fit_raw(rect(dx, r.y + 34.0, pmax - dx, 20.0), &detail, 11.5, MUTED, Align::Right, Weight::Regular);
+            }
+        }
     }
     // Sticks e gatilhos.
     let rad = 44.0;
@@ -1597,12 +1715,19 @@ fn diagnostic(list: &[Pad], conflicts: &[&str]) -> String {
     }
     for p in list {
         let write = pads::WRITE_OK.iter().any(|(v, pid, _)| *v == p.vid && *pid == p.pid);
-        let _ = writeln!(s, "- {} ({:?}) {:04x}:{:04x} · {} · bateria {} · {}", p.name, p.family, p.vid, p.pid, link_text(p.link), battery_text(p), rate_text(p));
+        let verdict = p.rate.map(|r| polling_verdict(r).0).unwrap_or("a medir");
+        let _ = writeln!(s, "- {} ({:?}) {:04x}:{:04x} · {} · bateria {} · {} ({verdict})", p.name, p.family, p.vid, p.pid, link_text(p.link), battery_text(p), rate_text(p));
         if let Some(r) = p.rate.filter(|r| !r.counted) {
-            let _ = writeln!(s, "  média {:.2} ms · p99 {:.2} ms · máx {:.2} ms", r.avg_ms, r.p99_ms, r.max_ms);
+            let jitter = (r.p99_ms - r.avg_ms).max(0.0);
+            let _ = writeln!(
+                s,
+                "  média {:.2} ms · p50 {:.2} ms · p99 {:.2} ms · máx {:.2} ms · jitter {:.2} ms · hist <=4ms:{} <=8ms:{} <=16ms:{} >16ms:{}",
+                r.avg_ms, r.p50_ms, r.p99_ms, r.max_ms, jitter, r.hist[0], r.hist[1], r.hist[2], r.hist[3]
+            );
         }
         let _ = writeln!(s, "  escrita futura permitida: {}", if write { "sim" } else { "não" });
     }
+    let _ = writeln!(s, "Bluetooth local: {}", if crate::sys::bt_audio::radio_available() { "ativo" } else { "indisponível" });
     for n in pads::without_hid() {
         let _ = writeln!(s, "- {n}: pareado por Bluetooth sem o serviço de controle (HID)");
     }
@@ -1643,5 +1768,58 @@ mod tests {
         // Outro controle começa do zero.
         test_feed(&mut t, "b", press(0, 0.0), ms(400));
         assert_eq!((t.seen, t.hist.len()), (0, 0));
+    }
+
+    #[test]
+    fn test_feed_detects_62bit_back_paddles_and_generic_buttons() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut t = Test::default();
+        let b32: pads::Buttons = 1 << 61;
+        let all_high = pads::L4 | pads::R4 | pads::PL | pads::PR | b32;
+        test_feed(&mut t, "8bitdo", pads::Input { buttons: all_high, ..Default::default() }, ms(0));
+        assert_eq!(t.seen, all_high);
+        assert_eq!(t.down.len(), 5);
+        test_feed(&mut t, "8bitdo", pads::Input { buttons: 0, ..Default::default() }, ms(80));
+        assert!(t.down.is_empty());
+        assert_eq!(t.hist.len(), 5);
+        assert!(t.hist.iter().all(|&(_, dur, dbl)| dur == 80 && !dbl));
+    }
+
+    #[test]
+    fn suggested_zones_clamps_and_rounds() {
+        let base = [
+            remap::Zone { start: 0.15, end: 0.95 },
+            remap::Zone { start: 0.15, end: 0.95 },
+            remap::Zone { start: 0.05, end: 0.95 },
+            remap::Zone { start: 0.05, end: 0.95 },
+        ];
+        let empty = Results { rest: [None, None], outer: [None, None], trig: [None, None] };
+        assert!(suggested_zones(&empty, base).is_none());
+
+        let r = Results {
+            rest: [Some((0.06, 0.01)), Some((0.40, 0.05))],
+            outer: [Some((1.0, 0.96, 0.01)), Some((1.0, 0.70, 0.02))],
+            trig: [Some((0.03, 0.99, 0.005)), None],
+        };
+        let z = suggested_zones(&r, base).unwrap();
+        // LS: 0.06 + 0.03 + 0.03 = 0.12; reach 0.96 - 0.03 = 0.93
+        assert!((z[0].start - 0.12).abs() < 1e-5 && (z[0].end - 0.93).abs() < 1e-5);
+        // RS: clamp(0.35), clamp(0.75)
+        assert!((z[1].start - 0.35).abs() < 1e-5 && (z[1].end - 0.75).abs() < 1e-5);
+        // LT: 0.03 + 0.015 + 0.02 = 0.065 -> 0.07; 0.99 - 0.02 = 0.97
+        assert!((z[2].start - 0.07).abs() < 1e-5 && (z[2].end - 0.97).abs() < 1e-5);
+        // RT: não medido mantém base
+        assert_eq!(z[3], base[3]);
+    }
+
+    #[test]
+    fn polling_verdict_classifies_stability() {
+        let good = pads::Rate { hz: 250.0, avg_ms: 4.0, p50_ms: 4.0, p99_ms: 4.5, max_ms: 5.5, hist: [90, 10, 0, 0], counted: false };
+        let ok = pads::Rate { hz: 125.0, avg_ms: 8.0, p50_ms: 8.0, p99_ms: 10.0, max_ms: 12.0, hist: [0, 80, 20, 0], counted: false };
+        let bad = pads::Rate { hz: 250.0, avg_ms: 4.0, p50_ms: 4.0, p99_ms: 18.0, max_ms: 35.0, hist: [70, 10, 10, 10], counted: false };
+        assert_eq!(polling_verdict(good).0, "Excelente");
+        assert_eq!(polling_verdict(ok).0, "Estável");
+        assert_eq!(polling_verdict(bad).0, "Variação alta — prefira cabo");
     }
 }

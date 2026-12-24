@@ -181,8 +181,11 @@ pub fn calibrate_gyro() {
 pub struct Rate {
     pub hz: f32,
     pub avg_ms: f32,
+    pub p50_ms: f32,
     pub p99_ms: f32,
     pub max_ms: f32,
+    /// Distribuição de intervalos entre relatórios: `<= 4 ms`, `<= 8 ms`, `<= 16 ms`, `> 16 ms`.
+    pub hist: [u16; 4],
     /// Só a taxa, contada pelo contador de pacotes do XInput com o controle em movimento: o
     /// Windows não entrega os relatórios do Xbox, então não há intervalos (média, p99, máximo).
     pub counted: bool,
@@ -540,7 +543,7 @@ fn is_xinput(path: &str) -> bool {
 /// 8BitDo: ler o relatório de recurso 0x06 (0x30 no Ultimate 3) liga o relatório completo, com
 /// gyro e bateria, como o driver do SDL faz ao abrir. O Ultimate 2 e o 2C já mandam sem pedir.
 unsafe fn eightbitdo_mode(path: &str, pid: u16) {
-    if matches!(pid, 0x6012 | 0x301b) {
+    if matches!(pid, 0x6012 | 0x6013 | 0x301b | 0x301c) {
         return;
     }
     let Some(h) = open(path, FILE_GENERIC_READ.0) else { return };
@@ -630,14 +633,29 @@ const LIGHT_DEFAULT: [u8; 3] = [0, 0, 128];
 /// luz): ao fechar o Prisma soltam os gatilhos e voltam à cor padrão.
 static LIT: Mutex<Vec<(String, Family, Link, usize, bool, [Trig; 2])>> = Mutex::new(Vec::new());
 
+/// Tabela de CRC-32 refletido (polinômio `0xEDB8_8320`), calculada em tempo de compilação.
+const CRC32_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            j += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
 /// CRC-32 dos relatórios de saída pelo Bluetooth: conta um byte de cabeçalho (`seed`) e os dados.
 pub(crate) fn crc32(seed: u8, data: &[u8]) -> u32 {
     let mut c = !0u32;
-    for &b in std::iter::once(&seed).chain(data) {
-        c ^= b as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-        }
+    c = CRC32_TABLE[((c ^ seed as u32) & 0xFF) as usize] ^ (c >> 8);
+    for &b in data {
+        c = CRC32_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
 }
@@ -711,40 +729,126 @@ pub fn out_report(f: Family, link: Link, rgb: Option<[u8; 3]>, trig: [Trig; 2], 
     Some(r)
 }
 
-/// Manda um relatório de saída: pela escrita comum (completada até o tamanho que o Windows pede) e,
-/// se ela falhar na hora, pelo pedido de controle do HID. A escrita espera no máximo meio segundo:
-/// pelo Bluetooth, um controle que acabou de desligar deixa a escrita parada sem fim, e quem
-/// escreve é a mesma linha que lê e nota o controle desligado.
-pub(crate) unsafe fn write_report(path: &str, r: &[u8], out_len: usize) -> bool {
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    trace(|| format!("escreve {:#04x} de {} bytes", r.first().copied().unwrap_or(0), r.len()));
-    let Ok(h) = CreateFileW(&HSTRING::from(path), (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None) else { return false };
-    let Ok(ev) = CreateEventW(None, true, false, None) else {
-        let _ = CloseHandle(h);
-        return false;
-    };
-    let mut full = r.to_vec();
-    full.resize(out_len.max(r.len()), 0);
-    let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
-    let mut n = 0u32;
-    let ok = match WriteFile(h, Some(&full), None, Some(&mut ov)) {
-        Ok(()) => true,
-        Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-            if WaitForSingleObject(ev, 500) == WAIT_OBJECT_0 {
-                GetOverlappedResult(h, &ov, &mut n, false).is_ok()
-            } else {
-                trace(|| "escrita sem resposta em 500 ms: cancelada".into());
-                let _ = CancelIoEx(h, Some(&ov));
-                let _ = GetOverlappedResult(h, &ov, &mut n, true);
-                false
+/// Escritor HID reutilizável com handle overlapped persistente, evento manual reutilizável e
+/// buffer de rascunho sem realocação no regime permanente. Reabre o handle uma vez caso falhe por
+/// handle expirado; fecha ambos os handles no `Drop`.
+pub(crate) struct HidWriter {
+    path: String,
+    handle: Option<HANDLE>,
+    event: Option<HANDLE>,
+    scratch: Vec<u8>,
+}
+
+impl HidWriter {
+    pub(crate) fn new(path: impl Into<String>) -> Self {
+        Self { path: path.into(), handle: None, event: None, scratch: Vec::new() }
+    }
+
+    unsafe fn ensure_open(&mut self) -> Option<(HANDLE, HANDLE)> {
+        use windows::Win32::System::Threading::CreateEventW;
+        if self.event.is_none() {
+            self.event = Some(CreateEventW(None, true, false, None).ok()?);
+        }
+        if self.handle.is_none() {
+            self.handle = Some(
+                CreateFileW(
+                    &HSTRING::from(self.path.as_str()),
+                    (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+                .ok()?,
+            );
+        }
+        Some((self.handle?, self.event?))
+    }
+
+    pub(crate) unsafe fn close_handle(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = CloseHandle(h);
+        }
+    }
+
+    /// Tenta enviar `r` uma vez. `Err(true)` indica falha que pode ser de handle obsoleto;
+    /// `Err(false)` indica timeout de 500 ms (não repete para não dobrar a pausa).
+    unsafe fn write_once(&mut self, r: &[u8], out_len: usize) -> std::result::Result<(), bool> {
+        use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        let Some((h, ev)) = self.ensure_open() else { return Err(false) };
+        let _ = ResetEvent(ev);
+        let target = out_len.max(r.len());
+        self.scratch.clear();
+        self.scratch.extend_from_slice(r);
+        if self.scratch.len() < target {
+            self.scratch.resize(target, 0);
+        }
+        let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+        let mut n = 0u32;
+        match WriteFile(h, Some(&self.scratch), None, Some(&mut ov)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                if WaitForSingleObject(ev, 500) == WAIT_OBJECT_0 {
+                    if GetOverlappedResult(h, &ov, &mut n, false).is_ok() { Ok(()) } else { Err(true) }
+                } else {
+                    trace(|| "escrita sem resposta em 500 ms: cancelada".into());
+                    let _ = CancelIoEx(h, Some(&ov));
+                    let _ = GetOverlappedResult(h, &ov, &mut n, true);
+                    Err(false)
+                }
+            }
+            Err(_) => {
+                if HidD_SetOutputReport(h, r.as_ptr() as *const _, r.len() as u32) {
+                    Ok(())
+                } else {
+                    Err(true)
+                }
             }
         }
-        Err(_) => HidD_SetOutputReport(h, r.as_ptr() as *const _, r.len() as u32),
-    };
-    let _ = CloseHandle(ev);
-    let _ = CloseHandle(h);
-    ok
+    }
+
+    /// Envia um relatório de saída; se o handle persistente falhar, reabre e tenta uma segunda vez.
+    pub(crate) unsafe fn write(&mut self, r: &[u8], out_len: usize) -> bool {
+        trace(|| format!("escreve {:#04x} de {} bytes", r.first().copied().unwrap_or(0), r.len()));
+        let had_handle = self.handle.is_some();
+        match self.write_once(r, out_len) {
+            Ok(()) => true,
+            Err(false) => {
+                self.close_handle();
+                false
+            }
+            Err(true) => {
+                self.close_handle();
+                if !had_handle {
+                    return false;
+                }
+                if self.write_once(r, out_len).is_ok() {
+                    true
+                } else {
+                    self.close_handle();
+                    false
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HidWriter {
+    fn drop(&mut self) {
+        unsafe {
+            self.close_handle();
+            if let Some(ev) = self.event.take() {
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+}
+
+/// Manda um relatório de saída único (usado no encerramento em `release_pads`).
+pub(crate) unsafe fn write_report(path: &str, r: &[u8], out_len: usize) -> bool {
+    HidWriter::new(path).write(r, out_len)
 }
 
 /// Háptico de verdade do DualSense pelo Bluetooth: os atuadores recebem áudio de 3 kHz, 8 bits,
@@ -776,9 +880,25 @@ fn coil_report(n: u8, phase: &mut f32, level: u8, audio: &[i8; 32]) -> [u8; 142]
     r
 }
 
-/// Força pedida aos atuadores, se a escrita falhou (o controle não aceita o 0x32) e se o perfil
-/// pede o som do PC.
-type Coil = (AtomicU8, AtomicBool, AtomicBool);
+/// Estado compartilhado com `coil_thread`: força pedida aos atuadores, falha de escrita, som do
+/// PC e sinal determinístico de encerramento ao desconectar ou soltar `PadOut`.
+struct Coil {
+    level: AtomicU8,
+    failed: AtomicBool,
+    sound: AtomicBool,
+    stop: AtomicBool,
+}
+
+impl Coil {
+    fn new() -> Self {
+        Self {
+            level: AtomicU8::new(0),
+            failed: AtomicBool::new(false),
+            sound: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        }
+    }
+}
 
 /// Manda o áudio dos atuadores enquanto o leitor do controle existir. Fica numa linha própria:
 /// uma escrita pelo Bluetooth pode levar milissegundos, e a leitura do controle não pode esperar.
@@ -786,13 +906,17 @@ fn coil_thread(path: String, out_len: usize, coil: Weak<Coil>) {
     let period = Duration::from_nanos(10_666_667);
     let (mut n, mut phase, mut quiet, mut cursor) = (0u8, 0f32, 0u8, 0u64);
     let mut audio = [0i8; 32];
+    let mut writer = HidWriter::new(path);
     let mut next = Instant::now();
     while let Some(c) = coil.upgrade() {
-        let level = c.0.load(Ordering::Relaxed);
-        let sound = c.2.load(Ordering::Relaxed);
+        if c.stop.load(Ordering::Acquire) {
+            break;
+        }
+        let level = c.level.load(Ordering::Relaxed);
+        let sound = c.sound.load(Ordering::Relaxed);
         if level == 0 && !sound && quiet == 0 {
             drop(c);
-            // Acorda pelo `unpark` de `PadOut::update`; o limite só serve para notar o controle que saiu.
+            // Acorda pelo `unpark` de `PadOut::update` ou `PadOut::stop_coil`/`Drop`.
             std::thread::park_timeout(Duration::from_millis(500));
             next = Instant::now();
             continue;
@@ -805,8 +929,8 @@ fn coil_thread(path: String, out_len: usize, coil: Weak<Coil>) {
             audio = [0; 32];
         }
         let r = coil_report(n, &mut phase, level, &audio);
-        if !unsafe { write_report(&path, &r, out_len) } {
-            c.1.store(true, Ordering::Relaxed);
+        if !unsafe { writer.write(&r, out_len) } {
+            c.failed.store(true, Ordering::Relaxed);
             return;
         }
         drop(c);
@@ -833,6 +957,7 @@ struct Want {
 /// falha só se repete 3 s depois: um controle que recusou uma vez (Bluetooth ocupado) volta sozinho.
 struct PadOut {
     path: String,
+    writer: HidWriter,
     fam: Family,
     link: Link,
     out_len: usize,
@@ -849,6 +974,21 @@ struct PadOut {
 }
 
 impl PadOut {
+    /// Sinaliza e acorda `coil_thread` imediatamente ao desconectar, fechando o handle de escrita.
+    fn stop_coil(&mut self) {
+        if let Some((c, t)) = self.coil.take() {
+            c.level.store(0, Ordering::Relaxed);
+            c.sound.store(false, Ordering::Relaxed);
+            c.stop.store(true, Ordering::Release);
+            drop(c);
+            t.unpark();
+        }
+        unsafe { self.writer.close_handle() };
+        self.sent = Want::default();
+        self.light_setup = false;
+        self.failed = None;
+    }
+
     unsafe fn update(&mut self, pct: Option<u8>, inp: Option<&Input>) {
         let h = super::remap::haptic(&self.path);
         let mut feel = 0u8;
@@ -878,15 +1018,15 @@ impl PadOut {
         // relatório, volta ao motor fraco, como no cabo e no DualShock 4.
         if self.fam == Family::DualSense && self.link == Link::Bluetooth {
             if self.coil.is_none() && (feel > 0 || h.audio > 0) {
-                let c = Arc::new((AtomicU8::new(0), AtomicBool::new(false), AtomicBool::new(false)));
+                let c = Arc::new(Coil::new());
                 let (path, len, weak) = (self.path.clone(), self.out_len, Arc::downgrade(&c));
                 if let Ok(t) = std::thread::Builder::new().name("háptico".into()).spawn(move || coil_thread(path, len, weak)) {
                     self.coil = Some((c, t.thread().clone()));
                 }
             }
-            if let Some((c, t)) = self.coil.as_ref().filter(|(c, _)| !c.1.load(Ordering::Relaxed)) {
-                c.0.store(feel, Ordering::Relaxed);
-                c.2.store(h.audio > 0, Ordering::Relaxed);
+            if let Some((c, t)) = self.coil.as_ref().filter(|(c, _)| !c.failed.load(Ordering::Relaxed)) {
+                c.level.store(feel, Ordering::Relaxed);
+                c.sound.store(h.audio > 0, Ordering::Relaxed);
                 if feel > 0 || h.audio > 0 {
                     t.unpark();
                 }
@@ -921,7 +1061,7 @@ impl PadOut {
         let trig = [0, 1].map(|i| if want.trig[i] == Trig::Pass && self.sent.trig[i] != Trig::Pass { Trig::Off } else { want.trig[i] });
         let setup = rgb.is_some() && !self.light_setup;
         let Some(r) = out_report(self.fam, self.link, rgb, trig, want.rumble, self.seq, setup) else { return };
-        if !write_report(&self.path, &r, self.out_len) {
+        if !self.writer.write(&r, self.out_len) {
             self.failed = Some(Instant::now());
             return;
         }
@@ -933,6 +1073,12 @@ impl PadOut {
         if want != Want::default() {
             lit.push((self.path.clone(), self.fam, self.link, self.out_len, want.rgb.is_some(), want.trig));
         }
+    }
+}
+
+impl Drop for PadOut {
+    fn drop(&mut self) {
+        self.stop_coil();
     }
 }
 
@@ -1018,10 +1164,11 @@ fn family(vid: u16, pid: u16) -> Family {
     match (vid, pid) {
         (0x054c, 0x0ce6 | 0x0df2) => Family::DualSense,
         (0x054c, 0x05c4 | 0x09cc | 0x0ba0) => Family::Ds4,
-        // Os do driver do SDL com o relatório novo (Pro 2, Pro 3, Ultimate 2, 2C e 3). SF30 e
-        // SN30 Pro têm firmware com outro formato e seguem como genéricos.
-        (0x2dc8, 0x6003 | 0x6006 | 0x6009 | 0x6012 | 0x301b | 0x202f) => Family::EightBitDo,
-        (0x057e, 0x2009) => Family::Switch,
+        // Os do driver do SDL com o relatório novo (Pro 2, Pro 3, Ultimate 2/BT, Ultimate 2C/BT e 3).
+        // SF30 e SN30 Pro têm firmware com outro formato e seguem como genéricos.
+        (0x2dc8, 0x6003 | 0x6006 | 0x6009 | 0x6012 | 0x6013 | 0x301b | 0x301c | 0x202f) => Family::EightBitDo,
+        // Switch Pro Controller e Joy-Con Charging Grip (mesmo protocolo HID 0x30/0x21/0x3F).
+        (0x057e, 0x2009 | 0x200e) => Family::Switch,
         // Controles nativamente Steam Input: HORIPAD for Steam (USB/BT), Steam Controller (USB/dongle/BLE) e Steam Deck.
         (0x0f0d, 0x01ab | 0x0196) | (0x28de, 0x1102 | 0x1142 | 0x1105 | 0x1106 | 0x1205) => Family::Steam,
         _ => Family::Generic,
@@ -1375,8 +1522,9 @@ pub fn eightbitdo(pid: u16, r: &[u8]) -> Option<(Input, Option<Battery>)> {
         return None;
     }
     let mut b = hat_bits(r[1]);
-    // O Ultimate 2C troca as pás pelos L4 e R4 nos mesmos bits.
-    let (p4, p20) = if pid == 0x301b { (L4, R4) } else { (PR, PL) };
+    // O Ultimate 2C (2.4G e BT) troca as pás pelos L4 e R4 nos mesmos bits.
+    let is_2c = matches!(pid, 0x301b | 0x301c);
+    let (p4, p20) = if is_2c { (L4, R4) } else { (PR, PL) };
     for (bit, v) in [(0x01, A), (0x02, B), (0x08, X), (0x10, Y), (0x40, LB), (0x80, RB), (0x04, p4), (0x20, p20)] {
         if r[8] & bit != 0 {
             b |= v;
@@ -1398,7 +1546,7 @@ pub fn eightbitdo(pid: u16, r: &[u8]) -> Option<(Input, Option<Battery>)> {
         i.accel = [-ay / 4096.0, az / 4096.0, -ax / 4096.0];
         i.motion = true;
     }
-    let bat = r.get(14).filter(|_| pid != 0x301b).map(|&v| {
+    let bat = r.get(14).filter(|_| !is_2c).map(|&v| {
         let pct = (v & 0x7f).min(100);
         Battery::Percent { pct, charging: v & 0x80 != 0 && pct < 100 }
     });
@@ -1980,12 +2128,21 @@ pub fn rate_of(gaps: &mut [u32], secs: f32) -> Option<Rate> {
         return None;
     }
     gaps.sort_unstable();
-    let avg = gaps.iter().map(|&g| g as f64).sum::<f64>() / gaps.len() as f64;
+    let mut hist = [0u16; 4];
+    let mut sum = 0f64;
+    for &g in gaps.iter() {
+        sum += g as f64;
+        let b = if g <= 4_000 { 0 } else if g <= 8_000 { 1 } else if g <= 16_000 { 2 } else { 3 };
+        hist[b] = hist[b].saturating_add(1);
+    }
+    let avg = sum / gaps.len() as f64;
     Some(Rate {
         hz: gaps.len() as f32 / secs,
         avg_ms: avg as f32 / 1000.0,
+        p50_ms: gaps[gaps.len() / 2] as f32 / 1000.0,
         p99_ms: gaps[(gaps.len() * 99 / 100).min(gaps.len() - 1)] as f32 / 1000.0,
         max_ms: gaps[gaps.len() - 1] as f32 / 1000.0,
+        hist,
         counted: false,
     })
 }
@@ -1995,7 +2152,7 @@ pub fn rate_of(gaps: &mut [u32], secs: f32) -> Option<Rate> {
 /// movimento), medido no Xbox One S por Bluetooth em 2026-11-12: 122/s, igual lendo a 4 kHz.
 pub fn packet_rate(steps: u32, secs: f32) -> Option<Rate> {
     let hz = steps as f32 / secs;
-    (secs > 0.0 && hz >= 20.0).then_some(Rate { hz, avg_ms: 1000.0 / hz, p99_ms: 0.0, max_ms: 0.0, counted: true })
+    (secs > 0.0 && hz >= 20.0).then_some(Rate { hz, avg_ms: 1000.0 / hz, p50_ms: 0.0, p99_ms: 0.0, max_ms: 0.0, hist: [0; 4], counted: true })
 }
 
 /// Por vaga do XInput: último pacote, saltos somados, começo da janela e a última taxa medida.
@@ -2029,7 +2186,7 @@ unsafe fn read_loop(d: Dev) {
     let mut steam_st = SteamState::default();
     if fam == Family::EightBitDo {
         eightbitdo_mode(&d.path, d.pid);
-    } else if fam == Family::Switch {
+    } else if fam == Family::Switch && d.pid == 0x2009 {
         sticks = switch_setup(&d.path, d.input_len as usize, d.output_len as usize);
     } else if matches!(fam, Family::DualSense | Family::Ds4) && link == Link::Bluetooth {
         full_mode(&d.path);
@@ -2072,6 +2229,7 @@ unsafe fn read_loop(d: Dev) {
     // Só os modelos da lista de escrita recebem luz, gatilho e vibração.
     let mut light = (streams && WRITE_OK.iter().any(|w| w.0 == d.vid && w.1 == d.pid)).then(|| PadOut {
         path: d.path.clone(),
+        writer: HidWriter::new(d.path.clone()),
         fam,
         link,
         out_len: d.output_len as usize,
@@ -2096,6 +2254,9 @@ unsafe fn read_loop(d: Dev) {
                     show(false);
                     shown = false;
                     gaps.clear();
+                    if let Some(l) = light.as_mut() {
+                        l.stop_coil();
+                    }
                 }
             }
         }
@@ -2929,5 +3090,46 @@ mod tests {
         assert_eq!(check_warnings(&mut p).len(), 0);
         p.battery = Battery::Percent { pct: 5, charging: false };
         assert_eq!(check_warnings(&mut p).len(), 1);
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_reference() {
+        let bitwise = |seed: u8, data: &[u8]| -> u32 {
+            let mut c = !0u32;
+            for &b in std::iter::once(&seed).chain(data) {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        assert_eq!(crc32(b'1', b"23456789"), 0xCBF4_3926);
+        assert_eq!(crc32(0xA2, &[]), bitwise(0xA2, &[]));
+        assert_eq!(crc32(0x00, &[0xFF]), bitwise(0x00, &[0xFF]));
+        let payload: Vec<u8> = (0..543).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        for len in [0usize, 1, 7, 74, 138, 458, 543] {
+            for seed in [0x00u8, 0xA2, 0xFF] {
+                assert_eq!(crc32(seed, &payload[..len]), bitwise(seed, &payload[..len]), "seed={seed:#x} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn family_expanded_ids_and_write_ok_safety() {
+        assert_eq!(family(0x2dc8, 0x6013), Family::EightBitDo);
+        assert_eq!(family(0x2dc8, 0x301c), Family::EightBitDo);
+        assert_eq!(family(0x057e, 0x200e), Family::Switch);
+        // WRITE_OK permanece restrito aos modelos validados.
+        assert!(!WRITE_OK.iter().any(|w| w.0 == 0x2dc8 && matches!(w.1, 0x6013 | 0x301c)));
+        assert!(!WRITE_OK.iter().any(|w| w.0 == 0x057e));
+    }
+
+    #[test]
+    fn rate_histogram_and_p50() {
+        let mut g = vec![3_500u32, 4_000, 5_000, 8_000, 12_000, 20_000];
+        let r = rate_of(&mut g, 0.0525).unwrap();
+        assert_eq!(r.hist, [2, 2, 1, 1]);
+        assert!((r.p50_ms - 8.0).abs() < 1e-3);
     }
 }

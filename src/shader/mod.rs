@@ -93,6 +93,32 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
+/// Cor sólida para a linha divisória de comparação A/B (0 texturas extras, 0 VRAM dedicada).
+pub(crate) const PS_SOLID: &str = r#"
+cbuffer C : register(b0) { float4 col; };
+float4 main(float4 p : SV_Position, float2 t : T) : SV_Target {
+    return col;
+}
+"#;
+
+pub(crate) const SPLIT_MIN: f32 = 0.05;
+pub(crate) const SPLIT_MAX: f32 = 0.95;
+
+/// Limita a fração A/B em `0.05..=0.95` e devolve a coluna em pixels dentro de `0..=w`.
+pub(crate) fn clamp_split_px(ratio: f32, w: u32) -> u32 {
+    if w == 0 || !ratio.is_finite() {
+        return 0;
+    }
+    let r = ratio.clamp(SPLIT_MIN, SPLIT_MAX);
+    ((w as f32 * r).round() as u32).min(w)
+}
+
+/// Mapeia a fração A/B dentro da viewport `[vp_x, vp_w]` para a coluna em pixels no backbuffer `[0..=buf_w]`.
+pub(crate) fn split_viewport_px(ratio: f32, vp_x: i32, vp_w: u32, buf_w: u32) -> u32 {
+    let local = clamp_split_px(ratio, vp_w);
+    (vp_x.max(0) as u32).saturating_add(local).min(buf_w)
+}
+
 /// Monitor em HDR: o quadro vem em scRGB (linear, 1.0 = 80 nits) e vira SDR com o branco do Windows, que é
 /// o que os shaders do RetroArch esperam. A janela por cima é SDR e o DWM a mostra com o mesmo branco.
 /// A captura em 8 bits de uma tela HDR sai com outra conversão do Windows, fria e lavada.
@@ -211,16 +237,18 @@ fn run(path: &Path) -> Res<()> {
         }
     }
 
-    let mc = crate::capture::monitor_color(unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(game, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) });
-    eprintln!("monitor em HDR: {} (branco do SDR {} nits)", if mc.hdr { "sim" } else { "não" }, mc.white_nits);
+    let mut mc = crate::capture::monitor_color(unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(game, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) });
+    let mut is_hdr = mc.hdr;
+    eprintln!("monitor em HDR: {} (branco do SDR {} nits)", if is_hdr { "sim" } else { "não" }, mc.white_nits);
     let d = crate::capture::d3d()?;
     let mut eng = chain::Engine::open(path, &d.dev, false)?;
     let keys = crate::shader_profile::Keys::load(&crate::shader_profile::keys_path());
 
     // Em HDR a captura vem em 16 bits por cor e passa pelo PS_TO_SDR antes da cadeia.
-    let to_sdr = if mc.hdr { Some(FullPass::new(&d.dev, PS_TO_SDR)?) } else { None };
-    let sdr_scale = [80.0 / mc.white_nits.max(80.0), 0.0, 0.0, 0.0];
-    let (fmt, raw_fmt) = if mc.hdr {
+    let mut to_sdr = if is_hdr { Some(FullPass::new(&d.dev, PS_TO_SDR)?) } else { None };
+    let split_line = FullPass::new(&d.dev, PS_SOLID)?;
+    let mut sdr_scale = [80.0 / mc.white_nits.max(80.0), 0.0, 0.0, 0.0];
+    let (mut fmt, mut raw_fmt) = if is_hdr {
         (DirectXPixelFormat::R16G16B16A16Float, DXGI_FORMAT_R16G16B16A16_FLOAT)
     } else {
         (DirectXPixelFormat::B8G8R8A8UIntNormalized, DXGI_FORMAT_B8G8R8A8_UNORM)
@@ -268,12 +296,13 @@ fn run(path: &Path) -> Res<()> {
     let mut cost = cost::CostMap::create(crate::sys::procs::window_pid(game));
 
     let mut timer = GpuTimer::new(&d.dev)?;
-    // raw: o recorte da captura; src: a entrada da cadeia (a própria raw sem HDR).
+    // raw: o recorte da captura; src: a entrada da cadeia (a própria raw sem HDR); src_rtv: RTV em cache de src.
     let mut raw: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> = None;
     let mut src: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> = None;
+    let mut src_rtv: Option<ID3D11RenderTargetView> = None;
     let (mut size, mut pos, mut shown) = ((0u32, 0u32), (POINT { x: i32::MIN, y: 0 }, 0u32, 0u32), false);
     let (mut gpu, mut lat, mut frames, mut since, mut n) = (Vec::new(), Vec::new(), 0u32, Instant::now(), 0usize);
-    let (mut polled, mut record) = (Instant::now(), None);
+    let (mut polled, mut hdr_checked, mut record) = (Instant::now(), Instant::now(), None);
     let (mut fg, mut menu_key, mut next_key) = (false, Press::default(), Press::default());
     // Consumo para o menu: ms da cadeia na GPU e intervalo entre quadros, em média.
     let (mut load, mut presented) = ((0.0, 0.0), None::<Instant>);
@@ -303,6 +332,46 @@ fn run(path: &Path) -> Res<()> {
                 // O medidor do app mostra o custo e pode pedir o menu (botão Shader).
                 if cost.as_mut().is_some_and(|c| c.tick(shown, load.0, load.1, &eng.path)) {
                     menu.toggle();
+                }
+            }
+            if hdr_checked.elapsed().as_secs() >= 1 {
+                hdr_checked = Instant::now();
+                // Win+Alt+B no meio do jogo: recria o pool e o conversor HDR→SDR ao vivo sem derrubar o overlay.
+                let now = crate::capture::monitor_color(windows::Win32::Graphics::Gdi::MonitorFromWindow(game, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST));
+                if now.hdr != is_hdr && pool_size.Width > 0 && pool_size.Height > 0 {
+                    let new_hdr = now.hdr;
+                    let new_scale = [80.0 / now.white_nits.max(80.0), 0.0, 0.0, 0.0];
+                    let (new_fmt, new_raw_fmt) = if new_hdr {
+                        (DirectXPixelFormat::R16G16B16A16Float, DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    } else {
+                        (DirectXPixelFormat::B8G8R8A8UIntNormalized, DXGI_FORMAT_B8G8R8A8_UNORM)
+                    };
+                    let new_to_sdr = if new_hdr { FullPass::new(&d.dev, PS_TO_SDR).map(Some) } else { Ok(None) };
+                    match new_to_sdr {
+                        Ok(sdr_pass) => match pool.Recreate(&d.rt, new_fmt, 2, pool_size) {
+                            Ok(()) => {
+                                mc = now;
+                                is_hdr = new_hdr;
+                                sdr_scale = new_scale;
+                                to_sdr = sdr_pass;
+                                fmt = new_fmt;
+                                raw_fmt = new_raw_fmt;
+                                raw = None;
+                                src = None;
+                                src_rtv = None;
+                                eprintln!(
+                                    "shader: monitor mudou para {} (branco SDR {} nits); captura recriada ao vivo",
+                                    if is_hdr { "HDR" } else { "SDR" },
+                                    mc.white_nits
+                                );
+                            }
+                            Err(e) => eprintln!("shader: falha transitória ao recriar captura no toggle HDR ({e}); tentando no próximo segundo"),
+                        },
+                        Err(e) => eprintln!("shader: falha ao criar conversor HDR→SDR ({e}); tentando no próximo segundo"),
+                    }
+                } else if now.hdr == is_hdr && (now.white_nits - mc.white_nits).abs() > 0.5 {
+                    mc = now;
+                    sdr_scale = [80.0 / mc.white_nits.max(80.0), 0.0, 0.0, 0.0];
                 }
             }
             fg = GetForegroundWindow() == game && !IsIconic(game).as_bool();
@@ -346,20 +415,30 @@ fn run(path: &Path) -> Res<()> {
             let tex: ID3D11Texture2D = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
             let mut td = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut td);
-            // Logo depois de o jogo mudar de tamanho, a captura ainda entrega quadros do tamanho antigo: esses não servem.
-            let fits = crop.right <= content.Width.min(td.Width as i32) && crop.bottom <= content.Height.min(td.Height as i32);
+            // Logo depois de o jogo mudar de tamanho ou alternar HDR, a captura ainda pode entregar quadros antigos.
+            let fits = td.Format == raw_fmt && crop.right <= content.Width.min(td.Width as i32) && crop.bottom <= content.Height.min(td.Height as i32);
             let (w, h) = ((crop.right - crop.left).max(0) as u32, (crop.bottom - crop.top).max(0) as u32);
             if !fits || w == 0 || h == 0 {
                 frame.Close()?;
                 continue;
             }
-            // Qualquer resolução: tamanho novo refaz a textura de entrada e a swapchain; o librashader acompanha a viewport.
-            if (w, h) != size {
-                swap.ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(flags as i32))?;
-                raw = Some(texture(&d.dev, w, h, raw_fmt, false)?);
-                src = if mc.hdr { Some(texture(&d.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, true)?) } else { raw.clone() };
-                size = (w, h);
-                eprintln!("tamanho {w}x{h}");
+            // Qualquer resolução ou troca de HDR: recria raw/src/src_rtv uma vez e reutiliza a 60–240 Hz.
+            if (w, h) != size || raw.is_none() || src.is_none() {
+                if (w, h) != size {
+                    swap.ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(flags as i32))?;
+                    size = (w, h);
+                    eprintln!("tamanho {w}x{h}");
+                }
+                let r = texture(&d.dev, w, h, raw_fmt, false)?;
+                if is_hdr {
+                    let s = texture(&d.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
+                    src_rtv = Some(rtv(&d.dev, &s.0)?);
+                    src = Some(s);
+                } else {
+                    src_rtv = None;
+                    src = Some(r.clone());
+                }
+                raw = Some(r);
             }
             // Posição ou tamanho novos: a janela por cima acompanha a área do jogo, e o menu fica acima dela.
             if !shown || (at, w, h) != pos {
@@ -372,15 +451,32 @@ fn run(path: &Path) -> Res<()> {
             let bx = D3D11_BOX { left: crop.left as u32, top: crop.top as u32, front: 0, right: crop.right as u32, bottom: crop.bottom as u32, back: 1 };
             d.ctx.CopySubresourceRegion(raw_tex, 0, 0, 0, 0, &tex, 0, Some(&bx));
             frame.Close()?;
-            let out = rtv(&d.dev, &swap.GetBuffer::<ID3D11Texture2D>(0)?)?;
+            let backbuf = swap.GetBuffer::<ID3D11Texture2D>(0)?;
+            let out = rtv(&d.dev, &backbuf)?;
             if let Some(ms) = timer.begin(&d.ctx, n) {
                 gpu.push(ms);
                 load.0 = ema(load.0, ms);
             }
-            if let Some(t) = &to_sdr {
-                t.draw(&d.ctx, raw_srv, &rtv(&d.dev, src_tex)?, [0.0, 0.0, w as f32, h as f32], sdr_scale)?;
+            if let (Some(t), Some(rt)) = (&to_sdr, &src_rtv) {
+                t.draw(&d.ctx, raw_srv, rt, [0.0, 0.0, w as f32, h as f32], sdr_scale)?;
             }
             eng.render(&d.dev, &d.ctx, (src_tex, srv), (w, h), &out, [0.0, 0.0, w as f32, h as f32])?;
+            // Comparação A/B: copia a metade esquerda sem shader direto de `src_tex` (0 texturas extras) + linha de 2 px.
+            if let Some(ratio) = menu.split {
+                let split_x = clamp_split_px(ratio, w);
+                if split_x > 0 && h > 0 {
+                    d.ctx.OMSetRenderTargets(None, None);
+                    let left_box = D3D11_BOX { left: 0, top: 0, front: 0, right: split_x, bottom: h, back: 1 };
+                    d.ctx.CopySubresourceRegion(&backbuf, 0, 0, 0, 0, src_tex, 0, Some(&left_box));
+                }
+                if w >= 2 && h > 0 {
+                    let lx = split_x.saturating_sub(1).min(w - 2) as f32;
+                    let bg_x = (lx - 1.0).max(0.0);
+                    let bg_w = (w as f32 - bg_x).min(4.0);
+                    let _ = split_line.draw(&d.ctx, srv, &out, [bg_x, 0.0, bg_w, h as f32], [0.05, 0.05, 0.08, 1.0]);
+                    let _ = split_line.draw(&d.ctx, srv, &out, [lx, 0.0, 2.0, h as f32], [0.95, 0.98, 1.0, 1.0]);
+                }
+            }
             timer.end(&d.ctx, n);
             let present = if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
             swap.Present(0, present).ok()?;
@@ -391,11 +487,6 @@ fn run(path: &Path) -> Res<()> {
             n += 1;
             frames += 1;
             if since.elapsed().as_secs() >= 5 {
-                // O formato da captura foi escolhido ao abrir: HDR ligado ou desligado no meio erra as cores.
-                let now = crate::capture::monitor_color(windows::Win32::Graphics::Gdi::MonitorFromWindow(game, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST));
-                if now.hdr != mc.hdr || now.white_nits != mc.white_nits {
-                    return Err("o HDR do monitor mudou: o shader precisa abrir de novo".into());
-                }
                 let secs = since.elapsed().as_secs_f64();
                 // No release só com PRISMA_SHADER_STATS: o log do app não ganha uma linha a cada 5 s.
                 if cfg!(debug_assertions) || std::env::var_os("PRISMA_SHADER_STATS").is_some() {
@@ -538,5 +629,24 @@ void main() { float l = mod(floor(vTexCoord.y * params.OutputSize.y), 2.0); Frag
             assert!(a[2] > 230 && a[0] < 30, "vermelho e azul trocados: {a:?}");
             assert!(b[2] < 130 && b[2] > 110, "linha ímpar sem escurecer: {b:?}");
         }
+    }
+
+    #[test]
+    fn split_ab_clamping_boundaries() {
+        assert_eq!(clamp_split_px(0.5, 0), 0);
+        assert_eq!(clamp_split_px(f32::NAN, 1920), 0);
+        assert_eq!(clamp_split_px(f32::INFINITY, 1920), 0);
+        assert_eq!(clamp_split_px(-1.0, 1000), 50);
+        assert_eq!(clamp_split_px(0.0, 1000), 50);
+        assert_eq!(clamp_split_px(0.5, 1920), 960);
+        assert_eq!(clamp_split_px(1.0, 1000), 950);
+        assert_eq!(clamp_split_px(5.0, 1000), 950);
+        assert_eq!(clamp_split_px(0.5, 1), 1);
+
+        // Viewport centralizada (letterbox) nunca ultrapassa a largura do backbuffer.
+        assert_eq!(split_viewport_px(0.5, 160, 1600, 1920), 960);
+        assert_eq!(split_viewport_px(0.0, 160, 1600, 1920), 240);
+        assert_eq!(split_viewport_px(1.0, 160, 1600, 1920), 1680);
+        assert_eq!(split_viewport_px(0.95, 200, 1000, 500), 500);
     }
 }

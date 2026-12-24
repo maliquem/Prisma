@@ -4,12 +4,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use super::picker::Target;
 use super::*;
-use crate::shader_profile::{self as sp, params, Keys, Param, Pass, Profile};
+use crate::shader_profile::{self as sp, params, Keys, Param, Pass, Profile, ShadersExtConfig};
 
 const ZIP_URL: &str = "https://github.com/libretro/slang-shaders/archive/refs/heads/master.zip";
 const KEY_NAMES: [&str; 4] = ["Liga / desliga", "Menu no jogo", "Próximo perfil", "Comparar (segurar)"];
@@ -19,12 +20,224 @@ pub const PICK_EXE: usize = 0;
 pub const PICK_IMAGE: usize = 1;
 pub const PICK_IMPORT: usize = 2;
 
+static PACK_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn pack_gen() -> u64 {
+    PACK_GEN.load(Ordering::Acquire)
+}
+
+fn bump_pack_gen() {
+    PACK_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+struct QuickPack {
+    id: &'static str,
+    label: &'static str,
+    candidates: &'static [&'static str],
+}
+
+const QUICK_PACKS: [QuickPack; 4] = [
+    QuickPack {
+        id: "crt",
+        label: "CRT Clássico",
+        candidates: &[
+            "crt\\crt-lottes.slangp",
+            "crt\\crt-geom.slangp",
+            "crt\\crt-easymode.slangp",
+            "crt\\crt-pi.slangp",
+        ],
+    },
+    QuickPack {
+        id: "pixel",
+        label: "Pixel Art Nítido",
+        candidates: &[
+            "pixel-art-scaling\\sharp-bilinear-simple.slangp",
+            "pixel-art-scaling\\sharp-bilinear.slangp",
+            "pixel-art-scaling\\pixellate.slangp",
+            "interpolation\\sharp-bilinear-simple.slangp",
+        ],
+    },
+    QuickPack {
+        id: "sharp3d",
+        label: "Nitidez 3D",
+        candidates: &[
+            "edge-smoothing\\fsr\\fsr.slangp",
+            "sharpen\\adaptive-sharpen.slangp",
+            "sharpen\\fast-sharpen.slangp",
+            "edge-smoothing\\nis\\nis.slangp",
+        ],
+    },
+    QuickPack {
+        id: "vhs",
+        label: "VHS / NTSC",
+        candidates: &[
+            "vhs\\vhs.slangp",
+            "ntsc\\ntsc-adaptive.slangp",
+            "crt\\crt-royale-ntsc-composite.slangp",
+            "ntsc\\ntsc-320px-svideo.slangp",
+        ],
+    },
+];
+
+/// Normalização em minúsculas sem acentos para busca rápida sem alocações por quadro.
+fn fold_search(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars().flat_map(char::to_lowercase) {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowseFilter {
+    All,
+    Favorites,
+    Recents,
+}
+
+struct BrowseEntry {
+    rel: String,
+    short: String,
+    dir: String,
+    search_key: String,
+    is_slangp: bool,
+}
+
 struct Browse {
     /// Carregar preset: troca todos os passes pelo escolhido.
     replace: bool,
     dir: usize,
     file: Option<String>,
     q: String,
+    filter: BrowseFilter,
+    cached_pack_gen: u64,
+    entries: Vec<BrowseEntry>,
+    dirs: Vec<(String, usize)>,
+    filtered_key: (u64, u8, usize, String, u64),
+    filtered: Vec<usize>,
+}
+
+impl Browse {
+    fn new(replace: bool) -> Self {
+        Self {
+            replace,
+            dir: 0,
+            file: None,
+            q: String::new(),
+            filter: BrowseFilter::All,
+            cached_pack_gen: 0,
+            entries: Vec::new(),
+            dirs: Vec::new(),
+            filtered_key: (u64::MAX, u8::MAX, usize::MAX, String::new(), u64::MAX),
+            filtered: Vec::new(),
+        }
+    }
+
+    fn rebuild_catalog(&mut self, lib_list: &[String], user_list: Vec<String>, pgen: u64) {
+        self.entries.clear();
+        self.entries.reserve(lib_list.len() + user_list.len());
+        let mut push_one = |rel: String| {
+            let dir = top_dir(&rel).to_string();
+            let short = rel.split_once('\\').map_or_else(|| rel.clone(), |x| x.1.to_string());
+            let search_key = fold_search(&rel);
+            let is_slangp = search_key.ends_with(".slangp");
+            self.entries.push(BrowseEntry { rel, short, dir, search_key, is_slangp });
+        };
+        for f in lib_list {
+            push_one(f.clone());
+        }
+        for f in user_list {
+            push_one(f);
+        }
+        let mut dirs: Vec<(String, usize)> = Vec::new();
+        for e in &self.entries {
+            match dirs.last_mut() {
+                Some(l) if l.0 == e.dir => l.1 += 1,
+                _ => dirs.push((e.dir.clone(), 1)),
+            }
+        }
+        dirs.sort_by_key(|d| d.0.to_lowercase());
+        dirs.dedup_by(|a, b| {
+            let same = a.0 == b.0;
+            if same {
+                b.1 += a.1;
+            }
+            same
+        });
+        self.dirs = dirs;
+        if self.dir >= self.dirs.len() {
+            self.dir = 0;
+        }
+        self.cached_pack_gen = pgen;
+        self.filtered_key.0 = u64::MAX;
+    }
+
+    fn ensure_filtered(&mut self, pgen: u64, favs_gen: u64, ext: &ShadersExtConfig) {
+        let q_trim = self.q.trim();
+        let mode = self.filter as u8;
+        if self.filtered_key.0 == pgen
+            && self.filtered_key.1 == mode
+            && self.filtered_key.2 == self.dir
+            && self.filtered_key.4 == favs_gen
+            && self.filtered_key.3 == q_trim
+        {
+            return;
+        }
+        let q_fold = fold_search(q_trim);
+        let searching = !q_fold.is_empty();
+        self.filtered.clear();
+        match self.filter {
+            BrowseFilter::All => {
+                if searching {
+                    for (i, e) in self.entries.iter().enumerate() {
+                        if e.search_key.contains(&q_fold) {
+                            self.filtered.push(i);
+                        }
+                    }
+                } else {
+                    let cur = self.dirs.get(self.dir).map(|d| d.0.as_str()).unwrap_or("");
+                    for (i, e) in self.entries.iter().enumerate() {
+                        if e.dir == cur {
+                            self.filtered.push(i);
+                        }
+                    }
+                }
+            }
+            BrowseFilter::Favorites => {
+                for (i, e) in self.entries.iter().enumerate() {
+                    if ext.is_favorite(&e.rel) && (!searching || e.search_key.contains(&q_fold)) {
+                        self.filtered.push(i);
+                    }
+                }
+            }
+            BrowseFilter::Recents => {
+                for rec in &ext.recents {
+                    if let Some(i) = self.entries.iter().position(|e| e.rel.eq_ignore_ascii_case(rec)) {
+                        if !searching || self.entries[i].search_key.contains(&q_fold) {
+                            self.filtered.push(i);
+                        }
+                    }
+                }
+            }
+        }
+        self.filtered_key.0 = pgen;
+        self.filtered_key.1 = mode;
+        self.filtered_key.2 = self.dir;
+        self.filtered_key.3.clear();
+        self.filtered_key.3.push_str(q_trim);
+        self.filtered_key.4 = favs_gen;
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +267,14 @@ struct St {
     naming: Option<String>,
     /// Presets da biblioteca, caminhos relativos com `\`.
     lib: Option<Vec<String>>,
+    /// Favoritos e recentes persistidos em `<data_dir>\shaders_ext.json`.
+    ext: ShadersExtConfig,
+    ext_mtime: Option<std::time::SystemTime>,
+    favs_gen: u64,
+    /// Caminho do perfil de origem quando "Clonar para outro jogo…" está aguardando escolha de destino.
+    clone_from: Option<PathBuf>,
+    /// Resolução em cache dos 4 presets curados de início rápido (keyed por `PACK_GEN`).
+    quick_resolved: Option<(u64, [Option<String>; 4])>,
     /// Arquivos que o último preset importado pede e não existem.
     missing: Vec<String>,
     anti_cheat: bool,
@@ -70,13 +291,14 @@ struct Dl {
     got: usize,
     total: usize,
     extracting: bool,
+    extracted_done: bool,
     err: bool,
     /// Motivo da falha, no download do modo Injeção.
     why: &'static str,
 }
-static DL: Mutex<Dl> = Mutex::new(Dl { on: false, got: 0, total: 0, extracting: false, err: false, why: "" });
+static DL: Mutex<Dl> = Mutex::new(Dl { on: false, got: 0, total: 0, extracting: false, extracted_done: false, err: false, why: "" });
 /// Download do modo Injeção (`shader::files`).
-static INJ: Mutex<Dl> = Mutex::new(Dl { on: false, got: 0, total: 0, extracting: false, err: false, why: "" });
+static INJ: Mutex<Dl> = Mutex::new(Dl { on: false, got: 0, total: 0, extracting: false, extracted_done: false, err: false, why: "" });
 
 /// Motores rodando: perfil, processo e se já terminou com o jogo ainda aberto (não volta a iniciar até o
 /// jogo fechar).
@@ -94,19 +316,6 @@ fn st() -> std::sync::MutexGuard<'static, Option<St>> {
     ST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn load_all() -> Vec<(PathBuf, Profile)> {
-    let mut v: Vec<(PathBuf, Profile)> = std::fs::read_dir(sp::profiles_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")))
-        .filter_map(|p| Profile::load(&p).ok().map(|f| (p, f)))
-        .collect();
-    v.sort_by_key(|(_, p)| p.name.to_lowercase());
-    v
-}
-
 fn mtime(p: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -116,8 +325,30 @@ impl St {
         self.profiles.get_mut(self.sel).map(|p| &mut p.1)
     }
 
+    /// Sincroniza `shaders_ext.json` caso o menu no jogo (outro processo) tenha gravado recentes.
+    fn sync_ext(&mut self) {
+        let p = sp::ext_config_path();
+        let cur = mtime(&p);
+        if cur != self.ext_mtime {
+            self.ext = ShadersExtConfig::load_from(&p);
+            self.ext_mtime = cur;
+            self.favs_gen = self.favs_gen.wrapping_add(1);
+        }
+    }
+
+    fn record_recent(&mut self, rel: &str) {
+        self.sync_ext();
+        self.ext.record_recent(rel);
+        self.favs_gen = self.favs_gen.wrapping_add(1);
+        let p = sp::ext_config_path();
+        if self.ext.save_to(&p).is_ok() {
+            self.ext_mtime = mtime(&p);
+        }
+    }
+
     fn select(&mut self, i: usize) {
         self.flush();
+        self.clone_from = None;
         self.sel = i.min(self.profiles.len().saturating_sub(1));
         let (path, p) = match self.profiles.get(self.sel) {
             Some((path, p)) => (path.clone(), p.clone()),
@@ -155,7 +386,7 @@ impl St {
 fn reload(st: &mut St, pick: Option<&Path>) {
     st.flush();
     let keep = pick.map(Path::to_path_buf).or_else(|| st.profiles.get(st.sel).map(|p| p.0.clone()));
-    st.profiles = load_all();
+    st.profiles = sp::load_all_cached().to_vec();
     st.anti_cheats = st
         .profiles
         .iter()
@@ -179,13 +410,39 @@ fn write_keys(app: &App) {
 
 /// Algum perfil existe: só então o atalho liga/desliga ocupa a combinação no Windows.
 pub fn in_use() -> bool {
-    std::fs::read_dir(sp::profiles_dir()).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "txt"))))
+    !sp::load_all_cached().is_empty()
 }
 
 /// Jogo escolhido na lista de programas ou pelo .exe: cria o perfil (se não houver) e abre.
+/// Quando `clone_from` está armado ("Clonar para outro jogo…"), clona passes e parâmetros do perfil de origem.
 pub fn add_game(app: &mut App, path: &str) {
     let exe = Path::new(path);
     let file = sp::path_for(exe);
+    let clone_src = st().as_mut().and_then(|s| {
+        let src = s.clone_from.take();
+        (app.page == Page::Shaders).then_some(src).flatten()
+    });
+    if let Some(src) = clone_src {
+        if src == file {
+            app.toast.info("Escolha um jogo diferente do perfil atual");
+            return;
+        }
+        let name = app_name(&crate::sys::procs::exe_name(path)).to_string();
+        if sp::clone_profile(&src, &file, exe, &name).is_err() {
+            app.toast.info("Não deu para clonar o perfil");
+            return;
+        }
+        if !sp::keys_path().exists() {
+            write_keys(app);
+        }
+        app.register_hotkeys();
+        let mut g = st();
+        let s = g.get_or_insert_with(St::default);
+        reload(s, Some(&file));
+        s.tab = 1;
+        app.toast.info(&crate::i18n::tr("Perfil clonado para {}").replace("{}", &name));
+        return;
+    }
     if !file.exists() {
         let name = app_name(&crate::sys::procs::exe_name(path)).to_string();
         let p = Profile { name, exe: exe.to_path_buf(), ..Profile::default() };
@@ -319,6 +576,7 @@ fn import(app: &mut App, from: &Path) {
     };
     let mut g = st();
     let Some(s) = g.as_mut() else { return };
+    let rel_recent = sp::preset_rel_key(&to);
     let Some(c) = s.cur() else { return };
     c.passes.clear();
     c.params.clear();
@@ -326,6 +584,10 @@ fn import(app: &mut App, from: &Path) {
     s.pass = 0;
     s.missing = missing;
     s.lib = None;
+    bump_pack_gen();
+    if let Some(rel) = rel_recent {
+        s.record_recent(&rel);
+    }
     s.changed();
     s.flush();
     app.toast.info("Preset importado");
@@ -371,52 +633,62 @@ fn stop(mut c: Child) {
 
 /// Testar com imagem: janela do motor com `scene`, `bars` ou o caminho de uma imagem. Recebe o `St` de quem
 /// chama: o desenho já segura o `ST`, e travar de novo na mesma thread congelava a janela.
-fn preview(s: &mut St, img: &str) {
+fn preview_ex(s: &mut St, img: &str, split: bool) {
     s.flush();
     let Some((path, _)) = s.profiles.get(s.sel) else { return };
     if let Some(old) = PREVIEW.lock().unwrap_or_else(|e| e.into_inner()).take() {
         stop(old);
     }
-    let c = spawn(&[format!("--shader-preview={},{img}", path.display())], "preview.log");
+    let mut args = vec![format!("--shader-preview={},{img}", path.display())];
+    if split {
+        args.push("--shader-split".into());
+    }
+    let c = spawn(&args, "preview.log");
     *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = c;
+}
+
+fn preview(s: &mut St, img: &str) {
+    preview_ex(s, img, false);
 }
 
 /// Ciclo de vida, a cada leitura do monitor: um motor por perfil ligado cujo jogo está aberto e sem
 /// anti-cheat. Com `on=0` depois de iniciado, o motor esconde e espera sozinho.
 pub fn tick(app: &mut App) {
-    let open: std::collections::HashSet<String> = app.snap.groups.iter().map(|g| g.exe.to_lowercase()).collect();
-    let all = load_all();
+    let all = sp::load_all_cached();
     let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut i = 0;
-    while i < runs.len() {
-        let r = &mut runs[i];
-        let prof = all.iter().find(|p| p.0 == r.profile);
-        let up = prof.is_some_and(|p| open.contains(&exe_of(&p.1)));
-        if !up {
-            if let Some(c) = runs.remove(i).child {
-                stop(c);
-            }
-            continue;
-        }
-        if !r.ended {
-            if let Some(code) = r.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
-                r.ended = true;
-                if !code.success() {
-                    crate::config::log(&format!("shader: o motor de {} saiu com erro ({}); veja shaders/logs", r.profile.display(), code.code().unwrap_or(-1)));
+    if !all.is_empty() || !runs.is_empty() {
+        let open: std::collections::HashSet<String> = app.snap.groups.iter().map(|g| g.exe.to_lowercase()).collect();
+        let mut i = 0;
+        while i < runs.len() {
+            let r = &mut runs[i];
+            let prof = all.iter().find(|p| p.0 == r.profile);
+            let up = prof.is_some_and(|p| open.contains(&exe_of(&p.1)));
+            if !up {
+                if let Some(c) = runs.remove(i).child {
+                    stop(c);
                 }
-            }
-        }
-        i += 1;
-    }
-    for (path, p) in &all {
-        if starts(path, p, &open) && !runs.iter().any(|r| &r.profile == path) {
-            if crate::meter::anti_cheat(&p.exe.to_string_lossy()) {
-                runs.push(Run { profile: path.clone(), child: None, ended: true });
                 continue;
             }
-            let log = format!("{}.log", path.file_stem().unwrap_or_default().to_string_lossy());
-            if let Some(child) = spawn(&[format!("--shader-profile={}", path.display())], &log) {
-                runs.push(Run { profile: path.clone(), child: Some(child), ended: false });
+            if !r.ended {
+                if let Some(code) = r.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+                    r.ended = true;
+                    if !code.success() {
+                        crate::config::log(&format!("shader: o motor de {} saiu com erro ({}); veja shaders/logs", r.profile.display(), code.code().unwrap_or(-1)));
+                    }
+                }
+            }
+            i += 1;
+        }
+        for (path, p) in all.iter() {
+            if starts(path, p, &open) && !runs.iter().any(|r| &r.profile == path) {
+                if crate::meter::anti_cheat(&p.exe.to_string_lossy()) {
+                    runs.push(Run { profile: path.clone(), child: None, ended: true });
+                    continue;
+                }
+                let log = format!("{}.log", path.file_stem().unwrap_or_default().to_string_lossy());
+                if let Some(child) = spawn(&[format!("--shader-profile={}", path.display())], &log) {
+                    runs.push(Run { profile: path.clone(), child: Some(child), ended: false });
+                }
             }
         }
     }
@@ -429,8 +701,9 @@ pub fn tick(app: &mut App) {
     if app.page != Page::Shaders || app.main.is_none() {
         return;
     }
-    // O menu do jogo grava no perfil: a página mostra na hora.
+    // O menu do jogo grava no perfil e em shaders_ext.json: a página mostra na hora.
     if let Some(s) = st().as_mut() {
+        s.sync_ext();
         if let Some((path, _)) = s.profiles.get(s.sel) {
             let path = path.clone();
             if s.save_at.is_none() && mtime(&path) != s.mtime {
@@ -438,6 +711,7 @@ pub fn tick(app: &mut App) {
                     let exe = exe_of(&p);
                     s.profiles[s.sel].1 = p;
                     s.mtime = mtime(&path);
+                    sp::bump_gen();
                     crate::link::options_changed(&exe);
                 }
             }
@@ -483,10 +757,15 @@ fn download(lib: PathBuf) {
         {
             let mut d = DL.lock().unwrap_or_else(|e| e.into_inner());
             d.on = false;
+            d.extracting = false;
+            d.extracted_done = false;
             d.err = !ok;
         }
+        *LIB_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        bump_pack_gen();
         if let Some(s) = st().as_mut() {
             s.lib = None;
+            s.quick_resolved = None;
         }
     });
 }
@@ -499,6 +778,9 @@ pub fn open_profile(app: &mut App, path: &Path) {
     if !s.loaded {
         s.loaded = true;
         s.hdr = monitor_hdr();
+        let ep = sp::ext_config_path();
+        s.ext = ShadersExtConfig::load_from(&ep);
+        s.ext_mtime = mtime(&ep);
     }
     reload(s, Some(path));
     s.tab = 1;
@@ -509,18 +791,27 @@ pub fn download_lib() {
     download(sp::lib_dir());
 }
 
-/// Download da biblioteca: `None` parado, `Some(fração)` baixando (1 extraindo); `Err` quando o último falhou.
+/// Download da biblioteca: `None` parado, `Some(fração)` baixando (0..0.5) e extraindo (0.5..1.0); `Err` quando falhou.
 pub fn lib_progress() -> Result<Option<f32>, ()> {
     let d = DL.lock().unwrap_or_else(|e| e.into_inner());
     match (d.on, d.err) {
-        (true, _) => Ok(Some(if d.extracting { 1.0 } else if d.total > 0 { d.got as f32 / d.total as f32 } else { 0.0 })),
+        (true, _) => {
+            let f = if d.extracting {
+                let pct = if d.extracted_done { 100 } else { crate::shader::files::extract_progress().unwrap_or(0) };
+                0.5 + 0.5 * (pct as f32 / 100.0)
+            } else if d.total > 0 {
+                0.5 * (d.got as f32 / d.total as f32)
+            } else {
+                0.0
+            };
+            Ok(Some(f.clamp(0.0, 1.0)))
+        }
         (false, true) => Err(()),
         _ => Ok(None),
     }
 }
 
 fn fetch(lib: &Path) -> Option<()> {
-    use std::os::windows::process::CommandExt;
     let parent = lib.parent()?;
     let tmp = parent.join(format!("prisma-shaders-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -533,13 +824,13 @@ fn fetch(lib: &Path) -> Option<()> {
         d.total = total;
     });
     let out = tmp.join("x");
-    let q = |p: &Path| crate::sys::quick::ps_quote(&p.to_string_lossy());
     let res = got.ok().and_then(|_| {
         DL.lock().unwrap_or_else(|e| e.into_inner()).extracting = true;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = format!("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; Expand-Archive -LiteralPath {} -DestinationPath {} -Force", q(&zip), q(&out));
-        let st = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).creation_flags(CREATE_NO_WINDOW).status().ok()?;
-        st.success().then_some(())?;
+        if let Err(e) = crate::shader::files::extract_zip(&zip, &out) {
+            crate::config::log(&format!("shader: extração ZIP da biblioteca falhou: {e}"));
+            return None;
+        }
+        DL.lock().unwrap_or_else(|e| e.into_inner()).extracted_done = true;
         let src = std::fs::read_dir(&out).ok()?.flatten().map(|e| e.path()).find(|p| p.is_dir())?;
         for e in std::fs::read_dir(&src).ok()?.flatten() {
             let to = lib.join(e.file_name());
@@ -731,6 +1022,7 @@ fn export(app: &mut App, s: &mut St, name: &str) {
         Ok(text) if crate::config::write_safe(&to, &text).is_ok() => {
             s.lib = None;
             *LIB_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            bump_pack_gen();
             crate::link::options_changed("");
             app.toast.info(&crate::i18n::tr("Preset salvo em shaders\\{}").replace("{}", &to.file_name().unwrap_or_default().to_string_lossy()));
         }
@@ -804,8 +1096,9 @@ fn profile_matches(p: &Profile, anti_cheat: bool, filter: usize, q: &str) -> boo
         || p.passes.iter().any(|x| x.path.to_string_lossy().to_lowercase().contains(q))
 }
 
-fn open_add_game_menu(ui: &mut Ui, app: &mut App, clicked: bool) {
+fn open_add_game_menu(ui: &mut Ui, app: &mut App, s: &mut St, clicked: bool) {
     if clicked {
+        s.clone_from = None;
         ui.menu("add-shader-menu", &[("Da lista de programas", true), ("Escolher arquivo .exe", true)]);
     }
     match ui.menu_pick("add-shader-menu") {
@@ -822,6 +1115,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         s.loaded = true;
         s.tab = test_tab();
         s.hdr = monitor_hdr();
+        let ep = sp::ext_config_path();
+        s.ext = ShadersExtConfig::load_from(&ep);
+        s.ext_mtime = mtime(&ep);
         reload(s, None);
     }
     if s.save_at.is_some_and(|t| t.elapsed().as_millis() > 200) {
@@ -890,7 +1186,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     } else {
         ui.button("add-shader", add_r, "+ Adicionar jogo", false)
     };
-    open_add_game_menu(ui, app, add_clicked);
+    open_add_game_menu(ui, app, s, add_clicked);
 
     // ---------- Abas internas limpas ----------
     let x = a.x + 28.0;
@@ -1024,6 +1320,7 @@ fn profiles_tab(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         );
         let bw = (crate::ui::gfx::measure("Adicionar jogo", 13.5, Weight::Regular, None).0 + 28.0).clamp(132.0, 180.0);
         if ui.button("shd-add-empty", rect(ix + (iw - bw) / 2.0, y + 88.0, bw, 36.0), "Adicionar jogo", false) {
+            s.clone_from = None;
             ui.menu("add-shader-menu", &[("Da lista de programas", true), ("Escolher arquivo .exe", true)]);
         }
         return;
@@ -1350,8 +1647,16 @@ fn lib_keys_tab(
     let rw = r.w - lw - 12.0;
 
     // ---------- Coluna esquerda: Biblioteca + Modo Injeção ----------
+    let ext_done = DL.lock().unwrap_or_else(|e| e.into_inner()).extracted_done;
+    let ext_pct = if ext_done { Some(100) } else { crate::shader::files::extract_progress() };
+    if dl_on {
+        ui.s.animating = true;
+    }
     let lib_status = if dl_on && dl_ext {
-        crate::i18n::tr("Extraindo… pode levar alguns minutos.").into_owned()
+        match ext_pct {
+            Some(p) => crate::i18n::tr("Extraindo biblioteca: {}%").replace("{}", &p.to_string()),
+            None => crate::i18n::tr("Extraindo biblioteca…").into_owned(),
+        }
     } else if dl_on {
         crate::i18n::tr("Baixando de github.com/libretro/slang-shaders: {} MB").replace("{}", &(dl_got >> 20).to_string())
     } else if dl_err {
@@ -1375,15 +1680,17 @@ fn lib_keys_tab(
         ui.c.round_line(c_lib, 12.0, OK.alpha(0.36), 1.0);
     }
     let lx = c_lib.x + 16.0;
-    let (lb_lbl, lb_col) = if dl_on {
-        ("Baixando…", ACCENT)
+    let (lb_lbl, lb_col) = if dl_on && dl_ext {
+        (ext_pct.map_or_else(|| crate::i18n::tr("Extraindo…").into_owned(), |p| format!("{p}%")), ACCENT)
+    } else if dl_on {
+        (crate::i18n::tr("Baixando…").into_owned(), ACCENT)
     } else if have_lib {
-        ("Instalada", OK)
+        (crate::i18n::tr("Instalada").into_owned(), OK)
     } else {
-        ("Não baixada", WARN)
+        (crate::i18n::tr("Não baixada").into_owned(), WARN)
     };
-    let lbw = (crate::ui::gfx::measure(lb_lbl, 11.5, Weight::Semibold, None).0 + 18.0).max(28.0);
-    ui.badge(c_lib.right() - 16.0 - lbw, c_lib.y + 13.0, 22.0, lb_lbl, lb_col);
+    let lbw = (crate::ui::gfx::measure_raw(&lb_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+    ui.badge_raw(c_lib.right() - 16.0 - lbw, c_lib.y + 13.0, 22.0, &lb_lbl, lb_col);
     ui.title(rect(lx, c_lib.y + 12.0, (lib_iw - lbw - 8.0).max(100.0), 22.0), "Biblioteca de shaders");
     ui.c.text_fit(rect(lx, c_lib.y + 34.0, lib_iw, 18.0), "Repositório oficial libretro/slang-shaders", 12.0, MUTED, Align::Left, Weight::Regular);
     let mut y = c_lib.y + 56.0;
@@ -1391,7 +1698,7 @@ fn lib_keys_tab(
     y += lib_st_h + 10.0;
     if dl_on {
         let f = if dl_ext {
-            1.0
+            ext_pct.map_or(0.0, |p| p as f32 / 100.0)
         } else if dl_total > 0 {
             dl_got as f32 / dl_total as f32
         } else {
@@ -1421,8 +1728,8 @@ fn lib_keys_tab(
         if s.profiles.is_empty() {
             app.toast.info("Adicione um jogo primeiro para carregar um preset.");
         } else {
-            s.browse = Some(Browse { replace: true, dir: 0, file: None, q: String::new() });
-            s.lib = None;
+            s.sync_ext();
+            s.browse = Some(Browse::new(true));
         }
     }
     y = br_y + 44.0;
@@ -1469,6 +1776,7 @@ fn lib_keys_tab(
     ui.c.text_wrap_raw(rect(lx, iy, lib_iw, inj_dh + 4.0), &inj_desc, 12.5, if inj_err { WARN } else { TEXT2 }, Weight::Regular);
     iy += inj_dh + 10.0;
     if inj_on {
+        ui.s.animating = true;
         let f = if inj_total > 0 { inj_got as f32 / inj_total as f32 } else { 0.4 };
         ui.progress_bar(rect(lx, iy, lib_iw, 6.0), f, ACCENT);
         iy += 16.0;
@@ -1551,21 +1859,91 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
 
     let bw = ((iw - 16.0) / 3.0).floor();
     if ui.button("shd-test", rect(ix, y, bw, 32.0), "Testar com imagem ▾", false) {
-        ui.menu("shd-test-m", &[("Cena 2D (320×240)", true), ("Barras de cor e grade", true), ("Abrir imagem ou captura…", true)]);
+        ui.menu(
+            "shd-test-m",
+            &[
+                ("Cena 2D (320×240)", true),
+                ("Comparar A/B (Cena 2D)", true),
+                ("Barras de cor e grade", true),
+                ("Abrir imagem ou captura…", true),
+            ],
+        );
     }
     match ui.menu_pick("shd-test-m") {
-        Some(0) => preview(s, "scene"),
-        Some(1) => preview(s, "bars"),
+        Some(0) => preview_ex(s, "scene", false),
+        Some(1) => preview_ex(s, "scene", true),
+        Some(2) => preview_ex(s, "bars", false),
         Some(_) => pick(app, PICK_IMAGE),
         None => {}
     }
     for (i, (key, label, replace)) in [("shd-add", "+ Passe", false), ("shd-load", "Carregar preset", true)].into_iter().enumerate() {
         if ui.button(key, rect(ix + (bw + 8.0) * (i + 1) as f32, y, bw, 32.0), label, false) {
-            s.browse = Some(Browse { replace, dir: 0, file: None, q: String::new() });
-            s.lib = None;
+            s.sync_ext();
+            s.browse = Some(Browse::new(replace));
         }
     }
     y += 42.0;
+
+    // 4 pacotes curados de início rápido quando a biblioteca RetroArch está instalada.
+    let lib_dir = sp::lib_dir();
+    let pgen = pack_gen();
+    let quick_hits = if lib_dir.join("crt").is_dir() {
+        let resolved = match &s.quick_resolved {
+            Some((g, arr)) if *g == pgen => arr.clone(),
+            _ => {
+                let arr: [Option<String>; 4] = std::array::from_fn(|qi| {
+                    QUICK_PACKS[qi]
+                        .candidates
+                        .iter()
+                        .find(|rel| lib_dir.join(rel).is_file())
+                        .map(|rel| (*rel).to_string())
+                });
+                s.quick_resolved = Some((pgen, arr.clone()));
+                arr
+            }
+        };
+        Some(resolved)
+    } else {
+        None
+    };
+    if let Some(resolved) = quick_hits {
+        if resolved.iter().any(|x| x.is_some()) {
+            let cur_rel = preset_of(&p);
+            ui.c.text_fit(rect(ix, y, iw, 16.0), "Início rápido (1 clique)", 11.5, MUTED, Align::Left, Weight::Regular);
+            y += 20.0;
+            let mut qx = ix;
+            let chip_h = 26.0;
+            let mut apply_quick: Option<(&'static str, String)> = None;
+            for (qi, qp) in QUICK_PACKS.iter().enumerate() {
+                let Some(rel) = resolved[qi].as_deref() else { continue };
+                let lbl = crate::i18n::tr(qp.label);
+                let cw = Ui::pill_chip_raw_w(&lbl);
+                if qx + cw > ix + iw && qx > ix {
+                    qx = ix;
+                    y += chip_h + 6.0;
+                }
+                let active = !cur_rel.is_empty() && cur_rel.eq_ignore_ascii_case(rel);
+                if ui.pill_chip_raw(&format!("shd-qp-{}", qp.id), rect(qx, y, cw, chip_h), &lbl, active, ACCENT) {
+                    apply_quick = Some((qp.label, rel.to_string()));
+                }
+                qx += cw + 6.0;
+            }
+            y += chip_h + 10.0;
+            if let Some((lbl, rel)) = apply_quick {
+                if let Some(c) = s.cur() {
+                    c.passes.clear();
+                    c.params.clear();
+                    sp::add_pass(c, lib_dir.join(&rel));
+                }
+                s.pass = 0;
+                s.record_recent(&rel);
+                s.changed();
+                s.flush();
+                ui.s.needs_redraw = true;
+                app.toast.info(&crate::i18n::tr("Preset aplicado: {}").replace("{}", &crate::i18n::tr(lbl)));
+            }
+        }
+    }
 
     if p.passes.is_empty() {
         let emp = rect(ix, y, iw, 44.0);
@@ -1812,9 +2190,42 @@ fn left_card(ui: &mut Ui, app: &mut App, s: &mut St, r: Rect) {
         warn_banner(ui, &mut y, "Monitor em HDR: a imagem é convertida para SDR antes do filtro (brilho acima do branco é cortado).", None);
     }
 
+    if s.clone_from.is_some() {
+        let ctext = "Escolha o jogo de destino para clonar este perfil.";
+        let cancel_w = 104.0;
+        let bh = Ui::banner_h((iw - cancel_w - 14.0).max(120.0), "", ctext);
+        let br = rect(ix, y, iw, bh);
+        ui.banner(br, "", "", ACCENT);
+        ui.c.text_wrap(rect(br.x + 14.0, br.y + 9.0, (br.w - cancel_w - 32.0).max(90.0), (br.h - 14.0).max(16.0)), ctext, 12.0, TEXT2, Weight::Regular);
+        if ui.button("shd-clone-cancel", rect(br.right() - 10.0 - cancel_w, br.y + (br.h - 30.0) / 2.0, cancel_w, 30.0), "Cancelar", false) {
+            s.clone_from = None;
+        }
+        y += bh + 8.0;
+    }
+
     y += 4.0;
     ui.c.line(ix, y, ix + iw, y, LINE, 1.0);
     y += 12.0;
+
+    let clone_w = (crate::ui::gfx::measure("Clonar para outro jogo…", 13.0, Weight::Regular, None).0 + 26.0).clamp(176.0, iw);
+    if ui.button("shd-clone", rect(ix, y, clone_w, 32.0), "Clonar para outro jogo…", false) {
+        ui.menu("clone-shader-menu", &[("Da lista de programas", true), ("Escolher arquivo .exe", true)]);
+    }
+    ui.tip(rect(ix, y, clone_w, 32.0), "Copia passes e parâmetros atuais para outro jogo em 1 clique");
+    match ui.menu_pick("clone-shader-menu") {
+        Some(0) => {
+            s.flush();
+            s.clone_from = s.profiles.get(s.sel).map(|(path, _)| path.clone());
+            app.open_picker(Target::ShaderGame);
+        }
+        Some(_) => {
+            s.flush();
+            s.clone_from = s.profiles.get(s.sel).map(|(path, _)| path.clone());
+            app.pick_exe_for(Target::ShaderGame);
+        }
+        None => {}
+    }
+    y += 40.0;
 
     let fbw = ((iw - 16.0) / 3.0).floor().min(150.0);
     if let Some(mut text) = s.naming.take() {
@@ -1994,37 +2405,51 @@ pub fn param_list(ui: &mut Ui, id: &str, list: Rect, rows: &[&Param], cur: &Prof
     set
 }
 
-/// Navegador da biblioteca: pastas à esquerda, presets à direita, busca em tudo.
+/// Navegador da biblioteca: pastas à esquerda, presets à direita, busca com cache sem cópias por quadro,
+/// botão ★ de favoritos e pílulas Todos / Favoritos / Recentes.
 fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
     let lib = sp::lib_dir();
-    let mut all = s.lib.get_or_insert_with(|| scan(&lib)).clone();
-    all.extend(mine());
+    let pgen = pack_gen();
+    let need_catalog = s.browse.as_ref().is_some_and(|b| b.cached_pack_gen != pgen);
+    if need_catalog {
+        let lib_list = s.lib.get_or_insert_with(|| scan(&lib));
+        let user_list = mine();
+        if let Some(b) = s.browse.as_mut() {
+            b.rebuild_catalog(lib_list, user_list, pgen);
+        }
+    }
+    let ext = &mut s.ext;
+    let ext_mtime = &mut s.ext_mtime;
+    let favs_gen_ref = &mut s.favs_gen;
     let Some(b) = s.browse.as_mut() else { return };
-    let r = ui.sheet(760.0, 540.0);
+
+    let r = ui.sheet(760.0, 560.0);
     let ix = r.x + 20.0;
     let iw = r.w - 40.0;
     let title = if b.replace { "Carregar preset (substitui os passes)" } else { "Adicionar passe" };
     ui.c.text_fit(rect(ix, r.y + 16.0, iw - 42.0, 26.0), title, 16.5, TEXT, Align::Left, Weight::Semibold);
     let mut close = ui.button("shd-bx", rect(r.right() - 20.0 - 30.0, r.y + 14.0, 30.0, 30.0), "✕", false);
-    let hint = crate::i18n::tr("Buscar em {} presets (ex.: lottes, ntsc, vhs)").replace("{}", &all.len().to_string());
+    let hint = crate::i18n::tr("Buscar em {} presets (ex.: lottes, ntsc, vhs)").replace("{}", &b.entries.len().to_string());
     ui.search("shd-bq", rect(ix, r.y + 52.0, iw, 34.0), &mut b.q, &hint);
-    let mut dirs: Vec<(String, usize)> = Vec::new();
-    for f in &all {
-        let d = top_dir(f);
-        match dirs.last_mut() {
-            Some(l) if l.0 == d => l.1 += 1,
-            _ => dirs.push((d.to_string(), 1)),
+
+    // Pílulas de filtro: Todos / ★ Favoritos / Recentes.
+    let pill_y = r.y + 94.0;
+    let pill_h = 26.0;
+    let pills: [(BrowseFilter, String, Color); 3] = [
+        (BrowseFilter::All, format!("{} ({})", crate::i18n::tr("Todos"), b.entries.len()), ACCENT),
+        (BrowseFilter::Favorites, format!("★ {} ({})", crate::i18n::tr("Favoritos"), ext.favorites.len()), WARN),
+        (BrowseFilter::Recents, format!("{} ({})", crate::i18n::tr("Recentes"), ext.recents.len()), VIOLET),
+    ];
+    let mut px = ix;
+    for (mode, lbl, col) in &pills {
+        let pw = Ui::pill_chip_raw_w(lbl);
+        if ui.pill_chip_raw(&format!("shd-bflt-{}", *mode as u8), rect(px, pill_y, pw, pill_h), lbl, b.filter == *mode, *col) {
+            b.filter = *mode;
         }
+        px += pw + 6.0;
     }
-    dirs.sort_by_key(|d| d.0.to_lowercase());
-    dirs.dedup_by(|a, b| {
-        let same = a.0 == b.0;
-        if same {
-            b.1 += a.1;
-        }
-        same
-    });
-    let body = rect(ix, r.y + 96.0, iw, r.h - 96.0 - 66.0);
+
+    let body = rect(ix, r.y + 128.0, iw, r.h - 128.0 - 66.0);
     let dw = 200.0;
     let dl_box = rect(body.x, body.y, dw, body.h);
     ui.c.round(dl_box, 9.0, BG);
@@ -2035,10 +2460,10 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
 
     let dl = rect(dl_box.x + 6.0, dl_box.y + 6.0, dl_box.w - 12.0 - crate::ui::BAR_W, dl_box.h - 12.0);
     let searching = !b.q.trim().is_empty();
-    ui.begin_scroll("shd-bdirs", dl, (dirs.len() as f32 * 30.0).max(1.0));
-    for (i, (d, n)) in dirs.iter().enumerate() {
+    ui.begin_scroll("shd-bdirs", dl, (b.dirs.len() as f32 * 30.0).max(1.0));
+    for (i, (d, n)) in b.dirs.iter().enumerate() {
         let row = rect(dl.x, dl.y + i as f32 * 30.0, dl.w, 28.0);
-        let on = i == b.dir && !searching;
+        let on = b.filter == BrowseFilter::All && i == b.dir && !searching;
         if on {
             ui.card_on(row);
         } else if ui.is_hover(row) {
@@ -2052,47 +2477,80 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
         ui.c.text_fit(rect(row.x + 10.0, row.y, row.w - 48.0, 28.0), label, 13.0, if on { TEXT } else { TEXT2 }, Align::Left, if on { Weight::Semibold } else { Weight::Regular });
         ui.c.text_raw(rect(row.right() - 42.0, row.y, 34.0, 28.0), &n.to_string(), 11.5, MUTED, Align::Right, Weight::Regular);
         if ui.hit(&format!("shd-bd{i}"), row) {
+            b.filter = BrowseFilter::All;
             b.dir = i;
             b.q.clear();
         }
     }
     ui.end_scroll();
 
-    let q = b.q.to_lowercase();
-    let cur = dirs.get(b.dir).map(|d| d.0.clone()).unwrap_or_default();
-    let files: Vec<&String> = all.iter().filter(|f| if searching { f.to_lowercase().contains(q.trim()) } else { top_dir(f) == cur }).collect();
+    b.ensure_filtered(pgen, *favs_gen_ref, ext);
     let fl = rect(fl_box.x + 6.0, fl_box.y + 6.0, fl_box.w - 12.0 - crate::ui::BAR_W, fl_box.h - 12.0);
-    if all.is_empty() {
+    if b.entries.is_empty() {
         ui.c.text_wrap(rect(fl.x + 8.0, fl.y + 8.0, fl.w - 16.0, 40.0), "A biblioteca está vazia. Baixe na aba Biblioteca & Atalhos ou importe um preset.", 13.0, MUTED, Weight::Regular);
-    } else if files.is_empty() {
-        ui.c.text(rect(fl.x + 8.0, fl.y + 8.0, fl.w - 16.0, 24.0), "Nenhum preset encontrado.", 13.0, MUTED, Align::Left, Weight::Regular);
+    } else if b.filtered.is_empty() {
+        let msg = match b.filter {
+            BrowseFilter::Favorites => "Nenhum favorito salvo. Clique na ★ de um preset para favoritar.",
+            BrowseFilter::Recents => "Nenhum preset usado recentemente ainda.",
+            BrowseFilter::All => "Nenhum preset encontrado.",
+        };
+        ui.c.text_wrap(rect(fl.x + 8.0, fl.y + 8.0, fl.w - 16.0, 36.0), msg, 13.0, MUTED, Weight::Regular);
     }
-    ui.begin_rows("shd-bfiles", fl, (files.len() as f32 * 30.0).max(1.0));
+    ui.begin_rows("shd-bfiles", fl, (b.filtered.len() as f32 * 30.0).max(1.0));
     let first = (ui.scroll_y() / 30.0) as usize;
-    let last = first + (fl.h / 30.0) as usize + 2;
+    let last = (first + (fl.h / 30.0) as usize + 2).min(b.filtered.len());
     let mut add = None;
-    for (i, f) in files.iter().enumerate().take(last).skip(first) {
-        let row = rect(fl.x, fl.y + i as f32 * 30.0, fl.w, 28.0);
-        let on = b.file.as_deref() == Some(f.as_str());
+    let mut toggle_fav: Option<String> = None;
+    let show_full = !b.q.trim().is_empty() || b.filter != BrowseFilter::All;
+    for (vis_i, &entry_idx) in b.filtered.iter().enumerate().take(last).skip(first) {
+        let entry = &b.entries[entry_idx];
+        let row = rect(fl.x, fl.y + vis_i as f32 * 30.0, fl.w, 28.0);
+        let on = b.file.as_deref() == Some(entry.rel.as_str());
         if on {
             ui.card_on(row);
         } else if ui.is_hover(row) {
             ui.c.round(row, 6.0, CARD);
         }
-        let ext = if f.to_lowercase().ends_with(".slangp") { ".slangp" } else { ".slang" };
-        let ebw = (crate::ui::gfx::measure_raw(ext, 10.5, Weight::Semibold) + 14.0).max(46.0);
-        ui.badge_raw(row.right() - 6.0 - ebw, row.y + 4.0, 20.0, ext, if ext == ".slangp" { ACCENT } else { MUTED });
-        let shown = if searching { f.as_str() } else { f.split_once('\\').map_or(f.as_str(), |x| x.1) };
-        ui.c.text_fit_raw(rect(row.x + 10.0, row.y, (row.w - ebw - 24.0).max(60.0), 28.0), shown, 13.0, if on { TEXT } else { TEXT2 }, Align::Left, Weight::Regular);
+        let ext_lbl = if entry.is_slangp { ".slangp" } else { ".slang" };
+        let ebw = (crate::ui::gfx::measure_raw(ext_lbl, 11.5, Weight::Semibold) + 18.0).max(28.0);
+        let star_w = 28.0;
+        let star_r = rect(row.right() - 6.0 - star_w, row.y + 2.0, star_w, 24.0);
+        let badge_x = star_r.x - 6.0 - ebw;
+        ui.badge_raw(badge_x, row.y + 4.0, 20.0, ext_lbl, if entry.is_slangp { ACCENT } else { MUTED });
+
+        let is_fav = ext.is_favorite(&entry.rel);
+        if ui.button_tone(&format!("shd-bfav{vis_i}"), star_r, if is_fav { "★" } else { "☆" }, if is_fav { WARN } else { MUTED }, true) {
+            toggle_fav = Some(entry.rel.clone());
+        }
+        ui.tip(star_r, if is_fav { "Remover dos favoritos" } else { "Adicionar aos favoritos" });
+
+        let shown = if show_full { entry.rel.as_str() } else { entry.short.as_str() };
+        ui.c.text_fit_raw(rect(row.x + 10.0, row.y, (badge_x - row.x - 14.0).max(60.0), 28.0), shown, 13.0, if on { TEXT } else { TEXT2 }, Align::Left, Weight::Regular);
         // Segundo clique no escolhido adiciona, como um clique duplo.
-        if ui.hit(&format!("shd-bf{i}"), row) {
+        let hit_r = rect(row.x, row.y, (star_r.x - row.x - 4.0).max(40.0), row.h);
+        if ui.hit(&format!("shd-bf{vis_i}"), hit_r) {
             if on {
-                add = Some((*f).clone());
+                add = Some(entry.rel.clone());
             }
-            b.file = Some((*f).clone());
+            b.file = Some(entry.rel.clone());
         }
     }
     ui.end_scroll();
+
+    if let Some(rel) = toggle_fav {
+        let ep = sp::ext_config_path();
+        let cur_m = mtime(&ep);
+        if cur_m != *ext_mtime {
+            *ext = ShadersExtConfig::load_from(&ep);
+            *ext_mtime = cur_m;
+        }
+        ext.toggle_favorite(&rel);
+        *favs_gen_ref = favs_gen_ref.wrapping_add(1);
+        if ext.save_to(&ep).is_ok() {
+            *ext_mtime = mtime(&ep);
+        }
+        ui.s.needs_redraw = true;
+    }
 
     let fy = r.bottom() - 50.0;
     ui.c.line(ix, fy - 10.0, ix + iw, fy - 10.0, LINE, 1.0);
@@ -2123,6 +2581,7 @@ fn browse_sheet(ui: &mut Ui, app: &mut App, s: &mut St) {
             let n = c.passes.len();
             s.pass = n - 1;
             s.tab = 1;
+            s.record_recent(&f);
             s.changed();
             s.flush();
         }
@@ -2217,6 +2676,46 @@ mod tests {
         assert!(profile_matches(&cv, true, 4, "castle"));
         assert!(profile_matches(&sh, false, 3, "shadow"));
         assert!(!profile_matches(&sh, false, 1, ""));
+    }
+
+    #[test]
+    fn browse_cache_filters_accents_favorites_and_recents() {
+        assert_eq!(fold_search("Clássico Nítido Çãõ"), "classico nitido cao");
+        let lib = vec![
+            "crt\\crt-lottes.slangp".to_string(),
+            "crt\\crt-clássico.slangp".to_string(),
+            "vhs\\vhs.slangp".to_string(),
+        ];
+        let mine = vec!["..\\meu-preset.slangp".to_string()];
+        let mut ext = ShadersExtConfig::default();
+        ext.toggle_favorite("vhs\\vhs.slangp");
+        ext.record_recent("crt\\crt-lottes.slangp");
+        ext.record_recent("..\\meu-preset.slangp");
+
+        let mut b = Browse::new(true);
+        b.rebuild_catalog(&lib, mine, 1);
+        assert_eq!(b.entries.len(), 4);
+        assert_eq!(b.dirs.len(), 3);
+
+        // Busca insensível a acentos.
+        b.q = "classico".into();
+        b.ensure_filtered(1, 1, &ext);
+        assert_eq!(b.filtered.len(), 1);
+        assert_eq!(b.entries[b.filtered[0]].rel, "crt\\crt-clássico.slangp");
+
+        // Filtro Favoritos.
+        b.q.clear();
+        b.filter = BrowseFilter::Favorites;
+        b.ensure_filtered(1, 1, &ext);
+        assert_eq!(b.filtered.len(), 1);
+        assert_eq!(b.entries[b.filtered[0]].rel, "vhs\\vhs.slangp");
+
+        // Filtro Recentes preserva ordem mais recente primeiro.
+        b.filter = BrowseFilter::Recents;
+        b.ensure_filtered(1, 1, &ext);
+        assert_eq!(b.filtered.len(), 2);
+        assert_eq!(b.entries[b.filtered[0]].rel, "..\\meu-preset.slangp");
+        assert_eq!(b.entries[b.filtered[1]].rel, "crt\\crt-lottes.slangp");
     }
 
     /// Download de verdade (uns 50 MB): `PRISMA_SHD_LIB=<pasta> cargo test baixa -- --ignored`.

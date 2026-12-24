@@ -6,13 +6,46 @@
 //! - DualShock 4: relatório 0x17 com quatro quadros SBC (32 kHz, estéreo conjunto, 16 blocos,
 //!   8 sub-bandas, SNR, bitpool 48, 109 bytes cada), um a cada 16 ms; o volume vai no 0x11.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nanoaudio_core::codec::Encoder;
 use nanoaudio_sbc::{SbcAllocation, SbcChannelMode, SbcEncoder, SbcParameters};
 use opus_head_sys as opus;
 
-use super::pads::{crc32, write_report, Family};
+use super::pads::{crc32, Family, HidWriter};
+
+/// Cache de disponibilidade de rádio Bluetooth local (5 s) para consultas sem bloquear a pintura.
+const RADIO_TTL: Duration = Duration::from_secs(5);
+static RADIO_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+/// Indica se há ao menos um rádio Bluetooth local ativo, com cache de 5 s.
+pub fn radio_available() -> bool {
+    {
+        let c = RADIO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((t, v)) = *c {
+            if t.elapsed() < RADIO_TTL {
+                return v;
+            }
+        }
+    }
+    let v = probe_radio();
+    *RADIO_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), v));
+    v
+}
+
+fn probe_radio() -> bool {
+    use windows::Win32::Devices::Bluetooth::{BluetoothFindFirstRadio, BluetoothFindRadioClose, BLUETOOTH_FIND_RADIO_PARAMS};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    unsafe {
+        let params = BLUETOOTH_FIND_RADIO_PARAMS { dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 };
+        let mut radio = HANDLE::default();
+        let Ok(find) = BluetoothFindFirstRadio(&params, &mut radio) else { return false };
+        let _ = CloseHandle(radio);
+        let _ = BluetoothFindRadioClose(find);
+        true
+    }
+}
 
 /// Volume do alto-falante que o aviso pede: perto do que o driver do Linux usa (0x64 de 0xFF) no
 /// DualSense, e a mesma proporção na faixa de 0 a 127 do DualShock 4.
@@ -92,7 +125,7 @@ fn opus_frames(mono: &[f32]) -> Option<Vec<[u8; 200]>> {
         }
         opus::opus_encoder_ctl(enc, opus::OPUS_SET_BITRATE_REQUEST as i32, 160_000i32);
         opus::opus_encoder_ctl(enc, opus::OPUS_SET_VBR_REQUEST as i32, 0i32);
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(mono.len().div_ceil(480));
         let mut pcm_in = [0i16; 960];
         for chunk in mono.chunks(480) {
             pcm_in.fill(0);
@@ -114,15 +147,19 @@ fn opus_frames(mono: &[f32]) -> Option<Vec<[u8; 200]>> {
 }
 
 fn dualsense(path: &str, mono: &[f32]) -> bool {
-    let Some(mut frames) = opus_frames(mono) else { return false };
+    if mono.is_empty() {
+        return true;
+    }
     // Três relatórios calados antes, como o dsz: o controle liga o alto-falante sem cortar o começo.
-    let silence = opus_frames(&[0.0; 480 * 6]).unwrap_or_default();
-    frames.splice(0..0, silence);
+    let mut frames = opus_frames(&[0.0; 480 * 6]).unwrap_or_default();
+    let Some(body) = opus_frames(mono) else { return false };
+    frames.extend(body);
     if frames.len() % 2 == 1 {
         frames.push(frames[frames.len() - 1]);
     }
+    let mut writer = HidWriter::new(path);
     unsafe {
-        if !write_report(path, &ds_volume_report(0, DS_VOLUME), 0) {
+        if !writer.write(&ds_volume_report(0, DS_VOLUME), 0) {
             return false;
         }
     }
@@ -130,7 +167,7 @@ fn dualsense(path: &str, mono: &[f32]) -> bool {
     let mut next = Instant::now();
     for (i, pair) in frames.chunks_exact(2).enumerate() {
         let r = ds_audio_report(i as u8, (2 * i) as u8, [&pair[0], &pair[1]]);
-        if !unsafe { write_report(path, &r, 0) } {
+        if !unsafe { writer.write(&r, 0) } {
             return false;
         }
         pace(&mut next, period);
@@ -171,7 +208,7 @@ fn ds4_audio_report(count: u16, frames: &[u8; 436]) -> [u8; 462] {
 fn sbc_frames(mono: &[f32]) -> Option<Vec<[u8; 436]>> {
     let p = SbcParameters { sample_rate: 32_000, channel_mode: SbcChannelMode::JointStereo, allocation: SbcAllocation::Snr, blocks: 16, subbands: 8, bitpool: 48 };
     let mut enc = SbcEncoder::new(p).ok()?;
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(mono.len().div_ceil(512));
     // Quatro quadros de 128 amostras por canal.
     for chunk in mono.chunks(512) {
         let mut st = [0i16; 1024];
@@ -196,16 +233,20 @@ fn sbc_frames(mono: &[f32]) -> Option<Vec<[u8; 436]>> {
 }
 
 fn ds4(path: &str, mono: &[f32]) -> bool {
+    if mono.is_empty() {
+        return true;
+    }
     let Some(frames) = sbc_frames(mono) else { return false };
+    let mut writer = HidWriter::new(path);
     unsafe {
-        if !write_report(path, &ds4_volume_report(DS4_VOLUME), 0) {
+        if !writer.write(&ds4_volume_report(DS4_VOLUME), 0) {
             return false;
         }
     }
     let period = Duration::from_millis(16);
     let mut next = Instant::now();
     for (i, f) in frames.iter().enumerate() {
-        if !unsafe { write_report(path, &ds4_audio_report((i * 4) as u16, f), 0) } {
+        if !unsafe { writer.write(&ds4_audio_report((i * 4) as u16, f), 0) } {
             return false;
         }
         pace(&mut next, period);

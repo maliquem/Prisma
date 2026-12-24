@@ -209,9 +209,9 @@ impl Aac {
         out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000)?;
         mft.SetOutputType(0, &out, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-        let in_reusable = mft
-            .GetInputStreamInfo(0)
-            .is_ok_and(|info| (info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32) != 0);
+        let mut in_info = MFT_INPUT_STREAM_INFO::default();
+        let in_reusable = mft.GetInputStreamInfo(0, &mut in_info).is_ok()
+            && (in_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32) != 0;
         let out_cap = mft.GetOutputStreamInfo(0).map_or(4096, |info| info.cbSize.max(4096));
         let in_slot = SampleSlot::new((FRAME * 2 * 2) as u32)?;
         let out_slot = SampleSlot::new(out_cap)?;

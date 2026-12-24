@@ -3,7 +3,7 @@
 //! relatórios de `pads`, troca o perfil pelo programa em foco e manda as teclas com `SendInput`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -476,6 +476,8 @@ pub struct Profile {
     pub gyro_opt: GyroOpt,
     /// Curva dos sticks como mouse: o expoente (1 reta, 2 suave, 3 forte).
     pub curve: [f32; 2],
+    /// Anti-zona morta opcional por stick (0.0..=0.25): remapeia deflexão não nula para `[anti..1.0]`.
+    pub anti_deadzone: [f32; 2],
     /// Hair trigger em cada gatilho: aperta e solta com um movimento curto, em qualquer ponto.
     pub hair: [bool; 2],
     /// Barra de luz do DualSense e do DualShock 4; `None` não mexe na luz.
@@ -593,7 +595,7 @@ impl Profile {
     pub(crate) fn empty(name: &str) -> Self {
         let stick = Zone { start: 0.15, end: 0.95 };
         let trig = Zone { start: 0.05, end: 0.95 };
-        Profile { name: name.into(), games: vec![], main: false, zones: [stick, stick, trig, trig], layers: vec![Layer { name: "Base".into(), parent: None, ls: None, rs: None, binds: vec![], keys: vec![], gyro: None, touch: None }], strings: vec![], turbo: vec![], turbo_key: TURBO_KEY, macros: vec![], texts: vec![], gyro_opt: GyroOpt::default(), curve: [2.0; 2], hair: [false; 2], light: None, light_bt: false, trig: [Trig::Pass; 2], buzz: 0, haptic: Haptic::default(), made_for: pads::Family::Xbox }
+        Profile { name: name.into(), games: vec![], main: false, zones: [stick, stick, trig, trig], layers: vec![Layer { name: "Base".into(), parent: None, ls: None, rs: None, binds: vec![], keys: vec![], gyro: None, touch: None }], strings: vec![], turbo: vec![], turbo_key: TURBO_KEY, macros: vec![], texts: vec![], gyro_opt: GyroOpt::default(), curve: [2.0; 2], anti_deadzone: [0.0; 2], hair: [false; 2], light: None, light_bt: false, trig: [Trig::Pass; 2], buzz: 0, haptic: Haptic::default(), made_for: pads::Family::Xbox }
     }
 
     /// Base: nada mapeado, o jogo lê o controle como ele é.
@@ -767,6 +769,11 @@ impl Profile {
                 let _ = writeln!(s, "curve {n} {c}");
             }
         }
+        for (a, n) in self.anti_deadzone.iter().zip(["ls", "rs"]) {
+            if *a > 0.0 {
+                let _ = writeln!(s, "antidz {n} {}", a.clamp(0.0, 0.25));
+            }
+        }
         for (h, n) in self.hair.iter().zip(["lt", "rt"]) {
             if *h {
                 let _ = writeln!(s, "hair {n}");
@@ -911,6 +918,15 @@ impl Profile {
                 "curve" => {
                     let (k, v) = rest.split_once(' ')?;
                     p.curve[["ls", "rs"].iter().position(|n| *n == k)?] = num(v)?.clamp(1.0, 3.0);
+                }
+                "antidz" => {
+                    let (k, v) = rest.split_once(' ')?;
+                    let i = ["ls", "rs"].iter().position(|n| *n == k)?;
+                    let a = num(v)?;
+                    if a > 0.25 {
+                        return None;
+                    }
+                    p.anti_deadzone[i] = a;
                 }
                 "hair" => p.hair[["lt", "rt"].iter().position(|n| *n == rest)?] = true,
                 "trig" => {
@@ -1113,6 +1129,60 @@ impl Profile {
         (ok && n > 0 && !p.name.is_empty()).then_some(p)
     }
 
+    /// Serializa vários perfis num pacote de texto único (área de transferência / backup).
+    pub fn bundle_to_text(profiles: &[Profile]) -> String {
+        let mut s = String::from(BUNDLE_HEADER);
+        s.push('\n');
+        for p in profiles {
+            s.push_str(BUNDLE_SEP);
+            s.push('\n');
+            s.push_str(&p.to_text());
+        }
+        s
+    }
+
+    /// Lê um pacote de vários perfis. Rejeita pacotes corrompidos, vazios ou acima dos limites.
+    pub fn parse_bundle(text: &str) -> Option<Vec<Self>> {
+        if text.len() > MAX_BUNDLE_BYTES {
+            return None;
+        }
+        let text = text.trim_start_matches('\u{feff}');
+        let mut lines = text.lines();
+        let header = lines.find(|l| !l.trim().is_empty())?.trim();
+        if header != BUNDLE_HEADER {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_block = false;
+        for line in lines {
+            if line.trim() == BUNDLE_SEP {
+                if in_block {
+                    if out.len() >= MAX_BUNDLE_PROFILES {
+                        return None;
+                    }
+                    out.push(Self::parse(&cur)?);
+                    cur.clear();
+                }
+                in_block = true;
+            } else if in_block {
+                cur.push_str(line);
+                cur.push('\n');
+            } else if !line.trim().is_empty() {
+                return None;
+            }
+        }
+        if in_block && !cur.trim().is_empty() {
+            if out.len() >= MAX_BUNDLE_PROFILES {
+                return None;
+            }
+            out.push(Self::parse(&cur)?);
+        } else if in_block {
+            return None;
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// Partes do controle que o perfil usa e que um controle da família `fam` não tem.
     pub fn lost_on(&self, fam: pads::Family) -> Vec<&'static str> {
         let sony = matches!(fam, pads::Family::DualSense | pads::Family::Ds4);
@@ -1265,17 +1335,50 @@ fn parse_out(s: &str, strings: &mut Vec<String>) -> Option<Out> {
     it.next().is_none().then_some(out)
 }
 
+const BUNDLE_HEADER: &str = "prisma-profile-bundle 1";
+const BUNDLE_SEP: &str = "--- prisma-profile ---";
+const MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BUNDLE_PROFILES: usize = 64;
+
 // ---------- Zonas mortas ----------
+
+/// Zona morta radial com anti-zona morta opcional: abaixo de `z.start` é zero, acima de `z.end` é
+/// 1.0, e quando `anti > 0` o curso `[0..1]` é remapeado suavemente para `[anti..1.0]`.
+pub fn radial_with_anti(x: f32, y: f32, z: Zone, anti: f32) -> (f32, f32) {
+    if !x.is_finite() || !y.is_finite() {
+        return (0.0, 0.0);
+    }
+    let m = (x * x + y * y).sqrt();
+    if m <= z.start || m == 0.0 {
+        return (0.0, 0.0);
+    }
+    let norm = ((m - z.start) / (z.end - z.start).max(0.01)).min(1.0);
+    let a = if anti.is_finite() { anti.clamp(0.0, 0.25) } else { 0.0 };
+    let out_m = if a > 0.0 { a + norm * (1.0 - a) } else { norm };
+    let s = out_m / m;
+    (x * s, y * s)
+}
 
 /// Zona morta radial com zona externa: abaixo de `start` é zero, acima de `end` é o máximo, e o
 /// meio é esticado para começar do zero sem salto.
 pub fn radial(x: f32, y: f32, z: Zone) -> (f32, f32) {
-    let m = (x * x + y * y).sqrt();
-    if m <= z.start {
-        return (0.0, 0.0);
+    radial_with_anti(x, y, z, 0.0)
+}
+
+/// Curva de resposta escalar `[0..1] -> [0..1]` combinando zona morta, anti-zona morta e expoente.
+pub fn stick_response(mag: f32, z: Zone, anti: f32, curve: f32) -> f32 {
+    if !mag.is_finite() {
+        return 0.0;
     }
-    let s = ((m - z.start) / (z.end - z.start).max(0.01)).min(1.0) / m;
-    (x * s, y * s)
+    let m = mag.clamp(0.0, 1.0);
+    if m <= z.start {
+        return 0.0;
+    }
+    let norm = ((m - z.start) / (z.end - z.start).max(0.01)).min(1.0);
+    let a = if anti.is_finite() { anti.clamp(0.0, 0.25) } else { 0.0 };
+    let remapped = if a > 0.0 { a + norm * (1.0 - a) } else { norm };
+    let c = if curve.is_finite() { curve.clamp(1.0, 3.0) } else { 1.0 };
+    remapped.powf(c)
 }
 
 /// Gatilho: início e fim do curso.
@@ -1317,6 +1420,8 @@ struct Btn {
 pub struct Engine {
     btn: [Btn; COUNT],
     prev: Buttons,
+    /// Bits de botões com temporizador ativo (hold pendente, turbo ou tap aguardando duplo).
+    active_timers: Buttons,
     holds: Vec<u8>,
     toggles: Vec<u8>,
     /// Quantos botões seguram cada saída: a tecla só solta quando o último soltar.
@@ -1354,6 +1459,7 @@ impl Default for Engine {
         Engine {
             btn: std::array::from_fn(|_| Btn::default()),
             prev: ALL,
+            active_timers: 0,
             holds: vec![],
             toggles: vec![],
             count: HashMap::new(),
@@ -1375,17 +1481,21 @@ impl Default for Engine {
     }
 }
 
-fn binds(p: &Profile, layer: u8, bit: Buttons, chord: bool) -> Vec<&Bind> {
+/// Primeira camada na cadeia de herança que define ligações para `(bit, chord)`, sem alocar.
+fn bind_layer(p: &Profile, layer: u8, bit: Buttons, chord: bool) -> Option<&[Bind]> {
     let mut l = Some(layer);
     while let Some(i) = l {
-        let Some(ly) = p.layers.get(i as usize) else { break };
-        let v: Vec<&Bind> = ly.binds.iter().filter(|b| b.button == bit && (b.with != 0) == chord).collect();
-        if !v.is_empty() {
-            return v;
+        let ly = p.layers.get(i as usize)?;
+        if ly.binds.iter().any(|b| b.button == bit && (b.with != 0) == chord) {
+            return Some(&ly.binds);
         }
         l = ly.parent;
     }
-    vec![]
+    None
+}
+
+fn layer_binds(ly: &[Bind], bit: Buttons, chord: bool) -> impl Iterator<Item = &Bind> {
+    ly.iter().filter(move |b| b.button == bit && (b.with != 0) == chord)
 }
 
 fn stick(p: &Profile, layer: u8, right: bool) -> Stick {
@@ -1437,10 +1547,6 @@ fn motion(p: &Profile, layer: u8, touch: bool) -> Motion {
         l = ly.parent;
     }
     Motion::Off
-}
-
-fn outs(v: &[&Bind], when: When) -> Vec<Out> {
-    v.iter().filter(|b| b.when == when).map(|b| b.out).collect()
 }
 
 impl Engine {
@@ -1527,8 +1633,8 @@ impl Engine {
                 *s = t;
             }
         }
-        let (lx, ly) = radial(l.0, l.1, p.zones[0]);
-        let (rx, ry) = radial(r.0, r.1, p.zones[1]);
+        let (lx, ly) = radial_with_anti(l.0, l.1, p.zones[0], p.anti_deadzone[0]);
+        let (rx, ry) = radial_with_anti(r.0, r.1, p.zones[1], p.anti_deadzone[1]);
         let (lt, rt) = (linear(inp.lt, p.zones[2]), linear(inp.rt, p.zones[3]));
         // Com folga: liga em 0,5 e só desliga abaixo de 0,4, para não piscar na borda.
         let on = |v: f32, bit: Buttons| if v > 0.5 || (v > 0.4 && prev & bit != 0) { bit } else { 0 };
@@ -1540,29 +1646,37 @@ impl Engine {
         }
         // Até o fim: liga em 0,95 e só desliga abaixo de 0,9.
         let full = |v: f32, bit: Buttons| if v > 0.95 || (v > 0.9 && prev & bit != 0) { bit } else { 0 };
-        let cur = (inp.buttons & pads::PHYSICAL) | gest | trig[0] | trig[1] | full(lt, LTF) | full(rt, RTF) | on(ly, LSU) | on(-ly, LSD) | on(-lx, LSL) | on(lx, LSR) | on(ry, RSU) | on(-ry, RSD) | on(-rx, RSL) | on(rx, RSR);
-        let changed = cur ^ prev;
+        let cur = ((inp.buttons & pads::PHYSICAL) | gest | trig[0] | trig[1] | full(lt, LTF) | full(rt, RTF) | on(ly, LSU) | on(-ly, LSD) | on(-lx, LSL) | on(lx, LSR) | on(ry, RSU) | on(-ry, RSD) | on(-rx, RSL) | on(rx, RSR)) & ALL;
+        let changed = (cur ^ prev) & ALL;
         // Soltar antes de apertar: uma troca de botões no mesmo relatório solta a tecla velha antes.
-        for i in 0..COUNT {
-            if changed & !cur & (1 << i) != 0 {
+        if changed != 0 {
+            let mut released = changed & !cur;
+            while released != 0 {
+                let i = released.trailing_zeros() as usize;
+                released &= released - 1;
                 self.release(p, i, now, &mut acts);
             }
-        }
-        for i in 0..COUNT {
-            if changed & cur & (1 << i) != 0 {
+            let mut pressed = changed & cur;
+            while pressed != 0 {
+                let i = pressed.trailing_zeros() as usize;
+                pressed &= pressed - 1;
                 self.press(p, i, cur, now, &mut acts);
             }
         }
-        for i in 0..COUNT {
-            let b = &self.btn[i];
-            if let Some(t) = b.down {
-                if !b.hold_fired && !b.used && now.saturating_duration_since(t) >= HOLD {
-                    // A camada de segurar já entrou no aperto (ver `press`).
-                    let o: Vec<Out> = outs(&binds(p, b.layer, 1 << i, false), When::Hold).into_iter().filter(|o| !matches!(o, Out::Layer(_))).collect();
+        let mut timers = self.active_timers & ALL;
+        while timers != 0 {
+            let i = timers.trailing_zeros() as usize;
+            timers &= timers - 1;
+            if let Some(t) = self.btn[i].down {
+                if !self.btn[i].hold_fired && !self.btn[i].used && now.saturating_duration_since(t) >= HOLD {
+                    let b_layer = self.btn[i].layer;
                     self.btn[i].hold_fired = true;
-                    for o in o {
-                        self.down(o, &mut acts);
-                        self.btn[i].outs.push(o);
+                    // A camada de segurar já entrou no aperto (ver `press`).
+                    if let Some(ly) = bind_layer(p, b_layer, 1 << i, false) {
+                        for b in layer_binds(ly, 1 << i, false).filter(|b| b.when == When::Hold && !matches!(b.out, Out::Layer(_))) {
+                            self.down(b.out, &mut acts);
+                            self.btn[i].outs.push(b.out);
+                        }
                     }
                 }
             }
@@ -1582,10 +1696,17 @@ impl Engine {
                     self.btn[i].turbo = Some((o, next, down, half));
                 }
             }
-            if let Some((_, o)) = self.btn[i].tap.as_ref().is_some_and(|t| now >= t.0).then(|| self.btn[i].tap.take()).flatten() {
-                for o in o {
-                    self.tap(o, &mut acts);
+            if self.btn[i].tap.as_ref().is_some_and(|t| now >= t.0) {
+                if let Some((_, o)) = self.btn[i].tap.take() {
+                    for o in o {
+                        self.tap(o, &mut acts);
+                    }
                 }
+            }
+            let b = &self.btn[i];
+            let needs_hold = b.down.is_some() && !b.hold_fired && !b.used;
+            if !needs_hold && b.turbo.is_none() && b.tap.is_none() {
+                self.active_timers &= !(1 << i);
             }
         }
         self.prev = cur;
@@ -1725,66 +1846,84 @@ impl Engine {
         let layer = self.layer();
         let pending = self.btn[i].tap.take();
         let released = self.btn[i].released;
-        self.btn[i] = Btn { down: Some(now), layer, ..Default::default() };
+        let mut outs_buf = std::mem::take(&mut self.btn[i].outs);
+        outs_buf.clear();
+        self.btn[i] = Btn { down: Some(now), layer, outs: outs_buf, ..Default::default() };
+        self.active_timers |= bit;
         let key = p.turbo_key;
         if key != 0 && bit & key == 0 && cur & key == key {
-            for j in 0..COUNT {
-                if key & (1 << j) != 0 {
-                    self.btn[j].used = true;
-                    self.btn[j].tap = None;
-                }
+            let mut k = key & ALL;
+            while k != 0 {
+                let j = k.trailing_zeros() as usize;
+                k &= k - 1;
+                self.btn[j].used = true;
+                self.btn[j].tap = None;
             }
             self.btn[i].used = true;
             acts.push(Act::Turbo(bit));
             return;
         }
-        let chord: Vec<Bind> = binds(p, layer, bit, true).into_iter().filter(|b| cur & b.with == b.with).cloned().collect();
-        if !chord.is_empty() {
-            for b in &chord {
-                for j in 0..COUNT {
-                    if b.with & (1 << j) != 0 {
-                        self.btn[j].used = true;
-                        // O toque guardado do outro botão também foi usado pela combinação.
-                        self.btn[j].tap = None;
-                    }
+        if let Some(ly) = bind_layer(p, layer, bit, true) {
+            let mut matched = false;
+            for b in layer_binds(ly, bit, true).filter(|b| cur & b.with == b.with) {
+                matched = true;
+                let mut w = b.with & ALL;
+                while w != 0 {
+                    let j = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    self.btn[j].used = true;
+                    // O toque guardado do outro botão também foi usado pela combinação.
+                    self.btn[j].tap = None;
                 }
                 self.down(b.out, acts);
                 self.btn[i].outs.push(b.out);
             }
-            self.btn[i].used = true;
-            return;
-        }
-        let all = binds(p, layer, bit, false);
-        let double = outs(&all, When::Double);
-        if !double.is_empty() && released.is_some_and(|r| now.saturating_duration_since(r) <= DOUBLE) {
-            self.btn[i].used = true;
-            for o in double {
-                self.down(o, acts);
-                self.btn[i].outs.push(o);
+            if matched {
+                self.btn[i].used = true;
+                return;
             }
-            return;
         }
-        if let Some((_, o)) = pending {
+        if let Some(ly) = bind_layer(p, layer, bit, false) {
+            if released.is_some_and(|r| now.saturating_duration_since(r) <= DOUBLE)
+                && layer_binds(ly, bit, false).any(|b| b.when == When::Double)
+            {
+                self.btn[i].used = true;
+                for b in layer_binds(ly, bit, false).filter(|b| b.when == When::Double) {
+                    self.down(b.out, acts);
+                    self.btn[i].outs.push(b.out);
+                }
+                return;
+            }
+            if let Some((_, o)) = pending {
+                for o in o {
+                    self.tap(o, acts);
+                }
+            }
+            // Camada em "segurar" entra já no aperto, para o stick e os botões apertados junto usarem a
+            // camada sem esperar 0,4 s; se o botão soltar antes disso, o toque dele sai como sempre.
+            for b in layer_binds(ly, bit, false).filter(|b| b.when == When::Press) {
+                self.down(b.out, acts);
+                self.btn[i].outs.push(b.out);
+            }
+            for b in layer_binds(ly, bit, false).filter(|b| b.when == When::Hold && matches!(b.out, Out::Layer(_))) {
+                self.down(b.out, acts);
+                self.btn[i].outs.push(b.out);
+            }
+            for b in layer_binds(ly, bit, false).filter(|b| b.when == When::Latch) {
+                let o = b.out;
+                if !matches!(o, Out::Key(..) | Out::Mouse(_)) {
+                    self.tap(o, acts);
+                } else if let Some(k) = self.latched.iter().position(|&x| x == o) {
+                    self.latched.remove(k);
+                    self.up(o, acts);
+                } else {
+                    self.latched.push(o);
+                    self.down(o, acts);
+                }
+            }
+        } else if let Some((_, o)) = pending {
             for o in o {
                 self.tap(o, acts);
-            }
-        }
-        // Camada em "segurar" entra já no aperto, para o stick e os botões apertados junto usarem a
-        // camada sem esperar 0,4 s; se o botão soltar antes disso, o toque dele sai como sempre.
-        let layers = outs(&all, When::Hold).into_iter().filter(|o| matches!(o, Out::Layer(_)));
-        for o in outs(&all, When::Press).into_iter().chain(layers) {
-            self.down(o, acts);
-            self.btn[i].outs.push(o);
-        }
-        for o in outs(&all, When::Latch) {
-            if !matches!(o, Out::Key(..) | Out::Mouse(_)) {
-                self.tap(o, acts);
-            } else if let Some(k) = self.latched.iter().position(|&x| x == o) {
-                self.latched.remove(k);
-                self.up(o, acts);
-            } else {
-                self.latched.push(o);
-                self.down(o, acts);
             }
         }
         // Turbo: só o que o botão aperta (teclas e cliques), depois da espera.
@@ -1799,34 +1938,42 @@ impl Engine {
     }
 
     fn release(&mut self, p: &Profile, i: usize, now: Instant, acts: &mut Vec<Act>) {
-        let b = std::mem::take(&mut self.btn[i]);
+        let mut b = std::mem::take(&mut self.btn[i]);
+        self.active_timers &= !(1 << i);
         // O turbo pode estar no meio do "solto": o que já está solto não solta de novo.
-        let loose = match &b.turbo {
-            Some((o, _, false, _)) => o.clone(),
-            _ => vec![],
+        let loose: &[Out] = match &b.turbo {
+            Some((o, _, false, _)) => o.as_slice(),
+            _ => &[],
         };
         for &o in &b.outs {
             if !loose.contains(&o) {
                 self.up(o, acts);
             }
         }
+        b.outs.clear();
+        self.btn[i].outs = b.outs;
         let Some(t) = b.down else { return };
         if b.used {
             return;
         }
-        let all = binds(p, b.layer, 1 << i, false);
-        if !b.hold_fired && now.saturating_duration_since(t) < HOLD {
-            let tap = outs(&all, When::Tap);
-            if !tap.is_empty() && all.iter().any(|x| x.when == When::Double) {
-                self.btn[i].tap = Some((now + DOUBLE, tap));
-            } else {
-                for o in tap {
-                    self.tap(o, acts);
+        let bit: Buttons = 1 << i;
+        if let Some(ly) = bind_layer(p, b.layer, bit, false) {
+            if !b.hold_fired && now.saturating_duration_since(t) < HOLD {
+                if layer_binds(ly, bit, false).any(|x| x.when == When::Double) {
+                    let tap: Vec<Out> = layer_binds(ly, bit, false).filter(|x| x.when == When::Tap).map(|x| x.out).collect();
+                    if !tap.is_empty() {
+                        self.btn[i].tap = Some((now + DOUBLE, tap));
+                        self.active_timers |= bit;
+                    }
+                } else {
+                    for x in layer_binds(ly, bit, false).filter(|x| x.when == When::Tap) {
+                        self.tap(x.out, acts);
+                    }
                 }
             }
-        }
-        for o in outs(&all, When::Release) {
-            self.tap(o, acts);
+            for x in layer_binds(ly, bit, false).filter(|x| x.when == When::Release) {
+                self.tap(x.out, acts);
+            }
         }
         self.btn[i].released = Some(now);
     }
@@ -1839,6 +1986,13 @@ static ON: AtomicBool = AtomicBool::new(false);
 static KBM: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
+/// Geração monotônica da lista de perfis em `RUN`, incrementada a cada alteração para cache de UI.
+static PROFILES_GEN: AtomicU64 = AtomicU64::new(1);
+static PROFILES_CACHE: Mutex<(u64, Option<Arc<[Profile]>>)> = Mutex::new((0, None));
+
+fn bump_profiles_gen() {
+    PROFILES_GEN.fetch_add(1, Ordering::AcqRel);
+}
 /// Última olhada no foco: quando, a janela e se ela ocupava a tela inteira.
 static FOCUS: Mutex<(Option<Instant>, isize, bool)> = Mutex::new((None, 0, false));
 /// O programa em foco é de administrador: o Windows não deixa mandar teclas a ele, então o teclado
@@ -2101,6 +2255,34 @@ pub fn profiles() -> Vec<Profile> {
     RUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(load_profiles, |r| r.profiles.clone())
 }
 
+/// Snapshot compartilhado em `Arc<[Profile]>` com cache por `PROFILES_GEN`: leituras a 60 FPS na
+/// interface não clonam perfis, camadas, macros nem textos quando nada mudou.
+pub fn profiles_arc() -> Arc<[Profile]> {
+    let gen = PROFILES_GEN.load(Ordering::Acquire);
+    {
+        let c = PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if c.0 == gen {
+            if let Some(arc) = &c.1 {
+                return Arc::clone(arc);
+            }
+        }
+    }
+    let (snap, snap_gen) = {
+        let g = RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_gen = PROFILES_GEN.load(Ordering::Acquire);
+        let arc: Arc<[Profile]> = match g.as_ref() {
+            Some(r) => Arc::from(r.profiles.as_slice()),
+            None => Arc::from(load_profiles().into_boxed_slice()),
+        };
+        (arc, cur_gen)
+    };
+    let mut c = PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if PROFILES_GEN.load(Ordering::Acquire) == snap_gen && (c.0 < snap_gen || c.1.is_none()) {
+        *c = (snap_gen, Some(Arc::clone(&snap)));
+    }
+    snap
+}
+
 /// O perfil tem arquivo próprio (para Desktop e Base: foi mudado e pode voltar ao de fábrica).
 pub fn has_file(name: &str) -> bool {
     profiles_dir().join(file_name(name)).exists()
@@ -2134,6 +2316,7 @@ fn apply_reload(r: &mut Run, fresh: Vec<Profile>) -> (Vec<Act>, bool) {
     let name = r.profiles[r.cur].name.clone();
     let names: Vec<String> = r.profiles.iter().map(|p| p.name.clone()).collect();
     r.profiles = fresh;
+    bump_profiles_gen();
     r.cur = r.profiles.iter().position(|p| p.name == name).unwrap_or(0);
     r.want = None;
     set_keys(r);
@@ -2152,7 +2335,10 @@ pub fn reload() {
     tests::LOADED.lock().unwrap().push(std::thread::current().id());
     let (acts, changed) = {
         let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(r) = g.as_mut() else { return };
+        let Some(r) = g.as_mut() else {
+            bump_profiles_gen();
+            return;
+        };
         apply_reload(r, fresh)
     };
     send(&acts);
@@ -2168,7 +2354,10 @@ pub fn reload() {
 pub fn configure(kbm: bool, games: Vec<String>) {
     {
         let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
-        let r = g.get_or_insert_with(|| Run { profiles: load_profiles(), cur: 0, games: vec![], engines: HashMap::new(), want: None, lat: vec![], warned: HashSet::new(), ac: false, ac_seen: HashMap::new(), kbd: None, kheld: 0, kswallow: 0, typed: String::new(), exe: String::new(), last: load_last(), pids: HashMap::new(), fixed: HashMap::new() });
+        let r = g.get_or_insert_with(|| {
+            bump_profiles_gen();
+            Run { profiles: load_profiles(), cur: 0, games: vec![], engines: HashMap::new(), want: None, lat: vec![], warned: HashSet::new(), ac: false, ac_seen: HashMap::new(), kbd: None, kheld: 0, kswallow: 0, typed: String::new(), exe: String::new(), last: load_last(), pids: HashMap::new(), fixed: HashMap::new() }
+        });
         // `|`, não `||`: o KBM muda mesmo na primeira vez.
         let changed = !ON.swap(true, Ordering::Relaxed) | (KBM.swap(kbm, Ordering::Relaxed) != kbm);
         set_options(r, games, changed);
@@ -2542,6 +2731,7 @@ fn handle(r: &mut Run, key: &str, step: Vec<Act>, acts: &mut Vec<Act>, events: &
                         });
                         p.turbo[i].on = !p.turbo[i].on;
                         let on = p.turbo[i].on;
+                        bump_profiles_gen();
                         events.push(pads::Event::Turbo { button: bit, on, pad: key.to_string() });
                     }
                     a => acts.push(a),
@@ -2604,7 +2794,9 @@ pub fn key_event(vk: u16, down: bool) -> bool {
             r.kheld |= bit;
             let layer = e.0.layer();
             let held = r.kheld;
-            if !binds(&kp, layer, bit, false).is_empty() || binds(&kp, layer, bit, true).iter().any(|b| held & b.with == b.with) {
+            if bind_layer(&kp, layer, bit, false).is_some()
+                || bind_layer(&kp, layer, bit, true).is_some_and(|ly| layer_binds(ly, bit, true).any(|b| held & b.with == b.with))
+            {
                 r.kswallow |= bit;
             }
         } else if r.kheld & bit == 0 {
@@ -4026,8 +4218,83 @@ buzz 9
 
         // Restaura estado global para os demais testes.
         *RUN.lock().unwrap() = saved_run;
+        bump_profiles_gen();
         ON.store(saved_on, Ordering::Relaxed);
         KBM.store(saved_kbm, Ordering::Relaxed);
         STOPPED.store(saved_stopped, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn anti_deadzone_math_and_profile_round_trip() {
+        let z = Zone { start: 0.15, end: 0.95 };
+        // Abaixo da zona morta sempre zero.
+        assert_eq!(radial_with_anti(0.10, 0.0, z, 0.20), (0.0, 0.0));
+        // Anti-zona morta zero coincide com `radial`.
+        assert_eq!(radial_with_anti(0.55, 0.0, z, 0.0), radial(0.55, 0.0, z));
+        // Logo após sair da zona morta salta para ~0.20 preservando direção.
+        let (x, y) = radial_with_anti(0.16, 0.0, z, 0.20);
+        assert!(x > 0.20 && x < 0.22 && y == 0.0, "{x} {y}");
+        // No limite externo satura em 1.0.
+        let (x, y) = radial_with_anti(0.95, 0.0, z, 0.20);
+        assert!((x - 1.0).abs() < 1e-5 && y == 0.0);
+        // Curva de resposta respeita zona morta, anti-zona morta e expoente.
+        assert_eq!(stick_response(0.10, z, 0.20, 2.0), 0.0);
+        assert!((stick_response(0.95, z, 0.20, 2.0) - 1.0).abs() < 1e-5);
+        assert!((stick_response(0.55, z, 0.20, 1.0) - 0.60).abs() < 1e-5);
+        assert!((stick_response(0.55, z, 0.20, 2.0) - 0.36).abs() < 1e-5);
+
+        // Retrocompatibilidade: perfil com anti_deadzone [0, 0] não emite linhas `antidz`.
+        let mut p = Profile::empty("TesteAnti");
+        assert!(!p.to_text().contains("antidz"));
+        p.anti_deadzone = [0.12, 0.25];
+        let txt = p.to_text();
+        assert!(txt.contains("antidz ls 0.12") && txt.contains("antidz rs 0.25"));
+        let parsed = Profile::parse(&txt).unwrap();
+        assert_eq!(parsed.anti_deadzone, [0.12, 0.25]);
+        // Valor acima do limite (0.25) é rejeitado no parse.
+        assert!(Profile::parse("prisma-profile 1\nname x\nantidz ls 0.3\nlayer - Base\n").is_none());
+    }
+
+    #[test]
+    fn bundle_round_trip_preserves_profiles_and_out_run() {
+        let mut a = Profile::empty("FPS");
+        a.anti_deadzone = [0.10, 0.0];
+        let mut b = Profile::empty("Atalhos");
+        let idx = intern(&mut b.strings, "C:/Windows/notepad.exe").unwrap();
+        b.layers[0].binds.push(Bind { button: pads::A, with: 0, when: When::Press, out: Out::Run(idx) });
+        let text = Profile::bundle_to_text(&[a.clone(), b.clone()]);
+        let got = Profile::parse_bundle(&text).unwrap();
+        assert_eq!(got, vec![a, b]);
+        assert!(got[1].layers[0].binds.iter().any(|x| matches!(x.out, Out::Run(_))));
+        // Pacotes inválidos ou truncados são rejeitados.
+        assert!(Profile::parse_bundle("").is_none());
+        assert!(Profile::parse_bundle("prisma-profile 1\nname x\nlayer - Base\n").is_none());
+        assert!(Profile::parse_bundle(&format!("{BUNDLE_HEADER}\n{BUNDLE_SEP}\n")).is_none());
+        assert!(Profile::parse_bundle(&format!("{BUNDLE_HEADER}\n{BUNDLE_SEP}\ninvalido\n")).is_none());
+    }
+
+    #[test]
+    fn profiles_arc_reuses_snapshot_until_generation_bumps() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_run = RUN.lock().unwrap().take();
+        let mut r = test_run();
+        r.profiles[0].name = "Um".into();
+        *RUN.lock().unwrap() = Some(r);
+        bump_profiles_gen();
+        let s1 = profiles_arc();
+        let s2 = profiles_arc();
+        assert!(Arc::ptr_eq(&s1, &s2));
+        {
+            let mut g = RUN.lock().unwrap();
+            let r = g.as_mut().unwrap();
+            let mut next = r.profiles.clone();
+            next[0].name = "Dois".into();
+            let _ = apply_reload(r, next);
+        }
+        let s3 = profiles_arc();
+        assert!(!Arc::ptr_eq(&s1, &s3));
+        assert_eq!(s3[0].name, "Dois");
+        *RUN.lock().unwrap() = saved_run;
+        bump_profiles_gen();
     }
 }

@@ -1,11 +1,210 @@
 //! Perfil de shaders por jogo: o formato fica em `crates/prisma-shader` (o motor por cima e a DLL de injeção
 //! leem o mesmo); aqui ficam as pastas do Prisma e os atalhos do motor (`teclas.txt`), que só o app e o motor usam.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 pub use prisma_shader::profile::*;
 
 use crate::config::Hotkey;
+
+static SAVE_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub fn save_gen() -> u64 {
+    SAVE_GEN.load(Ordering::Acquire)
+}
+
+pub fn bump_gen() -> u64 {
+    SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+struct ProfileCache {
+    dir: PathBuf,
+    gen: u64,
+    dir_mtime: Option<SystemTime>,
+    items: Arc<[(PathBuf, Profile)]>,
+}
+
+static PROFILE_CACHE: Mutex<Option<ProfileCache>> = Mutex::new(None);
+
+fn load_all_uncached(dir: &Path) -> Vec<(PathBuf, Profile)> {
+    let mut v: Vec<(PathBuf, Profile)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")))
+        .filter_map(|p| Profile::load(&p).ok().map(|f| (p, f)))
+        .collect();
+    v.sort_by_key(|(_, p)| p.name.to_lowercase());
+    v
+}
+
+fn load_all_cached_in(dir: &Path, cache: &Mutex<Option<ProfileCache>>) -> (Arc<[(PathBuf, Profile)]>, bool) {
+    let gen = save_gen();
+    let dir_mtime = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+    {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.as_ref() {
+            if c.dir == dir && c.gen == gen && c.dir_mtime == dir_mtime {
+                return (Arc::clone(&c.items), true);
+            }
+        }
+    }
+    let items: Arc<[(PathBuf, Profile)]> = Arc::from(load_all_uncached(dir));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(ProfileCache {
+        dir: dir.to_path_buf(),
+        gen,
+        dir_mtime,
+        items: Arc::clone(&items),
+    });
+    (items, false)
+}
+
+/// Snapshot em cache dos perfis de `perfis\`: zero leitura de disco quando `SAVE_GEN` e o `mtime` da pasta não mudaram.
+pub fn load_all_cached() -> Arc<[(PathBuf, Profile)]> {
+    load_all_cached_in(&profiles_dir(), &PROFILE_CACHE).0
+}
+
+pub const MAX_RECENTS: usize = 12;
+
+/// Favoritos e presets recentes da página Shaders e do menu no jogo (`<data_dir>\shaders_ext.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ShadersExtConfig {
+    pub favorites: Vec<String>,
+    pub recents: Vec<String>,
+}
+
+pub fn ext_config_path() -> PathBuf {
+    crate::config::data_dir().join("shaders_ext.json")
+}
+
+impl ShadersExtConfig {
+    fn normalize(&mut self) {
+        let mut favs = Vec::with_capacity(self.favorites.len());
+        for f in self.favorites.drain(..) {
+            let t = f.trim().replace('/', "\\");
+            if !t.is_empty() && !favs.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                favs.push(t);
+            }
+        }
+        self.favorites = favs;
+
+        let mut recs = Vec::with_capacity(self.recents.len().min(MAX_RECENTS));
+        for r in self.recents.drain(..) {
+            let t = r.trim().replace('/', "\\");
+            if !t.is_empty() && !recs.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                recs.push(t);
+                if recs.len() >= MAX_RECENTS {
+                    break;
+                }
+            }
+        }
+        self.recents = recs;
+    }
+
+    pub fn parse_json(text: &str) -> Self {
+        let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut cfg: Self = serde_json::from_str(clean).unwrap_or_default();
+        cfg.normalize();
+        cfg
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path).map(|t| Self::parse_json(&t)).unwrap_or_default()
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&ext_config_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        crate::config::write_safe(path, json)
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&ext_config_path())
+    }
+
+    pub fn is_favorite(&self, rel: &str) -> bool {
+        let key = rel.trim().replace('/', "\\");
+        self.favorites.iter().any(|f| f.eq_ignore_ascii_case(&key))
+    }
+
+    pub fn toggle_favorite(&mut self, rel: &str) -> bool {
+        let key = rel.trim().replace('/', "\\");
+        if key.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.favorites.iter().position(|f| f.eq_ignore_ascii_case(&key)) {
+            self.favorites.remove(pos);
+            false
+        } else {
+            self.favorites.push(key);
+            true
+        }
+    }
+
+    pub fn record_recent(&mut self, rel: &str) {
+        let key = rel.trim().replace('/', "\\");
+        if key.is_empty() {
+            return;
+        }
+        self.recents.retain(|r| !r.eq_ignore_ascii_case(&key));
+        self.recents.insert(0, key);
+        self.recents.truncate(MAX_RECENTS);
+    }
+}
+
+/// Resolve uma chave relativa de preset (`crt\crt-lottes.slangp` ou `..\meu.slangp`) de forma segura,
+/// rejeitando traversal (`..`), caminhos absolutos ou prefixos de unidade.
+pub fn resolve_preset_rel(rel: &str) -> Option<PathBuf> {
+    let norm = rel.trim().replace('/', "\\");
+    if norm.is_empty() || norm.contains('\0') {
+        return None;
+    }
+    let (base, tail) = if let Some(rest) = norm.strip_prefix("..\\") {
+        (root(), rest)
+    } else {
+        (lib_dir(), norm.as_str())
+    };
+    if tail.is_empty() || tail.starts_with('\\') || tail.contains(':') {
+        return None;
+    }
+    let mut out = base;
+    let mut count = 0usize;
+    for comp in Path::new(tail).components() {
+        match comp {
+            Component::Normal(seg) => {
+                out.push(seg);
+                count += 1;
+            }
+            _ => return None,
+        }
+    }
+    (count > 0).then_some(out)
+}
+
+/// Converte o caminho de um preset sob `lib_dir()` ou `root()` na chave relativa canônica (`crt\...` ou `..\...`).
+pub fn preset_rel_key(path: &Path) -> Option<String> {
+    if let Ok(r) = path.strip_prefix(lib_dir()) {
+        let s = r.to_string_lossy().replace('/', "\\");
+        return (!s.is_empty()).then_some(s);
+    }
+    if let Ok(r) = path.strip_prefix(root()) {
+        let s = r.to_string_lossy().replace('/', "\\");
+        return (!s.is_empty()).then(|| format!("..\\{s}"));
+    }
+    None
+}
 
 pub fn root() -> PathBuf {
     crate::config::data_dir().join("shaders")
@@ -36,7 +235,20 @@ pub fn copy_for(src: &Path, dst: &Path, exe: &Path) -> std::io::Result<()> {
     // api e fallback descrevem o jogo de origem e travam a Injeção na aba Shaders; o motor os redescobre no jogo novo.
     p.api.clear();
     p.fallback.clear();
-    p.save(dst)
+    p.save(dst)?;
+    bump_gen();
+    Ok(())
+}
+
+/// Clona um perfil existente para outro jogo `exe` com novo `name`, preservando passes e parâmetros ajustados.
+pub fn clone_profile(src: &Path, dst: &Path, exe: &Path, name: &str) -> std::io::Result<Profile> {
+    let mut p = Profile::load(src)?;
+    p.exe = exe.into();
+    p.name = name.to_string();
+    p.api.clear();
+    p.fallback.clear();
+    save_game(&p, dst)?;
+    Ok(p)
 }
 
 /// Atalhos do motor (`teclas.txt`): `nome=mods,vk`, o mesmo texto do `config::Hotkey`. O app escreve, o motor lê.
@@ -267,15 +479,25 @@ pub fn filter_profile(key: &str) -> Option<(PathBuf, Profile)> {
 /// Grava o perfil e avisa o launcher: os shaders do jogo aparecem nas opções dele.
 pub fn save_game(p: &Profile, path: &Path) -> std::io::Result<()> {
     p.save(path)?;
+    bump_gen();
     if !p.exe.as_os_str().is_empty() {
         crate::link::options_changed(&crate::sys::procs::exe_name(&p.exe.to_string_lossy()));
     }
     Ok(())
 }
 
+/// Remove o perfil de disco e invalida o snapshot em cache.
+#[allow(dead_code)]
+pub fn delete_game(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)?;
+    bump_gen();
+    Ok(())
+}
+
 /// Grava os ajustes do filtro e leva aos jogos que seguem ele; o motor de quem está aberto lê na hora.
 pub fn save_filter(path: &Path, f: &Profile) -> std::io::Result<()> {
     f.save(path)?;
+    let mut updated = false;
     for e in std::fs::read_dir(profiles_dir())?.flatten() {
         let gp = e.path();
         if !gp.extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")) {
@@ -284,8 +506,13 @@ pub fn save_filter(path: &Path, f: &Profile) -> std::io::Result<()> {
         let Ok(mut g) = Profile::load(&gp) else { continue };
         if g.extra.iter().any(|l| l == MANAGED) && g.passes == f.passes && g.params != f.params && follows_filter(&g) {
             take_filter(&mut g, f);
-            let _ = g.save(&gp);
+            if g.save(&gp).is_ok() {
+                updated = true;
+            }
         }
+    }
+    if updated {
+        bump_gen();
     }
     Ok(())
 }
@@ -482,5 +709,82 @@ compare=lixo
         assert_eq!(k.menu, Hotkey::new(2, 80));
         assert_eq!(k.compare, Keys::default().compare);
         assert_eq!(Keys::parse(&k.text()), k);
+    }
+
+    #[test]
+    fn profile_cache_hits_and_invalidates_on_gen_bump() {
+        let d = std::env::temp_dir().join(format!("prisma-shd-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let cache: Mutex<Option<ProfileCache>> = Mutex::new(None);
+
+        let p1 = Profile { name: "Alpha".into(), exe: PathBuf::from(r"C:\Games\alpha.exe"), ..Profile::default() };
+        p1.save(&d.join("alpha.txt")).unwrap();
+
+        let (snap1, hit1) = load_all_cached_in(&d, &cache);
+        assert!(!hit1);
+        assert_eq!(snap1.len(), 1);
+        assert_eq!(snap1[0].1.name, "Alpha");
+
+        let (snap2, hit2) = load_all_cached_in(&d, &cache);
+        assert!(hit2, "segunda chamada sem mudança deve acertar o cache");
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+
+        // Incrementar a geração invalida o cache mesmo sem alterar o mtime do diretório.
+        bump_gen();
+        let (snap3, hit3) = load_all_cached_in(&d, &cache);
+        assert!(!hit3, "bump_gen deve invalidar o cache");
+        assert!(!Arc::ptr_eq(&snap1, &snap3));
+
+        // delete_game remove o arquivo e também invalida a geração.
+        delete_game(&d.join("alpha.txt")).unwrap();
+        let (snap4, hit4) = load_all_cached_in(&d, &cache);
+        assert!(!hit4);
+        assert!(snap4.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shaders_ext_config_favorites_recents_and_bom() {
+        let d = std::env::temp_dir().join(format!("prisma-shd-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("shaders_ext.json");
+
+        // BOM UTF-8 tolerado + normalização de barras + dedup case-insensitive.
+        let bom_json = "\u{feff}{\"favorites\":[\"crt/crt-lottes.slangp\",\"CRT\\\\crt-lottes.slangp\",\"\"],\"recents\":[\"a.slangp\",\"A.slangp\"]}";
+        let mut cfg = ShadersExtConfig::parse_json(bom_json);
+        assert_eq!(cfg.favorites, vec!["crt\\crt-lottes.slangp"]);
+        assert_eq!(cfg.recents, vec!["a.slangp"]);
+
+        assert!(cfg.is_favorite("crt\\crt-lottes.slangp"));
+        assert!(!cfg.toggle_favorite("CRT\\crt-lottes.slangp"));
+        assert!(!cfg.is_favorite("crt\\crt-lottes.slangp"));
+        assert!(cfg.toggle_favorite("vhs\\vhs.slangp"));
+        assert!(cfg.is_favorite("vhs\\vhs.slangp"));
+
+        // Recents: dedup move para o topo e limita em MAX_RECENTS (12).
+        for i in 0..15 {
+            cfg.record_recent(&format!("crt\\p{i}.slangp"));
+        }
+        assert_eq!(cfg.recents.len(), MAX_RECENTS);
+        assert_eq!(cfg.recents[0], "crt\\p14.slangp");
+        cfg.record_recent("CRT\\P5.SLANGP");
+        assert_eq!(cfg.recents.len(), MAX_RECENTS);
+        assert_eq!(cfg.recents[0], "CRT\\P5.SLANGP");
+        assert_eq!(cfg.recents.iter().filter(|r| r.eq_ignore_ascii_case("crt\\p5.slangp")).count(), 1);
+
+        cfg.save_to(&path).unwrap();
+        assert_eq!(ShadersExtConfig::load_from(&path), cfg);
+
+        // Resolução segura rejeita traversal e prefixo de unidade.
+        assert!(resolve_preset_rel("crt\\crt-lottes.slangp").is_some());
+        assert!(resolve_preset_rel("..\\meu.slangp").is_some());
+        assert!(resolve_preset_rel("..\\..\\fora.slangp").is_none());
+        assert!(resolve_preset_rel("crt\\..\\..\\fora.slangp").is_none());
+        assert!(resolve_preset_rel("C:\\fora.slangp").is_none());
+        assert!(resolve_preset_rel("\\abs.slangp").is_none());
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

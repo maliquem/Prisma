@@ -41,6 +41,8 @@ pub struct Editor {
     acc: [usize; 3],
     /// Perfil importado esperando: programas a confirmar, os recusados e se a pergunta está aberta.
     import: Option<(Profile, Vec<u8>, Vec<u8>, bool)>,
+    /// Perfis restantes de um pacote importado (cada um passa pela mesma fila de confirmação de `Out::Run`).
+    import_queue: Vec<Profile>,
     /// Macro escolhida, se o gravador está ligado para ela, e o passo novo (tipo, tecla, clique, espera).
     mac: usize,
     rec: bool,
@@ -71,18 +73,10 @@ pub struct Editor {
 /// O perfil aberto no editor, para exportar.
 pub fn current(app: &App) -> Option<Profile> {
     let ed = app.pads.edit.as_ref()?;
-    remap::profiles().get(ed.prof).cloned()
+    remap::profiles_arc().get(ed.prof).cloned()
 }
 
-/// Perfil lido de um arquivo. Vem de fora: cada programa que ele abre é perguntado antes de gravar.
-pub fn imported(app: &mut App, mut p: Profile) {
-    let Some(ed) = app.pads.edit.as_mut() else { return };
-    let list = remap::profiles();
-    // `|` separa os perfis em `pad_fixed` no config.
-    p.name.retain(|c| c != '|');
-    while list.iter().any(|x| remap::same_file(&x.name, &p.name)) {
-        p.name = tr("{} (importado)").replace("{}", &p.name);
-    }
+fn collect_runs(p: &Profile) -> Vec<u8> {
     let mut runs: Vec<u8> = vec![];
     for b in p.layers.iter().flat_map(|l| l.binds.iter().chain(&l.keys)) {
         if let Out::Run(i) = b.out {
@@ -91,7 +85,142 @@ pub fn imported(app: &mut App, mut p: Profile) {
             }
         }
     }
-    ed.import = Some((p, runs, vec![], false));
+    runs
+}
+
+fn unique_import_name(raw: &str, existing: &[Profile], pending: &[&str]) -> String {
+    const MAX_NAME: usize = 60;
+    // `|` separa os perfis em `pad_fixed` no config; `Profile::parse` limita a 60 caracteres.
+    let mut base: String = raw.trim().chars().filter(|&c| !c.is_control() && c != '|').take(MAX_NAME).collect();
+    if base.trim().is_empty() {
+        base = tr("Perfil");
+    }
+    let taken = |cand: &str| existing.iter().any(|x| remap::same_file(&x.name, cand)) || pending.iter().any(|x| remap::same_file(x, cand));
+    if !taken(&base) {
+        return base;
+    }
+    let tag = tr("importado");
+    for n in 1u32..=1000 {
+        let suffix = if n == 1 { format!(" ({tag})") } else { format!(" ({tag} {n})") };
+        let keep = MAX_NAME.saturating_sub(suffix.chars().count()).max(1);
+        let prefix: String = base.chars().take(keep).collect();
+        let cand = format!("{}{suffix}", prefix.trim_end());
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    base
+}
+
+fn enqueue_imports(ed: &mut Editor, existing: &[Profile], profiles: Vec<Profile>) {
+    for mut p in profiles {
+        let mut pending: Vec<&str> = Vec::with_capacity(ed.import_queue.len() + 1);
+        if let Some((imp, ..)) = &ed.import {
+            pending.push(imp.name.as_str());
+        }
+        pending.extend(ed.import_queue.iter().map(|x| x.name.as_str()));
+        p.name = unique_import_name(&p.name, existing, &pending);
+        if ed.import.is_none() {
+            let runs = collect_runs(&p);
+            ed.import = Some((p, runs, vec![], false));
+        } else {
+            ed.import_queue.push(p);
+        }
+    }
+}
+
+/// Perfil lido de um arquivo. Vem de fora: cada programa que ele abre é perguntado antes de gravar.
+pub fn imported(app: &mut App, p: Profile) {
+    let Some(ed) = app.pads.edit.as_mut() else { return };
+    let list = remap::profiles_arc();
+    enqueue_imports(ed, &list, vec![p]);
+}
+
+/// Processa a fila de importação (único perfil ou pacote): todo `Out::Run` exige aprovação explícita.
+/// Devolve `true` se salvou algum perfil neste quadro (o chamador deve retornar para reler a lista).
+fn poll_import_queue(ui: &mut Ui, app: &mut App) -> bool {
+    let mut saved = 0usize;
+    let mut last_name = String::new();
+    let mut save_err = false;
+    loop {
+        let Some(ed) = app.pads.edit.as_mut() else { break };
+        if ed.import.is_none() {
+            if let Some(mut next) = (!ed.import_queue.is_empty()).then(|| ed.import_queue.remove(0)) {
+                let list = remap::profiles_arc();
+                next.name = unique_import_name(&next.name, &list, &[]);
+                let runs = collect_runs(&next);
+                ed.import = Some((next, runs, vec![], false));
+            } else {
+                break;
+            }
+        }
+        let Some((imp, queue, refused, open)) = ed.import.as_mut() else { break };
+        if *open && !ui.asking() {
+            let i = queue.remove(0);
+            if !ui.answered("pp-imp") {
+                refused.push(i);
+            }
+            *open = false;
+        }
+        if *open {
+            break;
+        }
+        if let Some(&i) = queue.first() {
+            let path = imp.strings.get(i as usize).cloned().unwrap_or_default();
+            let q = if remap::link_ok(&path) { "O perfil {} quer abrir um link. Permitir?" } else { "O perfil {} quer abrir um programa. Permitir?" };
+            ui.ask("pp-imp", &tr(q).replace("{}", &imp.name), &path);
+            *open = true;
+            break;
+        }
+        let (mut p, _, refused, _) = ed.import.take().unwrap();
+        for l in &mut p.layers {
+            l.binds.retain(|b| !matches!(b.out, Out::Run(i) if refused.contains(&i)));
+            l.keys.retain(|b| !matches!(b.out, Out::Run(i) if refused.contains(&i)));
+        }
+        if remap::save(&p) {
+            saved += 1;
+            last_name = p.name;
+        } else {
+            save_err = true;
+        }
+    }
+    if saved > 0 {
+        if let Some(ed) = app.pads.edit.as_mut() {
+            ed.prof = remap::profiles_arc().iter().position(|x| x.name == last_name).unwrap_or(0);
+            ed.layer = 0;
+        }
+        if saved == 1 {
+            app.toast.info(&format!("Perfil {} importado", last_name));
+        } else {
+            app.toast.info(&format!("{saved} perfis importados"));
+        }
+        ui.s.needs_redraw = true;
+        return true;
+    }
+    if save_err {
+        app.toast.info("Não deu para salvar o perfil.");
+        ui.s.needs_redraw = true;
+        return true;
+    }
+    false
+}
+
+/// Cola da área de transferência um pacote (`prisma-profile-bundle 1`) ou um perfil único,
+/// passando todo `Out::Run` pela fila de confirmação explícita.
+fn paste_profile_bundle(ui: &mut Ui, app: &mut App) {
+    let Some(text) = crate::capture::clipboard_text(app.hub) else {
+        app.toast.info("Não há texto na área de transferência");
+        return;
+    };
+    let parsed = Profile::parse_bundle(&text).or_else(|| Profile::parse(&text).map(|p| vec![p]));
+    let Some(profiles) = parsed else {
+        app.toast.info("O texto copiado não é um pacote de perfis do Prisma");
+        return;
+    };
+    let Some(ed) = app.pads.edit.as_mut() else { return };
+    let list = remap::profiles_arc();
+    enqueue_imports(ed, &list, profiles);
+    ui.s.needs_redraw = true;
 }
 
 /// Fotos de teste: o formulário em Ação do Prisma (a mais longa), Abrir programa ou o assistente.
@@ -120,21 +249,19 @@ pub fn test_target(app: &mut App, what: &str) {
             "battery" => ed.batt = true,
             // Luz em Piscar: a lista fechada mostra o nome do efeito, com a amostra e o botão.
             "blink" => {
-                let mut list = remap::profiles();
-                if let Some(p) = list.get_mut(ed.prof) {
+                if let Some(mut p) = remap::profiles_arc().get(ed.prof).cloned() {
                     p.light = Some(Light::Blink(remap::FIRST_COLOR));
-                    remap::save(p);
+                    remap::save(&p);
                 }
             }
             "stick" => ed.button = pads::LS,
             "trigger" => {
                 ed.button = remap::LT;
                 // Com um efeito escolhido, a foto pega também as linhas de ajuste do gatilho.
-                let mut list = remap::profiles();
-                if let Some(p) = list.get_mut(ed.prof) {
+                if let Some(mut p) = remap::profiles_arc().get(ed.prof).cloned() {
                     p.trig[0] = Trig::Buzz { start: 3, power: 8, hz: 40 };
                     p.buzz = 2;
-                    remap::save(p);
+                    remap::save(&p);
                 }
             }
             "gyro" => ed.layer = 1,
@@ -192,7 +319,7 @@ impl Editor {
 /// A camada escolhida no editor: o nome e uma linha por ligação (botão, quando e o que faz).
 pub fn layer_changes(app: &App, f: Family) -> Option<(String, Vec<String>)> {
     let ed = app.pads.edit.as_ref()?;
-    let list = remap::profiles();
+    let list = remap::profiles_arc();
     let p = list.get(ed.prof)?;
     let l = p.layers.get(ed.layer)?;
     let lines = l
@@ -228,7 +355,7 @@ pub fn naming(app: &App) -> bool {
 /// "Abre sozinho com", na linha Perfis: o jogo cujo foco troca para o perfil aberto no editor.
 /// Desktop e Base não têm jogo: dizem quando valem.
 pub fn opens_with(ui: &mut Ui, app: &mut App, r: Rect) {
-    let list = remap::profiles();
+    let list = remap::profiles_arc();
     let Some(ed) = app.pads.edit.as_mut() else { return };
     let Some(p) = list.get(ed.prof) else { return };
     let label = tr("Abre sozinho com");
@@ -284,7 +411,7 @@ pub fn opens_with(ui: &mut Ui, app: &mut App, r: Rect) {
 pub fn set_game(app: &mut App, path: &str) {
     let Some(ed) = app.pads.edit.as_ref() else { return };
     let exe = crate::sys::procs::exe_name(path).to_lowercase();
-    let Some(mut p) = remap::profiles().get(ed.prof).cloned() else { return };
+    let Some(mut p) = remap::profiles_arc().get(ed.prof).cloned() else { return };
     // Os outros perfis do programa continuam com ele: um programa pode ter vários perfis.
     p.games = vec![exe];
     if !remap::save(&p) {
@@ -295,7 +422,7 @@ pub fn set_game(app: &mut App, path: &str) {
 /// Nomes das camadas do perfil aberto e a escolhida, para as fichas do desenho; só com mais de uma.
 pub fn layers(app: &App) -> Option<(Vec<String>, usize)> {
     let ed = app.pads.edit.as_ref()?;
-    let list = remap::profiles();
+    let list = remap::profiles_arc();
     let p = list.get(ed.prof)?;
     (p.layers.len() > 1).then(|| (p.layers.iter().map(|l| l.name.clone()).collect(), ed.layer.min(p.layers.len() - 1)))
 }
@@ -717,40 +844,10 @@ fn apply(p: &mut Profile, t: Profile) {
 /// Linha do perfil no topo da página: escolher, novo para um jogo, apagar, modelo, importar e exportar.
 /// `family`: o controle escolhido na página; perfil novo fica marcado como feito para ele.
 pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str>) {
-    let list = remap::profiles();
-    let Some(ed) = app.pads.edit.as_mut() else { return };
-    // Importado: um programa por vez; fechar a pergunta sem Sim recusa aquele programa.
-    if let Some((imp, queue, refused, open)) = ed.import.as_mut() {
-        if *open && !ui.asking() {
-            let i = queue.remove(0);
-            if !ui.answered("pp-imp") {
-                refused.push(i);
-            }
-            *open = false;
-        }
-        if !*open {
-            if let Some(&i) = queue.first() {
-                let path = imp.strings.get(i as usize).cloned().unwrap_or_default();
-                let q = if remap::link_ok(&path) { "O perfil {} quer abrir um link. Permitir?" } else { "O perfil {} quer abrir um programa. Permitir?" };
-                ui.ask("pp-imp", &tr(q).replace("{}", &imp.name), &path);
-                *open = true;
-            } else {
-                let (mut p, _, refused, _) = ed.import.take().unwrap();
-                for l in &mut p.layers {
-                    l.binds.retain(|b| !matches!(b.out, Out::Run(i) if refused.contains(&i)));
-                    l.keys.retain(|b| !matches!(b.out, Out::Run(i) if refused.contains(&i)));
-                }
-                if remap::save(&p) {
-                    ed.prof = remap::profiles().iter().position(|x| x.name == p.name).unwrap_or(0);
-                    ed.layer = 0;
-                    app.toast.info(&format!("Perfil {} importado", p.name));
-                } else {
-                    app.toast.info("Não deu para salvar o perfil.");
-                }
-                return;
-            }
-        }
+    if poll_import_queue(ui, app) {
+        return;
     }
+    let list = remap::profiles_arc();
     let Some(ed) = app.pads.edit.as_mut() else { return };
     // O editor abre no perfil em uso no controle escolhido (o próprio dele ou o do programa) e vai
     // atrás quando ele muda; escolhido outro à mão, fica nele até lá.
@@ -810,10 +907,13 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
             let mut ok = remap::save(&p);
             if ok && rename {
                 // Ligações que trocam para o nome antigo passam para o novo.
-                for mut o in remap::profiles() {
-                    if let Some(x) = o.strings.iter_mut().find(|x| **x == old) {
-                        *x = name.clone();
-                        ok &= remap::save(&o);
+                for o in remap::profiles_arc().iter() {
+                    if o.strings.iter().any(|x| *x == old) {
+                        let mut copy = o.clone();
+                        for x in copy.strings.iter_mut().filter(|x| **x == old) {
+                            *x = name.clone();
+                        }
+                        ok &= remap::save(&copy);
                     }
                 }
                 // Mesmo arquivo (só maiúsculas ou símbolos mudaram): o save já gravou por cima.
@@ -831,7 +931,7 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
                 app.toast.info("Não deu para salvar o perfil.");
             }
             let Some(ed) = app.pads.edit.as_mut() else { return };
-            ed.prof = remap::profiles().iter().position(|x| x.name == name).unwrap_or(0);
+            ed.prof = remap::profiles_arc().iter().position(|x| x.name == name).unwrap_or(0);
             ed.layer = 0;
             done = true;
         }
@@ -859,6 +959,8 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
         (tr("Renomear"), !builtin),
         (tr("Importar"), true),
         (tr("Exportar"), true),
+        (tr("Copiar todos os perfis"), true),
+        (tr("Colar pacote de perfis"), true),
         (tr("Voltar ao de fábrica"), !builtin || remap::has_file(&p.name)),
         (tr("Apagar perfil"), !builtin),
     ];
@@ -883,6 +985,13 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
         Some(1) => return app.pad_profile_file(false),
         Some(2) => return app.pad_profile_file(true),
         Some(3) => {
+            let ok = crate::capture::copy_text(app.hub, &Profile::bundle_to_text(&list));
+            app.toast.info(&if ok { format!("Pacote de {} perfis copiado", list.len()) } else { "Não consegui copiar".into() });
+        }
+        Some(4) => {
+            paste_profile_bundle(ui, app);
+        }
+        Some(5) => {
             ed.reset = true;
             ui.ask(
                 "pp-reset-ok",
@@ -890,7 +999,7 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
                 &tr("Camadas, ligações, macros e ajustes voltam ao de fábrica. Os programas ligados a ele continuam."),
             );
         }
-        Some(4) => {
+        Some(6) => {
             remap::remove(&p.name);
             if !builtin {
                 ed.prof = 0;
@@ -912,6 +1021,7 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
         }
         _ => {}
     }
+    let Some(ed) = app.pads.edit.as_mut() else { return };
     if ed.reset && !ui.asking() {
         if ui.answered("pp-reset-ok") {
             // Desktop e Base: o arquivo sai e volta o de fábrica deles; um perfil seu vira o Base,
@@ -963,14 +1073,15 @@ pub fn top(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str
 /// Liga (`on`) ou desliga o perfil `name` como padrão dos seus programas; os outros perfis desses
 /// programas deixam de ser o padrão.
 fn set_main(app: &mut App, name: &str, on: bool) {
-    let list = remap::profiles();
+    let list = remap::profiles_arc();
     let Some(games) = list.iter().find(|p| p.name == name).map(|p| p.games.clone()) else { return };
     let mut ok = true;
-    for mut p in list {
-        let was = p.main;
-        p.main = if p.name == name { on } else { p.main && !(on && p.games.iter().any(|g| games.contains(g))) };
-        if p.main != was {
-            ok &= remap::save(&p);
+    for p in list.iter() {
+        let next = if p.name == name { on } else { p.main && !(on && p.games.iter().any(|g| games.contains(g))) };
+        if next != p.main {
+            let mut copy = p.clone();
+            copy.main = next;
+            ok &= remap::save(&copy);
         }
     }
     if !ok {
@@ -978,10 +1089,71 @@ fn set_main(app: &mut App, name: &str, on: bool) {
     }
 }
 
+/// Gráfico ao vivo (140×90 DIP) da curva de resposta do stick: zona morta, anti-zona morta,
+/// expoente da curva (1..3), saturação externa e ponto móvel da leitura atual.
+fn draw_stick_curve(ui: &mut Ui, r: Rect, z: Zone, anti: f32, curve: f32, live: (f32, f32)) {
+    ui.c.round(r, 8.0, BG);
+    ui.c.round_line(r, 8.0, BORDER2, 1.0);
+    let px = r.x + 10.0;
+    let py = r.y + 8.0;
+    let pw = (r.w - 20.0).max(20.0);
+    let ph = (r.h - 24.0).max(20.0);
+    let dz_w = (z.start.clamp(0.0, 1.0) * pw).max(0.0);
+    if dz_w > 0.5 {
+        ui.c.fill(rect(px, py, dz_w, ph), WARN.alpha(0.14));
+    }
+    let sat_x = px + z.end.clamp(0.0, 1.0) * pw;
+    let sat_w = (px + pw - sat_x).max(0.0);
+    if sat_w > 0.5 {
+        ui.c.fill(rect(sat_x, py, sat_w, ph), OK.alpha(0.12));
+    }
+    // Diagonal de referência linear (y = x).
+    ui.c.line(px, py + ph, px + pw, py, LINE, 1.0);
+
+    // Amostras ordenadas incluindo exatamente `z.start` e `z.start + eps` para o degrau da anti-zona morta.
+    let mut xs = [0.0f32; 30];
+    let mut n = 0usize;
+    for k in 0..=24 {
+        xs[n] = k as f32 / 24.0;
+        n += 1;
+    }
+    for extra in [z.start.clamp(0.0, 1.0), (z.start + 0.001).clamp(0.0, 1.0), z.end.clamp(0.0, 1.0)] {
+        if n < xs.len() {
+            xs[n] = extra;
+            n += 1;
+        }
+    }
+    xs[..n].sort_by(|a, b| a.total_cmp(b));
+    let mut prev = (px, py + ph);
+    for &m in &xs[1..n] {
+        let out = remap::stick_response(m, z, anti, curve);
+        let cur = (px + m * pw, py + (1.0 - out) * ph);
+        ui.c.line(prev.0, prev.1, cur.0, cur.1, ACCENT, 1.8);
+        prev = cur;
+    }
+    let in_mag = live.0.hypot(live.1).clamp(0.0, 1.0);
+    let out_mag = remap::stick_response(in_mag, z, anti, curve);
+    let dot_x = px + in_mag * pw;
+    let dot_y = py + (1.0 - out_mag) * ph;
+    ui.c.circle(dot_x, dot_y, 5.5, OK.alpha(0.28));
+    ui.c.circle(dot_x, dot_y, 3.0, OK);
+    let cap = format!("{:.0}% → {:.0}%", in_mag * 100.0, out_mag * 100.0);
+    ui.c.text_fit_raw(rect(r.x + 4.0, r.bottom() - 15.0, r.w - 8.0, 14.0), &cap, 10.5, MUTED, Align::Center, Weight::Regular);
+}
+
+const TRIG_PRESETS: [(&str, Trig); 4] = [
+    ("Arco", Trig::Rigid { start: 2, power: 7 }),
+    ("Gatilho Tático", Trig::Click { start: 3, power: 8 }),
+    ("Metralhadora", Trig::Buzz { start: 2, power: 6, hz: 22 }),
+    ("Freio ABS", Trig::Buzz { start: 4, power: 7, hz: 12 }),
+];
+
 /// O editor do perfil escolhido em `top`: a aba 0 (Mapeamento) tem camadas, sticks, ligações e
 /// turbo; a 1 (Macros), as macros e o texto rápido.
 pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
-    let list = remap::profiles();
+    let list = remap::profiles_arc();
+    let live_pads = pads::list();
+    let live_input = live_pads.get(app.pads.sel).map(|d| d.input);
     let Some(ed) = app.pads.edit.as_mut() else { return };
     ed.prof = ed.prof.min(list.len() - 1);
     // Gravação começada em qualquer lugar (atalho, radial, combinação ou aqui).
@@ -1001,7 +1173,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
     ed.layer = ed.layer.min(p.layers.len() - 1);
     let chips = buttons(family);
     // Ícones das listas de botões: o estilo vem do controle escolhido (o Nintendo depende do vid).
-    let gstyle = pads::list().iter().find(|d| d.family == family).map_or_else(|| crate::ui::glyph::Style::of(family, 0), |d| crate::ui::glyph::Style::of(d.family, d.vid));
+    let gstyle = live_pads.iter().find(|d| d.family == family).map_or_else(|| crate::ui::glyph::Style::of(family, 0), |d| crate::ui::glyph::Style::of(d.family, d.vid));
     if !chips.iter().any(|c| c.0 == ed.button) {
         ed.button = chips[4].0;
     }
@@ -1107,15 +1279,26 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
         changed |= zone_row(ui, &mut p.zones, i, "Zona morta", x, y);
         y += 52.0;
         if i < 2 {
-            // Curva do stick como mouse: vale para o perfil todo.
+            // Curva do mouse + Anti-zona morta à esquerda; gráfico ao vivo (140×90 DIP) à direita.
+            let graph_y = y;
             let opts = vec![tr("Reta"), tr("Suave"), tr("Forte")];
             let mut sel = (p.curve[i].round() as usize).clamp(1, 3) - 1;
             ui.label(rect(x, y, 140.0, 34.0), "Curva do mouse", TEXT2);
-            if ui.select(&format!("pp-curve{i}"), rect(x + 150.0, y, ((w - 150.0) * 0.56).min(220.0).floor(), 34.0), &opts, &mut sel) {
+            let curve_w = (w - 150.0 - 154.0).clamp(130.0, 180.0).floor();
+            if ui.select(&format!("pp-curve{i}"), rect(x + 150.0, y, curve_w, 34.0), &opts, &mut sel) {
                 p.curve[i] = sel as f32 + 1.0;
                 changed = true;
             }
-            y += 44.0;
+            let mut adz = (p.anti_deadzone[i] * 100.0).round() as u32;
+            ui.label(rect(x, y + 44.0, 140.0, 34.0), "Anti-zona morta", TEXT2);
+            if ui.stepper(&format!("pp-adz{i}"), rect(x + 150.0, y + 44.0, 130.0, 34.0), &mut adz, (0, 25), 1, "%") {
+                p.anti_deadzone[i] = adz as f32 / 100.0;
+                changed = true;
+            }
+            ui.tip(rect(x, y + 44.0, 280.0, 34.0), "Compensa a zona morta interna de jogos antigos, remapeando a saída para começar neste valor.");
+            let live_xy = live_input.map_or((0.0, 0.0), |inp| if i == 0 { (inp.lx, inp.ly) } else { (inp.rx, inp.ry) });
+            draw_stick_curve(ui, rect(x + w - 140.0, graph_y, 140.0, 90.0), p.zones[i], p.anti_deadzone[i], p.curve[i], live_xy);
+            y = graph_y + 98.0;
         } else {
             changed |= ui.switch(&format!("pp-hair{i}"), rect(x, y, w.min(320.0), 34.0), "Hair trigger", &mut p.hair[i - 2]);
             y += 40.0;
@@ -1143,9 +1326,26 @@ pub fn draw(ui: &mut Ui, app: &mut App, r: Rect, family: Family, tab: usize) {
                         4 => Trig::Buzz { start, power, hz: 10 },
                         _ => Trig::Pass,
                     };
+                    remap::preview_trig(Some(p.trig));
                     changed = true;
                 }
-                y += 44.0;
+                y += 42.0;
+                // Predefinições 1-clique com prévia imediata no controle.
+                let mut px = x;
+                for (pi, &(lbl, preset)) in TRIG_PRESETS.iter().enumerate() {
+                    let pw = Ui::pill_chip_w(lbl);
+                    if px > x && px + pw > x + w {
+                        px = x;
+                        y += 32.0;
+                    }
+                    if ui.pill_chip(&format!("pp-trpre-{t}-{pi}"), rect(px, y, pw, 26.0), lbl, p.trig[t] == preset, ACCENT) {
+                        p.trig[t] = preset;
+                        remap::preview_trig(Some(p.trig));
+                        changed = true;
+                    }
+                    px += pw + 6.0;
+                }
+                y += 36.0;
                 if !matches!(p.trig[t], Trig::Pass | Trig::Off) {
                     let (mut s0, mut pw, mut hz) = match p.trig[t] {
                         Trig::Rigid { start, power } | Trig::Click { start, power } => (start as u32 * 10, power as u32, 10),
@@ -1969,42 +2169,12 @@ fn profile_matches(p: &Profile, filter: usize, q_folded: &str) -> bool {
 /// Aba dedicada "Perfis de jogos": busca instantânea, filtros por pílula, assistente Acessível,
 /// lista mestre de perfis e painel de detalhes/associação com jogos e modelos.
 pub fn draw_profiles_tab(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pad: Option<&str>) {
-    let list = remap::profiles();
-    if list.is_empty() {
+    if poll_import_queue(ui, app) {
         return;
     }
-    let Some(ed) = app.pads.edit.as_mut() else { return };
-    // Fila de importação: mesma segurança de confirmação por programa.
-    if let Some((imp, queue, refused, open)) = ed.import.as_mut() {
-        if *open && !ui.asking() {
-            let i = queue.remove(0);
-            if !ui.answered("pp-imp") {
-                refused.push(i);
-            }
-            *open = false;
-        }
-        if !*open {
-            if let Some(&i) = queue.first() {
-                let path = imp.strings.get(i as usize).cloned().unwrap_or_default();
-                let q = if remap::link_ok(&path) { "O perfil {} quer abrir um link. Permitir?" } else { "O perfil {} quer abrir um programa. Permitir?" };
-                ui.ask("pp-imp", &tr(q).replace("{}", &imp.name), &path);
-                *open = true;
-            } else {
-                let (mut p, _, refused, _) = ed.import.take().unwrap();
-                for l in &mut p.layers {
-                    l.binds.retain(|b| !matches!(b.out, Out::Run(i) if refused.contains(&i)));
-                    l.keys.retain(|b| !matches!(b.out, Out::Run(i) if refused.contains(&i)));
-                }
-                if remap::save(&p) {
-                    ed.prof = remap::profiles().iter().position(|x| x.name == p.name).unwrap_or(0);
-                    ed.layer = 0;
-                    app.toast.info(&format!("Perfil {} importado", p.name));
-                } else {
-                    app.toast.info("Não deu para salvar o perfil.");
-                }
-                return;
-            }
-        }
+    let list = remap::profiles_arc();
+    if list.is_empty() {
+        return;
     }
     let Some(ed) = app.pads.edit.as_mut() else { return };
     let used = remap::profile_for(pad);
@@ -2114,10 +2284,13 @@ pub fn draw_profiles_tab(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pa
             }
             let mut ok = remap::save(&p_cur);
             if ok && rename {
-                for mut o in remap::profiles() {
-                    if let Some(x) = o.strings.iter_mut().find(|x| **x == old) {
-                        *x = name.clone();
-                        ok &= remap::save(&o);
+                for o in remap::profiles_arc().iter() {
+                    if o.strings.iter().any(|x| *x == old) {
+                        let mut copy = o.clone();
+                        for x in copy.strings.iter_mut().filter(|x| **x == old) {
+                            *x = name.clone();
+                        }
+                        ok &= remap::save(&copy);
                     }
                 }
                 if !remap::same_file(&old, &name) {
@@ -2133,7 +2306,7 @@ pub fn draw_profiles_tab(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pa
                 app.toast.info("Não deu para salvar o perfil.");
             }
             if let Some(ed) = app.pads.edit.as_mut() {
-                ed.prof = remap::profiles().iter().position(|x| x.name == name).unwrap_or(0);
+                ed.prof = remap::profiles_arc().iter().position(|x| x.name == name).unwrap_or(0);
                 ed.layer = 0;
             }
             done = true;
@@ -2189,28 +2362,48 @@ pub fn draw_profiles_tab(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pa
 
     let body_y = bar.bottom() + 12.0;
     let body_h = (r.bottom() - body_y).max(160.0);
-    let left_w = (r.w * 0.36).clamp(268.0, 360.0);
+    let left_w = (r.w * 0.36).clamp(304.0, 380.0);
     let left_r = rect(r.x, body_y, left_w, body_h);
     let right_r = rect(left_r.right() + 12.0, body_y, (r.w - left_w - 12.0).max(280.0), body_h);
 
-    // Painel esquerdo: lista de perfis filtrados + Importar/Exportar.
+    // Painel esquerdo: lista de perfis filtrados + Importar/Exportar + Pacote (área de transferência).
     ui.card(left_r);
-    let imp_w = (measure("Importar", 12.5, Weight::Regular, None).0 + 18.0).max(74.0);
-    let exp_w = (measure("Exportar", 12.5, Weight::Regular, None).0 + 18.0).max(74.0);
+    let imp_w = (measure("Importar", 12.0, Weight::Regular, None).0 + 14.0).max(66.0);
+    let exp_w = (measure("Exportar", 12.0, Weight::Regular, None).0 + 14.0).max(66.0);
+    let pkg_w = (measure("Pacote ▾", 12.0, Weight::Regular, None).0 + 14.0).max(68.0);
+    let pkg_x = left_r.right() - 10.0 - pkg_w;
+    let exp_x = pkg_x - 4.0 - exp_w;
+    let imp_x = exp_x - 4.0 - imp_w;
+    let title_w = (imp_x - left_r.x - 20.0).max(0.0);
     let left_title = format!("{} ({})", tr("Perfis"), filtered.len());
-    ui.c.text_fit_raw(
-        rect(left_r.x + 14.0, left_r.y + 12.0, (left_r.w - imp_w - exp_w - 36.0).max(70.0), 22.0),
-        &left_title,
-        15.0,
-        TEXT,
-        Align::Left,
-        Weight::Semibold,
-    );
-    if ui.button("pp-p-imp", rect(left_r.right() - 12.0 - exp_w - 6.0 - imp_w, left_r.y + 8.0, imp_w, 28.0), "Importar", false) {
+    if title_w > 12.0 {
+        ui.c.text_fit_raw(
+            rect(left_r.x + 14.0, left_r.y + 12.0, title_w, 22.0),
+            &left_title,
+            15.0,
+            TEXT,
+            Align::Left,
+            Weight::Semibold,
+        );
+    }
+    if ui.button("pp-p-imp", rect(imp_x, left_r.y + 8.0, imp_w, 28.0), "Importar", false) {
         return app.pad_profile_file(false);
     }
-    if ui.button("pp-p-exp", rect(left_r.right() - 12.0 - exp_w, left_r.y + 8.0, exp_w, 28.0), "Exportar", false) {
+    if ui.button("pp-p-exp", rect(exp_x, left_r.y + 8.0, exp_w, 28.0), "Exportar", false) {
         return app.pad_profile_file(true);
+    }
+    if ui.button("pp-p-pkg", rect(pkg_x, left_r.y + 8.0, pkg_w, 28.0), "Pacote ▾", false) {
+        ui.menu("pp-p-pkg-menu", &[("Copiar todos os perfis", true), ("Colar pacote de perfis", true)]);
+    }
+    match ui.menu_pick("pp-p-pkg-menu") {
+        Some(0) => {
+            let ok = crate::capture::copy_text(app.hub, &Profile::bundle_to_text(&list));
+            app.toast.info(&if ok { format!("Pacote de {} perfis copiado", list.len()) } else { "Não consegui copiar".into() });
+        }
+        Some(1) => {
+            paste_profile_bundle(ui, app);
+        }
+        _ => {}
     }
 
     let list_view = rect(left_r.x + 8.0, left_r.y + 44.0, left_r.w - 20.0, (left_r.h - 52.0).max(60.0));
@@ -2547,7 +2740,7 @@ pub fn draw_profiles_tab(ui: &mut Ui, app: &mut App, r: Rect, family: Family, pa
 
 #[cfg(test)]
 mod tests {
-    use super::action_key;
+    use super::*;
 
     #[test]
     fn actions_sort_by_section_then_name() {
@@ -2564,5 +2757,39 @@ mod tests {
         v.sort();
         let order: Vec<u8> = v.iter().map(|k| k.3).collect();
         assert_eq!(order, [2, 0, 3, 100, 101, 111, 15, 40]);
+    }
+
+    #[test]
+    fn bundle_import_queues_out_run_and_deduplicates_names() {
+        let existing = vec![Profile::desktop(), Profile::base()];
+        let mut p1 = Profile::empty("Base|Mal");
+        let r0 = remap::intern(&mut p1.strings, "C:/Windows/calc.exe").unwrap();
+        p1.layers[0].binds.push(Bind { button: pads::A, with: 0, when: When::Press, out: Out::Run(r0) });
+        p1.layers[0].keys.push(Bind { button: 65, with: 0, when: When::Press, out: Out::Run(r0) });
+
+        let mut p2 = Profile::empty("Base");
+        let r1 = remap::intern(&mut p2.strings, "https://example.com").unwrap();
+        p2.layers[0].binds.push(Bind { button: pads::B, with: 0, when: When::Press, out: Out::Run(r1) });
+
+        let mut ed = Editor::default();
+        enqueue_imports(&mut ed, &existing, vec![p1, p2]);
+        let (first, runs, refused, open) = ed.import.as_ref().unwrap();
+        assert!(!first.name.contains('|'));
+        assert_eq!(runs, &[r0]);
+        assert!(refused.is_empty() && !open);
+        assert_eq!(ed.import_queue.len(), 1);
+        assert_ne!(ed.import_queue[0].name, "Base");
+        assert_eq!(collect_runs(&ed.import_queue[0]), vec![r1]);
+
+        // Nomes longos (58 chars) com várias duplicatas respeitam o limite de 60 caracteres de `Profile::parse`.
+        let long = "A".repeat(58);
+        let existing_long = vec![Profile::empty(&long)];
+        let mut ed2 = Editor::default();
+        enqueue_imports(&mut ed2, &existing_long, vec![Profile::empty(&long), Profile::empty(&long), Profile::empty(&long)]);
+        let n0 = ed2.import.as_ref().unwrap().0.name.clone();
+        let n1 = ed2.import_queue[0].name.clone();
+        let n2 = ed2.import_queue[1].name.clone();
+        assert!(n0.chars().count() <= 60 && n1.chars().count() <= 60 && n2.chars().count() <= 60);
+        assert!(n0 != n1 && n1 != n2 && n0 != n2);
     }
 }

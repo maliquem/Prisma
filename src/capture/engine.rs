@@ -627,7 +627,6 @@ fn run(mut cfg: Settings, rx: Receiver<Cmd>, status: &Status, info: &std::sync::
                             status.recording.store(false, Ordering::Relaxed);
                             super::set_capture_notice("Gravação encerrada automaticamente: menos de 500 MB livres no disco.");
                             if cfg.replay_secs == 0 {
-                                quit = true;
                                 break;
                             }
                         }
