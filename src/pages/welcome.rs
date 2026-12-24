@@ -1,6 +1,7 @@
 //! Boas-vindas: três escolhas marcadas por padrão e as da cópia e do Shift+Del desmarcadas, aplicadas de uma vez só;
-//! depois, a lista de funções (todas ligadas), que vale na hora.
+//! depois, a lista de funções (com 4 perfis prontos em 1 clique), que vale na hora.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use super::*;
@@ -9,6 +10,148 @@ use crate::startup::Plan;
 
 thread_local! {
     static FUNCS_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Preset {
+    GamingPerf,
+    ProdQuiet,
+    Full,
+    Essential,
+}
+
+impl Preset {
+    const ALL: [Preset; 4] = [
+        Preset::GamingPerf,
+        Preset::ProdQuiet,
+        Preset::Full,
+        Preset::Essential,
+    ];
+
+    fn label(self) -> Cow<'static, str> {
+        match self {
+            Self::GamingPerf => ui_text("Jogos & Desempenho", "Gaming & Performance", "Juegos y Rendimiento"),
+            Self::ProdQuiet => ui_text("Produtividade & Silêncio", "Productivity & Quiet", "Productividad y Silencio"),
+            Self::Full => ui_text("Completo", "Full", "Completo"),
+            Self::Essential => ui_text("Essencial", "Essential", "Esencial"),
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Self::GamingPerf => VIOLET,
+            Self::ProdQuiet => OK,
+            Self::Full => ACCENT,
+            Self::Essential => WARN,
+        }
+    }
+}
+
+fn ui_text(pt: &'static str, en: &'static str, es: &'static str) -> Cow<'static, str> {
+    match crate::i18n::lang() {
+        crate::i18n::PT => Cow::Borrowed(pt),
+        crate::i18n::EN => Cow::Borrowed(en),
+        crate::i18n::ES => Cow::Borrowed(es),
+        _ => {
+            let t = crate::i18n::tr(pt);
+            if t.as_ref() != pt {
+                t
+            } else {
+                Cow::Borrowed(en)
+            }
+        }
+    }
+}
+
+fn preset_enabled(preset: Preset, page: Page) -> bool {
+    if ALWAYS.contains(&page) {
+        return true;
+    }
+    match preset {
+        Preset::Full => true,
+        Preset::GamingPerf => matches!(
+            page,
+            Page::Monitor
+                | Page::Performance
+                | Page::Storage
+                | Page::Search
+                | Page::Diag
+                | Page::Updates
+                | Page::Optimize
+                | Page::Energy
+                | Page::Games
+                | Page::Meter
+                | Page::Fullscreen
+                | Page::Hdr
+                | Page::Nvidia
+                | Page::Capture
+                | Page::Share
+                | Page::Shaders
+                | Page::Volume
+                | Page::Controllers
+                | Page::Shortcuts
+                | Page::Widget
+                | Page::Adjust
+        ),
+        Preset::ProdQuiet => matches!(
+            page,
+            Page::Monitor
+                | Page::Performance
+                | Page::Storage
+                | Page::Analyze
+                | Page::Search
+                | Page::Startup
+                | Page::Services
+                | Page::Uninstall
+                | Page::Diag
+                | Page::Tweaks
+                | Page::Tools
+                | Page::Copies
+                | Page::Downloads
+                | Page::Backup
+                | Page::Updates
+                | Page::Energy
+                | Page::Volume
+                | Page::Shortcuts
+                | Page::Reminders
+                | Page::Adjust
+        ),
+        Preset::Essential => matches!(
+            page,
+            Page::Monitor
+                | Page::Performance
+                | Page::Storage
+                | Page::Analyze
+                | Page::Search
+                | Page::Diag
+                | Page::Updates
+                | Page::Optimize
+                | Page::Volume
+                | Page::Adjust
+        ),
+    }
+}
+
+fn apply_preset_to_cfg(cfg: &mut crate::config::Config, preset: Preset) -> Vec<(Page, bool)> {
+    let mut changed = Vec::new();
+    for &p in &ACTION_PAGES {
+        if ALWAYS.contains(&p) || !exists(p) {
+            continue;
+        }
+        let target = preset_enabled(preset, p);
+        if is_on(cfg, p) != target {
+            set_on(cfg, p, target);
+            changed.push((p, target));
+        }
+    }
+    changed
+}
+
+fn matches_preset(cfg: &crate::config::Config, preset: Preset) -> bool {
+    ACTION_PAGES
+        .iter()
+        .filter(|&&p| exists(p) && !ALWAYS.contains(&p))
+        .all(|&p| is_on(cfg, p) == preset_enabled(preset, p))
 }
 
 #[derive(Clone, Copy)]
@@ -232,7 +375,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, full: Rect) {
     }
 }
 
-/// Segundo passo: o que fica ligado. Cada marca vale na hora; Continuar aplica o primeiro passo.
+/// Segundo passo: o que fica ligado. Perfis rápidos de 1 clique no topo e personalização livre abaixo.
 fn draw_funcs(ui: &mut Ui, app: &mut App, full: Rect, c: Choices) {
     let mut query = FUNCS_QUERY.with(|q| q.borrow().clone());
 
@@ -267,14 +410,62 @@ fn draw_funcs(ui: &mut Ui, app: &mut App, full: Rect, c: Choices) {
     ui.search("w-func-q", rect(bar.x + 14.0, bar.y + 10.0, search_w, 34.0), &mut query, "Filtrar funções…");
     if !query.is_empty() && ui.button("w-func-clr", rect(bar.x + 14.0 + search_w + 6.0, bar.y + 10.0, clear_w, 34.0), "✕", false) {
         query.clear();
+        ui.s.needs_redraw = true;
     }
     if query != q_prev {
         ui.reset_scroll("funcs");
     }
 
+    // Faixa de 4 perfis rápidos em 1 clique com largura dinâmica por idioma (PT / EN / ES).
+    let preset_y = bar.bottom() + 8.0;
+    let preset_lbl = ui_text("Perfis rápidos:", "Quick presets:", "Perfiles rápidos:");
+    let lbl_w = measure_raw(&preset_lbl, 12.0, Weight::Semibold);
+    let mut presets: Vec<(Preset, Cow<'static, str>, f32)> = Vec::with_capacity(Preset::ALL.len());
+    let mut px = lbl_w + 10.0;
+    let mut rows = 1usize;
+    for preset in Preset::ALL {
+        let lbl = preset.label();
+        let pw = Ui::pill_chip_raw_w(&lbl);
+        if px > 0.0 && px + pw > w {
+            rows += 1;
+            px = 0.0;
+        }
+        px += pw + 8.0;
+        presets.push((preset, lbl, pw));
+    }
+    let preset_h = rows as f32 * 28.0 + (rows.saturating_sub(1)) as f32 * 6.0;
+    ui.c.text_raw(rect(x, preset_y, lbl_w + 4.0, 28.0), &preset_lbl, 12.0, MUTED, Align::Left, Weight::Semibold);
+
+    let active_p = Preset::ALL.into_iter().find(|&p| matches_preset(&app.cfg, p));
+    let mut cx = x + lbl_w + 10.0;
+    let mut cy = preset_y;
+    const PRESET_KEYS: [&str; 4] = ["w-pre-0", "w-pre-1", "w-pre-2", "w-pre-3"];
+    for (idx, (preset, lbl, pw)) in presets.into_iter().enumerate() {
+        if cx > x && cx + pw > x + w {
+            cx = x;
+            cy += 34.0;
+        }
+        let pr = rect(cx, cy, pw, 28.0);
+        if ui.pill_chip_raw(PRESET_KEYS[idx], pr, &lbl, active_p == Some(preset), preset.color()) {
+            let changed = apply_preset_to_cfg(&mut app.cfg, preset);
+            if !changed.is_empty() {
+                app.cfg.save();
+                for (page, on) in changed {
+                    app.sync_func(page, on);
+                }
+                app.register_hotkeys();
+                app.apply_pads();
+                app.refresh_page();
+            }
+            ui.s.needs_redraw = true;
+        }
+        cx += pw + 8.0;
+    }
+
     let bottom = full.h - 20.0 - 44.0;
     let div_y = bottom - 12.0;
-    let list_r = rect(x, bar.bottom() + 10.0, w, (div_y - bar.bottom() - 18.0).max(120.0));
+    let list_top = preset_y + preset_h + 10.0;
+    let list_r = rect(x, list_top, w, (div_y - list_top - 8.0).max(120.0));
     let ql = query.trim().to_lowercase();
     let any_match = ql.is_empty()
         || NAV.iter().any(|n| {
@@ -340,5 +531,39 @@ mod tests {
         assert!(!paste_after(false, false));
         assert!(paste_after(true, false));
         assert!(paste_after(false, true));
+    }
+
+    #[test]
+    fn presets_toggle_expected_module_bitmasks_and_keep_always_on() {
+        let mut cfg = crate::config::Config::default();
+
+        let _ = apply_preset_to_cfg(&mut cfg, Preset::Essential);
+        assert!(matches_preset(&cfg, Preset::Essential));
+        assert!(is_on(&cfg, Page::Monitor));
+        assert!(is_on(&cfg, Page::Adjust));
+        assert!(is_on(&cfg, Page::Optimize));
+        assert!(is_on(&cfg, Page::Diag));
+        assert!(!is_on(&cfg, Page::Shaders));
+        assert!(!is_on(&cfg, Page::Backup));
+
+        let _ = apply_preset_to_cfg(&mut cfg, Preset::GamingPerf);
+        assert!(matches_preset(&cfg, Preset::GamingPerf));
+        assert!(is_on(&cfg, Page::Games));
+        assert!(is_on(&cfg, Page::Meter));
+        assert!(is_on(&cfg, Page::Shaders));
+        assert!(!is_on(&cfg, Page::Backup));
+        assert!(!is_on(&cfg, Page::Reminders));
+
+        let _ = apply_preset_to_cfg(&mut cfg, Preset::ProdQuiet);
+        assert!(matches_preset(&cfg, Preset::ProdQuiet));
+        assert!(is_on(&cfg, Page::Backup));
+        assert!(is_on(&cfg, Page::Reminders));
+        assert!(is_on(&cfg, Page::Downloads));
+        assert!(!is_on(&cfg, Page::Meter));
+        assert!(!is_on(&cfg, Page::Shaders));
+
+        let _ = apply_preset_to_cfg(&mut cfg, Preset::Full);
+        assert!(matches_preset(&cfg, Preset::Full));
+        assert!(cfg.funcs_off.is_empty());
     }
 }

@@ -1,8 +1,10 @@
 //! Novidades: o CHANGELOG.md, o mesmo do GitHub, desenhado aqui dentro.
 //! Depois de atualizar, mostra todas as versões entre a última aberta e a atual,
-//! com busca instantânea, cartão Hero da versão atual e alternância PT-BR / EN.
+//! com busca instantânea zero-alloc, filtros por categoria, cartão Hero e alternância PT-BR / EN.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use super::*;
 use crate::i18n::tr;
@@ -12,60 +14,284 @@ use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
 const LOG: &str = include_str!("../../CHANGELOG.md");
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Category {
+    All,
+    Perf,
+    Games,
+    Audio,
+    System,
+    Fixes,
+}
+
+impl Category {
+    const ALL: [Category; 6] = [
+        Category::All,
+        Category::Perf,
+        Category::Games,
+        Category::Audio,
+        Category::System,
+        Category::Fixes,
+    ];
+
+    fn idx(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Perf => 1,
+            Self::Games => 2,
+            Self::Audio => 3,
+            Self::System => 4,
+            Self::Fixes => 5,
+        }
+    }
+
+    fn label(self) -> Cow<'static, str> {
+        match self {
+            Self::All => ui_text("Todos", "All", "Todos"),
+            Self::Perf => ui_text("Desempenho", "Performance", "Rendimiento"),
+            Self::Games => ui_text("Jogos", "Games", "Juegos"),
+            Self::Audio => ui_text("Áudio", "Audio", "Audio"),
+            Self::System => ui_text("Sistema", "System", "Sistema"),
+            Self::Fixes => ui_text("Correções", "Fixes", "Correcciones"),
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Self::All => ACCENT,
+            Self::Perf => WARN,
+            Self::Games => VIOLET,
+            Self::Audio => OK,
+            Self::System => TEXT2,
+            Self::Fixes => REC,
+        }
+    }
+}
+
 struct LocalState {
     query: String,
+    category: Category,
     lang_override: Option<bool>,
-    last_app_en: Option<bool>,
+    last_app_lang: Option<u8>,
 }
 
 thread_local! {
     static LOCAL: RefCell<LocalState> = const {
         RefCell::new(LocalState {
             query: String::new(),
+            category: Category::All,
             lang_override: None,
-            last_app_en: None,
+            last_app_lang: None,
         })
     };
 }
 
-/// Remove acentos latinos comuns e converte para minúsculas para busca instantânea.
-fn fold_ascii(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| c.to_lowercase())
-        .map(|c| match c {
-            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
-            _ => c,
-        })
-        .collect()
-}
-
-/// Versões publicadas, da mais nova para a mais antiga. Cada item é "inglês / português".
-fn versions() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
-    let mut out: Vec<(&str, Vec<(&str, &str)>)> = Vec::new();
-    for line in LOG.lines() {
-        let line = line.trim_end();
-        if let Some(v) = line.strip_prefix("## ") {
-            out.push((v.trim(), Vec::new()));
-        } else if let (Some(item), Some(last)) = (line.strip_prefix("- "), out.last_mut()) {
-            last.1.push(item.split_once(" / ").unwrap_or((item, item)));
+fn ui_text(pt: &'static str, en: &'static str, es: &'static str) -> Cow<'static, str> {
+    match crate::i18n::lang() {
+        crate::i18n::PT => Cow::Borrowed(pt),
+        crate::i18n::EN => Cow::Borrowed(en),
+        crate::i18n::ES => Cow::Borrowed(es),
+        _ => {
+            let t = crate::i18n::tr(pt);
+            if t.as_ref() != pt {
+                t
+            } else {
+                Cow::Borrowed(en)
+            }
         }
     }
-    // O que ainda não saiu fica de fora: o número dele não existe.
-    out.retain(|v| v.0.starts_with(|c: char| c.is_ascii_digit()));
-    out
+}
+
+fn default_doc_en(lang: u8) -> bool {
+    !matches!(lang, crate::i18n::PT | crate::i18n::ES)
+}
+
+fn fold_into(s: &str, out: &mut Vec<u8>) {
+    out.clear();
+    crate::sys::index::fold(s, out);
+}
+
+fn contains_folded(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn has_any(hay: &[u8], keys: &[&[u8]]) -> bool {
+    keys.iter().any(|k| hay.windows(k.len()).any(|w| w == *k))
+}
+
+fn heading_slice(item: &str) -> &str {
+    if let Some(rest) = item.strip_prefix("**") {
+        if let Some((head, _)) = rest.split_once("**") {
+            return head;
+        }
+    }
+    item
+}
+
+fn has_word(hay: &[u8], tok: &[u8]) -> bool {
+    if tok.is_empty() || hay.len() < tok.len() {
+        return false;
+    }
+    hay.windows(tok.len()).enumerate().any(|(i, w)| {
+        if w != tok {
+            return false;
+        }
+        let left_ok = i == 0 || !hay[i - 1].is_ascii_alphanumeric();
+        let right_idx = i + tok.len();
+        let right_ok = right_idx == hay.len() || !hay[right_idx].is_ascii_alphanumeric();
+        left_ok && right_ok
+    })
+}
+
+fn classify_folded(hay: &[u8]) -> Option<Category> {
+    const AUDIO_SUB: &[&[u8]] = &[b"audio", b"equaliz", b"sound", b"volume", b"wasapi", b"duck"];
+    const AUDIO_WORD: &[&[u8]] = &[b"apo", b"som", b"mic"];
+    const FIXES_SUB: &[&[u8]] = &[
+        b"fixed",
+        b"corrig",
+        b"reliability",
+        b"estabilidade",
+        b"hardening",
+        b"endurecimento",
+        b"eliminat",
+        b"zerado",
+        b"fim dos",
+        b"no black",
+        b"consistent",
+        b"consistente",
+        b"recovery",
+        b"recuperacao",
+        b"timeout",
+    ];
+    const FIXES_WORD: &[&[u8]] = &[b"fix"];
+    const PERF_SUB: &[&[u8]] = &[
+        b"performance",
+        b"desempenho",
+        b"speed",
+        b"velocidade",
+        b"instant",
+        b"0 mb",
+        b"vram",
+        b"power",
+        b"energia",
+        b"responsiv",
+        b"o(1)",
+        b"frame pacing",
+        b"latenc",
+    ];
+    const GAMES_SUB: &[&[u8]] = &[
+        b"game",
+        b"jogo",
+        b"meter",
+        b"medidor",
+        b"limiter",
+        b"limitador",
+        b"framepacing",
+        b"shader",
+        b"steam",
+        b"controller",
+        b"controle",
+        b"nvenc",
+        b"dlss",
+        b"fullscreen",
+        b"swapchain",
+        b"engine",
+    ];
+    const GAMES_WORD: &[&[u8]] = &[b"hdr", b"vrr"];
+    const SYSTEM_SUB: &[&[u8]] = &[
+        b"backup",
+        b"drive",
+        b"torrent",
+        b"download",
+        b"diag",
+        b"smart",
+        b"disk",
+        b"disco",
+        b"shortcut",
+        b"atalho",
+        b"reminder",
+        b"lembrete",
+        b"export",
+        b"import",
+        b"redesign",
+        b"update",
+        b"atualiz",
+        b"signing",
+        b"explorer",
+        b"share",
+        b"compartilh",
+        b"launcher",
+        b"build",
+        b"docum",
+    ];
+    const SYSTEM_WORD: &[&[u8]] = &[b"ci", b"pipe"];
+
+    if has_any(hay, AUDIO_SUB) || AUDIO_WORD.iter().any(|w| has_word(hay, w)) {
+        Some(Category::Audio)
+    } else if has_any(hay, FIXES_SUB) || FIXES_WORD.iter().any(|w| has_word(hay, w)) {
+        Some(Category::Fixes)
+    } else if has_any(hay, PERF_SUB) {
+        Some(Category::Perf)
+    } else if has_any(hay, GAMES_SUB) || GAMES_WORD.iter().any(|w| has_word(hay, w)) {
+        Some(Category::Games)
+    } else if has_any(hay, SYSTEM_SUB) || SYSTEM_WORD.iter().any(|w| has_word(hay, w)) {
+        Some(Category::System)
+    } else {
+        None
+    }
+}
+
+fn classify_item(item_en: &str, item_pt: &str, buf: &mut Vec<u8>) -> Category {
+    let head_en = heading_slice(item_en);
+    fold_into(head_en, buf);
+    if let Some(cat) = classify_folded(buf) {
+        return cat;
+    }
+    if item_pt != item_en {
+        fold_into(heading_slice(item_pt), buf);
+        if let Some(cat) = classify_folded(buf) {
+            return cat;
+        }
+    }
+    fold_into(item_en, buf);
+    if let Some(cat) = classify_folded(buf) {
+        return cat;
+    }
+    if item_pt != item_en {
+        fold_into(item_pt, buf);
+        if let Some(cat) = classify_folded(buf) {
+            return cat;
+        }
+    }
+    Category::System
+}
+
+type VersionEntry = (&'static str, Vec<(&'static str, &'static str)>);
+
+/// Versões publicadas, da mais nova para a mais antiga. Cada item é "inglês / português".
+fn versions() -> &'static [VersionEntry] {
+    static CACHE: OnceLock<Vec<VersionEntry>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out: Vec<VersionEntry> = Vec::new();
+        for line in LOG.lines() {
+            let line = line.trim_end();
+            if let Some(v) = line.strip_prefix("## ") {
+                out.push((v.trim(), Vec::new()));
+            } else if let (Some(item), Some(last)) = (line.strip_prefix("- "), out.last_mut()) {
+                last.1.push(item.split_once(" / ").unwrap_or((item, item)));
+            }
+        }
+        // O que ainda não saiu fica de fora: o número dele não existe.
+        out.retain(|v| v.0.starts_with(|c: char| c.is_ascii_digit()));
+        out
+    })
 }
 
 /// As versões depois de `from` até a atual. Vazio quando nada mudou para quem usa.
-fn since(from: Option<&str>) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+fn since(from: Option<&str>) -> Vec<&'static VersionEntry> {
     let cur = current();
     versions()
-        .into_iter()
+        .iter()
         .filter(|v| !is_newer(v.0, &cur) && from.is_none_or(|f| is_newer(v.0, f)))
         .collect()
 }
@@ -91,6 +317,8 @@ pub struct Layout {
     w: f32,
     from: Option<String>,
     query: String,
+    category: Category,
+    cat_counts: [usize; 6],
     height: f32,
     ver_count: usize,
     item_count: usize,
@@ -104,9 +332,12 @@ fn add(out: &mut Layout, y: &mut f32, kind: Kind, s: &str, size: f32, width: f32
     *y += h + after;
 }
 
-fn build(en: bool, w: f32, from: Option<String>, query: &str) -> Layout {
+fn build(en: bool, w: f32, from: Option<String>, query: &str, category: Category) -> Layout {
     let list = since(from.as_deref());
-    let needle = fold_ascii(query.trim());
+    let mut needle_buf = Vec::with_capacity(64);
+    let mut hay_buf = Vec::with_capacity(512);
+    fold_into(query.trim(), &mut needle_buf);
+
     // Folga para a barra de rolagem, que fica na borda direita.
     let inner_w = (w - 16.0).max(120.0);
     let mut out = Layout {
@@ -114,23 +345,43 @@ fn build(en: bool, w: f32, from: Option<String>, query: &str) -> Layout {
         w,
         from,
         query: query.to_string(),
+        category,
+        cat_counts: [0; 6],
         height: 0.0,
         ver_count: 0,
         item_count: 0,
         blocks: Vec::new(),
     };
     let mut y = 0.0;
+    let mut matched_items: Vec<(&'static str, &'static str)> = Vec::new();
+
     for (v, items) in list {
-        let ver_match = !needle.is_empty() && fold_ascii(v).contains(&needle);
-        let matched: Vec<(&'static str, &'static str)> = if needle.is_empty() || ver_match {
-            items
-        } else {
-            items
-                .into_iter()
-                .filter(|(item_en, item_pt)| fold_ascii(item_pt).contains(&needle) || fold_ascii(item_en).contains(&needle))
-                .collect()
-        };
-        if matched.is_empty() {
+        fold_into(v, &mut hay_buf);
+        let ver_match = !needle_buf.is_empty() && contains_folded(&hay_buf, &needle_buf);
+        matched_items.clear();
+
+        for &(item_en, item_pt) in items {
+            let text_ok = if needle_buf.is_empty() || ver_match {
+                true
+            } else {
+                fold_into(item_pt, &mut hay_buf);
+                contains_folded(&hay_buf, &needle_buf) || {
+                    fold_into(item_en, &mut hay_buf);
+                    contains_folded(&hay_buf, &needle_buf)
+                }
+            };
+            if !text_ok {
+                continue;
+            }
+            let cat = classify_item(item_en, item_pt, &mut hay_buf);
+            out.cat_counts[0] += 1;
+            out.cat_counts[cat.idx()] += 1;
+            if category == Category::All || cat == category {
+                matched_items.push((item_en, item_pt));
+            }
+        }
+
+        if matched_items.is_empty() {
             continue;
         }
         let first = out.ver_count == 0;
@@ -138,11 +389,11 @@ fn build(en: bool, w: f32, from: Option<String>, query: &str) -> Layout {
             y += 24.0;
         }
         out.ver_count += 1;
-        out.item_count += matched.len();
+        out.item_count += matched_items.len();
         let label = if en { format!("Version {v}") } else { format!("Versão {v}") };
         let tw = measure_raw(&label, 18.5, Weight::Semibold);
         add(&mut out, &mut y, Kind::Version(v, first, tw), &label, 18.5, inner_w, 10.0);
-        for (item_en, item_pt) in matched {
+        for &(item_en, item_pt) in &matched_items {
             add(&mut out, &mut y, Kind::Item, if en { item_en } else { item_pt }, 14.0, inner_w - 18.0, 9.0);
         }
     }
@@ -159,14 +410,14 @@ fn badge_raw_w(label: &str) -> f32 {
 }
 
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    let app_en = crate::i18n::is_english();
-    let (mut query, en) = LOCAL.with(|st| {
+    let app_lang = crate::i18n::lang();
+    let (mut query, mut category, en) = LOCAL.with(|st| {
         let mut s = st.borrow_mut();
-        if s.last_app_en != Some(app_en) {
-            s.last_app_en = Some(app_en);
+        if s.last_app_lang != Some(app_lang) {
+            s.last_app_lang = Some(app_lang);
             s.lang_override = None;
         }
-        (s.query.clone(), s.lang_override.unwrap_or(app_en))
+        (s.query.clone(), s.category, s.lang_override.unwrap_or_else(|| default_doc_en(app_lang)))
     });
 
     let cur_ver = current();
@@ -259,20 +510,67 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.search("news-q", rect(bar.x + 14.0, bar.y + 10.0, search_w, 34.0), &mut query, "Filtrar notas de versão…");
     if !query.is_empty() && ui.button("news-q-clr", rect(bar.x + 14.0 + search_w + 6.0, bar.y + 10.0, clear_w, 34.0), "✕", false) {
         query.clear();
+        ui.s.needs_redraw = true;
     }
     if query != q_prev {
         ui.reset_scroll("news");
     }
 
+    // ===================== PÍLULAS DE CATEGORIA =====================
+    let cat_y = bar.bottom() + 8.0;
+    let body_w_est = (w - 40.0).max(120.0);
+    let mut n = match app.news.take() {
+        Some(n)
+            if n.en == en
+                && (n.w - body_w_est).abs() < 0.5
+                && n.from == app.news_from
+                && n.query == query
+                && n.category == category =>
+        {
+            n
+        }
+        _ => build(en, body_w_est, app.news_from.clone(), &query, category),
+    };
+
+    let mut cat_labels: Vec<(Category, String, f32)> = Vec::with_capacity(Category::ALL.len());
+    let mut cat_rows = 1usize;
+    let mut cx = 0.0f32;
+    for cat in Category::ALL {
+        let lbl = format!("{} ({})", cat.label(), n.cat_counts[cat.idx()]);
+        let pw = Ui::pill_chip_raw_w(&lbl);
+        if cx > 0.0 && cx + pw > w {
+            cat_rows += 1;
+            cx = 0.0;
+        }
+        cx += pw + 8.0;
+        cat_labels.push((cat, lbl, pw));
+    }
+    let cat_h = cat_rows as f32 * 28.0 + (cat_rows.saturating_sub(1)) as f32 * 6.0;
+    let mut px = x;
+    let mut py = cat_y;
+    const CAT_KEYS: [&str; 6] = ["news-cat-0", "news-cat-1", "news-cat-2", "news-cat-3", "news-cat-4", "news-cat-5"];
+    for (i, (cat, lbl, pw)) in cat_labels.into_iter().enumerate() {
+        if px > x && px + pw > x + w {
+            px = x;
+            py += 34.0;
+        }
+        let pr = rect(px, py, pw, 28.0);
+        if ui.pill_chip_raw(CAT_KEYS[i], pr, &lbl, category == cat, cat.color()) && category != cat {
+            category = cat;
+            ui.reset_scroll("news");
+            ui.s.needs_redraw = true;
+            n = build(en, body_w_est, app.news_from.clone(), &query, category);
+        }
+        px += pw + 8.0;
+    }
+
     // ===================== HISTÓRICO DE VERSÕES =====================
-    let body_card = rect(x, bar.bottom() + 10.0, w, (a.h - bar.bottom() - 28.0).max(140.0));
+    let body_card = rect(x, cat_y + cat_h + 8.0, w, (a.h - (cat_y + cat_h + 8.0) - 20.0).max(140.0));
     ui.card(body_card);
     let body = body_card.inset_xy(20.0, 14.0);
-
-    let n = match app.news.take() {
-        Some(n) if n.en == en && (n.w - body.w).abs() < 0.5 && n.from == app.news_from && n.query == query => n,
-        _ => build(en, body.w, app.news_from.clone(), &query),
-    };
+    if (n.w - body.w).abs() >= 0.5 {
+        n = build(en, body.w, app.news_from.clone(), &query, category);
+    }
 
     // Contador na barra de busca (desenhado após build para refletir exatamente os resultados filtrados)
     let cnt_x = bar.x + 14.0 + search_w + if clear_w > 0.0 { clear_w + 16.0 } else { 12.0 };
@@ -317,7 +615,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         ui.end_scroll();
     }
 
-    LOCAL.with(|st| st.borrow_mut().query = query);
+    LOCAL.with(|st| {
+        let mut st = st.borrow_mut();
+        st.query = query;
+        st.category = category;
+    });
     app.news = Some(n);
 }
 
@@ -330,6 +632,53 @@ mod tests {
         let list = versions();
         assert!(!list.is_empty());
         assert!(list.iter().all(|(v, _)| v.starts_with(|c: char| c.is_ascii_digit())));
-        assert_eq!(fold_ascii("Versão / Configuração"), "versao / configuracao");
+        let mut buf = Vec::new();
+        fold_into("Versão / Configuração", &mut buf);
+        assert_eq!(buf, b"versao / configuracao");
+    }
+
+    #[test]
+    fn category_classifier_separates_audio_games_perf_fixes_and_system() {
+        let mut buf = Vec::new();
+        assert_eq!(
+            classify_item("**Audio APO, UI**: drains delay rings", "**Áudio APO**: drena anéis", &mut buf),
+            Category::Audio
+        );
+        assert_eq!(
+            classify_item("**Meter (Limiter 2.0 & Games)**: compact list", "**Medidor e Jogos**: lista", &mut buf),
+            Category::Games
+        );
+        assert_eq!(
+            classify_item("**Prisma 3.0 UI redesign (0 MB dedicated VRAM)**:", "**Redesign**: 0 MB VRAM", &mut buf),
+            Category::Perf
+        );
+        assert_eq!(
+            classify_item("**Global shortcuts reliability**: fixed drops", "**Atalhos**: estabilidade", &mut buf),
+            Category::Fixes
+        );
+        assert_eq!(
+            classify_item("**Backup — Torrent → Drive**: archive files", "**Backup — Torrent**: envia", &mut buf),
+            Category::System
+        );
+        assert_eq!(
+            classify_item(
+                "**Reproducible builds, CI & full 3.1 documentation**: tracks Cargo.lock",
+                "**Builds reproduzíveis, CI e documentação**: versiona Cargo.lock",
+                &mut buf
+            ),
+            Category::System
+        );
+        assert!(!has_word(b"dynamic", b"mic"));
+        assert!(!has_word(b"somente", b"som"));
+        assert!(has_word(b"prisma-apo", b"apo"));
+    }
+
+    #[test]
+    fn default_doc_lang_keeps_pt_for_pt_and_es_and_en_for_others() {
+        assert!(!default_doc_en(crate::i18n::PT));
+        assert!(!default_doc_en(crate::i18n::ES));
+        assert!(default_doc_en(crate::i18n::EN));
+        assert!(default_doc_en(crate::i18n::RU));
+        assert!(default_doc_en(crate::i18n::ZH));
     }
 }

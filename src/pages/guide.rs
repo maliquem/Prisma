@@ -1,8 +1,9 @@
 //! Guia: o mesmo texto de docs/guide, que o GitHub mostra, desenhado aqui dentro.
-//! Layout mestre-detalhe responsivo com busca instantânea, alternância PT/EN,
-//! cartão Hero com atalho para a página do capítulo e navegação anterior/próximo.
+//! Layout mestre-detalhe responsivo com busca instantânea zero-alloc, contagem e destaque de acertos,
+//! alternância inteligente PT/EN/ES, cartão Hero com atalho para a página e navegação anterior/próximo.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use super::*;
 use crate::i18n::tr;
@@ -32,7 +33,7 @@ const INDEX_ROW: f32 = 31.0;
 struct LocalState {
     query: String,
     lang_override: Option<bool>,
-    last_app_en: Option<bool>,
+    last_app_lang: Option<u8>,
 }
 
 thread_local! {
@@ -40,7 +41,7 @@ thread_local! {
         RefCell::new(LocalState {
             query: String::new(),
             lang_override: None,
-            last_app_en: None,
+            last_app_lang: None,
         })
     };
 }
@@ -60,6 +61,7 @@ struct Block {
     y: f32,
     h: f32,
     w: f32,
+    matched: bool,
 }
 
 struct Section {
@@ -67,6 +69,7 @@ struct Section {
     title: &'static str,
     y: f32,
     has_image: bool,
+    match_count: usize,
     target: Option<Page>,
 }
 
@@ -80,72 +83,86 @@ pub struct Layout {
     sections: Vec<Section>,
 }
 
-/// Remove acentos latinos comuns e converte para minúsculas para busca instantânea.
-fn fold_ascii(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| c.to_lowercase())
-        .map(|c| match c {
-            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
-            _ => c,
-        })
-        .collect()
+fn default_doc_en(lang: u8) -> bool {
+    !matches!(lang, crate::i18n::PT | crate::i18n::ES)
 }
 
-/// Mapeia o título real de cada capítulo em GUIA.md / GUIDE.md para a página correspondente.
+fn fold_into(s: &str, out: &mut Vec<u8>) {
+    out.clear();
+    crate::sys::index::fold(s, out);
+}
+
+fn contains_folded(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Mapeia o título real de cada capítulo em GUIA.md / GUIDE.md (e equivalentes ES) para a página correspondente.
 fn chapter_target(title: &str) -> Option<Page> {
     match title {
-        "Primeiros passos" | "Getting started" => Some(Page::Home),
-        "Guia e Reportar bug" | "Guide and Report a bug" | "Reportar bug" | "Report a bug" => Some(Page::Report),
+        "Primeiros passos" | "Getting started" | "Primeros pasos" => Some(Page::Home),
+        "Guia e Reportar bug"
+        | "Guide and Report a bug"
+        | "Guía y Reportar bug"
+        | "Guía e Informar un error"
+        | "Reportar bug"
+        | "Report a bug"
+        | "Informar un error"
+        | "Reportar error" => Some(Page::Report),
         "Monitor" => Some(Page::Monitor),
-        "Desempenho" | "Performance" => Some(Page::Performance),
-        "Jogos" | "Games" | "Prisma Launcher" => Some(Page::Games),
+        "Desempenho" | "Performance" | "Rendimiento" => Some(Page::Performance),
+        "Jogos" | "Games" | "Juegos" | "Prisma Launcher" => Some(Page::Games),
         "Medidor" | "Meter" => Some(Page::Meter),
-        "Discos e redes" | "Disks and networks" => Some(Page::Storage),
-        "Espaço em disco" | "Disk space" => Some(Page::Analyze),
-        "Pesquisar" | "Search" => Some(Page::Search),
-        "Inicialização" | "Startup" => Some(Page::Startup),
-        "Serviços" | "Services" => Some(Page::Services),
+        "Discos e redes" | "Disks and networks" | "Discos y redes" => Some(Page::Storage),
+        "Espaço em disco" | "Disk space" | "Espacio en disco" => Some(Page::Analyze),
+        "Pesquisar" | "Search" | "Buscar" => Some(Page::Search),
+        "Inicialização" | "Startup" | "Inicio" => Some(Page::Startup),
+        "Serviços" | "Services" | "Servicios" => Some(Page::Services),
         "Desinstalar" | "Uninstall" => Some(Page::Uninstall),
-        "Ajustes do Windows" | "Windows tweaks" => Some(Page::Tweaks),
-        "Ferramentas" | "Tools" => Some(Page::Tools),
-        "Cópias" | "Copies" => Some(Page::Copies),
+        "Ajustes do Windows" | "Windows tweaks" | "Ajustes de Windows" => Some(Page::Tweaks),
+        "Ferramentas" | "Tools" | "Herramientas" => Some(Page::Tools),
+        "Cópias" | "Copies" | "Copias" => Some(Page::Copies),
+        "Downloads" | "Descargas" => Some(Page::Downloads),
         "Backup" => Some(Page::Backup),
-        "Atualizações seguras" | "Safe updates" => Some(Page::Updates),
-        "Otimizar" | "Optimize" => Some(Page::Optimize),
-        "Energia" | "Power" => Some(Page::Energy),
+        "Atualizações seguras" | "Safe updates" | "Actualizaciones seguras" => Some(Page::Updates),
+        "Otimizar" | "Optimize" | "Optimizar" => Some(Page::Optimize),
+        "Energia" | "Power" | "Energía" => Some(Page::Energy),
         "Fullscreenizer" => Some(Page::Fullscreen),
         "Shaders" => Some(Page::Shaders),
-        "Som" | "Sound" => Some(Page::Volume),
+        "Som" | "Sound" | "Sonido" => Some(Page::Volume),
         "HDR" => Some(Page::Hdr),
         "Driver NVIDIA" | "NVIDIA driver" => Some(Page::Nvidia),
         "Captura" | "Capture" => Some(Page::Capture),
-        "Compartilhar tela" | "Share screen" => Some(Page::Share),
-        "Controles" | "Controllers" => Some(Page::Controllers),
+        "Compartilhar tela" | "Share screen" | "Compartir pantalla" => Some(Page::Share),
+        "Controles" | "Controllers" | "Mandos" => Some(Page::Controllers),
         "Widget" => Some(Page::Widget),
-        "Configurações" | "Settings" => Some(Page::Adjust),
-        "Atualizações" | "Updates" => Some(Page::News),
-        "Atalhos" | "Shortcuts" => Some(Page::Shortcuts),
+        "Lembretes" | "Reminders" | "Recordatorios" => Some(Page::Reminders),
+        "Diagnóstico" | "Diagnostics" | "Diagnósticos" => Some(Page::Diag),
+        "Configurações" | "Settings" | "Configuración" => Some(Page::Adjust),
+        "Atualizações" | "Updates" | "Actualizaciones" => Some(Page::News),
+        "Atalhos" | "Shortcuts" | "Atajos" => Some(Page::Shortcuts),
         _ => None,
     }
 }
 
-/// Largura e altura gravadas no começo de todo PNG. As imagens vêm em escala 2.
-fn png_size(d: &[u8]) -> (f32, f32) {
-    let read = |i: usize| u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as f32 / 2.0;
-    (read(16), read(20))
+/// Valida cabeçalho PNG + IHDR (dimensões em `1..=16384`) e devolve tamanho em escala 2×.
+fn png_size(d: &[u8]) -> Option<(f32, f32)> {
+    if d.len() < 24 || &d[0..8] != b"\x89PNG\r\n\x1a\n" || &d[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([d[16], d[17], d[18], d[19]]);
+    let h = u32::from_be_bytes([d[20], d[21], d[22], d[23]]);
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return None;
+    }
+    Some((w as f32 / 2.0, h as f32 / 2.0))
 }
 
 /// Texto com a distância até o bloco seguinte.
-fn add(out: &mut Layout, y: &mut f32, kind: Kind, s: &str, size: f32, width: f32, after: f32) {
+#[allow(clippy::too_many_arguments)]
+fn add(out: &mut Layout, y: &mut f32, kind: Kind, s: &str, size: f32, width: f32, after: f32, matched: bool) {
     let layout = rich_layout(s, size, width.max(80.0));
     let h = layout.as_ref().map_or(0.0, layout_height);
-    out.blocks.push(Block { kind, layout, y: *y, h, w: width });
+    out.blocks.push(Block { kind, layout, y: *y, h, w: width, matched });
     *y += h + after;
 }
 
@@ -176,10 +193,48 @@ fn parse_chapters(src: &'static str) -> Vec<RawChapter> {
     chapters
 }
 
+fn chapters_for(en: bool) -> &'static [RawChapter] {
+    static PT_CH: OnceLock<Vec<RawChapter>> = OnceLock::new();
+    static EN_CH: OnceLock<Vec<RawChapter>> = OnceLock::new();
+    if en {
+        EN_CH.get_or_init(|| parse_chapters(EN))
+    } else {
+        PT_CH.get_or_init(|| parse_chapters(PT))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ParsedKind {
+    Sub,
+    SubBullet,
+    Bullet,
+    Image,
+    Text,
+}
+
+fn parse_line(line: &str) -> Option<(ParsedKind, &str)> {
+    if let Some(s) = line.strip_prefix("### ") {
+        Some((ParsedKind::Sub, s))
+    } else if let Some(s) = line.strip_prefix("  - ") {
+        Some((ParsedKind::SubBullet, s))
+    } else if let Some(s) = line.strip_prefix("- ") {
+        Some((ParsedKind::Bullet, s))
+    } else if let Some(s) = line.strip_prefix("![") {
+        Some((ParsedKind::Image, s))
+    } else if !line.is_empty() && !line.starts_with('#') && !line.starts_with('[') {
+        Some((ParsedKind::Text, line))
+    } else {
+        None
+    }
+}
+
 fn build(en: bool, w: f32, query: &str) -> Layout {
-    let chapters = parse_chapters(if en { EN } else { PT });
+    let chapters = chapters_for(en);
     let total_chapters = chapters.len();
-    let needle = fold_ascii(query.trim());
+    let mut needle_buf = Vec::with_capacity(64);
+    let mut hay_buf = Vec::with_capacity(512);
+    fold_into(query.trim(), &mut needle_buf);
+    let has_query = !needle_buf.is_empty();
     let text_w = (w - 14.0).max(160.0);
 
     let mut out = Layout {
@@ -192,15 +247,37 @@ fn build(en: bool, w: f32, query: &str) -> Layout {
         sections: Vec::new(),
     };
     let mut y = 0.0;
+    let mut parsed_lines: Vec<(ParsedKind, &'static str, bool)> = Vec::new();
 
     for ch in chapters {
-        if !needle.is_empty() {
-            let matches_title = fold_ascii(ch.title).contains(&needle);
-            let matches_body = !matches_title && ch.lines.iter().any(|l| fold_ascii(l).contains(&needle));
-            if !matches_title && !matches_body {
-                continue;
+        let title_match = if has_query {
+            fold_into(ch.title, &mut hay_buf);
+            contains_folded(&hay_buf, &needle_buf)
+        } else {
+            false
+        };
+
+        parsed_lines.clear();
+        let mut line_matches = 0usize;
+        for &line in &ch.lines {
+            let Some((pk, s)) = parse_line(line) else { continue };
+            let m = if has_query && !matches!(pk, ParsedKind::Image) {
+                fold_into(s, &mut hay_buf);
+                contains_folded(&hay_buf, &needle_buf)
+            } else {
+                false
+            };
+            if m {
+                line_matches += 1;
             }
+            parsed_lines.push((pk, s, m));
         }
+
+        let match_count = usize::from(title_match) + line_matches;
+        if has_query && match_count == 0 {
+            continue;
+        }
+
         let first = out.sections.is_empty();
         if !first {
             y += 26.0;
@@ -210,29 +287,36 @@ fn build(en: bool, w: f32, query: &str) -> Layout {
             title: ch.title,
             y,
             has_image: ch.has_image,
+            match_count,
             target: chapter_target(ch.title),
         });
-        add(&mut out, &mut y, Kind::Section(first), ch.title, 19.0, text_w, 10.0);
+        add(&mut out, &mut y, Kind::Section(first), ch.title, 19.0, text_w, 10.0, title_match);
 
-        for line in ch.lines {
-            if let Some(s) = line.strip_prefix("### ") {
-                y += 8.0;
-                add(&mut out, &mut y, Kind::Sub, s, 15.0, text_w, 6.0);
-            } else if let Some(s) = line.strip_prefix("  - ") {
-                add(&mut out, &mut y, Kind::SubBullet, s, 13.5, text_w - 34.0, 5.0);
-            } else if let Some(s) = line.strip_prefix("- ") {
-                add(&mut out, &mut y, Kind::Bullet, s, 14.0, text_w - 18.0, 6.0);
-            } else if let Some(s) = line.strip_prefix("![") {
-                let name = s.split_once("](").map_or("", |p| p.1).trim_end_matches(')');
-                let Some((key, data)) = IMAGES.iter().find(|i| i.0 == name) else { continue };
-                let (iw, ih) = png_size(data);
-                let dw = iw.min((text_w - 8.0).max(80.0));
-                let h = dw * ih / iw;
-                y += 8.0;
-                out.blocks.push(Block { kind: Kind::Image(key, data), layout: None, y, h, w: dw });
-                y += h + 16.0;
-            } else if !line.is_empty() && !line.starts_with('#') && !line.starts_with('[') {
-                add(&mut out, &mut y, Kind::Text, line, 14.0, text_w, 9.0);
+        for &(pk, s, m) in &parsed_lines {
+            match pk {
+                ParsedKind::Sub => {
+                    y += 8.0;
+                    add(&mut out, &mut y, Kind::Sub, s, 15.0, text_w, 6.0, m);
+                }
+                ParsedKind::SubBullet => {
+                    add(&mut out, &mut y, Kind::SubBullet, s, 13.5, text_w - 34.0, 5.0, m);
+                }
+                ParsedKind::Bullet => {
+                    add(&mut out, &mut y, Kind::Bullet, s, 14.0, text_w - 18.0, 6.0, m);
+                }
+                ParsedKind::Image => {
+                    let name = s.split_once("](").map_or("", |p| p.1).trim_end_matches(')');
+                    let Some((key, data)) = IMAGES.iter().find(|i| i.0 == name) else { continue };
+                    let Some((iw, ih)) = png_size(data) else { continue };
+                    let dw = iw.min((text_w - 8.0).max(80.0));
+                    let h = dw * ih / iw;
+                    y += 8.0;
+                    out.blocks.push(Block { kind: Kind::Image(key, data), layout: None, y, h, w: dw, matched: false });
+                    y += h + 16.0;
+                }
+                ParsedKind::Text => {
+                    add(&mut out, &mut y, Kind::Text, s, 14.0, text_w, 9.0, m);
+                }
             }
         }
     }
@@ -241,15 +325,48 @@ fn build(en: bool, w: f32, query: &str) -> Layout {
     out
 }
 
+fn button_prism_raw(ui: &mut Ui, key: &str, r: Rect, label: &str, on: bool) -> bool {
+    let hover = on && ui.is_hover(r);
+    let clicked = on && ui.hit_as(key, r, label, crate::ui::a11y::Role::Button, None);
+    if on {
+        let boost = if hover { 0.12 } else { 0.0 };
+        ui.c.round_grad_v(r, 9.0, ACCENT_LIGHT.lerp(WHITE, boost), ACCENT_DEEP.lerp(WHITE, boost));
+        if r.w > 20.0 {
+            ui.c.line(r.x + 9.0, r.y + 1.0, r.right() - 9.0, r.y + 1.0, WHITE.alpha(0.24), 1.0);
+        }
+        ui.c.text_fit_raw(rect(r.x + 8.0, r.y, r.w - 16.0, r.h), label, 13.5, ON_ACCENT, Align::Center, Weight::Semibold);
+    } else {
+        ui.c.round(r, 9.0, LINE);
+        ui.c.text_fit_raw(rect(r.x + 8.0, r.y, r.w - 16.0, r.h), label, 13.5, MUTED, Align::Center, Weight::Semibold);
+    }
+    clicked
+}
+
+fn button_nav_raw(ui: &mut Ui, key: &str, r: Rect, label: &str, on: bool) -> bool {
+    let hover = on && ui.is_hover(r);
+    let clicked = on && ui.hit_as(key, r, label, crate::ui::a11y::Role::Button, None);
+    let bg = if !on {
+        SIDE
+    } else if hover {
+        rgb(0x283042)
+    } else {
+        CARD2
+    };
+    ui.c.round(r, 9.0, bg);
+    ui.c.round_line(r, 9.0, if !on { BORDER } else if hover { BORDER2 } else { BORDER }, 1.0);
+    ui.c.text_fit_raw(rect(r.x + 6.0, r.y, r.w - 12.0, r.h), label, 14.0, if on { TEXT } else { MUTED }, Align::Center, Weight::Regular);
+    clicked
+}
+
 pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
-    let app_en = crate::i18n::is_english();
+    let app_lang = crate::i18n::lang();
     let (mut query, en) = LOCAL.with(|st| {
         let mut s = st.borrow_mut();
-        if s.last_app_en != Some(app_en) {
-            s.last_app_en = Some(app_en);
+        if s.last_app_lang != Some(app_lang) {
+            s.last_app_lang = Some(app_lang);
             s.lang_override = None;
         }
-        (s.query.clone(), s.lang_override.unwrap_or(app_en))
+        (s.query.clone(), s.lang_override.unwrap_or_else(|| default_doc_en(app_lang)))
     });
 
     // Cabeçalho com alternância PT/EN e botão condicional Voltar (quando aberto pelas Boas-vindas)
@@ -301,6 +418,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.search("guide-q", rect(idx_card.x + s_pad, idx_card.y + 10.0, search_w, 34.0), &mut query, "Buscar no guia…");
     if !query.is_empty() && ui.button("guide-q-clr", rect(idx_card.x + s_pad + search_w + 6.0, idx_card.y + 10.0, clear_w, 34.0), "✕", false) {
         query.clear();
+        ui.s.needs_redraw = true;
     }
     if query != q_prev {
         ui.reset_scroll("guide");
@@ -312,10 +430,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let hero = rect(body_x, top, body_w, 62.0);
     let body_card = rect(body_x, hero.bottom() + 10.0, body_w, (h - hero.h - 10.0).max(140.0));
 
-    let banner_msg = if query.trim().is_empty() {
-        String::new()
+    let q_trimmed = query.trim();
+    let search_active = !q_trimmed.is_empty();
+    let banner_msg = if search_active {
+        format!("{}: \"{}\"", tr("Filtro ativo"), q_trimmed)
     } else {
-        format!("{}: \"{}\"", tr("Filtro ativo"), query.trim())
+        String::new()
     };
     let footer_h = 48.0;
     let content_inner_w = (body_card.w - 40.0).max(160.0);
@@ -328,7 +448,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     // Contador no índice esquerdo
     let cap_y = idx_card.y + 52.0;
     let cap_txt = format!("{} ({}/{})", tr("Capítulos"), g.sections.len(), g.total_chapters);
-    let filt_w = if !query.trim().is_empty() {
+    let filt_w = if search_active {
         measure("Filtrado", 11.5, Weight::Semibold, None).0 + 4.0
     } else {
         0.0
@@ -341,7 +461,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         Align::Left,
         Weight::Semibold,
     );
-    if !query.trim().is_empty() {
+    if search_active {
         ui.c.text_fit(rect(idx_card.right() - 12.0 - filt_w, cap_y, filt_w, 18.0), "Filtrado", 11.5, ACCENT, Align::Right, Weight::Semibold);
     }
 
@@ -386,8 +506,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let mut hrx = hero.right() - 14.0;
     if let (Some(target_page), Some(lbl)) = (open_target, open_label) {
         hrx -= open_w;
-        if ui.button_prism("guide-open", rect(hrx, hero.y + 14.0, open_w, 34.0), &lbl, true) {
+        if button_prism_raw(ui, "guide-open", rect(hrx, hero.y + 14.0, open_w, 34.0), &lbl, true) {
             app.page = target_page;
+            app.refresh_page();
             ui.s.needs_redraw = true;
         }
         hrx -= 10.0;
@@ -399,7 +520,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     ui.card(body_card);
     let mut body_top = body_card.y + 14.0;
 
-    if !query.trim().is_empty() && !g.sections.is_empty() {
+    if search_active && !g.sections.is_empty() {
         let info = format!(
             "{} ({} {})",
             banner_msg,
@@ -412,11 +533,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     }
 
     let foot_y = body_card.bottom() - footer_h;
-    let body = rect(body_card.x + 20.0, body_top, content_inner_w, (foot_y - body_top - 8.0).max(60.0));
+    // Deixa 6 px de folga à esquerda dentro do clip para a barra de destaque não ser cortada por push_clip.
+    let body = rect(body_card.x + 14.0, body_top, content_inner_w + 6.0, (foot_y - body_top - 8.0).max(60.0));
+    let text_x = body.x + 6.0;
 
     if g.sections.is_empty() {
         ui.c.text_wrap(
-            rect(body.x, body.y + 8.0, body.w, 40.0),
+            rect(text_x, body.y + 8.0, content_inner_w, 40.0),
             "Nenhum capítulo corresponde à busca.",
             13.5,
             MUTED,
@@ -428,38 +551,48 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
         let seen = ui.scroll_y();
         for b in g.blocks.iter().filter(|b| b.y + b.h >= seen - 24.0 && b.y <= seen + body.h + 24.0) {
             let y = body.y + b.y;
+            if search_active && b.matched && b.layout.is_some() {
+                let hx = match b.kind {
+                    Kind::Bullet => text_x + 14.0,
+                    Kind::SubBullet => text_x + 30.0,
+                    _ => body.x,
+                };
+                let hw = (b.w + 10.0).min((body.right() - hx).max(8.0));
+                ui.c.round(rect(hx, y - 2.0, hw, b.h + 4.0), 5.0, ACCENT.alpha(0.09));
+                ui.c.round(rect(hx, y + 1.0, 2.5, (b.h - 2.0).max(4.0)), 1.25, ACCENT.alpha(0.85));
+            }
             match (&b.kind, &b.layout) {
                 (Kind::Image(key, data), _) => {
-                    let ir = rect(body.x + 2.0, y, b.w, b.h);
+                    let ir = rect(text_x + 2.0, y, b.w, b.h);
                     ui.c.round(ir.inset(-2.0), 8.0, BG);
                     ui.png(key, data, ir);
                     ui.c.round_line(ir.inset(-2.0), 8.0, BORDER, 1.0);
                 }
                 (Kind::Section(first), Some(l)) => {
                     if !first {
-                        ui.c.line(body.x, y - 13.0, body.right() - 14.0, y - 13.0, LINE, 1.0);
+                        ui.c.line(text_x, y - 13.0, body.right() - 14.0, y - 13.0, LINE, 1.0);
                     }
-                    ui.c.draw_layout(l, body.x, y, ACCENT);
+                    ui.c.draw_layout(l, text_x, y, ACCENT);
                 }
                 (Kind::Sub, Some(l)) => {
-                    ui.c.draw_layout(l, body.x, y, TEXT);
+                    ui.c.draw_layout(l, text_x, y, TEXT);
                 }
                 (Kind::Bullet, Some(l)) => {
-                    ui.c.circle(body.x + 6.0, y + 10.0, 2.5, ACCENT.alpha(0.85));
-                    ui.c.draw_layout(l, body.x + 18.0, y, TEXT2);
+                    ui.c.circle(text_x + 6.0, y + 10.0, 2.5, ACCENT.alpha(0.85));
+                    ui.c.draw_layout(l, text_x + 18.0, y, TEXT2);
                 }
                 (Kind::SubBullet, Some(l)) => {
-                    ui.c.circle(body.x + 22.0, y + 10.0, 2.0, MUTED);
-                    ui.c.draw_layout(l, body.x + 34.0, y, TEXT2);
+                    ui.c.circle(text_x + 22.0, y + 10.0, 2.0, MUTED);
+                    ui.c.draw_layout(l, text_x + 34.0, y, TEXT2);
                 }
-                (_, Some(l)) => ui.c.draw_layout(l, body.x, y, TEXT2),
+                (_, Some(l)) => ui.c.draw_layout(l, text_x, y, TEXT2),
                 _ => {}
             }
         }
         ui.end_scroll();
     }
 
-    // Rodapé anterior / próximo capítulo
+    // Rodapé anterior / próximo capítulo (texto já pronto sem duplo `tr()`)
     let seen = ui.scroll_y_of("guide");
     let current = g.sections.iter().rposition(|s| s.y <= seen + 12.0).unwrap_or(0);
     ui.c.line(body_card.x + 16.0, foot_y, body_card.right() - 16.0, foot_y, LINE, 1.0);
@@ -476,12 +609,12 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
     let nav_max = ((body_card.w - 48.0) / 2.0).clamp(110.0, 240.0);
     let prev_w = (measure_raw(&prev_lbl, 13.0, Weight::Regular) + 24.0).clamp(100.0, nav_max);
     let next_w = (measure_raw(&next_lbl, 13.0, Weight::Regular) + 24.0).clamp(100.0, nav_max);
-    if ui.button_ex("guide-prev", rect(body_card.x + 16.0, foot_y + 8.0, prev_w, 32.0), &prev_lbl, false, prev_sec.is_some()) {
+    if button_nav_raw(ui, "guide-prev", rect(body_card.x + 16.0, foot_y + 8.0, prev_w, 32.0), &prev_lbl, prev_sec.is_some()) {
         if let Some(s) = prev_sec {
             ui.set_scroll("guide", s.y);
         }
     }
-    if ui.button_ex("guide-next", rect(body_card.right() - 16.0 - next_w, foot_y + 8.0, next_w, 32.0), &next_lbl, false, next_sec.is_some()) {
+    if button_nav_raw(ui, "guide-next", rect(body_card.right() - 16.0 - next_w, foot_y + 8.0, next_w, 32.0), &next_lbl, next_sec.is_some()) {
         if let Some(s) = next_sec {
             ui.set_scroll("guide", s.y);
         }
@@ -503,8 +636,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
                 ui.c.round(r, 7.0, CARD2.alpha(0.55));
             }
             let img_room = if sec.has_image { 16.0 } else { 0.0 };
+            let mut count_room = 0.0f32;
+            if search_active && sec.match_count > 0 {
+                let cnt = sec.match_count.to_string();
+                let cw = (measure_raw(&cnt, 10.5, Weight::Semibold) + 12.0).max(20.0);
+                let br = rect(r.right() - 6.0 - img_room - cw, r.y + (r.h - 18.0) / 2.0, cw, 18.0);
+                ui.c.round(br, 9.0, ACCENT.alpha(0.16));
+                ui.c.round_line(br, 9.0, ACCENT.alpha(0.36), 1.0);
+                ui.c.text_raw(br, &cnt, 10.5, ACCENT, Align::Center, Weight::Semibold);
+                count_room = cw + 6.0;
+            }
             ui.c.text_fit_raw(
-                rect(r.x + 12.0, r.y, (r.w - 18.0 - img_room).max(40.0), r.h),
+                rect(r.x + 12.0, r.y, (r.w - 18.0 - img_room - count_room).max(40.0), r.h),
                 sec.title,
                 13.0,
                 if on { TEXT } else { TEXT2 },
@@ -529,14 +672,59 @@ pub fn draw(ui: &mut Ui, app: &mut App, a: Rect) {
 mod tests {
     use super::*;
 
+    fn make_test_png(w: u32, h: u32) -> Vec<u8> {
+        let mut d = Vec::with_capacity(24);
+        d.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        d.extend_from_slice(&13u32.to_be_bytes());
+        d.extend_from_slice(b"IHDR");
+        d.extend_from_slice(&w.to_be_bytes());
+        d.extend_from_slice(&h.to_be_bytes());
+        d
+    }
+
     #[test]
-    fn fold_and_chapter_targets_match_pt_and_en() {
-        assert_eq!(fold_ascii("Atualizações e Cópias"), "atualizacoes e copias");
+    fn fold_and_chapter_targets_match_pt_en_and_es() {
+        let mut buf = Vec::new();
+        fold_into("Atualizações e Cópias", &mut buf);
+        assert_eq!(buf, b"atualizacoes e copias");
+
         assert_eq!(chapter_target("Medidor"), Some(Page::Meter));
         assert_eq!(chapter_target("Meter"), Some(Page::Meter));
+        assert_eq!(chapter_target("Lembretes"), Some(Page::Reminders));
+        assert_eq!(chapter_target("Reminders"), Some(Page::Reminders));
+        assert_eq!(chapter_target("Recordatorios"), Some(Page::Reminders));
+        assert_eq!(chapter_target("Diagnóstico"), Some(Page::Diag));
+        assert_eq!(chapter_target("Diagnostics"), Some(Page::Diag));
         assert_eq!(chapter_target("Configurações"), Some(Page::Adjust));
         assert_eq!(chapter_target("Settings"), Some(Page::Adjust));
+        assert_eq!(chapter_target("Configuración"), Some(Page::Adjust));
         assert_eq!(chapter_target("Limites gerais"), None);
         assert_eq!(parse_chapters(PT).len(), parse_chapters(EN).len());
+    }
+
+    #[test]
+    fn png_size_validates_signature_ihdr_and_bounds() {
+        assert_eq!(png_size(&[]), None);
+        assert_eq!(png_size(&[0u8; 23]), None);
+        let mut bad_sig = make_test_png(200, 100);
+        bad_sig[0] = b'X';
+        assert_eq!(png_size(&bad_sig), None);
+        let mut bad_chunk = make_test_png(200, 100);
+        bad_chunk[12..16].copy_from_slice(b"IDAT");
+        assert_eq!(png_size(&bad_chunk), None);
+        assert_eq!(png_size(&make_test_png(0, 100)), None);
+        assert_eq!(png_size(&make_test_png(100, 0)), None);
+        assert_eq!(png_size(&make_test_png(16385, 100)), None);
+        assert_eq!(png_size(&make_test_png(16384, 16384)), Some((8192.0, 8192.0)));
+        assert_eq!(png_size(&make_test_png(800, 600)), Some((400.0, 300.0)));
+    }
+
+    #[test]
+    fn default_doc_lang_keeps_pt_for_pt_and_es_and_en_for_others() {
+        assert!(!default_doc_en(crate::i18n::PT));
+        assert!(!default_doc_en(crate::i18n::ES));
+        assert!(default_doc_en(crate::i18n::EN));
+        assert!(default_doc_en(crate::i18n::RU));
+        assert!(default_doc_en(crate::i18n::ZH));
     }
 }
