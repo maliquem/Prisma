@@ -352,14 +352,18 @@ unsafe impl Send for ShmChannel {}
 unsafe impl Sync for ShmChannel {}
 
 impl ShmChannel {
-    /// Opens or creates a named shared-memory mapping and associated Win32 wakeup events.
+    /// Opens or creates a named shared-memory mapping and associated Win32 wakeup events,
+    /// restricting newly created kernel objects to the current user SID (`D:P(A;;GA;;;{sid})`).
     pub fn open_named(shm_name: &str, cmd_ev_name: &str, tel_ev_name: &str) -> Option<Self> {
         unsafe {
+            let sec = crate::sys::UserOnlySecurity::current_user();
+            let sa = sec.as_ref().map(|s| s.attributes());
+            let sa_ptr = sa.as_ref().map(|a| a as *const _);
             let size = std::mem::size_of::<ShmLayout>();
             let wname = HSTRING::from(shm_name);
             let mapping = match CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                None,
+                sa_ptr,
                 PAGE_READWRITE,
                 (size >> 32) as u32,
                 size as u32,
@@ -384,7 +388,7 @@ impl ShmChannel {
             }
             let open_ev = |name: &str| -> Option<HANDLE> {
                 let wn = HSTRING::from(name);
-                CreateEventW(None, false, false, PCWSTR(wn.as_ptr()))
+                CreateEventW(sa_ptr, false, false, PCWSTR(wn.as_ptr()))
                     .ok()
                     .filter(|h| !h.is_invalid())
                     .or_else(|| {
@@ -864,5 +868,59 @@ mod tests {
         assert_eq!(got[0].1, "k1");
         assert_eq!(got[1].1, "k2");
         assert_eq!(since, ts as u128);
+    }
+
+    #[test]
+    fn shm_and_events_carry_current_user_protected_dacl() {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+            SE_KERNEL_OBJECT,
+        };
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+        let ch = test_channel("dacl");
+        let sid = crate::sys::current_user_sid().expect("current user SID");
+
+        let check_handle = |h: HANDLE, label: &str| {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let err = unsafe {
+                GetSecurityInfo(
+                    h,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&mut sd),
+                )
+            };
+            assert_eq!(err, ERROR_SUCCESS, "{label}");
+            let mut sddl = PWSTR::null();
+            unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    sd,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut sddl,
+                    None,
+                )
+                .unwrap();
+            }
+            let text = unsafe { sddl.to_string().unwrap() };
+            unsafe {
+                LocalFree(Some(HLOCAL(sddl.0.cast())));
+                LocalFree(Some(HLOCAL(sd.0)));
+            }
+            assert!(text.starts_with("D:P"), "{label}: {text}");
+            assert!(text.contains(&sid), "{label}: {text}");
+            assert!(!text.contains(";;;WD)") && !text.contains(";;;BU)"), "{label}: {text}");
+        };
+
+        check_handle(ch.mapping, "shm mapping");
+        check_handle(ch.cmd_ev.expect("cmd_ev"), "cmd_ev");
+        check_handle(ch.tel_ev.expect("tel_ev"), "tel_ev");
     }
 }

@@ -415,9 +415,12 @@ unsafe fn bits(bm: HBITMAP, bpp: u16) -> Option<(u32, u32, u32, Vec<u8>)> {
     let pitch = (w * bpp as u32).div_ceil(32) * 4;
     let mut buf = vec![0u8; (pitch * h) as usize];
     let mut bi = Bmi { head: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: bpp, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
-    let dc = GetDC(None);
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
     let n = GetDIBits(dc, bm, 0, h, Some(buf.as_mut_ptr() as *mut _), &mut bi as *mut Bmi as *mut BITMAPINFO, DIB_RGB_COLORS);
-    ReleaseDC(None, dc);
+    let _ = DeleteDC(dc);
     (n == h as i32).then_some((w, h, pitch, buf))
 }
 
@@ -460,6 +463,10 @@ unsafe fn build(s: &Shape) -> Option<HCURSOR> {
         }
     }
     let mask = CreateBitmap(w as i32, h as i32, 1, 1, Some(and.as_ptr() as *const _));
+    if mask.is_invalid() {
+        let _ = DeleteObject(color.into());
+        return None;
+    }
     let ii = ICONINFO { fIcon: false.into(), xHotspot: s.hot.0 as u32, yHotspot: s.hot.1 as u32, hbmMask: mask, hbmColor: color };
     let c = CreateIconIndirect(&ii);
     let _ = DeleteObject(color.into());
@@ -650,12 +657,28 @@ mod tests {
 
     #[test]
     fn cursor_de_verdade_vira_formato_e_volta() {
+        let non_blank = |w: u32, h: u32, invert: bool| -> Shape {
+            let mut color = vec![0u8; (w * h * 4) as usize];
+            for px in color.chunks_exact_mut(4) {
+                px.copy_from_slice(&[255, 255, 255, 255]);
+            }
+            let inv = invert.then(|| {
+                let mut v = vec![0u8; (w * h * 4) as usize];
+                v[..4].copy_from_slice(&[255, 255, 255, 255]);
+                v
+            });
+            Shape { img: CursorImage { w, h, color, invert: inv }, hot: (1, 1) }
+        };
         unsafe {
             let arrow = LoadCursorW(None, IDC_ARROW).unwrap();
             let s = shape_of(arrow).expect("a seta do Windows");
             assert!(s.img.w >= 16 && s.img.h >= 16);
             let ibeam = shape_of(LoadCursorW(None, IDC_IBEAM).unwrap()).expect("o cursor de texto");
-            for x in [&s, &ibeam] {
+            // Se o cursor do sistema estiver oculto no momento (ex.: digitação/KVM), usa amostra
+            // não-transparente equivalente para testar o ciclo CreateIconIndirect/shape_of sem flake.
+            let c1 = if blank(&s) { non_blank(s.img.w, s.img.h, false) } else { s };
+            let c2 = if blank(&ibeam) { non_blank(ibeam.img.w, ibeam.img.h, true) } else { ibeam };
+            for x in [&c1, &c2] {
                 for f in [1.0, 0.5] {
                     let c = to_cursor(x, f).expect("cursor daqui");
                     // O Windows guarda o cursor no tamanho pedido.

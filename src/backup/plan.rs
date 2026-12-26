@@ -233,16 +233,63 @@ pub fn inside(rel: &str, dir: &str) -> bool {
     matches!(rc.next(), None | Some('\\'))
 }
 
+/// Como [`inside`], avaliando `join(parent_rel, name)` contra `dir` sem alocar uma `String` combinada.
+#[inline]
+pub fn inside_joined(parent_rel: &str, name: &str, dir: &str) -> bool {
+    if parent_rel.is_empty() {
+        return inside(name, dir);
+    }
+    if parent_rel.is_ascii() && name.is_ascii() && dir.is_ascii() {
+        let (pb, nb, db) = (parent_rel.as_bytes(), name.as_bytes(), dir.as_bytes());
+        if db.len() <= pb.len() {
+            return inside(parent_rel, dir);
+        }
+        let total = pb.len() + 1 + nb.len();
+        if db.len() > total {
+            return false;
+        }
+        if !pb.eq_ignore_ascii_case(&db[..pb.len()]) || db[pb.len()] != b'\\' {
+            return false;
+        }
+        let rem = &db[pb.len() + 1..];
+        return nb.len() >= rem.len()
+            && nb[..rem.len()].eq_ignore_ascii_case(rem)
+            && (nb.len() == rem.len() || nb[rem.len()] == b'\\');
+    }
+    let mut rc = parent_rel.chars().chain(std::iter::once('\\')).chain(name.chars());
+    for dc in dir.chars() {
+        match rc.next() {
+            Some(c) if char_eq_fold(c, dc) => {}
+            _ => return false,
+        }
+    }
+    matches!(rc.next(), None | Some('\\'))
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len() && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// `dir\name` (só `name` na raiz).
 pub fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.into() } else { format!("{dir}\\{name}") }
 }
 
-/// Filtro pré-compilado de exclusões separando prefixos ancorados (`\Sub\Pasta`), nomes exatos e curingas.
+/// Filtro pré-compilado de exclusões separando prefixos ancorados (`\Sub\Pasta`) de padrões de segmento
+/// (exatos, prefixo `foo*`, sufixo `*.tmp` e curingas genéricos), permitindo testar `entry_name` antes
+/// de montar o caminho relativo.
 #[derive(Clone, Debug, Default)]
 pub struct ExclusionMatcher {
     anchored: Vec<String>,
     exact_ascii: Vec<String>,
+    prefix_ascii: Vec<String>,
+    suffix_ascii: Vec<String>,
     globs: Vec<String>,
 }
 
@@ -250,33 +297,84 @@ impl ExclusionMatcher {
     pub fn new(excl: &[String]) -> Self {
         let mut anchored = Vec::new();
         let mut exact_ascii = Vec::new();
+        let mut prefix_ascii = Vec::new();
+        let mut suffix_ascii = Vec::new();
         let mut globs = Vec::new();
         for p in excl {
             if let Some(a) = p.strip_prefix('\\').map(|a| a.trim_end_matches('\\')) {
                 if !a.is_empty() {
                     anchored.push(a.to_string());
                 }
-            } else if p.is_ascii() && !p.contains(['*', '?']) {
-                exact_ascii.push(p.clone());
+            } else if p.is_ascii() {
+                if !p.contains(['*', '?']) {
+                    exact_ascii.push(p.clone());
+                } else if let Some(suf) = p.strip_prefix('*') {
+                    if !suf.is_empty() && !suf.contains(['*', '?']) {
+                        suffix_ascii.push(suf.to_string());
+                    } else {
+                        globs.push(p.clone());
+                    }
+                } else if let Some(pre) = p.strip_suffix('*') {
+                    if !pre.is_empty() && !pre.contains(['*', '?']) {
+                        prefix_ascii.push(pre.to_string());
+                    } else {
+                        globs.push(p.clone());
+                    }
+                } else {
+                    globs.push(p.clone());
+                }
             } else {
                 globs.push(p.clone());
             }
         }
-        Self { anchored, exact_ascii, globs }
+        Self { anchored, exact_ascii, prefix_ascii, suffix_ascii, globs }
+    }
+
+    #[inline]
+    fn has_segment_patterns(&self) -> bool {
+        !(self.exact_ascii.is_empty()
+            && self.prefix_ascii.is_empty()
+            && self.suffix_ascii.is_empty()
+            && self.globs.is_empty())
+    }
+
+    /// Testa apenas um único segmento (nome de arquivo ou pasta) contra os padrões não ancorados.
+    #[inline]
+    pub fn matches_segment(&self, part: &str) -> bool {
+        if self.exact_ascii.iter().any(|e| part.eq_ignore_ascii_case(e)) {
+            return true;
+        }
+        if self.suffix_ascii.iter().any(|s| ends_with_ignore_ascii_case(part, s)) {
+            return true;
+        }
+        if self.prefix_ascii.iter().any(|p| starts_with_ignore_ascii_case(part, p)) {
+            return true;
+        }
+        self.globs.iter().any(|g| glob(g, part))
+    }
+
+    /// Testa um filho `(parent_rel, name)` durante a varredura descendente (onde `parent_rel` já foi
+    /// validado como não excluído), evitando `format!("{parent_rel}\\{name}")` e re-teste dos ancestrais.
+    #[inline]
+    pub fn is_child_excluded(&self, parent_rel: &str, name: &str) -> bool {
+        if self.matches_segment(name) {
+            return true;
+        }
+        if self.anchored.is_empty() {
+            return false;
+        }
+        self.anchored.iter().any(|a| inside_joined(parent_rel, name, a))
     }
 
     pub fn is_excluded(&self, rel: &str) -> bool {
         if self.anchored.iter().any(|a| inside(rel, a)) {
             return true;
         }
-        if self.exact_ascii.is_empty() && self.globs.is_empty() {
+        if !self.has_segment_patterns() {
             return false;
         }
         for part in rel.split('\\') {
-            if self.exact_ascii.iter().any(|e| part.eq_ignore_ascii_case(e)) {
-                return true;
-            }
-            if self.globs.iter().any(|g| glob(g, part)) {
+            if self.matches_segment(part) {
                 return true;
             }
         }
@@ -316,101 +414,154 @@ pub const MARKER_CARGO_MAVEN: u8 = 1;
 pub const MARKER_CODE_PROJECT: u8 = 2;
 pub const MARKER_DOTNET: u8 = 4;
 
-/// Marcadores de projeto identificados pelo nome de um arquivo irmão na mesma pasta.
+/// Marcadores de projeto identificados pelo nome de um arquivo irmão na mesma pasta (zero alocações).
+#[inline]
 pub fn marker_flags(name: &str) -> u8 {
-    let lo = name.to_ascii_lowercase();
-    let mut m = 0u8;
-    if matches!(lo.as_str(), "cargo.toml" | "pom.xml") {
-        m |= MARKER_CARGO_MAVEN | MARKER_CODE_PROJECT;
+    let b = name.as_bytes();
+    if b.len() < 4 {
+        return 0;
     }
-    if matches!(
-        lo.as_str(),
-        "package.json"
-            | "cmakelists.txt"
-            | "pyproject.toml"
-            | "setup.py"
-            | "makefile"
-            | "meson.build"
-            | "build.gradle"
-            | "build.gradle.kts"
-            | "tsconfig.json"
-    ) || lo.starts_with("vite.config.")
-        || lo.starts_with("webpack.config.")
-        || lo.starts_with("next.config.")
+    let mut m = 0u8;
+    if b.len() <= 16 {
+        let mut lo = [0u8; 16];
+        for (dst, &src) in lo.iter_mut().zip(b) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match &lo[..b.len()] {
+            b"cargo.toml" | b"pom.xml" => m |= MARKER_CARGO_MAVEN | MARKER_CODE_PROJECT,
+            b"package.json"
+            | b"cmakelists.txt"
+            | b"pyproject.toml"
+            | b"setup.py"
+            | b"makefile"
+            | b"meson.build"
+            | b"build.gradle"
+            | b"build.gradle.kts"
+            | b"tsconfig.json" => m |= MARKER_CODE_PROJECT,
+            _ => {}
+        }
+    }
+    if m == 0
+        && (starts_with_ignore_ascii_case(name, "vite.config.")
+            || starts_with_ignore_ascii_case(name, "webpack.config.")
+            || starts_with_ignore_ascii_case(name, "next.config."))
     {
         m |= MARKER_CODE_PROJECT;
     }
-    if lo.ends_with(".csproj") || lo.ends_with(".vbproj") || lo.ends_with(".fsproj") || lo.ends_with(".sln") {
+    if ends_with_ignore_ascii_case(name, ".csproj")
+        || ends_with_ignore_ascii_case(name, ".vbproj")
+        || ends_with_ignore_ascii_case(name, ".fsproj")
+        || ends_with_ignore_ascii_case(name, ".sln")
+    {
         m |= MARKER_DOTNET | MARKER_CODE_PROJECT;
     }
     m
 }
 
-/// Pastas que são sempre dependências, build ou cache (sem risco de apagar/pular conteúdo pessoal).
+/// Pastas que são sempre dependências, build ou cache (sem risco de apagar/pular conteúdo pessoal; zero alocações).
+#[inline]
 pub fn is_build_dir_name(name: &str) -> bool {
-    let lo = name.to_ascii_lowercase();
+    let b = name.as_bytes();
+    if b.len() < 3 {
+        return false;
+    }
+    if starts_with_ignore_ascii_case(name, "cmake-build-") {
+        return true;
+    }
+    if b.len() > 16 {
+        return false;
+    }
+    let mut lo = [0u8; 16];
+    for (dst, &src) in lo.iter_mut().zip(b) {
+        *dst = src.to_ascii_lowercase();
+    }
     matches!(
-        lo.as_str(),
-        "node_modules"
-            | ".venv"
-            | "venv"
-            | "__pycache__"
-            | ".pytest_cache"
-            | ".mypy_cache"
-            | ".ruff_cache"
-            | ".tox"
-            | ".nox"
-            | ".next"
-            | ".nuxt"
-            | ".svelte-kit"
-            | ".turbo"
-            | ".parcel-cache"
-            | ".vite"
-            | ".angular"
-            | ".pnpm-store"
-            | ".yarn"
-            | "bower_components"
-            | ".gradle"
-            | ".idea"
-            | ".vs"
-            | "deriveddata"
-            | "ipch"
-            | ".zig-cache"
-            | "zig-out"
-            | ".cache"
-            | "code cache"
-            | "gpucache"
-            | "shadercache"
-            | "dawncache"
-            | "grshadercache"
-    ) || lo.starts_with("cmake-build-")
+        &lo[..b.len()],
+        b"node_modules"
+            | b".venv"
+            | b"venv"
+            | b"__pycache__"
+            | b".pytest_cache"
+            | b".mypy_cache"
+            | b".ruff_cache"
+            | b".tox"
+            | b".nox"
+            | b".next"
+            | b".nuxt"
+            | b".svelte-kit"
+            | b".turbo"
+            | b".parcel-cache"
+            | b".vite"
+            | b".angular"
+            | b".pnpm-store"
+            | b".yarn"
+            | b"bower_components"
+            | b".gradle"
+            | b".idea"
+            | b".vs"
+            | b"deriveddata"
+            | b"ipch"
+            | b".zig-cache"
+            | b"zig-out"
+            | b".cache"
+            | b"code cache"
+            | b"gpucache"
+            | b"shadercache"
+            | b"dawncache"
+            | b"grshadercache"
+    )
 }
 
-/// Pastas cujo nome só indica saída de build quando há arquivo de projeto ao lado.
+/// Pastas cujo nome só indica saída de build quando há arquivo de projeto ao lado (zero alocações).
+#[inline]
 pub fn is_context_build_dir(name: &str, markers: u8) -> bool {
     if markers == 0 {
         return false;
     }
-    let lo = name.to_ascii_lowercase();
-    match lo.as_str() {
-        "target" => markers & MARKER_CARGO_MAVEN != 0,
-        "build" | "dist" | "out" => markers & MARKER_CODE_PROJECT != 0,
-        "obj" | "bin" => markers & MARKER_DOTNET != 0,
-        _ => lo.starts_with("build-") && markers & MARKER_CODE_PROJECT != 0,
+    if name.eq_ignore_ascii_case("target") {
+        markers & MARKER_CARGO_MAVEN != 0
+    } else if name.eq_ignore_ascii_case("build")
+        || name.eq_ignore_ascii_case("dist")
+        || name.eq_ignore_ascii_case("out")
+        || starts_with_ignore_ascii_case(name, "build-")
+    {
+        markers & MARKER_CODE_PROJECT != 0
+    } else if name.eq_ignore_ascii_case("obj") || name.eq_ignore_ascii_case("bin") {
+        markers & MARKER_DOTNET != 0
+    } else {
+        false
     }
 }
 
+#[inline]
 pub fn is_maybe_context_build_dir(name: &str) -> bool {
-    let lo = name.to_ascii_lowercase();
-    matches!(lo.as_str(), "target" | "build" | "dist" | "out" | "obj" | "bin") || lo.starts_with("build-")
+    let len = name.len();
+    (len == 3 && (name.eq_ignore_ascii_case("out") || name.eq_ignore_ascii_case("obj") || name.eq_ignore_ascii_case("bin")))
+        || (len == 4 && name.eq_ignore_ascii_case("dist"))
+        || (len == 5 && name.eq_ignore_ascii_case("build"))
+        || (len == 6 && name.eq_ignore_ascii_case("target"))
+        || starts_with_ignore_ascii_case(name, "build-")
 }
 
-/// Extensões típicas de artefatos intermediários de compilação (sem `.obj`, usado em modelos 3D).
+/// Extensões típicas de artefatos intermediários de compilação (sem `.obj`, usado em modelos 3D; zero alocações).
+#[inline]
 pub fn is_build_file_name(name: &str) -> bool {
-    let lo = name.to_ascii_lowercase();
-    [".pyc", ".pyo", ".pdb", ".ilk", ".ipdb", ".iobj", ".tlog", ".pch", ".idb", ".sbr", ".bsc"]
-        .iter()
-        .any(|ext| lo.ends_with(ext))
+    let b = name.as_bytes();
+    let Some(dot) = b.iter().rposition(|&c| c == b'.') else {
+        return false;
+    };
+    let ext = &b[dot..];
+    if ext.len() != 4 && ext.len() != 5 {
+        return false;
+    }
+    let mut lo = [0u8; 5];
+    for (dst, &src) in lo.iter_mut().zip(ext) {
+        *dst = src.to_ascii_lowercase();
+    }
+    matches!(
+        &lo[..ext.len()],
+        b".pyc" | b".pyo" | b".pdb" | b".ilk" | b".ipdb" | b".iobj" | b".tlog" | b".pch" | b".idb" | b".sbr" | b".bsc"
+    )
 }
 
 /// Nome do Drive que o Windows recusa (`<>:"/\|?*`, controle, ponto ou espaço no fim, CON, NUL, COM1...):
@@ -442,34 +593,98 @@ pub fn plan(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]) -
 }
 
 pub fn plan_ex(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String], extra_skip: &dyn Fn(&str) -> bool) -> Plan {
-    let mut p = Plan::default();
     let matcher = ExclusionMatcher::new(excl);
-    let known: Vec<(&String, &super::index::Entry)> = ix.files.iter().filter(|(r, _)| !matcher.is_excluded(r) && !extra_skip(r)).collect();
+    plan_with_matcher(ix, disk, rules, &matcher, extra_skip, false)
+}
+
+/// Como [`plan_ex`], reutilizando um [`ExclusionMatcher`] já compilado e pulando a refiltragem de `disk`
+/// quando a varredura (`scan_parallel_with_matcher`) já aplicou `matcher`, `own_rel` e `ignore_build`.
+pub fn plan_prescanned(
+    ix: &Index,
+    disk: Option<&[Local]>,
+    rules: Rules,
+    matcher: &ExclusionMatcher,
+    ix_skip: &dyn Fn(&str) -> bool,
+) -> Plan {
+    plan_with_matcher(ix, disk, rules, matcher, ix_skip, true)
+}
+
+pub fn plan_with_matcher(
+    ix: &Index,
+    disk: Option<&[Local]>,
+    rules: Rules,
+    matcher: &ExclusionMatcher,
+    extra_skip: &dyn Fn(&str) -> bool,
+    disk_prescanned: bool,
+) -> Plan {
+    let mut p = Plan::default();
+    let mut known: Vec<(&String, &super::index::Entry)> = Vec::with_capacity(ix.files.len());
+    for (r, e) in &ix.files {
+        if !matcher.is_excluded(r) && !extra_skip(r) {
+            known.push((r, e));
+        }
+    }
     let missing = disk.is_none();
-    let disk: Vec<&Local> = disk.map(|d| d.iter().filter(|l| !matcher.is_excluded(&l.rel) && !extra_skip(&l.rel)).collect()).unwrap_or_default();
+    let filtered_disk: Vec<&Local>;
+    let disk_slice: &[Local];
+    let disk_len: usize;
+    if let Some(d) = disk {
+        if disk_prescanned {
+            filtered_disk = Vec::new();
+            disk_slice = d;
+            disk_len = d.len();
+        } else {
+            filtered_disk = d.iter().filter(|l| !matcher.is_excluded(&l.rel) && !extra_skip(&l.rel)).collect();
+            disk_slice = &[];
+            disk_len = filtered_disk.len();
+        }
+    } else {
+        filtered_disk = Vec::new();
+        disk_slice = &[];
+        disk_len = 0;
+    }
+
     let count = known.len();
-    p.absent = missing || disk.is_empty() && count >= MANY;
+    p.absent = missing || (disk_len == 0 && count >= MANY);
     if p.absent {
         p.items = known.iter().filter(|(_, e)| !e.gone).map(|(r, e)| Item { rel: (*r).clone(), size: e.size, status: Status::RemoteOnly }).collect();
         return p;
     }
     // A pasta inteira sumiu do Drive (apagada lá, ou outra conta): nada vai para a Lixeira do Windows.
     let drive_gone = count >= MANY && known.iter().all(|(_, e)| e.gone);
-    let here: HashSet<&str> = disk.iter().map(|l| l.rel.as_str()).collect();
-    // Enviados que sumiram do PC, pelo tamanho: candidatos a renomeado.
-    let mut vanished: HashMap<u64, Vec<String>> = HashMap::new();
-    for &(r, e) in known.iter().filter(|(r, _)| !here.contains(r.as_str())) {
-        if !e.gone && e.rsha.is_empty() && !e.sha.is_empty() && e.mtime != 0 && e.size > 0 {
-            vanished.entry(e.size).or_default().push(r.clone());
+    let mut here: HashSet<&str> = HashSet::with_capacity(disk_len);
+    if disk_prescanned {
+        for l in disk_slice {
+            here.insert(l.rel.as_str());
+        }
+    } else {
+        for l in &filtered_disk {
+            here.insert(l.rel.as_str());
         }
     }
-    for l in &disk {
+
+    // Passada única sobre `known` fora do disco: coleta ausentes e, se `rules.new`, candidatos a renomeado.
+    let mut missing_local: Vec<(&String, &super::index::Entry)> = Vec::new();
+    let mut vanished: HashMap<u64, Vec<String>> = HashMap::new();
+    for &(r, e) in &known {
+        if !here.contains(r.as_str()) {
+            missing_local.push((r, e));
+            if rules.new && !e.gone && e.rsha.is_empty() && !e.sha.is_empty() && e.mtime != 0 && e.size > 0 {
+                vanished.entry(e.size).or_default().push(r.clone());
+            }
+        }
+    }
+
+    p.items = Vec::with_capacity(disk_len + missing_local.len());
+    let mut process_local = |l: &Local| {
         let mut status = Status::Pending;
         let new = Send { rel: l.rel.clone(), size: l.size, mtime: l.mtime, id: None, check: false };
         match ix.files.get(&l.rel) {
             None if rules.new => {
-                if let Some(from) = vanished.get(&l.size) {
-                    p.moves.push(Move { rel: l.rel.clone(), size: l.size, mtime: l.mtime, from: from.clone() });
+                if !vanished.is_empty() {
+                    if let Some(from) = vanished.get(&l.size) {
+                        p.moves.push(Move { rel: l.rel.clone(), size: l.size, mtime: l.mtime, from: from.clone() });
+                    }
                 }
                 p.sends.push(new);
             }
@@ -501,8 +716,18 @@ pub fn plan_ex(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]
             }
         }
         p.items.push(Item { rel: l.rel.clone(), size: l.size, status });
+    };
+    if disk_prescanned {
+        for l in disk_slice {
+            process_local(l);
+        }
+    } else {
+        for l in &filtered_disk {
+            process_local(l);
+        }
     }
-    for &(r, e) in known.iter().filter(|(r, _)| !here.contains(r.as_str())) {
+
+    for &(r, e) in &missing_local {
         let mut status = Status::Pending;
         if e.gone {
             p.forget.push(r.clone());
@@ -521,6 +746,50 @@ pub fn plan_ex(ix: &Index, disk: Option<&[Local]>, rules: Rules, excl: &[String]
         p.items.push(Item { rel: r.clone(), size: e.size, status });
     }
     p
+}
+
+/// Simulação dedicada sem alocar `Vec<Item>`, `Vec<Send>`, `Vec<Move>` ou `HashMap`: produz `Sim`
+/// bit-a-bit idêntico a `plan_ex(...).sim()` sobre os itens do índice já filtrados e sondados no disco.
+pub fn simulate_prescanned(
+    known: &[(&String, &super::index::Entry)],
+    disk_state: &[Option<(u64, u64)>],
+    root_missing: bool,
+    has_other_local_file: bool,
+    rules: Rules,
+) -> Sim {
+    debug_assert_eq!(known.len(), disk_state.len());
+    let mut sim = Sim::default();
+    let count = known.len();
+    let present_count = disk_state.iter().filter(|s| s.is_some()).count();
+    let absent = root_missing || (present_count == 0 && !has_other_local_file && count >= MANY);
+    if absent {
+        return sim;
+    }
+    let drive_gone = count >= MANY && known.iter().all(|(_, e)| e.gone);
+    // Passada 1: arquivos presentes no disco (mesma ordem de `for l in &disk` em `plan_ex`).
+    for (&(rel, e), &st) in known.iter().zip(disk_state.iter()) {
+        let Some((size, mtime)) = st else { continue };
+        let same = e.size == size && e.mtime == mtime;
+        if e.gone {
+            if same && rules.del_local && !drive_gone {
+                sim.trash_pc.push(rel.clone());
+            }
+        } else if !e.rsha.is_empty() && same && rules.download {
+            sim.download.push(rel.clone());
+        }
+    }
+    // Passada 2: arquivos do índice ausentes no disco (mesma ordem de `known` em `plan_ex`).
+    for (&(rel, e), &st) in known.iter().zip(disk_state.iter()) {
+        if st.is_some() || e.gone || e.sha.is_empty() {
+            continue;
+        }
+        if rules.del_remote && e.rsha.is_empty() && e.mtime != 0 {
+            sim.trash_drive.push(rel.clone());
+        } else if rules.download {
+            sim.download.push(rel.clone());
+        }
+    }
+    sim
 }
 
 #[cfg(test)]
@@ -787,5 +1056,83 @@ mod tests {
         assert!(!m.is_excluded("Vídeos\\Final\\clip.mp4"));
         assert!(m.is_excluded("docs\\apresentação.pptx"));
         assert!(!m.is_excluded("docs\\ok.txt"));
+    }
+
+    #[test]
+    fn segment_first_matcher_build_matchers_e_simulate_prescanned_paridade() {
+        let excl = vec![
+            "Thumbs.db".into(),
+            "~$*".into(),
+            "*.tmp".into(),
+            "a?b*.log".into(),
+            "\\Fotos\\2024".into(),
+            "\\Vídeos\\Rascunho\\".into(),
+        ];
+        let m = ExclusionMatcher::new(&excl);
+        let pairs = [
+            ("", "THUMBS.DB"),
+            ("sub", "thumbs.db"),
+            ("sub", "~$planilha.xlsx"),
+            ("sub", "temp.TMP"),
+            ("sub", "AxB123.LOG"),
+            ("Fotos", "2024"),
+            ("Fotos\\2024", "img.jpg"),
+            ("Fotos", "2025"),
+            ("Outra\\Fotos", "2024"),
+            ("vídeos", "rascunho"),
+            ("sub", "normal.txt"),
+        ];
+        for (parent, name) in pairs {
+            let full = join(parent, name);
+            assert_eq!(m.is_child_excluded(parent, name), m.is_excluded(&full), "parent={parent} name={name}");
+            assert_eq!(m.is_excluded(&full), excluded(&full, &excl), "full={full}");
+        }
+
+        // Matchers de build zero-alloc.
+        assert_eq!(marker_flags("CARGO.TOML"), MARKER_CARGO_MAVEN | MARKER_CODE_PROJECT);
+        assert_eq!(marker_flags("App.CsProj"), MARKER_DOTNET | MARKER_CODE_PROJECT);
+        assert_eq!(marker_flags("vite.config.ts"), MARKER_CODE_PROJECT);
+        assert_eq!(marker_flags("readme.md"), 0);
+        assert!(is_build_dir_name("NODE_MODULES"));
+        assert!(is_build_dir_name("cmake-build-debug"));
+        assert!(!is_build_dir_name("src"));
+        assert!(is_context_build_dir("TARGET", MARKER_CARGO_MAVEN));
+        assert!(!is_context_build_dir("target", MARKER_CODE_PROJECT));
+        assert!(is_context_build_dir("BIN", MARKER_DOTNET));
+        assert!(is_context_build_dir("Build-Release", MARKER_CODE_PROJECT));
+        assert!(is_build_file_name("game.PDB"));
+        assert!(!is_build_file_name("mesh.obj"));
+
+        // Paridade exata de `simulate_prescanned` e `plan_prescanned` contra `plan_ex`.
+        let i = ix(&[
+            ("igual.txt", sent("igual.txt", 10, 100)),
+            ("apagado_pc.txt", sent("apagado_pc.txt", 20, 200)),
+            ("apagado_drive.txt", Entry { gone: true, ..sent("apagado_drive.txt", 30, 300) }),
+            ("apagado_drive_mudou.txt", Entry { gone: true, ..sent("apagado_drive_mudou.txt", 40, 400) }),
+            ("atualizou_drive.txt", Entry { rsha: "novo".into(), rsize: 55, ..sent("atualizou_drive.txt", 50, 500) }),
+            ("conflito.txt", Entry { rsha: "novo2".into(), rsize: 65, ..sent("conflito.txt", 60, 600) }),
+            ("so_drive.txt", Entry { mtime: 0, ..sent("so_drive.txt", 70, 0) }),
+            ("sumiu_ambos.txt", Entry { gone: true, ..sent("sumiu_ambos.txt", 80, 800) }),
+            ("ignorado.tmp", sent("ignorado.tmp", 90, 900)),
+        ]);
+        let disk = vec![
+            local("igual.txt", 10, 100),
+            local("apagado_drive.txt", 30, 300),
+            local("apagado_drive_mudou.txt", 41, 401),
+            local("atualizou_drive.txt", 50, 500),
+            local("conflito.txt", 61, 601),
+        ];
+        for rules in [ALL, NONE, Rules::default(), Rules { del_remote: true, ..NONE }, Rules { del_local: true, ..NONE }, Rules { download: true, ..NONE }] {
+            let ref_plan = plan_ex(&i, Some(&disk), rules, &excl, &|_| false);
+            let fast_plan = plan_prescanned(&i, Some(&disk), rules, &m, &|_| false);
+            assert_eq!(fast_plan.sim(), ref_plan.sim());
+            assert_eq!(fast_plan.items, ref_plan.items);
+
+            let disk_map: HashMap<&str, (u64, u64)> = disk.iter().map(|l| (l.rel.as_str(), (l.size, l.mtime))).collect();
+            let known: Vec<(&String, &Entry)> = i.files.iter().filter(|(r, _)| !m.is_excluded(r)).collect();
+            let states: Vec<Option<(u64, u64)>> = known.iter().map(|(r, _)| disk_map.get(r.as_str()).copied()).collect();
+            let sim_fast = simulate_prescanned(&known, &states, false, false, rules);
+            assert_eq!(sim_fast, ref_plan.sim(), "divergência para rules={rules:?}");
+        }
     }
 }

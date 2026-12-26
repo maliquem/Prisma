@@ -73,13 +73,14 @@ pub fn has_client() -> bool {
     client().is_some()
 }
 
-/// Copia o JSON do cliente para a pasta de dados, depois de conferir que é de app para computador.
+/// Copia o JSON do cliente para a pasta de dados com DACL restrita ao usuário atual,
+/// depois de conferir que é de app para computador.
 pub fn import_client(src: &Path) -> Result<(), &'static str> {
     let text = std::fs::read_to_string(src).map_err(|_| "Não consegui ler o arquivo.")?;
     parse_client(&text).ok_or("Esse não é o JSON de um cliente \"App para computador\".")?;
     let dst = client_path();
     let _ = std::fs::create_dir_all(dst.parent().unwrap());
-    std::fs::write(&dst, text).map_err(|_| "Não consegui gravar o cliente.")
+    crate::sys::write_private_file(&dst, text.as_bytes()).map_err(|_| "Não consegui gravar o cliente.")
 }
 
 pub(super) fn random<const N: usize>() -> [u8; N] {
@@ -199,11 +200,106 @@ pub fn access_token(http: &Http) -> Result<String, String> {
     Err(format!("login: {e} ({})", r.status))
 }
 
-/// Parâmetros da linha `GET /?a=1&b=2 HTTP/1.1`.
+const MAX_QUERY_LEN: usize = 4096;
+const MAX_QUERY_PARAMS: usize = 32;
+const MAX_QUERY_KEY_LEN: usize = 64;
+const MAX_QUERY_VAL_LEN: usize = 1024;
+const CALLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn sanitize_query_str(s: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_len));
+    for c in s.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if out.len() + c.len_utf8() > max_len {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn sanitize_error_token(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "erro".into()
+    } else {
+        cleaned
+    }
+}
+
+/// Parâmetros da linha `GET /?a=1&b=2 HTTP/1.1` (somente `GET /`, limitados e sem caracteres de controle).
 fn query(line: &str) -> Vec<(String, String)> {
-    let path = line.split_whitespace().nth(1).unwrap_or_default();
-    let q = path.split_once('?').map(|p| p.1).unwrap_or_default();
-    q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (dec(k), dec(v))).collect()
+    let mut parts = line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return Vec::new();
+    };
+    let Some(target) = parts.next() else {
+        return Vec::new();
+    };
+    if method != "GET" {
+        return Vec::new();
+    }
+    let (path, q) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => return Vec::new(),
+    };
+    if path != "/" || q.len() > MAX_QUERY_LEN {
+        return Vec::new();
+    }
+    q.split('&')
+        .take(MAX_QUERY_PARAMS)
+        .filter_map(|kv| kv.split_once('='))
+        .filter_map(|(k, v)| {
+            let dk = sanitize_query_str(&dec(k), MAX_QUERY_KEY_LEN);
+            if dk.is_empty() {
+                return None;
+            }
+            let dv = sanitize_query_str(&dec(v), MAX_QUERY_VAL_LEN);
+            Some((dk, dv))
+        })
+        .collect()
+}
+
+/// Lê a linha de requisição de uma conexão de callback no loopback com timeout curto por sonda,
+/// evitando que conexões especulativas ou ociosas travem o laço de login.
+fn read_callback_head(s: &mut std::net::TcpStream) -> String {
+    let _ = s.set_nonblocking(false);
+    let _ = s.set_read_timeout(Some(CALLBACK_PROBE_TIMEOUT));
+    let _ = s.set_write_timeout(Some(CALLBACK_PROBE_TIMEOUT));
+    let mut buf = [0u8; 8192];
+    let mut total = 0usize;
+    let deadline = Instant::now() + CALLBACK_PROBE_TIMEOUT;
+    while total < buf.len() && Instant::now() < deadline {
+        match s.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(2).any(|w| w == b"\r\n") || buf[..total].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf[..total]).into_owned()
 }
 
 fn reply(s: &mut std::net::TcpStream, code: &str, text: &str) {
@@ -238,27 +334,24 @@ pub fn login(http: &Http, open: impl Fn(&str) -> bool) -> Result<(), String> {
         let mut s = match server.accept() {
             Ok((s, _)) => s,
             Err(_) => {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
-        let _ = s.set_nonblocking(false);
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut buf = [0u8; 8192];
-        let n = s.read(&mut buf).unwrap_or(0);
-        let head = String::from_utf8_lossy(&buf[..n]);
+        let head = read_callback_head(&mut s);
         let q = query(head.lines().next().unwrap_or_default());
         let get = |k: &str| q.iter().find(|p| p.0 == k).map(|p| p.1.clone());
         // Outro pedido do navegador (favicon) ou de outra aba: espera o certo.
-        if get("state").as_deref() != Some(state.as_str()) {
+        if !get("state").as_deref().is_some_and(|st| ct_eq(st, &state)) {
             reply(&mut s, "404 Not Found", "");
             continue;
         }
         if let Some(e) = get("error") {
+            let safe_e = sanitize_error_token(&e);
             reply(&mut s, "200 OK", "O login foi cancelado. Pode fechar esta aba.");
-            return Err(format!("login recusado ({e})"));
+            return Err(format!("login recusado ({safe_e})"));
         }
-        match get("code") {
+        match get("code").filter(|c| !c.is_empty() && !c.chars().any(|ch| ch.is_control() || ch.is_whitespace())) {
             Some(code) => {
                 reply(&mut s, "200 OK", "Prisma conectado ao Google Drive. Pode fechar esta aba.");
                 break code;
@@ -323,5 +416,38 @@ mod tests {
         let v = b64url(&[0xfb, 0xff, 0x00]);
         assert_eq!(v, "-_8A");
         assert_eq!(b64url(&random::<32>()).len(), 43);
+    }
+
+    #[test]
+    fn callback_sanitiza_limita_e_expira_rapido() {
+        // Rejeita método diferente de GET e caminhos fora de `/`.
+        assert!(query("POST /?state=a&code=b HTTP/1.1").is_empty());
+        assert!(query("GET /outro?state=a&code=b HTTP/1.1").is_empty());
+
+        // Limita número de parâmetros (32) e remove caracteres de controle (CRLF/NUL).
+        let many: String = (0..64).map(|i| format!("k{i}=v{i}")).collect::<Vec<_>>().join("&");
+        assert_eq!(query(&format!("GET /?{many} HTTP/1.1")).len(), MAX_QUERY_PARAMS);
+        let q = query("GET /?state=ok%0D%0Aevil&code=abc%00def HTTP/1.1");
+        assert_eq!(q[0], ("state".into(), "okevil".into()));
+        assert_eq!(q[1], ("code".into(), "abcdef".into()));
+
+        // Rejeita query maior que MAX_QUERY_LEN.
+        let huge = "a".repeat(MAX_QUERY_LEN + 10);
+        assert!(query(&format!("GET /?code={huge} HTTP/1.1")).is_empty());
+
+        // Sanitiza token de erro contra injeção de log/HTML.
+        assert_eq!(sanitize_error_token("access_denied\r\n<script>"), "access_deniedscript");
+        assert_eq!(sanitize_error_token("   "), "erro");
+
+        // Timeout rápido por sonda em conexão ociosa (< 1.5 s, bem abaixo dos 5 s antigos).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _idle_client = std::net::TcpStream::connect(addr).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        let head = read_callback_head(&mut srv);
+        let elapsed = t0.elapsed();
+        assert!(head.is_empty());
+        assert!(elapsed < Duration::from_millis(1500), "timeout lento demais: {elapsed:?}");
     }
 }

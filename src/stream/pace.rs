@@ -383,9 +383,16 @@ mod tests {
         let p = Pacer::new();
         let f1: Vec<Vec<u8>> = (0..100u8).map(|i| vec![i]).collect();
         let f2: Vec<Vec<u8>> = (100..120u8).map(|i| vec![i]).collect();
-        let t0 = Instant::now();
-        p.frame(vec![(c.clone(), true)], f1, 90, Duration::from_millis(40));
-        p.frame(vec![(c.clone(), true)], f2, 20, Duration::from_millis(40));
+        // Intervalo largo (400 ms -> span 260 ms) torna inequívoca a diferença entre drenar na cauda curta
+        // (`CATCHUP_TAIL = 2 ms`) vs. seguir o span completo (260 ms), mesmo sob carga intensa de `cargo test`.
+        p.frame(vec![(c.clone(), true)], f1, 90, Duration::from_millis(400));
+        // Aguarda a thread do pacer acordar e enviar a rajada inicial para eliminar jitter de startup da thread.
+        let wake_end = Instant::now() + Duration::from_secs(2);
+        while c.0.lock().unwrap().len() < BURST && Instant::now() < wake_end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let t_queued = Instant::now();
+        p.frame(vec![(c.clone(), true)], f2, 20, Duration::ZERO);
         let end = Instant::now() + Duration::from_secs(2);
         while c.0.lock().unwrap().len() < 120 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));
@@ -393,7 +400,10 @@ mod tests {
         let got = c.0.lock().unwrap();
         assert_eq!(got.len(), 120);
         assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), (0..120u8).collect::<Vec<_>>());
-        let f1_last = got[99].1 - t0;
-        assert!(f1_last >= Duration::from_millis(1) && f1_last < Duration::from_millis(20), "{f1_last:?}");
+        let tail_elapsed = got[99].1.saturating_duration_since(t_queued);
+        assert!(
+            tail_elapsed >= Duration::from_millis(1) && tail_elapsed < Duration::from_millis(150),
+            "tail_elapsed={tail_elapsed:?}"
+        );
     }
 }

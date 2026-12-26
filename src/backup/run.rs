@@ -48,7 +48,7 @@ pub fn fit_chunk(bytes: u64) -> u64 {
 #[derive(Clone, Default)]
 pub struct View {
     pub absent: bool,
-    pub items: Vec<Item>,
+    pub items: Arc<Vec<Item>>,
     pub skipped: Skipped,
 }
 
@@ -242,6 +242,9 @@ struct Work {
     ix: Mutex<Index>,
     disk: Option<Vec<Local>>,
     skipped: Skipped,
+    matcher: ExclusionMatcher,
+    own_rel: Option<String>,
+    build_cache: scan::BuildCache,
     /// Deduplicação em voo por caminho de subpasta: threads em caminhos diferentes criam pastas em paralelo.
     dir_flight: (Mutex<HashSet<String>>, Condvar),
     /// Serializa appends no `.idx.wal` e compactação no `.idx` desta pasta.
@@ -404,45 +407,100 @@ impl Engine {
         self.kick_one(id);
     }
 
-    /// O que uma rodada com `rules` apagaria agora (sem rede e sem varrer a pasta inteira: só confere no disco os
-    /// caminhos já presentes no índice, O(|índice|)).
+    /// Liga ou desliga a pergunta do limite global; ao desligar, libera imediatamente pastas paradas
+    /// em `waiting`, incrementa `view_gen` e acorda o motor para executar a rodada pendente.
+    pub fn set_delete_ask(&self, on: bool) {
+        self.lim_on.store(on, Relaxed);
+        self.save_folders();
+        if !on {
+            let held_ids: Vec<u32> = {
+                let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+                w.drain().map(|(id, _)| id).collect()
+            };
+            if !held_ids.is_empty() {
+                {
+                    let mut wake = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+                    for id in held_ids {
+                        wake.ids.insert(id);
+                    }
+                }
+                self.view_gen.fetch_add(1, Relaxed);
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    /// O que uma rodada com `rules` apagaria agora (sem rede e sem varrer a pasta inteira: agrupa os
+    /// caminhos indexados por diretório-pai e sonda em paralelo via `FindFirstFileExW` / `GetFileAttributesExW`
+    /// + `plan::simulate_prescanned` sem alocar `Vec<Item>`/`Send`/`Move`).
     /// shortcut: sem varrer arquivos novos fora do índice, um renomeado ainda aparece como apagado aqui e só é
     /// reconhecido como renomeado na rodada real (mais seguro para a confirmação).
     pub fn simulate(&self, id: u32, rules: plan::Rules) -> Option<Sim> {
         let f = self.folders.lock().unwrap().iter().find(|f| f.id == id)?.clone();
         let ix = Index::load(&self.idx_path(f.id));
-        let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
-        let build_on = !f.is_file && f.ignore_build;
-        let cache = scan::BuildCache::default();
         let matcher = ExclusionMatcher::new(&f.excl);
-        let skip = |rel: &str| matcher.is_excluded(rel) || own.as_deref().is_some_and(|o| inside(rel, o));
-        let build_skip = |rel: &str| build_on && cache.is_build_file(&f.root, rel);
-        let disk = if f.is_file {
-            scan::scan_file(&f.root, &f.name).map(|s| s.files)
-        } else if std::fs::read_dir(&f.root).is_err() {
-            None
-        } else {
-            let mut here = Vec::new();
-            for rel in ix.files.keys() {
-                if skip(rel) || build_skip(rel) {
+        if f.is_file {
+            let disk = scan::scan_file(&f.root, &f.name).map(|s| s.files);
+            let p = plan::plan_with_matcher(&ix, disk.as_deref(), rules, &matcher, &|_| false, false);
+            return Some(p.sim());
+        }
+        if std::fs::read_dir(&f.root).is_err() {
+            return Some(Sim::default());
+        }
+        let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
+        let build_on = f.ignore_build;
+        let cache = scan::BuildCache::for_root(f.root.clone());
+
+        // 1) Filtra exclusões baratas (matcher, `own`, extensões e pastas de build incondicionais) sem syscalls.
+        let mut pre_entries: Vec<(&String, &Entry)> = Vec::with_capacity(ix.files.len());
+        let mut pre_rels: Vec<&str> = Vec::with_capacity(ix.files.len());
+        for (rel, e) in &ix.files {
+            if matcher.is_excluded(rel) || own.as_deref().is_some_and(|o| inside(rel, o)) {
+                continue;
+            }
+            if build_on {
+                let (dir_part, file_name) = rel.rsplit_once('\\').unwrap_or(("", rel.as_str()));
+                if plan::is_build_file_name(file_name)
+                    || (!dir_part.is_empty() && dir_part.split('\\').any(plan::is_build_dir_name))
+                {
                     continue;
                 }
-                if let Some((size, mtime)) = scan::stat_local(&f.local_path(rel)) {
-                    here.push(scan::Local { rel: rel.clone(), size, mtime });
+            }
+            pre_entries.push((rel, e));
+            pre_rels.push(rel.as_str());
+        }
+
+        // 2) Sonda o disco em paralelo agrupado por diretório-pai (também pré-popula marcadores de build).
+        let probed = scan::probe_indexed_parallel(&f.root, build_on, &pre_rels, &cache);
+
+        // 3) Se `build_on`, aplica marcadores de build dependentes de contexto já aquecidos em `cache`.
+        let (known, disk_state): (Vec<(&String, &Entry)>, Vec<Option<(u64, u64)>>) = if build_on {
+            let mut k = Vec::with_capacity(pre_entries.len());
+            let mut d = Vec::with_capacity(probed.len());
+            for (pair, st) in pre_entries.into_iter().zip(probed) {
+                if !cache.is_build_file(&f.root, pair.0) {
+                    k.push(pair);
+                    d.push(st);
                 }
             }
-            // Se todos os arquivos do índice sumiram e há muitos, só considera ausente se a pasta estiver vazia.
-            if here.is_empty() && ix.files.len() >= plan::MANY {
-                match scan::has_any_file(&f.root, build_on, &skip) {
-                    None => return Some(Sim::default()),
-                    Some(true) => here.push(scan::Local { rel: String::new(), size: 0, mtime: 0 }),
-                    Some(false) => {}
-                }
-            }
-            Some(here)
+            (k, d)
+        } else {
+            (pre_entries, probed)
         };
-        let p = plan::plan_ex(&ix, disk.as_deref(), rules, &f.excl, &build_skip);
-        Some(p.sim())
+
+        // 4) Se todos os arquivos do índice sumiram e há muitos, só considera ausente se a pasta estiver vazia.
+        let present_count = disk_state.iter().filter(|s| s.is_some()).count();
+        let mut has_other_local_file = false;
+        if present_count == 0 && known.len() >= plan::MANY {
+            let skip = |rel: &str| matcher.is_excluded(rel) || own.as_deref().is_some_and(|o| inside(rel, o));
+            match scan::has_any_file(&f.root, build_on, &skip) {
+                None => return Some(Sim::default()),
+                Some(true) => has_other_local_file = true,
+                Some(false) => {}
+            }
+        }
+
+        Some(plan::simulate_prescanned(&known, &disk_state, false, has_other_local_file, rules))
     }
 
     pub fn idx_path(&self, id: u32) -> PathBuf {
@@ -458,7 +516,7 @@ impl Engine {
         let views = self.views.lock().unwrap();
         let v = views.get(&id)?;
         let mut n = [0; 4];
-        for i in &v.items {
+        for i in v.items.iter() {
             n[i.status as usize] += 1;
         }
         Some((v.absent, n, v.skipped))
@@ -484,11 +542,11 @@ impl Engine {
             return;
         }
         let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
-        let cache = scan::BuildCache::default();
+        let cache = scan::BuildCache::for_root(f.root.clone());
         let matcher = ExclusionMatcher::new(&f.excl);
         let mut views = self.views.lock().unwrap();
         if let Some(v) = views.get_mut(&id) {
-            v.items.retain(|it| {
+            Arc::make_mut(&mut v.items).retain(|it| {
                 !matcher.is_excluded(&it.rel)
                     && !own.as_deref().is_some_and(|o| inside(&it.rel, o))
                     && !(f.ignore_build && cache.is_build_file(&f.root, &it.rel))
@@ -530,9 +588,9 @@ impl Engine {
             if again {
                 continue;
             }
-            if let Some((w, p)) = done {
+            if let Some((w, mut p)) = done {
                 if me.round_gen.load(Relaxed) == gen0 {
-                    me.show(&w, &p);
+                    me.show(&w, &mut p);
                 }
             }
             break;
@@ -810,10 +868,35 @@ impl Engine {
         let folders = self.folders.lock().unwrap().clone();
         let views = self.views.lock().unwrap().keys().copied().collect::<HashSet<u32>>();
         let wanted = |id: u32| only.is_none_or(|o| o.contains(&id));
-        let folders = folders.into_iter().filter(|f| wanted(f.id) || !views.contains(&f.id));
-        let mut works: Vec<Work> = folders.map(|f| self.load(f)).collect();
+        let folders: Vec<Folder> = folders.into_iter().filter(|f| wanted(f.id) || !views.contains(&f.id)).collect();
+        let mut works: Vec<Work> = if folders.len() <= 1 {
+            folders.into_iter().map(|f| self.load(f)).collect()
+        } else {
+            let next = AtomicUsize::new(0);
+            let slots: Mutex<Vec<Option<Work>>> = Mutex::new((0..folders.len()).map(|_| None).collect());
+            let loaders = folders.len().min(4);
+            let total_budget = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8)
+                .clamp(4, 16);
+            let per_loader = (total_budget / loaders.max(1)).max(2);
+            std::thread::scope(|s| {
+                for _ in 0..loaders {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        if i >= folders.len() {
+                            break;
+                        }
+                        let w = self.load_with_budget(folders[i].clone(), per_loader);
+                        slots.lock().unwrap()[i] = Some(w);
+                    });
+                }
+            });
+            slots.into_inner().unwrap().into_iter().flatten().collect()
+        };
         for w in &works {
-            self.show(w, &self.replan(w));
+            let mut p = self.replan(w);
+            self.show(w, &mut p);
         }
         works.retain(|w| wanted(w.f.id));
         match pv {
@@ -824,7 +907,8 @@ impl Engine {
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         for w in &works {
             self.save(w);
-            self.show(w, &self.replan(w));
+            let mut p = self.replan(w);
+            self.show(w, &mut p);
             // Grava snapshot temporal leve somente quando esta pasta teve atividade real ou ainda não tem snapshot.
             if pv.is_some() && !self.stop.load(Relaxed) {
                 let ix = w.ix.lock().unwrap();
@@ -849,36 +933,74 @@ impl Engine {
     }
 
     fn load(&self, f: Folder) -> Work {
-        let ix = Index::load(&self.idx_path(f.id));
-        let (disk, skipped) = if f.is_file {
-            match scan::scan_file(&f.root, &f.name) {
-                Some(s) => (Some(s.files), s.skipped),
-                None => (None, Skipped::default()),
-            }
-        } else {
-            // A pasta de dados do Prisma dentro de uma pasta do backup: o índice mudaria a cada rodada.
-            let own = self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string());
-            let matcher = ExclusionMatcher::new(&f.excl);
-            let skip = |rel: &str| matcher.is_excluded(rel) || own.as_deref().is_some_and(|o| inside(rel, o));
-            match scan::scan_parallel(&f.root, f.ignore_build, &skip) {
-                Some(s) => (Some(s.files), s.skipped),
-                None => (None, Skipped::default()),
-            }
-        };
-        Work { f, ix: Mutex::new(ix), disk, skipped, dir_flight: (Mutex::default(), Condvar::new()), wal_lock: Mutex::new(()), dirty: AtomicBool::new(false) }
+        self.load_with_budget(f, 0)
+    }
+
+    fn load_with_budget(&self, f: Folder, max_workers: usize) -> Work {
+        // A pasta de dados do Prisma dentro de uma pasta do backup: o índice mudaria a cada rodada.
+        let own_rel = (!f.is_file)
+            .then(|| self.dir.strip_prefix(&f.root).ok().map(|p| p.display().to_string()))
+            .flatten();
+        let matcher = ExclusionMatcher::new(&f.excl);
+        let build_cache = scan::BuildCache::for_root(f.root.clone());
+        let idx_path = self.idx_path(f.id);
+        let (ix, (disk, skipped)) = std::thread::scope(|s| {
+            let ix_handle = s.spawn(|| Index::load(&idx_path));
+            let scan_res = if f.is_file {
+                match scan::scan_file(&f.root, &f.name) {
+                    Some(sc) => (Some(sc.files), sc.skipped),
+                    None => (None, Skipped::default()),
+                }
+            } else {
+                match scan::scan_parallel_with_matcher_max(
+                    &f.root,
+                    f.ignore_build,
+                    &matcher,
+                    own_rel.as_deref(),
+                    f.ignore_build.then_some(&build_cache),
+                    max_workers,
+                ) {
+                    Some(sc) => (Some(sc.files), sc.skipped),
+                    None => (None, Skipped::default()),
+                }
+            };
+            let ix = ix_handle.join().unwrap_or_default();
+            (ix, scan_res)
+        });
+        Work {
+            f,
+            ix: Mutex::new(ix),
+            disk,
+            skipped,
+            matcher,
+            own_rel,
+            build_cache,
+            dir_flight: (Mutex::default(), Condvar::new()),
+            wal_lock: Mutex::new(()),
+            dirty: AtomicBool::new(false),
+        }
     }
 
     fn replan(&self, w: &Work) -> Plan {
         let build_on = !w.f.is_file && w.f.ignore_build;
-        let cache = scan::BuildCache::default();
-        plan::plan_ex(&w.ix.lock().unwrap(), w.disk.as_deref(), w.f.rules, &w.f.excl, &|rel| build_on && cache.is_build_file(&w.f.root, rel))
+        let own = w.own_rel.as_deref();
+        let ix = w.ix.lock().unwrap();
+        let ix_skip = |rel: &str| {
+            own.is_some_and(|o| inside(rel, o)) || (build_on && w.build_cache.is_build_file(&w.f.root, rel))
+        };
+        if w.f.is_file {
+            plan::plan_with_matcher(&ix, w.disk.as_deref(), w.f.rules, &w.matcher, &ix_skip, false)
+        } else {
+            plan::plan_prescanned(&ix, w.disk.as_deref(), w.f.rules, &w.matcher, &ix_skip)
+        }
     }
 
-    fn show(&self, w: &Work, p: &Plan) {
+    fn show(&self, w: &Work, p: &mut Plan) {
         // Pasta tirada da lista no meio da rodada não volta para a tela.
         if self.folders.lock().unwrap().iter().any(|f| f.id == w.f.id) {
             let skipped = if p.absent { Skipped::default() } else { w.skipped };
-            self.views.lock().unwrap().insert(w.f.id, View { absent: p.absent, items: p.items.clone(), skipped });
+            let items = Arc::new(std::mem::take(&mut p.items));
+            self.views.lock().unwrap().insert(w.f.id, View { absent: p.absent, items, skipped });
             self.view_gen.fetch_add(1, Relaxed);
         }
     }
@@ -958,13 +1080,13 @@ impl Engine {
             if w.disk.is_none() || self.stop.load(Relaxed) {
                 continue;
             }
-            let p = self.replan(w);
+            let mut p = self.replan(w);
             if p.absent {
-                self.show(w, &p);
+                self.show(w, &mut p);
                 continue;
             }
-            let p = self.prepare(pv, w, p);
-            self.show(w, &p);
+            let mut p = self.prepare(pv, w, p);
+            self.show(w, &mut p);
             let mut dirs_for_w = HashSet::new();
             for s in p.sends {
                 if !w.f.is_file {
@@ -1140,7 +1262,7 @@ impl Engine {
             }
             // Propaga renomeações feitas no Drive com segurança (sem conflito e sem sobrescrever nada).
             if !w.f.is_file && w.f.rules.download && w.f.parent_present() {
-                self.propagate_remote_renames(&mut ix, &mut w.disk, &w.f, &all);
+                self.propagate_remote_renames(&mut ix, &mut w.disk, &w.f, &w.matcher, w.own_rel.as_deref(), &w.build_cache, &all);
             }
         }
         let enc_by_id: HashMap<u32, bool> = self.folders.lock().unwrap().iter().map(|f| (f.id, f.encrypted)).collect();
@@ -1157,7 +1279,17 @@ impl Engine {
 
     /// Propaga renomeações/movimentações feitas no Google Drive quando o `id` bate com um arquivo já rastreado,
     /// o destino não existe no índice nem no disco, não é uma cópia de conflito e o arquivo local está inalterado.
-    fn propagate_remote_renames(&self, ix: &mut Index, disk: &mut Option<Vec<Local>>, f: &Folder, ch: &[Change]) {
+    #[allow(clippy::too_many_arguments)]
+    fn propagate_remote_renames(
+        &self,
+        ix: &mut Index,
+        disk: &mut Option<Vec<Local>>,
+        f: &Folder,
+        matcher: &ExclusionMatcher,
+        own_rel: Option<&str>,
+        build_cache: &scan::BuildCache,
+        ch: &[Change],
+    ) {
         let dir_of: HashMap<String, String> = ix.dirs.iter().map(|(r, id)| (id.clone(), r.clone())).collect();
         let by_id = ix.by_id();
         for c in ch.iter().filter(|c| !c.gone && !c.item.dir) {
@@ -1192,10 +1324,14 @@ impl Engine {
                 ix.files.remove(old_rel);
                 ix.files.insert(new_rel.clone(), e);
                 if let Some(list) = disk.as_mut() {
-                    for l in list.iter_mut() {
-                        if l.rel.eq_ignore_ascii_case(old_rel) {
-                            l.rel = new_rel.clone();
-                            break;
+                    let excluded_new = matcher.is_excluded(&new_rel)
+                        || own_rel.is_some_and(|o| inside(&new_rel, o))
+                        || (f.ignore_build && build_cache.is_build_file(&f.root, &new_rel));
+                    if let Some(pos) = list.iter().position(|l| l.rel.eq_ignore_ascii_case(old_rel)) {
+                        if excluded_new {
+                            list.swap_remove(pos);
+                        } else {
+                            list[pos].rel = new_rel.clone();
                         }
                     }
                 }
@@ -1263,30 +1399,80 @@ impl Engine {
             _ => Sim::default(),
         };
         let build_on = !w.f.is_file && w.f.ignore_build;
-        let cache = scan::BuildCache::default();
-        let total = w.ix.lock().unwrap().files.keys().filter(|r| !plan::excluded(r, &w.f.excl) && !(build_on && cache.is_build_file(&w.f.root, r))).count();
-        let rest = p.trash_drive.iter().filter(|r| !ok.trash_drive.contains(r)).count() + p.trash_pc.iter().filter(|r| !ok.trash_pc.contains(r)).count();
+        let own = w.own_rel.as_deref();
+        let total = w
+            .ix
+            .lock()
+            .unwrap()
+            .files
+            .keys()
+            .filter(|r| {
+                !w.matcher.is_excluded(r)
+                    && !own.is_some_and(|o| inside(r, o))
+                    && !(build_on && w.build_cache.is_build_file(&w.f.root, r))
+            })
+            .count();
+        let ok_drive: HashSet<&str> = ok.trash_drive.iter().map(String::as_str).collect();
+        let ok_pc: HashSet<&str> = ok.trash_pc.iter().map(String::as_str).collect();
+        let rest = if ok_drive.is_empty() && ok_pc.is_empty() {
+            p.trash_drive.len() + p.trash_pc.len()
+        } else {
+            p.trash_drive.iter().filter(|r| !ok_drive.contains(r.as_str())).count()
+                + p.trash_pc.iter().filter(|r| !ok_pc.contains(r.as_str())).count()
+        };
         if self.lim_on.load(Relaxed) && plan::over_limit(rest, total, self.lim_files.load(Relaxed), self.lim_pct.load(Relaxed) as u8) {
-            let (go_d, held_d): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_drive).into_iter().partition(|r| ok.trash_drive.contains(r));
-            let (go_p, held_p): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_pc).into_iter().partition(|r| ok.trash_pc.contains(r));
+            let (go_d, held_d): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_drive).into_iter().partition(|r| ok_drive.contains(r.as_str()));
+            let (go_p, held_p): (Vec<_>, Vec<_>) = std::mem::take(&mut p.trash_pc).into_iter().partition(|r| ok_pc.contains(r.as_str()));
             (p.trash_drive, p.trash_pc) = (go_d, go_p);
             self.waiting.lock().unwrap().insert(w.f.id, Sim { trash_drive: held_d, trash_pc: held_p, download: vec![] });
             self.stats.lock().unwrap().held += 1;
         } else {
             self.waiting.lock().unwrap().remove(&w.f.id);
         }
-        for rel in std::mem::take(&mut p.trash_pc) {
-            let path = w.f.local_path(&rel);
-            let was = w.ix.lock().unwrap().files.get(&rel).map(|e| (e.size, e.mtime));
-            // Disco tirado no meio, ou o arquivo mudou desde a varredura: fica para a próxima rodada.
-            if !w.f.parent_present() || scan::stat(&path) != was {
-                continue;
+        let trash_pc_list = std::mem::take(&mut p.trash_pc);
+        if !trash_pc_list.is_empty() && w.f.parent_present() {
+            let expected: Vec<(String, PathBuf, Option<(u64, u64)>)> = {
+                let ix = w.ix.lock().unwrap();
+                trash_pc_list
+                    .into_iter()
+                    .map(|rel| {
+                        let path = w.f.local_path(&rel);
+                        let was = ix.files.get(&rel).map(|e| (e.size, e.mtime));
+                        (rel, path, was)
+                    })
+                    .collect()
+            };
+            let mut valid_rels = Vec::with_capacity(expected.len());
+            let mut valid_paths = Vec::with_capacity(expected.len());
+            for (rel, path, was) in expected {
+                // Disco tirado no meio, ou o arquivo mudou desde a varredura: fica para a próxima rodada.
+                if w.f.parent_present() && scan::stat(&path) == was {
+                    valid_rels.push(rel);
+                    valid_paths.push(path);
+                }
             }
-            if crate::sys::uninstall::to_recycle(&path.display().to_string()) {
-                w.ix.lock().unwrap().files.remove(&rel);
-                self.stats.lock().unwrap().trashed_pc += 1;
-            } else {
-                self.error(&shown(&rel), "não consegui mandar para a Lixeira do Windows");
+            if !valid_paths.is_empty() {
+                let outcomes = crate::sys::uninstall::to_recycle_batch(&valid_paths);
+                let mut trashed = 0u64;
+                let mut failed = Vec::new();
+                {
+                    let mut ix = w.ix.lock().unwrap();
+                    for (rel, ok) in valid_rels.into_iter().zip(outcomes) {
+                        if ok {
+                            ix.files.remove(&rel);
+                            trashed += 1;
+                        } else {
+                            failed.push(rel);
+                        }
+                    }
+                }
+                if trashed > 0 {
+                    self.stats.lock().unwrap().trashed_pc += trashed;
+                    w.dirty.store(true, Relaxed);
+                }
+                for rel in failed {
+                    self.error(&shown(&rel), "não consegui mandar para a Lixeira do Windows");
+                }
             }
         }
         p
@@ -2436,6 +2622,834 @@ mod tests {
         assert!(s.downloaded >= 1);
         let (_, got_mtime) = scan::stat(&root.join("sub\\datado.txt")).unwrap();
         assert_eq!(got_mtime, target_ft);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn set_delete_ask_false_wakes_waiting_folders_and_batches_recycle() {
+        let (base, e) = setup("askwake");
+        let root = base.join("Pasta");
+        let all = Rules { new: true, changed: true, del_remote: true, del_local: true, download: true };
+        e.folders.lock().unwrap()[0].rules = all;
+        let fake = Fake::default();
+        let s = e.round(Some(&fake), false, None);
+        assert!(s.errors.is_empty() && s.files == 21);
+
+        // Segura 3 exclusões remotas + 3 exclusões locais (Lixeira em lote) no limite de 1 arquivo.
+        e.lim_files.store(1, Relaxed);
+        e.lim_pct.store(0, Relaxed);
+        for i in 0..3 {
+            std::fs::remove_file(root.join(format!("sub\\{i}.txt"))).unwrap();
+        }
+        for i in 10..13 {
+            fake.trash(&fake.find(&format!("{i}.txt")).id).unwrap();
+        }
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!((s.held, s.trashed_drive, s.trashed_pc), (1, 0, 0));
+        let held = e.waiting(1).expect("pasta deve estar pausada em waiting");
+        assert_eq!(held.trash_drive.len(), 3);
+        assert_eq!(held.trash_pc.len(), 3);
+
+        // Desligar a pergunta deve drenar `waiting`, incrementar `view_gen`, enfileirar wake e liberar a rodada.
+        let gen_before = e.view_gen();
+        e.set_delete_ask(false);
+        assert!(e.waiting(1).is_none());
+        assert!(e.view_gen() > gen_before);
+        assert!(e.wake.lock().unwrap().ids.contains(&1));
+
+        let s = e.round(Some(&fake), false, None);
+        assert_eq!((s.held, s.trashed_drive, s.trashed_pc), (0, 3, 3), "{s:?}");
+        for i in 10..13 {
+            assert!(!root.join(format!("sub\\{i}.txt")).exists());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn simulate_parity_with_plan_ex_across_rules_build_exclusions_and_links() {
+        let base = std::env::temp_dir().join(format!("prisma-backup-simpar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Pasta");
+        std::fs::create_dir_all(root.join("dense")).unwrap();
+        std::fs::create_dir_all(root.join("sparse_a")).unwrap();
+        std::fs::create_dir_all(root.join("sparse_b")).unwrap();
+        std::fs::create_dir_all(root.join("rust_proj\\target\\debug")).unwrap();
+        std::fs::create_dir_all(root.join("dotnet_proj\\bin\\Release")).unwrap();
+        std::fs::create_dir_all(root.join("docs\\target")).unwrap();
+        std::fs::create_dir_all(root.join("web\\node_modules\\pkg")).unwrap();
+        std::fs::create_dir_all(base.join("dados")).unwrap();
+
+        std::fs::write(root.join("rust_proj\\Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.join("rust_proj\\target\\debug\\a.exe"), "bin").unwrap();
+        std::fs::write(root.join("dotnet_proj\\App.csproj"), "<Project/>").unwrap();
+        std::fs::write(root.join("dotnet_proj\\bin\\Release\\a.dll"), "dll").unwrap();
+        std::fs::write(root.join("docs\\target\\notes.txt"), "keep").unwrap();
+        std::fs::write(root.join("web\\node_modules\\pkg\\x.js"), "dep").unwrap();
+        std::fs::write(root.join("dense\\skip.tmp"), "tmp").unwrap();
+        std::fs::write(root.join("sparse_a\\one.txt"), "one").unwrap();
+        std::fs::write(root.join("sparse_b\\two.txt"), "two").unwrap();
+        for i in 0..8 {
+            std::fs::write(root.join(format!("dense\\f{i}.txt")), format!("data{i}")).unwrap();
+        }
+
+        let mut ix = Index::default();
+        for rel in [
+            "dense\\f0.txt",
+            "dense\\f1.txt",
+            "dense\\f2.txt",
+            "dense\\f3.txt",
+            "dense\\f4.txt",
+            "dense\\f5.txt",
+            "dense\\f6.txt",
+            "dense\\f7.txt",
+            "dense\\missing_pc.txt",
+            "dense\\skip.tmp",
+            "sparse_a\\one.txt",
+            "sparse_b\\two.txt",
+            "sparse_b\\missing_sparse.txt",
+            "rust_proj\\Cargo.toml",
+            "rust_proj\\target\\debug\\a.exe",
+            "dotnet_proj\\App.csproj",
+            "dotnet_proj\\bin\\Release\\a.dll",
+            "docs\\target\\notes.txt",
+            "web\\node_modules\\pkg\\x.js",
+        ] {
+            let (sz, mt) = scan::stat_local(&root.join(rel)).unwrap_or((11, 999));
+            let mut e = Entry { size: sz, mtime: mt, sha: format!("sha-{rel}"), id: format!("id-{rel}"), ..Default::default() };
+            if rel == "dense\\f1.txt" || rel == "sparse_a\\one.txt" {
+                e.gone = true;
+            } else if rel == "dense\\f2.txt" {
+                e.rsha = "remote-updated".into();
+                e.rsize = 99;
+            } else if rel == "dense\\f3.txt" {
+                e.rsha = "conflict".into();
+                e.size = sz + 1;
+            } else if rel == "dense\\f4.txt" {
+                e.mtime = 0;
+            }
+            ix.files.insert(rel.into(), e);
+        }
+
+        let e = Engine::new(base.join("dados"), "Prisma Backup Teste");
+        let excl: Vec<String> = DEFAULT_EXCL.iter().map(|s| (*s).to_string()).chain(["\\sparse_b\\two.txt".into()]).collect();
+        e.folders.lock().unwrap().push(Folder {
+            id: 1,
+            root: root.clone(),
+            name: "Pasta".into(),
+            rules: Rules::default(),
+            excl: excl.clone(),
+            sched: Schedule::Manual,
+            last: 0,
+            is_file: false,
+            ignore_build: true,
+            encrypted: false,
+        });
+        ix.compact(&e.idx_path(1)).unwrap();
+
+        let legacy_simulate = |ignore_build: bool, rules: Rules| -> Sim {
+            let cache = scan::BuildCache::default();
+            let matcher = ExclusionMatcher::new(&excl);
+            let build_skip = |rel: &str| ignore_build && cache.is_build_file(&root, rel);
+            let mut here = Vec::new();
+            for rel in ix.files.keys() {
+                if matcher.is_excluded(rel) || build_skip(rel) {
+                    continue;
+                }
+                if let Some((size, mtime)) = scan::stat_local(&root.join(rel)) {
+                    here.push(scan::Local { rel: rel.clone(), size, mtime });
+                }
+            }
+            plan::plan_ex(&ix, Some(&here), rules, &excl, &build_skip).sim()
+        };
+
+        let all = Rules { new: true, changed: true, del_remote: true, del_local: true, download: true };
+        for ignore_build in [true, false] {
+            e.folders.lock().unwrap()[0].ignore_build = ignore_build;
+            for rules in [
+                all,
+                Rules { del_remote: true, del_local: false, download: false, ..Rules::default() },
+                Rules { del_remote: false, del_local: true, download: false, ..Rules::default() },
+                Rules { del_remote: false, del_local: false, download: true, ..Rules::default() },
+            ] {
+                assert_eq!(
+                    e.simulate(1, rules).unwrap(),
+                    legacy_simulate(ignore_build, rules),
+                    "divergência ignore_build={ignore_build} rules={rules:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Réplica fiel do caminho pré-backup legado do v4.0.0 (`a2f83ae`) para calibração do benchmark.
+    mod v4_baseline {
+        use super::super::super::index::{wal_path, Entry, Index};
+        use super::super::super::plan::{self, Get, Item, Move, Plan, Rules, Send, Status, MANY};
+        use super::super::super::scan::{Local, Scan, Skipped};
+        use std::cell::RefCell;
+        use std::collections::{HashMap, HashSet, VecDeque};
+        use std::path::{Path, PathBuf};
+        use std::sync::{Condvar, Mutex};
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{
+            FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+            WIN32_FIND_DATAW,
+        };
+
+        const MOUNT_POINT: u32 = 0xA000_0003;
+        const SYMLINK: u32 = 0xA000_000C;
+
+        pub fn v4_glob(p: &str, s: &str) -> bool {
+            let (p, s): (Vec<char>, Vec<char>) =
+                (p.to_lowercase().chars().collect(), s.to_lowercase().chars().collect());
+            let (mut i, mut j, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
+            while j < s.len() {
+                if i < p.len() && (p[i] == '?' || p[i] == s[j]) {
+                    i += 1;
+                    j += 1;
+                } else if i < p.len() && p[i] == '*' {
+                    star = Some(i);
+                    mark = j;
+                    i += 1;
+                } else if let Some(st) = star {
+                    i = st + 1;
+                    mark += 1;
+                    j = mark;
+                } else {
+                    return false;
+                }
+            }
+            p[i..].iter().all(|&c| c == '*')
+        }
+
+        pub fn v4_inside(rel: &str, dir: &str) -> bool {
+            let (r, d) = (rel.to_lowercase(), dir.to_lowercase());
+            r == d || (r.starts_with(&d) && r.as_bytes().get(d.len()) == Some(&b'\\'))
+        }
+
+        pub fn v4_excluded(rel: &str, excl: &[String]) -> bool {
+            let mut has_segment_rule = false;
+            for p in excl {
+                if let Some(a) = p.strip_prefix('\\').map(|a| a.trim_end_matches('\\')) {
+                    if !a.is_empty() && v4_inside(rel, a) {
+                        return true;
+                    }
+                } else {
+                    has_segment_rule = true;
+                }
+            }
+            if !has_segment_rule {
+                return false;
+            }
+            for part in rel.split('\\') {
+                for p in excl {
+                    if !p.starts_with('\\') && v4_glob(p, part) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn v4_apply_lines(ix: &mut Index, text: &str, require_newline: bool) {
+            for raw in text.split_inclusive('\n') {
+                if require_newline && !raw.ends_with('\n') {
+                    continue;
+                }
+                let line = raw.trim_end_matches(['\r', '\n']);
+                let f: Vec<&str> = line.split('\t').collect();
+                match f.as_slice() {
+                    ["f", rel, size, mtime, sha, id, rest @ ..] => {
+                        let st = rest.first().copied().unwrap_or_default();
+                        let (rsha, rsize) =
+                            st.split_once('/').map_or(("", 0), |(s, n)| (s, n.parse().unwrap_or(0)));
+                        let e = Entry {
+                            size: size.parse().unwrap_or(0),
+                            mtime: mtime.parse().unwrap_or(0),
+                            sha: sha.to_string(),
+                            id: id.to_string(),
+                            gone: st == "-",
+                            rsha: rsha.into(),
+                            rsize,
+                            rmtime: 0,
+                        };
+                        ix.files.insert((*rel).to_string(), e);
+                    }
+                    ["d", rel, id] => {
+                        ix.dirs.insert((*rel).to_string(), (*id).to_string());
+                    }
+                    ["x", rel] => {
+                        ix.files.remove(*rel);
+                    }
+                    ["r", rel] => {
+                        ix.dirs.remove(*rel);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        pub fn v4_index_load(path: &Path) -> Index {
+            let mut ix = std::fs::read_to_string(path)
+                .map(|t| {
+                    let mut parsed = Index::default();
+                    v4_apply_lines(&mut parsed, &t, false);
+                    parsed
+                })
+                .unwrap_or_default();
+            let wal = wal_path(path);
+            if let Ok(wal_bytes) = std::fs::read(&wal) {
+                if let Some(end) = wal_bytes.iter().rposition(|&b| b == b'\n') {
+                    for raw_line in wal_bytes[..end].split(|&b| b == b'\n') {
+                        if let Ok(line) = std::str::from_utf8(raw_line) {
+                            let mut single = String::with_capacity(line.len() + 1);
+                            single.push_str(line);
+                            single.push('\n');
+                            v4_apply_lines(&mut ix, &single, true);
+                        }
+                    }
+                }
+            }
+            ix
+        }
+
+        fn v4_long(p: &Path) -> String {
+            let s = p.display().to_string();
+            if s.starts_with(r"\\?\") {
+                s
+            } else if let Some(unc) = s.strip_prefix(r"\\") {
+                format!(r"\\?\UNC\{unc}")
+            } else {
+                format!(r"\\?\{s}")
+            }
+        }
+
+        fn v4_dir_markers(dir: &Path) -> u8 {
+            let Ok(rd) = std::fs::read_dir(v4_long(dir)) else { return 0 };
+            let mut m = 0u8;
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| !t.is_dir()) {
+                    m |= plan::marker_flags(&e.file_name().to_string_lossy());
+                }
+            }
+            m
+        }
+
+        #[derive(Default)]
+        struct V4BuildCache(RefCell<HashMap<PathBuf, u8>>);
+
+        impl V4BuildCache {
+            fn markers(&self, dir: &Path) -> u8 {
+                let mut map = self.0.borrow_mut();
+                if let Some(&m) = map.get(dir) {
+                    return m;
+                }
+                let m = v4_dir_markers(dir);
+                map.insert(dir.to_path_buf(), m);
+                m
+            }
+
+            fn is_build_file(&self, root: &Path, rel: &str) -> bool {
+                let parts: Vec<&str> = rel.split('\\').filter(|p| !p.is_empty()).collect();
+                if parts.is_empty() {
+                    return false;
+                }
+                let last = parts.len() - 1;
+                if plan::is_build_file_name(parts[last]) {
+                    return true;
+                }
+                let mut cur = root.to_path_buf();
+                for &part in &parts[..last] {
+                    if plan::is_build_dir_name(part) {
+                        return true;
+                    }
+                    if plan::is_maybe_context_build_dir(part)
+                        && plan::is_context_build_dir(part, self.markers(&cur))
+                    {
+                        return true;
+                    }
+                    cur.push(part);
+                }
+                false
+            }
+        }
+
+        struct V4RawEntry {
+            name: String,
+            is_dir: bool,
+            size: u64,
+            mtime: u64,
+        }
+
+        fn v4_read_dir_entries(
+            root: &Path,
+            dir: &str,
+            ignore_build: bool,
+            skipped: &mut Skipped,
+        ) -> Option<(Vec<V4RawEntry>, u8)> {
+            let pat = HSTRING::from(v4_long(&root.join(dir).join("*")));
+            let mut d = WIN32_FIND_DATAW::default();
+            let h = unsafe {
+                FindFirstFileExW(
+                    &pat,
+                    FindExInfoBasic,
+                    &mut d as *mut _ as *mut _,
+                    FindExSearchNameMatch,
+                    None,
+                    FIND_FIRST_EX_LARGE_FETCH,
+                )
+            }
+            .ok()?;
+            let mut entries = Vec::new();
+            let mut markers = 0u8;
+            loop {
+                let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
+                let name = String::from_utf16_lossy(&d.cFileName[..len]);
+                let attr = d.dwFileAttributes;
+                let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+                let link = attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                    && matches!(d.dwReserved0, MOUNT_POINT | SYMLINK);
+                let online = !is_dir
+                    && attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0;
+                if name != "." && name != ".." {
+                    if link {
+                        skipped.links += 1;
+                    } else if online {
+                        skipped.online += 1;
+                    } else {
+                        if ignore_build && !is_dir {
+                            markers |= plan::marker_flags(&name);
+                        }
+                        let size = (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64;
+                        let mtime =
+                            (d.ftLastWriteTime.dwHighDateTime as u64) << 32 | d.ftLastWriteTime.dwLowDateTime as u64;
+                        entries.push(V4RawEntry { name, is_dir, size, mtime });
+                    }
+                }
+                if unsafe { FindNextFileW(h, &mut d) }.is_err() {
+                    break;
+                }
+            }
+            unsafe {
+                let _ = FindClose(h);
+            }
+            Some((entries, markers))
+        }
+
+        pub fn v4_scan_parallel(root: &Path, excl: &[String]) -> Option<Scan> {
+            if !root.is_dir() {
+                return None;
+            }
+            let ignore_build = true;
+            let mut root_skipped = Skipped::default();
+            let (entries, markers) = v4_read_dir_entries(root, "", ignore_build, &mut root_skipped)?;
+            let mut root_files = Vec::new();
+            let mut subdirs = VecDeque::new();
+            for e in entries {
+                let rel = e.name.clone();
+                let build = if e.is_dir {
+                    plan::is_build_dir_name(&e.name) || plan::is_context_build_dir(&e.name, markers)
+                } else {
+                    plan::is_build_file_name(&e.name)
+                };
+                if build || v4_excluded(&rel, excl) {
+                    root_skipped.excluded += 1;
+                } else if e.is_dir {
+                    subdirs.push_back(rel);
+                } else {
+                    root_files.push(Local { rel, size: e.size, mtime: e.mtime });
+                }
+            }
+            if subdirs.len() <= 1 {
+                while let Some(dir) = subdirs.pop_front() {
+                    let Some((entries, markers)) = v4_read_dir_entries(root, &dir, ignore_build, &mut root_skipped) else {
+                        root_skipped.inaccessible += 1;
+                        continue;
+                    };
+                    for e in entries {
+                        let rel = format!("{dir}\\{}", e.name);
+                        let build = if e.is_dir {
+                            plan::is_build_dir_name(&e.name) || plan::is_context_build_dir(&e.name, markers)
+                        } else {
+                            plan::is_build_file_name(&e.name)
+                        };
+                        if build || v4_excluded(&rel, excl) {
+                            root_skipped.excluded += 1;
+                        } else if e.is_dir {
+                            subdirs.push_back(rel);
+                        } else {
+                            root_files.push(Local { rel, size: e.size, mtime: e.mtime });
+                        }
+                    }
+                }
+                root_files.sort_by(|a, b| a.rel.cmp(&b.rel));
+                return Some(Scan { files: root_files, skipped: root_skipped });
+            }
+
+            let workers = subdirs.len().min(4);
+            let state = (Mutex::new((subdirs, 0usize)), Condvar::new());
+            let merged: Mutex<(Vec<Local>, Skipped)> = Mutex::new((root_files, root_skipped));
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        let mut local_files = Vec::new();
+                        let mut local_skipped = Skipped::default();
+                        loop {
+                            let dir = {
+                                let mut g = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if let Some(d) = g.0.pop_front() {
+                                        g.1 += 1;
+                                        break Some(d);
+                                    }
+                                    if g.1 == 0 {
+                                        break None;
+                                    }
+                                    g = state.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            let Some(dir) = dir else { break };
+                            let mut discovered = Vec::new();
+                            match v4_read_dir_entries(root, &dir, ignore_build, &mut local_skipped) {
+                                None => local_skipped.inaccessible += 1,
+                                Some((entries, markers)) => {
+                                    for e in entries {
+                                        let rel = format!("{dir}\\{}", e.name);
+                                        let build = if e.is_dir {
+                                            plan::is_build_dir_name(&e.name)
+                                                || plan::is_context_build_dir(&e.name, markers)
+                                        } else {
+                                            plan::is_build_file_name(&e.name)
+                                        };
+                                        if build || v4_excluded(&rel, excl) {
+                                            local_skipped.excluded += 1;
+                                        } else if e.is_dir {
+                                            discovered.push(rel);
+                                        } else {
+                                            local_files.push(Local { rel, size: e.size, mtime: e.mtime });
+                                        }
+                                    }
+                                }
+                            }
+                            let mut g = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                            g.1 = g.1.saturating_sub(1);
+                            let pushed = !discovered.is_empty();
+                            g.0.extend(discovered);
+                            if pushed || (g.0.is_empty() && g.1 == 0) {
+                                state.1.notify_all();
+                            }
+                        }
+                        let mut m = merged.lock().unwrap_or_else(|e| e.into_inner());
+                        m.0.extend(local_files);
+                        m.1.links += local_skipped.links;
+                        m.1.online += local_skipped.online;
+                        m.1.excluded += local_skipped.excluded;
+                        m.1.inaccessible += local_skipped.inaccessible;
+                    });
+                }
+            });
+            let (mut files, skipped) = merged.into_inner().unwrap_or_else(|e| e.into_inner());
+            files.sort_by(|a, b| a.rel.cmp(&b.rel));
+            Some(Scan { files, skipped })
+        }
+
+        fn v4_plan_ex(
+            ix: &Index,
+            disk: Option<&[Local]>,
+            rules: Rules,
+            excl: &[String],
+            extra_skip: &dyn Fn(&str) -> bool,
+        ) -> Plan {
+            let mut p = Plan::default();
+            let known: Vec<(&String, &Entry)> =
+                ix.files.iter().filter(|(r, _)| !v4_excluded(r, excl) && !extra_skip(r)).collect();
+            let missing = disk.is_none();
+            let disk: Vec<&Local> = disk
+                .map(|d| d.iter().filter(|l| !v4_excluded(&l.rel, excl) && !extra_skip(&l.rel)).collect())
+                .unwrap_or_default();
+            let count = known.len();
+            p.absent = missing || disk.is_empty() && count >= MANY;
+            if p.absent {
+                p.items = known
+                    .iter()
+                    .filter(|(_, e)| !e.gone)
+                    .map(|(r, e)| Item { rel: (*r).clone(), size: e.size, status: Status::RemoteOnly })
+                    .collect();
+                return p;
+            }
+            let drive_gone = count >= MANY && known.iter().all(|(_, e)| e.gone);
+            let here: HashSet<&str> = disk.iter().map(|l| l.rel.as_str()).collect();
+            let mut vanished: HashMap<u64, Vec<String>> = HashMap::new();
+            for &(r, e) in known.iter().filter(|(r, _)| !here.contains(r.as_str())) {
+                if !e.gone && e.rsha.is_empty() && !e.sha.is_empty() && e.mtime != 0 && e.size > 0 {
+                    vanished.entry(e.size).or_default().push(r.clone());
+                }
+            }
+            for l in &disk {
+                let mut status = Status::Pending;
+                let new = Send { rel: l.rel.clone(), size: l.size, mtime: l.mtime, id: None, check: false };
+                match ix.files.get(&l.rel) {
+                    None if rules.new => {
+                        if let Some(from) = vanished.get(&l.size) {
+                            p.moves.push(Move {
+                                rel: l.rel.clone(),
+                                size: l.size,
+                                mtime: l.mtime,
+                                from: from.clone(),
+                            });
+                        }
+                        p.sends.push(new);
+                    }
+                    None => status = Status::LocalOnly,
+                    Some(e) => {
+                        let same = e.size == l.size && e.mtime == l.mtime;
+                        if e.gone {
+                            if same && rules.del_local && !drive_gone {
+                                p.trash_pc.push(l.rel.clone());
+                            } else if rules.new {
+                                p.sends.push(new);
+                            } else {
+                                status = Status::LocalOnly;
+                            }
+                        } else if !e.rsha.is_empty() {
+                            if same && rules.download {
+                                p.gets.push(Get {
+                                    rel: l.rel.clone(),
+                                    size: e.rsize,
+                                    id: e.id.clone(),
+                                    sha: e.rsha.clone(),
+                                    rmtime: e.rmtime,
+                                });
+                            } else if !same && rules.changed && rules.new {
+                                p.conflicts.push(l.rel.clone());
+                            } else {
+                                status = Status::Both;
+                            }
+                        } else if same || !rules.changed {
+                            status = Status::Both;
+                        } else {
+                            p.sends.push(Send {
+                                id: Some(e.id.clone()),
+                                check: e.size == l.size && !e.sha.is_empty(),
+                                ..new
+                            });
+                        }
+                    }
+                }
+                p.items.push(Item { rel: l.rel.clone(), size: l.size, status });
+            }
+            for &(r, e) in known.iter().filter(|(r, _)| !here.contains(r.as_str())) {
+                let mut status = Status::Pending;
+                if e.gone {
+                    p.forget.push(r.clone());
+                    continue;
+                } else if e.sha.is_empty() {
+                    status = Status::RemoteOnly;
+                } else if rules.del_remote && e.rsha.is_empty() && e.mtime != 0 {
+                    p.trash_drive.push(r.clone());
+                } else if rules.download {
+                    let (size, sha) = if e.rsha.is_empty() { (e.size, &e.sha) } else { (e.rsize, &e.rsha) };
+                    p.gets.push(Get {
+                        rel: r.clone(),
+                        size,
+                        id: e.id.clone(),
+                        sha: sha.clone(),
+                        rmtime: e.rmtime,
+                    });
+                } else {
+                    status = Status::RemoteOnly;
+                }
+                p.items.push(Item { rel: r.clone(), size: e.size, status });
+            }
+            p
+        }
+
+        pub fn plan_and_prepare(
+            root: &Path,
+            idx_path: &Path,
+            rules: Rules,
+            excl: &[String],
+        ) -> (usize, usize, usize) {
+            let base_ix = v4_index_load(idx_path);
+            let base_disk = v4_scan_parallel(root, excl).unwrap().files;
+            let mut base_items_len = 0usize;
+            for _ in 0..4 {
+                let cold = V4BuildCache::default();
+                let p = v4_plan_ex(&base_ix, Some(&base_disk), rules, excl, &|rel| cold.is_build_file(root, rel));
+                base_items_len = p.items.len();
+            }
+            let cold_prep = V4BuildCache::default();
+            let base_total = base_ix
+                .files
+                .keys()
+                .filter(|r| !v4_excluded(r, excl) && !cold_prep.is_build_file(root, r))
+                .count();
+            (base_disk.len(), base_items_len, base_total)
+        }
+    }
+
+    /// Benchmark automatizado de pré-backup (scan + Index::load + 4x replan + prepare total) e
+    /// simulação (`Engine::simulate`) sobre árvore real de 20.000+ arquivos (subpasta única de topo +
+    /// 200 subpastas), comparando a arquitetura legada contra a otimizada e validando paridade exata.
+    #[test]
+    fn bench_prebackup_scan_plan_and_simulate_20k_files() {
+        let base = std::env::temp_dir().join(format!("prisma-backup-bench20k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Pasta");
+        std::fs::create_dir_all(base.join("dados")).unwrap();
+
+        // 200 pastas x 100 arquivos = 20.000 arquivos sob UMA única subpasta de topo (`workspace`),
+        // mais pastas de build (`target`, `node_modules`) e 200 arquivos `*.tmp` excluídos.
+        const DIRS: usize = 200;
+        const PER_DIR: usize = 100;
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| loop {
+                    let d = next.fetch_add(1, Relaxed);
+                    if d >= DIRS {
+                        break;
+                    }
+                    let dir = root.join(format!("workspace\\pkg_{d:03}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    for f in 0..PER_DIR {
+                        let _ = std::fs::File::create(dir.join(format!("f_{f:02}.txt")));
+                    }
+                    let _ = std::fs::File::create(dir.join("temp.tmp"));
+                });
+            }
+        });
+        std::fs::create_dir_all(root.join("workspace\\pkg_000\\target\\debug")).unwrap();
+        std::fs::write(root.join("workspace\\pkg_000\\Cargo.toml"), "[package]").unwrap();
+        for j in 0..20 {
+            let _ = std::fs::File::create(root.join(format!("workspace\\pkg_000\\target\\debug\\obj_{j}.pdb")));
+        }
+        std::fs::create_dir_all(root.join("workspace\\pkg_001\\node_modules\\dep")).unwrap();
+        let _ = std::fs::File::create(root.join("workspace\\pkg_001\\node_modules\\dep\\index.js"));
+
+        let excl: Vec<String> = DEFAULT_EXCL.iter().map(|s| (*s).to_string()).collect();
+        let rules = Rules { new: true, changed: true, del_remote: true, del_local: true, download: true };
+        let e = Engine::new(base.join("dados"), "Prisma Backup Bench");
+        let folder = Folder {
+            id: 1,
+            root: root.clone(),
+            name: "Pasta".into(),
+            rules,
+            excl: excl.clone(),
+            sched: Schedule::Manual,
+            last: 0,
+            is_file: false,
+            ignore_build: true,
+            encrypted: false,
+        };
+        e.folders.lock().unwrap().push(folder.clone());
+
+        // Monta índice realista com os 20.001 arquivos + 50 apagados no PC + 20 apagados no Drive.
+        let initial_work = e.load(folder.clone());
+        let initial_disk = initial_work.disk.as_ref().unwrap();
+        assert_eq!(initial_disk.len(), DIRS * PER_DIR + 1); // + Cargo.toml
+        let mut ix = Index::default();
+        for (i, l) in initial_disk.iter().enumerate() {
+            let mut ent = Entry {
+                size: l.size,
+                mtime: l.mtime,
+                sha: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                id: format!("id{i}"),
+                ..Default::default()
+            };
+            if i < 20 {
+                ent.gone = true;
+            }
+            ix.files.insert(l.rel.clone(), ent);
+        }
+        for k in 0..50 {
+            ix.files.insert(
+                format!("workspace\\pkg_{:03}\\deleted_{k}.txt", k % DIRS),
+                Entry {
+                    size: 42,
+                    mtime: 123_456,
+                    sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    id: format!("del{k}"),
+                    ..Default::default()
+                },
+            );
+        }
+        ix.compact(&e.idx_path(1)).unwrap();
+
+        // --- Benchmark 1: Pre-backup (load + 4x replan + prepare total count) ---
+        // Aquecimento justo do cache do sistema de arquivos.
+        let _ = e.load(folder.clone());
+
+        // Baseline legado fiel ao v4.0.0 (`a2f83ae`): `Index::load` sequencial (`split('\t').collect()` +
+        // `BTreeMap::insert`), `scan_parallel` de 1 subpasta (1 thread `FindFirstFileExW` + `PathBuf`/`HSTRING`/
+        // `String::from_utf16_lossy` + `v4_excluded`), 4x `plan_ex` com `V4BuildCache` frio e `v4_excluded`
+        // (`to_lowercase().chars().collect::<Vec<_>>()`), mais laço `prepare` com `v4_excluded` + `V4BuildCache` frio.
+        let t_base1 = Instant::now();
+        let (base_disk_len, base_items_len, base_total) =
+            v4_baseline::plan_and_prepare(&root, &e.idx_path(1), rules, &excl);
+        let base1_ms = t_base1.elapsed().as_secs_f64() * 1000.0;
+
+        // Otimizado: Engine::load (Index::load || scan_parallel_with_matcher multi-profundidade + BuildCache aquecido)
+        // + 4x Engine::replan (plan_prescanned) + prepare total com w.matcher + w.build_cache.
+        let t_opt1 = Instant::now();
+        let opt_w = e.load(folder.clone());
+        let mut opt_items_len = 0usize;
+        for _ in 0..4 {
+            let p = e.replan(&opt_w);
+            opt_items_len = p.items.len();
+        }
+        let opt_total = opt_w
+            .ix
+            .lock()
+            .unwrap()
+            .files
+            .keys()
+            .filter(|r| !opt_w.matcher.is_excluded(r) && !opt_w.build_cache.is_build_file(&opt_w.f.root, r))
+            .count();
+        let opt1_ms = t_opt1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(opt_w.disk.as_ref().unwrap().len(), base_disk_len);
+        assert_eq!(opt_items_len, base_items_len);
+        assert_eq!(opt_total, base_total);
+        let speedup1 = base1_ms / opt1_ms.max(0.001);
+        let files_per_sec1 = (base_disk_len as f64) / (opt1_ms / 1000.0).max(0.0001);
+        eprintln!(
+            "[BENCH-PREBACKUP 20k] baseline={base1_ms:.2}ms optimized={opt1_ms:.2}ms speedup={speedup1:.2}x throughput={files_per_sec1:.0} files/s"
+        );
+
+        // --- Benchmark 2: Engine::simulate em 20.051 entradas indexadas ---
+        let t_base2 = Instant::now();
+        let sim_ix = Index::load(&e.idx_path(1));
+        let sim_cache = scan::BuildCache::default();
+        let sim_matcher = ExclusionMatcher::new(&excl);
+        let sim_build_skip = |rel: &str| sim_cache.is_build_file(&root, rel);
+        let mut here = Vec::new();
+        for rel in sim_ix.files.keys() {
+            if sim_matcher.is_excluded(rel) || sim_build_skip(rel) {
+                continue;
+            }
+            if let Some((size, mtime)) = scan::stat_local(&root.join(rel)) {
+                here.push(scan::Local { rel: rel.clone(), size, mtime });
+            }
+        }
+        let base_sim = plan::plan_ex(&sim_ix, Some(&here), rules, &excl, &sim_build_skip).sim();
+        let base2_ms = t_base2.elapsed().as_secs_f64() * 1000.0;
+
+        let t_opt2 = Instant::now();
+        let opt_sim = e.simulate(1, rules).unwrap();
+        let opt2_ms = t_opt2.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(opt_sim, base_sim);
+        assert_eq!(opt_sim.trash_drive.len(), 50);
+        assert_eq!(opt_sim.trash_pc.len(), 20);
+        let speedup2 = base2_ms / opt2_ms.max(0.001);
+        let entries_per_sec2 = (sim_ix.files.len() as f64) / (opt2_ms / 1000.0).max(0.0001);
+        eprintln!(
+            "[BENCH-SIMULATE 20k] baseline={base2_ms:.2}ms optimized={opt2_ms:.2}ms speedup={speedup2:.2}x throughput={entries_per_sec2:.0} entries/s"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

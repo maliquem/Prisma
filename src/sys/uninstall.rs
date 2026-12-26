@@ -14,9 +14,14 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Storage::FileSystem::{
-    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-    WIN32_FIND_DATAW,
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::LibraryLoader::*;
@@ -2264,9 +2269,154 @@ pub fn start_orphan_scan(installed: Vec<Program>, shared: Shared) {
     }
 }
 
+/// Remove prefixo verbatim `\\?\` (ou `\\?\UNC\`) quando o caminho cabe em `MAX_PATH` e normaliza `/` para `\`,
+/// preservando `\\?\` em caminhos longos (`>= 260` UTF-16) para `SHCreateItemFromParsingName` / `IFileOperation`.
+fn normalize_path_for_shell(path: &str) -> String {
+    let normalized = if path.contains('/') {
+        path.replace('/', "\\")
+    } else {
+        path.to_string()
+    };
+    let stripped = if let Some(unc) = normalized.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        return normalized;
+    };
+    if stripped.encode_utf16().count() < 260 {
+        stripped
+    } else {
+        normalized
+    }
+}
+
+/// Pré-sondagem Win32 rápida (microssegundos): verifica existência via `symlink_metadata` e,
+/// para arquivos não-diretório, tenta abrir com acesso `DELETE` + compartilhamento total e
+/// `FILE_FLAG_OPEN_REPARSE_POINT`. Arquivos travados (`ERROR_SHARING_VIOLATION`, ex.: `share_mode(0)`)
+/// ou sem permissão falham imediatamente sem nunca entrar em `IFileOperation`.
+fn can_open_for_delete(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return true;
+    }
+    let wide_path = HSTRING::from(path.as_os_str());
+    // SAFETY: `wide_path` é `HSTRING` NUL-terminado válido durante a chamada síncrona.
+    match unsafe {
+        CreateFileW(
+            &wide_path,
+            DELETE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => {
+            // SAFETY: `h` é um handle válido recém-aberto por `CreateFileW`.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+struct StaGuard(bool);
+
+impl Drop for StaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: pareia exatamente com `CoInitializeEx` bem-sucedido nesta thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Executa `IFileOperation` em apartamento STA estritamente não-modal com `FOFX_RECYCLEONDELETE`
+/// (recusa exclusão permanente silenciosa em volumes sem Lixeira, retornando erro em vez de destruir dados).
+fn recycle_chunk_ifileop(paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    // SAFETY: inicializa COM STA nesta thread; se já estiver em MTA (`RPC_E_CHANGED_MODE`), delega a thread STA dedicada.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_err() {
+        return std::thread::scope(|s| {
+            s.spawn(|| recycle_chunk_ifileop_sta(paths))
+                .join()
+                .unwrap_or(false)
+        });
+    }
+    let _sta = StaGuard(true);
+    recycle_chunk_ifileop_sta(paths)
+}
+
+fn recycle_chunk_ifileop_sta(paths: &[String]) -> bool {
+    // SAFETY: garante inicialização COM STA na thread atual (usado por workers recém-criados).
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _sta = StaGuard(hr.is_ok());
+    // SAFETY: chamadas COM válidas no apartamento STA inicializado acima.
+    unsafe {
+        let Ok(fop) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let flags = FILEOPERATION_FLAGS(
+            FOF_ALLOWUNDO.0
+                | FOF_NOCONFIRMATION.0
+                | FOF_SILENT.0
+                | FOF_NOERRORUI.0
+                | FOF_NOCONFIRMMKDIR.0
+                | FOFX_RECYCLEONDELETE.0
+                | FOFX_NOCOPYHOOKS.0,
+        );
+        if fop.SetOperationFlags(flags).is_err() {
+            return false;
+        }
+        for p in paths {
+            let w = HSTRING::from(p.as_str());
+            let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&w, None) else {
+                return false;
+            };
+            if fop.DeleteItem(&item, None).is_err() {
+                return false;
+            }
+        }
+        if fop.PerformOperations().is_err() {
+            return false;
+        }
+        !fop.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(true)
+    }
+}
+
+/// Versão silenciosa (sem diálogo modal e sem exclusão permanente silenciosa) de `to_recycle`, usada
+/// como fallback unitário de `to_recycle_batch` e em testes/benchmarks headless.
+fn to_recycle_silent(path: &str) -> bool {
+    let clean = normalize_path_for_shell(path);
+    if clean.is_empty() || clean.contains('\0') {
+        return false;
+    }
+    if !can_open_for_delete(Path::new(path)) {
+        return false;
+    }
+    recycle_chunk_ifileop(&[clean])
+}
+
 /// Manda para a Lixeira. Se o disco não tiver Lixeira, o Windows avisa antes.
 pub fn to_recycle(path: &str) -> bool {
-    let mut from: Vec<u16> = path.encode_utf16().collect();
+    let clean = normalize_path_for_shell(path);
+    if clean.is_empty() || clean.contains('\0') {
+        return false;
+    }
+    let mut from: Vec<u16> = clean.encode_utf16().collect();
     from.push(0);
     from.push(0);
     let mut op = SHFILEOPSTRUCTW {
@@ -2277,6 +2427,103 @@ pub fn to_recycle(path: &str) -> bool {
         ..Default::default()
     };
     unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
+}
+
+/// Manda múltiplos caminhos para a Lixeira em lotes de até 512 caminhos via COM `IFileOperation`
+/// (`FOFX_RECYCLEONDELETE` + modo estritamente não-modal), recusando exclusão permanente silenciosa
+/// em volumes sem Lixeira e validando antes via `can_open_for_delete`. Quando há `>= 128` itens
+/// vivos, divide em 2 workers STA paralelos; se ainda ocorrer falha parcial, cai para
+/// `to_recycle_silent` individual nos itens restantes para preservar status exato por arquivo.
+pub fn to_recycle_batch(paths: &[PathBuf]) -> Vec<bool> {
+    const CHUNK: usize = 512;
+    let mut results = vec![false; paths.len()];
+    if paths.is_empty() {
+        return results;
+    }
+
+    let can_delete: Vec<bool> = if paths.len() >= 64 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(paths.len());
+        let out = std::sync::Mutex::new(vec![false; paths.len()]);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut hits = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= paths.len() {
+                            break;
+                        }
+                        if can_open_for_delete(&paths[i]) {
+                            hits.push(i);
+                        }
+                    }
+                    let mut g = out.lock().unwrap_or_else(|e| e.into_inner());
+                    for i in hits {
+                        g[i] = true;
+                    }
+                });
+            }
+        });
+        out.into_inner().unwrap_or_else(|e| e.into_inner())
+    } else {
+        paths.iter().map(|p| can_open_for_delete(p)).collect()
+    };
+
+    for (chunk_start, chunk) in paths.chunks(CHUNK).enumerate() {
+        let base = chunk_start * CHUNK;
+        let mut live_idxs: Vec<usize> = Vec::with_capacity(chunk.len());
+        let mut live_paths: Vec<String> = Vec::with_capacity(chunk.len());
+        for (off, p) in chunk.iter().enumerate() {
+            let idx = base + off;
+            if !can_delete[idx] {
+                continue;
+            }
+            let clean = normalize_path_for_shell(&p.display().to_string());
+            if clean.is_empty() || clean.contains('\0') {
+                continue;
+            }
+            live_idxs.push(idx);
+            live_paths.push(clean);
+        }
+        if live_paths.is_empty() {
+            continue;
+        }
+        let apply_batch = |idxs: &[usize], clean_slice: &[String], ok: bool, results: &mut [bool]| {
+            if ok {
+                for &idx in idxs {
+                    results[idx] = true;
+                }
+            } else {
+                for (&idx, clean) in idxs.iter().zip(clean_slice.iter()) {
+                    if std::fs::symlink_metadata(&paths[idx]).is_err() {
+                        results[idx] = true;
+                    } else {
+                        results[idx] = to_recycle_silent(clean);
+                    }
+                }
+            }
+        };
+
+        if live_paths.len() >= 128 {
+            let mid = live_paths.len() / 2;
+            let (left_ok, right_ok) = std::thread::scope(|s| {
+                let left = s.spawn(|| recycle_chunk_ifileop_sta(&live_paths[..mid]));
+                let right = s.spawn(|| recycle_chunk_ifileop_sta(&live_paths[mid..]));
+                (left.join().unwrap_or(false), right.join().unwrap_or(false))
+            });
+            apply_batch(&live_idxs[..mid], &live_paths[..mid], left_ok, &mut results);
+            apply_batch(&live_idxs[mid..], &live_paths[mid..], right_ok, &mut results);
+        } else {
+            let ok = recycle_chunk_ifileop(&live_paths);
+            apply_batch(&live_idxs, &live_paths, ok, &mut results);
+        }
+    }
+    results
 }
 
 fn backup_reg_key(hive: isize, path: &str, backups: &Path) -> bool {
@@ -3019,6 +3266,96 @@ mod tests {
         }
         env_lnk.extend_from_slice(&block);
         assert_eq!(lnk_target_bytes(&env_lnk).as_deref(), Some(r"C:\Tools\EnvApp.exe"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn to_recycle_batch_strips_verbatim_batches_and_falls_back_on_locked() {
+        assert_eq!(normalize_path_for_shell(r"\\?\C:\Pasta\Sub/arq.txt"), r"C:\Pasta\Sub\arq.txt");
+        assert_eq!(normalize_path_for_shell(r"\\?\UNC\srv\share\a.txt"), r"\\srv\share\a.txt");
+        let long_verbatim = format!(r"\\?\C:\{}\arq.txt", "a".repeat(265));
+        assert_eq!(normalize_path_for_shell(&long_verbatim), long_verbatim);
+        assert!(to_recycle_batch(&[]).is_empty());
+
+        let tmp = unique_tmp("recycle-batch");
+        let a = tmp.join("a.txt");
+        let b = tmp.join("b.txt");
+        let missing = tmp.join("nao_existe.txt");
+        let locked = tmp.join("travado.txt");
+        let c = tmp.join("c.txt");
+        for p in [&a, &b, &locked, &c] {
+            std::fs::write(p, b"x").unwrap();
+        }
+
+        // Lote feliz: arquivos existentes + um ausente (o ausente retorna false sem envenenar o lote).
+        let r1 = to_recycle_batch(&[a.clone(), missing.clone(), b.clone()]);
+        assert_eq!(r1, vec![true, false, true]);
+        assert!(!a.exists() && !b.exists());
+
+        // Arquivo travado com share_mode(0) falha rápido na pré-sondagem sem travar IFileOperation,
+        // e o irmão destravado no mesmo lote recicla normalmente.
+        use std::os::windows::fs::OpenOptionsExt;
+        let _guard = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&locked).unwrap();
+        assert!(!can_open_for_delete(&locked));
+        assert!(!to_recycle_silent(&locked.display().to_string()));
+        assert!(!to_recycle_silent(&missing.display().to_string()));
+        assert!(!recycle_chunk_ifileop(&[]));
+        let r2 = to_recycle_batch(&[locked.clone(), c.clone()]);
+        assert_eq!(r2, vec![false, true]);
+        assert!(locked.exists() && !c.exists());
+        drop(_guard);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bench_to_recycle_batch_vs_sequential() {
+        const COUNT: usize = 512;
+        let tmp = unique_tmp("recycle-bench");
+        let warm = tmp.join("warm.tmp");
+        std::fs::write(&warm, b"w").unwrap();
+        assert!(to_recycle_silent(&warm.display().to_string()));
+
+        let seq_dir = tmp.join("seq");
+        let batch_dir = tmp.join("batch");
+        std::fs::create_dir_all(&seq_dir).unwrap();
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        let mut seq_files = Vec::with_capacity(COUNT);
+        let mut batch_files = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let sf = seq_dir.join(format!("s_{i:04}.tmp"));
+            let bf = batch_dir.join(format!("b_{i:04}.tmp"));
+            std::fs::write(&sf, b"x").unwrap();
+            std::fs::write(&bf, b"x").unwrap();
+            seq_files.push(sf);
+            batch_files.push(bf);
+        }
+
+        let t_seq = std::time::Instant::now();
+        for p in &seq_files {
+            assert!(
+                to_recycle_silent(&p.display().to_string()),
+                "to_recycle_silent failed for {}",
+                p.display()
+            );
+        }
+        let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+
+        let t_batch = std::time::Instant::now();
+        let res = to_recycle_batch(&batch_files);
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(res.len(), COUNT);
+        assert!(res.iter().all(|&ok| ok));
+        assert!(seq_files.iter().all(|p| !p.exists()));
+        assert!(batch_files.iter().all(|p| !p.exists()));
+
+        let speedup = seq_ms / batch_ms.max(0.001);
+        let throughput = (COUNT as f64) / (batch_ms / 1000.0).max(0.0001);
+        eprintln!(
+            "[BENCH-RECYCLE-BATCH {COUNT}] baseline={seq_ms:.2}ms optimized={batch_ms:.2}ms speedup={speedup:.2}x throughput={throughput:.0} files/s"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

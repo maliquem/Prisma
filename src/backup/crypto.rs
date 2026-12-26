@@ -445,6 +445,22 @@ pub fn is_encrypted_file(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && magic == MAGIC
 }
 
+/// Calcula o SHA-256 (hexa minúsculo) de um arquivo no disco via CNG (`BCrypt`) em streaming.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("leitura: {e}"))?;
+    let sha = crate::sys::Sha::new().map_err(|e| format!("sha256: {e}"))?;
+    let mut buf = vec![0u8; 256 << 10];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("leitura: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        sha.add(&buf[..n]).map_err(|e| format!("sha256: {e}"))?;
+    }
+    let digest = sha.finish().map_err(|e| format!("sha256: {e}"))?;
+    Ok(hex(&digest))
+}
+
 // ---------- Gerenciamento de chaves (Credential Manager + arquivo de recuperação) ----------
 
 fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
@@ -526,21 +542,24 @@ pub fn parse_recovery_key(text: &str) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
-/// Exporta a chave do cofre para `<dir>\prisma-vault-recovery-key.txt` (sem sobrescrever se existir).
+/// Exporta a chave do cofre para `<dir>\prisma-vault-recovery-key.txt` (sem sobrescrever se existir)
+/// com DACL protegida restrita ao usuário atual e criação atômica sem TOCTOU.
 pub fn export_recovery_key(dir: &Path) -> Result<std::path::PathBuf, String> {
     let key = read_vault_key().ok_or("nenhuma chave de criptografia configurada")?;
-    let mut dst = dir.join("prisma-vault-recovery-key.txt");
-    if dst.exists() {
-        for n in 2..1000 {
-            let cand = dir.join(format!("prisma-vault-recovery-key ({n}).txt"));
-            if !cand.exists() {
-                dst = cand;
-                break;
-            }
+    let payload = format_recovery_key(&key);
+    for n in 1..1000 {
+        let cand = if n == 1 {
+            dir.join("prisma-vault-recovery-key.txt")
+        } else {
+            dir.join(format!("prisma-vault-recovery-key ({n}).txt"))
+        };
+        match crate::sys::write_private_file_new(&cand, payload.as_bytes()) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("gravação: {e}")),
         }
     }
-    std::fs::write(&dst, format_recovery_key(&key)).map_err(|e| format!("gravação: {e}"))?;
-    Ok(dst)
+    Err("já existem muitos arquivos de chave de recuperação nesta pasta".into())
 }
 
 /// Importa uma chave de recuperação de arquivo e grava no Gerenciador de Credenciais.
@@ -655,5 +674,19 @@ mod tests {
             }
         }
         assert_eq!(plain_size_from_cipher_size(HEADER_LEN as u64 + 10, cs), None);
+    }
+
+    #[test]
+    fn sha256_file_matches_digest() {
+        let dir = std::env::temp_dir().join(format!("prisma-sha-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sample.bin");
+        let payload: Vec<u8> = (0..10_000u32).map(|i| (i * 13 % 251) as u8).collect();
+        std::fs::write(&p, &payload).unwrap();
+        let got = sha256_file(&p).unwrap();
+        let want = hex(&crate::sys::Sha::digest(&payload).unwrap());
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

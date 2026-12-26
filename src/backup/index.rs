@@ -60,9 +60,101 @@ pub fn hex(b: &[u8]) -> String {
 
 impl Index {
     pub fn parse(text: &str) -> Index {
-        let mut ix = Index::default();
-        ix.apply_lines(text, false);
-        ix
+        let mut files: Vec<(String, Entry)> = Vec::with_capacity(text.len() / 96);
+        let mut dirs: Vec<(String, String)> = Vec::new();
+        let mut ix: Option<Index> = None;
+        for raw in text.split_inclusive('\n') {
+            let line = raw.trim_end_matches(['\r', '\n']);
+            if let Some(ref mut map_ix) = ix {
+                map_ix.apply_line(line);
+                continue;
+            }
+            let mut cols = line.split('\t');
+            match cols.next() {
+                Some("f") => {
+                    let (Some(rel), Some(size), Some(mtime), Some(sha), Some(id)) =
+                        (cols.next(), cols.next(), cols.next(), cols.next(), cols.next())
+                    else {
+                        continue;
+                    };
+                    let st = cols.next().unwrap_or_default();
+                    let (rsha, rsize) = st.split_once('/').map_or(("", 0), |(s, n)| (s, n.parse().unwrap_or(0)));
+                    files.push((
+                        rel.to_string(),
+                        Entry {
+                            size: size.parse().unwrap_or(0),
+                            mtime: mtime.parse().unwrap_or(0),
+                            sha: sha.to_string(),
+                            id: id.to_string(),
+                            gone: st == "-",
+                            rsha: rsha.into(),
+                            rsize,
+                            rmtime: 0,
+                        },
+                    ));
+                }
+                Some("d") => {
+                    if let (Some(rel), Some(id), None) = (cols.next(), cols.next(), cols.next()) {
+                        dirs.push((rel.to_string(), id.to_string()));
+                    }
+                }
+                Some("x") | Some("r") => {
+                    let mut built = Index {
+                        files: files.drain(..).collect(),
+                        dirs: dirs.drain(..).collect(),
+                    };
+                    built.apply_line(line);
+                    ix = Some(built);
+                }
+                _ => {}
+            }
+        }
+        ix.unwrap_or_else(|| Index {
+            files: files.into_iter().collect(),
+            dirs: dirs.into_iter().collect(),
+        })
+    }
+
+    fn apply_line(&mut self, line: &str) {
+        let mut cols = line.split('\t');
+        match cols.next() {
+            Some("f") => {
+                let (Some(rel), Some(size), Some(mtime), Some(sha), Some(id)) =
+                    (cols.next(), cols.next(), cols.next(), cols.next(), cols.next())
+                else {
+                    return;
+                };
+                let st = cols.next().unwrap_or_default();
+                let (rsha, rsize) = st.split_once('/').map_or(("", 0), |(s, n)| (s, n.parse().unwrap_or(0)));
+                let e = Entry {
+                    size: size.parse().unwrap_or(0),
+                    mtime: mtime.parse().unwrap_or(0),
+                    sha: sha.to_string(),
+                    id: id.to_string(),
+                    gone: st == "-",
+                    rsha: rsha.into(),
+                    rsize,
+                    rmtime: 0,
+                };
+                self.files.insert(rel.to_string(), e);
+            }
+            Some("d") => {
+                if let (Some(rel), Some(id), None) = (cols.next(), cols.next(), cols.next()) {
+                    self.dirs.insert(rel.to_string(), id.to_string());
+                }
+            }
+            Some("x") => {
+                if let (Some(rel), None) = (cols.next(), cols.next()) {
+                    self.files.remove(rel);
+                }
+            }
+            Some("r") => {
+                if let (Some(rel), None) = (cols.next(), cols.next()) {
+                    self.dirs.remove(rel);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn apply_lines(&mut self, text: &str, require_newline: bool) {
@@ -72,34 +164,7 @@ impl Index {
                 continue;
             }
             let line = raw.trim_end_matches(['\r', '\n']);
-            let f: Vec<&str> = line.split('\t').collect();
-            match f.as_slice() {
-                ["f", rel, size, mtime, sha, id, rest @ ..] => {
-                    let st = rest.first().copied().unwrap_or_default();
-                    let (rsha, rsize) = st.split_once('/').map_or(("", 0), |(s, n)| (s, n.parse().unwrap_or(0)));
-                    let e = Entry {
-                        size: size.parse().unwrap_or(0),
-                        mtime: mtime.parse().unwrap_or(0),
-                        sha: sha.to_string(),
-                        id: id.to_string(),
-                        gone: st == "-",
-                        rsha: rsha.into(),
-                        rsize,
-                        rmtime: 0,
-                    };
-                    self.files.insert((*rel).to_string(), e);
-                }
-                ["d", rel, id] => {
-                    self.dirs.insert((*rel).to_string(), (*id).to_string());
-                }
-                ["x", rel] => {
-                    self.files.remove(*rel);
-                }
-                ["r", rel] => {
-                    self.dirs.remove(*rel);
-                }
-                _ => {}
-            }
+            self.apply_line(line);
         }
     }
 
@@ -115,10 +180,7 @@ impl Index {
         };
         for raw_line in wal_bytes[..end].split(|&b| b == b'\n') {
             if let Ok(line) = std::str::from_utf8(raw_line) {
-                let mut single = String::with_capacity(line.len() + 1);
-                single.push_str(line);
-                single.push('\n');
-                self.apply_lines(&single, true);
+                self.apply_line(line.trim_end_matches('\r'));
             }
         }
     }
@@ -301,12 +363,19 @@ impl Index {
     }
 
     pub fn text(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::with_capacity((self.dirs.len() + self.files.len()) * 96);
         for (rel, id) in &self.dirs {
-            out += &format!("d\t{rel}\t{id}\n");
+            let _ = writeln!(out, "d\t{rel}\t{id}");
         }
         for (rel, e) in &self.files {
-            out += &Self::format_file_line(rel, e);
+            if e.gone {
+                let _ = writeln!(out, "f\t{rel}\t{}\t{}\t{}\t{}\t-", e.size, e.mtime, e.sha, e.id);
+            } else if e.rsha.is_empty() {
+                let _ = writeln!(out, "f\t{rel}\t{}\t{}\t{}\t{}", e.size, e.mtime, e.sha, e.id);
+            } else {
+                let _ = writeln!(out, "f\t{rel}\t{}\t{}\t{}\t{}\t{}/{}", e.size, e.mtime, e.sha, e.id, e.rsha, e.rsize);
+            }
         }
         out
     }
@@ -534,5 +603,30 @@ mod tests {
         assert_eq!(h1, h2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_handles_tombstones_transitions_and_crlf() {
+        let tsv = concat!(
+            "d\t\troot\r\n",
+            "d\tsub\td1\r\n",
+            "d\tstale\td2\r\n",
+            "f\ta.txt\t10\t100\tsha1\tid1\r\n",
+            "f\ta.txt\t11\t101\tsha1b\tid1\r\n",
+            "f\tb.txt\t20\t200\tsha2\tid2\r\n",
+            "x\ta.txt\r\n",
+            "r\tstale\r\n",
+            "x\tbad\textra\r\n",
+            "r\tbad\textra\r\n",
+            "f\tc.txt\t30\t300\tsha3\tid3\t-\r\n",
+            "d\tsub2\td3\r\n",
+        );
+        let ix = Index::parse(tsv);
+        assert!(!ix.files.contains_key("a.txt"));
+        assert!(!ix.dirs.contains_key("stale"));
+        assert_eq!(ix.dirs.get("sub").map(String::as_str), Some("d1"));
+        assert_eq!(ix.dirs.get("sub2").map(String::as_str), Some("d3"));
+        assert_eq!(ix.files["b.txt"].size, 20);
+        assert!(ix.files["c.txt"].gone);
     }
 }

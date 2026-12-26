@@ -355,9 +355,19 @@ impl Limiter {
     }
 
     /// A memória nasce no Prisma, antes da DLL: sem ela o gancho não liga nada (`hook::start`).
+    /// Restrita ao SID do usuário atual (`D:P(A;;GA;;;{sid})`).
     fn create(&mut self) -> bool {
         unsafe {
-            if let Ok(map) = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, std::mem::size_of::<Shared>() as u32, &map_name(self.pid)) {
+            let sec = crate::sys::UserOnlySecurity::current_user();
+            let sa = sec.as_ref().map(|s| s.attributes());
+            if let Ok(map) = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                sa.as_ref().map(|a| a as *const _),
+                PAGE_READWRITE,
+                0,
+                std::mem::size_of::<Shared>() as u32,
+                &map_name(self.pid),
+            ) {
                 self.map = map;
                 self.view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value as *const Shared;
             }
@@ -372,6 +382,7 @@ impl Limiter {
     /// Abre o jogo parado, carrega a DLL com o HDR pedido e só então solta: a cadeia de troca nasce
     /// já com o proxy. Se a DLL não carregar, o jogo abre normal, sem HDR. Quem chama confere o anti-cheat
     /// (`autohdr::allowed`).
+    #[cfg(debug_assertions)]
     pub fn launch(exe: &str, args: &str, hdr: &Hdr, working_dir: Option<&str>) -> std::result::Result<Self, String> {
         Self::launch_ex(exe, args, Some(hdr), working_dir, false)
     }
@@ -429,6 +440,7 @@ impl Limiter {
     }
 
     /// Cadeias com HDR, quadros desenhados por ele e o último erro (HRESULT) visto no jogo.
+    #[cfg(debug_assertions)]
     pub fn hdr_stats(&self) -> Option<(u32, u64, u32)> {
         let s = self.shared()?;
         Some((s.hdr_chains.load(Relaxed), s.hdr_frames.load(Relaxed), s.hdr_error.load(Relaxed)))
@@ -442,11 +454,13 @@ impl Limiter {
     }
 
     /// Chamado uma vez por segundo: dá sinal de vida, passa o limite e confere se pegou.
+    #[cfg(debug_assertions)]
     pub fn update(&mut self, fps: u32) {
         self.update_ex(fps, PACE_DEFAULT as u32, false);
     }
 
     /// Igual a `update`, informando também o modo de cadência (`PACE_*`) e o Upgrade de Swapchain opt-in.
+    #[cfg(debug_assertions)]
     pub fn update_ex(&mut self, fps: u32, pace_mode: u32, swap_upgrade: bool) {
         self.update_ex_milli(fps.saturating_mul(1000), pace_mode, swap_upgrade, 0);
     }
@@ -883,6 +897,55 @@ mod tests {
         s.hdr_extra_reserved1.store(30_000, Relaxed);
         assert_eq!(s.hdr_extra_reserved0.load(Relaxed), 142);
         assert_eq!(s.hdr_extra_reserved1.load(Relaxed), 30_000);
+    }
+
+    #[test]
+    fn limiter_shared_memory_applies_current_user_protected_dacl() {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+            SE_KERNEL_OBJECT,
+        };
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+        let mut lim = Limiter::new(std::process::id()).expect("open current process");
+        assert!(lim.create(), "Limiter::create must succeed with current-user SID DACL");
+        let sid = crate::sys::current_user_sid().expect("current user SID");
+
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = unsafe {
+            GetSecurityInfo(
+                lim.map,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            )
+        };
+        assert_eq!(err, ERROR_SUCCESS);
+        let mut sddl = PWSTR::null();
+        unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut sddl,
+                None,
+            )
+            .unwrap();
+        }
+        let text = unsafe { sddl.to_string().unwrap() };
+        unsafe {
+            LocalFree(Some(HLOCAL(sddl.0.cast())));
+            LocalFree(Some(HLOCAL(sd.0)));
+        }
+        assert!(text.starts_with("D:P"), "{text}");
+        assert!(text.contains(&sid), "{text}");
+        assert!(!text.contains(";;;WD)") && !text.contains(";;;BU)"), "{text}");
     }
 }
 

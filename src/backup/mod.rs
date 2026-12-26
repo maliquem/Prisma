@@ -62,7 +62,9 @@ pub use provider::Revision;
 pub use run::{AuditReport, Progress, Summary};
 pub use scan::Skipped;
 pub use schedule::Schedule;
-pub use speedtest::{ComboResult, Recommendation, SpeedTestSnapshot};
+pub use speedtest::SpeedTestSnapshot;
+#[cfg(debug_assertions)]
+pub use speedtest::{ComboResult, Recommendation};
 
 use run::Engine;
 
@@ -473,11 +475,68 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let end = haystack.len() - n;
+    let mut i = 0;
+    while i <= end {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut ok = true;
+            for j in 1..n {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Lista da pasta, filtrada por estado e por um trecho do caminho (sem diferença de maiúsculas).
 pub fn items(id: u32, filter: Option<Status>, text: &str) -> Vec<Item> {
-    let text = text.to_lowercase();
     let Some(v) = engine().view(id) else { return Vec::new() };
-    v.items.into_iter().filter(|i| filter.is_none_or(|s| i.status == s) && (text.is_empty() || i.rel.to_lowercase().contains(&text))).collect()
+    if text.is_empty() {
+        return match filter {
+            None => (*v.items).clone(),
+            Some(s) => v.items.iter().filter(|i| i.status == s).cloned().collect(),
+        };
+    }
+    if text.is_ascii() {
+        let needle_str = text.to_ascii_lowercase();
+        let needle = needle_str.as_bytes();
+        return v
+            .items
+            .iter()
+            .filter(|i| {
+                filter.is_none_or(|s| i.status == s)
+                    && if i.rel.is_ascii() {
+                        contains_ascii_icase(i.rel.as_bytes(), needle)
+                    } else {
+                        i.rel.to_lowercase().contains(&needle_str)
+                    }
+            })
+            .cloned()
+            .collect();
+    }
+    let text_lower = text.to_lowercase();
+    v.items
+        .iter()
+        .filter(|i| filter.is_none_or(|s| i.status == s) && i.rel.to_lowercase().contains(&text_lower))
+        .cloned()
+        .collect()
 }
 
 pub fn run_now() {
@@ -577,9 +636,7 @@ pub fn delete_limit() -> (u32, u8) {
 
 /// Liga ou desliga a pergunta do limite; desligada, a rodada apaga sem perguntar (também o que esperava).
 pub fn set_delete_ask(on: bool) {
-    let e = engine();
-    e.lim_on.store(on, Relaxed);
-    e.save_folders();
+    engine().set_delete_ask(on);
 }
 
 pub fn delete_ask() -> bool {
@@ -813,5 +870,14 @@ mod tests {
         // Dois arquivos na mesma pasta não colidem entre si; dentro de uma pasta no backup colide.
         assert!(!same_or_inside(Path::new(r"C:\A\relatorio.pdf"), Path::new(r"C:\A\outro.pdf")));
         assert!(same_or_inside(Path::new(r"D:\Dados"), Path::new(r"D:\Dados\sub\foto.png")));
+    }
+
+    #[test]
+    fn ascii_icase_substring_matcher() {
+        assert!(contains_ascii_icase(b"Sub\\Relatorio_Final.PDF", b"relatorio"));
+        assert!(contains_ascii_icase(b"AbC", b"abc"));
+        assert!(contains_ascii_icase(b"AbC", b""));
+        assert!(!contains_ascii_icase(b"Ab", b"abc"));
+        assert!(!contains_ascii_icase(b"Sub\\Arquivo.txt", b"pdf"));
     }
 }

@@ -819,6 +819,173 @@ fn walk(src: &Path, dst: &Path, root_dst: &Path, new: bool, out: &mut Vec<Entry>
     }
 }
 
+/// Sonda em paralelo os metadados de destino `(is_dir, size, mtime)` agrupados por pasta-pai para
+/// acelerar `copy::simulate` em árvores grandes (`>= 256` arquivos).
+fn probe_destinations_parallel(entries: &[&Entry], cancel: &AtomicBool) -> Vec<Option<(bool, u64, u64)>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesExW,
+        GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    };
+
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut group_idx: HashMap<&Path, usize> = HashMap::new();
+    let mut groups: Vec<(&Path, Vec<(usize, String)>)> = Vec::new();
+    for (idx, e) in entries.iter().enumerate() {
+        let Some(parent) = e.dst.parent() else { continue };
+        let Some(name) = e.dst.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { continue };
+        if let Some(&gi) = group_idx.get(parent) {
+            groups[gi].1.push((idx, name));
+        } else {
+            let gi = groups.len();
+            group_idx.insert(parent, gi);
+            groups.push((parent, vec![(idx, name)]));
+        }
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 16)
+        .min(groups.len().max(1));
+    let next = AtomicUsize::new(0);
+    let merged: Mutex<Vec<(usize, (bool, u64, u64))>> = Mutex::default();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut local_hits: Vec<(usize, (bool, u64, u64))> = Vec::new();
+                let mut lookup: HashMap<&str, Vec<usize>> = HashMap::new();
+                let mut path_buf: Vec<u16> = Vec::with_capacity(512);
+                let mut data = WIN32_FIND_DATAW::default();
+
+                loop {
+                    if cancel.load(Relaxed) {
+                        break;
+                    }
+                    let gi = next.fetch_add(1, Relaxed);
+                    if gi >= groups.len() {
+                        break;
+                    }
+                    let (parent, items) = &groups[gi];
+                    if items.len() < 4 {
+                        for (idx, _) in items {
+                            let lp = verbatim_path(&entries[*idx].dst);
+                            path_buf.clear();
+                            path_buf.extend(lp.to_string_lossy().encode_utf16());
+                            path_buf.push(0);
+                            let mut fad = WIN32_FILE_ATTRIBUTE_DATA::default();
+                            // SAFETY: `path_buf` é UTF-16 NUL-terminado válido e `fad` é struct mutável do tamanho esperado.
+                            if unsafe {
+                                GetFileAttributesExW(
+                                    PCWSTR(path_buf.as_ptr()),
+                                    GetFileExInfoStandard,
+                                    &mut fad as *mut _ as *mut core::ffi::c_void,
+                                )
+                            }
+                            .is_ok()
+                            {
+                                let is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                                let size = ((fad.nFileSizeHigh as u64) << 32) | (fad.nFileSizeLow as u64);
+                                let mtime = ft_to_u64(fad.ftLastWriteTime);
+                                local_hits.push((*idx, (is_dir, size, mtime)));
+                            }
+                        }
+                        continue;
+                    }
+
+                    let verb = verbatim_path(parent);
+                    path_buf.clear();
+                    let vs = verb.to_string_lossy();
+                    path_buf.extend(vs.encode_utf16());
+                    if !vs.is_empty() && !vs.ends_with('\\') {
+                        path_buf.push(b'\\' as u16);
+                    }
+                    path_buf.push(b'*' as u16);
+                    path_buf.push(0);
+                    // SAFETY: `path_buf` é UTF-16 NUL-terminado válido e `data` é struct `WIN32_FIND_DATAW` válida.
+                    let Ok(h) = (unsafe {
+                        FindFirstFileExW(
+                            PCWSTR(path_buf.as_ptr()),
+                            FindExInfoBasic,
+                            &mut data as *mut _ as *mut core::ffi::c_void,
+                            FindExSearchNameMatch,
+                            None,
+                            FIND_FIRST_EX_LARGE_FETCH,
+                        )
+                    }) else {
+                        continue;
+                    };
+                    let handle = FindHandle(h);
+                    lookup.clear();
+                    for (idx, name_lo) in items {
+                        lookup.entry(name_lo.as_str()).or_default().push(*idx);
+                    }
+                    let want = items.len();
+                    let mut found = 0usize;
+                    let mut ascii_buf = [0u8; 260];
+                    loop {
+                        if cancel.load(Relaxed) {
+                            break;
+                        }
+                        let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+                        let name_u16 = &data.cFileName[..len];
+                        if name_u16 != [b'.' as u16] && name_u16 != [b'.' as u16, b'.' as u16] {
+                            let mut is_ascii = len <= ascii_buf.len();
+                            if is_ascii {
+                                for (dst, &u) in ascii_buf[..len].iter_mut().zip(name_u16) {
+                                    if u >= 0x80 {
+                                        is_ascii = false;
+                                        break;
+                                    }
+                                    *dst = (u as u8).to_ascii_lowercase();
+                                }
+                            }
+                            let idxs = if is_ascii {
+                                // SAFETY: todos os bytes em `ascii_buf[..len]` são ASCII (< 0x80).
+                                let key = unsafe { std::str::from_utf8_unchecked(&ascii_buf[..len]) };
+                                lookup.get(key)
+                            } else {
+                                let owned = String::from_utf16_lossy(name_u16).to_lowercase();
+                                lookup.get(owned.as_str())
+                            };
+                            if let Some(idxs) = idxs {
+                                let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                                let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                                let mtime = ft_to_u64(data.ftLastWriteTime);
+                                for &idx in idxs {
+                                    local_hits.push((idx, (is_dir, size, mtime)));
+                                    found += 1;
+                                }
+                                if found >= want {
+                                    break;
+                                }
+                            }
+                        }
+                        // SAFETY: `handle.0` é handle de busca válido mantido pelo guarda RAII e `data` é mutável válido.
+                        if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
+                            break;
+                        }
+                    }
+                }
+
+                if !local_hits.is_empty() {
+                    merged.lock().unwrap_or_else(|e| e.into_inner()).extend(local_hits);
+                }
+            });
+        }
+    });
+
+    let mut out = vec![None; entries.len()];
+    for (idx, meta) in merged.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        out[idx] = Some(meta);
+    }
+    out
+}
+
 /// Simula (dry-run) uma cópia/lista sem criar pastas, abrir conteúdo nem hidratar placeholders.
 pub fn simulate(pairs: &[(PathBuf, PathBuf)], policy: u8, skip_cloud: bool, cancel: &AtomicBool) -> DryRun {
     use std::os::windows::fs::MetadataExt;
@@ -857,11 +1024,58 @@ pub fn simulate(pairs: &[(PathBuf, PathBuf)], policy: u8, skip_cloud: bool, canc
         errors: st.errors.lock().unwrap_or_else(|e| e.into_inner()).len() as u32,
         ..Default::default()
     };
+    let check_existing = matches!(policy, SKIP | NEWER_OR_DIFF);
+    if !check_existing {
+        for e in plan.iter().filter(|e| !e.dir) {
+            if cancel.load(Relaxed) {
+                break;
+            }
+            dr.files_to_copy += 1;
+            dr.bytes_to_copy += e.size;
+        }
+        return dr;
+    }
+
+    let mut to_probe: Vec<&Entry> = Vec::new();
     for e in plan.iter().filter(|e| !e.dir) {
         if cancel.load(Relaxed) {
             break;
         }
-        if !e.new {
+        if e.new {
+            dr.files_to_copy += 1;
+            dr.bytes_to_copy += e.size;
+        } else {
+            to_probe.push(e);
+        }
+    }
+
+    if to_probe.len() >= 256 {
+        let metas = probe_destinations_parallel(&to_probe, cancel);
+        for (e, meta) in to_probe.into_iter().zip(metas) {
+            if cancel.load(Relaxed) {
+                break;
+            }
+            let skip = match meta {
+                Some((is_dir, dst_size, dst_mtime)) => match policy {
+                    SKIP => true,
+                    NEWER_OR_DIFF => !is_dir && should_skip_incremental(e.size, e.mtime, dst_size, dst_mtime),
+                    _ => false,
+                },
+                None => false,
+            };
+            if skip {
+                dr.files_skipped_up_to_date += 1;
+                dr.bytes_skipped += e.size;
+            } else {
+                dr.files_to_copy += 1;
+                dr.bytes_to_copy += e.size;
+            }
+        }
+    } else {
+        for e in to_probe {
+            if cancel.load(Relaxed) {
+                break;
+            }
             if let Ok(dst_meta) = std::fs::symlink_metadata(long_path(&e.dst)) {
                 let skip = match policy {
                     SKIP => true,
@@ -874,9 +1088,9 @@ pub fn simulate(pairs: &[(PathBuf, PathBuf)], policy: u8, skip_cloud: bool, canc
                     continue;
                 }
             }
+            dr.files_to_copy += 1;
+            dr.bytes_to_copy += e.size;
         }
-        dr.files_to_copy += 1;
-        dr.bytes_to_copy += e.size;
     }
     dr
 }
@@ -2559,5 +2773,175 @@ mod tests {
             ]),
             1
         );
+    }
+
+    #[test]
+    fn simulate_parallel_destination_probing_matches_policies() {
+        let base = std::env::temp_dir().join(format!("prisma-copy-sim-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let dst_tree = dst.join("src");
+        // 300 arquivos em 10 pastas (> 256) para exercitar `probe_destinations_parallel`.
+        for d in 0..10 {
+            let sd = src.join(format!("d{d}"));
+            let dd = dst_tree.join(format!("d{d}"));
+            std::fs::create_dir_all(&sd).unwrap();
+            std::fs::create_dir_all(&dd).unwrap();
+            for f in 0..30 {
+                let sfile = sd.join(format!("f{f}.bin"));
+                let dfile = dd.join(format!("f{f}.bin"));
+                std::fs::write(&sfile, vec![b'A'; 10]).unwrap();
+                // Metade já existe igual (0..15), 5 existem com tamanho diferente (15..20), 10 não existem (20..30).
+                if f < 15 {
+                    std::fs::write(&dfile, vec![b'A'; 10]).unwrap();
+                    let sm = std::fs::metadata(&sfile).unwrap();
+                    use std::os::windows::fs::MetadataExt;
+                    preserve_path_times(&dfile, sm.creation_time(), sm.last_write_time());
+                } else if f < 20 {
+                    std::fs::write(&dfile, vec![b'B'; 4]).unwrap();
+                }
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let dr_skip = simulate(&[(src.clone(), dst.clone())], SKIP, false, &cancel);
+        assert_eq!(dr_skip.files_skipped_up_to_date, 200);
+        assert_eq!(dr_skip.files_to_copy, 100);
+        assert_eq!(dr_skip.bytes_to_copy, 1000);
+
+        let dr_inc = simulate(&[(src.clone(), dst.clone())], NEWER_OR_DIFF, false, &cancel);
+        assert_eq!(dr_inc.files_skipped_up_to_date, 150);
+        assert_eq!(dr_inc.files_to_copy, 150);
+        assert_eq!(dr_inc.bytes_to_copy, 1500);
+
+        let dr_rep = simulate(&[(src.clone(), dst.clone())], REPLACE, false, &cancel);
+        assert_eq!(dr_rep.files_skipped_up_to_date, 0);
+        assert_eq!(dr_rep.files_to_copy, 300);
+        assert_eq!(dr_rep.bytes_to_copy, 3000);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bench_simulate_parallel_probing_2k_files() {
+        use std::os::windows::fs::MetadataExt;
+        const DIRS: usize = 40;
+        const PER_DIR: usize = 50;
+        const TOTAL: usize = DIRS * PER_DIR;
+        let base = std::env::temp_dir().join(format!("prisma-copy-bench2k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let dst_tree = dst.join("src");
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| loop {
+                    let d = next.fetch_add(1, Relaxed);
+                    if d >= DIRS {
+                        break;
+                    }
+                    let sd = src.join(format!("d{d:02}"));
+                    let dd = dst_tree.join(format!("d{d:02}"));
+                    std::fs::create_dir_all(&sd).unwrap();
+                    std::fs::create_dir_all(&dd).unwrap();
+                    for f in 0..PER_DIR {
+                        let sfile = sd.join(format!("f{f:02}.bin"));
+                        let dfile = dd.join(format!("f{f:02}.bin"));
+                        std::fs::write(&sfile, b"0123456789").unwrap();
+                        if f < 25 {
+                            std::fs::write(&dfile, b"0123456789").unwrap();
+                            let sm = std::fs::metadata(&sfile).unwrap();
+                            preserve_path_times(&dfile, sm.creation_time(), sm.last_write_time());
+                        } else if f < 38 {
+                            std::fs::write(&dfile, b"diff").unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        let cancel = AtomicBool::new(false);
+        // Aquecimento justo do cache do sistema de arquivos.
+        let _ = simulate(&[(src.clone(), dst.clone())], NEWER_OR_DIFF, false, &cancel);
+
+        // Coleta as entradas `to_probe` uma vez para comparar sondagem sequencial vs paralela,
+        // e também mede `simulate()` ponta a ponta.
+        let st = State::default();
+        let mut plan = Vec::new();
+        walk(&src, &dst_tree, &dst, false, &mut plan, &st, &cancel);
+        let to_probe: Vec<&Entry> = plan.iter().filter(|e| !e.dir).collect();
+        assert_eq!(to_probe.len(), TOTAL);
+
+        let t_seq = std::time::Instant::now();
+        let mut seq_skipped = 0u64;
+        let mut seq_copy = 0u64;
+        for e in &to_probe {
+            if let Ok(dst_meta) = std::fs::symlink_metadata(long_path(&e.dst)) {
+                if !dst_meta.is_dir() && should_skip_incremental(e.size, e.mtime, dst_meta.len(), dst_meta.last_write_time()) {
+                    seq_skipped += 1;
+                    continue;
+                }
+            }
+            seq_copy += 1;
+        }
+        let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+
+        let t_par = std::time::Instant::now();
+        let metas = probe_destinations_parallel(&to_probe, &cancel);
+        let mut par_skipped = 0u64;
+        let mut par_copy = 0u64;
+        for (e, meta) in to_probe.iter().zip(metas) {
+            let skip = match meta {
+                Some((is_dir, dst_size, dst_mtime)) => {
+                    !is_dir && should_skip_incremental(e.size, e.mtime, dst_size, dst_mtime)
+                }
+                None => false,
+            };
+            if skip {
+                par_skipped += 1;
+            } else {
+                par_copy += 1;
+            }
+        }
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        let t_e2e = std::time::Instant::now();
+        let dr = simulate(&[(src.clone(), dst.clone())], NEWER_OR_DIFF, false, &cancel);
+        let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(seq_skipped, (DIRS * 25) as u64);
+        assert_eq!(seq_copy, (DIRS * 25) as u64);
+        assert_eq!((par_skipped, par_copy), (seq_skipped, seq_copy));
+        assert_eq!((dr.files_skipped_up_to_date as u64, dr.files_to_copy as u64), (seq_skipped, seq_copy));
+
+        let speedup = seq_ms / par_ms.max(0.001);
+        let throughput = (TOTAL as f64) / (par_ms / 1000.0).max(0.0001);
+        eprintln!(
+            "[BENCH-COPY-SIMULATE {TOTAL}] probe_seq={seq_ms:.2}ms probe_par={par_ms:.2}ms speedup={speedup:.2}x throughput={throughput:.0} files/s simulate_e2e={e2e_ms:.2}ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_destinations_parallel_handles_bare_relative_filenames() {
+        let cancel = AtomicBool::new(false);
+        let rel_entries: Vec<Entry> = (0..6)
+            .map(|i| Entry {
+                src: PathBuf::from(format!("s_{i}.tmp")),
+                dst: PathBuf::from(format!("_prisma_nonexistent_bare_rel_{}_{i}.tmp", std::process::id())),
+                root_dst: PathBuf::from("."),
+                dir: false,
+                size: 10,
+                ctime: 0,
+                mtime: 0,
+                new: false,
+            })
+            .collect();
+        let refs: Vec<&Entry> = rel_entries.iter().collect();
+        let out = probe_destinations_parallel(&refs, &cancel);
+        assert_eq!(out.len(), 6);
+        assert!(out.iter().all(Option::is_none));
     }
 }

@@ -49,6 +49,7 @@ pub struct Bridge {
 impl Bridge {
     pub fn start(port: u16, token: String) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("porta {port}: {e}"))?;
+        let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
         listener.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
@@ -71,7 +72,7 @@ impl Bridge {
             })
             .map_err(|e| format!("thread bridge: {e}"))?;
 
-        Ok(Self { stop, port, handle: Some(handle) })
+        Ok(Self { stop, port: bound_port, handle: Some(handle) })
     }
 
     pub fn port(&self) -> u16 {
@@ -161,17 +162,56 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<(Str
     Some((method, path, headers, body))
 }
 
-/// Aceita apenas chamadas sem `Origin` (worker/CLI local) ou vindas da própria extensão do Prisma,
-/// impedindo que páginas web arbitrárias sondem `127.0.0.1:17890` via CORS no navegador.
+const MAX_URL_BYTES: usize = 8192;
+const MAX_HEADER_VALUE_BYTES: usize = 8192;
+
+fn is_valid_port(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Valida o cabeçalho `Host` contra DNS rebinding: exige estritamente `127.0.0.1`, `localhost` ou
+/// `[::1]` (com `:porta` opcional).
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if h.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    let (name, port) = match h.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (h, None),
+    };
+    let ok_name = name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost");
+    ok_name && port.is_none_or(is_valid_port)
+}
+
+fn is_uuid_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    b.iter().enumerate().all(|(i, &c)| match i {
+        8 | 13 | 18 | 23 => c == b'-',
+        _ => c.is_ascii_hexdigit(),
+    })
+}
+
+/// Aceita apenas chamadas sem `Origin` (worker/CLI local) ou vindas da própria extensão do Prisma
+/// (`chrome-extension://<ID fixo>` ou `moz-extension://<UUID 8-4-4-4-12>`), impedindo que páginas web
+/// arbitrárias ou origens malformadas sondem `127.0.0.1:17890` via CORS.
 fn allowed_cors_origin(origin: Option<&str>) -> Result<Option<&str>, ()> {
     let Some(o) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
+    if o.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(());
+    }
     let chr = format!("chrome-extension://{}", super::ext_install::CHROMIUM_EXT_ID);
-    let is_moz = o.strip_prefix("moz-extension://").is_some_and(|rest| {
-        let host = rest.trim_end_matches('/');
-        !host.is_empty() && !host.contains('/') && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    });
+    let is_moz = o.strip_prefix("moz-extension://").is_some_and(is_uuid_str);
     if o.eq_ignore_ascii_case(&chr) || is_moz {
         Ok(Some(o))
     } else {
@@ -203,6 +243,14 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
     let Some((method, path, headers, body)) = read_http_request(&mut stream) else {
         return;
     };
+    let raw_host = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str());
+    if !is_loopback_host(raw_host) {
+        write_json(&mut stream, "403 Forbidden", None, r#"{"ok":false,"error":"host não autorizado"}"#);
+        return;
+    }
     let raw_origin = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
@@ -316,24 +364,53 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
     }
 }
 
-fn enqueue_single_req(req: EnqueueBody, persist: bool) -> Result<String, String> {
-    let u = req.url.trim();
-    if !u.starts_with("http://") && !u.starts_with("https://") && !is_magnet_uri(u) {
+fn validate_safe_url(u: &str, allow_magnet: bool) -> Result<(), String> {
+    if u.is_empty() || u.len() > MAX_URL_BYTES {
+        return Err("URL ausente ou longa demais".into());
+    }
+    if u.chars().any(char::is_control) {
+        return Err("URL contém caracteres de controle".into());
+    }
+    if !u.starts_with("http://") && !u.starts_with("https://") && !(allow_magnet && is_magnet_uri(u)) {
         return Err("URL deve usar http://, https:// ou magnet:?".into());
     }
-    let mirrors: Vec<String> = req
-        .mirrors
-        .into_iter()
-        .filter(|m| m.starts_with("http://") || m.starts_with("https://"))
-        .collect();
+    Ok(())
+}
+
+fn validate_safe_header(val: &str, name: &str) -> Result<(), String> {
+    if val.len() > MAX_HEADER_VALUE_BYTES || val.chars().any(char::is_control) {
+        return Err(format!("cabeçalho {name} inválido"));
+    }
+    Ok(())
+}
+
+fn sanitize_mirrors(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .filter_map(|m| {
+            if m.chars().any(char::is_control) {
+                return None;
+            }
+            let mt = m.trim();
+            validate_safe_url(mt, false).ok().map(|()| mt.to_string())
+        })
+        .collect()
+}
+
+fn enqueue_single_req(req: EnqueueBody, persist: bool) -> Result<String, String> {
+    let u = req.url.trim();
+    validate_safe_url(u, true)?;
+    let mirrors = sanitize_mirrors(req.mirrors);
     let mut hdrs = Vec::new();
     if let Some(r) = req.referer.filter(|s| !s.trim().is_empty()) {
+        validate_safe_header(&r, "Referer")?;
         hdrs.push(("Referer".into(), r));
     }
     if let Some(c) = req.cookie.filter(|s| !s.trim().is_empty()) {
+        validate_safe_header(&c, "Cookie")?;
         hdrs.push(("Cookie".into(), c));
     }
     if let Some(ua) = req.user_agent.filter(|s| !s.trim().is_empty()) {
+        validate_safe_header(&ua, "User-Agent")?;
         hdrs.push(("User-Agent".into(), ua));
     }
     let filename = req.filename.map(|f| sanitize_filename(&f, "download.bin"));
@@ -352,11 +429,8 @@ mod tests {
 
     #[test]
     fn bridge_autentica_e_valida_enqueue() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
-        let b = Bridge::start(port, "segredo_12345678".into()).unwrap();
+        let b = Bridge::start(0, "segredo_12345678".into()).unwrap();
+        let port = b.port();
         let send = |raw: &str| -> String {
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
             s.write_all(raw.as_bytes()).unwrap();
@@ -397,6 +471,48 @@ mod tests {
             bad_batch.len()
         ));
         assert!(resp_bad_batch.starts_with("HTTP/1.1 400"));
+
+        // Host ausente ou não-loopback (DNS rebinding) deve retornar 403 antes mesmo da autenticação.
+        let no_host = send("GET /ping HTTP/1.1\r\nX-Prisma-Token: segredo_12345678\r\n\r\n");
+        assert!(no_host.starts_with("HTTP/1.1 403"), "{no_host}");
+        let evil_host = send("GET /ping HTTP/1.1\r\nHost: evil.exemplo:17890\r\nX-Prisma-Token: segredo_12345678\r\n\r\n");
+        assert!(evil_host.starts_with("HTTP/1.1 403"), "{evil_host}");
+        let spoof_host = send("GET /ping HTTP/1.1\r\nHost: localhost.evil.exemplo\r\nX-Prisma-Token: segredo_12345678\r\n\r\n");
+        assert!(spoof_host.starts_with("HTTP/1.1 403"), "{spoof_host}");
+        let ipv6_host = send(&format!("GET /ping HTTP/1.1\r\nHost: [::1]:{port}\r\nX-Prisma-Token: segredo_12345678\r\n\r\n"));
+        assert!(ipv6_host.starts_with("HTTP/1.1 200"), "{ipv6_host}");
+        let localhost_host = send(&format!("GET /ping HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nX-Prisma-Token: segredo_12345678\r\n\r\n"));
+        assert!(localhost_host.starts_with("HTTP/1.1 200"), "{localhost_host}");
+
+        // Origin moz-extension deve ser estritamente UUID 8-4-4-4-12 sem barra no fim.
+        let bad_moz = send("OPTIONS /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: moz-extension://nao-eh-uuid\r\n\r\n");
+        assert!(bad_moz.starts_with("HTTP/1.1 403"), "{bad_moz}");
+        let slash_moz = send("OPTIONS /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: moz-extension://12345678-1234-4123-8123-123456789abc/\r\n\r\n");
+        assert!(slash_moz.starts_with("HTTP/1.1 403"), "{slash_moz}");
+        let good_moz = send("OPTIONS /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: moz-extension://12345678-1234-4123-8123-123456789abc\r\n\r\n");
+        assert!(good_moz.starts_with("HTTP/1.1 204"), "{good_moz}");
+
+        // URL ou cabeçalho com caracteres de controle (CRLF injection) deve retornar 400.
+        let crlf_url = r#"{"url":"https://exemplo.com/a\r\nX-Injected: 1"}"#;
+        let resp_crlf = send(&format!(
+            "POST /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Prisma-Token: segredo_12345678\r\nContent-Length: {}\r\n\r\n{crlf_url}",
+            crlf_url.len()
+        ));
+        assert!(resp_crlf.starts_with("HTTP/1.1 400"), "{resp_crlf}");
+        let crlf_hdr = r#"{"url":"https://exemplo.com/a.bin","referer":"https://ok.com\r\nEvil: 1"}"#;
+        let resp_hdr = send(&format!(
+            "POST /enqueue HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Prisma-Token: segredo_12345678\r\nContent-Length: {}\r\n\r\n{crlf_hdr}",
+            crlf_hdr.len()
+        ));
+        assert!(resp_hdr.starts_with("HTTP/1.1 400"), "{resp_hdr}");
+
+        // Mirrors com CRLF/controle (inclusive ao final) são descartados e espaços externos são podados.
+        let req_m: EnqueueBody = serde_json::from_str(
+            r#"{"url":"https://exemplo.com/a.bin","mirrors":["  https://m.com/ok.bin  ","https://m.com/a.bin\r\n","https://m.com/b\r\nX: 1","file:///C:/bad"]}"#,
+        )
+        .unwrap();
+        let cleaned_mirrors = sanitize_mirrors(req_m.mirrors);
+        assert_eq!(cleaned_mirrors, vec!["https://m.com/ok.bin"]);
         drop(b);
     }
 }

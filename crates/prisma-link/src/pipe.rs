@@ -45,11 +45,12 @@ pub fn token_user_sid(token: HANDLE) -> io::Result<String> {
     let mut len = 0u32;
     // A primeira chamada só informa o tamanho; falha com ERROR_INSUFFICIENT_BUFFER.
     let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut len) };
-    if len == 0 {
+    if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
         return Err(io::Error::last_os_error());
     }
     // u64 para alinhar o TOKEN_USER.
     let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `buf` tem capacidade >= `len` bytes e alinhamento >= 8 bytes (`u64`), suficiente para `TOKEN_USER`.
     unsafe {
         GetTokenInformation(
             token,
@@ -59,6 +60,7 @@ pub fn token_user_sid(token: HANDLE) -> io::Result<String> {
             &mut len,
         )
     }?;
+    // SAFETY: `GetTokenInformation` preencheu >= `size_of::<TOKEN_USER>()` bytes em `buf` alinhado a 8 bytes.
     let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
 
     let mut s = PWSTR::null();

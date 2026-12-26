@@ -59,20 +59,29 @@ fn restore() {
     restore_at(&mark());
 }
 
-fn restore_at(mark: &std::path::Path) {
+fn restore_system_cursors() {
     unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
     }
+}
+
+fn restore_at(mark: &std::path::Path) {
+    restore_system_cursors();
     let _ = std::fs::remove_file(mark);
 }
 
 /// Se o processo que escondeu o cursor não roda mais, devolve o cursor. O Prisma olha a marca da
 /// conta; a do ajudante (pasta só leitura para a conta) o ajudante devolve quando abre de novo.
 pub fn restore_orphan() {
-    restore_orphan_at(&mark());
+    restore_orphan_with(&mark(), restore_system_cursors);
 }
 
-fn restore_orphan_at(mark: &std::path::Path) {
+fn restore_orphan_with(mark: &std::path::Path, on_restore: impl FnOnce()) {
     let Ok(text) = std::fs::read_to_string(mark) else { return };
     let alive = text.trim().parse::<u32>().ok().is_some_and(|pid| unsafe {
         use windows::Win32::System::Threading::*;
@@ -87,7 +96,8 @@ fn restore_orphan_at(mark: &std::path::Path) {
         }
     });
     if !alive {
-        restore_at(mark);
+        on_restore();
+        let _ = std::fs::remove_file(mark);
     }
 }
 
@@ -108,12 +118,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mark = dir.join(MARK);
         std::fs::write(&mark, std::process::id().to_string()).unwrap();
-        restore_orphan_at(&mark);
+        let mut restored = 0usize;
+        restore_orphan_with(&mark, || restored += 1);
         assert!(mark.exists(), "o processo que escondeu ainda roda");
+        assert_eq!(restored, 0);
         // Um número que não é de processo nenhum (os números do Windows são múltiplos de 4).
+        // Usa callback isolado para não disparar `SPI_SETCURSORS` global enquanto testes de cursor rodam em paralelo.
         std::fs::write(&mark, "4294967293").unwrap();
-        restore_orphan_at(&mark);
+        restore_orphan_with(&mark, || restored += 1);
         assert!(!mark.exists(), "processo morto: o cursor volta e a marca sai");
+        assert_eq!(restored, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
