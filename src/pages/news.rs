@@ -702,4 +702,25 @@ mod tests {
             assert!(counts[cat.idx()] >= 1, "missing category {cat:?} in 4.0.0 changelog");
         }
     }
+
+    #[test]
+    fn changelog_4_1_0_is_bilingual_and_well_formed() {
+        let list = versions();
+        assert_eq!(list.first().map(|(v, _)| *v), Some("4.1.0"));
+        let (_, items) = &list[0];
+        assert_eq!(items.len(), 4);
+        let mut buf = Vec::new();
+        let mut counts = [0usize; 6];
+        for &(en, pt) in items {
+            assert!(!en.trim().is_empty() && !pt.trim().is_empty(), "empty EN/PT half in 4.1.0");
+            assert_ne!(en, pt);
+            assert!(!en.contains(" / "), "unexpected ' / ' in EN item: {en}");
+            assert!(!pt.contains(" / "), "unexpected ' / ' in PT item: {pt}");
+            let cat = classify_item(en, pt, &mut buf);
+            counts[cat.idx()] += 1;
+        }
+        for cat in [Category::Perf, Category::System, Category::Fixes] {
+            assert!(counts[cat.idx()] >= 1, "missing category {cat:?} in 4.1.0 changelog");
+        }
+    }
 }
