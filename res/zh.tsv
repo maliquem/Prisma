@@ -5615,3 +5615,101 @@ Pasta da extensão aberta: {}	已打开扩展文件夹：{}
 Pacote Firefox pronto em {} (token automático). Carregue manifest.json em about:debugging#/runtime/this-firefox.	Firefox 扩展包已就绪于 {}（自动配对）。请在 about:debugging#/runtime/this-firefox 加载 manifest.json。
 Pasta copiada e aberta ({}). Carregue em chrome://extensions (Modo desenvolvedor); o token já vai automático.	已复制并打开文件夹（{}）。请在 chrome://extensions（开发者模式）加载，令牌将自动配对。
 Fechar	关闭
+
+Surround	Surround 环绕声
+Surround DTS 5.1	Surround DTS 5.1
+Ponte 7.1→5.1 de baixa latência (10,67 ms) para HDMI/eARC com Equalizador 5.1.	面向 HDMI/eARC 的低延迟 7.1→5.1 桥接（10.67 ms），附带 5.1 均衡器。
+Volume, aparelhos, equalizador, microfone, atraso e Surround DTS 5.1.	音量、设备、均衡器、麦克风、延迟与 Surround DTS 5.1。
+Ativo na ponte Surround DTS (5.1)	已在 Surround DTS 桥接（5.1）中启用
+Surround DTS (5.1)	Surround DTS (5.1)
+Ativo na ponte Surround DTS (5.1). Os 6 canais (L, R, C, LFE, SL, SR), graves e loudness são aplicados antes do DTS, mesmo com Som Espacial ou sem APO.	已在 Surround DTS 桥接（5.1）中启用。6 个声道（L、R、C、LFE、SL、SR）、低频管理与响度补偿会在 DTS 编码前直接生效，即使开启空间音效或未安装 APO 也不受影响。
+Ativo · DTS 5.1	运行中 · DTS 5.1
+Iniciando…	正在启动…
+Aquecendo eARC…	正在预热 eARC…
+Instale o VB-CABLE	安装 VB-CABLE
+Pronto · HDMI DTS	就绪 · HDMI DTS
+Verificando HDMI…	正在检测 HDMI…
+Sem saída DTS	无 DTS 输出
+Codificador DTS Core 5.1 em Rust puro (10,67 ms · 1509,75 kbps) direto para HDMI/eARC exclusivo.	纯 Rust 实现的 DTS Core 5.1 编码器（10.67 ms · 1509.75 kbps），直通独占 HDMI/eARC。
+Ligar Surround	开启 Surround
+Desligar Surround	关闭 Surround
+Instalar VB-CABLE…	安装 VB-CABLE…
+Sem DTS exclusivo	不支持独占 DTS
+Sondando…	探测中…
+Nenhuma saída	无输出
+MOTOR & CODEC	引擎与编解码器
+LATÊNCIA PC→HDMI	PC→HDMI 延迟
+ENTRADA VIRTUAL	虚拟输入
+EQUALIZADOR 5.1	5.1 均衡器
+DMA {} ms · 0 pipe VBCABLE	DMA {} ms · 0 管道延迟 VBCABLE
+Escolha uma saída HDMI/eARC	选择一个 HDMI/eARC 输出
+Aguardando leitura HDMI	等待 HDMI 探测
+Loopback direto CABLE Input	CABLE Input 直通环回
+Ausente	缺失
+Instale o VB-CABLE abaixo	请在下方安装 VB-CABLE
+Loopback direto pronto	直通环回已就绪
+Clique em Configurar 7.1	点击“配置 7.1”
+CABLE Input detectado	已检测到 CABLE Input
+Áudio direto sem equalização	直通音频，未经过均衡
+Ativo em 6 ch (L R C LFE SL SR)	已应用于 6 声道 (L R C LFE SL SR)
+Pronto em 6 ch (perfil plano)	6 声道已就绪（平直曲线）
+6 ch antes do DTS (ignora SysFx)	DTS 编码前 6 声道处理（绕过 SysFx）
+Equalizador 5.1 antes do DTS	DTS 前置 5.1 均衡器
+Aplica EQ paramétrico/gráfico, graves LR4 e loudness nos 6 canais.	对全部 6 个声道应用参数/图形均衡、LR4 低频管理与响度补偿。
+Ligar automaticamente ao abrir o Prisma	启动 Prisma 时自动开启
+Restaura sua saída padrão em 5 camadas (fechar, headset ou queda).	通过 5 层保护恢复默认输出（退出、切换耳机或崩溃）。
+Traseiras 7.1 → 5.1	后置 7.1 → 5.1 混缩
+-3 dB · Ideal	-3 dB · 推荐
+Abrir Equalizador 5.1 nesta saída	在此输出打开 5.1 均衡器
+Saída protegida: volta para {}	受保护的输出：将恢复为 {}
+Último aviso: {}	最近提示：{}
+{} ativo no Windows · DTS exclusivo ignora SysFx e mantém EQ 5.1.	Windows 中已启用 {} · 独占 DTS 会绕过 SysFx 并保留 5.1 均衡器。
+Proteção 5 camadas ativa · trocar para headset pausa automaticamente.	5 层保护已激活 · 切换到耳机时将自动暂停。
+Teste de caixas e sincronia (DTS 5.1)	扬声器与同步测试 (DTS 5.1)
+Injeção ao vivo (0 corte)	实时注入（零中断）
+Tocando teste DTS…	正在播放 DTS 测试…
+Aquecimento eARC 2 s	2 秒 eARC 预热
+Clique 25 ms	25 ms 脉冲
+Varredura 5.1	5.1 扫频测试
+Teste DTS 5.1 iniciado (2 s de aquecimento eARC + tom)	DTS 5.1 测试已开始（2 秒 eARC 预热 + 测试音）
+Cabo virtual (VB-CABLE)	虚拟音频线 (VB-CABLE)
+Necessário para capturar áudio 7.1 dos jogos em loopback direto (sem atraso). Instalação oficial da VB-Audio em 1 clique.	用于以直通环回（零管道延迟）捕获游戏的 7.1 音频。支持一键官方 VB-Audio 安装。
+Baixando o pacote oficial do VB-CABLE (vb-audio.com) e conferindo SHA-256.	正在从 vb-audio.com 下载官方 VB-CABLE 安装包并校验 SHA-256。
+Se o instalador terminou, reinicie o Windows para o CABLE Input aparecer.	如果安装程序已完成，请重启 Windows 以使 CABLE Input 生效。
+Instalação do VB-CABLE falhou: {}	VB-CABLE 安装失败：{}
+VB-CABLE pronto em 7.1 (48 kHz). Captura direta em loopback no CABLE Input com latência mínima.	VB-CABLE 已就绪于 7.1 (48 kHz)。在 CABLE Input 上以最低延迟直通环回捕获。
+CABLE Input ainda não está em 7.1 (48 kHz). Clique em Configurar 7.1 para ajustar automaticamente.	CABLE Input 尚未设为 7.1 (48 kHz)。点击“配置 7.1”以自动调整。
+VB-CABLE detectado. Ao ligar o Surround, o Prisma garante 7.1 (48 kHz) automaticamente.	已检测到 VB-CABLE。开启 Surround 时 Prisma 会自动确保 7.1 (48 kHz)。
+Configurar 7.1 (48 kHz)	配置 7.1 (48 kHz)
+Reaplicar 7.1 (48 kHz)	重新应用 7.1 (48 kHz)
+Já instalei	我已安装
+Já reiniciei	我已重启
+{}  ·  {} ch {} kHz (sem DTS)	{}  ·  {} 声道 {} kHz（无 DTS）
+Desligue o Surround para trocar a saída HDMI	请先关闭 Surround 再更换 HDMI 输出
+Surround DTS 5.1 ligado (10,67 ms · 1509 kbps)	Surround DTS 5.1 已开启 (10.67 ms · 1509 kbps)
+Surround DTS 5.1 desligado — saída anterior restaurada	Surround DTS 5.1 已关闭 — 已恢复原输出设备
+Surround DTS 5.1 desligado — saída restaurada	Surround DTS 5.1 已关闭 — 已恢复输出设备
+Escolha uma saída HDMI com suporte a DTS 5.1 em Som > Surround	请在“声音 > Surround 环绕声”中选择支持 DTS 5.1 的 HDMI 输出
+Surround DTS desligado: saída HDMI foi interrompida	Surround DTS 已停止：HDMI 输出已中断
+Surround DTS pausado: saída mudou para {}	Surround DTS 已暂停：输出已切换至 {}
+O VB-CABLE é da VB-Audio, donationware de terceiros: o uso pessoal é livre, com doação opcional, e o uso profissional ou em empresa pede licenças pagas na loja da VB-Audio. O Prisma vai baixar o pacote da página oficial (vb-audio.com), conferir a soma e abrir o instalador da VB-Audio, que pede permissão de administrador. Nele, clique em Install Driver; o PC pode pedir para reiniciar.	VB-CABLE 是 VB-Audio 提供的第三方 donationware：个人使用免费（可自愿捐赠），商业或企业用途需在 VB-Audio 商店购买付费许可。Prisma 将从官方页面（vb-audio.com）下载安装包、校验校验和并打开 VB-Audio 安装程序（需管理员权限）。点击 Install Driver；电脑可能会提示重启。
+Curva plana	平直曲线
+Recarregar	刷新
+Aguarde…	请稍候…
+Reinicie o PC	请重启电脑
+Removendo…	正在移除…
+Teste DTS: {}	DTS 测试：{}
+Surround: {}	Surround：{}
+VB-CABLE 7.1: {}	VB-CABLE 7.1：{}
+Saída HDMI desconectada ou ocupada por outro programa.	HDMI 输出已断开或正被其他程序占用。
+outro aparelho	其他设备
+Saída anterior	原输出设备
+Prisma está encerrando	Prisma 正在退出
+Aguarde a transição do Surround terminar	请等待 Surround 切换完成
+Escolha uma saída HDMI antes de testar as caixas	测试扬声器前请先选择一个 HDMI 输出
+Já há um teste de caixas em andamento	扬声器测试已在运行中
+Escolha uma saída HDMI com suporte a DTS 5.1	请选择支持 DTS 5.1 的 HDMI 输出
+VB-CABLE não está instalado. Instale o cabo virtual abaixo primeiro.	未安装 VB-CABLE。请先在下方安装虚拟音频线。
+A saída HDMI de destino não pode ser o próprio CABLE Input	目标 HDMI 输出不能是 CABLE Input 本身
+Saída HDMI recusou DTS IEC 61937 exclusivo (48 kHz)	HDMI 输出拒绝了独占 IEC 61937 DTS (48 kHz)
+Dispositivo HDMI perdido durante o teste	测试期间丢失了 HDMI 设备

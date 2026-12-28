@@ -5615,3 +5615,101 @@ Pasta da extensão aberta: {}	Папка расширения открыта: {}
 Pacote Firefox pronto em {} (token automático). Carregue manifest.json em about:debugging#/runtime/this-firefox.	Пакет Firefox готов в {} (токен авто). Загрузите manifest.json на about:debugging#/runtime/this-firefox.
 Pasta copiada e aberta ({}). Carregue em chrome://extensions (Modo desenvolvedor); o token já vai automático.	Папка скопирована и открыта ({}). Загрузите в chrome://extensions (Режим разработчика); токен подставится сам.
 Fechar	Закрыть
+
+Surround	Surround
+Surround DTS 5.1	Surround DTS 5.1
+Ponte 7.1→5.1 de baixa latência (10,67 ms) para HDMI/eARC com Equalizador 5.1.	Мост 7.1→5.1 с низкой задержкой (10,67 мс) для HDMI/eARC с 5.1-эквалайзером.
+Volume, aparelhos, equalizador, microfone, atraso e Surround DTS 5.1.	Громкость, устройства, эквалайзер, микрофон, задержка и Surround DTS 5.1.
+Ativo na ponte Surround DTS (5.1)	Активен в мосте Surround DTS (5.1)
+Surround DTS (5.1)	Surround DTS (5.1)
+Ativo na ponte Surround DTS (5.1). Os 6 canais (L, R, C, LFE, SL, SR), graves e loudness são aplicados antes do DTS, mesmo com Som Espacial ou sem APO.	Активен в мосте Surround DTS (5.1). Все 6 каналов (L, R, C, LFE, SL, SR), управление басом и тонкомпенсация применяются до DTS, даже при включённом пространственном звуке или без APO.
+Ativo · DTS 5.1	Активно · DTS 5.1
+Iniciando…	Запуск…
+Aquecendo eARC…	Прогрев eARC…
+Instale o VB-CABLE	Установите VB-CABLE
+Pronto · HDMI DTS	Готово · HDMI DTS
+Verificando HDMI…	Проверка HDMI…
+Sem saída DTS	Нет вывода DTS
+Codificador DTS Core 5.1 em Rust puro (10,67 ms · 1509,75 kbps) direto para HDMI/eARC exclusivo.	Кодировщик DTS Core 5.1 на чистом Rust (10,67 мс · 1509,75 кбит/с) напрямую в эксклюзивный HDMI/eARC.
+Ligar Surround	Включить Surround
+Desligar Surround	Выключить Surround
+Instalar VB-CABLE…	Установить VB-CABLE…
+Sem DTS exclusivo	Нет эксклюзивного DTS
+Sondando…	Опрос…
+Nenhuma saída	Нет вывода
+MOTOR & CODEC	ДВИЖОК И КОДЕК
+LATÊNCIA PC→HDMI	ЗАДЕРЖКА ПК→HDMI
+ENTRADA VIRTUAL	ВИРТУАЛЬНЫЙ ВХОД
+EQUALIZADOR 5.1	ЭКВАЛАЙЗЕР 5.1
+DMA {} ms · 0 pipe VBCABLE	DMA {} мс · 0 буферов VBCABLE
+Escolha uma saída HDMI/eARC	Выберите вывод HDMI/eARC
+Aguardando leitura HDMI	Ожидание опроса HDMI
+Loopback direto CABLE Input	Прямой loopback CABLE Input
+Ausente	Отсутствует
+Instale o VB-CABLE abaixo	Установите VB-CABLE ниже
+Loopback direto pronto	Прямой loopback готов
+Clique em Configurar 7.1	Нажмите «Настроить 7.1»
+CABLE Input detectado	CABLE Input обнаружен
+Áudio direto sem equalização	Прямой звук без эквализации
+Ativo em 6 ch (L R C LFE SL SR)	Активен для 6 кан. (L R C LFE SL SR)
+Pronto em 6 ch (perfil plano)	Готов для 6 кан. (ровный профиль)
+6 ch antes do DTS (ignora SysFx)	6 кан. до DTS (в обход SysFx)
+Equalizador 5.1 antes do DTS	Эквалайзер 5.1 до DTS
+Aplica EQ paramétrico/gráfico, graves LR4 e loudness nos 6 canais.	Применяет параметрический/графический EQ, бас-менеджмент LR4 и тонкомпенсацию на все 6 каналов.
+Ligar automaticamente ao abrir o Prisma	Включать автоматически при запуске Prisma
+Restaura sua saída padrão em 5 camadas (fechar, headset ou queda).	Восстанавливает вывод по умолчанию в 5 уровней (выход, гарнитура или сбой).
+Traseiras 7.1 → 5.1	Тылы 7.1 → 5.1
+-3 dB · Ideal	-3 дБ · Оптимально
+Abrir Equalizador 5.1 nesta saída	Открыть 5.1-эквалайзер для этого вывода
+Saída protegida: volta para {}	Защищённый вывод: возврат к {}
+Último aviso: {}	Последнее уведомление: {}
+{} ativo no Windows · DTS exclusivo ignora SysFx e mantém EQ 5.1.	{} активен в Windows · Эксклюзивный DTS обходит SysFx и сохраняет 5.1-эквалайзер.
+Proteção 5 camadas ativa · trocar para headset pausa automaticamente.	5-уровневая защита активна · при переключении на гарнитуру ставится на паузу.
+Teste de caixas e sincronia (DTS 5.1)	Тест колонок и синхронизации (DTS 5.1)
+Injeção ao vivo (0 corte)	Прямая подача (0 разрывов)
+Tocando teste DTS…	Воспроизведение теста DTS…
+Aquecimento eARC 2 s	Прогрев eARC 2 с
+Clique 25 ms	Щелчок 25 мс
+Varredura 5.1	Обход 5.1
+Teste DTS 5.1 iniciado (2 s de aquecimento eARC + tom)	Тест DTS 5.1 запущен (2 с прогрева eARC + сигнал)
+Cabo virtual (VB-CABLE)	Виртуальный кабель (VB-CABLE)
+Necessário para capturar áudio 7.1 dos jogos em loopback direto (sem atraso). Instalação oficial da VB-Audio em 1 clique.	Необходим для захвата 7.1-звука игр через прямой loopback (без задержек канала). Официальная установка VB-Audio в 1 клик.
+Baixando o pacote oficial do VB-CABLE (vb-audio.com) e conferindo SHA-256.	Загрузка официального пакета VB-CABLE (vb-audio.com) и проверка SHA-256.
+Se o instalador terminou, reinicie o Windows para o CABLE Input aparecer.	Если установщик завершил работу, перезагрузите Windows, чтобы появился CABLE Input.
+Instalação do VB-CABLE falhou: {}	Установка VB-CABLE не удалась: {}
+VB-CABLE pronto em 7.1 (48 kHz). Captura direta em loopback no CABLE Input com latência mínima.	VB-CABLE готов в режиме 7.1 (48 кГц). Прямой loopback-захват с CABLE Input при минимальной задержке.
+CABLE Input ainda não está em 7.1 (48 kHz). Clique em Configurar 7.1 para ajustar automaticamente.	CABLE Input ещё не переключён в 7.1 (48 кГц). Нажмите «Настроить 7.1» для автоматической настройки.
+VB-CABLE detectado. Ao ligar o Surround, o Prisma garante 7.1 (48 kHz) automaticamente.	VB-CABLE обнаружен. При включении Surround Prisma автоматически выставит 7.1 (48 кГц).
+Configurar 7.1 (48 kHz)	Настроить 7.1 (48 кГц)
+Reaplicar 7.1 (48 kHz)	Повторить 7.1 (48 кГц)
+Já instalei	Уже установлено
+Já reiniciei	Уже перезагрузил
+{}  ·  {} ch {} kHz (sem DTS)	{}  ·  {} кан. {} кГц (без DTS)
+Desligue o Surround para trocar a saída HDMI	Выключите Surround, чтобы сменить вывод HDMI
+Surround DTS 5.1 ligado (10,67 ms · 1509 kbps)	Surround DTS 5.1 включён (10,67 мс · 1509 кбит/с)
+Surround DTS 5.1 desligado — saída anterior restaurada	Surround DTS 5.1 выключен — прежний вывод восстановлен
+Surround DTS 5.1 desligado — saída restaurada	Surround DTS 5.1 выключен — вывод восстановлен
+Escolha uma saída HDMI com suporte a DTS 5.1 em Som > Surround	Выберите вывод HDMI с поддержкой DTS 5.1 в разделе Звук > Surround
+Surround DTS desligado: saída HDMI foi interrompida	Surround DTS остановлен: вывод HDMI прервался
+Surround DTS pausado: saída mudou para {}	Surround DTS приостановлен: вывод переключён на {}
+O VB-CABLE é da VB-Audio, donationware de terceiros: o uso pessoal é livre, com doação opcional, e o uso profissional ou em empresa pede licenças pagas na loja da VB-Audio. O Prisma vai baixar o pacote da página oficial (vb-audio.com), conferir a soma e abrir o instalador da VB-Audio, que pede permissão de administrador. Nele, clique em Install Driver; o PC pode pedir para reiniciar.	VB-CABLE разработан VB-Audio как стороннее donationware: для личного использования он бесплатен (пожертвование по желанию), а для коммерческого или корпоративного применения требуются платные лицензии в магазине VB-Audio. Prisma скачает официальный пакет (vb-audio.com), проверит контрольную сумму и откроет установщик VB-Audio (с запросом прав администратора). Нажмите Install Driver; ПК может попросить перезагрузку.
+Curva plana	Ровная АЧХ
+Recarregar	Обновить
+Aguarde…	Подождите…
+Reinicie o PC	Перезагрузите ПК
+Removendo…	Удаление…
+Teste DTS: {}	Тест DTS: {}
+Surround: {}	Surround: {}
+VB-CABLE 7.1: {}	VB-CABLE 7.1: {}
+Saída HDMI desconectada ou ocupada por outro programa.	Вывод HDMI отключён или занят другой программой.
+outro aparelho	другое устройство
+Saída anterior	Прежний вывод
+Prisma está encerrando	Prisma завершает работу
+Aguarde a transição do Surround terminar	Дождитесь завершения переключения Surround
+Escolha uma saída HDMI antes de testar as caixas	Выберите вывод HDMI перед проверкой колонок
+Já há um teste de caixas em andamento	Тест колонок уже выполняется
+Escolha uma saída HDMI com suporte a DTS 5.1	Выберите вывод HDMI с поддержкой DTS 5.1
+VB-CABLE não está instalado. Instale o cabo virtual abaixo primeiro.	VB-CABLE не установлен. Сначала установите виртуальный кабель ниже.
+A saída HDMI de destino não pode ser o próprio CABLE Input	Целевой вывод HDMI не может быть самим CABLE Input
+Saída HDMI recusou DTS IEC 61937 exclusivo (48 kHz)	Вывод HDMI отклонил эксклюзивный IEC 61937 DTS (48 кГц)
+Dispositivo HDMI perdido durante o teste	Устройство HDMI потеряно во время теста

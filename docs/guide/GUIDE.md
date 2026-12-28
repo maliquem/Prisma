@@ -339,7 +339,7 @@ Controls the volume of each program. The keyboard volume keys, with a modifier (
 - **Keep the sound awake:** plays a stream with no audible sound, so HDMI and Dolby don't cut the start of the next sound. It stops on its own after 10 minutes without use.
 - **Limit:** switching devices uses an internal Windows feature, and some programs only switch on reopening.
 
-The Sound page has two tabs at the top: **Programs** (what is above in this section) and **Equalizer**. The equalizer changes the sound of each output device. It is separate from the volume per program.
+The Sound page has five tabs at the top: **Programs** (what is above in this section), **Equalizer**, **Delay**, **Microphone** and **Surround**. The equalizer changes the sound of each output device. It is separate from the volume per program.
 
 - **Output device:** picks the device. Shows whether it is mono, stereo or how many channels, the rate in kHz, and whether the equalizer is on for it.
 - **Device profile:** lists the device's saved profiles, plus **Flat (off)** and **+ New profile…**. The **More ▾** button has Rename, Duplicate, Import…, Export… and Delete. Delete asks first, the device goes back to the plan, and the file is removed from disk. Profiles are stored in `C:\ProgramData\Prisma\eq\perfis\`, one folder per device. The profile in use is also copied to `C:\ProgramData\Prisma\eq\perfil-<guid>.txt`. Import accepts .txt files from Prisma and Equalizer APO, up to 256 KB; lines that cannot be read are left out, and Prisma says how many. Changes save by themselves, a quarter second after you stop editing.
@@ -352,6 +352,11 @@ The Sound page has two tabs at the top: **Programs** (what is above in this sect
   - **Preamp (dB)** with a field and slider, **Limiter** (holds the peaks at full volume) and **Protection** (cuts below 20 Hz and above 20 kHz). The "May distort" warning appears when the curve goes above 0 dB without the limiter.
 - **Channels** (only on devices with more than 2 channels, such as 5.1 and 7.1): gain in dB and delay in ms for each channel (1 ms ≈ 34 cm), to line up the speakers in the room. A button opens the Windows speaker setup.
 - **Profile per game:** unchanged; works as in 1.4.0.
+- **Surround (DTS 5.1 over HDMI/eARC):** turns any 7.1/5.1 PC audio into a pure-Rust low-latency (`10.67 ms`, `1509.75 kbps`, `FILTS=0`) DTS Core 5.1 bitstream straight to an exclusive HDMI/eARC output.
+  - **1-click VB-CABLE 7.1 setup:** captures game audio via direct WASAPI Shared `LOOPBACK | EVENTCALLBACK` on `CABLE Input` with zero pipe lag and configures `7.1` (`8 ch`, `48 kHz`) automatically.
+  - **5.1 Equalizer before DTS:** applies your parametric/graphic curves, LR4 24 dB/oct bass management, ISO-226 loudness, and per-game profiles across all 6 channels (`L, R, C, LFE, SL, SR` on `0x60F`) before DTS encoding — bypassing Windows Spatial Audio and SysFx limits even if the Equalizer APO is not installed. Also includes adjustable `7.1 → 5.1` rear fold-down (`-6` to `0 dB`, `-3 dB` recommended).
+  - **Live speaker & A/V sync test:** zero-gap 8-button test bar (`25 ms Click`, `FL`, `FC`, `FR`, `SL`, `SR`, `LFE`, `5.1 Sweep`) that injects into the live stream when active or runs with a `2 s` eARC warmup when idle.
+  - **5-layer output protection:** safeguards your previous Windows default device (`surround_restore.json`, `--surround-watch=<pid>` crash sentinel, automatic pause when switching to a headset, preservation of `eCommunications`, and read-only HDMI DTS probing that never interrupts active playback), plus system tray and `Ctrl+K` shortcuts.
 - **Not yet:** an emergency button, a profile per program, and filters per channel (only per-channel gain and delay).
 
 ## HDR

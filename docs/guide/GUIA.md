@@ -339,7 +339,7 @@ Controla o volume de cada programa. As teclas de volume do teclado, com um modif
 - **Manter o som acordado:** toca um fluxo sem som audível, para HDMI e Dolby não cortarem o começo do próximo som. Para sozinho depois de 10 minutos sem uso.
 - **Limite:** a troca de aparelho usa um recurso interno do Windows, e alguns programas só trocam ao reabrir.
 
-A página Som tem duas abas no topo: **Programas** (o que está acima nesta seção) e **Equalizador**. O equalizador muda o som de cada aparelho de saída. Ele é separado do volume por programa.
+A página Som tem cinco abas no topo: **Programas** (o que está acima nesta seção), **Equalizador**, **Atraso**, **Microfone** e **Surround**. O equalizador muda o som de cada aparelho de saída. Ele é separado do volume por programa.
 
 - **Aparelho de saída:** escolhe o aparelho. Mostra se é mono, estéreo ou quantos canais, a taxa em kHz, e se o equalizador está ativo nele.
 - **Perfil do aparelho:** lista os perfis guardados do aparelho, mais **Plano (desligado)** e **+ Novo perfil…**. O botão **Mais ▾** tem Renomear, Duplicar, Importar…, Exportar… e Apagar. Apagar pede confirmação, o aparelho volta ao plano e o arquivo sai do disco. Os perfis ficam em `C:\ProgramData\Prisma\eq\perfis\`, uma pasta por aparelho. O perfil em uso fica copiado em `C:\ProgramData\Prisma\eq\perfil-<guid>.txt`. Importar aceita arquivos .txt do Prisma e do Equalizer APO, até 256 KB; linhas que não deu para ler ficam de fora, e o Prisma avisa quantas. Mudanças são gravadas sozinhas, um quarto de segundo depois de parar de mexer.
@@ -352,6 +352,11 @@ A página Som tem duas abas no topo: **Programas** (o que está acima nesta seç
   - **Pré-amplificação (dB)** com campo e controle deslizante, **Limitador** (segura os picos no volume cheio) e **Proteção** (corta abaixo de 20 Hz e acima de 20 kHz). O aviso "Pode distorcer" aparece quando a curva passa de 0 dB sem limitador.
 - **Canais** (só em aparelhos com mais de 2 canais, como 5.1 e 7.1): ganho em dB e atraso em ms de cada canal (1 ms ≈ 34 cm), para alinhar as caixas da sala. O botão abre a configuração de alto-falantes do Windows.
 - **Perfil por jogo:** não mudou; continua como na 1.4.0.
+- **Surround (DTS 5.1 em HDMI/eARC):** transforma o áudio 7.1/5.1 do PC em um fluxo DTS Core 5.1 em Rust puro de baixa latência (`10,67 ms`, `1509,75 kbps`, `FILTS=0`) direto para uma saída HDMI/eARC exclusiva.
+  - **VB-CABLE 7.1 em 1 clique:** captura o som dos jogos diretamente em loopback WASAPI Shared `LOOPBACK | EVENTCALLBACK` no `CABLE Input` (sem atraso de pipe) e configura automaticamente em `7.1` (`8 ch`, `48 kHz`).
+  - **Equalizador 5.1 antes do DTS:** aplica curvas paramétricas ou gráficas, gerenciamento de graves LR4 de 24 dB/oitava, loudness ISO-226 e perfis por jogo nos 6 canais (`L, R, C, LFE, SL, SR` em `0x60F`) antes da codificação DTS — ignorando limites de Som Espacial e SysFx do Windows mesmo sem o APO instalado. Inclui também ajuste das traseiras `7.1 → 5.1` (`-6` a `0 dB`, `-3 dB` ideal).
+  - **Teste ao vivo de caixas e sincronia A/V:** barra de 8 botões sem cortes (`Clique 25 ms`, `FL`, `FC`, `FR`, `SL`, `SR`, `LFE`, `Varredura 5.1`) que injeta direto no fluxo quando ligado ou aquece o eARC por `2 s` quando parado.
+  - **Proteção em 5 camadas da saída padrão:** preserva seu aparelho padrão anterior do Windows (`surround_restore.json`, sentinela `--surround-watch=<pid>` contra quedas, pausa automática ao trocar para headset, preservação de `eCommunications` e sondagem somente leitura de HDMI DTS que nunca interrompe a reprodução ativa), além de atalho na bandeja e no `Ctrl+K`.
 - **Ainda não tem:** botão de emergência, perfil por programa e filtros por canal (só ganho e atraso por canal).
 
 ## HDR
