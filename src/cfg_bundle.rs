@@ -24,9 +24,10 @@ const MAX_PRE_IMPORT_BACKUPS: usize = 3;
 static UNDO_BACKUP_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Sidecars JSON (`<data_dir>/*.json`) mapeados exatamente para a função dona.
-const EXT_JSON_FILES: [(&str, Feature); 8] = [
+const EXT_JSON_FILES: [(&str, Feature); 9] = [
     ("home_ext.json", Feature::General),
     ("widget_ext.json", Feature::General),
+    ("shell_theme.json", Feature::General),
     ("shortcuts_ext.json", Feature::Shortcuts),
     ("fullscreen_ext.json", Feature::Fullscreen),
     ("mic_ext.json", Feature::SoundEq),
@@ -1244,6 +1245,13 @@ fn adapt_ext_json(file_name: &str, raw: &[u8], index: &ProgramIndex, report: &mu
     let valid = match file_name {
         "home_ext.json" => serde_json::from_value::<crate::pages::home::HomeExt>(val.clone()).is_ok(),
         "widget_ext.json" => serde_json::from_value::<crate::overlays::WidgetExtConfig>(val.clone()).is_ok(),
+        "shell_theme.json" => match serde_json::from_value::<crate::shell::theme::ShellThemeStore>(val.clone()) {
+            Ok(store) => {
+                val = serde_json::to_value(store.sanitized()).ok()?;
+                true
+            }
+            Err(_) => false,
+        },
         "shortcuts_ext.json" => serde_json::from_value::<crate::sys::quick::ShortcutsExt>(val.clone()).is_ok(),
         "fullscreen_ext.json" => serde_json::from_value::<crate::sys::fullscreen::FullscreenExtConfig>(val.clone()).is_ok(),
         "mic_ext.json" => serde_json::from_value::<crate::sys::audio::MicExtConfig>(val.clone()).is_ok(),
@@ -2047,6 +2055,13 @@ fn sync_after_apply(
                 Err(_) => {}
             }
             crate::pages::home::reload_ext_cache();
+            let shell_store = crate::shell::theme::ShellThemeStore::load_from(
+                &dirs.data.join(crate::shell::theme::SHELL_THEME_FILE),
+            );
+            if let Some(shm) = crate::shell::ipc::PrismaShellThemeShm::open_default() {
+                let acc = shell_store.active.effective_accent_rgb();
+                shm.publish(&shell_store.active, acc, true);
+            }
             app.search_sync();
         }
         app.widget.set_visible(app.cfg.widget_on && app.on(Page::Widget));
@@ -2412,9 +2427,22 @@ mod tests {
             Some(existing_set),
         );
 
-        // Grava todos os 8 sidecars *_ext.json no diretório de origem.
+        // Grava todos os sidecars JSON (incluindo shell_theme.json) no diretório de origem.
         std::fs::write(dirs.data.join("home_ext.json"), r#"{"pinned":["meter"]}"#).unwrap();
         std::fs::write(dirs.data.join("widget_ext.json"), r#"{"opacity":80,"ghost":true}"#).unwrap();
+        let mut shell_store = crate::shell::theme::ShellThemeStore::default();
+        shell_store
+            .create_look(
+                "Noite Vidro",
+                crate::shell::theme::ShellTheme::from_preset(crate::shell::theme::ShellMaterial::LiquidGlass),
+            )
+            .unwrap();
+        shell_store.apply_look("Noite Vidro");
+        std::fs::write(
+            dirs.data.join("shell_theme.json"),
+            serde_json::to_vec_pretty(&shell_store).unwrap(),
+        )
+        .unwrap();
         std::fs::write(
             dirs.data.join("shortcuts_ext.json"),
             r#"{"version":1,"run_opts":{"d:\\old\\7zfm.exe":{"args":"\"D:\\Old\\7zFM.exe\" --flag","working_dir":"","window_mode":1,"quake_toggle":false}}}"#,
@@ -2473,6 +2501,7 @@ mod tests {
         assert!(adapt_ext_json("power_ext.json", b"{malformed", &index, &mut bad_rep).is_none());
         assert!(adapt_ext_json("power_ext.json", b"[1,2,3]", &index, &mut bad_rep).is_none());
         assert!(adapt_ext_json("widget_ext.json", br#"{"opacity":"bad"}"#, &index, &mut bad_rep).is_none());
+        assert!(adapt_ext_json("shell_theme.json", br#"{"active":"bad"}"#, &index, &mut bad_rep).is_none());
 
         // Pruning mantém apenas os 3 backups pre_import_<unix> mais recentes além do pre_import_last.
         let prune_dir = root_dst.join("prune_backups");
@@ -2490,6 +2519,57 @@ mod tests {
         assert!(prune_dir.join("pre_import_500.prisma-cfg.zip").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root_dst);
+    }
+
+    #[test]
+    fn shell_theme_bundle_roundtrip_selective_import_and_undo() {
+        use crate::shell::theme::{ShellMaterial, ShellTheme, ShellThemeStore, SHELL_THEME_FILE};
+
+        let (root_src, dirs_src) = scratch_dirs("shell_theme_src");
+        let (root_dst, dirs_dst) = scratch_dirs("shell_theme_dst");
+        let index = ProgramIndex::default();
+
+        // Source machine has custom Saved Looks and active LiquidGlass theme.
+        let mut src_store = ShellThemeStore::default();
+        let mut glass = ShellTheme::from_preset(ShellMaterial::LiquidGlass);
+        glass.bar_opacity = 0.62;
+        glass.blur_px = 30;
+        src_store.create_look("Obsidian Glass", glass).unwrap();
+        src_store.apply_look("Obsidian Glass");
+        src_store.save_to(&dirs_src.data.join(SHELL_THEME_FILE)).unwrap();
+
+        // Destination machine has its own Abyssal look.
+        let mut dst_store = ShellThemeStore::default();
+        dst_store.apply_look("Abyssal");
+        dst_store.save_to(&dirs_dst.data.join(SHELL_THEME_FILE)).unwrap();
+
+        let src_cfg = Config::default();
+        let mut dst_cfg = Config::default();
+        assert_eq!(Feature::ALL.len(), 15);
+
+        // Export only Feature::General -> shell_theme.json must be bundled.
+        let zip = export_to_bytes(&src_cfg, &[Feature::General], &dirs_src).unwrap();
+        let entries = zip_read(&zip).unwrap();
+        assert!(entries.contains_key("files/ext/shell_theme.json"));
+
+        // Inspect & import selectively.
+        let prev = inspect_zip_bytes_in("shell.prisma-cfg.zip", &zip, &dst_cfg, &dirs_dst, &index).unwrap();
+        assert!(prev.available[Feature::General.index()]);
+        apply_preview_in(&prev, &mut dst_cfg, &dirs_dst, &index, false).unwrap();
+
+        let imported = ShellThemeStore::load_from(&dirs_dst.data.join(SHELL_THEME_FILE));
+        assert_eq!(imported.active.material, ShellMaterial::LiquidGlass);
+        assert_eq!(imported.active.blur_px, 30);
+        assert!(imported.looks.iter().any(|l| l.name == "Obsidian Glass"));
+
+        // 1-click Undo restores destination's Abyssal theme cleanly.
+        undo_last_import_in(&mut dst_cfg, &dirs_dst).unwrap();
+        let undone = ShellThemeStore::load_from(&dirs_dst.data.join(SHELL_THEME_FILE));
+        assert_eq!(undone.active.material, ShellMaterial::Abyssal);
+        assert!(undone.looks.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root_src);
         let _ = std::fs::remove_dir_all(&root_dst);
     }
 }

@@ -1,8 +1,8 @@
 # Plano: Prisma Shell, Barra de Tarefas e Gerenciador de Arquivos (Paridade 100%)
 
 Serve para: guiar a arquitetura, o roteiro técnico em 8 fases e o checklist de paridade 100% (Windows 11 + WinRust + recursos exclusivos do Prisma) para transformar o Prisma em substituto progressivo, modular e ultraleve do Shell, da Barra de Tarefas e do Explorador de Arquivos em Rust puro (`Direct2D` / `DirectComposition`).
-Estado (2026-12-28): planejamento aprovado pós-release `v4.2.0` (`Surround DTS 5.1 & Equalizador 5.1`); implementação pendente nas 8 fases abaixo.
-Próximo passo: iniciar a **Fase 1** (`src/shell/` — núcleo visual Direct2D/DirectComposition, motor de temas OKLCH/APCA e memória compartilhada `PrismaShellThemeShm`).
+Estado (2026-12-28): **Fase 1 concluída** (8/9 itens do Módulo 1 em `src/shell/{mod.rs,theme.rs,ipc.rs,comp.rs}`, ficando apenas o motor de papéis de parede 1.8 para a Fase 8); Fases 2–8 pendentes.
+Próximo passo: iniciar a **Fase 2** (`src/files/` — Explorador Estrutural com abas, Dual-Pane, Colunas Miller, Breadcrumb, barra lateral modular, selos `cfapi` e tamanhos em `0 ms` via MFT+USN).
 
 ---
 
@@ -63,17 +63,17 @@ Todo o núcleo pesado já existe e foi validado no Prisma; o Shell consome esses
 
 Legenda de origem: `[Win11]` = paridade nativa com o Windows 11 · `[WinRust]` = capacidades modernas de shell/arquivos em Rust · `[Prisma]` = recursos exclusivos integrados do Prisma.
 
-### Módulo 1 — Motor Visual, Materiais & Motor de Temas (`0/9`)
+### Módulo 1 — Motor Visual, Materiais & Motor de Temas (`8/9`)
 
-- [ ] **1.1** `[Win11]` `[WinRust]` Cor de destaque personalizada e sincronização automática com `DwmGetColorizationColor` do Windows.
-- [ ] **1.2** `[WinRust]` `[Prisma]` Cores independentes de superfície em espaço `OKLCH` com ajuste automático de contraste `APCA`/`WCAG` para texto e bordas.
-- [ ] **1.3** `[WinRust]` Controles deslizantes independentes de opacidade (`35%–100%`) para Barra, Flyouts e `Prisma Files`.
-- [ ] **1.4** `[WinRust]` Raio de desfoque DWM/DirectComposition ajustável de `0` a `40 px`.
-- [ ] **1.5** `[WinRust]` `[Prisma]` 6 presets prontos de material/estilo: `Obsidian Matte`, `Liquid Glass`, `Graphite`, `Abyssal`, `Editorial Light` e `Compact Classic`.
-- [ ] **1.6** `[Prisma]` Salvamento e restauração de Visuais Salvos dentro do pacote `.prisma-cfg.zip` e do backup no Google Drive.
-- [ ] **1.7** `[Win11]` `[WinRust]` Dimensionamento Per-Monitor DPI V2 para altura da Barra, tamanho dos ícones, bandeja e raios de canto.
+- [x] **1.1** `[Win11]` `[WinRust]` Cor de destaque personalizada e sincronização automática com `DwmGetColorizationColor` do Windows.
+- [x] **1.2** `[WinRust]` `[Prisma]` Cores independentes de superfície em espaço `OKLCH` com ajuste automático de contraste `APCA`/`WCAG` para texto e bordas.
+- [x] **1.3** `[WinRust]` Controles deslizantes independentes de opacidade (`35%–100%`) para Barra, Flyouts e `Prisma Files`.
+- [x] **1.4** `[WinRust]` Raio de desfoque DWM/DirectComposition ajustável de `0` a `40 px`.
+- [x] **1.5** `[WinRust]` `[Prisma]` 6 presets prontos de material/estilo: `Obsidian Matte`, `Liquid Glass`, `Graphite`, `Abyssal`, `Editorial Light` e `Compact Classic`.
+- [x] **1.6** `[Prisma]` Salvamento e restauração de Visuais Salvos dentro do pacote `.prisma-cfg.zip` e do backup no Google Drive.
+- [x] **1.7** `[Win11]` `[WinRust]` Dimensionamento Per-Monitor DPI V2 para altura da Barra, tamanho dos ícones, bandeja e raios de canto.
 - [ ] **1.8** `[Win11]` `[Prisma]` Motor de papéis de parede com imagem estática, apresentação de slides, vídeo em loop (`0%` GPU quando ocluído), compatibilidade com Wallpaper Engine e tonemapping HDR10 `.jxr` → SDR.
-- [ ] **1.9** `[Prisma]` Recarregamento instantâneo de tema via memória compartilhada `PrismaShellThemeShm` em `< 2 ms` entre todos os processos do Shell.
+- [x] **1.9** `[Prisma]` Recarregamento instantâneo de tema via memória compartilhada `PrismaShellThemeShm` em `< 2 ms` entre todos os processos do Shell.
 
 ### Módulo 2 — Menu Iniciar, Busca Global & Executar (`0/9`)
 

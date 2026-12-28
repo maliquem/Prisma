@@ -22,6 +22,7 @@ mod reminders;
 mod report;
 mod shader;
 mod shader_profile;
+mod shell;
 #[cfg(debug_assertions)]
 mod selftest;
 mod startup;
@@ -50,6 +51,10 @@ fn main() {
     #[cfg(feature = "stream")]
     if !stream::weblink::link_alone(&std::env::args().collect::<Vec<_>>()) {
         return;
+    }
+    // Prisma Shell (--bar-watch=<pid>, --bar, --files, --shell-smoke-test): processos dedicados fora do hub.
+    if let Some(code) = shell::run_args() {
+        std::process::exit(code);
     }
     // Teste: abre o caminho como o radial e os perfis abrem (com administrador, pelo Explorer).
     #[cfg(debug_assertions)]
